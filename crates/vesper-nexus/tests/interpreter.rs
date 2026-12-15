@@ -897,6 +897,7 @@ const REF_FUNC: &str = "ref.func";
 const MALFORMED: &str = "assert_malformed";
 const RETURN: &str = "assert_return";
 const TRAP: &str = "assert_trap";
+const ACCESS: &str = "\"out of bounds memory access\"";
 const EXHAUSTION: &str = "assert_exhaustion";
 const INVOKE: &str = "invoke";
 const CALL: &str = "(invoke ";
@@ -946,18 +947,18 @@ fn raw(value: &Val) -> u64 {
     }
 }
 
-fn image(text: &str, module: &Module) -> Vec<u8> {
+fn image_size(text: &str, module: &Module) -> usize {
     const GROW: &str = "memory.grow";
     const GROW_SCRIPT_CAPACITY: usize = 1 + 0x132;
     if text.contains(GROW) {
-        return vec![0; PAGE * GROW_SCRIPT_CAPACITY];
+        return PAGE * GROW_SCRIPT_CAPACITY;
     }
     let pages = module
         .resources_required()
         .max_initial_memory_size
         .unwrap_or(0);
     assert!(pages <= GROW_SCRIPT_CAPACITY as u64);
-    vec![0; PAGE * pages as usize]
+    PAGE * pages as usize
 }
 
 // The same line can contain multiple directives, and a nested binary
@@ -1161,6 +1162,36 @@ fn check_value(
     }
 }
 
+fn instantiate_script(
+    engine: &Engine,
+    store: &mut Store<()>,
+    text: &str,
+    bytes: &[u8],
+    memory: &mut Vec<u8>,
+    provider: Option<(&str, &[u8])>,
+) -> (wasmtime::Result<Instance>, Result<CoreInstance, u64>) {
+    let module = Module::new(engine, bytes).unwrap();
+    memory.resize(image_size(text, &module), 0);
+    store.set_fuel(BUDGET).unwrap();
+    if let Some((name, library)) = provider {
+        let exports = Module::new(engine, library).unwrap();
+        let source = Instance::new(&mut *store, &exports, &[]).unwrap();
+        let mut linker = wasmtime::Linker::new(engine);
+        linker.instance(&mut *store, name, source).unwrap();
+        let required = image_size("", &exports);
+        memory.resize(memory.len().max(required), 0);
+        (
+            linker.instantiate(store, &module),
+            wasm_link_core(bytes, name, library, memory, BUDGET),
+        )
+    } else {
+        (
+            Instance::new(store, &module, &[]),
+            wasm_open_core(bytes, memory, BUDGET),
+        )
+    }
+}
+
 struct ScriptModule<'a> {
     store: Store<()>,
     oracle: Instance,
@@ -1188,25 +1219,11 @@ impl<'a> ScriptModule<'a> {
         } else {
             parse_named(&source)
         };
-        let module = Module::new(engine, &bytes).unwrap();
         let mut store = Store::new(engine, ());
-        store.set_fuel(BUDGET).unwrap();
-        let mut memory = image(text, &module);
-        let (oracle, instance) = if let Some((name, library)) = provider {
-            let exports = Module::new(engine, library).unwrap();
-            let source = Instance::new(&mut store, &exports, &[]).unwrap();
-            let mut linker = wasmtime::Linker::new(engine);
-            linker.instance(&mut store, name, source).unwrap();
-            (
-                linker.instantiate(&mut store, &module).unwrap(),
-                wasm_link_core(&bytes, name, library, &mut memory, BUDGET),
-            )
-        } else {
-            (
-                Instance::new(&mut store, &module, &[]).unwrap(),
-                wasm_open_core(&bytes, &mut memory, BUDGET),
-            )
-        };
+        let mut memory = Vec::new();
+        let (oracle, instance) =
+            instantiate_script(engine, &mut store, text, &bytes, &mut memory, provider);
+        let oracle = oracle.unwrap();
         let instance = instance.unwrap_or_else(|status| panic!("open failed {status}: {text}"));
         let mut isolated = HashMap::new();
         if isolate {
@@ -1232,7 +1249,6 @@ impl<'a> ScriptModule<'a> {
         const DIVIDE: &str = "\"integer divide by zero\"";
         const INTEGER_OVERFLOW: &str = "\"integer overflow\"";
         const CALL_STACK: &str = "\"call stack exhausted\"";
-        const ACCESS: &str = "\"out of bounds memory access\"";
         const INVALID_INTEGER: &str = "\"invalid conversion to integer\"";
         const UNDEFINED_ELEMENT: &str = "\"undefined element\"";
         const TABLE_ACCESS: &str = "\"out of bounds table access\"";
@@ -1660,6 +1676,86 @@ fn linked_guest_functions_have_private_indices_and_structural_import_types() {
 }
 
 #[test]
+fn guest_memory_exports_share_growth_limits_and_visible_bytes() {
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    const NAME: &str = "shared";
+    let provider = wat::parse_str(
+        r#"(module
+           (memory (export "image") 1 2)
+           (func (export "grow") (result i32) i32.const 1 memory.grow)
+           (func (export "load") (result i32) i32.const 0 i32.load8_u))"#,
+    )
+    .unwrap();
+    let mut module = ScriptModule::linked(
+        &literals.engine,
+        r#"module
+          (import "shared" "image" (memory 0 3))
+          (import "shared" "grow" (func $grow (result i32)))
+          (import "shared" "load" (func $load (result i32)))
+          (data (i32.const 0) "A")
+          (table 0 0 funcref)
+          (func (export "load") (result i32) call $load)
+          (func (export "grow") (result i32) call $grow)
+          (func (export "try") (result i32) i32.const 1 memory.grow)
+          (func (export "small") (result i32) i32.const 128 memory.grow)
+          (func (export "large") (result i32) i32.const 129 memory.grow)
+          (func (export "dynamic") (param i32) (result i32) local.get 0 memory.grow)
+          (func (export "small-table") (result i32) ref.null func i32.const 128 table.grow)
+          (func (export "large-table") (result i32) ref.null func i32.const 129 table.grow)
+          (func (export "size") (result i32) memory.size))"#,
+        false,
+        Some((NAME, &provider)),
+    );
+    for action in [
+        r#"(invoke "load") (i32.const 65))"#,
+        r#"(invoke "size") (i32.const 1))"#,
+        r#"(invoke "grow") (i32.const 1))"#,
+        r#"(invoke "size") (i32.const 2))"#,
+        r#"(invoke "try") (i32.const -1))"#,
+        r#"(invoke "small") (i32.const -1))"#,
+        r#"(invoke "large") (i32.const -1))"#,
+        r#"(invoke "dynamic" (i32.const 1)) (i32.const -1))"#,
+        r#"(invoke "small-table") (i32.const -1))"#,
+        r#"(invoke "large-table") (i32.const -1))"#,
+    ] {
+        module.action(&mut literals, RETURN, action);
+    }
+    let unbounded = wat::parse_str(r#"(module (memory (export "image") 1))"#).unwrap();
+    for (library, text) in [
+        (
+            &provider,
+            r#"(module (import "shared" "image" (memory 2)))"#,
+        ),
+        (
+            &provider,
+            r#"(module (import "shared" "image" (memory 0 1)))"#,
+        ),
+        (&provider, r#"(module (import "other" "image" (memory 1)))"#),
+        (&provider, r#"(module (import "shared" "load" (memory 1)))"#),
+        (
+            &unbounded,
+            r#"(module (import "shared" "image" (memory 1 65536)))"#,
+        ),
+    ] {
+        let bytes = wat::parse_str(text).unwrap();
+        let mut store = Store::new(&literals.engine, ());
+        let (oracle, actual) = instantiate_script(
+            &literals.engine,
+            &mut store,
+            text,
+            &bytes,
+            &mut Vec::new(),
+            Some((NAME, library)),
+        );
+        assert!(oracle.is_err(), "{text}");
+        assert_eq!(actual.err(), Some(LINK_ERROR), "{text}");
+    }
+}
+
+#[test]
 fn linked_global_imports_have_checked_types_and_provider_local_indices() {
     let mut literals = Literals {
         engine: engine(),
@@ -1756,7 +1852,8 @@ fn default_array_initializers_retain_identity_and_length() {
 fn upstream_scalar_actions() {
     use std::{env, fs, path::PathBuf};
     // Script, modules, actions (including traps), invalid, malformed.
-    const FILES: [(&str, usize, usize, usize, usize); 79] = [
+    const FILES: [(&str, usize, usize, usize, usize); 80] = [
+        ("data.wast", 32, 16, 20, 1),
         ("global.wast", 9, 67, 40, 7),
         ("ref_func.wast", 3, 10, 4, 0),
         ("type.wast", 1, 0, 0, 2),
@@ -1843,21 +1940,26 @@ fn upstream_scalar_actions() {
     const BLOCK_COMMENT: &str = "(;";
     const ANNOTATION: &str = "(@";
     const SPECTEST_IMPORT: &str = "(import \"spectest\"";
+    const SPECTEST_MEMORY: &str = "(import \"spectest\" \"memory\"";
     const SPECTEST: &str = "spectest";
     const MODULE: &str = "module";
     const REGISTER: &str = "register";
-    const START_TRAP: &str = "(module ";
+    const START_TRAP: &str = "(module";
     const INVALID_MODULE: &str = "assert_invalid";
     let root = PathBuf::from(env::var_os("VESPER_WASM_SPEC_CORE").unwrap());
     // Both interpreters link the same immutable imports and print sinks.
     // The scripts exercise call signatures without asserting on stdout.
-    let spectest = wat::parse_str(
-        r#"(module
+    let spectest = |memory: &str| {
+        wat::parse_str(format!(
+            r#"(module {memory}
           (func (export "print")) (func (export "print_i32") (param i32))
           (global (export "global_i32") i32 (i32.const 666))
           (global (export "global_i64") i64 (i64.const 666)))"#,
-    )
-    .unwrap();
+        ))
+        .unwrap()
+    };
+    let functions = spectest("");
+    let with_memory = spectest(r#"(memory (export "memory") 1 2)"#);
     let mut literals = Literals {
         engine: engine(),
         floats: HashMap::new(),
@@ -1889,6 +1991,15 @@ fn upstream_scalar_actions() {
                 .unwrap();
             let (kind, rest) = head.split_at(split);
             let rest = rest.trim_start();
+            let library = if text.contains(SPECTEST_MEMORY) {
+                Some((SPECTEST, with_memory.as_slice()))
+            } else if text.contains(SPECTEST_IMPORT) {
+                Some((SPECTEST, functions.as_slice()))
+            } else {
+                provider
+                    .as_ref()
+                    .map(|(name, bytes)| (*name, bytes.as_slice()))
+            };
             match kind {
                 MODULE => {
                     if count == 0 || rest.trim_start().starts_with(DEFINITION) {
@@ -1905,13 +2016,6 @@ fn upstream_scalar_actions() {
                         continue;
                     }
                     let isolate = matches!(file, "i32.wast" | "i64.wast");
-                    let library = if text.contains(SPECTEST_IMPORT) {
-                        Some((SPECTEST, spectest.as_slice()))
-                    } else {
-                        provider
-                            .as_ref()
-                            .map(|(name, bytes)| (*name, bytes.as_slice()))
-                    };
                     let name = if rest.starts_with('$') {
                         rest.split([' ', '\n', '\t', '\r', ')']).next().unwrap()
                     } else {
@@ -1943,25 +2047,32 @@ fn upstream_scalar_actions() {
                     }
                 }
                 TRAP if rest.starts_with(START_TRAP) => {
-                    let module = rest
-                        .strip_suffix(')')
-                        .unwrap()
-                        .trim_end()
-                        .strip_suffix(UNREACHABLE_CODE)
-                        .unwrap();
+                    let action = rest.strip_suffix(')').unwrap().trim_end();
+                    let (module, expected, trap) = if let Some(m) = action.strip_suffix(ACCESS) {
+                        (m, BOUNDS, Trap::MemoryOutOfBounds)
+                    } else {
+                        (
+                            action.strip_suffix(UNREACHABLE_CODE).unwrap(),
+                            UNREACHABLE,
+                            Trap::UnreachableCodeReached,
+                        )
+                    };
                     let bytes = wat::parse_str(module).unwrap();
-                    let oracle = Module::new(&literals.engine, &bytes).unwrap();
                     let mut store = Store::new(&literals.engine, ());
-                    store.set_fuel(BUDGET).unwrap();
-                    let err = Instance::new(&mut store, &oracle, &[]).unwrap_err();
-                    assert_eq!(
-                        err.downcast_ref::<Trap>(),
-                        Some(&Trap::UnreachableCodeReached)
+                    let (oracle, actual) = instantiate_script(
+                        &literals.engine,
+                        &mut store,
+                        module,
+                        &bytes,
+                        &mut Vec::new(),
+                        library,
                     );
                     assert_eq!(
-                        wasm_open_core(&bytes, &mut [], BUDGET).err(),
-                        Some(UNREACHABLE)
+                        oracle.unwrap_err().downcast_ref::<Trap>(),
+                        Some(&trap),
+                        "{text}"
                     );
+                    assert_eq!(actual.err(), Some(expected), "{text}");
                     counts.1 += 1;
                 }
                 RETURN | TRAP | EXHAUSTION | INVOKE => {

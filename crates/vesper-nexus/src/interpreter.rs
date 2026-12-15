@@ -31,9 +31,10 @@
 //! `wasm_read_global` reads an exported global as raw bits, including
 //! before the first call or after a trap. Missing exports yield `LINK_ERROR`.
 //!
-//! `wasm_link_core` resolves functions and immutable scalar globals against
-//! one named, stateless Wasm library. Both modules are validated before
-//! startup. Calls into the library use the guest's fuel and stack.
+//! `wasm_link_core` resolves functions, immutable scalar globals and memory
+//! against one named Wasm library. The consumer must import any memory
+//! defined by the library. Both modules share the caller's backing slice,
+//! the guest's fuel and stack. Both are validated before startup.
 //!
 //! `wasm_plugin` accepts a binary component of the plugin WIT world and
 //! the two canonical run arguments. The host supplies separate slot and
