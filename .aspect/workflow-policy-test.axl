@@ -116,6 +116,8 @@ def _required_check_names_and_events_are_preserved(h):
     windows_commands = _command_steps(windows["steps"])
     _contains("aspect ci test-native-executables", mac_commands)
     _contains("aspect ci test-pulse-port", mac_commands)
+    _contains("cargo test --locked -p vesper-pulse --lib kqueue::port_differential -- --nocapture", mac_commands)
+    _contains("cargo test --locked -p vesper-pulse --lib iocp_policy::port_differential -- --nocapture", windows_commands)
     for name, command in [("Validate native Mach-O executables in a historical checkout", "aspect ci test-native-executables"),
                           ("Test the Vesper port export ABI in a historical checkout", "aspect ci test-port-abi")]:
         fallback = _first([step for step in mac["steps"] if step.get("name") == name])
@@ -284,8 +286,8 @@ def _native_cli_links_staged_sh7_inputs(h):
             _absent("--crate-type staticlib", _command_steps(steps))
             link = _unique([step for step in steps if "/in/inputs" in step.get("run", "")])
             if host == "macos":
-                _contains("--stage2-link ", link["run"])
-                _equal(link["env"]["VESPER_STAGE2_BACKEND"], "sh7")
+                _contains("aspect ci link-stage2-cli -- ", link["run"])
+                _absent("vesper-port-build", link["run"])
             else:
                 _contains("link-vesper-exe.ps1", link["run"])
                 _contains("-Workspace ", link["run"])
@@ -311,6 +313,21 @@ def _native_cli_links_staged_sh7_inputs(h):
     for path in files[:-1]:
         _equal(fs.read_to_string(root + "/out/inputs/" + path), "staged " + path)
     _require(not fs.exists(root + "/out/inputs/pkg/lib.ves"))
+
+    # The link task links an object with a plan's C package object, and
+    # refuses a plan that names Cranelift or is malformed.
+    link_root = scratch_dir(h.ctx, "vesper-stage2-link-")
+    fs.create_dir_all(link_root + "/in/pkg")
+    fs.write(link_root + "/in/pkg/host.c", "int host(void) { return 7; }\n")
+    fs.write(link_root + "/main.c", "int host(void);\nint main(void) { return host(); }\n")
+    check(h.ctx, "cc", ["-c", "main.c", "-o", "main.o"], link_root)
+    link_args = ["aspect", "ci", "link-stage2-cli", "--", link_root + "/in", link_root + "/main.o", link_root + "/plan", link_root + "/exe"]
+    for invalid in ["obj pkg/host.c\nlib vesper_cranelift_sys s\n", "obj pkg/host.c\nlib m x\n", "other\n"]:
+        fs.write(link_root + "/plan", invalid)
+        _require(h.run(link_args, {}) != 0, "Linked an invalid plan: " + invalid)
+    fs.write(link_root + "/plan", "obj pkg/host.c\n")
+    _equal(h.run(link_args, {}), 0)
+    _equal(exit_code(command(h.ctx, link_root + "/exe", [], link_root).status()), 7)
 
 def _port_harness_runs_once_on_linux(h):
     # macOS and Windows run only the export ABI tier; the ported crates
@@ -370,8 +387,8 @@ def _port_harness_runs_once_on_linux(h):
     _equal(len(shards_plan), len(shards))
     _require(all(shards_plan))
     _equal(shards_plan[-1][-1]["task"], ["crate", "vault", "check"])
-    _equal(shards_plan[6][-1]["task"], ["crate", "diagnostics", "test-port"])
-    _equal(shards_plan[7][-1]["task"], ["crate", "lint", "test-port"])
+    _equal(shards_plan[6][-1]["task"], ["crate", "lean-syntax", "test-port"])
+    _equal(shards_plan[7][-1]["task"], ["crate", "forge", "test-port"])
     _equal(shards_plan[8][0]["task"], ["crate", "sim-session", "test-port"])
 
 def _plan_failure_fails_required_jobs(h):
@@ -424,7 +441,7 @@ def _merge_gate_is_the_first_step_of_every_pull_request_job(h):
             _equal(gate["uses"], "./.gate/.github/actions/merge-gate", (path, name))
             _equal(gate["with"]["head-sha"], "${{ github.event.pull_request.head.sha }}")
             for step in (checkout, setup, gate):
-                _equal(step["if"], "github.event_name == 'pull_request'")
+                _equal(step.get("if"), "github.event_name == 'pull_request'", (path, name, step.get("name")))
             guarded.append(("%s:%s" % (path, name)))
     _contains("website.yml:build", guarded)
     _require(len(guarded) >= 10)
@@ -729,7 +746,7 @@ def _anvil_workflow_requires_live_oci(h):
     _contains("crates/vesper-bench-pmu/vesper/**", pull_paths)
     _contains("crates/vesper-serde/vesper/**", pull_paths)
     _contains("lean-toolchain", pull_paths)
-    _contains("crates/vesper-loom-calculus/vesper/**", pull_paths)
+    _contains("packages/vesper-loom-calculus/**", pull_paths)
     steps = workflow["jobs"]["anvil"]["steps"]
     gate = _unique([i for i, step in enumerate(steps) if step.get("name") == "Merge gate"])
     lean = _unique([i for i, step in enumerate(steps) if step.get("run") == "aspect ci install-lean"])
