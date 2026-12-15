@@ -1,7 +1,7 @@
 // KVM_EXIT_MMIO overlays the exit union at byte 32 of struct kvm_run.
 // The vCPU is stopped until the next KVM_RUN, when KVM consumes read data.
 use super::tx::{valid_layout, transmit, Backends, QueueKind};
-use super::disk::{disk_new, activate, config_len, config_word};
+use super::disk::{disk_new, activate};
 use super::nic::{nic_new, nic_activate, nic_reset, pending};
 use super::socket::{socket_new, socket_activate, socket_reset, socket_pending};
 use @vesper/aether-vsock::VSOCK_F_SEQPACKET;
@@ -29,6 +29,7 @@ const QUEUE_SIZE: u16 = 128;
 const QUEUE_BYTES: u64 = 2;
 const QUEUES: u64 = 2;
 const WORD_BYTES: u64 = 4;
+const MMIO_DATA_BYTES: u64 = 8;
 const NO_CONFIG: u64 = 0;
 const TX: u32 = 1;
 const RX: u32 = 0;
@@ -118,11 +119,16 @@ pub fn devices_new(base: u64, capacity: u64, in image: Slice[u8]) -> Devices {
 }
 
 fn valid_mmio(base: u64, address: u64, width: u64, write: u64) -> bool {
-    address >= base
-        && width == WORD_BYTES
-        && write <= 1
-        && address -% base <= MMIO_WINDOW_BYTES -% WORD_BYTES
-        && (address & (WORD_BYTES -% 1)) == 0
+    if address < base || write > 1 || width == 0 || width > MMIO_DATA_BYTES {
+        return false;
+    }
+    let offset = address -% base;
+    if offset >= MMIO_CONFIG {
+        // The transport checks the device's exact config length and legal
+        // widths. Devices on this bus expose only read-only configuration.
+        return write == 0 && offset <= MMIO_WINDOW_BYTES -% width;
+    }
+    width == WORD_BYTES && offset % WORD_BYTES == 0
 }
 
 fn notify(
@@ -264,7 +270,7 @@ pub fn mmio_exit(
     }
     if address >= BLOCK_GPA {
         if !valid_mmio(BLOCK_GPA, address, width, write)
-            || config_len(in devices.backends.disk) == 0
+            || devices.backends.disk.config.try_get(0) == Option::None
         {
             return false;
         }
@@ -302,7 +308,7 @@ fn access(
     inout output: ChunkSeq[u8]
 ) -> bool eff [Ffi[KvmHost]] {
     let config = if endpoint.device_id == VIRTIO_BLOCK {
-        config_len(in backends.disk)
+        backends.disk.config.len()
     } else if endpoint.device_id == VIRTIO_NET {
         backends.nic.config.len()
     } else if endpoint.device_id == VIRTIO_SOCKET {
@@ -314,18 +320,18 @@ fn access(
     if write == 0 {
         let result = mmio_read(in endpoint.bus, offset, width, features, config);
         if result == MMIO_DO_CONFIG {
-            let data = if endpoint.device_id == VIRTIO_NET {
-                backends.nic.config.try_read_u32_le(offset -% MMIO_CONFIG)
+            // mmio_read checked the whole transfer, including the final
+            // byte. Preserve the unused upper bytes of kvm_run.mmio.data.
+            let start = offset -% MMIO_CONFIG;
+            let end = start +% width;
+            let dest = area +% Access::Data;
+            if endpoint.device_id == VIRTIO_NET {
+                let _ = KvmHost::copy_bytes(dest, in backends.nic.config[start..end]);
             } else if endpoint.device_id == VIRTIO_SOCKET {
-                backends.socket.config.try_read_u32_le(offset -% MMIO_CONFIG)
+                let _ = KvmHost::copy_bytes(dest, in backends.socket.config[start..end]);
             } else {
-                config_word(in backends.disk, offset -% MMIO_CONFIG)
-            };
-            let value = match data {
-                Option::Some(value) => widen_u64(value),
-                Option::None => return false,
-            };
-            let _ = KvmHost::store(area +% Access::Data, in value, WORD_BYTES);
+                let _ = KvmHost::copy_bytes(dest, in backends.disk.config[start..end]);
+            }
             return true;
         }
         if (result & MMIO_KIND_MASK) != MMIO_OK {
@@ -391,12 +397,10 @@ fn access(
 test {
     fn test_mmio_checks_entire_access_and_direction() -> bool {
         valid_mmio(CONSOLE_GPA, CONSOLE_GPA, WORD_BYTES, 0)
-            && valid_mmio(
-                CONSOLE_GPA,
-                CONSOLE_GPA +% MMIO_WINDOW_BYTES -% WORD_BYTES,
-                WORD_BYTES,
-                1
-            )
+            && valid_mmio(CONSOLE_GPA, CONSOLE_GPA +% MMIO_CONFIG -% WORD_BYTES, WORD_BYTES, 1)
+            && valid_mmio(NET_GPA, NET_GPA +% MMIO_CONFIG +% 1, 1, 0)
+            && !valid_mmio(NET_GPA, NET_GPA +% MMIO_CONFIG, 1, 1)
+            && !valid_mmio(NET_GPA, NET_GPA +% MMIO_WINDOW_BYTES -% 1, WORD_BYTES, 0)
             && !valid_mmio(CONSOLE_GPA, CONSOLE_GPA -% 1, WORD_BYTES, 0)
             && !valid_mmio(CONSOLE_GPA, CONSOLE_GPA +% MMIO_WINDOW_BYTES, WORD_BYTES, 0)
             && !valid_mmio(CONSOLE_GPA, CONSOLE_GPA +% 1, WORD_BYTES, 0)

@@ -213,8 +213,11 @@ does not require a duplicate fault because scheduling can coalesce them.
 ## VirtIO console transport
 
 Caller-supplied guests can access the VirtIO MMIO console register file
-at guest address 0xf0000000. KVM exits use aligned four-byte operations
-within the 512-byte window. The runner decodes the raw exit fields,
+at guest address 0xf0000000. Transport registers take aligned four-byte
+accesses. Within each device's 512-byte window the read-only configuration
+space starts at offset 0x100. Block, network and vsock configuration reads
+accept 1, 2, 4 or 8 bytes, including unaligned reads within the device's
+configuration length. The runner decodes the raw exit fields,
 delegates register reads and writes to `@vesper/aether-mmio` and places
 read data in the mapping before resuming the vCPU. The transport offers
 VERSION_1 and two split queues of up to 128 entries. Queue 1 transmits
@@ -287,7 +290,7 @@ directly.
 
 ## Replay
 
-Before opening the device, the binary runs 46 deterministic traces
+Before opening the device, the binary runs 50 deterministic traces
 through the same setup, register initialization, exit loop and cleanup as
 the live path. The fixtures model the Linux x86-64 UAPI with synthetic
 file descriptors. They use real anonymous mappings and never send
@@ -318,7 +321,10 @@ console output, invalid output width and an unmapped I/O port.
 Five MMIO traces exercise a fifteen-access negotiation and reset,
 an invalid width, a register outside the window, a write to a read-only
 register and a premature DRIVER_OK. Readbacks must replace only the
-low four bytes of a poisoned payload. The separate Rust transport
+low four bytes of a poisoned payload. Four more traces check configuration
+reads of the MAC address, link state, MTU, guest CID and sector count,
+including preservation of unused bytes. They reject an unsupported width,
+an overrun and a write. The separate Rust transport
 differential compares 23,757 notifications and 15,116 completed chains
 against the same register package.
 
@@ -386,7 +392,7 @@ Exit 0 requires both live guests to pass. Exit 77 means that opening
 failed trace, allocation, output or live run. A successful replay alone
 gives no evidence that the host permits virtualization.
 
-All three builds passed the 46 traces on an unprivileged Linux
+All three builds passed the 50 traces on an unprivileged Linux
 x86-64 host and returned 77 on the live probe. The Rust probe reported
 permission denied opening `/dev/kvm` (errno 13). No permissions were
 changed. The sixteen pure unit tests passed in the evaluator.
