@@ -2014,20 +2014,33 @@ impl<'a> ScriptModule<'a> {
             oracle.unwrap();
             assert_eq!(actual.status, OK, "{line}");
             assert_eq!(actual.value, arity as u64, "{line}");
-            let mut remaining = expected;
+            const EITHER: &str = "either ";
+            let values = directives(expected);
+            assert_eq!(values.len(), arity, "{line}");
             for i in 0..arity {
-                let end = remaining.find(')').unwrap_or_else(|| panic!("{line}"));
+                let value = values[i].strip_suffix(')').unwrap();
+                if let Some(choices) = value.strip_prefix(EITHER) {
+                    // Huge grows may fail. Both engines must agree on the
+                    // result, which must be one of the permitted integers.
+                    let actual = results[i];
+                    assert_eq!(raw(&output[i]), actual, "{line}");
+                    assert!(
+                        directives(choices).into_iter().any(|choice| {
+                            raw(&literals.parse(choice.strip_suffix(')').unwrap())) == actual
+                        }),
+                        "{line}"
+                    );
+                    continue;
+                }
                 check_value(
                     literals,
                     store,
-                    &remaining[..=end],
+                    &format!("({}", values[i]),
                     output[i],
                     results[i],
                     line,
                 );
-                remaining = remaining[end + 1..].trim_start();
             }
-            assert!(remaining.is_empty(), "{line}");
         }
         if kind == EXHAUSTION {
             // Native and guest stack limits are independent.
@@ -3262,6 +3275,83 @@ fn moving_an_earlier_memory_preserves_live_aliases_and_trapping_copy_is_atomic()
 }
 
 #[test]
+fn memory64_address_and_table_ranges_cannot_wrap_into_live_storage() {
+    const MODULE: &str = r#"module
+        (memory 1)
+        (memory $first i64 1)
+        (memory $last i64 1)
+        (table i64 2 funcref)
+        (data (memory $first) (i64.const 0) "a")
+        (data (memory $last) (i64.const 0) "b")
+        (func (export "read") (result i32 i32)
+            i64.const 0 i32.load $first
+            i64.const 0 i32.load $last)
+        (func (export "store")
+            i64.const -1 i32.const 42 i32.store $last offset=1)
+        (func (export "offset")
+            i64.const 0 i32.const 42 i32.store $last offset=0xffff_ffff_ffff_0000)
+        (func (export "fill")
+            i64.const -1 i32.const 42 i64.const 2 memory.fill $last)
+        (func (export "table")
+            i64.const -1 ref.null func i64.const 2 table.fill))"#;
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    let mut module = ScriptModule::new(&literals.engine, MODULE, false);
+    for operation in ["store", "offset", "fill"] {
+        module.action(
+            &mut literals,
+            TRAP,
+            &format!(r#"(invoke "{operation}") {ACCESS})"#),
+        );
+    }
+    module.action(
+        &mut literals,
+        TRAP,
+        &format!(r#"(invoke "table") {TABLE_ACCESS})"#),
+    );
+    module.action(
+        &mut literals,
+        RETURN,
+        r#"(invoke "read") (i32.const 97) (i32.const 98))"#,
+    );
+}
+
+#[test]
+#[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
+fn upstream_memory64() {
+    run_scripts(&[
+        ("memory64/address64.wast", 4, 238, 0, 0),
+        ("memory64/align64.wast", 26, 48, 37, 46),
+        ("memory64/binary_leb128_64.wast", 1, 0, 0, 1),
+        ("memory64/bulk64.wast", 5, 65, 0, 0),
+        ("memory64/call_indirect64.wast", 1, 1, 0, 0),
+        ("memory64/endianness64.wast", 1, 68, 0, 0),
+        ("memory64/float_memory64.wast", 6, 84, 0, 0),
+        ("memory64/load64.wast", 1, 37, 47, 13),
+        ("memory64/memory64-imports.wast", 40, 30, 0, 0),
+        ("memory64/memory64.wast", 10, 45, 14, 0),
+        ("memory64/memory_copy64.wast", 33, 4353, 64, 0),
+        ("memory64/memory_copy_mixed.wast", 1, 36, 6, 0),
+        ("memory64/memory_fill64.wast", 11, 25, 64, 0),
+        ("memory64/memory_grow64.wast", 5, 49, 0, 0),
+        ("memory64/memory_init64.wast", 29, 154, 67, 0),
+        ("memory64/memory_redundancy64.wast", 1, 7, 0, 0),
+        ("memory64/memory_trap64.wast", 2, 170, 0, 0),
+        ("memory64/table64.wast", 12, 0, 2, 0),
+        ("memory64/table_copy64.wast", 52, 1675, 0, 0),
+        ("memory64/table_copy_mixed.wast", 1, 0, 3, 0),
+        ("memory64/table_fill64.wast", 1, 70, 9, 0),
+        ("memory64/table_get64.wast", 1, 10, 0, 0),
+        ("memory64/table_grow64.wast", 2, 25, 0, 0),
+        ("memory64/table_init64.wast", 44, 776, 67, 0),
+        ("memory64/table_set64.wast", 1, 18, 0, 0),
+        ("memory64/table_size64.wast", 1, 36, 0, 0),
+    ]);
+}
+
+#[test]
 #[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
 fn upstream_multi_memory() {
     run_scripts(&[
@@ -3687,6 +3777,7 @@ fn upstream_linking() {
 
 const SPECTEST: &str = "spectest";
 const MEMORY_SCRIPTS: &str = "multi-memory/";
+const WIDE_IMPORTS: &str = "memory64/memory64-imports.wast";
 const SPEC_HOST: &str = r#"module
     (memory (export "memory") 1 2)
     (table (export "table") 10 20 funcref)
@@ -3782,8 +3873,9 @@ fn run_scripts(files: &[(&str, usize, usize, usize, usize)]) {
         let mut current = None;
         let mut instances: HashMap<&str, ScriptModule<'_>> = HashMap::new();
         let mut registered: HashMap<&str, &str> = HashMap::new();
-        let memory_store = file.starts_with(MEMORY_SCRIPTS)
-            && (source.contains(SPECTEST) || source.contains(REGISTER));
+        let memory_store = file == WIDE_IMPORTS
+            || file.starts_with(MEMORY_SCRIPTS)
+                && (source.contains(SPECTEST) || source.contains(REGISTER));
         if memory_store {
             instances.insert(
                 SPECTEST,

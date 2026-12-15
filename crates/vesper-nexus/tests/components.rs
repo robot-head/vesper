@@ -183,10 +183,31 @@ mod reusable {
         hosts.destroy(b);
         let bytes = wat::parse_str(BLOB_PLUGIN).unwrap();
         assert_eq!(wasm_host(&bytes, u64::MAX).err(), Some(CONFIG));
-        assert_eq!(
-            wasm_host(&wat::parse_str(CTOR_NO_RUN).unwrap(), 1).err(),
-            Some(LINK_ERROR)
-        );
+    }
+
+    #[test]
+    fn constructor_only_components_run_before_export_lookup_and_rollback() {
+        for (text, expected) in [(CTOR_THEN_TRAP, UNREACHABLE), (CTOR_NO_RUN, LINK_ERROR)] {
+            let mut hosts = Hosts::new(text, 1);
+            assert_eq!(wasm_instantiate(&mut hosts.port, A, 0), Err(OUT_OF_FUEL));
+            // Both fixtures allocate the only slot. A leaked resource or
+            // tenant would change the next failure to RESOURCE or TENANT_BUSY.
+            for tenant in [A, A, B, A] {
+                assert!(matches!(
+                    hosts
+                        .engine
+                        .instantiate_with_fuel(&hosts.component, tenant, FUEL),
+                    Err(PluginError::Instantiate(_))
+                ));
+                assert_eq!(hosts.engine.shared().table.live_count(), 0);
+                assert_eq!(
+                    wasm_instantiate(&mut hosts.port, tenant, FUEL),
+                    Err(expected)
+                );
+            }
+            let mut empty = wasm_host(&wat::parse_str(text).unwrap(), 0).unwrap();
+            assert_eq!(wasm_instantiate(&mut empty, A, FUEL), Err(RESOURCE));
+        }
     }
 
     #[test]
@@ -523,8 +544,8 @@ const CTOR_NO_RUN: &str = r#"
 fn failed_instantiation_rolls_back_its_resources() {
     let (mut e, _) = engine();
     for text in [CTOR_THEN_TRAP, CTOR_NO_RUN] {
-        // The bounded plugin linker rejects a missing run export before
-        // starting the module. Neither fixture may populate host slots.
+        // One-shot calls reject missing exports before touching caller slots.
+        // The reusable host exercises startup and rollback separately.
         #[cfg(not(target_arch = "wasm32"))]
         {
             use vesper_nexus::interpreter::{BlobSlot, LINK_ERROR, wasm_plugin};
