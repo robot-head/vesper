@@ -575,6 +575,52 @@ fn handler_construction_without_rule_fails_closed() {
 }
 
 #[test]
+fn a_spliced_callee_and_generated_call_check_each_origin_independently() {
+    let mut h = host();
+    let site = InvocationSite::Source(APP);
+    let callee = h.begin_expansion(NET_MACRO, site, vec![]).unwrap();
+    let name = h
+        .finish_quotation(
+            callee.id,
+            &Quotation::new().token(claimed("@std/net::connect", CONNECT)),
+        )
+        .unwrap();
+    let call = h.begin_expansion(DERIVE_MACRO, site, vec![name]).unwrap();
+    let tokens = h
+        .finish_quotation(
+            call.id,
+            &Quotation::new().splice(call.splices[0]).text("()"),
+        )
+        .unwrap();
+    let fragment = h.resolve(tokens).unwrap();
+    let check = |callee_grants, call_grants| {
+        let policies = PolicySet::new()
+            .macro_policy(emits(NET_MACRO, callee_grants))
+            .macro_policy(emits(DERIVE_MACRO, call_grants))
+            .ceiling(ceiling(APP, vec![exact(net())]));
+        check_authority(h.session(), fragment.clone(), &graph(), &policies)
+    };
+    let granted = vec![exact(net())];
+    for (first, second, denied) in [
+        (vec![], granted.clone(), callee.id),
+        (granted.clone(), vec![], call.id),
+    ] {
+        let rejected = check(first, second).unwrap_err();
+        assert!(matches!(
+            &rejected.violations[..],
+            [Violation::Exceeds { expansion, requirement, .. }]
+                if *expansion == denied && *requirement == net()
+        ));
+    }
+    let accepted = check(granted.clone(), granted).unwrap();
+    assert_eq!(accepted.audit.operations.len(), 1);
+    assert_eq!(
+        accepted.audit.operations[0].expansions,
+        vec![callee.id, call.id]
+    );
+}
+
+#[test]
 fn generated_call_of_spliced_caller_global_is_attributed_to_the_macro() {
     let gate = |build: fn(&Expansion) -> Quotation| {
         let mut h = host();

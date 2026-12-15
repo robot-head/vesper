@@ -2,6 +2,75 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 source tokens and generated frames (#7802)
+
+**Owner review required for the manuscript and matrix changes.** At
+`c243ebd6c` the chapter audit passed 986 theorems and bootstrap replay
+passed 840. The `698325d96` bootstrap also rejected the misplaced Forge
+registration described below. The `89728332e` Stage 2 build, 22 guest
+tests, 11 CLI controls and 19 authority tests passed. Its command
+arity checks now use the same input lists as the usage text.
+
+The parser distinguishes names already mapped to symbols from source
+ranges passed to the interner. A combined CLI build caught a collision
+on the short variant name `Source`. After renaming the variants, the
+CLI built and the isolated token replay reached 7,280 declarations,
+13 theorems and all 47 required dependencies. The only axioms were
+`propext`, `Classical.choice` and `Quot.sound`, with no macro markers.
+This assumes valid token spans and correct runtime slicing.
+
+Lean rejected the generic affine and nested generator fixtures because
+the frame's integer state initializer was emitted with type `T`. Using
+the instantiated record field type for an integer literal allowed both
+executables to compile and evaluate to 42 in both optimization modes
+with the rebuilt CLI. All 12 targeted CLI tests, 22 guest tests, 20
+authority tests and 9 grammar tests passed. Stage 2 lint reported
+2,070 findings across 86 inputs with 80 partial analyses. The targeted
+changes added no diagnostics. Bootstrap replay at `89728332e` passed
+910 theorems. CI on that revision failed the expected refusal stage
+for mixed slice overlap in `stage2_native_objects`. The executable
+qualification remains open.
+
+```text
+env VESPER_LEAN=LEAN VESPER_CLI_WASM=CLI.wasm WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-cli-tests --test verify_extract_cli -- generic_generator_state_is_integer --exact
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
+```
+
+The native build of `3ed21a0fb` with
+`bazel build //:vesper_shipped_compiler --jobs=1` refused six of
+30,514 definitions during object generation. The affected operations
+were arena specialization, place construction, argument conflict
+checking, cut joins, path overlap and index resolution. The native
+compiler and dependent executable checks remain outstanding.
+
+## Chapter 1 prediction certificates (#7802)
+
+**Owner review requested for all manuscript changes**, including §2.2,
+Appendix A.1, the review tracker and this record.
+
+`aspect manuscript grammar-evidence -- LEAN` exports the encoded grammar,
+FIRST and FOLLOW facts, and the replayed decision table from the
+`vesper-syntax` unit test. Use an absolute path to Lean 4.35.0.
+The task checks theorem dependencies, replays the kernel and runs the
+checker over those data. It fails if no certificate is produced.
+
+The integrated Aspect task passed with the same certificate digest as
+the isolated run. In isolation, all nine LL(2) tests passed. The
+checker accepted 701 production rows with 32,938 FIRST words, 112,806
+FOLLOW words and 74,312 decisions. It rejected missing FIRST and FOLLOW
+facts, a missing selector, changed alternatives and an extra key. Lean
+matched all 170 Rust outcomes for empty, nested, truncated and invalid
+inputs across the tested budgets. The export SHA-256 was
+`5f99341e0e066c2b58ce6e15413abf31dab18ed493c6321ad042cd9743ad0306`.
+Kernel replay of 16 theorems reached 322 declarations with no macro
+markers and only `propext`, `Classical.choice` and `Quot.sound`.
+
+The proof is universal over tables that pass the finite checker.
+Checking the concrete data and comparing executions do not prove the
+Rust serializer, fixed-point implementation or production parser
+correct. The printed shorthand, contextual classifications and error
+recovery still need full correspondence proofs.
+
 ## Chapter 1 mutable interner and UTF-8 extraction (#7802)
 
 **Owner review requested** for the string extraction description, evidence
@@ -121,6 +190,24 @@ env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2
 aspect manuscript test
 aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
+```
+
+## Chapter 1 Forge requirement dispatch (#7802)
+
+**Owner review requested** for the dispatch description, evidence matrix, gap 22 and this record.
+
+The two origin and requirement loops now live in `dispatch_requirements` in `crates/vesper-forge/vesper/src/gate.ves`. The isolated Aspect check verified optimized and unoptimized extraction, rejected a changed branch and a changed argument at the production call site, and checked theorem dependencies. Two Stage 2 builds emitted identical Forge Lean source (SHA-256 `c74b05595a544dceadf7e6669804b4d39decfa0aa5ee3413d5e3ef9105306cbc`). Lean 4.35.0 kernel replay checked 1,703 constants across 74 Forge theorems with no macro markers and only `propext`, `Classical.choice` and `Quot.sound`. The proof assumes a complete key list, correctly encoded records and origins, representable lengths, present grant tables and complete paths within the expansion count. It covers the extracted dispatch. Calling it for every applicable operation and supplying those inputs are separate obligations.
+
+The native compiler and Stage 2 Wasm CLI emitted identical x86-64 objects (SHA-256 `4a1754612f124ccf2a9e6fce99dca01a926dbd597ccc8155ba71dc29f191d0ee`). The generated Rust binding matched the checked-in file. All 20 authority integration tests passed against the native object, including separate denials at the two origins of a generated call with a spliced callee. Rust formatting, the Clippy driver and Vesper formatting passed. Changing the denial buffer emptiness check to `is_empty` resolved L0615. Stage 2 lint reported zero diagnostics with partial analysis.
+
+Use the requirement reporting commands below and compare the two library builds with these commands.
+
+```
+vesper build --lib --lib-name forge --target x86_64-unknown-linux-gnu crates/vesper-forge/vesper -o forge-native.o --rust-binding forge-binding.rs
+wasmtime run --dir . CLI.wasm build --lib --target x86_64-unknown-linux-gnu --lib-name forge crates/vesper-forge/vesper -o forge-stage.o --interface forge-stage.json
+cmp forge-native.o forge-stage.o
+cmp forge-binding.rs crates/vesper-forge/port/binding.rs
+wasmtime run --dir . CLI.wasm lint crates/vesper-forge/vesper/src/gate.ves --json
 ```
 
 ## Chapter 1 Forge requirement ordering (#7802)

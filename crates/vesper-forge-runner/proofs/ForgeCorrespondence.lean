@@ -1452,4 +1452,466 @@ theorem order_coverage (stop : SearchResume) (exhausted : OrderResume) (reqs sor
     rw [show firstRecord.toNat.toUInt64 = firstRecord from rfl] at packed
     rw [packed]
 
+-- Both copy loops take three blocks per word. Their initial bounds fit
+-- in a machine word, so the permission reserve covers both loops together.
+abbrev copyStride : Nat := 3
+
+theorem denial_fuel (k f : Nat) (exhausted : DenialCopy) (i n : UInt64) (d o x : Words)
+    (enough : n.toNat - i.toNat < k) :
+    «$block_check_requirement_28$fuel» (f + copyStride * k) i n d o x =
+      some (copyDenials exhausted k i n d o) := by
+  induction k generalizing i o with
+  | zero => omega
+  | succ k ih =>
+    rw [Nat.mul_succ, ← Nat.add_assoc, copyDenials]
+    simp only [«open_$block_check_requirement_28», «open_$block_check_requirement_29»,
+      «open_$block_check_requirement_30», «open_$block_check_requirement_31», Id.run, pure,
+      «$block_check_requirement_28$fuel», «$block_check_requirement_29$fuel»,
+      «$block_check_requirement_30$fuel», «$block_check_requirement_31$fuel», decide_eq_true_eq]
+    split
+    · rename_i more
+      apply ih
+      rw [index_next more]
+      rw [UInt64.lt_iff_toNat_lt] at more
+      omega
+    · rfl
+
+abbrev copyReserve : Nat := copyStride * 2^64
+
+theorem denial_complete (f : Nat) (i n : UInt64) (d o x : Words) (enough : copyReserve ≤ f) :
+    «$block_check_requirement_28$fuel» f i n d o x = some (finishDenials i n d o) := by
+  have fits : copyStride * (n.toNat + 1) ≤ f := by
+    have := UInt64.toNat_lt n
+    unfold copyReserve copyStride at *
+    omega
+  rw [← Nat.sub_add_cancel fits]
+  exact denial_fuel _ _ _ _ _ _ _ _ (by omega)
+
+theorem witness_fuel (k f : Nat) (exhausted : WitnessCopy) (i n first : UInt64)
+    (d o reqs x : Words) (enough : n.toNat - i.toNat < k) (reserve : copyReserve ≤ f) :
+    «$block_check_requirement_24$fuel» (f + copyStride * k) i n first d o reqs x =
+      some (copyWitness exhausted k i n first d o reqs) := by
+  induction k generalizing i o with
+  | zero => omega
+  | succ k ih =>
+    rw [Nat.mul_succ, ← Nat.add_assoc, copyWitness]
+    simp only [«open_$block_check_requirement_24», «open_$block_check_requirement_25»,
+      «open_$block_check_requirement_26», «open_$block_check_requirement_27», Id.run, pure,
+      «$block_check_requirement_24$fuel», «$block_check_requirement_25$fuel»,
+      «$block_check_requirement_26$fuel», «$block_check_requirement_27$fuel», decide_eq_true_eq]
+    split
+    · rename_i more
+      apply ih
+      rw [index_next more]
+      rw [UInt64.lt_iff_toNat_lt] at more
+      omega
+    · apply denial_complete
+      omega
+
+theorem witness_complete (f : Nat) (i n first : UInt64) (d o reqs x : Words)
+    (enough : copyReserve + copyReserve ≤ f) :
+    «$block_check_requirement_24$fuel» f i n first d o reqs x =
+      some (finishWitness i n first d o reqs) := by
+  have fits : copyStride * (n.toNat + 1) ≤ copyReserve := by
+    have := UInt64.toNat_lt n
+    unfold copyReserve copyStride
+    omega
+  rw [← Nat.sub_add_cancel (show copyStride * (n.toNat + 1) ≤ f by omega)]
+  exact witness_fuel _ _ _ _ _ _ _ _ _ _ (by omega) (by omega)
+
+theorem decision_fuel (f : Nat) (a pos op origin : UInt64) (d o reqs x : Words)
+    (enough : grantReserve ≤ f) :
+    «$block_check_requirement_13$fuel» (f + reportCost) a pos d op origin o reqs x =
+      some (decisionReport a pos d op origin o reqs) := by
+  simp only [decisionReport, «open_$block_check_requirement_13», «open_$block_check_requirement_20»,
+    «open_$block_check_requirement_21», «open_$block_check_requirement_22», Id.run, pure,
+    «$block_check_requirement_13$fuel», «$block_check_requirement_20$fuel»,
+    «$block_check_requirement_21$fuel», «$block_check_requirement_22$fuel»]
+  split
+  · rfl
+  · apply witness_complete
+    exact Nat.le_trans (by decide : copyReserve + copyReserve ≤ grantReserve) enough
+
+theorem policy_fuel (f : Nat) (x : Words) (exhausted : PolicyResume)
+    (i n a pos op origin : UInt64) (c d o reqs : Words) (real : 0 < c.size.toUInt64)
+    (r : Nat) (room : i.toNat + r = n.toNat) (enough : grantReserve ≤ f) :
+    «$block_check_requirement_1$fuel» (f + finalCost + policyStride * r) i n a pos c d op origin o reqs x =
+      some (policyRun exhausted (r + 1) i n a pos c d op origin o reqs x) := by
+  have budget : GrantsFit x f := fun b => Nat.le_trans (all_grants_fit x b) enough
+  induction r generalizing i d with
+  | zero =>
+    have last : ¬ i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    simp only [policyRun, checkBlock, «open_$block_check_requirement_1», Id.run, pure,
+      «$block_check_requirement_1$fuel», last, decide_false, Bool.false_eq_true, ↓reduceIte]
+    erw [executable_root _ _ _ _ _ _ _ _ _ real, root_step f x budget _ _ _ _ _ _ _ _ real]
+    exact decision_fuel f _ _ _ _ _ _ _ _ enough
+  | succ r ih =>
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have nextBudget : GrantsFit x (f + finalCost + policyStride * r) := by
+      intro b
+      have := budget b
+      omega
+    rw [Nat.mul_succ, ← Nat.add_assoc, policy_step _ x nextBudget _ _ _ _ _ _ _ _ _ _ more,
+      policyRun, executable_step _ _ _ _ _ _ _ _ _ _ _ _ more]
+    exact ih (i + 1) _ (by rw [index_next more]; omega)
+
+def checkReserve := grantReserve + finalCost + policyStride * 2^64 + requirementEntryCost
+
+theorem requirement_fuel (f : Nat) (x : Words) (exhausted : PolicyResume)
+    (pos op origin : UInt64) (c d o reqs : Words) (positive : 0 < c.size)
+    (fits : c.size < 2^64) (enough : checkReserve ≤ f) :
+    «check_requirement$fuel» f x reqs pos op origin c d o =
+      some (runRequirement exhausted x reqs pos op origin c d o) := by
+  have size : c.size.toUInt64.toNat = c.size := by simpa [Nat.toUInt64_eq] using Nat.mod_eq_of_lt fits
+  have real : 0 < c.size.toUInt64 := by rw [UInt64.lt_iff_toNat_lt, UInt64.toNat_zero, size]; exact positive
+  unfold checkReserve policyStride at enough
+  let spare := f - (finalCost + policyStride * c.size + requirementEntryCost)
+  have cost : f = requirementFuel spare c := by
+    unfold requirementFuel spare policyStride
+    omega
+  rw [cost]
+  simp only [runRequirement, open_check_requirement, «open_$block_check_requirement_0»,
+    requirementFuel, «check_requirement$fuel», «$block_check_requirement_0$fuel»,
+    UInt64.add_zero, Id.run, pure]
+  exact policy_fuel spare x exhausted 0 c.size.toUInt64 (sq reqs pos) pos op origin c #[] o reqs
+    real c.size (by simp [size]) (by
+      apply Nat.le_sub_of_add_le
+      rw [← Nat.add_assoc, ← Nat.add_assoc]
+      exact Nat.le_trans (Nat.add_le_add_right (Nat.add_le_add_left
+        (Nat.mul_le_mul_left policyStride (Nat.le_of_lt fits)) _) _) enough)
+
+-- An operation checks every selected record at every recorded origin.
+-- Any denial grows the report. Later checks cannot undo that growth.
+def Marks (before after : Words) (ok : Prop) : Prop :=
+  (after = before ↔ ok) ∧ (after = before ∨ before.size < after.size)
+
+theorem marks_then {a b c : Words} {p q : Prop} (first : Marks a b p) (next : Marks b c q) :
+    Marks a c (p ∧ q) := by
+  unfold Marks at *
+  obtain ⟨left, same | more⟩ := first
+  · subst b
+    exact ⟨by simp [left.mp rfl, next.1], next.2⟩
+  · have no : ¬p := fun ok => by rw [left.mpr ok] at more; omega
+    have grows : a.size < c.size := by
+      rcases next.2 with eq | gt
+      · rwa [eq]
+      · omega
+    exact ⟨⟨fun h => by rw [h] at grows; omega, fun h => (no h.1).elim⟩, Or.inr grows⟩
+
+theorem decision_grows (a pos op origin : UInt64) (d o reqs : Words) :
+    let after := (decisionReport a pos d op origin o reqs).2.2
+    after = o ∨ o.size < after.size := by
+  simp only [decisionReport, «open_$block_check_requirement_13», «open_$block_check_requirement_20»,
+    «open_$block_check_requirement_21», «open_$block_check_requirement_22», Id.run, pure]
+  split
+  · exact Or.inl rfl
+  · exact Or.inr (Nat.lt_of_lt_of_le (by simp; omega) (finish_witness_state _ _ _ _ _ _).2)
+
+theorem policy_grows (x : Words) (exhausted : PolicyResume)
+    (i n a pos op origin : UInt64) (c d o reqs : Words) (real : 0 < c.size.toUInt64)
+    (r : Nat) (room : i.toNat + r = n.toNat) :
+    let after := (policyRun exhausted (r + 1) i n a pos c d op origin o reqs x).2.2
+    after = o ∨ o.size < after.size := by
+  induction r generalizing i d with
+  | zero =>
+    have last : ¬ i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    simp only [policyRun, checkBlock, «open_$block_check_requirement_1», Id.run, pure,
+      last, decide_false, Bool.false_eq_true, ↓reduceIte]
+    rw [executable_root _ _ _ _ _ _ _ _ _ real]
+    exact decision_grows _ _ _ _ _ _ _
+  | succ r ih =>
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    rw [policyRun, executable_step _ _ _ _ _ _ _ _ _ _ _ _ more]
+    exact ih _ _ (by rw [index_next more]; omega)
+
+structure AuthorityTable where
+  effect : UInt64 → UInt64
+  policies : UInt64 → Grants
+  ceiling : UInt64 → Grants
+  parents : UInt64 → List UInt64
+
+def AuthorityTable.permits (t : AuthorityTable) (id a : UInt64) : Prop :=
+  matchesAuthority (t.ceiling id) a (t.effect a) ∧
+    ∀ p ∈ id :: t.parents id, matchesAuthority (t.policies p) a (t.effect a)
+
+structure Recorded (t : AuthorityTable) (x : Words) (rows : Array ExpansionRow)
+    (id a : UInt64) : Prop where
+  links : ParentPath rows id (id :: t.parents id)
+  room : (id :: t.parents id).length ≤ rows.size
+  macros : ∀ p ∈ id :: t.parents id, Located x rows p a (t.effect a) .macroPolicy (t.policies p)
+  caller : Located x rows id a (t.effect a) .callerCeiling (t.ceiling id)
+
+theorem marks_record {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow}
+    (tab : ExpansionTable x rows) (id pos op origin : UInt64) (scratch d o reqs : Words)
+    (exhausted : PolicyResume) (valid : Recorded t x rows id (sq reqs pos)) :
+    let c := (ancestorChain x id scratch).2
+    Marks o (runRequirement exhausted x reqs pos op origin c d o).2.2 (t.permits id (sq reqs pos)) := by
+  let c := (ancestorChain x id scratch).2
+  have path := recorded_path tab valid.links valid.room scratch
+  have size : c.size = (id :: t.parents id).length := by rw [← path]; simp [c]
+  have fit := UInt64.toNat_lt (wd x chainCount)
+  rw [expansion_size tab] at fit
+  have bound := Nat.lt_of_le_of_lt valid.room fit
+  have count : c.size.toUInt64.toNat = c.size := by
+    simpa [Nat.toUInt64_eq] using Nat.mod_eq_of_lt (show c.size < 2^64 by omega)
+  have real : 0 < c.size.toUInt64 := by
+    rw [UInt64.lt_iff_toNat_lt, UInt64.toNat_zero, count, size]
+    simp
+  refine ⟨unchanged_output tab valid.links valid.room pos op origin scratch d o reqs exhausted
+    t.policies (t.ceiling id) valid.macros valid.caller, ?_⟩
+  simp only [runRequirement, open_check_requirement, «open_$block_check_requirement_0»,
+    UInt64.add_zero, Id.run, pure]
+  exact policy_grows x exhausted 0 c.size.toUInt64 (sq reqs pos) pos op origin c #[] o reqs
+    real c.size (by simp [count])
+
+abbrev DispatchResult := Unit × Words × Words × Words
+abbrev OriginResume := UInt64 → UInt64 → Words → Words → UInt64 → Words → Words →
+  Words → UInt64 → Words → DispatchResult
+abbrev RecordResume := UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → Words → Words →
+  UInt64 → Words → Words → Words → UInt64 → Words → DispatchResult
+
+def runRecords (stop : RecordResume) (policy : PolicyResume) (resume : OriginResume) :
+    Nat → RecordResume
+  | 0 => stop
+  | r + 1 =>
+    let more := «open_$block_dispatch_requirements_7» (runRecords stop policy resume r)
+    let check := «open_$block_dispatch_requirements_5» (runRequirement policy) more
+    let next := «open_$block_dispatch_requirements_6» («open_$block_dispatch_requirements_8» resume)
+    «open_$block_dispatch_requirements_4» check next
+
+theorem all_records {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow}
+    (tab : ExpansionTable x rows) (stop : RecordResume) (policy : PolicyResume)
+    (resume : OriginResume) (id i j limit n op row : UInt64)
+    (scratch d order o reqs : Words) (positions : List UInt64) (later : Prop)
+    (room : i.toNat + positions.length = limit.toNat)
+    (read : ∀ k p, positions[k]? = some p → order[i.toNat + k]? = some p)
+    (valid : ∀ p ∈ positions, Recorded t x rows id (sq reqs p))
+    (next : ∀ c d out, Marks out (resume (j + 1) n c d op order out reqs row x).2.2.2 later) :
+    let c := (ancestorChain x id scratch).2
+    let run := runRecords stop policy resume (positions.length + 1)
+    Marks o (run i j limit n j c d op order o reqs row x).2.2.2
+      ((∀ p ∈ positions, t.permits id (sq reqs p)) ∧ later) := by
+  induction positions generalizing i d o with
+  | nil =>
+    have done : ¬ i < limit := by simp [UInt64.lt_iff_toNat_lt, ← room]
+    simp only [List.length_nil, runRecords, «open_$block_dispatch_requirements_4»,
+      «open_$block_dispatch_requirements_6», «open_$block_dispatch_requirements_8»,
+      Id.run, pure, done, decide_false, Bool.false_eq_true, ↓reduceIte]
+    simpa using next (ancestorChain x id scratch).2 d o
+  | cons p rest ih =>
+    simp only [List.length_cons] at room ⊢
+    have more : i < limit := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have head : sq order i = p := word_present (by simpa using read 0 p (by simp))
+    have check := marks_record tab id p op j scratch d o reqs policy (valid p (by simp))
+    let result := runRequirement policy x reqs p op j (ancestorChain x id scratch).2 d o
+    have tail := ih (i + 1) result.2.1 result.2.2 (by rw [index_next more]; omega) (by
+        intro k v h
+        rw [index_next more, show i.toNat + 1 + k = i.toNat + (k + 1) by omega]
+        exact read (k + 1) v (by simpa)) (fun q h => valid q (by simp [h]))
+    rw [runRecords]
+    simp only [«open_$block_dispatch_requirements_4», «open_$block_dispatch_requirements_5»,
+      «open_$block_dispatch_requirements_7», Id.run, pure, more, decide_true, ↓reduceIte, head]
+    simpa only [List.forall_mem_cons, and_assoc] using marks_then check tail
+
+def runOrigins (done : OriginResume) (stop : RecordResume) (policy : PolicyResume) :
+    Nat → OriginResume
+  | 0 => done
+  | k + 1 => fun j n c d op order =>
+    let next := runOrigins done stop policy k
+    let records := runRecords stop policy next (order.size + 1)
+    let begin := «open_$block_dispatch_requirements_2» ancestorChain records
+    «open_$block_dispatch_requirements_1» begin «open_$block_dispatch_requirements_3» j n c d op order
+
+def firstOrigin : UInt64 := 6
+
+theorem all_origins {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow}
+    (tab : ExpansionTable x rows) (done : OriginResume) (stop : RecordResume)
+    (policy : PolicyResume) (j n op row : UInt64) (c d order o reqs : Words)
+    (fits : order.size < 2^64) (origins : List UInt64) (room : j.toNat + origins.length = n.toNat)
+    (read : ∀ k id, origins[k]? = some id → x[row.toNat + firstOrigin.toNat + (j.toNat + k)]? = some id)
+    (valid : ∀ id ∈ origins, ∀ p ∈ order.toList, Recorded t x rows id (sq reqs p)) :
+    let run := runOrigins done stop policy (origins.length + 1)
+    Marks o (run j n c d op order o reqs row x).2.2.2
+      (∀ id ∈ origins, ∀ p ∈ order.toList, t.permits id (sq reqs p)) := by
+  induction origins generalizing j c d o with
+  | nil =>
+    have ended : ¬ j < n := by simp [UInt64.lt_iff_toNat_lt, ← room]
+    simp only [List.length_nil, runOrigins, «open_$block_dispatch_requirements_1»,
+      «open_$block_dispatch_requirements_3», Id.run, pure, ended, decide_false, Bool.false_eq_true, ↓reduceIte]
+    simp [Marks]
+  | cons id rest ih =>
+    simp only [List.length_cons] at room ⊢
+    have more : j < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have head : wd x (row + firstOrigin + j) = id := by
+      have present := read 0 id (by simp)
+      simp only [Nat.add_zero] at present
+      have within := (Array.getElem?_eq_some_iff.mp present).choose
+      have length := tab.fits
+      apply word_present
+      rwa [UInt64.toNat_add, UInt64.toNat_add, Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+    have next := all_records tab stop policy (runOrigins done stop policy (rest.length + 1))
+      id 0 j order.size.toUInt64 n op row c d order o reqs order.toList
+      (∀ e ∈ rest, ∀ p ∈ order.toList, t.permits e (sq reqs p))
+      (by simp [Nat.toUInt64_eq, Nat.mod_eq_of_lt fits]) (by simp) (valid id (by simp)) (by
+        intro c' d' out
+        exact ih (j + 1) c' d' out (by rw [index_next more]; omega) (by
+          intro k v h
+          rw [index_next more, show j.toNat + 1 + k = j.toNat + (k + 1) by omega]
+          exact read (k + 1) v (by simpa)) (fun e h => valid e (by simp [h])))
+    rw [runOrigins]
+    simp only [«open_$block_dispatch_requirements_1», «open_$block_dispatch_requirements_2»,
+      Id.run, pure, more, decide_true, ↓reduceIte, ← show firstOrigin = 6 from rfl, head]
+    simpa only [List.forall_mem_cons, Array.length_toList] using next
+
+def dispatch (done : OriginResume) (stop : RecordResume) (policy : PolicyResume)
+    (x reqs order : Words) (op row n : UInt64) (c d o : Words) : DispatchResult :=
+  open_dispatch_requirements
+    («open_$block_dispatch_requirements_0» (runOrigins done stop policy (n.toNat + 1)))
+    x reqs order op row n c d o
+
+abbrev recordStride : Nat := 3
+abbrev recordExit : Nat := 3
+
+theorem records_fuel (f : Nat) (x : Words) (stop : RecordResume) (policy : PolicyResume)
+    (resume : OriginResume) (i j limit n op row : UInt64)
+    (c d order o reqs : Words) (r : Nat) (room : i.toNat + r = limit.toNat)
+    (real : 0 < r → 0 < c.size ∧ c.size < 2^64) (enough : checkReserve ≤ f)
+    (next : ∀ d o, «$block_dispatch_requirements_1$fuel» f (j + 1) n c d op order o reqs row x =
+      some (resume (j + 1) n c d op order o reqs row x)) :
+    «$block_dispatch_requirements_4$fuel» (f + recordExit + recordStride * r)
+      i j limit n j c d op order o reqs row x =
+      some (runRecords stop policy resume (r + 1) i j limit n j c d op order o reqs row x) := by
+  induction r generalizing i d o with
+  | zero =>
+    have done : ¬ i < limit := by rw [UInt64.lt_iff_toNat_lt]; omega
+    simp only [runRecords, «open_$block_dispatch_requirements_4», «open_$block_dispatch_requirements_6»,
+      «open_$block_dispatch_requirements_8», «$block_dispatch_requirements_4$fuel»,
+      «$block_dispatch_requirements_6$fuel», «$block_dispatch_requirements_8$fuel»,
+      Id.run, pure, done, decide_false, Bool.false_eq_true, ↓reduceIte]
+    exact next _ _
+  | succ r ih =>
+    have more : i < limit := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have bounds := real (by omega)
+    rw [Nat.mul_succ, ← Nat.add_assoc, runRecords]
+    have check := requirement_fuel (f + recordExit + recordStride * r + 1) x policy
+      (sq order i) op j c d o reqs bounds.1 bounds.2 (by omega)
+    simp only [«open_$block_dispatch_requirements_4», «open_$block_dispatch_requirements_5»,
+      «open_$block_dispatch_requirements_7», «$block_dispatch_requirements_4$fuel»,
+      «$block_dispatch_requirements_5$fuel», «$block_dispatch_requirements_7$fuel»,
+      Id.run, pure, more, decide_true, ↓reduceIte, check, Option.bind_eq_bind, Option.bind_some]
+    exact ih (i + 1) _ _ (by rw [index_next more]; omega) (fun _ => bounds)
+
+abbrev originExit : Nat := 2
+abbrev originStart : Nat := 2
+
+def originStride (order : Words) : Nat := recordExit + recordStride * order.size + originStart
+
+theorem origins_fuel (f : Nat) (x : Words) (done : OriginResume) (stop : RecordResume)
+    (policy : PolicyResume) (j n op row : UInt64) (c d order o reqs : Words) (r : Nat)
+    (room : j.toNat + r = n.toNat) (fits : order.size < 2^64)
+    (real : ∀ i, j ≤ i → i < n → ∀ scratch, 0 < order.size →
+      let path := (ancestorChain x (wd x (row + firstOrigin + i)) scratch).2
+      0 < path.size ∧ path.size < 2^64)
+    (checks : checkReserve ≤ f) (parents : ancestorFuel x ≤ f) :
+    «$block_dispatch_requirements_1$fuel» (f + originExit + originStride order * r)
+      j n c d op order o reqs row x =
+      some (runOrigins done stop policy (r + 1) j n c d op order o reqs row x) := by
+  induction r generalizing j c d o with
+  | zero =>
+    have ended : ¬ j < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    simp only [Nat.mul_zero, Nat.add_zero, runOrigins, «open_$block_dispatch_requirements_1», «open_$block_dispatch_requirements_3»,
+      «$block_dispatch_requirements_1$fuel», «$block_dispatch_requirements_3$fuel»,
+      Id.run, pure, ended, decide_false, Bool.false_eq_true, ↓reduceIte]
+  | succ r ih =>
+    have more : j < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    let left := f + originExit + originStride order * r
+    let inner := left + recordExit + recordStride * order.size
+    have cost : f + originExit + originStride order * (r + 1) = inner + originStart := by
+      rw [Nat.mul_succ, ← Nat.add_assoc]
+      simp [inner, left, originStride, Nat.add_assoc]
+    let id := wd x (row + firstOrigin + j)
+    have chain : «chain$fuel» inner x id c = some (ancestorChain x id c) := by
+      rw [← Nat.sub_add_cancel (show ancestorFuel x ≤ inner by unfold inner left; omega)]
+      exact (emitted_chain _ _ _ _).1
+    have records := records_fuel left x stop policy (runOrigins done stop policy (r + 1))
+      0 j order.size.toUInt64 n op row (ancestorChain x id c).2 d order o reqs order.size
+      (by simp [Nat.toUInt64_eq, Nat.mod_eq_of_lt fits]) (real j (by exact UInt64.le_refl _) more c)
+      (by unfold left; omega) (by
+        intro d' o'
+        exact ih (j + 1) _ d' o' (by rw [index_next more]; omega)
+          (fun i ge lt => real i (by
+            rw [UInt64.le_iff_toNat_le, index_next more] at ge
+            rw [UInt64.le_iff_toNat_le]; omega) lt))
+    rw [cost, runOrigins]
+    simp only [«open_$block_dispatch_requirements_1», «open_$block_dispatch_requirements_2»,
+      «$block_dispatch_requirements_1$fuel», «$block_dispatch_requirements_2$fuel»,
+      Id.run, pure, more, decide_true, ↓reduceIte, ← show firstOrigin = 6 from rfl, ← show id =
+        wd x (row + firstOrigin + j) from rfl, chain, Option.bind_eq_bind, Option.bind_some]
+    exact records
+
+abbrev dispatchEntry : Nat := 2
+
+def dispatchFuel (x order : Words) (n : UInt64) :=
+  checkReserve + ancestorFuel x + originExit + originStride order * n.toNat + dispatchEntry
+
+theorem dispatch_authorities {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow}
+    (tab : ExpansionTable x rows) (done : OriginResume) (stop : RecordResume)
+    (policy : PolicyResume) (search : SearchResume) (sort : OrderResume)
+    (n op row : UInt64) (c d sorted scratch o reqs : Words)
+    (fits : sorted.size < 2^64) (origins keys : List UInt64) (room : origins.length = n.toNat)
+    (read : ∀ k id, origins[k]? = some id → x[row.toNat + firstOrigin.toNat + k]? = some id)
+    (count : (sq reqs countField).toNat = keys.length)
+    (encoded : PackedRecords reqs firstRecord.toNat keys) (size : reqs.size < 2^64)
+    (complete : ∀ a ∈ keys, a ∈ sorted.toList)
+    (valid : ∀ id ∈ origins, ∀ a ∈ keys, Recorded t x rows id a) :
+    let order := (ordered search sort reqs sorted scratch).2
+    let run := dispatch done stop policy x reqs order op row n c d o
+    «dispatch_requirements$fuel» (dispatchFuel x order n) x reqs order op row n c d o = some run ∧
+      (run.2.2.2 = o ↔ ∀ id ∈ origins, ∀ a ∈ keys, t.permits id a) := by
+  let order := (ordered search sort reqs sorted scratch).2
+  have coverage (a : UInt64) : a ∈ order.toList.map (sq reqs) ↔ a ∈ keys := by
+    rw [order_coverage search sort reqs sorted scratch keys count encoded size fits]
+    exact ⟨And.right, fun h => ⟨complete _ h, h⟩⟩
+  have small : order.size < 2^64 := by
+    rw [← Array.length_toList, (emitted_order search sort 0 reqs sorted scratch fits).2]
+    exact Nat.lt_of_le_of_lt (List.length_filterMap_le _ _) (by simpa using fits)
+  have trace := all_origins tab done stop policy 0 n op row c d order o reqs small origins
+    (by simp [room]) (by simpa using read) (by
+      intro id present p hp
+      exact valid id present _ ((coverage _).mp (List.mem_map.mpr ⟨p, hp, rfl⟩)))
+  rw [room] at trace
+  constructor
+  · have real : ∀ i : UInt64, 0 ≤ i → i < n → ∀ z, 0 < order.size →
+        let path := (ancestorChain x (wd x (row + firstOrigin + i)) z).2
+        0 < path.size ∧ path.size < 2^64 := by
+      intro i _ lt z nonempty
+      have within : i.toNat < origins.length := by rwa [room, ← UInt64.lt_iff_toNat_lt]
+      have present := read i.toNat origins[i.toNat] (by simp)
+      have head : wd x (row + firstOrigin + i) = origins[i.toNat] := by
+        have field := (Array.getElem?_eq_some_iff.mp present).choose
+        have length := tab.fits
+        apply word_present
+        rwa [UInt64.toNat_add, UInt64.toNat_add, Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+      have selected : sq reqs order[0] ∈ keys := (coverage _).mp <|
+        List.mem_map.mpr ⟨_, by simp, rfl⟩
+      have encodedPath := valid _ (List.getElem_mem within) _ selected
+      have path := recorded_path tab encodedPath.links encodedPath.room z
+      have fit := UInt64.toNat_lt (wd x chainCount)
+      rw [expansion_size tab] at fit
+      have bound := Nat.lt_of_le_of_lt encodedPath.room fit
+      rw [head]
+      rw [← path] at bound
+      have positive := congrArg List.length path
+      simp at positive bound
+      constructor <;> omega
+    exact origins_fuel (checkReserve + ancestorFuel x) x done stop policy 0 n op row c d order o reqs
+      n.toNat (by simp) small real (by omega) (by omega)
+  refine trace.1.trans ?_
+  constructor
+  · intro accepted id present a ha
+    obtain ⟨p, hp, rfl⟩ := List.mem_map.mp ((coverage a).mpr ha)
+    exact accepted id present p hp
+  · intro accepted id present p hp
+    exact accepted id present _ ((coverage _).mp (List.mem_map.mpr ⟨p, hp, rfl⟩))
+
 end Vesper.ForgeCorrespondence

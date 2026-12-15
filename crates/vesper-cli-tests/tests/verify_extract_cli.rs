@@ -1402,6 +1402,45 @@ fn run_fixture_cli(f: &Fixture, args: &[&str]) -> Output {
 }
 
 #[test]
+fn generic_generator_state_is_integer() {
+    const AFFINE: &str =
+        include_str!("../../../tests/fixtures/inline_generators/genericaffine.ves");
+    const NESTED: &str =
+        include_str!("../../../tests/fixtures/inline_generators/genericnested.ves");
+    const CHECK: &str = "\n#eval Vesper.main\n";
+    const RESULT: &str = "42";
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    for source in [AFFINE, NESTED] {
+        let fixture = Fixture::new(source.as_bytes());
+        for args in [
+            &["emit", "--emit", LEAN_OUTPUT][..],
+            &["emit", "--emit", LEAN_OUTPUT, "--no-opt"][..],
+        ] {
+            let emitted = run_fixture_cli(&fixture, args);
+            assert!(
+                emitted.status.success(),
+                "{}",
+                String::from_utf8_lossy(&emitted.stderr)
+            );
+            let module = String::from_utf8(emitted.stdout).unwrap();
+            assert!(module.contains("«$generator_state» : _root_.«Int64»"));
+            if let Some(lean) = lean() {
+                let path = fixture.root.join("Generator.lean");
+                fs::write(&path, module + CHECK).unwrap();
+                let result = run(Command::new(lean).arg(path));
+                assert!(
+                    result.status.success(),
+                    "{}{}",
+                    String::from_utf8_lossy(&result.stdout),
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), RESULT);
+            }
+        }
+    }
+}
+
+#[test]
 fn recursive_inout_state_derives_instances_for_nested_generic_fields() {
     const SOURCE: &str = r#"pub struct Store[T] { items: ChunkSeq[T] }
 pub struct Value[T] { value: T }
