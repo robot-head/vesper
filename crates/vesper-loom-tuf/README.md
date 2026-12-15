@@ -15,7 +15,9 @@ Rust adapts the authenticated custom metadata to the public API.
 `network::vesper::verify_local(&request)` accepts a borrowed `LocalRequest`.
 It uses the same Vesper update plan against a private copy of the local
 metadata and target directories. The host snapshots both trees and
-preflights all files, including unrelated files. Vesper reserves checkpoint
+checks JSON syntax and collection sizes for all files, including unrelated
+metadata. Vesper builds the delegation graph, retaining both numeric role
+names and version-stripped aliases for cycle checks. It reserves checkpoint
 space for prospective roots and the union of role names across snapshots.
 The opt-in path bypasses the Tough repository loader. It returns
 progress to the caller and does not persist it.

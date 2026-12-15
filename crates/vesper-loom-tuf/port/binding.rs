@@ -48,6 +48,87 @@ impl Abi for HttpDecoder {
     }
 }
 
+/// Owned handle of a Vesper `LocalGraph` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_loom_tuf_LocalGraph_drop`.
+pub struct LocalGraph {
+    words: [u64; 8],
+}
+
+impl LocalGraph {
+    /// # Safety
+    /// `words` must hold a `LocalGraph` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 8];
+        owned.copy_from_slice(&words[..8]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> LocalGraphRef<'_> {
+        LocalGraphRef { words: &self.words }
+    }
+}
+
+impl Drop for LocalGraph {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_loom_tuf_LocalGraph_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for LocalGraph {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("LocalGraph { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for LocalGraph {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for LocalGraph {}
+
+/// A borrowed view of a Vesper `LocalGraph` value, read in place.
+#[derive(Clone, Copy)]
+pub struct LocalGraphRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> LocalGraphRef<'a> {
+    pub fn words(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[0]) }
+    }
+    pub fn parents(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[1]) }
+    }
+    pub fn parent_ends(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[2]) }
+    }
+    pub fn children(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[3]) }
+    }
+    pub fn child_ends(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[4]) }
+    }
+    pub fn sources(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[5]) }
+    }
+    pub fn destinations(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[6]) }
+    }
+    pub fn scratch(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[7]) }
+    }
+}
+
 /// Owned handle of a Vesper `Reservation` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_loom_tuf_Reservation_drop`.
 pub struct Reservation {
@@ -123,6 +204,66 @@ impl<'a> ReservationRef<'a> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[6]) }
     }
+}
+
+/// An owned Rust tree of a Vesper `LocalGraph` value (export ABI v4): `LocalGraph::encode`
+/// builds the Vesper value from it once, and `LocalGraphRef::decode` reads one back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalGraphTree {
+    pub words: Vec<u64>,
+    pub parents: Vec<u8>,
+    pub parent_ends: Vec<u64>,
+    pub children: Vec<u8>,
+    pub child_ends: Vec<u64>,
+    pub sources: Vec<u64>,
+    pub destinations: Vec<u64>,
+    pub scratch: Vec<u8>,
+}
+
+impl LocalGraphRef<'_> {
+    /// Copies the value into an owned Rust tree (export ABI v4).
+    pub fn decode(&self) -> LocalGraphTree {
+        LocalGraphTree {
+            words: self.words().to_vec(),
+            parents: self.parents().to_vec(),
+            parent_ends: self.parent_ends().to_vec(),
+            children: self.children().to_vec(),
+            child_ends: self.child_ends().to_vec(),
+            sources: self.sources().to_vec(),
+            destinations: self.destinations().to_vec(),
+            scratch: self.scratch().to_vec(),
+        }
+    }
+}
+
+impl LocalGraph {
+    /// Builds the Vesper value of `tree` once, in this library's allocations
+    /// (export ABI v4). Dropping the handle frees them.
+    pub fn encode(tree: &LocalGraphTree) -> Self {
+        let mut words = [0u64; 8];
+        // SAFETY: `words` is the value's size, and every allocation the
+        // encoder makes belongs to this library and passes to the value.
+        unsafe { encode_local_graph(tree, &mut words) };
+        Self { words }
+    }
+
+    /// Copies the value into an owned Rust tree (export ABI v4).
+    pub fn decode(&self) -> LocalGraphTree {
+        self.as_ref().decode()
+    }
+}
+
+/// # Safety
+/// `w` holds 8 zeroed words; the value written there owns what it allocates.
+unsafe fn encode_local_graph(tree: &LocalGraphTree, w: &mut [u64]) {
+    w[0] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.words) };
+    w[1] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.parents) };
+    w[2] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.parent_ends) };
+    w[3] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.children) };
+    w[4] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.child_ends) };
+    w[5] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.sources) };
+    w[6] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.destinations) };
+    w[7] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.scratch) };
 }
 
 /// An owned Rust tree of a Vesper `Reservation` value (export ABI v4): `Reservation::encode`
@@ -354,6 +495,7 @@ unsafe extern "C" {
     fn vesper_loom_tuf_seq_free(seq: i64) -> i64;
     fn vesper_loom_tuf_live_allocations() -> i64;
     fn vesper_loom_tuf_box_new(size: i64) -> i64;
+    fn vesper_loom_tuf_LocalGraph_drop(value: *mut u64) -> i64;
     fn vesper_loom_tuf_Reservation_drop(value: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_artifact_path(bootstrap: i64, stamp: i64, snapshot: i64, clock: *mut u64, repository: *mut u64, previous: *mut u64, limits: *mut u64, updates: *mut u64, update_ends: *mut u64, target: *mut u64, names: *mut u64, name_ends: *mut u64, docs: *mut u64, doc_ends: *mut u64, target_limit: i64) -> i64;
     fn vesper_loom_tuf_tuf_authenticate_top_roles(trusted: i64, stamp: i64, snapshot: i64, targets: i64) -> i64;
@@ -376,6 +518,9 @@ unsafe extern "C" {
     fn vesper_loom_tuf_tuf_hex_digest(bytes: *mut u64, dst: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_http_feed(decoder: *mut u64, scratch: *mut u64, chunk: *mut u64, limit: i64, body: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_http_get(path: *mut u64, host: *mut u64, port: i64) -> i64;
+    fn vesper_loom_tuf_tuf_local_depth(graph: *mut u64, depth: i64, limit: i64) -> i64;
+    fn vesper_loom_tuf_tuf_local_edges(graph: *mut u64, stem: i64, doc: i64, limit: i64) -> i64;
+    fn vesper_loom_tuf_tuf_local_graph(result: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_normalize_expires(payload: *mut u64, raw: *mut u64, normalized: *mut u64, out: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_parse_checkpoint_json(b: *mut u64, out: *mut u64, roots_flat: *mut u64, root_lens: *mut u64, role_spans: *mut u64, role_vers: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_parse_meta_role(doc: i64, nums: *mut u64, blob: *mut u64) -> i64;
@@ -607,6 +752,34 @@ pub fn tuf_http_get(path: &str, host: &str, port: u64) -> Vec<u8> {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_str(path, |view_path| vesper_port_abi::with_str(host, |view_host| unsafe { vesper_loom_tuf_tuf_http_get(view_path, view_host, port as i64) }));
     unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `tuf_local_depth` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_local_depth`).
+pub fn tuf_local_depth(graph: &mut LocalGraph, depth: u64, limit: u64) -> u64 {
+    // SAFETY: `vesper_loom_tuf_tuf_local_depth` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_tuf_local_depth(graph.words.as_mut_ptr(), depth as i64, limit as i64) };
+    raw as u64
+}
+
+/// Calls `tuf_local_edges` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_local_edges`).
+pub fn tuf_local_edges(graph: &mut LocalGraph, stem: &[u8], doc: &[u8], limit: u64) -> u64 {
+    // SAFETY: `vesper_loom_tuf_tuf_local_edges` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_seq(stem, |seq_stem| vesper_port_abi::with_seq(doc, |seq_doc| unsafe { vesper_loom_tuf_tuf_local_edges(graph.words.as_mut_ptr(), seq_stem as i64, seq_doc as i64, limit as i64) }));
+    raw as u64
+}
+
+/// Calls `tuf_local_graph` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_local_graph`).
+pub fn tuf_local_graph() -> LocalGraph {
+    let mut result = [0u64; 8];
+    // SAFETY: `vesper_loom_tuf_tuf_local_graph` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_loom_tuf_tuf_local_graph(result.as_mut_ptr()) };
+    unsafe { LocalGraph::from_words(&result[0..]) }
 }
 
 /// Calls `tuf_normalize_expires` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_normalize_expires`).

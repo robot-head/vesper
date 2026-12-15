@@ -1751,6 +1751,11 @@ async fn numeric_role_names_cannot_disconnect_preflight_depth_or_cycle_edges() {
         }
         let mut request = fixture.request(None);
         request.limits.directory_depth = 1;
+        let local = vesper_loom_tuf::network::vesper::verify_local(&request)
+            .result
+            .unwrap_err()
+            .to_string();
+        assert!(local.contains("delegation graph depth or cycle"), "{local}");
         let error = verify_target(request).await.unwrap_err().to_string();
         assert!(error.contains("delegation graph depth or cycle"), "{error}");
     }
