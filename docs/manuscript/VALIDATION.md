@@ -1,5 +1,13 @@
 # Manuscript publication checks
 
+## Chapter 1 nested graph extraction and earlier chapter replay (#7802)
+
+**Owner review requested** for the evidence. The scalar extractor checks the production graph call and count forwarding and rejects a discarded count. The CLI from `41bc68240` passed optimized and unoptimized controls for the initial jump, predecessor and block order, cursor advance and missing count. The new emitted equations compiled. These checks do not prove general graph preservation.
+
+At `f126466c2`, `vesper fmt` and `vesper fmt --check` passed on the two changed Vesper files. `vesper lint FILE --json` reported partial coverage with 304 findings in `body.ves` (none in `graph_blocks`) and none in `solve.ves`. `aspect manuscript test`, `aspect ci tests logos-sweep`, `aspect ci check-automation-policy -- --base origin/main`, the Bazel package query, scoped Clippy, handwritten Rust formatting, Typst and `qpdf --check` passed. The draft has 377 pages.
+
+The earlier snapshot `a5ae740c5` completed `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER` in 59m21s with CLI SHA-256 `db49af1d894d6592433fa4163e2200f2588889e60176601f34657ee9ab642b3b`. The gate counted 3,349 theorems. Its 31 reports contained 69,114 entries (30,594 distinct), no proof aliases and only `propext`, `Classical.choice` and `Quot.sound`. Linked checks ran on x86-64 and emulated AArch64. This snapshot predates the latest graph and session changes.
+
 ## Chapter 1 buffered park emission (#7802)
 
 **Owner review requested** for the new matrix row and records. The focused Lean 4.35.0 build imported the session and local resolver proofs from the same extraction as the copy proof. Native `vesper proof-audit` checked 8,357 declarations across `use_staged`, `local_stage` and `buffered_ready` with only the three standard axioms. The kernel dependency replay and manuscript controls passed in 40.4 seconds after syncing the scratch Loom sources. The earlier scratch run had passed replay but failed to find the new Loom matrix entries. The joint proof family has its own checked import closure. Run `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER` for the integrated audit. Establishing a live local binding at preparation and executing the emitted memory operations remain separate obligations.
