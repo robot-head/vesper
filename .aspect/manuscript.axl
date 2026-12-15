@@ -143,6 +143,9 @@ def _wal_listing(source):
 _STATE_MODULE = "StateExports"
 _ARENA_SOURCE = "packages/vesper-egraph/src/arena.ves"
 _ARENA_REPORT = "ArenaExtracted.report"
+_LOAN_REPORT = "CutExtracted.report"
+_LOAN_MODULE = "CutExtracted"
+_BLOCK_RUN = "packages/vesper-egraph/proofs/BlockRun.lean"
 _ARENA_MODULE_NAME = "ArenaCorrespondence"
 _EVIDENCE_PROOFS = [
     "tests/fixtures/lean_extract/evidence.proofs.lean",
@@ -156,6 +159,9 @@ _HELPERS = {
         "packages/vesper-stage2/proofs/LoanPrefix.lean",
         "packages/vesper-stage2/proofs/LoanStorage.lean",
         "packages/vesper-stage2/proofs/LoanConflict.lean",
+        _BLOCK_RUN,
+        "packages/vesper-stage2/proofs/LoanPlaces.lean",
+        "packages/vesper-stage2/proofs/LoanTraversal.lean",
     ],
     _STATE_MODULE: STATE_HELPERS + _EVIDENCE_PROOFS,
     "ElementCorrespondence": ["packages/vesper-wasm-backend/proofs/ViewCorrespondence.lean"],
@@ -172,6 +178,7 @@ _HELPERS = {
         "packages/vesper-egraph/proofs/ArenaStorage.lean",
         "packages/vesper-egraph/proofs/ArenaSpans.lean",
         "packages/vesper-egraph/proofs/ArenaRows.lean",
+        _BLOCK_RUN,
         "packages/vesper-egraph/proofs/ArenaTraversal.lean",
         "packages/vesper-egraph/proofs/ArenaOperators.lean",
         "packages/vesper-egraph/proofs/ArenaArm.lean",
@@ -184,6 +191,7 @@ _HELPERS = {
         "packages/vesper-egraph/proofs/ArenaSelection.lean",
         "packages/vesper-egraph/proofs/ArenaMatch.lean",
         "packages/vesper-egraph/proofs/ArenaInterner.lean",
+        "packages/vesper-egraph/proofs/ArenaPublish.lean",
     ],
 }
 _GENERATED = {
@@ -207,7 +215,7 @@ _GENERATED = {
         proof = "packages/vesper-check-diagnostics/GhostCorrespondence.lean",
     ),
     "CutCorrespondence": struct(
-        source = "packages/vesper-stage2/src/cut_transfer.ves", module = "CutExtracted",
+        source = "packages/vesper-stage2/src/cut_transfer.ves", module = _LOAN_MODULE,
         proof = "packages/vesper-stage2/proofs/CutCorrespondence.lean",
     ),
     "LinearCorrespondence": struct(
@@ -239,6 +247,34 @@ def _copy_records(ctx, root, source, names):
         _require(close and fields and "{" not in fields and "}" not in fields, "Invalid copy record " + name)
         parts.append(marker + fields + "\n}")
     return parts
+
+_PLACE_AST = "packages/vesper-place-ir-lower/src/ast.ves"
+_PLACE_CODES = "packages/vesper-place-ir/src/codes.ves"
+_PLACE_TAGS = ["X_BINARY", "X_FIELD", "X_INDEX", "X_LITERAL", "X_NAME"]
+
+def _cut_input(ctx, root, artifacts, source):
+    body = ctx.std.fs.read_to_string(root + "/" + source)
+    imports = "use @vesper/place-ir::codes::{Lit};\n"
+    imports += "use @vesper/place-ir-lower::ast::{Ex, " + ", ".join(_PLACE_TAGS) + "};\n"
+    _require(body.startswith(imports), "Unexpected loan path dependencies")
+    codes = ctx.std.fs.read_to_string(root + "/" + _PLACE_CODES)
+    marker = "pub enum Lit: _ {\n"
+    enum_parts = codes.split("\n" + marker)
+    _require(len(enum_parts) == 2, "Expected one literal code enum")
+    variants, close, _ = enum_parts[1].partition("\n}\n")
+    _require(close and variants and "{" not in variants and "}" not in variants, "Invalid literal codes")
+    parts = [marker + variants + "\n}"]
+    parts.extend(_copy_records(ctx, root, _PLACE_AST, ["Ex"]))
+    ast = ctx.std.fs.read_to_string(root + "/" + _PLACE_AST)
+    tags = []
+    for tag in _PLACE_TAGS:
+        lines = [line for line in ast.splitlines() if line.startswith("pub const " + tag + ": u8 = ")]
+        _require(len(lines) == 1 and lines[0].endswith(";"), "Missing or ambiguous AST tag " + tag)
+        tags.append(lines[0])
+    parts.extend(["\n".join(tags), body[len(imports):].strip()])
+    unit = "LoanRows.ves"
+    ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts) + "\n")
+    return unit
 
 def _ast_records(ctx, root, names):
     return _copy_records(ctx, root, _AST_ROWS, names)
@@ -350,7 +386,8 @@ use @vesper/egraph::arena::{
 };
 use self::arena_storage::{
     ArenaTags, span_item, span_size, argument_at, binding_at, operation_at, parameter_at,
-    word_type_at, effect_at, pattern_kind, node_at, clause_at, declaration_at, stored_word, install
+    word_type_at, effect_at, pattern_kind, node_at, clause_at, declaration_at, stored_word, install,
+    tail_at
 };
 use self::input::{TypeRow, type_code};
 """
@@ -449,7 +486,7 @@ _ARENA_SUCCESSORS = _TABLE_SUCCESSORS | _BODY_SUCCESSORS
 _ARENA_SIMPLE_BLOCKS = [_TABLE_INIT, _TABLE_EXIT, _BODY_INIT, _BODY_HIT, _BODY_EXIT]
 _ARENA_ENTRIES = [_ARENA_TABLE, _ARENA_BODIES]
 
-def _open_arena_blocks(executable):
+def _open_blocks(executable, successors, simple, entries, signature):
     # Reuse every emitted binder, result type and right-hand side verbatim.
     # Give only the outgoing block names fresh continuation parameters.
     # These equations are separate from verify's unmodified proof module.
@@ -460,42 +497,146 @@ def _open_arena_blocks(executable):
         if not found:
             continue
         name, close, equation = definition.partition("»")
-        if name not in _ARENA_SUCCESSORS:
+        if name not in successors:
             continue
-        _require(close and name not in equations, "Duplicate or malformed arena block " + name)
-        expected_modifier = "@[simp] " if name in _ARENA_SIMPLE_BLOCKS else "  partial "
-        if name in _ARENA_ENTRIES:
+        _require(close and name not in equations, "Duplicate or malformed executable block " + name)
+        expected_modifier = "@[simp] " if name in simple else "  partial "
+        if name in entries:
             expected_modifier = ""
         _require(modifier == expected_modifier, "Unexpected declaration shape for " + name)
         params, sep, body = equation.partition(" := ")
-        _require(sep and body and _ARENA_FUEL not in body, "Unexpected arena block body for " + name)
-        if name not in _ARENA_ENTRIES:
+        _require(sep and body and _ARENA_FUEL not in body, "Unexpected executable block body for " + name)
+        if name not in entries:
             _require(body.startswith("(_root_.«Id».«run» (do { ") and body.endswith(" }))"), "Unexpected CFG body in " + name)
         live, result, output = params.rpartition(") : ")
-        _require(result and live.startswith(" («") and output, "Missing arena block arguments for " + name)
+        _require(result and live.startswith(" («") and output, "Missing executable block arguments for " + name)
         types = []
         labels = []
         for param in live[len(" («"):].split(") («"):
             label, delim, ty = param.partition("» : ")
-            _require(delim and label and ty and label not in labels and label not in _ARENA_SUCCESSORS,
-                     "Unexpected arena block parameter in " + name)
+            _require(delim and label and ty and label not in labels and label not in successors,
+                     "Unexpected executable block parameter in " + name)
             labels.append(label)
             types.append(ty)
-        live_types = _body_params(name) if name in _BODY_SUCCESSORS else _table_params(name)
-        answer = _BODY_ANSWER if name in _BODY_SUCCESSORS else _TABLE_ANSWER
+        live_types, answer = signature(name)
         _require(types == live_types and output == answer, "Unexpected executable signature for " + name)
-        _require(body.count("«$block_") == len(_ARENA_SUCCESSORS[name]), "Unexpected edge count for " + name)
-        for target in _ARENA_SUCCESSORS:
-            expected = 1 if target in _ARENA_SUCCESSORS[name] else 0
+        _require(body.count("«$block_") == len(successors[name]), "Unexpected edge count for " + name)
+        for target in successors:
+            expected = 1 if target in successors[name] else 0
             _require(body.count("«" + target + "»") == expected, "Unexpected arena CFG successor in " + name)
         signatures[name] = " → ".join(types + [output])
         equations[name] = equation
-    _require(sorted(equations.keys()) == sorted(_ARENA_SUCCESSORS.keys()), "Incomplete executable arena CFG")
+    _require(sorted(equations.keys()) == sorted(successors.keys()), "Incomplete executable CFG")
     lines = ["namespace Vesper.TableEquations"]
-    for name, edges in _ARENA_SUCCESSORS.items():
+    for name, edges in successors.items():
         binders = "".join([" («" + edge + "» : " + signatures[edge] + ")" for edge in edges])
         lines.append("def «open_" + name + "»" + binders + equations[name])
     return "\n".join(lines + ["end Vesper.TableEquations", ""])
+
+def _arena_signature(name):
+    if name in _BODY_SUCCESSORS:
+        return _body_params(name), _BODY_ANSWER
+    return _table_params(name), _TABLE_ANSWER
+
+def _open_arena_blocks(executable):
+    return _open_blocks(executable, _ARENA_SUCCESSORS, _ARENA_SIMPLE_BLOCKS, _ARENA_ENTRIES, _arena_signature)
+
+_COLLECT = "loan_chain"
+_APPLY = "apply_chain"
+_COLLECT_BLOCK = "$block_" + _COLLECT + "_"
+_APPLY_BLOCK = "$block_" + _APPLY + "_"
+_COLLECT_INIT = _COLLECT_BLOCK + "0"
+_COLLECT_TEST = _COLLECT_BLOCK + "1"
+_COLLECT_EXHAUST = _COLLECT_BLOCK + "2"
+_COLLECT_READ = _COLLECT_BLOCK + "3"
+_COLLECT_EMPTY = _COLLECT_BLOCK + "4"
+_COLLECT_NEXT = _COLLECT_BLOCK + "5"
+_COLLECT_DONE = _COLLECT_BLOCK + "6"
+_COLLECT_MORE = _COLLECT_BLOCK + "7"
+_COLLECT_PUSH = _COLLECT_BLOCK + "8"
+_APPLY_INIT = _APPLY_BLOCK + "0"
+_APPLY_TEST = _APPLY_BLOCK + "1"
+_APPLY_EXIT = _APPLY_BLOCK + "2"
+_APPLY_READ = _APPLY_BLOCK + "3"
+_APPLY_DONE = _APPLY_BLOCK + "4"
+_APPLY_NEXT = _APPLY_BLOCK + "5"
+_APPLY_MORE = _APPLY_BLOCK + "6"
+_APPLY_PUSH = _APPLY_BLOCK + "7"
+_APPLY_SKIP = _APPLY_BLOCK + "8"
+_COLLECT_SUCCESSORS = {
+    _COLLECT: [_COLLECT_INIT],
+    _COLLECT_INIT: [_COLLECT_TEST],
+    _COLLECT_TEST: [_COLLECT_READ, _COLLECT_EMPTY],
+    _COLLECT_READ: [_COLLECT_DONE, _COLLECT_MORE],
+    _COLLECT_MORE: [_COLLECT_PUSH],
+    _COLLECT_PUSH: [_COLLECT_NEXT],
+    _COLLECT_NEXT: [_COLLECT_TEST],
+    _COLLECT_EMPTY: [_COLLECT_EXHAUST],
+    _COLLECT_EXHAUST: [],
+    _COLLECT_DONE: [],
+}
+_APPLY_SUCCESSORS = {
+    _APPLY: [_APPLY_INIT],
+    _APPLY_INIT: [_APPLY_TEST],
+    _APPLY_TEST: [_APPLY_READ, _APPLY_DONE],
+    _APPLY_DONE: [_APPLY_EXIT],
+    _APPLY_EXIT: [],
+    _APPLY_READ: [_APPLY_PUSH, _APPLY_SKIP],
+    _APPLY_PUSH: [_APPLY_MORE],
+    _APPLY_SKIP: [_APPLY_MORE],
+    _APPLY_MORE: [_APPLY_NEXT],
+    _APPLY_NEXT: [_APPLY_TEST],
+}
+_LOAN_SUCCESSORS = _COLLECT_SUCCESSORS | _APPLY_SUCCESSORS
+_LOAN_ENTRIES = [_APPLY, _COLLECT]
+_LOAN_SIMPLE = [_COLLECT_INIT, _COLLECT_EMPTY, _COLLECT_EXHAUST, _COLLECT_DONE, _APPLY_INIT, _APPLY_DONE, _APPLY_EXIT]
+_LOAN_LOOPS = sorted(_LOAN_SUCCESSORS.keys())
+_LOAN_TOTALITY = [name + ": fuel" for name in _LOAN_ENTRIES]
+_LOAN_LINK = "«PlaceLink»"
+_LOAN_LINKS = "(_root_.«Array» " + _LOAN_LINK + ")"
+_LOAN_EXPRS = "(_root_.«Array» «Ex»)"
+_LOAN_PATH = "(_root_.«Array» «LoanStep»)"
+_LOAN_RESOLVE = "(" + _TABLE_WORD + " → «LoanStep»)"
+_LOAN_UNIT = "_root_.«Unit»"
+_COLLECT_RESULT = "(" + _BODY_INDEX + " × " + _LOAN_LINKS + ")"
+_APPLY_RESULT = "(" + _LOAN_UNIT + " × " + _LOAN_PATH + ")"
+
+def _loan_signature(name):
+    if name in _COLLECT_SUCCESSORS:
+        if name == _COLLECT:
+            return [_LOAN_EXPRS, _TABLE_WORD, _TABLE_WORD, _LOAN_LINKS], _COLLECT_RESULT
+        if name == _COLLECT_DONE:
+            return [_LOAN_LINK, _LOAN_LINKS], _COLLECT_RESULT
+        if name in [_COLLECT_EMPTY, _COLLECT_EXHAUST]:
+            return [_TABLE_WORD, _LOAN_LINKS], _COLLECT_RESULT
+        args = [_TABLE_WORD, _TABLE_WORD, _LOAN_LINKS, _LOAN_EXPRS]
+        if name != _COLLECT_INIT:
+            args = [_LOAN_LINK if name in [_COLLECT_MORE, _COLLECT_PUSH] else _TABLE_WORD] + args
+        return args, _COLLECT_RESULT
+    if name == _APPLY:
+        return [_LOAN_LINKS, _LOAN_RESOLVE, _TABLE_WORD, _LOAN_PATH], _APPLY_RESULT
+    if name == _APPLY_EXIT:
+        return [_LOAN_PATH, _LOAN_UNIT], _APPLY_RESULT
+    if name == _APPLY_DONE:
+        return [_LOAN_PATH], _APPLY_RESULT
+    args = [_TABLE_WORD, _LOAN_LINKS, _LOAN_PATH, _LOAN_RESOLVE]
+    if name != _APPLY_INIT:
+        args = [_TABLE_WORD] + args
+    return ([_LOAN_LINK] + args if name == _APPLY_PUSH else args), _APPLY_RESULT
+
+def _open_loan_blocks(executable):
+    return _open_blocks(executable, _LOAN_SUCCESSORS, _LOAN_SIMPLE, _LOAN_ENTRIES, _loan_signature)
+
+def _loan_block_controls(executable):
+    for bad in [
+        executable.replace("def «" + _COLLECT_TEST + "»", "def «other»"),
+        executable.replace("(«" + _COLLECT_DONE + "» ", "(«" + _COLLECT_EXHAUST + "» "),
+        executable.replace("(«" + _APPLY_PUSH + "» ", "(«" + _APPLY_SKIP + "» "),
+        executable.replace(") : " + _APPLY_RESULT + " := ", ") : " + _COLLECT_RESULT + " := "),
+        executable.replace("» : " + _LOAN_LINKS, "» : " + _LOAN_PATH),
+    ]:
+        error, _ = catch(_open_loan_blocks, bad)
+        _require(error != None, "Accepted changed executable loan CFG")
 
 def _arena_block_controls(executable):
     # Use the real signatures and control transfers from this extraction.
@@ -530,25 +671,30 @@ def _arena_definitions(module):
         defs[name] = definition
     return defs
 
-def _arena_proof_report(report, executable):
+def _proof_report(report, executable, names, expected_totality):
     # Use verify --extract's proof module intact. Check its executable
     # counterpart, omitted definitions and fuel companions independently.
     code, found, rest = report.partition(_REPORT_PROOF)
     _require(found and code == executable, "Report executable differs from emit --emit lean")
     proof, found, rest = rest.partition(_REPORT_OMITTED)
-    _require(found and proof.strip(), "Missing arena proof module")
+    _require(found and proof.strip(), "Missing proof module")
     omitted, found, rest = rest.partition(_REPORT_TOTALITY)
-    names = _ARENA_LOOPS
-    _require(found and omitted.splitlines() == ["Vesper." + name for name in names], "Unexpected omissions in arena report")
+    _require(found and omitted.splitlines() == ["Vesper." + name for name in names], "Unexpected omissions in report")
     totality, found, contracts = rest.partition(_REPORT_CONTRACTS)
-    _require(found and not contracts.strip(), "Unexpected arena contract obligations")
+    _require(found and not contracts.strip(), "Unexpected contract obligations")
     non_total = [row for row in totality.splitlines() if not row.endswith(": total")]
-    _require(non_total == _ARENA_TOTALITY, "Unexpected arena totality entries")
+    _require(non_total == expected_totality, "Unexpected totality entries")
     original = _arena_definitions(code)
     audited = _arena_definitions(proof)
-    _require(all([name in original and name + _ARENA_FUEL in audited for name in names]), "Missing arena CFG companion")
-    _require(audited == {k: v for k, v in original.items() if k not in names}, "Changed arena proof definitions")
+    _require(all([name in original and name + _ARENA_FUEL in audited for name in names]), "Missing CFG companion")
+    _require(audited == {k: v for k, v in original.items() if k not in names}, "Changed proof definitions")
     return proof
+
+def _arena_proof_report(report, executable):
+    return _proof_report(report, executable, _ARENA_LOOPS, _ARENA_TOTALITY)
+
+def _loan_proof_report(report, executable):
+    return _proof_report(report, executable, _LOAN_LOOPS, _LOAN_TOTALITY)
 
 def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
     if spec.source == FISSION_SOURCE:
@@ -561,11 +707,26 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
     if spec.module == "ModalExtracted":
         source = _modal_input(ctx, root, artifacts, source)
         directory = artifacts
+    elif spec.module == _LOAN_MODULE:
+        source = _cut_input(ctx, root, artifacts, source)
+        directory = artifacts
     elif source == _ARENA_SOURCE:
         source = _arena_input(ctx, root, artifacts)
         directory = artifacts
     argv = (["run", "--dir", ".", vesper] if wasmtime else []) + ["emit", "--emit", "lean", source]
     generated = capture(ctx, tool, argv, directory)
+    if spec.module == _LOAN_MODULE:
+        original = capture(ctx, tool, argv + ["--no-opt"], directory)
+        _require(original == generated, "The loan path extraction changed after optimization")
+        report_args = (["run", "--dir", ".", vesper] if wasmtime else []) + ["emit", "--emit", "lean-report", source]
+        report = capture(ctx, tool, report_args, directory)
+        unoptimized = capture(ctx, tool, report_args + ["--no-opt"], directory)
+        _require(report == unoptimized, "Loan path reports differ after optimization")
+        _loan_block_controls(generated)
+        equations = _open_loan_blocks(generated)
+        proof = _loan_proof_report(report, generated)
+        ctx.std.fs.write(artifacts + "/" + _LOAN_REPORT, report)
+        return "\n".join([proof, equations])
     if spec.source == _ARENA_SOURCE:
         # The dynamic operation and the checker share one audited module.
         # If optimization changes it, require a separate correspondence proof.
@@ -911,14 +1072,13 @@ def _test_outline():
     error, _ = catch(_document, pdf)
     _require(error != None and "Unexpected chapters under" in str(error), "A chapter nested under the wrong part must fail")
 
-def _report_controls():
-    names = _ARENA_LOOPS
+def _report_checks(names, totality, project):
     code = "".join(["partial def «%s» := f\n" % name for name in names])
     proof = "".join(["def «%s%s» := g\n" % (name, _ARENA_FUEL) for name in names])
     executable = code + proof
     omitted = "".join(["Vesper." + name + "\n" for name in names])
-    report = executable + _REPORT_PROOF + proof + _REPORT_OMITTED + omitted + _REPORT_TOTALITY + "\n".join(_ARENA_TOTALITY) + "\n" + _REPORT_CONTRACTS
-    _require(_arena_proof_report(report, executable) == proof, "Unexpected report projection")
+    report = executable + _REPORT_PROOF + proof + _REPORT_OMITTED + omitted + _REPORT_TOTALITY + "\n".join(totality) + "\n" + _REPORT_CONTRACTS
+    _require(project(report, executable) == proof, "Unexpected report projection")
     for mismatch in [
         report + "missing contract\n",
         report.replace(": fuel", ": partial"),
@@ -928,8 +1088,12 @@ def _report_controls():
         report.replace(_REPORT_PROOF + proof, _REPORT_PROOF + code),
         report.replace(":= f", ":= h"),
     ]:
-        error, _ = catch(_arena_proof_report, mismatch, executable)
-        _require(error != None, "Accepted altered arena report")
+        error, _ = catch(project, mismatch, executable)
+        _require(error != None, "Accepted altered extraction report")
+
+def _report_controls():
+    _report_checks(_ARENA_LOOPS, _ARENA_TOTALITY, _arena_proof_report)
+    _report_checks(_LOAN_LOOPS, _LOAN_TOTALITY, _loan_proof_report)
 
 def _test(ctx):
     _test_outline()
@@ -1307,6 +1471,45 @@ _DEPENDENCIES = {
             "Vesper.ast_call", "Vesper.arena_call",
             _ARENA + "ast_limit_exact",
             "Vesper.ast_word",
+        ],
+        _ARENA + "publish_exact": [
+            "Vesper.publish_body",
+            "Vesper.tail_at",
+            "Vesper.interner_request",
+            "Vesper.interner_install",
+        ],
+        _ARENA + "publish_atomic": [
+            _ARENA + "publish_exact",
+            _ARENA + "interner_install_exact",
+            _ARENA + "install_atomic",
+        ],
+        _ARENA + "publish_selected": [
+            _ARENA + "publish_exact",
+        ],
+        _ARENA + "publish_frame": [
+            _ARENA + "publish_exact",
+            _ARENA + "interner_install_frame",
+        ],
+        _ARENA + "publish_rewrite": [
+            _ARENA + "publish_selected",
+            _ARENA + "interner_request_exact",
+            _ARENA + "interner_install_exact",
+            _ARENA + "ast_rewrite",
+            _ARENA + "linked_dispatch",
+            _ARENA + "published_reads",
+        ],
+        _ARENA + "install_growth": [
+            _ARENA + "install_exactly",
+            _ARENA + "stage_exact",
+            _ARENA + "staged_exact",
+            _ARENA + "commit_frame",
+        ],
+        _ARENA + "publish_width": [
+            _ARENA + "publish_selected",
+            _ARENA + "publish_atomic",
+            _ARENA + "interner_install_exact",
+            _ARENA + "install_growth",
+            _ARENA + "space_exact",
         ],
         _ARENA + "interner_request_exact": [
             "Vesper.interner_request", "Vesper.ast_request", "Vesper.Interner.text",
@@ -1858,6 +2061,64 @@ _DEPENDENCIES = {
     },
     "CutCorrespondence": {
         _CUT + "comparisons": ["Vesper.cut_edges"],
+        _CUT + "emitted_place_link": ["Vesper.place_link", "Vesper.Ex"],
+        _CUT + "emitted_loan_field": ["Vesper.loan_field"],
+        _CUT + "emitted_literal_index": ["Vesper.literal_index", _CUT + "literalAt"],
+        _CUT + "emitted_loan_position": ["Vesper.loan_position", _CUT + "emitted_literal_index"],
+        _CUT + "emitted_read_link": ["Vesper.read_link", _CUT + "emitted_loan_field"],
+        _CUT + "collect_loop": ["Vesper.$block_loan_chain_1$fuel", _CUT + "collect"],
+        _CUT + "emitted_loan_chain": ["Vesper.loan_chain$fuel", _CUT + "collect_loop"],
+        _CUT + "apply_loop": ["Vesper.$block_apply_chain_1$fuel", "Vesper.push_projection"],
+        _CUT + "emitted_apply_chain": ["Vesper.apply_chain$fuel", _CUT + "apply_loop"],
+        _CUT + "collected_source": [_CUT + "SourcePath", _CUT + "emitted_place_link"],
+        _CUT + "source_complete": [_CUT + "SourcePath", _CUT + "emitted_place_link"],
+        _CUT + "emitted_index_link": ["Vesper.index_link", _CUT + "emitted_loan_position"],
+        _CUT + "collect_size": [_CUT + "collect"],
+        _CUT + "source_result": [
+            _CUT + "buildPath", _CUT + "collect_size", _CUT + "emitted_loan_chain",
+            _CUT + "emitted_apply_chain", _CUT + "emitted_read_link", _CUT + "emitted_index_link",
+        ],
+        _CUT + "source_path": [_CUT + "source_result", _CUT + "collected_source", _CUT + "source_complete"],
+        _CUT + "source_serializable": [
+            _CUT + "source_path", _CUT + "checked_serializable", "Vesper.loan_chain$fuel",
+            "Vesper.apply_chain$fuel", "Vesper.loan_position", "Vesper.store_loan", "Vesper.first_conflict",
+            "Vesper.ScopedMemory.serializable",
+        ],
+        _CUT + "collect_step_fuel": [
+            "Vesper.TableEquations.open_loan_chain", "Vesper.loan_chain$fuel",
+            "Vesper.TableEquations.open_$block_loan_chain_0", "Vesper.$block_loan_chain_0$fuel",
+            "Vesper.TableEquations.open_$block_loan_chain_1", "Vesper.$block_loan_chain_1$fuel",
+            "Vesper.TableEquations.open_$block_loan_chain_3", "Vesper.$block_loan_chain_3$fuel",
+            "Vesper.TableEquations.open_$block_loan_chain_7", "Vesper.$block_loan_chain_7$fuel",
+            "Vesper.TableEquations.open_$block_loan_chain_8", "Vesper.$block_loan_chain_8$fuel",
+            "Vesper.TableEquations.open_$block_loan_chain_5", "Vesper.$block_loan_chain_5$fuel",
+            "Vesper.TableEquations.open_$block_loan_chain_4", "Vesper.$block_loan_chain_4$fuel",
+            "Vesper.TableEquations.open_$block_loan_chain_2", "Vesper.$block_loan_chain_2$fuel",
+            "Vesper.TableEquations.open_$block_loan_chain_6", "Vesper.$block_loan_chain_6$fuel",
+        ],
+        _CUT + "collect_run_iff": [_CUT + "collect_step_fuel", "Vesper.ArenaCorrespondence.block_run_iff"],
+        _CUT + "apply_step_fuel": [
+            "Vesper.TableEquations.open_apply_chain", "Vesper.apply_chain$fuel",
+            "Vesper.TableEquations.open_$block_apply_chain_0", "Vesper.$block_apply_chain_0$fuel",
+            "Vesper.TableEquations.open_$block_apply_chain_1", "Vesper.$block_apply_chain_1$fuel",
+            "Vesper.TableEquations.open_$block_apply_chain_4", "Vesper.$block_apply_chain_4$fuel",
+            "Vesper.TableEquations.open_$block_apply_chain_2", "Vesper.$block_apply_chain_2$fuel",
+            "Vesper.TableEquations.open_$block_apply_chain_3", "Vesper.$block_apply_chain_3$fuel",
+            "Vesper.TableEquations.open_$block_apply_chain_7", "Vesper.$block_apply_chain_7$fuel",
+            "Vesper.TableEquations.open_$block_apply_chain_8", "Vesper.$block_apply_chain_8$fuel",
+            "Vesper.TableEquations.open_$block_apply_chain_6", "Vesper.$block_apply_chain_6$fuel",
+            "Vesper.TableEquations.open_$block_apply_chain_5", "Vesper.$block_apply_chain_5$fuel",
+        ],
+        _CUT + "apply_run_iff": [_CUT + "apply_step_fuel", "Vesper.ArenaCorrespondence.block_run_iff"],
+        _CUT + "executable_result": [_CUT + "collect_run_iff", _CUT + "apply_run_iff", _CUT + "ExecutablePath"],
+        _CUT + "executable_source": [
+            _CUT + "executable_result", _CUT + "source_path", "Vesper.place_link", "Vesper.read_link",
+            "Vesper.index_link", "Vesper.push_projection",
+        ],
+        _CUT + "executable_serializable": [
+            _CUT + "executable_source", _CUT + "checked_serializable", "Vesper.store_loan",
+            "Vesper.first_conflict", "Vesper.loan_overlap", "Vesper.ScopedMemory.serializable",
+        ],
         _CUT + "emitted_loan_conflict": ["Vesper.loan_conflict", _CUT + "Competes"],
         _CUT + "emitted_find_loan": ["Vesper.find_loan"],
         _CUT + "emitted_first_conflict": ["Vesper.first_conflict", "Vesper.find_loan"],
@@ -2256,7 +2517,8 @@ def _standalone_audit(ctx, root, audits, lean, cli, wasmtime, native = None):
         _native_audit(ctx, root, work, modules, audits, lean, native)
         audit_artifacts(ctx, lean, work, audits.keys())
     hashes = {spec.module: _file_hash(ctx, work + "/" + spec.module + ".lean") for spec in _GENERATED.values()}
-    hashes[_ARENA_REPORT] = _file_hash(ctx, work + "/" + _ARENA_REPORT)
+    for report in [_ARENA_REPORT, _LOAN_REPORT]:
+        hashes[report] = _file_hash(ctx, work + "/" + report)
     return {
         "theorems": len(axioms), "axioms": axioms, "extraction_sha256": hashes,
         "cli_sha256": _file_hash(ctx, cli), "auditor_sha256": _file_hash(ctx, work + "/Audit.lean"),
@@ -2425,6 +2687,8 @@ def _bootstrap_evidence(ctx):
                         "crates/vesper-fiber-abi/src/cleanup.rs", "crates/vesper-fiber-abi/src/escrow/finish.rs"]
         if name == _ARENA_MODULE_NAME:
             sources = sources + [DYNAMIC_DRIVER, _AST_ROWS, _ARENA_STORAGE, _ARENA_INPUT, _ARENA_MATCH, _INTERNER, _INDEX_ARENA]
+        if spec.module == _LOAN_MODULE:
+            sources = sources + [_PLACE_AST, _PLACE_CODES, "packages/vesper-stage2/src/linear.ves"]
         if name == "ModalCorrespondence":
             sources = sources + [_AST_ROWS, _MODAL_STATE, _MODAL_ROWS, _ESCROW_VIEWS]
         for path in sources:
@@ -2439,8 +2703,9 @@ def _bootstrap_evidence(ctx):
         ctx.std.fs.write(path, supplied)
         extracted[spec.module] = _file_hash(ctx, path)
         hashes[spec.module + ".lean"] = extracted[spec.module]
-    extracted[_ARENA_REPORT] = _file_hash(ctx, chain + "/" + _ARENA_REPORT)
-    hashes[_ARENA_REPORT] = extracted[_ARENA_REPORT]
+    for report in [_ARENA_REPORT, _LOAN_REPORT]:
+        extracted[report] = _file_hash(ctx, chain + "/" + report)
+        hashes[report] = extracted[report]
     _check_inputs(replay["extraction_sha256"], extracted)
     for key, path in inputs.items():
         _require(hashes[key] == _file_hash(ctx, path), "Changed extractor input: " + key)

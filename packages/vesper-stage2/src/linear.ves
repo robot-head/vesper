@@ -37,7 +37,7 @@ use @vesper/check-data::util::{add, copy_seq, inc, n32, push_decimal, u32_at, w}
 use @vesper/check-data::world::{
     Bounds, World, bounds_new, constructor, mode_of, has_linear_region_payload
 };
-use @vesper/place-ir::codes::{Lit, Pat};
+use @vesper/place-ir::codes::{Pat};
 use @vesper/place-ir-lower::ast::{Ast, Cl, Ef, Ex, FnR, Hd};
 use @vesper/place-ir-lower::ops::{
     STREAM_DRAIN, STREAM_NEXT, generator_cursor, is_seq_type, linear_generator_cursor, owned_stream,
@@ -48,9 +48,9 @@ use @vesper/place-ir-lower::lower::{
 };
 use @vesper/check-regions-seqs::regions::{watermark_label};
 use self::cut_transfer::{
-    ArgumentLoan, CutRelation, CutStep, LoanKind, LoanStep, LoanStepKind, both_tests, cut_edges,
-    first_conflict, follow_cut, loan_conflict, loan_overlap, loan_step, new_order, push_projection,
-    remaining_arm, store_loan
+    ArgumentLoan, CutRelation, CutStep, LoanKind, LoanStep, LoanStepKind, PlaceLink, apply_chain,
+    both_tests, cut_edges, first_conflict, follow_cut, index_link, loan_chain, loan_conflict,
+    loan_field, loan_overlap, loan_step, new_order, push_projection, remaining_arm, store_loan
 };
 use self::facts::{children};
 use self::ffi::{EFFECT_PREFIX, name_before};
@@ -963,24 +963,6 @@ fn place_root(in a: Ast, id: u64) -> u32 {
     }
 }
 
-fn loan_field(symbol: u32) -> LoanStep {
-    LoanStep {
-        kind: LoanStepKind::Field,
-        start: w(symbol),
-        end: 0,
-        start_name: NONE64,
-        end_name: NONE64
-    }
-}
-
-fn literal_index(value: Ex) -> u64 {
-    if value.kind == X_LITERAL && value.a == Lit::Int && value.c == 0 {
-        value.b
-    } else {
-        NONE64
-    }
-}
-
 // Even a shared scalar parameter can be assigned locally. Reject stale
 // comparisons across calls, loops, and writes between argument evaluations.
 // A write through a shadow is conservatively counted against either binding.
@@ -1025,31 +1007,36 @@ fn cut_writes(in a: Ast, id: u64, inout written: ChunkSeq[u32]) {
     }
 }
 
-fn stable_cut(inout lc: Lc, in a: Ast, name: u32) -> u64 {
-    let index = find(in lc, name);
-    if index > HALF_WORD_MASK {
-        return NONE64;
+fn scan_cut_writes(inout lc: Lc, in a: Ast) {
+    if lc.cuts_scanned {
+        return;
     }
-    if !lc.cuts_scanned {
-        let func = a.fn_index(lc.func);
-        if func == NONE64 || a.function(func).body == NONE64 {
-            return NONE64;
-        }
+    let func = a.fn_index(lc.func);
+    if func != NONE64 && a.function(func).body != NONE64 {
         cut_writes(in a, a.function(func).body, inout lc.cut_writes);
         lc.cuts_scanned = true;
     }
-    if contains_name(in lc.cut_writes, name) {
+}
+
+fn known_cut(in lc: Lc, name: u32) -> u64 {
+    let index = find(in lc, name);
+    if !lc.cuts_scanned || index > HALF_WORD_MASK || contains_name(in lc.cut_writes, name) {
         NONE64
     } else {
         index
     }
 }
 
+fn stable_cut(inout lc: Lc, in a: Ast, name: u32) -> u64 {
+    scan_cut_writes(inout lc, in a);
+    known_cut(in lc, name)
+}
+
 // Keep constants outside the index range. The same spelling in a nested
 // scope must never retroactively change the identity of an earlier bound.
-fn bound_name(inout lc: Lc, in a: Ast, value: Ex) -> u64 {
+fn bound_name(in lc: Lc, in a: Ast, value: Ex) -> u64 {
     if value.kind == X_NAME {
-        return stable_cut(inout lc, in a, n32(value.a));
+        return known_cut(in lc, n32(value.a));
     }
     if value.kind == X_CALL && value.n == 0 {
         let callee = a.ex(value.a);
@@ -1060,51 +1047,23 @@ fn bound_name(inout lc: Lc, in a: Ast, value: Ex) -> u64 {
     NONE64
 }
 
-fn loan_index(in names: Names, inout lc: Lc, in a: Ast, value: Ex) -> LoanStep {
-    if value.kind == X_BINARY && names.spells(n32(value.a), in "..".as_bytes()) {
-        let low = a.ex(value.b);
-        let high = a.ex(value.c);
-        let start = literal_index(low);
-        let end = literal_index(high);
-        if start < end && end != NONE64 {
-            return LoanStep {
-                kind: LoanStepKind::Interval,
-                start: start,
-                end: end,
-                start_name: NONE64,
-                end_name: NONE64
-            };
-        }
-        let start_name = bound_name(inout lc, in a, low);
-        let end_name = bound_name(inout lc, in a, high);
-        if start_name != NONE64 || end_name != NONE64 {
-            return LoanStep {
-                kind: LoanStepKind::NamedInterval,
-                start: start,
-                end: end,
-                start_name: start_name,
-                end_name: end_name
-            };
-        }
-    } else {
-        let index = literal_index(value);
-        if index != NONE64 {
-            return LoanStep {
-                kind: LoanStepKind::Element,
-                start: index,
-                end: inc(index),
-                start_name: NONE64,
-                end_name: NONE64
-            };
-        }
+const SLICE_RANGE: Str = "..";
+
+fn resolved_index(in names: Names, in lc: Lc, in a: Ast, id: u64) -> LoanStep {
+    index_link(
+        in a.exs,
+        in |op| names.spells(op, in SLICE_RANGE.as_bytes()),
+        in |key| bound_name(in lc, in a, a.ex(key)),
+        id,
+        NONE64
+    )
+}
+
+fn loan_index(in names: Names, inout lc: Lc, in a: Ast, id: u64) -> LoanStep {
+    if a.ex(id).kind == X_BINARY {
+        scan_cut_writes(inout lc, in a);
     }
-    LoanStep {
-        kind: LoanStepKind::UnknownIndex,
-        start: 0,
-        end: 0,
-        start_name: NONE64,
-        end_name: NONE64
-    }
+    resolved_index(in names, in lc, in a, id)
 }
 
 fn argument_place(
@@ -1114,21 +1073,19 @@ fn argument_place(
     id: u64,
     inout path: ChunkSeq[LoanStep]
 ) -> u32 {
-    let expr = a.ex(id);
-    if expr.kind == X_NAME {
-        return n32(expr.a);
+    let mut links = ChunkSeq::new[PlaceLink]();
+    let root = loan_chain(in a.exs, id, NONE64, inout links);
+    // Prime the function's write set only if an index might be a range.
+    if !lc.cuts_scanned {
+        for link in links {
+            if !link.field && a.ex(link.operand).kind == X_BINARY {
+                scan_cut_writes(inout lc, in a);
+                break;
+            }
+        }
     }
-    if expr.kind == X_FIELD || expr.kind == X_INDEX {
-        let root = argument_place(in names, inout lc, in a, expr.a, inout path);
-        let step = if expr.kind == X_FIELD {
-            loan_field(n32(expr.b))
-        } else {
-            loan_index(in names, inout lc, in a, a.ex(expr.b))
-        };
-        push_projection(inout path, step);
-        return root;
-    }
-    NONE32
+    apply_chain(in links, in |arg| resolved_index(in names, in lc, in a, arg), NONE64, inout path);
+    root
 }
 
 fn check_argument_write(in names: Names, inout lc: Lc, in a: Ast, id: u64, write_index: u64) {
@@ -1140,7 +1097,7 @@ fn check_argument_write(in names: Names, inout lc: Lc, in a: Ast, id: u64, write
     let index = find(in lc, root);
     if index != NONE64 {
         if write_index != NONE64 {
-            push_projection(inout path, loan_index(in names, inout lc, in a, a.ex(write_index)));
+            push_projection(inout path, loan_index(in names, inout lc, in a, write_index));
         }
         check_argument_path(inout lc, index, in path, a.ex(id), true);
     }
@@ -1556,7 +1513,7 @@ fn reserve_argument(in c: Ctx, inout lc: Lc, in a: Ast, id: u64, param: u64, fir
         let suffix = a.path(a.proj(branch));
         let mut fields = copy_seq[LoanStep](in prefix);
         for j in 0..suffix.n {
-            fields.push(loan_field(a.psym(add(suffix.a, j))));
+            fields.push(loan_field(a.psym(add(suffix.a, j)), NONE64));
         }
         if pass == TyPass::Inout {
             check_argument_path(inout lc, index, in fields, a.ex(id), true);
@@ -1579,7 +1536,7 @@ fn reserve_mutating_receiver(in c: Ctx, inout lc: Lc, in a: Ast, call: Ex, calle
         && (c.names.spells(name, in SET_OPERATION.as_bytes())
             || c.names.spells(name, in TRY_SET_OPERATION.as_bytes()))
     {
-        push_projection(inout path, loan_index(in c.names, inout lc, in a, a.ex(a.x(inc(call.b)))));
+        push_projection(inout path, loan_index(in c.names, inout lc, in a, a.x(inc(call.b))));
     }
     check_argument_path(inout lc, index, in path, a.ex(callee.a), true);
     add_argument_loan(inout lc, index, in path, true);
