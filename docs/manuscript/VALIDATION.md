@@ -1,5 +1,11 @@
 # Manuscript publication checks
 
+## Chapter 1 extractor and native export regressions (#7802)
+
+**Owner review requested** for the validation record. With `VESPER` set to compiler SHA-256 `7e9a5941ccfa246b341481745d9c8c823c10dad6b76a1e8bc2443568a7c88871`, `VESPER_CLI_WASM` set to CLI509 (`5a92b80d6becb47aa901b3fb900297f949afd2c84bc7da0df6a3413f2eec7f13`), `VESPER_LEAN` selecting Lean 4.35 and `WASMTIME_BIN` selecting Wasmtime, `cargo +1.100.0 test -j 1 --locked -p vesper-cli-tests --test verify_extract_cli --test native_export_cli -- --test-threads=1 --nocapture` passed 35 extraction tests in 301.56s and 9 export tests in 0.78s, with none ignored. This includes the scalar constant and class scan regressions. The executable under test depends on the individual test. Wasm fixtures use the composed CLI and direct commands use the native compiler.
+
+Without `VESPER`, 19 direct tests failed. With the older local shipped executable (`68f93b878e437061be9969129d1f55a3a84d5968809fe0446189c68645cb5133`), 32 passed and three failed, including the proof store roundtrip. Those three passed with the identified compiler above. Neither binary establishes the current native rebuild.
+
 ## Chapter 1 preparation to emission (#7802)
 
 **Owner review requested** for the matrix and evidence. Lean 4.35 with the CLI431 session extraction checked `ArenaPreparedCall.lean`. The two kernel replay batches passed 237 roots including all seven new declarations and their required dependencies. `aspect manuscript test` passed in 5.5s with checks that mutate the forwarded identity, unbuffered length, intervening builder effects and staging condition in the scalar caller. The source guard catches caller drift. Lean establishes preservation for both modes and composition of the two extracted helpers on the direct path. The local read and byte copy in the buffered caller, execution and memory validity remain open. Repeat integrated replay via `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`.
