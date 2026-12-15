@@ -15,7 +15,8 @@ enum Job: _ {
     Count = 16,
     Shift = 24,
     Gate = 32,
-    Size = 40
+    Thread = 40,
+    Size = 48
 }
 
 fn word(address: u64) -> u64 eff [Ffi[KvmHost]] {
@@ -87,7 +88,9 @@ fn launch(base: u64, jobs: u64, in touches: Slice[u64], gate: i32) -> bool eff [
         put(next, page);
         next = next +% WORD_BYTES;
     }
-    let mut tids = ChunkSeq::with_capacity[u64](WORKERS);
+    // The parent owns the final word of each fixed-size job. Only join
+    // workers whose creation succeeded, even after a partial launch.
+    let mut started: u64 = 0;
     for i in 0..WORKERS {
         let context = jobs +% i *% Job::Size;
         put(context +% Job::Base, base);
@@ -99,10 +102,12 @@ fn launch(base: u64, jobs: u64, in touches: Slice[u64], gate: i32) -> bool eff [
         if KvmHost::pthread_create(inout tid, 0, worker, context) != 0 {
             break;
         }
-        tids.push(tid);
+        put(context +% Job::Thread, tid);
+        started = started +% 1;
     }
-    let mut ok = release(gate, tids.len()) && tids.len() == WORKERS;
-    for tid in tids.as_slice() {
+    let mut ok = release(gate, started) && started == WORKERS;
+    for i in 0..started {
+        let tid = word(jobs +% i *% Job::Size +% Job::Thread);
         let mut result: u64 = 0;
         let rc = KvmHost::pthread_join(tid, inout result);
         ok = ok && rc == 0 && result == touches.len() +% 1;
