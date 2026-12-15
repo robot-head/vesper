@@ -71,7 +71,11 @@ performs this handoff.
   To use server preferences instead of a fixed cipher and ALPN,
   call `channel_negotiate` with the ordered suites and protocols.
   At `VerifyServer`, call `channel_verify` with the trusted root and
-  current Unix time in seconds. The returned state queues client Finished.
+  current Unix time in seconds. Use `channel_verify_with_store` with a
+  borrowed `TrustStore` for multiple roots or required CRLs. Only successful
+  verification queues client Finished. Discard a failed handshake. Scope
+  the client ticket cache to that trust policy, including the revocation
+  lists. A resumed handshake authenticates by PSK without a fresh chain.
 - Drain `channel_send` into an MTU-sized buffer until it returns zero.
   Call `channel_timeout` at `channel_deadline` and drain again.
   Initial and Handshake have distinct reassembly, ACK and packet number

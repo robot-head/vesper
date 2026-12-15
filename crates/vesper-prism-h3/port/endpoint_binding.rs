@@ -3349,6 +3349,71 @@ impl<'a> TicketRef<'a> {
     }
 }
 
+/// Owned handle of a Vesper `TrustStore` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_h3_endpoint_TrustStore_drop`.
+pub struct TrustStore {
+    words: [u64; 4],
+}
+
+impl TrustStore {
+    /// # Safety
+    /// `words` must hold a `TrustStore` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 4];
+        owned.copy_from_slice(&words[..4]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> TrustStoreRef<'_> {
+        TrustStoreRef { words: &self.words }
+    }
+}
+
+impl Drop for TrustStore {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_h3_endpoint_TrustStore_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for TrustStore {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("TrustStore { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for TrustStore {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for TrustStore {}
+
+/// A borrowed view of a Vesper `TrustStore` value, read in place.
+#[derive(Clone, Copy)]
+pub struct TrustStoreRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> TrustStoreRef<'a> {
+    pub fn bytes(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[0]) }
+    }
+    pub fn roots(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[1]) }
+    }
+    pub fn crls(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[2]) }
+    }
+    pub fn require_crls(&self) -> bool {
+        let w: &'a [u64] = self.words;
+        <bool as Abi>::get(&w[3..])
+    }
+}
+
 /// Owned handle of a Vesper `vesper__prism_2h3_2warp__protected__PacketIo` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_h3_endpoint_vesper__prism_2h3_2warp__protected__PacketIo_drop`.
 pub struct vesper__prism_2h3_2warp__protected__PacketIo {
@@ -5605,6 +5670,54 @@ unsafe fn encode_ticket(tree: &TicketTree, w: &mut [u64]) {
     Abi::put(&tree.lifetime_ms, &mut w[8..]);
     Abi::put(&tree.age_add, &mut w[9..]);
     Abi::put(&tree.early, &mut w[10..]);
+}
+
+/// An owned Rust tree of a Vesper `TrustStore` value (export ABI v4): `TrustStore::encode`
+/// builds the Vesper value from it once, and `TrustStoreRef::decode` reads one back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrustStoreTree {
+    pub bytes: Vec<u8>,
+    pub roots: Vec<u64>,
+    pub crls: Vec<u64>,
+    pub require_crls: bool,
+}
+
+impl TrustStoreRef<'_> {
+    /// Copies the value into an owned Rust tree (export ABI v4).
+    pub fn decode(&self) -> TrustStoreTree {
+        TrustStoreTree {
+            bytes: self.bytes().to_vec(),
+            roots: self.roots().to_vec(),
+            crls: self.crls().to_vec(),
+            require_crls: self.require_crls(),
+        }
+    }
+}
+
+impl TrustStore {
+    /// Builds the Vesper value of `tree` once, in this library's allocations
+    /// (export ABI v4). Dropping the handle frees them.
+    pub fn encode(tree: &TrustStoreTree) -> Self {
+        let mut words = [0u64; 4];
+        // SAFETY: `words` is the value's size, and every allocation the
+        // encoder makes belongs to this library and passes to the value.
+        unsafe { encode_trust_store(tree, &mut words) };
+        Self { words }
+    }
+
+    /// Copies the value into an owned Rust tree (export ABI v4).
+    pub fn decode(&self) -> TrustStoreTree {
+        self.as_ref().decode()
+    }
+}
+
+/// # Safety
+/// `w` holds 4 zeroed words; the value written there owns what it allocates.
+unsafe fn encode_trust_store(tree: &TrustStoreTree, w: &mut [u64]) {
+    w[0] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.bytes) };
+    w[1] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.roots) };
+    w[2] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.crls) };
+    Abi::put(&tree.require_crls, &mut w[3..]);
 }
 
 /// An owned Rust tree of a Vesper `vesper__prism_2h3_2warp__protected__PacketIo` value (export ABI v4): `vesper__prism_2h3_2warp__protected__PacketIo::encode`
@@ -9161,6 +9274,7 @@ unsafe extern "C" {
     fn vesper_h3_endpoint_Preferences_drop(value: *mut u64) -> i64;
     fn vesper_h3_endpoint_QuicTls_drop(value: *mut u64) -> i64;
     fn vesper_h3_endpoint_Ticket_drop(value: *mut u64) -> i64;
+    fn vesper_h3_endpoint_TrustStore_drop(value: *mut u64) -> i64;
     fn vesper_h3_endpoint_vesper__prism_2h3_2warp__protected__PacketIo_drop(value: *mut u64) -> i64;
     fn vesper_h3_endpoint_vesper__prism_2h3_2warp__streams__WarpTransport_drop(value: *mut u64) -> i64;
     fn vesper_h3_endpoint_vesper__warp_2tls__Reassembler_drop(value: *mut u64) -> i64;
@@ -9203,6 +9317,7 @@ unsafe extern "C" {
     fn vesper_h3_endpoint_channel_timeout(result: *mut u64, c: *mut u64, now_ns: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_channel_use_token(c: *mut u64, token: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_channel_verify(c: *mut u64, tls: *mut u64, root: *mut u64, now_secs: i64, fail: *mut u64) -> i64;
+    fn vesper_h3_endpoint_channel_verify_with_store(c: *mut u64, tls: *mut u64, trust: *mut u64, now_secs: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_ecdh_clear(slot: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_accept(result: *mut u64, e: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_accept_reset(e: *mut u64, packet: *mut u64) -> i64;
@@ -9273,6 +9388,9 @@ unsafe extern "C" {
     fn vesper_h3_endpoint_server_chain_new(result: *mut u64) -> i64;
     fn vesper_h3_endpoint_stateless_reset(key: *mut u64, cid: *mut u64, received_len: i64, dst: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_ticket_close(ticket: *mut u64) -> i64;
+    fn vesper_h3_endpoint_trust_store_anchor(store: *mut u64, der: *mut u64) -> i64;
+    fn vesper_h3_endpoint_trust_store_crl(store: *mut u64, der: *mut u64) -> i64;
+    fn vesper_h3_endpoint_trust_store_new(result: *mut u64, require_crls: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `h3_endpoint`.
@@ -9795,6 +9913,36 @@ pub fn channel_verify(c: &mut Channel, tls: &mut QuicTls, root: &[u8], now_secs:
         5 => Err(ChannelVerifyError::vesper__warp_2tls__recovery__RecoveryError(<vesper__warp_2tls__recovery__RecoveryError as Abi>::get(&fail[1..]))),
         6 => Err(ChannelVerifyError::vesper__warp_2tls__channel__ChannelError(<vesper__warp_2tls__channel__ChannelError as Abi>::get(&fail[1..]))),
         status => panic!("invalid failure status {status} from vesper_h3_endpoint_channel_verify"),
+    }
+}
+
+/// The errors `channel_verify_with_store` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ChannelVerifyWithStoreError {
+    vesper__crypto__CryptoError(vesper__crypto__CryptoError),
+    vesper__warp_2tls__wire__WireError(vesper__warp_2tls__wire__WireError),
+    vesper__warp_2tls__params__TransportParameterError(vesper__warp_2tls__params__TransportParameterError),
+    vesper__warp_2tls__HandshakeError(vesper__warp_2tls__HandshakeError),
+    vesper__warp_2tls__recovery__RecoveryError(vesper__warp_2tls__recovery__RecoveryError),
+    vesper__warp_2tls__channel__ChannelError(vesper__warp_2tls__channel__ChannelError),
+}
+
+/// Calls `channel_verify_with_store` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_channel_verify_with_store`).
+pub fn channel_verify_with_store(c: &mut Channel, tls: &mut QuicTls, trust: &TrustStore, now_secs: u64) -> Result<(), ChannelVerifyWithStoreError> {
+    let mut fail = [0u64; 5];
+    // SAFETY: `vesper_h3_endpoint_channel_verify_with_store` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_h3_endpoint_channel_verify_with_store(c.words.as_mut_ptr(), tls.words.as_mut_ptr(), trust.words.as_ptr().cast_mut(), now_secs as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(ChannelVerifyWithStoreError::vesper__crypto__CryptoError(<vesper__crypto__CryptoError as Abi>::get(&fail[1..]))),
+        2 => Err(ChannelVerifyWithStoreError::vesper__warp_2tls__wire__WireError(<vesper__warp_2tls__wire__WireError as Abi>::get(&fail[1..]))),
+        3 => Err(ChannelVerifyWithStoreError::vesper__warp_2tls__params__TransportParameterError(<vesper__warp_2tls__params__TransportParameterError as Abi>::get(&fail[1..]))),
+        4 => Err(ChannelVerifyWithStoreError::vesper__warp_2tls__HandshakeError(<vesper__warp_2tls__HandshakeError as Abi>::get(&fail[1..]))),
+        5 => Err(ChannelVerifyWithStoreError::vesper__warp_2tls__recovery__RecoveryError(<vesper__warp_2tls__recovery__RecoveryError as Abi>::get(&fail[1..]))),
+        6 => Err(ChannelVerifyWithStoreError::vesper__warp_2tls__channel__ChannelError(<vesper__warp_2tls__channel__ChannelError as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_h3_endpoint_channel_verify_with_store"),
     }
 }
 
@@ -11054,6 +11202,34 @@ pub fn ticket_close(ticket: &mut Ticket) -> () {
     { let _ = raw; }
 }
 
+/// Calls `trust_store_anchor` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_trust_store_anchor`).
+pub fn trust_store_anchor(store: &mut TrustStore, der: &[u8]) -> bool {
+    // SAFETY: `vesper_h3_endpoint_trust_store_anchor` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(der, |view_der| unsafe { vesper_h3_endpoint_trust_store_anchor(store.words.as_mut_ptr(), view_der) });
+    raw != 0
+}
+
+/// Calls `trust_store_crl` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_trust_store_crl`).
+pub fn trust_store_crl(store: &mut TrustStore, der: &[u8]) -> bool {
+    // SAFETY: `vesper_h3_endpoint_trust_store_crl` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(der, |view_der| unsafe { vesper_h3_endpoint_trust_store_crl(store.words.as_mut_ptr(), view_der) });
+    raw != 0
+}
+
+/// Calls `trust_store_new` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_trust_store_new`).
+pub fn trust_store_new(require_crls: bool) -> TrustStore {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_h3_endpoint_trust_store_new` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_h3_endpoint_trust_store_new(result.as_mut_ptr(), require_crls as i64) };
+    unsafe { TrustStore::from_words(&result[0..]) }
+}
+
 impl Channel {
     /// `channel_accept` (`vesper_h3_endpoint_channel_accept`).
     pub fn accept(&mut self, tls: &mut QuicTls, alpn: &[u8], local: &[u8], chain: &vesper__warp_2tls__wire__ServerChain, signature: ServerSignature, key: &[u8]) -> Result<(), ChannelAcceptError> {
@@ -11138,6 +11314,11 @@ impl Channel {
     /// `channel_verify` (`vesper_h3_endpoint_channel_verify`).
     pub fn verify(&mut self, tls: &mut QuicTls, root: &[u8], now_secs: u64) -> Result<(), ChannelVerifyError> {
         channel_verify(self, tls, root, now_secs)
+    }
+
+    /// `channel_verify_with_store` (`vesper_h3_endpoint_channel_verify_with_store`).
+    pub fn verify_with_store(&mut self, tls: &mut QuicTls, trust: &TrustStore, now_secs: u64) -> Result<(), ChannelVerifyWithStoreError> {
+        channel_verify_with_store(self, tls, trust, now_secs)
     }
 }
 
@@ -11428,5 +11609,22 @@ impl Ticket {
     /// `ticket_close` (`vesper_h3_endpoint_ticket_close`).
     pub fn close(&mut self) -> () {
         ticket_close(self)
+    }
+}
+
+impl TrustStore {
+    /// `trust_store_anchor` (`vesper_h3_endpoint_trust_store_anchor`).
+    pub fn anchor(&mut self, der: &[u8]) -> bool {
+        trust_store_anchor(self, der)
+    }
+
+    /// `trust_store_crl` (`vesper_h3_endpoint_trust_store_crl`).
+    pub fn crl(&mut self, der: &[u8]) -> bool {
+        trust_store_crl(self, der)
+    }
+
+    /// `trust_store_new` (`vesper_h3_endpoint_trust_store_new`).
+    pub fn new(require_crls: bool) -> TrustStore {
+        trust_store_new(require_crls)
     }
 }

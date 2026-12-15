@@ -43,17 +43,21 @@ fn transport_config() -> Arc<TransportConfig> {
 }
 
 fn server_config() -> Arc<ServerConfig> {
-    server_config_with(provider())
+    server_config_with(provider(), SERVER_CERT, SERVER_KEY)
 }
 
-fn server_config_with(crypto: Arc<rustls::crypto::CryptoProvider>) -> Arc<ServerConfig> {
+fn server_config_with(
+    crypto: Arc<rustls::crypto::CryptoProvider>,
+    cert: &[u8],
+    key: &[u8],
+) -> Arc<ServerConfig> {
     let mut tls = rustls::ServerConfig::builder_with_provider(crypto)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(
-            vec![CertificateDer::from(SERVER_CERT.to_vec())],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(SERVER_KEY.to_vec())),
+            vec![CertificateDer::from(cert.to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
         )
         .unwrap();
     tls.alpn_protocols = vec![b"h3".to_vec()];
@@ -569,7 +573,8 @@ mod interop {
             &mut self,
             ticket: Option<&mut SessionTicket>,
             expect_retry: bool,
-        ) -> ScheduledTransport {
+            trust: Option<(&tls::TrustStore, u64)>,
+        ) -> Result<ScheduledTransport, tls::ChannelVerifyWithStoreError> {
             let mut pending = ClientHandshake::default();
             let source = if self.server { wire::SERVER } else { CLIENT };
             let local = wire::params(source, self.server);
@@ -638,7 +643,26 @@ mod interop {
                         .unwrap();
                     }
                     tls::Progress::VerifyServer => {
-                        tls::channel_verify(&mut path, &mut tls, TEST_CA, NOW_SECS).unwrap();
+                        if let Some((store, now)) = trust {
+                            if let Err(e) =
+                                tls::channel_verify_with_store(&mut path, &mut tls, store, now)
+                            {
+                                assert_eq!(path.as_ref().progress(), tls::Progress::VerifyServer);
+                                assert!(
+                                    ScheduledTransport::from_channel(
+                                        tls,
+                                        path,
+                                        &local,
+                                        &wire::config(),
+                                        self.now
+                                    )
+                                    .is_err()
+                                );
+                                return Err(e);
+                            }
+                        } else {
+                            tls::channel_verify(&mut path, &mut tls, TEST_CA, NOW_SECS).unwrap();
+                        }
                         break;
                     }
                     tls::Progress::ChannelDone => break,
@@ -656,7 +680,7 @@ mod interop {
             for mut d in short {
                 transport.receive(&mut d, self.now).unwrap();
             }
-            transport
+            Ok(transport)
         }
     }
 
@@ -711,7 +735,7 @@ mod interop {
     ) -> ScheduledTransport {
         let mut link = Link::new(server, config);
         let resumed = ticket.is_some();
-        let mut transport = link.establish(ticket, retry);
+        let mut transport = link.establish(ticket, retry, None).unwrap();
         assert_eq!(transport.resumed(), resumed);
         let mut client = ClientConnection::new(H3Config::default());
         let mut service = ServerConnection::new(H3Config::default());
@@ -781,12 +805,74 @@ mod interop {
     }
 
     #[test]
+    fn scheduled_client_checks_crls_before_attaching() {
+        use rustls::client::{WebPkiServerVerifier, danger::ServerCertVerifier};
+        use rustls::pki_types::CertificateRevocationListDer;
+        use tls::ChannelVerifyWithStoreError::vesper__warp_2tls__HandshakeError as Handshake;
+        use tls::vesper__warp_2tls__HandshakeError::UntrustedCertificate;
+
+        const ROOT: &[u8] = include_bytes!("../../vesper-warp-tls/tests/fixtures/rsa-ca.der");
+        const LEAF: &[u8] = include_bytes!("../../vesper-warp-tls/tests/fixtures/rsa.der");
+        const TEST_KEY: &[u8] =
+            include_bytes!("../../vesper-crypto-sys/tests/fixtures/rsa2048.pk8");
+        const CLEAN: &[u8] = include_bytes!("../../vesper-warp-tls/tests/fixtures/clean-crl.der");
+        const REVOKED: &[u8] =
+            include_bytes!("../../vesper-warp-tls/tests/fixtures/revoked-crl.der");
+        const EXPIRED: u64 = 1_956_528_001;
+        let cfg = server_config_with(provider(), LEAF, TEST_KEY);
+        let verify = |store: &tls::TrustStore, now| {
+            let mut link = Link::new(false, Some(cfg.clone()));
+            match link.establish(None, false, Some((store, now))) {
+                Ok(_) => true,
+                Err(Handshake(UntrustedCertificate)) => false,
+                Err(e) => panic!("unexpected authentication error {e:?}"),
+            }
+        };
+
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(TEST_CA)).unwrap();
+        roots.add(CertificateDer::from(ROOT)).unwrap();
+        let roots = Arc::new(roots);
+        let mut store = tls::trust_store_new(true);
+        assert!(!verify(&store, NOW_SECS));
+        assert!(tls::trust_store_anchor(&mut store, TEST_CA));
+        assert!(tls::trust_store_anchor(&mut store, ROOT));
+        assert!(!verify(&store, NOW_SECS));
+
+        for (crl, now, expected) in [
+            (CLEAN, NOW_SECS, true),
+            (CLEAN, EXPIRED, false),
+            (REVOKED, NOW_SECS, false),
+        ] {
+            let oracle = WebPkiServerVerifier::builder_with_provider(roots.clone(), provider())
+                .with_crls([CertificateRevocationListDer::from(crl)])
+                .enforce_revocation_expiration()
+                .build()
+                .unwrap();
+            let result = oracle.verify_server_cert(
+                &CertificateDer::from(LEAF),
+                &[],
+                &HOST.try_into().unwrap(),
+                &[],
+                UnixTime::since_unix_epoch(Duration::from_secs(now)),
+            );
+            assert_eq!(result.is_ok(), expected, "{result:?}");
+            let mut store = tls::trust_store_new(true);
+            assert!(tls::trust_store_crl(&mut store, crl));
+            assert!(tls::trust_store_anchor(&mut store, TEST_CA));
+            assert!(!verify(&store, now));
+            assert!(tls::trust_store_anchor(&mut store, ROOT));
+            assert_eq!(verify(&store, now), expected);
+        }
+    }
+
+    #[test]
     fn tls_retry_with_quinn_full_and_resumed() {
         use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519MLKEM768};
         for group in [SECP256R1, SECP384R1, X25519MLKEM768] {
             let mut crypto = rustls::crypto::aws_lc_rs::default_provider();
             crypto.kx_groups = vec![group];
-            let config = server_config_with(Arc::new(crypto));
+            let config = server_config_with(Arc::new(crypto), SERVER_CERT, SERVER_KEY);
             let mut first = exchange(false, Some(config.clone()), None, true);
             assert!(first.ticket_ready());
             let mut ticket = first.take_ticket(ISSUED_MS).unwrap();

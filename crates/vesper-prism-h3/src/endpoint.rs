@@ -245,7 +245,8 @@ impl ScheduledTransport {
 }
 
 /// A single-use ticket. Retain server tickets by identity and keep the
-/// client ticket with the verified name and protocol that issued it.
+/// client ticket with the verified name, protocol and trust configuration
+/// that issued it. Clear cached tickets when roots or revocation lists change.
 pub struct SessionTicket(binding::Ticket);
 
 impl Drop for SessionTicket {
