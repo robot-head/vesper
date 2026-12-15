@@ -115,7 +115,8 @@ pub copy struct Table {
     pos: u64,
     size: u64,
     capacity: u64,
-    limit: u64
+    limit: u64,
+    bounded: bool
 }
 
 pub copy struct ElementSegment {
@@ -226,6 +227,8 @@ copy struct Limits {
 pub struct StorageExports {
     globals: ChunkSeq[Link],
     memories: ChunkSeq[Link],
+    tables: ChunkSeq[Link],
+    live_table: Option[Table],
     initial: u64,
     limit: u64,
     bounded: bool
@@ -235,6 +238,8 @@ pub fn no_exports() -> StorageExports {
     StorageExports {
         globals: ChunkSeq::new[Link](),
         memories: ChunkSeq::new[Link](),
+        tables: ChunkSeq::new[Link](),
+        live_table: Option::None,
         initial: 0,
         limit: 0,
         bounded: false
@@ -449,7 +454,7 @@ fn read_table(
     };
     require(limit >= n || flags == 0);
     let pos = elements.len();
-    tables.push(Table { kind, pos, size: n, capacity: n, limit });
+    tables.push(Table { kind, pos, size: n, capacity: n, limit, bounded: flags == 1 });
     if !checking {
         require(n <= MAX_ELEMENTS -% elements.len());
         for i in 0..n {
@@ -575,6 +580,8 @@ pub fn read_linked(
     let mut exports = ChunkSeq::new[Link]();
     let mut global_exports = ChunkSeq::new[Link]();
     let mut memory_exports = ChunkSeq::new[Link]();
+    let mut table_exports = ChunkSeq::new[Link]();
+    let mut imported_table = false;
     let mut imported_memory = false;
     let mut segments = ChunkSeq::new[Segment]();
     let mut passive_bytes = ChunkSeq::new[u8]();
@@ -666,8 +673,29 @@ pub fn read_linked(
                         }
                     }
                     imports.push(symbol);
-                } else if checking && kind == TABLE_KIND {
+                } else if kind == TABLE_KIND {
                     read_table(in bytes, inout section, inout tables, inout elements, true);
+                    if !checking {
+                        if imported_table
+                            || !same(in bytes, module, namespace)
+                            || find(in bytes, in storage.tables.as_slice(), field) != 0
+                        {
+                            return Fail::raise(LINK_ERROR);
+                        }
+                        let t = match storage.live_table {
+                            Option::Some(item) => item,
+                            Option::None => return Fail::raise(LINK_ERROR),
+                        };
+                        let requested = table_at(in tables.as_slice(), 0);
+                        if t.kind != requested.kind
+                            || t.size < requested.size
+                            || (requested.bounded && (!t.bounded || t.limit > requested.limit))
+                        {
+                            return Fail::raise(LINK_ERROR);
+                        }
+                        tables.try_set(0, t);
+                        imported_table = true;
+                    }
                 } else if kind == GLOBAL_KIND {
                     let t = valtype(in bytes, inout section);
                     let flag = read(in bytes, inout section);
@@ -836,6 +864,7 @@ pub fn read_linked(
                     exports.push(Link { name, kind: slot });
                 } else if kind == TABLE_KIND {
                     require(slot < tables.len());
+                    table_exports.push(Link { name, kind: slot });
                 } else if kind == GLOBAL_KIND {
                     require(slot < globals.len());
                     global_exports.push(Link { name, kind: slot });
@@ -965,6 +994,9 @@ pub fn read_linked(
     }
     require(functions.len() == declarations.len());
     require(!counted || data_count == segments.len());
+    if !imported_table && storage.tables.len() > 0 {
+        return Fail::raise(LINK_ERROR);
+    }
     Module {
         types,
         tags,
@@ -981,6 +1013,8 @@ pub fn read_linked(
         storage_exports: StorageExports {
             globals: global_exports,
             memories: memory_exports,
+            tables: table_exports,
+            live_table: Option::None,
             initial: limits.initial,
             limit: limits.limit,
             bounded: limits.bounded

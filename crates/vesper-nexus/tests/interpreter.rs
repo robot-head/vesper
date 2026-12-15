@@ -1,6 +1,8 @@
 //! Compare the Vesper interpreter against the current component-host backend.
 #![cfg(all(not(target_arch = "wasm32"), feature = "component-host"))]
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use vesper_nexus::interpreter::*;
 use vesper_nexus::ring::{FILTER_EVEN_DOUBLE_WAT, FILTER_THRESHOLD_WAT};
 use wasmtime::{Config, Engine, ExternRef, Instance, Memory, MemoryType, Module, Store, Trap, Val};
@@ -949,7 +951,8 @@ fn raw(value: &Val) -> u64 {
 
 fn image_size(text: &str, module: &Module) -> usize {
     const GROW: &str = "memory.grow";
-    const GROW_SCRIPT_CAPACITY: usize = 1 + 0x132;
+    // Maximum reached by the first module in memory_grow.wast.
+    const GROW_SCRIPT_CAPACITY: usize = 804;
     if text.contains(GROW) {
         return PAGE * GROW_SCRIPT_CAPACITY;
     }
@@ -1192,11 +1195,16 @@ fn instantiate_script(
     }
 }
 
-struct ScriptModule<'a> {
+struct ScriptStore {
     store: Store<()>,
+    memory: Vec<u8>,
+    shared: Option<CoreStore>,
+}
+
+struct ScriptModule<'a> {
+    family: Rc<RefCell<ScriptStore>>,
     oracle: Instance,
     instance: CoreInstance,
-    memory: Vec<u8>,
     isolated: HashMap<&'a str, Vec<u8>>,
     bytes: Vec<u8>,
 }
@@ -1236,11 +1244,45 @@ impl<'a> ScriptModule<'a> {
             }
         }
         Self {
-            store,
+            family: Rc::new(RefCell::new(ScriptStore {
+                store,
+                memory,
+                shared: None,
+            })),
             oracle,
             instance,
-            memory,
             isolated,
+            bytes,
+        }
+    }
+
+    fn import_storage(&mut self, name: &str, bytes: Vec<u8>, module: &Module) -> Self {
+        let ScriptStore {
+            store,
+            memory,
+            shared,
+        } = &mut *self.family.borrow_mut();
+        let mut linker = wasmtime::Linker::new(store.engine());
+        linker.instance(&mut *store, name, self.oracle).unwrap();
+        store.set_fuel(BUDGET).unwrap();
+        let oracle = linker.instantiate(&mut *store, module).unwrap();
+        let shared = shared.get_or_insert_with(|| {
+            if module
+                .imports()
+                .any(|item| matches!(item.ty(), wasmtime::ExternType::Table(_)))
+            {
+                wasm_share_table(&mut self.instance).unwrap()
+            } else {
+                wasm_share_memory(&mut self.instance).unwrap()
+            }
+        });
+        let instance =
+            wasm_import_storage(&self.instance, shared, name, &bytes, memory, BUDGET).unwrap();
+        Self {
+            family: Rc::clone(&self.family),
+            oracle,
+            instance,
+            isolated: HashMap::new(),
             bytes,
         }
     }
@@ -1255,7 +1297,12 @@ impl<'a> ScriptModule<'a> {
         const UNINITIALIZED_ELEMENT: &str = "\"uninitialized element\"";
         const UNINITIALIZED_AT_TWO: &str = "\"uninitialized element 2\"";
         const TYPE_MISMATCH: &str = "\"indirect call type mismatch\"";
-        const SCRIPT_BUDGET: u64 = 1_000_000;
+        const SCRIPT_BUDGET: u64 = 2_000_000;
+        let ScriptStore {
+            store,
+            memory,
+            shared,
+        } = &mut *self.family.borrow_mut();
         let line = rest.trim();
         if let Some(query) = line.strip_prefix(GET) {
             assert_eq!(kind, RETURN);
@@ -1267,13 +1314,10 @@ impl<'a> ScriptModule<'a> {
                 .trim()
                 .strip_suffix(')')
                 .unwrap();
-            let global = self
-                .oracle
-                .get_global(&mut self.store, name.as_ref())
-                .unwrap();
-            let output = global.get(&mut self.store);
+            let global = self.oracle.get_global(&mut *store, name.as_ref()).unwrap();
+            let output = global.get(&mut *store);
             let actual = wasm_read_global(&self.instance, name.as_ref()).unwrap();
-            check_value(literals, &self.store, expected.trim(), output, actual, line);
+            check_value(literals, store, expected.trim(), output, actual, line);
             return;
         }
         let text = if kind == INVOKE {
@@ -1290,7 +1334,7 @@ impl<'a> ScriptModule<'a> {
             let (param, word) = if let Some(id) = literal.strip_prefix(REF_EXTERN) {
                 let id = bits(id, true);
                 (
-                    Val::ExternRef(Some(ExternRef::new(&mut self.store, id).unwrap())),
+                    Val::ExternRef(Some(ExternRef::new(&mut *store, id).unwrap())),
                     id + 1,
                 )
             } else if literal == REF_NULL_FUNC {
@@ -1307,20 +1351,32 @@ impl<'a> ScriptModule<'a> {
         }
         let expected = tail.trim_start().strip_prefix(')').unwrap().trim();
         let budget = SCRIPT_BUDGET;
-        self.store.set_fuel(budget).unwrap();
-        let function = self.oracle.get_func(&mut self.store, name).unwrap();
-        let arity = function.ty(&self.store).results().len();
+        store.set_fuel(budget).unwrap();
+        let function = self.oracle.get_func(&mut *store, name).unwrap();
+        let arity = function.ty(&*store).results().len();
         let mut output = vec![Val::I32(0); arity];
-        let oracle = function.call(&mut self.store, &params, &mut output);
+        let oracle = function.call(&mut *store, &params, &mut output);
         let mut results = vec![0; arity];
-        let actual = wasm_invoke(
-            &mut self.instance,
-            name,
-            &input,
-            &mut self.memory,
-            budget,
-            &mut results,
-        );
+        let actual = if let Some(shared) = shared {
+            wasm_invoke_shared(
+                &mut self.instance,
+                shared,
+                name,
+                &input,
+                memory,
+                budget,
+                &mut results,
+            )
+        } else {
+            wasm_invoke(
+                &mut self.instance,
+                name,
+                &input,
+                memory,
+                budget,
+                &mut results,
+            )
+        };
         if !self.isolated.is_empty() {
             for bytes in [&self.bytes, &self.isolated[name]] {
                 let single = wasm_core(bytes, name, &input, &mut [], budget);
@@ -1359,7 +1415,7 @@ impl<'a> ScriptModule<'a> {
                 let end = remaining.find(')').unwrap_or_else(|| panic!("{line}"));
                 check_value(
                     literals,
-                    &self.store,
+                    store,
                     &remaining[..=end],
                     output[i],
                     results[i],
@@ -1375,7 +1431,7 @@ impl<'a> ScriptModule<'a> {
         } else {
             assert_eq!(
                 actual.consumed,
-                budget - self.store.get_fuel().unwrap(),
+                budget - store.get_fuel().unwrap(),
                 "{line}"
             );
         }
@@ -1676,6 +1732,172 @@ fn linked_guest_functions_have_private_indices_and_structural_import_types() {
 }
 
 #[test]
+fn live_table_preserves_externrefs_and_growth_on_trap() {
+    const LIBRARY: &str = "objects";
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    let mut owner = ScriptModule::new(
+        &literals.engine,
+        r#"module
+          (table (export "items") 1 3 externref)
+          (func (export "seed") (param externref) i32.const 0 local.get 0 table.set)
+          (func (export "read") (param i32) (result externref) local.get 0 table.get)
+          (func (export "size") (result i32) table.size))"#,
+        false,
+    );
+    owner.action(&mut literals, RETURN, r#"(invoke "seed" (ref.extern 5)))"#);
+    let bytes = wat::parse_str(
+        r#"(module (import "objects" "items" (table 0 4 externref))
+          (func (export "first") (result externref) i32.const 0 table.get)
+          (func (export "append") (param externref)
+            local.get 0 i32.const 2 table.grow drop unreachable))"#,
+    )
+    .unwrap();
+    let module = Module::new(&literals.engine, &bytes).unwrap();
+    let mut client = owner.import_storage(LIBRARY, bytes, &module);
+    client.action(&mut literals, RETURN, r#"(invoke "first") (ref.extern 5))"#);
+    client.action(
+        &mut literals,
+        TRAP,
+        r#"(invoke "append" (ref.extern 8)) "unreachable")"#,
+    );
+    owner.action(&mut literals, RETURN, r#"(invoke "size") (i32.const 3))"#);
+    owner.action(
+        &mut literals,
+        RETURN,
+        r#"(invoke "read" (i32.const 2)) (ref.extern 8))"#,
+    );
+    let mut family = owner.family.borrow_mut();
+    let shared = family.shared.as_mut().unwrap();
+    for text in [
+        r#"(module (import "objects" "items" (table 4 externref)))"#,
+        r#"(module (import "objects" "items" (table 1 2 externref)))"#,
+        r#"(module (import "objects" "items" (table 3 funcref)))"#,
+        r#"(module (import "objects" "other" (table 3 externref)))"#,
+        r#"(module (table 3 externref))"#,
+    ] {
+        let bytes = wat::parse_str(text).unwrap();
+        assert_eq!(
+            wasm_import_storage(&owner.instance, shared, LIBRARY, &bytes, &mut [], BUDGET).err(),
+            Some(LINK_ERROR),
+            "{text}"
+        );
+    }
+    let bytes = wat::parse_str(
+        r#"(module
+      (func $f (export "call"))
+      (table (export "t") 1 funcref (ref.func $f)))"#,
+    )
+    .unwrap();
+    let mut local = wasm_open_core(&bytes, &mut [], BUDGET).unwrap();
+    assert_eq!(wasm_share_table(&mut local).err(), Some(LINK_ERROR));
+    assert_eq!(
+        wasm_invoke(&mut local, "call", &[], &mut [], BUDGET, &mut []).status,
+        OK
+    );
+}
+
+#[test]
+fn reexported_memory_preserves_growth_and_writes_across_traps() {
+    const FIRST: &str = "first";
+    const SECOND: &str = "second";
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    let mut owner = ScriptModule::new(
+        &literals.engine,
+        r#"module
+          (memory (export "buffer") 1 4)
+          (func (export "grow") (result i32) i32.const 1 memory.grow)
+          (func (export "size") (result i32) memory.size)
+          (func (export "read") (result i32) i32.const 131072 i32.load8_u))"#,
+        false,
+    );
+    owner.action(&mut literals, RETURN, r#"(invoke "grow") (i32.const 1))"#);
+    let second = wat::parse_str(
+        r#"(module (import "first" "buffer" (memory 2))
+          (export "alias" (memory 0))
+          (func (export "write")
+            i32.const 1 memory.grow drop
+            i32.const 131072 i32.const 53 i32.store8 unreachable))"#,
+    )
+    .unwrap();
+    let module = Module::new(&literals.engine, &second).unwrap();
+    let mut second = owner.import_storage(FIRST, second, &module);
+    assert_eq!(
+        wasm_share_memory(&mut owner.instance).err(),
+        Some(LINK_ERROR)
+    );
+    second.action(&mut literals, TRAP, r#"(invoke "write") "unreachable")"#);
+    owner.action(&mut literals, RETURN, r#"(invoke "read") (i32.const 53))"#);
+    let third = wat::parse_str(
+        r#"(module (import "second" "alias" (memory 3 4))
+          (func (export "size") (result i32) memory.size))"#,
+    )
+    .unwrap();
+    let module = Module::new(&literals.engine, &third).unwrap();
+    let mut third = second.import_storage(SECOND, third, &module);
+    third.action(&mut literals, RETURN, r#"(invoke "size") (i32.const 3))"#);
+    {
+        let ScriptStore {
+            store,
+            memory,
+            shared,
+        } = &mut *owner.family.borrow_mut();
+        let shared = shared.as_mut().unwrap();
+        let bad = wat::parse_str(
+            r#"(module (import "first" "buffer" (memory 3 4))
+               (start $start)
+               (func $start i32.const 1 memory.grow drop unreachable))"#,
+        )
+        .unwrap();
+        let mut linker = wasmtime::Linker::new(&literals.engine);
+        linker.instance(&mut *store, FIRST, owner.oracle).unwrap();
+        let module = Module::new(&literals.engine, &bad).unwrap();
+        let err = linker.instantiate(&mut *store, &module).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<Trap>(),
+            Some(&Trap::UnreachableCodeReached)
+        );
+        assert_eq!(
+            wasm_import_storage(&owner.instance, shared, FIRST, &bad, memory, BUDGET).err(),
+            Some(UNREACHABLE)
+        );
+        let mut output = [0];
+        assert_eq!(
+            wasm_invoke(
+                &mut owner.instance,
+                "size",
+                &[],
+                memory,
+                BUDGET,
+                &mut output
+            )
+            .status,
+            LINK_ERROR
+        );
+        assert_eq!(
+            wasm_invoke_shared(
+                &mut owner.instance,
+                shared,
+                "size",
+                &[],
+                &mut memory[..PAGE],
+                BUDGET,
+                &mut output
+            )
+            .status,
+            LINK_ERROR
+        );
+    }
+    owner.action(&mut literals, RETURN, r#"(invoke "size") (i32.const 4))"#);
+    third.action(&mut literals, RETURN, r#"(invoke "size") (i32.const 4))"#);
+}
+
+#[test]
 fn guest_memory_exports_share_growth_limits_and_visible_bytes() {
     let mut literals = Literals {
         engine: engine(),
@@ -1852,7 +2074,9 @@ fn default_array_initializers_retain_identity_and_length() {
 fn upstream_scalar_actions() {
     use std::{env, fs, path::PathBuf};
     // Script, modules, actions (including traps), invalid, malformed.
-    const FILES: [(&str, usize, usize, usize, usize); 80] = [
+    const FILES: [(&str, usize, usize, usize, usize); 82] = [
+        ("table_grow.wast", 9, 43, 7, 0),
+        ("memory_grow.wast", 9, 89, 9, 0),
         ("data.wast", 32, 16, 20, 1),
         ("global.wast", 9, 67, 40, 7),
         ("ref_func.wast", 3, 10, 4, 0),
@@ -1970,7 +2194,8 @@ fn upstream_scalar_actions() {
             source = format!("(module {source})");
         }
         let mut current = None;
-        let mut instances = HashMap::new();
+        let mut instances: HashMap<&str, ScriptModule<'_>> = HashMap::new();
+        let mut registered: HashMap<&str, &str> = HashMap::new();
         let mut provider: Option<(&str, Vec<u8>)> = None;
         let mut counts = (0, 0, 0, 0);
         for text in directives(&source) {
@@ -2022,21 +2247,43 @@ fn upstream_scalar_actions() {
                         ""
                     };
                     current = Some(name);
+                    let importer = if registered.is_empty() {
+                        None
+                    } else {
+                        let bytes = parse_named(&format!("({text}"));
+                        let module = Module::new(&literals.engine, &bytes).unwrap();
+                        module.imports().find_map(|import| {
+                            let id = registered.get(import.module())?;
+                            Some(instances.get_mut(id).unwrap().import_storage(
+                                import.module(),
+                                bytes.clone(),
+                                &module,
+                            ))
+                        })
+                    };
                     instances.insert(
                         name,
-                        ScriptModule::linked(&literals.engine, text, isolate, library),
+                        importer.unwrap_or_else(|| {
+                            ScriptModule::linked(&literals.engine, text, isolate, library)
+                        }),
                     );
                     counts.0 += 1;
                 }
                 REGISTER => {
-                    let name = rest
+                    let (name, target) = rest
                         .trim()
                         .strip_prefix('"')
                         .unwrap()
-                        .strip_suffix("\")")
+                        .split_once('"')
                         .unwrap();
-                    assert!(provider.is_none());
-                    provider = Some((name, instances[current.unwrap()].bytes.clone()));
+                    let target = target.strip_suffix(')').unwrap().trim();
+                    if target.is_empty() {
+                        assert!(provider.is_none());
+                        provider = Some((name, instances[current.unwrap()].bytes.clone()));
+                    } else {
+                        assert!(instances.contains_key(target));
+                        assert!(registered.insert(name, target).is_none());
+                    }
                 }
                 INVALID_MODULE | MALFORMED => {
                     rejection(&literals.engine, kind, rest);
