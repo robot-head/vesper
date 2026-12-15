@@ -321,6 +321,7 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/ArenaGuard.lean",
         "packages/vesper-egraph/proofs/ArenaBranch.lean",
         "packages/vesper-egraph/proofs/ArenaConversion.lean",
+        "packages/vesper-egraph/proofs/ArenaSession.lean",
     ],
     "ArenaClifProofs": [
         "packages/vesper-egraph/proofs/ArenaClif.lean",
@@ -3912,6 +3913,125 @@ def _resume_text(emitter, body, handlers, api, codes, machine, operations, types
         "}",
     ]) + "\n"
 
+_SESSION_CONTROL = "packages/vesper-codegen-control-emit/src/lib.ves"
+
+def _session_text(control, api, codes, builder):
+    methods = [_resume_part(builder, header, "\n    }") + "\n    }" for header in [
+        "    pub fn switch_to_block(",
+        "    fn none(",
+        "    pub fn iconst(",
+        "    pub fn store(",
+        "    pub fn return_(",
+    ]]
+    # The API's Builder wraps the native Builder under an import alias.
+    # Flatten the two module scopes without substituting either implementation.
+    wrappers = [_resume_part(api, header, "\n}") + "\n}" for header in [
+        "pub copy struct Value {",
+        "pub copy struct Block {",
+        "pub struct Builder {",
+        "pub fn ty_i32(",
+        "pub fn mem_trusted(",
+        "pub fn block_of_word(",
+        "pub fn create_block(",
+        "pub fn switch_to_block(",
+        "pub fn ins_iconst(",
+        "pub fn ins_convert(",
+        "pub fn ins_uextend(",
+        "pub fn ins_bitcast(",
+        "pub fn ins_store(",
+        "pub fn vals1(",
+        "pub fn ins_return1(",
+    ]]
+    wrappers.extend([_resume_part(control, "pub fn " + name + "(", "\n}") + "\n}" for name in [
+        "emit_session_exit", "emit_session_violation",
+    ]])
+    raw = "\n\n".join(wrappers)
+    _require(raw.count("NativeBuilder") == 1 and "SessionBuilder" not in raw, "Changed API builder aliases")
+    return "\n\n".join([
+        _resume_part(builder, "const STORE_LAST:", ";") + ";",
+        _resume_part(builder, "const IMM_BITS:", ";") + ";",
+        _resume_part(builder, "pub fn mask(", "\n}") + "\n}",
+        _resume_part(codes, "pub enum Store:", "\n}") + "\n}",
+        _resume_part(codes, "pub enum MemFlag:", "\n}") + "\n}",
+        "impl Builder {\n" + "\n\n".join(methods) + "\n}",
+        raw.replace("Builder", "SessionBuilder").replace("NativeSessionBuilder", "Builder"),
+    ]) + "\n"
+
+_SESSION_ENTRIES = {
+    "c": "Builder::iconst",
+    "n": "Builder::none",
+    "u": "Builder::return_",
+    "w": "Builder::store",
+    "a": "create_block",
+    "e": "emit_session_exit",
+    "v": "emit_session_violation",
+    "b": "ins_bitcast",
+    "d": "ins_convert",
+    "i": "ins_iconst",
+    "r": "ins_return1",
+    "s": "ins_store",
+    "x": "ins_uextend",
+}
+
+_SESSION_REGIONS = [
+    ("c", "O", [
+        ("c0", "O"), ("c", "c0"),
+    ]),
+    ("n", "A B X", [
+        ("n4", ""), ("n6", "A B"), ("n5", "n6"), ("n3", "n4 n5"), ("n1", "n3"), ("n2", "X n3"),
+        ("n0", "n1 n2"), ("n", "n0"),
+    ]),
+    ("u", "n", [
+        ("u0", "n"), ("u", "u0"),
+    ]),
+    ("w", "n", [
+        ("w4", ""), ("w6", "n"), ("w5", "w6"), ("w3", "w4 w5"), ("w1", "w3"), ("w2", "w3"),
+        ("w0", "w1 w2"), ("w", "w0"),
+    ]),
+    ("a", "Z", [
+        ("a0", "Z"), ("a", "a0"),
+    ]),
+    ("e", "b s i r a x", [
+        ("e9", ""), ("e7", "a e9"), ("e8", "e9"), ("e3", "s i r e7 e8"), ("e1", "b e3"),
+        ("e6", "e3"), ("e4", "b x e6"), ("e5", "e6"), ("e2", "e4 e5"), ("e0", "e1 e2"),
+        ("e", "e0"),
+    ]),
+    ("v", "i r", [
+        ("v0", "i r"), ("v", "v0"),
+    ]),
+    ("b", "d", [
+        ("b0", "d"), ("b", "b0"),
+    ]),
+    ("d", "K", [
+        ("d0", "K"), ("d", "d0"),
+    ]),
+    ("i", "c", [
+        ("i0", "c"), ("i", "i0"),
+    ]),
+    ("r", "u", [
+        ("r0", "u"), ("r", "r0"),
+    ]),
+    ("s", "w", [
+        ("s0", "w"), ("s", "s0"),
+    ]),
+    ("x", "d", [
+        ("x0", "d"), ("x", "x0"),
+    ]),
+]
+
+_SESSION_TOTAL = [
+    "Builder::switch_to_block",
+    "block_of_word",
+    "const$IMM_BITS",
+    "const$STORE_LAST",
+    "mask",
+    "mem_trusted",
+    "switch_to_block",
+    "ty_i32",
+    "vals1",
+    "wrapping_shl_u64",
+]
+
 _RESUME_ENTRIES = {
     "S": "continuation_slot",
     "V": "resume_values",
@@ -3935,6 +4055,8 @@ _RESUME_ENTRIES = {
     "Q": "Builder::brif",
     "K": "Builder::convert",
 }
+
+_RESUME_ENTRIES.update(_SESSION_ENTRIES)
 
 def _resume_label(key):
     name = _RESUME_ENTRIES[key[0]]
@@ -4058,13 +4180,18 @@ _RESUME_REGIONS = [
     ]),
 ]
 
+_RESUME_REGIONS.extend(_SESSION_REGIONS)
 _RESUME_LOOPS = sorted({_resume_label(key): True for _, _, blocks in _RESUME_REGIONS for key, _ in blocks})
 _RESUME_FUSED = {
     _resume_label("D0"): _RESUME_ENTRIES["D"],
     _resume_label("C0"): _RESUME_ENTRIES["C"],
     "$block_" + _OWNED_COUNT + "_0": _OWNED_COUNT,
 }
-_RESUME_TOTAL = _STRING_TOTAL + [
+_RESUME_FUSED.update({
+    _resume_label(tag): _SESSION_ENTRIES[tag[0]]
+    for tag in ["c0", "u0", "a0", "e0", "e1", "e2", "e3", "e4", "e5", "e6", "e7", "e8", "e9", "v0", "b0", "d0", "i0", "r0", "s0", "x0"]
+})
+_RESUME_TOTAL = _STRING_TOTAL + _SESSION_TOTAL + [
     "const$CONVERT_LAST", "const$CV_BITCAST", "const$CV_BITCAST_LE", "const$CV_UEXTEND", "is_cv", "is_unary", "ty_i64",
     "cc_ne", "cc_of", "cc_sge", "cc_sgt", "cc_sle", "cc_slt", "cc_uge", "cc_ugt", "cc_ult", "single",
     "cc_eq", "cc_ule", "compare_op", "const$CC_EQ", "const$CC_LAST", "const$CC_ULE",
@@ -4171,6 +4298,31 @@ fn main() -> u64 {
     if at32(in args, 3) != 23 || at32(in args, 4) != invalid() { return 11; }
     let abi = ChunkSeq::new[AbiParam]();
     let sig = SigData { cc: 0, p0: 0, pn: 0, r0: 0, rn: 0 };
+    let mut session = SessionBuilder { raw: new_builder(sig, in abi.as_slice()), helpers: ChunkSeq::new[Func]() };
+    let start_exit = create_block(inout session);
+    switch_to_block(inout session, start_exit);
+    let ctx = Value { id: session.raw.append_block_param(start_exit.id, TyCode::I64) };
+    let payload = Value { id: session.raw.append_block_param(start_exit.id, TyCode::F32) };
+    let result_offset: i32 = 160;
+    let failed: i64 = 1;
+    let float32: u64 = 2;
+    let after_exit = emit_session_exit(inout session, ctx, result_offset, failed, float32, payload, true);
+    if !session.raw.ok() || session.raw.position != after_exit.id || start_exit.id == after_exit.id {
+        return 82;
+    }
+    if session.raw.f.insts.len() != 5 || session.raw.f.inst(0).op != Cv::Bitcast
+        || session.raw.f.inst(1).op != Cv::Uextend || session.raw.f.inst(2).cat != Cat::Store
+        || session.raw.f.inst(2).offset != wrapping_u64(widen_i64(result_offset))
+        || session.raw.f.arg(2, 1) != ctx.id || session.raw.f.inst(3).imm != wrapping_u64(failed)
+        || session.raw.f.inst(4).cat != Cat::Return {
+        return 83;
+    }
+    let mut rejected = SessionBuilder { raw: new_builder(sig, in abi.as_slice()), helpers: ChunkSeq::new[Func]() };
+    let bad_exit = create_block(inout rejected);
+    switch_to_block(inout rejected, bad_exit);
+    let missing_value = Value { id: invalid() };
+    emit_session_exit(inout rejected, missing_value, result_offset, failed, 0, missing_value, false);
+    if rejected.raw.ok() || rejected.raw.f.insts.len() != 0 { return 84; }
     let mut f = new_func(sig, in abi.as_slice());
     let mut first = ChunkSeq::new[u32]();
     first.push(7);
@@ -4477,6 +4629,8 @@ def _resume_controls(ctx, artifacts, tool, prefix, source, builder, ssa, func):
 def _resume_extraction(ctx, root, artifacts, tool, prefix):
     sources = [ctx.std.fs.read_to_string(root + "/" + src) for src in _RESUME_SOURCES]
     source = _resume_text(*sources)
+    control = ctx.std.fs.read_to_string(root + "/" + _SESSION_CONTROL)
+    source += "\n" + _session_text(control, sources[3], sources[4], sources[-3])
     _resume_controls(ctx, artifacts, tool, prefix, source, *sources[-3:])
     ctx.std.fs.write(artifacts + "/" + _RESUME_SOURCE, source)
     args = prefix + ["emit", "--emit"]
@@ -7012,10 +7166,12 @@ _GUARD_LOOPS = {
     key: sorted({_resume_label(tag): True for _, _, blocks in _RESUME_REGIONS for tag, _ in blocks if tag[0] == key})
     for key in ["X", "Y", "Z", "T", "J", "B", "H", "F", "R", "C", "L", "O", "N", "I", "Q", "K"]
 }
+_SESSION_LOOPS = [_resume_label(key) for _, _, blocks in _SESSION_REGIONS for key, _ in blocks]
 _RESUME_FUEL_DEPS = [
     _RESUME_EMITTED + name + _ARENA_FUEL + ("._f" if name in _RESUME_BACK_EDGES else "")
     for name in _RESUME_LOOPS
-    if name not in _RESUME_FUSED and name not in _PARAM_LOOPS and not any([name in block for block in _GUARD_LOOPS.values()])
+    if name not in _SESSION_LOOPS and name not in _RESUME_FUSED and name not in _PARAM_LOOPS and
+       not any([name in block for block in _GUARD_LOOPS.values()])
 ]
 _PARAM_FUEL_DEPS = [
     _RESUME_EMITTED + name + _ARENA_FUEL + ("._f" if name in [_resume_label("P8"), _resume_label("P10")] else "")
@@ -7133,7 +7289,73 @@ _ARENA_ARM_DEPS = {
     ],
 }
 
+_SESSION = _RESUME_EMITTED + "Session."
 _RESUME_DEPS = {
+    _SESSION + "order": [
+        _RESUME_OPEN + "e", _SESSION + "emit", _SESSION + "pack", _SESSION + "finish",
+    ],
+    _SESSION + "violation": [
+        _RESUME_OPEN + "v", _RESUME_EMITTED + "switch_to_block",
+    ],
+    _SESSION + "trace_iff": [
+        _RESUME_EMITTED + "emit_session_exit" + _ARENA_FUEL, _SESSION + "Trace", _SESSION + "Packed",
+        _SESSION + "Finished",
+    ],
+    _SESSION + "store_path": [
+        _RESUME_EMITTED + "ins_store" + _ARENA_FUEL, _RESUME_EMITTED + "Builder::store" + _ARENA_FUEL,
+        _SESSION + "storeRow", _RESUME_EMITTED + "Builder::none" + _ARENA_FUEL, _RESUME_EMITTED + "pair",
+    ],
+    _SESSION + "return_path": [
+        _RESUME_EMITTED + "ins_return1" + _ARENA_FUEL, _RESUME_EMITTED + "Builder::return_" + _ARENA_FUEL,
+        _RESUME_EMITTED + "Builder::none" + _ARENA_FUEL, _RESUME_EMITTED + "vals1",
+    ],
+    _SESSION + "status_path": [
+        _RESUME_EMITTED + "ins_iconst" + _ARENA_FUEL, _RESUME_EMITTED + "Builder::iconst" + _ARENA_FUEL,
+        _SESSION + "statusRow", _RESUME_EMITTED + "mask", _RESUME_EMITTED + "Builder::one" + _ARENA_FUEL,
+    ],
+    _SESSION + "cast_path": [
+        _RESUME_EMITTED + "ins_bitcast" + _ARENA_FUEL, _RESUME_EMITTED + "ins_convert" + _ARENA_FUEL,
+        _RESUME_EMITTED + "Builder::convert" + _ARENA_FUEL,
+    ],
+    _SESSION + "extend_path": [
+        _RESUME_EMITTED + "ins_uextend" + _ARENA_FUEL, _RESUME_EMITTED + "ins_convert" + _ARENA_FUEL,
+        _RESUME_EMITTED + "Builder::convert" + _ARENA_FUEL,
+    ],
+    _SESSION + "violation_path": [
+        _RESUME_EMITTED + "emit_session_violation" + _ARENA_FUEL, _RESUME_EMITTED + "ins_iconst" + _ARENA_FUEL,
+        _RESUME_EMITTED + "ins_return1" + _ARENA_FUEL,
+    ],
+    _SESSION + "block_path": [
+        _RESUME_EMITTED + "create_block" + _ARENA_FUEL, _RESUME_EMITTED + "Builder::create_block" + _ARENA_FUEL,
+    ],
+    _SESSION + "raw_exit": [
+        _SESSION + "trace_iff", _SESSION + "store_path", _SESSION + "return_path", _SESSION + "status_path",
+        _SESSION + "Raw",
+    ],
+    _SESSION + "shapes": [
+        _SESSION + "Native.calls", _SESSION + "Native.word", _RESUME_OPEN + "b", _RESUME_OPEN + "d",
+        _RESUME_OPEN + "x",
+    ],
+    _SESSION + "executable": [
+        _SESSION + "order", _SESSION + "shapes", _SESSION + "Native.calls", _SESSION + "Native.exit",
+        _RESUME_OPEN + "c", _RESUME_OPEN + "w", _RESUME_OPEN + "u", _RESUME_OPEN + "a", _RESUME_OPEN + "i",
+        _RESUME_OPEN + "r", _RESUME_OPEN + "s",
+    ],
+    _SESSION + "fuel_shapes": [
+        _SESSION + "cast_path", _SESSION + "extend_path", _SESSION + "Packed",
+    ],
+    _SESSION + "arguments": [
+        _RESUME_OPEN + "n", _SESSION + "noResults", _SESSION + "attach",
+    ],
+    _SESSION + "rejected": [
+        _RESUME_EMITTED + "Builder::none" + _ARENA_FUEL, _RESUME_EMITTED + "invalid",
+        _RESUME_EMITTED + "$block_Builder::none_4" + _ARENA_FUEL,
+    ],
+    _SESSION + "accepted": [
+        _RESUME_EMITTED + "Builder::none" + _ARENA_FUEL, _RESUME_EMITTED + "Builder::valid_all" + _ARENA_FUEL,
+        _RESUME_EMITTED + "Func::push_args" + _ARENA_FUEL, _RESUME_EMITTED + "Builder::build" + _ARENA_FUEL,
+        _SESSION + "attach",
+    ],
     _TRANSFER + "conversion_exact": [
         _TRANSFER + "single_exact", _TRANSFER + "typed_one", _TRANSFER + "convertAnswer",
         _TRANSFER + "conversionAt", _RESUME_OPEN + "K", _RESUME_EMITTED + "single",
@@ -13044,7 +13266,7 @@ def _bootstrap_evidence(ctx):
                         _RESUME_RULES, _PULSE_ADAPTER]
         if name == _ARENA_MODULE_NAME:
             sources = sources + [DYNAMIC_DRIVER, ARENA_CLIF_SYNTAX, _AST_ROWS, _ARENA_STORAGE, _ARENA_INPUT, _ARENA_MATCH, _ARENA_SPECIALIZE, _INTERNER, _INDEX_ARENA, _LOOKUP_STRINGS, _FOLD_LOWER, _TOKEN_OPTION] + _TOKEN_SOURCES + LOOP_INPUTS + _PARSER_INPUTS + [_BRACKET_WORD_SOURCE]
-            sources = sources + [_ARENA_SOLVER, _ARENA_EXTRACTOR, _SOLVER_SOURCE, _SOLVER_UTIL] + SLICE_SOURCES + _RESUME_SOURCES
+            sources = sources + [_ARENA_SOLVER, _ARENA_EXTRACTOR, _SOLVER_SOURCE, _SOLVER_UTIL, _SESSION_CONTROL] + SLICE_SOURCES + _RESUME_SOURCES
         if spec.module == _BRACKET_MODULE:
             sources = sources + _BRACKET_INPUTS
         if spec.module == _LOOM_MODULE:
