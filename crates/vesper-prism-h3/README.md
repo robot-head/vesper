@@ -127,6 +127,24 @@ trait results and erases the keys on drop.
    `timeout` at `deadline()` and drain again. Keep draining after an
    application close to deliver CONNECTION_CLOSE.
 
+For multi-address routing, allocate a `binding::listener_new` table with
+the endpoint's local CID length. Reserve the local ID and original
+destination with `listener_register`. Use `listener_dispatch` before
+decrypting each packet. Check that the slot and epoch still match the
+owner. After confirmation, call `sync_listener` to drop the original
+destination alias. Call it again after `issue_id` before sending the
+new ID and after receiving retirements. Release the slot when the
+connection finishes draining.
+
+Identify each local and remote address pair by a stable number, starting
+at zero. Feed datagrams through `receive_from` with this number and indicate
+whether only the port changed. Drain `send_to` using the returned path to
+select the socket and destination. Once the peer has supplied a spare
+ID, a client may call `migrate`. Keep both paths available during
+validation. Warp retransmits lost challenges and updates `current_path`
+and `destination_sequence` after a matching response. Use `matches_reset`
+on the original wire image only if packet protection failed.
+
 For resumption, keep the server's `issue_ticket` result in a cache keyed
 by `SessionTicket::identity`. On the client, call `take_ticket` when
 `ticket_ready()` is true. Use `resume_client` for the next connection
@@ -145,8 +163,8 @@ or select `:endpoint_warp_prism`, `:endpoint_warp_webtransport` and
 Vesper roles to a Quinn peer over UDP and checks an 8192-byte request
 and 50,000-byte response despite handshake and application packet loss. These cases cover Prism routing, QPACK, WebTransport streams,
 session close, unreliable datagrams, STOP_SENDING and repeated reuse of
-bounded stream slots. The opt-in trait path currently uses fixed connection
-IDs. Use the Vesper packet API above for multi-address routing.
+bounded stream slots. Resumed sessions also change loopback ports and rotate
+both connection IDs despite losing their first validation probe.
 
 ## Builds
 

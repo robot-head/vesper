@@ -210,12 +210,105 @@ impl Pair {
         assert!(client.ready());
         assert_eq!(client.resumed(), resumed);
         assert_eq!(server.resumed(), resumed);
-        Self {
+        let mut pair = Self {
             wire,
             client,
             server,
             now,
+        };
+        if resumed {
+            pair.rebind();
         }
+        pair
+    }
+
+    fn rebind(&mut self) {
+        const NEXT_PATH: u64 = 1;
+        const LOCAL_PATH: u64 = 0;
+        const SERVER_TOKEN: &[u8] = &[0xa5; 16];
+        const CLIENT_TOKEN: &[u8] = &[0xb6; 16];
+        assert!(self.client.migrate(NEXT_PATH, self.now).is_err());
+        assert_eq!(self.server.issue_id(b"server02", SERVER_TOKEN).unwrap(), 1);
+        assert_eq!(self.client.issue_id(b"client02", CLIENT_TOKEN).unwrap(), 1);
+        const SLOTS: u64 = 2;
+        const ALIASES: u64 = 3;
+        let mut listener = tls::listener_new(SLOTS, ALIASES, SERVER.len() as u64).unwrap();
+        let owner = tls::listener_register(&mut listener, SERVER, ORIGINAL).unwrap();
+        self.server.sync_listener(&mut listener, &owner).unwrap();
+        assert!(tls::listener_register(&mut listener, SERVER, &[]).is_err());
+        self.step();
+        assert!(self.server.migrate(NEXT_PATH, self.now).is_err());
+        assert_eq!(self.client.destination_sequence(), 0);
+        assert_eq!(self.server.destination_sequence(), 0);
+        let mut reset = vec![0x41; 32];
+        reset.extend(SERVER_TOKEN);
+        assert!(self.client.matches_reset(&reset));
+        assert!(!self.server.matches_reset(&reset));
+        self.client.migrate(NEXT_PATH, self.now).unwrap();
+
+        let mut packet = [0; MTU];
+        let drop_probe = self.client.send_to(self.now, &mut packet).unwrap();
+        assert_eq!(drop_probe.path, NEXT_PATH);
+        assert_eq!(drop_probe.len, MTU as u64);
+        assert_eq!(self.client.current_path(), LOCAL_PATH);
+        let alternate = Wire::new();
+        let mut retried = false;
+        for _ in 0..PKT_QUEUE {
+            self.now = self.client.deadline().min(self.server.deadline());
+            assert_ne!(self.now, u64::MAX);
+            for ep in [&mut self.client, &mut self.server] {
+                if ep.deadline() <= self.now {
+                    ep.timeout(self.now).unwrap();
+                }
+            }
+            for to_server in [true, false, true, false] {
+                let (from, to) = if to_server {
+                    (&mut self.client, &mut self.server)
+                } else {
+                    (&mut self.server, &mut self.client)
+                };
+                for _ in 0..PKT_QUEUE {
+                    let sent = from.send_to(self.now, &mut packet).unwrap();
+                    if sent.len == 0 {
+                        break;
+                    }
+                    let wire = match sent.path {
+                        LOCAL_PATH => &self.wire,
+                        NEXT_PATH => {
+                            retried |= to_server;
+                            &alternate
+                        }
+                        _ => panic!("unknown path"),
+                    };
+                    let bytes = &mut packet[..sent.len as usize];
+                    wire.transfer(bytes, to_server);
+                    if to_server {
+                        let delivery = tls::listener_dispatch(&listener, bytes).unwrap();
+                        assert_eq!(delivery.action.get(), tls::DispatchAction::DeliverPacket);
+                        assert_eq!(delivery.owner, owner);
+                    }
+                    to.receive_from(bytes, sent.path, true, self.now).unwrap();
+                    if to_server {
+                        to.sync_listener(&mut listener, &owner).unwrap();
+                    }
+                }
+            }
+            if self.client.current_path() == NEXT_PATH && self.server.current_path() == NEXT_PATH {
+                break;
+            }
+        }
+        assert!(retried);
+        for ep in [&self.client, &self.server] {
+            assert_eq!(ep.current_path(), NEXT_PATH);
+            assert_eq!(ep.destination_sequence(), 1);
+        }
+        self.wire = alternate;
+        self.step();
+        self.server.sync_listener(&mut listener, &owner).unwrap();
+        let fresh = tls::listener_register(&mut listener, SERVER, &[]).unwrap();
+        assert_ne!(fresh, owner);
+        assert!(tls::listener_release(&mut listener, &owner));
+        assert!(self.server.sync_listener(&mut listener, &owner).is_err());
     }
 
     pub fn step(&mut self) {

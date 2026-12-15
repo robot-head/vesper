@@ -20,8 +20,11 @@ pub mod binding;
 
 pub use binding::{
     EndpointAttachError, EndpointReceiveError, EndpointSendError, QuicTls,
-    repr::{EndpointConfig, vesper__warp__TimeoutOut as Timeout},
-    vesper__warp_2crypto__Cipher as Cipher,
+    repr::{
+        EndpointConfig, vesper__warp__TimeoutOut as Timeout,
+        vesper__warp_2tls__route__Routed as Routed,
+    },
+    vesper__warp_2crypto__Cipher as Cipher, vesper__warp_2tls__ids__RouteError as RouteError,
     vesper__warp_2tls__recovery__RecoveryError as RecoveryError,
 };
 
@@ -68,6 +71,31 @@ impl VesperTransport {
 
     pub fn send(&mut self, now_ns: u64, dst: &mut [u8]) -> Result<usize, EndpointSendError> {
         binding::endpoint_send(&mut self.state, now_ns, dst).map(|len| len as usize)
+    }
+
+    pub fn send_to(
+        &mut self,
+        now_ns: u64,
+        dst: &mut [u8],
+    ) -> Result<Routed, binding::EndpointSendToError> {
+        binding::endpoint_send_to(&mut self.state, now_ns, dst)
+    }
+
+    pub fn receive_from(
+        &mut self,
+        packet: &mut [u8],
+        from: u64,
+        port_only: bool,
+        now_ns: u64,
+    ) -> Result<(), binding::EndpointReceiveFromError> {
+        binding::endpoint_receive_from(
+            &mut self.state,
+            &mut self.tls,
+            packet,
+            from,
+            port_only,
+            now_ns,
+        )
     }
 
     pub fn deadline(&self) -> u64 {
@@ -139,6 +167,41 @@ impl ScheduledTransport {
         .map(|n| n as usize)
     }
 
+    /// The returned path selects the address pair for the datagram.
+    pub fn send_to(
+        &mut self,
+        now_ns: u64,
+        dst: &mut [u8],
+    ) -> Result<Routed, binding::ScheduledSendToError> {
+        binding::scheduled_send_to(
+            &mut self.schedule.0,
+            &mut self.state,
+            &self.tls,
+            now_ns,
+            dst,
+        )
+    }
+
+    /// Use stable address pair identifiers, starting with zero for the
+    /// handshake. Set port_only for rebinding on the same IP address.
+    pub fn receive_from(
+        &mut self,
+        datagram: &mut [u8],
+        from: u64,
+        port_only: bool,
+        now_ns: u64,
+    ) -> Result<(), binding::ScheduledReceiveFromError> {
+        binding::scheduled_receive_from(
+            &mut self.schedule.0,
+            &mut self.state,
+            &mut self.tls,
+            datagram,
+            from,
+            port_only,
+            now_ns,
+        )
+    }
+
     pub fn deadline(&self) -> u64 {
         binding::scheduled_deadline(&self.schedule.0, &self.state)
     }
@@ -187,6 +250,39 @@ impl SessionTicket {
 }
 
 impl<S> VesperTransport<S> {
+    /// Synchronize CID aliases after confirmation, issuance or retirement.
+    pub fn sync_listener(
+        &self,
+        listener: &mut binding::Listener,
+        owner: &binding::repr::ListenerSlot,
+    ) -> Result<(), binding::EndpointSyncError> {
+        binding::endpoint_sync(&self.state, listener, owner)
+    }
+
+    pub fn current_path(&self) -> u64 {
+        binding::endpoint_current(&self.state)
+    }
+
+    pub fn destination_sequence(&self) -> u64 {
+        binding::endpoint_destination_sequence(&self.state)
+    }
+
+    /// Register this CID with the listener before draining the next send.
+    pub fn issue_id(&mut self, cid: &[u8], token: &[u8]) -> Result<u64, RouteError> {
+        binding::endpoint_issue(&mut self.state, cid, token)
+    }
+
+    /// Start client path validation. Use send_to and receive_from until
+    /// current_path changes or validation expires.
+    pub fn migrate(&mut self, target: u64, now_ns: u64) -> Result<(), RouteError> {
+        binding::endpoint_migrate(&mut self.state, target, now_ns)
+    }
+
+    /// Check the original datagram after packet protection fails.
+    pub fn matches_reset(&self, datagram: &[u8]) -> bool {
+        binding::endpoint_reset_matches(&self.state, datagram)
+    }
+
     pub fn ticket_ready(&self) -> bool {
         binding::endpoint_ticket_ready(&self.state)
     }
