@@ -1,5 +1,17 @@
 # Manuscript publication checks
 
+## Chapter 1 scalar plan operations (#7802)
+
+**Owner review requested** for the Typst matrix, tracker and validation record.
+Focused continuation extraction with both optimizer settings in
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE`
+passed for the CLI with SHA-256
+`08ba0c1091fda76bf2136829a698071c73e81f0460b5c4faccfcb616f74dda83`.
+The scalar replay checked 21 roots, 324 dependencies and 20,243
+constants with only `propext`, `Classical.choice` and `Quot.sound`.
+The zero-modulus result describes a failed observation. It does
+not prove a runtime check. Combined replay remains pending.
+
 ## Chapter 1 final exit table (#7802)
 
 **Owner review requested** for the Typst matrix, tracker and validation record.
