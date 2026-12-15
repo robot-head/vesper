@@ -310,7 +310,7 @@ count, queue count and the read-only feature. Replay checks split and
 packed requests on queue 7, refusal without MQ, and a read-only write
 that returns an I/O error and leaves both disk copies unchanged.
 
-## VirtIO network loopback
+## VirtIO network
 
 The CLI exposes one queue pair at MMIO address 0xf0002000 with a
 1,500-byte MTU and MAC address 02:00:00:00:00:01. This is an in-memory loopback
@@ -331,6 +331,9 @@ pairs. Each queue allows up to 256 descriptors. The control queue sits
 after the configured pairs with `MQ`, or at index 2 with `CTRL_VQ`
 alone. Replay probes a custom 9000-byte MTU and MAC, sends an invalid
 then valid pair count to queue 16 and loops a frame from queue 3 to 2.
+The [typed host API](../host/README.md#caller-supplied-guests) can
+also exchange frames over a caller-provided local datagram socket for
+each pair. The CLI keeps the loopback default.
 
 ## VirtIO vsock
 
@@ -351,7 +354,7 @@ directly.
 
 ## Replay
 
-Before opening the device, the binary runs 84 deterministic traces
+Before opening the device, the binary runs 86 deterministic traces
 through the same setup, register initialization, exit loop and cleanup as
 the live path. The fixtures model the Linux x86-64 UAPI with synthetic
 file descriptors. They use real anonymous mappings and never send
@@ -432,6 +435,11 @@ and untouched bytes beyond the used length. A writable TX descriptor
 and an RX destination inside its own ring must fail. Mergeable RX
 fixtures check retry, the minimum header and invalid continuation
 buffers. Multiqueue replay checks control ACKs and pair isolation.
+Two more traces use real Linux socket pairs with replayed KVM ioctls.
+One checks a received datagram distinct from guest TX, rejects short
+and over-MTU frames and verifies TX at the peer. The other rejects a
+stream socket, closes a datagram peer and checks the guest-visible
+link status, configuration interrupt and delivery error count.
 
 Five vsock traces check the CID and feature bits, connection
 establishment, stream output delayed until credit arrives, a fragmented

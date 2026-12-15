@@ -31,7 +31,8 @@ use self::record::empty_record;
 pub use self::hotset::{hotset_limit, CopyRun, BatchProgress, stage_copy_page};
 use self::hotset::{decode_runs, first_page};
 pub use self::disk::{DISK_LIMIT, valid_disk};
-pub use self::nic::{NetworkOptions, default_network};
+pub use self::nic::{NetworkOptions, NetworkBackend, default_network};
+use self::nic::{valid_backend, send_frame, AF_UNIX, SOCK_DGRAM, MSG_DONTWAIT, MSG_TRUNC};
 pub use self::socket::{SocketOptions, default_socket};
 pub use self::device::{DeviceReport, DeviceOptions, default_devices, disk_id};
 pub use @vesper/aether-block::BLK_MAX_QUEUES;
@@ -40,7 +41,7 @@ pub use @vesper/aether-net::NetStats;
 pub use @vesper/aether-vsock::VsockStats;
 pub use @vesper/aether-mmio::MmioStats;
 use self::device::{
-    EXIT_MMIO, devices_new, mmio_exit, interrupt_lines, finish_devices, valid_devices
+    EXIT_MMIO, devices_new, mmio_exit, interrupt_lines, finish_devices, valid_devices, poll_network
 };
 use self::irq::{Irqs, deliver, EXIT_IRQ_WINDOW_OPEN};
 use self::trace::{
@@ -271,6 +272,9 @@ fn run(inout host: Driver, vcpu: i32, area: u64, length: u64) -> bool eff [Ffi[K
                 host.output.resize(at +% size, 0);
                 KvmHost::bcopy(area +% header.data_offset, inout host.output[at..at +% size]);
             }
+            if !poll_network(inout devices, inout host.output) {
+                return false;
+            }
             if host.irq
                 && !deliver(
                     inout host,
@@ -472,7 +476,13 @@ fn replay_pvh(fixture: Fixture, ram: u64, area: u64) -> bool eff [Ffi[KvmHost]] 
         host.options.disk_id = disk_id(in "disk-007".as_bytes());
     }
     if fixture == Fixture::NetworkMulti {
-        host.options.network = NetworkOptions { mac: [2, 0, 0, 1, 2, 3], mtu: 9000, pairs: 8 };
+        host.options
+            .network = NetworkOptions {
+                backend: NetworkBackend::Loopback,
+                mac: [2, 0, 0, 1, 2, 3],
+                mtu: 9000,
+                pairs: 8
+            };
     }
     if fixture == Fixture::SocketCustomStream || fixture == Fixture::SocketCustomPacket {
         host.options
@@ -497,6 +507,95 @@ fn replay_pvh(fixture: Fixture, ram: u64, area: u64) -> bool eff [Ffi[KvmHost]] 
     }
     let status = guest(inout host, TRACE_KVM, ram, 0);
     complete(in host, status)
+}
+
+fn inject_frame(peer: i32, in frame: Slice[u8]) -> bool eff [Ffi[KvmHost]] {
+    match send_frame(peer, in frame) {
+        Result::Ok(()) => true,
+        Result::Err(_) => false,
+    }
+}
+
+// A real local datagram pair supplies a different payload from the guest's
+// TX. A short frame and an over-MTU datagram must both be discarded.
+fn local_exchange(ram: u64, area: u64, device: i32, peer: i32) -> bool eff [Ffi[KvmHost]] {
+    let mut host = driver(Fixture::NetworkLocal, ram, 0, area);
+    host.pvh = true;
+    host.console = true;
+    host.options
+        .network
+        .backend = NetworkBackend::LocalFrames([device, device, -1, -1, -1, -1, -1, -1]);
+    host.options.network.pairs = 2;
+    if valid_backend(host.options.network) {
+        return false;
+    }
+    host.options.network.pairs = 1;
+    let mut frame = ChunkSeq::new[u8]();
+    frame.resize(1515, 0x33);
+    if !valid_backend(host.options.network)
+        || !inject_frame(peer, in frame[0..13])
+        || !inject_frame(peer, in frame.as_slice())
+        || !inject_frame(peer, in frame[0..20])
+    {
+        return false;
+    }
+    let status = guest(inout host, TRACE_KVM, ram, 0);
+    if !complete(in host, status) {
+        return false;
+    }
+    let (n, _) = KvmHost::recv(peer, inout frame.as_slice_mut(), MSG_DONTWAIT | MSG_TRUNC);
+    n == 20
+        && frame.try_read_u32_le(0) == Option::Some(0x11223344)
+        && frame.try_read_u64_le(4) == Option::Some(0x8877665544332211)
+        && frame.try_read_u64_le(12) == Option::Some(0x0123456789abcdef)
+}
+
+const SOCK_STREAM: i32 = 1;
+
+// Reject a stream before switching to a datagram peer that disconnects
+// between validation and the guest's first transmission.
+fn closed_frames(ram: u64, area: u64) -> bool eff [Ffi[KvmHost]] {
+    let mut host = driver(Fixture::NetworkClosed, ram, 0, area);
+    host.pvh = true;
+    host.console = true;
+    let mut pair = PipeEnds { reader: -1, writer: -1 };
+    let (rc, _) = KvmHost::socketpair(AF_UNIX, SOCK_STREAM | O_CLOEXEC, 0, inout pair);
+    if rc != 0 {
+        return false;
+    }
+    host.options
+        .network
+        .backend = NetworkBackend::LocalFrames([pair.reader, -1, -1, -1, -1, -1, -1, -1]);
+    let rejected = !valid_backend(host.options.network);
+    let _ = KvmHost::close(pair.reader);
+    let _ = KvmHost::close(pair.writer);
+    if !rejected {
+        return false;
+    }
+    let (created, _) = KvmHost::socketpair(AF_UNIX, SOCK_DGRAM | O_CLOEXEC, 0, inout pair);
+    if created != 0 {
+        return false;
+    }
+    host.options
+        .network
+        .backend = NetworkBackend::LocalFrames([pair.reader, -1, -1, -1, -1, -1, -1, -1]);
+    let connected = valid_backend(host.options.network);
+    let _ = KvmHost::close(pair.writer);
+    let status = guest(inout host, TRACE_KVM, ram, 0);
+    let _ = KvmHost::close(pair.reader);
+    connected && complete(in host, status)
+}
+
+fn local_frames(ram: u64, area: u64) -> bool eff [Ffi[KvmHost]] {
+    let mut pair = PipeEnds { reader: -1, writer: -1 };
+    let (rc, _) = KvmHost::socketpair(AF_UNIX, SOCK_DGRAM | O_CLOEXEC, 0, inout pair);
+    if rc != 0 {
+        return false;
+    }
+    let ok = local_exchange(ram, area, pair.reader, pair.writer);
+    let _ = KvmHost::close(pair.reader);
+    let _ = KvmHost::close(pair.writer);
+    ok
 }
 
 fn device_fixtures(area: u64) -> bool eff [Ffi[KvmHost]] {
@@ -540,6 +639,8 @@ fn device_fixtures(area: u64) -> bool eff [Ffi[KvmHost]] {
         && replay_pvh(Fixture::BlockAbsent, ram, area)
         && replay_pvh(Fixture::BlockMissingStatus, ram, area)
         && replay_pvh(Fixture::BlockTableWrite, ram, area)
+        && local_frames(ram, area)
+        && closed_frames(ram, area)
         && replay_pvh(Fixture::Network, ram, area)
         && replay_pvh(Fixture::NetworkHint, ram, area)
         && replay_pvh(Fixture::NetworkMulti, ram, area)
@@ -956,7 +1057,10 @@ pub fn run_configured_image(
         Session::Populate
     };
     let present = disk.try_get(0) != Option::None;
-    if !valid_devices(devices, present) || (present && !valid_disk(disk.len())) {
+    if !valid_devices(devices, present)
+        || !valid_backend(devices.network)
+        || (present && !valid_disk(disk.len()))
+    {
         return Result::Err(KvmError::LoadFailed);
     }
     let mut service = inactive();
