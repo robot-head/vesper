@@ -376,6 +376,69 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn scoped_slice_access_preserves_sibling_and_frame_bytes() {
+    const PROGRAM: &str = r#"
+use @vesper-std/core::pulse::{Pulse};
+
+fn update(inout part: Slice[ITEM], value: ITEM) -> u64 {
+    let _ = part.try_set(0, value);
+    let _ = part.try_set(part.len(), 0);
+    let _ = part.try_set(18446744073709551615, 0);
+    let got = part.try_get(0).unwrap_or(0);
+    AS_WORD
+}
+
+fn split(inout s: Slice[ITEM], in mid: u64) -> u64 {
+    let (left, right) = Pulse::scope(
+        || { update(inout s[0..mid], 19) },
+        || { update(inout s[mid..2], 23) }
+    );
+    left +% right
+}
+
+pub fn main() -> u64 {
+    let mut s = ChunkSeq::new[ITEM]();
+    s.push(99);
+    s.push(0);
+    s.push(0);
+    s.push(99);
+    let result = split(inout s[1..3], 1);
+    if s.try_get(0).unwrap_or(0) != 99 || s.try_get(3).unwrap_or(0) != 99 {
+        return 0;
+    }
+    if s.try_get(1).unwrap_or(0) != 19 || s.try_get(2).unwrap_or(0) != 23 {
+        return 0;
+    }
+    result
+}
+"#;
+    with_large_stack(|| {
+        for (item, as_word) in [("u8", "widen_u64(got)"), ("u64", "got")] {
+            let stem = format!("scoped-slice-{item}");
+            let manifest = manifest(&stem, &["core"], &[]);
+            let source = PROGRAM.replace("ITEM", item).replace("AS_WORD", as_word);
+            let empty = source
+                .replace("1..3], 1", "1..3], 2")
+                .replace("!= 23", "!= 0");
+            for (case, expected) in [(&source, 42), (&empty, 19)] {
+                let narrow = build(&stem, &manifest, case).unwrap();
+                let wide = support::programs::build_wide(&stem, &manifest, case).unwrap();
+                for (layout, component) in [("memory32", narrow), ("memory64", wide)] {
+                    assert_eq!(
+                        run(&component, &Ctx::default()).unwrap(),
+                        expected,
+                        "{stem} {layout}"
+                    );
+                }
+            }
+            let overlap = source.replace("s[mid..2]", "s[0..2]");
+            let error = build(&stem, &manifest, &overlap).unwrap_err();
+            assert!(error.contains("E0301"), "{stem}: {error}");
+        }
+    });
+}
+
+#[test]
 fn dynamic_slice_order_stays_in_the_proving_branch() {
     const SOURCE: &str = r#"
 fn fill(inout low: Slice[u64], inout high: Slice[u64]) {
