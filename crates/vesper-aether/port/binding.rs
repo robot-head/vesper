@@ -1195,6 +1195,7 @@ const _: () = assert!(<Option<crate::port_types::SnapshotFault> as Abi>::WORDS =
 const _: () = assert!(<Option<crate::port_types::VmGenIdWire> as Abi>::WORDS == 5);
 const _: () = assert!(<Option<crate::port_types::VsockHeader> as Abi>::WORDS == 11);
 const _: () = assert!(<Option<u16> as Abi>::WORDS == 2);
+const _: () = assert!(<Option<u32> as Abi>::WORDS == 2);
 const _: () = assert!(<Option<u64> as Abi>::WORDS == 2);
 const _: () = assert!(<Result<(), crate::port_types::ForkFault> as Abi>::WORDS == 2);
 const _: () = assert!(<Result<(), crate::port_types::SeccompFault> as Abi>::WORDS == 4);
@@ -1305,8 +1306,13 @@ unsafe extern "C" {
     fn vesper_aether_slot_plan_verify_cross_vm(result: *mut u64, vm_ids: *mut u64, regions: *mut u64, region_vm: *mut u64) -> i64;
     fn vesper_aether_snapshot_end(result: *mut u64, start: i64, length: i64) -> i64;
     fn vesper_aether_snapshot_gpa(result: *mut u64, start: i64, count: i64, index: i64) -> i64;
+    fn vesper_aether_snapshot_hotset_entry(result: *mut u64, name: *mut u64) -> i64;
     fn vesper_aether_snapshot_limits(result: *mut u64, count: i64, limits: *mut u64, ceiling: *mut u64) -> i64;
     fn vesper_aether_snapshot_locate(result: *mut u64, table: *mut u64, vm: i64, query: *mut u64) -> i64;
+    fn vesper_aether_snapshot_manifest_capacity(room: i64) -> i64;
+    fn vesper_aether_snapshot_manifest_header(result: *mut u64, count: i64, output: *mut u64) -> i64;
+    fn vesper_aether_snapshot_manifest_pages(result: *mut u64, pages: *mut u64, output: *mut u64) -> i64;
+    fn vesper_aether_snapshot_manifest_slot(result: *mut u64, slot: *mut u64, output: *mut u64) -> i64;
     fn vesper_aether_snapshot_overlaps(result: *mut u64, slots: *mut u64) -> i64;
     fn vesper_aether_snapshot_pages(result: *mut u64, slot: *mut u64, first: i64, pages: *mut u64, max_bytes: i64) -> i64;
     fn vesper_aether_snapshot_slot(result: *mut u64, slot: *mut u64, limits: *mut u64, total: i64) -> i64;
@@ -1948,6 +1954,16 @@ pub fn snapshot_gpa(start: u64, count: u64, index: u64) -> Result<u64, crate::po
     <Result<u64, crate::port_types::SnapshotFault> as Abi>::get(&result[0..])
 }
 
+/// Calls `snapshot_hotset_entry` of the Vesper library `aether` (`vesper_aether_snapshot_hotset_entry`).
+pub fn snapshot_hotset_entry(name: &[u8]) -> Option<u32> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_aether_snapshot_hotset_entry` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(name, |view_name| unsafe { vesper_aether_snapshot_hotset_entry(result.as_mut_ptr(), view_name) });
+    <Option<u32> as Abi>::get(&result[0..])
+}
+
 /// Calls `snapshot_limits` of the Vesper library `aether` (`vesper_aether_snapshot_limits`).
 pub fn snapshot_limits(count: u64, limits: crate::port_types::SnapshotLimits, ceiling: crate::port_types::SnapshotLimits) -> Option<crate::port_types::SnapshotFault> {
     let mut result = [0u64; 2];
@@ -1972,6 +1988,47 @@ pub fn snapshot_locate(table: &[u64], vm: u64, query: crate::port_types::Snapsho
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(table, |view_table| unsafe { vesper_aether_snapshot_locate(result.as_mut_ptr(), view_table, vm as i64, arg_query.as_mut_ptr()) });
     <Option<(u64, u64, u64)> as Abi>::get(&result[0..])
+}
+
+/// Calls `snapshot_manifest_capacity` of the Vesper library `aether` (`vesper_aether_snapshot_manifest_capacity`).
+pub fn snapshot_manifest_capacity(room: u64) -> u64 {
+    // SAFETY: `vesper_aether_snapshot_manifest_capacity` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_snapshot_manifest_capacity(room as i64) };
+    raw as u64
+}
+
+/// Calls `snapshot_manifest_header` of the Vesper library `aether` (`vesper_aether_snapshot_manifest_header`).
+pub fn snapshot_manifest_header(count: u32, output: &mut [u8]) -> Option<u64> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_aether_snapshot_manifest_header` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(output, |view_output| unsafe { vesper_aether_snapshot_manifest_header(result.as_mut_ptr(), count as i64, view_output) });
+    <Option<u64> as Abi>::get(&result[0..])
+}
+
+/// Calls `snapshot_manifest_pages` of the Vesper library `aether` (`vesper_aether_snapshot_manifest_pages`).
+pub fn snapshot_manifest_pages(pages: &[crate::port_types::SnapshotPage], output: &mut [u8]) -> Option<u64> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_aether_snapshot_manifest_pages` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(pages, |view_pages| vesper_port_abi::with_slice_mut(output, |view_output| unsafe { vesper_aether_snapshot_manifest_pages(result.as_mut_ptr(), view_pages, view_output) }));
+    <Option<u64> as Abi>::get(&result[0..])
+}
+
+/// Calls `snapshot_manifest_slot` of the Vesper library `aether` (`vesper_aether_snapshot_manifest_slot`).
+pub fn snapshot_manifest_slot(slot: crate::port_types::SnapshotSlot, output: &mut [u8]) -> Option<u64> {
+    let mut result = [0u64; 2];
+    let mut arg_slot = [0u64; <crate::port_types::SnapshotSlot as Abi>::WORDS];
+    Abi::put(&slot, &mut arg_slot);
+    // SAFETY: `vesper_aether_snapshot_manifest_slot` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(output, |view_output| unsafe { vesper_aether_snapshot_manifest_slot(result.as_mut_ptr(), arg_slot.as_mut_ptr(), view_output) });
+    <Option<u64> as Abi>::get(&result[0..])
 }
 
 /// Calls `snapshot_overlaps` of the Vesper library `aether` (`vesper_aether_snapshot_overlaps`).
