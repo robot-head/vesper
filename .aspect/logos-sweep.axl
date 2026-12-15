@@ -46,7 +46,9 @@ _BTREE_LEAF_COPY_HEADER = """fn copy_leaf_range[T: mod copy](
     fallback: T
 ) {"""
 _BTREE_LEAF_COPY_PROOF = "tests/fixtures/lean_extract/btree_leaf_copy.proofs.lean"
-_BTREE_COPY_EXECUTABLE = "\nmutual\n  partial def «copy_leaf_range» "
+_BTREE_COPY_GROUP = "\nmutual\n"
+_BTREE_COPY_NAME = "copy_leaf_range"
+_BTREE_COPY_BLOCKS = ["$block_copy_leaf_range_0", "$block_copy_leaf_range_1"]
 _BTREE_COPY_COMPANION = "\nend\nmutual\n  def «copy_leaf_range$fuel» "
 _CLIF_CAST_SOURCE = "packages/vesper-clif/src/lib.ves"
 _CLIF_CAST_HEADERS = ["pub fn w(x: u32) -> u64 {", "pub fn n32(x: u64) -> u32 {"]
@@ -149,7 +151,7 @@ def _spawn(ctx, cwd, argv, env, path):
     return struct(child = child, stdout = stdout, stderr = stderr, started = monotonic_ns(), program = argv[0])
 
 def _read_result(ctx, job):
-    return struct(stdout = str(ctx.std.fs.open(job.stdout).read()), stderr = str(ctx.std.fs.open(job.stderr).read()))
+    return struct(stdout = ctx.std.fs.read_to_string(job.stdout), stderr = ctx.std.fs.read_to_string(job.stderr))
 
 def _cancel(jobs):
     for job in jobs:
@@ -221,9 +223,17 @@ def _extract_btree_leaf_entry(ctx, repository, compiler, destination, package):
     ctx.std.fs.write(package + "/BTreeLeafEntry.lean", "\n".join(["import BTreeArenaWords", extracted, proof]))
 
 def _btree_copy_proof_model(extracted):
-    preamble, executable, definitions = extracted.partition(_BTREE_COPY_EXECUTABLE)
-    _, boundary, companion = definitions.partition(_BTREE_COPY_COMPANION)
-    _require(executable and boundary, "expected the emitted leaf copy and its fuel companion")
+    definitions, boundary, companion = extracted.partition(_BTREE_COPY_COMPANION)
+    preamble, executable, group = definitions.rpartition(_BTREE_COPY_GROUP)
+    _require(executable and boundary and _BTREE_COPY_COMPANION not in companion,
+             "expected the emitted leaf copy and its fuel companion")
+    # Stage 2 prints the two recursive loop blocks before their entry.
+    # Recognize only that exact family or the single-entry printer. Never
+    # discard a different declaration from the group with the executable.
+    headers = [_function_header(line) for line in group.splitlines()]
+    _require(all([prefix == _PARTIAL_DEF for prefix, _ in headers]) and
+             [name for _, name in headers] in [[_BTREE_COPY_NAME], _BTREE_COPY_BLOCKS + [_BTREE_COPY_NAME]],
+             "unexpected leaf copy executable family")
     # Keep the fresh companion's body verbatim. The proof model needs only its
     # total fuel semantics, so exclude the executable group and skip codegen.
     model = preamble + "\nmutual\n  noncomputable def «copy_leaf_range$fuel» " + companion
@@ -378,6 +388,134 @@ def _input_module(model, ir, functions):
         "",
     ])
 
+_STATE_FIXTURE = "state_exports"
+_STATE_ABI = "vesper.native.export-abi/2"
+_STATE_WORD = {"kind": "scalar", "name": "u64"}
+_STATE_INPUT = "in"
+_STATE_BORROW = "inout"
+_STATE_ARGUMENTS = {
+    "inc": [_STATE_INPUT],
+    "saturating_add_u64": [_STATE_INPUT, _STATE_INPUT],
+    "add_if": [_STATE_BORROW, _STATE_INPUT],
+    "replace": [_STATE_BORROW, _STATE_INPUT],
+    "guarded": [_STATE_BORROW, _STATE_INPUT],
+}
+_ELF_OBJECT = "Relocatable"
+_ELF_IMAGE = "Executable"
+_STATE_LIBRARY = "refinement"
+_STATE_MANIFEST = """[package]
+name = "@test/refinement"
+version = "0.1.0"
+edition = "2026"
+"""
+_STATE_TARGET = "aarch64-unknown-linux-gnu"
+_ARM_INSTRUCTION_BYTES = 4
+_BYTE_RADIX = 256
+_ARM_FORMAT = "elf64-littleaarch64"
+_ELF_FUNCTION = "Function"
+_ELF_GLOBAL = "Global"
+_ELF_EXEC = "SHF_EXECINSTR"
+_ELF_ALLOC = "SHF_ALLOC"
+_ELF_RELOCATIONS = ["SHT_REL", "SHT_RELA"]
+
+# llvm-readobj supplies section bytes, never disassembly or reassembled text.
+# Reject unresolved relocations and select by section index: all five text
+# sections can have the same name and the same section-relative address.
+def _state_words(obj, name):
+    _require(obj["FileSummary"]["Format"] == _ARM_FORMAT, "expected little-endian AArch64 ELF")
+    label = _state_label(name)
+    matches = [s["Symbol"] for s in obj["Symbols"] if s["Symbol"]["Name"]["Name"] == label]
+    _require(len(matches) == 1, "expected one symbol " + label)
+    symbol = matches[0]
+    _require(symbol["Binding"]["Name"] == _ELF_GLOBAL and symbol["Type"]["Name"] == _ELF_FUNCTION, "expected exported function " + label)
+    index = symbol["Section"]["Value"]
+    sections = [s["Section"] for s in obj["Sections"]]
+    _require(not [s for s in sections if s["Type"]["Name"] in _ELF_RELOCATIONS and s["Info"] == index], "unresolved relocations for " + label)
+    section = sections[index]
+    flags = [f["Name"] for f in section["Flags"]["Flags"]]
+    _require(section["Index"] == index and _ELF_EXEC in flags and _ELF_ALLOC in flags, "expected executable section for " + label)
+    data = section["SectionData"]["Bytes"]
+    start = symbol["Value"] - section["Address"]
+    size = symbol["Size"]
+    _require(size > 0 and start >= 0 and start + size <= len(data) and len(data) == section["Size"], "invalid symbol range for " + label)
+    _require(symbol["Value"] % _ARM_INSTRUCTION_BYTES == 0 and size % _ARM_INSTRUCTION_BYTES == 0, "unaligned code for " + label)
+    words = []
+    for offset in range(start, start + size, _ARM_INSTRUCTION_BYTES):
+        value = 0
+        for byte in reversed(data[offset:offset + _ARM_INSTRUCTION_BYTES]):
+            value = value * _BYTE_RADIX + byte
+        words.append(value)
+    return words
+
+def _state_label(name):
+    return "vesper_" + _STATE_LIBRARY + "_" + name
+
+def _check_state_abi(interface):
+    _require(interface["abi"] == _STATE_ABI and interface["library"] == _STATE_LIBRARY, "incorrect refinement ABI")
+    functions = interface["functions"]
+    _require(sorted([f["name"] for f in functions]) == sorted(_STATE_ARGUMENTS.keys()), "incorrect export inventory")
+    for function in functions:
+        name = function["name"]
+        _require(function["symbol"] == _state_label(name), "incorrect symbol for " + name)
+        _require(function["result"] == _STATE_WORD and function["result_words"] == 1 and not function["result_pointer"] and not function["errors"], "incorrect result for " + name)
+        params = function["params"]
+        _require([p["pass"] for p in params] == _STATE_ARGUMENTS[name], "incorrect parameters for " + name)
+        for param in params:
+            _require(param["ty"] == _STATE_WORD and param["pointer"] == (param["pass"] == _STATE_BORROW), "incorrect word representation for " + name)
+
+def _state_elf(ctx, repository, artifact, kind):
+    objects = json.decode(_run(ctx, repository, ["llvm-readobj", "--elf-output-style=JSON", "--file-header", "--sections", "--section-data", "--symbols", artifact]))
+    _require(len(objects) == 1 and objects[0]["ElfHeader"]["Type"].split(" ")[0] == kind, "expected one ELF " + kind)
+    obj = objects[0]
+    if kind == _ELF_IMAGE:
+        _require(not [s for s in obj["Sections"] if s["Section"]["Type"]["Name"] in _ELF_RELOCATIONS], "unexpected image relocations")
+    return {name: _state_words(obj, name) for name in _STATE_ARGUMENTS}
+
+def _linked_state(ctx, repository, artifact):
+    linker = ctx.std.process.which("ld.lld")
+    if not linker:
+        lib = _run(ctx, repository, ["rustc", "--print", "target-libdir"]).strip()
+        linker = lib.rsplit("/", 1)[0] + "/bin/gcc-ld/ld.lld"
+    linked = artifact + ".elf"
+    driver = artifact + ".driver.o"
+    _run(ctx, repository, ["llvm-mc", "-triple", _STATE_TARGET, "-filetype=obj", _STATE_DRIVER, "-o", driver])
+    _run(ctx, repository, [linker, "--gc-sections", "-e", "_start", driver, artifact, "-o", linked])
+    return linked
+
+STATE_FIXTURE = "tests/fixtures/lean_extract/" + _STATE_FIXTURE + ".ves"
+STATE_SCALAR_PROOF = "tests/fixtures/lean_extract/aarch64.proofs.lean"
+STATE_PROOF = "tests/fixtures/lean_extract/" + _STATE_FIXTURE + ".proofs.lean"
+_STATE_DRIVER = "tests/fixtures/lean_extract/state_driver.s"
+STATE_INPUTS = [_STATE_DRIVER, _CLIF_CAST_SOURCE, _SATURATING_SOURCE, STATE_FIXTURE, STATE_SCALAR_PROOF, STATE_PROOF]
+
+def state_exports(ctx, repository, compiler, destination, wasmtime = None):
+    root = destination + "/" + _STATE_LIBRARY
+    unit = root + "/src/lib.ves"
+    ctx.std.fs.create_dir_all(root + "/src")
+    ctx.std.fs.write(root + "/Loom.toml", _STATE_MANIFEST)
+    definitions = [
+        _production_definition(ctx.std.fs.read_to_string(repository + "/" + _CLIF_CAST_SOURCE), "pub fn inc(x: u64) -> u64 {"),
+        _production_definition(ctx.std.fs.read_to_string(repository + "/" + _SATURATING_SOURCE), "pub fn saturating_add_u64(a: u64, b: u64) -> u64 {"),
+        ctx.std.fs.read_to_string(repository + "/" + STATE_FIXTURE),
+    ]
+    ctx.std.fs.write(unit, "\n".join(definitions))
+    artifact = root + "/exports.o"
+    interface = root + "/exports.json"
+    cli = [wasmtime, "run", "--dir", ".", "--dir", root, compiler] if wasmtime else [compiler]
+    _run(ctx, repository, cli + ["build", "--lib", "--target", _STATE_TARGET, "--lib-name", _STATE_LIBRARY, root, "-o", artifact, "--interface", interface])
+    _check_state_abi(_json(ctx, interface))
+    words = _state_elf(ctx, repository, artifact, _ELF_OBJECT)
+    image = _linked_state(ctx, repository, artifact)
+    _require(_state_elf(ctx, repository, image, _ELF_IMAGE) == words, "linked code differs from the object under proof")
+    emulator = ctx.std.env.var("QEMU_AARCH64")
+    if emulator:
+        _run(ctx, repository, [emulator, image])
+        _log(ctx, "executed the five linked AArch64 exports under " + emulator)
+    code = ["def " + name + "_code : List UInt32 := " + str(words[name]) for name in _STATE_ARGUMENTS]
+    generated = _run(ctx, repository, cli + ["emit", unit, "--emit", "lean"])
+    _require(generated.strip(), "empty state extraction")
+    return "\n".join([generated] + code)
+
 def _extract(ctx, repository, compiler, destination, unanswered = _UNANSWERED, run_copy = _run, proof_projection = False):
     fixtures = repository + "/tests/fixtures/lean_extract"
     package = destination + "/VesperExtracted"
@@ -391,19 +529,24 @@ def _extract(ctx, repository, compiler, destination, unanswered = _UNANSWERED, r
         proofs = fixtures + "/" + proof_name + ".proofs.lean"
         if not ctx.std.fs.exists(proofs) or not ctx.std.fs.metadata(proofs).is_file:
             continue
-        answer = _emit_lean(ctx, repository, compiler, path + ".ves")
-        if name in unanswered:
-            _require(answer.code and _NOT_YET in answer.stderr, "%s now answers `emit --emit lean`: remove it from _UNANSWERED (%s)" % (name, unanswered[name]))
-            _log(ctx, "skipping %s: Stage 2 does not emit its Lean yet (%s)" % (name, unanswered[name]))
-            continue
-        _checked(answer, answer.code, "vesper")
-        extracted = answer.stdout
+        code = []
+        if name == _STATE_FIXTURE:
+            extracted = state_exports(ctx, repository, compiler, destination)
+            code = [ctx.std.fs.read_to_string(repository + "/" + STATE_SCALAR_PROOF)]
+        else:
+            answer = _emit_lean(ctx, repository, compiler, path + ".ves")
+            if name in unanswered:
+                _require(answer.code and _NOT_YET in answer.stderr, "%s now answers `emit --emit lean`: remove it from _UNANSWERED (%s)" % (name, unanswered[name]))
+                _log(ctx, "skipping %s: Stage 2 does not emit its Lean yet (%s)" % (name, unanswered[name]))
+                continue
+            _checked(answer, answer.code, "vesper")
+            extracted = answer.stdout
         if proof_projection:
             extracted, omitted = _proof_module(extracted)
             if omitted:
                 _log(ctx, name + " total fuel proof projection omits executables " + ", ".join(omitted))
         module = "".join([part[:1].upper() + part[1:].lower() for part in name.split("_")])
-        parts = [extracted]
+        parts = [extracted] + code
         if ticket:
             parts = [
                 "import Lean\nimport GeneratorSource\nimport GeneratorEffectTrace",
@@ -857,7 +1000,15 @@ def «entry$contract» : Prop := «entry$fuel» = 1
     ctx.std.fs.write(repository + "/" + _BTREE_LEAF_ENTRY_PROOF, "-- leaf entry proofs\n")
     ctx.std.fs.write(repository + "/" + _BTREE_LEAF_COPY_PROOF, "-- leaf copy proofs\n")
     # `echo` stands in for the compiler: its Lean output is its arguments.
-    raw_copy = _BTREE_COPY_EXECUTABLE + "omitted executable" + _BTREE_COPY_COMPANION + "kept companion\nend"
+    entry = "  partial def «copy_leaf_range» : Nat := 0"
+    blocks = "".join(["  partial def «%s» : Nat := 1\n" % name for name in _BTREE_COPY_BLOCKS])
+    raw_copy = _BTREE_COPY_GROUP + entry + _BTREE_COPY_COMPANION + "kept companion\nend"
+    grouped = raw_copy.replace(entry, blocks + entry)
+    _require(_btree_copy_proof_model(grouped) == _btree_copy_proof_model(raw_copy),
+             "both leaf printers must retain the same companion")
+    _test_error(_btree_copy_proof_model, "unexpected leaf copy executable family", grouped.replace(_BTREE_COPY_BLOCKS[0], "other"))
+    _test_error(_btree_copy_proof_model, "unexpected leaf copy executable family", grouped.replace(entry, entry + "\n" + entry))
+    _test_error(_btree_copy_proof_model, "expected the emitted leaf copy", grouped.replace(_BTREE_COPY_COMPANION, ""))
     modules = _extract(ctx, repository, "/bin/echo", repository + "/extracted", {}, lambda ctx, cwd, argv: raw_copy)
     _require(sorted(modules.keys()) == [
         BOUNDS_MODEL,
@@ -887,7 +1038,7 @@ def «entry$contract» : Prop := «entry$fuel» = 1
         "VesperExtracted.WordArithmeticInput",
     ], "proved fixtures and checked production modules are extracted")
     leaf_copy = ctx.std.fs.read_to_string(repository + "/extracted/VesperExtracted/BTreeLeafCopy.lean")
-    _require("noncomputable def «copy_leaf_range$fuel» kept companion" in leaf_copy and "omitted executable" not in leaf_copy,
+    _require("noncomputable def «copy_leaf_range$fuel» kept companion" in leaf_copy and entry not in leaf_copy,
              "the audited leaf copy retains the emitted fuel companion")
     bounds = ctx.std.fs.read_to_string(repository + "/extracted/" + BOUNDS_MODEL + ".lean")
     receipt = repository + "/extracted/receipt_helpers.ves"
@@ -959,7 +1110,73 @@ def «entry$contract» : Prop := «entry$fuel» = 1
     # A fixture on the unanswered list that now answers must leave the list.
     _test_error(_extract, "now answers", ctx, repository, "/bin/echo", repository + "/listed", {_TICKET_FIXTURE: "#0"})
 
+def _test_state_abi():
+    functions = []
+    for name, modes in _STATE_ARGUMENTS.items():
+        functions.append({
+            "name": name,
+            "symbol": _state_label(name),
+            "result": _STATE_WORD,
+            "result_words": 1,
+            "result_pointer": False,
+            "errors": [],
+            "params": [{"pass": mode, "ty": _STATE_WORD, "pointer": mode == _STATE_BORROW} for mode in modes],
+        })
+    interface = {"abi": _STATE_ABI, "library": _STATE_LIBRARY, "functions": functions}
+    _check_state_abi(interface)
+    replace = [f for f in functions if f["name"] == "replace"][0]
+    replace["params"][0]["pointer"] = False
+    _test_error(_check_state_abi, "incorrect word representation", interface)
+    replace["params"][0]["pointer"] = True
+    replace["params"][0]["pass"] = _STATE_INPUT
+    _test_error(_check_state_abi, "incorrect parameters", interface)
+    replace["params"][0]["pass"] = _STATE_BORROW
+    replace["result_pointer"] = True
+    _test_error(_check_state_abi, "incorrect result", interface)
+    interface["functions"] = functions + [replace]
+    _test_error(_check_state_abi, "incorrect export inventory", interface)
+
+def _test_state_words():
+    name = "inc"
+    section = {
+        "Index": 1,
+        "Type": {"Name": "SHT_PROGBITS"},
+        "Flags": {"Flags": [{"Name": _ELF_ALLOC}, {"Name": _ELF_EXEC}]},
+        "Address": 0,
+        "Size": 8,
+        "SectionData": {"Bytes": [0, 0, 0, 0, 192, 3, 95, 214]},
+    }
+    symbol = {
+        "Name": {"Name": "vesper_refinement_inc"},
+        "Binding": {"Name": _ELF_GLOBAL},
+        "Type": {"Name": _ELF_FUNCTION},
+        "Section": {"Value": 1},
+        "Value": 4,
+        "Size": 4,
+    }
+    obj = {
+        "FileSummary": {"Format": _ARM_FORMAT},
+        "Symbols": [{"Symbol": symbol}],
+        "Sections": [{"Section": {"Type": {"Name": "SHT_NULL"}}}, {"Section": section}],
+    }
+    _require(_state_words(obj, name) == [0xd65f03c0], "expected RET X30 at nonzero symbol offset")
+    _test_error(_state_words, "expected one symbol", obj, "missing")
+    obj["Symbols"].append({"Symbol": symbol})
+    _test_error(_state_words, "expected one symbol", obj, name)
+    obj["Symbols"].pop()
+    symbol["Size"] = 3
+    _test_error(_state_words, "unaligned code", obj, name)
+    symbol["Size"] = 8
+    _test_error(_state_words, "invalid symbol range", obj, name)
+    symbol["Size"] = 4
+    obj["Sections"].append({"Section": {"Type": {"Name": "SHT_RELA"}, "Info": 1}})
+    _test_error(_state_words, "unresolved relocations", obj, name)
+    obj["FileSummary"]["Format"] = "elf64-x86-64"
+    _test_error(_state_words, "expected little-endian AArch64", obj, name)
+
 def _test(ctx):
+    _test_state_abi()
+    _test_state_words()
     graph = {
         "A": struct(imports = ["B", "external"]),
         "B": struct(imports = ["C"]),

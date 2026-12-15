@@ -5,10 +5,9 @@ open Generator.Source
 set_option maxRecDepth 10000
 set_option maxHeartbeats 4000000
 
--- Stage 2 keeps a generator's state in an `Int64` tag and its values in
--- `Option` slots (`$generator_linear_capture_0` holds the owned ticket,
--- `$generator_local_0/1` the locals read after the yield). A frame that
--- has yielded or finished keeps its locals, so those states carry them.
+-- The emitted continuation carries the ticket only on entry. The source
+-- semantics records the evaluated locals even when they are dead after
+-- the yield. Neither terminal continuation needs to store them.
 inductive State where
   | start (ticket : Ticket)
   | spent (value measured : Option UInt64)
@@ -22,8 +21,8 @@ abbrev Frame := «_generator_frame_observed»
 
 def encode : State → Frame
   | .start ticket => observed ticket
-  | .spent value measured => ⟨1, none, value, measured⟩
-  | .idle value measured => ⟨-1, none, value, measured⟩
+  | .spent .. => ⟨._generator_continuation__generator_frame_observed_Step_0⟩
+  | .idle .. => ⟨._generator_continuation__generator_frame_observed_Done⟩
 
 -- The frame an effect sees (and an aborting handler leaves behind): the poll
 -- has taken the ticket and marked the frame idle, and no local is saved yet.
@@ -121,8 +120,7 @@ theorem compiled_step {m : Type → Type} [Monad m] [LawfulMonad m]
   cases s <;> simp only [sourceStep, source]
   case start =>
     simp [«_generator_frame_observed::next», observed, encode, idleFrame, program, evalBody, evalExpr]
-    split <;> first
-    | (exfalso; simp_all +decide; done)
+    first
     | solve | simp [Poll.run, respond]
     | split <;> simp [Poll.run, respond]
   all_goals
@@ -189,9 +187,11 @@ private theorem run_accounted {m : Type → Type} [Monad m] [LawfulMonad m]
       congrArg (handle q >>= ·) (funext fun v => ih v (h v)))
 
 private def frameLive (frame : Frame) : Nat :=
-  match frame.«$generator_linear_capture_0» with
-  | some _ => 1
-  | none => 0
+  match frame.«$generator_state» with
+  | ._generator_continuation__generator_frame_observed_Step_2 _ => 1
+  | ._generator_continuation__generator_frame_observed_Step_0
+  | ._generator_continuation__generator_frame_observed_Step_1
+  | ._generator_continuation__generator_frame_observed_Done => 0
 
 private theorem frameLive_encode (s : State) : frameLive (encode s) = live s := by
   cases s <;> rfl
@@ -211,5 +211,19 @@ theorem compiled_ticket_accounting {m : Type → Type} [Monad m] [LawfulMonad m]
     apply run_accounted
     exact body_accounted _ _ scope_checked
   | spent value measured | idle value measured => simp [sourceStep, live]
+
+-- Check every value of the generated frame type, including the additional
+-- empty continuation that has no separate source state.
+theorem compiled_frame_accounting {m : Type → Type} [Monad m] [LawfulMonad m]
+    [Effect_Measure m] [Effect_Check m] (sync : Frame → m Unit) (frame : Frame) :
+    (do let (item, next) ← «_generator_frame_observed::next» frame sync
+        pure (item.toList.length + frameLive next) : m Nat) =
+    (do let _ ← «_generator_frame_observed::next» frame sync
+        pure (frameLive frame)) := by
+  rcases frame with ⟨pc⟩
+  cases pc
+  case _generator_continuation__generator_frame_observed_Step_2 ticket =>
+    exact compiled_ticket_accounting sync (.start ticket)
+  all_goals simp [«_generator_frame_observed::next», frameLive]
 
 end Vesper.OwnedEffectProof
