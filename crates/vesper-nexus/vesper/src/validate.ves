@@ -16,7 +16,10 @@ use self::module::{
 use self::casts::{hierarchy, inherits};
 use self::images::{area, image_at};
 use self::host::{parameter, parameters, result_type};
-use self::simd_int::{inputs as integer_inputs, scalar_result, shift_input};
+use self::simd_int::{inputs as integer_inputs, scalar_result, shift_input, BINARY_INPUTS};
+use self::simd_float::{float_inputs};
+use self::simd_relaxed::{deterministic, relaxed_inputs};
+use self::vectors::{SHUFFLE, SWIZZLE, splat, replace_lane, lane_type};
 use self::vectors::{
     vector_memory, vector_store, lane_memory, vector_alignment, extract_lane, extract_type,
     valid_lane
@@ -1305,13 +1308,32 @@ fn validate_function(
                 unreachable(inout state.values, inout state.scopes, scope);
             }
         } else if op == SIMD {
-            let sub = index(in bytes, inout c);
+            let sub = deterministic(index(in bytes, inout c));
             inst.height = sub;
-            if sub == V128_CONST {
+            if sub == V128_CONST || sub == SHUFFLE {
                 require(c.end -% c.pos >= VECTOR_BYTES);
                 inst.arg = bytes.try_read_u64_le(c.pos).unwrap_or(0);
                 inst.end = bytes.try_read_u64_le(c.pos +% LANE_BYTES).unwrap_or(0);
+                if sub == SHUFFLE {
+                    for i in 0..VECTOR_BYTES {
+                        require(
+                            widen_u64(bytes.try_get(c.pos +% i).unwrap_or(0))
+                                < VECTOR_BYTES *% BINARY_INPUTS
+                        );
+                    }
+                    inst.carry = BINARY_INPUTS;
+                    for i in 0..BINARY_INPUTS {
+                        take_element(in module, inout state.values, scope, V128);
+                    }
+                }
                 c.pos = c.pos +% VECTOR_BYTES;
+            } else if splat(sub) {
+                let _ = take(inout state.values, scope, lane_type(sub));
+            } else if replace_lane(sub) {
+                inst.arg = widen_u64(read(in bytes, inout c));
+                require(valid_lane(sub -% 1, inst.arg));
+                let _ = take(inout state.values, scope, lane_type(sub));
+                take_element(in module, inout state.values, scope, V128);
             } else if extract_lane(sub) {
                 inst.arg = widen_u64(read(in bytes, inout c));
                 require(valid_lane(sub, inst.arg));
@@ -1331,7 +1353,17 @@ fn validate_function(
                 }
                 let _ = take(inout state.values, scope, inst.index_kind);
             } else {
-                inst.carry = integer_inputs(sub);
+                inst.carry = if sub == SWIZZLE {
+                    BINARY_INPUTS
+                } else {
+                    integer_inputs(sub)
+                };
+                if inst.carry == 0 {
+                    inst.carry = float_inputs(sub);
+                }
+                if inst.carry == 0 {
+                    inst.carry = relaxed_inputs(sub);
+                }
                 require(inst.carry > 0);
                 if shift_input(sub) {
                     let _ = take(inout state.values, scope, I32);
