@@ -1,5 +1,21 @@
 # Manuscript publication checks
 
+## Chapter 1 park preparation and data addressing (#7802)
+
+**Owner review requested** for the new matrix rows and review records.
+The focused continuation extraction used composed CLI SHA-256
+`2fc389c5743d4180b761c70c57107d8cdaf5808d12c653bdab58795994f4810f`.
+Both optimized and unoptimized executions passed the unbuffered maximum
+depth, buffered zero depth with negative offset, direct address and invalid
+context controls. Both Lean and report products matched across modes.
+The session dependency replay and native auditor checked 127 theorem roots
+and 5,892 constants with only `propext`, `Classical.choice` and `Quot.sound`.
+`aspect manuscript test` passed. Repeat the integrated extraction and replay
+with `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`.
+These results assume builder capacity and a valid context operand. They
+establish SSA construction, including the two loads whose results are
+discarded. Memory validity and scheduler behavior remain separate obligations.
+
 ## Chapter 1 scalar plan index (#7802)
 
 **Owner review requested** for the evidence matrix and both review records.
