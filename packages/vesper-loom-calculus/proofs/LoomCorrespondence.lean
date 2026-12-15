@@ -6573,4 +6573,263 @@ theorem default_request (m : Man) (selected : Selected b p m)
 
 end
 
+section
+
+
+-- Both runs of dense assign increasing column numbers to exactly the
+-- marked IDs. The other index and list survive each run.
+def denseList (caps : Bool) (l : L) := if caps then l.clist else l.flist
+def denseMap (caps : Bool) (l : L) := if caps then l.cmap else l.fmap
+
+def denseView (caps : Bool) (l : L) :=
+  if caps then { l with marks := #[], clist := #[], cmap := #[] }
+  else { l with marks := #[], flist := #[], fmap := #[] }
+
+def denseAdd (caps : Bool) (l : L) (id n : UInt64) :=
+  let clear := (setb l.marks id false).2
+  if caps then { l with marks := clear, cmap := (setw l.cmap id n).2, clist := l.clist.push id }
+  else { l with marks := clear, fmap := (setw l.fmap id n).2, flist := l.flist.push id }
+
+structure Numbered (b : L) (caps : Bool) (i n : UInt64) (l : L) : Prop where
+  frame : denseView caps l = denseView caps b
+  maskSize : l.marks.size = b.k.toNat
+  mapSize : (denseMap caps l).size = b.k.toNat
+  width : (denseList caps l).size = n.toNat
+  order : (denseList caps l).toList = kept (sbool b.marks) 0 i.toNat
+  inverse : ∀ (j : Nat) id, (denseList caps l)[j]? = some id → sw (denseMap caps l) id = j.toUInt64
+  unused : ∀ d, ¬ (d < i ∧ sbool b.marks d = true) →
+    sw (denseMap caps l) d = sw (denseMap caps b) d
+  mask : ∀ d, sbool l.marks d = if d < i then false else sbool b.marks d
+
+variable {b l : L} {i n : UInt64} {caps : Bool}
+
+theorem numbered_member (ok : Numbered b caps i n l) {d : UInt64} :
+    d ∈ (denseList caps l).toList ↔ d < i ∧ sbool b.marks d = true := by
+  rw [ok.order, kept_member]
+
+theorem numbered_size (ok : Numbered b caps i n l) : n.toNat ≤ i.toNat := by
+  have bound := List.length_filter_le (sbool b.marks)
+    ((List.range' 0 i.toNat).map Nat.toUInt64)
+  rw [← ok.width, ← Array.length_toList, ok.order]
+  simpa [kept] using bound
+
+theorem numbered_start (empty : denseList caps b = #[]) (mask : b.marks.size = b.k.toNat)
+    (space : (denseMap caps b).size = b.k.toNat) : Numbered b caps 0 0 b := by
+  refine ⟨rfl, mask, space, by simp [empty], by simp [empty, kept], ?_, fun _ _ => rfl, ?_⟩
+  · simp [empty]
+  · simp
+
+theorem mark_prefix (b : L) (i : UInt64) (lt : i < b.k) :
+    kept (sbool b.marks) 0 (i + 1).toNat =
+      kept (sbool b.marks) 0 i.toNat ++ (if sbool b.marks i then [i] else []) := by
+  rw [successor lt]
+  cases bit : sbool b.marks i <;> simp [kept, List.range'_1_concat, bit]
+
+theorem numbered_skip (ok : Numbered b caps i n l) (lt : i < b.k)
+    (skip : sbool l.marks i = false) : Numbered b caps (i + 1) n l := by
+  have step := successor lt
+  have no : sbool b.marks i = false := by simpa [ok.mask] using skip
+  refine ⟨ok.frame, ok.maskSize, ok.mapSize, ok.width, ?_, ok.inverse, ?_, ?_⟩
+  · rw [mark_prefix b i lt, no, ok.order]; simp
+  · intro d prior
+    exact ok.unused d fun marked =>
+      prior ⟨UInt64.lt_iff_toNat_lt.mpr (by have : d.toNat < i.toNat := marked.1; omega), marked.2⟩
+  · intro d
+    rw [ok.mask]
+    by_cases eq : d = i
+    · subst d; simp [no]
+    have ne : d.toNat ≠ i.toNat := mt UInt64.toNat_inj.mp eq
+    simp only [UInt64.lt_iff_toNat_lt]
+    split <;> split <;> first | rfl | omega
+
+end
+
+section
+
+
+variable {b l : L} {i n : UInt64} {caps : Bool}
+
+theorem numbered_add (ok : Numbered b caps i n l) (lt : i < b.k)
+    (yes : sbool l.marks i = true) : Numbered b caps (i + 1) (inc n) (denseAdd caps l i n) := by
+  have view : denseView caps (denseAdd caps l i n) = denseView caps l := by cases caps <;> rfl
+  have ids : denseList caps (denseAdd caps l i n) = (denseList caps l).push i := by cases caps <;> rfl
+  have maps : denseMap caps (denseAdd caps l i n) = (setw (denseMap caps l) i n).2 := by cases caps <;> rfl
+  have mask : (denseAdd caps l i n).marks = (setb l.marks i false).2 := by cases caps <;> rfl
+  have num : n < b.k := UInt64.lt_iff_toNat_lt.mpr (Nat.lt_of_le_of_lt (numbered_size ok) lt)
+  have count : (inc n).toNat = n.toNat + 1 := successor num
+  have old : sbool b.marks i = true := by simpa [ok.mask] using yes
+  have step := successor lt
+  have fit : i.toNat < (denseMap caps l).size := by rw [ok.mapSize]; exact lt
+  refine ⟨view.trans ok.frame, by rw [mask, set_size, ok.maskSize], by rw [maps, setw_size, ok.mapSize],
+    by rw [ids, Array.size_push, count, ok.width], ?_, ?_, ?_, ?_⟩
+  · rw [ids, Array.toList_push, ok.order, mark_prefix b i lt, old]
+    rfl
+  · intro j id hit
+    rw [ids, Array.getElem?_push] at hit
+    rw [maps, setw_read _ _ _ _ fit]
+    split at hit
+    · rename_i h
+      cases hit
+      simp [h, ok.width]
+    · have mem : id ∈ (denseList caps l).toList := by simpa using Array.mem_of_getElem? hit
+      have before : id.toNat < i.toNat := ((numbered_member ok).mp mem).1
+      have diff : i ≠ id := by intro eq; subst id; omega
+      rw [ite_eq_right diff]
+      exact ok.inverse j id hit
+  · intro d prior
+    have diff : i ≠ d := by
+      intro eq
+      subst d
+      exact prior ⟨UInt64.lt_iff_toNat_lt.mpr (by omega), old⟩
+    rw [maps, setw_read _ _ _ _ fit, ite_eq_right diff]
+    exact ok.unused d fun marked =>
+      prior ⟨UInt64.lt_iff_toNat_lt.mpr (by have : d.toNat < i.toNat := marked.1; omega), marked.2⟩
+  · intro d
+    rw [mask, set_read _ _ _ _ (by rw [ok.maskSize]; exact lt), ok.mask]
+    simp only [UInt64.lt_iff_toNat_lt, step, ← UInt64.toNat_inj]
+    split <;> split <;> first | rfl | omega | split <;> first | rfl | omega
+
+end
+
+section
+
+
+def denseLoop : Nat → UInt64 → UInt64 → UInt64 → Bool → L → UInt64 × L
+  | 0 => fun _ _ _ _ _ => default
+  | f + 1 => openn1 (denseLoop f)
+
+def denseCode (f : Nat) := openn (denseLoop f)
+
+abbrev denseAddCost : Nat := 7
+abbrev denseSkipCost : Nat := 5
+abbrev denseEndCost : Nat := 2
+abbrev denseEntryCost : Nat := 2
+
+theorem dense_loop {b : L} {caps : Bool} {i n : UInt64} {l : L}
+    (ok : Numbered b caps i n l) (le : i.toNat ≤ b.k.toNat) :
+    ∃ count out, Numbered b caps b.k count out ∧
+      Both (fun f => denseLoop f i b.k n caps l)
+        (fun f => «$block_dense_1$fuel» f i b.k n caps l) (count, out) := by
+  by_cases lt : i < b.k
+  · have before : i.toNat < b.k.toNat := lt
+    have step := successor lt
+    cases yes : sbool l.marks i
+    · obtain ⟨count, out, done, ⟨k, run⟩, j, check⟩ :=
+        dense_loop (numbered_skip ok lt yes) (by omega)
+      refine ⟨count, out, done, ⟨k + 1, fun f => ?_⟩, j + denseSkipCost, fun f => ?_⟩
+      · rw [← Nat.add_assoc, denseLoop]
+        simp only [openn1, decide_eq_true lt, yes]
+        exact run f
+      · rw [← Nat.add_assoc]
+        simp only [«$block_dense_1$fuel», «$block_dense_2$fuel», «$block_dense_5$fuel»,
+          «$block_dense_6$fuel», «$block_dense_10$fuel», decide_eq_true lt, yes]
+        exact check f
+    · obtain ⟨count, out, done, ⟨k, run⟩, j, check⟩ :=
+        dense_loop (numbered_add ok lt yes) (by omega)
+      refine ⟨count, out, done, ⟨k + 1, fun f => ?_⟩, j + denseAddCost, fun f => ?_⟩
+      · rw [← Nat.add_assoc, denseLoop]
+        cases caps <;> simp only [openn1, decide_eq_true lt, yes] <;> exact run f
+      · rw [← Nat.add_assoc]
+        cases caps
+        · simp only [«$block_dense_1$fuel», «$block_dense_2$fuel», «$block_dense_4$fuel»,
+            «$block_dense_8$fuel», «$block_dense_9$fuel», «$block_dense_6$fuel»,
+            «$block_dense_10$fuel», decide_eq_true lt, yes]
+          exact check f
+        · simp only [«$block_dense_1$fuel», «$block_dense_2$fuel», «$block_dense_4$fuel»,
+            «$block_dense_7$fuel», «$block_dense_9$fuel», «$block_dense_6$fuel»,
+            «$block_dense_10$fuel», decide_eq_true lt, yes]
+          exact check f
+  · have eq := UInt64.toNat_inj.mp (Nat.le_antisymm le (Nat.le_of_not_lt lt))
+    subst i
+    refine ⟨n, l, ok, ⟨1, fun f => ?_⟩, denseEndCost, fun f => ?_⟩
+    · rw [denseLoop]
+      simp only [openn1, decide_eq_false lt]
+      rfl
+    · simp only [«$block_dense_1$fuel», «$block_dense_3$fuel», decide_eq_false lt]
+      rfl
+termination_by b.k.toNat - i.toNat
+decreasing_by all_goals omega
+
+theorem dense_indices (caps : Bool) (b : L) (empty : denseList caps b = #[])
+    (mask : b.marks.size = b.k.toNat) (space : (denseMap caps b).size = b.k.toNat) :
+    ∃ count out, Numbered b caps b.k count out ∧
+      Both (fun f => denseCode f b caps) (fun f => «dense$fuel» f b caps) (count, out) := by
+  obtain ⟨count, out, done, ⟨k, run⟩, j, check⟩ :=
+    dense_loop (numbered_start empty mask space) (by simp)
+  refine ⟨count, out, done, ⟨k, fun f => run f⟩, j + denseEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  simp only [«dense$fuel», «$block_dense_0$fuel»]
+  exact check f
+
+end
+
+section
+
+
+variable {b l : L} {n : UInt64} {caps : Bool}
+
+theorem numbered_target (ok : Numbered b caps b.k n l) {d : UInt64} (lt : d < b.k)
+    (yes : sbool b.marks d = true) :
+    sw (denseMap caps l) d < n ∧ sw (denseList caps l) (sw (denseMap caps l) d) = d := by
+  obtain ⟨j, inside, eq⟩ := List.mem_iff_getElem.mp ((numbered_member ok).mpr ⟨lt, yes⟩)
+  have hit : (denseList caps l)[j]? = some d :=
+    Array.getElem?_eq_some_iff.mpr ⟨by simpa using inside, by simpa using eq⟩
+  have small : j < n.toNat := by simpa [ok.width] using inside
+  have exactIndex : j.toUInt64.toNat = j := Nat.mod_eq_of_lt (Nat.lt_trans small (UInt64.toNat_lt n))
+  rw [ok.inverse j d hit, UInt64.lt_iff_toNat_lt, word_read, exactIndex, hit]
+  exact ⟨small, rfl⟩
+
+theorem numbered_inverse (ok : Numbered b caps b.k n l) (j : UInt64) (lt : j < n) :
+    sw (denseMap caps l) (sw (denseList caps l) j) = j := by
+  have inside : j.toNat < (denseList caps l).size := by rw [ok.width]; exact lt
+  have hit : (denseList caps l)[j.toNat]? = some (sw (denseList caps l) j) := by
+    rw [word_read, Array.getElem?_eq_getElem inside]
+    rfl
+  simpa using ok.inverse _ _ hit
+
+theorem numbered_cleared (ok : Numbered b caps b.k n l) (d : UInt64) :
+    sbool l.marks d = false := by
+  by_cases lt : d < b.k
+  · rw [ok.mask, ite_eq_left lt]
+  · rw [bit_read, Array.getElem?_eq_none (by rw [ok.maskSize]; exact Nat.le_of_not_lt lt)]
+    rfl
+
+theorem numbered_caps (ok : Numbered b true b.k n l) : Scratch { l with nc := n } :=
+  ⟨numbered_cleared (l := l) ok,
+    by change l.marks.size ≤ _; rw [ok.maskSize]; exact Nat.le_of_lt (UInt64.toNat_lt b.k), ok.width⟩
+
+theorem numbered_features (ok : Numbered b false b.k n l)
+    (mask : b.marks.size = b.k.toNat) {x : Span} (packed : ValidSpan b x)
+    (marked : ∀ d, member b x d → sbool b.marks d = true) {p : UInt64} (inside : p < b.np)
+    (fits : b.np.toNat * n.toNat < UInt64.size) :
+    FeatureSpan (initialized { l with nf := n } b.np) p x := by
+  have ids : l.ids = b.ids := congrArg (a₁ := denseView false l) (a₂ := denseView false b) L.ids ok.frame
+  have np : l.np = b.np := congrArg (a₁ := denseView false l) (a₂ := denseView false b) L.np ok.frame
+  have targets : ∀ d, member b x d → d < b.k := fun d mem =>
+    UInt64.lt_iff_toNat_lt.mpr (mask ▸ packed.targets d mem)
+  refine ⟨⟨?_, ?_, ?_⟩, ?_, ?_, ?_, ?_, numbered_inverse ok⟩
+  · change _ ≤ l.ids.size
+    rw [ids]
+    exact packed.extent
+  · change l.ids.size ≤ _
+    rw [ids]
+    exact packed.limit
+  · change ∀ d, seen l x x.count d → d.toNat < l.marks.size
+    unfold seen
+    rw [ids, ok.maskSize]
+    exact targets
+  · change p < l.np
+    rwa [np]
+  · change l.np.toNat * n.toNat < _
+    rwa [np]
+  · change (Array.replicate (b.np * n).toNat false).size = l.np.toNat * n.toNat
+    rw [Array.size_replicate, UInt64.toNat_mul, np, Nat.mod_eq_of_lt fits]
+  · intro d mem
+    change seen l x x.count d at mem
+    unfold seen at mem
+    rw [ids] at mem
+    exact numbered_target ok (targets d mem) (marked d mem)
+
+end
+
 end Vesper.LoomCorrespondence
