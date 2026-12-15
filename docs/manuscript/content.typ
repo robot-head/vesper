@@ -1741,7 +1741,7 @@ For a finite chain of expansions ending at source, following the parent relation
 
 For uses and handler constructions the graph proof also relates each successful record to the original authority. The decoder reads exactly the output length. Its insertions have distinct keys and preserve the recorded path with package and item converted to the host's 32-bit fields. This correspondence assumes distinct keys, correct library searches, the graph's packed edge and definition numbers, and counts and positions representable on the host. Source checks cover the Rust calls and cursor reads. Rust collection implementations and the native calling convention remain outside the proof.
 
-The gate report has no separators. A declaration or source record occupies two words. A graph fault or audit carries a count before its payload. A rejection uses both a step count and a denial count. Under the same gate assumptions, reading these records in sequence reaches the end of the emitted report and writing the decoded records back reproduces every word.
+The gate report has no separators. A declaration or source record occupies two words. A graph fault or audit carries a count before its payload. A rejection uses both a step count and a denial count. Given finite source-rooted expansion paths and the table and graph bounds, reading these records in sequence reaches the end of the emitted report and writing the decoded records back reproduces every word. This holds even when a policy or ceiling is missing. Its absence produces a declaration record. Only a present declaration can contribute a grant reference to an operation's denial list.
 
 The host resolves each rejection against the original operation, its expansion origins and the authority and grant tables. A graph fault supplies one violation for each expansion origin. The host returns the distinct violations in key order if any occur. Otherwise it returns one stamp per expansion in key order and keeps the original order of the audits and source operations. The proof assumes the registry versions, one token position per operation, valid note numbering and the host key orders. It establishes these results for the decoded records. Checking that compiled Rust implements the source operations remains separate.
 
@@ -14699,6 +14699,8 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The entire emitted gate report round-trips under the host gate assumptions. Each embedded fault decodes to a graph fault given the note directory.],
   [#_evidence("ForgeCorrespondence", "index_real", "report_indices", "denial_index", "denials_indexed", "spec_key", "indexed_operations")],
   [The cursor proof tracks operation, expansion, grant and authority indices through the emitted report. Every access is within the corresponding table.],
+  [#_evidence("ForgeCorrespondence", "dispatch_ready", "gate_ready", "path_row", "routed_origin", "host_traversal", "traversal_ready")],
+  [The emitted gate has enough fuel and its report remains readable when an origin or ancestor lacks a declaration. The permission equivalence for declared grants still requires the declarations.],
   [#_evidence("ForgeCorrespondence", "resolve_path", "resolve_list", "resolve_denial", "resolve_record", "host_events")],
   [With token positions, versions and note numbering supplied, the host decoder resolves every field in each emitted record.],
   [#_evidence("ForgeCorrespondence", "last_values", "collection_keys", "collection_set", "collected_events", "decoded_gate")],
