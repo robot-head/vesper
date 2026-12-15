@@ -158,3 +158,21 @@ fn confirmation_and_superseded_packet_spaces() {
         );
     }
 }
+
+#[test]
+fn authenticated_stream_violations_close_with_the_offending_frame() {
+    use h3_live::Rule;
+    for rule in [
+        Rule::FlowViolation,
+        Rule::StreamViolation,
+        Rule::UnopenedStream,
+        Rule::FinalSizeConflict,
+        Rule::TruncatedStream,
+        Rule::InvalidStreamCount,
+    ] {
+        assert!(
+            h3_live::channel_rules(rule, CERT, KEY, ROOT).unwrap(),
+            "{rule:?}"
+        );
+    }
+}

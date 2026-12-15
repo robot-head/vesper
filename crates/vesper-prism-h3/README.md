@@ -274,8 +274,11 @@ unread stream notifications and counts overflow in `dropped_stream_events()`.
 
 Use `connection_phase` and `close_reason` after receive and timeout
 events. The reason distinguishes idle expiry, reset, application codes
-and transport errors, including the offending frame type. For a local
-transport failure, call `transport_close` with that code and frame type.
+and transport errors, including the offending frame type. A malformed
+authenticated frame or stream limit violation starts transport closing
+automatically. The receive call still returns its typed error. For a
+failure detected by the caller, use `transport_close` with the code and
+frame type.
 For an HTTP/3 failure use the transport trait's `close`. Keep processing
 packets and timeouts through closing and draining. The original reason
 remains available after termination. The differential suite compares
