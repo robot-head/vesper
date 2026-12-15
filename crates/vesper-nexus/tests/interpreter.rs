@@ -3311,6 +3311,44 @@ fn moving_an_earlier_memory_preserves_live_aliases_and_trapping_copy_is_atomic()
 }
 
 #[test]
+fn imported_vector_globals_preserve_both_words_on_reads_and_writes() {
+    const PROVIDER: &str = r#"(module
+        (global (export "seed") v128 (v128.const i64x2 60 90))
+        (global $g (export "value") (mut v128) (v128.const i64x2 7 9))
+        (func (export "read") (result v128) global.get $g))"#;
+    const CONSUMER: &str = r#"module
+        (import "provider" "seed" (global $seed v128))
+        (import "provider" "value" (global $value (mut v128)))
+        (import "provider" "read" (func $read (result v128)))
+        (global $copy v128 (global.get $seed))
+        (func (export "run") (result v128 v128)
+            global.get $value
+            global.get $copy global.set $value
+            call $read))"#;
+    let bytes = wat::parse_str(PROVIDER).unwrap();
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    let mut guest = ScriptModule::linked(
+        &literals.engine,
+        CONSUMER,
+        false,
+        Some(("provider", &bytes)),
+    );
+    guest.action(
+        &mut literals,
+        RETURN,
+        r#"(invoke "run") (v128.const i64x2 7 9) (v128.const i64x2 60 90))"#,
+    );
+    guest.action(
+        &mut literals,
+        RETURN,
+        r#"(invoke "run") (v128.const i64x2 60 90) (v128.const i64x2 60 90))"#,
+    );
+}
+
+#[test]
 fn vectors_keep_both_words_through_calls_tees_select_and_branches() {
     const MODULE: &str = r#"module
         (func $pick (param v128 i32 v128) (result v128 i32)
@@ -3339,6 +3377,41 @@ fn vectors_keep_both_words_through_calls_tees_select_and_branches() {
         assert!(Module::validate(&literals.engine, &bytes).is_err());
         assert_eq!(wasm_validate_core(&bytes), INVALID);
     }
+}
+
+#[test]
+#[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
+fn upstream_simd_integers() {
+    run_scripts(&[
+        ("simd/simd_bit_shift.wast", 2, 211, 24, 15),
+        ("simd/simd_bitwise.wast", 2, 139, 28, 0),
+        ("simd/simd_boolean.wast", 2, 259, 12, 4),
+        ("simd/simd_const.wast", 312, 265, 0, 181),
+        ("simd/simd_i16x8_arith.wast", 2, 181, 11, 0),
+        ("simd/simd_i16x8_arith2.wast", 2, 151, 17, 2),
+        ("simd/simd_i16x8_cmp.wast", 2, 433, 30, 0),
+        ("simd/simd_i16x8_sat_arith.wast", 2, 204, 12, 4),
+        ("simd/simd_i32x4_arith.wast", 2, 181, 11, 0),
+        ("simd/simd_i32x4_arith2.wast", 2, 121, 14, 12),
+        ("simd/simd_i32x4_cmp.wast", 2, 433, 30, 10),
+        ("simd/simd_i64x2_arith.wast", 2, 187, 11, 0),
+        ("simd/simd_i64x2_arith2.wast", 2, 21, 2, 0),
+        ("simd/simd_i64x2_cmp.wast", 1, 102, 10, 0),
+        ("simd/simd_i8x16_arith.wast", 2, 121, 8, 0),
+        ("simd/simd_i8x16_arith2.wast", 2, 184, 19, 6),
+        ("simd/simd_i8x16_cmp.wast", 2, 413, 30, 0),
+        ("simd/simd_i8x16_sat_arith.wast", 2, 188, 12, 12),
+        ("simd/simd_linking.wast", 2, 0, 0, 0),
+        ("simd/simd_memory-multi.wast", 1, 0, 0, 0),
+        ("simd/simd_i16x8_extadd_pairwise_i8x16.wast", 1, 16, 4, 0),
+        ("simd/simd_i16x8_extmul_i8x16.wast", 1, 104, 12, 0),
+        ("simd/simd_i16x8_q15mulr_sat_s.wast", 1, 26, 3, 0),
+        ("simd/simd_i32x4_dot_i16x8.wast", 1, 28, 3, 0),
+        ("simd/simd_i32x4_extadd_pairwise_i16x8.wast", 1, 16, 4, 0),
+        ("simd/simd_i32x4_extmul_i16x8.wast", 1, 104, 12, 0),
+        ("simd/simd_i64x2_extmul_i32x4.wast", 1, 104, 12, 0),
+        ("simd/simd_int_to_int_extend.wast", 1, 228, 24, 0),
+    ]);
 }
 
 #[test]
@@ -4011,7 +4084,9 @@ fn run_scripts(files: &[(&str, usize, usize, usize, usize)]) {
             };
             match kind {
                 MODULE => {
-                    if count == 0 || rest.trim_start().starts_with(DEFINITION) {
+                    if (count == 0 && !source.contains(REGISTER))
+                        || rest.trim_start().starts_with(DEFINITION)
+                    {
                         let source = if let Some(content) = rest.strip_prefix(DEFINITION) {
                             format!("(module {content}")
                         } else {
