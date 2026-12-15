@@ -799,7 +799,9 @@ use @vesper/check-lower-input::{optimizer_types};
 use @vesper/optimize::{optimize_checked};
 use @vesper/optimize::input::{checked_type_rows};
 use @vesper/optimize::arena_match::{interner_request, publish_body, rewrite_module};
-use @vesper/optimize::tail_arena::{arena_syntax, arena_tags, match_kinds};
+use @vesper/optimize::tail_arena::{
+    arena_syntax, arena_tags, arena_operator_ids, match_kinds, specialize_operators
+};
 use @vesper/egraph::tail_arena::{fuse_tail_arena};
 use @vesper/optimize::input::{CHECKED_ROW_WORDS, ROW_PAYLOAD};
 use @vesper/check-data::input::{Reader, read_ctx};
@@ -883,6 +885,15 @@ fn publication(in text: Str, address: u64, next: u64) -> Option[bool] {
     let b = fuse_tail_arena(in r)?;
     let nodes = checked.ast.exprs.len();
     let lits = checked.ast.lits.len();
+    let (le, add) = arena_operator_ids(in checked.ast.names)?;
+    if le != tags.le || add != tags.add || le == add { return Some(false); }
+    // A missing or swapped pair must never authorize this valid proposal.
+    if specialize_operators(inout checked.ast, in types, None, in |_request| Some(b)) {
+        return Some(false);
+    }
+    if specialize_operators(inout checked.ast, in types, Some((add, le)), in |_request| Some(b)) {
+        return Some(false);
+    }
     let mut bad = b;
     bad.work = b.work +% 1;
     if publish_body(inout checked.ast, in kinds, in types, in syntax, in tags, body, in bad) {

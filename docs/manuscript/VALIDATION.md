@@ -2,6 +2,57 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 operator selection and evidence rows (#7802)
+
+**Owner review requested** for the matrix, tracker and validation changes.
+
+At `adc614e4b` the chapter and bootstrap checks passed with 834 and 688
+claims. The next composed CLI has SHA-256
+`d49e411bf26b876846663f108646afe21bf139536d94988b9fb94dad02b60693`.
+The lookup and specialization replay checked 7,439 declarations in
+isolation with only `propext`, `Classical.choice` and `Quot.sound`.
+These results cover probing, spelling, index reconstruction and passing
+the selected IDs to module traversal. They assume a consistent index
+and leave the proposal function as a parameter. The 21 guest tests
+included missing and swapped operator IDs. All passed, as did nine
+CLI extraction controls. Stage 2 lint emitted 2,058 warnings across
+81 files, with 76 partial reports. Comparison found no new warnings.
+
+The earlier table put some citations in the scope column. The corrected
+table pairs 160 citation cells with scope descriptions. Comparing the
+quoted argument lists before and after regrouping found no missing names.
+The new source check rejects incomplete rows and misplaced citations.
+Reproduce the layout check with the commands below. The draft rendered
+and the extracted text paired the operator results with their assumptions.
+Full replay and publication are separate checks.
+
+```text
+aspect manuscript test
+typst compile --ignore-system-fonts --root . docs/manuscript/main.typ /tmp/draft.pdf
+pdftotext -layout /tmp/draft.pdf /tmp/draft.txt
+```
+
+## Chapter 1 reaper captures (#7802)
+
+**Owner review requested** for the evidence matrix, gap 13 and this record.
+
+Before the repair, the CLI accepted a reaper that wrote through a mutable
+view of its own escrowed page. It also accepted a shared read in either
+parameter order. All three ran and emitted AArch64 objects. The new check
+collects all live loans first, then compares each ordinary capture and
+its possible origins with those loans and earlier parameters. A Stage 2
+guest using the parser and both `elaborate` and `elaborate_native` returned
+42 for 15 cases, including overlapping, adjacent and empty ranges.
+
+Isolated Lean replay of five new claims over the emitted checks verified
+2,953 declarations and the expected dependencies, with no macro markers
+and only `propext`, `Classical.choice` and `Quot.sound`. The arithmetic
+covers all completions of the four optional endpoints. The pair proof
+assumes correct owner and projection information. It leaves completeness
+of capture collection and preservation through lowering open. Repeat
+the production controls and replay with
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE`.
+
 ## Chapter 1 extraction and local operands (#7802)
 
 **Owner review requested** for the saved-address proofs in the evidence

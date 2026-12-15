@@ -253,4 +253,89 @@ theorem escrow_dynamic_bounds (lo hi : UInt64) (valid : lo < hi) (start stop : O
       omega
     exact ⟨valid', (escrow_interval_overlap _ _ _ _ valid valid').mpr ⟨byte, low, high, l, r⟩⟩
 
+theorem reap_pair_exact (x y : ReapCapture) (missing : UInt32) (overlap : Bool) :
+    reap_conflict x y missing overlap = true ↔
+      (x.exclusive = true ∨ y.exclusive = true) ∧
+      (x.name = y.name ∨ x.owner = y.owner ∧
+        (x.place = missing ∨ y.place = missing ∨ overlap = true)) := by
+  simp [reap_conflict, Id.run, pure]
+  repeat' split
+  all_goals simp_all
+
+theorem reap_range_guard (lower upper start stop : Option UInt64) :
+    reap_ranges lower upper start stop = true ↔
+      lower.getD 0 < upper.getD 18446744073709551615 ∧
+      possible_overlap (lower.getD 0) (upper.getD 18446744073709551615) start stop = true := by
+  cases lower <;> cases upper <;>
+    simp [reap_ranges, «Option::unwrap_or», Id.run, pure]
+  all_goals split <;> rename_i h
+  all_goals
+    first
+    | have yes := of_decide_eq_true h
+      exact ⟨fun r => ⟨yes, r⟩, And.right⟩
+    | have no := of_decide_eq_false (Bool.eq_false_iff.mpr h)
+      exact iff_of_false Bool.false_ne_true (fun r => no r.1)
+
+/-- Exact existential overlap even when neither slice has a literal endpoint. -/
+theorem reap_dynamic_bounds (lower upper start stop : Option UInt64) :
+    reap_ranges lower upper start stop = true ↔
+      ∃ lo hi first last byte : UInt64, (lower = none ∨ lower = some lo) ∧
+        (upper = none ∨ upper = some hi) ∧ (start = none ∨ start = some first) ∧
+        (stop = none ∨ stop = some last) ∧
+        lo ≤ byte ∧ byte < hi ∧ first ≤ byte ∧ byte < last := by
+  rw [reap_range_guard]
+  constructor
+  · rintro ⟨nonempty, hit⟩
+    obtain ⟨first, last, byte, a, b, witness⟩ :=
+      (escrow_dynamic_bounds _ _ nonempty start stop).mp hit
+    exact ⟨_, _, first, last, byte, by cases lower <;> simp, by cases upper <;> simp, a, b, witness⟩
+  · rintro ⟨lo, hi, first, last, byte, startLo, endHi, left, right, l, h, within⟩
+    have low : lower.getD 0 ≤ byte := by
+      rcases startLo with eq | eq
+      · simp [eq, UInt64.le_iff_toNat_le]
+      · simpa [eq] using l
+    have high : byte < upper.getD 18446744073709551615 := by
+      rcases endHi with eq | eq
+      · rw [eq]
+        change byte < (18446744073709551615 : UInt64)
+        rw [UInt64.lt_iff_toNat_lt] at h ⊢
+        have top := hi.toNat_lt
+        change byte.toNat < 18446744073709551615
+        omega
+      · simpa [eq] using h
+    have nonempty : lower.getD 0 < upper.getD 18446744073709551615 := by
+      rw [UInt64.lt_iff_toNat_lt] at high ⊢
+      rw [UInt64.le_iff_toNat_le] at low
+      omega
+    exact ⟨nonempty, (escrow_dynamic_bounds _ _ nonempty _ _).mpr
+      ⟨first, last, byte, left, right, low, high, within⟩⟩
+
+theorem reap_separation (x y : ReapCapture) (missing : UInt32) (overlap : Bool)
+    (exclusive : x.exclusive = true ∨ y.exclusive = true)
+    (accepted : reap_conflict x y missing overlap = false) :
+    x.name ≠ y.name ∧ (x.owner = y.owner →
+      x.place ≠ missing ∧ y.place ≠ missing ∧ overlap = false) := by
+  have no : ¬ reap_conflict x y missing overlap = true := by simp [accepted]
+  rw [reap_pair_exact] at no
+  refine ⟨fun same => no ⟨exclusive, .inl same⟩, ?_⟩
+  intro owner
+  exact ⟨fun whole => no ⟨exclusive, .inr ⟨owner, .inl whole⟩⟩,
+    fun whole => no ⟨exclusive, .inr ⟨owner, .inr (.inl whole)⟩⟩,
+    Bool.eq_false_iff.mpr fun hit => no ⟨exclusive, .inr ⟨owner, .inr (.inr hit)⟩⟩⟩
+
+/-- Distinct names do not authorize the same byte of a frozen owner. -/
+theorem reap_disjoint (x y : ReapCapture) (missing : UInt32)
+    (lower upper start stop : Option UInt64) (same : x.owner = y.owner)
+    (exclusive : x.exclusive = true ∨ y.exclusive = true)
+    (accepted : reap_conflict x y missing (reap_ranges lower upper start stop) = false)
+    (lo hi first last byte : UInt64) (a : lower = none ∨ lower = some lo)
+    (b : upper = none ∨ upper = some hi) (c : start = none ∨ start = some first)
+    (d : stop = none ∨ stop = some last) (hit : lo ≤ byte ∧ byte < hi) :
+    ¬ (first ≤ byte ∧ byte < last) := by
+  intro other
+  have safe := ((reap_separation _ _ _ _ exclusive accepted).2 same).2.2
+  have both := (reap_dynamic_bounds lower upper start stop).mpr
+    ⟨lo, hi, first, last, byte, a, b, c, d, hit.1, hit.2, other⟩
+  exact Bool.false_ne_true (safe.symm.trans both)
+
 end Vesper.ModalCorrespondence

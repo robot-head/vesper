@@ -20,8 +20,8 @@ use @vesper/ast::lower::{push_decimal};
 use self::resource_grades::{ESCROW_MEM, IO_REAP, ceiling, quarantine_rows, symbol};
 
 use self::fission_views::{
-    EscrowView, ViewOrigin, call_place, escrow_overlap, matching_origin, possible_overlap,
-    view_index, view_source
+    EscrowView, ReapCapture, ViewOrigin, call_place, escrow_overlap, matching_origin,
+    possible_overlap, reap_conflict, reap_ranges, view_index, view_source
 };
 use @vesper/check-core-typing::methods::{AS_SLICE, AS_SLICE_MUT, AS_BYTES, AS_STR};
 
@@ -1565,12 +1565,109 @@ fn binder_before(in a: Ast, body: ExprNode, end: u64, name: u32) -> u32 {
     none()
 }
 
+// All active loans stay frozen while rollback runs, including those from
+// an enclosing cut. Submissions have already checked mutual disjointness.
+fn frozen_captures(in a: Ast, in p: Proof) -> ChunkSeq[ReapCapture] {
+    let mut captures = ChunkSeq::new[ReapCapture]();
+    for i in 0..p.live.len() {
+        if let Option::Some(ticket) = p.live.try_get(i) {
+            if !ticket.active || ticket.bytes == 0 {
+                continue;
+            }
+            let node = expr_at(in a, ticket.call);
+            for j in 0..list_len(in a, node.c) {
+                let b = arg(in a, node.c, j);
+                if b.pass == TyPass::Escrow {
+                    let name = root(in a, b.expr);
+                    captures
+                        .push(ReapCapture { name, owner: name, place: b.expr, exclusive: true });
+                }
+            }
+        }
+    }
+    captures
+}
+
+fn reap_places(in a: Ast, left: u32, right: u32) -> bool {
+    if left == none() || right == none() {
+        return false;
+    }
+    let x = expr_at(in a, left);
+    let y = expr_at(in a, right);
+    if let Option::Some(l) = slice_range(in a, x) {
+        if let Option::Some(r) = slice_range(in a, y) {
+            return same(in a, x.a, y.a)
+                && reap_ranges(
+                    number(in a, l.b),
+                    number(in a, l.c),
+                    number(in a, r.b),
+                    number(in a, r.c)
+                );
+        }
+    }
+    prefix(in a, left, right) || prefix(in a, right, left)
+}
+
+fn capture_place(
+    in a: Ast,
+    inout captures: ChunkSeq[ReapCapture],
+    before: u64,
+    q: ParamNode,
+    place: u32
+) -> bool {
+    let owner = if place == none() {
+        q.name
+    } else {
+        root(in a, place)
+    };
+    if owner == none() {
+        return false;
+    }
+    let current = ReapCapture { name: q.name, owner, place, exclusive: q.pass != TyPass::In };
+    for i in 0..before {
+        if let Option::Some(prior) = captures.try_get(i) {
+            if reap_conflict(current, prior, none(), reap_places(in a, place, prior.place)) {
+                return false;
+            }
+        }
+    }
+    captures.push(current);
+    true
+}
+
+fn capture_parameter(
+    in a: Ast,
+    in p: Proof,
+    inout captures: ChunkSeq[ReapCapture],
+    q: ParamNode
+) -> bool {
+    let before = captures.len();
+    let source = view_of(in p, q.name);
+    if (source == none() || root(in a, source) != none())
+        && !capture_place(in a, inout captures, before, q, source)
+    {
+        return false;
+    }
+    if source != none() {
+        // Alternative origins of the same parameter cannot conflict with
+        // one another. Compare each only with earlier parameters and loans.
+        for i in 0..p.origins.len() {
+            if let Option::Some(row) = p.origins.try_get(i) {
+                if row.result == source
+                    && !capture_place(in a, inout captures, before, q, row.place)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    captures.len() > before
+}
+
 // Validate both exits, even if a particular handler always resumes. A
 // loan may not expose a still-quarantined outer binding on the abort exit.
 fn check_slice(in a: Ast, inout p: Proof, h: ExprNode, cut: Cut, at: ExprNode) {
-    let mut borrowed = ChunkSeq::new[u32]();
-    let mut mutable = ChunkSeq::new[bool]();
-    let mut escrowed = ChunkSeq::new[bool]();
+    let mut captures = frozen_captures(in a, in p);
     for i in cut.floor..p.live.len() {
         if let Option::Some(t) = p.live.try_get(i) {
             if !t.active {
@@ -1582,7 +1679,7 @@ fn check_slice(in a: Ast, inout p: Proof, h: ExprNode, cut: Cut, at: ExprNode) {
                 valid = true;
                 for j in 1..list_len(in a, r.params) {
                     let q = param(in a, r.params, j);
-                    let name = if q.pass == TyPass::Escrow {
+                    if q.pass == TyPass::Escrow {
                         let place = escrow_at(in a, t.call, loan);
                         if !loan_matches(in a, t.call, loan, q.ty) {
                             valid = false;
@@ -1596,23 +1693,9 @@ fn check_slice(in a: Ast, inout p: Proof, h: ExprNode, cut: Cut, at: ExprNode) {
                         if binder_before(in a, cut.body, cut.index, base) == none() {
                             fail(inout p, at, GateReason::EscrowEscape);
                         }
-                        // The submission already checked place disjointness.
-                        // Only loans against ordinary named captures remain.
-                        base
-                    } else {
-                        q.name
-                    };
-                    for k in 0..borrowed.len() {
-                        if u32_at(in borrowed, k) == name
-                            && !(q.pass == TyPass::Escrow && escrowed.try_get(k).unwrap_or(false))
-                            && (q.pass != TyPass::In || mutable.try_get(k).unwrap_or(false))
-                        {
-                            fail(inout p, at, GateReason::ReapOverlap);
-                        }
+                    } else if !capture_parameter(in a, in p, inout captures, q) {
+                        fail(inout p, at, GateReason::ReapOverlap);
                     }
-                    borrowed.push(name);
-                    mutable.push(q.pass != TyPass::In);
-                    escrowed.push(q.pass == TyPass::Escrow);
                 }
                 valid = valid && escrow_at(in a, t.call, loan) == none();
             }
