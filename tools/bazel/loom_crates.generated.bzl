@@ -372,6 +372,7 @@ LOOM_CRATES = {
             directory = "vesper/wgsl",
             deps = [
                 "//packages/vesper-std/env:package",
+                "//packages/vesper-std/fmt:package",
                 "//packages/vesper-std/fs:package",
             ],
         ),
