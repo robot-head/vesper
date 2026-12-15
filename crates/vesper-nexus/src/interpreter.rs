@@ -12,6 +12,13 @@
 //! in declaration order and `value` reports the number written. A trap
 //! leaves the result slice unchanged. Core modules can import `nexus.ring`.
 //! Pass the complete linear memory as bytes.
+//! `wasm_filter_ring` brokers up to 4,096 slots on that same fixed image.
+//! Give each ring a unique issuer. Unless explicitly shared, a ring admits
+//! one filter. Keep the backing slices of private rings disjoint. Add a
+//! binary filter, lease a slot, write at most `capacity` bytes at `payload`,
+//! call `wasm_apply_filter` and release the slot. A host-side error returns
+//! `Err` before publication. Guest traps and invalid returned lengths
+//! update metrics and return a `WasmRun` with a nonzero status.
 //! Unsupported encodings and invalid bodies fail before guest execution.
 //! The status and fuel counter are available after a trap.
 //! Exception handlers unwind ordinary calls and preserve payloads across
@@ -115,19 +122,20 @@
 //! on first use. Each call has its own fuel and message budget. Guest
 //! traps and invalid lifted results poison the instance.
 pub use crate::binding::{
-    CoreInstance, CoreStore, KvInstance, PluginHost, PluginJob,
+    CoreInstance, CoreStore, FilterRing, KvInstance, PluginHost, PluginJob,
     repr::{
-        BatchState, BlobSlot, JournalRun, KvRun, PluginCall, PluginEvent, PluginRejection,
-        PluginRequest, PluginState, ScheduleResult, WasmRun,
+        BatchState, BlobSlot, FilterMetrics, JournalRun, KvRun, PluginCall, PluginEvent,
+        PluginRejection, PluginRequest, PluginState, RingLease, ScheduleResult, WasmRun,
     },
-    wasm_admit, wasm_attach_core, wasm_attach_member, wasm_attach_pair, wasm_call, wasm_call_kv,
-    wasm_cancel, wasm_core, wasm_destroy, wasm_dispatch, wasm_host, wasm_import_storage,
-    wasm_install_elements, wasm_instantiate, wasm_instantiate_component, wasm_invoke,
-    wasm_invoke_member, wasm_invoke_shared, wasm_job, wasm_kv, wasm_link_core, wasm_link_libraries,
+    wasm_add_filter, wasm_admit, wasm_apply_filter, wasm_attach_core, wasm_attach_member,
+    wasm_attach_pair, wasm_call, wasm_call_kv, wasm_cancel, wasm_core, wasm_destroy, wasm_dispatch,
+    wasm_filter_metrics, wasm_filter_ring, wasm_host, wasm_import_storage, wasm_install_elements,
+    wasm_instantiate, wasm_instantiate_component, wasm_invoke, wasm_invoke_member,
+    wasm_invoke_shared, wasm_job, wasm_kv, wasm_lease_slot, wasm_link_core, wasm_link_libraries,
     wasm_open_core, wasm_open_kv, wasm_play_journal, wasm_plugin, wasm_poll, wasm_progress,
-    wasm_read_global, wasm_read_member, wasm_record_journal, wasm_register_component, wasm_replay,
-    wasm_schedule, wasm_share_memory, wasm_share_table, wasm_start_kv, wasm_state,
-    wasm_take_rejections, wasm_validate_core, wasm_values,
+    wasm_read_global, wasm_read_member, wasm_record_journal, wasm_register_component,
+    wasm_release_slot, wasm_replay, wasm_schedule, wasm_share_memory, wasm_share_table,
+    wasm_start_kv, wasm_state, wasm_take_rejections, wasm_validate_core, wasm_values,
 };
 
 /// Blob host operations that can report table rejections.
@@ -193,5 +201,10 @@ pub const NULL_ELEMENT: u64 = 26;
 pub const BAD_SIGNATURE: u64 = 27;
 pub const BAD_CAST: u64 = 28;
 pub const ARRAY_BOUNDS: u64 = 29;
+pub const RING_FULL: u64 = 30;
+pub const FOREIGN_LEASE: u64 = 31;
+pub const UNKNOWN_TENANT: u64 = 32;
+pub const UNALIGNED_INPUT: u64 = 33;
+pub const FILTER_CONTRACT: u64 = 34;
 /// Bit set on immediate i31 values, including zero.
 pub const I31_MARKER: u64 = 1 << 31;

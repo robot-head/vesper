@@ -19,13 +19,16 @@ use self::module::{
     MemberExport
 };
 use self::validate::{Program, validate, validate_bodies, link_program, append_callbacks};
-use self::schedule::{Guest, Task, task, poll, schedule, release};
+use self::schedule::{Guest, Task, task, poll, schedule, release, MAX_SLOTS};
 use self::kv::{call as kv_call, open as kv_open};
 use self::wit_emit::{generate};
 use self::wit_rust::{generate_rust};
 use self::instances::{Runtime, compile, register, instantiate, call, inspect, destroy};
 use self::batch::{Queue, queue, admit, step, replay, cancel};
 use self::journal::{record, playback};
+use self::ring::{
+    Filter, Slot, check_registration, filter, lease_slot, verify_slot, apply_filter, metrics
+};
 
 pub struct PluginHost {
     runtime: Runtime,
@@ -300,11 +303,23 @@ pub fn wasm_open_core(
     inout mem: Slice[u8],
     budget: u64
 ) -> CoreInstance eff [Fail[u64]] {
+    open_core(in bytes, inout mem, budget, false)
+}
+
+fn open_core(
+    in bytes: Slice[u8],
+    inout mem: Slice[u8],
+    budget: u64,
+    ring: bool
+) -> CoreInstance eff [Fail[u64]] {
     let range = Cursor { pos: 0, end: bytes.len() };
     let namespace = Cursor { pos: 0, end: 0 };
     let links = ChunkSeq::new[Link]();
     let mut module = read_module(in bytes, range, mem.len(), namespace, in links.as_slice());
     let program = validate(in bytes, in module);
+    if ring && !module.imported_memory {
+        return Fail::raise(LINK_ERROR);
+    }
     let storage = open_storage(in bytes, inout module, in program, inout mem, budget);
     let mut source = ChunkSeq::new[u8]();
     source.extend(in bytes);
@@ -1379,7 +1394,7 @@ pub fn fuel_charge(remaining: u64, consumed: u64, cost: u64) -> FuelChargeResult
     }
 }
 
-const GRANT_BYTES: u64 = 24;
+pub const GRANT_BYTES: u64 = 24;
 const SLOT_ALIGN_BYTES: u64 = 8;
 pub const PAGE_BYTES: u64 = 65536;
 const MIN_RING_PAGES: u64 = 1;
@@ -1412,6 +1427,108 @@ pub const TABLE_STATUS_GENERATION_EXHAUSTED: u32 = 6;
 pub copy struct RingGeometryResult {
     ok: bool,
     pages: u64
+}
+
+pub copy struct RingLease {
+    issuer: u64,
+    serial: u64,
+    slot: u64,
+    payload: u64,
+    capacity: u64
+}
+
+pub copy struct FilterMetrics {
+    udf_invocations: u64,
+    udf_traps: u64,
+    fuel_consumed: u64,
+    bytes_in: u64,
+    bytes_out: u64
+}
+
+pub struct FilterRing {
+    issuer: u64,
+    serial: u64,
+    shared: bool,
+    stride: u64,
+    image_size: u64,
+    free: ChunkSeq[u64],
+    slots: ChunkSeq[Slot],
+    filters: ChunkSeq[Filter]
+}
+
+// The host assigns a unique issuer to each live image. Private rings
+// accept exactly one tenant and require a distinct backing slice.
+pub fn wasm_filter_ring(
+    issuer: u64,
+    slots: u64,
+    slot_bytes: u64,
+    shared: bool
+) -> FilterRing eff [Fail[u64]] {
+    let size = ring_geometry_pages(slots, slot_bytes);
+    if !size.ok || slots > MAX_SLOTS {
+        return Fail::raise(CONFIG);
+    }
+    let mut free = ChunkSeq::new[u64]();
+    let mut entries = ChunkSeq::new[Slot]();
+    for i in 0..slots {
+        free.push(slots -% i -% 1);
+        entries.push(Slot { tenant: 0, serial: 0 });
+    }
+    FilterRing {
+        issuer,
+        serial: 1,
+        shared,
+        stride: slot_bytes,
+        image_size: size.pages *% PAGE_BYTES,
+        free,
+        slots: entries,
+        filters: ChunkSeq::new[Filter]()
+    }
+}
+
+pub fn wasm_add_filter(
+    inout h: FilterRing,
+    tenant: u64,
+    in bytes: Slice[u8],
+    inout mem: Slice[u8],
+    budget: u64
+) -> u64 eff [Fail[u64]] {
+    check_registration(in h, tenant, mem.len());
+    let instance = open_core(in bytes, inout mem, budget, true);
+    let guest = filter(sink instance, tenant, budget);
+    h.filters.push(sink guest);
+    h.filters.len()
+}
+
+pub fn wasm_lease_slot(inout h: FilterRing, tenant: u64) -> RingLease eff [Fail[u64]] {
+    lease_slot(inout h, tenant)
+}
+
+pub fn wasm_release_slot(
+    inout h: FilterRing,
+    tenant: u64,
+    lease: RingLease
+) -> u64 eff [Fail[u64]] {
+    verify_slot(in h, tenant, lease);
+    h.slots.try_set(lease.slot, Slot { tenant: 0, serial: 0 });
+    h.free.push(lease.slot);
+    h.free.len()
+}
+
+pub fn wasm_filter_metrics(in h: FilterRing, tenant: u64) -> FilterMetrics eff [Fail[u64]] {
+    metrics(in h, tenant)
+}
+
+pub fn wasm_apply_filter(
+    inout h: FilterRing,
+    tenant: u64,
+    lease: RingLease,
+    inout mem: Slice[u8],
+    length: u64,
+    schema: u32,
+    timestamp: u64
+) -> WasmRun eff [Fail[u64]] {
+    apply_filter(inout h, tenant, lease, inout mem, length, widen_u64(schema), timestamp)
 }
 
 // `SharedPluginRing::new`: validates ring geometry and computes Wasm page count.

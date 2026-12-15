@@ -40,6 +40,23 @@ impl Abi for BlobSlot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FilterMetrics { pub udf_invocations: u64, pub udf_traps: u64, pub fuel_consumed: u64, pub bytes_in: u64, pub bytes_out: u64 }
+
+impl Abi for FilterMetrics {
+    const WORDS: usize = 5;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.udf_invocations, &mut out[0..]);
+        Abi::put(&self.udf_traps, &mut out[1..]);
+        Abi::put(&self.fuel_consumed, &mut out[2..]);
+        Abi::put(&self.bytes_in, &mut out[3..]);
+        Abi::put(&self.bytes_out, &mut out[4..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        FilterMetrics { udf_invocations: Abi::get(&words[0..]), udf_traps: Abi::get(&words[1..]), fuel_consumed: Abi::get(&words[2..]), bytes_in: Abi::get(&words[3..]), bytes_out: Abi::get(&words[4..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FuelChargeResult { pub ok: bool, pub remaining: u64, pub consumed: u64, pub exhausted_remaining: u64 }
 
 impl Abi for FuelChargeResult {
@@ -190,6 +207,23 @@ impl Abi for RingGeometryResult {
     }
     fn get(words: &[u64]) -> Self {
         RingGeometryResult { ok: Abi::get(&words[0..]), pages: Abi::get(&words[1..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RingLease { pub issuer: u64, pub serial: u64, pub slot: u64, pub payload: u64, pub capacity: u64 }
+
+impl Abi for RingLease {
+    const WORDS: usize = 5;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.issuer, &mut out[0..]);
+        Abi::put(&self.serial, &mut out[1..]);
+        Abi::put(&self.slot, &mut out[2..]);
+        Abi::put(&self.payload, &mut out[3..]);
+        Abi::put(&self.capacity, &mut out[4..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        RingLease { issuer: Abi::get(&words[0..]), serial: Abi::get(&words[1..]), slot: Abi::get(&words[2..]), payload: Abi::get(&words[3..]), capacity: Abi::get(&words[4..]) }
     }
 }
 
@@ -497,6 +531,20 @@ impl Abi for vesper__nexus__module__Tag {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__nexus__ring__Slot { pub tenant: u64, pub serial: u64 }
+
+impl Abi for vesper__nexus__ring__Slot {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.tenant, &mut out[0..]);
+        Abi::put(&self.serial, &mut out[1..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__nexus__ring__Slot { tenant: Abi::get(&words[0..]), serial: Abi::get(&words[1..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct vesper__nexus__validate__Catch { pub identity: u64, pub opener: u64, pub base: u64, pub refer: bool, pub next: u64 }
 
 impl Abi for vesper__nexus__validate__Catch {
@@ -680,6 +728,87 @@ impl<'a> CoreStoreRef<'a> {
     pub fn tables(&self) -> vesper__nexus__machine__TablesRef<'a> {
         let w: &'a [u64] = self.words;
         vesper__nexus__machine__TablesRef { words: &w[5..8] }
+    }
+}
+
+/// Owned handle of a Vesper `FilterRing` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_nexus_FilterRing_drop`.
+pub struct FilterRing {
+    words: [u64; 8],
+}
+
+impl FilterRing {
+    /// # Safety
+    /// `words` must hold a `FilterRing` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 8];
+        owned.copy_from_slice(&words[..8]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> FilterRingRef<'_> {
+        FilterRingRef { words: &self.words }
+    }
+}
+
+impl Drop for FilterRing {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_nexus_FilterRing_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for FilterRing {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("FilterRing { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for FilterRing {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for FilterRing {}
+
+/// A borrowed view of a Vesper `FilterRing` value, read in place.
+#[derive(Clone, Copy)]
+pub struct FilterRingRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> FilterRingRef<'a> {
+    pub fn issuer(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[0..])
+    }
+    pub fn serial(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[1..])
+    }
+    pub fn shared(&self) -> bool {
+        let w: &'a [u64] = self.words;
+        <bool as Abi>::get(&w[2..])
+    }
+    pub fn stride(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[3..])
+    }
+    pub fn image_size(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[4..])
+    }
+    pub fn free(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[5]) }
+    }
+    pub fn slots(&self) -> vesper_port_abi::SeqRef<'a, vesper__nexus__ring__Slot> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[6]) }
+    }
+    pub fn filters(&self) -> vesper_port_abi::OpaqueSeq<'a> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::OpaqueSeq::from_handle(w[7]) }
     }
 }
 
@@ -2253,6 +2382,79 @@ impl<'a> vesper__nexus__module__StorageExportsRef<'a> {
     }
 }
 
+/// Owned handle of a Vesper `vesper__nexus__ring__Filter` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_nexus_vesper__nexus__ring__Filter_drop`.
+pub struct vesper__nexus__ring__Filter {
+    words: [u64; 72],
+}
+
+impl vesper__nexus__ring__Filter {
+    /// # Safety
+    /// `words` must hold a `vesper__nexus__ring__Filter` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 72];
+        owned.copy_from_slice(&words[..72]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> vesper__nexus__ring__FilterRef<'_> {
+        vesper__nexus__ring__FilterRef { words: &self.words }
+    }
+}
+
+impl Drop for vesper__nexus__ring__Filter {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_nexus_vesper__nexus__ring__Filter_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for vesper__nexus__ring__Filter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("vesper__nexus__ring__Filter { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for vesper__nexus__ring__Filter {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for vesper__nexus__ring__Filter {}
+
+/// A borrowed view of a Vesper `vesper__nexus__ring__Filter` value, read in place.
+#[derive(Clone, Copy)]
+pub struct vesper__nexus__ring__FilterRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> vesper__nexus__ring__FilterRef<'a> {
+    pub fn tenant(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[0..])
+    }
+    pub fn guest(&self) -> CoreInstanceRef<'a> {
+        let w: &'a [u64] = self.words;
+        CoreInstanceRef { words: &w[1..64] }
+    }
+    pub fn budget(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[64..])
+    }
+    pub fn stats(&self) -> FilterMetrics {
+        let w: &'a [u64] = self.words;
+        <FilterMetrics as Abi>::get(&w[65..])
+    }
+    pub fn args(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[70]) }
+    }
+    pub fn results(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[71]) }
+    }
+}
+
 /// Owned handle of a Vesper `vesper__nexus__schedule__Task` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_nexus_vesper__nexus__schedule__Task_drop`.
 pub struct vesper__nexus__schedule__Task {
@@ -2413,6 +2615,17 @@ pub mod repr {
         pub retired: vesper_port_abi::Word<bool>,
     }
 
+    /// Mirror of the Vesper copy struct `FilterMetrics` (5 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct FilterMetrics {
+        pub udf_invocations: u64,
+        pub udf_traps: u64,
+        pub fuel_consumed: u64,
+        pub bytes_in: u64,
+        pub bytes_out: u64,
+    }
+
     /// Mirror of the Vesper copy struct `FuelChargeResult` (4 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2511,6 +2724,17 @@ pub mod repr {
     pub struct RingGeometryResult {
         pub ok: vesper_port_abi::Word<bool>,
         pub pages: u64,
+    }
+
+    /// Mirror of the Vesper copy struct `RingLease` (5 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct RingLease {
+        pub issuer: u64,
+        pub serial: u64,
+        pub slot: u64,
+        pub payload: u64,
+        pub capacity: u64,
     }
 
     /// Mirror of the Vesper copy struct `ScheduleResult` (2 words).
@@ -2702,6 +2926,14 @@ pub mod repr {
         pub identity: u64,
     }
 
+    /// Mirror of the Vesper copy struct `vesper__nexus__ring__Slot` (2 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct vesper__nexus__ring__Slot {
+        pub tenant: u64,
+        pub serial: u64,
+    }
+
     /// Mirror of the Vesper copy struct `vesper__nexus__validate__Catch` (5 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2788,6 +3020,37 @@ impl repr::BlobSlot {
     /// The Rust value of the mirror.
     pub fn to_value(&self) -> BlobSlot {
         <BlobSlot as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
+// The mirror of `FilterMetrics` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::FilterMetrics>() == 5 * 8);
+    assert!(core::mem::align_of::<repr::FilterMetrics>() == 8);
+    assert!(core::mem::offset_of!(repr::FilterMetrics, udf_invocations) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::FilterMetrics, udf_traps) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::FilterMetrics, fuel_consumed) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::FilterMetrics, bytes_in) == 3 * 8);
+    assert!(core::mem::offset_of!(repr::FilterMetrics, bytes_out) == 4 * 8);
+};
+
+// SAFETY: `repr::FilterMetrics` is `#[repr(C)]`, 5 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::FilterMetrics {
+    const WORDS: usize = 5;
+}
+
+impl repr::FilterMetrics {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &FilterMetrics) -> Self {
+        let mut words = [0u64; 5];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> FilterMetrics {
+        <FilterMetrics as Abi>::get(vesper_port_abi::mirror_words(self))
     }
 }
 
@@ -3068,6 +3331,37 @@ impl repr::RingGeometryResult {
     /// The Rust value of the mirror.
     pub fn to_value(&self) -> RingGeometryResult {
         <RingGeometryResult as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
+// The mirror of `RingLease` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::RingLease>() == 5 * 8);
+    assert!(core::mem::align_of::<repr::RingLease>() == 8);
+    assert!(core::mem::offset_of!(repr::RingLease, issuer) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::RingLease, serial) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::RingLease, slot) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::RingLease, payload) == 3 * 8);
+    assert!(core::mem::offset_of!(repr::RingLease, capacity) == 4 * 8);
+};
+
+// SAFETY: `repr::RingLease` is `#[repr(C)]`, 5 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::RingLease {
+    const WORDS: usize = 5;
+}
+
+impl repr::RingLease {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &RingLease) -> Self {
+        let mut words = [0u64; 5];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> RingLease {
+        <RingLease as Abi>::get(vesper_port_abi::mirror_words(self))
     }
 }
 
@@ -3640,6 +3934,34 @@ impl repr::vesper__nexus__module__Tag {
     }
 }
 
+// The mirror of `vesper__nexus__ring__Slot` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::vesper__nexus__ring__Slot>() == 2 * 8);
+    assert!(core::mem::align_of::<repr::vesper__nexus__ring__Slot>() == 8);
+    assert!(core::mem::offset_of!(repr::vesper__nexus__ring__Slot, tenant) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__nexus__ring__Slot, serial) == 1 * 8);
+};
+
+// SAFETY: `repr::vesper__nexus__ring__Slot` is `#[repr(C)]`, 2 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::vesper__nexus__ring__Slot {
+    const WORDS: usize = 2;
+}
+
+impl repr::vesper__nexus__ring__Slot {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &vesper__nexus__ring__Slot) -> Self {
+        let mut words = [0u64; 2];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> vesper__nexus__ring__Slot {
+        <vesper__nexus__ring__Slot as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
 // The mirror of `vesper__nexus__validate__Catch` has exactly the Vesper layout.
 const _: () = {
     assert!(core::mem::size_of::<repr::vesper__nexus__validate__Catch>() == 5 * 8);
@@ -3708,6 +4030,7 @@ impl repr::vesper__nexus__validate__Instruction {
 const _: () = assert!(<() as Abi>::WORDS == 1);
 const _: () = assert!(<BatchState as Abi>::WORDS == 4);
 const _: () = assert!(<BlobSlot as Abi>::WORDS == 6);
+const _: () = assert!(<FilterMetrics as Abi>::WORDS == 5);
 const _: () = assert!(<FuelChargeResult as Abi>::WORDS == 4);
 const _: () = assert!(<JournalRun as Abi>::WORDS == 3);
 const _: () = assert!(<KvRun as Abi>::WORDS == 8);
@@ -3717,6 +4040,7 @@ const _: () = assert!(<PluginRejection as Abi>::WORDS == 5);
 const _: () = assert!(<PluginRequest as Abi>::WORDS == 5);
 const _: () = assert!(<PluginState as Abi>::WORDS == 7);
 const _: () = assert!(<RingGeometryResult as Abi>::WORDS == 2);
+const _: () = assert!(<RingLease as Abi>::WORDS == 5);
 const _: () = assert!(<ScheduleResult as Abi>::WORDS == 2);
 const _: () = assert!(<TableBorrowResult as Abi>::WORDS == 2);
 const _: () = assert!(<TableDropResult as Abi>::WORDS == 3);
@@ -3737,6 +4061,7 @@ const _: () = assert!(<vesper__nexus__module__Segment as Abi>::WORDS == 5);
 const _: () = assert!(<vesper__nexus__module__Signature as Abi>::WORDS == 11);
 const _: () = assert!(<vesper__nexus__module__Table as Abi>::WORDS == 8);
 const _: () = assert!(<vesper__nexus__module__Tag as Abi>::WORDS == 2);
+const _: () = assert!(<vesper__nexus__ring__Slot as Abi>::WORDS == 2);
 const _: () = assert!(<vesper__nexus__validate__Catch as Abi>::WORDS == 5);
 const _: () = assert!(<vesper__nexus__validate__Instruction as Abi>::WORDS == 8);
 
@@ -3746,6 +4071,7 @@ unsafe extern "C" {
     fn vesper_nexus_live_allocations() -> i64;
     fn vesper_nexus_CoreInstance_drop(value: *mut u64) -> i64;
     fn vesper_nexus_CoreStore_drop(value: *mut u64) -> i64;
+    fn vesper_nexus_FilterRing_drop(value: *mut u64) -> i64;
     fn vesper_nexus_KvInstance_drop(value: *mut u64) -> i64;
     fn vesper_nexus_PluginHost_drop(value: *mut u64) -> i64;
     fn vesper_nexus_PluginJob_drop(value: *mut u64) -> i64;
@@ -3768,6 +4094,7 @@ unsafe extern "C" {
     fn vesper_nexus_vesper__nexus__machine__Timer_drop(value: *mut u64) -> i64;
     fn vesper_nexus_vesper__nexus__module__Module_drop(value: *mut u64) -> i64;
     fn vesper_nexus_vesper__nexus__module__StorageExports_drop(value: *mut u64) -> i64;
+    fn vesper_nexus_vesper__nexus__ring__Filter_drop(value: *mut u64) -> i64;
     fn vesper_nexus_vesper__nexus__schedule__Task_drop(value: *mut u64) -> i64;
     fn vesper_nexus_vesper__nexus__validate__Program_drop(value: *mut u64) -> i64;
     fn vesper_nexus_fuel_charge(result: *mut u64, remaining: i64, consumed: i64, cost: i64) -> i64;
@@ -3776,7 +4103,9 @@ unsafe extern "C" {
     fn vesper_nexus_table_drop_check(result: *mut u64, slot_live: i64, slot_gen: i64, handle_gen: i64, owner_tenant: i64, req_tenant: i64, active_borrows: i64, max_generation: i64) -> i64;
     fn vesper_nexus_table_end_borrow(result: *mut u64, slot_live: i64, slot_gen: i64, handle_gen: i64, owner_tenant: i64, req_tenant: i64, active_borrows: i64) -> i64;
     fn vesper_nexus_table_transfer_check(result: *mut u64, slot_live: i64, slot_gen: i64, handle_gen: i64, owner_tenant: i64, req_tenant: i64, active_borrows: i64, max_generation: i64) -> i64;
+    fn vesper_nexus_wasm_add_filter(h: *mut u64, tenant: i64, bytes: *mut u64, mem: *mut u64, budget: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_admit(h: *mut u64, requests: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wasm_apply_filter(result: *mut u64, h: *mut u64, tenant: i64, lease: *mut u64, mem: *mut u64, length: i64, schema: i64, timestamp: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_attach_core(owner: *mut u64, name: *mut u64, bytes: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_attach_member(owner: *mut u64, provider: i64, name: *mut u64, bytes: *mut u64, mem: *mut u64, budget: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_attach_pair(owner: *mut u64, provider: i64, name: *mut u64, peer: i64, peer_name: *mut u64, bytes: *mut u64, mem: *mut u64, budget: i64, fail: *mut u64) -> i64;
@@ -3786,6 +4115,8 @@ unsafe extern "C" {
     fn vesper_nexus_wasm_core(result: *mut u64, bytes: *mut u64, export: *mut u64, args: *mut u64, mem: *mut u64, budget: i64) -> i64;
     fn vesper_nexus_wasm_destroy(result: *mut u64, h: *mut u64, id: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_dispatch(result: *mut u64, h: *mut u64, job: i64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wasm_filter_metrics(result: *mut u64, h: *mut u64, tenant: i64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wasm_filter_ring(result: *mut u64, issuer: i64, slots: i64, slot_bytes: i64, shared: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_host(result: *mut u64, bytes: *mut u64, capacity: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_import_storage(result: *mut u64, owner: *mut u64, shared: *mut u64, name: *mut u64, bytes: *mut u64, mem: *mut u64, budget: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_install_elements(owner: *mut u64, name: *mut u64, bytes: *mut u64, fail: *mut u64) -> i64;
@@ -3796,6 +4127,7 @@ unsafe extern "C" {
     fn vesper_nexus_wasm_invoke_shared(result: *mut u64, instance: *mut u64, shared: *mut u64, export: *mut u64, args: *mut u64, mem: *mut u64, budget: i64, results: *mut u64) -> i64;
     fn vesper_nexus_wasm_job(result: *mut u64, bytes: *mut u64, args: *mut u64, budget: i64, tenant: i64, quantum: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_kv(result: *mut u64, bytes: *mut u64, export: *mut u64, args: *mut u64, budget: i64, low: i64, high: i64, messages: *mut u64) -> i64;
+    fn vesper_nexus_wasm_lease_slot(result: *mut u64, h: *mut u64, tenant: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_link_core(result: *mut u64, bytes: *mut u64, name: *mut u64, library: *mut u64, mem: *mut u64, budget: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_link_libraries(result: *mut u64, bytes: *mut u64, name: *mut u64, library: *mut u64, extra_name: *mut u64, functions: *mut u64, mem: *mut u64, budget: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_open_core(result: *mut u64, bytes: *mut u64, mem: *mut u64, budget: i64, fail: *mut u64) -> i64;
@@ -3808,6 +4140,7 @@ unsafe extern "C" {
     fn vesper_nexus_wasm_read_member(instance: *mut u64, member: i64, export: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_record_journal(h: *mut u64, seed: i64, trace: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_register_component(h: *mut u64, bytes: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wasm_release_slot(h: *mut u64, tenant: i64, lease: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_replay(h: *mut u64, choices: *mut u64, events: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_schedule(result: *mut u64, bytes: *mut u64, calls: *mut u64, slots: i64, seeded: i64, seed: i64, trace: *mut u64) -> i64;
     fn vesper_nexus_wasm_share_memory(result: *mut u64, owner: *mut u64, fail: *mut u64) -> i64;
@@ -3893,6 +4226,20 @@ pub fn table_transfer_check(slot_live: bool, slot_gen: u32, handle_gen: u32, own
     vesper_port_abi::mirror_from_words::<repr::TableDropResult>(&result[0..])
 }
 
+/// Calls `wasm_add_filter` of the Vesper library `nexus` (`vesper_nexus_wasm_add_filter`).
+pub fn wasm_add_filter(h: &mut FilterRing, tenant: u64, bytes: &[u8], mem: &mut [u8], budget: u64) -> Result<u64, u64> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wasm_add_filter` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_slice_mut(mem, |view_mem| unsafe { vesper_nexus_wasm_add_filter(h.words.as_mut_ptr(), tenant as i64, view_bytes, view_mem, budget as i64, fail.as_mut_ptr()) }));
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(<u64 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wasm_add_filter"),
+    }
+}
+
 /// Calls `wasm_admit` of the Vesper library `nexus` (`vesper_nexus_wasm_admit`).
 pub fn wasm_admit(h: &mut PluginHost, requests: &[repr::PluginRequest]) -> Result<u64, u64> {
     let mut fail = [0u64; 2];
@@ -3904,6 +4251,21 @@ pub fn wasm_admit(h: &mut PluginHost, requests: &[repr::PluginRequest]) -> Resul
         0 => Ok(raw as u64),
         1 => Err(<u64 as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_nexus_wasm_admit"),
+    }
+}
+
+/// Calls `wasm_apply_filter` of the Vesper library `nexus` (`vesper_nexus_wasm_apply_filter`).
+pub fn wasm_apply_filter(h: &mut FilterRing, tenant: u64, lease: &repr::RingLease, mem: &mut [u8], length: u64, schema: u32, timestamp: u64) -> Result<repr::WasmRun, u64> {
+    let mut result = [0u64; 3];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wasm_apply_filter` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(mem, |view_mem| unsafe { vesper_nexus_wasm_apply_filter(result.as_mut_ptr(), h.words.as_mut_ptr(), tenant as i64, (lease as *const repr::RingLease).cast_mut().cast::<u64>(), view_mem, length as i64, schema as i64, timestamp as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(vesper_port_abi::mirror_from_words::<repr::WasmRun>(&result[0..])),
+        1 => Err(<u64 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wasm_apply_filter"),
     }
 }
 
@@ -4015,6 +4377,36 @@ pub fn wasm_dispatch(h: &mut PluginHost, job: u64) -> Result<repr::PluginEvent, 
         0 => Ok(vesper_port_abi::mirror_from_words::<repr::PluginEvent>(&result[0..])),
         1 => Err(<u64 as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_nexus_wasm_dispatch"),
+    }
+}
+
+/// Calls `wasm_filter_metrics` of the Vesper library `nexus` (`vesper_nexus_wasm_filter_metrics`).
+pub fn wasm_filter_metrics(h: &FilterRing, tenant: u64) -> Result<repr::FilterMetrics, u64> {
+    let mut result = [0u64; 5];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wasm_filter_metrics` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_wasm_filter_metrics(result.as_mut_ptr(), h.words.as_ptr().cast_mut(), tenant as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(vesper_port_abi::mirror_from_words::<repr::FilterMetrics>(&result[0..])),
+        1 => Err(<u64 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wasm_filter_metrics"),
+    }
+}
+
+/// Calls `wasm_filter_ring` of the Vesper library `nexus` (`vesper_nexus_wasm_filter_ring`).
+pub fn wasm_filter_ring(issuer: u64, slots: u64, slot_bytes: u64, shared: bool) -> Result<FilterRing, u64> {
+    let mut result = [0u64; 8];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wasm_filter_ring` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_wasm_filter_ring(result.as_mut_ptr(), issuer as i64, slots as i64, slot_bytes as i64, shared as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(unsafe { FilterRing::from_words(&result[0..]) }),
+        1 => Err(<u64 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wasm_filter_ring"),
     }
 }
 
@@ -4143,6 +4535,21 @@ pub fn wasm_kv(bytes: &[u8], export: &str, args: &[u64], budget: u64, low: u64, 
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_str(export, |view_export| vesper_port_abi::with_slice(args, |view_args| vesper_port_abi::with_slice_mut(messages, |view_messages| unsafe { vesper_nexus_wasm_kv(result.as_mut_ptr(), view_bytes, view_export, view_args, budget as i64, low as i64, high as i64, view_messages) }))));
     vesper_port_abi::mirror_from_words::<repr::KvRun>(&result[0..])
+}
+
+/// Calls `wasm_lease_slot` of the Vesper library `nexus` (`vesper_nexus_wasm_lease_slot`).
+pub fn wasm_lease_slot(h: &mut FilterRing, tenant: u64) -> Result<repr::RingLease, u64> {
+    let mut result = [0u64; 5];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wasm_lease_slot` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_wasm_lease_slot(result.as_mut_ptr(), h.words.as_mut_ptr(), tenant as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(vesper_port_abi::mirror_from_words::<repr::RingLease>(&result[0..])),
+        1 => Err(<u64 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wasm_lease_slot"),
+    }
 }
 
 /// Calls `wasm_link_core` of the Vesper library `nexus` (`vesper_nexus_wasm_link_core`).
@@ -4303,6 +4710,20 @@ pub fn wasm_register_component(h: &mut PluginHost, bytes: &[u8]) -> Result<u64, 
         0 => Ok(raw as u64),
         1 => Err(<u64 as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_nexus_wasm_register_component"),
+    }
+}
+
+/// Calls `wasm_release_slot` of the Vesper library `nexus` (`vesper_nexus_wasm_release_slot`).
+pub fn wasm_release_slot(h: &mut FilterRing, tenant: u64, lease: &repr::RingLease) -> Result<u64, u64> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wasm_release_slot` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_wasm_release_slot(h.words.as_mut_ptr(), tenant as i64, (lease as *const repr::RingLease).cast_mut().cast::<u64>(), fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(<u64 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wasm_release_slot"),
     }
 }
 
