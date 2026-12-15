@@ -505,6 +505,167 @@ impl Abi for crate::port_types::SlotError {
     }
 }
 
+impl Abi for crate::port_types::SnapshotBlob {
+    const WORDS: usize = 7;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.artifact_blob, &mut out[0..]);
+        Abi::put(&self.length, &mut out[1..]);
+        Abi::put(&self.offset, &mut out[2..]);
+        Abi::put(&self.digest0, &mut out[3..]);
+        Abi::put(&self.digest1, &mut out[4..]);
+        Abi::put(&self.digest2, &mut out[5..]);
+        Abi::put(&self.digest3, &mut out[6..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        crate::port_types::SnapshotBlob { artifact_blob: Abi::get(&words[0..]), length: Abi::get(&words[1..]), offset: Abi::get(&words[2..]), digest0: Abi::get(&words[3..]), digest1: Abi::get(&words[4..]), digest2: Abi::get(&words[5..]), digest3: Abi::get(&words[6..]) }
+    }
+}
+
+impl Abi for crate::port_types::SnapshotFault {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            crate::port_types::SnapshotFault::Budget => {
+                out[0] = 0;
+            }
+            crate::port_types::SnapshotFault::EmptyLayout => {
+                out[0] = 1;
+            }
+            crate::port_types::SnapshotFault::EmptyRange => {
+                out[0] = 2;
+            }
+            crate::port_types::SnapshotFault::Unaligned => {
+                out[0] = 3;
+            }
+            crate::port_types::SnapshotFault::Overflow => {
+                out[0] = 4;
+            }
+            crate::port_types::SnapshotFault::DuplicateSlot => {
+                out[0] = 5;
+            }
+            crate::port_types::SnapshotFault::GuestOverlap => {
+                out[0] = 6;
+            }
+            crate::port_types::SnapshotFault::HostOverlap => {
+                out[0] = 7;
+            }
+            crate::port_types::SnapshotFault::IncompleteMappings => {
+                out[0] = 8;
+            }
+            crate::port_types::SnapshotFault::InvalidIdentity => {
+                out[0] = 9;
+            }
+            crate::port_types::SnapshotFault::InvalidPageRange => {
+                out[0] = 10;
+            }
+            crate::port_types::SnapshotFault::PermissionMismatch => {
+                out[0] = 11;
+            }
+            crate::port_types::SnapshotFault::UnknownFault => {
+                out[0] = 12;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => crate::port_types::SnapshotFault::Budget,
+            1 => crate::port_types::SnapshotFault::EmptyLayout,
+            2 => crate::port_types::SnapshotFault::EmptyRange,
+            3 => crate::port_types::SnapshotFault::Unaligned,
+            4 => crate::port_types::SnapshotFault::Overflow,
+            5 => crate::port_types::SnapshotFault::DuplicateSlot,
+            6 => crate::port_types::SnapshotFault::GuestOverlap,
+            7 => crate::port_types::SnapshotFault::HostOverlap,
+            8 => crate::port_types::SnapshotFault::IncompleteMappings,
+            9 => crate::port_types::SnapshotFault::InvalidIdentity,
+            10 => crate::port_types::SnapshotFault::InvalidPageRange,
+            11 => crate::port_types::SnapshotFault::PermissionMismatch,
+            12 => crate::port_types::SnapshotFault::UnknownFault,
+            tag => panic!("invalid SnapshotFault tag {tag} from Vesper"),
+        }
+    }
+}
+
+impl Abi for crate::port_types::SnapshotLimits {
+    const WORDS: usize = 5;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.slots, &mut out[0..]);
+        Abi::put(&self.pages, &mut out[1..]);
+        Abi::put(&self.guest_bytes, &mut out[2..]);
+        Abi::put(&self.blob_bytes, &mut out[3..]);
+        Abi::put(&self.pair_checks, &mut out[4..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        crate::port_types::SnapshotLimits { slots: Abi::get(&words[0..]), pages: Abi::get(&words[1..]), guest_bytes: Abi::get(&words[2..]), blob_bytes: Abi::get(&words[3..]), pair_checks: Abi::get(&words[4..]) }
+    }
+}
+
+impl Abi for crate::port_types::SnapshotPage {
+    const WORDS: usize = 8;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            crate::port_types::SnapshotPage::Zero => {
+                out[0] = 0;
+            }
+            crate::port_types::SnapshotPage::PrivateCow(f0) => {
+                out[0] = 1;
+                Abi::put(f0, &mut out[1..]);
+            }
+            crate::port_types::SnapshotPage::ReadOnly(f0) => {
+                out[0] = 2;
+                Abi::put(f0, &mut out[1..]);
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => crate::port_types::SnapshotPage::Zero,
+            1 => crate::port_types::SnapshotPage::PrivateCow(Abi::get(&words[1..])),
+            2 => crate::port_types::SnapshotPage::ReadOnly(Abi::get(&words[1..])),
+            tag => panic!("invalid SnapshotPage tag {tag} from Vesper"),
+        }
+    }
+}
+
+impl Abi for crate::port_types::SnapshotQuery {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            crate::port_types::SnapshotQuery::SlotId(f0) => {
+                out[0] = 0;
+                Abi::put(f0, &mut out[1..]);
+            }
+            crate::port_types::SnapshotQuery::Fault(f0) => {
+                out[0] = 1;
+                Abi::put(f0, &mut out[1..]);
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => crate::port_types::SnapshotQuery::SlotId(Abi::get(&words[1..])),
+            1 => crate::port_types::SnapshotQuery::Fault(Abi::get(&words[1..])),
+            tag => panic!("invalid SnapshotQuery tag {tag} from Vesper"),
+        }
+    }
+}
+
+impl Abi for crate::port_types::SnapshotSlot {
+    const WORDS: usize = 14;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.vm_id, &mut out[0..]);
+        Abi::put(&self.slot_id, &mut out[1..]);
+        Abi::put(&self.guest, &mut out[2..]);
+        Abi::put(&self.host, &mut out[3..]);
+        Abi::put(&self.length, &mut out[4..]);
+        Abi::put(&self.pages, &mut out[5..]);
+        Abi::put(&self.shared, &mut out[6..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        crate::port_types::SnapshotSlot { vm_id: Abi::get(&words[0..]), slot_id: Abi::get(&words[1..]), guest: Abi::get(&words[2..]), host: Abi::get(&words[3..]), length: Abi::get(&words[4..]), pages: Abi::get(&words[5..]), shared: Abi::get(&words[6..]) }
+    }
+}
+
 impl Abi for crate::port_types::VmGenId {
     const WORDS: usize = 2;
     fn put(&self, out: &mut [u64]) {
@@ -1028,7 +1189,9 @@ impl<'a> VsockStateRef<'a> {
 const _: () = assert!(<() as Abi>::WORDS == 1);
 const _: () = assert!(<(u8, u64) as Abi>::WORDS == 2);
 const _: () = assert!(<Option<(u64, u64)> as Abi>::WORDS == 3);
+const _: () = assert!(<Option<(u64, u64, u64)> as Abi>::WORDS == 4);
 const _: () = assert!(<Option<crate::port_types::SlotError> as Abi>::WORDS == 6);
+const _: () = assert!(<Option<crate::port_types::SnapshotFault> as Abi>::WORDS == 2);
 const _: () = assert!(<Option<crate::port_types::VmGenIdWire> as Abi>::WORDS == 5);
 const _: () = assert!(<Option<crate::port_types::VsockHeader> as Abi>::WORDS == 11);
 const _: () = assert!(<Option<u16> as Abi>::WORDS == 2);
@@ -1041,6 +1204,7 @@ const _: () = assert!(<Result<u64, crate::port_types::HotFault> as Abi>::WORDS =
 const _: () = assert!(<Result<u64, crate::port_types::MemFault> as Abi>::WORDS == 4);
 const _: () = assert!(<Result<u64, crate::port_types::PackedFault> as Abi>::WORDS == 2);
 const _: () = assert!(<Result<u64, crate::port_types::SeccompFault> as Abi>::WORDS == 4);
+const _: () = assert!(<Result<u64, crate::port_types::SnapshotFault> as Abi>::WORDS == 2);
 const _: () = assert!(<Result<u64, crate::port_types::VqFault> as Abi>::WORDS == 2);
 const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<crate::port_types::BlkStats as Abi>::WORDS == 15);
@@ -1056,6 +1220,12 @@ const _: () = assert!(<crate::port_types::PlannedRegion as Abi>::WORDS == 5);
 const _: () = assert!(<crate::port_types::PvhFault as Abi>::WORDS == 3);
 const _: () = assert!(<crate::port_types::SeccompFault as Abi>::WORDS == 3);
 const _: () = assert!(<crate::port_types::SlotError as Abi>::WORDS == 5);
+const _: () = assert!(<crate::port_types::SnapshotBlob as Abi>::WORDS == 7);
+const _: () = assert!(<crate::port_types::SnapshotFault as Abi>::WORDS == 1);
+const _: () = assert!(<crate::port_types::SnapshotLimits as Abi>::WORDS == 5);
+const _: () = assert!(<crate::port_types::SnapshotPage as Abi>::WORDS == 8);
+const _: () = assert!(<crate::port_types::SnapshotQuery as Abi>::WORDS == 2);
+const _: () = assert!(<crate::port_types::SnapshotSlot as Abi>::WORDS == 14);
 const _: () = assert!(<crate::port_types::VmGenId as Abi>::WORDS == 2);
 const _: () = assert!(<crate::port_types::VmGenIdWire as Abi>::WORDS == 4);
 const _: () = assert!(<crate::port_types::VqFault as Abi>::WORDS == 1);
@@ -1133,6 +1303,13 @@ unsafe extern "C" {
     fn vesper_aether_seccomp_validate(result: *mut u64, program: *mut u64) -> i64;
     fn vesper_aether_slot_plan_verify(result: *mut u64, regions: *mut u64, limits: *mut u64) -> i64;
     fn vesper_aether_slot_plan_verify_cross_vm(result: *mut u64, vm_ids: *mut u64, regions: *mut u64, region_vm: *mut u64) -> i64;
+    fn vesper_aether_snapshot_end(result: *mut u64, start: i64, length: i64) -> i64;
+    fn vesper_aether_snapshot_gpa(result: *mut u64, start: i64, count: i64, index: i64) -> i64;
+    fn vesper_aether_snapshot_limits(result: *mut u64, count: i64, limits: *mut u64, ceiling: *mut u64) -> i64;
+    fn vesper_aether_snapshot_locate(result: *mut u64, table: *mut u64, vm: i64, query: *mut u64) -> i64;
+    fn vesper_aether_snapshot_overlaps(result: *mut u64, slots: *mut u64) -> i64;
+    fn vesper_aether_snapshot_pages(result: *mut u64, slot: *mut u64, first: i64, pages: *mut u64, max_bytes: i64) -> i64;
+    fn vesper_aether_snapshot_slot(result: *mut u64, slot: *mut u64, limits: *mut u64, total: i64) -> i64;
     fn vesper_aether_vmgenid_encode(lo: i64, hi: i64, out: *mut u64) -> i64;
     fn vesper_aether_vmgenid_valid_addr(gpa: i64) -> i64;
     fn vesper_aether_vq_packed_walk(result: *mut u64, mem: *mut u64, regions: *mut u64, busy: *mut u64, desc: i64, size: i64, index: i64, wrap: i64, occupied: i64, hint: i64, indirect_ok: i64, max_desc: i64, max_bytes: i64, max_work: i64, out: *mut u64) -> i64;
@@ -1749,6 +1926,88 @@ pub fn slot_plan_verify_cross_vm(vm_ids: &[u64], regions: &[crate::port_types::P
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(vm_ids, |view_vm_ids| vesper_port_abi::with_slice(regions, |view_regions| vesper_port_abi::with_slice(region_vm, |view_region_vm| unsafe { vesper_aether_slot_plan_verify_cross_vm(result.as_mut_ptr(), view_vm_ids, view_regions, view_region_vm) })));
     <Option<crate::port_types::SlotError> as Abi>::get(&result[0..])
+}
+
+/// Calls `snapshot_end` of the Vesper library `aether` (`vesper_aether_snapshot_end`).
+pub fn snapshot_end(start: u64, length: u64) -> Result<u64, crate::port_types::SnapshotFault> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_aether_snapshot_end` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_snapshot_end(result.as_mut_ptr(), start as i64, length as i64) };
+    <Result<u64, crate::port_types::SnapshotFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `snapshot_gpa` of the Vesper library `aether` (`vesper_aether_snapshot_gpa`).
+pub fn snapshot_gpa(start: u64, count: u64, index: u64) -> Result<u64, crate::port_types::SnapshotFault> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_aether_snapshot_gpa` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_snapshot_gpa(result.as_mut_ptr(), start as i64, count as i64, index as i64) };
+    <Result<u64, crate::port_types::SnapshotFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `snapshot_limits` of the Vesper library `aether` (`vesper_aether_snapshot_limits`).
+pub fn snapshot_limits(count: u64, limits: crate::port_types::SnapshotLimits, ceiling: crate::port_types::SnapshotLimits) -> Option<crate::port_types::SnapshotFault> {
+    let mut result = [0u64; 2];
+    let mut arg_limits = [0u64; <crate::port_types::SnapshotLimits as Abi>::WORDS];
+    Abi::put(&limits, &mut arg_limits);
+    let mut arg_ceiling = [0u64; <crate::port_types::SnapshotLimits as Abi>::WORDS];
+    Abi::put(&ceiling, &mut arg_ceiling);
+    // SAFETY: `vesper_aether_snapshot_limits` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_snapshot_limits(result.as_mut_ptr(), count as i64, arg_limits.as_mut_ptr(), arg_ceiling.as_mut_ptr()) };
+    <Option<crate::port_types::SnapshotFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `snapshot_locate` of the Vesper library `aether` (`vesper_aether_snapshot_locate`).
+pub fn snapshot_locate(table: &[u64], vm: u64, query: crate::port_types::SnapshotQuery) -> Option<(u64, u64, u64)> {
+    let mut result = [0u64; 4];
+    let mut arg_query = [0u64; <crate::port_types::SnapshotQuery as Abi>::WORDS];
+    Abi::put(&query, &mut arg_query);
+    // SAFETY: `vesper_aether_snapshot_locate` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(table, |view_table| unsafe { vesper_aether_snapshot_locate(result.as_mut_ptr(), view_table, vm as i64, arg_query.as_mut_ptr()) });
+    <Option<(u64, u64, u64)> as Abi>::get(&result[0..])
+}
+
+/// Calls `snapshot_overlaps` of the Vesper library `aether` (`vesper_aether_snapshot_overlaps`).
+pub fn snapshot_overlaps(slots: &[crate::port_types::SnapshotSlot]) -> Option<crate::port_types::SnapshotFault> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_aether_snapshot_overlaps` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(slots, |view_slots| unsafe { vesper_aether_snapshot_overlaps(result.as_mut_ptr(), view_slots) });
+    <Option<crate::port_types::SnapshotFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `snapshot_pages` of the Vesper library `aether` (`vesper_aether_snapshot_pages`).
+pub fn snapshot_pages(slot: crate::port_types::SnapshotSlot, first: u64, pages: &[crate::port_types::SnapshotPage], max_bytes: u64) -> Option<crate::port_types::SnapshotFault> {
+    let mut result = [0u64; 2];
+    let mut arg_slot = [0u64; <crate::port_types::SnapshotSlot as Abi>::WORDS];
+    Abi::put(&slot, &mut arg_slot);
+    // SAFETY: `vesper_aether_snapshot_pages` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(pages, |view_pages| unsafe { vesper_aether_snapshot_pages(result.as_mut_ptr(), arg_slot.as_mut_ptr(), first as i64, view_pages, max_bytes as i64) });
+    <Option<crate::port_types::SnapshotFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `snapshot_slot` of the Vesper library `aether` (`vesper_aether_snapshot_slot`).
+pub fn snapshot_slot(slot: crate::port_types::SnapshotSlot, limits: crate::port_types::SnapshotLimits, total: u64) -> Result<u64, crate::port_types::SnapshotFault> {
+    let mut result = [0u64; 2];
+    let mut arg_slot = [0u64; <crate::port_types::SnapshotSlot as Abi>::WORDS];
+    Abi::put(&slot, &mut arg_slot);
+    let mut arg_limits = [0u64; <crate::port_types::SnapshotLimits as Abi>::WORDS];
+    Abi::put(&limits, &mut arg_limits);
+    // SAFETY: `vesper_aether_snapshot_slot` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_snapshot_slot(result.as_mut_ptr(), arg_slot.as_mut_ptr(), arg_limits.as_mut_ptr(), total as i64) };
+    <Result<u64, crate::port_types::SnapshotFault> as Abi>::get(&result[0..])
 }
 
 /// Calls `vmgenid_encode` of the Vesper library `aether` (`vesper_aether_vmgenid_encode`).
