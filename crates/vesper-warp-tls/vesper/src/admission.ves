@@ -1,0 +1,152 @@
+// RFC 9000 §8.1. Inspect a complete Initial datagram before allocating
+// connection state. Retry tokens must validate. A stale NEW_TOKEN only
+// removes the address validation shortcut.
+use self::address::{AddressError, address_token, address_validate};
+use self::crypto_path::retry_packet;
+use self::params::{
+    ParamSpan, MIN_UDP_PAYLOAD, TransportParameterError, params_decode, params_encode
+};
+use @vesper/warp::{HdrErr, PktType, Parsed, header_parse};
+use @vesper/warp::token::TOKEN_RETRY;
+use @vesper/warp-crypto::WcErr;
+use @vesper/crypto::CryptoError;
+
+pub const MIN_ORIGINAL_CID: u64 = 8;
+
+pub struct Admission {
+    validated: bool,
+    retried: bool,
+    original: ChunkSeq[u8],
+    destination: ChunkSeq[u8],
+    peer: ChunkSeq[u8]
+}
+
+fn grant(
+    inout a: Admission,
+    in key: Slice[u8],
+    in ip: Slice[u8],
+    port: u16,
+    in token: Slice[u8],
+    now_ns: u64,
+    retry_ns: u64,
+    new_ns: u64
+) -> Option[AddressError] eff [Ffi[Crypto], Fail[CryptoError]] {
+    handle Fail[AddressError] in {
+        let g = address_validate(in key, in ip, port, in token, now_ns, retry_ns, new_ns);
+        a.validated = true;
+        a.retried = g.retry;
+        a.original.extend(in g.original_dcid.as_slice());
+        Option::None[AddressError]()
+    } with {
+        return v => v,
+        raise(err, _) => Option::Some(err),
+    }
+}
+
+fn require_initial(valid: bool) eff [Fail[HdrErr]] {
+    if !valid {
+        Fail::raise(HdrErr::WrongForm);
+    }
+}
+
+pub fn admit_initial(
+    in key: Slice[u8],
+    in ip: Slice[u8],
+    port: u16,
+    in datagram: Slice[u8],
+    now_ns: u64,
+    retry_ns: u64,
+    new_ns: u64
+) -> Admission eff [Ffi[Crypto], Fail[CryptoError], Fail[HdrErr], Fail[AddressError]] {
+    require_initial(datagram.len() >= MIN_UDP_PAYLOAD);
+    let h = match header_parse(in datagram, 0) {
+        Parsed::Protected { h } => h,
+        _ => return Fail::raise(AddressError::InvalidToken)
+    };
+    require_initial(h.packet_type == PktType::Initial);
+    let mut a = Admission {
+        validated: false,
+        retried: false,
+        original: ChunkSeq::new[u8](),
+        destination: ChunkSeq::new[u8](),
+        peer: ChunkSeq::new[u8]()
+    };
+    a.peer.extend(in datagram[h.scid.start..h.scid.start +% h.scid.len]);
+    a.destination.extend(in datagram[h.dcid.start..h.dcid.start +% h.dcid.len]);
+    if h.token.len != 0 {
+        let start = h.token.start;
+        let end = start +% h.token.len;
+        let result = grant(
+            inout a,
+            in key,
+            in ip,
+            port,
+            in datagram[start..end],
+            now_ns,
+            retry_ns,
+            new_ns
+        );
+        match result {
+            Option::None => {},
+            Option::Some(err) => {
+                if datagram.try_get(start) == Option::Some(TOKEN_RETRY)
+                    || err == AddressError::InvalidTokenKey
+                    || err == AddressError::InvalidPeerAddress
+                {
+                    Fail::raise(err);
+                }
+            },
+        }
+    }
+    if !a.retried {
+        a.original.extend(in datagram[h.dcid.start..h.dcid.start +% h.dcid.len]);
+    }
+    require_initial(a.original.len() >= MIN_ORIGINAL_CID);
+    a
+}
+
+pub fn admit_retry(
+    in a: Admission,
+    in key: Slice[u8],
+    in ip: Slice[u8],
+    port: u16,
+    in source: Slice[u8],
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [Ffi[Crypto], Fail[CryptoError], Fail[AddressError], Fail[WcErr], Fail[HdrErr]] {
+    require_initial(!a.validated);
+    let token = address_token(in key, in ip, port, true, in a.original.as_slice(), now_ns);
+    retry_packet(
+        in a.original.as_slice(),
+        in a.peer.as_slice(),
+        in source,
+        in token.as_slice(),
+        inout dst
+    )
+}
+
+fn append(inout bytes: ChunkSeq[u8], in cid: Slice[u8]) -> ParamSpan {
+    let start = bytes.len();
+    bytes.extend(in cid);
+    ParamSpan { present: true, start, len: cid.len() }
+}
+
+// Keep the application's transport limits and address fields. The
+// authenticated DCIDs always come from this admission, never the template.
+pub fn admit_parameters(
+    in a: Admission,
+    in source: Slice[u8],
+    in template: Slice[u8]
+) -> ChunkSeq[u8] eff [Fail[TransportParameterError]] {
+    let mut p = params_decode(in template, true);
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in template);
+    p.initial_source_connection_id = append(inout bytes, in source);
+    p.original_destination_connection_id = append(inout bytes, in a.original.as_slice());
+    p.retry_source_connection_id = if a.retried {
+        append(inout bytes, in a.destination.as_slice())
+    } else {
+        ParamSpan { present: false, start: 0, len: 0 }
+    };
+    params_encode(p, in bytes.as_slice(), true)
+}

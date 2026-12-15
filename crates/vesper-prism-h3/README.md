@@ -127,6 +127,22 @@ trait results and erases the keys on drop.
    `timeout` at `deadline()` and drain again. Keep draining after an
    application close to deliver CONNECTION_CLOSE.
 
+For server address validation, call `binding::admit_initial` on the
+first complete UDP datagram. Supply a dedicated 32-byte random key,
+source IP octets, source port, monotonic time and the Retry and NEW_TOKEN
+lifetimes in nanoseconds. If the address is unvalidated and you require
+Retry, send `admit_retry` with a fresh source CID and wait for another
+Initial. Otherwise call `channel_admitted` in place of `channel_new`
+on the server. Derive the server parameter bytes from `admit_parameters`
+using the same local source CID and your encoded server parameter template.
+Pass that first datagram to `channel_receive` on the admitted address.
+
+Once confirmed, the server can queue a reliable NEW_TOKEN with
+`issue_token`. Cache the client's `take_token` result under its authenticated
+server name and use `binding::channel_use_token` before the next client's
+first send. An expired or mismatched NEW_TOKEN falls back to ordinary
+address validation. An invalid Retry token fails admission.
+
 For multi-address routing, allocate a `binding::listener_new` table with
 the endpoint's local CID length. Reserve the local ID and original
 destination with `listener_register`. Use `listener_dispatch` before

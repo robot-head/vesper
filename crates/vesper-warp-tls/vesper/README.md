@@ -77,9 +77,19 @@ the server ticket cache. With a matching ticket call `channel_resume`.
 A false result permits certificate negotiation with `channel_negotiate`.
 An error terminates the attempt. Ticket binders are verified in Vesper.
 
+To request address validation before allocating server state, use
+`admission::admit_initial` on the entire Initial datagram with the token
+key, source address and lifetimes below. A refused Retry token fails
+admission. An invalid NEW_TOKEN removes the validation shortcut. If
+`validated` is false and policy requires Retry, reply with `admit_retry`
+and a fresh source ID. Otherwise use `channel_admitted` in place of
+`channel_new` and feed the datagram to `channel_receive` on this same
+address. Use `admit_parameters` to set the original and retry IDs in
+the encoded server parameter template. The client can use a cached
+NEW_TOKEN with `channel_use_token` before its first send.
+
 The scheduler expects a usable first key share. Use the separate retry
-API for TLS HelloRetryRequest and the low-level CRYPTO path for
-server-side QUIC Retry or 0-RTT.
+API for TLS HelloRetryRequest and the low-level CRYPTO path for 0-RTT.
 
 ## QUIC v1 transport
 

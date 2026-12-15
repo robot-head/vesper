@@ -10,8 +10,10 @@ use self::{
     receive_space_with_cipher, receiver_new
 };
 use self::crypto_path::CryptoPath;
+use self::admission::{Admission, MIN_ORIGINAL_CID};
+use self::address::MAX_CACHED_TOKEN;
 use self::flights::complete;
-use self::params::{TransportParameterError, MAX_CID_LEN, MIN_UDP_PAYLOAD};
+use self::params::{TransportParameterError, MAX_CID_LEN, MIN_UDP_PAYLOAD, params_check_peer};
 use self::receive::{ReceiveError, Receiver};
 use self::recovery::RecoveryError;
 use self::resumption::{Ticket, TicketError, session_new};
@@ -23,7 +25,6 @@ use @vesper/warp::{AckErr, FrameErr, HdrErr, PktType, Parsed, RecvErr, TimeoutOu
 use @vesper/warp-crypto::{Cipher, WcErr};
 
 const AMPLIFICATION: u64 = 3;
-const MIN_ORIGINAL_CID: u64 = 8;
 const NEVER: u64 = 18446744073709551615;
 
 pub copy enum ChannelError {
@@ -58,6 +59,7 @@ pub struct Channel {
     handshake: Inbox,
     validated: bool,
     credit: u64,
+    admitted: bool,
     opened: bool,
     installed: bool
 }
@@ -133,13 +135,76 @@ pub fn channel_new(
     Fail[RecoveryError],
     Fail[ChannelError]
 ] {
+    channel_init(in tls, in original, in source, mtu, initial_rtt_ns, history, false)
+}
+
+// Create server state only after accepting this Initial. The first
+// datagram must still pass channel_receive on the validated address.
+pub fn channel_admitted(
+    in tls: QuicTls,
+    in a: Admission,
+    in source: Slice[u8],
+    mtu: u64,
+    initial_rtt_ns: u64,
+    history: u64
+) -> Channel eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[BufferError],
+    Fail[RecoveryError],
+    Fail[ChannelError]
+] {
+    require(tls.server, ChannelError::ChannelPhase);
+    let mut c = channel_init(
+        in tls,
+        in a.destination.as_slice(),
+        in source,
+        mtu,
+        initial_rtt_ns,
+        history,
+        a.retried
+    );
+    c.peer = copy_id(in a.peer.as_slice());
+    c.validated = a.validated;
+    c.admitted = true;
+    if a.retried {
+        c.path.original_dcid.extend(in a.original.as_slice());
+    }
+    c
+}
+
+pub fn channel_use_token(inout c: Channel, in token: Slice[u8]) eff [Fail[ChannelError]] {
+    require(!c.path.server && c.path.initial.next_pn == 0 && !c.opened, ChannelError::ChannelPhase);
+    require(token.len() > 0 && token.len() <= MAX_CACHED_TOKEN, ChannelError::ChannelSize);
+    c.token = copy_id(in token);
+}
+
+fn channel_init(
+    in tls: QuicTls,
+    in original: Slice[u8],
+    in source: Slice[u8],
+    mtu: u64,
+    initial_rtt_ns: u64,
+    history: u64,
+    retried: bool
+) -> Channel eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[BufferError],
+    Fail[RecoveryError],
+    Fail[ChannelError]
+] {
     require(
         (tls.server && tls.phase == Phase::TlsClosed)
             || (!tls.server && tls.phase == Phase::AwaitServerHello),
         ChannelError::ChannelPhase
     );
     require(
-        original.len() >= MIN_ORIGINAL_CID
+        (retried || original.len() >= MIN_ORIGINAL_CID)
             && original.len() <= MAX_CID_LEN
             && source.len() <= MAX_CID_LEN,
         ChannelError::ChannelIds
@@ -160,6 +225,7 @@ pub fn channel_new(
         handshake: inbox(PktType::Handshake, tls.server),
         validated: !tls.server,
         credit: 0,
+        admitted: false,
         opened: false,
         installed: false
     }
@@ -169,6 +235,29 @@ fn install(inout c: Channel, in tls: QuicTls) eff [Fail[SpaceError], Fail[Channe
     require(crypto_path_select(inout c.path, tls.cipher), ChannelError::ChannelPhase);
     c.handshake.numbers = receive_space_with_cipher(PktType::Handshake, 0, tls.cipher);
     c.installed = true;
+}
+
+fn server_parameters(in c: Channel, in local: Slice[u8]) eff [Fail[TransportParameterError]] {
+    let retried = c.path.original_dcid.len() > 0;
+    if retried {
+        params_check_peer(
+            in local,
+            true,
+            in c.source.as_slice(),
+            in c.path.original_dcid.as_slice(),
+            true,
+            in c.original.as_slice()
+        );
+    } else {
+        params_check_peer(
+            in local,
+            true,
+            in c.source.as_slice(),
+            in c.original.as_slice(),
+            false,
+            in "".as_bytes()
+        );
+    }
 }
 
 pub fn channel_accept(
@@ -195,6 +284,7 @@ pub fn channel_accept(
     );
     let mut initial = ChunkSeq::new[u8]();
     let mut flight = ChunkSeq::new[u8]();
+    server_parameters(in c, in local);
     tls = quic_tls_server_with_chain(
         tls.cipher,
         in c.initial.frames.crypto.as_slice(),
@@ -335,6 +425,7 @@ pub fn channel_resume(
     }
     let mut initial = ChunkSeq::new[u8]();
     let mut flight = ChunkSeq::new[u8]();
+    server_parameters(in c, in local);
     let selected = select_ticket(
         in c,
         inout tls,
@@ -442,7 +533,10 @@ fn packet(
             || (initial && tls.server && destination.eq(in c.original.as_slice())),
         ChannelError::ChannelIds
     );
-    require(!c.opened || peer.eq(in c.peer.as_slice()), ChannelError::ChannelIds);
+    require((!c.opened && !c.admitted) || peer.eq(in c.peer.as_slice()), ChannelError::ChannelIds);
+    if c.admitted && !c.opened {
+        require(initial && destination.eq(in c.original.as_slice()), ChannelError::ChannelIds);
+    }
     if initial {
         if c.path.initial.retired {
             return;
