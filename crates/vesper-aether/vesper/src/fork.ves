@@ -11,36 +11,33 @@ pub copy struct VmGenIdWire {
 }
 
 fn fork_byte(in s: Slice[u8], i: u64) -> u8 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 fn fork_read_u32_le(in s: Slice[u8], off: u64) -> u32 {
     let b0 = widen_u32(fork_byte(in s, off));
-    let b1 = widen_u32(fork_byte(in s, wrapping_add(off, 1))) << 8;
-    let b2 = widen_u32(fork_byte(in s, wrapping_add(off, 2))) << 16;
-    let b3 = widen_u32(fork_byte(in s, wrapping_add(off, 3))) << 24;
+    let b1 = widen_u32(fork_byte(in s, off +% 1)) << 8;
+    let b2 = widen_u32(fork_byte(in s, off +% 2)) << 16;
+    let b3 = widen_u32(fork_byte(in s, off +% 3)) << 24;
     b0 | b1 | b2 | b3
 }
 
 fn fork_read_u64_le(in s: Slice[u8], off: u64) -> u64 {
     let lo = widen_u64(fork_read_u32_le(in s, off));
-    let hi = widen_u64(fork_read_u32_le(in s, wrapping_add(off, 4))) << 32;
+    let hi = widen_u64(fork_read_u32_le(in s, off +% 4)) << 32;
     lo | hi
 }
 
 fn fork_write_u32_le(inout r#out: Slice[u8], off: u64, val: u32) {
     r#out.try_set(off, wrapping_u8(val));
-    r#out.try_set(wrapping_add(off, 1), wrapping_u8(val >> 8));
-    r#out.try_set(wrapping_add(off, 2), wrapping_u8(val >> 16));
-    r#out.try_set(wrapping_add(off, 3), wrapping_u8(val >> 24));
+    r#out.try_set(off +% 1, wrapping_u8(val >> 8));
+    r#out.try_set(off +% 2, wrapping_u8(val >> 16));
+    r#out.try_set(off +% 3, wrapping_u8(val >> 24));
 }
 
 fn fork_write_u64_le(inout r#out: Slice[u8], off: u64, val: u64) {
     fork_write_u32_le(inout r#out, off, wrapping_u32(val));
-    fork_write_u32_le(inout r#out, wrapping_add(off, 4), wrapping_u32(val >> 32));
+    fork_write_u32_le(inout r#out, off +% 4, wrapping_u32(val >> 32));
 }
 
 pub fn fork_encode_vmgenid_wire(w: VmGenIdWire, inout r#out: Slice[u8]) -> u64 {
@@ -64,4 +61,86 @@ pub fn fork_decode_vmgenid_wire(in bytes: Slice[u8]) -> Option[VmGenIdWire] {
         host_tsc_khz: fork_read_u32_le(in bytes, 16),
         virtio_mmio_count: fork_read_u32_le(in bytes, 20),
     })
+}
+
+// Zero marks an exhausted authority, including after a successful issue
+// of the largest possible epoch. A refusal never advances the cursor.
+pub fn fork_issue_epoch(inout next: u64, limit: u64) -> Option[u64] {
+    let epoch = next;
+    if epoch == 0 || epoch > limit {
+        return Option::None;
+    }
+    next = epoch +% 1;
+    Option::Some(epoch)
+}
+
+// The cursor is wider than the largest usable counter so the
+// 2^32nd successful issue leaves it permanently exhausted.
+const FORK_COUNTER_OFFSET: u64 = 8;
+const FORK_NONCE_BYTES: u64 = 12;
+const FORK_MAX_COUNTER: u64 = 0xffffffff;
+
+pub fn fork_next_nonce(epoch: u64, inout next: u64, inout nonce: Slice[u8]) -> bool {
+    if next > FORK_MAX_COUNTER || nonce.len() != FORK_NONCE_BYTES {
+        return false;
+    }
+    fork_write_u64_le(inout nonce, 0, epoch);
+    fork_write_u32_le(inout nonce, FORK_COUNTER_OFFSET, wrapping_u32(next));
+    next = next +% 1;
+    true
+}
+
+// Only a checked generation block may be written into a clone. The
+// caller supplies its page size and snapshot budget in pages.
+pub copy enum ForkFault {
+    EmptyImage,
+    Budget,
+    InvalidLayout,
+    TicketMismatch,
+    AlreadyReseeded
+}
+
+pub copy struct VmGenId {
+    pub lo: u64,
+    pub hi: u64
+}
+
+pub fn fork_validate_layout(
+    pages: u64,
+    page: u64,
+    offset: u64,
+    page_bytes: u64,
+    max_pages: u64
+) -> Result[(), ForkFault] {
+    if pages == 0 {
+        return Result::Err(ForkFault::EmptyImage);
+    }
+    if pages > max_pages {
+        return Result::Err(ForkFault::Budget);
+    }
+    if page >= pages
+        || page_bytes < FORK_VMGENID_WIRE_BYTES
+        || offset > page_bytes -% FORK_VMGENID_WIRE_BYTES
+    {
+        return Result::Err(ForkFault::InvalidLayout);
+    }
+    Result::Ok(())
+}
+
+// A mismatched ticket takes precedence over the clone's reseed state.
+// Both mapped clones and in-memory clones use the same decision.
+pub fn fork_validate_ticket(
+    epoch: u64,
+    generation: VmGenId,
+    clone_epoch: u64,
+    clone_id: VmGenId,
+    reseeded: bool
+) -> Result[(), ForkFault] {
+    if epoch != clone_epoch || generation.lo != clone_id.lo || generation.hi != clone_id.hi {
+        Result::Err(ForkFault::TicketMismatch)
+    } else if reseeded {
+        Result::Err(ForkFault::AlreadyReseeded)
+    } else {
+        Result::Ok(())
+    }
 }

@@ -29,6 +29,39 @@ impl Abi for crate::port_types::BlkStats {
     }
 }
 
+impl Abi for crate::port_types::ForkFault {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            crate::port_types::ForkFault::EmptyImage => {
+                out[0] = 0;
+            }
+            crate::port_types::ForkFault::Budget => {
+                out[0] = 1;
+            }
+            crate::port_types::ForkFault::InvalidLayout => {
+                out[0] = 2;
+            }
+            crate::port_types::ForkFault::TicketMismatch => {
+                out[0] = 3;
+            }
+            crate::port_types::ForkFault::AlreadyReseeded => {
+                out[0] = 4;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => crate::port_types::ForkFault::EmptyImage,
+            1 => crate::port_types::ForkFault::Budget,
+            2 => crate::port_types::ForkFault::InvalidLayout,
+            3 => crate::port_types::ForkFault::TicketMismatch,
+            4 => crate::port_types::ForkFault::AlreadyReseeded,
+            tag => panic!("invalid ForkFault tag {tag} from Vesper"),
+        }
+    }
+}
+
 impl Abi for crate::port_types::HotFault {
     const WORDS: usize = 2;
     fn put(&self, out: &mut [u64]) {
@@ -469,6 +502,17 @@ impl Abi for crate::port_types::SlotError {
             15 => crate::port_types::SlotError::CrossVmHostOverlap { vm_a: Abi::get(&words[1..]), slot_a: Abi::get(&words[2..]), vm_b: Abi::get(&words[3..]), slot_b: Abi::get(&words[4..]) },
             tag => panic!("invalid SlotError tag {tag} from Vesper"),
         }
+    }
+}
+
+impl Abi for crate::port_types::VmGenId {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.lo, &mut out[0..]);
+        Abi::put(&self.hi, &mut out[1..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        crate::port_types::VmGenId { lo: Abi::get(&words[0..]), hi: Abi::get(&words[1..]) }
     }
 }
 
@@ -988,6 +1032,8 @@ const _: () = assert!(<Option<crate::port_types::SlotError> as Abi>::WORDS == 6)
 const _: () = assert!(<Option<crate::port_types::VmGenIdWire> as Abi>::WORDS == 5);
 const _: () = assert!(<Option<crate::port_types::VsockHeader> as Abi>::WORDS == 11);
 const _: () = assert!(<Option<u16> as Abi>::WORDS == 2);
+const _: () = assert!(<Option<u64> as Abi>::WORDS == 2);
+const _: () = assert!(<Result<(), crate::port_types::ForkFault> as Abi>::WORDS == 2);
 const _: () = assert!(<Result<(), crate::port_types::SeccompFault> as Abi>::WORDS == 4);
 const _: () = assert!(<Result<(u32, u64), crate::port_types::PvhFault> as Abi>::WORDS == 4);
 const _: () = assert!(<Result<u32, crate::port_types::SeccompFault> as Abi>::WORDS == 4);
@@ -998,6 +1044,7 @@ const _: () = assert!(<Result<u64, crate::port_types::SeccompFault> as Abi>::WOR
 const _: () = assert!(<Result<u64, crate::port_types::VqFault> as Abi>::WORDS == 2);
 const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<crate::port_types::BlkStats as Abi>::WORDS == 15);
+const _: () = assert!(<crate::port_types::ForkFault as Abi>::WORDS == 1);
 const _: () = assert!(<crate::port_types::HotFault as Abi>::WORDS == 2);
 const _: () = assert!(<crate::port_types::KvmHostLimits as Abi>::WORDS == 3);
 const _: () = assert!(<crate::port_types::MemFault as Abi>::WORDS == 3);
@@ -1009,6 +1056,7 @@ const _: () = assert!(<crate::port_types::PlannedRegion as Abi>::WORDS == 5);
 const _: () = assert!(<crate::port_types::PvhFault as Abi>::WORDS == 3);
 const _: () = assert!(<crate::port_types::SeccompFault as Abi>::WORDS == 3);
 const _: () = assert!(<crate::port_types::SlotError as Abi>::WORDS == 5);
+const _: () = assert!(<crate::port_types::VmGenId as Abi>::WORDS == 2);
 const _: () = assert!(<crate::port_types::VmGenIdWire as Abi>::WORDS == 4);
 const _: () = assert!(<crate::port_types::VqFault as Abi>::WORDS == 1);
 const _: () = assert!(<crate::port_types::VsockConn as Abi>::WORDS == 9);
@@ -1038,6 +1086,10 @@ unsafe extern "C" {
     fn vesper_aether_blk_validate_discard_or_zero(result: *mut u64, disk_bytes: i64, read_only: i64, payload: *mut u64, data_in: i64, discard: i64, out_spans: *mut u64) -> i64;
     fn vesper_aether_fork_decode_vmgenid_wire(result: *mut u64, bytes: *mut u64) -> i64;
     fn vesper_aether_fork_encode_vmgenid_wire(w: *mut u64, out: *mut u64) -> i64;
+    fn vesper_aether_fork_issue_epoch(result: *mut u64, next: *mut u64, limit: i64) -> i64;
+    fn vesper_aether_fork_next_nonce(epoch: i64, next: *mut u64, nonce: *mut u64) -> i64;
+    fn vesper_aether_fork_validate_layout(result: *mut u64, pages: i64, page: i64, offset: i64, page_bytes: i64, max_pages: i64) -> i64;
+    fn vesper_aether_fork_validate_ticket(result: *mut u64, epoch: i64, generation: *mut u64, clone_epoch: i64, clone_id: *mut u64, reseeded: i64) -> i64;
     fn vesper_aether_guest_mem_locate(result: *mut u64, table: *mut u64, gpa: i64, len: i64) -> i64;
     fn vesper_aether_guest_mem_plan(result: *mut u64, layout: *mut u64, out_table: *mut u64) -> i64;
     fn vesper_aether_hotset_decode(result: *mut u64, bytes: *mut u64, expected: i64, pages: *mut u64) -> i64;
@@ -1228,6 +1280,55 @@ pub fn fork_encode_vmgenid_wire(w: crate::port_types::VmGenIdWire, out: &mut [u8
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_aether_fork_encode_vmgenid_wire(arg_w.as_mut_ptr(), view_out) });
     raw as u64
+}
+
+/// Calls `fork_issue_epoch` of the Vesper library `aether` (`vesper_aether_fork_issue_epoch`).
+pub fn fork_issue_epoch(next: &mut u64, limit: u64) -> Option<u64> {
+    let mut result = [0u64; 2];
+    let mut arg_next = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*next, &mut arg_next);
+    // SAFETY: `vesper_aether_fork_issue_epoch` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_fork_issue_epoch(result.as_mut_ptr(), arg_next.as_mut_ptr(), limit as i64) };
+    *next = <u64 as Abi>::get(&arg_next);
+    <Option<u64> as Abi>::get(&result[0..])
+}
+
+/// Calls `fork_next_nonce` of the Vesper library `aether` (`vesper_aether_fork_next_nonce`).
+pub fn fork_next_nonce(epoch: u64, next: &mut u64, nonce: &mut [u8]) -> bool {
+    let mut arg_next = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*next, &mut arg_next);
+    // SAFETY: `vesper_aether_fork_next_nonce` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(nonce, |view_nonce| unsafe { vesper_aether_fork_next_nonce(epoch as i64, arg_next.as_mut_ptr(), view_nonce) });
+    *next = <u64 as Abi>::get(&arg_next);
+    raw != 0
+}
+
+/// Calls `fork_validate_layout` of the Vesper library `aether` (`vesper_aether_fork_validate_layout`).
+pub fn fork_validate_layout(pages: u64, page: u64, offset: u64, page_bytes: u64, max_pages: u64) -> Result<(), crate::port_types::ForkFault> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_aether_fork_validate_layout` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_fork_validate_layout(result.as_mut_ptr(), pages as i64, page as i64, offset as i64, page_bytes as i64, max_pages as i64) };
+    <Result<(), crate::port_types::ForkFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `fork_validate_ticket` of the Vesper library `aether` (`vesper_aether_fork_validate_ticket`).
+pub fn fork_validate_ticket(epoch: u64, generation: crate::port_types::VmGenId, clone_epoch: u64, clone_id: crate::port_types::VmGenId, reseeded: bool) -> Result<(), crate::port_types::ForkFault> {
+    let mut result = [0u64; 2];
+    let mut arg_generation = [0u64; <crate::port_types::VmGenId as Abi>::WORDS];
+    Abi::put(&generation, &mut arg_generation);
+    let mut arg_clone_id = [0u64; <crate::port_types::VmGenId as Abi>::WORDS];
+    Abi::put(&clone_id, &mut arg_clone_id);
+    // SAFETY: `vesper_aether_fork_validate_ticket` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_fork_validate_ticket(result.as_mut_ptr(), epoch as i64, arg_generation.as_mut_ptr(), clone_epoch as i64, arg_clone_id.as_mut_ptr(), reseeded as i64) };
+    <Result<(), crate::port_types::ForkFault> as Abi>::get(&result[0..])
 }
 
 /// Calls `guest_mem_locate` of the Vesper library `aether` (`vesper_aether_guest_mem_locate`).

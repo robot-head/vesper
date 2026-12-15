@@ -263,6 +263,13 @@ session guard calls `notify_stop` when dropped, including on unwind.
 That function writes a single event counter and retries on EINTR.
 With only `uffd`, Cargo uses the Rust implementation.
 
+The portable `vesper-port` implementation also issues fork epochs and
+96-bit nonces and checks snapshot layout and resume tickets. The
+in-memory and mapped clones both validate the ticket before writing
+their generation block. An exhausted epoch or counter stays exhausted
+on retry. Rust owns clone lifetimes, the snapshot page overlay and
+root-key derivation.
+
 Run the ABI tests with a configured port compiler.
 
 ```
@@ -320,6 +327,7 @@ Rust 1.100.0 throughout.
 | Live userfaultfd resolution | 1.059 | 1.011–1.112 |
 | Live userfaultfd resolution, reference compiler | 1.046 | 1.037–1.049 |
 | Clone entropy mixing | 20.61 | 19.18–29.05 |
+| Fork epochs and nonces | 10.92 | 10.15–11.37 |
 | PVH parse | 8.442 | 8.233–8.564 |
 | Slot plan | 11.316 | 10.492–11.588 |
 | Guest memory lookup | 5.42 | 5.10–6.06 |
@@ -338,12 +346,18 @@ Rust 1.100.0 throughout.
 The host was also running builds. The wide intervals for virtqueue,
 seccomp evaluation and net reflect timing variability. No guest ran
 during these benchmarks. The host refused access to `/dev/kvm`.
+The fork counter workload issues 256 epochs and 16 nonces per epoch.
+
+```
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_fork_counters -- --ignored --nocapture --test-threads=1
+```
+
 Use the userfaultfd command above, follow the [entropy workload](../entropy/README.md)
 and run the remaining workloads with
 the same port compiler and CPU affinity.
 
 ```
-taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib --test abba_pvh --test abba_slot_plan -- --ignored --nocapture --test-threads=1 --skip abba_uffd_resolution --skip abba_entropy_mix
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib --test abba_pvh --test abba_slot_plan -- --ignored --nocapture --test-threads=1 --skip abba_uffd_resolution --skip abba_entropy_mix --skip abba_fork_counters
 ```
 
 ## Port coverage and remaining work
