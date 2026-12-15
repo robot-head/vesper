@@ -19,7 +19,7 @@ use @vesper/driver::cli::{cli_help};
 use @vesper-std/env::{var_bytes};
 use @vesper-std/fmt::{fmt, write_u64};
 use @vesper-std/fs::{IoError, canonicalize_path, write_stderr, write_stdout};
-use @vesper/check-diagnostics::{CheckedFields};
+use @vesper/check-diagnostics::{CheckedFields, option_try_module};
 use @vesper/check-diagnostics::out_dest::{Destinations, destinations};
 use @vesper/check-diagnostics::callbacks::{callback_source};
 use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
@@ -703,6 +703,12 @@ pub fn dh_session_ast(in s: HostSession, in text: Str) -> Option[Ast] {
 // the session's original for a retry or for lowering after a no-op rewrite.
 fn session_ast(in s: HostSession, in text: Str) -> Option[Ast] {
     if s.packaged {
+        // A package with `.vsys` libraries runs over the module its Bridge
+        // lowering produced.
+        if s.vsys {
+            let mut retry = false;
+            return vsys_ast_for(in s, inout retry);
+        }
         return match s.merged.try_get(0) {
             Option::Some(merged) => {
                 let mut scratch = String::new();
@@ -2445,16 +2451,44 @@ fn session_vsys_sources(in s: HostSession) -> Option[ChunkSeq[ChunkSeq[u8]]] {
     Option::Some(texts)
 }
 
+fn dbg_vsys(in text: Str, code: u64) {
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in text.as_bytes());
+    let mut rest = code;
+    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    loop {
+        digits.push(48 + wrapping_u8(rest % 10));
+        rest = rest / 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    let mut k = digits.len();
+    loop {
+        if k == 0 {
+            break;
+        }
+        k = wrapping_sub(k, 1);
+        line.push(digits.try_get(k).unwrap_or(48));
+    }
+    line.push(CH_LF);
+    dh_print(STREAM_STDERR, in line.as_slice());
+}
+
 fn vsys_ast_for(in s: HostSession, inout retry: bool) -> Option[Ast] {
     let texts = match session_vsys_sources(in s) {
         Option::Some(t) => t,
-        Option::None => return Option::None,
+        Option::None => {
+            dbg_vsys("DEBUG vsys sources none ", 0);
+            return Option::None;
+        },
     };
     if bridge_declined(in texts) != 0 {
+        dbg_vsys("DEBUG bridge_declined ", bridge_declined(in texts));
         return Option::None;
     }
     let mut scratch = String::new();
-    let copy = match s.merged.try_get(0) {
+    let mut copy = match s.merged.try_get(0) {
         Option::Some(merged) => ast_clone_in_heap(in merged, inout scratch),
         Option::None => return Option::None,
     };
@@ -2463,9 +2497,15 @@ fn vsys_ast_for(in s: HostSession, inout retry: bool) -> Option[Ast] {
         Option::Some(t) => t,
         Option::None => return Option::None,
     };
+    // An early-returning `?` is a match and return for the Bridge's typing
+    // probe, as the ordinary checker rewrites it before it types.
+    if let Option::Some(rewritten) = option_try_module(in source.as_str(), in copy) {
+        copy = rewritten;
+    }
     match bridge_lower(in texts, in source.as_str(), sink copy) {
         BridgeLowered::BridgeModule(a) => Option::Some(a),
         BridgeLowered::BridgeDeclined(reason) => {
+            dbg_vsys("DEBUG bridge_lower declined ", reason);
             retry = bridge_needs_frontend(reason);
             Option::None
         },
