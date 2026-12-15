@@ -6405,31 +6405,35 @@ def featuresWritten (b : L) (p : UInt64) (x : Span) (i : UInt64) (bits : Array B
 
 variable {b : L} {p i : UInt64} {x : Span} {bits : Array Bool}
 
-theorem feature_slot_eq (valid : FeatureSpan b p x)
-    {q c d : UInt64} (inside : q < b.np) (left : c < b.nf) (right : d < b.nf)
-    (eq : featureSlot b p c = featureSlot b q d) : p = q ∧ c = d := by
+theorem cell_unique {np width p q c d : UInt64} (fit : np.toNat * width.toNat < UInt64.size)
+    (lp : p < np) (lq : q < np) (left : c < width) (right : d < width)
+    (eq : add (mul p width) c = add (mul q width) d) : p = q ∧ c = d := by
   have equal := congrArg UInt64.toNat eq
-  unfold featureSlot at equal
-  rw [(cell_exact valid.fits valid.inside left).1, (cell_exact valid.fits inside right).1] at equal
+  rw [(cell_exact fit lp left).1, (cell_exact fit lq right).1] at equal
   have same : p = q := by
     apply UInt64.toNat_inj.mp
-    have l : c.toNat < b.nf.toNat := left
-    have r : d.toNat < b.nf.toNat := right
+    have l : c.toNat < width.toNat := left
+    have r : d.toNat < width.toNat := right
     apply Nat.le_antisymm
     · apply Nat.le_of_not_lt
       intro h
-      have order := Nat.mul_le_mul_right b.nf.toNat
+      have order := Nat.mul_le_mul_right width.toNat
         (show q.toNat + 1 ≤ p.toNat by omega)
       rw [Nat.succ_mul] at order
       omega
     · apply Nat.le_of_not_lt
       intro h
-      have order := Nat.mul_le_mul_right b.nf.toNat
+      have order := Nat.mul_le_mul_right width.toNat
         (show p.toNat + 1 ≤ q.toNat by omega)
       rw [Nat.succ_mul] at order
       omega
   rw [same] at equal
   exact ⟨same, UInt64.toNat_inj.mp (by omega)⟩
+
+theorem feature_slot_eq (valid : FeatureSpan b p x)
+    {q c d : UInt64} (inside : q < b.np) (left : c < b.nf) (right : d < b.nf)
+    (eq : featureSlot b p c = featureSlot b q d) : p = q ∧ c = d :=
+  cell_unique valid.fits valid.inside inside left right eq
 
 theorem feature_cell (valid : FeatureSpan b p x) (written : featuresWritten b p x x.count bits)
     {q j : UInt64} (inside : q < b.np) (col : j < b.nf) :
@@ -10008,6 +10012,606 @@ theorem prepared_expansion {b l : L} {nf i p : UInt64}
     rw [same]
     exact prepared_span h size ((valid.manifests i lt).features j lj).1
       (fun _ mem => Or.inl ⟨i, lt, Or.inr (Or.inr ⟨j, lj, Or.inr mem⟩)⟩) inside fits
+
+end
+
+section
+
+
+def rowBit (bits : Array Bool) (width p j : UInt64) :=
+  sbool bits (add (mul p width) j)
+
+structure RowProgress (np width p : UInt64) (initial : Array Bool) (get : UInt64 → Bool)
+    (i : UInt64) (bits : Array Bool) : Prop where
+  size : bits.size = np.toNat * width.toNat
+  atCell : ∀ q j, q < np → j < width →
+    rowBit bits width q j = if p = q ∧ j < i then get j else rowBit initial width q j
+
+variable {np width p i : UInt64} {initial bits : Array Bool} {get : UInt64 → Bool}
+
+theorem row_start (size : bits.size = np.toNat * width.toNat) :
+    RowProgress np width p bits get 0 bits := by
+  exact ⟨size, by simp⟩
+
+theorem row_step (fit : np.toNat * width.toNat < UInt64.size) (inside : p < np)
+    (current : RowProgress np width p initial get i bits) (lt : i < width) :
+    RowProgress np width p initial get (i + 1) (setb bits (add (mul p width) i) (get i)).2 := by
+  have limit : (add (mul p width) i).toNat < bits.size := by
+    rw [current.size, (cell_exact fit inside lt).1]
+    exact (cell_exact fit inside lt).2
+  refine ⟨(set_size _ _ _).trans current.size, ?_⟩
+  intro q j lq lj
+  have step := successor lt
+  unfold rowBit
+  rw [set_read _ _ _ _ limit]
+  split
+  · rename_i eq
+    obtain ⟨rfl, rfl⟩ := cell_unique fit inside lq lt lj eq
+    have earlier : i < i + 1 := UInt64.lt_iff_toNat_lt.mpr (by omega)
+    simp [earlier]
+  · rename_i diff
+    have same : (p = q ∧ j < i + 1) ↔ (p = q ∧ j < i) := by
+      simp only [UInt64.lt_iff_toNat_lt, step]
+      constructor
+      · rintro ⟨rfl, before⟩
+        have ne : i.toNat ≠ j.toNat := fun eq => diff (by rw [UInt64.toNat_inj.mp eq])
+        exact ⟨rfl, by omega⟩
+      · rintro ⟨rfl, before⟩
+        exact ⟨rfl, by omega⟩
+    simp only [same]
+    exact current.atCell q j lq lj
+
+end
+
+section
+
+
+abbrev rowStepCost : Nat := 3
+abbrev rowExitCost : Nat := 2
+abbrev rowEntryCost : Nat := 2
+
+variable {b : L} {p : UInt64}
+
+def saveLoop : Nat → UInt64 → UInt64 → UInt64 → L → Unit × L
+  | 0 => fun _ _ _ _ => default
+  | f + 1 => opensave1 (saveLoop f)
+
+def saveCode (f : Nat) := opensave (saveLoop f)
+
+theorem save_loop {i : UInt64} {bits : Array Bool} (fit : b.np.toNat * b.nf.toNat < UInt64.size)
+    (inside : p < b.np) (le : i.toNat ≤ b.nf.toNat)
+    (current : RowProgress b.np b.nf p b.nrow (rowBit b.frow b.nf p) i bits) :
+    ∃ out, RowProgress b.np b.nf p b.nrow (rowBit b.frow b.nf p) b.nf out ∧
+      Both (fun f => saveLoop f i b.nf (mul p b.nf) { b with nrow := bits })
+        (fun f => «$block_save_features_1$fuel» f i b.nf (mul p b.nf) { b with nrow := bits })
+        ((), { b with nrow := out }) := by
+  by_cases lt : i < b.nf
+  · have before : i.toNat < b.nf.toNat := lt
+    have step := successor lt
+    obtain ⟨out, done, ⟨k, run⟩, j, check⟩ :=
+      save_loop fit inside (by omega) (row_step fit inside current lt)
+    refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, j + rowStepCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, saveLoop]
+      simp only [opensave1, decide_eq_true lt]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_save_features_1$fuel», «$block_save_features_2$fuel»,
+        «$block_save_features_4$fuel», decide_eq_true lt]
+      exact check f
+  · have eq := UInt64.toNat_inj.mp (Nat.le_antisymm le (Nat.le_of_not_lt lt))
+    rw [eq] at current
+    refine ⟨bits, current, ⟨1, fun f => ?_⟩, rowExitCost, fun f => ?_⟩
+    · rw [saveLoop]
+      simp only [opensave1, decide_eq_false lt] <;> rfl
+    · simp only [«$block_save_features_1$fuel», «$block_save_features_3$fuel», decide_eq_false lt] <;> rfl
+termination_by b.nf.toNat - i.toNat
+decreasing_by omega
+
+theorem save_row (fit : b.np.toNat * b.nf.toNat < UInt64.size)
+    (inside : p < b.np) (size : b.nrow.size = b.np.toNat * b.nf.toNat) :
+    ∃ out, RowProgress b.np b.nf p b.nrow (rowBit b.frow b.nf p) b.nf out ∧
+      Both (fun f => saveCode f b (mul p b.nf))
+        (fun f => «save_features$fuel» f b (mul p b.nf)) ((), { b with nrow := out }) := by
+  obtain ⟨out, done, code, j, check⟩ := save_loop fit inside (Nat.zero_le _) (row_start size)
+  refine ⟨out, done, code, j + rowEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  exact check f
+
+def clearCapsLoop : Nat → UInt64 → UInt64 → UInt64 → L → Unit × L
+  | 0 => fun _ _ _ _ => default
+  | f + 1 => openclearRow1 (clearCapsLoop f)
+
+def clearCapsCode (f : Nat) := openclearRow (clearCapsLoop f)
+
+theorem clearCaps_loop {i : UInt64} {bits : Array Bool} (fit : b.np.toNat * b.nc.toNat < UInt64.size)
+    (inside : p < b.np) (le : i.toNat ≤ b.nc.toNat)
+    (current : RowProgress b.np b.nc p b.rrow (fun _ => false) i bits) :
+    ∃ out, RowProgress b.np b.nc p b.rrow (fun _ => false) b.nc out ∧
+      Both (fun f => clearCapsLoop f i b.nc (mul p b.nc) { b with rrow := bits })
+        (fun f => «$block_clear_requirements_1$fuel» f i b.nc (mul p b.nc) { b with rrow := bits })
+        ((), { b with rrow := out }) := by
+  by_cases lt : i < b.nc
+  · have before : i.toNat < b.nc.toNat := lt
+    have step := successor lt
+    obtain ⟨out, done, ⟨k, run⟩, j, check⟩ :=
+      clearCaps_loop fit inside (by omega) (row_step fit inside current lt)
+    refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, j + rowStepCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, clearCapsLoop]
+      simp only [openclearRow1, decide_eq_true lt]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_clear_requirements_1$fuel», «$block_clear_requirements_2$fuel»,
+        «$block_clear_requirements_4$fuel», decide_eq_true lt]
+      exact check f
+  · have eq := UInt64.toNat_inj.mp (Nat.le_antisymm le (Nat.le_of_not_lt lt))
+    rw [eq] at current
+    refine ⟨bits, current, ⟨1, fun f => ?_⟩, rowExitCost, fun f => ?_⟩
+    · rw [clearCapsLoop]
+      simp only [openclearRow1, decide_eq_false lt] <;> rfl
+    · simp only [«$block_clear_requirements_1$fuel», «$block_clear_requirements_3$fuel», decide_eq_false lt] <;> rfl
+termination_by b.nc.toNat - i.toNat
+decreasing_by omega
+
+theorem clearCaps_row (fit : b.np.toNat * b.nc.toNat < UInt64.size)
+    (inside : p < b.np) (size : b.rrow.size = b.np.toNat * b.nc.toNat) :
+    ∃ out, RowProgress b.np b.nc p b.rrow (fun _ => false) b.nc out ∧
+      Both (fun f => clearCapsCode f b (mul p b.nc))
+        (fun f => «clear_requirements$fuel» f b (mul p b.nc)) ((), { b with rrow := out }) := by
+  obtain ⟨out, done, code, j, check⟩ := clearCaps_loop fit inside (Nat.zero_le _) (row_start size)
+  refine ⟨out, done, code, j + rowEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  exact check f
+
+end
+
+section
+
+
+structure CapabilitySpan (b : L) (p : UInt64) (x : Span) : Prop where
+  packed : ValidSpan b x
+  inside : p < b.np
+  fits : b.np.toNat * b.nc.toNat < UInt64.size
+  size : b.rrow.size = b.np.toNat * b.nc.toNat
+  mapped : ∀ d, member b x d → cx b d < b.nc ∧ sw b.clist (cx b d) = d
+  inverse : ∀ j, j < b.nc → cx b (sw b.clist j) = j
+
+structure RequiredBits (b : L) (p : UInt64) (x : Span) (i : UInt64) (bits : Array Bool) : Prop where
+  size : bits.size = b.rrow.size
+  atCell : ∀ q j, q < b.np → j < b.nc →
+    (rowBit bits b.nc q j = true ↔ rowBit b.rrow b.nc q j = true ∨ p = q ∧ seen b x i (sw b.clist j))
+
+variable {b : L} {p i : UInt64} {x : Span} {bits : Array Bool}
+
+theorem required_start (b : L) (p : UInt64) (x : Span) :
+    RequiredBits b p x 0 b.rrow := ⟨rfl, by simp [seen]⟩
+
+theorem required_step (valid : CapabilitySpan b p x) (current : RequiredBits b p x i bits)
+    (lt : i < x.count) :
+    RequiredBits b p x (i + 1)
+      (setb bits (add (mul p b.nc) (cx b (id_at b (add x.start i)))) true).2 := by
+  let d := id_at b (add x.start i)
+  obtain ⟨col, name⟩ := valid.mapped d ⟨i, lt, span_id valid.packed lt⟩
+  have limit : (add (mul p b.nc) (cx b d)).toNat < bits.size := by
+    rw [current.size, valid.size, (cell_exact valid.fits valid.inside col).1]
+    exact (cell_exact valid.fits valid.inside col).2
+  refine ⟨(set_size _ _ _).trans current.size, ?_⟩
+  intro q j inside lj
+  rw [span_next valid.packed lt]
+  change sbool (setb bits (add (mul p b.nc) (cx b d)) true).2 (add (mul q b.nc) j) = true ↔ _
+  rw [set_read _ _ _ _ limit]
+  split
+  · rename_i eq
+    obtain ⟨rfl, rfl⟩ := cell_unique valid.fits valid.inside inside col lj eq
+    exact iff_of_true rfl (.inr ⟨rfl, .inr name.symm⟩)
+  · rename_i ne
+    have old := current.atCell q j inside lj
+    refine old.trans ⟨?_, ?_⟩
+    · rintro (yes | ⟨rfl, mem⟩)
+      · exact .inl yes
+      · exact .inr ⟨rfl, .inl mem⟩
+    · rintro (yes | ⟨rfl, mem | same⟩)
+      · exact .inl yes
+      · exact .inr ⟨rfl, mem⟩
+      · apply False.elim
+        apply ne
+        change d = _ at same
+        rw [same, valid.inverse j lj]
+
+end
+
+section
+
+
+def requireLoop : Nat → UInt64 → UInt64 → UInt64 → UInt64 → L → Unit × L
+  | 0 => fun _ _ _ _ _ => default
+  | f + 1 => openrequireRow1 (requireLoop f)
+
+def requireCode (f : Nat) := openrequireRow (requireLoop f)
+
+variable {b : L} {p : UInt64} {x : Span}
+
+theorem require_loop {i : UInt64} {bits : Array Bool} (valid : CapabilitySpan b p x)
+    (le : i.toNat ≤ x.count.toNat) (current : RequiredBits b p x i bits) :
+    ∃ out, RequiredBits b p x x.count out ∧
+      Both (fun f => requireLoop f i x.count x.start (mul p b.nc) { b with rrow := bits })
+        (fun f => «$block_add_requirements_1$fuel» f i x.count x.start (mul p b.nc) { b with rrow := bits })
+        ((), { b with rrow := out }) := by
+  by_cases lt : i < x.count
+  · have before : i.toNat < x.count.toNat := lt
+    have step := successor lt
+    obtain ⟨out, done, ⟨k, run⟩, j, check⟩ :=
+      require_loop valid (by omega) (required_step valid current lt)
+    refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, j + rowStepCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, requireLoop]
+      simp only [openrequireRow1, decide_eq_true lt]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_add_requirements_1$fuel», «$block_add_requirements_2$fuel»,
+        «$block_add_requirements_4$fuel», decide_eq_true lt]
+      exact check f
+  · have eq := UInt64.toNat_inj.mp (Nat.le_antisymm le (Nat.le_of_not_lt lt))
+    rw [eq] at current
+    refine ⟨bits, current, ⟨1, fun f => ?_⟩, rowExitCost, fun f => ?_⟩
+    · rw [requireLoop]
+      simp only [openrequireRow1, decide_eq_false lt] <;> rfl
+    · simp only [«$block_add_requirements_1$fuel», «$block_add_requirements_3$fuel», decide_eq_false lt] <;> rfl
+termination_by x.count.toNat - i.toNat
+decreasing_by omega
+
+theorem require_row (valid : CapabilitySpan b p x) :
+    ∃ out, RequiredBits b p x x.count out ∧
+      Both (fun f => requireCode f b (mul p b.nc) x.start x.count)
+        (fun f => «add_requirements$fuel» f b (mul p b.nc) x.start x.count) ((), { b with rrow := out }) := by
+  obtain ⟨out, done, code, j, check⟩ := require_loop valid (Nat.zero_le _) (required_start _ _ _)
+  refine ⟨out, done, code, j + rowEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  exact check f
+
+end
+
+section
+
+
+structure RefreshInputs (b : L) (p : UInt64) (m : Man) : Prop where
+  ceiling : CapabilitySpan b p (ceilingSpan m)
+  fit : b.np.toNat * b.nf.toNat < UInt64.size
+  size : b.nrow.size = b.np.toNat * b.nf.toNat
+
+structure Refreshed (b : L) (p : UInt64) (m : Man) (v : L) : Prop where
+  frame : v = { b with nrow := v.nrow, rrow := v.rrow }
+  features : RowProgress b.np b.nf p b.nrow (rowBit b.frow b.nf p) b.nf v.nrow
+  size : v.rrow.size = b.rrow.size
+  ceiling : ∀ j, j < b.nc → (rowBit v.rrow b.nc p j = true ↔ member b (ceilingSpan m) (sw b.clist j))
+  other : ∀ q j, q < b.np → p ≠ q → j < b.nc → rowBit v.rrow b.nc q j = rowBit b.rrow b.nc q j
+
+def refreshWrite (f : Nat) := openrefresh6 (saveCode f) (clearCapsCode f) (requireCode f)
+
+variable {b : L} {p : UInt64} {m : Man}
+
+theorem refresh_rows_written (ok : RefreshInputs b p m) :
+    ∃ v, Refreshed b p m v ∧
+      Both (fun f => refreshWrite f (mul p b.nf) (mul p b.nc) b m)
+        (fun f => «$block_refresh_rows_6$fuel» f (mul p b.nf) (mul p b.nc) b m) (true, v) := by
+  have span := ok.ceiling
+  obtain ⟨n, saved, copy⟩ := save_row ok.fit span.inside ok.size
+  let afterSave := { b with nrow := n }
+  obtain ⟨r, cleared, reset⟩ :=
+    clearCaps_row (b := afterSave) span.fits span.inside span.size
+  let afterClear := { afterSave with rrow := r }
+  have ready : CapabilitySpan afterClear p (ceilingSpan m) :=
+    ⟨⟨span.packed.extent, span.packed.limit, span.packed.targets⟩,
+      span.inside, span.fits, cleared.size, span.mapped, span.inverse⟩
+  obtain ⟨out, written, addCaps⟩ := require_row ready
+  obtain ⟨a, ar, ac⟩ := copy.bound
+  obtain ⟨d, dr, dc⟩ := reset.bound
+  obtain ⟨e, er, ec⟩ := addCaps.bound
+  let k := a + d + e
+  refine ⟨{ b with nrow := n, rrow := out },
+    ⟨rfl, saved, written.size.trans (cleared.size.trans span.size.symm), ?_, ?_⟩,
+    ⟨k, fun f => ?_⟩, k + 1, fun f => ?_⟩
+  · intro j lt
+    have base := cleared.atCell p j span.inside lt
+    change rowBit r b.nc p j = if p = p ∧ j < b.nc then false else rowBit b.rrow b.nc p j at base
+    simp only [lt, and_self, ite_true] at base
+    have h := written.atCell p j span.inside lt
+    change rowBit out b.nc p j = true ↔ rowBit r b.nc p j = true ∨
+      p = p ∧ member b (ceilingSpan m) (sw b.clist j) at h
+    simpa [base] using h
+  · intro q j inside diff lt
+    have base := cleared.atCell q j inside lt
+    have h := written.atCell q j inside lt
+    change rowBit out b.nc q j = true ↔ rowBit r b.nc q j = true ∨ _ at h
+    simp only [diff, false_and, or_false] at h
+    apply (Bool.eq_iff_iff.mpr h).trans
+    simpa [diff] using base
+  · specialize ar (f + k) (by unfold k; omega)
+    specialize dr (f + k) (by unfold k; omega)
+    specialize er (f + k) (by unfold k; omega)
+    unfold afterClear afterSave ceilingSpan at er
+    unfold afterSave at dr
+    simp only [refreshWrite, openrefresh6, ar, dr, er]
+    rfl
+  · specialize ac (f + k) (by unfold k; omega)
+    specialize dc (f + k) (by unfold k; omega)
+    specialize ec (f + k) (by unfold k; omega)
+    unfold afterClear afterSave ceilingSpan at ec
+    unfold afterSave at dc
+    rw [← Nat.add_assoc]
+    simp only [«$block_refresh_rows_6$fuel», ac, dc, ec, Bind.bind, Option.bind]
+    rfl
+
+end
+
+section
+
+
+def refreshLoop : Nat → UInt64 → UInt64 → Bool → UInt64 → UInt64 → L → Man → Bool × L
+  | 0 => fun _ _ _ _ _ _ _ => default
+  | f + 1 => openrefresh7 (refreshLoop f) (refreshWrite f)
+
+def refreshCode (f : Nat) := openrefresh (refreshLoop f) (refreshWrite f)
+
+abbrev refreshStepCost : Nat := 5
+abbrev refreshSkipCost : Nat := 3
+abbrev refreshMismatchCost : Nat := 6
+abbrev refreshEntryCost : Nat := 5
+
+def equalFeatures (b : L) (p : UInt64) :=
+  ∀ j, j < b.nf → rowBit b.frow b.nf p j = rowBit b.nrow b.nf p j
+
+def refreshResult (b : L) (p : UInt64) (m : Man) (reused : Prop) (changed : Bool) (v : L) :=
+  (changed = false ∧ reused ∧ v = b) ∨ (changed = true ∧ ¬reused ∧ Refreshed b p m v)
+
+variable {b : L} {p : UInt64} {m : Man}
+
+theorem refresh_compare (ok : RefreshInputs b p m) (i : UInt64)
+    (same : ∀ j, j < i → rowBit b.frow b.nf p j = rowBit b.nrow b.nf p j) :
+    ∃ changed v, refreshResult b p m (equalFeatures b p) changed v ∧
+      Both (fun f => refreshLoop f i b.nf true (mul p b.nf) (mul p b.nc) b m)
+        (fun f => «$block_refresh_rows_7$fuel» f i b.nf true (mul p b.nf) (mul p b.nc) b m)
+        (changed, v) := by
+  by_cases lt : i < b.nf
+  · have before : i.toNat < b.nf.toNat := lt
+    have step := successor lt
+    cases diff : rowBit b.frow b.nf p i != rowBit b.nrow b.nf p i
+    · have eq : rowBit b.frow b.nf p i = rowBit b.nrow b.nf p i := by simpa using diff
+      have more : ∀ j, j < i + 1 → rowBit b.frow b.nf p j = rowBit b.nrow b.nf p j := by
+        intro j lj
+        by_cases h : j = i
+        · rwa [h]
+        · rw [← UInt64.toNat_inj] at h
+          rw [UInt64.lt_iff_toNat_lt] at lj
+          exact same _ (UInt64.lt_iff_toNat_lt.mpr (by omega))
+      obtain ⟨changed, v, result, ⟨k, run⟩, j, check⟩ := refresh_compare ok (i + 1) more
+      unfold rowBit at diff
+      refine ⟨changed, v, result, ⟨k + 1, fun f => ?_⟩, j + refreshStepCost, fun f => ?_⟩
+      · rw [← Nat.add_assoc, refreshLoop]
+        simp only [openrefresh7, decide_eq_true lt, diff]
+        exact run f
+      · rw [← Nat.add_assoc]
+        simp only [«$block_refresh_rows_7$fuel», «$block_refresh_rows_8$fuel», «$block_refresh_rows_11$fuel»,
+          «$block_refresh_rows_12$fuel», «$block_refresh_rows_14$fuel», decide_eq_true lt, diff]
+        exact check f
+    · have ne : ¬equalFeatures b p := fun equal => by simp [equal i lt] at diff
+      obtain ⟨v, result, ⟨k, run⟩, j, check⟩ := refresh_rows_written ok
+      unfold rowBit at diff
+      refine ⟨true, v, .inr ⟨rfl, ne, result⟩, ⟨k + 1, fun f => ?_⟩, j + refreshMismatchCost, fun f => ?_⟩
+      · rw [← Nat.add_assoc, refreshLoop]
+        simp only [openrefresh7, decide_eq_true lt, diff]
+        exact run f
+      · rw [← Nat.add_assoc]
+        simp only [«$block_refresh_rows_7$fuel», «$block_refresh_rows_8$fuel», «$block_refresh_rows_10$fuel»,
+          «$block_refresh_rows_9$fuel», «$block_refresh_rows_16$fuel», «$block_refresh_rows_17$fuel»,
+          decide_eq_true lt, diff]
+        exact check f
+  · have equal : equalFeatures b p := fun j lj =>
+      same j (Nat.lt_of_lt_of_le lj (Nat.le_of_not_lt lt))
+    refine ⟨false, b, .inl ⟨rfl, equal, rfl⟩, ⟨1, fun f => ?_⟩, refreshSkipCost, fun f => ?_⟩
+    · rw [refreshLoop]
+      simp only [openrefresh7, decide_eq_false lt] <;> rfl
+    · simp only [«$block_refresh_rows_7$fuel», «$block_refresh_rows_9$fuel», «$block_refresh_rows_15$fuel»,
+        decide_eq_false lt] <;> rfl
+termination_by b.nf.toNat - i.toNat
+decreasing_by omega
+
+end
+
+section
+
+
+def reusable (b : L) (p : UInt64) (first : Bool) :=
+  first = false ∧ sbool b.hasn p = true ∧ equalFeatures b p
+
+theorem refresh_rows_exact {b : L} {p : UInt64} {m : Man}
+    (ok : RefreshInputs b p m) (first : Bool) :
+    ∃ changed v, refreshResult b p m (reusable b p first) changed v ∧
+      Both (fun f => refreshCode f b p (mul p b.nf) (mul p b.nc) first m)
+        (fun f => «refresh_rows$fuel» f b p (mul p b.nf) (mul p b.nc) first m) (changed, v) := by
+  cases first
+  · cases prior : sbool b.hasn p
+    · obtain ⟨v, result, ⟨k, run⟩, j, check⟩ := refresh_rows_written ok
+      have ne : ¬reusable b p false := by simp [reusable, prior]
+      refine ⟨true, v, .inr ⟨rfl, ne, result⟩, ⟨k, fun f => ?_⟩, j + refreshEntryCost, fun f => ?_⟩
+      · simp only [refreshCode, openrefresh, prior]
+        exact run f
+      · rw [← Nat.add_assoc]
+        simp only [«refresh_rows$fuel», «$block_refresh_rows_0$fuel», «$block_refresh_rows_1$fuel»,
+          «$block_refresh_rows_3$fuel», «$block_refresh_rows_5$fuel», prior]
+        exact check f
+    · obtain ⟨changed, v, result, ⟨k, run⟩, j, check⟩ := refresh_compare ok 0 (by simp)
+      refine ⟨changed, v, ?_, ⟨k, fun f => ?_⟩, j + refreshEntryCost, fun f => ?_⟩
+      · simpa [reusable, prior] using result
+      · simp only [refreshCode, openrefresh, prior]
+        exact run f
+      · rw [← Nat.add_assoc]
+        simp only [«refresh_rows$fuel», «$block_refresh_rows_0$fuel», «$block_refresh_rows_1$fuel»,
+          «$block_refresh_rows_3$fuel», «$block_refresh_rows_4$fuel», prior]
+        exact check f
+  · obtain ⟨v, result, code, j, check⟩ := refresh_rows_written ok
+    have ne : ¬reusable b p true := by simp [reusable]
+    refine ⟨true, v, .inr ⟨rfl, ne, result⟩, code, j + refreshEntryCost, fun f => ?_⟩
+    rw [← Nat.add_assoc]
+    exact check f
+
+end
+
+section
+
+
+variable {b l : L} {nf i p : UInt64}
+
+theorem prepared_capability (h : Prepared b l nf) (size : b.marks.size = b.k.toNat)
+    {x : Span} (valid : ValidSpan b x) (marked : ∀ d, member b x d → universeIds b true d)
+    (inside : p < b.np) (fits : b.np.toNat * h.nc.toNat < UInt64.size) :
+    CapabilitySpan (initialized { l with nf := nf } b.np) p x := by
+  have ids := congrArg L.ids h.features.frame
+  have np := congrArg L.np h.features.frame
+  have nc := congrArg L.nc h.features.frame
+  have cols := congrArg L.clist h.features.frame
+  have names := congrArg L.cmap h.features.frame
+  change l.ids = b.ids at ids
+  change l.np = b.np at np
+  change l.nc = h.nc at nc
+  change l.clist = h.c.clist at cols
+  change l.cmap = h.c.cmap at names
+  have targets : ∀ d, member b x d → d < b.k := fun d mem =>
+    UInt64.lt_iff_toNat_lt.mpr (size ▸ valid.targets d mem)
+  refine ⟨⟨?_, ?_, ?_⟩, ?_, ?_, ?_, ?_, ?_⟩
+  · change _ ≤ l.ids.size
+    rw [ids]
+    exact valid.extent
+  · change l.ids.size ≤ _
+    rw [ids]
+    exact valid.limit
+  · change ∀ d, seen l x x.count d → d.toNat < l.marks.size
+    unfold seen
+    rw [ids, h.features.maskSize]
+    exact targets
+  · change p < l.np
+    rwa [np]
+  · change l.np.toNat * l.nc.toNat < _
+    rwa [np, nc]
+  · change (Array.replicate (b.np * l.nc).toNat false).size = l.np.toNat * l.nc.toNat
+    rw [Array.size_replicate, UInt64.toNat_mul, np, nc, Nat.mod_eq_of_lt fits]
+  · intro d mem
+    change seen l x x.count d at mem
+    unfold seen at mem
+    rw [ids] at mem
+    change sw l.cmap d < l.nc ∧ sw l.clist (sw l.cmap d) = d
+    rw [names, nc, cols]
+    exact numbered_target h.caps (targets d mem) ((h.capIds.2 d).mpr (marked d mem))
+  · change ∀ j, j < l.nc → sw l.cmap (sw l.clist j) = j
+    rw [names, cols, nc]
+    exact numbered_inverse h.caps
+
+theorem prepared_refresh (h : Prepared b l nf) (size : b.marks.size = b.k.toNat)
+    (valid : UniverseInputs b true) (lt : i < b.sel_n) (inside : p < b.np)
+    (caps : b.np.toNat * h.nc.toNat < UInt64.size) (fits : b.np.toNat * nf.toNat < UInt64.size) :
+    RefreshInputs (initialized { l with nf := nf } b.np) p (man b (add b.sel_at i)) := by
+  have np := congrArg L.np h.features.frame
+  change l.np = b.np at np
+  refine ⟨prepared_capability h size (valid.manifests i lt).own
+    (fun _ mem => Or.inl ⟨i, lt, Or.inl mem⟩) inside caps, ?_, ?_⟩
+  · change l.np.toNat * nf.toNat < _
+    rwa [np]
+  · change (Array.replicate (b.np * nf).toNat false).size = l.np.toNat * nf.toNat
+    rw [Array.size_replicate, UInt64.toNat_mul, np, Nat.mod_eq_of_lt fits]
+
+end
+
+section
+
+
+def visitReached (b : L) (p : UInt64) := { b with reach := (setb b.reach p true).2 }
+
+variable {b v : L} {p : UInt64} {m : Man}
+
+theorem expansion_on_reach (ok : ExpansionInputs b p m) : ExpansionInputs (visitReached b p) p m := by
+  have lift {x : Span} (valid : FeatureSpan b p x) : FeatureSpan (visitReached b p) p x :=
+    ⟨⟨valid.packed.extent, valid.packed.limit, valid.packed.targets⟩, valid.inside, valid.fits,
+      valid.length, valid.mapped, valid.inverse⟩
+  exact ⟨⟨ok.order.valid, ok.order.sorted⟩, lift ok.defaults, fun i lt => lift (ok.child i lt)⟩
+
+theorem after_expansion (ok : RefreshInputs b p m) (closure : FeatureClosure (visitReached b p) p m v) :
+    RefreshInputs v p m ∧ v.nf = b.nf ∧ v.nc = b.nc ∧ v.reach = (visitReached b p).reach := by
+  have eq := congrArg (fun l : L => { l with
+    pool := v.pool, diags := v.diags, frow := v.frow, work := v.work }) closure.frame
+  change v = { visitReached b p with pool := v.pool, diags := v.diags, frow := v.frow, work := v.work } at eq
+  rw [eq]
+  have span := ok.ceiling
+  exact ⟨⟨⟨⟨span.packed.extent, span.packed.limit, span.packed.targets⟩, span.inside, span.fits, span.size,
+    span.mapped, span.inverse⟩, ok.fit, ok.size⟩, rfl, rfl, rfl⟩
+
+end
+
+section
+
+
+def visitStart (f : Nat) := openvisitHead (expandCode f) (refreshCode f)
+
+structure VisitStart (b : L) (p : UInt64) (m : Man) (changed : Bool) (out : L) : Prop where
+  reached : sbool out.reach p = true
+  row : ∀ j, j < b.nf →
+    (rowBit out.nrow b.nf p j = true ↔ RequestedPath (visitReached b p) p m (sw b.flist j))
+  stages : ∃ v, FeatureClosure (visitReached b p) p m v ∧
+    refreshResult v p m (reusable v p (!sbool b.reach p)) changed out
+
+variable {b v out : L} {p : UInt64} {m : Man} {changed : Bool}
+
+theorem visit_start_rows (ok : RefreshInputs b p m) (size : b.reach.size = b.np.toNat)
+    (closure : FeatureClosure (visitReached b p) p m v)
+    (result : refreshResult v p m (reusable v p (!sbool b.reach p)) changed out) :
+    VisitStart b p m changed out := by
+  obtain ⟨valid, nf, _, reach⟩ := after_expansion ok closure
+  have reached : sbool v.reach p = true := by
+    rw [reach]
+    exact (set_read b.reach p p true (by rw [size]; exact ok.ceiling.inside)).trans (by simp)
+  refine ⟨?_, ?_, ⟨v, closure, result⟩⟩
+  · rcases result with ⟨_, _, rfl⟩ | ⟨_, _, refreshed⟩
+    · exact reached
+    · rw [refreshed.frame]
+      exact reached
+  · intro j lt
+    have lj : j < v.nf := by rwa [nf]
+    have same : rowBit out.nrow v.nf p j = rowBit v.frow v.nf p j := by
+      rcases result with ⟨_, eq, rfl⟩ | ⟨_, _, refreshed⟩
+      · exact (eq.2.2 j lj).symm
+      · rw [refreshed.features.atCell p j valid.ceiling.inside lj]
+        simp [lj]
+    rw [nf] at same
+    rw [same]
+    exact closure.row j lt
+
+theorem visit_start (features : ExpansionInputs b p m) (ok : RefreshInputs b p m)
+    (size : b.reach.size = b.np.toNat) (selected : Selected b p m) :
+    let current := man b (sw b.psel p)
+    ∃ changed out, VisitStart b p m changed out ∧
+      Both (fun f => visitStart f b p (mul p b.nf) (mul p b.nc) current)
+        (fun f => «prepare_visit$fuel» f b p (mul p b.nf) (mul p b.nc) current) (changed, out) := by
+  obtain ⟨v, closure, expanded⟩ := visit_features (expansion_on_reach features) selected
+  obtain ⟨valid, nf, nc, _⟩ := after_expansion ok closure
+  obtain ⟨changed, out, result, refreshed⟩ := refresh_rows_exact valid (!sbool b.reach p)
+  change Both (fun f => expandCode f (visitReached b p) (mul p b.nf) (man b (sw b.psel p)))
+    (fun f => «expand_features$fuel» f (visitReached b p) (mul p b.nf) (man b (sw b.psel p))) ((), v)
+    at expanded
+  obtain ⟨a, ar, ac⟩ := expanded.bound
+  obtain ⟨d, dr, dc⟩ := refreshed.bound
+  have table : man b (sw b.psel p) = m := manifest_read rfl selected
+  simp only [visitReached, table] at ar ac
+  rw [nf, nc] at dr dc
+  let k := a + d
+  dsimp only
+  rw [table]
+  refine ⟨changed, out, visit_start_rows ok size closure result, ⟨k, fun f => ?_⟩, k + 1, fun f => ?_⟩
+  · specialize ar (f + k) (by unfold k; omega)
+    specialize dr (f + k) (by unfold k; omega)
+    simp only [visitStart, openvisitHead, ar, dr]
+    rfl
+  · specialize ac (f + k) (by unfold k; omega)
+    specialize dc (f + k) (by unfold k; omega)
+    rw [← Nat.add_assoc]
+    simp only [«prepare_visit$fuel», Bind.bind, Option.bind, ac, dc]
+    rfl
 
 end
 
