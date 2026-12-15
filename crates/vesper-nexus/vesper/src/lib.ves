@@ -24,6 +24,7 @@ use self::kv::{call as kv_call, open as kv_open};
 use self::host::{KvData, MAX_KV_ENTRIES};
 use self::wit_emit::{generate};
 use self::wit_rust::{generate_rust};
+use self::blob::{GEN_SHIFT, INITIAL_GENERATION, raw_id};
 use self::instances::{Runtime, compile, register, instantiate, call, inspect, destroy};
 use self::batch::{Queue, queue, admit, step, replay, cancel};
 use self::journal::{record, playback};
@@ -1438,6 +1439,8 @@ pub const TABLE_STATUS_BORROW_OVERFLOW: u32 = 3;
 pub const TABLE_STATUS_NO_ACTIVE_BORROW: u32 = 4;
 pub const TABLE_STATUS_ACTIVE_BORROWS: u32 = 5;
 pub const TABLE_STATUS_GENERATION_EXHAUSTED: u32 = 6;
+pub const TABLE_STATUS_FULL: u32 = 7;
+pub const TABLE_STATUS_FOREIGN_OWNER: u32 = 8;
 
 pub copy struct RingGeometryResult {
     ok: bool,
@@ -1848,4 +1851,203 @@ pub fn table_transfer_check(
         };
     }
     res
+}
+
+// Host-owned WIT resources. The payload is a word or an index into the
+// caller's typed storage. Tokens bind guest-visible handles to one table.
+// Use a fresh issuer for each table, including after destruction.
+pub struct WitTable {
+    issuer: u64,
+    capacity: u64,
+    ceiling: u32,
+    slots: ChunkSeq[BlobSlot],
+    free: ChunkSeq[u64],
+    retired: u64
+}
+
+pub copy struct TableToken {
+    issuer: u64,
+    raw: u64
+}
+
+pub copy struct TableCounts {
+    live: u64,
+    retired: u64,
+    capacity: u64
+}
+
+pub fn wit_table(issuer: u64, capacity: u64, max_generation: u32) -> WitTable eff [Fail[u32]] {
+    if capacity > MAX_SLOTS {
+        return Fail::raise(TABLE_STATUS_FULL);
+    }
+    let ceiling = if max_generation < INITIAL_GENERATION {
+        INITIAL_GENERATION
+    } else {
+        max_generation
+    };
+    WitTable {
+        issuer,
+        capacity,
+        ceiling,
+        slots: ChunkSeq::with_capacity[BlobSlot](capacity),
+        free: ChunkSeq::with_capacity[u64](capacity),
+        retired: 0
+    }
+}
+
+pub fn wit_table_counts(in t: WitTable) -> TableCounts {
+    TableCounts {
+        live: t.slots.len() -% t.retired -% t.free.len(),
+        retired: t.retired,
+        capacity: t.capacity
+    }
+}
+
+// For host diagnostics only. Do not expose another tenant's payload.
+pub fn wit_table_slot(in t: WitTable, index: u64) -> BlobSlot eff [Fail[u32]] {
+    match t.slots.try_get(index) {
+        Option::Some(s) => s,
+        Option::None => Fail::raise(TABLE_STATUS_INVALID_HANDLE),
+    }
+}
+
+pub fn wit_table_insert(inout t: WitTable, tenant: u64, value: u64) -> TableToken eff [Fail[u32]] {
+    let index = t.free.pop().unwrap_or(t.slots.len());
+    let mut s = BlobSlot {
+        tenant,
+        value,
+        generation: INITIAL_GENERATION,
+        borrows: 0,
+        live: true,
+        retired: false
+    };
+    if index < t.slots.len() {
+        s.generation = wit_table_slot(in t, index).generation;
+        t.slots.try_set(index, s);
+    } else {
+        if index >= t.capacity {
+            return Fail::raise(TABLE_STATUS_FULL);
+        }
+        t.slots.push(s);
+    }
+    TableToken { issuer: t.issuer, raw: raw_id(index, s.generation) }
+}
+
+fn resource(in t: WitTable, tenant: u64, token: TableToken) -> BlobSlot eff [Fail[u32]] {
+    if t.issuer != token.issuer {
+        return Fail::raise(TABLE_STATUS_FOREIGN_OWNER);
+    }
+    let s = wit_table_slot(in t, token.raw & U32_MAX_U64);
+    let generation = wrapping_u32(wrapping_shr_u64(token.raw, GEN_SHIFT));
+    let status = check_owned_slot(s.live, s.generation, generation, s.tenant, tenant);
+    if status != TABLE_STATUS_OK {
+        return Fail::raise(status);
+    }
+    s
+}
+
+pub fn wit_table_lookup(in t: WitTable, tenant: u64, token: TableToken) -> u64 eff [Fail[u32]] {
+    let s = resource(in t, tenant, token);
+    s.value
+}
+
+fn update_borrow(inout t: WitTable, tenant: u64, token: TableToken, begin: bool) eff [Fail[u32]] {
+    let mut s = resource(in t, tenant, token);
+    let r = if begin {
+        table_begin_borrow(s.live, s.generation, s.generation, s.tenant, tenant, s.borrows)
+    } else {
+        table_end_borrow(s.live, s.generation, s.generation, s.tenant, tenant, s.borrows)
+    };
+    let status = r.status;
+    if status != TABLE_STATUS_OK {
+        Fail::raise(status);
+    }
+    s.borrows = r.active_borrows;
+    t.slots.try_set(token.raw & U32_MAX_U64, s);
+}
+
+pub fn wit_table_begin(inout t: WitTable, tenant: u64, token: TableToken) eff [Fail[u32]] {
+    update_borrow(inout t, tenant, token, true)
+}
+
+pub fn wit_table_end(inout t: WitTable, tenant: u64, token: TableToken) eff [Fail[u32]] {
+    update_borrow(inout t, tenant, token, false)
+}
+
+pub fn wit_table_transfer(
+    inout t: WitTable,
+    from: u64,
+    token: TableToken,
+    to: u64
+) -> TableToken eff [Fail[u32]] {
+    let mut s = resource(in t, from, token);
+    let r = table_transfer_check(
+        s.live,
+        s.generation,
+        s.generation,
+        s.tenant,
+        from,
+        s.borrows,
+        t.ceiling
+    );
+    let status = r.status;
+    if status != TABLE_STATUS_OK {
+        return Fail::raise(status);
+    }
+    s.tenant = to;
+    s.generation = r.next_generation;
+    let index = token.raw & U32_MAX_U64;
+    t.slots.try_set(index, s);
+    TableToken { issuer: t.issuer, raw: raw_id(index, s.generation) }
+}
+
+fn release_resource(
+    inout t.{slots, free, retired, ceiling}: WitTable,
+    index: u64,
+    slot: BlobSlot
+) eff [Fail[u32]] {
+    let mut s = slot;
+    let r = table_drop_check(
+        s.live,
+        s.generation,
+        s.generation,
+        s.tenant,
+        s.tenant,
+        s.borrows,
+        t.ceiling
+    );
+    let status = r.status;
+    if status != TABLE_STATUS_OK {
+        Fail::raise(status);
+    }
+    s.value = 0;
+    s.live = false;
+    s.generation = r.next_generation;
+    s.retired = r.retired;
+    if s.retired {
+        t.retired = t.retired +% 1;
+    } else {
+        t.free.push(index);
+    }
+    t.slots.try_set(index, s);
+}
+
+pub fn wit_table_drop(inout t: WitTable, tenant: u64, token: TableToken) -> u64 eff [Fail[u32]] {
+    let s = resource(in t, tenant, token);
+    release_resource(inout t, token.raw & U32_MAX_U64, s);
+    s.value
+}
+
+// All guest borrows expire at teardown. Return payloads in slot order.
+pub fn wit_table_reclaim(inout t: WitTable, tenant: u64) -> ChunkSeq[u64] eff [Fail[u32]] {
+    let mut values = ChunkSeq::new[u64]();
+    for i in 0..t.slots.len() {
+        let mut s = wit_table_slot(in t, i);
+        if s.live && s.tenant == tenant {
+            values.push(s.value);
+            s.borrows = 0;
+            release_resource(inout t, i, s);
+        }
+    }
+    values
 }
