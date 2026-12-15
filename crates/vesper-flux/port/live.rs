@@ -63,6 +63,7 @@ struct Broker {
     port: u16,
     cert: Vec<u8>,
     public_key: Vec<u8>,
+    launch: Command,
     _dir: tempfile::TempDir,
 }
 
@@ -70,6 +71,30 @@ impl Drop for Broker {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+impl Broker {
+    fn wait_ready(&mut self) {
+        let deadline = Instant::now() + START_TIMEOUT;
+        while TcpStream::connect((LOOPBACK, self.port)).is_err() {
+            assert!(
+                self.child.try_wait().unwrap().is_none(),
+                "Kafka exited early"
+            );
+            assert!(Instant::now() < deadline, "waiting for Kafka");
+            std::thread::sleep(PROBE_DELAY);
+        }
+    }
+
+    fn crash(&mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+
+    fn restart(&mut self) {
+        self.child = self.launch.spawn().unwrap();
+        self.wait_ready();
     }
 }
 
@@ -138,28 +163,18 @@ auto.create.topics.enable=false
         .unwrap();
     assert!(status.success());
     drop(listeners);
-    let child = java()
-        .arg("kafka.Kafka")
-        .arg(props)
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut launch = java();
+    launch.arg("kafka.Kafka").arg(props).stdout(Stdio::null());
+    let child = launch.spawn().unwrap();
     let mut broker = Broker {
         child,
+        launch,
         port,
         cert: cert.der().to_vec(),
         public_key: key.public_key_raw().to_vec(),
         _dir: dir,
     };
-    let deadline = Instant::now() + START_TIMEOUT;
-    while TcpStream::connect((LOOPBACK, port)).is_err() {
-        assert!(
-            broker.child.try_wait().unwrap().is_none(),
-            "Kafka exited early"
-        );
-        assert!(Instant::now() < deadline, "waiting for Kafka");
-        std::thread::sleep(PROBE_DELAY);
-    }
+    broker.wait_ready();
     broker
 }
 
@@ -384,7 +399,7 @@ impl Connection {
         member
     }
 
-    fn transactions(&mut self, routes: &mut Routes, topic: &[u8], node: i64) {
+    fn transactions(&mut self, routes: &mut Routes, topic: &[u8], node: i64) -> i64 {
         let member = self.join(routes, topic, node);
         let txn = topic;
         let mut producer = self.retry(routes, |conn, routes| {
@@ -514,36 +529,39 @@ impl Connection {
         self.channel
             .leave(&member, CLIENT_ID, MAX_FRAME as u64)
             .unwrap();
+        self.verify_transactions(topic, start);
+        start
+    }
+
+    fn verify_transactions(&mut self, topic: &[u8], start: i64) {
         // Read through the abort marker to a later committed batch from
         // the same producer. Hidden records and markers still advance end.
         let deadline = Instant::now() + START_TIMEOUT;
-        let stable = loop {
-            let body = self.call(|corr| {
-                wire::kw_req_fetch(
-                    FETCH_VERSION,
-                    corr,
-                    CLIENT_ID,
-                    topic,
-                    PARTITION,
-                    start,
-                    MAX_FRAME as i64,
-                    true,
-                )
-            });
-            let result = client::client_fetch(&body, PARTITION, MAX_FRAME as u64, true).unwrap();
-            let view = result.as_ref();
-            if view.has_end()
-                && view.last_stable() == view.high_watermark()
-                && view.end() == view.high_watermark()
-            {
-                break body;
-            }
-            assert!(Instant::now() < deadline, "waiting for transaction markers");
-            std::thread::sleep(PROBE_DELAY);
-        };
         for committed in [true, false] {
-            let result =
-                client::client_fetch(&stable, PARTITION, MAX_FRAME as u64, committed).unwrap();
+            let result = loop {
+                let result = self
+                    .channel
+                    .fetch(
+                        CLIENT_ID,
+                        topic,
+                        PARTITION,
+                        start,
+                        committed,
+                        MAX_FRAME as u64,
+                        MAX_FRAME as u64,
+                        &[],
+                    )
+                    .unwrap();
+                let view = result.as_ref();
+                if view.has_end()
+                    && view.last_stable() == view.high_watermark()
+                    && view.end() == view.high_watermark()
+                {
+                    break result;
+                }
+                assert!(Instant::now() < deadline, "waiting for transaction markers");
+                std::thread::sleep(PROBE_DELAY);
+            };
             let rows = result.as_ref().records().to_vec();
             let data = result.as_ref().payload().to_vec();
             let (records, remainder) = rows.as_chunks::<RECORD_WORDS>();
@@ -649,7 +667,7 @@ impl Connection {
 
 #[test]
 fn native_sasl_ssl_against_apache_kafka() {
-    let broker = start();
+    let mut broker = start();
     for (mechanism, mode) in [
         (PLAIN, Mechanism::Plain),
         (SHA256, Mechanism::Scram256),
@@ -700,7 +718,39 @@ fn native_sasl_ssl_against_apache_kafka() {
         for (offset, codec) in [GZIP, SNAPPY, LZ4, ZSTD].into_iter().enumerate() {
             conn.round_trip(mechanism.as_bytes(), codec, offset as i64);
         }
-        conn.transactions(&mut routes, topic, leader);
+        let start = conn.transactions(&mut routes, topic, leader);
+        if mechanism == SHA512 {
+            broker.crash();
+            let failed = conn.channel.fetch(
+                CLIENT_ID,
+                topic,
+                PARTITION,
+                start,
+                true,
+                MAX_FRAME as u64,
+                MAX_FRAME as u64,
+                &[],
+            );
+            assert!(matches!(
+                failed,
+                Err(channel::ChannelError::ChannelTransport { .. }
+                    | channel::ChannelError::ChannelTls { .. })
+            ));
+            assert!(channel::routes_retry(&mut routes, true, 0, false, 0) > 0);
+            assert_eq!(channel::routes_leader(&routes, topic, PARTITION), None);
+            drop(conn);
+            broker.restart();
+            let mut recovered = Connection::establish(&broker, &mut routes, leader, mode);
+            recovered.wait_leaders(&mut routes, topic);
+            assert_eq!(
+                channel::routes_leader(&routes, topic, PARTITION),
+                Some(leader)
+            );
+            recovered.verify_transactions(topic, start);
+            eprintln!(
+                "Kafka restarted on preserved storage and Vesper recovered both isolation levels"
+            );
+        }
         eprintln!(
             "Apache Kafka accepted native {mechanism}, discovery, reconnect, four compressed Produce/Fetch pairs, duplicate delivery, abort and commit"
         );

@@ -65,7 +65,12 @@ registers partitions and offsets, sends prepared batches, commits group
 offsets and completes transactions. Keep the prepared bytes when retrying
 delivery so the partition sequence stays unchanged. The Rust test host
 chooses the coordinator connection, sequences the operations, supplies
-record timestamps and retries transient broker errors. Dropping the bootstrap stream exercises reconnection to one live node. Multi-node failover, broker restart, CA trust, application configuration, checkpoint publication and full source and sink recovery remain separate qualification requirements. Keep the production tests in `tests/kafka.rs` running against a real broker.
+record timestamps and retries transient broker errors. The test kills the broker
+after the SCRAM-SHA-512 transaction, verifies that the old connection
+fails, then starts Kafka again on the same storage. The Vesper channel
+fetches committed and uncommitted records separately before and after
+restart, checking the abort marker, stable offset and high watermark.
+Multi-node failover, CA trust, application configuration, checkpoint publication and full source and sink recovery remain separate qualification requirements. Keep the production tests in `tests/kafka.rs` running against a real broker.
 
 ## Qualification still required
 

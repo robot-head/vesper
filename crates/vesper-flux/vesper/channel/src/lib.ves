@@ -14,15 +14,16 @@ use @vesper/flux-wire::KwErr;
 use @vesper/flux-client::{
     Producer, producer_init, producer_begin, producer_prepare, producer_add_partition,
     producer_add_offsets, producer_registered, producer_deliver, producer_ack, producer_end,
-    producer_complete, group_commit, Member, GroupAction, group_new, group_poll, group_join,
-    group_joined, group_synced, group_heartbeat, group_heartbeat_ack, group_leave, Client,
-    client_new, client_bootstrap, client_endpoint, client_candidates, client_connection,
-    client_leader, client_partitions, client_found, client_wait_leaders, client_retry
+    producer_complete, group_commit, Fetched, client_fetch_dictionary, Member, GroupAction,
+    group_new, group_poll, group_join, group_joined, group_synced, group_heartbeat,
+    group_heartbeat_ack, group_leave, Client, client_new, client_bootstrap, client_endpoint,
+    client_candidates, client_connection, client_leader, client_partitions, client_found,
+    client_wait_leaders, client_retry
 };
 use @vesper/flux-wire::kafka_api::{
-    req_init_producer, resp_code, req_find_coordinator, req_metadata, API_VERSIONS, I32_MAX,
-    P_CORRELATION, client_flexible_response, r32, req_api_versions, resp_api_versions, resp_header,
-    r16
+    req_fetch, req_init_producer, resp_code, req_find_coordinator, req_metadata, API_VERSIONS,
+    I32_MAX, P_CORRELATION, client_flexible_response, r32, req_api_versions, resp_api_versions,
+    resp_header, r16
 };
 
 const DISCOVERY_VERSION: i64 = 0;
@@ -637,6 +638,49 @@ pub fn routes_retry(
 
 // poll with no descriptors sleeps on a monotonic timeout. A backoff must
 // leave time for another attempt. Propagate signals instead of spinning.
+const FETCH_VERSION: i64 = 11;
+
+// Separate the broker's response limit from the expanded record budget.
+// A read never advances an application offset until the caller accepts it.
+pub fn channel_fetch(
+    inout channel: Channel,
+    in cid: Slice[u8],
+    in topic: Slice[u8],
+    partition: i64,
+    offset: i64,
+    committed: bool,
+    max_response: u64,
+    max_decoded: u64,
+    in dictionary: Slice[u8]
+) -> Fetched eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
+    handle Fail[KwErr] in {
+        if max_response == 0 || max_response > I32_MAX || partition < 0 || offset < 0 {
+            Fail::raise(KwErr::InvalidFrame);
+        }
+        let frame = req_fetch(
+            FETCH_VERSION,
+            channel_next_id(in channel),
+            in cid,
+            in topic,
+            partition,
+            offset,
+            wrapping_i64(max_response),
+            committed
+        );
+        let reply = channel_request(inout channel, in frame.as_slice(), max_response);
+        client_fetch_dictionary(
+            in reply.as_slice(),
+            partition,
+            max_decoded,
+            committed,
+            in dictionary
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
+
 const INIT_PRODUCER_VERSION: i64 = 1;
 const GROUP_REGISTRATION: i64 = -1;
 
