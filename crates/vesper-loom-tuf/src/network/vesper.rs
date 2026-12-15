@@ -604,7 +604,7 @@ fn run_update(
         serde_json::from_slice(view.custom().as_slice()).map_err(|e| TufError(e.to_string()))?;
     let sha256 = String::from_utf8(view.sha256().as_slice().to_vec())
         .map_err(|e| TufError(e.to_string()))?;
-    let checkpoint = checkpoint_at(&verified_at)?;
+    let checkpoint = crate::Checkpoint::from_json(view.checkpoint().as_slice(), limits)?;
     let metadata = crate::MetadataVersions {
         root: checkpoint.root_version()?,
         timestamp: checkpoint.state.timestamp_version,
