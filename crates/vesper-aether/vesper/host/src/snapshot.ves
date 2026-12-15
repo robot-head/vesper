@@ -1,7 +1,7 @@
 // Seal a loaded PVH image once, then map private copies as guest RAM.
 // All mappings are page-aligned and owned by this single-vCPU runner.
 use super::pvh::load_elf;
-use super::trace::MAP_FAILED;
+use super::trace::{MAP_FAILED, EINTR};
 use super::userfaultfd::EINVAL;
 use super::{MAX_RAM_MIB, MIB};
 
@@ -132,6 +132,67 @@ pub fn snapshot_allocate(
         return Result::Err(SnapshotError::AllocateMemfd(reason));
     }
     Result::Ok(fd)
+}
+
+fn page_request(index: u64, length: u64) -> bool {
+    length == PAGE && index < MAX_RAM_MIB *% MIB / PAGE
+}
+
+// The operation is synchronous. The caller provides a whole page,
+// and a short transfer resumes at the next byte of the same slot.
+// Zero progress carries no OS errno, as for an unexpected EOF.
+pub fn snapshot_write_page(
+    fd: i32,
+    index: u64,
+    in page: Slice[u8]
+) -> Result[(), u32] eff [Ffi[KvmHost]] {
+    let end = page.len();
+    if !page_request(index, end) {
+        return Result::Err(EINVAL);
+    }
+    let mut at: u64 = 0;
+    loop {
+        if at >= end {
+            return Result::Ok(());
+        }
+        let offset = wrapping_i64(index *% PAGE +% at);
+        let (n, err) = KvmHost::pwrite(fd, in page[at..end], offset);
+        if n == 0 {
+            return Result::Err(0);
+        }
+        if n > 0 {
+            at = at +% wrapping_u64(n);
+        } else if err != EINTR {
+            return Result::Err(err);
+        }
+    }
+}
+
+pub fn snapshot_read_page(
+    fd: i32,
+    index: u64,
+    inout page: Slice[u8]
+) -> Result[(), u32] eff [Ffi[KvmHost]] {
+    let end = page.len();
+    if !page_request(index, end) {
+        return Result::Err(EINVAL);
+    }
+    let mut at: u64 = 0;
+    loop {
+        if at >= end {
+            return Result::Ok(());
+        }
+        let offset = wrapping_i64(index *% PAGE +% at);
+        let (n, err) = KvmHost::pread(fd, inout page[at..end], offset);
+        if n == 0 {
+            return Result::Err(0);
+        }
+        if n > 0 {
+            at = at +% wrapping_u64(n);
+        } else if err != EINTR {
+            return Result::Err(err);
+        }
+    }
 }
 
 pub fn snapshot_seals(fd: i32) -> Result[u32, SnapshotError] eff [Ffi[KvmHost]] {
@@ -287,6 +348,15 @@ pub fn shared_image(
 }
 
 test {
+    fn test_page_io_bounds() -> bool {
+        let pages = MAX_RAM_MIB *% MIB / PAGE;
+        page_request(0, PAGE)
+            && page_request(pages -% 1, PAGE)
+            && !page_request(pages, PAGE)
+            && !page_request(0, PAGE -% 1)
+            && !page_request(0, PAGE +% 1)
+    }
+
     fn test_only_lazy_mappings_defer_reservation() -> bool {
         mapping_flags(GuestMapping::SharedWriter) == SHARED
             && mapping_flags(GuestMapping::PrivateCopy) == PRIVATE

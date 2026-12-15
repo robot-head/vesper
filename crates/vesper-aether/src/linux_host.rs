@@ -44,8 +44,6 @@ mod uffd {
     const PAGEMAP_ENTRY_BYTES: u64 = size_of::<u64>() as u64;
     const PAGEMAP_PFN_MASK: u64 = (1 << 55) - 1;
     const PAGEMAP_PRESENT_BIT: u32 = 63;
-    /// An eventfd is written one u64 at a time.
-    const EVENTFD_WORD_BYTES: usize = size_of::<u64>();
     /// Every seal a shared snapshot memfd carries.
     pub const SNAPSHOT_SEALS: u32 =
         (libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE) as u32;
@@ -239,6 +237,32 @@ mod uffd {
                 });
             }
             Ok(file)
+        }
+
+        pub(super) fn snapshot_write_page(
+            file: &std::fs::File,
+            index: usize,
+            page: &[u8; PAGE_BYTES],
+        ) -> Result<(), UffdError> {
+            use std::os::unix::fs::FileExt;
+            file.write_all_at(page, (index * PAGE_BYTES) as u64)
+                .map_err(|e| UffdError::Os {
+                    op: "pwrite(memfd)",
+                    errno: e.raw_os_error().unwrap_or(0),
+                })
+        }
+
+        pub(super) fn snapshot_read_page(
+            file: &std::fs::File,
+            index: usize,
+            page: &mut [u8; PAGE_BYTES],
+        ) -> Result<(), UffdError> {
+            use std::os::unix::fs::FileExt;
+            file.read_exact_at(page, (index * PAGE_BYTES) as u64)
+                .map_err(|e| UffdError::Os {
+                    op: "pread(memfd)",
+                    errno: e.raw_os_error().unwrap_or(0),
+                })
         }
 
         pub(super) fn seal_snapshot(fd: RawFd) -> Result<u32, UffdError> {
@@ -756,6 +780,59 @@ mod uffd {
         }
     }
 
+    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    use super::uffd_port::notify_stop;
+    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    fn new_stop() -> Result<OwnedFd, UffdError> {
+        let fd = super::uffd_port::new_stop()?;
+        adopt(libc::c_long::from(fd)).map_err(|errno| UffdError::Os {
+            op: "eventfd",
+            errno,
+        })
+    }
+
+    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    fn new_stop() -> Result<OwnedFd, UffdError> {
+        // SAFETY: eventfd(2) returns a new descriptor or -1.
+        adopt(libc::c_long::from(unsafe {
+            libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK)
+        }))
+        .map_err(|errno| UffdError::Os {
+            op: "eventfd",
+            errno,
+        })
+    }
+
+    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    fn notify_stop(fd: RawFd) -> bool {
+        const EVENTFD_WORD_BYTES: usize = size_of::<u64>();
+        let one: u64 = 1;
+        loop {
+            // SAFETY: writes one live u64 to our eventfd.
+            let n = unsafe { libc::write(fd, (&raw const one).cast(), EVENTFD_WORD_BYTES) };
+            if n < 0 && errno() == libc::EINTR {
+                continue;
+            }
+            return n == EVENTFD_WORD_BYTES as isize;
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn stop_notification_writes_one_nonblocking_event() {
+        use std::io::{ErrorKind, Read};
+        let mut event = std::fs::File::from(new_stop().unwrap());
+        let mut bytes = [0; size_of::<u64>()];
+        assert_eq!(
+            event.read_exact(&mut bytes).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        assert!(notify_stop(event.as_raw_fd()));
+        event.read_exact(&mut bytes).unwrap();
+        assert_eq!(u64::from_ne_bytes(bytes), 1);
+        assert!(!notify_stop(-1));
+    }
+
     /// One registered mapping plus its userfaultfd.
     #[derive(Debug)]
     struct Registered {
@@ -864,22 +941,12 @@ mod uffd {
                 }
             }
             let _session = EndSession(&self.serving);
-            // SAFETY: eventfd(2) returns a new descriptor or -1.
-            let stop = adopt(libc::c_long::from(unsafe {
-                libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK)
-            }))
-            .map_err(|errno| UffdError::Os {
-                op: "eventfd",
-                errno,
-            })?;
+            let stop = new_stop()?;
             let stop_fd = stop.as_raw_fd();
             struct StopOnDrop(RawFd);
             impl Drop for StopOnDrop {
                 fn drop(&mut self) {
-                    let one: u64 = 1;
-                    // SAFETY: writes 8 bytes from a live u64 to our eventfd.
-                    let _ =
-                        unsafe { libc::write(self.0, (&raw const one).cast(), EVENTFD_WORD_BYTES) };
+                    let _ = notify_stop(self.0);
                 }
             }
             std::thread::scope(|scope| {
@@ -1120,7 +1187,9 @@ mod uffd {
     }
 
     #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
-    use super::uffd_port::{seal_snapshot, snapshot_seals};
+    use super::uffd_port::{
+        seal_snapshot, snapshot_read_page, snapshot_seals, snapshot_write_page,
+    };
     #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
     fn allocate_snapshot(len: u64, huge: bool) -> Result<std::fs::File, UffdError> {
         let fd = super::uffd_port::allocate_snapshot(len, huge)?;
@@ -1132,7 +1201,9 @@ mod uffd {
             })
     }
     #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
-    use rust_uffd::{allocate_snapshot, seal_snapshot, snapshot_seals};
+    use rust_uffd::{
+        allocate_snapshot, seal_snapshot, snapshot_read_page, snapshot_seals, snapshot_write_page,
+    };
 
     #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
     #[test]
@@ -1153,6 +1224,36 @@ mod uffd {
         let error = seal_snapshot(fd).unwrap_err();
         assert_eq!(error, rust_uffd::seal_snapshot(other).unwrap_err());
         assert_eq!(snapshot_seals(-1), rust_uffd::snapshot_seals(-1));
+    }
+
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[test]
+    fn snapshot_page_offsets_eof_and_sealed_writes_match() {
+        let len = 2 * PAGE_BYTES as u64;
+        let file = allocate_snapshot(len, false).unwrap();
+        let reference = rust_uffd::allocate_snapshot(len, false).unwrap();
+        let mut written = [0u8; PAGE_BYTES];
+        written[0] = 0x52;
+        written[PAGE_BYTES - 1] = 0xef;
+        snapshot_write_page(&file, 1, &written).unwrap();
+        rust_uffd::snapshot_write_page(&reference, 1, &written).unwrap();
+        seal_snapshot(file.as_raw_fd()).unwrap();
+        rust_uffd::seal_snapshot(reference.as_raw_fd()).unwrap();
+        let mut actual = [0u8; PAGE_BYTES];
+        let mut expected = [0u8; PAGE_BYTES];
+        for index in [1, 0] {
+            snapshot_read_page(&file, index, &mut actual).unwrap();
+            rust_uffd::snapshot_read_page(&reference, index, &mut expected).unwrap();
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(
+            snapshot_read_page(&file, 2, &mut actual).unwrap_err(),
+            rust_uffd::snapshot_read_page(&reference, 2, &mut expected).unwrap_err(),
+        );
+        assert_eq!(
+            snapshot_write_page(&file, 1, &written).unwrap_err(),
+            rust_uffd::snapshot_write_page(&reference, 1, &written).unwrap_err(),
+        );
     }
 
     /// A memfd holding a frozen snapshot, sealed against writes, growth and
@@ -1256,11 +1357,7 @@ mod uffd {
                     let nonzero = fill(index, &mut page)
                         .map_err(|error| UffdError::Source { index, error })?;
                     if nonzero {
-                        file.write_all_at(&page[..], (index * PAGE_BYTES) as u64)
-                            .map_err(|e| UffdError::Os {
-                                op: "pwrite(memfd)",
-                                errno: e.raw_os_error().unwrap_or(0),
-                            })?;
+                        snapshot_write_page(&file, index, &page)?;
                     }
                 }
             }
@@ -1297,12 +1394,7 @@ mod uffd {
                 return Err(UffdError::InvalidRegion);
             }
             let mut out = Box::new([0u8; PAGE_BYTES]);
-            self.file
-                .read_exact_at(&mut out[..], (index * PAGE_BYTES) as u64)
-                .map_err(|e| UffdError::Os {
-                    op: "pread(memfd)",
-                    errno: e.raw_os_error().unwrap_or(0),
-                })?;
+            snapshot_read_page(&self.file, index, &mut out)?;
             Ok(out)
         }
         /// Attempts a write to the sealed file; returns the errno it gets

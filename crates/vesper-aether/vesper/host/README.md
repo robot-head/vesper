@@ -162,6 +162,12 @@ operation and errno. The `vesper-port,uffd` adapter uses these calls
 for `SealedMemfd`, with Rust retaining the page source and handling
 the requested fallback to ordinary pages if the huge pool is unavailable.
 
+`snapshot_write_page` and `snapshot_read_page` use a whole 4 KiB
+slice and a page index. Both retry interrupted and short transfers at
+the next byte of the same page. The Rust adapter uses them for ordinary
+memfd population and sealed page reads. Huge-page snapshots are still
+populated through the shared writable mapping.
+
 `map_guest(fd, capacity, kind)` creates a fresh read/write mapping.
 Use `GuestMapping::SharedWriter` before sealing and `PrivateCopy` for
 a private snapshot. `LazyAnonymous` and `LazyCopy` defer reservations
@@ -199,7 +205,10 @@ server thread. It waits for the helper’s pipe to close or the server’s
 eventfd to become readable. Both paths handle pending faults before
 stopping. `read_fault` checks the 32-byte Linux message, distinguishes
 retryable reads and rejects unexpected events or a mismatched fault
-mode. The Rust adapter owns the page source and serving thread.
+mode. The Rust adapter owns the page source and serving thread. The
+Vesper host creates the nonblocking eventfd with `new_stop`. The Rust
+session guard calls `notify_stop` when dropped, including on unwind.
+That function writes a single event counter and retries on EINTR.
 With only `uffd`, Cargo uses the Rust implementation.
 
 Run the ABI tests with a configured port compiler.
