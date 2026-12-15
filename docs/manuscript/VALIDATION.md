@@ -694,6 +694,16 @@ aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
 ```
 
+## Chapter 1 Forge graph fault decoding (#7802)
+
+**Owner review requested** for graph fault decoding, the evidence matrix, gap 22 and this record.
+
+Use the definition search commands below. The Rust extraction now includes the package, item, path, note and unresolved path offsets. Changing the note counter, swapping definition coordinates or shifting a note or path cursor failed the source checks. Two Stage 2 builds gave the same combined Lean source (SHA-256 `65a8f55c012525ffc099431030d93f41b027f81a4f50256ed545c8b1d16e7715`). Lean 4.35.0 compiled the complete proof. Three kernel replay requests validated all 319 Forge theorems and the declared dependencies with only `propext`, `Classical.choice` and `Quot.sound`.
+
+`GraphFailure` preserves the fault words on every failing traversal, including evidence of absence or an unresolved edge of the selected definition. Under the same graph and host-size bounds, `emitted_fault` verifies the graph decoder's final cursor and source of the fault, and `gate_fault` verifies that the gate appends the complete payload. `packed_notes` supplies the note directory bound from sequential numbering. The Rust bindings and decoding the complete sequence of gate records remain separate obligations.
+
+The queue build passed all 35 authority tests, including an empty note, a Unicode string with a NUL, maximum package and item values, and an earlier unreachable node inserted after a cached lookup. Rust formatting and the Clippy driver passed.
+
 ## Chapter 1 Forge host gate tables (#7802)
 
 **Owner review requested** for the gate directory and permission description, evidence matrix, gap 22 and this record.
