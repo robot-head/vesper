@@ -224,6 +224,7 @@ _WASM_ENC = "packages/vesper-wasm-backend/src/enc.ves"
 _WASM_PLAN = "packages/vesper-wasm-backend/src/plan.ves"
 _BLOCK_RUN = "packages/vesper-egraph/proofs/BlockRun.lean"
 _ARENA_MODULE_NAME = "ArenaCorrespondence"
+_RESUME_PROOFS = "ArenaResumeProofs"
 _EVIDENCE_PROOFS = [
     "tests/fixtures/lean_extract/evidence.proofs.lean",
     "crates/vesper-fiber-abi/tests/NestedAllocation.lean",
@@ -310,7 +311,7 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/LookupClause.lean",
         "packages/vesper-egraph/proofs/LookupPreservation.lean",
     ],
-    "ArenaResumeProofs": [
+    _RESUME_PROOFS: [
         "packages/vesper-egraph/proofs/ArenaResumption.lean",
         "packages/vesper-egraph/proofs/ArenaParameters.lean",
         "packages/vesper-egraph/proofs/ArenaBuilder.lean",
@@ -3804,8 +3805,10 @@ _RESUME_SOURCES = [
     "packages/vesper-cranelift-native/src/ssa.ves",
     "packages/vesper-cranelift-native/src/func.ves",
 ]
-_RESUME_SOURCE = "StatefulResume.ves"
-_RESUME_REPORT = "StatefulResume.lean-report"
+_RESUME_MODULE = "StatefulResume"
+_RESUME_SOURCE = _RESUME_MODULE + ".ves"
+_RESUME_LEAN = _RESUME_MODULE + ".lean"
+_RESUME_REPORT = _RESUME_MODULE + ".lean-report"
 
 def _resume_part(source, first, last):
     parts = source.split(first)
@@ -6599,7 +6602,10 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
         checker = _checker_extraction(ctx, root, artifacts, tool, ["run", "--dir", ".", vesper] if wasmtime else [])
         lookup = _lookup_extraction(ctx, root, artifacts, tool, ["run", "--dir", ".", vesper] if wasmtime else [])
         resume = _resume_extraction(ctx, root, artifacts, tool, ["run", "--dir", ".", vesper] if wasmtime else [])
-        return "\n".join([generated, dynamic, equations, checker, lookup, resume])
+        # Only the continuation proofs import these equations. Include their
+        # source in both bootstrap inventories even when audited separately.
+        ctx.std.fs.write(artifacts + "/" + _RESUME_LEAN, "import Std\n" + resume)
+        return "\n".join([generated, dynamic, equations, checker, lookup])
     return generated
 
 def _proof_owners(families, names):
@@ -6621,6 +6627,8 @@ def _proof_owners(families, names):
 
 def _compile_arena_inputs(ctx, root, artifacts, modules, spec, proof, audits):
     families = {}
+    _require(_RESUME_MODULE not in modules, "Duplicate continuation module")
+    modules[_RESUME_MODULE] = struct(tree = artifacts, relative = _RESUME_LEAN, imports = [])
     for name, paths in _ARENA_PROOFS.items():
         if name == _ARENA_MODULE_NAME:
             imports = proof.imports
@@ -6628,6 +6636,9 @@ def _compile_arena_inputs(ctx, root, artifacts, modules, spec, proof, audits):
         else:
             imports = [_ARENA_MODULE_NAME]
             parts = ["import " + _ARENA_MODULE_NAME]
+        if name == _RESUME_PROOFS:
+            imports = imports + [_RESUME_MODULE]
+            parts.append("import " + _RESUME_MODULE)
         parts.extend([ctx.std.fs.read_to_string(root + "/" + path) for path in paths])
         families[name] = parts
         _require(name not in modules, "Duplicate arena proof module " + name)
@@ -7105,13 +7116,12 @@ def _test(ctx):
     error, _ = catch(validate_report, [theorem], mismatched, required)
     _require(error != None and "Expected kernel replay" in str(error), "Accepted a different audit schema")
     original_hashes = {"core": "a", "proof": "b"}
-    with_report = dict(original_hashes)
-    with_report[_ARENA_REPORT] = "c"
-    changed_report = dict(with_report)
-    changed_report[_ARENA_REPORT] = "d"
-    for observed in [original_hashes, changed_report]:
-        error, _ = catch(_check_inputs, with_report, observed)
-        _require(error != None and "Input mismatch" in str(error), "Accepted missing or changed arena report")
+    for file in [_ARENA_REPORT, _RESUME_LEAN, _RESUME_REPORT]:
+        _require(file in _EXTRACTION_FILES, "Missing bootstrap evidence " + file)
+        with_file = original_hashes | {file: "c"}
+        for observed in [original_hashes, original_hashes | {file: "d"}]:
+            error, _ = catch(_check_inputs, with_file, observed)
+            _require(error != None and "Input mismatch" in str(error), "Accepted missing or changed " + file)
     _check_inputs(original_hashes, dict(original_hashes))
     for changed in [{"core": "a"}, {"core": "a", "proof": "c"}, {}]:
         error, _ = catch(_check_inputs, original_hashes, changed)
@@ -13521,6 +13531,11 @@ _MANUSCRIPT_TOOLS = ["WASMTIME", "CLI.wasm", "LEAN", "TYPST"]
 _CHAPTER_INPUTS = _MANUSCRIPT_TOOLS + ["VESPER"]
 _CHAPTER_USAGE = "aspect manuscript chapter-one -- " + " ".join(_CHAPTER_INPUTS)
 
+_EXTRACTION_FILES = [
+    _ARENA_REPORT, ARENA_CLIF_REPORT, _LOAN_REPORT, _MODAL_REPORT, _CHECK_REPORT, _ELEMENT_REPORT,
+    _LOOKUP_REPORT, _RESUME_LEAN, _RESUME_REPORT, _FORGE_REPORT, _EXPORT_REPORT, _LOOM_REPORT,
+] + LOOP_REPORTS
+
 def _standalone_audit(ctx, root, audits, lean, cli, wasmtime, native = None):
     _check_resume(ctx, root)
     work, modules, audits = _compile_sources(ctx, root, audits, lean, cli, wasmtime)
@@ -13533,7 +13548,7 @@ def _standalone_audit(ctx, root, audits, lean, cli, wasmtime, native = None):
         _native_audit(ctx, root, work, modules, audits, lean, native)
         audit_artifacts(ctx, lean, work, audits.keys())
     hashes = {spec.module: _file_hash(ctx, work + "/" + spec.module + ".lean") for spec in _GENERATED.values()}
-    for report in [_ARENA_REPORT, ARENA_CLIF_REPORT, _LOAN_REPORT, _MODAL_REPORT, _CHECK_REPORT, _ELEMENT_REPORT, _LOOKUP_REPORT, _RESUME_REPORT, _FORGE_REPORT, _EXPORT_REPORT, _LOOM_REPORT] + LOOP_REPORTS:
+    for report in _EXTRACTION_FILES:
         hashes[report] = _file_hash(ctx, work + "/" + report)
     return {
         "theorems": len(axioms), "axioms": axioms, "extraction_sha256": hashes,
@@ -13744,7 +13759,7 @@ def _bootstrap_evidence(ctx):
         ctx.std.fs.write(path, supplied)
         extracted[spec.module] = _file_hash(ctx, path)
         hashes[spec.module + ".lean"] = extracted[spec.module]
-    for report in [_ARENA_REPORT, ARENA_CLIF_REPORT, _LOAN_REPORT, _MODAL_REPORT, _CHECK_REPORT, _ELEMENT_REPORT, _LOOKUP_REPORT, _RESUME_REPORT, _FORGE_REPORT, _EXPORT_REPORT, _LOOM_REPORT] + LOOP_REPORTS:
+    for report in _EXTRACTION_FILES:
         extracted[report] = _file_hash(ctx, chain + "/" + report)
         hashes[report] = extracted[report]
     _check_inputs(replay["extraction_sha256"], extracted)
