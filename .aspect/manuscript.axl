@@ -733,6 +733,70 @@ chapter_one = task(
 
 _WAL_USAGE = "aspect manuscript wal-evidence -- WASMTIME STAGE2.wasm CLI.wasm LEAN CANDIDATE.wasm"
 _BOOTSTRAP_USAGE = "aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN CANDIDATE.wasm CORE.wasm WAC CRANELIFT.wasm"
+_WAL_NATIVE_INPUTS = ["COMPILER", "AARCH64_GCC", "QEMU"]
+_WAL_NATIVE_USAGE = "aspect manuscript wal-native -- [WASMTIME] " + " ".join(_WAL_NATIVE_INPUTS)
+_WAL_X86 = "x86_64-unknown-linux-gnu"
+_WAL_ARM = "aarch64-unknown-linux-gnu"
+_WAL_NATIVE_TIMEOUT = "15"
+_WAL_MISMATCH = 1
+_WAL_CASES = [
+    "exercise(0, 7, false, 0)",
+    "exercise(0, 0, false, 1)",
+    "exercise(max_count(), 7, false, 2)",
+    "exercise(0, 7, true, 3)",
+    "exercise(max_count(), 0, true, 1)",
+    "exercise(max_count(), 7, true, 2)",
+    "exercise(max_count() -% 1, 7, false, 0)",
+]
+
+def _wal_native(ctx):
+    args = ctx.args.tool_args
+    if len(args) not in [len(_WAL_NATIVE_INPUTS), len(_WAL_NATIVE_INPUTS) + 1]:
+        ctx.std.process.exit(2, _WAL_NATIVE_USAGE)
+    cwd = ctx.std.env.current_dir()
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "wal-native-")
+    ctx.std.fs.create_dir_all(work + "/examples/wal/src")
+    ctx.std.fs.copy(root + "/examples/wal/Loom.toml", work + "/examples/wal/Loom.toml")
+    source = ctx.std.fs.read_to_string(root + "/" + _WAL_SOURCE)
+    compiler, gcc, emulator = [root_path(cwd, arg) for arg in args[-len(_WAL_NATIVE_INPUTS):]]
+    cli = [compiler]
+    if len(args) > len(_WAL_NATIVE_INPUTS):
+        cli = [root_path(cwd, args[0]), "run", "--dir", ".", compiler]
+    arm_link = [gcc, "-static"]
+    sysroot = ctx.std.env.var("WAL_ARM_SYSROOT")
+    if sysroot:
+        arm_link.append("--sysroot=" + root_path(cwd, sysroot))
+    # Invert one expected outcome at a time. A constant success stub or
+    # a missing short-circuit operand must fail the corresponding control.
+    variants = [source]
+    for case in _WAL_CASES:
+        _require(len(source.split(case)) == 2, "missing or repeated WAL case: " + case)
+        variants.append(source.replace(case, "!" + case))
+    for index, text in enumerate(variants):
+        ctx.std.fs.write(work + "/" + _WAL_SOURCE, text)
+        expected = 0 if index == 0 else _WAL_MISMATCH
+        for target, linker, runner in [(_WAL_X86, ["cc"], []), (_WAL_ARM, arm_link, [emulator])]:
+            for flags in [[], ["--no-opt"]]:
+                name = target + ("-plain" if flags else "-opt") + "-" + str(index)
+                obj = name + ".o"
+                capture(ctx, cli[0], cli[1:] + ["emit", "examples/wal", "--emit", "object", "--target", target, "-o", obj] + flags, work)
+                capture(ctx, linker[0], linker[1:] + [obj, "-o", name], work)
+                run = command(ctx, "timeout", [_WAL_NATIVE_TIMEOUT] + runner + ["./" + name], work)
+                result = run.stdout("piped").stderr("piped").spawn().wait_with_output()
+                _require(result.status.code == expected and not result.stderr and not result.stdout,
+                         "WAL case %s expected %d, got %s %s" % (name, expected, result.status, result.stderr))
+                ctx.std.io.stdout.write("%s exit=%d object=%s executable=%s\n" % (
+                    name, expected, _file_hash(ctx, work + "/" + obj), _file_hash(ctx, work + "/" + name),
+                ))
+    return 0
+
+wal_native = task(
+    kind = "wal-native", group = ["manuscript"],
+    summary = "Execute all WAL branches and their negative controls on x86-64 and AArch64 Linux",
+    implementation = _wal_native, args = {"tool_args": args.trailing_var_args(description = _WAL_NATIVE_USAGE)},
+)
+
 _STAGE_PACKAGE = "packages/vesper-stage2"
 _STAGE_SEED = "bootstrap/stage2-seed/stage2.wasm"
 _WIDE_HEAP = "VESPER_STAGE2_HEAP_PAGES=262144"
