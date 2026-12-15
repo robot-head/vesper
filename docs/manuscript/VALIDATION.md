@@ -1,5 +1,9 @@
 # Manuscript publication checks
 
+## Chapter 1 register declarations (#7802)
+
+**Owner review requested** for the tracker and validation changes. CLI509 (`5a92b80d6becb47aa901b3fb900297f949afd2c84bc7da0df6a3413f2eec7f13`) passed the resume extraction and controls in 33.5s. The checks cover empty and mixed word, f32, f64 and i128 lanes, fresh identifiers, typed readback, initial cache sentinels and ordinary publication. A scratch export forcing the graph path built 1,718 functions in the native library and exposed `Body__declare_registers` in the symbol table. Repeat the controls through `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`. The general initialization proof is outstanding.
+
 ## Chapter 1 park dispatch (#7802)
 
 **Owner review requested** for the matrix, tracker and evidence. The CLI431 session extraction passed replay of all 230 roots (128 and 102), including the dependency on the generated `session_park_emit_v2$fuel`. Native `vesper proof-audit` on the eight new `ArenaDispatch.lean` roots replayed 7,199 declarations with only `propext`, `Classical.choice` and `Quot.sound`. `park_ready` covers both buffer modes and all three response tests during emission. Establishing the initial conditions at all reachable call sites and executing the emitted instructions remain open.
