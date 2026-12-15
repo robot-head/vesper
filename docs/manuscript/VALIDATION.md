@@ -1,5 +1,25 @@
 # Manuscript publication checks
 
+## Chapter 1 builder replay and binder hygiene (#7802)
+
+**Owner review requested** for the two Typst evidence rows and this record.
+On `56feec1dc` the 52 selected `wasm_seed_package_io` tests passed (88
+filtered). The selection covered the contributor tests added on the branch,
+including `dynamic_slice_order_stays_in_the_proving_branch`. Rerun with
+`cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- --test-threads=1`
+to include the other tests too.
+
+With the composed CLI from `de7b896a9` (SHA-256
+`94e11235366384feb465ba6a481001be75e8758b5fab4bba3ea57d24d1c6fbb8`)
+and the native test compiler, `cargo +1.100.0 test --locked -p vesper-cli-tests --test verify_extract_cli -- lean_monad_binder_does_not_capture_parameters_or_fields --exact`
+passed. The bootstrap run using the earlier CLI and the tree at
+`56feec1dc` failed at the byte comparison. The task now reports both core
+hashes before failing on a mismatch and still requires `cmp` to succeed.
+The builder proof split passed the import closure and ownership checks
+in `aspect manuscript test`. Full replay and fixed-point verification
+remain independent checks. Typst produced a 362-page review PDF and
+`qpdf --check` found no syntax or stream encoding errors.
+
 ## Chapter 1 scalar plan operations (#7802)
 
 **Owner review requested** for the Typst matrix, tracker and validation record.

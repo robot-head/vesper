@@ -225,6 +225,9 @@ _WASM_PLAN = "packages/vesper-wasm-backend/src/plan.ves"
 _BLOCK_RUN = "packages/vesper-egraph/proofs/BlockRun.lean"
 _ARENA_MODULE_NAME = "ArenaCorrespondence"
 _RESUME_PROOFS = "ArenaResumeProofs"
+_TRANSFER_PROOFS = "ArenaTransferProofs"
+_SCALAR_PROOFS = "ArenaScalarProofs"
+_SESSION_PROOFS = "ArenaSessionProofs"
 _INTERNER_PROOFS = "ArenaInternerProofs"
 _PARSER_PROOFS = "ArenaParserProofs"
 _EVENT_PROOFS = "ArenaEventProofs"
@@ -332,7 +335,10 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/LookupClause.lean",
         "packages/vesper-egraph/proofs/LookupPreservation.lean",
     ],
-    _RESUME_PROOFS: [
+    # The correspondence sections in these files also depend on the
+    # optimizer. Keep them downstream of the raw builder theorems.
+    _RESUME_PROOFS: [],
+    _TRANSFER_PROOFS: [
         "packages/vesper-egraph/proofs/ArenaResumption.lean",
         "packages/vesper-egraph/proofs/ArenaParameters.lean",
         "packages/vesper-egraph/proofs/ArenaBuilder.lean",
@@ -344,11 +350,15 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/ArenaGuard.lean",
         "packages/vesper-egraph/proofs/ArenaBranch.lean",
         "packages/vesper-egraph/proofs/ArenaConversion.lean",
+    ],
+    _SCALAR_PROOFS: [
         "packages/vesper-egraph/proofs/ArenaVariables.lean",
         "packages/vesper-egraph/proofs/ArenaRehash.lean",
         "packages/vesper-egraph/proofs/ArenaTemporaries.lean",
         "packages/vesper-egraph/proofs/ArenaResolver.lean",
         "packages/vesper-egraph/proofs/ArenaPlanned.lean",
+    ],
+    _SESSION_PROOFS: [
         "packages/vesper-egraph/proofs/ArenaSession.lean",
         "packages/vesper-egraph/proofs/ArenaExit.lean",
         "packages/vesper-egraph/proofs/ArenaCompletion.lean",
@@ -7253,14 +7263,32 @@ def _arena_proof_imports(name, extraction, proof_imports):
         _EDITOR_PROOFS: [_EVENT_PROOFS],
         _INFIX_PROOFS: [_EVENT_PROOFS],
         _PRESERVATION_PROOFS: [_ARENA_MODULE_NAME, _PARSER_PROOFS],
-        _RESUME_PROOFS: [_ARENA_MODULE_NAME, _RESUME_MODULE],
+        _TRANSFER_PROOFS: [_RESUME_MODULE],
+        _RESUME_PROOFS: [_ARENA_MODULE_NAME, _TRANSFER_PROOFS],
+        _SCALAR_PROOFS: [_TRANSFER_PROOFS],
+        _SESSION_PROOFS: [_TRANSFER_PROOFS],
     }.get(name, [_ARENA_MODULE_NAME])
+
+def _arena_families(ctx, root):
+    families = {name: [ctx.std.fs.read_to_string(root + "/" + path) for path in paths]
+                for name, paths in _ARENA_PROOFS.items()}
+    # Partition only at the existing top-level namespace boundary. Include
+    # each byte exactly once and check ownership against the whole inventory.
+    transfer = []
+    for text in families[_TRANSFER_PROOFS]:
+        raw, marker, bridge = text.partition("\nnamespace Vesper.ArenaCorrespondence\n")
+        if marker:
+            _require(raw.rstrip().endswith("end Resumption.Vesper.Transfer"), "Unclosed builder namespace")
+            families[_RESUME_PROOFS].append(marker + bridge)
+        transfer.append(raw)
+    families[_TRANSFER_PROOFS] = transfer
+    return families
 
 def _compile_arena_inputs(ctx, root, artifacts, modules, spec, proof, audits):
     families = {}
     _require(_RESUME_MODULE not in modules, "Duplicate continuation module")
     modules[_RESUME_MODULE] = struct(tree = artifacts, relative = _RESUME_LEAN, imports = [])
-    for name, paths in _ARENA_PROOFS.items():
+    for name, sources in _arena_families(ctx, root).items():
         imports = _arena_proof_imports(name, spec.module, proof.imports)
         if name == _ARENA_MODULE_NAME:
             parts = ["import " + _INTERNER_PROOFS, ctx.std.fs.read_to_string(root + "/" + spec.proof)]
@@ -7268,7 +7296,7 @@ def _compile_arena_inputs(ctx, root, artifacts, modules, spec, proof, audits):
             parts = ["import " + dep for dep in imports]
         if name == _PARSER_PROOFS:
             parts.append(string_view(ctx, root))
-        parts.extend([ctx.std.fs.read_to_string(root + "/" + path) for path in paths])
+        parts.extend(sources)
         families[name] = parts
         _require(name not in modules, "Duplicate arena proof module " + name)
         ctx.std.fs.write(artifacts + "/" + name + ".lean", "\n".join(parts))
@@ -7354,8 +7382,7 @@ def _test_audit_roots(ctx, work):
         _require(error != None, "Incomplete or repeated arena audit accepted")
     error, _ = catch(_proof_owners, sources | {"Top": [first, second]}, names)
     _require(error != None, "Duplicate arena declaration accepted")
-    actual = {name: [ctx.std.fs.read_to_string(ctx.std.env.aspect_root_dir() + "/" + path) for path in paths]
-              for name, paths in _ARENA_PROOFS.items()}
+    actual = _arena_families(ctx, ctx.std.env.aspect_root_dir())
     actual[_ARENA_MODULE_NAME].append(ctx.std.fs.read_to_string(
         ctx.std.env.aspect_root_dir() + "/" + _GENERATED[_ARENA_MODULE_NAME].proof,
     ))
@@ -7366,6 +7393,10 @@ def _test_audit_roots(ctx, work):
     extraction = _GENERATED[_ARENA_MODULE_NAME].module
     families = {name: struct(imports = _arena_proof_imports(name, extraction, [extraction])) for name in _ARENA_PROOFS}
     families[extraction] = struct(imports = [])
+    families[_RESUME_MODULE] = struct(imports = [])
+    for branch in [_SESSION_PROOFS, _SCALAR_PROOFS]:
+        _require(sorted(lean_order(families, [branch])) == sorted([_RESUME_MODULE, _TRANSFER_PROOFS, branch]),
+                 "Unexpected builder proof imports for " + branch)
     shared = [_INTERNER_PROOFS, _PARSER_PROOFS, extraction]
     for branch in [_EDITOR_PROOFS, _INFIX_PROOFS]:
         _require(sorted(lean_order(families, [branch])) == sorted(shared + [_EVENT_PROOFS, branch]),
@@ -14741,6 +14772,11 @@ def _bootstrap_evidence(ctx):
         "run", "--dir", root + "::.", "--dir", chain + "::/out",
         "--env", _WIDE_HEAP, "--argv0", "stage2", stage, "packages/vesper-cli", "/out/cli_wasm_core.wasm", "main",
     ], chain)
+    _require(ctx.std.fs.exists(rebuilt), "Fixed-point compiler did not produce the CLI core")
+    supplied_hash = _file_hash(ctx, core)
+    rebuilt_hash = _file_hash(ctx, rebuilt)
+    _require(supplied_hash == rebuilt_hash,
+             "CLI core mismatch between supplied %s and fixed-point %s" % (supplied_hash, rebuilt_hash))
     capture(ctx, "cmp", [core, rebuilt], chain)
     capture(ctx, wac, ["plug", rebuilt, "--plug", receipt, "-o", composed], chain)
     inputs = {
