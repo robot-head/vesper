@@ -28,6 +28,7 @@ pub use self::crypto_path::{
 };
 use self::recovery::RecoveryError;
 use self::channel::{Channel, Progress, ChannelError};
+use @vesper/warp::PktType;
 pub use self::packet::{plain_packet, short_packet, stream_packet};
 pub use self::space::{
     ack_frame, ack_sent, ack_delivered, boundary, receive_space_new, receive_space_with_cipher,
@@ -651,7 +652,7 @@ pub fn quic_tls_server_flight(
     authenticate_server(
         inout tls,
         in flight,
-        false,
+        ServerAuthentication::PinnedLeaf,
         in trust,
         in trusted_der,
         in trusted_key,
@@ -713,7 +714,7 @@ pub fn quic_tls_verified_with_store(
     authenticate_server(
         inout tls,
         in flight,
-        true,
+        ServerAuthentication::TrustedChain,
         in trust,
         in "".as_bytes(),
         in "".as_bytes(),
@@ -725,10 +726,74 @@ pub fn quic_tls_verified_with_store(
     )
 }
 
+// The caller owns the trust policy and must scope session tickets to it.
+// A resumed handshake authenticates with the ticket instead of a certificate.
+pub fn channel_verify_with_store(
+    inout c: Channel,
+    inout tls: QuicTls,
+    in trust: TrustStore,
+    now_secs: u64
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WireError],
+    Fail[TransportParameterError],
+    Fail[HandshakeError],
+    Fail[RecoveryError],
+    Fail[ChannelError]
+] {
+    let handshake_problem = handle Fail[HandshakeError] in {
+        let params_problem = handle Fail[TransportParameterError] in {
+            let wire_problem = handle Fail[WireError] in {
+                self::channel::require(
+                    c.progress == Progress::VerifyServer && !tls.server,
+                    ChannelError::ChannelPhase
+                );
+                let finished = authenticate_server(
+                    inout tls,
+                    in c.handshake.frames.crypto.as_slice(),
+                    ServerAuthentication::ScheduledChain,
+                    in trust,
+                    in "".as_bytes(),
+                    in "".as_bytes(),
+                    now_secs,
+                    in c.peer.as_slice(),
+                    in c.original.as_slice(),
+                    c.path.retried,
+                    in c.path.retry_scid.as_slice()
+                );
+                self::channel::offer(inout c.path, PktType::Handshake, in finished.as_slice());
+                c.progress = Progress::AttachApplication;
+                Option::None[WireError]()
+            } with {
+                return v => v,
+                raise(e, _) => Option::Some(e),
+            };
+            self::closing::wire_failure(inout c, wire_problem);
+            Option::None[TransportParameterError]()
+        } with {
+            return v => v,
+            raise(e, _) => Option::Some(e),
+        };
+        self::closing::params_failure(inout c, params_problem);
+        Option::None[HandshakeError]()
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    };
+    self::closing::tls_failure(inout c, handshake_problem);
+}
+
+copy enum ServerAuthentication {
+    PinnedLeaf,
+    TrustedChain,
+    ScheduledChain
+}
+
 fn authenticate_server(
     inout tls.{session, cipher, phase, scalar, transcript, alpn, peer_params, hs, traffic}: QuicTls,
     in flight: Slice[u8],
-    verify_chain: bool,
+    authentication: ServerAuthentication,
     in trust: TrustStore,
     in trusted_der: Slice[u8],
     in trusted_key: Slice[u8],
@@ -781,6 +846,7 @@ fn authenticate_server(
         let cert = next_message(in flight, inout at);
         let mut spans = ChunkSeq::new[u64]();
         let der = parse_chain(in cert.as_slice(), inout spans);
+        let verify_chain = authentication != ServerAuthentication::PinnedLeaf;
         if !verify_chain && !ct_eq(in der.as_slice(), in trusted_der) {
             Fail::raise(HandshakeError::UntrustedCertificate);
         }
@@ -815,7 +881,13 @@ fn authenticate_server(
                 cv.scheme
             );
             if key.try_get(0) == Option::None {
-                quic_tls_close(inout tls);
+                // Only the scheduled path still needs the handshake keys
+                // to send and authenticate CONNECTION_CLOSE retransmissions.
+                if authentication == ServerAuthentication::ScheduledChain {
+                    erase(inout tls.hs.master);
+                } else {
+                    quic_tls_close(inout tls);
+                }
                 Fail::raise(HandshakeError::UntrustedCertificate);
             }
         } else {
@@ -1048,36 +1120,50 @@ pub fn channel_accept(
     Fail[SpaceError],
     Fail[ChannelError]
 ] {
-    self::channel::require(
-        c.progress == Progress::AcceptClient && tls.server && tls.phase == Phase::TlsClosed,
-        ChannelError::ChannelPhase
-    );
-    let mut initial = ChunkSeq::new[u8]();
-    let mut flight = ChunkSeq::new[u8]();
-    self::channel::server_parameters(in c, in local);
-    let scheme = server_scheme(signature);
-    let mut transcript = ChunkSeq::new[u8]();
-    let peer = server_offer(in c, tls.cipher, in alpn, scheme, inout transcript);
-    if peer.share.try_get(0) == Option::None {
-        self::channel::request_share(inout c, tls.cipher, peer.group);
-        return;
-    }
-    let session = session_new();
-    tls = answer_client(
-        tls.cipher,
-        sink session,
-        in peer,
-        in transcript.as_slice(),
-        in alpn,
-        in local,
-        in c.peer.as_slice(),
-        in chain,
-        scheme,
-        in key,
-        inout initial,
-        inout flight
-    );
-    self::channel::queue_server(inout c, in tls, in initial, in flight);
+    let params_problem = handle Fail[TransportParameterError] in {
+        let wire_problem = handle Fail[WireError] in {
+            self::channel::require(
+                c.progress == Progress::AcceptClient && tls.server && tls.phase == Phase::TlsClosed,
+                ChannelError::ChannelPhase
+            );
+            let mut initial = ChunkSeq::new[u8]();
+            let mut flight = ChunkSeq::new[u8]();
+            self::channel::server_parameters(in c, in local);
+            let scheme = server_scheme(signature);
+            let mut transcript = ChunkSeq::new[u8]();
+            let peer = server_offer(in c, tls.cipher, in alpn, scheme, inout transcript);
+            if peer.share.try_get(0) == Option::None {
+                self::channel::request_share(inout c, tls.cipher, peer.group);
+            } else {
+                let session = session_new();
+                tls = answer_client(
+                    tls.cipher,
+                    sink session,
+                    in peer,
+                    in transcript.as_slice(),
+                    in alpn,
+                    in local,
+                    in c.peer.as_slice(),
+                    in chain,
+                    scheme,
+                    in key,
+                    inout initial,
+                    inout flight
+                );
+                self::channel::queue_server(inout c, in tls, in initial, in flight);
+            }
+            Option::None[WireError]()
+        } with {
+            return v => v,
+            raise(e, _) => Option::Some(e),
+        };
+        self::closing::wire_failure(inout c, wire_problem);
+        Option::None[TransportParameterError]()
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    };
+    self::closing::params_failure(inout c, params_problem);
 }
 
 copy enum ResumeDecision {
@@ -1150,6 +1236,50 @@ pub fn channel_resume(
     Fail[ChannelError],
     Fail[TicketError]
 ] {
+    let mut accepted = false;
+    let params_problem = handle Fail[TransportParameterError] in {
+        let wire_problem = handle Fail[WireError] in {
+            accepted = resume_channel_offer(
+                inout c,
+                inout tls,
+                inout ticket,
+                in prefs,
+                in local,
+                now_ms
+            );
+            Option::None[WireError]()
+        } with {
+            return v => v,
+            raise(e, _) => Option::Some(e),
+        };
+        self::closing::wire_failure(inout c, wire_problem);
+        Option::None[TransportParameterError]()
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    };
+    self::closing::params_failure(inout c, params_problem);
+    accepted
+}
+
+fn resume_channel_offer(
+    inout c: Channel,
+    inout tls: QuicTls,
+    inout ticket: Ticket,
+    in prefs: Preferences,
+    in local: Slice[u8],
+    now_ms: u64
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WireError],
+    Fail[TransportParameterError],
+    Fail[HandshakeError],
+    Fail[RecoveryError],
+    Fail[SpaceError],
+    Fail[ChannelError],
+    Fail[TicketError]
+] {
     self::channel::require(
         c.progress == Progress::AcceptClient && tls.server && tls.phase == Phase::TlsClosed,
         ChannelError::ChannelPhase
@@ -1197,7 +1327,7 @@ pub fn channel_resume(
         return false;
     }
     if selected == ResumeDecision::RejectBinder {
-        c.progress = Progress::ChannelDone;
+        self::closing::reject_binder(inout c);
         Fail::raise(TicketError::InvalidTicketBinder);
     }
     self::channel::queue_server(inout c, in tls, in initial, in flight);

@@ -20,7 +20,7 @@ use self::params::MIN_UDP_PAYLOAD;
 use @vesper/crypto::{CryptoError, Size, zeros};
 use @vesper/warp::{
     AckErr, PktType, FrameErr, HdrErr, RecErr, RecvErr, TimeoutOut, Parsed, header_parse,
-    header_write_retry
+    header_write_retry, frame_encode, FrameW, Sp, AckRange
 };
 use @vesper/warp-crypto::{
     Cipher, SealerSt, WcErr, sealer_new, retry_integrity_tag, verify_retry_integrity
@@ -385,6 +385,9 @@ pub fn crypto_path_receive(
         Fail::raise(RecoveryError::InvalidRecoverySpace);
     }
     let opened = receive_long(inout rx, in secret, inout packet, in dcid, now_ns);
+    if rx.peer_close != Option::None {
+        return 0;
+    }
     let end = opened.header_len +% opened.payload_len;
     receiver_packet(inout frames, in packet[opened.header_len..end]);
     crypto_path_feedback(inout path, rx.space, in packet[opened.header_len..end], now_ns)
@@ -582,6 +585,60 @@ pub fn crypto_path_send(
         ),
         _ => Fail::raise(RecoveryError::InvalidRecoverySpace),
     }
+}
+
+// A close packet consumes a fresh packet number but does not arm loss
+// recovery. Retransmission is controlled by the closing timer alone.
+pub fn close_packet(
+    inout tx: Level,
+    in secret: Slice[u8],
+    in dcid: Slice[u8],
+    in scid: Slice[u8],
+    in token: Slice[u8],
+    code: u64,
+    frame_type: u64,
+    pad: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [Ffi[Crypto], Fail[CryptoError], Fail[FrameErr], Fail[HdrErr], Fail[WcErr]] {
+    let frame = FrameW::ConnectionClose {
+        error_code: code,
+        has_frame_type: true,
+        frame_type,
+        reason: Sp { start: 0, len: 0 }
+    };
+    let ranges = ChunkSeq::new[AckRange]();
+    let mut bytes = zeros(MIN_UDP_PAYLOAD);
+    let n = frame_encode(
+        inout bytes.as_slice_mut(),
+        frame,
+        in "".as_bytes(),
+        in "".as_bytes(),
+        in ranges.as_slice()
+    );
+    let pn = tx.next_pn;
+    let info = long_packet(
+        tx.space,
+        in dcid,
+        in scid,
+        in token,
+        in bytes[0..n],
+        pn,
+        WIDTH,
+        0,
+        pad,
+        false,
+        inout dst
+    );
+    tx.next_pn = pn +% 1;
+    protect_for(
+        tx.cipher,
+        inout tx.sealer,
+        in secret,
+        pn,
+        inout dst[0..info.packet_len],
+        info.pn_offset,
+        info.payload_len
+    )
 }
 
 fn acknowledge(

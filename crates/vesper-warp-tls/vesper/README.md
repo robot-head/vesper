@@ -73,7 +73,7 @@ performs this handoff.
   At `VerifyServer`, call `channel_verify` with the trusted root and
   current Unix time in seconds. Use `channel_verify_with_store` with a
   borrowed `TrustStore` for multiple roots or required CRLs. Only successful
-  verification queues client Finished. Discard a failed handshake. Scope
+  verification queues client Finished. Scope
   the client ticket cache to that trust policy, including the revocation
   lists. A resumed handshake authenticates by PSK without a fresh chain.
 - Drain `channel_send` into an MTU-sized buffer until it returns zero.
@@ -81,6 +81,15 @@ performs this handoff.
   Initial and Handshake have distinct reassembly, ACK and packet number
   state. Server sends before address validation reserve up to one MTU
   against a budget of three times the authenticated bytes received.
+- On `ChannelFailed`, read the channel's `failure` record. Never attach
+  application keys. Negotiation and verification errors retain their typed
+  result and queue a protected CONNECTION_CLOSE. Use
+  `closing::channel_close` for an explicit transport failure. Keep servicing
+  sends, receives and the timer until `failure.phase` is `Terminated`.
+  A closing peer answers authenticated retransmissions at most once per
+  PTO, without granting credit for duplicates. A draining peer stays
+  silent. Both states expire after three PTOs. Dispose of the channel
+  and TLS state at expiry.
 - At `AttachApplication` on the client, retain the channel and TLS
   state while installing 1-RTT keys. Continue to schedule Handshake
   retransmissions until the client receives HANDSHAKE_DONE. Then call

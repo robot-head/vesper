@@ -508,7 +508,7 @@ mod wire;
 mod interop {
     use super::*;
     use vesper_prism_h3::endpoint::{
-        Cipher, ClientHandshake, ScheduledTransport, SessionTicket, binding as tls,
+        Cipher, ClientHandshake, ConnectionPhase, ScheduledTransport, SessionTicket, binding as tls,
     };
     use wire::{ALPN, CLIENT, HISTORY, MS, MTU, NAME, ORIGINAL, PKT_QUEUE, RTT_NS, Wire};
 
@@ -567,6 +567,30 @@ mod interop {
         fn transmit(&mut self, n: usize, at: Instant) {
             self.wire.transfer(&mut self.packet[..n], !self.server);
             self.peer.recv(at, self.address, &self.packet[..n]);
+        }
+
+        fn reject_certificate(&mut self, path: &mut tls::Channel, state: &tls::QuicTls) {
+            const BAD_CERTIFICATE: u8 = 42;
+            assert_eq!(path.as_ref().progress(), tls::Progress::ChannelFailed);
+            assert_eq!(path.as_ref().failure().phase, ConnectionPhase::Closing);
+            let len = tls::channel_send(path, state, self.now, &mut self.packet).unwrap();
+            assert!(len > 0);
+            self.transmit(len as usize, self.base + Duration::from_nanos(self.now));
+            let conn = &mut self.peer.conn.as_mut().unwrap().1;
+            assert!(conn.is_closed());
+            while let Some(event) = conn.poll() {
+                if let quinn_proto::Event::ConnectionLost {
+                    reason: quinn_proto::ConnectionError::ConnectionClosed(close),
+                } = event
+                {
+                    assert_eq!(
+                        close.error_code,
+                        quinn_proto::TransportErrorCode::crypto(BAD_CERTIFICATE)
+                    );
+                    return;
+                }
+            }
+            panic!("missing peer close");
         }
 
         fn establish(
@@ -647,7 +671,7 @@ mod interop {
                             if let Err(e) =
                                 tls::channel_verify_with_store(&mut path, &mut tls, store, now)
                             {
-                                assert_eq!(path.as_ref().progress(), tls::Progress::VerifyServer);
+                                self.reject_certificate(&mut path, &tls);
                                 assert!(
                                     ScheduledTransport::from_channel(
                                         tls,
@@ -669,7 +693,8 @@ mod interop {
                     tls::Progress::PollHandshake => {}
                     tls::Progress::AttachApplication
                     | tls::Progress::RetryRequested
-                    | tls::Progress::RetryReady => unreachable!(),
+                    | tls::Progress::RetryReady
+                    | tls::Progress::ChannelFailed => unreachable!(),
                 }
             }
             assert_eq!(path.as_ref().retry_offset() > 0, expect_retry);
@@ -816,6 +841,107 @@ mod interop {
     #[test]
     fn vesper_client_reaches_quinn_server_over_udp() {
         exchange(false, Some(server_config()), None, false);
+    }
+
+    #[test]
+    fn alpn_failure_repeats_the_initial_close_once_per_pto_and_drains() {
+        const ALERT_NO_APPLICATION_PROTOCOL: u64 = 120;
+        const CRYPTO_ERROR: u64 = 0x100;
+        const FRAME_CRYPTO: u64 = 0x06;
+        const QUIET_PERIODS: u64 = 3;
+        let wire = Wire::new();
+        let cipher = Cipher::Aes128Gcm;
+        let mut client = tls::quic_tls_client_with_cipher(
+            cipher,
+            NAME,
+            b"other",
+            &wire::params(CLIENT, false),
+            &mut vec![],
+        )
+        .unwrap();
+        let mut server = tls::channel_listen(cipher);
+        let mut left =
+            tls::channel_new(&client, ORIGINAL, CLIENT, MTU as u64, RTT_NS, HISTORY).unwrap();
+        let mut right =
+            tls::channel_new(&server, ORIGINAL, wire::SERVER, MTU as u64, RTT_NS, HISTORY).unwrap();
+        let now = MS;
+        let mut initial = [0; MTU];
+        let mut packet = [0; MTU];
+        assert_eq!(
+            tls::channel_send(&mut left, &client, now, &mut initial).unwrap(),
+            MTU as u64
+        );
+        wire.transfer(&mut initial, true);
+        tls::channel_receive(&mut right, &mut server, &mut initial.clone(), now).unwrap();
+        let mut chain = tls::server_chain_new();
+        assert!(tls::server_chain_add(&mut chain, SERVER_CERT).unwrap());
+        let mut prefs = tls::preferences_new();
+        assert!(tls::preferences_cipher(&mut prefs, cipher).unwrap());
+        assert!(tls::preferences_protocol(&mut prefs, ALPN).unwrap());
+        assert!(
+            tls::channel_negotiate(
+                &mut right,
+                &mut server,
+                &prefs,
+                &wire::params(wire::SERVER, true),
+                &chain,
+                tls::ServerSignature::EcdsaP256,
+                SERVER_KEY
+            )
+            .is_err()
+        );
+        assert_eq!(right.as_ref().progress(), tls::Progress::ChannelFailed);
+        let code = CRYPTO_ERROR + ALERT_NO_APPLICATION_PROTOCOL;
+        assert_eq!(right.as_ref().failure().code, code);
+        assert!(!tls::channel_close(&mut right, 0, now));
+        let first = tls::channel_send(&mut right, &server, now, &mut packet).unwrap() as usize;
+        assert!(first > 0);
+        let lost = packet[..first].to_vec();
+        let close = right.as_ref().failure();
+        assert_eq!(close.phase, ConnectionPhase::Closing);
+        let pto = close.repeat_ns - now;
+        assert!(pto > 0);
+        assert_eq!(tls::channel_deadline(&right), now + QUIET_PERIODS * pto);
+        let credit = right.as_ref().credit();
+        let repeat = close.repeat_ns;
+        tls::channel_receive(&mut right, &mut server, &mut initial.clone(), repeat - 1).unwrap();
+        assert_eq!(
+            tls::channel_send(&mut right, &server, repeat - 1, &mut packet).unwrap(),
+            0
+        );
+        // Packet numbers alone never authorize a response.
+        let mut damaged = initial;
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(tls::channel_receive(&mut right, &mut server, &mut damaged, repeat).is_err());
+        assert_eq!(
+            tls::channel_send(&mut right, &server, repeat, &mut packet).unwrap(),
+            0
+        );
+        tls::channel_receive(&mut right, &mut server, &mut initial.clone(), repeat).unwrap();
+        assert_eq!(right.as_ref().credit(), credit);
+        let n = tls::channel_send(&mut right, &server, repeat, &mut packet).unwrap() as usize;
+        assert_eq!(n, first);
+        assert_ne!(packet[..n], lost);
+        wire.transfer(&mut packet[..n], false);
+        tls::channel_receive(&mut left, &mut client, &mut packet[..n], repeat).unwrap();
+        assert_eq!(left.as_ref().progress(), tls::Progress::ChannelFailed);
+        let drain = left.as_ref().failure();
+        assert_eq!(drain.phase, ConnectionPhase::PeerDraining);
+        assert_eq!(drain.code, code);
+        assert_eq!(drain.frame_type, FRAME_CRYPTO);
+        assert_eq!(
+            tls::channel_send(&mut left, &client, repeat, &mut packet).unwrap(),
+            0
+        );
+        for (path, keys) in [(&mut left, &mut client), (&mut right, &mut server)] {
+            let end = tls::channel_deadline(path);
+            tls::channel_timeout(path, end).unwrap();
+            assert_eq!(path.as_ref().failure().phase, ConnectionPhase::Terminated);
+            assert_eq!(tls::channel_deadline(path), u64::MAX);
+            assert_eq!(tls::channel_send(path, keys, end, &mut packet).unwrap(), 0);
+            tls::channel_dispose(path);
+            tls::quic_tls_close(keys);
+        }
     }
 
     #[test]

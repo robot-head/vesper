@@ -128,7 +128,7 @@ trait results and erases the keys on drop.
    with a store created by `binding::trust_store_new(require_crls)`.
    Load trusted DER via `trust_store_anchor` and `trust_store_crl`, checking
    each result. With revocation enabled every non-root certificate needs
-   one current signed issuer CRL. Discard the handshake on failure.
+   one current signed issuer CRL.
 3. At `AttachApplication` on the client or `ChannelDone` on the server, call
    `ScheduledTransport::from_channel` with the TLS state, channel, exact
    local parameter bytes, `EndpointConfig` and monotonic time in nanoseconds.
@@ -138,6 +138,15 @@ trait results and erases the keys on drop.
 4. Drain `send` into an MTU-sized buffer until it returns zero. Service
    `timeout` at `deadline()` and drain again. Keep draining after an
    application close to deliver CONNECTION_CLOSE.
+
+On a failed handshake check `channel.as_ref().progress()` before cleanup.
+For `Progress::ChannelFailed`, read `channel.as_ref().failure()` for the
+transport code, offending frame type and closing or draining state. Drain
+`channel_send` even when negotiation or verification returned an error.
+Continue processing datagrams and call `channel_timeout` at
+`channel_deadline` until the state is `ConnectionPhase::Terminated`.
+Release the failed channel with `channel_dispose` and `quic_tls_close`.
+A failed handshake cannot be attached.
 
 The client helper only lends storage for a non-exportable P-256 or P-384
 key between calls. Export ABI v4 permits a borrowed extern handle but
