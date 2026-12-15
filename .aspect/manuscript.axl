@@ -397,6 +397,7 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/ArenaSelect.lean",
         "packages/vesper-egraph/proofs/ArenaTurn.lean",
         "packages/vesper-egraph/proofs/ArenaDispatch.lean",
+        "packages/vesper-egraph/proofs/ArenaPreparedCall.lean",
     ],
     "ArenaClifProofs": [
         "packages/vesper-egraph/proofs/ArenaClif.lean",
@@ -4464,9 +4465,10 @@ def _lookup_module(executable, report):
         proof[len(header):], equations, "end Lookup", "",
     ])
 
+_SCALAR_EMITTER_BODY = "packages/vesper-codegen-scalar/emit/src/body.ves"
 _RESUME_SOURCES = [
     "packages/vesper-codegen-scalar/emit/src/lib.ves",
-    "packages/vesper-codegen-scalar/emit/src/body.ves",
+    _SCALAR_EMITTER_BODY,
     "packages/vesper-codegen-scalar/src/handlers.ves",
     "packages/vesper-cranelift-native/src/api.ves",
     "packages/vesper-cranelift-native/src/codes.ves",
@@ -4971,7 +4973,52 @@ def _completion_path(native):
     seal_all_blocks(inout b);
     builder_finalize(inout b);""" in entry, "Changed session entry completion")
 
+# The unbuffered composition in ArenaPreparedCall uses the identity from
+# preparation, the same builder, and zero arguments. Pin the intervening
+# staging branch too, so a new effect cannot silently enter either path.
+def _park_call_path(body):
+    entry = _resume_part(body, "    fn emit_session_park(", "\n    }")
+    calls = _resume_part(entry, "let prep = session_park_prep_v2(", "let park_join =")
+    _require(calls == """let prep = session_park_prep_v2(
+            inout b,
+            ptr,
+            self.session.ctx,
+            depth,
+            has_buffer,
+            wrapping_i64(staging_offset)
+        );
+        let mut buf_ptr = Value { id: invalid() };
+        if has_buffer {
+            if buf_is_scalar {
+                let v = use_var(inout b, var_at(in self.locals, buf_local));
+                ins_store(inout b, PLAIN, v, prep.staged, 0);
+            } else {
+                buf_ptr = use_var(inout b, var_at(in self.locals, buf_local));
+                self.copy_buf_bytes(inout b, buf_ptr, prep.staged, buf_len);
+            }
+        }
+        let arg0 = if has_buffer { wrapping_i64(buf_len) } else { 0 };
+        let arg1 = if has_buffer {
+            wrapping_i64(staging_offset)
+        } else {
+            0
+        };
+        let em = session_park_emit_v2(
+            inout b,
+            ptr,
+            self.session.park_fn,
+            self.session.ctx,
+            prep.identity,
+            wrapping_i64(op_tag),
+            arg0,
+            arg1,
+            self.session.violation,
+            has_buffer,
+            wrapping_i64(staging_offset)
+        );""", "Changed park preparation, staging or emission")
+
 def _session_text(control, api, codes, builder, emitter, body, native):
+    _park_call_path(body)
     _completion_path(native)
     error, _ = catch(_completion_path, native.replace("scalar, res_kind, val, violation", "false, res_kind, val, violation"))
     _require(error, "Accepted changed return convention")
@@ -9257,6 +9304,16 @@ def _check_resume(ctx, root):
     return adapter
 
 def _test_resume(ctx, root):
+    body = ctx.std.fs.read_to_string(root + "/" + _SCALAR_EMITTER_BODY)
+    _park_call_path(body)
+    for mutation in [
+        body.replace("prep.identity,", "prep.staged,"),
+        body.replace("wrapping_i64(buf_len) } else { 0 }", "wrapping_i64(buf_len) } else { 1 }"),
+        body.replace("let em = session_park_emit_v2(", "create_block(inout b); let em = session_park_emit_v2("),
+        body.replace("if has_buffer {", "if !has_buffer {"),
+    ]:
+        error, _ = catch(_park_call_path, mutation)
+        _require(error, "Accepted a changed park caller")
     adapter = _check_resume(ctx, root)
     for mutation in [
         adapter.replace(_RESUME_CALL, "Ok((event, false))"),
@@ -9979,6 +10036,24 @@ _RESUME_DEPS = {
     _SESSION + "park_ready": [
         _SESSION + "through_response", _SESSION + "route_ready", _SESSION + "park_calls", _SESSION + "emitPark",
         _SESSION + "parkFuel", _RESUME_EMITTED + "session_park_emit_v2" + _ARENA_FUEL,
+    ],
+    _SESSION + "preparation_step": [
+        _SESSION + "single_headroom", _SESSION + "unaryResult", _SESSION + "build_tables", _SESSION + "ready_tables",
+    ],
+    _SESSION + "prep_read": [_SESSION + "preparation_step", _SESSION + "loaded"],
+    _SESSION + "prep_add": [_SESSION + "preparation_step", _SESSION + "added"],
+    _SESSION + "PreservedInput.chain": [_SESSION + "PreservedInput"],
+    _SESSION + "prepare_preserves": [
+        _SESSION + "prep_read", _SESSION + "prep_add", _SESSION + "PreservedInput.chain", _SESSION + "prepare",
+        _SESSION + "address",
+    ],
+    _SESSION + "prepared_call": [
+        _SESSION + "prepare_preserves", _SESSION + "park_exact", _SESSION + "transfer_signature",
+        _RESUME_EMITTED + "session_park_prep_v2" + _ARENA_FUEL,
+    ],
+    _SESSION + "direct_ready": [
+        _SESSION + "prepared_call", _SESSION + "park_ready", _SESSION + "directPark", _SESSION + "directFuel",
+        _SESSION + "fromPreparation",
     ],
     _SESSION + "park_calls": [
         _SESSION + "emitPark", _SESSION + "route", _SESSION + "decodeSignal", _SESSION + "issue",

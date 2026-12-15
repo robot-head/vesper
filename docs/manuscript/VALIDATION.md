@@ -1,5 +1,9 @@
 # Manuscript publication checks
 
+## Chapter 1 preparation to emission (#7802)
+
+**Owner review requested** for the matrix and evidence. Lean 4.35 with the CLI431 session extraction checked `ArenaPreparedCall.lean`. The two kernel replay batches passed 237 roots including all seven new declarations and their required dependencies. `aspect manuscript test` passed in 5.5s with checks that mutate the forwarded identity, unbuffered length, intervening builder effects and staging condition in the scalar caller. The source guard catches caller drift. Lean establishes preservation for both modes and composition of the two extracted helpers on the direct path. The local read and byte copy in the buffered caller, execution and memory validity remain open. Repeat integrated replay via `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`.
+
 ## Chapter 1 register declarations (#7802)
 
 **Owner review requested** for the tracker and validation changes. CLI509 (`5a92b80d6becb47aa901b3fb900297f949afd2c84bc7da0df6a3413f2eec7f13`) passed the resume extraction and controls in 33.5s. The checks cover empty and mixed word, f32, f64 and i128 lanes, fresh identifiers, typed readback, initial cache sentinels and ordinary publication. A scratch export forcing the graph path built 1,718 functions in the native library and exposed `Body__declare_registers` in the symbol table. Repeat the controls through `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`. The general initialization proof is outstanding.
