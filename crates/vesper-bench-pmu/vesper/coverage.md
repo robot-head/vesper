@@ -6,13 +6,13 @@ extended event set. The Vesper benchmark runner can probe Linux events.
 It does not yet replace those observers. The Rust crate still needs the
 benchmark observer traits, libc, the port ABI and the build harness.
 
-The Linux release suite has 39 tests with ignored tests enabled. The
+The Linux release suite has 40 tests with ignored tests enabled. The
 groups below partition that suite. Counts include hardware tests which
 accept an explicit unavailable result. They cannot establish live parity.
 
 | Rust tests | Count | Vesper comparisons and remaining work |
 | --- | ---: | --- |
-| `events::tests` | 6 | Generic encodings, format parsing and bit placement have differential tests and an ABBA measurement. Event name round trips, discovery, alias selection and unavailable reasons still need end-to-end comparisons. |
+| `events::tests` | 7 | Generic encodings, format parsing and bit placement have differential tests and an ABBA measurement. The Vesper parser matches all seven event names, ordered alias lists and core-device classification on fixtures and available sysfs entries. Resolving the selected alias against a device and reporting unavailable reasons still need end-to-end comparisons. |
 | `delta_tests` including `windows` | 5 | Shared delta, busy, exhaustion, ownership, rejected and stale token behavior, failed reads and timing. The scoped gate compares 6,250 boundaries. |
 | `linux::tests` | 4 | Group decoding, window arithmetic and open helpers exist. Compare attribute bytes, independent read fixtures, full-width accounting and partial descriptor cleanup through the provider. |
 | `linux::authority_tests` | 3 | Session guards cover thread ownership, exhaustion and stale authority for direct counters. Paired perf sessions reject reuse on six injected edge failures including disable errors. Actual failed ioctl cleanup still requires a host comparison. |
