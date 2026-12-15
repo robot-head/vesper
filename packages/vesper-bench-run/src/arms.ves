@@ -3,9 +3,14 @@
 // `load_image`) and each arm named as the report names it.
 use @vesper/bench-compile::{Compiled, image_of};
 use @vesper/bench-kernel::{Kernel, KernelError, load_linked, unload};
+use @vesper/bench-pmu::{PerfGroup, perf_group_close, perf_linux};
+use @vesper/tool-bench-kit::options::Provider;
 use @vesper/tool-bench-kit::options::Options;
 use @vesper/tool-answer::{Span, as_u64, member};
 use self::errors::kernel_error_text;
+use self::pmu::{
+    Reason, Unavailable, open_group, open_rdpmc, unavailable, write_unavailable_outcome
+};
 use self::run::run_time;
 use self::timed::{ArmInfo, KernelStats, extras_new};
 use self::Outcome;
@@ -104,7 +109,9 @@ pub copy enum Timed {
     TimedDone,
     BaselineNotLoaded,
     CandidateNotLoaded,
-    TimedFailed
+    TimedFailed,
+    // The counters opened but the observed run is not ported yet.
+    ObservedNotPorted
 }
 
 // Load both kernels, measure them and render the report into `outcome`.
@@ -115,7 +122,7 @@ pub fn measure_arms(
     in baseline_label: Slice[u8],
     inout outcome: Outcome,
     inout error: ChunkSeq[u8]
-) -> Timed eff [Ffi[BenchImage], Ffi[StdProcess]] {
+) -> Timed eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[StdFs], Ffi[PerfSys]] {
     let baseline = match load_arm(in base, inout error) {
         Option::Some(k) => k,
         Option::None => return Timed::BaselineNotLoaded,
@@ -127,6 +134,28 @@ pub fn measure_arms(
             return Timed::CandidateNotLoaded;
         },
     };
+    if o.pmu {
+        let mut group = no_group();
+        let mut why = unavailable(Reason::UnsupportedPlatform, in "perf_event_open");
+        if !open_core(o.provider, inout group, inout why) {
+            let _ = unload(sink baseline);
+            let _ = unload(sink candidate);
+            write_unavailable_outcome(
+                o.metric,
+                o.provider,
+                in why,
+                inout outcome.data,
+                inout outcome.text,
+                inout outcome.failure
+            );
+            outcome.has_failure = true;
+            return Timed::TimedDone;
+        }
+        perf_group_close(group);
+        let _ = unload(sink baseline);
+        let _ = unload(sink candidate);
+        return Timed::ObservedNotPorted;
+    }
     let base_info = arm_info(in base, in baseline_label);
     let cand_info = arm_info(in cand, in o.path.as_slice());
     if run_time(
@@ -144,4 +173,26 @@ pub fn measure_arms(
     } else {
         Timed::TimedFailed
     }
+}
+
+fn no_group() -> PerfGroup {
+    PerfGroup { leader_fd: -1, member_fd: -1, id0: 0, id1: 0, last_errno: 0 }
+}
+
+// `open_core`: the counters of the requested provider, or why not. Only
+// the group provider opens here; RDPMC and kpc are unsupported on this host
+// or not ported yet.
+fn open_core(
+    provider: Provider,
+    inout group: PerfGroup,
+    inout why: Unavailable
+) -> bool eff [Ffi[PerfSys]] {
+    if provider == Provider::ProviderGroup {
+        return open_group(inout group, inout why);
+    }
+    if provider == Provider::ProviderRdpmc {
+        return open_rdpmc(inout group, inout why);
+    }
+    why = unavailable(Reason::UnsupportedPlatform, in "kpc");
+    false
 }

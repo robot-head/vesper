@@ -692,41 +692,156 @@ fn make_perf_attr(event_type: u32, config: u64, is_leader: bool) -> PerfEventAtt
     }
 }
 
-pub fn perf_group_open(sys_perf_event_open: i64) -> Option[PerfGroup] eff [Ffi[PerfSys]] {
+// Where `perf_group_open_detail` stopped: the operation the Rust crate names
+// in `Unavailable`, with the kernel's errno for the system calls.
+pub const PERF_OP_NONE: u32 = 0;
+pub const PERF_OP_OPEN: u32 = 1;
+pub const PERF_OP_EVENT_ID: u32 = 2;
+pub const PERF_OP_ZERO_ID: u32 = 3;
+pub const PERF_OP_DUPLICATE_IDS: u32 = 4;
+pub const PERF_OP_UNSUPPORTED: u32 = 5;
+pub const PERF_OP_DUPLICATE_EVENT_IDS: u32 = 6;
+
+pub copy struct PerfOpen {
+    pub ok: bool,
+    pub group: PerfGroup,
+    pub operation: u32,
+    pub errno: u32,
+}
+
+fn no_group() -> PerfGroup {
+    PerfGroup { leader_fd: -1, member_fd: -1, id0: 0, id1: 0, last_errno: 0 }
+}
+
+fn open_failed(operation: u32, errno: u32) -> PerfOpen {
+    PerfOpen { ok: false, group: no_group(), operation: operation, errno: errno }
+}
+
+pub fn perf_group_open_detail(sys_perf_event_open: i64) -> PerfOpen eff [Ffi[PerfSys]] {
     let leader_attr = make_perf_attr(0, 0, true);
-    let (fd0, _) = PerfSys::perf_open_syscall(sys_perf_event_open, in leader_attr, 0, -1, -1, 8);
+    let (fd0, e0) = PerfSys::perf_open_syscall(sys_perf_event_open, in leader_attr, 0, -1, -1, 8);
     if fd0 < 0 {
-        return Option::None;
+        return open_failed(PERF_OP_OPEN, e0);
     }
     let lfd = wrapping_i32(fd0);
     let member_attr = make_perf_attr(0, 1, false);
-    let (fd1, _) = PerfSys::perf_open_syscall(sys_perf_event_open, in member_attr, 0, -1, lfd, 8);
+    let (fd1, e1) = PerfSys::perf_open_syscall(sys_perf_event_open, in member_attr, 0, -1, lfd, 8);
     if fd1 < 0 {
         let _ = PerfSys::close(lfd);
-        return Option::None;
+        return open_failed(PERF_OP_OPEN, e1);
     }
     let mfd = wrapping_i32(fd1);
     let mut id0: u64 = 0;
-    let (r0, _) = PerfSys::ioctl_u64(lfd, PerfSys::PERF_IOC_ID, inout id0);
+    let (r0, e2) = PerfSys::ioctl_u64(lfd, PerfSys::PERF_IOC_ID, inout id0);
     if r0 != 0 {
         let _ = PerfSys::close(mfd);
         let _ = PerfSys::close(lfd);
-        return Option::None;
+        return open_failed(PERF_OP_EVENT_ID, e2);
     }
-    let mut id1: u64 = 0;
-    let (r1, _) = PerfSys::ioctl_u64(mfd, PerfSys::PERF_IOC_ID, inout id1);
-    if r1 != 0 || id0 == 0 || id1 == 0 || id0 == id1 {
+    if id0 == 0 {
         let _ = PerfSys::close(mfd);
         let _ = PerfSys::close(lfd);
-        return Option::None;
+        return open_failed(PERF_OP_ZERO_ID, 0);
     }
-    Option::Some(PerfGroup {
-        leader_fd: lfd,
-        member_fd: mfd,
-        id0: id0,
-        id1: id1,
-        last_errno: 0,
-    })
+    let mut id1: u64 = 0;
+    let (r1, e3) = PerfSys::ioctl_u64(mfd, PerfSys::PERF_IOC_ID, inout id1);
+    if r1 != 0 {
+        let _ = PerfSys::close(mfd);
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_EVENT_ID, e3);
+    }
+    if id1 == 0 {
+        let _ = PerfSys::close(mfd);
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_ZERO_ID, 0);
+    }
+    if id0 == id1 {
+        let _ = PerfSys::close(mfd);
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_DUPLICATE_IDS, 0);
+    }
+    PerfOpen {
+        ok: true,
+        group: PerfGroup { leader_fd: lfd, member_fd: mfd, id0: id0, id1: id1, last_errno: 0 },
+        operation: PERF_OP_NONE,
+        errno: 0,
+    }
+}
+
+pub fn perf_group_open(sys_perf_event_open: i64) -> Option[PerfGroup] eff [Ffi[PerfSys]] {
+    let opened = perf_group_open_detail(sys_perf_event_open);
+    if opened.ok {
+        Option::Some(opened.group)
+    } else {
+        Option::None
+    }
+}
+
+// The RDPMC provider's pair: no read format, user-only, the leader pinned,
+// `config1` asking for user-space counter access on AArch64.
+fn make_rdpmc_attr(config: u64, is_leader: bool, config1: u64) -> PerfEventAttr {
+    let flags: u64 = if is_leader { 100 } else { 96 };
+    PerfEventAttr {
+        event_type: 0,
+        size: 64,
+        config: config,
+        sample_period: 0,
+        sample_type: 0,
+        read_format: 0,
+        flags: flags,
+        wakeup_events: 0,
+        bp_type: 0,
+        bp_addr: config1,
+    }
+}
+
+pub fn perf_rdpmc_open_detail(
+    sys_perf_event_open: i64,
+    config1: u64
+) -> PerfOpen eff [Ffi[PerfSys]] {
+    let leader_attr = make_rdpmc_attr(0, true, config1);
+    let (fd0, e0) = PerfSys::perf_open_syscall(sys_perf_event_open, in leader_attr, 0, -1, -1, 8);
+    if fd0 < 0 {
+        return open_failed(PERF_OP_OPEN, e0);
+    }
+    let lfd = wrapping_i32(fd0);
+    let member_attr = make_rdpmc_attr(1, false, config1);
+    let (fd1, e1) = PerfSys::perf_open_syscall(sys_perf_event_open, in member_attr, 0, -1, lfd, 8);
+    if fd1 < 0 {
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_OPEN, e1);
+    }
+    let mfd = wrapping_i32(fd1);
+    let mut id0: u64 = 0;
+    let (r0, e2) = PerfSys::ioctl_u64(lfd, PerfSys::PERF_IOC_ID, inout id0);
+    if r0 != 0 {
+        let _ = PerfSys::close(mfd);
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_EVENT_ID, e2);
+    }
+    let mut id1: u64 = 0;
+    let (r1, e3) = PerfSys::ioctl_u64(mfd, PerfSys::PERF_IOC_ID, inout id1);
+    if r1 != 0 {
+        let _ = PerfSys::close(mfd);
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_EVENT_ID, e3);
+    }
+    if id0 == 0 || id1 == 0 {
+        let _ = PerfSys::close(mfd);
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_ZERO_ID, 0);
+    }
+    if id0 == id1 {
+        let _ = PerfSys::close(mfd);
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_DUPLICATE_EVENT_IDS, 0);
+    }
+    PerfOpen {
+        ok: true,
+        group: PerfGroup { leader_fd: lfd, member_fd: mfd, id0: id0, id1: id1, last_errno: 0 },
+        operation: PERF_OP_NONE,
+        errno: 0,
+    }
 }
 
 pub fn perf_group_enable(in g: PerfGroup) -> bool eff [Ffi[PerfSys]] {
@@ -791,4 +906,9 @@ pub fn perf_page_close(sink p: PerfPage) eff [Ffi[PerfSys]] {
 
 pub fn perf_page_read_seqlock(in p: PerfPage, raw_pmc: u64, is_aarch64: bool) -> PageReading {
     read_perf_page_once(in p.data.as_slice(), raw_pmc, is_aarch64)
+}
+
+// Whether this build of the library reaches the Linux perf interface.
+pub fn perf_linux() -> bool {
+    true
 }
