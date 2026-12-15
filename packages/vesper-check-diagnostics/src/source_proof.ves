@@ -28,6 +28,7 @@ use @vesper/sundance::terms::{
 };
 use @vesper/sundance::word_proof::{opposite};
 use self::source_contracts::{Decision, named, base, before, after, storage};
+use self::update_transfer::{update_competes, update_shared_prefix, update_same_version};
 
 const SET: Str = "=";
 const WRAP_ADD: Str = "wrapping_add";
@@ -2236,6 +2237,106 @@ fn constrain_call(
     Option::Some(true)
 }
 
+copy struct ContractLoan {
+    slot: u64,
+    first: u64,
+    count: u64,
+    writes: bool
+}
+
+fn separate_loans(in path: ChunkSeq[u64], prior: ContractLoan, next: ContractLoan) -> bool {
+    let mut overlap = update_competes(prior.slot, next.slot, prior.writes, next.writes);
+    for i in 0..prior.count {
+        if !overlap || i == next.count {
+            break;
+        }
+        let left = match path.try_get(prior.first +% i) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let right = match path.try_get(next.first +% i) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        overlap = update_shared_prefix(overlap, left, right);
+    }
+    ! overlap
+}
+
+// Resolve every direct argument place in the same frame before assuming
+// any postcondition. A computed input occupies its own temporary. An
+// exclusive argument must still name the version read before evaluating
+// the remaining arguments.
+fn call_places(
+    in a: Ast,
+    inout p: Prover,
+    in fr: Frame,
+    args: u32,
+    in old: ChunkSeq[Local],
+    in moved: ChunkSeq[bool]
+) -> bool {
+    let mut loans = ChunkSeq::new[ContractLoan]();
+    let mut path = ChunkSeq::new[u64]();
+    for i in 0..old.len() {
+        let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, args, i))) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let writes = moved.try_get(i).unwrap_or(true);
+        let mut steps = ChunkSeq::new[Step]();
+        let root = place_root(in a, arg.expr, inout steps);
+        if root == none() && !writes {
+            continue;
+        }
+        let slot = lookup(in fr.locals, root);
+        let mut value = match fr.locals.try_get(slot) {
+            Option::Some(l) => l.val,
+            Option::None => return false,
+        };
+        let first = path.len();
+        for j in 0..steps.len() {
+            let step = match steps.try_get(j) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            let index = kid_index(in p, value, step);
+            value = kid(in p, value, index);
+            if value.kind == V_UNKNOWN {
+                return false;
+            }
+            path.push(index);
+        }
+        if writes {
+            let saved = match old.try_get(i) {
+                Option::Some(l) => l.val,
+                Option::None => return false,
+            };
+            if !update_same_version(
+                saved.kind,
+                saved.width,
+                saved.at,
+                value.kind,
+                value.width,
+                value.at
+            ) {
+                return false;
+            }
+        }
+        let next = ContractLoan { slot: slot, first: first, count: steps.len(), writes: writes };
+        for j in 0..loans.len() {
+            let prior = match loans.try_get(j) {
+                Option::Some(l) => l,
+                Option::None => return false,
+            };
+            if !spend(inout p) || !separate_loans(in path, prior, next) {
+                return false;
+            }
+        }
+        loans.push(next);
+    }
+    true
+}
+
 fn call_value(
     in a: Ast,
     inout p: Prover,
@@ -2278,6 +2379,7 @@ fn call_value(
     }
     let mut old = ChunkSeq::new[Local]();
     let mut moved = ChunkSeq::new[bool]();
+    let mut writes = false;
     for i in 0..count {
         let pm = match a.params.get(idx_from_raw[ParamNode](list_at(in a, f.params, i))) {
             Option::Some(v) => v,
@@ -2296,6 +2398,7 @@ fn call_value(
         }
         let mut value = unknown();
         if pm.pass == TyPass::Inout {
+            writes = true;
             value = read_place(in a, in p, in fr, arg.expr);
         } else {
             value = evaluate(in a, inout p, inout fr, in entry, arg.expr, s, depth);
@@ -2309,6 +2412,9 @@ fn call_value(
         }
         old.push(Local { name: pm.name, val: value });
         moved.push(pm.pass == TyPass::Inout);
+    }
+    if writes && !call_places(in a, inout p, in fr, e.c, in old, in moved) {
+        return unknown();
     }
     // Every precondition sees the same snapshot of the arguments.
     for i in 0..count {
@@ -2852,4 +2958,76 @@ fn method_contract(in a: Ast) -> bool {
         }
     }
     false
+}
+
+test {
+    use @vesper/ast::lower::{lower_source};
+
+    fn source_proved(in src: Str) -> bool {
+        let a = lower_source(in src).ast;
+        match prove_module(in a) {
+            Decision::ContractVerified => true,
+            _ => false,
+        }
+    }
+
+    fn test_exclusive_loans_resolve_to_disjoint_slots() -> bool {
+        !source_proved(
+            in "fn set(inout a: u8 ~> { n: u8 | n == 1 }, inout b: u8 ~> { n: u8 | n == 2 }) { a = 1; b = 2; } fn main() -> { n: u8 | n == 2 } { let mut x = 0u8; set(inout x, inout x); x }"
+        )
+            && source_proved(
+                in "fn set(inout a: u8 ~> { n: u8 | n == 1 }, inout b: u8 ~> { n: u8 | n == 2 }) { a = 1; b = 2; } fn main() -> { n: u8 | n == 2 } { let mut x = 0u8; let mut y = 0u8; set(inout x, inout y); y }"
+            )
+            && !source_proved(
+                in "struct Pair { a: u8, b: u8 } fn set(inout a: u8 ~> { n: u8 | n == 1 }, inout b: u8 ~> { n: u8 | n == 2 }) { a = 1; b = 2; } fn main() -> { n: u8 | n == 2 } { let mut p = Pair { a: 3, b: 4 }; set(inout p.a, inout p.a); p.a }"
+            )
+            && source_proved(
+                in "struct Pair { a: u8, b: u8 } fn set(inout a: u8 ~> { n: u8 | n == 1 }, inout b: u8 ~> { n: u8 | n == 2 }) { a = 1; b = 2; } fn main() -> { n: u8 | n == 2 } { let mut p = Pair { a: 3, b: 4 }; set(inout p.a, inout p.b); p.b }"
+            )
+    }
+
+    fn test_fixed_elements_and_both_prefix_directions() -> bool {
+        !source_proved(
+            in "fn set(inout a: u8 ~> { n: u8 | n == 1 }, inout b: u8 ~> { n: u8 | n == 2 }) { a = 1; b = 2; } fn main() -> { n: u8 | n == 2 } { let mut xs: [u8; 2] = [3, 4]; set(inout xs[1], inout xs[1]); xs[1] }"
+        )
+            && source_proved(
+                in "fn set(inout a: u8 ~> { n: u8 | n == 1 }, inout b: u8 ~> { n: u8 | n == 2 }) { a = 1; b = 2; } fn main() -> { n: u8 | n == 2 } { let mut xs: [u8; 2] = [3, 4]; set(inout xs[0], inout xs[1]); xs[1] }"
+            )
+            && !source_proved(
+                in "struct Pair { a: u8, b: u8 } fn reset(inout a: Pair ~> { p: Pair | p.a == 1 && p.b == 0 }, inout b: u8 ~> { n: u8 | n == 2 }) { a = Pair { a: 1, b: 0 }; b = 2; } fn main() -> { n: u8 | n == 2 } { let mut p = Pair { a: 3, b: 4 }; reset(inout p, inout p.a); p.a }"
+            )
+            && !source_proved(
+                in "struct Pair { a: u8, b: u8 } fn reset(inout b: u8 ~> { n: u8 | n == 2 }, inout a: Pair ~> { p: Pair | p.a == 1 && p.b == 0 }) { a = Pair { a: 1, b: 0 }; b = 2; } fn main() -> { n: u8 | n == 1 } { let mut p = Pair { a: 3, b: 4 }; reset(inout p.a, inout p); p.a }"
+            )
+    }
+
+    fn test_call_uses_a_single_prestate() -> bool {
+        source_proved(
+            in "struct Pair { a: u8, b: u8 } fn change(inout a: u8 ~> { n: u8 | n == b }, inout b: u8 ~> { n: u8 | n == a }) { let t = a; a = b; b = t; } fn main() -> { n: u8 | n == 4 } { let mut p = Pair { a: 3, b: 4 }; change(inout p.a, inout p.b); p.a }"
+        )
+            && !source_proved(
+                in "struct Pair { a: u8, b: u8 } fn change(inout a: u8 ~> { n: u8 | n == b }, inout b: u8 ~> { n: u8 | n == a }) { let t = a; a = b; b = t; } fn main() -> { n: u8 | n == 4 } { let mut p = Pair { a: 3, b: 4 }; change(inout p.a, inout p.b); p.b }"
+            )
+    }
+
+    fn test_shared_and_exclusive_projections() -> bool {
+        !source_proved(
+            in "struct Pair { a: u8, b: u8 } fn read(in a: u8, inout b: u8 ~> { n: u8 | n == a }) { b = a; } fn main() -> { n: u8 | n == 3 } { let mut p = Pair { a: 3, b: 4 }; read(in p.a, inout p.a); p.a }"
+        )
+            && source_proved(
+                in "struct Pair { a: u8, b: u8 } fn read(in a: u8, inout b: u8 ~> { n: u8 | n == a }) { b = a; } fn main() -> { n: u8 | n == 3 } { let mut p = Pair { a: 3, b: 4 }; read(in p.a, inout p.b); p.b }"
+            )
+            && source_proved(
+                in "fn set(in a: u8, in b: u8, inout outp: u8 ~> { n: u8 | n == a }) { outp = a; } fn main() -> { n: u8 | n == 3 } { let x = 3u8; let mut y = 1u8; set(in x, in x, inout y); y }"
+            )
+    }
+
+    fn test_argument_evaluation_preserves_exclusive_snapshot() -> bool {
+        !source_proved(
+            in "struct Pair { a: u8, b: u8 } fn read(inout a: u8 ~> { n: u8 | n == a }, in b: u8) {} fn main() -> { n: u8 | n == 3 } { let mut p = Pair { a: 3, b: 4 }; read(inout p.a, { p.a = 7; 1u8 }); p.a }"
+        )
+            && source_proved(
+                in "struct Pair { a: u8, b: u8 } fn read(inout a: u8 ~> { n: u8 | n == a }, in b: u8) {} fn main() -> { n: u8 | n == 3 } { let mut p = Pair { a: 3, b: 4 }; read(inout p.a, { p.b = 7; 1u8 }); p.a }"
+            )
+    }
 }
