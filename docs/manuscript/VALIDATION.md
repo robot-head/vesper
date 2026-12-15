@@ -1,5 +1,9 @@
 # Manuscript publication checks
 
+## Chapter 1 buffered copy extraction (#7802)
+
+**Owner review requested** for evidence changes. `aspect manuscript test` passed with the composed CLI from `41bc68240` in the extraction harness. The optimized and unoptimized controls inspect the load and store offsets, width, flags, source, destination, and value linkage across both word boundaries. Altered continuation labels and a changed fuel classification must fail. The generated session module matched the previous CLI byte for byte (SHA-256 `891a1fe94bc6f52017f7085a66cd677c1070582cfb6cbde7739144796ac79e90`). These controls alone do not establish arbitrary-length or native execution correspondence.
+
 ## Chapter 1 staging operations (#7802)
 
 **Owner review requested** for the matrix and evidence. Rebuilt the complete session proof group against the CLI431 extraction after generalizing store flags, retaining the existing trusted defaults. The two kernel replay batches passed 242 roots, including the five new staged operation roots, in 95s. The memory operations preserve live identifiers, block count and imported signatures. The staged request theorem still requires these facts for the whole intervening path. Repeat via `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`.
