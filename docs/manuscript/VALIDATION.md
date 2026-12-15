@@ -640,8 +640,8 @@ unsigned token count minus one, including wraparound on an empty table.
 initializers on the generic-call predicate for all sufficiently large
 fuel. This includes named rows, dynamic and qualified paths, wire types
 and the float-constructor exception. It assumes no scanner classification
-theorem. Correct classification from source bytes, the associated-member
-branch, complete grammar equivalence and recovery remain open.
+theorem. Correct classification from source bytes, complete grammar
+equivalence and recovery remain open.
 
 In a scratch snapshot the optimized and unoptimized Stage 2 CLI 147
 lookup definitions and reports matched, including the combined binary
@@ -651,6 +651,44 @@ rejected. Lean 4.35.0 kernel replay of the ten new claims checked
 Only `propext`, `Classical.choice` and `Quot.sound` occurred. This was
 a focused replay through the parser proof. Reproduce the integrated
 check with `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+
+## Chapter 1 associated-member dispatch (#7802)
+
+**Owner review required for all manuscript and evidence changes.**
+The production postfix parser now calls `bracket_call` for both the
+call decision and the associated-member flag. The generated scan
+converges on every start and end index, including an empty interval.
+On an opening bracket, `member_opening` reduces the result to unbounded
+natural-number depth on the significant tail. `raw_decision` specifies
+both flags. `parsed_call` connects the open executable equations and
+fuelized definitions to arbitrary token tables shorter than `2^32`
+rows. Reachability of those parser states, token classification, complete
+tree construction and recovery correspondence remain open.
+
+In a scratch snapshot, Stage 2 CLI 148 emitted identical optimized and
+unoptimized definitions and reports. Controls reject altered scan edges,
+missing fuel companions, swapped flags, a changed head and an inverted
+member branch. Lean 4.35.0 focused kernel replay checked 14 claims with
+53 required dependencies over 12,496 declarations, no macro markers
+and only `propext`, `Classical.choice` and `Quot.sound`.
+
+The Stage 2 test built by Rust 1.100.0 against cached dependencies booted
+the seed and passed all 39 cases. Four new cases check a member with
+and without inner type arguments, trivia after a nested close, an ordinary
+nested call and an uppercase index. Stage 2 formatting was unchanged.
+Lint reported no denied findings or new warnings. Warnings in `parse.ves`
+fell from 66 to 64 and `lower.ves` retained 95. Reproduction commands
+include the integrated manuscript gate.
+
+```text
+vesper fmt --check packages/vesper-front/src/parse.ves
+vesper fmt --check packages/vesper-ast/src/lower.ves
+vesper lint packages/vesper-front/src/parse.ves --json
+vesper lint packages/vesper-ast/src/lower.ves --json
+env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- stage2_bracket_predictions_match_lowering --exact
+aspect manuscript test
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER
+```
 
 ## Chapter 1 grammar certificate decoding (#7802)
 
