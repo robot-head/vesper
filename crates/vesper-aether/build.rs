@@ -68,6 +68,11 @@ fn main() {
             .binding("port/kvm_binding.rs")
             .build();
     }
+    if cfg!(feature = "vesper-port") && arch == "x86_64" && os == "linux" {
+        vesper_port_harness::Port::new("aether_entropy", "vesper/entropy")
+            .binding("port/entropy_binding.rs")
+            .build();
+    }
     if let Some(dir) = rng {
         vesper_port_harness::Port::new("aether_rng", format!("vesper-rng/{dir}"))
             .binding("port/rng_binding.rs")
