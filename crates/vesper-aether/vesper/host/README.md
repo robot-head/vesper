@@ -278,6 +278,19 @@ encoding and hot-set bundle validation. On Linux x86-64 the
 [artifact reader](../artifact/README.md) opens and verifies the whole
 blob before it copies one page.
 
+The portable hot-set constructors and AHS1 encoder use
+[@vesper/aether-hotset](../hotset/src/lib.ves) with `vesper-port`.
+For each batch of faults, `hotset_record` keeps the first distinct
+pages up to the requested limit and emits them in ascending order.
+The caller can prepend that result to the next batch. A bitmap tracks
+dense ranges. For sparse ranges the recorder sorts fault positions by
+page and visit order, keeping scratch storage proportional to batch size
+even for a large guest. It checks the first fault after reaching the
+limit, as the Rust constructor does. `hotset_encode` validates the full
+set and output capacity before writing a byte. Decoded sets retain their
+64-bit page counts. Both builds already use Vesper for decoding and run
+coalescing.
+
 Run the ABI tests with a configured port compiler.
 
 ```
@@ -340,6 +353,7 @@ Rust 1.100.0 throughout.
 | Snapshot map validation and lookup table construction | 2.61 | 2.55–2.64 |
 | Snapshot manifest encoding | 8.58 | 8.20–8.80 |
 | Hot-set bundle validation | 2.27 | 2.25–2.29 |
+| Record and encode a hot set | 0.51 | 0.45–0.53 |
 | Read one page from a verified 64 KiB artifact | 0.99 | 0.98–1.00 |
 | PVH parse | 8.442 | 8.233–8.564 |
 | Slot plan | 11.316 | 10.492–11.588 |
@@ -367,13 +381,20 @@ first and last bytes. It starts each iteration without private pages.
 taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_fork_ -- --ignored --nocapture --test-threads=1
 ```
 
+The hot-set recording workload keeps the first 1,024 distinct pages
+from 2,048 faults over 65,536 pages, then encodes the set as AHS1.
+
+```
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_recording -- --ignored --nocapture --test-threads=1
+```
+
 Use the userfaultfd command above and the instructions for
 [entropy](../entropy/README.md), [snapshot metadata](../snapshot/README.md)
 and [verified artifact reads](../artifact/README.md). Run the remaining
 workloads with the same port compiler and CPU affinity.
 
 ```
-taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib --test abba_pvh --test abba_slot_plan -- --ignored --nocapture --test-threads=1 --skip abba_uffd_resolution --skip abba_entropy_mix --skip abba_fork_ --skip abba_snapshot_map --skip abba_snapshot_manifest --skip abba_artifact_page --skip abba_bundle_children
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib --test abba_pvh --test abba_slot_plan -- --ignored --nocapture --test-threads=1 --skip abba_uffd_resolution --skip abba_entropy_mix --skip abba_fork_ --skip abba_snapshot_map --skip abba_snapshot_manifest --skip abba_artifact_page --skip abba_bundle_children --skip abba_recording
 ```
 
 ## Port coverage and remaining work

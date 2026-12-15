@@ -1233,6 +1233,7 @@ const _: () = assert!(<Result<(), crate::port_types::ForkFault> as Abi>::WORDS =
 const _: () = assert!(<Result<(), crate::port_types::SeccompFault> as Abi>::WORDS == 4);
 const _: () = assert!(<Result<(u32, u64), crate::port_types::BundleFault> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<(u32, u64), crate::port_types::PvhFault> as Abi>::WORDS == 4);
+const _: () = assert!(<Result<(u64, bool), crate::port_types::HotFault> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<u32, crate::port_types::SeccompFault> as Abi>::WORDS == 4);
 const _: () = assert!(<Result<u64, crate::port_types::HotFault> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<u64, crate::port_types::MemFault> as Abi>::WORDS == 4);
@@ -1301,6 +1302,8 @@ unsafe extern "C" {
     fn vesper_aether_guest_mem_locate(result: *mut u64, table: *mut u64, gpa: i64, len: i64) -> i64;
     fn vesper_aether_guest_mem_plan(result: *mut u64, layout: *mut u64, out_table: *mut u64) -> i64;
     fn vesper_aether_hotset_decode(result: *mut u64, bytes: *mut u64, expected: i64, pages: *mut u64) -> i64;
+    fn vesper_aether_hotset_encode(result: *mut u64, page_count: i64, pages: *mut u64, bytes: *mut u64) -> i64;
+    fn vesper_aether_hotset_record(result: *mut u64, page_count: i64, limit: i64, order: *mut u64, pages: *mut u64) -> i64;
     fn vesper_aether_hotset_runs(result: *mut u64, pages: *mut u64, batch: i64, out: *mut u64) -> i64;
     fn vesper_aether_mmio_config_change(st: *mut u64) -> i64;
     fn vesper_aether_mmio_interrupt_status(st: *mut u64) -> i64;
@@ -1610,6 +1613,26 @@ pub fn hotset_decode(bytes: &[u8], expected: u64, pages: &mut [u64]) -> Result<u
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_slice_mut(pages, |view_pages| unsafe { vesper_aether_hotset_decode(result.as_mut_ptr(), view_bytes, expected as i64, view_pages) }));
     <Result<u64, crate::port_types::HotFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `hotset_encode` of the Vesper library `aether` (`vesper_aether_hotset_encode`).
+pub fn hotset_encode(page_count: u64, pages: &[u64], bytes: &mut [u8]) -> Result<u64, crate::port_types::HotFault> {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_aether_hotset_encode` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(pages, |view_pages| vesper_port_abi::with_slice_mut(bytes, |view_bytes| unsafe { vesper_aether_hotset_encode(result.as_mut_ptr(), page_count as i64, view_pages, view_bytes) }));
+    <Result<u64, crate::port_types::HotFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `hotset_record` of the Vesper library `aether` (`vesper_aether_hotset_record`).
+pub fn hotset_record(page_count: u64, limit: u64, order: &[u64], pages: &mut [u64]) -> Result<(u64, bool), crate::port_types::HotFault> {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_aether_hotset_record` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(order, |view_order| vesper_port_abi::with_slice_mut(pages, |view_pages| unsafe { vesper_aether_hotset_record(result.as_mut_ptr(), page_count as i64, limit as i64, view_order, view_pages) }));
+    <Result<(u64, bool), crate::port_types::HotFault> as Abi>::get(&result[0..])
 }
 
 /// Calls `hotset_runs` of the Vesper library `aether` (`vesper_aether_hotset_runs`).
