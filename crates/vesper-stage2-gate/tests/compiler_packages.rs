@@ -348,6 +348,31 @@ pub fn main() -> u64 {
                 run(&bytes, &Ctx::default()).unwrap_or_else(|e| panic!("running {package}: {e}"));
             assert_eq!(result, 0, "{package}");
         }
+        // The command and its measurement library are separate packages.
+        const BENCH_PACKAGE: &str = "packages/vesper-tool-bench";
+        const BENCH_NAME: &str = "vesper-bench";
+        let bytes = compiler
+            .build(
+                &dir,
+                &[BENCH_PACKAGE, "/out/bench.wasm"],
+                &dir.join("bench.wasm"),
+            )
+            .expect("build benchmark command");
+        let bench = Compiler::new(BENCH_NAME, bytes, None);
+        let invoke = |option: &str| {
+            bench
+                .prepared
+                .answer(&[BENCH_NAME.into(), option.into()], &dir)
+                .unwrap()
+        };
+        let help = invoke("--help");
+        assert_eq!(help.code, 0);
+        assert!(help.stdout.starts_with(b"Usage: vesper bench FILE"));
+        const INVALID_OPTION: &str = "--invalid-option";
+        let invalid = invoke(INVALID_OPTION);
+        assert_ne!(invalid.code, 0);
+        assert!(String::from_utf8_lossy(&invalid.stderr).contains(INVALID_OPTION));
+
         // WASI has no write_all by handle, so even an empty response must
         // report an I/O error. source_contracts_cli runs the native stream.
         const IO_ERROR: u64 = 2;

@@ -608,6 +608,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-tool-bench",
+        "compiler_packages::stage2_build_support_packages runs the benchmark command's help and invalid option paths",
+    ),
+    (
+        "vesper-tool-bench-kit",
         "bench_kernel_cli builds the measurement loop through the timing harness",
     ),
     (
