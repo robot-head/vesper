@@ -181,6 +181,18 @@ directly through their generated native bindings.
   reply. The receiver limits both wire and expanded message sizes.
   The server accepts upstream `zstdarrow1` through `zstdarrow10` requests
   as zstd frames. These aliases do not change response negotiation.
+  For a sequential OTAP exporter, create `exchange_new` for one Arrow
+  service and set the TLS authority and compression with `exchange_configure`.
+  Pump authenticated bytes with `exchange_feed` and `exchange_drain`.
+  Submit one encoded batch with `exchange_submit` and pass elapsed
+  nanoseconds to `exchange_poll` until it stops returning `WAIT_STATUS`.
+  On `OK` inspect the batch ID, status code, message and `exchange_retryable`.
+  A nonzero batch status retires the stream even when the batch can be retried.
+  Report a lost socket with `exchange_disconnect`. After establishing new TLS,
+  `exchange_reconnect` starts fresh compression and flow-control state without
+  resending the previous batch. The owner must rebuild any dependent Arrow
+  dictionary state for the new stream.
+
   For OTAP streaming use `call_batch` with the configured in-flight limit.
   `WAIT_CREDIT` requires draining DATA and processing window updates.
   `WAIT_STATUS` requires reading a reply with `call_ack`, which consumes

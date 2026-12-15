@@ -79,6 +79,103 @@ const FULL: u64 = 2;
 const TIMEOUT_NS: u64 = 100;
 
 #[test]
+fn exchange_correlates_and_retires_failed_streams() {
+    use beacon_grpc::{Exchange, Service};
+    const BAD_STATE: u64 = 1;
+    let mut exchange = Exchange::new(Service::ArrowMetrics, MAX_MESSAGE, TIMEOUT_NS);
+    assert_eq!(exchange.configure(HOST.as_bytes(), b"gzip"), OK);
+    let batch = BatchArrowRecords {
+        batch_id: -1,
+        arrow_payloads: vec![],
+        headers: vec![],
+    }
+    .encode_to_vec();
+    let mut opened = 0;
+    for failure in [3, 4, 8, 14, -1] {
+        let mut server = Call::listen(MAX_MESSAGE);
+        assert_eq!(exchange.submit(&batch), WAIT_CREDIT);
+        assert_eq!(server.feed(&exchange.drain()), OK);
+        assert_eq!(exchange.feed(&server.drain()), OK);
+        opened += 1;
+        for status_code in [0, failure] {
+            assert_eq!(exchange.submit(&batch), OK);
+            assert_eq!(exchange.submit(&batch), WAIT_STATUS);
+            assert_eq!(exchange.reconnect(), BAD_STATE);
+            assert_eq!(server.feed(&exchange.drain()), OK);
+            assert_eq!(server.service(), Service::ArrowMetrics);
+            assert!(server.next());
+            assert_eq!(server.as_ref().message().as_slice(), batch);
+            if status_code == 0 {
+                assert_eq!(server.reply(), OK);
+            }
+            let status = BatchStatus {
+                batch_id: -1,
+                status_code,
+                status_message: format!("result {status_code}"),
+            };
+            assert_eq!(server.send(&status.encode_to_vec(), false), OK);
+            assert_eq!(exchange.poll(TIMEOUT_NS - 1), WAIT_STATUS);
+            assert_eq!(exchange.feed(&server.drain()), OK);
+            assert_eq!(exchange.poll(TIMEOUT_NS), OK);
+            assert_eq!(exchange.as_ref().batch_id(), status.batch_id as u64);
+            assert_eq!(exchange.as_ref().status_code() as i32, status.status_code);
+            assert_eq!(
+                exchange.as_ref().status_message().as_slice(),
+                status.status_message.as_bytes()
+            );
+            assert_eq!(exchange.retryable(), status.is_retryable());
+            assert_eq!(exchange.as_ref().streams_opened(), opened);
+        }
+        assert_eq!(exchange.submit(&batch), RECONNECT);
+        assert_eq!(exchange.reconnect(), OK);
+        assert_eq!(exchange.as_ref().status_code() as i32, failure);
+    }
+    let mut server = Call::listen(MAX_MESSAGE);
+    assert_eq!(server.feed(&exchange.drain()), OK);
+    assert_eq!(exchange.feed(&server.drain()), OK);
+    assert_eq!(exchange.submit(&batch), OK);
+    assert_eq!(exchange.poll(TIMEOUT_NS), STATUS_TIMEOUT);
+    assert_eq!(exchange.submit(&batch), RECONNECT);
+    assert_eq!(exchange.reconnect(), OK);
+    assert_eq!(exchange.as_ref().batch_id(), u64::MAX);
+}
+
+#[test]
+fn exchange_distinguishes_terminal_status_from_batch_ack() {
+    use beacon_grpc::{Exchange, Service};
+    const RPC_ERROR: u64 = 16;
+    const UNAVAILABLE: u64 = 14;
+    for terminal in [OK, UNAVAILABLE] {
+        let mut client = Exchange::new(Service::ArrowTraces, MAX_MESSAGE, TIMEOUT_NS);
+        let mut server = Call::listen(MAX_MESSAGE);
+        assert_eq!(client.configure(HOST.as_bytes(), b"identity"), OK);
+        assert_eq!(server.feed(&client.drain()), OK);
+        assert_eq!(client.feed(&server.drain()), OK);
+        assert_eq!(client.submit(&[]), OK);
+        assert_eq!(server.feed(&client.drain()), OK);
+        assert_eq!(server.service(), Service::ArrowTraces);
+        assert_eq!(server.reply(), OK);
+        if terminal == OK {
+            let ack = BatchStatus::ok(0).encode_to_vec();
+            assert_eq!(server.send(&ack, false), OK);
+            assert_eq!(client.feed(&server.drain()), OK);
+            assert_eq!(client.poll(0), OK);
+            assert_eq!(server.send(&ack, false), OK);
+            assert_eq!(client.feed(&server.drain()), UNEXPECTED_STATUS);
+        } else {
+            assert_eq!(server.finish_reason(terminal, b"retry later"), OK);
+            assert_eq!(client.feed(&server.drain()), OK);
+            assert_eq!(client.poll(0), RPC_ERROR);
+            assert_eq!(client.as_ref().call().status(), terminal);
+            assert_eq!(client.as_ref().call().reason().as_slice(), b"retry later");
+        }
+        assert_eq!(client.submit(&[]), RECONNECT);
+        assert_eq!(client.reconnect(), OK);
+        assert!(client.as_ref().call().pending().to_vec().is_empty());
+    }
+}
+
+#[test]
 fn service_routing_and_unary_cardinality() {
     use beacon_grpc::Service;
     use vesper_beacon_arrow::grpc::{ARROW_METRICS_PATH, ARROW_TRACES_PATH};
@@ -1092,6 +1189,69 @@ async fn receive_exports(
     server.await.unwrap();
 }
 
+fn recover_exchange(peer: SocketAddr, der: &[u8], public: &[u8], request: &[u8]) {
+    use beacon_grpc::{Exchange, Service};
+    const INVALID_ARGUMENT: u64 = 3;
+    const BAD_HPACK_INDEX: u8 = 0x80;
+    let timeout = IO_TIMEOUT.as_nanos().try_into().unwrap();
+    let mut exchange = Exchange::new(Service::ArrowLogs, MAX_MESSAGE, timeout);
+    assert_eq!(exchange.configure(HOST.as_bytes(), b"zstd"), OK);
+    let mut malformed = BatchArrowRecords::decode(request).unwrap();
+    malformed.headers.push(BAD_HPACK_INDEX);
+    let rejected = malformed.encode_to_vec();
+    for (batch, expected) in [(rejected.as_slice(), INVALID_ARGUMENT), (request, OK)] {
+        let mut tls = tls::tls_client(HOST.as_bytes(), ALPN, der, public).unwrap();
+        let tcp = TcpStream::connect_timeout(&peer, IO_TIMEOUT).unwrap();
+        let mut socket =
+            pulse::socket_attach(tcp.as_raw_fd(), IO_TIMEOUT.as_millis().try_into().unwrap())
+                .unwrap();
+        if expected == OK {
+            assert_eq!(exchange.reconnect(), OK);
+        }
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < IO_TIMEOUT);
+            if !exchange.as_ref().waiting() {
+                assert!(matches!(exchange.submit(batch), WAIT_CREDIT | OK));
+            }
+            while tls::tls_connected(&tls) {
+                let frames = exchange.drain();
+                if frames.is_empty() {
+                    break;
+                }
+                tls::tls_send(&mut tls, &frames).unwrap();
+            }
+            pulse::socket_write(&mut socket, &tls::tls_drain(&mut tls)).unwrap();
+            let bytes = pulse::socket_read(&mut socket, READ_FRAGMENT).unwrap();
+            let plaintext = tls::tls_feed(&mut tls, &bytes).unwrap();
+            assert!(!tls::tls_closed(&tls));
+            if plaintext.is_empty() {
+                continue;
+            }
+            assert_eq!(exchange.feed(&plaintext), OK);
+            if exchange.as_ref().waiting() {
+                match exchange.poll(start.elapsed().as_nanos().try_into().unwrap()) {
+                    WAIT_STATUS => continue,
+                    OK => break,
+                    error => panic!("exchange failed: {error}"),
+                }
+            }
+        }
+        assert_eq!(exchange.as_ref().batch_id(), BATCH_ID as u64);
+        assert_eq!(exchange.as_ref().status_code(), expected);
+        assert_eq!(
+            exchange.as_ref().status_message().as_slice().is_empty(),
+            expected == OK
+        );
+        assert!(!exchange.retryable());
+        assert_eq!(exchange.as_ref().retired(), expected != OK);
+        pulse::socket_close(&mut socket);
+    }
+    assert_eq!(exchange.as_ref().streams_opened(), 2);
+    exchange.disconnect();
+    assert_eq!(exchange.submit(request), RECONNECT);
+}
+
 #[tokio::test]
 async fn logs_over_tls_to_tonic() {
     let cert = rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).unwrap();
@@ -1114,14 +1274,19 @@ async fn logs_over_tls_to_tonic() {
         .unwrap();
     });
     let request = log_request();
-    tokio::task::spawn_blocking(move || exercise(peer, &der, &public, ARROW_LOGS_PATH, &request))
-        .await
-        .unwrap();
-    let got = tokio::time::timeout(IO_TIMEOUT, rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(got.batch.logs[0].body, Some(DecodedValue::Str(BODY.into())));
+    tokio::task::spawn_blocking(move || {
+        exercise(peer, &der, &public, ARROW_LOGS_PATH, &request);
+        recover_exchange(peer, &der, &public, &request);
+    })
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        let got = tokio::time::timeout(IO_TIMEOUT, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.batch.logs[0].body, Some(DecodedValue::Str(BODY.into())));
+    }
     stop.send(()).unwrap();
     server.await.unwrap();
 }
