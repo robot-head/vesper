@@ -2,6 +2,83 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 review after integrating a873b3da0 (#7802)
+
+**Owner review requested** for the changes to §§1.3 and 2.2, the lease
+discussion, Appendix A.1, this record and the tracker. The checked-in
+publication and receipts predate the review. The 11 scoped checks and
+19 partial items are listed in [REVIEW-STATUS.md](REVIEW-STATUS.md).
+
+The audit request, report validator and fixture now use the same schema
+version. The manuscript task rejects a report with a different version.
+The WAL receipt has a separate version. The manuscript, release validation,
+workflow policy, Lean replay selection, Logos fixture and model auditor
+tests passed. The model auditor rejected the modified helper.
+
+| Gap | Added evidence | Limit |
+| --- | --- | --- |
+| 1 | `stage2_modal_graph_transfer_uses_source_declarations` exercises the extracted transfer functions. The auditor checks the module, field, fixed point and crossing proofs against those functions. | Decoding the parser's tables and selecting all crossing sites remain open. |
+| 10 | Fifteen compiler probes cover specialization and refusal. The two compiler paths each passed `arena-evidence` for the same source. The proof rejects a noninitializing register update and extra return. | The linked return check covers the supported scalar instruction sequences. It gives no general proof of lowering or work. |
+| 12, 13, 20 | `shared_worker_claims_only_an_uncancelled_complete_batch` and `retry_after_failed_cancel_cannot_target_a_new_cleanup_read` passed. The second failed before the retry fix. Changing the cancellation condition in a scratch copy of the Rust policy invalidated `Worker.decoded`. | The model reads three production guards. It assumes driver events, the caller protocol and the storage representation. It does not guarantee progress. |
+| 21 | `nullable_predictions_include_the_callers_suffix_and_eof` and `complete_module_trace_matches_alternatives_in_declaration_order` passed. Lean checks soundness even for a bad table. Completeness needs closure and exact prediction entries without conflicts. | Neither parser's classification or recovery follows from this result. |
+| 24–30 | The independently rebuilt generations B and C and Bazel's Stage 2 artifact matched at 27,533,014 bytes, SHA-256 `5842da7334174ae4612de4694d24afe1fb80dfada9061380d4efd43050c69d7f`. | A fixed point alone does not establish compiler correctness. |
+
+The new bootstrap command follows the shipping build. Its sole WAC plug
+is the receipt checker. Earlier recipes below that name a Cranelift
+component apply to the earlier revisions only. Use absolute tool paths,
+the Cargo target directory for TARGET and a scratch directory for D.
+
+```text
+env WASMTIME_BIN=WASMTIME bazel build //:cli_wasm //:vesper_shipped_compiler //:vesper-port-builder.wasm
+WASMTIME run --dir .::. --dir D::/out --env VESPER_STAGE2_CORE=1 bazel-bin/stage2_compiler_stage2b.wasm examples/wal /out/wal.wasm
+env VESPER_FIBER_ARTIFACTS=TARGET QEMU_AARCH64=QEMU TMPDIR=D aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN D/wal.wasm bazel-bin/cli_wasm_core.wasm WAC
+aspect manuscript arena-evidence -- tests/fixtures/lean_extract/arena/allocate_once.ves LEAN VESPER
+aspect manuscript arena-evidence -- tests/fixtures/lean_extract/arena/allocate_once.ves LEAN WASMTIME CLI.wasm
+env VESPER_FIBER_ARTIFACTS=TARGET QEMU_AARCH64=QEMU VESPER_AUDIT_REPORT=D/chapter.jsonl TMPDIR=D aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER
+env VESPER_PORT_BUILDER=PORT.wasm VESPER_PORT_WASMTIME=WASMTIME VESPER_STAGE2_SERIAL=1 cargo +1.100.0 test --locked -p vesper-pulse-rt -p vesper-fiber-abi -p vesper-fiber-codegen -p vesper-loom-cas -p vesper-core -p vesper-syntax -p vesper-forge-runner -p vesper-semver --all-targets --no-fail-fast
+```
+
+The host suite passed 586 tests and a nested lifecycle probe. Both manual
+timings passed separately. The AArch64 Linux guest passed 13 lifecycle
+tests, including the retry regression and the nested driver check, before
+integrating the new encoder sources. The host build exposed three renamed
+derivation errors in the Loom codec. The generated binding and adapter now
+use the new names with identical tag numbers.
+
+The new first-root offset had pointed at the task count. Before the fix,
+a named entry was treated as executable main and the WAL lost its handler
+facts. After the fix, the composed CLI linked and ran both branches of
+`resolve` with and without optimization. Its four WAL executables returned
+zero on the original input and one on all 28 inverted assertions. The
+two-task serialization probe passed, including the emit bit. The 110 Stage 2
+I/O tests passed before this offset fix.
+
+```text
+aspect manuscript test
+aspect ci tests release-validation
+aspect ci tests lean-replay-scope
+env WASMTIME_BIN=WASMTIME cargo +1.100.0 test --locked -p vesper-stage2-gate --test compiler_packages stage2_build_support_packages
+env WASMTIME_BIN=WASMTIME VESPER_CLI_WASM=CLI.wasm cargo +1.100.0 test --locked -p vesper-cli-tests --test converted_capability_effects named_entry_preserves_failure_handler_facts
+env WAL_ARM_SYSROOT=SYSROOT aspect manuscript wal-native -- WASMTIME CLI.wasm AARCH64_GCC QEMU
+lean -R lean -o D/FiberLease.olean lean/FiberLease.lean
+VESPER proof-audit FiberLease --root D --lean LEAN --allow-axiom propext --allow-axiom Classical.choice --allow-axiom Quot.sound --theorem Vesper.FiberLease.Worker.decoded --theorem Vesper.FiberLease.Worker.worker_policy --theorem Vesper.FiberLease.Worker.ledger --theorem Vesper.FiberLease.Worker.drain_complete --theorem Vesper.FiberLease.Worker.reuse --theorem Vesper.FiberLease.Worker.suffix_hidden
+```
+
+The initial worker audit exceeded the kernel memory budget. Scanning the
+ASCII grammar over the original bytes let the native auditor replay 743
+constants at the same limit. The six named proofs used only the three
+listed axioms. In a scratch copy, changing `!cancelled` to `cancelled`
+still failed kernel checking of `decoded`. The standalone draft check
+before this scanner change passed 289 matrix theorems in 56 modules and
+preserved all 206 code blocks. QPDF checked the 306-page owner draft.
+
+The pre-push checks passed for 29 handwritten Rust files, Clippy with
+warnings denied, Bazel package sync, automation policy and Vesper formatting
+on 40 files. Stage 2 reported partial coverage on 34 files and 1,192
+inherited diagnostics. The generated Loom binding differs from rustfmt's
+preferred layout. The harness requires byte agreement with the compiler
+output, which was checked separately. No exclusion was added.
+
 ## Chapter 1 follow-up through 96e6905dc (#7802)
 
 **Owner review requested** for §§1.3, 2.2, 4–5, the evidence matrix and the earlier
