@@ -9638,8 +9638,25 @@ fn stage2_lexer_entry_profiles_and_preflight() {
     const STEM: &str = "lexer-entry-profiles";
     const PROBE: &str = r##"
 use @vesper/front::diag::{diags_new};
-use @vesper/front::lex::{lex, lex_raw, lex_with_limits, lex_spec_with_limits, lex_sugar_with_limits, lex_sugar_raw_with_limits, hard_source_bytes, hard_tokens, hard_diagnostics, token_kind, token_sym, token_start, token_end};
+use @vesper/front::lex::{lex, lex_raw, lex_with_limits, lex_spec_with_limits, lex_sugar_with_limits, lex_sugar_raw_with_limits, hard_source_bytes, hard_tokens, hard_diagnostics, token_kind, token_sym, token_word, token_start, token_end};
 use @vesper/front::kinds::{k_error, k_spec_hash, k_backtick, k_eof, k_bom, k_shebang, k_coalesce, k_require_some, k_question, k_bang};
+
+fn contextual_tags() -> bool {
+    // Intern the escaped spelling first and repeat both forms across slot growth.
+    let src = "r#u8 u8 a b c d e f g h i j k l m n o p q r u8 r#u8".as_bytes();
+    let mut d = diags_new();
+    let t = lex(in src, inout d);
+    let raw = lex_raw(in src, inout d);
+    let u8_word: u8 = 30;
+    let id = token_sym(in t, 0);
+    let final_raw = t.kind.len() -% 2;
+    let final_plain = final_raw -% 2;
+    d.code.len() == 0 && id != 0 && token_sym(in t, 2) == id
+        && token_sym(in t, final_plain) == id && token_sym(in t, final_raw) == id
+        && token_word(in t, 0) == 0 && token_word(in t, final_raw) == 0
+        && token_word(in t, 2) == u8_word && token_word(in t, final_plain) == u8_word
+        && raw.sym.len() == 0 && token_word(in raw, 2) == 0
+}
 
 fn shebang_lines() -> bool {
     let mut d = diags_new();
@@ -9703,7 +9720,7 @@ pub fn main() -> u64 {
     let bytes = hard_source_bytes();
     let rows = hard_tokens();
     let errors = hard_diagnostics();
-    if !shebang_lines() || !fixed_tokens() || !rejects(bytes +% 1, rows, errors) || !rejects(bytes, rows +% 1, errors)
+    if !contextual_tags() || !shebang_lines() || !fixed_tokens() || !rejects(bytes +% 1, rows, errors) || !rejects(bytes, rows +% 1, errors)
         || !rejects(bytes, rows, errors +% 1) || !rejects(bytes, 0, errors)
         || !rejects(bytes, rows, 0) || !rejects(0, rows, errors) {
         return 0;

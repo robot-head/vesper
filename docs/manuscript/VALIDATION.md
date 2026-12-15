@@ -2454,6 +2454,25 @@ trivia, contextual names, calls, indexing, malformed paths and both
 empty intervals. Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering stage2_parser_restores_depth_across_expression_entries`.
 
+## Chapter 1 contextual symbol tags (#7802)
+
+Owner review required. Gaps 10 and 21 remain open. For plain lower-case
+names, the interning call receives the packed bytes of the source spelling.
+The parser at the corresponding slot reads the returned contextual byte
+after any successful suffix scan. The link to the grammar still requires
+proving the result of interning and the parser position in each context.
+
+- Reproduce the integrated checks with
+  `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+  The focused CLI399 optimized and unoptimized projections agreed and
+  the mutation controls passed. Lean 4.35.0 kernel replay checked 14,797
+  declarations for 16 claims with 72 required dependencies, no macro
+  markers and only `propext`, `Classical.choice` and `Quot.sound`.
+- Reproduce with `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_lexer_entry_profiles_and_preflight`
+  with Stage 2 and Wasmtime configured. The focused Rust test binary built
+  with prebuilt dependencies passed with escaped and plain integer names
+  before and after slot growth, both with and without classification.
+
 ## Chapter 1 cast scanner and grammar choices (#7802)
 
 Owner review required. Gaps 10 and 21 remain open. The emitted scanner
