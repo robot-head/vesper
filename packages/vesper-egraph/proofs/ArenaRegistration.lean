@@ -51,12 +51,12 @@ theorem history_no_change (start : Initializes capacity initial)
     (base : Base) (codes : Array UInt64) (search : PlanSearch) :
     ∃ limit, ∀ d ≥ limit, ∀ n valid rows,
       «checked_type_rows$fuel» (m := Option) (n+4) codes = some (valid, rows) →
-      «specialize_plans$fuel» (m := Option) (n+6) a codes (lookupFrom base d) search =
+      «specialize_tail_arenas$fuel» (m := Option) (n+6) a codes (lookupFrom base d) search =
         some ((false, rows), a) := by
   obtain ⟨limit, hit⟩ := history_lookup a start added base
   refine ⟨limit, ?_⟩
   intro d ge n valid rows table
-  let proposal := fun r => checked_proposal r search
+  let proposal := fun r => proposal .Search r search
   have skip := ((history_selection a start added rows proposal n).2.1 absent).1
   rw [plans_fuel a codes _ search (n+5), entry_fuel a codes _ _ (n+4), table]
   simp only [Option.bind_eq_bind, Option.bind, (hit d ge).2]
@@ -87,13 +87,13 @@ theorem history_plans (start : Initializes capacity initial)
     (base : Base) (codes : Array UInt64) (search : PlanSearch)
     (size : codes.size < 2^64) (fit : a.m_items.size < 2^64) (width : FitsAst a) :
     ∃ limit, ∀ d ≥ limit, ∀ n rows after,
-      «specialize_plans$fuel» (m := Option) (n+6) a codes (lookupFrom base d) search =
+      «specialize_tail_arenas$fuel» (m := Option) (n+6) a codes (lookupFrom base d) search =
         some ((true, rows), after) →
       Prefix codes rows ∧ codes.size = rows.size * 3 ∧
       "<=" ∈ history ∧ "+%" ∈ history ∧
       let le := (history.eraseDups.idxOf "<=").toUInt32
       let add := (history.eraseDups.idxOf "+%").toUInt32
-      let p := operatorPass rows (fun r => checked_proposal r search) le add
+      let p := operatorPass rows (fun r => proposal .Search r search) le add
       ∃ xs, (∀ j b, (j, b) ∈ xs ↔ Eligible (p.read a) j b) ∧
         Executed p a.m_items.size.toUInt64 0 xs a false (true, after) ∧
         after.names = a.names ∧

@@ -396,7 +396,7 @@ use @vesper/egraph::arena::{
     ArenaEffect, ArenaDecl, ArenaOp, arena_operators, arena_handler, arena_signature, arena_declaration,
     arena_declarations, arena_word, check_arena_bump, check_arena_install, check_arena_pattern
 };
-use @vesper/egraph::tail_arena::{checked_proposal, fuse_tail_arena, search_arena};
+use @vesper/egraph::tail_arena::{checked_candidate, checked_proposal, fuse_tail_arena, search_arena};
 
 fn matches_handler(kind: u8, binder: u8, present: bool, label: u32, args: u64) -> bool {
     let selected = arena_handler(
@@ -452,20 +452,17 @@ fn plan_probe() -> bool {
         handler: 0, token: 9223372036854775808, cursor: 5, limit: 11, alignment: 4, bytes: 3
     };
     if decoded(in r, in ops, in data, in lhs, in rhs) { return false; }
-    if checked_proposal(in r, in |in _req, in _candidate| None).is_some() {
-        return false;
-    }
-    let broken = checked_proposal(in r, in |in req, in candidate| {
-        match search_arena(in req, in candidate) {
-            None => None,
-            Some(found) => {
-                let mut plan = found;
-                plan.expr_child1.clear();
-                Some(plan)
-            },
-        }
-    });
-    if broken.is_some() { return false; }
+    if checked_proposal(in r, sink None).is_some() { return false; }
+    let candidate = match checked_candidate(in r) {
+        Some(value) => value,
+        None => return false,
+    };
+    let mut plan = match search_arena(in r, in candidate) {
+        Some(found) => found,
+        None => return false,
+    };
+    plan.expr_child1.clear();
+    if checked_proposal(in r, sink Some(plan)).is_some() { return false; }
     // Actual extractor postorder. High-bit tokens use signed storage.
     ops.push(WORK);
     ops.push(ADDRESS);
@@ -812,7 +809,7 @@ use @vesper/ast::lower::{lower_source};
 use @vesper/check-lower-input::{optimizer_types};
 use @vesper/optimize::{optimize_checked};
 use @vesper/optimize::input::{checked_type_rows};
-use @vesper/optimize::arena_match::{interner_request, publish_body, rewrite_module};
+use @vesper/optimize::arena_match::{ArenaPlans, interner_request, publish_body, rewrite_module};
 use @vesper/optimize::tail_arena::{
     arena_syntax, arena_tags, arena_operator_ids, match_kinds, specialize_operators,
     specialize_tail_arenas
@@ -909,10 +906,10 @@ fn publication(in text: Str, address: u64, next: u64) -> Option[bool] {
     if changed || prefix.len() != types.len() ||
         !selected(in checked.ast, false, address, address) { return Some(false); }
     // A missing or swapped pair must never authorize this valid proposal.
-    if specialize_operators(inout checked.ast, in types, None, in |_request| Some(b)) {
+    if specialize_operators(inout checked.ast, in types, None, in ArenaPlans::Supplied(Some(b))) {
         return Some(false);
     }
-    if specialize_operators(inout checked.ast, in types, Some((add, le)), in |_request| Some(b)) {
+    if specialize_operators(inout checked.ast, in types, Some((add, le)), in ArenaPlans::Supplied(Some(b))) {
         return Some(false);
     }
     let mut bad = b;
@@ -927,10 +924,10 @@ fn publication(in text: Str, address: u64, next: u64) -> Option[bool] {
     }
     // The traversal itself must reject missing and forged proposals.
     if rewrite_module(inout checked.ast, in kinds, in types, in syntax, in tags, item.kind,
-        in |_request| None) { return Some(false); }
+        in ArenaPlans::Supplied(None)) { return Some(false); }
     let forged = bad;
     if rewrite_module(inout checked.ast, in kinds, in types, in syntax, in tags, item.kind,
-        in |_request| Some(forged)) { return Some(false); }
+        in ArenaPlans::Supplied(Some(forged))) { return Some(false); }
     if nodes != checked.ast.exprs.len() || lits != checked.ast.lits.len() ||
         !selected(in checked.ast, false, address, address) { return Some(false); }
     if !publish_body(inout checked.ast, in kinds, in types, in syntax, in tags, body, in b) {
@@ -943,7 +940,7 @@ fn publication(in text: Str, address: u64, next: u64) -> Option[bool] {
         return Some(false);
     }
     if rewrite_module(inout checked.ast, in kinds, in types, in syntax, in tags, item.kind,
-        in |_request| Some(b)) { return Some(false); }
+        in ArenaPlans::Supplied(Some(b))) { return Some(false); }
     Some(count == checked.ast.exprs.len() && words == checked.ast.lits.len() &&
         selected(in checked.ast, true, address, next))
 }
@@ -9416,6 +9413,38 @@ pub fn main() -> u64 { call(42) }
             let component = build_std(STEM, &[], src);
             assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK, "{src}");
         }
+    });
+}
+
+#[test]
+fn stage2_macro_parameters_skip_out_and_escrow() {
+    const STEM: &str = "macro-pass-markers";
+    const PROBE: &str = r#"
+use @vesper/front::{macro_source_tables};
+
+const HEADER_WORDS: u64 = 8;
+const FUNCTION_WORDS: u64 = 8;
+const PARAMETER_COUNT: u64 = 4;
+const SYNTAX_ERROR: u64 = 3;
+
+pub fn main() -> u64 {
+    let rows = macro_source_tables(in "fn f(out /*d*/ dst: u64, escrow page: Slice[u8]) -> u64 { 1 }", 0, 0);
+    let names = HEADER_WORDS +% FUNCTION_WORDS;
+    let bad = macro_source_tables(in "fn f(escrow : u64) -> u64 { 1 }", 0, 0);
+    if rows.try_get(0).unwrap_or(1) == 0
+        && rows.try_get(PARAMETER_COUNT).unwrap_or(0) == 2
+        && rows.try_get(names).unwrap_or(0) == 15
+        && rows.try_get(names +% 1).unwrap_or(0) == 18
+        && rows.try_get(names +% 2).unwrap_or(0) == 32
+        && rows.try_get(names +% 3).unwrap_or(0) == 36
+        && bad.try_get(0).unwrap_or(0) == SYNTAX_ERROR
+    { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let package = manifest(STEM, &[], &["front"]);
+        let component = build(STEM, &package, PROBE).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
     });
 }
 

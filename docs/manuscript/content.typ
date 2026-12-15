@@ -1709,6 +1709,10 @@ For each requirement presented to `check_requirement`, the extracted code leaves
 
 A rejection identifies the operation, the origin within that operation and the authority. The witness follows as a step count and a sequence of package and item pairs. The denial count then precedes the policy and ceiling references, in order from the innermost macro to the caller. The proof checks the emitted words against the Rust host's declared tags and field offsets. Translating between these indices and the host's definitions still needs verification.
 
+The gate indexes the graph by recording each node and handler rule in input order. Each entry pairs the package and item with the position of its direct requirement count. The indexer skips calls, handlers and unresolved edges according to their different widths. For packed graphs shorter than the word address space, the proof establishes all six columns of the index.
+
+The gate writes declaration records before walking the operation directory. An operation with no expansion origins gets a source marker. A failed graph lookup adds a fault record and processing continues with the next operation. A successful lookup leads to the authority checks and an audit listing the collected keys. The proof of this sequence assumes correct tables, requirement lookups that stabilize with sufficient fuel, and valid encodings of successful responses. It does not establish that the graph captures every reachable effect.
+
 The component host accounts for all linear memories in a store together and keeps a separate total for table elements. When one allocation grows, the host replaces its previous charge. The extracted `policy_growth` check rejects a sum that would wrap around, even when the configured limit is the largest machine word. This proof assumes that the host supplies the actual sizes and accounts for each allocation.
 
 ```rust
@@ -14191,6 +14195,8 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [Acceptance implies closure, conflict freedom and an exact decision for each predicted word. This does not require the submitted facts to be least fixed points.],
   [#_matrix-citations("", "GrammarCertificate", "Vesper.GrammarNonMalleability.LL.Certificate", "prefix_eq", "execute_eq", "checked_execution", "certified_execution", chapter: 1)],
   [The bounded lookahead and reverse-stack execution agree with the derivation parser on successful traces for arbitrary inputs and budgets. The Rust exporter and executable comparison are separate checks.],
+  [#_evidence("BracketCorrespondence", "pass_markers")],
+  [The emitted parameter marker predicate shared by the ordinary and macro parsers accepts exactly the five explicit modes. The span tests separately check parameter names after comments and mode markers.],
   [#_evidence("BracketCorrespondence", "wire_spellings", "wire_tag", "argument_word", "wire_argument")],
   [The emitted contextual-word check recognizes exactly the packed spellings of the six endian wire types. With a lower-case token these spellings select a type argument.],
   [#_evidence("BracketCorrespondence", "lower_head", "other_head", "dynamic_head", "dynamic_path", "float_index", "float_argument")],
@@ -14357,6 +14363,12 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [For every UTF-8 string whose length fits in a machine word, the emitted `Str` and `String` boundary checks agree with Lean's valid byte positions at every index.],
   [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "accepted_iff", "rejected_no_call", "slice_bytes", "accepted_registration", chapter: 1)],
   [An ordered pair of accepted positions determines the exact bytes and length of a valid slice. For a dispatched source range within the interner's capacity bounds, these checks characterize the source-call relation and the registered symbol names those bytes. This assumes the runtime view implements the slice operation.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "read_plus", "read_le", "read_mask", "field_exact", "lane", "head_mask", chapter: 1)],
+  [The emitted lexer table and indexed access yield the packed entries for `+` and `<`. The proof relates the masked index and each byte of a little-endian word to its position.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "lead_le", "lead_add", "le_scan", "add_scan", "window_byte", "window_start", "le_bytes", "add_bytes", chapter: 1)],
+  [Starting at either operator, a zero-padded word determines the bytes tested by the emitted punctuation classifier. Both operators have non-identifier kinds.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "update_scan", "arithmetic_scan", "pushed_registration", "scanned_registration", chapter: 1)],
+  [The punctuation branch selects `+%=` before `+%`. For `<=` and non-assignment `+%`, two consecutive token writes determine the registered source bytes and identifier. The result assumes the lexer reaches that branch with the specified word and enough capacity, and that the caller uses the resulting source span.],
   [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "settles_unique", "word_eq", "byte_suffix", "word_suffix", "spells_exact", "hash_total", chapter: 1)],
   [With valid offsets and enough index width for the next eight-byte read, hashing terminates and the word and byte comparisons test the exact UTF-8 slice. Opening the emitted loops at arbitrary depth gives the same eventual result as their fuel companions, independently of the values supplied at depth zero.],
   [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "widen_nat", "probe_empty", "probe_item", "hit_named", "lookup_finish", "lookup_complete", "lookup_missing", chapter: 1)],
@@ -14383,8 +14395,10 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The caller supplies the AST tags and the two interned operators to the traversal. With a consistent index, missing operators prevent publication and every selected request uses the pair returned by lookup. The proposal function remains a parameter.],
   [#_evidence("ArenaCorrespondence", "entry_equation", "entry_fuel", "entry_rejected", "entry_changed", "entry_agrees", "entry_linked")],
   [The optimizer entry returns the original tree on a rejected table. For representable sizes, each successful rewrite uses complete, sorted type rows. The emitted entry agrees with its fuel program when the calls it makes agree. Each successful visit inherits the linked allocator result under the same ABI assumptions.],
+  [#_evidence("ArenaCorrespondence", "candidate_guard", "plan_result", "proposal_source")],
+  [The first-order optimizer distinguishes solver search from a supplied proposal. It checks the candidate before search and decodes exactly the returned plan. A supplied proposal still passes through the AST publication checks.],
   [#_evidence("ArenaCorrespondence", "proposal_exact", "proposal_accepted", "proposal_linked", "plans_call", "plans_fuel", "plans_linked")],
-  [The generated callback checks the dispatch and decodes the plan returned by the solver. For any solver, each successful visit has a matching plan and agrees with the linked address, cursor and charge under the ABI assumptions. The solver may return no plan.],
+  [The emitted entry selects search. For any solver, each successful visit has a matching plan and agrees with the linked address, cursor and charge under the ABI assumptions. The solver may return no plan.],
   [#_evidence("ArenaCorrespondence", "history_lookup", "history_selection", "history_no_change")],
   [At sufficient depth the generated lookup equations and the fuel program agree on the identifiers from the insertion history. With either spelling unregistered, the module entry preserves the AST after every completed type table read.],
   [#_evidence("ArenaCorrespondence", "drive_names", "history_plans")],
@@ -14465,6 +14479,18 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [For a packed witness the report preserves the preceding output, the host rejection tag, operation and origin indices, authority, witness and denial data.],
   [#_evidence("ForgeCorrespondence", "pair_count", "pair_bound", "pair_record", "pair_denied", "policy_pairs", "emitted_rejection")],
   [Given a nonempty chain with room for its denials and an encoded witness, the executable and fuelled checks agree on the exact payload. Each present grant contributes a denial pair exactly when it rejects the authority.],
+  [#_evidence("ForgeCorrespondence", "audit_loop", "operation_branch", "audited_check", "audit_injective", "operation_permission")],
+  [An operation takes the source, fault or successful lookup branch. Given a valid success response, the gate emits just the audit for this operation exactly when all permissions hold.],
+  [#_evidence("ForgeCorrespondence", "operation_loop", "gate_directory", "trace_operations")],
+  [The executable gate emits the declaration records and then handles each encoded operation in directory order. The trace accounts for the output and scratch state after each branch.],
+  [#_evidence("ForgeCorrespondence", "keys_ready", "check_ready", "operation_ready", "walk_ready", "emitted_gate")],
+  [For encoded tables and valid successful responses, the exported gate agrees with its fuelled form once both graph routines supply the stated results with sufficient fuel.],
+  [#_evidence("ForgeCorrespondence", "rule_loop", "edge_loop", "node_loop", "emitted_index")],
+  [On any word array the extracted graph indexer agrees with the fuelled code for all sufficiently large fuel values.],
+  [#_evidence("ForgeCorrespondence", "segment_split", "segment_bound", "segment_head", "segment_tail", "edge_offsets", "direct_offsets", "node_offsets")],
+  [In a packed graph fitting in the word address space, the direct requirements and all three edge forms advance the cursor by their encoded lengths.],
+  [#_evidence("ForgeCorrespondence", "packed_rules", "packed_nodes", "packed_index", "indexed_gate")],
+  [The index records the package, item and body position of each node and rule in order. This discharges the index assumption in the gate proof. The requirement lookup assumptions remain.],
   [#_evidence("ReleaseContract", "least_closed", "ceiling_exact", "upgrade_chain", "client_transport", "distinct_brand_rejected", "table_exact", "table_transport", "ordered_extension", "layout_bounds")],
   [Closed capability rows account for all finite paths. A compatible export preserves client predicates over identity and cost. Checked field layouts stay within their payload and follow the declared order.],
   [#_evidence("ScopedMemory", "separate_bytes", "diamond", "covered", "commute", "serializable", "path_order", "joined_order", "split_access", "common_order", "address_exact", "byte_covered", "machine_serializable", "unbounded_alias")],

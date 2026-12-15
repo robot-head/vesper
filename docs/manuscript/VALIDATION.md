@@ -2,6 +2,84 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 compiler and replay follow-up (#7802)
+
+**Owner review required for the manuscript and evidence matrix.**
+The `dccebfdbf` chapter passed 1,101 theorems. On the `d202993db`
+tree bootstrap passed 970. The separate chapter audit timed out in
+native `FiberLease` replay under load. A retry uses the same snapshot,
+timeout and dependency requirements.
+
+The lexer initially gave the index mask a local binding. Stage 2 Wasm
+compiled this, but native Forge refused the table index. With the
+named `ByteIndex::Mask` the constant operand is visible to the native
+bounds check. Native Forge built and passed 24 authority tests. The
+mask and both table entries replayed in Lean. Rust passed all 47
+syntax and 77 expansion tests. The Stage 2 guest reported the two
+parameter names at bytes 15–18 and 32–36 and rejected the malformed
+escrow header. Direct Lean emission of the escrow view is distinct
+from Forge's checked macro path. The latter still declined in a trial
+CLI after parsing the corrected header.
+
+```text
+bazel build //:cli_wasm //:vesper-port-builder.wasm
+env VESPER_PORT_COMPILER=NATIVE VESPER_PORT_BUILDER=BUILDER.wasm VESPER_PORT_WASMTIME=WASMTIME VESPER_STAGE2_SERIAL=1 cargo +1.100.0 test --locked -p vesper-forge --test authority
+WASMTIME run --dir .::. CLI.wasm forge lean tests/fixtures/lean_extract/escrow_views.ves
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
+```
+
+## Chapter 1 marker and lexer checks (#7802)
+
+**Owner review required for all manuscript edits.** Bootstrap replay
+on `dccebfdbf` passed 939 theorems. The subsequent explicit loan
+scan passed all 23 targeted guest tests, including unrelated bindings
+between projections, all 22 authority cases and 12 extraction tests.
+The generic generator control now includes the copy and mutable cases.
+
+The CLI answer comparison exposed a refusal of the escrow-view
+fixture in the macro header reader. It treated `escrow` and `out` as
+parameter names. Both syntax implementations now account for all five
+explicit modes. In the isolated revision, the Rust expansion suite
+passed 77 tests. The bracket and parameter-marker replay passed 11
+theorems, 443 declarations and every registered dependency. The lexer
+replay passed 18 theorems and 50 dependencies over 7,563 declarations,
+including the emitted 256-entry table. Only `propext`,
+`Classical.choice` and `Quot.sound` were used. The lexer proof still
+assumes a correctly packed input word and the specified token writes.
+
+```text
+cargo +1.100.0 test --locked -p vesper-syntax --test expansion
+env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- stage2_macro_parameters_skip_out_and_escrow --exact
+env VESPER_CLI_WASM=CLI.wasm VESPER_LEAN=LEAN WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-cli-tests --test verify_extract_cli -- constant_array_literals_follow_the_declared_element_types --exact
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
+```
+
+## Chapter 1 first-order arena planning (#7802)
+
+**Owner review required for all manuscript changes.** The native builder
+refused the higher-order call in `specialize_tail_arenas`. The optimizer
+now selects a first-order plan source. A scratch package using the parser
+and optimizer returned 42 both under Stage 2 Wasm and in a linked x86-64
+ELF built by the Stage 2 port builder. It rejected missing type rows,
+installed address 8 and cursor 12, then rejected stale replay. This is a
+targeted package check. Repeat the complete shipped build on the PR head.
+
+The two affected gate guests independently returned zero on Stage 2b.
+The optimized and unoptimized CLI extractions and reports matched. Lean
+4.35.0 compiled the combined arena module. A focused kernel replay checked
+14 claims and 50 dependencies with no macro markers and only `propext`,
+`Classical.choice` and `Quot.sound`. The extraction opens the lookup
+and search imports, representing the proposal argument by its action on
+requests. Four binding mutations were rejected. The proof quantifies over
+solver replies and does not establish completeness of the solver or
+machine-code equivalence of the shipped compiler.
+
+```text
+env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- tail_arena --test-threads 1
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
+bazel build //:vesper_shipped_unix
+```
+
 ## Chapter 1 loan scanning and Logos integration (#7802)
 
 **Owner review required for all manuscript changes.** The `58b7a0bd0`
@@ -269,6 +347,26 @@ aspect manuscript test
 aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
 ```
+
+## Chapter 1 Forge graph index (#7802)
+
+**Owner review requested** for the graph index, the evidence matrix, gap 22 and this record.
+
+Use the dispatch and reporting commands below. The isolated Aspect run extracted all 19 blocks of `graph_index` and read the edge tags from the Rust host. Optimized and unoptimized extraction and reports matched. Two Stage 2 builds emitted identical combined Lean source (SHA-256 `6161a200a6a353ce5cad234483409d2211db60b4d1422f7b0c93c1b9e9eda37b`). Lean 4.35.0 kernel replay checked 3,127 constants across 126 Forge theorems with no macro markers and only `propext`, `Classical.choice` and `Quot.sound`. The declared dependencies passed.
+
+`emitted_index` establishes agreement with the fuelled code on arbitrary words. For every packed graph shorter than the word address space, `packed_index` proves the package, item and body positions for all node and rule rows. `indexed_gate` removes the index assumption in the gate trace. The proof still assumes an encoded graph and sufficient fuel and valid results for `requirements_in`. Rust construction, graph closure and execution coverage remain open.
+
+All 24 authority tests passed against the compiled Forge object, including an unresolved edge after a call and handler, an empty node and a lookup of the final node and rule. Rust formatting and the Clippy driver passed.
+
+## Chapter 1 Forge gate traversal (#7802)
+
+**Owner review requested** for gate traversal, the evidence matrix, gap 22 and this record.
+
+Aspect extracted the gate and authority routines together with the public `fg_gate` entry. It checked all 291 omitted executable declarations against their fuel companions, including the two fused entries. The call checks rejected a changed success branch, a redirected graph lookup and swapped graph arguments. Two Stage 2 builds emitted identical combined Lean source (SHA-256 `0ce609b722e85e7e02d37b00b41241c88c795f8bcc73621ea36fbc4c1c4a1d65`). The isolated Aspect run checked optimized and unoptimized code and reports and the declared dependencies. Lean 4.35.0 kernel replay checked 2,768 constants across 111 Forge theorems with no macro markers and only `propext`, `Classical.choice` and `Quot.sound`.
+
+`emitted_gate` proves agreement for the extracted gate wrapper and the operation trace. It assumes the graph index and requirement calls yield the stated results at sufficient fuel, the operation and expansion tables are encoded, and successful graph responses meet the layout, origin and grant hypotheses. Graph traversal, host table construction, decoding and coverage of actual execution remain open.
+
+Use the dispatch and reporting commands below. Renaming the scratch field to `ancestors` distinguishes it from the `chain` function during extraction. Both compilers produced the same object as before this rename, and the generated Rust binding matched. All 23 authority tests passed against the compiled Forge object, including source, graph fault, pure expansion and later denial in one fragment. Rust formatting, the Clippy driver and Vesper formatting passed. Stage 2 lint reported zero diagnostics with partial analysis.
 
 ## Chapter 1 Forge rejection records (#7802)
 

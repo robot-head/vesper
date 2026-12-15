@@ -213,6 +213,40 @@ fn unknown_and_late_resolution_fail_closed() {
 }
 
 #[test]
+fn a_graph_fault_does_not_skip_later_operations_or_reuse_their_state() {
+    let mut h = host();
+    let tokens = expand_in_app(&mut h, "let local = connect();", &[], |_| {
+        Quotation::new()
+            .text("let x =")
+            .token(claimed("@util/misc::ghost", GHOST))
+            .text("(); let y = hash_into(x);")
+            .token(claimed("@util/misc::sneaky", SNEAKY))
+            .text("()")
+    })
+    .unwrap();
+    let fragment = h.resolve(tokens).unwrap();
+    let err = check_authority(h.session(), fragment, &graph(), &policies(vec![])).unwrap_err();
+    assert_eq!(err.violations.len(), 2);
+    assert!(err.violations.iter().any(|v| matches!(
+        v,
+        Violation::Graph {
+            operation: OperationKind::Use { def: GHOST },
+            fault: GraphFault::MissingNode { def: GHOST, path },
+            ..
+        } if path == &[GHOST]
+    )));
+    assert!(err.violations.iter().any(|v| matches!(
+        v,
+        Violation::Exceeds {
+            operation: OperationKind::Use { def: SNEAKY },
+            requirement,
+            witness,
+            ..
+        } if *requirement == net() && witness == &[SNEAKY, CYCLE_A, CYCLE_B, CONNECT]
+    )));
+}
+
+#[test]
 fn undeclared_policies_fail_closed() {
     let mut h = host();
     let p = PolicySet::new().ceiling(ceiling(APP, vec![exact(net())]));
@@ -753,6 +787,52 @@ fn generated_call_of_spliced_caller_global_is_attributed_to_the_macro() {
             ..
         }]
     ));
+}
+
+#[test]
+fn mixed_edge_widths_preserve_later_nodes_and_handler_rules() {
+    let mut g = AuthorityGraph::new("mixed");
+    let first = AuthorityNode::new(APP_PRINT)
+        .direct(ffi(LIB_A))
+        .direct(ffi(LIB_B))
+        .calls(HASH_INTO)
+        .edge(GraphEdge::Handler {
+            effect: NET_EFFECT,
+            handler: TCP_HANDLER,
+        })
+        .edge(GraphEdge::Unresolved {
+            note: "pending call".into(),
+        });
+    g.add_node(first).unwrap();
+    g.add_node(AuthorityNode::new(HASH_INTO)).unwrap();
+    g.add_node(AuthorityNode::new(TCP_HANDLER).direct(ffi(LIB_B)))
+        .unwrap();
+    g.add_handler_rule(HandlerRule {
+        effect: HASH_INTO,
+        requires: [ffi(LIB_A)].into(),
+    })
+    .unwrap();
+    g.add_handler_rule(HandlerRule {
+        effect: NET_EFFECT,
+        requires: [net()].into(),
+    })
+    .unwrap();
+
+    assert!(matches!(
+        g.requirements(&OperationKind::Use { def: APP_PRINT }),
+        Err(GraphFault::Unresolved { at: APP_PRINT, note, .. }) if note == "pending call"
+    ));
+    let empty = g
+        .requirements(&OperationKind::Use { def: HASH_INTO })
+        .unwrap();
+    assert!(empty.is_empty());
+    let last = g
+        .requirements(&OperationKind::Handler {
+            effect: NET_EFFECT,
+            handler: TCP_HANDLER,
+        })
+        .unwrap();
+    assert_eq!(last.into_keys().collect::<Vec<_>>(), [net(), ffi(LIB_B)]);
 }
 
 #[test]

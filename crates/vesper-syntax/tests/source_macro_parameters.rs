@@ -11,6 +11,32 @@ fn parse(source: &str) -> macro_source::MacroSource {
 }
 
 #[test]
+fn out_and_escrow_markers_are_not_parameter_names() {
+    let text = format!(
+        "{KEEP}fn select(out /* dst */ dst: u64, escrow /* page */ page: Slice[u8]) -> u64 {{ keep!(1) }}"
+    );
+    let source = parse(&text);
+    let function = &source.functions()[0];
+    let spans = source.parameter_name_spans(function.id).unwrap();
+    assert_eq!(spans.len(), 2);
+    for (i, (pass, name)) in [(Pass::Out, "dst"), (Pass::Escrow, "page")]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(function.header.params[i].pass, pass);
+        assert_eq!(spans[i].start, text.find(&format!("{name}:")).unwrap());
+        assert_eq!(&text[spans[i].clone()], name);
+    }
+    for marker in ["out", "escrow", "out escrow"] {
+        let malformed = format!("{KEEP}fn bad({marker} : u64) -> u64 {{ keep!(1) }}");
+        assert!(
+            macro_source::parse(&malformed, Limits::default()).is_err(),
+            "{malformed}"
+        );
+    }
+}
+
+#[test]
 fn exact_header_tokens_preserve_passes_types_comments_and_self() {
     let text = format!(
         "// Unicode before offsets: λ 🦀\r\n{KEEP}\
