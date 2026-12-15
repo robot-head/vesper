@@ -1,8 +1,9 @@
 //! Compare the Vesper interpreter against the current component-host backend.
 #![cfg(all(not(target_arch = "wasm32"), feature = "component-host"))]
+use std::collections::HashMap;
 use vesper_nexus::interpreter::*;
 use vesper_nexus::ring::{FILTER_EVEN_DOUBLE_WAT, FILTER_THRESHOLD_WAT};
-use wasmtime::{Config, Engine, Instance, Memory, MemoryType, Module, Store, Trap};
+use wasmtime::{Config, Engine, Instance, Memory, MemoryType, Module, Store, Trap, Val};
 
 const BUDGET: u64 = 50000;
 const PAGE: usize = 65536;
@@ -109,6 +110,210 @@ fn both_ring_filters_match_bytes_and_fuel() {
 }
 
 #[test]
+fn active_data_precedes_start_and_invalid_bodies_precede_both() {
+    const MODULE: &str = r#"(module
+        (import "nexus" "ring" (memory 1))
+        (data (i32.const 0) "abcd")
+        (data (i32.const 1) "XY")
+        (func $init i32.const 4 i32.const 0 i32.load i32.store)
+        (start $init)
+        (func (export "run") (param i32) (result i32) local.get 0 i32.load))"#;
+    let data = wat::parse_str(MODULE).unwrap();
+    let engine = engine();
+    let module = Module::new(&engine, &data).unwrap();
+    let mut store = Store::new(&engine, ());
+    store.set_fuel(BUDGET).unwrap();
+    let memory = Memory::new(&mut store, MemoryType::new(1, None).unwrap()).unwrap();
+    let value = Instance::new(&mut store, &module, &[memory.into()])
+        .unwrap()
+        .get_typed_func::<u32, u32>(&mut store, RUN)
+        .unwrap()
+        .call(&mut store, 4)
+        .unwrap();
+    let mut image = vec![0; PAGE];
+    let actual = wasm_core(&data, RUN, &[4], &mut image, BUDGET);
+    assert_eq!(actual.status, OK);
+    assert_eq!(actual.value, u64::from(value));
+    assert!(memory.data(&store) == image);
+    assert_eq!(&image[..8], b"aXYdaXYd");
+    for (broken, expected) in [
+        (MODULE.replace("local.get 0", "local.get 1"), INVALID),
+        (MODULE.replace("(i32.const 0)", "(i32.const 65535)"), BOUNDS),
+        (MODULE.replace("(start $init)", "(start 1)"), INVALID),
+    ] {
+        let data = wat::parse_str(broken).unwrap();
+        image.fill(0);
+        let actual = wasm_core(&data, RUN, &[4], &mut image, BUDGET);
+        assert_eq!(actual.status, expected);
+        assert_eq!(actual.consumed, 0);
+        assert!(image.iter().all(|byte| *byte == 0));
+    }
+}
+
+#[test]
+fn nested_calls_and_branch_tables_match_values_and_fuel() {
+    let bytes = wat::parse_str(
+        r#"(module
+          (func (export "run") (param i32 i32 i32) (result i32)
+            local.get 0 local.get 1 local.get 2 call $sum i32.add)
+          (func $sum (param i32 i32) (result i32) (local i32)
+            local.get 0 local.set 2
+            local.get 1 i32.eqz
+            if local.get 2 return end
+            local.get 2 local.get 1 i32.const 1 i32.sub call $sum
+            local.get 1 i32.add)
+          (func (export "dispatch") (param i32 i32 i32) (result i32)
+            local.get 0 local.get 1 local.get 2 call $choose i32.add)
+          (func $choose (param i32 i32) (result i32)
+            block (result i32)
+              block (result i32)
+                i32.const 42 local.get 0 local.get 1 br_table 0 1 2
+              end
+              i32.const 7 i32.add
+            end
+            i32.const 4 i32.mul))"#,
+    )
+    .unwrap();
+    let engine = engine();
+    let module = Module::new(&engine, &bytes).unwrap();
+    for name in [RUN, "dispatch"] {
+        for selector in [0, 1, 2, 4, 31] {
+            let mut store = Store::new(&engine, ());
+            store.set_fuel(BUDGET).unwrap();
+            let reference = Instance::new(&mut store, &module, &[])
+                .unwrap()
+                .get_typed_func::<(u32, u32, u32), u32>(&mut store, name)
+                .unwrap()
+                .call(&mut store, (123, 99, selector))
+                .unwrap();
+            let args = [123, 99, u64::from(selector)];
+            let actual = wasm_core(&bytes, name, &args, &mut [], BUDGET);
+            assert_eq!(actual.status, OK, "{name} {selector}");
+            assert_eq!(actual.value, u64::from(reference), "{name} {selector}");
+            assert_eq!(
+                actual.consumed,
+                BUDGET - store.get_fuel().unwrap(),
+                "{name} {selector}"
+            );
+        }
+    }
+    assert_eq!(
+        wasm_core(&bytes, RUN, &[0], &mut [], BUDGET).status,
+        LINK_ERROR
+    );
+    assert_eq!(
+        wasm_core(&bytes, FILTER, &[], &mut [], BUDGET).status,
+        LINK_ERROR
+    );
+}
+
+#[test]
+fn wasmfx_yield_preserves_guest_frames_across_suspension() {
+    use vesper_nexus::wasmfx::YIELD_SUM_WAT;
+    const HANDLE: &str = "handle_sum";
+    const FIRST_YIELD: &str = "(suspend $yield (i32.const 1))";
+    let nested = YIELD_SUM_WAT
+        .replace(FIRST_YIELD, "(call $helper)")
+        .replace("(elem declare", "(func $helper (local i32) i32.const 40 local.set 0 local.get 0 suspend $yield local.get 0 suspend $yield) (elem declare");
+    for (text, expected) in [
+        (YIELD_SUM_WAT.to_owned(), 6),
+        (YIELD_SUM_WAT.replace(FIRST_YIELD, ""), 5),
+        (nested, 85),
+    ] {
+        let bytes = wat::parse_str(text).unwrap();
+        let actual = wasm_core(&bytes, HANDLE, &[], &mut [], BUDGET);
+        assert_eq!(actual.status, OK, "{actual:?}");
+        assert_eq!(actual.value, expected);
+        #[cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos")))]
+        {
+            let mut config = Config::new();
+            config
+                .consume_fuel(true)
+                .wasm_function_references(true)
+                .wasm_exceptions(true)
+                .wasm_stack_switching(true);
+            let engine = Engine::new(&config).unwrap();
+            let module = Module::new(&engine, &bytes).unwrap();
+            let mut store = Store::new(&engine, ());
+            store.set_fuel(BUDGET).unwrap();
+            let value = Instance::new(&mut store, &module, &[])
+                .unwrap()
+                .get_typed_func::<(), u32>(&mut store, HANDLE)
+                .unwrap()
+                .call(&mut store, ())
+                .unwrap();
+            assert_eq!(actual.value, u64::from(value));
+            assert_eq!(actual.consumed, BUDGET - store.get_fuel().unwrap());
+        }
+    }
+}
+
+#[test]
+fn continuation_aliases_trap_and_reachable_stacks_survive_collection() {
+    let module = |body: &str| {
+        wat::parse_str(format!(
+            r#"(module
+              (type $ft (func (result i32))) (type $ct (cont $ft))
+              (tag $yield (param i32))
+              (func $produce (result i32) i32.const 42)
+              (func $yielding (result i32) i32.const 12 suspend $yield i32.const 10)
+              (elem declare func $produce $yielding)
+              (func (export "run") (result i32)
+                (local $saved (ref null $ct)) (local $n i32)
+                {body}))"#
+        ))
+        .unwrap()
+    };
+    for (body, status) in [
+        ("local.get $saved resume $ct", NULL_REFERENCE),
+        ("ref.func $yielding cont.new $ct resume $ct", UNHANDLED_TAG),
+        (
+            "ref.func $produce cont.new $ct local.tee $saved resume $ct drop local.get $saved resume $ct",
+            INVALID_CONTINUATION,
+        ),
+        ("i32.const 0 resume $ct", INVALID),
+        ("ref.func $produce cont.new $ct resume $ft", INVALID),
+        (
+            "ref.func $produce cont.new $ct resume $ct (on $yield 0)",
+            INVALID,
+        ),
+    ] {
+        let actual = wasm_core(&module(body), RUN, &[], &mut [], BUDGET);
+        assert_eq!(actual.status, status, "{body}");
+        if status == INVALID {
+            assert_eq!(actual.consumed, 0);
+        }
+    }
+    let bytes = module(
+        r#"block (result i32 (ref $ct))
+             ref.func $yielding cont.new $ct resume $ct (on $yield 0)
+             return
+           end
+           local.set $saved
+           i32.const 2048 local.set $n
+           loop
+             ref.func $produce cont.new $ct drop
+             local.get $n i32.const 1 i32.sub local.tee $n br_if 0
+           end
+           local.get $saved resume $ct i32.add"#,
+    );
+    let actual = wasm_core(&bytes, RUN, &[], &mut [], BUDGET);
+    assert_eq!(actual.status, OK);
+    assert_eq!(actual.value, 22);
+}
+
+#[test]
+fn recursion_uses_bounded_guest_frames_and_fuel() {
+    let bytes = wat::parse_str(r#"(module (func $f (export "run") call $f))"#).unwrap();
+    let short = wasm_core(&bytes, RUN, &[], &mut [], 31);
+    assert_eq!(short.status, OUT_OF_FUEL);
+    assert_eq!(short.consumed, 31);
+    let deep = wasm_core(&bytes, RUN, &[], &mut [], BUDGET);
+    assert_eq!(deep.status, STACK_OVERFLOW);
+    assert!(deep.consumed > short.consumed && deep.consumed < BUDGET);
+}
+
+#[test]
 fn validation_precedes_execution_and_loops_are_metered() {
     let valid = wat::parse_str(r#"(module (func (export "run") (loop br 0)))"#).unwrap();
     let exhausted = wasm_core(&valid, RUN, &[], &mut [], BUDGET);
@@ -126,6 +331,13 @@ fn validation_precedes_execution_and_loops_are_metered() {
         r#"(module (func (export "run") (br 1)))"#,
         r#"(module (func (export "run") (if (i32.const 0) (then (i32.add)))))"#,
         r#"(module (memory 1) (func (export "run") (i32.store (i32.const 0) (i32.const 9)) (drop)))"#,
+        r#"(module (memory 1) (func (export "run") i32.const 0 i32.const 9 i32.store) (func drop))"#,
+        r#"(module (func (export "run")) (func (export "run")))"#,
+        r#"(module (func (export "run") call 1) (func (param i64)))"#,
+        r#"(module (func (export "run") call 2) (func))"#,
+        r#"(module (func (export "run") block (result i32) i32.const 1 i32.const 0 br_table 0 1 end drop))"#,
+        r#"(module (func (export "run") i32.const 0 br_table 0 1))"#,
+        r#"(module (func (export "run") local.get 0 drop) (func (param i32)))"#,
     ] {
         let bytes = wat::parse_str(text).unwrap();
         let mut data = vec![0; PAGE];
@@ -218,13 +430,266 @@ fn component_linkage_and_resource_boundaries() {
     assert_eq!(run(1, scenario::UNLEND, ticket), 0);
 }
 
-// The integer scripts at WebAssembly/spec c92c47aa986f7e88a1bf355a17aaeeaa401f23ca
-// put one export and one assertion per line. Isolate each exported function
-// in a single-entry module, preserving its signature and body. This reader
-// only handles the integer invocation grammar in these two pinned files.
+#[test]
+fn tuple_results_typed_blocks_and_branch_operands_match() {
+    let engine = engine();
+    for body in [
+        "i32.const 42 i64.const 123",
+        "i64.const -100 i32.const 42 i64.const 123 return",
+        "block (result i32 i64) i32.const -1 i32.const 42 i64.const 123 br 0 end",
+        "block (result i32 i64) i32.const 42 i64.const 123 local.get 0 br_if 0 end",
+        "block (result i32 i64) i64.const -1 i32.const 42 i64.const 123 local.get 0 br_table 0 1 end",
+        "i32.const 42 i64.const 123 local.get 0 if (param i32 i64) (result i32 i64) i64.const 1 i64.add end",
+        "i32.const 42 i64.const 123 local.get 0 if (param i32 i64) (result i32 i64) i64.const 1 i64.add else i64.const 2 i64.sub end",
+        "i32.const 42 i64.const 123 loop (param i32 i64) (result i32 i64) i64.const 2 i64.add local.get 0 i32.const 0 local.set 0 br_if 0 end",
+        "i32.const 42 i64.const 123 call $pair",
+    ] {
+        let bytes = wat::parse_str(format!(
+            r#"(module (func $pair (param i32 i64) (result i32 i64) local.get 0 local.get 1)
+                (func (export "run") (param i32) (result i32 i64) {body}))"#
+        ))
+        .unwrap();
+        let module = Module::new(&engine, &bytes).unwrap();
+        let mut store = Store::new(&engine, ());
+        store.set_fuel(BUDGET).unwrap();
+        let function = Instance::new(&mut store, &module, &[])
+            .unwrap()
+            .get_typed_func::<u32, (u32, u64)>(&mut store, RUN)
+            .unwrap();
+        for input in [0, 1, u32::MAX] {
+            store.set_fuel(BUDGET).unwrap();
+            let expected = function.call(&mut store, input).unwrap();
+            let mut results = [0; 2];
+            let run = wasm_values(&bytes, RUN, &[input.into()], &mut [], BUDGET, &mut results);
+            assert_eq!(run.status, OK, "{body}");
+            assert_eq!(run.value, results.len() as u64);
+            assert_eq!(results, [expected.0.into(), expected.1], "{body}");
+            assert_eq!(run.consumed, BUDGET - store.get_fuel().unwrap(), "{body}");
+        }
+        assert_eq!(
+            wasm_core(&bytes, RUN, &[0], &mut [], BUDGET).status,
+            LINK_ERROR
+        );
+        let mut short = [42];
+        let mismatch = wasm_values(&bytes, RUN, &[0], &mut [], BUDGET, &mut short);
+        assert_eq!(
+            (mismatch.status, mismatch.consumed, short),
+            (LINK_ERROR, 0, [42])
+        );
+        let mut outputs = [42, 43];
+        let trapped = wasm_values(&bytes, RUN, &[0], &mut [], 0, &mut outputs);
+        assert_eq!((trapped.status, outputs), (OUT_OF_FUEL, [42, 43]));
+    }
+}
+
+#[test]
+fn incorrect_tuples_are_rejected_before_guest_execution() {
+    let engine = engine();
+    for body in [
+        "block (result i32 i64) i32.const 1 end drop drop",
+        "block (param i64) drop end",
+        "i32.const 1 if (param i32) drop end",
+        "i64.const 2 i32.const 1 if (param i64) (result i32) drop i32.const 1 end drop",
+        "block (result i32 i64) block (result i64 i32) i64.const 2 i32.const 1 i32.const 0 br_table 0 1 end drop drop unreachable end drop drop",
+        "i32.const 1 i64.const 2 loop (param i32 i64) drop drop i64.const 2 i32.const 1 br 0 end",
+        "i64.const 1 i32.const 2 call $pair drop drop",
+    ] {
+        let bytes = wat::parse_str(format!(
+            r#"(module (func $pair (param i32 i64) (result i32 i64) local.get 0 local.get 1)
+                (func (export "run") {body}))"#
+        ))
+        .unwrap();
+        assert!(Module::validate(&engine, &bytes).is_err(), "{body}");
+        let run = wasm_core(&bytes, RUN, &[], &mut [], BUDGET);
+        assert_eq!((run.status, run.consumed), (INVALID, 0), "{body}");
+    }
+}
+
+#[test]
+fn scalar_arithmetic_and_conversion_edges_match() {
+    let engine = engine();
+    for (ty, expr) in [
+        ("f32", "f32.const -0.5 f32.nearest"),
+        ("f64", "f64.const 2.5 f64.nearest"),
+        ("f64", "f64.const -3.5 f64.nearest"),
+        ("f64", "f64.const 0x1p-1074 f64.ceil"),
+        ("f32", "f32.const -0x1p-149 f32.floor"),
+        ("f32", "f32.const 0x1p-149 f32.sqrt"),
+        ("f64", "f64.const 0x1p-1074 f64.sqrt"),
+        ("f64", "f64.const -0 f64.const 0 f64.min"),
+        ("f32", "f32.const -0 f32.const 0 f32.max"),
+        ("f32", "f32.const 1 f32.const -0 f32.div"),
+        ("f64", "f64.const 3 f64.const 0.5 f64.mul f64.trunc"),
+        ("i64", "f64.const 0x1.fffffffffffffp63 i64.trunc_f64_u"),
+        ("i64", "f64.const 0x1p64 i64.trunc_f64_u"),
+        ("i64", "f32.const nan i64.trunc_f32_s"),
+        ("i32", "f64.const -0.999 i32.trunc_f64_u"),
+        ("i32", "f64.const -2147483648.5 i32.trunc_f64_s"),
+        ("i32", "f32.const nan i32.trunc_sat_f32_s"),
+        ("i64", "f64.const inf i64.trunc_sat_f64_u"),
+        ("f32", "i64.const 0x8000008000000001 f32.convert_i64_u"),
+        ("f64", "i64.const -1 f64.convert_i64_u"),
+        ("f64", "i64.const -1 f64.convert_i64_s"),
+    ] {
+        let bytes =
+            wat::parse_str(format!(r#"(func (export "run") (result {ty}) {expr})"#)).unwrap();
+        let module = Module::new(&engine, &bytes).unwrap();
+        let mut store = Store::new(&engine, ());
+        store.set_fuel(BUDGET).unwrap();
+        let mut result = [Val::I32(0)];
+        let oracle = Instance::new(&mut store, &module, &[])
+            .unwrap()
+            .get_func(&mut store, RUN)
+            .unwrap()
+            .call(&mut store, &[], &mut result);
+        let actual = wasm_core(&bytes, RUN, &[], &mut [], BUDGET);
+        match oracle {
+            Ok(()) => assert_eq!(
+                (actual.status, actual.value),
+                (OK, raw(&result[0])),
+                "{expr}"
+            ),
+            Err(err) => match err.downcast_ref::<Trap>().unwrap() {
+                Trap::IntegerOverflow => assert_eq!(actual.status, OVERFLOW, "{expr}"),
+                Trap::BadConversionToInteger => assert_eq!(actual.status, BAD_CONVERSION, "{expr}"),
+                trap => panic!("{expr} {trap}"),
+            },
+        }
+        assert_eq!(
+            actual.consumed,
+            BUDGET - store.get_fuel().unwrap(),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn unaligned_scalar_accesses_match_traps_images_and_fuel() {
+    const MEMORY: &str = "mem";
+    let engine = engine();
+    for (ty, store_op, load_op, word) in [
+        ("i32", "store8", "load8_s", "-2"),
+        ("i32", "store16", "load16_u", "-3"),
+        ("i32", "store", "load", "0x80000000"),
+        ("i64", "store8", "load8_s", "-5"),
+        ("i64", "store8", "load8_u", "-6"),
+        ("i64", "store16", "load16_s", "-7"),
+        ("i64", "store16", "load16_u", "-8"),
+        ("i64", "store32", "load32_s", "-9"),
+        ("i64", "store32", "load32_u", "-10"),
+        ("i64", "store", "load", "0xfedcba9876543210"),
+        ("f32", "store", "load", "-nan:0x200000"),
+        ("f64", "store", "load", "nan:0x4000000000000"),
+    ] {
+        let bytes = wat::parse_str(format!(
+            r#"(module (memory (export "mem") 1 1)
+            (func (export "run") (param i32) (result {ty})
+              ({ty}.{store_op} offset=1 align=1 (local.get 0) ({ty}.const {word}))
+              ({ty}.{load_op} offset=1 align=1 (local.get 0)))
+            (func (export "overflow") (param i32) (result {ty})
+              ({ty}.{load_op} offset=65536 align=1 (local.get 0))))"#
+        ))
+        .unwrap();
+        let module = Module::new(&engine, &bytes).unwrap();
+        let mut store = Store::new(&engine, ());
+        let oracle = Instance::new(&mut store, &module, &[]).unwrap();
+        let memory = oracle.get_memory(&mut store, MEMORY).unwrap();
+        let mut image = vec![0; PAGE];
+        let mut instance = wasm_open_core(&bytes, &mut image, BUDGET).unwrap();
+        for (name, address) in [(RUN, 0), (RUN, 65532), (RUN, -1), ("overflow", 0)] {
+            store.set_fuel(BUDGET).unwrap();
+            let mut output = [Val::I32(0)];
+            let result = oracle.get_func(&mut store, name).unwrap().call(
+                &mut store,
+                &[Val::I32(address)],
+                &mut output,
+            );
+            let mut value = [0];
+            let actual = wasm_invoke(
+                &mut instance,
+                name,
+                &[address as u64],
+                &mut image,
+                BUDGET,
+                &mut value,
+            );
+            if let Err(err) = result {
+                assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::MemoryOutOfBounds));
+                assert_eq!(actual.status, BOUNDS);
+            } else {
+                assert_eq!(actual.status, OK);
+                assert_eq!(value, [raw(&output[0])]);
+            }
+            assert_eq!(
+                actual.consumed,
+                BUDGET - store.get_fuel().unwrap(),
+                "{ty}.{store_op} {address}"
+            );
+            assert!(image == memory.data(&store), "{ty}.{store_op} {address}");
+        }
+    }
+}
+
+#[test]
+fn reusable_core_runs_start_once_and_keeps_memory_after_traps() {
+    let bytes = wat::parse_str(
+        r#"(module
+      (memory 1)
+      (data (i32.const 0) "a")
+      (func $start (i32.store8 (i32.const 0) (i32.add (i32.load8_u (i32.const 0)) (i32.const 1))))
+      (start $start)
+      (func (export "set") (param f32 f64)
+        (f32.store (i32.const 1) (local.get 0))
+        (f64.store (i32.const 5) (local.get 1))
+        (i64.store32 (i32.const 65534) (i64.const -1)))
+      (func (export "read") (result i64 f32 f64)
+        (i64.load8_s (i32.const 0)) (f32.load (i32.const 1)) (f64.load (i32.const 5))))"#,
+    )
+    .unwrap();
+    let mut image = vec![0; PAGE];
+    assert_eq!(
+        wasm_open_core(&bytes, &mut image, 0).err(),
+        Some(OUT_OF_FUEL)
+    );
+    let mut instance = wasm_open_core(&bytes, &mut image, BUDGET).unwrap();
+    assert_eq!(image[0], b'b');
+    image[0] = 0xff;
+    let params = [0x7fa00000, 0xfff4000000000000];
+    let trapped = wasm_invoke(&mut instance, "set", &params, &mut image, BUDGET, &mut []);
+    assert_eq!(trapped.status, BOUNDS);
+    assert_eq!(image[PAGE - 1], 0);
+    let mut output = [0; 3];
+    for (name, mem, status) in [
+        ("missing", PAGE, LINK_ERROR),
+        ("read", 0, LINK_ERROR),
+        ("read", PAGE, OK),
+        ("read", PAGE, OK),
+    ] {
+        let run = wasm_invoke(
+            &mut instance,
+            name,
+            &[],
+            &mut image[..mem],
+            BUDGET,
+            &mut output,
+        );
+        assert_eq!(run.status, status);
+        if status == OK {
+            assert_eq!(run.value, output.len() as u64);
+            assert_eq!(output, [u64::MAX, params[0], params[1]]);
+        } else {
+            assert_eq!(run.consumed, 0);
+            assert_eq!(output, [0; 3]);
+        }
+    }
+}
+
+// The pinned scripts at WebAssembly/spec c92c47aa986f7e88a1bf355a17aaeeaa401f23ca
+// start each directive at column zero. Parse only their scalar action grammar
+// and fail on extra directives, unexpected shapes or changed counts.
 fn bits(value: &str, narrow: bool) -> u64 {
     const HEX: u32 = 16;
-    let digits = value.trim_start_matches('-').replace('_', "");
+    let digits = value.trim_start_matches(['-', '+']).replace('_', "");
     let magnitude = digits.strip_prefix("0x").map_or_else(
         || digits.parse::<u64>().unwrap(),
         |hex| u64::from_str_radix(hex, HEX).unwrap(),
@@ -237,124 +702,353 @@ fn bits(value: &str, narrow: bool) -> u64 {
     if narrow { u64::from(n as u32) } else { n }
 }
 
-#[test]
-#[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
-fn upstream_integer_actions() {
-    use std::{collections::HashMap, env, fs, path::PathBuf};
-    use wasmtime::Val;
-    const FILES: [(&str, usize, usize); 2] = [("i32.wast", 374, 83), ("i64.wast", 384, 29)];
-    const ASSERT_INVALID: &str = "(assert_invalid";
-    const TYPE_MISMATCH: &str = "\"type mismatch\"";
-    const EXPORT: &str = "(func (export \"";
-    const RETURN: &str = "(assert_return ";
-    const TRAP: &str = "(assert_trap ";
-    const INVOKE: &str = "(invoke \"";
-    const I32_CONST: &str = "i32.const";
-    const I64_CONST: &str = "i64.const";
-    const DIVIDE: &str = "\"integer divide by zero\"";
-    const INTEGER_OVERFLOW: &str = "\"integer overflow\"";
-    let root = PathBuf::from(env::var_os("VESPER_WASM_SPEC_CORE").unwrap());
-    let engine = engine();
-    for (file, count, invalid) in FILES {
-        let source = fs::read_to_string(root.join(file)).unwrap();
-        // Add the required entry export so a missing link cannot hide a
-        // validation failure. Leave every invalid function body untouched.
-        const ONE_PAGE: &str = "(memory 1)";
-        let mut rejected = 0;
-        for assertion in source.split(ASSERT_INVALID).skip(1) {
-            let (module, _) = assertion.split_once(TYPE_MISMATCH).unwrap();
-            let body = module.trim().strip_suffix(')').unwrap();
-            let bytes = wat::parse_str(format!("{body} (export \"run\" (func 0)))")).unwrap();
-            assert!(Module::validate(&engine, &bytes).is_err(), "{module}");
-            let mut memory = vec![0; if module.contains(ONE_PAGE) { PAGE } else { 0 }];
-            let actual = wasm_core(&bytes, RUN, &[], &mut memory, BUDGET);
-            assert_eq!(actual.status, INVALID, "{module}");
-            assert_eq!(actual.consumed, 0, "{module}");
-            rejected += 1;
-        }
-        assert_eq!(rejected, invalid, "{file}");
-        let mut entries = HashMap::new();
-        let mut checked = 0;
-        for line in source.lines().map(str::trim) {
-            if let Some(rest) = line.strip_prefix(EXPORT) {
-                let (name, _) = rest.split_once('"').unwrap();
-                let bytes = wat::parse_str(format!("(module {line})")).unwrap();
-                let module = Module::new(&engine, &bytes).unwrap();
-                assert!(entries.insert(name, (bytes, module)).is_none());
-                continue;
-            }
-            let Some(action) = line
-                .strip_prefix(RETURN)
-                .or_else(|| line.strip_prefix(TRAP))
-            else {
-                continue;
-            };
-            let (name, tail) = action
-                .strip_prefix(INVOKE)
-                .unwrap()
-                .split_once('"')
-                .unwrap();
-            let (args, expected) = tail.split_once(")) ").unwrap();
-            let (bytes, module) = &entries[name];
-            let mut input = Vec::new();
-            let mut params = Vec::new();
-            for arg in args.trim().strip_prefix('(').unwrap().split(") (") {
-                let (ty, value) = arg.split_once(' ').unwrap();
-                let n = bits(value, ty == I32_CONST);
-                input.push(n);
-                params.push(match ty {
-                    I32_CONST => Val::I32(n as i32),
-                    I64_CONST => Val::I64(n as i64),
-                    _ => panic!("{line}"),
-                });
-            }
-            let mut store = Store::new(&engine, ());
-            store.set_fuel(BUDGET).unwrap();
-            let mut output = [Val::I32(0)];
-            let result = Instance::new(&mut store, module, &[])
-                .unwrap()
-                .get_func(&mut store, name)
-                .unwrap()
-                .call(&mut store, &params, &mut output);
-            let actual = wasm_core(bytes, name, &input, &mut [], BUDGET);
-            let expected = expected.strip_suffix(')').unwrap();
-            if line.starts_with(TRAP) {
-                let (status, trap) = match expected {
-                    DIVIDE => (DIV_ZERO, Trap::IntegerDivisionByZero),
-                    INTEGER_OVERFLOW => (OVERFLOW, Trap::IntegerOverflow),
-                    _ => panic!("{line}"),
-                };
-                assert_eq!(actual.status, status, "{line}");
-                assert_eq!(
-                    result.unwrap_err().downcast_ref::<Trap>(),
-                    Some(&trap),
-                    "{line}"
-                );
-            } else {
-                result.unwrap();
-                let (ty, value) = expected
-                    .strip_prefix('(')
+const I32_CONST: &str = "i32.const";
+const I64_CONST: &str = "i64.const";
+const F32_CONST: &str = "f32.const";
+const F64_CONST: &str = "f64.const";
+const MALFORMED: &str = "assert_malformed";
+const RETURN: &str = "assert_return";
+const TRAP: &str = "assert_trap";
+const EXHAUSTION: &str = "assert_exhaustion";
+const INVOKE: &str = "invoke";
+const LINE_COMMENT: &str = ";;";
+
+struct Literals {
+    engine: Engine,
+    floats: HashMap<String, Val>,
+}
+
+impl Literals {
+    fn parse(&mut self, literal: &str) -> Val {
+        let (ty, value) = literal.split_once(' ').unwrap();
+        match ty {
+            I32_CONST => Val::I32(bits(value.trim(), true) as i32),
+            I64_CONST => Val::I64(bits(value.trim(), false) as i64),
+            // Use the existing WAT parser for the exact hexadecimal
+            // significands, NaN payloads and signed zeros in the scripts.
+            F32_CONST | F64_CONST => *self.floats.entry(literal.into()).or_insert_with(|| {
+                let ty = ty.split_once('.').unwrap().0;
+                let text = format!(r#"(func (export "run") (result {ty}) ({literal}))"#);
+                let module = Module::new(&self.engine, text).unwrap();
+                let mut store = Store::new(&self.engine, ());
+                store.set_fuel(BUDGET).unwrap();
+                let mut result = [Val::I32(0)];
+                Instance::new(&mut store, &module, &[])
                     .unwrap()
-                    .strip_suffix(')')
+                    .get_func(&mut store, RUN)
                     .unwrap()
-                    .split_once(' ')
+                    .call(&mut store, &[], &mut result)
                     .unwrap();
-                let oracle = match output[0] {
-                    Val::I32(n) if ty == I32_CONST => u64::from(n as u32),
-                    Val::I64(n) if ty == I64_CONST => n as u64,
-                    _ => panic!("{line}"),
-                };
-                assert_eq!(oracle, bits(value, ty == I32_CONST), "{line}");
-                assert_eq!(actual.status, OK, "{line}");
-                assert_eq!(actual.value, oracle, "{line}");
+                result[0]
+            }),
+            _ => panic!("{literal}"),
+        }
+    }
+}
+
+fn raw(value: &Val) -> u64 {
+    match *value {
+        Val::I32(v) => u64::from(v as u32),
+        Val::I64(v) => v as u64,
+        Val::F32(v) => v.into(),
+        Val::F64(v) => v,
+        _ => panic!("expected a scalar"),
+    }
+}
+
+fn image(text: &str) -> Vec<u8> {
+    const ONE_PAGE: &str = "(memory 1";
+    const INLINE_DATA: &str = "(memory (data";
+    vec![
+        0;
+        if text.contains(ONE_PAGE) || text.contains(INLINE_DATA) {
+            PAGE
+        } else {
+            0
+        }
+    ]
+}
+
+fn rejection(engine: &Engine, kind: &str, rest: &str) {
+    const QUOTE: &str = "(module quote";
+    const BINARY: &str = "(module binary";
+    let text = rest
+        .lines()
+        .map(|s| s.split(LINE_COMMENT).next().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let body = text.trim();
+    let mut joined = String::new();
+    let module = if let Some(mut literals) = body.strip_prefix(QUOTE) {
+        while let Some(quoted) = literals.trim_start().strip_prefix('"') {
+            let (literal, tail) = quoted.split_once('"').unwrap();
+            joined.push_str(literal);
+            literals = tail;
+        }
+        if kind == MALFORMED {
+            assert!(wat::parse_str(&joined).is_err(), "{joined}");
+            return;
+        }
+        &joined
+    } else if body.starts_with(BINARY) {
+        &body[..=body.find(')').unwrap()]
+    } else {
+        body.split_once('"').unwrap().0.trim()
+    };
+    let bytes = wat::parse_str(module).unwrap_or_else(|err| panic!("{module}\n{err}"));
+    assert!(Module::validate(engine, &bytes).is_err(), "{module}");
+    let mut memory = if body.starts_with(BINARY) {
+        vec![0; PAGE]
+    } else {
+        image(module)
+    };
+    assert_eq!(
+        wasm_open_core(&bytes, &mut memory, BUDGET).err(),
+        Some(INVALID),
+        "{module}"
+    );
+}
+
+fn check_scalar(literals: &mut Literals, expected: &str, output: Val, actual: u64, line: &str) {
+    const CANONICAL: &str = "nan:canonical";
+    const ARITHMETIC: &str = "nan:arithmetic";
+    const NAN32: u64 = 0x7fc00000;
+    const NAN64: u64 = 0x7ff8000000000000;
+    const SIGN32: u64 = 1 << 31;
+    const SIGN64: u64 = 1 << 63;
+    let literal = expected
+        .strip_prefix('(')
+        .unwrap()
+        .strip_suffix(')')
+        .unwrap();
+    let (ty, value) = literal.split_once(' ').unwrap();
+    if matches!(value.trim(), CANONICAL | ARITHMETIC) {
+        let (sign, quiet) = match (ty, output) {
+            (F32_CONST, Val::F32(_)) => (SIGN32, NAN32),
+            (F64_CONST, Val::F64(_)) => (SIGN64, NAN64),
+            _ => panic!("{line}"),
+        };
+        for bits in [actual, raw(&output)] {
+            if value.trim() == CANONICAL {
+                assert_eq!(bits & !sign, quiet, "{line}");
+            } else {
+                assert_eq!(bits & quiet, quiet, "{line}");
             }
+        }
+    } else {
+        let value = literals.parse(literal);
+        assert_eq!(
+            std::mem::discriminant(&value),
+            std::mem::discriminant(&output),
+            "{line}"
+        );
+        assert_eq!(raw(&value), raw(&output), "{line}");
+        assert_eq!(actual, raw(&output), "{line}");
+    }
+}
+
+struct ScriptModule<'a> {
+    store: Store<()>,
+    oracle: Instance,
+    instance: CoreInstance,
+    memory: Vec<u8>,
+    isolated: HashMap<&'a str, Vec<u8>>,
+    bytes: Vec<u8>,
+}
+
+impl<'a> ScriptModule<'a> {
+    fn new(engine: &Engine, text: &'a str, isolate: bool) -> Self {
+        const EXPORT: &str = "(func (export \"";
+        let bytes = wat::parse_str(format!("({text}")).unwrap();
+        let module = Module::new(engine, &bytes).unwrap();
+        let mut store = Store::new(engine, ());
+        store.set_fuel(BUDGET).unwrap();
+        let oracle = Instance::new(&mut store, &module, &[]).unwrap();
+        let mut memory = image(text);
+        let instance = wasm_open_core(&bytes, &mut memory, BUDGET)
+            .unwrap_or_else(|status| panic!("open failed {status}: {text}"));
+        let mut isolated = HashMap::new();
+        if isolate {
+            for line in text.lines().map(str::trim) {
+                if let Some(rest) = line.strip_prefix(EXPORT) {
+                    let (name, _) = rest.split_once('"').unwrap();
+                    let bytes = wat::parse_str(format!("(module {line})")).unwrap();
+                    assert!(isolated.insert(name, bytes).is_none());
+                }
+            }
+        }
+        Self {
+            store,
+            oracle,
+            instance,
+            memory,
+            isolated,
+            bytes,
+        }
+    }
+
+    fn action(&mut self, literals: &mut Literals, kind: &str, rest: &str) {
+        const DIVIDE: &str = "\"integer divide by zero\"";
+        const INTEGER_OVERFLOW: &str = "\"integer overflow\"";
+        const CALL_STACK: &str = "\"call stack exhausted\"";
+        const ACCESS: &str = "\"out of bounds memory access\"";
+        const INVALID_INTEGER: &str = "\"invalid conversion to integer\"";
+        const EXHAUSTION_BUDGET: u64 = 1_000_000;
+        const CALL: &str = "(invoke ";
+        let line = rest.split(LINE_COMMENT).next().unwrap().trim();
+        let text = if kind == INVOKE {
+            line
+        } else {
+            line.strip_prefix(CALL).unwrap().strip_suffix(')').unwrap()
+        };
+        let (name, mut tail) = text.strip_prefix('"').unwrap().split_once('"').unwrap();
+        let mut params = Vec::new();
+        while let Some(arg) = tail.trim_start().strip_prefix('(') {
+            let (literal, next) = arg.split_once(')').unwrap();
+            params.push(literals.parse(literal));
+            tail = next;
+        }
+        let expected = tail.trim_start().strip_prefix(')').unwrap().trim();
+        let input: Vec<_> = params.iter().map(raw).collect();
+        let budget = if kind == EXHAUSTION {
+            EXHAUSTION_BUDGET
+        } else {
+            BUDGET
+        };
+        self.store.set_fuel(budget).unwrap();
+        let function = self.oracle.get_func(&mut self.store, name).unwrap();
+        let arity = function.ty(&self.store).results().len();
+        let mut output = vec![Val::I32(0); arity];
+        let oracle = function.call(&mut self.store, &params, &mut output);
+        let mut results = vec![0; arity];
+        let actual = wasm_invoke(
+            &mut self.instance,
+            name,
+            &input,
+            &mut self.memory,
+            budget,
+            &mut results,
+        );
+        if !self.isolated.is_empty() {
+            for bytes in [&self.bytes, &self.isolated[name]] {
+                let single = wasm_core(bytes, name, &input, &mut [], budget);
+                assert_eq!(actual.status, single.status, "{line}");
+                assert_eq!(results[0], single.value, "{line}");
+                assert_eq!(actual.consumed, single.consumed, "{line}");
+            }
+        }
+        if matches!(kind, TRAP | EXHAUSTION) {
+            let (status, trap) = match expected {
+                DIVIDE => (DIV_ZERO, Trap::IntegerDivisionByZero),
+                INTEGER_OVERFLOW => (OVERFLOW, Trap::IntegerOverflow),
+                CALL_STACK => (STACK_OVERFLOW, Trap::StackOverflow),
+                ACCESS => (BOUNDS, Trap::MemoryOutOfBounds),
+                INVALID_INTEGER => (BAD_CONVERSION, Trap::BadConversionToInteger),
+                _ => panic!("{line}"),
+            };
+            assert_eq!(actual.status, status, "{line}");
             assert_eq!(
-                actual.consumed,
-                BUDGET - store.get_fuel().unwrap(),
+                oracle.unwrap_err().downcast_ref::<Trap>(),
+                Some(&trap),
                 "{line}"
             );
-            checked += 1;
+        } else {
+            oracle.unwrap();
+            assert_eq!(actual.status, OK, "{line}");
+            assert_eq!(actual.value, arity as u64, "{line}");
+            if expected.is_empty() {
+                assert_eq!(arity, 0, "{line}");
+            } else {
+                assert_eq!(arity, 1, "{line}");
+                check_scalar(literals, expected, output[0], results[0], line);
+            }
         }
-        assert_eq!(checked, count, "{file}");
+        if kind == EXHAUSTION {
+            // Native and guest stack limits are independent.
+            assert!((1..budget).contains(&actual.consumed), "{line}");
+        } else {
+            assert_eq!(
+                actual.consumed,
+                budget - self.store.get_fuel().unwrap(),
+                "{line}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
+fn upstream_scalar_actions() {
+    use std::{env, fs, path::PathBuf};
+    // Script, modules, invocations (including traps), invalid, malformed.
+    const FILES: [(&str, usize, usize, usize, usize); 24] = [
+        ("i32.wast", 1, 374, 83, 2),
+        ("i64.wast", 1, 384, 29, 2),
+        ("int_literals.wast", 1, 30, 0, 20),
+        ("int_exprs.wast", 19, 89, 0, 0),
+        ("forward.wast", 1, 4, 0, 0),
+        ("switch.wast", 1, 26, 1, 0),
+        ("labels.wast", 1, 25, 3, 0),
+        ("fac.wast", 1, 7, 0, 0),
+        ("f32_bitwise.wast", 1, 360, 3, 0),
+        ("f64_bitwise.wast", 1, 360, 3, 0),
+        ("f32_cmp.wast", 1, 2400, 6, 0),
+        ("f64_cmp.wast", 1, 2400, 6, 0),
+        ("address.wast", 4, 255, 1, 0),
+        ("endianness.wast", 1, 68, 0, 0),
+        ("float_memory.wast", 6, 84, 0, 0),
+        ("store.wast", 1, 9, 51, 7),
+        ("align.wast", 25, 48, 44, 48),
+        ("f32.wast", 1, 2500, 11, 2),
+        ("f64.wast", 1, 2500, 11, 2),
+        ("float_misc.wast", 1, 470, 0, 0),
+        ("conversions.wast", 1, 593, 25, 0),
+        ("float_literals.wast", 2, 99, 0, 78),
+        ("float_exprs.wast", 98, 829, 0, 0),
+        ("const.wast", 402, 300, 0, 76),
+    ];
+    const DIRECTIVE: &str = "\n(";
+    const MODULE: &str = "module";
+    const INVALID_MODULE: &str = "assert_invalid";
+    let root = PathBuf::from(env::var_os("VESPER_WASM_SPEC_CORE").unwrap());
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    for (file, modules, count, invalid, malformed) in FILES {
+        let source = fs::read_to_string(root.join(file)).unwrap();
+        let mut current = None;
+        let mut counts = (0, 0, 0, 0);
+        for directive in source.strip_prefix('(').unwrap_or(&source).split(DIRECTIVE) {
+            let text = directive.trim();
+            if text.starts_with(";;") || text.is_empty() {
+                continue;
+            }
+            let (kind, rest) = text.split_once(char::is_whitespace).unwrap();
+            match kind {
+                MODULE => {
+                    let isolate = matches!(file, "i32.wast" | "i64.wast");
+                    current = Some(ScriptModule::new(&literals.engine, text, isolate));
+                    counts.0 += 1;
+                }
+                INVALID_MODULE | MALFORMED => {
+                    rejection(&literals.engine, kind, rest);
+                    if kind == INVALID_MODULE {
+                        counts.2 += 1;
+                    } else {
+                        counts.3 += 1;
+                    }
+                }
+                RETURN | TRAP | EXHAUSTION | INVOKE => {
+                    current
+                        .as_mut()
+                        .unwrap()
+                        .action(&mut literals, kind, rest.trim());
+                    counts.1 += 1;
+                }
+                _ => panic!("unexpected directive {file} {kind}"),
+            }
+        }
+        assert_eq!(counts, (modules, count, invalid, malformed), "{file}");
     }
 }

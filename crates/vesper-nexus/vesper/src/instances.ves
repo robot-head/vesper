@@ -1,0 +1,179 @@
+// Shared compiled plugin and tenant-scoped resources. Each invocation
+// gets a fresh stack. A trap poisons just the calling instance.
+use self::{BlobSlot, WasmRun, PluginState};
+use self::binary::{CONFIG, FINISHED, LINK_ERROR, POISONED, TENANT_BUSY, OUT_OF_FUEL};
+use self::blob::{reclaim, table};
+use self::component::{link, RUN_PARAMS};
+use self::machine::{check_entry, START_ONLY, CALL_ONLY};
+use self::module::{Module, NO_START};
+use self::schedule::{task, poll, MAX_JOBS, MAX_SLOTS};
+use self::validate::{Program, validate};
+
+// The synthesized start invocation in Wasmtime 51 charges an entry
+// and a call in addition to the instructions in the guest's start body.
+const START_DISPATCH_COST: u64 = 2;
+
+pub copy struct Instance {
+    id: u64,
+    tenant: u64,
+    budget: u64,
+    consumed: u64,
+    poisoned: bool
+}
+
+pub struct Runtime {
+    module: Module,
+    program: Program,
+    live: ChunkSeq[Instance],
+    next: u64,
+    slots: ChunkSeq[BlobSlot],
+    tickets: ChunkSeq[BlobSlot]
+}
+
+pub fn compile(in bytes: Slice[u8], capacity: u64) -> Runtime eff [Fail[u64]] {
+    if capacity > MAX_SLOTS {
+        return Fail::raise(CONFIG);
+    }
+    let module = link(in bytes);
+    check_entry(in module, RUN_PARAMS, true);
+    if module.memory {
+        return Fail::raise(LINK_ERROR);
+    }
+    let program = validate(in bytes, in module);
+    Runtime {
+        module,
+        program,
+        live: ChunkSeq::new[Instance](),
+        next: 1,
+        slots: table(capacity),
+        tickets: table(capacity)
+    }
+}
+
+fn summary(inst: Instance, slots: u64, tickets: u64) -> PluginState {
+    PluginState {
+        id: inst.id,
+        tenant: inst.tenant,
+        consumed: inst.consumed,
+        remaining: inst.budget -% inst.consumed,
+        poisoned: inst.poisoned,
+        resources: slots,
+        lends: tickets
+    }
+}
+
+fn release(inout h.{slots, tickets}: Runtime, inst: Instance) -> PluginState {
+    let lends = reclaim(inout h.tickets.as_slice_mut(), inst.tenant);
+    let resources = reclaim(inout h.slots.as_slice_mut(), inst.tenant);
+    summary(inst, resources, lends)
+}
+
+pub fn instantiate(inout h: Runtime, tenant: u64, budget: u64) -> u64 eff [Fail[u64]] {
+    for i in 0..h.live.len() {
+        if let Option::Some(other) = h.live.try_get(i) {
+            if other.tenant == tenant {
+                return Fail::raise(TENANT_BUSY);
+            }
+        }
+    }
+    if h.live.len() >= MAX_JOBS || h.next == 0 {
+        return Fail::raise(CONFIG);
+    }
+    let mut inst = Instance { id: h.next, tenant, budget, consumed: 0, poisoned: false };
+    if h.module.start != NO_START {
+        if budget < START_DISPATCH_COST {
+            return Fail::raise(OUT_OF_FUEL);
+        }
+        let mut job = task(tenant, 0, 0, budget, 0);
+        job.pool.timer.phase = START_ONLY;
+        job.consumed = START_DISPATCH_COST;
+        let outcome = poll(
+            in h.module,
+            in h.program,
+            inout job,
+            inout h.slots.as_slice_mut(),
+            inout h.tickets.as_slice_mut()
+        );
+        let status = outcome.status;
+        if status != 0 {
+            let _ = release(inout h, inst);
+            return Fail::raise(status);
+        }
+        inst.consumed = outcome.consumed;
+    }
+    h.live.push(inst);
+    h.next = h.next +% 1;
+    inst.id
+}
+
+pub fn call(inout h: Runtime, id: u64, scenario: u32, arg: u64) -> WasmRun {
+    for i in 0..h.live.len() {
+        if let Option::Some(mut inst) = h.live.try_get(i) {
+            if inst.id != id {
+                continue;
+            }
+            if inst.poisoned {
+                return WasmRun { status: POISONED, value: 0, consumed: inst.consumed };
+            }
+            let mut job = task(inst.tenant, widen_u64(scenario), arg, inst.budget, 0);
+            job.pool.timer.phase = CALL_ONLY;
+            job.consumed = inst.consumed;
+            let outcome = poll(
+                in h.module,
+                in h.program,
+                inout job,
+                inout h.slots.as_slice_mut(),
+                inout h.tickets.as_slice_mut()
+            );
+            inst.poisoned = outcome.status != 0;
+            inst.consumed = outcome.consumed;
+            h.live.try_set(i, inst);
+            return outcome;
+        }
+    }
+    WasmRun { status: FINISHED, value: 0, consumed: 0 }
+}
+
+fn count(in values: Slice[BlobSlot], tenant: u64) -> u64 {
+    let mut n: u64 = 0;
+    for i in 0..values.len() {
+        if let Option::Some(v) = values.try_get(i) {
+            if v.live && v.tenant == tenant {
+                n = n +% 1;
+            }
+        }
+    }
+    n
+}
+
+pub fn inspect(in h: Runtime, id: u64) -> PluginState eff [Fail[u64]] {
+    for i in 0..h.live.len() {
+        if let Option::Some(inst) = h.live.try_get(i) {
+            if inst.id == id {
+                return summary(
+                    inst,
+                    count(in h.slots.as_slice(), inst.tenant),
+                    count(in h.tickets.as_slice(), inst.tenant)
+                );
+            }
+        }
+    }
+    Fail::raise(FINISHED)
+}
+
+pub fn destroy(inout h: Runtime, id: u64) -> PluginState eff [Fail[u64]] {
+    for i in 0..h.live.len() {
+        if let Option::Some(inst) = h.live.try_get(i) {
+            if inst.id != id {
+                continue;
+            }
+            if let Option::Some(last) = h.live.pop() {
+                if i < h.live.len() {
+                    h.live.try_set(i, last);
+                }
+            }
+            return release(inout h, inst);
+        }
+    }
+    Fail::raise(FINISHED)
+}

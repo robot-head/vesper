@@ -1,30 +1,173 @@
 // Every executable loop edge includes a charged branch. Metering follows
 // Wasmtime's default integer operator schedule, including function entry.
 use self::{BlobSlot, fuel_charge, PAGE_BYTES, U32_MAX_U64};
-use self::binary::{I32, I64, EMPTY, LINK_ERROR, UNREACHABLE, OUT_OF_FUEL, INVALID};
-use self::module::{Module};
-use self::validate::{validate};
+use self::binary::{
+    I32, I64, F32, EMPTY, LINK_ERROR, UNREACHABLE, OUT_OF_FUEL, INVALID, STACK_OVERFLOW,
+    NULL_REFERENCE, INVALID_CONTINUATION, UNHANDLED_TAG, BOUNDS
+};
+use self::module::{Module, function_at, NO_START, initialize, MULTI_RESULT};
+use self::component::{RUN_PARAMS};
+use self::float::{conversion, convert};
+use self::host::{Store, store, floor, log, LOG, FLOOR};
+use self::validate::{Instruction, Program, validate};
 use self::blob::{invoke, result_type};
 use self::ops::{
-    TRAP, NOP, BLOCK, LOOP, IF, ELSE, END, BR, BR_IF, RETURN, CALL, DROP, SELECT, GET, SET, TEE,
-    STORE32, MEM_SIZE, CONST32, CONST64, is_unary, is_memory, cost, unary, binary, memory
+    TRAP, NOP, BLOCK, LOOP, IF, ELSE, END, BR, BR_IF, BR_TABLE, RETURN, CALL, DROP, SELECT, GET,
+    SET, TEE, STORE32, MEM_SIZE, CONST32, CONST64, F32_CONST, F64_CONST, is_unary, is_memory, cost,
+    unary, binary, memory, REF_FUNC, CONT_NEW, SUSPEND, RESUME, SIMD, V128_LOAD, V128_STORE,
+    V128_CONST, I64X2_ADD, LANE_BYTES, VECTOR_BYTES
 };
 
 const ENTRY_COST: u64 = 1;
-const RUN_ARITY: u64 = 2;
+const MAX_CALL_DEPTH: u64 = 1024;
+const MAX_VALUES: u64 = 131072;
+const MAX_FIBERS: u64 = 256;
+
+copy struct Activation {
+    pc: u64,
+    end: u64,
+    base: u64,
+    height: u64,
+    results: u64
+}
 
 struct Machine {
     locals: ChunkSeq[u64],
-    stack: ChunkSeq[u64],
-    charged: u64
+    stack: ChunkSeq[u64]
+}
+
+struct Fiber {
+    active: Activation,
+    vm: Machine,
+    callers: ChunkSeq[Activation]
+}
+
+struct Continuation {
+    token: u64,
+    fiber: Fiber,
+    started: bool
+}
+
+struct Handler {
+    resume: Instruction,
+    fiber: Fiber
+}
+
+struct Collector {
+    tokens: ChunkSeq[u64],
+    marks: ChunkSeq[bool],
+    scratch: ChunkSeq[Continuation]
+}
+
+fn restore(inout dormant: ChunkSeq[Continuation], inout skipped: ChunkSeq[Continuation]) {
+    while skipped.len() > 0 {
+        if let Option::Some(other) = skipped.pop() {
+            dormant.push(sink other);
+        }
+    }
+}
+
+// Moving the complete fiber out of this arena consumes the one-shot
+// reference. Any aliases left on a guest stack become stale immediately.
+fn claim(
+    inout dormant: ChunkSeq[Continuation],
+    token: u64,
+    inout skipped: ChunkSeq[Continuation]
+) -> Continuation eff [Fail[u64]] {
+    if token == 0 {
+        return Fail::raise(NULL_REFERENCE);
+    }
+    loop {
+        let next = match dormant.pop() {
+            Option::Some(next) => next,
+            Option::None => {
+                restore(inout dormant, inout skipped);
+                return Fail::raise(INVALID_CONTINUATION);
+            },
+        };
+        if next.token == token {
+            restore(inout dormant, inout skipped);
+            return next;
+        }
+        skipped.push(sink next);
+    }
+}
+
+fn weight(in fiber: Fiber) -> u64 {
+    fiber.vm.locals.len() +% fiber.vm.stack.len() +% fiber.callers.len()
+}
+
+// Tokens are issued in ascending order. Only previously issued tokens
+// can occur inside a newly suspended fiber. A reverse pass thus visits
+// all reachable stacks, including continuations held by continuations.
+// Conservatively retain any i64 whose bits match a live reference.
+fn mark(in values: Slice[u64], in tokens: Slice[u64], inout marks: ChunkSeq[bool]) {
+    for i in 0..values.len() {
+        let v = values.try_get(i).unwrap_or(0);
+        if v <= U32_MAX_U64 {
+            continue;
+        }
+        let mut low: u64 = 0;
+        let mut high = tokens.len();
+        while low < high {
+            let mid = low +% (high -% low) / 2;
+            let current = tokens.try_get(mid).unwrap_or(0);
+            if current == v {
+                marks.try_set(mid, true);
+                break;
+            }
+            if current < v {
+                low = mid +% 1;
+            } else {
+                high = mid;
+            }
+        }
+    }
+}
+
+fn mark_machine(in vm: Machine, in tokens: Slice[u64], inout marks: ChunkSeq[bool]) {
+    mark(in vm.locals.as_slice(), in tokens, inout marks);
+    mark(in vm.stack.as_slice(), in tokens, inout marks);
+}
+
+fn collect(
+    in vm: Machine,
+    in handlers: Slice[Handler],
+    inout dormant: ChunkSeq[Continuation],
+    inout gc: Collector,
+    inout retained: u64
+) {
+    gc.tokens.clear();
+    gc.marks.clear();
+    for i in 0..dormant.len() {
+        match dormant.try_get(i) {
+            Option::Some(k) => gc.tokens.push(k.token),
+            Option::None => return,
+        }
+        gc.marks.push(false);
+    }
+    mark_machine(in vm, in gc.tokens.as_slice(), inout gc.marks);
+    for i in 0..handlers.len() {
+        match handlers.try_get(i) {
+            Option::Some(h) => mark_machine(in h.fiber.vm, in gc.tokens.as_slice(), inout gc.marks),
+            Option::None => return,
+        }
+    }
+    while dormant.len() > 0 {
+        if let Option::Some(k) = dormant.pop() {
+            if gc.marks.try_get(dormant.len()).unwrap_or(false) {
+                mark_machine(in k.fiber.vm, in gc.tokens.as_slice(), inout gc.marks);
+                gc.scratch.push(sink k);
+            } else {
+                retained = retained -% weight(in k.fiber);
+            }
+        }
+    }
+    restore(inout dormant, inout gc.scratch);
 }
 
 fn machine(local_count: u64) -> Machine {
-    Machine {
-        locals: ChunkSeq::with_capacity[u64](local_count),
-        stack: ChunkSeq::new[u64](),
-        charged: 0
-    }
+    Machine { locals: ChunkSeq::with_capacity[u64](local_count), stack: ChunkSeq::new[u64]() }
 }
 
 fn charge(inout consumed: u64, budget: u64, amount: u64, inout visible: u64) eff [Fail[u64]] {
@@ -43,6 +186,147 @@ fn pop(inout stack: ChunkSeq[u64]) -> u64 eff [Fail[u64]] {
     }
 }
 
+fn unwind(inout stack: ChunkSeq[u64], height: u64, carry: u64) eff [Fail[u64]] {
+    let end = height +% carry;
+    if stack.len() < end {
+        Fail::raise(INVALID);
+    }
+    if end == stack.len() {
+        return;
+    }
+    // Move the tuple down in declaration order before discarding the
+    // intervening operands. The source and destination can overlap.
+    let from = stack.len() -% carry;
+    for i in 0..carry {
+        let value = stack.try_get(from +% i).unwrap_or(0);
+        stack.try_set(height +% i, value);
+    }
+    while stack.len() > end {
+        let _ = stack.pop();
+    }
+}
+
+fn vector(inst: Instruction, inout stack: ChunkSeq[u64], inout mem: Slice[u8]) eff [Fail[u64]] {
+    if inst.height == V128_CONST {
+        stack.push(inst.arg);
+        stack.push(inst.end);
+    } else if inst.height == I64X2_ADD {
+        let high = pop(inout stack);
+        let low = pop(inout stack);
+        let high_sum = pop(inout stack) +% high;
+        let low_sum = pop(inout stack) +% low;
+        stack.push(low_sum);
+        stack.push(high_sum);
+    } else {
+        let store = inst.height == V128_STORE;
+        let high = if store { pop(inout stack) } else { 0 };
+        let low = if store { pop(inout stack) } else { 0 };
+        let at = pop(inout stack) +% inst.arg;
+        if at +% VECTOR_BYTES > mem.len() {
+            Fail::raise(BOUNDS);
+        }
+        if store {
+            mem.try_write_u64_le(at, low);
+            mem.try_write_u64_le(at +% LANE_BYTES, high);
+        } else {
+            stack.push(mem.try_read_u64_le(at).unwrap_or(0));
+            stack.push(mem.try_read_u64_le(at +% LANE_BYTES).unwrap_or(0));
+        }
+    }
+}
+
+// A call consumes just its arguments. The caller's operands and locals
+// stay below the two frame bases until the callee returns.
+fn enter(
+    in module: Module,
+    in program: Program,
+    index: u64,
+    inout vm: Machine
+) -> Activation eff [Fail[u64]] {
+    let f = function_at(in module, index);
+    let base = vm.locals.len();
+    if base +% f.count > MAX_VALUES {
+        return Fail::raise(STACK_OVERFLOW);
+    }
+    let height = vm.stack.len() -% f.signature.arity;
+    for i in 0..f.count {
+        let value = vm.stack.try_get(height +% i).unwrap_or(0);
+        let kind = module.locals.try_get(f.base +% i).unwrap_or(EMPTY);
+        vm.locals.push(
+            if kind == I32 || kind == F32 {
+                value & U32_MAX_U64
+            } else {
+                value
+            }
+        );
+    }
+    unwind(inout vm.stack, height, 0);
+    let start = program.starts.try_get(index).unwrap_or(program.code.len());
+    let end = match program.code.try_get(start) {
+        Option::Some(root) => root.end,
+        Option::None => return Fail::raise(INVALID),
+    };
+    let results = f.signature.returns.end -% f.signature.returns.pos;
+    Activation { pc: start +% 1, end, base, height, results }
+}
+
+pub fn check_entry(in module: Module, arity: u64, component: bool) eff [Fail[u64]] {
+    let entry = function_at(in module, module.entry);
+    let sig = entry.signature;
+    if arity != sig.arity
+        || (component
+            && (sig.arity != RUN_PARAMS
+                || module.locals.try_get(entry.base).unwrap_or(EMPTY) != I32
+                || module.locals.try_get(entry.base +% 1).unwrap_or(EMPTY) != I64
+                || sig.result != I64))
+    {
+        Fail::raise(LINK_ERROR);
+    }
+}
+
+pub struct Arena {
+    host: Store,
+    dormant: ChunkSeq[Continuation],
+    handlers: ChunkSeq[Handler],
+    timer: Timer
+}
+
+pub struct Timer {
+    quantum: u64,
+    paused: bool,
+    initializing: bool,
+    phase: u8,
+    token: u64,
+    retained: u64,
+    saved: Fiber
+}
+
+// A reusable instance executes start once, before admitting calls.
+pub const START_AND_CALL: u8 = 0;
+pub const START_ONLY: u8 = 1;
+pub const CALL_ONLY: u8 = 2;
+
+pub fn arena() -> Arena {
+    Arena {
+        host: store(0, 0, 0),
+        dormant: ChunkSeq::new[Continuation](),
+        handlers: ChunkSeq::new[Handler](),
+        timer: Timer {
+            quantum: 0,
+            paused: false,
+            initializing: false,
+            phase: START_AND_CALL,
+            token: U32_MAX_U64,
+            retained: 0,
+            saved: Fiber {
+                active: Activation { pc: 0, end: 0, base: 0, height: 0, results: 0 },
+                vm: machine(0),
+                callers: ChunkSeq::new[Activation]()
+            }
+        }
+    }
+}
+
 pub fn execute(
     in bytes: Slice[u8],
     in module: Module,
@@ -53,97 +337,320 @@ pub fn execute(
     component: bool,
     tenant: u64,
     inout slots: Slice[BlobSlot],
-    inout tickets: Slice[BlobSlot]
+    inout tickets: Slice[BlobSlot],
+    inout pool: Arena
 ) -> u64 eff [Fail[u64]] {
-    let sig = module.signature;
-    if args.len() != sig.arity
-        || (component
-            && (sig.arity != RUN_ARITY
-                || sig.first != I32
-                || sig.second != I64
-                || sig.result != I64))
-    {
-        return Fail::raise(LINK_ERROR);
+    check_entry(in module, args.len(), component);
+    let program = validate(in bytes, in module);
+    initialize(in bytes, in module, inout mem);
+    resume_guest(
+        in module,
+        in program,
+        in args,
+        inout mem,
+        budget,
+        inout consumed,
+        tenant,
+        inout slots,
+        inout tickets,
+        inout pool
+    )
+}
+
+pub fn resume_guest(
+    in module: Module,
+    in program: Program,
+    in args: Slice[u64],
+    inout mem: Slice[u8],
+    budget: u64,
+    inout consumed: u64,
+    tenant: u64,
+    inout slots: Slice[BlobSlot],
+    inout tickets: Slice[BlobSlot],
+    inout pool: Arena
+) -> u64 eff [Fail[u64]] {
+    run(
+        in module,
+        in program,
+        in args,
+        inout mem,
+        budget,
+        inout consumed,
+        tenant,
+        inout slots,
+        inout tickets,
+        inout pool.host,
+        inout pool.dormant,
+        inout pool.handlers,
+        inout pool.timer
+    )
+}
+
+pub fn drain(inout pool.{dormant, handlers}: Arena) {
+    // Sequences of affine elements require explicit draining, even
+    // after a guest trap interrupts a suspended set of calls.
+    while pool.dormant.len() > 0 {
+        let _ = pool.dormant.pop();
     }
-    let code = validate(in bytes, in module);
-    let mut vm = machine(module.locals.len());
-    for i in 0..module.locals.len() {
-        let bits = args.try_get(i).unwrap_or(0);
-        vm.locals.push(
-            if module.locals.try_get(i).unwrap_or(EMPTY) == I32 {
-                bits & U32_MAX_U64
-            } else {
-                bits
+    while pool.handlers.len() > 0 {
+        let _ = pool.handlers.pop();
+    }
+}
+
+fn run(
+    in module: Module,
+    in program: Program,
+    in args: Slice[u64],
+    inout mem: Slice[u8],
+    budget: u64,
+    inout consumed: u64,
+    tenant: u64,
+    inout slots: Slice[BlobSlot],
+    inout tickets: Slice[BlobSlot],
+    inout host: Store,
+    inout dormant: ChunkSeq[Continuation],
+    inout handlers: ChunkSeq[Handler],
+    inout timer: Timer
+) -> u64 eff [Fail[u64]] {
+    let entry = function_at(in module, module.entry);
+    let sig = entry.signature;
+    let mut vm = machine(if timer.paused { 0 } else { entry.count });
+    let mut callers = ChunkSeq::new[Activation]();
+    let mut initializing = if timer.paused {
+        timer.initializing
+    } else {
+        timer.phase != CALL_ONLY && module.start != NO_START
+    };
+    let slice_start = consumed;
+    let mut charged = consumed;
+    let mut active = if timer.paused {
+        timer.paused = false;
+        swap(inout vm, inout timer.saved.vm);
+        swap(inout callers, inout timer.saved.callers);
+        timer.saved.active
+    } else {
+        let first = if initializing {
+            module.start
+        } else {
+            vm.stack.extend(in args);
+            module.entry
+        };
+        charge(inout charged, budget, ENTRY_COST, inout consumed);
+        enter(in module, in program, first, inout vm)
+    };
+    let mut token = timer.token;
+    let mut retained = timer.retained;
+    let mut gc = Collector {
+        tokens: ChunkSeq::new[u64](),
+        marks: ChunkSeq::new[bool](),
+        scratch: ChunkSeq::new[Continuation]()
+    };
+    loop {
+        if active.pc == active.end {
+            consumed = charged;
+            unwind(inout vm.stack, active.height, active.results);
+            unwind(inout vm.locals, active.base, 0);
+            match callers.pop() {
+                Option::Some(caller) => active = caller,
+                Option::None => {
+                    let handler = match handlers.pop() {
+                        Option::Some(h) => h,
+                        Option::None => {
+                            if !initializing {
+                                break;
+                            }
+                            if timer.phase == START_ONLY {
+                                return 0;
+                            }
+                            initializing = false;
+                            vm.stack.extend(in args);
+                            active = enter(in module, in program, module.entry, inout vm);
+                            charge(inout charged, budget, ENTRY_COST, inout consumed);
+                            continue;
+                        },
+                    };
+                    let value = pop(inout vm.stack);
+                    retained = retained -% weight(in handler.fiber);
+                    vm = handler.fiber.vm;
+                    active = handler.fiber.active;
+                    callers = handler.fiber.callers;
+                    vm.stack.push(value);
+                },
             }
-        );
-    }
-    let mut pc: u64 = 1;
-    charge(inout vm.charged, budget, ENTRY_COST, inout consumed);
-    while pc < code.len() {
-        let inst = match code.try_get(pc) {
+            continue;
+        }
+        if vm.stack.len() +% vm.locals.len() +% retained > MAX_VALUES {
+            collect(in vm, in handlers.as_slice(), inout dormant, inout gc, inout retained);
+            if vm.stack.len() +% vm.locals.len() +% retained > MAX_VALUES {
+                return Fail::raise(STACK_OVERFLOW);
+            }
+        }
+        let mut inst = match program.code.try_get(active.pc) {
             Option::Some(v) => v,
             Option::None => return Fail::raise(INVALID),
         };
         let op = inst.op;
-        pc = pc +% 1;
-        charge(inout vm.charged, budget, cost(op), inout consumed);
+        let mut checkpoint = op == LOOP;
+        active.pc = active.pc +% 1;
+        charge(inout charged, budget, cost(op), inout consumed);
         // Calls and explicit traps publish pending fuel. Hardware traps
         // expose the last published counter in Wasmtime's Store.
-        if op == CALL || op == TRAP {
-            consumed = vm.charged;
+        if op == CALL || op == TRAP || op == RESUME || op == SUSPEND {
+            consumed = charged;
+        }
+        // An offset that cannot fit even at address zero in the largest
+        // declared memory becomes an explicit trap in Wasmtime. Publish
+        // the pending fuel here just as for an explicit unreachable.
+        if (is_memory(op)
+            || (op == SIMD && (inst.height == V128_LOAD || inst.height == V128_STORE)))
+            && inst.end > module.memory_limit
+        {
+            consumed = charged;
+            return Fail::raise(BOUNDS);
         }
         if op == TRAP {
             return Fail::raise(UNREACHABLE);
         } else if op == RETURN {
-            break;
+            active.pc = active.end;
         } else if op == IF {
             if pop(inout vm.stack) == 0 {
-                pc = inst.arg;
+                active.pc = inst.arg;
             }
         } else if op == ELSE {
-            pc = inst.end;
-        } else if op == BR || op == BR_IF {
-            if op == BR || pop(inout vm.stack) != 0 {
-                let target = match code.try_get(inst.arg) {
+            active.pc = inst.end;
+        } else if op == BR || op == BR_IF || op == BR_TABLE {
+            if op == BR_TABLE {
+                let selector = pop(inout vm.stack);
+                let offset = if selector < inst.arg {
+                    selector
+                } else {
+                    inst.arg
+                };
+                inst = match program.code.try_get(active.pc +% offset) {
                     Option::Some(v) => v,
                     Option::None => return Fail::raise(INVALID),
                 };
-                let value = if inst.carry { pop(inout vm.stack) } else { 0 };
-                while vm.stack.len() > inst.height {
-                    let _ = vm.stack.pop();
-                }
-                if inst.carry {
-                    vm.stack.push(value);
-                }
-                pc = if target.op == LOOP {
+            }
+            if op != BR_IF || pop(inout vm.stack) != 0 {
+                let target = match program.code.try_get(inst.arg) {
+                    Option::Some(v) => v,
+                    Option::None => return Fail::raise(INVALID),
+                };
+                unwind(inout vm.stack, active.height +% inst.height, inst.carry);
+                active.pc = if target.op == LOOP {
+                    checkpoint = true;
                     inst.arg +% 1
                 } else {
                     target.end
                 };
             }
-        } else if op == CONST32 || op == CONST64 {
+        } else if op == CONST32
+            || op == CONST64
+            || op == F32_CONST
+            || op == F64_CONST
+            || op == REF_FUNC
+        {
             vm.stack.push(inst.arg);
         } else if op == GET {
-            vm.stack.push(vm.locals.try_get(inst.arg).unwrap_or(0));
+            vm.stack.push(vm.locals.try_get(active.base +% inst.arg).unwrap_or(0));
         } else if op == SET || op == TEE {
             let value = pop(inout vm.stack);
-            vm.locals.try_set(inst.arg, value);
+            vm.locals.try_set(active.base +% inst.arg, value);
             if op == TEE {
                 vm.stack.push(value);
             }
-        } else if op == CALL {
-            let arg = pop(inout vm.stack);
-            let value = invoke(inst.arg, arg, tenant, inout slots, inout tickets);
-            if result_type(inst.arg) != EMPTY {
-                vm.stack.push(value);
+        } else if op == CONT_NEW {
+            if dormant.len() +% handlers.len() >= MAX_FIBERS {
+                collect(in vm, in handlers.as_slice(), inout dormant, inout gc, inout retained);
+                if dormant.len() +% handlers.len() >= MAX_FIBERS {
+                    return Fail::raise(STACK_OVERFLOW);
+                }
             }
+            let producer = pop(inout vm.stack);
+            let mut fresh = machine(0);
+            let first = enter(in module, in program, producer, inout fresh);
+            let fiber = Fiber { active: first, vm: fresh, callers: ChunkSeq::new[Activation]() };
+            token = token +% 1;
+            retained = retained +% weight(in fiber);
+            dormant.push(Continuation { token, fiber, started: false });
+            vm.stack.push(token);
+        } else if op == RESUME {
+            let mut next = claim(inout dormant, pop(inout vm.stack), inout gc.scratch);
+            if !next.started {
+                charge(inout charged, budget, ENTRY_COST, inout consumed);
+            }
+            retained = retained -% weight(in next.fiber);
+            swap(inout active, inout next.fiber.active);
+            swap(inout vm, inout next.fiber.vm);
+            swap(inout callers, inout next.fiber.callers);
+            retained = retained +% weight(in next.fiber);
+            handlers.push(Handler { resume: inst, fiber: next.fiber });
+        } else if op == SUSPEND {
+            let mut handler = match handlers.pop() {
+                Option::Some(h) => h,
+                Option::None => return Fail::raise(UNHANDLED_TAG),
+            };
+            let arm = handler.resume;
+            if arm.carry == 0 || arm.arg != inst.arg {
+                return Fail::raise(UNHANDLED_TAG);
+            }
+            let value = pop(inout vm.stack);
+            retained = retained -% weight(in handler.fiber);
+            swap(inout active, inout handler.fiber.active);
+            swap(inout vm, inout handler.fiber.vm);
+            swap(inout callers, inout handler.fiber.callers);
+            retained = retained +% weight(in handler.fiber);
+            token = token +% 1;
+            dormant.push(Continuation { token, fiber: handler.fiber, started: true });
+            active.pc = match program.code.try_get(arm.end) {
+                Option::Some(target) => target.end,
+                Option::None => return Fail::raise(INVALID),
+            };
+            unwind(inout vm.stack, active.height +% arm.height, 0);
+            vm.stack.push(value);
+            vm.stack.push(token);
+        } else if op == CALL {
+            match module.imports.try_get(inst.arg) {
+                Option::Some(symbol) => {
+                    let arg = pop(inout vm.stack);
+                    if symbol == LOG {
+                        let ptr = pop(inout vm.stack);
+                        log(inout host, in mem, ptr, arg);
+                    } else if symbol == FLOOR {
+                        vm.stack.push(floor(inout host, arg));
+                    } else {
+                        let value = invoke(symbol, arg, tenant, inout slots, inout tickets);
+                        if result_type(symbol) != EMPTY {
+                            vm.stack.push(value);
+                        }
+                    }
+                },
+                Option::None => {
+                    if callers.len() >= MAX_CALL_DEPTH {
+                        return Fail::raise(STACK_OVERFLOW);
+                    }
+                    callers.push(active);
+                    checkpoint = true;
+                    let callee = inst.arg -% module.imports.len();
+                    active = enter(in module, in program, callee, inout vm);
+                    charge(inout charged, budget, ENTRY_COST, inout consumed);
+                },
+            }
+        } else if op == SIMD {
+            vector(inst, inout vm.stack, inout mem);
         } else if op == DROP {
             let _ = pop(inout vm.stack);
+            if inst.carry != 0 {
+                let _ = pop(inout vm.stack);
+            }
         } else if op == SELECT {
             let cond = pop(inout vm.stack);
             let right = pop(inout vm.stack);
             let left = pop(inout vm.stack);
             vm.stack.push(if cond != 0 { left } else { right });
+        } else if conversion(op) {
+            let value = pop(inout vm.stack);
+            vm.stack.push(convert(op, value, inst.arg != 0));
         } else if is_unary(op) {
             let value = pop(inout vm.stack);
             vm.stack.push(unary(op, value));
@@ -165,9 +672,31 @@ pub fn execute(
             let a = pop(inout vm.stack);
             vm.stack.push(binary(op, a, b));
         }
+        // Wasmtime checks the current fuel interval at loop headers
+        // and guest function entries. A slice can therefore finish a
+        // straight-line block after crossing the quantum.
+        if timer.quantum > 0
+            && checkpoint
+            && charged -% slice_start >= timer.quantum
+            && charged < budget
+        {
+            timer.paused = true;
+            timer.initializing = initializing;
+            timer.token = token;
+            timer.retained = retained;
+            timer.saved.active = active;
+            swap(inout vm, inout timer.saved.vm);
+            swap(inout callers, inout timer.saved.callers);
+            consumed = charged;
+            return 0;
+        }
     }
-    consumed = vm.charged;
-    if sig.result == EMPTY {
+    if sig.result == MULTI_RESULT {
+        // Retain the result tuple in the now idle fiber until the ABI
+        // caller copies it. Components always lift a single value.
+        swap(inout vm.stack, inout timer.saved.vm.stack);
+        timer.saved.vm.stack.len()
+    } else if sig.result == EMPTY {
         0
     } else {
         pop(inout vm.stack)

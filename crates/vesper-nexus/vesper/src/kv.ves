@@ -1,0 +1,596 @@
+// Binary linker and canonical ABI for the plugin-kv world. Resolve
+// aliases by component index space and validate the nested tuning
+// interface and both lifted signatures before executing either export.
+use self::{PAGE_BYTES, BlobSlot, KvRun};
+use self::machine::{Arena, execute};
+use self::binary::{
+    Cursor, CUSTOM, COMPONENT, I32, I64, EMPTY, INVALID, LINK_ERROR, BOUNDS, MAX_IMPORTS, header,
+    index, span, read, read_name, named, require, custom
+};
+use self::component::{
+    CORE_MODULE, CORE_INSTANCES, ALIASES, TYPES, CANON, IMPORTS, EXPORTS, TYPE_FUNC, TYPE_INSTANCE,
+    U32, U64, DECL_TYPE, DECL_EXPORT, CORE_KIND, FUNCTION_KIND, TYPE_KIND, INSTANCE_KIND,
+    IMPORT_NAME, SINGLE_RESULT, INSTANCE_EXPORT, CORE_EXPORT, LIFT, LOWER, SYNC, INSTANTIATE,
+    FROM_EXPORTS, CORE_INSTANCE, NO_BINDING, RUN_BINDING, RUN, expect, bind
+};
+use self::host::{FLOOR, LOG, LEVELS, SHARED_MEMORY};
+use self::module::{Link, Module, decode, function_at, memory_provider, same};
+
+const NESTED: u8 = 4;
+const INSTANCES: u8 = 5;
+const ENUM: u8 = 0x6d;
+const VARIANT: u8 = 0x71;
+const RESULT: u8 = 0x6a;
+const STRING: u8 = 0x73;
+const DECL_ALIAS: u8 = 2;
+const OUTER: u8 = 2;
+const EQUALITY: u8 = 0;
+const MEMORY_KIND: u8 = 2;
+const MEMORY_OPTION: u8 = 3;
+const STORE_DECLARATIONS: u64 = 4;
+const FLOOR_TYPE: u64 = 2;
+const INSTANCE_COUNT: u64 = 3;
+const TUNING_ARGUMENTS: u64 = 2;
+const LEVEL: u64 = 1;
+const FAULT: u64 = 2;
+const STORE: u64 = 3;
+const RUN_RESULT: u64 = 4;
+const SET: u64 = 5;
+const MEMORY_INSTANCE: u64 = 0;
+const HOST_INSTANCE: u64 = 1;
+const GUEST_INSTANCE: u64 = 2;
+const MAIN_MODULE: u64 = 1;
+const TUNING_INSTANCE: u64 = 1;
+const FAULTS: u64 = 3;
+const STORE_NAME: Str = "vesper:kv/store@0.2.0";
+const TUNING_NAME: Str = "vesper:kv/tuning@0.2.0";
+const LEVEL_NAME: Str = "level";
+const FLOOR_NAME: Str = "floor";
+const SET_NAME: Str = "set-level";
+const LEVEL_IMPORT: Str = "import-type-level";
+const SET_IMPORT: Str = "import-func-set-level";
+const RESULT_SIZE: u64 = 24;
+const RESULT_PAYLOAD: u64 = 8;
+const FAULT_PAYLOAD: u64 = 16;
+const DENIED: u8 = 1;
+const QUOTA: u8 = 2;
+const ERR: u8 = 1;
+
+struct Graph {
+    types: ChunkSeq[u64],
+    funcs: ChunkSeq[u64],
+    core: ChunkSeq[u64],
+    links: ChunkSeq[Link],
+    memory: Cursor,
+    module: Cursor,
+    namespace: Cursor,
+    instances: u64,
+    stored: bool,
+    logged: bool,
+    aliased: bool,
+    nested: bool,
+    tuning: bool,
+    tuning_exported: bool,
+    fault_exported: bool,
+    run_exported: bool
+}
+
+fn graph() -> Graph {
+    let none = Cursor { pos: 0, end: 0 };
+    Graph {
+        types: ChunkSeq::new[u64](),
+        funcs: ChunkSeq::new[u64](),
+        core: ChunkSeq::new[u64](),
+        links: ChunkSeq::new[Link](),
+        memory: none,
+        module: none,
+        namespace: none,
+        instances: 0,
+        stored: false,
+        logged: false,
+        aliased: false,
+        nested: false,
+        tuning: false,
+        tuning_exported: false,
+        fault_exported: false,
+        run_exported: false
+    }
+}
+
+fn label(in b: Slice[u8], inout c: Cursor, in name: Str) eff [Fail[u64]] {
+    if !named(in b, read_name(in b, inout c), in name) {
+        Fail::raise(LINK_ERROR);
+    }
+}
+
+fn resolve(in b: Slice[u8], inout c: Cursor, in space: Slice[u64]) -> u64 eff [Fail[u64]] {
+    let symbol = space.try_get(index(in b, inout c)).unwrap_or(NO_BINDING);
+    if symbol == NO_BINDING {
+        return Fail::raise(LINK_ERROR);
+    }
+    symbol
+}
+
+fn level(in b: Slice[u8], inout c: Cursor) eff [Fail[u64]] {
+    require(index(in b, inout c) == LEVELS);
+    label(in b, inout c, in "low");
+    label(in b, inout c, in "high");
+}
+
+fn level_func(in b: Slice[u8], inout c: Cursor, ty: u64) eff [Fail[u64]] {
+    require(index(in b, inout c) == 1);
+    label(in b, inout c, in "l");
+    require(index(in b, inout c) == ty);
+    expect(in b, inout c, SINGLE_RESULT);
+    require(index(in b, inout c) == ty);
+}
+
+fn store_type(in b: Slice[u8], inout c: Cursor, in types: Slice[u64]) eff [Fail[u64]] {
+    require(index(in b, inout c) == STORE_DECLARATIONS);
+    expect(in b, inout c, DECL_ALIAS);
+    expect(in b, inout c, TYPE_KIND);
+    expect(in b, inout c, OUTER);
+    require(index(in b, inout c) == 1 && resolve(in b, inout c, in types) == LEVEL);
+    expect(in b, inout c, DECL_EXPORT);
+    expect(in b, inout c, IMPORT_NAME);
+    label(in b, inout c, in LEVEL_NAME);
+    expect(in b, inout c, TYPE_KIND);
+    expect(in b, inout c, EQUALITY);
+    require(index(in b, inout c) == 0);
+    expect(in b, inout c, DECL_TYPE);
+    expect(in b, inout c, TYPE_FUNC);
+    level_func(in b, inout c, 1);
+    expect(in b, inout c, DECL_EXPORT);
+    expect(in b, inout c, IMPORT_NAME);
+    label(in b, inout c, in FLOOR_NAME);
+    expect(in b, inout c, FUNCTION_KIND);
+    require(index(in b, inout c) == FLOOR_TYPE);
+}
+
+fn declaration(in b: Slice[u8], inout c: Cursor, in types: Slice[u64]) -> u64 eff [Fail[u64]] {
+    let kind = read(in b, inout c);
+    if kind == ENUM {
+        level(in b, inout c);
+        LEVEL
+    } else if kind == VARIANT {
+        require(index(in b, inout c) == FAULTS);
+        label(in b, inout c, in "missing");
+        expect(in b, inout c, 1);
+        expect(in b, inout c, U64);
+        expect(in b, inout c, 0);
+        label(in b, inout c, in "denied");
+        expect(in b, inout c, 0);
+        expect(in b, inout c, 0);
+        label(in b, inout c, in "quota");
+        expect(in b, inout c, 1);
+        expect(in b, inout c, U32);
+        expect(in b, inout c, 0);
+        FAULT
+    } else if kind == TYPE_INSTANCE {
+        store_type(in b, inout c, in types);
+        STORE
+    } else if kind == RESULT {
+        expect(in b, inout c, 1);
+        expect(in b, inout c, U64);
+        expect(in b, inout c, 1);
+        require(resolve(in b, inout c, in types) == FAULT);
+        RUN_RESULT
+    } else {
+        require(kind == TYPE_FUNC && index(in b, inout c) == 1);
+        let name = read_name(in b, inout c);
+        if named(in b, name, in "msg") {
+            expect(in b, inout c, STRING);
+            expect(in b, inout c, 1);
+            require(index(in b, inout c) == 0);
+            LOG
+        } else if named(in b, name, in "seed") {
+            expect(in b, inout c, U64);
+            expect(in b, inout c, SINGLE_RESULT);
+            require(resolve(in b, inout c, in types) == RUN_RESULT);
+            RUN_BINDING
+        } else {
+            require(named(in b, name, in "l") && resolve(in b, inout c, in types) == LEVEL);
+            expect(in b, inout c, SINGLE_RESULT);
+            require(resolve(in b, inout c, in types) == LEVEL);
+            SET
+        }
+    }
+}
+
+fn tuning_component(in b: Slice[u8], range: Cursor, inout types: ChunkSeq[u64]) eff [Fail[u64]] {
+    let mut file = range;
+    header(in b, inout file, COMPONENT);
+    // The nested component has a separate type index space.
+    let base = types.len();
+    let mut imported = false;
+    let mut exported = false;
+    let mut level_exported = false;
+    let mut level_imported = false;
+    while file.pos < file.end {
+        let id = read(in b, inout file);
+        let mut c = span(in b, inout file);
+        if id == CUSTOM {
+            custom(in b, c);
+            continue;
+        }
+        require(id == TYPES || id == IMPORTS || id == EXPORTS);
+        let count = index(in b, inout c);
+        require(count <= MAX_IMPORTS);
+        for i in 0..count {
+            if id == TYPES {
+                let symbol = declaration(in b, inout c, in types[base..types.len()]);
+                require(symbol == SET || symbol == LEVEL);
+                types.push(symbol);
+            } else {
+                expect(in b, inout c, IMPORT_NAME);
+                let name = read_name(in b, inout c);
+                let kind = read(in b, inout c);
+                if id == IMPORTS && kind == TYPE_KIND {
+                    require(!level_imported && named(in b, name, in LEVEL_IMPORT));
+                    expect(in b, inout c, EQUALITY);
+                    require(resolve(in b, inout c, in types[base..types.len()]) == LEVEL);
+                    level_imported = true;
+                    types.push(LEVEL);
+                } else if id == IMPORTS {
+                    require(!imported && kind == FUNCTION_KIND && named(in b, name, in SET_IMPORT));
+                    require(resolve(in b, inout c, in types[base..types.len()]) == SET);
+                    imported = true;
+                } else if kind == TYPE_KIND {
+                    require(!level_exported && named(in b, name, in LEVEL_NAME));
+                    require(resolve(in b, inout c, in types[base..types.len()]) == LEVEL);
+                    expect(in b, inout c, 0);
+                    level_exported = true;
+                    types.push(LEVEL);
+                } else {
+                    require(
+                        imported
+                            && !exported
+                            && kind == FUNCTION_KIND
+                            && named(in b, name, in SET_NAME)
+                    );
+                    require(index(in b, inout c) == 0);
+                    expect(in b, inout c, 1);
+                    expect(in b, inout c, FUNCTION_KIND);
+                    require(resolve(in b, inout c, in types[base..types.len()]) == SET);
+                    exported = true;
+                }
+            }
+            require(types.len() -% base <= MAX_IMPORTS);
+        }
+        require(c.pos == c.end);
+    }
+    require(exported && level_exported && level_imported);
+    types.truncate(base);
+}
+
+fn import_item(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout g.{funcs, logged, stored, types}: Graph
+) eff [Fail[u64]] {
+    expect(in b, inout c, IMPORT_NAME);
+    let name = read_name(in b, inout c);
+    let kind = read(in b, inout c);
+    let symbol = resolve(in b, inout c, in g.types.as_slice());
+    if kind == INSTANCE_KIND {
+        require(!g.stored && symbol == STORE && named(in b, name, in STORE_NAME));
+        g.stored = true;
+    } else {
+        require(!g.logged && kind == FUNCTION_KIND && symbol == LOG && named(in b, name, in "log"));
+        g.funcs.push(LOG);
+        g.logged = true;
+    }
+}
+
+fn alias(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout g.{aliased, core, funcs, instances, memory, stored}: Graph
+) eff [Fail[u64]] {
+    let kind = read(in b, inout c);
+    if kind == FUNCTION_KIND {
+        expect(in b, inout c, INSTANCE_EXPORT);
+        require(g.stored && index(in b, inout c) == 0);
+        label(in b, inout c, in FLOOR_NAME);
+        g.funcs.push(FLOOR);
+    } else {
+        require(kind == CORE_KIND);
+        let field = read(in b, inout c);
+        expect(in b, inout c, CORE_EXPORT);
+        let instance = index(in b, inout c);
+        require(instance < g.instances);
+        let name = read_name(in b, inout c);
+        if field == MEMORY_KIND {
+            require(!g.aliased && instance == MEMORY_INSTANCE && same(in b, g.memory, name));
+            g.aliased = true;
+        } else {
+            require(field == CORE_KIND && instance == GUEST_INSTANCE);
+            if named(in b, name, in SET_NAME) {
+                g.core.push(SET);
+            } else {
+                require(named(in b, name, in RUN));
+                g.core.push(RUN_BINDING);
+            }
+        }
+    }
+}
+
+fn canonical(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout g.{core, funcs, aliased, types}: Graph
+) eff [Fail[u64]] {
+    let mode = read(in b, inout c);
+    expect(in b, inout c, SYNC);
+    let symbol = if mode == LIFT {
+        resolve(in b, inout c, in g.core.as_slice())
+    } else {
+        require(mode == LOWER);
+        resolve(in b, inout c, in g.funcs.as_slice())
+    };
+    let options = index(in b, inout c);
+    if symbol == RUN_BINDING || symbol == LOG {
+        require(g.aliased && options == 1);
+        expect(in b, inout c, MEMORY_OPTION);
+        require(index(in b, inout c) == 0);
+    } else {
+        require(options == 0);
+    }
+    if mode == LIFT {
+        require(symbol == SET || symbol == RUN_BINDING);
+        require(resolve(in b, inout c, in g.types.as_slice()) == symbol);
+        g.funcs.push(symbol);
+    } else {
+        require(symbol == LOG || symbol == FLOOR);
+        g.core.push(symbol);
+    }
+}
+
+fn instantiate(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout g.{instances, links, namespace, aliased, core, memory.end, module.end}: Graph
+) eff [Fail[u64]] {
+    let form = read(in b, inout c);
+    if g.instances == MEMORY_INSTANCE {
+        require(g.memory.end > 0 && form == INSTANTIATE);
+        require(index(in b, inout c) == 0 && index(in b, inout c) == 0);
+    } else if g.instances == HOST_INSTANCE {
+        require(form == FROM_EXPORTS);
+        let count = index(in b, inout c);
+        require(count <= MAX_IMPORTS);
+        for i in 0..count {
+            let name = read_name(in b, inout c);
+            let kind = read(in b, inout c);
+            let symbol = if kind == MEMORY_KIND {
+                require(g.aliased && index(in b, inout c) == 0);
+                SHARED_MEMORY
+            } else {
+                require(kind == CORE_KIND);
+                resolve(in b, inout c, in g.core.as_slice())
+            };
+            bind(in b, inout g.links, name, symbol);
+        }
+    } else {
+        require(g.instances == GUEST_INSTANCE && form == INSTANTIATE && g.module.end > 0);
+        require(index(in b, inout c) == MAIN_MODULE && index(in b, inout c) == 1);
+        g.namespace = read_name(in b, inout c);
+        expect(in b, inout c, CORE_INSTANCE);
+        require(index(in b, inout c) == HOST_INSTANCE);
+    }
+    g.instances = g.instances +% 1;
+}
+
+fn tuning_instance(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout g.{tuning, funcs, nested, stored, types}: Graph
+) eff [Fail[u64]] {
+    require(g.nested && !g.tuning && g.stored);
+    expect(in b, inout c, INSTANTIATE);
+    require(index(in b, inout c) == 0 && index(in b, inout c) == TUNING_ARGUMENTS);
+    let mut set = false;
+    let mut ty = false;
+    for i in 0..TUNING_ARGUMENTS {
+        let name = read_name(in b, inout c);
+        let kind = read(in b, inout c);
+        if kind == FUNCTION_KIND {
+            require(
+                named(in b, name, in SET_IMPORT)
+                    && resolve(in b, inout c, in g.funcs.as_slice()) == SET
+            );
+            set = true;
+        } else {
+            require(kind == TYPE_KIND && named(in b, name, in LEVEL_IMPORT));
+            require(resolve(in b, inout c, in g.types.as_slice()) == LEVEL);
+            ty = true;
+        }
+    }
+    require(ty && set);
+    g.tuning = true;
+}
+
+fn export_item(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout g.{fault_exported, funcs, run_exported, tuning_exported, types, tuning}: Graph
+) eff [Fail[u64]] {
+    expect(in b, inout c, IMPORT_NAME);
+    let name = read_name(in b, inout c);
+    let kind = read(in b, inout c);
+    if kind == INSTANCE_KIND {
+        require(g.tuning && !g.tuning_exported && named(in b, name, in TUNING_NAME));
+        require(index(in b, inout c) == TUNING_INSTANCE);
+        g.tuning_exported = true;
+    } else if kind == TYPE_KIND {
+        require(!g.fault_exported && named(in b, name, in "fault"));
+        require(resolve(in b, inout c, in g.types.as_slice()) == FAULT);
+        g.types.push(FAULT);
+        g.fault_exported = true;
+    } else {
+        require(kind == FUNCTION_KIND && !g.run_exported && named(in b, name, in RUN));
+        require(resolve(in b, inout c, in g.funcs.as_slice()) == RUN_BINDING);
+        g.funcs.push(RUN_BINDING);
+        g.run_exported = true;
+    }
+    expect(in b, inout c, 0);
+}
+
+fn core_signature(in b: Slice[u8], in m: Module, in name: Str, input: u8) eff [Fail[u64]] {
+    for i in 0..m.exports.len() {
+        if let Option::Some(e) = m.exports.try_get(i) {
+            if named(in b, e.name, in name) {
+                let f = function_at(in m, e.kind -% m.imports.len());
+                require(f.signature.arity == 1 && f.signature.result == I32);
+                require(m.locals.try_get(f.base).unwrap_or(EMPTY) == input);
+                return;
+            }
+        }
+    }
+    Fail::raise(LINK_ERROR);
+}
+
+pub fn link(in b: Slice[u8], in export: Str) -> Module eff [Fail[u64]] {
+    let mut file = Cursor { pos: 0, end: b.len() };
+    header(in b, inout file, COMPONENT);
+    let mut g = graph();
+    while file.pos < file.end {
+        let id = read(in b, inout file);
+        let mut c = span(in b, inout file);
+        if id == CUSTOM {
+            custom(in b, c);
+            continue;
+        }
+        if id == CORE_MODULE {
+            if g.memory.end == 0 {
+                g.memory = memory_provider(in b, c);
+            } else {
+                require(g.module.end == 0);
+                g.module = c;
+            }
+            continue;
+        }
+        if id == NESTED {
+            require(!g.nested);
+            tuning_component(in b, c, inout g.types);
+            g.nested = true;
+            continue;
+        }
+        require(
+            id == TYPES
+                || id == IMPORTS
+                || id == ALIASES
+                || id == CANON
+                || id == CORE_INSTANCES
+                || id == INSTANCES
+                || id == EXPORTS
+        );
+        let count = index(in b, inout c);
+        require(count <= MAX_IMPORTS);
+        for i in 0..count {
+            if id == TYPES {
+                let symbol = declaration(in b, inout c, in g.types.as_slice());
+                g.types.push(symbol);
+            } else if id == IMPORTS {
+                import_item(in b, inout c, inout g);
+            } else if id == ALIASES {
+                alias(in b, inout c, inout g);
+            } else if id == CANON {
+                canonical(in b, inout c, inout g);
+            } else if id == CORE_INSTANCES {
+                instantiate(in b, inout c, inout g);
+            } else if id == INSTANCES {
+                tuning_instance(in b, inout c, inout g);
+            } else {
+                export_item(in b, inout c, inout g);
+            }
+            require(
+                g.types.len() <= MAX_IMPORTS
+                    && g.funcs.len() <= MAX_IMPORTS
+                    && g.core.len() <= MAX_IMPORTS
+            );
+        }
+        require(c.pos == c.end);
+    }
+    if !g.run_exported
+        || !g.fault_exported
+        || !g.tuning_exported
+        || !g.logged
+        || g.instances != INSTANCE_COUNT
+    {
+        return Fail::raise(LINK_ERROR);
+    }
+    let m = decode(in b, g.module, in export, PAGE_BYTES, g.namespace, in g.links.as_slice());
+    require(m.shared_memory);
+    core_signature(in b, in m, in RUN, I64);
+    core_signature(in b, in m, in SET_NAME, I32);
+    m
+}
+
+fn lift_result(
+    in mem: Slice[u8],
+    ptr: u64,
+    inout result.{failed, fault, value}: KvRun
+) eff [Fail[u64]] {
+    if ptr % RESULT_PAYLOAD != 0 || ptr +% RESULT_SIZE > mem.len() {
+        Fail::raise(BOUNDS);
+    }
+    let disc = mem.try_get(ptr).unwrap_or(0);
+    if disc == 0 {
+        result.value = mem.try_read_u64_le(ptr +% RESULT_PAYLOAD).unwrap_or(0);
+    } else {
+        let fault = mem.try_get(ptr +% RESULT_PAYLOAD).unwrap_or(0);
+        require(disc == ERR && widen_u64(fault) < FAULTS);
+        result.failed = true;
+        result.fault = widen_u64(fault);
+        result.value = if fault == DENIED {
+            0
+        } else if fault == QUOTA {
+            widen_u64(mem.try_read_u32_le(ptr +% FAULT_PAYLOAD).unwrap_or(0))
+        } else {
+            mem.try_read_u64_le(ptr +% FAULT_PAYLOAD).unwrap_or(0)
+        };
+    }
+}
+
+pub fn call(
+    in b: Slice[u8],
+    in export: Str,
+    in args: Slice[u64],
+    budget: u64,
+    inout pool: Arena,
+    inout result.{consumed, failed, fault, value}: KvRun
+) eff [Fail[u64]] {
+    let name = Cursor { pos: 0, end: export.as_bytes().len() };
+    let tuning = named(in export.as_bytes(), name, in SET_NAME);
+    if !tuning && !named(in export.as_bytes(), name, in RUN) {
+        Fail::raise(LINK_ERROR);
+    }
+    require(args.len() == 1 && (!tuning || args.try_get(0).unwrap_or(LEVELS) < LEVELS));
+    let module = link(in b, in export);
+    let mut mem = ChunkSeq::with_capacity[u8](PAGE_BYTES);
+    for i in 0..PAGE_BYTES {
+        mem.push(0);
+    }
+    let mut slots = ChunkSeq::new[BlobSlot]();
+    let mut tickets = ChunkSeq::new[BlobSlot]();
+    let raw = execute(
+        in b,
+        in module,
+        in args,
+        inout mem.as_slice_mut(),
+        budget,
+        inout result.consumed,
+        false,
+        0,
+        inout slots.as_slice_mut(),
+        inout tickets.as_slice_mut(),
+        inout pool
+    );
+    if tuning {
+        require(raw < LEVELS);
+        result.value = raw;
+    } else {
+        lift_result(in mem.as_slice(), raw, inout result);
+    }
+}

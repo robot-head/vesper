@@ -46,6 +46,10 @@ static GLOBAL: Counting = Counting;
 
 const A: u64 = 1;
 const B: u64 = 2;
+#[cfg(not(target_arch = "wasm32"))]
+const PAGE_BYTES: usize = 65536;
+#[cfg(not(target_arch = "wasm32"))]
+const FILTER_EXPORT: &str = "filter";
 
 fn broker() -> StreamFilterBroker {
     let mut b = StreamFilterBroker::new(8, 4096).unwrap();
@@ -149,6 +153,7 @@ fn two_tenants_transform_records_in_place() {
 
 #[test]
 fn binary_and_text_filters_transform_the_same_records() {
+    const FILTER_BUDGET: u64 = 1_000_000;
     // Add one to the value lane of an in-place (key, value) record.
     const INCREMENT_WAT: &str = r#"
         (module (import "nexus" "ring" (memory 1))
@@ -162,15 +167,38 @@ fn binary_and_text_filters_transform_the_same_records() {
     let binary = wat::parse_str(INCREMENT_WAT).expect("binary filter");
     let mut broker = StreamFilterBroker::new(2, 4096).unwrap();
     for (tenant, source) in [(A, INCREMENT_WAT.as_bytes()), (B, binary.as_slice())] {
-        broker.add_tenant(tenant, source, 1_000_000).unwrap();
+        broker.add_tenant(tenant, source, FILTER_BUDGET).unwrap();
         let lease = broker.lease(tenant).unwrap();
         for value in [0, 99, u64::MAX] {
             let n = fill(broker.payload_mut(&lease).unwrap(), &[(tenant, value)]);
+            #[cfg(not(target_arch = "wasm32"))]
+            let prior = broker.metrics(tenant).unwrap().fuel_consumed;
             let written = broker.apply(&lease, n, 1, 0).unwrap();
             assert_eq!(
                 decode(broker.payload(&lease, written).unwrap()),
                 [(tenant, value.wrapping_add(1))]
             );
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                use vesper_nexus::interpreter::{OK, wasm_core};
+                const OFFSET: std::ops::Range<usize> = 0..4;
+                const LENGTH: std::ops::Range<usize> = 4..8;
+                let mut image = vec![0; PAGE_BYTES];
+                image[OFFSET].copy_from_slice(&GRANT_BYTES.to_le_bytes());
+                image[LENGTH].copy_from_slice(&n.to_le_bytes());
+                let payload = GRANT_BYTES as usize..(GRANT_BYTES + n) as usize;
+                fill(&mut image[payload.clone()], &[(tenant, value)]);
+                let result = wasm_core(&binary, FILTER_EXPORT, &[0], &mut image, FILTER_BUDGET);
+                assert_eq!(result.status, OK);
+                assert_eq!(result.value, u64::from(written));
+                assert_eq!(&image[payload], broker.payload(&lease, written).unwrap());
+                if cfg!(feature = "component-host") {
+                    assert_eq!(
+                        result.consumed,
+                        broker.metrics(tenant).unwrap().fuel_consumed - prior
+                    );
+                }
+            }
         }
         broker.release(lease).unwrap();
     }
@@ -338,14 +366,24 @@ fn partial_records_are_rejected_before_the_guest_runs() {
 
 #[test]
 fn looping_start_function_is_bounded_by_the_call_budget() {
+    const INIT_BUDGET: u64 = 10_000;
     let mut b = StreamFilterBroker::new(2, 4096).unwrap();
     let looping = br#"(module (import "nexus" "ring" (memory 1))
         (func $s (loop $l (br $l))) (start $s)
         (func (export "filter") (param i32) (result i32) (i32.const 0)))"#;
     assert_eq!(
-        b.add_tenant(A, looping, 10_000),
+        b.add_tenant(A, looping, INIT_BUDGET),
         Err(FilterError::InitOutOfFuel)
     );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use vesper_nexus::interpreter::{OUT_OF_FUEL, wasm_core};
+        let bytes = wat::parse_bytes(looping).unwrap();
+        let mut image = vec![0; PAGE_BYTES];
+        let result = wasm_core(&bytes, FILTER_EXPORT, &[0], &mut image, INIT_BUDGET);
+        assert_eq!(result.status, OUT_OF_FUEL);
+        assert_eq!(result.consumed, INIT_BUDGET);
+    }
     // The broker still serves other tenants.
     b.add_tenant(B, FILTER_EVEN_DOUBLE_WAT.as_bytes(), 1_000_000)
         .unwrap();

@@ -64,6 +64,46 @@ const OUT_OF_BOUNDS_WAT: &str = r#"
 )
 "#;
 
+#[cfg(all(feature = "component-host", not(target_arch = "wasm32")))]
+#[test]
+fn interpreter_matches_tenant_filters_across_full_images() {
+    use vesper_nexus::interpreter::{BOUNDS, OK, wasm_core};
+    use wasmtime::{Config, Engine, Instance, Memory, MemoryType, Module, Store, Trap};
+    let engine = Engine::new(Config::new().consume_fuel(true)).unwrap();
+    for text in [SPY_WAT, SCRIBBLE_WAT, OUT_OF_BOUNDS_WAT] {
+        let bytes = wat::parse_str(text).unwrap();
+        let module = Module::new(&engine, &bytes).unwrap();
+        for secret in [0_u64, SECRET] {
+            let mut store = Store::new(&engine, ());
+            store.set_fuel(FUEL).unwrap();
+            let memory = Memory::new(&mut store, MemoryType::new(1, None).unwrap()).unwrap();
+            let last = memory.data(&store).len() - size_of::<u64>();
+            memory
+                .write(&mut store, last, &secret.to_le_bytes())
+                .unwrap();
+            let mut image = memory.data(&store).to_vec();
+            let reference = Instance::new(&mut store, &module, &[memory.into()])
+                .unwrap()
+                .get_typed_func::<u32, u32>(&mut store, "filter")
+                .unwrap()
+                .call(&mut store, 0);
+            let actual = wasm_core(&bytes, "filter", &[0], &mut image, FUEL);
+            match reference {
+                Ok(value) => {
+                    assert_eq!(actual.status, OK);
+                    assert_eq!(actual.value, u64::from(value));
+                }
+                Err(error) => {
+                    assert_eq!(error.downcast_ref::<Trap>(), Some(&Trap::MemoryOutOfBounds));
+                    assert_eq!(actual.status, BOUNDS);
+                }
+            }
+            assert_eq!(actual.consumed, FUEL - store.get_fuel().unwrap());
+            assert!(memory.data(&store) == image);
+        }
+    }
+}
+
 fn records(pairs: &[(u64, u64)]) -> Vec<u8> {
     pairs
         .iter()
