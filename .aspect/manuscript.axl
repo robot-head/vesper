@@ -157,6 +157,10 @@ _FORGE_GATE = _FORGE_CRATE + "vesper/src/gate.ves"
 _FORGE_AUTHORITY = _FORGE_CRATE + "vesper/src/authority.ves"
 _FORGE_HOST = _FORGE_CRATE + "src/port/authority.rs"
 _FORGE_DOMAIN = _FORGE_CRATE + "src/authority.rs"
+_FORGE_SESSION = _FORGE_CRATE + "src/host.rs"
+_FORGE_IDENTITY = _FORGE_CRATE + "src/identity.rs"
+_FORGE_RESOLVER = _FORGE_CRATE + "src/resolve.rs"
+_FORGE_PORT = _FORGE_CRATE + "src/port.rs"
 _WIRE_PREFIX = "Vesper.ForgeHost."
 _EFFECT_BASE = "GATE_AUTH_BASE"
 _POLICY_BASE = "GATE_POLICY_BASE"
@@ -195,6 +199,8 @@ _WIRE_MISSING = "GATE_NONE"
 _WIRE_SENTINEL = "u32::MAX as u64"
 _FORGE_LIB = _FORGE_CRATE + "vesper/src/lib.ves"
 _BEGIN_EXPANSION = "host_check_begin_expansion"
+_COUNTER_MINT = "counter_mint"
+_COUNTER_END = "const COUNTER_EXHAUSTED:"
 _SANDBOX = "crates/vesper-loom-sandbox/"
 _SANDBOX_POLICY = _SANDBOX + "vesper/src/lib.ves"
 _ELEMENT_MODULE = "ElementExtracted"
@@ -4003,7 +4009,65 @@ def _forge_dispatch_calls(operation):
     _require(source.count(count.replace(" ", "")) == 1, "Unexpected Forge expansion count")
     _require(source.count((keys + order + dispatch).replace(" ", "")) == 1, "Unexpected Forge dispatch arguments")
 
+_MINT_WRAPPER = "binding::fg_counter_mint(u64::from(next),u64::from(limit))"
+_MINT_INCREMENT = "self.next=id+1;"
+_EXPANSION_ID = "session:self.session,index:self.expansions.mint()?,"
+_EXPANSION_STATUS = "self.expansion_state.get(&parent.index)"
+_EXPANSION_PARENT = "InvocationSite::Expansion(p)=>Some(p)"
+_EXPANSION_TOKEN = "ifletOrigin::Expansion(mutx)=t.origin"
+
+def _creation_calls(source, path, calls):
+    for call in calls:
+        _require(source.count(call) == 1, "Changed Forge expansion construction in " + path + ": " + call)
+
+def _forge_creation(ctx, root):
+    # Check source dependencies of the key projection of the Rust maps.
+    # Formatting and map iteration order do not change membership.
+    inputs = {
+        _FORGE_PORT: [
+            "constCODE_OK:u64=0;",
+            "constCOUNTER_EXHAUSTED:u64=u32::MAXasu64+1;",
+            "letres=" + _MINT_WRAPPER + ";ifres>=COUNTER_EXHAUSTED{None}else{Some(resasu32)}",
+            "constEXP_STATUS_MISSING:u64=0;",
+            "constEXP_STATUS_FINISHED:u64=2;",
+            "InvocationSite::Expansion(parent)=>(true,PackageId(0),parent,parent.session.0),",
+            "letcode=binding::fg_host_check_begin_expansion(def_known,def_is_macro,site_is_exp,pkg_known,parent_session,host_session.0,parent_status,);matchcode{CODE_OK=>Ok(()),",
+        ],
+        _FORGE_IDENTITY: [
+            "letSome(id)=crate::port::counter_mint(self.next,self.limit)else{",
+            _MINT_INCREMENT + "Ok(id)",
+        ],
+        _FORGE_SESSION: [
+            "expansions:Counter::new(IdentityKind::Expansion,ids.max_expansions),",
+            "self.check_begin_expansion(macro_def,site)?;",
+            "letid=ExpansionId{" + _EXPANSION_ID + "};",
+            "self.expansion_state.insert(id.index,ExpansionState{record:ExpansionRecord{id,macro_def,macro_package,site,root_caller,intro_scope,},",
+            "letstatus=match" + _EXPANSION_STATUS + "{None=>crate::port::EXP_STATUS_MISSING,",
+            "crate::port::host_check_begin_expansion(macro_def,def_known,def_is_macro,site,pkg_known,self.session,parent_status,)?;",
+        ],
+        _FORGE_RESOLVER: [
+            "letmutexpansions=BTreeMap::new();fortin&tokens{" + _EXPANSION_TOKEN +
+            "{loop{ifexpansions.contains_key(&x){break;}letrec=self.expansion(x)?.clone();" +
+            "letparent=matchrec.site{" + _EXPANSION_PARENT + ",InvocationSite::Source(_)=>None,};" +
+            "expansions.insert(x,rec);matchparent{Some(p)=>x=p,None=>break,}}}}",
+            "Ok(ResolvedFragment{tokens,term,binders,references,operations,expansions,})",
+        ],
+    }
+    mutations = {
+        _FORGE_PORT: (_MINT_WRAPPER, "u64::from(limit)"),
+        _FORGE_IDENTITY: (_MINT_INCREMENT, "self.next=id;"),
+        _FORGE_SESSION: (_EXPANSION_STATUS, "self.expansion_state.get(&0)"),
+        _FORGE_RESOLVER: (_EXPANSION_PARENT, "InvocationSite::Expansion(_)=>None"),
+    }
+    for path, calls in inputs.items():
+        source = ctx.std.fs.read_to_string(root + "/" + path).replace(" ", "").replace("\n", "")
+        _creation_calls(source, path, calls)
+        old, new = mutations[path]
+        error, _ = catch(_creation_calls, source.replace(old, new), path, calls)
+        _require(error != None, "Accepted changed Forge expansion creation in " + path)
+
 def _forge_input(ctx, root, artifacts, source):
+    _forge_creation(ctx, root)
     limits = ctx.std.fs.read_to_string(root + "/" + source)
     policy = ctx.std.fs.read_to_string(root + "/" + _SANDBOX_POLICY)
     maximum = _checker_piece(policy, "const U64_MAX:", "// ASCII byte constants")
@@ -4018,6 +4082,10 @@ def _forge_input(ctx, root, artifacts, source):
     lib = ctx.std.fs.read_to_string(root + "/" + _FORGE_LIB)
     alias = _BEGIN_EXPANSION + "_impl"
     imports = _checker_piece(lib, "use self::util::{", "};")
+    mint_alias = _COUNTER_MINT + "_impl"
+    _require(_COUNTER_MINT + " as " + mint_alias + "," in imports, "Missing Forge counter import")
+    mint = _checker_piece(lib, "pub fn fg_" + _COUNTER_MINT + "(", "pub fn fg_counter_minted(")
+    _require(mint.count(mint_alias) == 1, "Expected one Forge counter call")
     _require(_BEGIN_EXPANSION + " as " + alias + "," in imports, "Missing Forge host import")
     _require("use self::gate::" + _GATE + ";" in lib, "Missing Forge gate import")
     gate_parts = gate.split("\nenum X:")
@@ -4032,7 +4100,9 @@ def _forge_input(ctx, root, artifacts, source):
         entry.replace(alias, _BEGIN_EXPANSION),
         _checker_piece(util, "pub fn wd(", "// Word `i` of `s`"),
         _checker_piece(util, "pub fn sq(", "// Byte `i` of `s`"),
-        _checker_piece(util, "pub fn " + _SET_INSERT + "(", "const COUNTER_EXHAUSTED:"),
+        _checker_piece(util, "pub fn " + _SET_INSERT + "(", _COUNTER_END),
+        _checker_piece(util, _COUNTER_END, "pub fn counter_minted("),
+        mint.replace(mint_alias, _COUNTER_MINT),
         authority,
         "enum X:" + gate_parts[1],
         _checker_piece(lib, "pub fn " + _FG_GATE + "(", "pub fn fg_lex("),
@@ -7327,6 +7397,26 @@ _DEPENDENCIES = {
         _FORGE_PROOF + "emitted_begin": [
             "Vesper.fg_host_check_begin_expansion", "Vesper.host_check_begin_expansion",
         ],
+        _FORGE_PROOF + "emitted_mint": ["Vesper.fg_" + _COUNTER_MINT, "Vesper." + _COUNTER_MINT],
+        _FORGE_PROOF + "minted_next": [_FORGE_PROOF + "emitted_mint"],
+        _FORGE_PROOF + "prior_parent": [_FORGE_PROOF + "emitted_begin", _FORGE_PROOF + "beginStatus"],
+        _FORGE_PROOF + "created_ids": [
+            _FORGE_PROOF + "CreationLog",
+            _FORGE_PROOF + "minted_next",
+            _FORGE_PROOF + "prior_parent",
+        ],
+        _FORGE_PROOF + "follow_created": [_FORGE_PROOF + "InvocationPath", _FORGE_PROOF + "followParents"],
+        _FORGE_PROOF + "collect_parent": [_FORGE_PROOF + "Visit", _FORGE_PROOF + "collectParent"],
+        _FORGE_PROOF + "collect_tokens": [_FORGE_PROOF + "collect_parent", _FORGE_PROOF + "Visits"],
+        _FORGE_PROOF + "visit_unique": [_FORGE_PROOF + "Visit"],
+        _FORGE_PROOF + "visits_unique": [_FORGE_PROOF + "visit_unique"],
+        _FORGE_PROOF + "resolved_ancestry": [
+            _FORGE_PROOF + "created_ids",
+            _FORGE_PROOF + "collect_tokens",
+            _FORGE_PROOF + "visits_unique",
+            _FORGE_PROOF + "follow_created",
+        ],
+        _FORGE_PROOF + "resolved_result": [_FORGE_PROOF + "resolved_ancestry", _FORGE_PROOF + "host_result"],
         _FORGE_PROOF + "grant_loop_step": [_FORGE_PROOF + "grantLoop", _FORGE_PROOF + "grantMatches"],
         _FORGE_PROOF + "fuel_step": ["Vesper." + _GRANT_TEST + _ARENA_FUEL, _FORGE_PROOF + "grantMatches"],
         _FORGE_PROOF + "index_next": [],
@@ -8602,8 +8692,8 @@ def _bootstrap_evidence(ctx):
             sources = sources + [_SANDBOX_POLICY, _SANDBOX + "src/host.rs", _SANDBOX + "port/binding.rs"]
             sources = sources + [
                 _FORGE_UTIL, _FORGE_LIB, _FORGE_GATE, _FORGE_AUTHORITY, _FORGE_HOST, _FORGE_DOMAIN,
-                _FORGE_CRATE + "src/host.rs", _FORGE_CRATE + "src/typed_quote.rs",
-                _FORGE_CRATE + "src/port.rs", _FORGE_CRATE + "port/binding.rs",
+                _FORGE_SESSION, _FORGE_IDENTITY, _FORGE_RESOLVER, _FORGE_PORT,
+                _FORGE_CRATE + "src/typed_quote.rs", _FORGE_CRATE + "port/binding.rs",
                 "crates/vesper-forge-runner/src/quote_session.rs",
             ]
         if name == "ModalCorrespondence":
