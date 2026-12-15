@@ -143,6 +143,7 @@ LOOM_CRATES = {
         struct(
             name = "events_port_package",
             directory = "port/events_port",
+            deps = ["//packages/vesper-std/unicode:package"],
         ),
         struct(
             name = "port_package",
