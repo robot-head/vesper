@@ -254,21 +254,26 @@ theorem allocated_one (b : Builder) (d : InstData) (ty : UInt32)
     app.2.1
   rw [initial] at placed
   have results : mid.results = b.f.results.push (answerId b.f) := append_results g i b.position
-  unfold builtOne
-  cases loc : b.srcloc != invalid <;> simp only [Bool.false_eq_true,ite_false,ite_true]
-  · refine ⟨rfl,fresh,present,rfl,kept,results,rows,app.2.2.2,?_⟩
-    change SingleRow b d mid i
+  have data : SingleRow b d mid i := by
     simp only [SingleRow,placed,true_and,and_true]
     rfl
-  · let final := («Func::set_srcloc» mid i b.srcloc).2
-    have src := put_inst_reads mid i { «Func::inst» mid i with srcloc := b.srcloc }
-      (by rw [rows,fresh]; omega)
-    have copy : «Func::inst» final i = { «Func::inst» mid i with srcloc := b.srcloc } := src.1
-    have intact : Kept mid final := ⟨rfl,rfl,rfl,rfl,rfl,fun _ => rfl⟩
-    refine ⟨rfl,fresh,present,rfl,kept.trans intact,results,src.2.trans rows,app.2.2.2,?_⟩
-    change SingleRow b d final i
-    simp only [SingleRow,copy,placed,true_and,and_true]
-    rfl
+  have complete (m : Func) (keep : Kept (newResult b.f i ty) m)
+      (res : m.results = b.f.results.push (answerId b.f)) (size : m.insts.size = b.f.insts.size+1)
+      (last : («Func::blk» m b.position).last = i) (stored : SingleRow b d m i) :
+      Allocated b d ty (i,{ b with f := if b.srcloc != invalid then
+        («Func::set_srcloc» m i b.srcloc).2 else m, last := i }) := by
+    cases loc : b.srcloc != invalid <;> simp only [Bool.false_eq_true,ite_false,ite_true]
+    · exact ⟨rfl,fresh,present,rfl,keep,res,size,last,stored⟩
+    · let final := («Func::set_srcloc» m i b.srcloc).2
+      have src := put_inst_reads m i { «Func::inst» m i with srcloc := b.srcloc }
+        (by rw [size,fresh]; omega)
+      have copy : «Func::inst» final i = { «Func::inst» m i with srcloc := b.srcloc } := src.1
+      have intact : Kept m final := ⟨rfl,rfl,rfl,rfl,rfl,fun _ => rfl⟩
+      refine ⟨rfl,fresh,present,rfl,keep.trans intact,res,src.2.trans size,last,?_⟩
+      change SingleRow b d final i
+      simp only [SingleRow,copy]
+      exact stored
+  exact complete mid kept results rows app.2.2.2 data
 
 theorem result_reads (b : Builder) (d : InstData) (ty : UInt32) (out : UInt32 × Builder)
     (paid : Allocated b d ty out) (room : b.f.results.size < 2^32) :
