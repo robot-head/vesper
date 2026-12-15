@@ -341,6 +341,10 @@ _HELPERS = {
 _TOKEN_BASE = "packages/vesper-front/src/"
 _BRACKET_MODULE = "BracketExtracted"
 _BRACKET = "Vesper.BracketCorrespondence."
+_QUEUE_MODULE = "QueueExtracted"
+_QUEUE_PROOF = "QueueCorrespondence"
+_QUEUE = "Vesper." + _QUEUE_PROOF + "."
+_QUEUE_SOURCE = "crates/vesper-pulse/vesper/"
 _EXPORT_BASE = "packages/vesper-semver/"
 _EXPORT_UTIL = _EXPORT_BASE + "src/util.ves"
 _EXPORT_MODULE = "ExportExtracted"
@@ -355,6 +359,10 @@ _LOOM_MODULE = "LoomExtracted"
 _LOOM_REPORT = _LOOM_MODULE + ".report"
 _LOOM = "Vesper.LoomCorrespondence."
 _GENERATED = {
+    _QUEUE_PROOF: struct(
+        source = _QUEUE_SOURCE + "src/scheduler.ves", module = _QUEUE_MODULE,
+        proof = _QUEUE_SOURCE + _QUEUE_PROOF + ".lean",
+    ),
     "LoomCorrespondence": struct(
         source = _LOOM_SRC + "solve.ves", module = _LOOM_MODULE,
         proof = _LOOM_BASE + "proofs/LoomCorrespondence.lean",
@@ -1075,6 +1083,48 @@ def _open_blocks(executable, successors, simple, entries, signature, entry_bindi
         modifier = "noncomputable " if uses_ast or name in _PLAN_SUCCESSORS else ""
         lines.append(modifier + "def «open_" + name + "»" + binders + equations[name])
     return "\n".join(lines + ["end Vesper.TableEquations", ""])
+
+_QUEUE_CANCEL = "scheduler_cancel_all"
+_QUEUE_BLOCK = "$block_" + _QUEUE_CANCEL + "_"
+_QUEUE_INIT = _QUEUE_BLOCK + "0"
+_QUEUE_TEST = _QUEUE_BLOCK + "1"
+_QUEUE_WRITE = _QUEUE_BLOCK + "2"
+_QUEUE_DONE = _QUEUE_BLOCK + "3"
+_QUEUE_NEXT = _QUEUE_BLOCK + "4"
+_QUEUE_EDGES = {
+    _QUEUE_INIT: [_QUEUE_TEST],
+    _QUEUE_TEST: [_QUEUE_WRITE, _QUEUE_DONE],
+    _QUEUE_WRITE: [_QUEUE_NEXT],
+    _QUEUE_DONE: [],
+    _QUEUE_NEXT: [_QUEUE_TEST],
+    _QUEUE_CANCEL: [_QUEUE_INIT],
+}
+_QUEUE_STATE = "«SchedulerState»"
+_QUEUE_OUTPUT = "(" + _TABLE_WORD + " × " + _QUEUE_STATE + ")"
+
+def _queue_signature(name):
+    if name in [_QUEUE_CANCEL, _QUEUE_INIT]:
+        return [_QUEUE_STATE], _QUEUE_OUTPUT
+    if name == _QUEUE_DONE:
+        return [_TABLE_WORD, _QUEUE_STATE], _QUEUE_OUTPUT
+    return [_TABLE_WORD, _TABLE_WORD, _TABLE_WORD, _QUEUE_STATE], _QUEUE_OUTPUT
+
+def _queue_equations(generated):
+    args = ["s"]
+    return _open_blocks(generated, _QUEUE_EDGES, [_QUEUE_INIT, _QUEUE_DONE], [_QUEUE_CANCEL],
+                        _queue_signature, {_QUEUE_CANCEL: (args, args)})
+
+def _queue_module(report, generated):
+    proof = _proof_report(report, generated, _QUEUE_EDGES.keys(), [_QUEUE_CANCEL + ": fuel"])
+    for bad in [
+        generated.replace("def «" + _QUEUE_WRITE + "»", "def «other»"),
+        generated.replace("(«" + _QUEUE_NEXT + "» ", "(«" + _QUEUE_DONE + "» "),
+        generated.replace("(«" + _QUEUE_TEST + "» ", "(«" + _QUEUE_INIT + "» "),
+        generated.replace(") : " + _QUEUE_OUTPUT + " := ", ") : " + _QUEUE_STATE + " := "),
+    ]:
+        error, _ = catch(_queue_equations, bad)
+        _require(error != None, "Accepted a changed scheduler cancellation loop")
+    return "\n".join([proof, _queue_equations(generated)])
 
 _SLICE_SCAN = "slice_location"
 _SLICE_BLOCK = "$block_" + _SLICE_SCAN + "_"
@@ -5082,13 +5132,15 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
         directory = artifacts
     argv = (["run", "--dir", ".", vesper] if wasmtime else []) + ["emit", "--emit", "lean", source]
     generated = capture(ctx, tool, argv, directory)
-    if spec.module in [_LOAN_MODULE, _ELEMENT_MODULE, _FORGE_MODULE, _BRACKET_MODULE, _EXPORT_MODULE, _LOOM_MODULE, _MODAL_MODULE]:
+    if spec.module in [_LOAN_MODULE, _ELEMENT_MODULE, _FORGE_MODULE, _BRACKET_MODULE, _EXPORT_MODULE, _LOOM_MODULE, _MODAL_MODULE, _QUEUE_MODULE]:
         original = capture(ctx, tool, argv + ["--no-opt"], directory)
         _require(original == generated, "Extraction changed after optimization for " + source)
         report_args = (["run", "--dir", ".", vesper] if wasmtime else []) + ["emit", "--emit", "lean-report", source]
         report = capture(ctx, tool, report_args, directory)
         unoptimized = capture(ctx, tool, report_args + ["--no-opt"], directory)
         _require(report == unoptimized, "Reports differ after optimization for " + source)
+        if spec.module == _QUEUE_MODULE:
+            return _queue_module(report, generated)
         if spec.module == _LOOM_MODULE:
             ctx.std.fs.write(artifacts + "/" + _LOOM_REPORT, report)
             return _loom_module(report, generated)
@@ -7103,6 +7155,35 @@ _LOOKUP_DEPS = {
 }
 
 _DEPENDENCIES = {
+    _QUEUE_PROOF: {
+        _QUEUE + "initial": ["Vesper.scheduler_new", _QUEUE + "Live"],
+        _QUEUE + "push": [_QUEUE + "Live"],
+        _QUEUE + "spawn": ["Vesper.scheduler_spawn", _QUEUE + "push"],
+        _QUEUE + "yielded": ["Vesper.scheduler_apply_step", _QUEUE + "push"],
+        _QUEUE + "io": ["Vesper.scheduler_enqueue_io", _QUEUE + "push"],
+        _QUEUE + "read": ["Vesper.ready_at"],
+        _QUEUE + "narrow": [],
+        _QUEUE + "empty": ["Vesper.scheduler_pop_ready", _QUEUE + "narrow"],
+        _QUEUE + "pop": ["Vesper.scheduler_pop_ready", _QUEUE + "narrow", _QUEUE + "read"],
+        _QUEUE + "mark_head": [_QUEUE + "read", _QUEUE + "mark"],
+        _QUEUE + "advance": [_QUEUE + "loop", _QUEUE + "mark"],
+        _QUEUE + "finish": [_QUEUE + "loop"],
+        _QUEUE + "cancel_suffix": [_QUEUE + "advance", _QUEUE + "mark_head", _QUEUE + "finish"],
+        _QUEUE + "cancel_all": [_QUEUE + "cancel_suffix", "Vesper." + _QUEUE_CANCEL + _ARENA_FUEL],
+        _QUEUE + "short_suffix": [_QUEUE + "advance", _QUEUE + "mark_head"],
+        _QUEUE + "cancel_short": [_QUEUE + "short_suffix", "Vesper." + _QUEUE_CANCEL + _ARENA_FUEL],
+        _QUEUE + "dispatch_owner": [_WORKER + "validates_exactly", _QUEUE + "Owner.event", _QUEUE + "Ready.pending"],
+        _QUEUE + "enqueue_owner": [_QUEUE + "spawn", _QUEUE + "yielded", _QUEUE + "io", _QUEUE + "Ready.enqueue"],
+        _QUEUE + "cancel_owners": [_QUEUE + "cancel_all", _QUEUE + "Owner.cancel"],
+        _QUEUE + "pop_owner": [_QUEUE + "pop", _QUEUE + "dispatch_owner", _WORKER + "dispatch_decoded"],
+        _QUEUE + "round_more": [_QUEUE + "roundTrip", _QUEUE + "mark"],
+        _QUEUE + "round_done": [_QUEUE + "roundTrip"],
+        _QUEUE + "executable_suffix": [_QUEUE + "round_more", _QUEUE + "round_done", _QUEUE + "mark_head"],
+        _QUEUE + "cancel_exact": [
+            _QUEUE + "executable_suffix", _QUEUE + "cancel_short", _QUEUE + "cancel_suffix",
+            _QUEUE + "executeCancel", "Vesper." + _QUEUE_CANCEL + _ARENA_FUEL,
+        ] + ["Vesper.TableEquations.open_" + name for name in _QUEUE_EDGES],
+    },
     "Fission": {
         _FISSION + "reaches": [_FISSION + dep for dep in [
             "entry", "textWords", "gotWords", "padsWords", "step", "execute", "specification",

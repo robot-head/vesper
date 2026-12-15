@@ -2,6 +2,28 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 ready queue and dispatch (#7802)
+
+**Owner review requested** for the Typst evidence and both review records.
+Items 12 and 20 stay partial. With Stage 2 CLI SHA-256
+`3cf0da03b530e66b11bb4b098aebdcdb32b448aa6a20eada4cb59c1f0f46a1e9`,
+the focused queue extraction and kernel replay passed in a scratch copy of
+`aspect manuscript test` with the queue group selected. The permanent replay
+is part of `aspect manuscript chapter-one`. The direct audit checked 24
+claims and 1,650 constants with only `propext`, `Quot.sound` and
+`Classical.choice`. The live suffix can have any length. For n live rows
+the generated cancellation entry needs exactly 3n + 4 fuel. The open
+loop agrees independently of the function supplied at the recursive cut.
+Dispatch still needs the matching stored payload, operation and scope.
+
+`cargo +1.100.0 test --locked -p vesper-pulse --lib scheduler:: -- --nocapture`
+with the Stage 2 port builder passed eight tests, including 324,000
+differential cases with zero differences. The existing release benchmark
+was ignored. The regression retains the buffer address through successful
+and failed I/O, repeated cancellation and slot reuse. A draft build with
+`typst compile --ignore-system-fonts --root . docs/manuscript/main.typ draft.pdf`
+gave 344 pages and passed `qpdf --check draft.pdf`. This is not a release PDF.
+
 ## Chapter 1 native optimizer replay (#7802)
 
 **Owner review requested** for the Chapter 1 evidence and status changes.
