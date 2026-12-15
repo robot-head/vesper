@@ -2057,6 +2057,15 @@ async fn checkpoint_budget_is_reserved_before_remote_root_authentication() {
     .await;
     let mut request = newer.request(Some(baseline.clone()));
     request.limits.checkpoint_bytes = baseline.to_json().unwrap().len() + 64;
+    let local = vesper_loom_tuf::network::vesper::verify_local(&request);
+    assert!(
+        local
+            .result
+            .unwrap_err()
+            .to_string()
+            .contains("checkpoint exceeds limit")
+    );
+    assert_eq!(local.checkpoint.unwrap().root_version().unwrap(), 1);
     let attempt = verify_target_attempt(request).await;
     assert!(
         attempt

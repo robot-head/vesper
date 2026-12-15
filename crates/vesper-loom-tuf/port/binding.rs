@@ -48,6 +48,189 @@ impl Abi for HttpDecoder {
     }
 }
 
+/// Owned handle of a Vesper `Reservation` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_loom_tuf_Reservation_drop`.
+pub struct Reservation {
+    words: [u64; 7],
+}
+
+impl Reservation {
+    /// # Safety
+    /// `words` must hold a `Reservation` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 7];
+        owned.copy_from_slice(&words[..7]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> ReservationRef<'_> {
+        ReservationRef { words: &self.words }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_loom_tuf_Reservation_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for Reservation {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Reservation { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for Reservation {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for Reservation {}
+
+/// A borrowed view of a Vesper `Reservation` value, read in place.
+#[derive(Clone, Copy)]
+pub struct ReservationRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> ReservationRef<'a> {
+    pub fn wire_bytes(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[0..])
+    }
+    pub fn current_root(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[1..])
+    }
+    pub fn roots(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[2..])
+    }
+    pub fn role_limit(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[3..])
+    }
+    pub fn scratch(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[4]) }
+    }
+    pub fn names(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[5]) }
+    }
+    pub fn ends(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[6]) }
+    }
+}
+
+/// An owned Rust tree of a Vesper `Reservation` value (export ABI v4): `Reservation::encode`
+/// builds the Vesper value from it once, and `ReservationRef::decode` reads one back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReservationTree {
+    pub wire_bytes: u64,
+    pub current_root: u64,
+    pub roots: u64,
+    pub role_limit: u64,
+    pub scratch: Vec<u8>,
+    pub names: Vec<u8>,
+    pub ends: Vec<u64>,
+}
+
+impl ReservationRef<'_> {
+    /// Copies the value into an owned Rust tree (export ABI v4).
+    pub fn decode(&self) -> ReservationTree {
+        ReservationTree {
+            wire_bytes: self.wire_bytes(),
+            current_root: self.current_root(),
+            roots: self.roots(),
+            role_limit: self.role_limit(),
+            scratch: self.scratch().to_vec(),
+            names: self.names().to_vec(),
+            ends: self.ends().to_vec(),
+        }
+    }
+}
+
+impl Reservation {
+    /// Builds the Vesper value of `tree` once, in this library's allocations
+    /// (export ABI v4). Dropping the handle frees them.
+    pub fn encode(tree: &ReservationTree) -> Self {
+        let mut words = [0u64; 7];
+        // SAFETY: `words` is the value's size, and every allocation the
+        // encoder makes belongs to this library and passes to the value.
+        unsafe { encode_reservation(tree, &mut words) };
+        Self { words }
+    }
+
+    /// Copies the value into an owned Rust tree (export ABI v4).
+    pub fn decode(&self) -> ReservationTree {
+        self.as_ref().decode()
+    }
+}
+
+/// # Safety
+/// `w` holds 7 zeroed words; the value written there owns what it allocates.
+unsafe fn encode_reservation(tree: &ReservationTree, w: &mut [u64]) {
+    Abi::put(&tree.wire_bytes, &mut w[0..]);
+    Abi::put(&tree.current_root, &mut w[1..]);
+    Abi::put(&tree.roots, &mut w[2..]);
+    Abi::put(&tree.role_limit, &mut w[3..]);
+    w[4] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.scratch) };
+    w[5] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.names) };
+    w[6] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.ends) };
+}
+
+/// # Safety
+/// The block is a zeroed box of this library, owned by the value it is stored in.
+unsafe fn box_block(words: usize) -> &'static mut [u64] {
+    // SAFETY: `box_new` returns a zeroed block of the requested size.
+    unsafe {
+        let p = vesper_loom_tuf_box_new((words.max(1) * 8) as i64) as usize as *mut u64;
+        core::slice::from_raw_parts_mut(p, words.max(1))
+    }
+}
+
+/// # Safety
+/// The returned words are a `String` that owns a buffer of this library.
+unsafe fn string_words(s: &str) -> [u64; 3] {
+    // SAFETY: as `vesper_port_abi::with_string_owned`: the header's buffer
+    // passes to the string and only the header is freed.
+    unsafe {
+        let handle = (RUNTIME.new)(s.len() as i64, 1) as u64;
+        let h = handle as usize as *mut u64;
+        let data = *h.add(2) as usize as *mut u8;
+        if !s.is_empty() {
+            core::ptr::copy_nonoverlapping(s.as_ptr(), data, s.len());
+        }
+        let words = [s.len() as u64, *h.add(1), *h.add(2)];
+        *h.add(1) = 0;
+        (RUNTIME.free)(handle as i64);
+        words
+    }
+}
+
+/// # Safety
+/// `fill(i, slot)` writes element `i` into its zeroed `words`-word slot; the
+/// sequence owns what the elements allocate.
+unsafe fn handle_seq(len: usize, words: usize, mut fill: impl FnMut(usize, &mut [u64])) -> u64 {
+    // SAFETY: `seq_new(len, stride)` returns a header `{len, cap, data}`
+    // whose buffer holds `len` elements of `words * 8` bytes.
+    unsafe {
+        let handle = (RUNTIME.new)(len as i64, (words * 8) as i64) as u64;
+        let h = handle as usize as *mut u64;
+        let data = *h.add(2) as usize as *mut u64;
+        for i in 0..len {
+            let slot = core::slice::from_raw_parts_mut(data.add(i * words), words);
+            slot.fill(0);
+            fill(i, slot);
+        }
+        *h = len as u64;
+        handle
+    }
+}
+
 /// `#[repr(C)]` mirrors of the library's copy structs in the Vesper word
 /// layout (export ABI v3): `in`/`inout` parameters and slices of them are
 /// lent to Vesper in place.
@@ -171,6 +354,7 @@ unsafe extern "C" {
     fn vesper_loom_tuf_seq_free(seq: i64) -> i64;
     fn vesper_loom_tuf_live_allocations() -> i64;
     fn vesper_loom_tuf_box_new(size: i64) -> i64;
+    fn vesper_loom_tuf_Reservation_drop(value: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_artifact_path(bootstrap: i64, stamp: i64, snapshot: i64, clock: *mut u64, repository: *mut u64, previous: *mut u64, limits: *mut u64, updates: *mut u64, update_ends: *mut u64, target: *mut u64, names: *mut u64, name_ends: *mut u64, docs: *mut u64, doc_ends: *mut u64, target_limit: i64) -> i64;
     fn vesper_loom_tuf_tuf_authenticate_top_roles(trusted: i64, stamp: i64, snapshot: i64, targets: i64) -> i64;
     fn vesper_loom_tuf_tuf_authenticated_target(bootstrap: i64, stamp: i64, snapshot: i64, clock: *mut u64, repository: *mut u64, previous: *mut u64, limits: *mut u64, updates: *mut u64, update_ends: *mut u64, target: *mut u64, names: *mut u64, name_ends: *mut u64, docs: *mut u64, doc_ends: *mut u64) -> i64;
@@ -202,6 +386,8 @@ unsafe extern "C" {
     fn vesper_loom_tuf_tuf_percent_decode_role(encoded: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_percent_encode_role(name: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_preflight_roles(limits: *mut u64, names: *mut u64, name_ends: *mut u64, docs: *mut u64, doc_ends: *mut u64) -> i64;
+    fn vesper_loom_tuf_tuf_reservation_add(state: *mut u64, file: i64, doc: i64) -> i64;
+    fn vesper_loom_tuf_tuf_reservation_start(result: *mut u64, wire: *mut u64, current_root: i64, max_roots: i64, max_roles: i64) -> i64;
     fn vesper_loom_tuf_tuf_resolve_target(target: *mut u64, names: *mut u64, name_ends: *mut u64, docs: *mut u64, doc_ends: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_resume_root(bootstrap: i64, clock: *mut u64, repository: *mut u64, previous: *mut u64, limits: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_root_step(current: i64, next: i64) -> i64;
@@ -511,6 +697,25 @@ pub fn tuf_preflight_roles(limits: &[u64], names: &[u8], name_ends: &[u64], docs
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(limits, |view_limits| vesper_port_abi::with_slice(names, |view_names| vesper_port_abi::with_slice(name_ends, |view_name_ends| vesper_port_abi::with_slice(docs, |view_docs| vesper_port_abi::with_slice(doc_ends, |view_doc_ends| unsafe { vesper_loom_tuf_tuf_preflight_roles(view_limits, view_names, view_name_ends, view_docs, view_doc_ends) })))));
     raw as u64
+}
+
+/// Calls `tuf_reservation_add` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_reservation_add`).
+pub fn tuf_reservation_add(state: &mut Reservation, file: &[u8], doc: &[u8]) -> bool {
+    // SAFETY: `vesper_loom_tuf_tuf_reservation_add` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_seq(file, |seq_file| vesper_port_abi::with_seq(doc, |seq_doc| unsafe { vesper_loom_tuf_tuf_reservation_add(state.words.as_mut_ptr(), seq_file as i64, seq_doc as i64) }));
+    raw != 0
+}
+
+/// Calls `tuf_reservation_start` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_reservation_start`).
+pub fn tuf_reservation_start(wire: &[u8], current_root: u64, max_roots: u64, max_roles: u64) -> Reservation {
+    let mut result = [0u64; 7];
+    // SAFETY: `vesper_loom_tuf_tuf_reservation_start` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(wire, |view_wire| unsafe { vesper_loom_tuf_tuf_reservation_start(result.as_mut_ptr(), view_wire, current_root as i64, max_roots as i64, max_roles as i64) });
+    unsafe { Reservation::from_words(&result[0..]) }
 }
 
 /// Calls `tuf_resolve_target` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_resolve_target`).

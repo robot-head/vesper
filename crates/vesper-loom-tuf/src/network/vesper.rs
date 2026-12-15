@@ -158,7 +158,7 @@ struct LocalStage<'a> {
 }
 
 impl LocalStage<'_> {
-    fn stage(&self, checkpoint: &crate::Checkpoint) -> Result<(), TufError> {
+    fn stage(&self, checkpoint: &crate::Checkpoint, wire: &[u8]) -> Result<(), TufError> {
         let metadata = self.directory.path().join(crate::STAGING_METADATA_DIR);
         let targets = self.directory.path().join(crate::STAGING_TARGETS_DIR);
         let limits = &self.request.limits;
@@ -178,7 +178,29 @@ impl LocalStage<'_> {
             &mut files,
         )?;
         crate::preflight_metadata(&metadata, limits)?;
-        crate::reserve_checkpoint_budget(&metadata, &checkpoint.state, limits)
+        let mut reservation = binding::tuf_reservation_start(
+            wire,
+            checkpoint.root_version()?,
+            limits.root_updates as u64,
+            limits.roles as u64,
+        );
+        if reservation.as_ref().roots() == 0 {
+            return crate::fail("invalid checkpoint root chain");
+        }
+        for entry in fs::read_dir(metadata)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let bytes = fs::read(entry.path())?;
+            if !binding::tuf_reservation_add(&mut reservation, name.as_encoded_bytes(), &bytes)
+                || reservation.as_ref().roots() > limits.root_updates as u64
+            {
+                return crate::fail("prospective checkpoint collection limit exceeded");
+            }
+        }
+        if reservation.as_ref().wire_bytes() > limits.checkpoint_bytes as u64 {
+            return crate::fail("result checkpoint exceeds limit");
+        }
+        Ok(())
     }
 
     fn read(&self, source: Source, name: &str, limit: u64) -> Result<Option<Vec<u8>>, TufError> {
@@ -298,7 +320,7 @@ fn run_update(
         );
         let initial_state = crate::Checkpoint::from_json(&wire, limits)?;
         *progress = Some(initial_state.clone());
-        local.stage(&initial_state)?;
+        local.stage(&initial_state, &wire)?;
     }
     let mut pending = Vec::new();
     let mut updates = Vec::new();
@@ -687,6 +709,63 @@ fn read_response(mut stream: impl Read, max_bytes: u64) -> Result<Option<Vec<u8>
 mod tests {
     use super::*;
     use std::{net::TcpListener, thread};
+
+    #[test]
+    fn reservation_matches_widest_serialized_checkpoint() {
+        let mut checkpoint = crate::Checkpoint {
+            checksum: "a".repeat(64),
+            state: crate::State {
+                schema_version: crate::CHECKPOINT_SCHEMA_VERSION,
+                repository_id: "local".into(),
+                bootstrap_sha256: "b".repeat(64),
+                roots: vec![vec![0, 10, 100]],
+                timestamp_version: 9,
+                snapshot_version: 10,
+                role_versions: [("old.json".into(), 123)].into(),
+                verified_at: "2026-12-15T00:00:00Z".into(),
+            },
+        };
+        let wire = checkpoint.to_json().unwrap();
+        let mut plan = binding::tuf_reservation_start(&wire, 1, 2, 3);
+        let root = br#"{"signed":{"_type":"root"}}"#;
+        for name in [
+            "1.root.json",
+            "18446744073709551616.root.json",
+            "+002.root.json",
+        ] {
+            assert!(binding::tuf_reservation_add(
+                &mut plan,
+                name.as_bytes(),
+                root
+            ));
+        }
+        assert_eq!(plan.as_ref().roots(), 2);
+        let doc = br#"{"signed":{"_type":"snapshot","meta":{"ignored":{}}, "meta":{"old.json":{},"new\u002ejson":{},"a\"b\\c":{}}}}"#;
+        for file in ["snapshot.json", "4.snapshot.json"] {
+            assert!(binding::tuf_reservation_add(
+                &mut plan,
+                file.as_bytes(),
+                doc
+            ));
+        }
+        checkpoint.state.roots.push(root.to_vec());
+        checkpoint.state.timestamp_version = u64::MAX;
+        checkpoint.state.snapshot_version = u64::MAX;
+        checkpoint.state.verified_at = crate::LATEST_VERIFIED_AT.into();
+        for name in ["old.json", "new.json", "a\"b\\c"] {
+            checkpoint.state.role_versions.insert(name.into(), u64::MAX);
+        }
+        assert_eq!(
+            plan.as_ref().wire_bytes(),
+            checkpoint.to_json().unwrap().len() as u64
+        );
+        let excess = br#"{"signed":{"_type":"snapshot","meta":{"extra":{}}}}"#;
+        assert!(!binding::tuf_reservation_add(
+            &mut plan,
+            b"snapshot.json",
+            excess
+        ));
+    }
 
     #[test]
     fn direct_clock_matches_checkpoint_wire_format() {
