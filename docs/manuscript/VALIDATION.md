@@ -1,5 +1,11 @@
 # Manuscript publication checks
 
+## Chapter 1 constructor replay after integration (#7802)
+
+**Owner review requested** for the constructor, identifier and dependency evidence. The constructor extraction passed both controls. Isolated replay checked 17 roots, 92 dependencies and 23,203 declarations with only the standard three axioms and no markers. The `first_registers` result starts at initial construction. It does not establish preservation across the intervening graph operations. Reproduce with `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`.
+
+After integrating `52984163b` in `71ec5c2d6`, `aspect manuscript test`, `aspect ci tests logos-sweep`, `aspect ci check-automation-policy -- --base origin/main`, the Bazel package query, scoped Clippy and handwritten Rust formatting passed. `vesper fmt` and `vesper fmt --check` passed on `packages/vesper-loom-calculus/src/solve.ves`. `vesper lint packages/vesper-loom-calculus/src/solve.ves --json` reported partial graph coverage, zero diagnostics and six existing suppressions. Typst and `qpdf --check` passed on a 376-page draft.
+
 ## Chapter 1 buffer emission and native build (#7802)
 
 **Owner review requested** for the matrix and evidence. `copy_ready` derives non-wrapping loop arithmetic from the actual argument capacity. The session projection from the CLI built at `41bc68240` replayed 245 roots in two batches after correcting the required recursive dependencies to Lean's `$fuel._f` declarations. The native `vesper proof-audit` replayed 7,666 constants for the three new roots using only `propext`, `Quot.sound` and `Classical.choice`. Reproduce with `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`. No claim about native offsets or byte effects follows from builder agreement alone.
