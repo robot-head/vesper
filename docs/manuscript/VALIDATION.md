@@ -2707,6 +2707,22 @@ trivia, contextual names, calls, indexing, malformed paths and both
 empty intervals. Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering stage2_parser_restores_depth_across_expression_entries`.
 
+## Chapter 1 ordinary identifier dispatch (#7802)
+
+Owner review required. Gaps 10 and 21 remain open. The generated lexer
+projection now distinguishes the ordinary lower-case call from the raw
+loop fallback. Both actual source readers converge to that call on ordinary
+prefixes. Every checked integer target enters this branch. This leaves the
+table and parser-position invariants, other recognizers, and whole-program
+execution correspondence open.
+
+- Reproduce with `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+  Focused lexer extraction from the optimized and unoptimized CFGs agreed.
+  Interchanging the position and packed-word operands changed the result
+  on both paths. Lean 4.35.0 kernel replay checked 15,609 declarations for
+  nine claims and 42 required dependencies. The only axioms were `propext`,
+  `Classical.choice` and `Quot.sound`, with no macro markers.
+
 ## Chapter 1 identifier scanning and keyword classification (#7802)
 
 Owner review required. Gaps 10 and 21 remain open. The emitted packed-byte

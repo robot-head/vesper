@@ -13,6 +13,11 @@ _LINE_TOKENS = _FIXED_TOKENS + [_SHEBANG]
 _SATURATING_CAST = "k_cast_saturating"
 _CAST_TOKENS = [_SATURATING_CAST, "k_cast_wrap", "k_cast_check"]
 _LOWER_TOKENS = _LINE_TOKENS + _CAST_TOKENS
+_LOWER = "lower"
+_IDENTIFIER_TOKENS = _LOWER_TOKENS + [_LOWER]
+_BYTE_TABLE = "const$BYTE_INFO"
+_BYTE_PARAMETER = "byteTable"
+_NARROW_TO_BYTE = "wrapping_u8"
 _CAST_WIDTH = 3
 _LINE_CONSTANTS = ["carriage_return", "newline"]
 _SCAN_PARAMS = " (b : Array UInt8) (pos : UInt64) (other : UInt8 × UInt64) (loaded header : UInt64) : Option (UInt64 × UInt8 × UInt64) :="
@@ -111,8 +116,12 @@ def _targets(block):
     _check(_TERM_RETURN in term, str(term))
     return []
 
-def _calls(blocks, name):
+def _call_sites(blocks, name):
     pcs = [pc for pc, block in enumerate(blocks) for item in block["instructions"] if _operation(item)[0] == _OP_CALL and item["op"][_OP_CALL]["callee"] == name]
+    return pcs
+
+def _calls(blocks, name):
+    pcs = _call_sites(blocks, name)
     _check(len(pcs) == 1, name)
     return pcs[0]
 
@@ -248,7 +257,10 @@ def _subgraph(cfg, entry, sink, named):
 
 def _call(cfg, slots, name, args):
     t = cfg.slots["t"]
-    if name in ["tokens_new", "tokens_unclassified", "byte_info", "scan_route", "profile_kind", _PUNCTUATION, "add", "byte", "byte_of", _PREFIX_WORD, "shl", _INCREMENT]:
+    if name == _BYTE_TABLE:
+        _check(not args, name)
+        return _BYTE_PARAMETER
+    if name in [_LOWER, "tokens_new", "tokens_unclassified", "byte_info", "scan_route", "profile_kind", _PUNCTUATION, "add", "byte", "byte_of", _PREFIX_WORD, "shl", _INCREMENT]:
         return "(" + name + " " + " ".join(args) + ")"
     if name in ["k_eof", "k_error", _LOWER_KIND] + _LOWER_TOKENS:
         _check(not args, name)
@@ -330,8 +342,14 @@ def _instruction(cfg, slots, values, item):
         if slots.get(_SYMBOL) and sym in ["&", "|", ">>"]:
             rhs = "(" + rhs + " : UInt64)"
         return "(" + values[left] + " " + _BIN_SYMBOLS[sym] + " " + rhs + ")"
+    if op == _OP_INDEX:
+        table, index = a
+        _check(values[table] == _BYTE_PARAMETER, op)
+        return "(" + _BYTE_PARAMETER + " " + values[index] + ")"
     if op == _OP_UNARY:
         operation, operand = a
+        if operation == _NARROW_TO_BYTE:
+            return "(" + values[operand] + ").toUInt8"
         _check(operation == _NARROW_TO_TAG, operation)
         return "(narrow " + values[operand] + ")"
     if op == _OP_BIND:
@@ -379,19 +397,36 @@ def _short_circuit(cfg, slots, test, branch):
         values = {}
         for item in block["instructions"]:
             op, payload = _operation(item)
-            if op == _OP_CALL and slots.get(_SYMBOL):
-                if payload["callee"] not in _RAW_HELPERS:
+            if op == _OP_CALL:
+                helpers = _RAW_HELPERS if slots.get(_SYMBOL) else [_BYTE_TABLE]
+                if payload["callee"] not in helpers:
                     return None
-            elif op not in [_OP_READ, _OP_CONSTANT, _OP_BINARY]:
+            elif op not in [_OP_READ, _OP_CONSTANT, _OP_BINARY, _OP_INDEX, _OP_UNARY]:
                 return None
             values[item["dest"]] = _instruction(cfg, slots, values, item)
         operands.append(values[jump["args"][0]])
     return (jumps[0]["block"], slots, ["(if " + test + " then " + operands[0] + " else " + operands[1] + ")"])
 
+def _plain_lower(cfg):
+    # The raw-string loop has a separate fallback to lower. Leave
+    # that complete subgraph with the other raw forms.
+    plain = []
+    for pc in _call_sites(cfg.blocks, _LOWER):
+        path = _predecessors(cfg.blocks, pc, cfg.join)
+        if cfg.scan_block in path and not any([
+            item["op"] == _OP_LOOP
+            for block in path if block != cfg.head
+            for item in cfg.blocks[block]["instructions"]
+        ]):
+            plain.append(pc)
+    _check(len(plain) == 1, _LOWER)
+    return plain[0]
+
 def _compile(cfg, phase, capture_exit = False, tokens = [], constants = None):
     direct = dict(cfg.punct)
     for name in tokens:
-        direct.update(_predecessors(cfg.blocks, _calls(cfg.blocks, name), cfg.join))
+        pc = _plain_lower(cfg) if name == _LOWER else _calls(cfg.blocks, name)
+        direct.update(_predecessors(cfg.blocks, pc, cfg.join))
     t, at = cfg.slots["t"], cfg.slots["at"]
     slots = {
         "b": "b", "classify": "classify", "profile": "profile",
@@ -420,7 +455,9 @@ def _compile(cfg, phase, capture_exit = False, tokens = [], constants = None):
     work = [(entry, slots, ["pair"] if phase == _WRITE else (["()"] if phase == _FINISH else []))]
     pieces = []
     reaches = _predecessors(cfg.blocks, cfg.join, cfg.head)
-    for _ in range(len(cfg.blocks)):
+    # A reconvergent scanner branch can emit the same block on multiple
+    # paths. Budget a traversal per selected recognizer and the fallback.
+    for _ in range(len(cfg.blocks) * (1 + len(tokens))):
         if not work:
             return "".join(pieces)
         pc, slots, incoming = work.pop()
@@ -499,7 +536,7 @@ def _compile(cfg, phase, capture_exit = False, tokens = [], constants = None):
                 # The negative control redirects both edges to the same block.
                 work.append((branch["no"], slots, []))
                 continue
-            if tokens == _LOWER_TOKENS or phase == _SYMBOL:
+            if tokens in [_LOWER_TOKENS, _IDENTIFIER_TOKENS] or phase == _SYMBOL:
                 merged = _short_circuit(cfg, slots, values[branch["condition"]], branch)
                 if merged:
                     work.append(merged)
@@ -541,6 +578,7 @@ def lexer_ir(functions):
         "def lineIR (b : Array UInt8) (cursor : UInt64) : Sum UInt64 UInt64 :=\n  " + _compile(cfg, _LINE, constants = constants),
         "def shebangIR (line : UInt64 → UInt64)" + _SCAN_PARAMS + "\n  " + _compile(cfg, _SCAN, tokens = _LINE_TOKENS),
         "def castIR (line : UInt64 → UInt64)" + _SCAN_PARAMS + "\n  " + _compile(cfg, _SCAN, tokens = _LOWER_TOKENS),
+        "def identifierIR (" + _BYTE_PARAMETER + " : UInt8 → UInt64) (line : UInt64 → UInt64)" + _SCAN_PARAMS + "\n  " + _compile(cfg, _SCAN, tokens = _IDENTIFIER_TOKENS),
         "def symbolIR (reader : Array UInt8 → UInt64 → UInt64 → UInt64) (intern : Tokens → Array UInt8 → UInt64 → UInt64 → UInt8 → UInt64 → UInt64 × Tokens) (t : Tokens) (b : Array UInt8) (pos stop word : UInt64) (kind : UInt8) : UInt32 × Tokens :=\n  " + _compile(cfg, _SYMBOL),
         "def attemptIR (tagNone : Tokens → Bool → Tokens) (t : Tokens) (pos word : UInt64) (pair : UInt8 × UInt64) (profile : UInt8) (classify : Bool) (diagnostics maxTok maxDiag : UInt64) (tag : UInt32 × Tokens) : Sum Tokens ((Tokens × UInt64) × UInt64) :=\n  " + _compile(cfg, _WRITE, capture_exit = True),
         "def writeIR (t : Tokens) (pos word : UInt64) (pair : UInt8 × UInt64) (profile : UInt8) (classify : Bool) (diagnostics maxTok maxDiag : UInt64) (tag : UInt32 × Tokens) : Option (Tokens × UInt64) :=\n  " + _compile(cfg, _WRITE),
@@ -559,6 +597,14 @@ def _control(functions, expected, row, key, changed, reject):
 
 def _controls(functions, program):
     cfg = _regions(functions)
+    calls = [
+        item["op"][_OP_CALL]
+        for item in cfg.blocks[_plain_lower(cfg)]["instructions"]
+        if _operation(item)[0] == _OP_CALL and item["op"][_OP_CALL]["callee"] == _LOWER
+    ]
+    _check(len(calls) == 1, _LOWER)
+    source, position, word = calls[0]["args"]
+    _control(functions, program, calls[0], "args", [source, word, position], False)
     scan_block = [i["op"][_OP_CONSTANT] for i in cfg.blocks[cfg.scan_block]["instructions"] if _operation(i) == (_OP_CONSTANT, {_LITERAL_INT: int(_WORD_BYTES)})]
     # The backedge advances the end position, while the two exits retain it.
     increments = [
