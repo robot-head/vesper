@@ -817,6 +817,36 @@ with only `propext` and `Quot.sound`. This verifies the generated
 exchange loops for arbitrary inputs and rounds. It leaves the enclosing
 Loom sorting and diagnostic coverage proof open.
 
+## Chapter 1 Loom package numbering (#7802)
+
+**Owner review required** for the Typst changes. The existing loop
+that converts manifest indices by name into package numbers is now
+`package_indices`. The caller records the returned count as before.
+Extraction checks the call and count assignment before the native
+selection pass, rejecting a missing invocation.
+
+The loop proof starts with any winner table of the declared size.
+`package_indices` proves termination and the correspondence of
+both generated forms. `winner_names`, `package_lookup` and
+`package_missing` distinguish present names from absent entries.
+`package_slot` recovers the earlier manifest index and the inverse
+name mapping for every assigned package. `package_selected` derives
+the manifest lookup when the earlier table refers to records of
+the corresponding names. Proving the construction of that table,
+including the order and handling of duplicate names, remains open.
+
+The worklist commands below with Stage 2 CLI SHA-256
+`076718cbd2ec36ef87cddc398d52f41e1e1fd2957f794856686d627de50b9f27`
+produced matching optimized and unoptimized extraction with SHA-256
+`5a7eca305eb425e0ade740a9270836a2a2e0f33d4fc4adbefa374b10dd07764a`.
+Lean compiled without warnings. Registered replay checked 341 roots
+with the required dependencies and only `propext`, `Classical.choice`
+and `Quot.sound`. Formatting and package checking passed. Lint found
+no diagnostics with partial graph coverage. The standalone probe
+returned 0 across 25 lifted test bodies, including empty and sparse
+tables, stale output lists, first and last names, omitted names and
+replacement of a winner before numbering.
+
 ## Chapter 1 Loom universe initialization (#7802)
 
 **Owner review required** for the Typst changes. `initialize_universes`
@@ -4094,7 +4124,7 @@ are filters for the Cargo commands below.
 | 20 | Fiber and driver state | `callee_saved_registers_survive_interleaved_switches`, `kernel_cancellation_during_io_on_every_host_driver` |
 | 21 | Prediction tables | `bracket_predictions_agree_with_the_parser`, `prediction_replay_rejects_missing_closure_facts` |
 | 22 | Macro limits | `quotation_bindings_and_runtime_caps_limit_cached_and_fresh_runs`, `a_nested_component_cannot_widen_an_ancestor_mount_grant` |
-| 23 | Loom and export transport | `LoomCorrespondence.checked_complete`, `initial_rows`, `prepare_indices`, `prepared_root`, `prepared_default`, `test_initialize_universes`, `dense_indices`, `numbered_features`, `test_dense_indices`, `root_request`, `default_request`, `test_request_features`, `test_initialize_rows`, `checked_foreign`, `foreign_exact`, `test_foreign_head`, `test_foreign_warning`, `test_complete_snapshot`, `test_snapshot_ranges`, `test_sorted_snapshot`, `test_final_reports`, `test_index_order_and_reuse`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
+| 23 | Loom and export transport | `LoomCorrespondence.checked_complete`, `initial_rows`, `package_indices`, `package_selected`, `test_package_indices`, `prepare_indices`, `prepared_root`, `prepared_default`, `test_initialize_universes`, `dense_indices`, `numbered_features`, `test_dense_indices`, `root_request`, `default_request`, `test_request_features`, `test_initialize_rows`, `checked_foreign`, `foreign_exact`, `test_foreign_head`, `test_foreign_warning`, `test_complete_snapshot`, `test_snapshot_ranges`, `test_sorted_snapshot`, `test_final_reports`, `test_index_order_and_reuse`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
 | 24 | Compiler correspondence | The fixed point, export image checks, negative controls and chapter dependency replay are described below. |
 | 25 | WAL executable | The first and final compiler generations reproduced the same program. Its entry passed all seven cases. |
 | 26 | Unwind diagnostic | `chapter_one_wal_exits_preserve_ownership`, `result_propagation_stops_at_the_matching_handler` |
