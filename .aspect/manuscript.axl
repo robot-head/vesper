@@ -315,6 +315,7 @@ _HELPERS = {
         "packages/vesper-egraph/proofs/LookupPreservation.lean",
         "packages/vesper-egraph/proofs/ArenaResumption.lean",
         "packages/vesper-egraph/proofs/ArenaParameters.lean",
+        "packages/vesper-egraph/proofs/ArenaBuilder.lean",
         "packages/vesper-egraph/proofs/ArenaGraphMemo.lean",
         "packages/vesper-egraph/proofs/ArenaGraphBuild.lean",
         "packages/vesper-egraph/proofs/ArenaGraphReplay.lean",
@@ -2721,6 +2722,7 @@ _RESUME_SOURCES = [
     "packages/vesper-codegen-scalar/src/handlers.ves",
     "packages/vesper-cranelift-native/src/api.ves",
     "packages/vesper-cranelift-native/src/builder.ves",
+    "packages/vesper-cranelift-native/src/ssa.ves",
     "packages/vesper-cranelift-native/src/func.ves",
 ]
 _RESUME_SOURCE = "StatefulResume.ves"
@@ -2745,7 +2747,8 @@ def _resume_wiring(body, handlers, api, builder):
         extra.push(result_lane);""" in _resume_part(handlers, "fn body_resume(", "\n    }"),
              "Changed resumption metadata")
     perform = _resume_part(body, "fn perform_effect(", "\n    }")
-    _require("""let resumed = append_block_param(inout b, entry, lane_type(lane));
+    _require("""let entry = create_block(inout b);
+        let resumed = append_block_param(inout b, entry, lane_type(lane));
         if stateful {
             let _ = append_block_param(inout b, entry, ty_i64());
         }""" in perform and """self.cont_name.push(cont_name);
@@ -2770,12 +2773,15 @@ def _resume_wiring(body, handlers, api, builder):
             ins_jump(inout b, entry, in values.as_slice());""" in _resume_part(body, "fn resume(", "\n    }"),
              "Changed tail jump")
     _require("b.raw.jump(blk.id, in args);" in _resume_part(api, "pub fn ins_jump(", "\n}") and
-             """let mut r = row(Cat::Jump, 0, 0);
+             """if !self.ok() || !self.valid_block(b) || !self.valid_all(in args) {
+            return;
+        }
+        let mut r = row(Cat::Jump, 0, 0);
         r.d0 = self.f.push_dest(b, in args);
         r.dn = 1;""" in _resume_part(builder, "pub fn jump(", "\n    }"),
              "Changed native jump destination")
 
-def _resume_text(body, handlers, api, builder, func):
+def _resume_text(body, handlers, api, builder, ssa, func):
     _resume_wiring(body, handlers, api, builder)
     for before, after in [
         ("let tail = w.next() != 0;", "let tail = false;"),
@@ -2786,6 +2792,9 @@ def _resume_text(body, handlers, api, builder, func):
     ]:
         error, _ = catch(_resume_wiring, body.replace(before, after), handlers, api, builder)
         _require(error, "Missed altered continuation metadata or operand order")
+    no_guard = builder.replace("!self.valid_all(in args)", "false")
+    error, _ = catch(_resume_wiring, body, handlers, api, no_guard)
+    _require(error, "Missed changed argument validation")
     return "\n\n".join([
         _resume_part(func, "pub const NONE:", "// Where"),
         _resume_part(func, "pub enum ValKind:", "// The instruction shapes"),
@@ -2804,6 +2813,18 @@ def _resume_text(body, handlers, api, builder, func):
         _resume_part(func, "    fn new_value(", "    // `dfg.remove_block_param`"),
         _resume_part(func, "    pub fn push_args(", "    // Destination `k`"),
         "}",
+        _resume_part(ssa, "pub copy struct List", "pub fn new_ssa("),
+        _resume_part(ssa, "fn no_list(", "impl Ssa {"),
+        "impl Ssa {",
+        _resume_part(ssa, "    pub fn declare_block(", "    pub fn nblocks("),
+        "}",
+        _resume_part(builder, "pub struct Builder", "pub fn new_builder("),
+        "impl Builder {",
+        _resume_part(builder, "    pub fn ok(", "    pub fn error_text("),
+        _resume_part(builder, "    fn valid(", "    pub fn value_type("),
+        _resume_part(builder, "    pub fn create_block(", "    pub fn append_block_params_for_function_params("),
+        _resume_part(builder, "    pub fn block_param(", "    pub fn switch_to_block("),
+        "}",
     ]) + "\n"
 
 _RESUME_ENTRIES = {
@@ -2812,6 +2833,10 @@ _RESUME_ENTRIES = {
     "A": "Func::push_args",
     "D": "Func::push_dest",
     "P": "Func::append_param",
+    "X": "Builder::valid_all",
+    "Y": "Builder::append_block_param",
+    "Z": "Builder::create_block",
+    "T": "Ssa::declare_block",
 }
 
 def _resume_label(key):
@@ -2849,11 +2874,31 @@ _RESUME_REGIONS = [
         ("P3", ""), ("P1", "P3"), ("P6", "P3"), ("P5", "P6"), ("P4", "P7"),
         ("P2", "P4 P5"), ("P0", "P1 P2"), ("P", "P0"),
     ]),
+    ("T1", "T1", [
+        ("T2", ""), ("T3", "T2"), ("T5", "T1"), ("T4", "T5"), ("T1", "T3 T4"),
+    ]),
+    ("T", "T1", [("T0", "T1"), ("T", "T0")]),
+    ("X1", "X1", [
+        ("X3", ""), ("X4", ""), ("X8", "X1"), ("X6", "X8"), ("X5", "X6"), ("X2", "X4 X5"), ("X1", "X2 X3"),
+    ]),
+    ("X", "X1", [("X0", "X1"), ("X", "X0")]),
+    ("Y", "P", [
+        ("Y4", ""), ("Y6", "P"), ("Y5", "Y6"), ("Y3", "Y4 Y5"), ("Y1", "Y3"), ("Y2", "Y3"),
+        ("Y0", "Y1 Y2"), ("Y", "Y0"),
+    ]),
+    ("Z", "T", [
+        ("Z1", ""), ("Z3", "T"), ("Z2", "Z3"), ("Z0", "Z1 Z2"), ("Z", "Z0"),
+    ]),
 ]
 
 _RESUME_LOOPS = sorted({_resume_label(key): True for _, _, blocks in _RESUME_REGIONS for key, _ in blocks})
-_RESUME_FUSED = {_resume_label("D0"): _RESUME_ENTRIES["D"]}
-_RESUME_TOTAL = [
+_RESUME_FUSED = {
+    _resume_label("D0"): _RESUME_ENTRIES["D"],
+    "$block_" + _OWNED_COUNT + "_0": _OWNED_COUNT,
+}
+_RESUME_TOTAL = _STRING_TOTAL + [
+    "Builder::block_param", "Builder::fail", "Builder::ok", "Builder::valid", "Builder::valid_block",
+    "no_list",
     "Func::blk", "Func::dest", "Func::make_block", "Func::nblocks", "Func::new_value",
     "Func::nparams", "Func::nvalues", "Func::param", "Func::put_blk", "no_block",
     "Option::is_none", "Option::is_some", "Option::or", "Option::unwrap_or", "Words::arg", "Words::next",
@@ -2861,8 +2906,8 @@ _RESUME_TOTAL = [
 ]
 
 def _resume_report(report, executable):
-    wanted = sorted([name + ": fuel" for name in _RESUME_ENTRIES.values()])
-    proof = _proof_report(report, executable, _RESUME_LOOPS, wanted, _RESUME_FUSED)
+    wanted = sorted([name + ": fuel" for name in _RESUME_ENTRIES.values() + _STRING_LOOPS])
+    proof = _proof_report(report, executable, sorted(_RESUME_LOOPS + _STRING_OMITTED), wanted, _RESUME_FUSED)
     totals = report.partition(_REPORT_TOTALITY)[2].partition(_REPORT_CONTRACTS)[0]
     _require(sorted(totals.splitlines()) == sorted(wanted + [name + ": total" for name in _RESUME_TOTAL]),
              "Unexpected continuation definitions")
@@ -2874,7 +2919,7 @@ def _resume_equations(executable):
 def _resume_module(report, executable):
     proof = _resume_report(report, executable)
     equations = _resume_equations(executable)
-    for key in ["S1", "V1", "A1", "D0", "P3", "P7"]:
+    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3"]:
         bad = executable.replace("«" + _resume_label(key) + "»", "«altered»")
         error, _ = catch(_resume_equations, bad)
         _require(error, "Accepted changed continuation blocks")
@@ -2961,13 +3006,40 @@ fn main() -> u64 {
     let third = f.append_param(entry, 31);
     if f.nparams(entry) != 3 || f.param(entry, 2) != third { return 22; }
     if f.param(entry, 0) != result || f.param(entry, 1) != cursor { return 23; }
+    let mut builder = new_builder(sig, in abi.as_slice());
+    let block = builder.create_block();
+    let ans = builder.append_block_param(block, 37);
+    let state = builder.append_block_param(block, 53);
+    if !builder.ok() || builder.ssa.preds.len() != 1 { return 24; }
+    if !builder.valid_block(block) || builder.block_param(block, 0) != ans { return 25; }
+    if builder.block_param(block, 1) != state { return 26; }
+    let mut check = ChunkSeq::new[u32]();
+    if !builder.valid_all(in check.as_slice()) { return 27; }
+    check.push(ans);
+    check.push(state);
+    if !builder.valid_all(in check.as_slice()) { return 28; }
+    check.push(n32(builder.f.nvalues()));
+    if builder.valid_all(in check.as_slice()) || builder.ok() { return 29; }
+    if builder.create_block() != invalid() { return 30; }
+    let mut other = new_builder(sig, in abi.as_slice());
+    if other.valid_block(invalid()) || other.ok() { return 31; }
+    let mut done = new_builder(sig, in abi.as_slice());
+    done.finalized = true;
+    if done.ok() || done.create_block() != invalid() { return 32; }
     42
 }
 """
 
-def _resume_controls(ctx, artifacts, tool, prefix, source, func):
-    ctor = _resume_part(func, "pub fn new_func(", "\n\nimpl Func {")
-    ctx.std.fs.write(artifacts + "/" + _RESUME_CONTROL, source + "\n" + ctor + _RESUME_MAIN)
+def _resume_controls(ctx, artifacts, tool, prefix, source, builder, ssa, func):
+    probe = "\n".join([
+        source,
+        _resume_part(func, "pub fn new_func(", "\n\nimpl Func {"),
+        _resume_part(ssa, "const EMPTY_KEY:", "// Grow the table"),
+        _resume_part(ssa, "pub fn new_ssa(", "fn key("),
+        _resume_part(builder, "pub fn new_builder(", "fn text("),
+        _RESUME_MAIN,
+    ])
+    ctx.std.fs.write(artifacts + "/" + _RESUME_CONTROL, probe)
     for flags in [[], ["--no-opt"]]:
         answer = capture(ctx, tool, prefix + ["run", _RESUME_CONTROL] + flags, artifacts).strip()
         _require(answer == _RESUME_CONTROL_RESULT, "Continuation regression failed at check " + answer)
@@ -2975,7 +3047,7 @@ def _resume_controls(ctx, artifacts, tool, prefix, source, func):
 def _resume_extraction(ctx, root, artifacts, tool, prefix):
     sources = [ctx.std.fs.read_to_string(root + "/" + src) for src in _RESUME_SOURCES]
     source = _resume_text(*sources)
-    _resume_controls(ctx, artifacts, tool, prefix, source, sources[-1])
+    _resume_controls(ctx, artifacts, tool, prefix, source, *sources[-3:])
     ctx.std.fs.write(artifacts + "/" + _RESUME_SOURCE, source)
     args = prefix + ["emit", "--emit"]
     executable = capture(ctx, tool, args + ["lean", _RESUME_SOURCE], artifacts)
@@ -5432,16 +5504,76 @@ _RESUME_OPEN = _RESUME_EMITTED + "ResumeEquations.open"
 # back edges, so require the corresponding emitted kernel declarations.
 _RESUME_BACK_EDGES = [_resume_label(key) for key in ["S5", "S9", "V4", "A4"]]
 _PARAM_LOOPS = [_resume_label(key) for key in ["P", "P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9", "P10"]]
+_GUARD_LOOPS = {
+    key: sorted({_resume_label(tag): True for _, _, blocks in _RESUME_REGIONS for tag, _ in blocks if tag[0] == key})
+    for key in ["X", "Y", "Z", "T"]
+}
 _RESUME_FUEL_DEPS = [
     _RESUME_EMITTED + name + _ARENA_FUEL + ("._f" if name in _RESUME_BACK_EDGES else "")
     for name in _RESUME_LOOPS
-    if name not in _RESUME_FUSED and name not in _PARAM_LOOPS
+    if name not in _RESUME_FUSED and name not in _PARAM_LOOPS and not any([name in block for block in _GUARD_LOOPS.values()])
 ]
 _PARAM_FUEL_DEPS = [
     _RESUME_EMITTED + name + _ARENA_FUEL + ("._f" if name in [_resume_label("P8"), _resume_label("P10")] else "")
     for name in _PARAM_LOOPS
 ]
+def _guard_deps(key, recursive):
+    back = [_resume_label(tag) for tag in recursive]
+    return [_RESUME_EMITTED + name + _ARENA_FUEL + ("._f" if name in back else "") for name in _GUARD_LOOPS[key]]
+
 _RESUME_DEPS = {
+    _TRANSFER + "ready_iff": [_TRANSFER + "Ready", _RESUME_EMITTED + "Builder::ok"],
+    _TRANSFER + "valid_index": [_TRANSFER + "widen"],
+    _TRANSFER + "accepted_value": [
+        _TRANSFER + "valid_index", _RESUME_EMITTED + "Builder::valid", _RESUME_EMITTED + "Func::nvalues",
+    ],
+    _TRANSFER + "accepted_block": [
+        _TRANSFER + "valid_index", _RESUME_EMITTED + "Builder::valid_block", _RESUME_EMITTED + "Func::nblocks",
+    ],
+    _TRANSFER + "rejected_value": [
+        _TRANSFER + "valid_index", _RESUME_EMITTED + "Builder::valid", _RESUME_EMITTED + "Builder::fail",
+    ],
+    _TRANSFER + "rejected_block": [
+        _TRANSFER + "valid_index", _RESUME_EMITTED + "Builder::valid_block", _RESUME_EMITTED + "Builder::fail",
+    ],
+    _TRANSFER + "argument_loop": [_RESUME_OPEN + "X1", _TRANSFER + "checkedArgs", _RESUME_EMITTED + "Builder::valid"],
+    _TRANSFER + "all_checked": [_RESUME_OPEN + "X", _TRANSFER + "argument_loop"] + _guard_deps("X", ["X6", "X8"]),
+    _TRANSFER + "arguments_iff": [_TRANSFER + "accepted_value", _TRANSFER + "rejected_value", _TRANSFER + "checkedArgs"],
+    _TRANSFER + "jump_checked": [
+        _TRANSFER + "ready_iff", _TRANSFER + "all_checked", _TRANSFER + "arguments_iff",
+        _TRANSFER + "accepted_block", _TRANSFER + "rejected_block", _TRANSFER + "jumpChecks", _TRANSFER + "checkReport",
+    ],
+    _TRANSFER + "declared": [_RESUME_OPEN + "T1", _RESUME_EMITTED + "w"],
+    _TRANSFER + "declare_step": [_RESUME_OPEN + "T1", _TRANSFER + "extendSsa", _RESUME_EMITTED + "no_list"],
+    _TRANSFER + "declare_one": [
+        _TRANSFER + "declare_step", _TRANSFER + "declared", _RESUME_OPEN + "T",
+    ] + _guard_deps("T", ["T4", "T5"]),
+    _TRANSFER + "no_error": [_TRANSFER + "ready_iff"],
+    _TRANSFER + "create": [
+        _TRANSFER + "declare_one", _TRANSFER + "fresh_ids", _TRANSFER + "no_error", _RESUME_OPEN + "Z",
+    ] + _guard_deps("Z", []),
+    _TRANSFER + "append": [
+        _TRANSFER + "accepted_block", _TRANSFER + "no_error", _RESUME_OPEN + "Y",
+    ] + _guard_deps("Y", []),
+    _TRANSFER + "allocated_range": [_TRANSFER + "fresh_ids", _TRANSFER + "InRange"],
+    _TRANSFER + "builder_pair": [
+        _TRANSFER + "create", _TRANSFER + "allocated_range", _TRANSFER + "append",
+        _TRANSFER + "fresh_first", _TRANSFER + "fresh_second", _TRANSFER + "builderPair", _TRANSFER + "builderFuel",
+    ],
+    _TRANSFER + "live_range": [_TRANSFER + "allocated_range", _TRANSFER + "Intact"],
+    _TRANSFER + "builder_param": [
+        _TRANSFER + "accepted_block", _TRANSFER + "no_error", _RESUME_EMITTED + "Builder::block_param",
+    ],
+    _TRANSFER + "builder_read": [_TRANSFER + "builder_param", _TRANSFER + "live_range", _TRANSFER + "parameters"],
+    _TRANSFER + "checked_jump": [_TRANSFER + "jump_checked", _TRANSFER + "live_range"],
+    _ARENA + "guarded_link": [
+        _ARENA + "parameter_link", _ARENA + "guardedStep", _ARENA + "guardedReport", _ARENA + "returnedFrame",
+        _TRANSFER + "builder_pair", _TRANSFER + "checked_jump", _TRANSFER + "builder_read",
+    ],
+    _ARENA + "guarded_total": [
+        _ARENA + "guarded_link", _ARENA + "routed_agree", _ARENA + "blocks_total",
+        _ARENA + "checkedSteps", _ARENA + "checkedReports",
+    ],
     _TRANSFER + "fresh_ids": [_TRANSFER + "narrow", _RESUME_EMITTED + "Func::make_block"],
     _TRANSFER + "set_last": [],
     _TRANSFER + "fresh_first": [
