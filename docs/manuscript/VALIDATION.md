@@ -1,5 +1,9 @@
 # Manuscript publication checks
 
+## Chapter 1 selecting existing destinations (#7802)
+
+**Owner review requested** for the evidence changes. The CLI431 session replay passed 218 roots in two batches (128 and 90) including seven additional kernel-checked declarations and their required dependencies in `ArenaSelect.lean`. The branch preserves the other open targets and the value table. The seal keeps distinct pending rows intact. Repeat through `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`. The full chapter run started on `54277aec8` with CLI509 predates this selection proof.
+
 ## Chapter 1 register publication (#7802)
 
 **Owner review requested** for the evidence matrix, tracker and validation changes. On the focused CLI431 extraction, `ArenaAssignment.lean` passed kernel replay over 34 roots and 22,464 declarations with 194 dependency checks, no markers and only `propext`, `Classical.choice` and `Quot.sound`. Repeat the combined replay through `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`. It covers field lookup, rejection, replay, declaration preservation, ordinary writes and readback. The final word and comparison results assume the selected planned path, zero word post, live operands, a permitted in-bounds scalar destination, three spare table entries and growth capacity. The integrated run and general handler reachability are outstanding.
