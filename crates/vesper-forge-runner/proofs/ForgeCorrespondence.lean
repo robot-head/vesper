@@ -9670,3 +9670,316 @@ theorem host_result (registry : Metadata h) (session : UInt64) (version : String
     exact ⟨rfl, rfl, rfl, rfl, correct, accepted_stamps stamps mapped correct⟩
 
 end Vesper.ForgeCorrespondence
+
+namespace Vesper.ForgeCorrespondence
+open ForgeHost
+
+def mintId (next limit : UInt32) : Option UInt32 :=
+  let result := fg_counter_mint next.toUInt64 limit.toUInt64
+  if result ≥ UInt32.size.toUInt64 then none else some result.toUInt32
+
+theorem emitted_mint (next limit : UInt32) :
+    mintId next limit = if next < limit then some next else none := by
+  simp [mintId, fg_counter_mint, counter_mint, Id.run, pure, «$block_counter_mint_1»,
+    UInt32.lt_iff_toNat_lt, UInt64.le_iff_toNat_le]
+  have bounded := UInt32.toNat_lt next
+  simp [UInt32.size]
+  split <;> simp_all
+
+theorem minted_next {next limit index : UInt32} (ok : mintId next limit = some index) :
+    index = next ∧ (index + 1).toNat = next.toNat + 1 ∧ (index + 1) ≤ limit := by
+  rw [emitted_mint] at ok
+  split at ok
+  · obtain rfl := Option.some.inj ok
+    rename_i smaller
+    have lt := UInt32.lt_iff_toNat_lt.mp smaller
+    have room := UInt32.toNat_lt limit
+    rw [UInt32.le_iff_toNat_le, UInt32.toNat_add, UInt32.toNat_one, Nat.mod_eq_of_lt (by omega)]
+    exact ⟨rfl, rfl, lt⟩
+  · contradiction
+
+structure ExpansionId where
+  session : UInt64
+  index : UInt32
+  deriving DecidableEq
+
+def missingStatus : UInt64 := 0
+
+def beginStatus (prior : List ExpansionId) (status : UInt32 → UInt64) (index : UInt32) :=
+  if index ∈ prior.map ExpansionId.index then status index else missingStatus
+
+def beginCode (session : UInt64) (prior : List ExpansionId) (status : UInt32 → UInt64)
+    (known isMacro packageKnown : Bool) (site : Option ExpansionId) :=
+  match site with
+  | none => fg_host_check_begin_expansion known isMacro false packageKnown 0 session 0
+  | some parent => fg_host_check_begin_expansion known isMacro true false parent.session session
+      (beginStatus prior status parent.index)
+
+theorem prior_parent {session : UInt64} {prior : List ExpansionId} {status : UInt32 → UInt64}
+    {known isMacro packageKnown : Bool} {p : ExpansionId}
+    (ordered : ∀ e ∈ prior, e.session = session)
+    (success : beginCode session prior status known isMacro packageKnown (some p) = 0) :
+    p ∈ prior ∧ p.session = session ∧ status p.index = finishedStatus := by
+  rw [beginCode, emitted_begin] at success
+  obtain ⟨_, _, same, finished⟩ := success
+  rw [beginStatus] at finished
+  split at finished
+  · rename_i member
+    obtain ⟨e, present, index⟩ := List.mem_map.mp member
+    have eq : p = e := by
+      have current := ordered e present
+      cases p; cases e
+      simp_all
+    exact ⟨eq.symm ▸ present, same, finished⟩
+  · contradiction
+
+variable {α β μ π : Type}
+
+-- Successful allocations advance even if an error before insertion
+-- leaves a gap. Failed allocations and status changes consume no ID.
+inductive CreationLog (session : UInt64) (limit : UInt32)
+    (read : ExpansionId → HostExpansion ExpansionId μ π) : UInt32 → List ExpansionId → Prop where
+  | start : CreationLog session limit read 0 []
+  | unused {next prior index} (earlier : CreationLog session limit read next prior)
+      (mint : mintId next limit = some index) :
+      CreationLog session limit read (index + 1) prior
+  | insert {next prior index status known isMacro packageKnown}
+      (earlier : CreationLog session limit read next prior)
+      (accepted : beginCode session prior status known isMacro packageKnown (read ⟨session, index⟩).parent = 0)
+      (mint : mintId next limit = some index) :
+      CreationLog session limit read (index + 1) (⟨session, index⟩ :: prior)
+
+def Created (session : UInt64) (read : ExpansionId → HostExpansion ExpansionId μ π)
+    (next : UInt32) (prior : List ExpansionId) : Prop :=
+  ∀ e ∈ prior, e.session = session ∧ e.index.toNat < next.toNat ∧
+    ∀ p, (read e).parent = some p → p ∈ prior ∧ p.index.toNat < e.index.toNat
+
+theorem created_ids {session : UInt64} {limit next : UInt32} {prior : List ExpansionId}
+    {read : ExpansionId → HostExpansion ExpansionId μ π} (history : CreationLog session limit read next prior) :
+    Created session read next prior ∧ prior.Nodup := by
+  induction history with
+  | start => simp [Created]
+  | unused _ mint ih =>
+    obtain ⟨_, advanced, _⟩ := minted_next mint
+    refine ⟨?_, ih.2⟩
+    intro e member
+    obtain ⟨same, earlier, parents⟩ := ih.1 e member
+    exact ⟨same, by omega, parents⟩
+  | @insert next prior index status known isMacro packageKnown _ accepted mint ih =>
+    obtain ⟨rfl, advanced, _⟩ := minted_next mint
+    have fresh : (⟨session, index⟩ : ExpansionId) ∉ prior := by
+      intro used
+      exact Nat.lt_irrefl index.toNat (ih.1 _ used).2.1
+    refine ⟨?_, List.nodup_cons.mpr ⟨fresh, ih.2⟩⟩
+    intro e member
+    rcases List.mem_cons.mp member with rfl | earlier
+    · refine ⟨rfl, ?_, ?_⟩
+      · rw [advanced]
+        exact Nat.lt_succ_self _
+      · intro p site
+        rw [site] at accepted
+        have closed := (prior_parent (fun id present => (ih.1 id present).1) accepted).1
+        exact ⟨List.mem_cons_of_mem _ closed, (ih.1 _ closed).2.1⟩
+    · obtain ⟨same, bound, parents⟩ := ih.1 e earlier
+      refine ⟨same, by omega, ?_⟩
+      intro p site
+      obtain ⟨present, lt⟩ := parents p site
+      exact ⟨List.mem_cons_of_mem _ present, lt⟩
+
+def followParents (read : ExpansionId → HostExpansion ExpansionId μ π) :
+    Nat → Option ExpansionId → List ExpansionId
+  | 0, _ | _, none => []
+  | fuel + 1, some e => e :: followParents read fuel (read e).parent
+
+def HostGate.reconstruct (h : HostGate α β ExpansionId μ π) : HostGate α β ExpansionId μ π :=
+  {h with ancestors := fun e => followParents h.expansion e.index.toNat (h.expansion e).parent}
+
+def ParentClosed (h : HostGate α β ExpansionId μ π) : Prop :=
+  ∀ e ∈ h.ids.keys, ∀ p, (h.expansion e).parent = some p → p ∈ h.ids.keys
+
+theorem follow_created {session : UInt64} {next : UInt32} {prior : List ExpansionId}
+    {h : HostGate α β ExpansionId μ π} (made : Created session h.expansion next prior)
+    (included : h.ids.keys ⊆ prior) (closed : ParentClosed h)
+    (fuel : Nat) (e : ExpansionId) (known : e ∈ h.ids.keys) (room : e.index.toNat ≤ fuel) :
+    InvocationPath h.reconstruct (some e) (e :: followParents h.expansion fuel (h.expansion e).parent) := by
+  induction fuel generalizing e with
+  | zero =>
+    apply InvocationPath.expansion (h := h.reconstruct) known
+    change InvocationPath h.reconstruct (h.expansion e).parent _
+    cases site : (h.expansion e).parent with
+    | none => exact .source
+    | some p =>
+      have smaller := ((made e (included known)).2.2 _ site).2
+      omega
+  | succ fuel ih =>
+    apply InvocationPath.expansion (h := h.reconstruct) known
+    change InvocationPath h.reconstruct (h.expansion e).parent _
+    cases site : (h.expansion e).parent with
+    | none => exact .source
+    | some p =>
+      have smaller := ((made e (included known)).2.2 _ site).2
+      exact ih p (closed e known p site) (by omega)
+
+-- BTreeMap membership and insertion projected to its keys. Order
+-- is immaterial here. HostGate.ids separately captures numbering.
+inductive Visit (read : ExpansionId → HostExpansion ExpansionId μ π) :
+    ExpansionId → List ExpansionId → List ExpansionId → Prop where
+  | cached {e keys} : e ∈ keys → Visit read e keys keys
+  | source {e keys} : e ∉ keys → (read e).parent = none → Visit read e keys (e :: keys)
+  | step {e keys p result} : e ∉ keys → (read e).parent = some p →
+      Visit read p (e :: keys) result → Visit read e keys result
+
+inductive Visits (read : ExpansionId → HostExpansion ExpansionId μ π) :
+    List ExpansionId → List ExpansionId → List ExpansionId → Prop where
+  | done {keys} : Visits read [] keys keys
+  | more {e rest keys middle result} : Visit read e keys middle → Visits read rest middle result →
+      Visits read (e :: rest) keys result
+
+def collectParent (read : ExpansionId → HostExpansion ExpansionId μ π) :
+    Nat → Option ExpansionId → List ExpansionId → List ExpansionId
+  | _, none, keys | 0, _, keys => keys
+  | fuel + 1, some e, keys =>
+      if e ∈ keys then keys else collectParent read fuel (read e).parent (e :: keys)
+
+def collectTokens (read : ExpansionId → HostExpansion ExpansionId μ π)
+    (tokens : List ExpansionId) : List ExpansionId :=
+  tokens.foldl (fun keys e => collectParent read (e.index.toNat + 1) (some e) keys) []
+
+variable {session : UInt64} {next : UInt32} {prior : List ExpansionId}
+    {read : ExpansionId → HostExpansion ExpansionId μ π}
+
+theorem collect_parent (made : Created session read next prior) (fuel : Nat) {e : ExpansionId}
+    (known : e ∈ prior) (room : e.index.toNat < fuel) {keys : List ExpansionId} (included : keys ⊆ prior) :
+    let result := collectParent read fuel (some e) keys
+    Visit read e keys result ∧ e ∈ result ∧ keys ⊆ result ∧ result ⊆ prior ∧
+      ∀ x ∈ result, x ∈ keys ∨ ∀ p, (read x).parent = some p → p ∈ result := by
+  induction fuel generalizing e keys with
+  | zero => omega
+  | succ fuel ih =>
+    rw [collectParent]
+    split
+    · rename_i found
+      exact ⟨.cached found, found, List.Subset.refl _, included, fun _ h => .inl h⟩
+    rename_i newId
+    have added : e :: keys ⊆ prior := List.cons_subset.mpr ⟨known, included⟩
+    cases edge : (read e).parent with
+    | none =>
+      rw [collectParent]
+      refine ⟨.source newId edge, by simp, List.subset_cons_of_subset _ (List.Subset.refl _), added, ?_⟩
+      intro x seen
+      rcases List.mem_cons.mp seen with rfl | old
+      · exact Or.inr (by simp [edge])
+      · exact .inl old
+    | some p =>
+      obtain ⟨found, earlier⟩ := (made e known).2.2 _ edge
+      obtain ⟨trace, parent, prev, subset, closed⟩ := ih found (by omega) added
+      refine ⟨.step newId edge trace, prev (by simp), fun _ h => prev (List.mem_cons_of_mem _ h), subset, ?_⟩
+      intro x seen
+      rcases closed x seen with entry | registered
+      · rcases List.mem_cons.mp entry with rfl | old
+        · exact Or.inr (by simpa [edge] using parent)
+        · exact .inl old
+      · exact .inr registered
+
+def AllParents (read : ExpansionId → HostExpansion ExpansionId μ π) (keys : List ExpansionId) :=
+  ∀ e ∈ keys, ∀ p, (read e).parent = some p → p ∈ keys
+
+theorem collect_tokens (made : Created session read next prior) (tokens : List ExpansionId)
+    (known : tokens ⊆ prior) :
+    let result := collectTokens read tokens
+    Visits read tokens [] result ∧ tokens ⊆ result ∧ result ⊆ prior ∧ AllParents read result := by
+  have loop (xs keys : List ExpansionId) (seen : xs ⊆ prior) (included : keys ⊆ prior)
+      (closed : AllParents read keys) :
+      let result := xs.foldl (fun acc e => collectParent read (e.index.toNat + 1) (some e) acc) keys
+      Visits read xs keys result ∧ xs ⊆ result ∧ keys ⊆ result ∧ result ⊆ prior ∧ AllParents read result := by
+    induction xs generalizing keys with
+    | nil => exact ⟨.done, by simp, List.Subset.refl _, included, closed⟩
+    | cons e rest ih =>
+      obtain ⟨head, tail⟩ := List.cons_subset.mp seen
+      obtain ⟨visit, present, prev, subset, newKeys⟩ := collect_parent made _ head (Nat.lt_succ_self _) included
+      obtain ⟨later, roots, keep, registered, complete⟩ := ih _ tail subset (by
+        intro x member p edge
+        rcases newKeys x member with old | entry
+        · exact prev (closed _ old _ edge)
+        · exact entry _ edge)
+      exact ⟨.more visit later, List.cons_subset.mpr ⟨keep present, roots⟩, prev.trans keep, registered, complete⟩
+  obtain ⟨visits, roots, _, registered, complete⟩ := loop tokens [] known (by simp) (by simp [AllParents])
+  exact ⟨visits, roots, registered, complete⟩
+
+variable {φ : Type} {h : HostGate α β ExpansionId μ π}
+
+theorem visit_unique {e : ExpansionId} {keys first second : List ExpansionId}
+    (left : Visit read e keys first) (right : Visit read e keys second) : first = second := by
+  induction left generalizing second with
+  | cached seen => cases right <;> first | rfl | contradiction
+  | source fresh site => cases right <;> first | rfl | contradiction | simp_all
+  | step fresh site _ ih =>
+    cases right with
+    | cached => contradiction
+    | source => simp_all
+    | step _ edge later =>
+      rw [site] at edge
+      obtain rfl := Option.some.inj edge
+      exact ih later
+
+theorem visits_unique {tokens keys first second : List ExpansionId}
+    (left : Visits read tokens keys first) (right : Visits read tokens keys second) : first = second := by
+  induction left with
+  | done => cases right; rfl
+  | more head _ ih =>
+    cases right with
+    | more first tail =>
+      obtain rfl := visit_unique head first
+      exact ih tail
+
+structure ResolvedOrigins (h : HostGate α β ExpansionId μ π) (prior : List ExpansionId) : Prop where
+  tokenRows : ∃ tokens keys, tokens ⊆ prior ∧ Visits h.expansion tokens [] keys ∧
+    (∀ id, id ∈ keys ↔ id ∈ h.ids.keys) ∧ ∀ op ∈ h.operations, op.generated ⊆ tokens
+
+theorem resolved_ancestry {session : UInt64} {limit next : UInt32} {prior : List ExpansionId}
+    (history : CreationLog session limit h.expansion next prior) (resolved : ResolvedOrigins h prior) :
+    ∀ op ∈ h.operations, ∀ e ∈ op.generated,
+      InvocationPath h.reconstruct (some e) (e :: h.reconstruct.ancestors e) := by
+  obtain ⟨tokens, keys, known, walk, numbered, generated⟩ := resolved.tokenRows
+  have made := (created_ids history).1
+  obtain ⟨full, roots, subset, parents⟩ := collect_tokens made tokens known
+  obtain rfl := visits_unique full walk
+  have included : h.ids.keys ⊆ prior := fun e seen => subset ((numbered e).mpr seen)
+  have closed : ParentClosed h := fun e seen p edge =>
+    (numbered p).mp (parents e ((numbered e).mpr seen) p edge)
+  intro op member e present
+  exact follow_created made included closed _ _ ((numbered e).mp (roots (generated op member present))) (Nat.le_refl _)
+
+theorem resolved_result (registry : Metadata h) (session : UInt64) (version : String)
+    (fragment : φ) (g : HostGraph α) (limits : HostLimits g)
+    (same : h.numbering.auths = g.auths) (fits : h.rows.words.size < 2^64)
+    (z : GateStops) (idx : IndexStops) (stops : WalkStops) (n : Nat)
+    (capacity : GraphCapacity (g.layout limits) n)
+    {limit next : UInt32} {prior : List ExpansionId} (history : CreationLog session limit h.expansion next prior)
+    (resolved : ResolvedOrigins h prior)
+    (notes : List String) (cover : NotesCover (g.layout limits) notes)
+    (errors : KeyOrder (HostViolation α ExpansionId μ π)) (ids : KeyOrder ExpansionId) :
+    let l := g.layout limits
+    let graph := searchCalls l stops n
+    let out := runGate z graph l.words h.rows.words
+    Sufficient (fun f => «fg_gate$fuel» f l.words h.rows.words) out ∧
+      ∃ events result, resolveGate registry notes out = some events ∧
+        (decodeGate registry notes errors ids out).map (finishGate session version fragment) = some result ∧
+        ResultCorrect registry session version fragment errors ids events result := by
+  let registry' : Metadata h.reconstruct :=
+    ⟨registry.tokens, registry.aligned, registry.macroVersion, registry.callerVersion⟩
+  obtain ⟨ready, events, result, read, decoded, correct⟩ :=
+    host_result registry' session version fragment g limits same fits z idx stops n capacity
+      (resolved_ancestry (h := h) history resolved) notes cover errors ids
+  refine ⟨ready, events, result, read, decoded, ?_⟩
+  cases result with
+  | ok => exact correct
+  | error violations =>
+    refine ⟨correct.1, ?_⟩
+    intro v missing
+    apply correct.2
+    cases missing with
+    | policy known absent => exact .policy known absent
+    | ceiling known absent => exact .ceiling known absent
+
+end Vesper.ForgeCorrespondence

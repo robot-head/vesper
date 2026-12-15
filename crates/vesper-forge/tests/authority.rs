@@ -504,6 +504,77 @@ fn a_source_row_between_generated_calls_preserves_later_origin_offsets() {
 }
 
 #[test]
+fn resolver_keeps_nested_ancestry_across_an_unused_id_and_exhaustion() {
+    let mut h = HygieneHost::with_limits(
+        SessionId(1),
+        registry(),
+        IdentityLimits {
+            max_expansions: 3,
+            max_splices: 0,
+            ..IdentityLimits::default()
+        },
+        QuoteLimits::default(),
+    );
+    // Splice allocation fails after minting an expansion but before insertion.
+    assert!(matches!(
+        h.begin_expansion(DERIVE_MACRO, InvocationSite::Source(APP), vec![vec![]]),
+        Err(ForgeError::IdentityExhausted {
+            kind: IdentityKind::Splice,
+            ..
+        })
+    ));
+    let parent = h
+        .begin_expansion(DERIVE_MACRO, InvocationSite::Source(APP), vec![])
+        .unwrap();
+    assert_eq!(parent.id.index(), 1);
+    let site = InvocationSite::Expansion(parent.id);
+    assert!(matches!(
+        h.begin_expansion(DERIVE_MACRO, site, vec![]),
+        Err(ForgeError::ExpansionNotFinished(e)) if e == parent.id
+    ));
+    h.finish_quotation(parent.id, &Quotation::new().text("1"))
+        .unwrap();
+    let mut other = host_session(SessionId(2));
+    other
+        .begin_expansion(DERIVE_MACRO, InvocationSite::Source(APP), vec![])
+        .unwrap();
+    let foreign = other
+        .begin_expansion(DERIVE_MACRO, InvocationSite::Source(APP), vec![])
+        .unwrap();
+    assert_eq!(foreign.id.index(), parent.id.index());
+    assert!(matches!(
+        h.begin_expansion(DERIVE_MACRO, InvocationSite::Expansion(foreign.id), vec![]),
+        Err(ForgeError::ForeignExpansion(e)) if e == foreign.id
+    ));
+    let child = h.begin_expansion(DERIVE_MACRO, site, vec![]).unwrap();
+    assert_eq!(child.id.index(), 2);
+    let tokens = h
+        .finish_quotation(child.id, &call_claimed("@std/net::connect", CONNECT))
+        .unwrap();
+    assert!(matches!(
+        h.begin_expansion(DERIVE_MACRO, site, vec![]),
+        Err(ForgeError::IdentityExhausted {
+            kind: IdentityKind::Expansion,
+            ..
+        })
+    ));
+    let fragment = h.resolve(tokens).unwrap();
+    assert_eq!(
+        fragment.expansions.keys().copied().collect::<Vec<_>>(),
+        [parent.id, child.id]
+    );
+    let accepted = check_authority(
+        h.session(),
+        fragment,
+        &graph(),
+        &policies(vec![exact(net())]),
+    )
+    .unwrap();
+    assert_eq!(accepted.audit.policies.len(), 2);
+    assert_eq!(accepted.audit.operations[0].expansions, [child.id]);
+}
+
+#[test]
 fn nested_expansions_are_bounded_by_every_enclosing_policy() {
     let build = |outer_macro: DefId, inner_macro: DefId| {
         let mut h = host();

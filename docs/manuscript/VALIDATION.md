@@ -872,6 +872,14 @@ aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
 ```
 
+## Chapter 1 Forge creation and resolved ancestry (#7802)
+
+**Owner review requested** for expansion provenance, evidence matrix, gap 22 and this record.
+
+`created_ids` relates the emitted mint and begin decisions to a chronological log of registrations and consumed but unused identifiers. `collect_tokens` proves a sufficient bound for the unbounded resolver traversal and `visits_unique` proves the resulting key list is unique for the same inputs. The accumulator models key membership, independent of tree iteration order. `resolved_result` derives finite ancestry under the source transition, record lookup and numbering contracts. It assumes token origins refer to registered expansions and generated origins come from those tokens. It does not certify arbitrary deserialized fragments or compiled Rust.
+
+Use the definition search commands below. Regeneration included the emitted counter and rejected altered mint arguments, counter increment, parent index and resolver parent selection. All 41 linked authority tests passed. `resolver_keeps_nested_ancestry_across_an_unused_id_and_exhaustion` covers an unused identifier after failed splice allocation, unfinished and foreign parents, the last valid identifier, exhaustion and accepted nested output. Rust formatting and the Clippy driver passed. Lean 4.35.0 compiled the extracted and proof modules. Four kernel replay requests checked all 385 Forge theorems and registered dependencies. Only `propext`, `Classical.choice` and `Quot.sound` occurred.
+
 ## Chapter 1 Forge accepted expansion and audit metadata (#7802)
 
 **Owner review requested** for the successful return description, evidence matrix, gap 22 and this record.
