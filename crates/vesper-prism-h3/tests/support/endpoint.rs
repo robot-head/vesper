@@ -419,6 +419,10 @@ impl Pair {
                 assert!(ep.bbr(now).unwrap().delivered > 0);
             }
         }
+        assert_eq!(client.peer_certificate_count(), 1);
+        assert_eq!(client.peer_certificate(0), SERVER_CERT);
+        assert_eq!(server.peer_certificate_count(), 0);
+        assert!(server.peer_certificate(0).is_empty());
         assert_eq!(client.resumed(), resumed);
         assert_eq!(server.resumed(), resumed);
         let mut pair = Self {

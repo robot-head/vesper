@@ -455,6 +455,16 @@ impl<S> VesperTransport<S> {
         self.tls.as_ref().session().accepted()
     }
 
+    /// Number of authenticated DER certificates in peer order.
+    pub fn peer_certificate_count(&self) -> u64 {
+        binding::quic_tls_peer_certificate_count(&self.tls)
+    }
+
+    /// The leaf is entry zero. An absent entry returns an empty vector.
+    pub fn peer_certificate(&self, index: u64) -> Vec<u8> {
+        binding::quic_tls_peer_certificate(&self.tls, index)
+    }
+
     pub fn resumed(&self) -> bool {
         self.tls.as_ref().session().resumed()
     }

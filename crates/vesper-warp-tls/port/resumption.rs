@@ -238,6 +238,7 @@ fn complete_request(
 }
 
 fn finish(client: &mut port::QuicTls, peer: &mut Peer, hello: Vec<u8>, resumed: bool) {
+    assert_eq!(client.peer_certificate_count(), 0);
     peer.receive(vec![(Space::Initial, 0, hello)]).unwrap();
     let request = client
         .as_ref()
@@ -261,6 +262,8 @@ fn finish(client: &mut port::QuicTls, peer: &mut Peer, hello: Vec<u8>, resumed: 
     peer.receive(vec![(Space::Handshake, 0, reply)]).unwrap();
     client.confirm().unwrap();
     assert_eq!(peer.tls.is_resumed(), resumed);
+    assert_eq!(client.peer_certificate_count(), 1);
+    assert_eq!(client.peer_certificate(0), SERVER_CERT);
     assert_eq!(client.as_ref().session().resumed(), resumed);
     assert_eq!(client.as_ref().session().accepted(), resumed);
     let keys = peer.keys[Space::Data.index()].as_ref().unwrap();

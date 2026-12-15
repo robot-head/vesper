@@ -290,7 +290,10 @@ ticket to `resume_server`. On a cache miss or a false return, use normal
 certificate negotiation. Treat an error as terminal. Each successful
 resume consumes the stored ticket.
 Resumed sessions use the original authentication, so discard cached
-tickets on changes to roots, CRLs or server verification policy.
+tickets on changes to roots, CRLs or server verification policy. Use
+`peer_certificate_count()` and `peer_certificate(index)` to inspect the
+authenticated peer DER chain on either a full or a resumed client connection.
+The leaf is entry zero. Missing entries return an empty vector.
 
 ### Replay-safe 0-RTT streams
 

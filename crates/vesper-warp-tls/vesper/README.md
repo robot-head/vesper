@@ -18,6 +18,8 @@ Use `quic_tls_verified_server_flight` with a trusted DER root and current Unix t
 
 Pass an ASCII DNS name or an unbracketed IPv4 or IPv6 address to the client constructor. The client removes a terminal DNS root dot for SNI and matches DNS subject alternative names case-insensitively. For IP addresses it omits SNI and compares the address octets only with iPAddress entries. A numeric dNSName cannot authenticate an IP address. The `ip-san.der` fixture exercises both name types using the existing P-384 test key and synthetic RSA test root.
 
+After Finished, use `quic_tls_peer_certificate_count` and `quic_tls_peer_certificate` to read copies of the authenticated DER entries in wire order. Index zero is the leaf. Missing entries yield empty bytes. The client ticket cache retains this chain for a resumed handshake. A full handshake after a rejected PSK replaces the chain. The server does not request client certificates.
+
 For multiple roots or revocation checking use `quic_tls_verified_with_store`. Create a store with `trust_store_new(require_crls)` and populate it from trusted local configuration using `trust_store_anchor` and `trust_store_crl`. Check each return value. The store allows 256 roots and 64 CRLs within a combined 4 MiB. With revocation enabled each non-root certificate needs exactly one current, signed, authoritative CRL. Replace the store when updating lists. Missing, ambiguous, expired and future lists fail verification. Without revocation the store rejects CRL additions.
 
 The pinned `quic_tls_server_flight` API accepts a leaf DER certificate and matching public key already authenticated by the caller for the requested server name and time. Never take these credentials from the received flight.
