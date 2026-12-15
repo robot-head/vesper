@@ -1,7 +1,8 @@
 // KVM_EXIT_MMIO overlays the exit union at byte 32 of struct kvm_run.
 // The vCPU is stopped until the next KVM_RUN, when KVM consumes read data.
-use super::tx::{valid_layout, transmit};
-use super::disk::{Disk, disk_new, activate, config_len, config_word};
+use super::tx::{valid_layout, transmit, Backends, QueueKind};
+use super::disk::{disk_new, activate, config_len, config_word};
+use super::nic::{nic_new, nic_activate, nic_reset, pending};
 use @vesper/aether-virtqueue::VQ_INDEX_MASK;
 use @vesper/aether-mmio::{
     MmioState, mmio_state_new, mmio_read, mmio_write, MMIO_WINDOW_BYTES, MMIO_VIRTIO_F_VERSION_1,
@@ -15,21 +16,26 @@ const CONSOLE_GPA: u64 = 0xf0000000;
 const VIRTIO_CONSOLE: u32 = 3;
 const BLOCK_GPA: u64 = 0xf0001000;
 const VIRTIO_BLOCK: u32 = 2;
+const NET_GPA: u64 = 0xf0002000;
+const VIRTIO_NET: u32 = 1;
 const QUEUE_SIZE: u16 = 128;
 const QUEUE_BYTES: u64 = 2;
 const QUEUES: u64 = 2;
 const WORD_BYTES: u64 = 4;
 const NO_CONFIG: u64 = 0;
-const CONSOLE_TX: u32 = 1;
+const TX: u32 = 1;
+const RX: u32 = 0;
 
 pub struct Devices {
     terminal: Endpoint,
     storage: Endpoint,
-    disk: Disk,
+    network: Endpoint,
+    backends: Backends,
 }
 
 struct Endpoint {
-    block: bool,
+    device_id: u32,
+    rx_cursor: u64,
     offered: u64,
     bus: MmioState,
     cursor: u64,
@@ -56,7 +62,8 @@ pub fn devices_new(base: u64, capacity: u64, in image: Slice[u8]) -> Devices {
         cursor: 0,
         base,
         capacity,
-        block: false,
+        device_id: VIRTIO_CONSOLE,
+        rx_cursor: 0,
         offered: MMIO_VIRTIO_F_VERSION_1
     };
     let storage = Endpoint {
@@ -64,10 +71,21 @@ pub fn devices_new(base: u64, capacity: u64, in image: Slice[u8]) -> Devices {
         cursor: 0,
         base,
         capacity,
-        block: true,
+        device_id: VIRTIO_BLOCK,
+        rx_cursor: 0,
         offered: MMIO_VIRTIO_F_VERSION_1 | disk.offered
     };
-    Devices { terminal, storage, disk }
+    let nic = nic_new();
+    let network = Endpoint {
+        bus: mmio_state_new(VIRTIO_NET, in sizes.as_slice()),
+        cursor: 0,
+        base,
+        capacity,
+        device_id: VIRTIO_NET,
+        rx_cursor: 0,
+        offered: MMIO_VIRTIO_F_VERSION_1 | nic.offered
+    };
+    Devices { terminal, storage, network, backends: Backends { disk, nic } }
 }
 
 fn valid_mmio(base: u64, address: u64, width: u64, write: u64) -> bool {
@@ -80,29 +98,68 @@ fn valid_mmio(base: u64, address: u64, width: u64, write: u64) -> bool {
 
 fn notify(
     inout endpoint: Endpoint,
-    inout disk: Disk,
+    inout backends: Backends,
     index: u32,
     inout output: ChunkSeq[u8]
 ) -> bool eff [Ffi[KvmHost]] {
     if mmio_run_check(in endpoint.bus, index) != MMIO_OK {
         return false;
     }
-    if !endpoint.block && index != CONSOLE_TX {
+    if endpoint.device_id == VIRTIO_CONSOLE && index != TX {
         // No host input. Leave posted receive buffers pending.
         return true;
     }
+    let kind = if endpoint.device_id == VIRTIO_BLOCK {
+        QueueKind::DiskIo
+    } else if endpoint.device_id == VIRTIO_CONSOLE {
+        QueueKind::ConsoleTx
+    } else if index == TX {
+        QueueKind::NetTx
+    } else {
+        QueueKind::NetRx
+    };
+    if !process(inout endpoint, inout backends, index, kind, inout output) {
+        return false;
+    }
+    // A TX kick may unblock buffers the guest posted before transmission.
+    if kind == QueueKind::NetTx && mmio_run_check(in endpoint.bus, RX) == MMIO_OK {
+        return process(inout endpoint, inout backends, RX, QueueKind::NetRx, inout output);
+    }
+    true
+}
+
+fn process(
+    inout endpoint: Endpoint,
+    inout backends: Backends,
+    index: u32,
+    kind: QueueKind,
+    inout output: ChunkSeq[u8]
+) -> bool eff [Ffi[KvmHost]] {
+    if kind == QueueKind::NetRx && pending(in backends.nic) == 0 {
+        return true;
+    }
     let queue = mmio_queue(in endpoint.bus, index);
+    let cursor = if kind == QueueKind::NetRx {
+        endpoint.rx_cursor
+    } else {
+        endpoint.cursor
+    };
     match transmit(
         endpoint.base,
         endpoint.capacity,
         queue,
-        endpoint.cursor,
+        cursor,
         inout output,
-        inout disk,
-        endpoint.block
+        inout backends,
+        kind
     ) {
         Option::Some((count, interrupt)) => {
-            endpoint.cursor = (endpoint.cursor +% count) & VQ_INDEX_MASK;
+            let next = (cursor +% count) & VQ_INDEX_MASK;
+            if kind == QueueKind::NetRx {
+                endpoint.rx_cursor = next;
+            } else {
+                endpoint.cursor = next;
+            }
             mmio_run_done(
                 inout endpoint.bus,
                 count,
@@ -136,13 +193,29 @@ pub fn mmio_exit(
     let _ = KvmHost::load(inout address, area +% Access::Address, Access::Data -% Access::Address);
     let _ = KvmHost::load(inout width, area +% Access::Length, WORD_BYTES);
     let _ = KvmHost::load(inout write, area +% Access::Write, 1);
+    if address >= NET_GPA {
+        if !valid_mmio(NET_GPA, address, width, write) {
+            return false;
+        }
+        return access(
+            inout devices.network,
+            inout devices.backends,
+            area,
+            address -% NET_GPA,
+            width,
+            write,
+            inout output
+        );
+    }
     if address >= BLOCK_GPA {
-        if !valid_mmio(BLOCK_GPA, address, width, write) || config_len(in devices.disk) == 0 {
+        if !valid_mmio(BLOCK_GPA, address, width, write)
+            || config_len(in devices.backends.disk) == 0
+        {
             return false;
         }
         return access(
             inout devices.storage,
-            inout devices.disk,
+            inout devices.backends,
             area,
             address -% BLOCK_GPA,
             width,
@@ -155,7 +228,7 @@ pub fn mmio_exit(
     }
     access(
         inout devices.terminal,
-        inout devices.disk,
+        inout devices.backends,
         area,
         address -% CONSOLE_GPA,
         width,
@@ -166,15 +239,17 @@ pub fn mmio_exit(
 
 fn access(
     inout endpoint: Endpoint,
-    inout disk: Disk,
+    inout backends: Backends,
     area: u64,
     offset: u64,
     width: u64,
     write: u64,
     inout output: ChunkSeq[u8]
 ) -> bool eff [Ffi[KvmHost]] {
-    let config = if endpoint.block {
-        config_len(in disk)
+    let config = if endpoint.device_id == VIRTIO_BLOCK {
+        config_len(in backends.disk)
+    } else if endpoint.device_id == VIRTIO_NET {
+        backends.nic.config.len()
     } else {
         NO_CONFIG
     };
@@ -182,7 +257,12 @@ fn access(
     if write == 0 {
         let result = mmio_read(in endpoint.bus, offset, width, features, config);
         if result == MMIO_DO_CONFIG {
-            let value = match config_word(in disk, offset -% MMIO_CONFIG) {
+            let data = if endpoint.device_id == VIRTIO_NET {
+                backends.nic.config.try_read_u32_le(offset -% MMIO_CONFIG)
+            } else {
+                config_word(in backends.disk, offset -% MMIO_CONFIG)
+            };
+            let value = match data {
                 Option::Some(value) => widen_u64(value),
                 Option::None => return false,
             };
@@ -217,18 +297,30 @@ fn access(
         return true;
     }
     if action == MMIO_DO_NOTIFY {
-        return notify(inout endpoint, inout disk, wrapping_u32(value), inout output);
+        return notify(inout endpoint, inout backends, wrapping_u32(value), inout output);
     }
-    if endpoint.block && action == MMIO_DO_ACTIVATE {
-        activate(inout disk, mmio_negotiated(in endpoint.bus));
+    if action == MMIO_DO_ACTIVATE {
+        let negotiated = mmio_negotiated(in endpoint.bus);
+        if endpoint.device_id == VIRTIO_BLOCK {
+            activate(inout backends.disk, negotiated);
+        } else if endpoint.device_id == VIRTIO_NET {
+            nic_activate(inout backends.nic, negotiated);
+        }
     }
-    if endpoint.block && action == MMIO_DO_RESET {
-        activate(inout disk, 0);
-    }
-    if action == MMIO_DO_RESET
-        || (action == MMIO_DO_READY_OFF && (endpoint.block || index == CONSOLE_TX))
-    {
+    if action == MMIO_DO_RESET {
+        if endpoint.device_id == VIRTIO_BLOCK {
+            activate(inout backends.disk, 0);
+        } else if endpoint.device_id == VIRTIO_NET {
+            nic_reset(inout backends.nic);
+        }
         endpoint.cursor = 0;
+        endpoint.rx_cursor = 0;
+    } else if action == MMIO_DO_READY_OFF {
+        if endpoint.device_id == VIRTIO_BLOCK || index == TX {
+            endpoint.cursor = 0;
+        } else {
+            endpoint.rx_cursor = 0;
+        }
     }
     action == MMIO_OK
         || action == MMIO_DO_RESET

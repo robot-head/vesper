@@ -82,7 +82,7 @@ pub struct NetStats {
     pub ctrl_err: u64,
 }
 
-/// The virtio-net device. The Vesper port (`vesper/src/net.ves`) owns the
+/// The virtio-net device. The Vesper port (`vesper/net/src/lib.ves`) owns the
 /// configuration, features, the multiqueue pairs, the control queue,
 /// transmit validation, the receive plan, the backlog counts and the stats;
 /// this side keeps the frame bytes and the queue loops.

@@ -391,13 +391,28 @@ fn vesper_pvh_matches_guest_memory() {
     };
     check_live(invoke(RUN, &elf, "", "2"), &[HVM_START_MAGIC as u8, 1]);
 
-    // The guest reads DeviceID and the sector count from the block
-    // transport. Each instruction is mov eax,[addr32] then out 0x10,al.
-    const PROBE: [u8; 15] = [
-        0xa1, 0x08, 0x10, 0, 0xf0, 0xe6, 0x10, 0xa1, 0, 0x11, 0, 0xf0, 0xe6, 0x10, 0xf4,
-    ];
+    // Read DeviceID and the first byte of device configuration.
+    // The first bytes are the MAC prefix and the disk's sector count.
+    let probe = |base: u32| {
+        const DEVICE_ID: u32 = 8;
+        const CONFIG: u32 = 0x100;
+        const MOV_EAX: u8 = 0xa1;
+        const OUT_AL: [u8; 2] = [0xe6, 0x10];
+        const HALT: u8 = 0xf4;
+        let mut code = Vec::new();
+        for offset in [DEVICE_ID, CONFIG] {
+            code.push(MOV_EAX);
+            code.extend((base + offset).to_le_bytes());
+            code.extend(OUT_AL);
+        }
+        code.push(HALT);
+        build_test_pvh_elf(ENTRY, &code)
+    };
+    const NET_GPA: u32 = 0xf0002000;
+    const DISK_GPA: u32 = 0xf0001000;
+    check_live(invoke(RUN, &probe(NET_GPA), "", "2"), &[1, 2]);
     let image = dir.path().join("disk.img");
-    fs::write(&file, build_test_pvh_elf(ENTRY, &PROBE)).unwrap();
+    fs::write(&file, probe(DISK_GPA)).unwrap();
     let with_disk = || {
         Command::new(&runner)
             .arg(RUN)

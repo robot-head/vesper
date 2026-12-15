@@ -1,6 +1,7 @@
 // Single-vCPU split ring. KVM has stopped this vCPU, so guest RAM
 // stays stable throughout validation, payload copy and used publication.
 use super::disk::{Disk, request};
+use super::nic::{Nic, pending, loopback, receive};
 use @vesper/aether-mmio::MmioQueue;
 use @vesper/aether-virtqueue::{
     vq_split_walk, VQ_HEADER, VQ_BUFFER_WORDS, VQ_DESCRIPTOR_BYTES, VQ_INDEX_MASK
@@ -22,6 +23,18 @@ const WALK_CHAIN: u64 = 2;
 const NO_HINT: u64 = 0;
 const DIRECT_ONLY: u64 = 0;
 const REGION_WORDS: u64 = 3;
+
+pub struct Backends {
+    pub disk: Disk,
+    pub nic: Nic,
+}
+
+pub copy enum QueueKind {
+    ConsoleTx,
+    DiskIo,
+    NetTx,
+    NetRx
+}
 
 enum Capture: _ {
     Head = 0,
@@ -69,7 +82,9 @@ copy struct Chain {
     input_end: u64,
     reply: u64,
     reply_end: u64,
-    used: u64,
+    head: u64,
+    first_write: u64,
+    end_write: u64,
 }
 
 copy struct Scatter {
@@ -92,19 +107,21 @@ fn read_chain(
     in capture: Slice[u64],
     inout busy: Slice[u8],
     inout batch: Batch,
-    block: bool
+    kind: QueueKind
 ) -> bool eff [Ffi[KvmHost]] {
     let n = widen_u64(q.num);
     let writable = capture.try_get(Capture::Writable).unwrap_or(0);
     let buffers = capture.try_get(Capture::Buffers).unwrap_or(0);
     let count = capture.try_get(Capture::Indices).unwrap_or(0);
     let head = capture.try_get(Capture::Head).unwrap_or(n);
-    if head >= n || count == 0 || count > n || count != buffers || (writable > 0) != block {
+    let wants_reply = kind == QueueKind::DiskIo || kind == QueueKind::NetRx;
+    if head >= n || count == 0 || count > n || count != buffers || (writable > 0) != wants_reply {
         return false;
     }
     busy.try_set(head, 1);
     let indices = VQ_HEADER +% n *% VQ_BUFFER_WORDS;
     let input = batch.bytes.len();
+    let first_write = batch.writes.len();
     let reply = batch.response.len();
     let mut reply_end = reply;
     for i in 0..count {
@@ -144,8 +161,15 @@ fn read_chain(
         return false;
     }
     batch.response.resize(reply_end, 0);
-    let used = head | wrapping_shl_u64(writable, USED_LENGTH_SHIFT);
-    batch.chains.push(Chain { input, input_end: batch.bytes.len(), reply, reply_end, used });
+    batch.chains.push(Chain {
+        input,
+        input_end: batch.bytes.len(),
+        reply,
+        reply_end,
+        head,
+        first_write,
+        end_write: batch.writes.len()
+    });
     true
 }
 
@@ -157,35 +181,55 @@ fn complete(
     cursor: u64,
     inout batch: Batch,
     inout output: ChunkSeq[u8],
-    inout disk: Disk,
-    block: bool
-) -> bool eff [Ffi[KvmHost]] {
-    if block {
+    inout backends: Backends,
+    kind: QueueKind
+) -> Option[u64] eff [Ffi[KvmHost]] {
+    if kind == QueueKind::DiskIo {
         for chain in batch.chains.as_slice() {
             if !request(
-                inout disk,
+                inout backends.disk,
                 in batch.bytes[chain.input..chain.input_end],
                 inout batch.response[chain.reply..chain.reply_end]
             ) {
-                return false;
+                return Option::None;
             }
         }
-        for span in batch.writes.as_slice() {
-            let _ = KvmHost::copy_bytes(base +% span.gpa, in batch.response[span.start..span.end]);
-        }
-    } else {
+    } else if kind == QueueKind::ConsoleTx {
         output.extend(in batch.bytes.as_slice());
     }
     let used = base +% q.device;
-    let mut next = cursor;
+    let mut count: u64 = 0;
     for chain in batch.chains.as_slice() {
-        let slot = next & (widen_u64(q.num) -% 1);
-        let entry = chain.used;
+        let mut written = chain.reply_end -% chain.reply;
+        if kind == QueueKind::NetTx {
+            loopback(inout backends.nic, in batch.bytes[chain.input..chain.input_end]);
+        } else if kind == QueueKind::NetRx {
+            if pending(in backends.nic) == 0 {
+                break;
+            }
+            written = receive(
+                inout backends.nic,
+                chain.input == chain.input_end,
+                inout batch.response[chain.reply..chain.reply_end]
+            );
+        }
+        // Keep excess capacity of a posted RX buffer untouched.
+        let limit = chain.reply +% written;
+        for span in batch.writes[chain.first_write..chain.end_write] {
+            if span.start >= limit {
+                break;
+            }
+            let end = if span.end < limit { span.end } else { limit };
+            let _ = KvmHost::copy_bytes(base +% span.gpa, in batch.response[span.start..end]);
+        }
+        let slot = (cursor +% count) & (widen_u64(q.num) -% 1);
+        let entry = chain.head | wrapping_shl_u64(written, USED_LENGTH_SHIFT);
         let _ = KvmHost::store(used +% RING_HEADER +% slot *% USED_STRIDE, in entry, USED_STRIDE);
-        next = (next +% 1) & VQ_INDEX_MASK;
+        count = count +% 1;
     }
+    let next = (cursor +% count) & VQ_INDEX_MASK;
     let _ = KvmHost::store(used +% RING_INDEX, in next, AVAIL_STRIDE);
-    true
+    Option::Some(count)
 }
 
 // One (guest address, local offset, length) record for contiguous RAM.
@@ -203,8 +247,8 @@ pub fn transmit(
     q: MmioQueue,
     cursor: u64,
     inout output: ChunkSeq[u8],
-    inout disk: Disk,
-    block: bool
+    inout backends: Backends,
+    kind: QueueKind
 ) -> Option[(u64, bool)] eff [Ffi[KvmHost]] {
     if !valid_layout(q, capacity) {
         return Option::None;
@@ -232,7 +276,7 @@ pub fn transmit(
         chains: ChunkSeq::new[Chain](),
         writes: ChunkSeq::new[Scatter]()
     };
-    let remaining = if block {
+    let remaining = if kind != QueueKind::ConsoleTx {
         MAX_TRANSFER
     } else {
         MAX_TRANSFER -% output.len()
@@ -253,14 +297,14 @@ pub fn transmit(
             n,
             inout capture.as_slice_mut()
         );
-        let kind = match result {
+        let walked = match result {
             Result::Ok(value) => value,
             Result::Err(_) => return Option::None,
         };
-        if kind == WALK_EMPTY {
+        if walked == WALK_EMPTY {
             break;
         }
-        if kind != WALK_CHAIN
+        if walked != WALK_CHAIN
             || !read_chain(
                 base,
                 capacity,
@@ -268,16 +312,19 @@ pub fn transmit(
                 in capture.as_slice(),
                 inout busy.as_slice_mut(),
                 inout batch,
-                block
+                kind
             )
         {
             return Option::None;
         }
     }
-    let count = batch.chains.len();
-    if count > 0 && !complete(base, q, cursor, inout batch, inout output, inout disk, block) {
-        return Option::None;
+    if batch.chains.try_get(0) == Option::None {
+        return Option::Some((0, false));
     }
+    let count = match complete(base, q, cursor, inout batch, inout output, inout backends, kind) {
+        Option::Some(count) => count,
+        Option::None => return Option::None,
+    };
     Option::Some((count, count > 0 && (flags & AVAIL_NO_INTERRUPT) == 0))
 }
 
