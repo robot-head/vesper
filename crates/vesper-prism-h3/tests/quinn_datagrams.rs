@@ -43,7 +43,11 @@ fn transport_config() -> Arc<TransportConfig> {
 }
 
 fn server_config() -> Arc<ServerConfig> {
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider())
+    server_config_with(provider())
+}
+
+fn server_config_with(crypto: Arc<rustls::crypto::CryptoProvider>) -> Arc<ServerConfig> {
+    let mut tls = rustls::ServerConfig::builder_with_provider(crypto)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_no_client_auth()
@@ -499,9 +503,13 @@ mod wire;
 #[cfg(feature = "vesper-endpoint")]
 mod interop {
     use super::*;
-    use vesper_prism_h3::endpoint::{Cipher, ScheduledTransport, binding as tls};
+    use vesper_prism_h3::endpoint::{
+        Cipher, ClientHandshake, ScheduledTransport, SessionTicket, binding as tls,
+    };
     use wire::{ALPN, CLIENT, HISTORY, MS, MTU, NAME, ORIGINAL, PKT_QUEUE, RTT_NS, Wire};
 
+    const ISSUED_MS: u64 = 1_000;
+    const RESUME_MS: u64 = ISSUED_MS + 1;
     const POLLS: u64 = 2_000;
     const MIN_LOSS_SIZE: usize = MTU / 2;
     const REQUEST_BYTES: usize = 8_192;
@@ -520,10 +528,10 @@ mod interop {
     }
 
     impl Link {
-        fn new(server: bool) -> Self {
+        fn new(server: bool, config: Option<Arc<ServerConfig>>) -> Self {
             let base = Instant::now();
             let mut peer = Peer {
-                ep: endpoint((!server).then(server_config)),
+                ep: endpoint(config),
                 conn: None,
                 out: vec![],
                 buf: vec![],
@@ -557,18 +565,26 @@ mod interop {
             self.peer.recv(at, self.address, &self.packet[..n]);
         }
 
-        fn establish(&mut self) -> ScheduledTransport {
+        fn establish(
+            &mut self,
+            ticket: Option<&mut SessionTicket>,
+            expect_retry: bool,
+        ) -> ScheduledTransport {
+            let mut pending = ClientHandshake::default();
             let source = if self.server { wire::SERVER } else { CLIENT };
             let local = wire::params(source, self.server);
             let cipher = Cipher::Aes128Gcm;
             let mut tls = if self.server {
                 tls::channel_listen(cipher)
+            } else if let Some(ticket) = ticket {
+                ticket.resume_client(NAME, ALPN, &local, RESUME_MS).unwrap()
             } else {
                 tls::quic_tls_client_with_cipher(cipher, NAME, ALPN, &local, &mut vec![]).unwrap()
             };
             let mut path =
                 tls::channel_new(&tls, ORIGINAL, source, MTU as u64, RTT_NS, HISTORY).unwrap();
             let mut short = vec![];
+            let mut lost_second_hello = false;
             for _ in 0..POLLS {
                 let at = self.tick();
                 if tls::channel_deadline(&path) <= self.now {
@@ -579,13 +595,22 @@ mod interop {
                     if n == 0 {
                         break;
                     }
+                    if expect_retry && !lost_second_hello && path.as_ref().retry_offset() != 0 {
+                        lost_second_hello = true;
+                        continue;
+                    }
                     self.transmit(n as usize, at);
                 }
                 self.peer.drive(at);
                 for mut d in std::mem::take(&mut self.peer.out) {
                     self.wire.transfer(&mut d, self.server);
-                    let end = tls::channel_receive(&mut path, &mut tls, &mut d, self.now).unwrap()
-                        as usize;
+                    let end = if self.server {
+                        tls::channel_receive(&mut path, &mut tls, &mut d, self.now).unwrap()
+                    } else {
+                        pending
+                            .receive(&mut path, &mut tls, &mut d, self.now)
+                            .unwrap()
+                    } as usize;
                     // Quinn can coalesce 1-RTT with the final Handshake bytes.
                     if end < d.len() {
                         short.push(d.split_off(end));
@@ -612,9 +637,13 @@ mod interop {
                     }
                     tls::Progress::ChannelDone => break,
                     tls::Progress::PollHandshake => {}
-                    tls::Progress::AttachApplication => unreachable!(),
+                    tls::Progress::AttachApplication
+                    | tls::Progress::RetryRequested
+                    | tls::Progress::RetryReady => unreachable!(),
                 }
             }
+            assert_eq!(path.as_ref().retry_offset() > 0, expect_retry);
+            assert_eq!(lost_second_hello, expect_retry);
             let mut transport =
                 ScheduledTransport::from_channel(tls, path, &local, &wire::config(), self.now)
                     .unwrap();
@@ -668,9 +697,16 @@ mod interop {
         }
     }
 
-    fn exchange(server: bool) {
-        let mut link = Link::new(server);
-        let mut transport = link.establish();
+    fn exchange(
+        server: bool,
+        config: Option<Arc<ServerConfig>>,
+        ticket: Option<&mut SessionTicket>,
+        retry: bool,
+    ) -> ScheduledTransport {
+        let mut link = Link::new(server, config);
+        let resumed = ticket.is_some();
+        let mut transport = link.establish(ticket, retry);
+        assert_eq!(transport.resumed(), resumed);
         let mut client = ClientConnection::new(H3Config::default());
         let mut service = ServerConnection::new(H3Config::default());
         let mut sent = None;
@@ -698,7 +734,7 @@ mod interop {
             };
             if done {
                 assert!(dropped_flight && lost);
-                return;
+                return transport;
             }
             for _ in 0..PKT_QUEUE {
                 let n = transport.send(link.now, &mut link.packet).unwrap();
@@ -731,11 +767,25 @@ mod interop {
 
     #[test]
     fn vesper_client_reaches_quinn_server_over_udp() {
-        exchange(false);
+        exchange(false, Some(server_config()), None, false);
+    }
+
+    #[test]
+    fn tls_retry_with_quinn_full_and_resumed() {
+        use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519MLKEM768};
+        for group in [SECP256R1, SECP384R1, X25519MLKEM768] {
+            let mut crypto = rustls::crypto::aws_lc_rs::default_provider();
+            crypto.kx_groups = vec![group];
+            let config = server_config_with(Arc::new(crypto));
+            let mut first = exchange(false, Some(config.clone()), None, true);
+            assert!(first.ticket_ready());
+            let mut ticket = first.take_ticket(ISSUED_MS).unwrap();
+            exchange(false, Some(config), Some(&mut ticket), true);
+        }
     }
 
     #[test]
     fn quinn_client_reaches_vesper_server_over_udp() {
-        exchange(true);
+        exchange(true, None, None, false);
     }
 }

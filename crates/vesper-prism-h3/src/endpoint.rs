@@ -39,6 +39,37 @@ fn map(error: Error) -> TransportError {
     }
 }
 
+/// Create one per client handshake. Vesper stores only the non-exportable
+/// NIST ephemeral key in this borrowed slot, including across packet loss.
+/// Dropping it cancels any unfinished key agreement.
+#[derive(Default)]
+pub struct ClientHandshake(std::sync::atomic::AtomicPtr<core::ffi::c_void>);
+
+impl ClientHandshake {
+    #[allow(unsafe_code)]
+    fn slot(&self) -> binding::EcdhSlot<'_> {
+        // SAFETY: crypto-sys defines EcdhSlot as AtomicPtr<c_void>.
+        // The private field starts empty and only the slot imports access it.
+        unsafe { binding::EcdhSlot::lend(&self.0) }
+    }
+
+    pub fn receive(
+        &mut self,
+        channel: &mut binding::Channel,
+        tls: &mut QuicTls,
+        datagram: &mut [u8],
+        now_ns: u64,
+    ) -> Result<u64, binding::ChannelReceiveClientError> {
+        binding::channel_receive_client(channel, tls, self.slot(), datagram, now_ns)
+    }
+}
+
+impl Drop for ClientHandshake {
+    fn drop(&mut self) {
+        binding::ecdh_clear(self.slot());
+    }
+}
+
 /// Keeps the committed handshake and packet number space paired.
 pub struct VesperTransport<S = ()> {
     schedule: S,
