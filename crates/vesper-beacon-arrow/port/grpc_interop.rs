@@ -28,6 +28,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const READ_FRAGMENT: u64 = 17;
 const MAX_MESSAGE: u64 = 1 << 20;
 const OK: u64 = 0;
+const BAD_FRAME: u64 = 2;
+const PEER_RESET: u64 = 7;
+const RECONNECT: u64 = 9;
 const BATCH_ID: i64 = 301;
 const BODY: &str = "OTAP from Vesper";
 const OTLP_BODY: &str = "native export event";
@@ -81,6 +84,58 @@ fn stream_window_splits_prefix_and_reopens_without_replaying_it() {
 }
 
 #[test]
+fn goaway_drains_covered_stream_and_excludes_new_calls() {
+    const LAST_ONE: &[u8] = &[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    const LAST_NONE: &[u8] = &[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut call = open_call(EMPTY_SETTINGS);
+    assert_eq!(call.send(b"", true), OK);
+    assert!(!call.drain().is_empty());
+    for byte in LAST_ONE {
+        assert_eq!(call.feed(std::slice::from_ref(byte)), OK);
+    }
+    assert_eq!(
+        call.feed(b"\x00\x00\x15\x01\x04\x00\x00\x00\x01\x20\x88\x0f\x10\x10application/grpc"),
+        OK
+    );
+    assert_eq!(
+        call.feed(b"\x00\x00\x0f\x01\x05\x00\x00\x00\x01\x00\x0bgrpc-status\x010"),
+        OK
+    );
+    assert_eq!(call.as_ref().status(), OK);
+    assert_eq!(call.reopen(), RECONNECT);
+    assert_eq!(call.feed(LAST_NONE), BAD_FRAME);
+    let mut refused = open_call(EMPTY_SETTINGS);
+    assert_eq!(refused.feed(LAST_ONE), OK);
+    assert_eq!(refused.feed(LAST_NONE), RECONNECT);
+    assert_eq!(refused.feed(EMPTY_SETTINGS), RECONNECT);
+    let mut idle = Call::new(MAX_MESSAGE);
+    assert_eq!(idle.feed(EMPTY_SETTINGS), OK);
+    assert_eq!(idle.feed(LAST_NONE), OK);
+    assert_eq!(
+        idle.start(HOST.as_bytes(), ARROW_LOGS_PATH.as_bytes()),
+        RECONNECT
+    );
+    assert_eq!(idle.feed(LAST_ONE), BAD_FRAME);
+}
+
+#[test]
+fn reject_malformed_shutdown_and_idle_stream_resets() {
+    for frame in [
+        &[0, 0, 4, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0][..],
+        &[0, 0, 8, 7, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+        &[0, 0, 0, 3, 0, 0, 0, 0, 1],
+        &[0, 0, 4, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        &[0, 0, 4, 3, 0, 0, 0, 0, 3, 0, 0, 0, 0],
+    ] {
+        assert_eq!(open_call(EMPTY_SETTINGS).feed(frame), BAD_FRAME);
+    }
+    assert_eq!(
+        open_call(EMPTY_SETTINGS).feed(&[0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 8]),
+        PEER_RESET
+    );
+}
+
+#[test]
 fn reopen_preserves_connection_credit_and_requires_consumed_trailers() {
     const BAD_STATE: u64 = 1;
     const EMPTY_ENVELOPE: u64 = 5;
@@ -102,6 +157,7 @@ fn reopen_preserves_connection_credit_and_requires_consumed_trailers() {
     assert_eq!(call.as_ref().connection(), window - EMPTY_ENVELOPE);
     assert_eq!(call.start(HOST.as_bytes(), ARROW_LOGS_PATH.as_bytes()), OK);
     assert_eq!(&call.drain()[5..9], &[0, 0, 0, 3]);
+    assert_eq!(call.feed(&[0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 0]), OK);
     let credit = call.as_ref().credit();
     assert_eq!(call.feed(&[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 5]), OK);
     assert_eq!(call.as_ref().credit(), credit);
