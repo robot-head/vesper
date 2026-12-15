@@ -2,6 +2,24 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 integration with d1ee94dd6 (#7802)
+
+**Owner review requested** for the SemVer package reference and this record.
+The earlier commands using `-p vesper-semver` describe the old Rust package.
+The comparison now lives in `packages/vesper-semver/src/abi.ves`. Its
+contents survived the move unchanged. The Chapter 1 replay command below
+passed 1,197 theorems at `b9df11f8f`, before the merge and the new header
+proof. This result cannot certify the merged tree.
+
+At `c5dce75c1`, building `//:cli_wasm` and `//:vesper-port-builder.wasm`
+passed, as did the 13 targeted CLI tests. The pre-push checks below
+passed with the retired Rust crate removed. Formatting covered 97 Vesper
+files. Stage 2 lint returned partial reports on 91 files, with 2,561
+diagnostics overall. The editor guard had the same 100 diagnostics by
+code and function as its baseline. The relocated comparison had none.
+`aspect manuscript test` and the automation policy check also passed
+after naming the lookup recursion and heartbeat limits.
+
 ## Chapter 1 scanner, grade and allocator follow-up (#7802)
 
 **Owner review requested for these manuscript and evidence changes.**
