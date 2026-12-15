@@ -302,6 +302,105 @@ fn build(
     build_compiler_package_probe(compiler, dir)
 }
 
+// Exercise the source prover directly so the enumerating fallback cannot
+// conceal a symbolic failure. Shadowed calls must also decline on fallback.
+#[test]
+fn stage2_symbolic_calls_and_while_invariants() {
+    const STEM: &str = "symbolic-source-contracts";
+    // This component parses and proves eleven modules, including replaying
+    // solver certificates. Each proof retains the production checker limits.
+    const PROBE_FUEL: u64 = 100_000_000_000;
+    const PROBE: &str = r#"
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-diagnostics::source_proof::{prove_module};
+use @vesper/check-diagnostics::source_contracts::{Decision, verify_contracts};
+
+fn verified(in source: Str) -> bool {
+    let l = lower_source(in source);
+    if l.p.d.code.len() != 0 || l.desync != 0 {
+        return false;
+    }
+    match prove_module(in l.ast) {
+        Decision::ContractVerified => true,
+        _ => false,
+    }
+}
+
+fn failed(in source: Str) -> bool {
+    let l = lower_source(in source);
+    if l.p.d.code.len() != 0 || l.desync != 0 {
+        return false;
+    }
+    match prove_module(in l.ast) {
+        Decision::FailedProof(_, _, _) => true,
+        _ => false,
+    }
+}
+
+fn declined(in source: Str) -> bool {
+    let l = lower_source(in source);
+    if l.p.d.code.len() != 0 || l.desync != 0 {
+        return false;
+    }
+    match prove_module(in l.ast) {
+        Decision::ContractUnsupported => {},
+        _ => return false,
+    }
+    let mut erased = lower_source(in source).ast;
+    match verify_contracts(in l.ast, inout erased) {
+        Decision::ContractUnsupported => true,
+        _ => false,
+    }
+}
+
+pub fn main() -> u64 {
+    if !verified(in "fn mix(x: u32) -> u32 { if x == 0 { 1 } else { ~x } } fn f(x: u32) -> { v: bool | v } { mix(x) == mix(x) }") {
+        return 1;
+    }
+    if !failed(in "fn step(inout x: u32) -> u32 { x = x +% 1; x } fn f(inout x: u32) -> { v: bool | v } { step(inout x) == step(inout x) }") {
+        return 2;
+    }
+    if !declined(in "fn mix(x: u8) -> { n: u8 | n == 0 } { 0 } fn f(mix: u8) -> { n: u8 | n == 0 } { mix(3) }") {
+        return 3;
+    }
+    if !declined(in "fn f(x: u8) -> { n: u8 | n == x } { let wrapping_add: u8 = 0; wrapping_add(x, 0) }") {
+        return 4;
+    }
+    if !verified(in "fn count(n: u8) -> { v: u8 | v == n } { let mut i: u8 = 0; while i < n { i = i +% 1; } i }") {
+        return 5;
+    }
+    if !failed(in "fn count(n: u8) -> { v: u8 | v == n } { let mut i: u8 = 0; while i < n { i = i +% 2; } i }") {
+        return 6;
+    }
+    if !failed(in "fn count(n: u8) -> { v: u8 | v == 0 } { let mut i: u8 = 0; while i < n { i = i +% 1; } i }") {
+        return 7;
+    }
+    if !verified(in "fn count() -> { v: u8 | v == 7 } { let mut i: u8 = 0; while i < 7 { i = i +% 1; } i }") {
+        return 8;
+    }
+    if !verified(in "fn count() -> { v: u8 | v == 0 } { let mut i: u8 = 0; while false { i = i +% 1; } i }") {
+        return 9;
+    }
+    if !declined(in "fn count() -> { v: u8 | v == 0 } { let mut i: u8 = 0; while true { break; } i }") {
+        return 10;
+    }
+    if !declined(in "fn count(a: u64, b: u64, c: u64, d: u64, e: u64) -> { v: u64 | v == a } { while false {} a }") {
+        return 11;
+    }
+    0
+}
+"#;
+    with_large_stack(|| {
+        let manifest = programs::manifest(STEM, &[], &["ast", "check-diagnostics"]);
+        let bytes = programs::build(STEM, &manifest, PROBE).expect("build symbolic source probe");
+        let ctx = Ctx {
+            fuel: Some(PROBE_FUEL),
+            ..Ctx::default()
+        };
+        assert_eq!(run(&bytes, &ctx).unwrap(), 0, "failed probe case");
+    });
+}
+
 #[test]
 fn stage2_compiles_compiler_packages() {
     with_large_stack(|| {

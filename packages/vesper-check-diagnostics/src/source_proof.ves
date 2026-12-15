@@ -15,7 +15,7 @@ use @vesper/ast::{
     none, pat_at, type_at, type_name
 };
 use @vesper/ast::generators::{
-    EX_ASSIGN, EX_RETURN, EX_INDEX, EX_STRUCT, INFERRED_TYPE, PAT_BIND, STMT_LET
+    EX_ASSIGN, EX_RETURN, EX_INDEX, EX_STRUCT, EX_LOOP, EX_BREAK, INFERRED_TYPE, PAT_BIND, STMT_LET
 };
 use @vesper/ast::{EX_TUPLE};
 use @vesper/ast::lower::{fold_integer_suffix_kind};
@@ -839,6 +839,9 @@ fn step(
     if e.kind == EX_IF {
         return if_value(in a, inout p, inout fr, in entry, e, want, next);
     }
+    if e.kind == EX_LOOP {
+        return while_value(in a, inout p, inout fr, in entry, e, next).unwrap_or(unknown());
+    }
     if e.kind == EX_RETURN {
         return return_value(in a, inout p, inout fr, in entry, e, next);
     }
@@ -1290,6 +1293,233 @@ fn assign_value(
         p.dirty = true;
     }
     unit()
+}
+
+// A slot is stable across iterations, even when a body shadows its name.
+// A self-comparison uses a frozen word (entry value or literal guard bound).
+copy struct Qualifier {
+    slot: u64,
+    op: Op,
+    peer: u64,
+    bound: Val
+}
+
+fn add_bounds(inout qs: ChunkSeq[Qualifier], slot: u64, peer: u64, bound: Val) {
+    qs.push(Qualifier { slot, op: Op::TermLe, peer, bound });
+    qs.push(Qualifier { slot, op: Op::TermGe, peer, bound });
+}
+
+fn candidates(
+    in a: Ast,
+    inout p: Prover,
+    in fr: Frame,
+    guard: ExprNode
+) -> Option[ChunkSeq[Qualifier]] {
+    let mut qs = ChunkSeq::new[Qualifier]();
+    for i in 0..fr.locals.len() {
+        let local = fr.locals.try_get(i)?;
+        let s = shape_of(local.val);
+        if !typed(s) || !spend(inout p) {
+            return Option::None;
+        }
+        qs.push(Qualifier { slot: i, op: Op::TermEq, peer: i, bound: local.val });
+        if s.kind == KIND_BOOL {
+            continue;
+        }
+        for j in 0..i {
+            if !spend(inout p) || qs.len() >= MAX_PROOFS {
+                return Option::None;
+            }
+            let other = fr.locals.try_get(j)?;
+            if same_shape(s, shape_of(other.val)) {
+                add_bounds(inout qs, i, j, unknown());
+            }
+        }
+        if guard.kind == EX_BINARY {
+            let left = expr_at(in a, guard.b);
+            let right = expr_at(in a, guard.c);
+            if left.kind == EX_NAME
+                && lookup(in fr.locals, left.a) == i
+                && right.kind == EX_LITERAL
+            {
+                let bound = fit(inout p, literal_value(in a, right), s);
+                if same_shape(s, shape_of(bound)) {
+                    add_bounds(inout qs, i, i, bound);
+                }
+            }
+        }
+    }
+    Option::Some(sink qs)
+}
+
+fn qualify(inout p: Prover, in fr: Frame, q: Qualifier) -> Option[Term] {
+    let left = fr.locals.try_get(q.slot)?;
+    let mut bound = q.bound;
+    if q.peer != q.slot {
+        let right = fr.locals.try_get(q.peer)?;
+        bound = right.val;
+    }
+    let x = term_of(in p, left.val)?;
+    let y = term_of(in p, bound)?;
+    binary(inout p.ctx, q.op, in x, in y)
+}
+
+fn prove_qualifier(inout p: Prover, reach: u64, in goal: Term) -> Option[bool] {
+    if p.proofs >= MAX_PROOFS || !spend(inout p) {
+        return Option::None;
+    }
+    p.proofs = p.proofs +% 1;
+    let answer = prove_under(inout p.ctx, reach, in goal);
+    if answer == PROVED {
+        return Option::Some(true);
+    }
+    if answer == REFUTED {
+        return Option::Some(false);
+    }
+    Option::None
+}
+
+// When proving preservation of an order bound, partition by the first
+// unequal bit of the header words. Include the all-equal case as well.
+fn prove_order(inout p: Prover, left: Val, right: Val, reach: u64, in goal: Term) -> Option[bool] {
+    let mut equal = reach;
+    let mut k = left.width;
+    while k != 0 {
+        k = k -% 1;
+        let x = p.wires.try_get(left.at +% k)?;
+        let y = p.wires.try_get(right.at +% k)?;
+        let lower = lit_and(inout p.ctx, opposite(x), y)?;
+        let upper = lit_and(inout p.ctx, x, opposite(y))?;
+        let different = lit_or(inout p.ctx, lower, upper)?;
+        let here = lit_and(inout p.ctx, equal, different)?;
+        if !prove_qualifier(inout p, here, in goal)? {
+            return Option::Some(false);
+        }
+        equal = lit_and(inout p.ctx, equal, opposite(different))?;
+    }
+    prove_qualifier(inout p, equal, in goal)
+}
+
+// A refuted candidate can be removed. Unknown, including exhaustion of
+// either the function or solver budget, declines the whole inference.
+fn retain_proved(
+    inout p: Prover,
+    in fr: Frame,
+    in qs: ChunkSeq[Qualifier],
+    in header: ChunkSeq[Local]
+) -> Option[ChunkSeq[Qualifier]] {
+    let mut kept = ChunkSeq::new[Qualifier]();
+    for i in 0..qs.len() {
+        let q = qs.try_get(i)?;
+        let goal = qualify(inout p, in fr, q)?;
+        let old = header.try_get(q.slot)?;
+        let now = fr.locals.try_get(q.slot)?;
+        let valid = if q.peer != q.slot && old.val.at != now.val.at {
+            let peer = header.try_get(q.peer)?;
+            prove_order(inout p, old.val, peer.val, fr.reach, in goal)?
+        } else {
+            prove_qualifier(inout p, fr.reach, in goal)?
+        };
+        if valid {
+            kept.push(q);
+        }
+    }
+    Option::Some(sink kept)
+}
+
+// Lowering represents a while as loop { if condition { body } else { break } }.
+// Establish candidates on entry (including zero iterations), then eliminate
+// candidates until the conjunction is inductive over a fresh scalar header.
+// Other exits such as an explicit break in the body are unsupported.
+fn while_value(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    depth: u64
+) -> Option[Val] {
+    let guard = expr_at(in a, e.a);
+    if guard.kind != EX_IF {
+        return Option::None;
+    }
+    let exit = expr_at(in a, guard.c);
+    if exit.kind != EX_BREAK || exit.a != none() {
+        return Option::None;
+    }
+    let qs = candidates(in a, inout p, in fr, expr_at(in a, guard.a))?;
+    let mut current = retain_proved(inout p, in fr, in qs, in fr.locals)?;
+    let mut header = ChunkSeq::new[Local]();
+    for i in 0..fr.locals.len() {
+        let old = fr.locals.try_get(i)?;
+        let val = fresh_val(inout p, shape_of(old.val));
+        if val.kind == V_UNKNOWN {
+            return Option::None;
+        }
+        header.push(Local { name: old.name, val });
+    }
+    let base = p.ctx.assumed;
+    let calls = p.calls.len();
+    let args = p.call_args.len();
+    // A previous iteration may already have written a postcondition slot.
+    let dirty = match p.posts.try_get(0) {
+        Option::Some(_) => true,
+        Option::None => p.dirty,
+    };
+    while spend(inout p) {
+        // Discard all facts from the stronger hypothesis, including calls
+        // under speculative reachability. Never replenish the proof budget.
+        p.ctx.assumed = base;
+        p.calls.truncate(calls);
+        p.call_args.truncate(args);
+        p.dirty = dirty;
+        let mut iter = Frame { locals: copy_locals(in header), reach: fr.reach };
+        // Substitute frozen equalities before encoding comparisons. If an
+        // equality fails preservation the next round restores its fresh word.
+        for i in 0..current.len() {
+            let q = current.try_get(i)?;
+            if q.op == Op::TermEq {
+                let local = fr.locals.try_get(q.slot)?;
+                if !iter.locals.try_set(q.slot, local) {
+                    return Option::None;
+                }
+            }
+        }
+        for i in 0..current.len() {
+            let q = current.try_get(i)?;
+            if q.op == Op::TermEq {
+                continue;
+            }
+            let fact = qualify(inout p, in iter, q)?;
+            let wire = holds(inout p.ctx, in fact)?;
+            if !assume_under(inout p.ctx, iter.reach, wire) {
+                return Option::None;
+            }
+        }
+        let before_guard = copy_locals(in iter.locals);
+        let flag = shape(KIND_BOOL, 1);
+        let test = evaluate(in a, inout p, inout iter, in entry, guard.a, flag, depth);
+        let condition = term_of(in p, test)?;
+        let wire = holds(inout p.ctx, in condition)?;
+        let after_guard = copy_locals(in iter.locals);
+        let done = lit_and(inout p.ctx, iter.reach, opposite(wire))?;
+        iter.reach = lit_and(inout p.ctx, iter.reach, wire)?;
+        let body = evaluate(in a, inout p, inout iter, in entry, guard.b, unknown_shape(), depth);
+        if p.declined
+            || (body.kind != V_UNIT && body.kind != V_NEVER)
+            || iter.locals.len() != header.len()
+        {
+            return Option::None;
+        }
+        let kept = retain_proved(inout p, in iter, in current, in before_guard)?;
+        if kept.len() == current.len() {
+            fr.locals = after_guard;
+            fr.reach = done;
+            return Option::Some(unit());
+        }
+        current = kept;
+    }
+    Option::None
 }
 
 fn if_value(
@@ -1906,14 +2136,14 @@ fn effect_free(in a: Ast, f: FnNode) -> bool {
 // Ground applications of deterministic scalar functions. An empty effect
 // row alone is insufficient for foreign calls, hidden state or callbacks.
 // Admit only expressions built from parameters, literals and primitive ops.
-fn scalar_body(in a: Ast, in args: ChunkSeq[Local], id: u32, depth: u64) -> bool {
-    if id == none() || depth >= DEPTH_LIMIT {
+fn scalar_body(in a: Ast, inout p: Prover, in args: ChunkSeq[Local], id: u32, depth: u64) -> bool {
+    if id == none() || depth >= DEPTH_LIMIT || !spend(inout p) {
         return false;
     }
     let e = expr_at(in a, id);
     let next = depth +% 1;
     if e.kind == EX_BLOCK {
-        return list_len(in a, e.a) == 0 && scalar_body(in a, in args, e.b, next);
+        return list_len(in a, e.a) == 0 && scalar_body(in a, inout p, in args, e.b, next);
     }
     if e.kind == EX_NAME {
         return lookup(in args, e.a) < args.len();
@@ -1925,8 +2155,20 @@ fn scalar_body(in a: Ast, in args: ChunkSeq[Local], id: u32, depth: u64) -> bool
     if e.kind == EX_BINARY {
         if let Option::Some(op) = op_of(in a, e.a) {
             let _ = op;
-            return scalar_body(in a, in args, e.b, next) && scalar_body(in a, in args, e.c, next);
+            return scalar_body(in a, inout p, in args, e.b, next)
+                && scalar_body(in a, inout p, in args, e.c, next);
         }
+    }
+    if e.kind == EX_IF {
+        return scalar_body(in a, inout p, in args, e.a, next)
+            && scalar_body(in a, inout p, in args, e.b, next)
+            && scalar_body(in a, inout p, in args, e.c, next);
+    }
+    if e.kind == EX_UNARY {
+        return (named(in a, e.a, in NOT)
+            || named(in a, e.a, in COMPLEMENT)
+            || named(in a, e.a, in MINUS))
+            && scalar_body(in a, inout p, in args, e.b, next);
     }
     false
 }
@@ -1990,7 +2232,8 @@ fn call_value(
     depth: u64
 ) -> Val {
     let callee = expr_at(in a, e.a);
-    if callee.kind != EX_NAME {
+    // A local binding also hides the top-level postcondition and builtins.
+    if callee.kind != EX_NAME || lookup(in fr.locals, callee.a) != fr.locals.len() {
         return unknown();
     }
     let count = list_len(in a, e.c);
@@ -2118,8 +2361,7 @@ fn call_value(
     if result.kind == V_UNKNOWN {
         return unknown();
     }
-    let mut deterministic = typed(shape_of(result))
-        && lookup(in fr.locals, f.name) == fr.locals.len();
+    let mut deterministic = typed(shape_of(result));
     for i in 0..count {
         let arg = old.try_get(i).unwrap_or(Local { name: none(), val: unknown() });
         if moved.try_get(i).unwrap_or(true) || !typed(shape_of(arg.val)) {
@@ -2127,7 +2369,7 @@ fn call_value(
         }
     }
     if deterministic
-        && scalar_body(in a, in old, f.body, 0)
+        && scalar_body(in a, inout p, in old, f.body, 0)
         && !constrain_call(inout p, f.name, in old, result, fr.reach).unwrap_or(false)
     {
         p.declined = true;
