@@ -65,10 +65,10 @@ pub const SOURCES: [(&str, &str); 4] = [
     (SCAN_KERNEL.entry, SCAN),
 ];
 
-const KEYS_SPV: &[u8] = include_bytes!("shaders/spirv/keys_main.spv");
-const SORT_SPV: &[u8] = include_bytes!("shaders/spirv/sort_main.spv");
-const SWEEP_SPV: &[u8] = include_bytes!("shaders/spirv/sweep_main.spv");
-const SCAN_SPV: &[u8] = include_bytes!("shaders/spirv/scan_main.spv");
+const KEYS_SPV: &[u8] = bundled_shader!("keys_main.spv");
+const SORT_SPV: &[u8] = bundled_shader!("sort_main.spv");
+const SWEEP_SPV: &[u8] = bundled_shader!("sweep_main.spv");
+const SCAN_SPV: &[u8] = bundled_shader!("scan_main.spv");
 
 const KEYS_KERNEL: KernelSpec = KernelSpec {
     entry: "keys_main",
