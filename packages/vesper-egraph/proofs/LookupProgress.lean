@@ -355,7 +355,7 @@ theorem lowered_operators {p : ParseTable} {atom : Operand p}
     {later : Tables} (frame : Grows (astTables u) later)
     (cmp : "<=" ∈ xs.map Site.word) (sum : "+%" ∈ xs.map Site.word) :
     ∃ le add tree, OperatorIds (storedNames later.names) (some (le,add)) ∧
-      Seen (later.exprs.items.map astRow) le add tree last ∧ tree.grouped ∧ tree.order = xs :=
+      ParsedRows (later.exprs.items.map astRow) le add tree last ∧ tree.grouped ∧ tree.order = xs :=
   parsed_operators (run_sound run operands ⟨[],rfl⟩ start).1 old live frame cmp sum
 
 theorem lowering_total {p : ParseTable} {atom : Operand p} {xs : List (Site p)} {cost : Site p → Cost}
@@ -368,7 +368,7 @@ theorem lowering_total {p : ParseTable} {atom : Operand p} {xs : List (Site p)} 
       (∃ tree : Parsed p, Stored (astTables u) tree last ∧ tree.grouped ∧ tree.order = xs) ∧
       ∀ later, Grows (astTables u) later → "<=" ∈ xs.map Site.word → "+%" ∈ xs.map Site.word →
         ∃ le add tree, OperatorIds (storedNames later.names) (some (le,add)) ∧
-          Seen (later.exprs.items.map astRow) le add tree last ∧ tree.grouped ∧ tree.order = xs := by
+          ParsedRows (later.exprs.items.map astRow) le add tree last ∧ tree.grouped ∧ tree.order = xs := by
   obtain ⟨u,last,run⟩ := root_progress operands available l lhs start old room
   obtain ⟨_,tree,row,shape,_,order⟩ := parsed_tree (run_sound run operands ⟨[],rfl⟩ start).1 old live
   exact ⟨u,last,run,fun _ _ _ other => run_unique determined other run,⟨tree,row,shape,order⟩,

@@ -14441,7 +14441,7 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [Each witnessed source site determines its binding decision and every successful registration names its two source bytes. Further interner calls and row-preserving allocation keep the earlier tree valid.],
   [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "enabled_exact", "stopped_binding", "iteration_tree", "parsed_tree", "stored_words", chapter: 1)],
   [For every successful finite trace of the core arithmetic loop, induction over the recursive operand and the continuation yields exactly the input operator order, with strictly tighter binding on the right. This assumes that other operands preserve earlier rows and uses witnessed cursors. Lifting the full recursive parser and its depth and cursor checks to these traces remains open.],
-  [#_evidence("ArenaCorrespondence", "ast_read", "stored_seen", "parsed_operators")],
+  [#_evidence("ArenaCorrespondence", "stored_ast_read", "stored_seen", "parsed_operators")],
   [For a trace containing both operators, the optimizer reads every binary row with the identifiers returned by its emitted lookup, including after further row-preserving growth.],
   [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "ast_token", "sync_total", "sync_fields", "sync_empty", "sync_match", "sync_wrong", "sync_marker", "sync_trivia", "sync_tail", "sync_result", "sync_exact", chapter: 1)],
   [The emitted AST synchronizer terminates on every event array of representable length. Both back edges, a missing or wrong token, and a successful match have the same result in the executable block equations and the fuel interpreter. Only the event cursor and mismatch counter can change.],

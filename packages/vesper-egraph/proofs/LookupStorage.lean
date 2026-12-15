@@ -371,26 +371,26 @@ variable {p : ParseTable}
 def astRow (e : Lookup.Vesper.ExprNode) : ExprNode :=
   ⟨e.kind,e.start,e.end,e.a,e.b,e.c,e.d,e.e⟩
 
-theorem ast_read (t : Tables) (id : UInt32) :
+theorem stored_ast_read (t : Tables) (id : UInt32) :
     node_at (t.exprs.items.map astRow) id = projected (astRow (t.node id)) := by
   rw [node_at_exact, Array.getElem?_map, Tables.node, read_expr_exact]
   cases t.exprs.items[id.toNat]? <;> rfl
 
 /-- Each arithmetic node observed by the optimizer carries the identifier
 returned by the interner on the same table. -/
-inductive Seen (nodes : Array ExprNode) (le add : UInt32) : Parsed p → UInt32 → Prop
-  | atom {id : UInt32} (live : id.toNat < nodes.size) : Seen nodes le add (.atom id) id
+inductive ParsedRows (nodes : Array ExprNode) (le add : UInt32) : Parsed p → UInt32 → Prop
+  | atom {id : UInt32} (live : id.toNat < nodes.size) : ParsedRows nodes le add (.atom id) id
   | branch {id l r : UInt32} {x y : Parsed p} {s : Site p} (op : UInt32)
       (live : id.toNat < nodes.size) (left : l.toNat < id.toNat) (right : r.toNat < id.toNat)
       (spelling : s.word = "<=" ∧ op = le ∨ s.word = "+%" ∧ op = add)
       (row : node_at nodes id = ⟨11,op,l,r,4294967295,4294967295,(node_at nodes l).start,(node_at nodes r).end⟩)
-      (first : Seen nodes le add x l) (second : Seen nodes le add y r) :
-      Seen nodes le add (.branch x s y) id
+      (first : ParsedRows nodes le add x l) (second : ParsedRows nodes le add y r) :
+      ParsedRows nodes le add (.branch x s y) id
 
 theorem stored_seen {v : Tables} {tree : Parsed p} {id : UInt32} {le add : UInt32}
     (row : Stored v tree id) (active : Active v.names)
     (cmp : Named v.names "<=".toUTF8.data le) (sum : Named v.names "+%".toUTF8.data add) :
-    Seen (v.exprs.items.map astRow) le add tree id := by
+    ParsedRows (v.exprs.items.map astRow) le add tree id := by
   induction row with
   | atom live => exact .atom (by rw [Array.size_map]; exact live)
   | @branch id l r x y s op live left right name node _ _ first second =>
@@ -400,14 +400,14 @@ theorem stored_seen {v : Tables} {tree : Parsed p} {id : UInt32} {le add : UInt3
         exact .inl ⟨word,active.consistent.2.2.2 _ _ _ name cmp⟩
       · rw [word] at name
         exact .inr ⟨word,active.consistent.2.2.2 _ _ _ name sum⟩
-    · rw [ast_read, ast_read, ast_read, node]
+    · rw [stored_ast_read, stored_ast_read, stored_ast_read, node]
       rfl
 
 theorem parsed_operators {m : UInt8} {xs : List (Site p)} {t u v : Tables} {first last : UInt32}
     (steps : Iterations p m xs t first [] u last) (old : ReadyNames t) (live : first.toNat < t.size)
     (later : Grows u v) (cmp : "<=" ∈ xs.map Site.word) (sum : "+%" ∈ xs.map Site.word) :
     ∃ le add tree, OperatorIds (storedNames v.names) (some (le,add)) ∧
-      Seen (v.exprs.items.map astRow) le add tree last ∧ tree.grouped ∧ tree.order = xs := by
+      ParsedRows (v.exprs.items.map astRow) le add tree last ∧ tree.grouped ∧ tree.order = xs := by
   obtain ⟨growth, tree, row, shape, _, order⟩ := parsed_tree steps old live
   have final := stored_grows row (grows_registered old growth).1 later
   obtain ⟨_, reg⟩ := (grows_registered old (grows_trans growth later)).1
