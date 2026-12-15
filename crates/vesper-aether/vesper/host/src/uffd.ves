@@ -176,30 +176,73 @@ fn resolve_result(result: Result[bool, u32]) -> Resolution {
     }
 }
 
-// During prefetch, the sealed source contains the whole contiguous run,
-// including zero-filled holes. Demand faults can avoid copying zero pages.
-fn resolve(
-    fd: i32,
-    region: Region,
-    offset: u64,
-    length: u64,
-    zero_page: bool
-) -> Resolution eff [Ffi[KvmHost]] {
-    if length == 0
-        || offset > region.capacity
-        || length > region.capacity -% offset
-        || (zero_page && (length != PAGE || region.mode != Restore::Missing))
-    {
-        return Resolution::Failed(EINVAL);
+pub copy enum PageResolution {
+    Copied,
+    Zeroed,
+    Continued,
+    Raced,
+    ResolveFailed(u32),
+    WakeFailed(u32)
+}
+
+fn valid_range(start: u64, length: u64, granule: u64) -> bool {
+    let mask = granule -% 1;
+    length > 0
+        && length <= MAX_RAM_MIB *% MIB
+        && start +% length >= start
+        && (granule == PAGE || granule == HUGE_BYTES)
+        && ((start | length) & mask) == 0
+}
+
+fn valid_prefetch(start: u64, length: u64, granule: u64, action: UffdAction) -> bool {
+    if !valid_range(start, length, granule) {
+        return false;
     }
-    let action = if zero_page {
-        UffdAction::ZeroPage
-    } else if region.mode == Restore::Missing {
-        UffdAction::CopyFrom(region.source +% offset)
+    match action {
+        UffdAction::CopyFrom(src) => granule == PAGE && src +% length >= src,
+        UffdAction::ContinueRange => true,
+        _ => false,
+    }
+}
+
+// Demand faults must wake a waiter when a competing resolver won.
+// EAGAIN retries in prefetch are not valid here for a single fault.
+pub fn resolve_page(
+    fd: i32,
+    dst: u64,
+    granule: u64,
+    action: UffdAction
+) -> PageResolution eff [Ffi[KvmHost]] {
+    let valid = if action == UffdAction::ZeroPage {
+        granule == PAGE && valid_range(dst, granule, granule)
     } else {
-        UffdAction::ContinueRange
+        valid_prefetch(dst, granule, granule, action)
     };
-    resolve_result(uffd_range(fd, region.base +% offset, length, action))
+    if !valid {
+        return PageResolution::ResolveFailed(EINVAL);
+    }
+    match resolve_result(uffd_range(fd, dst, granule, action)) {
+        Resolution::Mapped => match action {
+            UffdAction::ZeroPage => PageResolution::Zeroed,
+            UffdAction::CopyFrom(_) => PageResolution::Copied,
+            _ => PageResolution::Continued,
+        },
+        Resolution::Present => match uffd_range(fd, dst, granule, UffdAction::WakeRange) {
+            Result::Ok(true) => PageResolution::Raced,
+            Result::Ok(false) => PageResolution::WakeFailed(EIO),
+            Result::Err(errno) => PageResolution::WakeFailed(errno),
+        },
+        Resolution::RetryPages => PageResolution::ResolveFailed(EAGAIN),
+        Resolution::Failed(errno) => PageResolution::ResolveFailed(errno),
+    }
+}
+
+// MINOR waiters can remain blocked after UNREGISTER. Always follow up
+// with WAKE, even when teardown was already in progress.
+pub fn cancel_faults(fd: i32, base: u64, capacity: u64) -> bool eff [Ffi[KvmHost]] {
+    let removed = uffd_range(fd, base, capacity, UffdAction::Unregister);
+    let woken = uffd_range(fd, base, capacity, UffdAction::WakeRange);
+    removed == Result::Ok(true) && woken == Result::Ok(true)
 }
 
 fn resolve_fault(
@@ -208,34 +251,19 @@ fn resolve_fault(
     offset: u64,
     in zeros: Slice[u8]
 ) -> Option[u64] eff [Ffi[KvmHost]] {
-    let zero_page = region.mode == Restore::Missing
-        && KvmHost::memcmp(region.source +% offset, in zeros) == 0;
-    match resolve(fd, region, offset, PAGE, zero_page) {
-        Resolution::Mapped => Option::Some(if zero_page { ZEROED } else { 0 }),
-        Resolution::Present =>
-            match uffd_range(fd, region.base +% offset, PAGE, UffdAction::WakeRange)
-        {
-            Result::Ok(true) => Option::Some(RACED),
-            _ => Option::None,
-        },
+    let src = region.source +% offset;
+    let action = if region.mode == Restore::Minor {
+        UffdAction::ContinueRange
+    } else if KvmHost::memcmp(src, in zeros) == 0 {
+        UffdAction::ZeroPage
+    } else {
+        UffdAction::CopyFrom(src)
+    };
+    match resolve_page(fd, region.base +% offset, PAGE, action) {
+        PageResolution::Zeroed => Option::Some(ZEROED),
+        PageResolution::Raced => Option::Some(RACED),
+        PageResolution::Copied | PageResolution::Continued => Option::Some(0),
         _ => Option::None,
-    }
-}
-
-fn valid_prefetch(start: u64, length: u64, granule: u64, action: UffdAction) -> bool {
-    let mask = granule -% 1;
-    if length == 0
-        || length > MAX_RAM_MIB *% MIB
-        || start +% length < start
-        || (granule != PAGE && granule != HUGE_BYTES)
-        || ((start | length) & mask) != 0
-    {
-        return false;
-    }
-    match action {
-        UffdAction::CopyFrom(src) => granule == PAGE && src +% length >= src,
-        UffdAction::ContinueRange => true,
-        _ => false,
     }
 }
 

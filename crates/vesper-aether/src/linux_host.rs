@@ -66,18 +66,17 @@ mod uffd {
     }
 
     #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
-    use super::uffd_port::{
-        continue_range, copy_range, read_fault, unregister_range, wait_faults, wake_range,
-        zero_page,
-    };
+    use super::uffd_port::{read_fault, wait_faults};
     #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
     use rust_uffd::{
         continue_range, copy_range, read_fault, register_range, unregister_range, wait_faults,
-        wake_range, zero_page,
+        wake_range,
     };
 
     #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
-    use super::uffd_port::register_range;
+    use super::uffd_port::{
+        continue_range, copy_range, register_range, unregister_range, wake_range, zero_page,
+    };
     #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
     pub use super::uffd_port::{free_huge_pages, probe_userfaultfd};
     #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
@@ -761,17 +760,136 @@ mod uffd {
         (entry >> PAGEMAP_PRESENT_BIT == 1 && pfn != 0).then_some(pfn)
     }
 
+    /// The backing storage remains borrowed until the resolver returns.
+    #[derive(Clone, Copy)]
+    pub(super) enum FaultPage<'a> {
+        Zero,
+        Copy(&'a [u8; PAGE_BYTES]),
+        Continue(u64),
+    }
+
+    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    use super::uffd_port::{cancel_faults, resolve_page};
+    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    use rust_resolve_page as resolve_page;
+
+    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    fn cancel_faults(fd: RawFd, base: u64, len: u64) {
+        let _ = unregister_range(fd, base, len);
+        // The kernel does not wake MINOR waiters on unregister.
+        let _ = wake_range(fd, base, len);
+    }
+
+    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    fn rust_resolve_page(
+        fd: RawFd,
+        dst: u64,
+        page: FaultPage<'_>,
+        stats: &mut UffdStats,
+    ) -> Result<(), UffdError> {
+        let granule = match page {
+            FaultPage::Continue(len) => len,
+            _ => PAGE_BYTES as u64,
+        };
+        let result = match page {
+            FaultPage::Zero => rust_uffd::zero_page(fd, dst).map(|()| stats.zeroed += 1),
+            FaultPage::Copy(bytes) => {
+                rust_uffd::copy_range(fd, dst, bytes).map(|()| stats.copied += 1)
+            }
+            FaultPage::Continue(len) => {
+                rust_uffd::continue_range(fd, dst, len).map(|()| stats.continued += 1)
+            }
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(libc::EEXIST) => {
+                stats.raced += 1;
+                rust_uffd::wake_range(fd, dst, granule).map_err(|errno| UffdError::Os {
+                    op: "UFFDIO_WAKE",
+                    errno,
+                })
+            }
+            Err(errno) => Err(UffdError::Os {
+                op: "UFFDIO_COPY/ZEROPAGE/CONTINUE",
+                errno,
+            }),
+        }
+    }
+
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[test]
+    fn demand_fault_resolution_errors_match() {
+        let bytes = [0u8; PAGE_BYTES];
+        for page in [
+            FaultPage::Zero,
+            FaultPage::Copy(&bytes),
+            FaultPage::Continue(PAGE_BYTES as u64),
+            FaultPage::Continue(HUGE_PAGE_BYTES as u64),
+        ] {
+            let dst = HUGE_PAGE_BYTES as u64;
+            let mut actual = UffdStats::default();
+            let mut expected = UffdStats::default();
+            assert_eq!(
+                resolve_page(-1, dst, page, &mut actual),
+                rust_resolve_page(-1, dst, page, &mut expected)
+            );
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[test]
+    fn demand_fault_race_wakes_without_overwriting() {
+        let first = match LazyRegion::new(1) {
+            Ok(region) => region,
+            Err(UffdError::Unavailable(reason))
+                if std::env::var_os("VESPER_REQUIRE_UFFD").is_none() =>
+            {
+                eprintln!("userfaultfd unavailable, demand fault race skipped: {reason:?}");
+                return;
+            }
+            Err(error) => panic!("{error:?}"),
+        };
+        let second = LazyRegion::new(1).unwrap();
+        let mut actual = UffdStats::default();
+        let mut expected = UffdStats::default();
+        let bytes = [0x5au8; PAGE_BYTES];
+        for page in [FaultPage::Copy(&bytes), FaultPage::Zero] {
+            resolve_page(
+                first.reg.fd.as_raw_fd(),
+                first.reg.page_address(0),
+                page,
+                &mut actual,
+            )
+            .unwrap();
+            rust_resolve_page(
+                second.reg.fd.as_raw_fd(),
+                second.reg.page_address(0),
+                page,
+                &mut expected,
+            )
+            .unwrap();
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(actual.copied, 1);
+        assert_eq!(actual.raced, 1);
+        cancel_faults(
+            first.reg.fd.as_raw_fd(),
+            first.reg.base as u64,
+            first.reg.len as u64,
+        );
+        assert_eq!(first.reg.toucher().read_u8(0), Some(bytes[0]));
+    }
+
     /// How one fault is resolved.
     trait Resolve: Sync {
-        /// Resolves page `index` at `dst`. `Ok(Err(errno))` is an ioctl
-        /// failure (EEXIST is a race the caller wakes); `Err` ends the session.
         fn resolve(
             &self,
             fd: RawFd,
             index: usize,
             dst: u64,
             stats: &mut UffdStats,
-        ) -> Result<Result<(), i32>, UffdError>;
+        ) -> Result<(), UffdError>;
     }
 
     /// MISSING faults: fill from a page source with UFFDIO_COPY/ZEROPAGE.
@@ -783,17 +901,13 @@ mod uffd {
             index: usize,
             dst: u64,
             stats: &mut UffdStats,
-        ) -> Result<Result<(), i32>, UffdError> {
+        ) -> Result<(), UffdError> {
             let fill = self
                 .0
                 .fill(index)
                 .map_err(|error| UffdError::Source { index, error })?;
-            let r = match fill.bytes() {
-                None => zero_page(fd, dst).map(|()| stats.zeroed += 1),
-                Some(bytes) => copy_range(fd, dst, bytes).map(|()| stats.copied += 1),
-            };
-            drop(fill);
-            Ok(r)
+            let page = fill.bytes().map_or(FaultPage::Zero, FaultPage::Copy);
+            resolve_page(fd, dst, page, stats)
         }
     }
 
@@ -809,8 +923,8 @@ mod uffd {
             _index: usize,
             dst: u64,
             stats: &mut UffdStats,
-        ) -> Result<Result<(), i32>, UffdError> {
-            Ok(continue_range(fd, dst, self.granule).map(|()| stats.continued += 1))
+        ) -> Result<(), UffdError> {
+            resolve_page(fd, dst, FaultPage::Continue(self.granule), stats)
         }
     }
 
@@ -1053,19 +1167,9 @@ mod uffd {
 
         fn fail(&self, error: UffdError) -> UffdError {
             if !self.unregistered.swap(true, Ordering::SeqCst) {
-                let _ = unregister_range(self.fd.as_raw_fd(), self.base as u64, self.len as u64);
-                // The kernel does not wake MINOR waiters on unregister: wake
-                // them explicitly (they then fault in the page normally).
-                let _ = self.wake(self.base as u64, self.len as u64);
+                cancel_faults(self.fd.as_raw_fd(), self.base as u64, self.len as u64);
             }
             error
-        }
-
-        fn wake(&self, dst: u64, len: u64) -> Result<(), UffdError> {
-            wake_range(self.fd.as_raw_fd(), dst, len).map_err(|errno| UffdError::Os {
-                op: "UFFDIO_WAKE",
-                errno,
-            })
         }
 
         /// Runs a fault-serving thread while `touch` runs on the calling
@@ -1180,20 +1284,7 @@ mod uffd {
                 )?;
                 stats.faults += 1;
                 order.push(index);
-                let granule = self.granule as u64;
-                match resolver.resolve(fd, index, dst, stats)? {
-                    Ok(()) => {}
-                    Err(e) if e == libc::EEXIST => {
-                        stats.raced += 1;
-                        self.wake(dst, granule)?;
-                    }
-                    Err(errno) => {
-                        return Err(UffdError::Os {
-                            op: "UFFDIO_COPY/ZEROPAGE/CONTINUE",
-                            errno,
-                        });
-                    }
-                }
+                resolver.resolve(fd, index, dst, stats)?;
             }
         }
     }
