@@ -41,6 +41,8 @@
 //! `wasm_attach_core` resolves functions and globals against a running
 //! owner. Use the returned member number with `wasm_invoke_member` or
 //! `wasm_read_member` on that owner. Member exports have their own namespace.
+//! `wasm_attach_member` also supports shared memory, startup and re-exports.
+//! Use provider zero for the owner or supply an earlier member number.
 //! `wasm_install_elements` applies a table initializer module to an
 //! existing instance and retains its private callbacks. The initializer
 //! must import the table, have no startup and expose no exports.
@@ -107,12 +109,12 @@ pub use crate::binding::{
         BatchState, BlobSlot, JournalRun, KvRun, PluginCall, PluginEvent, PluginRequest,
         PluginState, ScheduleResult, WasmRun,
     },
-    wasm_admit, wasm_attach_core, wasm_call, wasm_call_kv, wasm_cancel, wasm_core, wasm_destroy,
-    wasm_dispatch, wasm_host, wasm_import_storage, wasm_install_elements, wasm_instantiate,
-    wasm_invoke, wasm_invoke_member, wasm_invoke_shared, wasm_job, wasm_kv, wasm_link_core,
-    wasm_link_libraries, wasm_open_core, wasm_open_kv, wasm_play_journal, wasm_plugin, wasm_poll,
-    wasm_progress, wasm_read_global, wasm_read_member, wasm_record_journal, wasm_replay,
-    wasm_schedule, wasm_share_memory, wasm_share_table, wasm_start_kv, wasm_state,
+    wasm_admit, wasm_attach_core, wasm_attach_member, wasm_call, wasm_call_kv, wasm_cancel,
+    wasm_core, wasm_destroy, wasm_dispatch, wasm_host, wasm_import_storage, wasm_install_elements,
+    wasm_instantiate, wasm_invoke, wasm_invoke_member, wasm_invoke_shared, wasm_job, wasm_kv,
+    wasm_link_core, wasm_link_libraries, wasm_open_core, wasm_open_kv, wasm_play_journal,
+    wasm_plugin, wasm_poll, wasm_progress, wasm_read_global, wasm_read_member, wasm_record_journal,
+    wasm_replay, wasm_schedule, wasm_share_memory, wasm_share_table, wasm_start_kv, wasm_state,
     wasm_validate_core, wasm_values,
 };
 

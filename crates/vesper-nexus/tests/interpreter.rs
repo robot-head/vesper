@@ -1293,10 +1293,20 @@ fn image_size(text: &str, module: &Module) -> usize {
     if text.contains(GROW) {
         return PAGE * GROW_SCRIPT_CAPACITY;
     }
-    let pages = module
+    let initial = module
         .resources_required()
         .max_initial_memory_size
         .unwrap_or(0);
+    // An importer may grow an exported memory even when the original
+    // module contains no growth instruction of its own.
+    let pages = module
+        .exports()
+        .filter_map(|item| match item.ty() {
+            wasmtime::ExternType::Memory(m) => m.maximum(),
+            _ => None,
+        })
+        .filter(|&n| n <= GROW_SCRIPT_CAPACITY as u64)
+        .fold(initial, u64::max);
     assert!(pages <= GROW_SCRIPT_CAPACITY as u64);
     PAGE * pages as usize
 }
@@ -1669,13 +1679,20 @@ impl<'a> ScriptModule<'a> {
     }
 
     fn attach(&self, name: &str, bytes: Vec<u8>, module: &Module) -> Self {
-        assert!(self.member.is_none());
-        let store = &mut self.family.borrow_mut().store;
+        let ScriptStore { store, memory, .. } = &mut *self.family.borrow_mut();
         let mut linker = wasmtime::Linker::new(store.engine());
         linker.instance(&mut *store, name, self.oracle).unwrap();
         store.set_fuel(BUDGET).unwrap();
         let oracle = linker.instantiate(store, module).unwrap();
-        let member = wasm_attach_core(&mut self.instance.borrow_mut(), name, &bytes).unwrap();
+        let member = wasm_attach_member(
+            &mut self.instance.borrow_mut(),
+            self.member.unwrap_or(0),
+            name,
+            &bytes,
+            memory,
+            BUDGET,
+        )
+        .unwrap_or_else(|e| panic!("failed to attach {name}: {e}"));
         Self {
             family: Rc::clone(&self.family),
             oracle,
@@ -1686,16 +1703,30 @@ impl<'a> ScriptModule<'a> {
         }
     }
 
-    fn reject_attachment(&self, name: &str, bytes: &[u8], module: &Module) {
-        let store = &mut self.family.borrow_mut().store;
+    fn reject_attachment(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        module: &Module,
+        expected: u64,
+        trap: Option<Trap>,
+    ) {
+        let ScriptStore { store, memory, .. } = &mut *self.family.borrow_mut();
         let mut linker = wasmtime::Linker::new(store.engine());
         linker.instance(&mut *store, name, self.oracle).unwrap();
         store.set_fuel(BUDGET).unwrap();
         let error = linker.instantiate(store, module).unwrap_err();
-        assert!(error.downcast_ref::<Trap>().is_none());
+        assert_eq!(error.downcast_ref::<Trap>(), trap.as_ref());
         assert_eq!(
-            wasm_attach_core(&mut self.instance.borrow_mut(), name, bytes),
-            Err(LINK_ERROR)
+            wasm_attach_member(
+                &mut self.instance.borrow_mut(),
+                self.member.unwrap_or(0),
+                name,
+                bytes,
+                memory,
+                BUDGET
+            ),
+            Err(expected)
         );
     }
 
@@ -2487,6 +2518,120 @@ fn guest_memory_exports_share_growth_limits_and_visible_bytes() {
 }
 
 #[test]
+fn member_reexports_keep_callback_types_and_mutable_storage() {
+    const LIBRARY: &str = "library";
+    const ALIAS: &str = "alias";
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    let mut root = ScriptModule::new(
+        &literals.engine,
+        r#"module
+          (type $op (func (result i32)))
+          (func $original (type $op) i32.const 7)
+          (global $target (export "initial") (mut (ref $op)) (ref.func $original))
+          (func (export "call") (type $op) global.get $target call_ref $op))"#,
+        false,
+    );
+    let bridge = wat::parse_str(
+        r#"(module
+        (type $unused (func))
+        (type $op (func (result i32)))
+        (import "library" "initial" (global $f (mut (ref $op))))
+        (export "target" (global $f))
+        (export "copy" (global $f))
+        (func (export "run") (type $op) global.get $f call_ref $op))"#,
+    )
+    .unwrap();
+    let module = Module::new(&literals.engine, &bridge).unwrap();
+    let mut alias = root.attach(LIBRARY, bridge, &module);
+    let guest = wat::parse_str(
+        r#"(module
+        (type $op (func (result i32)))
+        (global $target (import "alias" "target") (mut (ref $op)))
+        (global $copy (import "alias" "copy") (mut (ref $op)))
+        (func $replacement (type $op) i32.const 42)
+        (elem declare func $replacement)
+        (func (export "update") (type $op)
+          ref.func $replacement global.set $target
+          global.get $copy call_ref $op))"#,
+    )
+    .unwrap();
+    let module = Module::new(&literals.engine, &guest).unwrap();
+    let mut writer = alias.attach(ALIAS, guest, &module);
+    alias.action(&mut literals, RETURN, r#"(invoke "run") (i32.const 7))"#);
+    writer.action(
+        &mut literals,
+        RETURN,
+        r#"(invoke "update") (i32.const 42))"#,
+    );
+    root.action(&mut literals, RETURN, r#"(invoke "call") (i32.const 42))"#);
+    alias.action(&mut literals, RETURN, r#"(invoke "run") (i32.const 42))"#);
+}
+
+#[test]
+fn table_aliases_keep_order_and_callback_memories_are_private() {
+    const LIBRARY: &str = "shared";
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    let mut root = ScriptModule::new(
+        &literals.engine,
+        r#"module
+       (type $read (func (result i32)))
+       (table $slot (export "first") 2 funcref)
+       (export "second" (table $slot))
+       (func (export "call") (param i32) (result i32)
+         local.get 0 call_indirect (type $read)))"#,
+        false,
+    );
+    let image = wat::parse_str(
+        r#"(module
+        (import "shared" "first" (table $a 2 funcref))
+        (import "shared" "second" (table $b 2 funcref))
+        (memory 1)
+        (data (i32.const 0) "\07")
+        (func $a (result i32) i32.const 0 i32.load8_u)
+        (func $b (result i32) i32.const 55)
+        (elem (table $a) (i32.const 0) func $b)
+        (elem (table $b) (i32.const 0) func $a $b)
+        (elem (table $a) (i32.const 1) func $a)
+        (func (export "store") (param i32 i32) local.get 0 local.get 1 i32.store8))"#,
+    )
+    .unwrap();
+    let module = Module::new(&literals.engine, &image).unwrap();
+    let mut earlier = root.attach(LIBRARY, image.clone(), &module);
+    earlier.action(
+        &mut literals,
+        RETURN,
+        r#"(invoke "store" (i32.const 0) (i32.const 9)))"#,
+    );
+    root.action(
+        &mut literals,
+        RETURN,
+        r#"(invoke "call" (i32.const 1)) (i32.const 9))"#,
+    );
+    let _later = root.attach(LIBRARY, image, &module);
+    earlier.action(
+        &mut literals,
+        TRAP,
+        r#"(invoke "store" (i32.const 65536) (i32.const 99)) "out of bounds memory access")"#,
+    );
+    root.action(
+        &mut literals,
+        RETURN,
+        r#"(invoke "call" (i32.const 0)) (i32.const 7))"#,
+    );
+    root.action(
+        &mut literals,
+        RETURN,
+        r#"(invoke "call" (i32.const 1)) (i32.const 7))"#,
+    );
+}
+
+#[test]
 fn running_modules_exchange_typed_callbacks_and_keep_private_state() {
     const LIBRARY: &str = "dispatch";
     const OWNER: &str = r#"module
@@ -2860,21 +3005,18 @@ fn upstream_scalar_actions() {
         ("float_exprs.wast", 98, 829, 0, 0),
         ("const.wast", 402, 300, 0, 76),
     ];
-    run_scripts(&FILES, None);
+    run_scripts(&FILES);
 }
 
 const LINKING: &str = "linking.wast";
 
 #[test]
 #[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
-fn upstream_linking_functions_and_globals() {
-    // Only the first two sections exercise function and global imports
-    // without also requiring private memories and cross-instance tables.
-    const TABLE_SECTION: &str = ";; Tables";
-    run_scripts(&[(LINKING, 7, 54, 0, 0)], Some(TABLE_SECTION));
+fn upstream_linking() {
+    run_scripts(&[(LINKING, 24, 139, 0, 0)]);
 }
 
-fn run_scripts(files: &[(&str, usize, usize, usize, usize)], stop_before: Option<&str>) {
+fn run_scripts(files: &[(&str, usize, usize, usize, usize)]) {
     use std::{env, fs, path::PathBuf};
     const DEFINITION: &str = "definition ";
     const INLINE_FUNC: &str = "(func";
@@ -2920,9 +3062,6 @@ fn run_scripts(files: &[(&str, usize, usize, usize, usize)], stop_before: Option
     };
     for &(file, modules, count, invalid, malformed) in files {
         let mut source = fs::read_to_string(root.join(file)).unwrap();
-        if let Some(boundary) = stop_before {
-            source.truncate(source.find(boundary).unwrap());
-        }
         if source.trim_start().starts_with(INLINE_FUNC) {
             source = format!("(module {source})");
         }
@@ -3086,8 +3225,33 @@ fn run_scripts(files: &[(&str, usize, usize, usize, usize)], stop_before: Option
                     assert_eq!(wasm_validate_core(&bytes), OK, "{text}");
                     let guest = Module::new(&literals.engine, &bytes).unwrap();
                     let name = guest.imports().next().unwrap().module();
+                    if file == LINKING && name == SPECTEST {
+                        let provider = guest
+                            .imports()
+                            .find(|i| i.module() != SPECTEST)
+                            .unwrap()
+                            .module();
+                        let owner = &instances[registered[provider]];
+                        let (oracle, actual) = instantiate_script(
+                            &literals.engine,
+                            &mut Store::new(&literals.engine, ()),
+                            module,
+                            &bytes,
+                            &mut Vec::new(),
+                            Some((provider, &owner.bytes)),
+                            Some((SPECTEST, &prints)),
+                        );
+                        assert!(
+                            oracle.unwrap_err().downcast_ref::<Trap>().is_none(),
+                            "{text}"
+                        );
+                        assert_eq!(actual.err(), Some(LINK_ERROR), "{text}");
+                        counts.1 += 1;
+                        continue;
+                    }
                     if file == LINKING {
-                        instances[registered[name]].reject_attachment(name, &bytes, &guest);
+                        instances[registered[name]]
+                            .reject_attachment(name, &bytes, &guest, LINK_ERROR, None);
                         counts.1 += 1;
                         continue;
                     }
@@ -3127,6 +3291,19 @@ fn run_scripts(files: &[(&str, usize, usize, usize, usize)], stop_before: Option
                         )
                     };
                     let bytes = wat::parse_str(module).unwrap();
+                    if file == LINKING {
+                        let guest = Module::new(&literals.engine, &bytes).unwrap();
+                        let name = guest.imports().next().unwrap().module();
+                        instances[registered[name]].reject_attachment(
+                            name,
+                            &bytes,
+                            &guest,
+                            expected,
+                            Some(trap),
+                        );
+                        counts.1 += 1;
+                        continue;
+                    }
                     let mut store = Store::new(&literals.engine, ());
                     let (oracle, actual) = instantiate_script(
                         &literals.engine,
