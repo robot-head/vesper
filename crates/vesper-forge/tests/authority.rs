@@ -790,6 +790,59 @@ fn generated_call_of_spliced_caller_global_is_attributed_to_the_macro() {
 }
 
 #[test]
+fn repeated_edges_keep_the_first_parent_for_faults_and_witnesses() {
+    let root = OperationKind::Use { def: SNEAKY };
+    for (first, second) in [(CYCLE_A, CYCLE_B), (CYCLE_B, CYCLE_A)] {
+        let mut g = AuthorityGraph::new("diamond");
+        for node in [
+            AuthorityNode::new(SNEAKY)
+                .calls(SNEAKY)
+                .calls(first)
+                .calls(first)
+                .calls(second),
+            AuthorityNode::new(first).calls(CONNECT),
+            AuthorityNode::new(second).calls(CONNECT),
+        ] {
+            g.add_node(node).unwrap();
+        }
+        let expected = [SNEAKY, first, CONNECT];
+        assert!(matches!(
+            g.requirements(&root),
+            Err(GraphFault::MissingNode { def: CONNECT, path }) if path == expected
+        ));
+        g.add_node(AuthorityNode::new(CONNECT).direct(net()).calls(SNEAKY))
+            .unwrap();
+        let reqs = g.requirements(&root).unwrap();
+        assert_eq!(reqs[&net()], expected);
+    }
+}
+
+#[test]
+fn graph_lookups_match_both_columns_through_cycles() {
+    let mut g = AuthorityGraph::new("identity");
+    // Each pair of neighbors shares one column. The final edge revisits
+    // the root. A lookup on either column alone loses a reachable node.
+    for node in [
+        AuthorityNode::new(APP_PRINT).calls(CONNECT),
+        AuthorityNode::new(CONNECT).direct(net()).calls(TCP_HANDLER),
+        AuthorityNode::new(TCP_HANDLER)
+            .direct(ffi(LIB_A))
+            .calls(APP_PRINT),
+    ] {
+        g.add_node(node).unwrap();
+    }
+    let use_root = OperationKind::Use { def: APP_PRINT };
+    let reqs = g.requirements(&use_root).unwrap();
+    assert_eq!(reqs[&net()], [APP_PRINT, CONNECT]);
+    assert_eq!(reqs[&ffi(LIB_A)], [APP_PRINT, CONNECT, TCP_HANDLER]);
+    let missing = d(APP, TCP_HANDLER.item);
+    assert!(matches!(
+        g.requirements(&OperationKind::Use { def: missing }),
+        Err(GraphFault::MissingNode { def, .. }) if def == missing
+    ));
+}
+
+#[test]
 fn mixed_edge_widths_preserve_later_nodes_and_handler_rules() {
     let mut g = AuthorityGraph::new("mixed");
     let first = AuthorityNode::new(APP_PRINT)

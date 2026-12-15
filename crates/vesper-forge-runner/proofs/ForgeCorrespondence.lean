@@ -3433,4 +3433,629 @@ theorem indexed_gate {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow
   rw [packed_index stops nodes rules fits] at index
   exact index
 
+open ForgeHost
+
+abbrev FindResume := UInt64 → UInt64 → UInt64 → Words → Words → UInt64 → UInt64
+
+def runFind (stop : FindResume) : Nat → FindResume
+  | 0 => stop
+  | k + 1 =>
+    let next := «open_$block_find_definition_11» (runFind stop k)
+    let more := «open_$block_find_definition_8» («open_$block_find_definition_9» next)
+    let check := «open_$block_find_definition_6» «open_$block_find_definition_7» more
+    let pkg := «open_$block_find_definition_2» («open_$block_find_definition_4» check)
+      («open_$block_find_definition_5» check)
+    «open_$block_find_definition_1» pkg «open_$block_find_definition_3»
+
+def scanDefinitions (pkgs items : Words) (key : DefinitionId) : Nat → UInt64 → UInt64
+  | 0, _ => GATE_NONE
+  | r + 1, i =>
+    if at_c pkgs i = key.pkg ∧ at_c items i = key.item then i
+    else scanDefinitions pkgs items key r (i + 1)
+
+abbrev findStride : Nat := 7
+abbrev findExit : Nat := 2
+
+theorem find_loop (stop : FindResume) (pkgs items : Words) (key : DefinitionId)
+    (r : Nat) (i n : UInt64) (room : i.toNat + r = n.toNat) :
+    runFind stop (r + 1) i n key.item items pkgs key.pkg = scanDefinitions pkgs items key r i ∧
+    Sufficient (fun f => «$block_find_definition_1$fuel» f i n key.item items pkgs key.pkg)
+      (scanDefinitions pkgs items key r i) := by
+  induction r generalizing i with
+  | zero =>
+    have last : ¬ i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    constructor
+    · simp only [runFind, «open_$block_find_definition_1», «open_$block_find_definition_3»,
+        Id.run, pure, last, decide_false, Bool.false_eq_true, ↓reduceIte]
+      rfl
+    · refine ⟨findExit, ?_⟩
+      intro f enough
+      rw [← Nat.sub_add_cancel enough]
+      simp only [«$block_find_definition_1$fuel», «$block_find_definition_3$fuel»,
+        last, decide_false, Bool.false_eq_true, ↓reduceIte]
+      rfl
+  | succ r ih =>
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    obtain ⟨next, cost, fuel⟩ := ih (i + 1) (by rw [index_next more]; omega)
+    constructor
+    · rw [runFind, scanDefinitions]
+      by_cases pkg : at_c pkgs i = key.pkg <;> by_cases item : at_c items i = key.item <;>
+        simp only [«open_$block_find_definition_1», «open_$block_find_definition_2»,
+          «open_$block_find_definition_4», «open_$block_find_definition_5»,
+          «open_$block_find_definition_6», «open_$block_find_definition_7»,
+          «open_$block_find_definition_8», «open_$block_find_definition_9»,
+          «open_$block_find_definition_11», Id.run, pure, more, decide_true, beq_iff_eq,
+          pkg, item, true_and, false_and, Bool.false_eq_true, ↓reduceIte, next]
+    · refine ⟨cost + findStride, ?_⟩
+      intro f enough
+      rw [← Nat.sub_add_cancel (show findStride ≤ f by omega), scanDefinitions]
+      by_cases pkg : at_c pkgs i = key.pkg <;> by_cases item : at_c items i = key.item <;>
+        simp only [«$block_find_definition_1$fuel», «$block_find_definition_2$fuel»,
+          «$block_find_definition_4$fuel», «$block_find_definition_5$fuel»,
+          «$block_find_definition_6$fuel», «$block_find_definition_7$fuel»,
+          «$block_find_definition_8$fuel», «$block_find_definition_9$fuel»,
+          «$block_find_definition_11$fuel», more, decide_true, beq_iff_eq, pkg, item,
+          true_and, false_and, Bool.false_eq_true, ↓reduceIte]
+      all_goals first | rfl | exact fuel (f - findStride) (by omega)
+
+def findDefinition (stop : FindResume) (pkgs items : Words) (key : DefinitionId) : UInt64 :=
+  open_find_definition («open_$block_find_definition_0» (runFind stop (pkgs.size.toUInt64.toNat + 1)))
+    pkgs items key.pkg key.item
+
+abbrev findEntry : Nat := 2
+
+theorem emitted_find (stop : FindResume) (pkgs items : Words) (key : DefinitionId) :
+    findDefinition stop pkgs items key = scanDefinitions pkgs items key pkgs.size.toUInt64.toNat 0 ∧
+    Sufficient (fun f => «find_definition$fuel» f pkgs items key.pkg key.item)
+      (findDefinition stop pkgs items key) := by
+  obtain ⟨run, cost, fuel⟩ := find_loop stop pkgs items key pkgs.size.toUInt64.toNat 0
+    pkgs.size.toUInt64 (by simp)
+  constructor
+  · exact run
+  · refine ⟨cost + findEntry, ?_⟩
+    intro f enough
+    rw [← Nat.sub_add_cancel (show findEntry ≤ f by omega), show findDefinition stop pkgs items key = _ from run]
+    simp only [«find_definition$fuel», «$block_find_definition_0$fuel»]
+    exact fuel _ (by omega)
+
+def sameDefinition (key d : DefinitionId) : Bool :=
+  d.pkg == key.pkg && d.item == key.item
+
+def firstDefinition (keys : List DefinitionId) (key : DefinitionId) (start : Nat) : UInt64 :=
+  match keys.findIdx? (sameDefinition key) with
+  | none => GATE_NONE
+  | some j => (start + j).toUInt64
+
+theorem scan_first {keys : List DefinitionId} {pkgs items : Words} {i : UInt64}
+    (left : Segment pkgs i.toNat (keys.map (·.pkg)))
+    (right : Segment items i.toNat (keys.map (·.item))) (key : DefinitionId) :
+    scanDefinitions pkgs items key keys.length i = firstDefinition keys key i.toNat := by
+  induction keys generalizing i with
+  | nil => rfl
+  | cons d rest ih =>
+    have pkg : at_c pkgs i = d.pkg := segment_head left
+    have item : at_c items i = d.item := segment_head right
+    have next := ih (segment_tail left).1 (segment_tail right).1
+    simp only [List.length_cons, scanDefinitions, pkg, item, firstDefinition, List.findIdx?_cons,
+      sameDefinition, Bool.and_eq_true, beq_iff_eq]
+    split
+    · simp
+    · rw [next, (segment_tail left).2]
+      unfold firstDefinition
+      cases rest.findIdx? (sameDefinition key) <;> simp [Nat.add_assoc, Nat.add_comm]
+
+theorem find_first (stop : FindResume) (keys : List DefinitionId) (key : DefinitionId)
+    (fits : keys.length < 2^64) :
+    findDefinition stop (keys.map (·.pkg)).toArray (keys.map (·.item)).toArray key =
+      firstDefinition keys key 0 := by
+  have size : (keys.map (·.pkg)).toArray.size.toUInt64.toNat = keys.length := by
+    rw [List.size_toArray, List.length_map]
+    exact Nat.mod_eq_of_lt fits
+  rw [(emitted_find stop _ _ key).1, size]
+  exact scan_first ⟨by simpa, [], [], by simp, rfl⟩ ⟨by simpa, [], [], by simp, rfl⟩ key
+
+theorem same_definition {key d : DefinitionId} : sameDefinition key d = true ↔ d = key := by
+  cases d
+  cases key
+  simp [sameDefinition]
+
+theorem first_missing {keys : List DefinitionId} {key : DefinitionId}
+    (room : keys.length ≤ GATE_NONE.toNat) :
+    firstDefinition keys key 0 = GATE_NONE ↔ key ∉ keys := by
+  unfold firstDefinition
+  cases result : keys.findIdx? (sameDefinition key) with
+  | none =>
+    simp only [eq_self, true_iff]
+    intro h
+    have absent := (List.findIdx?_eq_none_iff.mp result) key h
+    simp [sameDefinition] at absent
+  | some j =>
+    obtain ⟨bound, found, _⟩ := List.findIdx?_eq_some_iff_getElem.mp result
+    have equal : keys[j] = key := same_definition.mp found
+    have present : key ∈ keys := equal ▸ List.getElem_mem bound
+    have fits := UInt64.toNat_lt GATE_NONE
+    have size : j.toUInt64.toNat = j := Nat.mod_eq_of_lt (show j < 2^64 by omega)
+    simp only [Nat.zero_add, present, not_true_eq_false, iff_false, ← UInt64.toNat_inj, size]
+    omega
+
+theorem first_present {keys : List DefinitionId} {key : DefinitionId}
+    (room : keys.length ≤ GATE_NONE.toNat) {j : Nat} (bound : j < keys.length) :
+    firstDefinition keys key 0 = j.toUInt64 ↔
+      keys[j] = key ∧ ∀ i, (h : i < j) → keys[i] ≠ key := by
+  have fits := UInt64.toNat_lt GATE_NONE
+  have size : j.toUInt64.toNat = j := Nat.mod_eq_of_lt (show j < 2^64 by omega)
+  suffices firstDefinition keys key 0 = j.toUInt64 ↔ keys.findIdx? (sameDefinition key) = some j by
+    rw [this, List.findIdx?_eq_some_iff_getElem]
+    simp [bound, same_definition]
+  unfold firstDefinition
+  cases result : keys.findIdx? (sameDefinition key) with
+  | none =>
+    simp only [reduceCtorEq, iff_false, ← UInt64.toNat_inj, size]
+    omega
+  | some k =>
+    obtain ⟨lt, _⟩ := List.findIdx?_eq_some_iff_getElem.mp result
+    have len : k.toUInt64.toNat = k := Nat.mod_eq_of_lt (show k < 2^64 by omega)
+    simp only [Nat.zero_add, Option.some.injEq, ← UInt64.toNat_inj, size, len]
+
+def DefinitionSearch (stop : FindResume) (pkgs items : Words)
+    (keys : List DefinitionId) (key : DefinitionId) : Prop :=
+  let result := findDefinition stop pkgs items key
+  Sufficient (fun f => «find_definition$fuel» f pkgs items key.pkg key.item) result ∧
+  (result = GATE_NONE ↔ key ∉ keys) ∧
+  (∀ j, (h : j < keys.length) → (result = j.toUInt64 ↔
+    keys[j] = key ∧ ∀ i, (lt : i < j) → keys[i] ≠ key))
+
+theorem definition_search (stop : FindResume) (keys : List DefinitionId) (key : DefinitionId)
+    (room : keys.length ≤ GATE_NONE.toNat) :
+    DefinitionSearch stop (keys.map (·.pkg)).toArray (keys.map (·.item)).toArray keys key := by
+  have fits := UInt64.toNat_lt GATE_NONE
+  refine ⟨(emitted_find stop _ _ key).2, ?_⟩
+  rw [find_first stop keys key (by omega)]
+  exact ⟨first_missing room, fun _ h => first_present room h⟩
+
+theorem indexed_search (stop : FindResume) (stops : IndexStops)
+    (nodes : List NodeRow) (rules : List RuleRow) (key : DefinitionId)
+    (fits : (packGraph nodes rules).size < 2^64)
+    (nodeRoom : nodes.length ≤ GATE_NONE.toNat) (ruleRoom : rules.length ≤ GATE_NONE.toNat) :
+    let gi := indexed stops (packGraph nodes rules)
+    DefinitionSearch stop gi.node_pkg gi.node_item (nodes.map (·.id)) key ∧
+    DefinitionSearch stop gi.rule_pkg gi.rule_item (rules.map (·.id)) key := by
+  rw [packed_index stops nodes rules fits]
+  have ns := definition_search stop (nodes.map (·.id)) key (by simpa)
+  have rs := definition_search stop (rules.map (·.id)) key (by simpa)
+  simp only [List.map_map, Function.comp_def] at ns rs
+  simp only [graphColumns, withNodes, withRules, emptyIndex, Array.empty_append]
+  exact ⟨ns, rs⟩
+
+open ForgeHost
+
+def runEnqueue (stop : FindResume) (b : Bfs) (key : DefinitionId) (parent : UInt64) : Unit × Bfs :=
+  let search := fun packages items pkg item => findDefinition stop packages items ⟨pkg, item⟩
+  let add := «open_$block_enqueue_1» «open_$block_enqueue_3»
+  let skip := «open_$block_enqueue_2» «open_$block_enqueue_3»
+  open_enqueue («open_$block_enqueue_0» search add skip) b key.pkg key.item parent
+
+def insertVisit (b : Bfs) (key : DefinitionId) (parent : UInt64) : Bfs :=
+  { b with
+    par_pkg := b.par_pkg.push key.pkg
+    par_item := b.par_item.push key.item
+    par_parent := b.par_parent.push parent
+    q := b.q.push b.par_pkg.size.toUInt64 }
+
+abbrev enqueueBranches : Nat := 2
+abbrev enqueueCost : Nat := 2 + enqueueBranches
+
+theorem emitted_enqueue (stop : FindResume) (b : Bfs) (key : DefinitionId) (parent : UInt64) :
+    let result := runEnqueue stop b key parent
+    let found := findDefinition stop b.par_pkg b.par_item key
+    result = ((), if found = GATE_NONE then insertVisit b key parent else b) ∧
+    Sufficient (fun f => «enqueue$fuel» f b key.pkg key.item parent) result := by
+  obtain ⟨cost, fuel⟩ := (emitted_find stop b.par_pkg b.par_item key).2
+  constructor
+  · simp only [runEnqueue, open_enqueue, «open_$block_enqueue_0», «open_$block_enqueue_1»,
+      «open_$block_enqueue_2», «open_$block_enqueue_3», Id.run, pure, beq_iff_eq]
+    split <;> split <;> first | rfl | contradiction
+  · refine ⟨cost + enqueueCost, ?_⟩
+    intro f enough
+    let spare := f - enqueueCost
+    have total : f = spare + enqueueCost := by unfold spare; omega
+    have lookup := fuel (spare + enqueueBranches) (by unfold spare; omega)
+    rw [total]
+    simp only [«enqueue$fuel», «$block_enqueue_0$fuel», lookup, Option.bind_eq_bind, Option.bind_some,
+      «$block_enqueue_1$fuel», «$block_enqueue_2$fuel», «$block_enqueue_3$fuel», runEnqueue,
+      open_enqueue, «open_$block_enqueue_0», «open_$block_enqueue_1», «open_$block_enqueue_2»,
+      «open_$block_enqueue_3», Id.run, pure, beq_iff_eq]
+    split <;> rfl
+
+structure QueueColumns (b : Bfs) (ids : List DefinitionId) (parents : List UInt64) : Prop where
+  packages : b.par_pkg = (ids.map (·.pkg)).toArray
+  items : b.par_item = (ids.map (·.item)).toArray
+  ancestors : b.par_parent = parents.toArray
+  queue : b.q = ((List.range ids.length).map Nat.toUInt64).toArray
+
+theorem empty_queue (b : Bfs) : QueueColumns (bfs_clear b).2 [] [] :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+theorem extend_queue {b : Bfs} {ids : List DefinitionId} {parents : List UInt64}
+    (columns : QueueColumns b ids parents) (key : DefinitionId) (parent : UInt64) :
+    QueueColumns (insertVisit b key parent) (ids ++ [key]) (parents ++ [parent]) := by
+  constructor <;> simp [insertVisit, columns.packages, columns.items, columns.ancestors, columns.queue,
+    List.range_succ]
+
+theorem enqueue_first {b : Bfs} {ids : List DefinitionId} {parents : List UInt64}
+    (columns : QueueColumns b ids parents) (room : ids.length ≤ GATE_NONE.toNat)
+    (stop : FindResume) (key : DefinitionId) (parent : UInt64) :
+    let result := runEnqueue stop b key parent
+    (key ∈ ids → result.2 = b) ∧
+    (key ∉ ids → result.2 = insertVisit b key parent ∧
+      QueueColumns result.2 (ids ++ [key]) (parents ++ [parent])) := by
+  have absent := (definition_search stop ids key room).2.1
+  rw [← columns.packages, ← columns.items] at absent
+  rw [(emitted_enqueue stop b key parent).1]
+  constructor
+  · intro old
+    simp [absent, old]
+  · intro fresh
+    simp only [absent, fresh]
+    exact ⟨rfl, extend_queue columns key parent⟩
+
+abbrev GraphStep := DefinitionId → DefinitionId → Prop
+
+inductive ReachableId (edge : GraphStep) (root : DefinitionId) : DefinitionId → Prop where
+  | start : ReachableId edge root root
+  | link {a b} : ReachableId edge root a → edge a b → ReachableId edge root b
+
+inductive Discovery (edge : GraphStep) (root : DefinitionId) :
+    List DefinitionId → List UInt64 → Prop where
+  | start : Discovery edge root [root] [GATE_NONE]
+  | step {ids parents parent src dst} :
+      Discovery edge root ids parents → ids[UInt64.toNat parent]? = some src →
+      edge src dst → dst ∉ ids → Discovery edge root (ids ++ [dst]) (parents ++ [parent])
+
+theorem discovery_order {edge : GraphStep} {root : DefinitionId}
+    {ids : List DefinitionId} {parents : List UInt64} (tree : Discovery edge root ids parents) :
+    ids.Nodup ∧ parents.length = ids.length ∧ root ∈ ids ∧
+    ∀ i p, parents[i]? = some p → (i = 0 ∧ p = GATE_NONE) ∨ p.toNat < i := by
+  induction tree with
+  | start =>
+    refine ⟨by simp, rfl, by simp, ?_⟩
+    intro i p h
+    cases i <;> simp_all
+  | @step ids parents parent src dst _ fromId _ fresh ih =>
+    obtain ⟨unique, count, start, order⟩ := ih
+    refine ⟨?_, by simp [count], by simp [start], ?_⟩
+    · exact List.nodup_append.mpr ⟨unique, by simp, by
+        intro a member b only
+        simp at only
+        exact fun eq => fresh ((eq.trans only) ▸ member)⟩
+    · intro i p h
+      by_cases before : i < parents.length
+      · rw [List.getElem?_append_left before] at h
+        exact order i p h
+      · obtain ⟨bound, _⟩ := List.getElem?_eq_some_iff.mp fromId
+        rw [List.getElem?_append_right (by omega)] at h
+        have last : i = parents.length := by
+          have len := (List.getElem?_eq_some_iff.mp h).choose
+          simp at len
+          omega
+        simp [last] at h
+        subst p
+        right
+        omega
+
+theorem discovery_sound {edge : GraphStep} {root : DefinitionId}
+    {ids : List DefinitionId} {parents : List UInt64} (tree : Discovery edge root ids parents) :
+    ∀ key ∈ ids, ReachableId edge root key := by
+  induction tree with
+  | start => simpa using ReachableId.start (edge := edge) (root := root)
+  | step _ fromId link _ ih =>
+    intro key h
+    simp only [List.mem_append, List.mem_singleton] at h
+    rcases h with old | rfl
+    · exact ih _ old
+    · exact .link (ih _ (List.mem_of_getElem? fromId)) link
+
+structure Visited (edge : GraphStep) (root : DefinitionId) (b : Bfs)
+    (ids : List DefinitionId) (parents : List UInt64) : Prop where
+  columns : QueueColumns b ids parents
+  tree : Discovery edge root ids parents
+
+theorem root_visit (stop : FindResume) (edge : GraphStep) (root : DefinitionId) (b : Bfs) :
+    Visited edge root (runEnqueue stop (bfs_clear b).2 root GATE_NONE).2 [root] [GATE_NONE] := by
+  have insert := (enqueue_first (empty_queue b) (by simp) stop root GATE_NONE).2 (by simp)
+  exact ⟨insert.2, .start⟩
+
+theorem next_visit {edge : GraphStep} {root : DefinitionId} {b : Bfs}
+    {ids : List DefinitionId} {parents : List UInt64} (h : Visited edge root b ids parents)
+    (room : ids.length ≤ GATE_NONE.toNat) (stop : FindResume)
+    (parent : UInt64) {src dst : DefinitionId}
+    (fromId : ids[parent.toNat]? = some src) (link : edge src dst) :
+    let result := runEnqueue stop b dst parent
+    Sufficient (fun f => «enqueue$fuel» f b dst.pkg dst.item parent) result ∧
+    ∃ more previous, Visited edge root result.2 more previous ∧ ids <+: more ∧
+      (∀ key, key ∈ more ↔ key ∈ ids ∨ key = dst) ∧
+      (dst ∈ ids → result.2 = b) := by
+  have put := enqueue_first h.columns room stop dst parent
+  refine ⟨(emitted_enqueue stop b dst parent).2, ?_⟩
+  by_cases old : dst ∈ ids
+  · refine ⟨ids, parents, by rwa [put.1 old], by simp, ?_, put.1⟩
+    intro key
+    exact ⟨Or.inl, fun p => p.elim id (fun eq => eq.symm ▸ old)⟩
+  · exact ⟨ids ++ [dst], parents ++ [parent], ⟨(put.2 old).2, .step h.tree fromId link old⟩,
+      by simp, by simp, put.1⟩
+
+theorem queue_head {b : Bfs} {ids : List DefinitionId} {parents : List UInt64}
+    (columns : QueueColumns b ids parents) (room : ids.length ≤ GATE_NONE.toNat) (i : UInt64) :
+    (i < b.q.size.toUInt64 ↔ i.toNat < ids.length) ∧
+    ∀ src, ids[i.toNat]? = some src →
+      at_c b.q i = i ∧ at_c b.par_pkg i = src.pkg ∧ at_c b.par_item i = src.item := by
+  have fits := UInt64.toNat_lt GATE_NONE
+  have count : ids.length.toUInt64.toNat = ids.length :=
+    Nat.mod_eq_of_lt (show ids.length < 2^64 by omega)
+  rw [columns.queue, columns.packages, columns.items]
+  constructor
+  · simp [UInt64.lt_iff_toNat_lt, count]
+  · intro src h
+    obtain ⟨lt, eq⟩ := List.getElem?_eq_some_iff.mp h
+    refine ⟨?_, ?_, ?_⟩ <;> apply word_present <;> simp [lt, eq]
+
+theorem discovery_closed {edge : GraphStep} {root : DefinitionId} {ids : List DefinitionId}
+    {parents : List UInt64} (tree : Discovery edge root ids parents)
+    (closed : ∀ src ∈ ids, ∀ dst, edge src dst → dst ∈ ids) :
+    ∀ key, key ∈ ids ↔ ReachableId edge root key := by
+  intro key
+  refine ⟨discovery_sound tree key, ?_⟩
+  intro path
+  induction path with
+  | start => exact (discovery_order tree).2.2.1
+  | link _ link ih => exact closed _ ih _ link
+
+
+structure GraphDomain (edge : GraphStep) (root : DefinitionId) where
+  keys : List DefinitionId
+  start : root ∈ keys
+  target : ∀ src dst, edge src dst → dst ∈ keys
+  room : keys.length ≤ GATE_NONE.toNat
+
+theorem discovery_bound {edge : GraphStep} {root : DefinitionId} {ids : List DefinitionId}
+    {parents : List UInt64} (tree : Discovery edge root ids parents) (domain : GraphDomain edge root) :
+    ids.length ≤ domain.keys.length := by
+  apply (discovery_order tree).1.length_le_of_subset
+  intro key member
+  cases discovery_sound tree key member with
+  | start => exact domain.start
+  | link _ link => exact domain.target _ _ link
+
+def runChildren (stop : FindResume) (b : Bfs) (parent : UInt64) (children : List DefinitionId) : Bfs :=
+  children.foldl (fun state dst => (runEnqueue stop state dst parent).2) b
+
+theorem visit_children {edge : GraphStep} {root : DefinitionId} {b : Bfs}
+    {ids : List DefinitionId} {parents : List UInt64} (h : Visited edge root b ids parents)
+    (domain : GraphDomain edge root) (stop : FindResume) (parent : UInt64)
+    {src : DefinitionId} (fromId : ids[parent.toNat]? = some src)
+    (children : List DefinitionId) (links : ∀ dst ∈ children, edge src dst) :
+    ∃ more previous, Visited edge root (runChildren stop b parent children) more previous ∧
+      ids <+: more ∧ (∀ key, key ∈ more ↔ key ∈ ids ∨ key ∈ children) := by
+  induction children generalizing b ids parents with
+  | nil => exact ⟨ids, parents, h, by simp, by simp⟩
+  | cons dst rest ih =>
+    have room := Nat.le_trans (discovery_bound h.tree domain) domain.room
+    obtain ⟨_, more, previous, next, added, keys, _⟩ :=
+      next_visit h room stop parent fromId (links dst (by simp))
+    have kept : more[parent.toNat]? = some src := by
+      obtain ⟨tail, eq⟩ := added
+      rw [← eq, List.getElem?_append_left (List.getElem?_eq_some_iff.mp fromId).choose]
+      exact fromId
+    obtain ⟨final, rows, result, ext, allKeys⟩ :=
+      ih next kept (fun d hd => links d (by simp [hd]))
+    refine ⟨final, rows, result, added.trans ext, ?_⟩
+    intro key
+    rw [allKeys, keys, List.mem_cons, or_assoc]
+
+def Processed (edge : GraphStep) (ids : List DefinitionId) (head : Nat) : Prop :=
+  ∀ i < head, ∀ src, ids[i]? = some src → ∀ dst, edge src dst → dst ∈ ids
+
+theorem process_head {edge : GraphStep} {root : DefinitionId} {b : Bfs}
+    {ids : List DefinitionId} {parents : List UInt64} (h : Visited edge root b ids parents)
+    (domain : GraphDomain edge root) (stop : FindResume) (head : UInt64)
+    (done : Processed edge ids head.toNat)
+    {src : DefinitionId} (fromId : ids[head.toNat]? = some src)
+    (children : List DefinitionId) (links : ∀ dst, dst ∈ children ↔ edge src dst) :
+    let qi := at_c b.q head
+    let result := runChildren stop b qi children
+    qi = head ∧ ∃ more previous, Visited edge root result more previous ∧
+      Processed edge more (head + 1).toNat ∧
+      domain.keys.length - (head + 1).toNat < domain.keys.length - head.toNat := by
+  have size := discovery_bound h.tree domain
+  have room := Nat.le_trans size domain.room
+  have pos := (List.getElem?_eq_some_iff.mp fromId).choose
+  have live := (queue_head h.columns room head).1.mpr pos
+  have qi := ((queue_head h.columns room head).2 src fromId).1
+  obtain ⟨more, previous, result, ext, keys⟩ :=
+    visit_children h domain stop head fromId children (fun dst => (links dst).mp)
+  simp only [qi, index_next live]
+  refine ⟨trivial, more, previous, result, ?_, by omega⟩
+  intro i bound origin hi dst link
+  obtain ⟨tail, eq⟩ := ext
+  rw [← eq, List.getElem?_append_left (by omega)] at hi
+  apply (keys dst).mpr
+  by_cases last : i = head.toNat
+  · rw [last, fromId] at hi
+    cases hi
+    exact Or.inr ((links dst).mpr link)
+  · exact Or.inl (done i (by omega) origin hi dst link)
+
+theorem queue_complete {edge : GraphStep} {root : DefinitionId} {b : Bfs}
+    {ids : List DefinitionId} {parents : List UInt64} (h : Visited edge root b ids parents)
+    (domain : GraphDomain edge root) (head : UInt64)
+    (done : Processed edge ids head.toNat) (exit : ¬ head < b.q.size.toUInt64) :
+    ∀ key, key ∈ ids ↔ ReachableId edge root key := by
+  have room := Nat.le_trans (discovery_bound h.tree domain) domain.room
+  rw [(queue_head h.columns room head).1] at exit
+  apply discovery_closed h.tree
+  intro src member dst link
+  obtain ⟨i, present⟩ := List.mem_iff_getElem?.mp member
+  have pos := (List.getElem?_eq_some_iff.mp present).choose
+  exact done i (by omega) src present dst link
+
+abbrev Children := DefinitionId → List DefinitionId
+def childStep (children : Children) : GraphStep := fun src dst => dst ∈ children src
+
+-- Iterate the emitted queue updates. The caller supplies the successor
+-- lists. Computing those lists from graph memory is a separate obligation.
+def visitQueue (stop : FindResume) (children : Children) : Nat → UInt64 → Bfs → Bfs
+  | 0, _, b => b
+  | k + 1, head, b =>
+    if head < b.q.size.toUInt64 then
+      let i := at_c b.q head
+      let src := DefinitionId.mk (at_c b.par_pkg i) (at_c b.par_item i)
+      visitQueue stop children k (head + 1) (runChildren stop b i (children src))
+    else b
+
+theorem visit_closure {children : Children} {root : DefinitionId} {b : Bfs}
+    {ids : List DefinitionId} {parents : List UInt64} (h : Visited (childStep children) root b ids parents)
+    (domain : GraphDomain (childStep children) root) (stop : FindResume) (head : UInt64)
+    (done : Processed (childStep children) ids head.toNat)
+    (rounds : Nat) (enough : domain.keys.length - head.toNat < rounds) :
+    let result := visitQueue stop children rounds head b
+    ∃ final previous, Visited (childStep children) root result final previous ∧
+      ∀ key, key ∈ final ↔ ReachableId (childStep children) root key := by
+  induction rounds generalizing b ids parents head with
+  | zero => omega
+  | succ k ih =>
+    simp only [visitQueue]
+    split
+    · rename_i live
+      have room := Nat.le_trans (discovery_bound h.tree domain) domain.room
+      have pos := (queue_head h.columns room head).1.mp live
+      let src := ids[head.toNat]
+      have fromId : ids[head.toNat]? = some src := List.getElem?_eq_getElem pos
+      obtain ⟨queue, pkg, item⟩ := (queue_head h.columns room head).2 src fromId
+      obtain ⟨_, more, previous, next, processed, smaller⟩ :=
+        process_head h domain stop head done fromId (children src) (fun _ => Iff.rfl)
+      rw [queue, pkg, item]
+      rw [queue] at next
+      exact ih next (head + 1) processed (by omega)
+    · rename_i exit
+      exact ⟨ids, parents, h, queue_complete h domain head done exit⟩
+
+noncomputable def fuelChildren (f : Nat) (parent : UInt64) : List DefinitionId → Bfs → Option Bfs
+  | [], b => some b
+  | child :: rest, b => do
+    let result ← «enqueue$fuel» f b child.pkg child.item parent
+    fuelChildren f parent rest result.2
+
+theorem children_ready (stop : FindResume) (parent : UInt64) (children : List DefinitionId) (b : Bfs) :
+    Sufficient (fun f => fuelChildren f parent children b) (runChildren stop b parent children) := by
+  induction children generalizing b with
+  | nil => exact ⟨0, fun _ _ => rfl⟩
+  | cons child rest ih =>
+    obtain ⟨start, visit⟩ := (emitted_enqueue stop b child parent).2
+    obtain ⟨later, tail⟩ := ih (runEnqueue stop b child parent).2
+    refine ⟨start + later, ?_⟩
+    intro f enough
+    have found := visit f (by omega)
+    simp only [fuelChildren, found, Option.bind_eq_bind, Option.bind_some]
+    exact tail f (by omega)
+
+noncomputable def fuelQueue (f : Nat) (children : Children) : Nat → UInt64 → Bfs → Option Bfs
+  | 0, _, b => some b
+  | k + 1, head, b => do
+    if head < b.q.size.toUInt64 then
+      let i := at_c b.q head
+      let src := DefinitionId.mk (at_c b.par_pkg i) (at_c b.par_item i)
+      let next ← fuelChildren f i (children src) b
+      fuelQueue f children k (head + 1) next
+    else return b
+
+theorem queue_ready (stop : FindResume) (children : Children) (rounds : Nat) (head : UInt64) (b : Bfs) :
+    Sufficient (fun f => fuelQueue f children rounds head b)
+      (visitQueue stop children rounds head b) := by
+  induction rounds generalizing head b with
+  | zero => exact ⟨0, fun _ _ => rfl⟩
+  | succ k ih =>
+    by_cases live : head < b.q.size.toUInt64
+    · let i := at_c b.q head
+      let src := DefinitionId.mk (at_c b.par_pkg i) (at_c b.par_item i)
+      obtain ⟨start, visit⟩ := children_ready stop i (children src) b
+      obtain ⟨later, tail⟩ := ih (head + 1) (runChildren stop b i (children src))
+      refine ⟨start + later, ?_⟩
+      intro f enough
+      have found := visit f (by omega)
+      simp only [fuelQueue, visitQueue, live, ↓reduceIte, Option.bind_eq_bind]
+      dsimp only at found
+      erw [found]
+      exact tail f (by omega)
+    · refine ⟨0, ?_⟩
+      intro f _
+      simp only [fuelQueue, visitQueue, live, ↓reduceIte]
+      rfl
+
+theorem enqueue_closure (children : Children) (root : DefinitionId)
+    (domain : GraphDomain (childStep children) root) (stop : FindResume) (b : Bfs)
+    (rounds : Nat) (enough : domain.keys.length < rounds) :
+    let initial := (runEnqueue stop (bfs_clear b).2 root GATE_NONE).2
+    let result := visitQueue stop children rounds 0 initial
+    Sufficient (fun f => do
+      let first ← «enqueue$fuel» f (bfs_clear b).2 root.pkg root.item GATE_NONE
+      fuelQueue f children rounds 0 first.2) result ∧
+    ∃ ids parents, QueueColumns result ids parents ∧ ids.Nodup ∧
+      (∀ i p, parents[i]? = some p → (i = 0 ∧ p = GATE_NONE) ∨ p.toNat < i) ∧
+      ∀ key, key ∈ ids ↔ ReachableId (childStep children) root key := by
+  constructor
+  · obtain ⟨initial, visit⟩ := (emitted_enqueue stop (bfs_clear b).2 root GATE_NONE).2
+    obtain ⟨later, run⟩ := queue_ready stop children rounds 0
+      (runEnqueue stop (bfs_clear b).2 root GATE_NONE).2
+    refine ⟨initial + later, ?_⟩
+    intro f enough
+    have found := visit f (by omega)
+    simp only [found, Option.bind_eq_bind, Option.bind_some]
+    exact run f (by omega)
+  have start := root_visit stop (childStep children) root b
+  obtain ⟨ids, parents, final, allKeys⟩ := visit_closure start domain stop 0
+    (by intro i lt; simp at lt) rounds (by simpa)
+  obtain ⟨unique, _, _, order⟩ := discovery_order final.tree
+  exact ⟨ids, parents, final.columns, unique, order, allKeys⟩
+
+def graphTarget : GraphEdge → Option DefinitionId
+  | .call callee => some callee
+  | .handler _ handler => some handler
+  | .unresolved _ => none
+
+def graphChildren (nodes : List NodeRow) (src : DefinitionId) : List DefinitionId :=
+  match nodes.find? (fun n => sameDefinition src n.id) with
+  | none => []
+  | some row => row.edges.filterMap graphTarget
+
+def graphTargets (nodes : List NodeRow) : List DefinitionId :=
+  nodes.flatMap (fun row => row.edges.filterMap graphTarget)
+
+def graphDomain (nodes : List NodeRow) (root : DefinitionId)
+    (room : (graphTargets nodes).length < GATE_NONE.toNat) :
+    GraphDomain (childStep (graphChildren nodes)) root where
+  keys := root :: graphTargets nodes
+  start := by simp
+  target := by
+    intro src dst link
+    unfold childStep graphChildren at link
+    split at link
+    · contradiction
+    · rename_i row first
+      exact List.mem_cons_of_mem _ (List.mem_flatMap.mpr ⟨row, List.mem_of_find?_eq_some first, link⟩)
+  room := room
+
+theorem graph_visits (nodes : List NodeRow) (root : DefinitionId)
+    (room : (graphTargets nodes).length < GATE_NONE.toNat)
+    (stop : FindResume) (b : Bfs) :
+    let rounds := (graphDomain nodes root room).keys.length + 1
+    let initial := (runEnqueue stop (bfs_clear b).2 root GATE_NONE).2
+    let result := visitQueue stop (graphChildren nodes) rounds 0 initial
+    Sufficient (fun f => do
+      let first ← «enqueue$fuel» f (bfs_clear b).2 root.pkg root.item GATE_NONE
+      fuelQueue f (graphChildren nodes) rounds 0 first.2) result ∧
+    ∃ ids parents, QueueColumns result ids parents ∧ ids.Nodup ∧
+      (∀ i p, parents[i]? = some p → (i = 0 ∧ p = GATE_NONE) ∨ p.toNat < i) ∧
+      ∀ key, key ∈ ids ↔ ReachableId (childStep (graphChildren nodes)) root key :=
+  enqueue_closure _ root (graphDomain nodes root room) stop b _ (Nat.lt_succ_self _)
+
 end Vesper.ForgeCorrespondence

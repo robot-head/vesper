@@ -397,6 +397,34 @@ use @vesper/egraph::arena::{
     arena_declarations, arena_word, check_arena_bump, check_arena_install, check_arena_pattern
 };
 use @vesper/egraph::tail_arena::{checked_candidate, checked_proposal, fuse_tail_arena, search_arena};
+use @vesper/egraph::graph::{egraph_new};
+
+// Congruence makes new work during rebuilding. Merging two leaves
+// merges equal unary parents and their parents on the same pending stack.
+fn graph_rebuild() -> bool {
+    let mut arity = ChunkSeq::new[u8]();
+    arity.push(0);
+    arity.push(1);
+    arity.push(2);
+    let mut graph = egraph_new(in arity);
+    if graph.rebuild() != 0 || graph.live_count() != 0 { return false; }
+    let left = graph.add(0, -1, 0, 0);
+    let right = graph.add(0, 1, 0, 0);
+    let a = graph.add(1, 0, left, 0);
+    let b = graph.add(1, 0, right, 0);
+    let p = graph.add(2, 0, a, left);
+    let q = graph.add(2, 0, b, right);
+    let other = graph.add(2, 0, left, a);
+    if !graph.union(left, right) || graph.rebuild() != 2 { return false; }
+    if graph.find(a) != graph.find(b) || graph.find(p) != graph.find(q)
+        || graph.find(p) == graph.find(other) || graph.live_count() != 4 {
+        return false;
+    }
+    let edge = graph.class_start(graph.find(p));
+    graph.node_op(edge) == 2 && graph.node_child(edge, 0) == graph.find(a)
+        && graph.node_child(edge, 1) == graph.find(left)
+        && graph.rebuild() == 0
+}
 
 fn matches_handler(kind: u8, binder: u8, present: bool, label: u32, args: u64) -> bool {
     let selected = arena_handler(
@@ -444,6 +472,7 @@ fn decoded(
 }
 
 fn plan_probe() -> bool {
+    if !graph_rebuild() { return false; }
     let mut ops = ChunkSeq::new[u32]();
     let mut data = ChunkSeq::new[i64]();
     let mut lhs = ChunkSeq::new[u32]();
