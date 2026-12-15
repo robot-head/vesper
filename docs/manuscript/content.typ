@@ -15121,6 +15121,8 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The adapter checks cover the shared exit branch and the fresh cancellation path. Removing the recording call or the fresh cancellation handoff breaks decoding. The three exit codes come from the Rust ABI.],
   [#_matrix-citations("", "QueueCorrespondence", "Vesper.TaskExit", "routes", "exit_history", "cancelled_or_failed", chapter: 1)],
   [Whenever the task holds the lease at exit, a successful status permits a claim only after the batch drains and without delivered cancellation. A typed failure or cancellation completes the join but detaches the lease. Connecting all generated paths to this handler remains open.],
+  [#_matrix-citations("", "QueueCorrespondence", "Vesper.TaskExit", "answers_agree", "terminals_keep", "answers_live", "scheduled_exit", chapter: 1)],
+  [For every representable queue history from the projected transitions, any selection by owner gives the same resume notices as reading the answers directly. Scope state may vary at each answer and terminal reports may arrive between any two answers. The resulting cancellation and drain conditions determine the exit action.],
   [#_matrix-citations("", "Fission", "VesperProofs.Fission", "reaches", "posted_step", "outstanding", "handoff", "corrupt_return", chapter: 1)],
   [For the linked AArch64 batch worker, Lean checks normal return and both cancellation cuts. The worker either runs cleanup inline or posts a packet with one or two tickets. Given an admitted packet on the ring, the poll guard permits the linked step only once every ticket has a terminal result.],
 )

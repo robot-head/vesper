@@ -2,6 +2,17 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 scheduler answers and exit decisions (#7802)
+
+**Owner review requested** for the matrix and tracker. Repeating the
+focused queue and native replay below with `scheduled_exit` passed
+78 claims and 2,226 constants under the same three axioms. The focused
+`aspect manuscript test` also passed. This composes the emitted ready
+queue with dispatch validation and exit handling for every representable
+history of the projected transitions. It allows arbitrary terminal lists
+between answers. Deriving the transitions and terminal reports from
+each driver and every generated program is still open.
+
 ## Chapter 1 cross-target allocator schedules (#7802)
 
 **Owner review requested** for the matrix and tracker. Focused replay
