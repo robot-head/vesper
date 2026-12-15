@@ -46,6 +46,10 @@ fn text(payload: &(dyn Any + Send)) -> String {
         .unwrap_or_default()
 }
 
+fn text_of<T: std::fmt::Debug>(joined: thread::Result<T>) -> String {
+    format!("{:?}", joined.map_err(|p| text(&*p)))
+}
+
 fn deep(depth: usize) -> usize {
     let frame = [depth as u8; FRAME_BYTES];
     black_box(&frame);
@@ -110,6 +114,24 @@ macro_rules! scenarios {
                 });
             });
             seen.push(format!("nested {}", nested.load(SeqCst)));
+            // A scoped thread joins a child that panics, after the scope has
+            // started waiting for it: handled, so the scope returns normally.
+            if i % UNJOINED_PANIC_EVERY == 0 {
+                let caught = panic::catch_unwind(AssertUnwindSafe(|| {
+                    $m::scope(|scope| {
+                        let _ = $m::spawn_scoped(scope, "pulse-joiner".into(), move || {
+                            let doomed =
+                                $m::spawn_scoped(scope, "pulse-doomed".into(), move || -> u64 {
+                                    panic!("doomed {i}")
+                                })
+                                .expect("a scoped thread");
+                            thread::sleep(Duration::from_millis(5));
+                            text_of(doomed.join())
+                        });
+                    })
+                }));
+                seen.push(format!("joined child {:?}", caught.map_err(|p| text(&*p))));
+            }
             // A panic in the scope's own body still joins its threads.
             if i % BODY_PANIC_EVERY == 0 {
                 let ran = AtomicU64::new(0);
@@ -278,4 +300,17 @@ fn abba_threads() {
             analysis.decision
         );
     }
+}
+
+/// `RUST_MIN_STACK` sets the stack as `std` does: a number is kept, raised to
+/// the platform minimum and a page multiple; anything else is the default.
+#[test]
+fn stack_follows_rust_min_stack() {
+    const EIGHT_MIB: u64 = 8 * 1024 * 1024;
+    assert_eq!(port::stack_for(None), 2 * 1024 * 1024);
+    assert_eq!(port::stack_for(Some("junk")), 2 * 1024 * 1024);
+    assert_eq!(port::stack_for(Some("8388608")), EIGHT_MIB);
+    assert_eq!(port::stack_for(Some("1")), 64 * 1024);
+    assert_eq!(port::stack_for(Some("0")), 64 * 1024);
+    assert_eq!(port::stack_for(Some("100001")), 102_400);
 }

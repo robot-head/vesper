@@ -31,14 +31,28 @@ const NAME_BYTES: usize = 15;
 /// The bytes of a name's first word.
 const WORD_BYTES: usize = 8;
 
-/// The stack for a new thread: `RUST_MIN_STACK` if it is set to a number, as
-/// `std::thread::Builder` does (read once), else `STACK_BYTES`.
+/// The least stack asked of `pthread_attr_setstacksize`, above any platform's
+/// `PTHREAD_STACK_MIN`, which refuses less with `EINVAL`.
+const MIN_STACK_BYTES: u64 = 64 * 1024;
+/// The unit a stack size is rounded up to.
+const STACK_ALIGN: u64 = 4096;
+
+/// The stack for a thread when `RUST_MIN_STACK` is `setting`: that number
+/// raised to the platform minimum and a page multiple, as `std` does, or
+/// `STACK_BYTES` when it is not a number.
+pub(super) fn stack_for(setting: Option<&str>) -> u64 {
+    let wanted = setting
+        .and_then(|text| text.parse::<u64>().ok())
+        .unwrap_or(STACK_BYTES);
+    wanted.max(MIN_STACK_BYTES).next_multiple_of(STACK_ALIGN)
+}
+
+/// The stack for a new thread, from `RUST_MIN_STACK` (read once).
 fn stack_bytes() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
     *BYTES.get_or_init(|| {
-        std::env::var_os(MIN_STACK_VAR)
-            .and_then(|value| value.to_str().and_then(|text| text.parse::<u64>().ok()))
-            .unwrap_or(STACK_BYTES)
+        let setting = std::env::var_os(MIN_STACK_VAR);
+        stack_for(setting.as_deref().and_then(|value| value.to_str()))
     })
 }
 
@@ -132,6 +146,8 @@ struct Started {
     handle: u64,
     /// Taken by whoever joins the thread, its handle or the scope.
     claimed: AtomicBool,
+    /// Set when a handle's join took the thread's panic.
+    taken: AtomicBool,
     panicked: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
 }
@@ -162,7 +178,7 @@ pub(crate) struct ScopedJoinHandle<'scope, T> {
 impl<T> ScopedJoinHandle<'_, T> {
     /// Wait for the thread and return what it returned or its panic.
     pub(crate) fn join(self) -> thread::Result<T> {
-        if self.started.claimed.swap(true, SeqCst) {
+        let result = if self.started.claimed.swap(true, SeqCst) {
             // The scope is already joining it.
             await_finished(&self.started.finished);
             lock(&self.packet.result)
@@ -170,7 +186,11 @@ impl<T> ScopedJoinHandle<'_, T> {
                 .expect("a finished thread left no result")
         } else {
             finish(self.started.handle, &self.packet)
+        };
+        if result.is_err() {
+            self.started.taken.store(true, SeqCst);
         }
+        result
     }
 }
 
@@ -187,20 +207,25 @@ where
     let result = panic::catch_unwind(AssertUnwindSafe(|| f(&scope)));
     // A thread can start more threads until it finishes, so take them one at
     // a time until none is left, each one finished first.
-    let mut panicked = false;
+    let mut all = Vec::new();
     loop {
         // The lock is not held while joining: the thread may start more.
         let next = lock(&scope.started).pop();
         let Some(thread) = next else { break };
         if thread.claimed.swap(true, SeqCst) {
-            // Its handle is joining it and takes any panic.
+            // Its handle is joining it.
             await_finished(&thread.finished);
         } else {
             let errno = port::pool_thread_join(thread.handle);
             assert_eq!(errno, 0, "pthread_join failed with errno {errno}");
-            panicked |= thread.panicked.load(SeqCst);
         }
+        all.push(thread);
     }
+    // Every thread has finished, so every explicit join has taken its panic or
+    // never will.
+    let panicked = all
+        .iter()
+        .any(|thread| thread.panicked.load(SeqCst) && !thread.taken.load(SeqCst));
     match result {
         Err(payload) => panic::resume_unwind(payload),
         Ok(_) if panicked => panic!("a scoped thread panicked"),
@@ -224,6 +249,7 @@ where
     let started = Arc::new(Started {
         handle,
         claimed: AtomicBool::new(false),
+        taken: AtomicBool::new(false),
         panicked: Arc::clone(&packet.panicked),
         finished: Arc::clone(&packet.finished),
     });
