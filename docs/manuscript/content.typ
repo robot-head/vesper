@@ -15093,6 +15093,12 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [For the task transitions considered here, admission checks the operation before issuing a yield or a read. A submission error returns the original task. Cancellation preserves the pending operation and the reference to its scope.],
   [#_evidence("QueueCorrespondence", "issued_history", "terminal_owner", "stale_completion")],
   [For every such history, dispatch receives a matching event for every answer, with the current cancellation state of its own scope. A stale ID at a reused slot leaves all later answers unchanged. Deriving the input transitions from each driver and proving the actual storage and executable mappings remain open.],
+  [#_matrix-citations("", "QueueCorrespondence", "Vesper.TaskExit", "project_holder", "available", "retained_waits", chapter: 1)],
+  [For the projected history, the last unresolved fault keeps the lease with the recovery owner. Terminal reports and cancellation acknowledgements cannot recover it.],
+  [#_matrix-citations("", "QueueCorrespondence", "Vesper.TaskExit", "handler_decoded", "missing_record", "missing_cancel", "distinct_codes", chapter: 1)],
+  [The adapter checks cover the shared exit branch and the fresh cancellation path. Removing the recording call or the fresh cancellation handoff breaks decoding. The three exit codes come from the Rust ABI.],
+  [#_matrix-citations("", "QueueCorrespondence", "Vesper.TaskExit", "routes", "exit_history", "cancelled_or_failed", chapter: 1)],
+  [Whenever the task holds the lease at exit, a successful status permits a claim only after the batch drains and without delivered cancellation. A typed failure or cancellation completes the join but detaches the lease. Connecting all generated paths to this handler remains open.],
   [#_matrix-citations("", "Fission", "VesperProofs.Fission", "reaches", "posted_step", "outstanding", "handoff", "corrupt_return", chapter: 1)],
   [For the linked AArch64 batch worker, Lean checks normal return and both cancellation cuts. The worker either runs cleanup inline or posts a packet with one or two tickets. Given an admitted packet on the ring, the poll guard permits the linked step only once every ticket has a terminal result.],
 )

@@ -434,9 +434,7 @@ impl Resume for NativeTask {
         };
         match (state, event) {
             (State::Fresh(fiber), Event::Start) if cancel => {
-                let e = fiber.cancel();
-                self.record_exit(&e);
-                Step::Complete(encode_exit(&e))
+                self.step(Outcome::Exited(fiber.cancel()))
             }
             (State::Fresh(fiber), Event::Start) => {
                 let outcome = fiber.start();

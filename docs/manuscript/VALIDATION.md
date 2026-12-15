@@ -2,6 +2,34 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 shared native exit handler (#7802)
+
+**Owner review requested** for the matrix and tracker edits. Gap 12
+remains open for generated control flow and scheduler correspondence.
+Fresh cancellation joins the same recording branch as other exits. The
+decoder checks five Rust methods after removing whole comment lines and
+splitting at whitespace. It recognizes this implementation's exit branch,
+not arbitrary Rust. The history argument quantifies over all projected
+notifications, typed flags and ABI status words.
+
+- `cargo +1.100.0 test -j 2 --locked -p vesper-fiber-abi -- --test-threads=1 --nocapture`
+  passed with the Stage 2 port builder, including 15 lifecycle tests.
+  These cover cancellation before start and typed and untyped failures
+  after a submission error.
+- With the CLI built at `2e5c6de5b`, the focused queue extraction and
+  dependency audit described below passed. Native `proof-audit` replayed
+  74 claims over 2,204 constants. The only axioms were `propext`,
+  `Classical.choice` and `Quot.sound`. For full regeneration run
+  `aspect manuscript chapter-one` with the five inputs documented below.
+- `aspect manuscript bootstrap-evidence` passed on the earlier
+  `7b2cbc2ba` snapshot in 26m35s. The CLI SHA-256 was
+  `d1c2aecd9511d26b1901fbab10aa5ce5a1a95c9f4467ba0066158d1ba9ed9603`.
+  This run predates the CLIF and native exit changes.
+- Through `2be98ab7f`, both Vesper format passes, handwritten Rust
+  formatting, Clippy, automation policy and Bazel package query passed.
+  Stage 2 lint returned success for 105 files, with 98 partial reports
+  and 3,018 diagnostics. This does not establish complete lint coverage.
+
 ## Chapter 1 completion identity (#7802)
 
 **Owner review requested** for the matrix and review records. The shared

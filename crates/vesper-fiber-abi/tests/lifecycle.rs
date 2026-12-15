@@ -443,9 +443,42 @@ fn clean_shutdown_of_an_idle_runtime_and_spawn_after_cancel() {
         Some(dev_null()),
     );
     let drained = rt.drain(4, false).unwrap();
+    assert_eq!(drained.records.len(), 1);
+    assert_eq!(drained.completed.len(), 1);
+    assert_eq!(drained.completed[0].status, exit::CANCELLED);
+    assert!(drained.failures.is_empty());
     assert_eq!(drained.records[0].fiber_id, late);
     assert_eq!(drained.records[0].cancelled, Some(CancelPoint::BeforeStart));
     assert_eq!(unsafe { *clock }, 0);
+}
+
+#[test]
+fn typed_and_untyped_failures_each_record_one_exit_before_routing() {
+    let (jit, evidence, _) = setup();
+    for typed in [false, true] {
+        let mut rt = NativeRuntime::new(DelayedDriver {
+            fail_submit: 1,
+            ..Default::default()
+        });
+        let fiber = jit.spawn_pulse_read(1, evidence.clone()).unwrap();
+        let id = if typed {
+            rt.spawn_fallible(fiber, Some(dev_null()))
+        } else {
+            rt.spawn(fiber, Some(dev_null()))
+        };
+        let drained = rt.drain(16, false).unwrap();
+        assert_eq!(drained.records.len(), 1);
+        let record = &drained.records[0];
+        assert_eq!(record.fiber_id, id);
+        assert_eq!(record.status, exit::FAILED);
+        assert_eq!(record.cancelled, None);
+        assert_eq!(drained.failures.len(), usize::from(!typed));
+        assert_eq!(drained.completed.len(), usize::from(typed));
+        if typed {
+            assert_eq!(drained.completed[0].status, record.status);
+            assert_eq!(drained.completed[0].result, record.result);
+        }
+    }
 }
 
 #[test]

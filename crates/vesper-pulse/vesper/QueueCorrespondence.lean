@@ -1187,3 +1187,182 @@ theorem stale_completion (tags : Operation → UInt32) (book : Book α σ β)
   simp [drive,issue,reject_mismatch book token id r stored wrong]
 
 end Vesper.QueueCorrespondence
+
+namespace Vesper.TaskExit
+open FiberLease.Worker
+
+-- Among pre-exit observations, only a fault or a recovery changes
+-- which side holds the lease. Completion notifications cannot recover it.
+def active (prior : Bool) : List Notice → Bool
+  | [] => prior
+  | .fault :: ns => active false ns
+  | .recover :: ns => active true ns
+  | _ :: ns => active prior ns
+
+def holder (present : Bool) : Owner := if present then .task else .retained
+
+theorem project_holder (p : Policy) (c : Cleanup) (prev : Option CancelPoint)
+    (ns : List Notice) (s : Cell) (present : Bool) (h : s.owner = holder present) :
+    (run p s (project c prev ns)).owner = holder (active present ns) := by
+  induction ns generalizing prev s present with
+  | nil => exact h
+  | cons event ns ih =>
+    cases event with
+    | terminal done => exact ih prev (advance p s (.terminal done)) present h
+    | acknowledge => exact ih prev (advance p s .acknowledge) present h
+    | fault =>
+      apply ih prev (advance p s .fault) false
+      cases present <;> simp [advance, action, after, h, holder]
+    | recover =>
+      apply ih prev (advance p s .recover) true
+      cases present <;> simp [advance, action, after, h, holder]
+    | resume a =>
+      simp only [project, active]
+      split
+      · exact ih (some a.point) (advance p s .cancel) present h
+      · exact ih prev s present h
+
+theorem available (epoch n : Nat) (ns : List Notice) :
+    (run guards (fresh epoch n) (project cleanup none ns)).owner = .task ↔ active true ns := by
+  rw [project_holder guards cleanup none ns _ true rfl]
+  cases active true ns <;> simp [holder]
+
+theorem retained_waits (epoch n : Nat) (ns : List Notice) (done : Bool)
+    (retained : active true ns = false) :
+    action guards (run guards (fresh epoch n) (project cleanup none ns)) (.exit done) = .wait := by
+  simp [action, project_holder guards cleanup none ns (fresh epoch n) true rfl, retained, holder]
+
+
+inductive Route where
+  | complete | failed
+  deriving DecidableEq
+
+structure Handler where
+  normal : Route
+  typed : Route
+  untyped : Route
+  unknown : Route
+  deriving DecidableEq
+
+def parseRoute : String → Option Route
+  | "Step::Complete(encode_exit(&e))," => some .complete
+  | "Step::Failed(format!(" => some .failed
+  | _ => none
+
+def parseHandler (bodies : List (List String)) : Option Handler := do
+  let [step, resume, scope, forward, cancel] := bodies | none
+  guard (resume == ["mut", "self,", "event:", "Event)", "->", "Step<Self>", "{", "let", "Some(state)", "=",
+    "self.state.take()", "else", "{", "return", "Step::Failed(\"native", "task", "resumed",
+    "without", "a", "fiber\".into());", "};", "let", "(event,", "cancel)", "=", "match",
+    "self.validate_resume(&state,", "event)", "{", "Ok(pair)", "=>", "pair,", "Err(reason)",
+    "=>", "return", "self.fault(state,", "reason.into()),", "};", "match", "(state,", "event)",
+    "{", "(State::Fresh(fiber),", "Event::Start)", "if", "cancel", "=>", "{",
+    "self.step(Outcome::Exited(fiber.cancel()))", "}", "(State::Fresh(fiber),",
+    "Event::Start)", "=>", "{", "let", "outcome", "=", "fiber.start();", "self.step(outcome)",
+    "}", "(State::Parked(k),", "Event::Yield)", "if", "cancel", "=>", "{", "let", "outcome",
+    "=", "k.cancel();", "self.step(outcome)", "}", "(State::Parked(k),", "Event::Yield)", "=>",
+    "{", "let", "r", "=", "Resumption::value(k.request().evidence,", "0);",
+    "self.resume_or_fault(k,", "r)", "}", "(State::Parked(k),", "Event::Io(io))", "if",
+    "cancel", "=>", "{", "self.file", "=", "Some(io.file);", "drop(io.buffer);", "let",
+    "outcome", "=", "k.cancel();", "self.step(outcome)", "}", "(State::Parked(mut", "k),",
+    "Event::Io(io))", "=>", "{", "let", "r", "=", "self.io_resumption(&mut", "k,", "io);",
+    "self.resume_or_fault(k,", "r)", "}", "_", "=>", "unreachable!(\"validate_resume",
+    "returned", "a", "mismatched", "event\"),", "}"])
+  guard (scope == ["&self)", "->", "bool", "{", "self.scope.as_ref().is_some_and(|s|", "s.borrow().cancelled)"])
+  guard (forward == ["self,", "k:", "Parked,", "r:", "Resumption)", "->", "Step<Self>", "{", "match",
+    "k.resume(r)", "{", "Ok(outcome)", "=>", "self.step(outcome),", "Err(rejected)", "=>", "{",
+    "let", "reason", "=", "format!(\"native", "resume", "rejected:", "{}\",",
+    "rejected.error);", "self.fault(State::Parked(rejected.continuation),", "reason)", "}", "}"])
+  guard (cancel == ["{", "debug_assert_eq!(self.state(),", "FiberState::Created);", "Exit", "{", "fiber_id:",
+    "self.id(),", "status:", "exit::CANCELLED,", "result:", "0,", "data:",
+    "self.data.bytes().to_vec(),", "parks:", "0,", "data_relocations:",
+    "self.data.relocations(),", "}"])
+  let "mut" :: "self," :: "mut" :: "outcome:" :: "Outcome)" :: "->" :: "Step<Self>" :: "{" ::
+    "loop" :: "{" :: "let" :: "k" :: "=" :: "match" :: "outcome" :: "{" ::
+    "Outcome::Exited(e)" :: "=>" :: "{" :: "self.record_exit(&e);" :: "return" :: "match" ::
+    "e.status" :: "{" :: "exit::COMPLETE" :: "|" :: "exit::CANCELLED" :: "=>" :: normal ::
+    "exit::FAILED" :: "if" :: "self.typed_failures" :: "=>" :: typed :: "exit::FAILED" ::
+    "=>" :: untyped :: "\"native" :: "fiber" :: "{}" :: "failed" :: "with" :: "code" ::
+    "{}\"," :: "e.fiber_id," :: "e.result" :: "))," :: "other" :: "=>" :: unknown :: rest := step | none
+  guard (rest == ["\"native", "fiber", "{}", "violated", "the", "ABI", "(status", "{other})\",",
+    "e.fiber_id", ")),", "};", "}", "Outcome::Parked(k)", "=>", "k,", "};", "let", "request",
+    "=", "k.request();", "let", "immediate", "=", "match", "request.op", "{", "OP_YIELD", "=>",
+    "{", "self.state", "=", "Some(State::Parked(k));", "return", "Step::Yield(self);", "}",
+    "OP_READ", "if", "request.arg0", ">", "MAX_READ", "=>",
+    "Resumption::error(request.evidence,", "EINVAL),", "OP_READ", "=>", "match",
+    "self.file.take()", "{", "Some(file)", "=>", "{", "let", "len", "=", "request.arg0", "as",
+    "usize;", "if", "let", "Err(code)", "=", "destination(&k,", "len)", "{", "self.file", "=",
+    "Some(file);", "Resumption::error(request.evidence,", "code)", "}", "else", "{", "let",
+    "offset", "=", "self.read_offset;", "self.state", "=", "Some(State::Parked(k));", "return",
+    "Step::Io(Request", "{", "file,", "buffer:", "vec![0;", "len],", "continuation:", "self,",
+    "operation:", "Operation::Read,", "offset,", "});", "}", "}", "None", "=>",
+    "Resumption::error(request.evidence,", "EBADF),", "},", "_", "=>",
+    "Resumption::error(request.evidence,", "ENOSYS),", "};", "outcome", "=", "match",
+    "k.resume(immediate)", "{", "Ok(o)", "=>", "o,", "Err(rejected)", "=>", "{", "let",
+    "reason", "=", "format!(\"native", "resume", "rejected:", "{}\",", "rejected.error);",
+    "return", "self.fault(State::Parked(rejected.continuation),", "reason);", "}", "};", "}"])
+  return ⟨← parseRoute normal, ← parseRoute typed, ← parseRoute untyped, ← parseRoute unknown⟩
+
+def handler : Handler := ⟨.complete, .complete, .failed, .failed⟩
+
+theorem handler_decoded : parseHandler taskBodies = some handler := by decide +kernel
+
+theorem missing_record :
+    parseHandler (taskBodies.map (·.erase "self.record_exit(&e);")) = none := by decide +kernel
+
+theorem missing_cancel :
+    parseHandler (taskBodies.map (·.erase "self.step(Outcome::Exited(fiber.cancel()))")) = none := by
+  decide +kernel
+
+def Handler.route (h : Handler) (typed : Bool) (status : UInt64) : Route :=
+  if status = completeCode ∨ status = cancelledCode then h.normal
+  else if status = failedCode then if typed then h.typed else h.untyped
+  else h.unknown
+
+theorem routes (typed : Bool) (status : UInt64) :
+    handler.route typed status = .complete ↔
+      status = completeCode ∨ status = cancelledCode ∨ status = failedCode ∧ typed := by
+  unfold Handler.route handler
+  simp only
+  grind
+
+theorem distinct_codes : failedCode ≠ completeCode ∧ cancelledCode ≠ completeCode ∧
+    failedCode ≠ cancelledCode := by decide +kernel
+
+-- The return route is selected only after the handler has recorded
+-- the exit. A typed failure can therefore complete its join without
+-- claiming successful cleanup.
+def Handler.finish (h : Handler) (typed : Bool) (status : UInt64)
+    (c : Cleanup) (p : Policy) (s : Cell) : Action × Route :=
+  (c.recordExit p completeCode status s.cancelled s.tickets.remaining, h.route typed status)
+
+theorem exit_history (epoch n : Nat) (ns : List Notice) (status : UInt64) (typed : Bool)
+    (ready : active true ns) :
+    ∃ h c p, parseHandler taskBodies = some h ∧
+      parseCleanup taskSource finishSource = some c ∧ parse source = some p ∧
+      let s := run p (fresh epoch n) (project c none ns)
+      let result := h.finish typed status c p s
+      result.1 = action p s (.exit (status == completeCode)) ∧
+      (result.1 = .claim ↔ status = completeCode ∧
+        (attempts ns).any Attempt.active = false ∧ drainedBatch epoch n ns) ∧
+      (result.1 = .detach ↔ status ≠ completeCode ∨
+        (attempts ns).any Attempt.active = true ∨ ¬ drainedBatch epoch n ns) ∧
+      (result.2 = .complete ↔ status = completeCode ∨ status = cancelledCode ∨
+        status = failedCode ∧ typed) := by
+  obtain ⟨c, p, dc, dp, _, effect, claim, detach⟩ :=
+    cleanup_history epoch n ns completeCode status ((available epoch n ns).mpr ready)
+  exact ⟨handler, c, p, handler_decoded, dc, dp, effect, claim, detach, routes typed status⟩
+
+theorem cancelled_or_failed (epoch n : Nat) (ns : List Notice) (status : UInt64)
+    (ready : active true ns) (bad : status = cancelledCode ∨ status = failedCode) :
+    ∃ h c p, parseHandler taskBodies = some h ∧
+      parseCleanup taskSource finishSource = some c ∧ parse source = some p ∧
+      let s := run p (fresh epoch n) (project c none ns)
+      h.finish true status c p s = (.detach, .complete) := by
+  obtain ⟨h,c,p,dh,dc,dp,_,_,detach,route⟩ := exit_history epoch n ns status true ready
+  refine ⟨h,c,p,dh,dc,dp,Prod.ext (detach.mpr (.inl ?_)) (route.mpr ?_)⟩
+  · have := distinct_codes
+    grind
+  · grind
+
+end Vesper.TaskExit
