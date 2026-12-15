@@ -198,6 +198,7 @@ _HELPERS = {
         "packages/vesper-egraph/proofs/ArenaChecked.lean",
         "packages/vesper-egraph/proofs/ArenaWindow.lean",
         "packages/vesper-egraph/proofs/ArenaPublish.lean",
+        "packages/vesper-egraph/proofs/ArenaModule.lean",
     ],
 }
 _GENERATED = {
@@ -393,7 +394,7 @@ use @vesper/egraph::arena::{
 use self::arena_storage::{
     ArenaTags, span_item, span_size, argument_at, binding_at, operation_at, parameter_at,
     word_type_at, effect_at, pattern_kind, node_at, clause_at, declaration_at, stored_word, install,
-    tail_at
+    tail_at, next_eligible
 };
 use self::input::{TypeRow, type_code};
 """
@@ -461,8 +462,57 @@ _BODY_FNS = "(_root_.«Array» «FnNode»)"
 _BODY_EFFECTS = "(_root_.«Array» «EffectsNode»)"
 _BODY_SPANS = "(_root_.«Array» «ListRef»)"
 _BODY_ANSWER = "(" + _TABLE_WORD + " × (_root_.«Option» " + _BODY_INDEX + "))"
-_ARENA_LOOPS = sorted(_TABLE_SUCCESSORS.keys() + _BODY_SUCCESSORS.keys())
-_ARENA_TOTALITY = [_ARENA_TABLE + ": fuel", _ARENA_BODIES + ": fuel"]
+_PASS = "rewrite_module"
+_PASS_BLOCK = "$block_" + _PASS + "_"
+_PASS_INIT = _PASS_BLOCK + "0"
+_PASS_SCAN = _PASS_BLOCK + "1"
+_PASS_RETURN = _PASS_BLOCK + "2"
+_PASS_APPLY = _PASS_BLOCK + "3"
+_PASS_BODY = _PASS_BLOCK + "4"
+_PASS_STOP = _PASS_BLOCK + "5"
+_PASS_COMMIT = _PASS_BLOCK + "7"
+_PASS_SKIP = _PASS_BLOCK + "8"
+_PASS_LATCH = _PASS_BLOCK + "9"
+_PASS_SUCCESSORS = {
+    _PASS: [_PASS_INIT],
+    _PASS_INIT: [_PASS_SCAN],
+    _PASS_SCAN: [_PASS_STOP, _PASS_BODY, _ARENA_BODIES],
+    _PASS_RETURN: [],
+    _PASS_APPLY: [_PASS_COMMIT, _PASS_SKIP],
+    _PASS_BODY: [_PASS_APPLY],
+    _PASS_STOP: [_PASS_RETURN],
+    _PASS_COMMIT: [_PASS_LATCH],
+    _PASS_SKIP: [_PASS_LATCH],
+    _PASS_LATCH: [_PASS_SCAN],
+}
+_PASS_AST = "«Ast»"
+_PASS_KINDS = "«MatchKinds»"
+_PASS_PROPOSE = "(«ArenaRequest» → (_root_.«Option» «ArenaBump»))"
+_PASS_SYNTAX = "«ArenaSyntax»"
+_PASS_TAGS = "«ArenaTags»"
+_PASS_ANSWER = "(" + _TABLE_BOOL + " × " + _PASS_AST + ")"
+
+def _pass_params(name):
+    if name == _PASS:
+        return [_PASS_AST, _PASS_KINDS, _TABLE_ROWS_TYPE, _PASS_SYNTAX, _PASS_TAGS, _BODY_TAG, _PASS_PROPOSE]
+    if name in [_PASS_STOP, _PASS_RETURN]:
+        return [_TABLE_BOOL, _PASS_AST]
+    state = [_PASS_AST, _BODY_TAG, _PASS_KINDS, _PASS_PROPOSE, _PASS_SYNTAX, _PASS_TAGS, _TABLE_ROWS_TYPE]
+    if name == _PASS_INIT:
+        return state
+    if name == _PASS_BODY:
+        return [_TABLE_BOOL, _TABLE_WORD, _BODY_INDEX, _TABLE_WORD] + state
+    loop = [_TABLE_WORD, _TABLE_WORD] + state
+    if name == _PASS_LATCH:
+        return loop + [_TABLE_BOOL]
+    if name == _PASS_COMMIT:
+        return loop
+    if name == _PASS_APPLY:
+        return [_TABLE_BOOL] + loop + [_BODY_INDEX]
+    return [_TABLE_BOOL] + loop
+
+_ARENA_LOOPS = sorted(_TABLE_SUCCESSORS.keys() + _BODY_SUCCESSORS.keys() + _PASS_SUCCESSORS.keys())
+_ARENA_TOTALITY = [_ARENA_TABLE + ": fuel", _ARENA_BODIES + ": fuel", _PASS + ": fuel"]
 
 def _body_params(name):
     if name == _ARENA_BODIES:
@@ -488,9 +538,11 @@ def _table_params(name):
             types = [_TABLE_WORD, _TABLE_WORD] + types
     return types
 
-_ARENA_SUCCESSORS = _TABLE_SUCCESSORS | _BODY_SUCCESSORS
-_ARENA_SIMPLE_BLOCKS = [_TABLE_INIT, _TABLE_EXIT, _BODY_INIT, _BODY_HIT, _BODY_EXIT]
-_ARENA_ENTRIES = [_ARENA_TABLE, _ARENA_BODIES]
+_ARENA_SUCCESSORS = _TABLE_SUCCESSORS | _BODY_SUCCESSORS | _PASS_SUCCESSORS
+_ARENA_SIMPLE_BLOCKS = [
+    _TABLE_INIT, _TABLE_EXIT, _BODY_INIT, _BODY_HIT, _BODY_EXIT, _PASS_INIT, _PASS_RETURN, _PASS_STOP,
+]
+_ARENA_ENTRIES = [_ARENA_TABLE, _ARENA_BODIES, _PASS]
 
 def _open_blocks(executable, successors, simple, entries, signature):
     # Reuse every emitted binder, result type and right-hand side verbatim.
@@ -526,7 +578,10 @@ def _open_blocks(executable, successors, simple, entries, signature):
             types.append(ty)
         live_types, answer = signature(name)
         _require(types == live_types and output == answer, "Unexpected executable signature for " + name)
-        _require(body.count("«$block_") == len(successors[name]), "Unexpected edge count for " + name)
+        # A nested loop calls the other loop's entry by name. It is
+        # checked below alongside the direct block successors.
+        direct = [target for target in successors[name] if target not in entries]
+        _require(body.count("«$block_") == len(direct), "Unexpected edge count for " + name)
         for target in successors:
             expected = 1 if target in successors[name] else 0
             _require(body.count("«" + target + "»") == expected, "Unexpected arena CFG successor in " + name)
@@ -536,10 +591,15 @@ def _open_blocks(executable, successors, simple, entries, signature):
     lines = ["namespace Vesper.TableEquations"]
     for name, edges in successors.items():
         binders = "".join([" («" + edge + "» : " + signatures[edge] + ")" for edge in edges])
-        lines.append("def «open_" + name + "»" + binders + equations[name])
+        # The publication blocks depend on the proof module's noncomputable
+        # AST operations. Only the emitted right-hand side is opened here.
+        modifier = "noncomputable " if name in _PASS_SUCCESSORS else ""
+        lines.append(modifier + "def «open_" + name + "»" + binders + equations[name])
     return "\n".join(lines + ["end Vesper.TableEquations", ""])
 
 def _arena_signature(name):
+    if name in _PASS_SUCCESSORS:
+        return _pass_params(name), _PASS_ANSWER
     if name in _BODY_SUCCESSORS:
         return _body_params(name), _BODY_ANSWER
     return _table_params(name), _TABLE_ANSWER
@@ -646,7 +706,7 @@ def _loan_block_controls(executable):
 
 def _arena_block_controls(executable):
     # Use the real signatures and control transfers from this extraction.
-    expected = "\n".join([line for line in executable.splitlines() if (_ARENA_TABLE in line or _ARENA_BODIES in line) and _ARENA_FUEL not in line])
+    expected = "\n".join([line for line in executable.splitlines() if (_ARENA_TABLE in line or _ARENA_BODIES in line or _PASS in line) and _ARENA_FUEL not in line])
     _open_arena_blocks(expected)
     block = "«" + _TABLE_INIT + "»"
     scan = "«" + _BODY_CHECK + "»"
@@ -660,6 +720,10 @@ def _arena_block_controls(executable):
         expected.replace("(" + scan + " ", "(«" + _BODY_SKIP + "» "),
         expected.replace(") : " + _BODY_ANSWER + " := ", ") : " + _TABLE_ANSWER + " := "),
         expected.replace("» : " + _BODY_EFFECTS, "» : " + _BODY_ITEMS),
+        expected.replace("def «" + _PASS_LATCH + "»", "def «other»"),
+        expected.replace("(«" + _PASS_COMMIT + "» ", "(«" + _PASS_SKIP + "» "),
+        expected.replace("(«" + _ARENA_BODIES + "» ", "(«other» "),
+        expected.replace("» : " + _PASS_PROPOSE, "» : " + _PASS_AST),
     ]:
         error, _ = catch(_open_arena_blocks, bad)
         _require(error != None, "Accepted changed executable CFG")
@@ -1633,6 +1697,95 @@ _DEPENDENCIES = {
             "Vesper.ast_call", "Vesper.arena_call",
             _ARENA + "ast_limit_exact",
             "Vesper.ast_word",
+        ],
+        _ARENA + "attempt_exact": [
+            "Vesper.attempt_body",
+            "Vesper.publish_body",
+        ],
+        _ARENA + "iteration_exact": [
+            _ARENA + "openIteration",
+            "Vesper.TableEquations.open_$block_rewrite_module_1",
+            "Vesper.TableEquations.open_$block_rewrite_module_2",
+            "Vesper.TableEquations.open_$block_rewrite_module_3",
+            "Vesper.TableEquations.open_$block_rewrite_module_4",
+            "Vesper.TableEquations.open_$block_rewrite_module_5",
+            "Vesper.TableEquations.open_$block_rewrite_module_7",
+            "Vesper.TableEquations.open_$block_rewrite_module_8",
+            "Vesper.TableEquations.open_$block_rewrite_module_9",
+        ],
+        _ARENA + "attempt_frame": [
+            _ARENA + "attempt_exact",
+            _ARENA + "publish_frame",
+        ],
+        _ARENA + "pass_next": [
+            "Vesper.$block_rewrite_module_1$fuel",
+            "Vesper.next_eligible$fuel",
+        ],
+        _ARENA + "pass_done": [
+            "Vesper.$block_rewrite_module_5$fuel",
+            "Vesper.$block_rewrite_module_2$fuel",
+        ],
+        _ARENA + "pass_apply": [
+            "Vesper.$block_rewrite_module_4$fuel",
+            "Vesper.$block_rewrite_module_3$fuel",
+        ],
+        _ARENA + "pass_latch": [
+            "Vesper.$block_rewrite_module_9$fuel",
+            "Vesper.$block_rewrite_module_1$fuel",
+        ],
+        _ARENA + "pass_hit": [
+            _ARENA + "pass_apply",
+            _ARENA + "pass_latch",
+            "Vesper.$block_rewrite_module_7$fuel",
+            "Vesper.$block_rewrite_module_8$fuel",
+        ],
+        _ARENA + "scan_result": [
+            _ARENA + "body_run_iff",
+            _ARENA + "block_run_unique",
+        ],
+        _ARENA + "pass_budget": [
+            _ARENA + "attempt_frame",
+            _ARENA + "pass_next",
+            _ARENA + "pass_done",
+            _ARENA + "pass_hit",
+            _ARENA + "scan_result",
+        ],
+        _ARENA + "executable_iteration": [
+            _ARENA + "iteration_exact",
+            _ARENA + "block_run_unique",
+        ],
+        _ARENA + "module_entry": [
+            "Vesper.TableEquations.open_rewrite_module",
+            "Vesper.TableEquations.open_$block_rewrite_module_0",
+        ],
+        _ARENA + "module_exact": [
+            _ARENA + "ast_body_trace",
+            _ARENA + "pass_budget",
+            "Vesper.rewrite_module$fuel",
+            "Vesper.$block_rewrite_module_0$fuel",
+        ],
+        _ARENA + "trace_execution": [
+            _ARENA + "iteration_exact",
+            _ARENA + "attempt_frame",
+        ],
+        _ARENA + "execution_trace": [
+            _ARENA + "attempt_frame",
+            _ARENA + "BodyTrace",
+        ],
+        _ARENA + "module_execution": [
+            _ARENA + "trace_execution",
+            _ARENA + "execution_trace",
+            _ARENA + "module_entry",
+            _ARENA + "module_exact",
+        ],
+        _ARENA + "attempt_result": [
+            _ARENA + "attempt_exact",
+            _ARENA + "publish_width",
+            _ARENA + "publish_atomic",
+        ],
+        _ARENA + "module_invariant": [
+            _ARENA + "attempt_result",
+            _ARENA + "Executed",
         ],
         _ARENA + "publish_exact": [
             "Vesper.publish_body",
