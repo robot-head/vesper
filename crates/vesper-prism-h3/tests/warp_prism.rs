@@ -545,6 +545,72 @@ fn http3_connection_errors_reach_the_peer_as_close_codes() {
 #[path = "support/endpoint.rs"]
 mod endpoint;
 
+#[cfg(feature = "vesper-endpoint")]
+#[test]
+fn vesper_listener_agrees_with_hash_and_tile_lookup_after_reuse() {
+    use vesper_prism_h3::endpoint::binding as tls;
+    use vesper_warp_shard::{ConnState, ConnTable, ConnectionId, LANES, MAX_CID_LEN, TableConfig};
+
+    const FULL_TILES: usize = 2;
+    const CAPACITY: usize = FULL_TILES * LANES + 1;
+    const SHORT_HEADER: u8 = 0x40;
+    const PROTECTED_BYTES: usize = 32;
+    const SLOTS: u64 = CAPACITY as u64;
+    let check = |listener: &tls::Listener,
+                 table: &ConnTable,
+                 cid: ConnectionId,
+                 expected: Option<(SlotHandle, tls::repr::ListenerSlot)>| {
+        let bytes = cid.as_bytes();
+        let hashed = table.lookup(bytes).unwrap();
+        assert_eq!(hashed, table.lookup_cid_simd(bytes).unwrap());
+        assert_eq!(hashed, table.lookup_cid_scalar(bytes).unwrap());
+        let mut packet = vec![SHORT_HEADER];
+        packet.extend(bytes);
+        packet.extend([0x37; PROTECTED_BYTES]);
+        let found = tls::listener_dispatch(listener, &packet).unwrap();
+        assert_eq!(found.packet_len, packet.len() as u64);
+        if let Some((slot, owner)) = expected {
+            assert_eq!(hashed, Some(slot));
+            assert_eq!(found.action.get(), tls::DispatchAction::DeliverPacket);
+            assert_eq!(found.owner, owner);
+            assert!(tls::listener_live(listener, &owner));
+        } else {
+            assert_eq!(hashed, None);
+            assert_eq!(found.action.get(), tls::DispatchAction::ResetCandidate);
+        }
+    };
+
+    for len in 1..=MAX_CID_LEN {
+        let mut table = ConnTable::new(TableConfig::new(CAPACITY as u32, len as u8)).unwrap();
+        let mut listener = tls::listener_new(SLOTS, SLOTS, len as u64).unwrap();
+        let state = ConnState::new(ConnectionId::EMPTY, 0, u64::MAX);
+        let mut entries = vec![];
+        // Vary only the final octet to exercise every boundary between
+        // packed words. Reverse insertion shifts the whole sorted index.
+        for tag in (0..CAPACITY).rev() {
+            let mut bytes = vec![0; len];
+            bytes[len - 1] = tag as u8;
+            let cid = ConnectionId::from_slice(&bytes).unwrap();
+            let slot = table.insert(&cid, &state).unwrap();
+            let owner = tls::listener_register(&mut listener, &bytes, &[]).unwrap();
+            entries.push((cid, slot, owner));
+        }
+        for &(cid, slot, owner) in &entries {
+            check(&listener, &table, cid, Some((slot, owner)));
+            table.remove(slot).unwrap();
+            assert!(tls::listener_release(&mut listener, &owner));
+            check(&listener, &table, cid, None);
+            let fresh = table.insert(&cid, &state).unwrap();
+            let renewed = tls::listener_register(&mut listener, cid.as_bytes(), &[]).unwrap();
+            assert_ne!(fresh, slot);
+            assert_ne!(renewed, owner);
+            assert!(table.remove(slot).is_err());
+            assert!(!tls::listener_release(&mut listener, &owner));
+            check(&listener, &table, cid, Some((fresh, renewed)));
+        }
+    }
+}
+
 /// Time application round trips on established connections. Neither
 /// handshake nor a kernel socket is inside either timed window.
 #[cfg(feature = "vesper-endpoint")]
