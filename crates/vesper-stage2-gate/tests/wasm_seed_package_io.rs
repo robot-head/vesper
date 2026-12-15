@@ -9818,10 +9818,10 @@ fn stage2_recovery_events_stop_before_eof() {
     const PROBE: &str = r#"
 use @vesper/front::{P};
 use @vesper/front::parse::{hard_depth, parse_tokens, parse_surface_tokens};
-use @vesper/front::diag::{diags_new};
+use @vesper/front::diag::{diags_new, diag_push, diag_related};
 use @vesper/front::lex::{tokens_new, lex, lex_with_limits, max_diagnostics};
 use @vesper/front::tree::{Event, NodeKind};
-use @vesper/front::util::{u32_at, narrow};
+use @vesper/front::util::{u8_at, u32_at, narrow};
 
 fn ordered(in p: P, expected: u64) -> bool {
     let mut next: u64 = 0;
@@ -9859,6 +9859,23 @@ pub fn main() -> u64 {
     let mut df = diags_new();
     let tf = lex(in src, inout df);
     let full = parse_tokens(in src, sink tf, sink df, diagnostics, 0);
+    let mut db = diags_new();
+    let tb = lex(in src, inout db);
+    let cap: u64 = 2;
+    let initial: u8 = 1;
+    let limit_code: u8 = 3;
+    let depth_limit: u64 = 3;
+    let kept = "A".as_bytes();
+    let replaced = "BC".as_bytes();
+    diag_push(inout db, initial, 0, 1, in kept);
+    diag_related(inout db, 0, 1, in kept);
+    diag_push(inout db, initial, 1, 2, in replaced);
+    diag_related(inout db, 1, 2, in replaced);
+    diag_related(inout db, 2, 3, in replaced);
+    let over = parse_tokens(in src, sink tb, sink db, cap, 0);
+    let mut dn = diags_new();
+    let tn = lex(in src, inout dn);
+    let normal = parse_tokens(in src, sink tn, sink dn, cap, depth);
     let empty = "".as_bytes();
     let mut de = diags_new();
     let mut te = lex(in empty, inout de);
@@ -9870,6 +9887,13 @@ pub fn main() -> u64 {
     let absent = parse_surface_tokens(in empty, sink missing, sink dm, diagnostics, depth, false);
     if flat(in core, limit) && flat(in surface, limit)
         && full.halted && ordered(in full, full.ntok -% 1)
+        && full.halt_kind == depth_limit && full.d.code.len() == 1
+        && u8_at(in full.d.code, 0) == limit_code
+        && over.halted && over.halt_kind == depth_limit && ordered(in over, over.ntok -% 1)
+        && over.d.code.len() == cap && u8_at(in over.d.code, 0) == initial
+        && u8_at(in over.d.code, 1) == limit_code && u32_at(in over.d.at, 1) == narrow(kept.len())
+        && over.d.labels.len() == 1 && over.d.label_text.len() == kept.len()
+        && !normal.halted && normal.d.code.len() == 0 && ordered(in normal, normal.ntok -% 1)
         && flat(in eof, 0) && flat(in absent, 0)
     { 42 } else { 0 }
 }

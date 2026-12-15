@@ -1241,6 +1241,38 @@ configuration boundary and an oversized source, and distinguished
 profile-specific punctuation and raw symbol policies. Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io stage2_lexer_entry_profiles_and_preflight -- --exact`.
 
+## Chapter 1 parser depth and exhaustion (#7802)
+
+**Owner review required for all manuscript and evidence changes.**
+The extraction adds `diag_push_limit`, `exhaust`, `enter`, `record` and
+their support routines. `label_execution` proves termination of the
+label cleanup loop. `cleared_labels` identifies the maximal stale suffix
+when the label count is representable. Each pop truncates the label
+text at the removed label’s byte offset. `push_exact` and `retained_code`
+show the exact diagnostic replacement at capacity, assuming an initial
+count within a positive budget for the code count formula.
+
+`depth_exact` covers entry at the limit, excessive expression height,
+ordinary calls and calls after the parser has already halted. On the
+first exhaustion, `exhaustion_frame` proves that the emitted diagnostic
+write and drain preserve the original token table, depth and ordered
+leaves under the incoming order invariant and at most 2^31 raw rows.
+The formatter still supplies the diagnostic bytes. Full recursive
+caller and language equivalence remain open.
+
+CLI 170 emitted identical optimized and unoptimized equations and
+reports. Mutations of the label loop edge and missing fuel companions
+were rejected. Lean 4.35.0 focused kernel replay checked 17 claims,
+77 required dependencies and 14,958 declarations with zero macro
+markers and only `propext`, `Classical.choice` and `Quot.sound`.
+Reproduce with `aspect manuscript test` and the integrated gate
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+
+The expanded standalone Stage 2 test passed normal parsing, zero-depth
+exhaustion with and without existing diagnostics, preservation of the
+earlier label and deletion of two stale labels. Reproduce with
+`cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io stage2_recovery_events_stop_before_eof -- --exact`.
+
 ## Chapter 1 grammar certificate decoding (#7802)
 
 **Owner review required for all manuscript and evidence changes.**
