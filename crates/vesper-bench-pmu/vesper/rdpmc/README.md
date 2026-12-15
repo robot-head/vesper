@@ -47,3 +47,13 @@ atomic load checks from #7890 and an explicit full slice of the mapped
 page, the rebuilt CLI checked bench-pmu, rdpmc/counter and rdpmc without
 diagnostics. It rejected Release and nonliteral load orders with E0820.
 Exit 1 reports an inconsistent read and 0 requires the live comparison.
+
+Both probes also open an independent paired group using
+`open_x86_group` or `open_arm_group`. The initial disabled read checks the
+kernel record. `begin_group` records a snapshot and enables the group.
+`end_group` disables it and checks the scheduled interval before returning
+counts. A rejected owner or stale token leaves the active window alone.
+Any failed read, control operation or accounting check prevents reuse.
+Consume the session with `close_group` even after errors. Closing from a
+fork child releases its descriptors without disabling the parent's group.
+The caller supplies a distinct origin for each session.
