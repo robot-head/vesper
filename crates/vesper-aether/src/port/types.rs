@@ -38,6 +38,17 @@ impl From<ForkFault> for crate::fork::ForkError {
     }
 }
 
+/// Validated snapshot address ranges used to construct a KVM slot plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SlotSource {
+    pub vm_id: u64,
+    pub slot: u32,
+    pub guest: u64,
+    pub host: u64,
+    pub len: u64,
+    pub shared: bool,
+}
+
 /// `PlanError` as the Vesper verifier returns it (counts as u64).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SlotError {
@@ -96,6 +107,10 @@ pub(crate) enum SlotError {
         vm_b: u64,
         slot_b: u32,
     },
+    Empty,
+    UnknownVm {
+        vm_id: u64,
+    },
 }
 
 impl From<SlotError> for crate::slot_plan::PlanError {
@@ -103,6 +118,8 @@ impl From<SlotError> for crate::slot_plan::PlanError {
         use crate::slot_plan::PlanError as P;
         let count = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
         match e {
+            SlotError::Empty => P::Empty,
+            SlotError::UnknownVm { vm_id } => P::UnknownVm { vm_id },
             SlotError::InvalidLimits => P::InvalidLimits,
             SlotError::TooManyRegions { count: c, max } => P::TooManyRegions {
                 count: count(c),

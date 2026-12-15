@@ -89,6 +89,8 @@ pub enum vesper__aether_2boot__SlotError {
     HostOverlap { a: u32, b: u32 },
     DuplicateVm { vm_id: u64 },
     CrossVmHostOverlap { vm_a: u64, slot_a: u32, vm_b: u64, slot_b: u32 },
+    Empty,
+    UnknownVm { vm_id: u64 },
 }
 
 impl Abi for vesper__aether_2boot__SlotError {
@@ -167,6 +169,13 @@ impl Abi for vesper__aether_2boot__SlotError {
                 Abi::put(f2, &mut out[3..]);
                 Abi::put(f3, &mut out[4..]);
             }
+            vesper__aether_2boot__SlotError::Empty => {
+                out[0] = 16;
+            }
+            vesper__aether_2boot__SlotError::UnknownVm { vm_id: f0 } => {
+                out[0] = 17;
+                Abi::put(f0, &mut out[1..]);
+            }
         }
     }
     fn get(words: &[u64]) -> Self {
@@ -187,6 +196,8 @@ impl Abi for vesper__aether_2boot__SlotError {
             13 => vesper__aether_2boot__SlotError::HostOverlap { a: Abi::get(&words[1..]), b: Abi::get(&words[2..]) },
             14 => vesper__aether_2boot__SlotError::DuplicateVm { vm_id: Abi::get(&words[1..]) },
             15 => vesper__aether_2boot__SlotError::CrossVmHostOverlap { vm_a: Abi::get(&words[1..]), slot_a: Abi::get(&words[2..]), vm_b: Abi::get(&words[3..]), slot_b: Abi::get(&words[4..]) },
+            16 => vesper__aether_2boot__SlotError::Empty,
+            17 => vesper__aether_2boot__SlotError::UnknownVm { vm_id: Abi::get(&words[1..]) },
             tag => panic!("invalid vesper__aether_2boot__SlotError tag {tag} from Vesper"),
         }
     }

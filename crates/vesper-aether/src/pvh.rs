@@ -613,6 +613,22 @@ pub fn load_pvh_reference(
 /// `PT_LOAD` segment holding `code` at `paddr` and a `PT_NOTE` with the
 /// 32-bit entry `paddr` (4-byte descriptor).
 pub fn build_test_pvh_elf(paddr: u32, code: &[u8]) -> Vec<u8> {
+    #[cfg(feature = "vesper-port")]
+    {
+        let size = crate::binding::pvh_elf_size(code.len() as u64)
+            .and_then(|size| usize::try_from(size).ok())
+            .expect("PVH guest length fits in host memory");
+        let mut bytes = vec![0; size];
+        assert!(crate::binding::pvh_encode_elf(paddr, code, &mut bytes));
+        bytes
+    }
+    #[cfg(not(feature = "vesper-port"))]
+    build_test_pvh_elf_reference(paddr, code)
+}
+
+/// Rust guest encoder used by the differential and the default build.
+#[doc(hidden)]
+pub fn build_test_pvh_elf_reference(paddr: u32, code: &[u8]) -> Vec<u8> {
     /// The two program headers: the code segment and the note.
     const PHNUM: u16 = 2;
     /// `p_align` of both segments.
@@ -709,6 +725,46 @@ mod loader_tests {
             Err(PvhError::SegmentOverflow { index: 0 })
         );
         assert_eq!(guest.read_u16(u64::from(ENTRY)), Ok(0));
+    }
+
+    #[cfg(feature = "vesper-port")]
+    #[test]
+    fn guest_elf_fixture_matches_rust_and_preserves_short_output() {
+        let code: Vec<_> = (0..8192).map(|n| n as u8).collect();
+        for address in [0, 1, ENTRY, u32::MAX] {
+            for length in [0, 1, 10, 255, 256, 4095, 4096, code.len()] {
+                let input = &code[..length];
+                let expected = build_test_pvh_elf_reference(address, input);
+                assert_eq!(build_test_pvh_elf(address, input), expected);
+                let mut short = vec![0x5a; expected.len() - 1];
+                assert!(!crate::binding::pvh_encode_elf(address, input, &mut short));
+                assert!(short.iter().all(|&byte| byte == 0x5a));
+                let mut exact = vec![0x5a; expected.len()];
+                assert!(crate::binding::pvh_encode_elf(address, input, &mut exact));
+                assert_eq!(exact, expected);
+            }
+        }
+        assert_eq!(crate::binding::pvh_elf_size(u64::MAX), None);
+    }
+
+    #[cfg(feature = "vesper-port")]
+    #[test]
+    #[ignore = "benchmark; run in release with --ignored --nocapture"]
+    fn abba_build_pvh() {
+        use std::hint::black_box;
+        let code = [0x5a; 4096];
+        let run = |build: fn(u32, &[u8]) -> Vec<u8>| {
+            let mut total = 0;
+            for _ in 0..256 {
+                total += black_box(build(ENTRY, black_box(&code))).len() as u64;
+            }
+            total
+        };
+        crate::port_abba::gate(
+            "build_pvh",
+            || run(build_test_pvh_elf_reference),
+            || run(build_test_pvh_elf),
+        );
     }
 
     #[cfg(feature = "vesper-port")]

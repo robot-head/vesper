@@ -1,8 +1,8 @@
 // Linux x86-64 PVH boot. All guests, including the built-in Xen ELF
 // from pvh::build_test_pvh_elf, use the same loader.
 use @vesper/aether-boot::{
-    BOOT_GDT_GPA, START_INFO_GPA, CMDLINE_GPA, ELF_HEADER_BYTES, PHDR_BYTES, MAX_PHDRS,
-    XEN_ELFNOTE_PHYS32_ENTRY, pvh_parse, pvh_records, pvh_cmdline, RAM_PAIR_WORDS, MEMMAP_GPA,
+    BOOT_GDT_GPA, START_INFO_GPA, CMDLINE_GPA, MAX_PHDRS, pvh_elf_header, PVH_CODE_START,
+    PVH_LOAD_FLAGS, PF_R, PF_X, pvh_parse, pvh_records, pvh_cmdline, RAM_PAIR_WORDS, MEMMAP_GPA,
     CMDLINE_MAX_BYTES, BOOT_GDT_BYTES, INFO_BYTES, MAP_BYTES, CR0_PE_ET, CODE_LIMIT_SELECTOR,
     DATA_LIMIT_SELECTOR, TSS_LIMIT_SELECTOR, FLAT_SEGMENT_FLAGS
 };
@@ -12,19 +12,6 @@ pub const ENTRY_GPA: u64 = 0x100000;
 pub const MAGIC_BYTE: u64 = 0x78;
 pub const CMDLINE: Str = "console=none";
 
-const ELF_IDENT: u64 = 0x00010102464c457f;
-const ET_EXEC: u16 = 2;
-const EM_X86_64: u16 = 62;
-const PHNUM: u16 = 2;
-const PT_LOAD: u32 = 1;
-const PT_NOTE: u32 = 4;
-const READ: u32 = 4;
-const EXEC: u32 = 1;
-const ALIGN: u64 = 4;
-const NOTE_BYTES: u64 = 20;
-const OWNER_BYTES: u32 = 4;
-const ENTRY_BYTES: u32 = 4;
-const XEN: u32 = 0x006e6558;
 const SEGMENT_WORDS: u64 = 5;
 const WORD_BYTES: u64 = 8;
 // mov eax,[ebx]; out 0x10,al; mov eax,[ebx+4]; out 0x10,al; hlt
@@ -32,85 +19,20 @@ const BODY: u64 = 0xe604438b10e6038b;
 const END: u16 = 0xf410;
 const PROGRAM_BYTES: u64 = 10;
 
-enum Header: _ {
-    Type = 16,
-    Machine = 18,
-    Version = 20,
-    Entry = 24,
-    Programs = 32,
-    Size = 52,
-    ProgramBytes = 54,
-    ProgramCount = 56
-}
-
-enum Program: _ {
-    Kind = 0,
-    Flags = 4,
-    Offset = 8,
-    Virtual = 16,
-    Physical = 24,
-    FileBytes = 32,
-    RamBytes = 40,
-    Alignment = 48
-}
-
-enum Note: _ {
-    NameBytes = 0,
-    DescriptorBytes = 4,
-    Kind = 8,
-    Owner = 12,
-    Entry = 16
-}
-
 enum Segment: _ {
     Address = 0,
     File = 1,
     Bytes = 2
 }
 
-fn program(
-    inout elf: ChunkSeq[u8],
-    at: u64,
-    kind: u32,
-    flags: u32,
-    offset: u64,
-    paddr: u64,
-    len: u64
-) {
-    elf.try_write_u32_le(at +% Program::Kind, kind);
-    elf.try_write_u32_le(at +% Program::Flags, flags);
-    elf.try_write_u64_le(at +% Program::Offset, offset);
-    elf.try_write_u64_le(at +% Program::Virtual, paddr);
-    elf.try_write_u64_le(at +% Program::Physical, paddr);
-    elf.try_write_u64_le(at +% Program::FileBytes, len);
-    elf.try_write_u64_le(at +% Program::RamBytes, len);
-    elf.try_write_u64_le(at +% Program::Alignment, ALIGN);
-}
-
 pub fn guest_elf() -> ChunkSeq[u8] {
-    let ph = ELF_HEADER_BYTES;
-    let note = ph +% PHDR_BYTES *% widen_u64(PHNUM);
-    let code = note +% NOTE_BYTES;
     let mut elf = ChunkSeq::new[u8]();
-    elf.resize(code +% PROGRAM_BYTES, 0);
-    elf.try_write_u64_le(0, ELF_IDENT);
-    elf.try_write_u16_le(Header::Type, ET_EXEC);
-    elf.try_write_u16_le(Header::Machine, EM_X86_64);
-    elf.try_write_u32_le(Header::Version, 1);
-    elf.try_write_u64_le(Header::Entry, ENTRY_GPA);
-    elf.try_write_u64_le(Header::Programs, ph);
-    elf.try_write_u16_le(Header::Size, wrapping_u16(ELF_HEADER_BYTES));
-    elf.try_write_u16_le(Header::ProgramBytes, wrapping_u16(PHDR_BYTES));
-    elf.try_write_u16_le(Header::ProgramCount, PHNUM);
-    program(inout elf, ph, PT_LOAD, READ | EXEC, code, ENTRY_GPA, PROGRAM_BYTES);
-    program(inout elf, ph +% PHDR_BYTES, PT_NOTE, READ, note, 0, NOTE_BYTES);
-    elf.try_write_u32_le(note +% Note::NameBytes, OWNER_BYTES);
-    elf.try_write_u32_le(note +% Note::DescriptorBytes, ENTRY_BYTES);
-    elf.try_write_u32_le(note +% Note::Kind, wrapping_u32(XEN_ELFNOTE_PHYS32_ENTRY));
-    elf.try_write_u32_le(note +% Note::Owner, XEN);
-    elf.try_write_u32_le(note +% Note::Entry, wrapping_u32(ENTRY_GPA));
-    elf.try_write_u64_le(code, BODY);
-    elf.try_write_u16_le(code +% WORD_BYTES, END);
+    elf.resize(PVH_CODE_START +% PROGRAM_BYTES, 0);
+    if !pvh_elf_header(wrapping_u32(ENTRY_GPA), inout elf.as_slice_mut()) {
+        return ChunkSeq::new[u8]();
+    }
+    elf.try_write_u64_le(PVH_CODE_START, BODY);
+    elf.try_write_u16_le(PVH_CODE_START +% WORD_BYTES, END);
     elf
 }
 
@@ -269,13 +191,13 @@ test {
         {
             return false;
         }
-        elf.try_write_u32_le(ELF_HEADER_BYTES +% Program::Flags, READ);
+        elf.try_write_u32_le(PVH_LOAD_FLAGS, wrapping_u32(PF_R));
         if parse(in elf.as_slice(), in CMDLINE.as_bytes(), RAM_BYTES, inout segments.as_slice_mut())
             != Option::None
         {
             return false;
         }
-        elf.try_write_u32_le(ELF_HEADER_BYTES +% Program::Flags, READ | EXEC);
+        elf.try_write_u32_le(PVH_LOAD_FLAGS, wrapping_u32(PF_R | PF_X));
         elf.truncate(elf.len() -% 1);
         parse(in elf.as_slice(), in CMDLINE.as_bytes(), RAM_BYTES, inout segments.as_slice_mut())
             == Option::None

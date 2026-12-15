@@ -64,6 +64,8 @@ fn operation(op: Op) -> &'static str {
 
 fn plan_error(error: Slot) -> PlanError {
     match error {
+        Slot::Empty => PlanError::Empty,
+        Slot::UnknownVm { vm_id } => PlanError::UnknownVm { vm_id },
         Slot::InvalidLimits => PlanError::InvalidLimits,
         Slot::TooManyRegions { count, max } => PlanError::TooManyRegions {
             count: count as usize,
