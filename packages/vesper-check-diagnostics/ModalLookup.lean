@@ -361,15 +361,97 @@ theorem free_signature (order : Array UInt32) (items : Array I) (functions : Arr
 The equalities below test the actual array reads and field selection
 without specifying an arbitrary getter for either declaration kind. -/
 theorem adt_hit_exact (rows : Array AdtNode) (i : UInt64) (key : UInt32) :
-    adt_hit rows i key = row_matches rows AdtNode.name i key := by rfl
+    adt_hit rows i key = row_matches rows AdtNode.name i key := by
+  simp [adt_hit, row_matches, Id.run, pure]
+  cases rows[i.toNat]? <;> rfl
 
 theorem alias_hit_exact (rows : Array TypeAliasNode) (i : UInt64) (key : UInt32) :
-    alias_hit rows i key = row_matches rows TypeAliasNode.name i key := by rfl
+    alias_hit rows i key = row_matches rows TypeAliasNode.name i key := by
+  simp [alias_hit, row_matches, Id.run, pure]
+  cases rows[i.toNat]? <;> rfl
 
 theorem item_entry_exact (order : Array UInt32) (items : Array ItemNode)
     (functions : Array FnNode) (i : UInt64) (key absent : UInt32) :
     top_level_entry order items functions i key absent =
       function_entry order items functions ItemNode.kind ItemNode.node FnNode.name i key absent := by
+  simp [top_level_entry, function_entry, row_matches, Id.run, pure]
+  cases order[i.toNat]? with
+  | none => rfl
+  | some id =>
+    cases e : items[(UInt64.ofInt id.toNat).toNat]? with
+    | none => simp [e]
+    | some item =>
+      cases row : functions[(UInt64.ofInt item.node.toNat).toNat]? <;> simp [e, row]
+
+theorem local_hit_project (rows : Array Local) (i : UInt64) (key : UInt32) :
+    local_hit rows i key = row_matches rows Local.name i key := by
+  simp [local_hit, row_matches, Id.run, pure]
+  cases rows[i.toNat]? <;> rfl
+
+/-- Match a direct bounded table scan to the specified forward search. -/
+theorem direct_table_scan (step : UInt64 → TableCursor → TableCursor) (hit : UInt64 → Bool)
+    (zero : ∀ i, step 0 ⟨i⟩ = ⟨i⟩)
+    (next : ∀ n i, n ≠ 0 → step n ⟨i⟩ =
+      if hit i then ⟨i⟩ else step (n - 1) ⟨i + 1⟩)
+    (n i : UInt64) :
+    (step n ⟨i⟩).position = first_match hit i n := by
+  rw [first_match]
+  by_cases empty : n = 0
+  · subst n; simp [zero, Id.run, pure, bind]
+  have pos : 0 < n.toNat := Nat.pos_of_ne_zero fun h => empty (UInt64.toNat_inj.mp h)
+  have sub : (n - 1).toNat = n.toNat - 1 :=
+    UInt64.toNat_sub_of_le n 1 (UInt64.le_iff_toNat_le.mpr pos)
+  have rest := direct_table_scan step hit zero next (n - 1) (i + 1)
+  rw [next _ _ empty]
+  cases test : hit i <;> simp [Id.run, pure, bind, empty, test, rest]
+termination_by n.toNat
+decreasing_by omega
+
+theorem adt_scan_exact (rows : Array AdtNode) (key : UInt32)
+    (n i : UInt64) :
+    (adt_scan rows key n ⟨i⟩).position =
+      first_match (fun i => adt_hit rows i key) i n := by
+  apply direct_table_scan
+  · intro k; rw [adt_scan]; simp [Id.run, pure, bind]
+  · intro count pos ne
+    rw [adt_scan]
+    cases h : (fun i => adt_hit rows i key) pos <;>
+      simp [adt_probe, Id.run, pure, bind, ne, h]
+
+theorem alias_scan_exact (rows : Array TypeAliasNode) (key : UInt32)
+    (n i : UInt64) :
+    (alias_scan rows key n ⟨i⟩).position =
+      first_match (fun i => alias_hit rows i key) i n := by
+  apply direct_table_scan
+  · intro k; rw [alias_scan]; simp [Id.run, pure, bind]
+  · intro count pos ne
+    rw [alias_scan]
+    cases h : (fun i => alias_hit rows i key) pos <;>
+      simp [alias_probe, Id.run, pure, bind, ne, h]
+
+theorem item_scan_exact (order : Array UInt32) (items : Array ItemNode) (functions : Array FnNode) (key absent : UInt32)
+    (n i : UInt64) :
+    (item_scan order items functions key absent n ⟨i⟩).position =
+      first_match (fun i => top_level_entry order items functions i key absent != absent) i n := by
+  apply direct_table_scan
+  · intro k; rw [item_scan]; simp [Id.run, pure, bind]
+  · intro count pos ne
+    rw [item_scan]
+    cases h : (fun i => top_level_entry order items functions i key absent != absent) pos <;>
+      simp [item_probe, Id.run, pure, bind, ne, h]
+
+theorem nominal_row_exact (adts : Array AdtNode) (aliases : Array TypeAliasNode) (key : UInt32) :
+    nominal_row adts aliases key =
+      declaration_index (fun i => adt_hit adts i key) (fun i => alias_hit aliases i key)
+        adts.size.toUInt64 aliases.size.toUInt64 := by
+  simp [nominal_row, declaration_index, Id.run, pure, adt_scan_exact, alias_scan_exact]
+
+theorem function_row_exact (order : Array UInt32) (items : Array ItemNode)
+    (functions : Array FnNode) (key absent : UInt32) :
+    function_row order items functions key absent =
+      free_function (fun i => top_level_entry order items functions i key absent)
+        order.size.toUInt64 absent := by
+  simp [function_row, free_function, Id.run, pure, item_scan_exact]
   rfl
 
 theorem typed_nominal (u : Module) {t : TextTable} (valid : t.unique)
@@ -380,9 +462,9 @@ theorem typed_nominal (u : Module) {t : TextTable} (valid : t.unique)
     (ac : adts.size = u.adts.length) (bc : aliases.size = u.aliases.length)
     (an : ∀ i : Fin adts.size, t.spell adts[i].name = some (u.adts.get (i.cast ac)).name)
     (bn : ∀ i : Fin aliases.size, t.spell aliases[i].name = some (u.aliases.get (i.cast bc)).name) :
-    emittedIndex (declaration_index (fun i => adt_hit adts i key)
-      (fun i => alias_hit aliases i key) adts.size.toUInt64 aliases.size.toUInt64) =
+    emittedIndex (nominal_row adts aliases key) =
       (nominal u.declarations name).position := by
+  rw [nominal_row_exact]
   simp only [adt_hit_exact, alias_hit_exact]
   exact lookup_nominal u valid query ordinary adts aliases AdtNode.name TypeAliasNode.name
     fits ac bc an bn
@@ -432,8 +514,7 @@ theorem typed_signature (order : Array UInt32) (items : Array ItemNode)
            ((List.range' 0 order.size).find? fun i => (entry i).isSome).bind entry = some index)
     {n k : Nat} (ds : Declarations n) (ok : accepted ds k) (expected : PackedSignature) :
     let arena := storedArena r functions params
-    let selected := free_function
-      (fun i => top_level_entry order items functions i key r.absent) order.size.toUInt64 r.absent
+    let selected := function_row order items functions key r.absent
     let value : Callable := ⟨r.absent, selected, base, 0⟩
     ∃ f, functions[index.toNat]? = some f ∧ f.name = key ∧
       (let provided : PackedSignature := ⟨f.params, f.result, 0, false⟩
@@ -447,6 +528,7 @@ theorem typed_signature (order : Array UInt32) (items : Array ItemNode)
             (arena.parameter provided i).erased = (arena.parameter expected i).erased ∧
             ∀ a, typeOrigin ds [] (arena.parameter expected i) (restriction a) →
               typeOrigin ds [] (arena.parameter provided i) (restriction a))) := by
+  rw [function_row_exact]
   simp only [item_entry_exact]
   apply free_signature order items functions ItemNode.kind ItemNode.node FnNode.name FnNode.params
     FnNode.result (storedArena r functions params) key base small sentinel _ hit ds ok expected
@@ -510,12 +592,67 @@ theorem last_match_exact (hit : UInt64 → Bool) (n : UInt64) :
     · rw [← reflect i valid]
       exact earlier _ (by omega)
 
+theorem local_scan_cursor (rows : Array Local) (key : UInt32) (n : UInt64) :
+    let bound := (local_scan rows key n ⟨n⟩).position
+    (bound = 0 ∧ ∀ i : UInt64, i.toNat < n.toNat → local_hit rows i key = false) ∨
+    (bound ≠ 0 ∧ (bound - 1).toNat < n.toNat ∧ local_hit rows (bound - 1) key = true ∧
+      ∀ i : UInt64, (bound - 1).toNat < i.toNat → i.toNat < n.toNat →
+        local_hit rows i key = false) := by
+  rw [local_scan]
+  by_cases zero : n = 0
+  · subst n
+    simp [Id.run, pure, bind]
+  have pos : 0 < n.toNat := Nat.pos_of_ne_zero fun h => zero (UInt64.toNat_inj.mp h)
+  have sub : (n - 1).toNat = n.toNat - 1 :=
+    UInt64.toNat_sub_of_le n 1 (UInt64.le_iff_toNat_le.mpr pos)
+  cases hit : local_hit rows (n - 1) key
+  · have extend (i : UInt64) (valid : i.toNat < n.toNat) :
+        i.toNat < (n - 1).toNat ∨ local_hit rows i key = false := by
+      by_cases atLast : i.toNat = (n - 1).toNat
+      · right
+        exact (UInt64.toNat_inj.mp atLast).symm ▸ hit
+      · left; omega
+    simp [local_probe, hit, Id.run, pure, bind, zero]
+    rcases local_scan_cursor rows key (n - 1) with ⟨empty, all⟩ | ⟨nonempty, inside, chosen, later⟩
+    · exact .inl ⟨empty, fun i valid => (extend i valid).elim (all i) id⟩
+    · exact .inr ⟨nonempty, by omega, chosen,
+        fun i high valid => (extend i valid).elim (later i high) id⟩
+  · simp [local_probe, hit, Id.run, pure, bind, zero]
+    exact ⟨by omega, fun _ _ _ => by omega⟩
+termination_by n.toNat
+decreasing_by omega
+
+theorem local_row_spec (rows : Array Local) (key : UInt32) :
+    let n := rows.size.toUInt64
+    let index := local_row rows key
+    (index = n ∧ ∀ i : UInt64, i.toNat < n.toNat → local_hit rows i key = false) ∨
+    (index.toNat < n.toNat ∧ local_hit rows index key = true ∧
+      ∀ i : UInt64, index.toNat < i.toNat → i.toNat < n.toNat → local_hit rows i key = false) := by
+  rcases local_scan_cursor rows key rows.size.toUInt64 with ⟨miss, no⟩ | ⟨there, hit⟩
+  · left
+    exact ⟨by simp [local_row, Id.run, pure, miss], no⟩
+  · right
+    simpa [local_row, Id.run, pure, there] using hit
+
+theorem local_row_exact (rows : Array Local) (key : UInt32) :
+    local_row rows key = last_match (fun i => local_hit rows i key) rows.size.toUInt64 := by
+  rcases local_row_spec rows key with ⟨empty, absent⟩ | ⟨inside, chosen, later⟩ <;>
+    rcases last_match_exact (fun i => local_hit rows i key) rows.size.toUInt64 with
+      ⟨miss, no⟩ | ⟨hit, found, last⟩
+  · exact empty.trans miss.symm
+  · exact False.elim (Bool.false_ne_true ((absent _ hit).symm.trans found))
+  · exact False.elim (Bool.false_ne_true ((no _ inside).symm.trans chosen))
+  · apply UInt64.toNat_inj.mp
+    apply Nat.le_antisymm
+    · exact Nat.le_of_not_gt fun h => Bool.false_ne_true ((last _ h inside).symm.trans chosen)
+    · exact Nat.le_of_not_gt fun h => Bool.false_ne_true ((later _ h hit).symm.trans found)
+
 def lexicalIndex (rows : Array Local) (key : UInt32) : UInt64 :=
-  last_match (fun i => local_hit rows i key) rows.size.toUInt64
+  local_row rows key
 
 theorem local_hit_exact (rows : Array Local) (i : UInt64) (key : UInt32) (inside : i.toNat < rows.size) :
     local_hit rows i key = true ↔ rows[i.toNat].name = key := by
-  change row_matches rows Local.name i key = true ↔ _
+  rw [local_hit_project]
   rw [row_matches_exact, Array.getElem?_eq_getElem inside]
   simp
 
@@ -535,6 +672,7 @@ theorem innermost (rows : Array Local) (key : UInt32) (small : rows.size < 2 ^ 6
     simp [lift]
   have spec := last_match_exact (fun i => local_hit rows i key) rows.size.toUInt64
   dsimp only [lexicalIndex]
+  rw [local_row_exact]
   rcases spec with ⟨miss, all⟩ | ⟨within, chosen, later⟩
   · left
     refine ⟨by rw [miss, n], fun i eq => ?_⟩

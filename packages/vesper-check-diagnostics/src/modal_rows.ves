@@ -1,15 +1,21 @@
 use @vesper/ast::{AdtNode, TypeAliasNode, ItemNode, FnNode, ParamNode, TypeNode, ListRef};
-use self::modal_transfer::{ModalBits, row_matches, function_entry, first_match};
+use self::modal_transfer::{ModalBits, ITEM_FUNCTION, first_match};
 use self::modal_state::{Value, Local};
 
 // Keep these array reads together so extraction can instantiate the
 // projections with the same AST records as package compilation.
 pub fn adt_hit(in rows: ChunkSeq[AdtNode], i: u64, key: u32) -> bool {
-    row_matches[AdtNode](in rows, in |row| row.name, i, key)
+    match rows.try_get(i) {
+        Some(row) => row.name == key,
+        None => false,
+    }
 }
 
 pub fn alias_hit(in rows: ChunkSeq[TypeAliasNode], i: u64, key: u32) -> bool {
-    row_matches[TypeAliasNode](in rows, in |row| row.name, i, key)
+    match rows.try_get(i) {
+        Some(row) => row.name == key,
+        None => false,
+    }
 }
 
 pub fn top_level_entry(
@@ -20,17 +26,21 @@ pub fn top_level_entry(
     key: u32,
     absent: u32
 ) -> u32 {
-    function_entry[ItemNode, FnNode](
-        in order,
-        in items,
-        in functions,
-        in |row| row.kind,
-        in |row| row.node,
-        in |row| row.name,
-        at,
-        key,
-        absent
-    )
+    match order.try_get(at) {
+        Some(id) => match items.try_get(widen_u64(id)) {
+            Some(item) => if item.kind == ITEM_FUNCTION {
+                let index = item.node;
+                match functions.try_get(widen_u64(index)) {
+                    Some(row) => if row.name == key { index } else { absent },
+                    None => absent,
+                }
+            } else {
+                absent
+            },
+            None => absent,
+        },
+        None => absent,
+    }
 }
 
 pub fn function_signature(in rows: ChunkSeq[FnNode], id: u32, absent: u32) -> (u32, u32) {
@@ -48,7 +58,159 @@ pub fn signature_argument(in rows: ChunkSeq[ParamNode], id: u32, absent: u32) ->
 }
 
 pub fn local_hit(in rows: ChunkSeq[Local], i: u64, key: u32) -> bool {
-    row_matches[Local](in rows, in |row| row.name, i, key)
+    match rows.try_get(i) {
+        Some(row) => row.name == key,
+        None => false,
+    }
+}
+
+// Direct table scans keep aggregate borrows explicit across each step.
+copy struct TableCursor {
+    position: u64
+}
+
+fn adt_probe(in rows: ChunkSeq[AdtNode], key: u32, cursor: TableCursor) -> Option[TableCursor] {
+    if adt_hit(in rows, cursor.position, key) {
+        Option::None
+    } else {
+        Some(TableCursor { position: cursor.position +% 1 })
+    }
+}
+
+fn adt_scan(
+    in rows: ChunkSeq[AdtNode],
+    key: u32,
+    remaining: u64,
+    cursor: TableCursor
+) -> TableCursor {
+    if remaining == 0 {
+        cursor
+    } else {
+        match adt_probe(in rows, key, cursor) {
+            Option::Some(next) => adt_scan(in rows, key, remaining -% 1, next),
+            Option::None => cursor,
+        }
+    }
+}
+
+fn alias_probe(
+    in rows: ChunkSeq[TypeAliasNode],
+    key: u32,
+    cursor: TableCursor
+) -> Option[TableCursor] {
+    if alias_hit(in rows, cursor.position, key) {
+        Option::None
+    } else {
+        Some(TableCursor { position: cursor.position +% 1 })
+    }
+}
+
+fn alias_scan(
+    in rows: ChunkSeq[TypeAliasNode],
+    key: u32,
+    remaining: u64,
+    cursor: TableCursor
+) -> TableCursor {
+    if remaining == 0 {
+        cursor
+    } else {
+        match alias_probe(in rows, key, cursor) {
+            Option::Some(next) => alias_scan(in rows, key, remaining -% 1, next),
+            Option::None => cursor,
+        }
+    }
+}
+
+fn local_probe(in rows: ChunkSeq[Local], key: u32, cursor: TableCursor) -> Option[TableCursor] {
+    if local_hit(in rows, cursor.position -% 1, key) {
+        Option::None
+    } else {
+        Some(TableCursor { position: cursor.position -% 1 })
+    }
+}
+
+fn local_scan(
+    in rows: ChunkSeq[Local],
+    key: u32,
+    remaining: u64,
+    cursor: TableCursor
+) -> TableCursor {
+    if remaining == 0 {
+        cursor
+    } else {
+        match local_probe(in rows, key, cursor) {
+            Option::Some(next) => local_scan(in rows, key, remaining -% 1, next),
+            Option::None => cursor,
+        }
+    }
+}
+
+fn item_probe(
+    in order: ChunkSeq[u32],
+    in items: ChunkSeq[ItemNode],
+    in functions: ChunkSeq[FnNode],
+    key: u32,
+    absent: u32,
+    cursor: TableCursor
+) -> Option[TableCursor] {
+    if top_level_entry(in order, in items, in functions, cursor.position, key, absent) != absent {
+        Option::None
+    } else {
+        Some(TableCursor { position: cursor.position +% 1 })
+    }
+}
+
+fn item_scan(
+    in order: ChunkSeq[u32],
+    in items: ChunkSeq[ItemNode],
+    in functions: ChunkSeq[FnNode],
+    key: u32,
+    absent: u32,
+    remaining: u64,
+    cursor: TableCursor
+) -> TableCursor {
+    if remaining == 0 {
+        cursor
+    } else {
+        match item_probe(in order, in items, in functions, key, absent, cursor) {
+            Option::Some(next) =>
+                item_scan(in order, in items, in functions, key, absent, remaining -% 1, next),
+            Option::None => cursor,
+        }
+    }
+}
+
+pub fn nominal_row(
+    in adts: ChunkSeq[AdtNode],
+    in aliases: ChunkSeq[TypeAliasNode],
+    key: u32
+) -> (u64, bool) {
+    let start = TableCursor { position: 0 };
+    let i = adt_scan(in adts, key, adts.len(), start).position;
+    if i != adts.len() {
+        (i, true)
+    } else {
+        let j = alias_scan(in aliases, key, aliases.len(), start).position;
+        (adts.len() +% j, j != aliases.len())
+    }
+}
+
+pub fn function_row(
+    in order: ChunkSeq[u32],
+    in items: ChunkSeq[ItemNode],
+    in functions: ChunkSeq[FnNode],
+    key: u32,
+    absent: u32
+) -> u32 {
+    let start = TableCursor { position: 0 };
+    let i = item_scan(in order, in items, in functions, key, absent, order.len(), start).position;
+    top_level_entry(in order, in items, in functions, i, key, absent)
+}
+
+pub fn local_row(in rows: ChunkSeq[Local], key: u32) -> u64 {
+    let count = rows.len();
+    let last = local_scan(in rows, key, count, TableCursor { position: count }).position;
+    if last == 0 { count } else { last -% 1 }
 }
 
 // A direct generic return carries the actual value's callable and type.
@@ -101,6 +263,36 @@ pub fn generic_signature(
     result
 }
 
+// Functions and sealed capsules do not expose their arguments.
+pub fn occurrence_window(
+    in types: ChunkSeq[TypeNode],
+    in lists: ChunkSeq[ListRef],
+    id: u32,
+    key: u32,
+    capsule: u32,
+    named: u8,
+    tuple: u8
+) -> (bool, u64, u64) {
+    match types.try_get(widen_u64(id)) {
+        Some(row) => if row.kind == named && row.a == key {
+            (true, 0, 0)
+        } else if row.kind == tuple || (row.kind == named && row.a != capsule) {
+            let list = if row.kind == tuple { row.a } else { row.b };
+            match lists.try_get(widen_u64(list)) {
+                Some(span) => {
+                    let start = widen_u64(span.first);
+                    let count = widen_u64(span.len);
+                    (false, start, count)
+                },
+                None => (false, 0, 0),
+            }
+        } else {
+            (false, 0, 0)
+        },
+        None => (false, 0, 0),
+    }
+}
+
 // The callback receives absolute positions in the shared word pool.
 // Functions and sealed capsules do not expose their arguments.
 pub fn occurrence(
@@ -113,24 +305,16 @@ pub fn occurrence(
     named: u8,
     tuple: u8
 ) -> bool {
-    match types.try_get(widen_u64(id)) {
-        Some(row) => if row.kind == named && row.a == key {
-            true
-        } else if row.kind == tuple || (row.kind == named && row.a != capsule) {
-            let list = if row.kind == tuple { row.a } else { row.b };
-            match lists.try_get(widen_u64(list)) {
-                Some(span) => {
-                    let start = widen_u64(span.first);
-                    let count = widen_u64(span.len);
-                    first_match(in child, start, count) != start +% count
-                },
-                None => false,
-            }
-        } else {
-            false
-        },
-        None => false,
-    }
+    let (found, start, count) = occurrence_window(
+        in types,
+        in lists,
+        id,
+        key,
+        capsule,
+        named,
+        tuple
+    );
+    found || first_match(in child, start, count) != start +% count
 }
 
 pub fn occurrence_key(in words: ChunkSeq[u32], at: u64, absent: u32) -> u32 {
