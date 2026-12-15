@@ -1,0 +1,341 @@
+// Sans-I/O dispatch for one listener with a fixed local CID length.
+// Keep a sorted list of active aliases. The packet hot path is a binary
+// search with no allocation. Only registration, retirement and replacement
+// move entries. Caller-owned connection state uses the same slot and epoch.
+use self::route::Route;
+use self::ids::{id, NO_ID, STRIDE};
+use self::params::{MAX_CID_LEN, MIN_UDP_PAYLOAD};
+use @vesper/warp::{HdrErr, Parsed, PktType, Sp, header_parse};
+
+const MAX_ALIASES: u64 = 262144;
+const WORD_BYTES: u64 = 8;
+const BITS: u64 = 8;
+const PRIMARY_AND_ORIGINAL: u64 = 2;
+const MIN_ORIGINAL: u64 = 8;
+
+pub copy struct ListenerSlot {
+    index: u64,
+    epoch: u64
+}
+
+pub copy enum DispatchAction {
+    DeliverPacket,
+    AcceptInitial,
+    ResetCandidate,
+    IgnorePacket
+}
+
+pub copy struct Dispatch {
+    action: DispatchAction,
+    owner: ListenerSlot,
+    packet_len: u64,
+    dcid: Sp,
+    scid: Sp,
+    token: Sp
+}
+
+pub copy enum ListenerError {
+    ListenerCapacity,
+    ListenerConflict,
+    InvalidLocalCid,
+    ExpiredSlot
+}
+
+copy struct Binding {
+    first: u64,
+    second: u64,
+    last: u64,
+    len: u64,
+    owner: ListenerSlot,
+    initial_only: bool
+}
+
+pub struct Listener {
+    cid_len: u64,
+    epochs: ChunkSeq[u64],
+    bindings: ChunkSeq[Binding],
+    used: u64,
+    vacant: ChunkSeq[u64],
+    free: u64
+}
+
+fn empty_slot() -> ListenerSlot {
+    ListenerSlot { index: NO_ID, epoch: 0 }
+}
+
+fn empty_binding() -> Binding {
+    Binding { first: 0, second: 0, last: 0, len: 0, owner: empty_slot(), initial_only: false }
+}
+
+pub fn listener_new(
+    capacity: u64,
+    aliases: u64,
+    cid_len: u64
+) -> Listener eff [Fail[ListenerError]] {
+    if cid_len == 0 || cid_len > MAX_CID_LEN {
+        Fail::raise(ListenerError::InvalidLocalCid);
+    }
+    if capacity == 0 || capacity > aliases || aliases > MAX_ALIASES {
+        Fail::raise(ListenerError::ListenerCapacity);
+    }
+    let mut epochs = ChunkSeq::new[u64]();
+    epochs.resize(capacity, 0);
+    let mut vacant = ChunkSeq::new[u64]();
+    for i in 0..capacity {
+        vacant.push(capacity -% 1 -% i);
+    }
+    let mut bindings = ChunkSeq::new[Binding]();
+    bindings.resize(aliases, empty_binding());
+    Listener { cid_len, epochs, bindings, used: 0, vacant, free: capacity }
+}
+
+fn limb(in bytes: Slice[u8], start: u64) -> u64 {
+    let mut v: u64 = 0;
+    for j in 0..WORD_BYTES {
+        match bytes.try_get(start +% j) {
+            Option::Some(b) => v = v << BITS | widen_u64(b),
+            Option::None => break,
+        }
+    }
+    v
+}
+
+fn key(in cid: Slice[u8], owner: ListenerSlot, initial_only: bool) -> Binding {
+    Binding {
+        first: limb(in cid, 0),
+        second: limb(in cid, WORD_BYTES),
+        last: limb(in cid, WORD_BYTES +% WORD_BYTES),
+        len: cid.len(),
+        owner,
+        initial_only
+    }
+}
+
+fn equal(a: Binding, b: Binding) -> bool {
+    a.len == b.len && a.first == b.first && a.second == b.second && a.last == b.last
+}
+
+fn less(a: Binding, b: Binding) -> bool {
+    if a.len != b.len {
+        return a.len < b.len;
+    }
+    if a.first != b.first {
+        return a.first < b.first;
+    }
+    if a.second != b.second {
+        return a.second < b.second;
+    }
+    a.last < b.last
+}
+
+fn entry(in t: Listener, at: u64) -> Binding {
+    match t.bindings.try_get(at) {
+        Option::Some(v) => v,
+        Option::None => empty_binding(),
+    }
+}
+
+const HALF: u64 = 2;
+
+fn lower_bound(in t: Listener, item: Binding) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = t.used;
+    while lo < hi {
+        let mid = lo +% (hi -% lo) / HALF;
+        if less(entry(in t, mid), item) {
+            lo = mid +% 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn find(in t: Listener, item: Binding) -> Binding {
+    let i = lower_bound(in t, item);
+    if i < t.used && equal(entry(in t, i), item) {
+        return entry(in t, i);
+    }
+    empty_binding()
+}
+
+fn insert(inout t: Listener, item: Binding) {
+    let at = lower_bound(in t, item);
+    let mut i = t.used;
+    while i > at {
+        let previous = entry(in t, i -% 1);
+        t.bindings.try_set(i, previous);
+        i = i -% 1;
+    }
+    t.bindings.try_set(at, item);
+    t.used = t.used +% 1;
+}
+
+// Reserve the caller's local CID and optionally the destination of the
+// client's original Initial. The latter accepts only Initial and 0-RTT.
+pub fn listener_register(
+    inout t: Listener,
+    in local: Slice[u8],
+    in original: Slice[u8]
+) -> ListenerSlot eff [Fail[ListenerError]] {
+    if local.len() != t.cid_len || original.len() > MAX_CID_LEN {
+        Fail::raise(ListenerError::InvalidLocalCid);
+    }
+    let alias = original.len() > 0 && !original.eq(in local);
+    let needed: u64 = if alias { PRIMARY_AND_ORIGINAL } else { 1 };
+    if t.free == 0 || t.used +% needed > t.bindings.len() {
+        Fail::raise(ListenerError::ListenerCapacity);
+    }
+    let index = match t.vacant.try_get(t.free -% 1) {
+        Option::Some(i) => i,
+        Option::None => return Fail::raise(ListenerError::ListenerCapacity),
+    };
+    let epoch = match t.epochs.try_get(index) {
+        Option::Some(v) => v +% 1,
+        Option::None => return Fail::raise(ListenerError::ListenerCapacity),
+    };
+    let owner = ListenerSlot { index, epoch };
+    let primary = key(in local, owner, false);
+    let secondary = key(in original, owner, true);
+    if find(in t, primary).owner.index != NO_ID
+        || (alias && find(in t, secondary).owner.index != NO_ID)
+    {
+        Fail::raise(ListenerError::ListenerConflict);
+    }
+    t.free = t.free -% 1;
+    t.epochs.try_set(index, epoch);
+    insert(inout t, primary);
+    if alias {
+        insert(inout t, secondary);
+    }
+    owner
+}
+
+// Odd epochs are live. Retiring a slot advances the epoch before reuse.
+pub fn listener_live(in t: Listener, owner: ListenerSlot) -> bool {
+    (owner.epoch & 1) == 1 && t.epochs.try_get(owner.index) == Option::Some(owner.epoch)
+}
+
+fn detach(inout t: Listener, owner: ListenerSlot) {
+    let mut keep: u64 = 0;
+    for i in 0..t.used {
+        let old = entry(in t, i);
+        if old.owner.index != owner.index {
+            if i != keep {
+                t.bindings.try_set(keep, old);
+            }
+            keep = keep +% 1;
+        }
+    }
+    t.used = keep;
+}
+
+pub fn listener_release(inout t: Listener, owner: ListenerSlot) -> bool {
+    if !listener_live(in t, owner) {
+        return false;
+    }
+    detach(inout t, owner);
+    t.epochs.try_set(owner.index, owner.epoch +% 1);
+    if owner.epoch != NO_ID {
+        t.vacant.try_set(t.free, owner.index);
+        t.free = t.free +% 1;
+    }
+    true
+}
+
+// Replace all aliases with the active local IDs from a confirmed route.
+// Preflight capacity and conflicts before removing a single existing key.
+pub fn listener_sync(
+    inout t: Listener,
+    owner: ListenerSlot,
+    in route: Route
+) eff [Fail[ListenerError]] {
+    if !listener_live(in t, owner) {
+        Fail::raise(ListenerError::ExpiredSlot);
+    }
+    if route.local.initial_len != t.cid_len {
+        Fail::raise(ListenerError::InvalidLocalCid);
+    }
+    let mut count: u64 = 0;
+    for i in 0..t.used {
+        if entry(in t, i).owner.index != owner.index {
+            count = count +% 1;
+        }
+    }
+    let mut known = false;
+    let mut fresh = ChunkSeq::new[Binding]();
+    for i in 0..route.local.entries.len() {
+        let item = id(in route.local, i);
+        if item.seq != NO_ID {
+            let at = i *% STRIDE;
+            let data = key(in route.local.storage[at..at +% item.len], owner, false);
+            let old = find(in t, data);
+            if old.owner.index != NO_ID && old.owner.index != owner.index {
+                Fail::raise(ListenerError::ListenerConflict);
+            }
+            known = known || old.owner.index == owner.index && !old.initial_only;
+            fresh.push(data);
+        }
+    }
+    if !known {
+        Fail::raise(ListenerError::InvalidLocalCid);
+    }
+    if fresh.len() +% count > t.bindings.len() {
+        Fail::raise(ListenerError::ListenerCapacity);
+    }
+    detach(inout t, owner);
+    for i in 0..fresh.len() {
+        match fresh.try_get(i) {
+            Option::Some(v) => insert(inout t, v),
+            Option::None => break,
+        }
+    }
+}
+
+pub fn listener_dispatch(in t: Listener, in datagram: Slice[u8]) -> Dispatch eff [Fail[HdrErr]] {
+    let none = Sp { start: 0, len: 0 };
+    let mut result = Dispatch {
+        action: DispatchAction::IgnorePacket,
+        owner: empty_slot(),
+        packet_len: datagram.len(),
+        dcid: none,
+        scid: none,
+        token: none
+    };
+    let mut original = false;
+    match header_parse(in datagram, t.cid_len) {
+        Parsed::Protected { h } => {
+            result.packet_len = h.packet_end;
+            result.dcid = h.dcid;
+            result.scid = h.scid;
+            result.token = h.token;
+            original = h.packet_type == PktType::Initial || h.packet_type == PktType::ZeroRtt;
+            if h.packet_type == PktType::Initial
+                && datagram.len() >= MIN_UDP_PAYLOAD
+                && (h.dcid.len >= MIN_ORIGINAL || h.token.len > 0)
+            {
+                result.action = DispatchAction::AcceptInitial;
+            } else if h.packet_type == PktType::OneRtt {
+                result.action = DispatchAction::ResetCandidate;
+            }
+        },
+        Parsed::Retry { dcid, scid, token, .. } => {
+            result.dcid = dcid;
+            result.scid = scid;
+            result.token = token;
+        },
+        Parsed::VersionNegotiation { dcid, scid, .. } => {
+            result.dcid = dcid;
+            result.scid = scid;
+        },
+    }
+    let s = result.dcid;
+    if s.len > 0 && s.len <= MAX_CID_LEN {
+        let binding = find(in t, key(in datagram[s.start..s.start +% s.len], empty_slot(), false));
+        if binding.len != 0 && (!binding.initial_only || original) {
+            result.action = DispatchAction::DeliverPacket;
+            result.owner = binding.owner;
+        }
+    }
+    result
+}

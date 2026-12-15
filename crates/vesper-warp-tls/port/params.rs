@@ -53,6 +53,21 @@ fn full_server_params() -> TransportParameters {
 }
 
 #[test]
+fn rfc9221_transport_parameter_is_an_opt_in_extension() {
+    const LIMIT: &[u8] = &[0x20, 2, 0x44, 0xb0];
+    let base = common::client_params().encode(Side::Client).unwrap();
+    let mut encoded = base.clone();
+    encoded.extend_from_slice(LIMIT);
+    assert_eq!(port::canonical_parameters(&encoded, false).unwrap(), base);
+    assert_eq!(
+        port::canonical_parameters_rfc9221(&encoded, false).unwrap(),
+        encoded
+    );
+    encoded.extend_from_slice(LIMIT);
+    assert!(port::canonical_parameters_rfc9221(&encoded, false).is_err());
+}
+
+#[test]
 fn varint_and_connection_id_boundaries() {
     const VALUES: [u64; 8] = [0, 63, 64, 16383, 16384, 1073741823, 1073741824, VARINT_MAX];
     let cid = [0xf0; MAX_CID_LEN];

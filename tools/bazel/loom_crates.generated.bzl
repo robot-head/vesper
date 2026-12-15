@@ -603,8 +603,28 @@ LOOM_CRATES = {
             directory = "vesper/warp",
             deps = [
                 "//crates/vesper-prism-h3:port_package",
+                "//crates/vesper-prism:router_package",
+                "//crates/vesper-prism:target_package",
+                "//crates/vesper-warp-crypto:port_package",
                 "//crates/vesper-warp-tls:port_package",
                 "//crates/vesper-warp:port_package",
+                "//packages/vesper-crypto:package",
+            ],
+        ),
+        struct(
+            name = "live_package",
+            directory = "vesper/warp/live",
+            deps = [
+                "//crates/vesper-prism-h3:peer_package",
+                "//crates/vesper-prism-h3:port_package",
+                "//crates/vesper-prism-h3:warp_package",
+                "//crates/vesper-prism:router_package",
+                "//crates/vesper-prism:target_package",
+                "//crates/vesper-warp-crypto:port_package",
+                "//crates/vesper-warp-tls:port_package",
+                "//crates/vesper-warp-tls:udp_package",
+                "//crates/vesper-warp:port_package",
+                "//packages/vesper-crypto:package",
             ],
         ),
         struct(
@@ -808,26 +828,38 @@ LOOM_CRATES = {
             name = "port_package",
             directory = "vesper",
             deps = [
+                "//crates/vesper-aegis:port_package",
                 "//crates/vesper-warp-crypto:port_package",
                 "//crates/vesper-warp:port_package",
                 "//packages/vesper-crypto:package",
             ],
             vsys = ["warp_keys.vsys"],
         ),
+        struct(
+            name = "udp_package",
+            directory = "vesper/udp",
+            deps = ["//crates/vesper-warp-umem:codec_package"],
+            vsys = ["udp-linux.vsys"],
+        ),
     ],
     "crates/vesper-warp-umem": [
         struct(
             name = "xdp_package",
             directory = "vesper/xdp",
+            deps = ["//crates/vesper-warp-umem:transport_package"],
+        ),
+        struct(
+            name = "codec_package",
+            directory = "vesper/xdp/codec",
+        ),
+        struct(
+            name = "transport_package",
+            directory = "vesper/xdp/transport",
             deps = ["//crates/vesper-warp-umem:codec_package"],
             vsys = [
                 "atomic-linux.vsys",
                 "xdp-linux.vsys",
             ],
-        ),
-        struct(
-            name = "codec_package",
-            directory = "vesper/xdp/codec",
         ),
     ],
     "crates/vesper-warp": [

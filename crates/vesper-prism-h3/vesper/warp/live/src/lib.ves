@@ -1,0 +1,754 @@
+// Linux loopback integration. The host lends two connected file descriptors
+// and the test certificate. TLS, packet I/O, H3 and WebTransport run here.
+use self::service::echo;
+use @vesper/prism-router::RouteFault;
+use @vesper-test/prism-warp-peer::fixture::{params, config};
+use @vesper/prism-h3::{ClientCore, ServerCore, client_core_new, server_core_new};
+use @vesper/prism-h3-warp::driver::Driver;
+use @vesper/prism-h3-warp::streams::WarpError;
+use @vesper/prism-h3-warp::events::EventKind;
+use @vesper/prism-h3-warp::protected::PacketIo;
+use @vesper/prism-h3-warp::{
+    driver_attach_params, packet_io_pending, packet_confirm, packet_timeout, packet_io_new,
+    packet_idle, packet_client_poll, packet_server_poll, packet_receive, packet_datagram,
+    warp_request, warp_accept_session, warp_events, headers_new, event_bytes, next_event
+};
+use @vesper/warp-udp::{udp_send, udp_receive, DatagramError};
+use @vesper/warp::{PktType, AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/crypto::{CryptoError, zeros};
+use @vesper/warp-crypto::{Cipher, WcErr};
+use @vesper/warp-tls::{
+    BufferError, HandshakeError, QuicTls, ServerSignature, quic_tls_client, server_chain_new,
+    server_chain_add, quic_tls_server_with_chain, quic_tls_server_hello,
+    quic_tls_verified_server_flight, quic_tls_client_finished, mux_handshake_done, mux_send, Phase,
+    quic_tls_one_rtt, quic_tls_close, receiver_new, initial_keys, crypto_path_new, crypto_path_send,
+    crypto_path_receive, crypto_path_offer, receive_space_new
+};
+use @vesper/warp-tls::crypto_path::CryptoPath;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::wire::WireError;
+use @vesper/warp-tls::flights::complete;
+use @vesper/warp-tls::resumption::{Ticket, TicketError};
+use @vesper/warp-tls::{
+    mux_issue_ticket, mux_ticket_ready, mux_take_ticket, quic_tls_resume_client,
+    quic_tls_resume_server
+};
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::update::{OneRtt, close};
+use @vesper/warp-tls::params::{TransportParameterError, ParamSpan, params_default, params_encode};
+
+const ISSUE_MS: u64 = 5000;
+const RESUME_MS: u64 = 5010;
+const LIFETIME_SECS: u64 = 60;
+const RESUMED_CLIENT_ID: Str = "client2";
+const RESUMED_SERVER_ID: Str = "server2";
+const RESUMED_ORIGINAL_ID: Str = "new-path";
+const CLIENT_ID: Str = "client";
+const SERVER_ID: Str = "server";
+const ORIGINAL_ID: Str = "original";
+const HOST: Str = "warp.test";
+const ALPN: Str = "h3";
+const NOW_SECS: u64 = 1893456000;
+const MTU: u64 = 1200;
+const MAX_IDLE_MS: u64 = 30000;
+const INITIAL_RTT_NS: u64 = 333000000;
+const RETIRE_NS: u64 = 1000000000;
+const ACK_DELAY_NS: u64 = 25000000;
+const ACK_EXPONENT: u8 = 3;
+const HISTORY: u64 = 128;
+const MAX_RANGES: u64 = 16;
+const STREAM_SLOTS: u64 = 16;
+const MAX_POLLS: u64 = 512;
+const STEP_NS: u64 = 1000000;
+const HTTP_OK: u16 = 200;
+
+pub copy enum LinkError {
+    MissingFlight,
+    ShortWrite,
+    InvalidPacket,
+    PollLimit,
+}
+
+fn parameters(
+    server: bool,
+    in cid: Slice[u8],
+    in original: Slice[u8]
+) -> ChunkSeq[u8] eff [Fail[TransportParameterError]] {
+    let mut source = ChunkSeq::new[u8]();
+    source.extend(in cid);
+    let credits = params();
+    let mut p = params_default();
+    p.max_idle_timeout_ms = MAX_IDLE_MS;
+    p.max_udp_payload_size = MTU;
+    p.max_datagram_frame_size = MTU;
+    p.initial_max_data = credits.initial_max_data;
+    p.initial_max_streams_bidi = credits.initial_max_streams_bidi;
+    p.initial_max_streams_uni = credits.initial_max_streams_uni;
+    p.initial_max_stream_data_bidi_local = credits.initial_max_stream_data_bidi_local;
+    p.initial_max_stream_data_bidi_remote = credits.initial_max_stream_data_bidi_remote;
+    p.initial_max_stream_data_uni = credits.initial_max_stream_data_uni;
+    p.initial_source_connection_id = ParamSpan { present: true, start: 0, len: cid.len() };
+    if server {
+        source.extend(in original);
+        p.original_destination_connection_id = ParamSpan {
+            present: true,
+            start: cid.len(),
+            len: source.len() -% cid.len()
+        };
+    }
+    params_encode(p, in source.as_slice(), server)
+}
+
+struct Cache {
+    client: Option[Ticket],
+    server: Option[Ticket]
+}
+
+struct Socket {
+    resumed: bool,
+    fd: i32,
+    path: CryptoPath
+}
+
+fn transfer(
+    tx: i32,
+    rx: i32,
+    inout wire: Slice[u8]
+) eff [Ffi[WarpUdp], Fail[DatagramError], Fail[LinkError]] {
+    if udp_send(tx, in wire) != wire.len() || udp_receive(rx, inout wire) != wire.len() {
+        Fail::raise(LinkError::ShortWrite);
+    }
+}
+
+fn flight(
+    inout sender: Socket,
+    inout peer: Socket,
+    space: PktType,
+    in dcid: Slice[u8],
+    in scid: Slice[u8],
+    in secret: Slice[u8],
+    in peer_secret: Slice[u8],
+    in message: Slice[u8],
+    inout clock: u64
+) -> ChunkSeq[u8] eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[WireError],
+    Fail[SpaceError],
+    Fail[ReceiveError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[LinkError]
+] {
+    let mut wire = zeros(MTU);
+    let mut numbers = receive_space_new(space, ACK_DELAY_NS);
+    let server = sender.path.server;
+    let mut rx = receiver_new(space, server, 0, 0, MAX_RANGES);
+    if crypto_path_offer(inout sender.path, space, in message) != message.len() {
+        Fail::raise(LinkError::MissingFlight);
+    }
+    for _round in 0..MAX_POLLS {
+        clock = clock +% STEP_NS;
+        let count = crypto_path_send(
+            inout sender.path,
+            space,
+            in secret,
+            in dcid,
+            in scid,
+            in "".as_bytes(),
+            clock,
+            inout wire.as_slice_mut()
+        );
+        if count == 0 {
+            Fail::raise(LinkError::MissingFlight);
+        }
+        transfer(sender.fd, peer.fd, inout wire[0..count]);
+        let _ = crypto_path_receive(
+            inout peer.path,
+            inout numbers,
+            inout rx,
+            in peer_secret,
+            inout wire[0..count],
+            in dcid,
+            clock
+        );
+        if complete(in rx.crypto.as_slice(), server, space == PktType::Initial, sender.resumed) {
+            let mut complete = ChunkSeq::new[u8]();
+            swap(inout complete, inout rx.crypto);
+            return complete;
+        }
+    }
+    Fail::raise(LinkError::PollLimit)
+}
+
+struct Endpoint {
+    fd: i32,
+    keys: OneRtt,
+    io: PacketIo,
+    driver: Driver
+}
+
+fn attach_server(
+    fd: i32,
+    inout tls: QuicTls,
+    in local: Slice[u8],
+    in source: Slice[u8],
+    in remote: Slice[u8],
+    now: u64
+) -> Endpoint eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HandshakeError],
+    Fail[TransportParameterError],
+    Fail[RecoveryError],
+    Fail[SpaceError],
+    Fail[WarpError],
+    Fail[FrameErr],
+    Fail[LinkError]
+] {
+    let driver = driver_attach_params(inout tls, in local, STREAM_SLOTS, config());
+    let mut io = packet_io_new(
+        in tls,
+        in source,
+        in remote,
+        MTU,
+        ACK_DELAY_NS,
+        ACK_EXPONENT,
+        INITIAL_RTT_NS,
+        HISTORY
+    );
+    if !packet_idle(inout io, in tls, in local, now) || !mux_handshake_done(inout io.path, in tls) {
+        Fail::raise(LinkError::InvalidPacket);
+    }
+    let keys = quic_tls_one_rtt(inout tls, 1, RETIRE_NS);
+    Endpoint { fd, keys, io, driver }
+}
+
+fn send(
+    fd: i32,
+    inout peer: Endpoint,
+    now: u64,
+    inout wire: Slice[u8]
+) eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[LinkError]
+] {
+    transfer(fd, peer.fd, inout wire);
+    if packet_receive(inout peer.io, inout peer.keys, inout peer.driver, inout wire, now)
+        != Result::Ok(())
+    {
+        Fail::raise(LinkError::InvalidPacket);
+    }
+}
+
+fn flush(
+    inout a: Endpoint,
+    inout c: ClientCore,
+    inout b: Endpoint,
+    inout s: ServerCore,
+    inout clock: u64
+) eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[LinkError]
+] {
+    let mut wire = zeros(MTU);
+    for _round in 0..MAX_POLLS {
+        clock = clock +% STEP_NS;
+        let n = packet_client_poll(
+            inout a.io,
+            inout a.keys,
+            inout a.driver,
+            inout c,
+            clock,
+            inout wire.as_slice_mut()
+        );
+        if n > 0 {
+            send(a.fd, inout b, clock, inout wire[0..n]);
+        }
+        let m = packet_server_poll(
+            inout b.io,
+            inout b.keys,
+            inout b.driver,
+            inout s,
+            clock,
+            inout wire.as_slice_mut()
+        );
+        if m > 0 {
+            send(b.fd, inout a, clock, inout wire[0..m]);
+        }
+        if n == 0 && m == 0 {
+            if c.conn.error != Option::None || s.conn.error != Option::None {
+                Fail::raise(LinkError::InvalidPacket);
+            }
+            return;
+        }
+    }
+    Fail::raise(LinkError::PollLimit);
+}
+
+fn application(
+    inout a: Endpoint,
+    inout b: Endpoint,
+    inout clock: u64,
+    in body: Slice[u8],
+    in datagram: Slice[u8]
+) -> bool eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[LinkError],
+    Fail[RouteFault]
+] {
+    let mut c = client_core_new(config());
+    let mut s = server_core_new(config());
+    flush(inout a, inout c, inout b, inout s, inout clock);
+    let headers = headers_new();
+    let id = match warp_request(
+        inout a.driver,
+        inout c,
+        in "POST".as_bytes(),
+        in "https".as_bytes(),
+        in HOST.as_bytes(),
+        in "/echo/%69tem?q=one+two".as_bytes(),
+        in "".as_bytes(),
+        in headers,
+        in body,
+        false
+    ) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    flush(inout a, inout c, inout b, inout s, inout clock);
+    if !echo(inout b.driver, inout s, id, in body) {
+        return false;
+    }
+    flush(inout a, inout c, inout b, inout s, inout clock);
+    let mut replies = warp_events(inout c.conn);
+    let reply = next_event(inout replies);
+    let echoed = event_bytes(in replies, reply.body);
+    if reply.kind != EventKind::Response
+        || reply.id != id
+        || reply.status != widen_u64(HTTP_OK)
+        || !echoed.as_slice().eq(in body)
+    {
+        return false;
+    }
+    let sid = match warp_request(
+        inout a.driver,
+        inout c,
+        in "CONNECT".as_bytes(),
+        in "https".as_bytes(),
+        in HOST.as_bytes(),
+        in "/session".as_bytes(),
+        in "webtransport".as_bytes(),
+        in headers,
+        in "".as_bytes(),
+        false
+    ) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    flush(inout a, inout c, inout b, inout s, inout clock);
+    let mut connects = warp_events(inout s.conn);
+    let connect = next_event(inout connects);
+    if connect.kind != EventKind::Connect
+        || !connect.webtransport
+        || connect.id != sid
+        || warp_accept_session(inout b.driver, inout s, sid, in headers) != Result::Ok(())
+    {
+        return false;
+    }
+    flush(inout a, inout c, inout b, inout s, inout clock);
+    let mut sessions = warp_events(inout c.conn);
+    let session = next_event(inout sessions);
+    if session.kind != EventKind::SessionEstablished || session.id != sid {
+        return false;
+    }
+    let mut wire = zeros(MTU);
+    clock = clock +% STEP_NS;
+    let count = match packet_datagram(
+        inout a.io,
+        inout a.keys,
+        in a.driver,
+        inout c.conn,
+        sid,
+        in datagram,
+        clock,
+        inout wire.as_slice_mut()
+    ) {
+        Result::Ok(n) => n,
+        Result::Err(_) => return false,
+    };
+    if count == 0 {
+        return false;
+    }
+    send(a.fd, inout b, clock, inout wire[0..count]);
+    flush(inout a, inout c, inout b, inout s, inout clock);
+    let mut events = warp_events(inout s.conn);
+    loop {
+        let event = next_event(inout events);
+        if event.kind == EventKind::NoEvent {
+            return false;
+        }
+        if event.kind == EventKind::SessionDatagram {
+            let payload = event_bytes(in events, event.body);
+            return event.id == sid && payload.as_slice().eq(in datagram);
+        }
+    }
+}
+
+fn roundtrip(
+    in client_id: Str,
+    in server_id: Str,
+    in original: Str,
+    inout tickets: Cache,
+    resumed: bool,
+    client_fd: i32,
+    server_fd: i32,
+    in certificate: Slice[u8],
+    in key: Slice[u8],
+    in root: Slice[u8],
+    in body: Slice[u8],
+    in datagram: Slice[u8]
+) -> bool eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[LinkError],
+    Fail[WireError],
+    Fail[TransportParameterError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[WarpError],
+    Fail[TicketError],
+    Fail[RouteFault]
+] {
+    let mut clock: u64 = 0;
+    let mut a = Socket {
+        fd: client_fd,
+        resumed,
+        path: crypto_path_new(MTU, INITIAL_RTT_NS, HISTORY, false)
+    };
+    let mut b = Socket {
+        fd: server_fd,
+        resumed,
+        path: crypto_path_new(MTU, INITIAL_RTT_NS, HISTORY, true)
+    };
+    let cparams = parameters(false, in client_id.as_bytes(), in original.as_bytes());
+    let sparams = parameters(true, in server_id.as_bytes(), in original.as_bytes());
+    let secrets = initial_keys(in original.as_bytes());
+    let peer = initial_keys(in original.as_bytes());
+    let mut hello = ChunkSeq::new[u8]();
+    let mut client = match replace(inout tickets.client, Option::None) {
+        Option::Some(value) => {
+            let mut ticket = value;
+            quic_tls_resume_client(
+                inout ticket,
+                in HOST.as_bytes(),
+                in ALPN.as_bytes(),
+                in cparams.as_slice(),
+                RESUME_MS,
+                false,
+                inout hello
+            )
+        },
+        Option::None => quic_tls_client(
+            in HOST.as_bytes(),
+            in ALPN.as_bytes(),
+            in cparams.as_slice(),
+            inout hello
+        ),
+    };
+    let ch = flight(
+        inout a,
+        inout b,
+        PktType::Initial,
+        in original.as_bytes(),
+        in client_id.as_bytes(),
+        in secrets.client.as_slice(),
+        in peer.client.as_slice(),
+        in hello.as_slice(),
+        inout clock
+    );
+    let mut chain = server_chain_new();
+    if !server_chain_add(inout chain, in certificate) {
+        return false;
+    }
+    let mut initial = ChunkSeq::new[u8]();
+    let mut rest = ChunkSeq::new[u8]();
+    let mut server = match replace(inout tickets.server, Option::None) {
+        Option::Some(value) => {
+            let mut ticket = value;
+            quic_tls_resume_server(
+                inout ticket,
+                in ch.as_slice(),
+                in ALPN.as_bytes(),
+                in sparams.as_slice(),
+                in client_id.as_bytes(),
+                RESUME_MS,
+                false,
+                inout initial,
+                inout rest
+            )
+        },
+        Option::None => quic_tls_server_with_chain(
+            Cipher::Aes128Gcm,
+            in ch.as_slice(),
+            in ALPN.as_bytes(),
+            in sparams.as_slice(),
+            in client_id.as_bytes(),
+            in chain,
+            ServerSignature::EcdsaP256,
+            in key,
+            inout initial,
+            inout rest
+        ),
+    };
+    let sh = flight(
+        inout b,
+        inout a,
+        PktType::Initial,
+        in client_id.as_bytes(),
+        in server_id.as_bytes(),
+        in peer.server.as_slice(),
+        in secrets.server.as_slice(),
+        in initial.as_slice(),
+        inout clock
+    );
+    quic_tls_server_hello(inout client, in sh.as_slice());
+    let sf = flight(
+        inout b,
+        inout a,
+        PktType::Handshake,
+        in client_id.as_bytes(),
+        in server_id.as_bytes(),
+        in server.hs.server.as_slice(),
+        in client.hs.server.as_slice(),
+        in rest.as_slice(),
+        inout clock
+    );
+    let finished = quic_tls_verified_server_flight(
+        inout client,
+        in sf.as_slice(),
+        in root,
+        NOW_SECS,
+        in server_id.as_bytes(),
+        in original.as_bytes(),
+        false,
+        in "".as_bytes()
+    );
+    let cf = flight(
+        inout a,
+        inout b,
+        PktType::Handshake,
+        in server_id.as_bytes(),
+        in client_id.as_bytes(),
+        in client.hs.client.as_slice(),
+        in server.hs.client.as_slice(),
+        in finished.as_slice(),
+        inout clock
+    );
+    quic_tls_client_finished(inout server, in cf.as_slice());
+    let mut right = attach_server(
+        server_fd,
+        inout server,
+        in sparams.as_slice(),
+        in server_id.as_bytes(),
+        in client_id.as_bytes(),
+        clock
+    );
+    let mut io = packet_io_pending(
+        in client,
+        in client_id.as_bytes(),
+        in server_id.as_bytes(),
+        MTU,
+        ACK_DELAY_NS,
+        ACK_EXPONENT,
+        INITIAL_RTT_NS,
+        HISTORY
+    );
+    let mut keys = quic_tls_one_rtt(inout client, 1, RETIRE_NS);
+    if !packet_idle(inout io, in client, in cparams.as_slice(), clock) {
+        return false;
+    }
+    let mut wire = zeros(MTU);
+    clock = clock +% STEP_NS;
+    let n = mux_send(
+        inout right.io.path,
+        inout right.keys,
+        in client_id.as_bytes(),
+        ACK_EXPONENT,
+        clock,
+        inout wire.as_slice_mut()
+    );
+    if n == 0 {
+        return false;
+    }
+    // Lose the first HANDSHAKE_DONE on the receive side. The sender must
+    // retransmit it on PTO, then retain that path for HTTP and WebTransport.
+    transfer(server_fd, client_fd, inout wire[0..n]);
+    clock = right.io.path.recovery.state.timer_deadline_ns;
+    let timeout = packet_timeout(inout right.io, inout right.keys, clock);
+    if timeout.packets == 0 {
+        return false;
+    }
+    let retry = mux_send(
+        inout right.io.path,
+        inout right.keys,
+        in client_id.as_bytes(),
+        ACK_EXPONENT,
+        clock,
+        inout wire.as_slice_mut()
+    );
+    if retry == 0 {
+        return false;
+    }
+    transfer(server_fd, client_fd, inout wire[0..retry]);
+    let _ = packet_confirm(inout io, inout keys, inout client, inout wire[0..retry], clock);
+    if client.phase != Phase::Confirmed {
+        return false;
+    }
+    let driver = driver_attach_params(inout client, in cparams.as_slice(), STREAM_SLOTS, config());
+    if client.session.resumed != resumed || server.session.resumed != resumed {
+        return false;
+    }
+    let mut left = Endpoint { fd: client_fd, keys, io, driver };
+    let ok = application(inout left, inout right, inout clock, in body, in datagram);
+    if !resumed && ok {
+        tickets
+            .server = Option::Some(mux_issue_ticket(
+                inout right.io.path,
+                in server,
+                ISSUE_MS,
+                LIFETIME_SECS,
+                true
+            ));
+        for _attempt in 0..MAX_POLLS {
+            clock = clock +% STEP_NS;
+            let length = mux_send(
+                inout right.io.path,
+                inout right.keys,
+                in client_id.as_bytes(),
+                ACK_EXPONENT,
+                clock,
+                inout wire.as_slice_mut()
+            );
+            if length == 0 {
+                break;
+            }
+            send(server_fd, inout left, clock, inout wire[0..length]);
+            if mux_ticket_ready(in left.io.path) {
+                break;
+            }
+        }
+        tickets.client = Option::Some(mux_take_ticket(inout left.io.path, in client, ISSUE_MS));
+        if mux_ticket_ready(in left.io.path) {
+            return false;
+        }
+    }
+    quic_tls_close(inout client);
+    quic_tls_close(inout server);
+    close(inout left.keys);
+    close(inout right.keys);
+    ok
+}
+
+pub fn live(
+    client_fd: i32,
+    server_fd: i32,
+    in certificate: Slice[u8],
+    in key: Slice[u8],
+    in root: Slice[u8],
+    in body: Slice[u8],
+    in datagram: Slice[u8]
+) -> bool eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[LinkError],
+    Fail[WireError],
+    Fail[TransportParameterError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[WarpError],
+    Fail[TicketError],
+    Fail[RouteFault]
+] {
+    let mut tickets = Cache { client: Option::None, server: Option::None };
+    roundtrip(
+        in CLIENT_ID,
+        in SERVER_ID,
+        in ORIGINAL_ID,
+        inout tickets,
+        false,
+        client_fd,
+        server_fd,
+        in certificate,
+        in key,
+        in root,
+        in body,
+        in datagram
+    )
+        && roundtrip(
+            in RESUMED_CLIENT_ID,
+            in RESUMED_SERVER_ID,
+            in RESUMED_ORIGINAL_ID,
+            inout tickets,
+            true,
+            client_fd,
+            server_fd,
+            in certificate,
+            in key,
+            in root,
+            in body,
+            in datagram
+        )
+}

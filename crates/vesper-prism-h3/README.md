@@ -12,21 +12,96 @@ opening any application streams. Supply the local transport parameters,
 a bounded stream slot count and the same H3 configuration as the role core.
 The adapter reads the peer's negotiated transport parameters.
 
-Feed authenticated 1-RTT payloads to `warp_receive`, then call
-`warp_server_poll` or `warp_client_poll` with a packet payload buffer.
-The returned byte count covers the frames to send. The caller owns packet
-protection, ACK processing, retransmission and socket I/O. Poll again
-while the core produces frames. Receive windows stay fixed at the advertised
-offsets. Peer credit updates can unblock writes. Both local and peer streams
-consume slots, including implicitly opened streams.
+For a client that has sent Finished and is awaiting HANDSHAKE_DONE, use
+`packet_io_pending` before attaching the driver. Install the idle policy,
+take the TLS 1-RTT keys once, and pass server 1-RTT packets to
+`packet_confirm`. Preserve any application data from the returned payload
+spans. At confirmation, attach the driver and pass those payloads through
+`warp_receive`. Keep the original `PacketIo` and keys throughout. A server
+can queue HANDSHAKE_DONE with `mux_handshake_done` after verifying Finished.
+
+For protected packets, create a `PacketIo` with `packet_io_new`. Keep the
+1-RTT keys, connection IDs and packet history for the life of the connection.
+Pass each datagram to `packet_receive` and use `packet_server_poll` or
+`packet_client_poll` to write protected packets. Poll until the byte count
+is zero. Call `packet_timeout` when the recovery deadline expires. The
+adapter authenticates packets before processing ACKs or application frames.
+Lost frames and probes use fresh packet numbers and retain stream offsets.
+The caller supplies the monotonic clock and datagram I/O.
+
+The packet driver enables authenticated session tickets when negotiated.
+Keep the TLS state until ticket processing finishes. Use the Warp TLS
+`mux_issue_ticket` and `mux_take_ticket` calls on `PacketIo.path`. The Linux
+loopback test repeats its HTTP and WebTransport exchange after resuming
+with a ticket from the first connection.
+
+Use `packet_idle` before application traffic to install the negotiated idle
+timeout. Schedule `packet_timeout` and a role poll at `packet_deadline`.
+For graceful connection shutdown call `packet_close` with the HTTP/3
+application error and reason, then poll immediately. The packet driver
+suppresses new stream traffic during closing and draining.
+
+For multiple addresses pair the same `PacketIo` and keys with a Warp
+`Route` created by `quic_tls_route`. Use `packet_receive_from` for incoming
+datagrams. Before each role poll call `packet_route_poll` and send any
+nonempty validation datagram on its indicated path. A zero length permits
+the role poll to send on that path. Stream offsets and HTTP/3 state
+survive validation, connection ID rotation and port rebinding.
+
+For an existing QUIC packet driver, feed authenticated 1-RTT payloads to
+`warp_receive`, then call `warp_server_poll` or `warp_client_poll` with a
+payload buffer. Both paths replenish connection and stream receive credit
+as the application consumes bytes. The advertised limits advance when
+MAX_DATA and MAX_STREAM_DATA fit in the output buffer. Peer credit updates
+can unblock writes. Reserve enough slots for both local concurrency and
+the sum of the two initial peer stream limits. Implicitly opened streams
+also consume slots. Once the application drains incoming data or observes
+a reset and the outgoing side finishes, the adapter recycles the slot.
+Continue polling to send MAX_STREAMS and let the peer open more streams.
+
+Build a header list with `headers_new` and `headers_add`. Queue a request
+with `warp_request`, passing an empty protocol for HTTP or a negotiated
+protocol for extended CONNECT. Streaming requests use the client core's
+body and FIN operations after the initial headers. Reply with
+`warp_response` or accept a CONNECT with `warp_accept_session`.
+
+For whole HTTP requests, `prism_start` drains the server events into a
+service batch. Call `prism_next` until it returns no request. Each request
+has the original target and the single decoded Prism target, plus its
+method, headers and body. The authority supplies the first host header.
+Middleware can use `prism_respond` directly. Otherwise call `prism_route`
+with a Prism router and use the returned route index and captures to
+select a handler. The batch automatically answers invalid targets,
+missing routes, method mismatches, work-limit failures and unsupported
+CONNECT requests. `prism_respond` filters hop-by-hop fields and starts
+GOAWAY when the handler requests a close. Advancing the batch resets an
+unanswered request. Inspect `batch.report` after draining, then poll the
+server to transmit the queued replies. For streaming or WebTransport
+applications use the event API directly.
+
+After polling, call `warp_events` on the role's connection and iterate
+`next_event` until `EventKind::NoEvent`. The batch owns its HTTP and
+session bytes, so subsequent polls leave the prior batch intact. Use
+`event_bytes` for a span and `next_field` on a copy of the headers or
+trailers cursor. Repeated names keep their wire order.
 
 WebTransport uses the HTTP scheduler for stream headers. Drain them before
-writing opaque bytes with `warp_wt_write`. HTTP datagrams use capsules on
-the CONNECT stream. The Rust-facing `Transport` adapter remains in use.
+writing opaque bytes with `packet_wt_write` or `warp_wt_write`.
+
+For HTTP datagrams over QUIC, advertise `max_datagram_frame_size` during
+TLS, enable `h3_datagram` and use `driver_attach_params` with the original
+local transport parameter bytes. Call `packet_datagram` on an established
+session. A positive length is a protected, unreliable packet. A successful
+zero length means the capsule fallback queued the data on the CONNECT
+stream. Both paths deliver `SessionDatagram` events. The receive queue
+holds up to 64 datagrams and 256 KiB between driver polls. Excess
+datagrams count toward the session's dropped total. The Rust-facing
+`Transport` adapter remains in use.
 
 ## Builds
 
 - `cargo test -p vesper-prism-h3`. QPACK (Huffman code, prefixed integers, static and dynamic tables, encoder, decoder), frames, priorities, capsules, the message rules and the connection, client and session state machines run in Vesper through `port/binding.rs`.
 - Port checks, the tests and one divergence check per ported module: `aspect crate prism-h3 check`.
 - `bazel test //crates/vesper-prism-h3:h3_peer_differential` checks fragmented CONNECT requests, negotiated settings, accepted responses and truncated inputs against `wtransport-proto`. The test supplies fixed post-handshake secrets and sends every fragment through authenticated Vesper 1-RTT packets with independent packet number spaces.
+- On Linux, `bazel test //crates/vesper-prism-h3:live_differential` runs both Vesper peers over UDP loopback. It exchanges protected CRYPTO flights, verifies the server certificate, drops HANDSHAKE_DONE once, echoes HTTP bodies larger than the initial flow-control window, and sends WebTransport datagrams on a second request stream. The Rust test supplies socket descriptors, fixture bytes and assertions.
 - ABBA benchmark against the last Rust builds: `aspect crate prism-h3 bench` (`CALLGRIND=1` adds instruction counts).

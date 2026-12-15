@@ -1,4 +1,4 @@
-//! Exchange in-memory datagrams with a real Quinn endpoint. The test
+//! Exchange in-memory and live datagrams with a real Quinn endpoint. The test
 //! delivers packets and drives the client's transitions between spaces.
 use std::{
     net::SocketAddr,
@@ -22,6 +22,10 @@ use vesper_warp_tls::{Side, Space};
 use super::{MAX_PN_BYTES, MIN_INITIAL, PacketType, PlainPacket};
 use crate::{SERVER_PUBLIC, common::*, port};
 
+#[cfg(target_os = "linux")]
+#[path = "udp.rs"]
+mod udp;
+
 const INITIAL_RTT_NS: u64 = 333_000_000;
 const HISTORY: u64 = 32;
 const STREAM_ID: u64 = 0;
@@ -33,6 +37,462 @@ const ACK_FRAME_TYPE: u8 = 0x02;
 const RETIRE_NS: u64 = 1_000_000_000;
 const CLIENT_ADDR: &str = "127.0.0.1:44330";
 
+fn connected_keys() -> (DataKeys, DataKeys, port::vesper__warp_2tls__route__Route) {
+    use vesper_warp_tls::{ConnectionId, TransportParameters};
+    let params = TransportParameters {
+        original_destination_connection_id: Some(ConnectionId::new(ODCID).unwrap()),
+        ..server_params()
+    }
+    .encode(Side::Server)
+    .unwrap();
+    let mut prefs = port::Preferences::new();
+    assert!(prefs.protocol(ALPN).unwrap());
+    assert!(
+        prefs
+            .cipher(port::vesper__warp_2crypto__Cipher::Aes256Gcm)
+            .unwrap()
+    );
+    let mut chain = port::ServerChain::new();
+    assert!(
+        chain
+            .add(include_bytes!("../tests/fixtures/p384-chained.der"))
+            .unwrap()
+    );
+    assert!(
+        chain
+            .add(include_bytes!("../tests/fixtures/issuer.der"))
+            .unwrap()
+    );
+    let mut hello = vec![];
+    let mut client = port::QuicTls::negotiate_client(
+        &prefs,
+        SERVER_NAME.as_bytes(),
+        &client_params().encode(Side::Client).unwrap(),
+        &mut hello,
+    )
+    .unwrap();
+    let (mut initial, mut flight) = (vec![], vec![]);
+    let mut server = port::QuicTls::negotiate_server(
+        &prefs,
+        &hello,
+        &params,
+        CLIENT_SCID,
+        &chain,
+        port::ServerSignature::EcdsaP384,
+        crate::P384_TEST_KEY,
+        &mut initial,
+        &mut flight,
+    )
+    .unwrap();
+    client.server_hello(&initial).unwrap();
+    let reply = client
+        .verified_server_flight(
+            &flight,
+            crate::RSA_ROOT,
+            NOW_SECS,
+            SERVER_SCID,
+            ODCID,
+            false,
+            &[],
+        )
+        .unwrap();
+    server.client_finished(&reply).unwrap();
+    client.confirm().unwrap();
+    let pair = (
+        client.one_rtt(1, RETIRE_NS).unwrap(),
+        server.one_rtt(1, RETIRE_NS).unwrap(),
+        client
+            .route(
+                &client_params().encode(Side::Client).unwrap(),
+                ORIGINAL_PATH,
+            )
+            .unwrap(),
+    );
+    client.close();
+    server.close();
+    pair
+}
+
+#[test]
+fn idle_timeout_uses_three_pto_floor_and_only_the_first_eliciting_send() {
+    let (mut keys, mut peer, _) = connected_keys();
+    let mut path = port::mux_new(
+        MIN_INITIAL as u64,
+        ACK_DELAY_NS,
+        ACK_DELAY_EXPONENT,
+        INITIAL_RTT_NS,
+        HISTORY,
+        ACK_DELAY_NS,
+    )
+    .unwrap();
+    let mut wire = [0; MIN_INITIAL];
+    let start = 1;
+    assert!(port::mux_idle(&mut path, 1, 100, start));
+    assert!(!port::mux_idle(&mut path, 0, 0, start));
+    let expires = port::mux_deadline(&path);
+    assert!(expires >= start + 3 * INITIAL_RTT_NS);
+    for now in [start + 1, start + 2] {
+        let n = port::mux_datagram(
+            &mut path,
+            &mut keys,
+            SERVER_SCID,
+            MIN_INITIAL as u64,
+            b"data",
+            now,
+            &mut wire,
+        )
+        .unwrap();
+        assert!(n > 0);
+        assert_eq!(path.as_ref().life().expires_ns, expires + 1);
+    }
+    port::mux_timeout(&mut path, &mut keys, expires + 1).unwrap();
+    assert_eq!(path.as_ref().life().phase, port::ConnectionPhase::TimedOut);
+    assert_eq!(port::mux_deadline(&path), u64::MAX);
+    assert_eq!(port::mux_capacity(&path), 0);
+    port::close_data_keys(&mut keys);
+    port::close_data_keys(&mut peer);
+}
+
+#[test]
+fn close_repeats_only_after_authenticated_input_and_peer_drains_silently() {
+    use port::ConnectionPhase;
+    let (mut local, mut remote, _) = connected_keys();
+    let new_mux = || {
+        port::mux_new(
+            MIN_INITIAL as u64,
+            ACK_DELAY_NS,
+            ACK_DELAY_EXPONENT,
+            INITIAL_RTT_NS,
+            HISTORY,
+            ACK_DELAY_NS,
+        )
+        .unwrap()
+    };
+    let (mut a, mut b) = (new_mux(), new_mux());
+    let mut wire = [0; MIN_INITIAL];
+    let now = 1;
+    let error = 4;
+    let offending_frame = 8;
+    assert!(port::mux_close(&mut a, false, error, offending_frame, b"stream", now).unwrap());
+    let dropped = port::mux_send(
+        &mut a,
+        &mut local,
+        SERVER_SCID,
+        ACK_DELAY_EXPONENT,
+        now,
+        &mut wire,
+    )
+    .unwrap();
+    assert!(dropped > 0);
+    assert_eq!(a.as_ref().life().phase, ConnectionPhase::Closing);
+    assert!(
+        port::mux_open(
+            &mut a,
+            &mut local,
+            &mut wire[..dropped as usize],
+            CLIENT_SCID,
+            now
+        )
+        .is_err()
+    );
+    assert!(!a.as_ref().life().close_pending);
+    let n = port::mux_datagram(
+        &mut b,
+        &mut remote,
+        CLIENT_SCID,
+        MIN_INITIAL as u64,
+        b"late",
+        now,
+        &mut wire,
+    )
+    .unwrap();
+    assert!(
+        port::mux_open(
+            &mut a,
+            &mut local,
+            &mut wire[..n as usize],
+            CLIENT_SCID,
+            now
+        )
+        .is_err()
+    );
+    assert!(a.as_ref().life().close_pending);
+    let retry = port::mux_deadline(&a);
+    assert!(retry > now);
+    assert_eq!(
+        port::mux_send(
+            &mut a,
+            &mut local,
+            SERVER_SCID,
+            ACK_DELAY_EXPONENT,
+            retry - 1,
+            &mut wire
+        )
+        .unwrap(),
+        0
+    );
+    let n = port::mux_send(
+        &mut a,
+        &mut local,
+        SERVER_SCID,
+        ACK_DELAY_EXPONENT,
+        retry,
+        &mut wire,
+    )
+    .unwrap();
+    assert!(n > 0);
+    let opened = port::mux_open(
+        &mut b,
+        &mut remote,
+        &mut wire[..n as usize],
+        SERVER_SCID,
+        retry,
+    )
+    .unwrap();
+    assert_eq!(opened.packet_number, 1);
+    let signal = b.as_ref().numbers().peer_close().unwrap();
+    assert!(!signal.application);
+    assert_eq!((signal.code, signal.frame_type), (error, offending_frame));
+    assert_eq!(b.as_ref().life().phase, ConnectionPhase::PeerDraining);
+    assert_eq!(
+        port::mux_send(
+            &mut b,
+            &mut remote,
+            CLIENT_SCID,
+            ACK_DELAY_EXPONENT,
+            retry,
+            &mut wire
+        )
+        .unwrap(),
+        0
+    );
+    let end = port::mux_deadline(&b);
+    port::mux_timeout(&mut b, &mut remote, end).unwrap();
+    assert_eq!(b.as_ref().life().phase, ConnectionPhase::Terminated);
+    port::close_data_keys(&mut local);
+    port::close_data_keys(&mut remote);
+}
+
+const ORIGINAL_PATH: u64 = 1;
+
+#[test]
+fn listener_dispatch_distinguishes_all_cid_bytes_and_rejects_stale_slots() {
+    use port::DispatchAction::{DeliverPacket, ResetCandidate};
+    const MAX_CID: usize = 20;
+    const SHORT_FIXED_BIT: u8 = 0x40;
+    const SAMPLE_AND_NUMBER: usize = 20;
+    let packet = |cid: &[u8]| {
+        let mut wire = vec![SHORT_FIXED_BIT];
+        wire.extend_from_slice(cid);
+        wire.extend([0; SAMPLE_AND_NUMBER]);
+        wire
+    };
+    for len in 1..=MAX_CID {
+        let mut table = port::listener_new(2, 3, len as u64).unwrap();
+        let first = vec![0; len];
+        let mut second = first.clone();
+        second[len - 1] = 1;
+        let a = port::listener_register(&mut table, &second, &[]).unwrap();
+        assert!(port::listener_register(&mut table, &second, &[]).is_err());
+        assert!(port::listener_register(&mut table, &first, &second).is_err());
+        let b = port::listener_register(&mut table, &first, &[]).unwrap();
+        assert!(port::listener_register(&mut table, &vec![2; len], &[]).is_err());
+        for (owner, cid) in [(a, &second), (b, &first)] {
+            let dispatch = port::listener_dispatch(&table, &packet(cid)).unwrap();
+            assert_eq!(dispatch.action.get(), DeliverPacket);
+            assert_eq!(dispatch.owner, owner);
+        }
+        assert!(port::listener_release(&mut table, &b));
+        assert_eq!(
+            port::listener_dispatch(&table, &packet(&first))
+                .unwrap()
+                .action
+                .get(),
+            ResetCandidate
+        );
+        let next = port::listener_register(&mut table, &first, &[]).unwrap();
+        assert_eq!(next.index, b.index);
+        assert_ne!(next.epoch, b.epoch);
+        assert!(!port::listener_release(&mut table, &b));
+        assert!(port::listener_live(&table, &next));
+        assert_eq!(
+            port::listener_dispatch(&table, &packet(&second))
+                .unwrap()
+                .owner,
+            a
+        );
+        assert!(port::listener_dispatch(&table, &[SHORT_FIXED_BIT]).is_err());
+    }
+}
+
+#[test]
+fn protected_new_token_replaces_the_previous_address_grant() {
+    use port::DispatchAction::{DeliverPacket, ResetCandidate};
+    const NEXT_CID: &[u8] = b"next";
+    const RETIRE_ORIGINAL: &[u8] = &[0x19, 0];
+    let (mut client, mut server, mut route) = connected_keys();
+    let mut table = port::listener_new(2, 4, CLIENT_SCID.len() as u64).unwrap();
+    let owner = port::listener_register(&mut table, CLIENT_SCID, &[]).unwrap();
+    let other = port::listener_register(&mut table, NEXT_CID, &[]).unwrap();
+    port::route_issue(&mut route, NEXT_CID, &[7; 16]).unwrap();
+    assert!(port::listener_sync(&mut table, &owner, &route).is_err());
+    let new_mux = || {
+        port::mux_new(
+            MIN_INITIAL as u64,
+            ACK_DELAY_NS,
+            ACK_DELAY_EXPONENT,
+            INITIAL_RTT_NS,
+            HISTORY,
+            ACK_DELAY_NS,
+        )
+        .unwrap()
+    };
+    let (mut tx, mut rx) = (new_mux(), new_mux());
+    let mut frame = [0; MIN_INITIAL];
+    let mut wire = [0; MIN_INITIAL];
+    let mut original = vec![];
+    for (now, cid) in [(1, CLIENT_SCID), (2, NEXT_CID)] {
+        let token = port::address_token(&[7; 32], &[127, 0, 0, 1], 4433, false, &[], now).unwrap();
+        let mut size = port::new_token_frame(&token, &mut frame).unwrap() as usize;
+        if cid == NEXT_CID {
+            assert!(port::listener_release(&mut table, &other));
+            port::listener_sync(&mut table, &owner, &route).unwrap();
+            frame[size..size + RETIRE_ORIGINAL.len()].copy_from_slice(RETIRE_ORIGINAL);
+            size += RETIRE_ORIGINAL.len();
+        }
+        assert!(port::mux_offer(&mut tx, &frame[..size]).unwrap());
+        let n = port::mux_send(
+            &mut tx,
+            &mut server,
+            cid,
+            ACK_DELAY_EXPONENT,
+            now,
+            &mut wire,
+        )
+        .unwrap();
+        let dispatch = port::listener_dispatch(&table, &wire[..n as usize]).unwrap();
+        assert_eq!(dispatch.action.get(), DeliverPacket);
+        assert_eq!(dispatch.owner, owner);
+        if cid == CLIENT_SCID {
+            original.extend_from_slice(&wire[..n as usize]);
+        }
+        port::route_open(
+            &mut route,
+            &mut rx,
+            &mut client,
+            &mut wire[..n as usize],
+            ORIGINAL_PATH,
+            false,
+            now,
+        )
+        .unwrap();
+        assert_eq!(route.as_ref().saved_token().to_vec(), token);
+    }
+    port::listener_sync(&mut table, &owner, &route).unwrap();
+    assert_eq!(
+        port::listener_dispatch(&table, &original)
+            .unwrap()
+            .action
+            .get(),
+        ResetCandidate
+    );
+    port::close_data_keys(&mut client);
+    port::close_data_keys(&mut server);
+}
+
+#[test]
+fn retry_and_new_tokens_are_tied_to_address_kind_time_and_key() {
+    use port::AddressValidateError::vesper__warp_2tls__address__AddressError as Rejected;
+    use port::vesper__warp_2tls__address__AddressError as AddressError;
+    const KEY: &[u8; 32] = &[7; 32];
+    const PORT: u16 = 4433;
+    const ISSUED: u64 = 100;
+    const RETRY_AGE: u64 = 20;
+    const NEW_AGE: u64 = 40;
+    let validate = |key: &[u8], ip: &[u8], port, token: &[u8], at| {
+        port::address_validate(key, ip, port, token, at, RETRY_AGE, NEW_AGE)
+    };
+    for ip in [&[192, 0, 2, 1][..], &std::net::Ipv6Addr::LOCALHOST.octets()] {
+        for (retry, cid, age) in [(true, ODCID, RETRY_AGE), (false, &[][..], NEW_AGE)] {
+            let token = port::address_token(KEY, ip, PORT, retry, cid, ISSUED).unwrap();
+            let again = port::address_token(KEY, ip, PORT, retry, cid, ISSUED).unwrap();
+            assert_ne!(token, again);
+            let grant = validate(KEY, ip, PORT, &token, ISSUED + age).unwrap();
+            assert_eq!(grant.as_ref().retry(), retry);
+            assert_eq!(grant.as_ref().original_dcid().to_vec(), cid);
+            let wrong = validate(KEY, ip, PORT + 1, &token, ISSUED).unwrap_err();
+            assert_eq!(wrong, Rejected(AddressError::WrongPeerAddress));
+            for at in [ISSUED - 1, ISSUED + age + 1] {
+                assert_eq!(
+                    validate(KEY, ip, PORT, &token, at).unwrap_err(),
+                    Rejected(AddressError::ExpiredToken)
+                );
+            }
+            assert_eq!(
+                validate(&[8; 32], ip, PORT, &token, ISSUED).unwrap_err(),
+                Rejected(AddressError::InvalidToken)
+            );
+            for i in 0..token.len() {
+                let mut changed = token.clone();
+                changed[i] ^= 1;
+                assert_eq!(
+                    validate(KEY, ip, PORT, &changed, ISSUED).unwrap_err(),
+                    Rejected(AddressError::InvalidToken)
+                );
+            }
+            let mut frame = [0; MIN_INITIAL];
+            let size = if retry {
+                port::retry_packet(cid, CLIENT_SCID, SERVER_SCID, &token, &mut frame).unwrap()
+            } else {
+                port::new_token_frame(&token, &mut frame).unwrap()
+            };
+            assert!(
+                frame[..size as usize]
+                    .windows(token.len())
+                    .any(|w| w == token)
+            );
+            if retry {
+                vesper_warp_crypto::verify_retry_integrity(cid, &frame[..size as usize]).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn stateless_reset_is_shorter_and_uses_truncated_hmac_sha256() {
+    // RFC 4231 case 1 with the HMAC key zero-padded to 32 bytes.
+    let mut key = [0; 32];
+    key[..20].fill(0x0b);
+    const CID: &[u8] = b"Hi There";
+    const EXPECTED: &[u8] = &[
+        0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, 0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b, 0xf1,
+        0x2b,
+    ];
+    assert_eq!(port::reset_secret(&key, CID).unwrap(), EXPECTED);
+    let mut wire = [0; MIN_INITIAL];
+    for (received, expected) in [(21, 0), (22, 21), (44, 43), (1200, 43)] {
+        let n = port::stateless_reset(&key, CID, received, &mut wire).unwrap() as usize;
+        assert_eq!(n, expected);
+        if n > 0 {
+            assert_eq!(wire[0] & 0xc0, 0x40);
+            assert!(wire[..n].ends_with(EXPECTED));
+        }
+    }
+}
+
+#[test]
+fn retry_integrity_binds_original_destination_and_token() {
+    let mut packet = [0; MIN_INITIAL];
+    let len = port::retry_packet(ODCID, CLIENT_SCID, SERVER_SCID, b"address", &mut packet).unwrap()
+        as usize;
+    let retry = &mut packet[..len];
+    vesper_warp_crypto::verify_retry_integrity(ODCID, retry).unwrap();
+    assert!(vesper_warp_crypto::verify_retry_integrity(SERVER_SCID, retry).is_err());
+    *retry.last_mut().unwrap() ^= 1;
+    assert!(vesper_warp_crypto::verify_retry_integrity(ODCID, retry).is_err());
+    assert!(port::retry_packet(ODCID, CLIENT_SCID, ODCID, b"address", &mut packet).is_err());
+}
+
 struct Server {
     endpoint: Endpoint,
     handle: ConnectionHandle,
@@ -43,8 +503,11 @@ struct Server {
 
 impl Server {
     fn accept(initial: &[u8]) -> Self {
+        Self::accept_from(initial, CLIENT_ADDR.parse().unwrap())
+    }
+
+    fn accept_from(initial: &[u8], client: SocketAddr) -> Self {
         let now = Instant::now();
-        let client = CLIENT_ADDR.parse().unwrap();
         let config = QuicServerConfig::try_from(server_setup().config().clone()).unwrap();
         let server = ServerConfig::with_crypto(Arc::new(config));
         let mut endpoint = Endpoint::new(Arc::default(), Some(Arc::new(server)), false, None);
@@ -64,6 +527,11 @@ impl Server {
     }
 
     fn deliver(&mut self, packet: &[u8]) {
+        self.deliver_packet(packet);
+        assert!(!self.conn.is_closed());
+    }
+
+    fn deliver_packet(&mut self, packet: &[u8]) {
         let event = self.endpoint.handle(
             self.now,
             self.client,
@@ -77,10 +545,13 @@ impl Server {
         };
         assert_eq!(handle, self.handle);
         self.conn.handle_event(event);
-        assert!(!self.conn.is_closed());
     }
 
     fn drain(&mut self, packets: &mut Vec<Packet>) {
+        self.drain_through(packets, |bytes| BytesMut::from(bytes));
+    }
+
+    fn drain_through(&mut self, packets: &mut Vec<Packet>, transmit: impl Fn(&[u8]) -> BytesMut) {
         while let Some(event) = self.conn.poll_endpoint_events() {
             if let Some(response) = self.endpoint.handle_event(self.handle, event) {
                 self.conn.handle_event(response);
@@ -89,7 +560,7 @@ impl Server {
         let mut buf = vec![];
         while let Some(tx) = self.conn.poll_transmit(self.now, 1, &mut buf) {
             assert_eq!(tx.destination, self.client);
-            let mut datagram = BytesMut::from(&buf[..tx.size]);
+            let mut datagram = transmit(&buf[..tx.size]);
             while !datagram.is_empty() {
                 let header = port::boundary(&datagram, CLIENT_SCID).unwrap();
                 let wire = datagram.split_to(header.packet_len as usize);

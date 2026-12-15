@@ -13,7 +13,7 @@
 //! | X25519 | `x25519-dalek` |
 //! | Ed25519 (strict verification) | `ed25519-dalek` |
 //! | ML-KEM-768 (FIPS 203) | Cryspen `libcrux-ml-kem` (portable, AVX2, NEON) |
-//! | ECDSA P-256/P-384, RSA PSS and PKCS #1 v1.5 verification | `ring` |
+//! | ECDSA P-256/P-384, RSA PSS, PKCS #1 v1.5 verification | `ring` |
 //! | Operating-system randomness | `getrandom` |
 //! | Constant-time equality, zeroization | `subtle`, `zeroize` |
 //! | Locked secret pages (`mlock`, `MADV_DONTDUMP`, volatile wipe) | `region`, `libc` ([`pages`]) |
@@ -123,6 +123,17 @@ pub mod rsa {
     pub const PKCS1_SHA256: u32 = 4;
     pub const PKCS1_SHA384: u32 = 5;
     pub const PKCS1_SHA512: u32 = 6;
+}
+
+/// PKCS #8 signing algorithms. ECDSA signatures use ASN.1 encoding.
+pub mod signing {
+    pub const P256_SHA256: u32 = 1;
+    pub const P384_SHA384: u32 = 2;
+    pub const RSA_PSS_SHA256: u32 = 3;
+    pub const RSA_PSS_SHA384: u32 = 4;
+    pub const RSA_PSS_SHA512: u32 = 5;
+    /// Upper bound for an 8192-bit RSA modulus.
+    pub const MAX_SIGNATURE_BYTES: usize = 1024;
 }
 
 /// The AEAD tag length of every supported algorithm.
@@ -1115,7 +1126,85 @@ pub unsafe extern "C" fn vcr_mlkem768_decaps(
 }
 
 // ---------------------------------------------------------------------------
-// ECDSA verification (ring).
+// PKCS #8 signing and verification (ring).
+
+/// Sign a message with a PKCS #8 key. On success `used[0]` gives the
+/// signature length in bytes. See [`signing`] for algorithm codes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vcr_pkcs8_sign(
+    alg: u32,
+    key: *const u8,
+    key_len: usize,
+    msg: *const u8,
+    msg_len: usize,
+    out: *mut u8,
+    out_len: usize,
+    used: *mut u32,
+    used_len: usize,
+) -> u32 {
+    use ring::signature as s;
+    if used_len != 1 || used.is_null() {
+        return LENGTH;
+    }
+    // SAFETY: the `.vsys` contract guarantees disjoint, live slices.
+    let (key, msg, out) = unsafe {
+        (
+            slice(key, key_len),
+            slice(msg, msg_len),
+            slice_mut(out, out_len),
+        )
+    };
+    guard(|| {
+        let rng = ring::rand::SystemRandom::new();
+        let mut complete = |signature: &[u8]| {
+            let Some(dest) = out.get_mut(..signature.len()) else {
+                return LENGTH;
+            };
+            let Ok(len) = u32::try_from(signature.len()) else {
+                return LENGTH;
+            };
+            dest.copy_from_slice(signature);
+            // SAFETY: the single writable word was checked above.
+            unsafe { used.write(len) };
+            OK
+        };
+        match alg {
+            signing::P256_SHA256 | signing::P384_SHA384 => {
+                let scheme = if alg == signing::P256_SHA256 {
+                    &s::ECDSA_P256_SHA256_ASN1_SIGNING
+                } else {
+                    &s::ECDSA_P384_SHA384_ASN1_SIGNING
+                };
+                let Ok(pair) = s::EcdsaKeyPair::from_pkcs8(scheme, key, &rng) else {
+                    return AUTH;
+                };
+                let Ok(signature) = pair.sign(&rng, msg) else {
+                    return FAILED;
+                };
+                complete(signature.as_ref())
+            }
+            _ => {
+                let padding = match alg {
+                    signing::RSA_PSS_SHA256 => &s::RSA_PSS_SHA256,
+                    signing::RSA_PSS_SHA384 => &s::RSA_PSS_SHA384,
+                    signing::RSA_PSS_SHA512 => &s::RSA_PSS_SHA512,
+                    _ => return UNSUPPORTED,
+                };
+                let Ok(pair) = s::RsaKeyPair::from_pkcs8(key) else {
+                    return AUTH;
+                };
+                let mut scratch = [0; signing::MAX_SIGNATURE_BYTES];
+                let Some(signature) = scratch.get_mut(..pair.public().modulus_len()) else {
+                    return LENGTH;
+                };
+                if pair.sign(padding, &rng, msg, signature).is_err() {
+                    return FAILED;
+                }
+                complete(signature)
+            }
+        }
+    })
+}
 
 /// Verifies an ECDSA signature over `msg` with an uncompressed SEC1 public
 /// point, using ring's algorithm `alg` ([`ecdsa`] codes). [`AUTH`] for a
@@ -1237,6 +1326,7 @@ pub fn symbols() -> Vec<(&'static str, *const u8)> {
         ("vcr_mlkem768_validate", vcr_mlkem768_validate as *const u8),
         ("vcr_mlkem768_encaps", vcr_mlkem768_encaps as *const u8),
         ("vcr_mlkem768_decaps", vcr_mlkem768_decaps as *const u8),
+        ("vcr_pkcs8_sign", vcr_pkcs8_sign as *const u8),
         ("vcr_ecdsa_verify", vcr_ecdsa_verify as *const u8),
         ("vcr_rsa_verify", vcr_rsa_verify as *const u8),
         ("vcr_pages_new", pages::vcr_pages_new as *const u8),

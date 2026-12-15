@@ -20,11 +20,12 @@ enum Id: _ {
     PreferredAddress = 13,
     ActiveCidLimit = 14,
     InitialScid = 15,
-    RetryScid = 16
+    RetryScid = 16,
+    MaxDatagramFrame = 32
 }
 
 pub const MAX_CID_LEN: u64 = 20;
-const RESET_TOKEN_LEN: u64 = 16;
+pub const RESET_TOKEN_LEN: u64 = 16;
 const IPV4_LEN: u64 = 4;
 const IPV6_LEN: u64 = 16;
 const PORT_LEN: u64 = 2;
@@ -70,6 +71,7 @@ pub copy struct TransportParameters {
     max_idle_timeout_ms: u64,
     stateless_reset_token: ParamSpan,
     max_udp_payload_size: u64,
+    max_datagram_frame_size: u64,
     initial_max_data: u64,
     initial_max_stream_data_bidi_local: u64,
     initial_max_stream_data_bidi_remote: u64,
@@ -92,6 +94,7 @@ pub fn params_default() -> TransportParameters {
         max_idle_timeout_ms: 0,
         stateless_reset_token: absent,
         max_udp_payload_size: MAX_UDP_PAYLOAD,
+        max_datagram_frame_size: 0,
         initial_max_data: 0,
         initial_max_stream_data_bidi_local: 0,
         initial_max_stream_data_bidi_remote: 0,
@@ -174,6 +177,9 @@ fn check_preferred(in source: Slice[u8], span: ParamSpan) eff [Fail[TransportPar
 }
 
 fn check_values(p: TransportParameters) eff [Fail[TransportParameterError]] {
+    if p.max_datagram_frame_size > VARINT_MAX {
+        invalid(Id::MaxDatagramFrame);
+    }
     if p.max_udp_payload_size < MIN_UDP_PAYLOAD {
         invalid(Id::UdpPayload);
     }
@@ -203,9 +209,26 @@ fn required(p: TransportParameters, server: bool) eff [Fail[TransportParameterEr
     }
 }
 
+// RFC 9000 canonicalization treats extensions as opaque unknown IDs.
+// TLS and transports that opt in also parse the RFC 9221 limit.
+pub fn params_base(
+    in wire: Slice[u8],
+    server: bool
+) -> TransportParameters eff [Fail[TransportParameterError]] {
+    decode(in wire, server, false)
+}
+
 pub fn params_decode(
     in wire: Slice[u8],
     server: bool
+) -> TransportParameters eff [Fail[TransportParameterError]] {
+    decode(in wire, server, true)
+}
+
+fn decode(
+    in wire: Slice[u8],
+    server: bool,
+    datagrams: bool
 ) -> TransportParameters eff [Fail[TransportParameterError]] {
     let mut p = params_default();
     let mut seen: u64 = 0;
@@ -232,7 +255,7 @@ pub fn params_decode(
         }
         pos = start +% len;
         // Skip unknown and reserved parameters even if repeated.
-        if id > Id::RetryScid {
+        if id > Id::RetryScid && (!datagrams || id != Id::MaxDatagramFrame) {
             continue;
         }
         let bit = wrapping_shl_u64(1, wrapping_u32(id));
@@ -281,6 +304,8 @@ pub fn params_decode(
                 p.max_idle_timeout_ms = v;
             } else if id == Id::UdpPayload {
                 p.max_udp_payload_size = v;
+            } else if id == Id::MaxDatagramFrame {
+                p.max_datagram_frame_size = v;
             } else if id == Id::MaxData {
                 p.initial_max_data = v;
             } else if id == Id::BidiLocal {
@@ -456,6 +481,9 @@ pub fn params_encode(
     put_bytes(inout dst, Id::PreferredAddress, p.preferred_address, in source);
     put_bytes(inout dst, Id::InitialScid, p.initial_source_connection_id, in source);
     put_bytes(inout dst, Id::RetryScid, p.retry_source_connection_id, in source);
+    if p.max_datagram_frame_size != 0 {
+        put_integer(inout dst, Id::MaxDatagramFrame, p.max_datagram_frame_size);
+    }
     dst
 }
 

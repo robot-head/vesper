@@ -1,21 +1,23 @@
+use self::datagram::recovery_frame_at;
+use self::post::{PostHandshake, post_new, post_receive};
 // QUIC v1 receive path, one replay window per packet number space.
 // The caller demultiplexes a datagram with boundary(), then supplies
 // exactly one packet to receive_long() or receive_data(). Neither a
 // header-protection guess nor a failed AEAD advances the replay window.
 use self::params::{MAX_CID_LEN};
-use self::protection::{peek, unprotect};
+use self::protection::{peek_for, unprotect_for};
 use self::update::{OneRtt, inspect, open};
 use @vesper/crypto::{CryptoError};
 use @vesper/warp::{
-    AckErr, AckRange, FrameErr, FrameW, HdrErr, Parsed, PktType, PnErr, RxState, frame_parse_at,
+    AckErr, AckRange, FrameErr, FrameW, HdrErr, Parsed, PktType, PnErr, RxState,
     header_check_reserved_bits, header_parse, pn_decode, received_check, received_new,
     received_on_packet, received_ack_delay, received_on_ack_sent, received_on_ack_of_ack,
     frame_encode, Sp
 };
 use @vesper/warp-crypto::{Cipher, Opened, OpenerSt, Unprot, WcErr, opener_new};
 
-const INITIAL_INDEX: u8 = 0;
-const HANDSHAKE_INDEX: u8 = 1;
+pub const INITIAL_INDEX: u8 = 0;
+pub const HANDSHAKE_INDEX: u8 = 1;
 pub const DATA_INDEX: u8 = 2;
 const BITS_PER_OCTET: u64 = 8;
 const NOT_ECT: u8 = 0;
@@ -27,6 +29,9 @@ pub copy enum SpaceError {
     Header {
         error: HdrErr
     },
+    ConnectionEnded,
+    UnexpectedPostHandshake,
+    PostHandshakeLimit,
     WrongDestination,
     UnsupportedPacket,
     WrongSpace,
@@ -50,8 +55,19 @@ pub copy struct Boundary {
     scid_len: u64
 }
 
+pub copy struct CloseSignal {
+    code: u64,
+    application: bool,
+    frame_type: u64,
+    start: u64,
+    end: u64
+}
+
 pub struct ReceiveSpace {
+    peer_close: Option[CloseSignal],
+    post: PostHandshake,
     space: PktType,
+    cipher: Cipher,
     opener: OpenerSt,
     state: RxState,
     ranges: ChunkSeq[AckRange]
@@ -70,10 +86,31 @@ pub fn receive_space_new(
     space: PktType,
     max_ack_delay_ns: u64
 ) -> ReceiveSpace eff [Fail[SpaceError]] {
+    receive_space_with_cipher(space, max_ack_delay_ns, Cipher::Aes128Gcm)
+}
+
+pub fn receive_space_with_cipher(
+    space: PktType,
+    max_ack_delay_ns: u64,
+    suite: Cipher
+) -> ReceiveSpace eff [Fail[SpaceError]] {
+    let cipher = if space == PktType::Initial {
+        Cipher::Aes128Gcm
+    } else {
+        suite
+    };
     let state = received_new(index(space), max_ack_delay_ns);
     let mut ranges = ChunkSeq::with_capacity[AckRange](RANGE_CAPACITY);
     ranges.resize(RANGE_CAPACITY, AckRange { smallest: 0, largest: 0 });
-    ReceiveSpace { space, opener: opener_new(Cipher::Aes128Gcm), state, ranges }
+    ReceiveSpace {
+        peer_close: Option::None,
+        post: post_new(),
+        space,
+        cipher,
+        opener: opener_new(cipher),
+        state,
+        ranges
+    }
 }
 
 // Encode the current ranges without clearing the ACK deadline. A short
@@ -146,7 +183,6 @@ pub fn boundary(in datagram: Slice[u8], in dcid: Slice[u8]) -> Boundary eff [Fai
         Parsed::Protected { h } => h,
         _ => return Fail::raise(SpaceError::UnsupportedPacket),
     };
-    let _space = index(h.packet_type);
     let end = h.dcid.start +% h.dcid.len;
     if !datagram[h.dcid.start..end].eq(in dcid) {
         Fail::raise(SpaceError::WrongDestination);
@@ -203,7 +239,12 @@ fn reconstruct(in rx: ReceiveSpace, in hdr: Unprot, now_ns: u64) -> u64 eff [Fai
     pn
 }
 
-fn ack_eliciting(space: PktType, in payload: Slice[u8]) -> bool eff [Fail[SpaceError]] {
+fn ack_eliciting(
+    space: PktType,
+    in payload: Slice[u8],
+    inout post: PostHandshake,
+    inout close: Option[CloseSignal]
+) -> bool eff [Fail[SpaceError]] {
     if payload.try_get(0) == Option::None {
         Fail::raise(SpaceError::SpaceFrame { error: FrameErr::EmptyPayload });
     }
@@ -211,13 +252,29 @@ fn ack_eliciting(space: PktType, in payload: Slice[u8]) -> bool eff [Fail[SpaceE
     let mut elicits = false;
     while at < payload.len() {
         let frame = handle Fail[FrameErr] in {
-            frame_parse_at(in payload, at, space)
+            recovery_frame_at(in payload, at, space)
         } with {
             return v => v,
             raise(error, _) => Fail::raise(SpaceError::SpaceFrame { error }),
         };
         match frame.f {
-            FrameW::Ack { .. } | FrameW::Padding { .. } | FrameW::ConnectionClose { .. } => {},
+            FrameW::Ack { .. } | FrameW::Padding { .. } => {},
+            FrameW::Crypto { offset, data } => {
+                if space == PktType::OneRtt {
+                    post_receive(inout post, offset, in payload[data.start..frame.end]);
+                }
+                elicits = true;
+            },
+            FrameW::ConnectionClose { error_code, has_frame_type, frame_type, .. } => {
+                close = Option::Some(CloseSignal {
+                    code: error_code,
+                    application: !has_frame_type,
+                    frame_type,
+                    start: at,
+                    end: frame.end
+                });
+                return elicits;
+            },
             _ => {
                 elicits = true;
             },
@@ -228,7 +285,8 @@ fn ack_eliciting(space: PktType, in payload: Slice[u8]) -> bool eff [Fail[SpaceE
 }
 
 fn record(
-    inout rx.{space, state, ranges}: ReceiveSpace,
+    inout rx.{state, ranges, peer_close, post}: ReceiveSpace,
+    packet_type: PktType,
     in packet: Slice[u8],
     info: Opened,
     now_ns: u64
@@ -236,13 +294,19 @@ fn record(
     // RFC 9000 §17: reserved bits are a protocol error only after AEAD
     // authentication. They are not a basis for rejecting a trial key.
     handle Fail[HdrErr] in {
-        header_check_reserved_bits(info.first_byte, rx.space == PktType::OneRtt);
+        header_check_reserved_bits(info.first_byte, packet_type == PktType::OneRtt);
     } with {
         return v => v,
         raise(error, _) => Fail::raise(SpaceError::Header { error }),
     };
     let end = info.header_len +% info.payload_len;
-    let elicits = ack_eliciting(rx.space, in packet[info.header_len..end]);
+    let mut signal: Option[CloseSignal] = Option::None;
+    let elicits = ack_eliciting(
+        packet_type,
+        in packet[info.header_len..end],
+        inout rx.post,
+        inout signal
+    );
     handle Fail[AckErr] in {
         let _received = received_on_packet(
             inout rx.state,
@@ -256,6 +320,7 @@ fn record(
         return v => v,
         raise(error, _) => Fail::raise(SpaceError::Tracking { error }),
     };
+    rx.peer_close = signal;
 }
 
 pub fn receive_long(
@@ -266,10 +331,33 @@ pub fn receive_long(
     now_ns: u64
 ) -> Opened eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr], Fail[SpaceError]] {
     let at = offset(rx.space, in packet, in dcid, false);
-    let hdr = peek(in secret, inout packet, at);
+    let hdr = peek_for(rx.cipher, in secret, inout packet, at);
     let pn = reconstruct(in rx, in hdr, now_ns);
-    let info = unprotect(inout rx.opener, in secret, pn, inout packet, at);
-    record(inout rx, in packet, info, now_ns);
+    let info = unprotect_for(rx.cipher, inout rx.opener, in secret, pn, inout packet, at);
+    let ty = rx.space;
+    record(inout rx, ty, in packet, info, now_ns);
+    info
+}
+
+// 0-RTT has distinct protection and frame rules, but shares the replay
+// window, ACK ranges and packet numbers with 1-RTT (RFC 9000 §12.3).
+pub fn receive_early(
+    inout rx: ReceiveSpace,
+    cipher: Cipher,
+    inout opener: OpenerSt,
+    in secret: Slice[u8],
+    inout packet: Slice[u8],
+    in dcid: Slice[u8],
+    now_ns: u64
+) -> Opened eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr], Fail[SpaceError]] {
+    if rx.space != PktType::OneRtt {
+        Fail::raise(SpaceError::WrongSpace);
+    }
+    let at = offset(PktType::ZeroRtt, in packet, in dcid, false);
+    let hdr = peek_for(cipher, in secret, inout packet, at);
+    let pn = reconstruct(in rx, in hdr, now_ns);
+    let info = unprotect_for(cipher, inout opener, in secret, pn, inout packet, at);
+    record(inout rx, PktType::ZeroRtt, in packet, info, now_ns);
     info
 }
 
@@ -290,7 +378,7 @@ pub fn receive_data(
         payload_len: opened.payload_len,
         first_byte: opened.first_byte
     };
-    record(inout rx, in packet, info, now_ns);
+    record(inout rx, PktType::OneRtt, in packet, info, now_ns);
     info
 }
 

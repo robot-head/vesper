@@ -1,0 +1,65 @@
+// @export abi 4
+// A borrowed, connected Linux UDP socket. One operation always corresponds
+// to one datagram, including an empty datagram. The host retains fd ownership.
+pub use @vesper/warp-xdp-codec::{xdp_slot, xdp_receive, xdp_transmit};
+const MSG_TRUNC: i32 = 32;
+const EINTR: u32 = 4;
+const EAGAIN: u32 = 11;
+const MAX_DATAGRAM: u64 = 65527;
+
+pub copy enum DatagramError {
+    BadDatagramSize,
+    WouldBlock,
+    TruncatedDatagram {
+        size: u64
+    },
+    SocketFailure {
+        errno: u32
+    }
+}
+
+fn io_error(code: u32) -> u64 eff [Fail[DatagramError]] {
+    if code == EAGAIN {
+        Fail::raise(DatagramError::WouldBlock);
+    }
+    Fail::raise(DatagramError::SocketFailure { errno: code })
+}
+
+pub fn udp_send(fd: i32, in datagram: Slice[u8]) -> u64 eff [Ffi[WarpUdp], Fail[DatagramError]] {
+    if datagram.len() > MAX_DATAGRAM {
+        Fail::raise(DatagramError::BadDatagramSize);
+    }
+    loop {
+        let (n, code) = WarpUdp::send(fd, in datagram, 0);
+        if n >= 0 {
+            if wrapping_u64(n) != datagram.len() {
+                Fail::raise(DatagramError::BadDatagramSize);
+            }
+            return wrapping_u64(n);
+        }
+        if code != EINTR {
+            return io_error(code);
+        }
+    }
+}
+
+// Linux returns the full datagram length for MSG_TRUNC. A partial
+// packet must never be passed to the QUIC packet decoder.
+pub fn udp_receive(fd: i32, inout dst: Slice[u8]) -> u64 eff [Ffi[WarpUdp], Fail[DatagramError]] {
+    if dst.try_get(0) == Option::None {
+        Fail::raise(DatagramError::BadDatagramSize);
+    }
+    loop {
+        let (n, code) = WarpUdp::recv(fd, inout dst, MSG_TRUNC);
+        if n >= 0 {
+            let size = wrapping_u64(n);
+            if size > dst.len() {
+                Fail::raise(DatagramError::TruncatedDatagram { size });
+            }
+            return size;
+        }
+        if code != EINTR {
+            return io_error(code);
+        }
+    }
+}
