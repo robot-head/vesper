@@ -594,8 +594,17 @@ on that fixture. Invoke each with `wasmtime run --dir . CLI.wasm` and the
 fixture path. Moving `empty_and_repeated` out of the test block and running
 it with `fn main() -> i64 { if empty_and_repeated() { 0 } else { 1 } }`
 returned 0. Separate checks of the two invalid functions outside the
-test block exited 1 with generic #2922. The annotated diagnostic codes
-and messages still need the test engine.
+test block exited 1 with generic #2922.
+
+The subsequent Stage 2 regression builds each case from
+`tests/fixtures/lean_extract/swap_loop.ves` with a reachable entry point.
+Before the checker change, the distinct-type exchange compiled. With
+bidirectional compatibility checks, the following passed in 232.83s.
+The successful run exercised zero, one and two iterations. The invalid
+calls produced E0301 and E0200 respectively. Exact message text and
+the annotation runner remain unverified.
+
+`cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- swap_loop_exchanges_pre_update_values_and_rejects_invalid_places --exact --nocapture`
 
 The Exchange portion of `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE`
 passed in isolation. Optimized and unoptimized extraction agreed, with
