@@ -1186,19 +1186,20 @@ pub fn normative_ll2_grammar() -> Grammar {
         ),
         p("ExprOpt", vec![n("Expr")]),
         p("ExprOpt", vec![]),
-        p("Expr", vec![n("HandleExpr")]),
-        p("Expr", vec![n("ModelScopeExpr")]),
-        p("Expr", vec![n("IfExpr")]),
-        p("Expr", vec![n("LoopExpr")]),
-        p("Expr", vec![n("WhileExpr")]),
-        p("Expr", vec![n("ForExpr")]),
-        p("Expr", vec![n("ClosureExpr")]),
-        p("Expr", vec![n("ReturnExpr")]),
-        p("Expr", vec![n("BreakExpr")]),
-        p("Expr", vec![n("ContinueExpr")]),
-        p("Expr", vec![n("GhostExpr")]),
-        p("Expr", vec![n("GenExpr")]),
-        p("Expr", vec![n("YieldExpr")]),
+        p("Expr", vec![n("ControlExpr")]),
+        p("ControlExpr", vec![n("HandleExpr")]),
+        p("ControlExpr", vec![n("ModelScopeExpr")]),
+        p("ControlExpr", vec![n("IfExpr")]),
+        p("ControlExpr", vec![n("LoopExpr")]),
+        p("ControlExpr", vec![n("WhileExpr")]),
+        p("ControlExpr", vec![n("ForExpr")]),
+        p("ControlExpr", vec![n("ClosureExpr")]),
+        p("ControlExpr", vec![n("ReturnExpr")]),
+        p("ControlExpr", vec![n("BreakExpr")]),
+        p("ControlExpr", vec![n("ContinueExpr")]),
+        p("ControlExpr", vec![n("GhostExpr")]),
+        p("ControlExpr", vec![n("GenExpr")]),
+        p("ControlExpr", vec![n("YieldExpr")]),
         p("Expr", vec![n("AssignExpr")]),
         // HeaderExpr: expression in `if`/`while`/`match` headers (no bare struct literal before `{`).
         p("HeaderExpr", vec![n("HeaderBinaryExpr")]),
@@ -1512,9 +1513,10 @@ pub fn normative_ll2_grammar() -> Grammar {
         p("BinOp", vec![t("%")]),
         p("BinOp", vec![t("*%")]),
         p("BinOp", vec![t("*|")]),
-        p("UnaryExpr", vec![t("!"), n("PostfixExpr")]),
-        p("UnaryExpr", vec![t("-"), n("PostfixExpr")]),
-        p("UnaryExpr", vec![t("~"), n("PostfixExpr")]),
+        p("PrefixExpr", vec![t("!"), n("PostfixExpr")]),
+        p("PrefixExpr", vec![t("-"), n("PostfixExpr")]),
+        p("PrefixExpr", vec![t("~"), n("PostfixExpr")]),
+        p("UnaryExpr", vec![n("PrefixExpr")]),
         p("UnaryExpr", vec![n("PostfixExpr")]),
         p("PostfixExpr", vec![n("PrimaryExpr"), n("PostfixOpList")]),
         p("PostfixOpList", vec![n("PostfixOp"), n("PostfixOpList")]),
@@ -1551,7 +1553,57 @@ pub fn normative_ll2_grammar() -> Grammar {
                 t(")"),
             ],
         ),
-        p("BracketPostfixTail", vec![n("IndexSel"), t("]")]),
+        // Generic arguments take precedence only at the first token of a
+        // postfix bracket. Keep the unrestricted Expr in parameter places,
+        // parenthesized expressions, later indices and right operands.
+        p(
+            "BracketPostfixTail",
+            vec![n("FnType"), n("GenericCallTail")],
+        ),
+        p(
+            "BracketPostfixTail",
+            vec![n("DynType"), n("GenericCallTail")],
+        ),
+        p(
+            "BracketPostfixTail",
+            vec![n("BracketType"), n("GenericCallTail")],
+        ),
+        p(
+            "BracketPostfixTail",
+            vec![
+                t("UpperIdent"),
+                n("UpperPathTail"),
+                n("TypeArgsOpt"),
+                n("GenericCallTail"),
+            ],
+        ),
+        p(
+            "BracketPostfixTail",
+            vec![
+                n("UseRoot"),
+                t("::"),
+                n("PathAfterRoot"),
+                n("TypeArgsOpt"),
+                n("GenericCallTail"),
+            ],
+        ),
+        p("BracketPostfixTail", vec![n("PostfixIndex"), t("]")]),
+        p("PostfixIndex", vec![t(".."), n("ExprOpt")]),
+        p("PostfixIndex", vec![n("ControlExpr"), n("IndexSelTail")]),
+        p(
+            "PostfixIndex",
+            vec![
+                n("IndexHead"),
+                n("CastTail"),
+                n("BinaryTail"),
+                n("PipeTail"),
+                n("FallbackTailOpt"),
+                n("AssignTailOpt"),
+                n("IndexSelTail"),
+            ],
+        ),
+        p("IndexHead", vec![n("PrefixExpr")]),
+        p("IndexHead", vec![n("IndexPrimary"), n("PostfixOpList")]),
         p("ArgListOpt", vec![n("Arg"), n("ArgListTail")]),
         p("ArgListOpt", vec![]),
         p("ArgListTail", vec![t(","), n("ArgListOpt")]),
@@ -1565,19 +1617,20 @@ pub fn normative_ll2_grammar() -> Grammar {
         ),
         p("ArgPlaceOpt", vec![]),
         // PrimaryExpr (LL(2) disambiguates `(` PassMode vs `(` Expr, and `LowerIdent ::` vs `LowerIdent`)
-        p("PrimaryExpr", vec![n("Literal")]),
-        p("PrimaryExpr", vec![n("TaggedDelimExpr")]),
-        p("PrimaryExpr", vec![n("FloatBitPath")]),
-        p("PrimaryExpr", vec![t("("), n("ParenExprTail")]),
+        p("PrimaryExpr", vec![n("IndexPrimary")]),
         p("PrimaryExpr", vec![n("ArrayExpr")]),
-        p("PrimaryExpr", vec![n("Block")]),
-        p("PrimaryExpr", vec![n("MatchExpr")]),
-        p("PrimaryExpr", vec![n("RegionExpr")]),
+        p("IndexPrimary", vec![n("Literal")]),
+        p("IndexPrimary", vec![n("TaggedDelimExpr")]),
+        p("IndexPrimary", vec![n("FloatBitPath")]),
+        p("IndexPrimary", vec![t("("), n("ParenExprTail")]),
+        p("IndexPrimary", vec![n("Block")]),
+        p("IndexPrimary", vec![n("MatchExpr")]),
+        p("IndexPrimary", vec![n("RegionExpr")]),
         p(
             "PrimaryExpr",
             vec![t("UpperIdent"), n("UpperPathTail"), n("StructInitOpt")],
         ),
-        p("PrimaryExpr", vec![t("LowerIdent"), n("LowerPrimaryTail")]),
+        p("IndexPrimary", vec![t("LowerIdent"), n("LowerPrimaryTail")]),
         p(
             "PrimaryExpr",
             vec![
@@ -1775,7 +1828,9 @@ mod tests {
         use crate::lexer::{TokenKind, lex};
         use crate::parser::parse;
         const BRACKET: &str = "BracketPostfixTail";
-        const INDEX: &str = "IndexSel";
+        const INDEX: &str = "PostfixIndex";
+        const UPPER: &str = "UpperIdent";
+        const DYN: &str = "dyn";
         const LOWER: &str = "LowerIdent";
         const INTEGER: &str = "IntLit";
         const EFFECT: &str = "eff";
@@ -1806,6 +1861,16 @@ mod tests {
             ("io: Log | k", n("LabeledRowArg")),
             ("u8", n("PrimType")),
             ("u64, eff k", n("PrimType")),
+            ("T", t(UPPER)),
+            ("Box[T]", t(UPPER)),
+            ("[u8; 4]", n("BracketType")),
+            ("fn(u8) -> u8", n("FnType")),
+            ("linear fn() -> u64", n("FnType")),
+            ("self::m::T", n("UseRoot")),
+            ("dyn Trait", n("DynType")),
+            ("dyn", n(INDEX)),
+            ("(T)", n(INDEX)),
+            ("k + T", n(INDEX)),
         ] {
             let source = format!("fn test_case() {{ f[{operand}](x); }}");
             let (tokens, errors) = lex(&source);
@@ -1819,6 +1884,12 @@ mod tests {
             for (i, token) in pair.iter().enumerate() {
                 let spelling = &source[token.span.start..token.span.end];
                 let class = match token.kind {
+                    TokenKind::Upper => UPPER,
+                    TokenKind::Lower
+                        if spelling == DYN && i == 0 && pair[1].kind == TokenKind::Upper =>
+                    {
+                        DYN
+                    }
                     TokenKind::Lower if vesper_core::numeric::is_scalar_name(spelling) => spelling,
                     TokenKind::Lower => LOWER,
                     TokenKind::Int => INTEGER,
