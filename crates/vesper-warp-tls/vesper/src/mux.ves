@@ -118,6 +118,9 @@ pub fn mux_idle(inout path: Mux, local_ms: u64, peer_ms: u64, now_ns: u64) -> bo
 pub fn mux_deadline(in path: Mux) -> u64 {
     let mut at = path.life.expires_ns;
     if path.life.phase == ConnectionPhase::Connected {
+        if path.recovery.bbr.wait_ns < at {
+            at = path.recovery.bbr.wait_ns;
+        }
         if path.recovery.state.has_timer && path.recovery.state.timer_deadline_ns < at {
             at = path.recovery.state.timer_deadline_ns;
         }
@@ -471,6 +474,9 @@ pub fn mux_timeout(
         return TimeoutOut { kind: 0, space: 0, lost: 0, packets: 0, anti_deadlock: false };
     }
     path.delivered.clear();
+    if path.recovery.bbr.wait_ns <= now_ns {
+        path.recovery.bbr.wait_ns = NO_DEADLINE;
+    }
     let result = recovery_timeout(inout path.recovery, now_ns);
     feedback(inout path, inout keys);
     if result.packets > 0 {
@@ -569,6 +575,7 @@ pub fn mux_send(
     let pn = path.next_pn;
     let phase = send_phase(in keys);
     let n = ack_frame(in path.numbers, now_ns, exponent, false, inout path.ack.as_slice_mut());
+    let paced = n == 0 && path.probes == 0;
     let frame = if n != 0 {
         short_packet(in dcid, in path.ack[0..n], pn, PN_BYTES, phase, inout dst)
     } else {
@@ -577,6 +584,12 @@ pub fn mux_send(
             return 0;
         }
         let slot = next(in path, probe);
+        if paced
+            && slot < path.slots.len()
+            && !self::delivery::ready(inout path.recovery.bbr, now_ns)
+        {
+            return 0;
+        }
         let info = match path.slots.try_get(slot) {
             Option::Some(payload) => {
                 check_room(in path);
@@ -625,6 +638,9 @@ pub fn mux_send(
         eliciting,
         eliciting
     );
+    if paced {
+        let _ = self::delivery::schedule(inout path.recovery.bbr, wrapping_u32(size), now_ns);
+    }
     if !eliciting {
         ack_sent(inout path.numbers);
     } else {
@@ -697,7 +713,22 @@ pub fn mux_datagram(
     if data.len() >= path.limit || data.len() >= peer_limit {
         Fail::raise(FrameErr::Encode);
     }
+    if !self::delivery::ready(inout path.recovery.bbr, now_ns) {
+        return 0;
+    }
     let mut payload = zeros(TYPE_LEN +% data.len());
     let _ = encode_datagram(inout payload.as_slice_mut(), in data, false);
-    mux_unreliable(inout path, inout keys, in dcid, in payload.as_slice(), 0, now_ns, inout dst)
+    let size = mux_unreliable(
+        inout path,
+        inout keys,
+        in dcid,
+        in payload.as_slice(),
+        0,
+        now_ns,
+        inout dst
+    );
+    if size != 0 {
+        let _ = self::delivery::schedule(inout path.recovery.bbr, wrapping_u32(size), now_ns);
+    }
+    size
 }

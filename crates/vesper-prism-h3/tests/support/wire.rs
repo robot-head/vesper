@@ -9,6 +9,7 @@ pub const SERVER: &[u8] = b"server01";
 pub const CLIENT: &[u8] = b"client01";
 pub const MTU: usize = 1200;
 pub const MS: u64 = 1_000_000;
+pub const MAX_PACING_LEAD_NS: u64 = 1_000 * MS;
 pub const MAX_IDLE_MS: u64 = 60_000;
 const STREAM_LIMIT: u64 = 16;
 pub const HISTORY: u64 = 64;

@@ -49,6 +49,15 @@ destination ID, local source ID, MTU, initial RTT and packet history size.
 On the server the caller's listener supplies the destination ID from
 the first Initial. Use one monotonic clock in nanoseconds.
 
+To use BBRv3, call `channel_bbr` before the first send on each channel.
+Supply the allowed lead over the current monotonic clock and the current
+time, both in nanoseconds. Initial and Handshake packets count towards
+the window. The handshake bypasses the departure timer. Retry clears
+old flight state and keeps this selection. After confirmation and key
+discard, `recovery_inherit` carries the model into an application recovery
+instance with the same MTU. The scheduled Prism endpoint automatically
+performs this handoff.
+
 - Feed each datagram to `channel_receive`. It authenticates long-header
   packets, learns the peer source ID, validates client-side QUIC Retry
   and returns the number of bytes consumed. It discards repeated Retry
@@ -143,6 +152,11 @@ releases that space's flight without recording a loss or RTT sample.
 Use `recovery_can_send` for the window, `recovery_stats` for the next
 departure time and controller counters, and `recovery_schedule` once per
 paced packet. `recovery_limited` marks the application as out of data.
+With `Mux`, the sender paces reliable data and DATAGRAM frames directly.
+A zero result can indicate a deferred departure. Resume at `mux_deadline`
+and keep processing incoming packets. ACK-only packets, PTO probes and
+path validation bypass pacing. Moving to a new network clears the rate
+estimates. Port-only rebinding preserves them.
 The `:bbr_differential` test compares these outputs with Warp's
 `QuicBbr` through overlapping number spaces, key discard, timer expiry,
 congestion marks, packet loss and repeated ring reuse.

@@ -583,6 +583,9 @@ mod interop {
             };
             let mut path =
                 tls::channel_new(&tls, ORIGINAL, source, MTU as u64, RTT_NS, HISTORY).unwrap();
+            if expect_retry {
+                tls::channel_bbr(&mut path, wire::MAX_PACING_LEAD_NS, self.now).unwrap();
+            }
             if self.server && expect_retry {
                 tls::channel_group(&mut path, tls::KeyGroup::Secp384r1).unwrap();
             }
@@ -737,6 +740,10 @@ mod interop {
             };
             if done {
                 assert!(dropped_flight && lost);
+                assert_eq!(transport.bbr(link.now).is_some(), retry);
+                if retry {
+                    assert!(transport.bbr(link.now).unwrap().delivered > 0);
+                }
                 return transport;
             }
             for _ in 0..PKT_QUEUE {
