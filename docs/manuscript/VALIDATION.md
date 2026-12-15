@@ -1899,6 +1899,30 @@ an incomplete unary operand and the depth boundary sweep on both
 profiles. Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering stage2_parser_restores_depth_across_expression_entries`.
 
+## Chapter 1 parser error reporting (#7802)
+
+**Owner review required for all manuscript and evidence changes.**
+The extracted error handler reads the current significant token's start
+and end, stores E0002 and the byte offset into the message buffer, and
+appends the supplied UTF-8 bytes. A halted parser is unchanged. Reaching
+the diagnostic budget invokes the generated exhaustion and drain logic.
+`error_exact` checks both generated interfaces at all caps, including
+zero. `error_frame` establishes depth, token count, tokens, event order
+and the exact halt condition for ordered inputs with representable
+event indices. `binary_with_errors` supplies the binary loop with this
+handler under the preceding core and height hypotheses. The remaining
+imports include the recursive bodies and limit message formatter.
+
+Focused Lean 4.35.0 replay of the CLI 248 equations checked seven claims,
+45 required dependencies and 16,529 declarations with zero macro markers
+and only `propext`, `Classical.choice` and `Quot.sound`. Reproduce with
+`aspect manuscript test` and
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+Both standalone Stage 2 tests passed, including the exact diagnostic
+bytes and spans after multibyte trivia and the zero, one and default
+diagnostic caps. Reproduce with
+`cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering stage2_parser_restores_depth_across_expression_entries`.
+
 ## Chapter 1 grammar certificate decoding (#7802)
 
 **Owner review required for all manuscript and evidence changes.**

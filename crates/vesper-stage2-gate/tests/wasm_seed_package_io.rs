@@ -9921,17 +9921,18 @@ pub fn main() -> u64 {
 fn stage2_parser_restores_depth_across_expression_entries() {
     const STEM: &str = "expression-depth";
     const PROBE: &str = r#"
-use @vesper/front::parse::{parse_tokens, parse_surface_tokens};
+use @vesper/front::parse::{hard_depth, parse_tokens, parse_surface_tokens};
 use @vesper/front::diag::{diags_new};
 use @vesper/front::lex::{lex, max_diagnostics};
-use @vesper/front::util::{u8_at};
+use @vesper/front::util::{byte, u8_at, w32};
+
+const LIMIT_CODE: u8 = 3;
 
 fn bounded(in src: Slice[u8], surface: bool) -> bool {
     let mut reached = false;
     let diagnostic_cap = max_diagnostics();
     let probe_depths: u64 = 32;
     let depth_kind: u64 = 3;
-    let limit_code: u8 = 3;
     for depth in 0..probe_depths {
         let mut d = diags_new();
         let t = lex(in src, inout d);
@@ -9945,7 +9946,7 @@ fn bounded(in src: Slice[u8], surface: bool) -> bool {
         }
         if p.halted {
             if reached || p.halt_kind != depth_kind || p.d.code.len() != 1
-                || u8_at(in p.d.code, 0) != limit_code {
+                || u8_at(in p.d.code, 0) != LIMIT_CODE {
                 return false;
             }
         } else {
@@ -9958,12 +9959,41 @@ fn bounded(in src: Slice[u8], surface: bool) -> bool {
     reached
 }
 
+fn cast_error(cap: u64) -> bool {
+    let src = "fn f() { x as% /*é*/ Bad }".as_bytes();
+    let message = "expected a numeric cast target type".as_bytes();
+    let cast_start: u64 = 22;
+    let cast_end: u64 = 25;
+    let syntax_code: u8 = 2;
+    let diag_kind: u64 = 2;
+    let mut d = diags_new();
+    let t = lex(in src, inout d);
+    let p = parse_tokens(in src, sink t, sink d, cap, hard_depth());
+    if p.depth != 0 || p.pos +% 1 != p.ntok || p.d.code.len() != 1
+        || w32(in p.d.start, 0) != cast_start || w32(in p.d.at, 0) != 0 {
+        return false;
+    }
+    if cap == 0 {
+        return p.halted && p.halt_kind == diag_kind && u8_at(in p.d.code, 0) == LIMIT_CODE
+            && w32(in p.d.end, 0) == cast_start;
+    }
+    if p.halted || u8_at(in p.d.code, 0) != syntax_code
+        || w32(in p.d.end, 0) != cast_end || p.d.text.len() != message.len() {
+        return false;
+    }
+    for i in 0..message.len() {
+        if u8_at(in p.d.text, i) != byte(in message, i) { return false; }
+    }
+    true
+}
+
 pub fn main() -> u64 {
     let op = "fn f() { if x <= y { a[0] +% g[T](x) } else { (y +% x) } }".as_bytes();
     let nested = "fn f() { match value { Some(x) => outer[Box[T]](x), None => 0 } }".as_bytes();
     let mixed = "fn f() { x[?i] = y :> u64 +% z as% u8; p.count +%= a ?? b ?? c }".as_bytes();
     let unary = "fn f() { !x == !y; -1 +% -x +% ~y +% *z }".as_bytes();
-    if bounded(in unary, false) && bounded(in unary, true)
+    if cast_error(0) && cast_error(1) && cast_error(max_diagnostics())
+        && bounded(in unary, false) && bounded(in unary, true)
         && bounded(in mixed, false) && bounded(in mixed, true)
         && bounded(in op, false) && bounded(in op, true)
         && bounded(in nested, false) && bounded(in nested, true)
