@@ -1,5 +1,25 @@
 # Manuscript publication checks
 
+## Chapter 1 stack reservations and bootstrap replay (#7802)
+
+**Owner review requested** for the Typst matrix and both records. With
+the checked Linux stack layout and CLI built with the precedence guard,
+the StateExports portion of `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE`
+passed extraction and dependency checks. Native kernel replay audited
+65 roots and 2,666 constants with only `Classical.choice`, `Quot.sound`
+and `propext`. The placement results assume a successful fresh mapping,
+a valid context address and the stated caller and code conditions.
+They do not verify the OS or establish those conditions at every call.
+
+- `cargo +1.100.0 test --locked -p vesper-fiber-abi -- --test-threads=1 --nocapture`
+  passed on the host including both new layout tests. The AArch64 Linux
+  `--test round_trip` binary built with the cross sysroot and run under
+  `qemu-aarch64 -L SYSROOT/usr/aarch64-linux-gnu` passed all 17 tests.
+- At `2e5c6de5b`, `aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC`
+  passed in 33m53s with CLI SHA-256
+  `d1c2aecd9511d26b1901fbab10aa5ce5a1a95c9f4467ba0066158d1ba9ed9603`.
+  This predates the current parser and checker changes.
+
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
 ## Chapter 1 first entry and emitted allocator decisions (#7802)

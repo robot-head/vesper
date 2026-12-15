@@ -603,7 +603,10 @@ def _linked_state(ctx, repository, artifact):
     _run(ctx, repository, [linker, "--gc-sections", "-e", "_start", driver, artifact, "-o", linked])
     return linked
 
-_SWITCH_SOURCE = "crates/vesper-fiber-abi/src/switch.rs"
+_FIBER_ROOT = "crates/vesper-fiber-abi/src/"
+_SWITCH_SOURCE = _FIBER_ROOT + "switch.rs"
+_STACK_SOURCE = _FIBER_ROOT + "stack.rs"
+_ABI_LAYOUT = _FIBER_ROOT + "abi.rs"
 _SWITCH_LABEL = "vesper_fiber_switch"
 _START_LABEL = "vesper_fiber_start"
 _START_END = '    ".size ' + _START_LABEL + ', .-' + _START_LABEL + '",'
@@ -1264,8 +1267,9 @@ STATE_HELPERS = [
     "tests/fixtures/lean_extract/fiber_switch.proofs.lean",
     "tests/fixtures/lean_extract/fiber_switch_x86.proofs.lean",
     "tests/fixtures/lean_extract/first_frame.proofs.lean",
+    "tests/fixtures/lean_extract/fiber_reservation.proofs.lean",
 ]
-STATE_INPUTS = [_STATE_DRIVER, _CLIF_CAST_SOURCE, _SATURATING_SOURCE, STATE_FIXTURE, STATE_PROOF, _SWITCH_SOURCE, _ARENA_SAMPLE] + STATE_HELPERS
+STATE_INPUTS = [_STATE_DRIVER, _CLIF_CAST_SOURCE, _SATURATING_SOURCE, STATE_FIXTURE, STATE_PROOF, _SWITCH_SOURCE, _STACK_SOURCE, _ABI_LAYOUT, _ARENA_SAMPLE] + STATE_HELPERS
 
 _FRAME_DECLARATION = "pub const SWITCH_FRAME_BYTES:"
 _FRAME_TARGET_COUNT = 2
@@ -1279,6 +1283,37 @@ def _first_frame_words(source):
     start = before.rfind(_X86_CONFIG)
     code = [line.partition("//")[0] for line in source[start:].splitlines()]
     return " ".join(code).replace(_FRAME_SEPARATOR, " " + _FRAME_SEPARATOR + " ").split()
+
+def _layout_number(source, declaration, end):
+    value = _unique_body(source, declaration, end)
+    _require(value.isdigit(), "Expected an integer for " + declaration)
+    return value
+
+def _stack_plan(stack, abi):
+    blocks = []
+    for header, end in [
+        ("fn usable_len(", "\n\nimpl FiberStack {"),
+        ("    pub fn base(", "    pub fn is_empty("),
+        ("    pub fn context_slot(", "\n}\n\nimpl Drop"),
+    ]:
+        body = header + _unique_body(stack, header, end)
+        blocks.append([word for line in body.splitlines() for word in line.partition("//")[0].split()])
+    constants = {
+        "stack_min_pages": _layout_number(stack, "const MIN_STACK_PAGES: usize = ", ";"),
+        "context_bytes": _layout_number(abi, "pub const CTX_SIZE: usize = ", ";"),
+        "context_alignment": _layout_number(abi, "assert!(align_of::<FiberContext>() == ", ");"),
+        "scheduler_offset": _layout_number(abi, "pub const CTX_SCHEDULER_SP: i32 = ", ";"),
+        "resume_offset": _layout_number(abi, "pub const CTX_RESUME: i32 = ", ";"),
+    }
+    for assertion in [
+        "assert!(size_of::<FiberContext>() == offsets::CTX_SIZE);",
+        "check_offset!(FiberContext, scheduler_sp, offsets::CTX_SCHEDULER_SP);",
+        "check_offset!(FiberContext, resume, offsets::CTX_RESUME);",
+    ]:
+        _require(assertion in abi, "Missing fiber layout check " + assertion)
+    return ["def stack_source : List (List String) := " + json.encode(blocks)] + [
+        "def " + name + " : Nat := " + value for name, value in constants.items()
+    ]
 
 def state_exports(ctx, repository, compiler, destination, wasmtime = None):
     root = destination + "/" + _AARCH64_LIBRARY
@@ -1308,6 +1343,8 @@ def state_exports(ctx, repository, compiler, destination, wasmtime = None):
     code.append("def start_code : List UInt32 := " + str(arm[_START_LABEL]))
     code.append("def start_x86_code : List UInt8 := " + str(sysv[_START_LABEL]))
     frame = _first_frame_words(ctx.std.fs.read_to_string(repository + "/" + _SWITCH_SOURCE))
+    code.extend(_stack_plan(ctx.std.fs.read_to_string(repository + "/" + _STACK_SOURCE),
+                            ctx.std.fs.read_to_string(repository + "/" + _ABI_LAYOUT)))
     code.append("def initial_stack_words : List String := " + json.encode(frame))
     generated = _run(ctx, repository, cli + ["emit", unit, "--emit", "lean"])
     _require(generated.strip(), "empty state extraction")
