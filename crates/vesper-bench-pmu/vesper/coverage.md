@@ -6,7 +6,7 @@ extended event set. The Vesper benchmark runner can probe Linux events.
 It does not yet replace those observers. The Rust crate still needs the
 benchmark observer traits, libc, the port ABI and the build harness.
 
-The Linux release suite has 44 tests with ignored tests enabled. The
+The Linux release suite has 45 tests with ignored tests enabled. The
 groups below partition that suite. Counts include hardware tests which
 accept an explicit unavailable result. They cannot establish live parity.
 
@@ -14,7 +14,7 @@ accept an explicit unavailable result. They cannot establish live parity.
 | --- | ---: | --- |
 | `events::tests` | 11 | Generic encodings, format parsing and bit placement have differential tests and an ABBA measurement. The Vesper parser matches all seven event names, ordered alias lists and core-device classification on fixtures and available sysfs entries. The opt-in resolver matches all fields and unavailable reasons over 637 fixture cases and seven host sysfs requests. |
 | `delta_tests` including `windows` | 5 | Shared delta, busy, exhaustion, ownership, rejected and stale token behavior, failed reads and timing. The scoped gate compares 6,250 boundaries. |
-| `linux::tests` | 4 | Group decoding, window arithmetic and open helpers exist. Compare attribute bytes, independent read fixtures, full-width accounting and partial descriptor cleanup through the provider. |
+| `linux::tests` | 5 | The Linux group, RDPMC and extended providers share Vesper builders that matched all 64 bytes on 168 attribute fixtures per compiler. The test packs the fields from the binding. Compare the syscall wire layout, independent read fixtures, full-width accounting and partial descriptor cleanup through the provider. |
 | `linux::authority_tests` | 3 | Session guards cover thread ownership, exhaustion and stale authority for direct counters. Paired perf sessions reject reuse on six injected edge failures including disable errors. Actual failed ioctl cleanup still requires a host comparison. |
 | `linux::extended_tests` | 6 | The two decoder and delta comparisons exercise the original read ordering and scheduling rules. Unresolvable event handling and set-bound tokens still need observer integration. |
 | `rdpmc::tests` | 4 | Metadata comparisons exercise denied, unscheduled and malformed pages, width and offset arithmetic. Window tests reject multiplexing. The scripted Vesper retry check covers a stable sequence, five changes, success on attempt 1,024, full contention and odd sequence refusal on both architectures. Live mapping remains unverified. |
