@@ -2,6 +2,39 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 arena module traversal (#7802)
+
+**Owner review requested** for this entry, the gap 10 tracker and the
+18 new Typst evidence rows.
+
+At `36035a443`, chapter verification passed with 756 theorems and
+bootstrap verification passed with 610. For the new traversal, the
+composed CLI SHA-256 is
+`2d501f45c367606f457b5dc12d2426bd38af5ce53b9245a33eae9a42c4dbc5ce`.
+The guest and CLI commands below passed all 19 and eight selected tests
+respectively. The arena guest now rejects absent, forged and stale
+proposals in the module traversal and checks the original tables after
+rejection. Rust formatting, Clippy, manuscript controls, automation
+policy and Bazel package sync passed.
+
+Lean replayed the 18 traversal theorems in isolation over 5,727
+declarations with no macro markers and only `propext`, `Classical.choice`
+and `Quot.sound`. The registered dependencies include both the open
+executable blocks and their fuel companions. The proofs quantify over
+the supplied callback, tags and type rows. The upstream construction
+of those arguments and general lowering still require evidence.
+
+Formatting and Stage 2 lint returned success for all 79 changed Vesper
+files. The two optimizer files had zero diagnostics. The branch still
+has 74 partial reports and 1,984 warnings, unchanged from the prior run.
+
+```text
+bazel build //:cli_wasm //:vesper-port-builder.wasm
+aspect manuscript test
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
+aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
+```
+
 ## Chapter 1 combined compiler checks (#7802)
 
 **Owner review requested** for this record, the gap tracker and all

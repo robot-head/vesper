@@ -759,7 +759,7 @@ use @vesper/ast::lower::{lower_source};
 use @vesper/check-lower-input::{optimizer_types};
 use @vesper/optimize::{optimize_checked};
 use @vesper/optimize::input::{checked_type_rows};
-use @vesper/optimize::arena_match::{interner_request, publish_body};
+use @vesper/optimize::arena_match::{interner_request, publish_body, rewrite_module};
 use @vesper/optimize::tail_arena::{arena_syntax, arena_tags, match_kinds};
 use @vesper/egraph::tail_arena::{fuse_tail_arena};
 use @vesper/optimize::input::{CHECKED_ROW_WORDS, ROW_PAYLOAD};
@@ -854,6 +854,12 @@ fn publication(in text: Str, address: u64, next: u64) -> Option[bool] {
     if publish_body(inout checked.ast, in kinds, in types, in syntax, in tags, body, in bad) {
         return Some(false);
     }
+    // The traversal itself must reject missing and forged proposals.
+    if rewrite_module(inout checked.ast, in kinds, in types, in syntax, in tags, item.kind,
+        in |_request| None) { return Some(false); }
+    let forged = bad;
+    if rewrite_module(inout checked.ast, in kinds, in types, in syntax, in tags, item.kind,
+        in |_request| Some(forged)) { return Some(false); }
     if nodes != checked.ast.exprs.len() || lits != checked.ast.lits.len() ||
         !selected(in checked.ast, false, address, address) { return Some(false); }
     if !publish_body(inout checked.ast, in kinds, in types, in syntax, in tags, body, in b) {
@@ -865,6 +871,8 @@ fn publication(in text: Str, address: u64, next: u64) -> Option[bool] {
     if publish_body(inout checked.ast, in kinds, in types, in syntax, in tags, body, in b) {
         return Some(false);
     }
+    if rewrite_module(inout checked.ast, in kinds, in types, in syntax, in tags, item.kind,
+        in |_request| Some(b)) { return Some(false); }
     Some(count == checked.ast.exprs.len() && words == checked.ast.lits.len() &&
         selected(in checked.ast, true, address, next))
 }
