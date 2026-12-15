@@ -2,6 +2,7 @@
 // service thread stops when its eventfd becomes readable. If both
 // descriptors signal, the host processes pending faults first.
 use super::trace::EINTR;
+use super::snapshot::{PAGE, HUGE_BYTES};
 
 pub const EAGAIN: u32 = 11;
 pub const READABLE: u16 = 1;
@@ -11,6 +12,45 @@ const PAGE_FAULT: u64 = 0x12;
 const EVENT_MASK: u64 = 0xff;
 const MINOR_FLAG: u64 = 4;
 const MESSAGE_BYTES: u64 = 32;
+
+pub copy enum FaultError {
+    BudgetExhausted,
+    OutsideRegion,
+    BadGranule
+}
+
+// A page source is indexed by 4 KiB frames even for a private hugetlb
+// mapping. CONTINUE uses the containing granule, which may be 2 MiB.
+pub fn fault_target(
+    base: u64,
+    capacity: u64,
+    granule: u64,
+    address: u64,
+    served: u64,
+    budget: u64
+) -> Result[(u64, u64), FaultError] {
+    if served >= budget {
+        return Result::Err(FaultError::BudgetExhausted);
+    }
+    page_target(base, capacity, granule, address)
+}
+
+pub fn page_target(
+    base: u64,
+    capacity: u64,
+    granule: u64,
+    address: u64
+) -> Result[(u64, u64), FaultError] {
+    let mask = granule -% 1;
+    if (granule != PAGE && granule != HUGE_BYTES) || (base & mask) != 0 || (capacity & mask) != 0 {
+        return Result::Err(FaultError::BadGranule);
+    }
+    let offset = address -% base;
+    if address < base || offset >= capacity {
+        return Result::Err(FaultError::OutsideRegion);
+    }
+    Result::Ok((offset / PAGE, address & ~mask))
+}
 
 pub copy enum FaultEvent {
     RetryRead,
@@ -68,6 +108,23 @@ pub fn read_fault(fd: i32, minor: bool) -> FaultEvent eff [Ffi[KvmHost]] {
 }
 
 test {
+    fn test_fault_target_respects_budget_bounds_and_huge_granules() -> bool {
+        let base = HUGE_BYTES;
+        let size = HUGE_BYTES +% HUGE_BYTES;
+        let end = base +% size;
+        let last = size / PAGE -% 1;
+        fault_target(base, size, HUGE_BYTES, end -% 1, 0, 1)
+            == Result::Ok((last, end -% HUGE_BYTES))
+            && fault_target(base, size, PAGE, end -% 1, 0, 1) == Result::Ok((last, end -% PAGE))
+            && fault_target(base, size, PAGE, base -% 1, 0, 1)
+                == Result::Err(FaultError::OutsideRegion)
+            && fault_target(base, size, PAGE, end, 1, 1) == Result::Err(FaultError::BudgetExhausted)
+            && fault_target(base, size, PAGE, end, 0, 1) == Result::Err(FaultError::OutsideRegion)
+            && fault_target(base, size, 0, base, 0, 1) == Result::Err(FaultError::BadGranule)
+            && fault_target(base, PAGE, HUGE_BYTES, base, 0, 1)
+                == Result::Err(FaultError::BadGranule)
+    }
+
     fn test_fault_messages_and_retries() -> bool {
         let msg = UffdMessage { event: 0x112, flags: MINOR_FLAG, address: 0xabcd, thread: 0 };
         let size = wrapping_i64(MESSAGE_BYTES);
