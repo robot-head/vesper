@@ -1852,6 +1852,11 @@ impl Drop for Collector {
 #[test]
 #[ignore = "requires VESPER_OTELCOL pointing to otelcol-contrib"]
 fn logs_over_tls_to_collector() {
+    collector_exports(None);
+    collector_exports(Some(SAMPLE_TOKEN));
+}
+
+fn collector_exports(token: Option<&str>) {
     let binary = std::env::var_os("VESPER_OTELCOL").expect("set VESPER_OTELCOL");
     let listener = StdListener::bind(("127.0.0.1", 0)).unwrap();
     let peer = listener.local_addr().unwrap();
@@ -1862,19 +1867,27 @@ fn logs_over_tls_to_collector() {
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(dir.join("cert.pem"), cert.cert.pem()).unwrap();
     std::fs::write(dir.join("key.pem"), cert.signing_key.serialize_pem()).unwrap();
+    let (extensions, auth, enabled) = match token {
+        Some(value) => (
+            format!("extensions:\n  bearertokenauth/server:\n    token: {value}\n"),
+            "\n        auth:\n          authenticator: bearertokenauth/server",
+            "\n  extensions: [bearertokenauth/server]",
+        ),
+        None => (String::new(), "", ""),
+    };
     let config = format!(
-        r#"receivers:
+        r#"{extensions}receivers:
   otlp:
     protocols:
       grpc:
-        endpoint: {otlp_peer}
+        endpoint: {otlp_peer}{auth}
         tls:
           cert_file: cert.pem
           key_file: key.pem
   otelarrow:
     protocols:
       grpc:
-        endpoint: {peer}
+        endpoint: {peer}{auth}
         tls:
           cert_file: cert.pem
           key_file: key.pem
@@ -1882,7 +1895,7 @@ exporters:
   file:
     path: logs.json
     flush_interval: 100ms
-service:
+service:{enabled}
   telemetry:
     metrics:
       level: none
@@ -1916,19 +1929,46 @@ service:
         assert!(Instant::now() < deadline, "collector startup timed out");
         std::thread::sleep(POLL_INTERVAL);
     }
-    exercise(
+    if token.is_some() {
+        const UNAUTHENTICATED: u64 = 16;
+        for (address, path, request) in [
+            (otlp_peer, OTLP_LOGS_PATH, Vec::new()),
+            (peer, ARROW_LOGS_PATH, log_request()),
+        ] {
+            for (denied, reason) in [
+                (None, "missing or empty authorization header: Authorization"),
+                (
+                    Some("wrong"),
+                    "provided authorization does not match expected scheme or token",
+                ),
+            ] {
+                exercise_streams(
+                    address,
+                    cert.cert.der(),
+                    cert.signing_key.public_key_raw(),
+                    &[(path, request.clone())],
+                    false,
+                    denied,
+                    Some((UNAUTHENTICATED, reason.as_bytes())),
+                );
+            }
+        }
+    }
+    exercise_streams(
         peer,
         cert.cert.der(),
         cert.signing_key.public_key_raw(),
-        ARROW_LOGS_PATH,
-        &log_request(),
+        &[(ARROW_LOGS_PATH, log_request())],
+        false,
+        token,
+        None,
     );
     otlp_exports(
         otlp_peer,
         cert.cert.der(),
         cert.signing_key.public_key_raw(),
         false,
-        None,
+        token,
     );
     let output = collector.dir.join("logs.json");
     let deadline = Instant::now() + IO_TIMEOUT;
