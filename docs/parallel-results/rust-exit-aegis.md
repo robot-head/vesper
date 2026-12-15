@@ -396,7 +396,10 @@ agree).
 
 Speed (A B B A, 5 epochs, valid 0-3 intermediate chains with CRLs, release,
 4-core cloud box): Vesper 1.48 s against webpki 1.50 s for 1,000 path
-validations, ratio 0.99 (`chain_validation_speed`, run with `--ignored`).
+validations, ratio 0.99 (`chain_validation_speed`, run with `--ignored`). After the
+name-constraint port, three more runs gave 1.10, 1.00 and 1.02 against a
+webpki time that itself moved from 1.15 s to 1.50 s between runs on the
+shared box, so the ratio is about 1.0 with that noise.
 Both are dominated by the ECDSA verifications in ring.
 
 Left for `vesper-aegis`: the Vault gate and leak ledger (part 3b).
