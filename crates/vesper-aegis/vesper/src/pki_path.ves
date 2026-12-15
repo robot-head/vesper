@@ -71,6 +71,7 @@ const W_SIGNATURES: u64 = 0;
 const W_BUILD_CALLS: u64 = 1;
 const W_NAME_COMPARISONS: u64 = 2;
 const W_PURPOSE: u64 = 3;
+const W_TLS: u64 = 4;
 const W_STACK: u64 = 8;
 const F_PATH: u64 = 0;
 const F_ERR: u64 = 1;
@@ -119,7 +120,7 @@ const ALG_RSA_PKCS1_SHA512: u64 = 9;
 const ALG_RSA_PSS_SHA256: u64 = 10;
 const ALG_RSA_PSS_SHA512: u64 = 11;
 const ALG_ED25519: u64 = 12;
-const SERVER_ALG_LAST: u64 = ALG_ED25519;
+const TLS_ALG_LAST: u64 = ALG_ED25519;
 const RSA_SIGNATURE_OID: u64 = 10;
 const RSA_SHA256_OID: u64 = 11;
 const RSA_SHA384_OID: u64 = 12;
@@ -480,8 +481,8 @@ fn budgeted_verify(
         return E_MAXIMUM_SIGNATURE_CHECKS_EXCEEDED;
     }
     wset(inout w, W_SIGNATURES, wrapping_sub(left, 1));
-    let last = if wget(in w, W_PURPOSE) == ID_KP_SERVER_AUTH {
-        SERVER_ALG_LAST
+    let last = if wget(in w, W_TLS) != 0 {
+        TLS_ALG_LAST
     } else {
         ALG_LAST
     };
@@ -699,13 +700,13 @@ fn revocation_check(
             break;
         }
         if crl_authoritative(in b, in w, crl_base(n_inter, j), base, is_issuer) {
-            // A server trust store must supply one current authoritative
+            // A TLS trust store must supply one current authoritative
             // list per certificate. Never choose by insertion order.
             if found != ABSENT {
                 return E_UNKNOWN_REVOCATION_STATUS;
             }
             found = j;
-            if wget(in w, W_PURPOSE) != ID_KP_SERVER_AUTH {
+            if wget(in w, W_TLS) == 0 {
                 break;
             }
         }
@@ -726,9 +727,10 @@ fn revocation_check(
     if sig_err != E_OK {
         return crl_error(sig_err);
     }
-    if now >= crl_next_update(in w, kb)
-        || (wget(in w, W_PURPOSE) == ID_KP_SERVER_AUTH && now < crl_this_update(in w, kb))
-    {
+    if now >= crl_next_update(in w, kb) {
+        return E_CRL_EXPIRED;
+    }
+    if wget(in w, W_TLS) != 0 && now < crl_this_update(in w, kb) {
         return E_CRL_EXPIRED;
     }
     let ku_err = key_usage_crl_sign(in b, iku_s, iku_e);
@@ -1066,6 +1068,7 @@ pub fn verify_path(
     inout w: Slice[u64],
     inout r#out: Slice[u64]
 ) -> u64 eff [Ffi[Crypto]] {
+    wset(inout w, W_TLS, 0);
     wset(inout w, W_PURPOSE, ID_KP_CLIENT_AUTH);
     verify_usage(in blob, in meta, inout w, inout r#out)
 }
@@ -1078,7 +1081,21 @@ pub fn verify_server_path(
     inout w: Slice[u64],
     inout r#out: Slice[u64]
 ) -> u64 eff [Ffi[Crypto]] {
+    wset(inout w, W_TLS, 1);
     wset(inout w, W_PURPOSE, ID_KP_SERVER_AUTH);
+    verify_usage(in blob, in meta, inout w, inout r#out)
+}
+
+// Client certificates in TLS share the TLS issuer and revocation
+// profile. The attestation path above keeps its original policy.
+pub fn verify_client_path(
+    in blob: Slice[u8],
+    in meta: Slice[u64],
+    inout w: Slice[u64],
+    inout r#out: Slice[u64]
+) -> u64 eff [Ffi[Crypto]] {
+    wset(inout w, W_TLS, 1);
+    wset(inout w, W_PURPOSE, ID_KP_CLIENT_AUTH);
     verify_usage(in blob, in meta, inout w, inout r#out)
 }
 
