@@ -2165,6 +2165,78 @@ fn lean_matches_intern_growth_reuse_and_operator_ids() {
 }
 
 #[test]
+fn lean_monad_binder_does_not_capture_parameters_or_fields() {
+    const SOURCE: &str = r#"copy struct Meter { m: u64 }
+
+impl Meter {
+    fn m(in self) -> u64 { self.m }
+}
+
+fn advance(inout m: Meter, steps: u64) {
+    for _ in 0..steps {
+        m.m = m.m +% 1;
+    }
+}
+
+fn total(m: u64, steps: u64) -> u64 {
+    let mut meter = Meter { m: m };
+    advance(inout meter, steps);
+    meter.m()
+}
+
+fn main() -> u64 { total(40, 2) }
+"#;
+    const REPORT: &str = "lean-report";
+    const PROOF: &str = "-- proof\n";
+    const OMITTED: &str = "-- omitted\n";
+    const EXPECTED: &str = "42";
+    const FUEL: u64 = 64;
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let fixture = Fixture::new(SOURCE.as_bytes());
+    let runtime = run_fixture_cli(&fixture, &["run"]);
+    assert!(
+        runtime.status.success(),
+        "{}",
+        String::from_utf8_lossy(&runtime.stderr)
+    );
+    assert_eq!(String::from_utf8(runtime.stdout).unwrap().trim(), EXPECTED);
+    let emitted = emit_lean_format(SOURCE, REPORT);
+    assert!(
+        emitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&emitted.stderr)
+    );
+    let report = String::from_utf8(emitted.stdout).unwrap();
+    let (code, rest) = report.split_once(PROOF).unwrap();
+    let (proof, _) = rest.split_once(OMITTED).unwrap();
+    assert!(code.contains("def «total» («m» : _root_.«UInt64»)"));
+    for module in [code, proof] {
+        assert!(module.contains("def «Meter::m»"));
+        assert!(module.contains(".«m»"));
+        assert!(module.contains("«steps» : _root_.«UInt64»"));
+        assert!(module.contains("«$local_m» : «Meter»"));
+        if let Some(lean) = lean() {
+            let path = fixture.root.join("MonadName.lean");
+            let checked = format!(
+                r#"{module}
+example : (Vesper.«total$fuel» {FUEL} 40 2 : Option UInt64) = some {EXPECTED} := by rfl
+example : (Vesper.«total$fuel» {FUEL} 40 0 : Option UInt64) = some 40 := by rfl
+example : (Vesper.«total$fuel» 0 40 2 : Option UInt64) = none := by rfl
+"#
+            );
+            fs::write(&path, checked).unwrap();
+            let result = run(Command::new(lean).arg(path));
+            assert!(
+                result.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+}
+
+#[test]
 fn lean_report_exposes_the_checked_loop_companion_and_rejects_omitted_obligations() {
     const REPORT: &str = "lean-report";
     const LOOP: &str = r#"const LIMIT: u64 = 258;
