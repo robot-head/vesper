@@ -38,6 +38,9 @@ const MAX_FRAME_SIZE: u64 = 5;
 const SETTING_BYTES: u64 = 6;
 const SETTING_ID_BYTES: u64 = 2;
 const PING_BYTES: u64 = 8;
+const GOAWAY_PREFIX: u64 = 8;
+const STREAM_ID_BYTES: u64 = 4;
+const RESET_BYTES: u64 = 4;
 const INCREMENT_BYTES: u64 = 4;
 const SHIFT: u32 = 8;
 const CONTINUE: u8 = 128;
@@ -79,6 +82,7 @@ pub const BAD_MESSAGE: u64 = 5;
 pub const OVER_LIMIT: u64 = 6;
 pub const PEER_RESET: u64 = 7;
 pub const WAIT_CREDIT: u64 = 8;
+pub const RECONNECT: u64 = 9;
 
 pub struct Call {
     decoder: HpackZeroDecoder,
@@ -106,6 +110,7 @@ pub struct Call {
     half_closed: bool,
     response: bool,
     status: u64,
+    last_stream: u64,
     error: u64
 }
 
@@ -151,6 +156,7 @@ pub fn call_new(max_message: u64) -> Call {
         half_closed: false,
         response: false,
         status: UNSET,
+        last_stream: UNSET,
         error: OK
     }
 }
@@ -191,12 +197,15 @@ fn literal(inout dst: ChunkSeq[u8], in value: Slice[u8]) {
 // Wait for the server's acknowledgment before opening stream 1. This
 // makes HPACK capacity zero unambiguous for the first response block.
 pub fn call_start(
-    inout c.{error, started, ready, permit, control, reader}: Call,
+    inout c.{error, started, ready, permit, control, reader, last_stream}: Call,
     in authority: Slice[u8],
     in path: Slice[u8]
 ) -> u64 {
     if c.error != OK || c.started {
         return BAD_STATE;
+    }
+    if c.last_stream != UNSET {
+        return RECONNECT;
     }
     if !c.ready || !c.permit {
         return WAIT_CREDIT;
@@ -245,7 +254,8 @@ pub fn call_reopen(
         has_message,
         credit,
         initial,
-        response
+        response,
+        last_stream
     }: Call
 ) -> u64 {
     if c.error != OK
@@ -255,9 +265,11 @@ pub fn call_reopen(
         || c.status == UNSET
         || !c.reader.ended
         || !c.body.is_empty()
-        || c.reader.stream_id > HTTP2_STREAM_ID_MASK -% STREAM_STEP
     {
         return BAD_STATE;
+    }
+    if c.last_stream != UNSET || c.reader.stream_id > HTTP2_STREAM_ID_MASK -% STREAM_STEP {
+        return RECONNECT;
     }
     if c.consumed > 0 {
         replenish(inout c.control, 0, c.consumed);
@@ -624,7 +636,35 @@ fn process(inout c: Call, f: Http2Frame, in bytes: Slice[u8]) -> u64 {
             append_http2_frame_header(inout c.control, 0, PING_BYTES, PING, ACK);
             c.control.extend(in bytes[start..f.next]);
         }
-    } else if f.kind == GOAWAY || f.kind == HTTP2_RESET_FRAME {
+    } else if f.kind == GOAWAY {
+        if f.stream_id != 0 || f.next -% start < GOAWAY_PREFIX {
+            return BAD_FRAME;
+        }
+        let last = be(in bytes[start..start +% STREAM_ID_BYTES]) & widen_u64(HTTP2_STREAM_ID_MASK);
+        if last > c.last_stream {
+            return BAD_FRAME;
+        }
+        c.last_stream = last;
+        // A covered stream can finish. A later stream was never processed.
+        if c.started && widen_u64(c.reader.stream_id) > last {
+            if c.reader.seen_headers {
+                return BAD_FRAME;
+            }
+            return RECONNECT;
+        }
+    } else if f.kind == HTTP2_RESET_FRAME {
+        if f.next -% start != RESET_BYTES
+            || f.stream_id % STREAM_STEP != FIRST_STREAM
+            || f.stream_id > c.reader.stream_id
+            || (f.stream_id == c.reader.stream_id && !c.started)
+        {
+            return BAD_FRAME;
+        }
+        if f.stream_id < c.reader.stream_id
+            || (c.reader.ended && c.half_closed && c.offset == c.unsent.len())
+        {
+            return OK;
+        }
         return PEER_RESET;
     } else if f.kind == PUSH_PROMISE {
         return BAD_FRAME;
