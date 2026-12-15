@@ -42,6 +42,33 @@ position s61f09fa680 w0,5 @09b8a1e136e155e7 n9 -> err w4,0
 The words are the export ABI's, so a recorded value is exactly what the Rust binding
 passed to the Vesper object: `Abi::put` of each argument, the bytes of each `&str`.
 
+### Sessions: handles that later calls take
+
+A handle type that some exported function takes as `&H` or `&mut H` (`vesper-serde`'s
+`Doc`) is a session. The recorder follows each such handle by the words it has after each
+call (and by the thread that made it), and writes the calls on it as rows of one session:
+
+```
+~3f7c9a4e1b2d5a60.000000 doc_new -> ok $0 w n0 n0
+~3f7c9a4e1b2d5a60.000001 doc_parse $0 @72ff782a25933aef w100000,40,10000,40000,100000,1000000,400000 -> ok w0,105,1,3,c1,1,0 n105 n20a
+```
+
+- The first token is `~`, the session id (the FNV-1a hash of its rows, so equal sessions
+  of two tests are one) and the step. The function name is the second token, and the
+  arguments follow it, so an ordinary replay of a function skips these rows.
+- `$<n>` is a handle by the number it was made with in its session. A call that returns
+  a handle writes `$<n>` and then the tokens of the handle's `pub` fields; a call that
+  takes `&mut H` writes the same tokens after its result, as the handle was left.
+- `repr::` mirrors (`#[repr(C)]` word structs such as `repr::Limits`) are recorded
+  through `to_value`, as the `Abi` value they mirror, as an argument or a result.
+- A session whose two handles had the same words at a call, so that they could not be told
+  apart, and a call that takes handles of two sessions, are left out (the recorder says so).
+  A call on a handle it never saw made is dropped.
+
+The replay holds one `Tables` per session (a table of handles per type and the recorded
+number of each), starts fresh at each session id, and makes each call with the handle it
+finds by its number.
+
 ## Recording a library crate (once, at the tag)
 
 The Rust tests of a port crate call a generated binding (`port/binding.rs`), which calls
@@ -115,12 +142,21 @@ mkdir ../vesper/crates/vesper-bench/replay/data && cp /tmp/bench/bench.calls $_
 ```
 
 It supports scalars (`u8` to `u64`, `usize`, `i64`, `f32`, `f64`, `bool`), `Str` and
-`Slice[scalar or struct]` arguments including `inout` slices (their end state is compared
-too), `Unit`, scalar, `String`, `ChunkSeq[scalar or struct]`, struct and enum results (enums
-with tuple or named payloads), and `eff [Fail[E]]`. A word layout comes from the
+`Slice[scalar or struct]` arguments including `inout` slices and `inout` scalars (their end
+state is compared too), `Unit`, scalar, `String`, `Option[scalar]`, `ChunkSeq[scalar or struct]`,
+struct and enum results (enums with tuple or named payloads), session handles as arguments
+(`in`, `inout`) and results, and `eff [Fail[E]]`. A replay generated now is one `test_replay`
+that goes through the golden once (indexing a 200 KB golden costs seconds in the evaluator,
+so a test per function, as `vesper-span`, `vesper-bench` and `vesper-kinetic` have, repeats
+that): it makes every plain call, and every session on fresh handles, and holds each function
+to its floor. A word layout comes from the
 declarations and is checked against the binding's `WORDS` assertions. It lists every function
-it does not replay in the file header and on stderr: `inout` struct values, `Option[T]`,
-`i32` and other widths, arrays, other effects.
+it does not replay in the file header and on stderr: `inout` struct values that are no
+session handle (`NdCursor`), `Option` of a struct, `i32` and other widths, arrays, other
+effects. `trim` keeps whole sessions: a session is one row of its shape (the functions it
+called), at a third of the cap (at least 2), plus one failing session for each kind of error
+and call that failed, and the smallest session of a shape; a failing plain row is kept for each
+kind of error too.
 
 Measured:
 
@@ -129,6 +165,7 @@ Measured:
 | `vesper-span` | 10 | 8 | 1,555 | 8 of 8 pass | 3 of 3 caught |
 | `vesper-bench` | 40 | 38 | 499 (of 56,563) | 38 of 38 pass, 1.4 min | 2 of 2 caught |
 | `vesper-kinetic` | 76 | 46 | 495 (of 5.2 million) | 46 of 46 pass, 2.5 min | 1 of 1 caught |
+| `vesper-serde` | 40 | 27 | 419 (of 1.0 million), 186 in sessions | 1 test, 14 s, passes | 5 of 5 caught |
 
 `vesper-bench` has `i64`, slices of structs and struct-payload enums; `vesper-kinetic` has
 floats and `&mut [T]` buffers. The glue type-checked on the first run for each. Functions not
@@ -273,11 +310,10 @@ adequacy, not volume.
   generate, run, write mutants. About a lane-day per large crate, a few hours per small one.
 - Recordable now also: functions that return an owned handle by value (semver `compare`
   and `release`, pilot: the semver replay, `tests/goldens/semver` in the semver deletion PR, 126 rows, 4 mutants, 12 seconds).
-- Not recordable (the rest of the 505 in R9/R10): owned handles passed back into later
-  calls (`alloc`'s `Book`, `silicon`, `chorus`, `quarry`: the `new`, the calls that take
-  it, the accessors the tests read, as a session the replay rebuilds), `repr::` mirror
-  structs (`beacon`, `aura`), callbacks. A handle that is only ever a result does not
-  need a session; the others do, and that is the largest part of what is left.
+- Recordable now also: handles that later calls take (sessions) and `repr::` mirrors that
+  are one value (not slices of them). Pilot: `vesper-serde`'s `Doc`, `crates/vesper-serde/replay`
+  (27 functions, 5 mutants). Not yet: `repr::` slices, callbacks, a handle passed by value
+  into a call, calls that take two handles of one type or of two sessions.
 
 What a golden does not cover: assertions about the Rust wrapper types themselves
 (budgets surfaced as Rust errors, `Debug` text, `Send` bounds), which die with the Rust
@@ -286,9 +322,9 @@ returned, so they pin behaviour rather than prove it.
 
 ## Not built yet
 
-- A recorder and replay for owned handles passed into later calls, `repr::` mirrors and
-  callbacks (what is left of the 505 of 1,264 exports in R9/R10): a session per handle.
-- `Option[T]`, `i32`, arrays and `inout` struct values in the glue generator.
+- A recorder and replay for callbacks, `repr::` slices, and calls that join two sessions.
+- `Option` of a struct, `i32`, arrays and `inout` struct values that are no handle in the
+  glue generator (serde's `batch_*` take an `inout NdCursor`; `vspa_*` use `i32`).
 - A per-function row cap in the recorder (kinetic's raw recording is 856 MB before `trim`).
 - Recording the cli tests against the shipped Stage 2 compiler, and dropping the rows
   that do not replay (needs a Stage 2 `vesper`; this box had only the tag's).
