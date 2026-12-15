@@ -220,7 +220,7 @@ accept 1, 2, 4 or 8 bytes, including unaligned reads within the device's
 configuration length. The runner decodes the raw exit fields,
 delegates register reads and writes to `@vesper/aether-mmio` and places
 read data in the mapping before resuming the vCPU. The transport offers
-VERSION_1 and two split queues of up to 128 entries. Queue 1 transmits
+VERSION_1 and two queues of up to 128 entries. Queue 1 transmits
 console data to the same bounded output used by port 0x10. The host
 validates the ring areas and walks direct and indirect descriptor chains with
 `@vesper/aether-virtqueue`. It publishes used entries and then the used
@@ -229,11 +229,11 @@ notification produces no partial output. Posted receive buffers on queue
 0 remain pending because the host has no console input. Guests poll used
 indices and interrupt status in the default `--pvh` mode.
 
-All four transports offer split-ring `EVENT_IDX`, `NOTIFICATION_DATA`,
+All four transports offer `RING_PACKED`, `EVENT_IDX`, `NOTIFICATION_DATA`,
 `RING_RESET`, `INDIRECT_DESC` and `IN_ORDER`. A negotiated notification announces its queue in the
 low half and the next available index in the high half. A transmit kick
 servicing a blocked receive queue retains the last receive bound. With
-event indices enabled, the device writes `avail_event` and uses the
+event indices enabled, a split ring writes `avail_event` and uses the
 driver's `used_event` threshold across 16-bit index wrap. Resetting one
 queue clears its layout and cursor while keeping the device active.
 
@@ -244,6 +244,14 @@ is rejected if any response aliases any table. With `IN_ORDER`, the
 last completed buffer's id and length go into the first used slot of
 its batch. The used index still advances by the number completed.
 A partial response ends its batch immediately.
+
+Packed queues track descriptor slots and wrap bits separately from
+buffer ids. A packed notification supplies the next offset and wrap bit.
+The host validates both four-byte event areas and checks the offset
+against the queue size, which need not be a power of two. It writes the
+length and buffer id before returning ownership through the packed
+descriptor flags. The driver can enable or disable interrupts, or set
+an event threshold with `EVENT_IDX`.
 
 ## Interrupt delivery
 
@@ -267,7 +275,7 @@ also runs the same guest in polling mode.
 An optional raw disk image enables the MMIO device at 0xf0001000.
 The image must be nonempty, a multiple of 512 bytes and at most 64 MiB.
 The device works on a private copy. FLUSH updates only the in-memory
-copy, and the input file is never modified. The single split queue
+copy, and the input file is never modified. The single request queue
 supports 128 direct descriptors and a combined 1 MiB of requests and
 replies per notification. The shared `@vesper/aether-block` model
 handles reads, writes, flushes, ID requests and error statuses. The
@@ -306,7 +314,7 @@ directly.
 
 ## Replay
 
-Before opening the device, the binary runs 61 deterministic traces
+Before opening the device, the binary runs 67 deterministic traces
 through the same setup, register initialization, exit loop and cleanup as
 the live path. The fixtures model the Linux x86-64 UAPI with synthetic
 file descriptors. They use real anonymous mappings and never send
@@ -356,6 +364,12 @@ an unnegotiated table, a nested descriptor, a cycle and a table extending
 beyond RAM. The network trace checks separate used entries for short
 responses under `IN_ORDER`.
 
+Six packed traces include a three-slot console ring with two wrap
+crossings and a block read with an indirect table. They verify batched
+publication, notification bounds, event suppression, the writable
+length and the device's wrap bit. They reject an invalid offset,
+duplicate ids, an incomplete chain and a misaligned event area.
+
 Four block traces exercise capacity and block-size reads, a sector
 read, a write followed by a scattered readback, flush, out-of-range
 and unsupported requests, device identification and used-ring wrap.
@@ -401,8 +415,8 @@ The four KVM tests including both command tests passed on all three
 runner builds. The live queries matched Rust's refusal at open.
 The CLI returns a generic failure after guest setup errors. Replay
 checks the host library's typed errors, including the operation and
-errno for failed ioctls. Concurrent UFFD sessions and seccomp
-installation remain outside this coverage. The Rust library still uses
+errno for failed ioctls. The separate UFFD tests cover concurrent
+workers. Seccomp installation remains outside this coverage. The Rust library still uses
 its original Linux entry points.
 
 Release ABBA with the native Stage 2 object measured the shared PVH ELF
@@ -422,7 +436,7 @@ Exit 0 requires both live guests to pass. Exit 77 means that opening
 failed trace, allocation, output or live run. A successful replay alone
 gives no evidence that the host permits virtualization.
 
-All three builds passed the 61 traces on an unprivileged Linux
+All three builds passed the 67 traces on an unprivileged Linux
 x86-64 host and returned 77 on the live probe. The Rust probe reported
 permission denied opening `/dev/kvm` (errno 13). No permissions were
-changed. The eighteen pure unit tests passed in the evaluator.
+changed. The twenty-one pure unit tests passed in the evaluator.

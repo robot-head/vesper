@@ -1,6 +1,7 @@
 // KVM_EXIT_MMIO overlays the exit union at byte 32 of struct kvm_run.
 // The vCPU is stopped until the next KVM_RUN, when KVM consumes read data.
-use super::tx::{valid_layout, transmit, Backends, QueueKind, NO_HINT, SplitCursor, initial_cursor};
+use super::tx::{valid_layout, transmit, Backends, QueueKind, NO_HINT, QueueCursor, initial_cursor};
+use super::packed::packed_hint;
 use super::disk::{disk_new, activate};
 use super::nic::{nic_new, nic_activate, nic_reset, pending};
 use super::socket::{socket_new, socket_activate, socket_reset, socket_pending};
@@ -14,7 +15,8 @@ use @vesper/aether-mmio::{
     MMIO_DO_ACTIVATE, MMIO_DO_READY_OFF, MMIO_DO_READY_ON, MMIO_DO_NOTIFY, mmio_queue,
     mmio_queue_set_ready, mmio_run_check, mmio_run_done, mmio_negotiated, mmio_interrupt_status,
     MMIO_DO_CONFIG, MMIO_CONFIG, MMIO_DO_NOTIFY_DATA, MMIO_DO_QUEUE_RESET, MMIO_F_RING_RESET,
-    MMIO_F_NOTIFICATION_DATA, MMIO_F_EVENT_IDX, MMIO_F_INDIRECT_DESC, MMIO_F_IN_ORDER
+    MMIO_F_NOTIFICATION_DATA, MMIO_F_EVENT_IDX, MMIO_F_INDIRECT_DESC, MMIO_F_IN_ORDER,
+    MMIO_F_RING_PACKED
 };
 
 const NOTIFY_NEXT_SHIFT: u32 = 16;
@@ -23,7 +25,8 @@ const TRANSPORT_FEATURES: u64 = MMIO_VIRTIO_F_VERSION_1
     | MMIO_F_NOTIFICATION_DATA
     | MMIO_F_EVENT_IDX
     | MMIO_F_INDIRECT_DESC
-    | MMIO_F_IN_ORDER;
+    | MMIO_F_IN_ORDER
+    | MMIO_F_RING_PACKED;
 
 pub const EXIT_MMIO: u32 = 6;
 const CONSOLE_GPA: u64 = 0xf0000000;
@@ -106,7 +109,7 @@ pub fn interrupt_lines(in devices: Devices) -> u32 {
 
 struct Endpoint {
     device_id: u32,
-    cursors: ChunkSeq[SplitCursor],
+    cursors: ChunkSeq[QueueCursor],
     offered: u64,
     bus: MmioState,
     base: u64,
@@ -128,7 +131,7 @@ fn endpoint(
     offered: u64,
     in sizes: Slice[u8]
 ) -> Endpoint {
-    let mut cursors = ChunkSeq::new[SplitCursor]();
+    let mut cursors = ChunkSeq::new[QueueCursor]();
     cursors.resize(sizes.len() / QUEUE_BYTES, initial_cursor());
     Endpoint {
         device_id,
@@ -184,7 +187,17 @@ fn notify(
     }
     let slot = widen_u64(index);
     let mut cursor = endpoint.cursors.try_get(slot).unwrap_or(initial_cursor());
-    cursor.hint = hint;
+    cursor.hint = if hint != NO_HINT
+        && (mmio_negotiated(in endpoint.bus) & MMIO_F_RING_PACKED) != 0
+    {
+        let queue = mmio_queue(in endpoint.bus, index);
+        match packed_hint(hint -% 1, widen_u64(queue.num)) {
+            Option::Some(encoded) => encoded,
+            Option::None => return false,
+        }
+    } else {
+        hint
+    };
     endpoint.cursors.try_set(slot, cursor);
     if endpoint.device_id == VIRTIO_CONSOLE && index != TX {
         // No host input. Leave posted receive buffers pending.
@@ -252,8 +265,8 @@ fn process(
         inout backends,
         kind
     ) {
-        Option::Some((count, interrupt)) => {
-            cursor.used = (cursor.used +% count) & VQ_INDEX_MASK;
+        Option::Some((count, next, interrupt)) => {
+            cursor.used = next;
             endpoint.cursors.try_set(widen_u64(index), cursor);
             mmio_run_done(
                 inout endpoint.bus,
@@ -403,7 +416,8 @@ fn access(
     let index = wrapping_u32(wrapping_shr_u64(result, MMIO_PAYLOAD_SHIFT));
     if action == MMIO_DO_READY_ON {
         let queue = mmio_queue(in endpoint.bus, index);
-        if !valid_layout(queue, endpoint.capacity) {
+        let packed = (mmio_negotiated(in endpoint.bus) & MMIO_F_RING_PACKED) != 0;
+        if !valid_layout(queue, endpoint.capacity, packed) {
             return false;
         }
         mmio_queue_set_ready(inout endpoint.bus, index);
