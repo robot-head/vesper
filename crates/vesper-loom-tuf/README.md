@@ -12,6 +12,12 @@ filename and the final artifact check. The host supplies TCP and system
 clock samples. Vesper formats the samples and checks the signed timestamps.
 Rust adapts the authenticated custom metadata to the public API.
 
+The fetch planner and checkpoint version queries share a Vesper root
+reader. It validates the complete document before returning the version,
+consistent snapshot flag and expiry text. The host still checks expiry
+syntax with Jiff for compatibility with the public root reader. Reading
+these fields alone does not authenticate the root.
+
 When a target path needs authorization, Vesper returns the signed metadata
 checkpoint and path from one verification pass. A rejected path can still
 carry a valid prefix. The host retains the independent checkpoint operation
