@@ -409,6 +409,103 @@ theorem installed_clause {α : Type} (node : NodeAt) (len : LengthAt)
   rw [eq] at accepted
   exact ⟨tail, installed_tree node _ r b address state accepted installed env resume exhausted other⟩
 
+abbrev TypeAt := UInt32 → UInt32 → UInt8
+abbrev LiteralAt := UInt32 → ArenaLiteral
+
+def callRoots (node : NodeAt) (entry argument : EntryAt) (id : UInt32) : ArenaCall :=
+  let handler := node id
+  let call := node (node handler.d).b
+  ⟨handler.a, handler.b, handler.c, call.a, entry handler.e 1, argument call.c 0⟩
+
+def CallShape (node : NodeAt) (len : LengthAt) (argument : EntryAt)
+    (ty : TypeAt) (tags : ArenaSyntax) (id : UInt32) : Prop :=
+  let handler := node id
+  let block := node handler.d
+  let call := node block.b
+  let field := node call.a
+  len handler.e = 2 ∧ block.kind = tags.block_kind ∧ len block.a = 0 ∧
+    block.d = tags.absent ∧ block.b ≠ tags.absent ∧ call.kind = tags.call_kind ∧
+    len call.b = 0 ∧ len call.c = 1 ∧ field.kind = tags.field_kind ∧
+    field.c = tags.absent ∧ ty call.start call.end = tags.word_type ∧
+    argument call.c 0 ≠ tags.absent
+
+theorem call_exact (node : NodeAt) (len : LengthAt) (entry argument : EntryAt)
+    (ty : TypeAt) (tags : ArenaSyntax) (id : UInt32) :
+    (arena_call node len entry argument ty tags id).2 = true ↔
+      CallShape node len argument ty tags id ∧
+      (arena_call node len entry argument ty tags id).1 = callRoots node entry argument id := by
+  simp [CallShape, callRoots, arena_call, Id.run, pure]
+  grind
+
+def WordAt (node : NodeAt) (lit : LiteralAt) (ty : TypeAt) (tags : ArenaSyntax)
+    (id : UInt32) (word : UInt64) : Prop :=
+  let suffix := node id
+  let value := lit (node suffix.b).a
+  ty suffix.start suffix.end = tags.word_type ∧ value.kind = tags.integer_kind ∧
+    value.neg = false ∧ value.hi = 0 ∧ value.bits = word
+
+theorem word_exact (node : NodeAt) (lit : LiteralAt) (ty : TypeAt) (tags : ArenaSyntax)
+    (id : UInt32) (word : UInt64) :
+    arena_word node lit ty tags id = (word, true) ↔ WordAt node lit ty tags id word := by
+  simp [WordAt, arena_word, Id.run, pure]
+  grind
+
+theorem request_exact (id : UInt32) (call : ArenaCall) (cursor limit bytes : UInt64) :
+    arena_request id call cursor limit bytes =
+      ⟨id.toUInt64, call.token.toUInt64, cursor, limit, 1, bytes⟩ := by
+  have hid := id.toNat_lt
+  have htok := call.token.toNat_lt
+  simp [arena_request, Id.run, pure, ← UInt64.toNat_inj, UInt64.ofInt]
+  <;> omega
+
+-- Chain the successful reads exactly as in request_for and specialize.
+-- The accessor for an operation takes the selected clause index and field.
+-- Invalid syntax, failed lookup and false guards need no trust in a proposed bump.
+theorem installed_request {α : Type} (node : NodeAt) (len : LengthAt)
+    (entry binding argument : EntryAt) (ty : TypeAt) (lit : LiteralAt)
+    (tags : ArenaSyntax) (op : UInt32 → UInt32 → ArenaClause)
+    (id : UInt32) (call : ArenaCall) (sites : ArenaSites) (limitId : UInt32)
+    (cursor limit bytes address state : UInt64) (b : ArenaBump)
+    (chosen : arena_call node len entry argument ty tags id = (call, true))
+    (shape : arena_sites node len binding argument (op call.operation call.field) = (sites, true))
+    (accepted : read_arena_clause node sites = ⟨true, limitId⟩)
+    (initial : arena_word node lit ty tags call.cursor = (cursor, true))
+    (capacity : arena_word node lit ty tags limitId = (limit, true))
+    (payload : arena_word node lit ty tags call.amount = (bytes, true))
+    (installed : check_arena_install (arena_request id call cursor limit bytes) b address state = true)
+    (env : UInt32 → UInt64) (resume : UInt64 → UInt64 → α) (exhausted other : α) :
+    let roots := callRoots node entry argument id
+    let clause := op roots.operation roots.field
+    let pattern := treePattern node (clauseRoots node binding argument clause)
+    let r : ArenaRequest := ⟨id.toUInt64, (node id).b.toUInt64, cursor, limit, 1, bytes⟩
+    CallShape node len argument ty tags id ∧ IsTail node len binding argument clause ∧
+      WordAt node lit ty tags (node id).c cursor ∧
+      WordAt node lit ty tags (node (node clause.body).a).c limit ∧
+      WordAt node lit ty tags roots.amount bytes ∧
+      sourceClause pattern r env resume exhausted other = resume address state ∧
+      b.work = bytes ∧ b.handler = r.handler ∧ b.token = r.token := by
+  have facts := (call_exact node len entry argument ty tags id).mp (by rw [chosen])
+  rw [chosen] at facts
+  change CallShape _ _ _ _ _ _ ∧ call = _ at facts
+  obtain ⟨callOk, rfl⟩ := facts
+  let roots := callRoots node entry argument id
+  let clause := op roots.operation roots.field
+  have valid : (arena_sites node len binding argument clause).2 = true := by rw [shape]
+  have read : (read_arena_clause node (arena_sites node len binding argument clause).1).accepted =
+      true := by rw [shape]; exact congrArg ArenaRead.accepted accepted
+  obtain ⟨tail, _, index, result⟩ := installed_clause node len binding argument clause _ b
+    address state valid read installed env resume exhausted other
+  have eq := ((sites_exact node len binding argument clause).mp valid).2
+  rw [shape] at eq
+  rw [← eq] at index
+  change (read_arena_clause node sites).limit = _ at index
+  rw [accepted] at index
+  change limitId = _ at index
+  rw [index] at capacity
+  rw [request_exact] at result
+  exact ⟨callOk, tail, (word_exact ..).mp initial, (word_exact ..).mp capacity,
+    (word_exact ..).mp payload, result⟩
+
 -- A finite schedule may branch on every address returned so far. Its leaves
 -- can be arbitrary programs, including aborts and further handled requests.
 -- Only the selected path needs to fit. Compute the layout in Nat independently

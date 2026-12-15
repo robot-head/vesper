@@ -45,10 +45,28 @@ fn with_base(src: &str, base: &str) -> String {
 fn tail_arena_witness_checks_the_extracted_bump() {
     const PROBE: &str = r#"
 use @vesper/egraph::arena::{
-    ArenaRequest, ArenaBump, ArenaPattern, BYTE_ALIGNMENT,
-    check_arena_bump, check_arena_install, check_arena_pattern
+    ArenaRequest, ArenaBump, ArenaPattern, ArenaNode, ArenaLiteral, ArenaSyntax, BYTE_ALIGNMENT,
+    arena_word, check_arena_bump, check_arena_install, check_arena_pattern
 };
 use @vesper/egraph::tail_arena::{fuse_tail_arena};
+
+fn word_probe(negative: bool, high: u64, ty: u8, kind: u8) -> bool {
+    let syntax = ArenaSyntax {
+        absent: 0, block_kind: 5, call_kind: 6, field_kind: 7, word_type: 3, integer_kind: 1
+    };
+    let (bits, valid) = arena_word(
+        in |id| ArenaNode {
+            kind: 0, a: id +% 3, b: id +% 1, c: 0, d: 0, e: 0, start: id, end: id +% 2
+        },
+        in |id| ArenaLiteral {
+            kind, neg: negative, bits: widen_u64(id), hi: high
+        },
+        in |start, end| if start == 5 && end == 7 { ty } else { 0 },
+        in syntax,
+        5
+    );
+    valid && bits == 9
+}
 
 fn bindings() -> bool {
     let base = ArenaPattern {
@@ -120,7 +138,13 @@ fn case(cursor: u64, limit: u64, alignment: u64, bytes: u64, accept: bool, addre
 
 pub fn main() -> u64 {
     let last: u64 = 18446744073709551615;
-    if bindings() && case(5, 11, 4, 3, true, 8, 11)
+    if bindings()
+        && word_probe(false, 0, 3, 1)
+        && !word_probe(true, 0, 3, 1)
+        && !word_probe(false, 1, 3, 1)
+        && !word_probe(false, 0, 2, 1)
+        && !word_probe(false, 0, 3, 2)
+        && case(5, 11, 4, 3, true, 8, 11)
         && case(8, 12, 1, 4, true, 8, 12)
         && case(6, 12, 3, 6, true, 6, 12)
         && case(last, last, 1, 0, true, last, last)

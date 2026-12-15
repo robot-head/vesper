@@ -8,8 +8,8 @@ use @vesper/ast::{
 };
 use @vesper/ast::lower::{fold_integer_suffix_kind};
 use @vesper/egraph::arena::{
-    ArenaClause, ArenaNode, ArenaRequest, BYTE_ALIGNMENT, arena_sites, check_arena_install,
-    read_arena_clause
+    ArenaClause, ArenaLiteral, ArenaNode, ArenaRequest, ArenaSyntax, arena_call, arena_request,
+    arena_sites, arena_word, check_arena_install, read_arena_clause
 };
 use @vesper/egraph::tail_arena::{fuse_tail_arena};
 use @vesper-std/arena::{idx_from_raw};
@@ -23,7 +23,22 @@ const U64_CODE: u8 = 3;
 const U64_NAME: Str = "u64";
 const ADD: Str = "+%";
 const LE: Str = "<=";
-const RETURN_AND_OPERATION: u64 = 2;
+
+fn arena_syntax() -> ArenaSyntax {
+    ArenaSyntax {
+        absent: none(),
+        block_kind: EX_BLOCK,
+        call_kind: EX_CALL,
+        field_kind: EX_FIELD,
+        word_type: U64_CODE,
+        integer_kind: LIT_INT
+    }
+}
+
+fn arena_literal(in a: Ast, id: u32) -> ArenaLiteral {
+    let lit = lit_at(in a, id);
+    ArenaLiteral { kind: lit.kind, neg: lit.neg, bits: lit.bits, hi: lit.hi }
+}
 
 fn u64_type(in a: Ast, id: u32) -> bool {
     let node = type_at(in a, id);
@@ -63,18 +78,19 @@ fn local_allocator(in a: Ast, effect: u32, operation: u32) -> bool {
 }
 
 fn word(in a: Ast, in types: ChunkSeq[TypeRow], id: u32) -> Option[u64] {
-    let e = expr_at(in a, id);
     let ty = fold_integer_suffix_kind(in a, id)?;
-    if !a.names.symbol_eq(symbol_from_id(ty), in U64_NAME)
-        || type_code(in types, e.start, e.end) != U64_CODE
-    {
+    if !a.names.symbol_eq(symbol_from_id(ty), in U64_NAME) {
         return None;
     }
-    let value = lit_at(in a, expr_at(in a, e.b).a);
-    if value.kind != LIT_INT || value.neg || value.hi != 0 {
-        return None;
-    }
-    Some(value.bits)
+    let syntax = arena_syntax();
+    let (bits, valid) = arena_word(
+        in |i| arena_node(in a, i),
+        in |i| arena_literal(in a, i),
+        in |lo, hi| type_code(in types, lo, hi),
+        in syntax,
+        id
+    );
+    if valid { Some(bits) } else { None }
 }
 
 fn tail(in a: Ast, id: u32) -> Option[u32] {
@@ -99,7 +115,7 @@ fn argument(in a: Ast, list: u32, i: u64) -> Option[u32] {
 
 fn arena_node(in a: Ast, id: u32) -> ArenaNode {
     let e = expr_at(in a, id);
-    ArenaNode { kind: e.kind, a: e.a, b: e.b, c: e.c, d: e.d }
+    ArenaNode { kind: e.kind, a: e.a, b: e.b, c: e.c, d: e.d, e: e.e, start: e.start, end: e.end }
 }
 
 fn binding(in a: Ast, list: u32, i: u64) -> u32 {
@@ -152,38 +168,34 @@ fn bound(
 
 fn request_for(in a: Ast, in types: ChunkSeq[TypeRow], id: u32) -> Option[ArenaRequest] {
     let handler = expr_at(in a, id);
-    if handler.kind != HANDLE
-        || pat_at(in a, handler.b).kind != BIND
-        || list_len(in a, handler.e) != RETURN_AND_OPERATION
-    {
+    if handler.kind != HANDLE || pat_at(in a, handler.b).kind != BIND {
         return None;
     }
-    let effect = effect_node_at(in a, handler.a);
-    let call = expr_at(in a, tail(in a, handler.d)?);
-    let field = expr_at(in a, call.a);
-    if effect.label == none()
-        || list_len(in a, effect.args) != 0
-        || call.kind != EX_CALL
-        || list_len(in a, call.b) != 0
-        || list_len(in a, call.c) != 1
-        || field.kind != EX_FIELD
-        || field.c != none()
-        || type_code(in types, call.start, call.end) != U64_CODE
-    {
+    let syntax = arena_syntax();
+    let (call, valid) = arena_call(
+        in |i| arena_node(in a, i),
+        in |list| list_len(in a, list),
+        in |list, i| list_at(in a, list, i),
+        in |list, i| argument(in a, list, i).unwrap_or(none()),
+        in |lo, hi| type_code(in types, lo, hi),
+        in syntax,
+        id
+    );
+    if !valid {
         return None;
     }
-    let op = a.clauses.get(idx_from_raw[ClauseNode](list_at(in a, handler.e, 1)))?;
+    let effect = effect_node_at(in a, call.effect);
+    if effect.label == none() || list_len(in a, effect.args) != 0 {
+        return None;
+    }
+    let op = a.clauses.get(idx_from_raw[ClauseNode](call.operation))?;
     if !local_allocator(in a, effect.name, op.name) {
         return None;
     }
-    Some(ArenaRequest {
-        handler: widen_u64(id),
-        token: widen_u64(handler.b),
-        cursor: word(in a, in types, handler.c)?,
-        limit: bound(in a, in types, op, effect.label, call.a)?,
-        alignment: BYTE_ALIGNMENT,
-        bytes: word(in a, in types, argument(in a, call.c, 0)?)?
-    })
+    let cursor = word(in a, in types, call.cursor)?;
+    let limit = bound(in a, in types, op, effect.label, call.field)?;
+    let bytes = word(in a, in types, call.amount)?;
+    Some(arena_request(id, in call, cursor, limit, bytes))
 }
 
 // Build fresh nodes with the original u64 suffix. Do not overwrite a
