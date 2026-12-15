@@ -710,7 +710,7 @@ fn partition_endpoints_across_two_brokers() {
     const TOPIC: &[u8] = b"two-brokers";
     const PARTITIONS: i64 = 2;
     let first = start(None);
-    let second = start(Some(first.controller));
+    let mut second = start(Some(first.controller));
     let mut routes = channel::routes_new();
     let bootstrap = channel::routes_bootstrap(&mut routes, LOOPBACK.as_bytes(), first.port.into());
     let mut discovery = Connection::open(&first, &mut routes, bootstrap, Mechanism::Scram256);
@@ -823,6 +823,96 @@ fn partition_endpoints_across_two_brokers() {
     assert_eq!(host, LOOPBACK.as_bytes());
     leaders.sort_unstable();
     assert_eq!(leaders, [CONTROLLER_NODE, SECOND_NODE]);
+
+    const REPLICATED: &[u8] = b"replicated";
+    const REPLICAS: i64 = 2;
+    let before = discovery.channel.next_id();
+    for replicas in [0, -1, i64::from(i16::MAX) + 1] {
+        assert!(matches!(
+            discovery.channel.replicated_topic(
+                CLIENT_ID,
+                REPLICATED,
+                PARTITIONS,
+                replicas,
+                MAX_FRAME as u64
+            ),
+            Err(channel::ChannelError::ChannelWire {
+                error: channel::vesper__flux_2wire__KwErr::InvalidFrame
+            })
+        ));
+        assert_eq!(before, discovery.channel.next_id());
+    }
+    discovery
+        .channel
+        .replicated_topic(
+            CLIENT_ID,
+            REPLICATED,
+            PARTITIONS,
+            REPLICAS,
+            MAX_FRAME as u64,
+        )
+        .unwrap();
+    discovery
+        .channel
+        .wait_leaders(
+            &mut routes,
+            CLIENT_ID,
+            REPLICATED,
+            PARTITIONS as u64,
+            MAX_FRAME as u64,
+            START_TIMEOUT.as_millis() as u64,
+        )
+        .unwrap();
+    let moved = (0..PARTITIONS)
+        .find(|&p| channel::routes_leader(&routes, REPLICATED, p) == Some(SECOND_NODE))
+        .expect("a replicated partition led by the second broker");
+    let mut writer = Connection::establish(&second, &mut routes, SECOND_NODE, Mechanism::Scram256);
+    writer.round_trip(REPLICATED, moved, ZSTD, 0);
+    let fetch = |conn: &mut Connection| {
+        let batch = conn
+            .channel
+            .fetch(
+                CLIENT_ID,
+                REPLICATED,
+                moved,
+                0,
+                true,
+                MAX_FRAME as u64,
+                MAX_FRAME as u64,
+                &[],
+            )
+            .unwrap();
+        let view = batch.as_ref();
+        assert_eq!(view.high_watermark(), 1);
+        assert_eq!(view.end(), 1);
+        view.payload().to_vec()
+    };
+    let acknowledged = fetch(&mut writer);
+    assert!(!acknowledged.is_empty());
+    second.crash();
+    drop(writer);
+    channel::routes_connection(&mut routes, SECOND_NODE, false).unwrap();
+    assert_eq!(
+        discovery
+            .channel
+            .wait_successor(
+                &mut routes,
+                CLIENT_ID,
+                REPLICATED,
+                moved,
+                SECOND_NODE,
+                MAX_FRAME as u64,
+                START_TIMEOUT.as_millis() as u64,
+            )
+            .unwrap(),
+        CONTROLLER_NODE
+    );
+    assert_eq!(
+        channel::routes_leader(&routes, REPLICATED, moved),
+        Some(CONTROLLER_NODE)
+    );
+    assert_eq!(fetch(&mut discovery), acknowledged);
+    discovery.round_trip(REPLICATED, moved, ZSTD, 1);
 }
 
 #[test]

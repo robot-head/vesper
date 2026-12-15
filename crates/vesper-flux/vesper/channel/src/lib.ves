@@ -12,19 +12,20 @@ use @vesper/flux-tls::{
 
 use @vesper/flux-wire::KwErr;
 use @vesper/flux-client::{
-    Producer, producer_init, producer_begin, producer_prepare, producer_add_partition,
-    producer_add_offsets, producer_registered, producer_deliver, producer_ack, producer_end,
-    producer_complete, group_commit, Fetched, client_fetch_dictionary, Member, GroupAction,
-    group_new, group_poll, group_join, group_joined, group_synced, group_heartbeat,
-    group_heartbeat_ack, group_leave, Client, client_new, client_bootstrap, client_endpoint,
-    client_candidates, client_connection, client_leader, client_partitions, client_found,
-    client_wait_leaders, client_retry, IndexError, source_index_open, source_committed
+    LEADER_NOT_AVAILABLE, Producer, producer_init, producer_begin, producer_prepare,
+    producer_add_partition, producer_add_offsets, producer_registered, producer_deliver,
+    producer_ack, producer_end, producer_complete, group_commit, Fetched, client_fetch_dictionary,
+    Member, GroupAction, group_new, group_poll, group_join, group_joined, group_synced,
+    group_heartbeat, group_heartbeat_ack, group_leave, Client, client_new, client_bootstrap,
+    client_endpoint, client_candidates, client_connection, client_leader, client_partitions,
+    client_found, client_wait_leaders, client_retry, IndexError, source_index_open, source_committed
 };
 use @vesper/flux-wire::kafka_api::{
-    req_create_topic, resp_create_topic, req_list_offsets, resp_list_offsets, req_delete_records,
-    resp_delete_records, req_fetch, req_init_producer, resp_code, req_find_coordinator,
-    req_metadata, API_VERSIONS, req_offset_fetch, resp_offset_fetch, I32_MAX, P_CORRELATION,
-    client_flexible_response, r32, req_api_versions, resp_api_versions, resp_header, r16
+    req_replicated_topic, resp_create_topic, req_list_offsets, resp_list_offsets,
+    req_delete_records, resp_delete_records, req_fetch, req_init_producer, resp_code,
+    req_find_coordinator, req_metadata, API_VERSIONS, req_offset_fetch, resp_offset_fetch, I32_MAX,
+    P_CORRELATION, client_flexible_response, r32, req_api_versions, resp_api_versions, resp_header,
+    r16
 };
 
 const DISCOVERY_VERSION: i64 = 0;
@@ -701,16 +702,28 @@ pub fn channel_create_topic(
     partitions: i64,
     max_response: u64
 ) eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
+    channel_replicated_topic(inout channel, in cid, in topic, partitions, 1, max_response);
+}
+
+pub fn channel_replicated_topic(
+    inout channel: Channel,
+    in cid: Slice[u8],
+    in topic: Slice[u8],
+    partitions: i64,
+    replicas: i64,
+    max_response: u64
+) eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
     handle Fail[KwErr] in {
         if partitions <= 0 || partitions > wrapping_i64(I32_MAX) {
             Fail::raise(KwErr::InvalidFrame);
         }
-        let frame = req_create_topic(
+        let frame = req_replicated_topic(
             CREATE_TOPIC_VERSION,
             channel_next_id(in channel),
             in cid,
             in topic,
-            partitions
+            partitions,
+            replicas
         );
         let reply = channel_request(inout channel, in frame.as_slice(), max_response);
         resp_create_topic(in reply.as_slice())
@@ -1460,6 +1473,51 @@ pub fn channel_partition_endpoint(
         raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
     };
     node
+}
+
+// A surviving broker may still advertise a failed leader during an election.
+// Refresh on the surviving channel until the replacement appears, sharing one
+// deadline across metadata retries and replies naming the old leader.
+pub fn channel_wait_successor(
+    inout channel: Channel,
+    inout routes: Client,
+    in cid: Slice[u8],
+    in topic: Slice[u8],
+    partition: i64,
+    failed_node: i64,
+    max_response: u64,
+    retry_ms: u64
+) -> i64 eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
+    if partition < 0 || partition > wrapping_i64(I32_MAX) || failed_node < 0 {
+        Fail::raise(ChannelError::InvalidEndpoint);
+    }
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        let elapsed = now_ms() -% start;
+        if elapsed >= retry_ms {
+            Fail::raise(ChannelError::ChannelTransport { error: SocketError::SocketTimeout });
+        }
+        channel_wait_leaders(
+            inout channel,
+            inout routes,
+            in cid,
+            in topic,
+            1,
+            max_response,
+            retry_ms -% elapsed
+        );
+        match client_leader(in routes, in topic, partition) {
+            Option::Some(id) => {
+                if id != failed_node {
+                    return id;
+                }
+            },
+            Option::None => {},
+        }
+        delay = client_retry(inout routes, false, LEADER_NOT_AVAILABLE, false, delay);
+        retry_pause(start, retry_ms, delay);
+    }
 }
 
 fn broker_retry(
