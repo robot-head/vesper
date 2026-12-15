@@ -114,6 +114,7 @@ LOOM_CRATES = {
             directory = "vesper",
             deps = ["//crates/vesper-aura:port_package"],
             vsys = [
+                "gio-linux.vsys",
                 "glib-linux.vsys",
                 "gobject-linux.vsys",
                 "gtk-linux.vsys",
@@ -188,6 +189,7 @@ LOOM_CRATES = {
                 "//crates/vesper-flux:compression_package",
                 "//crates/vesper-prism:hpack_package",
                 "//crates/vesper-prism:http2_package",
+                "//packages/vesper-crypto:package",
             ],
         ),
         struct(
@@ -321,9 +323,17 @@ LOOM_CRATES = {
             deps = ["//packages/vesper-std/hash:package"],
         ),
         struct(
+            name = "watch_package",
+            directory = "watch",
+            vsys = ["watch-linux.vsys"],
+        ),
+        struct(
             name = "write-watch_package",
             directory = "write-watch",
-            deps = ["//crates/vesper-chrono/vesper:arena_package"],
+            deps = [
+                "//crates/vesper-chrono/vesper:arena_package",
+                "//crates/vesper-chrono/vesper:watch_package",
+            ],
             vsys = ["watch-linux.vsys"],
         ),
     ],

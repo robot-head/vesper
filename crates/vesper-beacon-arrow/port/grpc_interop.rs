@@ -50,6 +50,7 @@ const DICTIONARY_CAP: u64 = 256;
 const LOG_TIMESTAMP: u64 = 5;
 const ABSENT: i64 = -1;
 const WAIT_CREDIT: u64 = 8;
+const RPC_FAILED: u64 = 16;
 const SETTINGS_ACK: &[u8] = &[0, 0, 0, 4, 1, 0, 0, 0, 0];
 const EMPTY_SETTINGS: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
 
@@ -206,6 +207,86 @@ fn exchange_distinguishes_terminal_status_from_batch_ack() {
         assert_eq!(client.reconnect(), OK);
         assert!(client.as_ref().call().pending().to_vec().is_empty());
     }
+}
+
+#[test]
+fn export_response_waits_for_trailers_and_preserves_partial_success() {
+    use beacon_grpc::Service;
+    const PARTIAL_SUCCESS: u64 = 1;
+    const REJECTED: u64 = 1;
+    const WARNING: u64 = 2;
+    const BAD_STATE: u64 = 1;
+    const UNAVAILABLE: u64 = 14;
+    let mut client = Call::new(MAX_MESSAGE);
+    let mut server = Call::listen(MAX_MESSAGE);
+    assert_eq!(
+        client.export_request(Service::ExportLogs, HOST.as_bytes(), &[]),
+        WAIT_CREDIT
+    );
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(client.feed(&server.drain()), OK);
+    assert_eq!(
+        client.export_request(Service::ArrowLogs, HOST.as_bytes(), &[]),
+        BAD_STATE
+    );
+    for (service, rejected, warning, status) in [
+        (Service::ExportTraces, 0i64, "", OK),
+        (Service::ExportMetrics, 0, "low precision", OK),
+        (Service::ExportLogs, 7, "invalid Δ", OK),
+        (Service::ExportLogs, -1, "collector", OK),
+        (Service::ExportLogs, 1, "discard", UNAVAILABLE),
+    ] {
+        assert_eq!(client.export_request(service, HOST.as_bytes(), &[]), OK);
+        assert_eq!(server.feed(&client.drain()), OK);
+        assert_eq!(server.service(), service);
+        assert!(server.next());
+        assert_eq!(server.reply(), OK);
+        let mut response = Otlp::new(Signal::Response, MAX_MESSAGE, FIELD_LIMIT);
+        let partial = response.child(0, PARTIAL_SUCCESS).unwrap();
+        response.number(partial, REJECTED, rejected as u64).unwrap();
+        response
+            .bytes(partial, WARNING, warning.as_bytes())
+            .unwrap();
+        assert_eq!(server.send(&response.write().unwrap(), false), OK);
+        for byte in server.drain() {
+            assert_eq!(client.feed(&[byte]), OK);
+            assert_eq!(client.export_response(), WAIT_STATUS);
+        }
+        assert_eq!(server.finish(status), OK);
+        assert_eq!(client.feed(&server.drain()), OK);
+        if status != OK {
+            assert_eq!(client.export_response(), RPC_FAILED);
+            assert_eq!(client.as_ref().status(), status);
+            assert_eq!(client.reopen(), OK);
+            assert_eq!(server.reopen(), OK);
+            continue;
+        }
+        assert_eq!(client.export_response(), OK);
+        let parsed = Otlp::read(
+            Signal::Response,
+            client.as_ref().message().as_slice(),
+            MAX_MESSAGE,
+            FIELD_LIMIT,
+        )
+        .unwrap();
+        let result = parsed.export_result().unwrap();
+        assert!(result.as_ref().partial());
+        assert_eq!(result.as_ref().rejected(), rejected);
+        assert_eq!(result.as_ref().warning().as_slice(), warning.as_bytes());
+        assert_eq!(client.export_response(), BAD_STATE);
+        assert_eq!(client.reopen(), OK);
+        assert_eq!(server.reopen(), OK);
+    }
+    assert_eq!(
+        client.export_request(Service::ExportLogs, HOST.as_bytes(), &[]),
+        OK
+    );
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert!(server.next());
+    assert_eq!(server.reply(), OK);
+    assert_eq!(server.finish(OK), OK);
+    assert_eq!(client.feed(&server.drain()), OK);
+    assert_eq!(client.export_response(), BAD_MESSAGE);
 }
 
 #[test]
@@ -747,6 +828,58 @@ fn opening_dynamic_entries_before_settings_ack() {
 }
 
 #[test]
+fn server_checks_first_authorization_field_with_case_sensitive_token() {
+    const HEADER: usize = 9;
+    const LENGTH: usize = 3;
+    const NEVER_INDEX_AUTHORIZATION: &[u8] = &[0x1f, 0x08];
+    const UNAUTHENTICATED: u64 = 16;
+    for (first, second, accepted) in [
+        ("bEaReR abc", "Bearer wrong", true),
+        ("Bearer ABC", "Bearer abc", false),
+        ("Basic abc", "Bearer abc", false),
+        ("Bearer ", "Bearer abc", false),
+    ] {
+        let mut server = Call::listen(MAX_MESSAGE);
+        let mut client = Call::new(MAX_MESSAGE);
+        let tokens = b"abc,xyz";
+        assert_eq!(server.feed_authorized(&client.drain(), tokens), OK);
+        assert_eq!(client.feed(&server.drain()), OK);
+        assert_eq!(server.feed_authorized(&client.drain(), tokens), OK);
+        assert_eq!(client.start(HOST.as_bytes(), OTLP_LOGS_PATH.as_bytes()), OK);
+        let mut wire = client.drain();
+        for value in [first, second] {
+            wire.extend_from_slice(NEVER_INDEX_AUTHORIZATION);
+            wire.push(u8::try_from(value.len()).unwrap());
+            wire.extend_from_slice(value.as_bytes());
+        }
+        let length = u32::try_from(wire.len() - HEADER).unwrap().to_be_bytes();
+        wire[..LENGTH].copy_from_slice(&length[1..]);
+        for fragment in wire.chunks(1) {
+            assert_eq!(server.feed_authorized(fragment, tokens), OK);
+        }
+        if accepted {
+            assert_eq!(server.reply(), OK);
+        } else {
+            assert_eq!(client.feed(&server.drain()), OK);
+            assert_eq!(client.as_ref().status(), UNAUTHENTICATED);
+        }
+    }
+}
+
+#[test]
+fn protected_server_requires_authorization_on_every_fragment() {
+    const BAD_STATE: u64 = 1;
+    let mut server = Call::listen(MAX_MESSAGE);
+    assert_eq!(server.feed_authorized(b"P", b"first"), OK);
+    assert_eq!(server.feed(b"RI"), BAD_STATE);
+    assert_eq!(server.feed_authorized(b"RI", b"first"), BAD_STATE);
+    let mut server = Call::listen(MAX_MESSAGE);
+    assert_eq!(server.feed_authorized(b"P", b""), BAD_STATE);
+    let mut client = Call::new(MAX_MESSAGE);
+    assert_eq!(client.feed_authorized(b"", b"first"), BAD_STATE);
+}
+
+#[test]
 fn server_rejects_bad_preface_and_invalid_request_method() {
     let mut server = Call::listen(MAX_MESSAGE);
     assert_eq!(server.feed(b"PRX"), BAD_FRAME);
@@ -996,12 +1129,19 @@ fn exercise_streams(
                     _ => "identity",
                 };
                 assert_eq!(call.compression(coding.as_bytes()), OK);
-                assert_eq!(call.start(HOST.as_bytes(), path.as_bytes()), OK);
                 if path == ARROW_LOGS_PATH {
+                    assert_eq!(call.start(HOST.as_bytes(), path.as_bytes()), OK);
                     assert_eq!(call.batch(request, 1), OK);
                     assert_eq!(call.half_close(), OK);
                 } else {
-                    assert_eq!(call.send(request, true), OK);
+                    use beacon_grpc::Service;
+                    let service = match path {
+                        OTLP_TRACES_PATH => Service::ExportTraces,
+                        OTLP_METRICS_PATH => Service::ExportMetrics,
+                        OTLP_LOGS_PATH => Service::ExportLogs,
+                        _ => panic!("unknown export path {path}"),
+                    };
+                    assert_eq!(call.export_request(service, HOST.as_bytes(), request), OK);
                 }
             }
             while tls::tls_connected(&tls) {
@@ -1031,8 +1171,13 @@ fn exercise_streams(
                         }
                         error => panic!("OTAP status error {error}"),
                     }
-                } else if !call.next() {
-                    break;
+                } else {
+                    match call.export_response() {
+                        WAIT_STATUS => break,
+                        RPC_FAILED if expected_error.is_some() => break,
+                        OK => (),
+                        other => panic!("unexpected export result {other}"),
+                    }
                 }
                 if path != ARROW_LOGS_PATH {
                     let response = Otlp::read(
@@ -1042,6 +1187,7 @@ fn exercise_streams(
                         FIELD_LIMIT,
                     )
                     .unwrap();
+                    assert_eq!(response.export_result().unwrap().as_ref().rejected(), 0);
                     // Any nonzero numeric value is a rejected item count.
                     assert!(
                         response
@@ -1052,7 +1198,7 @@ fn exercise_streams(
                             .all(|n| n.value == 0)
                     );
                     replies += 1;
-                    continue;
+                    break;
                 }
                 let expected = BatchStatus::ok(BATCH_ID);
                 assert_eq!(call.as_ref().message().as_slice(), expected.encode_to_vec());
@@ -1087,7 +1233,10 @@ async fn tonic_exports_to_vesper_server_over_tls() {
         (GrpcCompression::Zstd, "zstd"),
     ] {
         for dynamic in [false, true] {
-            receive_exports(encoding, name, dynamic).await;
+            receive_exports(encoding, name, dynamic, None, false).await;
+            for token in [None, Some("unknown"), Some("second")] {
+                receive_exports(encoding, name, dynamic, token, true).await;
+            }
         }
     }
 }
@@ -1096,7 +1245,13 @@ async fn receive_exports(
     encoding: vesper_beacon_arrow::grpc::GrpcCompression,
     name: &'static str,
     dynamic: bool,
+    token: Option<&'static str>,
+    protected: bool,
 ) {
+    use vesper_beacon_arrow::grpc::BearerToken;
+    const ALLOWED: &[u8] = b"first,second,third";
+    const UNAUTHENTICATED: u64 = 16;
+    let rejected = protected && token != Some("second");
     use std::io::{Read, Write};
     use vesper_beacon_arrow::grpc::{ClientTls, ConnectOptions, OtlpClient};
     use vesper_beacon_arrow::otlp::proto::{ExportLogsServiceRequest, ResourceLogs};
@@ -1140,10 +1295,21 @@ async fn receive_exports(
             while !call.as_ref().reader().ended() {
                 let n = tls.read(&mut buf).unwrap();
                 assert_ne!(n, 0);
-                assert_eq!(call.feed(&buf[..n]), OK);
+                let result = if protected {
+                    call.feed_authorized(&buf[..n], ALLOWED)
+                } else {
+                    call.feed(&buf[..n])
+                };
+                assert_eq!(result, OK);
                 tls.write_all(&call.drain()).unwrap();
             }
             assert_eq!(tls.conn.alpn_protocol(), Some(ALPN));
+            if rejected {
+                assert_eq!(call.as_ref().status(), UNAUTHENTICATED);
+                assert!(!call.next());
+                assert!(call.as_ref().body().as_slice().is_empty());
+                continue;
+            }
             assert_eq!(call.as_ref().route().as_slice(), OTLP_LOGS_PATH.as_bytes());
             assert!(call.next());
             let mut expected = Otlp::new(Signal::Logs, MAX_MESSAGE, FIELD_LIMIT);
@@ -1181,6 +1347,7 @@ async fn receive_exports(
         tls.flush().unwrap();
     });
     let options = ConnectOptions {
+        bearer_token: token.map(|t| BearerToken::new(t).unwrap()),
         tls: Some(ClientTls {
             ca_pem,
             domain: Some(HOST.into()),
@@ -1191,6 +1358,23 @@ async fn receive_exports(
     let mut client = OtlpClient::connect_with(&format!("https://{peer}"), &options, encoding)
         .await
         .unwrap();
+    if rejected {
+        for _ in [RESERVED, RESERVED, FULL, CLOSED] {
+            let error = tokio::time::timeout(
+                IO_TIMEOUT,
+                client.export_logs(ExportLogsServiceRequest::default()),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            let vesper_beacon_arrow::grpc::GrpcError::Status(status) = error else {
+                panic!("unexpected authorization error {error:?}");
+            };
+            assert_eq!(status.code() as u64, UNAUTHENTICATED);
+        }
+        server.await.unwrap();
+        return;
+    }
     for request in [
         ExportLogsServiceRequest::default(),
         ExportLogsServiceRequest {
