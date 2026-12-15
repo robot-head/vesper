@@ -544,6 +544,22 @@ impl Abi for LogErr {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SinkCursor { pub delta: u64, pub offset: u64, pub marker: bool, pub finished: bool }
+
+impl Abi for SinkCursor {
+    const WORDS: usize = 4;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.delta, &mut out[0..]);
+        Abi::put(&self.offset, &mut out[1..]);
+        Abi::put(&self.marker, &mut out[2..]);
+        Abi::put(&self.finished, &mut out[3..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        SinkCursor { delta: Abi::get(&words[0..]), offset: Abi::get(&words[1..]), marker: Abi::get(&words[2..]), finished: Abi::get(&words[3..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SinkErr {
     AnotherCircuit,
     OffsetRegression,
@@ -626,6 +642,38 @@ impl Abi for SinkErr {
             12 => SinkErr::WidthMismatch,
             13 => SinkErr::Overflow,
             tag => panic!("invalid SinkErr tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SinkWrite {
+    Append,
+    InsertCommit,
+    ReplaceCommit,
+}
+
+impl Abi for SinkWrite {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            SinkWrite::Append => {
+                out[0] = 0;
+            }
+            SinkWrite::InsertCommit => {
+                out[0] = 1;
+            }
+            SinkWrite::ReplaceCommit => {
+                out[0] = 2;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => SinkWrite::Append,
+            1 => SinkWrite::InsertCommit,
+            2 => SinkWrite::ReplaceCommit,
+            tag => panic!("invalid SinkWrite tag {tag} from Vesper"),
         }
     }
 }
@@ -878,6 +926,46 @@ impl<'a> ZAccRef<'a> {
 /// layout (export ABI v3): `in`/`inout` parameters and slices of them are
 /// lent to Vesper in place.
 pub mod repr {
+    /// Mirror of the Vesper copy struct `SinkCursor` (4 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct SinkCursor {
+        pub delta: u64,
+        pub offset: u64,
+        pub marker: vesper_port_abi::Word<bool>,
+        pub finished: vesper_port_abi::Word<bool>,
+    }
+
+}
+
+// The mirror of `SinkCursor` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::SinkCursor>() == 4 * 8);
+    assert!(core::mem::align_of::<repr::SinkCursor>() == 8);
+    assert!(core::mem::offset_of!(repr::SinkCursor, delta) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::SinkCursor, offset) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::SinkCursor, marker) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::SinkCursor, finished) == 3 * 8);
+};
+
+// SAFETY: `repr::SinkCursor` is `#[repr(C)]`, 4 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::SinkCursor {
+    const WORDS: usize = 4;
+}
+
+impl repr::SinkCursor {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &SinkCursor) -> Self {
+        let mut words = [0u64; 4];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> SinkCursor {
+        <SinkCursor as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
 }
 
 const _: () = assert!(<() as Abi>::WORDS == 1);
@@ -891,7 +979,9 @@ const _: () = assert!(<CpErr as Abi>::WORDS == 1);
 const _: () = assert!(<FrErr as Abi>::WORDS == 1);
 const _: () = assert!(<KwErr as Abi>::WORDS == 4);
 const _: () = assert!(<LogErr as Abi>::WORDS == 1);
+const _: () = assert!(<SinkCursor as Abi>::WORDS == 4);
 const _: () = assert!(<SinkErr as Abi>::WORDS == 1);
+const _: () = assert!(<SinkWrite as Abi>::WORDS == 1);
 const _: () = assert!(<ZErr as Abi>::WORDS == 1);
 const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
@@ -998,6 +1088,7 @@ unsafe extern "C" {
     fn vesper_flux_log_frame(epoch: i64, schema_at: i64, cells: *mut u64, counts: *mut u64, widths: *mut u64, max_rows: i64, max_frame: i64, fail: *mut u64) -> i64;
     fn vesper_flux_log_frame_ok(body: *mut u64, len: i64) -> i64;
     fn vesper_flux_log_header(widths: *mut u64) -> i64;
+    fn vesper_flux_sk_begin(result: *mut u64) -> i64;
     fn vesper_flux_sk_check_commit(has_prev: i64, prev_fp: *mut u64, prev_after: i64, rec_fp: *mut u64, rec_after: i64, epochs: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_sk_decode_epoch(result: *mut u64, b: *mut u64, max_columns: i64, fail: *mut u64) -> i64;
     fn vesper_flux_sk_decode_output(b: *mut u64, max_columns: i64, fail: *mut u64) -> i64;
@@ -1008,6 +1099,7 @@ unsafe extern "C" {
     fn vesper_flux_sk_scan_finish(result: *mut u64, scan: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_sk_scan_new(result: *mut u64) -> i64;
     fn vesper_flux_sk_scan_row(scan: *mut u64, bytes: *mut u64, max_columns: i64, fail: *mut u64) -> i64;
+    fn vesper_flux_sk_write(result: *mut u64, cursor: *mut u64, count: i64, replace: i64, epoch: i64, width: i64, cells: *mut u64, max_value: i64, bytes: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_zacc_add(a: *mut u64, input: i64, row: *mut u64, whi: i64, wlo: i64, fail: *mut u64) -> i64;
     fn vesper_flux_zacc_finish(a: *mut u64, input: i64, fail: *mut u64) -> i64;
     fn vesper_flux_zacc_new(result: *mut u64, widths: *mut u64, max_rows: i64, k0: i64, k1: i64) -> i64;
@@ -2298,6 +2390,16 @@ pub fn log_header(widths: &[u64]) -> Vec<u8> {
     unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
 }
 
+/// Calls `sk_begin` of the Vesper library `flux` (`vesper_flux_sk_begin`).
+pub fn sk_begin() -> repr::SinkCursor {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_flux_sk_begin` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_sk_begin(result.as_mut_ptr()) };
+    vesper_port_abi::mirror_from_words::<repr::SinkCursor>(&result[0..])
+}
+
 /// Calls `sk_check_commit` of the Vesper library `flux` (`vesper_flux_sk_check_commit`).
 pub fn sk_check_commit(has_prev: bool, prev_fp: &[u8], prev_after: u64, rec_fp: &[u8], rec_after: u64, epochs: &[u64]) -> Result<(), SinkErr> {
     let mut fail = [0u64; 2];
@@ -2429,6 +2531,21 @@ pub fn sk_scan_row(scan: &mut SinkScan, bytes: &[u8], max_columns: u64) -> Resul
         0 => Ok({ let _ = raw; }),
         1 => Err(<SinkErr as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_flux_sk_scan_row"),
+    }
+}
+
+/// Calls `sk_write` of the Vesper library `flux` (`vesper_flux_sk_write`).
+pub fn sk_write(cursor: &mut repr::SinkCursor, count: u64, replace: bool, epoch: u64, width: u64, cells: &[i64], max_value: u64, bytes: &mut Vec<u8>) -> Result<SinkWrite, SinkErr> {
+    let mut result = [0u64; 1];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_sk_write` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(cells, |view_cells| vesper_port_abi::with_seq_mut(RUNTIME, bytes, |seq_bytes| unsafe { vesper_flux_sk_write(result.as_mut_ptr(), (cursor as *mut repr::SinkCursor).cast::<u64>(), count as i64, replace as i64, epoch as i64, width as i64, view_cells, max_value as i64, seq_bytes, fail.as_mut_ptr()) }));
+    match fail[0] {
+        0 => Ok(<SinkWrite as Abi>::get(&result[0..])),
+        1 => Err(<SinkErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_sk_write"),
     }
 }
 
