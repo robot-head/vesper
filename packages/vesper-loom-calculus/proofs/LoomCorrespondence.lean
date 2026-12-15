@@ -2750,4 +2750,956 @@ theorem table_decision (ok : Declarations b) :
 
 end
 
+section
+
+
+-- Simultaneous convergence of a region and its generated companion.
+-- The two thresholds need not agree.
+structure Both {α : Type} (run : Nat → α) (check : Nat → Option α) (value : α) : Prop where
+  code : ∃ k, ∀ f, run (f + k) = value
+  proof : ∃ k, ∀ f, check (f + k) = some value
+
+def rangeLoop : Nat → UInt64 → UInt64 → L → UInt64 → Unit × L
+  | 0 => fun _ _ _ _ => default
+  | f + 1 => openG1 (rangeLoop f)
+
+def putLoop : Nat → UInt64 → UInt64 → L → String → Unit × L
+  | 0 => fun _ _ _ _ => default
+  | f + 1 => openP1 (putLoop f)
+
+def writeRange (f : Nat) := openG (rangeLoop f)
+def writeId (f : Nat) := openD (writeRange f)
+def writeText (f : Nat) := openP (putLoop f)
+
+abbrev rangeCost : Nat := 3
+abbrev putCost : Nat := 5
+abbrev bytesEndCost : Nat := 2
+abbrev bytesEntryCost : Nat := 2
+
+theorem range_loop (i n : UInt64) (b : L) (off : UInt64) :
+    ∃ pool, Both (fun f => rangeLoop f i n b off)
+      (fun f => «$block_put_range_1$fuel» f i n b off) ((), { b with pool }) := by
+  by_cases lt : i < n
+  · let more := { b with pool := b.pool.push (gb b (add off i)) }
+    obtain ⟨pool, ⟨k, run⟩, j, check⟩ := range_loop (i + 1) n more off
+    refine ⟨pool, ⟨k + 1, fun f => ?_⟩, j + rangeCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, rangeLoop]
+      simp only [openG1, decide_eq_true lt]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_put_range_1$fuel», «$block_put_range_2$fuel»,
+        «$block_put_range_4$fuel», decide_eq_true lt]
+      exact check f
+  · refine ⟨b.pool, ⟨1, fun f => ?_⟩, bytesEndCost, fun f => ?_⟩
+    · rw [rangeLoop]
+      simp only [openG1, decide_eq_false lt]
+      rfl
+    · simp only [«$block_put_range_1$fuel», «$block_put_range_3$fuel», decide_eq_false lt]
+      rfl
+termination_by n.toNat - i.toNat
+decreasing_by
+  rw [successor lt]
+  have : i.toNat < n.toNat := lt
+  omega
+
+theorem put_loop (i n : UInt64) (b : L) (s : String) :
+    ∃ pool, Both (fun f => putLoop f i n b s)
+      (fun f => «$block_put_1$fuel» f i n b s) ((), { b with pool }) := by
+  by_cases lt : i < n
+  · let more := match s.toUTF8.data[i.toNat]? with
+      | some byte => { b with pool := b.pool.push byte }
+      | .none => b
+    obtain ⟨pool, ⟨k, run⟩, j, check⟩ := put_loop (i + 1) n more s
+    refine ⟨pool, ⟨k + 1, fun f => ?_⟩, j + putCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, putLoop]
+      cases read : s.toUTF8.data[i.toNat]? <;>
+        simp only [openP1, decide_eq_true lt, more, read] at * <;> exact run f
+    · rw [← Nat.add_assoc]
+      cases read : s.toUTF8.data[i.toNat]? <;>
+        simp only [«$block_put_1$fuel», «$block_put_2$fuel», «$block_put_5$fuel»,
+          «$block_put_6$fuel», «$block_put_4$fuel», «$block_put_7$fuel»,
+          decide_eq_true lt, more, read] at * <;> exact check f
+  · refine ⟨b.pool, ⟨1, fun f => ?_⟩, bytesEndCost, fun f => ?_⟩
+    · rw [putLoop]
+      simp only [openP1, decide_eq_false lt]
+      rfl
+    · simp only [«$block_put_1$fuel», «$block_put_3$fuel», decide_eq_false lt]
+      rfl
+termination_by n.toNat - i.toNat
+decreasing_by
+  rw [successor lt]
+  have : i.toNat < n.toNat := lt
+  omega
+
+theorem write_text (b : L) (s : String) :
+    ∃ pool, Both (fun f => writeText f b s)
+      (fun f => «put$fuel» f b s) ((), { b with pool }) := by
+  obtain ⟨pool, code, j, check⟩ := put_loop 0 s.utf8ByteSize.toUInt64 b s
+  refine ⟨pool, code, j + bytesEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  simp only [«put$fuel», «$block_put_0$fuel»]
+  exact check f
+
+theorem write_id (b : L) (id : UInt64) :
+    ∃ pool, Both (fun f => writeId f b id)
+      (fun f => «put_id$fuel» f b id) ((), { b with pool }) := by
+  obtain ⟨pool, ⟨k, run⟩, j, check⟩ := range_loop 0 (slen b id) b (soff b id)
+  refine ⟨pool, ⟨k, fun f => ?_⟩, j + (bytesEntryCost + 1), fun f => ?_⟩
+  · simp only [writeId, openD, writeRange, openG]
+    rw [run f]
+    rfl
+  · rw [← Nat.add_assoc]
+    simp only [«put_id$fuel», «put_range$fuel», «$block_put_range_0$fuel»]
+    rw [check f]
+    rfl
+
+theorem Both.bound {α : Type} {run : Nat → α} {check : Nat → Option α} {value : α}
+    (both : Both run check value) :
+    ∃ k, (∀ f, k ≤ f → run f = value) ∧ (∀ f, k ≤ f → check f = some value) := by
+  obtain ⟨⟨i, code⟩, j, proof⟩ := both
+  refine ⟨i + j, ?_, ?_⟩
+  · intro f valid
+    have result := code (f - i)
+    rwa [Nat.sub_add_cancel (by omega)] at result
+  · intro f valid
+    have result := proof (f - j)
+    rwa [Nat.sub_add_cancel (by omega)] at result
+
+end
+
+section
+
+
+def reportLoop : Nat → UInt64 → UInt64 → UInt64 → L → UInt64 → UInt64 → UInt64 → Unit × L
+  | 0 => fun _ _ _ _ _ _ _ => default
+  | f + 1 => openX5 (writeId f) (writeText f) (reportLoop f)
+
+def report (f : Nat) := openX (writeText f) (reportLoop f)
+def warning (f : Nat) := openH (writeText f)
+
+abbrev reportCost : Nat := 5
+abbrev reportDoneCost : Nat := 3
+abbrev reportEntryCost : Nat := 4
+abbrev reportSkipCost : Nat := 3
+
+def diagnostic (code pkg so sl mo ml : UInt64) : Diag :=
+  ⟨0, code, pkg, Vesper.none, so, sl, mo, ml⟩
+
+theorem report_loop (mo i code : UInt64) (b : L) (pkg sl so : UInt64) :
+    ∃ pool ml, Both (fun f => reportLoop f mo i code b pkg sl so)
+      (fun f => «$block_emit_excess_5$fuel» f mo i code b pkg sl so)
+      ((), { b with pool, diags := b.diags.push (diagnostic code pkg so sl mo ml) }) := by
+  by_cases stop : i ≥ b.work.size.toUInt64
+  · refine ⟨b.pool, since b mo, ⟨1, fun f => ?_⟩, reportDoneCost, fun f => ?_⟩
+    · rw [reportLoop]
+      simp only [openX5, decide_eq_true stop]
+      rfl
+    · simp only [«$block_emit_excess_5$fuel», «$block_emit_excess_7$fuel»,
+        «$block_emit_excess_6$fuel», decide_eq_true stop]
+      rfl
+  · obtain ⟨sep, text⟩ := write_text b ", "
+    let before := { b with pool := if i > 0 then sep else b.pool }
+    obtain ⟨bytes, ident⟩ := write_id before (sw b.work i)
+    obtain ⟨pool, ml, rest⟩ :=
+      report_loop mo (inc i) code { b with pool := bytes } pkg sl so
+    obtain ⟨x, rx, cx⟩ := text.bound
+    obtain ⟨y, ry, cy⟩ := ident.bound
+    obtain ⟨z, rz, cz⟩ := rest.bound
+    let k := x + y + z
+    refine ⟨pool, ml, ⟨k + 1, fun f => ?_⟩, k + reportCost, fun f => ?_⟩
+    · have r := rx (f + k) (by unfold k; omega)
+      have t := ry (f + k) (by unfold k; omega)
+      have u := rz (f + k) (by unfold k; omega)
+      rw [← Nat.add_assoc, reportLoop]
+      by_cases pos : i > 0 <;>
+        simp only [before, pos, ↓reduceIte] at t <;>
+        simp only [openX5, decide_eq_false stop, pos, decide_true, decide_false, r, t] <;>
+        exact u
+    · have r := cx (f + k + 1) (by unfold k; omega)
+      have t := cy (f + k) (by unfold k; omega)
+      have u := cz (f + k) (by unfold k; omega)
+      rw [← Nat.add_assoc]
+      by_cases pos : i > 0 <;>
+        simp only [before, pos, ↓reduceIte] at t <;>
+        simp only [«$block_emit_excess_5$fuel», «$block_emit_excess_8$fuel»,
+          «$block_emit_excess_9$fuel», «$block_emit_excess_11$fuel», «$block_emit_excess_12$fuel»,
+          «$block_emit_excess_13$fuel», decide_eq_false stop, pos, decide_true, decide_false,
+          r, t, Bind.bind, Option.bind] <;>
+        exact u
+termination_by b.work.size.toUInt64.toNat - i.toNat
+decreasing_by
+  have lt : i < b.work.size.toUInt64 := Nat.lt_of_not_ge (b := i.toNat) (a := b.work.size.toUInt64.toNat) stop
+  change b.work.size.toUInt64.toNat - (i + 1).toNat < _
+  rw [successor lt]
+  have : i.toNat < b.work.size.toUInt64.toNat := lt
+  omega
+
+theorem empty_report (b : L) (code pkg so sl : UInt64) (start : String)
+    (empty : b.work.size.toUInt64 = 0) :
+    Both (fun f => report f b code pkg so sl start)
+      (fun f => «emit_excess$fuel» f b code pkg so sl start) ((), b) := by
+  refine ⟨⟨0, fun f => ?_⟩, reportSkipCost, fun f => ?_⟩
+  · simp only [report, openX, empty]
+    rfl
+  · simp only [«emit_excess$fuel», «$block_emit_excess_0$fuel»,
+      «$block_emit_excess_1$fuel», empty]
+    rfl
+
+theorem nonempty_report (b : L) (code pkg so sl : UInt64) (start : String)
+    (full : b.work.size.toUInt64 ≠ 0) :
+    ∃ pool ml, Both (fun f => report f b code pkg so sl start)
+      (fun f => «emit_excess$fuel» f b code pkg so sl start)
+      ((), { b with pool, diags := b.diags.push (diagnostic code pkg so sl (mark b) ml) }) := by
+  obtain ⟨p, text⟩ := write_text b start
+  obtain ⟨pool, ml, rest⟩ := report_loop (mark b) 0 code { b with pool := p } pkg sl so
+  obtain ⟨x, rx, cx⟩ := text.bound
+  obtain ⟨y, ry, cy⟩ := rest.bound
+  let k := x + y
+  refine ⟨pool, ml, ⟨k, fun f => ?_⟩, k + reportEntryCost, fun f => ?_⟩
+  · have r := rx (f + k) (by unfold k; omega)
+    simp only [report, openX, beq_eq_false_iff_ne.mpr full, r]
+    exact ry (f + k) (by unfold k; omega)
+  · have r := cx (f + k) (by unfold k; omega)
+    rw [← Nat.add_assoc]
+    simp only [«emit_excess$fuel», «$block_emit_excess_0$fuel»,
+      «$block_emit_excess_2$fuel», «$block_emit_excess_3$fuel»,
+      beq_eq_false_iff_ne.mpr full, r, Bind.bind, Option.bind]
+    exact cy (f + k) (by unfold k; omega)
+
+theorem warning_report (b : L) (code pkg : UInt64) (subject message : String) :
+    ∃ pool sl mo ml, Both (fun f => warning f b code pkg subject message)
+      (fun f => «emit_lit$fuel» f b code pkg subject message)
+      ((), { b with pool, diags := b.diags.push (diagnostic code pkg (mark b) sl mo ml) }) := by
+  obtain ⟨p, sub⟩ := write_text b subject
+  let withSubject := { b with pool := p }
+  obtain ⟨pool, body⟩ := write_text withSubject message
+  obtain ⟨x, rx, cx⟩ := sub.bound
+  obtain ⟨y, ry, cy⟩ := body.bound
+  let k := x + y
+  refine ⟨pool, since withSubject (mark b), mark withSubject,
+    since { b with pool } (mark withSubject), ⟨k, fun f => ?_⟩, k + 1, fun f => ?_⟩
+  · have r := rx (f + k) (by unfold k; omega)
+    have t := ry (f + k) (by unfold k; omega)
+    unfold withSubject at t
+    simp only [warning, openH, r, t]
+    rfl
+  · have r := cx (f + k) (by unfold k; omega)
+    have t := cy (f + k) (by unfold k; omega)
+    rw [← Nat.add_assoc]
+    unfold withSubject at t
+    simp only [«emit_lit$fuel», r, t, Bind.bind, Option.bind]
+    rfl
+
+end
+
+section
+
+
+def literalLoop : Nat → UInt64 → UInt64 → L → UInt64 → String → Bool
+  | 0 => fun _ _ _ _ _ => false
+  | f + 1 => openL5 (literalLoop f)
+
+def literal (f : Nat) := openL (literalLoop f)
+
+def foreignLoop : Nat → UInt64 → UInt64 → UInt64 → UInt64 → L → Bool
+  | 0 => fun _ _ _ _ _ => false
+  | f + 1 => openB1 (literal f) (foreignLoop f)
+
+def foreignHead (f : Nat) := openB (foreignLoop f)
+
+abbrev literalCost : Nat := 7
+abbrev literalEntryCost : Nat := 4
+abbrev literalEndCost : Nat := 2
+abbrev foreignCost : Nat := 5
+abbrev foreignNoCutCost : Nat := 4
+abbrev foreignDoneCost : Nat := 6
+abbrev foreignEntryCost : Nat := 2
+abbrev leftBracket : UInt8 := 91
+abbrev unsafeName := "UnsafeFfi"
+abbrev ffiName := "Ffi"
+
+theorem literal_loop (i n : UInt64) (b : L) (off : UInt64) (s : String) :
+    ∃ result, Both (fun f => literalLoop f i n b off s)
+      (fun f => «$block_is_lit_5$fuel» f i n b off s) result := by
+  by_cases lt : i < n
+  · obtain ⟨value, ⟨k, run⟩, j, check⟩ := literal_loop (i + 1) n b off s
+    let byte := s.toUTF8.data[i.toNat]?.getD 0
+    refine ⟨if gb b (add off i) != byte then false else value,
+      ⟨k + 1, fun f => ?_⟩, j + literalCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, literalLoop]
+      cases read : s.toUTF8.data[i.toNat]? <;>
+        simp only [openL5, byte, read, Option.getD, decide_eq_true lt, ↓reduceIte, run] <;>
+        split <;> rfl
+    · rw [← Nat.add_assoc]
+      cases read : s.toUTF8.data[i.toNat]? <;>
+        simp only [«$block_is_lit_5$fuel», «$block_is_lit_6$fuel», «$block_is_lit_9$fuel»,
+          «$block_is_lit_10$fuel», «$block_is_lit_8$fuel», «$block_is_lit_11$fuel»,
+          «$block_is_lit_12$fuel», «$block_is_lit_13$fuel», «$block_is_lit_15$fuel»,
+          byte, read, Option.getD, decide_eq_true lt, ↓reduceIte, check] <;> split <;> rfl
+  · refine ⟨true, ⟨1, fun f => ?_⟩, literalEndCost, fun f => ?_⟩
+    · rw [literalLoop]
+      simp only [openL5, decide_eq_false lt]
+      rfl
+    · simp only [«$block_is_lit_5$fuel», «$block_is_lit_7$fuel», decide_eq_false lt]
+      rfl
+termination_by n.toNat - i.toNat
+decreasing_by
+  rw [successor lt]
+  have : i.toNat < n.toNat := lt
+  omega
+
+theorem literal_call (b : L) (off n : UInt64) (s : String) :
+    ∃ result, Both (fun f => literal f b off n s)
+      (fun f => «is_lit$fuel» f b off n s) result := by
+  obtain ⟨value, ⟨k, run⟩, j, check⟩ := literal_loop 0 n b off s
+  refine ⟨if n != s.utf8ByteSize.toUInt64 then false else value,
+    ⟨k, fun f => ?_⟩, j + literalEntryCost, fun f => ?_⟩
+  · simp only [literal, openL, run]
+    split <;> rfl
+  · rw [← Nat.add_assoc]
+    simp only [«is_lit$fuel», «$block_is_lit_0$fuel», «$block_is_lit_1$fuel»,
+      «$block_is_lit_2$fuel», «$block_is_lit_3$fuel», check]
+    split <;> rfl
+
+theorem foreign_loop (i n h off : UInt64) (b : L) :
+    ∃ result, Both (fun f => foreignLoop f i n h off b)
+      (fun f => «$block_foreign_1$fuel» f i n h off b) result := by
+  by_cases lt : i < n
+  · by_cases cut : (gb b (add off i) == leftBracket) = true
+    · obtain ⟨a, first⟩ := literal_call b off i unsafeName
+      obtain ⟨d, second⟩ := literal_call b off i ffiName
+      obtain ⟨x, rx, cx⟩ := first.bound
+      obtain ⟨y, ry, cy⟩ := second.bound
+      let k := x + y
+      refine ⟨a || d, ⟨k + 1, fun f => ?_⟩, k + foreignDoneCost, fun f => ?_⟩
+      · have r := rx (f + k) (by unfold k; omega)
+        have t := ry (f + k) (by unfold k; omega)
+        rw [← Nat.add_assoc, foreignLoop]
+        simp only [openB1, leftBracket, unsafeName, ffiName, decide_eq_true lt, cut, r, t] at *
+        cases a <;> rfl
+      · have r := cx (f + k + 2) (by unfold k; omega)
+        have t := cy (f + k + 1) (by unfold k; omega)
+        rw [← Nat.add_assoc]
+        unfold leftBracket at cut
+        unfold unsafeName at r
+        unfold ffiName at t
+        simp only [«$block_foreign_1$fuel», «$block_foreign_2$fuel», «$block_foreign_4$fuel»,
+          «$block_foreign_3$fuel», «$block_foreign_9$fuel», «$block_foreign_10$fuel»,
+          «$block_foreign_11$fuel», decide_eq_true lt, cut, r, t, Bind.bind, Option.bind]
+        cases a <;> rfl
+    · obtain ⟨v, ⟨k, run⟩, j, check⟩ := foreign_loop (i + 1) n h off b
+      unfold leftBracket at cut
+      refine ⟨v, ⟨k + 1, fun f => ?_⟩, j + foreignCost, fun f => ?_⟩
+      · rw [← Nat.add_assoc, foreignLoop]
+        simp only [openB1, decide_eq_true lt, cut]
+        exact run f
+      · rw [← Nat.add_assoc]
+        simp only [«$block_foreign_1$fuel», «$block_foreign_2$fuel», «$block_foreign_5$fuel»,
+          «$block_foreign_6$fuel», «$block_foreign_8$fuel», decide_eq_true lt, cut]
+        exact check f
+  · obtain ⟨a, first⟩ := literal_call b off h unsafeName
+    obtain ⟨d, second⟩ := literal_call b off h ffiName
+    obtain ⟨x, rx, cx⟩ := first.bound
+    obtain ⟨y, ry, cy⟩ := second.bound
+    let k := x + y
+    refine ⟨a || d, ⟨k + 1, fun f => ?_⟩, k + foreignNoCutCost, fun f => ?_⟩
+    · have r := rx (f + k) (by unfold k; omega)
+      have t := ry (f + k) (by unfold k; omega)
+      rw [← Nat.add_assoc, foreignLoop]
+      unfold unsafeName at r
+      unfold ffiName at t
+      simp only [openB1, decide_eq_false lt, r, t]
+      cases a <;> rfl
+    · have r := cx (f + k + 2) (by unfold k; omega)
+      have t := cy (f + k + 1) (by unfold k; omega)
+      rw [← Nat.add_assoc]
+      unfold unsafeName at r
+      unfold ffiName at t
+      simp only [«$block_foreign_1$fuel», «$block_foreign_3$fuel», «$block_foreign_9$fuel»,
+        «$block_foreign_10$fuel», «$block_foreign_11$fuel», decide_eq_false lt, r, t,
+        Bind.bind, Option.bind]
+      cases a <;> rfl
+termination_by n.toNat - i.toNat
+decreasing_by
+  rw [successor lt]
+  have : i.toNat < n.toNat := lt
+  omega
+
+theorem foreign_call (b : L) (id : UInt64) :
+    ∃ result, Both (fun f => foreignHead f b id) (fun f => «foreign$fuel» f b id) result := by
+  obtain ⟨v, code, j, check⟩ := foreign_loop 0 (slen b id) (slen b id) (soff b id) b
+  refine ⟨v, code, j + foreignEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  simp only [«foreign$fuel», «$block_foreign_0$fuel»]
+  exact check f
+
+end
+
+section
+
+
+abbrev packageEscape : UInt64 := 13
+abbrev edgeEscape : UInt64 := 14
+abbrev unsafeWarning : UInt64 := 15
+
+def noEscalation (added : List Diag) : Prop :=
+  ∀ d ∈ added, d.code ≠ packageEscape ∧ d.code ≠ edgeEscape
+
+def stable (v : L) := { v with pool := #[], work := #[], diags := #[] }
+
+structure Observed (v l : L) (pass : Prop) : Prop where
+  frame : stable l = stable v
+  result : ∃ added, l.diags.toList = v.diags.toList ++ added ∧ (noEscalation added ↔ pass)
+
+variable {v l o : L} {a b : Prop}
+
+theorem unchanged (v : L) : Observed v v True :=
+  ⟨rfl, [], by simp [noEscalation]⟩
+
+theorem Observed.iff (seen : Observed v l a) (eq : a ↔ b) : Observed v l b :=
+  (propext eq) ▸ seen
+
+theorem Observed.thenRun (first : Observed v l a) (last : Observed l o b) :
+    Observed v o (a ∧ b) := by
+  obtain ⟨xs, fst, result⟩ := first.result
+  obtain ⟨ys, snd, tail⟩ := last.result
+  refine ⟨last.frame.trans first.frame, xs ++ ys, by rw [snd, fst, List.append_assoc], ?_⟩
+  rw [← result, ← tail]
+  simp only [noEscalation, List.mem_append, or_imp, forall_and]
+  exact ⟨fun h => ⟨⟨h.1.1, h.2.1⟩, h.1.2, h.2.2⟩,
+    fun h => ⟨⟨h.1.1, h.2.1⟩, h.1.2, h.2.2⟩⟩
+
+theorem report_result (v : L) (code pkg so sl : UInt64) (start : String)
+    (esc : code = packageEscape ∨ code = edgeEscape) (fits : v.work.size < UInt64.size) :
+    ∃ out, Observed v out (v.work = #[]) ∧
+      Both (fun f => report f v code pkg so sl start)
+        (fun f => «emit_excess$fuel» f v code pkg so sl start) ((), out) := by
+  by_cases empty : v.work.size.toUInt64 = 0
+  · have eq := congrArg UInt64.toNat empty
+    have size : v.work.size = 0 := (Nat.mod_eq_of_lt fits).symm.trans eq
+    exact ⟨v, (unchanged v).iff (by simp [Array.size_eq_zero_iff.mp size]),
+      empty_report v code pkg so sl start empty⟩
+  · obtain ⟨pool, ml, both⟩ := nonempty_report v code pkg so sl start empty
+    refine ⟨_, ?_, both⟩
+    refine ⟨rfl, [diagnostic code pkg so sl (mark v) ml], by simp, ?_⟩
+    have ne : v.work ≠ #[] := by intro e; apply empty; rw [e]; rfl
+    rcases esc with rfl | rfl <;> simp [noEscalation, diagnostic, ne]
+
+theorem warning_result (v : L) (pkg : UInt64) (subject message : String) :
+    ∃ out, Observed v out True ∧
+      Both (fun f => warning f v unsafeWarning pkg subject message)
+        (fun f => «emit_lit$fuel» f v unsafeWarning pkg subject message) ((), out) := by
+  obtain ⟨pool, sl, mo, ml, both⟩ := warning_report v unsafeWarning pkg subject message
+  refine ⟨_, ?_, both⟩
+  refine ⟨rfl, [diagnostic unsafeWarning pkg (mark v) sl mo ml], by simp, ?_⟩
+  simp [noEscalation, diagnostic]
+  decide
+
+theorem report_size (v : L) (base : UInt64) (x : Span) (n : Nat) :
+    (excess v base x n).size ≤ n := by
+  induction n with
+  | zero => simp [excess]
+  | succ n ih =>
+    rw [excess]
+    split
+    · rw [Array.size_push]; omega
+    · omega
+
+def passes (v : L) (base : UInt64) (x : Span) : Prop :=
+  excess v base x v.nc.toNat = #[]
+
+theorem scan_result (same : stable l = stable v) {x : Span}
+    (ready : Scratch v) (valid : ValidSpan v x) (base : UInt64) :
+    ∃ ids : Array UInt64, ids.size < UInt64.size ∧ (ids = #[] ↔ passes v base x) ∧
+      Both (fun f => collector f l base x.start x.count)
+        (fun f => «collect_excess$fuel» f l base x.start x.count) ((), { l with work := ids }) := by
+  have temp : Scratch (stable v) := ⟨ready.empty, ready.limit, ready.columns⟩
+  have span : ValidSpan (stable v) x := ⟨valid.extent, valid.limit, valid.targets⟩
+  rw [← same] at temp span
+  have ok : Scratch l := ⟨temp.empty, temp.limit, temp.columns⟩
+  have fit : ValidSpan l x := ⟨span.extent, span.limit, span.targets⟩
+  have result := emitted_mask fit ok base
+  refine ⟨_, Nat.lt_of_le_of_lt (report_size l base x _) (UInt64.toNat_lt l.nc), ?_,
+    result.code, result.proof⟩
+  rw [passes, no_excess _ _ _ _ (Nat.le_refl _), no_excess _ _ _ _ (Nat.le_refl _)]
+  change (∀ c, c.toNat < (stable l).nc.toNat → ¬denied (stable l) base x c) ↔
+    ∀ c, c.toNat < (stable v).nc.toNat → ¬denied (stable v) base x c
+  rw [same]
+
+end
+
+section
+
+
+def runEdge (f : Nat) := openA (collector f) (report f)
+
+def edgeLoop : Nat → UInt64 → UInt64 → UInt64 → UInt64 → L → Unit × L
+  | 0 => fun _ _ _ _ _ => default
+  | f + 1 => openT19 (runEdge f) (edgeLoop f)
+
+def ffiLoop : Nat → UInt64 → UInt64 → UInt64 → UInt64 → L → UInt64 → Unit × L
+  | 0 => fun _ _ _ _ _ _ => default
+  | f + 1 => openT8 (foreignHead f) (warning f) (ffiLoop f) (edgeLoop f)
+
+def runNode (f : Nat) := openT (collector f) (writeText f) (report f) (ffiLoop f) (edgeLoop f)
+
+def nodeLoop : Nat → UInt64 → UInt64 → L → Unit × L
+  | 0 => fun _ _ _ => default
+  | f + 1 => openS1 (runNode f) (nodeLoop f)
+
+def runChecks (f : Nat) := openS (nodeLoop f)
+
+def edgePass (v : L) (name p j : UInt64) : Prop :=
+  edge_target v (addressOf v p j) ≠ Vesper.none →
+    EdgeRun v name (addressOf v p j) { v with work := #[] }
+
+abbrev edgeMessage := "dependency exceeds edge capability ceiling: "
+
+variable {b v l : L} {p j : UInt64}
+
+theorem live_report (ok : Declarations b) (view : dataView v = dataView b)
+    (same : stable l = stable v) (name : UInt64) (ap : active v p) (lt : j < edgeCount v p)
+    (live : edge_target v (addressOf v p j) ≠ Vesper.none) :
+    ∃ out, Observed l out (edgePass v name p j) ∧
+      Both (fun f => runEdge f l name (addressOf v p j))
+        (fun f => «run_edge$fuel» f l name (addressOf v p j)) ((), out) := by
+  obtain ⟨q, d, link⟩ := live_link ok.table view ((view_active view).mp ap) lt live
+  obtain ⟨read, target⟩ := selected_dependency ok.table view link
+  have valid := view_span view (ok.budgets _ _ _ _ link)
+  have scratch := view_scratch view ok.scratch
+  have pass : passes v (mul q v.nc) (budgetSpan d) ↔ edgePass v name p j := by
+    have actual := edge_call name target (live_name link.2.1) read
+      (emitted_mask valid scratch (mul q v.nc))
+    constructor
+    · intro empty _
+      unfold passes at empty
+      rw [empty] at actual
+      exact actual
+    · exact fun yes => congrArg L.work (actual.unique (yes live))
+  obtain ⟨ids, fits, empty, collect⟩ := scan_result same scratch valid (mul q v.nc)
+  let scan := { l with work := ids }
+  obtain ⟨out, seen, send⟩ := report_result scan edgeEscape name (soff scan d.name)
+    (slen scan d.name) edgeMessage (Or.inr rfl) fits
+  obtain ⟨x, rx, cx⟩ := collect.bound
+  obtain ⟨y, ry, cy⟩ := send.bound
+  let k := x + y
+  have tgt : edge_target l (addressOf v p j) = q := by
+    change edge_target (stable l) _ = q
+    rw [same]; exact target
+  have depEq : dep l (sw l.ea (addressOf v p j)) = d := by
+    change dep (stable l) (sw (stable l).ea _) = d
+    rw [same]; exact read
+  have nc : l.nc = v.nc := congrArg (a₁ := stable l) (a₂ := stable v) L.nc same
+  have original : Observed l scan True := ⟨rfl, [], by simp [scan, noEscalation]⟩
+  refine ⟨out, (original.thenRun seen).iff (by rw [true_and]; exact empty.trans pass),
+    ⟨k, fun f => ?_⟩, k + callMaskCost, fun f => ?_⟩
+  · have r := rx (f + k) (by unfold k; omega)
+    have t := ry (f + k) (by unfold k; omega)
+    simp only [scan, edgeEscape, edgeMessage, budgetSpan] at r t
+    rw [← nc] at r
+    simp only [runEdge, openA, tgt, beq_eq_false_iff_ne.mpr (live_name link.2.1),
+      depEq, r, t]
+    rfl
+  · have r := cx (f + k) (by unfold k; omega)
+    have t := cy (f + k) (by unfold k; omega)
+    simp only [scan, edgeEscape, edgeMessage, budgetSpan] at r t
+    rw [← nc] at r
+    rw [← Nat.add_assoc]
+    simp only [«run_edge$fuel», «$block_run_edge_0$fuel», «$block_run_edge_2$fuel»,
+      «$block_run_edge_3$fuel», tgt, beq_eq_false_iff_ne.mpr (live_name link.2.1),
+      depEq, r, t, Bind.bind, Option.bind]
+    rfl
+
+theorem edge_report (ok : Declarations b) (view : dataView v = dataView b)
+    (same : stable l = stable v) (name : UInt64) (ap : active v p) (lt : j < edgeCount v p) :
+    ∃ out, Observed l out (edgePass v name p j) ∧
+      Both (fun f => runEdge f l name (addressOf v p j))
+        (fun f => «run_edge$fuel» f l name (addressOf v p j)) ((), out) := by
+  by_cases skip : edge_target v (addressOf v p j) = Vesper.none
+  · have tgt : edge_target l (addressOf v p j) = Vesper.none := by
+      change edge_target (stable l) _ = _
+      rw [same]; exact skip
+    refine ⟨l, (unchanged l).iff (by simp [edgePass, skip]), ⟨0, fun f => ?_⟩,
+      skipMaskCost, fun f => ?_⟩
+    · simp only [runEdge, openA, tgt, beq_self_eq_true]
+      rfl
+    · simp only [«run_edge$fuel», «$block_run_edge_0$fuel», «$block_run_edge_1$fuel»,
+        tgt, beq_self_eq_true]
+      rfl
+  · exact live_report ok view same name ap lt skip
+
+def remaining (test : UInt64 → Prop) (i n : UInt64) :=
+  ∀ j, i ≤ j → j < n → test j
+
+theorem remaining_step {i n : UInt64} (test : UInt64 → Prop) (lt : i < n) :
+    test i ∧ remaining test (i + 1) n ↔ remaining test i n := by
+  have step := successor lt
+  unfold remaining
+  simp only [UInt64.le_iff_toNat_le, UInt64.lt_iff_toNat_lt] at *
+  constructor
+  · rintro ⟨now, next⟩ j le small
+    by_cases eq : i = j
+    · rwa [← eq]
+    · have : i.toNat ≠ j.toNat := fun e => eq (UInt64.toNat_inj.mp e)
+      exact next j (by omega) small
+  · exact fun all => ⟨all i (Nat.le_refl _) lt, fun j le => all j (by omega)⟩
+
+theorem remaining_done {i n : UInt64} (test : UInt64 → Prop) (done : ¬ i < n) :
+    True ↔ remaining test i n := by
+  refine ⟨fun _ => ?_, fun _ => trivial⟩
+  intro j le small
+  exact False.elim (done (UInt64.lt_of_le_of_lt le small))
+
+abbrev loopBodyCost : Nat := 3
+abbrev loopExitCost : Nat := 2
+
+theorem edge_reports {l : L} (ok : Declarations b) (view : dataView v = dataView b)
+    (same : stable l = stable v) (name : UInt64) (ap : active v p) (i : UInt64) :
+    ∃ out, Observed l out (remaining (edgePass v name p) i (edgeCount v p)) ∧
+      Both (fun f => edgeLoop f i (edgeCount v p) (beginEdge v p) name l)
+        (fun f => «$block_run_node_19$fuel» f i (edgeCount v p) (beginEdge v p) name l)
+        ((), out) := by
+  by_cases lt : i < edgeCount v p
+  · obtain ⟨mid, first, edge⟩ := edge_report ok view same name ap lt
+    obtain ⟨out, last, rest⟩ := edge_reports ok view (first.frame.trans same) name ap (i + 1)
+    obtain ⟨x, rx, cx⟩ := edge.bound
+    obtain ⟨y, ry, cy⟩ := rest.bound
+    let k := x + y
+    refine ⟨out, (first.thenRun last).iff (remaining_step _ lt), ⟨k + 1, fun f => ?_⟩,
+      k + loopBodyCost, fun f => ?_⟩
+    · have r := rx (f + k) (by unfold k; omega)
+      unfold addressOf at r
+      rw [← Nat.add_assoc, edgeLoop]
+      simp only [openT19, decide_eq_true lt, r]
+      exact ry (f + k) (by unfold k; omega)
+    · have r := cx (f + k + 1) (by unfold k; omega)
+      unfold addressOf at r
+      rw [← Nat.add_assoc]
+      simp only [«$block_run_node_19$fuel», «$block_run_node_20$fuel»,
+        «$block_run_node_22$fuel», decide_eq_true lt, r, Bind.bind, Option.bind]
+      exact cy (f + k) (by unfold k; omega)
+  · refine ⟨l, (unchanged l).iff (remaining_done _ lt), ⟨1, fun f => ?_⟩,
+      loopExitCost, fun f => ?_⟩
+    · rw [edgeLoop]
+      simp only [openT19, decide_eq_false lt]
+      rfl
+    · simp only [«$block_run_node_19$fuel», «$block_run_node_21$fuel», decide_eq_false lt]
+      rfl
+termination_by (edgeCount v p).toNat - i.toNat
+decreasing_by
+  rw [successor lt]
+  have : i.toNat < (edgeCount v p).toNat := lt
+  omega
+
+end
+
+section
+
+
+abbrev ffiSubject := "package.forbid_unsafe_ffi"
+abbrev ffiMessage := "reachable package requires foreign authority"
+abbrev ffiCost : Nat := 7
+abbrev foreignTail : Nat := 4
+abbrev warningTail : Nat := 2
+abbrev ffiEndCost : Nat := 3
+
+def edgePolicy (v : L) (name p : UInt64) :=
+  remaining (edgePass v name p) 0 (edgeCount v p)
+
+variable {b v l : L} {p : UInt64}
+
+theorem edge_bounds (same : stable l = stable v) (p : UInt64) :
+    edgeCount l p = edgeCount v p ∧ beginEdge l p = beginEdge v p := by
+  change edgeCount (stable l) p = edgeCount (stable v) p ∧
+    beginEdge (stable l) p = beginEdge (stable v) p
+  rw [same]
+  exact ⟨rfl, rfl⟩
+
+theorem ffi_reports (ok : Declarations b) (view : dataView v = dataView b)
+    (same : stable l = stable v) (name base : UInt64) (ap : active v p) (i n : UInt64) :
+    ∃ out, Observed l out (edgePolicy v name p) ∧
+      Both (fun f => ffiLoop f i n name base l p)
+        (fun f => «$block_run_node_8$fuel» f i n name base l p) ((), out) := by
+  by_cases lt : i < n
+  · obtain ⟨value, test⟩ := foreign_call l (sw l.clist i)
+    obtain ⟨x, rx, cx⟩ := test.bound
+    by_cases hit : (sbool l.rrow (add base i) && value) = true
+    · obtain ⟨bit, yes⟩ := Bool.and_eq_true_iff.mp hit
+      subst value
+      obtain ⟨mid, first, warn⟩ := warning_result l name ffiSubject ffiMessage
+      obtain ⟨out, last, rest⟩ := edge_reports ok view (first.frame.trans same) name ap 0
+      obtain ⟨count, start⟩ := edge_bounds (first.frame.trans same) p
+      obtain ⟨y, ry, cy⟩ := warn.bound
+      obtain ⟨z, rz, cz⟩ := rest.bound
+      simp only [edgeCount, beginEdge, nodeStride] at count start
+      let k := x + y + z
+      refine ⟨out, (first.thenRun last).iff (by rw [true_and]; rfl),
+        ⟨k + 1, fun f => ?_⟩, k + ffiCost, fun f => ?_⟩
+      · have r := rx (f + k) (by unfold k; omega)
+        have t := ry (f + k) (by unfold k; omega)
+        unfold unsafeWarning ffiSubject ffiMessage at t
+        rw [← Nat.add_assoc, ffiLoop]
+        simp only [openT8, decide_eq_true lt, bit, r, t, count, start]
+        exact rz (f + k) (by unfold k; omega)
+      · have r := cx (f + k + foreignTail) (by unfold k; omega)
+        have t := cy (f + k + warningTail) (by unfold k; omega)
+        unfold unsafeWarning ffiSubject ffiMessage at t
+        rw [← Nat.add_assoc]
+        simp only [«$block_run_node_8$fuel», «$block_run_node_9$fuel»,
+          «$block_run_node_11$fuel», «$block_run_node_13$fuel», «$block_run_node_14$fuel»,
+          «$block_run_node_10$fuel», «$block_run_node_7$fuel», decide_eq_true lt,
+          bit, r, t, count, start, Bind.bind, Option.bind]
+        exact cz (f + k) (by unfold k; omega)
+    · obtain ⟨out, last, rest⟩ := ffi_reports ok view same name base ap (i + 1) n
+      obtain ⟨y, ry, cy⟩ := rest.bound
+      let k := x + y
+      refine ⟨out, last, ⟨k + 1, fun f => ?_⟩, k + ffiCost, fun f => ?_⟩
+      · have r := rx (f + k) (by unfold k; omega)
+        have t := ry (f + k) (by unfold k; omega)
+        rw [← Nat.add_assoc, ffiLoop]
+        cases bit : sbool l.rrow (add base i) <;> cases value <;>
+          simp only [bit, Bool.and_false, Bool.false_and, not_true_eq_false,
+            Bool.and_self] at hit <;> try contradiction
+        all_goals
+          simp only [openT8, decide_eq_true lt, bit, r]
+          exact t
+      · have r := cx (f + k + foreignTail) (by unfold k; omega)
+        have t := cy (f + k) (by unfold k; omega)
+        rw [← Nat.add_assoc]
+        cases bit : sbool l.rrow (add base i) <;> cases value <;>
+          simp only [bit, Bool.and_false, Bool.false_and, not_true_eq_false,
+            Bool.and_self] at hit <;> try contradiction
+        all_goals
+          simp only [«$block_run_node_8$fuel», «$block_run_node_9$fuel»,
+            «$block_run_node_11$fuel», «$block_run_node_12$fuel», «$block_run_node_13$fuel»,
+            «$block_run_node_15$fuel», «$block_run_node_16$fuel», «$block_run_node_18$fuel»,
+            decide_eq_true lt, bit, r, Bind.bind, Option.bind]
+          exact t
+  · obtain ⟨out, last, rest⟩ := edge_reports ok view same name ap 0
+    obtain ⟨count, start⟩ := edge_bounds same p
+    simp only [edgeCount, beginEdge, nodeStride] at count start
+    obtain ⟨⟨k, run⟩, j, check⟩ := rest
+    refine ⟨out, last, ⟨k + 1, fun f => ?_⟩, j + ffiEndCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, ffiLoop]
+      simp only [openT8, decide_eq_false lt, count, start]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_run_node_8$fuel», «$block_run_node_10$fuel»,
+        «$block_run_node_7$fuel», decide_eq_false lt, count, start]
+      exact check f
+termination_by n.toNat - i.toNat
+decreasing_by
+  rw [successor lt]
+  have : i.toNat < n.toNat := lt
+  omega
+
+end
+
+section
+
+
+def afterNode (f : Nat) (l : L) (p name nc : UInt64) (forbid : Bool) :=
+  if forbid then ffiLoop f 0 nc name (mul p nc) l p
+  else edgeLoop f 0 (edgeCount l p) (beginEdge l p) name l
+
+noncomputable def afterFuel (f : Nat) (l : L) (p name nc : UInt64) (forbid : Bool) :
+    Option (Unit × L) :=
+  if forbid then «$block_run_node_5$fuel» f nc name (mul p nc) l p
+  else «$block_run_node_6$fuel» f name l p
+
+abbrev skipFfiCost : Nat := 2
+abbrev packageSubject := "package.capability_ceiling"
+abbrev packageMessage := "required capabilities exceed package ceiling: "
+
+def nodePass (v : L) (p : UInt64) : Prop :=
+  active v p → NodeRun v p { v with work := #[] } ∧
+    edgePolicy v (man v (sw v.psel p)).name p
+
+variable {b v l : L} {p : UInt64}
+
+theorem after_report (ok : Declarations b) (view : dataView v = dataView b)
+    (same : stable l = stable v) (ap : active v p) (name nc : UInt64) (forbid : Bool) :
+    ∃ out, Observed l out (edgePolicy v name p) ∧
+      Both (fun f => afterNode f l p name nc forbid)
+        (fun f => afterFuel f l p name nc forbid) ((), out) := by
+  cases forbid
+  · obtain ⟨out, seen, ⟨k, run⟩, j, check⟩ := edge_reports ok view same name ap 0
+    obtain ⟨count, start⟩ := edge_bounds same p
+    refine ⟨out, seen, ⟨k, fun f => ?_⟩, j + skipFfiCost, fun f => ?_⟩
+    · simp only [afterNode, count, start]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [edgeCount, beginEdge, nodeStride] at count start
+      simp only [afterFuel, «$block_run_node_6$fuel», «$block_run_node_7$fuel», count, start]
+      exact check f
+  · obtain ⟨out, seen, run, j, check⟩ := ffi_reports ok view same name (mul p nc) ap 0 nc
+    refine ⟨out, seen, run, j + 1, fun f => ?_⟩
+    rw [← Nat.add_assoc]
+    simp only [afterFuel, «$block_run_node_5$fuel»]
+    exact check f
+
+theorem active_report (ok : Declarations b) (view : dataView v = dataView b)
+    (same : stable l = stable v) (ap : active v p) :
+    ∃ out, Observed l out (nodePass v p) ∧
+      Both (fun f => runNode f l p) (fun f => «run_node$fuel» f l p) ((), out) := by
+  have live := (view_active view).mp ap
+  obtain ⟨m, selected⟩ := ok.packages p live
+  have read := manifest_read view selected
+  have valid := view_span view (ok.ceilings _ _ live selected)
+  have ready := view_scratch view ok.scratch
+  have pass : passes v (mul p v.nc) (ceilingSpan m) ↔ NodeRun v p { v with work := #[] } := by
+    have actual := node_call ap read (emitted_mask valid ready (mul p v.nc))
+    constructor
+    · intro empty
+      unfold passes at empty
+      rwa [empty] at actual
+    · exact fun yes => congrArg L.work (actual.unique yes)
+  obtain ⟨ids, fits, empty, collect⟩ := scan_result same ready valid (mul p v.nc)
+  let scan := { l with work := ids }
+  obtain ⟨pool, text⟩ := write_text scan packageSubject
+  let title := { scan with pool }
+  obtain ⟨mid, first, send⟩ := report_result title packageEscape m.name (mark scan)
+    (since title (mark scan)) packageMessage (Or.inl rfl) fits
+  have original : Observed l title True :=
+    ⟨rfl, [], by simp [title, scan, noEscalation]⟩
+  obtain ⟨out, last, rest⟩ := after_report ok view (first.frame.trans same) ap m.name l.nc m.forbid
+  obtain ⟨x, rx, cx⟩ := collect.bound
+  obtain ⟨y, ry, cy⟩ := text.bound
+  obtain ⟨z, rz, cz⟩ := send.bound
+  obtain ⟨w, rwCode, cw⟩ := rest.bound
+  let k := x + y + z + w
+  have nc : l.nc = v.nc := congrArg (a₁ := stable l) (a₂ := stable v) L.nc same
+  have act : sbool l.hasn p = true := by
+    change sbool (stable l).hasn p = true
+    rw [same]; exact ap.2
+  have manEq : man l (sw l.psel p) = m := by
+    change man (stable l) (sw (stable l).psel p) = m
+    rw [same]; exact read
+  refine ⟨out, ((original.thenRun first).thenRun last).iff ?_, ⟨k, fun f => ?_⟩,
+    k + callMaskCost, fun f => ?_⟩
+  · simp only [true_and, nodePass, ap, true_implies, read]
+    exact and_congr (empty.trans pass) Iff.rfl
+  · have r := rx (f + k) (by unfold k; omega)
+    have t := ry (f + k) (by unfold k; omega)
+    have u := rz (f + k) (by unfold k; omega)
+    have tail := rwCode (f + k) (by unfold k; omega)
+    simp only [← nc, title, scan, ceilingSpan, packageSubject, packageMessage, packageEscape] at r t u
+    cases flag : m.forbid <;>
+      simp only [afterNode, flag, runNode, openT, act, manEq, r, t, u] at tail ⊢ <;> exact tail
+  · have r := cx (f + k) (by unfold k; omega)
+    have t := cy (f + k) (by unfold k; omega)
+    have u := cz (f + k) (by unfold k; omega)
+    have tail := cw (f + k) (by unfold k; omega)
+    simp only [← nc, title, scan, ceilingSpan, packageSubject, packageMessage, packageEscape] at r t u
+    rw [← Nat.add_assoc]
+    cases flag : m.forbid <;>
+      simp only [afterFuel, flag, «run_node$fuel», «$block_run_node_0$fuel»,
+        «$block_run_node_2$fuel», «$block_run_node_3$fuel», act, manEq, r, t, u,
+        Bind.bind, Option.bind] at tail ⊢ <;> exact tail
+
+end
+
+section
+
+
+variable {b v l : L} {p : UInt64}
+
+theorem node_report (ok : Declarations b) (view : dataView v = dataView b)
+    (same : stable l = stable v) (lt : p < v.np) :
+    ∃ out, Observed l out (nodePass v p) ∧
+      Both (fun f => runNode f l p) (fun f => «run_node$fuel» f l p) ((), out) := by
+  cases live : sbool v.hasn p
+  · have inactive : sbool l.hasn p = false := by
+      change sbool (stable l).hasn p = false
+      rw [same]; exact live
+    refine ⟨l, (unchanged l).iff (by simp [nodePass, active, live]), ⟨0, fun f => ?_⟩,
+      skipMaskCost, fun f => ?_⟩
+    · simp only [runNode, openT, inactive]
+      rfl
+    · simp only [«run_node$fuel», «$block_run_node_0$fuel», «$block_run_node_1$fuel», inactive]
+      rfl
+  · exact active_report ok view same ⟨lt, live⟩
+
+theorem node_reports {l : L} (ok : Declarations b) (view : dataView v = dataView b)
+    (same : stable l = stable v) (i : UInt64) :
+    ∃ out, Observed l out (remaining (nodePass v) i v.np) ∧
+      Both (fun f => nodeLoop f i v.np l)
+        (fun f => «$block_final_checks_1$fuel» f i v.np l) ((), out) := by
+  by_cases lt : i < v.np
+  · obtain ⟨mid, first, node⟩ := node_report ok view same lt
+    obtain ⟨out, last, rest⟩ := node_reports ok view (first.frame.trans same) (i + 1)
+    obtain ⟨x, rx, cx⟩ := node.bound
+    obtain ⟨y, ry, cy⟩ := rest.bound
+    let k := x + y
+    refine ⟨out, (first.thenRun last).iff (remaining_step _ lt), ⟨k + 1, fun f => ?_⟩,
+      k + loopBodyCost, fun f => ?_⟩
+    · have r := rx (f + k) (by unfold k; omega)
+      rw [← Nat.add_assoc, nodeLoop]
+      simp only [openS1, decide_eq_true lt, r]
+      exact ry (f + k) (by unfold k; omega)
+    · have r := cx (f + k + 1) (by unfold k; omega)
+      rw [← Nat.add_assoc]
+      simp only [«$block_final_checks_1$fuel», «$block_final_checks_2$fuel»,
+        «$block_final_checks_4$fuel», decide_eq_true lt, r, Bind.bind, Option.bind]
+      exact cy (f + k) (by unfold k; omega)
+  · refine ⟨l, (unchanged l).iff (remaining_done _ lt), ⟨1, fun f => ?_⟩,
+      loopExitCost, fun f => ?_⟩
+    · rw [nodeLoop]
+      simp only [openS1, decide_eq_false lt]
+      rfl
+    · simp only [«$block_final_checks_1$fuel», «$block_final_checks_3$fuel», decide_eq_false lt]
+      rfl
+termination_by v.np.toNat - i.toNat
+decreasing_by
+  rw [successor lt]
+  have : i.toNat < v.np.toNat := lt
+  omega
+
+abbrev finalEntryCost : Nat := 2
+
+theorem all_reports (ok : Declarations b) (view : dataView v = dataView b) :
+    ∃ out, Observed v out (Decisions v) ∧
+      Both (fun f => runChecks f v) (fun f => «final_checks$fuel» f v) ((), out) := by
+  obtain ⟨out, seen, run, j, check⟩ := node_reports ok view (l := v) rfl 0
+  refine ⟨out, seen.iff ?_, run, j + finalEntryCost, fun f => ?_⟩
+  · constructor
+    · intro all p active
+      obtain ⟨node, edges⟩ := all p UInt64.zero_le active.1 active
+      exact ⟨node, fun j => edges j UInt64.zero_le⟩
+    · intro all p _ _ active
+      obtain ⟨node, edges⟩ := all p active
+      exact ⟨node, fun j _ => edges j⟩
+  · rw [← Nat.add_assoc]
+    simp only [«final_checks$fuel», «$block_final_checks_0$fuel»]
+    exact check f
+
+-- The list suffix is measured before finish_snapshot sorts and commits
+-- diagnostics. Count capability escalations separately from the FFI policy.
+theorem checked_reports (ok : Declarations b) :
+    ∃ l v out added, IndexRuns (.build b) l ∧ Runs (.entry l) v ∧
+      Both (fun f => runChecks f v) (fun f => «final_checks$fuel» f v) ((), out) ∧
+      (∀ p c, row b out p c ↔ Uses (declarationGraph b) p c) ∧
+      out.diags.toList = b.diags.toList ++ added ∧
+      (noEscalation added ↔ ∃ solution, Checked (declarationGraph b) solution) := by
+  obtain ⟨l, index, layout, valid⟩ := forward_input (declaration_input ok)
+  obtain ⟨v, run, frame, _, rows⟩ := emitted_closure valid
+  have exactRows : ∀ p c, row b v p c ↔ Uses (declarationGraph b) p c := by
+    intro p c
+    change row (forward b) v p c ↔ _
+    rw [← layout.source]
+    exact rows p c
+  have view := view_eq layout frame
+  obtain ⟨out, state, final⟩ := all_reports ok view
+  obtain ⟨added, diag, result⟩ := state.result
+  have same : v.diags = b.diags := congrArg (a₁ := dataView v) (a₂ := dataView b) L.diags view
+  rw [same] at diag
+  refine ⟨l, v, out, added, index, run, final, ?_, diag,
+    result.trans (decisions_iff ok view exactRows)⟩
+  intro p c
+  change row b (stable out) p c ↔ _
+  rw [state.frame]
+  exact exactRows p c
+
+end
+
 end Vesper.LoomCorrespondence
