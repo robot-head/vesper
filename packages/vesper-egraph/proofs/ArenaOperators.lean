@@ -60,12 +60,12 @@ theorem checked_install {α : Type} (node : NodeAt) (len : LengthAt)
     (offsets : Array UInt64) (text : Array UInt8) (count : UInt64)
     (pat : UInt32 → UInt8) (lookup : UInt32 → Option ArenaEffect)
     (operation : UInt32 → Option ArenaOp) (param : UInt32 → Option UInt32)
-    (word : UInt32 → Bool) (rows : List (Option ArenaDecl)) (e : ArenaEffect)
+    (word : UInt32 → Bool) (get : UInt64 → Option ArenaDecl) (declCount : UInt64) (e : ArenaEffect)
     (handler binder unary literal : UInt8)
     (found : arena_handler node pat lookup len handler binder tags.absent id = some e)
     (chosen : arena_call node len entry argument ty tags id = (call, true))
-    (selected : scan (fun d => arena_signature len entry operation param word d
-        (op call.operation call.field).name) e.name false rows = some true)
+    (selected : arena_declarations get (fun d => arena_signature len entry operation param word d
+        (op call.operation call.field).name) e.name declCount = true)
     (label : (op call.operation call.field).label = e.label)
     (names : arena_operators offsets text count (op call.operation call.field).le
         (op call.operation call.field).add = true)
@@ -82,7 +82,7 @@ theorem checked_install {α : Type} (node : NodeAt) (len : LengthAt)
     let c := op call.operation call.field
     let r := arena_request id call cursor limit bytes
     Handles node pat lookup len handler binder tags.absent id e ∧
-    (∃ xs d ys, rows = xs ++ some d :: ys ∧ d.name = e.name ∧
+    (∃ xs d ys, declarationRows get 0 declCount.toNat = xs ++ some d :: ys ∧ d.name = e.name ∧
       Signature len entry operation param word d c.name ∧
       ∀ row ∈ xs ++ ys, Other e.name row) ∧
     (node (node sites.field).a).a = e.label ∧
@@ -95,7 +95,7 @@ theorem checked_install {α : Type} (node : NodeAt) (len : LengthAt)
     sourceClause (treePattern node sites) r env resume exhausted other = resume address state ∧
     b.work = bytes ∧ b.handler = r.handler ∧ b.token = r.token := by
   obtain ⟨matched, unique⟩ := resolved_handler node pat lookup len entry operation param word
-    handler binder tags.absent id _ e rows found selected
+    handler binder tags.absent id _ e get declCount found selected
   obtain ⟨first, cap, size, suffix, bound, amount⟩ :=
     checked_words (call := call) initial capacity payload
   have result := installed_request node len entry binding argument ty lit tags op id call sites

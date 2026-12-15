@@ -210,6 +210,36 @@ pub fn arena_declaration(
     }
 }
 
+pub fn arena_scan(
+    in step: fn(u64, bool) -> Option[bool],
+    i: u64,
+    remaining: u64,
+    found: bool
+) -> bool {
+    if remaining == 0 {
+        found
+    } else {
+        match step(i, found) {
+            Option::Some(next) => arena_scan(in step, i +% 1, remaining -% 1, next),
+            Option::None => false,
+        }
+    }
+}
+
+pub fn arena_declarations(
+    in get: fn(u64) -> Option[ArenaDecl],
+    in signature: fn(ArenaDecl) -> bool,
+    effect: u32,
+    count: u64
+) -> bool {
+    arena_scan(
+        in |i, found| arena_declaration(in signature, effect, found, get(i)),
+        0,
+        count,
+        false
+    )
+}
+
 const RETURN_AND_OPERATION: u64 = 2;
 
 // The caller has recognized a handler and a state binder. Select the
@@ -460,6 +490,130 @@ pub fn check_arena_install(
         && state == bump.next
 }
 
+// The specialization appends two new literal operands with their
+// suffixes and one statement-free block. Reserve the whole index range
+// before writing so a full arena cannot leave a partial replacement.
+const NEW_WORDS: u64 = 2;
+const NEW_EXPRESSIONS: u64 = 5;
+
+pub fn arena_space(nodes: u64, literals: u64, absent: u32) -> bool {
+    let end = widen_u64(absent);
+    nodes <= end
+        && literals <= end
+        && NEW_EXPRESSIONS <= end -% nodes
+        && NEW_WORDS <= end -% literals
+}
+
+pub fn arena_append_word[E: mod copy, L: mod copy](
+    inout nodes: ChunkSeq[E],
+    inout literals: ChunkSeq[L],
+    in expr: fn(ArenaNode) -> E,
+    in lit: fn(ArenaLiteral) -> L,
+    suffix: ArenaNode,
+    operand: ArenaNode,
+    integer: u8,
+    bits: u64
+) -> u32 {
+    let mut value = operand;
+    value.start = suffix.start;
+    value.end = suffix.start;
+    value.a = wrapping_u32(literals.len());
+    literals.push(lit(ArenaLiteral { kind: integer, neg: false, bits, hi: 0 }));
+    let mut marker = suffix;
+    marker.b = wrapping_u32(nodes.len());
+    nodes.push(expr(value));
+    let id = wrapping_u32(nodes.len());
+    nodes.push(expr(marker));
+    id
+}
+
+pub fn arena_append_block[E: mod copy](
+    inout nodes: ChunkSeq[E],
+    in expr: fn(ArenaNode) -> E,
+    block: ArenaNode,
+    answer: u32
+) -> u32 {
+    let mut body = block;
+    body.b = answer;
+    let id = wrapping_u32(nodes.len());
+    nodes.push(expr(body));
+    id
+}
+
+pub fn arena_stage[E: mod copy, L: mod copy](
+    inout nodes: ChunkSeq[E],
+    inout literals: ChunkSeq[L],
+    in expr: fn(ArenaNode) -> E,
+    in lit: fn(ArenaLiteral) -> L,
+    suffix: ArenaNode,
+    operand: ArenaNode,
+    block: ArenaNode,
+    call: ArenaNode,
+    integer: u8,
+    in bump: ArenaBump
+) -> (u32, u32) {
+    let cursor = arena_append_word[E, L](
+        inout nodes,
+        inout literals,
+        in expr,
+        in lit,
+        suffix,
+        operand,
+        integer,
+        bump.next
+    );
+    let mut at_call = suffix;
+    at_call.start = call.start;
+    at_call.end = call.end;
+    let address = arena_append_word[E, L](
+        inout nodes,
+        inout literals,
+        in expr,
+        in lit,
+        at_call,
+        operand,
+        integer,
+        bump.address
+    );
+    let body = arena_append_block[E](inout nodes, in expr, block, address);
+    (cursor, body)
+}
+
+pub fn arena_rollback[E: mod copy, L: mod copy](
+    inout nodes: ChunkSeq[E],
+    inout literals: ChunkSeq[L],
+    node_count: u64,
+    literal_count: u64
+) {
+    nodes.truncate(node_count);
+    literals.truncate(literal_count);
+}
+
+pub fn arena_commit[E: mod copy](
+    inout nodes: ChunkSeq[E],
+    in expr: fn(ArenaNode) -> E,
+    handler: ArenaNode,
+    id: u32,
+    cursor: u32,
+    body: u32,
+    in request: ArenaRequest,
+    in bump: ArenaBump,
+    address: u64,
+    state: u64
+) -> bool {
+    let mut replacement = handler;
+    replacement.c = cursor;
+    replacement.d = body;
+    if request.handler == widen_u64(id)
+        && request.token == widen_u64(handler.b)
+        && check_arena_install(in request, in bump, address, state)
+    {
+        nodes.try_set(widen_u64(id), expr(replacement))
+    } else {
+        false
+    }
+}
+
 const TRIPLE_BYTES: u64 = 3;
 const TRIPLE_LAST: u64 = 2;
 const WIDEN_PREFIX_BYTES: u64 = 6;
@@ -471,6 +625,96 @@ fn arena_triple(in text: Slice[u8], start: u64, a: u8, b: u8, c: u8) -> bool {
     text.try_get(start).unwrap_or(0) == a
         && text.try_get(start +% 1).unwrap_or(0) == b
         && text.try_get(start +% TRIPLE_LAST).unwrap_or(0) == c
+}
+
+// Keep the logical row bound in the accessor. Adjacent AST lists can
+// share the same pool, so an in-bounds pool index alone is insufficient.
+pub copy struct ArenaList {
+    first: u32,
+    len: u32
+}
+
+pub fn arena_length[T: mod copy](
+    in rows: ChunkSeq[T],
+    in project: fn(T) -> ArenaList,
+    id: u32
+) -> u64 {
+    match rows.try_get(widen_u64(id)) {
+        Some(row) => widen_u64(project(row).len),
+        None => 0,
+    }
+}
+
+pub fn arena_entry[T: mod copy](
+    in rows: ChunkSeq[T],
+    in pool: ChunkSeq[u32],
+    in project: fn(T) -> ArenaList,
+    absent: u32,
+    id: u32,
+    i: u64
+) -> u32 {
+    match rows.try_get(widen_u64(id)) {
+        Some(row) => {
+            let list = project(row);
+            if i < widen_u64(list.len) {
+                pool.try_get(widen_u64(list.first) +% i).unwrap_or(absent)
+            } else {
+                absent
+            }
+        },
+        None => absent,
+    }
+}
+
+pub copy struct ArenaArgument {
+    explicit: bool,
+    projections: u32,
+    expr: u32
+}
+
+pub fn arena_argument[T: mod copy](
+    in rows: ChunkSeq[T],
+    in project: fn(T) -> ArenaArgument,
+    in length: fn(u32) -> u64,
+    absent: u32,
+    id: u32
+) -> u32 {
+    match rows.try_get(widen_u64(id)) {
+        Some(row) => {
+            let arg = project(row);
+            if !arg.explicit && length(arg.projections) == 0 {
+                arg.expr
+            } else {
+                absent
+            }
+        },
+        None => absent,
+    }
+}
+
+pub copy struct ArenaBinder {
+    kind: u8,
+    name: u32
+}
+
+pub fn arena_binding[T: mod copy](
+    in rows: ChunkSeq[T],
+    in project: fn(T) -> ArenaBinder,
+    bind_kind: u8,
+    absent: u32,
+    id: u32
+) -> u32 {
+    match rows.try_get(widen_u64(id)) {
+        Some(row) => {
+            let pat = project(row);
+            if pat.kind == bind_kind {
+                pat.name
+            } else {
+                absent
+            }
+        },
+        None => absent,
+    }
 }
 
 fn arena_span(
