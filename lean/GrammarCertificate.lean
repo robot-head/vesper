@@ -1,7 +1,5 @@
 import GrammarNonMalleability
-import Std.Data.HashSet
-import Std.Data.HashMap
-import Std.Data.String.ToNat
+import Std
 
 /-! Check finite FIRST, FOLLOW and decision rows independently of the
 number or order of fixed-point sweeps. The certificate may overapproximate
@@ -793,3 +791,106 @@ theorem accepted {text start eof : String} {k : Nat} {body : List Record} {d : D
     exact certified_execution cert
 
 end Vesper.GrammarNonMalleability.LL.Certificate.Wire
+
+namespace Vesper.GrammarNonMalleability.LL.Certificate.Casts
+
+inductive Op where
+  | wrap
+  | checked
+  | saturating
+
+def operations : List Op := [.wrap, .checked, .saturating]
+def tail := "CastTail"
+def intKind := "IntKind"
+def width : Nat := 2
+
+def spelling : Op → String
+  | .wrap => "as%"
+  | .checked => "as?"
+  | .saturating => "as|"
+
+/-- Indices count the widening alternative at the start of CastTail. -/
+def index : Op → Nat
+  | .wrap => 1
+  | .checked => 2
+  | .saturating => 3
+
+def targets := ["u8", "u16", "u32", "u64", "u128", "usize",
+  "i8", "i16", "i32", "i64", "i128", "isize"]
+
+def production (op : Op) : List (Symbol String String) :=
+  [.terminal (spelling op), .ref intKind, .ref tail]
+
+def accepts (table : Decisions String String) (op : Op) : Bool :=
+  match table[tail]? with
+  | none => false
+  | some row =>
+    targets.all (fun t => row[[spelling op, t]]? == some (index op)) &&
+    row.toList.all fun (word, _) =>
+      match word with
+      | [head, t] => head != spelling op || targets.contains t
+      | _ => true
+
+def checks (g : Grammar String String) (table : Decisions String String) : Bool :=
+  operations.all fun op =>
+    ((g.rules tail)[index op]?).map (List.map Wire.encodeSymbol) ==
+      some ((production op).map Wire.encodeSymbol) && accepts table op
+
+theorem cast_choices (g : Grammar String String) (table : Decisions String String)
+    (ok : checks g table) (op : Op) (target : String) :
+    (g.rules tail)[index op]? = some (production op) ∧
+    choose table tail [spelling op, target] =
+      if target ∈ targets then some (index op) else none := by
+  have listed : op ∈ operations := by cases op <;> simp [operations]
+  obtain ⟨rows, choices⟩ := Bool.and_eq_true_iff.mp (List.all_eq_true.mp ok op listed)
+  constructor
+  · cases eq : (g.rules tail)[index op]? with
+    | none => simp [eq] at rows
+    | some body =>
+      have same : body.map Wire.encodeSymbol = (production op).map Wire.encodeSymbol := by
+        simpa [eq] using rows
+      have back := congrArg (fun xs => xs.mapM Wire.symbol) same
+      simpa only [Wire.symbols_roundtrip] using back
+  · cases outer : table[tail]? with
+    | none => simp [accepts, outer] at choices
+    | some row =>
+      simp only [accepts, outer, Bool.and_eq_true] at choices
+      simp only [choose, outer, Option.bind_some, Option.bind_eq_bind]
+      by_cases valid : target ∈ targets
+      · simpa [valid] using List.all_eq_true.mp choices.1 target valid
+      · rw [ite_eq_right valid]
+        cases inner : row[[spelling op, target]]? with
+        | none => rfl
+        | some i =>
+          have mem := List.all_eq_true.mp choices.2 ([spelling op, target], i)
+            (Std.HashMap.mem_toList_iff_getElem?_eq_some.mpr inner)
+          simp [valid] at mem
+
+theorem cast_prediction (start eof : String) (rows : List (Row String String))
+    (f h : Facts String String) (table : Decisions String String)
+    (certified : certify start eof rows width f h table)
+    (ok : checks (fromRows start eof rows) table) (op : Op) (target : String) (i : Nat) :
+    (∃ rhs, ((fromRows start eof rows).rules tail)[i]? = some rhs ∧
+      predict width (denotes f) (denotes h) tail rhs [spelling op, target]) ↔
+    target ∈ targets ∧ i = index op := by
+  rw [← decision_iff certified, (cast_choices _ table ok op target).2]
+  by_cases mem : target ∈ targets <;> simp [mem, eq_comm]
+
+theorem cast_execution (g : Grammar String String) (table : Decisions String String)
+    (ok : checks g table) (op : Op) (target : String) (rest : List String)
+    (stack : Array (Symbol String String)) (trace : Array Nat) (n : Nat) :
+    let input := spelling op :: target :: rest
+    execute g width (choose table) (n + 1) (stack.push (.ref tail)) input trace =
+      if target ∈ targets then
+        execute g width (choose table) n (stack ++ (production op).reverse.toArray)
+          input (trace.push (index op))
+      else .error .rejected := by
+  intro input
+  obtain ⟨rhs, selected⟩ := cast_choices g table ok op target
+  have look : lookahead width g.eof input = [spelling op, target] := by
+    rw [prefix_eq]; rfl
+  rw [execute]
+  simp only [Array.back?_push, look, selected]
+  by_cases included : target ∈ targets <;> simp [included, rhs]
+
+end Vesper.GrammarNonMalleability.LL.Certificate.Casts

@@ -10,6 +10,10 @@ _FIXED_TOKENS = ["k_bom"] + _OPTION_TOKENS
 _SHEBANG = "k_shebang"
 _INCREMENT = "inc"
 _LINE_TOKENS = _FIXED_TOKENS + [_SHEBANG]
+_SATURATING_CAST = "k_cast_saturating"
+_CAST_TOKENS = [_SATURATING_CAST, "k_cast_wrap", "k_cast_check"]
+_LOWER_TOKENS = _LINE_TOKENS + _CAST_TOKENS
+_CAST_WIDTH = 3
 _LINE_CONSTANTS = ["carriage_return", "newline"]
 _SCAN_PARAMS = " (b : Array UInt8) (pos : UInt64) (other : UInt8 × UInt64) (loaded header : UInt64) : Option (UInt64 × UInt8 × UInt64) :="
 _PUSH = "push_scanned"
@@ -234,9 +238,9 @@ def _subgraph(cfg, entry, sink, named):
 
 def _call(cfg, slots, name, args):
     t = cfg.slots["t"]
-    if name in ["tokens_new", "tokens_unclassified", "byte_info", "scan_route", "profile_kind", _PUNCTUATION, "add", "byte", _INCREMENT]:
+    if name in ["tokens_new", "tokens_unclassified", "byte_info", "scan_route", "profile_kind", _PUNCTUATION, "add", "byte", "byte_of", _INCREMENT]:
         return "(" + name + " " + " ".join(args) + ")"
-    if name in ["k_eof", "k_error"] + _LINE_TOKENS:
+    if name in ["k_eof", "k_error"] + _LOWER_TOKENS:
         _check(not args, name)
         return name
     if name == "shebang_offset":
@@ -331,6 +335,25 @@ def _instruction(cfg, slots, values, item):
     else:
         _check(op in [_OP_LOOP, _OP_UNIT], op)
     return "()"
+
+def _short_circuit(cfg, slots, test, branch):
+    # Fuse pure Boolean branches that immediately rejoin. Keep the condition
+    # and both incoming values so changes to any operand change the equation.
+    yes, no = [cfg.blocks[branch[key]] for key in ["yes", "no"]]
+    jumps = [block["terminator"].get(_TERM_JUMP) for block in [yes, no]]
+    if not all(jumps) or jumps[0]["block"] != jumps[1]["block"]:
+        return None
+    operands = []
+    for block, jump in zip([yes, no], jumps):
+        if block["params"] or len(jump["args"]) != 1:
+            return None
+        values = {}
+        for item in block["instructions"]:
+            if _operation(item)[0] not in [_OP_READ, _OP_CONSTANT, _OP_BINARY]:
+                return None
+            values[item["dest"]] = _instruction(cfg, slots, values, item)
+        operands.append(values[jump["args"][0]])
+    return (jumps[0]["block"], slots, ["(if " + test + " then " + operands[0] + " else " + operands[1] + ")"])
 
 def _compile(cfg, phase, capture_exit = False, tokens = [], constants = None):
     direct = dict(cfg.punct)
@@ -430,6 +453,15 @@ def _compile(cfg, phase, capture_exit = False, tokens = [], constants = None):
             work.append((jump["block"], slots, [values[i] for i in jump["args"]]))
         elif _TERM_BRANCH in term:
             branch = term[_TERM_BRANCH]
+            if phase == _SCAN and branch["yes"] == branch["no"]:
+                # The negative control redirects both edges to the same block.
+                work.append((branch["no"], slots, []))
+                continue
+            if tokens == _LOWER_TOKENS:
+                merged = _short_circuit(cfg, slots, values[branch["condition"]], branch)
+                if merged:
+                    work.append(merged)
+                    continue
             pieces.append("(if " + values[branch["condition"]] + " then ")
             work.append((_END, {}, ")"))
             for key in ["no", "yes"]:
@@ -466,6 +498,7 @@ def lexer_ir(functions):
         "def fixedIR" + _SCAN_PARAMS + "\n  " + _compile(cfg, _SCAN, tokens = _FIXED_TOKENS),
         "def lineIR (b : Array UInt8) (cursor : UInt64) : Sum UInt64 UInt64 :=\n  " + _compile(cfg, _LINE, constants = constants),
         "def shebangIR (line : UInt64 → UInt64)" + _SCAN_PARAMS + "\n  " + _compile(cfg, _SCAN, tokens = _LINE_TOKENS),
+        "def castIR (line : UInt64 → UInt64)" + _SCAN_PARAMS + "\n  " + _compile(cfg, _SCAN, tokens = _LOWER_TOKENS),
         "def attemptIR (tagNone : Tokens → Bool → Tokens) (t : Tokens) (pos word : UInt64) (pair : UInt8 × UInt64) (profile : UInt8) (classify : Bool) (diagnostics maxTok maxDiag : UInt64) (tag : UInt32 × Tokens) : Sum Tokens ((Tokens × UInt64) × UInt64) :=\n  " + _compile(cfg, _WRITE, capture_exit = True),
         "def writeIR (t : Tokens) (pos word : UInt64) (pair : UInt8 × UInt64) (profile : UInt8) (classify : Bool) (diagnostics maxTok maxDiag : UInt64) (tag : UInt32 × Tokens) : Option (Tokens × UInt64) :=\n  " + _compile(cfg, _WRITE),
         "def endIR (tagNone : Tokens → Bool → Tokens) (b : Array UInt8) (t : Tokens) (classify : Bool) : Tokens :=\n  " + _compile(cfg, _FINISH),
@@ -479,7 +512,7 @@ def _control(functions, expected, row, key, changed, reject):
     if reject:
         _check(err != None, "accepted a broken frame or width")
     else:
-        _check(err == None and actual != expected, "failed to reflect control-flow change")
+        _check(err == None and actual != expected, "failed to reflect control-flow change " + str(err))
 
 def _controls(functions, program):
     cfg = _regions(functions)
@@ -494,11 +527,11 @@ def _controls(functions, program):
     ]
     _check(len(increments) == 1, "shebang cursor")
     _control(functions, program, increments[0], "callee", "unknown_increment", True)
-    for name in _OPTION_TOKENS:
+    for name, expected in [(label, _OPTION_WIDTH) for label in _OPTION_TOKENS] + [(_SATURATING_CAST, _CAST_WIDTH)]:
         block = cfg.blocks[_calls(cfg.blocks, name)]
-        width = [i["op"][_OP_CONSTANT] for i in block["instructions"] if _operation(i) == (_OP_CONSTANT, {_LITERAL_INT: _OPTION_WIDTH})]
+        width = [i["op"][_OP_CONSTANT] for i in block["instructions"] if _operation(i) == (_OP_CONSTANT, {_LITERAL_INT: expected})]
         _check(len(width) == 1, name)
-        _control(functions, program, width[0], _LITERAL_INT, _OPTION_WIDTH - 1, False)
+        _control(functions, program, width[0], _LITERAL_INT, expected - 1, False)
     _check(len(scan_block) == 1, "read width")
     _control(functions, program, scan_block[0], _LITERAL_INT, int(_WORD_BYTES) - 1, True)
     tag = [i["op"][_OP_WRITE] for block in functions["slots_grow"]["blocks"] for i in block["instructions"] if _operation(i)[0] == _OP_WRITE and i["op"][_OP_WRITE]["place"] == "t.slot_shift"]
