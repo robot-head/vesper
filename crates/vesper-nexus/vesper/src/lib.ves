@@ -10,7 +10,7 @@ use self::machine::{
 };
 use self::module::{
     decode, Link, Module, Function, function_at, read_module, read_linked, initialize, lookup,
-    NO_START, Global, no_exports, subtype, Signature
+    NO_START, Global, no_exports, subtype, Signature, FunctionLibrary, same
 };
 use self::validate::{Program, validate, validate_bodies, link_program, append_callbacks};
 use self::schedule::{Guest, Task, task, poll, schedule, release};
@@ -234,6 +234,7 @@ pub fn wasm_validate_core(in bytes: Slice[u8]) -> u64 {
             in types.as_slice(),
             in bytes[0..0],
             in elements.as_slice(),
+            in Option::None,
             true,
             inout aliases
         );
@@ -268,17 +269,57 @@ pub fn wasm_link_core(
     inout mem: Slice[u8],
     budget: u64
 ) -> CoreInstance eff [Fail[u64]] {
+    wasm_link_libraries(in bytes, in name, in library, in "", in bytes[0..0], inout mem, budget)
+}
+
+// The primary library can own state. A second, independent namespace
+// supplies functions with private helper calls but no storage or imports.
+pub fn wasm_link_libraries(
+    in bytes: Slice[u8],
+    in name: Str,
+    in library: Slice[u8],
+    in extra_name: Str,
+    in functions: Slice[u8],
+    inout mem: Slice[u8],
+    budget: u64
+) -> CoreInstance eff [Fail[u64]] {
     let width = name.as_bytes().len();
-    if width == 0 || width +% library.len() +% bytes.len() > MAX_BINARY {
+    let extra_width = extra_name.as_bytes().len();
+    let total = width +% library.len() +% bytes.len() +% extra_width +% functions.len();
+    if width == 0 || total > MAX_BINARY || (extra_width > 0) != (functions.len() > 0) {
         return Fail::raise(LINK_ERROR);
     }
     let mut source = ChunkSeq::new[u8]();
     source.extend(in library);
     source.extend(in name.as_bytes());
     let namespace = Cursor { pos: library.len(), end: source.len() };
-    source.extend(in bytes);
     let empty = Cursor { pos: 0, end: 0 };
     let links = ChunkSeq::new[Link]();
+    let secondary = if extra_width > 0 {
+        let start = source.len();
+        source.extend(in extra_name.as_bytes());
+        let label = Cursor { pos: start, end: source.len() };
+        source.extend(in functions);
+        let body = Cursor { pos: label.end, end: source.len() };
+        let guest = read_module(in source.as_slice(), body, 0, empty, in links.as_slice());
+        if same(in source.as_slice(), namespace, label)
+            || guest.imports.len() > 0
+            || guest.memory
+            || guest.tables.len() > 0
+            || guest.globals.len() > 0
+            || guest.tags.len() > 0
+            || guest.segments.len() > 0
+            || guest.element_segments.len() > 0
+            || guest.start != NO_START
+        {
+            return Fail::raise(LINK_ERROR);
+        }
+        Option::Some(FunctionLibrary { namespace: label, module: guest })
+    } else {
+        Option::None
+    };
+    let start = source.len();
+    source.extend(in bytes);
     let provider_range = Cursor { pos: 0, end: library.len() };
     let mut provider = read_module(
         in source.as_slice(),
@@ -287,7 +328,7 @@ pub fn wasm_link_core(
         empty,
         in links.as_slice()
     );
-    let range = Cursor { pos: namespace.end, end: source.len() };
+    let range = Cursor { pos: start, end: source.len() };
     if provider.tables.len() > 0 {
         // A table-only provider has no code that could observe a second
         // image. Transfer the original layout before decoding active
@@ -317,6 +358,7 @@ pub fn wasm_link_core(
         in provider.types.as_slice(),
         in provider.type_values.as_slice(),
         in provider.elements.as_slice(),
+        in secondary,
         false,
         inout aliases
     );
@@ -324,6 +366,7 @@ pub fn wasm_link_core(
         in source.as_slice(),
         inout module,
         in provider,
+        in secondary,
         in aliases.as_slice()
     );
     let storage = open_storage(in source.as_slice(), inout module, in program, inout mem, budget);
@@ -455,6 +498,7 @@ pub fn wasm_install_elements(
         in types.as_slice(),
         in bytes[0..0],
         in image.as_slice(),
+        in Option::None,
         false,
         inout aliases
     );
@@ -463,7 +507,7 @@ pub fn wasm_install_elements(
         || guest.memory
         || guest.imports.len() > 0
         || guest.globals.len() > 0
-        || guest.tags != 0
+        || guest.tags.len() > 0
         || guest.exports.len() > 0
         || guest.storage_exports.tables.len() > 0
         || guest.segments.len() > 0
@@ -625,6 +669,7 @@ pub fn wasm_import_storage(
         in types.as_slice(),
         in bytes[0..0],
         in elements.as_slice(),
+        in Option::None,
         false,
         inout aliases
     );
@@ -719,7 +764,7 @@ pub fn wasm_read_global(in instance: CoreInstance, in export: Str) -> u64 eff [F
                     Option::None => return Fail::raise(LINK_ERROR),
                 };
                 // The live storage is initialized lazily on first execution.
-                return instance.storage.globals.try_get(link.kind).unwrap_or(entry.value);
+                return instance.storage.globals.try_get(entry.slot).unwrap_or(entry.value);
             }
         }
     }

@@ -39,7 +39,7 @@ const ACTIVE_MEMORY: u64 = 2;
 const ACTIVE_TABLE: u64 = 2;
 const MAX_TABLES: u64 = 16;
 pub const MAX_ELEMENTS: u64 = 65536;
-const MAX_GLOBALS: u64 = 4096;
+pub const MAX_GLOBALS: u64 = 4096;
 const MAX_CONSTANT_STACK: u64 = 1024;
 const BINARY_OPERANDS: u64 = 2;
 const TABLE_INITIALIZER: u8 = 0x40;
@@ -76,6 +76,7 @@ const FUNCTION_IMPORT: u8 = 0;
 const TABLE_KIND: u8 = 1;
 const MEMORY_IMPORT: u8 = 2;
 const GLOBAL_KIND: u8 = 3;
+const TAG_KIND: u8 = 4;
 // Function reference kinds encode nullability and a module-local
 // structural type. Ordinary signatures may exceed this reference limit.
 pub const TYPED_FUNC: u8 = 0x80;
@@ -129,6 +130,7 @@ pub copy struct Segment {
 pub copy struct Global {
     kind: u8,
     mutable: bool,
+    slot: u64,
     value: u64
 }
 
@@ -251,6 +253,7 @@ copy struct Limits {
 
 pub struct StorageExports {
     globals: ChunkSeq[Link],
+    tags: ChunkSeq[Link],
     memories: ChunkSeq[Link],
     tables: ChunkSeq[Link],
     live_table: Option[Table],
@@ -262,6 +265,7 @@ pub struct StorageExports {
 pub fn no_exports() -> StorageExports {
     StorageExports {
         globals: ChunkSeq::new[Link](),
+        tags: ChunkSeq::new[Link](),
         memories: ChunkSeq::new[Link](),
         tables: ChunkSeq::new[Link](),
         live_table: Option::None,
@@ -275,7 +279,7 @@ pub struct Module {
     types: ChunkSeq[Signature],
     type_base: u64,
     type_values: ChunkSeq[u8],
-    tags: u64,
+    tags: ChunkSeq[u64],
     declared: ChunkSeq[bool],
     imports: ChunkSeq[u64],
     tables: ChunkSeq[Table],
@@ -295,6 +299,11 @@ pub struct Module {
     memory: bool,
     imported_memory: bool,
     shared_memory: bool
+}
+
+pub struct FunctionLibrary {
+    namespace: Cursor,
+    module: Module
 }
 
 pub fn valtype(in bytes: Slice[u8], inout c: Cursor) -> u8 eff [Fail[u64]] {
@@ -788,6 +797,17 @@ pub fn type_at(in types: Slice[Signature], n: u64) -> Signature eff [Fail[u64]] 
     }
 }
 
+fn tag_type(
+    in bytes: Slice[u8],
+    inout c: Cursor,
+    in types: Slice[Signature]
+) -> u64 eff [Fail[u64]] {
+    require(read(in bytes, inout c) == EXCEPTION_TAG);
+    let sig = type_at(in types, index(in bytes, inout c));
+    require(sig.result == EMPTY);
+    sig.canonical
+}
+
 pub fn same(in data: Slice[u8], a: Cursor, b: Cursor) -> bool {
     let n = a.end -% a.pos;
     if n != b.end -% b.pos {
@@ -932,6 +952,7 @@ pub fn read_module(
         in types.as_slice(),
         in bytes[0..0],
         in elements.as_slice(),
+        in Option::None,
         false,
         inout aliases
     )
@@ -965,6 +986,23 @@ fn import_global(entry: Global, expected: u8, in mapped_types: Slice[u64]) -> u6
     entry.value
 }
 
+fn import_function(
+    in functions: Slice[Function],
+    symbol: u64,
+    expected: Signature,
+    in mapped: Slice[u64]
+) -> Function eff [Fail[u64]] {
+    let mut f = match functions.try_get(symbol) {
+        Option::Some(func) => func,
+        Option::None => return Fail::raise(LINK_ERROR),
+    };
+    if mapped.try_get(f.signature.canonical).unwrap_or(NO_START) != expected.canonical {
+        return Fail::raise(LINK_ERROR);
+    }
+    f.signature = expected;
+    f
+}
+
 fn shift_callbacks(inout globals: ChunkSeq[Global], offset: u64) {
     for i in 0..globals.len() {
         if let Option::Some(mut g) = globals.try_get(i) {
@@ -990,6 +1028,7 @@ pub fn read_linked(
     in provider_types: Slice[Signature],
     in provider_values: Slice[u8],
     in provider_elements: Slice[u64],
+    in secondary: Option[FunctionLibrary],
     checking: bool,
     inout aliases: ChunkSeq[u64]
 ) -> Module eff [Fail[u64]] {
@@ -998,7 +1037,8 @@ pub fn read_linked(
     let mut types = ChunkSeq::new[Signature]();
     let mut type_base: u64 = 0;
     let mut type_values = ChunkSeq::new[u8]();
-    let mut tags: u64 = 0;
+    let mut tags = ChunkSeq::new[u64]();
+    let mut tag_exports = ChunkSeq::new[Link]();
     let mut declared = ChunkSeq::new[bool]();
     let mut imports = ChunkSeq::new[u64]();
     let mut tables = ChunkSeq::new[Table]();
@@ -1061,6 +1101,15 @@ pub fn read_linked(
                 in types.as_slice(),
                 in type_values.as_slice()
             );
+            let extra_types = match secondary {
+                Option::Some(extra) => type_map(
+                    in extra.module.types.as_slice(),
+                    in extra.module.type_values.as_slice(),
+                    in types.as_slice(),
+                    in type_values.as_slice()
+                ),
+                Option::None => ChunkSeq::new[u64](),
+            };
             for i in 0..count {
                 let module = read_name(in bytes, inout section);
                 let field = read_name(in bytes, inout section);
@@ -1079,24 +1128,31 @@ pub fn read_linked(
                         continue;
                     }
                     if !same(in bytes, module, namespace) {
+                        if let Option::Some(extra) = secondary {
+                            if !same(in bytes, module, extra.namespace) {
+                                return Fail::raise(LINK_ERROR);
+                            }
+                            let symbol = find(in bytes, in extra.module.exports.as_slice(), field);
+                            functions.push(import_function(
+                                in extra.module.functions.as_slice(),
+                                symbol,
+                                t,
+                                in extra_types.as_slice()
+                            ));
+                            aliases.push(provider.len() +% symbol);
+                            declared.push(false);
+                            declarations.push(t);
+                            continue;
+                        }
                         return Fail::raise(LINK_ERROR);
                     }
                     let symbol = find(in bytes, in links, field);
                     if provider.len() > 0 {
-                        let mut f = match provider.try_get(symbol) {
-                            Option::Some(func) => func,
-                            Option::None => return Fail::raise(LINK_ERROR),
-                        };
-                        if mapped.try_get(f.signature.canonical).unwrap_or(NO_START)
-                            != t.canonical
-                        {
-                            return Fail::raise(LINK_ERROR);
-                        }
-                        f.signature = t;
+                        functions
+                            .push(import_function(in provider, symbol, t, in mapped.as_slice()));
                         declared.push(false);
                         aliases.push(symbol);
                         declarations.push(t);
-                        functions.push(f);
                         continue;
                     }
                     if symbol == SHARED_MEMORY
@@ -1144,14 +1200,28 @@ pub fn read_linked(
                         elements.extend(in provider_elements);
                         imported_table = true;
                     }
+                } else if kind == TAG_KIND {
+                    require(tags.len() < MAX_TYPES);
+                    let signature = tag_type(in bytes, inout section, in types.as_slice());
+                    if !checking {
+                        if !same(in bytes, module, namespace) {
+                            return Fail::raise(LINK_ERROR);
+                        }
+                        let slot = find(in bytes, in storage.tags.as_slice(), field);
+                        if mapped.try_get(slot).unwrap_or(NO_START) != signature {
+                            return Fail::raise(LINK_ERROR);
+                        }
+                    }
+                    tags.push(signature);
                 } else if kind == GLOBAL_KIND {
                     let t = value_type(in bytes, inout section, in types.as_slice());
                     let flag = read(in bytes, inout section);
                     require(flag <= MUTABLE);
+                    let mut alias = NO_START;
                     let value = if checking {
                         0
                     } else {
-                        if !same(in bytes, module, namespace) || flag == MUTABLE {
+                        if !same(in bytes, module, namespace) {
                             return Fail::raise(LINK_ERROR);
                         }
                         let slot = find(in bytes, in storage.globals.as_slice(), field);
@@ -1159,9 +1229,17 @@ pub fn read_linked(
                             Option::Some(g) => g,
                             Option::None => return Fail::raise(LINK_ERROR),
                         };
-                        import_global(entry, t, in mapped.as_slice())
+                        if flag == MUTABLE {
+                            if !entry.mutable || !scalar(t) || entry.kind != t {
+                                return Fail::raise(LINK_ERROR);
+                            }
+                            alias = slot;
+                            entry.value
+                        } else {
+                            import_global(entry, t, in mapped.as_slice())
+                        }
                     };
-                    globals.push(Global { kind: t, mutable: flag == MUTABLE, value });
+                    globals.push(Global { kind: t, mutable: flag == MUTABLE, slot: alias, value });
                 } else if kind == MEMORY_IMPORT {
                     shared_memory = same(in bytes, module, namespace);
                     let guest_memory = storage.memories.len() > 0;
@@ -1288,19 +1366,12 @@ pub fn read_linked(
                 } else {
                     scalar_initializer(in bytes, inout section, kind, in globals.as_slice())
                 };
-                globals.push(Global { kind, mutable: flag == MUTABLE, value });
+                globals.push(Global { kind, mutable: flag == MUTABLE, slot: NO_START, value });
             }
         } else if id == TAGS {
-            require(count <= MAX_TYPES);
-            tags = count;
+            require(count <= MAX_TYPES -% tags.len());
             for i in 0..count {
-                require(read(in bytes, inout section) == EXCEPTION_TAG);
-                let sig = type_at(in types.as_slice(), index(in bytes, inout section));
-                require(
-                    sig.arity == 1
-                        && bytes.try_get(sig.params).unwrap_or(EMPTY) == I32
-                        && sig.result == EMPTY
-                );
+                tags.push(tag_type(in bytes, inout section, in types.as_slice()));
             }
         } else if id == EXPORTS {
             require(count <= MAX_EXPORTS);
@@ -1325,6 +1396,9 @@ pub fn read_linked(
                 } else if kind == GLOBAL_KIND {
                     require(slot < globals.len());
                     global_exports.push(Link { name, kind: slot });
+                } else if kind == TAG_KIND {
+                    require(slot < tags.len());
+                    tag_exports.push(Link { name, kind: tags.try_get(slot).unwrap_or(NO_START) });
                 } else {
                     require(kind == MEMORY_IMPORT && memory && slot == 0);
                     memory_exports.push(Link { name, kind: SHARED_MEMORY });
@@ -1460,6 +1534,18 @@ pub fn read_linked(
     }
     require(functions.len() == declarations.len());
     require(!counted || data_count == segments.len());
+    // Mutable imports share the provider's storage even across aliases.
+    // Keep provider-private globals outside the input module's index space.
+    for i in 0..globals.len() {
+        if let Option::Some(mut g) = globals.try_get(i) {
+            g.slot = if g.slot == NO_START {
+                i
+            } else {
+                globals.len() +% g.slot
+            };
+            globals.try_set(i, g);
+        }
+    }
     if !imported_table && storage.tables.len() > 0 {
         return Fail::raise(LINK_ERROR);
     }
@@ -1480,6 +1566,7 @@ pub fn read_linked(
         exports,
         storage_exports: StorageExports {
             globals: global_exports,
+            tags: tag_exports,
             memories: memory_exports,
             tables: table_exports,
             live_table: Option::None,

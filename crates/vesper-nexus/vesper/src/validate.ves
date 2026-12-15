@@ -3,26 +3,27 @@
 // branches whose matching end is only known later in the pass.
 use self::binary::{
     Cursor, read, index, leb, require, INVALID, I32, EMPTY, scalar, reference, FUNCREF, LINK_ERROR,
-    ARRAYREF, I64, F32
+    ARRAYREF
 };
 use self::module::{
     Module, Function, function_at, type_at, cont_type, CONT_REF, NULLABLE_CONT, ref_kind, non_null,
     REF, NULLABLE_REF_TYPE, BOTTOM_REF, YIELD_PAIR, TYPE_INDEX_BITS, CONT_TYPE, table_at,
     value_type, MAX_MODULE_LOCALS, NO_START, ARRAY_TYPE, STRUCT_TYPE, type_map, TYPED_FUNC,
-    NON_NULL_TYPED, TYPE_INDEX_MASK, function_heap_type, subtype, function_ref, MAX_FUNCTIONS
+    NON_NULL_TYPED, TYPE_INDEX_MASK, function_heap_type, subtype, function_ref, MAX_FUNCTIONS,
+    MAX_GLOBALS, FunctionLibrary
 };
 use self::host::{parameter, parameters, result_type};
 use self::float::{conversion, convert_from, convert_to, saturating_opcode};
 use self::ops::{
     MISC_PREFIX, MEM_INIT, DATA_DROP, MEM_COPY, MEM_FILL, TRAP, NOP, BLOCK, LOOP, IF, ELSE, END, BR,
     BR_IF, BR_TABLE, RETURN, CALL, DROP, SELECT, GET, SET, TEE, STORE32, memory_type, MEM_SIZE,
-    MEM_GROW, CONST32, CONST64, F32_CONST, F64_CONST, constant_type, constant, is_unary,
-    CALL_INDIRECT, GLOBAL_GET, GLOBAL_SET, unary_input, unary_output, is_memory, comparison,
-    alignment, binary_type, REF_FUNC, CONT_NEW, SUSPEND, RESUME, SIMD, V128_LOAD, V128_STORE,
-    V128_CONST, I64X2_ADD, LANE_BYTES, VECTOR_BYTES, LOG2_VECTOR, REF_NULL, REF_IS_NULL, TABLE_GET,
-    TABLE_SET, TABLE_GROW, TABLE_SIZE, TABLE_FILL, TABLE_COPY, SELECT_TYPED, TABLE_INIT, ELEM_DROP,
-    REF_EQ, GC_PREFIX, ARRAY_LEN, RETURN_CALL, RETURN_CALL_INDIRECT, CALL_REF, RETURN_CALL_REF,
-    REF_AS_NON_NULL, BR_ON_NULL, BR_ON_NON_NULL
+    MEM_GROW, CONST32, F64_CONST, constant_type, constant, is_unary, CALL_INDIRECT, GLOBAL_GET,
+    GLOBAL_SET, unary_input, unary_output, is_memory, comparison, alignment, binary_type, REF_FUNC,
+    CONT_NEW, SUSPEND, RESUME, SIMD, V128_LOAD, V128_STORE, V128_CONST, I64X2_ADD, LANE_BYTES,
+    VECTOR_BYTES, LOG2_VECTOR, REF_NULL, REF_IS_NULL, TABLE_GET, TABLE_SET, TABLE_GROW, TABLE_SIZE,
+    TABLE_FILL, TABLE_COPY, SELECT_TYPED, TABLE_INIT, ELEM_DROP, REF_EQ, GC_PREFIX, ARRAY_LEN,
+    RETURN_CALL, RETURN_CALL_INDIRECT, CALL_REF, RETURN_CALL_REF, REF_AS_NON_NULL, BR_ON_NULL,
+    BR_ON_NON_NULL
 };
 
 const UNKNOWN: u8 = 0;
@@ -298,13 +299,13 @@ pub fn validate_bodies(
     Program { code, starts }
 }
 
-// The provider has no private mutable state. Keep its validated code at the
-// beginning so internal control-flow offsets remain valid. Private functions
-// are appended only after validation of all consumer indices.
+// The primary library's code keeps its original branch offsets. Append
+// private functions and globals only after validating all consumer indices.
 pub fn link_program(
     in bytes: Slice[u8],
     inout module: Module,
     in provider: Module,
+    in secondary: Option[FunctionLibrary],
     in aliases: Slice[u64]
 ) -> Program eff [Fail[u64]] {
     if provider.imports.len() > 0
@@ -312,21 +313,16 @@ pub fn link_program(
         || (provider.memory && !module.shared_memory)
         || provider.start != NO_START
         || (provider.tables.len() > 0 && provider.functions.len() > 0)
-        || provider.tags != 0
         || provider.segments.len() > 0
         || provider.element_segments.len() > 0
     {
         return Fail::raise(LINK_ERROR);
     }
-    for i in 0..provider.globals.len() {
-        if let Option::Some(g) = provider.globals.try_get(i) {
-            if g.mutable || (!scalar(g.kind) && !subtype(g.kind, FUNCREF)) {
-                return Fail::raise(LINK_ERROR);
-            }
-        }
-    }
+    let global_base = module.globals.len();
+    require(global_base +% provider.globals.len() <= MAX_GLOBALS);
     let mut program = validate(in bytes, in provider);
     let first_private = module.functions.len();
+    require(first_private +% provider.functions.len() <= MAX_FUNCTIONS);
     for i in 0..program.code.len() {
         if let Option::Some(item) = program.code.try_get(i) {
             // Both direct calls and non-null function references address
@@ -335,31 +331,12 @@ pub fn link_program(
                 let mut relocated = item;
                 relocated.arg = item.arg +% first_private;
                 program.code.try_set(i, relocated);
-            } else if item.op == GLOBAL_GET {
-                // Constant loads have the same fuel cost and avoid
-                // aliasing consumer globals. Relocate callbacks as above.
-                let entry = match provider.globals.try_get(item.arg) {
-                    Option::Some(g) => g,
-                    Option::None => return Fail::raise(LINK_ERROR),
-                };
-                let op = if entry.kind == I32 {
-                    CONST32
-                } else if entry.kind == I64 {
-                    CONST64
-                } else if entry.kind == F32 {
-                    F32_CONST
-                } else if subtype(entry.kind, FUNCREF) {
-                    if entry.value == 0 { REF_NULL } else { REF_FUNC }
-                } else {
-                    F64_CONST
-                };
-                let mut literal = instruction(op);
-                literal.arg = if op == REF_FUNC {
-                    entry.value +% first_private
-                } else {
-                    entry.value
-                };
-                program.code.try_set(i, literal);
+            } else if item.op == GLOBAL_GET || item.op == GLOBAL_SET {
+                let mut relocated = item;
+                relocated.arg = item.arg +% global_base;
+                program.code.try_set(i, relocated);
+            } else if item.op == SUSPEND || item.op == RESUME {
+                return Fail::raise(LINK_ERROR);
             }
         }
     }
@@ -368,15 +345,7 @@ pub fn link_program(
     module.locals.extend(in provider.locals.as_slice());
     let mut starts = ChunkSeq::new[u64]();
     for i in 0..aliases.len() {
-        let slot = aliases.try_get(i).unwrap_or(NO_START);
-        let pc = match program.starts.try_get(slot) {
-            Option::Some(pos) => pos,
-            Option::None => return Fail::raise(LINK_ERROR),
-        };
-        starts.push(pc);
-        let mut f = function_at(in module, i);
-        f.base = f.base +% offset;
-        module.functions.try_set(i, f);
+        starts.push(NO_START);
     }
     for i in aliases.len()..first_private {
         starts.push(program.code.len());
@@ -388,6 +357,20 @@ pub fn link_program(
         in module.types.as_slice(),
         in module.type_values.as_slice()
     );
+    for i in 0..provider.globals.len() {
+        if let Option::Some(mut g) = provider.globals.try_get(i) {
+            if !scalar(g.kind) {
+                if g.mutable || !subtype(g.kind, FUNCREF) {
+                    return Fail::raise(LINK_ERROR);
+                }
+                if g.value != 0 {
+                    g.value = g.value +% first_private;
+                }
+            }
+            g.slot = global_base +% i;
+            module.globals.push(g);
+        }
+    }
     for i in 0..provider.functions.len() {
         let mut f = function_at(in provider, i);
         f.base = f.base +% offset;
@@ -398,7 +381,28 @@ pub fn link_program(
     }
     starts.extend(in program.starts.as_slice());
     swap(inout program.starts, inout starts);
+    if let Option::Some(extra) = secondary {
+        append_callbacks(in bytes, in extra.module, inout module, inout program);
+    }
+    // Each import retains its own declared type and points at its
+    // library's validated code and locals, including repeated imports.
+    for i in 0..aliases.len() {
+        let target = first_private +% aliases.try_get(i).unwrap_or(NO_START);
+        let mut f = function_at(in module, i);
+        f.base = function_at(in module, target).base;
+        module.functions.try_set(i, f);
+        let pc = program.starts.try_get(target).unwrap_or(NO_START);
+        require(pc != NO_START);
+        program.starts.try_set(i, pc);
+    }
     program
+}
+
+fn yield_tag(in module: Module, index: u64) eff [Fail[u64]] {
+    let sig = type_at(in module.types.as_slice(), module.tags.try_get(index).unwrap_or(NO_START));
+    require(
+        sig.arity == 1 && module.type_values.try_get(sig.params -% sig.base).unwrap_or(EMPTY) == I32
+    );
 }
 
 fn validate_function(
@@ -600,6 +604,7 @@ fn validate_function(
                 Option::Some(entry) => entry,
                 Option::None => return Fail::raise(INVALID),
             };
+            inst.arg = g.slot;
             if op == GLOBAL_GET {
                 state.values.push(g.kind);
             } else {
@@ -649,7 +654,7 @@ fn validate_function(
             state.values.push(CONT_REF);
         } else if op == SUSPEND {
             inst.arg = index(in bytes, inout c);
-            require(inst.arg < module.tags);
+            yield_tag(in module, inst.arg);
             let _ = take(inout state.values, scope, I32);
         } else if op == RESUME {
             cont_type(in module.types.as_slice(), index(in bytes, inout c));
@@ -659,7 +664,7 @@ fn validate_function(
             if n == 1 {
                 require(read(in bytes, inout c) == ON_LABEL);
                 inst.arg = index(in bytes, inout c);
-                require(inst.arg < module.tags);
+                yield_tag(in module, inst.arg);
                 let target = frame(in state.scopes.as_slice(), index(in bytes, inout c));
                 let opening = code.try_get(target.opener).unwrap_or(instruction(TRAP));
                 require(target.handler && opening.op != LOOP);
