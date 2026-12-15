@@ -1,5 +1,9 @@
 # Manuscript publication checks
 
+## Chapter 1 comparison and continuation (#7802)
+
+**Owner review requested** for the matrix and evidence. With CLI431, replay of the 222 session roots initially rejected a misspelled dependency on `Turn`. After correcting the qualified name, both batches passed in 55.7s with the dependency enforced. `ArenaTurn.lean` covers a single branch and the sealed continuation. Repeat via `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`.
+
 ## Chapter 1 selecting existing destinations (#7802)
 
 **Owner review requested** for the evidence changes. The CLI431 session replay passed 218 roots in two batches (128 and 90) including seven additional kernel-checked declarations and their required dependencies in `ArenaSelect.lean`. The branch preserves the other open targets and the value table. The seal keeps distinct pending rows intact. Repeat through `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`. The full chapter run started on `54277aec8` with CLI509 predates this selection proof.

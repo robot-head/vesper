@@ -14907,6 +14907,8 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [A conditional branch preserves the availability of every other open destination. Switching to one of them leaves space for subsequent instructions and preserves the value table and pending rows.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "untouched_row", "waiting_after", "sealed_space", chapter: 1)],
   [Sealing a block leaves other waiting rows unsealed and free of pending parameters. It preserves the remaining capacity.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "tested", "turn_state", "turn_ready", "advance_ready", chapter: 1)],
+  [The generated immediate comparison, branch and switch agree with their fuel equations. Closing the selected continuation preserves the other waiting rows and all live identifiers.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Session", "argument_at", "pair_at", "exit_operands", "observed_exit", chapter: 1)],
   [On the resulting function, the generated argument reader retrieves the packed value and context from the store. The generated result reader retrieves the same status identifier that the return uses. The three opcodes, store flags and displacement, status bits and block tail are checked together.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Temporaries", "key_value", "key_identity", "sentinel", "no_more", "free_slot", "match_slot", "probe_next", "bounded_lookup", "lookup_exact", chapter: 1)],
