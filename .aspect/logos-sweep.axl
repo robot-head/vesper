@@ -537,12 +537,12 @@ def _little_endian(data):
         value = value * _BYTE_RADIX + byte
     return value
 
-def _symbol_units(obj, label, expected, width):
+def _symbol_units(obj, label, expected, width, binding = _ELF_GLOBAL):
     _require(obj["FileSummary"]["Format"] == expected, "expected ELF format " + expected)
     matches = [s["Symbol"] for s in obj["Symbols"] if s["Symbol"]["Name"]["Name"] == label]
     _require(len(matches) == 1, "expected one symbol " + label)
     symbol = matches[0]
-    _require(symbol["Binding"]["Name"] == _ELF_GLOBAL and symbol["Type"]["Name"] == _ELF_FUNCTION, "expected exported function " + label)
+    _require(symbol["Binding"]["Name"] == binding and symbol["Type"]["Name"] == _ELF_FUNCTION, "expected exported function " + label)
     index = symbol["Section"]["Value"]
     sections = [s["Section"] for s in obj["Sections"]]
     _require(not [s for s in sections if s["Type"]["Name"] in _ELF_RELOCATIONS and s["Info"] == index], "unresolved relocations for " + label)
@@ -605,6 +605,11 @@ def _linked_state(ctx, repository, artifact):
 
 _SWITCH_SOURCE = "crates/vesper-fiber-abi/src/switch.rs"
 _SWITCH_LABEL = "vesper_fiber_switch"
+_START_LABEL = "vesper_fiber_start"
+_START_END = '    ".size ' + _START_LABEL + ', .-' + _START_LABEL + '",'
+_ARM_START_BODY = "macro_rules! aarch64_start_body {\n    () => {\n        concat!("
+_ARM_START_EXPANSION = "aarch64_start_body!(),"
+_ELF_LOCAL = "Local"
 _X86_TARGET = "x86_64-unknown-linux-gnu"
 _X86_FORMAT = "elf64-x86-64"
 _X86_CONFIG = '#[cfg(target_arch = "x86_64")]'
@@ -632,16 +637,22 @@ def _switch_assembly(source, target):
     arm = target == _AARCH64_TARGET
     _require(arm or target == _X86_TARGET, "unknown switch target")
     config = _ARM_CONFIG if arm else _X86_CONFIG
-    block = _unique_body(source, config + _ASM_START, _SWITCH_END)
+    block = _unique_body(source, config + _ASM_START, _START_END)
+    _require(block.count(_SWITCH_END) == 1, "missing end of fiber switch")
     lines = [] if arm else [".intel_syntax noprefix"]
     for raw in block.splitlines():
         line = raw.strip()
-        if arm and line == _ARM_EXPANSION:
+        if line.startswith("//"):
+            continue
+        if arm and line == _ARM_START_EXPANSION:
+            body = _unique_body(source, _ARM_START_BODY, ")\n")
+            lines.append("".join(json.decode("[" + body + "]")))
+        elif arm and line == _ARM_EXPANSION:
             body = _unique_body(source, _ARM_BODY, "        )\n")
             lines.append("".join([_asm_literal(op.strip()) for op in body.splitlines()]))
         else:
             lines.append(_asm_literal(line))
-    lines.append(_asm_literal(_SWITCH_END.strip()))
+    lines.append(_asm_literal(_START_END.strip()))
     return "\n".join(lines) + "\n"
 
 def _runtime_switch(ctx, repository, directory, archive, target, expected, width):
@@ -655,12 +666,18 @@ def _runtime_switch(ctx, repository, directory, archive, target, expected, width
     _run(ctx, repository, ["llvm-ar", "x", "--output", directory, archive, members[0]])
     member = directory + "/" + members[0]
     obj = _read_elf(ctx, repository, member, _ELF_OBJECT)
-    units = _symbol_units(obj, _SWITCH_LABEL, expected, width)
+    units = _trampolines(obj, expected, width)
     linked = directory + "/" + target + ".elf"
     _run(ctx, repository, [_linker(ctx, repository), "--gc-sections", "-e", _SWITCH_LABEL, member, "-o", linked])
     image = _read_elf(ctx, repository, linked, _ELF_IMAGE)
-    _require(_symbol_units(image, _SWITCH_LABEL, expected, width) == units, "linked switch bytes differ for " + target)
+    _require(_trampolines(image, expected, width, _ELF_LOCAL) == units, "linked fiber trampoline bytes differ for " + target)
     return units
+
+def _trampolines(obj, expected, width, start_binding = _ELF_GLOBAL):
+    return {
+        _SWITCH_LABEL: _symbol_units(obj, _SWITCH_LABEL, expected, width),
+        _START_LABEL: _symbol_units(obj, _START_LABEL, expected, width, start_binding),
+    }
 
 def _switch_image(ctx, repository, directory, target):
     source = ctx.std.fs.read_to_string(repository + "/" + _SWITCH_SOURCE)
@@ -669,7 +686,7 @@ def _switch_image(ctx, repository, directory, target):
     _run(ctx, repository, ["llvm-mc", "-triple", target, "-filetype=obj", path + ".s", "-o", path + ".o"])
     obj = _read_elf(ctx, repository, path + ".o", _ELF_OBJECT)
     expected, width = (_ARM_FORMAT, _ARM_INSTRUCTION_BYTES) if target == _AARCH64_TARGET else (_X86_FORMAT, _X86_INSTRUCTION_UNIT)
-    units = _symbol_units(obj, _SWITCH_LABEL, expected, width)
+    units = _trampolines(obj, expected, width)
     runtime = ctx.std.env.var("VESPER_FIBER_ARTIFACTS")
     if runtime:
         archive = runtime + "/" + target + "/debug/libvesper_fiber_abi.rlib"
@@ -921,6 +938,7 @@ _ELF_EXECUTE = "PF_X"
 _ELF_WRITE = "PF_W"
 _ELF_TEXTREL = "TEXTREL"
 _NM_CODE = "T"
+_NM_LOCAL_CODE = "t"
 _NM_FIELDS = 4
 
 def _switch_file_offset(image, expected, address, size):
@@ -950,22 +968,43 @@ def check_fiber_image(ctx, directory, path, arm):
     target, expected, width = (_AARCH64_TARGET, _ARM_FORMAT, _ARM_INSTRUCTION_BYTES) if arm else (_X86_TARGET, _X86_FORMAT, _X86_INSTRUCTION_UNIT)
     units = _switch_image(ctx, repository, directory, target)
     symbols = _run(ctx, repository, ["llvm-nm", "--defined-only", "--print-size", "--format=posix", "--radix=d", path])
-    entries = [line.split() for line in symbols.splitlines() if line.startswith(_SWITCH_LABEL + " ")]
-    _require(len(entries) == 1 and len(entries[0]) == _NM_FIELDS and entries[0][1] == _NM_CODE, "expected one global switch in " + path)
-    _, _, value, length = entries[0]
-    address, size = int(value), int(length)
-    _require(size == width * len(units) and address % width == 0, "bad switch size or alignment")
     images = json.decode(_run(ctx, repository, ["llvm-readobj", "--elf-output-style=JSON", "--file-header", "--program-headers", "--dynamic-table", path]))
     _require(len(images) == 1, "expected one runtime image")
-    offset = _switch_file_offset(images[0], expected, address, size)
+    for label, words in units.items():
+        _check_trampoline(ctx, repository, path, symbols, images[0], expected, label, words, width)
+
+_START_RETURN = _START_LABEL + "_return"
+_X86_UD2_BYTES = 2
+
+def _code_entry(symbols, label):
+    # LLD localizes the hidden startup symbols. GNU ld can retain their
+    # global binding. The exported switch itself must always be global.
+    kinds = [_NM_CODE] if label == _SWITCH_LABEL else [_NM_CODE, _NM_LOCAL_CODE]
+    entries = [line.split() for line in symbols.splitlines() if line.startswith(label + " ")]
+    _require(len(entries) == 1 and len(entries[0]) == _NM_FIELDS and entries[0][1] in kinds, "expected one code symbol " + label)
+    return entries[0]
+
+def _check_start_return(symbols, expected, address, size, kind):
+    _, binding, pc, length = _code_entry(symbols, _START_RETURN)
+    trap_bytes = _ARM_INSTRUCTION_BYTES if expected == _ARM_FORMAT else _X86_UD2_BYTES
+    _require(kind == binding and int(length) == 0 and int(pc) == address + size - trap_bytes,
+             "incorrect fiber start return address")
+
+def _check_trampoline(ctx, repository, path, symbols, image, expected, label, units, width):
+    _, kind, value, length = _code_entry(symbols, label)
+    address, size = int(value), int(length)
+    _require(size == width * len(units) and address % width == 0, "bad switch size or alignment")
+    if label == _START_LABEL:
+        _check_start_return(symbols, expected, address, size, kind)
+    offset = _switch_file_offset(image, expected, address, size)
     raw = _run(ctx, repository, ["od", "-An", "-v", "-tu1", "-j", str(offset), "-N", str(size), path])
     code = [int(byte) for byte in raw.split()]
     _require(len(code) == size, "truncated switch")
     for index, unit in enumerate(units):
         start = index * width
         actual = _little_endian(code[start:start + width])
-        _require(actual == unit, "runtime switch differs at byte " + str(start))
-    _log(ctx, "verified %d bytes of %s in %s at file offset %d" % (size, _SWITCH_LABEL, path, offset))
+        _require(actual == unit, "runtime " + label + " differs at byte " + str(start))
+    _log(ctx, "verified %d bytes of %s in %s at file offset %d" % (size, label, path, offset))
 
 _ARENA_SAMPLE = "tests/fixtures/lean_extract/arena/allocate_once.ves"
 ARENA_PROOF = "tests/fixtures/lean_extract/arena_return.proofs.lean"
@@ -1262,8 +1301,12 @@ def state_exports(ctx, repository, compiler, destination, wasmtime = None):
         _run(ctx, repository, [emulator, image])
         _log(ctx, "executed the five linked AArch64 exports under " + emulator)
     code = ["def " + name + "_code : List UInt32 := " + str(words[name]) for name in _STATE_ARGUMENTS]
-    code.append("def switch_code : List UInt32 := " + str(_switch_image(ctx, repository, root, _AARCH64_TARGET)))
-    code.append("def switch_x86_code : List UInt8 := " + str(_switch_image(ctx, repository, root, _X86_TARGET)))
+    arm = _switch_image(ctx, repository, root, _AARCH64_TARGET)
+    sysv = _switch_image(ctx, repository, root, _X86_TARGET)
+    code.append("def switch_code : List UInt32 := " + str(arm[_SWITCH_LABEL]))
+    code.append("def switch_x86_code : List UInt8 := " + str(sysv[_SWITCH_LABEL]))
+    code.append("def start_code : List UInt32 := " + str(arm[_START_LABEL]))
+    code.append("def start_x86_code : List UInt8 := " + str(sysv[_START_LABEL]))
     frame = _first_frame_words(ctx.std.fs.read_to_string(repository + "/" + _SWITCH_SOURCE))
     code.append("def initial_stack_words : List String := " + json.encode(frame))
     generated = _run(ctx, repository, cli + ["emit", unit, "--emit", "lean"])
@@ -2015,6 +2058,12 @@ def _test_state_abi():
     _test_error(_check_state_abi, "incorrect export inventory", interface)
 
 def _test_switch_mapping():
+    for kind in [_NM_CODE, _NM_LOCAL_CODE]:
+        marker = _START_RETURN + " " + kind + " 108 0"
+        _check_start_return(marker, _X86_FORMAT, 100, 10, kind)
+        _test_error(_check_start_return, "incorrect fiber start return address", marker, _X86_FORMAT, 100, 11, kind)
+        _test_error(_code_entry, "expected one code symbol", marker + "\n" + marker, _START_RETURN)
+    _test_error(_code_entry, "expected one code symbol", _SWITCH_LABEL + " " + _NM_LOCAL_CODE + " 100 10", _SWITCH_LABEL)
     segment = {
         "Type": {"Name": _ELF_LOAD},
         "Flags": {"Flags": [{"Name": _ELF_EXECUTE}]},
@@ -2124,7 +2173,10 @@ def _test(ctx):
         body = _switch_assembly(switch, target)
         _require(_SWITCH_LABEL + ":" in body, "missing switch entry")
         _test_error(_switch_assembly, "ambiguous switch", switch + switch, target)
+        _require(_START_LABEL + ":" in body, "missing fiber start entry")
+        _test_error(_switch_assembly, "missing end", switch.replace(_START_END, ""), target)
         _test_error(_switch_assembly, "missing end", switch.replace(_SWITCH_END, ""), target)
+    _test_error(_switch_assembly, "expected literal", switch.replace(_ARM_START_EXPANSION, "other!(),"), _AARCH64_TARGET)
     _test_error(_switch_assembly, "expected literal", switch.replace(_ARM_EXPANSION, "other!(),"), _AARCH64_TARGET)
     graph = {
         "A": struct(imports = ["B", "external"]),
