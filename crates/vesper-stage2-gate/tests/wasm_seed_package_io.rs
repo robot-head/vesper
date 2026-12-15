@@ -9581,6 +9581,63 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_lexer_entry_profiles_and_preflight() {
+    const STEM: &str = "lexer-entry-profiles";
+    const PROBE: &str = r##"
+use @vesper/front::diag::{diags_new};
+use @vesper/front::lex::{lex, lex_raw, lex_with_limits, lex_spec_with_limits, lex_sugar_with_limits, lex_sugar_raw_with_limits, hard_source_bytes, hard_tokens, hard_diagnostics, token_kind, token_sym};
+use @vesper/front::kinds::{k_error, k_spec_hash, k_backtick, k_eof};
+
+fn rejects(bytes: u64, rows: u64, errors: u64) -> bool {
+    let src = "a".as_bytes();
+    let mut d = diags_new();
+    let t = lex_with_limits(in src, inout d, bytes, rows, errors);
+    t.rejected && !t.limited && t.kind.len() == 0 && t.start.len() == 0
+        && t.sym.len() == 0 && d.code.len() == 1 && d.text.len() > 0
+}
+
+pub fn main() -> u64 {
+    let bytes = hard_source_bytes();
+    let rows = hard_tokens();
+    let errors = hard_diagnostics();
+    if !rejects(bytes +% 1, rows, errors) || !rejects(bytes, rows +% 1, errors)
+        || !rejects(bytes, rows, errors +% 1) || !rejects(bytes, 0, errors)
+        || !rejects(bytes, rows, 0) || !rejects(0, rows, errors) {
+        return 0;
+    }
+    let src = "a".as_bytes();
+    let mut d = diags_new();
+    let accepted = lex_with_limits(in src, inout d, bytes, rows, errors);
+    let plain = lex(in src, inout d);
+    let raw = lex_raw(in src, inout d);
+    if accepted.rejected || accepted.limited || token_sym(in accepted, 0) == 0
+        || token_kind(in accepted, 1) != k_eof() || d.code.len() != 0
+        || token_sym(in plain, 0) != token_sym(in accepted, 0)
+        || raw.sym.len() != 0 || token_kind(in raw, 0) != token_kind(in plain, 0) {
+        return 0;
+    }
+    let hash = "#".as_bytes();
+    let tick = "`".as_bytes();
+    let spec = lex_spec_with_limits(in hash, inout d, 1, 1, 1);
+    let sugar = lex_sugar_with_limits(in tick, inout d, 1, 1, 1);
+    let sugar_raw = lex_sugar_raw_with_limits(in tick, inout d, 1, 1, 1);
+    let mut e = diags_new();
+    let core = lex_with_limits(in tick, inout e, 1, 1, 1);
+    if d.code.len() == 0 && token_kind(in spec, 0) == k_spec_hash()
+        && token_kind(in sugar, 0) == k_backtick() && sugar.sym.len() == 2
+        && token_kind(in sugar_raw, 0) == k_backtick() && sugar_raw.sym.len() == 0
+        && token_kind(in core, 0) == k_error() && e.code.len() == 1
+    { 42 } else { 0 }
+}
+"##;
+    with_large_stack(|| {
+        let package = manifest(STEM, &[], &["front"]);
+        let component = build(STEM, &package, PROBE).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
 fn stage2_lexer_limit_exits_preserve_columns() {
     const STEM: &str = "lexer-limit-exits";
     const PROBE: &str = r#"

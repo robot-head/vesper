@@ -1155,6 +1155,37 @@ unclassified token exhaustion and both sides of the diagnostic limit.
 Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io stage2_lexer_limit_exits_preserve_columns -- --exact`.
 
+## Chapter 1 lexical entry points and preflight (#7802)
+
+**Owner review required for all manuscript and evidence changes.**
+The extraction includes all four bounded entry points and both default
+calls. Because Vesper forbids `Slice` in a function value, the scanner
+import is specialized to the caller’s immutable byte slice. The extractor
+checks the forwarded source and inout diagnostic operands, and rejects
+altered bindings and missing totality reports. The diagnostic formatter
+receives the original failure kind, limit, observed count and retained
+length. Its byte output remains a parameter.
+
+`emitted_preflight` identifies the first failed bound. `rejection_facts`
+proves that the rejected table is empty and one E0003 is appended at
+0..0. `entry_accepted_iff` proves that an overflow while scanning does
+not set the rejection bit. `entry_execution` and `default_tables` connect
+the entry points to the outer loop using the original diagnostic count,
+classification mode, profile and limits. The source length must fit 32
+bits. Other token recognizers, identifier updates and final scanning
+diagnostics still require concrete correspondence.
+
+CLI 170 produced identical optimized and unoptimized equations and
+reports. Lean 4.35.0 focused replay covered 15 claims, 61 required
+dependencies and 14,656 declarations with zero macro markers and only
+`propext`, `Classical.choice` and `Quot.sound`. Reproduce with
+`aspect manuscript test` and the integrated gate
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+The standalone Stage 2 regression passed at every ceiling, each invalid
+configuration boundary and an oversized source, and distinguished
+profile-specific punctuation and raw symbol policies. Reproduce with
+`cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io stage2_lexer_entry_profiles_and_preflight -- --exact`.
+
 ## Chapter 1 grammar certificate decoding (#7802)
 
 **Owner review required for all manuscript and evidence changes.**
