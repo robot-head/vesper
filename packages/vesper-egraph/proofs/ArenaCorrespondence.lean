@@ -924,20 +924,75 @@ theorem scan_exact (sign : ArenaDecl → Bool) (name : UInt32) (ds : List (Optio
       by_cases h : d.name = name <;> cases ok : sign d <;>
         simp [scan, declaration_exact, h, ok, scan_seen, ih, Other]
 
+-- The extracted scan visits one declaration per step, from left to
+-- right. Its remaining count decreases on every successful read. The
+-- initial call always satisfies the no-wrap condition, even at UInt64.max.
+def declarationRows (get : UInt64 → Option ArenaDecl) (start count : Nat) :=
+  (List.range' start count).map (fun i => get i.toUInt64)
+
+theorem scan_rows (get : UInt64 → Option ArenaDecl) (sign : ArenaDecl → Bool)
+    (name : UInt32) (i remaining : UInt64) (seen : Bool)
+    (bound : i.toNat + remaining.toNat < 2^64) :
+    arena_scan (fun k b => arena_declaration sign name b (get k)) i remaining seen =
+      (scan sign name seen (declarationRows get i.toNat remaining.toNat)).getD false := by
+  generalize hn : remaining.toNat = n
+  induction n generalizing i remaining seen with
+  | zero =>
+    have zero := UInt64.toNat_inj.mp (show remaining.toNat = (0 : UInt64).toNat from hn)
+    subst remaining
+    rw [arena_scan]
+    simp [Id.run, pure, bind, declarationRows, scan]
+  | succ n ih =>
+    have nz : remaining ≠ 0 := by intro e; simp [e] at hn
+    have dec : (remaining - 1).toNat = n := by
+      rw [UInt64.toNat_sub_of_le]
+      · simp [hn]
+      · simp [UInt64.le_iff_toNat_le, hn]
+    have inc : (i + 1).toNat = i.toNat + 1 := by
+      rw [UInt64.toNat_add, Nat.mod_eq_of_lt]
+      · rfl
+      · change i.toNat + 1 < 2^64
+        omega
+    have next : (i + 1).toNat + (remaining - 1).toNat < 2^64 := by omega
+    have rows : declarationRows get i.toNat (n + 1) =
+        get i :: declarationRows get (i + 1).toNat n := by
+      simp [declarationRows, List.range'_succ, inc]
+    rw [arena_scan, rows, scan]
+    cases h : arena_declaration sign name seen (get i) with
+    | none => simp [Id.run, pure, bind, nz, h]
+    | some b =>
+      simp [Id.run, pure, bind, nz, h]
+      exact ih _ _ b next dec
+
+theorem emitted_declarations (get : UInt64 → Option ArenaDecl) (sign : ArenaDecl → Bool)
+    (name : UInt32) (count : UInt64) :
+    arena_declarations get sign name count = true ↔
+      scan sign name false (declarationRows get 0 count.toNat) = some true := by
+  change arena_scan (fun k b => arena_declaration sign name b (get k)) 0 count false = true ↔ _
+  rw [scan_rows get sign name 0 count false (by simpa using count.toBitVec.isLt)]
+  change (scan sign name false (declarationRows get 0 count.toNat)).getD false = true ↔ _
+  cases scan sign name false (declarationRows get 0 count.toNat) <;> simp
+
+theorem allocator_unique (get : UInt64 → Option ArenaDecl) (sign : ArenaDecl → Bool)
+    (name : UInt32) (count : UInt64) :
+    arena_declarations get sign name count = true ↔
+      Only sign name (declarationRows get 0 count.toNat) := by
+  rw [emitted_declarations, scan_exact]
+
 theorem resolved_handler (node : UInt32 → ArenaNode) (pat : UInt32 → UInt8)
     (lookup : UInt32 → Option ArenaEffect) (len : UInt32 → UInt64)
     (entry : UInt32 → UInt64 → UInt32) (op : UInt32 → Option ArenaOp)
     (param : UInt32 → Option UInt32) (word : UInt32 → Bool)
     (handler binder : UInt8) (absent id name : UInt32) (e : ArenaEffect)
-    (rows : List (Option ArenaDecl))
+    (get : UInt64 → Option ArenaDecl) (count : UInt64)
     (found : arena_handler node pat lookup len handler binder absent id = some e)
-    (accepted : scan (fun d => arena_signature len entry op param word d name) e.name false rows =
-      some true) :
+    (accepted : arena_declarations get (fun d => arena_signature len entry op param word d name)
+      e.name count = true) :
     Handles node pat lookup len handler binder absent id e ∧
-    ∃ xs d ys, rows = xs ++ some d :: ys ∧ d.name = e.name ∧
+    ∃ xs d ys, declarationRows get 0 count.toNat = xs ++ some d :: ys ∧ d.name = e.name ∧
       Signature len entry op param word d name ∧
       ∀ row ∈ xs ++ ys, Other e.name row := by
-  obtain ⟨xs, d, ys, eq, before, same, ok, after⟩ := (scan_exact ..).mp accepted
+  obtain ⟨xs, d, ys, eq, before, same, ok, after⟩ := (allocator_unique ..).mp accepted
   refine ⟨(handler_exact ..).mp found, xs, d, ys, eq, same, (signature_exact ..).mp ok, ?_⟩
   intro row h
   exact (List.mem_append.mp h).elim (before row) (after row)

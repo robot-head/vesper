@@ -144,8 +144,10 @@ fn tail_arena_witness_checks_the_extracted_bump() {
     const PROBE: &str = r#"
 use @vesper/egraph::arena::{
     ArenaRequest, ArenaBump, ArenaPattern, ArenaNode, ArenaLiteral, ArenaSyntax, BYTE_ALIGNMENT,
+    arena_space, arena_stage, arena_rollback, arena_commit,
+    ArenaList, ArenaArgument, ArenaBinder, arena_length, arena_entry, arena_argument, arena_binding,
     ArenaEffect, ArenaDecl, ArenaOp, arena_operators, arena_handler, arena_signature, arena_declaration,
-    arena_word, check_arena_bump, check_arena_install, check_arena_pattern
+    arena_declarations, arena_word, check_arena_bump, check_arena_install, check_arena_pattern
 };
 use @vesper/egraph::tail_arena::{fuse_tail_arena};
 
@@ -182,6 +184,126 @@ fn resolution(decl: ArenaDecl, seen: bool, operation: u32, input: u32, result: u
         Some(next) => next,
         None => false,
     }
+}
+
+fn update_probe() -> bool {
+    let mut nodes = ChunkSeq::new[ArenaNode]();
+    let mut values = ChunkSeq::new[ArenaLiteral]();
+    let head = ArenaNode {
+        kind: 16, a: 1, b: 2, c: 3, d: 4, e: 5, start: 6, end: 7
+    };
+    nodes.push(head);
+    nodes.push(head);
+    let absent: u32 = 4294967295;
+    if !arena_space(4294967290, 4294967293, absent)
+        || arena_space(4294967291, 0, absent)
+        || arena_space(0, 4294967294, absent)
+        || arena_space(18446744073709551615, 0, absent)
+        || arena_space(0, 18446744073709551615, absent)
+    {
+        return false;
+    }
+    let request = ArenaRequest {
+        handler: 0, token: 2, cursor: 10, limit: 13, alignment: 1, bytes: 3
+    };
+    let bump = match fuse_tail_arena(in request) {
+        Some(b) => b,
+        None => return false,
+    };
+    let (state, body) = arena_stage[ArenaNode, ArenaLiteral](
+        inout nodes, inout values, in |e| e, in |lit| lit, head, head, head, head, 1, in bump
+    );
+    let answer: u32 = 5;
+    let wrong_id = arena_commit[ArenaNode](
+        inout nodes, in |e| e, head, 1, state, body, in request, in bump, 10, 13
+    );
+    let wrong_state = arena_commit[ArenaNode](
+        inout nodes, in |e| e, head, 0, state, body, in request, in bump, 10, 14
+    );
+    arena_rollback[ArenaNode, ArenaLiteral](inout nodes, inout values, 2, 0);
+    let unchanged = nodes.len() == 2 && nodes.try_get(0).unwrap_or(head).d == 4
+        && values.len() == 0;
+    let (next_state, next_body) = arena_stage[ArenaNode, ArenaLiteral](
+        inout nodes, inout values, in |e| e, in |lit| lit, head, head, head, head, 1, in bump
+    );
+    if next_state != state || next_body != body { return false; }
+    let accepted = arena_commit[ArenaNode](
+        inout nodes, in |e| e, head, 0, state, body, in request, in bump, 10, 13
+    );
+    let now = nodes.try_get(0).unwrap_or(head);
+    let missing = ArenaLiteral { kind: 0, neg: true, bits: 0, hi: 1 };
+    !wrong_id && !wrong_state && unchanged && accepted
+        && nodes.len() == 7 && values.len() == 2
+        && state == 3 && body == 6
+        && now.c == state && now.d == body && now.b == 2 && now.e == 5
+        && nodes.try_get(1).unwrap_or(head).d == 4
+        && nodes.try_get(2).unwrap_or(head).a == 0
+        && nodes.try_get(3).unwrap_or(head).b == 2
+        && nodes.try_get(4).unwrap_or(head).a == 1
+        && nodes.try_get(5).unwrap_or(head).b == 4
+        && nodes.try_get(6).unwrap_or(head).b == answer
+        && values.try_get(0).unwrap_or(missing).bits == 13
+        && values.try_get(1).unwrap_or(missing).bits == 10
+}
+
+fn list_probe() -> bool {
+    let mut spans = ChunkSeq::new[ArenaList]();
+    spans.push(ArenaList { first: 0, len: 1 });
+    spans.push(ArenaList { first: 1, len: 1 });
+    spans.push(ArenaList { first: 4294967295, len: 2 });
+    let mut pool = ChunkSeq::new[u32]();
+    pool.push(10);
+    pool.push(11);
+    let absent: u32 = 4294967295;
+    let mut args = ChunkSeq::new[ArenaArgument]();
+    args.push(ArenaArgument { explicit: false, projections: 0, expr: 7 });
+    args.push(ArenaArgument { explicit: true, projections: 0, expr: 8 });
+    args.push(ArenaArgument { explicit: false, projections: 1, expr: 9 });
+    let mut names = ChunkSeq::new[ArenaBinder]();
+    names.push(ArenaBinder { kind: 2, name: 19 });
+    arena_length[ArenaList](in spans, in |r| r, 1) == 1
+        && arena_length[ArenaList](in spans, in |r| r, 3) == 0
+        && arena_entry[ArenaList](in spans, in pool, in |r| r, absent, 0, 0) == 10
+        && arena_entry[ArenaList](in spans, in pool, in |r| r, absent, 0, 1) == absent
+        && arena_entry[ArenaList](in spans, in pool, in |r| r, absent, 1, 0) == 11
+        && arena_entry[ArenaList](in spans, in pool, in |r| r, absent, 2, 1) == absent
+        && arena_entry[ArenaList](in spans, in pool, in |r| r, absent, 1, 18446744073709551615) == absent
+        && arena_argument[ArenaArgument](in args, in |r| r, in |i| widen_u64(i), absent, 0) == 7
+        && arena_argument[ArenaArgument](in args, in |r| r, in |i| widen_u64(i), absent, 1) == absent
+        && arena_argument[ArenaArgument](in args, in |r| r, in |i| widen_u64(i), absent, 2) == absent
+        && arena_binding[ArenaBinder](in names, in |r| r, 2, absent, 0) == 19
+        && arena_binding[ArenaBinder](in names, in |r| r, 3, absent, 0) == absent
+        && arena_binding[ArenaBinder](in names, in |r| r, 2, absent, 1) == absent
+}
+
+fn scan_row(i: u64, hit: u64, extra: u64, invalid: u64, unavailable: u64) -> Option[ArenaDecl] {
+    if i == unavailable {
+        None
+    } else {
+        let name = if i == hit || i == extra { 1u32 } else { 0u32 };
+        Some(ArenaDecl { name, linear: i != invalid, generics: 0, ops: 0 })
+    }
+}
+
+fn declaration_scan(n: u64, hit: u64, extra: u64, invalid: u64, unavailable: u64) -> bool {
+    arena_declarations(
+        in |i| scan_row(i, hit, extra, invalid, unavailable),
+        in |d| d.linear,
+        1,
+        n
+    )
+}
+
+fn scan_probe() -> bool {
+    declaration_scan(1, 0, 1, 1, 1)
+        && !declaration_scan(0, 0, 0, 0, 0)
+        && !declaration_scan(1, 0, 1, 0, 1)
+        && !declaration_scan(3, 1, 2, 3, 3)
+        && !declaration_scan(3, 1, 3, 3, 2)
+        && !declaration_scan(3, 1, 3, 3, 0)
+        && !declaration_scan(3, 3, 3, 3, 3)
+        && declaration_scan(3, 1, 3, 3, 3)
+        && declaration_scan(1000000, 999999, 1000000, 1000000, 1000000)
 }
 
 fn operator_probe() -> bool {
@@ -316,7 +438,7 @@ fn case(cursor: u64, limit: u64, alignment: u64, bytes: u64, accept: bool, addre
 
 pub fn main() -> u64 {
     let last: u64 = 18446744073709551615;
-    if bindings() && handler_probe() && operator_probe()
+    if bindings() && handler_probe() && operator_probe() && list_probe() && scan_probe() && update_probe()
         && word_probe(false, 0, 3, 1)
         && !word_probe(true, 0, 3, 1)
         && !word_probe(false, 1, 3, 1)
@@ -338,7 +460,14 @@ pub fn main() -> u64 {
     with_large_stack(|| {
         let stem = "tail-arena";
         let component = build(stem, &manifest(stem, &[], &["egraph"]), PROBE).unwrap();
-        assert_eq!(run(&component, &Ctx::default()).unwrap(), 0);
+        // Include the million-row declaration scan with its indirect callback.
+        const SCAN_ROWS: u64 = 1_000_000;
+        const FUEL_PER_ROW: u64 = 1_500;
+        let ctx = Ctx {
+            fuel: Some(SCAN_ROWS * FUEL_PER_ROW),
+            ..Ctx::default()
+        };
+        assert_eq!(run(&component, &ctx).unwrap(), 0);
     });
 }
 
@@ -8232,6 +8361,54 @@ linear struct W { g: A[u64] }
 pub fn main() -> u64 { 42 }
 "#;
         let component = build_std(STEM, &[], shadow);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
+fn stage2_modal_package_crossings_follow_free_functions() {
+    const STEM: &str = "modal-package-calls";
+    const MISMATCH: &str = "E1596";
+    const CALL: &str = r#"
+fn call(in x: u64 @ pinned) -> u64 { useit(in x) }
+pub fn main() -> u64 { let n = 1; call(in n) }
+"#;
+    const PORTABLE: &str = "pub fn useit(in n: u64 @ portable) -> u64 { 42 }";
+    const PINNED: &str = "pub fn useit(in n: u64 @ pinned) -> u64 { 42 }";
+    const METHOD: &str = r#"
+copy struct Pair { n: u64 }
+impl Pair { fn useit(in n: u64 @ pinned) -> u64 { 1 } }
+"#;
+    with_large_stack(|| {
+        // An impl method in the function arena must neither hide a
+        // mismatch nor impose its own contract on an unrelated call.
+        let shadow = format!("{METHOD}\n{PORTABLE}\n{CALL}");
+        for src in [
+            format!("{PORTABLE}\n{CALL}"),
+            shadow.clone(),
+            shadow
+                .replace("pinned", "contended")
+                .replace("portable", "uncontended"),
+        ] {
+            let error = build(STEM, &manifest(STEM, &[], &[]), &src).unwrap_err();
+            assert!(error.contains(MISMATCH), "{src}: {error}");
+        }
+        let unrelated = METHOD.replace("pinned", "portable");
+        let src = format!("{unrelated}\n{PINNED}\n{CALL}");
+        let component = build_std(STEM, &[], &src);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+
+        // Resolve the same crossing after module assembly renames the callee.
+        let dir = fresh(STEM);
+        let src = format!("use self::library::{{useit}};\n{CALL}");
+        write_probe(&dir.join("wrap"), &manifest(STEM, &[], &[]), &src);
+        let library = dir.join("wrap/src/library.ves");
+        std::fs::write(&library, PORTABLE).unwrap();
+        let error = build_dir(&dir).unwrap_err();
+        assert!(error.contains(MISMATCH), "{error}");
+        std::fs::write(library, PINNED).unwrap();
+        let component = build_dir(&dir).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
     });
 }
