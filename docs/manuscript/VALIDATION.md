@@ -2,6 +2,19 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 instructions before resume (#7802)
+
+**Owner review requested** for the matrix and review records. Item 10
+remains partial. The arithmetic group in `aspect manuscript chapter-one`
+passed focused replay for 25 new theorems and 119 required dependencies.
+The auditor replayed 17,233 declarations with no markers and only
+`propext`, `Quot.sound` and `Classical.choice`. Extraction with and
+without optimization passed 57 controls. `clauses_total` extends the
+direct result below to finite sequences of valid single-result,
+non-terminating instructions. It derives frame preservation at each
+step. It still needs the SSA valuation at transfer and its machine
+implementation.
+
 ## Chapter 1 slot reuse and ready histories (#7802)
 
 **Owner review requested** for the new evidence rows and both records.
