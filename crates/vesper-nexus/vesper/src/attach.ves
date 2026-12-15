@@ -1,0 +1,134 @@
+// Link a new module to the running owner. Each module sees only its
+// declared imports. The compiled functions share a program, stack and
+// fuel budget, and mutable imports refer to the owner's live globals.
+use self::{CoreInstance};
+use self::binary::{Cursor, LINK_ERROR, MAX_BINARY, FUNCREF, named};
+use self::machine::{prepare_storage};
+use self::module::{Link, MAX_GLOBALS, MAX_EXPORTS, NO_START, no_exports, read_linked, subtype};
+use self::validate::{append_callbacks, attached_global};
+
+pub copy struct MemberExport {
+    member: u64,
+    symbol: Link,
+    global: bool
+}
+
+pub fn member_slot(
+    in instance: CoreInstance,
+    member: u64,
+    in export: Str,
+    global: bool
+) -> u64 eff [Fail[u64]] {
+    for i in 0..instance.members.len() {
+        if let Option::Some(entry) = instance.members.try_get(i) {
+            if entry.member == member
+                && entry.global == global
+                && named(in instance.source.as_slice(), entry.symbol.name, in export)
+            {
+                return entry.symbol.kind;
+            }
+        }
+    }
+    Fail::raise(LINK_ERROR)
+}
+
+fn publish(
+    inout exports: ChunkSeq[MemberExport],
+    member: u64,
+    in links: Slice[Link],
+    offset: u64,
+    global: bool
+) {
+    for i in 0..links.len() {
+        if let Option::Some(mut symbol) = links.try_get(i) {
+            symbol.kind = symbol.kind +% offset;
+            exports.push(MemberExport { member, symbol, global });
+        }
+    }
+}
+
+pub fn attach(inout owner: CoreInstance, in name: Str, in bytes: Slice[u8]) -> u64 eff [Fail[u64]] {
+    let width = name.as_bytes().len();
+    if owner.attached
+        || owner.module.imports.len() > 0
+        || width == 0
+        || owner.source.len() +% width +% bytes.len() > MAX_BINARY
+    {
+        return Fail::raise(LINK_ERROR);
+    }
+    let mut source = ChunkSeq::new[u8]();
+    source.extend(in owner.source.as_slice());
+    let namespace = Cursor { pos: source.len(), end: source.len() +% width };
+    source.extend(in name.as_bytes());
+    source.extend(in bytes);
+    let range = Cursor { pos: namespace.end, end: source.len() };
+    let mut supplied = no_exports();
+    supplied.globals.extend(in owner.module.storage_exports.globals.as_slice());
+    let elements = ChunkSeq::new[u64]();
+    let mut aliases = ChunkSeq::new[u64]();
+    let guest = read_linked(
+        in source.as_slice(),
+        range,
+        0,
+        namespace,
+        in owner.module.exports.as_slice(),
+        in owner.module.functions.as_slice(),
+        in supplied,
+        in owner.module.globals.as_slice(),
+        in owner.module.types.as_slice(),
+        in owner.module.type_values.as_slice(),
+        in elements.as_slice(),
+        in Option::None,
+        false,
+        inout aliases
+    );
+    let first = owner.module.functions.len();
+    let base = owner.module.globals.len();
+    let added = guest.exports.len() +% guest.storage_exports.globals.len();
+    if guest.start != NO_START
+        || guest.memory
+        || guest.tables.len() > 0
+        || guest.tags.len() > 0
+        || guest.segments.len() > 0
+        || base +% guest.globals.len() > MAX_GLOBALS
+        || owner.members.len() +% added > MAX_EXPORTS
+    {
+        return Fail::raise(LINK_ERROR);
+    }
+    prepare_storage(in owner.module, inout owner.storage);
+    append_callbacks(
+        in source.as_slice(),
+        in guest,
+        in aliases.as_slice(),
+        inout owner.module,
+        inout owner.program
+    );
+    for i in 0..guest.globals.len() {
+        if let Option::Some(mut g) = guest.globals.try_get(i) {
+            g.slot = attached_global(g.slot, guest.globals.len(), base);
+            // The reader places references to provider functions after
+            // guest functions. Here the provider is already at the front.
+            if g.value != 0 && subtype(g.kind, FUNCREF) {
+                g.value = if g.value > guest.functions.len() {
+                    g.value -% guest.functions.len()
+                } else {
+                    first +% g.value
+                };
+            }
+            owner.module.globals.push(g);
+            owner.storage.globals.push(g.value);
+        }
+    }
+    // Each attached binary occupies a disjoint range in the source.
+    // Its starting offset is stable as later modules are appended.
+    publish(inout owner.members, range.pos, in guest.exports.as_slice(), first, false);
+    publish(
+        inout owner.members,
+        range.pos,
+        in guest.storage_exports.globals.as_slice(),
+        base,
+        true
+    );
+    swap(inout owner.source, inout source);
+    range.pos
+}

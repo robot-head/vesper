@@ -3,6 +3,7 @@
 // @export abi 3
 use self::binary::{Cursor, CONFIG, LINK_ERROR, BATCH_ACTIVE, MAX_BINARY, named, FUNCREF, EXTERNREF};
 use self::ops::{REF_FUNC};
+use self::attach::{MemberExport, attach, member_slot};
 use self::component::{link};
 use self::machine::{
     execute, arena, drain, check_entry, resume_guest, START_AND_CALL, START_ONLY, CALL_ONLY,
@@ -192,6 +193,7 @@ fn run_core(
 
 pub struct CoreInstance {
     storage: Storage,
+    members: ChunkSeq[MemberExport],
     source: ChunkSeq[u8],
     module: Module,
     program: Program,
@@ -259,7 +261,15 @@ pub fn wasm_open_core(
     let storage = open_storage(in bytes, inout module, in program, inout mem, budget);
     let mut source = ChunkSeq::new[u8]();
     source.extend(in bytes);
-    CoreInstance { storage, source, module, program, memory_size: mem.len(), attached: false }
+    CoreInstance {
+        storage,
+        members: ChunkSeq::new[MemberExport](),
+        source,
+        module,
+        program,
+        memory_size: mem.len(),
+        attached: false
+    }
 }
 
 pub fn wasm_link_core(
@@ -370,7 +380,15 @@ pub fn wasm_link_libraries(
         in aliases.as_slice()
     );
     let storage = open_storage(in source.as_slice(), inout module, in program, inout mem, budget);
-    CoreInstance { storage, source, module, program, memory_size: mem.len(), attached: false }
+    CoreInstance {
+        storage,
+        members: ChunkSeq::new[MemberExport](),
+        source,
+        module,
+        program,
+        memory_size: mem.len(),
+        attached: false
+    }
 }
 
 fn exports_memory(in owner: CoreInstance) -> bool {
@@ -378,7 +396,7 @@ fn exports_memory(in owner: CoreInstance) -> bool {
 }
 
 pub fn wasm_share_memory(inout owner: CoreInstance) -> CoreStore eff [Fail[u64]] {
-    if owner.attached || !exports_memory(in owner) {
+    if owner.attached || owner.members.len() > 0 || !exports_memory(in owner) {
         return Fail::raise(LINK_ERROR);
     }
     let visible = if owner.storage.ready {
@@ -516,7 +534,13 @@ pub fn wasm_install_elements(
         Fail::raise(LINK_ERROR);
     }
     let first = owner.module.functions.len();
-    append_callbacks(in source.as_slice(), in guest, inout owner.module, inout owner.program);
+    append_callbacks(
+        in source.as_slice(),
+        in guest,
+        in aliases.as_slice(),
+        inout owner.module,
+        inout owner.program
+    );
     for i in 0..table.size {
         let value = guest.elements.try_get(i).unwrap_or(UNTOUCHED_ELEMENT);
         if value != UNTOUCHED_ELEMENT {
@@ -529,6 +553,7 @@ pub fn wasm_install_elements(
 
 pub fn wasm_share_table(inout owner: CoreInstance) -> CoreStore eff [Fail[u64]] {
     if owner.attached
+        || owner.members.len() > 0
         || !exports_table(in owner)
         || !shareable_table(in owner.module, in owner.program)
     {
@@ -707,7 +732,15 @@ pub fn wasm_import_storage(
     if status != 0 {
         return Fail::raise(status);
     }
-    CoreInstance { storage, source, module, program, memory_size: mem.len(), attached: true }
+    CoreInstance {
+        storage,
+        members: ChunkSeq::new[MemberExport](),
+        source,
+        module,
+        program,
+        memory_size: mem.len(),
+        attached: true
+    }
 }
 
 fn open_storage(
@@ -755,6 +788,27 @@ fn start_module(
     0
 }
 
+pub fn wasm_attach_core(
+    inout owner: CoreInstance,
+    in name: Str,
+    in bytes: Slice[u8]
+) -> u64 eff [Fail[u64]] {
+    attach(inout owner, in name, in bytes)
+}
+
+pub fn wasm_read_member(
+    in instance: CoreInstance,
+    member: u64,
+    in export: Str
+) -> u64 eff [Fail[u64]] {
+    let slot = member_slot(in instance, member, in export, true);
+    let entry = match instance.module.globals.try_get(slot) {
+        Option::Some(g) => g,
+        Option::None => return Fail::raise(LINK_ERROR),
+    };
+    instance.storage.globals.try_get(entry.slot).unwrap_or(entry.value)
+}
+
 pub fn wasm_read_global(in instance: CoreInstance, in export: Str) -> u64 eff [Fail[u64]] {
     for i in 0..instance.module.storage_exports.globals.len() {
         if let Option::Some(link) = instance.module.storage_exports.globals.try_get(i) {
@@ -782,7 +836,22 @@ pub fn wasm_invoke(
     if instance.attached {
         return WasmRun { status: LINK_ERROR, value: 0, consumed: 0 };
     }
-    invoke(inout instance, in export, in args, inout mem, budget, inout results)
+    invoke(inout instance, 0, in export, in args, inout mem, budget, inout results)
+}
+
+pub fn wasm_invoke_member(
+    inout instance: CoreInstance,
+    member: u64,
+    in export: Str,
+    in args: Slice[u64],
+    inout mem: Slice[u8],
+    budget: u64,
+    inout results: Slice[u64]
+) -> WasmRun {
+    if instance.attached || member == 0 {
+        return WasmRun { status: LINK_ERROR, value: 0, consumed: 0 };
+    }
+    invoke(inout instance, member, in export, in args, inout mem, budget, inout results)
 }
 
 pub fn wasm_invoke_shared(
@@ -805,7 +874,7 @@ pub fn wasm_invoke_shared(
     } else {
         instance.module.storage_exports.initial = shared.visible;
     }
-    let run = invoke(inout instance, in export, in args, inout mem, budget, inout results);
+    let run = invoke(inout instance, 0, in export, in args, inout mem, budget, inout results);
     if table {
         swap(inout instance.storage.tables, inout shared.tables);
     } else if instance.storage.ready {
@@ -816,6 +885,7 @@ pub fn wasm_invoke_shared(
 
 fn invoke(
     inout instance: CoreInstance,
+    member: u64,
     in export: Str,
     in args: Slice[u64],
     inout mem: Slice[u8],
@@ -826,7 +896,11 @@ fn invoke(
         if mem.len() != instance.memory_size {
             Fail::raise(LINK_ERROR);
         }
-        let index = lookup(in instance.source.as_slice(), in instance.module, in export);
+        let index = if member == 0 {
+            lookup(in instance.source.as_slice(), in instance.module, in export)
+        } else {
+            member_slot(in instance, member, in export, false)
+        };
         instance.module.entry = index;
         launch_core(
             in instance.source.as_slice(),
