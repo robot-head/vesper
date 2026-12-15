@@ -142,12 +142,21 @@ def _wal_listing(source):
     return (start + body).strip()
 
 _STATE_MODULE = "StateExports"
+_ARENA_SOURCE = "packages/vesper-egraph/src/arena.ves"
 _GENERATED = {
     _STATE_MODULE: struct(source = STATE_FIXTURE, module = "StateExtracted", proof = STATE_PROOF),
     _WAL_PROOF: struct(source = _WAL_SOURCE, module = _WAL_EXTRACTION, proof = "examples/wal/WalCorrespondence.lean"),
     "ArenaCorrespondence": struct(
-        source = "packages/vesper-egraph/src/arena.ves", module = "ArenaExtracted",
+        source = _ARENA_SOURCE, module = "ArenaExtracted",
         proof = "packages/vesper-egraph/proofs/ArenaCorrespondence.lean",
+    ),
+    "UpdateCorrespondence": struct(
+        source = "packages/vesper-check-diagnostics/src/update_transfer.ves", module = "UpdateExtracted",
+        proof = "packages/vesper-check-diagnostics/UpdateCorrespondence.lean",
+    ),
+    "ElementCorrespondence": struct(
+        source = "packages/vesper-wasm-backend/src/element_code.ves", module = "ElementExtracted",
+        proof = "packages/vesper-wasm-backend/proofs/ElementCorrespondence.lean",
     ),
     "CutCorrespondence": struct(
         source = "packages/vesper-stage2/src/cut_transfer.ves", module = "CutExtracted",
@@ -170,10 +179,15 @@ _GENERATED = {
 def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
     if spec.source == STATE_FIXTURE:
         return state_exports(ctx, root, vesper, artifacts, wasmtime)
-    argv = ["emit", "--emit", "lean", spec.source]
-    if wasmtime:
-        return capture(ctx, wasmtime, ["run", "--dir", ".", vesper] + argv, root)
-    return capture(ctx, vesper, argv, root)
+    tool = wasmtime if wasmtime else vesper
+    argv = (["run", "--dir", ".", vesper] if wasmtime else []) + ["emit", "--emit", "lean", spec.source]
+    generated = capture(ctx, tool, argv, root)
+    if spec.source == _ARENA_SOURCE:
+        # The dynamic operation and the checker share one audited module.
+        # If optimization changes it, require a separate correspondence proof.
+        original = capture(ctx, tool, argv + ["--no-opt"], root)
+        _require(original == generated, "The original arena extraction differs from the audited module")
+    return generated
 
 def _compile_sources(ctx, root, audits, lean, vesper, wasmtime = None):
     artifacts = scratch_dir(ctx, "manuscript-lean-")
@@ -578,6 +592,8 @@ _WAL_MODEL_THEOREMS = ["Vesper.WalSafety.SingleSlot." + name for name in ["crc_c
 _FIELD_MOVES = "Vesper.MetatheoryUnified.FieldMoves."
 _LL_PROOFS = "Vesper.GrammarNonMalleability.LL."
 _WORKER = "Vesper.FiberLease.Worker."
+_UPDATE = "Vesper.UpdateCorrespondence."
+_ELEMENT = "Vesper.ElementCorrespondence."
 _CUT = "Vesper.CutCorrespondence."
 _CUT_DECISIONS = ["Vesper.cut_edges", "Vesper.both_tests", "Vesper.remaining_arm", "Vesper.follow_cut"]
 _LINEAR = "Vesper.LinearCorrespondence."
@@ -714,6 +730,15 @@ _DEPENDENCIES = {
         for name, extra in {
             "check_exact": [],
             "candidate_exact": [],
+            "dispatch_exact": ["Vesper.dispatch_arena", "Vesper.instMonadHandlerCPS"],
+            "dispatched_bump": [
+                "Vesper.ArenaCorrespondence.dispatch_exact", "Vesper.ArenaCorrespondence.aligned",
+                "Vesper.ArenaCorrespondence.candidate_exact",
+            ],
+            "dynamic_sequence": [
+                "Vesper.ArenaCorrespondence.dispatch_exact", "Vesper.ArenaCorrespondence.prelude_fusion",
+                "Vesper.ArenaCorrespondence.rejected_exhaustion", "Vesper.dispatch_arena",
+            ],
             "selected_clause": ["Vesper.ArenaCorrespondence.check_exact"],
             "install_exact": ["Vesper.check_arena_install", "Vesper.ArenaCorrespondence.check_exact"],
             "installed_source": [
@@ -735,6 +760,71 @@ _DEPENDENCIES = {
             "emitted_fusion": ["Vesper.HandlerGrades.extract", "Vesper.HandlerGrades.arena"],
         }.items()
     },
+    "UpdateCorrespondence": {
+        _UPDATE + "version_iff": ["Vesper.update_same_version"],
+        _UPDATE + "prefix_check": ["Vesper.update_shared_prefix"],
+        _UPDATE + "separate_iff": ["Vesper.update_competes", _UPDATE + "prefix_check"],
+        _UPDATE + "check_iff": [_UPDATE + "separate_iff", _UPDATE + "version_iff"],
+        _UPDATE + "authorized_unique": [_UPDATE + "Authorized"],
+        _UPDATE + "has_owner": [_UPDATE + "Authorized"],
+        _UPDATE + "licensed_compatible": [_UPDATE + "authorized_unique", _UPDATE + "has_owner"],
+        _UPDATE + "call_permissions": [_UPDATE + "check_iff", _UPDATE + "licensed_compatible"],
+        _UPDATE + "unchanged_iff": [_UPDATE + "Writes", "Vesper.StrongUpdate.Graph.Changes"],
+        _UPDATE + "frame_preserved": [_UPDATE + "unchanged_iff"],
+        _UPDATE + "applied": ["Vesper.StrongUpdate.Graph.call_result"],
+        _UPDATE + "obligations_iff": [_UPDATE + "frame_preserved", _UPDATE + "applied"],
+        _UPDATE + "dependent_call": ["Vesper.StrongUpdate.Graph.call_valid_iff", _UPDATE + "obligations_iff", _UPDATE + "call_permissions"],
+        _UPDATE + "stored_word": [_UPDATE + "Stored", _UPDATE + "poolRead"],
+        _UPDATE + "pooled_check": [_UPDATE + "stored_word", _UPDATE + "separate_iff"],
+        _UPDATE + "pooled_loans": [_UPDATE + "pooled_check"],
+        _UPDATE + "path_certificate": [_UPDATE + "verifyPath", _UPDATE + "Accurate"],
+        _UPDATE + "loan_certificate": [_UPDATE + "path_certificate"],
+        _UPDATE + "checked_call": [_UPDATE + "loan_certificate", _UPDATE + "pooled_loans", _UPDATE + "dependent_call"],
+        _UPDATE + "snapshot_havoc": [_UPDATE + "loan_certificate", _UPDATE + "pooled_loans", _UPDATE + "frame_preserved", _UPDATE + "applied"],
+        _UPDATE + "stale_alias_rejected": [_UPDATE + "PostCall", _UPDATE + "Writes"],
+        _UPDATE + "overlapping_write_rejected": [_UPDATE + "check_iff"],
+        _UPDATE + "path_prefix": [_UPDATE + "pathWords", "Vesper.Metatheory.Places.Pre"],
+        _UPDATE + "typed_separation": [_UPDATE + "path_prefix", "Vesper.update_competes", "Vesper.update_shared_prefix"],
+        _UPDATE + "swap_permission": [_UPDATE + "typed_separation", _UPDATE + "pooled_loans", _UPDATE + "version_iff"],
+        _UPDATE + "checked_heap_swap": [
+            _UPDATE + "swap_permission", _UPDATE + "checked_call", "Vesper.TypedPlaceRefinements.paired_lens_lawful",
+            "Vesper.TypedPlaceRefinements.swap_refinement_and_ownership", "Vesper.TypedPlaceRefinements.swap_preserves_every_identity",
+        ],
+        _UPDATE + "checked_swap_step": [
+            _UPDATE + "swap_permission", "Vesper.TypedPlaceRefinements.own_swap_operational_step",
+            "Vesper.TypedPlaceRefinements.frame_swap_matches_lens", "Vesper.TypedPlaceRefinements.swap_preserves_every_identity",
+        ],
+    },
+    "ElementCorrespondence": {
+        _ELEMENT + "stride_exact": ["Vesper.element_stride"],
+        _ELEMENT + "address_emission": ["Vesper.emit_element_address"],
+        _ELEMENT + "memory_emission": ["Vesper.emit_element_memory"],
+        _ELEMENT + "address_decoded": [_ELEMENT + "address_emission"],
+        _ELEMENT + "memory_decoded": [_ELEMENT + "memory_emission"],
+        _ELEMENT + "stride_positive": [_ELEMENT + "stride"],
+        _ELEMENT + "valid_offset": [_ELEMENT + "Fits"],
+        _ELEMENT + "View.bounds": [_ELEMENT + "View"],
+        _ELEMENT + "View.exact": [_ELEMENT + "address_decoded", _ELEMENT + "valid_offset"],
+        _ELEMENT + "indexed": [_ELEMENT + "View.exact"],
+        _ELEMENT + "stride_value": [_ELEMENT + "stepBytes"],
+        _ELEMENT + "request_exact": [_ELEMENT + "indexed", _ELEMENT + "memory_decoded"],
+        _ELEMENT + "request_covered": [_ELEMENT + "request_exact", "Vesper.ScopedMemory.address_exact"],
+        _ELEMENT + "Layout.fits": [_ELEMENT + "stride_value"],
+        _ELEMENT + "issue_covered": [_ELEMENT + "request_covered"],
+        _ELEMENT + "checked_run": [_ELEMENT + "issue_covered"],
+        _ELEMENT + "reschedule_emitted": [
+            "Vesper.element_stride", "Vesper.emit_element_address",
+            "Vesper.emit_element_memory", _ELEMENT + "address_decoded",
+            _ELEMENT + "address_emission", _ELEMENT + "memory_decoded",
+            _ELEMENT + "memory_emission", _ELEMENT + "View.exact",
+            _ELEMENT + "indexed", _ELEMENT + "request_exact",
+            _ELEMENT + "request_covered", _ELEMENT + "issue_covered",
+            _ELEMENT + "checked_run", _ELEMENT + "Layout.fits",
+            "Vesper.ScopedMemory.address_exact", "Vesper.ScopedMemory.Workers.joined_separation",
+            "Vesper.ScopedMemory.Workers.machine_schedules", "Vesper.ScopedMemory.Workers.other_local",
+            "Vesper.ScopedMemory.Workers.schedule_independent",
+        ],
+    },
     "CutCorrespondence": {
         _CUT + "comparisons": ["Vesper.cut_edges"],
         _CUT + "both_truths": ["Vesper.both_tests"],
@@ -750,6 +840,8 @@ _DEPENDENCIES = {
         _CUT + "walk_holds": [_CUT + "graph_valid", _CUT + "walk_valid"],
         _CUT + "accepted_path": [_CUT + "ordered_sound"],
         _CUT + "loan_order": [_CUT + "walk_holds", _CUT + "accepted_path"],
+        _CUT + "checked_common": [_CUT + "accepted_path"],
+        _CUT + "sibling_acceptance": _CUT_DECISIONS + [_CUT + "checked_common", _CUT + "walk_holds"],
         _CUT + "accepted_access": _CUT_DECISIONS + [
             _CUT + "loan_order", "Vesper.ScopedMemory.byte_covered", "Vesper.ScopedMemory.split_access",
         ],
