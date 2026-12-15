@@ -9,8 +9,8 @@ use vesper_nexus::guests::{BLOB_PLUGIN, scenario};
 use vesper_nexus::wit_gen::{MAX_WIT_BYTES, WitGenError, generate};
 #[cfg(not(target_arch = "wasm32"))]
 use vesper_nexus::wit_gen::{
-    WIT_COLLISION, WIT_PARSE, WIT_TOO_LARGE, WIT_UNSUPPORTED, WIT_WORLD, WitBindings, wit_rust,
-    wit_vesper,
+    WIT_COLLISION, WIT_PARSE, WIT_TOO_LARGE, WIT_UNSUPPORTED, WIT_WORLD, WitBindings, wit_bindings,
+    wit_rust, wit_vesper,
 };
 use vesper_nexus::{NexusConfig, NexusEngine, PLUGIN_WIT, PluginError, TenantId, WitHandle};
 
@@ -19,6 +19,11 @@ const HANDLES_WIT: &str = include_str!("wit/handles.wit");
 
 #[cfg(not(target_arch = "wasm32"))]
 fn compare_port(wit: &str, world: &str, expected: &WitBindings) {
+    let combined = wit_bindings(wit.as_bytes(), world).unwrap();
+    let view = combined.as_ref();
+    assert_eq!(view.world().as_slice(), expected.world.as_bytes());
+    assert_eq!(view.vesper().as_slice(), expected.vesper.as_bytes());
+    assert_eq!(view.rust().as_slice(), expected.rust.as_bytes());
     let actual = wit_vesper(wit.as_bytes(), world).unwrap();
     assert_eq!(std::str::from_utf8(&actual).unwrap(), expected.vesper);
     let actual = wit_rust(wit.as_bytes(), world).unwrap();
@@ -286,20 +291,33 @@ fn abba_wit_bindings() {
     for source in SOURCES {
         compare_port(source, "", &generate(source, None).unwrap());
     }
-    let mut ratios = Vec::with_capacity(ROUNDS);
-    for _ in 0..ROUNDS {
-        let first = port();
-        let rust = reference() + reference();
-        let vesper = first + port();
-        ratios.push(vesper.as_secs_f64() / rust.as_secs_f64());
-    }
-    ratios.sort_by(f64::total_cmp);
-    println!(
-        "abba_wit_bindings median={:.3}x range=[{:.3}, {:.3}]",
-        ratios[ROUNDS / 2],
-        ratios[0],
-        ratios[ROUNDS - 1]
-    );
+    let combined = || {
+        let start = Instant::now();
+        for _ in 0..SAMPLES {
+            for source in SOURCES {
+                black_box(wit_bindings(black_box(source.as_bytes()), "").unwrap());
+            }
+        }
+        start.elapsed()
+    };
+    let compare = |name: &str, run: &dyn Fn() -> std::time::Duration| {
+        let mut ratios = Vec::with_capacity(ROUNDS);
+        for _ in 0..ROUNDS {
+            let first = run();
+            let rust = reference() + reference();
+            let vesper = first + run();
+            ratios.push(vesper.as_secs_f64() / rust.as_secs_f64());
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "{name} median={:.3}x range=[{:.3}, {:.3}]",
+            ratios[ROUNDS / 2],
+            ratios[0],
+            ratios[ROUNDS - 1]
+        );
+    };
+    compare("abba_wit_bindings", &port);
+    compare("abba_wit_bindings_combined", &combined);
 }
 
 /// The generated Vesper is one linear `Host` effect, one linear handle
@@ -1749,6 +1767,156 @@ fn wit_semver_rejects_invalid_identifier_sequences() {
     ] {
         let source = format!("package ex:a@{version}; world w {{}}");
         assert!(generate(&source, None).is_err(), "{source}");
+        for emit in [wit_vesper, wit_rust] {
+            assert_eq!(emit(source.as_bytes(), ""), Err(WIT_PARSE), "{source}");
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn combined_bindings_preserve_errors_and_own_independent_texts() {
+    for (source, selector, code) in [
+        ("package a:b; world w {", "", WIT_PARSE),
+        (PLUGIN_WIT, "unknown", WIT_WORLD),
+        (
+            "package a:b; world w { export f: func() -> list<u8>; }",
+            "",
+            WIT_UNSUPPORTED,
+        ),
+        (
+            "package a:b; interface host { resource blob; blob-drop: func(); }
+          world w { import host; }",
+            "",
+            WIT_COLLISION,
+        ),
+    ] {
+        assert_eq!(wit_bindings(source.as_bytes(), selector).unwrap_err(), code);
+    }
+    let oversized = vec![b' '; MAX_WIT_BYTES + 1];
+    assert_eq!(wit_bindings(&oversized, "").unwrap_err(), WIT_TOO_LARGE);
+    let mut source = PLUGIN_WIT.as_bytes().to_vec();
+    let first = wit_bindings(&source, "").unwrap();
+    source.fill(0);
+    let second = wit_bindings(KV_WIT.as_bytes(), "").unwrap();
+    let expected = generate(PLUGIN_WIT, None).unwrap();
+    assert_ne!(
+        first.as_ref().world().as_slice(),
+        second.as_ref().world().as_slice()
+    );
+    assert_eq!(first.as_ref().world().as_slice(), expected.world.as_bytes());
+    assert_eq!(
+        first.as_ref().vesper().as_slice(),
+        expected.vesper.as_bytes()
+    );
+    assert_eq!(first.as_ref().rust().as_slice(), expected.rust.as_bytes());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn inline_dependency_packages_resolve_paths_and_original_link_names() {
+    for source in [
+        "package app:root; world w { import example:api/storage; }
+         package example:api { interface storage { read: func() -> u32; } }",
+        "package app:root; use example:api/storage;
+         package example:api { interface storage { resource row; read: func() -> row; } }
+         world w { import storage; }",
+        "package app:root; world w { import backend; }
+         package example:api@1.2.0 { interface storage { read: func() -> u32; } }
+         use example:api/storage@1.2.0 as backend;",
+        "package app:root; world w { export example:api/public; }
+         package example:api { interface public { read: func() -> u32; } }",
+        "package app:root; interface endpoint { read: func() -> u64; }
+         package example:api { interface endpoint { read: func() -> string; } }
+         world w { import example:api/endpoint; }",
+        "package app:root; world w { include example:api/base with { write as send } }
+         package example:api { world base { import write: func(value: string); } }",
+        "package app:root; world w { import front; }
+         package example:service {
+             use example:types/rows as storage;
+             interface gateway { use storage.{item}; send: func(data: item); }
+         }
+         package example:types { interface rows { record item { value: u32 } } }
+         use example:service/gateway as front;",
+        "package app:root; world w { import client; }
+         interface client { use example:data/types@2.0.0-rc.1+abc.2.{entry}; send: func(v: entry); }
+         package example:data@2.0.0-rc.1+abc.2 {
+             interface types { @since(version = 1.0.0) record entry { x: u64 } }
+         }",
+        "package app:root;
+         world w { include example:api/base; import example:api/storage; }
+         package example:api {
+             interface storage { read: func() -> u32; }
+             world base { import storage; }
+         }",
+        "package app:root; world w { import client; }
+         interface client { use example:data/types@2.0.0.{entry as row}; send: func(v: row); }
+         package example:data@1.0.0 { interface types { record entry { value: u32 } } }
+         package example:data@2.0.0 { interface types { record entry { text: string } } }",
+    ] {
+        let expected = generate(source, None).unwrap_or_else(|e| panic!("{source}: {e:?}"));
+        compare_port(source, "", &expected);
+        compare_port(source, "w", &expected);
+        compare_port(source, "app:root/w", &expected);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn qualified_world_selection_distinguishes_dependency_versions() {
+    const SOURCE: &str = "package app:root; world w { import root: func(); }
+        package example:api@2.0.0 { world w { export second: func(); } }
+        package example:api@1.0.0 { world w { export first: func(); } }
+        package example:unique@1.0.0 { world w { export unique: func(); } }";
+    for selector in [
+        "w",
+        "app:root/w",
+        "example:api/w@1.0.0",
+        "example:api/w@2.0.0",
+        "example:unique/w",
+    ] {
+        let expected = generate(SOURCE, Some(selector)).unwrap();
+        compare_port(SOURCE, selector, &expected);
+    }
+    for selector in ["example:api/w", "example:api/w@3.0.0"] {
+        assert!(matches!(
+            generate(SOURCE, Some(selector)),
+            Err(WitGenError::World(_))
+        ));
+        for emit in [wit_vesper, wit_rust] {
+            assert_eq!(
+                emit(SOURCE.as_bytes(), selector),
+                Err(WIT_WORLD),
+                "{selector}"
+            );
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dependency_packages_reject_missing_items_versions_and_cycles() {
+    for body in [
+        "world w { import example:missing/i; }",
+        "use example:api/base as unused; world w {} package example:api { world base {} }",
+        "use example:api/base as parent; world w { include parent; }
+         package example:api { world base { import send: func(); } }",
+        "world w { import example:api/i; } package example:api@1.0.0 { interface i {} }",
+        "world w { import example:api/i@1.0.1; } package example:api@1.0.0 { interface i {} }",
+        "world w { import app:root/i; } interface i {}",
+        "world w { import example:api/i; } package example:api { interface j {} }",
+        "world w { import i; } package example:api { interface i {} }",
+        "world w { import example:api/i; } package example:api { world i {} }",
+        "world w {} package example:api {} package example:api {}",
+        "world w {} package example:api { package example:nested {} }",
+        "world w { import example:api/i; } interface local {}
+         package example:api { interface i {} world other { import app:root/local; } }",
+    ] {
+        let source = format!("package app:root; {body}");
+        assert!(
+            matches!(generate(&source, None), Err(WitGenError::Parse(_))),
+            "{source}"
+        );
         for emit in [wit_vesper, wit_rust] {
             assert_eq!(emit(source.as_bytes(), ""), Err(WIT_PARSE), "{source}");
         }

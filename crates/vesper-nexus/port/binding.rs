@@ -872,6 +872,67 @@ impl<'a> FilterRingRef<'a> {
     }
 }
 
+/// Owned handle of a Vesper `GeneratedWit` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_nexus_GeneratedWit_drop`.
+pub struct GeneratedWit {
+    words: [u64; 3],
+}
+
+impl GeneratedWit {
+    /// # Safety
+    /// `words` must hold a `GeneratedWit` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 3];
+        owned.copy_from_slice(&words[..3]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> GeneratedWitRef<'_> {
+        GeneratedWitRef { words: &self.words }
+    }
+}
+
+impl Drop for GeneratedWit {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_nexus_GeneratedWit_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for GeneratedWit {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("GeneratedWit { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for GeneratedWit {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for GeneratedWit {}
+
+/// A borrowed view of a Vesper `GeneratedWit` value, read in place.
+#[derive(Clone, Copy)]
+pub struct GeneratedWitRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> GeneratedWitRef<'a> {
+    pub fn world(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[0]) }
+    }
+    pub fn vesper(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[1]) }
+    }
+    pub fn rust(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[2]) }
+    }
+}
+
 /// Owned handle of a Vesper `KvInstance` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_nexus_KvInstance_drop`.
 pub struct KvInstance {
@@ -4629,6 +4690,7 @@ unsafe extern "C" {
     fn vesper_nexus_CoreInstance_drop(value: *mut u64) -> i64;
     fn vesper_nexus_CoreStore_drop(value: *mut u64) -> i64;
     fn vesper_nexus_FilterRing_drop(value: *mut u64) -> i64;
+    fn vesper_nexus_GeneratedWit_drop(value: *mut u64) -> i64;
     fn vesper_nexus_KvInstance_drop(value: *mut u64) -> i64;
     fn vesper_nexus_PluginHost_drop(value: *mut u64) -> i64;
     fn vesper_nexus_PluginJob_drop(value: *mut u64) -> i64;
@@ -4726,6 +4788,7 @@ unsafe extern "C" {
     fn vesper_nexus_wasm_tenant_write(h: *mut u64, tenant: i64, lease: *mut u64, bytes: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_validate_core(bytes: *mut u64) -> i64;
     fn vesper_nexus_wasm_values(result: *mut u64, bytes: *mut u64, export: *mut u64, args: *mut u64, mem: *mut u64, budget: i64, results: *mut u64) -> i64;
+    fn vesper_nexus_wit_bindings(result: *mut u64, source: *mut u64, world: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wit_rust(source: *mut u64, world: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wit_table(result: *mut u64, issuer: i64, capacity: i64, max_generation: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wit_table_begin(t: *mut u64, tenant: i64, token: *mut u64, fail: *mut u64) -> i64;
@@ -5613,6 +5676,21 @@ pub fn wasm_values(bytes: &[u8], export: &str, args: &[u64], mem: &mut [u8], bud
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_str(export, |view_export| vesper_port_abi::with_slice(args, |view_args| vesper_port_abi::with_slice_mut(mem, |view_mem| vesper_port_abi::with_slice_mut(results, |view_results| unsafe { vesper_nexus_wasm_values(result.as_mut_ptr(), view_bytes, view_export, view_args, view_mem, budget as i64, view_results) })))));
     vesper_port_abi::mirror_from_words::<repr::WasmRun>(&result[0..])
+}
+
+/// Calls `wit_bindings` of the Vesper library `nexus` (`vesper_nexus_wit_bindings`).
+pub fn wit_bindings(source: &[u8], world: &str) -> Result<GeneratedWit, u64> {
+    let mut result = [0u64; 3];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wit_bindings` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(source, |view_source| vesper_port_abi::with_str(world, |view_world| unsafe { vesper_nexus_wit_bindings(result.as_mut_ptr(), view_source, view_world, fail.as_mut_ptr()) }));
+    match fail[0] {
+        0 => Ok(unsafe { GeneratedWit::from_words(&result[0..]) }),
+        1 => Err(<u64 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wit_bindings"),
+    }
 }
 
 /// Calls `wit_rust` of the Vesper library `nexus` (`vesper_nexus_wit_rust`).
