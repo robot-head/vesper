@@ -154,6 +154,33 @@ impl Drop for Schedule {
 pub type ScheduledTransport = VesperTransport<Schedule>;
 
 impl ScheduledTransport {
+    /// Finish a channel started with `binding::early_start`. On rejection
+    /// the application can open new streams and decide what to resend.
+    pub fn from_early(
+        mut tls: QuicTls,
+        channel: binding::Channel,
+        mut early: binding::EarlyTransport,
+        local: &[u8],
+        config: &EndpointConfig,
+        now_ns: u64,
+    ) -> Result<Self, binding::ScheduledAttachEarlyError> {
+        let mut schedule = Schedule(channel);
+        let state = binding::scheduled_attach_early(
+            &mut schedule.0,
+            &mut tls,
+            &mut early,
+            local,
+            config,
+            now_ns,
+        )
+        .inspect_err(|_| binding::quic_tls_close(&mut tls))?;
+        Ok(Self {
+            tls,
+            state,
+            schedule,
+        })
+    }
+
     pub fn from_channel(
         mut tls: QuicTls,
         channel: binding::Channel,
@@ -268,6 +295,17 @@ impl SessionTicket {
         now_ms: u64,
     ) -> Result<QuicTls, binding::QuicTlsResumeClientError> {
         binding::quic_tls_resume_client(&mut self.0, name, alpn, local, now_ms, false, &mut vec![])
+    }
+
+    /// Allow replay-safe streams only when the server ticket permits them.
+    pub fn resume_early_client(
+        &mut self,
+        name: &[u8],
+        alpn: &[u8],
+        local: &[u8],
+        now_ms: u64,
+    ) -> Result<QuicTls, binding::QuicTlsResumeClientError> {
+        binding::quic_tls_resume_client(&mut self.0, name, alpn, local, now_ms, true, &mut vec![])
     }
 
     /// A false result permits normal certificate negotiation.
@@ -401,6 +439,20 @@ impl<S> VesperTransport<S> {
     ) -> Result<SessionTicket, binding::EndpointIssueTicketError> {
         binding::endpoint_issue_ticket(&mut self.state, &self.tls, now_ms, lifetime_secs)
             .map(SessionTicket)
+    }
+
+    /// Keep a single server-side owner for this consumable ticket.
+    pub fn issue_early_ticket(
+        &mut self,
+        now_ms: u64,
+        lifetime_secs: u64,
+    ) -> Result<SessionTicket, binding::EndpointIssueEarlyTicketError> {
+        binding::endpoint_issue_early_ticket(&mut self.state, &self.tls, now_ms, lifetime_secs)
+            .map(SessionTicket)
+    }
+
+    pub fn early_accepted(&self) -> bool {
+        self.tls.as_ref().session().accepted()
     }
 
     pub fn resumed(&self) -> bool {

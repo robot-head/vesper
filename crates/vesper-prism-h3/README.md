@@ -279,10 +279,37 @@ by `SessionTicket::identity`. On the client, call `take_ticket` when
 `ticket_ready()` is true. Use `resume_client` for the next connection
 and ask the server cache for `binding::channel_identity`. Pass the matching
 ticket to `resume_server`. On a cache miss or a false return, use normal
-certificate negotiation. Treat an error as terminal. The scheduler
-disables early data. Each successful resume consumes the stored ticket.
+certificate negotiation. Treat an error as terminal. Each successful
+resume consumes the stored ticket.
 Resumed sessions use the original authentication, so discard cached
 tickets on changes to roots, CRLs or server verification policy.
+
+### Replay-safe 0-RTT streams
+
+The default ticket and resume APIs disable early data. Enable it only
+for operations the application can safely replay.
+
+1. Issue a ticket with `issue_early_ticket`. Keep it under exclusive
+   ownership across server workers. On the next connection use
+   `resume_early_client` and call `binding::early_start` with the same
+   channel, local parameters and slot budget used for the handshake.
+2. Open streams with `early_open`, stage bytes with `early_write` and
+   request FIN with `early_finish`. Drain `early_send` after sending
+   Initial. Each stream can stage one frame at a time. The scheduler
+   checks remembered flow limits and caps datagrams at 1,200 bytes.
+3. At the server's first `AcceptClient`, take the matching ticket and
+   call `channel_allow_early` before `resume_server`. If
+   `tls.as_ref().session().accepted()` is true, call `early_start` and
+   pass any unconsumed 0-RTT suffix from `channel_receive` to
+   `early_receive`. Otherwise pass the suffix through `channel_receive`
+   after making the ticket decision.
+4. Each side that called `early_start` uses `ScheduledTransport::from_early`
+   in place of `from_channel`. On acceptance the server receives the
+   streams after Finished and the sender retransmits lost data under
+   application keys. On rejection `early_accepted()` is false and the
+   client can open streams afresh, starting at ID zero for bidirectional
+   requests. The application decides what to resend. Both outcomes
+   preserve packet number continuity.
 
 Applications already managing the handshake packet transport can use
 `VesperTransport::attach` directly. The tests in `tests/support/endpoint.rs`

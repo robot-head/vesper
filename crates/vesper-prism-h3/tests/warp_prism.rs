@@ -1186,3 +1186,230 @@ fn vesper_endpoint_probes_the_latest_stream_credit_after_loss() {
     assert!(net.packet(false, &mut || false));
     assert_eq!(net.client.write(id, b"x").unwrap(), 1);
 }
+
+#[cfg(feature = "vesper-endpoint")]
+mod zero_rtt {
+    use super::{
+        NOW_SECS, TEST_CA,
+        endpoint::{Pair, flight, wire::*},
+    };
+    use vesper_prism_h3::{
+        endpoint::{Cipher, ScheduledTransport, binding as tls},
+        transport::Transport,
+    };
+    const ISSUE_MS: u64 = 1_000;
+    const RESUME_MS: u64 = ISSUE_MS + 1;
+    const LIFETIME: u64 = 60;
+    const FIRST_STREAM: u64 = 0;
+    const EARLY_REQUEST: &[u8] = &[0x5a; 1_000];
+    const STREAMS: usize = 3;
+    const POLLS: usize = 300;
+
+    fn resume(cipher: Cipher, permit: bool, lose_first: bool) -> (Pair, Vec<u64>) {
+        let mut first = Pair::new(cipher);
+        first.step();
+        let mut ticket = first.server.issue_early_ticket(ISSUE_MS, LIFETIME).unwrap();
+        for _ in 0..PKT_QUEUE {
+            first.step();
+            if first.client.ticket_ready() {
+                break;
+            }
+        }
+        let mut cached = first.client.take_ticket(ISSUE_MS).unwrap();
+        let local = params(CLIENT, false);
+        let remote = params(SERVER, true);
+        let mut client = cached
+            .resume_early_client(NAME, ALPN, &local, RESUME_MS)
+            .unwrap();
+        assert!(
+            cached
+                .resume_early_client(NAME, ALPN, &local, RESUME_MS)
+                .is_err()
+        );
+        let mut server = tls::channel_listen(cipher);
+        let mut left =
+            tls::channel_new(&client, ORIGINAL, CLIENT, MTU as u64, RTT_NS, HISTORY).unwrap();
+        let mut right =
+            tls::channel_new(&server, ORIGINAL, SERVER, MTU as u64, RTT_NS, HISTORY).unwrap();
+        let wire = first.wire;
+        let config = config();
+        let mut now = first.now + MS;
+        if cipher == Cipher::Aes256Gcm {
+            tls::channel_bbr(&mut left, MAX_PACING_LEAD_NS, now).unwrap();
+        }
+        let mut sender = tls::early_start(&mut left, &client, &local, config.slots).unwrap();
+        assert!(tls::early_start(&mut left, &client, &local, config.slots).is_err());
+        let mut hello = vec![0; MTU];
+        let n = tls::channel_send(&mut left, &client, now, &mut hello).unwrap() as usize;
+        assert_eq!(n, MTU);
+        let mut ids = vec![];
+        let mut datagrams = vec![];
+        for _ in 0..STREAMS {
+            let id = tls::early_open(&mut sender, false).unwrap();
+            ids.push(id);
+            assert_eq!(
+                tls::early_write(&mut sender, id, EARLY_REQUEST).unwrap(),
+                EARLY_REQUEST.len() as u64
+            );
+            tls::early_finish(&mut sender, id).unwrap();
+            let mut packet = vec![0; MTU];
+            let n = tls::early_send(&mut sender, &left, &mut client, now, &mut packet).unwrap()
+                as usize;
+            assert!(n > EARLY_REQUEST.len(), "id={id} n={n}");
+            packet.truncate(n);
+            datagrams.push(packet);
+        }
+        if lose_first {
+            datagrams.remove(0);
+        }
+        // Reorder the stream packets and coalesce one with the Initial.
+        hello.extend(datagrams.pop().unwrap());
+        wire.transfer(&mut hello, true);
+        let at = tls::channel_receive(&mut right, &mut server, &mut hello, now).unwrap() as usize;
+        assert_eq!(at, MTU);
+        assert_eq!(tls::channel_identity(&right).unwrap(), ticket.identity());
+        let mut prefs = tls::preferences_new();
+        assert!(tls::preferences_cipher(&mut prefs, cipher).unwrap());
+        assert!(tls::preferences_protocol(&mut prefs, ALPN).unwrap());
+        if permit {
+            tls::channel_allow_early(&mut right).unwrap();
+        }
+        assert!(
+            ticket
+                .resume_server(&mut right, &mut server, &prefs, &remote, RESUME_MS)
+                .unwrap()
+        );
+        assert_eq!(server.as_ref().session().accepted(), permit);
+        for pkt in &mut datagrams {
+            wire.transfer(pkt, true);
+        }
+        datagrams.push(hello.split_off(at));
+        let receiver = if permit {
+            let mut early = tls::early_start(&mut right, &server, &remote, config.slots).unwrap();
+            assert!(tls::early_open(&mut early, false).is_err());
+            for packet in datagrams.iter().rev() {
+                for _ in 0..2 {
+                    assert_eq!(
+                        tls::early_receive(
+                            &mut early,
+                            &right,
+                            &mut server,
+                            &mut packet.clone(),
+                            now
+                        )
+                        .unwrap(),
+                        packet.len() as u64
+                    );
+                }
+            }
+            Some(early)
+        } else {
+            assert!(tls::early_start(&mut right, &server, &remote, config.slots).is_err());
+            for pkt in &mut datagrams {
+                assert_eq!(
+                    tls::channel_receive(&mut right, &mut server, pkt, now).unwrap(),
+                    pkt.len() as u64
+                );
+            }
+            None
+        };
+        now += MS;
+        flight(
+            &wire,
+            &mut right,
+            &server,
+            &mut left,
+            &mut client,
+            None,
+            now,
+        );
+        tls::channel_verify(&mut left, &mut client, TEST_CA, NOW_SECS).unwrap();
+        now += MS;
+        flight(
+            &wire,
+            &mut left,
+            &client,
+            &mut right,
+            &mut server,
+            None,
+            now,
+        );
+        assert_eq!(right.as_ref().progress(), tls::Progress::ChannelDone);
+        let client =
+            ScheduledTransport::from_early(client, left, sender, &local, &config, now).unwrap();
+        let server = match receiver {
+            Some(early) => {
+                ScheduledTransport::from_early(server, right, early, &remote, &config, now).unwrap()
+            }
+            None => ScheduledTransport::from_channel(server, right, &remote, &config, now).unwrap(),
+        };
+        let mut net = Pair {
+            wire,
+            client,
+            server,
+            now,
+        };
+        for _ in 0..PKT_QUEUE {
+            net.step();
+            if net.client.ready() {
+                break;
+            }
+        }
+        assert!(net.client.ready());
+        assert!(net.client.resumed() && net.server.resumed());
+        assert_eq!(net.client.early_accepted(), permit);
+        assert_eq!(net.server.early_accepted(), permit);
+        assert!(!net.client.key_update_permitted());
+        (net, ids)
+    }
+
+    #[test]
+    fn accepted_streams_recover_lost_packets_under_application_keys() {
+        for cipher in [
+            Cipher::Aes128Gcm,
+            Cipher::Aes256Gcm,
+            Cipher::ChaCha20Poly1305,
+        ] {
+            for lose_first in [false, true] {
+                let (mut net, ids) = resume(cipher, true, lose_first);
+                for id in ids {
+                    assert_eq!(net.server.accept(), Some(id));
+                    let mut request = vec![];
+                    let mut fin = false;
+                    for _ in 0..POLLS {
+                        let mut bytes = [0; MTU];
+                        let read = net.server.read(id, &mut bytes).unwrap();
+                        request.extend_from_slice(&bytes[..read.len]);
+                        if read.fin {
+                            fin = true;
+                            break;
+                        }
+                        net.step();
+                    }
+                    assert!(fin);
+                    assert_eq!(request, EARLY_REQUEST);
+                }
+                assert_eq!(net.server.accept(), None);
+                assert_ne!(net.client.open_bidi().unwrap(), FIRST_STREAM);
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_streams_restart_and_application_can_resend() {
+        let (mut net, ids) = resume(Cipher::Aes128Gcm, false, false);
+        assert_eq!(ids[0], FIRST_STREAM);
+        assert_eq!(net.server.accept(), None);
+        let id = net.client.open_bidi().unwrap();
+        assert_eq!(id, FIRST_STREAM);
+        let body = b"again, in 1-RTT";
+        assert_eq!(net.client.write(id, body).unwrap(), body.len());
+        net.client.finish(id).unwrap();
+        net.step();
+        assert_eq!(net.server.accept(), Some(id));
+        let mut bytes = [0; MTU];
+        let read = net.server.read(id, &mut bytes).unwrap();
+        assert!(read.fin);
+        assert_eq!(&bytes[..read.len], body);
+    }
+}

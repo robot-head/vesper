@@ -374,6 +374,22 @@ impl Abi for vesper__crypto__CryptoError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__prism_2h3_2endpoint__early__Flight { pub offset: u64, pub len: u64, pub sent_ns: u64, pub wire: u32 }
+
+impl Abi for vesper__prism_2h3_2endpoint__early__Flight {
+    const WORDS: usize = 4;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.offset, &mut out[0..]);
+        Abi::put(&self.len, &mut out[1..]);
+        Abi::put(&self.sent_ns, &mut out[2..]);
+        Abi::put(&self.wire, &mut out[3..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__prism_2h3_2endpoint__early__Flight { offset: Abi::get(&words[0..]), len: Abi::get(&words[1..]), sent_ns: Abi::get(&words[2..]), wire: Abi::get(&words[3..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct vesper__prism_2h3_2warp__streams__Stream { pub id: u64, pub start: u64, pub bits: u64, pub storage: u64, pub retired: bool, pub rx: vesper__warp__RecvSt, pub advertised: u64, pub flags: vesper__warp__RecvFlags, pub reset_code: u64, pub requested_stop: bool, pub pending: u64, pub unacked: u64, pub sent: u64, pub credit: u64, pub fin: bool, pub stop: Option<u64>, pub urgency: u8, pub incremental: bool }
 
 impl Abi for vesper__prism_2h3_2warp__streams__Stream {
@@ -2854,15 +2870,15 @@ impl<'a> AdmissionRef<'a> {
 /// Owned handle of a Vesper `Channel` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_h3_endpoint_Channel_drop`.
 pub struct Channel {
-    words: [u64; 392],
+    words: [u64; 394],
 }
 
 impl Channel {
     /// # Safety
     /// `words` must hold a `Channel` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 392];
-        owned.copy_from_slice(&words[..392]);
+        let mut owned = [0u64; 394];
+        owned.copy_from_slice(&words[..394]);
         Self { words: owned }
     }
 
@@ -2993,6 +3009,103 @@ impl<'a> ChannelRef<'a> {
     pub fn installed(&self) -> bool {
         let w: &'a [u64] = self.words;
         <bool as Abi>::get(&w[391..])
+    }
+    pub fn permit_early(&self) -> bool {
+        let w: &'a [u64] = self.words;
+        <bool as Abi>::get(&w[392..])
+    }
+    pub fn early_active(&self) -> bool {
+        let w: &'a [u64] = self.words;
+        <bool as Abi>::get(&w[393..])
+    }
+}
+
+/// Owned handle of a Vesper `EarlyTransport` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_h3_endpoint_EarlyTransport_drop`.
+pub struct EarlyTransport {
+    words: [u64; 92],
+}
+
+impl EarlyTransport {
+    /// # Safety
+    /// `words` must hold a `EarlyTransport` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 92];
+        owned.copy_from_slice(&words[..92]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> EarlyTransportRef<'_> {
+        EarlyTransportRef { words: &self.words }
+    }
+}
+
+impl Drop for EarlyTransport {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_h3_endpoint_EarlyTransport_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for EarlyTransport {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("EarlyTransport { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for EarlyTransport {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for EarlyTransport {}
+
+/// A borrowed view of a Vesper `EarlyTransport` value, read in place.
+#[derive(Clone, Copy)]
+pub struct EarlyTransportRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> EarlyTransportRef<'a> {
+    pub fn active(&self) -> bool {
+        let w: &'a [u64] = self.words;
+        <bool as Abi>::get(&w[0..])
+    }
+    pub fn local(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[1]) }
+    }
+    pub fn random(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[2]) }
+    }
+    pub fn streams(&self) -> vesper__prism_2h3_2warp__streams__WarpTransportRef<'a> {
+        let w: &'a [u64] = self.words;
+        vesper__prism_2h3_2warp__streams__WarpTransportRef { words: &w[3..44] }
+    }
+    pub fn numbers(&self) -> vesper__warp_2tls__space__ReceiveSpaceRef<'a> {
+        let w: &'a [u64] = self.words;
+        vesper__warp_2tls__space__ReceiveSpaceRef { words: &w[44..87] }
+    }
+    pub fn frames(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[87]) }
+    }
+    pub fn sent(&self) -> vesper_port_abi::SeqRef<'a, vesper__prism_2h3_2endpoint__early__Flight> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[88]) }
+    }
+    pub fn payload(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[89]) }
+    }
+    pub fn last_ns(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[90..])
+    }
+    pub fn in_flight(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[91..])
     }
 }
 
@@ -5358,6 +5471,8 @@ pub struct ChannelTree {
     pub admitted: bool,
     pub opened: bool,
     pub installed: bool,
+    pub permit_early: bool,
+    pub early_active: bool,
 }
 
 impl ChannelRef<'_> {
@@ -5388,6 +5503,8 @@ impl ChannelRef<'_> {
             admitted: self.admitted(),
             opened: self.opened(),
             installed: self.installed(),
+            permit_early: self.permit_early(),
+            early_active: self.early_active(),
         }
     }
 }
@@ -5396,7 +5513,7 @@ impl Channel {
     /// Builds the Vesper value of `tree` once, in this library's allocations
     /// (export ABI v4). Dropping the handle frees them.
     pub fn encode(tree: &ChannelTree) -> Self {
-        let mut words = [0u64; 392];
+        let mut words = [0u64; 394];
         // SAFETY: `words` is the value's size, and every allocation the
         // encoder makes belongs to this library and passes to the value.
         unsafe { encode_channel(tree, &mut words) };
@@ -5410,7 +5527,7 @@ impl Channel {
 }
 
 /// # Safety
-/// `w` holds 392 zeroed words; the value written there owns what it allocates.
+/// `w` holds 394 zeroed words; the value written there owns what it allocates.
 unsafe fn encode_channel(tree: &ChannelTree, w: &mut [u64]) {
     Abi::put(&tree.progress, &mut w[0..]);
     Abi::put(&tree.failure, &mut w[1..]);
@@ -5436,6 +5553,74 @@ unsafe fn encode_channel(tree: &ChannelTree, w: &mut [u64]) {
     Abi::put(&tree.admitted, &mut w[389..]);
     Abi::put(&tree.opened, &mut w[390..]);
     Abi::put(&tree.installed, &mut w[391..]);
+    Abi::put(&tree.permit_early, &mut w[392..]);
+    Abi::put(&tree.early_active, &mut w[393..]);
+}
+
+/// An owned Rust tree of a Vesper `EarlyTransport` value (export ABI v4): `EarlyTransport::encode`
+/// builds the Vesper value from it once, and `EarlyTransportRef::decode` reads one back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EarlyTransportTree {
+    pub active: bool,
+    pub local: Vec<u8>,
+    pub random: Vec<u8>,
+    pub streams: vesper__prism_2h3_2warp__streams__WarpTransportTree,
+    pub numbers: vesper__warp_2tls__space__ReceiveSpaceTree,
+    pub frames: Vec<u8>,
+    pub sent: Vec<vesper__prism_2h3_2endpoint__early__Flight>,
+    pub payload: Vec<u8>,
+    pub last_ns: u64,
+    pub in_flight: u64,
+}
+
+impl EarlyTransportRef<'_> {
+    /// Copies the value into an owned Rust tree (export ABI v4).
+    pub fn decode(&self) -> EarlyTransportTree {
+        EarlyTransportTree {
+            active: self.active(),
+            local: self.local().to_vec(),
+            random: self.random().to_vec(),
+            streams: self.streams().decode(),
+            numbers: self.numbers().decode(),
+            frames: self.frames().to_vec(),
+            sent: self.sent().to_vec(),
+            payload: self.payload().to_vec(),
+            last_ns: self.last_ns(),
+            in_flight: self.in_flight(),
+        }
+    }
+}
+
+impl EarlyTransport {
+    /// Builds the Vesper value of `tree` once, in this library's allocations
+    /// (export ABI v4). Dropping the handle frees them.
+    pub fn encode(tree: &EarlyTransportTree) -> Self {
+        let mut words = [0u64; 92];
+        // SAFETY: `words` is the value's size, and every allocation the
+        // encoder makes belongs to this library and passes to the value.
+        unsafe { encode_early_transport(tree, &mut words) };
+        Self { words }
+    }
+
+    /// Copies the value into an owned Rust tree (export ABI v4).
+    pub fn decode(&self) -> EarlyTransportTree {
+        self.as_ref().decode()
+    }
+}
+
+/// # Safety
+/// `w` holds 92 zeroed words; the value written there owns what it allocates.
+unsafe fn encode_early_transport(tree: &EarlyTransportTree, w: &mut [u64]) {
+    Abi::put(&tree.active, &mut w[0..]);
+    w[1] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.local) };
+    w[2] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.random) };
+    unsafe { encode_vesper__prism_2h3_2warp__streams___warp_transport(&tree.streams, &mut w[3..44]) };
+    unsafe { encode_vesper__warp_2tls__space___receive_space(&tree.numbers, &mut w[44..87]) };
+    w[87] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.frames) };
+    w[88] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.sent) };
+    w[89] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.payload) };
+    Abi::put(&tree.last_ns, &mut w[90..]);
+    Abi::put(&tree.in_flight, &mut w[91..]);
 }
 
 /// An owned Rust tree of a Vesper `Endpoint` value (export ABI v4): `Endpoint::encode`
@@ -7275,6 +7460,16 @@ pub mod repr {
         pub status: vesper_port_abi::Word<u32>,
     }
 
+    /// Mirror of the Vesper copy struct `vesper__prism_2h3_2endpoint__early__Flight` (4 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct vesper__prism_2h3_2endpoint__early__Flight {
+        pub offset: u64,
+        pub len: u64,
+        pub sent_ns: u64,
+        pub wire: vesper_port_abi::Word<u32>,
+    }
+
     /// Mirror of the Vesper copy struct `vesper__prism_2h3_2warp__streams__Stream` (26 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -8010,6 +8205,36 @@ impl repr::vesper__crypto__CryptoError {
     /// The Rust value of the mirror.
     pub fn to_value(&self) -> vesper__crypto__CryptoError {
         <vesper__crypto__CryptoError as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
+// The mirror of `vesper__prism_2h3_2endpoint__early__Flight` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::vesper__prism_2h3_2endpoint__early__Flight>() == 4 * 8);
+    assert!(core::mem::align_of::<repr::vesper__prism_2h3_2endpoint__early__Flight>() == 8);
+    assert!(core::mem::offset_of!(repr::vesper__prism_2h3_2endpoint__early__Flight, offset) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__prism_2h3_2endpoint__early__Flight, len) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__prism_2h3_2endpoint__early__Flight, sent_ns) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__prism_2h3_2endpoint__early__Flight, wire) == 3 * 8);
+};
+
+// SAFETY: `repr::vesper__prism_2h3_2endpoint__early__Flight` is `#[repr(C)]`, 4 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::vesper__prism_2h3_2endpoint__early__Flight {
+    const WORDS: usize = 4;
+}
+
+impl repr::vesper__prism_2h3_2endpoint__early__Flight {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &vesper__prism_2h3_2endpoint__early__Flight) -> Self {
+        let mut words = [0u64; 4];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> vesper__prism_2h3_2endpoint__early__Flight {
+        <vesper__prism_2h3_2endpoint__early__Flight as Abi>::get(vesper_port_abi::mirror_words(self))
     }
 }
 
@@ -9352,6 +9577,7 @@ const _: () = assert!(<ServerSignature as Abi>::WORDS == 1);
 const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
 const _: () = assert!(<vesper__crypto__CryptoError as Abi>::WORDS == 1);
+const _: () = assert!(<vesper__prism_2h3_2endpoint__early__Flight as Abi>::WORDS == 4);
 const _: () = assert!(<vesper__prism_2h3_2warp__streams__Stream as Abi>::WORDS == 26);
 const _: () = assert!(<vesper__prism_2h3_2warp__streams__WarpError as Abi>::WORDS == 2);
 const _: () = assert!(<vesper__prism_2h3__TransportError as Abi>::WORDS == 2);
@@ -9427,6 +9653,7 @@ unsafe extern "C" {
     fn vesper_h3_endpoint_box_new(size: i64) -> i64;
     fn vesper_h3_endpoint_Admission_drop(value: *mut u64) -> i64;
     fn vesper_h3_endpoint_Channel_drop(value: *mut u64) -> i64;
+    fn vesper_h3_endpoint_EarlyTransport_drop(value: *mut u64) -> i64;
     fn vesper_h3_endpoint_Endpoint_drop(value: *mut u64) -> i64;
     fn vesper_h3_endpoint_Listener_drop(value: *mut u64) -> i64;
     fn vesper_h3_endpoint_Preferences_drop(value: *mut u64) -> i64;
@@ -9460,6 +9687,7 @@ unsafe extern "C" {
     fn vesper_h3_endpoint_admit_version(datagram: *mut u64, dst: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_channel_accept(c: *mut u64, tls: *mut u64, alpn: *mut u64, local: *mut u64, chain: *mut u64, signature: *mut u64, key: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_channel_admitted(result: *mut u64, tls: *mut u64, a: *mut u64, source: *mut u64, mtu: i64, initial_rtt_ns: i64, history: i64, fail: *mut u64) -> i64;
+    fn vesper_h3_endpoint_channel_allow_early(c: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_channel_bbr(c: *mut u64, max_lead_ns: i64, now_ns: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_channel_close(c: *mut u64, code: i64, now_ns: i64) -> i64;
     fn vesper_h3_endpoint_channel_confirm(c: *mut u64, tls: *mut u64, now_ns: i64, fail: *mut u64) -> i64;
@@ -9478,6 +9706,12 @@ unsafe extern "C" {
     fn vesper_h3_endpoint_channel_use_token(c: *mut u64, token: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_channel_verify(c: *mut u64, tls: *mut u64, root: *mut u64, now_secs: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_channel_verify_with_store(c: *mut u64, tls: *mut u64, trust: *mut u64, now_secs: i64, fail: *mut u64) -> i64;
+    fn vesper_h3_endpoint_early_finish(early: *mut u64, id: i64, fail: *mut u64) -> i64;
+    fn vesper_h3_endpoint_early_open(early: *mut u64, uni: i64, fail: *mut u64) -> i64;
+    fn vesper_h3_endpoint_early_receive(early: *mut u64, c: *mut u64, tls: *mut u64, datagram: *mut u64, now_ns: i64, fail: *mut u64) -> i64;
+    fn vesper_h3_endpoint_early_send(early: *mut u64, c: *mut u64, tls: *mut u64, now_ns: i64, dst: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_h3_endpoint_early_start(result: *mut u64, c: *mut u64, tls: *mut u64, local: *mut u64, slots: i64, fail: *mut u64) -> i64;
+    fn vesper_h3_endpoint_early_write(early: *mut u64, id: i64, data: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_ecdh_clear(slot: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_accept(result: *mut u64, e: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_accept_reset(e: *mut u64, packet: *mut u64) -> i64;
@@ -9491,6 +9725,7 @@ unsafe extern "C" {
     fn vesper_h3_endpoint_endpoint_finish(e: *mut u64, id: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_generation(e: *mut u64, receive: i64) -> i64;
     fn vesper_h3_endpoint_endpoint_issue(e: *mut u64, cid: *mut u64, token: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_h3_endpoint_endpoint_issue_early_ticket(result: *mut u64, e: *mut u64, tls: *mut u64, now_ms: i64, lifetime_secs: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_issue_ticket(result: *mut u64, e: *mut u64, tls: *mut u64, now_ms: i64, lifetime_secs: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_issue_token(e: *mut u64, key: *mut u64, ip: *mut u64, port: i64, now_ns: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_max_datagram(result: *mut u64, e: *mut u64) -> i64;
@@ -9542,6 +9777,7 @@ unsafe extern "C" {
     fn vesper_h3_endpoint_quic_tls_verified_server_flight(tls: *mut u64, flight: *mut u64, anchor: *mut u64, now_secs: i64, initial_scid: *mut u64, original_dcid: *mut u64, retried: i64, retry_scid: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_reset_secret(key: *mut u64, cid: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_scheduled_attach(result: *mut u64, c: *mut u64, tls: *mut u64, local: *mut u64, config: *mut u64, now_ns: i64, fail: *mut u64) -> i64;
+    fn vesper_h3_endpoint_scheduled_attach_early(result: *mut u64, c: *mut u64, tls: *mut u64, early: *mut u64, local: *mut u64, config: *mut u64, now_ns: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_scheduled_deadline(c: *mut u64, e: *mut u64) -> i64;
     fn vesper_h3_endpoint_scheduled_receive(c: *mut u64, e: *mut u64, tls: *mut u64, datagram: *mut u64, now_ns: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_scheduled_receive_from(c: *mut u64, e: *mut u64, tls: *mut u64, datagram: *mut u64, from: i64, port_only: i64, now_ns: i64, fail: *mut u64) -> i64;
@@ -9703,7 +9939,7 @@ pub enum ChannelAdmittedError {
 
 /// Calls `channel_admitted` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_channel_admitted`).
 pub fn channel_admitted(tls: &QuicTls, a: &Admission, source: &[u8], mtu: u64, initial_rtt_ns: u64, history: u64) -> Result<Channel, ChannelAdmittedError> {
-    let mut result = [0u64; 392];
+    let mut result = [0u64; 394];
     let mut fail = [0u64; 6];
     // SAFETY: `vesper_h3_endpoint_channel_admitted` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -9718,6 +9954,20 @@ pub fn channel_admitted(tls: &QuicTls, a: &Admission, source: &[u8], mtu: u64, i
         5 => Err(ChannelAdmittedError::vesper__warp_2tls__recovery__RecoveryError(<vesper__warp_2tls__recovery__RecoveryError as Abi>::get(&fail[1..]))),
         6 => Err(ChannelAdmittedError::vesper__warp_2tls__channel__ChannelError(<vesper__warp_2tls__channel__ChannelError as Abi>::get(&fail[1..]))),
         status => panic!("invalid failure status {status} from vesper_h3_endpoint_channel_admitted"),
+    }
+}
+
+/// Calls `channel_allow_early` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_channel_allow_early`).
+pub fn channel_allow_early(c: &mut Channel) -> Result<(), vesper__warp_2tls__channel__ChannelError> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_h3_endpoint_channel_allow_early` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_h3_endpoint_channel_allow_early(c.words.as_mut_ptr(), fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<vesper__warp_2tls__channel__ChannelError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_h3_endpoint_channel_allow_early"),
     }
 }
 
@@ -9881,7 +10131,7 @@ pub enum ChannelNewError {
 
 /// Calls `channel_new` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_channel_new`).
 pub fn channel_new(tls: &QuicTls, original: &[u8], source: &[u8], mtu: u64, initial_rtt_ns: u64, history: u64) -> Result<Channel, ChannelNewError> {
-    let mut result = [0u64; 392];
+    let mut result = [0u64; 394];
     let mut fail = [0u64; 6];
     // SAFETY: `vesper_h3_endpoint_channel_new` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -10141,6 +10391,135 @@ pub fn channel_verify_with_store(c: &mut Channel, tls: &mut QuicTls, trust: &Tru
     }
 }
 
+/// Calls `early_finish` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_early_finish`).
+pub fn early_finish(early: &mut EarlyTransport, id: u64) -> Result<(), vesper__prism_2h3__TransportError> {
+    let mut fail = [0u64; 3];
+    // SAFETY: `vesper_h3_endpoint_early_finish` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_h3_endpoint_early_finish(early.words.as_mut_ptr(), id as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<vesper__prism_2h3__TransportError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_h3_endpoint_early_finish"),
+    }
+}
+
+/// Calls `early_open` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_early_open`).
+pub fn early_open(early: &mut EarlyTransport, uni: bool) -> Result<u64, vesper__prism_2h3__TransportError> {
+    let mut fail = [0u64; 3];
+    // SAFETY: `vesper_h3_endpoint_early_open` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_h3_endpoint_early_open(early.words.as_mut_ptr(), uni as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(<vesper__prism_2h3__TransportError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_h3_endpoint_early_open"),
+    }
+}
+
+/// The errors `early_receive` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EarlyReceiveError {
+    vesper__crypto__CryptoError(vesper__crypto__CryptoError),
+    vesper__warp_2crypto__WcErr(vesper__warp_2crypto__WcErr),
+    vesper__warp__FrameErr(vesper__warp__FrameErr),
+    vesper__warp__HdrErr(vesper__warp__HdrErr),
+    vesper__warp_2tls__HandshakeError(vesper__warp_2tls__HandshakeError),
+    vesper__warp_2tls__space__SpaceError(vesper__warp_2tls__space__SpaceError),
+    vesper__prism_2h3_2warp__streams__WarpError(vesper__prism_2h3_2warp__streams__WarpError),
+}
+
+/// Calls `early_receive` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_early_receive`).
+pub fn early_receive(early: &mut EarlyTransport, c: &Channel, tls: &mut QuicTls, datagram: &mut [u8], now_ns: u64) -> Result<u64, EarlyReceiveError> {
+    let mut fail = [0u64; 6];
+    // SAFETY: `vesper_h3_endpoint_early_receive` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(datagram, |view_datagram| unsafe { vesper_h3_endpoint_early_receive(early.words.as_mut_ptr(), c.words.as_ptr().cast_mut(), tls.words.as_mut_ptr(), view_datagram, now_ns as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(EarlyReceiveError::vesper__crypto__CryptoError(<vesper__crypto__CryptoError as Abi>::get(&fail[1..]))),
+        2 => Err(EarlyReceiveError::vesper__warp_2crypto__WcErr(<vesper__warp_2crypto__WcErr as Abi>::get(&fail[1..]))),
+        3 => Err(EarlyReceiveError::vesper__warp__FrameErr(<vesper__warp__FrameErr as Abi>::get(&fail[1..]))),
+        4 => Err(EarlyReceiveError::vesper__warp__HdrErr(<vesper__warp__HdrErr as Abi>::get(&fail[1..]))),
+        5 => Err(EarlyReceiveError::vesper__warp_2tls__HandshakeError(<vesper__warp_2tls__HandshakeError as Abi>::get(&fail[1..]))),
+        6 => Err(EarlyReceiveError::vesper__warp_2tls__space__SpaceError(<vesper__warp_2tls__space__SpaceError as Abi>::get(&fail[1..]))),
+        7 => Err(EarlyReceiveError::vesper__prism_2h3_2warp__streams__WarpError(<vesper__prism_2h3_2warp__streams__WarpError as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_h3_endpoint_early_receive"),
+    }
+}
+
+/// The errors `early_send` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EarlySendError {
+    vesper__crypto__CryptoError(vesper__crypto__CryptoError),
+    vesper__warp_2crypto__WcErr(vesper__warp_2crypto__WcErr),
+    vesper__warp__FrameErr(vesper__warp__FrameErr),
+    vesper__warp__HdrErr(vesper__warp__HdrErr),
+    vesper__warp_2tls__HandshakeError(vesper__warp_2tls__HandshakeError),
+    vesper__prism_2h3_2warp__streams__WarpError(vesper__prism_2h3_2warp__streams__WarpError),
+}
+
+/// Calls `early_send` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_early_send`).
+pub fn early_send(early: &mut EarlyTransport, c: &Channel, tls: &mut QuicTls, now_ns: u64, dst: &mut [u8]) -> Result<u64, EarlySendError> {
+    let mut fail = [0u64; 5];
+    // SAFETY: `vesper_h3_endpoint_early_send` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_h3_endpoint_early_send(early.words.as_mut_ptr(), c.words.as_ptr().cast_mut(), tls.words.as_mut_ptr(), now_ns as i64, view_dst, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(EarlySendError::vesper__crypto__CryptoError(<vesper__crypto__CryptoError as Abi>::get(&fail[1..]))),
+        2 => Err(EarlySendError::vesper__warp_2crypto__WcErr(<vesper__warp_2crypto__WcErr as Abi>::get(&fail[1..]))),
+        3 => Err(EarlySendError::vesper__warp__FrameErr(<vesper__warp__FrameErr as Abi>::get(&fail[1..]))),
+        4 => Err(EarlySendError::vesper__warp__HdrErr(<vesper__warp__HdrErr as Abi>::get(&fail[1..]))),
+        5 => Err(EarlySendError::vesper__warp_2tls__HandshakeError(<vesper__warp_2tls__HandshakeError as Abi>::get(&fail[1..]))),
+        6 => Err(EarlySendError::vesper__prism_2h3_2warp__streams__WarpError(<vesper__prism_2h3_2warp__streams__WarpError as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_h3_endpoint_early_send"),
+    }
+}
+
+/// The errors `early_start` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EarlyStartError {
+    vesper__warp_2tls__space__SpaceError(vesper__warp_2tls__space__SpaceError),
+    vesper__warp_2tls__params__TransportParameterError(vesper__warp_2tls__params__TransportParameterError),
+    vesper__prism_2h3_2warp__streams__WarpError(vesper__prism_2h3_2warp__streams__WarpError),
+}
+
+/// Calls `early_start` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_early_start`).
+pub fn early_start(c: &mut Channel, tls: &QuicTls, local: &[u8], slots: u64) -> Result<EarlyTransport, EarlyStartError> {
+    let mut result = [0u64; 92];
+    let mut fail = [0u64; 6];
+    // SAFETY: `vesper_h3_endpoint_early_start` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(local, |view_local| unsafe { vesper_h3_endpoint_early_start(result.as_mut_ptr(), c.words.as_mut_ptr(), tls.words.as_ptr().cast_mut(), view_local, slots as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(unsafe { EarlyTransport::from_words(&result[0..]) }),
+        1 => Err(EarlyStartError::vesper__warp_2tls__space__SpaceError(<vesper__warp_2tls__space__SpaceError as Abi>::get(&fail[1..]))),
+        2 => Err(EarlyStartError::vesper__warp_2tls__params__TransportParameterError(<vesper__warp_2tls__params__TransportParameterError as Abi>::get(&fail[1..]))),
+        3 => Err(EarlyStartError::vesper__prism_2h3_2warp__streams__WarpError(<vesper__prism_2h3_2warp__streams__WarpError as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_h3_endpoint_early_start"),
+    }
+}
+
+/// Calls `early_write` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_early_write`).
+pub fn early_write(early: &mut EarlyTransport, id: u64, data: &[u8]) -> Result<u64, vesper__prism_2h3__TransportError> {
+    let mut fail = [0u64; 3];
+    // SAFETY: `vesper_h3_endpoint_early_write` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(data, |view_data| unsafe { vesper_h3_endpoint_early_write(early.words.as_mut_ptr(), id as i64, view_data, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(<vesper__prism_2h3__TransportError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_h3_endpoint_early_write"),
+    }
+}
+
 /// Calls `ecdh_clear` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_ecdh_clear`).
 pub fn ecdh_clear(slot: EcdhSlot<'_>) -> () {
     let mut arg_slot = [slot.word()];
@@ -10301,6 +10680,31 @@ pub fn endpoint_issue(e: &mut Endpoint, cid: &[u8], token: &[u8]) -> Result<u64,
         0 => Ok(raw as u64),
         1 => Err(<vesper__warp_2tls__ids__RouteError as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_h3_endpoint_endpoint_issue"),
+    }
+}
+
+/// The errors `endpoint_issue_early_ticket` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EndpointIssueEarlyTicketError {
+    vesper__crypto__CryptoError(vesper__crypto__CryptoError),
+    vesper__warp_2tls__wire__WireError(vesper__warp_2tls__wire__WireError),
+    vesper__warp_2tls__resumption__TicketError(vesper__warp_2tls__resumption__TicketError),
+}
+
+/// Calls `endpoint_issue_early_ticket` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_endpoint_issue_early_ticket`).
+pub fn endpoint_issue_early_ticket(e: &mut Endpoint, tls: &QuicTls, now_ms: u64, lifetime_secs: u64) -> Result<Ticket, EndpointIssueEarlyTicketError> {
+    let mut result = [0u64; 11];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_h3_endpoint_endpoint_issue_early_ticket` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_h3_endpoint_endpoint_issue_early_ticket(result.as_mut_ptr(), e.words.as_mut_ptr(), tls.words.as_ptr().cast_mut(), now_ms as i64, lifetime_secs as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(unsafe { Ticket::from_words(&result[0..]) }),
+        1 => Err(EndpointIssueEarlyTicketError::vesper__crypto__CryptoError(<vesper__crypto__CryptoError as Abi>::get(&fail[1..]))),
+        2 => Err(EndpointIssueEarlyTicketError::vesper__warp_2tls__wire__WireError(<vesper__warp_2tls__wire__WireError as Abi>::get(&fail[1..]))),
+        3 => Err(EndpointIssueEarlyTicketError::vesper__warp_2tls__resumption__TicketError(<vesper__warp_2tls__resumption__TicketError as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_h3_endpoint_endpoint_issue_early_ticket"),
     }
 }
 
@@ -11206,6 +11610,43 @@ pub fn scheduled_attach(c: &Channel, tls: &mut QuicTls, local: &[u8], config: &r
     }
 }
 
+/// The errors `scheduled_attach_early` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ScheduledAttachEarlyError {
+    vesper__crypto__CryptoError(vesper__crypto__CryptoError),
+    vesper__warp_2crypto__WcErr(vesper__warp_2crypto__WcErr),
+    vesper__warp_2tls__HandshakeError(vesper__warp_2tls__HandshakeError),
+    vesper__warp_2tls__params__TransportParameterError(vesper__warp_2tls__params__TransportParameterError),
+    vesper__warp_2tls__recovery__RecoveryError(vesper__warp_2tls__recovery__RecoveryError),
+    vesper__warp_2tls__space__SpaceError(vesper__warp_2tls__space__SpaceError),
+    vesper__warp__FrameErr(vesper__warp__FrameErr),
+    vesper__warp_2tls__ids__RouteError(vesper__warp_2tls__ids__RouteError),
+    vesper__prism_2h3_2warp__streams__WarpError(vesper__prism_2h3_2warp__streams__WarpError),
+}
+
+/// Calls `scheduled_attach_early` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_scheduled_attach_early`).
+pub fn scheduled_attach_early(c: &mut Channel, tls: &mut QuicTls, early: &mut EarlyTransport, local: &[u8], config: &repr::EndpointConfig, now_ns: u64) -> Result<Endpoint, ScheduledAttachEarlyError> {
+    let mut result = [0u64; 338];
+    let mut fail = [0u64; 6];
+    // SAFETY: `vesper_h3_endpoint_scheduled_attach_early` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(local, |view_local| unsafe { vesper_h3_endpoint_scheduled_attach_early(result.as_mut_ptr(), c.words.as_mut_ptr(), tls.words.as_mut_ptr(), early.words.as_mut_ptr(), view_local, (config as *const repr::EndpointConfig).cast_mut().cast::<u64>(), now_ns as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(unsafe { Endpoint::from_words(&result[0..]) }),
+        1 => Err(ScheduledAttachEarlyError::vesper__crypto__CryptoError(<vesper__crypto__CryptoError as Abi>::get(&fail[1..]))),
+        2 => Err(ScheduledAttachEarlyError::vesper__warp_2crypto__WcErr(<vesper__warp_2crypto__WcErr as Abi>::get(&fail[1..]))),
+        3 => Err(ScheduledAttachEarlyError::vesper__warp_2tls__HandshakeError(<vesper__warp_2tls__HandshakeError as Abi>::get(&fail[1..]))),
+        4 => Err(ScheduledAttachEarlyError::vesper__warp_2tls__params__TransportParameterError(<vesper__warp_2tls__params__TransportParameterError as Abi>::get(&fail[1..]))),
+        5 => Err(ScheduledAttachEarlyError::vesper__warp_2tls__recovery__RecoveryError(<vesper__warp_2tls__recovery__RecoveryError as Abi>::get(&fail[1..]))),
+        6 => Err(ScheduledAttachEarlyError::vesper__warp_2tls__space__SpaceError(<vesper__warp_2tls__space__SpaceError as Abi>::get(&fail[1..]))),
+        7 => Err(ScheduledAttachEarlyError::vesper__warp__FrameErr(<vesper__warp__FrameErr as Abi>::get(&fail[1..]))),
+        8 => Err(ScheduledAttachEarlyError::vesper__warp_2tls__ids__RouteError(<vesper__warp_2tls__ids__RouteError as Abi>::get(&fail[1..]))),
+        9 => Err(ScheduledAttachEarlyError::vesper__prism_2h3_2warp__streams__WarpError(<vesper__prism_2h3_2warp__streams__WarpError as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_h3_endpoint_scheduled_attach_early"),
+    }
+}
+
 /// Calls `scheduled_deadline` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_scheduled_deadline`).
 pub fn scheduled_deadline(c: &Channel, e: &Endpoint) -> u64 {
     // SAFETY: `vesper_h3_endpoint_scheduled_deadline` has exactly this signature in the export ABI; every
@@ -11485,6 +11926,11 @@ impl Channel {
         channel_admitted(tls, a, source, mtu, initial_rtt_ns, history)
     }
 
+    /// `channel_allow_early` (`vesper_h3_endpoint_channel_allow_early`).
+    pub fn allow_early(&mut self) -> Result<(), vesper__warp_2tls__channel__ChannelError> {
+        channel_allow_early(self)
+    }
+
     /// `channel_bbr` (`vesper_h3_endpoint_channel_bbr`).
     pub fn bbr(&mut self, max_lead_ns: u64, now_ns: u64) -> Result<(), vesper__warp_2tls__recovery__RecoveryError> {
         channel_bbr(self, max_lead_ns, now_ns)
@@ -11630,6 +12076,11 @@ impl Endpoint {
     /// `endpoint_issue` (`vesper_h3_endpoint_endpoint_issue`).
     pub fn issue(&mut self, cid: &[u8], token: &[u8]) -> Result<u64, vesper__warp_2tls__ids__RouteError> {
         endpoint_issue(self, cid, token)
+    }
+
+    /// `endpoint_issue_early_ticket` (`vesper_h3_endpoint_endpoint_issue_early_ticket`).
+    pub fn issue_early_ticket(&mut self, tls: &QuicTls, now_ms: u64, lifetime_secs: u64) -> Result<Ticket, EndpointIssueEarlyTicketError> {
+        endpoint_issue_early_ticket(self, tls, now_ms, lifetime_secs)
     }
 
     /// `endpoint_issue_ticket` (`vesper_h3_endpoint_endpoint_issue_ticket`).

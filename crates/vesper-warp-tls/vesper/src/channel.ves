@@ -83,7 +83,9 @@ pub struct Channel {
     credit: u64,
     admitted: bool,
     opened: bool,
-    installed: bool
+    installed: bool,
+    permit_early: bool,
+    early_active: bool
 }
 
 pub fn require(valid: bool, problem: ChannelError) eff [Fail[ChannelError]] {
@@ -197,6 +199,16 @@ pub fn channel_admitted(
     c
 }
 
+// Permit 0-RTT for this ClientHello only. The caller must take the
+// matching ticket from its cache exclusively, before calling resume.
+pub fn channel_allow_early(inout c: Channel) eff [Fail[ChannelError]] {
+    require(
+        c.path.server && c.progress == Progress::AcceptClient && c.retry_offset == 0,
+        ChannelError::ChannelPhase
+    );
+    c.permit_early = true;
+}
+
 pub fn channel_bbr(inout c: Channel, max_lead_ns: u64, now_ns: u64) eff [Fail[RecoveryError]] {
     recovery_bbr(inout c.path.recovery, max_lead_ns, now_ns);
 }
@@ -263,7 +275,9 @@ fn channel_init(
         credit: 0,
         admitted: false,
         opened: false,
-        installed: false
+        installed: false,
+        permit_early: false,
+        early_active: false
     }
 }
 
@@ -839,6 +853,17 @@ pub fn channel_receive(
             break;
         }
         if c.progress == Progress::ChannelDone {
+            at = at +% h.packet_end;
+            continue;
+        }
+        if h.packet_type == PktType::ZeroRtt && tls.server {
+            // Preserve a coalesced suffix for ticket lookup and 0-RTT
+            // processing. After rejection, discard it packet by packet.
+            if c.progress == Progress::AcceptClient
+                || (tls.phase == Phase::AwaitClientFinished && tls.session.accepted)
+            {
+                break;
+            }
             at = at +% h.packet_end;
             continue;
         }
