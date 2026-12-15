@@ -17,11 +17,16 @@
 // `SCOPED_BOUND_BYTES`, or one that could reach them, is declined, as
 // publish.ves's `DOCUMENT_BOUND_BYTES` does for the checked snapshot.
 use @vesper/ast::{
-    Ast, ItemNode, adt_at, arg_at, effect_decl_at, effect_node_at, effects_at, expr_at, field_at,
-    fn_node_at, list_at, list_len, none, param_at, pat_at, push_symbol, stmt_at, symbol_eq, item_at,
-    type_at, variant_at
+    Ast, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_LITERAL, EX_NAME, EX_TUPLE, EX_UNARY,
+    ItemNode, PAT_CONSTRUCTOR, TYPE_INFER, TYPE_NAMED, TYPE_TUPLE, adt_at, arg_at, effect_decl_at,
+    effect_node_at, effects_at, expr_at, field_at, fn_node_at, list_at, list_len, none, param_at,
+    pat_at, push_symbol, stmt_at, symbol_eq, item_at, type_at, variant_at
+};
+use @vesper/ast::generators::{
+    EX_ASSIGN, EX_INDEX, EX_MATCH, EX_STRUCT, PAT_BIND, PAT_TUPLE, STMT_LET
 };
 use @vesper/ast::lower::{lower_source};
+use @vesper/ast::merge::{ITEM_ADT, ITEM_EFFECT, ITEM_FUNCTION};
 use @vesper/check-diagnostics::{CheckedFields};
 use @vesper/check-lower-input::{checked_all};
 use @vesper/editor-guard::{GUARD_UNKNOWN, ast_trip, editor_limits, unsupported_trip};
@@ -42,6 +47,10 @@ const SCOPED_BOUND_BYTES: u64 = 4096;
 // parser's half: every component serializes the context and one function.
 const SERIALIZED_PER_BYTE: u64 = 24;
 const AGGREGATE_WORK: u64 = 2097152;
+// An upper bound of the budget units one source byte costs the walk (nodes,
+// scope copies), and the factor the check work multiplies the walk by.
+const WALK_WORK_PER_BYTE: u64 = 6;
+const CHECK_WORK_FACTOR: u64 = 4;
 
 // `RecoveryLimits::default()` and `AnalysisLimits::default()`.
 const MAX_SOURCE_BYTES: u64 = 131072;
@@ -151,30 +160,6 @@ pub const SCOPED_DECLINED: u64 = 0;
 pub const SCOPED_UNAVAILABLE: u64 = 1;
 pub const SCOPED_ANALYZED: u64 = 2;
 
-// Node kinds of @vesper/ast.
-const ITEM_ADT: u8 = 1;
-const ITEM_FUNCTION: u8 = 2;
-const ITEM_EFFECT: u8 = 3;
-const TYPE_NAMED: u8 = 1;
-const TYPE_TUPLE: u8 = 2;
-const TYPE_INFER: u8 = 5;
-const EXPR_LITERAL: u8 = 1;
-const EXPR_NAME: u8 = 2;
-const EXPR_TUPLE: u8 = 3;
-const EXPR_STRUCT: u8 = 4;
-const EXPR_BLOCK: u8 = 5;
-const EXPR_CALL: u8 = 6;
-const EXPR_FIELD: u8 = 7;
-const EXPR_INDEX: u8 = 8;
-const EXPR_UNARY: u8 = 10;
-const EXPR_BINARY: u8 = 11;
-const EXPR_ASSIGN: u8 = 12;
-const EXPR_IF: u8 = 13;
-const EXPR_MATCH: u8 = 14;
-const PAT_BIND: u8 = 2;
-const PAT_TUPLE: u8 = 4;
-const PAT_CONSTRUCTOR: u8 = 5;
-const STMT_LET: u8 = 1;
 const PAIR_WORDS: u64 = 2;
 const PAIR_SECOND: u64 = 1;
 const COLON: u8 = 58;
@@ -804,7 +789,7 @@ fn expand(
 
 // `Context::validate`: the reason no function can be checked, or
 // `NO_REASON`, or `DECLINE`.
-fn validate(in a: Ast, in c: Context) -> u64 {
+fn validate(in a: Ast, in c: Context, inout cost: u64) -> u64 {
     let adts = sorted_order(in a, in adt_names(in a, in c));
     let mut variants = ChunkSeq::new[u32]();
     for k in 0..adts.len() {
@@ -885,6 +870,8 @@ fn validate(in a: Ast, in c: Context) -> u64 {
             return RECURSIVE_CONTEXT;
         }
     }
+    // `Context::validate`'s nominal cost: the type nodes the expansion visited.
+    cost = wrapping_add(wrapping_sub(MAX_TYPE_NODES, remaining), 1);
     NO_REASON
 }
 
@@ -963,10 +950,10 @@ fn walk_expr(
         return DECLINE;
     }
     let n = expr_at(in a, e);
-    if n.kind == EXPR_LITERAL {
+    if n.kind == EX_LITERAL {
         return NO_REASON;
     }
-    if n.kind == EXPR_NAME {
+    if n.kind == EX_NAME {
         if !contains_symbol(in scope, n.a) && !constructor(in a, in c, n.a) {
             let global = contains_symbol(in c.functions, n.a);
             let reason = if global {
@@ -978,7 +965,7 @@ fn walk_expr(
         }
         return NO_REASON;
     }
-    if n.kind == EXPR_TUPLE {
+    if n.kind == EX_TUPLE {
         for i in 0..list_len(in a, n.a) {
             let r = visit(in a, in c, list_at(in a, n.a, i), inout scope, depth, inout remaining);
             if r != NO_REASON {
@@ -987,7 +974,7 @@ fn walk_expr(
         }
         return NO_REASON;
     }
-    if n.kind == EXPR_STRUCT {
+    if n.kind == EX_STRUCT {
         if !constructor(in a, in c, n.a) {
             return UNKNOWN_DEPENDENCY;
         }
@@ -1000,7 +987,7 @@ fn walk_expr(
         }
         return NO_REASON;
     }
-    if n.kind == EXPR_BLOCK {
+    if n.kind == EX_BLOCK {
         let mut inner = copy_scope(in scope);
         for i in 0..list_len(in a, n.a) {
             let s = stmt_at(in a, list_at(in a, n.a, i));
@@ -1029,12 +1016,12 @@ fn walk_expr(
         }
         return NO_REASON;
     }
-    if n.kind == EXPR_CALL {
+    if n.kind == EX_CALL {
         if list_len(in a, n.b) != 0 {
             return UNSUPPORTED_FUNCTION;
         }
         let callee = expr_at(in a, n.a);
-        if callee.kind != EXPR_NAME {
+        if callee.kind != EX_NAME {
             return UNSUPPORTED_FUNCTION;
         }
         if contains_symbol(in scope, callee.a) {
@@ -1058,27 +1045,27 @@ fn walk_expr(
         }
         return NO_REASON;
     }
-    if n.kind == EXPR_FIELD {
+    if n.kind == EX_FIELD {
         return visit(in a, in c, n.a, inout scope, depth, inout remaining);
     }
-    if n.kind == EXPR_UNARY {
+    if n.kind == EX_UNARY {
         return visit(in a, in c, n.b, inout scope, depth, inout remaining);
     }
-    if n.kind == EXPR_INDEX {
+    if n.kind == EX_INDEX {
         let first = visit(in a, in c, n.a, inout scope, depth, inout remaining);
         if first != NO_REASON {
             return first;
         }
         return visit(in a, in c, n.b, inout scope, depth, inout remaining);
     }
-    if n.kind == EXPR_BINARY || n.kind == EXPR_ASSIGN {
+    if n.kind == EX_BINARY || n.kind == EX_ASSIGN {
         let first = visit(in a, in c, n.b, inout scope, depth, inout remaining);
         if first != NO_REASON {
             return first;
         }
         return visit(in a, in c, n.c, inout scope, depth, inout remaining);
     }
-    if n.kind == EXPR_IF {
+    if n.kind == EX_IF {
         let condition = visit(in a, in c, n.a, inout scope, depth, inout remaining);
         if condition != NO_REASON {
             return condition;
@@ -1094,7 +1081,7 @@ fn walk_expr(
         }
         return NO_REASON;
     }
-    if n.kind == EXPR_MATCH {
+    if n.kind == EX_MATCH {
         let value = visit(in a, in c, n.a, inout scope, depth, inout remaining);
         if value != NO_REASON {
             return value;
@@ -1399,9 +1386,23 @@ fn open_analysis(
             return declined();
         }
     }
-    let global = validate(in a, in context);
+    let mut nominal_cost: u64 = 0;
+    let global = validate(in a, in context, inout nominal_cost);
     if global == DECLINE {
         return declined();
+    }
+    // Rust charges every walked node `nominal_cost * 4` against the aggregate
+    // budget; bound the walk by its work per source byte and decline a
+    // document that could exhaust the budget there.
+    if global == NO_REASON {
+        let walk = wrapping_mul(bytes.len(), WALK_WORK_PER_BYTE);
+        let charged = wrapping_mul(
+            wrapping_mul(wrapping_add(walk, 1), nominal_cost),
+            CHECK_WORK_FACTOR
+        );
+        if charged > AGGREGATE_WORK {
+            return declined();
+        }
     }
     let mut count: u64 = 0;
     let mut semantic = ChunkSeq::new[u8]();
