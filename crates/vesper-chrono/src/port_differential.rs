@@ -435,6 +435,63 @@ fn abba_ete_flow() {
     );
 }
 
+#[test]
+#[ignore = "release ABBA timing"]
+fn abba_reverse_watch() {
+    use crate::timeline::{ChronoTimelineIndex, InOutWriteEvent, vesper};
+    const WRITES: u32 = 50_000;
+    const PLACES: u64 = 256;
+    const QUERIES: usize = 1_024;
+    let mut rust = ChronoTimelineIndex::new();
+    let mut port = vesper::new_index();
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    for span_id in 1..=WRITES {
+        let lamport_seq = u64::from(span_id);
+        let place_hash = rng.below(PLACES);
+        rust.record_inout_write(InOutWriteEvent {
+            lamport_seq,
+            place_hash,
+            fiber_id: 1,
+            span_id,
+        })
+        .unwrap();
+        let event = vesper::InOutWriteEvent {
+            lamport_seq,
+            place_hash,
+            fiber_id: 1,
+            span_id,
+        };
+        assert_eq!(vesper::record_inout_write(&mut port, event), 0);
+    }
+    let queries: Vec<_> = (0..QUERIES)
+        .map(|_| (rng.below(PLACES), rng.below(u64::from(WRITES)) + 1))
+        .collect();
+    let baseline = || {
+        black_box(&queries)
+            .iter()
+            .map(|&(place, before)| {
+                rust.find_last_writer_before(place, before)
+                    .map_or(0, |(_, write)| write.lamport_seq)
+            })
+            .sum::<u64>()
+    };
+    let candidate = || {
+        black_box(&queries)
+            .iter()
+            .map(|&(place, before)| {
+                let result = vesper::find_last_writer_before_probed(&port, place, before);
+                if result.found {
+                    result.write.lamport_seq
+                } else {
+                    0
+                }
+            })
+            .sum::<u64>()
+    };
+    assert_eq!(baseline(), candidate());
+    report("reverse_watch", batch_benchmark(), baseline, candidate);
+}
+
 fn batch_benchmark() -> RunConfig {
     RunConfig {
         epochs: 30,
