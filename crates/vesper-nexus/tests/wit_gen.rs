@@ -1002,6 +1002,10 @@ mod handles_runtime {
     }
 
     fn instantiate(source: &str) -> (Store<Host>, handles_bindings::Exports) {
+        instantiate_bytes(source.as_bytes())
+    }
+
+    fn instantiate_bytes(source: &[u8]) -> (Store<Host>, handles_bindings::Exports) {
         let engine = Engine::new(wasmtime::Config::new().consume_fuel(true)).unwrap();
         let mut linker: Linker<Host> = Linker::new(&engine);
         host::add_to_linker(&mut linker, |h| h as &mut dyn host::Host).unwrap();
@@ -1011,6 +1015,37 @@ mod handles_runtime {
         let instance = linker.instantiate(&mut store, &component).unwrap();
         let exports = handles_bindings::Exports::new(&mut store, &instance).unwrap();
         (store, exports)
+    }
+
+    #[test]
+    fn component_text_hands_off_the_same_handles() {
+        use vesper_nexus::interpreter::wasm_component_text;
+        let encoded = wasm_component_text(GUEST.as_bytes()).unwrap();
+        let (mut store, exports) = instantiate_bytes(&encoded);
+        for (value, previous) in [(1, 99), (42, 1)] {
+            let (owned,) = exports
+                .swap
+                .call(&mut store, (Resource::new_own(value),))
+                .unwrap();
+            assert_eq!(owned.rep(), previous);
+        }
+        let reference = wat::parse_str(GUEST).unwrap();
+        let mut expected = wasm_open_handles(&reference, 4).unwrap();
+        let mut guest = wasm_open_handles(GUEST.as_bytes(), 4).unwrap();
+        for (op, blob, right) in [
+            ("inspect", 7, 0),
+            ("swap", 1, 0),
+            ("swap", 42, 0),
+            ("unpack", 9, 0),
+            ("unpack", 10, 1),
+        ] {
+            let mut first = [0; 4];
+            let mut second = [0; 4];
+            let binary = wasm_call_handles(&mut expected, op, blob, right, BUDGET, &mut first);
+            let actual = wasm_call_handles(&mut guest, op, blob, right, BUDGET, &mut second);
+            assert_eq!(actual.status, OK);
+            assert_eq!((actual, second), (binary, first));
+        }
     }
 
     #[test]
@@ -1386,6 +1421,18 @@ mod canonical_strings {
         assert_eq!(actual.written, text.len() as u64);
         assert_eq!(actual.consumed, KV_BUDGET - store.get_fuel().unwrap());
         assert_eq!(log, text.as_bytes());
+        let mut from_text = vec![0; text.len()];
+        let lowered = wasm_kv(
+            source.as_bytes(),
+            "run",
+            &[4],
+            KV_BUDGET,
+            0,
+            0,
+            &mut from_text,
+        );
+        assert_eq!(lowered, actual);
+        assert_eq!(from_text, log);
         if !log.is_empty() {
             log.pop();
             assert_eq!(
@@ -1488,6 +1535,28 @@ mod canonical_strings {
     }
 
     #[test]
+    fn rejects_malformed_hex_data_and_unresolved_type_aliases() {
+        for data in [r"\a", r"\0g", r"\zz"] {
+            let source = logging(UTF8, data, 64, 1);
+            assert!(wat::parse_str(&source).is_err());
+            assert!(wasm_open_kv(source.as_bytes()).is_err());
+        }
+        for (before, after) in [
+            ("(eq $level)", "(eq $missing)"),
+            ("(result $l)", "(result $foreign)"),
+            ("(type $level)", "(type $undeclared)"),
+            ("(func $set)", "(func $missing)"),
+            ("(error $fault_e)", "(error $missing)"),
+            ("(instantiate $tuning_shim", "(instantiate $unknown"),
+            ("(memory $memory)", "(memory $undefined)"),
+        ] {
+            let source = KV_GUEST.replacen(before, after, 1);
+            assert_ne!(source, KV_GUEST);
+            assert!(wasm_open_kv(source.as_bytes()).is_err(), "{source}");
+        }
+    }
+
+    #[test]
     fn rejects_duplicate_options() {
         for options in [format!("{UTF8} {UTF16}"), "(memory $memory)".to_string()] {
             let bytes = wat::parse_str(logging(&options, "", 64, 0)).unwrap();
@@ -1498,6 +1567,10 @@ mod canonical_strings {
 }
 
 fn kv_instance(source: &str) -> (Store<KvHost>, kv_bindings::Exports) {
+    kv_instance_bytes(source.as_bytes())
+}
+
+fn kv_instance_bytes(source: &[u8]) -> (Store<KvHost>, kv_bindings::Exports) {
     let engine = Engine::new(wasmtime::Config::new().consume_fuel(true)).unwrap();
     let mut linker: Linker<KvHost> = Linker::new(&engine);
     kv_bindings::store::add_to_linker(&mut linker, |s| s as &mut dyn kv_bindings::store::Host)
@@ -1512,6 +1585,47 @@ fn kv_instance(source: &str) -> (Store<KvHost>, kv_bindings::Exports) {
     let instance = linker.instantiate(&mut store, &component).unwrap();
     let exports = kv_bindings::Exports::new(&mut store, &instance).unwrap();
     (store, exports)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn component_text_kv_instances_match_binary_types_ownership_logs_and_fuel() {
+    use vesper_nexus::interpreter::{
+        OK, wasm_call_kv, wasm_component_text, wasm_kv_capacity, wasm_open_kv,
+    };
+    for source in [
+        KV_GUEST.to_owned(),
+        kv_store_component(),
+        kv_cursor_component(),
+    ] {
+        let encoded = wasm_component_text(source.as_bytes()).unwrap();
+        let (mut store, exports) = kv_instance_bytes(&encoded);
+        let (mut oracle, original) = kv_instance(&source);
+        const CAPACITY: u32 = 8;
+        store.data_mut().capacity = CAPACITY;
+        oracle.data_mut().capacity = CAPACITY;
+        for input in [4, 0, 4] {
+            let a = exports.run.call(&mut store, (input,)).unwrap();
+            let b = original.run.call(&mut oracle, (input,)).unwrap();
+            assert_eq!(a, b);
+            assert_eq!(store.data().logged, oracle.data().logged);
+            assert_eq!(store.get_fuel().unwrap(), oracle.get_fuel().unwrap());
+        }
+        let reference = wat::parse_str(&source).unwrap();
+        let mut expected = wasm_open_kv(&reference).unwrap();
+        let mut guest = wasm_open_kv(source.as_bytes()).unwrap();
+        for item in [&mut expected, &mut guest] {
+            wasm_kv_capacity(item, CAPACITY.into()).unwrap();
+        }
+        for (name, input) in [("run", 4), ("run", 0), ("set-level", 1), ("run", 4)] {
+            let mut first = [0; 16];
+            let mut second = [0; 16];
+            let binary = wasm_call_kv(&mut expected, name, &[input], KV_BUDGET, 0, 0, &mut first);
+            let actual = wasm_call_kv(&mut guest, name, &[input], KV_BUDGET, 0, 0, &mut second);
+            assert_eq!(actual.status, OK);
+            assert_eq!((actual, second), (binary, first));
+        }
+    }
 }
 
 #[test]
