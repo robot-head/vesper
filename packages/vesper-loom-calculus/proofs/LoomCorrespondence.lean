@@ -8630,4 +8630,625 @@ theorem cap_total (l : L) (pos n pkg so sl : UInt64) :
 
 end
 
+section
+
+
+-- The feature loop's three inner traversals all return to that same loop.
+-- Bind them together so a back edge consumes one unit of executable fuel.
+abbrev ManifestScan := UInt64 → UInt64 → Man → UInt64 → L → Unit × L
+abbrev ReferenceScan := UInt64 → UInt64 → UInt64 → UInt64 →
+  Feat → UInt64 → UInt64 → Man → UInt64 → L → Unit × L
+
+structure FeatureChecks where
+  features : ManifestScan
+  dependencies : ReferenceScan
+  nested : ReferenceScan
+  systems : ReferenceScan
+
+def checkFeatures : Nat → FeatureChecks
+  | 0 =>
+    let empty : ReferenceScan := fun _ _ _ _ _ _ _ _ _ _ => default
+    ⟨default, empty, empty, empty⟩
+  | f + 1 =>
+    let prev := checkFeatures f
+    ⟨openmanifest18 (featureNameCode f) (emitIdentity f) (capCode f) prev.dependencies,
+     openmanifest24 (findDepCode f) (emitQuoted f) prev.dependencies prev.nested,
+     openmanifest31 (findFeatCode f) (emitQuoted f) prev.nested prev.systems,
+     openmanifest38 (systemNameCode f) (emitQuoted f) prev.systems prev.features⟩
+
+def Checked (b : L) (run : Nat → Unit × L) (proof : Nat → Option (Unit × L)) :=
+  ∃ v, validationView v = validationView b ∧ Both run proof ((), v)
+
+def checkedFeatures (i n : UInt64) (m : Man) (pkg : UInt64) (b : L) :=
+  Checked b (fun f => (checkFeatures f).features i n m pkg b)
+    (fun f => «$block_check_manifest_18$fuel» f i n m pkg b)
+
+def checkedDependencies (i n j endIx : UInt64) (row : Feat) (so sl : UInt64)
+    (m : Man) (pkg : UInt64) (b : L) :=
+  Checked b (fun f => (checkFeatures f).dependencies i n j endIx row so sl m pkg b)
+    (fun f => «$block_check_manifest_24$fuel» f i n j endIx row so sl m pkg b)
+
+def checkedNested (i n j endIx : UInt64) (row : Feat) (so sl : UInt64)
+    (m : Man) (pkg : UInt64) (b : L) :=
+  Checked b (fun f => (checkFeatures f).nested i n j endIx row so sl m pkg b)
+    (fun f => «$block_check_manifest_31$fuel» f i n j endIx row so sl m pkg b)
+
+def checkedSystems (i n j endIx : UInt64) (row : Feat) (so sl : UInt64)
+    (m : Man) (pkg : UInt64) (b : L) :=
+  Checked b (fun f => (checkFeatures f).systems i n j endIx row so sl m pkg b)
+    (fun f => «$block_check_manifest_38$fuel» f i n j endIx row so sl m pkg b)
+
+end
+
+section
+
+
+abbrev systemBad : UInt64 := 6
+abbrev systemExpected := "expected native name followed by a SemVer requirement: '"
+abbrev systemStepCost : Nat := 7
+abbrev systemReadOffset : Nat := 4
+abbrev systemReportOffset : Nat := 2
+abbrev systemExitCost : Nat := 3
+
+theorem checked_systems (i n j endIx : UInt64) (row : Feat) (so sl : UInt64)
+    (m : Man) (pkg : UInt64) (b : L) (resume : ∀ l, checkedFeatures (i + 1) n m pkg l) :
+    checkedSystems i n j endIx row so sl m pkg b := by
+  by_cases lt : j < endIx
+  · have before : j.toNat < endIx.toNat := lt
+    have step := successor lt
+    cases ok : (sys b (add row.sys_at j)).ok
+    · obtain ⟨pool, ml, _, report⟩ :=
+        quote_report b systemBad pkg so sl systemExpected (sys b (add row.sys_at j)).raw closeQuote
+      let v := { b with pool, diags := b.diags.push (diagnostic systemBad pkg so sl (mark b) ml) }
+      obtain ⟨out, done, rest⟩ := checked_systems i n (j + 1) endIx row so sl m pkg v resume
+      obtain ⟨d, dr, dc⟩ := report.bound
+      unfold systemBad systemExpected closeQuote at dr dc
+      obtain ⟨z, zr, zc⟩ := rest.bound
+      let k := d + z
+      refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + systemStepCost, fun f => ?_⟩
+      · specialize dr (f + k) (by unfold k; omega)
+        rw [← Nat.add_assoc, checkFeatures]
+        simp only [openmanifest38, decide_eq_true lt, ok, dr]
+        exact zr (f + k) (by unfold k; omega)
+      · specialize dc (f + k + systemReportOffset) (by unfold k; omega)
+        unfold systemReportOffset at dc
+        rw [← Nat.add_assoc]
+        simp only [«$block_check_manifest_38$fuel», «$block_check_manifest_39$fuel»,
+            «$block_check_manifest_41$fuel», «$block_check_manifest_43$fuel»,
+            «$block_check_manifest_44$fuel», «$block_check_manifest_46$fuel»,
+            «$block_check_manifest_47$fuel», decide_eq_true lt, ok, dc, Bind.bind, Option.bind]
+        exact zc (f + k) (by unfold k; omega)
+    · obtain ⟨valid, decision⟩ := systemName_total b (sys b (add row.sys_at j)).name
+      cases valid
+      · obtain ⟨pool, ml, _, report⟩ :=
+          quote_report b systemBad pkg so sl systemExpected (sys b (add row.sys_at j)).raw closeQuote
+        let v := { b with pool, diags := b.diags.push (diagnostic systemBad pkg so sl (mark b) ml) }
+        obtain ⟨out, done, rest⟩ := checked_systems i n (j + 1) endIx row so sl m pkg v resume
+        obtain ⟨a, ar, ac⟩ := decision.bound
+        obtain ⟨d, dr, dc⟩ := report.bound
+        unfold systemBad systemExpected closeQuote at dr dc
+        obtain ⟨z, zr, zc⟩ := rest.bound
+        let k := a + d + z
+        refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + systemStepCost, fun f => ?_⟩
+        · specialize ar (f + k) (by unfold k; omega)
+          specialize dr (f + k) (by unfold k; omega)
+          rw [← Nat.add_assoc, checkFeatures]
+          simp only [openmanifest38, decide_eq_true lt, ok, ar, dr]
+          exact zr (f + k) (by unfold k; omega)
+        · specialize ac (f + k + systemReadOffset) (by unfold k; omega)
+          unfold systemReadOffset at ac
+          specialize dc (f + k + systemReportOffset) (by unfold k; omega)
+          unfold systemReportOffset at dc
+          rw [← Nat.add_assoc]
+          simp only [«$block_check_manifest_38$fuel», «$block_check_manifest_39$fuel»,
+              «$block_check_manifest_42$fuel», «$block_check_manifest_43$fuel»,
+              «$block_check_manifest_44$fuel», «$block_check_manifest_46$fuel»,
+              «$block_check_manifest_47$fuel», decide_eq_true lt, ok, ac, dc, Bind.bind, Option.bind]
+          exact zc (f + k) (by unfold k; omega)
+      · obtain ⟨out, done, rest⟩ := checked_systems i n (j + 1) endIx row so sl m pkg b resume
+        obtain ⟨a, ar, ac⟩ := decision.bound
+        obtain ⟨z, zr, zc⟩ := rest.bound
+        let k := a + z
+        refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + systemStepCost, fun f => ?_⟩
+        · specialize ar (f + k) (by unfold k; omega)
+          rw [← Nat.add_assoc, checkFeatures]
+          simp only [openmanifest38, decide_eq_true lt, ok, ar]
+          exact zr (f + k) (by unfold k; omega)
+        · specialize ac (f + k + systemReadOffset) (by unfold k; omega)
+          unfold systemReadOffset at ac
+          rw [← Nat.add_assoc]
+          simp only [«$block_check_manifest_38$fuel», «$block_check_manifest_39$fuel»,
+              «$block_check_manifest_42$fuel», «$block_check_manifest_43$fuel»,
+              «$block_check_manifest_45$fuel», «$block_check_manifest_46$fuel»,
+              «$block_check_manifest_47$fuel», decide_eq_true lt, ok, ac, Bind.bind, Option.bind]
+          exact zc (f + k) (by unfold k; omega)
+  · obtain ⟨out, done, rest⟩ := resume b
+    obtain ⟨z, zr, zc⟩ := rest.bound
+    let k := z
+    refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + systemExitCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, checkFeatures]
+      simp only [openmanifest38, decide_eq_false lt]
+      exact zr (f + k) (by unfold k; omega)
+    · rw [← Nat.add_assoc]
+      simp only [«$block_check_manifest_38$fuel», «$block_check_manifest_40$fuel»,
+          «$block_check_manifest_48$fuel», decide_eq_false lt]
+      exact zc (f + k) (by unfold k; omega)
+termination_by endIx.toNat - j.toNat
+decreasing_by all_goals omega
+
+end
+
+section
+
+
+abbrev refReadOffset : Nat := 3
+abbrev refReportOffset : Nat := 2
+abbrev refStepCost : Nat := 5
+abbrev refExitCost : Nat := 2
+
+abbrev unknownSub : UInt64 := 4
+abbrev nestedPrefix := "feature refers to unknown feature '"
+
+theorem checked_nested (i n j endIx : UInt64) (row : Feat) (so sl : UInt64)
+    (m : Man) (pkg : UInt64) (b : L) (resume : ∀ l, checkedFeatures (i + 1) n m pkg l) :
+    checkedNested i n j endIx row so sl m pkg b := by
+  by_cases lt : j < endIx
+  · have before : j.toNat < endIx.toNat := lt
+    have step := successor lt
+    obtain ⟨result, decision⟩ := findFeat_total b m (id_at b (add row.sub_at j))
+    cases missing : result == Vesper.none
+    · obtain ⟨out, done, rest⟩ := checked_nested i n (j + 1) endIx row so sl m pkg b resume
+      obtain ⟨a, ar, ac⟩ := decision.bound
+      obtain ⟨z, zr, zc⟩ := rest.bound
+      let k := a + z
+      refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + refStepCost, fun f => ?_⟩
+      · specialize ar (f + k) (by unfold k; omega)
+        rw [← Nat.add_assoc, checkFeatures]
+        simp only [openmanifest31, decide_eq_true lt, ar, missing]
+        exact zr (f + k) (by unfold k; omega)
+      · specialize ac (f + k + refReadOffset) (by unfold k; omega)
+        unfold refReadOffset at ac
+        rw [← Nat.add_assoc]
+        simp only [«$block_check_manifest_31$fuel», «$block_check_manifest_32$fuel»,
+            «$block_check_manifest_35$fuel», «$block_check_manifest_36$fuel»,
+            «$block_check_manifest_37$fuel», decide_eq_true lt, ac, missing, Bind.bind, Option.bind]
+        exact zc (f + k) (by unfold k; omega)
+    · obtain ⟨pool, ml, _, report⟩ :=
+        quote_report b unknownSub pkg so sl nestedPrefix (id_at b (add row.sub_at j)) closeQuote
+      let v := { b with pool, diags := b.diags.push (diagnostic unknownSub pkg so sl (mark b) ml) }
+      obtain ⟨out, done, rest⟩ := checked_nested i n (j + 1) endIx row so sl m pkg v resume
+      obtain ⟨a, ar, ac⟩ := decision.bound
+      obtain ⟨d, dr, dc⟩ := report.bound
+      unfold unknownSub nestedPrefix closeQuote at dr dc
+      obtain ⟨z, zr, zc⟩ := rest.bound
+      let k := a + d + z
+      refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + refStepCost, fun f => ?_⟩
+      · specialize ar (f + k) (by unfold k; omega)
+        specialize dr (f + k) (by unfold k; omega)
+        rw [← Nat.add_assoc, checkFeatures]
+        simp only [openmanifest31, decide_eq_true lt, ar, missing, dr]
+        exact zr (f + k) (by unfold k; omega)
+      · specialize ac (f + k + refReadOffset) (by unfold k; omega)
+        unfold refReadOffset at ac
+        specialize dc (f + k + refReportOffset) (by unfold k; omega)
+        unfold refReportOffset at dc
+        rw [← Nat.add_assoc]
+        simp only [«$block_check_manifest_31$fuel», «$block_check_manifest_32$fuel»,
+            «$block_check_manifest_34$fuel», «$block_check_manifest_36$fuel»,
+            «$block_check_manifest_37$fuel», decide_eq_true lt, ac, missing, dc, Bind.bind, Option.bind]
+        exact zc (f + k) (by unfold k; omega)
+  · obtain ⟨out, done, rest⟩ := checked_systems i n 0 row.sys_n row so sl m pkg b resume
+    obtain ⟨z, zr, zc⟩ := rest.bound
+    let k := z
+    refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + refExitCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, checkFeatures]
+      simp only [openmanifest31, decide_eq_false lt]
+      exact zr (f + k) (by unfold k; omega)
+    · rw [← Nat.add_assoc]
+      simp only [«$block_check_manifest_31$fuel», «$block_check_manifest_33$fuel», decide_eq_false lt]
+      exact zc (f + k) (by unfold k; omega)
+termination_by endIx.toNat - j.toNat
+decreasing_by all_goals omega
+
+abbrev undeclaredDep : UInt64 := 5
+abbrev dependenciesPrefix := "feature refers to undeclared dependency "
+
+theorem checked_dependencies (i n j endIx : UInt64) (row : Feat) (so sl : UInt64)
+    (m : Man) (pkg : UInt64) (b : L) (resume : ∀ l, checkedFeatures (i + 1) n m pkg l) :
+    checkedDependencies i n j endIx row so sl m pkg b := by
+  by_cases lt : j < endIx
+  · have before : j.toNat < endIx.toNat := lt
+    have step := successor lt
+    obtain ⟨result, decision⟩ := findDep_total b m (id_at b (add row.deps_at j))
+    cases missing : result == Vesper.none
+    · obtain ⟨out, done, rest⟩ := checked_dependencies i n (j + 1) endIx row so sl m pkg b resume
+      obtain ⟨a, ar, ac⟩ := decision.bound
+      obtain ⟨z, zr, zc⟩ := rest.bound
+      let k := a + z
+      refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + refStepCost, fun f => ?_⟩
+      · specialize ar (f + k) (by unfold k; omega)
+        rw [← Nat.add_assoc, checkFeatures]
+        simp only [openmanifest24, decide_eq_true lt, ar, missing]
+        exact zr (f + k) (by unfold k; omega)
+      · specialize ac (f + k + refReadOffset) (by unfold k; omega)
+        unfold refReadOffset at ac
+        rw [← Nat.add_assoc]
+        simp only [«$block_check_manifest_24$fuel», «$block_check_manifest_25$fuel»,
+            «$block_check_manifest_28$fuel», «$block_check_manifest_29$fuel»,
+            «$block_check_manifest_30$fuel», decide_eq_true lt, ac, missing, Bind.bind, Option.bind]
+        exact zc (f + k) (by unfold k; omega)
+    · obtain ⟨pool, ml, _, report⟩ :=
+        quote_report b undeclaredDep pkg so sl dependenciesPrefix (id_at b (add row.deps_at j)) ""
+      let v := { b with pool, diags := b.diags.push (diagnostic undeclaredDep pkg so sl (mark b) ml) }
+      obtain ⟨out, done, rest⟩ := checked_dependencies i n (j + 1) endIx row so sl m pkg v resume
+      obtain ⟨a, ar, ac⟩ := decision.bound
+      obtain ⟨d, dr, dc⟩ := report.bound
+      unfold undeclaredDep dependenciesPrefix at dr dc
+      obtain ⟨z, zr, zc⟩ := rest.bound
+      let k := a + d + z
+      refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + refStepCost, fun f => ?_⟩
+      · specialize ar (f + k) (by unfold k; omega)
+        specialize dr (f + k) (by unfold k; omega)
+        rw [← Nat.add_assoc, checkFeatures]
+        simp only [openmanifest24, decide_eq_true lt, ar, missing, dr]
+        exact zr (f + k) (by unfold k; omega)
+      · specialize ac (f + k + refReadOffset) (by unfold k; omega)
+        unfold refReadOffset at ac
+        specialize dc (f + k + refReportOffset) (by unfold k; omega)
+        unfold refReportOffset at dc
+        rw [← Nat.add_assoc]
+        simp only [«$block_check_manifest_24$fuel», «$block_check_manifest_25$fuel»,
+            «$block_check_manifest_27$fuel», «$block_check_manifest_29$fuel»,
+            «$block_check_manifest_30$fuel», decide_eq_true lt, ac, missing, dc, Bind.bind, Option.bind]
+        exact zc (f + k) (by unfold k; omega)
+  · obtain ⟨out, done, rest⟩ := checked_nested i n 0 row.sub_n row so sl m pkg b resume
+    obtain ⟨z, zr, zc⟩ := rest.bound
+    let k := z
+    refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + refExitCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, checkFeatures]
+      simp only [openmanifest24, decide_eq_false lt]
+      exact zr (f + k) (by unfold k; omega)
+    · rw [← Nat.add_assoc]
+      simp only [«$block_check_manifest_24$fuel», «$block_check_manifest_26$fuel», decide_eq_false lt]
+      exact zc (f + k) (by unfold k; omega)
+termination_by endIx.toNat - j.toNat
+decreasing_by all_goals omega
+
+end
+
+section
+
+
+abbrev badFeature : UInt64 := 3
+abbrev badFeatureMessage := "invalid feature name"
+abbrev featureDecisionOffset : Nat := 2
+abbrev featureStepCost : Nat := 4
+abbrev featureExitCost : Nat := 2
+
+theorem checked_features (i n : UInt64) (m : Man) (pkg : UInt64) (b : L) :
+    checkedFeatures i n m pkg b := by
+  by_cases lt : i < n
+  · have before : i.toNat < n.toNat := lt
+    have step := successor lt
+    obtain ⟨valid, decision⟩ := featureName_total b (feat b (add m.feat_at i)).name
+    cases valid
+    · let row := (feat b (add m.feat_at i))
+      let so := soff b row.name
+      let sl := slen b row.name
+      obtain ⟨pool, ml, _, report⟩ := identity_report b badFeature pkg row.name badFeatureMessage
+      let v := { b with pool, diags := b.diags.push (diagnostic badFeature pkg so sl (mark b) ml) }
+      obtain ⟨w, frame, scan⟩ := cap_total v row.eff_at row.eff_n pkg so sl
+      obtain ⟨out, done, rest⟩ := checked_dependencies i n 0 row.deps_n row so sl m pkg w
+        (fun l => checked_features (i + 1) n m pkg l)
+      obtain ⟨a, ar, ac⟩ := decision.bound
+      obtain ⟨d, dr, dc⟩ := report.bound
+      unfold badFeature badFeatureMessage row at dr dc
+      obtain ⟨e, er, ec⟩ := scan.bound
+      unfold v so sl row badFeature at er ec
+      obtain ⟨z, zr, zc⟩ := rest.bound
+      let k := a + d + e + z
+      refine ⟨out, done.trans frame, ⟨k + 1, fun f => ?_⟩, k + featureStepCost, fun f => ?_⟩
+      · specialize ar (f + k) (by unfold k; omega)
+        specialize dr (f + k) (by unfold k; omega)
+        specialize er (f + k) (by unfold k; omega)
+        rw [← Nat.add_assoc, checkFeatures]
+        simp only [openmanifest18, decide_eq_true lt, ar, dr, er]
+        exact zr (f + k) (by unfold k; omega)
+      · specialize ac (f + k + featureDecisionOffset) (by unfold k; omega)
+        unfold featureDecisionOffset at ac
+        specialize dc (f + k + 1) (by unfold k; omega)
+        specialize ec (f + k) (by unfold k; omega)
+        rw [← Nat.add_assoc]
+        simp only [«$block_check_manifest_18$fuel», «$block_check_manifest_19$fuel»,
+            «$block_check_manifest_21$fuel», «$block_check_manifest_23$fuel», decide_eq_true lt, ac, dc,
+            ec, Bind.bind, Option.bind]
+        exact zc (f + k) (by unfold k; omega)
+    · let row := (feat b (add m.feat_at i))
+      let so := soff b row.name
+      let sl := slen b row.name
+      obtain ⟨w, frame, scan⟩ := cap_total b row.eff_at row.eff_n pkg so sl
+      obtain ⟨out, done, rest⟩ := checked_dependencies i n 0 row.deps_n row so sl m pkg w
+        (fun l => checked_features (i + 1) n m pkg l)
+      obtain ⟨a, ar, ac⟩ := decision.bound
+      obtain ⟨e, er, ec⟩ := scan.bound
+      unfold so sl row at er ec
+      obtain ⟨z, zr, zc⟩ := rest.bound
+      let k := a + e + z
+      refine ⟨out, done.trans frame, ⟨k + 1, fun f => ?_⟩, k + featureStepCost, fun f => ?_⟩
+      · specialize ar (f + k) (by unfold k; omega)
+        specialize er (f + k) (by unfold k; omega)
+        rw [← Nat.add_assoc, checkFeatures]
+        simp only [openmanifest18, decide_eq_true lt, ar, er]
+        exact zr (f + k) (by unfold k; omega)
+      · specialize ac (f + k + featureDecisionOffset) (by unfold k; omega)
+        unfold featureDecisionOffset at ac
+        specialize ec (f + k) (by unfold k; omega)
+        rw [← Nat.add_assoc]
+        simp only [«$block_check_manifest_18$fuel», «$block_check_manifest_19$fuel»,
+            «$block_check_manifest_22$fuel», «$block_check_manifest_23$fuel», decide_eq_true lt, ac, ec,
+            Bind.bind, Option.bind]
+        exact zc (f + k) (by unfold k; omega)
+  · refine ⟨b, rfl, ⟨1, fun f => ?_⟩, featureExitCost, fun f => ?_⟩
+    · rw [checkFeatures]
+      simp only [openmanifest18, decide_eq_false lt] <;> rfl
+    · simp only [«$block_check_manifest_18$fuel», «$block_check_manifest_20$fuel»,
+        decide_eq_false lt] <;> rfl
+termination_by n.toNat - i.toNat
+decreasing_by all_goals omega
+
+end
+
+section
+
+
+def dependencyChecks : Nat → ManifestScan
+  | 0 => default
+  | f + 1 => openmanifest14 (capCode f) (dependencyChecks f) (checkFeatures f).features
+
+abbrev depCheckCost : Nat := 3
+abbrev depExitCost : Nat := 2
+
+theorem checked_dep_caps (i n : UInt64) (m : Man) (pkg : UInt64) (b : L) :
+    Checked b (fun f => dependencyChecks f i n m pkg b)
+      (fun f => «$block_check_manifest_14$fuel» f i n m pkg b) := by
+  by_cases lt : i < n
+  · have before : i.toNat < n.toNat := lt
+    have step := successor lt
+    let row := dep b (add m.dep_at i)
+    obtain ⟨v, frame, scan⟩ :=
+      cap_total b row.eff_at row.eff_n pkg (soff b row.name) (slen b row.name)
+    obtain ⟨out, done, rest⟩ := checked_dep_caps (i + 1) n m pkg v
+    obtain ⟨a, ar, ac⟩ := scan.bound
+    unfold row at ar ac
+    obtain ⟨z, zr, zc⟩ := rest.bound
+    let k := a + z
+    refine ⟨out, done.trans frame, ⟨k + 1, fun f => ?_⟩, k + depCheckCost, fun f => ?_⟩
+    · specialize ar (f + k) (by unfold k; omega)
+      rw [← Nat.add_assoc, dependencyChecks]
+      simp only [openmanifest14, decide_eq_true lt, ar]
+      exact zr (f + k) (by unfold k; omega)
+    · specialize ac (f + k + 1) (by unfold k; omega)
+      rw [← Nat.add_assoc]
+      simp only [«$block_check_manifest_14$fuel», «$block_check_manifest_15$fuel»,
+          «$block_check_manifest_17$fuel», decide_eq_true lt, ac, Bind.bind, Option.bind]
+      exact zc (f + k) (by unfold k; omega)
+  · obtain ⟨out, done, rest⟩ := checked_features 0 m.feat_n m pkg b
+    obtain ⟨z, zr, zc⟩ := rest.bound
+    let k := z
+    refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + depExitCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, dependencyChecks]
+      simp only [openmanifest14, decide_eq_false lt]
+      exact zr (f + k) (by unfold k; omega)
+    · rw [← Nat.add_assoc]
+      simp only [«$block_check_manifest_14$fuel», «$block_check_manifest_16$fuel», decide_eq_false lt]
+      exact zc (f + k) (by unfold k; omega)
+termination_by n.toNat - i.toNat
+decreasing_by omega
+
+end
+
+section
+
+
+def pathChecks : Nat → UInt64 → UInt64 → Man → UInt64 → UInt64 → UInt64 → L → Unit × L
+  | 0 => fun _ _ _ _ _ _ _ => default
+  | f + 1 => openmanifest7 (pathTextCode f) (emitQuoted f) (pathChecks f) (dependencyChecks f)
+
+abbrev badBuild : UInt64 := 2
+abbrev pathExpected := "build input path must be relative and traversal-free: '"
+abbrev pathStepCost : Nat := 5
+abbrev pathReadOffset : Nat := 3
+abbrev pathReportOffset : Nat := 2
+abbrev pathExitCost : Nat := 3
+
+theorem checked_paths (i n : UInt64) (m : Man) (so sl pkg : UInt64) (b : L) :
+    Checked b (fun f => pathChecks f i n m so sl pkg b)
+      (fun f => «$block_check_manifest_7$fuel» f i n m so sl pkg b) := by
+  by_cases lt : i < n
+  · have before : i.toNat < n.toNat := lt
+    have step := successor lt
+    obtain ⟨valid, decision⟩ := pathText_total b (id_at b (add m.path_at i))
+    cases valid
+    · obtain ⟨pool, ml, _, report⟩ :=
+        quote_report b badBuild pkg so sl pathExpected (id_at b (add m.path_at i)) closeQuote
+      let v := { b with pool, diags := b.diags.push (diagnostic badBuild pkg so sl (mark b) ml) }
+      obtain ⟨out, done, rest⟩ := checked_paths (i + 1) n m so sl pkg v
+      obtain ⟨a, ar, ac⟩ := decision.bound
+      obtain ⟨d, dr, dc⟩ := report.bound
+      unfold badBuild pathExpected closeQuote at dr dc
+      obtain ⟨z, zr, zc⟩ := rest.bound
+      let k := a + d + z
+      refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + pathStepCost, fun f => ?_⟩
+      · specialize ar (f + k) (by unfold k; omega)
+        specialize dr (f + k) (by unfold k; omega)
+        rw [← Nat.add_assoc, pathChecks]
+        simp only [openmanifest7, decide_eq_true lt, ar, dr]
+        exact zr (f + k) (by unfold k; omega)
+      · specialize ac (f + k + pathReadOffset) (by unfold k; omega)
+        unfold pathReadOffset at ac
+        specialize dc (f + k + pathReportOffset) (by unfold k; omega)
+        unfold pathReportOffset at dc
+        rw [← Nat.add_assoc]
+        simp only [«$block_check_manifest_7$fuel», «$block_check_manifest_8$fuel»,
+            «$block_check_manifest_10$fuel», «$block_check_manifest_12$fuel»,
+            «$block_check_manifest_13$fuel», decide_eq_true lt, ac, dc, Bind.bind, Option.bind]
+        exact zc (f + k) (by unfold k; omega)
+    · obtain ⟨out, done, rest⟩ := checked_paths (i + 1) n m so sl pkg b
+      obtain ⟨a, ar, ac⟩ := decision.bound
+      obtain ⟨z, zr, zc⟩ := rest.bound
+      let k := a + z
+      refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + pathStepCost, fun f => ?_⟩
+      · specialize ar (f + k) (by unfold k; omega)
+        rw [← Nat.add_assoc, pathChecks]
+        simp only [openmanifest7, decide_eq_true lt, ar]
+        exact zr (f + k) (by unfold k; omega)
+      · specialize ac (f + k + pathReadOffset) (by unfold k; omega)
+        unfold pathReadOffset at ac
+        rw [← Nat.add_assoc]
+        simp only [«$block_check_manifest_7$fuel», «$block_check_manifest_8$fuel»,
+            «$block_check_manifest_11$fuel», «$block_check_manifest_12$fuel»,
+            «$block_check_manifest_13$fuel», decide_eq_true lt, ac, Bind.bind, Option.bind]
+        exact zc (f + k) (by unfold k; omega)
+  · obtain ⟨out, done, rest⟩ := checked_dep_caps 0 m.dep_n m pkg b
+    obtain ⟨z, zr, zc⟩ := rest.bound
+    let k := z
+    refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + pathExitCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, pathChecks]
+      simp only [openmanifest7, decide_eq_false lt]
+      exact zr (f + k) (by unfold k; omega)
+    · rw [← Nat.add_assoc]
+      simp only [«$block_check_manifest_7$fuel», «$block_check_manifest_9$fuel»,
+          «$block_check_manifest_3$fuel», decide_eq_false lt]
+      exact zc (f + k) (by unfold k; omega)
+termination_by n.toNat - i.toNat
+decreasing_by all_goals omega
+
+end
+
+section
+
+
+def manifestCode (f : Nat) :=
+  openmanifest (writeText f) (capCode f) (warning f) (pathChecks f) (dependencyChecks f)
+
+abbrev ceilingSubject := "package.capability_ceiling"
+abbrev buildSubject := "build-sandbox"
+abbrev networkSubject := "build-sandbox.allow_network"
+abbrev networkMessage := "Loom build components have no network authority"
+abbrev plainReadOffset : Nat := 2
+abbrev sandboxReadOffset : Nat := 3
+abbrev plainCost : Nat := 4
+abbrev sandboxCost : Nat := 5
+
+theorem manifest_total (b : L) (mi : UInt64) :
+    Checked b (fun f => manifestCode f b mi) (fun f => «check_manifest$fuel» f b mi) := by
+  let m := man b mi
+  obtain ⟨pool, _, before⟩ := write_text b ceilingSubject
+  let fresh := { b with pool }
+  obtain ⟨v, frame, scan⟩ :=
+    cap_total fresh m.ceil_at m.ceil_n m.name (mark b) (since fresh (mark b))
+  cases sandbox : (man b mi).sandbox
+  · obtain ⟨out, done, rest⟩ := checked_dep_caps 0 m.dep_n m m.name v
+    obtain ⟨a, ar, ac⟩ := before.bound
+    unfold ceilingSubject at ar ac
+    obtain ⟨d, dr, dc⟩ := scan.bound
+    unfold m fresh at dr dc
+    obtain ⟨z, zr, zc⟩ := rest.bound
+    let k := a + d + z
+    refine ⟨out, done.trans frame, ⟨k, fun f => ?_⟩, k + plainCost, fun f => ?_⟩
+    · specialize ar (f + k) (by unfold k; omega)
+      specialize dr (f + k) (by unfold k; omega)
+      simp only [manifestCode, openmanifest, ar, dr, sandbox]
+      exact zr (f + k) (by unfold k; omega)
+    · specialize ac (f + k + plainReadOffset) (by unfold k; omega)
+      unfold plainReadOffset at ac
+      specialize dc (f + k + plainReadOffset) (by unfold k; omega)
+      unfold plainReadOffset at dc
+      rw [← Nat.add_assoc]
+      simp only [«check_manifest$fuel», «$block_check_manifest_0$fuel», «$block_check_manifest_2$fuel»,
+          «$block_check_manifest_3$fuel», ac, dc, sandbox, Bind.bind, Option.bind]
+      exact zc (f + k) (by unfold k; omega)
+  · cases net : (man b mi).net
+    · obtain ⟨p, _, subject⟩ := write_text v buildSubject
+      let u := { v with pool := p }
+      obtain ⟨out, done, rest⟩ := checked_paths 0 m.path_n m (mark v) (since u (mark v)) m.name u
+      obtain ⟨a, ar, ac⟩ := before.bound
+      unfold ceilingSubject at ar ac
+      obtain ⟨d, dr, dc⟩ := scan.bound
+      unfold m fresh at dr dc
+      obtain ⟨r, rr, rc⟩ := subject.bound
+      unfold buildSubject at rr rc
+      obtain ⟨z, zr, zc⟩ := rest.bound
+      let k := a + d + r + z
+      refine ⟨out, done.trans frame, ⟨k, fun f => ?_⟩, k + sandboxCost, fun f => ?_⟩
+      · specialize ar (f + k) (by unfold k; omega)
+        specialize dr (f + k) (by unfold k; omega)
+        specialize rr (f + k) (by unfold k; omega)
+        simp only [manifestCode, openmanifest, ar, dr, sandbox, net, rr]
+        exact zr (f + k) (by unfold k; omega)
+      · specialize ac (f + k + sandboxReadOffset) (by unfold k; omega)
+        unfold sandboxReadOffset at ac
+        specialize dc (f + k + sandboxReadOffset) (by unfold k; omega)
+        unfold sandboxReadOffset at dc
+        specialize rc (f + k) (by unfold k; omega)
+        rw [← Nat.add_assoc]
+        simp only [«check_manifest$fuel», «$block_check_manifest_0$fuel», «$block_check_manifest_1$fuel»,
+            «$block_check_manifest_5$fuel», «$block_check_manifest_6$fuel», ac, dc, sandbox, net, rc,
+            Bind.bind, Option.bind]
+        exact zc (f + k) (by unfold k; omega)
+    · obtain ⟨p, sl, mo, ml, _, message⟩ :=
+        warning_report v badBuild m.name networkSubject networkMessage
+      let warned := { v with
+        pool := p
+        diags := v.diags.push (diagnostic badBuild m.name (mark v) sl mo ml) }
+      obtain ⟨q, _, subject⟩ := write_text warned buildSubject
+      let u := { warned with pool := q }
+      obtain ⟨out, done, rest⟩ := checked_paths 0 m.path_n m (mark warned) (since u (mark warned)) m.name u
+      obtain ⟨a, ar, ac⟩ := before.bound
+      unfold ceilingSubject at ar ac
+      obtain ⟨d, dr, dc⟩ := scan.bound
+      unfold m fresh at dr dc
+      obtain ⟨w, wr, wc⟩ := message.bound
+      unfold badBuild networkSubject networkMessage m at wr wc
+      obtain ⟨r, rr, rc⟩ := subject.bound
+      unfold buildSubject warned badBuild m at rr rc
+      obtain ⟨z, zr, zc⟩ := rest.bound
+      let k := a + d + w + r + z
+      refine ⟨out, done.trans frame, ⟨k, fun f => ?_⟩, k + sandboxCost, fun f => ?_⟩
+      · specialize ar (f + k) (by unfold k; omega)
+        specialize dr (f + k) (by unfold k; omega)
+        specialize wr (f + k) (by unfold k; omega)
+        specialize rr (f + k) (by unfold k; omega)
+        simp only [manifestCode, openmanifest, ar, dr, sandbox, net, wr, rr]
+        exact zr (f + k) (by unfold k; omega)
+      · specialize ac (f + k + sandboxReadOffset) (by unfold k; omega)
+        unfold sandboxReadOffset at ac
+        specialize dc (f + k + sandboxReadOffset) (by unfold k; omega)
+        unfold sandboxReadOffset at dc
+        specialize wc (f + k + 1) (by unfold k; omega)
+        specialize rc (f + k) (by unfold k; omega)
+        rw [← Nat.add_assoc]
+        simp only [«check_manifest$fuel», «$block_check_manifest_0$fuel», «$block_check_manifest_1$fuel»,
+            «$block_check_manifest_4$fuel», «$block_check_manifest_6$fuel», ac, dc, sandbox, net, wc, rc,
+            Bind.bind, Option.bind]
+        exact zc (f + k) (by unfold k; omega)
+
+end
+
+section
+
+
+theorem manifest_validates (b : L) : Validates manifestCode b := by
+  intro i l _ _
+  exact manifest_total l (candidate b i)
+
+theorem validated_packages {b : L} (ok : Candidates b) :
+    ∃ v n l, Winners b b.work.size.toUInt64 v ∧ PackageColumns v b.k n l ∧
+      (∀ p, p < n → ∃ m, Selected l p m ∧ l.pname[p.toNat]? = some m.name ∧ sw l.pof m.name = p) ∧
+      Both (fun f => winnerCode manifestCode f b) (fun f => «select_winners$fuel» f b) ((), v) ∧
+      Both (fun f => packageCode f v b.k) (fun f => «package_indices$fuel» f v b.k) (n, l) := by
+  exact ordered_packages ok (manifest_validates b)
+
+end
+
 end Vesper.LoomCorrespondence
