@@ -89,4 +89,65 @@ theorem distinct_brand_rejected {a b : Export}
     (different : a.key.model ≠ b.key.model) : ¬ Compatible a b :=
   fun ok => different (congrArg Identity.model ok.1)
 
+-- One key per exported symbol or named layout. A table entry is its
+-- complete declaration, including the order of parameter and field lists.
+-- Keys in the two namespaces must be distinguished by the producer.
+-- Intern keys across both builds. The payload retains the original
+-- qualified key alongside the declaration, so sharing a numeric key
+-- cannot make a differently named declaration compare equal.
+abbrev Table := List (Nat × String)
+
+def checkTable (old new : Table) : Bool :=
+  decide (old.map Prod.fst).Nodup && decide (new.map Prod.fst).Nodup &&
+    old.all fun row => new.lookup row.1 == some row.2
+
+theorem table_exact (old new : Table) :
+    checkTable old new = true ↔
+      (old.map Prod.fst).Nodup ∧ (new.map Prod.fst).Nodup ∧
+      ∀ entry ∈ old, new.lookup entry.1 = some entry.2 := by
+  simp [checkTable, List.all_eq_true, and_assoc]
+
+private theorem lookup_entry {rows : Table} (unique : (rows.map Prod.fst).Nodup)
+    {entry : Nat × String} (hit : entry ∈ rows) :
+    rows.lookup entry.1 = some entry.2 := by
+  induction rows with
+  | nil => contradiction
+  | cons head tail ih =>
+    obtain ⟨k, value⟩ := head
+    simp only [List.map_cons, List.nodup_cons] at unique
+    rcases List.mem_cons.mp hit with eq | mem
+    · simp [eq, List.lookup]
+    · have ne : entry.1 ≠ k := fun eq =>
+        unique.1 (List.mem_map.mpr ⟨entry, mem, eq⟩)
+      simp [List.lookup, beq_eq_false_iff_ne.mpr ne, ih unique.2 mem]
+
+-- Sort by interned key to make comparison linear in the table length:
+-- the concrete proof can use reflexivity on complete declarations
+-- instead of computing string equality inside the kernel.
+theorem ordered_extension (old new : Table)
+    (oldKeys : old.map Prod.fst = List.range old.length)
+    (newKeys : new.map Prod.fst = List.range new.length)
+    (preserved : new.take old.length = old) :
+    checkTable old new = true := by
+  have unique : (new.map Prod.fst).Nodup := newKeys.symm ▸ List.nodup_range
+  refine (table_exact old new).mpr ⟨by rw [oldKeys]; exact List.nodup_range, unique, ?_⟩
+  intro entry mem
+  exact lookup_entry unique (List.mem_of_mem_take (preserved.symm ▸ mem : entry ∈ new.take old.length))
+
+-- Clients can use many symbols and repeat a lookup arbitrarily. They
+-- only require definitions present in the baseline, so adding an export
+-- is harmless. This does not identify a declaration with machine code.
+theorem table_transport {old new : Table} (ok : checkTable old new = true)
+    (required : List Nat) (known : ∀ key ∈ required, (old.lookup key).isSome)
+    (client : List (Option String) → Prop) (valid : client (required.map (old.lookup ·))) :
+    client (required.map (new.lookup ·)) := by
+  have agree : required.map (new.lookup ·) = required.map (old.lookup ·) := by
+    apply List.map_congr_left
+    intro key mem
+    obtain ⟨payload, hit⟩ := Option.isSome_iff_exists.mp (known key mem)
+    rw [hit]
+    obtain ⟨before, after, eq, _⟩ := List.lookup_eq_some_iff.mp hit
+    exact (table_exact _ _ |>.mp ok).2.2 (key, payload) (by simp [eq])
+  rwa [agree]
+
 end Vesper.ReleaseContract

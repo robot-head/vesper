@@ -1,7 +1,9 @@
 """Attest that the exact release candidate passed all required validation."""
 
+load("@std//hash.axl", "sha256")
 load("./ci-gate.axl", "GATE_CONTEXT")
-load("./lib/process.axl", "capture")
+load("./lib/kernel-replay.axl", "kernel_replay")
+load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
 
 # The CI gate passes only when every GitHub Actions run on the candidate
 # passed, Linux checks included (#6189, #6781).
@@ -91,7 +93,223 @@ attest_release_validation = task(
     implementation = _ready,
 )
 
+# A source interface alone has no target, field offsets or lowered calling
+# convention. Re-run the *same* library build for each object; its generated
+# interface and symbol table describe that object only if the bytes match.
+_OBJECT_FORMATS = {
+    "x86_64-unknown-linux-gnu": "elf64-x86-64",
+    "aarch64-unknown-linux-gnu": "elf64-littleaarch64",
+    "riscv64gc-unknown-linux-gnu": "elf64-littleriscv",
+    "x86_64-apple-darwin": "Mach-O 64-bit x86-64",
+    "aarch64-apple-darwin": "Mach-O arm64",
+    "x86_64-pc-windows-msvc": "COFF-x86-64",
+}
+_TARGET_DARWIN = "-apple-darwin"
+_ABI_TAGS = ["vesper.native.export-abi/" + str(v) for v in [1, 2, 3, 4]]
+_SYMBOL_TYPE_TEXT = "T"
+_FORMAT_PREFIX = "Format: "
+_SYMBOL_COLUMNS = 4  # llvm-nm --format=posix prints name, type, value, size.
+_SYMBOL_NAME = 0
+_SYMBOL_TYPE = 1
+_COMPARE_USAGE = "aspect ci compare-export-builds -- COMPILER TARGET LIBRARY OLD_ROOT NEW_ROOT OLD_OBJECT NEW_OBJECT"
+_COMPARE_ARGUMENTS = 7
+_EXPORT_MODULE = "ExportEvidence"
+_PROOF_SOURCE = """import ReleaseContract
+
+namespace Vesper.ExportEvidence
+open ReleaseContract
+
+def baseline : Table := %s
+def candidate : Table := %s
+
+theorem valid : checkTable baseline candidate = true :=
+  ordered_extension baseline candidate (by decide) (by decide) rfl
+
+theorem preserved
+    (required : List Nat)
+    (known : ∀ key ∈ required, (baseline.lookup key).isSome)
+    (client : List (Option String) → Prop)
+    (validClient : client (required.map (baseline.lookup ·))) :
+    client (required.map (candidate.lookup ·)) :=
+  table_transport valid required known client validClient
+
+end Vesper.ExportEvidence
+"""
+
+def _lean_table(interface, target, keys):
+    # Use complete JSON values, without reducing strings to hashes. Quote
+    # them again as data so that even quotes in ABI names stay in literals.
+    metadata = {k: v for k, v in interface.items() if k not in ["types", "functions"]}
+    entries = [("metadata", [target, metadata])]
+    entries.extend([("type/" + key, value) for key, value in interface["types"].items()])
+    entries.extend([("function/" + f["symbol"], f) for f in interface["functions"]])
+    # Intern each qualified key once across the two interfaces. The
+    # original string remains in the compared declaration. Natural keys
+    # avoid reducing repeated UTF-8 comparisons in Lean's kernel.
+    rows = []
+    for key, value in entries:
+        index = keys.setdefault(key, len(keys))
+        rows.append((index, json.encode(json.encode([key, value]))))
+    return "[\n" + ",\n".join(["  (%d, %s)" % row for row in sorted(rows)]) + "]"
+
+def _prove_export_tables(ctx, root, work, target, old, new):
+    prefix = capture(ctx, "lean", ["--print-prefix"], root).strip()
+    lean = prefix + "/bin/lean"
+    ctx.std.fs.copy(root + "/tools/proof-audit/Audit.lean", work + "/Audit.lean")
+    ctx.std.fs.copy(root + "/lean/ReleaseContract.lean", work + "/ReleaseContract.lean")
+    source = work + "/" + _EXPORT_MODULE + ".lean"
+    keys = {}
+    ctx.std.fs.write(source, _PROOF_SOURCE % (_lean_table(old, target, keys), _lean_table(new, target, keys)))
+    for module in ["ReleaseContract", _EXPORT_MODULE]:
+        check(ctx, lean, ["-o", module + ".olean", module + ".lean"], work, {"LEAN_PATH": work})
+    required = {
+        "Vesper.ExportEvidence.valid": ["Vesper.ReleaseContract.checkTable", "Vesper.ReleaseContract.ordered_extension", "Vesper.ExportEvidence.baseline", "Vesper.ExportEvidence.candidate"],
+        "Vesper.ExportEvidence.preserved": ["Vesper.ReleaseContract.table_transport", "Vesper.ExportEvidence.valid"],
+    }
+    return {
+        "axioms": kernel_replay(ctx, work, lean, prefix, _EXPORT_MODULE, required.keys(), required),
+        "source_sha256": _hash_file(ctx, source),
+        "contract_sha256": _hash_file(ctx, work + "/ReleaseContract.lean"),
+    }
+
+def _hash_file(ctx, path):
+    digest = sha256()
+    for chunk in ctx.std.fs.open(path):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+def _coverage_error(interface, target, header, symbols):
+    if interface.get("abi") not in _ABI_TAGS or not interface.get("library"):
+        return "unknown ABI or unnamed library"
+    formats = [line[len(_FORMAT_PREFIX):] for line in header.splitlines() if line.startswith(_FORMAT_PREFIX)]
+    if target not in _OBJECT_FORMATS or formats != [_OBJECT_FORMATS[target]]:
+        return "object format does not match " + target
+    names = [f["symbol"] for f in interface["functions"]]
+    names.extend(interface.get("runtime", {}).values())
+    names.extend([ty["drop_symbol"] for ty in interface["types"].values() if "drop_symbol" in ty])
+    if not names or not all(names) or len(names) != len({name: True for name in names}):
+        return "empty or duplicate interface symbol"
+    external = []
+    for line in symbols.splitlines():
+        words = line.split()
+        if len(words) != _SYMBOL_COLUMNS or words[_SYMBOL_TYPE] != _SYMBOL_TYPE_TEXT:
+            return "unexpected external definition: " + line
+        external.append(words[_SYMBOL_NAME])
+    prefix = "_" if target.endswith(_TARGET_DARWIN) else ""
+    if sorted(external) != sorted([prefix + name for name in names]):
+        return "external definitions differ from the interface"
+    return ""
+
+def _interface_errors(old, new):
+    # Include every field in a declaration, in particular the ordered
+    # variants, offsets, lowered pass modes, result words and failure ABI.
+    errors = []
+    for field in sorted({key: True for key in list(old) + list(new)}):
+        if field not in ["types", "functions"] and old.get(field) != new.get(field):
+            errors.append("changed " + field)
+    for name, declaration in old["types"].items():
+        if new["types"].get(name) != declaration:
+            errors.append("removed or changed type " + name)
+    functions = {f["symbol"]: f for f in new["functions"]}
+    for declaration in old["functions"]:
+        symbol = declaration["symbol"]
+        if functions.get(symbol) != declaration:
+            errors.append("removed or changed function " + symbol)
+    return errors
+
+def _rebuild_export(ctx, root, compiler, target, library, source, candidate, stem):
+    obj = stem + ".o"
+    manifest = stem + ".json"
+    capture(ctx, compiler, [
+        "build", "--lib", "--target", target, "--lib-name", library, source,
+        "-o", obj, "--interface", manifest,
+    ], root)
+    digest = _hash_file(ctx, obj)
+    if digest != _hash_file(ctx, candidate):
+        fail("Supplied object differs from a fresh build: " + candidate)
+    interface = json.decode(ctx.std.fs.read_to_string(manifest))
+    if interface["library"] != library:
+        fail("Library name mismatch for " + candidate)
+    header = capture(ctx, "llvm-readobj", ["--file-header", obj], root)
+    symbols = capture(ctx, "llvm-nm", ["--defined-only", "--extern-only", "--format=posix", obj], root)
+    error = _coverage_error(interface, target, header, symbols)
+    if error:
+        fail(candidate + ": " + error)
+    return struct(interface = interface, receipt = {
+        "object_sha256": digest,
+        "interface_sha256": _hash_file(ctx, manifest),
+        "types": sorted(interface["types"]),
+        "symbols": sorted([line.split()[_SYMBOL_NAME] for line in symbols.splitlines()]),
+    })
+
+def _compare_exports(ctx: TaskContext) -> int:
+    args = ctx.args.tool_args
+    if len(args) != _COMPARE_ARGUMENTS:
+        fail(_COMPARE_USAGE)
+    compiler, target, library, old_source, new_source, old_obj, new_obj = args
+    if target not in _OBJECT_FORMATS:
+        fail("Unrecognized native target: " + target)
+    root = ctx.std.env.aspect_root_dir()
+    compiler = root_path(root, compiler)
+    compiler_hash = _hash_file(ctx, compiler)
+    work = scratch_dir(ctx, "vesper-exports-")
+    old = _rebuild_export(ctx, root, compiler, target, library, root_path(root, old_source), root_path(root, old_obj), work + "/old")
+    new = _rebuild_export(ctx, root, compiler, target, library, root_path(root, new_source), root_path(root, new_obj), work + "/new")
+    errors = _interface_errors(old.interface, new.interface)
+    if errors:
+        fail("\n".join(errors))
+    if compiler_hash != _hash_file(ctx, compiler):
+        fail("Compiler changed during export comparison")
+    ctx.std.io.stdout.write(json.encode({
+        "schema_version": 1,
+        "compiler_sha256": compiler_hash,
+        "library": library,
+        "target": target,
+        "baseline": old.receipt,
+        "candidate": new.receipt,
+        "proof": _prove_export_tables(ctx, root, work, target, old.interface, new.interface),
+    }) + "\n")
+    return 0
+
+compare_export_builds = task(
+    kind = "compare-export-builds",
+    group = ["ci"],
+    summary = "Rebuild two native objects and compare their exported signatures, layouts and symbol coverage",
+    implementation = _compare_exports,
+    args = {"tool_args": args.trailing_var_args(description = _COMPARE_USAGE)},
+)
+
+def _test_exports():
+    fn = {"symbol": "entry", "result_words": 1}
+    layout = {"fields": [{"name": "a", "offset": 0}, {"name": "b", "offset": 1}]}
+    base = {"abi": _ABI_TAGS[-1], "library": "test", "types": {"Pair": layout}, "functions": [fn], "runtime": {"seq_new": "alloc"}}
+    symbols = "entry T 0 20\nalloc T 0 10\n"
+    target = "x86_64-unknown-linux-gnu"
+    header = _FORMAT_PREFIX + _OBJECT_FORMATS[target]
+    if _coverage_error(base, target, header, symbols):
+        fail("Rejected an exact symbol inventory")
+    for invalid in ["", "entry T 0 1", symbols + "extra T 0 1", symbols + symbols, symbols.replace("T", "D")]:
+        if not _coverage_error(base, target, header, invalid):
+            fail("Accepted an incorrect symbol inventory")
+    if not _coverage_error(base, "aarch64-unknown-linux-gnu", header, symbols):
+        fail("Accepted a wrong-target object")
+    if not _coverage_error(dict(base, functions = [fn, fn]), target, header, symbols):
+        fail("Accepted two declarations for one symbol")
+    if _interface_errors(base, dict(base, functions = [fn, {"symbol": "added"}])):
+        fail("Rejected a compatible addition")
+    for changed in [
+        dict(base, types = {}),
+        dict(base, types = {"Pair": {"fields": [{"name": "a", "offset": 0}, {"name": "b", "offset": 2}]}}),
+        dict(base, functions = []),
+        dict(base, functions = [dict(fn, result_words = 2)]),
+        dict(base, abi = _ABI_TAGS[0]),
+        dict(base, runtime = {}),
+    ]:
+        if not _interface_errors(base, changed):
+            fail("Accepted a changed native export")
+
 def _test(ctx: TaskContext) -> int:
+    _test_exports()
     sha = "a" * 40
     for invalid in [None, "", "main", "v1.0.0", "a" * 39, "A" * 40, sha + ";bad"]:
         if valid_candidate(invalid) or candidate_receipt(invalid, invalid, "full"):
