@@ -537,28 +537,36 @@ theorem append_read (f : Func) (i id : UInt32) (valid : i.toNat < f.insts.size)
     exact ⟨Kept.trans (g := mid) ⟨rfl,rfl,rfl,rfl,rfl,fun _ => rfl⟩ h.1,h.2.1,h.2.2.1.trans size,h.2.2.2⟩
   · exact append_write f i id data { block with first := i } valid inside rfl
 
-theorem placed (b : Builder) (d : UInt32) (small : b.f.insts.size < invalid.toNat)
+def place (b : Builder) (d : InstData) : Builder :=
+  let (i,f) := «Func::make_inst» b.f d
+  let placed := («Func::append_inst» (noResults f i) i b.position).2
+  let final := if b.srcloc != invalid then («Func::set_srcloc» placed i b.srcloc).2 else placed
+  { b with f := final }
+
+def SameRow (d x : InstData) (block : UInt32) : Prop :=
+  x.cat = d.cat ∧ x.op = d.op ∧ x.ty = d.ty ∧ x.imm = d.imm ∧ x.flags = d.flags ∧
+  x.offset = d.offset ∧ x.a0 = d.a0 ∧ x.an = d.an ∧ x.d0 = d.d0 ∧ x.dn = d.dn ∧ x.rn = 0 ∧ x.block = block
+
+theorem read_back (b : Builder) (d : InstData) (small : b.f.insts.size < invalid.toNat)
     (inside : b.position.toNat < b.f.blocks.size) :
-    let f := layOut b d
-    let i := (make b d).1
-    let data := «Func::inst» f i
+    let f := (place b d).f
+    let i := («Func::make_inst» b.f d).1
     Kept b.f f ∧ i.toNat = b.f.insts.size ∧ i ≠ invalid ∧ f.insts.size = b.f.insts.size+1 ∧
-      («Func::blk» f b.position).last = i ∧ data.cat = jumpCat ∧ data.d0 = d ∧ data.dn = 1 ∧
-      data.rn = 0 ∧ data.block = b.position := by
-  let i := (make b d).1
-  let f := (make b d).2
+      («Func::blk» f b.position).last = i ∧ SameRow d («Func::inst» f i) b.position := by
+  let i := («Func::make_inst» b.f d).1
+  let f := («Func::make_inst» b.f d).2
   have size : f.insts.size = b.f.insts.size+1 := Array.size_push _
   have fresh : i.toNat = b.f.insts.size := narrow _ (Nat.lt_trans small invalid.toNat_lt)
   have present : i ≠ invalid := by intro h; rw [h] at fresh; omega
   have ok : i.toNat < f.insts.size := by omega
-  have saved : «Func::inst» f i = instruction d := by
-    have rows : f.insts = b.f.insts.push (instruction d) := rfl
+  have saved : «Func::inst» f i = d := by
+    have rows : f.insts = b.f.insts.push d := rfl
     simp only [«Func::inst»,«$block_Func::inst_0»,widen,fresh,rows,Array.getElem?_push_size]
     rfl
   let g := noResults f i
   have init := put_inst_reads f i { «Func::inst» f i with r0 := n32 f.results.size.toUInt64, rn := 0 } ok
   have count : g.insts.size = f.insts.size := init.2
-  have initial : «Func::inst» g i = { instruction d with r0 := n32 f.results.size.toUInt64, rn := 0 } := by
+  have initial : «Func::inst» g i = { d with r0 := n32 f.results.size.toUInt64, rn := 0 } := by
     rw [← saved]
     exact init.1
   let mid := («Func::append_inst» g i b.position).2
@@ -569,23 +577,33 @@ theorem placed (b : Builder) (d : UInt32) (small : b.f.insts.size < invalid.toNa
       { «Func::inst» g i with block := b.position, prev := («Func::blk» g b.position).last, next := invalid } :=
     app.2.1
   rw [initial] at placed
-  unfold layOut
+  unfold place
   cases loc : b.srcloc != invalid <;> simp only [Bool.false_eq_true,ite_false,ite_true]
   · refine ⟨kept,fresh,present,rows,app.2.2.2,?_⟩
-    change («Func::inst» mid i).cat = _ ∧ («Func::inst» mid i).d0 = _ ∧
-      («Func::inst» mid i).dn = _ ∧ («Func::inst» mid i).rn = _ ∧ («Func::inst» mid i).block = _
+    change SameRow d («Func::inst» mid i) b.position
     rw [placed]
-    exact ⟨rfl,rfl,rfl,rfl,rfl⟩
+    simp only [SameRow, and_self]
   · let final := («Func::set_srcloc» mid i b.srcloc).2
     have src := put_inst_reads mid i { «Func::inst» mid i with srcloc := b.srcloc }
       (by rw [rows,fresh]; omega)
     have copy : «Func::inst» final i = { «Func::inst» mid i with srcloc := b.srcloc } := src.1
     have intact : Kept mid final := ⟨rfl,rfl,rfl,rfl,rfl,fun _ => rfl⟩
     refine ⟨kept.trans intact,fresh,present,src.2.trans rows,app.2.2.2,?_⟩
-    change («Func::inst» final i).cat = _ ∧ («Func::inst» final i).d0 = _ ∧
-      («Func::inst» final i).dn = _ ∧ («Func::inst» final i).rn = _ ∧ («Func::inst» final i).block = _
+    change SameRow d («Func::inst» final i) b.position
     rw [copy,placed]
-    exact ⟨rfl,rfl,rfl,rfl,rfl⟩
+    simp only [SameRow, and_self]
+
+theorem placed (b : Builder) (d : UInt32) (small : b.f.insts.size < invalid.toNat)
+    (inside : b.position.toNat < b.f.blocks.size) :
+    let f := layOut b d
+    let i := (make b d).1
+    let data := «Func::inst» f i
+    Kept b.f f ∧ i.toNat = b.f.insts.size ∧ i ≠ invalid ∧ f.insts.size = b.f.insts.size+1 ∧
+      («Func::blk» f b.position).last = i ∧ data.cat = jumpCat ∧ data.d0 = d ∧ data.dn = 1 ∧
+      data.rn = 0 ∧ data.block = b.position := by
+  obtain ⟨kept,idx,fresh,count,tail,h⟩ := read_back b (instruction d) small inside
+  obtain ⟨cat,_,_,_,_,_,_,_,dest,n,empty,block⟩ := h
+  exact ⟨kept,idx,fresh,count,tail,cat,dest,n,empty,block⟩
 
 theorem kept_param {f g : Func} (kept : Kept f g) (block k : UInt32) :
     «Func::param» g block k = «Func::param» f block k := by

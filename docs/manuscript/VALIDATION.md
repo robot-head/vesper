@@ -1,5 +1,34 @@
 # Manuscript publication checks
 
+## Chapter 1 session insertion and integrated replay (#7802)
+
+**Owner review requested** for all manuscript changes.
+
+The continuation portion of `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE`
+ran the two execution controls and compared both emissions and reports
+with CLI SHA-256 `08ba0c1091fda76bf2136829a698071c73e81f0460b5c4faccfcb616f74dda83`.
+Kernel replay checked 28 roots including the shared jump insertion
+proof. Native replay checked 4,050 constants with only `propext`,
+`Classical.choice` and `Quot.sound`. The premises and open obligations
+are listed in row 12. This was a focused replay.
+
+At `a34866cd9` the full chapter command passed in 49m35s with 2,506
+claims, 27 groups, no aliases and only those three axioms. At
+`b3c3d6ccb` the bootstrap evidence command passed in 33m57s, but the
+full chapter command failed native replay because the parser import
+closure exceeded 128 MiB. Neither run certifies the later tree.
+
+After merging main through `beb77d8c9`, the selected 52 package I/O
+tests passed (88 filtered out). The CLI suites passed 33 extraction
+and nine native export tests before adding the sequence pop fixture.
+Run `cargo +1.100.0 test --locked -p vesper-cli-tests --test verify_extract_cli --test native_export_cli -- --test-threads=1`
+with the native compiler, composed CLI and Lean configured as below.
+The existing shipped compiler returned lint JSON for 107 changed
+Vesper paths, 99 partial, with 2,860 diagnostics in total. A native
+build from `7b2cbc2ba` aborted with a malloc error on
+`vesper lint packages/vesper-cli/src/front.ves --json`. The Wasm retry
+was killed under memory pressure. Lint remains unresolved.
+
 ## Chapter 1 public temporary bindings (#7802)
 
 **Owner review requested** for the matrix, tracker and validation record.
