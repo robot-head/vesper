@@ -268,6 +268,7 @@ LOOM_CRATES = {
                 "//crates/vesper-flux:tls_package",
                 "//crates/vesper-flux:wire_package",
             ],
+            vsys = ["tcp-linux.vsys"],
         ),
         struct(
             name = "client_package",
