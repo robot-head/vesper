@@ -3,7 +3,20 @@
 use self::{
     LinkError, parameters, CLIENT_ID, SERVER_ID, ORIGINAL_ID, HOST, ALPN, MTU, HISTORY,
     INITIAL_RTT_NS, MAX_POLLS, STREAM_SLOTS, RETIRE_NS, STEP_NS, NOW_SECS, ACK_DELAY_NS,
-    ACK_EXPONENT
+    ACK_EXPONENT, HTTP_OK
+};
+use self::service::echo;
+use @vesper/prism-router::RouteFault;
+use @vesper-test/prism-warp-peer::fixture::config;
+use @vesper/prism-h3::{ClientCore, ServerCore, SessionError, client_core_new, server_core_new};
+use @vesper/prism-h3::session::CODE_DATAGRAM_ERROR;
+use @vesper/prism-h3-warp::{
+    warp_request, warp_accept_session, warp_events, headers_new, event_bytes, next_event
+};
+use @vesper/prism-h3-warp::events::EventKind;
+use @vesper/prism-h3-endpoint::service::{
+    Service, service_new, service_begin, service_pause, service_client_poll, service_server_poll,
+    service_datagram
 };
 use @vesper/crypto::{CryptoError, zeros, Size, random, wipe};
 use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
@@ -36,7 +49,8 @@ use @vesper/prism-h3::TransportError;
 use @vesper/prism-h3-warp::streams::WarpError;
 use @vesper/prism-h3-endpoint::{
     Endpoint, EndpointConfig, ORIGINAL_PATH, scheduled_attach, scheduled_receive, endpoint_ready,
-    endpoint_queue, endpoint_take, endpoint_dispose
+    endpoint_queue, endpoint_take, endpoint_dispose, endpoint_set_key_interval, endpoint_generation,
+    endpoint_reason, CloseReason
 };
 use @vesper/prism-h3-linux::{
     Pending, pending_new, prepare_handshake, prepare_packet, prepare_launch, prepare_raw_leased,
@@ -59,6 +73,9 @@ const RAW_CLIENT: u64 = 1;
 const RAW_SERVER: u64 = 2;
 const RAW_DATA: Str = "raw";
 const BACKLOG: Str = "busy";
+// Two-byte QUIC variable integer missing its second byte.
+const TRUNCATED_QUARTER_ID: Str = "\x40";
+const ROTATE_AT: u64 = 8;
 const CLOCK_START: u64 = 1;
 
 pub fn open_replay() -> Socket eff [Ffi[XdpSys], Ffi[Atomic], Fail[LinkError]] {
@@ -274,6 +291,76 @@ fn drain(
         let n = transfer(inout a, inout b, in left, in right, inout tx, inout rx, false);
         now = now +% STEP_NS;
         scheduled_receive(inout b.channel, inout receiver, inout b.tls, inout b.buffer[0..n], now);
+    }
+    Fail::raise(LinkError::PollLimit);
+}
+
+fn pump(
+    inout a: Peer,
+    inout b: Peer,
+    in left: BoundSocket,
+    in right: BoundSocket,
+    inout tx: Socket,
+    inout rx: Socket,
+    inout sender: Service,
+    inout receiver: Service,
+    inout c: ClientCore,
+    inout s: ServerCore,
+    inout now: u64
+) eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[LinkError]
+] {
+    for _ in 0..MAX_POLLS {
+        let before = now;
+        verified(service_begin(inout sender, now));
+        verified(service_client_poll(inout sender, inout c));
+        drain(
+            inout a,
+            inout b,
+            in left,
+            in right,
+            inout tx,
+            inout rx,
+            inout sender.endpoint,
+            inout receiver.endpoint,
+            inout now
+        );
+        verified(service_begin(inout receiver, now));
+        verified(service_server_poll(inout receiver, inout s));
+        drain(
+            inout b,
+            inout a,
+            in right,
+            in left,
+            inout rx,
+            inout tx,
+            inout receiver.endpoint,
+            inout sender.endpoint,
+            inout now
+        );
+        if now == before {
+            return;
+        }
     }
     Fail::raise(LinkError::PollLimit);
 }
@@ -669,6 +756,7 @@ pub fn scheduled(
     Fail[WarpError],
     Fail[TransportParameterError],
     Fail[TransportError],
+    Fail[RouteFault],
     Fail[ListenerError],
     Fail[LinkError]
 ] {
@@ -816,8 +904,207 @@ pub fn scheduled(
         received.clear();
         verified(endpoint_take(inout c, inout received) && received.as_slice().eq(in sent[0..i]));
     }
-    endpoint_dispose(inout c);
-    endpoint_dispose(inout s);
+    let mut outgoing = service_new(sink c, config());
+    let mut incoming = service_new(sink s, config());
+    let mut client_core = client_core_new(config());
+    let mut server_core = server_core_new(config());
+    // A nested turn or wrong-role poll cannot lend the namespace twice.
+    verified(service_begin(inout outgoing, now));
+    verified(!service_begin(inout outgoing, now));
+    verified(!service_server_poll(inout outgoing, inout server_core));
+    verified(endpoint_ready(in outgoing.endpoint));
+    verified(service_begin(inout incoming, now));
+    service_pause(inout incoming);
+    endpoint_set_key_interval(inout outgoing.endpoint, ROTATE_AT);
+    pump(
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout outgoing,
+        inout incoming,
+        inout client_core,
+        inout server_core,
+        inout now
+    );
+    let fields = headers_new();
+    let mut bytes = zeros(MTU);
+    bytes.try_set(0, 1);
+    bytes.try_set(MTU -% 1, 2);
+    verified(service_begin(inout outgoing, now));
+    let id = match warp_request(
+        inout outgoing.driver,
+        inout client_core,
+        in "POST".as_bytes(),
+        in "https".as_bytes(),
+        in HOST.as_bytes(),
+        in "/echo/%69tem?q=one+two".as_bytes(),
+        in "".as_bytes(),
+        in fields,
+        in bytes.as_slice(),
+        false
+    ) {
+        Result::Ok(id) => id,
+        Result::Err(_) => return false,
+    };
+    verified(service_client_poll(inout outgoing, inout client_core));
+    pump(
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout outgoing,
+        inout incoming,
+        inout client_core,
+        inout server_core,
+        inout now
+    );
+    verified(service_begin(inout incoming, now));
+    verified(echo(inout incoming.driver, inout server_core, id, in bytes.as_slice()));
+    verified(service_server_poll(inout incoming, inout server_core));
+    pump(
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout outgoing,
+        inout incoming,
+        inout client_core,
+        inout server_core,
+        inout now
+    );
+    let mut events = warp_events(inout client_core.conn);
+    let reply = next_event(inout events);
+    verified(
+        reply.kind == EventKind::Response && reply.id == id && reply.status == widen_u64(HTTP_OK)
+    );
+    let payload = event_bytes(in events, reply.body);
+    verified(payload.as_slice().eq(in bytes.as_slice()));
+    verified(endpoint_generation(in incoming.endpoint, true) != 0);
+    verified(service_begin(inout outgoing, now));
+    let sid = match warp_request(
+        inout outgoing.driver,
+        inout client_core,
+        in "CONNECT".as_bytes(),
+        in "https".as_bytes(),
+        in HOST.as_bytes(),
+        in "/session".as_bytes(),
+        in "webtransport".as_bytes(),
+        in fields,
+        in "".as_bytes(),
+        false
+    ) {
+        Result::Ok(id) => id,
+        Result::Err(_) => return false,
+    };
+    verified(service_client_poll(inout outgoing, inout client_core));
+    pump(
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout outgoing,
+        inout incoming,
+        inout client_core,
+        inout server_core,
+        inout now
+    );
+    let mut requests = warp_events(inout server_core.conn);
+    let request = next_event(inout requests);
+    verified(request.kind == EventKind::Connect && request.id == sid && request.webtransport);
+    verified(service_begin(inout incoming, now));
+    verified(
+        warp_accept_session(inout incoming.driver, inout server_core, sid, in fields)
+            == Result::Ok(())
+    );
+    verified(service_server_poll(inout incoming, inout server_core));
+    pump(
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout outgoing,
+        inout incoming,
+        inout client_core,
+        inout server_core,
+        inout now
+    );
+    let mut sessions = warp_events(inout client_core.conn);
+    let session = next_event(inout sessions);
+    verified(session.kind == EventKind::SessionEstablished && session.id == sid);
+    verified(
+        service_datagram(inout outgoing, inout client_core.conn, sid, in RAW_DATA.as_bytes())
+            == Result::Ok(())
+    );
+    verified(
+        service_datagram(inout outgoing, inout client_core.conn, sid, in RAW_DATA.as_bytes())
+            == Result::Err(SessionError::NotReady)
+    );
+    pump(
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout outgoing,
+        inout incoming,
+        inout client_core,
+        inout server_core,
+        inout now
+    );
+    let mut data = warp_events(inout server_core.conn);
+    let msg = next_event(inout data);
+    verified(msg.kind == EventKind::SessionDatagram && msg.id == sid);
+    let content = event_bytes(in data, msg.body);
+    verified(content.as_slice().eq(in RAW_DATA.as_bytes()));
+    verified(next_event(inout data).kind == EventKind::NoEvent);
+    // The transport accepts opaque datagrams. The H3 receiver rejects a
+    // truncated quarter stream ID and reports H3_DATAGRAM_ERROR at both ends.
+    endpoint_queue(inout outgoing.endpoint, in TRUNCATED_QUARTER_ID.as_bytes());
+    drain(
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout outgoing.endpoint,
+        inout incoming.endpoint,
+        inout now
+    );
+    verified(service_begin(inout incoming, now));
+    verified(service_server_poll(inout incoming, inout server_core));
+    verified(
+        endpoint_reason(in incoming.endpoint) == CloseReason::Application(CODE_DATAGRAM_ERROR)
+    );
+    drain(
+        inout b,
+        inout a,
+        in server,
+        in client,
+        inout right,
+        inout left,
+        inout incoming.endpoint,
+        inout outgoing.endpoint,
+        inout now
+    );
+    verified(
+        endpoint_reason(in outgoing.endpoint) == CloseReason::PeerApplication(CODE_DATAGRAM_ERROR)
+    );
+    verified(!service_begin(inout outgoing, now) && !service_begin(inout incoming, now));
+    endpoint_dispose(inout outgoing.endpoint);
+    endpoint_dispose(inout incoming.endpoint);
     channel_dispose(inout a.channel);
     channel_dispose(inout b.channel);
     quic_tls_close(inout a.tls);
