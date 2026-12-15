@@ -20,7 +20,7 @@ pub(crate) enum SlotError {
     Unaligned {
         slot: u32,
     },
-    Overflow {
+    AddressOverflow {
         slot: u32,
     },
     NullHost {
@@ -78,7 +78,7 @@ impl From<SlotError> for crate::slot_plan::PlanError {
             },
             SlotError::ZeroSized { slot } => P::ZeroSized { slot },
             SlotError::Unaligned { slot } => P::Unaligned { slot },
-            SlotError::Overflow { slot } => P::Overflow { slot },
+            SlotError::AddressOverflow { slot } => P::Overflow { slot },
             SlotError::NullHost { slot } => P::NullHost { slot },
             SlotError::UnknownFlags { slot, flags } => P::UnknownFlags { slot, flags },
             SlotError::ReadOnlyUnsupported { slot } => P::ReadOnlyUnsupported { slot },

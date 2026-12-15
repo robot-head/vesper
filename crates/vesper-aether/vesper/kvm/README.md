@@ -62,12 +62,18 @@ at guest address 0xf0000000. KVM exits use aligned four-byte operations
 within the 512-byte window. The runner decodes the raw exit fields,
 delegates register reads and writes to `@vesper/aether-mmio` and places
 read data in the mapping before resuming the vCPU. The transport offers
-VERSION_1 and two queue slots of 128 entries. The current host rejects
-queue activation and notification until it can service the rings.
+VERSION_1 and two split queues of up to 128 entries. Queue 1 transmits
+console data to the same bounded output used by port 0x10. The host
+validates the ring areas and walks each direct descriptor chain with
+`@vesper/aether-virtqueue`. It publishes used entries and then the used
+index only after validating the entire notification. A malformed
+notification produces no partial output. Posted receive buffers on queue
+0 remain pending because the host has no console input. Guests poll used
+indices and interrupt status. Interrupt injection remains open.
 
 ## Replay
 
-Before opening the device, the binary runs 25 deterministic traces
+Before opening the device, the binary runs 32 deterministic traces
 through the same setup, register initialization, exit loop and cleanup as
 the live path. The fixtures model the Linux x86-64 UAPI with synthetic
 file descriptors. They use real anonymous mappings and never send
@@ -102,13 +108,19 @@ low four bytes of a poisoned payload. The separate Rust transport
 differential compares 23,757 notifications and 15,116 completed chains
 against the same register package.
 
+Seven transmit traces check chained output, a repeated notification,
+descriptor reuse, used indices, interrupt acknowledgement and suppression.
+The negative cases cover loops, reusing a pending descriptor, an available
+index overrun, a writable transmit buffer, a buffer beyond guest RAM and
+overlapping queue areas.
+
 ## Test inventory
 
 The Rust `boot`, `pvh_port`, `slot_plan`, `slot_plan_port` and `kvm`
 suites passed 17 tests with `--features vesper-port,kvm`. The last two
 hardware cases checked unavailability. The additional loader comparison
 passed against both native and standalone Vesper executables. The public
-host's typed error and return values, VirtIO device wiring, UFFD lifetimes and
+host's typed error and return values, other device backends, UFFD lifetimes and
 seccomp installation remain outside its coverage. Rust still owns the
 production Linux KVM interface.
 
@@ -129,7 +141,7 @@ Exit 0 requires both live guests to pass. Exit 77 means that opening
 failed trace, allocation, output or live run. A successful replay alone
 gives no evidence that the host permits virtualization.
 
-Both compiler paths passed the 25 traces on an unprivileged Linux
+Both compiler paths passed the 32 traces on an unprivileged Linux
 x86-64 host and returned 77 on the live probe. The Rust probe reported
 permission denied opening `/dev/kvm` (errno 13). No permissions were
-changed. The six pure unit tests passed in the evaluator.
+changed. The seven pure unit tests passed in the evaluator.

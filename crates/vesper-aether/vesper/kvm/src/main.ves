@@ -5,6 +5,7 @@ use @vesper/aether-boot::{
     PlannedRegion, KvmHostLimits, slot_plan_verify, START_INFO_GPA, KVM_MEM_READONLY
 };
 use self::pvh::{cpu, load_guest, load_elf, RAM_BYTES, MAGIC_BYTE, INFO_VERSION};
+use self::tx::MAX_CONSOLE_BYTES;
 use self::device::{EXIT_MMIO, console_new, mmio_exit};
 use self::trace::{
     Driver, Fixture, driver, ioctl, memory, segments, registers, map_run, unmap_run, release,
@@ -46,7 +47,6 @@ const IO_OUT: u8 = 1;
 const IO_PREFIX: u64 = 48;
 const EXIT_BUDGET: u32 = 16;
 const MAX_CONSOLE_EXITS: u32 = 65536;
-const MAX_CONSOLE_BYTES: u64 = 1048576;
 const WIDTH_WORD: u8 = 2;
 const WIDTH_DWORD: u8 = 4;
 const PORT: u16 = 0x10;
@@ -186,7 +186,7 @@ fn run(inout host: Driver, vcpu: i32, area: u64, length: u64) -> bool eff [Ffi[K
     let expected: u32 = if host.pvh { PVH_WRITES } else { 1 };
     let mut exits: u32 = 0;
     let mut header = exit_header();
-    let mut console = console_new();
+    let mut console = console_new(host.code, host.ram_bytes);
     let budget = if host.console {
         MAX_CONSOLE_EXITS
     } else {
@@ -206,7 +206,7 @@ fn run(inout host: Driver, vcpu: i32, area: u64, length: u64) -> bool eff [Ffi[K
             return host.console || seen == expected;
         }
         if host.console && header.reason == EXIT_MMIO {
-            if !mmio_exit(inout console, area, length) {
+            if !mmio_exit(inout console, area, length, inout host.output) {
                 return false;
             }
             continue;
@@ -340,16 +340,33 @@ fn replay(fixture: Fixture, code: u64, data: u64, area: u64) -> bool eff [Ffi[Kv
 fn replay_pvh(fixture: Fixture, ram: u64, area: u64) -> bool eff [Ffi[KvmHost]] {
     let mut host = driver(fixture, ram, 0, area);
     host.pvh = true;
-    host.console = fixture == Fixture::Console
-        || fixture == Fixture::ConsoleBadWidth
-        || fixture == Fixture::ConsoleWrongPort
-        || fixture == Fixture::Mmio
-        || fixture == Fixture::MmioBadWidth
-        || fixture == Fixture::MmioOutside
-        || fixture == Fixture::MmioReadOnly
-        || fixture == Fixture::MmioBadStatus;
+    host.console = match fixture {
+        Fixture::Pvh
+        | Fixture::PvhBadRegisters
+        | Fixture::PvhReversed
+        | Fixture::PvhExtraByte
+        | Fixture::PvhMissingVersion => false,
+        _ => true,
+    };
     let status = guest(inout host, TRACE_KVM, ram, 0);
     complete(in host, status)
+}
+
+fn tx_fixtures(area: u64) -> bool eff [Ffi[KvmHost]] {
+    let ram = KvmHost::mmap(0, RAM_BYTES, RW, PRIVATE_ANON, -1, 0);
+    if ram == MAP_FAILED {
+        return false;
+    }
+    let passed = load_guest(ram)
+        && replay_pvh(Fixture::Tx, ram, area)
+        && replay_pvh(Fixture::TxLoop, ram, area)
+        && replay_pvh(Fixture::TxAlias, ram, area)
+        && replay_pvh(Fixture::TxOverrun, ram, area)
+        && replay_pvh(Fixture::TxWritable, ram, area)
+        && replay_pvh(Fixture::TxOutside, ram, area)
+        && replay_pvh(Fixture::TxOverlap, ram, area);
+    let _ = KvmHost::munmap(ram, RAM_BYTES);
+    passed
 }
 
 fn fixtures(code: u64, data: u64, ram: u64) -> bool eff [Ffi[KvmHost]] {
@@ -369,6 +386,7 @@ fn fixtures(code: u64, data: u64, ram: u64) -> bool eff [Ffi[KvmHost]] {
         && replay(Fixture::NoWrite, code, data, area)
         && replay(Fixture::WrongByte, code, data, area)
         && replay(Fixture::Exhausted, code, data, area)
+        && tx_fixtures(area)
         && replay_pvh(Fixture::Pvh, ram, area)
         && replay_pvh(Fixture::Mmio, ram, area)
         && replay_pvh(Fixture::MmioBadWidth, ram, area)
