@@ -22,6 +22,7 @@
 #![forbid(unsafe_code)]
 
 use crate::hotset::{HEADER_BYTES, HotSet, HotSetError, INDEX_BYTES, MAX_HOT_PAGES};
+use crate::port_types::BundleFault;
 use crate::{Limits, SlotSnapshot, SnapshotMap};
 use std::collections::BTreeMap;
 use vesper_loom_cas::{CasError, Domain, ObjectId, ObjectKind, Store, Tree, TreeError, blob_id};
@@ -180,11 +181,109 @@ fn rust_manifest(slots: &[SlotSnapshot]) -> Vec<u8> {
     out
 }
 
-fn slot_pages(slots: &[SlotSnapshot], slot_id: u32) -> Option<usize> {
-    slots
-        .iter()
-        .find(|s| s.slot.slot_id == slot_id)
-        .map(|s| s.pages.len())
+impl BundleFault {
+    fn into_store_error(self, name: &str) -> HotSetStoreError {
+        match self {
+            Self::UnknownSlot(id) => HotSetStoreError::UnknownSlot(id),
+            Self::PageCount(slot_id) => HotSetStoreError::PageCount { slot_id },
+            Self::UnexpectedEntry => HotSetStoreError::UnexpectedEntry(name.to_owned()),
+            Self::Oversized => HotSetStoreError::Oversized(name.to_owned()),
+        }
+    }
+}
+
+#[cfg(any(test, not(feature = "vesper-port")))]
+struct RustSlots<'a>(&'a [SlotSnapshot]);
+
+#[cfg(any(test, not(feature = "vesper-port")))]
+impl<'a> RustSlots<'a> {
+    fn new(slots: &'a [SlotSnapshot]) -> Self {
+        Self(slots)
+    }
+
+    fn pages(&self, slot_id: u32) -> Result<usize, BundleFault> {
+        self.0
+            .iter()
+            .find(|s| s.slot.slot_id == slot_id)
+            .map(|s| s.pages.len())
+            .ok_or(BundleFault::UnknownSlot(slot_id))
+    }
+
+    fn record(&self, id: u32, count: usize) -> Result<(), BundleFault> {
+        if self.pages(id)? != count {
+            return Err(BundleFault::PageCount(id));
+        }
+        Ok(())
+    }
+
+    fn child(&self, name: &str, blob: bool, length: u64) -> Result<(u32, usize), BundleFault> {
+        let id = rust_entry(name)
+            .filter(|_| blob)
+            .ok_or(BundleFault::UnexpectedEntry)?;
+        let pages = self.pages(id)?;
+        if length > MAX_HOTSET_BYTES {
+            return Err(BundleFault::Oversized);
+        }
+        Ok((id, pages))
+    }
+}
+
+#[cfg(not(feature = "vesper-port"))]
+use RustSlots as BundleSlots;
+
+#[cfg(feature = "vesper-port")]
+struct BundleSlots(Vec<u64>);
+
+#[cfg(feature = "vesper-port")]
+impl BundleSlots {
+    // Keep input order to preserve first-match semantics across VMs.
+    fn new(slots: &[SlotSnapshot]) -> Self {
+        Self(
+            slots
+                .iter()
+                .flat_map(|s| [u64::from(s.slot.slot_id), s.pages.len() as u64])
+                .collect(),
+        )
+    }
+
+    fn record(&self, id: u32, count: usize) -> Result<(), BundleFault> {
+        match crate::binding::snapshot_hotset_record(&self.0, id, count as u64) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn child(&self, name: &str, blob: bool, length: u64) -> Result<(u32, usize), BundleFault> {
+        let (id, pages) = crate::binding::snapshot_hotset_child(
+            &self.0,
+            name.as_bytes(),
+            blob,
+            length,
+            MAX_HOTSET_BYTES,
+        )?;
+        Ok((id, pages as usize))
+    }
+}
+
+#[cfg(any(test, not(feature = "vesper-port")))]
+fn rust_manifest_matches(want: ObjectId, expected: u64, actual: ObjectId, size: u64) -> bool {
+    actual.kind == ObjectKind::Blob && size == expected && actual == want
+}
+
+#[cfg(not(feature = "vesper-port"))]
+use rust_manifest_matches as manifest_matches;
+
+#[cfg(feature = "vesper-port")]
+fn manifest_matches(want: ObjectId, expected: u64, actual: ObjectId, size: u64) -> bool {
+    use crate::{CasPage, port_types::SnapshotBlob};
+    let blob = |object, object_len| {
+        SnapshotBlob::from(CasPage {
+            object,
+            object_len,
+            offset: 0,
+        })
+    };
+    crate::binding::snapshot_same_object(blob(want, expected), blob(actual, size))
 }
 
 /// Stores the snapshot manifest and `hot` (slot id -> hot set) and returns
@@ -195,11 +294,11 @@ pub fn persist_hot_sets(
     hot: &BTreeMap<u32, HotSet>,
 ) -> Result<PersistedHotSets, HotSetStoreError> {
     let manifest = snapshot_manifest(slots)?;
+    let sizes = BundleSlots::new(slots);
     for (&slot_id, set) in hot {
-        let pages = slot_pages(slots, slot_id).ok_or(HotSetStoreError::UnknownSlot(slot_id))?;
-        if set.page_count() != pages {
-            return Err(HotSetStoreError::PageCount { slot_id });
-        }
+        sizes
+            .record(slot_id, set.page_count())
+            .map_err(|e| e.into_store_error(&format!("{HOTSET_PREFIX}{slot_id}")))?;
     }
     let mut tree = Tree::new(Domain::Artifact);
     let m = store.put_blob(Domain::Artifact, &manifest)?;
@@ -221,14 +320,6 @@ pub fn persist_hot_sets(
 }
 
 /// `hotset-<n>` with `n` in canonical decimal form, or `None`.
-#[cfg(feature = "vesper-port")]
-fn parse_entry(name: &str) -> Option<u32> {
-    crate::binding::snapshot_hotset_entry(name.as_bytes())
-}
-
-#[cfg(not(feature = "vesper-port"))]
-use rust_entry as parse_entry;
-
 #[cfg(any(test, not(feature = "vesper-port")))]
 fn rust_entry(name: &str) -> Option<u32> {
     let n: u32 = name.strip_prefix(HOTSET_PREFIX)?.parse().ok()?;
@@ -251,24 +342,27 @@ pub fn load_hot_sets(
         .get(MANIFEST_ENTRY)
         .ok_or(HotSetStoreError::MissingManifest)?;
     let want = blob_id(Domain::Artifact, &expected);
-    if entry.kind.object_kind() != ObjectKind::Blob
-        || entry.size != expected.len() as u64
-        || tree.child_id(entry) != want
-    {
+    if !manifest_matches(
+        want,
+        expected.len() as u64,
+        tree.child_id(entry),
+        entry.size,
+    ) {
         return Err(HotSetStoreError::ForeignSnapshot);
     }
+    let sizes = BundleSlots::new(slots);
     let mut out = BTreeMap::new();
     for (name, entry) in tree.entries() {
         if name == MANIFEST_ENTRY {
             continue;
         }
-        let slot_id = parse_entry(name)
-            .filter(|_| entry.kind.object_kind() == ObjectKind::Blob)
-            .ok_or_else(|| HotSetStoreError::UnexpectedEntry(name.to_owned()))?;
-        let pages = slot_pages(slots, slot_id).ok_or(HotSetStoreError::UnknownSlot(slot_id))?;
-        if entry.size > MAX_HOTSET_BYTES {
-            return Err(HotSetStoreError::Oversized(name.to_owned()));
-        }
+        let (slot_id, pages) = sizes
+            .child(
+                name,
+                entry.kind.object_kind() == ObjectKind::Blob,
+                entry.size,
+            )
+            .map_err(|e| e.into_store_error(name))?;
         let bytes = store.read_blob(&tree.child_id(entry))?;
         let set = HotSet::decode(&bytes, pages)
             .map_err(|error| HotSetStoreError::HotSet { slot_id, error })?;
@@ -345,7 +439,10 @@ mod tests {
         for value in [0, 1, 9, 10, 100, u32::MAX - 1, u32::MAX] {
             for suffix in ["", "0", "!", " ", "é", "\0"] {
                 let name = format!("{HOTSET_PREFIX}{value}{suffix}");
-                assert_eq!(parse_entry(&name), rust_entry(&name));
+                assert_eq!(
+                    crate::binding::snapshot_hotset_entry(name.as_bytes()),
+                    rust_entry(&name)
+                );
             }
             for prefix in [
                 "",
@@ -356,7 +453,10 @@ mod tests {
                 "hotset- ",
             ] {
                 let name = format!("{prefix}{value}");
-                assert_eq!(parse_entry(&name), rust_entry(&name));
+                assert_eq!(
+                    crate::binding::snapshot_hotset_entry(name.as_bytes()),
+                    rust_entry(&name)
+                );
             }
         }
     }
@@ -371,5 +471,113 @@ mod tests {
             || black_box(rust_manifest(black_box(&slots))).len() as u64,
             || black_box(encode_manifest(black_box(&slots)).unwrap()).len() as u64,
         );
+    }
+    #[test]
+    fn metadata_checks_match_for_nested_entries_and_unknown_slots() {
+        let mut slots = entries(3);
+        let mut duplicate = entries(9).remove(0);
+        duplicate.slot.vm_id = 1;
+        slots.push(duplicate);
+        for _ in 0..2 {
+            let rust = RustSlots::new(&slots);
+            let port = BundleSlots::new(&slots);
+            for id in [0, 1, u32::MAX] {
+                for count in [0, 1, 3, 9, usize::MAX] {
+                    assert_eq!(port.record(id, count), rust.record(id, count));
+                }
+                for name in [
+                    format!("{HOTSET_PREFIX}{id}"),
+                    format!("{HOTSET_PREFIX}0{id}"),
+                    format!("{id}"),
+                ] {
+                    for is_blob in [true, false] {
+                        for len in [0, MAX_HOTSET_BYTES, MAX_HOTSET_BYTES + 1, u64::MAX] {
+                            assert_eq!(
+                                port.child(&name, is_blob, len),
+                                rust.child(&name, is_blob, len)
+                            );
+                        }
+                    }
+                }
+            }
+            slots.reverse();
+        }
+    }
+
+    #[test]
+    fn manifest_identity_compares_domain_kind_length_and_every_digest_byte() {
+        use vesper_loom_cas::Digest;
+        let want = blob_id(Domain::Artifact, b"manifest");
+        let expected = 1024;
+        for i in 0..want.digest.as_bytes().len() {
+            let mut digest = *want.digest.as_bytes();
+            digest[i] ^= 1;
+            for actual in [
+                want,
+                ObjectId {
+                    digest: Digest(digest),
+                    ..want
+                },
+                ObjectId {
+                    kind: ObjectKind::Tree,
+                    ..want
+                },
+                ObjectId {
+                    domain: Domain::Source,
+                    ..want
+                },
+            ] {
+                for length in [0, expected - 1, expected, expected + 1, u64::MAX] {
+                    assert_eq!(
+                        manifest_matches(want, expected, actual, length),
+                        rust_manifest_matches(want, expected, actual, length)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark, run in release with --ignored --nocapture"]
+    fn abba_bundle_children() {
+        let base = entries(1).remove(0);
+        let mut slots = Vec::new();
+        let mut names = Vec::new();
+        for id in 0..256 {
+            let mut slot = base.clone();
+            slot.slot.slot_id = id;
+            let address = u64::from(id) * PAGE_SIZE_4K;
+            slot.slot.guest_start = address;
+            slot.slot.host_virtual_start = address;
+            slots.push(slot);
+            names.push(format!("{HOTSET_PREFIX}{id}"));
+        }
+        SnapshotMap::validate(&slots, Limits::default()).unwrap();
+        let rust = || {
+            let check = RustSlots::new(black_box(&slots));
+            names
+                .iter()
+                .map(|name| {
+                    let (id, pages) = check
+                        .child(black_box(name), true, MAX_HOTSET_BYTES)
+                        .unwrap();
+                    u64::from(id) + pages as u64
+                })
+                .sum::<u64>()
+        };
+        let port = || {
+            let check = BundleSlots::new(black_box(&slots));
+            names
+                .iter()
+                .map(|name| {
+                    let (id, pages) = check
+                        .child(black_box(name), true, MAX_HOTSET_BYTES)
+                        .unwrap();
+                    u64::from(id) + pages as u64
+                })
+                .sum::<u64>()
+        };
+        assert_eq!(rust(), port());
+        crate::port_abba::gate("bundle_children", rust, port);
     }
 }

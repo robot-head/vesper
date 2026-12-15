@@ -274,7 +274,7 @@ owns the page allocations, clone lifetimes and root-key derivation.
 
 [Snapshot metadata](../snapshot/README.md) validation, lookup and page
 address calculations also use Vesper under `vesper-port`, as do manifest
-encoding and canonical hot-set entry parsing. On Linux x86-64 the
+encoding and hot-set bundle validation. On Linux x86-64 the
 [artifact reader](../artifact/README.md) opens and verifies the whole
 blob before it copies one page.
 
@@ -339,6 +339,7 @@ Rust 1.100.0 throughout.
 | Write and read a 16-page clone overlay | 1.00 | 0.99–1.00 |
 | Snapshot map validation and lookup table construction | 2.61 | 2.55–2.64 |
 | Snapshot manifest encoding | 8.58 | 8.20–8.80 |
+| Hot-set bundle validation | 2.27 | 2.25–2.29 |
 | Read one page from a verified 64 KiB artifact | 0.99 | 0.98–1.00 |
 | PVH parse | 8.442 | 8.233–8.564 |
 | Slot plan | 11.316 | 10.492–11.588 |
@@ -372,7 +373,7 @@ and [verified artifact reads](../artifact/README.md). Run the remaining
 workloads with the same port compiler and CPU affinity.
 
 ```
-taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib --test abba_pvh --test abba_slot_plan -- --ignored --nocapture --test-threads=1 --skip abba_uffd_resolution --skip abba_entropy_mix --skip abba_fork_ --skip abba_snapshot_map --skip abba_snapshot_manifest --skip abba_artifact_page
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib --test abba_pvh --test abba_slot_plan -- --ignored --nocapture --test-threads=1 --skip abba_uffd_resolution --skip abba_entropy_mix --skip abba_fork_ --skip abba_snapshot_map --skip abba_snapshot_manifest --skip abba_artifact_page --skip abba_bundle_children
 ```
 
 ## Port coverage and remaining work
