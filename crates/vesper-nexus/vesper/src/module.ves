@@ -4,7 +4,7 @@
 use self::{PAGE_BYTES};
 use self::binary::{
     Cursor, I32, EMPTY, CUSTOM, CORE, INVALID, LINK_ERROR, MAX_IMPORTS, read, index, span, header,
-    require, named, custom, read_name, leb, WORD_BITS, BOUNDS, scalar
+    require, named, custom, read_name, leb, WORD_BITS, BOUNDS, scalar, reference, FUNCREF
 };
 use self::host::{parameter, parameters, result_type, SHARED_MEMORY};
 use self::ops::{CONST32, END, constant, constant_type};
@@ -33,15 +33,14 @@ const ACTIVE: u64 = 0;
 const PASSIVE: u64 = 1;
 const ACTIVE_MEMORY: u64 = 2;
 const ACTIVE_TABLE: u64 = 2;
-const FUNCREF: u8 = 0x70;
 const MAX_TABLES: u64 = 16;
-const MAX_ELEMENTS: u64 = 65536;
+pub const MAX_ELEMENTS: u64 = 65536;
 const MAX_GLOBALS: u64 = 4096;
 const MUTABLE: u8 = 1;
 const FUNCTION: u8 = 96;
 const CONTINUATION: u8 = 0x5d;
 const REF: u8 = 0x64;
-const REF_NULL: u8 = 0x63;
+const NULLABLE_REF_TYPE: u8 = 0x63;
 const DECLARE_FUNCTIONS: u64 = 3;
 const FUNCTION_ELEMENT: u8 = 0;
 const EXCEPTION_TAG: u8 = 0;
@@ -100,6 +99,21 @@ pub copy struct Global {
     value: u64
 }
 
+pub copy struct Table {
+    kind: u8,
+    pos: u64,
+    size: u64,
+    capacity: u64,
+    limit: u64
+}
+
+pub fn table_at(in tables: Slice[Table], id: u64) -> Table eff [Fail[u64]] {
+    match tables.try_get(id) {
+        Option::Some(t) => t,
+        Option::None => Fail::raise(INVALID),
+    }
+}
+
 copy struct Limits {
     initial: u64,
     limit: u64
@@ -110,7 +124,7 @@ pub struct Module {
     tags: u64,
     declared: ChunkSeq[bool],
     imports: ChunkSeq[u64],
-    tables: ChunkSeq[Cursor],
+    tables: ChunkSeq[Table],
     elements: ChunkSeq[u64],
     globals: ChunkSeq[Global],
     locals: ChunkSeq[u8],
@@ -127,9 +141,9 @@ pub struct Module {
     shared_memory: bool
 }
 
-fn valtype(in bytes: Slice[u8], inout c: Cursor) -> u8 eff [Fail[u64]] {
+pub fn valtype(in bytes: Slice[u8], inout c: Cursor) -> u8 eff [Fail[u64]] {
     let kind = read(in bytes, inout c);
-    require(scalar(kind));
+    require(scalar(kind) || reference(kind));
     kind
 }
 
@@ -222,11 +236,11 @@ fn definition(
     for i in 0..groups {
         let n = index(in bytes, inout body);
         let kind = read(in bytes, inout body);
-        let t = if kind == REF_NULL {
+        let t = if kind == NULLABLE_REF_TYPE {
             cont_type(in types, leb(in bytes, inout body, TYPE_INDEX_BITS, true));
             NULLABLE_CONT
         } else {
-            require(scalar(kind));
+            require(scalar(kind) || reference(kind));
             kind
         };
         require(
@@ -336,7 +350,7 @@ pub fn read_module(
     let mut tags: u64 = 0;
     let mut declared = ChunkSeq::new[bool]();
     let mut imports = ChunkSeq::new[u64]();
-    let mut tables = ChunkSeq::new[Cursor]();
+    let mut tables = ChunkSeq::new[Table]();
     let mut elements = ChunkSeq::new[u64]();
     let mut globals = ChunkSeq::new[Global]();
     let mut locals = ChunkSeq::new[u8]();
@@ -434,15 +448,19 @@ pub fn read_module(
         } else if id == TABLES {
             require(count <= MAX_TABLES);
             for i in 0..count {
-                require(read(in bytes, inout section) == FUNCREF);
+                let kind = read(in bytes, inout section);
+                require(reference(kind));
                 let flags = read(in bytes, inout section);
                 let n = index(in bytes, inout section);
                 require(flags <= 1 && n <= MAX_ELEMENTS -% elements.len());
-                if flags == 1 {
-                    require(index(in bytes, inout section) >= n);
-                }
+                let limit = if flags == 1 {
+                    index(in bytes, inout section)
+                } else {
+                    MAX_ELEMENTS
+                };
+                require(limit >= n);
                 let pos = elements.len();
-                tables.push(Cursor { pos, end: pos +% n });
+                tables.push(Table { kind, pos, size: n, capacity: n, limit });
                 for j in 0..n {
                     elements.push(0);
                 }
@@ -514,10 +532,9 @@ pub fn read_module(
                     } else {
                         index(in bytes, inout section)
                     };
-                    destination = match tables.try_get(table) {
-                        Option::Some(span) => span,
-                        Option::None => return Fail::raise(INVALID),
-                    };
+                    let t = table_at(in tables.as_slice(), table);
+                    require(t.kind == FUNCREF);
+                    destination = Cursor { pos: t.pos, end: t.pos +% t.size };
                     require(read(in bytes, inout section) == CONST32);
                     destination.pos = destination.pos
                         +% leb(in bytes, inout section, WORD_BITS, true);

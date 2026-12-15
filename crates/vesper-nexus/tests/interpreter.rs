@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use vesper_nexus::interpreter::*;
 use vesper_nexus::ring::{FILTER_EVEN_DOUBLE_WAT, FILTER_THRESHOLD_WAT};
-use wasmtime::{Config, Engine, Instance, Memory, MemoryType, Module, Store, Trap, Val};
+use wasmtime::{Config, Engine, ExternRef, Instance, Memory, MemoryType, Module, Store, Trap, Val};
 
 const BUDGET: u64 = 50000;
 const PAGE: usize = 65536;
@@ -868,7 +868,7 @@ fn reusable_core_runs_start_once_and_keeps_memory_after_traps() {
 }
 
 // The pinned scripts at WebAssembly/spec c92c47aa986f7e88a1bf355a17aaeeaa401f23ca
-// start each directive at column zero. Parse only their scalar action grammar
+// start each directive at column zero. Parse only their action grammar
 // and fail on extra directives, unexpected shapes or changed counts.
 fn bits(value: &str, narrow: bool) -> u64 {
     const HEX: u32 = 16;
@@ -889,6 +889,11 @@ const I32_CONST: &str = "i32.const";
 const I64_CONST: &str = "i64.const";
 const F32_CONST: &str = "f32.const";
 const F64_CONST: &str = "f64.const";
+const REF_EXTERN: &str = "ref.extern ";
+const REF_NULL_FUNC: &str = "ref.null func";
+const REF_NULL_EXTERN: &str = "ref.null extern";
+const REF_NULL: &str = "ref.null";
+const REF_FUNC: &str = "ref.func";
 const MALFORMED: &str = "assert_malformed";
 const RETURN: &str = "assert_return";
 const TRAP: &str = "assert_trap";
@@ -1001,7 +1006,14 @@ fn rejection(engine: &Engine, kind: &str, rest: &str) {
     );
 }
 
-fn check_scalar(literals: &mut Literals, expected: &str, output: Val, actual: u64, line: &str) {
+fn check_value(
+    literals: &mut Literals,
+    store: &Store<()>,
+    expected: &str,
+    output: Val,
+    actual: u64,
+    line: &str,
+) {
     const CANONICAL: &str = "nan:canonical";
     const ARITHMETIC: &str = "nan:arithmetic";
     const NAN32: u64 = 0x7fc00000;
@@ -1013,6 +1025,35 @@ fn check_scalar(literals: &mut Literals, expected: &str, output: Val, actual: u6
         .unwrap()
         .strip_suffix(')')
         .unwrap();
+    if let Some(id) = literal.strip_prefix(REF_EXTERN) {
+        let Val::ExternRef(Some(r)) = output else {
+            panic!("{line}")
+        };
+        let expected = bits(id, true);
+        assert_eq!(
+            r.data(store).unwrap().unwrap().downcast_ref::<u64>(),
+            Some(&expected),
+            "{line}"
+        );
+        assert_eq!(actual, expected + 1, "{line}");
+        return;
+    }
+    if matches!(
+        literal,
+        REF_NULL_FUNC | REF_NULL_EXTERN | REF_NULL | REF_FUNC
+    ) {
+        assert!(
+            matches!(
+                (literal, output),
+                (REF_NULL_FUNC | REF_NULL, Val::FuncRef(None))
+                    | (REF_NULL_EXTERN | REF_NULL, Val::ExternRef(None))
+                    | (REF_FUNC, Val::FuncRef(Some(_)))
+            ),
+            "{line}"
+        );
+        assert_eq!(actual != 0, literal == REF_FUNC, "{line}");
+        return;
+    }
     let (ty, value) = literal.split_once(' ').unwrap();
     if matches!(value.trim(), CANONICAL | ARITHMETIC) {
         let (sign, quiet) = match (ty, output) {
@@ -1087,6 +1128,7 @@ impl<'a> ScriptModule<'a> {
         const INVALID_INTEGER: &str = "\"invalid conversion to integer\"";
         const UNREACHABLE_CODE: &str = "\"unreachable\"";
         const UNDEFINED_ELEMENT: &str = "\"undefined element\"";
+        const TABLE_ACCESS: &str = "\"out of bounds table access\"";
         const UNINITIALIZED_ELEMENT: &str = "\"uninitialized element\"";
         const TYPE_MISMATCH: &str = "\"indirect call type mismatch\"";
         const SCRIPT_BUDGET: u64 = 1_000_000;
@@ -1099,13 +1141,28 @@ impl<'a> ScriptModule<'a> {
         };
         let (name, mut tail) = text.strip_prefix('"').unwrap().split_once('"').unwrap();
         let mut params = Vec::new();
+        let mut input = Vec::new();
         while let Some(arg) = tail.trim_start().strip_prefix('(') {
             let (literal, next) = arg.split_once(')').unwrap();
-            params.push(literals.parse(literal));
+            let (param, word) = if let Some(id) = literal.strip_prefix(REF_EXTERN) {
+                let id = bits(id, true);
+                (
+                    Val::ExternRef(Some(ExternRef::new(&mut self.store, id).unwrap())),
+                    id + 1,
+                )
+            } else if literal == REF_NULL_FUNC {
+                (Val::FuncRef(None), 0)
+            } else if literal == REF_NULL_EXTERN {
+                (Val::ExternRef(None), 0)
+            } else {
+                let value = literals.parse(literal);
+                (value, raw(&value))
+            };
+            params.push(param);
+            input.push(word);
             tail = next;
         }
         let expected = tail.trim_start().strip_prefix(')').unwrap().trim();
-        let input: Vec<_> = params.iter().map(raw).collect();
         let budget = SCRIPT_BUDGET;
         self.store.set_fuel(budget).unwrap();
         let function = self.oracle.get_func(&mut self.store, name).unwrap();
@@ -1137,7 +1194,7 @@ impl<'a> ScriptModule<'a> {
                 ACCESS => (BOUNDS, Trap::MemoryOutOfBounds),
                 INVALID_INTEGER => (BAD_CONVERSION, Trap::BadConversionToInteger),
                 UNREACHABLE_CODE => (UNREACHABLE, Trap::UnreachableCodeReached),
-                UNDEFINED_ELEMENT => (TABLE_BOUNDS, Trap::TableOutOfBounds),
+                UNDEFINED_ELEMENT | TABLE_ACCESS => (TABLE_BOUNDS, Trap::TableOutOfBounds),
                 UNINITIALIZED_ELEMENT => (NULL_ELEMENT, Trap::IndirectCallToNull),
                 TYPE_MISMATCH => (BAD_SIGNATURE, Trap::BadSignature),
                 _ => panic!("{line}"),
@@ -1155,7 +1212,14 @@ impl<'a> ScriptModule<'a> {
             let mut remaining = expected;
             for i in 0..arity {
                 let end = remaining.find(')').unwrap_or_else(|| panic!("{line}"));
-                check_scalar(literals, &remaining[..=end], output[i], results[i], line);
+                check_value(
+                    literals,
+                    &self.store,
+                    &remaining[..=end],
+                    output[i],
+                    results[i],
+                    line,
+                );
                 remaining = remaining[end + 1..].trim_start();
             }
             assert!(remaining.is_empty(), "{line}");
@@ -1174,11 +1238,80 @@ impl<'a> ScriptModule<'a> {
 }
 
 #[test]
+fn mutable_tables_preserve_overlapping_copies_and_indirect_dispatch() {
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    let mut module = ScriptModule::new(
+        &literals.engine,
+        r#"module
+          (type $t (func (result i32)))
+          (table $a 3 6 funcref)
+          (table $b 2 funcref)
+          (func $x (result i32) i32.const 5)
+          (func $y (result i32) i32.const 8)
+          (elem (table $a) (i32.const 0) func $x $y)
+          (func (export "read") (param i32) (result i32)
+            (call_indirect $a (type $t) (local.get 0)))
+          (func (export "copy") (param i32 i32 i32)
+            (table.copy $a $a (local.get 0) (local.get 1) (local.get 2)))
+          (func (export "grow") (param i32) (result i32)
+            (table.grow $a (ref.func $y) (local.get 0)))
+          (func (export "snapshot") (param i32)
+            (table.copy $b $a (i32.const 0) (i32.const 1) (local.get 0)))
+          (func (export "restore") (param i32)
+            (table.copy $a $b (i32.const 0) (i32.const 0) (local.get 0)))
+          (func (export "set") (param funcref)
+            (table.set $a (i32.const 0) (local.get 0))))"#,
+        false,
+    );
+    for (kind, line) in [
+        (
+            RETURN,
+            r#"(invoke "copy" (i32.const 1) (i32.const 0) (i32.const 2)))"#,
+        ),
+        (RETURN, r#"(invoke "read" (i32.const 2)) (i32.const 8))"#),
+        (RETURN, r#"(invoke "snapshot" (i32.const 2)))"#),
+        (
+            RETURN,
+            r#"(invoke "copy" (i32.const 0) (i32.const 1) (i32.const 2)))"#,
+        ),
+        (RETURN, r#"(invoke "read" (i32.const 1)) (i32.const 8))"#),
+        (RETURN, r#"(invoke "grow" (i32.const 2)) (i32.const 3))"#),
+        (RETURN, r#"(invoke "read" (i32.const 4)) (i32.const 8))"#),
+        (RETURN, r#"(invoke "grow" (i32.const 2)) (i32.const -1))"#),
+        (
+            TRAP,
+            r#"(invoke "copy" (i32.const 0) (i32.const 4) (i32.const 2)) "out of bounds table access")"#,
+        ),
+        (RETURN, r#"(invoke "read" (i32.const 0)) (i32.const 5))"#),
+        (RETURN, r#"(invoke "set" (ref.null func)))"#),
+        (
+            TRAP,
+            r#"(invoke "read" (i32.const 0)) "uninitialized element")"#,
+        ),
+        (RETURN, r#"(invoke "restore" (i32.const 2)))"#),
+        (RETURN, r#"(invoke "read" (i32.const 0)) (i32.const 5))"#),
+        (RETURN, r#"(invoke "read" (i32.const 1)) (i32.const 8))"#),
+    ] {
+        module.action(&mut literals, kind, line);
+    }
+    let forged = wasm_invoke(&mut module.instance, "set", &[1], &mut [], BUDGET, &mut []);
+    assert_eq!((forged.status, forged.consumed), (LINK_ERROR, 0));
+}
+
+#[test]
 #[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
 fn upstream_scalar_actions() {
     use std::{env, fs, path::PathBuf};
     // Script, modules, invocations (including traps), invalid, malformed.
-    const FILES: [(&str, usize, usize, usize, usize); 52] = [
+    const FILES: [(&str, usize, usize, usize, usize); 57] = [
+        ("table_size.wast", 1, 36, 2, 0),
+        ("table_get.wast", 1, 10, 5, 0),
+        ("table_set.wast", 1, 18, 7, 0),
+        ("bulk-memory/table_fill.wast", 1, 35, 9, 0),
+        ("select.wast", 3, 124, 30, 0),
         ("utf8-custom-section-id.wast", 0, 0, 0, 176),
         ("utf8-import-field.wast", 0, 0, 0, 176),
         ("utf8-import-module.wast", 0, 0, 0, 176),

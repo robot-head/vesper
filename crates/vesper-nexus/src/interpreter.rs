@@ -1,7 +1,10 @@
 //! Bounded binary WebAssembly interpreter implemented by @vesper/nexus.
 //!
 //! The entry and internal functions accept integer and floating-point
-//! arguments and results encoded as raw bits.
+//! arguments and results encoded as raw bits. For reference types zero
+//! denotes null. Nonzero externrefs are opaque host identifiers. A
+//! non-null funcref result is the function index plus one. Only null
+//! funcrefs may enter through host arguments.
 //! Use `wasm_core` for zero or one result. Use `wasm_values` with an exact
 //! result slice for any arity. On success, the slice receives the results
 //! in declaration order and `value` reports the number written. A trap
@@ -16,7 +19,7 @@
 //! For a defined memory, pass an image of at least the initial number
 //! of 64 KiB pages. Extra pages reserve capacity for `memory.grow`.
 //! Data segments and startup effects apply once. A trap during a call
-//! preserves completed writes to memory and globals and allows further
+//! preserves writes to memory, globals and tables and allows further
 //! calls. Indirect calls distinguish out-of-bounds table indices, null
 //! elements and mismatched signatures.
 //!
