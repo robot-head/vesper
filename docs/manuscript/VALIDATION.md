@@ -2665,6 +2665,33 @@ trivia, contextual names, calls, indexing, malformed paths and both
 empty intervals. Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering stage2_parser_restores_depth_across_expression_entries`.
 
+## Chapter 1 identifier scanning and keyword classification (#7802)
+
+Owner review required. Gaps 10 and 21 remain open. The emitted packed-byte
+comparison and scalar fallback return the maximal ASCII continuation span
+for any starting position through end of input and a representable length.
+The span supplies the zero-free prefix and rules out escaped dispatch in
+the symbol writer. For a successful classified row with a ready table and
+sufficient space, the lower-case kind and the parser's cast decision at
+that row hold together exactly for grammar target spellings. The full
+lexer still needs to establish the dispatch and table invariants across
+rows. The parser must still reach the corresponding context.
+
+- Reproduce with `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+  The focused optimized and unoptimized lookup extractions agreed.
+  Lean 4.35.0 kernel replay checked 15,569 declarations for 24 claims and
+  99 required dependencies, with only `propext`, `Classical.choice` and
+  `Quot.sound` and no macro markers.
+- Reproduce with `cargo +1.100.0 test -p vesper-cli-tests --test verify_extract_cli`
+  using `VESPER_CLI_WASM`, `WASMTIME_BIN` and `VESPER_LEAN`. The focused
+  binary built with prebuilt dependencies passed
+  `lean_models_utf8_and_sequence_mutation`,
+  `constant_array_literals_follow_the_declared_element_types` and
+  `lean_report_exposes_the_checked_loop_companion_and_rejects_omitted_obligations`.
+  These cover scalar constants, computed table indexes, class-mask
+  boundaries, empty and sliced searches, shadowed methods and refusal
+  of missing loop obligations.
+
 ## Chapter 1 interner growth and contextual preservation (#7802)
 
 Owner review required. Gaps 10 and 21 remain open. The emitted slot insertion
