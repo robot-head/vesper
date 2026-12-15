@@ -217,7 +217,8 @@ the completed run and the mappings have already been released.
 Selecting `vesper-port,uffd` also routes `host::probe_userfaultfd`,
 `host::free_huge_pages` and `LazyRegion` and `MinorRegion` setup through
 Vesper. This path works without the `kvm` feature. Rust adopts the
-registered mapping and userfaultfd on success and releases them on drop.
+registered mapping and userfaultfd on success. On drop, it calls
+`unmap_guest` before closing the descriptor.
 The Vesper host checks that each range supports the required operations
 and issues COPY, ZEROPAGE, CONTINUE, WAKE and UNREGISTER. It checks
 the mapped byte count for each fault and prefetch run. COPY borrows the
@@ -363,6 +364,14 @@ the lifetime of mapped memory, thread scheduling, unwind guards, atomic
 touches, page sources and callback buffers. It translates results and
 reconstructs verified plans. These adapters remain necessary for current
 Rust callers. They do not establish a Vesper-only consumer path.
+
+`Toucher` accesses shared guest bytes through Rust `AtomicU8` with acquire
+loads and release stores. Both compilers reject `Slice[Atomic[u8]]` in
+the exported ABI because slice elements must be copyable. The byte-slice
+intrinsics checked in #7890 load 32 or 64 bits. They cannot implement
+a single-byte acquire load or release store. Borrowing the mapping as
+ordinary Rust bytes would also allow a concurrent mutation behind a
+shared byte reference.
 
 The default Linux implementation still uses `kvm-ioctls` and
 `kvm-bindings`. Linux AArch64 userfaultfd and the separate Windows

@@ -1451,12 +1451,56 @@ mod uffd {
 
     impl Drop for Registered {
         fn drop(&mut self) {
-            // SAFETY: unmaps exactly the mapping created in `new`; no Toucher
-            // outlives the region (it borrows it).
+            // The mapping belongs to this region and no Toucher outlives
+            // it. The OwnedFd closes after the mapping is released.
+            #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+            let _ = super::host_binding::host_unmap_guest(self.base as u64, self.len as u64);
+            #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+            // SAFETY: this is exactly the mapping created in `new`.
             unsafe {
                 libc::munmap(self.base as *mut libc::c_void, self.len);
             }
         }
+    }
+
+    #[test]
+    fn dropping_one_minor_region_only_unmaps_its_own_view() {
+        use std::os::unix::fs::MetadataExt;
+
+        let backing = Arc::new(SealedMemfd::build(2, |_, _| Ok(false)).unwrap());
+        let first = match MinorRegion::map_private(&backing) {
+            Ok(region) => region,
+            Err(UffdError::Unavailable(reason)) => {
+                assert!(
+                    std::env::var_os("VESPER_REQUIRE_UFFD").is_none(),
+                    "minor faults required: {reason:?}"
+                );
+                eprintln!("minor mapping teardown skipped: {reason:?}");
+                return;
+            }
+            Err(error) => panic!("map private: {error:?}"),
+        };
+        let second = MinorRegion::map_private(&backing).unwrap();
+        // The file stays open through both drops. Match the inode to
+        // distinguish an unrelated mapping that reuses the same address.
+        let inode = backing.file.metadata().unwrap().ino().to_string();
+        let mapped = |base: usize| {
+            const INODE_COLUMN: usize = 4;
+            let start = format!("{base:x}-");
+            let maps = std::fs::read("/proc/self/maps").unwrap();
+            String::from_utf8_lossy(&maps).lines().any(|line| {
+                line.starts_with(&start)
+                    && line.split_ascii_whitespace().nth(INODE_COLUMN) == Some(inode.as_str())
+            })
+        };
+        let a = first.reg.base;
+        let b = second.reg.base;
+        assert!(mapped(a) && mapped(b));
+        drop(first);
+        assert!(!mapped(a) && mapped(b));
+        drop(second);
+        assert!(!mapped(b));
+        assert_eq!(backing.seals().unwrap() & SNAPSHOT_SEALS, SNAPSHOT_SEALS);
     }
 
     /// An anonymous private mapping registered for missing-page faults. Each
