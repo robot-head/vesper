@@ -49,12 +49,14 @@ and run
 cargo +1.100.0 test --offline -p vesper-aether --test boot -- --include-ignored --nocapture
 ```
 
-The test compares 15 MiB across five successful loads for each of
-anonymous and sealed RAM. It covers a relocated entry, a second
+The test compares 15 MiB across five successful loads for each of four
+memory modes. It covers anonymous RAM, sealed RAM, minor faults and
+missing-page restore. The images include a relocated entry, a second
 segment with a zeroed tail, pure BSS, a maximum length command line,
-a three-MiB image and a guest with a console interrupt handler. It checks malformed images and memory sizes, then tries to
-run the tiny test ELF. Set
-`VESPER_AETHER_REQUIRE_KVM=1` to require a live boot.
+a 3 MiB image and a guest with a console interrupt handler. It checks
+malformed images and memory sizes, then tries to run the guests. Set
+`VESPER_REQUIRE_UFFD=1` to require userfaultfd coverage and
+`VESPER_AETHER_REQUIRE_KVM=1` to require live boots.
 
 ## Sealed guest memory
 
@@ -77,8 +79,32 @@ pages if allocation or mapping fails. `--load-huge-pvh` requires a
 multiple of 2 MiB and exits 77 if the huge-page backing is unavailable.
 On this host the huge-page pool was empty. The kernel returned ENOSPC
 during allocation, then the ordinary memfd received all four seals
-and passed the isolation checks. This path does not register
-userfaultfd or serve on-demand faults.
+and passed the isolation checks.
+
+## Userfaultfd restore
+
+`--load-uffd-pvh` uses a private mapping of a sealed memfd and resolves
+minor faults with `UFFDIO_CONTINUE`. `--load-copy-pvh` restores an
+anonymous mapping from that image, using `UFFDIO_COPY` for nonzero
+pages and `UFFDIO_ZEROPAGE` for zero pages. These modes accept the same
+arguments as `--load-pvh`. Use `--uffd-pvh` and `--copy-pvh` to run a
+guest instead of dumping memory.
+
+Each mode uses 4 KiB pages and requests `UFFD_USER_MODE_ONLY`. The
+runner prefetches the first page, forks a helper and touches each
+remaining page once in ascending order. The helper checks the address,
+fault type and expected page of every event. Its descriptor is the
+last open reference, so exiting after an error or a three-second idle
+timeout releases any blocked fault. The parent waits for the helper to
+finish successfully before writing the RAM image or entering KVM.
+The guest starts with fully populated RAM. Serving kernel faults during
+guest execution and concurrent touchers remain outside this path.
+
+The native Stage 2 boot test with `VESPER_REQUIRE_UFFD=1` performed 12
+registrations. Across the five image dumps and one 2 MiB boot attempt
+per mode, a syscall trace recorded 4,352 continues, 27 copies and 4,325
+zero-page operations. Both modes matched the Rust loader. The live KVM
+probe remained unavailable.
 
 ## VirtIO console transport
 
@@ -231,7 +257,7 @@ The Rust `boot`, `pvh_port`, `slot_plan`, `slot_plan_port` and `kvm`
 suites passed 17 tests with `--features vesper-port,kvm`. The last two
 hardware cases checked unavailability. The additional loader comparison
 passed against both native and standalone Vesper executables. The public
-host's typed error and return values, other device backends, UFFD lifetimes and
+host's typed error and return values, concurrent UFFD sessions and
 seccomp installation remain outside its coverage. Rust still owns the
 production Linux KVM interface.
 
@@ -255,4 +281,4 @@ gives no evidence that the host permits virtualization.
 All three builds passed the 46 traces on an unprivileged Linux
 x86-64 host and returned 77 on the live probe. The Rust probe reported
 permission denied opening `/dev/kvm` (errno 13). No permissions were
-changed. The eleven pure unit tests passed in the evaluator.
+changed. The twelve pure unit tests passed in the evaluator.
