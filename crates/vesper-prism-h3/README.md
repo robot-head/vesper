@@ -108,6 +108,14 @@ stream storage, credit updates, loss recovery and QUIC DATAGRAM queue.
 The Rust wrapper pairs the handshake and endpoint handles, converts
 trait results and erases the keys on drop.
 
+To build only the Vesper transport, set `default-features = false` and
+`features = ["vesper-endpoint"]` on the Cargo dependency. This omits
+the Rust Warp adapter and its TLS dependency. The host links the existing
+`vesper-crypto-sys` boundary for Vesper's crypto imports. Use
+`cargo tree -p vesper-prism-h3 --no-default-features --features vesper-endpoint -e normal,build`
+to inspect the dependency graph. Keep the default `warp-compat` feature
+enabled when comparing both adapters in one process.
+
 1. Use `endpoint::binding` to encode transport parameters. Start the
    client with `quic_tls_client_with_cipher` and the server with
    `channel_listen`. Use ALPN `h3`. For each peer, call `channel_new`
@@ -360,6 +368,7 @@ both connection IDs despite losing their first validation probe.
 ## Builds
 
 - `cargo test -p vesper-prism-h3`. QPACK (Huffman code, prefixed integers, static and dynamic tables, encoder, decoder), frames, priorities, capsules, the message rules and the connection, client and session state machines run in Vesper through `port/binding.rs`.
+- `cargo test -p vesper-prism-h3 --no-default-features --features vesper-endpoint --test endpoint_standalone` or `bazel test //crates/vesper-prism-h3:endpoint_standalone` sends an 8 KiB HTTP/3 echo over a fresh loopback connection and then a resumed connection after path validation. The three suites that import the Rust Warp oracle (`quinn_datagrams`, `warp_prism` and `warp_webtransport`) run with `cargo test -p vesper-prism-h3 --features vesper-endpoint`.
 - Port checks, the tests and one divergence check per ported module: `aspect crate prism-h3 check`.
 - `bazel test //crates/vesper-prism-h3:h3_peer_differential` checks fragmented CONNECT requests, negotiated settings, accepted responses and truncated inputs against `wtransport-proto`. The test supplies fixed post-handshake secrets and sends every fragment through authenticated Vesper 1-RTT packets with independent packet number spaces.
 - On Linux, `bazel test //crates/vesper-prism-h3:live_differential` runs both Vesper peers over IPv4 and IPv6 loopback. Vesper binds nonblocking UDP sockets, checks source addresses and dispatches packets by destination connection ID. It exchanges protected CRYPTO flights, verifies the server certificate, drops HANDSHAKE_DONE once, echoes HTTP bodies larger than the initial flow-control window, and sends WebTransport datagrams on a second request stream. The Rust test supplies fixture bytes and assertions and calls the Vesper bind and close routines.

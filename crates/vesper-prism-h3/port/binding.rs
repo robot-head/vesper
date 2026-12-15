@@ -2801,6 +2801,7 @@ impl<'a> vesper__prism_2h3__table__TableRef<'a> {
 const _: () = assert!(<() as Abi>::WORDS == 1);
 const _: () = assert!(<Option<crate::qpack::port::abi::ClientError> as Abi>::WORDS == 7);
 const _: () = assert!(<Option<crate::qpack::port::abi::HuffmanError> as Abi>::WORDS == 2);
+const _: () = assert!(<Option<crate::qpack::port::abi::IntRead> as Abi>::WORDS == 3);
 const _: () = assert!(<Option<crate::qpack::port::abi::MessageError> as Abi>::WORDS == 2);
 const _: () = assert!(<Option<u64> as Abi>::WORDS == 2);
 const _: () = assert!(<Result<(), crate::qpack::port::abi::ClientError> as Abi>::WORDS == 7);
@@ -2970,6 +2971,7 @@ unsafe extern "C" {
     fn vesper_h3_h3_schedule(streams: *mut u64, rotate: i64) -> i64;
     fn vesper_h3_h3_settings_encode(s: *mut u64) -> i64;
     fn vesper_h3_h3_settings_parse(result: *mut u64, payload: *mut u64) -> i64;
+    fn vesper_h3_h3_stream_type(result: *mut u64, bytes: *mut u64) -> i64;
     fn vesper_h3_h3_varint_frame(ty: i64, value: i64) -> i64;
     fn vesper_h3_huff_append(h: *mut u64, data: *mut u64, out: *mut u64) -> i64;
     fn vesper_h3_huff_decode_int(result: *mut u64, h: *mut u64, buf: *mut u64, bits: i64) -> i64;
@@ -3920,6 +3922,16 @@ pub fn h3_settings_parse(payload: &[u8]) -> Result<crate::qpack::port::abi::Sett
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(payload, |view_payload| unsafe { vesper_h3_h3_settings_parse(result.as_mut_ptr(), view_payload) });
     <Result<crate::qpack::port::abi::Settings, crate::qpack::port::abi::FrameError> as Abi>::get(&result[0..])
+}
+
+/// Calls `h3_stream_type` of the Vesper library `h3` (`vesper_h3_h3_stream_type`).
+pub fn h3_stream_type(bytes: &[u8]) -> Option<crate::qpack::port::abi::IntRead> {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_h3_h3_stream_type` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_h3_h3_stream_type(result.as_mut_ptr(), view_bytes) });
+    <Option<crate::qpack::port::abi::IntRead> as Abi>::get(&result[0..])
 }
 
 /// Calls `h3_varint_frame` of the Vesper library `h3` (`vesper_h3_h3_varint_frame`).
