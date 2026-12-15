@@ -378,15 +378,126 @@ pub fn main() -> u64 {
 }
 "#;
     with_large_stack(|| {
+        let read_high = SOURCE
+            .replace("inout high", "in high")
+            .replace(
+                "let _ = high.try_set(0, 2);",
+                "let _ = low.try_set(0, high.try_get(0).unwrap_or(0) +% 42);",
+            )
+            .replace("inout s[c..3]", "in s[c..3]");
+        let read_first = read_high
+            .replace(
+                "inout low: Slice[u64], in high: Slice[u64]",
+                "in high: Slice[u64], inout low: Slice[u64]",
+            )
+            .replace("inout s[0..a], in s[c..3]", "in s[c..3], inout s[0..a]");
         for (stem, src) in [
             ("ordered-cuts", SOURCE.to_owned()),
             ("equal-cuts", SOURCE.replace("a <= b", "a == b")),
+            ("ordered-mixed-cuts", read_high.clone()),
+            ("ordered-read-first", read_first.clone()),
+            (
+                "read-only-cut",
+                SOURCE.replace(
+                    "fill(inout s",
+                    "let _ = wrapping_add(c, 1); let _ = s.try_get(c); fill(inout s",
+                ),
+            ),
+            (
+                "read-during-reservation",
+                SOURCE
+                    .replace(
+                        "fn fill",
+                        "fn size(in s: Slice[u64]) -> u64 { s.len() } fn fill",
+                    )
+                    .replace("inout low: Slice[u64],", "inout low: Slice[u64], x: u64,")
+                    .replace("s[0..a], inout", "s[0..a], size(in s[0..a]), inout"),
+            ),
+            ("negated-cut", SOURCE.replace("b <= c", "!(b > c)")),
+            (
+                "conjoined-cuts",
+                SOURCE
+                    .replace("b <= c", "a <= b && b <= c")
+                    .replace("if a <= b {", "if true {"),
+            ),
+            (
+                "early-return-cuts",
+                SOURCE
+                    .replace("if b <= c {", "if a > b || b > c { return 0; } if true {")
+                    .replace("if a <= b {", "if true {"),
+            ),
+            (
+                "else-return-cut",
+                SOURCE.replace("if b <= c {", "if c >= b {} else { return 0; } if true {"),
+            ),
         ] {
             let component = build_std(stem, &[], &src);
             assert_eq!(run(&component, &Ctx::default()).unwrap(), 42, "{stem}");
         }
         for (stem, src) in [
             ("unordered-cuts", SOURCE.replace("b <= c", "c <= b")),
+            (
+                "unordered-mixed-cuts",
+                read_high.replace("b <= c", "c <= b"),
+            ),
+            (
+                "reassigned-read-first",
+                read_first.replace("fill(in s", "c = 0; fill(in s"),
+            ),
+            (
+                "reassigned-mixed-cut",
+                read_high.replace("fill(inout s", "c = 0; fill(inout s"),
+            ),
+            (
+                "literal-mixed-overlap",
+                read_high
+                    .replace("s[0..a]", "s[0..2]")
+                    .replace("s[c..3]", "s[1..3]"),
+            ),
+            ("one-sided-or", SOURCE.replace("b <= c", "b <= c || true")),
+            (
+                "one-sided-and",
+                SOURCE.replace("if b <= c {", "if b > c && false { return 0; } if true {"),
+            ),
+            (
+                "returned-cut-out-of-scope",
+                SOURCE.replace(
+                    "if b <= c {",
+                    "if a == b { if b > c { return 0; } } if true {",
+                ),
+            ),
+            (
+                "reassigned-cut",
+                SOURCE.replace("fill(inout s", "c = 0; fill(inout s"),
+            ),
+            (
+                "call-mutates-cut",
+                SOURCE
+                    .replace("fn fill", "fn zero(inout x: u64) { x = 0; } fn fill")
+                    .replace("fill(inout s", "zero(inout c); fill(inout s"),
+            ),
+            (
+                "reassigned-intermediate",
+                SOURCE.replace("if a <= b", "b = 3; if a <= b"),
+            ),
+            (
+                "bound-changes-between-loans",
+                SOURCE
+                    .replace("inout low: Slice[u64],", "inout low: Slice[u64], x: u64,")
+                    .replace(
+                        "fill(inout s[0..a], inout s[c..3])",
+                        "let mut i: u64 = 1; fill(inout s[0..i], { i = 0; 0 }, inout s[i..3])",
+                    ),
+            ),
+            (
+                "shadow-during-reservation",
+                SOURCE
+                    .replace("inout low: Slice[u64],", "inout low: Slice[u64], x: u64,")
+                    .replace(
+                        "s[0..a], inout",
+                        "s[0..a], { let a: u64 = 0; let _ = s[a..3].try_set(0, 0); 0 }, inout",
+                    ),
+            ),
             (
                 "cyclic-cuts",
                 SOURCE
