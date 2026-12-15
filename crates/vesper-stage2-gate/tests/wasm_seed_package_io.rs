@@ -266,6 +266,11 @@ pub fn main() -> u64 {
     if !sample(in INITIAL, in REQUEST, in CHECK, "k(p, n +% n)", "16", false, 8, 8) { return 14; }
     if !sample("18446744073709551615u64", "h.allocate(0u64)", "p +% n <= 18446744073709551615u64",
         in BUMP, "18446744073709551614u64", true, 18446744073709551615, 18446744073709551615) { return 15; }
+    if !sample(in INITIAL, in REQUEST, "p +% 4u64 <= 12u64", in BUMP, "20", false, 8, 8) { return 16; }
+    if !sample(in INITIAL, in REQUEST, in CHECK, "k(p, p +% 4u64)", "20", false, 8, 8) { return 17; }
+    if !sample(in INITIAL, in REQUEST, in CHECK, "k(8u64, p +% n)", "20", false, 8, 8) { return 18; }
+    if !sample(in INITIAL, in REQUEST, "p +% n <= 11u64", in BUMP, "16", false, 8, 8) { return 19; }
+    if !sample("0u64", "h.allocate(0u64)", "p +% n <= 0u64", in BUMP, "0", true, 0, 0) { return 20; }
     0
 }
 "#;
@@ -281,7 +286,9 @@ pub fn main() -> u64 {
     with_large_stack(|| {
         // This guest runs the checker, optimizer and both IR evaluations
         // for each sample. Keep the inner evaluator separately bounded.
-        const CHECKED_PIPELINE_FUEL: u64 = 1_000_000_000;
+        const SAMPLE_COUNT: u64 = 20;
+        const FUEL_PER_SAMPLE: u64 = 65_000_000;
+        const CHECKED_PIPELINE_FUEL: u64 = SAMPLE_COUNT * FUEL_PER_SAMPLE;
         let stem = "tail-arena-checked-source";
         let component = build(stem, &manifest(stem, &[], PACKAGES), PROBE).unwrap();
         let ctx = Ctx {
