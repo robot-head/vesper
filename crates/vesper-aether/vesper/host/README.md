@@ -494,12 +494,19 @@ Xen start info and memory map encoding. The portable loader also handles
 noncontiguous layouts. Both loaders reject a caller-supplied segment with
 more file bytes than memory bytes before writing that segment.
 
-`GuestMemory` with `vesper-port` resolves each whole guest access before
-copying or clearing any bytes. Reads, writes and zero fills cannot cross
-regions, even if adjacent. The VM generation device lends the resolved
-range to Vesper and queries its publication history in Rust. Only a
-successful restore publication raises a notification, after writing all
-16 bytes. A boot publication leaves the notification state unchanged.
+`GuestMemory` with `vesper-port` shares an immutable Vesper `GuestLayout`
+across clones. It holds the validated region table and PVH memory map.
+Clones have independent RAM. Vesper resolves each whole guest access
+before copying or clearing any bytes and decodes little-endian words
+directly from RAM. Reads, writes and zero fills cannot cross regions,
+even if adjacent. The VM generation device lends the resolved
+range to Vesper. Its owned `VmGenIdState` keeps the current identifier,
+all published epoch and authority pairs, and the notification state.
+Increasing epochs append to the history. An out-of-order publication
+uses binary search and shifts later entries. Zero and reused IDs fail
+before a missing guest mapping is reported. Only a successful restore
+publication raises a notification, after writing all 16 bytes. A boot
+publication leaves the notification state unchanged.
 
 The portable `vesper-port` implementation also issues fork epochs and
 96-bit nonces and checks snapshot layout and resume tickets. The
@@ -629,10 +636,10 @@ Rust 1.100.0 throughout.
 | Build a PVH ELF | 0.71 | 0.69–1.34 |
 | Slot plan | 11.316 | 10.492–11.588 |
 | Construct slot plans from a snapshot | 4.58 | 4.48–4.66 |
-| Guest memory lookup | 5.42 | 5.10–6.06 |
-| Guest memory transfers | 2.30 | 2.22–2.32 |
+| Guest memory lookup | 5.43 | 5.39–5.48 |
+| Guest memory transfers | 2.41 | 2.38–2.42 |
 | VMGenID wire format | 27.63 | 26.83–28.07 |
-| VMGenID publication | 2.11 | 2.06–2.17 |
+| VMGenID publication, 256 increasing epochs with notification acknowledgement | 1.37 | 1.34–1.39 |
 | Vsock wire format | 31.26 | 30.80–31.63 |
 | Virtqueue | 1.358 | 1.319–6.039 |
 | Hot set | 2.888 | 2.778–2.986 |
@@ -729,7 +736,7 @@ fixture, which runs before the live probe.
 
 | API or path | Test targets and replay | Remaining work |
 | --- | --- | --- |
-| Guest memory, PVH construction and slot plans | `guest_mem_port`, `pvh_port`, `slot_plan`, `slot_plan_port`, `boot`, `abba_pvh`, `abba_slot_plan` | Rust still supplies guest-memory views for Rust consumers. The standalone runner handles the x86-64 PVH layout. |
+| Guest memory, PVH construction and slot plans | `guest_mem::transfers`, `guest_mem_port`, `pvh_port`, `slot_plan`, `slot_plan_port`, `boot`, `abba_pvh`, `abba_slot_plan` | Rust retains the RAM backing for borrowed views. The standalone runner handles the x86-64 PVH layout. |
 | Probe, guest execution and shutdown | `kvm`, `boot`, replay setup and teardown failures | Live port, PVH, IRQ and demand-paged guest tests require access to KVM. |
 | MMIO and split and packed virtqueues | `mmio_port`, `virtqueue`, `virtio_packed`, `ring_reset`, `devices`, `device_features`, replay | Guest-driven checks on KVM remain. The Vesper runner bounds each notification to 1 MiB. |
 | Block | `block_port`, `device_features`, `boot`, `kvm` PVH guest read/write/flush/readback, replay queue 7 in both ring formats, read-only error and missing MQ negotiation | Validate the disk probe and per-queue completions with a real guest driver. |
