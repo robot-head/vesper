@@ -276,6 +276,7 @@ _HELPERS = {
         "packages/vesper-egraph/proofs/LookupCursor.lean",
         "packages/vesper-egraph/proofs/LookupParser.lean",
         "packages/vesper-egraph/proofs/LookupBracket.lean",
+        "packages/vesper-egraph/proofs/LookupMember.lean",
         "packages/vesper-egraph/proofs/LookupStorage.lean",
         "packages/vesper-egraph/proofs/LookupEvents.lean",
         "packages/vesper-egraph/proofs/LookupProgress.lean",
@@ -1963,6 +1964,20 @@ _CURSOR_TOTAL = [
     "tk", "trivia_kind", "wrapping_update_kind",
 ] + _BIND_KINDS + _EXPR_TOTAL
 _CURSOR_REGIONS = [
+    ("X1", "X1", [
+        ("X3", ""), ("X21", "X3"), ("X11", ""), ("X26", "X1"), ("X25", "X26"),
+        ("X17", "X25"), ("X20", "X17"), ("X23", "X20"), ("X22", "X23"),
+        ("X19", "X21 X22"), ("X18", "X20"), ("X16", "X18 X19"), ("X15", "X17"),
+        ("X13", "X15 X16"), ("X12", "X13"), ("X9", "X11 X12"), ("X8", "X9"),
+        ("X7", "X25"), ("X4", "X7 X8"), ("X6", "X4"), ("X5", "X4"),
+        ("X2", "X5 X6"), ("X1", "X2 X3"),
+    ]),
+    ("X", "X1", [("X0", "X1"), ("X", "X0")]),
+    ("E", "X", [
+        ("E12", ""), ("E10", "E12"), ("E11", "E12"), ("E9", "E10 E11"),
+        ("E7", "X E9"), ("E8", "E9"), ("E6", "E7 E8"), ("E4", "E6"), ("E5", "E6"),
+        ("E3", "E4 E5"), ("E1", "E3"), ("E2", "E3"), ("E0", "E1 E2"), ("E", "E0"),
+    ]),
     ("Q1", "Q1", [
         ("Q7", "Q1"), ("Q6", "Q7"), ("Q4", "Q6"), ("Q5", "Q6"),
         ("Q2", "Q4 Q5"), ("Q3", ""), ("Q1", "Q2 Q3"),
@@ -1976,7 +1991,7 @@ _CURSOR_REGIONS = [
     ("V", "V1", [("V0", "V1"), ("V", "V0")]),
     ("U", "V", [("U3", ""), ("U2", "U3"), ("U1", "U3"), ("U0", "V U1 U2"), ("U", "U0")]),
 ]
-_CURSOR_ENTRIES = {"Q": "index_tokens", "A": "parse_tokens_new", "V": "trivia", "U": "bump"}
+_CURSOR_ENTRIES = {"Q": "index_tokens", "A": "parse_tokens_new", "V": "trivia", "U": "bump", "X": "bracket_member_at", "E": "bracket_call"}
 _LOWER_TOTAL = ["ast_idx", "ast_kind", "ast_tk", "espan_end", "espan_start", "ex", "expr_at", "hard_tokens", "max_tokens", "tend"]
 _LOWER_REGIONS = [
     ("Y1", "Y1", [
@@ -2195,12 +2210,34 @@ def _ordinary_path(binary):
              selected in binary.partition(head)[2] and binary.strip().endswith(ordinary),
              "Changed core binary dispatch or recursive operands")
 
+def _postfix_decision(postfix):
+    branch = """        } else if k == k_l_bracket() {
+            let (is_call, typed_member) = bracket_call(in p, e.k);
+            if is_call {
+                type_args(inout p);
+                if typed_member {
+                    expect(inout p, k_colon_colon());
+                    lower(inout p);
+                    type_args(inout p);
+                }
+                expect(inout p, k_l_paren());"""
+    _require(postfix.count(branch) == 1, "Changed bracket call operands or branch")
+
 def _cursor_parts(ctx, root, front, lex, kinds, lower, util):
     parse, ast, generators = [ctx.std.fs.read_to_string(root + "/" + src) for src in _PARSER_INPUTS]
     # Index lookup and the operator plan must still be consumed by the
     # production AST parser. The recursive parse surrounding the calls is
     # outside the extracted decision.
     _require("token_index(in l.p, l.pos, n)" in _cursor_function(lower, "fn idx("), "AST cursor drift")
+    postfix = _cursor_function(parse, "fn postfix_inner(")
+    _postfix_decision(postfix)
+    for old, new in [
+        ("is_call, typed_member", "typed_member, is_call"),
+        ("bracket_call(in p, e.k)", "bracket_call(in p, k)"),
+        ("if typed_member", "if !typed_member"),
+    ]:
+        error, _ = catch(_postfix_decision, postfix.replace(old, new))
+        _require(error != None, "Accepted altered bracket dispatch " + old)
     binary = _checker_piece(lower, "fn binary(", "fn generated_binder(")
     _ordinary_path(binary)
     for old, new in [
@@ -2237,6 +2274,9 @@ def _cursor_parts(ctx, root, front, lex, kinds, lower, util):
     parts.extend(_expression_parts(ctx, root, ast, lower))
     words = ctx.std.fs.read_to_string(root + "/" + _BRACKET_WORD_SOURCE)
     parts.extend(_bracket_parts(kinds, words, parse))
+    parts.append(_cursor_function(parse, "fn x_name("))
+    parts.append(_cursor_function(kinds, "pub fn k_r_bracket("))
+    parts.append(_checker_piece(parse, "pub fn bracket_member_at(", "// The significant tokens"))
     parts.append(_checker_piece(parse, "const BRACKET_FIRST:", "fn postfix_inner("))
     parts.extend(_lower_parts(ast, lower, generators, util, lex))
     parts.extend(_binary_parts(lower, ast, parse, kinds))
@@ -2293,7 +2333,7 @@ def _lookup_input(ctx, root, artifacts):
 
 def _lookup_proof_report(report, executable):
     totals = _FOLD_TOTAL + _TOKEN_TOTAL + _BRACKET_TOTAL + _CURSOR_TOTAL + _LOWER_TOTAL + _BINARY_TOTAL + [_LOOKUP_RANGE, "empty_slots"]
-    direct = [_ALL_INDEX_ENTRIES[key] for key in ["L", "I", "J", "K", "N", "F", "T", "B", "U", "Z"]]
+    direct = [_ALL_INDEX_ENTRIES[key] for key in ["L", "I", "J", "K", "N", "F", "T", "B", "U", "Z", "E"]]
     return _string_proof_report(report, executable, _LOOKUP_LOOPS, _ALL_INDEX_ENTRIES.values(), totals, direct)
 
 def _string_proof_report(report, executable, omitted_names, entries, totals, direct):
@@ -2462,6 +2502,8 @@ def _lookup_module(executable, report):
         executable.replace("def «" + _LOOKUP_IDS + "»", "def «other»"),
         executable.replace("(«" + _INSERT_ENTRIES["J"] + "» ", "(«other» "),
         executable.replace("(«" + _lookup_label("M63") + "» ", "(«" + _lookup_label("M62") + "» "),
+        executable.replace("(«" + _lookup_label("X26") + "» ", "(«other» "),
+        executable.replace("(«" + _CURSOR_ENTRIES["X"] + "» ", "(«other» "),
         executable.replace("(«" + _lookup_label("M37") + "» ", "(«other» "),
         executable.replace("(«" + _BINARY_ENTRY + "» ", "(«other» "),
         executable.replace("(«" + _lookup_label("D1") + "» ", "(«other» "),
@@ -2487,6 +2529,8 @@ def _lookup_module(executable, report):
         payload.replace("trivia" + _ARENA_FUEL, "other"),
         payload.replace("token_index: total", "token_index: partial"),
         payload.replace("generic_call: total", "generic_call: partial"),
+        payload.replace(_CURSOR_ENTRIES["X"] + _ARENA_FUEL, "other"),
+        payload.replace(_CURSOR_ENTRIES["E"] + _ARENA_FUEL, "other"),
         payload.replace("binary_step: total", "binary_step: partial"),
         payload.replace("tokens_new: total", "tokens_new: partial"),
         payload.replace(_BINARY_ENTRY + _ARENA_FUEL, "other"),
@@ -3999,6 +4043,7 @@ _BRACKET_WORDS = ["w_dyn", "w_super", "w_from_bits", "w_mod"]
 _BRACKET_WORD_SOURCE = _TOKEN_BASE + "words.ves"
 _BRACKET_INPUTS = [_TOKEN_BASE + "kinds.ves", _BRACKET_WORD_SOURCE]
 _BRACKET_TOTAL = _BRACKET_KINDS + _BRACKET_WORDS + [
+    "k_r_bracket", "x_name",
     "dyn_trait_start", "pass_marker", "is_mode_kind", "generic_arguments", "generic_call",
     "is_float_kind_word", "is_primitive_word", "w_wire_type", "wire_spelling", "is_argument_word",
     "lower_word_of", "nth", "tword", "const$BRACKET_FIRST", "const$BRACKET_SECOND", "const$BRACKET_THIRD",
@@ -5109,6 +5154,40 @@ _LOOKUP_DEPS = {
     _INTER + "argument_decision": [
         _INTER + "parsed_bracket", _INTER + "arguments_at", _INTER + "ArgumentsAt", _LOOKUP_EMITTED + "generic_call",
         _OPEN_LOOKUP + "A", _LOOKUP_EMITTED + "parse_tokens_new" + _ARENA_FUEL,
+    ],
+    _INTER + "member_kind": [_LOOKUP_EMITTED + "token_kind", _LOOKUP_EMITTED + "k_eof"],
+    _INTER + "member_open": [_OPEN_LOOKUP + "X1", _INTER + "member_kind", _INTER + "memberNext"],
+    _INTER + "member_fuel": [
+        _LOOKUP_EMITTED + _lookup_label("X1") + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("X26") + _ARENA_FUEL + "._f",
+        _INTER + "member_kind", _INTER + "memberNext", _INTER + "memberCost",
+    ],
+    _INTER + "member_runs": [
+        _INTER + "member_open", _INTER + "member_fuel", _INTER + "memberRows", _INTER + "memberScan",
+    ],
+    _INTER + "member_exact": [
+        _INTER + "member_runs", _INTER + "memberResult", _OPEN_LOOKUP + "X",
+        _LOOKUP_EMITTED + _CURSOR_ENTRIES["X"] + _ARENA_FUEL,
+    ],
+    _INTER + "member_trivia": [_INTER + "memberScan", _INTER + "significantKinds", _LOOKUP_EMITTED + "trivia_kind"],
+    _INTER + "member_depth": [
+        _INTER + "memberAfter", _INTER + "memberScan", _LOOKUP_EMITTED + "k_r_bracket", _LOOKUP_EMITTED + "k_colon_colon",
+    ],
+    _INTER + "member_natural": [_INTER + "member_depth", _INTER + "member_trivia", _INTER + "memberRows"],
+    _INTER + "member_opening": [_INTER + "member_natural", _INTER + "afterOpening", _LOOKUP_EMITTED + "k_l_bracket"],
+    _INTER + "member_call": [
+        _OPEN_LOOKUP + "E", _INTER + "memberDecision", _LOOKUP_EMITTED + "generic_call", _LOOKUP_EMITTED + "x_name",
+    ],
+    _INTER + "member_call_exact": [
+        _INTER + "member_exact", _INTER + "member_call", _LOOKUP_EMITTED + _CURSOR_ENTRIES["E"] + _ARENA_FUEL,
+    ],
+    _INTER + "raw_decision": [_INTER + "member_opening", _INTER + "arguments_at", _INTER + "rawCall"],
+    _INTER + "indexed_call": [
+        _INTER + "lookahead_exact", _INTER + "bracket_lookahead", _INTER + "ranked_rows", _INTER + "rawCall",
+    ],
+    _INTER + "parsed_call": [
+        _INTER + "parser_input", _INTER + "member_call_exact", _INTER + "indexed_call", _INTER + "rawCall",
+        _OPEN_LOOKUP + "E", _OPEN_LOOKUP + "A", _LOOKUP_EMITTED + "parse_tokens_new" + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _CURSOR_ENTRIES["E"] + _ARENA_FUEL,
     ],
     _INTER + "significant_index": [
         _INTER + "ranked_rows", _INTER + "sig_bound", _INTER + "same_rank", _INTER + "at_exact",
