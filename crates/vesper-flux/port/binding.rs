@@ -552,6 +552,12 @@ pub enum SinkErr {
     Epoch,
     Output,
     RowBytes,
+    UnknownRecord,
+    DuplicateRecord,
+    DuplicateEpoch,
+    MissingRecord,
+    FutureOutput,
+    WidthMismatch,
     Overflow,
 }
 
@@ -580,8 +586,26 @@ impl Abi for SinkErr {
             SinkErr::RowBytes => {
                 out[0] = 6;
             }
-            SinkErr::Overflow => {
+            SinkErr::UnknownRecord => {
                 out[0] = 7;
+            }
+            SinkErr::DuplicateRecord => {
+                out[0] = 8;
+            }
+            SinkErr::DuplicateEpoch => {
+                out[0] = 9;
+            }
+            SinkErr::MissingRecord => {
+                out[0] = 10;
+            }
+            SinkErr::FutureOutput => {
+                out[0] = 11;
+            }
+            SinkErr::WidthMismatch => {
+                out[0] = 12;
+            }
+            SinkErr::Overflow => {
+                out[0] = 13;
             }
         }
     }
@@ -594,7 +618,13 @@ impl Abi for SinkErr {
             4 => SinkErr::Epoch,
             5 => SinkErr::Output,
             6 => SinkErr::RowBytes,
-            7 => SinkErr::Overflow,
+            7 => SinkErr::UnknownRecord,
+            8 => SinkErr::DuplicateRecord,
+            9 => SinkErr::DuplicateEpoch,
+            10 => SinkErr::MissingRecord,
+            11 => SinkErr::FutureOutput,
+            12 => SinkErr::WidthMismatch,
+            13 => SinkErr::Overflow,
             tag => panic!("invalid SinkErr tag {tag} from Vesper"),
         }
     }
@@ -671,6 +701,83 @@ impl Abi for vesper__flux_2compression__CompressionError {
             1 => vesper__flux_2compression__CompressionError::ExpansionLimit,
             tag => panic!("invalid vesper__flux_2compression__CompressionError tag {tag} from Vesper"),
         }
+    }
+}
+
+/// Owned handle of a Vesper `SinkScan` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_flux_SinkScan_drop`.
+pub struct SinkScan {
+    words: [u64; 7],
+}
+
+impl SinkScan {
+    /// # Safety
+    /// `words` must hold a `SinkScan` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 7];
+        owned.copy_from_slice(&words[..7]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> SinkScanRef<'_> {
+        SinkScanRef { words: &self.words }
+    }
+}
+
+impl Drop for SinkScan {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_flux_SinkScan_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for SinkScan {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SinkScan { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for SinkScan {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for SinkScan {}
+
+/// A borrowed view of a Vesper `SinkScan` value, read in place.
+#[derive(Clone, Copy)]
+pub struct SinkScanRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> SinkScanRef<'a> {
+    pub fn entries(&self) -> vesper_port_abi::SeqRef<'a, i64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[0]) }
+    }
+    pub fn count(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[1..])
+    }
+    pub fn outputs(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[2..])
+    }
+    pub fn has_record(&self) -> bool {
+        let w: &'a [u64] = self.words;
+        <bool as Abi>::get(&w[3..])
+    }
+    pub fn record_index(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[4..])
+    }
+    pub fn after_epoch(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[5..])
+    }
+    pub fn max_epoch(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[6..])
     }
 }
 
@@ -774,6 +881,7 @@ pub mod repr {
 }
 
 const _: () = assert!(<() as Abi>::WORDS == 1);
+const _: () = assert!(<(bool, u64, u64) as Abi>::WORDS == 3);
 const _: () = assert!(<(u64, u64) as Abi>::WORDS == 2);
 const _: () = assert!(<(u64, u64, u64) as Abi>::WORDS == 3);
 const _: () = assert!(<CdcErr as Abi>::WORDS == 1);
@@ -793,6 +901,7 @@ unsafe extern "C" {
     fn vesper_flux_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_flux_seq_free(seq: i64) -> i64;
     fn vesper_flux_live_allocations() -> i64;
+    fn vesper_flux_SinkScan_drop(value: *mut u64) -> i64;
     fn vesper_flux_ZAcc_drop(value: *mut u64) -> i64;
     fn vesper_flux_cdc_decode_header(bytes: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_cdc_encode_header(source_lsn: i64, event_ts_ms: i64, z_weight: i64, partition_id: i64, schema_id: i64, flags: i64) -> i64;
@@ -896,6 +1005,9 @@ unsafe extern "C" {
     fn vesper_flux_sk_encode_epoch(epoch: i64, width: i64, fail: *mut u64) -> i64;
     fn vesper_flux_sk_encode_output(epoch: i64, row: *mut u64, weight: i64, max_value: i64, fail: *mut u64) -> i64;
     fn vesper_flux_sk_encode_record(fingerprint: *mut u64, after_epoch: i64, workers: i64, global: *mut u64) -> i64;
+    fn vesper_flux_sk_scan_finish(result: *mut u64, scan: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_flux_sk_scan_new(result: *mut u64) -> i64;
+    fn vesper_flux_sk_scan_row(scan: *mut u64, bytes: *mut u64, max_columns: i64, fail: *mut u64) -> i64;
     fn vesper_flux_zacc_add(a: *mut u64, input: i64, row: *mut u64, whi: i64, wlo: i64, fail: *mut u64) -> i64;
     fn vesper_flux_zacc_finish(a: *mut u64, input: i64, fail: *mut u64) -> i64;
     fn vesper_flux_zacc_new(result: *mut u64, widths: *mut u64, max_rows: i64, k0: i64, k1: i64) -> i64;
@@ -2279,6 +2391,45 @@ pub fn sk_encode_record(fingerprint: &[u8], after_epoch: u64, workers: u64, glob
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(fingerprint, |view_fingerprint| vesper_port_abi::with_slice(global, |view_global| unsafe { vesper_flux_sk_encode_record(view_fingerprint, after_epoch as i64, workers as i64, view_global) }));
     unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `sk_scan_finish` of the Vesper library `flux` (`vesper_flux_sk_scan_finish`).
+pub fn sk_scan_finish(scan: &SinkScan) -> Result<(bool, u64, u64), SinkErr> {
+    let mut result = [0u64; 3];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_sk_scan_finish` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_sk_scan_finish(result.as_mut_ptr(), scan.words.as_ptr().cast_mut(), fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(<(bool, u64, u64) as Abi>::get(&result[0..])),
+        1 => Err(<SinkErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_sk_scan_finish"),
+    }
+}
+
+/// Calls `sk_scan_new` of the Vesper library `flux` (`vesper_flux_sk_scan_new`).
+pub fn sk_scan_new() -> SinkScan {
+    let mut result = [0u64; 7];
+    // SAFETY: `vesper_flux_sk_scan_new` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_sk_scan_new(result.as_mut_ptr()) };
+    unsafe { SinkScan::from_words(&result[0..]) }
+}
+
+/// Calls `sk_scan_row` of the Vesper library `flux` (`vesper_flux_sk_scan_row`).
+pub fn sk_scan_row(scan: &mut SinkScan, bytes: &[u8], max_columns: u64) -> Result<(), SinkErr> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_sk_scan_row` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_flux_sk_scan_row(scan.words.as_mut_ptr(), view_bytes, max_columns as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<SinkErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_sk_scan_row"),
+    }
 }
 
 /// Calls `zacc_add` of the Vesper library `flux` (`vesper_flux_zacc_add`).

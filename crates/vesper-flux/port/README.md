@@ -32,6 +32,26 @@ failures by replacing that connection.
 
 The index tests independently build the little-endian headers, positions, ownership spans and BLAKE3 checksums. They cover every prefix of two sample files, rollback, corrupted frames, retention, rejoining with unpublished local positions and release only through a committed epoch. These tests exercise in-memory file images. Durability under power loss still needs verification with the storage host.
 
+## Quarry recovery
+
+Enable `vesper-quarry-scan` to validate recovered records in Vesper.
+Quarry still runs its own rollback and returns the physical record IDs.
+The scan borrows each record, keeps only its epoch, kind and width for
+validation, then returns the commit record index and output count.
+The Rust loader is the default and the comparison oracle.
+
+| Check | Coverage |
+| --- | --- |
+| `recovery_matches_scan_order_and_error_precedence` | All 16,105 sequences of zero to four records from eleven fixtures. Checks unordered outputs, missing or duplicate declarations, duplicate commits, malformed rows, unsigned epoch limits and error precedence. |
+| `quarry_sink_commits_atomically_at_every_crash_point` | 400 simulated crash points with both outcomes for unsynced writes. |
+| `quarry_sink_keeps_empty_epoch_deltas` | Reopens epoch declarations without output rows. |
+| `end_to_end_over_files_with_kill_resume_and_rescale` | Uses the filesystem device and restores a checkpoint with a new worker count. |
+| `cluster_over_a_quarry_sink_survives_faults_at_many_steps` | Checks recovery during scheduled cluster failures. |
+
+Run `cargo test --release -p vesper-flux --features vesper-quarry-scan --lib --test sources_sinks`.
+For scan timing, run `cargo test --release -p vesper-flux --features vesper-quarry-scan --lib recovery_abba -- --ignored --nocapture`.
+Both timing arms operate on the same decoded database scan and exclude storage I/O.
+
 ## Replay
 
 `kafka-4.3.2.wire` contains one real PLAINTEXT exchange recorded on loopback from the SHA-512-verified Apache Kafka 4.3.2 release used by the Flux workflow. It contains 12 alternating request and response pairs, each frame including its big-endian signed 32-bit Kafka length. It contains no passwords or private keys.
