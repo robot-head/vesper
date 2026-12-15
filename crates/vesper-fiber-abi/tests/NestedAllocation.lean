@@ -3,6 +3,11 @@
    Cranelift optimization levels. AArch64 ELF and Mach-O share a body. -/
 namespace VesperProofs.NestedAllocation
 
+local macro "allocation_recursion_budget " cmd:command : command =>
+  `(command| set_option maxRecDepth 4096 in $cmd)
+local macro "allocation_reduction_budget " cmd:command : command =>
+  `(command| set_option maxHeartbeats 2000000 in $cmd)
+
 def armCode : List UInt8 := [
   0xfd, 0x7b, 0xbf, 0xa9, 0xfd, 0x03, 0x00, 0x91, 0xfb, 0x73, 0xbf, 0xa9, 0xf8, 0x67, 0xbf, 0xa9,
   0x02, 0x18, 0x40, 0xf9, 0x42, 0x04, 0x40, 0xf9, 0x58, 0x10, 0x40, 0xf9, 0x43, 0x18, 0x40, 0xf9,
@@ -366,8 +371,8 @@ def function (t : Target) : Bytes :=
 
 end Encode
 
-set_option maxRecDepth 4096 in
-set_option maxHeartbeats 2000000 in
+allocation_recursion_budget
+allocation_reduction_budget
 theorem encoded (t : Target) : symbol t = Encode.function t := by
   cases t <;> rfl
 
@@ -530,8 +535,8 @@ def expected (i : Inputs) (one two : Reply) : Trace :=
     (.park (request i.outer.identity i.arg (.bits one.value)) (resume i.outer.identity two
       (.exit (.complete (.bits one.value) (.bits two.value))))))
 
-set_option maxRecDepth 4096 in
-set_option maxHeartbeats 2000000 in
+allocation_recursion_budget
+allocation_reduction_budget
 theorem nested_calls (t : Target) (i : Inputs) (one two : Reply) :
     run (symbol t) t i one two = some (expected i one two) := by
   unfold run
@@ -562,7 +567,7 @@ def point (t : Target) (i : Inputs) (value : UInt64) (p : Park) : Machine :=
     let echoed := (afterCall t first).put r.echo (.bits i.inner.identity)
     issue t i .outer (unpack r echoed (accepted i value))
 
-set_option maxRecDepth 4096 in
+allocation_recursion_budget
 theorem captured (t : Target) (i : Inputs) (value : UInt64) (p : Park) :
     capture (symbol t) t i value p = some (point t i value p) := by
   unfold capture
@@ -597,7 +602,7 @@ open FiberSwitch
 def inject (m : NestedAllocation.Machine) (s : CPU) : CPU :=
   {s with x := fun r => if (saved .arm).contains r then actual m r (s.x r) else s.x r}
 
-set_option maxRecDepth 4096 in
+allocation_recursion_budget
 theorem saved_identity (i : Inputs) (value : UInt64) (p : Park) (s : CPU)
     (valid : Valid s) (top : Nat) :
     ∃ m out, capture armCode .arm i value p = some m ∧
@@ -623,7 +628,7 @@ def inject (m : Machine) (s : FiberSwitchX86.Machine) : FiberSwitchX86.Machine :
     rbx := actual m rbx regs.rbx, r12 := actual m r12 regs.r12,
     r13 := actual m r13 regs.r13, r14 := actual m r14 regs.r14, r15 := actual m r15 regs.r15}}
 
-set_option maxRecDepth 4096 in
+allocation_recursion_budget
 theorem saved_identity (i : Inputs) (value : UInt64) (p : Park)
     (host : FiberSwitchX86.Platform) (s : FiberSwitchX86.Machine) (base : Nat)
     (valid : FiberSwitchX86.Valid host s base) (top : Nat) :

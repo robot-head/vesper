@@ -1,6 +1,9 @@
 namespace Vesper.ArenaClif
 open Vesper.ArenaCorrespondence
 
+local macro "clif_recursion_budget " cmd:command : command =>
+  `(command| set_option maxRecDepth 5800 in $cmd)
+
 -- Region 0 is a distinct, writable four-word result buffer. Stack slot i
 -- lives in region i+1. Every possible initial word, including the ignored
 -- payload of a refused request, is universally quantified.
@@ -126,7 +129,7 @@ def decision (p n lim al rem : UInt64) : Option Observation :=
 
 def blockFuel := 11
 
-set_option maxRecDepth 5800 in
+clif_recursion_budget
 theorem symbolic (m : Memory) (p n lim al : UInt64) (k : Nat) :
     invoke emitted m (k + blockFuel) p n lim al =
       if decide (al = 0) then decision p n lim al 0
@@ -223,7 +226,7 @@ theorem charged_schedule (s : Scope) (mem : List UInt64 → Memory) (fuel : List
 def shortSlots : Code :=
   { emitted with sizes := emitted.sizes.map (min wordBytes) }
 
-set_option maxRecDepth 5800 in
+clif_recursion_budget
 theorem invalid_payload (m : Memory) (k : Nat) (p n lim : UInt64) :
     invoke shortSlots m (k + blockFuel) p n lim 0 = none ∧
     invoke emitted m (k + blockFuel) p n lim 0 = some refused := by
@@ -238,7 +241,7 @@ def badSub : Op → Op
 def wrongCharge : Code :=
   { emitted with blocks := emitted.blocks.map fun (i,b) => (i,{b with body := b.body.map badSub}) }
 
-set_option maxRecDepth 5800 in
+clif_recursion_budget
 theorem charge_mutation (m : Memory) (k : Nat) :
     invoke wrongCharge m (k + blockFuel) 1 1 2 1 ≠ invoke emitted m (k + blockFuel) 1 1 2 1 := by
   change some ((0,1,1,2,3) : Observation) ≠ some ((0,1,1,2,1) : Observation)
@@ -246,7 +249,7 @@ theorem charge_mutation (m : Memory) (k : Nat) :
 
 -- The path accepting both additions, then failing the limit check,
 -- needs all eleven blocks.
-set_option maxRecDepth 5800 in
+clif_recursion_budget
 theorem sharp_fuel (m : Memory) :
     invoke emitted m (blockFuel - 1) 0 1 0 1 = none ∧
     invoke emitted m blockFuel 0 1 0 1 = some refused := by
