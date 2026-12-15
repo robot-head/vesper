@@ -154,6 +154,7 @@ _HELPERS = {
     "CutCorrespondence": [
         "packages/vesper-stage2/proofs/LoanProjection.lean",
         "packages/vesper-stage2/proofs/LoanPrefix.lean",
+        "packages/vesper-stage2/proofs/LoanStorage.lean",
     ],
     _STATE_MODULE: STATE_HELPERS + _EVIDENCE_PROOFS,
     "ElementCorrespondence": ["packages/vesper-wasm-backend/proofs/ViewCorrespondence.lean"],
@@ -178,6 +179,7 @@ _HELPERS = {
         "packages/vesper-egraph/proofs/ArenaPlan.lean",
         "packages/vesper-egraph/proofs/ArenaInstall.lean",
         "packages/vesper-egraph/proofs/ArenaAccess.lean",
+        "packages/vesper-egraph/proofs/ArenaBodies.lean",
         "packages/vesper-egraph/proofs/ArenaSelection.lean",
         "packages/vesper-egraph/proofs/ArenaMatch.lean",
     ],
@@ -249,7 +251,7 @@ def _modal_input(ctx, root, artifacts, source):
     # the import lines whose definitions we actually supply.
     getters = ctx.std.fs.read_to_string(root + "/" + _MODAL_ROWS)
     imports = "use @vesper/ast::{" + ", ".join(_MODAL_TYPES) + "};\n"
-    imports += "use self::modal_transfer::{ModalBits, row_matches, function_entry, first_match};\nuse self::modal_state::{Value, Local};\n"
+    imports += "use self::modal_transfer::{ModalBits, ITEM_FUNCTION, first_match};\nuse self::modal_state::{Value, Local};\n"
     _require(getters.startswith(imports), "Unexpected modal row dependencies")
     parts = _ast_records(ctx, root, _MODAL_TYPES)
     parts.extend(_copy_records(ctx, root, _MODAL_STATE, ["Value", "Local"]))
@@ -356,7 +358,6 @@ use self::input::{TypeRow, type_code};
     return unit
 
 _ARENA_TABLE = "checked_type_rows"
-_ARENA_BLOCKS = 5
 _ARENA_FUEL = "$fuel"
 _REPORT_PROOF = "-- proof\n"
 _REPORT_OMITTED = "-- omitted\n"
@@ -384,7 +385,68 @@ _TABLE_BOOL = "_root_.«Bool»"
 _TABLE_WORD = "_root_.«UInt64»"
 _TABLE_ANSWER = "(" + _TABLE_BOOL + " × " + _TABLE_ROWS_TYPE + ")"
 
-def _open_table_blocks(executable):
+_ARENA_BODIES = "next_eligible"
+_BODY_ENTRY = "$block_" + _ARENA_BODIES + "_"
+_BODY_INIT = _BODY_ENTRY + "0"
+_BODY_TEST = _BODY_ENTRY + "1"
+_BODY_CHECK = _BODY_ENTRY + "2"
+_BODY_EXIT = _BODY_ENTRY + "3"
+_BODY_HIT = _BODY_ENTRY + "5"
+_BODY_SKIP = _BODY_ENTRY + "6"
+_BODY_LATCH = _BODY_ENTRY + "9"
+_BODY_NEXT = _BODY_ENTRY + "10"
+_BODY_SUCCESSORS = {
+    _ARENA_BODIES: [_BODY_INIT],
+    _BODY_INIT: [_BODY_TEST],
+    _BODY_TEST: [_BODY_CHECK, _BODY_EXIT],
+    _BODY_CHECK: [_BODY_HIT, _BODY_SKIP],
+    _BODY_EXIT: [],
+    _BODY_HIT: [],
+    _BODY_SKIP: [_BODY_LATCH],
+    _BODY_LATCH: [_BODY_NEXT],
+    _BODY_NEXT: [_BODY_TEST],
+}
+
+_BODY_INDEX = "_root_.«UInt32»"
+_BODY_TAG = "_root_.«UInt8»"
+_BODY_ORDER = "(_root_.«Array» " + _BODY_INDEX + ")"
+_BODY_ITEMS = "(_root_.«Array» «ItemNode»)"
+_BODY_FNS = "(_root_.«Array» «FnNode»)"
+_BODY_EFFECTS = "(_root_.«Array» «EffectsNode»)"
+_BODY_SPANS = "(_root_.«Array» «ListRef»)"
+_BODY_ANSWER = "(" + _TABLE_WORD + " × (_root_.«Option» " + _BODY_INDEX + "))"
+_ARENA_LOOPS = sorted(_TABLE_SUCCESSORS.keys() + _BODY_SUCCESSORS.keys())
+_ARENA_TOTALITY = [_ARENA_TABLE + ": fuel", _ARENA_BODIES + ": fuel"]
+
+def _body_params(name):
+    if name == _ARENA_BODIES:
+        return [
+            _BODY_ORDER, _BODY_ITEMS, _BODY_FNS, _BODY_EFFECTS, _BODY_SPANS,
+            _BODY_TAG, _BODY_INDEX, _TABLE_WORD, _TABLE_WORD,
+        ]
+    if name == _BODY_HIT:
+        return [_TABLE_WORD, _BODY_INDEX]
+    if name == _BODY_EXIT:
+        return [_TABLE_WORD]
+    head = [_BODY_INDEX, _BODY_EFFECTS, _BODY_TAG, _BODY_FNS]
+    tail = [_BODY_ITEMS, _TABLE_WORD, _BODY_ORDER, _BODY_SPANS]
+    if name == _BODY_INIT:
+        return head + [_TABLE_WORD] + tail
+    return [_TABLE_WORD, _TABLE_WORD] + head + tail
+
+def _table_params(name):
+    types = [_TABLE_WORDS_TYPE]
+    if name not in [_ARENA_TABLE, _TABLE_INIT]:
+        types = [_TABLE_ROWS_TYPE, _TABLE_BOOL] + types
+        if name != _TABLE_EXIT:
+            types = [_TABLE_WORD, _TABLE_WORD] + types
+    return types
+
+_ARENA_SUCCESSORS = _TABLE_SUCCESSORS | _BODY_SUCCESSORS
+_ARENA_SIMPLE_BLOCKS = [_TABLE_INIT, _TABLE_EXIT, _BODY_INIT, _BODY_HIT, _BODY_EXIT]
+_ARENA_ENTRIES = [_ARENA_TABLE, _ARENA_BODIES]
+
+def _open_arena_blocks(executable):
     # Reuse every emitted binder, result type and right-hand side verbatim.
     # Give only the outgoing block names fresh continuation parameters.
     # These equations are separate from verify's unmodified proof module.
@@ -395,59 +457,61 @@ def _open_table_blocks(executable):
         if not found:
             continue
         name, close, equation = definition.partition("»")
-        if name not in _TABLE_SUCCESSORS:
+        if name not in _ARENA_SUCCESSORS:
             continue
-        _require(close and name not in equations, "Duplicate or malformed table block " + name)
-        expected_modifier = "@[simp] " if name in [_TABLE_INIT, _TABLE_EXIT] else "  partial "
-        if name == _ARENA_TABLE:
+        _require(close and name not in equations, "Duplicate or malformed arena block " + name)
+        expected_modifier = "@[simp] " if name in _ARENA_SIMPLE_BLOCKS else "  partial "
+        if name in _ARENA_ENTRIES:
             expected_modifier = ""
         _require(modifier == expected_modifier, "Unexpected declaration shape for " + name)
         params, sep, body = equation.partition(" := ")
-        _require(sep and body and _ARENA_FUEL not in body, "Unexpected table block body for " + name)
-        if name != _ARENA_TABLE:
+        _require(sep and body and _ARENA_FUEL not in body, "Unexpected arena block body for " + name)
+        if name not in _ARENA_ENTRIES:
             _require(body.startswith("(_root_.«Id».«run» (do { ") and body.endswith(" }))"), "Unexpected CFG body in " + name)
         live, result, output = params.rpartition(") : ")
-        _require(result and live.startswith(" («") and output, "Missing table block arguments for " + name)
+        _require(result and live.startswith(" («") and output, "Missing arena block arguments for " + name)
         types = []
         labels = []
         for param in live[len(" («"):].split(") («"):
             label, delim, ty = param.partition("» : ")
-            _require(delim and label and ty and label not in labels and label not in _TABLE_SUCCESSORS,
-                     "Unexpected table block parameter in " + name)
+            _require(delim and label and ty and label not in labels and label not in _ARENA_SUCCESSORS,
+                     "Unexpected arena block parameter in " + name)
             labels.append(label)
             types.append(ty)
-        live_types = [_TABLE_WORDS_TYPE]
-        if name not in [_ARENA_TABLE, _TABLE_INIT]:
-            live_types = [_TABLE_ROWS_TYPE, _TABLE_BOOL] + live_types
-            if name != _TABLE_EXIT:
-                live_types = [_TABLE_WORD, _TABLE_WORD] + live_types
-        _require(types == live_types and output == _TABLE_ANSWER, "Unexpected executable signature for " + name)
-        _require(body.count("«$block_") == len(_TABLE_SUCCESSORS[name]), "Unexpected edge count for " + name)
-        for target in _TABLE_SUCCESSORS:
-            expected = 1 if target in _TABLE_SUCCESSORS[name] else 0
-            _require(body.count("«" + target + "»") == expected, "Unexpected table CFG successor in " + name)
+        live_types = _body_params(name) if name in _BODY_SUCCESSORS else _table_params(name)
+        answer = _BODY_ANSWER if name in _BODY_SUCCESSORS else _TABLE_ANSWER
+        _require(types == live_types and output == answer, "Unexpected executable signature for " + name)
+        _require(body.count("«$block_") == len(_ARENA_SUCCESSORS[name]), "Unexpected edge count for " + name)
+        for target in _ARENA_SUCCESSORS:
+            expected = 1 if target in _ARENA_SUCCESSORS[name] else 0
+            _require(body.count("«" + target + "»") == expected, "Unexpected arena CFG successor in " + name)
         signatures[name] = " → ".join(types + [output])
         equations[name] = equation
-    _require(sorted(equations.keys()) == sorted(_TABLE_SUCCESSORS.keys()), "Incomplete executable table CFG")
+    _require(sorted(equations.keys()) == sorted(_ARENA_SUCCESSORS.keys()), "Incomplete executable arena CFG")
     lines = ["namespace Vesper.TableEquations"]
-    for name, edges in _TABLE_SUCCESSORS.items():
+    for name, edges in _ARENA_SUCCESSORS.items():
         binders = "".join([" («" + edge + "» : " + signatures[edge] + ")" for edge in edges])
         lines.append("def «open_" + name + "»" + binders + equations[name])
     return "\n".join(lines + ["end Vesper.TableEquations", ""])
 
-def _table_block_controls(executable):
+def _arena_block_controls(executable):
     # Use the real signatures and control transfers from this extraction.
-    expected = "\n".join([line for line in executable.splitlines() if _ARENA_TABLE in line and _ARENA_FUEL not in line])
-    _open_table_blocks(expected)
+    expected = "\n".join([line for line in executable.splitlines() if (_ARENA_TABLE in line or _ARENA_BODIES in line) and _ARENA_FUEL not in line])
+    _open_arena_blocks(expected)
     block = "«" + _TABLE_INIT + "»"
+    scan = "«" + _BODY_CHECK + "»"
     for bad in [
         expected + "\n" + expected,
         expected.replace("def " + block, "def «other»"),
         expected.replace("(" + block + " ", "(«" + _TABLE_BODY + "» "),
         expected.replace(") : " + _TABLE_ANSWER + " := ", ") : " + _TABLE_WORD + " := "),
         expected.replace("  partial def ", "  def "),
+        expected.replace("def " + scan, "def «other»"),
+        expected.replace("(" + scan + " ", "(«" + _BODY_SKIP + "» "),
+        expected.replace(") : " + _BODY_ANSWER + " := ", ") : " + _TABLE_ANSWER + " := "),
+        expected.replace("» : " + _BODY_EFFECTS, "» : " + _BODY_ITEMS),
     ]:
-        error, _ = catch(_open_table_blocks, bad)
+        error, _ = catch(_open_arena_blocks, bad)
         _require(error != None, "Accepted changed executable CFG")
 
 def _arena_definitions(module):
@@ -471,15 +535,15 @@ def _arena_proof_report(report, executable):
     proof, found, rest = rest.partition(_REPORT_OMITTED)
     _require(found and proof.strip(), "Missing arena proof module")
     omitted, found, rest = rest.partition(_REPORT_TOTALITY)
-    names = ["$block_%s_%d" % (_ARENA_TABLE, i) for i in range(_ARENA_BLOCKS)] + [_ARENA_TABLE]
+    names = _ARENA_LOOPS
     _require(found and omitted.splitlines() == ["Vesper." + name for name in names], "Unexpected omissions in arena report")
     totality, found, contracts = rest.partition(_REPORT_CONTRACTS)
     _require(found and not contracts.strip(), "Unexpected arena contract obligations")
     non_total = [row for row in totality.splitlines() if not row.endswith(": total")]
-    _require(non_total == [_ARENA_TABLE + ": fuel"], "Unexpected arena totality entries")
+    _require(non_total == _ARENA_TOTALITY, "Unexpected arena totality entries")
     original = _arena_definitions(code)
     audited = _arena_definitions(proof)
-    _require(all([name in original and name + _ARENA_FUEL in audited for name in names]), "Missing table CFG companion")
+    _require(all([name in original and name + _ARENA_FUEL in audited for name in names]), "Missing arena CFG companion")
     _require(audited == {k: v for k, v in original.items() if k not in names}, "Changed arena proof definitions")
     return proof
 
@@ -508,8 +572,8 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
         report = capture(ctx, tool, report_args, directory)
         unoptimized = capture(ctx, tool, report_args + ["--no-opt"], directory)
         _require(report == unoptimized, "Arena extraction reports differ after optimization")
-        _table_block_controls(generated)
-        equations = _open_table_blocks(generated)
+        _arena_block_controls(generated)
+        equations = _open_arena_blocks(generated)
         generated = _arena_proof_report(report, generated)
         # The total proof module alone cannot detect a changed executable
         # loop body. Bind the entire report to both bootstrap generations.
@@ -845,12 +909,12 @@ def _test_outline():
     _require(error != None and "Unexpected chapters under" in str(error), "A chapter nested under the wrong part must fail")
 
 def _report_controls():
-    names = ["$block_%s_%d" % (_ARENA_TABLE, i) for i in range(_ARENA_BLOCKS)] + [_ARENA_TABLE]
+    names = _ARENA_LOOPS
     code = "".join(["partial def «%s» := f\n" % name for name in names])
     proof = "".join(["def «%s%s» := g\n" % (name, _ARENA_FUEL) for name in names])
     executable = code + proof
     omitted = "".join(["Vesper." + name + "\n" for name in names])
-    report = executable + _REPORT_PROOF + proof + _REPORT_OMITTED + omitted + _REPORT_TOTALITY + _ARENA_TABLE + ": fuel\n" + _REPORT_CONTRACTS
+    report = executable + _REPORT_PROOF + proof + _REPORT_OMITTED + omitted + _REPORT_TOTALITY + "\n".join(_ARENA_TOTALITY) + "\n" + _REPORT_CONTRACTS
     _require(_arena_proof_report(report, executable) == proof, "Unexpected report projection")
     for mismatch in [
         report + "missing contract\n",
@@ -1286,6 +1350,48 @@ _DEPENDENCIES = {
         _ARENA + "argument_at_exact": ["Vesper.argument_at", _ARENA + "argument_exact", "Vesper.span_size"],
         _ARENA + "word_type_exact": ["Vesper.word_type_at", "Vesper.arena_u64_name", "Vesper.span_size"],
         _ARENA + "eligible_exact": ["Vesper.eligible_body", "Vesper.span_size"],
+        _ARENA + "read_eligible": [
+            _ARENA + "eligible_exact", "Vesper.eligible_body", _ARENA + "Eligible", _ARENA + "ModuleRows.read",
+        ],
+        _ARENA + "body_step_fuel": [
+            _ARENA + "FuelStep", _ARENA + "bodyBlock", _ARENA + "bodyFuel", "Vesper.eligible_body",
+            "Vesper.$block_next_eligible_5$fuel", "Vesper.$block_next_eligible_3$fuel",
+            "Vesper.$block_next_eligible_1$fuel", "Vesper.$block_next_eligible_2$fuel",
+            "Vesper.$block_next_eligible_6$fuel", "Vesper.$block_next_eligible_9$fuel",
+            "Vesper.$block_next_eligible_10$fuel", "Vesper.$block_next_eligible_0$fuel",
+            "Vesper.next_eligible$fuel", "Vesper.TableEquations.open_$block_next_eligible_5",
+            "Vesper.TableEquations.open_$block_next_eligible_3",
+            "Vesper.TableEquations.open_$block_next_eligible_1",
+            "Vesper.TableEquations.open_$block_next_eligible_2",
+            "Vesper.TableEquations.open_$block_next_eligible_6",
+            "Vesper.TableEquations.open_$block_next_eligible_9",
+            "Vesper.TableEquations.open_$block_next_eligible_10",
+            "Vesper.TableEquations.open_$block_next_eligible_0", "Vesper.TableEquations.open_next_eligible",
+        ],
+        _ARENA + "body_run_iff": [
+            _ARENA + "block_run_iff", _ARENA + "body_step_fuel", _ARENA + "BodyPoint",
+        ],
+        _ARENA + "executable_next_eligible": [
+            _ARENA + "BlockRun", _ARENA + "BodyPoint", _ARENA + "FirstBody", _ARENA + "read_eligible",
+            _ARENA + "block_run_unique", "Vesper.eligible_body",
+        ],
+        _ARENA + "body_trace_total": [
+            _ARENA + "BodyTrace", _ARENA + "executable_next_eligible", _ARENA + "bodyBlock",
+        ],
+        _ARENA + "body_trace_exact": [
+            _ARENA + "BodyTrace", _ARENA + "executable_next_eligible", _ARENA + "read_eligible",
+        ],
+        _ARENA + "ast_body_frame": [
+            _ARENA + "bodyRows", "Vesper.Ast", "Vesper.Ast.m_items", "Vesper.Ast.lits", "Vesper.Ast.exprs",
+        ],
+        _ARENA + "ast_body_trace": [
+            _ARENA + "bodyRows", "Vesper.Ast", "Vesper.Ast.m_items", _ARENA + "body_trace_exact",
+            _ARENA + "body_trace_total", _ARENA + "Eligible",
+        ],
+        _ARENA + "next_eligible_fuel": [
+            _ARENA + "body_run_iff", _ARENA + "executable_next_eligible", "Vesper.next_eligible$fuel",
+            _ARENA + "FirstBody",
+        ],
         _ARENA + "concrete_signature": [_ARENA + "signature_exact", _ARENA + "span_item_exact", _ARENA + "operation_at_exact", _ARENA + "parameter_at_exact", _ARENA + "word_type_exact", _ARENA + "u64_name_exact"],
         _ARENA + "concrete_handler": [_ARENA + "handler_exact", _ARENA + "pattern_kind_exact", _ARENA + "effect_at_exact"],
         _ARENA + "clause_limit_exact": ["Vesper.clause_limit", "Vesper.arena_sites", "Vesper.read_arena_clause"],
@@ -1725,6 +1831,20 @@ _DEPENDENCIES = {
     },
     "CutCorrespondence": {
         _CUT + "comparisons": ["Vesper.cut_edges"],
+        _CUT + "emitted_store_loan": ["Vesper.store_loan"],
+        _CUT + "emitted_push_projection": [
+            "Vesper.push_projection", _CUT + "pushProjection", "Vesper.compose_projection",
+        ],
+        _CUT + "push_bound": [_CUT + "pushProjection"],
+        _CUT + "emitted_path": [_CUT + "emitted_push_projection", _CUT + "push_bound"],
+        _CUT + "path_rows": [_CUT + "emitted_path"],
+        _CUT + "registered_loan": [_CUT + "emitted_store_loan"],
+        _CUT + "registered_overlap": [_CUT + "registered_loan", _CUT + "path_rows", _CUT + "packed_overlap"],
+        _CUT + "registered_serializable": [
+            _CUT + "registered_overlap", _CUT + "projected_serializable", "Vesper.store_loan",
+            "Vesper.push_projection", "Vesper.loan_overlap", "Vesper.loan_step",
+            "Vesper.ScopedMemory.serializable",
+        ],
         _CUT + "emitted_loan_scan": ["Vesper.loan_scan", _CUT + "iterateLoan"],
         _CUT + "emitted_loan_overlap": ["Vesper.loan_overlap", _CUT + "emitted_loan_scan"],
         _CUT + "emitted_loan_step": ["Vesper.loan_step", "Vesper.project"],
@@ -1913,11 +2033,24 @@ _DEPENDENCIES = {
             "Vesper.top_level_entry", "Vesper.function_entry", "Vesper.ItemNode.kind",
             "Vesper.ItemNode.node", "Vesper.FnNode.name",
         ],
-        _MODAL + "typed_nominal": [_MODAL + "adt_hit_exact", _MODAL + "alias_hit_exact", _MODAL + "lookup_nominal"],
+        _MODAL + "direct_table_scan": ["Vesper.first_match"],
+        _MODAL + "adt_scan_exact": [_MODAL + "direct_table_scan", "Vesper.adt_probe", "Vesper.adt_scan", "Vesper.adt_hit"],
+        _MODAL + "alias_scan_exact": [_MODAL + "direct_table_scan", "Vesper.alias_probe", "Vesper.alias_scan", "Vesper.alias_hit"],
+        _MODAL + "item_scan_exact": [
+            _MODAL + "direct_table_scan", "Vesper.item_probe", "Vesper.item_scan", "Vesper.top_level_entry",
+        ],
+        _MODAL + "nominal_row_exact": [
+            "Vesper.nominal_row", "Vesper.declaration_index", _MODAL + "adt_scan_exact", _MODAL + "alias_scan_exact",
+        ],
+        _MODAL + "function_row_exact": ["Vesper.function_row", "Vesper.free_function", _MODAL + "item_scan_exact"],
+        _MODAL + "typed_nominal": [
+            _MODAL + "nominal_row_exact", _MODAL + "adt_hit_exact", _MODAL + "alias_hit_exact", _MODAL + "lookup_nominal",
+        ],
         _MODAL + "function_signature_exact": ["Vesper.function_signature", "Vesper.FnNode.params", "Vesper.FnNode.result"],
         _MODAL + "signature_argument_exact": ["Vesper.signature_argument", "Vesper.ParamNode.ty"],
         _MODAL + "stored_argument": [_MODAL + "signature_argument_exact", _MODAL + "parameter_decode"],
         _MODAL + "typed_signature": [
+            _MODAL + "function_row_exact",
             _MODAL + "free_signature", _MODAL + "item_entry_exact", _MODAL + "function_signature_exact",
             "Vesper.signature_argument", "Vesper.signature_conflict",
         ],
@@ -1948,8 +2081,12 @@ _DEPENDENCIES = {
         _MODAL + "escrow_all_origins": [
             _MODAL + "escrow_branch_exact", _MODAL + "escrow_disjoint_access",
         ],
-        _MODAL + "local_hit_exact": ["Vesper.local_hit", "Vesper.Local.name", _MODAL + "row_matches_exact"],
-        _MODAL + "innermost": [_MODAL + "last_match_exact", _MODAL + "local_hit_exact"],
+        _MODAL + "local_hit_project": ["Vesper.local_hit", "Vesper.row_matches", "Vesper.Local.name"],
+        _MODAL + "local_scan_cursor": ["Vesper.local_scan", "Vesper.local_probe", "Vesper.local_hit"],
+        _MODAL + "local_row_spec": [_MODAL + "local_scan_cursor", "Vesper.local_row"],
+        _MODAL + "local_row_exact": [_MODAL + "local_row_spec", _MODAL + "last_match_exact"],
+        _MODAL + "local_hit_exact": ["Vesper.local_hit", "Vesper.Local.name", _MODAL + "row_matches_exact", _MODAL + "local_hit_project"],
+        _MODAL + "innermost": [_MODAL + "last_match_exact", _MODAL + "local_hit_exact", _MODAL + "local_row_exact"],
         _MODAL + "may_resolve_free": [_MODAL + "innermost", "Vesper.local_hit", "Vesper.last_match"],
         _MODAL + "emitted_generic_result": ["Vesper.generic_result", _MODAL + "sharedBits"],
         _MODAL + "shared_bits": [_MODAL + "sharedBits"],
@@ -1968,6 +2105,7 @@ _DEPENDENCIES = {
         _MODAL + "occurrence_key_exact": ["Vesper.occurrence_key"],
         _MODAL + "occurrence_range": [_MODAL + "first_match_exact", "Vesper.first_match"],
         _MODAL + "emitted_occurrence": [
+            "Vesper.occurrence_window",
             "Vesper.occurrence", "Vesper.first_match", "Vesper.TypeNode.kind", "Vesper.TypeNode.a",
             "Vesper.TypeNode.b",
         ],

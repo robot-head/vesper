@@ -2,14 +2,63 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 loan registration and module scan (#7802)
+
+**Owner review requested** for these changes and the Typst evidence rows.
+
+The composed Stage 2 CLI has SHA-256
+`1592f272ab817c10f535cf155c30b6676708674b07569dd2d14fdff0eb30178d`.
+All 15 guest tests and six extraction controls passed. The three
+probes that gained new cases during the build also passed on rerun.
+They exercise nonzero loan offsets, shadowed names and mixed module
+items. The focused registration audit accepted 68 claims over 1,173
+declarations using only the three standard axioms. Replacing the stored
+base with the incoming path length broke `emitted_store_loan`.
+The registration proof derives the packed offset and length but still
+assumes the supplied projections, slot order and grants.
+
+```text
+env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- stage2_modal_lexical_and_signature_crossings tail_arena_reads_only_parser_generated_word_literals nested_slice_loans_check_prefixes_at_each_stored_offset --test-threads 1
+aspect manuscript test
+```
+
+Formatting, Clippy, automation policy, Bazel package sync and manuscript
+tests passed. The 69 lint invocations returned success with 64 partial
+graphs and unchanged diagnostic counts per file. Chapter and bootstrap
+replay for this revision remain pending.
+
+## Chapter 1 direct modal table scans (#7802)
+
+**Owner review requested** for the evidence matrix, tracker and validation record.
+
+The compiler now passes declaration, item and local arrays directly into
+measured scans. Each probe reads a concrete AST row. The occurrence check
+shares its direct hit and child span with the extracted occurrence rule.
+The remaining assumptions include correct parser output, recursive traversal
+of child types and complete coverage of resolved calls.
+
+The isolated Lean 4.35.0 replay of 15 modal and 14 escrow claims accepted
+2,855 constants with only `propext`, `Classical.choice` and `Quot.sound`.
+Reproduce the full matrix check with
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+The six changed modal sources passed formatting and standalone Stage 2 lint
+with a partial package graph. The Wasmtime CLI returned 42 on 11 direct
+probes and E1596 on 13 rejected probes, including both cases where the
+matching local precedes an unrelated binding. The separate callback alias
+probe returned the unsupported diagnostic #2922 on both the original and
+updated CLI. The component tests use
+`cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- stage2_modal`.
+This isolated replay does not establish native self-hosting.
+
 ## Chapter 1 selection on the compiler AST (#7802)
 
 **Owner review requested** for the matrix, tracker and validation record.
 
 At `70477140d`, bootstrap reproduced the composed extractions and WAL
 executable, replaying 521 claims plus the WAL checks. The additional
-five prefix cases passed. The full chapter replay used the new isolated
-native audit roots and was still running when this section was written.
+five prefix cases passed. The full chapter replay passed all 667 cited
+claims with isolated native audit roots, direct kernel replay and the
+whole-build artifact scan.
 
 For CLI `899b608b` (full hash below), the original and optimized
 extractions agree. Direct reads and writes avoid capturing the AST in a
@@ -144,6 +193,46 @@ away from it.
 A further negative probe replaced `page.as_slice()` with `page[0..upto]`
 where `upto` is bound to 1. The checker still allowed the frozen read.
 This is a remaining gap in tracking dynamic bounds.
+
+## Chapter 1 module item traversal (#7802)
+
+**Owner review requested** for the two new evidence rows on the module
+item scan and this validation record.
+
+The scoped replay used the rebuilt Stage 2 Wasm CLI and the complete
+arena extraction, including the production AST records. The optimized and
+unoptimized outputs were byte-identical for each of `--emit lean` and
+`--emit lean-report`. The executable part of the report matched the Lean
+output. The generator checked the six table equations and nine module scan
+equations. The AXL controls rejected nine malformed control-flow graphs
+and seven altered reports.
+
+Lean 4.35.0 replayed the nine new theorems with the arena proofs and
+previously emitted allocator symbols, checking 5,472 declarations. The
+only reported axioms were `propext`, `Classical.choice` and `Quot.sound`.
+The step proof depends on all nine executable equations and nine total
+companions. None of the nine theorems depends on an omitted scanner
+definition. Separately changing the loop comparison to include the upper
+bound, decrementing the success cursor or decrementing the skip cursor
+made the correspondence proof fail in each case.
+
+The Stage 2 compiler built both test probes below in an isolated package
+tree. Wasmtime returned 0 for each, including the empty, reversed,
+mixed-eligibility and maximal-index cases. A separate two-item probe
+compiled as a native library gave the expected body 42 on x86-64 Linux
+and under AArch64 Linux emulation with QEMU 10.2.1. No physical Arm
+execution was performed. To rerun the durable tests, use the following
+filters in addition to the integrated chapter checks below.
+
+```text
+cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io tail_arena_reads_only_parser_generated_word_literals -- --exact
+cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io tail_arena_checked_source_specialization_preserves_both_observables -- --exact
+```
+
+The proof covers the emitted scan and repeated calls at their returned
+cursors. Expression and literal writes preserve the source tables used
+for eligibility. The proof does not establish the emitted outer mutation
+loop, the correctness of type inference or the machine-code lowering.
 
 ## Chapter 1 executable type-table traversal (#7802)
 

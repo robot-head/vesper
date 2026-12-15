@@ -55,7 +55,7 @@ use @vesper/egraph::arena::{
     ArenaRequest, ArenaBump, ArenaSyntax, arena_suffix, arena_checked_word, arena_u64_name
 };
 use @vesper/optimize::input::{TypeRow};
-use @vesper/optimize::arena_storage::{node_at, value_at, install, eligible_body};
+use @vesper/optimize::arena_storage::{node_at, value_at, install, eligible_body, next_eligible};
 
 const EX_HANDLE: u8 = 16;
 const U64_CODE: u8 = 3;
@@ -124,6 +124,32 @@ fn eligible(in source: Str, index: u64, kind: u8) -> bool {
         Some(id) => id != none() && id == fn_node_at(in a, item_at(in a, index).node).body,
         None => false,
     }
+}
+
+fn scan_matches(in source: Str, start: u64, limit: u64, expected: u64) -> bool {
+    let parsed = lower_source(in source);
+    let a = parsed.ast;
+    let (next, body) = next_eligible(
+        in a.m_items, in a.items.items, in a.fns.items, in a.effects.items,
+        in a.lists.items, FUNCTION_KIND, none(), start, limit
+    );
+    match body {
+        Some(id) => expected != MAX_WORD && next == expected +% 1
+            && id == fn_node_at(in a, item_at(in a, expected).node).body,
+        None => expected == MAX_WORD && next == limit,
+    }
+}
+
+fn traversal() -> bool {
+    let source = "fn p(x: u64) -> u64 { x } fn f() -> u64 { 1u64 } fn g[T]() -> u64 { 0u64 } fn h() -> u64 { 2u64 }";
+    scan_matches(in source, 0, 4, 1)
+        && scan_matches(in source, 2, 4, 3)
+        && scan_matches(in source, 0, 1, MAX_WORD)
+        && scan_matches(in source, 0, 0, MAX_WORD)
+        && scan_matches(in source, 1, 1, MAX_WORD)
+        && scan_matches(in source, 4, 1, MAX_WORD)
+        && scan_matches(in source, MAX_WORD -% 1, MAX_WORD, MAX_WORD)
+        && scan_matches(in source, MAX_WORD, MAX_WORD, MAX_WORD)
 }
 
 fn eligibility() -> bool {
@@ -199,6 +225,7 @@ pub fn main() -> u64 {
     if !projections() { return 9; }
     if !installs() { return 10; }
     if !eligibility() { return 11; }
+    if !traversal() { return 12; }
     0
 }
 "#;
@@ -1181,11 +1208,14 @@ pub fn main() -> u64 {
             parent,
             child,
             three.replace("inout s[1][1]", "inout s[1][0]"),
+            three.replace("inout s[1][1]", "inout s[0..2][1][0..2][0]"),
+            three.replace("inout s[1][1]", "inout s[0..2][0][0..1][0]"),
         ] {
             let error = build(STEM, &manifest(STEM, &[], &[]), &src).unwrap_err();
             assert!(error.contains(LOAN_CONFLICT), "{src}: {error}");
         }
-        for src in [SOURCE, &three] {
+        let offsets = three.replace("inout s[1][1]", "inout s[1..2][0][1..2][0]");
+        for src in [SOURCE, &three, &offsets] {
             let component = build_std(STEM, &[], src);
             assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK, "{src}");
         }
@@ -8893,11 +8923,14 @@ fn get() -> copy fn(u64, u64) -> u64 { accept }
 pub fn main() -> u64 { let f = get(); f(1, 2) }
 "#;
     with_large_stack(|| {
-        for src in [LOCAL, BROAD] {
+        // Skip the unrelated newest binding before choosing the inner useit.
+        let middle = LOCAL.replace("broad; useit(x)", "broad; let other = narrow; useit(x)");
+        for src in [LOCAL, BROAD, &middle] {
             let component = build_std(STEM, &[], src);
             assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
         }
         for src in [
+            middle.replace("broad; let other = narrow", "narrow; let other = broad"),
             LOCAL.replace(
                 "{ let useit = broad; useit(x) }",
                 "{ let useit = broad; }; useit(x)",

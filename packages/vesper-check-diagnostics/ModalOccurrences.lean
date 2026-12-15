@@ -68,9 +68,10 @@ theorem emitted_occurrence (types : Array TypeNode) (lists : Array ListRef)
     have small := i.toNat_lt
     simp [UInt64.ofInt]
     omega
-  simp [occurrence, Id.run, pure, wide, mentionRange]
+  have empty : first_match child 0 0 = 0 := by rw [first_match]; rfl
+  simp [occurrence, occurrence_window, Id.run, pure, wide, mentionRange]
   cases types[id.toNat]? with
-  | none => rfl
+  | none => simp [empty]
   | some t =>
     have ne : namedTag ≠ tupleTag := by decide
     by_cases n : t.kind = namedTag
