@@ -1,4 +1,6 @@
 //! Native @vesper/warp-tls against the existing rustls QUIC driver.
+#[cfg(target_os = "linux")]
+mod allocation;
 #[path = "../tests/common/mod.rs"]
 mod common;
 mod params;
