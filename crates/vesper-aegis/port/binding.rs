@@ -163,20 +163,31 @@ unsafe extern "C" {
     fn vesper_aegis_gpa_pages(iv: *mut u64, count: i64) -> i64;
     fn vesper_aegis_gpa_remove(iv: *mut u64, count: i64, s: i64, e: i64) -> i64;
     fn vesper_aegis_host_accept_mmap(iv: *mut u64, count: i64, win_start: i64, win_end: i64, addr: i64, len: i64, req_len: i64) -> i64;
+    fn vesper_aegis_host_flush_fits(head_len: i64, body_len: i64, cap: i64) -> i64;
+    fn vesper_aegis_host_grant_is_ours(issuer: i64, ledger_issuer: i64) -> i64;
+    fn vesper_aegis_host_grant_slot(granted: *mut u64, slot: i64) -> i64;
+    fn vesper_aegis_host_len_within(reported: i64, limit: i64) -> i64;
+    fn vesper_aegis_host_region_alloc(used: i64, cap: i64, len: i64) -> i64;
+    fn vesper_aegis_host_release_slot(granted: *mut u64, slot: i64) -> i64;
+    fn vesper_aegis_host_slot_granted(granted: *mut u64, slot: i64) -> i64;
     fn vesper_aegis_host_unmap(iv: *mut u64, count: i64, win_start: i64, win_end: i64, addr: i64, len: i64) -> i64;
     fn vesper_aegis_host_validate_clock(has_prev: i64, prev: i64, max_step: i64, reported: i64) -> i64;
     fn vesper_aegis_intel_all_ge(a: *mut u64, b: *mut u64) -> i64;
     fn vesper_aegis_intel_check_collateral_floor(have_tcb_eval: i64, have_qe_eval: i64, have_tcb_issue: i64, have_qe_issue: i64, min_tcb_eval: i64, min_qe_eval: i64, min_tcb_issue: i64, min_qe_issue: i64) -> i64;
     fn vesper_aegis_intel_check_window(issue: i64, next_update: i64, now_sec: i64) -> i64;
+    fn vesper_aegis_intel_collateral_match(pck_fmspc: *mut u64, info_fmspc: *mut u64, pck_pce_id: *mut u64, info_pce_id: *mut u64) -> i64;
     fn vesper_aegis_intel_evaluate_qe(result: *mut u64, qe_mrsigner: *mut u64, id_mrsigner: *mut u64, qe_isv_prod_id: i64, id_isv_prod_id: i64, qe_misc_select: i64, id_misc_select: i64, id_misc_select_mask: i64, qe_attributes: *mut u64, id_attributes: *mut u64, id_attributes_mask: *mut u64, level_svns: *mut u64, qe_isv_svn: i64) -> i64;
     fn vesper_aegis_intel_evaluate_tdx_module(result: *mut u64, use_identities: i64, m_mrsigner: *mut u64, quote_mrsigner: *mut u64, seam_attributes: *mut u64, m_attributes: *mut u64, m_attributes_mask: *mut u64, level_svns: *mut u64, tee_minor: i64) -> i64;
     fn vesper_aegis_intel_hex_decode(src: *mut u64, dst: *mut u64) -> i64;
     fn vesper_aegis_intel_isv_level_match(level_svns: *mut u64, isv_svn: i64) -> i64;
     fn vesper_aegis_intel_masked_eq(a: *mut u64, b: *mut u64, mask: *mut u64) -> i64;
+    fn vesper_aegis_intel_module_id_matches(id: *mut u64, major: i64) -> i64;
     fn vesper_aegis_intel_raise_collateral_floor(result: *mut u64, cur_tcb_eval: i64, cur_qe_eval: i64, cur_tcb_issue: i64, cur_qe_issue: i64, have_tcb_eval: i64, have_qe_eval: i64, have_tcb_issue: i64, have_qe_issue: i64) -> i64;
     fn vesper_aegis_intel_tcb_acceptance_allows(status: i64, accepted: *mut u64) -> i64;
     fn vesper_aegis_intel_tcb_converge(platform: i64, other: i64) -> i64;
+    fn vesper_aegis_intel_tdx_major_ok(use_identities: i64, level_major: i64, tee_major: i64) -> i64;
     fn vesper_aegis_intel_tdx_platform_level_matches(pck_sgx: *mut u64, lvl_sgx: *mut u64, pck_pce_svn: i64, lvl_pce_svn: i64, tee_tdx: *mut u64, lvl_tdx: *mut u64, start: i64) -> i64;
+    fn vesper_aegis_intel_tdx_use_identities(major: i64, identity_count: i64) -> i64;
     fn vesper_aegis_iso8601_utc_to_unix(result: *mut u64, s: *mut u64) -> i64;
     fn vesper_aegis_parse_amd_cert_ext(der: *mut u64, want_hwid_len: i64, out: *mut u64) -> i64;
     fn vesper_aegis_parse_crl_this_update(result: *mut u64, der: *mut u64) -> i64;
@@ -658,6 +669,69 @@ pub fn host_accept_mmap(iv: &mut [u64], count: u64, win_start: u64, win_end: u64
     raw as u64
 }
 
+/// Calls `host_flush_fits` of the Vesper library `aegis` (`vesper_aegis_host_flush_fits`).
+pub fn host_flush_fits(head_len: u64, body_len: u64, cap: u64) -> u64 {
+    // SAFETY: `vesper_aegis_host_flush_fits` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aegis_host_flush_fits(head_len as i64, body_len as i64, cap as i64) };
+    raw as u64
+}
+
+/// Calls `host_grant_is_ours` of the Vesper library `aegis` (`vesper_aegis_host_grant_is_ours`).
+pub fn host_grant_is_ours(issuer: u64, ledger_issuer: u64) -> u64 {
+    // SAFETY: `vesper_aegis_host_grant_is_ours` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aegis_host_grant_is_ours(issuer as i64, ledger_issuer as i64) };
+    raw as u64
+}
+
+/// Calls `host_grant_slot` of the Vesper library `aegis` (`vesper_aegis_host_grant_slot`).
+pub fn host_grant_slot(granted: &mut [u8], slot: u64) -> u64 {
+    // SAFETY: `vesper_aegis_host_grant_slot` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(granted, |view_granted| unsafe { vesper_aegis_host_grant_slot(view_granted, slot as i64) });
+    raw as u64
+}
+
+/// Calls `host_len_within` of the Vesper library `aegis` (`vesper_aegis_host_len_within`).
+pub fn host_len_within(reported: u64, limit: u64) -> u64 {
+    // SAFETY: `vesper_aegis_host_len_within` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aegis_host_len_within(reported as i64, limit as i64) };
+    raw as u64
+}
+
+/// Calls `host_region_alloc` of the Vesper library `aegis` (`vesper_aegis_host_region_alloc`).
+pub fn host_region_alloc(used: u64, cap: u64, len: u64) -> u64 {
+    // SAFETY: `vesper_aegis_host_region_alloc` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aegis_host_region_alloc(used as i64, cap as i64, len as i64) };
+    raw as u64
+}
+
+/// Calls `host_release_slot` of the Vesper library `aegis` (`vesper_aegis_host_release_slot`).
+pub fn host_release_slot(granted: &mut [u8], slot: u64) -> () {
+    // SAFETY: `vesper_aegis_host_release_slot` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(granted, |view_granted| unsafe { vesper_aegis_host_release_slot(view_granted, slot as i64) });
+    { let _ = raw; }
+}
+
+/// Calls `host_slot_granted` of the Vesper library `aegis` (`vesper_aegis_host_slot_granted`).
+pub fn host_slot_granted(granted: &[u8], slot: u64) -> u64 {
+    // SAFETY: `vesper_aegis_host_slot_granted` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(granted, |view_granted| unsafe { vesper_aegis_host_slot_granted(view_granted, slot as i64) });
+    raw as u64
+}
+
 /// Calls `host_unmap` of the Vesper library `aegis` (`vesper_aegis_host_unmap`).
 pub fn host_unmap(iv: &mut [u64], count: u64, win_start: u64, win_end: u64, addr: u64, len: u64) -> u64 {
     // SAFETY: `vesper_aegis_host_unmap` has exactly this signature in the export ABI; every
@@ -701,6 +775,15 @@ pub fn intel_check_window(issue: u64, next_update: u64, now_sec: u64) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_aegis_intel_check_window(issue as i64, next_update as i64, now_sec as i64) };
     raw != 0
+}
+
+/// Calls `intel_collateral_match` of the Vesper library `aegis` (`vesper_aegis_intel_collateral_match`).
+pub fn intel_collateral_match(pck_fmspc: &[u8], info_fmspc: &[u8], pck_pce_id: &[u8], info_pce_id: &[u8]) -> u64 {
+    // SAFETY: `vesper_aegis_intel_collateral_match` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(pck_fmspc, |view_pck_fmspc| vesper_port_abi::with_slice(info_fmspc, |view_info_fmspc| vesper_port_abi::with_slice(pck_pce_id, |view_pck_pce_id| vesper_port_abi::with_slice(info_pce_id, |view_info_pce_id| unsafe { vesper_aegis_intel_collateral_match(view_pck_fmspc, view_info_fmspc, view_pck_pce_id, view_info_pce_id) }))));
+    raw as u64
 }
 
 /// Calls `intel_evaluate_qe` of the Vesper library `aegis` (`vesper_aegis_intel_evaluate_qe`).
@@ -750,6 +833,15 @@ pub fn intel_masked_eq(a: &[u8], b: &[u8], mask: &[u8]) -> bool {
     raw != 0
 }
 
+/// Calls `intel_module_id_matches` of the Vesper library `aegis` (`vesper_aegis_intel_module_id_matches`).
+pub fn intel_module_id_matches(id: &[u8], major: u64) -> bool {
+    // SAFETY: `vesper_aegis_intel_module_id_matches` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(id, |view_id| unsafe { vesper_aegis_intel_module_id_matches(view_id, major as i64) });
+    raw != 0
+}
+
 /// Calls `intel_raise_collateral_floor` of the Vesper library `aegis` (`vesper_aegis_intel_raise_collateral_floor`).
 pub fn intel_raise_collateral_floor(cur_tcb_eval: u64, cur_qe_eval: u64, cur_tcb_issue: u64, cur_qe_issue: u64, have_tcb_eval: u64, have_qe_eval: u64, have_tcb_issue: u64, have_qe_issue: u64) -> vesper__aegis__intel_1policy__TdxFloor {
     let mut result = [0u64; 4];
@@ -778,12 +870,30 @@ pub fn intel_tcb_converge(platform: u64, other: u64) -> u64 {
     raw as u64
 }
 
+/// Calls `intel_tdx_major_ok` of the Vesper library `aegis` (`vesper_aegis_intel_tdx_major_ok`).
+pub fn intel_tdx_major_ok(use_identities: bool, level_major: u64, tee_major: u64) -> bool {
+    // SAFETY: `vesper_aegis_intel_tdx_major_ok` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aegis_intel_tdx_major_ok(use_identities as i64, level_major as i64, tee_major as i64) };
+    raw != 0
+}
+
 /// Calls `intel_tdx_platform_level_matches` of the Vesper library `aegis` (`vesper_aegis_intel_tdx_platform_level_matches`).
 pub fn intel_tdx_platform_level_matches(pck_sgx: &[u8], lvl_sgx: &[u8], pck_pce_svn: u64, lvl_pce_svn: u64, tee_tdx: &[u8], lvl_tdx: &[u8], start: u64) -> bool {
     // SAFETY: `vesper_aegis_intel_tdx_platform_level_matches` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(pck_sgx, |view_pck_sgx| vesper_port_abi::with_slice(lvl_sgx, |view_lvl_sgx| vesper_port_abi::with_slice(tee_tdx, |view_tee_tdx| vesper_port_abi::with_slice(lvl_tdx, |view_lvl_tdx| unsafe { vesper_aegis_intel_tdx_platform_level_matches(view_pck_sgx, view_lvl_sgx, pck_pce_svn as i64, lvl_pce_svn as i64, view_tee_tdx, view_lvl_tdx, start as i64) }))));
+    raw != 0
+}
+
+/// Calls `intel_tdx_use_identities` of the Vesper library `aegis` (`vesper_aegis_intel_tdx_use_identities`).
+pub fn intel_tdx_use_identities(major: u64, identity_count: u64) -> bool {
+    // SAFETY: `vesper_aegis_intel_tdx_use_identities` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aegis_intel_tdx_use_identities(major as i64, identity_count as i64) };
     raw != 0
 }
 
