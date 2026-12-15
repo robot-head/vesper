@@ -28,7 +28,7 @@ unless a different directory is shown. Candidate files ending in
 
 | Rust suite | Candidate and remaining checks |
 | --- | --- |
-| Warp TLS `src/varint.rs`, `params.rs` | `params.ves` and `port/params.rs` compare complete lists, unknown fields, encodings, CID limits, truncation and bit mutations. Handshake validation binds CIDs. Keep the malformed-server-parameter close-code case as a separate gate. |
+| Warp TLS `src/varint.rs`, `params.rs` | `params.ves` and `port/params.rs` compare complete lists, unknown fields, encodings, CID limits, truncation and bit mutations. Handshake validation binds CIDs. `port/endpoint.rs` compares six invalid rustls server parameter lists with Rust and authenticates the resulting Handshake close, including its transport code and CRYPTO frame type. |
 | Warp TLS `src/reassembly.rs`, `handshake.rs` | `flights.ves`, `receive.ves`, `space.ves`, `update.ves`, `port/differential.rs`, `port/quinn.rs`, `port/retry.rs` and `port/udp.rs` exercise reordered CRYPTO, key discard, key updates, all three suites, identity, time, ALPN, Retry and independent Finished/key agreement. |
 | Warp TLS `zero_rtt.rs` | `port/resumption.rs`, `port/retry.rs`, H3 `warp_prism.rs::zero_rtt` and `quinn_datagrams.rs` cover fresh and consumed tickets, full fallback, rejection, replay and both early-data directions with the Vesper pair. |
 | Warp `src/packet_number.rs`, `src/varint.rs`, `packet_number.rs`, `headers.rs`, `frames.rs`, `lifecycle_frames.rs`, `lean_model.rs` | The installed build already calls the Vesper packet-number, varint, header and frame kernels. Retain original randomized, malformed, truncation, permission and executable-model tests. `packet.ves`, `space.ves` and `port/quinn.rs` also cover protected packet boundaries. |

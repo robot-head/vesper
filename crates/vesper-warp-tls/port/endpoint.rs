@@ -37,6 +37,124 @@ const ACK_FRAME_TYPE: u8 = 0x02;
 const RETIRE_NS: u64 = 1_000_000_000;
 const CLIENT_ADDR: &str = "127.0.0.1:44330";
 
+#[test]
+fn malformed_rustls_parameters_close_the_scheduled_channel() {
+    use super::CRYPTO;
+    use vesper_warp_tls::{
+        ConnectionId, TransportParameters,
+        params::{CidExpectations, id},
+        rustls::quic,
+        varint,
+    };
+
+    const RX_NS: u64 = 1;
+    let params = TransportParameters {
+        original_destination_connection_id: Some(ConnectionId::new(ODCID).unwrap()),
+        ..server_params()
+    };
+    let good = params.encode(Side::Server).unwrap();
+    let append = |id, value| {
+        let mut bytes = good.clone();
+        assert!(varint::write(&mut bytes, id));
+        assert!(varint::write(&mut bytes, 1));
+        bytes.push(value);
+        bytes
+    };
+    let wrong_dcid = TransportParameters {
+        original_destination_connection_id: Some(ConnectionId::new(CLIENT_SCID).unwrap()),
+        ..server_params()
+    };
+    let observed = CidExpectations {
+        peer_initial_scid: SERVER_SCID,
+        original_dcid: Some(ODCID),
+        retry_scid: None,
+    };
+    for raw in [
+        good[..good.len() - 1].to_vec(),
+        append(id::INITIAL_MAX_DATA, 1),
+        append(id::ACTIVE_CONNECTION_ID_LIMIT, 0),
+        client_params().encode(Side::Client).unwrap(),
+        vec![0xff; 9],
+        wrong_dcid.encode(Side::Server).unwrap(),
+    ] {
+        let expected = TransportParameters::decode(&raw, Side::Server)
+            .and_then(|p| p.authenticate_cids(Side::Server, &observed))
+            .unwrap_err();
+        let mut server =
+            quic::ServerConnection::new(server_setup().config().clone(), quic::Version::V1, raw)
+                .unwrap();
+        let mut hello = vec![];
+        let mut client = port::QuicTls::client(
+            SERVER_NAME.as_bytes(),
+            ALPN,
+            &client_params().encode(Side::Client).unwrap(),
+            &mut hello,
+        )
+        .unwrap();
+        let mut path = port::channel_new(
+            &client,
+            ODCID,
+            CLIENT_SCID,
+            MIN_INITIAL as u64,
+            INITIAL_RTT_NS,
+            HISTORY,
+        )
+        .unwrap();
+        let mut packet = [0; MIN_INITIAL];
+        assert_eq!(
+            port::channel_send(&mut path, &client, 0, &mut packet).unwrap(),
+            MIN_INITIAL as u64
+        );
+        server.read_hs(&hello).unwrap();
+        for space in [Space::Initial, Space::Handshake] {
+            let mut bytes = vec![];
+            assert!(server.write_hs(&mut bytes).is_some());
+            let secret = if space == Space::Initial {
+                port::initial_keys(ODCID)
+                    .unwrap()
+                    .as_ref()
+                    .server()
+                    .to_vec()
+            } else {
+                client.as_ref().hs().server().to_vec()
+            };
+            let mut wire =
+                PlainPacket::new(space, CLIENT_SCID, SERVER_SCID, &bytes, 0, MAX_PN_BYTES)
+                    .seal(&secret);
+            assert_eq!(
+                port::channel_receive(&mut path, &mut client, &mut wire, RX_NS).unwrap(),
+                wire.len() as u64
+            );
+        }
+        let error = port::channel_verify(&mut path, &mut client, TEST_CA, NOW_SECS).unwrap_err();
+        let port::ChannelVerifyError::vesper__warp_2tls__params__TransportParameterError(actual) =
+            error
+        else {
+            panic!("unexpected verification error {error:?}")
+        };
+        assert_eq!(crate::params::port_error(actual), expected);
+        assert_eq!(
+            path.as_ref().failure().phase,
+            port::ConnectionPhase::Closing
+        );
+        let n = port::channel_send(&mut path, &client, RX_NS, &mut packet).unwrap() as usize;
+        let mut peer = port::receive_space_new(PacketType::Handshake, 0).unwrap();
+        port::receive_long(
+            &mut peer,
+            &client.as_ref().hs().client().to_vec(),
+            &mut packet[..n],
+            SERVER_SCID,
+            RX_NS,
+        )
+        .unwrap();
+        let close = peer.as_ref().peer_close().unwrap();
+        assert_eq!(close.code, expected.quic_error_code());
+        assert!(!close.application);
+        assert_eq!(close.frame_type, u64::from(CRYPTO));
+        client.close();
+    }
+}
+
 fn connected_keys() -> (DataKeys, DataKeys, port::vesper__warp_2tls__route__Route) {
     use vesper_warp_tls::{ConnectionId, TransportParameters};
     let params = TransportParameters {
