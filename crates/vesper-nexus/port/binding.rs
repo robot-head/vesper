@@ -936,15 +936,15 @@ impl<'a> GeneratedWitRef<'a> {
 /// Owned handle of a Vesper `KvInstance` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_nexus_KvInstance_drop`.
 pub struct KvInstance {
-    words: [u64; 70],
+    words: [u64; 72],
 }
 
 impl KvInstance {
     /// # Safety
     /// `words` must hold a `KvInstance` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 70];
-        owned.copy_from_slice(&words[..70]);
+        let mut owned = [0u64; 72];
+        owned.copy_from_slice(&words[..72]);
         Self { words: owned }
     }
 
@@ -1008,13 +1008,21 @@ impl<'a> KvInstanceRef<'a> {
         let w: &'a [u64] = self.words;
         <u64 as Abi>::get(&w[67..])
     }
+    pub fn post_run(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[68..])
+    }
+    pub fn post_tuning(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[69..])
+    }
     pub fn started(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[68..])
+        <bool as Abi>::get(&w[70..])
     }
     pub fn poisoned(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[69..])
+        <bool as Abi>::get(&w[71..])
     }
 }
 
@@ -5290,7 +5298,7 @@ pub fn wasm_open_core(bytes: &[u8], mem: &mut [u8], budget: u64) -> Result<CoreI
 
 /// Calls `wasm_open_kv` of the Vesper library `nexus` (`vesper_nexus_wasm_open_kv`).
 pub fn wasm_open_kv(bytes: &[u8]) -> Result<KvInstance, u64> {
-    let mut result = [0u64; 70];
+    let mut result = [0u64; 72];
     let mut fail = [0u64; 2];
     // SAFETY: `vesper_nexus_wasm_open_kv` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
