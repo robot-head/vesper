@@ -1417,16 +1417,19 @@ const DISPATCH_SMALL: u64 = 2;
 const DISPATCH_ARG_WORDS: u64 = 2;
 const WORD_BYTES_PROBE: u64 = 8;
 const NO_THREAD: u64 = 0;
+// What a sender thread returns: no result.
+const NO_THREAD_RESULT: u64 = 0;
 const DISPATCH_LAST_MESSAGE: u64 = 7;
 
 // A sender thread: `data` points at the dispatcher word and the base of the
 // messages it sends.
-fn sender(data: u64) eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
+fn sender(data: u64) -> u64 eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
     let dispatcher = dispatcher_from_word(AuraGlib::g_atomic_pointer_get(data));
     let base = AuraGlib::g_atomic_pointer_get(wrapping_add(data, WORD_BYTES_PROBE));
     for i in 0..DISPATCH_PER_SENDER {
         let _ = dispatcher_send(in dispatcher, wrapping_add(base, i));
     }
+    NO_THREAD_RESULT
 }
 
 fn slot(in words: Slice[u64], i: u64) -> u64 {
@@ -1436,13 +1439,22 @@ fn slot(in words: Slice[u64], i: u64) -> u64 {
     }
 }
 
-fn refused(in result: Result[(), DispatchFault], fault: u64) -> bool {
+fn is_full(in result: Result[(), DispatchFault]) -> bool {
     match result {
         Result::Ok(_) => false,
         Result::Err(f) => match f {
-            DispatchFault::QueueFull => fault == 0,
-            DispatchFault::ChannelClosed => fault == 1,
-            DispatchFault::NoCapacity => fault == 2,
+            DispatchFault::QueueFull => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_closed(in result: Result[(), DispatchFault]) -> bool {
+    match result {
+        Result::Ok(_) => false,
+        Result::Err(f) => match f {
+            DispatchFault::ChannelClosed => true,
+            _ => false,
         },
     }
 }
@@ -1461,14 +1473,14 @@ fn check_dispatch() -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi[StdFs]] {
     if !dispatcher_is_open(in tx) || inbox_len(in small) != DISPATCH_SMALL {
         return failure(in "the small channel lost a message");
     }
-    if !refused(dispatcher_send(in tx, 33), 0) {
+    if !is_full(dispatcher_send(in tx, 33)) {
         return failure(in "a full channel took a third message");
     }
     let lost = inbox_close(in small);
     if lost.len() != DISPATCH_SMALL || !inbox_closed(in small) || dispatcher_is_open(in tx) {
         return failure(in "closing did not return the queued messages");
     }
-    if !refused(dispatcher_send(in tx, 44), 1) {
+    if !is_closed(dispatcher_send(in tx, 44)) {
         return failure(in "a closed channel took a message");
     }
     let stats = inbox_stats(in small);
@@ -1483,7 +1495,7 @@ fn check_dispatch() -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi[StdFs]] {
     };
     let late = inbox_dispatcher(in dropped);
     inbox_drop(sink dropped);
-    if !refused(dispatcher_send(in late, 1), 1) {
+    if !is_closed(dispatcher_send(in late, 1)) {
         return failure(in "a dropped inbox took a message");
     }
     dispatcher_drop(sink late);
