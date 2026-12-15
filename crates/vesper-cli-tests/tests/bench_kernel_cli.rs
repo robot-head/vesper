@@ -217,6 +217,43 @@ fn scratch() -> std::path::PathBuf {
     dir.canonicalize().unwrap()
 }
 
+// The benchmark driver requires the native BenchImage interface. Check
+// the actual package entry points even when the installed tools differ.
+#[test]
+fn native_tool_options() {
+    const INVALID_OPTION: &str = "--invalid-option";
+    let root = support::repo_root().join("packages");
+    let dir = std::env::temp_dir().join(format!("vesper-tool-options-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    for (package, usage) in [
+        ("vesper-tool-bench", "Usage: vesper bench FILE"),
+        ("vesper-tool-migrate", "Usage: vesper migrate --source"),
+    ] {
+        let executable = dir.join(package);
+        let build = support::vesper()
+            .arg("build")
+            .arg(root.join(package))
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{package}: {build:?}");
+        let help = Command::new(&executable).arg("--help").output().unwrap();
+        assert!(help.status.success(), "{package}: {help:?}");
+        assert!(
+            help.stdout.starts_with(usage.as_bytes()),
+            "{package}: {help:?}"
+        );
+        let invalid = Command::new(&executable)
+            .arg(INVALID_OPTION)
+            .output()
+            .unwrap();
+        assert_eq!(invalid.status.code(), Some(1), "{package}: {invalid:?}");
+        assert!(String::from_utf8_lossy(&invalid.stderr).contains(INVALID_OPTION));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 // The baseline reader imports native filesystem bindings through the CAS
 // store. Exercise its actual revision parser without contacting a repository.
 #[test]

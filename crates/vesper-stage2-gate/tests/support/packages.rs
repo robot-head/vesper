@@ -607,8 +607,28 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "aspect acceptance test-goldens builds the replay readers used by @vesper-test/cli",
     ),
     (
+        "vesper-bench-compile",
+        "bench_kernel_cli::native_tool_options builds the benchmark driver's compiler client",
+    ),
+    (
+        "vesper-bench-run",
+        "bench_kernel_cli::native_tool_options builds the native measurement driver",
+    ),
+    (
+        "vesper-tool-answer",
+        "the native benchmark command reads compiler responses through @vesper/bench-compile",
+    ),
+    (
+        "vesper-tool-compiler",
+        "the native benchmark command builds the compiler process adapter through @vesper/bench-compile",
+    ),
+    (
+        "vesper-tool-migrate",
+        "bench_kernel_cli::native_tool_options runs the migration command's help and invalid option paths",
+    ),
+    (
         "vesper-tool-bench",
-        "compiler_packages::stage2_build_support_packages runs the benchmark command's help and invalid option paths",
+        "bench_kernel_cli::native_tool_options runs the benchmark command's help and invalid option paths",
     ),
     (
         "vesper-tool-bench-kit",
