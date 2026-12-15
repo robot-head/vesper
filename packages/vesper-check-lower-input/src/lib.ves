@@ -3248,8 +3248,8 @@ pub struct OptimizerTypes {
     inferred: ChunkSeq[u64]
 }
 
-fn code_of(inout ctx: Ctx, ty: u32, u8_name: u32, u32_name: u32) -> u64 {
-    let node = ctx.types.node(ty);
+fn code_of(in types: Types, ty: u32, u8_name: u32, u32_name: u32) -> u64 {
+    let node = types.node(ty);
     if node.kind == TyKind::Lit {
         return CODE_INT_LITERAL;
     }
@@ -3260,13 +3260,73 @@ fn code_of(inout ctx: Ctx, ty: u32, u8_name: u32, u32_name: u32) -> u64 {
         CODE_U8
     } else if node.name == u32_name {
         CODE_U32
-    } else if node.name == ctx.types.s_u64 {
+    } else if node.name == types.s_u64 {
         CODE_U64
-    } else if node.name == ctx.types.s_i64 {
+    } else if node.name == types.s_i64 {
         CODE_I64
     } else {
         CODE_OTHER
     }
+}
+
+fn emit_checked_row(
+    inout codes: ChunkSeq[u64],
+    inout mine: ChunkSeq[bool],
+    in types: Types,
+    in expressions: Slice[SpanRow],
+    in skip: Slice[bool],
+    first: u64,
+    i: u64,
+    lo: u64,
+    hi: u64,
+    u8_name: u32,
+    u32_name: u32
+) -> bool {
+    let row = match expressions.try_get(first +% i) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    if row.start < lo || row.end > hi || skip.try_get(i).unwrap_or(false) {
+        return true;
+    }
+    let _ = mine.try_set(i, true);
+    codes.push(row.start -% lo);
+    codes.push(row.end -% lo);
+    codes.push(code_of(in types, row.ty, u8_name, u32_name));
+    true
+}
+
+fn emit_checked_rows(
+    inout codes: ChunkSeq[u64],
+    inout mine: ChunkSeq[bool],
+    in types: Types,
+    in expressions: Slice[SpanRow],
+    in skip: Slice[bool],
+    first: u64,
+    count: u64,
+    lo: u64,
+    hi: u64,
+    u8_name: u32,
+    u32_name: u32
+) -> bool {
+    for i in 0..count {
+        if !emit_checked_row(
+            inout codes,
+            inout mine,
+            in types,
+            in expressions,
+            in skip,
+            first,
+            i,
+            lo,
+            hi,
+            u8_name,
+            u32_name
+        ) {
+            return false;
+        }
+    }
+    true
 }
 
 // A list of `words` in the AST's pool; list 0 is the empty one.
@@ -3786,18 +3846,20 @@ fn optimizer_rows_spelling(
     // The rows of this module, by their index among the world's.
     let mut mine: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](count);
     mine.resize(count, false);
-    for i in 0..count {
-        let row = match ctx.world.expr_types.try_get(wrapping_add(first, i)) {
-            Option::Some(r) => r,
-            Option::None => return Option::None,
-        };
-        if row.start < lo || row.end > hi || skip.try_get(i).unwrap_or(false) {
-            continue;
-        }
-        let _ = mine.try_set(i, true);
-        codes.push(wrapping_sub(row.start, lo));
-        codes.push(wrapping_sub(row.end, lo));
-        codes.push(code_of(inout ctx, row.ty, u8_name, u32_name));
+    if !emit_checked_rows(
+        inout codes,
+        inout mine,
+        in ctx.types,
+        in ctx.world.expr_types.as_slice(),
+        in skip.as_slice(),
+        first,
+        count,
+        lo,
+        hi,
+        u8_name,
+        u32_name
+    ) {
+        return Option::None;
     }
     // The `let`s with no written type, by the row of their value's span.
     let mut wanted: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](count);
