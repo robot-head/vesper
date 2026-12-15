@@ -2,6 +2,21 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 optimized allocator CLIF (#7802)
+
+**Owner review requested** for the matrix and review records. Run
+`aspect manuscript chapter-one` to extract the allocator package, then
+`aspect manuscript bootstrap-evidence` to compare compiler outputs.
+Focused `emit --emit clif --entry dispatch_arena` on that package gave
+SHA-256 `41b601786863bd12c67754c3f6c6669865ff24ec311cfef539e221337d866c80`
+on both Linux targets with the shipped compiler and Stage 2 CLI
+`d1c2aecd9511d26b1901fbab10aa5ce5a1a95c9f4467ba0066158d1ba9ed9603`
+(raw and precompiled, writable Wasm TMPDIR). Focused replay verified
+9 claims and 37 dependencies over 17,895 declarations without markers,
+using only the three standard axioms. The proof assumes disjoint stack
+slots and a writable result area. The text decoder, concrete address
+mapping and surrounding handler lowering remain open in item 10.
+
 ## Chapter 1 native worker replay (#7802)
 
 **Owner review requested** for the dispatch matrix and review records.

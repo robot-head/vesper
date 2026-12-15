@@ -1005,6 +1005,154 @@ def arena_exports(ctx, repository, compiler, destination, source, wasmtime = Non
     _require(ctx.std.fs.read_to_string(unit) == source, "allocator source changed during verification")
     return "\n".join(code)
 
+ARENA_CLIF_REPORT = "DispatchArena.clif"
+ARENA_CLIF_SYNTAX = "packages/vesper-egraph/proofs/ArenaClifSyntax.lean"
+_CLIF_WORD_BYTES = 8
+_CLIF_BITS_PER_BYTE = 8
+_CLIF_MAX_WORD = (1 << (_CLIF_BITS_PER_BYTE * _CLIF_WORD_BYTES)) - 1
+_CLIF_SELECT_ARITY = 3
+_CLIF_BINARY_ARITY = 2
+_CLIF_DECIMAL_DIGITS = "0123456789"
+_CLIF_PARAMETER_TYPE = ": i64"
+_CLIF_SIGNATURE = "function u0:0(i64, i64, i64, i64, i64) -> i64 system_v {"
+_CLIF_BINARY = {"iadd": "add", "isub": "sub", "urem": "rem", "icmp eq": "eq", "icmp ule": "ule"}
+
+def _clif_number(token, prefix = ""):
+    suffix = token[len(prefix):]
+    _require(token.startswith(prefix) and suffix and all([c in _CLIF_DECIMAL_DIGITS for c in suffix.elems()]), "bad CLIF number " + token)
+    value = int(suffix)
+    _require(str(value) == suffix and value <= _CLIF_MAX_WORD, "out of range CLIF number " + token)
+    return value
+
+def _clif_label(label, header):
+    name, paren, tail = label.partition("(")
+    args = []
+    if paren:
+        _require(tail.endswith(")"), "unclosed CLIF arguments")
+        for param in tail[:-1].split(", "):
+            if header:
+                _require(param.endswith(_CLIF_PARAMETER_TYPE), "invalid CLIF parameter " + param)
+                param = param.removesuffix(_CLIF_PARAMETER_TYPE)
+            args.append(_clif_number(param, "v"))
+    return _clif_number(name, "block"), args
+
+def _clif_memory(insn, value, operand):
+    base, plus, offset = operand.partition("+")
+    return ".%s %d %d %d" % (insn, value, _clif_number(base, "v"), _clif_number(offset) if plus else 0)
+
+def _clif_op(line, defined):
+    lhs, assign, rhs = line.partition(" = ")
+    if assign:
+        dst = _clif_number(lhs, "v")
+        op, _, operands = rhs.partition(" ")
+    elif " -> " in line:
+        left, _, operands = line.partition(" -> ")
+        dst = _clif_number(left, "v")
+        op = "alias"
+    else:
+        op, _, operands = line.partition(" ")
+        src, comma, target = operands.partition(", ")
+        _require(op in ["store", "store.i64"] and comma, "unrecognized CLIF effect " + line)
+        return _clif_memory("store", _clif_number(src, "v"), target)
+
+    _require(dst not in defined, "repeated CLIF definition " + line)
+    defined[dst] = True
+    if op == "alias":
+        _require(not assign, "unexpected CLIF alias")
+        return ".copy %d %d" % (dst, _clif_number(operands, "v"))
+    if op == "stack_addr.i64":
+        return ".addr %d %d" % (dst, _clif_number(operands, "ss"))
+    if op == "load.i64":
+        return _clif_memory("load", dst, operands)
+    if op == "iconst.i64":
+        return ".lit %d %d" % (dst, _clif_number(operands))
+
+    op = op.removesuffix(".i64")
+    if op in ["icmp", "icmp_imm"]:
+        cmp, _, operands = operands.partition(" ")
+        op += " " + cmp
+    args = operands.split(", ")
+    if op == "select" and len(args) == _CLIF_SELECT_ARITY:
+        return ".select %d %d %d %d" % (dst, _clif_number(args[0], "v"), _clif_number(args[1], "v"), _clif_number(args[2], "v"))
+    _require(len(args) == _CLIF_BINARY_ARITY, "bad CLIF operands " + line)
+    first = _clif_number(args[0], "v")
+    if op == "icmp_imm eq":
+        return ".equal %d %d %d" % (dst, first, _clif_number(args[1]))
+    _require(op in _CLIF_BINARY, "unrecognized CLIF operation " + line)
+    return ".binary .%s %d %d %d" % (_CLIF_BINARY[op], dst, first, _clif_number(args[1], "v"))
+
+def _clif_decode(source):
+    lines = source.strip().split("\n")
+    header = ["; " + _DYNAMIC_FUNCTION, _CLIF_SIGNATURE]
+    _require(lines[:len(header)] == header and lines[-1] == "}", "invalid allocator CLIF interface")
+    sizes, blocks, defined, incoming, arities = [], [], {}, [], {}
+    params, body, label = [], [], None
+    for raw in lines[len(header):-1]:
+        line = raw.strip().partition("  ; ")[0].strip()
+        if line.startswith("@"):
+            loc, _, rest = line.partition(" ")
+            _require(len(loc) > 1 and all([c in _HEX_DIGITS for c in loc[1:].elems()]), "bad CLIF location")
+            line = rest.strip()
+        if not line and not raw.strip():
+            continue
+        if line.startswith("ss"):
+            slot, sep, info = line.partition(" = explicit_slot ")
+            size, _, align = info.partition(", align = ")
+            _require(sep and not arities and _clif_number(slot, "ss") == len(sizes) and _clif_number(align) == _CLIF_WORD_BYTES, "bad CLIF stack slot")
+            sizes.append(_clif_number(size))
+            continue
+        if line.startswith("block") and line.endswith(":"):
+            _require(label == None, "unterminated CLIF block")
+            label, params = _clif_label(line[:-1], True)
+            _require(label not in arities, "duplicate CLIF block")
+            if not arities:
+                _require(label == 0 and len(params) == len(_DYNAMIC_PARAMS) + 1, "bad CLIF entry")
+            arities[label] = len(params)
+            for param in params:
+                _require(param not in defined, "repeated CLIF parameter")
+                defined[param] = True
+            body = []
+            continue
+        _require(label != None, "instruction outside CLIF block")
+        op, _, tail = line.partition(" ")
+        if op == "jump":
+            dest, args = _clif_label(tail, False)
+            end = ".jump %d %s" % (dest, args)
+            incoming.append((dest, len(args)))
+        elif op == "brif":
+            cond, yes, no = tail.split(", ")
+            a, b = _clif_number(yes, "block"), _clif_number(no, "block")
+            incoming.extend([(a, 0), (b, 0)])
+            end = ".branch %d %d %d" % (_clif_number(cond, "v"), a, b)
+        elif line == "trap user1":
+            end = ".trap"
+        elif op == "return":
+            end = ".ret %d" % _clif_number(tail, "v")
+        else:
+            body.append(_clif_op(line, defined))
+            continue
+        blocks.append("(%d, ⟨%s, [%s], %s⟩)" % (label, params, ", ".join(body), end))
+        label = None
+    _require(blocks and label == None and all([arities.get(dest) == count for dest, count in incoming]), "bad CLIF control flow")
+    return "def Vesper.ArenaClif.emitted : Vesper.ArenaClif.Code := ⟨%s, [\n  %s]⟩" % (sizes, ",\n  ".join(blocks))
+
+def _dynamic_clif(ctx, repository, compiler, destination, root, wasmtime):
+    runtime = wasmtime
+    if not runtime and compiler.endswith(".cwasm"):
+        runtime = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
+    cli = [compiler]
+    if runtime:
+        cli = [runtime, "run", "--allow-precompiled", "--dir", root + "::.", "--dir", root + "::/tmp", "--env", "TMPDIR=/tmp", "--argv0", "vesper", compiler]
+    outputs = []
+    for target in [_AARCH64_TARGET, _X86_TARGET]:
+        filename = "dispatch-" + target + ".clif"
+        path = root + "/" + filename
+        _run(ctx, repository, cli + ["emit", "." if runtime else root, "--emit", "clif", "--entry", _DYNAMIC_FUNCTION, "--target", target, "-o", filename if runtime else path], {"TMPDIR": root})
+        outputs.append(ctx.std.fs.read_to_string(path))
+    _require(outputs[0] == outputs[1], "allocator CLIF differs between targets")
+    ctx.std.fs.write(destination + "/" + ARENA_CLIF_REPORT, outputs[0])
+    return ctx.std.fs.read_to_string(repository + "/" + ARENA_CLIF_SYNTAX) + "\n" + _clif_decode(outputs[0])
+
 def dynamic_arena_exports(ctx, repository, compiler, destination, source, wasmtime = None):
     # The native library interface exports every public definition. Isolate
     # the ABI-compatible suffix and check its extraction against the full
@@ -1021,11 +1169,13 @@ def dynamic_arena_exports(ctx, repository, compiler, destination, source, wasmti
     _require(isolated.startswith(_STD_IMPORT + "\n"), "unexpected dynamic allocator imports")
     arm = _arena_code(ctx, repository, root, cli, _AARCH64_TARGET, _ARM_FORMAT, _ARM_INSTRUCTION_BYTES, _DYNAMIC_FUNCTION)
     x86 = _arena_code(ctx, repository, root, cli, _X86_TARGET, _X86_FORMAT, _X86_INSTRUCTION_UNIT, _DYNAMIC_FUNCTION)
+    clif = _dynamic_clif(ctx, repository, compiler, destination, root, wasmtime)
     _require(ctx.std.fs.read_to_string(unit) == effect + tail, "dynamic allocator changed during verification")
     return "\n".join([
         "namespace IsolatedAllocation", isolated[len(_STD_IMPORT):], "end IsolatedAllocation",
         "def allocator_dynamic_arm : List UInt32 := " + str(arm),
         "def allocator_dynamic_x86 : List UInt8 := " + str(x86),
+        clif,
     ])
 
 STATE_FIXTURE = _AARCH64_STATE_FIXTURE + ".ves"
@@ -1835,7 +1985,34 @@ def _test_state_words():
     obj["FileSummary"]["Format"] = "elf64-x86-64"
     _test_error(_state_words, "expected ELF format", obj, name)
 
+def _clif_controls():
+    sample = """; dispatch_arena
+function u0:0(i64, i64, i64, i64, i64) -> i64 system_v {
+    ss0 = explicit_slot 16, align = 8
+    block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):
+    @abcd v5 = isub.i64 v1, v2
+    jump block1(v5)
+    block1(v6: i64):
+    return v6
+}"""
+    decoded = _clif_decode(sample)
+    _require(".binary .sub 5 1 2" in decoded and ".jump 1 [5]" in decoded, "lost CLIF operands")
+    _require(_clif_decode(sample.replace("v1, v2", "v2, v1")) != decoded, "ignored operand order")
+    for before, after, error in [
+        ("system_v", "windows_fastcall", "interface"),
+        ("align = 8", "align = 1", "stack slot"),
+        ("v6: i64", "v6: i32", "parameter"),
+        ("v5 =", "v4 =", "repeated CLIF definition"),
+        ("isub.i64", "isub.i32", "unrecognized CLIF operation"),
+        ("v1, v2", "v1, v2+8", "CLIF number"),
+        ("jump block1(v5)", "jump block1", "control flow"),
+        ("block1(v5)", "block2(v5)", "control flow"),
+        ("return v6", "trap user2", "unrecognized CLIF effect"),
+    ]:
+        _test_error(_clif_decode, error, sample.replace(before, after))
+
 def _test(ctx):
+    _clif_controls()
     _test_state_abi()
     _test_state_words()
     _test_switch_mapping()
