@@ -147,6 +147,8 @@ directly through their generated native bindings.
   negotiates a zero HPACK dynamic table and defaults to identity.
   Select gzip or zstd with `call_compression` before starting a request or
   reply. The receiver limits both wire and expanded message sizes.
+  The server accepts upstream `zstdarrow1` through `zstdarrow10` requests
+  as zstd frames. These aliases do not change response negotiation.
   For the server, create a peer with `call_listen` after negotiating TLS
   with ALPN `h2`. Drain its settings, feed client bytes, and read `route`
   after request headers have been validated. Use `call_next` for each
@@ -176,8 +178,8 @@ The production Rust path still maps application models to columns and OTLP
 fields, coordinates generation IDs across payload streams and implements the
 general gRPC client and server. Remaining comparisons include full record
 construction and dictionary reconstruction across the application corpus,
-server admission and response streaming, concurrent streams, OTAP-specific
-zstdarrow encodings, TLS trust and authentication, and reconnection and deadlines.
+server admission and response streaming, concurrent streams,
+TLS trust and authentication, and reconnection and deadlines.
 
 ## OTAP (`vesper_beacon_arrow::otap`)
 

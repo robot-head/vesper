@@ -85,6 +85,8 @@ const ACCEPT_ENCODING: Str = "grpc-accept-encoding";
 const SUPPORTED_ENCODINGS: Str = "gzip,zstd";
 const GZIP_NAME: Str = "gzip";
 const ZSTD_NAME: Str = "zstd";
+const ZSTD_ARROW: Str = "zstdarrow";
+const MAX_ARROW_LEVEL: u64 = 10;
 const IDENTITY_NAME: Str = "identity";
 const IDENTITY: u64 = 0;
 const GZIP: u64 = 1;
@@ -549,6 +551,26 @@ fn codec(in token: Slice[u8]) -> u64 {
     UNSET
 }
 
+// Upstream OTAP requests use the zstd level as part of the encoding name.
+fn request_codec(in token: Slice[u8]) -> u64 {
+    let start = ZSTD_ARROW.len();
+    if token.len() <= start || !same(in token[0..start], in ZSTD_ARROW.as_bytes()) {
+        return codec(in token);
+    }
+    let mut level: u64 = 0;
+    for i in start..token.len() {
+        let digit = octet(in token, i);
+        if digit < ZERO || digit > NINE {
+            return UNSET;
+        }
+        level = level *% BASE +% widen_u64(digit -% ZERO);
+        if level > MAX_ARROW_LEVEL {
+            return UNSET;
+        }
+    }
+    if level == 0 { UNSET } else { ZSTD }
+}
+
 fn accepted(in list: Slice[u8]) -> u64 {
     let mut at: u64 = 0;
     let mut mask: u64 = 0;
@@ -575,7 +597,11 @@ fn accepted(in list: Slice[u8]) -> u64 {
     mask
 }
 
-fn read_encoding(inout c.{inbound, accepts}: Call, in h: HpackHeaderBlock, trailers: bool) -> bool {
+fn read_encoding(
+    inout c.{inbound, accepts, server}: Call,
+    in h: HpackHeaderBlock,
+    trailers: bool
+) -> bool {
     let mut seen = false;
     for field in h.fields.as_slice() {
         let a = field.name_start;
@@ -586,7 +612,11 @@ fn read_encoding(inout c.{inbound, accepts}: Call, in h: HpackHeaderBlock, trail
                 return false;
             }
             seen = true;
-            let id = codec(in h.bytes[b..end]);
+            let id = if c.server {
+                request_codec(in h.bytes[b..end])
+            } else {
+                codec(in h.bytes[b..end])
+            };
             if id == UNSET {
                 return false;
             }

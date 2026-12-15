@@ -66,6 +66,42 @@ fn open_call(settings: &[u8]) -> Call {
 }
 
 #[test]
+fn upstream_arrow_levels_decode_standard_zstd_requests() {
+    const FRAME_HEADER: usize = 9;
+    const LENGTH_BYTES: usize = 3;
+    const LITERAL: &[u8] = b"grpc-encoding\x04zstd";
+    for level in 0..=11 {
+        let mut server = Call::listen(MAX_MESSAGE);
+        let mut client = Call::new(MAX_MESSAGE);
+        assert_eq!(server.feed(&client.drain()), OK);
+        assert_eq!(client.feed(&server.drain()), OK);
+        assert_eq!(server.feed(&client.drain()), OK);
+        assert_eq!(client.compression(b"zstd"), OK);
+        assert_eq!(client.start(HOST.as_bytes(), OTLP_LOGS_PATH.as_bytes()), OK);
+        let mut wire = client.drain();
+        let end = wire
+            .windows(LITERAL.len())
+            .position(|w| w == LITERAL)
+            .unwrap()
+            + LITERAL.len();
+        let suffix = format!("arrow{level}");
+        wire[end - b"zstd".len() - 1] += u8::try_from(suffix.len()).unwrap();
+        wire.splice(end..end, suffix.bytes());
+        let len = (wire.len() - FRAME_HEADER).to_be_bytes();
+        wire[..LENGTH_BYTES].copy_from_slice(&len[len.len() - LENGTH_BYTES..]);
+        if (1..=10).contains(&level) {
+            assert_eq!(server.feed(&wire), OK);
+            assert_eq!(client.send(b"batch", true), OK);
+            assert_eq!(server.feed(&client.drain()), OK);
+            assert!(server.next());
+            assert_eq!(server.as_ref().message().as_slice(), b"batch");
+        } else {
+            assert_eq!(server.feed(&wire), BAD_HEADERS);
+        }
+    }
+}
+
+#[test]
 fn compressed_envelopes_require_a_codec_and_bounded_expansion() {
     const SMALL_LIMIT: u64 = 256;
     const UNPACKED: usize = 2048;
