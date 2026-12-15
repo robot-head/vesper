@@ -1281,4 +1281,1158 @@ theorem packed_ceiling (ok : Input g b) (ready : Scratch b) (s : Spans g b) :
 
 end
 
+section
+
+-- Reverse-index construction. The two calls to index_edges use the
+-- same source traversal. Only the second writes the parent column.
+abbrev Words := Array UInt64
+
+def fillLoop : Nat → UInt64 → UInt64 → Words → UInt64 → Unit × Words
+  | 0 => fun _ _ _ _ => default
+  | f + 1 => openF1 (fillLoop f)
+
+def fillCode (f : Nat) := openF (fillLoop f)
+
+abbrev fillReturnCost : Nat := 2
+abbrev fillPushCost : Nat := 3
+abbrev fillCallCost : Nat := 2
+
+theorem fill_loop (i n v : UInt64) (left : Nat) (sum : i.toNat + left = n.toNat) :
+    ∃ k, ∀ f, k ≤ f →
+      fillLoop f i n (Array.replicate i.toNat v) v = ((), Array.replicate n.toNat v) ∧
+      «$block_fill_word_1$fuel» f i n (Array.replicate i.toNat v) v = some ((), Array.replicate n.toNat v) := by
+  induction left generalizing i with
+  | zero =>
+    have eq := UInt64.toNat_inj.mp sum
+    subst i
+    refine ⟨fillReturnCost, fun f bound => ?_⟩
+    obtain ⟨d, rfl⟩ := Nat.exists_eq_add_of_le bound
+    rw [Nat.add_comm]
+    constructor
+    · unfold fillReturnCost
+      rw [fillLoop]
+      simp only [openF1, decide_eq_false (UInt64.lt_irrefl n)]
+      rfl
+    · simp only [«$block_fill_word_1$fuel», «$block_fill_word_3$fuel», decide_eq_false (UInt64.lt_irrefl n)]
+      rfl
+  | succ left ih =>
+    have lt : i < n := UInt64.lt_iff_toNat_lt.mpr (by omega)
+    obtain ⟨k, step⟩ := ih (i + 1) (by rw [successor lt]; omega)
+    refine ⟨k + fillPushCost, fun f bound => ?_⟩
+    obtain ⟨d, rfl⟩ := Nat.exists_eq_add_of_le bound
+    rw [Nat.add_right_comm]
+    constructor
+    · have next := (step (k + d + 2) (by omega)).1
+      rw [successor lt, Array.replicate_succ] at next
+      unfold fillPushCost
+      rw [fillLoop]
+      simp only [openF1, decide_eq_true lt]
+      exact next
+    · have next := (step (k + d) (by omega)).2
+      rw [successor lt, Array.replicate_succ] at next
+      simp only [«$block_fill_word_1$fuel», «$block_fill_word_2$fuel», «$block_fill_word_4$fuel», decide_eq_true lt]
+      exact next
+
+theorem fill_run (s : Words) (n v : UInt64) :
+    ∃ k, ∀ f, k ≤ f → fillCode f s n v = ((), Array.replicate n.toNat v) ∧
+      «fill_word$fuel» f s n v = some ((), Array.replicate n.toNat v) := by
+  obtain ⟨k, step⟩ := fill_loop 0 n v n.toNat (by simp)
+  refine ⟨k + fillCallCost, fun f bound => ?_⟩
+  constructor
+  · exact (step f (by omega)).1
+  · obtain ⟨d, rfl⟩ := Nat.exists_eq_add_of_le bound
+    rw [Nat.add_right_comm]
+    simp only [«fill_word$fuel», «$block_fill_word_0$fuel»]
+    exact (step (k + d) (by omega)).2
+
+inductive IndexPC where
+  | build (l : L)
+  | starts (i n total np : UInt64) (l : L)
+  | reset (i n : UInt64) (l : L)
+  | scan (l : L) (write : Bool)
+  | nodes (i n : UInt64) (l : L) (write : Bool)
+  | links (j size i n p base : UInt64) (l : L) (write : Bool)
+
+def indexCode : Nat → IndexPC → Unit × L
+  | 0, _ => default
+  | f + 1, pc =>
+    let scan := fun l w => indexCode f (.scan l w)
+    let starts := fun i n total np l => indexCode f (.starts i n total np l)
+    let reset := fun i n l => indexCode f (.reset i n l)
+    let nodes := fun i n l w => indexCode f (.nodes i n l w)
+    let links := fun j size i n p base l w => indexCode f (.links j size i n p base l w)
+    match pc with
+    | .build l => openR (fillCode f) scan starts l
+    | .starts i n total np l => openR1 (fillCode f) starts reset i n total np l
+    | .reset i n l => openR5 scan reset i n l
+    | .scan l write => openI nodes l write
+    | .nodes i n l write => openI1 nodes links i n l write
+    | .links j size i n p base l write => openI7 nodes links j size i n p base l write
+
+noncomputable def indexFuel (f : Nat) : IndexPC → Option (Unit × L)
+  | .build l => «reverse_index$fuel» f l
+  | .starts i n total np l => «$block_reverse_index_1$fuel» f i n total np l
+  | .reset i n l => «$block_reverse_index_5$fuel» f i n l
+  | .scan l write => «index_edges$fuel» f l write
+  | .nodes i n l write => «$block_index_edges_1$fuel» f i n l write
+  | .links j size i n p base l write => «$block_index_edges_7$fuel» f j size i n p base l write
+
+def IndexRuns (a : IndexPC) (v : L) : Prop :=
+  ∃ k, ∀ f, k ≤ f → indexCode f a = ((), v) ∧ indexFuel f a = some ((), v)
+
+structure Advances (a b : IndexPC) : Prop where
+  code : ∀ f, indexCode (f + 1) a = indexCode f b
+  proof : ∃ cost, ∀ f, indexFuel (f + cost) a = indexFuel f b
+
+theorem Advances.before {a b : IndexPC} {v : L} (step : Advances a b) (next : IndexRuns b v) :
+    IndexRuns a v := by
+  obtain ⟨k, run⟩ := next
+  obtain ⟨cost, shift⟩ := step.proof
+  refine ⟨k + cost + 1, fun f bound => ?_⟩
+  constructor
+  · obtain ⟨d, rfl⟩ := Nat.exists_eq_add_of_le bound
+    rw [Nat.add_right_comm, step.code]
+    exact (run _ (by omega)).1
+  · obtain ⟨d, rfl⟩ := Nat.exists_eq_add_of_le (Nat.le_trans (Nat.le_succ _) bound)
+    rw [Nat.add_right_comm, shift]
+    exact (run _ (by omega)).2
+
+end
+
+section
+
+abbrev nodeStride : UInt64 := 4
+
+def beginEdge (l : L) (p : UInt64) := sw l.nfirst (mul p nodeStride)
+def edgeCount (l : L) (p : UInt64) := sw l.nfirst (inc (mul p nodeStride))
+def child (l : L) (p j : UInt64) := edge_target l (add (beginEdge l p) j)
+
+def record (l : L) (write : Bool) (p q : UInt64) : L :=
+  let cursor := sw l.pcount q
+  { l with
+    pcount := (setw l.pcount q (inc cursor)).2
+    plist := if write then (setw l.plist cursor p).2 else l.plist }
+
+abbrev scanCost : Nat := 2
+abbrev nodeCost : Nat := 3
+abbrev skipCost : Nat := 5
+abbrev scannedCost : Nat := 2
+abbrev linkCost : Nat := 7
+abbrev absentCost : Nat := 5
+abbrev linksDoneCost : Nat := 4
+
+theorem scan_step (l : L) (w : Bool) : Advances (.scan l w) (.nodes 0 l.np l w) := by
+  refine ⟨fun _ => rfl, scanCost, fun f => ?_⟩
+  simp only [indexFuel, «index_edges$fuel», «$block_index_edges_0$fuel»]
+
+theorem node_step (l : L) (w : Bool) (p n : UInt64) (lt : p < n) (hit : sbool l.hasn p = true) :
+    Advances (.nodes p n l w) (.links 0 (edgeCount l p) p n p (beginEdge l p) l w) := by
+  refine ⟨fun f => ?_, nodeCost, fun f => ?_⟩
+  · rw [indexCode]
+    simp only [openI1, decide_eq_true lt, hit]
+    rfl
+  · simp only [indexFuel, «$block_index_edges_1$fuel», «$block_index_edges_2$fuel», «$block_index_edges_4$fuel», decide_eq_true lt, hit]
+    rfl
+
+theorem skip_node (l : L) (w : Bool) (p n : UInt64) (lt : p < n) (miss : sbool l.hasn p = false) :
+    Advances (.nodes p n l w) (.nodes (p + 1) n l w) := by
+  refine ⟨fun f => ?_, skipCost, fun f => ?_⟩
+  · rw [indexCode]
+    simp only [openI1, decide_eq_true lt, miss]
+    rfl
+  · simp only [indexFuel, «$block_index_edges_1$fuel», «$block_index_edges_2$fuel», «$block_index_edges_5$fuel», «$block_index_edges_6$fuel», «$block_index_edges_17$fuel», decide_eq_true lt, miss]
+    rfl
+
+theorem scan_done (l : L) (w : Bool) (n : UInt64) : IndexRuns (.nodes n n l w) l := by
+  refine ⟨scannedCost, fun f bound => ?_⟩
+  obtain ⟨d, rfl⟩ := Nat.exists_eq_add_of_le bound
+  rw [Nat.add_comm]
+  constructor
+  · unfold scannedCost
+    rw [indexCode]
+    simp only [openI1, decide_eq_false (UInt64.lt_irrefl n)]
+    rfl
+  · simp only [indexFuel, «$block_index_edges_1$fuel», «$block_index_edges_3$fuel», decide_eq_false (UInt64.lt_irrefl n)]
+    rfl
+
+theorem write_link (l : L) (w : Bool) (j count p n base q : UInt64) (lt : j < count)
+    (target : edge_target l (add base j) = q) (hit : q ≠ Vesper.none) :
+    Advances (.links j count p n p base l w)
+      (.links (j + 1) count p n p base (record l w p q) w) := by
+  refine ⟨fun f => ?_, linkCost, fun f => ?_⟩
+  · rw [indexCode]
+    cases w <;> simp only [openI7, decide_eq_true lt, target, bne_iff_ne.mpr hit] <;> rfl
+  · cases w <;> simp only [indexFuel, «$block_index_edges_7$fuel», «$block_index_edges_8$fuel», «$block_index_edges_10$fuel», «$block_index_edges_13$fuel», «$block_index_edges_14$fuel», «$block_index_edges_15$fuel», «$block_index_edges_12$fuel», «$block_index_edges_16$fuel»,
+      decide_eq_true lt, target, bne_iff_ne.mpr hit] <;> rfl
+
+theorem skip_link (l : L) (w : Bool) (j count p n base : UInt64) (lt : j < count)
+    (target : edge_target l (add base j) = Vesper.none) :
+    Advances (.links j count p n p base l w) (.links (j + 1) count p n p base l w) := by
+  refine ⟨fun f => ?_, absentCost, fun f => ?_⟩
+  · rw [indexCode]
+    simp only [openI7, decide_eq_true lt, target, bne_self_eq_false]
+    rfl
+  · simp only [indexFuel, «$block_index_edges_7$fuel», «$block_index_edges_8$fuel», «$block_index_edges_11$fuel», «$block_index_edges_12$fuel», «$block_index_edges_16$fuel»,
+      decide_eq_true lt, target, bne_self_eq_false]
+    rfl
+
+theorem links_done (l : L) (w : Bool) (count p n base : UInt64) :
+    Advances (.links count count p n p base l w) (.nodes (p + 1) n l w) := by
+  refine ⟨fun f => ?_, linksDoneCost, fun f => ?_⟩
+  · rw [indexCode]
+    simp only [openI7, decide_eq_false (UInt64.lt_irrefl count)]
+    rfl
+  · simp only [indexFuel, «$block_index_edges_7$fuel», «$block_index_edges_9$fuel», «$block_index_edges_6$fuel», «$block_index_edges_17$fuel», decide_eq_false (UInt64.lt_irrefl count)]
+    rfl
+
+end
+
+section
+
+abbrev Visits := List (UInt64 × UInt64)
+
+-- Strip only the reverse-index scratch. The immutable input still
+-- includes every selected dependency, name, target and capability row.
+def forward (l : L) : L := { l with pcount := #[], pstart := #[], plist := #[] }
+
+def targets (b : L) (p : UInt64) : Nat → Visits
+  | 0 => []
+  | j + 1 =>
+    let q := child b p j.toUInt64
+    targets b p j ++ if q = Vesper.none then [] else [(p, q)]
+
+def visits (b : L) : Nat → Visits
+  | 0 => []
+  | i + 1 =>
+    let p := i.toUInt64
+    visits b i ++ if sbool b.hasn p then targets b p (edgeCount b p).toNat else []
+
+def replay (w : Bool) (l : L) (xs : Visits) : L :=
+  xs.foldl (fun state edge => record state w edge.1 edge.2) l
+
+theorem replay_append (w : Bool) (l : L) (xs ys : Visits) :
+    replay w l (xs ++ ys) = replay w (replay w l xs) ys := List.foldl_append
+
+theorem replay_preserves (w : Bool) (l : L) (xs : Visits) :
+    forward (replay w l xs) = forward l := by
+  induction xs generalizing l with
+  | nil => rfl
+  | cons e xs ih => exact ih (record l w e.1 e.2)
+
+theorem replay_starts (w : Bool) (l : L) (xs : Visits) :
+    (replay w l xs).pstart = l.pstart := by
+  induction xs generalizing l with
+  | nil => rfl
+  | cons e xs ih => exact ih (record l w e.1 e.2)
+
+variable {b l : L} {i p : UInt64}
+
+theorem same_target (same : forward l = forward b) (e : UInt64) :
+    edge_target l e = edge_target b e := by
+  change edge_target (forward l) e = edge_target (forward b) e
+  rw [same]
+
+theorem row_scan (w : Bool) (same : forward l = forward b)
+    (left : Nat) (endAt : i.toNat + left = (edgeCount b p).toNat) (out : L)
+    (next : IndexRuns (.nodes (p + 1) b.np (replay w l (targets b p (edgeCount b p).toNat)) w) out) :
+    IndexRuns (.links i (edgeCount b p) p b.np p (beginEdge b p)
+      (replay w l (targets b p i.toNat)) w) out := by
+  induction left generalizing i with
+  | zero =>
+    have eq := UInt64.toNat_inj.mp endAt
+    subst i
+    exact (links_done _ _ _ _ _ _).before next
+  | succ left ih =>
+    have lt := UInt64.lt_iff_toNat_lt.mpr (show i.toNat < (edgeCount b p).toNat by omega)
+    have run := ih (i := i + 1) (by rw [successor lt]; omega)
+    have read : edge_target (replay w l (targets b p i.toNat)) (add (beginEdge b p) i) =
+        child b p i := same_target ((replay_preserves _ _ _).trans same) _
+    rw [successor lt, targets, replay_append] at run
+    have index : i.toNat.toUInt64 = i := UInt64.ofNat_toNat
+    simp only [index] at run
+    by_cases absent : child b p i = Vesper.none
+    · rw [ite_eq_left absent] at run
+      exact (skip_link _ _ _ _ _ _ _ lt (read.trans absent)).before run
+    · rw [ite_eq_right absent] at run
+      exact (write_link _ _ _ _ _ _ _ _ lt read absent).before run
+
+theorem all_rows (w : Bool) (same : forward l = forward b) (left : Nat)
+    (endAt : i.toNat + left = b.np.toNat) :
+    IndexRuns (.nodes i b.np (replay w l (visits b i.toNat)) w)
+      (replay w l (visits b b.np.toNat)) := by
+  induction left generalizing i with
+  | zero =>
+    have eq := UInt64.toNat_inj.mp endAt
+    subst i
+    exact scan_done _ _ _
+  | succ left ih =>
+    have lt := UInt64.lt_iff_toNat_lt.mpr (show i.toNat < b.np.toNat by omega)
+    have run := ih (i := i + 1) (by rw [successor lt]; omega)
+    have input := (replay_preserves w l (visits b i.toNat)).trans same
+    have index : i.toNat.toUInt64 = i := UInt64.ofNat_toNat
+    rw [successor lt, visits, replay_append] at run
+    simp only [index] at run
+    have flag := congrArg (fun state => sbool state.hasn i) input
+    change sbool (replay w l (visits b i.toNat)).hasn i = sbool b.hasn i at flag
+    by_cases active : sbool b.hasn i = true
+    · rw [ite_eq_left active] at run
+      apply (node_step _ _ _ _ lt (flag.trans active)).before
+      have beginEq := congrArg (fun state => beginEdge state i) input
+      have sizeEq := congrArg (fun state => edgeCount state i) input
+      change beginEdge (replay w l (visits b i.toNat)) i = beginEdge b i at beginEq
+      change edgeCount (replay w l (visits b i.toNat)) i = edgeCount b i at sizeEq
+      rw [beginEq, sizeEq]
+      exact row_scan (i := 0) w input (edgeCount b i).toNat (by simp) _ run
+    · rw [ite_eq_right active] at run
+      exact (skip_node _ _ _ _ lt (flag.trans (Bool.eq_false_iff.mpr active))).before run
+
+def edges (b : L) := visits b b.np.toNat
+
+theorem edge_pass (w : Bool) (same : forward l = forward b) :
+    IndexRuns (.scan l w) (replay w l (edges b)) := by
+  apply (scan_step _ _).before
+  have width := congrArg L.np same
+  change l.np = b.np at width
+  rw [width]
+  exact all_rows (i := 0) w same b.np.toNat (by simp)
+
+end
+
+section
+
+def parents (xs : Visits) (q : UInt64) : List UInt64 :=
+  xs.filterMap fun e => if e.2 = q then some e.1 else Option.none
+
+def offset (xs : Visits) (i : Nat) := (xs.filter fun e => decide (e.2.toNat < i)).length
+
+theorem parents_append (xs ys : Visits) (q : UInt64) :
+    parents (xs ++ ys) q = parents xs q ++ parents ys q := List.filterMap_append
+
+theorem parents_mem (xs : Visits) (p q : UInt64) :
+    p ∈ parents xs q ↔ (p, q) ∈ xs := by
+  induction xs with
+  | nil => simp [parents]
+  | cons head tail ih =>
+    obtain ⟨a, b⟩ := head
+    unfold parents at ih ⊢
+    by_cases eq : b = q
+    · subst b
+      simp [ih]
+    · simp [eq, Ne.symm eq, ih]
+
+theorem offset_zero (xs : Visits) : offset xs 0 = 0 := by simp [offset]
+
+theorem offset_bound (xs : Visits) (i : Nat) : offset xs i ≤ xs.length :=
+  List.length_filter_le _ _
+
+theorem offset_mono (xs : Visits) {i j : Nat} (le : i ≤ j) : offset xs i ≤ offset xs j := by
+  induction xs with
+  | nil => exact Nat.le_refl _
+  | cons e xs ih =>
+    unfold offset at ih ⊢
+    simp only [List.filter_cons, decide_eq_true_iff]
+    split <;> split <;> simp_all only [List.length_cons] <;> omega
+
+theorem offset_step (xs : Visits) (q : UInt64) :
+    offset xs (q.toNat + 1) = offset xs q.toNat + (parents xs q).length := by
+  induction xs with
+  | nil => rfl
+  | cons e xs ih =>
+    unfold offset parents at ih ⊢
+    simp only [List.filter_cons, decide_eq_true_iff, List.filterMap_cons]
+    by_cases eq : e.2 = q
+    · rw [eq]
+      simp [ih, Nat.add_assoc]
+    · have ne := mt UInt64.toNat_inj.mp eq
+      rw [ite_eq_right eq]
+      split <;> split <;> simp_all only [List.length_cons] <;> omega
+
+theorem offset_end (xs : Visits) (n : UInt64)
+    (inside : ∀ p q, (p, q) ∈ xs → q < n) : offset xs n.toNat = xs.length := by
+  unfold offset
+  have eq : xs.filter (fun e => decide (e.2.toNat < n.toNat)) = xs := by
+    apply List.filter_eq_self.mpr
+    intro e mem
+    exact decide_eq_true (UInt64.lt_iff_toNat_lt.mp (inside e.1 e.2 mem))
+  rw [eq]
+
+def cursors (n : UInt64) (origin : UInt64 → Nat) (xs : Visits) (l : L) : Prop :=
+  l.pcount.size = n.toNat ∧ ∀ q, q < n →
+    (sw l.pcount q).toNat = origin q + (parents xs q).length
+
+theorem setw_size (s : Words) (i v : UInt64) : (setw s i v).2.size = s.size :=
+  Array.size_setIfInBounds
+
+theorem setw_get (s : Words) (i v : UInt64) (k : Nat) (fit : i.toNat < s.size) :
+    (setw s i v).2[k]? = if i.toNat = k then some v else s[k]? := by
+  change (s.setIfInBounds i.toNat v)[k]? = _
+  rw [Array.getElem?_setIfInBounds, ite_eq_left fit]
+
+theorem setw_read (s : Words) (i v q : UInt64) (fit : i.toNat < s.size) :
+    sw (setw s i v).2 q = if i = q then v else sw s q := by
+  rw [word_read, word_read, setw_get _ _ _ _ fit]
+  simp only [UInt64.toNat_inj]
+  split <;> rfl
+
+variable {l b : L} {n p q : UInt64} {xs : Visits} {base : UInt64 → Nat}
+
+theorem increment (bounded : (sw l.pcount q).toNat + 1 < UInt64.size) :
+    (inc (sw l.pcount q)).toNat = (sw l.pcount q).toNat + 1 := by
+  change (sw l.pcount q + 1).toNat = _
+  rw [UInt64.toNat_add, UInt64.toNat_one, Nat.mod_eq_of_lt bounded]
+
+theorem record_cursors (cur : cursors n base xs l) (w : Bool) (p : UInt64) (inside : q < n)
+    (bounded : (sw l.pcount q).toNat + 1 < UInt64.size) :
+    cursors n base (xs ++ [(p, q)]) (record l w p q) := by
+  refine ⟨(setw_size _ _ _).trans cur.1, fun r lt => ?_⟩
+  have fit : q.toNat < l.pcount.size := by rw [cur.1]; exact UInt64.lt_iff_toNat_lt.mp inside
+  simp only [record, setw_read _ _ _ _ fit, parents_append, List.length_append]
+  by_cases eq : q = r
+  · subst r
+    rw [ite_eq_left rfl, increment bounded, cur.2 _ inside]
+    simp [parents, Nat.add_assoc]
+  · rw [ite_eq_right eq, cur.2 _ lt]
+    simp [parents, eq]
+
+structure Fits (b : L) : Prop where
+  size : (edges b).length < UInt64.size
+  nodes : ∀ p q, (p, q) ∈ edges b → active b p ∧ active b q
+
+def zeroCounts (b : L) : L := { b with pcount := Array.replicate b.np.toNat 0 }
+
+def counted (b : L) := replay false (zeroCounts b) (edges b)
+
+theorem count_pass (fit : Fits b) : cursors b.np (fun _ => 0) (edges b) (counted b) := by
+  have start : cursors b.np (fun _ => 0) [] (zeroCounts b) := by
+    refine ⟨by simp [zeroCounts], fun q lt => ?_⟩
+    simp [word_read, zeroCounts, UInt64.lt_iff_toNat_lt.mp lt, parents]
+  suffices ∀ rest xs l, xs ++ rest = edges b → cursors b.np (fun _ => 0) xs l →
+      cursors b.np (fun _ => 0) (edges b) (replay false l rest) from
+    this (edges b) [] _ rfl start
+  intro rest
+  induction rest with
+  | nil =>
+    intro xs l split cur
+    rw [List.append_nil] at split
+    subst xs
+    exact cur
+  | cons e tail ih =>
+    obtain ⟨p, q⟩ := e
+    intro xs l split cur
+    have inside := (fit.nodes p q (by rw [← split]; simp)).2.1
+    have bound : (sw l.pcount q).toNat + 1 < UInt64.size := by
+      simp only [cur.2 _ inside, Nat.zero_add]
+      have size := fit.size
+      rw [← split, List.length_append, List.length_cons] at size
+      have less : (parents xs q).length ≤ xs.length := List.length_filterMap_le _ _
+      omega
+    exact ih (xs ++ [(p, q)]) _ (by simpa using split) (record_cursors cur false p inside bound)
+
+end
+
+section
+
+def startNext (l : L) (total : UInt64) : L := { l with pstart := l.pstart.push total }
+
+def allocate (l : L) (total : UInt64) : L :=
+  { startNext l total with plist := Array.replicate total.toNat 0 }
+
+def resetAt (l : L) (i : UInt64) : L :=
+  { l with pcount := (setw l.pcount i (sw l.pstart i)).2 }
+
+abbrev startsCost : Nat := 3
+abbrev resetCost : Nat := 3
+abbrev buildCost : Nat := 2
+abbrev allocateCost : Nat := 2
+abbrev writeCost : Nat := 2
+
+theorem start_step (l : L) (i n total : UInt64) (lt : i < n) :
+    Advances (.starts i n total n l)
+      (.starts (i + 1) n (add total (sw l.pcount i)) n (startNext l total)) := by
+  refine ⟨fun f => ?_, startsCost, fun f => ?_⟩
+  · rw [indexCode]
+    simp only [openR1, decide_eq_true lt]
+    rfl
+  · simp only [indexFuel, «$block_reverse_index_1$fuel», «$block_reverse_index_2$fuel», «$block_reverse_index_4$fuel», decide_eq_true lt]
+    rfl
+
+theorem reset_step (l : L) (i n : UInt64) (lt : i < n) :
+    Advances (.reset i n l) (.reset (i + 1) n (resetAt l i)) := by
+  refine ⟨fun f => ?_, resetCost, fun f => ?_⟩
+  · rw [indexCode]
+    simp only [openR5, decide_eq_true lt]
+    rfl
+  · simp only [indexFuel, «$block_reverse_index_5$fuel», «$block_reverse_index_6$fuel», «$block_reverse_index_8$fuel», decide_eq_true lt]
+    rfl
+
+variable {b l out : L} {n total : UInt64}
+
+theorem reset_done (run : IndexRuns (.scan l true) out) (n : UInt64) :
+    IndexRuns (.reset n n l) out := by
+  obtain ⟨k, next⟩ := run
+  refine ⟨k + writeCost, fun f bound => ?_⟩
+  obtain ⟨d, rfl⟩ := Nat.exists_eq_add_of_le bound
+  rw [Nat.add_right_comm]
+  have code := (next (k + d + 1) (by omega)).1
+  have proof := (next (k + d) (by omega)).2
+  unfold writeCost
+  constructor
+  · rw [indexCode]
+    simp only [openR5, decide_eq_false (UInt64.lt_irrefl n), code]
+    rfl
+  · simp only [indexFuel] at proof
+    simp only [indexFuel, «$block_reverse_index_5$fuel», «$block_reverse_index_7$fuel», decide_eq_false (UInt64.lt_irrefl n), proof]
+    rfl
+
+theorem start_done (run : IndexRuns (.reset 0 n (allocate l total)) out) :
+    IndexRuns (.starts n n total n l) out := by
+  obtain ⟨k, next⟩ := run
+  obtain ⟨j, cleared⟩ := fill_run l.plist total 0
+  refine ⟨k + j + allocateCost, fun f bound => ?_⟩
+  obtain ⟨d, rfl⟩ := Nat.exists_eq_add_of_le bound
+  rw [Nat.add_right_comm]
+  let t := k + j + d
+  have code := (cleared (t + 1) (by unfold t; omega)).1
+  have proof := (cleared t (by unfold t; omega)).2
+  unfold t at code proof
+  unfold allocateCost
+  constructor
+  · rw [indexCode]
+    simp only [openR1, decide_eq_false (UInt64.lt_irrefl n), code]
+    exact (next (t + 1) (by unfold t; omega)).1
+  · simp only [indexFuel, «$block_reverse_index_1$fuel», «$block_reverse_index_3$fuel», decide_eq_false (UInt64.lt_irrefl n), proof]
+    exact (next t (by unfold t; omega)).2
+
+theorem build_start (run : IndexRuns (.starts 0 b.np 0 b.np { counted b with pstart := #[] }) out) :
+    IndexRuns (.build b) out := by
+  obtain ⟨k, next⟩ := run
+  obtain ⟨j, cleared⟩ := fill_run b.pcount b.np 0
+  obtain ⟨i, pass⟩ := edge_pass (l := zeroCounts b) (b := b) false rfl
+  refine ⟨k + j + i + buildCost, fun f bound => ?_⟩
+  obtain ⟨d, rfl⟩ := Nat.exists_eq_add_of_le bound
+  rw [Nat.add_right_comm]
+  let t := k + j + i + d
+  have fill := (cleared (t + 1) (by unfold t; omega)).1
+  have fillProof := (cleared t (by unfold t; omega)).2
+  have scan := (pass (t + 1) (by unfold t; omega)).1
+  have scanProof := (pass t (by unfold t; omega)).2
+  unfold t at fill fillProof scan scanProof
+  unfold buildCost
+  constructor
+  · rw [indexCode]
+    simp only [openR, fill, zeroCounts] at scan ⊢
+    rw [scan]
+    exact (next (t + 1) (by unfold t; omega)).1
+  · simp only [indexFuel, zeroCounts] at scanProof
+    simp only [indexFuel, «reverse_index$fuel», «$block_reverse_index_0$fuel», fillProof, Option.bind_eq_bind, Option.bind_some, scanProof]
+    exact (next t (by unfold t; omega)).2
+
+end
+
+section
+
+abbrev origin (b : L) (q : UInt64) := offset (edges b) q.toNat
+
+def Starts (b : L) (s : Words) : Prop :=
+  ∀ k, k < s.size → s[k]? = some (offset (edges b) k).toUInt64
+
+structure Ranges (b l : L) : Prop where
+  source : forward l = forward b
+  counts : l.pcount.size = b.np.toNat
+  size : l.pstart.size = b.np.toNat + 1
+  starts : Starts b l.pstart
+  room : l.plist.size = (edges b).length
+
+variable {b l : L} {i total : UInt64}
+
+theorem starts_push {s : Words} (starts : Starts b s) (atEnd : total.toNat = offset (edges b) s.size) :
+    Starts b (s.push total) := by
+  intro k lt
+  rw [Array.size_push] at lt
+  rw [Array.getElem?_push]
+  split
+  · rename_i same
+    rw [same, ← atEnd]
+    exact congrArg some UInt64.ofNat_toNat.symm
+  · exact starts _ (by omega)
+
+theorem ranges_run (fit : Fits b) (same : forward l = forward b)
+    (cur : cursors b.np (fun _ => 0) (edges b) l)
+    (starts : Starts b l.pstart) (size : l.pstart.size = i.toNat)
+    (atEnd : total.toNat = origin b i) (left : Nat) (endAt : i.toNat + left = b.np.toNat) :
+    ∃ v, Ranges b v ∧ ∀ out, IndexRuns (.reset 0 b.np v) out →
+      IndexRuns (.starts i b.np total b.np l) out := by
+  induction left generalizing i l total with
+  | zero =>
+    have eq := UInt64.toNat_inj.mp endAt
+    subst i
+    have complete : total.toNat = (edges b).length := atEnd.trans
+      (offset_end _ b.np (fun p q mem => (fit.nodes p q mem).2.1))
+    refine ⟨allocate l total, ⟨same, cur.1, ?_, ?_, ?_⟩, fun _ => start_done⟩
+    · simp [allocate, startNext, size]
+    · exact starts_push starts (by rw [size]; exact atEnd)
+    · simp [allocate, complete]
+  | succ left ih =>
+    have lt := UInt64.lt_iff_toNat_lt.mpr (show i.toNat < b.np.toNat by omega)
+    have next : (add total (sw l.pcount i)).toNat = origin b (i + 1) := by
+      have bound := Nat.lt_of_le_of_lt (offset_bound (edges b) (i.toNat + 1)) fit.size
+      change (total + sw l.pcount i).toNat = _
+      unfold origin at atEnd ⊢
+      rw [UInt64.toNat_add, atEnd, cur.2 i lt, Nat.zero_add, successor lt, ← offset_step]
+      exact Nat.mod_eq_of_lt bound
+    have nextStarts := starts_push starts (total := total) (by rw [size]; exact atEnd)
+    have nextSize : (l.pstart.push total).size = (i + 1).toNat := by
+      rw [Array.size_push, size, successor lt]
+    obtain ⟨v, ready, run⟩ := ih (l := startNext l total) same cur nextStarts nextSize next
+      (by rw [successor lt]; omega)
+    exact ⟨v, ready, fun out later => (start_step _ _ _ _ lt).before (run out later)⟩
+
+theorem start_read (fit : Fits b) (layout : Ranges b l) (inRange : i ≤ b.np) :
+    (sw l.pstart i).toNat = origin b i := by
+  have inside : i.toNat < l.pstart.size := by
+    rw [layout.size]
+    exact Nat.lt_succ_of_le (UInt64.le_iff_toNat_le.mp inRange)
+  rw [word_read, layout.starts _ inside]
+  exact Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (offset_bound _ _) fit.size)
+
+theorem reset_run (fit : Fits b) (layout : Ranges b l)
+    (before : ∀ r, r < i → (sw l.pcount r).toNat = origin b r)
+    (left : Nat) (endAt : i.toNat + left = b.np.toNat) :
+    ∃ v, Ranges b v ∧ cursors b.np (origin b) [] v ∧ ∀ out, IndexRuns (.scan v true) out →
+      IndexRuns (.reset i b.np l) out := by
+  induction left generalizing i l with
+  | zero =>
+    have eq := UInt64.toNat_inj.mp endAt
+    subst i
+    exact ⟨l, layout, ⟨layout.counts, fun q lt => by simpa [parents] using before q lt⟩,
+      fun _ run => reset_done run _⟩
+  | succ left ih =>
+    have lt := UInt64.lt_iff_toNat_lt.mpr (show i.toNat < b.np.toNat by omega)
+    have shift := successor lt
+    have room : i.toNat < l.pcount.size := by rw [layout.counts]; omega
+    have next : Ranges b (resetAt l i) :=
+      ⟨layout.source, (setw_size _ _ _).trans layout.counts, layout.size, layout.starts, layout.room⟩
+    have extended : ∀ r, r < i + 1 → (sw (resetAt l i).pcount r).toNat = origin b r := by
+      intro r earlier
+      rw [resetAt, setw_read _ _ _ _ room]
+      split
+      · rename_i eq
+        subst r
+        exact start_read fit layout (UInt64.le_of_lt lt)
+      · rename_i ne
+        rw [← UInt64.toNat_inj] at ne
+        rw [UInt64.lt_iff_toNat_lt] at earlier
+        exact before _ (UInt64.lt_iff_toNat_lt.mpr (by omega))
+    obtain ⟨v, good, cur, run⟩ := ih next extended (by omega)
+    exact ⟨v, good, cur, fun out later => (reset_step _ _ _ lt).before (run out later)⟩
+
+theorem index_ready (fit : Fits b) :
+    ∃ v, Ranges b v ∧ cursors b.np (origin b) [] v ∧ ∀ out, IndexRuns (.scan v true) out →
+      IndexRuns (.build b) out := by
+  have same : forward (counted b) = forward b :=
+    (replay_preserves false (zeroCounts b) (edges b)).trans rfl
+  obtain ⟨l, layout, run⟩ := ranges_run (l := { counted b with pstart := #[] }) (i := 0) (total := 0)
+    fit same (count_pass fit) (by simp [Starts]) rfl (by simp [origin, offset_zero]) b.np.toNat (by simp)
+  obtain ⟨v, good, cur, resume⟩ := reset_run (i := 0) fit layout (by simp) b.np.toNat (by simp)
+  exact ⟨v, good, cur, fun out later => build_start (run out (resume out later))⟩
+
+end
+
+section
+
+-- The parent column retains duplicates and source order within each
+-- target's interval. Thus membership follows without any sorting premise.
+def Saved (b l : L) (xs : Visits) : Prop :=
+  ∀ q k, k < (parents xs q).length → l.plist[origin b q + k]? = (parents xs q)[k]?
+
+variable {b l : L} {xs rest : Visits} {p q : UInt64}
+
+theorem location (b : L) (q : UInt64) (k : Nat) (lt : k < (parents (edges b) q).length) :
+    origin b q + k < offset (edges b) (q.toNat + 1) := by
+  rw [offset_step]
+  exact Nat.add_lt_add_left lt _
+
+theorem separate_slots (b : L) (q r : UInt64) (k j : Nat)
+    (one : k < (parents (edges b) q).length) (two : j < (parents (edges b) r).length)
+    (same : origin b q + k = origin b r + j) : q = r ∧ k = j := by
+  rcases Nat.lt_trichotomy q.toNat r.toNat with lt | eq | gt
+  · have before : origin b q + k < origin b r := Nat.lt_of_lt_of_le
+      (location b q k one) (offset_mono _ lt)
+    omega
+  · have eq' := UInt64.toNat_inj.mp eq
+    subst r
+    exact ⟨rfl, Nat.add_left_cancel same⟩
+  · have before : origin b r + j < origin b q := Nat.lt_of_lt_of_le
+      (location b r j two) (offset_mono _ gt)
+    omega
+
+theorem saved_next (fit : Fits b) (layout : Ranges b l) (cur : cursors b.np (origin b) xs l)
+    (saved : Saved b l xs) (whole : xs ++ (p, q) :: rest = edges b) :
+    Ranges b (record l true p q) ∧
+    cursors b.np (origin b) (xs ++ [(p, q)]) (record l true p q) ∧
+    Saved b (record l true p q) (xs ++ [(p, q)]) := by
+  have inside := (fit.nodes p q (by rw [← whole]; simp)).2.1
+  have slot : (parents xs q).length < (parents (edges b) q).length := by
+    rw [← whole, parents_append, List.length_append]
+    simp [parents]
+  have addr := cur.2 _ inside
+  have allocated : (sw l.pcount q).toNat < (edges b).length := by
+    rw [addr]
+    exact Nat.lt_of_lt_of_le (location b q _ slot) (offset_bound _ _)
+  have within : (sw l.pcount q).toNat < l.plist.size := by rwa [layout.room]
+  have bound := Nat.lt_of_le_of_lt (Nat.succ_le_of_lt allocated) fit.size
+  refine ⟨⟨layout.source, (setw_size _ _ _).trans layout.counts, layout.size, layout.starts,
+    (setw_size _ _ _).trans layout.room⟩, record_cursors cur true p inside bound, ?_⟩
+  intro r k lt
+  have total : k < (parents (edges b) r).length := by
+    have suffix : (xs ++ [(p, q)]) ++ rest = edges b := by simpa using whole
+    rw [← suffix, parents_append, List.length_append]
+    exact Nat.lt_of_lt_of_le lt (Nat.le_add_right _ _)
+  simp only [record, ite_true, setw_get _ _ _ _ within, addr, parents_append]
+  rw [parents_append, List.length_append] at lt
+  by_cases earlier : k < (parents xs r).length
+  · rw [List.getElem?_append_left earlier]
+    have ne : origin b q + (parents xs q).length ≠ origin b r + k := by
+      intro eq
+      obtain ⟨rfl, equal⟩ := separate_slots b q r _ _ slot total eq
+      omega
+    rw [ite_eq_right ne]
+    exact saved r k earlier
+  · by_cases eq : q = r
+    · subst r
+      have one : parents [(p, q)] q = [p] := by simp [parents]
+      rw [one, List.length_singleton] at lt
+      have equal : k = (parents xs q).length := by omega
+      rw [equal, one, List.getElem?_append_right (Nat.le_refl _), Nat.sub_self, ite_eq_left rfl]
+      rfl
+    · have empty : parents [(p, q)] r = [] := by simp [parents, eq]
+      rw [empty, List.length_nil, Nat.add_zero] at lt
+      exact (earlier lt).elim
+
+theorem stored (fit : Fits b) (layout : Ranges b l)
+    (cur : cursors b.np (origin b) xs l) (saved : Saved b l xs) (whole : xs ++ rest = edges b) :
+    Ranges b (replay true l rest) ∧ Saved b (replay true l rest) (edges b) := by
+  induction rest generalizing l xs with
+  | nil =>
+    rw [List.append_nil] at whole
+    subst xs
+    exact ⟨layout, saved⟩
+  | cons e tail ih =>
+    obtain ⟨p, q⟩ := e
+    obtain ⟨next, cursor, inserted⟩ := saved_next fit layout cur saved whole
+    exact ih next cursor inserted (by simpa using whole)
+
+theorem emitted_index (fit : Fits b) :
+    ∃ l, IndexRuns (.build b) l ∧ Ranges b l ∧ Saved b l (edges b) := by
+  obtain ⟨v, layout, cur, run⟩ := index_ready fit
+  exact ⟨replay true v (edges b), run _ (edge_pass _ layout.source),
+    stored (rest := edges b) fit layout cur (by simp [Saved, parents]) rfl⟩
+
+end
+
+section
+
+variable {b l : L} {p q : UInt64}
+
+theorem ranges_bounds (fit : Fits b) (layout : Ranges b l) (aq : active b q) :
+    (first l q).toNat = origin b q ∧
+    (limit l q).toNat = origin b q + (parents (edges b) q).length := by
+  have step : (inc q).toNat = q.toNat + 1 := successor aq.1
+  have next : inc q ≤ b.np := by
+    rw [UInt64.le_iff_toNat_le, step]
+    exact UInt64.lt_iff_toNat_lt.mp aq.1
+  refine ⟨start_read fit layout (UInt64.le_of_lt aq.1), ?_⟩
+  unfold limit
+  rw [start_read fit layout next, origin, step, offset_step]
+
+theorem ranges_mem (fit : Fits b) (layout : Ranges b l) (saved : Saved b l (edges b))
+    (aq : active b q) :
+    (∃ j, range l q j ∧ sw l.plist j = p) ↔ (p, q) ∈ edges b := by
+  obtain ⟨lo, hi⟩ := ranges_bounds fit layout aq
+  rw [← parents_mem, List.mem_iff_getElem?]
+  constructor
+  · rintro ⟨j, ⟨lower, upper⟩, eq⟩
+    rw [UInt64.le_iff_toNat_le, lo] at lower
+    rw [UInt64.lt_iff_toNat_lt, hi] at upper
+    let k := j.toNat - origin b q
+    have less : k < (parents (edges b) q).length := by unfold k; omega
+    refine ⟨k, ?_⟩
+    have value := saved q k less
+    rw [show origin b q + k = j.toNat by unfold k; omega] at value
+    rw [word_read, value, List.getElem?_eq_getElem less] at eq
+    rw [List.getElem?_eq_getElem less]
+    exact congrArg some eq
+  · rintro ⟨k, hit⟩
+    have less := (List.getElem?_eq_some_iff.mp hit).choose
+    have fitWord : origin b q + k < UInt64.size :=
+      Nat.lt_of_lt_of_le (location b q k less)
+        (Nat.le_trans (offset_bound _ _) (Nat.le_of_lt fit.size))
+    let j := (origin b q + k).toUInt64
+    have pos : j.toNat = origin b q + k := Nat.mod_eq_of_lt fitWord
+    refine ⟨j, ⟨?_, ?_⟩, ?_⟩
+    · rw [UInt64.le_iff_toNat_le, lo, pos]
+      omega
+    · rw [UInt64.lt_iff_toNat_lt, hi, pos]
+      omega
+    · rw [word_read, pos, saved q k less, hit]
+      rfl
+
+theorem same_active (layout : Ranges b l) : active l q ↔ active b q := by
+  change active (forward l) q ↔ active (forward b) q
+  rw [layout.source]
+
+theorem same_row (layout : Ranges b l) (p c : UInt64) : row l l p c ↔ row b b p c := by
+  change row (forward l) (forward l) p c ↔ row (forward b) (forward b) p c
+  rw [layout.source]
+
+structure Packed (g : Network) (b : L) : Prop where
+  capacity : budget b < UInt64.size
+  rows : b.rrow.size = b.np.toNat * b.nc.toNat
+  flags : b.queued.size = b.np.toNat
+  clear : ∀ p, active b p → sbool b.queued p = false
+  direct : ∀ p c, g.direct p c ↔ row b b p c
+  edgesFit : Fits b
+  edge : ∀ p q, g.edge p q ↔ (p, q) ∈ edges b
+
+theorem indexed_input {g : Network} (packed : Packed g b) (layout : Ranges b l)
+    (saved : Saved b l (edges b)) : Input g l := by
+  have fits := packed.edgesFit
+  have np := congrArg L.np layout.source
+  have nc := congrArg L.nc layout.source
+  have rowEq := congrArg L.rrow layout.source
+  have flags := congrArg L.queued layout.source
+  change l.np = b.np at np
+  change l.nc = b.nc at nc
+  change l.rrow = b.rrow at rowEq
+  change l.queued = b.queued at flags
+  constructor
+  · rw [np, nc]; exact packed.capacity
+  · rw [np, nc, rowEq]; exact packed.rows
+  · rw [np, flags]; exact packed.flags
+  · intro p ap
+    rw [flags]
+    exact packed.clear p ((same_active layout).mp ap)
+  · exact fun p c => (packed.direct p c).trans (same_row layout p c).symm
+  · intro q aq
+    have activeQ := (same_active layout).mp aq
+    change (q + 1).toNat < _
+    rw [successor activeQ.1, layout.size]
+    exact Nat.succ_lt_succ (UInt64.lt_iff_toNat_lt.mp activeQ.1)
+  · intro q aq
+    obtain ⟨lo, hi⟩ := ranges_bounds fits layout ((same_active layout).mp aq)
+    rw [UInt64.le_iff_toNat_le, lo, hi]
+    exact Nat.le_add_right _ _
+  · intro q aq
+    have hi := (ranges_bounds fits layout ((same_active layout).mp aq)).2
+    rw [hi, layout.room, origin, ← offset_step]
+    exact offset_bound _ _
+  · intro q j aq range
+    have found := (ranges_mem (p := sw l.plist j) fits layout saved ((same_active layout).mp aq)).mp
+      ⟨j, range, rfl⟩
+    exact (same_active layout).mpr (fits.nodes _ _ found).1
+  · intro p q
+    rw [packed.edge, same_active layout]
+    constructor
+    · intro mem
+      have activeQ := (fits.nodes _ _ mem).2
+      exact ⟨activeQ, (ranges_mem fits layout saved activeQ).mpr mem⟩
+    · rintro ⟨activeQ, found⟩
+      exact (ranges_mem fits layout saved activeQ).mp found
+
+end
+
+section
+
+variable {b l : L} {p q j : UInt64}
+
+theorem targets_mem (b : L) (p r q : UInt64) (n : Nat) (small : n ≤ (edgeCount b p).toNat) :
+    (r, q) ∈ targets b p n ↔
+      r = p ∧ ∃ j : UInt64, j.toNat < n ∧ child b p j = q ∧ q ≠ Vesper.none := by
+  induction n with
+  | zero => simp [targets]
+  | succ n ih =>
+    have fitting : n.toUInt64.toNat = n :=
+      Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le (Nat.lt_of_succ_le small)
+        (Nat.le_of_lt (UInt64.toNat_lt _)))
+    rw [targets, List.mem_append, ih (Nat.le_of_succ_le small)]
+    constructor
+    · rintro (⟨eq, j, lt, hit, live⟩ | last)
+      · exact ⟨eq, j, Nat.lt_succ_of_lt lt, hit, live⟩
+      · split at last
+        · contradiction
+        · rename_i ne
+          cases List.mem_singleton.mp last
+          exact ⟨rfl, n.toUInt64, by omega, rfl, ne⟩
+    · rintro ⟨rfl, j, lt, hit, live⟩
+      by_cases eq : j.toNat = n
+      · have same := UInt64.toNat_inj.mp (eq.trans fitting.symm)
+        subst j
+        exact Or.inr (by simp [hit, live])
+      · exact Or.inl ⟨rfl, j, by omega, hit, live⟩
+
+theorem visits_mem (b : L) (p q : UInt64) (n : Nat) (small : n ≤ b.np.toNat) :
+    (p, q) ∈ visits b n ↔ p.toNat < n ∧ sbool b.hasn p = true ∧
+      ∃ j, j < edgeCount b p ∧ child b p j = q ∧ q ≠ Vesper.none := by
+  induction n with
+  | zero => simp [visits]
+  | succ n ih =>
+    have fitting : n.toUInt64.toNat = n :=
+      Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le (Nat.lt_of_succ_le small)
+        (Nat.le_of_lt (UInt64.toNat_lt _)))
+    rw [visits, List.mem_append, ih (Nat.le_of_succ_le small)]
+    constructor
+    · rintro (⟨lt, prev⟩ | last)
+      · exact ⟨Nat.lt_succ_of_lt lt, prev⟩
+      · split at last
+        · rename_i active
+          obtain ⟨rfl, j, lower, hit, live⟩ := (targets_mem _ _ _ _ _ (Nat.le_refl _)).mp last
+          exact ⟨by omega, active, j, UInt64.lt_iff_toNat_lt.mpr lower, hit, live⟩
+        · contradiction
+    · rintro ⟨lt, active, j, lower, hit, live⟩
+      by_cases eq : p.toNat = n
+      · have same := UInt64.toNat_inj.mp (eq.trans fitting.symm)
+        subst p
+        right
+        rw [ite_eq_left active]
+        exact (targets_mem _ _ _ _ _ (Nat.le_refl _)).mpr
+          ⟨rfl, j, UInt64.lt_iff_toNat_lt.mp lower, hit, live⟩
+      · exact Or.inl ⟨by omega, active, j, lower, hit, live⟩
+
+theorem edges_mem (b : L) (p q : UInt64) :
+    (p, q) ∈ edges b ↔ active b p ∧ ∃ j, j < edgeCount b p ∧ child b p j = q ∧ q ≠ Vesper.none := by
+  rw [edges, visits_mem _ _ _ _ (Nat.le_refl _), active, UInt64.lt_iff_toNat_lt, and_assoc]
+
+theorem resolve_child (b : L) (e : UInt64) :
+    let t := sw b.pof (dep b (sw b.ea e)).name
+    edge_target b e = if t ≠ Vesper.none ∧ sbool b.hasn t = true then t else Vesper.none := by
+  simp only [edge_target, «$block_edge_target_0», «$block_edge_target_1», «$block_edge_target_2»,
+    «$block_edge_target_3», «$block_edge_target_4», «$block_edge_target_6», bne_iff_ne]
+  split <;> split <;> simp_all
+
+theorem active_child (size : b.hasn.size = b.np.toNat) (hit : child b p j = q)
+    (found : q ≠ Vesper.none) : active b q := by
+  rw [child, resolve_child] at hit
+  split at hit
+  · rename_i valid
+    rw [← hit]
+    refine ⟨?_, valid.2⟩
+    apply UInt64.lt_iff_toNat_lt.mpr
+    rw [← size]
+    have present := valid.2
+    rw [bit_read] at present
+    apply Classical.byContradiction
+    intro missing
+    rw [Array.getElem?_eq_none (Nat.le_of_not_gt missing)] at present
+    contradiction
+  · exact (found hit.symm).elim
+
+end
+
+section
+
+-- Raw forward table interpretation. Each node stores a dependency run
+-- followed by a native-edge run, which is irrelevant to this closure.
+def dependencyStart (b : L) (p : UInt64) : UInt64 :=
+  b.nfirst[p.toNat * nodeStride.toNat]?.getD 0
+
+def degree (b : L) (p : UInt64) : UInt64 :=
+  b.nfirst[p.toNat * nodeStride.toNat + 1]?.getD 0
+
+def Slot (b : L) (p j : UInt64) (d : Dep) : Prop :=
+  ∃ k : UInt64, b.ea[(dependencyStart b p).toNat + j.toNat]? = some k ∧ b.deps[k.toNat]? = some d
+
+def outgoing (b : L) (p q : UInt64) : Prop :=
+  active b p ∧ active b q ∧ ∃ j d, j < degree b p ∧ Slot b p j d ∧ b.pof[d.name.toNat]? = some q
+
+def slots (b : L) : Nat → Nat
+  | 0 => 0
+  | n + 1 => slots b n + if sbool b.hasn n.toUInt64 then (degree b n.toUInt64).toNat else 0
+
+structure Table (b : L) : Prop where
+  flags : b.hasn.size = b.np.toNat
+  layout : b.nfirst.size = b.np.toNat * nodeStride.toNat
+  words : b.nfirst.size < UInt64.size
+  runs : slots b b.np.toNat ≤ b.ea.size
+  extent : b.ea.size < UInt64.size
+  links : ∀ p j, active b p → j < degree b p → ∃ d, Slot b p j d ∧ d.name.toNat < b.pof.size
+
+variable {b : L} {p q j : UInt64}
+
+theorem span_fields (table : Table b) (ap : active b p) :
+    beginEdge b p = dependencyStart b p ∧ edgeCount b p = degree b p := by
+  have last := Nat.mul_le_mul_right nodeStride.toNat (Nat.succ_le_of_lt (UInt64.lt_iff_toNat_lt.mp ap.1))
+  rw [Nat.succ_mul, ← table.layout] at last
+  have width : nodeStride.toNat = 4 := rfl
+  have words := table.words
+  have first : (mul p nodeStride).toNat = p.toNat * nodeStride.toNat := by
+    change (p * nodeStride).toNat = _
+    rw [UInt64.toNat_mul]
+    exact Nat.mod_eq_of_lt (show p.toNat * nodeStride.toNat < UInt64.size by omega)
+  have second : (inc (mul p nodeStride)).toNat = p.toNat * nodeStride.toNat + 1 := by
+    change (mul p nodeStride + 1).toNat = _
+    rw [UInt64.toNat_add, UInt64.toNat_one, first]
+    exact Nat.mod_eq_of_lt (show p.toNat * nodeStride.toNat + 1 < UInt64.size by omega)
+  simp only [beginEdge, edgeCount, word_read, first, second, dependencyStart, degree, and_self]
+
+theorem slot_read (table : Table b) (ap : active b p) {d : Dep} (slot : Slot b p j d) :
+    dep b (sw b.ea (add (beginEdge b p) j)) = d := by
+  obtain ⟨k, read, item⟩ := slot
+  have fit := Nat.lt_trans (Array.getElem?_eq_some_iff.mp read).choose table.extent
+  rw [(span_fields table ap).1, word_read]
+  have exactIndex : (add (dependencyStart b p) j).toNat =
+      (dependencyStart b p).toNat + j.toNat := by
+    change (dependencyStart b p + j).toNat = _
+    rw [UInt64.toNat_add, Nat.mod_eq_of_lt fit]
+  rw [exactIndex, read]
+  change dep b k = d
+  simp [dep, item]
+
+theorem actual_edges (table : Table b) (p q : UInt64) :
+    (p, q) ∈ edges b ↔ outgoing b p q := by
+  rw [edges_mem]
+  constructor
+  · rintro ⟨ap, j, lt, hit, found⟩
+    have aq := active_child table.flags hit found
+    rw [(span_fields table ap).2] at lt
+    obtain ⟨d, slot, bound⟩ := table.links p j ap lt
+    refine ⟨ap, aq, j, d, lt, slot, ?_⟩
+    rw [child, resolve_child, slot_read table ap slot] at hit
+    split at hit
+    · rw [word_read, Array.getElem?_eq_getElem bound] at hit
+      rw [Array.getElem?_eq_getElem bound]
+      exact congrArg some hit
+    · exact (found hit.symm).elim
+  · rintro ⟨ap, aq, j, d, lt, slot, lookup⟩
+    have found : q ≠ Vesper.none := by
+      intro eq
+      have less := UInt64.lt_iff_toNat_lt.mp aq.1
+      rw [eq] at less
+      have top : Vesper.none.toNat + 1 = UInt64.size := rfl
+      have bound := UInt64.toNat_lt b.np
+      unfold UInt64.size at top
+      omega
+    refine ⟨ap, j, by rwa [(span_fields table ap).2], ?_, found⟩
+    rw [child, resolve_child, slot_read table ap slot]
+    have read : sw b.pof d.name = q := by rw [word_read, lookup]; rfl
+    simp [read, found, aq.2]
+
+theorem targets_size (b : L) (p : UInt64) (n : Nat) : (targets b p n).length ≤ n := by
+  induction n with
+  | zero => exact Nat.le_refl _
+  | succ n ih =>
+    rw [targets, List.length_append]
+    split <;> simp <;> omega
+
+theorem visit_size (table : Table b) (n : Nat) (bound : n ≤ b.np.toNat) :
+    (visits b n).length ≤ slots b n := by
+  induction n with
+  | zero => exact Nat.le_refl _
+  | succ n ih =>
+    have earlier := ih (Nat.le_of_succ_le bound)
+    have fit : n.toUInt64.toNat = n :=
+      Nat.mod_eq_of_lt (Nat.lt_trans bound (UInt64.toNat_lt b.np))
+    rw [visits, List.length_append, slots]
+    apply Nat.add_le_add earlier
+    split
+    · rename_i hit
+      have ap : active b n.toUInt64 :=
+        ⟨UInt64.lt_iff_toNat_lt.mpr (by omega), hit⟩
+      rw [(span_fields table ap).2]
+      exact targets_size _ _ _
+    · exact Nat.le_refl _
+
+theorem table_fits (table : Table b) : Fits b := by
+  refine ⟨Nat.lt_of_le_of_lt (visit_size table _ (Nat.le_refl _))
+    (Nat.lt_of_le_of_lt table.runs table.extent), ?_⟩
+  intro p q mem
+  obtain ⟨ap, aq, _⟩ := (actual_edges table p q).mp mem
+  exact ⟨ap, aq⟩
+
+end
+
+section
+
+-- The forward graph supplies the active node spans and dependency
+-- records. Derive every premise about reverse offsets and parent lists.
+structure ForwardInput (g : Network) (b : L) : Prop where
+  table : Table b
+  capacity : budget b < UInt64.size
+  rows : b.rrow.size = b.np.toNat * b.nc.toNat
+  flags : b.queued.size = b.np.toNat
+  clear : ∀ p, active b p → sbool b.queued p = false
+  direct : ∀ p c, g.direct p c ↔ row b b p c
+  edge : ∀ p q, g.edge p q ↔ outgoing b p q
+
+variable {g : Network} {b l : L}
+
+theorem forward_input (input : ForwardInput g b) :
+    ∃ l, IndexRuns (.build b) l ∧ Ranges b l ∧ Input g l := by
+  have fits := table_fits input.table
+  obtain ⟨v, run, layout, saved⟩ := emitted_index fits
+  have packed : Packed g b :=
+    ⟨input.capacity, input.rows, input.flags, input.clear, input.direct, fits,
+      fun p q => (input.edge p q).trans (actual_edges input.table p q).symm⟩
+  exact ⟨v, run, layout, indexed_input packed layout saved⟩
+
+theorem scratch_index (layout : Ranges b l) (ready : Scratch b) : Scratch l := by
+  have marks := congrArg L.marks layout.source
+  have columns := congrArg L.clist layout.source
+  have nc := congrArg L.nc layout.source
+  change l.marks = b.marks at marks
+  change l.clist = b.clist at columns
+  change l.nc = b.nc at nc
+  constructor
+  · rw [marks]; exact ready.empty
+  · rw [marks]; exact ready.limit
+  · rw [columns, nc]; exact ready.columns
+
+theorem span_index (layout : Ranges b l) {x : Span} (valid : ValidSpan b x) : ValidSpan l x := by
+  have marks := congrArg L.marks layout.source
+  have ids := congrArg L.ids layout.source
+  change l.marks = b.marks at marks
+  change l.ids = b.ids at ids
+  constructor
+  · rw [ids]; exact valid.extent
+  · rw [ids]; exact valid.limit
+  · simp only [member, seen, ids, marks]
+    exact valid.targets
+
+def Spans.indexed (s : Spans g b) (layout : Ranges b l) : Spans g l where
+  node := s.node
+  edge := s.edge
+  ceilings := fun p ap => span_index layout (s.ceilings p ((same_active layout).mp ap))
+  budgets := fun p q e => span_index layout (s.budgets p q e)
+  package := by
+    intro p c ap lt
+    change member (forward l) _ (sw (forward l).clist c) ↔ _
+    change c < (forward l).nc at lt
+    rw [layout.source] at lt ⊢
+    exact s.package _ _ ((same_active layout).mp ap) lt
+  dependency := by
+    intro p q c e lt
+    change member (forward l) _ (sw (forward l).clist c) ↔ _
+    change c < (forward l).nc at lt
+    rw [layout.source] at lt ⊢
+    exact s.dependency _ _ _ e lt
+
+theorem indexed_ceiling (input : ForwardInput g b) (ready : Scratch b) (s : Spans g b) :
+    ∃ l v, IndexRuns (.build b) l ∧ Runs (.entry l) v ∧
+      (∀ p c, row b v p c ↔ Uses g p c) ∧
+      (CheckedSpans s v ↔ ∃ solution, Checked g solution) := by
+  obtain ⟨l, index, layout, valid⟩ := forward_input input
+  obtain ⟨v, run, checked⟩ := packed_ceiling valid (scratch_index layout ready) (s.indexed layout)
+  obtain ⟨u, other, _, _, rows⟩ := emitted_closure valid
+  have same := other.unique run
+  subst u
+  refine ⟨l, v, index, run, ?_, ?_⟩
+  · intro p c
+    change row (forward b) v p c ↔ _
+    rw [← layout.source]
+    exact rows p c
+  · unfold CheckedSpans at checked ⊢
+    simp only [same_active layout] at checked
+    exact checked
+
+end
+
 end Vesper.LoomCorrespondence

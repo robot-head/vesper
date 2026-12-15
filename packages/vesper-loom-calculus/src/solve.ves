@@ -318,6 +318,7 @@ pub fn solve(inout l: L) {
         head = inc(head);
         visit(inout l, p);
     }
+    reverse_index(inout l);
     propagate(inout l);
     final_checks(inout l);
     finish_snapshot(inout l, diag_at);
@@ -520,11 +521,10 @@ fn edge_target(in l: L, e: u64) -> u64 {
     }
 }
 
-// Propagate required capabilities backwards over active edges.
-fn propagate(inout l: L) {
-    let nc = l.nc;
+// Both passes visit exactly the same active targets. First count the
+// incoming edges, then write each parent at the target's moving cursor.
+fn index_edges(inout l: L, write: bool) {
     let np = l.np;
-    fill_word(inout l.pcount, np, 0);
     for p in 0..np {
         if sbool(in l.hasn, p) {
             let nb = mul(p, NODE_SPAN_WORDS);
@@ -534,11 +534,20 @@ fn propagate(inout l: L) {
                 let tp = edge_target(in l, add(at, e));
                 if tp != none() {
                     let c = sw(in l.pcount, tp);
+                    if write {
+                        setw(inout l.plist, c, p);
+                    }
                     setw(inout l.pcount, tp, inc(c));
                 }
             }
         }
     }
+}
+
+fn reverse_index(inout l: L) {
+    let np = l.np;
+    fill_word(inout l.pcount, np, 0);
+    index_edges(inout l, false);
     l.pstart.clear();
     let mut total: u64 = 0;
     for p in 0..np {
@@ -551,21 +560,13 @@ fn propagate(inout l: L) {
         let s = sw(in l.pstart, p);
         setw(inout l.pcount, p, s);
     }
-    for p in 0..np {
-        if sbool(in l.hasn, p) {
-            let nb = mul(p, NODE_SPAN_WORDS);
-            let at = sw(in l.nfirst, nb);
-            let n = sw(in l.nfirst, inc(nb));
-            for e in 0..n {
-                let tp = edge_target(in l, add(at, e));
-                if tp != none() {
-                    let c = sw(in l.pcount, tp);
-                    setw(inout l.plist, c, p);
-                    setw(inout l.pcount, tp, inc(c));
-                }
-            }
-        }
-    }
+    index_edges(inout l, true);
+}
+
+// Propagate required capabilities backwards over active edges.
+fn propagate(inout l: L) {
+    let nc = l.nc;
+    let np = l.np;
     l.queue.clear();
     for p in 0..np {
         if sbool(in l.hasn, p) {
@@ -876,12 +877,14 @@ test {
 
     fn test_cycle_without_columns() -> bool {
         let mut l = cycle(0);
+        reverse_index(inout l);
         propagate(inout l);
         l.queue.len() == l.np && !sbool(in l.queued, 0) && !sbool(in l.queued, 1)
     }
 
     fn test_cycle_multiple_bits_one_requeue() -> bool {
         let mut l = cycle(2);
+        reverse_index(inout l);
         propagate(inout l);
         for i in 0..mul(l.np, l.nc) {
             if !sbool(in l.rrow, i) {
@@ -897,6 +900,7 @@ test {
     fn test_inactive_child_does_not_propagate() -> bool {
         let mut l = cycle(1);
         setb(inout l.hasn, 1, false);
+        reverse_index(inout l);
         propagate(inout l);
         l.queue.len() == 1 && !sbool(in l.rrow, 0) && sbool(in l.rrow, 1)
     }
@@ -931,5 +935,52 @@ test {
         l.work.push(0);
         collect_excess(inout l, 0, 0, 0);
         l.work.is_empty()
+    }
+
+    fn test_index_order_and_reuse() -> bool {
+        let mut l = cycle(1);
+        // Package 0 references package 1 and itself. Package 1 references
+        // package 0 twice and then an absent selection.
+        l.pof.push(none());
+        l.deps
+            .push(Dep { name: 2, req: 0, eff_at: 0, eff_n: 0, opt: false, feat_at: 0, feat_n: 0 });
+        l.ea.push(1);
+        l.ea.push(1);
+        l.ea.push(2);
+        setw(inout l.nfirst, 1, 2);
+        setw(inout l.nfirst, NODE_SPAN_WORDS, 2);
+        setw(inout l.nfirst, inc(NODE_SPAN_WORDS), 3);
+        reverse_index(inout l);
+        if l.pstart.len() != 3
+            || sw(in l.pstart, 0) != 0
+            || sw(in l.pstart, 1) != 3
+            || sw(in l.pstart, 2) != 4
+            || l.plist.len() != 4
+            || sw(in l.plist, 0) != 0
+            || sw(in l.plist, 1) != 1
+            || sw(in l.plist, 2) != 1
+            || sw(in l.plist, 3) != 0
+        {
+            return false;
+        }
+        setb(inout l.hasn, 1, false);
+        reverse_index(inout l);
+        l.plist.len() == 1
+            && sw(in l.plist, 0) == 0
+            && sw(in l.pstart, 1) == 1
+            && sw(in l.pstart, 2) == 1
+    }
+
+    fn test_empty_index() -> bool {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        l.pstart.push(none());
+        reverse_index(inout l);
+        propagate(inout l);
+        l.pstart.len() == 1
+            && sw(in l.pstart, 0) == 0
+            && l.plist.is_empty()
+            && l.pcount.is_empty()
+            && l.queue.is_empty()
     }
 }
