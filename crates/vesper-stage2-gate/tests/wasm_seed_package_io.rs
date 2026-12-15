@@ -9868,6 +9868,11 @@ use @vesper/front::kinds::{k_eq, k_wrap_mul_eq};
 use @vesper-std/intern::{symbol_from_id};
 "#;
     const MAIN: &str = r#"
+fn infix_acceptance(in source: Str, valid: bool) -> bool {
+    let l = lower_source(in source);
+    l.p.d.code.is_empty() == valid && (!valid || l.desync == 0)
+}
+
 pub fn main() -> u64 {
     let table_size: u64 = 128;
     let kind_count: u64 = 256;
@@ -9879,8 +9884,15 @@ pub fn main() -> u64 {
     for raw in table_size..kind_count {
         if precedence(wrapping_u8(raw)) != 0 { return 0; }
     }
-    let invalid = lower_source(in "fn f() { x +% }");
-    if !invalid.p.d.code.is_empty() && test_binary_grouping() && test_cast_operand()
+    if infix_acceptance(in "fn f() { x +% }", false)
+        && infix_acceptance(in "fn f() { x +%= y +% z }", true)
+        && infix_acceptance(in "fn f() { value.count *%= x /* gap */ +% y }", true)
+        && infix_acceptance(in "fn f() { f() +%= x }", false)
+        && infix_acceptance(in "fn f() { x = y = z }", true)
+        && infix_acceptance(in "fn f() { x ?? y ?? z }", true)
+        && infix_acceptance(in "fn f() { x !? y ?? z }", true)
+        && infix_acceptance(in "fn f() { x ?? }", false)
+        && test_binary_grouping() && test_cast_operand()
         && test_binary_children()
         && nested_operator(in "fn f() { x +% y * z }", in "+%", in "*", false)
         && nested_operator(in "fn f() { x * y +% z }", in "+%", in "*", true)
