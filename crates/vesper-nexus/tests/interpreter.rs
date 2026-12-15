@@ -946,23 +946,18 @@ fn raw(value: &Val) -> u64 {
     }
 }
 
-fn image(text: &str) -> Vec<u8> {
-    const ONE_PAGE: &str = "(memory 1";
-    const INLINE_DATA: &str = "(memory (data";
-    const EXPORTED_MEMORY: &str = "(memory (export ";
+fn image(text: &str, module: &Module) -> Vec<u8> {
     const GROW: &str = "memory.grow";
     const GROW_SCRIPT_CAPACITY: usize = 1 + 0x132;
     if text.contains(GROW) {
         return vec![0; PAGE * GROW_SCRIPT_CAPACITY];
     }
-    vec![
-        0;
-        if text.contains(ONE_PAGE) || text.contains(INLINE_DATA) || text.contains(EXPORTED_MEMORY) {
-            PAGE
-        } else {
-            0
-        }
-    ]
+    let pages = module
+        .resources_required()
+        .max_initial_memory_size
+        .unwrap_or(0);
+    assert!(pages <= GROW_SCRIPT_CAPACITY as u64);
+    vec![0; PAGE * pages as usize]
 }
 
 // The same line can contain multiple directives, and a nested binary
@@ -1046,7 +1041,7 @@ fn rejection(engine: &Engine, kind: &str, rest: &str) {
     };
     assert!(Module::validate(engine, &bytes).is_err(), "{module}");
     assert_eq!(wasm_validate_core(&bytes), INVALID, "{module}");
-    let mut memory = image(module);
+    let mut memory = vec![0; PAGE];
     assert!(
         wasm_open_core(&bytes, &mut memory, BUDGET).is_err(),
         "{module}"
@@ -1196,7 +1191,7 @@ impl<'a> ScriptModule<'a> {
         let module = Module::new(engine, &bytes).unwrap();
         let mut store = Store::new(engine, ());
         store.set_fuel(BUDGET).unwrap();
-        let mut memory = image(text);
+        let mut memory = image(text, &module);
         let (oracle, instance) = if let Some((name, library)) = provider {
             let exports = Module::new(engine, library).unwrap();
             let source = Instance::new(&mut store, &exports, &[]).unwrap();
@@ -1665,6 +1660,60 @@ fn linked_guest_functions_have_private_indices_and_structural_import_types() {
 }
 
 #[test]
+fn linked_global_imports_have_checked_types_and_provider_local_indices() {
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    const NAME: &str = "values";
+    let provider = wat::parse_str(
+        r#"(module
+          (global $g (export "offset") i32 (i32.const 4))
+          (global $h i64 (i64.const 9))
+          (global $f f32 (f32.const -3.5))
+          (global $d f64 (f64.const 5.75))
+          (func (export "all") (result i32 i64 f32 f64)
+            global.get $g global.get $h global.get $f global.get $d))"#,
+    )
+    .unwrap();
+    let mut module = ScriptModule::linked(
+        &literals.engine,
+        r#"module
+          (import "values" "offset" (global $offset i32))
+          (import "values" "all" (func $all (result i32 i64 f32 f64)))
+          (global (mut i64) (i64.const 42))
+          (memory 1)
+          (data (i32.mul (global.get $offset) (i32.const 2)) "Z")
+          (table 2 funcref (ref.func $all))
+          (func (export "load") (result i32) i32.const 8 i32.load8_u)
+          (func (export "run") (result i32 i64 f32 f64)
+            i32.const 1 call_indirect (result i32 i64 f32 f64)))"#,
+        false,
+        Some((NAME, &provider)),
+    );
+    module.action(&mut literals, RETURN, r#"(invoke "load") (i32.const 90))"#);
+    module.action(
+        &mut literals,
+        RETURN,
+        r#"(invoke "run") (i32.const 4) (i64.const 9) (f32.const -3.5) (f64.const 5.75))"#,
+    );
+    for text in [
+        r#"(module (import "values" "offset" (global i64)))"#,
+        r#"(module (import "other" "offset" (global i32)))"#,
+        r#"(module (import "values" "offset" (global (mut i32))))"#,
+        r#"(module (import "values" "all" (global i32)))"#,
+    ] {
+        let bytes = wat::parse_str(text).unwrap();
+        assert_eq!(wasm_validate_core(&bytes), OK, "{text}");
+        assert_eq!(
+            wasm_link_core(&bytes, NAME, &provider, &mut [], BUDGET).err(),
+            Some(LINK_ERROR),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn default_array_initializers_retain_identity_and_length() {
     let mut literals = Literals {
         engine: engine(),
@@ -1707,7 +1756,8 @@ fn default_array_initializers_retain_identity_and_length() {
 fn upstream_scalar_actions() {
     use std::{env, fs, path::PathBuf};
     // Script, modules, actions (including traps), invalid, malformed.
-    const FILES: [(&str, usize, usize, usize, usize); 78] = [
+    const FILES: [(&str, usize, usize, usize, usize); 79] = [
+        ("global.wast", 9, 67, 40, 7),
         ("ref_func.wast", 3, 10, 4, 0),
         ("type.wast", 1, 0, 0, 2),
         ("start.wast", 5, 11, 3, 1),
@@ -1799,10 +1849,13 @@ fn upstream_scalar_actions() {
     const START_TRAP: &str = "(module ";
     const INVALID_MODULE: &str = "assert_invalid";
     let root = PathBuf::from(env::var_os("VESPER_WASM_SPEC_CORE").unwrap());
-    // Both interpreters link the same stateless print sink. The scripts
-    // exercise the call and its signature without asserting on stdout.
-    let sink = wat::parse_str(
-        r#"(module (func (export "print")) (func (export "print_i32") (param i32)))"#,
+    // Both interpreters link the same immutable imports and print sinks.
+    // The scripts exercise call signatures without asserting on stdout.
+    let spectest = wat::parse_str(
+        r#"(module
+          (func (export "print")) (func (export "print_i32") (param i32))
+          (global (export "global_i32") i32 (i32.const 666))
+          (global (export "global_i64") i64 (i64.const 666)))"#,
     )
     .unwrap();
     let mut literals = Literals {
@@ -1853,7 +1906,7 @@ fn upstream_scalar_actions() {
                     }
                     let isolate = matches!(file, "i32.wast" | "i64.wast");
                     let library = if text.contains(SPECTEST_IMPORT) {
-                        Some((SPECTEST, sink.as_slice()))
+                        Some((SPECTEST, spectest.as_slice()))
                     } else {
                         provider
                             .as_ref()

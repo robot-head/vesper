@@ -8,7 +8,8 @@ use self::binary::{
 };
 use self::host::{parameter, parameters, result_type, SHARED_MEMORY};
 use self::ops::{
-    CONST32, END, constant, constant_type, REF_NULL, REF_FUNC, GC_PREFIX, ARRAY_NEW_DEFAULT
+    CONST32, END, constant, constant_type, REF_NULL, REF_FUNC, GC_PREFIX, ARRAY_NEW_DEFAULT,
+    GLOBAL_GET, ADD32, MUL32, ADD64, MUL64, binary_type, binary
 };
 
 const TYPES: u8 = 1;
@@ -38,6 +39,10 @@ const ACTIVE_TABLE: u64 = 2;
 const MAX_TABLES: u64 = 16;
 pub const MAX_ELEMENTS: u64 = 65536;
 const MAX_GLOBALS: u64 = 4096;
+const MAX_CONSTANT_STACK: u64 = 1024;
+const BINARY_OPERANDS: u64 = 2;
+const TABLE_INITIALIZER: u8 = 0x40;
+const TABLE_RESERVED: u8 = 0;
 const MUTABLE: u8 = 1;
 const FUNCTION: u8 = 96;
 const CONTINUATION: u8 = 0x5d;
@@ -119,12 +124,53 @@ pub copy struct ElementSegment {
     size: u64
 }
 
+fn immutable(in globals: Slice[Global], slot: u64, kind: u8) -> u64 eff [Fail[u64]] {
+    let entry = match globals.try_get(slot) {
+        Option::Some(g) => g,
+        Option::None => return Fail::raise(INVALID),
+    };
+    require(!entry.mutable && entry.kind == kind);
+    entry.value
+}
+
+// Extended constant expressions support only same-width integer add,
+// subtract and multiply. Every operand must have the requested type.
+fn scalar_initializer(
+    in bytes: Slice[u8],
+    inout c: Cursor,
+    kind: u8,
+    in globals: Slice[Global]
+) -> u64 eff [Fail[u64]] {
+    let mut values = ChunkSeq::new[u64]();
+    while c.pos < c.end {
+        let op = read(in bytes, inout c);
+        if op == END {
+            require(values.len() == 1);
+            return values.pop().unwrap_or(0);
+        }
+        let value = if op == GLOBAL_GET {
+            immutable(in globals, index(in bytes, inout c), kind)
+        } else if (op >= ADD32 && op <= MUL32) || (op >= ADD64 && op <= MUL64) {
+            require(values.len() >= BINARY_OPERANDS && binary_type(op) == kind);
+            let rhs = values.pop().unwrap_or(0);
+            binary(op, values.pop().unwrap_or(0), rhs)
+        } else {
+            require(constant_type(op) == kind);
+            constant(in bytes, inout c, op)
+        };
+        require(values.len() < MAX_CONSTANT_STACK);
+        values.push(value);
+    }
+    Fail::raise(INVALID)
+}
+
 fn read_reference(
     in bytes: Slice[u8],
     inout c: Cursor,
     expressions: bool,
     kind: u8,
     in types: Slice[Signature],
+    in globals: Slice[Global],
     imports: u64,
     inout declared: ChunkSeq[bool]
 ) -> u64 eff [Fail[u64]] {
@@ -133,7 +179,9 @@ fn read_reference(
     } else {
         REF_FUNC
     };
-    let value = if op == REF_NULL {
+    let value = if op == GLOBAL_GET {
+        immutable(in globals, index(in bytes, inout c), kind)
+    } else if op == REF_NULL {
         require(read(in bytes, inout c) == kind);
         0
     } else if op == CONST32 {
@@ -453,6 +501,8 @@ pub fn read_module(
     in links: Slice[Link]
 ) -> Module eff [Fail[u64]] {
     let empty = ChunkSeq::new[Function]();
+    let globals = ChunkSeq::new[Global]();
+    let global_links = ChunkSeq::new[Link]();
     let mut aliases = ChunkSeq::new[u64]();
     read_linked(
         in bytes,
@@ -461,6 +511,8 @@ pub fn read_module(
         namespace,
         in links,
         in empty.as_slice(),
+        in global_links.as_slice(),
+        in globals.as_slice(),
         false,
         inout aliases
     )
@@ -475,6 +527,8 @@ pub fn read_linked(
     namespace: Cursor,
     in links: Slice[Link],
     in provider: Slice[Function],
+    in global_links: Slice[Link],
+    in provider_globals: Slice[Global],
     checking: bool,
     inout aliases: ChunkSeq[u64]
 ) -> Module eff [Fail[u64]] {
@@ -586,11 +640,27 @@ pub fn read_linked(
                     imports.push(symbol);
                 } else if checking && kind == TABLE_KIND {
                     read_table(in bytes, inout section, inout tables, inout elements, true);
-                } else if checking && kind == GLOBAL_KIND {
+                } else if kind == GLOBAL_KIND {
                     let t = valtype(in bytes, inout section);
                     let flag = read(in bytes, inout section);
                     require(flag <= MUTABLE);
-                    globals.push(Global { kind: t, mutable: flag == MUTABLE, value: 0 });
+                    let value = if checking {
+                        0
+                    } else {
+                        if !same(in bytes, module, namespace) || flag == MUTABLE {
+                            return Fail::raise(LINK_ERROR);
+                        }
+                        let slot = find(in bytes, in global_links, field);
+                        let entry = match provider_globals.try_get(slot) {
+                            Option::Some(g) => g,
+                            Option::None => return Fail::raise(LINK_ERROR),
+                        };
+                        if entry.mutable || entry.kind != t || !scalar(t) {
+                            return Fail::raise(LINK_ERROR);
+                        }
+                        entry.value
+                    };
+                    globals.push(Global { kind: t, mutable: flag == MUTABLE, value });
                 } else if kind == MEMORY_IMPORT {
                     if provider.len() > 0 {
                         return Fail::raise(LINK_ERROR);
@@ -628,7 +698,30 @@ pub fn read_linked(
         } else if id == TABLES {
             require(count <= MAX_TABLES -% tables.len());
             for i in 0..count {
+                let explicit = bytes.try_get(section.pos).unwrap_or(0) == TABLE_INITIALIZER;
+                if explicit {
+                    section.pos = section.pos +% 1;
+                    require(read(in bytes, inout section) == TABLE_RESERVED);
+                }
                 read_table(in bytes, inout section, inout tables, inout elements, checking);
+                if explicit {
+                    let t = table_at(in tables.as_slice(), tables.len() -% 1);
+                    let value = read_reference(
+                        in bytes,
+                        inout section,
+                        true,
+                        t.kind,
+                        in types.as_slice(),
+                        in globals.as_slice(),
+                        imports.len(),
+                        inout declared
+                    );
+                    if !checking && value != 0 {
+                        for j in 0..t.size {
+                            elements.try_set(t.pos +% j, value);
+                        }
+                    }
+                }
             }
         } else if id == MEMORY {
             if count > 0 {
@@ -649,15 +742,12 @@ pub fn read_linked(
                         true,
                         kind,
                         in types.as_slice(),
+                        in globals.as_slice(),
                         imports.len(),
                         inout declared
                     )
                 } else {
-                    let op = read(in bytes, inout section);
-                    require(constant_type(op) == kind);
-                    let scalar_value = constant(in bytes, inout section, op);
-                    require(read(in bytes, inout section) == END);
-                    scalar_value
+                    scalar_initializer(in bytes, inout section, kind, in globals.as_slice())
                 };
                 globals.push(Global { kind, mutable: flag == MUTABLE, value });
             }
@@ -728,10 +818,8 @@ pub fn read_linked(
                     let t = table_at(in tables.as_slice(), table);
                     expected = t.kind;
                     destination = Cursor { pos: t.pos, end: t.pos +% t.size };
-                    require(read(in bytes, inout section) == CONST32);
                     destination.pos = destination.pos
-                        +% leb(in bytes, inout section, WORD_BITS, true);
-                    require(read(in bytes, inout section) == END);
+                        +% scalar_initializer(in bytes, inout section, I32, in globals.as_slice());
                 }
                 let kind = if mode != ACTIVE && expressions {
                     read(in bytes, inout section)
@@ -758,6 +846,7 @@ pub fn read_linked(
                         expressions,
                         kind,
                         in types.as_slice(),
+                        in globals.as_slice(),
                         imports.len(),
                         inout declared
                     );
@@ -805,9 +894,12 @@ pub fn read_linked(
                         && (mode == ACTIVE
                             || (mode == ACTIVE_MEMORY && index(in bytes, inout section) == 0))
                 );
-                require(read(in bytes, inout section) == CONST32);
-                let offset = leb(in bytes, inout section, WORD_BITS, true);
-                require(read(in bytes, inout section) == END);
+                let offset = scalar_initializer(
+                    in bytes,
+                    inout section,
+                    I32,
+                    in globals.as_slice()
+                );
                 let data = span(in bytes, inout section);
                 segments.push(Segment { passive: false, offset, data });
             }
