@@ -315,7 +315,7 @@ against a transcription of those tables.
 * Unsigned Beacon values that do not fit OTLP's signed columns (times above
   `i64::MAX`, counts above `i64::MAX`) are `EncodeError::ValueOutOfRange`.
 
-**Decoding.** Vesper reconstructs nullable delta, quasi-delta and row-wise
+**Identifier columns.** Vesper encodes and reconstructs nullable delta, quasi-delta and row-wise
 delta identifiers directly in a typed column. A null preserves the previous
 identifier. A new quasi-delta group starts with an absolute identifier.
 The Rust adapter supplies the Arrow validity and group masks and maps
