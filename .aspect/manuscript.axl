@@ -292,6 +292,7 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/LookupOuter.lean",
         "packages/vesper-egraph/proofs/LookupEntry.lean",
         "packages/vesper-egraph/proofs/LookupDepth.lean",
+        "packages/vesper-egraph/proofs/LookupCalls.lean",
         "packages/vesper-egraph/proofs/LookupProgress.lean",
         "packages/vesper-egraph/proofs/LookupBinary.lean",
         "packages/vesper-egraph/proofs/LookupClause.lean",
@@ -2201,7 +2202,50 @@ _EDITOR_WORDS = ["w_break", "w_continue", "w_for", "w_loop", "w_test"]
 _EDITOR_TOTAL = _EDITOR_KINDS + _EDITOR_WORDS + [
     "bound", "bump_count", "diags_new", "scope_has", "tsym", "u8_at", "val_insert",
 ]
-_DEPTH_TOTAL = ["x_tuple", "parse_cur_start", "parse_tstart", "placeholder", "limit_message"]
+_PARSER_BINARY = "binary"
+_PARSER_OPERAND = _PARSER_BINARY + "_operand"
+_PARSER_EXPR = "expr"
+_EXPR_WRAPPERS = {"f": _PARSER_EXPR, "k": _PARSER_OPERAND, "m": "postfix", "q": "primary"}
+_UNIT_WRAPPERS = {"u": "type_args", "t": "pattern"}
+_CALL_FORWARD = {"x": "dexpr", "w": "restricted", "y": _PARSER_BINARY}
+_PARSE_INNERS = {
+    name: (_PARSER_BINARY if name == _PARSER_OPERAND else name) + "_inner"
+    for name in _EXPR_WRAPPERS.values() + _UNIT_WRAPPERS.values()
+}
+_PARSE_FORWARD = {
+    name: _PARSER_OPERAND if name == _PARSER_BINARY else _PARSER_EXPR
+    for name in _CALL_FORWARD.values()
+}
+
+def _parse_call_parts(parse, message):
+    # Keep each operation parameterized by its own inner parser. All
+    # wrappers share the emitted entry, height check and exhaustion path.
+    parts = []
+    for name in _PARSE_INNERS.keys() + _PARSE_FORWARD.keys():
+        callee = _PARSE_FORWARD.get(name, name)
+        inner = _PARSE_INNERS[callee]
+        reader = _function_import(parse, inner)
+        source = _cursor_function(parse, "fn " + name + "(")
+        head, close, body = source.partition(")")
+        _require(close, "Missing parser signature " + name)
+        head = head.replace("fn " + name, "fn parse_" + name)
+        if name == callee:
+            parts.append(reader.wrapper)
+            body = _arena_bind(body, "enter(inout p)", "enter(inout p, in " + _MESSAGE_CALLBACK + ")")
+            body = _arena_bind(body, inner + "(", "invoke_" + inner + "(in " + inner + ", ")
+            body = body.replace("record(inout p, e)", "record(inout p, e, in " + _MESSAGE_CALLBACK + ")")
+        else:
+            head_call = callee + "(inout p"
+            left, found, right = body.partition(head_call)
+            args, end, rest = right.partition(")")
+            _require(found and end and head_call not in right, "Missing forwarded parser call " + name)
+            body = left + "parse_" + head_call + args + ", in " + inner + ", in " + _MESSAGE_CALLBACK + end + rest
+        parts.append(head + ", " + reader.binding + ", " + message.binding + close + body)
+    return parts
+
+_DEPTH_TOTAL = ["x_tuple", "parse_cur_start", "parse_tstart", "placeholder", "limit_message"] + [
+    "invoke_" + name for name in _PARSE_INNERS.values()
+]
 
 def _depth_parts(front, parse, diag):
     source = "\n".join([_cursor_function(parse, "fn " + key + "(") for key in [
@@ -2223,7 +2267,7 @@ def _depth_parts(front, parse, diag):
         _cursor_function(diag, "pub fn diag_push_limit("),
         printer,
         source,
-    ]
+    ] + _parse_call_parts(parse, message)
 
 _CURSOR_TOTAL = [
     "const$BIND_NONE", "const$BIND_ASSIGNMENT", "const$BIND_OR", "const$BIND_AND", "const$BIND_EQUALITY",
@@ -2234,7 +2278,19 @@ _CURSOR_TOTAL = [
     "const$PARAM_OK", "const$PRECEDENCE", "idx", "k_block_comment", "k_bom", "k_shebang", "kind", "precedence",
     "tk", "trivia_kind", "wrapping_update_kind",
 ] + _BIND_KINDS + _EXPR_TOTAL + _EDITOR_TOTAL + _DEPTH_TOTAL
-_CURSOR_REGIONS = [
+_CALL_ENTRIES = {key: "parse_" + name for key, name in (_EXPR_WRAPPERS | _UNIT_WRAPPERS | _CALL_FORWARD).items()}
+_CALL_REGIONS = [
+    (key, "n p" if key in _EXPR_WRAPPERS else "n", [
+        (key + "1", ""), (key + "3", "p" if key in _EXPR_WRAPPERS else ""),
+        (key + "2", key + "3"), (key + "0", "n " + key + "1 " + key + "2"), (key, key + "0"),
+    ])
+    for key in _EXPR_WRAPPERS.keys() + _UNIT_WRAPPERS.keys()
+] + [
+    ("w", "f", [("w0", "f"), ("w", "w0")]),
+    ("x", "f", [("x3", "f"), ("x1", "x3"), ("x2", "x3"), ("x0", "x1 x2"), ("x", "x0")]),
+    ("y", "k", [("y0", "k"), ("y", "y0")]),
+]
+_CURSOR_REGIONS = _CALL_REGIONS + [
     ("l3", "", [("l3", "")]),
     ("l4", "l3 l4", [
         ("l5", "l3"), ("l12", "l5"), ("l8", "l4"), ("l9", "l8"), ("l14", "l9"),
@@ -2324,7 +2380,7 @@ _CURSOR_REGIONS = [
     ("V", "V1", [("V0", "V1"), ("V", "V0")]),
     ("U", "V", [("U3", ""), ("U2", "U3"), ("U1", "U3"), ("U0", "V U1 U2"), ("U", "U0")]),
 ]
-_CURSOR_ENTRIES = {
+_CURSOR_ENTRIES = _CALL_ENTRIES | {
     "l": "diag_push_limit", "j": "exhaust", "n": "enter", "p": "record",
     "g": "ranged_tokens", "a": "editor_parser", "b": "ranged_parser", "h": "ranged_reset",
     "Q": "index_tokens", "A": "parse_tokens_new", "V": "trivia", "U": "bump", "X": "bracket_member_at",
@@ -2374,7 +2430,7 @@ def _function_import(text, name):
     _require(len(parts) == 2, "Missing imported function " + name)
     args, close, rest = parts[1].partition(")")
     answer, arrow, _ = rest.partition("{")
-    _require(close and arrow and answer.strip() in ["", "-> u32", "-> Lit", "-> bool", "-> (u64, u64)", "-> Tokens"],
+    _require(close and arrow and answer.strip() in ["", "-> u32", "-> Lit", "-> bool", "-> (u64, u64)", "-> Tokens", "-> Ex"],
              "Unexpected imported return type " + name)
     ty = []
     actual = []
@@ -2826,7 +2882,7 @@ def _lookup_input(ctx, root, artifacts):
 
 def _lookup_proof_report(report, executable):
     totals = _FOLD_TOTAL + _TOKEN_TOTAL + _LEX_TOTAL + _BRACKET_TOTAL + _CURSOR_TOTAL + _LOWER_TOTAL + _BINARY_TOTAL + [_LOOKUP_RANGE, "empty_slots"]
-    direct = [_ALL_INDEX_ENTRIES[key] for key in ["L", "I", "J", "K", "N", "F", "T", "B", "U", "Z", "E", "c", "e", "a", "b", "h"]]
+    direct = [_ALL_INDEX_ENTRIES[key] for key in ["L", "I", "J", "K", "N", "F", "T", "B", "U", "Z", "E", "c", "e", "a", "b", "h"] + _CALL_FORWARD.keys()]
     return _string_proof_report(report, executable, _LOOKUP_LOOPS, _ALL_INDEX_ENTRIES.values(), totals, direct)
 
 def _string_proof_report(report, executable, omitted_names, entries, totals, direct):
@@ -3326,6 +3382,10 @@ def _lookup_module(executable, report):
         executable.replace("(«" + _lookup_label("l4") + "» ", "(«other» "),
         payload.replace(_CURSOR_ENTRIES["n"] + _ARENA_FUEL, "other"),
         payload.replace(_CURSOR_ENTRIES["p"] + _ARENA_FUEL, "other"),
+        executable.replace("(«" + _lookup_label("k3") + "» ", "(«other» "),
+        payload.replace(_CALL_ENTRIES["x"] + _ARENA_FUEL, "other"),
+        payload.replace(_CALL_ENTRIES["w"] + _ARENA_FUEL, "other"),
+        payload.replace(_CALL_ENTRIES["y"] + _ARENA_FUEL, "other"),
         payload.replace("invoke_" + _LEX_CALLBACK + ": total", "invoke_" + _LEX_CALLBACK + ": partial"),
         payload.replace("tok_name: total", "tok_name: partial"),
         payload.replace("ast_bump" + _ARENA_FUEL, "other"),
@@ -7881,6 +7941,48 @@ _LOOKUP_DEPS = {
     _INTER + "label_index": [_LOOKUP_EMITTED + "Diags"],
     _INTER + "dropped_label": [_INTER + "label_index", _INTER + "label_progress", _INTER + "trimLabel"],
     _INTER + "cleared_labels": [_INTER + "label_index", _INTER + "dropped_label", _INTER + "label_progress", _INTER + "Cleared"],
+    _INTER + "expr_caller": [
+        _INTER + "exprCaller", _INTER + "innerExpr", _INTER + "restoreDepth", _OPEN_LOOKUP + "n", _OPEN_LOOKUP + "p",
+    ] + [_OPEN_LOOKUP + key for key in _EXPR_WRAPPERS],
+    _INTER + "expr_fuel": [
+        _INTER + "exprFuel", _INTER + "wrapperCost", _INTER + "enterOffset", _INTER + "innerExpr",
+        _LOOKUP_EMITTED + _lookup_label("n") + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("p") + _ARENA_FUEL,
+    ] + [_LOOKUP_EMITTED + _CALL_ENTRIES[key] + _ARENA_FUEL for key in _EXPR_WRAPPERS],
+    _INTER + "refused_call": [_INTER + "expr_caller", _INTER + "expr_fuel", _INTER + "GateRun", _LOOKUP_EMITTED + "placeholder"],
+    _INTER + "accepted_call": [
+        _INTER + "expr_caller", _INTER + "expr_fuel", _INTER + "depth_exact", _INTER + "recordedDepth",
+    ],
+    _INTER + "wrapper_total": [
+        _INTER + "WrapperRun", _INTER + "WrapperResult", _INTER + "depth_exact", _INTER + "refused_call",
+        _INTER + "accepted_call", _INTER + "enteredDepth",
+    ] + [_LOOKUP_EMITTED + "invoke_" + _PARSE_INNERS[name] for name in _EXPR_WRAPPERS.values()],
+    _INTER + "halt_depth": [_INTER + "Exhausted", _INTER + "drain_frame"],
+    _INTER + "wrapper_depth": [_INTER + "WrapperResult", _INTER + "halt_depth", _INTER + "restoreDepth"],
+    _INTER + "unit_caller": [
+        _INTER + "unitCaller", _INTER + "unitResult", _OPEN_LOOKUP + "n",
+    ] + [_OPEN_LOOKUP + key for key in _UNIT_WRAPPERS],
+    _INTER + "unit_fuel": [
+        _INTER + "unitFuel", _LOOKUP_EMITTED + _lookup_label("n") + _ARENA_FUEL,
+    ] + [_LOOKUP_EMITTED + _CALL_ENTRIES[key] + _ARENA_FUEL for key in _UNIT_WRAPPERS],
+    _INTER + "unit_total": [
+        _INTER + "unit_caller", _INTER + "unit_fuel", _INTER + "depth_exact", _INTER + "halt_depth",
+    ] + [_LOOKUP_EMITTED + "invoke_" + _PARSE_INNERS[name] for name in _UNIT_WRAPPERS.values()],
+    _INTER + "header_caller": [
+        _INTER + "headerCaller", _INTER + "headerInput", _INTER + "exitHeader", _OPEN_LOOKUP + "w", _OPEN_LOOKUP + "x",
+    ],
+    _INTER + "header_fuel": [
+        _INTER + "headerFuel", _INTER + "exprFuel", _LOOKUP_EMITTED + _CALL_ENTRIES["w"] + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _CALL_ENTRIES["x"] + _ARENA_FUEL,
+    ],
+    _INTER + "header_total": [
+        _INTER + "header_caller", _INTER + "header_fuel", _INTER + "wrapper_total", _INTER + "wrapper_depth",
+    ],
+    _INTER + "binary_entry": [
+        _INTER + "wrapper_total", _INTER + "wrapper_depth", _OPEN_LOOKUP + "y", _OPEN_LOOKUP + "k",
+        _LOOKUP_EMITTED + _CALL_ENTRIES["y"] + _ARENA_FUEL, _LOOKUP_EMITTED + _CALL_ENTRIES["k"] + _ARENA_FUEL,
+    ],
+    _INTER + "halt_order": [_INTER + "Exhausted", _INTER + "drain_order", _INTER + "drain_frame"],
+    _INTER + "wrapper_order": [_INTER + "WrapperResult", _INTER + "halt_order", _INTER + "innerExpr", _INTER + "bodyState"],
     _INTER + "bracket_stream": [
         _INTER + "significant_index", _INTER + "to_operator", _INTER + "trace_index", _INTER + "trace_bump",
         _INTER + "event_code", _INTER + "appended_ahead", _OPEN_LOOKUP + "U", _OPEN_LOOKUP + "o", _OPEN_LOOKUP + "O",
