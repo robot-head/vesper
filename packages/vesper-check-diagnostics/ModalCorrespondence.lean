@@ -1890,4 +1890,735 @@ theorem call_selection (r : BoundArena)
   · rw [demand_selection r intern ids adts aliases]
     exact call_origins _ ok.2 actual formal extra _ moved exclusive
 
+/-!
+Allocation in vesper-ast/src/lower.ves (mkt, lit, list_from and the
+wrapper constructors). A write describes the lists before the append,
+the data pushed, and arbitrary subsequent appends in the same arena.
+The suffix is essential for a child built before its siblings or parent.
+The lowering and traversal relations here are transcriptions. They do
+not model tokenization or prove the producer respects arena capacity.
+-/
+def Appended {α : Type} (xs : List α) (id : UInt32) (chunk : List α) : Prop :=
+  ∃ pre post, pre.length < UInt32.size ∧ id = UInt32.ofNat pre.length ∧
+    xs = (pre ++ chunk) ++ post
+
+theorem appended_read {α : Type} {xs chunk : List α} {id : UInt32}
+    (h : Appended xs id chunk) (i : Nat) (bound : i < chunk.length) :
+    xs[id.toNat + i]? = some chunk[i] := by
+  rcases h with ⟨pre, post, fits, rfl, rfl⟩
+  have index : (UInt32.ofNat pre.length).toNat = pre.length :=
+    Nat.mod_eq_of_lt fits
+  rw [index, List.append_assoc, List.getElem?_append_right (by omega),
+    Nat.add_sub_cancel_left, List.getElem?_append_left bound, List.getElem?_eq_getElem bound]
+
+private theorem allocated {α : Type} {xs : List α} {id : UInt32} {x : α}
+    (h : Appended xs id [x]) : xs[id.toNat]? = some x :=
+  appended_read h 0 (by simp)
+
+structure TypeRow where
+  kind : UInt8
+  a : UInt32
+  b : UInt32
+
+def namedTag : UInt8 := 1
+def tupleTag : UInt8 := 2
+def functionTag : UInt8 := 3
+def intLiteralTag : UInt8 := 6
+
+structure Store where
+  types : List TypeRow
+  lists : List Span
+  pool : List UInt32
+  literals : List UInt64
+  absent : UInt32
+  modes : UInt32
+  ghost : UInt32
+  measure : UInt32
+  ghostDecl : UInt32
+  empty : lists[0]? = some ⟨0, 0⟩
+
+def Store.node (s : Store) (i : UInt32) := s.types[i.toNat]?.getD ⟨0, 0, 0⟩
+
+def Store.arena (s : Store) : Arena where
+  lists := fun i => s.lists[i.toNat]?
+  pool := fun i => s.pool[i]?.getD s.absent
+  absent := s.absent
+  kind := fun i => (s.node i).kind
+  a := fun i => (s.node i).a
+  b := fun i => (s.node i).b
+  literal := fun i => s.literals[i.toNat]?.getD 0
+  named := namedTag
+  modes := s.modes
+  ghost := s.ghost
+  measure := s.measure
+  ghostDecl := s.ghostDecl
+
+inductive Listed (s : Store) : UInt32 → List UInt32 → Prop where
+  | empty : Listed s 0 []
+  | push {id first xs} : xs ≠ [] → xs.length < UInt32.size →
+      Appended s.pool first xs →
+      Appended s.lists id [⟨first, UInt32.ofNat xs.length⟩] → Listed s id xs
+
+theorem list_from_reads (s : Store) {id : UInt32} {xs : List UInt32} (h : Listed s id xs) :
+    (∃ span, s.arena.lists id = some span ∧ span.len.toNat = xs.length) ∧
+    ∀ i (bound : i < xs.length), s.arena.word id (UInt64.ofNat i) = xs[i] := by
+  cases h with
+  | empty => exact ⟨⟨⟨0, 0⟩, s.empty, rfl⟩, by simp⟩
+  | @push id first xs _ fits hp hl =>
+    refine ⟨⟨_, allocated hl, Nat.mod_eq_of_lt fits⟩, ?_⟩
+    intro i bound
+    have firstBound := first.toNat_lt
+    have add : (first.toUInt64 + UInt64.ofNat i).toNat = first.toNat + i := by
+      simp [UInt64.toNat_add]
+      unfold UInt32.size at fits
+      omega
+    simp only [Arena.word, Store.arena, allocated hl, add, appended_read hp i bound,
+      Option.getD_some]
+
+-- The nine successful token_text_is branches in front/parse.ves.
+-- Token boundaries and the decision to consume a separator are upstream
+-- of this list of words consumed by mode_mask.
+def modeWord (text : String) : UInt64 :=
+  if text = "copy" then 1
+  else if text = "affine" then 2
+  else if text = "linear" then 4
+  else if text = "portable" then 8
+  else if text = "pinned" then 16
+  else if text = "uncontended" then 32
+  else if text = "contended" then 64
+  else if text = "unordered" then 128
+  else if text = "lifo" then 256
+  else 0
+
+def modePosition (text : String) : Option Bit :=
+  if text = "copy" then some 0
+  else if text = "affine" then some 1
+  else if text = "linear" then some 2
+  else if text = "portable" then some (positive .portability)
+  else if text = "pinned" then some (restriction .portability)
+  else if text = "uncontended" then some (positive .contention)
+  else if text = "contended" then some (restriction .contention)
+  else if text = "unordered" then some (positive .order)
+  else if text = "lifo" then some (restriction .order)
+  else none
+
+def modeMask (words : List String) : UInt64 :=
+  words.foldl (fun acc text => acc ||| modeWord text) 0
+
+private theorem mode_word_bit (text : String) (b : Bit) :
+    has (modeWord text) b = true ↔ modePosition text = some b := by
+  have equation : modeWord text = ((modePosition text).map flag).getD 0 := by
+    unfold modeWord modePosition
+    repeat' split
+    all_goals first | rfl | contradiction
+  rw [equation]
+  cases modePosition text with
+  | some bit => simp [has, flag, Fin.ext_iff, eq_comm]
+  | none => simp [has]
+
+theorem mode_mask_bits (words : List String) (b : Bit) :
+    has (modeMask words) b = true ↔ ∃ word ∈ words, modePosition word = some b := by
+  suffices ∀ acc : UInt64, has (words.foldl (fun bits text => bits ||| modeWord text) acc) b = true ↔
+      has acc b = true ∨ ∃ word ∈ words, modePosition word = some b by
+    simpa [modeMask, has] using this 0
+  induction words with
+  | nil => simp
+  | cons word words ih =>
+    intro acc
+    simp only [List.foldl_cons, ih, List.mem_cons, or_and_right, exists_or, exists_eq_left]
+    have h : has (acc ||| modeWord word) b = true ↔
+        has acc b = true ∨ modePosition word = some b := by
+      rw [← mode_word_bit]
+      simp [has]
+    rw [h, or_assoc]
+
+-- wrap_mode_spec writes no nodes for zero bits. Its nonempty branch
+-- allocates a literal, a literal type, the two words and a named type.
+-- The ghost and measure forms instead allocate a unary named type.
+inductive Wrapped (s : Store) (base : UInt32) : UInt32 → List Mark → Prop where
+  | start : Wrapped s base base []
+  | mode {inner marks lit flags args t words} :
+      Wrapped s base inner marks → modeMask words ≠ 0 →
+      Appended s.literals lit [modeMask words] →
+      Appended s.types flags [⟨intLiteralTag, lit, 0⟩] →
+      Listed s args [inner, flags] →
+      Appended s.types t [⟨namedTag, s.modes, args⟩] →
+      Wrapped s base t (.mode (modeMask words) :: marks)
+  | ghost {inner marks args t name} :
+      Wrapped s base inner marks → name ≠ s.modes → (name = s.ghost ∨ name = s.measure) →
+      Listed s args [inner] → Appended s.types t [⟨namedTag, name, args⟩] →
+      Wrapped s base t (.ghost :: marks)
+
+private theorem type_row (s : Store) {i : UInt32} {row : TypeRow}
+    (h : Appended s.types i [row]) :
+    s.arena.kind i = row.kind ∧ s.arena.a i = row.a ∧ s.arena.b i = row.b := by
+  simp [Store.arena, Store.node, allocated h]
+
+theorem lowering_wrappers (s : Store) {base t : UInt32} {marks : List Mark}
+    (plain : s.arena.kind base = s.arena.named → s.arena.a base ≠ s.arena.modes ∧
+      s.arena.a base ≠ s.arena.ghost ∧ s.arena.a base ≠ s.arena.measure)
+    (wrapped : Wrapped s base t marks) :
+    Peels s.arena t base marks ∧ Decode s.arena t base (annotations marks) := by
+  suffices Peels s.arena t base marks from
+    ⟨this, (wrapper_decode ..).mpr ⟨_, this, rfl⟩⟩
+  induction wrapped with
+  | start => exact .plain plain
+  | @mode inner marks lit flags args t words _ _ l f a ty ih =>
+    obtain ⟨k, na, nb⟩ := type_row s ty
+    have head : s.arena.word args 0 = inner := (list_from_reads s a).2 0 (by simp)
+    have next : s.arena.word args 1 = flags := (list_from_reads s a).2 1 (by simp)
+    have bits : s.arena.value (s.arena.b t) 1 = modeMask words := by
+      rw [Arena.value, nb, next, (type_row s f).2.1]
+      simp [Store.arena, allocated l]
+    rw [← bits]
+    exact .mode k na (by rw [nb, head]; exact ih)
+  | @ghost inner marks args t name _ distinct marker a ty ih =>
+    obtain ⟨k, na, nb⟩ := type_row s ty
+    have head : s.arena.word args 0 = inner := (list_from_reads s a).2 0 (by simp)
+    exact .ghost k (na ▸ distinct) (na ▸ marker) (by rw [nb, head]; exact ih)
+
+-- lower.function_signature pushes an 8-bit pass widened to a word
+-- followed by the type ID for each parameter.
+def pairRows (params : List (UInt8 × UInt32)) : List UInt32 :=
+  params.flatMap (fun p => [p.1.toUInt32, p.2])
+
+private theorem pair_length (ps : List (UInt8 × UInt32)) :
+    (pairRows ps).length = ps.length * pairWords := by
+  induction ps with
+  | nil => rfl
+  | cons p ps ih =>
+    change ([p.1.toUInt32, p.2] ++ pairRows ps).length = _
+    simp [ih, Nat.succ_mul, Nat.add_comm, pairWords]
+    omega
+
+private theorem pair_element (ps : List (UInt8 × UInt32)) (i : Nat) (h : i < ps.length) :
+    (pairRows ps)[i * pairWords]? = some ps[i].1.toUInt32 ∧
+    (pairRows ps)[i * pairWords + 1]? = some ps[i].2 := by
+  induction ps generalizing i with
+  | nil => simp at h
+  | cons p ps ih =>
+    cases i with
+    | zero => exact ⟨rfl, rfl⟩
+    | succ i =>
+      rw [Nat.succ_mul]
+      exact ih i (by simpa using h)
+
+theorem lowering_parameters (s : Store) {args : UInt32} (ps : List (UInt8 × UInt32))
+    (packed : Listed s args (pairRows ps)) :
+    (∃ span, s.arena.lists args = some span ∧
+      (span.len.toUInt64 / UInt64.ofNat pairWords).toNat = ps.length) ∧
+    ∀ i (h : i < ps.length),
+      let slot := parameter_word (UInt64.ofNat i) true (UInt64.ofNat pairWords)
+      s.arena.word args (slot - 1) = ps[i].1.toUInt32 ∧
+      s.arena.word args slot = ps[i].2 := by
+  obtain ⟨⟨span, atArgs, len⟩, reads⟩ := list_from_reads s packed
+  have count : span.count true = ps.length := by
+    simp [Span.count, len, pair_length, pairWords]
+  refine ⟨⟨span, atArgs, (signature_count span true).trans count⟩, ?_⟩
+  intro i h
+  have offset := parameter_offset span true i (by rwa [count])
+  let slot := parameter_word (UInt64.ofNat i) true (UInt64.ofNat pairWords)
+  have first : (slot - 1).toNat = i * pairWords := offset.2.2.2 rfl
+  have second : slot.toNat = i * pairWords + 1 := offset.1
+  have read (j : UInt64) (bound : j.toNat < (pairRows ps).length) :
+      some (s.arena.word args j) = (pairRows ps)[j.toNat]? := by
+    rw [List.getElem?_eq_getElem bound, ← reads j.toNat bound, UInt64.ofNat_toNat]
+  obtain ⟨pass, ty⟩ := pair_element ps i h
+  constructor
+  · apply Option.some.inj
+    rw [read (slot - 1) (by rw [first, pair_length]; unfold pairWords; omega), first, pass]
+  · apply Option.some.inj
+    rw [read slot (by rw [← len]; exact offset.2.1), second, ty]
+
+def Arena.values (r : Arena) (id : UInt32) : List UInt32 :=
+  match r.lists id with
+  | none => []
+  | some span => List.ofFn (fun i : Fin span.len.toNat => r.word id (UInt64.ofNat i.val))
+
+theorem listed_values (s : Store) {id : UInt32} {xs : List UInt32} (h : Listed s id xs) :
+    s.arena.values id = xs := by
+  obtain ⟨⟨span, atId, len⟩, read⟩ := list_from_reads s h
+  simp only [Arena.values, atId]
+  apply List.ext_getElem
+  · simp [len]
+  · intro i _ hi
+    rw [List.getElem_ofFn]
+    exact read i hi
+
+-- The same interned keys are used for the first-hit declaration scan,
+-- the lookup of Capsule and the parameter shadowing test. A resolved
+-- module associates each declaration's key with its source spelling.
+structure Symbols (ds : Declarations n) where
+  spell : UInt32 → String
+  key : Fin n → UInt32
+  intern : ∀ i j, spell i = spell j ↔ i = j
+  declaration : ∀ i, spell (key i) = (ds i).name
+  capsule : UInt32
+  sealed : spell capsule = "Capsule"
+
+def Symbols.scan {ds : Declarations n} (names : Symbols ds) (key : UInt32) : Input n :=
+  let test := fun i => names.key i == key
+  if key == names.capsule then .literal layout.owned
+  else match (adtIndices ds).find? test with
+    | some i => .ref i
+    | none =>
+      match (aliasIndices ds).find? test with
+      | some i => .ref i
+      | none => .literal (builtin (names.spell key))
+
+theorem nominal_scan (ds : Declarations n) (names : Symbols ds) (key : UInt32) :
+    names.scan key = nominal ds (names.spell key) := by
+  have equal (i : Fin n) : ((ds i).name == names.spell key) = (names.key i == key) := by
+    apply Bool.eq_iff_iff.mpr
+    rw [beq_iff_eq, beq_iff_eq, ← names.declaration, names.intern]
+  have capsule : names.spell key = "Capsule" ↔ key = names.capsule := by
+    rw [← names.sealed, names.intern]
+  simp only [Symbols.scan, nominal, List.find?_append, equal, beq_iff_eq, capsule]
+  cases (adtIndices ds).find? (fun i => names.key i == key) <;> rfl
+
+def applyTypes (t : Ty) (children : List (UInt32 × Ty)) :=
+  children.foldl (fun parent child => Ty.apply parent child.2) t
+
+inductive LowerHead (s : Store) (spell : UInt32 → String) :
+    UInt32 → Head → List UInt32 → Prop where
+  | named {i name list children} : name ≠ s.absent → name ≠ s.modes →
+      name ≠ s.ghost → name ≠ s.measure →
+      Listed s list children → Appended s.types i [⟨namedTag, name, list⟩] →
+      LowerHead s spell i (.named (spell name)) children
+  | tuple {i list children} :
+      Listed s list children → Appended s.types i [⟨tupleTag, list, 0⟩] →
+      LowerHead s spell i .tuple children
+  | function {i list result} :
+      Appended s.types i [⟨functionTag, list, result⟩] → LowerHead s spell i .function []
+  | other {i row} : row.kind ≠ namedTag → row.kind ≠ tupleTag → row.kind ≠ functionTag →
+      Appended s.types i [row] → LowerHead s spell i .other []
+
+-- Children outside the field traversal (e.g. function parameters)
+-- remain encoded in the head. There is no depth or arity bound beyond
+-- the representability conditions on writes to the actual arenas.
+inductive LowerType (s : Store) (spell : UInt32 → String) : UInt32 → Ty → Prop where
+  | build {base i head marks} (children : List (UInt32 × Ty)) :
+      LowerHead s spell base head (children.map Prod.fst) →
+      Wrapped s base i marks →
+      (∀ child ∈ children, LowerType s spell child.1 child.2) →
+      LowerType s spell i (applyTypes (.atom head marks) children)
+
+private theorem lower_plain {s : Store} {spell : UInt32 → String}
+    {base : UInt32} {head : Head} {ids : List UInt32} (h : LowerHead s spell base head ids) :
+    s.arena.kind base = s.arena.named → s.arena.a base ≠ s.arena.modes ∧
+      s.arena.a base ≠ s.arena.ghost ∧ s.arena.a base ≠ s.arena.measure := by
+  cases h with
+  | named _ m g d _ a =>
+    rw [(type_row s a).2.1]
+    exact fun _ => ⟨m, g, d⟩
+  | tuple _ a =>
+    rw [(type_row s a).1]
+    exact fun e => (show tupleTag ≠ namedTag by decide) e |>.elim
+  | function a =>
+    rw [(type_row s a).1]
+    exact fun e => (show functionTag ≠ namedTag by decide) e |>.elim
+  | other n _ _ a => rw [(type_row s a).1]; exact fun e => (n e).elim
+
+-- One iteration of field_facts at an unwrapped node. None means the
+-- node is a leaf for propagation, including shadowing parameters.
+def fieldStart (r : Arena) (ds : Declarations n) (names : Symbols ds)
+    (g : Table n) (params : List UInt32) (base : UInt32) (marks : UInt64) :
+    UInt64 × Option UInt32 :=
+  let bits := annotation_facts marks layout
+  let name := r.a base
+  if r.kind base == namedTag then
+    if params.contains name then (bits, none)
+    else
+      let inherited := if name == r.absent then layout.external else (names.scan name).read g
+      (bits ||| inherited, if name == names.capsule then none else some (r.b base))
+  else if r.kind base == functionTag then (bits ||| layout.external, none)
+  else if r.kind base == tupleTag then (bits, some name)
+  else (layout.external, none)
+
+def childrenAt (r : Arena) (id : Option UInt32) : List UInt32 :=
+  match id with
+  | some list => r.values list
+  | none => []
+
+private theorem field_start (s : Store) (ds : Declarations n) (names : Symbols ds)
+    (g : Table n) (params : List UInt32) (marks : List Mark)
+    {base : UInt32} {head : Head} {ids : List UInt32}
+    (h : LowerHead s names.spell base head ids) :
+    let start := fieldStart s.arena ds names g params base (annotations marks)
+    let t := Ty.atom head marks
+    start.1 = fieldFacts ds (params.map names.spell) g t ∧
+    childrenAt s.arena start.2 = if t.exposes (params.map names.spell) then ids else [] := by
+  have contains (name : UInt32) :
+      ((params.map names.spell).contains (names.spell name)) = params.contains name := by
+    apply Bool.eq_iff_iff.mpr
+    simp [List.mem_map, names.intern]
+  cases h with
+  | @named name list _ existsKey _ _ _ l a =>
+    have capsule : names.spell name = "Capsule" ↔ name = names.capsule := by
+      rw [← names.sealed, names.intern]
+    have present : name ≠ s.arena.absent := existsKey
+    obtain ⟨k, x, y⟩ := type_row s a
+    simp only [fieldStart, k, x, y, beq_iff_eq, present, nominal_scan, fieldFacts,
+      Ty.exposes, contains, Bool.and_eq_true, Bool.not_eq_true', bne_iff_ne, Ne, capsule]
+    by_cases cap : name = names.capsule <;> cases sh : params.contains name <;>
+      simp [childrenAt, cap, listed_values s l]
+  | tuple l a =>
+    obtain ⟨k, x, _⟩ := type_row s a
+    simp only [fieldStart, k, x, fieldFacts, Ty.exposes]
+    exact ⟨rfl, listed_values s l⟩
+  | function a =>
+    simp only [fieldStart, (type_row s a).1, fieldFacts, Ty.exposes]
+    exact ⟨rfl, rfl⟩
+  | other n t f a =>
+    simp [fieldStart, (type_row s a).1, n, t, f, fieldFacts, Ty.exposes, childrenAt]
+
+structure FieldRead where
+  id : UInt32
+  bits : UInt64
+  declared : UInt64
+
+def accumulate (inputs : List FieldRead) (initial : UInt64) :=
+  inputs.foldl (fun bits x => join_argument bits x.bits x.declared layout) initial
+
+-- The relation follows the AST reads in field_facts. The child IDs must
+-- be exactly the listed pool words in order, including repeated children.
+-- This relation has no semantic type tree as an argument.
+inductive Traverse (r : Arena) (ds : Declarations n) (names : Symbols ds)
+    (g : Table n) (params : List UInt32) : UInt32 → UInt64 → UInt64 → Prop where
+  | read {id base marks} (rows : List FieldRead) :
+      Decode r id base marks →
+      rows.map FieldRead.id =
+        childrenAt r (fieldStart r ds names g params base marks).2 →
+      (∀ row ∈ rows, Traverse r ds names g params row.id row.declared row.bits) →
+      Traverse r ds names g params id marks
+        (accumulate rows (fieldStart r ds names g params base marks).1)
+
+def readChild (ds : Declarations n) (params : List String) (g : Table n)
+    (x : UInt32 × Ty) : FieldRead :=
+  ⟨x.1, fieldFacts ds params g x.2, x.2.annotation⟩
+
+private theorem fold_arguments (ds : Declarations n) (params : List String) (g : Table n)
+    (children : List (UInt32 × Ty)) (t : Ty) :
+    let parent := fieldFacts ds params g t
+    (applyTypes t children).annotation = t.annotation ∧
+    fieldFacts ds params g (applyTypes t children) =
+      accumulate (if t.exposes params then children.map (readChild ds params g) else []) parent := by
+  induction children generalizing t with
+  | nil => simp [applyTypes, accumulate]
+  | cons x xs ih =>
+    change (applyTypes (.apply t x.2) xs).annotation = t.annotation ∧ _
+    have step := ih (.apply t x.2)
+    refine ⟨step.1, ?_⟩
+    rw [show applyTypes t (x :: xs) = applyTypes (.apply t x.2) xs from rfl, step.2]
+    cases h : t.exposes params <;>
+      simp [Ty.exposes, h, fieldFacts, accumulate, readChild]
+
+theorem lowering_traversal (s : Store) (ds : Declarations n) (names : Symbols ds)
+    (g : Table n) (params : List UInt32) {id : UInt32} {t : Ty}
+    (lowered : LowerType s names.spell id t) :
+    Traverse s.arena ds names g params id t.annotation
+      (fieldFacts ds (params.map names.spell) g t) := by
+  induction lowered with
+  | @build base id head marks children h w _ ih =>
+    let formals := params.map names.spell
+    let root := Ty.atom head marks
+    let rows := if root.exposes formals then children.map (readChild ds formals g) else []
+    have decode := (lowering_wrappers s (lower_plain h) w).2
+    obtain ⟨initial, args⟩ := field_start s ds names g params marks h
+    obtain ⟨ann, result⟩ := fold_arguments ds formals g children root
+    rw [ann, result, ← initial]
+    apply Traverse.read rows decode
+    · rw [args]
+      cases sel : root.exposes formals <;>
+        simp [rows, root, formals] at sel ⊢ <;>
+        simp [sel, List.map_map, Function.comp_def, readChild]
+    · intro row mem
+      unfold rows at mem
+      split at mem
+      · obtain ⟨x, member, rfl⟩ := List.mem_map.mp mem
+        exact ih x member
+      · simp at mem
+
+theorem decode_unique {r : Arena} {id a b : UInt32} {x y : UInt64}
+    (h : Decode r id a x) (j : Decode r id b y) : a = b ∧ x = y := by
+  induction h generalizing b y with
+  | plain w => cases j <;> grind
+  | mode w _ ih =>
+    cases j with
+    | mode _ d => obtain ⟨rfl, rfl⟩ := ih d; exact ⟨rfl, rfl⟩
+    | _ => grind
+  | ghost w _ ih =>
+    cases j with
+    | ghost _ d => obtain ⟨rfl, rfl⟩ := ih d; exact ⟨rfl, rfl⟩
+    | _ => grind
+
+private theorem agree_rows (xs ys : List FieldRead)
+    (same : xs.map FieldRead.id = ys.map FieldRead.id)
+    (unique : ∀ x ∈ xs, ∀ y ∈ ys, x.id = y.id → x.declared = y.declared ∧ x.bits = y.bits) :
+    xs = ys := by
+  induction xs generalizing ys with
+  | nil => simpa using same.symm
+  | cons x xs ih =>
+    cases ys with
+    | nil => simp at same
+    | cons y ys =>
+      obtain ⟨e, rest⟩ := List.cons.inj same
+      have h := unique x (by simp) y (by simp) e
+      have heads : x = y := by cases x; cases y; simp_all
+      rw [heads, ih ys rest (fun a ha b hb =>
+        unique a (List.mem_cons_of_mem _ ha) b (List.mem_cons_of_mem _ hb))]
+
+theorem traversal_unique {r : Arena} {ds : Declarations n} {names : Symbols ds}
+    {g : Table n} {params : List UInt32} {id : UInt32} {x y u v : UInt64}
+    (h : Traverse r ds names g params id x u) (j : Traverse r ds names g params id y v) :
+    x = y ∧ u = v := by
+  induction h generalizing y v with
+  | read rows d ids _ ih =>
+    cases j with
+    | read rows' d' ids' children =>
+      obtain ⟨rfl, rfl⟩ := decode_unique d d'
+      have same : rows = rows' := by
+        apply agree_rows rows rows' (ids.trans ids'.symm)
+        intro x hx y hy eq
+        exact ih x hx (eq.symm ▸ children y hy)
+      rw [same]
+      exact ⟨rfl, rfl⟩
+
+theorem traversal_iff (s : Store) (ds : Declarations n) (names : Symbols ds)
+    (g : Table n) (params : List UInt32) {id : UInt32} {t : Ty}
+    (lowered : LowerType s names.spell id t) (declared bits : UInt64) :
+    Traverse s.arena ds names g params id declared bits ↔
+      declared = t.annotation ∧ bits = fieldFacts ds (params.map names.spell) g t := by
+  have read := lowering_traversal s ds names g params lowered
+  exact ⟨fun h => traversal_unique h read, by rintro ⟨rfl, rfl⟩; exact read⟩
+
+theorem traversal_origins (s : Store) (ds : Declarations n) (names : Symbols ds)
+    {k : Nat} (ok : accepted ds k) (params : List UInt32)
+    {id : UInt32} {t : Ty} (lowered : LowerType s names.spell id t)
+    (b : Bit) (ordinary : b ≠ invalid) :
+    (∃ declared bits, Traverse s.arena ds names (sourceRun ds k) params id declared bits ∧
+      has bits b = true) ↔ typeOrigin ds (params.map names.spell) t b := by
+  simp only [traversal_iff s ds names _ params lowered]
+  constructor
+  · rintro ⟨_, _, ⟨rfl, rfl⟩, h⟩
+    exact (type_paths ds ok _ t b ordinary).mp h
+  · intro origin
+    exact ⟨_, _, ⟨rfl, rfl⟩, (type_paths ds ok _ t b ordinary).mpr origin⟩
+
+structure BoundStore where
+  types : Store
+  bounds : List BoundNode
+  refs : List TraitNode
+  spell : UInt32 → String
+  intern : ∀ i j, spell i = spell j ↔ i = j
+
+def BoundStore.table (s : BoundStore) : BoundArena :=
+  ⟨s.types.arena, fun i => s.bounds[i.toNat]?, fun i => s.refs[i.toNat]?, s.spell⟩
+
+-- mode_bound_ref and record_ghost_decl allocate different trait rows.
+-- For a declaration, push_bound stores its name twice. For generic
+-- parameters, owner and param may instead be different.
+inductive PutTrait (s : BoundStore) : UInt32 → Option Mark → Prop where
+  | mode {ref lit flags args words} :
+      Appended s.types.literals lit [modeMask words] →
+      Appended s.types.types flags [⟨intLiteralTag, lit, 0⟩] →
+      Listed s.types args [flags] →
+      Appended s.refs ref [⟨s.types.modes, args⟩] →
+      PutTrait s ref (some (.mode (modeMask words)))
+  | ghost {ref} : s.types.ghostDecl ≠ s.types.modes →
+      Appended s.refs ref [⟨s.types.ghostDecl, 0⟩] →
+      PutTrait s ref (some .ghost)
+  | other {ref name args} : name ≠ s.types.modes → name ≠ s.types.ghostDecl →
+      Appended s.refs ref [⟨name, args⟩] → PutTrait s ref none
+
+inductive PutBound (s : BoundStore) : UInt32 → Bound → Prop where
+  | push {id owner param ref m} : PutTrait s ref m →
+      Appended s.bounds id [⟨owner, param, ref⟩] →
+      PutBound s id ⟨s.spell owner, s.spell param, m⟩
+
+theorem lowering_trait (s : BoundStore) {id : UInt32} {b : Bound} (h : PutBound s id b) :
+    s.table.entry id = some b := by
+  cases h with
+  | push trait node =>
+    cases trait with
+    | @mode lit flags args words l f a t =>
+      have first : s.types.arena.word args 0 = flags := (list_from_reads s.types a).2 0 (by simp)
+      have value : s.types.arena.value args 0 = modeMask words := by
+        rw [Arena.value, first, (type_row s.types f).2.1]
+        simp [Store.arena, allocated l]
+      simp [BoundArena.entry, BoundStore.table, allocated node, allocated t, value,
+        show s.types.arena.modes = s.types.modes from rfl]
+    | ghost distinct t =>
+      have diff : s.types.ghostDecl ≠ s.types.arena.modes := distinct
+      simp [BoundArena.entry, BoundStore.table, allocated node, allocated t, diff,
+        show s.types.arena.ghostDecl = s.types.ghostDecl from rfl]
+    | @other name args mode ghost t =>
+      have m : name ≠ s.types.arena.modes := mode
+      have g : name ≠ s.types.arena.ghostDecl := ghost
+      simp [BoundArena.entry, BoundStore.table, allocated node, allocated t, m, g]
+
+theorem lowering_bounds (s : BoundStore) (adts : List Aggregate) (aliases : List Alias)
+    (entries : List (UInt32 × Bound)) (writes : ∀ e ∈ entries, PutBound s e.1 e.2)
+    (owner param : UInt32) :
+    s.table.read (entries.map Prod.fst) owner param =
+      annotations ((Module.mk adts aliases (entries.map Prod.snd)).bound
+        (s.spell owner) (s.spell param)) := by
+  rw [bound_decode _ s.intern _ adts aliases]
+  have rows : (entries.map Prod.fst).filterMap s.table.entry = entries.map Prod.snd := by
+    induction entries with
+    | nil => rfl
+    | cons e rest ih =>
+      simp only [List.map_cons, List.filterMap_cons, lowering_trait s (writes e (by simp))]
+      rw [ih (fun x hx => writes x (List.mem_cons_of_mem _ hx))]
+  rw [BoundArena.source, rows]
+  rfl
+
+theorem lowered_peel (s : Store) {spell : UInt32 → String}
+    {id : UInt32} {t : Ty} (lowered : LowerType s spell id t) :
+    ∃ base, Peels s.arena id base t.qualifiers := by
+  have qualifiers (children : List (UInt32 × Ty)) (root : Ty) :
+      (applyTypes root children).qualifiers = root.qualifiers := by
+    induction children generalizing root with
+    | nil => rfl
+    | cons x _ ih => exact ih (.apply root x.2)
+  cases lowered with
+  | build children h w _ =>
+    rw [qualifiers]
+    exact ⟨_, (lowering_wrappers s (lower_plain h) w).1⟩
+
+-- Exposed child words at a node with no shadowing declarations are
+-- precisely the children visited by modal_types.mentions. A hit on
+-- the root itself precedes the check for Capsule.
+def matchName (r : Arena) (base name : UInt32) :=
+  r.kind base = namedTag ∧ r.a base = name
+
+inductive Occurs (r : Arena) (ds : Declarations n) (names : Symbols ds)
+    (g : Table n) (name : UInt32) : UInt32 → Prop where
+  | root {id base marks} : Decode r id base marks → matchName r base name →
+      Occurs r ds names g name id
+  | child {id base marks i} : Decode r id base marks →
+      i ∈ childrenAt r (fieldStart r ds names g [] base marks).2 →
+      Occurs r ds names g name i → Occurs r ds names g name id
+
+private theorem matches_root (s : Store) (ds : Declarations n) (names : Symbols ds)
+    (name : UInt32) (marks : List Mark) {base : UInt32} {head : Head} {ids : List UInt32}
+    (h : LowerHead s names.spell base head ids) :
+    matchName s.arena base name ↔ (Ty.atom head marks).mentions (names.spell name) = true := by
+  cases h with
+  | named _ _ _ _ _ a =>
+    obtain ⟨k, x, _⟩ := type_row s a
+    simp [matchName, k, x, Ty.mentions, names.intern]
+  | tuple _ a => simp [matchName, (type_row s a).1, Ty.mentions, tupleTag, namedTag]
+  | function a => simp [matchName, (type_row s a).1, Ty.mentions, functionTag, namedTag]
+  | other n _ _ a => simp [matchName, (type_row s a).1, Ty.mentions, n]
+
+private theorem mentions_apply (root : Ty) (xs : List (UInt32 × Ty)) (name : String) :
+    (applyTypes root xs).mentions name = true ↔
+      root.mentions name = true ∨
+        root.exposes [] = true ∧ ∃ child ∈ xs, child.2.mentions name = true := by
+  induction xs generalizing root with
+  | nil => simp [applyTypes]
+  | cons x xs ih =>
+    rw [show applyTypes root (x :: xs) = applyTypes (.apply root x.2) xs from rfl, ih]
+    simp only [Ty.mentions, Ty.exposes, Bool.or_eq_true, Bool.and_eq_true,
+      List.mem_cons, or_and_right, exists_or, exists_eq_left]
+    grind
+
+theorem lowering_mentions (s : Store) (ds : Declarations n) (names : Symbols ds)
+    (g : Table n) (name : UInt32) {id : UInt32} {t : Ty} (h : LowerType s names.spell id t) :
+    Occurs s.arena ds names g name id ↔ t.mentions (names.spell name) = true := by
+  induction h with
+  | @build base id head marks children h w _ ih =>
+    have decode := (lowering_wrappers s (lower_plain h) w).2
+    have args := (field_start s ds names g [] marks h).2
+    simp only [List.map_nil] at args
+    rw [mentions_apply, ← matches_root s ds names name marks h]
+    constructor
+    · intro found
+      cases found with
+      | root d hit =>
+        obtain ⟨rfl, rfl⟩ := decode_unique d decode
+        exact .inl hit
+      | child d member sub =>
+        obtain ⟨rfl, rfl⟩ := decode_unique d decode
+        rw [args] at member
+        split at member
+        · rename_i exposed
+          obtain ⟨x, hx, rfl⟩ := List.mem_map.mp member
+          exact .inr ⟨exposed, x, hx, (ih x hx).mp sub⟩
+        · simp at member
+    · rintro (hit | ⟨exposed, child, member, found⟩)
+      · exact .root decode hit
+      · apply Occurs.child decode _ ((ih child member).mpr found)
+        rw [args]
+        simp only [exposed, ite_true]
+        exact List.mem_map_of_mem member
+
+def readRequired (r : BoundArena) (ids : List UInt32) (owner : UInt32)
+    (params : List UInt32) (found : UInt32 → Bool) (id : UInt32)
+    (infer : UInt8) (declared facts : UInt64) :=
+  let s := params.foldl (fun p name =>
+    if found name then (p.1 ||| r.read ids owner name, true) else p) (declared, false)
+  if concrete_requirement s.2 id r.absent (r.kind id) infer then
+    s.1 ||| crossing_defaults facts layout
+  else s.1
+
+-- Two reads against the same accepted module. Neither the declared
+-- masks nor the transferred graph bits are supplied by the caller.
+-- Resolution of the function and construction of its formal list are
+-- still upstream. The extra mask carries refinements learned in flow.
+def checkReadCall (s : BoundStore) (ids : List UInt32)
+    (ds : Declarations n) (names : Symbols ds) (g : Table n)
+    (owner : UInt32) (params : List UInt32)
+    (actualId formalId : UInt32) (infer : UInt8)
+    (extra : UInt64) (moved exclusive : Bool) :=
+  ∃ aAnn aBits fAnn fBits, ∃ occurs : UInt32 → Bool,
+    (∀ name, occurs name = true ↔ Occurs s.types.arena ds names g name formalId) ∧
+    Traverse s.types.arena ds names g [] actualId aAnn aBits ∧
+    Traverse s.types.arena ds names g [] formalId fAnn fBits ∧
+    callRejected (aBits ||| extra)
+      (readRequired s.table ids owner params occurs formalId infer fAnn fBits)
+      fBits moved exclusive = true
+
+theorem lowered_call (s : BoundStore) (ids : List UInt32)
+    (adts : List Aggregate) (aliases : List Alias)
+    {k : Nat} (ok : (s.table.source ids adts aliases).accepts k)
+    (names : Symbols (s.table.source ids adts aliases).declarations)
+    (same : names.spell = s.spell)
+    (owner : UInt32) (params : List UInt32) {actual formal : Ty} {actualId formalId : UInt32}
+    (a : LowerType s.types names.spell actualId actual)
+    (f : LowerType s.types names.spell formalId formal)
+    (infer : UInt8) (extra : UInt64) (moved exclusive : Bool) :
+    let u := s.table.source ids adts aliases
+    let ds := u.declarations
+    let g := sourceRun ds k
+    let used := params.filter (fun name => formal.mentions (names.spell name))
+    let need := if used = [] ∧ formalId ≠ s.types.absent ∧
+        s.types.arena.kind formalId ≠ infer then
+          formal.annotation ||| defaults (fieldFacts ds [] g formal)
+      else formal.annotation ||| annotations (used.flatMap (fun name =>
+        u.bound (names.spell owner) (names.spell name)))
+    checkReadCall s ids ds names g owner params actualId formalId infer extra moved exclusive ↔
+      (moved = true ∧ actualOrigin ds actual extra .order ∧
+        ¬ (typeOrigin ds [] formal (restriction .order) ∨ has need (restriction .order) = true)) ∨
+      (malformedUsage need = true ∨ ∃ axis, has need (positive axis) = true ∧
+        (actualOrigin ds actual extra axis ∨ has need (restriction axis) = true)) ∨
+      (exclusive = true ∧ actualOrigin ds actual extra .contention) := by
+  obtain ⟨base, peel⟩ := lowered_peel s.types f
+  have bridge := (call_selection s.table s.intern ids adts aliases ok owner params actual formal
+    formalId base infer peel extra moved exclusive).2
+  have occurs (key : UInt32) := lowering_mentions s.types _ names
+    (sourceRun (s.table.source ids adts aliases).declarations k) key f
+  simp only [checkReadCall, occurs, traversal_iff _ _ names _ [] a, traversal_iff _ _ names _ [] f,
+    List.map_nil, same]
+  constructor
+  · rintro ⟨_, _, _, _, found, eq, ⟨rfl, rfl⟩, ⟨rfl, rfl⟩, rejected⟩
+    have matched : found = fun name => formal.mentions (s.spell name) :=
+      funext fun name => Bool.eq_iff_iff.mpr (eq name)
+    subst found
+    exact bridge.mp rejected
+  · intro rejected
+    exact ⟨_, _, _, _, (fun name => formal.mentions (s.spell name)), fun _ => Iff.rfl,
+      ⟨rfl, rfl⟩, ⟨rfl, rfl⟩, bridge.mpr rejected⟩
+
 end Vesper.ModalCorrespondence
