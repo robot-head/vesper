@@ -153,6 +153,53 @@ fn active_data_precedes_start_and_invalid_bodies_precede_both() {
 }
 
 #[test]
+fn tail_calls_keep_caller_operands_and_replace_locals() {
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    const NAME: &str = "tail";
+    let provider = wat::parse_str(
+        r#"(module
+           (func $callee (param i32 i32) (result i32) (local i32)
+             local.get 0 local.get 1 i32.add local.get 2 i32.add)
+           (func (export "add") (param i32) (result i32) (local i32)
+             i32.const 99 local.set 1
+             i64.const 123 local.get 0 i32.const 7 return_call $callee))"#,
+    )
+    .unwrap();
+    let mut module = ScriptModule::linked(
+        &literals.engine,
+        r#"module
+          (import "tail" "add" (func $add (param i32) (result i32)))
+          (table funcref (elem $add))
+          (func $relay (param i32) (result i32)
+            i64.const 999 local.get 0 i32.const 0 return_call_indirect (param i32) (result i32))
+          (func (export "run") (param i32) (result i32)
+            i32.const 10 local.get 0 call $relay i32.add))"#,
+        false,
+        Some((NAME, &provider)),
+    );
+    module.action(
+        &mut literals,
+        RETURN,
+        r#"(invoke "run" (i32.const 2)) (i32.const 19))"#,
+    );
+    let invalid = wat::parse_str(
+        r#"(module (type $a (func)) (type $b (func (param i32)))
+           (func $target (result (ref null $a)) ref.null $a)
+           (func (result (ref null $b)) return_call $target))"#,
+    )
+    .unwrap();
+    assert!(Module::validate(&literals.engine, &invalid).is_err());
+    assert_eq!(wasm_validate_core(&invalid), INVALID);
+    let spin = wat::parse_str(r#"(module (func $spin (export "run") return_call $spin))"#).unwrap();
+    let run = wasm_core(&spin, RUN, &[], &mut [], BUDGET);
+    assert_eq!(run.status, OUT_OF_FUEL);
+    assert_eq!(run.consumed, BUDGET);
+}
+
+#[test]
 fn nested_calls_and_branch_tables_match_values_and_fuel() {
     let bytes = wat::parse_str(
         r#"(module
@@ -1297,7 +1344,8 @@ impl<'a> ScriptModule<'a> {
         const UNINITIALIZED_ELEMENT: &str = "\"uninitialized element\"";
         const UNINITIALIZED_AT_TWO: &str = "\"uninitialized element 2\"";
         const TYPE_MISMATCH: &str = "\"indirect call type mismatch\"";
-        const SCRIPT_BUDGET: u64 = 2_000_000;
+        // The tail-call scripts exercise over a million guest activations.
+        const SCRIPT_BUDGET: u64 = 16_000_000;
         let ScriptStore {
             store,
             memory,
@@ -2074,7 +2122,9 @@ fn default_array_initializers_retain_identity_and_length() {
 fn upstream_scalar_actions() {
     use std::{env, fs, path::PathBuf};
     // Script, modules, actions (including traps), invalid, malformed.
-    const FILES: [(&str, usize, usize, usize, usize); 82] = [
+    const FILES: [(&str, usize, usize, usize, usize); 84] = [
+        ("return_call.wast", 3, 36, 14, 0),
+        ("return_call_indirect.wast", 3, 50, 20, 11),
         ("table_grow.wast", 9, 43, 7, 0),
         ("memory_grow.wast", 9, 89, 9, 0),
         ("data.wast", 32, 16, 20, 1),
@@ -2177,6 +2227,7 @@ fn upstream_scalar_actions() {
         wat::parse_str(format!(
             r#"(module {memory}
           (func (export "print")) (func (export "print_i32") (param i32))
+          (func (export "print_i32_f32") (param i32 f32))
           (global (export "global_i32") i32 (i32.const 666))
           (global (export "global_i64") i64 (i64.const 666)))"#,
         ))
