@@ -4675,6 +4675,7 @@ unsafe extern "C" {
     fn vesper_nexus_wasm_dispatch(result: *mut u64, h: *mut u64, job: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_filter_metrics(result: *mut u64, h: *mut u64, tenant: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_filter_ring(result: *mut u64, issuer: i64, slots: i64, slot_bytes: i64, shared: i64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wasm_filter_text(text: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_host(result: *mut u64, bytes: *mut u64, capacity: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_import_storage(result: *mut u64, owner: *mut u64, shared: *mut u64, name: *mut u64, bytes: *mut u64, mem: *mut u64, budget: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_install_elements(owner: *mut u64, name: *mut u64, bytes: *mut u64, fail: *mut u64) -> i64;
@@ -4987,6 +4988,20 @@ pub fn wasm_filter_ring(issuer: u64, slots: u64, slot_bytes: u64, shared: bool) 
         0 => Ok(unsafe { FilterRing::from_words(&result[0..]) }),
         1 => Err(<u64 as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_nexus_wasm_filter_ring"),
+    }
+}
+
+/// Calls `wasm_filter_text` of the Vesper library `nexus` (`vesper_nexus_wasm_filter_text`).
+pub fn wasm_filter_text(text: &[u8]) -> Result<Vec<u8>, u64> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wasm_filter_text` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(text, |view_text| unsafe { vesper_nexus_wasm_filter_text(view_text, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
+        1 => Err(<u64 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wasm_filter_text"),
     }
 }
 
