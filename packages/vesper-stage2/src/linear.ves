@@ -50,6 +50,9 @@ use self::facts::{children};
 use self::ffi::{EFFECT_PREFIX, name_before};
 use self::handler_facts::{region_block};
 use self::handler_rows::{is_capability_effect};
+use self::linear_transfer::{
+    FIELD_MODALITY_LINEAR, Own, incompatible_exit, join_states, state_debt, tracked_field, use_whole
+};
 use self::region_flow::{builtin_region};
 use self::region_signatures::{has_region};
 use self::traits::{split_last_colon};
@@ -106,21 +109,9 @@ const HALF_WORD_BITS: u32 = 32;
 const HALF_WORD_MASK: u64 = 4294967295;
 // A call argument whose pass is not known (beyond `TyPass`).
 const PASS_UNRESOLVED: u8 = 255;
-// The world encodes explicit field qualifiers as TyMode plus one.
-const FIELD_MODALITY_LINEAR: u8 = 3;
 // Deeper types are not searched for handles.
 const MAX_TYPE_DEPTH: u64 = 64;
 const POLL_FAILURE_OPERATION: Str = "raise";
-// A binding's ownership state.
-enum Own: u64 {
-    Live = 0,
-    Moved = 1,
-    // Not followed (see the module comment): never reported.
-    Unknown = 2,
-    // Indices into Lc.parts from here on. A partially moved place cannot
-    // be passed whole, even once its last linear child has been consumed.
-    FirstSplit = 3,
-}
 
 // Immutable field lists in declaration order. The empty tail is Moved
 // (no more fields owed). Retain moved children to reject repeated reads.
@@ -461,13 +452,13 @@ fn set_state(inout lc: Lc, i: u64, state: u64) {
 }
 
 fn owed(in lc: Lc, state: u64) -> bool {
-    if state < Own::FirstSplit {
-        return state == Own::Live;
+    let mut cached = true;
+    if state >= Own::FirstSplit {
+        if let Option::Some(part) = lc.parts.try_get(state -% Own::FirstSplit) {
+            cached = part.owed;
+        }
     }
-    if let Option::Some(part) = lc.parts.try_get(state -% Own::FirstSplit) {
-        return part.owed;
-    }
-    true
+    state_debt(state, cached)
 }
 
 // Intern the immutable lists so a snapshot consists of one word per
@@ -539,9 +530,8 @@ fn move_field(
         let part = substitute(inout c.types, field.ty, in vars);
         // A projection consumes only the selected place. Sibling floors
         // still constrain the aggregate until it is destructured.
-        if field.modality != FIELD_MODALITY_LINEAR
-            && mode_of(inout c.types, in c.names, in c.world, part, in lc.bounds) != TyMode::Linear
-        {
+        let mode = mode_of(inout c.types, in c.names, in c.world, part, in lc.bounds);
+        if !tracked_field(field.modality, mode == TyMode::Linear) {
             continue;
         }
         let mut child = field_state(in lc, state, field.name);
@@ -622,20 +612,10 @@ fn join_into(inout lc: Lc, inout into: ChunkSeq[u64], in other: ChunkSeq[u64]) {
             continue;
         }
         let lb = binding(in lc, i);
-        let joined = if lb.stream && !lb.required && (a == Own::Moved || b == Own::Moved) {
-            Own::Moved
-        } else if a == Own::Unknown || b == Own::Unknown {
-            Own::Unknown
-        } else {
-            if lb.required {
-                report(inout lc, LinearCode::Merged, lb);
-                Own::Unknown
-            } else if lb.tracked {
-                Own::Moved
-            } else {
-                Own::Unknown
-            }
-        };
+        let (joined, mismatch) = join_states(a, b, lb.stream, lb.required, lb.tracked);
+        if mismatch {
+            report(inout lc, LinearCode::Merged, lb);
+        }
         let _ = into.try_set(i, joined);
     }
 }
@@ -878,10 +858,11 @@ fn use_name(inout lc: Lc, name: u32, moving: bool, e: Ex) {
         report_stream_move(inout lc, e);
         return;
     }
-    if !b.tracked || b.state == Own::Unknown {
+    if !b.tracked {
         return;
     }
-    if b.state == Own::Moved || b.state >= Own::FirstSplit {
+    let (next, reused) = use_whole(b.state, moving);
+    if reused {
         if b.region || !b.required {
             b.s0 = e.s0;
             b.s1 = e.s1;
@@ -889,11 +870,9 @@ fn use_name(inout lc: Lc, name: u32, moving: bool, e: Ex) {
         } else {
             report(inout lc, LinearCode::Reused, b);
         }
-        set_state(inout lc, i, Own::Unknown);
-        return;
     }
-    if moving {
-        set_state(inout lc, i, Own::Moved);
+    if next != b.state {
+        set_state(inout lc, i, next);
     }
 }
 
@@ -2938,7 +2917,7 @@ fn walk_handled_body(inout c: Ctx, inout lc: Lc, in a: Ast, handler: Hd, expr: E
             let b = binding(in lc, i);
             if lc.dead {
                 set_state(inout lc, i, saved);
-            } else if b.required && b.state != saved {
+            } else if b.required && incompatible_exit(saved, b.state) {
                 report(inout lc, LinearCode::Merged, b);
             }
         }
@@ -4379,7 +4358,7 @@ fn check_failure_edge(in c: Ctx, inout lc: Lc, in a: Ast, error: u32) {
                         if b.required {
                             let at = add(frame.exit_start, j);
                             let old = lc.failure_states.try_get(at).unwrap_or(Own::Unknown);
-                            if old != Own::Unknown && old != b.state {
+                            if incompatible_exit(old, b.state) {
                                 report(inout lc, LinearCode::Merged, b);
                             }
                             let _ = lc.failure_states.try_set(at, b.state);
