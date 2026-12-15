@@ -1641,27 +1641,30 @@ test {
         }
     }
 
-    fn test_bridge_worker_accepts_scalar_helpers_and_wire_calls() -> bool {
+    // Keep each full descriptor parse and rewrite within the evaluator's
+    // per-test fuel allowance. A failure identifies the exact source.
+    fn test_bridge_worker_wire_loop() -> bool {
         worker_reason(
             in "enum Field: _ { Offset = 8 } fn poll(n: u64) -> i32 eff [Ffi[Host]] { let mut fd = PollFd { fd: 1, events: 1, revents: 0 }; loop { let (ready, err) = Host::poll(inout fd, n, 0); if err == 4 { continue; } return ready; } } fn worker(ctx: u64) -> u64 eff [Ffi[Host]] { let mut at: u64 = 0; for _ in 0..ctx { if poll(ctx +% Field::Offset) != 0 { at = at +% 1; } } at } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in WORKER_ABI
         )
             == DECLINE_NONE
-            && worker_reason(
-                in "fn worker(sig: i32) { } pub fn main() -> i32 eff [Ffi[Host]] { Host::on_signal(worker) }",
-                in WORKER_ABI
-            )
-                == DECLINE_NONE
-            && worker_reason(
-                in "fn worker(ctx: u64) -> u64 { if ctx == 0 { return 0; } helper(ctx -% 1) } fn helper(ctx: u64) -> u64 { worker(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-                in WORKER_ABI
-            )
-                == DECLINE_NONE
-            && worker_reason(
-                in "fn worker(ctx: u64) -> u64 { ctx } fn unused(ctx: u64) -> u64 { let b = Box::new(ctx); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-                in WORKER_ABI
-            )
-                == DECLINE_NONE
+    }
+
+    fn test_bridge_worker_unit_result() -> bool {
+        worker_reason(
+            in "fn worker(sig: i32) { } pub fn main() -> i32 eff [Ffi[Host]] { Host::on_signal(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_NONE
+    }
+
+    fn test_bridge_worker_recursion() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { if ctx == 0 { return 0; } helper(ctx -% 1) } fn helper(ctx: u64) -> u64 { worker(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_NONE
     }
 
     fn test_bridge_worker_restricts_only_retained_bodies() -> bool {
@@ -1677,80 +1680,124 @@ test {
                 == DECLINE_REWRITE
     }
 
-    fn test_bridge_worker_checks_the_entire_call_graph() -> bool {
+    fn test_bridge_worker_rejects_box() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { let b = Box::new(ctx); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in WORKER_ABI
         )
             == DECLINE_CALLBACK
-            && worker_reason(
-                in "fn worker(ctx: u64) -> u64 { helper(ctx) } fn helper(ctx: u64) -> u64 { let b = Box::new(ctx); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-                in WORKER_ABI
-            )
-                == DECLINE_CALLBACK
-            && worker_reason(
-                in "fn worker(ctx: u64) -> u64 { let helper = bad; helper(ctx) } fn bad(ctx: u64) -> u64 { let b = Box::new(ctx); ctx } fn helper(ctx: u64) -> u64 { ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-                in WORKER_ABI
-            )
-                == DECLINE_CALLBACK
-            && worker_reason(
-                in "fn worker(ctx: u64) -> u64 { let f = |x| x; f(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-                in WORKER_ABI
-            )
-                == DECLINE_CALLBACK
-            && worker_reason(
-                in "fn worker(ctx: u64) -> u64 eff [Ffi[Host]] { let _ = Host::copy(); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-                in WORKER_ABI
-            )
-                == DECLINE_CALLBACK
-            && worker_reason(
-                in "fn worker(ctx: u64) -> u64 { unknown(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-                in WORKER_ABI
-            )
-                == DECLINE_CALLBACK
-            && worker_reason(
-                in "fn worker(ctx: u64) -> u64 { if ctx == 0 { return 0; } else { let _ = Box::new(ctx); } ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-                in WORKER_ABI
-            )
-                == DECLINE_CALLBACK
-            && worker_reason(
-                in "fn worker(ctx: u64) -> u64 { let _ = (ctx, Box::new(ctx)); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-                in WORKER_ABI
-            )
-                == DECLINE_CALLBACK
-            && worker_reason(
-                in "fn worker(ctx: u64) -> u64 { let b = ChunkSeq::new[u64](); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-                in WORKER_ABI
-            )
-                == DECLINE_CALLBACK
-            && worker_reason(
-                in "fn worker(ctx: u64) -> u64 { let b: Box[u64] = unknown; ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-                in WORKER_ABI
-            )
-                == DECLINE_CALLBACK
-            && worker_reason(
-                in "fn worker(ctx: u64) -> u64 { let (a,b) = (Box::new(ctx), ctx); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-                in WORKER_ABI
-            )
-                == DECLINE_CALLBACK
     }
 
-    fn test_bridge_worker_requires_plain_named_callbacks() -> bool {
+    fn test_bridge_worker_rejects_box_in_helper() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { helper(ctx) } fn helper(ctx: u64) -> u64 { let b = Box::new(ctx); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_CALLBACK
+    }
+
+    fn test_bridge_worker_rejects_generic_entry() -> bool {
         worker_reason(
             in "fn worker[T](ctx: u64) -> u64 { ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in WORKER_ABI
         )
             == DECLINE_REWRITE
-            && worker_reason(
-                in "fn worker(ctx: u64) -> u64 { ctx } pub fn main() -> i32 eff [Ffi[Host]] { let worker = |ctx| ctx; Host::start(worker) }",
-                in WORKER_ABI
-            )
-                == DECLINE_REWRITE
-            && worker_reason(
-                in " pub fn main() -> i32 eff [Ffi[Host]] { Host::start(|ctx| ctx) }",
-                in WORKER_ABI
-            )
-                == DECLINE_REWRITE
+    }
+
+    fn test_bridge_worker_rejects_shadowed_entry() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { ctx } pub fn main() -> i32 eff [Ffi[Host]] { let worker = |ctx| ctx; Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_REWRITE
+    }
+
+    fn test_bridge_worker_rejects_closure_entry() -> bool {
+        worker_reason(
+            in "pub fn main() -> i32 eff [Ffi[Host]] { Host::start(|ctx| ctx) }",
+            in WORKER_ABI
+        )
+            == DECLINE_REWRITE
+    }
+
+    fn test_bridge_worker_rejects_shadowed_helper() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { let helper = bad; helper(ctx) } fn bad(ctx: u64) -> u64 { let b = Box::new(ctx); ctx } fn helper(ctx: u64) -> u64 { ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_CALLBACK
+    }
+
+    fn test_bridge_worker_rejects_closure_in_body() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { let f = |x| x; f(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_CALLBACK
+    }
+
+    fn test_bridge_worker_rejects_copied_string() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 eff [Ffi[Host]] { let _ = Host::copy(); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_CALLBACK
+    }
+
+    fn test_bridge_worker_rejects_unresolved_call() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { unknown(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_CALLBACK
+    }
+
+    fn test_bridge_worker_ignores_unreachable_box() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { ctx } fn unused(ctx: u64) -> u64 { let b = Box::new(ctx); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_NONE
+    }
+
+    fn test_bridge_worker_checks_else_branch() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { if ctx == 0 { return 0; } else { let _ = Box::new(ctx); } ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_CALLBACK
+    }
+
+    fn test_bridge_worker_checks_discarded_tuple() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { let _ = (ctx, Box::new(ctx)); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_CALLBACK
+    }
+
+    fn test_bridge_worker_rejects_unproven_generic_call() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { let b = ChunkSeq::new[u64](); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_CALLBACK
+    }
+
+    fn test_bridge_worker_rejects_non_scalar_annotation() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { let b: Box[u64] = unknown; ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_CALLBACK
+    }
+
+    fn test_bridge_worker_checks_tuple_bindings() -> bool {
+        worker_reason(
+            in "fn worker(ctx: u64) -> u64 { let (a,b) = (Box::new(ctx), ctx); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
+            in WORKER_ABI
+        )
+            == DECLINE_CALLBACK
     }
 
     fn test_bridge_worker_preserves_storage_declines() -> bool {
