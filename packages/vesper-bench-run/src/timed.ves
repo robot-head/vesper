@@ -5,6 +5,7 @@
 use @vesper/bench::{
     AnalysisOut, BpBounds, Decision, PortError, Sample, analyze_pairs, regression_bp_bounds
 };
+use @vesper/bench-time::{Observed};
 use @vesper/tool-bench-kit::{Report};
 use @vesper/tool-bench-kit::options::{Metric, Options};
 use @vesper/tool-bench-kit::step_report::{signed};
@@ -13,6 +14,8 @@ use @vesper/tool-kit::json_out::{
     JsonOut, begin_object, end_object, json_out, key, string, string_bytes, unsigned
 };
 use self::errors::port_error_text;
+use self::observed::{observed_consistent, write_pmu};
+use self::pmu::provider_name;
 use self::report::{
     RankSource, decimal_string, decision_name, metric_name, metric_unit, signed_rank_report,
     write_analysis, write_pairs
@@ -26,6 +29,8 @@ const SCOPE: Str = "unoptimized finite scalar JIT kernels; measured windows incl
 const DISPATCH_NOTE: Str = "includes Rust/JIT dispatch and storage overhead; compilation/setup are outside windows\n";
 const GATE_REGRESSION: Str = "benchmark confidence gate detected a regression";
 const GATE_INCONCLUSIVE: Str = "benchmark confidence gate is inconclusive";
+const AVAILABLE: Str = "available";
+const PMU_NOTE: Str = "; hardware counts include clock/dispatch/observer boundary overhead; availability supplies no allocation/SIMD evidence\n";
 
 // What the compiler's answer says of one kernel (`jit` in the report).
 pub copy struct KernelStats {
@@ -140,10 +145,14 @@ fn write_arm(inout w: JsonOut, in info: ArmInfo, runs: u64, in cas: Slice[u8]) {
     end_object(inout w);
 }
 
-fn write_evidence(inout w: JsonOut, in extras: Extras) {
+fn write_evidence(inout w: JsonOut, hardware: bool, in extras: Extras) {
     begin_object(inout w);
     key(inout w, in "hardware_pmu");
-    string(inout w, in UNAVAILABLE);
+    if hardware {
+        string(inout w, in AVAILABLE);
+    } else {
+        string(inout w, in UNAVAILABLE);
+    }
     key(inout w, in "vectorization");
     if extras.vectorization_status.len() != 0 {
         string_bytes(inout w, in extras.vectorization_status.as_slice());
@@ -166,13 +175,23 @@ pub fn time_outcome(
     candidate_runs: u64,
     in baseline_label: Slice[u8],
     in report: Report,
+    in observed: Observed,
     in extras: Extras,
     inout outcome: Outcome,
     inout error: ChunkSeq[u8]
 ) -> bool {
-    let metric = Metric::MetricTime;
+    let metric = o.metric;
+    let counted = o.pmu;
+    if counted && !observed_consistent(in o, in report, in observed, inout error) {
+        return false;
+    }
+    let selected = match metric {
+        Metric::MetricTime => report.pairs.as_slice(),
+        Metric::MetricCycles => observed.cycle_pairs.as_slice(),
+        Metric::MetricInstructions => observed.instruction_pairs.as_slice(),
+    };
     let threshold = gate_threshold(in o);
-    let analysis = match analyse(in report.pairs.as_slice(), threshold) {
+    let analysis = match analyse(in selected, threshold) {
         Analysed::Done(a) => a,
         Analysed::AnalysisFailed(e) => {
             port_error_text(e, inout error);
@@ -195,6 +214,19 @@ pub fn time_outcome(
     unsigned(inout w, widen_u64(report.calls));
     key(inout w, in "candidate");
     write_arm(inout w, in candidate, candidate_runs, in ChunkSeq::new[u8]().as_slice());
+    if counted {
+        key(inout w, in "clock");
+        begin_object(inout w);
+        key(inout w, in "elapsed_run_ns");
+        decimal_string(inout w, report.elapsed);
+        key(inout w, in "pairs");
+        write_pairs(inout w, in report.pairs.as_slice(), Metric::MetricTime);
+        key(inout w, in "provider");
+        string(inout w, in TIME_PROVIDER);
+        key(inout w, in "unit");
+        string(inout w, in metric_unit(Metric::MetricTime));
+        end_object(inout w);
+    }
     key(inout w, in "config");
     begin_object(inout w);
     key(inout w, in "epochs");
@@ -204,16 +236,26 @@ pub fn time_outcome(
     key(inout w, in "warmup_epochs");
     unsigned(inout w, o.warmup);
     end_object(inout w);
-    key(inout w, in "elapsed_run_ns");
-    decimal_string(inout w, report.elapsed);
+    if !counted || metric == Metric::MetricTime {
+        key(inout w, in "elapsed_run_ns");
+        decimal_string(inout w, report.elapsed);
+    }
     key(inout w, in "evidence");
-    write_evidence(inout w, in extras);
+    write_evidence(inout w, counted, in extras);
     key(inout w, in "metric");
     string(inout w, in metric_name(metric));
     key(inout w, in "pairs");
-    write_pairs(inout w, in report.pairs.as_slice(), metric);
+    write_pairs(inout w, in selected, metric);
+    if counted {
+        key(inout w, in "pmu");
+        write_pmu(inout w, o.provider, in report, in observed);
+    }
     key(inout w, in "provider");
-    string(inout w, in TIME_PROVIDER);
+    if metric == Metric::MetricTime {
+        string(inout w, in TIME_PROVIDER);
+    } else {
+        string(inout w, in provider_name(o.provider));
+    }
     key(inout w, in "schema");
     string(inout w, in SCHEMA);
     key(inout w, in "scope");
@@ -222,7 +264,7 @@ pub fn time_outcome(
     let mut rank_json = json_out(false);
     if o.signed_rank {
         signed_rank_report(
-            in report.pairs.as_slice(),
+            in selected,
             metric,
             RankSource::RankEpochs,
             inout rank_json,
@@ -250,7 +292,11 @@ pub fn time_outcome(
     put(inout summary, in " paired epochs, ");
     push_decimal(inout summary, widen_u64(report.calls));
     put(inout summary, in " body calls, provider ");
-    put(inout summary, in TIME_PROVIDER);
+    if metric == Metric::MetricTime {
+        put(inout summary, in TIME_PROVIDER);
+    } else {
+        put(inout summary, in provider_name(o.provider));
+    }
     put(inout summary, in " (");
     put(inout summary, in metric_unit(metric));
     put(inout summary, in ")\nmedian upper ratio: ");
@@ -261,6 +307,11 @@ pub fn time_outcome(
     put(inout summary, in status);
     put(inout summary, in "\n");
     put(inout summary, in DISPATCH_NOTE);
+    if counted {
+        put(inout summary, in "PMU: ");
+        put(inout summary, in provider_name(o.provider));
+        put(inout summary, in PMU_NOTE);
+    }
     outcome.data.extend(in w.bytes.as_slice());
     outcome.text.extend(in summary.as_slice());
     outcome.text.extend(in text.as_slice());

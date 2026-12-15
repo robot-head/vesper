@@ -1,10 +1,12 @@
 // The unobserved timed run of two loaded kernels: `run_abba` over both
 // images with the Instant clock (@vesper/bench-time), then the report.
 use @vesper/bench-kernel::{Kernel, KernelError};
-use @vesper/bench-time::{Evidence, Measurement, measure};
+use @vesper/bench-pmu::{PerfGroup};
+use @vesper/bench-time::{Evidence, Measurement, measure_observed};
 use @vesper/tool-bench-kit::Config;
 use @vesper/tool-bench-kit::options::Options;
 use self::errors::{failure_text, kernel_error_text, port_error_text};
+use self::observed::{failure_outcome, harness_outcome};
 use self::timed::{ArmInfo, Extras, time_outcome};
 use self::Outcome;
 
@@ -38,8 +40,10 @@ fn close_error(result: Result[Unit, KernelError], inout error: ChunkSeq[u8]) -> 
 }
 
 // Measure `baseline` against `candidate` and render the report into
-// `outcome`; the kernels are closed either way. A failed run is the tool's
-// error, in `error`.
+// `outcome`; the kernels are closed either way. With `--pmu` the counters of
+// `group` observe every window (the caller closes them) and a failed run is a
+// report, not the tool's error. Otherwise a failed run is the tool's error, in
+// `error`.
 pub fn run_time(
     in o: Options,
     sink baseline: Kernel,
@@ -47,12 +51,19 @@ pub fn run_time(
     in baseline_info: ArmInfo,
     in candidate_info: ArmInfo,
     in baseline_label: Slice[u8],
+    group: PerfGroup,
     in extras: Extras,
     inout outcome: Outcome,
     inout error: ChunkSeq[u8]
-) -> bool eff [Ffi[BenchImage], Ffi[StdProcess]] {
-    let evidence = measure(sink baseline, sink candidate, run_config(in o));
-    let Evidence { measurement, baseline: base, candidate: cand, error: reason } = evidence;
+) -> bool eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[PerfSys]] {
+    let evidence = measure_observed(sink baseline, sink candidate, run_config(in o), o.pmu, group);
+    let Evidence {
+        measurement,
+        baseline: base,
+        candidate: cand,
+        error: reason,
+        observed
+    } = evidence;
     match measurement {
         Measurement::Timed(report) => {
             if !close_error(base.close, inout error) || !close_error(cand.close, inout error) {
@@ -66,16 +77,25 @@ pub fn run_time(
                 cand.calls,
                 in baseline_label,
                 in report,
+                in observed,
                 in extras,
                 inout outcome,
                 inout error
             )
         },
         Measurement::WindowFailure(failure) => {
+            if o.pmu {
+                failure_outcome(in o, failure, reason, observed.fault, inout outcome);
+                return true;
+            }
             failure_text(in failure, reason, inout error);
             false
         },
         Measurement::MeasurementFailure(e) => {
+            if o.pmu {
+                harness_outcome(in o, e, inout outcome);
+                return true;
+            }
             port_error_text(e, inout error);
             false
         },
