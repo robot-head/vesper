@@ -152,12 +152,17 @@ impl<T> EscrowPool<T> {
     pub fn poll_one(&mut self) -> Option<Poll<()>> {
         let mut entry = self.reap_ring.pop_front()?;
         let result = (entry.step)(&mut entry.cell);
+        self.finish_poll(entry, result);
+        Some(result)
+    }
+
+    fn finish_poll(&mut self, entry: ReapEntry<T>, result: Poll<()>) {
+        assert!(Rc::ptr_eq(&entry.cell.owner, &self.owner));
         if result.is_ready() {
             self.free.push(entry.cell);
         } else {
             self.reap_ring.push_back(entry);
         }
-        Some(result)
     }
 }
 
@@ -213,6 +218,41 @@ pub type ReapStep = fn(&mut [u8], u64) -> Poll<()>;
 struct ReapStatus {
     slot: Rc<CompletionSlot>,
     step: ReapStep,
+}
+
+// Only an unsubmitted reservation may hand its payload to a preparation
+// callback. The callback consumes that capability before issuing the token.
+pub(crate) struct ReservedLease(Box<EscrowCell<ReapStatus>>);
+
+impl ReservedLease {
+    pub(crate) fn prepare(
+        self,
+        prepare: impl FnOnce(&mut [u8]) -> usize,
+    ) -> (NativeLease, ReapToken) {
+        let mut cell = self.0;
+        let operations = prepare(cell.payload());
+        let slot = Rc::clone(&cell.state.slot);
+        assert!(
+            operations <= slot.terminal.len(),
+            "unadmitted escrow ticket count"
+        );
+        slot.remaining.set(operations);
+        for terminal in &slot.terminal[..operations.max(1)] {
+            terminal.set(None);
+        }
+        let token = ReapToken {
+            generation: slot.generation.get(),
+            slot,
+            operations,
+            _slab: Rc::clone(&cell.owner),
+        };
+        (NativeLease(cell), token)
+    }
+}
+
+pub(crate) struct PolledReap {
+    entry: ReapEntry<ReapStatus>,
+    result: Poll<()>,
 }
 
 /// Only the worker can transfer a live lease to its ring. Device-owned
@@ -282,30 +322,19 @@ impl PulseWorkerShard {
         step: ReapStep,
         prepare: impl FnOnce(&mut [u8]) -> usize,
     ) -> Option<(NativeLease, ReapToken)> {
+        Some(self.reserve(step)?.prepare(prepare))
+    }
+
+    pub(crate) fn reserve(&mut self, step: ReapStep) -> Option<ReservedLease> {
         let mut cell = self.pool.acquire()?;
-        let slot = Rc::clone(&cell.state.slot);
+        let slot = &cell.state.slot;
         let Some(generation) = slot.generation.get().checked_add(1) else {
             self.pool.claim(cell);
             return None;
         };
         slot.generation.set(generation);
         cell.state.step = step;
-        let operations = prepare(cell.payload());
-        assert!(
-            operations <= slot.terminal.len(),
-            "unadmitted escrow ticket count"
-        );
-        slot.remaining.set(operations);
-        for terminal in &slot.terminal[..operations.max(1)] {
-            terminal.set(None);
-        }
-        let token = ReapToken {
-            slot,
-            generation,
-            operations,
-            _slab: Rc::clone(&self.pool.owner),
-        };
-        Some((NativeLease(cell), token))
+        Some(ReservedLease(cell))
     }
 
     /// A normal claim consumes the matching completion evidence. On a
@@ -333,7 +362,23 @@ impl PulseWorkerShard {
     }
 
     pub fn poll_one(&mut self) -> Option<Poll<()>> {
-        self.pool.poll_one()
+        let poll = self.take_reap()?;
+        Some(self.finish_reap(poll()))
+    }
+
+    // Transfer one queued lease to the poller. The callback owns only that
+    // entry, allowing other tasks to detach on this shard while it runs.
+    pub(crate) fn take_reap(&mut self) -> Option<impl FnOnce() -> PolledReap + use<>> {
+        let mut entry = self.pool.reap_ring.pop_front()?;
+        Some(move || {
+            let result = (entry.step)(&mut entry.cell);
+            PolledReap { entry, result }
+        })
+    }
+
+    pub(crate) fn finish_reap(&mut self, polled: PolledReap) -> Poll<()> {
+        self.pool.finish_poll(polled.entry, polled.result);
+        polled.result
     }
 }
 

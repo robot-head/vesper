@@ -459,6 +459,79 @@ fn yield_cannot_complete_a_read_even_during_cancellation() {
 }
 
 #[test]
+fn dropping_a_retained_task_in_worker_callbacks_preserves_its_barrier() {
+    use std::cell::RefCell;
+    use std::task::Poll;
+    use vesper_fiber_abi::escrow::PulseWorkerShard;
+
+    // ReapStep is a function pointer. Use worker-local storage to give it
+    // ownership of another task on the same shard.
+    thread_local! {
+        static HELD: RefCell<Option<NativeTask>> = const { RefCell::new(None) };
+    }
+    const SLOTS: usize = 2;
+    const PAYLOAD: usize = 1;
+    const RESULT: u64 = 42;
+    let (jit, evidence, _) = setup();
+    for drop_in_prepare in [true, false] {
+        let shard = PulseWorkerShard::admit(PAYLOAD, SLOTS, PAYLOAD * SLOTS).unwrap();
+        let mut rt = NativeRuntime::with_escrow(
+            DelayedDriver {
+                restart_on_submit: true,
+                ..Default::default()
+            },
+            shard,
+        );
+        let fiber = jit.spawn_pulse_read(1, evidence.clone()).unwrap();
+        let (id, ticket) = rt
+            .spawn_with_escrow(
+                &mut Some((fiber, Some(dev_null()))),
+                |payload, result| {
+                    assert_eq!(result, RESULT);
+                    assert_eq!(payload[0], RESULT as u8);
+                    Poll::Ready(())
+                },
+                |_, payload| payload[0] = RESULT as u8,
+            )
+            .unwrap();
+        rt.tick(false).unwrap();
+        rt.tick(false).unwrap();
+        let retained = rt.take_retained().pop().expect("faulted read");
+        assert_eq!(retained.task.fiber_id(), id);
+        assert!(HELD.replace(Some(retained.task)).is_none());
+
+        let other = jit.spawn_pulse_read(2, evidence.clone()).unwrap();
+        rt.spawn_with_escrow_batch(
+            &mut Some((other, None)),
+            0,
+            |_, _| {
+                drop(HELD.take());
+                Poll::Ready(())
+            },
+            |_, _| {
+                if drop_in_prepare {
+                    drop(HELD.take());
+                }
+            },
+        )
+        .unwrap();
+        rt.cancel().unwrap();
+        // Give each lease a turn. The dropped task must still be waiting
+        // for the terminal completion, even after its sibling was reaped.
+        for _ in 0..SLOTS {
+            rt.tick(false).unwrap();
+        }
+        assert!(rt.live().is_empty());
+        assert_eq!(rt.pending_reapers(), 1);
+        assert!(ticket.complete(RESULT));
+        assert!(!ticket.complete(RESULT));
+        let stopped = rt.drain(1, false).unwrap_err();
+        assert_eq!(stopped.runtime.pending_reapers(), 0);
+        assert!(matches!(stopped.reason, Incomplete::Lost { fiber_ids } if fiber_ids == [id]));
+    }
+}
+
+#[test]
 fn faulted_tasks_are_retained_and_recoverable() {
     let (jit, evidence, _) = setup();
     let async_id = evidence.identity(1).unwrap();
