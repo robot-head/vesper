@@ -574,7 +574,7 @@ fn run_update(
         return crate::fail("system clock moved backward during verification");
     }
     let verified_at = clock_text(now)?;
-    let entry = binding::tuf_verified_entry(
+    let fields = binding::tuf_verified_fields(
         bootstrap,
         &stamp,
         &snapshot,
@@ -592,21 +592,19 @@ fn run_update(
         &bytes,
         plan.target_limit,
     );
-    if entry.is_empty() {
+    let view = fields.as_ref();
+    if view.custom().as_slice().is_empty() {
         return Err(refusal(
             &verified_at,
             Some(&bytes),
             "TUF artifact verification failed",
         ));
     }
-    // Adapt the authorized opaque extension to the public Rust API.
-    #[derive(serde::Deserialize)]
-    struct Extensions {
-        #[serde(default)]
-        custom: std::collections::BTreeMap<String, serde_json::Value>,
-    }
-    let extensions: Extensions =
-        serde_json::from_slice(&entry).map_err(|e| TufError(e.to_string()))?;
+    // Only the opaque extension crosses into the public Serde value type.
+    let custom =
+        serde_json::from_slice(view.custom().as_slice()).map_err(|e| TufError(e.to_string()))?;
+    let sha256 = String::from_utf8(view.sha256().as_slice().to_vec())
+        .map_err(|e| TufError(e.to_string()))?;
     let checkpoint = checkpoint_at(&verified_at)?;
     let metadata = crate::MetadataVersions {
         root: checkpoint.root_version()?,
@@ -617,10 +615,10 @@ fn run_update(
     *progress = Some(checkpoint.clone());
     Ok(crate::VerifiedUpdate {
         length: bytes.len() as u64,
-        sha256: crate::hash(&bytes),
+        sha256,
         bytes,
         target_name: target.clone(),
-        custom: extensions.custom,
+        custom,
         metadata,
         checkpoint,
         verified_at,

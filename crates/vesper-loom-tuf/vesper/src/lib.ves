@@ -867,6 +867,10 @@ pub fn tuf_sha256_hex(in data: ChunkSeq[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
         return v => v,
         raise(_e, _) => ChunkSeq::new[u8](),
     };
+    digest_text(in digest)
+}
+
+fn digest_text(in digest: ChunkSeq[u8]) -> ChunkSeq[u8] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut i: u64 = 0;
     loop {
@@ -3928,6 +3932,7 @@ const PIN_FLAGS: u64 = 2;
 const PIN_LENGTH: u64 = 3;
 const PIN_HASH_LEN: u64 = 4;
 const PIN_SHA256_BYTES: u64 = 32;
+const CUSTOM_MEMBER: Str = "custom";
 const SNAPSHOT_ROLE_NAME: Str = "snapshot";
 const ROLE_SUFFIX: Str = ".json";
 
@@ -5752,7 +5757,7 @@ pub fn tuf_parse_targets(
         if at_u8(in doc, tobj) != BYTE_LBRACE {
             return TGT_INVALID;
         }
-        let custom = kd_raw_member(in doc, tobj, in "custom", inout count);
+        let custom = kd_raw_member(in doc, tobj, in CUSTOM_MEMBER, inout count);
         if count > 1 || (count == 1 && at_u8(in doc, custom) != BYTE_LBRACE) {
             return TGT_INVALID;
         }
@@ -6536,6 +6541,103 @@ pub fn tuf_verified_entry(
     in data: Slice[u8],
     target_limit: u64
 ) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let mut digest = ChunkSeq::with_capacity[u8](PIN_SHA256_BYTES);
+    verified_payload(
+        in bootstrap,
+        in stamp,
+        in snapshot,
+        in clock,
+        in repository,
+        in previous,
+        in limits,
+        in updates,
+        in update_ends,
+        in target,
+        in names,
+        in name_ends,
+        in docs,
+        in doc_ends,
+        in data,
+        target_limit,
+        false,
+        inout digest
+    )
+}
+
+// Return only the application fields and the verified digest. No digest
+// escapes a failed verification, including a refused zero-byte artifact.
+pub struct VerifiedFields {
+    pub custom: ChunkSeq[u8],
+    pub sha256: ChunkSeq[u8]
+}
+
+pub fn tuf_verified_fields(
+    in bootstrap: ChunkSeq[u8],
+    in stamp: ChunkSeq[u8],
+    in snapshot: ChunkSeq[u8],
+    in clock: Str,
+    in repository: Str,
+    in previous: Slice[u8],
+    in limits: Slice[u64],
+    in updates: Slice[u8],
+    in update_ends: Slice[u64],
+    in target: Str,
+    in names: Slice[u8],
+    in name_ends: Slice[u64],
+    in docs: Slice[u8],
+    in doc_ends: Slice[u64],
+    in data: Slice[u8],
+    target_limit: u64
+) -> VerifiedFields eff [Ffi[Crypto]] {
+    let mut digest = ChunkSeq::with_capacity[u8](PIN_SHA256_BYTES);
+    let custom = verified_payload(
+        in bootstrap,
+        in stamp,
+        in snapshot,
+        in clock,
+        in repository,
+        in previous,
+        in limits,
+        in updates,
+        in update_ends,
+        in target,
+        in names,
+        in name_ends,
+        in docs,
+        in doc_ends,
+        in data,
+        target_limit,
+        true,
+        inout digest
+    );
+    let sha256 = if custom.is_empty() {
+        ChunkSeq::new[u8]()
+    } else {
+        digest_text(in digest)
+    };
+    VerifiedFields { custom, sha256 }
+}
+
+fn verified_payload(
+    in bootstrap: ChunkSeq[u8],
+    in stamp: ChunkSeq[u8],
+    in snapshot: ChunkSeq[u8],
+    in clock: Str,
+    in repository: Str,
+    in previous: Slice[u8],
+    in limits: Slice[u64],
+    in updates: Slice[u8],
+    in update_ends: Slice[u64],
+    in target: Str,
+    in names: Slice[u8],
+    in name_ends: Slice[u64],
+    in docs: Slice[u8],
+    in doc_ends: Slice[u64],
+    in data: Slice[u8],
+    target_limit: u64,
+    fields_only: bool,
+    inout digest: ChunkSeq[u8]
+) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
     if target_limit == 0 || data.len() > target_limit {
         return ChunkSeq::new[u8]();
     }
@@ -6559,7 +6661,6 @@ pub fn tuf_verified_entry(
         return ChunkSeq::new[u8]();
     }
     let doc = selected_document(slot, in docs, in doc_ends);
-    let mut digest = ChunkSeq::with_capacity[u8](PIN_SHA256_BYTES);
     let mut length: u64 = 0;
     if !selected_pin(in target, in doc, inout length, inout digest)
         || data.len() != length
@@ -6573,6 +6674,19 @@ pub fn tuf_verified_entry(
     let value = kd_raw_member(in doc, targets, in target, inout count);
     if count != 1 {
         return ChunkSeq::new[u8]();
+    }
+    if fields_only {
+        let custom = kd_raw_member(in doc, value, in CUSTOM_MEMBER, inout count);
+        if count == 0 {
+            let mut empty = ChunkSeq::new[u8]();
+            empty.push(BYTE_LBRACE);
+            empty.push(BYTE_RBRACE);
+            return empty;
+        }
+        if count != 1 || at_u8(in doc, custom) != BYTE_LBRACE {
+            return ChunkSeq::new[u8]();
+        }
+        return rt_copy(in doc, custom, kd_skip_value(in doc, custom));
     }
     rt_copy(in doc, value, kd_skip_value(in doc, value))
 }
