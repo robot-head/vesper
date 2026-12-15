@@ -18,7 +18,7 @@ use self::component::{
 use self::host::{
     FLOOR, LOG, LEVELS, KV_GET, KV_PUT, KV_SPAN, KV_RENAME, kv_data, ENTRY_FIELDS, CURSOR_NEW,
     CURSOR_NEXT, CURSOR_SKIP, CURSOR_DROP, PAIR, RESULT_SIZE, RESULT_PAYLOAD, FAULT_PAYLOAD, ERR,
-    QUOTA, DENIED
+    QUOTA, DENIED, UTF8, COMPACT, binding
 };
 use self::module::{Module, function_at, memory_provider, same, lookup, NO_START};
 use self::images::{initialize};
@@ -486,6 +486,36 @@ fn alias(
     }
 }
 
+const MAX_OPTIONS: u64 = 2;
+
+// A canonical lowering chooses its own encoding. Two lowerings of the
+// same function may use different encodings in a single guest module.
+fn string_encoding(
+    in b: Slice[u8],
+    inout c: Cursor,
+    needs_memory: bool,
+    aliased: bool
+) -> u8 eff [Fail[u64]] {
+    let count = index(in b, inout c);
+    require(count <= MAX_OPTIONS);
+    let mut memory = false;
+    let mut encoded = false;
+    let mut encoding = UTF8;
+    for i in 0..count {
+        let option = read(in b, inout c);
+        if option == MEMORY_OPTION {
+            require(!memory && aliased && index(in b, inout c) == 0);
+            memory = true;
+        } else {
+            require(!encoded && option <= COMPACT);
+            encoding = option;
+            encoded = true;
+        }
+    }
+    require(memory == needs_memory);
+    encoding
+}
+
 fn canonical(
     in b: Slice[u8],
     inout c: Cursor,
@@ -504,27 +534,20 @@ fn canonical(
         require(mode == LOWER);
         resolve(in b, inout c, in g.funcs.as_slice())
     };
-    let options = index(in b, inout c);
     let uses_memory = symbol == LOG
         || symbol == KV_GET
         || symbol == KV_PUT
         || symbol == KV_SPAN
         || symbol == KV_RENAME
         || symbol == CURSOR_NEXT;
-    if symbol == RUN_BINDING || uses_memory {
-        require(g.aliased && options == 1);
-        expect(in b, inout c, MEMORY_OPTION);
-        require(index(in b, inout c) == 0);
-    } else {
-        require(options == 0);
-    }
+    let encoding = string_encoding(in b, inout c, symbol == RUN_BINDING || uses_memory, g.aliased);
     if mode == LIFT {
         require(symbol == SET || symbol == RUN_BINDING);
         require(resolve(in b, inout c, in g.types.as_slice()) == symbol);
         g.funcs.push(symbol);
     } else {
         require(uses_memory || symbol == FLOOR || symbol == CURSOR_NEW || symbol == CURSOR_SKIP);
-        g.core.push(symbol);
+        g.core.push(binding(symbol, encoding));
     }
 }
 

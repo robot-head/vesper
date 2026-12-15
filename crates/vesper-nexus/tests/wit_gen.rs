@@ -939,6 +939,159 @@ impl kv_bindings::store::Host for KvHost {
 
 const KV_BUDGET: u64 = 50_000;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod canonical_strings {
+    use super::*;
+    use vesper_nexus::interpreter::{
+        BOUNDS, INVALID, OK, POISONED, wasm_call_kv, wasm_kv, wasm_open_kv,
+    };
+
+    const UTF8: &str = "string-encoding=utf8";
+    const UTF16: &str = "string-encoding=utf16";
+    const COMPACT: &str = "string-encoding=latin1+utf16";
+    const WIDE: u32 = 1 << 31;
+    const LOG_CALL: &str = "(call $log (i32.const 64) (i32.const 2))";
+    const LOWER: &str = "(canon lower (func $log) (memory $memory))";
+
+    fn logging(encoding: &str, data: &str, ptr: u32, len: u32) -> String {
+        KV_GUEST
+            .replace(
+                LOWER,
+                &format!("(canon lower (func $log) {encoding} (memory $memory))"),
+            )
+            .replace(r#""kv""#, &format!(r#""{data}""#))
+            .replace(
+                LOG_CALL,
+                &format!("(call $log (i32.const {ptr}) (i32.const {len}))"),
+            )
+    }
+
+    fn compare(source: &str, expected: &[&str]) {
+        let (mut store, exports) = kv_instance(source);
+        store.set_fuel(KV_BUDGET).unwrap();
+        let (reference,) = exports.run.call(&mut store, (4,)).unwrap();
+        assert_eq!(store.data().logged, expected);
+        let bytes = wat::parse_str(source).unwrap();
+        let text = expected.concat();
+        let mut log = vec![0; text.len()];
+        let actual = wasm_kv(&bytes, "run", &[4], KV_BUDGET, 0, 0, &mut log);
+        assert_eq!(actual.status, OK, "{source}");
+        assert_eq!(Ok(actual.value), reference);
+        assert_eq!(actual.logs, expected.len() as u64);
+        assert_eq!(actual.written, text.len() as u64);
+        assert_eq!(actual.consumed, KV_BUDGET - store.get_fuel().unwrap());
+        assert_eq!(log, text.as_bytes());
+        if !log.is_empty() {
+            log.pop();
+            assert_eq!(
+                wasm_kv(&bytes, "run", &[4], KV_BUDGET, 0, 0, &mut log).status,
+                BOUNDS
+            );
+        }
+    }
+
+    #[test]
+    fn transcodes_scalar_boundaries_and_compact_lengths() {
+        const DATA: &str =
+            r"\00\00\7f\00\80\00\ff\07\00\08\ff\d7\00\e0\ff\ff\00\d8\00\dc\ff\db\ff\df";
+        const TEXT: &str =
+            "\0\u{7f}\u{80}\u{7ff}\u{800}\u{d7ff}\u{e000}\u{ffff}\u{10000}\u{10ffff}";
+        for (encoding, bytes, count, expected) in [
+            (UTF8, "λ", 2, "λ"),
+            (UTF16, DATA, 12, TEXT),
+            (COMPACT, DATA, WIDE | 12, TEXT),
+            (COMPACT, r"\00\7f\80\ff", 4, "\0\u{7f}\u{80}ÿ"),
+            (COMPACT, "", WIDE, ""),
+            (UTF16, "", 0, ""),
+        ] {
+            compare(&logging(encoding, bytes, 64, count), &[expected]);
+        }
+    }
+
+    #[test]
+    fn each_lowering_keeps_its_encoding() {
+        let source = KV_GUEST
+            .replace(
+                &format!("(core func $log {LOWER})"),
+                &format!("(core func $log {LOWER}) (core func $wide (canon lower (func $log) (memory $memory) {UTF16}))"),
+            )
+            .replace(r#"(import "h" "log""#, r#"(import "h" "wide" (func $wide (param i32 i32))) (import "h" "log""#)
+            .replace(r#"(export "log" (func $log))"#, r#"(export "log" (func $log)) (export "wide" (func $wide))"#)
+            .replace(LOG_CALL, &format!("{LOG_CALL} (call $wide (i32.const 64) (i32.const 1)) {LOG_CALL}"));
+        compare(&source, &["kv", "\u{766b}", "kv"]);
+    }
+
+    #[test]
+    fn traps_before_publishing_invalid_text() {
+        for (encoding, bytes, ptr, count, status) in [
+            (UTF16, r"\00\d8", 64, 1, INVALID),
+            (UTF16, r"\00\dc", 64, 1, INVALID),
+            (COMPACT, r"\00\d8\00\d8", 64, WIDE | 2, INVALID),
+            (UTF16, r"\00\d8\00\00", 64, 2, INVALID),
+            (COMPACT, "xy", 65, 1, BOUNDS),
+            (UTF16, "xy", 65, 0, BOUNDS),
+            (COMPACT, "", 65534, WIDE | 2, BOUNDS),
+            (UTF16, "", 64, u32::MAX, BOUNDS),
+        ] {
+            let source = logging(encoding, bytes, ptr, count);
+            let (mut store, exports) = kv_instance(&source);
+            assert!(exports.run.call(&mut store, (1,)).is_err());
+            assert!(store.data().logged.is_empty());
+            let mut guest = wasm_open_kv(&wat::parse_str(&source).unwrap()).unwrap();
+            let mut log = [0; 16];
+            for expected in [status, POISONED] {
+                let actual = wasm_call_kv(&mut guest, "run", &[1], KV_BUDGET, 0, 0, &mut log);
+                assert_eq!(
+                    (actual.status, actual.logs, actual.written),
+                    (expected, 0, 0)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rename_checks_both_compact_strings_independently() {
+        for (first, second, status) in [
+            (2, WIDE | 1, OK),
+            (WIDE | 1, 2, OK),
+            (WIDE | 1, WIDE | 1, INVALID),
+            (WIDE | 2, 2, INVALID),
+        ] {
+            // The data holds a Latin-1 pair, a UTF-16 high surrogate,
+            // and a UTF-16 scalar. Vary the second pointer accordingly.
+            let second_ptr = if status == OK { 68 } else { 66 };
+            let source = kv_store_component()
+                .replace(r#"(func $store "rename")"#, &format!(r#"(func $store "rename") {COMPACT}"#))
+                .replace(r#""kv""#, r#""kv\00\d8\bb\03""#)
+                .replace(
+                    "(call $rename (i32.const 64) (i32.const 2) (i32.const 65) (i32.const 1))",
+                    &format!("(call $rename (i32.const 64) (i32.const {first}) (i32.const {second_ptr}) (i32.const {second}))"),
+                );
+            let (mut store, exports) = kv_instance(&source);
+            store.set_fuel(KV_BUDGET).unwrap();
+            let expected = exports.run.call(&mut store, (u64::MAX,));
+            let bytes = wat::parse_str(&source).unwrap();
+            let actual = wasm_kv(&bytes, "run", &[u64::MAX], KV_BUDGET, 0, 0, &mut [0; 2]);
+            assert_eq!(actual.status, status);
+            if status == OK {
+                assert_eq!(expected.unwrap().0, Ok(actual.value));
+                assert_eq!(actual.consumed, KV_BUDGET - store.get_fuel().unwrap());
+            } else {
+                assert!(expected.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_options() {
+        for options in [format!("{UTF8} {UTF16}"), "(memory $memory)".to_string()] {
+            let bytes = wat::parse_str(logging(&options, "", 64, 0)).unwrap();
+            assert!(Component::new(&Engine::default(), &bytes).is_err());
+            assert!(wasm_open_kv(&bytes).is_err());
+        }
+    }
+}
+
 fn kv_instance(source: &str) -> (Store<KvHost>, kv_bindings::Exports) {
     let engine = Engine::new(wasmtime::Config::new().consume_fuel(true)).unwrap();
     let mut linker: Linker<KvHost> = Linker::new(&engine);
