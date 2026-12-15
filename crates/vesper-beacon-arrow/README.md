@@ -156,7 +156,12 @@ directly through their generated native bindings.
   Do not also consume those messages with `call_next`. After the last
   batch, use `call_half_close` and wait until the pending list is empty.
   A closed stream with outstanding IDs has missing acknowledgements.
-  The I/O owner enforces the status timeout.
+  Use `call_wait_ack` with monotonic elapsed nanoseconds for a timed
+  receive. A buffered result wins even when the timeout is zero. The
+  I/O owner wakes the call on input or expiry. On the server, pass the
+  decoder error or sink reservation result to `call_admission`. A full
+  queue returns `WAIT_ADMISSION` until the timeout, then sends a retryable
+  status. A closed queue sends an unavailable status.
   For the server, create a peer with `call_listen` after negotiating TLS
   with ALPN `h2`. Drain its settings, feed client bytes, and read `route`
   after request headers have been validated. Use `call_next` for each
