@@ -2,6 +2,38 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 linked requests and empty slices (#7802)
+
+**Owner review requested** for the Chapter 1 additions, matrix and tracker.
+Gaps 3 and 10 remain open.
+
+```text
+cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- empty_views_at_heap_end dynamic_slice_order scoped_slice_access scope_checks_both --test-threads=3
+QEMU_AARCH64=/usr/bin/qemu-aarch64 VESPER_FIBER_ARTIFACTS="$PWD/target" aspect manuscript chapter-one -- "$WASMTIME_BIN" bazel-bin/vesper-cli.wasm "$LEAN" "$TYPST" bazel-bin/shipped/vesper
+```
+
+All four Rust gates passed. At the logical heap end an empty root
+previously had length one on both memory layouts. An empty suffix
+could accept a write. Both now retain length zero and reject that write.
+The final valid word remains writable. The isolated Wasm replay checked
+43 theorems and 690 declarations. Changing the unsigned comparison,
+address mask or descriptor offset broke the corresponding emission proof.
+
+The preceding revision `814a4309a` passed the full Chapter 1 check
+with 331 citations using the rebuilt CLI (SHA-256
+`468c8ccb42892b5755815537d9839ed3c957800751d02f11dac0a162641096fb`).
+That run predates the new leaf, schedule and view proofs.
+
+The second command requires the linked fiber archives for both Linux
+targets. It rebuilt the allocator from the production suffix, checked
+the ABI and compared the object with the linked symbol on both targets.
+All 18 vectors passed on native x86-64 and emulated AArch64. Changing
+the sixth expected charge from 10 to 9 in scratch gave exit 6 on both.
+The isolated audit of 13 native and extraction roots replayed 2,059
+declarations. Both isolated replays used only the three standard axioms.
+The leaf proofs assume distinct valid stack and output regions. Neither
+physical Arm execution nor arbitrary program lowering follows from this.
+
 ## Chapter 1 dynamic requests, emitted accesses and updates (#7802)
 
 **Owner review requested** for the new evidence rows and status entries.

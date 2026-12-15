@@ -828,4 +828,7 @@ theorem sequence_exhaustion (s : Scope) (cursor : UInt64) (jobs : Schedule Progr
 #print axioms aligned
 #print axioms emitted_fusion
 
+theorem isolated_dispatch :
+    IsolatedAllocation.Vesper.dispatch_arena = dispatch_arena := by rfl
+
 end Vesper.ArenaCorrespondence

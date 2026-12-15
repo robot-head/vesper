@@ -622,11 +622,16 @@ _ARENA_SAMPLE = "tests/fixtures/lean_extract/arena/allocate_once.ves"
 ARENA_PROOF = "tests/fixtures/lean_extract/arena_return.proofs.lean"
 _ARENA_LIBRARY = "arena"
 _ARENA_FUNCTION = "allocate_once"
-_ARENA_LABEL = "vesper_" + _ARENA_LIBRARY + "_" + _ARENA_FUNCTION
+DYNAMIC_DRIVER = "tests/fixtures/lean_extract/arena_driver.s"
+_DYNAMIC_FUNCTION = "dispatch_arena"
+_DYNAMIC_EFFECT = "linear effect Allocation {"
+_DYNAMIC_PARAMS = ["start", "amount", "limit", "alignment"]
+_DYNAMIC_PAYLOAD = [_STATE_WORD, _STATE_WORD, _STATE_WORD]
+_DYNAMIC_RESULT = {"kind": "named", "name": "Option", "args": [{"kind": "tuple", "items": _DYNAMIC_PAYLOAD}]}
 _ARENA_INTERFACE = "vesper.native.export-abi/1"
 _STD_IMPORT = "import «Std»"
 
-def _arena_code(ctx, repository, root, cli, target, expected, width):
+def _arena_code(ctx, repository, root, cli, target, expected, width, function = _ARENA_FUNCTION):
     artifact = root + "/" + target + ".o"
     interface = artifact + ".json"
     _run(ctx, repository, cli + ["build", "--lib", "--target", target, "--lib-name", _ARENA_LIBRARY, root, "-o", artifact, "--interface", interface])
@@ -634,14 +639,36 @@ def _arena_code(ctx, repository, root, cli, target, expected, width):
     _require(api["abi"] == _ARENA_INTERFACE and api["library"] == _ARENA_LIBRARY, "wrong allocator ABI")
     _require(len(api["functions"]) == 1, "expected one allocator")
     fn = api["functions"][0]
-    _require(fn["name"] == _ARENA_FUNCTION and fn["symbol"] == _ARENA_LABEL and not fn["params"], "wrong allocator entry")
-    _require(fn["result"] == _STATE_WORD and fn["result_words"] == 1 and not fn["result_pointer"] and not fn["errors"], "allocator must return one u64")
+    label = "vesper_" + _ARENA_LIBRARY + "_" + function
+    _require(fn["name"] == function and fn["symbol"] == label and not fn["errors"], "wrong allocator entry")
+    dynamic = function == _DYNAMIC_FUNCTION
+    params = _DYNAMIC_PARAMS if dynamic else []
+    _require([p["name"] for p in fn["params"]] == params, "wrong allocator arguments")
+    for param in fn["params"]:
+        _require(param["ty"] == _STATE_WORD and not param["pointer"], "expected scalar allocator input")
+    result = _DYNAMIC_RESULT if dynamic else _STATE_WORD
+    words = 1 + len(_DYNAMIC_PAYLOAD) if dynamic else 1
+    _require(fn["result"] == result and fn["result_words"] == words and fn["result_pointer"] == dynamic, "wrong allocator result layout")
     obj = _read_elf(ctx, repository, artifact, _ELF_OBJECT)
-    units = _symbol_units(obj, _ARENA_LABEL, expected, width)
+    units = _symbol_units(obj, label, expected, width)
     linked = artifact + ".elf"
-    _run(ctx, repository, [_linker(ctx, repository), "--gc-sections", "-e", _ARENA_LABEL, artifact, "-o", linked])
+    driver = []
+    if dynamic:
+        driver = [artifact + ".driver.o"]
+        define = "--defsym=ARM64=" + ("1" if target == _STATE_TARGET else "0")
+        _run(ctx, repository, ["llvm-mc", "-triple", target, define, "-filetype=obj", DYNAMIC_DRIVER, "-o"] + driver)
+    entry = "_start" if dynamic else label
+    _run(ctx, repository, [_linker(ctx, repository), "--gc-sections", "-e", entry] + driver + [artifact, "-o", linked])
     image = _read_elf(ctx, repository, linked, _ELF_IMAGE)
-    _require(_symbol_units(image, _ARENA_LABEL, expected, width) == units, "allocator changed at link time")
+    _require(_symbol_units(image, label, expected, width) == units, "allocator changed at link time")
+    if dynamic and ctx.std.env.var("QEMU_AARCH64"):
+        if target == _STATE_TARGET:
+            _run(ctx, repository, [ctx.std.env.var("QEMU_AARCH64"), linked])
+        elif _run(ctx, repository, ["uname", "-m"]).strip() == "x86_64":
+            _run(ctx, repository, [linked])
+        else:
+            _run(ctx, repository, ["qemu-x86_64", linked])
+        _log(ctx, "executed linked allocator checks for " + target)
     return units
 
 # Keep the two complete extractions in separate namespaces. The normal
@@ -665,6 +692,29 @@ def arena_exports(ctx, repository, compiler, destination, source, wasmtime = Non
     code.append("def allocator_x86 : List UInt8 := " + str(x86))
     _require(ctx.std.fs.read_to_string(unit) == source, "allocator source changed during verification")
     return "\n".join(code)
+
+def dynamic_arena_exports(ctx, repository, compiler, destination, source, wasmtime = None):
+    # The native library interface exports every public definition. Isolate
+    # the ABI-compatible suffix and check its extraction against the full
+    # module in Lean. No wrapper, substituted input or rewritten body.
+    _, effect, tail = source.partition(_DYNAMIC_EFFECT)
+    _require(effect and _DYNAMIC_EFFECT not in tail, "expected one allocator effect")
+    root = destination + "/dynamic-arena"
+    unit = root + "/src/lib.ves"
+    ctx.std.fs.create_dir_all(root + "/src")
+    ctx.std.fs.write(root + "/Loom.toml", _STATE_MANIFEST.replace(_STATE_LIBRARY, _ARENA_LIBRARY))
+    ctx.std.fs.write(unit, effect + tail)
+    cli = [wasmtime, "run", "--dir", root, compiler] if wasmtime else [compiler]
+    isolated = _run(ctx, repository, cli + ["emit", unit, "--emit", "lean"])
+    _require(isolated.startswith(_STD_IMPORT + "\n"), "unexpected dynamic allocator imports")
+    arm = _arena_code(ctx, repository, root, cli, _STATE_TARGET, _ARM_FORMAT, _ARM_INSTRUCTION_BYTES, _DYNAMIC_FUNCTION)
+    x86 = _arena_code(ctx, repository, root, cli, _X86_TARGET, _X86_FORMAT, _X86_INSTRUCTION_UNIT, _DYNAMIC_FUNCTION)
+    _require(ctx.std.fs.read_to_string(unit) == effect + tail, "dynamic allocator changed during verification")
+    return "\n".join([
+        "namespace IsolatedAllocation", isolated[len(_STD_IMPORT):], "end IsolatedAllocation",
+        "def allocator_dynamic_arm : List UInt32 := " + str(arm),
+        "def allocator_dynamic_x86 : List UInt8 := " + str(x86),
+    ])
 
 STATE_FIXTURE = "tests/fixtures/lean_extract/" + _STATE_FIXTURE + ".ves"
 STATE_SCALAR_PROOF = "tests/fixtures/lean_extract/aarch64.proofs.lean"
