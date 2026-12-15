@@ -21,6 +21,21 @@ impl Abi for GenericEncodingResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroupHeader { pub status: u32, pub enabled: u64, pub running: u64 }
+
+impl Abi for GroupHeader {
+    const WORDS: usize = 3;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.status, &mut out[0..]);
+        Abi::put(&self.enabled, &mut out[1..]);
+        Abi::put(&self.running, &mut out[2..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        GroupHeader { status: Abi::get(&words[0..]), enabled: Abi::get(&words[1..]), running: Abi::get(&words[2..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ParseFormatResult { pub ok: bool, pub err_code: u32, pub word: u32, pub count: u64 }
 
 impl Abi for ParseFormatResult {
@@ -113,6 +128,15 @@ pub mod repr {
         pub config: u64,
     }
 
+    /// Mirror of the Vesper copy struct `GroupHeader` (3 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct GroupHeader {
+        pub status: vesper_port_abi::Word<u32>,
+        pub enabled: u64,
+        pub running: u64,
+    }
+
     /// Mirror of the Vesper copy struct `ParseFormatResult` (4 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -191,6 +215,35 @@ impl repr::GenericEncodingResult {
     /// The Rust value of the mirror.
     pub fn to_value(&self) -> GenericEncodingResult {
         <GenericEncodingResult as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
+// The mirror of `GroupHeader` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::GroupHeader>() == 3 * 8);
+    assert!(core::mem::align_of::<repr::GroupHeader>() == 8);
+    assert!(core::mem::offset_of!(repr::GroupHeader, status) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::GroupHeader, enabled) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::GroupHeader, running) == 2 * 8);
+};
+
+// SAFETY: `repr::GroupHeader` is `#[repr(C)]`, 3 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::GroupHeader {
+    const WORDS: usize = 3;
+}
+
+impl repr::GroupHeader {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &GroupHeader) -> Self {
+        let mut words = [0u64; 3];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> GroupHeader {
+        <GroupHeader as Abi>::get(vesper_port_abi::mirror_words(self))
     }
 }
 
@@ -345,6 +398,7 @@ impl repr::WindowToken {
 }
 
 const _: () = assert!(<GenericEncodingResult as Abi>::WORDS == 3);
+const _: () = assert!(<GroupHeader as Abi>::WORDS == 3);
 const _: () = assert!(<ParseFormatResult as Abi>::WORDS == 4);
 const _: () = assert!(<PlaceBitsResult as Abi>::WORDS == 2);
 const _: () = assert!(<WindowDelta as Abi>::WORDS == 4);
@@ -360,8 +414,10 @@ unsafe extern "C" {
     fn vesper_bench_pmu_pmu_before(result: *mut u64, state: *mut u64, owner: i64, start: i64, readable: i64, cycles: i64, instructions: i64) -> i64;
     fn vesper_bench_pmu_pmu_begin_status(state: *mut u64, owner: i64) -> i64;
     fn vesper_bench_pmu_pmu_checked_delta(result: *mut u64, start_cycles: i64, start_instructions: i64, cycles: i64, instructions: i64, elapsed: i64) -> i64;
+    fn vesper_bench_pmu_pmu_decode_group(result: *mut u64, bytes: *mut u64, ids: *mut u64, values: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_end_status(state: *mut u64, token: *mut u64, owner: i64) -> i64;
     fn vesper_bench_pmu_pmu_generic_encoding(result: *mut u64, event_id: i64) -> i64;
+    fn vesper_bench_pmu_pmu_group_delta(enabled_before: i64, running_before: i64, before: *mut u64, enabled_after: i64, running_after: i64, after: *mut u64, delta: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_parse_format(result: *mut u64, text: *mut u64, out_ranges: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_place_bits(result: *mut u64, ranges: *mut u64, value: i64) -> i64;
 }
@@ -417,6 +473,16 @@ pub fn pmu_checked_delta(start_cycles: u64, start_instructions: u64, cycles: u64
     vesper_port_abi::mirror_from_words::<repr::WindowDelta>(&result[0..])
 }
 
+/// Calls `pmu_decode_group` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_decode_group`).
+pub fn pmu_decode_group(bytes: &[u8], ids: &[u64], values: &mut [u64]) -> repr::GroupHeader {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_bench_pmu_pmu_decode_group` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_slice(ids, |view_ids| vesper_port_abi::with_slice_mut(values, |view_values| unsafe { vesper_bench_pmu_pmu_decode_group(result.as_mut_ptr(), view_bytes, view_ids, view_values) })));
+    vesper_port_abi::mirror_from_words::<repr::GroupHeader>(&result[0..])
+}
+
 /// Calls `pmu_end_status` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_end_status`).
 pub fn pmu_end_status(state: &repr::WindowState, token: &repr::WindowToken, owner: u64) -> u32 {
     // SAFETY: `vesper_bench_pmu_pmu_end_status` has exactly this signature in the export ABI; every
@@ -434,6 +500,15 @@ pub fn pmu_generic_encoding(event_id: u32) -> repr::GenericEncodingResult {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_bench_pmu_pmu_generic_encoding(result.as_mut_ptr(), event_id as i64) };
     vesper_port_abi::mirror_from_words::<repr::GenericEncodingResult>(&result[0..])
+}
+
+/// Calls `pmu_group_delta` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_group_delta`).
+pub fn pmu_group_delta(enabled_before: u64, running_before: u64, before: &[u64], enabled_after: u64, running_after: u64, after: &[u64], delta: &mut [u64]) -> u32 {
+    // SAFETY: `vesper_bench_pmu_pmu_group_delta` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(before, |view_before| vesper_port_abi::with_slice(after, |view_after| vesper_port_abi::with_slice_mut(delta, |view_delta| unsafe { vesper_bench_pmu_pmu_group_delta(enabled_before as i64, running_before as i64, view_before, enabled_after as i64, running_after as i64, view_after, view_delta) })));
+    raw as u32
 }
 
 /// Calls `pmu_parse_format` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_parse_format`).
