@@ -668,7 +668,7 @@ fn installed_callbacks_keep_owner_state_and_reject_partial_replacement() {
         r#"(invoke "run" (i32.const 0)) (i32.const 17))"#,
     );
     assert_eq!(
-        wasm_share_table(&mut owner.instance).err(),
+        wasm_share_table(&mut owner.instance.borrow_mut()).err(),
         Some(LINK_ERROR)
     );
     for (extra, status) in [
@@ -683,7 +683,7 @@ fn installed_callbacks_keep_owner_state_and_reject_partial_replacement() {
         );
         let bytes = wat::parse_str(source).unwrap();
         assert_eq!(
-            wasm_install_elements(&mut owner.instance, LIBRARY, &bytes).err(),
+            wasm_install_elements(&mut owner.instance.borrow_mut(), LIBRARY, &bytes).err(),
             Some(status)
         );
         owner.action(&mut literals, RETURN, RUN_40);
@@ -1597,7 +1597,8 @@ struct ScriptStore {
 struct ScriptModule<'a> {
     family: Rc<RefCell<ScriptStore>>,
     oracle: Instance,
-    instance: CoreInstance,
+    instance: Rc<RefCell<CoreInstance>>,
+    member: Option<u64>,
     isolated: HashMap<&'a str, Vec<u8>>,
     bytes: Vec<u8>,
 }
@@ -1660,10 +1661,42 @@ impl<'a> ScriptModule<'a> {
                 shared: None,
             })),
             oracle,
-            instance,
+            instance: Rc::new(RefCell::new(instance)),
+            member: None,
             isolated,
             bytes,
         }
+    }
+
+    fn attach(&self, name: &str, bytes: Vec<u8>, module: &Module) -> Self {
+        assert!(self.member.is_none());
+        let store = &mut self.family.borrow_mut().store;
+        let mut linker = wasmtime::Linker::new(store.engine());
+        linker.instance(&mut *store, name, self.oracle).unwrap();
+        store.set_fuel(BUDGET).unwrap();
+        let oracle = linker.instantiate(store, module).unwrap();
+        let member = wasm_attach_core(&mut self.instance.borrow_mut(), name, &bytes).unwrap();
+        Self {
+            family: Rc::clone(&self.family),
+            oracle,
+            instance: Rc::clone(&self.instance),
+            member: Some(member),
+            isolated: HashMap::new(),
+            bytes,
+        }
+    }
+
+    fn reject_attachment(&self, name: &str, bytes: &[u8], module: &Module) {
+        let store = &mut self.family.borrow_mut().store;
+        let mut linker = wasmtime::Linker::new(store.engine());
+        linker.instance(&mut *store, name, self.oracle).unwrap();
+        store.set_fuel(BUDGET).unwrap();
+        let error = linker.instantiate(store, module).unwrap_err();
+        assert!(error.downcast_ref::<Trap>().is_none());
+        assert_eq!(
+            wasm_attach_core(&mut self.instance.borrow_mut(), name, bytes),
+            Err(LINK_ERROR)
+        );
     }
 
     fn install_elements(&mut self, name: &str, bytes: &[u8], module: &Module) {
@@ -1672,7 +1705,7 @@ impl<'a> ScriptModule<'a> {
         linker.instance(&mut *store, name, self.oracle).unwrap();
         store.set_fuel(BUDGET).unwrap();
         linker.instantiate(store, module).unwrap();
-        wasm_install_elements(&mut self.instance, name, bytes).unwrap();
+        wasm_install_elements(&mut self.instance.borrow_mut(), name, bytes).unwrap();
     }
 
     fn import_storage(&mut self, name: &str, bytes: Vec<u8>, module: &Module) -> Self {
@@ -1690,17 +1723,25 @@ impl<'a> ScriptModule<'a> {
                 .imports()
                 .any(|item| matches!(item.ty(), wasmtime::ExternType::Table(_)))
             {
-                wasm_share_table(&mut self.instance).unwrap()
+                wasm_share_table(&mut self.instance.borrow_mut()).unwrap()
             } else {
-                wasm_share_memory(&mut self.instance).unwrap()
+                wasm_share_memory(&mut self.instance.borrow_mut()).unwrap()
             }
         });
-        let instance =
-            wasm_import_storage(&self.instance, shared, name, &bytes, memory, BUDGET).unwrap();
+        let instance = wasm_import_storage(
+            &self.instance.borrow(),
+            shared,
+            name,
+            &bytes,
+            memory,
+            BUDGET,
+        )
+        .unwrap();
         Self {
             family: Rc::clone(&self.family),
             oracle,
-            instance,
+            instance: Rc::new(RefCell::new(instance)),
+            member: None,
             isolated: HashMap::new(),
             bytes,
         }
@@ -1737,7 +1778,12 @@ impl<'a> ScriptModule<'a> {
                 .unwrap();
             let global = self.oracle.get_global(&mut *store, name.as_ref()).unwrap();
             let output = global.get(&mut *store);
-            let actual = wasm_read_global(&self.instance, name.as_ref()).unwrap();
+            let actual = if let Some(member) = self.member {
+                wasm_read_member(&self.instance.borrow(), member, name.as_ref())
+            } else {
+                wasm_read_global(&self.instance.borrow(), name.as_ref())
+            }
+            .unwrap();
             check_value(literals, store, expected.trim(), output, actual, line);
             return;
         }
@@ -1778,9 +1824,19 @@ impl<'a> ScriptModule<'a> {
         let mut output = vec![Val::I32(0); arity];
         let oracle = function.call(&mut *store, &params, &mut output);
         let mut results = vec![0; arity];
-        let actual = if let Some(shared) = shared {
+        let actual = if let Some(member) = self.member {
+            wasm_invoke_member(
+                &mut self.instance.borrow_mut(),
+                member,
+                name,
+                &input,
+                memory,
+                budget,
+                &mut results,
+            )
+        } else if let Some(shared) = shared {
             wasm_invoke_shared(
-                &mut self.instance,
+                &mut self.instance.borrow_mut(),
                 shared,
                 name,
                 &input,
@@ -1790,7 +1846,7 @@ impl<'a> ScriptModule<'a> {
             )
         } else {
             wasm_invoke(
-                &mut self.instance,
+                &mut self.instance.borrow_mut(),
                 name,
                 &input,
                 memory,
@@ -1920,7 +1976,14 @@ fn mutable_tables_preserve_overlapping_copies_and_indirect_dispatch() {
     ] {
         module.action(&mut literals, kind, line);
     }
-    let forged = wasm_invoke(&mut module.instance, "set", &[1], &mut [], BUDGET, &mut []);
+    let forged = wasm_invoke(
+        &mut module.instance.borrow_mut(),
+        "set",
+        &[1],
+        &mut [],
+        BUDGET,
+        &mut [],
+    );
     assert_eq!((forged.status, forged.consumed), (LINK_ERROR, 0));
 }
 
@@ -2202,7 +2265,15 @@ fn live_table_preserves_externrefs_and_growth_on_trap() {
     ] {
         let bytes = wat::parse_str(text).unwrap();
         assert_eq!(
-            wasm_import_storage(&owner.instance, shared, LIBRARY, &bytes, &mut [], BUDGET).err(),
+            wasm_import_storage(
+                &owner.instance.borrow(),
+                shared,
+                LIBRARY,
+                &bytes,
+                &mut [],
+                BUDGET
+            )
+            .err(),
             Some(LINK_ERROR),
             "{text}"
         );
@@ -2257,7 +2328,7 @@ fn reexported_memory_preserves_growth_and_writes_across_traps() {
     let module = Module::new(&literals.engine, &second).unwrap();
     let mut second = owner.import_storage(FIRST, second, &module);
     assert_eq!(
-        wasm_share_memory(&mut owner.instance).err(),
+        wasm_share_memory(&mut owner.instance.borrow_mut()).err(),
         Some(LINK_ERROR)
     );
     second.action(&mut literals, TRAP, r#"(invoke "write") "unreachable")"#);
@@ -2292,13 +2363,21 @@ fn reexported_memory_preserves_growth_and_writes_across_traps() {
             Some(&Trap::UnreachableCodeReached)
         );
         assert_eq!(
-            wasm_import_storage(&owner.instance, shared, FIRST, &bad, memory, BUDGET).err(),
+            wasm_import_storage(
+                &owner.instance.borrow(),
+                shared,
+                FIRST,
+                &bad,
+                memory,
+                BUDGET
+            )
+            .err(),
             Some(UNREACHABLE)
         );
         let mut output = [0];
         assert_eq!(
             wasm_invoke(
-                &mut owner.instance,
+                &mut owner.instance.borrow_mut(),
                 "size",
                 &[],
                 memory,
@@ -2310,7 +2389,7 @@ fn reexported_memory_preserves_growth_and_writes_across_traps() {
         );
         assert_eq!(
             wasm_invoke_shared(
-                &mut owner.instance,
+                &mut owner.instance.borrow_mut(),
                 shared,
                 "size",
                 &[],
@@ -2405,6 +2484,64 @@ fn guest_memory_exports_share_growth_limits_and_visible_bytes() {
         assert!(oracle.is_err(), "{text}");
         assert_eq!(actual.err(), Some(LINK_ERROR), "{text}");
     }
+}
+
+#[test]
+fn running_modules_exchange_typed_callbacks_and_keep_private_state() {
+    const LIBRARY: &str = "dispatch";
+    const OWNER: &str = r#"module
+        (type $t (func (result i32)))
+        (global $f (export "callback") (mut (ref $t)) (ref.func $one))
+        (func $one (type $t) i32.const 1)
+        (func (export "run") (type $t) global.get $f call_ref $t))"#;
+    const GUEST: &str = r#"(module
+        (type $unused (func))
+        (type $t (func (result i32)))
+        (import "dispatch" "callback" (global $f (mut (ref $t))))
+        (import "dispatch" "run" (func $invoke (type $t)))
+        (global $count (export "count") (mut i32) (i32.const 10))
+        (func $inc (type $t)
+          global.get $count i32.const 1 i32.add global.set $count global.get $count)
+        (elem declare func $inc)
+        (func (export "install") ref.func $inc global.set $f)
+        (func (export "run") (type $t) call $invoke))"#;
+    const INSTALL: &str = r#"(invoke "install"))"#;
+    const RUN_11: &str = r#"(invoke "run") (i32.const 11))"#;
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    let mut owner = ScriptModule::new(&literals.engine, OWNER, false);
+    owner.action(&mut literals, RETURN, r#"(invoke "run") (i32.const 1))"#);
+    let bytes = wat::parse_str(GUEST).unwrap();
+    let module = Module::new(&literals.engine, &bytes).unwrap();
+    let mut first = owner.attach(LIBRARY, bytes.clone(), &module);
+    first.action(&mut literals, RETURN, INSTALL);
+    owner.action(&mut literals, RETURN, RUN_11);
+    let mut second = owner.attach(LIBRARY, bytes, &module);
+    second.action(&mut literals, RETURN, r#"(invoke "run") (i32.const 12))"#);
+    second.action(&mut literals, RETURN, INSTALL);
+    first.action(&mut literals, RETURN, RUN_11);
+    first.action(&mut literals, RETURN, r#"(get "count") (i32.const 12))"#);
+    second.action(&mut literals, RETURN, r#"(get "count") (i32.const 11))"#);
+    assert_ne!(first.member, second.member);
+    assert_eq!(
+        wasm_read_global(&owner.instance.borrow(), "count"),
+        Err(LINK_ERROR)
+    );
+    assert_eq!(
+        wasm_read_member(&owner.instance.borrow(), u64::MAX, "count"),
+        Err(LINK_ERROR)
+    );
+    for rejected in [
+        r#"(module (func (export "run") (result i32)))"#,
+        r#"(module (import "dispatch" "callback" (global (mut funcref))))"#,
+        r#"(module (func $start unreachable) (start $start))"#,
+    ] {
+        let bytes = wat::parse_str(rejected).unwrap();
+        assert!(wasm_attach_core(&mut owner.instance.borrow_mut(), LIBRARY, &bytes).is_err());
+    }
+    owner.action(&mut literals, RETURN, r#"(invoke "run") (i32.const 12))"#);
 }
 
 #[test]
@@ -2604,7 +2741,7 @@ fn default_array_initializers_retain_identity_and_length() {
         module.action(&mut literals, RETURN, line);
     }
     let run = wasm_invoke(
-        &mut module.instance,
+        &mut module.instance.borrow_mut(),
         "size",
         &[2],
         &mut [],
@@ -2617,7 +2754,6 @@ fn default_array_initializers_retain_identity_and_length() {
 #[test]
 #[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
 fn upstream_scalar_actions() {
-    use std::{env, fs, path::PathBuf};
     // Script, modules, actions (including traps), invalid, malformed.
     const FILES: [(&str, usize, usize, usize, usize); 103] = [
         ("imports.wast", 68, 127, 1, 19),
@@ -2724,6 +2860,22 @@ fn upstream_scalar_actions() {
         ("float_exprs.wast", 98, 829, 0, 0),
         ("const.wast", 402, 300, 0, 76),
     ];
+    run_scripts(&FILES, None);
+}
+
+const LINKING: &str = "linking.wast";
+
+#[test]
+#[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
+fn upstream_linking_functions_and_globals() {
+    // Only the first two sections exercise function and global imports
+    // without also requiring private memories and cross-instance tables.
+    const TABLE_SECTION: &str = ";; Tables";
+    run_scripts(&[(LINKING, 7, 54, 0, 0)], Some(TABLE_SECTION));
+}
+
+fn run_scripts(files: &[(&str, usize, usize, usize, usize)], stop_before: Option<&str>) {
+    use std::{env, fs, path::PathBuf};
     const DEFINITION: &str = "definition ";
     const INLINE_FUNC: &str = "(func";
     const LEADING_COMMENT: &str = ";;";
@@ -2766,8 +2918,11 @@ fn upstream_scalar_actions() {
         engine: engine(),
         floats: HashMap::new(),
     };
-    for (file, modules, count, invalid, malformed) in FILES {
+    for &(file, modules, count, invalid, malformed) in files {
         let mut source = fs::read_to_string(root.join(file)).unwrap();
+        if let Some(boundary) = stop_before {
+            source.truncate(source.find(boundary).unwrap());
+        }
         if source.trim_start().starts_with(INLINE_FUNC) {
             source = format!("(module {source})");
         }
@@ -2844,7 +2999,10 @@ fn upstream_scalar_actions() {
                                 continue;
                             };
                             let owner = instances.get_mut(id).unwrap();
-                            if matches!(import.ty(), wasmtime::ExternType::Table(_))
+                            if file == LINKING {
+                                importer =
+                                    Some(owner.attach(import.module(), bytes.clone(), &module));
+                            } else if matches!(import.ty(), wasmtime::ExternType::Table(_))
                                 && module.exports().len() == 0
                             {
                                 // A pure initializer has no callable exports.
@@ -2898,7 +3056,12 @@ fn upstream_scalar_actions() {
                         .split_once('"')
                         .unwrap();
                     let target = target.strip_suffix(')').unwrap().trim();
-                    if target.is_empty() {
+                    if target.is_empty() && file == LINKING {
+                        let guest = instances.remove(current.unwrap()).unwrap();
+                        assert!(instances.insert(name, guest).is_none());
+                        assert!(registered.insert(name, name).is_none());
+                        current = Some(name);
+                    } else if target.is_empty() {
                         assert!(
                             providers
                                 .insert(name, instances[current.unwrap()].bytes.clone())
@@ -2923,6 +3086,11 @@ fn upstream_scalar_actions() {
                     assert_eq!(wasm_validate_core(&bytes), OK, "{text}");
                     let guest = Module::new(&literals.engine, &bytes).unwrap();
                     let name = guest.imports().next().unwrap().module();
+                    if file == LINKING {
+                        instances[registered[name]].reject_attachment(name, &bytes, &guest);
+                        counts.1 += 1;
+                        continue;
+                    }
                     let owner = library.or_else(|| {
                         registered
                             .get(name)
