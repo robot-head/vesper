@@ -132,7 +132,20 @@ Once confirmed, `quic_tls_first_stream` allocates one locally initiated bidirect
 * Feed each incoming application packet to `stream_path_receive`. It processes stream bytes, credit grants and ACKs. Loss queues the affected byte ranges for retransmission with fresh packet numbers.
 * Use `stream_path_ack` for ACK-only packets. On timer expiry call `stream_path_timeout` and use `stream_path_probe` for the indicated probes. Use a monotonic nanosecond clock throughout. If repeated timeouts fill the history, `stream_path_probe` returns `TooManyTracked` without consuming a number. A delayed ACK can still release the outstanding packets. An endpoint with no further input must apply its idle timeout.
 
-For multiple streams use `Mux` in place of the single-stream path. A scheduler such as the Prism H3 adapter queues retransmittable frame payloads with `mux_offer` up to `mux_capacity`. Use `mux_open`, `mux_send` and `mux_timeout` to drive authenticated input, ACKs, loss recovery and probes. The recovery driver reuses Warp RTT and loss kernels for all three packet number spaces and applies NewReno congestion control.
+For multiple streams use `Mux` in place of the single-stream path. A scheduler such as the Prism H3 adapter queues retransmittable frame payloads with `mux_offer` up to `mux_capacity`. Use `mux_open`, `mux_send` and `mux_timeout` to drive authenticated input, ACKs, loss recovery and probes. The recovery driver reuses Warp RTT and loss kernels for all three packet number spaces and applies NewReno congestion control by default.
+
+The low-level recovery driver also supports the Vesper BBRv3 controller.
+Call `recovery_bbr` once before sending, supplying the launch queue's
+maximum lead and current monotonic time in nanoseconds. Packet snapshots
+share the bounded indexing of the recovery rings. Loss and ECN events
+reach BBR before the ACK frame's delivery batch. Dropping handshake keys
+releases that space's flight without recording a loss or RTT sample.
+Use `recovery_can_send` for the window, `recovery_stats` for the next
+departure time and controller counters, and `recovery_schedule` once per
+paced packet. `recovery_limited` marks the application as out of data.
+The `:bbr_differential` test compares these outputs with Warp's
+`QuicBbr` through overlapping number spaces, key discard, timer expiry,
+congestion marks, packet loss and repeated ring reuse.
 
 Install the idle policy with `mux_idle` before application traffic. The two timeout inputs are milliseconds from the local and authenticated peer parameters. Clock timestamps and `mux_deadline` are monotonic nanoseconds. The deadline includes delayed ACKs, recovery and connection shutdown. An idle timeout never sends a packet. Call `mux_close` for a transport or application close, then poll `mux_send` immediately. Keep receiving until expiry. An authenticated packet arriving during local close can schedule a rate-limited reply and reports `SpaceError::ConnectionEnded`. A peer close delivers the close frame alone, records its details in `numbers.peer_close` and starts silent draining. Release the path and erase the keys on `TimedOut` or `Terminated`.
 
