@@ -761,6 +761,27 @@ Stage 2 lint report had zero denied findings and 92 warnings, down from
 95. Reproduce these checks with the commands under associated-member
 dispatch above, including the integrated manuscript gate.
 
+## Chapter 1 token order and retroactive markers (#7802)
+
+**Owner review required for all manuscript and evidence changes.**
+For every valid checkpoint and any original event count below `2^64`,
+`checkpoint_exact` relates the executable backward copy and the
+fuelized loop to insertion between the original prefix and suffix.
+`ordered_parser`, `emitted_order`, `checkpoint_emits` and `bump_emits`
+cover the initializer, node writers and token consumption across trivia.
+For ordered streams, `ordered_ahead` supplies the occurrence and
+uniqueness facts for the lowerer. It applies to a consumed token in a
+table below `2^31` rows and an event sequence below `2^32` entries.
+Global preservation by every parser path, including recovery, is open.
+
+In a scratch snapshot, Stage 2 CLI 148 produced identical optimized and
+unoptimized definitions and reports. Controls rejected an altered copy
+edge and missing fuel companion. Lean 4.35.0 focused kernel replay checked
+17 claims, 56 required dependencies and 13,251 declarations with no
+macro markers and only `propext`, `Classical.choice` and `Quot.sound`.
+Reproduce with `aspect manuscript test` and the integrated gate
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+
 ## Chapter 1 grammar certificate decoding (#7802)
 
 **Owner review required for all manuscript and evidence changes.**
