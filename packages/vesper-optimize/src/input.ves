@@ -11,7 +11,6 @@
 use @vesper/ast::{Ast, ArgNode, ExprNode, ListRef, Lit, TypeNode, ast_new, none};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{Symbol};
-use @vesper/egraph::arena::{SpanKey, span_code, span_entry};
 
 pub struct Reader {
     pos: u64
@@ -320,18 +319,79 @@ pub fn read_types(inout reader: Reader, in bytes: Slice[u8], inout types: ChunkS
     }
 }
 
+// Each miss halves the active interval. A hit stores its code and closes
+// the interval. A missing midpoint retains the initial zero result.
+copy struct SearchInterval {
+    lower: u64,
+    upper: u64,
+    result: u8
+}
+
+// Even UInt64.max rows need at most one comparison per index bit.
+const SPAN_WIDTH_BITS: u64 = 64;
+
+fn search_step(
+    in get: fn(in ChunkSeq[TypeRow], u64) -> Option[TypeRow],
+    in rows: ChunkSeq[TypeRow],
+    start: u32,
+    end: u32,
+    window: SearchInterval
+) -> Option[SearchInterval] {
+    let lo = window.lower;
+    let hi = window.upper;
+    if lo >= hi {
+        Option::None
+    } else {
+        let mid = lo +% ((hi -% lo) >> 1);
+        match get(in rows, mid) {
+            Option::Some(row) => if row.start == start && row.end == end {
+                Some(SearchInterval { lower: mid, upper: mid, result: row.code })
+            } else if row.start < start || (row.start == start && row.end < end) {
+                Some(SearchInterval { lower: mid +% 1, upper: hi, result: 0 })
+            } else {
+                Some(SearchInterval { lower: lo, upper: mid, result: 0 })
+            },
+            Option::None => Option::None,
+        }
+    }
+}
+
+fn span_search(
+    in step: fn(in ChunkSeq[TypeRow], SearchInterval) -> Option[SearchInterval],
+    in rows: ChunkSeq[TypeRow],
+    remaining: u64,
+    window: SearchInterval
+) -> SearchInterval {
+    if remaining == 0 {
+        window
+    } else {
+        match step(in rows, window) {
+            Option::Some(next) => span_search(in step, in rows, remaining -% 1, next),
+            Option::None => window,
+        }
+    }
+}
+
+pub fn span_code(
+    in get: fn(in ChunkSeq[TypeRow], u64) -> Option[TypeRow],
+    in rows: ChunkSeq[TypeRow],
+    count: u64,
+    start: u32,
+    end: u32
+) -> u8 {
+    let initial = SearchInterval { lower: 0, upper: count, result: 0 };
+    span_search(
+        in |in rs, w| search_step(in get, in rs, start, end, w),
+        in rows,
+        SPAN_WIDTH_BITS,
+        initial
+    )
+        .result
+}
+
 // The code of the type at span `start..end`, or 0 when the map has none.
 pub fn type_code(in types: ChunkSeq[TypeRow], start: u32, end: u32) -> u8 {
-    span_code(
-        in |i| span_entry[TypeRow](
-            in types,
-            in |row| SpanKey { start: row.start, end: row.end, code: row.code },
-            i
-        ),
-        types.len(),
-        start,
-        end
-    )
+    span_code(in |in rs, i| rs.try_get(i), in types, types.len(), start, end)
 }
 
 fn wide(lo: u64, hi: u64) -> i128 {

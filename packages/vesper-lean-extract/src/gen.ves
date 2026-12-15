@@ -2874,7 +2874,7 @@ fn replace_view(
     let index = ctx.ast.x(call, CALL_FIRST_VALUE);
     let replacement = view_replacement(in builder, in ctx.ast, in gen, id);
     if !spells(in builder, ctx.ast.xs(callee, 1), in "try_get_mut")
-        || !is_named(in builder, in types, type_of(in ctx, recv), in "ChunkSeq")
+        || !is_named(in builder, in types, type_of(in ctx, recv), in COUNTER_ROWS)
         || (ctx.ast.kind(index) != X_NAME && ctx.ast.kind(index) != X_LITERAL)
         || replacement == NONE
     {
@@ -6307,6 +6307,8 @@ fn structural_fold(in builder: B, in types: Types, in ast: Ast, func: SrcFn, bod
 }
 
 const COUNTER_BYTE: Str = "u8";
+const COUNTER_INDEX: Str = "u32";
+const COUNTER_ROWS: Str = "ChunkSeq";
 const COUNTER_OPTION: Str = "Option";
 
 // No polymorphism, borrowing, field restrictions or hidden functions in
@@ -6333,6 +6335,7 @@ fn counter_record(in builder: B, in types: Types, in world: World, ty: u32) -> b
         if field.modality != 0
             || !is_named(in builder, in types, field.ty, in COUNTER_TYPE)
                 && !is_named(in builder, in types, field.ty, in COUNTER_BYTE)
+                && !is_named(in builder, in types, field.ty, in COUNTER_INDEX)
                 && !is_named(in builder, in types, field.ty, in COUNTER_BOOLEAN)
         {
             return false;
@@ -6365,9 +6368,23 @@ fn counter_callback(in builder: B, in types: Types, in ast: Ast, func: SrcFn, i:
     if !is_named(in builder, in types, func.result, in COUNTER_TYPE)
         && !is_named(in builder, in types, func.result, in COUNTER_BOOLEAN)
     {
-        return arrow.n == 1
-            && widen_u64(types.param_pass(ty, 0)) == TyPass::In
-            && same_counter_record(in types, types.arg(ty, 0), func.result)
+        // A pure step may also read an explicitly lent row table. The
+        // recursive edge verifies its element layout and argument identity.
+        let state = if w(arrow.n) == BINARY_ARITY {
+            let input = types.arg(ty, 0);
+            if widen_u64(types.param_pass(ty, 0)) != TyPass::In
+                || !is_named(in builder, in types, input, in COUNTER_ROWS)
+                || types.node(input).n != 1
+            {
+                return false;
+            }
+            1
+        } else {
+            0
+        };
+        return w(arrow.n) == inc(state)
+            && widen_u64(types.param_pass(ty, state)) == TyPass::In
+            && same_counter_record(in types, types.arg(ty, state), func.result)
             && is_named(in builder, in types, arrow.r, in COUNTER_OPTION)
             && types.node(arrow.r).n == 1
             && same_counter_record(in types, types.arg(arrow.r, 0), func.result);
@@ -6466,11 +6483,11 @@ fn decreasing_edge(in builder: B, in types: Types, in ctx: Y, func: SrcFn) -> Op
     let base = counter_tail(in ctx.ast, ctx.ast.x(branch, IF_THEN));
     let mut call = counter_tail(in ctx.ast, ctx.ast.x(branch, IF_ELSE));
     let mut binding = NONE32;
+    let mut probe = NONE;
     if call != NONE && ctx.ast.kind(call) == X_MATCH {
+        probe = ctx.ast.x(call, 0);
         binding = counter_binding(in builder, in ctx.ast, func, call);
-        if binding == NONE32
-            || !counter_test(in builder, in types, in ctx.ast, func, ctx.ast.x(call, 0))
-        {
+        if binding == NONE32 || !counter_test(in builder, in types, in ctx.ast, func, probe) {
             return Option::None;
         }
         call = ctx.ast.x(call, MATCH_PRESENT_BODY);
@@ -6506,6 +6523,21 @@ fn decreasing_edge(in builder: B, in types: Types, in ctx: Y, func: SrcFn) -> Op
             if !counter_callback(in builder, in types, in ctx.ast, func, i)
                 || !counter_name(in ctx.ast, ctx.ast.x(call, 0), func.name)
                 || !counter_name(in ctx.ast, arg, counter)
+            {
+                return Option::None;
+            }
+            continue;
+        }
+        // Both the probe and recursive call must borrow exactly this
+        // parameter. A nested function, collection or field restriction
+        // would make the table unsuitable for scalar copy reads.
+        if record && is_named(in builder, in types, ty, in COUNTER_ROWS) {
+            if probe == NONE
+                || ctx.ast.x(probe, CALL_ARITY) != BINARY_ARITY
+                || !counter_name(in ctx.ast, ctx.ast.x(probe, CALL_FIRST_VALUE), counter)
+                || !counter_name(in ctx.ast, arg, counter)
+                || types.node(ty).n != 1
+                || !counter_record(in builder, in types, in ctx.env.world, types.arg(ty, 0))
             {
                 return Option::None;
             }
