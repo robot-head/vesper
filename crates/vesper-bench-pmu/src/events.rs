@@ -639,7 +639,6 @@ mod tests {
     #[cfg(vesper_port)]
     #[test]
     fn sysfs_event_words_match_rust() {
-        const PACKED_HI_SHIFT: u64 = 8;
         const INVALID_TEXT: u32 = 1;
         const INVALID_VALUE: u32 = 2;
         const UNKNOWN_TERM: u32 = 3;
@@ -655,23 +654,32 @@ mod tests {
         .map(|(name, spec)| (name.to_owned(), parse_format_rust(spec).unwrap()))
         .collect();
         let mut names = Vec::new();
-        let mut rows = Vec::new();
-        let mut ranges = Vec::new();
+        let mut name_ends = Vec::new();
+        let mut words = Vec::new();
+        let mut ends = Vec::new();
+        let mut lows = Vec::new();
+        let mut highs = Vec::new();
         for (name, spec) in &formats {
             names.extend_from_slice(name.as_bytes());
-            ranges.extend(
-                spec.ranges
-                    .iter()
-                    .map(|&(lo, hi)| u64::from(lo) | (u64::from(hi) << PACKED_HI_SHIFT)),
-            );
-            rows.extend([
-                names.len() as u64,
-                u64::from(spec.word),
-                ranges.len() as u64,
-            ]);
+            name_ends.push(names.len() as u64);
+            words.push(spec.word);
+            for &(lo, hi) in &spec.ranges {
+                lows.push(lo);
+                highs.push(hi);
+            }
+            ends.push(lows.len() as u64);
         }
         let check = |text: &str| {
-            let result = crate::binding::pmu_encode_event(text.as_bytes(), &names, &rows, &ranges);
+            let result = crate::binding::pmu_encode_event(
+                text.as_bytes(),
+                &names,
+                &name_ends,
+                &words,
+                &ends,
+                &lows,
+                &highs,
+                false,
+            );
             let actual = match result.status.get() {
                 0 => Ok((result.config, result.config1)),
                 INVALID_TEXT => Err(bad("sysfs event")),
