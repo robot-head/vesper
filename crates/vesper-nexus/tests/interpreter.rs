@@ -3452,6 +3452,59 @@ fn upstream_relaxed_simd() {
     ]);
 }
 
+#[test]
+fn fused_vector_lanes_match_single_rounding_at_exponent_boundaries() {
+    let bytes = wat::parse_str(
+        r#"(module
+        (func (export "run") (param v128 v128 v128) (result v128 v128)
+            local.get 0 local.get 1 local.get 2 f32x4.relaxed_madd
+            local.get 0 local.get 1 local.get 2 f64x2.relaxed_madd))"#,
+    )
+    .unwrap();
+    let mut guest = wasm_open_core(&bytes, &mut [], BUDGET).unwrap();
+    let values = [
+        (0.0_f32, 0.0_f64),
+        (-0.0, -0.0),
+        (1.0, 1.0),
+        (-1.0, -1.0),
+        (0.5, 0.5),
+        (-1.5, -1.5),
+        (1.0 + f32::EPSILON, 1.0 + f64::EPSILON),
+        (1.0 - f32::EPSILON, 1.0 - f64::EPSILON),
+        (f32::from_bits(1), f64::from_bits(1)),
+        (f32::MIN_POSITIVE, f64::MIN_POSITIVE),
+        (f32::MAX, f64::MAX),
+        (f32::MIN, f64::MIN),
+        (f32::INFINITY, f64::INFINITY),
+        (f32::NEG_INFINITY, f64::NEG_INFINITY),
+        (f32::NAN, f64::NAN),
+    ];
+    for (a, x) in values {
+        for (b, y) in values {
+            for (c, z) in values {
+                let args = [
+                    a.to_bits().into(),
+                    x.to_bits(),
+                    b.to_bits().into(),
+                    y.to_bits(),
+                    c.to_bits().into(),
+                    z.to_bits(),
+                ];
+                let mut results = [0; 4];
+                let run = wasm_invoke(&mut guest, RUN, &args, &mut [], BUDGET, &mut results);
+                assert_eq!(run.status, OK);
+                let [narrow, _, _, wide] = results;
+                let single = a.mul_add(b, c);
+                let double = x.mul_add(y, z);
+                let single_bits = if single.is_nan() { f32::NAN } else { single }.to_bits();
+                let double_bits = if double.is_nan() { f64::NAN } else { double }.to_bits();
+                assert_eq!(narrow as u32, single_bits, "{a} * {b} + {c}");
+                assert_eq!(wide, double_bits, "{x} * {y} + {z}");
+            }
+        }
+    }
+}
+
 // The upstream relaxed truncation script declares functions without
 // invoking them. Exercise signed and unsigned saturation and zero fill.
 #[test]

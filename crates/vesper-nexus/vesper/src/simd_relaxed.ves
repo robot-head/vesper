@@ -1,3 +1,4 @@
+use self::fused::{fused};
 // Use deterministic operations for each host. Where the relaxed instruction
 // permits an existing strict operation, resolve it once during validation.
 use self::binary::{LONG_BITS, WORD_BITS, OCTET_BITS};
@@ -79,66 +80,28 @@ fn dot(sub: u64, a: u64, b: u64, c: u64) -> u64 {
     result
 }
 
-fn floats32(a: Words) -> Vec[f32, 4] eff [Isa[Baseline128]] {
-    Vec::from_bits(
-        Vec::from[u32, 4](
-            wrapping_u32(a.low),
-            wrapping_u32(lane(a.low, 1, WORD_BITS)),
-            wrapping_u32(a.high),
-            wrapping_u32(lane(a.high, 1, WORD_BITS))
-        )
-    )
-}
-
-fn floats64(a: Words) -> Vec[f64, 2] eff [Isa[Baseline128]] {
-    Vec::from_bits(Vec::from[u64, 2](a.low, a.high))
-}
-
-fn pack(a: u32, b: u32) -> u64 {
-    replace(widen_u64(a), 1, WORD_BITS, widen_u64(b))
-}
-
-// Relaxed multiply-add permits separate rounding on scalar targets.
-fn separate(a: u64, b: u64, c: u64, wide: bool) -> u64 {
-    if wide {
-        return to_bits_f64(from_bits_f64(a) * from_bits_f64(b) + from_bits_f64(c));
+fn relaxed_word(sub: u64, a: u64, b: u64, c: u64) -> u64 {
+    if sub == RELAX_DOT || sub == RELAX_DOT_ADD {
+        return dot(sub, a, b, c);
     }
+    if sub == MADD64 || sub == NMADD64 {
+        let x = if sub == NMADD64 { a ^ SIGN64 } else { a };
+        return fused(x, b, c, true);
+    }
+    let sign = if sub == NMADD32 { SIGN32 } else { 0 };
     let mut result: u64 = 0;
     for i in 0..LONG_BITS / WORD_BITS {
-        let x = from_bits_f32(wrapping_u32(lane(a, i, WORD_BITS)));
-        let y = from_bits_f32(wrapping_u32(lane(b, i, WORD_BITS)));
-        let z = from_bits_f32(wrapping_u32(lane(c, i, WORD_BITS)));
-        result = replace(result, i, WORD_BITS, widen_u64(to_bits_f32(x * y + z)));
+        let x = lane(a, i, WORD_BITS) ^ sign;
+        let y = lane(b, i, WORD_BITS);
+        let z = lane(c, i, WORD_BITS);
+        result = replace(result, i, WORD_BITS, fused(x, y, z, false));
     }
     result
 }
 
 pub fn relaxed_op(sub: u64, a: Words, b: Words, c: Words) -> Words {
-    if sub == RELAX_DOT || sub == RELAX_DOT_ADD {
-        return Words {
-            low: dot(sub, a.low, b.low, c.low),
-            high: dot(sub, a.high, b.high, c.high),
-        };
+    Words {
+        low: relaxed_word(sub, a.low, b.low, c.low),
+        high: relaxed_word(sub, a.high, b.high, c.high),
     }
-    let wide = sub == MADD64 || sub == NMADD64;
-    let sign = if sub == NMADD64 {
-        SIGN64
-    } else if sub == NMADD32 {
-        replace(SIGN32, 1, WORD_BITS, SIGN32)
-    } else {
-        0
-    };
-    let x = Words { low: a.low ^ sign, high: a.high ^ sign };
-    if Isa::supported[Baseline128]() {
-        if wide {
-            let bits = Vec::to_bits(Vec::mul_add(floats64(x), floats64(b), floats64(c)));
-            return Words { low: Vec::extract(bits, 0), high: Vec::extract(bits, 1) };
-        }
-        let bits = Vec::to_bits(Vec::mul_add(floats32(x), floats32(b), floats32(c)));
-        return Words {
-            low: pack(Vec::extract(bits, 0), Vec::extract(bits, 1)),
-            high: pack(Vec::extract(bits, 2), Vec::extract(bits, 3))
-        };
-    }
-    Words { low: separate(x.low, b.low, c.low, wide), high: separate(x.high, b.high, c.high, wide) }
 }
