@@ -843,6 +843,191 @@ mod interop {
         exchange(false, Some(server_config()), None, false);
     }
 
+    fn start_client(protocol: &[u8]) -> (tls::QuicTls, tls::Channel, [u8; MTU]) {
+        let client = tls::quic_tls_client_with_cipher(
+            Cipher::Aes128Gcm,
+            NAME,
+            protocol,
+            &wire::params(CLIENT, false),
+            &mut vec![],
+        )
+        .unwrap();
+        let mut left =
+            tls::channel_new(&client, ORIGINAL, CLIENT, MTU as u64, RTT_NS, HISTORY).unwrap();
+        let mut initial = [0; MTU];
+        assert_eq!(
+            tls::channel_send(&mut left, &client, MS, &mut initial).unwrap(),
+            MTU as u64
+        );
+        (client, left, initial)
+    }
+
+    const UNKNOWN_VERSION: u32 = 0x0a0a_0a0a;
+
+    fn no_common_version(cid: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0; MTU];
+        let n = vesper_warp::header::write_version_negotiation(
+            &mut buf,
+            0,
+            cid,
+            ORIGINAL,
+            &[UNKNOWN_VERSION],
+        )
+        .unwrap();
+        buf.truncate(n);
+        buf
+    }
+
+    #[test]
+    fn version_negotiation_both_ways() {
+        use tls::vesper__warp_2tls__channel__ChannelError::ChannelVersion;
+        use vesper_warp::header::{HeaderParser, ParsedPacket};
+        const QUIC_V1: u32 = 1;
+        const VERSION_FIELD: std::ops::Range<usize> = 1..5;
+        const WIDE_CID_LEN: u8 = 32;
+        let wire = Wire::new();
+        let (mut keys, mut path, mut initial) = start_client(ALPN);
+        let mut buf = [0; MTU];
+        assert_eq!(tls::admit_version(&initial, &mut buf).unwrap(), 0);
+        initial[VERSION_FIELD].copy_from_slice(&UNKNOWN_VERSION.to_be_bytes());
+        wire.transfer(&mut initial, true);
+        assert_eq!(
+            tls::admit_version(&initial[..MTU / 2], &mut buf).unwrap(),
+            0
+        );
+        assert!(tls::admit_version(&initial, &mut []).is_err());
+        let n = tls::admit_version(&initial, &mut buf).unwrap() as usize;
+        wire.transfer(&mut buf[..n], false);
+        let parser = HeaderParser::new(CLIENT.len()).unwrap();
+        let ParsedPacket::VersionNegotiation(vn) = parser.parse(&buf[..n]).unwrap() else {
+            panic!("expected version negotiation");
+        };
+        assert_eq!(vn.dcid, CLIENT);
+        assert_eq!(vn.scid, ORIGINAL);
+        assert!(vn.versions().any(|v| v == QUIC_V1));
+        assert_eq!(tls::admit_version(&buf[..n], &mut initial).unwrap(), 0);
+        tls::channel_receive(&mut path, &mut keys, &mut buf[..n], MS).unwrap();
+        tls::channel_receive(
+            &mut path,
+            &mut keys,
+            &mut no_common_version(wire::SERVER),
+            MS,
+        )
+        .unwrap();
+        assert_eq!(path.as_ref().progress(), tls::Progress::PollHandshake);
+        assert!(matches!(
+            tls::channel_receive(&mut path, &mut keys, &mut no_common_version(CLIENT), MS),
+            Err(tls::ChannelReceiveError::vesper__warp_2tls__channel__ChannelError(ChannelVersion))
+        ));
+        assert_eq!(path.as_ref().failure().phase, ConnectionPhase::Terminated);
+        assert_eq!(tls::channel_deadline(&path), u64::MAX);
+        assert_eq!(
+            tls::channel_send(&mut path, &keys, MS, &mut buf).unwrap(),
+            0
+        );
+        tls::channel_dispose(&mut path);
+
+        // Unknown versions allow longer CIDs than v1.
+        let mut wide = initial[..VERSION_FIELD.end].to_vec();
+        let dcid = [1; WIDE_CID_LEN as usize];
+        let scid = [2; WIDE_CID_LEN as usize];
+        for cid in [dcid, scid] {
+            wide.push(WIDE_CID_LEN);
+            wide.extend(cid);
+        }
+        wide.resize(MTU, 0);
+        let n = tls::admit_version(&wide, &mut buf).unwrap() as usize;
+        let ParsedPacket::VersionNegotiation(vn) = parser.parse(&buf[..n]).unwrap() else {
+            panic!("expected wide connection IDs");
+        };
+        assert_eq!(vn.dcid, scid);
+        assert_eq!(vn.scid, dcid);
+    }
+
+    #[test]
+    fn handshake_packets_before_their_keys_are_buffered() {
+        use vesper_warp::header::{HeaderParser, ParsedPacket};
+        const MAX_DEFERRED: usize = 8;
+        let wire = Wire::new();
+        let (mut client, mut left, mut initial) = start_client(ALPN);
+        let mut server = tls::channel_listen(Cipher::Aes128Gcm);
+        let mut right =
+            tls::channel_new(&server, ORIGINAL, wire::SERVER, MTU as u64, RTT_NS, HISTORY).unwrap();
+        wire.transfer(&mut initial, true);
+        tls::channel_receive(&mut right, &mut server, &mut initial, MS).unwrap();
+        let mut chain = tls::server_chain_new();
+        assert!(tls::server_chain_add(&mut chain, SERVER_CERT).unwrap());
+        tls::channel_accept(
+            &mut right,
+            &mut server,
+            ALPN,
+            &wire::params(wire::SERVER, true),
+            &chain,
+            tls::ServerSignature::EcdsaP256,
+            SERVER_KEY,
+        )
+        .unwrap();
+        let mut delayed = vec![];
+        let mut packets = vec![];
+        let parser = HeaderParser::new(CLIENT.len()).unwrap();
+        loop {
+            let mut pkt = vec![0; MTU];
+            let n = tls::channel_send(&mut right, &server, MS, &mut pkt).unwrap() as usize;
+            if n == 0 {
+                break;
+            }
+            pkt.truncate(n);
+            wire.transfer(&mut pkt, false);
+            let ParsedPacket::Protected(h) = parser.parse(&pkt).unwrap() else {
+                panic!("expected protected packet");
+            };
+            match h.packet_type {
+                vesper_warp::PacketType::Initial => delayed.push(pkt),
+                vesper_warp::PacketType::Handshake => packets.push(pkt),
+                _ => unreachable!(),
+            }
+        }
+        let mut damaged = packets[0].clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        for _ in 0..=MAX_DEFERRED {
+            tls::channel_receive(&mut left, &mut client, &mut damaged.clone(), MS).unwrap();
+        }
+        assert_eq!(left.as_ref().deferred().len(), 1);
+        for packet in &mut packets {
+            tls::channel_receive(&mut left, &mut client, packet, MS).unwrap();
+        }
+        for mask in 1..=MAX_DEFERRED {
+            let mut other = damaged.clone();
+            *other.last_mut().unwrap() ^= mask as u8;
+            tls::channel_receive(&mut left, &mut client, &mut other, MS).unwrap();
+        }
+        assert_eq!(left.as_ref().deferred().len(), MAX_DEFERRED);
+        assert!(left.as_ref().pending().len() <= MAX_DEFERRED * MTU);
+        assert_eq!(left.as_ref().progress(), tls::Progress::PollHandshake);
+        for packet in &mut delayed {
+            tls::channel_receive(&mut left, &mut client, packet, MS).unwrap();
+        }
+        assert!(left.as_ref().deferred().is_empty());
+        assert!(left.as_ref().pending().is_empty());
+        assert_eq!(left.as_ref().progress(), tls::Progress::VerifyServer);
+        tls::channel_receive(&mut left, &mut client, &mut no_common_version(CLIENT), MS).unwrap();
+        tls::channel_verify(&mut left, &mut client, TEST_CA, NOW_SECS).unwrap();
+        let mut packet = [0; MTU];
+        loop {
+            let n = tls::channel_send(&mut left, &client, MS, &mut packet).unwrap() as usize;
+            if n == 0 {
+                break;
+            }
+            wire.transfer(&mut packet[..n], true);
+            tls::channel_receive(&mut right, &mut server, &mut packet[..n], MS).unwrap();
+        }
+        assert_eq!(right.as_ref().progress(), tls::Progress::ChannelDone);
+        for (path, keys) in [(&mut left, &mut client), (&mut right, &mut server)] {
+            tls::channel_dispose(path);
+            tls::quic_tls_close(keys);
+        }
+    }
+
     #[test]
     fn alpn_failure_repeats_the_initial_close_once_per_pto_and_drains() {
         const ALERT_NO_APPLICATION_PROTOCOL: u64 = 120;
@@ -851,26 +1036,12 @@ mod interop {
         const QUIET_PERIODS: u64 = 3;
         let wire = Wire::new();
         let cipher = Cipher::Aes128Gcm;
-        let mut client = tls::quic_tls_client_with_cipher(
-            cipher,
-            NAME,
-            b"other",
-            &wire::params(CLIENT, false),
-            &mut vec![],
-        )
-        .unwrap();
+        let (mut client, mut left, mut initial) = start_client(b"other");
         let mut server = tls::channel_listen(cipher);
-        let mut left =
-            tls::channel_new(&client, ORIGINAL, CLIENT, MTU as u64, RTT_NS, HISTORY).unwrap();
         let mut right =
             tls::channel_new(&server, ORIGINAL, wire::SERVER, MTU as u64, RTT_NS, HISTORY).unwrap();
         let now = MS;
-        let mut initial = [0; MTU];
         let mut packet = [0; MTU];
-        assert_eq!(
-            tls::channel_send(&mut left, &client, now, &mut initial).unwrap(),
-            MTU as u64
-        );
         wire.transfer(&mut initial, true);
         tls::channel_receive(&mut right, &mut server, &mut initial.clone(), now).unwrap();
         let mut chain = tls::server_chain_new();

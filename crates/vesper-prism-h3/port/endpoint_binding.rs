@@ -1199,6 +1199,7 @@ pub enum vesper__warp_2tls__channel__ChannelError {
     ChannelIds,
     ChannelSize,
     ChannelQueue,
+    ChannelVersion,
 }
 
 impl Abi for vesper__warp_2tls__channel__ChannelError {
@@ -1217,6 +1218,9 @@ impl Abi for vesper__warp_2tls__channel__ChannelError {
             vesper__warp_2tls__channel__ChannelError::ChannelQueue => {
                 out[0] = 3;
             }
+            vesper__warp_2tls__channel__ChannelError::ChannelVersion => {
+                out[0] = 4;
+            }
         }
     }
     fn get(words: &[u64]) -> Self {
@@ -1225,8 +1229,25 @@ impl Abi for vesper__warp_2tls__channel__ChannelError {
             1 => vesper__warp_2tls__channel__ChannelError::ChannelIds,
             2 => vesper__warp_2tls__channel__ChannelError::ChannelSize,
             3 => vesper__warp_2tls__channel__ChannelError::ChannelQueue,
+            4 => vesper__warp_2tls__channel__ChannelError::ChannelVersion,
             tag => panic!("invalid vesper__warp_2tls__channel__ChannelError tag {tag} from Vesper"),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__warp_2tls__channel__Deferred { pub start: u64, pub end: u64, pub scid_start: u64, pub scid_end: u64 }
+
+impl Abi for vesper__warp_2tls__channel__Deferred {
+    const WORDS: usize = 4;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.start, &mut out[0..]);
+        Abi::put(&self.end, &mut out[1..]);
+        Abi::put(&self.scid_start, &mut out[2..]);
+        Abi::put(&self.scid_end, &mut out[3..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__warp_2tls__channel__Deferred { start: Abi::get(&words[0..]), end: Abi::get(&words[1..]), scid_start: Abi::get(&words[2..]), scid_end: Abi::get(&words[3..]) }
     }
 }
 
@@ -2833,15 +2854,15 @@ impl<'a> AdmissionRef<'a> {
 /// Owned handle of a Vesper `Channel` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_h3_endpoint_Channel_drop`.
 pub struct Channel {
-    words: [u64; 390],
+    words: [u64; 392],
 }
 
 impl Channel {
     /// # Safety
     /// `words` must hold a `Channel` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 390];
-        owned.copy_from_slice(&words[..390]);
+        let mut owned = [0u64; 392];
+        owned.copy_from_slice(&words[..392]);
         Self { words: owned }
     }
 
@@ -2909,61 +2930,69 @@ impl<'a> ChannelRef<'a> {
         let w: &'a [u64] = self.words;
         <u64 as Abi>::get(&w[238..])
     }
+    pub fn deferred(&self) -> vesper_port_abi::SeqRef<'a, vesper__warp_2tls__channel__Deferred> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[239]) }
+    }
+    pub fn pending(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[240]) }
+    }
     pub fn retry_offset(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[239..])
+        <u64 as Abi>::get(&w[241..])
     }
     pub fn requested(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[240..])
+        <u64 as Abi>::get(&w[242..])
     }
     pub fn retry_cipher(&self) -> vesper__warp_2crypto__Cipher {
         let w: &'a [u64] = self.words;
-        <vesper__warp_2crypto__Cipher as Abi>::get(&w[241..])
+        <vesper__warp_2crypto__Cipher as Abi>::get(&w[243..])
     }
     pub fn retry_prefix(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[242]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[244]) }
     }
     pub fn held_group(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[243..])
+        <u64 as Abi>::get(&w[245..])
     }
     pub fn held_kem(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[244]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[246]) }
     }
     pub fn secrets(&self) -> vesper__warp_2tls__schedule__TrafficKeysRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__warp_2tls__schedule__TrafficKeysRef { words: &w[245..247] }
+        vesper__warp_2tls__schedule__TrafficKeysRef { words: &w[247..249] }
     }
     pub fn initial(&self) -> vesper__warp_2tls__channel__InboxRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__warp_2tls__channel__InboxRef { words: &w[247..316] }
+        vesper__warp_2tls__channel__InboxRef { words: &w[249..318] }
     }
     pub fn handshake(&self) -> vesper__warp_2tls__channel__InboxRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__warp_2tls__channel__InboxRef { words: &w[316..385] }
+        vesper__warp_2tls__channel__InboxRef { words: &w[318..387] }
     }
     pub fn validated(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[385..])
+        <bool as Abi>::get(&w[387..])
     }
     pub fn credit(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[386..])
+        <u64 as Abi>::get(&w[388..])
     }
     pub fn admitted(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[387..])
+        <bool as Abi>::get(&w[389..])
     }
     pub fn opened(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[388..])
+        <bool as Abi>::get(&w[390..])
     }
     pub fn installed(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[389..])
+        <bool as Abi>::get(&w[391..])
     }
 }
 
@@ -5313,6 +5342,8 @@ pub struct ChannelTree {
     pub peer: Vec<u8>,
     pub token: Vec<u8>,
     pub sent_ns: u64,
+    pub deferred: Vec<vesper__warp_2tls__channel__Deferred>,
+    pub pending: Vec<u8>,
     pub retry_offset: u64,
     pub requested: u64,
     pub retry_cipher: vesper__warp_2crypto__Cipher,
@@ -5341,6 +5372,8 @@ impl ChannelRef<'_> {
             peer: self.peer().to_vec(),
             token: self.token().to_vec(),
             sent_ns: self.sent_ns(),
+            deferred: self.deferred().to_vec(),
+            pending: self.pending().to_vec(),
             retry_offset: self.retry_offset(),
             requested: self.requested(),
             retry_cipher: self.retry_cipher(),
@@ -5363,7 +5396,7 @@ impl Channel {
     /// Builds the Vesper value of `tree` once, in this library's allocations
     /// (export ABI v4). Dropping the handle frees them.
     pub fn encode(tree: &ChannelTree) -> Self {
-        let mut words = [0u64; 390];
+        let mut words = [0u64; 392];
         // SAFETY: `words` is the value's size, and every allocation the
         // encoder makes belongs to this library and passes to the value.
         unsafe { encode_channel(tree, &mut words) };
@@ -5377,7 +5410,7 @@ impl Channel {
 }
 
 /// # Safety
-/// `w` holds 390 zeroed words; the value written there owns what it allocates.
+/// `w` holds 392 zeroed words; the value written there owns what it allocates.
 unsafe fn encode_channel(tree: &ChannelTree, w: &mut [u64]) {
     Abi::put(&tree.progress, &mut w[0..]);
     Abi::put(&tree.failure, &mut w[1..]);
@@ -5387,20 +5420,22 @@ unsafe fn encode_channel(tree: &ChannelTree, w: &mut [u64]) {
     w[236] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.peer) };
     w[237] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.token) };
     Abi::put(&tree.sent_ns, &mut w[238..]);
-    Abi::put(&tree.retry_offset, &mut w[239..]);
-    Abi::put(&tree.requested, &mut w[240..]);
-    Abi::put(&tree.retry_cipher, &mut w[241..]);
-    w[242] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.retry_prefix) };
-    Abi::put(&tree.held_group, &mut w[243..]);
-    w[244] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.held_kem) };
-    unsafe { encode_vesper__warp_2tls__schedule___traffic_keys(&tree.secrets, &mut w[245..247]) };
-    unsafe { encode_vesper__warp_2tls__channel___inbox(&tree.initial, &mut w[247..316]) };
-    unsafe { encode_vesper__warp_2tls__channel___inbox(&tree.handshake, &mut w[316..385]) };
-    Abi::put(&tree.validated, &mut w[385..]);
-    Abi::put(&tree.credit, &mut w[386..]);
-    Abi::put(&tree.admitted, &mut w[387..]);
-    Abi::put(&tree.opened, &mut w[388..]);
-    Abi::put(&tree.installed, &mut w[389..]);
+    w[239] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.deferred) };
+    w[240] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.pending) };
+    Abi::put(&tree.retry_offset, &mut w[241..]);
+    Abi::put(&tree.requested, &mut w[242..]);
+    Abi::put(&tree.retry_cipher, &mut w[243..]);
+    w[244] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.retry_prefix) };
+    Abi::put(&tree.held_group, &mut w[245..]);
+    w[246] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.held_kem) };
+    unsafe { encode_vesper__warp_2tls__schedule___traffic_keys(&tree.secrets, &mut w[247..249]) };
+    unsafe { encode_vesper__warp_2tls__channel___inbox(&tree.initial, &mut w[249..318]) };
+    unsafe { encode_vesper__warp_2tls__channel___inbox(&tree.handshake, &mut w[318..387]) };
+    Abi::put(&tree.validated, &mut w[387..]);
+    Abi::put(&tree.credit, &mut w[388..]);
+    Abi::put(&tree.admitted, &mut w[389..]);
+    Abi::put(&tree.opened, &mut w[390..]);
+    Abi::put(&tree.installed, &mut w[391..]);
 }
 
 /// An owned Rust tree of a Vesper `Endpoint` value (export ABI v4): `Endpoint::encode`
@@ -7453,6 +7488,16 @@ pub mod repr {
         pub key_phase: vesper_port_abi::Word<u8>,
     }
 
+    /// Mirror of the Vesper copy struct `vesper__warp_2tls__channel__Deferred` (4 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct vesper__warp_2tls__channel__Deferred {
+        pub start: u64,
+        pub end: u64,
+        pub scid_start: u64,
+        pub scid_end: u64,
+    }
+
     /// Mirror of the Vesper copy struct `vesper__warp_2tls__congestion__NewReno` (9 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -8381,6 +8426,36 @@ impl repr::vesper__warp_2crypto__SealerSt {
     }
 }
 
+// The mirror of `vesper__warp_2tls__channel__Deferred` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::vesper__warp_2tls__channel__Deferred>() == 4 * 8);
+    assert!(core::mem::align_of::<repr::vesper__warp_2tls__channel__Deferred>() == 8);
+    assert!(core::mem::offset_of!(repr::vesper__warp_2tls__channel__Deferred, start) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__warp_2tls__channel__Deferred, end) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__warp_2tls__channel__Deferred, scid_start) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__warp_2tls__channel__Deferred, scid_end) == 3 * 8);
+};
+
+// SAFETY: `repr::vesper__warp_2tls__channel__Deferred` is `#[repr(C)]`, 4 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::vesper__warp_2tls__channel__Deferred {
+    const WORDS: usize = 4;
+}
+
+impl repr::vesper__warp_2tls__channel__Deferred {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &vesper__warp_2tls__channel__Deferred) -> Self {
+        let mut words = [0u64; 4];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> vesper__warp_2tls__channel__Deferred {
+        <vesper__warp_2tls__channel__Deferred as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
 // The mirror of `vesper__warp_2tls__congestion__NewReno` has exactly the Vesper layout.
 const _: () = {
     assert!(core::mem::size_of::<repr::vesper__warp_2tls__congestion__NewReno>() == 9 * 8);
@@ -9298,6 +9373,7 @@ const _: () = assert!(<vesper__warp_2tls__HandshakeError as Abi>::WORDS == 1);
 const _: () = assert!(<vesper__warp_2tls__Phase as Abi>::WORDS == 1);
 const _: () = assert!(<vesper__warp_2tls__address__AddressError as Abi>::WORDS == 1);
 const _: () = assert!(<vesper__warp_2tls__channel__ChannelError as Abi>::WORDS == 1);
+const _: () = assert!(<vesper__warp_2tls__channel__Deferred as Abi>::WORDS == 4);
 const _: () = assert!(<vesper__warp_2tls__congestion__NewReno as Abi>::WORDS == 9);
 const _: () = assert!(<vesper__warp_2tls__crypto_1path__Fragment as Abi>::WORDS == 4);
 const _: () = assert!(<vesper__warp_2tls__delivery__BbrStats as Abi>::WORDS == 9);
@@ -9381,6 +9457,7 @@ unsafe extern "C" {
     fn vesper_h3_endpoint_admit_initial(result: *mut u64, key: *mut u64, ip: *mut u64, port: i64, datagram: *mut u64, now_ns: i64, retry_ns: i64, new_ns: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_admit_parameters(a: *mut u64, source: *mut u64, template: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_admit_retry(a: *mut u64, key: *mut u64, ip: *mut u64, port: i64, source: *mut u64, now_ns: i64, dst: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_h3_endpoint_admit_version(datagram: *mut u64, dst: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_channel_accept(c: *mut u64, tls: *mut u64, alpn: *mut u64, local: *mut u64, chain: *mut u64, signature: *mut u64, key: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_channel_admitted(result: *mut u64, tls: *mut u64, a: *mut u64, source: *mut u64, mtu: i64, initial_rtt_ns: i64, history: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_channel_bbr(c: *mut u64, max_lead_ns: i64, now_ns: i64, fail: *mut u64) -> i64;
@@ -9557,6 +9634,28 @@ pub fn admit_retry(a: &Admission, key: &[u8], ip: &[u8], port: u16, source: &[u8
     }
 }
 
+/// The errors `admit_version` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AdmitVersionError {
+    vesper__crypto__CryptoError(vesper__crypto__CryptoError),
+    vesper__warp__HdrErr(vesper__warp__HdrErr),
+}
+
+/// Calls `admit_version` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_admit_version`).
+pub fn admit_version(datagram: &[u8], dst: &mut [u8]) -> Result<u64, AdmitVersionError> {
+    let mut fail = [0u64; 5];
+    // SAFETY: `vesper_h3_endpoint_admit_version` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(datagram, |view_datagram| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_h3_endpoint_admit_version(view_datagram, view_dst, fail.as_mut_ptr()) }));
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(AdmitVersionError::vesper__crypto__CryptoError(<vesper__crypto__CryptoError as Abi>::get(&fail[1..]))),
+        2 => Err(AdmitVersionError::vesper__warp__HdrErr(<vesper__warp__HdrErr as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_h3_endpoint_admit_version"),
+    }
+}
+
 /// The errors `channel_accept` can raise, in status order.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ChannelAcceptError {
@@ -9604,7 +9703,7 @@ pub enum ChannelAdmittedError {
 
 /// Calls `channel_admitted` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_channel_admitted`).
 pub fn channel_admitted(tls: &QuicTls, a: &Admission, source: &[u8], mtu: u64, initial_rtt_ns: u64, history: u64) -> Result<Channel, ChannelAdmittedError> {
-    let mut result = [0u64; 390];
+    let mut result = [0u64; 392];
     let mut fail = [0u64; 6];
     // SAFETY: `vesper_h3_endpoint_channel_admitted` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -9782,7 +9881,7 @@ pub enum ChannelNewError {
 
 /// Calls `channel_new` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_channel_new`).
 pub fn channel_new(tls: &QuicTls, original: &[u8], source: &[u8], mtu: u64, initial_rtt_ns: u64, history: u64) -> Result<Channel, ChannelNewError> {
-    let mut result = [0u64; 390];
+    let mut result = [0u64; 392];
     let mut fail = [0u64; 6];
     // SAFETY: `vesper_h3_endpoint_channel_new` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and

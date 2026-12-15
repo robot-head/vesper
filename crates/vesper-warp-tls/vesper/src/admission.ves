@@ -2,16 +2,92 @@
 // connection state. Retry tokens must validate. A stale NEW_TOKEN only
 // removes the address validation shortcut.
 use self::address::{AddressError, address_token, address_validate};
-use self::crypto_path::retry_packet;
+use self::crypto_path::{retry_packet, QUIC_V1};
 use self::params::{
     ParamSpan, MIN_UDP_PAYLOAD, TransportParameterError, params_decode, params_encode
 };
-use @vesper/warp::{HdrErr, PktType, Parsed, header_parse};
+use @vesper/warp::{
+    HdrErr, PktType, Parsed, Sp, header_parse, header_vn_version, header_write_version_negotiation
+};
 use @vesper/warp::token::TOKEN_RETRY;
 use @vesper/warp-crypto::WcErr;
-use @vesper/crypto::CryptoError;
+use @vesper/crypto::{CryptoError, random};
 
 pub const MIN_ORIGINAL_CID: u64 = 8;
+
+const VERSION_BYTES: u64 = 4;
+const DESTINATION_LENGTH_AT: u64 = 1 +% VERSION_BYTES;
+const DESTINATION_AT: u64 = DESTINATION_LENGTH_AT +% 1;
+const GREASE_VERSION: u32 = 0x1a2a3a4a;
+
+// RFC 8999 §5.1. Unknown versions share the invariant long-header prefix,
+// but their CIDs can be wider than v1's. The caller routes the response
+// to the datagram source without allocating any connection state.
+pub fn admit_version(
+    in datagram: Slice[u8],
+    inout dst: Slice[u8]
+) -> u64 eff [Ffi[Crypto], Fail[CryptoError], Fail[HdrErr]] {
+    if datagram.len() < MIN_UDP_PAYLOAD {
+        return 0;
+    }
+    let unknown = handle Fail[HdrErr] in {
+        let _ = header_parse(in datagram, 0);
+        false
+    } with {
+        return value => value,
+        raise(err, _) => match err {
+            HdrErr::UnsupportedVersion { .. } => true,
+            _ => false,
+        },
+    };
+    if !unknown {
+        return 0;
+    }
+    let end = DESTINATION_AT
+        +% widen_u64(match datagram.try_get(DESTINATION_LENGTH_AT) {
+            Option::Some(n) => n,
+            Option::None => return 0,
+        });
+    let start = end +% 1;
+    let last = start
+        +% widen_u64(match datagram.try_get(end) {
+            Option::Some(n) => n,
+            Option::None => return 0,
+        });
+    if last > datagram.len() {
+        return 0;
+    }
+    if dst.try_get(0) == Option::None {
+        Fail::raise(HdrErr::BufferTooSmall { needed: 1, available: 0 });
+    }
+    random(inout dst[0..1]);
+    let unused = match dst.try_get(0) {
+        Option::Some(v) => v,
+        Option::None => return 0,
+    };
+    let mut versions = ChunkSeq::new[u32]();
+    versions.push(QUIC_V1);
+    versions.push(GREASE_VERSION);
+    header_write_version_negotiation(
+        inout dst,
+        unused,
+        in datagram[start..last],
+        in datagram[(DESTINATION_AT)..end],
+        in versions.as_slice()
+    )
+}
+
+// Only use spans returned by header_parse.
+pub fn lists_v1(in datagram: Slice[u8], versions: Sp) -> bool {
+    let mut at = versions.start;
+    while at < versions.start +% versions.len {
+        if header_vn_version(in datagram, at) == QUIC_V1 {
+            return true;
+        }
+        at = at +% VERSION_BYTES;
+    }
+    false
+}
 
 pub struct Admission {
     validated: bool,

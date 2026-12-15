@@ -112,11 +112,15 @@ trait results and erases the keys on drop.
    client with `quic_tls_client_with_cipher` and the server with
    `channel_listen`. Use ALPN `h3`. For each peer, call `channel_new`
    with the chosen Initial destination ID and the local source ID.
+   Before allocating server state, use `binding::admit_version` to answer
+   unsupported versions. Send a nonempty response back to the source
+   and skip the remaining steps for that datagram.
 2. Exchange protected datagrams with `channel_send`, using `channel_receive`
    on the server. Create one `endpoint::ClientHandshake::default()` per
    connection and use its `receive` on the client to handle TLS
    HelloRetryRequest and QUIC Retry. Keep it through `VerifyServer` and
-   drop it on cancellation.
+   drop it on cancellation. The client holds up to eight reordered
+   Handshake packets until ServerHello makes their keys available.
    Service `channel_timeout` at `channel_deadline`. At `AcceptClient` call
    `channel_accept` with the certificate chain and signing key, or
    `channel_negotiate` to select the server's first supported cipher and
