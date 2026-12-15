@@ -149,6 +149,19 @@ USERFAULTFD_IOC_NEW on /dev/userfaultfd. Kernel-mode sessions skip the
 user-only route. Feature negotiation distinguishes missing minor-fault
 support for shmem and hugetlbfs.
 
+## Sealed snapshots
+
+`snapshot_allocate(capacity, huge)` creates a snapshot memfd,
+sizes it to the requested byte count and preallocates every page so
+first access can generate a MINOR fault. Capacity must be a multiple
+of 4 KiB, or 2 MiB for huge pages, up to 1 GiB. The caller owns the
+descriptor on success. After filling the file and removing writable
+shared mappings, call `snapshot_seal(fd)` to apply and verify the four
+seals, or `snapshot_seals(fd)` to query them. Errors identify the
+operation and errno. The `vesper-port,uffd` adapter uses these calls
+for `SealedMemfd`, with Rust retaining the page source and handling
+the requested fallback to ordinary pages if the huge pool is unavailable.
+
 ## Rust consumers
 
 On Linux x86-64, selecting both Cargo features `kvm` and `vesper-port`

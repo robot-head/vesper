@@ -95,8 +95,8 @@ mod uffd {
     #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
     mod rust_uffd {
         use super::{
-            AsRawFd, OwnedFd, PAGE_BYTES, RawFd, UFFD_FEATURE_MINOR_HUGETLBFS, UffdError,
-            UffdRoute, Unavailable, adopt, errno,
+            AsRawFd, OwnedFd, PAGE_BYTES, RawFd, SNAPSHOT_SEALS, UFFD_FEATURE_MINOR_HUGETLBFS,
+            UffdError, UffdRoute, Unavailable, adopt, errno,
         };
         use crate::host::UffdProbe;
         const UFFD_EVENT_PAGEFAULT: u8 = 0x12;
@@ -188,6 +188,87 @@ mod uffd {
                 return Err(UffdError::UnexpectedEvent(msg.event));
             }
             Ok(Some(msg.arg[1]))
+        }
+
+        pub(super) fn allocate_snapshot(len: u64, huge: bool) -> Result<std::fs::File, UffdError> {
+            let huge_err = |op: &'static str, errno: i32| {
+                UffdError::Unavailable(Unavailable::HugePages {
+                    op,
+                    errno,
+                    free: free_huge_pages(),
+                })
+            };
+            let flags = libc::MFD_CLOEXEC
+                | libc::MFD_ALLOW_SEALING
+                | if huge {
+                    libc::MFD_HUGETLB | libc::MFD_HUGE_2MB
+                } else {
+                    0
+                };
+            // SAFETY: a valid NUL-terminated name; returns a new fd or -1.
+            let fd = adopt(libc::c_long::from(unsafe {
+                libc::memfd_create(c"vesper-aether-snapshot".as_ptr(), flags)
+            }))
+            .map_err(|errno| {
+                if huge {
+                    huge_err("memfd_create(MFD_HUGETLB)", errno)
+                } else {
+                    UffdError::Os {
+                        op: "memfd_create",
+                        errno,
+                    }
+                }
+            })?;
+            let file = std::fs::File::from(fd);
+            file.set_len(len).map_err(|e| UffdError::Os {
+                op: "ftruncate(memfd)",
+                errno: e.raw_os_error().unwrap_or(0),
+            })?;
+            // Allocate every page so that each one is in the page cache and a
+            // first touch is a minor fault (holes would fault in silently).
+            // SAFETY: fallocate on our memfd over its own length.
+            if unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, len as libc::off_t) } < 0 {
+                let e = errno();
+                return Err(if huge {
+                    huge_err("fallocate(hugetlb memfd)", e)
+                } else {
+                    UffdError::Os {
+                        op: "fallocate(memfd)",
+                        errno: e,
+                    }
+                });
+            }
+            Ok(file)
+        }
+
+        pub(super) fn seal_snapshot(fd: RawFd) -> Result<u32, UffdError> {
+            // SAFETY: F_ADD_SEALS on our memfd with a constant seal set.
+            if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, SNAPSHOT_SEALS as libc::c_int) } < 0 {
+                return Err(UffdError::Os {
+                    op: "F_ADD_SEALS",
+                    errno: errno(),
+                });
+            }
+            let seals = snapshot_seals(fd)?;
+            if seals & SNAPSHOT_SEALS != SNAPSHOT_SEALS {
+                return Err(UffdError::Os {
+                    op: "F_GET_SEALS",
+                    errno: 0,
+                });
+            }
+            Ok(seals)
+        }
+
+        pub(super) fn snapshot_seals(fd: RawFd) -> Result<u32, UffdError> {
+            // SAFETY: F_GET_SEALS on our memfd takes no argument.
+            let r = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+            if r < 0 {
+                return Err(UffdError::Os {
+                    op: "F_GET_SEALS",
+                    errno: errno(),
+                });
+            }
+            Ok(r as u32)
         }
 
         const UFFDIO_REGISTER: u64 = 0xC020_AA00;
@@ -1006,6 +1087,42 @@ mod uffd {
         }
     }
 
+    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    use super::uffd_port::{seal_snapshot, snapshot_seals};
+    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    fn allocate_snapshot(len: u64, huge: bool) -> Result<std::fs::File, UffdError> {
+        let fd = super::uffd_port::allocate_snapshot(len, huge)?;
+        adopt(libc::c_long::from(fd))
+            .map(std::fs::File::from)
+            .map_err(|errno| UffdError::Os {
+                op: "memfd_create",
+                errno,
+            })
+    }
+    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    use rust_uffd::{allocate_snapshot, seal_snapshot, snapshot_seals};
+
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[test]
+    fn snapshot_creation_seals_and_rejections_match() {
+        let len = PAGE_BYTES as u64;
+        let file = allocate_snapshot(len, false).unwrap();
+        let reference = rust_uffd::allocate_snapshot(len, false).unwrap();
+        let fd = file.as_raw_fd();
+        let other = reference.as_raw_fd();
+        assert_eq!(
+            file.metadata().unwrap().len(),
+            reference.metadata().unwrap().len()
+        );
+        assert_eq!(snapshot_seals(fd), rust_uffd::snapshot_seals(other));
+        assert_eq!(seal_snapshot(fd), rust_uffd::seal_snapshot(other));
+        assert_eq!(snapshot_seals(fd).unwrap() & SNAPSHOT_SEALS, SNAPSHOT_SEALS);
+        // F_SEAL_SEAL prevents adding the same seals a second time.
+        let error = seal_snapshot(fd).unwrap_err();
+        assert_eq!(error, rust_uffd::seal_snapshot(other).unwrap_err());
+        assert_eq!(snapshot_seals(-1), rust_uffd::snapshot_seals(-1));
+    }
+
     /// A memfd holding a frozen snapshot, sealed against writes, growth and
     /// shrinking (and against further sealing). Many [`MinorRegion`]s map it
     /// `MAP_PRIVATE` and share its page-cache pages until they write.
@@ -1069,53 +1186,7 @@ mod uffd {
                 return Err(UffdError::InvalidRegion);
             }
             let len = (pages * PAGE_BYTES) as u64;
-            let huge_err = |op: &'static str, errno: i32| {
-                UffdError::Unavailable(Unavailable::HugePages {
-                    op,
-                    errno,
-                    free: free_huge_pages(),
-                })
-            };
-            let flags = libc::MFD_CLOEXEC
-                | libc::MFD_ALLOW_SEALING
-                | if huge {
-                    libc::MFD_HUGETLB | libc::MFD_HUGE_2MB
-                } else {
-                    0
-                };
-            // SAFETY: a valid NUL-terminated name; returns a new fd or -1.
-            let fd = adopt(libc::c_long::from(unsafe {
-                libc::memfd_create(c"vesper-aether-snapshot".as_ptr(), flags)
-            }))
-            .map_err(|errno| {
-                if huge {
-                    huge_err("memfd_create(MFD_HUGETLB)", errno)
-                } else {
-                    UffdError::Os {
-                        op: "memfd_create",
-                        errno,
-                    }
-                }
-            })?;
-            let file = std::fs::File::from(fd);
-            file.set_len(len).map_err(|e| UffdError::Os {
-                op: "ftruncate(memfd)",
-                errno: e.raw_os_error().unwrap_or(0),
-            })?;
-            // Allocate every page so that each one is in the page cache and a
-            // first touch is a minor fault (holes would fault in silently).
-            // SAFETY: fallocate on our memfd over its own length.
-            if unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, len as libc::off_t) } < 0 {
-                let e = errno();
-                return Err(if huge {
-                    huge_err("fallocate(hugetlb memfd)", e)
-                } else {
-                    UffdError::Os {
-                        op: "fallocate(memfd)",
-                        errno: e,
-                    }
-                });
-            }
+            let file = allocate_snapshot(len, huge)?;
             let mut page = Box::new([0u8; PAGE_BYTES]);
             if huge {
                 // hugetlbfs has no write(2): fill through a shared mapping,
@@ -1161,28 +1232,8 @@ mod uffd {
                     }
                 }
             }
-            // SAFETY: F_ADD_SEALS on our memfd with a constant seal set.
-            if unsafe {
-                libc::fcntl(
-                    file.as_raw_fd(),
-                    libc::F_ADD_SEALS,
-                    SNAPSHOT_SEALS as libc::c_int,
-                )
-            } < 0
-            {
-                return Err(UffdError::Os {
-                    op: "F_ADD_SEALS",
-                    errno: errno(),
-                });
-            }
-            let sealed = Self { file, pages, huge };
-            if sealed.seals()? & SNAPSHOT_SEALS != SNAPSHOT_SEALS {
-                return Err(UffdError::Os {
-                    op: "F_GET_SEALS",
-                    errno: 0,
-                });
-            }
-            Ok(sealed)
+            seal_snapshot(file.as_raw_fd())?;
+            Ok(Self { file, pages, huge })
         }
         /// Backed by 2 MiB huge pages.
         pub fn is_huge(&self) -> bool {
@@ -1206,15 +1257,7 @@ mod uffd {
         }
         /// The seals the kernel reports (`F_GET_SEALS`).
         pub fn seals(&self) -> Result<u32, UffdError> {
-            // SAFETY: F_GET_SEALS on our memfd takes no argument.
-            let r = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_GET_SEALS) };
-            if r < 0 {
-                return Err(UffdError::Os {
-                    op: "F_GET_SEALS",
-                    errno: errno(),
-                });
-            }
-            Ok(r as u32)
+            snapshot_seals(self.file.as_raw_fd())
         }
         /// Reads page `index` with `pread` (never through a mapping).
         pub fn read_page(&self, index: usize) -> Result<Box<[u8; PAGE_BYTES]>, UffdError> {

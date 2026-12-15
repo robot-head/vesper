@@ -1,10 +1,11 @@
-//! Typed userfaultfd probes and descriptor negotiation for the Linux host.
+//! Typed userfaultfd and sealed snapshot operations for the Linux host.
 #![deny(unsafe_code)]
 
 use super::host_binding as binding;
 use crate::host::{UffdError, UffdProbe, UffdRoute, Unavailable};
 use binding::{
     vesper__aether_2kvm__events__FaultEvent as Event,
+    vesper__aether_2kvm__snapshot__SnapshotError as SnapshotError,
     vesper__aether_2kvm__uffd__UffdAction as Action,
     vesper__aether_2kvm__userfaultfd__UffdError as Error,
     vesper__aether_2kvm__userfaultfd__UffdRoute as Route,
@@ -131,4 +132,44 @@ pub(super) fn read_fault(fd: RawFd, minor: bool) -> Result<Option<u64>, UffdErro
         }),
         Event::UnexpectedEvent(kind) => Err(UffdError::UnexpectedEvent(kind)),
     }
+}
+
+fn snapshot_error(error: SnapshotError, huge: bool) -> UffdError {
+    let huge_error = |op, errno| {
+        UffdError::Unavailable(Unavailable::HugePages {
+            op,
+            errno,
+            free: free_huge_pages(),
+        })
+    };
+    let (op, errno) = match error {
+        SnapshotError::InvalidSize => return UffdError::InvalidRegion,
+        SnapshotError::CreateMemfd(e) if huge => {
+            return huge_error("memfd_create(MFD_HUGETLB)", e as i32);
+        }
+        SnapshotError::CreateMemfd(e) => ("memfd_create", e),
+        SnapshotError::ResizeMemfd(e) => ("ftruncate(memfd)", e),
+        SnapshotError::AllocateMemfd(e) if huge => {
+            return huge_error("fallocate(hugetlb memfd)", e as i32);
+        }
+        SnapshotError::AllocateMemfd(e) => ("fallocate(memfd)", e),
+        SnapshotError::AddSeals(e) => ("F_ADD_SEALS", e),
+        SnapshotError::GetSeals(e) => ("F_GET_SEALS", e),
+    };
+    UffdError::Os {
+        op,
+        errno: errno as i32,
+    }
+}
+
+pub(super) fn allocate_snapshot(length: u64, huge: bool) -> Result<RawFd, UffdError> {
+    binding::host_snapshot_allocate(length, huge).map_err(|error| snapshot_error(error, huge))
+}
+
+pub(super) fn seal_snapshot(fd: RawFd) -> Result<u32, UffdError> {
+    binding::host_snapshot_seal(fd).map_err(|error| snapshot_error(error, false))
+}
+
+pub(super) fn snapshot_seals(fd: RawFd) -> Result<u32, UffdError> {
+    binding::host_snapshot_seals(fd).map_err(|error| snapshot_error(error, false))
 }
