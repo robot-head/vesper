@@ -115,42 +115,93 @@ fn builder_sorts_tags_keeps_explicit_zero_and_replaces_oneof() {
     );
 }
 
+fn nested_log() -> ExportLogsServiceRequest {
+    ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: Some(Resource {
+                attributes: attributes(),
+                dropped_attributes_count: u32::MAX,
+            }),
+            scope_logs: vec![ScopeLogs {
+                scope: Some(InstrumentationScope {
+                    name: "worker".into(),
+                    version: "v1".into(),
+                    attributes: attributes(),
+                    dropped_attributes_count: 7,
+                }),
+                log_records: vec![LogRecord {
+                    time_unix_nano: u64::MAX,
+                    observed_time_unix_nano: 12,
+                    severity_number: 9,
+                    severity_text: "INFO".into(),
+                    body: Some(value(any_value::Value::StringValue("hello".into()))),
+                    attributes: attributes(),
+                    dropped_attributes_count: 1,
+                    flags: 0xff,
+                    trace_id: vec![17; 16],
+                    span_id: vec![18; 8],
+                    event_name: "ready".into(),
+                }],
+                schema_url: "scope".into(),
+            }],
+            schema_url: "resource".into(),
+        }],
+    }
+}
+
 #[test]
 fn nested_log_values_and_all_truncations_match_prost() {
-    corpus(
-        Signal::Logs,
-        &ExportLogsServiceRequest {
-            resource_logs: vec![ResourceLogs {
-                resource: Some(Resource {
-                    attributes: attributes(),
-                    dropped_attributes_count: u32::MAX,
-                }),
-                scope_logs: vec![ScopeLogs {
-                    scope: Some(InstrumentationScope {
-                        name: "worker".into(),
-                        version: "v1".into(),
-                        attributes: attributes(),
-                        dropped_attributes_count: 7,
-                    }),
-                    log_records: vec![LogRecord {
-                        time_unix_nano: u64::MAX,
-                        observed_time_unix_nano: 12,
-                        severity_number: 9,
-                        severity_text: "INFO".into(),
-                        body: Some(value(any_value::Value::StringValue("hello".into()))),
-                        attributes: attributes(),
-                        dropped_attributes_count: 1,
-                        flags: 0xff,
-                        trace_id: vec![17; 16],
-                        span_id: vec![18; 8],
-                        event_name: "ready".into(),
-                    }],
-                    schema_url: "scope".into(),
-                }],
-                schema_url: "resource".into(),
-            }],
-        },
-    );
+    corpus(Signal::Logs, &nested_log());
+}
+
+#[test]
+#[ignore = "run with optimized Rust and standalone Vesper objects for ABBA timing"]
+fn abba_otlp_nested_log() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    const WARMUP: usize = 2;
+    const EPOCHS: usize = 30;
+    const OPS_PER_WINDOW: usize = 256;
+
+    let bytes = nested_log().encode_to_vec();
+    let rust = || {
+        ExportLogsServiceRequest::decode(black_box(bytes.as_slice()))
+            .unwrap()
+            .encode_to_vec()
+    };
+    let vesper = || {
+        Otlp::read(
+            Signal::Logs,
+            black_box(bytes.as_slice()),
+            MAX_BYTES,
+            MAX_FIELDS,
+        )
+        .unwrap()
+        .write()
+        .unwrap()
+    };
+    assert_eq!(rust(), bytes);
+    assert_eq!(vesper(), bytes);
+
+    fn window(run: impl Fn() -> Vec<u8>) -> u128 {
+        let start = Instant::now();
+        for _ in 0..OPS_PER_WINDOW {
+            black_box(run());
+        }
+        start.elapsed().as_nanos()
+    }
+
+    let mut pairs = Vec::with_capacity(EPOCHS);
+    for epoch in 0..WARMUP + EPOCHS {
+        let a1 = window(rust);
+        let b1 = window(vesper);
+        let b2 = window(vesper);
+        let a2 = window(rust);
+        if epoch >= WARMUP {
+            pairs.push(format!("{}:{}", a1 + a2, b1 + b2));
+        }
+    }
+    println!("flip-gate pairs otlp_nested_log {}", pairs.join(" "));
 }
 
 #[test]
