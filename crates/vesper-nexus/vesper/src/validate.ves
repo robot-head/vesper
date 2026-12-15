@@ -3,7 +3,7 @@
 // branches whose matching end is only known later in the pass.
 use self::binary::{
     Cursor, read, index, leb, require, INVALID, I32, EMPTY, scalar, reference, FUNCREF, LINK_ERROR,
-    ARRAYREF, EXTERNREF, EQREF, I31REF, ANYREF
+    ARRAYREF, EXTERNREF, EQREF, I31REF, ANYREF, EXNREF
 };
 use self::module::{
     Module, Function, function_at, type_at, cont_type, CONT_REF, NULLABLE_CONT, ref_kind, non_null,
@@ -23,8 +23,8 @@ use self::ops::{
     VECTOR_BYTES, LOG2_VECTOR, REF_NULL, REF_IS_NULL, TABLE_GET, TABLE_SET, TABLE_GROW, TABLE_SIZE,
     TABLE_FILL, TABLE_COPY, SELECT_TYPED, TABLE_INIT, ELEM_DROP, REF_EQ, GC_PREFIX, ARRAY_LEN,
     RETURN_CALL, RETURN_CALL_INDIRECT, CALL_REF, RETURN_CALL_REF, REF_AS_NON_NULL, BR_ON_NULL,
-    BR_ON_NON_NULL, TRY_TABLE, THROW, REF_I31, I31_GET_S, I31_GET_U, REF_TEST, REF_TEST_NULL,
-    REF_CAST, REF_CAST_NULL, STRUCT_NEW, STRUCT_NEW_DEFAULT, STRUCT_GET, STRUCT_SET,
+    BR_ON_NON_NULL, TRY_TABLE, THROW, THROW_REF, REF_I31, I31_GET_S, I31_GET_U, REF_TEST,
+    REF_TEST_NULL, REF_CAST, REF_CAST_NULL, STRUCT_NEW, STRUCT_NEW_DEFAULT, STRUCT_GET, STRUCT_SET,
     ARRAY_NEW_DEFAULT
 };
 
@@ -33,7 +33,9 @@ const MAX_NESTING: u64 = 1024;
 const MAX_OPS: u64 = 131072;
 const ON_LABEL: u8 = 0;
 const CATCH_TAG: u8 = 0;
+const CATCH_REF: u8 = 1;
 const CATCH_ALL: u8 = 2;
+const CATCH_ALL_REF: u8 = 3;
 const MEMORY_INDEX_FLAG: u64 = 0x40;
 // Two distinct word kinds prevent mixing a partial vector with scalars.
 const LOW_LANE: u8 = 0x7b;
@@ -49,6 +51,7 @@ pub copy struct Instruction {
 
 pub struct Program {
     code: ChunkSeq[Instruction],
+    handlers: ChunkSeq[Catch],
     starts: ChunkSeq[u64]
 }
 
@@ -83,6 +86,8 @@ pub fn append_callbacks(
     let base = owner.locals.len();
     let offset = program.code.len();
     let mut code = validate_bodies(in bytes, in guest, aliases.len());
+    let prior = program.handlers.len();
+    require(prior +% code.handlers.len() <= MAX_OPS);
     require(first +% guest.functions.len() <= MAX_FUNCTIONS);
     require(base +% guest.locals.len() <= MAX_MODULE_LOCALS);
     require(offset +% code.code.len() <= MAX_OPS);
@@ -122,17 +127,17 @@ pub fn append_callbacks(
     for i in 0..code.code.len() {
         let mut inst = code.code.try_get(i).unwrap_or(instruction(TRAP));
         let op = inst.op;
+        if (op == THROW || op == THROW_REF || op == CALL || op == CALL_INDIRECT || op == CALL_REF)
+            && inst.end > 0
+        {
+            inst.end = inst.end +% prior;
+        }
         if labels > 0 {
             inst.arg = inst.arg +% offset;
             labels = labels -% 1;
         } else if op == BR_TABLE {
             labels = inst.arg +% 1;
-        } else if op == BR
-            || op == THROW
-            || op == BR_IF
-            || op == BR_ON_NULL
-            || op == BR_ON_NON_NULL
-        {
+        } else if op == BR || op == BR_IF || op == BR_ON_NULL || op == BR_ON_NON_NULL {
             inst.arg = inst.arg +% offset;
         } else if op == IF || op == BLOCK || op == TRY_TABLE || op == LOOP || op == ELSE {
             inst.end = inst.end +% offset;
@@ -185,6 +190,15 @@ pub fn append_callbacks(
         code.code.try_set(i, inst);
     }
     // All checks are complete. No partial installation on a validation error.
+    for i in 0..code.handlers.len() {
+        if let Option::Some(mut arm) = code.handlers.try_get(i) {
+            arm.opener = arm.opener +% offset;
+            if arm.next > 0 {
+                arm.next = arm.next +% prior;
+            }
+            program.handlers.push(arm);
+        }
+    }
     owner.functions.extend(in callbacks.as_slice());
     owner.locals.extend(in guest.locals.as_slice());
     program.starts.extend(in imported.as_slice());
@@ -211,15 +225,17 @@ copy struct Frame {
     marked: u64,
     inputs: Cursor,
     outputs: Cursor,
-    catches: Cursor,
+    catches: u64,
     handler: bool,
     dead: bool
 }
 
-copy struct Catch {
+pub copy struct Catch {
     identity: u64,
     opener: u64,
-    base: u64
+    base: u64,
+    refer: bool,
+    next: u64
 }
 
 struct TypeState {
@@ -372,12 +388,19 @@ pub fn validate_bodies(
     first: u64
 ) -> Program eff [Fail[u64]] {
     let mut code = ChunkSeq::new[Instruction]();
+    let mut handlers = ChunkSeq::new[Catch]();
     let mut starts = ChunkSeq::new[u64]();
     for i in first..module.functions.len() {
         starts.push(code.len());
-        validate_function(in bytes, in module, function_at(in module, i), inout code);
+        validate_function(
+            in bytes,
+            in module,
+            function_at(in module, i),
+            inout code,
+            inout handlers
+        );
     }
-    Program { code, starts }
+    Program { code, handlers, starts }
 }
 
 // The primary library's code keeps its original branch offsets. Append
@@ -431,7 +454,13 @@ pub fn link_program(
     }
     for i in aliases.len()..first_private {
         starts.push(program.code.len());
-        validate_function(in bytes, in module, function_at(in module, i), inout program.code);
+        validate_function(
+            in bytes,
+            in module,
+            function_at(in module, i),
+            inout program.code,
+            inout program.handlers
+        );
     }
     let mapped = type_map(
         in provider.types.as_slice(),
@@ -504,15 +533,10 @@ fn yield_tag(in module: Module, index: u64) -> u64 eff [Fail[u64]] {
     t.identity
 }
 
-fn empty_tag(in module: Module, index: u64) -> u64 eff [Fail[u64]] {
-    let t = tag_at(in module, index);
-    require(type_at(in module.types.as_slice(), t.signature).arity == 0);
-    t.identity
-}
-
-// A direct throw of an empty tag can resolve its enclosing handler
-// during validation. Tag identity belongs to the instance that created
-// it and survives imports, even when other tags have the same type.
+// Catch entries are linked in source order and then to the enclosing
+// handler. Calls keep that head index with the return address. Zero
+// represents an empty chain so an attached program can relocate a chain
+// without changing the sentinel.
 fn catch_list(
     in bytes: Slice[u8],
     inout c: Cursor,
@@ -520,16 +544,22 @@ fn catch_list(
     in scopes: Slice[Frame],
     in code: Slice[Instruction],
     inout handlers: ChunkSeq[Catch]
-) -> Cursor eff [Fail[u64]] {
+) -> u64 eff [Fail[u64]] {
     let count = index(in bytes, inout c);
     let pos = handlers.len();
+    let parent = frame(in scopes, 0).catches;
     require(count <= MAX_OPS -% pos);
     for i in 0..count {
         let kind = read(in bytes, inout c);
-        let identity = if kind == CATCH_TAG {
-            empty_tag(in module, index(in bytes, inout c))
+        let refer = kind == CATCH_REF || kind == CATCH_ALL_REF;
+        let mut payload = Cursor { pos: 0, end: 0 };
+        let identity = if kind == CATCH_TAG || kind == CATCH_REF {
+            let t = tag_at(in module, index(in bytes, inout c));
+            let sig = type_at(in module.types.as_slice(), t.signature);
+            payload = Cursor { pos: sig.params, end: sig.params +% sig.arity };
+            t.identity
         } else {
-            require(kind == CATCH_ALL);
+            require(kind == CATCH_ALL || kind == CATCH_ALL_REF);
             NO_START
         };
         let target = frame(in scopes, index(in bytes, inout c));
@@ -540,35 +570,24 @@ fn catch_list(
             require(!target.handler);
             target.outputs
         };
-        require(label.pos == label.end);
-        handlers.push(Catch { identity, opener: target.opener, base: target.base });
-    }
-    Cursor { pos, end: handlers.len() }
-}
-
-fn throw_to(
-    identity: u64,
-    in scopes: Slice[Frame],
-    in handlers: Slice[Catch]
-) -> Instruction eff [Fail[u64]] {
-    for depth in 0..scopes.len() {
-        let scope = frame(in scopes, depth);
-        for i in scope.catches.pos..scope.catches.end {
-            if let Option::Some(arm) = handlers.try_get(i) {
-                if arm.identity == NO_START || arm.identity == identity {
-                    return Instruction {
-                        op: THROW,
-                        arg: arm.opener,
-                        end: 0,
-                        height: arm.base,
-                        carry: 0
-                    };
-                }
-            }
+        let n = payload.end -% payload.pos;
+        let extra: u64 = if refer { 1 } else { 0 };
+        require(label.end -% label.pos == n +% extra);
+        for j in 0..n {
+            let actual = group_type(in bytes, in module, payload.pos +% j);
+            require(subtype(actual, group_type(in bytes, in module, label.pos +% j)));
         }
+        if refer {
+            require(subtype(non_null(EXNREF), group_type(in bytes, in module, label.pos +% n)));
+        }
+        let next = if i +% 1 == count {
+            parent
+        } else {
+            handlers.len() +% 1 +% 1
+        };
+        handlers.push(Catch { identity, opener: target.opener, base: target.base, refer, next });
     }
-    // Cross-function propagation is outside this profile.
-    Fail::raise(INVALID)
+    if count > 0 { pos +% 1 } else { parent }
 }
 
 fn bind_memory(
@@ -598,11 +617,11 @@ fn validate_function(
     in bytes: Slice[u8],
     in module: Module,
     f: Function,
-    inout code: ChunkSeq[Instruction]
+    inout code: ChunkSeq[Instruction],
+    inout handlers: ChunkSeq[Catch]
 ) eff [Fail[u64]] {
     let mut c = f.body;
     let mut state = type_state();
-    let mut handlers = ChunkSeq::new[Catch]();
     // A non-null local is readable after set or tee within this
     // control path. A block exit or an else restores the prior set.
     let mut assigned = ChunkSeq::new[bool]();
@@ -620,7 +639,7 @@ fn validate_function(
         marked: 0,
         inputs: empty,
         outputs: f.signature.returns,
-        catches: empty,
+        catches: 0,
         handler: false,
         dead: false
     });
@@ -666,7 +685,7 @@ fn validate_function(
                     inout handlers
                 )
             } else {
-                empty
+                scope.catches
             };
             take_group(in bytes, in module, inout state.values, scope, inputs);
             state.scopes.push(Frame {
@@ -780,9 +799,18 @@ fn validate_function(
             if op == BR_TABLE {
                 continue;
             }
-        } else if op == THROW {
-            let identity = empty_tag(in module, index(in bytes, inout c));
-            inst = throw_to(identity, in state.scopes.as_slice(), in handlers.as_slice());
+        } else if op == THROW || op == THROW_REF {
+            inst.end = scope.catches;
+            if op == THROW {
+                let t = tag_at(in module, index(in bytes, inout c));
+                let sig = type_at(in module.types.as_slice(), t.signature);
+                let payload = Cursor { pos: sig.params, end: sig.params +% sig.arity };
+                take_group(in bytes, in module, inout state.values, scope, payload);
+                inst.arg = t.identity;
+                inst.carry = sig.arity;
+            } else {
+                let _ = take(inout state.values, scope, EXNREF);
+            }
             unreachable(inout state.values, inout state.scopes, scope);
         } else if op == RETURN || op == TRAP {
             if op == RETURN {
@@ -884,8 +912,10 @@ fn validate_function(
                 state.values.push(I32);
             } else if sub >= REF_TEST && sub <= REF_CAST_NULL {
                 let heap = function_heap_type(in bytes, inout c, in module.types.as_slice());
-                require(heap == I31REF);
-                let _ = take(inout state.values, scope, ANYREF);
+                require(heap == I31REF || heap == EXNREF);
+                inst.height = widen_u64(heap);
+                let top = if heap == EXNREF { EXNREF } else { ANYREF };
+                let _ = take(inout state.values, scope, top);
                 if sub == REF_TEST || sub == REF_TEST_NULL {
                     state.values.push(I32);
                 } else {
@@ -951,6 +981,9 @@ fn validate_function(
             let indirect = op == CALL_INDIRECT || op == RETURN_CALL_INDIRECT;
             let by_ref = op == CALL_REF || op == RETURN_CALL_REF;
             let tail = op == RETURN_CALL || op == RETURN_CALL_INDIRECT || op == RETURN_CALL_REF;
+            if !tail {
+                inst.end = scope.catches;
+            }
             inst.arg = index(in bytes, inout c);
             if !indirect && !by_ref && inst.arg < module.imports.len() {
                 let symbol = module.imports.try_get(inst.arg).unwrap_or(0);

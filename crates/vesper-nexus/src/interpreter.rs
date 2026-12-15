@@ -14,6 +14,8 @@
 //! Pass the complete linear memory as bytes.
 //! Unsupported encodings and invalid bodies fail before guest execution.
 //! The status and fuel counter are available after a trap.
+//! Exception handlers unwind ordinary calls and preserve payloads across
+//! `throw_ref`. Uncaught exceptions return `UNHANDLED_TAG`.
 //!
 //! `wasm_validate_core` checks a module's declared types and instruction
 //! bodies without resolving imports, allocating guest memory or running

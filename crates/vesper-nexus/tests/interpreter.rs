@@ -1237,6 +1237,7 @@ const REF_STRUCT: &str = "ref.struct";
 const MALFORMED: &str = "assert_malformed";
 const RETURN: &str = "assert_return";
 const TRAP: &str = "assert_trap";
+const EXCEPTION: &str = "assert_exception";
 const ACCESS: &str = "\"out of bounds memory access\"";
 const TABLE_ACCESS: &str = "\"out of bounds table access\"";
 const EXHAUSTION: &str = "assert_exhaustion";
@@ -1941,7 +1942,14 @@ impl<'a> ScriptModule<'a> {
                 assert_eq!(actual.consumed, single.consumed, "{line}");
             }
         }
-        if matches!(kind, TRAP | EXHAUSTION) {
+        if kind == EXCEPTION {
+            assert_eq!(actual.status, UNHANDLED_TAG, "{line}");
+            assert!(
+                oracle.unwrap_err().is::<wasmtime::ThrownException>(),
+                "{line}"
+            );
+            assert!(store.take_pending_exception().is_some(), "{line}");
+        } else if matches!(kind, TRAP | EXHAUSTION) {
             let (status, trap) = match expected {
                 DIVIDE => (DIV_ZERO, Trap::IntegerDivisionByZero),
                 INTEGER_OVERFLOW => (OVERFLOW, Trap::IntegerOverflow),
@@ -3180,7 +3188,55 @@ fn upstream_gc() {
 #[test]
 #[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
 fn upstream_exceptions() {
-    run_scripts(&[("exceptions/tag.wast", 6, 4, 2, 0)]);
+    run_scripts(&[
+        ("exceptions/tag.wast", 6, 4, 2, 0),
+        ("exceptions/cast.wast", 1, 4, 0, 0),
+        ("exceptions/throw.wast", 1, 9, 3, 0),
+        ("exceptions/throw_ref.wast", 2, 18, 2, 0),
+        ("exceptions/try_table.wast", 6, 55, 9, 2),
+    ]);
+}
+
+#[test]
+fn member_exception_handlers_relocate_and_keep_saved_payloads() {
+    const OWNER: &str = r#"module
+        (tag $event (export "event") (param i32))
+        (func (export "raise") (param i32) (throw $event (local.get 0))))"#;
+    const MEMBER: &str = r#"(module
+        (import "owner" "event" (tag $event (param i32)))
+        (import "owner" "raise" (func $raise (param i32)))
+        (global $saved (mut exnref) (ref.null exn))
+        (func (export "save") (param i32)
+            (block $h (result exnref)
+                (try_table (catch_all_ref $h) (call $raise (local.get 0))) unreachable)
+            (global.set $saved))
+        (func (export "recover") (result i32)
+            (block $h (result i32)
+                (try_table (catch $event $h) (throw_ref (global.get $saved))) unreachable))
+        (func (export "propagate") (throw_ref (global.get $saved))))"#;
+    const LIBRARY: &str = "owner";
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    let owner = ScriptModule::new(&literals.engine, OWNER, false);
+    let bytes = parse_named(MEMBER);
+    let module = Module::new(&literals.engine, &bytes).unwrap();
+    let mut first = owner.attach(LIBRARY, bytes.clone(), &module);
+    let mut second = owner.attach(LIBRARY, bytes, &module);
+    first.action(&mut literals, RETURN, r#"(invoke "save" (i32.const 11)))"#);
+    second.action(&mut literals, RETURN, r#"(invoke "save" (i32.const 17)))"#);
+    second.action(
+        &mut literals,
+        RETURN,
+        r#"(invoke "recover") (i32.const 17))"#,
+    );
+    first.action(&mut literals, EXCEPTION, r#"(invoke "propagate"))"#);
+    first.action(
+        &mut literals,
+        RETURN,
+        r#"(invoke "recover") (i32.const 11))"#,
+    );
 }
 
 #[test]
@@ -3670,7 +3726,7 @@ fn run_scripts(files: &[(&str, usize, usize, usize, usize)]) {
                     assert_eq!(actual.err(), Some(expected), "{text}");
                     counts.1 += 1;
                 }
-                RETURN | TRAP | EXHAUSTION | INVOKE => {
+                RETURN | TRAP | EXHAUSTION | EXCEPTION | INVOKE => {
                     let op = [CALL, GET]
                         .into_iter()
                         .find(|op| rest.starts_with(op))
