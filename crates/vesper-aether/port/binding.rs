@@ -43,10 +43,10 @@ impl Abi for crate::port_types::HotFault {
             crate::port_types::HotFault::BadBatch => {
                 out[0] = 2;
             }
-            crate::port_types::HotFault::Truncated => {
+            crate::port_types::HotFault::TruncatedHotSet => {
                 out[0] = 3;
             }
-            crate::port_types::HotFault::BadMagic => {
+            crate::port_types::HotFault::BadHotSetMagic => {
                 out[0] = 4;
             }
             crate::port_types::HotFault::TrailingBytes => {
@@ -62,8 +62,8 @@ impl Abi for crate::port_types::HotFault {
             0 => crate::port_types::HotFault::OutOfRange { index: Abi::get(&words[1..]) },
             1 => crate::port_types::HotFault::TooMany,
             2 => crate::port_types::HotFault::BadBatch,
-            3 => crate::port_types::HotFault::Truncated,
-            4 => crate::port_types::HotFault::BadMagic,
+            3 => crate::port_types::HotFault::TruncatedHotSet,
+            4 => crate::port_types::HotFault::BadHotSetMagic,
             5 => crate::port_types::HotFault::TrailingBytes,
             6 => crate::port_types::HotFault::NotCanonical,
             tag => panic!("invalid HotFault tag {tag} from Vesper"),

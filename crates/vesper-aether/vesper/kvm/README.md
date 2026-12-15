@@ -90,9 +90,9 @@ pages and `UFFDIO_ZEROPAGE` for zero pages. These modes accept the same
 arguments as `--load-pvh`. Use `--uffd-pvh` and `--copy-pvh` to run a
 guest instead of dumping memory.
 
-Each mode uses 4 KiB pages and requests `UFFD_USER_MODE_ONLY`. The
-runner prefetches the first page, forks a helper and touches each
-remaining page once in ascending order. The helper checks the address,
+Each mode uses 4 KiB pages and requests `UFFD_USER_MODE_ONLY`. By
+default the runner prefetches the first page, forks a helper and touches
+each remaining page once in ascending order. The helper checks the address,
 fault type and expected page of every event. Its descriptor is the
 last open reference, so exiting after an error or a three-second idle
 timeout releases any blocked fault. The parent waits for the helper to
@@ -100,11 +100,24 @@ finish successfully before writing the RAM image or entering KVM.
 The guest starts with fully populated RAM. Serving kernel faults during
 guest execution and concurrent touchers remain outside this path.
 
-The native Stage 2 boot test with `VESPER_REQUIRE_UFFD=1` performed 12
-registrations. Across the five image dumps and one 2 MiB boot attempt
-per mode, a syscall trace recorded 4,352 continues, 27 copies and 4,325
-zero-page operations. Both modes matched the Rust loader. The live KVM
-probe remained unavailable.
+Prefix either userfaultfd command with `--hotset PATH` to specify an
+AHS1 file produced by `HotSet::encode`. For example, run
+`vesper-kvm --hotset pages.ahs --load-uffd-pvh guest.elf "" 4`
+with the compiled binary named `vesper-kvm`. The shared
+`@vesper/aether-hotset` decoder checks that page counts match RAM,
+indices are strictly increasing and the file length is exact. Minor
+faults prefetch contiguous runs of up to 512 pages with a single
+`UFFDIO_CONTINUE`. Copy mode checks individual source pages for zeros.
+The helper skips prefetched pages. A fully prefetched image needs no
+helper.
+
+The native Stage 2 boot test with `VESPER_REQUIRE_UFFD=1` performed 18
+registrations. Each mode handled five image dumps, three additional
+4 MiB images with empty, sparse and full hot sets, and one 2 MiB boot
+attempt. A syscall trace recorded 5,703 continues for 7,424 pages,
+39 copies and 7,385 zero-page operations. The fully prefetched 4 MiB
+minor mapping used two 512-page operations. Both modes matched the
+Rust loader. The live KVM probe remained unavailable.
 
 ## VirtIO console transport
 
@@ -281,4 +294,4 @@ gives no evidence that the host permits virtualization.
 All three builds passed the 46 traces on an unprivileged Linux
 x86-64 host and returned 77 on the live probe. The Rust probe reported
 permission denied opening `/dev/kvm` (errno 13). No permissions were
-changed. The twelve pure unit tests passed in the evaluator.
+changed. The thirteen pure unit tests passed in the evaluator.

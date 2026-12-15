@@ -33,11 +33,16 @@ LOOM_CRATES = {
             directory = "vesper/boot",
         ),
         struct(
+            name = "hotset_package",
+            directory = "vesper/hotset",
+        ),
+        struct(
             name = "kvm_package",
             directory = "vesper/kvm",
             deps = [
                 "//crates/vesper-aether:block_package",
                 "//crates/vesper-aether:boot_package",
+                "//crates/vesper-aether:hotset_package",
                 "//crates/vesper-aether:mmio_package",
                 "//crates/vesper-aether:net_package",
                 "//crates/vesper-aether:virtqueue_package",
