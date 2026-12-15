@@ -2,6 +2,34 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 interrupted resume validation (#7802)
+
+**Owner review requested** for §1, the matrix, tracker and validation record.
+The fresh-task regression first observed a foreign file of length zero
+where the task originally held no file. After validation moved ahead of
+delivery, both adapters passed with and without an original file, zero to
+two cancellation wrappers and a nested start cancellation.
+
+Run `cargo +1.100.0 test --locked -p vesper-fiber-abi -p vesper-pulse-rt`
+with the port builder configured. Both suites passed. Run
+`aspect ci tests lean-replay-scope` and `aspect manuscript test` for the
+17 tagged targets and caller mutation controls. Use the Chapter 1 command
+below for full replay. The isolated Lean 4.35 kernel replay of the six
+new Worker theorems checked 1,158 constants and all 23 required links,
+with no macro markers and only `propext`, `Classical.choice` and `Quot.sound`.
+The replay reads the Rust validation function. The adapter check guards
+the call site syntactically. The proofs still take scheduler state and
+truthful driver completions as inputs.
+
+The earlier native Fission and FiberLease audits each exceeded 120 seconds.
+The per-invocation wall clock allowance is now the CLI maximum of 300
+seconds. The theorem sets, required links and axiom checks are unchanged
+by that adjustment.
+
+Two separate scratch generations agreed byte for byte on the CLI answers
+in `2ad5d8a90`. The updated Forge answers retain the unsupported handler
+and metadata budget failures. Generation alone does not verify the gate.
+
 ## Chapter 1 parser integration and authority (#7802)
 
 **Owner review requested** for the matrix, text and evidence records.

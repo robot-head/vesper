@@ -4159,11 +4159,15 @@ def _test_audit_roots(ctx, work):
     leaf = _audit_root(ctx, work, modules, "Base")
     _require(not ctx.std.fs.exists(leaf + "/Top.olean"), "Dependent included in leaf audit")
 
+# The CLI caps each separate kernel invocation at five minutes. Replaying
+# the embedded Rust sources can exceed two minutes under concurrent builds.
+_NATIVE_AUDIT_TIMEOUT_SECONDS = "300"
+
 def _native_audit(ctx, root, artifact_root, modules, audits, lean, vesper):
     for name, theorems in audits.items():
         isolated = _audit_root(ctx, artifact_root, modules, name)
         for batch in theorem_batches(theorems):
-            argv = ["proof-audit", name, "--root", isolated, "--lean", lean, "--timeout", "120"]
+            argv = ["proof-audit", name, "--root", isolated, "--lean", lean, "--timeout", _NATIVE_AUDIT_TIMEOUT_SECONDS]
             for theorem in batch:
                 argv.extend(["--theorem", theorem])
             for axiom in STANDARD_AXIOMS:
@@ -4450,7 +4454,46 @@ def _report_controls():
     _report_checks(_LOAN_LOOPS, _LOAN_TOTALITY, _loan_proof_report)
     _report_checks(_ELEMENT_LOOPS, _ELEMENT_TOTALITY, _write_proof_report, [_SLOT_EMPTY], fused = _ELEMENT_FUSED)
 
+_PULSE_ADAPTER = "crates/vesper-fiber-abi/src/pulse.rs"
+_RESUME_RULES = "crates/vesper-fiber-abi/src/resume.rs"
+_RESUME_CALL = "self.validate_resume(&state, event)"
+_RESUME_PREFIX = """impl Resume for NativeTask {
+    fn resume(mut self, event: Event) -> Step<Self> {
+        let Some(state) = self.state.take() else {
+            return Step::Failed("native task resumed without a fiber".into());
+        };
+        let (event, cancel) = match %s {
+            Ok(pair) => pair,
+            Err(reason) => return self.fault(state, reason.into()),
+        };
+        match (state, event) {""" % _RESUME_CALL
+
+def _resume_bound(source):
+    lines = [line for line in source.splitlines() if not line.strip().startswith("//")]
+    code = "\n".join(lines)
+    return (
+        '#[path = "resume.rs"]\nmod resume;' in code and
+        code.count(_RESUME_CALL) == 1 and
+        _RESUME_PREFIX in code
+    )
+
+def _check_resume(ctx, root):
+    adapter = ctx.std.fs.read_to_string(root + "/" + _PULSE_ADAPTER)
+    _require(_resume_bound(adapter), "NativeTask must validate the interrupted event before delivery")
+    return adapter
+
+def _test_resume(ctx, root):
+    adapter = _check_resume(ctx, root)
+    for mutation in [
+        adapter.replace(_RESUME_CALL, "Ok((event, false))"),
+        adapter.replace("let (event, cancel)", "self.file = None; let (event, cancel)"),
+        adapter.replace("return self.fault(state, reason.into())", "panic!()"),
+        adapter.replace("mod resume;", "mod alternate;"),
+    ]:
+        _require(not _resume_bound(mutation), "Accepted a changed resume path")
+
 def _test(ctx):
+    _test_resume(ctx, ctx.std.env.aspect_root_dir())
     test_string_view(ctx, ctx.std.env.aspect_root_dir())
     _test_outline()
     _report_controls()
@@ -5360,6 +5403,12 @@ _DEPENDENCIES = {
             "decoded": ["parse", "source", "guards"],
             "task_decoded": ["parseTask", "taskSource"],
             "finish_decoded": ["parseFinish", "finishSource"],
+            "dispatch_decoded": ["dispatch", "dispatchSource", "parseDispatch", "opTag", "pointTag"],
+            "interrupted": ["dispatch", "Dispatch.strip", "Wake.inner", "Wake.wrapped"],
+            "validates_exactly": ["interrupted", "Dispatch.route", "Dispatch.validate", "Expected"],
+            "fault_iff": ["validates_exactly", "Arrival.notice"],
+            "validated_attempts": ["validates_exactly", "Arrival.notice", "Arrival.eligible", "attempts"],
+            "validated_history": ["dispatch_decoded", "validated_attempts", "cleanup_history", "drainedBatch"],
             "cleanup_decoded": ["parseCleanup", "task_decoded", "finish_decoded", "cleanup"],
             "cleanup_history": [
                 "cleanup_decoded", "decoded", "delivery_once", "delivery_history",
@@ -8163,6 +8212,7 @@ _CHAPTER_INPUTS = _MANUSCRIPT_TOOLS + ["VESPER"]
 _CHAPTER_USAGE = "aspect manuscript chapter-one -- " + " ".join(_CHAPTER_INPUTS)
 
 def _standalone_audit(ctx, root, audits, lean, cli, wasmtime, native = None):
+    _check_resume(ctx, root)
     work, modules = _compile_sources(ctx, root, audits, lean, cli, wasmtime)
     ctx.std.fs.copy(root + "/" + _AUDIT, work + "/Audit.lean")
     prefix = capture(ctx, lean, ["--print-prefix"], work).strip()
@@ -8343,7 +8393,8 @@ def _bootstrap_evidence(ctx):
         sources = STATE_INPUTS + _EVIDENCE_PROOFS if name == _STATE_MODULE else [spec.source, spec.proof] + _HELPERS.get(name, [])
         if spec.source == FISSION_SOURCE:
             sources += [FISSION_DRIVER, FISSION_VIEWS, "lean/FiberLease.lean", "crates/vesper-fiber-abi/src/escrow/policy.rs",
-                        "crates/vesper-fiber-abi/src/cleanup.rs", "crates/vesper-fiber-abi/src/escrow/finish.rs"]
+                        "crates/vesper-fiber-abi/src/cleanup.rs", "crates/vesper-fiber-abi/src/escrow/finish.rs",
+                        _RESUME_RULES, _PULSE_ADAPTER]
         if name == _ARENA_MODULE_NAME:
             sources = sources + [DYNAMIC_DRIVER, _AST_ROWS, _ARENA_STORAGE, _ARENA_INPUT, _ARENA_MATCH, _ARENA_SPECIALIZE, _INTERNER, _INDEX_ARENA, _LOOKUP_STRINGS, _FOLD_LOWER, _TOKEN_OPTION] + _TOKEN_SOURCES + LOOP_INPUTS + _PARSER_INPUTS + [_BRACKET_WORD_SOURCE]
             sources = sources + [_ARENA_SOLVER, _ARENA_EXTRACTOR, _SOLVER_SOURCE, _SOLVER_UTIL] + SLICE_SOURCES
