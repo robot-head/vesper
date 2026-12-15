@@ -77,18 +77,11 @@ impl Rng {
     }
 }
 
-fn endpoint(role: Role) -> Ep {
+fn endpoint(role: Role, streams: StreamConfig) -> Ep {
     let cfg = EndpointConfig {
         role,
         initial_rtt_ns: 20 * MS,
-        streams: StreamConfig {
-            stream_window: 64 * 1024,
-            send_buffer: 64 * 1024,
-            conn_window: 512 * 1024,
-            max_streams_bidi: 16,
-            max_streams_uni: 4,
-            ..StreamConfig::default()
-        },
+        streams,
         ..EndpointConfig::default()
     };
     let xsk = SoftNic::xsk(UmemConfig::with_frames(2048), SoftNicMode::Scripted).unwrap();
@@ -113,7 +106,22 @@ struct Net {
 
 impl Net {
     fn new(seed: u64, loss_ppm: u64) -> Self {
-        let mut server = endpoint(Role::Server);
+        Self::with_streams(
+            seed,
+            loss_ppm,
+            StreamConfig {
+                stream_window: 64 * 1024,
+                send_buffer: 64 * 1024,
+                conn_window: 512 * 1024,
+                max_streams_bidi: 16,
+                max_streams_uni: 4,
+                ..StreamConfig::default()
+            },
+        )
+    }
+
+    fn with_streams(seed: u64, loss_ppm: u64, streams: StreamConfig) -> Self {
+        let mut server = endpoint(Role::Server, streams);
         let setup = ServerSetup::new(
             vec![CertificateDer::from(SERVER_CERT.to_vec())],
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(SERVER_KEY.to_vec())),
@@ -123,7 +131,7 @@ impl Net {
         server
             .listen(Listener::with_cids(setup, Box::new(Cids(0))))
             .unwrap();
-        let mut client = endpoint(Role::Client);
+        let mut client = endpoint(Role::Client, streams);
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from(TEST_CA.to_vec())).unwrap();
         let time = Arc::new(FixedTime(UnixTime::since_unix_epoch(Duration::from_secs(
@@ -536,6 +544,126 @@ fn http3_connection_errors_reach_the_peer_as_close_codes() {
 #[cfg(feature = "vesper-endpoint")]
 #[path = "support/endpoint.rs"]
 mod endpoint;
+
+/// Time application round trips on established connections. Neither
+/// handshake nor a kernel socket is inside either timed window.
+#[cfg(feature = "vesper-endpoint")]
+#[test]
+#[ignore = "manual optimized ABBA of the two encrypted Transport implementations"]
+fn protected_stream_round_trip_abba() {
+    use endpoint::wire::{STREAM_LIMIT, WINDOW};
+    use std::time::Instant;
+    use vesper_prism_h3::endpoint::{Cipher, ScheduledTransport};
+    const EPOCHS: usize = 9;
+    const ROUNDS: usize = 512;
+    const WARMUP: usize = 64;
+    const PAYLOAD: usize = CREDIT_WINDOW / 2;
+    const SEED: u64 = 11;
+    fn transfer(from: &mut ScheduledTransport, to: &mut ScheduledTransport, now: u64) {
+        let mut wire = [0; endpoint::MTU];
+        for _ in 0..endpoint::PKT_QUEUE {
+            let n = from.send(now, &mut wire).unwrap();
+            if n == 0 {
+                return;
+            }
+            to.receive(&mut wire[..n], now).unwrap();
+        }
+        panic!("candidate did not drain");
+    }
+    fn check(t: &mut dyn Transport, id: u64, data: &[u8; PAYLOAD]) {
+        let mut out = [0; PAYLOAD];
+        let read = t.read(id, &mut out).unwrap();
+        assert_eq!((read.len, read.fin), (PAYLOAD, false));
+        assert_eq!(&out, data);
+    }
+    let cfg = StreamConfig {
+        max_streams_bidi: STREAM_LIMIT,
+        max_streams_uni: STREAM_LIMIT,
+        stream_window: WINDOW as u32,
+        send_buffer: WINDOW as u32,
+        conn_window: WINDOW * STREAM_LIMIT,
+        ..StreamConfig::default()
+    };
+    let mut a = Net::with_streams(SEED, 0, cfg);
+    let mut b = endpoint::Pair::new(Cipher::Aes128Gcm);
+    for _ in 0..SETTLE_STEPS {
+        a.quic();
+        b.step();
+    }
+    assert!(a.established() && b.client.ready());
+    let id = a.client_t().open_bidi().unwrap();
+    assert_eq!(b.client.open_bidi().unwrap(), id);
+    let mut baseline = |data: &[u8; PAYLOAD]| {
+        assert_eq!(a.client_t().write(id, data).unwrap(), PAYLOAD);
+        // The tap delivers a submitted packet on the following poll.
+        a.quic();
+        a.quic();
+        check(&mut a.server_t(), id, data);
+        assert_eq!(a.server_t().write(id, data).unwrap(), PAYLOAD);
+        a.quic();
+        a.quic();
+        check(&mut a.client_t(), id, data);
+        while a
+            .client
+            .streams_mut(a.c_conn)
+            .unwrap()
+            .poll_event()
+            .is_some()
+        {}
+        while a
+            .server
+            .streams_mut(a.s_conn.unwrap())
+            .unwrap()
+            .poll_event()
+            .is_some()
+        {}
+    };
+    let mut candidate = |data: &[u8; PAYLOAD]| {
+        assert_eq!(b.client.write(id, data).unwrap(), PAYLOAD);
+        b.now += MS;
+        transfer(&mut b.client, &mut b.server, b.now);
+        check(&mut b.server, id, data);
+        assert_eq!(b.server.write(id, data).unwrap(), PAYLOAD);
+        b.now += MS;
+        transfer(&mut b.server, &mut b.client, b.now);
+        check(&mut b.client, id, data);
+        while b.client.poll_stream_event().is_some() {}
+        while b.server.poll_stream_event().is_some() {}
+    };
+    for i in 0..WARMUP {
+        baseline(&[i as u8; PAYLOAD]);
+        candidate(&[i as u8; PAYLOAD]);
+    }
+    let measure = |round: &mut dyn FnMut(&[u8; PAYLOAD])| {
+        let start = Instant::now();
+        for i in 0..ROUNDS {
+            round(&[i as u8; PAYLOAD]);
+        }
+        start.elapsed().as_nanos() as f64 / ROUNDS as f64
+    };
+    let mut rust = [0.; EPOCHS];
+    let mut vesper = [0.; EPOCHS];
+    let mut ratios = [0.; EPOCHS];
+    for i in 0..EPOCHS {
+        let a1 = measure(&mut baseline);
+        let b1 = measure(&mut candidate);
+        let b2 = measure(&mut candidate);
+        let a2 = measure(&mut baseline);
+        rust[i] = (a1 + a2) / 2.;
+        vesper[i] = (b1 + b2) / 2.;
+        ratios[i] = vesper[i] / rust[i];
+    }
+    let median = |mut values: [f64; EPOCHS]| {
+        values.sort_by(f64::total_cmp);
+        values[EPOCHS / 2]
+    };
+    println!(
+        "{EPOCHS} epochs, {ROUNDS} round trips per leg, {PAYLOAD} bytes per direction, Rust {:.0} ns, Vesper {:.0} ns, paired median {:.3}x",
+        median(rust),
+        median(vesper),
+        median(ratios),
+    );
+}
 
 #[cfg(feature = "vesper-endpoint")]
 #[test]
