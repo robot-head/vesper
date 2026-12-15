@@ -2,25 +2,24 @@
 // capability in the sole expression of a parameterless function cannot be
 // shadowed by a receiver binding. Never select on a method's spelling alone.
 use @vesper/ast::{
-    Ast, ArgNode, ClauseNode, ExprNode, Lit, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_NAME,
-    LIT_INT, TYPE_NAMED, effect_node_at, effects_at, expr_at, fn_node_at, item_at, list_at,
-    list_len, lit_at, none, param_at, pat_at, type_at
+    Ast, ArgNode, ClauseNode, EffectNode, ExprNode, FnNode, Lit, ParamNode, EX_BINARY, EX_BLOCK,
+    EX_CALL, EX_FIELD, EX_IF, EX_NAME, EX_LITERAL, EX_UNARY, LIT_INT, TYPE_NAMED, effects_at,
+    expr_at, fn_node_at, item_at, list_at, list_len, none, pat_at, type_at
 };
-use @vesper/ast::lower::{fold_integer_suffix_kind};
 use @vesper/egraph::arena::{
-    ArenaClause, ArenaLiteral, ArenaNode, ArenaRequest, ArenaSyntax, arena_call, arena_request,
-    arena_sites, arena_word, check_arena_install, read_arena_clause
+    arena_operators, arena_u64_name, ArenaDecl, ArenaEffect, ArenaOp, arena_declaration,
+    arena_handler, arena_signature, ArenaClause, ArenaLiteral, ArenaNode, ArenaRequest, ArenaSyntax,
+    arena_call, arena_request, arena_sites, arena_checked_word, arena_row, arena_value,
+    check_arena_install, read_arena_clause
 };
 use @vesper/egraph::tail_arena::{fuse_tail_arena};
 use @vesper-std/arena::{idx_from_raw};
-use @vesper-std/intern::{symbol_from_id};
 use self::input::{TypeRow, type_code};
 
 const FUNCTION_ITEM: u8 = 2;
 const HANDLE: u8 = 16;
 const BIND: u8 = 2;
 const U64_CODE: u8 = 3;
-const U64_NAME: Str = "u64";
 const ADD: Str = "+%";
 const LE: Str = "<=";
 
@@ -36,61 +35,82 @@ fn arena_syntax() -> ArenaSyntax {
 }
 
 fn arena_literal(in a: Ast, id: u32) -> ArenaLiteral {
-    let lit = lit_at(in a, id);
-    ArenaLiteral { kind: lit.kind, neg: lit.neg, bits: lit.bits, hi: lit.hi }
+    arena_value[Lit](
+        in a.lits.items,
+        in |lit| ArenaLiteral { kind: lit.kind, neg: lit.neg, bits: lit.bits, hi: lit.hi },
+        id
+    )
 }
 
 fn u64_type(in a: Ast, id: u32) -> bool {
     let node = type_at(in a, id);
     node.kind == TYPE_NAMED
         && list_len(in a, node.b) == 0
-        && a.names.symbol_eq(symbol_from_id(node.a), in U64_NAME)
+        && arena_u64_name(in a.names.starts, in a.names.text.as_bytes(), a.names.len(), node.a)
+}
+
+fn arena_effect(in a: Ast, id: u32) -> Option[ArenaEffect] {
+    let e = a.effect_nodes.get(idx_from_raw[EffectNode](id))?;
+    Some(ArenaEffect { name: e.name, label: e.label, args: e.args })
+}
+
+fn arena_operation(in a: Ast, id: u32) -> Option[ArenaOp] {
+    let f = a.fns.get(idx_from_raw[FnNode](id))?;
+    Some(ArenaOp { name: f.name, generics: f.generics, params: f.params, result: f.result })
+}
+
+fn arena_parameter(in a: Ast, id: u32) -> Option[u32] {
+    let p = a.params.get(idx_from_raw[ParamNode](id))?;
+    Some(p.ty)
+}
+
+fn declaration(in a: Ast, index: u64) -> Option[ArenaDecl] {
+    let d = a.effect_decls.at(index)?;
+    Some(ArenaDecl { name: d.name, linear: d.linear, generics: d.generics, ops: d.ops })
+}
+
+fn signature(in a: Ast, decl: ArenaDecl, operation: u32) -> bool {
+    arena_signature(
+        in |list| list_len(in a, list),
+        in |list, i| list_at(in a, list, i),
+        in |id| arena_operation(in a, id),
+        in |id| arena_parameter(in a, id),
+        in |id| u64_type(in a, id),
+        in decl,
+        operation
+    )
 }
 
 fn local_allocator(in a: Ast, effect: u32, operation: u32) -> bool {
     let mut found = false;
     for i in 0..a.effect_decls.len() {
-        let decl = match a.effect_decls.at(i) {
-            Some(d) => d,
+        found = match arena_declaration(
+            in |d| signature(in a, d, operation),
+            effect,
+            found,
+            declaration(in a, i)
+        ) {
+            Some(next) => next,
             None => return false,
         };
-        if decl.name != effect {
-            continue;
-        }
-        if found
-            || !decl.linear || list_len(in a, decl.generics) != 0
-            || list_len(in a, decl.ops) != 1
-        {
-            return false;
-        }
-        let op = fn_node_at(in a, list_at(in a, decl.ops, 0));
-        if op.name != operation
-            || list_len(in a, op.generics) != 0
-            || list_len(in a, op.params) != 1
-            || !u64_type(in a, op.result)
-        {
-            return false;
-        }
-        let param = param_at(in a, list_at(in a, op.params, 0));
-        found = u64_type(in a, param.ty);
     }
     found
 }
 
 fn word(in a: Ast, in types: ChunkSeq[TypeRow], id: u32) -> Option[u64] {
-    let ty = fold_integer_suffix_kind(in a, id)?;
-    if !a.names.symbol_eq(symbol_from_id(ty), in U64_NAME) {
-        return None;
-    }
     let syntax = arena_syntax();
-    let (bits, valid) = arena_word(
+    arena_checked_word(
         in |i| arena_node(in a, i),
         in |i| arena_literal(in a, i),
         in |lo, hi| type_code(in types, lo, hi),
         in syntax,
-        id
-    );
-    if valid { Some(bits) } else { None }
+        in a.names.starts,
+        in a.names.text.as_bytes(),
+        a.names.len(),
+        id,
+        EX_UNARY,
+        EX_LITERAL
+    )
 }
 
 fn tail(in a: Ast, id: u32) -> Option[u32] {
@@ -114,8 +134,20 @@ fn argument(in a: Ast, list: u32, i: u64) -> Option[u32] {
 }
 
 fn arena_node(in a: Ast, id: u32) -> ArenaNode {
-    let e = expr_at(in a, id);
-    ArenaNode { kind: e.kind, a: e.a, b: e.b, c: e.c, d: e.d, e: e.e, start: e.start, end: e.end }
+    arena_row[ExprNode](
+        in a.exprs.items,
+        in |e| ArenaNode {
+            kind: e.kind,
+            a: e.a,
+            b: e.b,
+            c: e.c,
+            d: e.d,
+            e: e.e,
+            start: e.start,
+            end: e.end
+        },
+        id
+    )
 }
 
 fn binding(in a: Ast, list: u32, i: u64) -> u32 {
@@ -149,6 +181,15 @@ fn bound(
         binary_kind: EX_BINARY,
         name_kind: EX_NAME
     };
+    if !arena_operators(
+        in a.names.starts,
+        in a.names.text.as_bytes(),
+        a.names.len(),
+        source.le,
+        source.add
+    ) {
+        return None;
+    }
     let (sites, valid) = arena_sites(
         in |id| arena_node(in a, id),
         in |list| list_len(in a, list),
@@ -167,10 +208,16 @@ fn bound(
 }
 
 fn request_for(in a: Ast, in types: ChunkSeq[TypeRow], id: u32) -> Option[ArenaRequest] {
-    let handler = expr_at(in a, id);
-    if handler.kind != HANDLE || pat_at(in a, handler.b).kind != BIND {
-        return None;
-    }
+    let effect = arena_handler(
+        in |i| arena_node(in a, i),
+        in |i| pat_at(in a, i).kind,
+        in |i| arena_effect(in a, i),
+        in |list| list_len(in a, list),
+        HANDLE,
+        BIND,
+        none(),
+        id
+    )?;
     let syntax = arena_syntax();
     let (call, valid) = arena_call(
         in |i| arena_node(in a, i),
@@ -182,10 +229,6 @@ fn request_for(in a: Ast, in types: ChunkSeq[TypeRow], id: u32) -> Option[ArenaR
         id
     );
     if !valid {
-        return None;
-    }
-    let effect = effect_node_at(in a, call.effect);
-    if effect.label == none() || list_len(in a, effect.args) != 0 {
         return None;
     }
     let op = a.clauses.get(idx_from_raw[ClauseNode](call.operation))?;

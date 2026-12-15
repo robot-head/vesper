@@ -831,4 +831,115 @@ theorem sequence_exhaustion (s : Scope) (cursor : UInt64) (jobs : Schedule Progr
 theorem isolated_dispatch :
     IsolatedAllocation.Vesper.dispatch_arena = dispatch_arena := by rfl
 
+def Handles (node : UInt32 → ArenaNode) (pat : UInt32 → UInt8)
+    (lookup : UInt32 → Option ArenaEffect) (len : UInt32 → UInt64)
+    (handler binder : UInt8) (absent id : UInt32) (e : ArenaEffect) : Prop :=
+  let h := node id
+  h.kind = handler ∧ h.b ≠ absent ∧ pat h.b = binder ∧ lookup h.a = some e ∧
+    e.name ≠ absent ∧ e.label ≠ absent ∧ len e.args = 0
+
+theorem handler_exact (node : UInt32 → ArenaNode) (pat : UInt32 → UInt8)
+    (lookup : UInt32 → Option ArenaEffect) (len : UInt32 → UInt64)
+    (handler binder : UInt8) (absent id : UInt32) (e : ArenaEffect) :
+    arena_handler node pat lookup len handler binder absent id = some e ↔
+      Handles node pat lookup len handler binder absent id e := by
+  cases h : lookup (node id).a <;>
+    simp [arena_handler, Handles, Id.run, pure, h] <;> grind
+
+def Signature (len : UInt32 → UInt64) (entry : UInt32 → UInt64 → UInt32)
+    (op : UInt32 → Option ArenaOp) (param : UInt32 → Option UInt32)
+    (word : UInt32 → Bool) (d : ArenaDecl) (name : UInt32) : Prop :=
+  d.linear = true ∧ len d.generics = 0 ∧ len d.ops = 1 ∧
+  ∃ f ty, op (entry d.ops 0) = some f ∧ f.name = name ∧ len f.generics = 0 ∧
+    len f.params = 1 ∧ word f.result = true ∧ param (entry f.params 0) = some ty ∧ word ty = true
+
+theorem signature_exact (len : UInt32 → UInt64) (entry : UInt32 → UInt64 → UInt32)
+    (op : UInt32 → Option ArenaOp) (param : UInt32 → Option UInt32)
+    (word : UInt32 → Bool) (d : ArenaDecl) (name : UInt32) :
+    arena_signature len entry op param word d name = true ↔
+      Signature len entry op param word d name := by
+  cases h : op (entry d.ops 0) with
+  | none => simp [arena_signature, Signature, Id.run, pure, h] <;> grind
+  | some f =>
+    cases hp : param (entry f.params 0) <;>
+      simp [arena_signature, Signature, Id.run, pure, h, hp] <;> grind
+
+theorem declaration_exact (sign : ArenaDecl → Bool) (name : UInt32) (seen : Bool)
+    (d : ArenaDecl) :
+    arena_declaration sign name seen (some d) =
+      if d.name = name then
+        if seen = false ∧ sign d = true then some true else none
+      else some seen := by
+  cases seen <;> simp [arena_declaration, Id.run, pure] <;> grind
+
+-- A scan stops on a missing row, the second declaration of this
+-- effect or a mismatching signature. Other effects may occur anywhere.
+def scan (sign : ArenaDecl → Bool) (name : UInt32) :
+    Bool → List (Option ArenaDecl) → Option Bool
+  | seen, [] => some seen
+  | seen, d :: ds => (arena_declaration sign name seen d).bind fun b => scan sign name b ds
+
+def Other (name : UInt32) (d : Option ArenaDecl) : Prop :=
+  ∃ e, d = some e ∧ e.name ≠ name
+
+def Only (sign : ArenaDecl → Bool) (name : UInt32) (ds : List (Option ArenaDecl)) : Prop :=
+  ∃ xs d ys, ds = xs ++ some d :: ys ∧ (∀ row ∈ xs, Other name row) ∧
+    d.name = name ∧ sign d = true ∧ (∀ row ∈ ys, Other name row)
+
+theorem scan_seen (sign : ArenaDecl → Bool) (name : UInt32) (ds : List (Option ArenaDecl)) :
+    scan sign name true ds = some true ↔ (∀ row ∈ ds, Other name row) := by
+  induction ds with
+  | nil => simp [scan]
+  | cons d ds ih =>
+    cases d with
+    | none => simp [scan, arena_declaration, Id.run, pure, Other]
+    | some d =>
+      by_cases h : d.name = name <;>
+        simp [scan, declaration_exact, h, Other, ih]
+
+theorem scan_exact (sign : ArenaDecl → Bool) (name : UInt32) (ds : List (Option ArenaDecl)) :
+    scan sign name false ds = some true ↔ Only sign name ds := by
+  induction ds with
+  | nil => simp [scan, Only]
+  | cons head ds ih =>
+    have split : Only sign name (head :: ds) ↔
+        (∃ d, head = some d ∧ d.name = name ∧ sign d = true ∧ (∀ row ∈ ds, Other name row)) ∨
+        (Other name head ∧ Only sign name ds) := by
+      constructor
+      · rintro ⟨xs, d, ys, eq, before, same, valid, after⟩
+        cases xs with
+        | nil =>
+          simp at eq
+          exact .inl ⟨d, eq.1, same, valid, eq.2.symm ▸ after⟩
+        | cons x xs =>
+          simp at eq before
+          exact .inr ⟨eq.1.symm ▸ before.1, xs, d, ys, eq.2, before.2, same, valid, after⟩
+      · rintro (⟨d, rfl, same, valid, after⟩ | ⟨first, xs, d, ys, rfl, before, same, valid, after⟩)
+        · exact ⟨[], d, ds, rfl, by simp, same, valid, after⟩
+        · exact ⟨head :: xs, d, ys, rfl, by simpa [first] using before, same, valid, after⟩
+    rw [split]
+    cases head with
+    | none => simp [scan, arena_declaration, Id.run, pure, Other]
+    | some d =>
+      by_cases h : d.name = name <;> cases ok : sign d <;>
+        simp [scan, declaration_exact, h, ok, scan_seen, ih, Other]
+
+theorem resolved_handler (node : UInt32 → ArenaNode) (pat : UInt32 → UInt8)
+    (lookup : UInt32 → Option ArenaEffect) (len : UInt32 → UInt64)
+    (entry : UInt32 → UInt64 → UInt32) (op : UInt32 → Option ArenaOp)
+    (param : UInt32 → Option UInt32) (word : UInt32 → Bool)
+    (handler binder : UInt8) (absent id name : UInt32) (e : ArenaEffect)
+    (rows : List (Option ArenaDecl))
+    (found : arena_handler node pat lookup len handler binder absent id = some e)
+    (accepted : scan (fun d => arena_signature len entry op param word d name) e.name false rows =
+      some true) :
+    Handles node pat lookup len handler binder absent id e ∧
+    ∃ xs d ys, rows = xs ++ some d :: ys ∧ d.name = e.name ∧
+      Signature len entry op param word d name ∧
+      ∀ row ∈ xs ++ ys, Other e.name row := by
+  obtain ⟨xs, d, ys, eq, before, same, ok, after⟩ := (scan_exact ..).mp accepted
+  refine ⟨(handler_exact ..).mp found, xs, d, ys, eq, same, (signature_exact ..).mp ok, ?_⟩
+  intro row h
+  exact (List.mem_append.mp h).elim (before row) (after row)
+
 end Vesper.ArenaCorrespondence

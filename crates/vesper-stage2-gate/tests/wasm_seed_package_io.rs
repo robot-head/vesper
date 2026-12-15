@@ -41,14 +41,192 @@ fn with_base(src: &str, base: &str) -> String {
     src.replace("BASE", base)
 }
 
+// Exercise the real parser and interner. The supplied type always says
+// u64 so a source cast, another suffix or a wide magnitude has to fail
+// the optimizer's independent marker and literal checks.
+#[test]
+fn tail_arena_reads_only_parser_generated_word_literals() {
+    const PROBE: &str = r#"
+use @vesper/ast::{
+    Ast, ExprNode, Lit, EX_LITERAL, EX_UNARY, EX_CALL, EX_FIELD, EX_BLOCK, LIT_INT, expr_at, fn_node_at, item_at, none
+};
+use @vesper/ast::lower::{lower_source, fold_integer_suffix_kind};
+use @vesper/egraph::arena::{
+    ArenaNode, ArenaLiteral, ArenaSyntax, arena_suffix, arena_value, arena_row, arena_checked_word, arena_u64_name
+};
+
+const U64_CODE: u8 = 3;
+const MAX_WORD: u64 = 18446744073709551615;
+
+fn arena_literal(in a: Ast, id: u32) -> ArenaLiteral {
+    arena_value[Lit](
+        in a.lits.items,
+        in |lit| ArenaLiteral { kind: lit.kind, neg: lit.neg, bits: lit.bits, hi: lit.hi },
+        id
+    )
+}
+
+fn arena_node(in a: Ast, id: u32) -> ArenaNode {
+    arena_row[ExprNode](
+        in a.exprs.items,
+        in |e| ArenaNode {
+            kind: e.kind,
+            a: e.a,
+            b: e.b,
+            c: e.c,
+            d: e.d,
+            e: e.e,
+            start: e.start,
+            end: e.end
+        },
+        id
+    )
+}
+
+fn test_value(in source: Str, expected: bool, bits: u64) -> bool {
+    let parsed = lower_source(in source);
+    let a = parsed.ast;
+    if arena_node(in a, none()).kind != 0 || arena_literal(in a, none()).kind != 0 {
+        return false;
+    }
+    if arena_u64_name(in a.names.starts, in a.names.text.as_bytes(), a.names.len(), none()) {
+        return false;
+    }
+    let f = fn_node_at(in a, item_at(in a, 0).node);
+    let id = expr_at(in a, f.body).b;
+    let suffix = arena_suffix(
+        in |i| arena_node(in a, i), in a.names.starts,
+        in a.names.text.as_bytes(), a.names.len(), id, EX_UNARY, EX_LITERAL
+    );
+    let parsed_suffix = match fold_integer_suffix_kind(in a, id) {
+        Some(kind) => arena_u64_name(in a.names.starts, in a.names.text.as_bytes(), a.names.len(), kind),
+        None => false,
+    };
+    let tags = ArenaSyntax {
+        absent: none(), block_kind: EX_BLOCK, call_kind: EX_CALL, field_kind: EX_FIELD,
+        word_type: U64_CODE, integer_kind: LIT_INT
+    };
+    let read = arena_checked_word(
+        in |i| arena_node(in a, i),
+        in |i| arena_literal(in a, i),
+        in |lo, hi| U64_CODE,
+        in tags,
+        in a.names.starts, in a.names.text.as_bytes(), a.names.len(), id, EX_UNARY, EX_LITERAL
+    );
+    if parsed_suffix != suffix { return false; }
+    match read {
+        Some(v) => expected && bits == v,
+        None => !expected,
+    }
+}
+
+pub fn main() -> u64 {
+    if !test_value("fn f() -> u64 { 0u64 }", true, 0) { return 1; }
+    if !test_value("fn f() -> u64 { 18446744073709551615u64 }", true, MAX_WORD) { return 2; }
+    if !test_value("fn f() -> u64 { 18446744073709551616u64 }", false, 0) { return 3; }
+    if !test_value("fn f() -> u64 { 42 }", false, 0) { return 4; }
+    if !test_value("fn f() -> u64 { widen_u64(42) }", false, 0) { return 5; }
+    if !test_value("fn f() -> u64 { 42u32 }", false, 0) { return 6; }
+    if !test_value("fn f() -> u64 { -42i64 }", false, 0) { return 7; }
+    if !test_value("fn f() -> u64 { 0x2Au64 }", true, 42) { return 8; }
+    0
+}
+"#;
+    with_large_stack(|| {
+        let stem = "tail-arena-word";
+        let component = build(stem, &manifest(stem, &[], &["ast", "egraph"]), PROBE).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), 0);
+    });
+}
+
 #[test]
 fn tail_arena_witness_checks_the_extracted_bump() {
     const PROBE: &str = r#"
 use @vesper/egraph::arena::{
     ArenaRequest, ArenaBump, ArenaPattern, ArenaNode, ArenaLiteral, ArenaSyntax, BYTE_ALIGNMENT,
+    ArenaEffect, ArenaDecl, ArenaOp, arena_operators, arena_handler, arena_signature, arena_declaration,
     arena_word, check_arena_bump, check_arena_install, check_arena_pattern
 };
 use @vesper/egraph::tail_arena::{fuse_tail_arena};
+
+fn matches_handler(kind: u8, binder: u8, present: bool, label: u32, args: u64) -> bool {
+    let selected = arena_handler(
+        in |i| ArenaNode {
+            kind, a: i +% 1, b: i +% 2, c: 0, d: 0, e: 0, start: 0, end: 0
+        },
+        in |i| if i == 9 { binder } else { 0 },
+        in |i| if i == 8 && present {
+            Some(ArenaEffect { name: 4, label, args: 3 })
+        } else { None },
+        in |i| if i == 3 { args } else { 1 },
+        16, 2, 0, 7
+    );
+    match selected {
+        Some(e) => e.name == 4 && e.label == 5,
+        None => false,
+    }
+}
+
+fn resolution(decl: ArenaDecl, seen: bool, operation: u32, input: u32, result: u32) -> bool {
+    let valid = arena_signature(
+        in |i| if i == 2 || i == 3 { 1 } else { 0 },
+        in |list, i| if i == 0 { list +% 10 } else { 0 },
+        in |i| if i == 12 {
+            Some(ArenaOp { name: operation, generics: 0, params: 3, result })
+        } else { None },
+        in |i| if i == 13 { Some(input) } else { None },
+        in |i| i == 6,
+        in decl, 8
+    );
+    match arena_declaration(in |d| valid && d.name == 4, 4, seen, Some(decl)) {
+        Some(next) => next,
+        None => false,
+    }
+}
+
+fn operator_probe() -> bool {
+    let mut offsets = ChunkSeq::new[u64]();
+    offsets.push(0);
+    offsets.push(2);
+    offsets.push(4);
+    let valid = "<=+%";
+    let wrong = ">=+%";
+    let short = "<=+";
+    let plain = "<=+ ";
+    arena_operators(in offsets, in valid.as_bytes(), 2, 0, 1)
+        && !arena_operators(in offsets, in valid.as_bytes(), 1, 0, 1)
+        && !arena_operators(in offsets, in valid.as_bytes(), 2, 1, 0)
+        && !arena_operators(in offsets, in wrong.as_bytes(), 2, 0, 1)
+        && !arena_operators(in offsets, in short.as_bytes(), 2, 0, 1)
+        && !arena_operators(in offsets, in plain.as_bytes(), 2, 0, 1)
+}
+
+fn handler_probe() -> bool {
+    let decl = ArenaDecl { name: 4, linear: true, generics: 0, ops: 2 };
+    let unrelated = ArenaDecl { name: 1, linear: false, generics: 2, ops: 0 };
+    let mut changed = decl;
+    changed.linear = false;
+    if resolution(changed, false, 8, 6, 6) { return false; }
+    changed = decl;
+    changed.generics = 2;
+    if resolution(changed, false, 8, 6, 6) { return false; }
+    changed = decl;
+    changed.ops = 3;
+    if resolution(changed, false, 8, 6, 6) { return false; }
+    matches_handler(16, 2, true, 5, 0)
+        && !matches_handler(0, 2, true, 5, 0)
+        && !matches_handler(16, 0, true, 5, 0)
+        && !matches_handler(16, 2, false, 5, 0)
+        && !matches_handler(16, 2, true, 0, 0)
+        && !matches_handler(16, 2, true, 5, 1)
+        && resolution(decl, false, 8, 6, 6)
+        && !resolution(decl, true, 8, 6, 6)
+        && !resolution(decl, false, 7, 6, 6)
+        && !resolution(decl, false, 8, 0, 6)
+        && !resolution(decl, false, 8, 6, 0)
+        && resolution(unrelated, true, 8, 6, 6)
+        && !resolution(unrelated, false, 8, 6, 6)
+}
 
 fn word_probe(negative: bool, high: u64, ty: u8, kind: u8) -> bool {
     let syntax = ArenaSyntax {
@@ -138,7 +316,7 @@ fn case(cursor: u64, limit: u64, alignment: u64, bytes: u64, accept: bool, addre
 
 pub fn main() -> u64 {
     let last: u64 = 18446744073709551615;
-    if bindings()
+    if bindings() && handler_probe() && operator_probe()
         && word_probe(false, 0, 3, 1)
         && !word_probe(true, 0, 3, 1)
         && !word_probe(false, 1, 3, 1)
