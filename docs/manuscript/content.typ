@@ -1693,6 +1693,8 @@ The design defaults `macro_emits_effects` to an empty set. In the Stage 2 declar
 
 In `lean/AnvilIntegrationSafety.lean`, `transitive_confinement` checks the corresponding policy model for finite paths. Each step must justify its emissions against both sets and pass only a subset of its caller's rights to the next step. The theorem assumes complete effect inventories and decoded policy names. A host that runs components must also restrict imports and preopened directories. The declarative check runs without a WASI guest.
 
+The component host accounts for all linear memories in a store together and keeps a separate total for table elements. When one allocation grows, the host replaces its previous charge. The extracted `policy_growth` check rejects a sum that would wrap around, even when the configured limit is the largest machine word. This proof assumes that the host supplies the actual sizes and accounts for each allocation.
+
 ```rust
 // Defined in `@vesper-wire/derive` (`wasm32-wasip2`, `macro_emits_effects = []`)
 #[wasm_macro(derive = WireHash, emits_effects = [])]
@@ -14313,6 +14315,8 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [Each successful publication preserves representable table lengths. Any invariant preserved by successful publications holds at exit. If the change flag stays false, the final AST equals the original.],
   [#_evidence("ArenaCorrespondence", "syntax_ids", "tag_ids", "specialize_call", "specialize_fuel", "specialization_execution", "operator_selection")],
   [The caller supplies the AST tags and the two interned operators to the traversal. With a consistent index, missing operators prevent publication and every selected request uses the pair returned by lookup. The proposal function remains a parameter.],
+  [#_evidence("ArenaCorrespondence", "entry_equation", "entry_fuel", "entry_rejected", "entry_changed", "entry_agrees", "entry_linked")],
+  [The optimizer entry returns the original tree on a rejected table. For representable sizes, each successful rewrite uses complete, sorted type rows. The emitted entry agrees with its fuel program when the calls it makes agree. Each successful visit inherits the linked allocator result under the same ABI assumptions.],
   [#_evidence("ArenaCorrespondence", "drive_prefix", "attempt_linked", "module_linked")],
   [At any visit, the preceding visits determine the current AST. On success the installed words agree with the two linked allocator implementations, the continuation, alignment and work. On rejection the next visit receives the unchanged AST.],
   [#_evidence("ArenaCorrespondence", "bounds_equations", "searches_exist", "bounds_fuel")],
@@ -14345,6 +14349,8 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [Finite expansion chains stay within the modeled grant. Mount agreement and numerical limits assume faithful host enforcement.],
   [#_evidence("ForgeCorrespondence", "emitted_limits")],
   [The extracted Forge limit check accepts precisely the allowed seven pairs of bounds and required nonzero inputs.],
+  [#_evidence("ForgeCorrespondence", "emitted_growth")],
+  [A growth request succeeds exactly when the previous charge fits the aggregate, the allocation does not shrink, and the new aggregate equals the mathematical sum within the cap.],
   [#_evidence("ReleaseContract", "least_closed", "ceiling_exact", "upgrade_chain", "client_transport", "distinct_brand_rejected", "table_exact", "table_transport", "ordered_extension", "layout_bounds")],
   [Closed capability rows account for all finite paths. A compatible export preserves client predicates over identity and cost. Checked field layouts stay within their payload and follow the declared order.],
   [#_evidence("ScopedMemory", "separate_bytes", "diamond", "covered", "commute", "serializable", "path_order", "joined_order", "split_access", "common_order", "address_exact", "byte_covered", "machine_serializable", "unbounded_alias")],
@@ -14393,6 +14399,8 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The executable unsigned LEB128 loop terminates for every 64-bit input. Decoding recovers the operand and leaves any following bytes intact. The fuel companion yields the same instruction given sufficient steps.],
   [#_evidence("ElementCorrespondence", "address_value", "local_matches", "local_exact", "local_fuel", "extension_exact", "decoded_address_prefix")],
   [The extracted local reads and writes encode every 32-bit local number in at most five operand bytes. The address conversion zero-extends a 32-bit result and preserves a 64-bit result.],
+  [#_evidence("ElementCorrespondence", "save_sequence", "element_fuel", "save_fuel")],
+  [The address and save methods used by the Wasm backend emit the proved sequence. Their executable equations agree with their total companions for every local number given sufficient fuel.],
   [#_evidence("ElementCorrespondence", "save_emission", "saved_value", "saved_access")],
   [Composing the two local reads, address calculation, conversion and local write saves the computed address and preserves every other local. The table transfer therefore recovers the same byte accesses, assuming the dispatcher selects this sequence with the correct operands and binding.],
   [#_evidence("ElementCorrespondence", "stride_value", "request_exact", "request_covered", "Layout.fits", "issue_covered", "checked_run", "reschedule_emitted")],
