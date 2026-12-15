@@ -2,6 +2,31 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 slot reuse and ready histories (#7802)
+
+**Owner review requested** for the new evidence rows and both records.
+Items 12 and 20 remain partial. The 43-claim direct kernel audit including
+`ready_history` checked 1,903 constants with no markers and only
+`propext`, `Quot.sound` and `Classical.choice`. The registered check in
+`aspect manuscript chapter-one` additionally rejects three mutations of
+the Rust sources. The 46 registered claims and required dependencies
+passed a focused run of that extraction and kernel replay in a scratch
+copy of `aspect manuscript test` with the rebuilt CLI below. The check
+extracts words from the slab and scheduler port,
+checks the supported operations in Lean and relates the queue calls to
+the generated scheduler. The proof uses vector, option and iterator
+semantics, successful allocation and representable array lengths. It does
+not verify Rust compilation or derive driver arrivals. The earlier dispatch
+entry below records the obligations before adding slot correspondence.
+
+After the range and mask changes at `079bb09f4`,
+`bazel build //:cli_wasm //:vesper-port-builder.wasm` produced CLI SHA-256
+`c0c41888942be52a4a6f107167b60d9232696ebc4ec0cf27ac0cd44c353e41ea`.
+`cargo +1.100.0 test --locked -p vesper-stage2-gate --test fixed_point stage2_native_objects -- --exact --nocapture`
+passed with 164/164 objects per target on Linux and Darwin (Arm64 and
+x86-64) and Windows x86-64. These are object checks. A draft Typst
+build and `qpdf --check` passed at 346 pages before publication.
+
 ## Chapter 1 direct resume jumps (#7802)
 
 **Owner review requested** for the matrix and review records. Item 10

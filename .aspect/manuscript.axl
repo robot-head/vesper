@@ -346,7 +346,12 @@ _BRACKET = "Vesper.BracketCorrespondence."
 _QUEUE_MODULE = "QueueExtracted"
 _QUEUE_PROOF = "QueueCorrespondence"
 _QUEUE = "Vesper." + _QUEUE_PROOF + "."
-_QUEUE_SOURCE = "crates/vesper-pulse/vesper/"
+_PULSE_ROOT = "crates/vesper-pulse/"
+_QUEUE_SOURCE = _PULSE_ROOT + "vesper/"
+_QUEUE_RUST = {
+    "slabWords": _PULSE_ROOT + "src/slab.rs",
+    "portWords": _PULSE_ROOT + "src/scheduler/port.rs",
+}
 _EXPORT_BASE = "packages/vesper-semver/"
 _EXPORT_UTIL = _EXPORT_BASE + "src/util.ves"
 _EXPORT_MODULE = "ExportExtracted"
@@ -1115,6 +1120,16 @@ def _queue_equations(generated):
     args = ["s"]
     return _open_blocks(generated, _QUEUE_EDGES, [_QUEUE_INIT, _QUEUE_DONE], [_QUEUE_CANCEL],
                         _queue_signature, {_QUEUE_CANCEL: (args, args)})
+
+def _queue_rust(ctx, root):
+    # Preserve punctuation and literals. Drop whole comment lines before
+    # splitting so a commented-out statement cannot supply executable words.
+    parts = []
+    for name, path in _QUEUE_RUST.items():
+        source = ctx.std.fs.read_to_string(root + "/" + path)
+        words = [word for line in source.splitlines() if not line.strip().startswith("//") for word in line.split()]
+        parts.append("def " + _QUEUE + name + " : List String := " + json.encode(words))
+    return "\n".join(parts)
 
 def _queue_module(report, generated):
     proof = _proof_report(report, generated, _QUEUE_EDGES.keys(), [_QUEUE_CANCEL + ": fuel"])
@@ -5202,7 +5217,7 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
         unoptimized = capture(ctx, tool, report_args + ["--no-opt"], directory)
         _require(report == unoptimized, "Reports differ after optimization for " + source)
         if spec.module == _QUEUE_MODULE:
-            return _queue_module(report, generated)
+            return _queue_module(report, generated) + "\n" + _queue_rust(ctx, root) + "\n"
         if spec.module == _LOOM_MODULE:
             ctx.std.fs.write(artifacts + "/" + _LOOM_REPORT, report)
             return _loom_module(report, generated)
@@ -7332,6 +7347,28 @@ _LOOKUP_DEPS = {
 
 _DEPENDENCIES = {
     _QUEUE_PROOF: {
+        _QUEUE + "start_tracking": [_QUEUE + "Tracks"],
+        _QUEUE + "free_disjoint": [_QUEUE + "Tracks.vacant", _QUEUE + "Tracks.present"],
+        _QUEUE + "remove_slot": [_QUEUE + "free_disjoint", _QUEUE + "Slab.remove"],
+        _QUEUE + "cancel_slots": [_QUEUE + "Slab.live", _QUEUE + "Owner.cancel"],
+        _QUEUE + "append_slot": [_QUEUE + "Tracks.liveOnce"],
+        _QUEUE + "insert_slot": [_QUEUE + "append_slot", _QUEUE + "free_disjoint", _QUEUE + "Slab.insert", _QUEUE + "narrow"],
+        _QUEUE + "start_joined": [_QUEUE + "initial", _QUEUE + "start_tracking"],
+        _QUEUE + "enqueue_joined": [_QUEUE + "insert_slot", _QUEUE + "enqueue_owner"],
+        _QUEUE + "cancel_joined": [_QUEUE + "cancel_slots", _QUEUE + "cancel_owners"],
+        _QUEUE + "pop_joined": [_QUEUE + "remove_slot", _QUEUE + "pop_owner"],
+        _QUEUE + "slab_decoded": [_QUEUE + "parseSlab", _QUEUE + "slabWords"],
+        _QUEUE + "port_decoded": [_QUEUE + "parsePort", _QUEUE + "portWords"],
+        _QUEUE + "reject_stale_slot": [_QUEUE + "parseSlab", _QUEUE + "slabWords"],
+        _QUEUE + "reject_wrong_head": [_QUEUE + "parsePort", _QUEUE + "portWords"],
+        _QUEUE + "reject_nested_cancel": [_QUEUE + "parsePort", _QUEUE + "portWords"],
+        _QUEUE + "tag_agrees": [_QUEUE + "Owner.entry", _QUEUE + "consistent"],
+        _QUEUE + "cancel_machine": [_QUEUE + "cancel_exact", _QUEUE + "cancel_joined"],
+        _QUEUE + "act_refines": [_QUEUE + "tag_agrees", _QUEUE + "remove_slot", _QUEUE + "enqueue_joined", _QUEUE + "cancel_machine", _QUEUE + "empty", _QUEUE + "pop", _QUEUE + "Machine.act", _QUEUE + "reference"],
+        _QUEUE + "decoded_act": [_QUEUE + "slab_decoded", _QUEUE + "port_decoded", _QUEUE + "decoded", _QUEUE + "checks"],
+        _QUEUE + "decoded_step": [_QUEUE + "act_refines", _QUEUE + "decoded_act"],
+        _QUEUE + "replay_queue": [_QUEUE + "decoded_step", _QUEUE + "decoded_act", _QUEUE + "Representable", _QUEUE + "run", _QUEUE + "fifo"],
+        _QUEUE + "ready_history": [_QUEUE + "replay_queue", _QUEUE + "start_joined"],
         _QUEUE + "initial": ["Vesper.scheduler_new", _QUEUE + "Live"],
         _QUEUE + "push": [_QUEUE + "Live"],
         _QUEUE + "spawn": ["Vesper.scheduler_spawn", _QUEUE + "push"],
@@ -10635,6 +10672,8 @@ def _bootstrap_evidence(ctx):
     audits[_WAL_MODEL] = _WAL_MODEL_THEOREMS
     for name, spec in _GENERATED.items():
         sources = STATE_INPUTS + _EVIDENCE_PROOFS if name == _STATE_MODULE else [spec.source, spec.proof] + _HELPERS.get(name, [])
+        if name == _QUEUE_PROOF:
+            sources += _QUEUE_RUST.values() + ["lean/FiberLease.lean", _RESUME_RULES]
         if spec.source == FISSION_SOURCE:
             sources += [FISSION_DRIVER, FISSION_VIEWS, "lean/FiberLease.lean", "crates/vesper-fiber-abi/src/escrow/policy.rs",
                         "crates/vesper-fiber-abi/src/cleanup.rs", "crates/vesper-fiber-abi/src/escrow/finish.rs",
