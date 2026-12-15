@@ -5,6 +5,10 @@ mod oracle;
 use std::{hint::black_box, time::Instant};
 
 const KERNELS: &[(&str, &str)] = &[
+    (
+        "short_circuit",
+        include_str!("../../vesper-ignis-shader/vesper/wgsl/tests/short_circuit.wgsl"),
+    ),
     ("attention", include_str!("../src/shaders/attention.wgsl")),
     ("kv_write", include_str!("../src/shaders/kv_write.wgsl")),
     ("matmul", include_str!("../src/shaders/matmul.wgsl")),
@@ -172,6 +176,11 @@ fn compiled_interface_matches_naga() {
     for source in [
         "",
         "fn (",
+        "@compute @workgroup_size(1) fn main() { loop { break if true; } }",
+        "@compute @workgroup_size(1) fn main() { loop { continuing { continue; } } }",
+        "@compute @workgroup_size(1) fn main() { loop { continuing { return; } } }",
+        "@compute @workgroup_size(1) fn main() { loop { continuing { break if 1u; } } }",
+        "@compute @workgroup_size(1) fn main() { loop { continuing { break if true; } break; } }",
         "@compute @workgroup_size(0) fn main() {}",
         "@compute @workgroup_size(1) fn main() { let i = missing; }",
     ] {
