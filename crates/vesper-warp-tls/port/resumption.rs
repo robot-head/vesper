@@ -457,10 +457,13 @@ fn rustls_accepts_ticket_and_replay_is_rejected() {
 fn server_validates_port_rebinding_and_caps_probes_before_path_validation() {
     const ORIGINAL: u64 = 1;
     const REBOUND: u64 = 2;
+    const STALE_PATH: u64 = 3;
     const FIRST_CID: u64 = 0;
     const PING: &[u8] = &[1];
     const PATH_RESPONSE: u8 = 0x1b;
     const SMALL_DATAGRAM: u64 = 64;
+    const AMPLIFICATION: u64 = 3;
+    const TINY_BUDGET: u64 = 1;
     let mut store = rustls::RootCertStore::empty();
     store
         .add(rustls::pki_types::CertificateDer::from(ED_CERT))
@@ -527,7 +530,7 @@ fn server_validates_port_rebinding_and_caps_probes_before_path_validation() {
         REBOUND,
         true,
         true,
-        SMALL_DATAGRAM,
+        TINY_BUDGET,
         1,
     )
     .unwrap();
@@ -542,12 +545,13 @@ fn server_validates_port_rebinding_and_caps_probes_before_path_validation() {
         REBOUND,
         true,
         true,
-        wire.len() as u64,
+        SMALL_DATAGRAM,
         2,
     )
     .unwrap();
     let challenge = port::route_poll(&mut route, &mut mux, &mut keys, 2, &mut wire).unwrap();
-    assert_eq!(challenge.len, wire.len() as u64);
+    assert!(challenge.len > 0 && challenge.len < wire.len() as u64);
+    assert!(challenge.len <= AMPLIFICATION * (TINY_BUDGET + SMALL_DATAGRAM));
     assert_eq!(challenge.path, REBOUND);
     let data = route.as_ref().challenges().to_vec()[0];
     let mut response = vec![PATH_RESPONSE];
@@ -575,6 +579,55 @@ fn server_validates_port_rebinding_and_caps_probes_before_path_validation() {
         true,
         SMALL_DATAGRAM,
         4,
+    )
+    .unwrap();
+    // Address-only validation lifts amplification restrictions but a
+    // fresh exchange still has to verify the minimum path MTU.
+    assert_eq!(route.as_ref().current(), ORIGINAL);
+    assert!(route.as_ref().probing());
+    let expanded = port::route_poll(&mut route, &mut mux, &mut keys, 4, &mut wire).unwrap();
+    assert_eq!(expanded.len, wire.len() as u64);
+    assert_eq!(expanded.path, REBOUND);
+    let fresh = route.as_ref().challenges().to_vec()[0];
+    assert_ne!(fresh, data);
+    port::route_feedback(
+        &mut route,
+        &mut mux,
+        &response,
+        FIRST_CID,
+        REBOUND,
+        true,
+        true,
+        SMALL_DATAGRAM,
+        5,
+    )
+    .unwrap();
+    assert_eq!(route.as_ref().current(), ORIGINAL);
+    port::route_feedback(
+        &mut route,
+        &mut mux,
+        PING,
+        FIRST_CID,
+        STALE_PATH,
+        true,
+        false,
+        SMALL_DATAGRAM,
+        6,
+    )
+    .unwrap();
+    assert_eq!(route.as_ref().candidate(), REBOUND);
+    let mut confirmed = vec![PATH_RESPONSE];
+    confirmed.extend_from_slice(&fresh.to_be_bytes());
+    port::route_feedback(
+        &mut route,
+        &mut mux,
+        &confirmed,
+        FIRST_CID,
+        REBOUND,
+        true,
+        true,
+        SMALL_DATAGRAM,
+        7,
     )
     .unwrap();
     assert_eq!(route.as_ref().current(), REBOUND);

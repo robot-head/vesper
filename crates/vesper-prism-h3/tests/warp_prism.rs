@@ -1429,6 +1429,103 @@ fn vesper_endpoint_bbr_arms_the_next_datagram_deadline() {
 
 #[cfg(feature = "vesper-endpoint")]
 #[test]
+fn unknown_server_address_does_not_consume_the_packet_number() {
+    use vesper_prism_h3::endpoint::{
+        Cipher, RouteError,
+        binding::ScheduledReceiveFromError::vesper__warp_2tls__ids__RouteError as Route,
+    };
+    const UNKNOWN: u64 = 3;
+    let mut net = endpoint::Pair::new(Cipher::Aes128Gcm);
+    for _ in 0..SETTLE_STEPS {
+        net.step();
+    }
+    net.server.send_datagram(b"verified").unwrap();
+    let mut bytes = [0; endpoint::MTU];
+    let len = net.server.send(net.now, &mut bytes).unwrap();
+    let wire = &mut bytes[..len];
+    assert!(matches!(
+        net.client.receive_from(wire, UNKNOWN, false, net.now),
+        Err(Route(RouteError::UnknownDestination))
+    ));
+    assert_eq!(net.client.recv_datagram(), None);
+    net.client.receive(wire, net.now).unwrap();
+    assert_eq!(
+        net.client.recv_datagram().as_deref(),
+        Some(b"verified".as_slice())
+    );
+}
+
+#[cfg(feature = "vesper-endpoint")]
+#[test]
+fn nat_rebinding_rechecks_mtu_keeps_bbr_and_ignores_a_late_old_path() {
+    use vesper_prism_h3::endpoint::{Cipher, ConnectionEvent};
+    const REBOUND: u64 = 1;
+    let mut net = endpoint::Pair::new(Cipher::Aes256Gcm);
+    for _ in 0..SETTLE_STEPS {
+        net.step();
+    }
+    while net.server.poll_connection_event().is_some() {}
+    let prior = net.server.bbr(net.now).unwrap().delivered;
+    assert!(prior > 0);
+    let original = net.server.current_path();
+    let mut old = [0; endpoint::MTU];
+    let mut fresh = [0; endpoint::MTU];
+    net.client.send_datagram(b"first").unwrap();
+    let first = net.client.send(net.now, &mut old).unwrap();
+    net.now += MS;
+    net.client.send_datagram(b"second").unwrap();
+    let second = net.client.send(net.now, &mut fresh).unwrap();
+    assert!(first > 0 && second > 0);
+    net.server
+        .receive_from(&mut fresh[..second], REBOUND, true, net.now)
+        .unwrap();
+    assert_eq!(
+        net.server.recv_datagram().as_deref(),
+        Some(b"second".as_slice())
+    );
+    assert_eq!(
+        net.server.poll_connection_event(),
+        Some(ConnectionEvent::PeerMigrated)
+    );
+    let mut buf = [0; endpoint::MTU];
+    for padded in [false, true] {
+        net.now += MS;
+        let probe = net.server.send_to(net.now, &mut buf).unwrap();
+        assert_eq!(probe.path, REBOUND);
+        assert!(probe.len > 0);
+        assert_eq!(probe.len == endpoint::MTU as u64, padded);
+        net.client
+            .receive(&mut buf[..probe.len as usize], net.now)
+            .unwrap();
+        net.now += MS;
+        let len = net.client.send(net.now, &mut buf).unwrap();
+        assert!(len > 0);
+        net.server
+            .receive_from(&mut buf[..len], REBOUND, true, net.now)
+            .unwrap();
+        assert_eq!(
+            net.server.current_path(),
+            if padded { REBOUND } else { original }
+        );
+    }
+    assert_eq!(
+        net.server.poll_connection_event(),
+        Some(ConnectionEvent::PathValidated)
+    );
+    net.server
+        .receive_from(&mut old[..first], original, true, net.now)
+        .unwrap();
+    assert_eq!(
+        net.server.recv_datagram().as_deref(),
+        Some(b"first".as_slice())
+    );
+    assert_eq!(net.server.current_path(), REBOUND);
+    assert_eq!(net.server.poll_connection_event(), None);
+    assert!(net.server.bbr(net.now).unwrap().delivered >= prior);
+}
+
+#[cfg(feature = "vesper-endpoint")]
+#[test]
 fn vesper_endpoint_retires_the_previous_receive_key_on_time() {
     use vesper_prism_h3::endpoint::{
         Cipher, ScheduledTransport,
