@@ -9,6 +9,7 @@ pub const SERVER: &[u8] = b"server01";
 pub const CLIENT: &[u8] = b"client01";
 pub const MTU: usize = 1200;
 pub const MS: u64 = 1_000_000;
+pub const MAX_IDLE_MS: u64 = 60_000;
 const STREAM_LIMIT: u64 = 16;
 pub const HISTORY: u64 = 64;
 pub const PKT_QUEUE: usize = HISTORY as usize;
@@ -31,6 +32,7 @@ pub fn params(scid: &[u8], server: bool) -> Vec<u8> {
         };
         source.extend(ORIGINAL);
     }
+    p.max_idle_timeout_ms = MAX_IDLE_MS;
     p.initial_max_streams_bidi = STREAM_LIMIT;
     p.initial_max_streams_uni = STREAM_LIMIT;
     p.initial_max_stream_data_bidi_local = WINDOW;

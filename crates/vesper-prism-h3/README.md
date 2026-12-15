@@ -184,8 +184,20 @@ whether only the port changed. Drain `send_to` using the returned path to
 select the socket and destination. Once the peer has supplied a spare
 ID, a client may call `migrate`. Keep both paths available during
 validation. Warp retransmits lost challenges and updates `current_path`
-and `destination_sequence` after a matching response. Use `matches_reset`
-on the original wire image only if packet protection failed.
+and `destination_sequence` after a matching response. Only after packet
+authentication fails, pass the original wire bytes to `accept_reset`.
+A matching peer token immediately terminates the connection in silence.
+`matches_reset` checks the token without changing the connection.
+
+Use `connection_phase` and `close_reason` after receive and timeout
+events. The reason distinguishes idle expiry, reset, application codes
+and transport errors, including the offending frame type. For a local
+transport failure, call `transport_close` with that code and frame type.
+For an HTTP/3 failure use the transport trait's `close`. Keep processing
+packets and timeouts through closing and draining. The original reason
+remains available after termination. The differential suite compares
+stream events and six concurrent HTTP echoes under 5% packet loss with
+Warp, then checks the HTTP/3 close code for a duplicate control stream.
 
 For resumption, keep the server's `issue_ticket` result in a cache keyed
 by `SessionTicket::identity`. On the client, call `take_ticket` when

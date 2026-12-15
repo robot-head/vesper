@@ -67,6 +67,24 @@ use @vesper/prism-h3-warp::streams::{
 };
 
 pub const ORIGINAL_PATH: u64 = 0;
+const NO_DEADLINE: u64 = 18446744073709551615;
+
+pub copy enum CloseReason {
+    Active,
+    Application(u64),
+    LocalTransport {
+        code: u64,
+        frame_type: u64
+    },
+    PeerApplication(u64),
+    PeerTransport {
+        code: u64,
+        frame_type: u64
+    },
+    IdleTimeout,
+    StatelessReset
+}
+
 const NS_PER_MS: u64 = 1000000;
 
 pub copy struct EndpointConfig {
@@ -80,6 +98,7 @@ pub copy struct EndpointConfig {
 
 pub struct Endpoint {
     confirmed: bool,
+    reason: CloseReason,
     token_issued: bool,
     route: Route,
     io: PacketIo,
@@ -151,6 +170,7 @@ pub fn endpoint_attach(
     let keys = quic_tls_one_rtt(inout state, config.key_id, config.retire_window_ns);
     Endpoint {
         token_issued: false,
+        reason: CloseReason::Active,
         confirmed: state.phase == Phase::Confirmed,
         streams,
         route,
@@ -175,7 +195,7 @@ pub fn endpoint_ready(in e: Endpoint) -> bool {
 }
 
 pub fn endpoint_receive(
-    inout e.{confirmed, now_ns, streams, io, keys, route}: Endpoint,
+    inout e.{confirmed, now_ns, streams, io, keys, route, reason}: Endpoint,
     inout tls: QuicTls,
     inout packet: Slice[u8],
     now_ns: u64
@@ -199,7 +219,46 @@ fn reject_source() eff [Fail[RouteError]] {
 }
 
 pub fn endpoint_receive_from(
-    inout e.{confirmed, now_ns, streams, io, keys, route}: Endpoint,
+    inout e.{confirmed, now_ns, streams, io, keys, route, reason}: Endpoint,
+    inout tls: QuicTls,
+    inout packet: Slice[u8],
+    from: u64,
+    port_only: bool,
+    now_ns: u64
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HandshakeError],
+    Fail[SpaceError],
+    Fail[RecoveryError],
+    Fail[FrameErr],
+    Fail[RouteError],
+    Fail[WarpError]
+] {
+    // Late packets during closing can trigger a rate-limited close
+    // response. A draining connection silently discards them.
+    let issue = handle Fail[SpaceError] in {
+        receive(inout e, inout tls, inout packet, from, port_only, now_ns);
+        Option::None[SpaceError]()
+    } with {
+        return value => value,
+        raise(err, _) => Option::Some(err),
+    };
+    match issue {
+        Option::Some(err) => receive_error(err),
+        Option::None => {},
+    }
+}
+
+fn receive_error(err: SpaceError) eff [Fail[SpaceError]] {
+    if err != SpaceError::ConnectionEnded {
+        Fail::raise(err);
+    }
+}
+
+fn receive(
+    inout e.{confirmed, now_ns, streams, io, keys, route, reason}: Endpoint,
     inout tls: QuicTls,
     inout packet: Slice[u8],
     from: u64,
@@ -247,6 +306,19 @@ pub fn endpoint_receive_from(
             now_ns
         )
     };
+    match e.io.path.numbers.peer_close {
+        Option::Some(signal) => {
+            if e.reason == CloseReason::Active {
+                e.reason = if signal.application {
+                    CloseReason::PeerApplication(signal.code)
+                } else {
+                    CloseReason::PeerTransport { code: signal.code, frame_type: signal.frame_type }
+                };
+            }
+            return;
+        },
+        Option::None => {},
+    }
     e.io.destination = route_destination(in e.route);
     for i in 0..e.io.path.delivered.len() {
         match e.io.path.delivered.try_get(i) {
@@ -295,7 +367,9 @@ pub fn endpoint_send(
     Fail[RecoveryError],
     Fail[RouteError]
 ] {
-    if e.route.probing || (e.route.respond && e.route.reply != e.route.current) {
+    if endpoint_ready(in e)
+        && (e.route.probing || (e.route.respond && e.route.reply != e.route.current))
+    {
         Fail::raise(RouteError::MigrationUnavailable);
     }
     let result = endpoint_send_to(inout e, now_ns, inout dst);
@@ -467,8 +541,46 @@ pub fn endpoint_priority(inout e: Endpoint, id: u64, urgency: u8, incremental: b
     warp_priority(inout e.streams, id, urgency, incremental);
 }
 
-pub fn endpoint_close(inout e.{now_ns, io, streams}: Endpoint, code: u64) eff [Fail[FrameErr]] {
+pub fn endpoint_reason(in e: Endpoint) -> CloseReason {
+    if e.io.path.life.phase == ConnectionPhase::TimedOut {
+        return CloseReason::IdleTimeout;
+    }
+    e.reason
+}
+
+pub fn endpoint_phase(in e: Endpoint) -> ConnectionPhase {
+    e.io.path.life.phase
+}
+
+// Only call after packet authentication failed. Use the original wire
+// bytes. A valid reset terminates immediately without sending a close.
+pub fn endpoint_accept_reset(inout e: Endpoint, in packet: Slice[u8]) -> bool eff [Ffi[Crypto]] {
+    if !endpoint_ready(in e) || !route_stateless_reset(in e.route, in packet) {
+        return false;
+    }
+    e.io.path.life.phase = ConnectionPhase::Terminated;
+    e.io.path.life.expires_ns = NO_DEADLINE;
+    e.io.path.life.close_pending = false;
+    e.reason = CloseReason::StatelessReset;
+    true
+}
+
+pub fn endpoint_transport_close(
+    inout e.{io, now_ns, reason}: Endpoint,
+    code: u64,
+    frame_type: u64
+) eff [Fail[FrameErr]] {
+    if mux_close(inout e.io.path, false, code, frame_type, in "".as_bytes(), e.now_ns) {
+        e.reason = CloseReason::LocalTransport { code, frame_type };
+    }
+}
+
+pub fn endpoint_close(
+    inout e.{now_ns, io, streams, reason}: Endpoint,
+    code: u64
+) eff [Fail[FrameErr]] {
     if mux_close(inout e.io.path, true, code, 0, in "".as_bytes(), e.now_ns) {
+        e.reason = CloseReason::Application(code);
         e.streams.closed = Option::Some(code);
     }
 }
@@ -616,7 +728,11 @@ pub fn scheduled_send(
     Fail[ChannelError],
     Fail[RouteError]
 ] {
-    let n = channel_send(inout c, in tls, now_ns, inout dst);
+    let n = if e.io.path.life.phase == ConnectionPhase::Connected {
+        channel_send(inout c, in tls, now_ns, inout dst)
+    } else {
+        0
+    };
     if n != 0 {
         return n;
     }
@@ -640,7 +756,11 @@ pub fn scheduled_send_to(
     Fail[ChannelError],
     Fail[RouteError]
 ] {
-    let n = channel_send(inout c, in tls, now_ns, inout dst);
+    let n = if e.io.path.life.phase == ConnectionPhase::Connected {
+        channel_send(inout c, in tls, now_ns, inout dst)
+    } else {
+        0
+    };
     if n != 0 {
         return Routed { path: ORIGINAL_PATH, len: n };
     }
@@ -716,7 +836,11 @@ pub fn scheduled_receive_from(
 }
 
 pub fn scheduled_deadline(in c: Channel, in e: Endpoint) -> u64 {
-    min64(channel_deadline(in c), endpoint_deadline(in e))
+    if e.io.path.life.phase == ConnectionPhase::Connected {
+        min64(channel_deadline(in c), endpoint_deadline(in e))
+    } else {
+        endpoint_deadline(in e)
+    }
 }
 
 pub fn scheduled_timeout(
@@ -724,7 +848,9 @@ pub fn scheduled_timeout(
     inout e: Endpoint,
     now_ns: u64
 ) -> TimeoutOut eff [Fail[RecoveryError]] {
-    if channel_deadline(in c) < endpoint_deadline(in e) {
+    if e.io.path.life.phase == ConnectionPhase::Connected
+        && channel_deadline(in c) < endpoint_deadline(in e)
+    {
         return channel_timeout(inout c, now_ns);
     }
     endpoint_timeout(inout e, now_ns)
