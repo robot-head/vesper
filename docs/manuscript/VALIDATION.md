@@ -2519,6 +2519,32 @@ trivia, contextual names, calls, indexing, malformed paths and both
 empty intervals. Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering stage2_parser_restores_depth_across_expression_entries`.
 
+## Chapter 1 symbol probing and integer target spellings (#7802)
+
+Owner review required. Gaps 10 and 21 remain open. The lower-case
+classifier, interner, token storage and contextual read now connect to
+the checked grammar decision. The proof covers every probe chain on a
+table with power-of-two capacity, a free slot and consistent contextual
+codes. The number of probes is bounded by the capacity plus one, including
+the initial address before masking. It assumes a plain lower-case token,
+no zero byte in the prefix, sufficient identifier width and a parser at
+the corresponding slot. Hashing, long-name comparisons and the result of
+growth may vary arbitrarily. Establishing table preservation, production
+fuel correspondence and the parser context throughout a run remains open.
+
+- Reproduce the integrated checks with
+  `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+  Focused CLI431 optimized and unoptimized projections agreed and ten
+  added control-flow mutations were rejected. Lean 4.35.0 kernel replay
+  checked 15,143 declarations for 22 claims with 103 required dependencies,
+  no macro markers and only `propext`, `Classical.choice` and `Quot.sound`.
+- `aspect manuscript test` passed for the updated evidence matrix.
+- Reproduce with `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_lexer_entry_profiles_and_preflight`
+  with Stage 2 and Wasmtime configured. The focused test binary built
+  with prebuilt dependencies passed. The regression checks the
+  eight-byte boundary, distinct longer identifiers sharing their entire
+  packed prefix, and repeated lookup of each spelling.
+
 ## Chapter 1 contextual symbol tags (#7802)
 
 Owner review required. Gaps 10 and 21 remain open. For plain lower-case
