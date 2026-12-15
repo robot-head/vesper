@@ -1401,6 +1401,64 @@ fn emit_lean_format(source: &str, format: &str) -> Output {
 }
 
 #[test]
+fn string_bytes_only_converts_the_resolved_read_only_method() {
+    const BYTES: &str = r#"pub struct Storage {
+    text: String
+}
+
+pub fn byte(in text: String, i: u64) -> Option[u8] {
+    text.as_bytes().try_get(i)
+}
+
+pub fn size(in source: Storage) -> u64 {
+    source.text.as_bytes().len()
+}
+"#;
+    const OTHER: &str = r#"pub copy struct Named {
+    id: u64
+}
+
+impl Named {
+    pub fn as_bytes(in self) -> u64 { self.id }
+}
+
+pub fn identity(in source: Named) -> u64 {
+    source.as_bytes()
+}
+"#;
+    const CONVERSION: &str = "_root_.«ByteArray».«data» (_root_.«String».«toUTF8»";
+    const METHOD: &str = "def «Named::as_bytes»";
+    const READS: usize = 2;
+
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let bytes = emit_callback_lean(BYTES);
+    assert!(
+        bytes.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bytes.stderr)
+    );
+    let lean = String::from_utf8(bytes.stdout).unwrap();
+    assert_eq!(lean.matches(CONVERSION).count(), READS);
+    let other = emit_callback_lean(OTHER);
+    assert!(
+        other.status.success(),
+        "{}",
+        String::from_utf8_lossy(&other.stderr)
+    );
+    let lean = String::from_utf8(other.stdout).unwrap();
+    assert!(lean.contains(METHOD) && !lean.contains(CONVERSION));
+    for source in [
+        "pub fn size(in text: String) -> u64 { text.len() }",
+        "pub fn first(in text: String) -> u64 { text.as_bytes(9).len() }",
+        "pub fn change(inout text: String) { text.clear(); }",
+    ] {
+        let refused = emit_callback_lean(source);
+        assert!(!refused.status.success(), "{source}");
+        assert!(refused.stdout.is_empty(), "{source}");
+    }
+}
+
+#[test]
 fn lean_report_exposes_the_checked_loop_companion_and_rejects_omitted_obligations() {
     const REPORT: &str = "lean-report";
     const LOOP: &str = r#"pub fn count(n: u64) -> u64 {
@@ -1874,6 +1932,35 @@ fn effectful_recursive_callback_contract_admission_uses_total_proof_projection()
     let cached: Value = serde_json::from_slice(&cached.stdout).unwrap();
     assert_eq!(cached["olean_certificate"]["cache_hit"], true);
     assert_eq!(cached["lean_model_blake3"], report["lean_model_blake3"]);
+    assert_eq!(cached["audit"]["kernel_replayed"], true);
+    let object_id = cached["olean_certificate"]["object_id"].as_str().unwrap();
+    let digest = object_id.strip_prefix("b3v1:artifact:blob:").unwrap();
+    const SHARD_HEX_DIGITS: usize = 2;
+    let artifact = store
+        .join("objects/v1/artifact/blob")
+        .join(&digest[..SHARD_HEX_DIGITS])
+        .join(digest);
+    let original = fs::read(&artifact).unwrap();
+    let mut changed = original.clone();
+    changed[0] ^= 1;
+    fs::write(&artifact, &changed).unwrap();
+    reject_json(f.verify(&args), Some("store"));
+    assert_eq!(fs::read(&artifact).unwrap(), changed);
+    fs::remove_file(&artifact).unwrap();
+    reject_json(f.verify(&args), Some("store"));
+    assert!(!artifact.exists(), "never repair a missing object on a hit");
+    fs::write(&artifact, original).unwrap();
+    let mut derivations = fs::read_dir(store.join("derivations/v1")).unwrap();
+    let shard = derivations.next().unwrap().unwrap().path();
+    assert!(derivations.next().is_none());
+    let mut records = fs::read_dir(shard).unwrap();
+    let record = records.next().unwrap().unwrap().path();
+    assert!(records.next().is_none());
+    let saved = fs::read(&record).unwrap();
+    fs::write(&record, []).unwrap();
+    reject_json(f.verify(&args), Some("store"));
+    assert_eq!(fs::metadata(&record).unwrap().len(), 0);
+    fs::write(&record, &saved).unwrap();
     // The first 42 is the base-case result; leave the postcondition unchanged.
     let wrong = Fixture::new(source.replacen("42", "41", 1).as_bytes());
     reject_json(wrong.verify(&args), Some("compile"));
