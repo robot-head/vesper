@@ -1,5 +1,20 @@
 # Manuscript publication checks
 
+## Chapter 1 public temporary bindings (#7802)
+
+**Owner review requested** for the matrix, tracker and validation record.
+The temporary portion of `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE`
+passed the optimized and unoptimized controls. Replay of 64 SSA roots
+with 17,671 constants satisfied 279 dependency checks using only
+`propext`, `Classical.choice` and `Quot.sound`. The result follows the
+public API through the raw local table. The recursive lookup along
+predecessor edges remains open.
+
+The budget-only checks for `classes_plan` and `overwritten_pc`
+compiled the full ArenaGraphProofs and ArenaClifProofs groups against
+the earlier generated arena module. Native replay checked 17,014 and
+16,744 constants respectively with the same three axioms.
+
 ## Chapter 1 SSA temporaries (#7802)
 
 **Owner review requested** for all manuscript changes. The SSA portion of
