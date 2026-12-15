@@ -292,6 +292,60 @@ fn nested_expansions_are_bounded_by_every_enclosing_policy() {
 }
 
 #[test]
+fn packed_grants_distinguish_the_middle_macro_from_the_root_ceiling() {
+    let mut h = host();
+    let mut site = InvocationSite::Source(APP);
+    for parent in [DERIVE_MACRO, NET_MACRO] {
+        let outer = h.begin_expansion(parent, site, vec![]).unwrap();
+        h.finish_quotation(outer.id, &Quotation::new().text("1"))
+            .unwrap();
+        site = InvocationSite::Expansion(outer.id);
+    }
+    let inner = h.begin_expansion(DERIVE_MACRO, site, vec![]).unwrap();
+    let tokens = h
+        .finish_quotation(inner.id, &call_claimed("@std/ffi::call_b", FFI_CALL_B))
+        .unwrap();
+    let fragment = h.resolve(tokens).unwrap();
+    let check = |middle, caller| {
+        let policies = PolicySet::new()
+            .macro_policy(emits(DERIVE_MACRO, vec![exact(ffi(LIB_B))]))
+            .macro_policy(emits(NET_MACRO, middle))
+            .ceiling(ceiling(APP, caller));
+        check_authority(h.session(), fragment.clone(), &graph(), &policies)
+    };
+    let denied = check(
+        vec![exact(ffi(LIB_A))],
+        vec![AuthorityGrant::AnyArguments(net().effect)],
+    )
+    .unwrap_err();
+    assert_eq!(
+        exceeded(&denied),
+        vec![(
+            ffi(LIB_B),
+            vec![
+                Denial::MacroEmits {
+                    macro_def: NET_MACRO,
+                    version: 3
+                },
+                Denial::CallerCeiling {
+                    package: APP,
+                    version: 11
+                },
+            ]
+        )]
+    );
+    let allowed = check(
+        vec![
+            exact(ffi(LIB_A)),
+            AuthorityGrant::AnyArguments(ffi(LIB_A).effect),
+        ],
+        vec![exact(ffi(LIB_A)), exact(ffi(LIB_B))],
+    )
+    .unwrap();
+    assert_eq!(allowed.audit.policies.len(), 3);
+}
+
+#[test]
 fn audit_and_rejections_are_deterministic() {
     let accept = || {
         let mut h = host();
