@@ -635,14 +635,17 @@ impl Abi for vesper__aether_2kvm__userfaultfd__UffdRoute {
 
 const _: () = assert!(<HostReport as Abi>::WORDS == 7);
 const _: () = assert!(<Option<u64> as Abi>::WORDS == 2);
+const _: () = assert!(<Result<(), u32> as Abi>::WORDS == 2);
 const _: () = assert!(<Result<(bool, bool), u32> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<(i32, vesper__aether_2kvm__userfaultfd__UffdRoute), vesper__aether_2kvm__userfaultfd__UffdError> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<HostReport, vesper__aether_2kvm__error__KvmError> as Abi>::WORDS == 8);
 const _: () = assert!(<Result<bool, u32> as Abi>::WORDS == 2);
+const _: () = assert!(<Result<i32, u32> as Abi>::WORDS == 2);
 const _: () = assert!(<Result<i32, vesper__aether_2kvm__snapshot__SnapshotError> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<u32, vesper__aether_2kvm__snapshot__SnapshotError> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<u64, u32> as Abi>::WORDS == 2);
 const _: () = assert!(<Result<vesper__aether_2boot__KvmHostLimits, vesper__aether_2kvm__error__KvmError> as Abi>::WORDS == 7);
+const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<vesper__aether_2boot__KvmHostLimits as Abi>::WORDS == 3);
 const _: () = assert!(<vesper__aether_2boot__PlannedRegion as Abi>::WORDS == 5);
 const _: () = assert!(<vesper__aether_2boot__SlotError as Abi>::WORDS == 5);
@@ -666,8 +669,12 @@ unsafe extern "C" {
     fn vesper_aether_kvm_host_map_guest(result: *mut u64, fd: i64, capacity: i64, kind: *mut u64) -> i64;
     fn vesper_aether_kvm_host_probe(result: *mut u64, replay: i64) -> i64;
     fn vesper_aether_kvm_host_snapshot_allocate(result: *mut u64, capacity: i64, huge: i64) -> i64;
+    fn vesper_aether_kvm_host_snapshot_read(result: *mut u64, fd: i64, index: i64, page: *mut u64) -> i64;
     fn vesper_aether_kvm_host_snapshot_seal(result: *mut u64, fd: i64) -> i64;
     fn vesper_aether_kvm_host_snapshot_seals(result: *mut u64, fd: i64) -> i64;
+    fn vesper_aether_kvm_host_snapshot_write(result: *mut u64, fd: i64, index: i64, page: *mut u64) -> i64;
+    fn vesper_aether_kvm_host_stop_new(result: *mut u64) -> i64;
+    fn vesper_aether_kvm_host_stop_notify(fd: i64) -> i64;
     fn vesper_aether_kvm_host_uffd_open(result: *mut u64, features: i64) -> i64;
     fn vesper_aether_kvm_host_uffd_probe(result: *mut u64) -> i64;
     fn vesper_aether_kvm_host_uffd_range(result: *mut u64, fd: i64, start: i64, length: i64, action: *mut u64) -> i64;
@@ -740,6 +747,16 @@ pub fn host_snapshot_allocate(capacity: u64, huge: bool) -> Result<i32, vesper__
     <Result<i32, vesper__aether_2kvm__snapshot__SnapshotError> as Abi>::get(&result[0..])
 }
 
+/// Calls `host_snapshot_read` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_snapshot_read`).
+pub fn host_snapshot_read(fd: i32, index: u64, page: &mut [u8]) -> Result<(), u32> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_aether_kvm_host_snapshot_read` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(page, |view_page| unsafe { vesper_aether_kvm_host_snapshot_read(result.as_mut_ptr(), fd as i64, index as i64, view_page) });
+    <Result<(), u32> as Abi>::get(&result[0..])
+}
+
 /// Calls `host_snapshot_seal` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_snapshot_seal`).
 pub fn host_snapshot_seal(fd: i32) -> Result<u32, vesper__aether_2kvm__snapshot__SnapshotError> {
     let mut result = [0u64; 3];
@@ -758,6 +775,35 @@ pub fn host_snapshot_seals(fd: i32) -> Result<u32, vesper__aether_2kvm__snapshot
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_aether_kvm_host_snapshot_seals(result.as_mut_ptr(), fd as i64) };
     <Result<u32, vesper__aether_2kvm__snapshot__SnapshotError> as Abi>::get(&result[0..])
+}
+
+/// Calls `host_snapshot_write` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_snapshot_write`).
+pub fn host_snapshot_write(fd: i32, index: u64, page: &[u8]) -> Result<(), u32> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_aether_kvm_host_snapshot_write` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(page, |view_page| unsafe { vesper_aether_kvm_host_snapshot_write(result.as_mut_ptr(), fd as i64, index as i64, view_page) });
+    <Result<(), u32> as Abi>::get(&result[0..])
+}
+
+/// Calls `host_stop_new` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_stop_new`).
+pub fn host_stop_new() -> Result<i32, u32> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_aether_kvm_host_stop_new` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_kvm_host_stop_new(result.as_mut_ptr()) };
+    <Result<i32, u32> as Abi>::get(&result[0..])
+}
+
+/// Calls `host_stop_notify` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_stop_notify`).
+pub fn host_stop_notify(fd: i32) -> bool {
+    // SAFETY: `vesper_aether_kvm_host_stop_notify` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_kvm_host_stop_notify(fd as i64) };
+    raw != 0
 }
 
 /// Calls `host_uffd_open` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_uffd_open`).

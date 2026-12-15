@@ -10,7 +10,7 @@ use binding::{
     vesper__aether_2kvm__userfaultfd__UffdError as Error,
     vesper__aether_2kvm__userfaultfd__UffdRoute as Route,
 };
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, RawFd};
 
 fn route(value: Route) -> UffdRoute {
     match value {
@@ -183,4 +183,41 @@ pub(super) fn mmap(len: usize, kind: Mapping, fd: RawFd) -> Result<usize, UffdEr
             op: "mmap",
             errno: errno as i32,
         })
+}
+
+pub(super) fn snapshot_write_page(
+    file: &std::fs::File,
+    index: usize,
+    page: &[u8; crate::PAGE_BYTES],
+) -> Result<(), UffdError> {
+    binding::host_snapshot_write(file.as_raw_fd(), index as u64, page).map_err(|errno| {
+        UffdError::Os {
+            op: "pwrite(memfd)",
+            errno: errno as i32,
+        }
+    })
+}
+
+pub(super) fn snapshot_read_page(
+    file: &std::fs::File,
+    index: usize,
+    page: &mut [u8; crate::PAGE_BYTES],
+) -> Result<(), UffdError> {
+    binding::host_snapshot_read(file.as_raw_fd(), index as u64, page).map_err(|errno| {
+        UffdError::Os {
+            op: "pread(memfd)",
+            errno: errno as i32,
+        }
+    })
+}
+
+pub(super) fn new_stop() -> Result<RawFd, UffdError> {
+    binding::host_stop_new().map_err(|errno| UffdError::Os {
+        op: "eventfd",
+        errno: errno as i32,
+    })
+}
+
+pub(super) fn notify_stop(fd: RawFd) -> bool {
+    binding::host_stop_notify(fd)
 }
