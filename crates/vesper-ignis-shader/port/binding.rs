@@ -28,6 +28,7 @@ unsafe extern "C" {
     fn vesper_ignis_shader_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_ignis_shader_seq_free(seq: i64) -> i64;
     fn vesper_ignis_shader_live_allocations() -> i64;
+    fn vesper_ignis_shader_accepts_reflected_stage(expected: *mut u64, reported: *mut u64, present: i64) -> i64;
     fn vesper_ignis_shader_bundle_blob(result: *mut u64, data: *mut u64, pos: i64) -> i64;
     fn vesper_ignis_shader_bundle_header(data: *mut u64) -> i64;
     fn vesper_ignis_shader_check_bundle_framing(data: *mut u64, target_count: i64, entry_count: i64) -> i64;
@@ -46,6 +47,15 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_ignis_shader_live_allocations() }
+}
+
+/// Calls `accepts_reflected_stage` of the Vesper library `ignis_shader` (`vesper_ignis_shader_accepts_reflected_stage`).
+pub fn accepts_reflected_stage(expected: &[u8], reported: &[u8], present: bool) -> bool {
+    // SAFETY: `vesper_ignis_shader_accepts_reflected_stage` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(expected, |view_expected| vesper_port_abi::with_slice(reported, |view_reported| unsafe { vesper_ignis_shader_accepts_reflected_stage(view_expected, view_reported, present as i64) }));
+    raw != 0
 }
 
 /// Calls `bundle_blob` of the Vesper library `ignis_shader` (`vesper_ignis_shader_bundle_blob`).
