@@ -3,8 +3,8 @@
 // error messages and positions, and its compact string writer.
 //
 // A parsed document is a node table. Node kinds: NULL, BOOL (`a` is 0 or
-// 1), NUMBER (`a` is 1 for a u64 and `b` its value), STRING (`a`, `b`:
-// offset and length of the decoded bytes in `pool`), ARRAY (`a`, `b`:
+// 1), NUMBER (`a` is the numeric form and `b` the integer magnitude),
+// STRING (`a`, `b` are the offset and length in `pool`), ARRAY (`a`, `b`:
 // offset and count of its element ids in `kids`) and OBJECT (`a`, `b`:
 // offset and count of its key and value id pairs in `kids`; keys are
 // STRING nodes).
@@ -23,6 +23,11 @@ pub const NUMBER: u8 = 2;
 pub const STRING: u8 = 3;
 pub const ARRAY: u8 = 4;
 pub const OBJECT: u8 = 5;
+
+const NON_INTEGER: u64 = 0;
+const UNSIGNED_INTEGER: u64 = 1;
+const NEGATIVE_INTEGER: u64 = 2;
+const I64_MIN_MAGNITUDE: u64 = 9223372036854775808;
 
 pub const NONE: u64 = 18446744073709551615;
 
@@ -242,9 +247,15 @@ fn number(
     if float && number_out_of_range(in text[start..cursor.pos]) {
         return fail(inout doc, OUT_OF_RANGE, cursor.pos);
     }
-    // A negative or fractional number is not a u64.
-    let is_u64 = positive && !float;
-    node(inout doc, NUMBER, if is_u64 { 1 } else { 0 }, significand)
+    // Like serde_json, represent -0 as a float. Its sign would be lost as an integer.
+    let form = if float || (!positive && significand == 0) {
+        NON_INTEGER
+    } else if positive {
+        UNSIGNED_INTEGER
+    } else {
+        NEGATIVE_INTEGER
+    };
+    node(inout doc, NUMBER, form, significand)
 }
 
 fn hex_digit(c: u8) -> u64 {
@@ -654,8 +665,24 @@ pub fn is_true(in doc: Doc, node_id: u64) -> bool {
 }
 
 pub fn u64_value(in doc: Doc, node_id: u64) -> Option[u64] {
-    if kind(in doc, node_id) == NUMBER && g64(in doc.a.as_slice(), node_id) == 1 {
+    if kind(in doc, node_id) == NUMBER && g64(in doc.a.as_slice(), node_id) == UNSIGNED_INTEGER {
         Option::Some(g64(in doc.b.as_slice(), node_id))
+    } else {
+        Option::None
+    }
+}
+
+// Exact signed integers only. Decimal fractions and exponents stay non-integral.
+pub fn i64_value(in doc: Doc, node_id: u64) -> Option[i64] {
+    if kind(in doc, node_id) != NUMBER {
+        return Option::None;
+    }
+    let form = g64(in doc.a.as_slice(), node_id);
+    let magnitude = g64(in doc.b.as_slice(), node_id);
+    if form == UNSIGNED_INTEGER && magnitude < I64_MIN_MAGNITUDE {
+        Option::Some(wrapping_i64(magnitude))
+    } else if form == NEGATIVE_INTEGER && magnitude <= I64_MIN_MAGNITUDE {
+        Option::Some(wrapping_i64(0 -% magnitude))
     } else {
         Option::None
     }
@@ -841,5 +868,33 @@ test {
         error_is(in "[1,\n  2,]", in "trailing comma at line 2 column 5")
             && error_is(in "[1e309]", in "number out of range at line 1 column 6")
             && error_is(in "\"\\u12xz\"", in "invalid escape at line 1 column 7")
+    }
+
+    fn test_signed_integer_limits() -> bool {
+        let text = "[-9223372036854775808,-1,0,9223372036854775807,9223372036854775808,18446744073709551615]";
+        let d = parse(in text.as_bytes());
+        let id = root(in d);
+        !failed(in d)
+            && i64_value(in d, item(in d, id, 0)).unwrap_or(0) == -9223372036854775808
+            && i64_value(in d, item(in d, id, 1)).unwrap_or(0) == -1
+            && i64_value(in d, item(in d, id, 2)).unwrap_or(-1) == 0
+            && i64_value(in d, item(in d, id, 3)).unwrap_or(0) == 9223372036854775807
+            && i64_value(in d, item(in d, id, 4)).is_none()
+            && i64_value(in d, item(in d, id, 5)).is_none()
+            && u64_value(in d, item(in d, id, 1)).is_none()
+            && u64_value(in d, item(in d, id, 5)).unwrap_or(0) == 18446744073709551615
+    }
+
+    fn test_exact_integers_exclude_floats_and_overflow() -> bool {
+        let text = "[-0,1.0,-1.25,1e1,-1e0,-9223372036854775809,-18446744073709551616,18446744073709551616,null,\"-1\"]";
+        let d = parse(in text.as_bytes());
+        let id = root(in d);
+        for i in 0..items(in d, id) {
+            let n = item(in d, id, i);
+            if i64_value(in d, n).is_some() || u64_value(in d, n).is_some() {
+                return false;
+            }
+        }
+        ! failed(in d)
     }
 }
