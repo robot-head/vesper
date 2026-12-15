@@ -25,10 +25,10 @@ index 0a2b3d3e..4cd0899f 100644
  mod mirror;
 diff --git a/crates/vesper-port-abi/src/record.rs b/crates/vesper-port-abi/src/record.rs
 new file mode 100644
-index 00000000..2dba2730
+index 00000000..0ba3733a
 --- /dev/null
 +++ b/crates/vesper-port-abi/src/record.rs
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,245 @@
 +//! Records the calls a generated binding makes into the Vesper library, as the
 +//! "calls v1" golden (feature `record`; used only while recording at the
 +//! `rust-compiler-final` tag). `vesper-port-harness` rewrites the binding so
@@ -138,6 +138,8 @@ index 00000000..2dba2730
 +    library: &'static str,
 +    name: &'static str,
 +    tokens: Vec<String>,
++    /// The `&mut` arguments as the call left them, in parameter order.
++    after: Vec<String>,
 +}
 +
 +/// Starts the record of a call to `name` of `library`.
@@ -146,6 +148,7 @@ index 00000000..2dba2730
 +        library,
 +        name,
 +        tokens: Vec::new(),
++        after: Vec::new(),
 +    }
 +}
 +
@@ -165,6 +168,18 @@ index 00000000..2dba2730
 +    /// A slice of `Abi` values, as their words.
 +    pub fn slice<T: Abi>(&mut self, items: &[T]) {
 +        self.tokens.push(words_token(items));
++    }
++    /// A `&mut` scalar or `Abi` value, after the call.
++    pub fn after_abi<T: Abi>(&mut self, value: &T) {
++        self.after.push(abi_token(value));
++    }
++    /// A `&mut` slice of `Abi` values, after the call.
++    pub fn after_slice<T: Abi>(&mut self, items: &[T]) {
++        self.after.push(words_token(items));
++    }
++    /// A `&mut` byte slice, after the call.
++    pub fn after_bytes(&mut self, b: &[u8]) {
++        self.after.push(bytes_token(b));
 +    }
 +    /// The call returned `()`.
 +    pub fn ok_unit(self) {
@@ -207,6 +222,11 @@ index 00000000..2dba2730
 +            line.push_str(" -> ");
 +            line.push_str(status);
 +            if let Some(token) = result {
++                let token = intern(state, token);
++                line.push(' ');
++                line.push_str(&token);
++            }
++            for token in self.after {
 +                let token = intern(state, token);
 +                line.push(' ');
 +                line.push_str(&token);
@@ -256,10 +276,10 @@ index 00000000..2dba2730
 +}
 diff --git a/crates/vesper-port-harness/src/bin/vesper-glue.rs b/crates/vesper-port-harness/src/bin/vesper-glue.rs
 new file mode 100644
-index 00000000..89c961eb
+index 00000000..468ccfde
 --- /dev/null
 +++ b/crates/vesper-port-harness/src/bin/vesper-glue.rs
-@@ -0,0 +1,1097 @@
+@@ -0,0 +1,1187 @@
 +//! Replay glue generator (used only at the `rust-compiler-final` tag, next to
 +//! the recorder): writes the Vesper package that replays a recorded golden.
 +//!
@@ -284,6 +304,8 @@ index 00000000..89c961eb
 +const TAG_WORDS: usize = 1;
 +/// The share of the recorded calls of a function a replay may not drop below.
 +const FLOOR_DIVISOR: usize = 2;
++/// A row (with the blobs it names) over this many bytes is left out by `trim`.
++const DEFAULT_MAX_ROW_BYTES: usize = 6000;
 +
 +#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 +enum Sc {
@@ -294,6 +316,8 @@ index 00000000..89c961eb
 +    Usize,
 +    Bool,
 +    I64,
++    F32,
++    F64,
 +}
 +
 +impl Sc {
@@ -306,6 +330,8 @@ index 00000000..89c961eb
 +            "usize" => Sc::Usize,
 +            "bool" => Sc::Bool,
 +            "i64" => Sc::I64,
++            "f32" => Sc::F32,
++            "f64" => Sc::F64,
 +            _ => return None,
 +        })
 +    }
@@ -318,6 +344,8 @@ index 00000000..89c961eb
 +            Sc::Usize => "usize",
 +            Sc::Bool => "bool",
 +            Sc::I64 => "i64",
++            Sc::F32 => "f32",
++            Sc::F64 => "f64",
 +        }
 +    }
 +    /// The word (a `u64` expression) of the value `v`.
@@ -326,6 +354,8 @@ index 00000000..89c961eb
 +            Sc::U64 => v.to_string(),
 +            Sc::Bool => format!("if {v} {{ 1 }} else {{ 0 }}"),
 +            Sc::I64 => format!("wrapping_u64({v})"),
++            Sc::F64 => format!("to_bits_f64({v})"),
++            Sc::F32 => format!("widen_u64(to_bits_f32({v}))"),
 +            _ => format!("widen_u64({v})"),
 +        }
 +    }
@@ -339,6 +369,8 @@ index 00000000..89c961eb
 +            Sc::U32 => format!("wrapping_u32({e})"),
 +            Sc::U16 => format!("wrapping_u16({e})"),
 +            Sc::U8 => format!("wrapping_u8({e})"),
++            Sc::F64 => format!("from_bits_f64({e})"),
++            Sc::F32 => format!("from_bits_f32(wrapping_u32({e}))"),
 +        }
 +    }
 +}
@@ -665,10 +697,11 @@ index 00000000..89c961eb
 +        let mut words: Vec<&str> = lhs.split_whitespace().collect();
 +        words.pop();
 +        let mode = words.join(" ");
-+        if mode == "inout" || mode == "out" {
-+            return Err(format!("`{mode}` parameter"));
++        let ty = parse_ty(ty, known)?;
++        if mode == "out" || (mode == "inout" && !matches!(ty, Ty::Slice(_))) {
++            return Err(format!("`{mode}` parameter of type `{}`", ty_text(&ty)));
 +        }
-+        params.push(Param { mode, ty: parse_ty(ty, known)? });
++        params.push(Param { mode, ty });
 +    }
 +    let tail = rest[close + 1..].trim();
 +    let (ret_text, eff_text) = match tail.find(" eff ") {
@@ -819,6 +852,8 @@ index 00000000..89c961eb
 +    put_named: BTreeSet<String>,
 +    items: BTreeMap<String, Ty>,
 +    put_items: BTreeMap<String, Ty>,
++    /// Some function has an `inout` parameter, whose end state follows the result.
++    separator: bool,
 +}
 +
 +impl Needs {
@@ -864,11 +899,11 @@ index 00000000..89c961eb
 +    Ok(())
 +}
 +
-+/// `vesper-glue trim <in> <out> <cap>`: keeps at most `cap` rows of each
++/// `vesper-glue trim <in> <out> <cap> [max row bytes]`: keeps at most `cap` rows of each
 +/// function (a fifth of them failures when there are as many), spread evenly
 +/// over the recording, and the blobs those rows use. A golden is read whole by
 +/// `include_str`, which stops at 1 MiB, and a replay costs about 13 ms a call.
-+fn trim(input: &Path, output: &Path, cap: usize) {
++fn trim(input: &Path, output: &Path, cap: usize, max_row_bytes: usize) {
 +    let text = fs::read_to_string(input).unwrap();
 +    let mut header = Vec::new();
 +    let mut blobs: BTreeMap<String, String> = BTreeMap::new();
@@ -885,7 +920,18 @@ index 00000000..89c961eb
 +        }
 +    }
 +    let mut by_fn: BTreeMap<String, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
-+    for (i, (name, err, _)) in rows.iter().enumerate() {
++    let weight = |line: &str| -> usize {
++        line.len()
++            + line
++                .split(' ')
++                .filter_map(|t| t.strip_prefix('@'))
++                .map(|id| blobs.get(id).map(|b| b.len()).unwrap_or(0))
++                .sum::<usize>()
++    };
++    for (i, (name, err, line)) in rows.iter().enumerate() {
++        if weight(line) > max_row_bytes {
++            continue;
++        }
 +        let e = by_fn.entry(name.clone()).or_default();
 +        if *err {
 +            e.1.push(i);
@@ -932,10 +978,50 @@ index 00000000..89c961eb
 +    eprintln!("vesper-glue: kept {} of {} rows, {} blobs", keep.len(), rows.len(), used.len());
 +}
 +
++/// `vesper-glue drop <in> <out> <row>...`: removes the call rows with these
++/// numbers (counted from 0, as `@vesper-test/cli` names them) and the blobs
++/// no row uses any more.
++fn drop_rows(input: &Path, output: &Path, drop: &BTreeSet<usize>) {
++    let text = fs::read_to_string(input).unwrap();
++    let mut header = Vec::new();
++    let mut blobs: BTreeMap<String, String> = BTreeMap::new();
++    let mut rows = Vec::new();
++    for line in text.lines() {
++        if line.starts_with('#') {
++            header.push(line.to_string());
++        } else if let Some(rest) = line.strip_prefix('@') {
++            blobs.insert(rest.split_once(' ').unwrap().0.to_string(), line.to_string());
++        } else if !line.is_empty() {
++            rows.push(line.to_string());
++        }
++    }
++    let kept: Vec<&String> = rows.iter().enumerate().filter(|(i, _)| !drop.contains(i)).map(|(_, r)| r).collect();
++    let used: BTreeSet<String> =
++        kept.iter().flat_map(|r| r.split(' ')).filter_map(|t| t.strip_prefix('@')).map(|s| s.to_string()).collect();
++    let mut out = String::new();
++    for h in &header {
++        out.push_str(&format!("{h}\n"));
++    }
++    for id in &used {
++        out.push_str(&format!("{}\n", blobs[id]));
++    }
++    for r in &kept {
++        out.push_str(&format!("{r}\n"));
++    }
++    fs::write(output, out).unwrap();
++    eprintln!("vesper-glue: dropped {} rows, kept {}", rows.len() - kept.len(), kept.len());
++}
++
 +fn main() {
 +    let args: Vec<String> = std::env::args().collect();
-+    if args.len() == 5 && args[1] == "trim" {
-+        trim(Path::new(&args[2]), Path::new(&args[3]), args[4].parse().expect("cap"));
++    if args.len() >= 5 && args[1] == "drop" {
++        let rows: BTreeSet<usize> = args[4..].iter().map(|a| a.parse().expect("row number")).collect();
++        drop_rows(Path::new(&args[2]), Path::new(&args[3]), &rows);
++        return;
++    }
++    if (args.len() == 5 || args.len() == 6) && args[1] == "trim" {
++        let max_row = args.get(5).map(|a| a.parse().expect("max row bytes")).unwrap_or(DEFAULT_MAX_ROW_BYTES);
++        trim(Path::new(&args[2]), Path::new(&args[3]), args[4].parse().expect("cap"), max_row);
 +        return;
 +    }
 +    if args.len() != 4 {
@@ -1023,7 +1109,11 @@ index 00000000..89c961eb
 +            .params
 +            .iter()
 +            .enumerate()
-+            .map(|(i, p)| if p.mode == "in" { format!("in p{i}") } else { format!("p{i}") })
++            .map(|(i, p)| match p.mode.as_str() {
++                "in" => format!("in p{i}"),
++                "inout" => format!("inout p{i}"),
++                _ => format!("p{i}"),
++            })
 +            .collect();
 +        let header_params: Vec<String> = f
 +            .params
@@ -1049,7 +1139,9 @@ index 00000000..89c961eb
 +        }
 +        let _ = writeln!(checks, "fn check_{fname}(in text: Slice[u8], in ix: Index, c: Call) -> bool {{");
 +        let mut pass: Vec<String> = Vec::new();
++        let mut posts = String::new();
 +        for (i, p) in f.params.iter().enumerate() {
++            let inout = p.mode == "inout";
 +            let read = match &p.ty {
 +                Ty::Str => {
 +                    need.string = true;
@@ -1057,7 +1149,21 @@ index 00000000..89c961eb
 +                    format!("arg_string(in text, in ix, c, {i})")
 +                }
 +                Ty::Slice(e) => {
-+                    pass.push(format!("in a{i}.as_slice()"));
++                    if inout {
++                        pass.push(format!("inout a{i}.as_slice_mut()"));
++                        need.separator = true;
++                        let post = match **e {
++                            Ty::Scalar(Sc::U64) => format!("push_words(inout got, in a{i}.as_slice());"),
++                            Ty::Scalar(Sc::U8) => format!("push_bytes(inout got, in a{i}.as_slice());"),
++                            _ => {
++                                need.put_items.insert(key(e), (**e).clone());
++                                format!("put_items_{}(inout got, in a{i}.as_slice());", key(e))
++                            }
++                        };
++                        let _ = write!(posts, "push_separator(inout got);\n{post}\n");
++                    } else {
++                        pass.push(format!("in a{i}.as_slice()"));
++                    }
 +                    match **e {
 +                        Ty::Scalar(Sc::U64) => {
 +                            need.words = true;
@@ -1092,7 +1198,8 @@ index 00000000..89c961eb
 +                }
 +                _ => unreachable!(),
 +            };
-+            let _ = writeln!(checks, "    let a{i} = {read};");
++            let binder = if inout { "let mut" } else { "let" };
++            let _ = writeln!(checks, "    {binder} a{i} = {read};");
 +        }
 +        let _ = writeln!(checks, "    let mut got = ChunkSeq::new[u8]();");
 +        let mut push_ok = |ret: &Ty, v: &str, need: &mut Needs| -> String {
@@ -1124,7 +1231,7 @@ index 00000000..89c961eb
 +            if !ok.is_empty() {
 +                let _ = writeln!(checks, "            {ok}");
 +            }
-+            let _ = writeln!(checks, "            true\n        }},\n        Result::Err(e) => {{\n            {err}\n            false\n        }},\n    }};");
++            let _ = writeln!(checks, "            {posts}            true\n        }},\n        Result::Err(e) => {{\n            {err}\n            {posts}            false\n        }},\n    }};");
 +        } else {
 +            if ok.is_empty() {
 +                let _ = writeln!(checks, "    {fname}({});", pass.join(", "));
@@ -1132,7 +1239,7 @@ index 00000000..89c961eb
 +                let _ = writeln!(checks, "    let v = {fname}({});", pass.join(", "));
 +                let _ = writeln!(checks, "    {ok}");
 +            }
-+            let _ = writeln!(checks, "    let did_return = true;");
++            let _ = writeln!(checks, "    {posts}    let did_return = true;");
 +        }
 +        let _ = writeln!(checks, "    matches(in text, in ix, c, did_return, in got.as_slice())\n}}\n");
 +    }
@@ -1304,6 +1411,9 @@ index 00000000..89c961eb
 +    let _ = writeln!(out, "\nfn golden() -> Str {{\n    include_str(\"data/{data_name}\")\n}}\n");
 +    out.push_str("fn word_at(in w: Slice[u64], i: u64) -> u64 {\n    match w.try_get(i) {\n        Option::Some(v) => v,\n        Option::None => 0,\n    }\n}\n\n");
 +    out.push_str("fn next_word(in w: Slice[u64], inout at: u64) -> u64 {\n    let v = word_at(in w, at);\n    at = wrapping_add(at, 1);\n    v\n}\n\n");
++    if need.separator {
++        out.push_str("// A separator between the tokens of a result.\nconst TOKEN_SEPARATOR: u8 = 32;\n\nfn push_separator(inout got: ChunkSeq[u8]) {\n    if got.len() != 0 {\n        got.push(TOKEN_SEPARATOR);\n    }\n}\n\n");
++    }
 +    if need.size {
 +        out.push_str("fn size_of_word(v: u64) -> usize {\n    handle Fail[RuntimeError] in {\n        narrow_usize(v)\n    } with {\n        return n => n,\n        raise(_, _) => 0,\n    }\n}\n\n");
 +    }
@@ -1358,7 +1468,7 @@ index 00000000..89c961eb
 +    eprintln!("vesper-glue: {} functions replayed, {} types", funcs.len(), used.len());
 +}
 diff --git a/crates/vesper-port-harness/src/lib.rs b/crates/vesper-port-harness/src/lib.rs
-index 74878a0b..b1ad8edb 100644
+index 74878a0b..7b160ec5 100644
 --- a/crates/vesper-port-harness/src/lib.rs
 +++ b/crates/vesper-port-harness/src/lib.rs
 @@ -55,6 +55,7 @@ use std::path::{Path, PathBuf};
@@ -1369,13 +1479,16 @@ index 74878a0b..b1ad8edb 100644
  pub mod stage2;
  
  /// Set to `1` to rewrite a stale committed binding instead of failing.
-@@ -421,7 +422,13 @@ impl Port {
+@@ -421,7 +422,16 @@ impl Port {
                  Some(generated) => {
                      let expected = std::fs::read_to_string(&generated)
                          .map_err(|e| format!("{}: {e}", generated.display()))?;
 -                    check_binding(&path, &expected)?;
-+                    if std::env::var_os("VESPER_PORT_RECORD").is_some() {
-+                        let instrumented = record::instrument_binding(&self.library, &expected)?;
++                    if std::env::var("VESPER_PORT_RECORD").is_ok_and(|v| v == self.library) {
++                        let (instrumented, unsupported) = record::instrument_lenient(&self.library, &expected);
++                        if !unsupported.is_empty() {
++                            println!("cargo:warning=not recorded: {}", unsupported.join(", "));
++                        }
 +                        std::fs::write(&path, instrumented)
 +                            .map_err(|e| format!("{}: {e}", path.display()))?;
 +                    } else {
@@ -1386,10 +1499,10 @@ index 74878a0b..b1ad8edb 100644
                      "cargo:warning={} was not checked: {OBJECT_ENV} is set without {GENERATED_BINDING_ENV}",
 diff --git a/crates/vesper-port-harness/src/record.rs b/crates/vesper-port-harness/src/record.rs
 new file mode 100644
-index 00000000..3540fe43
+index 00000000..354443f2
 --- /dev/null
 +++ b/crates/vesper-port-harness/src/record.rs
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,237 @@
 +//! Golden recording (used only at the `rust-compiler-final` tag): rewrites a
 +//! generated binding so that each `pub fn` reports its call to
 +//! `vesper_port_abi::record`. Handles the flat export ABI: scalars and
@@ -1403,6 +1516,14 @@ index 00000000..3540fe43
 +/// A kind of value the recorder knows.
 +enum Kind {
 +    Abi,
++    /// `&mut T`: recorded before and after the call.
++    MutAbi,
++    /// `&T`.
++    RefAbi,
++    /// `&mut [u8]`.
++    MutBytes,
++    /// `&mut [T]`.
++    MutSlice,
 +    Str,
 +    Bytes,
 +    Slice,
@@ -1450,8 +1571,28 @@ index 00000000..3540fe43
 +    parts
 +}
 +
-+fn arg_kind(ty: &str) -> Option<Kind> {
++fn arg_kind(ty: &str, handles: &[String]) -> Option<Kind> {
 +    let ty = ty.trim();
++    // `repr::` mirrors are raw words, not `Abi` values.
++    if ty.contains("repr::") {
++        return None;
++    }
++    if let Some(inner) = ty.strip_prefix("&mut ") {
++        let inner = inner.trim();
++        return Some(match inner {
++            "[u8]" => Kind::MutBytes,
++            _ if inner.starts_with('[') && inner.ends_with(']') => Kind::MutSlice,
++            _ if handles.iter().any(|h| h == inner) => return None,
++            _ if inner.contains('\'') || inner.contains("dyn ") || inner.contains("impl ") => return None,
++            _ => Kind::MutAbi,
++        });
++    }
++    if let Some(inner) = ty.strip_prefix('&') {
++        let inner = inner.trim();
++        if !inner.starts_with('[') && inner != "str" && inner != "String" && !handles.iter().any(|h| h == inner) && !inner.contains('\'') && !inner.contains("dyn ") {
++            return Some(Kind::RefAbi);
++        }
++    }
 +    Some(match ty {
 +        "&str" | "&String" => Kind::Str,
 +        "&[u8]" => Kind::Bytes,
@@ -1464,6 +1605,9 @@ index 00000000..3540fe43
 +
 +fn result_kind(ty: &str) -> Option<Kind> {
 +    let ty = ty.trim();
++    if ty.contains("repr::") {
++        return None;
++    }
 +    Some(match ty {
 +        "()" => Kind::Unit,
 +        "String" => Kind::String,
@@ -1484,10 +1628,30 @@ index 00000000..3540fe43
 +    }
 +}
 +
-+/// Rewrites `binding` so every `pub fn` records its call for `library`.
++/// Rewrites `binding` so every `pub fn` records its call for `library`; an
++/// error lists the functions it cannot record.
 +pub fn instrument_binding(library: &str, binding: &str) -> Result<String, String> {
++    let (out, unsupported) = instrument_lenient(library, binding);
++    if unsupported.is_empty() {
++        Ok(out)
++    } else {
++        Err(format!("unsupported for recording: {}", unsupported.join(", ")))
++    }
++}
++
++/// The same rewrite, which leaves a function it cannot record as it is and
++/// returns the names of those.
++pub fn instrument_lenient(library: &str, binding: &str) -> (String, Vec<String>) {
 +    let mut out = String::new();
 +    let mut unsupported = Vec::new();
++    // The owned handle types of the binding (a struct of `words: [u64; N]`).
++    let lines: Vec<&str> = binding.lines().collect();
++    let handles: Vec<String> = lines
++        .windows(2)
++        .filter(|w| w[1].trim_start().starts_with("words: [u64;"))
++        .filter_map(|w| w[0].trim().strip_prefix("pub struct ").map(|r| r.trim_end_matches('{').trim().to_string()))
++        .collect();
++    let mut after = String::new();
 +    for line in binding.split_inclusive('\n') {
 +        let Some(rest) = line.strip_prefix("pub fn ") else {
 +            out.push_str(line);
@@ -1510,6 +1674,7 @@ index 00000000..3540fe43
 +        let ret = tail.strip_prefix("->").map(str::trim).unwrap_or("()");
 +        let params = split_top(&rest[open + 1..close]);
 +        let mut calls = String::new();
++        after.clear();
 +        let mut names = Vec::new();
 +        let mut ok = !name.contains('<');
 +        for param in &params {
@@ -1519,8 +1684,21 @@ index 00000000..3540fe43
 +            };
 +            let pname = pname.trim();
 +            names.push(pname.to_string());
-+            match arg_kind(pty) {
++            match arg_kind(pty, &handles) {
 +                Some(Kind::Abi) => calls.push_str(&format!("    __rec.abi(&{pname});\n")),
++                Some(Kind::RefAbi) => calls.push_str(&format!("    __rec.abi({pname});\n")),
++                Some(Kind::MutAbi) => {
++                    calls.push_str(&format!("    __rec.abi(&*{pname});\n"));
++                    after.push_str(&format!("    __rec.after_abi(&*{pname});\n"));
++                }
++                Some(Kind::MutBytes) => {
++                    calls.push_str(&format!("    __rec.bytes(&*{pname});\n"));
++                    after.push_str(&format!("    __rec.after_bytes(&*{pname});\n"));
++                }
++                Some(Kind::MutSlice) => {
++                    calls.push_str(&format!("    __rec.slice(&*{pname});\n"));
++                    after.push_str(&format!("    __rec.after_slice(&*{pname});\n"));
++                }
 +                Some(Kind::Str) => calls.push_str(&format!("    __rec.str({pname});\n")),
 +                Some(Kind::Bytes) => calls.push_str(&format!("    __rec.bytes({pname});\n")),
 +                Some(Kind::Slice) => calls.push_str(&format!("    __rec.slice({pname});\n")),
@@ -1555,14 +1733,10 @@ index 00000000..3540fe43
 +        }
 +        let signature = format!("({}) -> {ret}", rest[open + 1..close].trim());
 +        out.push_str(&format!(
-+            "pub fn {name}{signature} {{\n    let mut __rec = vesper_port_abi::record::begin(\"{library}\", \"{name}\");\n{calls}    let __out = {name}_recorded({});\n{result}    __out\n}}\n\nfn {name}_recorded{}",
++            "pub fn {name}{signature} {{\n    let mut __rec = vesper_port_abi::record::begin(\"{library}\", \"{name}\");\n{calls}    let __out = {name}_recorded({});\n{after}{result}    __out\n}}\n\nfn {name}_recorded{}",
 +            names.join(", "),
 +            &rest[open..]
 +        ));
 +    }
-+    if unsupported.is_empty() {
-+        Ok(out)
-+    } else {
-+        Err(format!("unsupported for recording: {}", unsupported.join(", ")))
-+    }
++    (out, unsupported)
 +}
