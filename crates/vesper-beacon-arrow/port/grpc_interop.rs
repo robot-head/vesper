@@ -329,6 +329,40 @@ fn bidirectional_server_routes_messages_and_drains_before_trailers() {
 }
 
 #[test]
+fn opening_dynamic_entries_before_settings_ack() {
+    const FRAME_HEADER: usize = 9;
+    const LENGTH_BYTES: usize = 3;
+    const ZERO_UPDATE: u8 = 0x20;
+    const NEWEST: u8 = 0xbe;
+    const MISSING: u8 = 0xbf;
+    for (index, expected) in [(NEWEST, OK), (MISSING, BAD_HEADERS)] {
+        let mut server = Call::listen(MAX_MESSAGE);
+        let mut client = Call::new(MAX_MESSAGE);
+        assert_eq!(server.feed(&client.drain()), OK);
+        assert_eq!(client.feed(&server.drain()), OK);
+        let ack = client.drain();
+        assert_eq!(client.start(HOST.as_bytes(), OTLP_LOGS_PATH.as_bytes()), OK);
+        let mut wire = client.drain();
+        // Simulate a request in flight before the client saw SETTINGS.
+        assert_eq!(wire.remove(FRAME_HEADER), ZERO_UPDATE);
+        wire.extend_from_slice(b"\x40\x03x-a\x01v");
+        wire.push(index);
+        let length = u32::try_from(wire.len() - FRAME_HEADER)
+            .unwrap()
+            .to_be_bytes();
+        wire[..LENGTH_BYTES].copy_from_slice(&length[1..]);
+        assert_eq!(server.feed(&wire), expected);
+        if expected == OK {
+            assert_eq!(
+                server.as_ref().route().as_slice(),
+                OTLP_LOGS_PATH.as_bytes()
+            );
+            assert_eq!(server.feed(&ack), OK);
+        }
+    }
+}
+
+#[test]
 fn server_rejects_bad_preface_and_invalid_request_method() {
     let mut server = Call::listen(MAX_MESSAGE);
     assert_eq!(server.feed(b"PRX"), BAD_FRAME);
