@@ -26,8 +26,6 @@ const SHA512: &str = "SCRAM-SHA-512";
 const CREATE_VERSION: i64 = 4;
 const METADATA_VERSION: i64 = 8;
 const TRANSACTION_TIMEOUT_MS: i64 = 30_000;
-const TRANSACTION_COORDINATOR: i64 = 1;
-const GROUP_COORDINATOR: i64 = 0;
 
 const GROUP_SESSION_MS: i64 = 30_000;
 const GROUP_REBALANCE_MS: i64 = 30_000;
@@ -321,47 +319,6 @@ impl Connection {
         .unwrap();
     }
 
-    fn coordinator(&mut self, routes: &mut Routes, key: &[u8], kind: i64) -> i64 {
-        channel::channel_coordinator(
-            &mut self.channel,
-            routes,
-            CLIENT_ID,
-            key,
-            kind,
-            MAX_FRAME as u64,
-            START_TIMEOUT.as_millis() as u64,
-        )
-        .unwrap()
-    }
-
-    fn retry<T>(
-        &mut self,
-        routes: &mut Routes,
-        mut attempt: impl FnMut(&mut Self, &mut Routes) -> Result<T, channel::ChannelError>,
-    ) -> T {
-        let deadline = Instant::now() + START_TIMEOUT;
-        let mut delay = 0;
-        loop {
-            match attempt(self, routes) {
-                Ok(value) => return value,
-                Err(channel::ChannelError::ChannelWire {
-                    error: channel::vesper__flux_2wire__KwErr::BrokerCode { code, .. },
-                }) => {
-                    delay = channel::routes_retry(
-                        routes,
-                        false,
-                        code,
-                        Instant::now() >= deadline,
-                        delay,
-                    );
-                    assert!(delay > 0, "permanent Kafka error {code}");
-                    std::thread::sleep(Duration::from_millis(delay));
-                }
-                Err(error) => panic!("unexpected response {error:?}"),
-            }
-        }
-    }
-
     fn join(
         &mut self,
         routes: &mut Routes,
@@ -379,15 +336,16 @@ impl Connection {
             &[PARTITION],
         )
         .unwrap();
-        self.retry(routes, |conn, routes| {
-            assert_eq!(conn.coordinator(routes, topic, GROUP_COORDINATOR), node);
-            conn.channel.join(
+        self.channel
+            .join_group(
+                routes,
                 &mut member,
+                node,
                 CLIENT_ID,
                 MAX_FRAME as u64,
                 START_TIMEOUT.as_millis() as u64,
             )
-        });
+            .unwrap();
         assert_eq!(member.as_ref().owned().to_vec(), [0]);
         self.channel
             .heartbeat(&mut member, CLIENT_ID, MAX_FRAME as u64)
@@ -401,29 +359,32 @@ impl Connection {
 
     fn transactions(&mut self, routes: &mut Routes, topic: &[u8], node: i64) -> i64 {
         let member = self.join(routes, topic, node);
-        let txn = topic;
-        let mut producer = self.retry(routes, |conn, routes| {
-            assert_eq!(conn.coordinator(routes, txn, TRANSACTION_COORDINATOR), node);
-            conn.channel.init_producer(
-                true,
-                txn,
+        let mut producer = self
+            .channel
+            .init_transaction(
+                routes,
+                topic,
                 TRANSACTION_TIMEOUT_MS,
+                node,
                 CLIENT_ID,
                 MAX_FRAME as u64,
+                START_TIMEOUT.as_millis() as u64,
             )
-        });
+            .unwrap();
         let mut start = 0;
         for commit in [false, true] {
             channel::transaction_begin(&mut producer).unwrap();
-            self.retry(routes, |conn, _| {
-                conn.channel.register_partition(
+            self.channel
+                .add_partition(
+                    routes,
                     &mut producer,
                     topic,
                     PARTITION,
                     CLIENT_ID,
                     MAX_FRAME as u64,
+                    START_TIMEOUT.as_millis() as u64,
                 )
-            });
+                .unwrap();
             let value: &[u8] = if commit { b"committed" } else { b"aborted" };
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -470,25 +431,20 @@ impl Connection {
             }
             let duplicate = deliver();
             assert!(duplicate == first || duplicate == -1);
-            self.retry(routes, |conn, _| {
-                conn.channel
-                    .register_offsets(&mut producer, topic, CLIENT_ID, MAX_FRAME as u64)
-            });
-            self.retry(routes, |conn, _| {
-                conn.channel.commit_offsets(
+            self.channel
+                .finish_offsets(
+                    routes,
                     &mut producer,
                     &member,
                     topic,
                     &[topic.len() as u64, 0],
                     &[PARTITION, first + 1],
+                    commit,
                     CLIENT_ID,
                     MAX_FRAME as u64,
+                    START_TIMEOUT.as_millis() as u64,
                 )
-            });
-            self.retry(routes, |conn, _| {
-                conn.channel
-                    .end_transaction(&mut producer, commit, CLIENT_ID, MAX_FRAME as u64)
-            });
+                .unwrap();
             assert!(!producer.as_ref().active());
             let mut reply = Vec::new();
             let offsets = self

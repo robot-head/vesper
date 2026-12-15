@@ -176,6 +176,9 @@ fn coordinator_retry_obeys_budget_and_publishes_only_success() {
     const VERSION: i16 = 2;
     const LOADING: i16 = 14;
     const GROUP: u8 = 0;
+    const TRANSACTION: u8 = 1;
+    const PREVIOUS_NODE: i64 = 4;
+    const TX_TIMEOUT_MS: i64 = 30_000;
     const NODE: i32 = 7;
     const KEY: &[u8] = b"events";
     let mut endpoints = channel::endpoints_new();
@@ -192,7 +195,12 @@ fn coordinator_retry_obeys_budget_and_publishes_only_success() {
         assert_eq!(actual, discovery);
         io.write_all(frame(&mut trace)).unwrap();
         io.flush().unwrap();
-        for (id, code) in [(2_i32, LOADING), (3, LOADING), (4, 0)] {
+        for (id, code, kind) in [
+            (2_i32, LOADING, GROUP),
+            (3, LOADING, GROUP),
+            (4, 0, GROUP),
+            (5, 0, TRANSACTION),
+        ] {
             let mut expected = FIND_COORDINATOR.to_be_bytes().to_vec();
             expected.extend(VERSION.to_be_bytes());
             expected.extend(id.to_be_bytes());
@@ -200,7 +208,7 @@ fn coordinator_retry_obeys_budget_and_publishes_only_success() {
                 expected.extend((field.len() as i16).to_be_bytes());
                 expected.extend(field);
             }
-            expected.push(GROUP);
+            expected.push(kind);
             let mut len = [0; PREFIX];
             io.read_exact(&mut len).unwrap();
             assert_eq!(i32::from_be_bytes(len), expected.len() as i32);
@@ -219,7 +227,7 @@ fn coordinator_retry_obeys_budget_and_publishes_only_success() {
             io.write_all(&reply).unwrap();
             io.flush().unwrap();
         }
-        for (id, code) in [(5_i32, UNSTABLE), (6, UNSTABLE), (7, 0)] {
+        for (id, code) in [(6_i32, UNSTABLE), (7, UNSTABLE), (8, 0)] {
             let mut len = [0; PREFIX];
             io.read_exact(&mut len).unwrap();
             actual.resize(u32::from_be_bytes(len) as usize, 0);
@@ -283,6 +291,34 @@ fn coordinator_retry_obeys_budget_and_publishes_only_success() {
     .unwrap();
     assert_eq!(found, i64::from(NODE));
     assert_eq!(channel::routes_candidates(&routes), [found]);
+    // A spent budget must send nothing. A changed coordinator must stop
+    // after discovery, before InitProducerId reaches the previous node.
+    assert!(matches!(
+        session.init_transaction(
+            &mut routes,
+            KEY,
+            TX_TIMEOUT_MS,
+            PREVIOUS_NODE,
+            REPLAY_CLIENT,
+            MAX_REPLY,
+            0
+        ),
+        Err(ChannelError::ChannelTransport {
+            error: channel::vesper__flux_2pulse__SocketError::SocketTimeout
+        })
+    ));
+    assert!(matches!(
+        session.init_transaction(
+            &mut routes,
+            KEY,
+            TX_TIMEOUT_MS,
+            PREVIOUS_NODE,
+            REPLAY_CLIENT,
+            MAX_REPLY,
+            TIMEOUT_MS as u64
+        ),
+        Err(ChannelError::DiscoveryRequired)
+    ));
     let mut response = vec![1, 2, 3];
     assert!(matches!(
         session.offset_fetch(&mut routes, REPLAY_CLIENT, KEY, KEY, &[PARTITION.into()], MAX_REPLY, 0, &mut response),

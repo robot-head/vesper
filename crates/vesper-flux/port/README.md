@@ -59,16 +59,19 @@ bazel test --config=stage2-ports //crates/vesper-flux:native_kafka_interop --tes
 
 The last command requires Linux, a local JVM and `VESPER_KAFKA_HOME` pointing to Apache Kafka 4.3.2. It provisions a temporary KRaft broker on loopback. Under PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512 over TLS, the test waits for an elected leader, drops its bootstrap connection and reconnects to the advertised endpoint. Each run checks the four compression codecs, finds both coordinators, joins and syncs a group, heartbeats, initializes a transactional producer, registers partitions, retries identical batches and adds the group's offsets. It aborts one transaction and commits the next. Stable OffsetFetch and Fetch responses check the atomic visibility of offsets and records, including advancement past control batches.
 
-The Vesper channel handles JoinGroup challenges, SyncGroup, heartbeat and
-leave on the coordinator connection. It also initializes the producer,
-registers partitions and offsets, sends prepared batches, commits group
-offsets and completes transactions. OffsetFetch uses the same bounded
-broker retry policy as coordinator discovery. The channel returns metadata
+The Vesper channel refreshes the coordinator before joining a group or
+initializing a transactional producer. If the broker changes, the caller
+must reconnect. Discovery and retries share a deadline. The channel
+handles JoinGroup challenges, SyncGroup, heartbeat, leave, partition
+registration and prepared batch delivery. Keep the prepared bytes when
+retrying delivery so the partition sequence stays unchanged.
+
+For colocated coordinators, `finish_offsets` retries only the current
+step of group registration, offset commit and transaction completion.
+Transport failures propagate to the caller. OffsetFetch returns metadata
 spans into the successful response and clears stale bytes on failure.
-Keep the prepared bytes when retrying
-delivery so the partition sequence stays unchanged. The Rust test host
-chooses the coordinator connection, sequences the operations, supplies
-record timestamps and retries transient broker errors. The test kills the broker
+The Rust test host selects the connection, supplies timestamps and
+checks visibility. It kills the broker
 after the SCRAM-SHA-512 transaction, verifies that the old connection
 fails, then starts Kafka again on the same storage. The Vesper channel
 fetches committed and uncommitted records separately before and after
