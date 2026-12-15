@@ -101,6 +101,16 @@ fn verified(ok: bool) eff [Fail[LinkError]] {
     }
 }
 
+pub fn link_address(server: bool, v6: bool) -> Str {
+    if server {
+        if v6 { SERVER_V6 } else { SERVER_V4 }
+    } else if v6 {
+        CLIENT_V6
+    } else {
+        CLIENT_V4
+    }
+}
+
 fn transfer(
     inout a: Peer,
     inout b: Peer,
@@ -110,15 +120,41 @@ fn transfer(
     inout rx: Socket,
     busy: bool
 ) -> u64 eff [Ffi[XdpSys], Ffi[Atomic], Ffi[WarpUdp], Fail[DatagramError], Fail[LinkError]] {
-    let packet = a.pending.packet;
-    if !a.replay {
+    handoff(
+        inout a.pending,
+        in a.address.as_slice(),
+        in b.address.as_slice(),
+        inout b.buffer.as_slice_mut(),
+        a.replay,
+        in left,
+        in right,
+        inout tx,
+        inout rx,
+        busy
+    )
+}
+
+pub fn handoff(
+    inout pending: Pending,
+    in local: Slice[u8],
+    in remote: Slice[u8],
+    inout buffer: Slice[u8],
+    replay: bool,
+    in left: BoundSocket,
+    in right: BoundSocket,
+    inout tx: Socket,
+    inout rx: Socket,
+    busy: bool
+) -> u64 eff [Ffi[XdpSys], Ffi[Atomic], Ffi[WarpUdp], Fail[DatagramError], Fail[LinkError]] {
+    let packet = pending.packet;
+    if !replay {
         verified(flush_udp(
-            inout a.pending,
+            inout pending,
             packet.path,
             in left,
             udp_local(udp_descriptor(in right))
         ));
-        let data = match poll_udp(in right, inout b.buffer.as_slice_mut()) {
+        let data = match poll_udp(in right, inout buffer) {
             Option::Some(data) => data,
             Option::None => Fail::raise(LinkError::MissingFlight),
         };
@@ -127,47 +163,19 @@ fn transfer(
         );
         return data.size;
     }
-    let mut peer = zeros(a.address.as_slice().len());
+    let mut peer = zeros(local.len());
     if busy {
-        verified(xdp_send(
-            inout tx,
-            in a.address.as_slice(),
-            in b.address.as_slice(),
-            in BACKLOG.as_bytes()
-        ));
-        verified(
-            !flush_xdp(
-                inout a.pending,
-                packet.path,
-                inout tx,
-                in a.address.as_slice(),
-                in b.address.as_slice()
-            )
-        );
-        verified(a.pending.packet.len == packet.len && replay_forward(in tx, in rx));
-        let n = poll_xdp(
-            inout rx,
-            in b.address.as_slice(),
-            inout peer.as_slice_mut(),
-            inout b.buffer.as_slice_mut()
-        );
-        verified(b.buffer[0..n].eq(in BACKLOG.as_bytes()));
+        while xdp_complete(inout tx) {}
+        verified(xdp_send(inout tx, in local, in remote, in BACKLOG.as_bytes()));
+        verified(!flush_xdp(inout pending, packet.path, inout tx, in local, in remote));
+        verified(pending.packet.len == packet.len && replay_forward(in tx, in rx));
+        let n = poll_xdp(inout rx, in remote, inout peer.as_slice_mut(), inout buffer);
+        verified(buffer[0..n].eq(in BACKLOG.as_bytes()));
     }
-    verified(flush_xdp(
-        inout a.pending,
-        packet.path,
-        inout tx,
-        in a.address.as_slice(),
-        in b.address.as_slice()
-    ));
+    verified(flush_xdp(inout pending, packet.path, inout tx, in local, in remote));
     verified(replay_forward(in tx, in rx));
-    let n = poll_xdp(
-        inout rx,
-        in b.address.as_slice(),
-        inout peer.as_slice_mut(),
-        inout b.buffer.as_slice_mut()
-    );
-    verified(n == packet.len && peer.as_slice().eq(in a.address.as_slice()));
+    let n = poll_xdp(inout rx, in remote, inout peer.as_slice_mut(), inout buffer);
+    verified(n == packet.len && peer.as_slice().eq(in local));
     n
 }
 
@@ -686,11 +694,7 @@ pub fn scheduled(
             HISTORY
         ),
         tls: ctls,
-        address: if v6 {
-            address(in CLIENT_V6)
-        } else {
-            address(in CLIENT_V4)
-        },
+        address: address(in link_address(false, v6)),
         pending: pending_new(MTU),
         replay,
         buffer: zeros(MTU)
@@ -705,11 +709,7 @@ pub fn scheduled(
             HISTORY
         ),
         tls: stls,
-        address: if v6 {
-            address(in SERVER_V6)
-        } else {
-            address(in SERVER_V4)
-        },
+        address: address(in link_address(true, v6)),
         pending: pending_new(MTU),
         replay,
         buffer: zeros(MTU)

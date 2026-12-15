@@ -367,6 +367,14 @@ the readiness loop, clock and mapping from path IDs to addresses.
    `channel_receive`, `channel_receive_client` or `scheduled_receive_from`.
    Continue driving scheduler deadlines while waiting for I/O.
 
+For the direct HTTP/3 driver, use `prepare_h3_client` or `prepare_h3_server`
+with the connection's `PacketIo`, keys, driver and HTTP core. These helpers
+return the outstanding packet until it is flushed or discarded. Use
+`prepare_h3_datagram` to offer a new WebTransport message. It returns
+`NotReady` if a previous packet awaits transmission. A successful zero
+length means the capsule was queued on CONNECT. Resume polling the HTTP
+core to send that stream. Pass checked inbound packets to `packet_receive`.
+
 For Warp's separate raw STREAM mode use `prepare_raw` with a `RawPath`,
 its 1-RTT keys, destination CID and path ID. Flush and retry the pending
 packet as above. The application owns its raw frame dispatch and calls
@@ -394,6 +402,10 @@ UDP and separately over mapped AF_XDP replay sockets. Both paths carry
 a certificate-verified handshake and 64 protected datagram echoes. The
 mapped case starts with TX blocked and wraps the ring indices. It uses
 anonymous mappings and emulates the NIC side of the four queues.
+The HTTP/3 test uses UDP for its handshake and ticket exchanges, then
+tests HTTP and WebTransport application packets over each transport.
+For each mapped packet the test occupies the only free TX slot, checks
+that the stalled packet stays pending and delivers it after completion.
 A separate pair of raw connections shares one launch reservation and
 uses fresh test keys for 65 STREAM echoes through the same socket path.
 Each direction reserves one queued STREAM per round. The test checks
