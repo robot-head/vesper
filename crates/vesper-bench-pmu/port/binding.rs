@@ -144,6 +144,83 @@ impl Abi for WindowToken {
     }
 }
 
+/// Owned handle of a Vesper `EventTable` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_bench_pmu_EventTable_drop`.
+pub struct EventTable {
+    words: [u64; 7],
+}
+
+impl EventTable {
+    /// # Safety
+    /// `words` must hold a `EventTable` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 7];
+        owned.copy_from_slice(&words[..7]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> EventTableRef<'_> {
+        EventTableRef { words: &self.words }
+    }
+}
+
+impl Drop for EventTable {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_bench_pmu_EventTable_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for EventTable {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("EventTable { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for EventTable {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for EventTable {}
+
+/// A borrowed view of a Vesper `EventTable` value, read in place.
+#[derive(Clone, Copy)]
+pub struct EventTableRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> EventTableRef<'a> {
+    pub fn names(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[0]) }
+    }
+    pub fn name_ends(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[1]) }
+    }
+    pub fn words(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[2]) }
+    }
+    pub fn range_ends(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[3]) }
+    }
+    pub fn lows(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[4]) }
+    }
+    pub fn highs(&self) -> vesper_port_abi::SeqRef<'a, u32> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[5]) }
+    }
+    pub fn scratch(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[6]) }
+    }
+}
+
 /// `#[repr(C)]` mirrors of the library's copy structs in the Vesper word
 /// layout (export ABI v3): `in`/`inout` parameters and slices of them are
 /// lent to Vesper in place.
@@ -518,6 +595,7 @@ unsafe extern "C" {
     fn vesper_bench_pmu_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_bench_pmu_seq_free(seq: i64) -> i64;
     fn vesper_bench_pmu_live_allocations() -> i64;
+    fn vesper_bench_pmu_EventTable_drop(value: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_after(result: *mut u64, state: *mut u64, token: *mut u64, owner: i64, end: i64, readable: i64, scheduled: i64, cycles: i64, instructions: i64) -> i64;
     fn vesper_bench_pmu_pmu_alias(event: i64, index: i64, dst: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_alias_request(result: *mut u64, event: i64, devices: i64, ordinal: i64, dst: *mut u64) -> i64;
@@ -533,6 +611,9 @@ unsafe extern "C" {
     fn vesper_bench_pmu_pmu_parse_event(result: *mut u64, name: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_parse_format(result: *mut u64, text: *mut u64, out_ranges: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_place_bits(result: *mut u64, ranges: *mut u64, value: i64) -> i64;
+    fn vesper_bench_pmu_pmu_table_add(table: *mut u64, name: *mut u64, text: *mut u64) -> i64;
+    fn vesper_bench_pmu_pmu_table_encode(result: *mut u64, table: *mut u64, text: *mut u64) -> i64;
+    fn vesper_bench_pmu_pmu_table_new(result: *mut u64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `bench_pmu`.
@@ -690,4 +771,33 @@ pub fn pmu_place_bits(ranges: &[u64], value: u64) -> repr::PlaceBitsResult {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(ranges, |view_ranges| unsafe { vesper_bench_pmu_pmu_place_bits(result.as_mut_ptr(), view_ranges, value as i64) });
     vesper_port_abi::mirror_from_words::<repr::PlaceBitsResult>(&result[0..])
+}
+
+/// Calls `pmu_table_add` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_table_add`).
+pub fn pmu_table_add(table: &mut EventTable, name: &[u8], text: &[u8]) -> u32 {
+    // SAFETY: `vesper_bench_pmu_pmu_table_add` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(name, |view_name| vesper_port_abi::with_slice(text, |view_text| unsafe { vesper_bench_pmu_pmu_table_add(table.words.as_mut_ptr(), view_name, view_text) }));
+    raw as u32
+}
+
+/// Calls `pmu_table_encode` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_table_encode`).
+pub fn pmu_table_encode(table: &EventTable, text: &[u8]) -> repr::EventWords {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_bench_pmu_pmu_table_encode` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(text, |view_text| unsafe { vesper_bench_pmu_pmu_table_encode(result.as_mut_ptr(), table.words.as_ptr().cast_mut(), view_text) });
+    vesper_port_abi::mirror_from_words::<repr::EventWords>(&result[0..])
+}
+
+/// Calls `pmu_table_new` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_table_new`).
+pub fn pmu_table_new() -> EventTable {
+    let mut result = [0u64; 7];
+    // SAFETY: `vesper_bench_pmu_pmu_table_new` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_pmu_table_new(result.as_mut_ptr()) };
+    unsafe { EventTable::from_words(&result[0..]) }
 }
