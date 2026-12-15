@@ -81,4 +81,90 @@ theorem linked_sequence (s : Scope) (callers : List UInt64 → Caller)
         (finish (arena s.limit.toNat)) cursor.toNat) := by
   rw [linked_run, dynamic_sequence s cursor jobs positive]
 
+/-- A first refusal records just the successful prefix and the request
+that stopped it. The test uses unbounded arithmetic on the source words. -/
+inductive FirstRefusal (s : Scope) :
+    UInt64 → Schedule Program → List ArenaBump → UInt64 → Allocation → Prop where
+  | here (reason : a.alignment = 0 ∨ s.limit.toNat < a.address p.toNat + a.bytes.toNat) :
+      FirstRefusal s p (.alloc a next) [] p a
+  | step (ok : check_arena_bump (s.request p a) b = true)
+      (rest : FirstRefusal s b.next (next b.address.toNat) bs last denied) :
+      FirstRefusal s p (.alloc a next) (b :: bs) last denied
+
+theorem linked_refusal (s : Scope) (p : UInt64) (a : Allocation) (caller : Caller) :
+    callLinked p a.bytes s.limit a.alignment caller = some none ↔
+      a.alignment = 0 ∨ s.limit.toNat < a.address p.toNat + a.bytes.toNat := by
+  let r := s.request p a
+  rw [linked_dispatch]
+  change some (dispatch_arena r.cursor r.bytes r.limit r.alignment) = _ ↔ _
+  rw [dispatch_exact]
+  simp only [candidate_exact, Scope.request, r, Allocation.address]
+  by_cases zero : a.alignment = 0
+  · simp [zero]
+  · simp only [zero, false_or]
+    split <;> simp_all <;> omega
+
+theorem prefix_layout {s : Scope} {p last : UInt64} {jobs : Schedule Program}
+    {bs : List ArenaBump} {denied : Allocation}
+    (halt : FirstRefusal s p jobs bs last denied) :
+    p.toNat + (bs.map fun b => b.work.toNat).sum = last.toNat ∧
+    (∀ b ∈ bs, p ≤ b.address ∧ b.address ≤ b.next ∧ b.next ≤ s.limit) ∧
+    bs.Pairwise (fun first second => first.next ≤ second.address) ∧
+    (∀ caller, callLinked last denied.bytes s.limit denied.alignment caller = some none) := by
+  induction halt with
+  | here reason => simp [linked_refusal s, reason]
+  | @step p a b next bs last denied ok rest ih =>
+    obtain ⟨work, bounds, apart, refusal⟩ := ih
+    obtain ⟨_, _, _, addr, state, cost, limit⟩ := (check_exact _ _).mp ok
+    simp only [Scope.request] at addr state cost limit
+    have lo : p ≤ b.address := UInt64.le_iff_toNat_le.mpr (by omega)
+    have hi : b.address ≤ b.next := UInt64.le_iff_toNat_le.mpr (by omega)
+    refine ⟨?_, ?_, List.pairwise_cons.mpr ⟨?_, apart⟩, refusal⟩
+    · simp only [List.map_cons, List.sum_cons]
+      omega
+    · intro x hx
+      rcases List.mem_cons.mp hx with rfl | h
+      · exact ⟨lo, hi, UInt64.le_iff_toNat_le.mpr limit⟩
+      · obtain ⟨later, inside⟩ := bounds x h
+        exact ⟨UInt64.le_iff_toNat_le.mpr (Nat.le_trans (UInt64.le_iff_toNat_le.mp lo)
+          (Nat.le_trans (UInt64.le_iff_toNat_le.mp hi) (UInt64.le_iff_toNat_le.mp later))), inside⟩
+    · exact fun x hx => (bounds x hx).1
+
+theorem linked_total (s : Scope) (callers : List UInt64 → Caller) (history : List UInt64)
+    (p : UInt64) (jobs : Schedule Program) :
+    ∃ bs last,
+      (∃ body, Selected s p jobs bs last body ∧
+        linkedRun s callers history p jobs =
+          some (charge (bs.map fun b => b.work.toNat).sum
+            (viaPrelude (arena s.limit.toNat) body (finish (arena s.limit.toNat)) last.toNat))) ∨
+      (∃ denied, FirstRefusal s p jobs bs last denied ∧
+        linkedRun s callers history p jobs =
+          some ⟨(.value s.limit.toNat, last.toNat), (bs.map fun b => b.work.toNat).sum⟩) := by
+  induction jobs generalizing p history with
+  | done body => exact ⟨[], p, .inl ⟨body, .done, by simp [linkedRun, charge]⟩⟩
+  | alloc a next ih =>
+    let r := s.request p a
+    let b := arena_candidate r
+    have reply := (linked_dispatch p a.bytes s.limit a.alignment (callers history)).trans
+      (congrArg some (dispatch_exact r))
+    by_cases accept : check_arena_bump r b = true
+    · rw [ite_eq_left accept] at reply
+      obtain ⟨bs, last, outcome⟩ := ih b.address.toNat (b.address :: history) b.next
+      refine ⟨b :: bs, last, ?_⟩
+      rcases outcome with ⟨body, selected, eq⟩ | ⟨denied, halt, eq⟩
+      · left
+        refine ⟨body, .step accept selected, ?_⟩
+        rw [linkedRun, reply]
+        simp only [b] at eq
+        simp [eq, b, charge, Nat.add_assoc]
+      · right
+        refine ⟨denied, .step accept halt, ?_⟩
+        rw [linkedRun, reply]
+        simp only [b] at eq
+        simp [eq, b, charge]
+    · rw [ite_eq_right accept] at reply
+      refine ⟨[], p, .inr ⟨a, .here ((linked_refusal s p a _).mp reply), ?_⟩⟩
+      rw [linkedRun, reply]
+      rfl
+
 end Vesper.ArenaCorrespondence

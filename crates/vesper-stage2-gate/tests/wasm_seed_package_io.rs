@@ -9446,6 +9446,46 @@ pub fn main() -> u64 { call(42) }
 }
 
 #[test]
+fn stage2_editor_guard_counts_effect_grade_terms() {
+    const STEM: &str = "editor-grade-terms";
+    const PROBE: &str = r#"
+use @vesper/editor-guard::{ast_trip, editor_limits, trip_message};
+
+fn fits(in source: Str, size: u64) -> bool {
+    let mut limits = editor_limits();
+    limits.printed_type_bytes = size;
+    if ast_trip(in source, in limits) != 0 {
+        return false;
+    }
+    limits.printed_type_bytes = size -% 1;
+    let trip = ast_trip(in source, in limits);
+    trip_message(trip).as_bytes().eq(in "analysis printed type budget exceeded".as_bytes())
+}
+
+pub fn main() -> u64 {
+    if CASES { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let cases = [0, 9, 10, u128::from(u64::MAX) + 1, u128::MAX]
+            .map(|value| {
+                let prefix = "fn f() eff [IoReap @<= ";
+                let start = prefix.len();
+                let end = start + value.to_string().len();
+                let literal = if value > i128::MAX as u128 { "WideInt" } else { "Int" };
+                let rendered = format!(
+                    "$effect_grade_bounded[Expr(Expr {{ kind: Literal({literal}({value})), span: {start}..{end} }})]"
+                );
+                format!(r#"fits(in "{prefix}{value}] {{}}", {})"#, rendered.len())
+            })
+            .join(" && ");
+        let package = manifest(STEM, &[], &["editor-guard"]);
+        let component = build(STEM, &package, &PROBE.replace("CASES", &cases)).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
 fn stage2_macro_parameters_skip_out_and_escrow() {
     const STEM: &str = "macro-pass-markers";
     const PROBE: &str = r#"

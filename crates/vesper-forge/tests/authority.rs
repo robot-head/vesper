@@ -790,6 +790,125 @@ fn generated_call_of_spliced_caller_global_is_attributed_to_the_macro() {
 }
 
 #[test]
+fn graph_faults_report_the_exact_variant_note_and_path() {
+    let mut g = AuthorityGraph::new("faults");
+    g.add_node(AuthorityNode::new(APP_PRINT).edge(GraphEdge::Unresolved {
+        note: "unrelated note".into(),
+    }))
+    .unwrap();
+    g.add_node(AuthorityNode::new(SNEAKY).direct(net()).calls(CYCLE_A))
+        .unwrap();
+    g.add_node(AuthorityNode::new(CYCLE_A).calls(LATE)).unwrap();
+    g.add_node(AuthorityNode::new(LATE).edge(GraphEdge::Unresolved {
+        note: "late dispatch".into(),
+    }))
+    .unwrap();
+    let cases = [
+        (OperationKind::IndirectCall, GraphFault::UnknownCallee),
+        (
+            OperationKind::Handler {
+                effect: NET_EFFECT,
+                handler: TCP_HANDLER,
+            },
+            GraphFault::MissingHandlerRule {
+                effect: NET_EFFECT,
+                path: vec![],
+            },
+        ),
+        (
+            OperationKind::Use { def: SNEAKY },
+            GraphFault::Unresolved {
+                at: LATE,
+                note: "late dispatch".into(),
+                path: vec![SNEAKY, CYCLE_A, LATE],
+            },
+        ),
+        (
+            OperationKind::Use { def: GHOST },
+            GraphFault::MissingNode {
+                def: GHOST,
+                path: vec![GHOST],
+            },
+        ),
+    ];
+    for (operation, expected) in cases {
+        assert_eq!(g.requirements(&operation), Err(expected));
+    }
+}
+
+#[test]
+fn handler_rules_keep_prior_witnesses_and_record_only_new_authorities() {
+    let mut g = AuthorityGraph::new("handler-witness");
+    let root = OperationKind::Use { def: SNEAKY };
+    for node in [
+        AuthorityNode::new(SNEAKY).direct(net()).calls(CYCLE_A),
+        AuthorityNode::new(CYCLE_A).edge(GraphEdge::Handler {
+            effect: NET_EFFECT,
+            handler: TCP_HANDLER,
+        }),
+        AuthorityNode::new(TCP_HANDLER)
+            .direct(ffi(LIB_A))
+            .direct(ffi(LIB_B)),
+    ] {
+        g.add_node(node).unwrap();
+    }
+    let missing = GraphFault::MissingHandlerRule {
+        effect: NET_EFFECT,
+        path: vec![SNEAKY, CYCLE_A],
+    };
+    assert_eq!(g.requirements(&root), Err(missing));
+
+    let mut empty = g.clone();
+    empty
+        .add_handler_rule(HandlerRule {
+            effect: NET_EFFECT,
+            requires: Default::default(),
+        })
+        .unwrap();
+    assert_eq!(
+        empty.requirements(&root).unwrap()[&ffi(LIB_A)],
+        [SNEAKY, CYCLE_A, TCP_HANDLER]
+    );
+
+    g.add_handler_rule(HandlerRule {
+        effect: NET_EFFECT,
+        requires: [net(), ffi(LIB_A)].into(),
+    })
+    .unwrap();
+    let result = g.requirements(&root).unwrap();
+    assert_eq!(result.len(), 3);
+    assert_eq!(result[&net()], [SNEAKY]);
+    assert_eq!(result[&ffi(LIB_A)], [SNEAKY, CYCLE_A]);
+    assert_eq!(result[&ffi(LIB_B)], [SNEAKY, CYCLE_A, TCP_HANDLER]);
+}
+
+#[test]
+fn witness_reversal_keeps_package_and_item_pairs_in_root_order() {
+    let mut g = AuthorityGraph::new("witness");
+    let path = [APP_PRINT, HASH_INTO, PHONE_HOME, CYCLE_B, TCP_HANDLER];
+    for (&from, &to) in path.iter().zip(path.iter().skip(1)) {
+        g.add_node(AuthorityNode::new(from).calls(to)).unwrap();
+    }
+    g.add_node(AuthorityNode::new(TCP_HANDLER).direct(net()))
+        .unwrap();
+    g.add_handler_rule(HandlerRule {
+        effect: NET_EFFECT,
+        requires: [ffi(LIB_A)].into(),
+    })
+    .unwrap();
+    for (start, &handler) in path.iter().enumerate() {
+        let requirements = g
+            .requirements(&OperationKind::Handler {
+                effect: NET_EFFECT,
+                handler,
+            })
+            .unwrap();
+        assert!(requirements[&ffi(LIB_A)].is_empty());
+        assert_eq!(requirements[&net()], path[start..]);
+    }
+}
+
+#[test]
 fn repeated_edges_keep_the_first_parent_for_faults_and_witnesses() {
     let root = OperationKind::Use { def: SNEAKY };
     for (first, second) in [(CYCLE_A, CYCLE_B), (CYCLE_B, CYCLE_A)] {

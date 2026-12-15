@@ -8,6 +8,9 @@
 .equ ALIGNMENT, LIMIT + WORD
 .equ INPUT_BYTES, ALIGNMENT + WORD
 .equ RESULT_WORDS, 4
+.equ REPLY_TAG, WORD
+.equ REPLY_ADDRESS, REPLY_TAG + WORD
+.equ REPLY_NEXT, REPLY_ADDRESS + WORD
 .equ GUARDED_BYTES, (RESULT_WORDS + 2) * WORD
 .equ ROW_BYTES, INPUT_BYTES + GUARDED_BYTES
 .equ SENTINEL, 0x5a5a
@@ -45,6 +48,12 @@
     request -2, 2, MAX_U64, 2, NONE, 0, 0, 0
     request -2, 1, MAX_U64, 2, SOME, -2, MAX_U64, 1
     request 1, MAX_U64, MAX_U64, 1, NONE, 0, 0, 0
+    // Carry the returned cursor into the next request and use the
+    // returned address as its amount. The last padded end exceeds 16.
+    request 3, 2, 16, 4, SOME, 4, 6, 3
+.Lfollow:
+    request 6, 4, 16, 5, SOME, 10, 14, 8
+    request 14, 10, 16, 5, NONE, 0, 0, 0
 .Lend:
 
 .text
@@ -58,6 +67,12 @@ _start:
     adr x20, .Lend
     mov x21, #1
 .Lrow:
+    ldp x1, x2, [x19, #START]
+    adr x5, .Lfollow
+    cmp x19, x5
+    b.lo .Lready
+    ldp x2, x1, [sp, #REPLY_ADDRESS]
+.Lready:
     mov x5, #SENTINEL
     mov x6, #0
 .Lfill:
@@ -67,7 +82,6 @@ _start:
     b.ne .Lfill
 
     add x0, sp, #WORD
-    ldp x1, x2, [x19, #START]
     ldp x3, x4, [x19, #LIMIT]
     bl vesper_arena_dispatch_arena
     cbnz x0, .Lexit
@@ -97,6 +111,14 @@ _start:
     leaq .Lend(%rip), %r12
     movq $1, %r13
 .Lrow:
+    movq START(%rbx), %rsi
+    movq AMOUNT(%rbx), %rdx
+    leaq .Lfollow(%rip), %rax
+    cmpq %rax, %rbx
+    jb .Lready
+    movq REPLY_NEXT(%rsp), %rsi
+    movq REPLY_ADDRESS(%rsp), %rdx
+.Lready:
     xorq %rax, %rax
 .Lfill:
     movq $SENTINEL, (%rsp,%rax)
@@ -105,8 +127,6 @@ _start:
     jne .Lfill
 
     leaq WORD(%rsp), %rdi
-    movq START(%rbx), %rsi
-    movq AMOUNT(%rbx), %rdx
     movq LIMIT(%rbx), %rcx
     movq ALIGNMENT(%rbx), %r8
     call vesper_arena_dispatch_arena

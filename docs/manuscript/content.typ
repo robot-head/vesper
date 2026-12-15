@@ -1715,6 +1715,12 @@ The same lookup searches node, rule and visited tables. A definition matches onl
 
 The first visit assigns a queue position and a parent together. A later visit changes neither. Starting from cleared scratch space, the extracted insertion routine visits each reachable definition once when supplied all its successors in queue order. The proof requires a finite set containing the root and all targets, with room below the absence marker for every index. It leaves open the correspondence between the supplied successors and the edge reader, including when a fault stops traversal.
 
+To recover a witness, Forge follows parent indices back to the root. It reverses the package and item columns separately. The path proof shows that these columns describe the same walk in root-first order. Each successive pair of definitions follows a graph edge.
+
+When a handler rule is missing, the collector returns failure without changing its records. An empty rule succeeds. For a present rule, it adds the authorities of the first matching row in order. Repeated authorities keep their original witnesses. A new authority records the current path, its offset and its length.
+
+On success Forge writes the authority count and then the records in collection order. Each record contains the authority, its path length and the package and item for each step. The gate reads these records to check permissions and include the witness in any rejection. A graph fault instead carries the information for its particular case, including the note index on an unresolved edge.
+
 The gate writes declaration records before walking the operation directory. An operation with no expansion origins gets a source marker. A failed graph lookup adds a fault record and processing continues with the next operation. A successful lookup leads to the authority checks and an audit listing the collected keys. The proof of this sequence assumes correct tables, requirement lookups that stabilize with sufficient fuel, and valid encodings of successful responses. It does not establish that the graph captures every reachable effect.
 
 The component host accounts for all linear memories in a store together and keeps a separate total for table elements. When one allocation grows, the host replaces its previous charge. The extracted `policy_growth` check rejects a sum that would wrap around, even when the configured limit is the largest machine word. This proof assumes that the host supplies the actual sizes and accounts for each allocation.
@@ -14247,6 +14253,8 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The extracted linear operation agrees with the bump check for arbitrary machine words. Folding the operation over address-dependent requests with positive alignments preserves the modeled result, cursor and charge through exhaustion.],
   [#_evidence("ArenaCorrespondence", "pattern_exact", "matched_source", "install_exact", "installed_source", "installed_work", "reader_exact", "installed_tree", "sites_exact", "installed_clause")],
   [From the operation clause the extracted reader checks the binder positions, branch, tail block, arguments and expression edges. Given the AST accessors, operator names and decoded literals, a successful rewrite has the same address, cursor and byte charge as the guarded operation.],
+  [#_evidence("ArenaCorrespondence", "linked_refusal", "prefix_layout", "linked_total")],
+  [On either target, an allocation fails exactly when its alignment is zero or its padded end exceeds capacity in unbounded arithmetic. For every finite schedule, the linked calls either complete or stop at the first such request. The failed call leaves the cursor unchanged. The earlier reservations are disjoint and their total charge equals the cursor advance.],
   [#_evidence("ArenaCorrespondence", "linked_dispatch", "linked_run", "linked_sequence")],
   [Decoding either linked result at each request preserves the handler result, cursor and charge along finite schedules with positive alignments. The next request can depend on all earlier addresses.],
   [#_evidence("ArenaCorrespondence", "unwrap_exact", "index_widen", "row_exact", "value_exact", "span_exact", "triple_exact", "u64_name_exact", "marker_exact", "suffix_exact")],
@@ -14383,6 +14391,12 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The emitted byte-order-mark and shebang checks leave both operators to punctuation handling. Profile-specific error recovery preserves both token kinds.],
   [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "symbol_write", "pair_writes", "dispatch_pair", "lexer_registration", chapter: 1)],
   [At a reached source offset the classified and raw paths both give the source range for `<=` or non-assignment `+%`. Composing that range with registration requires two successful token writes, aligned columns and sufficient space. Given the original string in memory, the emitted view addresses exactly the registered bytes. Deriving the cursor from the outer loop and checking the linked instructions remain open.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "observed_exact", "entered", "cursor_stop", "cursor_eof", chapter: 1)],
+  [The loop projection uses the emitted initializers and EOF write. Both unfolded readers converge to the same input as the fuelized definitions for every cursor in a source smaller than $2^32$ bytes.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "cursor_frame", "cursor_guards", "columns_step", "operator_at", "narrow_back", "prior_row", "cursor_step", chapter: 1)],
+  [The token and diagnostic limits exclude the corresponding failure paths. On a successful step, columns stay aligned and a later write closes the preceding range without changing earlier ones.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "cursor_pass", "cursor_trace", "cursor_reached", "completed_row", "completed_registration", chapter: 1)],
+  [For each non-EOF row in a successful finite pass of the projected control flow, its recorded start witnesses an actual cursor visit. At a `<=` or non-assignment `+%` start the final kind, range, addressed bytes and registration agree. The projection checks the emitted control flow in both optimization modes and permits arbitrary unrelated scanner results, diagnostic counts and identifier payloads. It does not prove those recognizers, whole-lexer termination, the IR decoder or subsequent parser decisions.],
   [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "settles_unique", "word_eq", "byte_suffix", "word_suffix", "spells_exact", "hash_total", chapter: 1)],
   [With valid offsets and enough index width for the next eight-byte read, hashing terminates and the word and byte comparisons test the exact UTF-8 slice. Opening the emitted loops at arbitrary depth gives the same eventual result as their fuel companions, independently of the values supplied at depth zero.],
   [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "widen_nat", "probe_empty", "probe_item", "hit_named", "lookup_finish", "lookup_complete", "lookup_missing", chapter: 1)],
@@ -14422,7 +14436,13 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [#_evidence("ArenaCorrespondence", "solver_binding", "solver_dispatch", "solver_outcome")],
   [The first-order search branch checks the candidate before calling the graph builder. It decodes exactly the selected plan. The fuel program distinguishes exhaustion from completed rejection.],
   [#_evidence("ArenaCorrespondence", "bound_proposal", "emitted_result", "solver_history")],
-  [With the emitted search and a sufficient lookup depth, every successful visit in the traversal has a successful first-order proposal on that visit's request. The selected plan agrees with the linked allocator under its ABI assumptions. This leaves termination of the search and equivalence to the shipped optimizer open.],
+  [With the emitted search and a sufficient lookup depth, every successful visit in the traversal has a successful first-order proposal on that visit's request. The selected plan agrees with the linked allocator under its ABI assumptions. This traversal takes search as an argument.],
+  [#_evidence("ArenaCorrespondence", "bound_attempt", "bound_choice", "bound_next", "bound_visit")],
+  [The separately extracted first-order traversal calls the production proposal directly. Each completed attempt agrees with a step using the proposal at that attempt's own remaining depth. A successful choice identifies the graph plan and its decoded operands.],
+  [#_evidence("ArenaCorrespondence", "bound_trace", "bound_drive", "bound_frame", "bound_at")],
+  [Every completed scan runs the attempts in row order, including rejections. Each prefix of this run determines the exact AST and fuel available at the next attempt. Representable sizes and the name table are preserved.],
+  [#_evidence("ArenaCorrespondence", "bound_entry", "bound_changed", "bound_select", "bound_history")],
+  [With sufficient depth for the emitted operator lookup, every changed first-order traversal has complete type rows and visits every eligible body in order. Each successful visit has the linked allocator result and decoded graph plan for the current AST request. Search termination and equivalence to the shipped optimizer remain open.],
   [#_evidence("ArenaCorrespondence", "drive_prefix", "attempt_linked", "module_linked")],
   [At any visit, the preceding visits determine the current AST. On success the installed words agree with the two linked allocator implementations, the continuation, alignment and work. On rejection the next visit receives the unchanged AST.],
   [#_evidence("ArenaCorrespondence", "bounds_equations", "searches_exist", "bounds_fuel")],
@@ -14523,6 +14543,26 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [Given complete successors in a finite domain, processing an entry preserves coverage and decreases the remaining bound. At exhaustion the queue contains exactly the reachable definitions.],
   [#_evidence("ForgeCorrespondence", "children_ready", "queue_ready", "enqueue_closure", "graph_visits")],
   [For the supplied successor lists a common fuel suffices for every emitted insertion. The graph instance uses call and handler targets. Reading these lists and stopping on graph faults remain separate obligations.],
+  [#_evidence("ForgeCorrespondence", "swap_ends", "reversal_done", "reverse_loop", "emitted_reverse")],
+  [The extracted reversal and its fuelled form reverse every array of representable length, leaving any middle word in place.],
+  [#_evidence("ForgeCorrespondence", "keep_path", "discovery_path", "path_loop", "emitted_path", "queue_witnesses")],
+  [Every reachable definition in the completed visit queue has a recorded parent path. The extracted builder and its fuelled form return its two columns in root-first order.],
+  [#_evidence("ForgeCorrespondence", "copy_witness", "scan_witness", "emitted_add", "witness_size", "witness_member", "collected_member")],
+  [The extracted collector scans all previously seen authorities until a match. A miss adds one record with the supplied witness. Repeating this step yields exactly the union of prior and supplied authorities.],
+  [#_evidence("ForgeCorrespondence", "collect_rule", "omitted_rule", "emitted_rule", "rule_body", "packed_rule_body", "packed_handler")],
+  [On packed graphs with representable counts and rule indices below the sentinel, handler lookup fails exactly for missing rules. A match reads the first matching row's requirements. Both results agree with the fuelled code.],
+  [#_evidence("ForgeCorrespondence", "offsets_append", "stored_append", "stored_first", "first_witnesses", "handler_witnesses")],
+  [When prior records have distinct authorities, adding a rule preserves every earlier record and keeps authorities distinct. The proof accounts for the path columns and word-sized offsets.],
+  [#_evidence("ForgeCorrespondence", "step_count", "step_append", "push_loop", "emitted_push")],
+  [The emitted path writer appends the step count and then paired package and item words without disturbing the preceding output.],
+  [#_evidence("ForgeCorrespondence", "report_steps", "stored_report", "report_tail", "report_rows", "emitted_success")],
+  [The success branch writes every stored witness in order, with its exact authority and step count. The executable and fuelled forms agree for representable counts and aggregate path length.],
+  [#_evidence("ForgeCorrespondence", "segment_read", "packed_witness", "packed_result", "report_size", "success_records")],
+  [If the full output fits in the word address space, its records satisfy the gate's layout requirements and each stored witness occurs at a valid record position.],
+  [#_evidence("ForgeCorrespondence", "initial_faults", "missing_node", "missing_handler", "unresolved_edge")],
+  [The five fault branches agree with their fuelled forms on the exact fault words supplied to the gate. Selecting the branch and supplying its inputs are separate obligations.],
+  [#_evidence("ForgeCorrespondence", "reported_permission", "reported_rejection")],
+  [Given encoded origins, paths and grants, the operation checks the reported authorities. For each stored witness a record position supplies the exact path to the rejection writer.],
   [#_evidence("ReleaseContract", "least_closed", "ceiling_exact", "upgrade_chain", "client_transport", "distinct_brand_rejected", "table_exact", "table_transport", "ordered_extension", "layout_bounds")],
   [Closed capability rows account for all finite paths. A compatible export preserves client predicates over identity and cost. Checked field layouts stay within their payload and follow the declared order.],
   [#_evidence("ScopedMemory", "separate_bytes", "diamond", "covered", "commute", "serializable", "path_order", "joined_order", "split_access", "common_order", "address_exact", "byte_covered", "machine_serializable", "unbounded_alias")],

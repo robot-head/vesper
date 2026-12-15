@@ -2,6 +2,53 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 scanner, grade and allocator follow-up (#7802)
+
+**Owner review requested for these manuscript and evidence changes.**
+
+The sealed Logos command under Independent Logos replay passed at
+`d202993db` with 315 modules, 50 batches, 6,122,149 declarations counted
+with repeated imports, zero declines and no withheld roots. The exporter
+skipped 476 unsafe or partial declarations in the requested modules and
+68,235 across their closures. Batch 2 refused the negative control.
+That sweep predates the new declarations below.
+
+At `6104ca431`, Stage 2 reported the scanner width as total and inlined
+it into the header's basic blocks. The earlier replay first lacked this
+report entry, then the fuel proof did not reduce the emitted branches.
+The replacement follows all six layers and audits the actual read block.
+Focused replay checked the header and 16 cursor claims over 8,046
+constants. The projected optimized and unoptimized scanner graphs agree.
+Six controls change a read width, writes or branches. For a completed
+pass the proof locates each non-final row in the cursor history. It
+allows arbitrary unrelated scanner answers and diagnostic counts.
+It does not prove termination, source-to-IR translation or parser coverage.
+
+Three additional linked allocator claims replayed over 5,501 constants.
+All 14 required dependencies were present. Both focused replays used
+only the standard three axioms and had no macro markers. The Linux
+driver now passes the previous cursor and address into two subsequent
+calls. The x86-64 and emulated AArch64 drivers both returned zero.
+Changing the next cursor input to the previous address caused each
+driver to fail at row 20. This covers the linked allocator leaf.
+
+The Rust expansion suite passed 78 tests. Stage 2 matched exact budgets
+and rejected one byte less for five grade literals through the largest
+unsigned 128-bit value. The editor guard accounts for the decimal value
+and both span offsets. Nonliteral expressions still have unknown printed
+size. In the diagnostic build Forge reached its unsupported handler
+verdict on both continuation examples and its checked function mapping
+rejection on the escrow view. These are still refusals.
+
+```text
+cargo +1.100.0 test --locked -p vesper-syntax --test expansion
+env WASMTIME_BIN=WASMTIME cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- stage2_editor_guard_counts_effect_grade_terms --exact
+WASMTIME run --dir . CLI.wasm forge check examples/continuation_fission.ves
+WASMTIME run --dir . CLI.wasm forge check examples/continuation_fission_batch.ves
+WASMTIME run --dir . CLI.wasm forge check tests/fixtures/lean_extract/escrow_views.ves
+env QEMU_AARCH64=QEMU VESPER_FIBER_ARTIFACTS=TARGET aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
+```
+
 ## Chapter 1 lexer and string-view replay (#7802)
 
 **Owner review requested for the manuscript, tracker, evidence matrix and validation record.**
@@ -61,6 +108,30 @@ CLI after parsing the corrected header.
 bazel build //:cli_wasm //:vesper-port-builder.wasm
 env VESPER_PORT_COMPILER=NATIVE VESPER_PORT_BUILDER=BUILDER.wasm VESPER_PORT_WASMTIME=WASMTIME VESPER_STAGE2_SERIAL=1 cargo +1.100.0 test --locked -p vesper-forge --test authority
 WASMTIME run --dir .::. CLI.wasm forge lean tests/fixtures/lean_extract/escrow_views.ves
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
+```
+
+## Chapter 1 first-order optimizer traversal (#7802)
+
+**Owner review required for the manuscript and evidence matrix.** The
+second extraction preserves the first-order proposal argument and its
+production dispatch at the actual visit. It renames colliding declarations
+and lifts the interner lookup, which `bound_history` instantiates using the
+emitted lookup equations for an insertion history. It supplies no search
+callback. Every changed traversal visits the eligible bodies in order,
+including rejections. The theorem records each attempt's AST and fuel,
+the successful graph search and decoder, and the linked allocator result.
+This still requires sufficient depth for lookup. It leaves total search,
+the enclosing compiler and its executable correspondence open.
+
+Both Stage 2 extraction modes and report checks passed in scratch. Lean
+4.35.0 compiled the combined module. A focused kernel replay checked
+9,842 declarations for 12 claims and 54 required dependencies with no
+macro markers and only `propext`, `Classical.choice` and `Quot.sound`.
+`aspect manuscript test` passed.
+
+```text
+aspect manuscript test
 aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 ```
 
@@ -415,6 +486,36 @@ aspect manuscript test
 aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
 ```
+
+## Chapter 1 Forge graph report writers (#7802)
+
+**Owner review requested** for graph reports, the evidence matrix, gap 22 and this record.
+
+Use the definition search commands below. Isolated Aspect checks compared optimized and unoptimized extraction and reports, rejected changed path and record branches and verified declared dependencies. Two Stage 2 builds produced identical combined Lean source (SHA-256 `5b1582528b50a269e26a5d3c32abff9d14a7170083af496bbbe3422b6c9279c7`). Lean 4.35.0 kernel replay checked all 200 Forge theorems in two requests. Only `propext`, `Classical.choice` and `Quot.sound` occurred.
+
+`success_records` proves that the success blocks of `requirements_in` serialize stored columns into the gate's actual packed records given enough address space. `reported_permission` and `reported_rejection` connect those records to operation permission and the rejection payload. The fault block proofs cover indirect calls, missing initial and nested rules, missing nodes and unresolved edges with note indices. The Rust host uses a final match arm for unresolved edges. The proofs do not establish which branch the enclosing walk reaches, whether it builds complete columns or how the host decodes them.
+
+All 29 authority tests passed against the queue build, including exact fault variants, a noninitial note and paths of several lengths. Rust formatting and the Clippy driver passed.
+
+## Chapter 1 Forge handler witnesses (#7802)
+
+**Owner review requested** for requirement collection, the evidence matrix, gap 22 and this record.
+
+Use the definition search commands below. Isolated Aspect checks compared optimized and unoptimized extraction and reports and rejected redirected rule and witness branches. Two Stage 2 builds emitted identical combined Lean source (SHA-256 `d449fb391d8631c736d3e20fb2c5b634e13496da22f122424a3339f94bec427b`). Lean 4.35.0 kernel replay checked all 180 Forge theorems in two requests. The declared dependencies passed and only `propext`, `Classical.choice` and `Quot.sound` occurred.
+
+`emitted_add` proves that a repeated authority leaves the entire state unchanged and a fresh one adds the supplied witness. `packed_handler` proves first-match lookup, exact collection and failure exactly on a missing rule, given an encoded graph, room for the authority records, representable path length and rule indices below the sentinel. `handler_witnesses` preserves prior records and uniqueness in the column encoding. Offsets here use word arithmetic. The reader still needs the aggregate path sizes to fit. The enclosing traversal, fault and success serialization and host coverage remain open.
+
+The queue build passed all 28 authority tests including a missing handler rule, an empty rule and overlapping requirements from a caller, rule and handler body. Rust formatting and the Clippy driver passed.
+
+## Chapter 1 Forge path reconstruction (#7802)
+
+**Owner review requested** for path reconstruction, the evidence matrix, gap 22 and this record.
+
+Use the definition search commands below. Isolated Aspect checks compared optimized and unoptimized extraction and reports, rejected redirected reversal and parent branches, and checked declared dependencies. Two Stage 2 builds produced identical combined Lean source (SHA-256 `993c8df4fa23f3ccb724b5dfcc5eaf19dd857007408c483dd0ad15c701ec4255`). Lean 4.35.0 kernel replay checked all 163 Forge theorems in two requests using only `propext`, `Classical.choice` and `Quot.sound`.
+
+`emitted_reverse` covers all representable array lengths. `emitted_path` proves that the parent walk, including its two reversals, produces exactly the package and item columns of a walk from the root. `queue_witnesses` lifts that result to every reachable definition under the complete successor schedule and sentinel bound. Reading edges, collecting requirements, handling faults and serializing results in `requirements_in` remain separate obligations.
+
+The compiled Forge object from the queue check passed all 27 authority tests, including odd and even path lengths, an empty handler rule path and a singleton handler witness. Rust formatting and the Clippy driver passed.
 
 ## Chapter 1 Forge visit queue (#7802)
 
