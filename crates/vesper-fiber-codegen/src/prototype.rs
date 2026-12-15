@@ -131,6 +131,9 @@ impl Requirements {
             if *effect == EFFECT_CLOCK && slot.handler_fn.is_none() {
                 return Err("Clock evidence must be tail-resumptive".into());
             }
+            if *effect != EFFECT_CLOCK && slot.handler_fn.is_some() {
+                return Err(format!("evidence slot {depth} must park"));
+            }
         }
         Ok(())
     }

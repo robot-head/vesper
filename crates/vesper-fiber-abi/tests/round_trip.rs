@@ -468,6 +468,29 @@ fn evidence_validation_checks_only_required_depths() {
 }
 
 #[test]
+fn parking_entries_reject_direct_evidence_at_either_depth() {
+    use vesper_fiber_abi::evidence::{EvidenceVector, Installation};
+    use vesper_fiber_codegen::prototype::{EFFECT_ASK, NESTED_EVIDENCE};
+
+    unsafe extern "C" fn direct(_: *mut u8, _: u32, argument: u64) -> u64 {
+        argument
+    }
+
+    let mut registry = EvidenceRegistry::new();
+    let ask = Installation::parking(EFFECT_ASK);
+    // SAFETY: direct accepts all arguments and never inspects its state.
+    let inline = unsafe { Installation::direct(EFFECT_ASK, direct, std::ptr::null_mut()) };
+    for slots in [[inline, ask], [ask, inline]] {
+        let vector = EvidenceVector::install(&mut registry, &slots).unwrap();
+        assert!(NESTED_EVIDENCE.check(&vector).unwrap_err().contains("park"));
+    }
+    let valid = EvidenceVector::install(&mut registry, &[ask, ask, inline]).unwrap();
+    NESTED_EVIDENCE.check(&valid).unwrap();
+    let short = EvidenceVector::install(&mut registry, &[ask]).unwrap();
+    assert!(NESTED_EVIDENCE.check(&short).is_err());
+}
+
+#[test]
 fn evidence_requirements_are_checked_before_spawning() {
     let jit = JitPrototype::new(OptLevel::None).unwrap();
     let mut registry = EvidenceRegistry::new();
