@@ -50,6 +50,56 @@ impl Abi for PlaceBitsResult {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowDelta { pub status: u32, pub cycles: u64, pub instructions: u64, pub nanos: u64 }
+
+impl Abi for WindowDelta {
+    const WORDS: usize = 4;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.status, &mut out[0..]);
+        Abi::put(&self.cycles, &mut out[1..]);
+        Abi::put(&self.instructions, &mut out[2..]);
+        Abi::put(&self.nanos, &mut out[3..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        WindowDelta { status: Abi::get(&words[0..]), cycles: Abi::get(&words[1..]), instructions: Abi::get(&words[2..]), nanos: Abi::get(&words[3..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowState { pub origin: u64, pub owner: u64, pub generation: u64, pub active: bool }
+
+impl Abi for WindowState {
+    const WORDS: usize = 4;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.origin, &mut out[0..]);
+        Abi::put(&self.owner, &mut out[1..]);
+        Abi::put(&self.generation, &mut out[2..]);
+        Abi::put(&self.active, &mut out[3..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        WindowState { origin: Abi::get(&words[0..]), owner: Abi::get(&words[1..]), generation: Abi::get(&words[2..]), active: Abi::get(&words[3..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowToken { pub status: u32, pub origin: u64, pub generation: u64, pub cycles: u64, pub instructions: u64, pub start: u64 }
+
+impl Abi for WindowToken {
+    const WORDS: usize = 6;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.status, &mut out[0..]);
+        Abi::put(&self.origin, &mut out[1..]);
+        Abi::put(&self.generation, &mut out[2..]);
+        Abi::put(&self.cycles, &mut out[3..]);
+        Abi::put(&self.instructions, &mut out[4..]);
+        Abi::put(&self.start, &mut out[5..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        WindowToken { status: Abi::get(&words[0..]), origin: Abi::get(&words[1..]), generation: Abi::get(&words[2..]), cycles: Abi::get(&words[3..]), instructions: Abi::get(&words[4..]), start: Abi::get(&words[5..]) }
+    }
+}
+
 /// `#[repr(C)]` mirrors of the library's copy structs in the Vesper word
 /// layout (export ABI v3): `in`/`inout` parameters and slices of them are
 /// lent to Vesper in place.
@@ -79,6 +129,38 @@ pub mod repr {
     pub struct PlaceBitsResult {
         pub ok: vesper_port_abi::Word<bool>,
         pub word: u64,
+    }
+
+    /// Mirror of the Vesper copy struct `WindowDelta` (4 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct WindowDelta {
+        pub status: vesper_port_abi::Word<u32>,
+        pub cycles: u64,
+        pub instructions: u64,
+        pub nanos: u64,
+    }
+
+    /// Mirror of the Vesper copy struct `WindowState` (4 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct WindowState {
+        pub origin: u64,
+        pub owner: u64,
+        pub generation: u64,
+        pub active: vesper_port_abi::Word<bool>,
+    }
+
+    /// Mirror of the Vesper copy struct `WindowToken` (6 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct WindowToken {
+        pub status: vesper_port_abi::Word<u32>,
+        pub origin: u64,
+        pub generation: u64,
+        pub cycles: u64,
+        pub instructions: u64,
+        pub start: u64,
     }
 
 }
@@ -170,14 +252,115 @@ impl repr::PlaceBitsResult {
     }
 }
 
+// The mirror of `WindowDelta` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::WindowDelta>() == 4 * 8);
+    assert!(core::mem::align_of::<repr::WindowDelta>() == 8);
+    assert!(core::mem::offset_of!(repr::WindowDelta, status) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::WindowDelta, cycles) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::WindowDelta, instructions) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::WindowDelta, nanos) == 3 * 8);
+};
+
+// SAFETY: `repr::WindowDelta` is `#[repr(C)]`, 4 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::WindowDelta {
+    const WORDS: usize = 4;
+}
+
+impl repr::WindowDelta {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &WindowDelta) -> Self {
+        let mut words = [0u64; 4];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> WindowDelta {
+        <WindowDelta as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
+// The mirror of `WindowState` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::WindowState>() == 4 * 8);
+    assert!(core::mem::align_of::<repr::WindowState>() == 8);
+    assert!(core::mem::offset_of!(repr::WindowState, origin) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::WindowState, owner) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::WindowState, generation) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::WindowState, active) == 3 * 8);
+};
+
+// SAFETY: `repr::WindowState` is `#[repr(C)]`, 4 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::WindowState {
+    const WORDS: usize = 4;
+}
+
+impl repr::WindowState {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &WindowState) -> Self {
+        let mut words = [0u64; 4];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> WindowState {
+        <WindowState as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
+// The mirror of `WindowToken` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::WindowToken>() == 6 * 8);
+    assert!(core::mem::align_of::<repr::WindowToken>() == 8);
+    assert!(core::mem::offset_of!(repr::WindowToken, status) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::WindowToken, origin) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::WindowToken, generation) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::WindowToken, cycles) == 3 * 8);
+    assert!(core::mem::offset_of!(repr::WindowToken, instructions) == 4 * 8);
+    assert!(core::mem::offset_of!(repr::WindowToken, start) == 5 * 8);
+};
+
+// SAFETY: `repr::WindowToken` is `#[repr(C)]`, 6 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::WindowToken {
+    const WORDS: usize = 6;
+}
+
+impl repr::WindowToken {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &WindowToken) -> Self {
+        let mut words = [0u64; 6];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> WindowToken {
+        <WindowToken as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
 const _: () = assert!(<GenericEncodingResult as Abi>::WORDS == 3);
 const _: () = assert!(<ParseFormatResult as Abi>::WORDS == 4);
 const _: () = assert!(<PlaceBitsResult as Abi>::WORDS == 2);
+const _: () = assert!(<WindowDelta as Abi>::WORDS == 4);
+const _: () = assert!(<WindowState as Abi>::WORDS == 4);
+const _: () = assert!(<WindowToken as Abi>::WORDS == 6);
+const _: () = assert!(<u32 as Abi>::WORDS == 1);
 
 unsafe extern "C" {
     fn vesper_bench_pmu_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_bench_pmu_seq_free(seq: i64) -> i64;
     fn vesper_bench_pmu_live_allocations() -> i64;
+    fn vesper_bench_pmu_pmu_after(result: *mut u64, state: *mut u64, token: *mut u64, owner: i64, end: i64, readable: i64, scheduled: i64, cycles: i64, instructions: i64) -> i64;
+    fn vesper_bench_pmu_pmu_before(result: *mut u64, state: *mut u64, owner: i64, start: i64, readable: i64, cycles: i64, instructions: i64) -> i64;
+    fn vesper_bench_pmu_pmu_begin_status(state: *mut u64, owner: i64) -> i64;
+    fn vesper_bench_pmu_pmu_checked_delta(result: *mut u64, start_cycles: i64, start_instructions: i64, cycles: i64, instructions: i64, elapsed: i64) -> i64;
+    fn vesper_bench_pmu_pmu_end_status(state: *mut u64, token: *mut u64, owner: i64) -> i64;
     fn vesper_bench_pmu_pmu_generic_encoding(result: *mut u64, event_id: i64) -> i64;
     fn vesper_bench_pmu_pmu_parse_format(result: *mut u64, text: *mut u64, out_ranges: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_place_bits(result: *mut u64, ranges: *mut u64, value: i64) -> i64;
@@ -193,6 +376,54 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_bench_pmu_live_allocations() }
+}
+
+/// Calls `pmu_after` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_after`).
+pub fn pmu_after(state: &mut repr::WindowState, token: &repr::WindowToken, owner: u64, end: u64, readable: bool, scheduled: bool, cycles: u64, instructions: u64) -> repr::WindowDelta {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_bench_pmu_pmu_after` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_pmu_after(result.as_mut_ptr(), (state as *mut repr::WindowState).cast::<u64>(), (token as *const repr::WindowToken).cast_mut().cast::<u64>(), owner as i64, end as i64, readable as i64, scheduled as i64, cycles as i64, instructions as i64) };
+    vesper_port_abi::mirror_from_words::<repr::WindowDelta>(&result[0..])
+}
+
+/// Calls `pmu_before` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_before`).
+pub fn pmu_before(state: &mut repr::WindowState, owner: u64, start: u64, readable: bool, cycles: u64, instructions: u64) -> repr::WindowToken {
+    let mut result = [0u64; 6];
+    // SAFETY: `vesper_bench_pmu_pmu_before` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_pmu_before(result.as_mut_ptr(), (state as *mut repr::WindowState).cast::<u64>(), owner as i64, start as i64, readable as i64, cycles as i64, instructions as i64) };
+    vesper_port_abi::mirror_from_words::<repr::WindowToken>(&result[0..])
+}
+
+/// Calls `pmu_begin_status` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_begin_status`).
+pub fn pmu_begin_status(state: &repr::WindowState, owner: u64) -> u32 {
+    // SAFETY: `vesper_bench_pmu_pmu_begin_status` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_pmu_begin_status((state as *const repr::WindowState).cast_mut().cast::<u64>(), owner as i64) };
+    raw as u32
+}
+
+/// Calls `pmu_checked_delta` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_checked_delta`).
+pub fn pmu_checked_delta(start_cycles: u64, start_instructions: u64, cycles: u64, instructions: u64, elapsed: u64) -> repr::WindowDelta {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_bench_pmu_pmu_checked_delta` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_pmu_checked_delta(result.as_mut_ptr(), start_cycles as i64, start_instructions as i64, cycles as i64, instructions as i64, elapsed as i64) };
+    vesper_port_abi::mirror_from_words::<repr::WindowDelta>(&result[0..])
+}
+
+/// Calls `pmu_end_status` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_end_status`).
+pub fn pmu_end_status(state: &repr::WindowState, token: &repr::WindowToken, owner: u64) -> u32 {
+    // SAFETY: `vesper_bench_pmu_pmu_end_status` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_bench_pmu_pmu_end_status((state as *const repr::WindowState).cast_mut().cast::<u64>(), (token as *const repr::WindowToken).cast_mut().cast::<u64>(), owner as i64) };
+    raw as u32
 }
 
 /// Calls `pmu_generic_encoding` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_generic_encoding`).

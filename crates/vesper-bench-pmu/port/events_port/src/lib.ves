@@ -45,6 +45,158 @@ const ASCII_O: u8 = 111;
 const DECIMAL_BASE: u64 = 10;
 
 const ERR_NONE: u32 = 0;
+
+// Shared RDPMC and KPC observation policy. The host supplies monotonic
+// samples and stable process/thread and provider instance identifiers.
+pub const WINDOW_OK: u32 = 0;
+pub const WRONG_OWNER: u32 = 1;
+pub const ALREADY_ACTIVE: u32 = 2;
+pub const EXHAUSTED: u32 = 3;
+pub const STALE_TOKEN: u32 = 4;
+pub const READ_FAILED: u32 = 5;
+pub const NOT_SCHEDULED: u32 = 6;
+pub const REGRESSION: u32 = 7;
+pub const NO_EVENTS: u32 = 8;
+
+pub copy struct WindowState {
+    pub origin: u64,
+    pub owner: u64,
+    pub generation: u64,
+    pub active: bool,
+}
+
+pub copy struct WindowToken {
+    pub status: u32,
+    pub origin: u64,
+    pub generation: u64,
+    pub cycles: u64,
+    pub instructions: u64,
+    pub start: u64,
+}
+
+pub copy struct WindowDelta {
+    pub status: u32,
+    pub cycles: u64,
+    pub instructions: u64,
+    pub nanos: u64,
+}
+
+// Check the same preconditions before reading the hardware and before
+// committing a sample. A rejected attempt must not touch the counters.
+pub fn pmu_begin_status(state: WindowState, owner: u64) -> u32 {
+    if owner != state.owner {
+        WRONG_OWNER
+    } else if state.active {
+        ALREADY_ACTIVE
+    } else if state.generation == U64_MAX {
+        EXHAUSTED
+    } else {
+        WINDOW_OK
+    }
+}
+
+pub fn pmu_before(
+    inout state: WindowState,
+    owner: u64,
+    start: u64,
+    readable: bool,
+    cycles: u64,
+    instructions: u64
+) -> WindowToken {
+    let ready = pmu_begin_status(state, owner);
+    let status = if ready == WINDOW_OK && !readable {
+        READ_FAILED
+    } else {
+        ready
+    };
+    if status == WINDOW_OK {
+        state.generation = state.generation +% 1;
+        state.active = true;
+    }
+    WindowToken {
+        status,
+        origin: state.origin,
+        generation: state.generation,
+        cycles,
+        instructions,
+        start
+    }
+}
+
+fn rejected(status: u32) -> WindowDelta {
+    WindowDelta { status, cycles: 0, instructions: 0, nanos: 0 }
+}
+
+pub fn pmu_end_status(state: WindowState, token: WindowToken, owner: u64) -> u32 {
+    if owner != state.owner {
+        return WRONG_OWNER;
+    }
+    if !state.active
+        || token.status != WINDOW_OK
+        || token.origin != state.origin
+        || token.generation != state.generation
+    {
+        return STALE_TOKEN;
+    }
+    WINDOW_OK
+}
+
+pub fn pmu_after(
+    inout state: WindowState,
+    token: WindowToken,
+    owner: u64,
+    end: u64,
+    readable: bool,
+    scheduled: bool,
+    cycles: u64,
+    instructions: u64
+) -> WindowDelta {
+    let status = pmu_end_status(state, token, owner);
+    if status != WINDOW_OK {
+        return rejected(status);
+    }
+    // A matching token is consumed even when the second read fails.
+    state.active = false;
+    if !readable {
+        return rejected(READ_FAILED);
+    }
+    if !scheduled {
+        return rejected(NOT_SCHEDULED);
+    }
+    let elapsed = if end > token.start {
+        end -% token.start
+    } else {
+        0
+    };
+    pmu_checked_delta(token.cycles, token.instructions, cycles, instructions, elapsed)
+}
+
+// Mirrors the two hardware providers' shared delta policy. Regression
+// takes precedence over an invalid interval or an empty event count.
+pub fn pmu_checked_delta(
+    start_cycles: u64,
+    start_instructions: u64,
+    cycles: u64,
+    instructions: u64,
+    elapsed: u64
+) -> WindowDelta {
+    if cycles < start_cycles || instructions < start_instructions {
+        return rejected(REGRESSION);
+    }
+    if elapsed == 0 {
+        return rejected(NOT_SCHEDULED);
+    }
+    if cycles == start_cycles || instructions == start_instructions {
+        return rejected(NO_EVENTS);
+    }
+    WindowDelta {
+        status: WINDOW_OK,
+        cycles: cycles -% start_cycles,
+        instructions: instructions -% start_instructions,
+        nanos: elapsed,
+    }
+}
+
 const ERR_FORMAT: u32 = 1;
 const ERR_FORMAT_WORD: u32 = 2;
 const ERR_FORMAT_BIT: u32 = 3;

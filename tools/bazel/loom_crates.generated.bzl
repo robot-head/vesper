@@ -160,12 +160,30 @@ LOOM_CRATES = {
         struct(
             name = "kpc_package",
             directory = "vesper/kpc",
+            deps = [
+                "//crates/vesper-bench-pmu:events_port_package",
+                "//crates/vesper-bench-pmu:provider_package",
+            ],
+        ),
+        struct(
+            name = "provider_package",
+            directory = "vesper/kpc/provider",
+            deps = ["//crates/vesper-bench-pmu:events_port_package"],
             vsys = ["kpc.vsys"],
         ),
         struct(
             name = "rdpmc_package",
             directory = "vesper/rdpmc",
             deps = [
+                "//crates/vesper-bench-pmu:counter_package",
+                "//crates/vesper-bench-pmu:events_port_package",
+            ],
+        ),
+        struct(
+            name = "counter_package",
+            directory = "vesper/rdpmc/counter",
+            deps = [
+                "//crates/vesper-bench-pmu:events_port_package",
                 "//crates/vesper-bench-pmu:port_package",
                 "//packages/vesper-std/cpu:package",
             ],
