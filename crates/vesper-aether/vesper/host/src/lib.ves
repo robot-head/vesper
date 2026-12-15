@@ -377,13 +377,18 @@ fn boot(
 
 fn probe(inout host: Driver, kvm: i32) -> Option[KvmHostLimits] eff [Ffi[KvmHost]] {
     let (api, _) = ioctl(inout host, kvm, GET_API_VERSION, 0);
+    if api != API_VERSION {
+        return Option::None;
+    }
     let (slots, _) = ioctl(inout host, kvm, CHECK_EXTENSION, CAP_NR_MEMSLOTS);
     let (ro, _) = ioctl(inout host, kvm, CHECK_EXTENSION, CAP_READONLY_MEM);
     capabilities(api, slots, ro)
 }
 
-fn capabilities(api: i32, slots: i32, ro: i32) -> Option[KvmHostLimits] {
-    if api != API_VERSION || slots < 0 || ro < 0 {
+// kvm-ioctls uses the legacy slot count on any nonpositive extension
+// result. Only a positive read-only result permits the protected slot.
+pub fn capabilities(api: i32, slots: i32, ro: i32) -> Option[KvmHostLimits] {
+    if api != API_VERSION {
         return Option::None;
     }
     Option::Some(KvmHostLimits {
@@ -435,7 +440,10 @@ fn launch(
 
 fn guest(inout host: Driver, kvm: i32, code: u64, data: u64) -> i64 eff [Ffi[KvmHost]] {
     let limits = match probe(inout host, kvm) {
-        Option::None => return SKIP,
+        Option::None => {
+            host.failure = KvmError::HostUnavailable(Refusal::ApiVersion);
+            return SKIP;
+        },
         Option::Some(limits) => limits,
     };
     let regions = plan(host.pvh, code, data, host.ram_bytes);
@@ -555,7 +563,14 @@ fn fixtures(code: u64, data: u64, ram: u64) -> bool eff [Ffi[KvmHost]] {
         return false;
     }
     let passed = replay(Fixture::Guest, code, data, area)
+        && replay(Fixture::KvmApiRefused, code, data, area)
         && replay(Fixture::MissingReadonly, code, data, area)
+        && replay(Fixture::ExtensionErrors, code, data, area)
+        && replay(Fixture::SmallSlotLimit, code, data, area)
+        && replay(Fixture::InvalidRunMapping, code, data, area)
+        && replay(Fixture::CpuRefused, code, data, area)
+        && replay(Fixture::SegmentsReadRefused, code, data, area)
+        && replay(Fixture::GeneralReadRefused, code, data, area)
         && replay(Fixture::VmRefused, code, data, area)
         && replay(Fixture::RegionRefused, code, data, area)
         && replay(Fixture::MapRefused, code, data, area)
@@ -1159,15 +1174,27 @@ pub fn replay_pvh_guest() -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
 }
 
 test {
-    fn test_legacy_slot_count_is_distinct_from_a_probe_failure() -> bool {
+    fn test_capabilities_preserve_legacy_slots_without_assuming_readonly() -> bool {
         let old = match capabilities(API_VERSION, 0, 0) {
+            Option::Some(limits) => limits,
+            Option::None => return false,
+        };
+        let slots_failed = match capabilities(API_VERSION, -1, 1) {
+            Option::Some(limits) => limits,
+            Option::None => return false,
+        };
+        let readonly_failed = match capabilities(API_VERSION, 1, -1) {
             Option::Some(limits) => limits,
             Option::None => return false,
         };
         old.max_slots == LEGACY_SLOTS
             && !old.readonly_mem
-            && capabilities(API_VERSION, -1, 1) == Option::None
-            && capabilities(API_VERSION, 1, -1) == Option::None
+            && slots_failed.max_slots == LEGACY_SLOTS
+            && slots_failed.readonly_mem
+            && readonly_failed.max_slots == 1
+            && !readonly_failed.readonly_mem
+            && capabilities(API_VERSION -% 1, 1, 1) == Option::None
+            && capabilities(-1, 1, 1) == Option::None
     }
 
     fn test_exit_buffer_bounds() -> bool {
