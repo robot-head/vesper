@@ -272,16 +272,19 @@ theorem two_accesses (seed : TableSeeds) (resolver : Resolver) (b mid result : S
     still_local (afterUse result) _ _ (still_local result _ _ rhs),
     read_two seed resolver b mid result fst snd x y a e lhs rhs⟩
 
-theorem resolved_pair (seed : TableSeeds) (resolver : Resolver) (b : SessionBuilder)
+theorem local_declarations (seed : TableSeeds) (b : SessionBuilder)
     (ready : Ready b.raw) (writable : Writable b.raw)
     (idle : b.raw.ssa.call_kind.size = 0) (stack : b.raw.ssa.results.size < 2^64)
     (small : b.raw.f.vals.size < 2^64)
     (table : TwoSlots b.raw.ssa) (room : b.raw.var_types.size+1 < invalid.toNat)
     (x y : Value) (left : Live b.raw x.id) (right : Live b.raw y.id) :
-    ∃ first second last, first.id.toNat = b.raw.var_types.size ∧ second.id.toNat = b.raw.var_types.size+1 ∧
-      first.id ≠ second.id ∧ last.raw.position = b.raw.position ∧ last.helpers = b.helpers ∧
-      LocalName last.raw first.id x.id ∧ LocalName last.raw second.id y.id ∧
-      Stable (viaAPI seed resolver b x y) (viaFuel b x y) (first,second,x,y,last) := by
+    ∃ (fst snd : Var) (mid result : SessionBuilder),
+      fst.id.toNat = b.raw.var_types.size ∧ snd.id.toNat = b.raw.var_types.size+1 ∧
+      fst.id ≠ snd.id ∧ result.raw.position = b.raw.position ∧ result.helpers = b.helpers ∧
+      result.raw.f = b.raw.f ∧
+      Stable (tempAt seed b x) (fun n => «temp$fuel» n b x) (fst,mid) ∧
+      Stable (tempAt seed mid y) (fun n => «temp$fuel» n mid y) (snd,result) ∧
+      LocalName result.raw fst.id x.id ∧ LocalName result.raw snd.id y.id := by
   have position := writable.position
   obtain ⟨t,saved,q,assignL⟩ := temp_stored seed b x ready small position table.ready (by omega) left
   let mid := writeTemp b x t
@@ -319,7 +322,20 @@ theorem resolved_pair (seed : TableSeeds) (resolver : Resolver) (b : SessionBuil
     exact (declaration b.raw («Func::value_type» b.raw.f x.id) ready (by omega)).2.2.2
   have rhs : LocalName result.raw snd.id y.id :=
     ⟨ready,canWrite,empty,fits,⟨_,(declaration mid.raw («Func::value_type» mid.raw.f y.id) ready cap).2.2.2,right.type⟩,secondRead,right.valid.1⟩
-  exact two_accesses seed resolver b mid result fst snd x y first second diff rfl rfl
-    ⟨q,assignL⟩ ⟨p,assignR⟩ lhs rhs
+  exact ⟨fst,snd,mid,result,first,second,diff,rfl,rfl,rfl,⟨q,assignL⟩,⟨p,assignR⟩,lhs,rhs⟩
+
+theorem resolved_pair (seed : TableSeeds) (resolver : Resolver) (b : SessionBuilder)
+    (ready : Ready b.raw) (writable : Writable b.raw)
+    (idle : b.raw.ssa.call_kind.size = 0) (stack : b.raw.ssa.results.size < 2^64)
+    (small : b.raw.f.vals.size < 2^64)
+    (table : TwoSlots b.raw.ssa) (room : b.raw.var_types.size+1 < invalid.toNat)
+    (x y : Value) (left : Live b.raw x.id) (right : Live b.raw y.id) :
+    ∃ first second last, first.id.toNat = b.raw.var_types.size ∧ second.id.toNat = b.raw.var_types.size+1 ∧
+      first.id ≠ second.id ∧ last.raw.position = b.raw.position ∧ last.helpers = b.helpers ∧
+      LocalName last.raw first.id x.id ∧ LocalName last.raw second.id y.id ∧
+      Stable (viaAPI seed resolver b x y) (viaFuel b x y) (first,second,x,y,last) := by
+  obtain ⟨fst,snd,mid,result,first,second,diff,pos,ctx,_,a,e,lhs,rhs⟩ :=
+    local_declarations seed b ready writable idle stack small table room x y left right
+  exact two_accesses seed resolver b mid result fst snd x y first second diff pos ctx a e lhs rhs
 
 end Resumption.Vesper.Temporaries

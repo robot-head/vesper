@@ -348,6 +348,7 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/ArenaRehash.lean",
         "packages/vesper-egraph/proofs/ArenaTemporaries.lean",
         "packages/vesper-egraph/proofs/ArenaResolver.lean",
+        "packages/vesper-egraph/proofs/ArenaPlanned.lean",
         "packages/vesper-egraph/proofs/ArenaSession.lean",
         "packages/vesper-egraph/proofs/ArenaExit.lean",
         "packages/vesper-egraph/proofs/ArenaCompletion.lean",
@@ -4181,6 +4182,10 @@ def _resolver_text(ssa, func, types):
 
 def _session_text(control, api, codes, builder, emitter):
     methods = [_resume_part(builder, header, "\n    }") + "\n    }" for header in [
+        "    pub fn binary_imm(",
+        "    pub fn unary(",
+        "    pub fn f64const(",
+        "    pub fn icmp_imm(",
         "    fn handle_side_effects(",
         "    pub fn use_var(",
         "    pub fn switch_to_block(",
@@ -4192,6 +4197,8 @@ def _session_text(control, api, codes, builder, emitter):
     # The API's Builder wraps the native Builder under an import alias.
     # Flatten the two module scopes without substituting either implementation.
     wrappers = [_resume_part(api, header, "\n}") + "\n}" for header in [
+        "pub fn ty_i8(",
+        "pub fn ty_i16(",
         "pub fn use_var(",
         "pub copy struct Var {",
         "pub fn declare_var(",
@@ -4216,10 +4223,40 @@ def _session_text(control, api, codes, builder, emitter):
     wrappers.extend([_resume_part(control, "pub fn " + name + "(", "\n}") + "\n}" for name in [
         "emit_session_exit", "emit_session_violation",
     ]])
+    wrappers.extend([_resume_part(api, "pub fn ins_" + op + "(", "\n}") + "\n}" for op in [
+        "binary", "binary_imm", "unary", "sextend", "ireduce", "band_imm", "ishl_imm", "sshr_imm", "f64const",
+        "icmp", "icmp_imm", "iadd", "isub", "imul", "udiv", "urem", "srem", "band", "bor", "bxor",
+        "bnot", "ineg", "ishl", "ushr", "sshr", "rotl", "rotr",
+    ]])
+    wrappers.extend([_resume_part(emitter, header, "\n}") + "\n}" for header in [
+        "pub fn kind_unsigned(", "fn kind_bits(", "fn kind_mask(", "pub fn narrow_type(",
+        "fn narrow_kind(", "fn code(", "pub fn coerce(", "fn rotate(", "pub fn operand(",
+    ]])
+    # The planner's BIN constants are private to the scalar emitter and
+    # differ from the machine encoding constants with the same names.
+    codeset = _resume_part(emitter, "const BIN_IADD:", "// A packed coerce word")
+    plan = _resume_part(emitter, "pub fn planned(", "\n}") + "\n}"
+    plan_tags = ["IADD", "ISUB", "IMUL", "UDIV", "UREM", "SREM", "BAND", "BOR", "BXOR"]
+    for name in plan_tags:
+        tag = "BIN_" + name
+        _require(codeset.count("const " + tag + ":") == 1 and plan.count("== " + tag + " {") == 1,
+                 "Changed binary operation tag " + tag)
+    _require(codeset.count("BIN_") == len(plan_tags) and plan.count("BIN_") == len(plan_tags), "Unknown binary tag")
+    wrappers.extend([codeset.replace("BIN_", "SCALAR_BIN_"), plan.replace("BIN_", "SCALAR_BIN_")])
     wrappers.append(_resume_part(emitter, "pub fn temp(", "\n}") + "\n}")
     raw = "\n\n".join(wrappers)
     _require(raw.count("NativeBuilder") == 1 and "SessionBuilder" not in raw, "Changed API builder aliases")
     return "\n\n".join([
+        _resume_part(builder, "const UN_VANY_TRUE:", "const BIN_IMM_IADD:"),
+        _resume_part(builder, "const F64X2_LOG2:", "// Bits of the switch"),
+        _resume_part(builder, "pub const CC_SLT:", "const CC_LAST:"),
+        _resume_part(builder, "pub fn bits_of(", "\n}") + "\n}",
+        _resume_part(emitter, "pub const PLAN_ZERO:", "// The tests of the raising arms"),
+        _resume_part(emitter, "const SHIFT_ISHL:", "// `PLAN_BINOP`'s operations"),
+        _resume_part(emitter, "const CODE_I64:", ";") + ";",
+        _resume_part(emitter, "const BYTE:", ";") + ";",
+        _resume_part(codes, "pub enum BinImm:", "\n}") + "\n}",
+        _resume_part(codes, "pub enum Un:", "\n}") + "\n}",
         _resume_part(builder, "const STORE_LAST:", ";") + ";",
         _resume_part(builder, "const IMM_BITS:", ";") + ";",
         _resume_part(builder, "pub fn mask(", "\n}") + "\n}",
@@ -4359,6 +4396,190 @@ _RESOLVER_TOTAL = [
     "is_int_lane", "ssa_row",
 ]
 
+_PLAN_ENTRIES = {
+    "RawBinaryImm": "Builder::binary_imm",
+    "RawF64const": "Builder::f64const",
+    "RawIcmpImm": "Builder::icmp_imm",
+    "RawUnary": "Builder::unary",
+    "Coerce": "coerce",
+    "InsBand": "ins_band",
+    "InsBandImm": "ins_band_imm",
+    "InsBinary": "ins_binary",
+    "InsBinaryImm": "ins_binary_imm",
+    "InsBnot": "ins_bnot",
+    "InsBor": "ins_bor",
+    "InsBxor": "ins_bxor",
+    "InsF64const": "ins_f64const",
+    "InsIadd": "ins_iadd",
+    "InsIcmp": "ins_icmp",
+    "InsIcmpImm": "ins_icmp_imm",
+    "InsImul": "ins_imul",
+    "InsIneg": "ins_ineg",
+    "InsIreduce": "ins_ireduce",
+    "InsIshl": "ins_ishl",
+    "InsIshlImm": "ins_ishl_imm",
+    "InsIsub": "ins_isub",
+    "InsRotl": "ins_rotl",
+    "InsRotr": "ins_rotr",
+    "InsSextend": "ins_sextend",
+    "InsSrem": "ins_srem",
+    "InsSshr": "ins_sshr",
+    "InsSshrImm": "ins_sshr_imm",
+    "InsUdiv": "ins_udiv",
+    "InsUnary": "ins_unary",
+    "InsUrem": "ins_urem",
+    "InsUshr": "ins_ushr",
+    "Operand": "operand",
+    "Planned": "planned",
+    "Rotate": "rotate",
+}
+
+_PLAN_WRAPPERS = {
+    "InsBand": "InsBinary",
+    "InsBandImm": "InsBinaryImm",
+    "InsBinary": "N",
+    "InsBinaryImm": "RawBinaryImm",
+    "InsBnot": "InsUnary",
+    "InsBor": "InsBinary",
+    "InsBxor": "InsBinary",
+    "InsF64const": "RawF64const",
+    "InsIadd": "InsBinary",
+    "InsIcmp": "I",
+    "InsIcmpImm": "RawIcmpImm",
+    "InsImul": "InsBinary",
+    "InsIneg": "InsUnary",
+    "InsIreduce": "d",
+    "InsIshl": "InsBinary",
+    "InsIshlImm": "InsBinaryImm",
+    "InsIsub": "InsBinary",
+    "InsRotl": "InsBinary",
+    "InsRotr": "InsBinary",
+    "InsSextend": "d",
+    "InsSrem": "InsBinary",
+    "InsSshr": "InsBinary",
+    "InsSshrImm": "InsBinaryImm",
+    "InsUdiv": "InsBinary",
+    "InsUnary": "RawUnary",
+    "InsUrem": "InsBinary",
+    "InsUshr": "InsBinary",
+}
+
+_PLAN_REGIONS = [
+    ("RawBinaryImm", "O", [
+        ("RawBinaryImm16", ""), ("RawBinaryImm23", ""), ("RawBinaryImm32", "O"),
+        ("RawBinaryImm30", "RawBinaryImm32"), ("RawBinaryImm31", "RawBinaryImm32"),
+        ("RawBinaryImm29", "RawBinaryImm30 RawBinaryImm31"), ("RawBinaryImm27", "RawBinaryImm29"),
+        ("RawBinaryImm28", "RawBinaryImm29"), ("RawBinaryImm25", "RawBinaryImm27 RawBinaryImm28"),
+        ("RawBinaryImm24", "RawBinaryImm25"), ("RawBinaryImm22", "RawBinaryImm23 RawBinaryImm24"),
+        ("RawBinaryImm20", "RawBinaryImm22"), ("RawBinaryImm21", "RawBinaryImm22"),
+        ("RawBinaryImm18", "RawBinaryImm20 RawBinaryImm21"), ("RawBinaryImm17", "RawBinaryImm18"),
+        ("RawBinaryImm12", "RawBinaryImm16 RawBinaryImm17"), ("RawBinaryImm10", "RawBinaryImm12"),
+        ("RawBinaryImm15", "RawBinaryImm12"), ("RawBinaryImm13", "RawBinaryImm15"),
+        ("RawBinaryImm14", "RawBinaryImm15"), ("RawBinaryImm11", "RawBinaryImm13 RawBinaryImm14"),
+        ("RawBinaryImm6", "RawBinaryImm10 RawBinaryImm11"), ("RawBinaryImm4", "RawBinaryImm6"),
+        ("RawBinaryImm9", "RawBinaryImm6"), ("RawBinaryImm7", "RawBinaryImm9"),
+        ("RawBinaryImm8", "RawBinaryImm9"), ("RawBinaryImm5", "RawBinaryImm7 RawBinaryImm8"),
+        ("RawBinaryImm3", "RawBinaryImm4 RawBinaryImm5"), ("RawBinaryImm1", "RawBinaryImm3"),
+        ("RawBinaryImm2", "RawBinaryImm3"), ("RawBinaryImm0", "RawBinaryImm1 RawBinaryImm2"),
+        ("RawBinaryImm", "RawBinaryImm0"),
+    ]),
+    ("RawF64const", "O", [("RawF64const0", "O"), ("RawF64const", "RawF64const0")]),
+    ("RawIcmpImm", "O", [
+        ("RawIcmpImm1", ""), ("RawIcmpImm8", ""), ("RawIcmpImm17", "O"), ("RawIcmpImm15", "RawIcmpImm17"),
+        ("RawIcmpImm16", "RawIcmpImm17"), ("RawIcmpImm14", "RawIcmpImm15 RawIcmpImm16"),
+        ("RawIcmpImm12", "RawIcmpImm14"), ("RawIcmpImm13", "RawIcmpImm14"),
+        ("RawIcmpImm10", "RawIcmpImm12 RawIcmpImm13"), ("RawIcmpImm9", "RawIcmpImm10"),
+        ("RawIcmpImm7", "RawIcmpImm8 RawIcmpImm9"), ("RawIcmpImm5", "RawIcmpImm7"),
+        ("RawIcmpImm6", "RawIcmpImm7"), ("RawIcmpImm3", "RawIcmpImm5 RawIcmpImm6"),
+        ("RawIcmpImm2", "RawIcmpImm3"), ("RawIcmpImm0", "RawIcmpImm1 RawIcmpImm2"),
+        ("RawIcmpImm", "RawIcmpImm0"),
+    ]),
+    ("RawUnary", "O", [
+        ("RawUnary7", ""), ("RawUnary14", ""), ("RawUnary23", "O"), ("RawUnary21", "RawUnary23"),
+        ("RawUnary26", "RawUnary23"), ("RawUnary24", "RawUnary26"), ("RawUnary29", "RawUnary26"),
+        ("RawUnary27", "RawUnary29"), ("RawUnary28", "RawUnary29"), ("RawUnary25", "RawUnary27 RawUnary28"),
+        ("RawUnary22", "RawUnary24 RawUnary25"), ("RawUnary20", "RawUnary21 RawUnary22"),
+        ("RawUnary18", "RawUnary20"), ("RawUnary19", "RawUnary20"), ("RawUnary16", "RawUnary18 RawUnary19"),
+        ("RawUnary15", "RawUnary16"), ("RawUnary13", "RawUnary14 RawUnary15"), ("RawUnary11", "RawUnary13"),
+        ("RawUnary12", "RawUnary13"), ("RawUnary9", "RawUnary11 RawUnary12"), ("RawUnary8", "RawUnary9"),
+        ("RawUnary6", "RawUnary7 RawUnary8"), ("RawUnary4", "RawUnary6"), ("RawUnary5", "RawUnary6"),
+        ("RawUnary3", "RawUnary4 RawUnary5"), ("RawUnary1", "RawUnary3"), ("RawUnary2", "RawUnary3"),
+        ("RawUnary0", "RawUnary1 RawUnary2"), ("RawUnary", "RawUnary0"),
+    ]),
+    ("Coerce", "InsBandImm InsIreduce InsIshlImm InsSextend InsSshrImm x", [
+        ("Coerce4", ""), ("Coerce13", ""), ("Coerce11", "x Coerce13"), ("Coerce12", "InsSextend Coerce13"),
+        ("Coerce8", "InsIreduce Coerce11 Coerce12"), ("Coerce15", "InsBandImm"),
+        ("Coerce17", "InsIshlImm InsSshrImm"), ("Coerce16", "Coerce17"), ("Coerce10", "Coerce15 Coerce16"),
+        ("Coerce9", "Coerce10"), ("Coerce6", "Coerce8 Coerce9"), ("Coerce5", "Coerce6"),
+        ("Coerce3", "Coerce4 Coerce5"), ("Coerce1", "Coerce3"), ("Coerce2", "Coerce3"),
+        ("Coerce0", "Coerce1 Coerce2"), ("Coerce", "Coerce0"),
+    ]),
+    ("Operand", "Coerce Use", [("Operand0", "Use Coerce"), ("Operand", "Operand0")]),
+    ("Planned", "Coerce InsBand InsBnot InsBor InsBxor InsF64const InsIadd InsIcmp InsIcmpImm InsImul InsIneg InsIshl InsIsub InsSrem InsSshr InsUdiv InsUrem InsUshr Operand Rotate i k x", [
+        ("Planned3", ""), ("Planned1", "i Planned3"), ("Planned6", "Planned3"),
+        ("Planned4", "i Coerce Planned6"), ("Planned9", "Planned6"), ("Planned7", "InsF64const Planned9"),
+        ("Planned12", "Planned9"), ("Planned10", "k k Operand Operand InsIcmp x Coerce Planned12"),
+        ("Planned15", "Planned12"), ("Planned18", "Coerce Planned15"), ("Planned16", "InsIadd Planned18"),
+        ("Planned21", "Planned18"), ("Planned19", "InsIsub Planned21"), ("Planned24", "Planned21"),
+        ("Planned22", "InsImul Planned24"), ("Planned27", "Planned24"), ("Planned25", "InsUdiv Planned27"),
+        ("Planned30", "Planned27"), ("Planned28", "InsUrem Planned30"), ("Planned33", "Planned30"),
+        ("Planned31", "InsSrem Planned33"), ("Planned36", "Planned33"), ("Planned34", "InsBand Planned36"),
+        ("Planned39", "Planned36"), ("Planned37", "InsBor Planned39"), ("Planned42", "Planned39"),
+        ("Planned40", "InsBxor Planned42"), ("Planned41", ""), ("Planned38", "Planned40 Planned41"),
+        ("Planned35", "Planned37 Planned38"), ("Planned32", "Planned34 Planned35"),
+        ("Planned29", "Planned31 Planned32"), ("Planned26", "Planned28 Planned29"),
+        ("Planned23", "Planned25 Planned26"), ("Planned20", "Planned22 Planned23"),
+        ("Planned17", "Planned19 Planned20"), ("Planned13", "k k Operand Operand Planned16 Planned17"),
+        ("Planned52", "Planned15"), ("Planned55", "Coerce Planned52"), ("Planned53", "InsBnot Planned55"),
+        ("Planned58", "Planned55"), ("Planned56", "InsIneg Planned58"), ("Planned57", "InsIcmpImm x Planned58"),
+        ("Planned54", "Planned56 Planned57"), ("Planned50", "k Operand Planned53 Planned54"),
+        ("Planned61", "Planned52"), ("Planned64", "Coerce Planned61"), ("Planned62", "InsIshl Planned64"),
+        ("Planned67", "Planned64"), ("Planned65", "InsUshr Planned67"), ("Planned70", "Planned67"),
+        ("Planned68", "InsSshr Planned70"), ("Planned69", "Rotate Planned70"),
+        ("Planned66", "Planned68 Planned69"), ("Planned63", "Planned65 Planned66"),
+        ("Planned59", "k k Operand Operand Planned62 Planned63"), ("Planned73", "Planned61"),
+        ("Planned79", "Coerce Planned73"), ("Planned77", "Coerce Planned79"), ("Planned78", "Planned79"),
+        ("Planned76", "Planned77 Planned78"), ("Planned74", "Planned76"), ("Planned75", "Planned76"),
+        ("Planned71", "k Operand Planned74 Planned75"), ("Planned72", "Planned73"),
+        ("Planned60", "Planned71 Planned72"), ("Planned51", "Planned59 Planned60"),
+        ("Planned49", "Planned50 Planned51"), ("Planned47", "Planned49"), ("Planned48", "Planned49"),
+        ("Planned46", "Planned47 Planned48"), ("Planned44", "Planned46"), ("Planned45", "Planned46"),
+        ("Planned14", "Planned44 Planned45"), ("Planned11", "Planned13 Planned14"),
+        ("Planned8", "Planned10 Planned11"), ("Planned5", "Planned7 Planned8"),
+        ("Planned2", "Planned4 Planned5"), ("Planned0", "Planned1 Planned2"), ("Planned", "Planned0"),
+    ]),
+    ("Rotate", "InsIreduce InsRotl InsRotr InsSextend x", [
+        ("Rotate12", ""), ("Rotate10", "Rotate12"), ("Rotate15", "Rotate12"), ("Rotate13", "x Rotate15"),
+        ("Rotate14", "InsSextend Rotate15"), ("Rotate11", "Rotate13 Rotate14"),
+        ("Rotate9", "Rotate10 Rotate11"), ("Rotate7", "InsRotl Rotate9"), ("Rotate8", "InsRotr Rotate9"),
+        ("Rotate6", "Rotate7 Rotate8"), ("Rotate4", "Rotate6"), ("Rotate5", "InsIreduce Rotate6"),
+        ("Rotate3", "Rotate4 Rotate5"), ("Rotate1", "Rotate3"), ("Rotate2", "Rotate3"),
+        ("Rotate0", "Rotate1 Rotate2"), ("Rotate", "Rotate0"),
+    ]),
+]
+_PLAN_REGIONS.extend([
+    (name, call, [(name + "0", call), (name, name + "0")])
+    for name, call in _PLAN_WRAPPERS.items()
+])
+
+_PLAN_TOTAL = [
+    "bits_of", "code", "const$BIN_IMM_SDIV",
+    "const$BIN_IMM_SREM", "const$BYTE", "const$CC_SLE",
+    "const$CC_SLT", "const$CODE_I64", "const$CONV_WRAPPING",
+    "const$F32X4_LOG2", "const$F64X2_LOG2", "const$PLAN_BINOP",
+    "const$PLAN_BNOT", "const$PLAN_CONVERT", "const$PLAN_F64CONST",
+    "const$PLAN_ICMP", "const$PLAN_ICONST", "const$PLAN_INEG",
+    "const$PLAN_NOT", "const$PLAN_SHIFT", "const$PLAN_ZERO",
+    "const$SCALAR_BIN_BAND", "const$SCALAR_BIN_BOR", "const$SCALAR_BIN_BXOR",
+    "const$SCALAR_BIN_IADD", "const$SCALAR_BIN_IMUL", "const$SCALAR_BIN_ISUB",
+    "const$SCALAR_BIN_SREM", "const$SCALAR_BIN_UDIV", "const$SCALAR_BIN_UREM",
+    "const$SHIFT_ISHL", "const$SHIFT_ROTL", "const$SHIFT_SSHR",
+    "const$SHIFT_USHR", "const$UN_FVDEMOTE", "const$UN_FVPROMOTE_LOW",
+    "const$UN_VALL_TRUE", "const$UN_VANY_TRUE", "kind_bits",
+    "kind_mask", "kind_unsigned", "narrow_kind",
+    "narrow_type", "ty_i16", "ty_i8",
+]
+
 _SESSION_ENTRIES = {
     "j": "def_var",
     "k": "temp",
@@ -4471,6 +4692,7 @@ _RESUME_ENTRIES = {
 
 _RESUME_ENTRIES.update(_SESSION_ENTRIES)
 _RESUME_ENTRIES.update(_RESOLVER_ENTRIES)
+_RESUME_ENTRIES.update(_PLAN_ENTRIES)
 
 def _resume_label(key):
     prefix = key.rstrip(_DIGITS)
@@ -4624,6 +4846,7 @@ _RESUME_REGIONS = [
 
 _RESUME_REGIONS.extend(_SESSION_REGIONS)
 _RESUME_REGIONS.extend(_RESOLVER_REGIONS)
+_RESUME_REGIONS.extend(_PLAN_REGIONS)
 _RESUME_LOOPS = sorted({_resume_label(key): True for _, _, blocks in _RESUME_REGIONS for key, _ in blocks})
 _RESUME_FUSED = {
     _resume_label("D0"): _RESUME_ENTRIES["D"],
@@ -4638,7 +4861,8 @@ _RESUME_FUSED.update({
     _resume_label(tag): _RESOLVER_ENTRIES[tag.rstrip(_DIGITS)]
     for tag in ["Alias0", "Alias1", "Alias2", "Alias3", "Fetch0", "Use0"]
 })
-_RESUME_TOTAL = _STRING_TOTAL + _SESSION_TOTAL + _RESOLVER_TOTAL + [
+_RESUME_FUSED.update({_resume_label(tag + "0"): _PLAN_ENTRIES[tag] for tag in _PLAN_WRAPPERS})
+_RESUME_TOTAL = _STRING_TOTAL + _SESSION_TOTAL + _RESOLVER_TOTAL + _PLAN_TOTAL + [
     "Builder::declare_var", "const$EMPTY_KEY", "const$FIRST_TABLE", "const$HASH_MULTIPLIER", "const$HASH_SHIFT",
     "const$MAX_LOAD_PERCENT", "const$PERCENT", "key", "slot_of", "wrapping_shr_u64",
     "const$CONVERT_LAST", "const$CV_BITCAST", "const$CV_BITCAST_LE", "const$CV_UEXTEND", "is_cv", "is_unary", "ty_i64",
@@ -4684,13 +4908,15 @@ def _resume_equations(executable):
 def _resume_module(report, executable):
     proof = _resume_report(report, executable)
     equations = _resume_equations(executable)
-    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3", "J9", "B8", "B34", "O6", "N13", "I10", "Q19", "K6", "G12", "M12", "U10", "W18", "j0", "k0", "Local0", "Machine2", "Read11", "Use0"]:
+    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3", "J9", "B8", "B34", "O6", "N13", "I10", "Q19", "K6", "G12", "M12", "U10", "W18", "j0", "k0", "Local0", "Machine2", "Read11", "Use0", "Planned10", "Planned13", "Operand0", "Coerce0"]:
         bad = executable.replace("«" + _resume_label(key) + "»", "«altered»")
         error, _ = catch(_resume_equations, bad)
         _require(error, "Accepted changed continuation blocks")
     for bad in [
         report.replace("«" + _resume_label("S1") + _ARENA_FUEL + "»", "«altered»"),
         report.replace(_RESUME_ENTRIES["D"] + ": fuel", "missing"),
+        report.replace("operand: fuel", "operand: total"),
+        report.replace("const$SCALAR_BIN_UREM: total", "const$SCALAR_BIN_UREM: partial"),
         report.replace("Func::inst_block: total", "Func::inst_block: partial"),
         report.replace("Ssa::use_var: fuel", "Ssa::use_var: total"),
         report.replace("Builder::value_type: total", "Builder::value_type: partial"),
@@ -5169,6 +5395,31 @@ fn main() -> u64 {
     let missing = use_var(inout unbound, Var { id: 0 });
     if missing.id != invalid() || unbound.raw.ok() {
         return 105;
+    }
+    let mut fixture = SessionBuilder { raw: new_builder(sig, in abi.as_slice()), helpers: ChunkSeq::new[Func]() };
+    let entry_plan = fixture.raw.create_block();
+    fixture.raw.position = entry_plan;
+    let lhs = Value { id: fixture.raw.append_block_param(entry_plan, TyCode::I64) };
+    let rhs = Value { id: fixture.raw.append_block_param(entry_plan, TyCode::I64) };
+    let total = planned(inout fixture, PLAN_BINOP, SCALAR_BIN_IADD, 0, true, lhs, rhs);
+    let diff = planned(inout fixture, PLAN_BINOP, SCALAR_BIN_ISUB, 0, false, total, rhs);
+    let rem = planned(inout fixture, PLAN_BINOP, SCALAR_BIN_UREM, 0, true, diff, rhs);
+    let cmp = planned(inout fixture, PLAN_ICMP, 8, 0, false, rem, lhs);
+    if !fixture.raw.ok() || fixture.raw.var_types.len() != 8 || cmp.id == invalid() {
+        return 106;
+    }
+    let f = fixture.raw.f;
+    if f.inst(f.value_inst(total.id)).op != Bin::Iadd || f.inst(f.value_inst(diff.id)).op != Bin::Isub {
+        return 107;
+    }
+    let ri = f.value_inst(rem.id);
+    if f.inst(ri).op != Bin::Urem || f.arg(ri, 0) != diff.id || f.arg(ri, 1) != rhs.id {
+        return 108;
+    }
+    let ext = f.value_inst(cmp.id);
+    let compare = f.value_inst(f.arg(ext, 0));
+    if f.inst(ext).op != Cv::Uextend || f.inst(compare).flags != cc_ule() || f.arg(compare, 0) != rem.id {
+        return 109;
     }
     let _ = temp(inout api_temps, Value { id: invalid() });
     if api_temps.raw.ok() || api_temps.raw.var_types.len() != 2 { return 102; }
@@ -7788,10 +8039,11 @@ _RESOLVER_FUEL_DEPS = [
     for name in _RESOLVER_LOOPS
     if name not in _RESUME_FUSED
 ]
+_PLAN_LOOPS = [_resume_label(key) for _, _, blocks in _PLAN_REGIONS for key, _ in blocks]
 _RESUME_FUEL_DEPS = [
     _RESUME_EMITTED + name + (_ARENA_FUEL_BODY if name in _RESUME_BACK_EDGES else _ARENA_FUEL)
     for name in _RESUME_LOOPS
-    if name not in _SESSION_LOOPS and name not in _RESOLVER_LOOPS and
+    if name not in _SESSION_LOOPS and name not in _RESOLVER_LOOPS and name not in _PLAN_LOOPS and
        name not in _RESUME_FUSED and name not in _PARAM_LOOPS and
        not any([name in block for block in _GUARD_LOOPS.values()])
 ]
@@ -7914,7 +8166,88 @@ _ARENA_ARM_DEPS = {
 _SESSION = _RESUME_EMITTED + "Session."
 _TEMPORARY = _RESUME_EMITTED + "Temporaries."
 
+_PLAN_EMISSION = _RESUME_EMITTED + "Scalar."
+_PLAN_FUEL_DEPS = [
+    _RESUME_EMITTED + name + _ARENA_FUEL
+    for name in _PLAN_LOOPS
+    if name not in _RESUME_FUSED and name != _PLAN_ENTRIES["Planned"]
+]
+
 _RESUME_DEPS = {
+    _TEMPORARY + "local_declarations": [
+        _TEMPORARY + "temp_stored", _TEMPORARY + "saved_stacks", _TEMPORARY + "defined_again",
+        _TEMPORARY + "declaration", _TEMPORARY + "Defined.keeps", _TEMPORARY + "LocalName",
+    ],
+    _PLAN_EMISSION + "coerce_identity": [
+        _PLAN_EMISSION + "wordKind", _PLAN_EMISSION + "coerceAt", _RESUME_OPEN + "Coerce",
+        _RESUME_EMITTED + "coerce" + _ARENA_FUEL,
+    ],
+    _PLAN_EMISSION + "operand_word": [
+        _TEMPORARY + "use_local", _PLAN_EMISSION + "operandAt", _RESUME_OPEN + "Operand",
+        _RESUME_EMITTED + "operand" + _ARENA_FUEL,
+    ],
+    _PLAN_EMISSION + "KeptWords.trans": [_TRANSFER + "Kept.trans", _PLAN_EMISSION + "KeptWords"],
+    _PLAN_EMISSION + "kept_after": [
+        _TRANSFER + "ensured", _TRANSFER + "ensure_ready", _TEMPORARY + "afterUse", _PLAN_EMISSION + "KeptWords",
+    ],
+    _PLAN_EMISSION + "kept_room": [_PLAN_EMISSION + "KeptWords", _TRANSFER + "Available", _TRANSFER + "Kept.blocks"],
+    _PLAN_EMISSION + "kept_value": [
+        _PLAN_EMISSION + "KeptWords", _TRANSFER + "SSAWord", _RESUME_EMITTED + "Func::value_type",
+        _RESUME_EMITTED + "Func::val",
+    ],
+    _PLAN_EMISSION + "inputs_ready": [
+        _TEMPORARY + "local_declarations", _TEMPORARY + "still_local", _PLAN_EMISSION + "operand_word",
+        _PLAN_EMISSION + "kept_after", _PLAN_EMISSION + "KeptWords.trans", _TRANSFER + "available_step",
+    ],
+    _PLAN_EMISSION + "binary_path": [
+        _PLAN_EMISSION + "planAt", _PLAN_EMISSION + "rawBinary", _PLAN_EMISSION + "plannedInputs",
+        _PLAN_EMISSION + "request", _RESUME_OPEN + "Planned", _RESUME_OPEN + "InsBinary",
+        _RESUME_OPEN + "InsIadd", _RESUME_OPEN + "InsIsub", _RESUME_OPEN + "InsUrem",
+        _TEMPORARY + "tempAt", _PLAN_EMISSION + "operandAt", _TRANSFER + "binaryAt",
+    ],
+    _PLAN_EMISSION + "comparison_path": [
+        _PLAN_EMISSION + "planAt", _PLAN_EMISSION + "rawComparison", _PLAN_EMISSION + "plannedInputs",
+        _RESUME_OPEN + "Planned", _RESUME_OPEN + "InsIcmp", _RESUME_OPEN + "x",
+        _TRANSFER + "GuardOp.tag", _TRANSFER + "compareAt", _TRANSFER + "conversionAt",
+    ],
+    _PLAN_EMISSION + "inputs_exact": [
+        _PLAN_EMISSION + "plannedInputs", _PLAN_EMISSION + "reportedInputs", _PLAN_EMISSION + "Inputs.steps",
+    ],
+    _PLAN_EMISSION + "reported_binary": [
+        _PLAN_EMISSION + "afterInputs", _PLAN_EMISSION + "binaryTail", _PLAN_EMISSION + "binaryPlan",
+        _RESUME_EMITTED + "planned" + _ARENA_FUEL,
+    ] + _PLAN_FUEL_DEPS,
+    _PLAN_EMISSION + "reported_compare": [
+        _PLAN_EMISSION + "afterInputs", _PLAN_EMISSION + "compareTail", _PLAN_EMISSION + "comparePlan",
+        _RESUME_EMITTED + "planned" + _ARENA_FUEL,
+    ],
+    _PLAN_EMISSION + "reported_tail": [_PLAN_EMISSION + "afterInputs", _PLAN_EMISSION + "reportedInputs"],
+    _PLAN_EMISSION + "binary_done": [
+        _PLAN_EMISSION + "binaryTail", _PLAN_EMISSION + "binaryDepth", _RESUME_EMITTED + "ins_binary" + _ARENA_FUEL,
+        _RESUME_EMITTED + "Builder::binary" + _ARENA_FUEL,
+    ],
+    _PLAN_EMISSION + "planned_binary": [
+        _PLAN_EMISSION + "binary_path", _PLAN_EMISSION + "reported_binary", _PLAN_EMISSION + "reported_tail",
+        _PLAN_EMISSION + "inputs_exact", _PLAN_EMISSION + "binary_done",
+    ],
+    _PLAN_EMISSION + "compare_done": [
+        _PLAN_EMISSION + "compareTail", _RESUME_EMITTED + "cc_of",
+        _RESUME_EMITTED + "Builder::icmp" + _ARENA_FUEL, _RESUME_EMITTED + "Builder::convert" + _ARENA_FUEL,
+    ],
+    _PLAN_EMISSION + "planned_compare": [
+        _PLAN_EMISSION + "comparison_path", _PLAN_EMISSION + "reported_compare", _PLAN_EMISSION + "reported_tail",
+        _PLAN_EMISSION + "inputs_exact", _PLAN_EMISSION + "compare_done",
+    ],
+    _PLAN_EMISSION + "planned_word": [
+        _PLAN_EMISSION + "inputs_ready", _PLAN_EMISSION + "kept_room", _PLAN_EMISSION + "kept_value",
+        _PLAN_EMISSION + "planned_binary", _TRANSFER + "binary_stored", _TRANSFER + "read_word",
+    ],
+    _PLAN_EMISSION + "planned_guard": [
+        _PLAN_EMISSION + "inputs_ready", _PLAN_EMISSION + "kept_room", _PLAN_EMISSION + "kept_value",
+        _PLAN_EMISSION + "planned_compare", _PLAN_EMISSION + "readComparison", _TRANSFER + "compare_exact",
+        _TRANSFER + "conversion_exact", _TRANSFER + "read_guard", _TRANSFER + "extended_value",
+    ],
+    _PLAN_EMISSION + "zero_modulus": [_PLAN_EMISSION + "planned_word", _TRANSFER + "WordOp.value"],
     _TEMPORARY + "local_hit": [
         _TEMPORARY + "lookup_exact", _RESUME_OPEN + "Local", _TEMPORARY + "checkHere", _TEMPORARY + "pushed",
         _RESUME_EMITTED + "Ssa::use_var_nonlocal" + _ARENA_FUEL,
@@ -7954,6 +8287,7 @@ _RESUME_DEPS = {
     _TEMPORARY + "after_metadata": [_TEMPORARY + "afterUse", _TEMPORARY + "ensured_types"],
     _TEMPORARY + "two_accesses": [_TEMPORARY + "read_two", _TEMPORARY + "after_metadata", _TEMPORARY + "still_local"],
     _TEMPORARY + "resolved_pair": [
+        _TEMPORARY + "local_declarations",
         _TEMPORARY + "temp_stored", _TEMPORARY + "two_accesses", _TEMPORARY + "saved_stacks",
         _TEMPORARY + "defined_again", _TEMPORARY + "declaration", _TEMPORARY + "Defined.keeps",
     ],
