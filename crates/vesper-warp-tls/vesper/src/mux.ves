@@ -7,10 +7,11 @@ use self::recovery::{
     recovery_timeout, recovery_event, recovery_can_send, EVENT_ACKED, EVENT_LOST
 };
 use self::space::{
-    ReceiveSpace, SpaceError, receive_space_new, receive_data, ack_frame, ack_sent, DATA_INDEX
+    ReceiveSpace, SpaceError, receive_space_new, receive_data, receive_prepared, ack_frame,
+    ack_sent, DATA_INDEX
 };
-use self::update::{OneRtt, send_phase, seal, acked};
-use self::packet::short_packet;
+use self::update::{OneRtt, Prepared, send_phase, seal, acked};
+use self::packet::{short_packet, PacketInfo};
 use self::params::MAX_CID_LEN;
 use self::datagram::{encode_datagram, TYPE_LEN};
 use @vesper/warp::{
@@ -550,7 +551,43 @@ pub fn mux_open(
 ] {
     path.delivered.clear();
     before_receive(inout path, now_ns);
-    let mut opened = receive_data(inout path.numbers, inout keys, inout packet, in dcid, now_ns);
+    let opened = receive_data(inout path.numbers, inout keys, inout packet, in dcid, now_ns);
+    on_open(inout path, inout keys, in packet, opened, now_ns)
+}
+
+pub fn mux_open_prepared(
+    inout path: Mux,
+    inout prepared: Prepared,
+    inout packet: Slice[u8],
+    in dcid: Slice[u8],
+    now_ns: u64
+) -> Opened eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[RecoveryError]
+] {
+    path.delivered.clear();
+    before_receive(inout path, now_ns);
+    let opened = receive_prepared(
+        inout path.numbers,
+        inout prepared,
+        inout packet,
+        in dcid,
+        now_ns
+    );
+    on_open(inout path, inout prepared.keys, in packet, opened, now_ns)
+}
+
+fn on_open(
+    inout path: Mux,
+    inout keys: OneRtt,
+    in packet: Slice[u8],
+    data: Opened,
+    now_ns: u64
+) -> Opened eff [Fail[SpaceError], Fail[RecoveryError]] {
+    let mut opened = data;
     match path.numbers.peer_close {
         Option::Some(signal) => {
             path.life.phase = ConnectionPhase::PeerDraining;
@@ -644,6 +681,74 @@ pub fn mux_send(
     if path.life.phase != ConnectionPhase::Connected {
         return send_close(inout path, inout keys, in dcid, now_ns, inout dst);
     }
+    match schedule_packet(inout path, in keys, in dcid, exponent, now_ns, inout dst) {
+        Option::Some(plan) => transmit(inout path, inout keys, plan, now_ns, inout dst),
+        Option::None => 0,
+    }
+}
+
+// Packet number and send accounting are shared between one-shot and
+// prepared crypto handles. A departure is sealed once before commit.
+pub copy struct Departure {
+    frame: PacketInfo,
+    pn: u64,
+    eliciting: bool,
+    ack: bool,
+    pace: bool
+}
+
+fn transmit(
+    inout path: Mux,
+    inout keys: OneRtt,
+    plan: Departure,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [Ffi[Crypto], Fail[WcErr], Fail[RecoveryError]] {
+    let size = seal(
+        inout keys,
+        plan.pn,
+        inout dst[0..plan.frame.packet_len],
+        plan.frame.pn_offset,
+        plan.frame.payload_len
+    );
+    commit_departure(inout path, plan, size, now_ns);
+    size
+}
+
+pub fn commit_departure(
+    inout path: Mux,
+    plan: Departure,
+    size: u64,
+    now_ns: u64
+) eff [Fail[RecoveryError]] {
+    recovery_sent(
+        inout path.recovery,
+        PktType::OneRtt,
+        plan.pn,
+        now_ns,
+        wrapping_u32(size),
+        plan.eliciting,
+        plan.eliciting
+    );
+    if plan.ack {
+        ack_sent(inout path.numbers);
+    }
+    if plan.eliciting {
+        if plan.pace {
+            let _ = self::delivery::schedule(inout path.recovery.bbr, wrapping_u32(size), now_ns);
+        }
+        restart(inout path, now_ns, false);
+    }
+}
+
+pub fn schedule_packet(
+    inout path: Mux,
+    in keys: OneRtt,
+    in dcid: Slice[u8],
+    exponent: u8,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> Option[Departure] eff [Fail[HdrErr], Fail[FrameErr], Fail[AckErr], Fail[RecoveryError]] {
     let pn = path.next_pn;
     let phase = send_phase(in keys);
     let probe = path.probes != 0;
@@ -674,7 +779,7 @@ pub fn mux_send(
         short_packet(in dcid, in path.ack[0..n], pn, PN_BYTES, phase, inout dst)
     } else {
         if !probe && !ready {
-            return 0;
+            return Option::None;
         }
         let info = match path.slots.try_get(slot) {
             Option::Some(payload) => {
@@ -707,7 +812,7 @@ pub fn mux_send(
             },
             Option::None => {
                 if !probe {
-                    return 0;
+                    return Option::None;
                 }
                 // A lost DATAGRAM never becomes reliable. A standalone
                 // PING can elicit an ACK and free the congestion window.
@@ -721,32 +826,7 @@ pub fn mux_send(
         info
     };
     path.next_pn = pn +% 1;
-    let size = seal(
-        inout keys,
-        pn,
-        inout dst[0..frame.packet_len],
-        frame.pn_offset,
-        frame.payload_len
-    );
-    recovery_sent(
-        inout path.recovery,
-        PktType::OneRtt,
-        pn,
-        now_ns,
-        wrapping_u32(size),
-        eliciting,
-        eliciting
-    );
-    if n != 0 {
-        ack_sent(inout path.numbers);
-    }
-    if eliciting {
-        if !probe {
-            let _ = self::delivery::schedule(inout path.recovery.bbr, wrapping_u32(size), now_ns);
-        }
-        restart(inout path, now_ns, false);
-    }
-    size
+    Option::Some(Departure { frame, pn, eliciting, ack: n != 0, pace: !probe })
 }
 
 // PATH_CHALLENGE, PATH_RESPONSE and DATAGRAM never enter the reliable
@@ -760,9 +840,24 @@ pub fn mux_unreliable(
     now_ns: u64,
     inout dst: Slice[u8]
 ) -> u64 eff [Ffi[Crypto], Fail[WcErr], Fail[HdrErr], Fail[FrameErr], Fail[RecoveryError]] {
+    match schedule_unreliable(inout path, in keys, in dcid, in frames, pad_to, now_ns, inout dst) {
+        Option::Some(plan) => transmit(inout path, inout keys, plan, now_ns, inout dst),
+        Option::None => 0,
+    }
+}
+
+pub fn schedule_unreliable(
+    inout path: Mux,
+    in keys: OneRtt,
+    in dcid: Slice[u8],
+    in frames: Slice[u8],
+    pad_to: u64,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> Option[Departure] eff [Fail[HdrErr], Fail[FrameErr]] {
     expire(inout path, now_ns);
     if path.life.phase != ConnectionPhase::Connected {
-        return 0;
+        return Option::None;
     }
     let overhead = SHORT_PREFIX +% dcid.len() +% PN_BYTES +% Size::Tag;
     let n = if pad_to > overhead +% frames.len() {
@@ -779,7 +874,7 @@ pub fn mux_unreliable(
         || !room(in path, reserve)
         || !recovery_can_send(in path.recovery, n +% overhead)
     {
-        return 0;
+        return Option::None;
     }
     let pn = path.next_pn;
     let phase = send_phase(in keys);
@@ -791,16 +886,7 @@ pub fn mux_unreliable(
         short_packet(in dcid, in payload.as_slice(), pn, PN_BYTES, phase, inout dst)
     };
     path.next_pn = pn +% 1;
-    let size = seal(
-        inout keys,
-        pn,
-        inout dst[0..frame.packet_len],
-        frame.pn_offset,
-        frame.payload_len
-    );
-    recovery_sent(inout path.recovery, PktType::OneRtt, pn, now_ns, wrapping_u32(size), true, true);
-    restart(inout path, now_ns, false);
-    size
+    Option::Some(Departure { frame, pn, eliciting: true, ack: false, pace: false })
 }
 
 pub fn mux_datagram(
