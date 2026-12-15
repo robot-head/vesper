@@ -22,13 +22,25 @@ The socket builds a free stack and a state table at setup. Reserving
 and recycling a frame take constant time. Counting frames, looking up a
 lease and retiring an owner scan the table.
 
+After a live bind, `socket.binding` holds the interface index, queue ID
+and the zero-copy refusal errno when copy mode was needed. Replay
+sockets have no binding. If both attempts fail, `OpenError::BindFailed`
+retains the two errors and the driver releases all mappings and the fd.
+
 - Reserve receive frames with `xdp_fill`. Leave some free for transmission.
+  Call `xdp_wake_rx` after posting. It reads the fill ring flag with acquire
+  ordering and issues a zero-length nonblocking receive only on request.
 - Pass a local address to `xdp_read`. It fills the peer address and datagram
   buffers and recycles the frame. Zero bytes indicate an empty ring or a
   discarded frame.
 - Call `xdp_send` with the local address, destination and QUIC packet.
   A true result publishes the descriptor. Use `xdp_wake` to notify the
   driver and drain `xdp_complete` to release transmitted frames.
+  `xdp_wake_tx` exposes the detailed result. As in the Rust driver,
+  EAGAIN, EBUSY, ENETDOWN and ENOBUFS return `Wake::Deferred(errno)`
+  and count as success for `xdp_wake`. A descriptor is already published
+  at this point. Retrying the wakeup does not require queueing it again.
+  `Wake::WakeFailed(errno)` reports any other failure.
 - For a QUIC application packet tracked by recovery, call `xdp_submit`
   with a `Lease` containing the connection owner and packet number.
   Give each connection incarnation a distinct owner for the socket's
@@ -83,6 +95,9 @@ overrun and replays address and datagram queue operations against anonymous
 mappings. A configured pair exercises frames across the 64-frame boundary,
 unequal chunk sizes and headroom, independent TX, completion and RX
 backpressure, automatic refill and both lease release orders.
+It checks fallback metadata and transient errors, toggles the
+fill ring wakeup flag, and verifies EBADF from nonblocking receive, send
+and both bind attempts on the invalid replay descriptor.
 Run `vesper test crates/vesper-warp-umem/vesper/xdp/codec` for
 ring alignment, counter wrap, descriptor and datagram tests.
 
