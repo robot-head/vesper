@@ -9863,10 +9863,22 @@ fn stage2_infix_grouping_matches_lowering() {
     const IMPORTS: &str = r#"
 use @vesper/ast::{EX_BINARY, EX_UNARY, expr_at, none};
 use @vesper/ast::lower::{lower_source, n32};
+use @vesper/front::parse::{precedence};
+use @vesper/front::kinds::{k_eq, k_wrap_mul_eq};
 use @vesper-std/intern::{symbol_from_id};
 "#;
     const MAIN: &str = r#"
 pub fn main() -> u64 {
+    let table_size: u64 = 128;
+    let kind_count: u64 = 256;
+    let assign: u64 = 1;
+    if precedence(k_eq()) != assign || precedence(k_wrap_mul_eq()) != assign
+        || precedence(wrapping_u8(table_size -% 1)) != 0 {
+        return 0;
+    }
+    for raw in table_size..kind_count {
+        if precedence(wrapping_u8(raw)) != 0 { return 0; }
+    }
     let invalid = lower_source(in "fn f() { x +% }");
     if !invalid.p.d.code.is_empty() && test_binary_grouping() && test_cast_operand()
         && test_binary_children()
@@ -9881,7 +9893,7 @@ pub fn main() -> u64 {
         let (_, body) = source.split_once(START).unwrap();
         let (tests, _) = body.split_once(END).unwrap();
         let probe = format!("{IMPORTS}{START}{tests}\n{MAIN}");
-        let package = manifest(STEM, &["intern"], &["ast"]);
+        let package = manifest(STEM, &["intern"], &["ast", "front"]);
         let component = build(STEM, &package, &probe).unwrap();
         assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
     });
