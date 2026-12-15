@@ -2,6 +2,18 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 dynamic arena arithmetic (#7802)
+
+**Owner review requested** for the matrix and review records. The
+machine-operation group of `aspect manuscript chapter-one` passed focused
+replay for 18 new roots, 68 dependencies and 17,612 declarations. There
+were no markers and only `propext`, `Quot.sound` and `Classical.choice`.
+Both emission modes passed 61 controls. The generated remainder,
+alignment, bump and charge calculations agree with the linear handler
+under the stated live-input and instruction-capacity assumptions. This
+uses semantic branch decisions and integer evaluation. Item 10 still
+requires the path from clause traversal through machine execution.
+
 ## Chapter 1 instructions before resume (#7802)
 
 **Owner review requested** for the matrix and review records. Item 10

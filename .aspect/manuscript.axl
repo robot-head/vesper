@@ -303,6 +303,7 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/ArenaInsertion.lean",
         "packages/vesper-egraph/proofs/ArenaDirect.lean",
         "packages/vesper-egraph/proofs/ArenaArithmetic.lean",
+        "packages/vesper-egraph/proofs/ArenaMachine.lean",
     ],
     "ArenaGraphProofs": [
         "packages/vesper-egraph/proofs/ArenaGraphMemo.lean",
@@ -3063,6 +3064,9 @@ _RESUME_SOURCES = [
     "packages/vesper-codegen-scalar/src/handlers.ves",
     "packages/vesper-cranelift-native/src/api.ves",
     "packages/vesper-cranelift-native/src/codes.ves",
+    "packages/vesper-cranelift-native/src/machine.ves",
+    "packages/vesper-cranelift-native/src/machine_ops.ves",
+    "packages/vesper-cranelift-native/src/types.ves",
     "packages/vesper-cranelift-native/src/builder.ves",
     "packages/vesper-cranelift-native/src/ssa.ves",
     "packages/vesper-cranelift-native/src/func.ves",
@@ -3123,7 +3127,7 @@ def _resume_wiring(body, handlers, api, builder):
         r.dn = 1;""" in _resume_part(builder, "pub fn jump(", "\n    }"),
              "Changed native jump destination")
 
-def _resume_text(body, handlers, api, codes, builder, ssa, func):
+def _resume_text(body, handlers, api, codes, machine, operations, types, builder, ssa, func):
     _resume_wiring(body, handlers, api, builder)
     for before, after in [
         ("let tail = w.next() != 0;", "let tail = false;"),
@@ -3198,6 +3202,19 @@ def _resume_text(body, handlers, api, codes, builder, ssa, func):
         "}",
         _resume_part(builder, "pub fn pair(", "// An operand of a batch"),
         _resume_part(codes, "pub enum TyCode:", "pub enum BinImm:"),
+        _resume_part(types, "pub const TY_I8:", "pub const LANE_SHIFT:"),
+        _resume_part(types, "pub fn lane_bits(", "pub fn bytes("),
+        _resume_part(machine, "pub fn integer_width(", "// `float_width`"),
+        _resume_part(machine, "pub const OP_ADD:", "pub const OP_NEG:"),
+        _resume_part(machine, "pub const OP_SIGNED_DIV:", "pub const OP_SIGNED_MUL_HIGH:"),
+        _resume_part(machine, "pub const ABSENT:", "\n"),
+        _resume_part(operations, "const BIN_IADD:", "const BIN_UMULHI:"),
+        _resume_part(operations, "const BIN_BAND:", "const BIN_BAND_NOT:"),
+        _resume_part(operations, "const IMM_IADD:", "const IMM_IRSUB:"),
+        _resume_part(operations, "const IMM_BAND:", "const IMM_ISHL:"),
+        _resume_part(operations, "fn is_bin(", "fn is_un("),
+        _resume_part(operations, "fn binary_op(", "fn immediate_op("),
+        _resume_part(operations, "fn division_op(", "fn checked_binary_op("),
         _resume_part(func, "fn no_value(", "\n}") + "\n}",
         "impl Func {",
         _resume_part(func, "    pub fn val(", "    pub fn blk("),
@@ -3342,6 +3359,15 @@ _RESUME_FUSED = {
     "$block_" + _OWNED_COUNT + "_0": _OWNED_COUNT,
 }
 _RESUME_TOTAL = _STRING_TOTAL + [
+    "binary_op", "const$ABSENT", "const$BIN_BAND", "const$BIN_BOR", "const$BIN_BXOR",
+    "const$BIN_IADD", "const$BIN_IMUL", "const$BIN_ISUB", "const$BIN_SDIV", "const$BIN_SREM",
+    "const$BIN_UDIV", "const$BIN_UREM", "const$IMM_BAND", "const$IMM_BOR", "const$IMM_BXOR",
+    "const$IMM_IADD", "const$IMM_IMUL", "const$IMM_SDIV", "const$IMM_SREM", "const$IMM_UDIV",
+    "const$IMM_UREM", "const$OP_ADD", "const$OP_AND", "const$OP_MUL", "const$OP_OR",
+    "const$OP_SIGNED_DIV", "const$OP_SIGNED_REM", "const$OP_SUB", "const$OP_UNSIGNED_DIV", "const$OP_UNSIGNED_REM",
+    "const$OP_XOR", "const$TY_F32", "const$TY_F64", "const$TY_I128", "const$TY_I16",
+    "const$TY_I32", "const$TY_I64", "const$TY_I8", "division_op", "integer_width",
+    "is_bin", "is_imm", "lane_bits",
     "Builder::block_param", "Builder::fail", "Builder::ok", "Builder::valid", "Builder::valid_block",
     "Builder::is_filled", "Builder::is_pristine", "Builder::status_of",
     "Func::append_block", "Func::append_inst", "Func::dest_id", "Func::inst", "Func::is_inserted",
@@ -3376,6 +3402,8 @@ def _resume_module(report, executable):
     for bad in [
         report.replace("«" + _resume_label("S1") + _ARENA_FUEL + "»", "«altered»"),
         report.replace(_RESUME_ENTRIES["D"] + ": fuel", "missing"),
+        report.replace("division_op: total", "division_op: partial"),
+        report.replace("binary_op: total", "binary_op: fuel"),
         report.replace("Ssa::pred: total", "Ssa::pred: partial"),
         report.replace("Words::next: total", "Words::next: partial"),
     ]:
@@ -3555,6 +3583,19 @@ fn main() -> u64 {
     if arithmetic.f.inst(producer).op != Bin::Urem || arithmetic.f.arg(producer, 1) != alignment {
         return 51;
     }
+    let remainder = arithmetic.f.inst(producer);
+    let padded = arithmetic.f.inst(arithmetic.f.value_inst(pad));
+    let plus = arithmetic.f.inst(arithmetic.f.value_inst(addr));
+    if integer_width(remainder.ty) != 64 || division_op(remainder) != OP_UNSIGNED_REM {
+        return 59;
+    }
+    if binary_op(plus) != OP_ADD || binary_op(padded) != OP_SUB || binary_op(remainder) != ABSENT {
+        return 60;
+    }
+    if division_op(plus) != ABSENT || division_op(padded) != ABSENT || integer_width(TyCode::F64) != 0 {
+        return 61;
+    }
+    if division_op(row(Cat::Binary, Bin::Srem, TyCode::I64)) != OP_SIGNED_REM { return 62; }
     if arithmetic.f.arg(arithmetic.last, 0) != new_cursor || arithmetic.f.arg(arithmetic.last, 1) != cursor {
         return 52;
     }
@@ -6151,6 +6192,43 @@ def _guard_deps(key, recursive):
     return [_RESUME_EMITTED + name + _ARENA_FUEL + ("._f" if name in back else "") for name in _GUARD_LOOPS[key]]
 
 _RESUME_DEPS = {
+    _TRANSFER + "choose_word": [
+        _TRANSFER + "WordOp.source", _TRANSFER + "WordOp.selected", _TRANSFER + "decodeOp",
+        _RESUME_EMITTED + "division_op", _RESUME_EMITTED + "binary_op", _RESUME_EMITTED + "is_bin",
+        _RESUME_EMITTED + "is_imm", _RESUME_EMITTED + "integer_width", _RESUME_EMITTED + "lane_bits",
+    ],
+    _TRANSFER + "read_word": [
+        _TRANSFER + "choose_word", _TRANSFER + "generated_pair", _TRANSFER + "observeWord",
+        _RESUME_EMITTED + "Func::value_inst", _RESUME_EMITTED + "Func::arg",
+    ],
+    _TRANSFER + "finishes_yield": [_TRANSFER + "Run.yield", _TRANSFER + "Finishes"],
+    _TRANSFER + "finishes_then": [_TRANSFER + "Run.thenDo", _TRANSFER + "Finishes"],
+    _TRANSFER + "available_step": [_TRANSFER + "Available", _TRANSFER + "Room"],
+    _TRANSFER + "available_less": [_TRANSFER + "Available"],
+    _TRANSFER + "previous_value": [_TRANSFER + "widen", _TRANSFER + "narrow", _RESUME_EMITTED + "Func::value_type"],
+    _TRANSFER + "available_next": [_TRANSFER + "Generated", _TRANSFER + "Available"],
+    _TRANSFER + "word_step": [
+        _TRANSFER + "read_word", _TRANSFER + "binary_stored", _TRANSFER + "available_next", _TRANSFER + "previous_value",
+        _TRANSFER + "available_step", _TRANSFER + "wordAt", _TRANSFER + "updateWord", _TRANSFER + "WordOp.value",
+    ],
+    _TRANSFER + "Preserved.trans": [_TRANSFER + "Extends.trans", _TRANSFER + "Preserved"],
+    _TRANSFER + "zero_remainder": [_TRANSFER + "read_word", _TRANSFER + "WordOp.value"],
+    _TRANSFER + "align_word": [
+        _TRANSFER + "alignWord", _TRANSFER + "padWord", _TRANSFER + "word_step", _TRANSFER + "Preserved.trans",
+        _TRANSFER + "available_less", _TRANSFER + "finishes_then", _TRANSFER + "finishes_yield",
+    ],
+    _TRANSFER + "bump_words": [
+        _TRANSFER + "align_word", _TRANSFER + "word_step", _TRANSFER + "bumpWords", _TRANSFER + "Preserved.trans",
+    ],
+    _ARENA + "computed_dispatch": [_ARENA + "computedReply", _ARENA + "fitsWord", _TRANSFER + "padWord", "Vesper.dispatch_arena"],
+    _ARENA + "dynamic_words": [
+        _TRANSFER + "bump_words", _TRANSFER + "word_step", _ARENA + "dynamicAt", _ARENA + "computedReply",
+    ],
+    _ARENA + "dynamic_link": [_ARENA + "dynamic_words", _ARENA + "computed_dispatch", _ARENA + "linked_dispatch"],
+    _ARENA + "computed_layout": [_ARENA + "dynamic_words", _ARENA + "computed_dispatch", _ARENA + "dispatched_bump"],
+    _ARENA + "computed_total": [
+        _ARENA + "dynamic_link", _ARENA + "routed_agree", _ARENA + "linked_total", _ARENA + "wordSteps", _ARENA + "wordReports",
+    ],
     _TRANSFER + "one_result": [
         _RESUME_OPEN + "R", _RESUME_OPEN + "R1", _TRANSFER + "singleResult", _RESUME_EMITTED + "Func::new_value",
     ],
