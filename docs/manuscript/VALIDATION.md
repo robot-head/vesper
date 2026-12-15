@@ -1,5 +1,25 @@
 # Manuscript publication checks
 
+## Chapter 1 session entry and record readback (#7802)
+
+**Owner review requested** for the matrix and review records.
+Using the composed CLI with SHA-256
+`ce3bdf77ea65d3c756654474a8d0e3f5c5eea5d9d3c6e7a63af417ed4c7231d1`,
+the continuation controls from
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE`
+passed with and without optimization. They include the two consecutive
+failures, wraparound at the largest index, a scalar return and the
+zero inserted after an aggregate copy. Focused dependency and native
+replay passed on 111 session theorems and 5,465 constants. Only
+`propext`, `Classical.choice` and `Quot.sound` occurred.
+
+`vesper build --lib --lib-name vesper_native_lib --target x86_64-unknown-linux-gnu packages/vesper-native-lib -o /tmp/session.o`
+produced 26,664,320 object bytes and 36 exported functions with shipped
+compiler SHA-256
+`68f93b878e437061be9969129d1f55a3a84d5968809fe0446189c68645cb5133`.
+This checks code generation only. Native session execution, entry
+preconditions and scheduler correspondence still need independent checks.
+
 ## Chapter 1 scalar plan producer (#7802)
 
 **Owner review requested** for the evidence matrix and both review records.
