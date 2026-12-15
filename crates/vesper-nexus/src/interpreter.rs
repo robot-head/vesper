@@ -14,6 +14,11 @@
 //! Unsupported encodings and invalid bodies fail before guest execution.
 //! The status and fuel counter are available after a trap.
 //!
+//! `wasm_validate_core` checks a module's declared types and instruction
+//! bodies without resolving imports, allocating guest memory or running
+//! startup. It returns `OK` or `INVALID` for the supported binary profile.
+//! A valid module can still fail to link, initialize or run.
+//!
 //! `wasm_open_core` validates and instantiates a module with an independent
 //! startup fuel budget. Use `wasm_invoke` with that instance, the same
 //! memory image, an exact result slice and a fresh fuel budget per call.
@@ -81,7 +86,7 @@ pub use crate::binding::{
     wasm_admit, wasm_call, wasm_cancel, wasm_core, wasm_destroy, wasm_dispatch, wasm_host,
     wasm_instantiate, wasm_invoke, wasm_job, wasm_kv, wasm_link_core, wasm_open_core,
     wasm_play_journal, wasm_plugin, wasm_poll, wasm_progress, wasm_record_journal, wasm_replay,
-    wasm_schedule, wasm_state, wasm_values,
+    wasm_schedule, wasm_state, wasm_validate_core, wasm_values,
 };
 
 impl BlobSlot {

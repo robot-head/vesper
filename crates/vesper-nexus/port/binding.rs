@@ -2684,6 +2684,7 @@ unsafe extern "C" {
     fn vesper_nexus_wasm_replay(h: *mut u64, choices: *mut u64, events: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_schedule(result: *mut u64, bytes: *mut u64, calls: *mut u64, slots: i64, seeded: i64, seed: i64, trace: *mut u64) -> i64;
     fn vesper_nexus_wasm_state(result: *mut u64, h: *mut u64, id: i64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wasm_validate_core(bytes: *mut u64) -> i64;
     fn vesper_nexus_wasm_values(result: *mut u64, bytes: *mut u64, export: *mut u64, args: *mut u64, mem: *mut u64, budget: i64, results: *mut u64) -> i64;
     fn vesper_nexus_wit_rust(source: *mut u64, world: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wit_vesper(source: *mut u64, world: *mut u64, fail: *mut u64) -> i64;
@@ -3024,6 +3025,15 @@ pub fn wasm_state(h: &PluginHost, id: u64) -> Result<repr::PluginState, u64> {
         1 => Err(<u64 as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_nexus_wasm_state"),
     }
+}
+
+/// Calls `wasm_validate_core` of the Vesper library `nexus` (`vesper_nexus_wasm_validate_core`).
+pub fn wasm_validate_core(bytes: &[u8]) -> u64 {
+    // SAFETY: `vesper_nexus_wasm_validate_core` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_nexus_wasm_validate_core(view_bytes) });
+    raw as u64
 }
 
 /// Calls `wasm_values` of the Vesper library `nexus` (`vesper_nexus_wasm_values`).

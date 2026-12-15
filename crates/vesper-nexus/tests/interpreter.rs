@@ -868,8 +868,8 @@ fn reusable_core_runs_start_once_and_keeps_memory_after_traps() {
 }
 
 // The pinned scripts at WebAssembly/spec c92c47aa986f7e88a1bf355a17aaeeaa401f23ca
-// start each directive at column zero. Parse only their action grammar
-// and fail on extra directives, unexpected shapes or changed counts.
+// use a restricted action grammar. Fail on extra directives, unexpected
+// shapes or changed counts.
 fn bits(value: &str, narrow: bool) -> u64 {
     const HEX: u32 = 16;
     let digits = value.trim_start_matches(['-', '+']).replace('_', "");
@@ -899,7 +899,6 @@ const RETURN: &str = "assert_return";
 const TRAP: &str = "assert_trap";
 const EXHAUSTION: &str = "assert_exhaustion";
 const INVOKE: &str = "invoke";
-const LINE_COMMENT: &str = ";;";
 
 struct Literals {
     engine: Engine,
@@ -963,47 +962,131 @@ fn image(text: &str) -> Vec<u8> {
     ]
 }
 
+// The same line can contain multiple directives, and a nested binary
+// module can start at column zero. Ignore delimiters in strings and comments.
+fn directives(source: &str) -> Vec<&str> {
+    let mut forms = Vec::new();
+    let mut bytes = source.bytes().enumerate().peekable();
+    let mut depth = 0usize;
+    let mut comment = 0usize;
+    let mut start = 0;
+    while let Some((i, byte)) = bytes.next() {
+        match byte {
+            b'(' if bytes.next_if(|(_, b)| *b == b';').is_some() => comment += 1,
+            b';' if comment > 0 && bytes.next_if(|(_, b)| *b == b')').is_some() => comment -= 1,
+            _ if comment > 0 => {}
+            b';' if bytes.next_if(|(_, b)| *b == b';').is_some() => {
+                bytes.find(|(_, b)| *b == b'\n');
+            }
+            b'"' => loop {
+                match bytes.next().unwrap().1 {
+                    b'"' => break,
+                    b'\\' => {
+                        bytes.next().unwrap();
+                    }
+                    _ => {}
+                }
+            },
+            b'(' => {
+                if depth == 0 {
+                    start = i + 1;
+                }
+                depth += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    forms.push(&source[start..=i]);
+                }
+            }
+            _ => assert!(depth > 0 || byte.is_ascii_whitespace(), "{}", &source[i..]),
+        }
+    }
+    assert_eq!((depth, comment), (0, 0));
+    forms
+}
+
+const QUOTE: &str = "(module quote";
+
+fn script_binary(module: &str) -> Result<Vec<u8>, String> {
+    // Decode WAST string escapes with the same WAT lexer used by Wasmtime.
+    if let Some(strings) = module.strip_prefix(QUOTE) {
+        let source =
+            wat::parse_str(format!("(module binary {strings}")).map_err(|e| e.to_string())?;
+        let text = std::str::from_utf8(&source).map_err(|e| e.to_string())?;
+        // The wat lexer accepts consecutive separators in Unicode escapes.
+        // In quoted text each separator must be between hexadecimal digits.
+        const UNICODE: &str = r"\u{";
+        const ESCAPED_BACKSLASH: &str = r"\\";
+        for part in text.split(ESCAPED_BACKSLASH) {
+            for escape in part.split(UNICODE).skip(1) {
+                if let Some((digits, _)) = escape.split_once('}')
+                    && digits.split('_').any(str::is_empty)
+                {
+                    return Err("empty digit group in a Unicode escape".into());
+                }
+            }
+        }
+        return wat::parse_str(text).map_err(|e| e.to_string());
+    }
+    wat::parse_str(module).map_err(|e| e.to_string())
+}
+
 fn rejection(engine: &Engine, kind: &str, rest: &str) {
-    const QUOTE: &str = "(module quote";
-    const BINARY: &str = "(module binary";
-    let text = rest
-        .lines()
-        .map(|s| s.split(LINE_COMMENT).next().unwrap())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let body = text.trim();
-    let mut joined = String::new();
-    let module = if let Some(mut literals) = body.strip_prefix(QUOTE) {
-        while let Some(quoted) = literals.trim_start().strip_prefix('"') {
-            let (literal, tail) = quoted.split_once('"').unwrap();
-            joined.push_str(literal);
-            literals = tail;
-        }
-        // The WAT crate can emit malformed bodies such as duplicate
-        // flat else instructions. Send those through both validators.
-        if kind == MALFORMED && wat::parse_str(&joined).is_err() {
-            return;
-        }
-        &joined
-    } else if body.starts_with(BINARY) {
-        &body[..=body.find(')').unwrap()]
-    } else {
-        // Module bodies can include their own quoted export names.
-        let (prefix, _) = body.rsplit_once('"').unwrap();
-        prefix.rsplit_once('"').unwrap().0.trim()
+    // Keep the module's own string literals, including quoted export names.
+    let (prefix, _) = rest.rsplit_once('"').unwrap();
+    let module = prefix.rsplit_once('"').unwrap().0.trim();
+    let bytes = match script_binary(module) {
+        Ok(bytes) => bytes,
+        Err(_) if kind == MALFORMED && module.starts_with(QUOTE) => return,
+        Err(err) => panic!("{module}\n{err}"),
     };
-    let bytes = wat::parse_str(module).unwrap_or_else(|err| panic!("{module}\n{err}"));
     assert!(Module::validate(engine, &bytes).is_err(), "{module}");
-    let mut memory = if body.starts_with(BINARY) {
-        vec![0; PAGE]
-    } else {
-        image(module)
-    };
-    assert_eq!(
-        wasm_open_core(&bytes, &mut memory, BUDGET).err(),
-        Some(INVALID),
+    assert_eq!(wasm_validate_core(&bytes), INVALID, "{module}");
+    let mut memory = image(module);
+    assert!(
+        wasm_open_core(&bytes, &mut memory, BUDGET).is_err(),
         "{module}"
     );
+}
+
+// The WAT crate rejects raw bidirectional control characters, including
+// those deliberately used in quoted export names. Spell the same scalars
+// with WAT Unicode escapes so the encoded UTF-8 bytes remain identical.
+fn parse_named(text: &str) -> Vec<u8> {
+    if text.is_ascii() {
+        return wat::parse_str(text).unwrap();
+    }
+    let mut escaped = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            escaped.push(ch);
+        } else {
+            escaped.extend(ch.escape_unicode());
+        }
+    }
+    wat::parse_str(escaped).unwrap()
+}
+
+fn invocation_name(text: &str) -> (std::borrow::Cow<'_, str>, &str) {
+    let mut bytes = text.bytes().enumerate();
+    assert_eq!(bytes.next().unwrap().1, b'"');
+    let mut escaped = false;
+    while let Some((index, b)) = bytes.next() {
+        if b == b'\\' {
+            bytes.next().unwrap();
+            escaped = true;
+        } else if b == b'"' {
+            let name = if escaped {
+                let raw = parse_named(&format!("(module binary {})", &text[..=index]));
+                String::from_utf8(raw).unwrap().into()
+            } else {
+                text[1..index].into()
+            };
+            return (name, &text[index + 1..]);
+        }
+    }
+    panic!("unterminated export name in {text}");
 }
 
 fn check_value(
@@ -1101,7 +1184,12 @@ impl<'a> ScriptModule<'a> {
         provider: Option<(&str, &[u8])>,
     ) -> Self {
         const EXPORT: &str = "(func (export \"";
-        let bytes = wat::parse_str(format!("({text}")).unwrap();
+        let source = format!("({text}");
+        let bytes = if source.starts_with(QUOTE) {
+            script_binary(&source).unwrap()
+        } else {
+            parse_named(&source)
+        };
         let module = Module::new(engine, &bytes).unwrap();
         let mut store = Store::new(engine, ());
         store.set_fuel(BUDGET).unwrap();
@@ -1156,13 +1244,14 @@ impl<'a> ScriptModule<'a> {
         const TYPE_MISMATCH: &str = "\"indirect call type mismatch\"";
         const SCRIPT_BUDGET: u64 = 1_000_000;
         const CALL: &str = "(invoke ";
-        let line = rest.split(LINE_COMMENT).next().unwrap().trim();
+        let line = rest.trim();
         let text = if kind == INVOKE {
             line
         } else {
             line.strip_prefix(CALL).unwrap().strip_suffix(')').unwrap()
         };
-        let (name, mut tail) = text.strip_prefix('"').unwrap().split_once('"').unwrap();
+        let (decoded, mut tail) = invocation_name(text);
+        let name = decoded.as_ref();
         let mut params = Vec::new();
         let mut input = Vec::new();
         while let Some(arg) = tail.trim_start().strip_prefix('(') {
@@ -1398,6 +1487,49 @@ fn passive_elements_drop_per_instance_and_validate_before_writes() {
 }
 
 #[test]
+fn validation_needs_no_provider_memory_image_or_startup() {
+    let engine = engine();
+    for (text, status) in [
+        (
+            r#"(module (import "other" "twice" (func $twice (param i32) (result i32)))
+                    (func (result i32) i32.const 6 call $twice))"#,
+            LINK_ERROR,
+        ),
+        (
+            r#"(module (import "other" "buffer" (memory 2)) (func memory.size drop))"#,
+            LINK_ERROR,
+        ),
+        ("(module (memory 65536))", LINK_ERROR),
+        ("(module (func $s unreachable) (start $s))", UNREACHABLE),
+        (
+            "(module (table 0 funcref) (func $f) (elem (i32.const 0) func $f))",
+            BOUNDS,
+        ),
+        (r#"(module (memory 0) (data (i32.const 0) "x"))"#, BOUNDS),
+    ] {
+        let bytes = wat::parse_str(text).unwrap();
+        Module::validate(&engine, &bytes).unwrap();
+        assert_eq!(wasm_validate_core(&bytes), OK, "{text}");
+        assert_eq!(
+            wasm_open_core(&bytes, &mut [], BUDGET).err(),
+            Some(status),
+            "{text}"
+        );
+    }
+    for text in [
+        r#"(module (import "other" "twice" (func $twice (param i32))) (func call $twice))"#,
+        r#"(module (import "other" "twice" (func (param i32))) (start 0))"#,
+        r#"(module (import "other" "buffer" (memory 2 1)))"#,
+        "(module (memory 0) (func i32.const 1 i64.add drop))",
+        "(module (table 0 funcref) (elem (i32.const 0) func 0))",
+    ] {
+        let bytes = wat::parse_str(text).unwrap();
+        assert!(Module::validate(&engine, &bytes).is_err(), "{text}");
+        assert_eq!(wasm_validate_core(&bytes), INVALID, "{text}");
+    }
+}
+
+#[test]
 fn linked_guest_functions_have_private_indices_and_structural_import_types() {
     let mut literals = Literals {
         engine: engine(),
@@ -1511,7 +1643,21 @@ fn default_array_initializers_retain_identity_and_length() {
 fn upstream_scalar_actions() {
     use std::{env, fs, path::PathBuf};
     // Script, modules, invocations (including traps), invalid, malformed.
-    const FILES: [(&str, usize, usize, usize, usize); 60] = [
+    const FILES: [(&str, usize, usize, usize, usize); 74] = [
+        ("names.wast", 5, 485, 0, 0),
+        ("func_ptrs.wast", 3, 26, 7, 0),
+        ("inline-module.wast", 1, 0, 0, 0),
+        ("token.wast", 35, 0, 0, 27),
+        ("annotations.wast", 10, 0, 0, 65),
+        ("comments.wast", 7, 5, 0, 5),
+        ("custom.wast", 3, 0, 0, 8),
+        ("binary-leb128.wast", 33, 0, 0, 58),
+        ("binary.wast", 20, 0, 1, 108),
+        ("id.wast", 1, 0, 0, 6),
+        ("utf8-invalid-encoding.wast", 3, 0, 0, 183),
+        ("obsolete-keywords.wast", 0, 0, 0, 11),
+        ("memory_redundancy.wast", 1, 7, 0, 0),
+        ("memory.wast", 12, 53, 22, 3),
         ("bulk-memory/table_init.wast", 41, 683, 67, 0),
         ("bulk-memory/table_copy.wast", 52, 1675, 0, 0),
         ("bulk-memory/bulk.wast", 13, 104, 0, 0),
@@ -1573,35 +1719,73 @@ fn upstream_scalar_actions() {
         ("float_exprs.wast", 98, 829, 0, 0),
         ("const.wast", 402, 300, 0, 76),
     ];
-    const DIRECTIVE: &str = "\n(";
+    const DEFINITION: &str = "definition ";
+    const INLINE_FUNC: &str = "(func";
+    const LEADING_COMMENT: &str = ";;";
+    const BLOCK_COMMENT: &str = "(;";
+    const ANNOTATION: &str = "(@";
+    const SPECTEST_IMPORT: &str = "(import \"spectest\"";
+    const SPECTEST: &str = "spectest";
     const MODULE: &str = "module";
     const REGISTER: &str = "register";
     const INVALID_MODULE: &str = "assert_invalid";
     let root = PathBuf::from(env::var_os("VESPER_WASM_SPEC_CORE").unwrap());
+    // Both interpreters link the same stateless print sink. The scripts
+    // exercise the call and its signature without asserting on stdout.
+    let sink = wat::parse_str(r#"(module (func (export "print_i32") (param i32)))"#).unwrap();
     let mut literals = Literals {
         engine: engine(),
         floats: HashMap::new(),
     };
     for (file, modules, count, invalid, malformed) in FILES {
-        // left-to-right puts the two widths side by side on one line.
-        let source = fs::read_to_string(root.join(file))
-            .unwrap()
-            .replace("(assert_return ", "\n(assert_return ");
+        let mut source = fs::read_to_string(root.join(file)).unwrap();
+        if source.trim_start().starts_with(INLINE_FUNC) {
+            source = format!("(module {source})");
+        }
         let mut current = None;
         let mut provider: Option<(&str, Vec<u8>)> = None;
         let mut counts = (0, 0, 0, 0);
-        for directive in source.strip_prefix('(').unwrap_or(&source).split(DIRECTIVE) {
-            let text = directive.trim();
-            if text.starts_with(";;") || text.is_empty() {
-                continue;
+        for text in directives(&source) {
+            let mut head = text.trim_start();
+            while [LEADING_COMMENT, BLOCK_COMMENT, ANNOTATION]
+                .iter()
+                .any(|prefix| head.starts_with(prefix))
+            {
+                let end = if head.starts_with(LEADING_COMMENT) {
+                    '\n'
+                } else {
+                    ')'
+                };
+                head = head.split_once(end).unwrap().1.trim_start();
             }
-            let (kind, rest) = text.split_once(char::is_whitespace).unwrap();
+            let split = head
+                .find(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '(' | ')'))
+                .unwrap();
+            let (kind, rest) = head.split_at(split);
+            let rest = rest.trim_start();
             match kind {
                 MODULE => {
+                    if count == 0 || rest.trim_start().starts_with(DEFINITION) {
+                        let source = if let Some(content) = rest.strip_prefix(DEFINITION) {
+                            format!("(module {content}")
+                        } else {
+                            format!("({text}")
+                        };
+                        let bytes = script_binary(&source).unwrap();
+                        Module::validate(&literals.engine, &bytes).unwrap();
+                        assert_eq!(wasm_validate_core(&bytes), OK, "{file} {text}");
+                        counts.0 += 1;
+                        current = None;
+                        continue;
+                    }
                     let isolate = matches!(file, "i32.wast" | "i64.wast");
-                    let library = provider
-                        .as_ref()
-                        .map(|(name, bytes)| (*name, bytes.as_slice()));
+                    let library = if text.contains(SPECTEST_IMPORT) {
+                        Some((SPECTEST, sink.as_slice()))
+                    } else {
+                        provider
+                            .as_ref()
+                            .map(|(name, bytes)| (*name, bytes.as_slice()))
+                    };
                     current = Some(ScriptModule::linked(
                         &literals.engine,
                         text,
