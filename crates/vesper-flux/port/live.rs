@@ -374,18 +374,57 @@ impl Connection {
 
     fn transactions(&mut self, routes: &mut Routes, topic: &[u8], node: i64) -> i64 {
         let member = self.join(routes, topic, node);
-        let mut producer = self
-            .channel
-            .init_transaction(
-                routes,
-                topic,
-                TRANSACTION_TIMEOUT_MS,
-                node,
-                CLIENT_ID,
-                MAX_FRAME as u64,
-                START_TIMEOUT.as_millis() as u64,
-            )
-            .unwrap();
+        let mut init = || {
+            self.channel
+                .init_transaction(
+                    routes,
+                    topic,
+                    TRANSACTION_TIMEOUT_MS,
+                    node,
+                    CLIENT_ID,
+                    MAX_FRAME as u64,
+                    START_TIMEOUT.as_millis() as u64,
+                )
+                .unwrap()
+        };
+        // Delay the original producer's registration until a new incarnation
+        // has acquired the transactional ID. Only the first attempt goes on wire.
+        let mut stale = init();
+        channel::transaction_begin(&mut stale).unwrap();
+        let mut producer = init();
+        assert_eq!(stale.as_ref().id(), producer.as_ref().id());
+        assert!(producer.as_ref().epoch() > stale.as_ref().epoch());
+        const PRODUCER_FENCED: i64 = 90;
+        for local in [false, true] {
+            let before = self.channel.next_id();
+            let error = self
+                .channel
+                .add_partition(
+                    routes,
+                    &mut stale,
+                    topic,
+                    PARTITION,
+                    CLIENT_ID,
+                    MAX_FRAME as u64,
+                    START_TIMEOUT.as_millis() as u64,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    channel::ChannelError::ChannelWire {
+                        error: channel::vesper__flux_2wire__KwErr::BrokerCode {
+                            code: PRODUCER_FENCED,
+                            ..
+                        },
+                    }
+                ),
+                "{error:?}"
+            );
+            assert!(stale.as_ref().fenced());
+            assert_eq!(self.channel.next_id(), before + i64::from(!local));
+        }
+
         let mut start = 0;
         for commit in [false, true] {
             channel::transaction_begin(&mut producer).unwrap();
