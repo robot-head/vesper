@@ -62,6 +62,8 @@ fn build(seed: &[u8], file: &str, entry: &str) -> Vec<u8> {
         .replace("\"@vesper/cranelift\"", &format!("\"{FIXTURE_PACKAGE}\""));
     std::fs::write(pkg.join("Loom.toml"), manifest).unwrap();
     std::fs::copy(package.join("cranelift.vsys"), pkg.join("cranelift.vsys")).unwrap();
+    // `lib.ves` reaches the error codes through `self::codes`.
+    std::fs::copy(package.join("src/codes.ves"), pkg.join("src/codes.ves")).unwrap();
     let lib = std::fs::read_to_string(package.join("src/lib.ves")).unwrap();
     let fixture = std::fs::read_to_string(repo().join(FIXTURES).join(file)).unwrap();
     let main = format!("pub fn main() -> u64 eff [Ffi[Cranelift]] {{\n    {entry}()\n}}\n");
