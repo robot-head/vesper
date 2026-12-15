@@ -485,6 +485,16 @@ the new Vesper fixture had no findings. A native compiler build on the
 older snapshot ended in SIGKILL during object generation. That attempt
 does not establish native self-hosting.
 
+## Chapter 1 Loom snapshot commit (#7802)
+
+**Owner review requested** for §11.2, the matrix, tracker and this record.
+
+The extraction now includes the complete `commit`, `commit_node` and `commit_rest` functions and the node, native edge and snapshot records. A source check verifies that `finish_snapshot` passes the count returned by `sort_diags` into commit. Replacing this count with zero fails a control.
+
+Use the worklist commands below. With the same Stage 2 CLI, optimized and unoptimized Lean and reports matched. The generated module SHA-256 was `a6d26ed7f39d761582caca408e5cb3958fa1f72fc2072d6f4eb97afbdc4edef6`. Lean compiled without warnings. Two sequential requests replayed 216 roots with 3,313 constants each. The registered dependencies passed with only `propext`, `Classical.choice` and `Quot.sound`. Package checking and formatting passed. Stage 2 lint reported zero diagnostics with partial graph coverage. The standalone probe exercised sixteen test bodies and printed 0 with `wasmtime run -W max-memory-size=9663676416 --dir . CLI.wasm run packages/vesper-loom-calculus`. The snapshot regression covers a preexisting ID, interleaved features, distinct package selections, an inactive package on a second commit and both values of the graph flag.
+
+`checked_snapshot` assumes `Declarations` and enough room for at most one node and all capability and feature columns per package. It derives exact requirement intervals and the correspondence between their IDs and finite-path uses. Its statement exposes the entire diagnostic array and range as parameters to commit. It does not prove that sorting and deduplication produce those arguments. Initial packing, feature resolution, diagnostic text, foreign authority classification, native correspondence and release coverage remain open.
+
 ## Chapter 1 Loom escalation diagnostics (#7802)
 
 **Owner review requested** for §11.2, the matrix, tracker and this record.
@@ -3303,7 +3313,7 @@ are filters for the Cargo commands below.
 | 20 | Fiber and driver state | `callee_saved_registers_survive_interleaved_switches`, `kernel_cancellation_during_io_on_every_host_driver` |
 | 21 | Prediction tables | `bracket_predictions_agree_with_the_parser`, `prediction_replay_rejects_missing_closure_facts` |
 | 22 | Macro limits | `quotation_bindings_and_runtime_caps_limit_cached_and_fresh_runs`, `a_nested_component_cannot_widen_an_ancestor_mount_grant` |
-| 23 | Loom and export transport | `LoomCorrespondence.checked_reports`, `test_final_reports`, `test_index_order_and_reuse`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
+| 23 | Loom and export transport | `LoomCorrespondence.checked_snapshot`, `test_snapshot_ranges`, `test_final_reports`, `test_index_order_and_reuse`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
 | 24 | Compiler correspondence | The fixed point, export image checks, negative controls and chapter dependency replay are described below. |
 | 25 | WAL executable | The first and final compiler generations reproduced the same program. Its entry passed all seven cases. |
 | 26 | Unwind diagnostic | `chapter_one_wal_exits_preserve_ownership`, `result_propagation_stops_at_the_matching_handler` |
