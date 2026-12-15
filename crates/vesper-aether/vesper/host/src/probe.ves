@@ -1,7 +1,50 @@
 // These Linux diagnostics describe a refusal. Only a real API handshake
 // determines whether a descriptor can be used.
 use @vesper-std/fs::{IoError, read_path_limit};
+use super::O_CLOEXEC;
+use super::snapshot::PAGE;
+use super::record::WORD_BYTES;
+use super::trace::EINTR;
 use super::userfaultfd::{UffdRoute, UffdError, ready_uffd};
+
+// One native-endian 64-bit pagemap entry per virtual 4 KiB page on
+// Linux x86-64. Missing pages and kernel-masked PFNs are unobservable.
+const PAGEMAP: Str = "/proc/self/pagemap";
+const PRESENT: u64 = 1 << 63;
+const FRAME_MASK: u64 = (1 << 55) -% 1;
+
+fn visible_frame(entry: u64) -> Option[u64] {
+    let number = entry & FRAME_MASK;
+    if (entry & PRESENT) != 0 && number != 0 {
+        Option::Some(number)
+    } else {
+        Option::None
+    }
+}
+
+pub fn frame_number(address: u64) -> Option[u64] eff [Ffi[KvmHost]] {
+    let fd = match KvmHost::open(in PAGEMAP.as_bytes(), O_CLOEXEC, 0) {
+        Result::Ok((fd, _)) => fd,
+        Result::Err(_) => return Option::None,
+    };
+    if fd < 0 {
+        return Option::None;
+    }
+    let offset = wrapping_i64(address / PAGE *% WORD_BYTES);
+    let mut entry: u64 = 0;
+    loop {
+        let (n, err) = KvmHost::pread_entry(fd, inout entry, WORD_BYTES, offset);
+        if n < 0 && err == EINTR {
+            continue;
+        }
+        let _ = KvmHost::close(fd);
+        return if n == wrapping_i64(WORD_BYTES) {
+            visible_frame(entry)
+        } else {
+            Option::None
+        };
+    }
+}
 
 const SYSCTL: Str = "/proc/sys/vm/unprivileged_userfaultfd";
 const STATUS: Str = "/proc/self/status";
@@ -123,6 +166,15 @@ pub fn probe_userfaultfd() -> UffdProbe eff [Ffi[StdFs], Ffi[KvmHost]] {
 }
 
 test {
+    fn test_frame_requires_present_and_unmasked_number() -> bool {
+        let flags = ~FRAME_MASK;
+        visible_frame(0) == Option::None
+            && visible_frame(PRESENT) == Option::None
+            && visible_frame(FRAME_MASK) == Option::None
+            && visible_frame(PRESENT | 1) == Option::Some(1)
+            && visible_frame(flags | FRAME_MASK) == Option::Some(FRAME_MASK)
+    }
+
     fn test_proc_fields_match_only_line_prefixes() -> bool {
         let status = "Name:\tCapEff:123\nCapEff:\t0000000000080000\nCapPrm:\t0\n";
         let pages = "HugePages_Total:   8\nHugePages_Free:  2\n";
