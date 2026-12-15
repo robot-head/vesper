@@ -20,7 +20,7 @@ use self::ops::{
     F32_CONST, F64_CONST, is_unary, is_memory, cost, unary, binary, memory, REF_FUNC, CONT_NEW,
     SUSPEND, RESUME, SIMD, V128_LOAD, V128_STORE, V128_CONST, I64X2_ADD, LANE_BYTES, VECTOR_BYTES,
     CALL_INDIRECT, MEM_GROW, GLOBAL_GET, GLOBAL_SET, REF_NULL, REF_IS_NULL, TABLE_GET, TABLE_SET,
-    TABLE_GROW, TABLE_SIZE, TABLE_FILL, TABLE_COPY
+    TABLE_GROW, TABLE_SIZE, TABLE_FILL, TABLE_INIT, ELEM_DROP
 };
 
 const ENTRY_COST: u64 = 1;
@@ -311,6 +311,7 @@ pub struct Storage {
     tables: ChunkSeq[Table],
     elements: ChunkSeq[u64],
     live_elements: u64,
+    element_sizes: ChunkSeq[u64],
     globals: ChunkSeq[u64],
     dropped: ChunkSeq[bool],
     visible: u64
@@ -322,6 +323,7 @@ pub fn empty_storage() -> Storage {
         tables: ChunkSeq::new[Table](),
         elements: ChunkSeq::new[u64](),
         live_elements: 0,
+        element_sizes: ChunkSeq::new[u64](),
         globals: ChunkSeq::new[u64](),
         dropped: ChunkSeq::new[bool](),
         visible: 0
@@ -429,6 +431,7 @@ fn grow_table(inout storage: Storage, id: u64, current: Table, delta: u64, value
 }
 
 fn bulk_table(
+    in module: Module,
     inout storage: Storage,
     inout stack: ChunkSeq[u64],
     inst: Instruction,
@@ -454,7 +457,21 @@ fn bulk_table(
         return;
     }
     let dst = table_position(t, pop(inout stack), count);
-    if inst.arg == TABLE_FILL {
+    if inst.arg == TABLE_INIT {
+        let segment = match module.element_segments.try_get(inst.end) {
+            Option::Some(s) => s,
+            Option::None => return Fail::raise(INVALID),
+        };
+        if value +% count > storage.element_sizes.try_get(inst.end).unwrap_or(0) {
+            return Fail::raise(TABLE_BOUNDS);
+        }
+        charge(inout charged, budget, count *% COST_PER_ELEMENT, inout consumed);
+        let start = segment.offset +% value;
+        for i in 0..count {
+            let item = module.passive_elements.try_get(start +% i).unwrap_or(0);
+            storage.elements.try_set(dst +% i, item);
+        }
+    } else if inst.arg == TABLE_FILL {
         charge(inout charged, budget, count *% COST_PER_ELEMENT, inout consumed);
         for i in 0..count {
             storage.elements.try_set(dst +% i, value);
@@ -576,6 +593,11 @@ pub fn resume_guest(
         pool.storage.tables.extend(in module.tables.as_slice());
         pool.storage.elements.extend(in module.elements.as_slice());
         pool.storage.live_elements = module.elements.len();
+        for i in 0..module.element_segments.len() {
+            if let Option::Some(segment) = module.element_segments.try_get(i) {
+                pool.storage.element_sizes.push(segment.size);
+            }
+        }
         for i in 0..module.segments.len() {
             if let Option::Some(s) = module.segments.try_get(i) {
                 pool.storage.dropped.push(!s.passive);
@@ -905,8 +927,11 @@ fn run(
             let left = pop(inout vm.stack);
             vm.stack.push(if cond != 0 { left } else { right });
         } else if op == MISC_PREFIX {
-            if inst.arg >= TABLE_COPY {
+            if inst.arg == ELEM_DROP {
+                storage.element_sizes.try_set(inst.end, 0);
+            } else if inst.arg >= TABLE_INIT {
                 bulk_table(
+                    in module,
                     inout storage,
                     inout vm.stack,
                     inst,

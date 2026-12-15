@@ -7,7 +7,7 @@ use self::binary::{
     require, named, custom, read_name, leb, WORD_BITS, BOUNDS, scalar, reference, FUNCREF
 };
 use self::host::{parameter, parameters, result_type, SHARED_MEMORY};
-use self::ops::{CONST32, END, constant, constant_type};
+use self::ops::{CONST32, END, constant, constant_type, REF_NULL, REF_FUNC};
 
 const TYPES: u8 = 1;
 const IMPORTS: u8 = 2;
@@ -41,7 +41,8 @@ const FUNCTION: u8 = 96;
 const CONTINUATION: u8 = 0x5d;
 const REF: u8 = 0x64;
 const NULLABLE_REF_TYPE: u8 = 0x63;
-const DECLARE_FUNCTIONS: u64 = 3;
+const DECLARATIVE: u64 = 3;
+const ELEMENT_EXPRESSIONS: u64 = 4;
 const FUNCTION_ELEMENT: u8 = 0;
 const EXCEPTION_TAG: u8 = 0;
 const HANDLER_RESULTS: u64 = 2;
@@ -107,6 +108,41 @@ pub copy struct Table {
     limit: u64
 }
 
+pub copy struct ElementSegment {
+    kind: u8,
+    offset: u64,
+    size: u64
+}
+
+fn read_element(
+    in bytes: Slice[u8],
+    inout c: Cursor,
+    expressions: bool,
+    kind: u8,
+    imports: u64,
+    inout declared: ChunkSeq[bool]
+) -> u64 eff [Fail[u64]] {
+    let op = if expressions {
+        read(in bytes, inout c)
+    } else {
+        REF_FUNC
+    };
+    let value = if op == REF_NULL {
+        require(read(in bytes, inout c) == kind);
+        0
+    } else {
+        require(op == REF_FUNC && kind == FUNCREF);
+        let slot = index(in bytes, inout c);
+        require(slot >= imports && slot -% imports < declared.len());
+        declared.try_set(slot -% imports, true);
+        slot +% 1
+    };
+    if expressions {
+        require(read(in bytes, inout c) == END);
+    }
+    value
+}
+
 pub fn table_at(in tables: Slice[Table], id: u64) -> Table eff [Fail[u64]] {
     match tables.try_get(id) {
         Option::Some(t) => t,
@@ -126,6 +162,8 @@ pub struct Module {
     imports: ChunkSeq[u64],
     tables: ChunkSeq[Table],
     elements: ChunkSeq[u64],
+    element_segments: ChunkSeq[ElementSegment],
+    passive_elements: ChunkSeq[u64],
     globals: ChunkSeq[Global],
     locals: ChunkSeq[u8],
     functions: ChunkSeq[Function],
@@ -352,6 +390,8 @@ pub fn read_module(
     let mut imports = ChunkSeq::new[u64]();
     let mut tables = ChunkSeq::new[Table]();
     let mut elements = ChunkSeq::new[u64]();
+    let mut element_segments = ChunkSeq::new[ElementSegment]();
+    let mut passive_elements = ChunkSeq::new[u64]();
     let mut globals = ChunkSeq::new[Global]();
     let mut locals = ChunkSeq::new[u8]();
     let mut declarations = ChunkSeq::new[Signature]();
@@ -521,39 +561,64 @@ pub fn read_module(
             let sig = type_at(in declarations.as_slice(), start);
             require(sig.arity == 0 && sig.result == EMPTY);
         } else if id == ELEMENTS {
-            require(count <= MAX_FUNCTIONS);
+            require(count <= MAX_SEGMENTS);
             for i in 0..count {
-                let mode = index(in bytes, inout section);
-                require(mode == ACTIVE || mode == ACTIVE_TABLE || mode == DECLARE_FUNCTIONS);
+                let flags = index(in bytes, inout section);
+                require(flags <= ELEMENT_EXPRESSIONS +% DECLARATIVE);
+                let expressions = flags >= ELEMENT_EXPRESSIONS;
+                let mode = if expressions {
+                    flags -% ELEMENT_EXPRESSIONS
+                } else {
+                    flags
+                };
+                let active = mode == ACTIVE || mode == ACTIVE_TABLE;
+                let mut expected = FUNCREF;
                 let mut destination = Cursor { pos: 0, end: 0 };
-                if mode != DECLARE_FUNCTIONS {
+                if active {
                     let table = if mode == ACTIVE {
                         0
                     } else {
                         index(in bytes, inout section)
                     };
                     let t = table_at(in tables.as_slice(), table);
-                    require(t.kind == FUNCREF);
+                    expected = t.kind;
                     destination = Cursor { pos: t.pos, end: t.pos +% t.size };
                     require(read(in bytes, inout section) == CONST32);
                     destination.pos = destination.pos
                         +% leb(in bytes, inout section, WORD_BITS, true);
                     require(read(in bytes, inout section) == END);
                 }
-                if mode != ACTIVE {
-                    require(read(in bytes, inout section) == FUNCTION_ELEMENT);
-                }
+                let kind = if mode != ACTIVE && expressions {
+                    read(in bytes, inout section)
+                } else {
+                    if mode != ACTIVE {
+                        require(read(in bytes, inout section) == FUNCTION_ELEMENT);
+                    }
+                    FUNCREF
+                };
+                require(reference(kind) && (!active || kind == expected));
                 let n = index(in bytes, inout section);
                 require(n <= MAX_ELEMENTS);
-                if mode != DECLARE_FUNCTIONS && destination.pos +% n > destination.end {
+                if active && destination.pos +% n > destination.end {
                     return Fail::raise(BOUNDS);
                 }
+                let offset = passive_elements.len();
+                let size = if mode == PASSIVE { n } else { 0 };
+                require(offset +% size <= MAX_ELEMENTS);
+                element_segments.push(ElementSegment { kind, offset, size });
                 for j in 0..n {
-                    let slot = index(in bytes, inout section);
-                    require(slot >= imports.len() && slot -% imports.len() < declarations.len());
-                    declared.try_set(slot -% imports.len(), true);
-                    if mode != DECLARE_FUNCTIONS {
-                        elements.try_set(destination.pos +% j, slot +% 1);
+                    let value = read_element(
+                        in bytes,
+                        inout section,
+                        expressions,
+                        kind,
+                        imports.len(),
+                        inout declared
+                    );
+                    if active {
+                        elements.try_set(destination.pos +% j, value);
+                    } else if mode == PASSIVE {
+                        passive_elements.push(value);
                     }
                 }
             }
@@ -614,6 +679,8 @@ pub fn read_module(
         imports,
         tables,
         elements,
+        element_segments,
+        passive_elements,
         globals,
         locals,
         functions,
