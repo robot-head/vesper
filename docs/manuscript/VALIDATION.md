@@ -1,5 +1,9 @@
 # Manuscript publication checks
 
+## Chapter 1 operand resolution and linked encoders (#7802)
+
+**Owner review requested** for the operand matrix, tracker and validation record. `ArenaResolve.lean` replay over the emitted CLI431 source passed 22 theorem checks, 114 required dependencies and 21,914 declarations without proof markers. The initial typed operands, needed live locals, space, layout and arm metadata remain premises. The two linked allocator encoders now name instruction encodings. With `import ArenaExtracted` followed by `ArenaArm.lean` and `ArenaX86.lean`, `lean -j1 -o Codes472.olean Codes472.lean` and `vesper proof-audit Codes472` over all 12 roots replayed 12,320 declarations. Both audits used only `propext`, `Classical.choice` and `Quot.sound`. Repeat with the integrated `aspect manuscript chapter-one` command below. At `29cfd7b47` that gate passed with CLI356 in 73m07s, with 31 audit reports, 60,353 theorem entries including imports, 27,723 distinct names, no proof aliases and the same permitted axioms. Final revalidation remains pending.
+
 ## Chapter 1 intermediate gates and native rebuild (#7802)
 
 **Owner review requested** for these evidence changes. At `96c1f2813` with CLI SHA-256 `08ba0c1091fda76bf2136829a698071c73e81f0460b5c4faccfcb616f74dda83`, `VESPER_AUDIT_REPORT=chapter.jsonl aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER` passed in 76m04s. Its 29 reports contained 56,256 theorem entries (27,053 distinct names including imports), zero proof aliases and only `propext`, `Classical.choice` and `Quot.sound`. `aspect manuscript bootstrap-evidence -- WASMTIME CLI LEAN WAL CORE WAC` passed in 49m48s on `1ff1b0094` with CLI `ce3bdf77ea65d3c756654474a8d0e3f5c5eea5d9d3c6e7a63af417ed4c7231d1`. Neither run qualifies the final source.
