@@ -1368,6 +1368,7 @@ fn combined_contracts_check_both_witnesses_and_reject_a_missing_write() {
 }
 
 const CALLBACK_CAPTURE: &str = "ownership-capture";
+const SHARED_LOAN: &str = "ownership-shared";
 const SCAN_MEASURE: &str = "termination_by «remaining».toNat";
 const PARTIAL_SCAN: &str = "partial def «scan»";
 
@@ -1446,6 +1447,63 @@ pub fn main() -> u64 { forward(in |x| x +% 2) }
 }
 
 #[test]
+fn measured_table_scan_requires_flat_copy_rows_and_unchanged_loans() {
+    const SCAN: &str = r#"
+pub copy struct Row { start: u32, code: u8 }
+pub copy struct Window { index: u64, result: u8 }
+pub fn scan(in step: fn(in ChunkSeq[Row], Window) -> Option[Window],
+            in rows: ChunkSeq[Row], remaining: u64, window: Window) -> Window {
+    if remaining == 0 {
+        window
+    } else {
+        match step(in rows, window) {
+            Option::Some(next) => scan(in step, in rows, remaining -% 1, next),
+            Option::None => window,
+        }
+    }
+}
+"#;
+    const ALTERNATIVE: &str = "in alt: ChunkSeq[Row], in rows:";
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let baseline = emit_callback_lean(SCAN);
+    let lean = String::from_utf8_lossy(&baseline.stdout);
+    assert!(
+        baseline.status.success() && lean.contains(SCAN_MEASURE) && !lean.contains(PARTIAL_SCAN)
+    );
+    for mutant in [
+        SCAN.replace("code: u8", "code: copy fn(u64) -> u8"),
+        SCAN.replace("code: u8", "code: ChunkSeq[u8]"),
+        SCAN.replace("code: u8", "code: u8 @@ affine"),
+        SCAN.replace("ChunkSeq[Row]", "ChunkSeq[u64]"),
+        SCAN.replace("in rows", "inout rows")
+            .replace("fn(in ChunkSeq", "fn(inout ChunkSeq"),
+        SCAN.replace("in rows:", ALTERNATIVE)
+            .replace("in step, in rows,", "in step, in rows, in alt,"),
+        SCAN.replace("in rows:", ALTERNATIVE)
+            .replace("step(in rows", "step(in alt")
+            .replace("in step, in rows,", "in step, in alt, in rows,"),
+    ] {
+        assert_ne!(mutant, SCAN);
+        let output = emit_callback_lean(&mutant);
+        let lean = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && !lean.contains(SCAN_MEASURE) && lean.contains(PARTIAL_SCAN),
+            "{mutant}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let write = SCAN
+        .replace("fn(in ChunkSeq", "fn(inout ChunkSeq")
+        .replace("step(in rows", "step(inout rows");
+    let output = emit_callback_lean(&write);
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && diagnostic.contains(SHARED_LOAN),
+        "{write}: {diagnostic}"
+    );
+}
+
+#[test]
 fn measured_record_scan_checks_fields_modes_and_captures() {
     const SCAN: &str = r#"
 pub copy struct Window { lower: u64, upper: u64, result: u8 }
@@ -1472,7 +1530,6 @@ pub fn mutate() -> Window {
     scan(in |w| { value = 1; Some(w) }, 1, Window { lower: 0, upper: 0, result: value })
 }
 "#;
-    const SHARED: &str = "ownership-shared";
     const MUTATION: &str = "E0410";
 
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
@@ -1518,7 +1575,7 @@ pub fn mutate() -> Window {
         (
             SCAN.replace("fn(Window)", "fn(inout Window)")
                 .replace("step(window)", "step(inout window)"),
-            SHARED,
+            SHARED_LOAN,
         ),
     ] {
         let output = emit_callback_lean(&mutant);
