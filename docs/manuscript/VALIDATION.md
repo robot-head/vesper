@@ -1415,6 +1415,36 @@ nested type arguments. It exercises every depth budget from 0 through
 single depth-limit diagnostic to success. Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io stage2_parser_restores_depth_across_expression_entries -- --exact`.
 
+## Chapter 1 parser precedence and depth dispatch (#7802)
+
+**Owner review required for all manuscript and evidence changes.**
+The extraction includes the front end's `binary_inner` loop with typed
+imports for recursive bodies, diagnostics, surface operators and place
+inspection. `infix_dispatch` follows the generated branch graph from
+the loop head for arbitrary parser states and thresholds. It checks
+option and cast classification, priority of custom operators, binding
+power, equality at the minimum, early exit and transfer to the depth
+test. `arithmetic_dispatch` connects that actual branch to the
+lowerer's `binary_step` for core `<=` and `+%` at every shared minimum.
+`infix_gate_exact` supplies sufficient fuel for both height and entry
+limits, including exhaustion, uniformly in the continuation.
+`infix_kind` checks the next split. Full loop consumption, recursive
+calls, return preservation and grammar equivalence remain open.
+
+CLI 170 produced matching optimized and unoptimized equations and
+reports. Extraction controls rejected changed edges and missing fuel.
+Lean 4.35.0 focused kernel replay checked 12 claims, 56 required
+dependencies and 15,807 declarations, with zero macro markers and only
+`propext`, `Classical.choice` and `Quot.sound`. `aspect manuscript test`
+passed. Reproduce integrated verification with
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+
+The standalone Stage 2 probe passed grouping on both sides of a
+comparison, equal precedence, parentheses, mixed multiplication,
+comments, all four casts, invalid targets and a missing right operand.
+Reproduce with
+`cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io stage2_infix_grouping_matches_lowering -- --exact`.
+
 ## Chapter 1 grammar certificate decoding (#7802)
 
 **Owner review required for all manuscript and evidence changes.**

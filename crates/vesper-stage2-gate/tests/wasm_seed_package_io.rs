@@ -9813,6 +9813,38 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_infix_grouping_matches_lowering() {
+    const STEM: &str = "infix-grouping";
+    const START: &str = "fn nested_operator(";
+    const END: &str = "fn call_shape(";
+    const IMPORTS: &str = r#"
+use @vesper/ast::{EX_BINARY, EX_UNARY, expr_at, none};
+use @vesper/ast::lower::{lower_source, n32};
+use @vesper-std/intern::{symbol_from_id};
+"#;
+    const MAIN: &str = r#"
+pub fn main() -> u64 {
+    let invalid = lower_source(in "fn f() { x +% }");
+    if !invalid.p.d.code.is_empty() && test_binary_grouping() && test_cast_operand()
+        && test_binary_children()
+        && nested_operator(in "fn f() { x +% y * z }", in "+%", in "*", false)
+        && nested_operator(in "fn f() { x * y +% z }", in "+%", in "*", true)
+    { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let source =
+            std::fs::read_to_string(repo().join("packages/vesper-ast/src/lower.ves")).unwrap();
+        let (_, body) = source.split_once(START).unwrap();
+        let (tests, _) = body.split_once(END).unwrap();
+        let probe = format!("{IMPORTS}{START}{tests}\n{MAIN}");
+        let package = manifest(STEM, &["intern"], &["ast"]);
+        let component = build(STEM, &package, &probe).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
 fn stage2_parser_restores_depth_across_expression_entries() {
     const STEM: &str = "expression-depth";
     const PROBE: &str = r#"

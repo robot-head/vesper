@@ -296,6 +296,7 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/LookupEntry.lean",
         "packages/vesper-egraph/proofs/LookupDepth.lean",
         "packages/vesper-egraph/proofs/LookupCalls.lean",
+        "packages/vesper-egraph/proofs/LookupInfix.lean",
         "packages/vesper-egraph/proofs/LookupProgress.lean",
         "packages/vesper-egraph/proofs/LookupBinary.lean",
         "packages/vesper-egraph/proofs/LookupClause.lean",
@@ -2246,6 +2247,54 @@ def _parse_call_parts(parse, message):
         parts.append(head + ", " + reader.binding + ", " + message.binding + close + body)
     return parts
 
+_PARSER_INFIX = "parse_binary_inner"
+_INFIX_X = ["x_int", "x_unary", "x_binary", "x_assign", "x_match", "x_checked_index", "hmax", "at"]
+_INFIX_TOTAL = _INFIX_X + [
+    "parse_ex", "parse_tend", "last_end", "surface_operator", "is_cast_target_word",
+    "invoke_err", "invoke_consume_sugar_operator",
+    "const$PARSE_CAST_PRECEDENCE", "const$PARSE_OPTION_PRECEDENCE",
+]
+
+def _infix_parts(parse, words, diag):
+    # Open only the recursive edge and the operation-specific readers.
+    # All calls still pass through the actual entry and return wrappers.
+    parts = [_cursor_function(parse, "fn " + name + "(") for name in _INFIX_X]
+    parts.append(_cursor_function(words, "pub fn is_cast_target_word("))
+    parts.append(_cursor_function(parse, "fn tend(").replace("tend(", "parse_tend("))
+    parts.append(_cursor_function(parse, "fn last_end(").replace("tend(", "parse_tend("))
+    parts.append(_cursor_function(parse, "fn ex(").replace("ex(", "parse_ex("))
+    parts.append(_checker_piece(parse, "const CAST_PRECEDENCE:", "fn binary_inner(").replace("const ", "const PARSE_"))
+    surface = _cursor_function(parse, "fn surface_operator(")
+    sugar = _function_import(parse, "sugar_operator_at")
+    surface = _arena_bind(surface, "(in p: P)", "(in p: P, " + sugar.binding + ")")
+    parts.append(_arena_bind(surface, "sugar_operator_at(", "invoke_sugar_operator_at(in sugar_operator_at, "))
+    body = _cursor_function(parse, "fn binary_inner(")
+    args = [sugar.binding]
+    for name in ["wrapping_place_at", "consume_sugar_operator", "err"]:
+        reader = _function_import(parse, name)
+        args.append(reader.binding)
+        if name != "wrapping_place_at":
+            parts.append(reader.wrapper)
+        body = body.replace(name + "(", "invoke_" + name + "(in " + name + ", ")
+    for name in [_PARSER_OPERAND, _PARSER_EXPR, _EXPR_WRAPPERS["m"]]:
+        args.append(_function_import(parse, _PARSE_INNERS[name]).binding)
+    args.append(_function_import(diag, _MESSAGE_CALLBACK).binding)
+    actual = ", in " + _MESSAGE_CALLBACK + ")"
+    body = _arena_bind(body, "fn binary_inner(inout p: P, min: u64, pipe: bool)",
+                        "fn " + _PARSER_INFIX + "(inout p: P, min: u64, pipe: bool, " + ", ".join(args) + ")")
+    for call in ["binary(inout p, 24", "binary(inout p, prec", "binary_operand(inout p, inc(prec), custom == 3"]:
+        body = _arena_bind(body, call + ")", "parse_" + call + ", in binary_inner" + actual)
+    body = _arena_bind(body, "expr(inout p)", "parse_expr(inout p, in expr_inner" + actual)
+    body = _arena_bind(body, "postfix(inout p, pipe)", "parse_postfix(inout p, pipe, in postfix_inner" + actual)
+    body = _arena_bind(body, "surface_operator(in p)", "surface_operator(in p, in sugar_operator_at)")
+    for call in ["enter(inout p", "record(inout p, e", "exhaust(inout p, 3, p.max_depth"]:
+        body = body.replace(call + ")", call + actual)
+    body = body.replace(" ex(", " parse_ex(")
+    for name in ["cur_start(", "CAST_PRECEDENCE", "OPTION_PRECEDENCE"]:
+        body = body.replace(name, ("parse_" if name.endswith("(") else "PARSE_") + name)
+    parts.append(body)
+    return parts
+
 _DEPTH_TOTAL = ["x_tuple", "parse_cur_start", "parse_tstart", "placeholder", "limit_message"] + [
     "invoke_" + name for name in _PARSE_INNERS.values()
 ]
@@ -2280,7 +2329,7 @@ _CURSOR_TOTAL = [
     "const$OPTION_PRECEDENCE", "const$PRECEDENCE_SCALE", "lower_precedence", "precedence_bits", "token_index",
     "const$PARAM_OK", "const$PRECEDENCE", "idx", "k_block_comment", "k_bom", "k_shebang", "kind", "precedence",
     "tk", "trivia_kind", "wrapping_update_kind",
-] + _BIND_KINDS + _EXPR_TOTAL + _EDITOR_TOTAL + _DEPTH_TOTAL
+] + _BIND_KINDS + _EXPR_TOTAL + _EDITOR_TOTAL + _DEPTH_TOTAL + _INFIX_TOTAL
 _CALL_ENTRIES = {key: "parse_" + name for key, name in (_EXPR_WRAPPERS | _UNIT_WRAPPERS | _CALL_FORWARD).items()}
 _CALL_REGIONS = [
     (key, "n p" if key in _EXPR_WRAPPERS else "n", [
@@ -2293,7 +2342,77 @@ _CALL_REGIONS = [
     ("x", "f", [("x3", "f"), ("x1", "x3"), ("x2", "x3"), ("x0", "x1 x2"), ("x", "x0")]),
     ("y", "k", [("y0", "k"), ("y", "y0")]),
 ]
-_CURSOR_REGIONS = _CALL_REGIONS + [
+# Open binary_inner at the back edge and the joins selecting the
+# operator, depth check, operand parser and resulting expression shape.
+_INFIX_REGIONS = [
+    ("z", "z9", [
+        ("z7", "z9"), ("z8", "z9"), ("z6", "z7 z8"), ("z4", "z6"),
+        ("z5", "z6"), ("z3", "z4 z5"), ("z1", "z3"), ("z2", "z3"),
+        ("z0", "z1 z2"), ("z", "z0"),
+    ]),
+    ("z9", "z10 z11", [("z9", "z10 z11")]),
+    ("z10", "U y z12", [
+        ("z21", "z12"), ("z24", "z21"), ("z22", "z24"), ("z23", "z24"),
+        ("z19", "z22 z23"), ("z20", "z21"), ("z18", "z19 z20"), ("z16", "z18"),
+        ("z17", "z18"), ("z15", "z16 z17"), ("z13", "z15"), ("z14", "z15"),
+        ("z10", "U y z13 z14"),
+    ]),
+    ("z11", "m z12", [("z11", "m z12")]),
+    ("z12", "z25", [("z12", "z25")]),
+    ("z25", "z29", [("z27", "z29"), ("z28", "z29"), ("z25", "z27 z28")]),
+    ("z29", "z38", [
+        ("z36", "z38"), ("z37", "z38"), ("z35", "z36 z37"), ("z33", "z35"),
+        ("z34", "z35"), ("z32", "z33 z34"), ("z30", "z32"), ("z31", "z32"),
+        ("z29", "z30 z31"),
+    ]),
+    ("z38", "z41", [
+        ("z39", "z41"), ("z44", "z41"), ("z42", "z44"), ("z47", "z44"),
+        ("z45", "z47"), ("z46", "z47"), ("z43", "z45 z46"), ("z40", "z42 z43"),
+        ("z38", "z39 z40"),
+    ]),
+    ("z41", "z50", [("z48", "z50"), ("z49", "z50"), ("z41", "z48 z49")]),
+    ("z50", "z26 z53", [("z51", "z26"), ("z52", "z53"), ("z50", "z51 z52")]),
+    ("z26", "", [("z26", "")]),
+    ("z53", "j z26 z57", [("z55", "j z26"), ("z56", "z57"), ("z53", "z55 z56")]),
+    ("z57", "n z26 z61", [("z59", "z26"), ("z60", "z61"), ("z57", "n z59 z60")]),
+    ("z61", "z63 z65", [("z64", "z65"), ("z61", "z63 z64")]),
+    ("z63", "U p z25", [
+        ("z68", "p z25"), ("z66", "U z68"), ("z74", "z68"), ("z72", "U z74"),
+        ("z73", "z74"), ("z71", "z72 z73"), ("z69", "z71"), ("z70", "z71"),
+        ("z67", "z69 z70"), ("z63", "U z66 z67"),
+    ]),
+    ("z65", "z87", [
+        ("z85", "z87"), ("z86", "z87"), ("z84", "z85 z86"), ("z82", "z84"),
+        ("z83", "z84"), ("z81", "z82 z83"), ("z79", "z81"), ("z80", "z81"),
+        ("z78", "z79 z80"), ("z76", "z78"), ("z77", "z78"), ("z65", "z76 z77"),
+    ]),
+    ("z87", "z90 U", [("z88", "z90"), ("z89", "U z90"), ("z87", "z88 z89")]),
+    ("z90", "z93", [("z91", "z93"), ("z92", "z93"), ("z90", "z91 z92")]),
+    ("z93", "f z96 y k", [
+        ("z94", "f z96"), ("z99", "z96"), ("z97", "y z99"), ("z98", "k z99"),
+        ("z95", "z97 z98"), ("z93", "z94 z95"),
+    ]),
+    ("z96", "z108", [
+        ("z106", "z108"), ("z111", "z108"), ("z109", "z111"), ("z110", "z111"),
+        ("z107", "z109 z110"), ("z105", "z106 z107"), ("z103", "z105"), ("z104", "z105"),
+        ("z102", "z103 z104"), ("z100", "z102"), ("z101", "z102"), ("z96", "z100 z101"),
+    ]),
+    ("z108", "z114", [
+        ("z112", "z114"), ("z117", "z114"), ("z115", "z117"), ("z116", "z117"),
+        ("z113", "z115 z116"), ("z108", "z112 z113"),
+    ]),
+    ("z114", "z126", [
+        ("z124", "z126"), ("z125", "z126"), ("z123", "z124 z125"), ("z121", "z123"),
+        ("z122", "z123"), ("z120", "z121 z122"), ("z118", "z120"), ("z119", "z120"),
+        ("z114", "z118 z119"),
+    ]),
+    ("z126", "r z129", [
+        ("z132", "r z129"), ("z130", "z132"), ("z131", "z132"), ("z127", "z130 z131"),
+        ("z128", "z129"), ("z126", "z127 z128"),
+    ]),
+    ("z129", "p z25", [("z129", "p z25")]),
+]
+_CURSOR_REGIONS = _CALL_REGIONS + _INFIX_REGIONS + [
     ("l3", "", [("l3", "")]),
     ("l4", "l3 l4", [
         ("l5", "l3"), ("l12", "l5"), ("l8", "l4"), ("l9", "l8"), ("l14", "l9"),
@@ -2384,6 +2503,7 @@ _CURSOR_REGIONS = _CALL_REGIONS + [
     ("U", "V", [("U3", ""), ("U2", "U3"), ("U1", "U3"), ("U0", "V U1 U2"), ("U", "U0")]),
 ]
 _CURSOR_ENTRIES = _CALL_ENTRIES | {
+    "z": _PARSER_INFIX,
     "l": "diag_push_limit", "j": "exhaust", "n": "enter", "p": "record",
     "g": "ranged_tokens", "a": "editor_parser", "b": "ranged_parser", "h": "ranged_reset",
     "Q": "index_tokens", "A": "parse_tokens_new", "V": "trivia", "U": "bump", "X": "bracket_member_at",
@@ -2440,7 +2560,7 @@ def _function_import(text, name):
     for arg in args.split(","):
         lhs, colon, row = arg.strip().partition(": ")
         mode, space, param = lhs.rpartition(" ")
-        _require(colon and param and mode in ["", "in", "inout"] and row in ["u8", "u32", "u64", "bool", "L", "P", "Ast", "ChunkSeq[u8]", "Diags"],
+        _require(colon and param and mode in ["", "in", "inout"] and row in ["u8", "u32", "u64", "bool", "L", "P", "Ast", "ChunkSeq[u8]", "Diags", "String"],
                  "Unexpected imported parameter in " + name)
         ty.append(mode + space + row)
         actual.append(mode + space + param)
@@ -2823,6 +2943,7 @@ def _cursor_parts(ctx, root, front, lex, kinds, lower, util):
     ])
     parts.extend(_lex_entries(lex, diag))
     parts.extend(_depth_parts(front, parse, diag))
+    parts.extend(_infix_parts(parse, words, diag))
     for before, after in [
         ("lex_tokens(in b,", "lex_tokens(in b[1..],"),
         ("bounded_tokens(in b,", "bounded_tokens(in b[1..],"),
@@ -3387,6 +3508,10 @@ def _lookup_module(executable, report):
         payload.replace(_CURSOR_ENTRIES["p"] + _ARENA_FUEL, "other"),
         executable.replace("(«" + _lookup_label("k3") + "» ", "(«other» "),
         payload.replace(_CALL_ENTRIES["x"] + _ARENA_FUEL, "other"),
+        executable.replace("(«" + _lookup_label("z25") + "» ", "(«other» "),
+        executable.replace("(«" + _lookup_label("z53") + "» ", "(«other» "),
+        executable.replace("(«" + _lookup_label("z96") + "» ", "(«other» "),
+        payload.replace(_PARSER_INFIX + _ARENA_FUEL, "other"),
         payload.replace(_CALL_ENTRIES["w"] + _ARENA_FUEL, "other"),
         payload.replace(_CALL_ENTRIES["y"] + _ARENA_FUEL, "other"),
         payload.replace("invoke_" + _LEX_CALLBACK + ": total", "invoke_" + _LEX_CALLBACK + ": partial"),
@@ -7986,6 +8111,60 @@ _LOOKUP_DEPS = {
     ],
     _INTER + "halt_order": [_INTER + "Exhausted", _INTER + "drain_order", _INTER + "drain_frame"],
     _INTER + "wrapper_order": [_INTER + "WrapperResult", _INTER + "halt_order", _INTER + "innerExpr", _INTER + "bodyState"],
+    _INTER + "select_option": [
+        _INTER + "optionFlag", _OPEN_LOOKUP + "z25", _LOOKUP_EMITTED + "surface_operator",
+        _LOOKUP_EMITTED + _lookup_label("z25") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z29") + _ARENA_FUEL,
+    ],
+    _INTER + "select_cast": [
+        _INTER + "castFlag", _OPEN_LOOKUP + "z29",
+        _LOOKUP_EMITTED + _lookup_label("z29") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z38") + _ARENA_FUEL,
+    ],
+    _INTER + "select_power": [
+        _INTER + "operatorPower", _INTER + "powerCost", _OPEN_LOOKUP + "z38",
+        _LOOKUP_EMITTED + _lookup_label("z38") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z41") + _ARENA_FUEL,
+    ],
+    _INTER + "select_guard": [
+        _INTER + "belowPower", _OPEN_LOOKUP + "z41",
+        _LOOKUP_EMITTED + _lookup_label("z41") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z50") + _ARENA_FUEL,
+    ],
+    _INTER + "guard_split": [
+        _OPEN_LOOKUP + "z50", _OPEN_LOOKUP + "z26",
+        _LOOKUP_EMITTED + _lookup_label("z50") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z53") + _ARENA_FUEL,
+    ],
+    _INTER + "infix_dispatch": [
+        _INTER + "select_option", _INTER + "select_cast", _INTER + "select_power",
+        _INTER + "select_guard", _INTER + "guard_split", _INTER + "infixDispatch",
+    ],
+    _INTER + "core_operator": [_LOOKUP_EMITTED + "surface_operator"],
+    _INTER + "arithmetic_guard": [
+        _INTER + "parser_operator", _INTER + "operatorPower", _INTER + "belowPower",
+        _LOOKUP_EMITTED + "binary_step",
+    ],
+    _INTER + "arithmetic_dispatch": [
+        _INTER + "infix_dispatch", _INTER + "arithmetic_guard", _INTER + "core_operator",
+        _LOOKUP_EMITTED + _lookup_label("z25") + _ARENA_FUEL, _LOOKUP_EMITTED + "binary_step",
+    ],
+    _INTER + "infix_height": [
+        _INTER + "infixGate", _INTER + "enteredDepth", _INTER + "exhaustion", _OPEN_LOOKUP + "z53",
+        _OPEN_LOOKUP + "z57", _LOOKUP_EMITTED + "exhaust" + _ARENA_FUEL,
+        _LOOKUP_EMITTED + "enter" + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z53") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z61") + _ARENA_FUEL,
+    ],
+    _INTER + "infix_kind": [
+        _OPEN_LOOKUP + "z61", _LOOKUP_EMITTED + _lookup_label("z61") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z63") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("z65") + _ARENA_FUEL,
+    ],
+    _INTER + "infix_gate_exact": [
+        _INTER + "infix_height", _INTER + "exhaust_exact", _INTER + "depth_call",
+        _INTER + "Exhausted", _INTER + "enteredDepth",
+    ],
     _INTER + "bracket_stream": [
         _INTER + "significant_index", _INTER + "to_operator", _INTER + "trace_index", _INTER + "trace_bump",
         _INTER + "event_code", _INTER + "appended_ahead", _OPEN_LOOKUP + "U", _OPEN_LOOKUP + "o", _OPEN_LOOKUP + "O",
