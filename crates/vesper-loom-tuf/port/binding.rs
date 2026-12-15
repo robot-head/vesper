@@ -201,6 +201,7 @@ unsafe extern "C" {
     fn vesper_loom_tuf_tuf_parse_time(raw: *mut u64, instant: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_percent_decode_role(encoded: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_percent_encode_role(name: *mut u64) -> i64;
+    fn vesper_loom_tuf_tuf_preflight_roles(limits: *mut u64, names: *mut u64, name_ends: *mut u64, docs: *mut u64, doc_ends: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_resolve_target(target: *mut u64, names: *mut u64, name_ends: *mut u64, docs: *mut u64, doc_ends: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_resume_root(bootstrap: i64, clock: *mut u64, repository: *mut u64, previous: *mut u64, limits: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_root_step(current: i64, next: i64) -> i64;
@@ -500,6 +501,15 @@ pub fn tuf_percent_encode_role(name: &[u8]) -> Vec<u8> {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(name, |view_name| unsafe { vesper_loom_tuf_tuf_percent_encode_role(view_name) });
     unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `tuf_preflight_roles` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_preflight_roles`).
+pub fn tuf_preflight_roles(limits: &[u64], names: &[u8], name_ends: &[u64], docs: &[u8], doc_ends: &[u64]) -> u64 {
+    // SAFETY: `vesper_loom_tuf_tuf_preflight_roles` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(limits, |view_limits| vesper_port_abi::with_slice(names, |view_names| vesper_port_abi::with_slice(name_ends, |view_name_ends| vesper_port_abi::with_slice(docs, |view_docs| vesper_port_abi::with_slice(doc_ends, |view_doc_ends| unsafe { vesper_loom_tuf_tuf_preflight_roles(view_limits, view_names, view_name_ends, view_docs, view_doc_ends) })))));
+    raw as u64
 }
 
 /// Calls `tuf_resolve_target` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_resolve_target`).

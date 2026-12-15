@@ -29,6 +29,8 @@ const REQUEST_TARGET: u64 = 2;
 const EXHAUSTED: u64 = 4;
 const REQUIRED: u64 = 5;
 const RESOLVE_TARGET: u64 = 6;
+const GRAPH_DEPTH_OR_CYCLE: u64 = 2;
+const GRAPH_LIMIT: u64 = 3;
 
 /// The verifier supplies the selected role's SHA-256 after authenticating
 /// the staged metadata and applying the complete delegation search.
@@ -248,6 +250,32 @@ pub(crate) fn direct_update(
         return crate::fail("system clock moved backward during verification");
     }
     let sample = clock_text(staged)?;
+    let graph = binding::tuf_preflight_roles(&budget, &names, &name_ends, &docs, &doc_ends);
+    if graph != crate::GRAPH_OK {
+        // The offline loader preflights the graph before applying downloaded
+        // metadata. Only the initial state is returned on preflight failure.
+        // A durable sink has already synced each verified prefix independently.
+        if sink.is_none() {
+            let wire = binding::tuf_update_progress(
+                bootstrap,
+                &[],
+                &[],
+                &sample,
+                &request.repository_id,
+                &previous,
+                &budget,
+                &[],
+                &[],
+            );
+            *progress = Some(crate::Checkpoint::from_json(&wire, limits)?);
+        }
+        return crate::fail(match graph {
+            crate::GRAPH_BUDGET => "delegation graph work limit exceeded",
+            GRAPH_DEPTH_OR_CYCLE => "delegation graph depth or cycle exceeds policy",
+            GRAPH_LIMIT => "delegation count exceeds limit",
+            _ => "invalid delegation metadata",
+        });
+    }
     *progress = Some(checkpoint_at(&sample)?);
     let bytes = if let Some(bytes) = staged_bytes {
         bytes

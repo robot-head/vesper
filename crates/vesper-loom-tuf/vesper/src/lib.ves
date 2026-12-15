@@ -97,6 +97,8 @@ const FRAME_ARRAY: u8 = 2;
 const GRAPH_OK: u64 = 0;
 const GRAPH_BUDGET: u64 = 1;
 const GRAPH_DEPTH_OR_CYCLE: u64 = 2;
+const GRAPH_LIMIT: u64 = 3;
+const GRAPH_INVALID: u64 = 4;
 
 // Node visit states for iterative DFS.
 const VISIT_UNSEEN: u8 = 0;
@@ -5482,48 +5484,109 @@ fn delegation_edges(
     in doc: ChunkSeq[u8],
     in names: Slice[u8],
     in ends: Slice[u64],
+    inout remaining: u64,
     inout graph: ChunkSeq[u64]
-) -> bool {
+) -> u64 {
     let mut count: u64 = 0;
     let signed = kd_raw_member(in doc, canon_skip_ws(in doc, 0), in "signed", inout count);
     if signed == KD_NONE || count != 1 {
-        return false;
+        return GRAPH_INVALID;
     }
     let delegates = kd_raw_member(in doc, signed, in "delegations", inout count);
     let degree = graph.len();
     graph.push(0);
     if delegates == KD_NONE || mt_is_null(in doc, delegates) {
-        return true;
+        return GRAPH_OK;
     }
     let roles = kd_raw_member(in doc, delegates, in "roles", inout count);
     if roles == KD_NONE || count != 1 || at_u8(in doc, roles) != BYTE_LBRACKET {
-        return false;
+        return GRAPH_INVALID;
     }
     let mut pos = canon_skip_ws(in doc, roles +% 1);
     while at_u8(in doc, pos) != BYTE_RBRACKET {
-        if at_u8(in doc, pos) != BYTE_LBRACE {
-            return false;
+        if remaining == 0 {
+            return GRAPH_LIMIT;
         }
+        if at_u8(in doc, pos) != BYTE_LBRACE {
+            return GRAPH_INVALID;
+        }
+        remaining = remaining -% 1;
         let key = kd_raw_member(in doc, pos, in "name", inout count);
         let mut name = ChunkSeq::new[u8]();
         if key == KD_NONE || count != 1 || !mt_string(in doc, key, inout name) {
-            return false;
+            return GRAPH_INVALID;
         }
         let child = role_index(in names, in ends, in name.as_slice());
         if child == ends.len() {
-            return false;
+            return GRAPH_INVALID;
         }
         graph.push(child);
         pos = canon_skip_ws(in doc, kd_skip_value(in doc, pos));
         if at_u8(in doc, pos) == BYTE_COMMA {
             pos = canon_skip_ws(in doc, pos +% 1);
         } else if at_u8(in doc, pos) != BYTE_RBRACKET {
-            return false;
+            return GRAPH_INVALID;
         }
     }
     let edges = graph.len() -% degree -% 1;
     put_u64(inout graph, degree, edges);
-    true
+    GRAPH_OK
+}
+
+pub fn tuf_preflight_roles(
+    in limits: Slice[u64],
+    in names: Slice[u8],
+    in name_ends: Slice[u64],
+    in docs: Slice[u8],
+    in doc_ends: Slice[u64]
+) -> u64 {
+    let file_limit = limits.try_get(BUDGET_FILE).unwrap_or(0);
+    let role_limit = limits.try_get(BUDGET_ROLES).unwrap_or(0);
+    if role_limit > MAX_ROLES_LIMIT
+        || doc_ends.len() > role_limit
+        || name_ends.len() != doc_ends.len()
+        || name_ends.is_empty()
+    {
+        return GRAPH_INVALID;
+    }
+    let mut start: u64 = 0;
+    for i in 0..name_ends.len() {
+        let end = name_ends.try_get(i).unwrap_or(0);
+        if end <= start || end > names.len() {
+            return GRAPH_INVALID;
+        }
+        start = end;
+    }
+    if start != names.len() {
+        return GRAPH_INVALID;
+    }
+    let mut graph = ChunkSeq::new[u64]();
+    graph.push(doc_ends.len());
+    // Multiple parents or scope rules may name the same document. Count
+    // each delegation before resolving its child, as offline preflight does.
+    let mut remaining = role_limit;
+    start = 0;
+    for i in 0..doc_ends.len() {
+        let stop = doc_ends.try_get(i).unwrap_or(0);
+        if stop <= start || stop > docs.len() || stop -% start > file_limit {
+            return GRAPH_INVALID;
+        }
+        let mut doc = ChunkSeq::with_capacity[u8](stop -% start);
+        doc.extend(in docs[start..stop]);
+        if !bounded_metadata(in doc, in limits) {
+            return GRAPH_INVALID;
+        }
+        let status = delegation_edges(in doc, in names, in name_ends, inout remaining, inout graph);
+        if status != GRAPH_OK {
+            return status;
+        }
+        start = stop;
+    }
+    if start != docs.len() {
+        return GRAPH_INVALID;
+    }
+    let depth = limits.try_get(BUDGET_DIRECTORY_DEPTH).unwrap_or(0);
+    tuf_check_graph_depth(in graph, depth, role_limit *% role_limit)
 }
 
 fn authenticated_slot(
@@ -5544,49 +5607,13 @@ fn authenticated_slot(
     inout consistent: bool
 ) -> u64 eff [Ffi[Crypto]] {
     let file_limit = limits.try_get(BUDGET_FILE).unwrap_or(0);
-    let role_limit = limits.try_get(BUDGET_ROLES).unwrap_or(0);
     if !valid_lookup_limits(in limits, bootstrap.len())
-        || doc_ends.len() > role_limit
         || stamp.len() > file_limit
         || snapshot.len() > file_limit
     {
         return 0;
     }
-    if name_ends.len() != doc_ends.len() || name_ends.is_empty() {
-        return 0;
-    }
-    let mut start: u64 = 0;
-    for i in 0..name_ends.len() {
-        let end = name_ends.try_get(i).unwrap_or(0);
-        if end <= start || end > names.len() {
-            return 0;
-        }
-        start = end;
-    }
-    if start != names.len() {
-        return 0;
-    }
-    let mut graph = ChunkSeq::new[u64]();
-    graph.push(doc_ends.len());
-    start = 0;
-    for i in 0..doc_ends.len() {
-        let stop = doc_ends.try_get(i).unwrap_or(0);
-        if stop <= start || stop > docs.len() || stop -% start > file_limit {
-            return 0;
-        }
-        let mut doc = ChunkSeq::with_capacity[u8](stop -% start);
-        doc.extend(in docs[start..stop]);
-        if !bounded_metadata(in doc, in limits)
-            || !delegation_edges(in doc, in names, in name_ends, inout graph)
-        {
-            return 0;
-        }
-        start = stop;
-    }
-    let depth = limits.try_get(BUDGET_DIRECTORY_DEPTH).unwrap_or(0);
-    if start != docs.len()
-        || tuf_check_graph_depth(in graph, depth, role_limit *% role_limit) != GRAPH_OK
-    {
+    if tuf_preflight_roles(in limits, in names, in name_ends, in docs, in doc_ends) != GRAPH_OK {
         return 0;
     }
     let end = doc_ends.try_get(0).unwrap_or(0);

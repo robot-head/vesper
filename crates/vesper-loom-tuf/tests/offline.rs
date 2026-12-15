@@ -42,6 +42,7 @@ struct Spec {
     wrong_scope: bool,
     hash_scope: bool,
     shadow_role: Option<&'static str>,
+    extra_edges: usize,
     snapshot_length_delta: u64,
     targets_length_delta: u64,
     delegated_length_delta: u64,
@@ -162,6 +163,9 @@ impl Fixture {
             };
             roles[0].as_object_mut().unwrap().remove("paths");
             roles[0]["path_hash_prefixes"] = json!([digest(scoped.as_bytes())]);
+        }
+        for _ in 0..spec.extra_edges {
+            roles.push(roles[0].clone());
         }
         let mut entries = json!({"packages.json":metadata_pin(&delegated,spec.versions.delegated,spec.delegated_length_delta)});
         if let Some(role) = spec.shadow_role {
@@ -326,7 +330,10 @@ async fn network_attempt(
     if let Err(reference) = &attempt.result
         && matches!(
             reference.to_string().as_str(),
-            "initial root exceeds metadata limit" | "HTTP response exceeds limit"
+            "initial root exceeds metadata limit"
+                | "HTTP response exceeds limit"
+                | "delegation count exceeds limit"
+                | "delegation graph depth or cycle exceeds policy"
         )
     {
         assert_eq!(
@@ -1549,6 +1556,33 @@ async fn metadata_directory_must_be_flat_bounded_json() {
 }
 
 #[tokio::test]
+async fn authenticated_lookup_counts_delegations_independently_of_documents() {
+    // Four signed edges share one child document. The roles limit applies
+    // to the complete set of edges, even after an earlier role matches.
+    let fixture = Fixture::new(Spec {
+        extra_edges: 3,
+        ..Spec::default()
+    })
+    .await;
+    let mut request = fixture.request(None);
+    request.limits.roles = 4;
+    assert_eq!(
+        resume_with_limits(&fixture, &request.repository_id, &[], &request.limits),
+        2
+    );
+    request.limits.roles = 3;
+    assert_eq!(
+        resume_with_limits(&fixture, &request.repository_id, &[], &request.limits),
+        0
+    );
+    let error = network_attempt(&fixture, false, request)
+        .await
+        .result
+        .unwrap_err();
+    assert_eq!(error.to_string(), "delegation count exceeds limit");
+}
+
+#[tokio::test]
 async fn authenticated_lookup_bounds_signed_cycles_and_json_work() {
     let fixture = Fixture::new(Spec::default()).await;
     let request = fixture.request(None);
@@ -1599,6 +1633,8 @@ async fn authenticated_lookup_bounds_signed_cycles_and_json_work() {
     fs::write(dir.join("snapshot.json"), snap).unwrap();
     fs::write(dir.join("timestamp.json"), stamp).unwrap();
     assert_eq!(resume_target(&fixture, repository, &[]), 0);
+    let network = network_attempt(&fixture, false, fixture.request(None)).await;
+    assert!(network.result.unwrap_err().to_string().contains("cycle"));
     assert!(
         verify_target(request)
             .await
