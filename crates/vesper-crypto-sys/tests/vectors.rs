@@ -820,6 +820,17 @@ fn ephemeral_ecdh_consumes_the_key_on_every_exit() {
             // SAFETY: callers consume each newly generated handle once.
             unsafe { vcr_ecdh_agree(key, peer.as_ptr(), peer.len(), dst.as_mut_ptr(), dst.len()) }
         };
+        let slot = EcdhSlot::default();
+        assert!(vcr_ecdh_take(&slot).is_null());
+        // SAFETY: each call consumes the supplied live key.
+        unsafe {
+            assert_eq!(vcr_ecdh_put(&slot, a), OK);
+            assert_eq!(vcr_ecdh_put(&slot, new(&mut vec![0; point_len])), FAILED);
+        }
+        assert_eq!(live_ecdh_handles(), before + 2);
+        let a = vcr_ecdh_take(&slot);
+        assert!(!a.is_null());
+        assert!(vcr_ecdh_take(&slot).is_null());
         let mut first = vec![SENTINEL; shared_len];
         let mut second = vec![0; shared_len];
         assert_eq!(agree(a, &public_b, &mut first), OK);
@@ -837,7 +848,11 @@ fn ephemeral_ecdh_consumes_the_key_on_every_exit() {
         assert!(new(&mut unchanged).is_null());
         assert_eq!(unchanged, vec![SENTINEL; shared_len]);
         // SAFETY: the freshly generated handle has not been consumed.
-        unsafe { vcr_ecdh_free(new(&mut public_a)) };
+        unsafe {
+            assert_eq!(vcr_ecdh_put(&slot, new(&mut public_a)), OK);
+            vcr_ecdh_free(vcr_ecdh_take(&slot));
+        }
+        assert!(vcr_ecdh_take(&slot).is_null());
         assert_eq!(live_ecdh_handles(), before);
     }
 }
