@@ -120,6 +120,11 @@ the Rust Warp adapter and its TLS dependency. The host links the existing
 to inspect the dependency graph. Keep the default `warp-compat` feature
 enabled when comparing both adapters in one process.
 
+Bazel applications can depend on `//crates/vesper-prism-h3:standalone_port`.
+Its build script checks both generated bindings and links the Vesper HTTP/3
+and Warp endpoint libraries. The `:endpoint_standalone` test uses the same
+target without extra linker flags.
+
 1. Use `endpoint::binding` to encode transport parameters. Start the
    client with `quic_tls_client_with_cipher` and the server with
    `channel_listen`. Use ALPN `h3`. For each peer, call `channel_new`
