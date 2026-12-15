@@ -1,5 +1,11 @@
 # Manuscript publication checks
 
+## Chapter 1 register and intern projections (#7802)
+
+**Owner review requested** for the evidence matrix, tracker and record. Focused `proof-audit` replay of `ArenaRegisters` covered 39 roots and 205 required dependencies (22,955 declarations). The `LookupProbeFuel` replay covered 11 new claims and a revised proof with 63 dependencies (15,812 declarations). Both used only the standard three axioms with no markers. Long identifiers still depend on hash, comparison and lowercase helper convergence. Repeat the integrated check with `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`.
+
+At `0a7109a81`, `aspect manuscript test`, `aspect ci tests logos-sweep`, `aspect ci check-automation-policy -- --base origin/main`, Bazel package query, scoped Clippy and handwritten Rust formatting passed. No Rust or Vesper source changed since `41bc68240`. Typst compiled a 375-page draft and `qpdf --check` passed. Publication remains pending.
+
 ## Chapter 1 buffered copy extraction (#7802)
 
 **Owner review requested** for evidence changes. `aspect manuscript test` passed with the composed CLI from `41bc68240` in the extraction harness. The optimized and unoptimized controls inspect the load and store offsets, width, flags, source, destination, and value linkage across both word boundaries. Altered continuation labels and a changed fuel classification must fail. The generated session module matched the previous CLI byte for byte (SHA-256 `891a1fe94bc6f52017f7085a66cd677c1070582cfb6cbde7739144796ac79e90`). These controls alone do not establish arbitrary-length or native execution correspondence.
