@@ -15,6 +15,71 @@ use vesper_pulse::frames::FrameStack;
 
 const OPTS: [OptLevel; 2] = [OptLevel::None, OptLevel::Speed];
 
+#[cfg(not(windows))]
+#[test]
+fn fresh_frame_writes_only_its_words_and_passes_entry_and_context() {
+    use vesper_fiber_abi::abi::WORD_BYTES;
+    use vesper_fiber_abi::fpenv::FpEnv;
+    use vesper_fiber_abi::switch::{SWITCH_FRAME_BYTES, initial_stack};
+
+    const MIN_STACK_BYTES: usize = 256;
+    const ALIGNMENT: usize = 16;
+    const GUARD_WORDS: usize = ALIGNMENT / WORD_BYTES;
+    const WORDS: usize = MIN_STACK_BYTES / WORD_BYTES + GUARD_WORDS;
+    const CANARY: u64 = 0xabad_feed_bad0_f00d;
+    #[repr(align(16))]
+    struct Aligned([u64; WORDS]);
+    unsafe extern "C" fn entry(_: *mut FiberContext, _: u64) -> ! {
+        std::process::abort()
+    }
+
+    let mut stack = Aligned([CANARY; WORDS]);
+    let mut context = std::mem::MaybeUninit::<FiberContext>::uninit();
+    let ctx = context.as_mut_ptr();
+    let top_index = WORDS - GUARD_WORDS;
+    let top = stack.0.as_mut_ptr().wrapping_add(top_index) as u64;
+    // SAFETY: the prefix is exclusively held, writable, aligned and exactly
+    // the documented minimum. The saved pointer is inspected but never run.
+    let sp = unsafe { initial_stack(top, ctx, entry) };
+    let start = usize::try_from(sp - stack.0.as_ptr() as u64).unwrap() / WORD_BYTES;
+    assert_eq!(sp % ALIGNMENT as u64, 0);
+    assert!(stack.0[..start].iter().all(|&v| v == CANARY));
+    assert!(stack.0[top_index..].iter().all(|&v| v == CANARY));
+    let words = &stack.0[start..top_index];
+    let main = entry as *const () as u64;
+    let env = FpEnv::DEFAULT;
+    #[cfg(target_arch = "x86_64")]
+    {
+        const TERMINATOR_WORDS: usize = 2;
+        let fp = u64::from(env.mxcsr) | (u64::from(env.x87_control) << u32::BITS);
+        assert_eq!(
+            words.len(),
+            SWITCH_FRAME_BYTES / WORD_BYTES + TERMINATOR_WORDS
+        );
+        let [control, r15, r14, r13, r12, rbx, rbp, pc, tail, end] = words else {
+            panic!("unexpected SysV frame");
+        };
+        assert_eq!((*control, *r12, *rbx), (fp, ctx as u64, main));
+        assert_eq!([*r15, *r14, *r13, *rbp, *tail, *end], [0; 6]);
+        assert_ne!(*pc, 0);
+        assert_ne!(*pc, CANARY);
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        const LINK_SLOT: usize = 11;
+        const FPCR_SLOT: usize = 20;
+        assert_eq!(words.len(), SWITCH_FRAME_BYTES / WORD_BYTES);
+        let mut expected = [0; SWITCH_FRAME_BYTES / WORD_BYTES];
+        expected[0] = main;
+        expected[1] = ctx as u64;
+        expected[FPCR_SLOT] = env.fpcr;
+        assert_ne!(words[LINK_SLOT], 0);
+        assert_ne!(words[LINK_SLOT], CANARY);
+        expected[LINK_SLOT] = words[LINK_SLOT];
+        assert_eq!(words, expected);
+    }
+}
+
 fn word(data: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap())
 }
