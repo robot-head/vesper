@@ -312,8 +312,8 @@ that returns an I/O error and leaves both disk copies unchanged.
 
 ## VirtIO network loopback
 
-MMIO address 0xf0002000 exposes one queue pair with a 1,500-byte
-MTU and MAC address 02:00:00:00:00:01. This is an in-memory loopback
+The CLI exposes one queue pair at MMIO address 0xf0002000 with a
+1,500-byte MTU and MAC address 02:00:00:00:00:01. This is an in-memory loopback
 with no host network access. Queue 1 transmits a frame to the device.
 Queue 0 receives it with a new 12-byte header.
 The `@vesper/aether-net` model validates transmit headers and accounts
@@ -326,7 +326,11 @@ writable chains are posted for the whole frame and puts the chain count
 in `num_buffers`. Replay checks a delayed second chain, preservation of
 unused bytes, a short header and a malformed continuation. Reset drops
 the backlog. The guest can also negotiate MAC, link status and MTU.
-Multiple queue pairs are disabled.
+Callers of `run_configured_image` can set the MAC, MTU and up to eight
+pairs. Each queue allows up to 256 descriptors. The control queue sits
+after the configured pairs with `MQ`, or at index 2 with `CTRL_VQ`
+alone. Replay probes a custom 9000-byte MTU and MAC, sends an invalid
+then valid pair count to queue 16 and loops a frame from queue 3 to 2.
 
 ## VirtIO vsock
 

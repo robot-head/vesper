@@ -177,6 +177,10 @@ impl NetDevice {
         self.rx_backlog[usize::from(pair)].push_back(frame.to_vec());
         true
     }
+    /// Frames waiting on a zero-based receive pair, or zero for an absent pair.
+    pub fn rx_backlog_on(&self, pair: u16) -> usize {
+        crate::binding::net_pair_pending(&self.state, pair) as usize
+    }
     /// Frames waiting for receive buffers, over all pairs.
     pub fn rx_backlog(&self) -> usize {
         crate::binding::net_rx_backlog(&self.state) as usize
