@@ -248,6 +248,250 @@ theorem selected_clause {Answer : Type} (r : ArenaRequest) (b : ArenaBump)
   rw [ite_eq_left fits, address, next]
   exact ⟨rfl, UInt64.toNat_inj.mp (by omega)⟩
 
+-- A finite schedule may branch on every address returned so far. Its leaves
+-- can be arbitrary programs, including aborts and further handled requests.
+-- Only the selected path needs to fit. Compute the layout in Nat independently
+-- of the proposed machine words.
+structure Scope where
+  handler : UInt64
+  token : UInt64
+  limit : UInt64
+
+structure Allocation where
+  alignment : UInt64
+  bytes : UInt64
+
+def Scope.request (s : Scope) (cursor : UInt64) (a : Allocation) : ArenaRequest :=
+  ⟨s.handler, s.token, cursor, s.limit, a.alignment, a.bytes⟩
+
+def Allocation.address (a : Allocation) (cursor : Nat) : Nat :=
+  cursor + padding cursor a.alignment.toNat
+
+inductive Schedule (α : Type) where
+  | done (answer : α)
+  | alloc (a : Allocation) (next : Nat → Schedule α)
+
+def requiredBytes (cursor : Nat) : Schedule α → Nat
+  | .done _ => 0
+  | .alloc a next =>
+    let address := a.address cursor
+    padding cursor a.alignment.toNat + a.bytes.toNat +
+      requiredBytes (address + a.bytes.toNat) (next address)
+
+def along (p : Nat → Allocation → Prop) (cursor : Nat) : Schedule α → Prop
+  | .done _ => True
+  | .alloc a next =>
+    let address := a.address cursor
+    p cursor a ∧ along p (address + a.bytes.toNat) (next address)
+
+-- A certificate contains arbitrary proposed bumps. The checker gets the
+-- original scope and the previous output cursor, never a cursor supplied by
+-- the next proposal. No correctness assumption on the proposer is needed.
+inductive Selected (s : Scope) {α : Type} :
+    UInt64 → Schedule α → List ArenaBump → UInt64 → α → Prop where
+  | done : Selected s cursor (.done answer) [] cursor answer
+  | step (ok : check_arena_bump (s.request cursor a) b = true)
+      (rest : Selected s b.next (next b.address.toNat) bs last answer) :
+      Selected s cursor (.alloc a next) (b :: bs) last answer
+
+private theorem step_layout {s : Scope} {cursor : UInt64} {a : Allocation} {b : ArenaBump}
+    (ok : check_arena_bump (s.request cursor a) b = true) :
+    b.address.toNat = a.address cursor.toNat ∧
+    b.next.toNat = b.address.toNat + a.bytes.toNat ∧
+    b.work.toNat = padding cursor.toNat a.alignment.toNat + a.bytes.toNat ∧
+    b.next ≤ s.limit := by
+  obtain ⟨_, _, _, had, hn, hw, hi⟩ := (check_exact _ _).mp ok
+  simp only [Scope.request] at had hn hw hi
+  exact ⟨had, hn, by omega, UInt64.le_iff_toNat_le.mpr hi⟩
+
+-- The reverse implication actually constructs every witness using the
+-- emitted candidate, ruling out vacuous success on an empty set of plans.
+theorem sequence_exact (s : Scope) (cursor : UInt64) (jobs : Schedule α)
+    (inside : cursor ≤ s.limit) :
+    (∃ bs last answer, Selected s cursor jobs bs last answer) ↔
+      along (fun _ a => a.alignment ≠ 0) cursor.toNat jobs ∧
+      cursor.toNat + requiredBytes cursor.toNat jobs ≤ s.limit.toNat := by
+  induction jobs generalizing cursor with
+  | done answer =>
+    exact ⟨fun _ => ⟨trivial, UInt64.le_iff_toNat_le.mp inside⟩,
+      fun _ => ⟨[], cursor, answer, .done⟩⟩
+  | alloc a next ih =>
+    rw [along, requiredBytes]
+    constructor
+    · rintro ⟨_, last, answer, chosen⟩
+      cases chosen with | step ok rest =>
+        obtain ⟨had, hn, _, hi⟩ := step_layout ok
+        have ha := ((check_exact _ _).mp ok).1
+        obtain ⟨valid, room⟩ := (ih _ _ hi).mp ⟨_, last, answer, rest⟩
+        rw [hn, had] at valid room
+        refine ⟨⟨ha, valid⟩, ?_⟩
+        unfold Allocation.address at room ⊢
+        omega
+    · rintro ⟨⟨ha, valid⟩, room⟩
+      let r := s.request cursor a
+      have ok : check_arena_bump r (arena_candidate r) = true := by
+        apply (candidate_exact r).mpr
+        exact ⟨ha, by dsimp [r, Scope.request]; omega⟩
+      obtain ⟨had, hn, _, hi⟩ := step_layout ok
+      have suffix := (ih (arena_candidate r).address.toNat _ hi).mpr
+      rw [hn, had] at suffix
+      obtain ⟨bs, last, answer, rest⟩ := suffix ⟨valid, by
+        unfold Allocation.address at room ⊢
+        omega⟩
+      rw [← had] at rest
+      exact ⟨_, last, answer, .step ok rest⟩
+
+-- Half-open reservations are pairwise disjoint, even when a request
+-- reserves padding for a zero-byte payload.
+theorem sequence_layout {s : Scope} {cursor last : UInt64} {jobs : Schedule α}
+    {bs : List ArenaBump} {answer : α} (selected : Selected s cursor jobs bs last answer) :
+    along (fun pos a => a.address pos % a.alignment.toNat = 0 ∧
+      a.address pos < pos + a.alignment.toNat) cursor.toNat jobs ∧
+    (∀ b ∈ bs, b.handler = s.handler ∧ b.token = s.token ∧ cursor ≤ b.address ∧
+      b.address ≤ b.next ∧ b.next ≤ s.limit) ∧
+    bs.Pairwise (fun first second => first.next ≤ second.address) := by
+  induction selected with
+  | done => simp [along]
+  | @step cursor a b next bs last answer ok rest ih =>
+    obtain ⟨had, hn, _, hi⟩ := step_layout ok
+    obtain ⟨_, handler, token, _⟩ := (check_exact _ _).mp ok
+    have lo : cursor ≤ b.address := by
+      rw [UInt64.le_iff_toNat_le, had, Allocation.address]
+      omega
+    have mid : b.address ≤ b.next := by
+      rw [UInt64.le_iff_toNat_le, hn]
+      omega
+    obtain ⟨alignments, bounds, pairs⟩ := ih
+    rw [along, ← had, ← hn, List.pairwise_cons]
+    refine ⟨⟨aligned _ _ ok, alignments⟩, ?_, ?_, pairs⟩
+    · intro later mem
+      rcases List.mem_cons.mp mem with rfl | tail
+      · exact ⟨handler, token, lo, mid, hi⟩
+      · obtain ⟨h, t, before, after⟩ := bounds later tail
+        exact ⟨h, t, UInt64.le_trans lo (UInt64.le_trans mid before), after⟩
+    · exact fun later mem => (bounds later mem).2.2.1
+
+-- Even the sum of all machine charges fits in one word. The final cursor
+-- and this sum account for the padding of every individual allocation.
+theorem sequence_work {s : Scope} {cursor last : UInt64} {jobs : Schedule α}
+    {bs : List ArenaBump} {answer : α} (selected : Selected s cursor jobs bs last answer) :
+    let total := (bs.map fun b => b.work.toNat).sum
+    total = requiredBytes cursor.toNat jobs ∧
+    last.toNat = cursor.toNat + total ∧ total < 2 ^ 64 := by
+  induction selected with
+  | done => simp [requiredBytes]
+  | @step cursor a b next bs last answer ok rest ih =>
+    obtain ⟨had, hn, hw, _⟩ := step_layout ok
+    simp only [requiredBytes, List.map_cons, List.sum_cons]
+    obtain ⟨cost, final, _⟩ := ih
+    refine ⟨?_, ?_, ?_⟩
+    · rw [← had, ← hn, hw, cost]
+    · unfold Allocation.address at had
+      omega
+    · have := last.toNat_lt
+      unfold Allocation.address at had
+      omega
+
+def dispatchAll (cursor : Nat) : Schedule Program → Program
+  | .done body => body
+  | .alloc a next =>
+    let gap := padding cursor a.alignment.toNat
+    .request (gap + a.bytes.toNat) fun old =>
+      let address := old + gap
+      dispatchAll (address + a.bytes.toNat) (next address)
+
+theorem sequence_fusion {s : Scope} {cursor last : UInt64} {jobs : Schedule Program}
+    {bs : List ArenaBump} {body : Program} (selected : Selected s cursor jobs bs last body) :
+    let h := arena s.limit.toNat
+    viaPrelude h (dispatchAll cursor.toNat jobs) (finish h) cursor.toNat =
+      charge (bs.map fun b => b.work.toNat).sum (viaPrelude h body (finish h) last.toNat) := by
+  induction selected with
+  | done => simp [dispatchAll, charge]
+  | @step cursor a b next bs last body ok rest ih =>
+    have hn := (step_layout ok).2.1
+    have step := prelude_fusion _ _ ok
+      (fun address => dispatchAll (address + a.bytes.toNat) (next address))
+    dsimp only [Scope.request] at step
+    rw [← hn, ih] at step
+    rw [dispatchAll]
+    simpa only [dispatch, List.map_cons, List.sum_cons, charge, Nat.add_assoc] using step
+
+-- The source byte clause uses a wrapping addition in its guard. When the
+-- emitted check accepts every step, that guard selects the resumption every
+-- time. The success and failure answers may have any type.
+def byteClauses (limit : UInt64) (finishBody : α → UInt64 → β)
+    (otherwise : Allocation → UInt64 → β) (cursor : UInt64) : Schedule α → β
+  | .done answer => finishBody answer cursor
+  | .alloc a next =>
+    if cursor + a.bytes ≤ limit then
+      byteClauses limit finishBody otherwise (cursor + a.bytes) (next cursor.toNat)
+    else otherwise a cursor
+
+theorem sequence_clauses {β : Type} {s : Scope} {cursor last : UInt64} {jobs : Schedule α}
+    {bs : List ArenaBump} {answer : α} (selected : Selected s cursor jobs bs last answer)
+    (byte : along (fun _ a => a.alignment = 1) cursor.toNat jobs)
+    (finishBody : α → UInt64 → β) (otherwise : Allocation → UInt64 → β) :
+    byteClauses s.limit finishBody otherwise cursor jobs = finishBody answer last := by
+  induction selected with
+  | done => rfl
+  | @step cursor a b next bs last answer ok rest ih =>
+    obtain ⟨had, hn, _⟩ := step_layout ok
+    rw [along] at byte
+    obtain ⟨one, more⟩ := byte
+    rw [← had, ← hn] at more
+    have step := selected_clause _ _ one ok
+      (fun addr state => byteClauses s.limit finishBody otherwise state (next addr.toNat))
+      (otherwise a cursor)
+    exact step.1.trans (ih more)
+
+-- Rejection by the emitted candidate at some reachable allocation stops
+-- the source handler there. Only the successful prefix has been charged.
+-- A bad proposal alone is not enough: no selection may pass the checker.
+theorem sequence_exhaustion (s : Scope) (cursor : UInt64) (jobs : Schedule Program)
+    (inside : cursor ≤ s.limit)
+    (positive : along (fun _ a => a.alignment ≠ 0) cursor.toNat jobs)
+    (rejected : ¬ ∃ bs last body, Selected s cursor jobs bs last body) :
+    let h := arena s.limit.toNat
+    ∃ spent, cursor.toNat + spent ≤ s.limit.toNat ∧
+      viaPrelude h (dispatchAll cursor.toNat jobs) (finish h) cursor.toNat =
+        ⟨(.value s.limit.toNat, cursor.toNat + spent), spent⟩ := by
+  induction jobs generalizing cursor with
+  | done body => exact (rejected ⟨[], cursor, body, .done⟩).elim
+  | alloc a next ih =>
+    rw [along] at positive
+    obtain ⟨ha, more⟩ := positive
+    let r := s.request cursor a
+    let b := arena_candidate r
+    let k := fun address => dispatchAll (address + a.bytes.toNat) (next address)
+    cases ok : check_arena_bump r b with
+    | false =>
+      refine ⟨0, UInt64.le_iff_toNat_le.mp inside, ?_⟩
+      rw [emitted_cps, dispatchAll]
+      exact rejected_exhaustion r ha ok k
+    | true =>
+      obtain ⟨had, hn, hw, hi⟩ := step_layout ok
+      rw [← had, ← hn] at more
+      have blocked : ¬ ∃ bs last body, Selected s b.next (next b.address.toNat) bs last body := by
+        rintro ⟨bs, last, body, suffix⟩
+        exact rejected ⟨_, last, body, .step ok suffix⟩
+      obtain ⟨spent, fits, stop⟩ := ih b.address.toNat _ hi more blocked
+      have cursor_step : b.next.toNat = cursor.toNat + b.work.toNat := by
+        unfold Allocation.address at had
+        omega
+      refine ⟨b.work.toNat + spent, by omega, ?_⟩
+      have step := prelude_fusion r b ok k
+      dsimp only [k, r, Scope.request] at step
+      rw [← hn, stop, cursor_step, Nat.add_assoc] at step
+      rw [dispatchAll]
+      exact step
+
+#print axioms sequence_exhaustion
+#print axioms sequence_layout
+#print axioms sequence_exact
+#print axioms sequence_work
+#print axioms sequence_fusion
+#print axioms sequence_clauses
+
 #print axioms selected_clause
 #print axioms check_exact
 #print axioms candidate_exact
