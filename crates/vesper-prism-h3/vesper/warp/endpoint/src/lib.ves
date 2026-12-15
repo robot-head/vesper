@@ -16,12 +16,22 @@ pub use @vesper/warp-tls::{
 };
 use @vesper/warp-tls::{
     ConnectionPhase, HandshakeError, Phase, quic_tls_one_rtt, mux_capacity, mux_send, mux_connected,
-    mux_close, mux_offer, mux_open, mux_datagram, mux_handshake_done
+    mux_close, mux_offer, mux_datagram, mux_handshake_done
 };
+pub use @vesper/warp-tls::listener::{
+    Listener, ListenerSlot, ListenerError, Dispatch, DispatchAction, listener_new,
+    listener_register, listener_live, listener_release, listener_dispatch
+};
+use @vesper/warp-tls::listener::listener_sync;
 pub use @vesper/warp-tls::params::{params_default, params_encode};
 pub use @vesper/warp-tls::resumption::Ticket;
 use @vesper/warp-tls::resumption::TicketError;
 use @vesper/warp-tls::{mux_ticket_ready, mux_issue_ticket, mux_take_ticket};
+use @vesper/warp-tls::route::{
+    Route, Routed, initial_route, route_issue, route_migrate, route_feedback, route_destination,
+    route_stateless_reset, route_deadline, route_open, route_poll
+};
+use @vesper/warp-tls::ids::{RouteError, id};
 use @vesper/warp-tls::channel::ChannelError;
 use @vesper/warp-tls::wire::WireError;
 use @vesper/warp-tls::receive::ReceiveError;
@@ -51,6 +61,7 @@ use @vesper/prism-h3-warp::streams::{
     warp_priority
 };
 
+pub const ORIGINAL_PATH: u64 = 0;
 const NS_PER_MS: u64 = 1000000;
 
 pub copy struct EndpointConfig {
@@ -64,6 +75,7 @@ pub copy struct EndpointConfig {
 
 pub struct Endpoint {
     confirmed: bool,
+    route: Route,
     io: PacketIo,
     keys: OneRtt,
     streams: WarpTransport,
@@ -91,6 +103,7 @@ pub fn endpoint_attach(
     Fail[RecoveryError],
     Fail[SpaceError],
     Fail[FrameErr],
+    Fail[RouteError],
     Fail[WarpError]
 ] {
     let p = params_decode(in local, state.server);
@@ -127,10 +140,12 @@ pub fn endpoint_attach(
     {
         Fail::raise(WarpError::InvalidBudget);
     }
+    let route = initial_route(in state, in local, ORIGINAL_PATH);
     let keys = quic_tls_one_rtt(inout state, config.key_id, config.retire_window_ns);
     Endpoint {
         confirmed: state.phase == Phase::Confirmed,
         streams,
+        route,
         io,
         keys,
         now_ns,
@@ -152,7 +167,7 @@ pub fn endpoint_ready(in e: Endpoint) -> bool {
 }
 
 pub fn endpoint_receive(
-    inout e.{confirmed, now_ns, streams, io, keys}: Endpoint,
+    inout e.{confirmed, now_ns, streams, io, keys, route}: Endpoint,
     inout tls: QuicTls,
     inout packet: Slice[u8],
     now_ns: u64
@@ -164,14 +179,67 @@ pub fn endpoint_receive(
     Fail[SpaceError],
     Fail[RecoveryError],
     Fail[FrameErr],
+    Fail[RouteError],
+    Fail[WarpError]
+] {
+    let from = e.route.current;
+    endpoint_receive_from(inout e, inout tls, inout packet, from, false, now_ns);
+}
+
+fn reject_source() eff [Fail[RouteError]] {
+    Fail::raise(RouteError::UnconfirmedRoute);
+}
+
+pub fn endpoint_receive_from(
+    inout e.{confirmed, now_ns, streams, io, keys, route}: Endpoint,
+    inout tls: QuicTls,
+    inout packet: Slice[u8],
+    from: u64,
+    port_only: bool,
+    now_ns: u64
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HandshakeError],
+    Fail[SpaceError],
+    Fail[RecoveryError],
+    Fail[FrameErr],
+    Fail[RouteError],
     Fail[WarpError]
 ] {
     e.now_ns = now_ns;
     let opened = if !e.confirmed {
-        packet_confirm(inout e.io, inout e.keys, inout tls, inout packet, now_ns)
+        if from != e.route.current {
+            reject_source();
+        }
+        let p = packet_confirm(inout e.io, inout e.keys, inout tls, inout packet, now_ns);
+        let end = p.header_len +% p.payload_len;
+        let largest = e.io.path.numbers.state.largest == p.packet_number;
+        route_feedback(
+            inout e.route,
+            inout e.io.path,
+            in packet[p.header_len..end],
+            0,
+            from,
+            false,
+            largest,
+            packet.len(),
+            now_ns
+        );
+        p
     } else {
-        mux_open(inout e.io.path, inout e.keys, inout packet, in e.io.source.as_slice(), now_ns)
+        route_open(
+            inout e.route,
+            inout e.io.path,
+            inout e.keys,
+            inout packet,
+            from,
+            port_only,
+            now_ns
+        )
     };
+    e.io.destination = route_destination(in e.route);
     if tls.phase == Phase::Confirmed {
         tls.opened_stream = true;
         e.confirmed = true;
@@ -184,7 +252,7 @@ pub fn endpoint_receive(
 }
 
 pub fn endpoint_deadline(in e: Endpoint) -> u64 {
-    packet_deadline(in e.io)
+    min64(packet_deadline(in e.io), route_deadline(in e.route, in e.io.path))
 }
 
 pub fn endpoint_timeout(inout e: Endpoint, now_ns: u64) -> TimeoutOut eff [Fail[RecoveryError]] {
@@ -199,6 +267,53 @@ fn enqueue(inout e: Endpoint, n: u64) eff [Fail[FrameErr]] {
 }
 
 pub fn endpoint_send(
+    inout e: Endpoint,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[CryptoError],
+    Fail[RecoveryError],
+    Fail[RouteError]
+] {
+    if e.route.probing || (e.route.respond && e.route.reply != e.route.current) {
+        Fail::raise(RouteError::MigrationUnavailable);
+    }
+    let result = endpoint_send_to(inout e, now_ns, inout dst);
+    result.len
+}
+
+pub fn endpoint_send_to(
+    inout e: Endpoint,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> Routed eff [
+    Ffi[Crypto],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[CryptoError],
+    Fail[RecoveryError],
+    Fail[RouteError]
+] {
+    e.now_ns = now_ns;
+    if e.confirmed {
+        let probe = route_poll(inout e.route, inout e.io.path, inout e.keys, now_ns, inout dst);
+        e.io.destination = route_destination(in e.route);
+        if probe.len > 0 {
+            return probe;
+        }
+    }
+    let len = application_send(inout e, now_ns, inout dst);
+    Routed { path: e.route.current, len }
+}
+
+fn application_send(
     inout e: Endpoint,
     now_ns: u64,
     inout dst: Slice[u8]
@@ -394,6 +509,49 @@ pub fn endpoint_take(inout e: Endpoint, inout dst: ChunkSeq[u8]) -> bool {
     true
 }
 
+// Publish the complete set after issuing or retiring an alias. The
+// initial-DCID alias must remain installed through client Finished.
+pub fn endpoint_sync(
+    in e: Endpoint,
+    inout listener: Listener,
+    owner: ListenerSlot
+) eff [Fail[ListenerError], Fail[RouteError]] {
+    if !e.confirmed {
+        Fail::raise(RouteError::UnconfirmedRoute);
+    }
+    listener_sync(inout listener, owner, in e.route);
+}
+
+pub fn endpoint_current(in e: Endpoint) -> u64 {
+    e.route.current
+}
+
+pub fn endpoint_destination_sequence(in e: Endpoint) -> u64 {
+    id(in e.route.peer, e.route.peer.active).seq
+}
+
+pub fn endpoint_issue(
+    inout e: Endpoint,
+    in cid: Slice[u8],
+    in token: Slice[u8]
+) -> u64 eff [Fail[RouteError]] {
+    if !endpoint_ready(in e) {
+        Fail::raise(RouteError::UnconfirmedRoute);
+    }
+    route_issue(inout e.route, in cid, in token)
+}
+
+pub fn endpoint_migrate(inout e: Endpoint, target: u64, now_ns: u64) eff [Fail[RouteError]] {
+    if !endpoint_ready(in e) {
+        Fail::raise(RouteError::UnconfirmedRoute);
+    }
+    route_migrate(inout e.route, in e.io.path, target, now_ns);
+}
+
+pub fn endpoint_reset_matches(in e: Endpoint, in wire_image: Slice[u8]) -> bool eff [Ffi[Crypto]] {
+    route_stateless_reset(in e.route, in wire_image)
+}
+
 // Keep Initial/Handshake retransmission and 1-RTT confirmation on the
 // same clock. Only authenticated HANDSHAKE_DONE retires the client's
 // Handshake keys. Server keys retire at verified client Finished.
@@ -412,6 +570,7 @@ pub fn scheduled_attach(
     Fail[RecoveryError],
     Fail[SpaceError],
     Fail[FrameErr],
+    Fail[RouteError],
     Fail[WarpError]
 ] {
     let expected = if tls.server {
@@ -446,13 +605,38 @@ pub fn scheduled_send(
     Fail[FrameErr],
     Fail[AckErr],
     Fail[RecoveryError],
-    Fail[ChannelError]
+    Fail[ChannelError],
+    Fail[RouteError]
 ] {
     let n = channel_send(inout c, in tls, now_ns, inout dst);
     if n != 0 {
         return n;
     }
     endpoint_send(inout e, now_ns, inout dst)
+}
+
+pub fn scheduled_send_to(
+    inout c: Channel,
+    inout e: Endpoint,
+    in tls: QuicTls,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> Routed eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[ChannelError],
+    Fail[RouteError]
+] {
+    let n = channel_send(inout c, in tls, now_ns, inout dst);
+    if n != 0 {
+        return Routed { path: ORIGINAL_PATH, len: n };
+    }
+    endpoint_send_to(inout e, now_ns, inout dst)
 }
 
 pub fn scheduled_receive(
@@ -475,11 +659,48 @@ pub fn scheduled_receive(
     Fail[HandshakeError],
     Fail[HdrErr],
     Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError]
+] {
+    let from = e.route.current;
+    scheduled_receive_from(inout c, inout e, inout tls, inout datagram, from, false, now_ns);
+}
+
+pub fn scheduled_receive_from(
+    inout c: Channel,
+    inout e: Endpoint,
+    inout tls: QuicTls,
+    inout datagram: Slice[u8],
+    from: u64,
+    port_only: bool,
+    now_ns: u64
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[ReceiveError],
+    Fail[FrameErr],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[HdrErr],
+    Fail[ChannelError],
+    Fail[RouteError],
     Fail[WarpError]
 ] {
     let at = channel_receive(inout c, inout tls, inout datagram, now_ns);
     if at < datagram.len() {
-        endpoint_receive(inout e, inout tls, inout datagram[at..datagram.len()], now_ns);
+        endpoint_receive_from(
+            inout e,
+            inout tls,
+            inout datagram[at..datagram.len()],
+            from,
+            port_only,
+            now_ns
+        );
         if tls.phase == Phase::Confirmed && c.progress != Progress::ChannelDone {
             channel_confirm(inout c, in tls, now_ns);
         }
