@@ -1,5 +1,9 @@
 # Manuscript publication checks
 
+## Chapter 1 park request and response composition (#7802)
+
+**Owner review requested** for the matrix and evidence. The focused session replay with CLI431 and `ArenaDelivery.lean` passed 206 roots across two batches. A separate `vesper proof-audit` of the second batch checked 78 roots and 6,963 declarations with kernel replay and only `propext`, `Classical.choice` and `Quot.sound`. Repeat through `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`. The proof tracks capacity through the actual request stores and call, then applies the response decoder. It stops before response-kind dispatch and assumes a valid initial builder and ABI.
+
 ## Chapter 1 response decoding (#7802)
 
 **Owner review requested** for the response matrix and evidence. The CLI431 extraction with `ArenaDecode.lean` passed session replay of 198 roots, including 19 new theorems with required dependencies. The emitted response decoder retains the signal and evidence through guard checks. It produces valid SSA identifiers for the kind, value and base. Memory validity and runtime delivery require further work. Repeat with `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`. At `45dbd04e9` with CLI380 (`ce3bdf77ea65d3c756654474a8d0e3f5c5eea5d9d3c6e7a63af417ed4c7231d1`), the full chapter command passed in 68m28s with 31 reports, 60,789 entries, 28,041 distinct names, zero aliases and only `propext`, `Classical.choice` and `Quot.sound`. `aspect manuscript bootstrap-evidence -- WASMTIME CLI LEAN WAL CORE WAC` passed in 45m39s with CLI414 (`e04ad95188ae2a1203477c4ea744e9d23068147cb32ba269971f08c7d8e21779`) on the park-preparation snapshot. These full runs predate the response proof.
