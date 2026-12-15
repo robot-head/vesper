@@ -154,11 +154,19 @@ proves properties of a model.
 
 On Linux x86-64 and AArch64, the Vesper perf package configures the event,
 maps the rings, snapshots the published AUX head and copies directly into
-the caller's result. The Rust host owns sysfs discovery, the child process,
+the caller's result. Vesper closes the descriptor on setup errors and
+releases both mappings before closing a successful session. The Rust
+host owns the session guard, sysfs discovery, the child process,
 the wait loop and result allocation. The differential suite uses generated
 rings and file-backed mappings to cover wraps, overruns, failed mappings
 and recovery after a rejected drain. Live acquisition requires a trace PMU
 and permission to open a perf event.
+
+The opt-in `capture::probe_vesper` uses Vesper to choose the first
+available trace device and combine its timestamp and branch format masks.
+The host reads the requested files and translates errors to `CaptureError`.
+The discovery test compares 117 cases with `capture::probe`, including
+both SPE names, invalid type values and every subset of format files.
 
 The opt-in `checkpoint::vesper::{encode, decode}` adapter passes parked
 frames, journal entries, stack offsets and optional byte images to Vesper.
