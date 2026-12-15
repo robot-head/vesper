@@ -576,6 +576,66 @@ mod tests {
         assert_eq!(HardwareEvent::parse("cycles"), None);
     }
 
+    #[cfg(vesper_port)]
+    #[test]
+    fn event_discovery_matches_rust() {
+        use crate::binding::{pmu_alias, pmu_core_device, pmu_parse_event};
+        const SENTINEL: u8 = 0xa5;
+        for (index, event) in HardwareEvent::ALL.into_iter().enumerate() {
+            let id = u32::try_from(index).unwrap();
+            let name = event.name().as_bytes();
+            assert_eq!(pmu_parse_event(name), Some(id));
+            for end in 0..name.len() {
+                assert_eq!(pmu_parse_event(&name[..end]), None);
+            }
+            for pos in 0..name.len() {
+                let mut invalid = name.to_vec();
+                invalid[pos] = 0;
+                assert_eq!(pmu_parse_event(&invalid), None);
+            }
+            let aliases = event.sysfs_aliases();
+            for (slot, alias) in aliases.iter().enumerate() {
+                for capacity in 0..=alias.len() + 1 {
+                    let mut bytes = vec![SENTINEL; capacity];
+                    let len = pmu_alias(id, slot as u32, &mut bytes);
+                    assert_eq!(len, alias.len() as u64);
+                    let mut expected = vec![SENTINEL; capacity];
+                    if capacity >= alias.len() {
+                        expected[..alias.len()].copy_from_slice(alias.as_bytes());
+                    }
+                    assert_eq!(bytes, expected);
+                }
+            }
+            assert_eq!(pmu_alias(id, aliases.len() as u32, &mut []), 0);
+        }
+        assert_eq!(pmu_alias(u32::MAX, 0, &mut []), 0);
+        for device in [
+            "",
+            "cpu",
+            "cpu_core",
+            "cpu_atom",
+            "uncore",
+            "armv8_pmuv3",
+            "armv8_pmuv3_0",
+            "armv8_pmuv",
+            "CPU",
+            "cpu\0",
+        ] {
+            assert_eq!(pmu_core_device(device.as_bytes()), is_core_pmu(device));
+        }
+        if let Ok(entries) = std::fs::read_dir(EVENT_SOURCE_DEVICES) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    assert_eq!(
+                        pmu_core_device(name.as_bytes()),
+                        is_core_pmu(name),
+                        "{name}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn events_port_matches_rust() {
         for event in HardwareEvent::ALL {
