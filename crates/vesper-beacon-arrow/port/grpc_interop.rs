@@ -15,7 +15,9 @@ use vesper_beacon_arrow::grpc::{
     ARROW_LOGS_PATH, OTLP_LOGS_PATH, OTLP_METRICS_PATH, OTLP_TRACES_PATH, OtapService,
     OtlpReceived, OtlpService, ServerConfig, ServerTls, serve_otap_tls, serve_otlp_tls,
 };
-use vesper_beacon_arrow::otap::proto::{ArrowPayloadType, BatchStatus, ProtoMessage};
+use vesper_beacon_arrow::otap::proto::{
+    ArrowPayloadType, BatchArrowRecords, BatchStatus, ProtoMessage,
+};
 use vesper_beacon_arrow::otap::schema::value_type;
 use vesper_beacon_arrow::otap::{
     DecodedValue, EncoderConfig, LogRecord, LogsEncoder, Resource, ResourceGroup, Scope, Severity,
@@ -31,6 +33,10 @@ const OK: u64 = 0;
 const BAD_FRAME: u64 = 2;
 const PEER_RESET: u64 = 7;
 const RECONNECT: u64 = 9;
+const WAIT_STATUS: u64 = 10;
+const DUPLICATE_BATCH: u64 = 11;
+const UNEXPECTED_STATUS: u64 = 12;
+const STREAM_CLOSED: u64 = 13;
 const BATCH_ID: i64 = 301;
 const BODY: &str = "OTAP from Vesper";
 const OTLP_BODY: &str = "native export event";
@@ -63,6 +69,70 @@ fn open_call(settings: &[u8]) -> Call {
     assert_eq!(call.start(HOST.as_bytes(), ARROW_LOGS_PATH.as_bytes()), OK);
     assert!(!call.drain().is_empty());
     call
+}
+
+#[test]
+fn otap_window_correlates_statuses_and_releases_credit() {
+    const WINDOW: u64 = 3;
+    let mut client = Call::new(MAX_MESSAGE);
+    let mut server = Call::listen(MAX_MESSAGE);
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(client.feed(&server.drain()), OK);
+    assert_eq!(
+        client.start(HOST.as_bytes(), ARROW_LOGS_PATH.as_bytes()),
+        OK
+    );
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(server.reply(), OK);
+    let batch = |batch_id| {
+        BatchArrowRecords {
+            batch_id,
+            arrow_payloads: vec![],
+            headers: vec![],
+        }
+        .encode_to_vec()
+    };
+    let (mut id, mut code) = (0, 0);
+    assert_eq!(client.batch(&[0x80], WINDOW), BAD_MESSAGE);
+    assert_eq!(client.batch(&batch(-1), 0), OK);
+    assert_eq!(client.batch(&batch(0), 0), WAIT_STATUS);
+    assert_eq!(client.batch(&batch(-1), WINDOW), DUPLICATE_BATCH);
+    assert_eq!(client.batch(&batch(0), WINDOW), WAIT_CREDIT);
+    assert_eq!(server.feed(&client.drain()), OK);
+    for next in [0, BATCH_ID] {
+        assert_eq!(client.batch(&batch(next), WINDOW), OK);
+        assert_eq!(server.feed(&client.drain()), OK);
+    }
+    assert_eq!(client.batch(&batch(9), WINDOW), WAIT_STATUS);
+    assert_eq!(client.half_close(), OK);
+    assert_eq!(server.feed(&client.drain()), OK);
+    for expected in [-1, 0, BATCH_ID] {
+        assert!(server.next());
+        assert_eq!(server.as_ref().message().as_slice(), batch(expected));
+    }
+    assert!(!server.next());
+    assert_eq!(client.ack(&mut id, &mut code), WAIT_STATUS);
+    for (next, expected) in [
+        (0, OK),
+        (0, UNEXPECTED_STATUS),
+        (9, UNEXPECTED_STATUS),
+        (-1, OK),
+        (BATCH_ID, OK),
+    ] {
+        assert_eq!(
+            server.send(&BatchStatus::ok(next).encode_to_vec(), false),
+            OK
+        );
+        assert_eq!(client.feed(&server.drain()), OK);
+        assert_eq!(client.ack(&mut id, &mut code), expected);
+        assert_eq!(id, next as u64);
+        assert_eq!(code, OK);
+    }
+    assert!(client.as_ref().pending().to_vec().is_empty());
+    assert_eq!(server.finish(OK), OK);
+    assert_eq!(client.feed(&server.drain()), OK);
+    assert_eq!(client.ack(&mut id, &mut code), STREAM_CLOSED);
+    assert_eq!(client.reopen(), OK);
 }
 
 #[test]
@@ -349,7 +419,12 @@ fn exercise_streams(peer: SocketAddr, der: &[u8], public: &[u8], streams: &[(&st
                 };
                 assert_eq!(call.compression(coding.as_bytes()), OK);
                 assert_eq!(call.start(HOST.as_bytes(), path.as_bytes()), OK);
-                assert_eq!(call.send(request, true), OK);
+                if path == ARROW_LOGS_PATH {
+                    assert_eq!(call.batch(request, 1), OK);
+                    assert_eq!(call.half_close(), OK);
+                } else {
+                    assert_eq!(call.send(request, true), OK);
+                }
             }
             while tls::tls_connected(&tls) {
                 let frames = call.drain();
@@ -366,7 +441,21 @@ fn exercise_streams(peer: SocketAddr, der: &[u8], public: &[u8], streams: &[(&st
                 continue;
             }
             assert_eq!(call.feed(&plaintext), OK);
-            while call.next() {
+            while call.as_ref().started() {
+                if path == ARROW_LOGS_PATH {
+                    let (mut id, mut code) = (0, 0);
+                    match call.ack(&mut id, &mut code) {
+                        WAIT_STATUS | STREAM_CLOSED => break,
+                        OK => {
+                            assert_eq!(id, BATCH_ID as u64);
+                            assert_eq!(code, OK);
+                            assert!(call.as_ref().pending().to_vec().is_empty());
+                        }
+                        error => panic!("OTAP status error {error}"),
+                    }
+                } else if !call.next() {
+                    break;
+                }
                 if path != ARROW_LOGS_PATH {
                     let response = Otlp::read(
                         Signal::Response,

@@ -149,6 +149,14 @@ directly through their generated native bindings.
   reply. The receiver limits both wire and expanded message sizes.
   The server accepts upstream `zstdarrow1` through `zstdarrow10` requests
   as zstd frames. These aliases do not change response negotiation.
+  For OTAP streaming use `call_batch` with the configured in-flight limit.
+  `WAIT_CREDIT` requires draining DATA and processing window updates.
+  `WAIT_STATUS` requires reading a reply with `call_ack`, which consumes
+  one status and removes the matching ID even for a nonzero status code.
+  Do not also consume those messages with `call_next`. After the last
+  batch, use `call_half_close` and wait until the pending list is empty.
+  A closed stream with outstanding IDs has missing acknowledgements.
+  The I/O owner enforces the status timeout.
   For the server, create a peer with `call_listen` after negotiating TLS
   with ALPN `h2`. Drain its settings, feed client bytes, and read `route`
   after request headers have been validated. Use `call_next` for each
