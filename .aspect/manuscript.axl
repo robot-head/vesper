@@ -290,6 +290,7 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/LookupEditor.lean",
         "packages/vesper-egraph/proofs/LookupRange.lean",
         "packages/vesper-egraph/proofs/LookupOuter.lean",
+        "packages/vesper-egraph/proofs/LookupEntry.lean",
         "packages/vesper-egraph/proofs/LookupProgress.lean",
         "packages/vesper-egraph/proofs/LookupBinary.lean",
         "packages/vesper-egraph/proofs/LookupClause.lean",
@@ -2279,20 +2280,20 @@ _BINARY_TOTAL = [
     "k_tilde", "mk", "negatable", "tok_name", "tstart",
 ] + ["invoke_" + name for name in _BINARY_IMPORTS if name != "note_inline_reference"]
 
-def _binary_import(text, name):
+def _function_import(text, name):
     parts = text.split("fn " + name + "(")
-    _require(len(parts) == 2, "Missing binary dependency " + name)
+    _require(len(parts) == 2, "Missing imported function " + name)
     args, close, rest = parts[1].partition(")")
     answer, arrow, _ = rest.partition("{")
-    _require(close and arrow and answer.strip() in ["", "-> u32", "-> Lit", "-> bool", "-> (u64, u64)"],
-             "Unexpected binary return type " + name)
+    _require(close and arrow and answer.strip() in ["", "-> u32", "-> Lit", "-> bool", "-> (u64, u64)", "-> Tokens"],
+             "Unexpected imported return type " + name)
     ty = []
     actual = []
     for arg in args.split(","):
         lhs, colon, row = arg.strip().partition(": ")
         mode, space, param = lhs.rpartition(" ")
-        _require(colon and param and mode in ["", "in", "inout"] and row in ["u8", "u32", "u64", "bool", "L", "P", "Ast"],
-                 "Unexpected binary parameter in " + name)
+        _require(colon and param and mode in ["", "in", "inout"] and row in ["u8", "u32", "u64", "bool", "L", "P", "Ast", "ChunkSeq[u8]", "Diags"],
+                 "Unexpected imported parameter in " + name)
         ty.append(mode + space + row)
         actual.append(mode + space + param)
     result = answer.strip() or "-> Unit"
@@ -2300,6 +2301,58 @@ def _binary_import(text, name):
     wrapper = ("fn invoke_" + name + "(in reader: " + signature + ", " + args + ") " + result +
                " { reader(" + ", ".join(actual) + ") }")
     return struct(binding = "in " + name + ": " + signature, wrapper = wrapper)
+
+_LEX_PREFLIGHT = "lex_preflight"
+_LEX_BOUNDED = "bounded_tokens"
+_LEX_CALLBACK = "lex_tokens"
+_MESSAGE_CALLBACK = "limit_message_observed"
+_LEX_RAW = ["lex", "lex_raw"]
+_LEX_LIMITED = ["lex_with_limits", "lex_spec_with_limits", "lex_sugar_with_limits", "lex_sugar_raw_with_limits", _LEX_BOUNDED]
+_LEX_CONSTANTS = ["max_diagnostics", "hard_source_bytes", "hard_diagnostics"]
+_LEX_TOTAL = _LEX_CONSTANTS + _LEX_RAW + _LEX_LIMITED + [
+    _LEX_PREFLIGHT, "diag_push", "invoke_" + _LEX_CALLBACK, "invoke_" + _MESSAGE_CALLBACK,
+]
+
+def _lex_entries(lex, diag):
+    # The complete scanner and message formatter are outside this module.
+    # Keep their declarations as typed imports, including both inout modes.
+    # A Slice cannot occur in a Vesper function value. Specialize the
+    # scanner import to the caller's immutable source at each direct call.
+    original = "fn " + _LEX_CALLBACK + "(\n    in b: Slice[u8],"
+    _require(lex.count(original) == 1, "Changed lexical scanner borrow")
+    scanner = _function_import(lex.replace(original, "fn " + _LEX_CALLBACK + "("), _LEX_CALLBACK)
+    message = _function_import(diag, _MESSAGE_CALLBACK)
+    parts = [scanner.wrapper, message.wrapper, _cursor_function(diag, "pub fn diag_push(")]
+    parts.extend([_cursor_function(lex, "pub fn " + key + "(") for key in _LEX_CONSTANTS])
+    for key in _LEX_RAW + _LEX_LIMITED + [_LEX_PREFLIGHT]:
+        head = "fn " if key == _LEX_BOUNDED else "pub fn "
+        body = _cursor_function(lex, head + key + "(")
+        signature, close, body = body.partition(")")
+        _require(close, "Missing lexer signature " + key)
+        args = []
+        if key != _LEX_PREFLIGHT:
+            args.append(scanner.binding)
+            for call in [_LEX_CALLBACK, _LEX_BOUNDED]:
+                source = call + "(in b, inout d, "
+                _require(body.count(call + "(") == body.count(source), "Changed lexical source or diagnostics")
+                if call == _LEX_CALLBACK:
+                    body = body.replace(source, call + "(inout d, ")
+        if key not in _LEX_RAW:
+            args.append(message.binding)
+        for callback in [_LEX_CALLBACK, _MESSAGE_CALLBACK]:
+            body = body.replace(callback + "(", "invoke_" + callback + "(in " + callback + ", ")
+        lines = []
+        for line in body.splitlines():
+            if _LEX_BOUNDED + "(" in line or _LEX_PREFLIGHT + "(" in line:
+                actual = "in " + _MESSAGE_CALLBACK
+                if _LEX_BOUNDED + "(" in line:
+                    actual = "in " + _LEX_CALLBACK + ", " + actual
+                start, close, tail = line.rpartition(")")
+                _require(close and tail in ["", " != 0 {"], "Unexpected lexical dispatch " + key)
+                line = start + ", " + actual + close + tail
+            lines.append(line)
+        parts.append(signature.rstrip() + ", " + ", ".join(args) + ")" + "\n".join(lines))
+    return parts
 
 def _binary_parts(lower, ast, parse, kinds):
     # Give the loop typed parameters for the operations outside this extraction.
@@ -2310,7 +2363,7 @@ def _binary_parts(lower, ast, parse, kinds):
     binary = _checker_piece(lower, "fn binary(", "fn generated_binder(")
     for key in _BINARY_IMPORTS:
         module = ast if key == "lit_at" else parse if key in ["sugar_operator_at", "wrapping_place_at"] else lower
-        desc = _binary_import(module, key)
+        desc = _function_import(module, key)
         imports[key] = desc.binding
         if key == "note_inline_reference":
             continue
@@ -2620,6 +2673,14 @@ def _cursor_parts(ctx, root, front, lex, kinds, lower, util):
         _cursor_function(parse, "fn " + _CURSOR_ENTRIES["d"] + "("),
         _cursor_function(parse, "fn finish_node("),
     ])
+    parts.extend(_lex_entries(lex, diag))
+    for before, after in [
+        ("lex_tokens(in b,", "lex_tokens(in b[1..],"),
+        ("bounded_tokens(in b,", "bounded_tokens(in b[1..],"),
+        ("lex_tokens(in b, inout d,", "lex_tokens(in b, inout other,"),
+    ]:
+        error, _ = catch(_lex_entries, lex.replace(before, after), diag)
+        _require(error != None, "Accepted altered lexer binding " + after)
     parts.extend(_lower_parts(ast, lower, generators, util, lex))
     parts.extend(_binary_parts(lower, ast, parse, kinds))
     return parts
@@ -2674,7 +2735,7 @@ def _lookup_input(ctx, root, artifacts):
     return source
 
 def _lookup_proof_report(report, executable):
-    totals = _FOLD_TOTAL + _TOKEN_TOTAL + _BRACKET_TOTAL + _CURSOR_TOTAL + _LOWER_TOTAL + _BINARY_TOTAL + [_LOOKUP_RANGE, "empty_slots"]
+    totals = _FOLD_TOTAL + _TOKEN_TOTAL + _LEX_TOTAL + _BRACKET_TOTAL + _CURSOR_TOTAL + _LOWER_TOTAL + _BINARY_TOTAL + [_LOOKUP_RANGE, "empty_slots"]
     direct = [_ALL_INDEX_ENTRIES[key] for key in ["L", "I", "J", "K", "N", "F", "T", "B", "U", "Z", "E", "c", "e", "a", "b", "h"]]
     return _string_proof_report(report, executable, _LOOKUP_LOOPS, _ALL_INDEX_ENTRIES.values(), totals, direct)
 
@@ -3050,6 +3111,8 @@ def _lookup_module(executable, report):
         payload.replace("tokens_new: total", "tokens_new: partial"),
         payload.replace(_BINARY_ENTRY + _ARENA_FUEL, "other"),
         payload.replace("invoke_postfix: total", "invoke_postfix: partial"),
+        payload.replace(_LEX_PREFLIGHT + ": total", _LEX_PREFLIGHT + ": partial"),
+        payload.replace("invoke_" + _LEX_CALLBACK + ": total", "invoke_" + _LEX_CALLBACK + ": partial"),
         payload.replace("tok_name: total", "tok_name: partial"),
         payload.replace("ast_bump" + _ARENA_FUEL, "other"),
         payload.replace("sync" + _ARENA_FUEL, "other"),
@@ -7412,6 +7475,46 @@ _LOOKUP_DEPS = {
         _INTER + "lex_table_total", _INTER + "transfer_rows", _INTER + "observed_exact", _INTER + "asRead",
         _INTER + "fuelRead", _OPEN_LOOKUP + "W", _OPEN_LOOKUP + "B", _LOOKUP_EMITTED + "word_at" + _ARENA_FUEL,
         _LOOKUP_EMITTED + "shebang_offset" + _ARENA_FUEL,
+    ],
+    _INTER + "valid_limits": [
+        _INTER + "firstFailure", _LOOKUP_EMITTED + "hard_source_bytes", _LOOKUP_EMITTED + "hard_tokens",
+        _LOOKUP_EMITTED + "hard_diagnostics",
+    ],
+    _INTER + "emitted_preflight": [
+        _INTER + "firstFailure", _INTER + "limitReport", _LOOKUP_EMITTED + _LEX_PREFLIGHT,
+        _LOOKUP_EMITTED + "invoke_" + _MESSAGE_CALLBACK,
+    ],
+    _INTER + "rejection_facts": [
+        _INTER + "rejection", _LOOKUP_EMITTED + "tokens_new", _LOOKUP_EMITTED + "diag_push",
+    ],
+    _INTER + "emitted_bounded": [
+        _INTER + "emitted_preflight", _INTER + "rejection", _LOOKUP_EMITTED + _LEX_BOUNDED,
+        _LOOKUP_EMITTED + "invoke_" + _LEX_CALLBACK,
+    ],
+    _INTER + "entry_arguments": [_INTER + "entryFunction", _INTER + "entryClassified", _INTER + "entryProfile"] + [
+        _LOOKUP_EMITTED + name for name in _LEX_LIMITED
+    ],
+    _INTER + "default_arguments": [
+        _LOOKUP_EMITTED + "invoke_" + _LEX_CALLBACK, _LOOKUP_EMITTED + "max_tokens", _LOOKUP_EMITTED + "max_diagnostics",
+    ] + [_LOOKUP_EMITTED + name for name in _LEX_RAW],
+    _INTER + "scan_present": [_INTER + "lex_table_total", _INTER + "lexTable"],
+    _INTER + "projected_table": [
+        _INTER + "projectedScan", _INTER + "lex_table_total", _INTER + "scan_present", _INTER + "ScannedTable",
+    ],
+    _INTER + "default_tables": [_INTER + "default_arguments", _INTER + "projected_table"],
+    _INTER + "entry_tables": [_INTER + "entry_arguments", _INTER + "emitted_bounded", _INTER + "projected_table"],
+    _INTER + "entry_read": [
+        _INTER + "entry_tables", _INTER + "valid_limits", _INTER + "lex_table_read", _LOOKUP_EMITTED + _TOKEN_INPUT,
+    ],
+    _INTER + "attempt_preserves_rejection": [_INTER + "attempt_exact", _INTER + "symbol_write", _INTER + "committed"],
+    _INTER + "rows_preserve_rejection": [_INTER + "lexRows", _INTER + "attempt_preserves_rejection", _INTER + "endIR"],
+    _INTER + "entry_accepted_iff": [
+        _INTER + "entry_tables", _INTER + "valid_limits", _INTER + "rows_preserve_rejection",
+        _INTER + "rejection_facts", _INTER + "initIR",
+    ],
+    _INTER + "entry_execution": [
+        _INTER + "entry_accepted_iff", _INTER + "entry_tables", _INTER + "lex_table_exact", _INTER + "attemptIR",
+        _INTER + "sourceIR", _INTER + "endIR", _LOOKUP_EMITTED + _LEX_PREFLIGHT,
     ],
     _INTER + "bracket_stream": [
         _INTER + "significant_index", _INTER + "to_operator", _INTER + "trace_index", _INTER + "trace_bump",
