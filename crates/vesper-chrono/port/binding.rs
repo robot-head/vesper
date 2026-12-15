@@ -1674,6 +1674,7 @@ unsafe extern "C" {
     fn vesper_chrono_live_allocations() -> i64;
     fn vesper_chrono_vesper__chrono_2bundle__redact__RedactionPolicy_drop(value: *mut u64) -> i64;
     fn vesper_chrono_vesper__chrono_2bundle__ring__FlightRecorder_drop(value: *mut u64) -> i64;
+    fn vesper_chrono_chrono_capture_pages(data_pages: i64, aux_pages: i64) -> i64;
     fn vesper_chrono_chrono_capture_parse_format(text: *mut u64) -> i64;
     fn vesper_chrono_chrono_checkpoint_decode(result: *mut u64, bytes: *mut u64, limits: *mut u64, parked: *mut u64, data: *mut u64, words: *mut u64, entries: *mut u64, frames: *mut u64, image: *mut u64) -> i64;
     fn vesper_chrono_chrono_checkpoint_encode(header: *mut u64, parked: *mut u64, data: *mut u64, words: *mut u64, entries: *mut u64, frames: *mut u64, image: *mut u64, bytes: *mut u64) -> i64;
@@ -1720,6 +1721,15 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_chrono_live_allocations() }
+}
+
+/// Calls `chrono_capture_pages` of the Vesper library `chrono` (`vesper_chrono_chrono_capture_pages`).
+pub fn chrono_capture_pages(data_pages: u64, aux_pages: u64) -> bool {
+    // SAFETY: `vesper_chrono_chrono_capture_pages` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_chrono_chrono_capture_pages(data_pages as i64, aux_pages as i64) };
+    raw != 0
 }
 
 /// Calls `chrono_capture_parse_format` of the Vesper library `chrono` (`vesper_chrono_chrono_capture_parse_format`).
