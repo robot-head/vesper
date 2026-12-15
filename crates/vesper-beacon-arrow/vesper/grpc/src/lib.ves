@@ -464,6 +464,18 @@ pub fn call_half_close(
 }
 
 pub fn call_ack(inout c: Call, inout id: u64, inout code: u64) -> u64 {
+    let mut start: u64 = 0;
+    let mut end: u64 = 0;
+    acknowledge(inout c, inout id, inout code, inout start, inout end)
+}
+
+fn acknowledge(
+    inout c: Call,
+    inout id: u64,
+    inout code: u64,
+    inout start: u64,
+    inout end: u64
+) -> u64 {
     if c.server || !c.started {
         return BAD_STATE;
     }
@@ -477,7 +489,9 @@ pub fn call_ack(inout c: Call, inout id: u64, inout code: u64) -> u64 {
             STREAM_CLOSED
         };
     }
-    if !call_status(in c, inout id, inout code) {
+    if otap_pb_scan_status(in c.message.as_slice(), inout id, inout code, inout start, inout end)
+        != OK
+    {
         return BAD_MESSAGE;
     }
     for i in 0..c.pending.len() {
@@ -689,6 +703,211 @@ pub fn call_service(in c: Call) -> Service {
         return Service::ArrowLogs;
     }
     Service::UnknownService
+}
+
+// A sequential OTAP BatchTransport. The owner pumps authenticated HTTP/2
+// bytes and supplies elapsed time. A failed exchange never retries bytes
+// implicitly. The exporter decides whether and how to rebuild the batch.
+pub struct Exchange {
+    call: Call,
+    service: Service,
+    authority: ChunkSeq[u8],
+    coding: u64,
+    timeout_ns: u64,
+    waiting: bool,
+    retired: bool,
+    streams_opened: u64,
+    batch_id: u64,
+    status_code: u64,
+    status_message: ChunkSeq[u8]
+}
+
+const DEADLINE_EXCEEDED: u64 = 4;
+pub const RPC_ERROR: u64 = 16;
+
+pub fn exchange_new(service: Service, max_message: u64, timeout_ns: u64) -> Exchange {
+    Exchange {
+        call: call_dynamic(max_message, false),
+        service,
+        authority: ChunkSeq::new[u8](),
+        coding: IDENTITY,
+        timeout_ns,
+        waiting: false,
+        retired: false,
+        streams_opened: 0,
+        batch_id: 0,
+        status_code: UNSET,
+        status_message: ChunkSeq::new[u8]()
+    }
+}
+
+pub fn exchange_configure(
+    inout x.{call, retired, service, authority, coding}: Exchange,
+    in authority: Slice[u8],
+    in compression: Slice[u8]
+) -> u64 {
+    if x.call.started || x.retired {
+        return BAD_STATE;
+    }
+    let coding = codec(in compression);
+    if coding == UNSET || !valid(in authority) {
+        return BAD_HEADERS;
+    }
+    if x.service != Service::ArrowLogs
+        && x.service != Service::ArrowMetrics
+        && x.service != Service::ArrowTraces
+    {
+        return BAD_STATE;
+    }
+    x.authority.clear();
+    x.authority.extend(in authority);
+    x.coding = coding;
+    OK
+}
+
+pub fn exchange_feed(inout x.{call, retired, waiting}: Exchange, in bytes: Slice[u8]) -> u64 {
+    if x.retired {
+        return RECONNECT;
+    }
+    let result = call_feed(inout x.call, in bytes);
+    if result != OK {
+        x.retired = true;
+    }
+    if result == OK && !x.waiting && !x.call.body.is_empty() {
+        x.retired = true;
+        return UNEXPECTED_STATUS;
+    }
+    result
+}
+
+// A socket failure can occur without any HTTP/2 bytes. Keep the batch ID
+// visible and leave the retry decision to the caller.
+pub fn exchange_disconnect(inout x.{retired, waiting}: Exchange) {
+    x.retired = true;
+    x.waiting = false;
+}
+
+pub fn exchange_drain(inout x.{call, retired}: Exchange) -> ChunkSeq[u8] {
+    if x.retired {
+        return ChunkSeq::new[u8]();
+    }
+    call_drain(inout x.call)
+}
+
+pub fn exchange_submit(
+    inout x.{
+        call,
+        retired,
+        waiting,
+        authority,
+        coding,
+        service,
+        streams_opened,
+        batch_id,
+        status_code,
+        status_message
+    }: Exchange,
+    in bytes: Slice[u8]
+) -> u64 {
+    if x.retired {
+        return RECONNECT;
+    }
+    if x.waiting {
+        return WAIT_STATUS;
+    }
+    if x.authority.is_empty() {
+        return BAD_STATE;
+    }
+    if x.call.status != UNSET {
+        x.retired = true;
+        return RECONNECT;
+    }
+    if !x.call.started {
+        x.call.outbound = x.coding;
+        let result = match x.service {
+            Service::ArrowTraces => call_start(
+                inout x.call,
+                in x.authority.as_slice(),
+                in ARROW_TRACES_PATH.as_bytes()
+            ),
+            Service::ArrowMetrics => call_start(
+                inout x.call,
+                in x.authority.as_slice(),
+                in ARROW_METRICS_PATH.as_bytes()
+            ),
+            Service::ArrowLogs =>
+                call_start(inout x.call, in x.authority.as_slice(), in ARROW_LOGS_PATH.as_bytes()),
+            _ => return BAD_STATE,
+        };
+        if result != OK {
+            if result == RECONNECT {
+                x.retired = true;
+            }
+            return result;
+        }
+        x.streams_opened = x.streams_opened +% 1;
+    }
+    let queued = call_batch(inout x.call, in bytes, 1);
+    if queued == OK {
+        x.waiting = true;
+        x.batch_id = x.call.pending.try_get(0).unwrap_or(0);
+        x.status_code = UNSET;
+        x.status_message.clear();
+    } else if queued != WAIT_CREDIT {
+        x.retired = true;
+    }
+    queued
+}
+
+pub fn exchange_poll(
+    inout x.{call, waiting, retired, timeout_ns, status_code, status_message}: Exchange,
+    elapsed_ns: u64
+) -> u64 {
+    if !x.waiting {
+        return BAD_STATE;
+    }
+    let mut id: u64 = 0;
+    let mut code: u64 = 0;
+    let mut start: u64 = 0;
+    let mut end: u64 = 0;
+    let mut result = acknowledge(inout x.call, inout id, inout code, inout start, inout end);
+    if result == WAIT_STATUS {
+        if elapsed_ns < x.timeout_ns {
+            return WAIT_STATUS;
+        }
+        result = STATUS_TIMEOUT;
+    }
+    x.waiting = false;
+    if result != OK {
+        x.retired = true;
+        if result == STREAM_CLOSED && x.call.status != OK && x.call.status != UNSET {
+            return RPC_ERROR;
+        }
+        return result;
+    }
+    x.status_code = widen_u64(wrapping_u32(code));
+    x.status_message.extend(in x.call.message[start..end]);
+    x.retired = x.status_code != OK || x.call.status != UNSET || !x.call.body.is_empty();
+    OK
+}
+
+pub fn exchange_retryable(in x: Exchange) -> bool {
+    x.status_code == wrapping_u64(RESOURCE_EXHAUSTED)
+        || x.status_code == wrapping_u64(UNAVAILABLE)
+        || x.status_code == DEADLINE_EXCEEDED
+}
+
+// Call only after replacing the underlying TLS connection. Preserve the last
+// decision and batch ID until another submit succeeds.
+pub fn exchange_reconnect(inout x.{call, retired, waiting}: Exchange) -> u64 {
+    if !x.retired {
+        return BAD_STATE;
+    }
+    let limit = x.call.max_message;
+    x.call = call_dynamic(limit, false);
+    x.waiting = false;
+    x.retired = false;
+    OK
 }
 
 // The host decodes and reserves space for exactly one unary export.
