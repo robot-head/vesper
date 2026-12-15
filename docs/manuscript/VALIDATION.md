@@ -2,6 +2,29 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 traversal accounting and bootstrap replay (#7802)
+
+**Owner review requested** for the Chapter 1 evidence and tracker changes.
+On the earlier `f0ce9db65` snapshot the bootstrap command below passed
+in 36 minutes 55 seconds. Stages B and C both hashed to
+`67202a03c369ee69612e7b475974c7a5ced5b19b3dbd2d7b48072808e6c2ec0f`.
+The recomposed CLI matched the supplied CLI
+`041eaf5d015ceb1406785852c3385ca069c7f1bdc3149f60bf858590b94302da`.
+The run checked the WAL executable and its five roots and replayed
+1,506 Chapter 1 theorems. This result predates the parser recovery
+change and does not establish general executable correspondence.
+
+For the traversal proofs run `aspect manuscript chapter-one` as below.
+A focused `lean -j1 --run tools/proof-audit/Audit.lean REQUEST.json`
+replay of `count_zero`, `count_visits`, `count_selection` and
+`closed_growth` against the earlier emitted optimizer checked 15,358
+constants without macro markers. The base case used no axioms. The
+others used only `propext`, `Classical.choice` and `Quot.sound`.
+Dependencies reached the actual closed entry point, bound selection,
+body scan and installation growth equations. Input expression and
+literal counts must fit in 64 bits. This proof accounts for AST rows,
+leaving dynamic code generation and machine execution open.
+
 ## Chapter 1 audit size and integration (#7802)
 
 **Owner review requested** for the manuscript, evidence matrix and records.
