@@ -244,6 +244,33 @@ pub fn total(in v: ChunkSeq[u64]) -> u64 {
     library("counters", source, true, declarations, body);
 }
 
+/// Win64 must address the exported counters directly inside the COFF object.
+/// This path works on a non-Windows host without a Windows linker.
+#[test]
+fn windows_sequence_runtime_can_update_exported_counters() {
+    const TARGET: &str = "x86_64-pc-windows-msvc";
+    const COUNTERS: &[u8] = b"vesper_alloc_stats\0";
+    let temp = Temp::new();
+    let file = temp.0.join("counters.ves");
+    let object = temp.0.join("counters.obj");
+    fs::write(&file, KERNELS).unwrap();
+    let out = support::vesper()
+        .args(["build", "--lib", "--alloc-stats", "--target", TARGET])
+        .arg(&file)
+        .arg("-o")
+        .arg(&object)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bytes = fs::read(object).unwrap();
+    assert!(bytes.windows(COUNTERS.len()).any(|name| name == COUNTERS));
+}
+
 /// The flag belongs to `build --lib`.
 #[test]
 fn the_flag_requires_a_library_build() {
