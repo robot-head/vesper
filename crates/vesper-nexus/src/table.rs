@@ -41,13 +41,15 @@ const GENERATION_SHIFT: u32 = u32::BITS;
 #[cfg(vesper_port)]
 const TABLE_STATUS_OK: u32 = 0;
 #[cfg(vesper_port)]
-const TABLE_STATUS_UNAUTHORIZED: u32 = 2;
+pub const TABLE_STATUS_INVALID_HANDLE: u32 = 1;
+#[cfg(vesper_port)]
+pub const TABLE_STATUS_UNAUTHORIZED: u32 = 2;
 #[cfg(vesper_port)]
 const TABLE_STATUS_BORROW_OVERFLOW: u32 = 3;
 #[cfg(vesper_port)]
-const TABLE_STATUS_NO_ACTIVE_BORROW: u32 = 4;
+pub const TABLE_STATUS_NO_ACTIVE_BORROW: u32 = 4;
 #[cfg(vesper_port)]
-const TABLE_STATUS_ACTIVE_BORROWS: u32 = 5;
+pub const TABLE_STATUS_ACTIVE_BORROWS: u32 = 5;
 #[cfg(vesper_port)]
 const TABLE_STATUS_GENERATION_EXHAUSTED: u32 = 6;
 
