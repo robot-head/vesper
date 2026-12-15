@@ -9,10 +9,11 @@
 
 use @vesper/fusion::{
     fusion_check_handle, fusion_count_live_non_inputs, fusion_dsp_biquad_check,
-    fusion_dsp_pan_gains, fusion_dsp_run_chain, fusion_has_capacity, fusion_reachable,
-    fusion_valid_name
+    fusion_dsp_filter_tolerance, fusion_dsp_gain_tolerance, fusion_dsp_pan_gains,
+    fusion_dsp_run_chain, fusion_has_capacity, fusion_reachable, fusion_valid_name
 };
 use @vesper-std/fmt::text::push_u64;
+use self::terms::Syms;
 use self::error::{
     Error, LIMIT_GRAPH_NODES, LIMIT_GRAPH_PARAMETERS, MAX_ELEMENTS, MAX_NODES,
     PARAMETER_BIQUAD_POLES, PARAMETER_PAN_POSITION, SHAPE_MIX_LENGTHS, SHAPE_SOURCE_LENGTHS
@@ -45,7 +46,7 @@ const F32_EXPONENT_MASK: u32 = 2139095040;
 // Node kinds of `DspGraph`; `a` and `b` are the operands (node indices),
 // or for a source the offset and length of its name in the name pool, or
 // for a gain, pan or biquad the parameter index and the operand.
-enum Op: _ {
+pub enum Op: _ {
     Source = 0,
     Gain = 1,
     Pan = 2,
@@ -90,7 +91,7 @@ pub fn f32_bits(v: f32) -> u32 {
     to_bits_f32(v)
 }
 
-fn finite_f32(v: f32) -> bool {
+pub fn finite_f32(v: f32) -> bool {
     (to_bits_f32(v) & F32_EXPONENT_MASK) != F32_EXPONENT_MASK
 }
 
@@ -137,14 +138,14 @@ pub fn at_f32(in s: ChunkSeq[f32], i: u64) -> f32 {
     }
 }
 
-fn at_u64(in s: ChunkSeq[u64], i: u64) -> u64 {
+pub fn at_u64(in s: ChunkSeq[u64], i: u64) -> u64 {
     match s.try_get(i) {
         Option::Some(v) => v,
         Option::None => 0
     }
 }
 
-fn at_u32(in s: ChunkSeq[u32], i: u64) -> u32 {
+pub fn at_u32(in s: ChunkSeq[u32], i: u64) -> u32 {
     match s.try_get(i) {
         Option::Some(v) => v,
         Option::None => 0
@@ -282,18 +283,35 @@ pub fn pan_gains(p: f32) -> PanGains {
     }
 }
 
+// Tolerance for chains of gain, pan and mix stages only: with `k` rounded
+// products or sums on the longest path, `|fused - unfused| <= 2 k u M`
+// where `M` bounds the magnitudes of the partial products and
+// `u = 2^-24`.
+pub fn gain_tolerance(k: u64, magnitude: f32) -> f32 {
+    from_bits_f32(fusion_dsp_gain_tolerance(k, to_bits_f32(magnitude)))
+}
+
+// Engineering tolerance for chains containing biquads whose gains were
+// folded into coefficients: `1e-4 * max(1, peak)`, where `peak` is the
+// largest unfused output magnitude. Stated for stable sections with pole
+// radius at most 0.99 and blocks of at most 4096 samples, the regime the
+// tests exercise, not derived in general.
+pub fn filter_tolerance(peak: f32) -> f32 {
+    from_bits_f32(fusion_dsp_filter_tolerance(to_bits_f32(peak)))
+}
+
 // A stereo DSP graph.
 pub struct DspGraph {
-    owner: u64,
-    kind: ChunkSeq[u64],
-    a: ChunkSeq[u64],
-    b: ChunkSeq[u64],
+    pub owner: u64,
+    pub kind: ChunkSeq[u64],
+    pub a: ChunkSeq[u64],
+    pub b: ChunkSeq[u64],
     // Source names, back to back.
-    pool: ChunkSeq[u8],
-    gains: ChunkSeq[f32],
-    pans: ChunkSeq[f32],
+    pub pool: ChunkSeq[u8],
+    pub gains: ChunkSeq[f32],
+    pub pans: ChunkSeq[f32],
     // Biquad sections: five coefficient words each (`b0 b1 b2 a1 a2`).
-    sections: ChunkSeq[f32]
+    pub sections: ChunkSeq[f32]
 }
 
 // An empty graph. `owner` tags its handles so one graph's handles cannot
@@ -330,7 +348,7 @@ impl DspGraph {
         self.kind.len()
     }
 
-    fn index(in self, s: Signal) -> Result[u64, Error] {
+    pub fn index(in self, s: Signal) -> Result[u64, Error] {
         if !fusion_check_handle(s.owner, self.owner, s.index, self.kind.len()) {
             return Result::Err(Error::InvalidNode);
         }
@@ -454,7 +472,7 @@ impl DspGraph {
     }
 
     // The nodes `root` reads, itself included (1 = reachable).
-    fn reachable(in self, root: u64) -> ChunkSeq[u8] {
+    pub fn reachable(in self, root: u64) -> ChunkSeq[u8] {
         let n = self.kind.len();
         let mut c0: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut c1: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -568,22 +586,44 @@ impl DspGraph {
     }
 }
 
-fn at_u8(in s: ChunkSeq[u8], i: u64) -> u8 {
+pub fn at_u8(in s: ChunkSeq[u8], i: u64) -> u8 {
     match s.try_get(i) {
         Option::Some(v) => v,
         Option::None => 0
     }
 }
 
-fn values_at(in values: ChunkSeq[Stereo], i: u64) -> Stereo {
+pub fn values_at(in values: ChunkSeq[Stereo], i: u64) -> Stereo {
     match values.try_get(i) {
         Option::Some(v) => v.copy_of(),
         Option::None => stereo_new()
     }
 }
 
+// The block bound to the source named by symbol `name` of `syms`.
+pub fn source_block_of(in syms: Syms, name: u64, in env: DspEnv) -> Result[Stereo, Error] {
+    for j in 0..env.starts.len() {
+        let s = at_u64(in env.starts, j);
+        let n = at_u64(in env.lens, j);
+        if syms.equals_range(name, in env.pool.as_slice(), s, n) {
+            let b = values_at(in env.blocks, j);
+            return checked_source(sink b);
+        }
+    }
+    Result::Err(Error::Missing(name))
+}
+
+// A source block is well-formed: equal non-empty channels within the limit,
+// all finite.
+fn checked_source(sink s: Stereo) -> Result[Stereo, Error] {
+    if s.left.len() != s.right.len() || s.left.len() == 0 || s.left.len() > MAX_ELEMENTS {
+        return Result::Err(Error::Shape(SHAPE_SOURCE_LENGTHS));
+    }
+    finite(sink s)
+}
+
 // The block bound to source node `i`, if it is well-formed.
-fn source_block(in g: DspGraph, in env: DspEnv, i: u64) -> Result[Stereo, Error] {
+pub fn source_block(in g: DspGraph, in env: DspEnv, i: u64) -> Result[Stereo, Error] {
     let at = env.find_source(in g, i);
     if at >= env.starts.len() {
         return Result::Err(Error::Missing(i));
@@ -595,7 +635,7 @@ fn source_block(in g: DspGraph, in env: DspEnv, i: u64) -> Result[Stereo, Error]
     finite(sink s)
 }
 
-fn finite(sink s: Stereo) -> Result[Stereo, Error] {
+pub fn finite(sink s: Stereo) -> Result[Stereo, Error] {
     for i in 0..s.left.len() {
         if !finite_f32(at_f32(in s.left, i)) || !finite_f32(at_f32(in s.right, i)) {
             return Result::Err(Error::NonFinite);
@@ -614,7 +654,7 @@ fn scale(in s: Stereo, gl: f32, gr: f32) -> Result[Stereo, Error] {
 }
 
 // Channel-wise `a + b`.
-fn add(in a: Stereo, in b: Stereo) -> Result[Stereo, Error] {
+pub fn add(in a: Stereo, in b: Stereo) -> Result[Stereo, Error] {
     if a.left.len() != b.left.len() {
         return Result::Err(Error::Shape(SHAPE_MIX_LENGTHS));
     }
@@ -630,13 +670,6 @@ fn add(in a: Stereo, in b: Stereo) -> Result[Stereo, Error] {
 
 // One biquad section per channel, through the kernel's chain runner.
 fn cascade(in s: Stereo, in sections: ChunkSeq[f32], section: u64) -> Result[Stereo, Error] {
-    let n = s.left.len();
-    let mut left_in: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
-    let mut right_in: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
-    for i in 0..n {
-        left_in.push(to_bits_f32(at_f32(in s.left, i)));
-        right_in.push(to_bits_f32(at_f32(in s.right, i)));
-    }
     let mut params: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..SECTION_WORDS {
         params.push(to_bits_f32(at_f32(
@@ -648,6 +681,25 @@ fn cascade(in s: Stereo, in sections: ChunkSeq[f32], section: u64) -> Result[Ste
     words.push(STAGE_CASCADE);
     words.push(1);
     words.push(0);
+    run_chain(in s, in words, in params)
+}
+
+// One loop over the block; each sample passes through every stage before
+// the next sample is read. `words` is `(kind, a, b)` per stage: a gains
+// stage's `a` left then `b` right multipliers, a cascade stage's `a`
+// sections of `b0 b1 b2 a1 a2`; `params` holds their bits, stage by stage.
+pub fn run_chain(
+    in s: Stereo,
+    in words: ChunkSeq[u64],
+    in params: ChunkSeq[u32]
+) -> Result[Stereo, Error] {
+    let n = s.left.len();
+    let mut left_in: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
+    let mut right_in: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
+    for i in 0..n {
+        left_in.push(to_bits_f32(at_f32(in s.left, i)));
+        right_in.push(to_bits_f32(at_f32(in s.right, i)));
+    }
     let mut left_out: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
     left_out.resize(n, 0);
     let mut right_out: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
