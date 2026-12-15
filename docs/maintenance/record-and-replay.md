@@ -136,6 +136,29 @@ replayed are ones with no recorded calls (a row over 6,000 bytes is dropped by `
 the types above. Replaying exposed one gap in `@vesper-test/golden`, now fixed: `matches`
 compared only the first result token, which a function with `&mut` arguments does not have.
 
+### A package that links native objects: `tests/executable/<name>`
+
+`vesper test` refuses a package whose closure has a `[package] objects` entry (`@vesper-std/hash-sys`
+for BLAKE3, so `@vesper/fmt`): the unit-test engine has no object linker. Its replay is a program
+instead, in `tests/executable/<name>`: `pub fn main() -> u64` returns a bit per function that did not
+replay (0 when all did). `aspect acceptance test-goldens` builds it with `vesper build` and runs it; a
+mutant is caught when it exits non-zero. Host calls such as `blake3` replay there too
+(`capability_ceiling` lists `Ffi[Blake3]`).
+
+A package's sources and the files it embeds with `include_str` are limited to 1 MiB together, so a
+golden over 1 MiB is split across packages. The glue is a library (`tests/executable/fmt-glue`:
+`rows`, `mismatches`) and each golden file is an executable of ten lines beside it
+(`fmt`, `fmt-large-1` to `fmt-large-4`; the large ones hold the 40 `format` rows whose source is over
+40 KB). Mutants go in the package that exercises them.
+
+`vesper-fmt` (`tests/executable/fmt*`) and `vesper-lean-syntax` (`tests/replay/lean-syntax`, a unit-test
+replay) were retired this way (#7776); a crate whose Rust is gone has no `crates/<name>/replay`, so its
+replay lives under `tests/`.
+
+An owned handle result (`RecoveryFormat`) is not recordable by the flat recorder. For `vesper-fmt` the
+recording at the tag had one row per accessor (`recovery_ok`, `recovery_edits`, ...) written from the
+Rust wrapper that called the port, and the glue makes the `format_recovery` call again for each row.
+
 ## Adequacy: mutants
 
 A replay that no change can fail proves nothing. `replay/mutants.json` lists edits to the
@@ -178,11 +201,13 @@ and stderr. They are recorded and replayed with no per-test glue:
 Measured at the tag: 714 tests in 145 binaries, 433 pass on the tag's Rust compiler
 (2,065 rows), 281 fail or time out there because they were written against the Stage 2
 compiler. Record with `<real vesper>` set to the shipped Stage 2 compiler instead: a test
-that passes there has validated every row it recorded. `tests/cli/recorded` replays 250 of
-the 2,065 rows (check, run, emit, build, forge, jit, lint, verify, lsp, fmt, test, graph).
+that passes there has validated every row it recorded. `tests/cli/recorded` replays 242 of
+the 2,057 rows (check, run, emit, build, forge, jit, lint, verify, lsp, fmt, test, graph).
 Rows that cannot replay faithfully, about 2%, are dropped: output that depends on a
-build cache (`--ui=ansi` progress), or on the name of the scratch directory (the default
-library name comes from it).
+build cache (`--ui=ansi` progress), on the name of the scratch directory (the default
+library name comes from it), or on which tools are installed (a `vesper-attest` "was not
+found next to the executable" answer, or Lean missing): the shipped installation has them.
+The shim also records nothing for a scratch directory with a symlink or a read-only file.
 
 Tests that inspect more than output (files the command wrote, a long-running server, a
 signal) need the interactive half of the black box (`start_piped`, `poll`); they are a
@@ -236,7 +261,11 @@ Sizing (measured on span, bench and kinetic): one record run per crate (minutes,
 glue is generated (span 590 lines, bench 2,600, kinetic about 2,000). Time goes to
 `vesper test` (bench 1.4 minutes, kinetic 2.5 minutes in the evaluator at 12 rows per
 function; `aspect acceptance test-goldens` reruns only the tests a mutant must fail, with
-`--filter`, about 5 seconds each) and to the exports the generator skips. A replay is CI
+`--filter`, about 5 seconds each) and to the exports the generator skips. On a pull request (`BASE_SHA` set by `linux-checks.yml`) the task skips a replay unless a file
+in its closure changed since the merge base: its own package, the packages its Loom.toml
+reaches (the replayed library, `@vesper-test/golden`), or `.aspect/goldens.axl`. The
+command-line replays under `tests/cli/` always run (seconds, and the compiler is their
+subject); the scheduled run has no base and runs everything. A replay is CI
 time: keep the rows per function low and rely on the smallest-input rows and mutants for
 adequacy, not volume.
 

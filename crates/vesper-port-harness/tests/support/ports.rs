@@ -44,9 +44,7 @@ pub const PORTS: &[Port] = &[
     ("vesper-crucible", "crucible", VESPER, None, B),
     ("vesper-ebpf", "ebpf", VESPER, CRATE_PORT, B),
     ("vesper-flux", "flux", VESPER, None, B),
-    ("vesper-fmt", "fmt", VESPER, CRATE_PORT, B),
     ("vesper-forge", "forge", VESPER, None, B),
-    ("vesper-grammar", "grammar", VESPER, None, B),
     ("vesper-highlight", "highlight", VESPER, CRATE_PORT, B),
     (
         "vesper-ignis",
@@ -61,7 +59,6 @@ pub const PORTS: &[Port] = &[
         B,
     ),
     ("vesper-kinetic", "kinetic", VESPER, CRATE_PORT, B),
-    ("vesper-lean-syntax", "lean_syntax", VESPER, CRATE_PORT, B),
     ("vesper-pact", "pact", VESPER, None, B),
     (
         "vesper-port-build",
