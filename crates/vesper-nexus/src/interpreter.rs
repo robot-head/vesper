@@ -78,9 +78,10 @@
 //! sharing supports a single externref or null-only funcref table in
 //! modules without linear memory or element segments.
 //!
-//! `wasm_plugin` accepts a binary component of the plugin WIT world and
-//! the two canonical run arguments. The host supplies separate slot and
-//! ticket arenas. Each invocation runs on a fresh core image. Use the
+//! `wasm_plugin`, `wasm_job` and `wasm_schedule` accept a binary plugin
+//! component or the UTF-8 text profile of `wasm_component_text`.
+//! For `wasm_plugin` supply the two canonical run arguments and separate
+//! slot and ticket arenas. Each call runs on a fresh core image. Use the
 //! reusable host to retain guest state.
 //!
 //! `wasm_host` compiles a reusable blob plugin with shared, bounded

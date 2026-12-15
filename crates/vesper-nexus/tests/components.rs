@@ -195,7 +195,7 @@ mod reusable {
             ("(instantiate $m", "(instantiate $other"),
             ("(result s64)", "(result s32)"),
             ("(core func $i", "(core func $invalid"),
-            ("(core module $m", "(core module $m (table 1 funcref)"),
+            ("(core module $m", "(core module $m (table 2 1 funcref)"),
         ] {
             let text = BLOB_PLUGIN.replacen(before, after, 1);
             assert_ne!(text, BLOB_PLUGIN);
@@ -550,44 +550,97 @@ mod reusable {
         let expected = hosts.run(&mut guest, scenario::SPIN, LOOPS);
         hosts.destroy(guest);
         let args = [u64::from(scenario::SPIN), LOOPS];
-        let direct = wasm_plugin(&bytes, &args, FUEL, A, &mut [], &mut []);
-        assert_eq!((direct.status, direct.value), (OK, expected));
-        let mut job = wasm_job(&bytes, &args, FUEL, A, QUANTUM).unwrap();
-        let mut slices = 0;
-        loop {
-            slices += 1;
-            let run = wasm_poll(&mut job, &mut [], &mut []);
-            if run.status != PREEMPTED {
-                assert_eq!(run, direct);
-                break;
+        let run = |input: &[u8]| {
+            let direct = wasm_plugin(input, &args, FUEL, A, &mut [], &mut []);
+            assert_eq!((direct.status, direct.value), (OK, expected));
+            let mut job = wasm_job(input, &args, FUEL, A, QUANTUM).unwrap();
+            let mut slices = 0;
+            loop {
+                slices += 1;
+                let run = wasm_poll(&mut job, &mut [], &mut []);
+                if run.status != PREEMPTED {
+                    assert_eq!(run, direct);
+                    break;
+                }
             }
-        }
-        assert!(slices > 1);
-        let calls = [A, B].map(|tenant| PluginCall {
-            tenant,
-            scenario: args[0],
-            arg: LOOPS,
+            assert!(slices > 1);
+            let calls = [A, B].map(|tenant| PluginCall {
+                tenant,
+                scenario: args[0],
+                arg: LOOPS,
+                budget: FUEL,
+                quantum: QUANTUM,
+                deadline: u64::MAX,
+            });
+            let mut events = [PluginEvent {
+                job: 0,
+                tenant: 0,
+                slice: 0,
+                consumed: 0,
+                value: 0,
+                status: 0,
+            }; MAX_EVENTS];
+            let result = wasm_schedule(input, &calls, 0, false, 0, &mut events);
+            assert_eq!(result.status, OK);
+            assert_eq!(result.count, calls.len() as u64 * slices);
+            for (event, tenant) in events[..result.count as usize].iter().rev().zip([B, A]) {
+                assert_eq!(event.tenant, tenant);
+                assert_eq!(
+                    (event.status, event.value, event.consumed),
+                    (OK, expected, direct.consumed)
+                );
+            }
+            (direct, events)
+        };
+        let oracle = run(&bytes);
+        assert_eq!(run(text.as_bytes()), oracle);
+        let encoded = wasm_component_text(text.as_bytes()).unwrap();
+        hosts.engine.compile(&encoded).unwrap();
+        assert_eq!(run(&encoded), oracle);
+        let unbounded = text.replace("(table 1 3 funcref)", "(table 1 funcref)");
+        let bytes = wat::parse_str(&unbounded).unwrap();
+        assert_eq!(run(unbounded.as_bytes()), run(&bytes));
+    }
+
+    #[test]
+    fn scheduling_text_errors_precede_resource_and_trace_changes() {
+        use vesper_nexus::interpreter::{
+            BlobSlot, PluginCall, PluginEvent, wasm_job, wasm_plugin, wasm_schedule,
+        };
+        let calls = [PluginCall {
+            tenant: A,
+            scenario: scenario::LEAK_RAW.into(),
+            arg: 42,
             budget: FUEL,
-            quantum: QUANTUM,
+            quantum: FUEL,
             deadline: u64::MAX,
-        });
-        let mut events = [PluginEvent {
-            job: 0,
-            tenant: 0,
-            slice: 0,
-            consumed: 0,
-            value: 0,
-            status: 0,
-        }; MAX_EVENTS];
-        let result = wasm_schedule(&bytes, &calls, 0, false, 0, &mut events);
-        assert_eq!(result.status, OK);
-        assert_eq!(result.count, calls.len() as u64 * slices);
-        for (event, tenant) in events[..result.count as usize].iter().rev().zip([B, A]) {
-            assert_eq!(event.tenant, tenant);
-            assert_eq!(
-                (event.status, event.value, event.consumed),
-                (OK, expected, direct.consumed)
-            );
+        }];
+        let args = [calls[0].scenario, calls[0].arg];
+        let sentinel = PluginEvent {
+            job: 7,
+            tenant: B,
+            slice: 3,
+            status: PREEMPTED,
+            consumed: 4,
+            value: 11,
+        };
+        let mut events = [sentinel];
+        let mut slots = [BlobSlot::vacant()];
+        let mut tickets = [BlobSlot::vacant()];
+        for input in [
+            b"(component".as_slice(),
+            b"(component (bogus))",
+            b"(component \xff)",
+        ] {
+            let expected = wasm_component_text(input).unwrap_err();
+            let run = wasm_plugin(input, &args, FUEL, A, &mut slots, &mut tickets);
+            assert_eq!((run.status, run.consumed), (expected, 0));
+            assert_eq!(slots, [BlobSlot::vacant()]);
+            assert_eq!(tickets, [BlobSlot::vacant()]);
+            assert_eq!(wasm_job(input, &args, FUEL, A, FUEL).unwrap_err(), expected);
+            let result = wasm_schedule(input, &calls, 1, false, 0, &mut events);
+            assert_eq!((result.status, result.count), (expected, 0));
+            assert_eq!(events, [sentinel]);
         }
     }
 
@@ -609,6 +662,10 @@ mod reusable {
             assert_eq!(wasm_instantiate(&mut hosts.port, A, FUEL), Err(BOUNDS));
             assert_eq!(
                 wasm_job(&bytes, &[0, 0], FUEL, A, FUEL).unwrap_err(),
+                BOUNDS
+            );
+            assert_eq!(
+                wasm_job(text.as_bytes(), &[0, 0], FUEL, A, FUEL).unwrap_err(),
                 BOUNDS
             );
         }

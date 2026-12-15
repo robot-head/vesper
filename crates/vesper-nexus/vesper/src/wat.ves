@@ -3,20 +3,20 @@
 // control flow and memory access before startup.
 use self::{U32_MAX_U64};
 use self::binary::{
-    Cursor, MAX_BINARY, INVALID, LINK_ERROR, WORD_BITS, LONG_BITS, OCTET_BITS, I32, I64, EMPTY,
-    CORE, MAGIC, MAGIC_BYTES, LEB_MASK, LEB_SIGN, LEB_MORE, LEB_BITS, require, named
+    Cursor, MAX_BINARY, INVALID, LINK_ERROR, WORD_BITS, LONG_BITS, OCTET_BITS, I32, I64, FUNCREF,
+    EMPTY, CORE, MAGIC, MAGIC_BYTES, LEB_MASK, LEB_SIGN, LEB_MORE, LEB_BITS, require, named
 };
 use self::module::{
     same, IMPORTS, TYPES, GLOBALS, FUNCTIONS, EXPORTS, START, CODE, FUNCTION, FUNCTION_IMPORT,
     MEMORY_IMPORT, MAX_TYPES, CONTINUATION, NULLABLE_REF_TYPE, REF, TAGS, ELEMENTS, DECLARATIVE,
-    EXCEPTION_TAG, FUNCTION_ELEMENT, MEMORY as MEMORY_SECTION, DATA, ACTIVE, MAX_SEGMENTS
+    EXCEPTION_TAG, FUNCTION_ELEMENT, MEMORY as MEMORY_SECTION, DATA, ACTIVE, MAX_SEGMENTS, TABLES
 };
 use self::validate::{ON_LABEL};
 use self::ops::{
     CALL, WRAP, EXTEND_S, EXTEND_U, REF_FUNC, CONT_NEW, RESUME, SUSPEND, TRAP, NOP, BLOCK, LOOP, IF,
     ELSE, END, BR, BR_IF, RETURN, DROP, SELECT, GET, GLOBAL_GET, LOAD32, alignment, MEM_SIZE,
-    CONST32, CONST64, EQZ32, EQZ64, ADD32, ADD64, SIMD, V128_LOAD, V128_STORE, V128_CONST,
-    I64X2_ADD, LOG2_VECTOR, LANE_BYTES
+    MEM_GROW, MISC_PREFIX, TABLE_GROW, TABLE_SIZE, REF_NULL, CONST32, CONST64, EQZ32, EQZ64, ADD32,
+    ADD64, SIMD, V128_LOAD, V128_STORE, V128_CONST, I64X2_ADD, LOG2_VECTOR, LANE_BYTES
 };
 use self::float::{SIGN32, SIGN64, MASK64};
 use self::wit::{
@@ -43,6 +43,12 @@ const WAT_CONST: Str = "const";
 const WAT_BR: Str = "br";
 const WAT_BR_IF: Str = "br_if";
 const WAT_MEMORY_SIZE: Str = "memory.size";
+const WAT_MEMORY_GROW: Str = "memory.grow";
+const WAT_TABLE: Str = "table";
+const WAT_FUNCREF: Str = "funcref";
+const WAT_TABLE_SIZE: Str = "table.size";
+const WAT_TABLE_GROW: Str = "table.grow";
+const WAT_REF_NULL: Str = "ref.null";
 const WAT_UNREACHABLE: Str = "unreachable";
 const WAT_NOP: Str = "nop";
 const WAT_RETURN: Str = "return";
@@ -635,6 +641,24 @@ fn typed_instruction(
     in labels: Slice[Cursor],
     inout dst: ChunkSeq[u8]
 ) -> bool eff [Fail[u64]] {
+    if named(in b, name, in WAT_MEMORY_GROW) {
+        dst.push(MEM_GROW);
+        dst.push(0);
+        return true;
+    }
+    if named(in b, name, in WAT_REF_NULL) {
+        expect(in b, inout c, in WAT_FUNC);
+        dst.push(REF_NULL);
+        dst.push(FUNCREF);
+        return true;
+    }
+    let grow = named(in b, name, in WAT_TABLE_GROW);
+    if grow || named(in b, name, in WAT_TABLE_SIZE) {
+        dst.push(MISC_PREFIX);
+        leb(inout dst, if grow { TABLE_GROW } else { TABLE_SIZE }, false);
+        leb(inout dst, 0, false);
+        return true;
+    }
     if named(in b, name, in WAT_WRAP) {
         dst.push(WRAP);
         return true;
@@ -875,6 +899,8 @@ struct Sections {
     memory_imported: bool,
     memory: ChunkSeq[u8],
     memory_count: u64,
+    table: ChunkSeq[u8],
+    table_count: u64,
     data: ChunkSeq[u8],
     data_count: u64,
     init: ChunkSeq[u8],
@@ -966,20 +992,27 @@ fn import_field(
         s.memory_imported = true;
         let _ = identifier(in b, inout c);
         s.imports.push(MEMORY_IMPORT);
-        memory_limits(in b, inout c, inout s.imports);
+        limits(in b, inout c, inout s.imports, false);
     } else {
         Fail::raise(UNSUPPORTED_WAT);
     }
     expect(in b, inout c, in WAT_CLOSE);
 }
 
-fn memory_limits(in b: Slice[u8], inout c: Cursor, inout dst: ChunkSeq[u8]) eff [Fail[u64]] {
+fn limits(in b: Slice[u8], inout c: Cursor, inout dst: ChunkSeq[u8], table: bool) eff [Fail[u64]] {
     let min = number(in b, take(in b, inout c), WORD_BITS, false);
-    let maximum = at(in b, c.pos) != RPAREN;
+    let maximum = if table {
+        !eat(in b, inout c, in WAT_FUNCREF)
+    } else {
+        at(in b, c.pos) != RPAREN
+    };
     dst.push(if maximum { 1 } else { 0 });
     leb(inout dst, min, false);
     if maximum {
         leb(inout dst, number(in b, take(in b, inout c), WORD_BITS, false), false);
+        if table {
+            expect(in b, inout c, in WAT_FUNCREF);
+        }
     }
 }
 
@@ -998,7 +1031,7 @@ fn defined_memory(
         s.exported = s.exported +% 1;
         expect(in b, inout c, in WAT_CLOSE);
     }
-    memory_limits(in b, inout c, inout s.memory)
+    limits(in b, inout c, inout s.memory, false)
 }
 
 fn data_field(
@@ -1155,6 +1188,8 @@ pub fn module_body(in b: Slice[u8], inout c: Cursor, ring: bool) -> ChunkSeq[u8]
         memory_imported: false,
         memory: ChunkSeq::new[u8](),
         memory_count: 0,
+        table: ChunkSeq::new[u8](),
+        table_count: 0,
         data: ChunkSeq::new[u8](),
         data_count: 0,
         init: ChunkSeq::new[u8](),
@@ -1187,6 +1222,13 @@ pub fn module_body(in b: Slice[u8], inout c: Cursor, ring: bool) -> ChunkSeq[u8]
             }
             defined = true;
             defined_memory(in b, inout c, inout s);
+        } else if !ring && named(in b, field, in WAT_TABLE) {
+            require(s.table_count == 0);
+            s.table_count = 1;
+            defined = true;
+            let _ = identifier(in b, inout c);
+            s.table.push(FUNCREF);
+            limits(in b, inout c, inout s.table, true);
         } else if !ring && named(in b, field, in WAT_DATA) {
             data_field(in b, inout c, inout s);
         } else if named(in b, field, in WAT_GLOBAL) {
@@ -1229,6 +1271,7 @@ pub fn module_body(in b: Slice[u8], inout c: Cursor, ring: bool) -> ChunkSeq[u8]
         section(inout dst, IMPORTS, count, in s.imports.as_slice());
     }
     section(inout dst, FUNCTIONS, s.functions, in s.function_types.as_slice());
+    section(inout dst, TABLES, s.table_count, in s.table.as_slice());
     section(inout dst, MEMORY_SECTION, s.memory_count, in s.memory.as_slice());
     section(inout dst, TAGS, space.tags.len(), in s.tags.as_slice());
     section(inout dst, GLOBALS, space.globals.len(), in s.init.as_slice());
