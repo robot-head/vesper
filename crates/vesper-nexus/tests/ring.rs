@@ -118,8 +118,158 @@ mod interpreted {
     const RECORD: u64 = RECORD_BYTES as u64;
 
     fn register(h: &mut FilterRing, tenant: u64, image: &mut [u8], text: &str) {
-        let bytes = wat::parse_str(text).unwrap();
-        wasm_add_filter(h, tenant, &bytes, image, BUDGET).unwrap();
+        wasm_add_filter(h, tenant, text.as_bytes(), image, BUDGET).unwrap();
+    }
+
+    #[test]
+    fn folded_and_flat_filter_text_matches_the_binary_sections() {
+        const CUSTOM: u8 = 0;
+        for text in [
+            FILTER_THRESHOLD_WAT,
+            FILTER_EVEN_DOUBLE_WAT,
+            r#"(module (import "nexus" "ring" (memory 1 5))
+            (func (export "filter") (param i32) (result i32)
+                local.get 0 i32.load offset=4 align=1 i32.const -16 i32.and))"#,
+            r#"(module (; (; nested ;) ;) (import "nexus" "ring" (memory 1))
+                (global $i (mut i32) (i32.const 0x8000_0000))
+                (func $init i32.const -2_147_483_648 global.set $i)
+                (start $init) ;; comment
+                (func (export "filter") (param $grant i32) (result i32)
+                    (if (result i32) (i32.eqz (global.get $i))
+                        (then (i32.const 0)) (else (i32.const 0xffff_ffff)))))"#,
+        ] {
+            let expected = wat::parse_str(text).unwrap();
+            let actual = wasm_filter_text(text.as_bytes()).unwrap();
+            assert_eq!(wasm_validate_core(&actual), OK);
+            // The WAT crate can append a custom section with debug names.
+            let rest = expected.strip_prefix(actual.as_slice()).unwrap_or_else(|| {
+                panic!("different binary sections for {text}: {expected:?}, {actual:?}")
+            });
+            assert!(rest.is_empty() || rest.first() == Some(&CUSTOM));
+        }
+    }
+
+    #[test]
+    fn filter_text_integer_boundaries_match_the_wat_encoder() {
+        for bit in 0..u64::BITS {
+            let base = 1u64 << bit;
+            for value in [base - 1, base, !base, 0u64.wrapping_sub(base)] {
+                let low = value as u32;
+                let signed = value as i64;
+                let narrow = low as i32;
+                let text = format!(
+                    r#"(module (import "nexus" "ring" (memory 1))
+                        (func (export "filter") (param i32) (result i32)
+                            (drop (i64.eq (i64.const {signed}) (i64.const 0x{value:x})))
+                            (i32.eq (i32.const {narrow}) (i32.const {low}))))"#
+                );
+                let expected = wat::parse_str(&text).unwrap();
+                assert_eq!(wasm_filter_text(text.as_bytes()), Ok(expected), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn text_filters_match_binary_after_registration_and_failed_calls() {
+        for text in [FILTER_EVEN_DOUBLE_WAT, FILTER_THRESHOLD_WAT] {
+            let binary = wat::parse_str(text).unwrap();
+            let mut h = wasm_filter_ring(ISSUER, SLOTS, STRIDE, true).unwrap();
+            let mut image = vec![0; PAGE_BYTES];
+            for (tenant, source) in [(A, text.as_bytes()), (B, &binary[..])] {
+                wasm_add_filter(&mut h, tenant, source, &mut image, BUDGET).unwrap();
+            }
+            for records in [vec![], vec![(1, 9), (2, 100), (4, u64::MAX), (5, 90)]] {
+                let mut runs = Vec::new();
+                for tenant in [A, B] {
+                    let lease = wasm_lease_slot(&mut h, tenant).unwrap();
+                    let start = lease.payload as usize;
+                    let len = fill(&mut image[start..], &records);
+                    assert_eq!(
+                        wasm_apply_filter(&mut h, tenant, &lease, &mut image, 1, SCHEMA, STAMP),
+                        Err(UNALIGNED_INPUT)
+                    );
+                    let r = wasm_apply_filter(
+                        &mut h,
+                        tenant,
+                        &lease,
+                        &mut image,
+                        len.into(),
+                        SCHEMA,
+                        STAMP,
+                    )
+                    .unwrap();
+                    assert_eq!(r.status, OK);
+                    runs.push((r, image[start..start + len as usize].to_vec()));
+                    wasm_release_slot(&mut h, tenant, &lease).unwrap();
+                }
+                assert_eq!(runs[0], runs[1]);
+            }
+            assert_eq!(wasm_filter_metrics(&h, A), wasm_filter_metrics(&h, B));
+        }
+    }
+
+    #[test]
+    fn invalid_and_unsupported_text_never_publish_a_filter() {
+        let mut h = wasm_filter_ring(ISSUER, SLOTS, STRIDE, true).unwrap();
+        let mut image = vec![0; PAGE_BYTES];
+        for (body, status) in [
+            ("(i32.const 4294967296)", INVALID),
+            ("(i32.const -2147483649)", INVALID),
+            ("(i32.const 0x_01)", INVALID),
+            ("(i32.const 1__0)", INVALID),
+            ("(i32.const 1_)", INVALID),
+            ("(i32.const -)", INVALID),
+            (
+                "(drop (i64.const -9223372036854775809)) i32.const 1",
+                INVALID,
+            ),
+            (
+                "(drop (i64.const 18446744073709551616)) i32.const 1",
+                INVALID,
+            ),
+            ("(local $bad, i32) i32.const 0", INVALID),
+            ("(local $dup i32) (local $dup i32) i32.const 0", INVALID),
+            ("(local.get $missing)", INVALID),
+            ("(loop (br $missing))", INVALID),
+            ("(i32.load align=3 (i32.const 0))", INVALID),
+            ("(i32.add (i32.const 1))", INVALID),
+            ("(i32.const 1) (; unfinished", INVALID),
+            ("(i32.wrap_i64 (i64.const 1))", UNSUPPORTED_WAT),
+            ("(call 0 (local.get 0))", UNSUPPORTED_WAT),
+        ] {
+            let text = format!(
+                r#"(module (import "nexus" "ring" (memory 1))
+                (func (export "filter") (param i32) (result i32) {body}))"#
+            );
+            if status == UNSUPPORTED_WAT {
+                let expected = wat::parse_str(&text).unwrap();
+                assert_eq!(wasm_validate_core(&expected), OK, "{text}");
+            }
+            assert_eq!(
+                wasm_add_filter(&mut h, A, text.as_bytes(), &mut image, BUDGET),
+                Err(status),
+                "{text}"
+            );
+            assert_eq!(wasm_filter_metrics(&h, A), Err(UNKNOWN_TENANT));
+        }
+        const DEPTH_LIMIT: usize = 64;
+        for depth in [DEPTH_LIMIT - 1, DEPTH_LIMIT] {
+            let nested = format!(
+                r#"(module (import "nexus" "ring" (memory 1))
+                   (func (export "filter") (param i32) (result i32) {}(i32.const 1){}))"#,
+                "(i32.eqz ".repeat(depth),
+                ")".repeat(depth)
+            );
+            let expected = wat::parse_str(&nested).unwrap();
+            let result = wasm_filter_text(nested.as_bytes());
+            if depth < DEPTH_LIMIT {
+                assert_eq!(result, Ok(expected));
+            } else {
+                assert_eq!(result, Err(INVALID));
+            }
+        }
+        assert!(image.iter().all(|&x| x == 0));
+        register(&mut h, A, &mut image, FILTER_THRESHOLD_WAT);
     }
 
     #[test]
@@ -260,14 +410,17 @@ mod interpreted {
             (WRONG, LINK_ERROR),
         ] {
             let bytes = wat::parse_str(text).unwrap();
-            assert_eq!(
-                wasm_add_filter(&mut h, A, &bytes, &mut image, LOW_FUEL),
-                Err(code)
-            );
+            for source in [&bytes[..], text.as_bytes()] {
+                assert_eq!(
+                    wasm_add_filter(&mut h, A, source, &mut image, LOW_FUEL),
+                    Err(code)
+                );
+            }
             assert_eq!(wasm_filter_metrics(&h, A).unwrap_err(), UNKNOWN_TENANT);
         }
         assert!(image.iter().all(|&b| b == 0));
         let bytes = wat::parse_str(COUNTER).unwrap();
+        assert!(bytes.starts_with(&wasm_filter_text(COUNTER.as_bytes()).unwrap()));
         assert_eq!(
             wasm_add_filter(&mut h, A, &bytes, &mut image, LOW_FUEL),
             Ok(1)
@@ -381,6 +534,11 @@ fn binary_and_text_filters_transform_the_same_records() {
             (i32.load offset=4 (local.get $grant))))
     "#;
     let binary = wat::parse_str(INCREMENT_WAT).expect("binary filter");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let native = vesper_nexus::interpreter::wasm_filter_text(INCREMENT_WAT.as_bytes()).unwrap();
+        assert!(binary.starts_with(&native));
+    }
     let mut broker = StreamFilterBroker::new(2, 4096).unwrap();
     for (tenant, source) in [(A, INCREMENT_WAT.as_bytes()), (B, binary.as_slice())] {
         broker.add_tenant(tenant, source, FILTER_BUDGET).unwrap();

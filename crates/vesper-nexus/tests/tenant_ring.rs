@@ -115,8 +115,38 @@ mod owned_images {
     const C: u64 = 3;
 
     fn register(h: &mut port::TenantRings, tenant: u64, wat: &str) -> Result<u64, u64> {
-        let wasm = wat::parse_str(wat).unwrap();
-        port::wasm_tenant_add(h, tenant, SLOTS.into(), SLOT_BYTES.into(), &wasm, FUEL)
+        port::wasm_tenant_add(
+            h,
+            tenant,
+            SLOTS.into(),
+            SLOT_BYTES.into(),
+            wat.as_bytes(),
+            FUEL,
+        )
+    }
+
+    #[test]
+    fn private_text_filters_match_the_binary_program() {
+        for source in [SPY_WAT, SCRIBBLE_WAT, OUT_OF_BOUNDS_WAT] {
+            let binary = wat::parse_str(source).unwrap();
+            let actual = port::wasm_filter_text(source.as_bytes()).unwrap();
+            assert!(binary.starts_with(&actual));
+            let mut h = port::wasm_tenant_rings(ISSUER);
+            assert_eq!(
+                port::wasm_tenant_add(&mut h, A, SLOTS.into(), SLOT_BYTES.into(), &binary, FUEL),
+                Ok(1)
+            );
+            assert_eq!(register(&mut h, B, source), Ok(2));
+            for tenant in [A, B] {
+                let lease = port::wasm_tenant_lease(&mut h, tenant).unwrap();
+                let _ = port::wasm_tenant_apply(&mut h, tenant, &lease, 0, 0, 0).unwrap();
+                port::wasm_tenant_release(&mut h, tenant, &lease).unwrap();
+            }
+            assert_eq!(
+                port::wasm_tenant_metrics(&h, A),
+                port::wasm_tenant_metrics(&h, B)
+            );
+        }
     }
 
     fn broker(issuer: u64, a: &str, b: &str) -> port::TenantRings {

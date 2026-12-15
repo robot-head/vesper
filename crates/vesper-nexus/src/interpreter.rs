@@ -15,10 +15,13 @@
 //! `wasm_filter_ring` brokers up to 4,096 slots on that same fixed image.
 //! Give each ring a unique issuer. Unless explicitly shared, a ring admits
 //! one filter. Keep the backing slices of private rings disjoint. Add a
-//! binary filter, lease a slot, write at most `capacity` bytes at `payload`,
+//! binary or text filter, lease a slot, write at most `capacity` bytes at `payload`,
 //! call `wasm_apply_filter` and release the slot. A host-side error returns
 //! `Err` before publication. Guest traps and invalid returned lengths
 //! update metrics and return a `WasmRun` with a nonzero status.
+//! `wasm_filter_text` lowers the ring's WAT subset to a binary module.
+//! Registration accepts either encoding and validates the binary before
+//! running startup. Other interpreter entry points still require binaries.
 //! `wasm_tenant_rings` owns a private image per tenant under one unique
 //! issuer. Use `wasm_tenant_write` to copy records into the leased slot
 //! and `wasm_tenant_apply` to run the filter there. `wasm_tenant_read`
@@ -140,11 +143,11 @@ pub use crate::binding::{
     },
     wasm_add_filter, wasm_admit, wasm_apply_filter, wasm_attach_core, wasm_attach_member,
     wasm_attach_pair, wasm_call, wasm_call_kv, wasm_cancel, wasm_core, wasm_destroy, wasm_dispatch,
-    wasm_filter_metrics, wasm_filter_ring, wasm_host, wasm_import_storage, wasm_install_elements,
-    wasm_instantiate, wasm_instantiate_component, wasm_invoke, wasm_invoke_member,
-    wasm_invoke_shared, wasm_job, wasm_kv, wasm_kv_capacity, wasm_lease_slot, wasm_link_core,
-    wasm_link_libraries, wasm_open_core, wasm_open_kv, wasm_play_journal, wasm_plugin, wasm_poll,
-    wasm_progress, wasm_read_global, wasm_read_member, wasm_record_journal,
+    wasm_filter_metrics, wasm_filter_ring, wasm_filter_text, wasm_host, wasm_import_storage,
+    wasm_install_elements, wasm_instantiate, wasm_instantiate_component, wasm_invoke,
+    wasm_invoke_member, wasm_invoke_shared, wasm_job, wasm_kv, wasm_kv_capacity, wasm_lease_slot,
+    wasm_link_core, wasm_link_libraries, wasm_open_core, wasm_open_kv, wasm_play_journal,
+    wasm_plugin, wasm_poll, wasm_progress, wasm_read_global, wasm_read_member, wasm_record_journal,
     wasm_register_component, wasm_release_slot, wasm_replay, wasm_schedule, wasm_share_memory,
     wasm_share_table, wasm_start_kv, wasm_state, wasm_take_rejections, wasm_tenant_add,
     wasm_tenant_apply, wasm_tenant_free, wasm_tenant_id, wasm_tenant_lease, wasm_tenant_metrics,
@@ -220,5 +223,6 @@ pub const FOREIGN_LEASE: u64 = 31;
 pub const UNKNOWN_TENANT: u64 = 32;
 pub const UNALIGNED_INPUT: u64 = 33;
 pub const FILTER_CONTRACT: u64 = 34;
+pub const UNSUPPORTED_WAT: u64 = 35;
 /// Bit set on immediate i31 values, including zero.
 pub const I31_MARKER: u64 = 1 << 31;
