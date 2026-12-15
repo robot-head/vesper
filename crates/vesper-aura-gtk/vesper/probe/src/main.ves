@@ -14,7 +14,7 @@ use @vesper/aura-gtk::{
     settle, supply_row, take_close, type_text, visible_rows, ATSPI_STATE_EDITABLE,
     ATSPI_STATE_FOCUSABLE, ATSPI_STATE_SENSITIVE, ATSPI_STATE_SHOWING, ATSPI_STATE_VISIBLE,
     AtspiClient, AtspiTree, Image, ImageCompare, Tolerance, atspi_application, atspi_audit,
-    atspi_close, atspi_connect, atspi_count, atspi_find, atspi_has, diff_allowed, diff_differing,
+    atspi_close, atspi_connect, atspi_count, atspi_find, atspi_has, atspi_text_blank, diff_allowed, diff_differing,
     diff_max_channel_delta, image_channel, image_compare, image_height, image_new, image_width,
     load_png, save_png, screenshot, set_program_name, tolerance_exact
 };
@@ -1226,8 +1226,8 @@ fn atspi_tree(named: bool, save_enabled: bool) -> TreeBuf {
     b
 }
 
-fn fetch(inout client: AtspiClient) -> Option[AtspiTree] eff [Ffi[AuraGio], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
-    match atspi_application(inout client, in APP_NAME.as_bytes(), ATSPI_MAX_NODES, ATSPI_MAX_DEPTH) {
+fn fetch(in client: AtspiClient) -> Option[AtspiTree] eff [Ffi[AuraGio], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+    match atspi_application(in client, in APP_NAME.as_bytes(), ATSPI_MAX_NODES, ATSPI_MAX_DEPTH) {
         Result::Ok(t) => Option::Some(t),
         Result::Err(_) => Option::None,
     }
@@ -1240,7 +1240,7 @@ fn index_of(in tree: AtspiTree, in role: Str, in name: Str) -> Option[u64] {
 // GTK's accessibility tree, read the way a screen reader does over AT-SPI.
 fn check_atspi(
     inout ui: Gtk,
-    inout client: AtspiClient
+    in client: AtspiClient
 ) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[AuraGio], Ffi[StdFs]] {
     let grid = Layout {
         kind: LAYOUT_GRID,
@@ -1258,7 +1258,7 @@ fn check_atspi(
     if !settle(inout ui, SHOT_FRAMES) {
         return failure(in "the accessibility window never drew");
     }
-    let app = match fetch(inout client) {
+    let app = match fetch(in client) {
         Option::Some(t) => t,
         Option::None => return failure(in "AT-SPI did not return the application tree"),
     };
@@ -1306,7 +1306,7 @@ fn check_atspi(
     if !settle(inout ui, SHOT_FRAMES) {
         return failure(in "the enabled window never drew");
     }
-    let app = match fetch(inout client) {
+    let app = match fetch(in client) {
         Option::Some(t) => t,
         Option::None => return failure(in "AT-SPI did not return the updated tree"),
     };
@@ -1326,7 +1326,7 @@ fn check_atspi(
     if !settle(inout ui, SHOT_FRAMES) {
         return failure(in "the unnamed window never drew");
     }
-    let app = match fetch(inout client) {
+    let app = match fetch(in client) {
         Option::Some(t) => t,
         Option::None => return failure(in "AT-SPI did not return the unnamed tree"),
     };
@@ -1354,22 +1354,60 @@ fn same_text(in bytes: Slice[u8], in text: Str) -> bool {
     bytes.try_get(want.len()) == Option::Some(0)
 }
 
+// Whether an accessible name counts as empty: `trim().is_empty()` in Rust, so
+// Unicode white space counts, and text that is not UTF-8 does not.
+fn check_blank_names() -> bool eff [Ffi[StdFs]] {
+    let mut nbsp: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    nbsp.push(32);
+    nbsp.push(194);
+    nbsp.push(160);
+    let mut ideographic: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    ideographic.push(227);
+    ideographic.push(128);
+    ideographic.push(128);
+    ideographic.push(9);
+    let mut letter_after: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    letter_after.push(194);
+    letter_after.push(160);
+    letter_after.push(97);
+    let mut truncated: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    truncated.push(194);
+    let mut stray: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    stray.push(128);
+    if !atspi_text_blank(in "".as_bytes()) || !atspi_text_blank(in " \t\n".as_bytes()) {
+        return failure(in "ASCII white space is not blank");
+    }
+    if !atspi_text_blank(in nbsp.as_slice()) || !atspi_text_blank(in ideographic.as_slice()) {
+        return failure(in "Unicode white space is not blank");
+    }
+    if atspi_text_blank(in letter_after.as_slice()) || atspi_text_blank(in "a".as_bytes()) {
+        return failure(in "a name with a letter is blank");
+    }
+    if atspi_text_blank(in truncated.as_slice()) || atspi_text_blank(in stray.as_slice()) {
+        return failure(in "malformed UTF-8 is blank");
+    }
+    true
+}
+
 // A fourth window for the accessibility checks.
 fn atspi_session()
     -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[AuraGio], Ffi[StdFs]] {
+    if !check_blank_names() {
+        return false;
+    }
     let l = limits();
     let mut ui = match open(ATSPI_SESSION, in l.as_slice()) {
         Result::Ok(ui) => ui,
         Result::Err(_) => return failure(in "GTK could not open the accessibility window"),
     };
-    let mut client = match atspi_connect(ATSPI_TIMEOUT_MS) {
+    let client = match atspi_connect(ATSPI_TIMEOUT_MS) {
         Result::Ok(c) => c,
         Result::Err(_) => {
             let _ = close(sink ui);
             return failure(in "no AT-SPI bus: run the probe under dbus-run-session");
         },
     };
-    let passed = check_atspi(inout ui, inout client);
+    let passed = check_atspi(inout ui, in client);
     atspi_close(sink client);
     let report = close(sink ui);
     if !passed {
