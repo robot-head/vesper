@@ -123,22 +123,27 @@ abbrev fullSlots (t : Tokens) := shl t.sym_start.size.toUInt64 loadShift > t.slo
 
 def freshID (t : Tokens) := inc t.sym_start.size.toUInt64
 
+def symCode (cmp : WordCompare) (b : Array UInt8) (p n w : UInt64) (kind : UInt8) :=
+  if kind == k_lower then openLower cmp b p n w
+  else if kind == k_upper then upper_word n w else 0
+
+theorem fresh_any (cmp : WordCompare) (grow : GrowSlots) (t : Tokens)
+    (b : Array UInt8) (p stop w h j : UInt64) (kind : UInt8) :
+    let tag := freshTag (freshID t) h (stop-p) (symCode cmp b p (stop-p) w kind)
+    let table := freshTable t p stop h j tag w
+    openFresh (openLower cmp) grow t b p stop kind w h j =
+      (tag, if fullSlots table then (grow table).2 else table) := by
+  cases a : (kind == k_lower) <;> cases z : (kind == k_upper) <;>
+    simp only [symCode, openFresh, Id.run, pure, a, z, Bool.false_eq_true,
+      ite_false, ite_true, decide_eq_true_eq, apply_ite (Prod.mk _)] <;> rfl
+
 theorem fresh_call (cmp : WordCompare) (grow : GrowSlots) (t : Tokens)
     (b : Array UInt8) (p stop w h j : UInt64) :
     let tag := freshTag (freshID t) h (stop-p) (openLower cmp b p (stop-p) w)
     let table := freshTable t p stop h j tag w
     openFresh (openLower cmp) grow t b p stop k_lower w h j =
       (tag, if fullSlots table then (grow table).2 else table) := by
-  intro tag table
-  by_cases full : fullSlots table
-  · rw [ite_eq_left full]
-    simp only [openFresh, Id.run, pure, beq_self_eq_true, ite_true]
-    change (if decide (fullSlots table) then (tag, (grow table).2) else (tag, table)) = _
-    rw [decide_eq_true full, ite_eq_left rfl]
-  · rw [ite_eq_right full]
-    simp only [openFresh, Id.run, pure, beq_self_eq_true, ite_true]
-    change (if decide (fullSlots table) then (tag, (grow table).2) else (tag, table)) = _
-    rw [decide_eq_false full, ite_eq_right (by decide)]
+  exact fresh_any cmp grow t b p stop w h j k_lower
 
 theorem fresh_fuel (t : Tokens) (b : Array UInt8) (p stop w h j : UInt64)
     (fuel : Nat) (code : UInt8)
