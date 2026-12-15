@@ -13,8 +13,12 @@
 //! `wasm_open_core` validates and instantiates a module with an independent
 //! startup fuel budget. Use `wasm_invoke` with that instance, the same
 //! memory image, an exact result slice and a fresh fuel budget per call.
+//! For a defined memory, pass an image of at least the initial number
+//! of 64 KiB pages. Extra pages reserve capacity for `memory.grow`.
 //! Data segments and startup effects apply once. A trap during a call
-//! preserves prior memory writes and allows further calls.
+//! preserves completed writes to memory and globals and allows further
+//! calls. Indirect calls distinguish out-of-bounds table indices, null
+//! elements and mismatched signatures.
 //!
 //! `wasm_plugin` accepts a binary component of the plugin WIT world and
 //! the two canonical run arguments. The host supplies separate slot and
@@ -111,3 +115,6 @@ pub const REPLAY_MISMATCH: u64 = 21;
 pub const INVALID_JOURNAL: u64 = 22;
 pub const BAD_VERSION: u64 = 23;
 pub const BAD_CONVERSION: u64 = 24;
+pub const TABLE_BOUNDS: u64 = 25;
+pub const NULL_ELEMENT: u64 = 26;
+pub const BAD_SIGNATURE: u64 = 27;

@@ -7,12 +7,14 @@ use self::binary::{
     require, named, custom, read_name, leb, WORD_BITS, BOUNDS, scalar
 };
 use self::host::{parameter, parameters, result_type, SHARED_MEMORY};
-use self::ops::{CONST32, END};
+use self::ops::{CONST32, END, constant, constant_type};
 
 const TYPES: u8 = 1;
 const IMPORTS: u8 = 2;
 const FUNCTIONS: u8 = 3;
+const TABLES: u8 = 4;
 const MEMORY: u8 = 5;
+const GLOBALS: u8 = 6;
 const TAGS: u8 = 13;
 const TAG_ORDER: u8 = 6;
 const EXPORTS: u8 = 7;
@@ -24,6 +26,12 @@ const DATA: u8 = 11;
 const MAX_SEGMENTS: u64 = 1024;
 const ACTIVE: u64 = 0;
 const ACTIVE_MEMORY: u64 = 2;
+const ACTIVE_TABLE: u64 = 2;
+const FUNCREF: u8 = 0x70;
+const MAX_TABLES: u64 = 16;
+const MAX_ELEMENTS: u64 = 65536;
+const MAX_GLOBALS: u64 = 4096;
+const MUTABLE: u8 = 1;
 const FUNCTION: u8 = 96;
 const CONTINUATION: u8 = 0x5d;
 const REF: u8 = 0x64;
@@ -42,7 +50,9 @@ pub const YIELD_PAIR: u8 = 4;
 pub const CONT_TYPE: u8 = 5;
 pub const MULTI_RESULT: u8 = 6;
 const FUNCTION_IMPORT: u8 = 0;
+const TABLE_EXPORT: u8 = 1;
 const MEMORY_IMPORT: u8 = 2;
+const GLOBAL_EXPORT: u8 = 3;
 const MAX_TYPES: u64 = 128;
 const MAX_LOCALS: u64 = 4096;
 const MAX_FUNCTIONS: u64 = 1024;
@@ -58,6 +68,7 @@ pub copy struct Link {
 }
 
 pub copy struct Signature {
+    canonical: u64,
     params: u64,
     result: u8,
     arity: u64,
@@ -76,11 +87,25 @@ pub copy struct Segment {
     data: Cursor
 }
 
+pub copy struct Global {
+    kind: u8,
+    mutable: bool,
+    value: u64
+}
+
+copy struct Limits {
+    initial: u64,
+    limit: u64
+}
+
 pub struct Module {
     types: ChunkSeq[Signature],
     tags: u64,
     declared: ChunkSeq[bool],
     imports: ChunkSeq[u64],
+    tables: ChunkSeq[Cursor],
+    elements: ChunkSeq[u64],
+    globals: ChunkSeq[Global],
     locals: ChunkSeq[u8],
     functions: ChunkSeq[Function],
     exports: ChunkSeq[Link],
@@ -88,6 +113,7 @@ pub struct Module {
     entry: u64,
     start: u64,
     memory: bool,
+    memory_initial: u64,
     memory_limit: u64,
     shared_memory: bool
 }
@@ -112,6 +138,7 @@ fn signature(
         let target = type_at(in types, leb(in bytes, inout c, TYPE_INDEX_BITS, true));
         require(target.arity == 0 && target.result == I32);
         return Signature {
+            canonical: types.len(),
             params: 0,
             result: CONT_TYPE,
             arity: 0,
@@ -142,7 +169,23 @@ fn signature(
     } else {
         EMPTY
     };
-    Signature { params, result, arity, returns }
+    // call_indirect compares structural signatures, including duplicate
+    // type declarations with different type indices.
+    let mut canonical = types.len();
+    let args = Cursor { pos: params, end: params +% arity };
+    for i in 0..types.len() {
+        let prior = type_at(in types, i);
+        let prior_args = Cursor { pos: prior.params, end: prior.params +% prior.arity };
+        if prior.result == result
+            && prior.arity == arity
+            && same(in bytes, prior.returns, returns)
+            && same(in bytes, prior_args, args)
+        {
+            canonical = prior.canonical;
+            break;
+        }
+    }
+    Signature { canonical, params, result, arity, returns }
 }
 
 pub fn function_at(in module: Module, n: u64) -> Function eff [Fail[u64]] {
@@ -227,7 +270,7 @@ fn memory_type(
     inout c: Cursor,
     size: u64,
     imported: bool
-) -> u64 eff [Fail[u64]] {
+) -> Limits eff [Fail[u64]] {
     let flags = read(in bytes, inout c);
     require(flags <= 1);
     let low = index(in bytes, inout c);
@@ -238,10 +281,10 @@ fn memory_type(
     };
     require(low <= high && high <= MAX_PAGES);
     let pages = size / PAGE_BYTES;
-    if size % PAGE_BYTES != 0 || pages < low || pages > high || (!imported && pages != low) {
+    if size % PAGE_BYTES != 0 || pages < low || pages > MAX_PAGES || (imported && pages > high) {
         Fail::raise(LINK_ERROR);
     }
-    high *% PAGE_BYTES
+    Limits { initial: if imported { size } else { low *% PAGE_BYTES }, limit: high *% PAGE_BYTES }
 }
 
 pub fn decode(
@@ -253,6 +296,9 @@ pub fn decode(
     in links: Slice[Link]
 ) -> Module eff [Fail[u64]] {
     let mut module = read_module(in bytes, range, memory_size, namespace, in links);
+    if module.memory && module.memory_initial != memory_size {
+        return Fail::raise(LINK_ERROR);
+    }
     module.entry = lookup(in bytes, in module, in export);
     module
 }
@@ -281,6 +327,9 @@ pub fn read_module(
     let mut tags: u64 = 0;
     let mut declared = ChunkSeq::new[bool]();
     let mut imports = ChunkSeq::new[u64]();
+    let mut tables = ChunkSeq::new[Cursor]();
+    let mut elements = ChunkSeq::new[u64]();
+    let mut globals = ChunkSeq::new[Global]();
     let mut locals = ChunkSeq::new[u8]();
     let mut declarations = ChunkSeq::new[Signature]();
     let mut functions = ChunkSeq::new[Function]();
@@ -288,7 +337,7 @@ pub fn read_module(
     let mut segments = ChunkSeq::new[Segment]();
     let mut start = NO_START;
     let mut memory = false;
-    let mut memory_limit: u64 = 0;
+    let mut limits = Limits { initial: 0, limit: 0 };
     let mut shared_memory = false;
     let mut prior: u8 = CUSTOM;
     while file.pos < file.end {
@@ -298,7 +347,13 @@ pub fn read_module(
             custom(in bytes, section);
             continue;
         }
-        let order = if id == TAGS { TAG_ORDER } else { id };
+        let order = if id == TAGS {
+            TAG_ORDER
+        } else if id >= GLOBALS {
+            id +% 1
+        } else {
+            id
+        };
         require(order > prior);
         prior = order;
         let count = index(in bytes, inout section);
@@ -344,7 +399,7 @@ pub fn read_module(
                     if memory || !linked {
                         return Fail::raise(LINK_ERROR);
                     }
-                    memory_limit = memory_type(in bytes, inout section, memory_size, true);
+                    limits = memory_type(in bytes, inout section, memory_size, true);
                     memory = true;
                 } else {
                     return Fail::raise(INVALID);
@@ -358,10 +413,37 @@ pub fn read_module(
                 declarations.push(sig);
                 declared.push(false);
             }
+        } else if id == TABLES {
+            require(count <= MAX_TABLES);
+            for i in 0..count {
+                require(read(in bytes, inout section) == FUNCREF);
+                let flags = read(in bytes, inout section);
+                let n = index(in bytes, inout section);
+                require(flags <= 1 && n <= MAX_ELEMENTS -% elements.len());
+                if flags == 1 {
+                    require(index(in bytes, inout section) >= n);
+                }
+                let pos = elements.len();
+                tables.push(Cursor { pos, end: pos +% n });
+                for j in 0..n {
+                    elements.push(0);
+                }
+            }
         } else if id == MEMORY {
             require(!memory && count == 1);
-            memory_limit = memory_type(in bytes, inout section, memory_size, false);
+            limits = memory_type(in bytes, inout section, memory_size, false);
             memory = true;
+        } else if id == GLOBALS {
+            require(count <= MAX_GLOBALS);
+            for i in 0..count {
+                let kind = valtype(in bytes, inout section);
+                let flag = read(in bytes, inout section);
+                let op = read(in bytes, inout section);
+                require(flag <= MUTABLE && constant_type(op) == kind);
+                let value = constant(in bytes, inout section, op);
+                require(read(in bytes, inout section) == END);
+                globals.push(Global { kind, mutable: flag == MUTABLE, value });
+            }
         } else if id == TAGS {
             require(count <= MAX_TYPES);
             tags = count;
@@ -388,6 +470,10 @@ pub fn read_module(
                 if kind == FUNCTION_IMPORT {
                     require(slot < imports.len() +% declarations.len());
                     exports.push(Link { name, kind: slot });
+                } else if kind == TABLE_EXPORT {
+                    require(slot < tables.len());
+                } else if kind == GLOBAL_EXPORT {
+                    require(slot < globals.len());
                 } else {
                     require(kind == MEMORY_IMPORT && memory && slot == 0);
                 }
@@ -401,14 +487,39 @@ pub fn read_module(
         } else if id == ELEMENTS {
             require(count <= MAX_FUNCTIONS);
             for i in 0..count {
-                require(index(in bytes, inout section) == DECLARE_FUNCTIONS);
-                require(read(in bytes, inout section) == FUNCTION_ELEMENT);
+                let mode = index(in bytes, inout section);
+                require(mode == ACTIVE || mode == ACTIVE_TABLE || mode == DECLARE_FUNCTIONS);
+                let mut destination = Cursor { pos: 0, end: 0 };
+                if mode != DECLARE_FUNCTIONS {
+                    let table = if mode == ACTIVE {
+                        0
+                    } else {
+                        index(in bytes, inout section)
+                    };
+                    destination = match tables.try_get(table) {
+                        Option::Some(span) => span,
+                        Option::None => return Fail::raise(INVALID),
+                    };
+                    require(read(in bytes, inout section) == CONST32);
+                    destination.pos = destination.pos
+                        +% leb(in bytes, inout section, WORD_BITS, true);
+                    require(read(in bytes, inout section) == END);
+                }
+                if mode != ACTIVE {
+                    require(read(in bytes, inout section) == FUNCTION_ELEMENT);
+                }
                 let n = index(in bytes, inout section);
-                require(n <= MAX_FUNCTIONS);
+                require(n <= MAX_ELEMENTS);
+                if mode != DECLARE_FUNCTIONS && destination.pos +% n > destination.end {
+                    return Fail::raise(BOUNDS);
+                }
                 for j in 0..n {
                     let slot = index(in bytes, inout section);
                     require(slot >= imports.len() && slot -% imports.len() < declarations.len());
                     declared.try_set(slot -% imports.len(), true);
+                    if mode != DECLARE_FUNCTIONS {
+                        elements.try_set(destination.pos +% j, slot +% 1);
+                    }
                 }
             }
         } else if id == CODE {
@@ -449,6 +560,9 @@ pub fn read_module(
         tags,
         declared,
         imports,
+        tables,
+        elements,
+        globals,
         locals,
         functions,
         exports,
@@ -456,7 +570,8 @@ pub fn read_module(
         entry: 0,
         start,
         memory,
-        memory_limit,
+        memory_initial: limits.initial,
+        memory_limit: limits.limit,
         shared_memory
     }
 }
@@ -465,7 +580,7 @@ pub fn initialize(in bytes: Slice[u8], in module: Module, inout mem: Slice[u8]) 
     for i in 0..module.segments.len() {
         if let Option::Some(s) = module.segments.try_get(i) {
             let n = s.data.end -% s.data.pos;
-            if s.offset +% n > mem.len() {
+            if s.offset +% n > module.memory_initial {
                 Fail::raise(BOUNDS);
             }
             for j in 0..n {
@@ -493,7 +608,7 @@ pub fn memory_provider(in bytes: Slice[u8], section: Cursor) -> Cursor eff [Fail
         require(index(in bytes, inout c) == 1);
         if id == MEMORY {
             require(!defined);
-            let _ = memory_type(in bytes, inout c, PAGE_BYTES, false);
+            require(memory_type(in bytes, inout c, PAGE_BYTES, false).initial == PAGE_BYTES);
             defined = true;
         } else {
             require(id == EXPORTS && defined && !exported);
