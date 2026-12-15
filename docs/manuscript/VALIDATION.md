@@ -1,5 +1,9 @@
 # Manuscript publication checks
 
+## Chapter 1 instruction headers (#7802)
+
+**Owner review requested** for the matrix and evidence. The CLI431 operand controls and optimized/unoptimized parity passed. The focused `ArenaHeader.lean` replay audited 15 roots, 69 dependencies and 22,043 declarations with no markers and only `propext`, `Classical.choice` and `Quot.sound`. This covers arbitrary header bits and surrounding words, the cursor, source location clamping and both outcomes of the planned offset selection. The default emitter library build alone does not force all nested bodies. A scratch export of `body::emit_body_words` forced 1,716 functions including `Body::inst`, `operand_values`, `resolve_operands` and `read_inst_header`. The planner emitted 1,149. Repeat the integrated extraction, controls and replay with `aspect manuscript chapter-one` below. Type, layout and result publication obligations remain.
+
 ## Chapter 1 branch and seal replay (#7802)
 
 **Owner review requested** for the control-flow matrix and evidence. `ArenaControl.lean` checked without warnings against the CLI431 emission. `aspect manuscript test` with the session replay checked 179 registered roots in two batches, including all 26 new declarations with required dependencies and permitted axioms. Repeat through `aspect manuscript chapter-one` as below. The proof derives an empty pending parameter list for a newly created guard destination, shows that predecessor registration preserves it, and follows the emitted side effect loop. Response load composition, branch outcomes at runtime and scheduler delivery remain open. A subsequent native compiler build received SIGKILL during hoisting under host memory pressure, before exercising the revised batch release.
