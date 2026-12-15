@@ -2717,6 +2717,20 @@ trivia, contextual names, calls, indexing, malformed paths and both
 empty intervals. Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering stage2_parser_restores_depth_across_expression_entries`.
 
+## Chapter 1 indexed cast target context (#7802)
+
+Owner review required. Gaps 10 and 21 remain open. The generated index
+and both bump paths now supply the target position after an operator,
+including arbitrary trivia before and after it. The proof requires the
+parser to retain the index, a preceding cast token, and a successful
+classified row and suffix with the table invariants. These conditions
+still need to be established across the entire front end.
+
+Reproduce with `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+Focused Lean 4.35.0 kernel replay checked 15,648 declarations for 11 claims
+and 53 required dependencies. The only axioms were `propext`,
+`Classical.choice` and `Quot.sound`, with no macro markers.
+
 ## Chapter 1 ordinary identifier dispatch (#7802)
 
 Owner review required. Gaps 10 and 21 remain open. The generated lexer
