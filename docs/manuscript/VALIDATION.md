@@ -627,6 +627,32 @@ with only `propext` and `Quot.sound`. This verifies the generated
 exchange loops for arbitrary inputs and rounds. It leaves the enclosing
 Loom sorting and diagnostic coverage proof open.
 
+## Chapter 1 Loom solve suffix (#7802)
+
+**Owner review required** for the Typst changes. The four original calls
+after the feature queue drains are now in `complete_snapshot`, in the same
+order with the same arguments. The extraction checks the actual call at
+the end of `solve`, rejects a deleted call and takes the complete callee.
+`checked_complete` combines the four generated calls and their fuel
+companions at one common execution threshold. Its index capacity
+hypothesis ranges over the reports produced by the preceding stages.
+`checked_reports` establishes their existence independently of allocation.
+
+With the same CLI and worklist commands as the diagnostic sorting check
+below, optimized and unoptimized extraction agreed. The generated module
+SHA-256 was `c11fdea21953bc179f6284d6950665f9c3efe8a7a71a46f1783a2fe834871674`.
+Lean compiled without warnings. Registered replay verified the dependencies
+of 254 roots, with only `propext`, `Classical.choice` and `Quot.sound`.
+Stage 2 package checking and formatting passed. Lint found no diagnostics
+with partial graph coverage. The standalone probe ran 18 lifted tests and
+printed 0. The added cyclic graph case checks the inherited bit, both
+package and both edge reports, the earlier diagnostic and both node ranges.
+
+The entry assumes a valid post-selection state with representable node
+and diagnostic allocations. It leaves the initial tables, feature
+resolution, foreign authority classification, diagnostic order and text,
+native lowering and release evidence open.
+
 ## Chapter 1 Loom diagnostic sorting and snapshot finish (#7802)
 
 **Owner review required** for the Typst changes. The extraction now includes
@@ -3589,7 +3615,7 @@ are filters for the Cargo commands below.
 | 20 | Fiber and driver state | `callee_saved_registers_survive_interleaved_switches`, `kernel_cancellation_during_io_on_every_host_driver` |
 | 21 | Prediction tables | `bracket_predictions_agree_with_the_parser`, `prediction_replay_rejects_missing_closure_facts` |
 | 22 | Macro limits | `quotation_bindings_and_runtime_caps_limit_cached_and_fresh_runs`, `a_nested_component_cannot_widen_an_ancestor_mount_grant` |
-| 23 | Loom and export transport | `LoomCorrespondence.checked_finish`, `test_snapshot_ranges`, `test_sorted_snapshot`, `test_final_reports`, `test_index_order_and_reuse`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
+| 23 | Loom and export transport | `LoomCorrespondence.checked_complete`, `test_complete_snapshot`, `test_snapshot_ranges`, `test_sorted_snapshot`, `test_final_reports`, `test_index_order_and_reuse`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
 | 24 | Compiler correspondence | The fixed point, export image checks, negative controls and chapter dependency replay are described below. |
 | 25 | WAL executable | The first and final compiler generations reproduced the same program. Its entry passed all seven cases. |
 | 26 | Unwind diagnostic | `chapter_one_wal_exits_preserve_ownership`, `result_propagation_stops_at_the_matching_handler` |
