@@ -390,6 +390,10 @@ fn vesper_pvh_matches_guest_memory() {
     const UFFD_RUN: &str = "--uffd-pvh";
     const COPY_LOAD: &str = "--load-copy-pvh";
     const COPY_RUN: &str = "--copy-pvh";
+    const DEMAND_UFFD: &str = "--demand-uffd-pvh";
+    const DEMAND_COPY: &str = "--demand-copy-pvh";
+    const REPLAY_UFFD: &str = "--replay-demand-uffd-pvh";
+    const REPLAY_COPY: &str = "--replay-demand-copy-pvh";
     const UNAVAILABLE: i32 = 77;
     const ENTRY: u32 = 0x18_0000;
     const PHOFF: usize = 32;
@@ -595,6 +599,40 @@ fn vesper_pvh_matches_guest_memory() {
     );
     for mode in [UFFD_RUN, COPY_RUN] {
         check_live(invoke(mode, &elf, "", "2"), &[HVM_START_MAGIC as u8, 1]);
+    }
+    for mode in [REPLAY_UFFD, REPLAY_COPY] {
+        let replay = Command::new(&runner).arg(mode).output().unwrap();
+        assert!(replay.stdout.is_empty());
+        if replay.status.code() == Some(UNAVAILABLE)
+            && std::env::var_os("VESPER_REQUIRE_UFFD").is_none()
+        {
+            eprintln!("skipped {mode}, userfaultfd unavailable");
+        } else {
+            assert!(replay.status.success(), "{mode} {:?}", replay.status);
+        }
+        let extra = Command::new(&runner)
+            .args([mode, "extra"])
+            .output()
+            .unwrap();
+        assert_eq!(extra.status.code(), Some(1));
+    }
+    for mode in [DEMAND_UFFD, DEMAND_COPY] {
+        let malformed = invoke(mode, &multi, "", "4");
+        assert_eq!(
+            malformed.status.code(),
+            Some(1),
+            "{mode} accepted malformed ELF"
+        );
+        let live = invoke(mode, &elf, "", "2");
+        if live.status.code() == Some(UNAVAILABLE)
+            && std::env::var_os("VESPER_AETHER_REQUIRE_DEMAND").is_none()
+        {
+            assert!(live.stdout.is_empty());
+            eprintln!("skipped {mode}, requires KVM and kernel-fault userfaultfd");
+        } else {
+            assert!(live.status.success(), "{mode} {:?}", live.status);
+            assert_eq!(live.stdout, [HVM_START_MAGIC as u8, 1]);
+        }
     }
     let irq_guest = console_irq_guest(ENTRY);
     verify(&irq_guest, "", 2);

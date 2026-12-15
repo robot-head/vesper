@@ -141,11 +141,30 @@ Each mode uses 4 KiB pages and requests `UFFD_USER_MODE_ONLY`. By
 default the runner prefetches the first page, forks a helper and touches
 each remaining page once in ascending order. The helper checks the address,
 fault type and expected page of every event. Its descriptor is the
-last open reference, so exiting after an error or a three-second idle
-timeout releases any blocked fault. The parent waits for the helper to
-finish successfully before writing the RAM image or entering KVM.
-The guest starts with fully populated RAM. Serving kernel faults during
-guest execution remains outside this path.
+last open reference, so exiting after an error releases any blocked
+fault. The parent closes the writer of a control pipe and waits for the
+helper to finish before dumping RAM or starting a fully populated guest.
+
+For demand paging during guest execution, use `--demand-uffd-pvh` or
+`--demand-copy-pvh`. These modes require userfaultfd support for faults
+originating in the kernel. A refusal returns 77. After prefetch, the
+helper polls the userfaultfd and the control pipe together throughout
+KVM setup, execution and teardown. The helper exits when the parent
+closes the pipe, including on parent death. The runner checks its exit
+status before returning any guest output. Use an external timeout for
+the whole command. A blocked KVM_RUN may never return to the exit loop.
+
+`--replay-demand-uffd-pvh` and `--replay-demand-copy-pvh` run the
+built-in PVH, packed console, packed block and network traces with real
+user-mode faults. Each helper requires at least one fault and fewer
+faults than RAM pages. An x86-64 Linux trace showed 23 CONTINUE calls
+for the minor mapping and 5 COPY plus 18 ZEROPAGE calls for the missing
+mapping, including the first prefetched page. Both helpers observed
+POLLHUP and exited successfully. The kernel rejected unrestricted
+userfaultfd with EPERM, so kernel-originated KVM faults remain untested
+on this machine. Set `VESPER_REQUIRE_UFFD=1` to require both live
+user-mode replays and `VESPER_AETHER_REQUIRE_DEMAND=1` to require
+kernel-fault KVM boots in the Rust loader comparison.
 
 Prefix either userfaultfd command with `--hotset PATH` to specify an
 AHS1 file produced by `HotSet::encode`. For example, run

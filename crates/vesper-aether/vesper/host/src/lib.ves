@@ -3,12 +3,12 @@ pub use self::error::{KvmError, Refusal, Operation};
 pub use @vesper/aether-boot::{KvmHostLimits, PlannedRegion};
 use @vesper/aether-boot::{slot_plan_verify, START_INFO_GPA, KVM_MEM_READONLY};
 pub use self::pvh::RAM_BYTES;
-use self::pvh::{cpu, load_guest, load_elf, MAGIC_BYTE, INFO_VERSION};
+use self::pvh::{cpu, load_guest, load_elf, MAGIC_BYTE, INFO_VERSION, guest_elf, CMDLINE};
 use self::tx::MAX_TRANSFER;
 pub use self::snapshot::PAGE;
 use self::snapshot::{Load, PagePolicy, shared_image, RW, SHARED, PRIVATE_ANON};
 pub use self::uffd::Restore;
-use self::uffd::{restore, Session};
+use self::uffd::{restore, Session, Service, demand, inactive, finish};
 pub use self::record::{FaultRecord, UffdStats, MAX_TOUCHES};
 use self::record::empty_record;
 pub use self::hotset::hotset_limit;
@@ -658,9 +658,10 @@ fn prepare(
     dump: bool,
     session: Session,
     in touches: Slice[u64],
-    inout record: FaultRecord
+    inout record: FaultRecord,
+    inout service: Service
 ) -> Load eff [Ffi[KvmHost]] {
-    let recording = session != Session::Populate;
+    let recording = session != Session::Populate && !demand(session);
     let capacity = options.capacity;
     let fault_mode = options.fault_mode;
     let faults = fault_mode != Restore::Direct;
@@ -669,6 +670,7 @@ fn prepare(
         || capacity % PAGE != 0
         || elf.len() > MAX_ELF
         || (faults && (!options.shared || options.huge))
+        || (demand(session) && !faults)
         || (recording && (!faults || touches.len() > MAX_TOUCHES))
         || (options.huge && !options.shared)
         || (!faults && hotset.try_get(0) != Option::None)
@@ -703,7 +705,8 @@ fn prepare(
                 in runs.as_slice(),
                 in touches,
                 session,
-                inout record
+                inout record,
+                inout service
             ),
             _ => image,
         }
@@ -757,6 +760,7 @@ fn record_session(
     session: Session
 ) -> Result[FaultRecord, KvmError] eff [Ffi[KvmHost]] {
     let mut record = empty_record();
+    let mut service = inactive();
     match prepare(
         options,
         in elf,
@@ -765,7 +769,8 @@ fn record_session(
         false,
         session,
         in touches,
-        inout record
+        inout record,
+        inout service
     ) {
         Load::Invalid => Result::Err(KvmError::LoadFailed),
         Load::Unavailable => Result::Err(KvmError::RestoreUnavailable),
@@ -781,7 +786,9 @@ fn load_image(
     in elf: Slice[u8],
     in cmdline: Slice[u8],
     in hotset: Slice[u8],
-    dump: bool
+    dump: bool,
+    session: Session,
+    inout service: Service
 ) -> Load eff [Ffi[KvmHost]] {
     let touches = ChunkSeq::new[u64]();
     let mut record = empty_record();
@@ -791,9 +798,10 @@ fn load_image(
         in cmdline,
         in hotset,
         dump,
-        Session::Populate,
+        session,
         in touches.as_slice(),
-        inout record
+        inout record,
+        inout service
     )
 }
 
@@ -803,7 +811,16 @@ pub fn dump_image(
     in cmdline: Slice[u8],
     in hotset: Slice[u8]
 ) -> i64 eff [Ffi[KvmHost]] {
-    match load_image(options, in elf, in cmdline, in hotset, true) {
+    let mut service = inactive();
+    match load_image(
+        options,
+        in elf,
+        in cmdline,
+        in hotset,
+        true,
+        Session::Populate,
+        inout service
+    ) {
         Load::Invalid => 1,
         Load::Unavailable => SKIP,
         Load::Loaded(base, _) => {
@@ -821,16 +838,87 @@ pub fn run_image(
     in hotset: Slice[u8],
     sink disk: ChunkSeq[u8]
 ) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
+    run_session(options, in elf, in cmdline, in hotset, sink disk, Session::Populate)
+}
+
+// Keep a kernel-fault-capable userfaultfd alive from before KVM_SET_USER_MEMORY_REGION
+// through the final KVM_RUN and fd teardown. Never downgrade to user-mode-only.
+pub fn run_demand_image(
+    options: BootOptions,
+    in elf: Slice[u8],
+    in cmdline: Slice[u8],
+    in hotset: Slice[u8],
+    sink disk: ChunkSeq[u8]
+) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
+    run_session(options, in elf, in cmdline, in hotset, sink disk, Session::GuestFaults)
+}
+
+fn run_session(
+    options: BootOptions,
+    in elf: Slice[u8],
+    in cmdline: Slice[u8],
+    in hotset: Slice[u8],
+    sink disk: ChunkSeq[u8],
+    session: Session
+) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
     if disk.try_get(0) != Option::None && !valid_disk(disk.len()) {
         return Result::Err(KvmError::LoadFailed);
     }
-    match load_image(options, in elf, in cmdline, in hotset, false) {
+    let mut service = inactive();
+    match load_image(options, in elf, in cmdline, in hotset, false, session, inout service) {
         Load::Invalid => Result::Err(KvmError::LoadFailed),
         Load::Unavailable => Result::Err(KvmError::RestoreUnavailable),
         Load::Loaded(base, entry) => {
             let result = start_pvh(base, options.capacity, entry, options.irq, sink disk);
+            let ok = finish(inout service);
             let _ = KvmHost::munmap(base, options.capacity);
-            result
+            if ok {
+                result
+            } else {
+                Result::Err(KvmError::LoadFailed)
+            }
+        },
+    }
+}
+
+// Exercise the same helper with real userspace page faults during
+// recorded ioctl sequences. The child requires a nonempty proper subset
+// of pages to fault, catching accidental eager population.
+pub fn replay_demand(mode: Restore) -> i64 eff [Ffi[KvmHost]] {
+    let options = BootOptions {
+        capacity: RAM_BYTES,
+        shared: true,
+        irq: false,
+        huge: false,
+        fault_mode: mode
+    };
+    let elf = guest_elf();
+    let hotset = ChunkSeq::new[u8]();
+    let mut service = inactive();
+    match load_image(
+        options,
+        in elf.as_slice(),
+        in CMDLINE.as_bytes(),
+        in hotset.as_slice(),
+        false,
+        Session::ReplayGuest,
+        inout service
+    ) {
+        Load::Invalid => 1,
+        Load::Unavailable => SKIP,
+        Load::Loaded(base, _) => {
+            let area = KvmHost::mmap(0, TRACE_LENGTH, RW, PRIVATE_ANON, -1, 0);
+            let passed = area != MAP_FAILED
+                && replay_pvh(Fixture::Pvh, base, area)
+                && replay_pvh(Fixture::PackedTx, base, area)
+                && replay_pvh(Fixture::PackedBlock, base, area)
+                && replay_pvh(Fixture::Network, base, area);
+            if area != MAP_FAILED {
+                let _ = KvmHost::munmap(area, TRACE_LENGTH);
+            }
+            let ok = finish(inout service);
+            let _ = KvmHost::munmap(base, RAM_BYTES);
+            if ok && passed { 0 } else { 1 }
         },
     }
 }
