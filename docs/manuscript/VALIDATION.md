@@ -1,5 +1,33 @@
 # Manuscript publication checks
 
+## Chapter 1 bootstrap and standalone regression runs (#7802)
+
+**Owner review requested** for this intermediate validation record. These runs
+precede the shared session wrapper update and do not certify the final tree.
+
+- `aspect manuscript bootstrap-evidence -- WASMTIME CLI LEAN WAL CORE WAC`
+  passed in 51m09s on the source snapshot corresponding to `29cfd7b47`.
+  The composed CLI hash was
+  `94e11235366384feb465ba6a481001be75e8758b5fab4bba3ea57d24d1c6fbb8`.
+  The receipt records 30 extraction digests and 2,747 theorem roots.
+  The union of reported axioms was `propext`, `Quot.sound` and
+  `Classical.choice`. Agreement on these extractions does not prove
+  general compiler refinement.
+- With `VESPER_STAGE2_SERIAL=1`, `VESPER_PORT_COMPILER` set to the earlier
+  native build (SHA-256
+  `7e9a5941ccfa246b341481745d9c8c823c10dad6b76a1e8bc2443568a7c88871`) and `VESPER_PORT_BUILDER` set to the port builder with SHA-256
+  `d03129b663fe069b0e7287b5c268cc960262d6b22961e1d0bf31005220d68fca`,
+  `cargo +1.100.0 test -j 2 --locked -p vesper-stage2-gate --test wasm_seed_package_io -- --test-threads=1 --nocapture`
+  passed all 140 tests with none ignored (1,159.29 s). Both
+  `VESPER_PORT_WASMTIME` and `WASMTIME_BIN` selected the same Wasmtime.
+- With the same native compiler as `VESPER` and composed CLI
+  `e04ad95188ae2a1203477c4ea744e9d23068147cb32ba269971f08c7d8e21779`
+  as `VESPER_CLI_WASM`, `cargo +1.100.0 test -j 2 --locked -p vesper-cli-tests --test verify_extract_cli --test native_export_cli -- --test-threads=1`
+  passed 35 extraction and 9 native export tests with none ignored.
+- At `3eae202c6`, `vesper build --lib --lib-name vesper_loom_calculus --target x86_64-unknown-linux-gnu packages/vesper-loom-calculus -o /tmp/loom.o`
+  built 12 exports (2,823,592 object bytes). The review PDF passed
+  `qpdf --check` with 366 pages. This was an intermediate layout check.
+
 ## Chapter 1 park preparation and data addressing (#7802)
 
 **Owner review requested** for the new matrix rows and review records.
