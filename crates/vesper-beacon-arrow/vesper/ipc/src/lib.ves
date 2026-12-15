@@ -30,6 +30,7 @@ const ZSTD: u64 = 1;
 pub const MAX_BODY: u64 = 67108864;
 pub const MAX_ROWS: u64 = 1048576;
 const MAX_BUFFERS: u64 = 192;
+const MAX_VALUES_PER_ROW: u64 = 1024;
 const INITIAL_CAPACITY: u64 = 256;
 const BITS: u64 = 8;
 const PAIR: u64 = 2;
@@ -37,6 +38,9 @@ const STORED: u64 = 18446744073709551615;
 
 pub struct Stream {
     layout: Layout,
+    payload: bool,
+    row_limit: u64,
+    remaining: u64,
     started: bool,
     ended: bool,
     failed: bool,
@@ -75,6 +79,9 @@ pub fn stream_schema(inout s: Stream, payload: u64, plain: bool) -> bool {
 pub fn stream_new() -> Stream {
     Stream {
         layout: empty(),
+        payload: false,
+        row_limit: MAX_ROWS,
+        remaining: MAX_BODY,
         started: false,
         ended: false,
         failed: false,
@@ -269,7 +276,7 @@ fn batch(
         s.delta = delta != 0;
     }
     s.rows = scalar(in m, t, FIRST, LONG, 0);
-    check(s.rows <= MAX_ROWS && target(in m, t, FIFTH) == 0);
+    check(s.rows <= s.row_limit && target(in m, t, FIFTH) == 0);
     let nodes = vector(in m, t, SECOND, PAIR_BYTES);
     let buffers = vector(in m, t, THIRD, PAIR_BYTES);
     check(nodes.len == count && buffers.len <= MAX_BUFFERS);
@@ -282,12 +289,18 @@ fn batch(
     }
     for i in 0..nodes.len {
         let item = nodes.start +% i *% PAIR_BYTES;
-        s.nodes.push(read(in m, item, LONG));
+        let count = read(in m, item, LONG);
+        check(count <= s.row_limit *% MAX_VALUES_PER_ROW);
+        s.nodes.push(count);
         s.nodes.push(read(in m, item +% LONG, LONG));
     }
     let mut words = ChunkSeq::new[u64]();
     let mut end: u64 = 0;
-    let mut budget = MAX_BODY;
+    let mut budget = if s.payload && s.compressed && s.remaining < MAX_BODY {
+        s.remaining
+    } else {
+        MAX_BODY
+    };
     for i in 0..buffers.len {
         let item = buffers.start +% i *% PAIR_BYTES;
         let offset = read(in m, item, LONG);
@@ -297,6 +310,9 @@ fn batch(
         words.push(length);
         end = offset +% length;
         unpack(inout s, in body[offset..end], inout budget);
+    }
+    if s.payload && s.compressed {
+        s.remaining = s.remaining -% s.values.len();
     }
     finish_batch(inout s, inout fb, in words, ordinal, body.len());
 }
@@ -360,7 +376,7 @@ fn consume(inout s: Stream, in input: Slice[u8]) -> u64 eff [Fail[Error]] {
     let mut n: u64 = 0;
     let prefix = parse_ipc_message_prefix(in input, inout n);
     if prefix == EOS {
-        check(s.started);
+        check(s.started && !s.payload);
         s.ended = true;
         s.kind = 0;
         s.wire.resize(PREFIX, 0);
@@ -580,6 +596,7 @@ pub struct Reader {
     stream: Stream,
     books: ChunkSeq[Book],
     retained: u64,
+    received: u64,
     budget: u64
 }
 
@@ -589,7 +606,7 @@ pub fn reader_new() -> Reader {
 
 pub fn reader_bounded(limit: u64) -> Reader {
     let budget = if limit < MAX_BODY { limit } else { MAX_BODY };
-    Reader { stream: stream_new(), books: ChunkSeq::new[Book](), retained: 0, budget }
+    Reader { stream: stream_new(), books: ChunkSeq::new[Book](), retained: 0, received: 0, budget }
 }
 
 const NULL_LENGTH: u64 = 18446744073709551615;
@@ -647,7 +664,7 @@ fn remember(
     used
 }
 
-fn cache_message(inout reader: Reader) eff [Fail[Error]] {
+fn cache_message(inout reader.{stream, books, retained, budget}: Reader) eff [Fail[Error]] {
     if reader.stream.kind == SCHEMA {
         for _i in 0..reader.stream.layout.cols.len() {
             reader.books.push(Book { entries: ChunkSeq::new[Range](), bytes: ChunkSeq::new[u8]() });
@@ -665,6 +682,18 @@ fn cache_message(inout reader: Reader) eff [Fail[Error]] {
             Option::None => Fail::raise(Error::InvalidIpc),
         };
     }
+}
+
+// Call once per ArrowPayload. Dictionary state survives payload boundaries,
+// while the caller's decompressed byte budget is shared by all messages.
+fn reader_begin(inout reader.{stream}: Reader, rows: u64, decompressed: u64) -> bool {
+    if reader.stream.failed || reader.stream.ended {
+        return false;
+    }
+    reader.stream.payload = true;
+    reader.stream.row_limit = if rows < MAX_ROWS { rows } else { MAX_ROWS };
+    reader.stream.remaining = decompressed;
+    true
 }
 
 pub fn reader_next(inout reader: Reader, in input: Slice[u8]) -> u64 {
@@ -844,6 +873,75 @@ pub fn reader_columns(
         raise(_, _) => false,
     };
     if !ok {
+        lengths.clear();
+        bytes.clear();
+    }
+    ok
+}
+
+// One OTAP payload must yield exactly one record batch. Save the materialized
+// cells immediately, so later dictionary messages cannot alter earlier rows.
+fn receive_payload(
+    inout reader: Reader,
+    in input: Slice[u8],
+    max_rows: u64,
+    max_decompressed: u64,
+    max_stream: u64,
+    inout lengths: ChunkSeq[i64],
+    inout bytes: ChunkSeq[u8]
+) -> bool {
+    if reader.received > max_stream || input.len() > max_stream -% reader.received {
+        return false;
+    }
+    reader.received = reader.received +% input.len();
+    let room = max_stream -% reader.received;
+    let budget = if max_decompressed < room {
+        max_decompressed
+    } else {
+        room
+    };
+    if !reader_begin(inout reader, max_rows, budget) {
+        return false;
+    }
+    let mut at: u64 = 0;
+    let mut found = false;
+    while at < input.len() {
+        let consumed = reader_next(inout reader, in input[at..input.len()]);
+        if consumed == 0 {
+            return false;
+        }
+        at = at +% consumed;
+        if reader.stream.kind == RECORD {
+            if found || !reader_columns(in reader, inout lengths, inout bytes) {
+                return false;
+            }
+            found = true;
+        }
+    }
+    reader.received = reader.received +% (budget -% reader.stream.remaining);
+    found
+}
+
+pub fn reader_payload(
+    inout reader: Reader,
+    in input: Slice[u8],
+    max_rows: u64,
+    max_decompressed: u64,
+    max_stream: u64,
+    inout lengths: ChunkSeq[i64],
+    inout bytes: ChunkSeq[u8]
+) -> bool {
+    let ok = receive_payload(
+        inout reader,
+        in input,
+        max_rows,
+        max_decompressed,
+        max_stream,
+        inout lengths,
+        inout bytes
+    );
+    if !ok {
+        reader.stream.failed = true;
         lengths.clear();
         bytes.clear();
     }
