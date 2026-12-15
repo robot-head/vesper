@@ -1,7 +1,6 @@
 //! Machine-verifiable normative LL(2) surface grammar for Vesper (Chapter 2.2, GRAM-01..06).
 //!
-//! This module encodes the complete left-factored, non-left-recursive context-free grammar
-//! corresponding to Section 2.2 of the Vesper manuscript and provides an exact LL(2)
+//! This module encodes a left-factored subset of Section 2.2 and provides an LL(2)
 //! `FIRST_2` / `FOLLOW_2` / `PREDICT_2` conflict verifier.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,9 +8,6 @@ use std::fmt;
 
 /// Maximum lookahead depth verified by this analyzer.
 pub const LOOKAHEAD_K: usize = 2;
-
-/// Upper bound on fixed-point iterations to guard against malformed inputs.
-const MAX_FIXPOINT_ITERS: usize = 2048;
 
 /// Sentinel terminal representing end-of-input (`$`).
 pub const EOF_TERMINAL: &str = "$";
@@ -139,10 +135,20 @@ impl Grammar {
 
     /// Verifies that the grammar is well-formed and unambiguously LL(2).
     pub fn verify_ll2(&self) -> Ll2Report {
+        self.analyze(|_, _| {})
+    }
+
+    // Expose the actual prediction sets to the parser correspondence tests.
+    // All four fixed points only add elements to finite sets of grammar names
+    // or bounded terminal sequences. Stopping early can hide a conflict.
+    fn analyze(&self, mut predict: impl FnMut(&Production, &BTreeSet<Lookahead>)) -> Ll2Report {
         let defined = self.nonterminals();
 
         // 1. Check undefined nonterminals.
         let mut undefined = BTreeSet::new();
+        if !defined.contains(self.start) {
+            undefined.insert(self.start);
+        }
         for prod in &self.productions {
             for sym in &prod.rhs {
                 if let Symbol::NonTerminal(nt) = sym
@@ -158,7 +164,7 @@ impl Grammar {
         if defined.contains(self.start) {
             reachable.insert(self.start);
         }
-        for _ in 0..MAX_FIXPOINT_ITERS {
+        loop {
             let mut changed = false;
             for prod in &self.productions {
                 if reachable.contains(prod.lhs) {
@@ -179,7 +185,7 @@ impl Grammar {
 
         // 3. Check productivity (derives at least one terminal string).
         let mut productive = BTreeSet::new();
-        for _ in 0..MAX_FIXPOINT_ITERS {
+        loop {
             let mut changed = false;
             for prod in &self.productions {
                 if productive.contains(prod.lhs) {
@@ -204,7 +210,7 @@ impl Grammar {
         for &nt in &defined {
             first.insert(nt, BTreeSet::new());
         }
-        for _ in 0..MAX_FIXPOINT_ITERS {
+        loop {
             let mut changed = false;
             for prod in &self.productions {
                 let rhs_first = first_of_seq(&prod.rhs, &first, LOOKAHEAD_K);
@@ -228,7 +234,7 @@ impl Grammar {
         if let Some(start_follow) = follow.get_mut(self.start) {
             start_follow.insert(Lookahead::single(EOF_TERMINAL));
         }
-        for _ in 0..MAX_FIXPOINT_ITERS {
+        loop {
             let mut changed = false;
             for prod in &self.productions {
                 let lhs_follow = follow.get(prod.lhs).cloned().unwrap_or_default();
@@ -264,7 +270,9 @@ impl Grammar {
                 .iter()
                 .map(|prod| {
                     let rhs_first = first_of_seq(&prod.rhs, &first, LOOKAHEAD_K);
-                    concat_sets(&rhs_first, &nt_follow, LOOKAHEAD_K)
+                    let set = concat_sets(&rhs_first, &nt_follow, LOOKAHEAD_K);
+                    predict(prod, &set);
+                    set
                 })
                 .collect();
 
@@ -1080,8 +1088,22 @@ pub fn normative_ll2_grammar() -> Grammar {
         p("TypeArg", vec![t("eff"), n("EffTypeArg")]),
         p("TypeArg", vec![t("@"), n("IndexArg")]),
         p("TypeArg", vec![n("Type")]),
+        p("TypeArg", vec![n("LabeledRowArg")]),
+        p(
+            "LabeledRowArg",
+            vec![
+                t("LowerIdent"),
+                t(":"),
+                t("UpperIdent"),
+                n("TypeArgsOpt"),
+                n("RowTailOpt"),
+            ],
+        ),
+        p("RowTailOpt", vec![t("|"), t("LowerIdent")]),
+        p("RowTailOpt", vec![]),
         p("EffTypeArg", vec![t("LowerIdent")]),
         p("EffTypeArg", vec![t("["), n("EffRowOpt"), t("]")]),
+        p("IndexArg", vec![t("("), n("Expr"), t(")")]),
         p("IndexArg", vec![t("IntLit")]),
         p("IndexArg", vec![t("LowerIdent")]),
         p("IndexArg", vec![t("UpperIdent")]),
@@ -1505,21 +1527,23 @@ pub fn normative_ll2_grammar() -> Grammar {
         p("BracketPostfixTail", vec![t("?"), n("Expr"), t("]")]),
         p(
             "BracketPostfixTail",
-            vec![
-                t("eff"),
-                n("EffTypeArg"),
-                n("TypeArgListTail"),
-                t("]"),
-                t("("),
-                n("ArgListOpt"),
-                t(")"),
-            ],
+            vec![t("eff"), n("EffTypeArg"), n("GenericCallTail")],
         ),
         p(
             "BracketPostfixTail",
+            vec![t("@"), n("IndexArg"), n("GenericCallTail")],
+        ),
+        p(
+            "BracketPostfixTail",
+            vec![n("PrimType"), n("GenericCallTail")],
+        ),
+        p(
+            "BracketPostfixTail",
+            vec![n("LabeledRowArg"), n("GenericCallTail")],
+        ),
+        p(
+            "GenericCallTail",
             vec![
-                t("@"),
-                n("IndexArg"),
                 n("TypeArgListTail"),
                 t("]"),
                 t("("),
@@ -1732,6 +1756,113 @@ mod tests {
                 .join("\n")
         );
         assert!(report.is_valid_ll2());
+    }
+
+    #[test]
+    fn missing_start_is_not_an_empty_language_certificate() {
+        let report = Grammar {
+            start: START_SYMBOL,
+            productions: Vec::new(),
+        }
+        .verify_ll2();
+        assert_eq!(report.undefined_nonterminals, [START_SYMBOL]);
+        assert!(!report.is_valid_ll2());
+    }
+
+    #[test]
+    fn bracket_predictions_agree_with_the_parser() {
+        use crate::ast::{ExprKind, Item, Statement};
+        use crate::lexer::{TokenKind, lex};
+        use crate::parser::parse;
+        const BRACKET: &str = "BracketPostfixTail";
+        const INDEX: &str = "IndexSel";
+        const LOWER: &str = "LowerIdent";
+        const INTEGER: &str = "IntLit";
+        const EFFECT: &str = "eff";
+        let grammar = normative_ll2_grammar();
+        let mut choices = BTreeMap::new();
+        let report = grammar.analyze(|production, set| {
+            if production.lhs == BRACKET {
+                for pair in set {
+                    assert!(
+                        choices
+                            .insert(pair.clone(), production.rhs[0].clone())
+                            .is_none()
+                    );
+                }
+            }
+        });
+        assert!(report.is_valid_ll2());
+        for (operand, expected) in [
+            ("k", n(INDEX)),
+            ("eff", n(INDEX)),
+            ("r#eff", n(INDEX)),
+            ("1", n(INDEX)),
+            ("eff /* row */ k", t(EFFECT)),
+            ("eff [Log]", t(EFFECT)),
+            ("@k", t("@")),
+            ("@16", t("@")),
+            ("@(k + 1)", t("@")),
+            ("io: Log | k", n("LabeledRowArg")),
+            ("u8", n("PrimType")),
+            ("u64, eff k", n("PrimType")),
+        ] {
+            let source = format!("fn test_case() {{ f[{operand}](x); }}");
+            let (tokens, errors) = lex(&source);
+            assert!(errors.is_empty(), "{source}: {errors:?}");
+            let mut tokens = tokens.iter().filter(|token| !token.kind.trivia());
+            tokens
+                .find(|token| token.kind == TokenKind::LBracket)
+                .unwrap();
+            let pair: Vec<_> = tokens.take(LOOKAHEAD_K).collect();
+            let mut names = Vec::new();
+            for (i, token) in pair.iter().enumerate() {
+                let spelling = &source[token.span.start..token.span.end];
+                let class = match token.kind {
+                    TokenKind::Lower if vesper_core::numeric::is_scalar_name(spelling) => spelling,
+                    TokenKind::Lower => LOWER,
+                    TokenKind::Int => INTEGER,
+                    TokenKind::Eff
+                        if i == 0
+                            && !matches!(pair[1].kind, TokenKind::LBracket | TokenKind::Lower) =>
+                    {
+                        LOWER
+                    }
+                    _ => spelling,
+                };
+                names.push(class);
+            }
+            let selected = choices
+                .iter()
+                .find(|(key, _)| key.0 == names)
+                .map(|(_, value)| value);
+            assert_eq!(selected, Some(&expected), "{source}");
+            let parsed = parse(&source);
+            assert!(
+                parsed.diagnostics.is_empty(),
+                "{source}: {:?}",
+                parsed.diagnostics
+            );
+            let Item::Function(function) = &parsed.module.items[0] else {
+                panic!("{source}")
+            };
+            let ExprKind::Block { statements, .. } = &function.body.as_ref().unwrap().kind else {
+                panic!("{source}")
+            };
+            let Statement::Expr(call) = &statements[0] else {
+                panic!("{source}")
+            };
+            let ExprKind::Call { callee, types, .. } = &call.kind else {
+                panic!("{source}")
+            };
+            let indexed = expected == n(INDEX);
+            assert_eq!(
+                matches!(callee.kind, ExprKind::Index(..)),
+                indexed,
+                "{source}"
+            );
+            assert_eq!(types.is_empty(), indexed, "{source}");
+        }
     }
 
     #[test]

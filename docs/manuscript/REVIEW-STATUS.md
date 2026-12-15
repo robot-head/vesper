@@ -2,6 +2,58 @@
 
 This is a partial response to the review of commit `dab991a3827711198436490c528e021ff3b64eb8`. The manuscript remains a draft, not a validated language standard or security specification. Warnings in the manuscript identify known gaps; they are not substitutes for the missing implementations or proofs.
 
+## Owner review requested for Chapter 1 and the WAL contract (#7802)
+
+Review §§1.1–1.4, the grammar and failure-propagation cross-references,
+§4 field kinds and scalar refinements, the §9.3 theorem, §12 export compatibility, §15.4 scoped access, §15.5 native ABI, the diagnostic examples and the Appendix A.1 evidence table. The transaction uses a
+single slot. A failed flush has definitely written nothing. A successful
+flush closes the slot. The older §9.3 counting model retains committed
+slots. Neither model specifies crash recovery or an indeterminate write.
+
+The following numbers refer to the Chapter 1 review. “Checked” applies to
+the named example, model or editorial change. “Partial” identifies evidence
+that still needs a broader implementation or proof.
+
+| Gap | Status | Evidence and remaining obligation |
+| --- | --- | --- |
+| 25 | Checked | `examples/wal/src/lib.ves` exercises the projected call, consuming methods, CRC, overflow, storage and handled failure. Its entry returns zero only when all seven cases pass. |
+| 26 | Checked | Stage 2 rejects `examples/rejected/error_unwind.ves` with E0402. The gate tests a local owner, an outer owner and a skipped move at a handler join. E0301 remains the loan conflict code. |
+| 27 | Checked | A definite flush failure consumes the transaction through abort, releases its page and recycles the batch. |
+| 28 | Checked | The maximum count aborts before flush. The previous value increments successfully. `SingleSlot.append_contract` states the increment over natural numbers. |
+| 29 | Checked | Only the successful branch publishes index and count. Every modeled error preserves both. |
+| 30 | Checked | Publication verification matches the §1.4 listing to its source, extracts Lean afresh and audits `emitted_append`, `emitted_handler` and `emitted_examples` in `examples/wal/WalCorrespondence.lean`. This proves the model agrees with the generated Lean for the transaction. Machine-code correspondence remains part of gaps 18 and 24. |
+| 1 | Partial | `MetatheoryUnified.aggregate_le_iff` covers arbitrary lists of variants and fields. `inherited_restrictions` covers finite paths through a stable graph. The modal checker propagates alias restrictions. Prove the correspondence between source kinding, the fixed point and every crossing. |
+| 2 | Partial | `TypedPlaceRefinements.value_lenses_disjoint` covers field paths. Stage 2 follows transitive branch comparisons between immutable parameters. `ScopedMemory.split_access` and `joined_order` cover ordered intervals and common consequences of both predecessors. Relate every source loan and control-flow join to actual byte offsets and machine bounds. |
+| 3 | Partial | Stage 2 checks sibling access for scoped literals with explicit returns. `ScopedMemory.covered` and `serializable` cover arbitrary interleavings of two finite byte traces. Establish that each backend preserves access coverage and independence through layout, lowering and scheduling. |
+| 4 | Partial | `HandlerGrades.evaluator_matches_cps` covers finite one-shot clauses. Extend to arbitrary captures, handler state and scheduler cancellation. |
+| 5 | Partial | `HandlerEvidence.lexical_load`, `spill_round_trip` and `unwound_rejected` cover the slot model. The native prototype validates Clock at each required depth. Check the actual allocation, aliasing and unwind sequences on each target. |
+| 6 | Partial | Sundance now constrains repeated calls on jointly reachable paths for direct, deterministic scalar expressions. `GroundCalls.reduction_exact` proves the finite congruence rule. `vesper-core` tests candidate filtering at joins with a query budget. The source checker still needs general qualifier inference and a proof of its encoding. |
+| 7 | Partial | `TypedPlaceRefinements.swap_refinement_and_ownership` covers disjoint swaps. `StrongUpdate.Graph` covers fresh allocation, pointer replacement and incoming dependencies. Derive those obligations from dependent source calls and connect permissions to the heap model. |
+| 8 | Partial | `OperationalGhostBridge.erasure_trace_equivalence` covers checked annotations. Extend through source checking and machine lowering. |
+| 9 | Partial | The handler and place models cover specific translations. Relate the general extractor output to accepted source programs. |
+| 10 | Partial | `HandlerGrades.fuse_arena` proves the guarded tail-handler rewrite. `unguarded_fusion_changes_result` refutes its unconditional version. Bind the witnesses to emitted rewrites including alignment and finite addresses. |
+| 11 | Checked | §1.1 links each research stream to a primary publication or language manual and identifies the borrowed idea. |
+| 12 | Partial | The native recovery test keeps the worker live through final completion. `FiberLease.barrier_ready` proves the modeled terminal ticket condition. Connect generated cleanup for all return, failure and cancellation edges. |
+| 13 | Partial | `FiberLease.cancellation_preserves_publication` covers private drafts and cleanup that parks again. Prove or enforce the invariant at all accepted suspension sites, including aliases into mutable state. |
+| 14 | Checked | `nested_projections_through_an_inferred_callback` runs a closure forwarding a projected receiver to a method. The disjoint call returns 42. Sharing the overlapping metrics record is E0301. |
+| 15 | Partial | `AnvilIntegrationSafety.transitive_confinement` proves the modeled grant and delegation checks for finite paths. Establish one authority boundary through transitive builds, macros, editor invocations and execution. |
+| 16 | Checked | §1.2 distinguishes forgetting, panicking destructors, pinning, borrow splitting and the extraction strategy of Aeneas. |
+| 17 | Checked | §1.3 states the terminal-run and result restrictions of Theorem 2 and distinguishes returned obligations. |
+| 18 | Partial | Stage 2 follows declared linear types through nested records, rejects discarded temporaries, wildcard losses and live overwrites, and accepts replacement after consumption. Generate and check the typing and execution evidence needed to apply exhaustion to compiled programs, including captures and partial moves. |
+| 19 | Checked | §§1.3–1.4 distinguish an owned obligation, a stationary borrow, a locally caught failure and a typed reaper. |
+| 20 | Partial | `FiberLease.stable_lease` and `reading_requires_completion` cover abstract runs. Native tests check fixed reservation, worker affinity, one-shot resumption and recovery. Connect the model to the actual per-target switches and driver completions. |
+| 21 | Partial | The verifier computes each fixed point to convergence and rejects missing starts. Twelve bracket forms agree with the Rust parser and self-hosted AST. Establish equivalence over the full grammar, including error recovery and contextual tokens. |
+| 22 | Partial | Forge rejects a transitive Log operation when either permission is absent. Connect this declarative check to component execution, host imports and resource limits. |
+| 23 | Partial | The Loom worklist test checks both ancestors and the root edge when only the leaf declares Net. `ReleaseContract.ceiling_exact` covers closed rows. `semver::abi::export_compatible` checks a supplied export and `client_transport` preserves identity-indexed cost predicates. Generate authenticated target layouts and model identities from builds, check coverage at release and prove correspondence to the emitted ABI. |
+| 24 | Partial | `aspect manuscript wal-evidence` checks a supplied core Wasm candidate against a fresh build, runs it and replays the WAL proofs with required generated dependencies. Extend to all release artifacts and prove executable refinement for the actual compiler. |
+
+Run the three Chapter 1 regressions with
+`cargo test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- chapter_one_wal_exits_preserve_ownership result_propagation_stops_at_the_matching_handler nested_projections_through_an_inferred_callback`.
+The tests build the current compiler from the seed. Running the frozen seed
+alone misses the new E0402 check. For independent kernel replay, use the
+helper in `tools/proof-audit` on `WalSafety`, `HandlerGrades` and `AnvilIntegrationSafety` with the
+standard axiom policy.
+
 ## Owner review requested for Lean listing synchronization
 
 Review the source citations, declaration signatures, and proof-scope wording in
@@ -72,7 +124,7 @@ Chapter 39 reference for Z-Set compaction.
 Chapter 11 states both round trips for the canonical command-line codec.
 Review the canonical input domain and the separate host cleanup assumption.
 
-Review the Chapter 9 distinction between the proposed WAL extraction and
+Review the Chapter 9 distinction between the checked single-slot extraction and
 the checked reference storage model. The independent checker excludes
 opposite verdicts on the same supported query. The separate Lean wrapper
 requires independently supplied Boolean formulas and labels. Insertion
@@ -257,7 +309,7 @@ Flux's ingestion tests cover bounded pull batches, a preserved source tail, prod
 - REPO-01: Use `.ves` for source modules and identify `.vsys` bindings.
 - REPO-03 and REPO-04: Remove the stale fixed workspace manifest and proposed CLI inventory; point to Cargo metadata and the actual CLI help. Other illustrative code and crate references still require an implementation-by-implementation audit.
 - TYPE-01 and TYPE-02: Correct the displayed ADT field-mode join and restrict contraction of exclusive loans; bind destructured fields at their intrinsic kinds after consuming the aggregate. `lean/MetatheoryAppendix.lean` now joins effective field floors and proves their preservation, including the scalar `@@ linear` counterexample. `lean/VesperUnifiedTypeTheory.lean` proves that exclusive permissions cannot be duplicated by its place-splitting relation while shared linear views can split. The host checker, parser, four-axis helper, generic `mode_cross` kinding, LSP kind calculation, and self-hosted checker now distinguish omitted annotations from explicit floors. These changes do not constitute a complete language soundness proof.
-- TYPE-03: `lean/StrongUpdate.lean` proves Hoare soundness for assignment, sequencing, and branches over scalar stores and aliased integer heap fields. The finite heap command language also proves evaluation existence and total correctness. The computed postcondition describes exactly the reachable post-states, with snapshots applied to path facts and dependent sibling predicates together. Alias regression theorems reject stale facts under another name for the same location. `lean/RefinementPlaces.lean` proves that this contract coincides with and is preserved by the effect extractor model's lawful lens `patch`, including composed projections. The new `TypedPlaceRefinements` bridge also connects typed linear-payload updates to the actual mutable-place calculus, preserving borrow invariants and resource balance when the old payload is retained. Its simultaneous-update proof requires physical disjointness, connects to the actual swap transition, and preserves every handle identity and freshness without external replacement resources. Allocation, pointer-valued heap fields, dependent source typing, and a production extraction-refinement proof remain open.
+- TYPE-03: `lean/StrongUpdate.lean` proves Hoare soundness for assignment, sequencing, and branches over scalar stores and aliased integer heap fields. The finite heap command language also proves evaluation existence and total correctness. The computed postcondition describes exactly the reachable post-states, with snapshots applied to path facts and dependent sibling predicates together. Alias regression theorems reject stale facts under another name for the same location. `lean/RefinementPlaces.lean` proves that this contract coincides with and is preserved by the effect extractor model's lawful lens `patch`, including composed projections. The new `TypedPlaceRefinements` bridge also connects typed linear-payload updates to the actual mutable-place calculus, preserving borrow invariants and resource balance when the old payload is retained. Its simultaneous-update proof requires physical disjointness, connects to the actual swap transition, and preserves every handle identity and freshness without external replacement resources. `StrongUpdate.Graph` checks allocation and pointer fields for a separate graph model. Integration with linear payloads, dependent source typing and the production extractor remains open.
 - TYPE-05: The upstream ghost-context helper now demotes runtime bindings to shared observations without changing modes, excludes uninitialized outputs, checks presence on owned consumption and closure capture, rejects ghost effects through its use API, and refuses erasure with live ghost obligations. Permission splitting and LIFO admission agree with the other context helper. This does not establish source-level total purity, observation lifetimes, or full erasure.
 - TYPE-06 and TYPE-07: The projected-call schema now carries declared result presence/mode and a normal-return state transition; the displayed ungraded handler rule includes state-frame and lexical-escape premises. The perform rule also preserves declared argument/result modes. `HandlerGrades.lean` now proves a bounded additive one-shot handler budget and its correspondence to the existing CPS encoding; checked Rust arithmetic implements the budget formula. Full dependent-heap calls, source grade inference, and integration with linear handler state remain open.
 - TYPE-08: The core clock helper now rejects linear delayed payloads, ghost forcing without clock quantification, noncopy recursive captures, and nonempty/open effect rows. Quotient declaration admission requires exactly one status for every independently inventoried export and rejects duplicate or unrelated proofs. `ClockQuotientSafety.lean` proves the clock-indexed logical forcing rule and quotient observation/update lifting with actual congruence certificates. Caller-supplied Rust flags remain bookkeeping; source elaboration and binding certificates to implementation bodies remain open.
@@ -295,7 +347,7 @@ The executable range and guarded checkers establish operand facts at reachable r
 ## Still open or only cautioned
 
 - REPO-02: The source checker validates cited declaration signatures and replays cited proof artifacts. Prose claims still require owner review.
-- GRAM-01–06: Design and implement a complete unambiguous grammar and parser tests for manuscript examples. The draft now acknowledges its ambiguity; it is not a normative grammar.
+- GRAM-01–06: The encoded §2.2 grammar passes its LL(2) conflict check. Verify agreement with the published productions and the production parser on manuscript examples.
 - TYPE-03–10: Integrate the heap-field havoc/lens, capsule admission, ghost, handler, and place results into a single calculus with dependent heap updates, graded effects, guarded proof recursion, quotients, ordered contexts, solver limits, and SemVer/ABI/model-brand rules. Existing stateful-handler and borrowing safety proofs cover their separate operational models; explanatory cautions do not establish the combined system.
 - COMP-01–05: Rework phase ordering and extraction; build and audit a complete proof-admission gate; substantiate DDC, rewrite witnesses, macro provenance, FFI authority, and operational proofs. A zero-`sorryAx` count alone is insufficient.
 - SYS-01–06: Implement and verify DMA cancellation and stack lifetime handling, region escape and rewind safety, native-code isolation, snapshot transport teardown, attestation and constant-time protections, and the remaining hardware, alignment, SIMD, SMP, and eBPF requirements. The added warnings do not implement these controls.
@@ -303,7 +355,7 @@ The executable range and guarded checkers establish operand facts at reachable r
 - PUB-01: Split the publication scope and fix code tags. The strengthened publication checks do not validate technical claims.
 - Bibliography and standards: Complete the review's source-by-source corrections and independently validate the links and claims. The Lean macro paper and SafeFFI links have been corrected.
 
-The checked-in PDF was rebuilt from the revised draft. `VALIDATION.md` describes publication checks only; it does not resolve the open technical issues above.
+The published PDF predates the Chapter 1 review draft. `VALIDATION.md` records the checks for each edition.
 
 ## Continuation-fission chapter
 

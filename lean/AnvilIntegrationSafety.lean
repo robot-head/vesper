@@ -29,6 +29,59 @@ def CapabilitySubset (production published : Array (Array UInt8)) : Prop :=
   ∀ (index : Nat) (name : Array UInt8), published[index]? = some name →
     ∃ source : Nat, production[source]? = some name
 
+-- §§1.3 and 7.4. Each macro's emitted effects must fit both its grant
+-- and its caller's ceiling. A downstream tool may receive fewer rights.
+-- Names here are the exact bytes supplied by the policy decoder.
+abbrev Caps := Array (Array UInt8)
+
+def permits (ceiling requested : Caps) : Bool :=
+  requested.all fun name => ceiling.contains name
+
+theorem permits_iff (ceiling requested : Caps) :
+    permits ceiling requested = true ↔ CapabilitySubset ceiling requested := by
+  simp only [permits, Array.all_eq_true, Array.contains_iff_mem, CapabilitySubset]
+  constructor
+  · intro ok i name found
+    obtain ⟨bound, rfl⟩ := Array.getElem?_eq_some_iff.mp found
+    exact Array.mem_iff_getElem?.mp (ok i bound)
+  · intro ok i bound
+    exact Array.mem_iff_getElem?.mpr (ok i _ (Array.getElem?_eq_getElem bound))
+
+structure Expansion where
+  grant : Caps
+  emitted : Caps
+  child : Caps
+
+def admitPath (caller : Caps) : List Expansion → Bool
+  | [] => true
+  | step :: rest =>
+    permits step.grant step.emitted && permits caller step.emitted &&
+      permits caller step.child && admitPath step.child rest
+
+theorem transitive_confinement (steps : List Expansion) (caller : Caps)
+    (ok : admitPath caller steps = true) :
+    ∀ step ∈ steps, CapabilitySubset step.grant step.emitted ∧
+      CapabilitySubset caller step.emitted ∧ CapabilitySubset caller step.child := by
+  induction steps generalizing caller with
+  | nil => simp
+  | cons head rest ih =>
+    simp only [admitPath, Bool.and_eq_true, permits_iff] at ok
+    obtain ⟨⟨⟨granted, within⟩, child⟩, tail⟩ := ok
+    have lift (caps : Caps) (h : CapabilitySubset head.child caps) :
+        CapabilitySubset caller caps := by
+      intro i name found
+      obtain ⟨j, hit⟩ := h i name found
+      exact child j name hit
+    intro step mem
+    rcases List.mem_cons.mp mem with rfl | later
+    · exact ⟨granted, within, child⟩
+    · obtain ⟨grant, emits, passes⟩ := ih _ tail step later
+      exact ⟨grant, lift _ emits, lift _ passes⟩
+
+theorem empty_grant_blocks_emission (caller : Caps) (name : Array UInt8) :
+    admitPath caller [⟨#[], #[name], #[]⟩] = false := by
+  simp [admitPath, permits]
+
 inductive Resource where
   | process (id : Nat)
   | container (id : Nat)

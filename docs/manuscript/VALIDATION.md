@@ -2,6 +2,95 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 review draft (#7802)
+
+The owner review draft compiles to 302 pages with Typst 0.15.1 and bundled
+fonts. QPDF found no syntax or stream encoding errors. The manuscript
+fixture tests passed. The draft has 375 bookmarks, 776 links and eight
+embedded fonts. Extraction preserved 206 code blocks. The Appendix A.1
+matrix resolved 130 distinct theorem references. The published PDF and publication receipts still
+describe the preceding edition. Full publication verification is pending.
+
+Lean 4.35.0 checked the changed modules. The repository's independent
+kernel helper replayed the following forty-eight results with only standard
+axioms in their reported dependencies.
+
+- `WalSafety.SingleSlot` covers `append_contract` and `crc_correspondence`.
+- `WalSafety.SingleSlot` also covers `emitted_append`, `emitted_handler`
+  and `emitted_examples` against the newly extracted `WalExtracted` module.
+- `HandlerGrades` covers `fuse_arena` and `unguarded_fusion_changes_result`.
+- `AnvilIntegrationSafety` covers `permits_iff`, `transitive_confinement`
+  and `empty_grant_blocks_emission`.
+- `HandlerEvidence` covers `depth_in_bounds`, `lexical_load`, `untouched`,
+  `spill_round_trip` and `unwound_rejected`.
+- `MetatheoryUnified` covers `join_le_iff`, `aggregate_le_iff`,
+  `inherited_restrictions` and `ordered_dependency_rejected`.
+- `StrongUpdate.Graph` covers `update_iff`, `allocate`, `redirect_valid`
+  and `incoming_required`.
+- `ScopedMemory` covers `separate_bytes`, `diamond`, `covered`, `commute`
+  `serializable`, `path_order`, `joined_order` and `split_access`.
+- `ReleaseContract` covers `least_closed`, `ceiling_exact`, `upgrade_chain`,
+  `client_transport` and `distinct_brand_rejected`.
+- `GroundCalls` covers `congruence`, `extend` and `reduction_exact`.
+- `FiberLease` covers `stable_lease`, `publication_safe`,
+  `cancellation_preserves_publication`, `reading_requires_completion`,
+  `no_resume_after_exit`, `stale_completion`, `repeated_completion`,
+  `barrier_exact` and `barrier_ready`.
+
+All seven selected `wasm_seed_package_io` tests passed with the pinned seed.
+The syntax library and grammar suites passed 61 tests. Twelve bracket
+predictions matched the Rust parser and the self-hosted AST probe.
+
+Two transitive slice comparisons ran and returned 42. Reversed, cyclic,
+shadowed and out-of-branch controls all returned E0301.
+
+Stage 2 rebuilt itself byte-for-byte. For scoped siblings, the ordinary,
+explicit final return and conditional return cases produced E0301 on a
+conflict and returned 42 on disjoint fields.
+
+Stage 2 Wasm probes for the ownership gate rejected eleven losses with
+E0302 and ran five valid programs returning 42. The loss cases include
+a two-level wrapper, wildcard patterns and writes to live owners. The
+WAL entry returned zero. These are executions of test programs. The
+general source-to-machine proof remains open.
+
+Thirteen supplied export comparisons covered target signatures, field order,
+model identity, size, alignment, offsets and grade changes. The Loom solver
+detected a leaf's Net requirement at both ancestors and at the root edge.
+
+Seven modal graph cases checked direct and aliased fields, alias chains,
+application of generic aliases and parameter shadowing.
+
+A Stage 2 probe called `prove_module` on seven scalar programs. Three
+equal-input cases verified. All four negative controls returned
+`FailedProof`, including calls on an unconstrained branch and a change
+to the second argument. The `vesper-core` suite passed, including checks
+for inconsistent mutable assumptions and exhausted join budgets.
+
+The Linux x86-64 `vesper-fiber-abi` test suite passed, including the
+two mismatched event tests and recovery with an outstanding escrow ticket.
+The other native targets have not been run for this change.
+
+To check a proposed WAL core Wasm artifact, run the following task with
+paths to the trusted tools and the candidate. Supply ordinary Wasm files
+for the Stage 2 compiler and CLI.
+
+```text
+aspect manuscript wal-evidence -- WASMTIME STAGE2.wasm CLI.wasm LEAN CANDIDATE.wasm
+```
+
+The task builds the isolated package, compares the candidate digest,
+runs the fresh module and extracts Lean from the same sources. It replays
+the two model results and three correspondence results, checks their
+axioms and requires the expected generated definitions in the theorem
+dependencies. Its JSON records the SHA-256 digests and theorem inventory.
+The candidate passed and substitution of a different runnable module
+failed at the digest comparison. The compiler and extractor are trusted inputs. Matching bytes and passing
+the examples do not prove the compiler correct.
+
+All names are under `Vesper`. The [review record](REVIEW-STATUS.md)
+distinguishes these model checks from executable correspondence.
+
 ## Section 19.7 and Appendix B.7 publication
 
 The rebuilt PDF has 302 pages, 375 bookmarks, 775 links and eight embedded

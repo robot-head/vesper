@@ -136,159 +136,163 @@ Vesper explores how ownership modes, lexical borrowing, effects, and proof extra
 === 1.1 Scholarly Foundations in Systems Language Design
 <ch-1-1>
 
-Six research streams inform the calculus and compiler pipeline:
+Six research streams inform the calculus and compiler pipeline. Each row identifies an idea from the literature and the design decision it motivates.
 
 #figure(
   table(
-    columns: (23%, 24%, 53%),
+    columns: (22%, 25%, 53%),
     align: (left, left, left),
-    table.header([*Research Stream*], [*Representative Work*], [*Mechanism Informing the Vesper Design*]),
-    [*Modal & Substructural Ownership*],
-    [OxCaml Mode Crossing (ICFP 2026); _Data Race Freedom à la Mode_ (POPL 2025); _Ordered Adjoint Logic_ (IJCAR 2026)],
-    [Replaces syntactic lifetime annotations with orthogonal modal axes (`copy`/`affine`/`linear`, `portable`/`pinned`, `uncontended`/`contended`, `unordered`/`lifo`) and automatic structural mode strengthening.],
-    [*Mutable Value Semantics & PCGs*],
-    [Hylo & MVS (IWACO 2026); _Tree Borrows_ (PLDI 2025); _Place Capability Graphs_ & Verified Polonius (2026)],
-    [Enforces zero-GC, zero-ARC alias-XOR-mutability through second-class parameter projections (`in`, `inout`, `out`, `sink`) over trie-structured field trees and disjoint slice intervals.],
-    [*One-Shot Lexical Effects*],
-    [_Affect_ (POPL 2025); _Selection Monad_ (PLDI 2025); Lexical Effect Capabilities (OOPSLA 2025)],
-    [Reconciles algebraic effect handlers with linear ownership by bounding continuations to one-shot resumptions (`affine` or `linear`) and lowering handlers via register evidence-passing.],
-    [*Decidable Liquid Refinements*],
-    [_Flux_ Liquid Types (POPL 2025); RefinedRust 2.0 (OOPSLA 2026); Quantitative Type Theory (`@0`)],
-    [Unifies SMT-decidable Horn refinements (`QF_LIA` + `QF_BV` + `QF_UF`) with `@0` ghost tokens and prophecy-free strong updates (`~>`) on exclusive `inout` and `out` places.],
-    [*Prophecy-Free Proof Extraction*],
-    [Charon + Aeneas & Hax (#link("https://arxiv.org/abs/2605.30106")[CAV/AIMACS 2026]); #link("https://drops.dagstuhl.de/storage/00lipics/lipics-vol384-types2025/LIPIcs.TYPES.2025.2/LIPIcs.TYPES.2025.2.pdf")[Lean4Lean] (TYPES 2025); #link("https://eprint.iacr.org/2026/899")[VCVio] (2026)],
-    [Models admitted mutable and effectful code in Lean 4 using state tuples and Freer Interaction Trees (`EffM`).],
-    [*Effectful Equality Saturation*],
-    [_Effectful E-Graphs_ / `eggcc` (OOPSLA 2026); `egglog` Datalog Saturation],
-    [Threads state and capability tokens through e-graphs (`packages/vesper-egraph`) to fuse tail-resumptive handlers, elide proven arena bounds, and emit checkable equational rewrite witnesses.],
+    table.header([*Research stream*], [*Source*], [*Application in Vesper*]),
+    [Modal ownership],
+    [#link("https://oxcaml.org/documentation/modes/intro/")[OxCaml modes]],
+    [Separate usage, portability, contention and release order. Structural strengthening must respect field floors and any evidence required for isolation.],
+    [Mutable value semantics],
+    [#link("https://doi.org/10.1145/3735592")[_Tree Borrows_]],
+    [Track access to places. Vesper checks field paths and intervals at calls. Tree Borrows describes a dynamic aliasing model for Rust.],
+    [Lexical effects],
+    [#link("https://doi.org/10.1145/3704841")[_Affect_]],
+    [Restrict reuse of captured continuations. An affine continuation can be discarded, so its capture must also be safe to discard.],
+    [Liquid refinements],
+    [#link("https://doi.org/10.1145/3591283")[_Flux: Liquid Types for Rust_]],
+    [Use ownership facts to justify strong updates. A solver must establish the relevant path and alias premises before an old fact can be replaced.],
+    [Functional extraction],
+    [#link("https://doi.org/10.1145/3547647")[_Aeneas_]],
+    [Represent changed state in the function result. Second-class projections let a caller recover the updated place at the call boundary.],
+    [Equality saturation],
+    [#link("https://doi.org/10.1145/3434304")[_egg_]],
+    [Require evidence that a rewrite preserves observations. Removing an expression can remove an overflow failure even when its numerical result is unused.],
   ),
   kind: table,
 )
 
-Three technical results from this literature shape the core calculus:
+Three distinctions matter when applying these ideas.
 
-- _Tree Borrows_ (Villani, Hostert, Dreyer, and Jung, PLDI 2025) and _Place Capability Graphs_ track fine-grained field-path exclusivity over a place hierarchy without adding region variables to surface types. OxCaml's _Mode Crossing_ (ICFP 2026) strengthens modal bounds automatically from concrete component types without extra trait constraints.
-- Multi-shot algebraic effect handlers break linear ownership because invoking a captured continuation twice duplicates unique resources held on the suspended stack. _Affect: An Affine Type and Effect System_ (van Rooij and Krebbers, POPL 2025; see the #link("https://iris-project.org/pdfs/2025-popl-affect.pdf")[paper] and #link("https://www.youtube.com/watch?v=ftxm1NTmd_U")[presentation]) avoids that conflict by typing delimited continuations in the same substructural lattice as values.
-- Second-class mutable projections terminate at call return and never alias, so mutable systems code extracts directly to functional Lean 4 (`bv_decide`, `omega`, `grind`) without separation-logic frame boilerplate.
+- A field path identifies a location. To write through it, the checker also needs exclusive permission. Shared reads can overlap. For slices with unknown endpoints, the caller must establish disjointness before two exclusive loans can coexist.
+- Resuming a continuation twice could duplicate an owner. Resuming it zero times could lose one. A linear continuation rules out both outcomes in the typed model. Compiling it with register evidence requires a separate argument about captured frames, dispatch and unwind.
+- A quantifier-free verification condition in a supported logic can be decided without solving arbitrary invariant inference. A strong update must invalidate stale facts through aliases. An erased `@0` permission must have no observable influence on execution. Neither obligation follows from a successful arithmetic query.
 
 === 1.2 Structural Limitations of Prior Affine Systems Languages
 <ch-1-2>
 
-Affine destructors and first-class lifetime-indexed references introduce five recurring tradeoffs in systems code:
+Consider a log writer that owns a buffer until the device finishes reading it. Five design choices determine where the writer must supply evidence.
 
-+ In a purely affine type system, `mem::forget` is safe and implicit scope cleanup (`Drop`) is synchronous and infallible. The type system cannot require that a write-ahead log transaction be committed, an `io_uring` DMA buffer be harvested, a QUIC AEAD nonce ticket be retired, or a confidential-VM snapshot be reseeded on every control-flow and error path.
-+ Poll-based coroutine state machines split APIs into incompatible synchronous and `async` worlds. They require `Pin` wrappers to stabilize self-referential borrows across suspension points, and they silently drop partially mutated state when racing branches cancel a future at an arbitrary yield point.
-+ Reifying borrows as first-class pointer types (`&'a T`, `&'a mut T`) spreads lifetime parameters across structs, traits, closures, and parser combinators. A `&mut self` receiver borrow also blocks callers from reading sibling immutable fields.
-+ Giving transitive dependencies, procedural macros, and imperative build scripts ambient access to filesystem, network, clock, and global heap APIs turns routine package upgrades and editor workspace loads into supply-chain execution vectors.
-+ Extracting code with stored or returned `&'a mut T` pointers into a theorem prover requires reconstructing loan graphs and synthesizing backward prophecy functions to resolve deferred mutations when lifetimes expire.
++ *Finalization.* Rust permits #link("https://doc.rust-lang.org/std/mem/fn.forget.html")[forgetting a value]. A destructor has no ordinary error result and can panic. A consuming method can report an error, but even a call made exactly once needs a storage contract to establish completion.
++ *Suspension.* A self-referential future may require #link("https://doc.rust-lang.org/std/pin/")[pinning]. Dropping a pending future can leave earlier writes visible. A safe cancellation point needs either a restored invariant or a new owner responsible for completion.
++ *Borrowing.* Rust supports #link("https://doc.rust-lang.org/nomicon/borrow-splitting.html")[disjoint field borrows]. A method borrowing the entire receiver may hide that split from its caller. A projected parameter exposes the fields the method needs.
++ *Build authority.* An unrestricted build script can exercise the host process's permissions. A package ceiling must constrain transitive tools, generated code and editor invocations as well as the final executable.
++ *Extraction.* A returned mutable reference can delay the point at which an update becomes visible to its original owner. Aeneas uses backward functions to express such updates. Vesper's second-class projections restrict which borrows can escape, making that point explicit for supported calls.
 
 === 1.3 Core Architectural Pillars of Vesper
 <ch-1-3>
 
-The table below contrasts the lifetime/affine baseline with Vesper's design targets across six systems dimensions:
+The following contracts distinguish language requirements from the evidence currently available. Appendix A gives the premises of the mechanized results.
 
 #figure(
   table(
-    columns: (22%, 36%, 42%),
+    columns: (21%, 38%, 41%),
     align: (left, left, left),
-    table.header([*Systems Dimension*], [*Lifetime / Affine Baseline*], [*Normative Vesper Guarantee*]),
-    [*Resource Finalization*],
-    [Affine only; `Drop` is synchronous and infallible; obligations can be leaked or forgotten.],
-    [True `linear` usage axis: *Theorem 2* enforces exact-once consumption across all normal, `Fail`, and `Cancel` paths; cleanup is an ordinary effectful `sink` function.],
-    [*Borrowing & Aliasing*],
-    [First-class `&'a T` and `&'a mut T` propagate lifetime bounds through types, traits, and closures.],
-    [Second-class `in` / `inout` / `out` / `sink` projections over disjoint field trees (`inout x.{a, b.c}`) and verified slice ranges (`out buf[0..k]`) with zero lifetimes.],
-    [*Concurrency & Cancel Safety*],
-    [Colored `async fn`, `Pin` state machines, `Send`/`Sync` trait bounds, and cancel-unsafe `select!`.],
-    [Colorless `eff [...]` capabilities on pooled Zero-`Pin` fiber stacks; `[T-Let]` statically rejects `Fail` or `Cancel` while any `linear` obligation is live.],
-    [*Refinements & Ghost State*],
-    [Runtime bounds checks and `RefCell`/index panics; separate verification DSLs.],
-    [Decidable liquid refinements (`{ v: T | phi }`), `@0` ghost linear permissions (`0` runtime bits), and strong `~>` updates on `inout` and `out` places.],
-    [*Syntax & Metaprogramming*],
-    [`<T>` angle-bracket ambiguity (`::<T>` turbofish) and unsandboxed host `proc_macro` / `build.rs` code.],
-    [Deterministic LL(2) `[T]` square-bracket generics and fuel-metered `wasm32-wasip2` Wasmtime sandboxes governed by `[T-MacroConfinement]`.],
-    [*Supply Chain & Proofs*],
-    [Ambient `fs`/`net`/`GlobalAlloc` authority, manual SemVer, and prophecy-heavy proof extraction.],
-    [`Loom.toml` `capability_ceiling` (`Alloc` is explicit), `mif:blake3` SemVer solver, and 1-to-1 Lean 4 `.olean` proof certificates (`0 sorryAx`).],
+    table.header([*Dimension*], [*Design requirement*], [*Evidence and limits*]),
+    [Resource finalization],
+    [Discharge each owned linear obligation or transfer it in a permitted result.],
+    [Theorem 2 covers typed terminal runs with a copy result and no exposed user effects. The open model accounts for returned owners separately. Neither proves termination or device completion.],
+    [Borrowing and aliasing],
+    [Check `in`, `inout`, `out` and `sink` against initialized, disjoint places where exclusivity is required.],
+    [The frame model covers copy reads, ownership transfer and output initialization. General slice typing, source correspondence and race freedom across backends remain open.],
+    [Concurrency and cancellation],
+    [Under `[T-Let]`, an abortable effect cannot abandon an unprotected owned linear value. A stationary borrow leaves ownership with its caller.],
+    [A typed reaper can take responsibility on an abort edge (§6.3). The proof of a guard transition assumes its premises. Pooled fiber migration, cancellation and physical completion require runtime evidence.],
+    [Refinements and ghosts],
+    [Prove the transition `~>` on exclusive updates and erase proof-only state.],
+    [The models cover selected heap updates and ghost steps. Allocation, general dependent calls and erasure through machine code require additional proofs.],
+    [Syntax and macros],
+    [Use two-token lookahead for the encoded grammar and confine macro execution and emitted effects.],
+    [§2.2 checks grammar conflicts. Parser correspondence and end-to-end confinement require separate checks. Fuel bounds execution work alone.],
+    [Supply chain and proofs],
+    [Restrict authority through `capability_ceiling`, compare interfaces and bind Lean proofs to the code they describe.],
+    [A `mif:blake3` digest identifies bytes. §9.4 describes replay and axiom checks. ABI compatibility, proof transport and executable correspondence need their own evidence.],
   ),
   kind: table,
 )
 
+For example, `lean/RewriteWitness.lean` requires totality to simplify checked multiplication by zero. In `lean/HandlerGrades.lean`, `fuse_arena` proves that a tail-resuming handler for byte allocations can use direct cursor updates when the initial cursor plus the grade fits the arena. The grade covers every possible returned offset. The proof preserves the result or abort, final cursor and charged work. Without the bound, an exhausted arena can skip a continuation that the fused code would run. Applying this result to emitted code still requires evidence about alignment, machine-width arithmetic and the chosen handler.
+
 === 1.4 Canonical Walkthrough: Linear Transactions and Disjoint Projections
 <ch-1-4>
 
-In the module below, `linear struct` enforces exact-once consumption, `sink self` makes cleanup an ordinary effectful method, `inout broker.{index, metrics}` projects disjoint mutable fields, and `[T-Let]` enforces cancel safety with no lifetime annotations or `Pin` wrappers:
+A writer must release its pinned page whether a batch is corrupt, the counter is full, the flush fails, or the write succeeds. The executable in `examples/wal/src/lib.ves` models a single slot and one byte per batch. Its `Storage` record exposes each cleanup action for testing. A failed flush means the write definitely did not commit. A device with an uncertain outcome would need a recovery protocol before retry.
+
+`begin_txn` reserves the configured slot and pins a page. The resulting `linear struct WriteTxn` owns a linear `BufferPoolSlice`. Both `abort` and `commit` take `sink self`. On a failed flush, `commit` calls `abort` before returning the error. On success it records the flush, closes the slot, releases the page and returns the slot number. Neither path can leave through `Fail` with the page still owned.
 
 ```rust
-// A `linear` struct cannot go out of scope implicitly or be forgotten on any branch.
-linear struct WriteTxn {
-    wal_slot: u64,
-    dirty_pages: BufferPoolSlice,
-}
-
-impl WriteTxn {
-    // Cleanup is an ordinary consuming (`sink self`) method performing `Storage` and `Fail`:
-    pub fn commit(sink self) -> CommitReceipt eff [Storage, Fail[IoError]] {
-        let WriteTxn { wal_slot, dirty_pages } = self; // Linear destructuring discharges `self`
-        Storage::flush_wal(wal_slot, in dirty_pages)?;
-        Storage::release_slice(sink dirty_pages);
-        CommitReceipt { wal_slot }
-    }
-
-    pub fn abort(sink self) -> Unit eff [Storage] {
-        let WriteTxn { wal_slot, dirty_pages } = self;
-        Storage::discard_wal(wal_slot);
-        Storage::release_slice(sink dirty_pages);
-    }
-}
-
-// Mutates ONLY `broker.index` and `broker.metrics`; caller retains shared `in broker.config`!
-pub fn append_batch(
+fn append_batch(
     inout broker.{index, metrics}: Broker,
-    in config: BrokerConfig,
-    sink batch: RecordBatch,
-) -> CommitReceipt eff [Storage, Fail[IoError]] {
-    let tx: WriteTxn = Storage::begin_txn(config.max_batch_bytes);
-
-    // Writing `validate_crc(in batch)?;` here is rejected at compile time (E0301):
-    // `Fail` has resumption guarantee `affine`, and `[T-Let]` forbids `linear <= affine`.
-    match validate_crc(in batch) {
-        Ok(()) => {
-            broker.index.insert_in_place(sink batch);
-            broker.metrics.batches_written += 1;
-            tx.commit() // Consumed on the success branch
-        }
-        Err(err) => {
-            Storage::recycle_batch(sink batch);
-            tx.abort(); // Consumed on the error branch before raising `Fail`
-            Fail::raise(err)
+    in config: u64,
+    inout store: Storage,
+    sink batch: RecordBatch
+) -> Result[u64, IoError] {
+    let tx = begin_txn(inout store, config);
+    if !validate_crc(in batch) {
+        recycle_batch(inout store, sink batch);
+        tx.abort(inout store.binding);
+        Err(IoError::BadCrc)
+    } else if broker.metrics == max_count() {
+        recycle_batch(inout store, sink batch);
+        tx.abort(inout store.binding);
+        Err(IoError::Overflow)
+    } else {
+        match tx.commit(inout store.binding, inout store.flushed, in store.fail_flush) {
+            Err(err) => {
+                recycle_batch(inout store, sink batch);
+                Err(err)
+            },
+            Ok(slot) => {
+                broker.index = widen_u64(batch.payload);
+                broker.metrics = broker.metrics +% 1;
+                Ok(slot)
+            },
         }
     }
+}
+
+fn append_or_fail(
+    inout broker: Broker,
+    inout store: Storage,
+    sink batch: RecordBatch
+) -> u64 eff [Fail[IoError]] {
+    append_batch(inout broker, in broker.config, inout store, sink batch)?
 }
 ```
+
+The caller lends `broker.config` for reading alongside the exclusive projections of `index` and `metrics`. CRC-8 validation borrows the batch. A bad checksum takes precedence over overflow, and both checks precede any flush. The counter guard excludes the only input at which `+% 1` could wrap. After commit, both writes are total and there is no suspension point between them. This gives failure atomicity for the modeled calls. It gives no crash or concurrent visibility guarantee.
+
+A callback can also forward these loans. In the Stage 2 test `nested_projections_through_an_inferred_callback`, a closure takes `inout b: Broker` and passes `inout b` and `in b.config` to a pure function. That function calls a method that updates only `index` and `metrics.written`. The closure captures no owner. The checker can infer its function type from the annotated parameters and the forwarded call. Replacing the configuration argument with the whole `b.metrics` record would share the very field that the method writes.
+
+`append_or_fail` propagates the error only after `append_batch` has discharged its obligations. Compare `examples/rejected/error_unwind.ves`, where `validate()?` can bypass the final use of `tx`. Stage 2 reports `E0402` for that live owner. Overlapping projections instead produce `E0301`. A locally caught failure can preserve an owner outside the handler, provided the paths agree on its ownership when they rejoin.
+
+The executable checks seven cases, including competing failures and the last safe increment. #link(<ch-8-3>)[Section 9.3] gives the corresponding state contract. Both checks assume synchronous cleanup. Cancellation during physical I/O requires the separate completion evidence discussed in #link(<ch-fission>)[Chapter 6].
 
 == 2. Lexical Structure and Proposed Surface Grammar
 <ch-2>
 #chapter-deck[Identifier Classes, Generics, Refinement Sigils, and Grammar Sketch]
 
-Vesper source modules (`.ves`) and declarative FFI bindings (`.vsys`) are UTF-8 encoded. Section 2.2 is an incomplete grammar sketch. The workspace currently spans the self-hosted front end (`packages/vesper-front`), the transitional bootstrap parser being retired, and the `.vsys` FFI parser. Parsing `f[k](x)` can still depend on context because `k` may denote an effect row or an index expression; #link(<ch-2-surface-revision>)[Section 2.3] specifies explicit markers at that boundary.
+Vesper source modules (`.ves`) and declarative FFI bindings (`.vsys`) are UTF-8 encoded. Section 2.2 is an incomplete grammar sketch. The workspace currently spans the self-hosted front end (`packages/vesper-front`), the transitional bootstrap parser being retired, and the `.vsys` FFI parser. In `f[k](x)` a bare lowercase variable indexes `f` before the call. Write `f[eff k](x)` to pass an effect row and `f[@k](x)` to pass a symbolic value argument, as described in #link(<ch-2-surface-revision>)[Section 2.3].
 
 === 2.1 Deterministic Lookahead Design Invariants
 <ch-2-1>
 
-These six invariants describe the intended lookahead properties; the current productions and examples do not yet prove deterministic two-token lookahead:
+The six invariants below motivate the grammar. The conflict check in §2.2 covers the encoded productions. Parser conformance additionally requires that tokenization, contextual disambiguation, recovery and accepted syntax agree with that grammar.
 
 + Type parameters and type arguments use `[...]` in place of `<...>`, and lexical rules partition `UpperIdent` (nominal types, traits, effects, enum variants, named models) from `LowerIdent` (values, functions, fields, lexical capability labels, effect-row variables, clock binders). Case alone does not separate lower-case effect-row or clock arguments from index expressions, so explicit markers handle that boundary.
-+ Dependent value and refinement arguments inside `[...]` carry a leading `'@'` sigil (`Slice[u8, @len]`, `BoundedVec[T, @(n + 1), @cap]`), separating refinement index expressions from `UpperIdent` type arguments and `LowerIdent` effect-row variables in *LL(1)*.
++ Dependent value and refinement arguments inside `[...]` carry a leading `'@'` sigil (`Slice[u8, @len]`, `BoundedVec[T, @len, @cap]`), separating refinement index expressions from `UpperIdent` type arguments and explicit `eff` row arguments in *LL(1)*.
 + Subset refinement types open with `'{' LowerIdent ':'` in type position (`{ v: u64 | v != 0 }`), avoiding collisions with nominal, tuple, or function types. Range and pattern refinements use `'is'` (`u64 is 1..=4096`).
 + Parameter projections specify `in` (default), `inout`, `out`, or `sink` over nested field trees (`inout broker.{index, metrics}`) or slice intervals (`out pkt[0..mid]`). Strong postcondition type transitions use `'~>'` (`inout v: Vec[T, @n] ~> Vec[T, @(n + 1)]`), distinct from function return `'->'`.
 + Effect declarations state whether handlers may abort (`effect Fail[E]`, binding `affine` continuations) or must resume (`linear effect Storage`, binding `linear` continuations). Clauses written `eff [...]` attach optional lexical labels and `@` pomonoid resource grades (`eff [scratch: Region @ <= 64 * count, Stack @ <= 512 | r]`).
 + User-defined syntactic sugar (`sugar`, #link(<ch-6-sugar>)[Section 7.5]) extends surface notation without changing parser tables on `import`. Stage 1 parses three *Phrase Skeleton* slots whose two-token lookahead sets (`FIRST_2`) stay disjoint from core expressions: clause, block-tail, and item forms (`LowerIdent` followed by `let`, a pass-mode keyword, a literal, another identifier, or a spaced `'{'`, avoiding `PostfixOp`'s `'(' | '[' | '.' | '?'`); lexically tiered operators (`'|>' | '|?>'` at pipeline precedence, and `.`-prefixed symbolic operators such as `.+`, `.*`, and `.==` whose precedence comes from the glyph after `.`); and tagged delimited literals (`TagIdent`, a `LowerIdent` touching `'"'` or `'{'` with no space, distinct from `UpperIdent '{'` struct literals). The disambiguation rules for these slots follow the grammar.
 
-=== 2.2 Normative LL(2) Surface Grammar
+=== 2.2 Surface Grammar and LL(2) Checks
 <ch-2-2>
 
-The normative surface grammar below is machine-verified to be unambiguous LL(2) (zero `FIRST_2`/`FOLLOW_2` conflicts, zero undefined, unreachable, or unproductive nonterminals) by `crates/vesper-syntax/src/ll2_grammar.rs`. Key LL(2) disambiguations factored into the grammar include: `PackageRoot` (`@pkg/sub`) as a single root token disjoint from `@index`; `BracketType` left-factoring `[T; N]` vs `[T as Trait]::Assoc`; `NonEffType` in return positions so trailing `eff [...]` attaches to the enclosing function; `HeaderExpr` excluding bare struct literals before `{`; `LetInitExpr` excluding bare `if` before `let ... else`; comma-separated `MatchArm`/`OpClause` lists; `RefinePat` in `is` refinements; and requiring a `Block` body when a closure specifies `-> T` or `eff [...]`.
+`crates/vesper-syntax/src/ll2_grammar.rs` checks the encoded productions for undefined, unreachable and unproductive nonterminals and overlapping two-token prediction sets. It computes each set to a fixed point. The printed grammar below uses shorthand. The check does not establish equivalence to that shorthand or to either production parser. For bracket suffixes the Rust tests compare predictions against lexer tokens and parsed calls, including `eff` used as a variable.
 
 ```text
 (* ==================== 1. MODULES & TOP-LEVEL DECLARATIONS ============== *)
@@ -428,8 +432,9 @@ BaseType       ::= PrimType | '(' TypeList? ')' | ArrayType | Path TypeArgs?
 AssociatedType ::= '[' Type 'as' UpperIdent TypeArgs? ']' '::' UpperIdent ;
 ArrayType      ::= '[' Type ';' IntLit ']' ;            (* fixed-size array [T; N] *)
 TypeArgs       ::= '[' TypeArg ( ',' TypeArg )* ','? ']' ;
-TypeArg        ::= Type | EffRow | 'eff' ( LowerIdent | '[' EffRow? ']' )
-                 | '@' ( IntLit | LowerIdent | UpperIdent ) ;
+TypeArg        ::= Type | 'eff' ( LowerIdent | '[' EffRow? ']' )
+                 | LowerIdent ':' UpperIdent TypeArgs? ( '|' LowerIdent )?
+                 | '@' ( IntLit | LowerIdent | UpperIdent | '(' Expr ')' ) ;
 TypeList       ::= Type ( ',' Type )* ','? ;
 PrimType       ::= 'u8' | 'u16' | 'u32' | 'u64' | 'usize' | 'u128'
                  | 'i8' | 'i16' | 'i32' | 'i64' | 'isize' | 'i128'
@@ -505,10 +510,10 @@ DottedBinOp    ::= '.' ( '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^'
                        | '==' | '!=' | '<' | '>' ) SymbolTail? ;
 UnaryExpr      ::= ( '!' | '-' | '~' )? PostfixExpr ;
 PostfixExpr    ::= ( PrimaryExpr | ReceiverCall ) PostfixOp* ;
-ReceiverCall   ::= '(' PassMode Expr ')' '.' LowerIdent ( '[' TypeArgs ']' )?
+ReceiverCall   ::= '(' PassMode Expr ')' '.' LowerIdent TypeArgs?
                    '(' ArgList? ')' ;
 PostfixOp      ::= '(' ArgList? ')'                    (* value or effect call *)
-                 | '[' TypeArgs ']' '(' ArgList? ')'   (* LL(2) generic instantiation *)
+                 | TypeArgs '(' ArgList? ')'           (* generic instantiation *)
                  | '[' '?' Expr ']'                    (* total sequence index *)
                  | '[' IndexSel ']'                    (* LL(2) slice or tile projection *)
                  | '.' LowerIdent                      (* field access or method receiver *)
@@ -801,6 +806,8 @@ Every type $tau$ has a modal kind bound $Delta tack.r tau : upright("mod ") bold
 
 In `[K-Adt]`, an unannotated field contributes its intrinsic kind, $bold(m)_i = bold(k)_i$. An annotation `f_i: tau_i @@ m_i` raises the field's mode floor only when its intrinsic kind under $Delta$ satisfies $bold(k)_i subset.eq.sq bold(m)_i$; otherwise the checker reports `E0105`. Thus `@@ copy` accepts only provably `copy` components, and `@@ affine` accepts only components at most `affine`. The checker rejects `Ticket @@ copy` when `Ticket` is linear, preventing a copyable wrapper from weakening that obligation. Enum kinding joins contributions from every variant. Aggregate fields must have effective order `unordered`; a nominally `lifo` guard may still contain unordered scalar representation fields.
 
+The modal checker propagates restrictions through alias definitions and nominal fields until no entry changes. For example, if `G` has order `lifo`, declaring `type A = G` cannot make an `A` field unordered. A formal parameter named `G` in a generic alias instead takes its restrictions from the argument. In `lean/MetatheoryUnified.lean`, `aggregate_le_iff` characterizes the join over all variants and `inherited_restrictions` propagates each axis along a finite dependency path. The latter assumes the computed graph is stable and that the path represents a real dependency.
+
 Mode crossing specializes polymorphic containers without duplicating traits. For `copy enum Option[T] { None, Some(T) }`, $bold(m)_(upright("decl")) = bot$, so `[K-Adt]` evaluates to $bot union.sq bold(k)_T = bold(k)_T$:
 - `Option[u64]` has kind `mod copy` (freely copied and implicitly dropped);
 - `Option[BufferPoolSlice]` has kind `mod affine` (implicitly droppable, non-copyable);
@@ -915,7 +922,7 @@ Four properties follow from these rules:
 + Under `[T-Cross]`, generic code operating at `linear` mode strengthens concrete scalar results back to `copy` automatically as soon as $Delta tack.r tau : upright("mod copy")$ holds.
 + Under `[T-Abs]`, closures capture only owned values (`shr`, `mut`, and `out` projections cannot escape into heap closures), and capturing any `linear` value forces $u(bold(m)_(upright("fn"))) = upright("linear")$ (exact-once invocation).
 + A closure parameter takes a pass mode just like a function parameter (`|in v: T| ..`, `|inout v| ..`; omitted defaults to `in`), and an unannotated parameter takes its type from the expected function type, whose modes it must match (`E0308`). A `copy` value held `in` (every by-value parameter) is captured as a copy. A parameter `f: fn(A, ..) -> R eff [E]` passed `in` whose function type is not `copy` is a *lent function parameter*: the body may call it any number of times (each call is a read that consumes nothing) and may lend it again to another lent function parameter, while binding, storing, returning, moving, or capturing it in a non-lent closure is refused (`E0305`, `E0310`). The argument for such a parameter must be a closure literal, a `copy` function value, or another lent function parameter (`E0310`); a closure value that owns its captures may be called at most once and is never lent. A closure literal written directly as that argument is a *lent closure*: it is second-class, lives for the call only, and borrows each name it uses from the enclosing scope `in` for the call, as one more `in` argument. It may therefore use the caller's borrowed parameters and non-copy locals, which stay unmoved and are dropped by the caller; inside the body they are read-only (`E0307`, `E0305`), and the borrow conflicts with the call's other argument loans under #link(<ch-4-3>)[Section 4.3] (`E0301`), including a reserved two-phase `inout` loan active for the whole call. This lets a collection lend its values to a callback in place: `t.with_ref(k, |in v| v.n == key.n)`. A lent closure that writes or moves a caller's name is future work. The standalone Stage 2 call-loan check collects lexical free names for a lent literal and reserves those shared loans across all other arguments, including arguments written after the closure.
-+ Under `[T-Let]`, the resumption frame condition ($u(bold(m)_z) subset.eq.sq upright("res")(epsilon_1)$) requires the continuation's live obligations to fit the effect's resumption mode. Pure expressions and `linear effect` operations (`Storage`, `Net`) have $upright("res")(epsilon_1) = upright("linear")$, so $Gamma_2$ may retain live linear values across a fiber yield. Abortable effects (`Fail`, `Cancel`) have $upright("res")(epsilon_1) = upright("affine")$, so a live initialized linear obligation fails the condition because $upright("linear") subset.eq.sq upright("affine")$ is false (`E0301`). Separately, `[T-Match]` requires identical consumption in every branch. The condition constrains *owned* obligations in $Gamma_2$ and handler states owned outside the target capability (`[T-Handle]`, `E0402`). A stationary `inout` borrow is not an owned obligation of the callee and may cross an abortable call even when borrowing a `linear` resource (`inout tx: WriteTxn`), because an abort keeps the value in the caller's place (`PostCall_abort`, #link(<ch-4-3>)[§4.3]). The owning caller must still handle the abort before its own frame unwinds.
++ Under `[T-Let]`, the resumption frame condition ($u(bold(m)_z) subset.eq.sq upright("res")(epsilon_1)$) requires the continuation's live obligations to fit the effect's resumption mode. Pure expressions and `linear effect` operations (`Storage`, `Net`) have $upright("res")(epsilon_1) = upright("linear")$, so $Gamma_2$ may retain live linear values across a fiber yield. Abortable effects (`Fail`, `Cancel`) have $upright("res")(epsilon_1) = upright("affine")$, so a live initialized linear obligation fails the condition because $upright("linear") subset.eq.sq upright("affine")$ is false (`E0402`). Separately, `[T-Match]` requires identical consumption in every branch. The condition constrains *owned* obligations in $Gamma_2$ and handler states owned outside the target capability (`[T-Handle]`, `E0402`). A stationary `inout` borrow is not an owned obligation of the callee and may cross an abortable call even when borrowing a `linear` resource (`inout tx: WriteTxn`), because an abort keeps the value in the caller's place (`PostCall_abort`, #link(<ch-4-3>)[§4.3]). The owning caller must still handle the abort before its own frame unwinds.
 
 === 4.3 Four-Mode Disjoint Place and Slice Projections
 <ch-4-3>
@@ -980,6 +987,8 @@ The intended Bitwuzla verification boundary is quantifier-free bit-vectors with 
 
 Invariant inference must be separate from individual validity queries: a finite, explicitly bounded qualifier set may generate candidate predicates, but unrestricted Horn inference is not a decidable admission rule. Query encoding and inference need deterministic work limits. Timeout, unknown, unsupported logic, or exhausted limits must reject verification rather than prove an obligation. No uniform sub-2-millisecond bound follows from decidability. The standalone interval helper evaluates only its bounded arithmetic syntax; it does not implement this solver pipeline.
 
+The source checker uses Sundance for scalar word queries. It assigns a fresh result to each direct call. For a function whose body contains only scalar input parameters, literals and supported binary operations, it also records a consistency condition. If two calls to that function both execute and all corresponding inputs agree, their results must agree. This rule leaves different functions independent. It excludes calls through mutable parameters and bodies without a checked expression. `lean/GroundCalls.lean` proves that the pairwise conditions on a finite list of calls are equivalent to the existence of a function matching every reached call. The proof starts with the interpreted argument tuples. Translating source expressions into those tuples remains a separate obligation.
+
 Quantified protocol theorems belong in checked Lean proofs. The integer heap model in `lean/StrongUpdate.lean` establishes its stated snapshot properties, not equivalence to machine bit-vectors or an implemented SMT pipeline. Three rules specify the intended refinement boundary:
 
 #_infer(
@@ -1007,7 +1016,9 @@ Here $phi.alt$ includes path facts and dependent sibling refinements from the en
 
 Refined scalars such as `type NonZeroU64 = { v: u64 | v != 0 }` (`u64 is 1..=u64::MAX`) pack `Option[NonZeroU64]` into 8 bytes and synthesize constant-time `ForeignVal[T]` ingress checks at *Vesper Bridge* boundaries (#link(<ch-15>)[Chapter 16]).
 
-For `[T-StrongUpdate]` post-state facts, introduce a fresh logical snapshot $x_(upright("old"))$, set $Phi' = Phi[x_(upright("old")) \/ x]$, and rename references to the old root throughout dependent sibling refinements in $Gamma$. Replace the root binding with its post-type, interpreting the callee's pre-state binder through the same snapshot. The snapshot is a logical value, not a duplicable resource or runtime pointer; a concrete implementation must account for every alias and modified sub-place. `lean/StrongUpdate.lean` proves assignment, sequencing, and branch soundness for scalar stores and integer heap fields, including multiple names for the same object. Its postcondition matches the reachable post-states by substituting old values through both path facts and dependent sibling predicates. `lean/RefinementPlaces.lean` connects that contract to the lawful lenses and `patch` operation in `EffectPlaces.lean`, including composed field projections. These proofs do not cover allocation, pointer-valued fields, linear payload ownership, or the production extraction pass.
+For `[T-StrongUpdate]` post-state facts, introduce a fresh logical snapshot $x_(upright("old"))$, set $Phi' = Phi[x_(upright("old")) \/ x]$, and rename references to the old root throughout dependent sibling refinements in $Gamma$. Replace the root binding with its post-type, interpreting the callee's pre-state binder through the same snapshot. The snapshot is a logical value, not a duplicable resource or runtime pointer; a concrete implementation must account for every alias and modified sub-place. `lean/StrongUpdate.lean` proves assignment, sequencing, and branch soundness for scalar stores and integer heap fields, including multiple names for the same object. Its postcondition matches the reachable post-states by substituting old values through both path facts and dependent sibling predicates. `lean/RefinementPlaces.lean` connects that contract to the lawful lenses and `patch` operation in `EffectPlaces.lean`, including composed field projections.
+
+The graph model in `StrongUpdate.Graph` represents a pointer field as an optional address. A field may constrain the payload at its target. For example, replacing a target with a smaller value could invalidate a lower bound required by an unchanged sibling. `update_iff` proves that a replacement in a valid heap preserves validity exactly when its outgoing fields and the unchanged incoming references satisfy their predicates. Fresh allocation permits a self-reference because the new node is present when those checks run. Redirecting a pointer requires a live, compatible target. The proof does not supply an ownership permission, derive these predicates from source types or verify the extractor.
 
 At a sharing boundary, `[M-ContendStrip]` retains only consequences justified under every allowed mutable-state replacement. That is a semantic proof obligation; the production checker does not yet implement the full heap-refinement calculus.
 
@@ -1106,7 +1117,7 @@ The ungraded handler rule requires state-frame safety and lexical discharge in a
 === 5.2 Worked Derivation: Rejecting an Unconsumed Obligation Across `?`
 <ch-5-2>
 
-The compiler statically rejects an unguarded `?` propagation while a `linear` handle is live:
+Here the illustrative validator returns `Result[Unit, IoError]`. Propagating its error would abandon the owned transaction.
 
 ```rust
 let tx: WriteTxn = Storage::begin_txn(max_bytes); // q(Storage) = linear
@@ -1117,7 +1128,7 @@ tx.commit()
 + Binding `tx` introduces $t x :_((1, upright("linear")))^(upright("own")) upright("WriteTxn")$ into the environment.
 + Desugaring `validate_crc(in batch)?; tx.commit()` produces `let _ = e_crc in tx.commit()`, where $e_(upright("crc"))$ has effect row $epsilon_1 = { l_(upright("fail")) : upright("Fail")[upright("IoError")]^(upright("affine")) }$.
 + Context splitting (`⊛`) places `tx` into $Gamma_2$ because `tx.commit()` consumes it in the continuation expression.
-+ `[T-Let]` checks $u(bold(m)_(t x)) subset.eq.sq upright("res")(epsilon_1)$, which reduces to $upright("linear") subset.eq.sq upright("affine")$: *false*. Compilation fails with diagnostic `E0301` pointing to both the minting span of `tx` and the abortable `?` site. The same scope rule applies to every frame: a helper `fn append(inout tx: WriteTxn, ...) eff [Fail[IoError]]` may borrow and mutate `tx` across `?`, since unwinding `append` leaves the one `WriteTxn` whole in the caller's slot (keep-writes, #link(<ch-4-3>)[§4.3]); the owning caller must then `handle` the failure and consume `tx` on both arms. Inside `WriteTxn::commit`, destructuring `WriteTxn` first transfers linearity to `dirty_pages` and handles `Fail` only after or alongside explicit cleanup.
++ `[T-Let]` checks $u(bold(m)_(t x)) subset.eq.sq upright("res")(epsilon_1)$, which reduces to $upright("linear") subset.eq.sq upright("affine")$: *false*. Compilation fails with diagnostic `E0402` identifying the live owner `tx`. The same scope rule applies to every frame: a helper `fn append(inout tx: WriteTxn, ...) eff [Fail[IoError]]` may borrow and mutate `tx` across `?`, since unwinding `append` leaves the one `WriteTxn` whole in the caller's slot (keep-writes, #link(<ch-4-3>)[§4.3]); the owning caller must then `handle` the failure and consume `tx` on both arms. Inside `WriteTxn::commit`, destructuring `WriteTxn` first transfers linearity to `dirty_pages` and handles `Fail` only after or alongside explicit cleanup.
 
 === 5.3 Ordered Pomonoid Resource Grades (`eff [E @ g]`)
 <ch-5-3>
@@ -1219,13 +1230,13 @@ The linear operation must resume exactly once. Its resumption grade $upright("re
 
 *Design status:* This chapter is a proposed extension. Its grammar, lowering, timing, and memory-budget claims are not implementation guarantees or completed end-to-end soundness proofs; the existing manuscript review status applies.
 
-Core substructural effect systems (including #link("https://iris-project.org/pdfs/2025-popl-affect.pdf")[Affect], van Rooij and Krebbers, POPL 2025, and #link("https://www.microsoft.com/en-us/research/wp-content/uploads/2023/11/qualified-effect-types-2018.pdf")[Qualified Effect Types], Leijen, 2018) assign a single monolithic usage mode $q in {upright("copy"), upright("affine"), upright("linear")}$ to each captured delimited continuation $k$. In #link(<ch-4-2>)[Section 4.2] and #link(<ch-5-2>)[Section 5.2], Vesper's baseline `[T-Let]` Resumption Frame Condition ($u(bold(m)_z) subset.eq.sq upright("res")(epsilon_1)$) enforces soundness under that monolithic assumption by statically rejecting (`E0301`) any abortable effect (`Fail::raise` via `?` or `Cancel` via `Pulse::timeout`) whenever a `linear` obligation resides in the continuation frame $Gamma_2$.
+Core substructural effect systems (including #link("https://iris-project.org/pdfs/2025-popl-affect.pdf")[Affect], van Rooij and Krebbers, POPL 2025, and #link("https://www.microsoft.com/en-us/research/wp-content/uploads/2023/11/qualified-effect-types-2018.pdf")[Qualified Effect Types], Leijen, 2018) assign a single monolithic usage mode $q in {upright("copy"), upright("affine"), upright("linear")}$ to each captured delimited continuation $k$. In #link(<ch-4-2>)[Section 4.2] and #link(<ch-5-2>)[Section 5.2], Vesper's baseline `[T-Let]` Resumption Frame Condition ($u(bold(m)_z) subset.eq.sq upright("res")(epsilon_1)$) enforces soundness under that monolithic assumption by statically rejecting (`E0402`) any abortable effect (`Fail::raise` via `?` or `Cancel` via `Pulse::timeout`) whenever a `linear` obligation resides in the continuation frame $Gamma_2$.
 
 Completion I/O (`io_uring`, IOCP), RDMA, GPU queues, and transactional storage raise three cancellation problems:
 
 + Dropping a coroutine state machine can reclaim its memory before external operations finish. If kernel `io_uring` SQEs or remote RNIC `rkey` windows still reference that memory, early reclamation risks use-after-free (see #link("https://without.boats/blog/poll-drop/")[Asynchronous Destructors], Without Boats; #link("https://sabrinajewson.org/blog/async-drop")[Async Destructors and Completion Futures], Jewson; #link("https://clef-lang.com/blog/rusts-retrofits/")[Rust's Retrofits]; #link("https://man7.org/linux/man-pages/man7/io_uring_cancelation.7.html")[`io_uring_cancelation(7)`]; and the RDMA design in #link(<ch-34-2>)[Section 37.2]).
 + Waiting inline for a disk controller, peer, or RNIC to drain can delay the cancelling fiber beyond its deadline. The proposal separates waking the caller from completing cleanup.
-+ The baseline rule rejects `?` or a `Pulse::race` abort while a linear obligation remains live (`E0301`). Writing manual cleanup before every fallible branch does not scale well in pipelined I/O loops.
++ The baseline rule rejects `?` or a `Pulse::race` abort while a linear obligation remains live (`E0402`). Writing manual cleanup before every fallible branch does not scale well in pipelined I/O loops.
 
 *Substructural Continuation Fission* addresses these constraints without garbage collection, `'static` heap boxing, or `Pin`. Stage 3's Place Capability Graph (#link(<ch-7-5>)[Section 8.5]) fissions a captured continuation $k$ into a *linear additive conjunction* ($amp$, Girard's _with_) pairing the normal resumption path $k . upright("resume")$ with a compiler-sliced residual reaper $k . upright("reap")$, backed by co-owned `escrow` place projections and pomonoid quarantine-memory budgets (`EscrowMem`).
 
@@ -1253,7 +1264,7 @@ The table compares the proposed contracts. Its fission column states design targ
     [*`?` / `Cancel` Across Live Obligations*],
     [Permitted (silent drops)],
     [Permitted (inline await)],
-    [*Rejected* (`E0301`)],
+    [*Rejected* (`E0402`)],
     [*Permitted* for types with `reap`],
     [*`io_uring` / RDMA Stack DMA Safety*],
     [Unsafe if DMA outlives storage],
@@ -1358,7 +1369,7 @@ When $e_1$ performs an abortable effect row $epsilon_1$ ($upright("res")(epsilon
   $Delta ; Sigma ; Phi ; Gamma_1 convolve.o Gamma_2 tack.r (upright("let ") x = e_1 upright(" in ") e_2) : tau_2 @ (1, bold(m)_2) divides epsilon_1 compose (epsilon_2 union.sq epsilon_(upright("reap")))$,
 )
 
-Notice that when $Gamma_(upright("reap")) = emptyset$, $epsilon_(upright("reap")) = emptyset$ and `[T-Let-Fission]` degenerates identically to #link(<ch-4-2>)[Section 4.2]'s `[T-Let]`. Conversely, if a `linear` obligation intentionally *omits* a `reap` clause (such as an uncompensated bare-metal `IrqGuard` or two-phase commit coordinator vote that *must* be resolved explicitly), `[T-ReapSlice]` fails and Vesper preserves `E0301`.
+Notice that when $Gamma_(upright("reap")) = emptyset$, $epsilon_(upright("reap")) = emptyset$ and `[T-Let-Fission]` degenerates identically to #link(<ch-4-2>)[Section 4.2]'s `[T-Let]`. Conversely, if a `linear` obligation intentionally *omits* a `reap` clause (such as an uncompensated bare-metal `IrqGuard` or two-phase commit coordinator vote that *must* be resolved explicitly), `[T-ReapSlice]` fails and Vesper preserves `E0402`.
 
 ==== Additive-Conjunctive Handler Typing (`[T-Handle-With]`)
 
@@ -1672,7 +1683,9 @@ Every CST identifier carries `(Symbol, Span, ScopeSet, Option[PreResolvedDefId])
   $upright("caps")(d) subset.eq upright("macro_emits_effects")(M) inter upright("capability_ceiling")(P_(upright("caller")))$,
 )
 
-Macro packages default to `macro_emits_effects = []` in `Loom.toml`: even inside a server binary holding `Net` and `Storage`, a pure `@derive` macro cannot inject network, filesystem, or FFI calls.
+The design defaults `macro_emits_effects` to an empty set. In the Stage 2 declarative expression checker, the policy file names the two inputs `macro_emits` and `caller_ceiling`. Suppose a macro expands to `middle()`, which calls `hidden()`, which performs `Log`. The checker follows both calls. If either input omits `Log`, it rejects the expansion with `FORGE-A001`.
+
+In `lean/AnvilIntegrationSafety.lean`, `transitive_confinement` checks the corresponding policy model for finite paths. Each step must justify its emissions against both sets and pass only a subset of its caller's rights to the next step. The theorem assumes complete effect inventories and decoded policy names. A host that runs components must also restrict imports and preopened directories. The declarative check runs without a WASI guest.
 
 ```rust
 // Defined in `@vesper-wire/derive` (`wasm32-wasip2`, `macro_emits_effects = []`)
@@ -1812,7 +1825,7 @@ Four rules govern `sugar` well-formedness, block-tail continuation splicing, eff
   $Delta ; Sigma_(upright("syn")) tack.r (upright("sugar ") upright("kw") upright(" emits eff ")[epsilon_s] med { T }) med upright("confined")$,
 )
 
-  When $upright("res")(epsilon_s) = upright("affine")$ (`Fail` or `Cancel`), *Vesper Chroma* Tier 1 (#link(<ch-20>)[Chapter 21]) decorates `kw` (or `|?>`) with an abortable-checkpoint badge directly on the unexpanded CST, and `[T-Let]` diagnostics (`E0301` / `E0402`) attach dual `(call_span, rule_def_span)` labels. Annotating a pure or monadic rule with `@lean_notation` is intended to synthesize a companion Lean 4 `syntax` + `macro_rules` + `@[app_unexpander]` module (`Notations.lean`, #link(<ch-8-2>)[Section 9.2]) whose expansion should unfold by `rfl` to extracted `Funs.lean` definitions while keeping `Specs.lean` goals in surface Vesper notation:
+  When $upright("res")(epsilon_s) = upright("affine")$ (`Fail` or `Cancel`), *Vesper Chroma* Tier 1 (#link(<ch-20>)[Chapter 21]) decorates `kw` (or `|?>`) with an abortable-checkpoint badge directly on the unexpanded CST, and `[T-Let]` diagnostics (`E0402`) attach dual `(call_span, rule_def_span)` labels. Annotating a pure or monadic rule with `@lean_notation` is intended to synthesize a companion Lean 4 `syntax` + `macro_rules` + `@[app_unexpander]` module (`Notations.lean`, #link(<ch-8-2>)[Section 9.2]) whose expansion should unfold by `rfl` to extracted `Funs.lean` definitions while keeping `Specs.lean` goals in surface Vesper notation:
 
 #_compact-listing[
 ```rust
@@ -3068,73 +3081,39 @@ inductive EffM : EffRowSig -> Type -> Type 1 where
 === 9.3 End-to-End Verification Showcase: `WriteTxn` and `append_batch`
 <ch-8-3>
 
-The listing below sketches the proposed extraction of the WAL transaction from #link(<ch-1-4>)[Section 1.4]. The checked theorem underneath uses the separate reference storage model in `lean/WalSafety.lean`.
+The single-slot model in `lean/WalSafety.lean` follows #link(<ch-1-4>)[§1.4]. It represents the broker and storage observations together in `SingleSlot.State`. The input `fail` selects a definite flush failure. The theorem below covers every payload byte, CRC tag, initial counter and failure flag. It relates each result to the final state and specifies the successful increment in natural numbers, ruling out wraparound.
 
 ```lean
--- Auto-generated by vesper-verify-lean from src/wal_txn.ves
--- Interface MIF: mif:blake3:9f84c2e1...
-import VesperStd.Prelude
-
-namespace KrabkaWal
-
-structure WriteTxn where
-  walSlot    : UInt64
-  dirtyPages : BufferPoolSlice
-
-structure CommitReceipt where
-  walSlot : UInt64
-
-structure BrokerIndexMetricsProj where
-  index          : SegmentedIndex
-  batchesWritten : UInt64
-
--- Synthesized lawful disjoint lens for `inout broker.{index, metrics}`
-@[simp] def Broker.getIndexMetrics (b : Broker) : BrokerIndexMetricsProj :=
-  { index := b.index, batchesWritten := b.metrics.batchesWritten }
-
-@[simp] def Broker.setIndexMetrics (b : Broker) (p : BrokerIndexMetricsProj) : Broker :=
-  { b with index := p.index, metrics := { b.metrics with batchesWritten := p.batchesWritten } }
-
-@[simp] theorem Broker.config_preserved_by_setIndexMetrics (b : Broker) (p : BrokerIndexMetricsProj) :
-    (b.setIndexMetrics p).config = b.config := rfl
-
-inductive StorageOp where
-  | beginTxn     (maxBytes : UInt64)
-  | flushWal     (slot : UInt64) (pages : BufferPoolSlice)
-  | discardWal   (slot : UInt64)
-  | releaseSlice (pages : BufferPoolSlice)
-  | recycleBatch (batch : RecordBatch)
-
-def WriteTxn.commit (self : WriteTxn) : EffM [StorageEff, FailEff IoError] CommitReceipt := do
-  let { walSlot, dirtyPages } := self
-  Storage.flushWal walSlot dirtyPages
-  Storage.releaseSlice dirtyPages
-  pure { walSlot }
-
-def WriteTxn.abort (self : WriteTxn) : EffM [StorageEff] Unit := do
-  let { walSlot, dirtyPages } := self
-  Storage.discardWal walSlot
-  Storage.releaseSlice dirtyPages
-
-def appendBatch
-    (brokerProj : BrokerIndexMetricsProj)
-    (config     : BrokerConfig)
-    (batch      : RecordBatch)
-    : EffM [StorageEff, FailEff IoError] (CommitReceipt × BrokerIndexMetricsProj) := do
-  let tx <- liftLinear (Storage.beginTxn config.maxBatchBytes)
-  match validateCrc batch with
-  | .ok () =>
-    let index' := SegmentedIndex.insertInPlace brokerProj.index batch
-    let written' <- checkedAddU64 brokerProj.batchesWritten 1
-    let receipt <- WriteTxn.commit tx
-    pure (receipt, { index := index', batchesWritten := written' })
-  | .error err =>
-    liftLinear (Storage.recycleBatch batch)
-    liftLinear (WriteTxn.abort tx)
-    Fail.raise err
-
-end KrabkaWal
+-- lean/WalSafety.lean
+theorem append_contract (s : State) (p tag : UInt8) (fail : Bool) :
+    let (t, result) := append s p tag fail
+    t.active = false ∧ t.pinned = false ∧ t.releasedPage = s.config ∧
+    t.config = s.config ∧
+    (if crc p ≠ tag then result = .badCrc
+     else if s.metrics = UInt64.ofNat (UInt64.size - 1) then result = .overflow
+     else if fail then result = .flush else result = .ok s.config) ∧
+    match result with
+    | .ok slot => slot = s.config ∧ t.flushed = true ∧ t.recycled = s.recycled ∧
+        t.index = p.toUInt64 ∧ t.metrics.toNat = s.metrics.toNat + 1
+    | _ => t.index = s.index ∧ t.metrics = s.metrics ∧ t.flushed = s.flushed ∧
+        t.recycled = true ∧ t.recycledPayload = p.toUInt64 := by
+  unfold append
+  generalize crc p = checksum
+  by_cases h : checksum = tag
+  · by_cases m : s.metrics = UInt64.ofNat (UInt64.size - 1)
+    · simp [release, recycle, h, m]
+    · simp at m
+      cases fail <;> simp [commit, release, recycle, h, m]
+      have bound := s.metrics.toNat_lt
+      have ne := mt UInt64.toNat_inj.mp m
+      simp at ne
+      omega
+  · simp [release, recycle, h]
 ```
+
+The executable uses a widened CRC accumulator masked to a byte. `SingleSlot.crc_correspondence` proves that eight widened steps agree with the byte-shift model on every payload and tag. The publication check extracts Lean from the same source as the §1.4 listing. In `examples/wal/WalCorrespondence.lean`, `emitted_append` equates the extracted function’s result, broker and storage to the model for all inputs. `emitted_handler` includes the state observed when the failure handler discards its continuation. `emitted_examples` checks the seven calls in the extracted entry point. These theorems cover the Lean output. The Stage 2 gate executes the same cases in Wasm. A general proof of machine-code generation remains open.
+
+The earlier `RefStorageModel` below abstracts validation, counts committed slots as active and assumes a successful flush. Its CRC theorem has a narrower scope.
 
 In the reference storage model, a CRC validation error returns that error and restores the active WAL slot and pinned slice counts to their pre-call values.
 
@@ -4269,7 +4248,9 @@ theorem revisions_preserve_reservations {hist next : DescriptorHistory}
 <ch-11>
 #chapter-deck[Source Compatibility Across Ownership, Effects, Refinements, and Resource Bounds]
 
-`vesper semver` (`packages/vesper-semver`, porting the transitional `crates/vesper-semver` to Vesper) conservatively compares supported, resolved source interfaces. Its diagnostics do not prove contextual substitutability for the whole language. A source-compatible change can still alter sizes, alignments, field offsets, calling conventions, or caller resource bounds; precompiled consumers and layout-sensitive graded callers need a separate checked layout contract not certified by the current source-interface schema.
+`vesper semver` (`packages/vesper-tool-semver`, porting the transitional `crates/vesper-semver` to Vesper) conservatively compares supported, resolved source interfaces. Its diagnostics do not prove contextual substitutability for the whole language. A source-compatible change can still alter sizes, alignments, field offsets, calling conventions, or caller resource bounds; precompiled consumers and layout-sensitive graded callers need a separate checked layout contract not certified by the current source-interface schema.
+
+The separate `@vesper/semver` function `abi::export_compatible` compares a matched pair of exports given canonical target signatures, ordered fields, model identities, layouts and resource grades. It rejects a changed identity, a raised upper bound or a changed exact grade. In `ReleaseContract.client_transport`, a client predicate over identity and observed cost survives a compatible upgrade if it holds for all costs allowed by the old contract. This assumes faithful descriptions and a new implementation that respects its bound. The release command does not yet derive these descriptions from binaries or check every export.
 
 === 12.1 Modal, Effect-Row, and Field-Tree Subtyping Orders
 <ch-11-1>
@@ -4798,7 +4779,7 @@ impl IsaProfileKind {
     [Colorless functions with lexical `eff [...]` rows executing on pooled 64 KiB Zero-`Pin` fiber stacks.],
     [*Cancel Safety*],
     [Dropping a losing race branch silently discards partially mutated state and open handles.],
-    [`[T-Let]` statically rejects `Cancel` checkpoints while any `linear` obligation is live (`E0301`).],
+    [`[T-Let]` statically rejects `Cancel` checkpoints while any `linear` obligation is live (`E0402`).],
     [*Completion DMA (`io_uring`)*],
     [Synchronous destructors and forgotten handles force owned heap buffers (`Vec<u8>`) for kernel rings.],
     [`linear` I/O effects require completion before scope exit, supporting zero-copy `in` and `inout` stack/field DMA.],
@@ -4885,7 +4866,7 @@ impl[B] InFlightRead[B] {
 
 === 15.4 Structured Concurrency, Disjoint Place Projections, and Linear Channels
 <ch-14-4>
-Pulse replaces detached `'static` task spawning with structured nurseries (`Pulse::scope`), linear join handles, and linear channels.
+The scoped pair in `@vesper-std/core` borrows its captures until both children finish. Stage 2 can execute the pair serially. The following nursery, join-handle and channel APIs describe the wider design.
 
 `JoinHandle[T]` is a `linear struct` whose obligation is discharged only by `.join()`. Because every child fiber spawned in `Pulse::scope` completes before the scope exits, `[T-CallProj]` lets sibling fibers mutably borrow disjoint projections of the parent stack (`inout broker.repl_stream` in one fiber, `sink tx` in a second fiber, and shared `in config` across both) without `'a` lifetime annotations, `Arc`, or `Mutex`.
 
@@ -4937,7 +4918,7 @@ fn replicate_and_commit(
 
 ==== Source Atomics (`Atomic[T]`, `MemoryOrder`)
 <ch-14-4-atomics>
-Plain fields stay race-free by the borrow rules above: a place that one worker mutates through `inout` is disjoint from every place another worker reads, so no ordinary load or store ever races. Shared counters, flags, latches and ring indices are the exception, and `Atomic[T]` is the only source type that may be updated through a shared `in` borrow.
+For ordinary memory, a worker's write must be disjoint from all sibling reads and writes. `ScopedMemory.serializable` proves that every interleaving of two finite byte traces gives the same final memory and per-worker read results as serial execution when the traces have independent accesses. `ScopedMemory.covered` derives independence from checked half-open intervals covering every access. Showing that the compiler preserves this coverage through layout, lowering and scheduling remains open. Shared counters, flags, latches and ring indices require synchronization. The design permits updates through shared `in` borrows only for `Atomic[T]`.
 
 - *Cell kinds:* `T` is `bool` or an integer kind (`u8`, `u16`, `u32`, `u64`, `usize`, `i8`, `i16`, `i32`, `i64`); any other `T` is rejected at the first operation (`E0821`). `Atomic::new(v)` allocates the cell like `ChunkSeq::new` and `into_inner(sink self)` consumes it and returns its contents.
 - *Mode:* `Atomic[T]` is `affine`, never `copy`, so a cell has one owner, which frees it. Workers share it only through `in` borrows (`in counter` in a spawned body, or an `in` parameter), and every operation takes the cell by `in`. Its contents are private to the operations (`E0822`): no other read, projection or constructor reaches the stored value.
@@ -4990,11 +4971,13 @@ fn total(in job: Job) -> u64 {
 
 === 15.5 Cranelift Stack-Switching Fiber ABI and Evidence-Passing Lowering
 <ch-14-5>
-Stage 4 (`packages/vesper-egraph`) and Stage 5 (`packages/vesper-codegen-*`, driving Cranelift through `vesper-cranelift-sys` until SH7) compile Pulse capabilities without state-machine bloat using three tiers:
+The direct-fiber prototype in `crates/vesper-fiber-abi` separates handler selection, suspension and ownership of pending operations.
 
-1. *Pinned Lexical Evidence Vector (`r15` on `x86_64` / `x28` on `AArch64`).* Every effectful Vesper function receives a hidden `vmctx` register pointing to the active `EvidenceVector`, a cache-line-aligned array of `(handler_fn_ptr, state_ptr, parent_sp)` slots indexed by static lexical capability depth in `Σ`. Looking up `Storage`, `Net`, or `Fail` is one `O(1)` base+offset load with no hash-map lookup.
-2. *0 ns Tail-Resumptive Fast Path (`vesper-egraph` Fusion).* When an effect operation completes synchronously (such as `Clock::now_ns()`, `Cancel::check()` when uncancelled, or `Net::read_some` satisfied from an in-memory read buffer), evidence-passing rewrite rules fuse the handler inline into a direct register check and branch, with no continuation allocation and no stack switch.
-3. *One-Shot Pooled Fiber Stack Switching (`vesper_fiber_yield` / `vesper_fiber_resume`).* When an `io_uring` SQE or contended channel must suspend, each spawned fiber runs on a pooled virtual-memory stack slab (64 KiB default virtual reservation with 4 KiB lazy physical page faults and a hardware guard page, pooled per worker core). At suspension, codegen emits a call to the naked assembly trampoline `vesper_fiber_yield(ev_slot, op_tag, arg_ptr)` supplied directly by `vesper-fiber-abi` as package assembly objects without a Rust wrapper. The trampoline spills only callee-saved registers (`rbx, rbp, r12–r15, rsp, rip` on `x86_64`, or `x19–x29, lr, sp, d8–d15` on `AArch64`, 80 to 144 bytes total) into an intrusive `FiberHeader` at the top of the fiber stack, writes the `FiberHeader` pointer into `sqe.user_data` (as the linear continuation `k`), and swaps `rsp`/`sp` back to the worker thread's scheduler loop in \~4–6 ns. By #link(<ch-5>)[Chapter 5]'s *Zero-Pin Stack Relocation Corollary*, suspended stacks retain fixed virtual addresses. Pooling is permitted only after the fiber has terminated and every operation that can access its stack has reached terminal completion.
+1. *Evidence.* Each slot carries an installation identity, an effect tag, a lexical depth, an optional inline function and its state. A known depth indexes the vector directly. The reverse lookup `depth_of` scans for the installation identity. Nesting the same effect twice creates distinct identities. The ABI leaves register allocation to the backend. A proof of lexical selection through spills and unwinding is still required.
+2. *Suspension.* An inline handler can answer without a stack switch. Otherwise `vesper_fiber_park` saves the continuation on a guarded stack. The default usable stack size is 256 KiB. A worker caches up to four eligible idle mappings. Safe Rust keeps a parked continuation on its originating thread. Its stack stays at the same address while parked. Relocating logical frame identifiers in a model does not justify moving native stack pointers.
+3. *Cancellation.* The driver owns the continuation, file and buffer during a read. A cancellation acknowledgement leaves those owners outstanding. The original completion returns them, even if a successful read won the race. A cancelled scope then takes the cancellation edge without copying the read into the frame. Cleanup may park again. A mismatched yield cannot discharge a read. Recovering a faulted task with an escrow lease restores its binding to the worker so that a drain still accounts for it.
+
+`lean/FiberLease.lean` checks these rules for a single modeled lease. Every run preserves the worker, stack base and fiber identity. Exiting after a read requires completion of its generation. The separate escrow barrier requires one terminal completion per outstanding ticket, in any order. For partially updated state the publication proof requires a private draft and an invariant checked at commit. Cancellation preserves the published value under those premises. It cannot undo arbitrary writes made through shared references. The model assumes truthful driver completions and gives no scheduling or device progress guarantee.
 
 === 15.6 SimPulse Deterministic Simulator and vesper top Live Telemetry
 <ch-14-6>
@@ -5597,8 +5580,8 @@ Vesper Lens organizes incremental checking into five Vesper memo-table query lay
 Every compiler diagnostic in `vesper-span` encodes primary and secondary causal spans alongside structured CST `CodeFix` edits consumed by both terminal CLI rendering (`vesper build` and `vesper check`) and LSP `textDocument/codeAction`:
 
 ```
-// Example E0301 terminal diagnostic rendered by crates/vesper-span:
-// Error[E0301]: linear obligation 'tx' cannot cross abortable Fail[IoError] checkpoint
+// Example E0402 terminal diagnostic rendered by crates/vesper-span:
+// Error[E0402]: linear obligation 'tx' cannot cross abortable Fail[IoError] checkpoint
 //   --> src/wal_txn.ves:34:5
 // 32 |     let tx: WriteTxn = Storage::begin_txn(config.max_batch_bytes);
 //    |         -- 'tx' introduced here with mode linear (must be consumed on every path)
@@ -5610,7 +5593,7 @@ Every compiler diagnostic in `vesper-span` encodes primary and secondary causal 
 // Quick Fix [vesper.fix.wrap_linear_match]: Rewrite ? into match calling tx.abort() on Err
 ```
 
-Beyond error fixes (`E0301` Resumption Frame match-wrapping, `E0302` `FieldTree` parameter narrowing, and `E0401` `Loom.toml` capability ceiling updates), Vesper Lens provides *Lifetime-Free Extract Function*. Selecting a block of statements queries `PcgState` over the selection range to compute the minimal disjoint `in`, `inout`, and `sink` `FieldTree` projections and active `eff [...]` row, producing a helper signature such as `fn flush_metrics(inout broker.{index, metrics}: Broker, in config: BrokerConfig) eff [Storage]` with no `'a` lifetime annotations.
+Beyond error fixes (`E0402` Resumption Frame match-wrapping, `E0301` `FieldTree` parameter narrowing, and `E0401` `Loom.toml` capability ceiling updates), Vesper Lens provides *Lifetime-Free Extract Function*. Selecting a block of statements queries `PcgState` over the selection range to compute the minimal disjoint `in`, `inout`, and `sink` `FieldTree` projections and active `eff [...]` row, producing a helper signature such as `fn flush_metrics(inout broker.{index, metrics}: Broker, in config: BrokerConfig) eff [Storage]` with no `'a` lifetime annotations.
 
 === 18.5 Self-Hosted Implementation Architecture (`packages/vesper-lsp*` and `vesper-span`)
 <ch-17-5>
@@ -5633,11 +5616,10 @@ pub struct TextSpan {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiagnosticCode {
-    E0301ResumptionFrameViolation,
-    E0302OverlappingProjection,
-    E0303UnconsumedLinearObligation,
+    E0301OverlappingProjection,
+    E0302UnconsumedLinearObligation,
     E0401CapabilityCeilingExceeded,
-    E0402MacroSmugglingBlocked,
+    E0402ResumptionFrameViolation,
 }
 
 #[derive(Clone, Debug)]
@@ -6394,7 +6376,7 @@ Porting `cargo clippy` wholesale into Vesper would duplicate checks already enfo
     [`L0105` flags buffer copies replaceable by `as_slice()`; `L0614` flags >16-byte `copy` structs passed by value.],
     [`await_holding_lock`, `future_not_send`],
     [Holding `MutexGuard` or IRQ masks across `.await` deadlocks or drops cancel safety.],
-    [`@ lifo` stack guards (`E0306`), `Mode::Linear` frame rules (`E0301`), and `escrow`/`reap` (#link(<ch-fission>)[Chapter 6]).],
+    [`@ lifo` stack guards (`E0306`), `Mode::Linear` frame rules (`E0402`), and `escrow`/`reap` (#link(<ch-fission>)[Chapter 6]).],
     [`early_cancel_checkpoint` hoists `Cancel::check()?` before expensive linear acquisitions.],
     [`borrow_deref_ref`, `needless_pass_by_ref_mut`],
     [`&mut T` locks the entire struct, forcing split-struct workarounds.],
@@ -6667,7 +6649,7 @@ Codex generates four views directly from compiler metadata. Linear typestate dia
 
 Because Vesper has no ambient authority, every documented function and package carries compiler-verified capability badges derived from `eff [...]` and `Loom.toml` (#link(<ch-10-2>)[Section 11.2]): *Zero-Alloc* (when `Alloc` is absent from `eff [...]`), *Pure* (`eff []`), *Uncancellable Linear I/O* (`res(eff) = linear`), *Abortable Checkpoint* (when `Fail[E]` or `Cancel` is present, alerting callers holding live `Mode::Linear` values), *Constant-Time Verified* (`eff [ConstTime]`, #link(<ch-27>)[Chapter 30]), and *Hard-Realtime Safe* (`@realtime` WCSD stack byte bound, #link(<ch-24-5>)[Section 27.5] and #link(<ch-40-1>)[Section 43.1]).
 
-Typical doctest runners invoke full compiler backends and host linkers while running examples with ambient filesystem and network access. Vesper Codex parses all `///` code blocks across a package, wraps each example as an isolated entry function inside a single in-memory native JIT module (#link(<ch-7>)[Chapter 8]), and executes each snippet inside a resettable 64 KiB `VirtualArena` under *SimPulse* deterministic virtual I/O and clocks (#link(<ch-14-6>)[Section 15.6]) with no object files or system linker calls. Every doctest passes through full Stage 3 PCG checking so documentation snippets cannot omit linear obligation cleanup. Negative examples marked `compile_fail(E0301)` assert exact diagnostic error codes (#link(<ch-17-4>)[Section 18.4]) so broken substructural examples cannot pass for the wrong reason.
+Typical doctest runners invoke full compiler backends and host linkers while running examples with ambient filesystem and network access. Vesper Codex parses all `///` code blocks across a package, wraps each example as an isolated entry function inside a single in-memory native JIT module (#link(<ch-7>)[Chapter 8]), and executes each snippet inside a resettable 64 KiB `VirtualArena` under *SimPulse* deterministic virtual I/O and clocks (#link(<ch-14-6>)[Section 15.6]) with no object files or system linker calls. Every doctest passes through full Stage 3 PCG checking so documentation snippets cannot omit linear obligation cleanup. Negative examples marked `compile_fail(E0402)` assert exact diagnostic error codes (#link(<ch-17-4>)[Section 18.4]) so broken substructural examples cannot pass for the wrong reason.
 
 Codex reads directly from `~/.vesper/store/` (`OLEAN_CERTS`, #link(<ch-8-4>)[Section 9.4]): functions verified with `vesper verify` carry a green *Verified (0 sorryAx)* badge that expands inline to show the extracted prophecy-free Lean 4 functional model (`Funs.lean`), exported invariants (`Specs.lean`), and kernel-audited axiom footprint. Codex also indexes canonical `impl` blocks alongside third-party *Vesper Pact* named models (#link(<ch-6-3>)[Section 7.3]), resolves intra-doc `[Type::method]` links inside the Stage 1 lossless CST (reporting broken links in under 2 ms in Vesper Lens), and computes automatic SemVer API diffs across `mif:blake3` versions through `vesper-semver` (#link(<ch-11>)[Chapter 12]).
 
@@ -6702,11 +6684,11 @@ Doc comments (`//!` module docs and `///` item docs) are first-class nodes in Ve
 /// })
 /// ```
 ///
-/// Leaving a [WriteTxn] unconsumed across an abortable `?` operator is statically rejected with `E0301`:
-/// ```vesper,compile_fail(E0301)
+/// Leaving a [WriteTxn] unconsumed across an abortable `?` operator is statically rejected with `E0402`:
+/// ```vesper,compile_fail(E0402)
 /// fn broken_caller(in batch: RecordBatch) -> CommitReceipt eff [Storage, Fail[IoError]] {
 ///     let tx: WriteTxn = Storage::begin_txn(4096);
-///     validate_crc(in batch)?; // ERROR E0301: `tx` is Mode::Linear across `Fail` (res = affine)!
+///     validate_crc(in batch)?; // ERROR E0402: `tx` is Mode::Linear across `Fail` (res = affine)!
 ///     tx.commit()
 /// }
 /// ```
@@ -6915,7 +6897,7 @@ Chroma separates syntax-only rendering from type-enriched rendering. Tier 0 runs
 
 Hand-tuned sRGB syntax themes often suffer uneven perceived brightness, leaving punctuation, `inout` projections, or linear obligation markers glaring or hard to read across dark and light backgrounds. Chroma defines its themes (*Vesper Dusk* dark and *Vesper Dawn* light) in *OKLCH perceptual color space* (Lightness, Chroma, Hue), assigning distinct hue families to Vesper's core constructs: warm amber-coral for linear types, `sink` transfers, and obligation underlines; cool cyan-teal for second-class `inout` mutable `FieldTree` projections; iris-violet for `eff [...]` lexical capabilities and `handle` blocks; emerald for `@proof` anchors and `wire struct` endian scalars (`u32be`, `u64le`); and neutral slate for `copy`/`in` bindings. Each palette is audited statically for at least 7.0:1 WCAG AAA contrast on primary tokens and at least 4.5:1 on comments.
 
-Code screenshot tools in JavaScript and Rust ecosystems typically depend on headless Chromium (1 to 3 seconds startup and over 300 MiB RAM per render) or bitmap renderers (`silicon`) that lack programming-font ligature shaping, vector zoom, or semantic compiler callouts. `vesper shot` renders standalone vector SVGs and 4x Retina PNGs natively in under 4 milliseconds with no browser dependency. It shapes OpenType programming ligatures (arrow, fat-arrow, scope-colon) into glyph runs and supports optional window chrome, elevation shadows, mode-legend pills, and inline *Twoslash-style Callout Pins* showing inferred modal kinds, `wire struct` byte spans, or `E0301` Resumption Frame notes directly on the card.
+Code screenshot tools in JavaScript and Rust ecosystems typically depend on headless Chromium (1 to 3 seconds startup and over 300 MiB RAM per render) or bitmap renderers (`silicon`) that lack programming-font ligature shaping, vector zoom, or semantic compiler callouts. `vesper shot` renders standalone vector SVGs and 4x Retina PNGs natively in under 4 milliseconds with no browser dependency. It shapes OpenType programming ligatures (arrow, fat-arrow, scope-colon) into glyph runs and supports optional window chrome, elevation shadows, mode-legend pills, and inline *Twoslash-style Callout Pins* showing inferred modal kinds, `wire struct` byte spans, or `E0402` Resumption Frame notes directly on the card.
 
 For `vesper-lang.org` documentation, tutorials, and posts, `vesper highlight --html` emits semantic HTML styled with CSS custom properties (`--vc-fg`, `--vc-linear`, `--vc-inout`, `--vc-eff`) for instant dark/light toggling without layout shift and byte-accurate clipboard copying (`user-select: none` on line numbers, pass-mode pills, and callout boxes). For interactive browser sandboxes, the same Vesper package compiles to a standalone 26 KiB WebAssembly module (`vesper-chroma.wasm`) with no WASI runtime overhead, re-highlighting live keystrokes in under 0.3 ms at 120 fps and rendering client-side hover cards for `FieldTree` disjointness and `eff [...]` rows.
 
@@ -6935,28 +6917,16 @@ wire struct ChromaTokenSpanWire {
     hover_sym_id: u32le,   // Optional index into Twoslash inferred-type / byte-offset hover table
 }
 
-// Website showcase snippet rendered via: vesper shot examples/wal_txn.ves -o site/cards/wal_txn.png
-@shot(title = 'wal_txn.ves — Disjoint Projections & Linear Exhaustion', theme = 'vesper-dusk', dpi = 4)
-fn append_verified_batch(
-    inout broker.{index, metrics}: Broker,
-    in config: BrokerConfig,
-    sink batch: RecordBatch,
-) -> CommitReceipt eff [Storage, Fail[IoError]] {
-    let tx: WriteTxn = Storage::begin_txn(config.max_batch_bytes);
-    //  ^? WriteTxn : mod linear (underlined in solar-amber until commit or abort)
-
-    match validate_crc(in batch) {
-        Ok(()) => {
-            broker.index.insert_in_place(sink batch);
-            broker.metrics.batches_written += 1;
-            tx.commit() //^! Discharges linear tx across uncancellable Storage + Fail
-        }
-        Err(err) => {
-            Storage::recycle_batch(sink batch);
-            tx.abort(); //^! Mandatory linear cleanup on Err branch (enforced by [T-Let])
-            Fail::raise(err)
-        }
-    }
+// Illustrative shot annotations on the Chapter 1 transaction.
+@shot(title = 'WriteTxn — Disjoint Projections', theme = 'vesper-dusk', dpi = 4)
+fn append_or_fail(
+    inout broker: Broker,
+    inout store: Storage,
+    sink batch: RecordBatch
+) -> u64 eff [Fail[IoError]] {
+    append_batch(inout broker, in broker.config, inout store, sink batch)?
+    //           ^? exclusive index and metrics, shared config
+    //                                                                 ^! no live WriteTxn
 }
 ```
 
@@ -14098,6 +14068,40 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
     [The pass table permits only shared uses of an `in` hole and only `out` uses of an `out` hole. Actual rule expansion remains outside this model.],
   ),
   kind: table,
+)
+
+*Evidence for Chapter 1.* The following results have separate hypotheses. In particular, a byte trace must account for every machine access, and the lease model assumes a driver that implements its transition rules. The publication check also extracts the transaction from source and replays its correspondence proof.
+
+#let _evidence(module, ..names) = [
+  #text(weight: "bold", size: 8pt, module)
+  #linebreak()
+  #_matrix-citations("", module, "Vesper." + module, ..names.pos())
+]
+
+#table(
+  columns: (46%, 54%),
+  align: (left, left),
+  table.header([*Module and theorem*], [*Scope of the result*]),
+  [#_evidence("WalSafety", "SingleSlot.crc_correspondence", "SingleSlot.append_contract")],
+  [One slot closes on success or definite failure. CRC and counter checks precede publication. Crash recovery is outside the model.],
+  [#_evidence("MetatheoryUnified", "join_le_iff", "aggregate_le_iff", "inherited_restrictions", "ordered_dependency_rejected")],
+  [Variant joins bound the field modes. Restrictions propagate along finite paths in a stable graph.],
+  [#_evidence("GroundCalls", "congruence", "extend", "reduction_exact")],
+  [A finite set of reachable calls admits a total interpretation exactly when equal inputs agree for each symbol.],
+  [#_evidence("StrongUpdate", "Graph.update_iff", "Graph.allocate", "Graph.redirect_valid", "Graph.incoming_required")],
+  [Graph updates check incoming dependencies as well as the outgoing edges of the replacement.],
+  [#_evidence("HandlerEvidence", "depth_in_bounds", "lexical_load", "untouched", "spill_round_trip", "unwound_rejected")],
+  [Lexical loads resolve in the slot model. A protected spill survives, and a removed frame cannot be read.],
+  [#_evidence("HandlerGrades", "fuse_arena", "unguarded_fusion_changes_result")],
+  [Fusion needs both a grade and enough arena space. A counterexample explains why its premises matter.],
+  [#_evidence("AnvilIntegrationSafety", "permits_iff", "transitive_confinement", "empty_grant_blocks_emission")],
+  [Finite expansion chains stay within the caller’s grant under the modeled delegation checks.],
+  [#_evidence("ReleaseContract", "least_closed", "ceiling_exact", "upgrade_chain", "client_transport", "distinct_brand_rejected")],
+  [Closed capability rows account for all finite paths. A compatible export preserves client predicates over identity and cost.],
+  [#_evidence("ScopedMemory", "separate_bytes", "diamond", "covered", "commute", "serializable", "path_order", "joined_order", "split_access")],
+  [Ordering shared cuts separates half-open slices. Two covered workers with independent accesses see the same reads and final memory under every interleaving.],
+  [#_evidence("FiberLease", "stable_lease", "publication_safe", "cancellation_preserves_publication", "reading_requires_completion", "no_resume_after_exit", "stale_completion", "repeated_completion", "barrier_exact", "barrier_ready")],
+  [A lease persists through suspension. Cancelled runs preserve publication. The barrier counts matching terminal tickets once.],
 )
 
 === A.2 Core Substructural Calculus and PCG Disjointness (`lean/MetatheoryAppendix.lean`)

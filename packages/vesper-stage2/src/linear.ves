@@ -1,7 +1,7 @@
 // Linear ownership in Stage 2 (#2701): every owned binding of a linear type
 // that names a source linear type, Cranelift handle, region handle, or generated linear
 // frame or yielded linear item (including through an aggregate), or lives in
-// a function with Option propagation, is
+// a function with Option or Result propagation, is
 // consumed exactly once on every returning path, as src/check.rs requires:
 //
 // - E0302: an owned linear binding is still live where its scope ends, at
@@ -10,6 +10,7 @@
 //   iteration of the loop that moved it);
 // - E0309: the branches of an `if` or `match` leave a linear binding
 //   consumed on some paths and live on others.
+// - E0402: a Result ? can abandon an owned linear value on failure.
 //
 // The pass walks each function body of the typed IR AST after
 // `typecheck_ast`, reading binding types from the spans it records. A
@@ -26,7 +27,8 @@ use @vesper/ast::generators::{
 };
 use @vesper/check-data::names::{GENERATOR_LOCAL_SLOT_PREFIX, GENERATOR_STATE_FIELD, Names};
 use @vesper/check-data::types::{
-    FAIL_NAME, RESULT_OK_CTOR, RESULT_ERROR_CTOR, TyKind, TyMode, TyPass, Types, substitute
+    FAIL_NAME, RESULT_OK_CTOR, RESULT_ERROR_CTOR, RESULT_ARITY, RESULT_ERROR_ARG, TyKind, TyMode,
+    TyPass, Types, substitute
 };
 use @vesper/check-data::util::{add, copy_seq, inc, n32, push_decimal, u32_at, w};
 use @vesper/check-data::world::{
@@ -110,7 +112,6 @@ const SPACE: u8 = 32;
 const OPEN_BRACKET: u8 = 91;
 const UPPER_A: u8 = 65;
 const UPPER_Z: u8 = 90;
-const OPTION: Str = "Option";
 const OPTION_OPEN: Str = "Option[";
 const POLL_FAILURE_OPERATION: Str = "raise";
 const UNIT_TYPE: Str = "Unit";
@@ -149,6 +150,8 @@ pub enum LinearCode: _ {
     OpaquePushGeneratorLoan = 16,
     BorrowedBox = 17,
     ScopeAbort = 18,
+    PropagationAbort = 19,
+    Discarded = 20,
 }
 
 copy struct Lb {
@@ -229,6 +232,8 @@ copy struct LoanStep {
 copy struct CatchFrame {
     handler: Hd,
     first_clause: u64,
+    first_local: u64,
+    exit_start: u64,
 }
 
 copy struct StreamSite {
@@ -278,7 +283,7 @@ struct Lc {
     pure: bool,
     region_labels: ChunkSeq[u32],
     region_active: bool,
-    track_option_exits: bool,
+    track_propagation_exits: bool,
     guard_limit: u64,
     loans: ChunkSeq[ArgumentLoan],
     loan_steps: ChunkSeq[LoanStep],
@@ -287,6 +292,8 @@ struct Lc {
     locating_projection: u64,
     catches: ChunkSeq[CatchFrame],
     reached_clauses: ChunkSeq[bool],
+    // Saved ownership of outer bindings at locally caught Result exits.
+    failure_states: ChunkSeq[u8],
     sequence_probe: bool,
     sequence_loops: ChunkSeq[SequenceLoop],
 }
@@ -306,7 +313,7 @@ fn report(inout lc: Lc, code: u8, b: Lb) {
 
 fn is_linear(inout c: Ctx, in lc: Lc, ty: u32) -> bool {
     ty != NONE32
-        && (lc.track_option_exits
+        && (lc.track_propagation_exits
             || (lc.handles.len() > 0 && mentions_handle(in c.types, in lc.handles, ty, 0)))
         && mode_of(inout c.types, in c.names, in c.world, ty, in lc.bounds) == TyMode::Linear
 }
@@ -698,7 +705,9 @@ fn preserves_generator_pattern(in names: Names, in a: Ast, pid: u64) -> bool {
 
 // `ty` supplies the types of wildcards and fields the pattern omits.
 fn consumes_linear_item_pattern(inout c: Ctx, in lc: Lc, in a: Ast, pid: u64, ty: u32) -> bool {
-    if !strict_linear_resource(inout c, in lc, ty) {
+    if ty == lc.never_ty
+        || (!strict_linear_resource(inout c, in lc, ty) && !is_linear(inout c, in lc, ty))
+    {
         return true;
     }
     if pid == NONE64 {
@@ -1039,10 +1048,34 @@ fn named_ends_before(in lc: Lc, first: LoanStep, second: LoanStep) -> bool {
     if lc.cut_order.len() != 0 {
         let lower = find(in lc, n32(first.end_name));
         let upper = find(in lc, n32(second.start_name));
-        for fact in lc.cut_order {
-            if lower == fact.lower && upper == fact.upper {
-                return true;
+        if lower == NONE64 || upper == NONE64 {
+            return false;
+        }
+        // Edges are indexed by stable parameter bindings. Walk only
+        // the current branch's facts, in either declaration order. A
+        // visited set handles equality cycles and bounds the queue.
+        let mut seen = ChunkSeq::new[bool]();
+        seen.resize(lc.env.len(), false);
+        let mut pending = ChunkSeq::new[u64]();
+        pending.push(lower);
+        seen.try_set(lower, true);
+        let mut head: u64 = 0;
+        while head < pending.len() {
+            if let Option::Some(current) = pending.try_get(head) {
+                for fact in lc.cut_order {
+                    if fact.lower != current {
+                        continue;
+                    }
+                    if fact.upper == upper {
+                        return true;
+                    }
+                    if seen.try_get(fact.upper) == Option::Some(false) {
+                        seen.try_set(fact.upper, true);
+                        pending.push(fact.upper);
+                    }
+                }
             }
+            head = inc(head);
         }
     }
     false
@@ -1650,6 +1683,25 @@ pub fn scope_declaration(in a: Ast, f: FnR) -> bool {
     true
 }
 
+// An unconditional final return has the same control flow as the tail
+// expression. Earlier returns and propagation still need a child frame.
+pub fn final_return(in a: Ast, block: Ex) -> u64 {
+    if block.kind != X_BLOCK {
+        return NONE64;
+    }
+    let mut tail = block.b;
+    if tail == NONE64 && block.n > 0 {
+        let last = add(block.a, (block.n -% 1) *% STATEMENT_WORDS);
+        if a.x(last) == 0 {
+            tail = a.x(add(last, PAIR_WORDS));
+        }
+    }
+    if tail != NONE64 && a.ex(tail).kind == X_RETURN && a.ex(tail).a != NONE64 {
+        return tail;
+    }
+    NONE64
+}
+
 pub fn scope_blocks(inout a: Ast, in c: Ctx) {
     let scope = c.names.lookup(in PULSE_SCOPE.as_bytes());
     let decl = a.fn_index(scope);
@@ -1676,12 +1728,14 @@ pub fn scope_blocks(inout a: Ast, in c: Ctx) {
             if literal.kind != X_CLOSURE || literal.n != 0 || literal.m != 0 {
                 break;
             }
-            let child = a.ex(literal.c);
+            let mut child = a.ex(literal.c);
+            let tail = final_return(in a, child);
             let mut local_control = false;
             for k in 0..a.exs.len() {
                 let access = a.ex(k);
                 if access.s0 >= child.s0
                     && access.s1 <= child.s1
+                    && k != tail
                     && (access.kind == X_RETURN || access.kind == X_TRY)
                 {
                     local_control = true;
@@ -1691,7 +1745,16 @@ pub fn scope_blocks(inout a: Ast, in c: Ctx) {
             if local_control {
                 break;
             }
-            blocks.push(literal.c);
+            if tail == NONE64 {
+                blocks.push(literal.c);
+            } else {
+                if child.b == NONE64 {
+                    child.n = child.n -% 1;
+                }
+                child.b = a.ex(tail).a;
+                blocks.push(a.exs.len());
+                a.exs.push(child);
+            }
         }
         if blocks.len() == PULSE_ARMS {
             e.kind = X_TUPLE;
@@ -1734,16 +1797,16 @@ fn child_cuts(in a: Ast, child: Ex, inout path: ChunkSeq[LoanStep]) {
 // argument loan calculus, including its interval and index proofs.
 const SLICE_LENGTH: Str = "len";
 
-fn scope_loans(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex) {
+fn scope_loans(inout c: Ctx, inout lc: Lc, in a: Ast, left: u64, right: u64) {
     // The first result remains live until the second child completes.
     // The generic helper alone cannot establish this conditional
     // obligation. Check the concrete first result and second body.
-    let first = a.ex(a.x(e.a));
+    let first = a.ex(left);
     let ty = c.world.expr_type(first.s0, first.s1);
     if ty != NONE32
         && mode_of(inout c.types, in c.names, in c.world, ty, in lc.bounds) == TyMode::Linear
     {
-        let second = a.x(inc(e.a));
+        let second = right;
         let mut checked = ChunkSeq::new[u32]();
         if !resumptive_expression(inout c, in a, second, inout checked, 0, NONE32, NONE32, NONE32) {
             report_stream_control(inout lc, LinearCode::ScopeAbort, a.ex(second));
@@ -1753,7 +1816,7 @@ fn scope_loans(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex) {
     let loan_mark = lc.loans.len();
     let step_mark = lc.loan_steps.len();
     for arm in 0..PULSE_ARMS {
-        let child = a.ex(a.x(add(e.a, arm)));
+        let child = if arm == 0 { a.ex(left) } else { a.ex(right) };
         let mut bases = ChunkSeq::new[u64]();
         let mut changed = ChunkSeq::new[u64]();
         let mut places = ChunkSeq::new[u64]();
@@ -1927,7 +1990,7 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         use_name(inout lc, n32(e.a), moving, e);
     } else if k == X_TUPLE {
         if e.b == SCOPED_PAIR {
-            scope_loans(inout c, inout lc, in a, e);
+            scope_loans(inout c, inout lc, in a, a.x(e.a), a.x(inc(e.a)));
         }
         for i in 0..e.n {
             walk(inout c, inout lc, in a, a.x(add(e.a, i)), true);
@@ -1997,14 +2060,19 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
             }
             if i != NONE64 && binding(in lc, i).state != Own::Unknown {
                 let old = binding(in lc, i);
-                if old.strict_linear && (!old.owned || old.state == Own::Live) {
+                if (!old.owned && (old.strict_linear || is_linear(inout c, in lc, old.ty)))
+                    || (old.required && old.state == Own::Live)
+                {
                     report(inout lc, LinearCode::Leaked, old);
                 }
                 set_state(inout lc, i, Own::Live);
             }
         } else {
-            if strict_linear_item(inout c, in lc, c.world.expr_type(target.s0, target.s1)) {
+            let ty = c.world.expr_type(target.s0, target.s1);
+            if strict_linear_item(inout c, in lc, ty) {
                 report_stream_control(inout lc, LinearCode::StreamExit, target);
+            } else if ty != lc.never_ty && is_linear(inout c, in lc, ty) {
+                report_stream_control(inout lc, LinearCode::Discarded, target);
             }
             walk(inout c, inout lc, in a, e.b, false);
         }
@@ -2028,18 +2096,25 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
                 if (owned || generator_resource(in c, in lc, ty))
                     && !consumes_linear_item_pattern(inout c, in lc, in a, pat, ty)
                 {
-                    report_stream_control(inout lc, LinearCode::StreamExit, value_expr);
+                    let code = if strict_linear_resource(inout c, in lc, ty) {
+                        LinearCode::StreamExit
+                    } else {
+                        LinearCode::Discarded
+                    };
+                    report_stream_control(inout lc, code, value_expr);
                 }
                 walk(inout c, inout lc, in a, value, true);
                 bind_pattern(inout c, inout lc, in a, pat, owned);
             } else {
                 let value_expr = a.ex(value);
-                if strict_linear_resource(
-                    inout c,
-                    in lc,
-                    c.world.expr_type(value_expr.s0, value_expr.s1)
-                ) {
+                let ty = c.world.expr_type(value_expr.s0, value_expr.s1);
+                if strict_linear_resource(inout c, in lc, ty) {
                     report_stream_control(inout lc, LinearCode::StreamExit, value_expr);
+                } else if ty != lc.never_ty
+                    && owned_value(in lc, in a, value)
+                    && is_linear(inout c, in lc, ty)
+                {
+                    report_stream_control(inout lc, LinearCode::Discarded, value_expr);
                 }
                 walk(inout c, inout lc, in a, value, false);
             }
@@ -2064,6 +2139,8 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         walk(inout c, inout lc, in a, e.a, true);
         if e.b != 0 && !lc.dead {
             check_live(inout lc, 0);
+        } else if !lc.dead {
+            check_failure_exit(in c, inout lc, in a, a.ex(e.a));
         }
     } else if k == X_IF {
         walk(inout c, inout lc, in a, e.a, false);
@@ -2087,6 +2164,7 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         let value_ty = c.world.expr_type(value.s0, value.s1);
         let linear = generator_resource(in c, in lc, value_ty);
         let consumes_item = owned && strict_linear_item(inout c, in lc, value_ty);
+        let owned_linear = owned && is_linear(inout c, in lc, value_ty);
         let mut binding_arms = false;
         for i in 0..e.n {
             if binds(in a, a.x(add(e.b, wrapping_mul(i, PAIR_WORDS)))) {
@@ -2095,13 +2173,18 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         }
         // A constructor producing an owned container has no binding to keep
         // it alive. Check even a nullary arm (e.g. taking an empty slot).
-        let temporary_cursor = linear && place_root(in a, e.a) == NONE32;
-        if (linear && binding_arms) || temporary_cursor || consumes_item {
+        let temporary_cursor = (linear || owned_linear) && place_root(in a, e.a) == NONE32;
+        if ((linear || owned_linear) && binding_arms) || temporary_cursor || consumes_item {
             for i in 0..e.n {
                 if a.first_match_row(e, i) {
                     let pat = a.match_pattern(e, i);
                     if !consumes_linear_item_pattern(inout c, in lc, in a, pat, value_ty) {
-                        report_stream_control(inout lc, LinearCode::StreamExit, value);
+                        let code = if linear || consumes_item {
+                            LinearCode::StreamExit
+                        } else {
+                            LinearCode::Discarded
+                        };
+                        report_stream_control(inout lc, code, value);
                     }
                 }
             }
@@ -2269,7 +2352,7 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
             walk(inout c, inout lc, in a, handler.body, true);
             let _ = lc.region_labels.pop();
         } else if lc.catches.len() != 0
-            || (lc.track_option_exits && has_option_exit(in a, in c, handler.body))
+            || (lc.track_propagation_exits && has_propagation_exit(in a, handler.body))
         {
             // A propagation exit in the handled body returns to the same
             // lexical function or closure and can leave owned places live.
@@ -2738,10 +2821,32 @@ fn observe_clause(inout c: Ctx, inout lc: Lc, in a: Ast, clause: Cl) -> bool {
 
 fn walk_handled_body(inout c: Ctx, inout lc: Lc, in a: Ast, handler: Hd, expr: Ex) {
     let first = lc.reached_clauses.len();
+    let start = lc.failure_states.len();
+    let outer = lc.env.len();
+    lc.failure_states.resize(add(start, outer), Own::Unknown);
     lc.reached_clauses.resize(add(first, handler.op_count), false);
-    lc.catches.push(CatchFrame { handler: handler, first_clause: first });
+    lc.catches.push(CatchFrame {
+        handler: handler,
+        first_clause: first,
+        first_local: outer,
+        exit_start: start
+    });
     walk(inout c, inout lc, in a, handler.body, true);
     let _ = lc.catches.pop();
+    // A catch can skip the tail of the body. A move only in that tail
+    // cannot discharge an obligation on the failure branch.
+    for i in 0..outer {
+        let saved = lc.failure_states.try_get(add(start, i)).unwrap_or(Own::Unknown);
+        if saved != Own::Unknown {
+            let b = binding(in lc, i);
+            if lc.dead {
+                set_state(inout lc, i, saved);
+            } else if b.required && b.state != saved {
+                report(inout lc, LinearCode::Merged, b);
+            }
+        }
+    }
+    lc.failure_states.truncate(start);
     if !lc.dead && lc.catches.len() != 0 {
         let _ = observe_clause(inout c, inout lc, in a, a.clause(handler.return_clause));
     }
@@ -3013,6 +3118,24 @@ fn track_capture(inout c: Ctx, inout lc: Lc, source: Ex, ty: u32) {
 
 fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_call: bool) {
     let callee = a.ex(e.a);
+    // A child with an early exit stays a closure. Its loans still span
+    // the other child even though scope_blocks could not inline it.
+    if e.n == PULSE_ARMS
+        && callee.kind == X_NAME
+        && c.names.has_prefix(n32(callee.a), in PULSE_SCOPE.as_bytes())
+        && c.names.lookup(in PULSE_SCOPE.as_bytes()) == n32(callee.a)
+    {
+        let decl = a.fn_index(n32(callee.a));
+        let left = a.ex(a.x(inc(e.b)));
+        let right = a.ex(a.x(inc(add(e.b, PAIR_WORDS))));
+        if decl != NONE64
+            && scope_declaration(in a, a.function(decl))
+            && left.kind == X_CLOSURE
+            && right.kind == X_CLOSURE
+        {
+            scope_loans(inout c, inout lc, in a, left.c, right.c);
+        }
+    }
     if lc.resume != NONE64 && callee.kind == X_NAME {
         let i = find(in lc, n32(callee.a));
         if i != NONE64 && binding(in lc, i).continuation {
@@ -4070,17 +4193,52 @@ fn leave_loop(inout lc: Lc, to_exit: bool, at: Ex) {
     lc.dead = true;
 }
 
-fn option_exit(in c: Ctx, expr: Ex) -> bool {
-    if expr.kind != X_TRY || expr.b == 0 {
-        return false;
+// An effectful Result ? abandons the continuation up to the matching
+// Fail handler. The operand has already moved any arguments it consumes.
+fn check_failure_exit(in c: Ctx, inout lc: Lc, in a: Ast, operand: Ex) {
+    let ty = c.world.expr_type(operand.s0, operand.s1);
+    let mut first: u64 = 0;
+    if ty != NONE32 && c.types.arity(ty) == RESULT_ARITY {
+        let error = c.types.arg(ty, RESULT_ERROR_ARG);
+        let mut i = lc.catches.len();
+        while i > 0 {
+            i = i -% 1;
+            if let Option::Some(frame) = lc.catches.try_get(i) {
+                let h = frame.handler;
+                if h.label == 0
+                    && h.eff_name == c.names.lookup(in FAIL_NAME.as_bytes())
+                    && h.arg_ty_count == 1
+                    && n32(a.x(h.arg_ty_start)) == error
+                {
+                    first = frame.first_local;
+                    for j in 0..first {
+                        let b = binding(in lc, j);
+                        if b.required {
+                            let at = add(frame.exit_start, j);
+                            let old = lc.failure_states.try_get(at).unwrap_or(Own::Unknown);
+                            if old != Own::Unknown && old != b.state {
+                                report(inout lc, LinearCode::Merged, b);
+                            }
+                            let _ = lc.failure_states.try_set(at, b.state);
+                        }
+                    }
+                    let _ = lc.reached_clauses.try_set(frame.first_clause, true);
+                    break;
+                }
+            }
+        }
     }
-    let result = n32(wrapping_sub(expr.b, 1));
-    c.names.spells(c.types.name(result), in OPTION.as_bytes())
+    for i in first..lc.env.len() {
+        let b = binding(in lc, i);
+        if b.required && b.state == Own::Live {
+            report(inout lc, LinearCode::PropagationAbort, b);
+        }
+    }
 }
 
-fn has_option_exit(in a: Ast, in c: Ctx, id: u64) -> bool {
+fn has_propagation_exit(in a: Ast, id: u64) -> bool {
     let expr = a.ex(id);
-    if option_exit(in c, expr) {
+    if expr.kind == X_TRY {
         return true;
     }
     if expr.kind == X_CLOSURE {
@@ -4090,7 +4248,7 @@ fn has_option_exit(in a: Ast, in c: Ctx, id: u64) -> bool {
     children(in a, expr, inout kids);
     for i in 0..kids.len() {
         if let Option::Some(child) = kids.try_get(i) {
-            if has_option_exit(in a, in c, child) {
+            if has_propagation_exit(in a, child) {
                 return true;
             }
         }
@@ -4129,7 +4287,7 @@ fn ownership_context(
     func: FnR,
     in handles: ChunkSeq[u32],
     region_active: bool,
-    track_option_exits: bool,
+    track_propagation_exits: bool,
     in moves: StreamMoves
 ) -> Lc {
     let mut bounds = bounds_new();
@@ -4163,7 +4321,7 @@ fn ownership_context(
         pure: func.effects == c.types.empty_row,
         region_labels: ChunkSeq::new[u32](),
         region_active: region_active,
-        track_option_exits: track_option_exits,
+        track_propagation_exits: track_propagation_exits,
         guard_limit: NONE64,
         loans: ChunkSeq::new[ArgumentLoan](),
         loan_steps: ChunkSeq::new[LoanStep](),
@@ -4172,6 +4330,7 @@ fn ownership_context(
         locating_projection: NONE64,
         catches: ChunkSeq::new[CatchFrame](),
         reached_clauses: ChunkSeq::new[bool](),
+        failure_states: ChunkSeq::new[u8](),
         sequence_probe: false,
         sequence_loops: ChunkSeq::new[SequenceLoop](),
     };
@@ -4201,7 +4360,7 @@ fn check_fn(
     func: FnR,
     in handles: ChunkSeq[u32],
     region_active: bool,
-    track_option_exits: bool,
+    track_propagation_exits: bool,
     in moves: StreamMoves
 ) -> LinearFault {
     let mut lc = ownership_context(
@@ -4210,7 +4369,7 @@ fn check_fn(
         func,
         in handles,
         region_active,
-        track_option_exits,
+        track_propagation_exits,
         in moves
     );
     for i in 0..func.param_count {
@@ -4220,7 +4379,7 @@ fn check_fn(
     finish_body(inout c, inout lc, in a, func.body)
 }
 
-fn check_option_closures(
+fn check_propagating_closures(
     in a: Ast,
     inout c: Ctx,
     owner: FnR,
@@ -4228,7 +4387,7 @@ fn check_option_closures(
     in moves: StreamMoves
 ) -> LinearFault {
     let expr = a.ex(id);
-    if expr.kind == X_CLOSURE && has_option_exit(in a, in c, expr.c) {
+    if expr.kind == X_CLOSURE && has_propagation_exit(in a, expr.c) {
         let empty = ChunkSeq::new[u32]();
         let mut lc = ownership_context(inout c, in a, owner, in empty, false, true, in moves);
         let ty = c.world.expr_type(expr.s0, expr.s1);
@@ -4250,7 +4409,7 @@ fn check_option_closures(
     children(in a, expr, inout kids);
     for i in 0..kids.len() {
         if let Option::Some(child) = kids.try_get(i) {
-            let fault = check_option_closures(in a, inout c, owner, child, in moves);
+            let fault = check_propagating_closures(in a, inout c, owner, child, in moves);
             if fault.code != LinearCode::None {
                 return fault;
             }
@@ -4372,6 +4531,38 @@ fn check_linear_handlers(
     no_fault()
 }
 
+// The cheap name filter must include wrappers, even when a field's type
+// is absent from the wrapper's generic arguments. Revisit earlier entries
+// after a discovery. Each successful pass adds a distinct declared name.
+// mode_of still decides the actual usage for each instantiated binding.
+fn include_linear_containers(in c: Ctx, inout handles: ChunkSeq[u32]) {
+    let mut previous: u64 = 0;
+    while previous != handles.len() {
+        previous = handles.len();
+        for i in 0..c.world.adts.len() {
+            let adt = c.world.adt(n32(i));
+            if has_name(in handles, adt.name) {
+                continue;
+            }
+            let mut found = false;
+            for vi in 0..w(adt.vn) {
+                let variant = c.world.variant(add(w(adt.va), vi));
+                for fi in 0..w(variant.fc) {
+                    let field = c.world.field(add(w(variant.fa), fi));
+                    if field.ty != NONE32 && mentions_handle(in c.types, in handles, field.ty, 0) {
+                        found = true;
+                        break;
+                    }
+                }
+                if found {
+                    handles.push(adt.name);
+                    break;
+                }
+            }
+        }
+    }
+}
+
 // The first linear-ownership fault of the program's function bodies.
 pub fn check_linear(in a: Ast, inout c: Ctx) -> LinearFault {
     let mut handles = cranelift_handles(in c.names);
@@ -4384,6 +4575,7 @@ pub fn check_linear(in a: Ast, inout c: Ctx) -> LinearFault {
             handles.push(adt.name);
         }
     }
+    include_linear_containers(in c, inout handles);
     let region_active = builtin_region(in a, in c.names, c.world.k.region);
     check_functions(in a, inout c, in handles, region_active)
 }
@@ -4600,11 +4792,11 @@ fn check_functions(
             }
         }
     }
-    let mut option_exits = false;
+    let mut propagation_exits = false;
     let mut argument_loans = false;
     for i in 0..a.exs.len() {
         let expr = a.ex(i);
-        option_exits = option_exits || option_exit(in c, expr);
+        propagation_exits = propagation_exits || expr.kind == X_TRY;
         argument_loans = argument_loans
             || has_push_loans(expr)
             || (expr.kind == X_TUPLE && expr.b == SCOPED_PAIR)
@@ -4613,7 +4805,7 @@ fn check_functions(
                     || (expr.n == 1
                         && (a.ex(expr.a).kind == X_FIELD
                             || inline_constructor(in c, a.ex(expr.a))))));
-        if option_exits && argument_loans {
+        if propagation_exits && argument_loans {
             break;
         }
     }
@@ -4630,7 +4822,7 @@ fn check_functions(
                 break;
             }
         }
-        if !guarded && !option_exits && !argument_loans {
+        if !guarded && !propagation_exits && !argument_loans {
             return no_fault();
         }
     }
@@ -4639,21 +4831,21 @@ fn check_functions(
         if func.body == NONE64 {
             continue;
         }
-        let track_option_exits = option_exits && has_option_exit(in a, in c, func.body);
+        let track_propagation_exits = propagation_exits && has_propagation_exit(in a, func.body);
         let fault = check_fn(
             inout c,
             in a,
             func,
             in handles,
             region_active,
-            track_option_exits,
+            track_propagation_exits,
             in moves
         );
         if fault.code != LinearCode::None {
             return fault;
         }
-        if option_exits {
-            let fault = check_option_closures(in a, inout c, func, func.body, in moves);
+        if propagation_exits {
+            let fault = check_propagating_closures(in a, inout c, func, func.body, in moves);
             if fault.code != LinearCode::None {
                 return fault;
             }
@@ -4664,7 +4856,11 @@ fn check_functions(
 
 // The fault as `E0302: ...` text.
 pub fn write_linear_fault(in names: Names, fault: LinearFault, inout r#out: ChunkSeq[u8]) {
-    if fault.code == LinearCode::BorrowedBox {
+    if fault.code == LinearCode::Discarded {
+        r#out.extend(
+            in "E0302: discarded linear value must be destructured or consumed".as_bytes()
+        );
+    } else if fault.code == LinearCode::BorrowedBox {
         r#out.extend(in "E0305: cannot consume borrowed Box '".as_bytes());
         push_name(in names, fault.name, inout r#out);
         r#out.extend(in "'".as_bytes());
@@ -4674,6 +4870,10 @@ pub fn write_linear_fault(in names: Names, fault: LinearFault, inout r#out: Chun
         r#out.extend(in "'".as_bytes());
     } else if fault.code == LinearCode::UnsafeStreamMove {
         r#out.extend(in "E0305: cannot move stream from an unverified owned binding '".as_bytes());
+        push_name(in names, fault.name, inout r#out);
+        r#out.extend(in "'".as_bytes());
+    } else if fault.code == LinearCode::PropagationAbort {
+        r#out.extend(in "E0402: failure propagation would abandon linear binding '".as_bytes());
         push_name(in names, fault.name, inout r#out);
         r#out.extend(in "'".as_bytes());
     } else if fault.code == LinearCode::ScopeAbort {

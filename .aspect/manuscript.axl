@@ -1,5 +1,6 @@
 """Verify the manuscript's source citations, published structure and PDF layout."""
 
+load("@std//hash.axl", "sha256")
 load("./lib/html-fixture.axl", "fragment_attribute", "tags")
 load("./lib/lean-modules.axl", "lean_modules", "lean_order")
 load("./lib/lean-signatures.axl", "lean_headers")
@@ -118,6 +119,30 @@ def _published_blocks(blocks, listings):
     _require(published == listings, "Published Lean blocks differ from the audited source listings")
     return [block["text"] for block in blocks]
 
+_WAL_SOURCE = "examples/wal/src/lib.ves"
+_WAL_PROOF = "WalCorrespondence"
+_WAL_EXTRACTION = "WalExtracted"
+_WAL_THEOREMS = ["Vesper.WalSafety.SingleSlot." + name for name in [
+    "emitted_append",
+    "emitted_handler",
+    "emitted_examples",
+]]
+
+def _wal_listing(source):
+    start = "fn append_batch("
+    _, found, tail = source.partition(start)
+    body, end, _ = tail.partition("fn exercise(")
+    _require(found and end and "fn append_or_fail(" in body, "Missing Chapter 1 transaction functions")
+    return (start + body).strip()
+
+def _compile_wal(ctx, root, artifacts, lean, vesper):
+    # Generate in a fresh directory. A stale extraction cannot satisfy the proof.
+    generated = capture(ctx, vesper, ["emit", "--emit", "lean", _WAL_SOURCE], root)
+    ctx.std.fs.write(artifacts + "/" + _WAL_EXTRACTION + ".lean", generated)
+    for name, directory in [(_WAL_EXTRACTION, artifacts), (_WAL_PROOF, root + "/examples/wal")]:
+        output = artifacts + "/" + name + ".olean"
+        capture(ctx, lean, ["-o", output, name + ".lean"], directory, {"LEAN_PATH": artifacts})
+
 def _audit_sources(ctx, root, audits, lean, vesper):
     artifact_root = scratch_dir(ctx, "manuscript-lean-")
     modules = lean_modules(ctx, root + "/lean")
@@ -128,6 +153,9 @@ def _audit_sources(ctx, root, audits, lean, vesper):
         output = artifact_root + "/" + source.relative[:-5] + ".olean"
         ctx.std.fs.create_dir_all(output.rpartition("/")[0])
         capture(ctx, lean, ["-o", output, source.relative], source.tree, {"LEAN_PATH": artifact_root})
+    _require("WalSafety" in audits, "Missing §9.3 WAL contract")
+    _compile_wal(ctx, root, artifact_root, lean, vesper)
+    audits[_WAL_PROOF] = _WAL_THEOREMS
     for name, theorems in audits.items():
         argv = ["proof-audit", name, "--root", artifact_root, "--lean", lean, "--timeout", "120"]
         for theorem in theorems:
@@ -273,6 +301,8 @@ def _verify(ctx, root, pdf, typst, lean, vesper):
     raw = capture(ctx, typst, ["eval", "--ignore-system-fonts", "--root", root, "--in", root + "/docs/manuscript/main.typ", _QUERY], root)
     publication = json.decode(raw)
     blocks = _published_blocks(publication["blocks"], listings)
+    wal = _wal_listing(ctx.std.fs.read_to_string(root + "/" + _WAL_SOURCE))
+    _require(wal in [block.strip() for block in blocks], "Published §1.4 listing differs from " + _WAL_SOURCE)
     matrix_count = _matrix_theorems(ctx, root, publication["matrix"], audits)
     # Keep the full PDF object dump and extracted XML out of memory during
     # Lean compilation and kernel replay.
@@ -366,6 +396,9 @@ def _test_outline():
 def _test(ctx):
     _test_outline()
     root = ctx.std.env.aspect_root_dir()
+    wal = _wal_listing(ctx.std.fs.read_to_string(root + "/" + _WAL_SOURCE))
+    manuscript = ctx.std.fs.read_to_string(root + "/docs/manuscript/content.typ")
+    _require("```rust\n" + wal + "\n```" in manuscript, "§1.4 must reproduce the transaction source")
     work = scratch_dir(ctx, "vesper-manuscript-tests-")
     ctx.std.fs.create_dir_all(work + "/lean")
     ctx.std.fs.write(work + "/lean/Example.lean", "theorem actual : True := by trivial\n")
@@ -444,4 +477,99 @@ structure Box (T : Type) where
 test = task(
     kind = "test", group = ["manuscript"], summary = "Test manuscript citations, PDF layout and code preservation",
     implementation = _test,
+)
+
+_WAL_CANDIDATE = "wal.wasm"
+_WAL_ENTRY = "vesper:program/entry@0.1.0#main"
+_WAL_MODEL = "WalSafety"
+_WAL_AUDIT = "tools/proof-audit/Audit.lean"
+_WAL_AUDIT_TAG = "VESPER_PROOF_AUDIT_V1:"
+_WAL_MODEL_THEOREMS = ["Vesper.WalSafety.SingleSlot." + name for name in ["crc_correspondence", "append_contract"]]
+_WAL_REQUIRED = {
+    "emitted_append": ["Vesper.append_batch", "Vesper.validate_crc", "Vesper.WalSafety.SingleSlot.append"],
+    "emitted_handler": ["Vesper.append_or_fail", "Vesper.append_batch", "Vesper.WalSafety.SingleSlot.append"],
+    "emitted_examples": ["Vesper.main", "Vesper.exercise", "Vesper.append_or_fail"],
+}
+
+def _file_hash(ctx, path):
+    digest = sha256()
+    for chunk in ctx.std.fs.open(path):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+def _wal_replay(ctx, work, lean, prefix, module, names):
+    request = work + "/" + module + ".json"
+    ctx.std.fs.write(request, json.encode({
+        "schema_version": 1,
+        "root": work,
+        "module": module,
+        "toolchain_prefix": prefix,
+        "theorems": names,
+    }))
+    raw = capture(ctx, lean, ["--run", "Audit.lean", request], work, {"LEAN_PATH": prefix + "/lib/lean"})
+    _require(raw.startswith(_WAL_AUDIT_TAG), "Missing proof audit response")
+    report = json.decode(raw[len(_WAL_AUDIT_TAG):])
+    _require(report["kernel_replayed"] and report["schema_version"] == 1, "Expected kernel replay")
+    _require(sorted([item["name"] for item in report["theorems"]]) == sorted(names), "Incorrect theorem inventory")
+    for item in report["theorems"]:
+        _require(all([axiom in _STANDARD_AXIOMS for axiom in item["axioms"]]), "Unexpected axiom in " + item["name"])
+        for dependency in _WAL_REQUIRED.get(item["name"].rpartition(".")[2], []):
+            _require(dependency in item["dependencies"], "Missing dependency %s in %s" % (dependency, item["name"]))
+
+_WAL_USAGE = "aspect manuscript wal-evidence -- WASMTIME STAGE2.wasm CLI.wasm LEAN CANDIDATE.wasm"
+
+def _wal_evidence(ctx):
+    args = ctx.args.tool_args
+    if len(args) != 5:
+        ctx.std.process.exit(2, _WAL_USAGE)
+    root, cwd = ctx.std.env.aspect_root_dir(), ctx.std.env.current_dir()
+    wasmtime, stage, cli, lean, candidate = [root_path(cwd, value) for value in args]
+    work = scratch_dir(ctx, "wal-evidence-")
+    guest = work + "/guest"
+    ctx.std.fs.create_dir_all(guest + "/examples/wal/src")
+    sources = [_WAL_SOURCE, "examples/wal/Loom.toml"]
+    for source in sources:
+        ctx.std.fs.copy(root + "/" + source, guest + "/" + source)
+    hashes = {source: _file_hash(ctx, guest + "/" + source) for source in sources}
+    hashes["stage2.wasm"] = _file_hash(ctx, stage)
+    hashes["cli.wasm"] = _file_hash(ctx, cli)
+    hashes["candidate"] = _file_hash(ctx, candidate)
+    source = ctx.std.fs.read_to_string(guest + "/" + _WAL_SOURCE)
+    listing = "```rust\n" + _wal_listing(source) + "\n```"
+    _require(listing in ctx.std.fs.read_to_string(root + "/docs/manuscript/content.typ"), "Mismatched transaction listing")
+    # Grant the compiler only the standalone package and its output directory.
+    run = ["run", "--dir", guest + "::."]
+    capture(ctx, wasmtime, run + ["--env", "VESPER_STAGE2_CORE=1", stage, "examples/wal", _WAL_CANDIDATE], work)
+    binary = guest + "/" + _WAL_CANDIDATE
+    _require(ctx.std.fs.exists(binary) and _file_hash(ctx, binary) == hashes["candidate"], "WAL executable differs from a fresh build")
+    result = capture(ctx, wasmtime, ["run", "--invoke", _WAL_ENTRY, binary], work)
+    _require(result.strip() == "0", "WAL executable failed its transaction cases")
+    generated = capture(ctx, wasmtime, run + [cli, "emit", "--emit", "lean", _WAL_SOURCE], work)
+    for path in sources:
+        _require(hashes[path] == _file_hash(ctx, guest + "/" + path), "Input changed during verification")
+    ctx.std.fs.write(work + "/" + _WAL_EXTRACTION + ".lean", generated)
+    ctx.std.fs.copy(root + "/lean/WalSafety.lean", work + "/WalSafety.lean")
+    ctx.std.fs.copy(root + "/examples/wal/WalCorrespondence.lean", work + "/WalCorrespondence.lean")
+    ctx.std.fs.copy(root + "/" + _WAL_AUDIT, work + "/Audit.lean")
+    hashes[_WAL_AUDIT] = _file_hash(ctx, work + "/Audit.lean")
+    prefix = capture(ctx, lean, ["--print-prefix"], work).strip()
+    for module in [_WAL_MODEL, _WAL_EXTRACTION, _WAL_PROOF]:
+        path = module + ".lean"
+        hashes[path] = _file_hash(ctx, work + "/" + path)
+        capture(ctx, lean, ["-o", module + ".olean", path], work, {"LEAN_PATH": work})
+    _wal_replay(ctx, work, lean, prefix, _WAL_MODEL, _WAL_MODEL_THEOREMS)
+    _wal_replay(ctx, work, lean, prefix, _WAL_PROOF, _WAL_THEOREMS)
+    ctx.std.io.stdout.write(json.encode({
+        "schema_version": 1,
+        "entry": _WAL_ENTRY,
+        "sha256": hashes,
+        "lean": capture(ctx, lean, ["--version"], work).strip(),
+        "replayed": _WAL_MODEL_THEOREMS + _WAL_THEOREMS,
+    }) + "\n")
+    return 0
+
+wal_evidence = task(
+    kind = "wal-evidence", group = ["manuscript"],
+    summary = "Match a WAL core Wasm build and replay the corresponding Lean proofs",
+    implementation = _wal_evidence, args = {"tool_args": args.trailing_var_args(description = _WAL_USAGE)},
 )

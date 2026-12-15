@@ -441,6 +441,33 @@ fn park_outside_a_running_fiber_is_an_abi_violation() {
 }
 
 #[test]
+fn evidence_validation_checks_only_required_depths() {
+    use vesper_fiber_abi::evidence::{EvidenceVector, Installation};
+    use vesper_fiber_codegen::prototype::{EFFECT_ASK, EFFECT_CLOCK, Requirements};
+
+    let mut registry = EvidenceRegistry::new();
+    let none = Requirements { effects: &[] };
+    let empty = EvidenceVector::install(&mut registry, &[]).unwrap();
+    none.check(&empty).unwrap();
+    let vector = EvidenceVector::install(
+        &mut registry,
+        &[
+            Installation::parking(EFFECT_ASK),
+            Installation::parking(EFFECT_CLOCK),
+        ],
+    )
+    .unwrap();
+    let prefix = Requirements {
+        effects: &[EFFECT_ASK],
+    };
+    prefix.check(&vector).unwrap();
+    let both = Requirements {
+        effects: &[EFFECT_ASK, EFFECT_CLOCK],
+    };
+    assert!(both.check(&vector).unwrap_err().contains("tail-resumptive"));
+}
+
+#[test]
 fn evidence_requirements_are_checked_before_spawning() {
     let jit = JitPrototype::new(OptLevel::None).unwrap();
     let mut registry = EvidenceRegistry::new();
