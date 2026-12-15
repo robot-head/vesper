@@ -80,6 +80,61 @@ fn fresh_frame_writes_only_its_words_and_passes_entry_and_context() {
     }
 }
 
+#[test]
+fn first_switch_preserves_context_and_reports_every_exit_without_parking() {
+    use std::rc::Rc;
+    use vesper_fiber_abi::evidence::EvidenceVector;
+    use vesper_fiber_abi::fiber::{EntryFn, Fiber, FiberConfig};
+
+    unsafe extern "C" fn entry(ctx: *mut FiberContext, status: u64) -> u64 {
+        // SAFETY: fiber_main lends its running context exclusively until return.
+        let c = unsafe { &mut *ctx };
+        let stack = c.stack_base..c.stack_base.wrapping_add(c.stack_len);
+        let local = &raw const status as u64;
+        if c.state == FiberState::Running as u32
+            && c.generation == 1
+            && c.entry_arg == status
+            && c.scheduler_sp != 0
+            && !stack.contains(&c.scheduler_sp)
+            && stack.contains(&c.saved_sp)
+            && stack.contains(&local)
+        {
+            c.result = ctx as u64;
+        }
+        status
+    }
+
+    let evidence = Rc::new(EvidenceVector::install(&mut EvidenceRegistry::new(), &[]).unwrap());
+    for status in [
+        exit::COMPLETE,
+        exit::FAILED,
+        exit::CANCELLED,
+        exit::ABI_VIOLATION,
+    ] {
+        // SAFETY: the static entry lives for the program and never unwinds or parks.
+        let fiber = unsafe {
+            Fiber::new(
+                entry,
+                status,
+                Rc::clone(&evidence),
+                Rc::new(entry as EntryFn),
+                FiberConfig::default(),
+            )
+        }
+        .unwrap();
+        let id = fiber.id();
+        let address = fiber.context_ptr() as u64;
+        assert_eq!(fiber.state(), FiberState::Created);
+        let Outcome::Exited(done) = fiber.start() else {
+            panic!("entry returned without parking");
+        };
+        assert_eq!(
+            (done.fiber_id, done.status, done.result, done.parks),
+            (id, status, address, 0)
+        );
+    }
+}
+
 fn word(data: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap())
 }

@@ -1,5 +1,32 @@
 # Manuscript publication checks
 
+## Chapter 1 Rust first switch and native allocator budgets (#7802)
+
+**Owner review requested** for the matrix, tracker and validation record.
+The StateExports portion of
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE`
+passed with CLI SHA-256
+`caaec94b33bb8435d22ce67079af93d4cc865d77bd2bf129bc2b36e8ce73ca76`.
+Kernel replay audited 72 roots and 2,806 constants with only `propext`,
+`Classical.choice` and `Quot.sound`. The source decoder checks the SP
+fields in the Rust constructor, first switch and exit. The proof assumes
+ABI argument assignment, live memory and symbol bindings. It leaves the
+Rust compiler and preservation of the scheduler field across user code open.
+
+- `cargo +1.100.0 test --locked -p vesper-fiber-abi --test round_trip -- --test-threads=1`
+  passed all 18 cases on x86-64 Linux. The AArch64 build under QEMU
+  with the sysroot below also passed 18. The new case inspects the
+  live context and stack addresses and checks all four status codes.
+- After naming the unchanged native leaf budgets, compiling both leaf
+  fragments together against ArenaExtracted and running
+  `vesper proof-audit Budget --root ROOT --lean LEAN --timeout 300 --allow-axiom propext --allow-axiom Classical.choice --allow-axiom Quot.sound --json`
+  with one `--theorem` per encoding, trace and emitted result on each
+  target replayed six roots and 12,185 constants with those axioms.
+  The chapter command above includes these in ArenaCorrespondence.
+- For `01f116cc8`, formatting passed on 107 Vesper files. Per-file
+  `vesper lint FILE --json` exited successfully but returned 2,860
+  diagnostics, with partial coverage on 99 files. No exclusions were added.
+
 ## Chapter 1 extended comparison (#7802)
 
 **Owner review requested** for all manuscript changes. The focused

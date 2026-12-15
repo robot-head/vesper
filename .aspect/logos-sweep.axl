@@ -606,6 +606,7 @@ def _linked_state(ctx, repository, artifact):
 _FIBER_ROOT = "crates/vesper-fiber-abi/src/"
 _SWITCH_SOURCE = _FIBER_ROOT + "switch.rs"
 _STACK_SOURCE = _FIBER_ROOT + "stack.rs"
+_FIBER_SOURCE = _FIBER_ROOT + "fiber.rs"
 _ABI_LAYOUT = _FIBER_ROOT + "abi.rs"
 _SWITCH_LABEL = "vesper_fiber_switch"
 _START_LABEL = "vesper_fiber_start"
@@ -1268,8 +1269,9 @@ STATE_HELPERS = [
     "tests/fixtures/lean_extract/fiber_switch_x86.proofs.lean",
     "tests/fixtures/lean_extract/first_frame.proofs.lean",
     "tests/fixtures/lean_extract/fiber_reservation.proofs.lean",
+    "tests/fixtures/lean_extract/fiber_startup.proofs.lean",
 ]
-STATE_INPUTS = [_STATE_DRIVER, _CLIF_CAST_SOURCE, _SATURATING_SOURCE, STATE_FIXTURE, STATE_PROOF, _SWITCH_SOURCE, _STACK_SOURCE, _ABI_LAYOUT, _ARENA_SAMPLE] + STATE_HELPERS
+STATE_INPUTS = [_STATE_DRIVER, _CLIF_CAST_SOURCE, _SATURATING_SOURCE, STATE_FIXTURE, STATE_PROOF, _SWITCH_SOURCE, _STACK_SOURCE, _ABI_LAYOUT, _FIBER_SOURCE, _ARENA_SAMPLE] + STATE_HELPERS
 
 _FRAME_DECLARATION = "pub const SWITCH_FRAME_BYTES:"
 _FRAME_TARGET_COUNT = 2
@@ -1289,24 +1291,38 @@ def _layout_number(source, declaration, end):
     _require(value.isdigit(), "Expected an integer for " + declaration)
     return value
 
-def _stack_plan(stack, abi):
+def _rust_words(source, ranges):
     blocks = []
-    for header, end in [
+    for header, end in ranges:
+        body = header + _unique_body(source, header, end)
+        blocks.append([word for line in body.splitlines() for word in line.partition("//")[0].split()])
+    return blocks
+
+def _startup_words(fiber):
+    return _rust_words(fiber, [
+        ("fn next_generation(", "\nthread_local! {"),
+        ("    pub unsafe fn new(", "\n    /// Save the scheduler"),
+        ("    pub fn start(mut self)", "\n        self.scheduler_image = capture.finish();"),
+        ("unsafe extern \"C\" fn fiber_main(", "\n/// Parameters for a new fiber."),
+    ])
+
+def _stack_plan(stack, abi):
+    blocks = _rust_words(stack, [
         ("fn usable_len(", "\n\nimpl FiberStack {"),
         ("    pub fn base(", "    pub fn is_empty("),
         ("    pub fn context_slot(", "\n}\n\nimpl Drop"),
-    ]:
-        body = header + _unique_body(stack, header, end)
-        blocks.append([word for line in body.splitlines() for word in line.partition("//")[0].split()])
+    ])
     constants = {
         "stack_min_pages": _layout_number(stack, "const MIN_STACK_PAGES: usize = ", ";"),
         "context_bytes": _layout_number(abi, "pub const CTX_SIZE: usize = ", ";"),
         "context_alignment": _layout_number(abi, "assert!(align_of::<FiberContext>() == ", ");"),
+        "saved_offset": _layout_number(abi, "pub const CTX_SAVED_SP: i32 = ", ";"),
         "scheduler_offset": _layout_number(abi, "pub const CTX_SCHEDULER_SP: i32 = ", ";"),
         "resume_offset": _layout_number(abi, "pub const CTX_RESUME: i32 = ", ";"),
     }
     for assertion in [
         "assert!(size_of::<FiberContext>() == offsets::CTX_SIZE);",
+        "check_offset!(FiberContext, saved_sp, offsets::CTX_SAVED_SP);",
         "check_offset!(FiberContext, scheduler_sp, offsets::CTX_SCHEDULER_SP);",
         "check_offset!(FiberContext, resume, offsets::CTX_RESUME);",
     ]:
@@ -1343,6 +1359,8 @@ def state_exports(ctx, repository, compiler, destination, wasmtime = None):
     code.append("def start_code : List UInt32 := " + str(arm[_START_LABEL]))
     code.append("def start_x86_code : List UInt8 := " + str(sysv[_START_LABEL]))
     frame = _first_frame_words(ctx.std.fs.read_to_string(repository + "/" + _SWITCH_SOURCE))
+    startup = _startup_words(ctx.std.fs.read_to_string(repository + "/" + _FIBER_SOURCE))
+    code.append("def startup_source : List (List String) := " + json.encode(startup))
     code.extend(_stack_plan(ctx.std.fs.read_to_string(repository + "/" + _STACK_SOURCE),
                             ctx.std.fs.read_to_string(repository + "/" + _ABI_LAYOUT)))
     code.append("def initial_stack_words : List String := " + json.encode(frame))
@@ -2206,6 +2224,12 @@ def _test(ctx):
     _require(_first_frame_words(switch), "Empty first frame")
     _test_error(_first_frame_words, "Unexpected switch frame declarations", switch + switch)
     _test_error(_first_frame_words, "Unexpected switch frame configuration", switch.replace(_X86_CONFIG, ""))
+    fiber = ctx.std.fs.read_to_string(ctx.std.env.aspect_root_dir() + "/" + _FIBER_SOURCE)
+    startup = _startup_words(fiber)
+    _test_error(_startup_words, "missing or ambiguous switch source", fiber + fiber)
+    _test_error(_startup_words, "missing end of fiber switch", fiber.replace("self.scheduler_image = capture.finish();", ""))
+    swapped = fiber.replace("(*c).saved_sp,", "(*c).scheduler_sp,")
+    _require(_startup_words(swapped) != startup, "Switch source field change lost during extraction")
     for target in [_AARCH64_TARGET, _X86_TARGET]:
         body = _switch_assembly(switch, target)
         _require(_SWITCH_LABEL + ":" in body, "missing switch entry")
