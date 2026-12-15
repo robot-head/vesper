@@ -245,6 +245,8 @@ LOOM_CRATES = {
             deps = [
                 "//crates/vesper-flux:compression_package",
                 "//crates/vesper-flux:ingestion-kernel_package",
+                "//crates/vesper-flux:records_package",
+                "//crates/vesper-flux:wire_package",
                 "//packages/vesper-std/hash/sys:package",
                 "//packages/vesper-std/hash:package",
             ],
@@ -253,8 +255,8 @@ LOOM_CRATES = {
             name = "auth_package",
             directory = "vesper/auth",
             deps = [
-                "//crates/vesper-flux:port_package",
                 "//crates/vesper-flux:sasl_package",
+                "//crates/vesper-flux:wire_package",
             ],
         ),
         struct(
@@ -263,6 +265,16 @@ LOOM_CRATES = {
             deps = [
                 "//crates/vesper-flux:pulse_package",
                 "//crates/vesper-flux:tls_package",
+            ],
+        ),
+        struct(
+            name = "client_package",
+            directory = "vesper/client",
+            deps = [
+                "//crates/vesper-flux:compression_package",
+                "//crates/vesper-flux:records_package",
+                "//crates/vesper-flux:wire_package",
+                "//packages/vesper-std/hash:package",
             ],
         ),
         struct(
@@ -278,6 +290,14 @@ LOOM_CRATES = {
             name = "pulse_package",
             directory = "vesper/pulse",
             deps = ["//crates/vesper-pulse/vesper:package"],
+        ),
+        struct(
+            name = "records_package",
+            directory = "vesper/records",
+            deps = [
+                "//crates/vesper-flux:wire_package",
+                "//packages/vesper-std/hash:package",
+            ],
         ),
         struct(
             name = "sasl_package",
@@ -320,6 +340,10 @@ LOOM_CRATES = {
                 "//crates/vesper-warp-tls:port_package",
                 "//packages/vesper-crypto:package",
             ],
+        ),
+        struct(
+            name = "wire_package",
+            directory = "vesper/wire",
         ),
     ],
     "crates/vesper-forge-runner": [
