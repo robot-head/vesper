@@ -374,25 +374,69 @@ impl Default for OtapDecoder {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Signal {
-    Traces,
-    Metrics,
-    Logs,
-}
 const SIGNAL_NONE: u64 = 0;
 const SIGNAL_TRACES: u64 = 1;
 const SIGNAL_METRICS: u64 = 2;
 const SIGNAL_LOGS: u64 = 3;
 
-fn signal_of(ty: ArrowPayloadType) -> Option<(Signal, bool)> {
-    let mut is_main = false;
-    match crate::binding::otap_payload_signal(i64::from(ty as i32), &mut is_main) {
-        SIGNAL_NONE => None,
-        SIGNAL_TRACES => Some((Signal::Traces, is_main)),
-        SIGNAL_METRICS => Some((Signal::Metrics, is_main)),
-        SIGNAL_LOGS => Some((Signal::Logs, is_main)),
-        _ => unreachable!("unexpected payload signal code"),
+const MIXED_MAINS: u64 = 4;
+const MISSING_MAIN: u64 = 5;
+
+#[test]
+fn signal_composition_matches_record_scan() {
+    use ArrowPayloadType::{ResourceAttrs, ScopeAttrs};
+    let types: Vec<_> = (0..=ArrowPayloadType::SpanLinkAttrs as i32)
+        .filter_map(|code| ArrowPayloadType::try_from(code).ok())
+        .collect();
+    let compare = |records: &[ArrowPayloadType]| {
+        let (mut main, mut required) = (SIGNAL_NONE, SIGNAL_NONE);
+        let mut mains = Vec::new();
+        let mut related = Vec::new();
+        for &ty in records {
+            let mut primary = false;
+            let code = i64::from(ty as i32);
+            let signal = crate::binding::otap_payload_signal(code, &mut primary);
+            let supported = signal != SIGNAL_NONE || matches!(ty, ResourceAttrs | ScopeAttrs);
+            assert_eq!(
+                crate::binding::otap_add_payload(code, &mut main, &mut required),
+                supported
+            );
+            if !supported {
+                return;
+            }
+            if primary {
+                mains.push(signal);
+            } else {
+                related.push(signal);
+            }
+        }
+        let expected = match mains.as_slice() {
+            [] if records.is_empty() => SIGNAL_NONE,
+            [] => MISSING_MAIN,
+            [only] if related.iter().all(|s| *s == SIGNAL_NONE || s == only) => *only,
+            [_] => MISSING_MAIN,
+            _ => MIXED_MAINS,
+        };
+        assert_eq!(
+            crate::binding::otap_batch_signal(main, required),
+            expected,
+            "{records:?}"
+        );
+    };
+    compare(&[]);
+    for &a in &types {
+        compare(&[a]);
+        for &b in &types {
+            if a == b {
+                continue;
+            }
+            compare(&[a, b]);
+            for &c in &types {
+                if c != a && c != b {
+                    compare(&[a, b, c]);
+                }
+            }
+        }
     }
 }
 
@@ -448,15 +492,11 @@ impl OtapDecoder {
             return Err(DecodeError::TooManyPayloads);
         }
         let mut records = BTreeMap::new();
+        let (mut main, mut required) = (SIGNAL_NONE, SIGNAL_NONE);
         for p in &batch.arrow_payloads {
             let ty = ArrowPayloadType::try_from(p.r#type)
                 .map_err(|_| DecodeError::UnknownPayloadType(p.r#type))?;
-            if signal_of(ty).is_none()
-                && !matches!(
-                    ty,
-                    ArrowPayloadType::ResourceAttrs | ArrowPayloadType::ScopeAttrs
-                )
-            {
+            if !crate::binding::otap_add_payload(i64::from(p.r#type), &mut main, &mut required) {
                 return Err(DecodeError::UnsupportedPayloadType(ty));
             }
             if records.contains_key(&ty) {
@@ -471,25 +511,7 @@ impl OtapDecoder {
             let record = self.feed(&p.schema_id, ty, &p.record)?;
             records.insert(ty, record);
         }
-        // Exactly one main record decides the signal; every related payload
-        // must belong to it.
-        let mains: Vec<Signal> = records
-            .keys()
-            .filter_map(|t| signal_of(*t).filter(|(_, main)| *main).map(|(s, _)| s))
-            .collect();
-        if mains.len() > 1 {
-            return Err(DecodeError::MixedSignals);
-        }
-        let main = mains.first().copied();
-        for ty in records.keys() {
-            let fits = match signal_of(*ty) {
-                Some((s, _)) => Some(s) == main,
-                None => main.is_some(), // resource and scope attributes
-            };
-            if !fits {
-                return Err(DecodeError::MissingMainRecord);
-            }
-        }
+        let signal = crate::binding::otap_batch_signal(main, required);
         let mut cx = Cx {
             budget: &self.string_budget,
             records: &mut records,
@@ -500,11 +522,14 @@ impl OtapDecoder {
                 ..DecodedBatch::default()
             },
         };
-        match main {
-            Some(Signal::Traces) => cx.traces()?,
-            Some(Signal::Metrics) => cx.metrics()?,
-            Some(Signal::Logs) => cx.logs()?,
-            None => {}
+        match signal {
+            SIGNAL_TRACES => cx.traces()?,
+            SIGNAL_METRICS => cx.metrics()?,
+            SIGNAL_LOGS => cx.logs()?,
+            SIGNAL_NONE => {}
+            MIXED_MAINS => return Err(DecodeError::MixedSignals),
+            MISSING_MAIN => return Err(DecodeError::MissingMainRecord),
+            _ => unreachable!("unexpected batch signal code"),
         }
         Ok(cx.out)
     }
