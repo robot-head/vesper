@@ -37,7 +37,10 @@ pub fn write_byte(value: u8) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
 
 Each run checks its memory-slot plan before creating the VM. It closes
 the run mapping, vCPU, VM, guest mappings and KVM descriptor before
-returning. `GuestRun` contains `limits`, `regions`, `exits`, `port` and
+returning. After creating the VM the host queries the run mapping size
+on the KVM descriptor. A failed ioctl or a mapping shorter than the
+48-byte exit header closes the VM before any memory registration.
+`GuestRun` contains `limits`, `regions`, `exits`, `port` and
 `port_bytes`. The regions describe the plan used for that run. Their
 userspace addresses are historical values and must never be dereferenced.
 The exit count includes interrupted calls and HLT.
@@ -48,6 +51,12 @@ read-only support or unavailable run mapping. Other failures include
 slot-plan errors, operations and their errno, unexpected exit reasons,
 exit-budget exhaustion, loading failures, unavailable snapshot support
 and replay mismatches. See [error.ves](src/error.ves) for the variants.
+
+The Rust adapter returns `PlanError::TooManyRegions` for a slot limit
+and preserves the `kvm-ioctls` operation names. That API reports a
+run-size query failure under `KVM_CREATE_VM` and a failed vCPU mapping
+under `KVM_CREATE_VCPU`. The Vesper API distinguishes those failures
+with `Operation::GetRunSize` and `Operation::MapCpu`.
 
 ## Caller-supplied guests
 

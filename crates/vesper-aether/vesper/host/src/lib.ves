@@ -412,17 +412,13 @@ fn launch(
     limits: KvmHostLimits,
     in regions: Slice[PlannedRegion]
 ) -> i64 eff [Ffi[KvmHost]] {
-    let (length, _) = ioctl(inout host, kvm, GET_VCPU_MMAP_SIZE, 0);
-    let required: u32 = if host.pvh { 1 } else { REQUIRED_SLOTS };
-    if limits.max_slots < required || (!limits.readonly_mem && !host.pvh) || length <= 0 {
-        let reason = if limits.max_slots < required {
-            Refusal::SlotLimit(limits)
-        } else if length <= 0 {
-            Refusal::RunMapping(limits)
-        } else {
-            Refusal::ReadOnlyMemory(limits)
-        };
-        host.failure = KvmError::HostUnavailable(reason);
+    // Rust checks read-only support before constructing the two-slot plan.
+    if !limits.readonly_mem && !host.pvh {
+        host.failure = KvmError::HostUnavailable(Refusal::ReadOnlyMemory(limits));
+        return SKIP;
+    }
+    if limits.max_slots < (if host.pvh { 1 } else { REQUIRED_SLOTS }) {
+        host.failure = KvmError::HostUnavailable(Refusal::SlotLimit(limits));
         return SKIP;
     }
     match slot_plan_verify(in regions, limits) {
@@ -437,9 +433,22 @@ fn launch(
         host.failure = KvmError::Kvm(Operation::CreateVm, err);
         return 1;
     }
-    let passed = boot(inout host, vm, in regions, wrapping_u64(widen_i64(length)));
+    // kvm-ioctls creates the VM before querying the system fd for the
+    // run mapping size. A failed query must also close the VM.
+    let (length, size_error) = ioctl(inout host, kvm, GET_VCPU_MMAP_SIZE, 0);
+    let status: i64 = if length < 0 {
+        host.failure = KvmError::Kvm(Operation::GetRunSize, size_error);
+        1
+    } else if wrapping_u64(widen_i64(length)) < IO_PREFIX {
+        host.failure = KvmError::HostUnavailable(Refusal::RunMapping(limits));
+        SKIP
+    } else if boot(inout host, vm, in regions, wrapping_u64(widen_i64(length))) {
+        0
+    } else {
+        1
+    };
     release(inout host, vm);
-    if passed { 0 } else { 1 }
+    status
 }
 
 fn guest(inout host: Driver, kvm: i32, code: u64, data: u64) -> i64 eff [Ffi[KvmHost]] {
@@ -668,6 +677,8 @@ fn fixtures(code: u64, data: u64, ram: u64) -> bool eff [Ffi[KvmHost]] {
         && replay(Fixture::MissingReadonly, code, data, area)
         && replay(Fixture::ExtensionErrors, code, data, area)
         && replay(Fixture::SmallSlotLimit, code, data, area)
+        && replay(Fixture::SmallWithoutReadonly, code, data, area)
+        && replay(Fixture::RunSizeRefused, code, data, area)
         && replay(Fixture::InvalidRunMapping, code, data, area)
         && replay(Fixture::CpuRefused, code, data, area)
         && replay(Fixture::SegmentsReadRefused, code, data, area)

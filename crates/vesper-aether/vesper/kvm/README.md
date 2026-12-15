@@ -354,14 +354,15 @@ directly.
 
 ## Replay
 
-Before opening the device, the binary runs 86 deterministic traces
+Before opening the device, the binary runs 88 deterministic traces
 through the same setup, register initialization, exit loop and cleanup as
 the live path. The fixtures model the Linux x86-64 UAPI with synthetic
 file descriptors. They use real anonymous mappings and never send
 synthetic descriptors to the kernel.
 
-The real-mode success trace checks API and feature queries, VM creation, both
-memory slots, vCPU creation, mapping, register reads and writes, then
+The real-mode success trace checks API and feature queries, VM creation,
+the run-size query on the KVM descriptor, both memory slots, vCPU
+creation, mapping, register reads and writes, then
 three KVM_RUN calls returning EINTR, I/O and HLT. The replay checks
 request order, arguments, descriptor ownership and cleanup. It inspects
 the actual serialized 32-byte memory region, 312-byte special registers
@@ -370,7 +371,8 @@ and 144-byte general registers at offsets from `linux/kvm.h` and
 the normal reader must decode the 48-byte header and follow data_offset.
 
 The refusal and failure traces cover API and extension errors,
-missing read-only support, too few slots, an invalid run mapping size,
+missing read-only support, too few slots, both limits together,
+a failed run-size query, a short run mapping,
 VM creation, memory registration, vCPU creation, mapping and both
 register reads and writes. They also cover a fatal run error, an offset
 outside the mapping, a count crossing the boundary, halt before output,

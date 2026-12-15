@@ -278,6 +278,7 @@ pub enum vesper__aether_2kvm__error__Operation {
     SetRegisters,
     RunCpu,
     InjectInterrupt,
+    GetRunSize,
 }
 
 impl Abi for vesper__aether_2kvm__error__Operation {
@@ -317,6 +318,9 @@ impl Abi for vesper__aether_2kvm__error__Operation {
             vesper__aether_2kvm__error__Operation::InjectInterrupt => {
                 out[0] = 10;
             }
+            vesper__aether_2kvm__error__Operation::GetRunSize => {
+                out[0] = 11;
+            }
         }
     }
     fn get(words: &[u64]) -> Self {
@@ -332,6 +336,7 @@ impl Abi for vesper__aether_2kvm__error__Operation {
             8 => vesper__aether_2kvm__error__Operation::SetRegisters,
             9 => vesper__aether_2kvm__error__Operation::RunCpu,
             10 => vesper__aether_2kvm__error__Operation::InjectInterrupt,
+            11 => vesper__aether_2kvm__error__Operation::GetRunSize,
             tag => panic!("invalid vesper__aether_2kvm__error__Operation tag {tag} from Vesper"),
         }
     }

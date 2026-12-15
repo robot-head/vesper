@@ -67,7 +67,7 @@ fn kvm_pvh_boot_or_reports_unavailable() {
 mod runner {
     use super::*;
     use std::process::{Command, Output};
-    use vesper_aether::slot_plan::{KvmHostLimits, KvmSlotPlan, PlannedRegion};
+    use vesper_aether::slot_plan::{KvmHostLimits, KvmSlotPlan, PlanError, PlannedRegion};
 
     const LIVE: &str = "--host";
     const REPLAY: &str = "--replay-host";
@@ -274,7 +274,7 @@ mod runner {
             }
         };
         Expected::probe(limits).check(LIVE, &[PROBE], 0);
-        if limits.readonly_mem {
+        if both_guests {
             let guest = run_port_write_guest(VALUE).unwrap();
             assert_eq!(guest.port, PORT_NO);
             Expected {
@@ -285,6 +285,15 @@ mod runner {
             }
             .check(LIVE, &port_args, 0);
         } else {
+            let expected = if limits.readonly_mem {
+                KvmError::Plan(PlanError::TooManyRegions {
+                    count: PORT_SLOTS as usize,
+                    max: limits.max_slots as usize,
+                })
+            } else {
+                KvmError::Unavailable(Unavailable::MissingFeature("KVM_CAP_READONLY_MEM"))
+            };
+            assert_eq!(run_port_write_guest(VALUE).unwrap_err(), expected);
             Expected::probe(limits).check(LIVE, &port_args, SKIP);
         }
         let guest = run_pvh_guest().unwrap();
