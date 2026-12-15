@@ -797,3 +797,47 @@ fn rsa_verifies_ring_signatures() {
         UNSUPPORTED
     );
 }
+
+// The private keys are non-exportable. Check mutual agreement and
+// consumption on success, malformed peer input and abandoned exchange.
+#[test]
+fn ephemeral_ecdh_consumes_the_key_on_every_exit() {
+    let _lock = SERIAL.lock().unwrap();
+    let before = live_ecdh_handles();
+    const SENTINEL: u8 = 0xa5;
+    for (group, point_len, shared_len) in [(ecdh::P256, 65, 32), (ecdh::P384, 97, 48)] {
+        let new = |point: &mut [u8]| {
+            // SAFETY: the call writes only the provided public point buffer.
+            unsafe { vcr_ecdh_new(group, point.as_mut_ptr(), point.len()) }
+        };
+        let mut public_a = vec![0; point_len];
+        let mut public_b = vec![0; point_len];
+        let a = new(&mut public_a);
+        let b = new(&mut public_b);
+        assert!(!a.is_null() && !b.is_null());
+        assert_eq!(live_ecdh_handles(), before + 2);
+        let agree = |key, peer: &[u8], dst: &mut [u8]| {
+            // SAFETY: callers consume each newly generated handle once.
+            unsafe { vcr_ecdh_agree(key, peer.as_ptr(), peer.len(), dst.as_mut_ptr(), dst.len()) }
+        };
+        let mut first = vec![SENTINEL; shared_len];
+        let mut second = vec![0; shared_len];
+        assert_eq!(agree(a, &public_b, &mut first), OK);
+        assert_eq!(agree(b, &public_a, &mut second), OK);
+        assert_eq!(first, second);
+        assert_eq!(live_ecdh_handles(), before);
+
+        let mut unchanged = vec![SENTINEL; shared_len];
+        public_b.fill(0);
+        assert_eq!(agree(new(&mut public_a), &public_b, &mut unchanged), AUTH);
+        assert_eq!(
+            agree(new(&mut public_a), &public_b, &mut unchanged[1..]),
+            LENGTH
+        );
+        assert!(new(&mut unchanged).is_null());
+        assert_eq!(unchanged, vec![SENTINEL; shared_len]);
+        // SAFETY: the freshly generated handle has not been consumed.
+        unsafe { vcr_ecdh_free(new(&mut public_a)) };
+        assert_eq!(live_ecdh_handles(), before);
+    }
+}
