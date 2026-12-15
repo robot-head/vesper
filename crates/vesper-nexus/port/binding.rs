@@ -2907,6 +2907,7 @@ impl repr::vesper__nexus__validate__Instruction {
     }
 }
 
+const _: () = assert!(<() as Abi>::WORDS == 1);
 const _: () = assert!(<BatchState as Abi>::WORDS == 4);
 const _: () = assert!(<BlobSlot as Abi>::WORDS == 6);
 const _: () = assert!(<FuelChargeResult as Abi>::WORDS == 4);
@@ -2974,6 +2975,7 @@ unsafe extern "C" {
     fn vesper_nexus_wasm_dispatch(result: *mut u64, h: *mut u64, job: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_host(result: *mut u64, bytes: *mut u64, capacity: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_import_storage(result: *mut u64, owner: *mut u64, shared: *mut u64, name: *mut u64, bytes: *mut u64, mem: *mut u64, budget: i64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wasm_install_elements(owner: *mut u64, name: *mut u64, bytes: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_instantiate(h: *mut u64, tenant: i64, budget: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_invoke(result: *mut u64, instance: *mut u64, export: *mut u64, args: *mut u64, mem: *mut u64, budget: i64, results: *mut u64) -> i64;
     fn vesper_nexus_wasm_invoke_shared(result: *mut u64, instance: *mut u64, shared: *mut u64, export: *mut u64, args: *mut u64, mem: *mut u64, budget: i64, results: *mut u64) -> i64;
@@ -3182,6 +3184,20 @@ pub fn wasm_import_storage(owner: &CoreInstance, shared: &mut CoreStore, name: &
         0 => Ok(unsafe { CoreInstance::from_words(&result[0..]) }),
         1 => Err(<u64 as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_nexus_wasm_import_storage"),
+    }
+}
+
+/// Calls `wasm_install_elements` of the Vesper library `nexus` (`vesper_nexus_wasm_install_elements`).
+pub fn wasm_install_elements(owner: &mut CoreInstance, name: &str, bytes: &[u8]) -> Result<(), u64> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wasm_install_elements` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(name, |view_name| vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_nexus_wasm_install_elements(owner.words.as_mut_ptr(), view_name, view_bytes, fail.as_mut_ptr()) }));
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<u64 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wasm_install_elements"),
     }
 }
 
