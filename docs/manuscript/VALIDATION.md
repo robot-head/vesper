@@ -1,5 +1,17 @@
 # Manuscript publication checks
 
+## Chapter 1 SSA temporaries (#7802)
+
+**Owner review requested** for all manuscript changes. The SSA portion of
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE`
+returned 42 with and without optimization. The emitted Lean and reports
+agreed. The kernel checked 61 roots and 17,494 constants, including 261
+dependency checks. Only `propext`, `Classical.choice` and `Quot.sound`
+were used. The controls exercise growth, replacement, cross-block
+lookups and invalid identifiers and types. The two-variable result
+assumes typed inputs, a valid block, two available IDs and an indexed
+power-of-two table with two free slots and capacity below 2^62.
+
 ## Chapter 1 session exit emission (#7802)
 
 **Owner review requested** for the matrix and both records. At the
