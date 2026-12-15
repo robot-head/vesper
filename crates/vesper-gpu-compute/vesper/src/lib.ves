@@ -1979,27 +1979,35 @@ pub fn buffer_read(in b: Buf, offset: u64, inout r#out: Slice[u8]) eff [Ffi[LibC
 }
 
 const GPU_WORD_BYTES: u64 = 4;
-const READBACK_WORDS: u64 = 1024;
+const TRANSFER_WORDS: u64 = 1024;
 
-// Validate the entire range before writing any caller-owned words. Copy in
-// bounded batches because libc takes byte lengths and CSlice counts elements.
+// Validate the entire transfer before changing host or device memory.
+fn word_range(in b: Buf, offset: u64, count: u64) eff [Fail[GpuErr]] {
+    if offset > b.len || count > (b.len -% offset) / GPU_WORD_BYTES {
+        fail(Kind::Shape, BadShape::BufferRange, 0);
+    }
+}
+
+// libc counts bytes while CSlice counts elements. Bound the staging buffer
+// independently of the size of the weights or the collision pair list.
+fn transfer_count(left: u64) -> u64 {
+    if left > TRANSFER_WORDS {
+        TRANSFER_WORDS
+    } else {
+        left
+    }
+}
+
 pub fn buffer_read_words(
     in b: Buf,
     offset: u64,
     inout words: Slice[u32],
 ) eff [Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
-    if offset > b.len || words.len() > (b.len -% offset) / GPU_WORD_BYTES {
-        fail(Kind::Shape, BadShape::BufferRange, 0);
-    }
+    word_range(in b, offset, words.len());
     let mut bytes = ChunkSeq::new[u8]();
     let mut first: u64 = 0;
     while first < words.len() {
-        let left = words.len() - first;
-        let count = if left > READBACK_WORDS {
-            READBACK_WORDS
-        } else {
-            left
-        };
+        let count = transfer_count(words.len() - first);
         bytes.resize(count * GPU_WORD_BYTES, 0);
         buffer_read(in b, offset + first * GPU_WORD_BYTES, inout bytes.as_slice_mut());
         for i in 0..count {
@@ -2007,6 +2015,56 @@ pub fn buffer_read_words(
         }
         first = first + count;
     }
+}
+
+pub fn buffer_read_floats(
+    in b: Buf,
+    offset: u64,
+    inout words: Slice[f32],
+) eff [Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    word_range(in b, offset, words.len());
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut first: u64 = 0;
+    while first < words.len() {
+        let count = transfer_count(words.len() - first);
+        bytes.resize(count * GPU_WORD_BYTES, 0);
+        buffer_read(in b, offset + first * GPU_WORD_BYTES, inout bytes.as_slice_mut());
+        for i in 0..count {
+            words.try_set(first + i, from_bits_f32(word_at(in bytes.as_slice(), i)));
+        }
+        first = first + count;
+    }
+}
+
+pub fn buffer_write_floats(
+    in b: Buf,
+    offset: u64,
+    in values: Slice[f32],
+) eff [Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    word_range(in b, offset, values.len());
+    let mut s = Scratch { base: 0, image: ChunkSeq::new[u8]() };
+    let mut first: u64 = 0;
+    while first < values.len() {
+        let count = transfer_count(values.len() - first);
+        s.image.resize(count * GPU_WORD_BYTES, 0);
+        for i in 0..count {
+            put32(inout s, i * GPU_WORD_BYTES, to_bits_f32(values[first + i]));
+        }
+        buffer_write(in b, offset + first * GPU_WORD_BYTES, in s.image.as_slice());
+        first = first + count;
+    }
+}
+
+pub fn buffer_write_word(
+    in b: Buf,
+    offset: u64,
+    value: u32,
+) eff [Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    word_range(in b, offset, 1);
+    let mut s = Scratch { base: 0, image: ChunkSeq::new[u8]() };
+    s.image.resize(GPU_WORD_BYTES, 0);
+    put32(inout s, 0, value);
+    buffer_write(in b, offset, in s.image.as_slice());
 }
 
 // Unmaps and frees a buffer no pending submission uses.

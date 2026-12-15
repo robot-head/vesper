@@ -24,6 +24,46 @@ fn kernel(
 const ADD: &str = include_str!("support/add.wgsl");
 
 #[test]
+fn tensor_transfers_preserve_float_bits_and_reject_out_of_range_batches() {
+    let Some(ctx) = test_context() else { return };
+    let patterns = [
+        0,
+        0x8000_0000,
+        1,
+        0x7f80_0000,
+        0xff80_0000,
+        0x7fc1_2345,
+        0x7f81_2345,
+    ];
+    let bits: Vec<u32> = patterns.into_iter().cycle().take(2051).collect();
+    let values: Vec<f32> = bits.iter().copied().map(f32::from_bits).collect();
+    let mut buffer = ctx.buffer_from_floats(&values).unwrap();
+    assert_eq!(buffer.to_u32().unwrap(), bits);
+    assert!(matches!(
+        buffer.write_floats(1, &values),
+        Err(GpuError::Shape(_))
+    ));
+    assert_eq!(buffer.to_u32().unwrap(), bits);
+    let mut actual = vec![1.0; values.len()];
+    assert!(matches!(
+        buffer.read_floats(u64::MAX, &mut actual),
+        Err(GpuError::Shape(_))
+    ));
+    assert!(actual.iter().all(|&f| f == 1.0));
+    let n = values.len() - 1;
+    buffer.write_floats(1, &values[..n]).unwrap();
+    buffer.read_floats(1, &mut actual[..n]).unwrap();
+    assert_eq!(
+        actual[..n]
+            .iter()
+            .copied()
+            .map(f32::to_bits)
+            .collect::<Vec<_>>(),
+        bits[..n]
+    );
+}
+
+#[test]
 fn word_readback_matches_bytes_and_refuses_partial_results() {
     let Some(ctx) = test_context() else { return };
     let bytes: Vec<u8> = (0..16388).map(|i| (i * 73 + 17) as u8).collect();

@@ -458,6 +458,14 @@ impl Context {
         Ok(buffer)
     }
 
+    /// Uploads tensor values without changing their bit patterns.
+    pub fn buffer_from_floats(&self, data: &[f32]) -> Result<Buffer, GpuError> {
+        let bytes = std::mem::size_of_val(data) as u64;
+        let mut buffer = Buffer::new(self, bytes.max(WORD_BYTES as u64))?;
+        buffer.write_floats(0, data)?;
+        Ok(buffer)
+    }
+
     /// Creates a compute pipeline for one of the crate's bundled kernels.
     /// Both sets of SPIR-V modules use the same binding interface.
     pub(crate) fn kernel(&self, spec: &shader::KernelSpec) -> Result<Kernel, GpuError> {
@@ -677,6 +685,56 @@ impl Buffer {
         #[cfg(not(feature = "vesper-wgsl"))]
         {
             self.read(offset, out)
+        }
+    }
+
+    /// Copies f32 values to a byte offset after pending submissions complete.
+    pub fn write_floats(&mut self, offset: u64, data: &[f32]) -> Result<(), GpuError> {
+        #[cfg(feature = "vesper-wgsl")]
+        {
+            self.with_idle(|b| {
+                vesper!(
+                    binding::buffer_write_floats(b, offset, data),
+                    BufferWriteFloatsError
+                )
+            })
+        }
+        #[cfg(not(feature = "vesper-wgsl"))]
+        {
+            self.write(offset, data)
+        }
+    }
+
+    /// Copies f32 values from a byte offset after pending submissions complete.
+    pub fn read_floats(&self, offset: u64, out: &mut [f32]) -> Result<(), GpuError> {
+        #[cfg(feature = "vesper-wgsl")]
+        {
+            self.with_idle(|b| {
+                vesper!(
+                    binding::buffer_read_floats(b, offset, out),
+                    BufferReadFloatsError
+                )
+            })
+        }
+        #[cfg(not(feature = "vesper-wgsl"))]
+        {
+            self.read(offset, out)
+        }
+    }
+
+    pub(crate) fn write_word(&mut self, offset: u64, value: u32) -> Result<(), GpuError> {
+        #[cfg(feature = "vesper-wgsl")]
+        {
+            self.with_idle(|b| {
+                vesper!(
+                    binding::buffer_write_word(b, offset, value),
+                    BufferWriteWordError
+                )
+            })
+        }
+        #[cfg(not(feature = "vesper-wgsl"))]
+        {
+            self.write(offset, &[value])
         }
     }
 
