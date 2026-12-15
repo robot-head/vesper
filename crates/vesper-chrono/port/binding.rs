@@ -218,6 +218,23 @@ impl Abi for ProbeStep {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RecorderStatus { pub next_seq: u64, pub retained: u64, pub first_retained: u64, pub evicted: u64, pub bytes_used: u64 }
+
+impl Abi for RecorderStatus {
+    const WORDS: usize = 5;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.next_seq, &mut out[0..]);
+        Abi::put(&self.retained, &mut out[1..]);
+        Abi::put(&self.first_retained, &mut out[2..]);
+        Abi::put(&self.evicted, &mut out[3..]);
+        Abi::put(&self.bytes_used, &mut out[4..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        RecorderStatus { next_seq: Abi::get(&words[0..]), retained: Abi::get(&words[1..]), first_retained: Abi::get(&words[2..]), evicted: Abi::get(&words[3..]), bytes_used: Abi::get(&words[4..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RestoreFault {
     Diverged { index: u64, expected: vesper__chrono__checkpoint__ParkPoint, found: vesper__chrono__checkpoint__ParkPoint },
     FrameSize { expected: u64, found: u64 },
@@ -1610,6 +1627,7 @@ const _: () = assert!(<ProbeDevice as Abi>::WORDS == 1);
 const _: () = assert!(<ProbeField as Abi>::WORDS == 1);
 const _: () = assert!(<ProbeState as Abi>::WORDS == 4);
 const _: () = assert!(<ProbeStep as Abi>::WORDS == 5);
+const _: () = assert!(<RecorderStatus as Abi>::WORDS == 5);
 const _: () = assert!(<RestoreFault as Abi>::WORDS == 12);
 const _: () = assert!(<Result<CheckpointHeader, vesper__chrono__checkpoint__CheckpointFault> as Abi>::WORDS == 11);
 const _: () = assert!(<Result<FlowSummary, vesper__chrono__ete_1flow__EteFlowError> as Abi>::WORDS == 5);
@@ -1677,6 +1695,7 @@ unsafe extern "C" {
     fn vesper_chrono_chrono_record_snapshot(result: *mut u64, recorder: *mut u64, time_ns: i64, image: *mut u64) -> i64;
     fn vesper_chrono_chrono_record_write(result: *mut u64, recorder: *mut u64, fiber: i64, time_ns: i64, place: i64, span: i64) -> i64;
     fn vesper_chrono_chrono_recorder(result: *mut u64, config: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_chrono_chrono_recorder_status(result: *mut u64, recorder: *mut u64) -> i64;
     fn vesper_chrono_chrono_redact_field(policy: *mut u64, field: *mut u64) -> i64;
     fn vesper_chrono_chrono_redact_region(policy: *mut u64, region: *mut u64) -> i64;
     fn vesper_chrono_chrono_redact_value(policy: *mut u64, value: *mut u64) -> i64;
@@ -1932,6 +1951,17 @@ pub fn chrono_recorder(config: vesper__chrono_2bundle__ring__RecorderConfig) -> 
         1 => Err(<u32 as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_chrono_chrono_recorder"),
     }
+}
+
+/// Calls `chrono_recorder_status` of the Vesper library `chrono` (`vesper_chrono_chrono_recorder_status`).
+pub fn chrono_recorder_status(recorder: &vesper__chrono_2bundle__ring__FlightRecorder) -> RecorderStatus {
+    let mut result = [0u64; 5];
+    let mut arg_recorder = recorder.words;
+    // SAFETY: `vesper_chrono_chrono_recorder_status` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_chrono_chrono_recorder_status(result.as_mut_ptr(), arg_recorder.as_mut_ptr()) };
+    <RecorderStatus as Abi>::get(&result[0..])
 }
 
 /// Calls `chrono_redact_field` of the Vesper library `chrono` (`vesper_chrono_chrono_redact_field`).
