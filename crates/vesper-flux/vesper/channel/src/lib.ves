@@ -158,7 +158,7 @@ const EINPROGRESS: u32 = 115;
 const POLLOUT: u16 = 4;
 const SOL_SOCKET: i32 = 1;
 const SO_ERROR: i32 = 4;
-const ERROR_BYTES: u32 = 4;
+const SOCKET_OPTION_BYTES: u32 = 4;
 const BORROWED: i32 = -1;
 
 fn transport(errno: u32) -> ChannelError {
@@ -193,7 +193,7 @@ fn connect_to(
         Fail::raise(ChannelError::ChannelTransport { error: SocketError::SocketTimeout });
     }
     let mut pending: i32 = 0;
-    let mut len = ERROR_BYTES;
+    let mut len = SOCKET_OPTION_BYTES;
     let (result, option_error) = FluxTcp::getsockopt(
         fd,
         SOL_SOCKET,
@@ -220,28 +220,159 @@ pub fn channel_dial(
     in pinned_der: Slice[u8],
     in pinned_public: Slice[u8]
 ) -> Channel eff [Ffi[FluxTcp], Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
-    let v6 = ip.len() == IPV6_BYTES;
-    if timeout_ms < 0 || (!v6 && (ip.len() != IPV4_BYTES || scope_id != 0)) {
+    let mut endpoints = endpoints_new();
+    endpoints_add(inout endpoints, in ip, port, scope_id);
+    secure_socket(in endpoints, timeout_ms, in host, in pinned_der, in pinned_public)
+}
+
+const CLOCK_MONOTONIC: i32 = 1;
+const MILLIS_PER_SECOND: u64 = 1000;
+const NANOS_PER_MILLI: u64 = 1000000;
+const IPPROTO_TCP: i32 = 6;
+const TCP_NODELAY: i32 = 1;
+const ENABLED: i32 = 1;
+const FIRST_CORRELATION: i64 = 1;
+
+fn now_ms() -> u64 eff [Ffi[FluxTcp], Fail[ChannelError]] {
+    let mut ts = TcpTime { sec: 0, nsec: 0 };
+    let (rc, code) = FluxTcp::clock_gettime(CLOCK_MONOTONIC, inout ts);
+    if rc != 0 {
+        Fail::raise(transport(code));
+    }
+    ts.sec *% MILLIS_PER_SECOND +% ts.nsec / NANOS_PER_MILLI
+}
+
+pub copy struct BrokerAddress {
+    ipv6: bool,
+    port: u16,
+    scope_id: u32,
+    first: u32,
+    second: u32,
+    third: u32,
+    fourth: u32
+}
+
+pub struct Endpoints {
+    addresses: ChunkSeq[BrokerAddress]
+}
+
+pub fn endpoints_new() -> Endpoints {
+    Endpoints { addresses: ChunkSeq::new[BrokerAddress]() }
+}
+
+pub fn endpoints_add(
+    inout endpoints: Endpoints,
+    in ip: Slice[u8],
+    port: u16,
+    scope_id: u32
+) eff [Fail[ChannelError]] {
+    let ipv6 = ip.len() == IPV6_BYTES;
+    if !ipv6 && (ip.len() != IPV4_BYTES || scope_id != 0) {
         Fail::raise(ChannelError::InvalidEndpoint);
     }
-    let word = FluxTcp::htonl(ip.try_read_u32_be(0).unwrap_or(0));
+    endpoints.addresses.push(BrokerAddress {
+        ipv6,
+        port,
+        scope_id,
+        first: ip.try_read_u32_be(0).unwrap_or(0),
+        second: ip.try_read_u32_be(SECOND_WORD).unwrap_or(0),
+        third: ip.try_read_u32_be(THIRD_WORD).unwrap_or(0),
+        fourth: ip.try_read_u32_be(FOURTH_WORD).unwrap_or(0)
+    });
+}
+
+fn connect_one(peer: BrokerAddress, timeout_ms: i32) -> i32 eff [Ffi[FluxTcp], Fail[ChannelError]] {
+    let word = FluxTcp::htonl(peer.first);
     let addr = TcpAddress {
-        family: if v6 { AF_INET6 } else { AF_INET },
-        port: FluxTcp::htons(port),
-        ipv4_or_flow: if v6 { 0 } else { word },
-        first: if v6 { word } else { 0 },
-        second: FluxTcp::htonl(ip.try_read_u32_be(SECOND_WORD).unwrap_or(0)),
-        third: FluxTcp::htonl(ip.try_read_u32_be(THIRD_WORD).unwrap_or(0)),
-        fourth: FluxTcp::htonl(ip.try_read_u32_be(FOURTH_WORD).unwrap_or(0)),
-        scope_id
+        family: if peer.ipv6 { AF_INET6 } else { AF_INET },
+        port: FluxTcp::htons(peer.port),
+        ipv4_or_flow: if peer.ipv6 { 0 } else { word },
+        first: if peer.ipv6 { word } else { 0 },
+        second: FluxTcp::htonl(peer.second),
+        third: FluxTcp::htonl(peer.third),
+        fourth: FluxTcp::htonl(peer.fourth),
+        scope_id: peer.scope_id
     };
     let kind = SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK;
     let (fd, code) = FluxTcp::socket(wrapping_i32(widen_u64(addr.family)), kind, 0);
     if fd < 0 {
         Fail::raise(transport(code));
     }
-    let mut channel = handle Fail[ChannelError] in {
+    handle Fail[ChannelError] in {
         connect_to(fd, in addr, timeout_ms);
+    } with {
+        return value => value,
+        raise(error, _) => {
+            let _ = FluxTcp::close(fd);
+            Fail::raise(error)
+        },
+    };
+    fd
+}
+
+// Only TCP failures advance to the next resolved address. Once connected,
+// a rejected TLS peer or SASL exchange is terminal for this broker.
+fn connect_any(
+    in endpoints: Endpoints,
+    timeout_ms: i32
+) -> i32 eff [Ffi[FluxTcp], Fail[ChannelError]] {
+    if timeout_ms < 0 || endpoints.addresses.try_get(0) == Option::None {
+        Fail::raise(ChannelError::InvalidEndpoint);
+    }
+    let start = now_ms();
+    let budget = widen_u64(wrapping_u32(timeout_ms));
+    let mut last = ChannelError::ChannelTransport { error: SocketError::SocketTimeout };
+    for i in 0..endpoints.addresses.len() {
+        let elapsed = now_ms() -% start;
+        if i > 0 && elapsed >= budget {
+            break;
+        }
+        let left = if elapsed >= budget {
+            0
+        } else {
+            wrapping_i32(budget -% elapsed)
+        };
+        let peer = match endpoints.addresses.try_get(i) {
+            Option::Some(value) => value,
+            Option::None => break,
+        };
+        let attempt: Result[i32, ChannelError] = handle Fail[ChannelError] in {
+            connect_one(peer, left)
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        match attempt {
+            Result::Ok(fd) => return fd,
+            Result::Err(error) => {
+                last = error;
+            },
+        };
+    }
+    Fail::raise(last)
+}
+
+fn secure_socket(
+    in endpoints: Endpoints,
+    timeout_ms: i32,
+    in host: Slice[u8],
+    in pinned_der: Slice[u8],
+    in pinned_public: Slice[u8]
+) -> Channel eff [Ffi[FluxTcp], Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
+    let fd = connect_any(in endpoints, timeout_ms);
+    let enabled = ENABLED;
+    let (rc, code) = FluxTcp::setsockopt(
+        fd,
+        IPPROTO_TCP,
+        TCP_NODELAY,
+        in enabled,
+        SOCKET_OPTION_BYTES
+    );
+    if rc != 0 {
+        let _ = FluxTcp::close(fd);
+        Fail::raise(transport(code));
+    }
+    let mut channel = handle Fail[ChannelError] in {
         channel_open(fd, timeout_ms, in host, in pinned_der, in pinned_public)
     } with {
         return value => value,
@@ -252,6 +383,57 @@ pub fn channel_dial(
     };
     channel.owned_fd = fd;
     channel
+}
+
+pub fn channel_connect(
+    in endpoints: Endpoints,
+    timeout_ms: i32,
+    in host: Slice[u8],
+    in pinned_der: Slice[u8],
+    in pinned_public: Slice[u8],
+    in client: Slice[u8],
+    mechanism: Option[Mechanism],
+    in user: Slice[u8],
+    in password: Slice[u8],
+    max_rounds: u64,
+    max_response: u64
+) -> Channel eff [Ffi[FluxTcp], Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
+    let mut channel = secure_socket(
+        in endpoints,
+        timeout_ms,
+        in host,
+        in pinned_der,
+        in pinned_public
+    );
+    let startup: Result[(), ChannelError] = handle Fail[ChannelError] in {
+        let _ = channel_negotiate(inout channel, FIRST_CORRELATION, in client, max_response);
+        match mechanism {
+            Option::Some(mode) => {
+                let initial = channel_next_id(in channel);
+                let _ = channel_authenticate(
+                    inout channel,
+                    mode,
+                    initial,
+                    in client,
+                    in user,
+                    in password,
+                    max_rounds,
+                    max_response
+                );
+            },
+            Option::None => (),
+        };
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match startup {
+        Result::Ok(_) => channel,
+        Result::Err(error) => {
+            retire(inout channel, false);
+            Fail::raise(error)
+        },
+    }
 }
 
 // Borrow an already connected TCP descriptor. A failed handshake closes

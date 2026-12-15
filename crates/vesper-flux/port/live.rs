@@ -232,6 +232,41 @@ impl Connection {
         conn
     }
 
+    fn establish(broker: &Broker, routes: &mut client::Client, node: i64, mode: Mechanism) -> Self {
+        let mut host = Vec::new();
+        let port = client::client_endpoint(routes, node, &mut host).unwrap();
+        assert_eq!(host, LOOPBACK.as_bytes());
+        assert_eq!(port, i64::from(broker.port));
+        let ip = std::str::from_utf8(&host)
+            .unwrap()
+            .parse::<std::net::Ipv4Addr>()
+            .unwrap();
+        let mut endpoints = channel::endpoints_new();
+        // A refused address must not consume the whole connect budget.
+        endpoints
+            .add(&std::net::Ipv6Addr::LOCALHOST.octets(), 0, 0)
+            .unwrap();
+        endpoints.add(&ip.octets(), broker.port, 0).unwrap();
+        let channel = channel::channel_connect(
+            &endpoints,
+            TIMEOUT_MS,
+            HOST.as_bytes(),
+            &broker.cert,
+            &broker.public_key,
+            CLIENT_ID,
+            Some(mode),
+            USER.as_bytes(),
+            PASSWORD.as_bytes(),
+            ROUNDS_LIMIT,
+            MAX_FRAME as u64,
+        )
+        .unwrap();
+        assert!(channel.as_ref().negotiated());
+        assert!(!channel.as_ref().versions().is_empty());
+        client::client_connection(routes, node, true).unwrap();
+        Self { channel }
+    }
+
     fn call<E: std::fmt::Debug>(
         &mut self,
         request: impl FnOnce(i64) -> Result<Vec<u8>, E>,
@@ -661,11 +696,17 @@ fn native_sasl_ssl_against_apache_kafka() {
         std::thread::sleep(Duration::from_millis(delay));
         assert_eq!(client::client_candidates(&routes), [leader, bootstrap]);
         let mut conn = Connection::open(&broker, &mut routes, leader, mode);
+        let next_id = conn.channel.next_id();
         conn.wait_leaders(&mut routes, topic);
         assert_eq!(
             client::client_leader(&routes, topic, PARTITION),
             Some(leader)
         );
+        drop(conn);
+        client::client_connection(&mut routes, leader, false).unwrap();
+        let mut conn = Connection::establish(&broker, &mut routes, leader, mode);
+        assert_eq!(conn.channel.next_id(), next_id);
+        conn.wait_leaders(&mut routes, topic);
         for (offset, codec) in [GZIP, SNAPPY, LZ4, ZSTD].into_iter().enumerate() {
             conn.round_trip(mechanism.as_bytes(), codec, offset as i64);
         }
