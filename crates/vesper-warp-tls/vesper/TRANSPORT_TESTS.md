@@ -44,7 +44,7 @@ unless a different directory is shown. Candidate files ending in
 | Warp `src/lifecycle.rs`, `lifecycle_endpoint.rs`, `lifecycle_rest.rs` | `port/endpoint.rs`, `port/resumption.rs`, `port/udp.rs`, H3 `warp_prism.rs` and `quinn_datagrams.rs` cover Retry, versions, token binding, CID turnover, validated paths, idle timers, draining, preferred addresses, resumed loss, coalesced writes and closes. The rebinding tests cover stale migration packets, unknown server addresses, retained BBR state and address validation followed by a full MTU probe. |
 | Warp `quinn_interop.rs` | `port/udp.rs`, `port/quinn.rs` and H3 `quinn_datagrams.rs` exercise both handshake roles, loss, Retry, resumption with early stream data, close, version negotiation and preferred addresses. The UDP tests restart each peer to check stateless reset, validate a second connection with NEW_TOKEN in each direction, and test Quinn stream replay after Vesper rejects 0-RTT. Quinn accepts the server’s preferred address and additional CIDs while continuing to use the original address. |
 | Warp `src/endpoint.rs`, `endpoint.rs`, `review_fixes.rs` | `port/endpoint.rs` covers CID lookup and stale slots, ACK fallback, PTO and close. H3 and raw tests cover explicit and automatic key updates and receive key retirement. The listener tests compare 257 slots against a stable deadline sort, then release and reuse slots. `raw.ves` with `port/endpoint.rs` exercises protected raw echo, ACK fallback, 300 paced packets, a saturated two-slot queue and lost echo recovery with PING. `warp_prism.rs` checks listener dispatch before and after slot reuse across every CID width against hash, SIMD and scalar lookups. The live harness verifies raw echo, both release orders, a dropped frame and per-packet TX and RX counts in mapped queue replay. Keep live NIC lease and cleanup comparisons open. |
-| Warp `zero_alloc.rs`, `stream_zero_alloc.rs`, `endpoint_zero_alloc.rs` | `warmed_raw_endpoint_allocation_count` measures direct calls on Linux across 1,200 exchanges per cipher. Raw offers allocate zero times. Each send or receive still boxes one AEAD and, for AES, one header key in `crypto-sys`. Retain the installed zero-allocation checks. |
+| Warp `zero_alloc.rs`, `stream_zero_alloc.rs`, `endpoint_zero_alloc.rs` | `warmed_raw_endpoint_allocation_count` measures ordinary raw calls. `cache_differential` measures prepared packet keys against the same one-shot control for all three ciphers on Linux. Retain the separate reliable stream and installed endpoint checks. |
 | Warp `tcp_bbr.rs` | TCP is a different transport. Retain its original integration tests when changing the shared congestion controller. |
 
 The Linux differential binary wraps malloc, calloc and realloc and arms a
@@ -56,6 +56,16 @@ send allocations from three to two and receive allocations from six to
 two. The standalone H3 process separately checks that live Vesper objects
 return to baseline after HTTP requests, migration, resumption and disposal
 for each cipher. This checks for leaks independently of allocation frequency.
+
+The `cache_differential` harness compares complete 100- and 1,300-round
+Vesper runs. Both include setup, expansion and teardown of two peers.
+It checks that each run frees as many allocations as it makes.
+Each extra round sends, authenticates and checks a 512-byte STREAM,
+its echo and an ACK. The additional 1,200 rounds allocate zero times
+with prepared keys. Ordinary operations allocate 14,400 times for
+AES-128 or AES-256 and 7,200 times for ChaCha20. Separate traces mix
+prepared and ordinary peers, rotate traffic keys and check that a
+damaged packet leaves the valid packet deliverable.
 
 Warp's custom raw `Responder::on_stream` is exposed as an iterator over
 the authenticated payload and a bounded reply encoder. The protected

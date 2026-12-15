@@ -3,14 +3,17 @@
 // Queue storage is released on launch. Recovery retains packet metadata
 // for congestion control and loss notification, never the application data.
 use self::mux::{
-    Mux, ConnectionPhase, NO_DEADLINE, mux_raw, mux_timeout, traffic_deadline, mux_send,
-    mux_unreliable, mux_open
+    Mux, ConnectionPhase, NO_DEADLINE, mux_raw, mux_timeout, traffic_deadline, mux_send, mux_open,
+    mux_open_prepared, mux_connected, schedule_packet, schedule_unreliable, commit_departure,
+    Departure
 };
 use self::listener::ListenerSlot;
-use self::update::{OneRtt, KEY_UPDATE_INTERVAL, initiate, permitted, retire};
-use self::space::{SpaceError, ack_frame, ack_sent};
+use self::update::{
+    OneRtt, Prepared, refresh, seal_prepared, seal, KEY_UPDATE_INTERVAL, initiate, permitted, retire
+};
+use self::space::{SpaceError, ack_frame};
 use self::params::{MAX_CID_LEN, VARINT_MAX, MAX_ACK_EXPONENT};
-use self::delivery::{ready, schedule, stats, BbrStats};
+use self::delivery::{ready, stats, BbrStats};
 use self::recovery::{recovery_bbr, recovery_event, RecoveryError, EVENT_ACKED, EVENT_LOST};
 use self::datagram::recovery_frame_at;
 use @vesper/warp::{
@@ -357,6 +360,34 @@ pub fn receive_raw(
     Fail[FrameErr]
 ] {
     let info = mux_open(inout raw.path, inout keys, inout packet, in dcid, now_ns);
+    receive_frames(inout raw, in keys, in packet, info, room)
+}
+
+pub fn raw_open_prepared(
+    inout raw: RawPath,
+    inout prepared: Prepared,
+    inout packet: Slice[u8],
+    in dcid: Slice[u8],
+    now_ns: u64
+) -> Opened eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[RecoveryError],
+    Fail[FrameErr]
+] {
+    let info = mux_open_prepared(inout raw.path, inout prepared, inout packet, in dcid, now_ns);
+    receive_frames(inout raw, in prepared.keys, in packet, info, true)
+}
+
+fn receive_frames(
+    inout raw: RawPath,
+    in keys: OneRtt,
+    in packet: Slice[u8],
+    info: Opened,
+    room: bool
+) -> Opened eff [Fail[RecoveryError], Fail[FrameErr]] {
     raw.previous_deadline = retirement(in keys);
     if raw.path.life.phase == ConnectionPhase::Connected {
         feedback(inout raw);
@@ -406,22 +437,104 @@ pub fn raw_send(
     Fail[AckErr],
     Fail[RecoveryError]
 ] {
+    let step = match prepare_raw(inout raw, inout keys, in dcid, now_ns, inout dst) {
+        Option::Some(step) => step,
+        Option::None => return 0,
+    };
+    let plan = match step {
+        SendStep::Packet(plan) => plan,
+        SendStep::Close => return send_close(inout raw, inout keys, in dcid, now_ns, inout dst),
+    };
+    let frame = plan.departure.frame;
+    let size = seal(
+        inout keys,
+        plan.departure.pn,
+        inout dst[0..frame.packet_len],
+        frame.pn_offset,
+        frame.payload_len
+    );
+    finish_raw(inout raw, plan, size, now_ns);
+    size
+}
+
+pub fn raw_send_prepared(
+    inout raw: RawPath,
+    inout prepared: Prepared,
+    in dcid: Slice[u8],
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[RecoveryError]
+] {
+    let pending = prepare_raw(inout raw, inout prepared.keys, in dcid, now_ns, inout dst);
+    refresh(inout prepared);
+    let step = match pending {
+        Option::Some(step) => step,
+        Option::None => return 0,
+    };
+    let plan = match step {
+        SendStep::Packet(plan) => plan,
+        SendStep::Close =>
+            return send_close(inout raw, inout prepared.keys, in dcid, now_ns, inout dst),
+    };
+    let frame = plan.departure.frame;
+    let size = seal_prepared(
+        inout prepared,
+        plan.departure.pn,
+        inout dst[0..frame.packet_len],
+        frame.pn_offset,
+        frame.payload_len
+    );
+    finish_raw(inout raw, plan, size, now_ns);
+    size
+}
+
+copy struct RawPacket {
+    departure: Departure,
+    data: bool,
+    probe: bool
+}
+
+copy enum SendStep {
+    Close,
+    Packet(RawPacket)
+}
+
+fn prepare_raw(
+    inout raw: RawPath,
+    inout keys: OneRtt,
+    in dcid: Slice[u8],
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> Option[SendStep] eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[RecoveryError]
+] {
     check_output(dcid.len(), raw.path.mtu, dst.len());
     if now_ns < raw.path.recovery.now_ns {
         Fail::raise(RecoveryError::RecoveryKernel { error: RecErr::ClockWentBackwards });
     }
+    if !mux_connected(inout raw.path, now_ns) {
+        return Option::Some(SendStep::Close);
+    }
     if keys.sealer.issued_this_key >= raw.update_interval
-        && raw.path.life.phase == ConnectionPhase::Connected
         && (raw.queued != 0 || raw.path.probes != 0)
         && permitted(in keys, true)
     {
         raw_update_keys(inout raw, inout keys);
     }
-    if raw.queued != 0
-        && raw.path.probes == 0
-        && raw.path.life.phase == ConnectionPhase::Connected
-        && ready(inout raw.path.recovery.bbr, now_ns)
-    {
+    if raw.queued != 0 && raw.path.probes == 0 && ready(inout raw.path.recovery.bbr, now_ns) {
         let pending = match raw.queue.try_get(raw.head) {
             Option::Some(p) => p,
             Option::None => return Fail::raise(RecoveryError::InvalidEvent),
@@ -437,24 +550,23 @@ pub fn raw_send(
         if len <= raw.path.limit {
             let start = raw.head *% raw.path.limit;
             raw.payload.try_copy_from(n, in raw.path.data[start..start +% pending.len]);
-            let size = mux_unreliable(
+            if let Option::Some(plan) = schedule_unreliable(
                 inout raw.path,
-                inout keys,
+                in keys,
                 in dcid,
                 in raw.payload[0..len],
                 0,
                 now_ns,
                 inout dst
-            );
-            if size > 0 {
-                if n > 0 {
-                    ack_sent(inout raw.path.numbers);
-                }
-                let _ = schedule(inout raw.path.recovery.bbr, wrapping_u32(size), now_ns);
-                consume(inout raw);
-                raw.report.sent = raw.report.sent +% 1;
-                raw.report.parked = raw.report.parked +% 1;
-                return size;
+            ) {
+                let mut departure = plan;
+                departure.ack = n != 0;
+                departure.pace = true;
+                return Option::Some(SendStep::Packet(RawPacket {
+                    departure,
+                    data: true,
+                    probe: false
+                }));
             }
         } else if pending.reply {
             // A reply must fit with its ACK. Preserve explicit application
@@ -464,14 +576,52 @@ pub fn raw_send(
         }
     }
     let probes = raw.path.probes;
+    match schedule_packet(inout raw.path, in keys, in dcid, raw.exponent, now_ns, inout dst) {
+        Option::Some(departure) => Option::Some(SendStep::Packet(RawPacket {
+            departure,
+            data: false,
+            probe: raw.path.probes < probes
+        })),
+        Option::None => Option::None,
+    }
+}
+
+fn finish_raw(
+    inout raw: RawPath,
+    plan: RawPacket,
+    size: u64,
+    now_ns: u64
+) eff [Fail[RecoveryError]] {
+    commit_departure(inout raw.path, plan.departure, size, now_ns);
+    if plan.data {
+        consume(inout raw);
+    }
+    raw.report.sent = raw.report.sent +% 1;
+    if plan.data || plan.probe {
+        raw.report.parked = raw.report.parked +% 1;
+    } else {
+        raw.report.ack_only = raw.report.ack_only +% 1;
+    }
+}
+
+fn send_close(
+    inout raw: RawPath,
+    inout keys: OneRtt,
+    in dcid: Slice[u8],
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[RecoveryError]
+] {
     let n = mux_send(inout raw.path, inout keys, in dcid, raw.exponent, now_ns, inout dst);
     if n > 0 {
         raw.report.sent = raw.report.sent +% 1;
-        if raw.path.probes < probes {
-            raw.report.parked = raw.report.parked +% 1;
-        } else {
-            raw.report.ack_only = raw.report.ack_only +% 1;
-        }
+        raw.report.ack_only = raw.report.ack_only +% 1;
     }
     n
 }

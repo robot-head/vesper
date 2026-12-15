@@ -229,6 +229,25 @@ application. Use the reliable Prism adapter for HTTP/3.
   `raw_deadline` while idle so `raw_timeout` erases the previous
   receive key when its retention window ends.
 
+### Reuse expanded packet keys in Vesper
+
+For a long-lived raw path, call `update::prepare(sink keys)` once with the
+confirmed 1-RTT keys. Use `raw::raw_send_prepared` and
+`raw::raw_open_prepared` in place of the ordinary send and receive calls.
+The linear `Prepared` value retains the current AEADs and AES header keys.
+Keep it with the same path. Pass `inout prepared.keys` to `raw_timeout`.
+If you call `raw_update_keys` directly, follow it with
+`update::refresh(inout prepared)`. The prepared packet calls refresh
+automatically as generations change.
+
+On every exit, including a failed exchange, call
+`update::close_prepared(sink prepared)` to free the handles and erase
+the keys. To continue with the ordinary API, use `update::release`
+instead and retain the returned `OneRtt` until closing it. The prepared
+path uses the existing crypto interface. Setup, generation changes,
+previous-generation packets and connection close can still allocate.
+The regular generated host bindings continue to take ordinary keys.
+
 ### Shared raw launch queue
 
 For multiple raw paths, create one `launch_new` queue with the connection
