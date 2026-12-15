@@ -8,8 +8,8 @@ use self::binary::{
 use self::module::{
     Module, Function, function_at, type_at, cont_type, CONT_REF, NULLABLE_CONT, ref_kind, non_null,
     REF, NULLABLE_REF_TYPE, BOTTOM_REF, YIELD_PAIR, TYPE_INDEX_BITS, CONT_TYPE, table_at,
-    value_type, MAX_MODULE_LOCALS, NO_START, ARRAY_TYPE, canonical_type, TYPED_FUNC, NON_NULL_TYPED,
-    TYPE_INDEX_MASK, function_heap_type, subtype, function_ref, MAX_FUNCTIONS
+    value_type, MAX_MODULE_LOCALS, NO_START, ARRAY_TYPE, STRUCT_TYPE, type_map, TYPED_FUNC,
+    NON_NULL_TYPED, TYPE_INDEX_MASK, function_heap_type, subtype, function_ref, MAX_FUNCTIONS
 };
 use self::host::{parameter, parameters, result_type};
 use self::float::{conversion, convert_from, convert_to, saturating_opcode};
@@ -65,7 +65,7 @@ pub fn writes_tables(in program: Program) -> bool {
 pub fn append_callbacks(
     in bytes: Slice[u8],
     in guest: Module,
-    inout owner.{functions, locals, types}: Module,
+    inout owner.{functions, locals, types, type_values}: Module,
     inout program: Program
 ) eff [Fail[u64]] {
     let first = owner.functions.len();
@@ -76,17 +76,16 @@ pub fn append_callbacks(
     require(base +% guest.locals.len() <= MAX_MODULE_LOCALS);
     require(offset +% code.code.len() <= MAX_OPS);
     let mut callbacks = ChunkSeq::new[Function]();
+    let mapped = type_map(
+        in guest.types.as_slice(),
+        in guest.type_values.as_slice(),
+        in owner.types.as_slice(),
+        in owner.type_values.as_slice()
+    );
     for i in 0..guest.functions.len() {
         let mut f = function_at(in guest, i);
         f.base = f.base +% base;
-        f.signature
-            .canonical = canonical_type(
-                in bytes,
-                0,
-                f.signature,
-                in owner.types.as_slice(),
-                NO_START
-            );
+        f.signature.canonical = mapped.try_get(f.signature.canonical).unwrap_or(NO_START);
         callbacks.push(f);
     }
     let mut labels: u64 = 0;
@@ -108,8 +107,7 @@ pub fn append_callbacks(
         } else if op == CALL || op == RETURN_CALL || op == REF_FUNC {
             inst.arg = inst.arg +% first;
         } else if op == CALL_INDIRECT || op == RETURN_CALL_INDIRECT {
-            let sig = type_at(in guest.types.as_slice(), inst.arg);
-            let kind = canonical_type(in bytes, 0, sig, in owner.types.as_slice(), NO_START);
+            let kind = mapped.try_get(inst.arg).unwrap_or(NO_START);
             if kind == NO_START {
                 Fail::raise(LINK_ERROR);
             }
@@ -384,19 +382,18 @@ pub fn link_program(
         starts.push(program.code.len());
         validate_function(in bytes, in module, function_at(in module, i), inout program.code);
     }
+    let mapped = type_map(
+        in provider.types.as_slice(),
+        in provider.type_values.as_slice(),
+        in module.types.as_slice(),
+        in module.type_values.as_slice()
+    );
     for i in 0..provider.functions.len() {
         let mut f = function_at(in provider, i);
         f.base = f.base +% offset;
         // A returned reference can enter a consumer table. Type indices
         // from the provider have no meaning at a consumer call_indirect.
-        f.signature
-            .canonical = canonical_type(
-                in bytes,
-                0,
-                f.signature,
-                in module.types.as_slice(),
-                NO_START
-            );
+        f.signature.canonical = mapped.try_get(f.signature.canonical).unwrap_or(NO_START);
         module.functions.push(f);
     }
     starts.extend(in program.starts.as_slice());
@@ -456,7 +453,9 @@ fn validate_function(
                 c.pos = c.pos -% 1;
                 let ty = leb(in bytes, inout c, TYPE_INDEX_BITS, true);
                 let sig = type_at(in module.types.as_slice(), ty);
-                require(sig.result != CONT_TYPE && sig.result != ARRAY_TYPE);
+                require(
+                    sig.result != CONT_TYPE && sig.result != ARRAY_TYPE && sig.result != STRUCT_TYPE
+                );
                 inputs = Cursor { pos: sig.params, end: sig.params +% sig.arity };
                 outputs = sig.returns;
                 handler = sig.result == YIELD_PAIR;
@@ -697,6 +696,7 @@ fn validate_function(
                     require(
                         target.result != CONT_TYPE
                             && target.result != ARRAY_TYPE
+                            && target.result != STRUCT_TYPE
                             && target.result != YIELD_PAIR
                     );
                     if by_ref {

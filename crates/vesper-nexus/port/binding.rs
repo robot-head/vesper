@@ -301,15 +301,15 @@ impl Abi for vesper__nexus__module__ElementSegment {
 pub struct vesper__nexus__module__Function { pub signature: vesper__nexus__module__Signature, pub base: u64, pub count: u64, pub body: vesper__nexus__binary__Cursor }
 
 impl Abi for vesper__nexus__module__Function {
-    const WORDS: usize = 11;
+    const WORDS: usize = 13;
     fn put(&self, out: &mut [u64]) {
         Abi::put(&self.signature, &mut out[0..]);
-        Abi::put(&self.base, &mut out[7..]);
-        Abi::put(&self.count, &mut out[8..]);
-        Abi::put(&self.body, &mut out[9..]);
+        Abi::put(&self.base, &mut out[9..]);
+        Abi::put(&self.count, &mut out[10..]);
+        Abi::put(&self.body, &mut out[11..]);
     }
     fn get(words: &[u64]) -> Self {
-        vesper__nexus__module__Function { signature: Abi::get(&words[0..]), base: Abi::get(&words[7..]), count: Abi::get(&words[8..]), body: Abi::get(&words[9..]) }
+        vesper__nexus__module__Function { signature: Abi::get(&words[0..]), base: Abi::get(&words[9..]), count: Abi::get(&words[10..]), body: Abi::get(&words[11..]) }
     }
 }
 
@@ -358,20 +358,21 @@ impl Abi for vesper__nexus__module__Segment {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct vesper__nexus__module__Signature { pub canonical: u64, pub params: u64, pub result: u8, pub arity: u64, pub returns: vesper__nexus__binary__Cursor, pub local_types: bool }
+pub struct vesper__nexus__module__Signature { pub canonical: u64, pub group: vesper__nexus__binary__Cursor, pub base: u64, pub params: u64, pub result: u8, pub arity: u64, pub returns: vesper__nexus__binary__Cursor }
 
 impl Abi for vesper__nexus__module__Signature {
-    const WORDS: usize = 7;
+    const WORDS: usize = 9;
     fn put(&self, out: &mut [u64]) {
         Abi::put(&self.canonical, &mut out[0..]);
-        Abi::put(&self.params, &mut out[1..]);
-        Abi::put(&self.result, &mut out[2..]);
-        Abi::put(&self.arity, &mut out[3..]);
-        Abi::put(&self.returns, &mut out[4..]);
-        Abi::put(&self.local_types, &mut out[6..]);
+        Abi::put(&self.group, &mut out[1..]);
+        Abi::put(&self.base, &mut out[3..]);
+        Abi::put(&self.params, &mut out[4..]);
+        Abi::put(&self.result, &mut out[5..]);
+        Abi::put(&self.arity, &mut out[6..]);
+        Abi::put(&self.returns, &mut out[7..]);
     }
     fn get(words: &[u64]) -> Self {
-        vesper__nexus__module__Signature { canonical: Abi::get(&words[0..]), params: Abi::get(&words[1..]), result: Abi::get(&words[2..]), arity: Abi::get(&words[3..]), returns: Abi::get(&words[4..]), local_types: Abi::get(&words[6..]) }
+        vesper__nexus__module__Signature { canonical: Abi::get(&words[0..]), group: Abi::get(&words[1..]), base: Abi::get(&words[3..]), params: Abi::get(&words[4..]), result: Abi::get(&words[5..]), arity: Abi::get(&words[6..]), returns: Abi::get(&words[7..]) }
     }
 }
 
@@ -2079,7 +2080,7 @@ pub mod repr {
         pub size: u64,
     }
 
-    /// Mirror of the Vesper copy struct `vesper__nexus__module__Function` (11 words).
+    /// Mirror of the Vesper copy struct `vesper__nexus__module__Function` (13 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct vesper__nexus__module__Function {
@@ -2115,16 +2116,17 @@ pub mod repr {
         pub data: vesper__nexus__binary__Cursor,
     }
 
-    /// Mirror of the Vesper copy struct `vesper__nexus__module__Signature` (7 words).
+    /// Mirror of the Vesper copy struct `vesper__nexus__module__Signature` (9 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct vesper__nexus__module__Signature {
         pub canonical: u64,
+        pub group: vesper__nexus__binary__Cursor,
+        pub base: u64,
         pub params: u64,
         pub result: vesper_port_abi::Word<u8>,
         pub arity: u64,
         pub returns: vesper__nexus__binary__Cursor,
-        pub local_types: vesper_port_abi::Word<bool>,
     }
 
     /// Mirror of the Vesper copy struct `vesper__nexus__module__Table` (6 words).
@@ -2698,24 +2700,24 @@ impl repr::vesper__nexus__module__ElementSegment {
 
 // The mirror of `vesper__nexus__module__Function` has exactly the Vesper layout.
 const _: () = {
-    assert!(core::mem::size_of::<repr::vesper__nexus__module__Function>() == 11 * 8);
+    assert!(core::mem::size_of::<repr::vesper__nexus__module__Function>() == 13 * 8);
     assert!(core::mem::align_of::<repr::vesper__nexus__module__Function>() == 8);
     assert!(core::mem::offset_of!(repr::vesper__nexus__module__Function, signature) == 0 * 8);
-    assert!(core::mem::offset_of!(repr::vesper__nexus__module__Function, base) == 7 * 8);
-    assert!(core::mem::offset_of!(repr::vesper__nexus__module__Function, count) == 8 * 8);
-    assert!(core::mem::offset_of!(repr::vesper__nexus__module__Function, body) == 9 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__nexus__module__Function, base) == 9 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__nexus__module__Function, count) == 10 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__nexus__module__Function, body) == 11 * 8);
 };
 
-// SAFETY: `repr::vesper__nexus__module__Function` is `#[repr(C)]`, 11 words, eight-byte aligned
+// SAFETY: `repr::vesper__nexus__module__Function` is `#[repr(C)]`, 13 words, eight-byte aligned
 // (asserted above), and every field is a word cell or a mirror.
 unsafe impl vesper_port_abi::Mirror for repr::vesper__nexus__module__Function {
-    const WORDS: usize = 11;
+    const WORDS: usize = 13;
 }
 
 impl repr::vesper__nexus__module__Function {
     /// The mirror of a Rust value.
     pub fn from_value(value: &vesper__nexus__module__Function) -> Self {
-        let mut words = [0u64; 11];
+        let mut words = [0u64; 13];
         Abi::put(value, &mut words);
         vesper_port_abi::mirror_from_words(&words)
     }
@@ -2814,26 +2816,27 @@ impl repr::vesper__nexus__module__Segment {
 
 // The mirror of `vesper__nexus__module__Signature` has exactly the Vesper layout.
 const _: () = {
-    assert!(core::mem::size_of::<repr::vesper__nexus__module__Signature>() == 7 * 8);
+    assert!(core::mem::size_of::<repr::vesper__nexus__module__Signature>() == 9 * 8);
     assert!(core::mem::align_of::<repr::vesper__nexus__module__Signature>() == 8);
     assert!(core::mem::offset_of!(repr::vesper__nexus__module__Signature, canonical) == 0 * 8);
-    assert!(core::mem::offset_of!(repr::vesper__nexus__module__Signature, params) == 1 * 8);
-    assert!(core::mem::offset_of!(repr::vesper__nexus__module__Signature, result) == 2 * 8);
-    assert!(core::mem::offset_of!(repr::vesper__nexus__module__Signature, arity) == 3 * 8);
-    assert!(core::mem::offset_of!(repr::vesper__nexus__module__Signature, returns) == 4 * 8);
-    assert!(core::mem::offset_of!(repr::vesper__nexus__module__Signature, local_types) == 6 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__nexus__module__Signature, group) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__nexus__module__Signature, base) == 3 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__nexus__module__Signature, params) == 4 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__nexus__module__Signature, result) == 5 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__nexus__module__Signature, arity) == 6 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__nexus__module__Signature, returns) == 7 * 8);
 };
 
-// SAFETY: `repr::vesper__nexus__module__Signature` is `#[repr(C)]`, 7 words, eight-byte aligned
+// SAFETY: `repr::vesper__nexus__module__Signature` is `#[repr(C)]`, 9 words, eight-byte aligned
 // (asserted above), and every field is a word cell or a mirror.
 unsafe impl vesper_port_abi::Mirror for repr::vesper__nexus__module__Signature {
-    const WORDS: usize = 7;
+    const WORDS: usize = 9;
 }
 
 impl repr::vesper__nexus__module__Signature {
     /// The mirror of a Rust value.
     pub fn from_value(value: &vesper__nexus__module__Signature) -> Self {
-        let mut words = [0u64; 7];
+        let mut words = [0u64; 9];
         Abi::put(value, &mut words);
         vesper_port_abi::mirror_from_words(&words)
     }
@@ -2927,11 +2930,11 @@ const _: () = assert!(<vesper__nexus__binary__Cursor as Abi>::WORDS == 2);
 const _: () = assert!(<vesper__nexus__instances__Instance as Abi>::WORDS == 5);
 const _: () = assert!(<vesper__nexus__machine__Activation as Abi>::WORDS == 5);
 const _: () = assert!(<vesper__nexus__module__ElementSegment as Abi>::WORDS == 3);
-const _: () = assert!(<vesper__nexus__module__Function as Abi>::WORDS == 11);
+const _: () = assert!(<vesper__nexus__module__Function as Abi>::WORDS == 13);
 const _: () = assert!(<vesper__nexus__module__Global as Abi>::WORDS == 3);
 const _: () = assert!(<vesper__nexus__module__Link as Abi>::WORDS == 3);
 const _: () = assert!(<vesper__nexus__module__Segment as Abi>::WORDS == 4);
-const _: () = assert!(<vesper__nexus__module__Signature as Abi>::WORDS == 7);
+const _: () = assert!(<vesper__nexus__module__Signature as Abi>::WORDS == 9);
 const _: () = assert!(<vesper__nexus__module__Table as Abi>::WORDS == 6);
 const _: () = assert!(<vesper__nexus__validate__Instruction as Abi>::WORDS == 5);
 

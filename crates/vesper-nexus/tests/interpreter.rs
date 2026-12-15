@@ -784,6 +784,83 @@ fn immutable_function_imports_relocate_table_initializers_and_private_calls() {
 }
 
 #[test]
+fn recursive_groups_match_by_member_position_and_external_type_identity() {
+    const LIBRARY: &str = "recursive";
+    const PROVIDER: &str = r#"(module
+      (type $outer (func (result i32)))
+      (rec
+        (type $apply (func (param (ref null $shape) (ref $outer)) (result i32)))
+        (type $shape (struct (field (mut (ref null $apply))))))
+      (func (export "apply") (type $apply) local.get 1 call_ref $outer))"#;
+    // The consumer shifts both the recursive group and the callback.
+    // Its second declaration of the callback resolves to the first.
+    const CONSUMER: &str = r#"module
+      (type $unused (func))
+      (type $outer (func (result i32)))
+      (type $alias (func (result i32)))
+      (rec
+        (type $apply (func (param (ref null $shape) (ref $alias)) (result i32)))
+        (type $shape (struct (field (mut (ref null $apply))))))
+      (import "recursive" "apply" (func $apply (type $apply)))
+      (func $answer (type $outer) i32.const 42)
+      (elem declare func $answer)
+      (table funcref (elem $apply))
+      (func (export "run") (result i32)
+        ref.null $shape ref.func $answer i32.const 0 call_indirect (type $apply)))"#;
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    let provider = wat::parse_str(PROVIDER).unwrap();
+    let mut guest = ScriptModule::linked(
+        &literals.engine,
+        CONSUMER,
+        false,
+        Some((LIBRARY, &provider)),
+    );
+    guest.action(&mut literals, RETURN, r#"(invoke "run") (i32.const 42))"#);
+    for (original, replacement) in [
+        ("(mut (ref null $apply))", "(ref null $apply)"),
+        ("(ref null $apply)", "(ref $apply)"),
+        ("(ref null $apply)", "(ref null $outer)"),
+        ("(result i32)", "(result i64)"),
+    ] {
+        let source = PROVIDER.replacen(original, replacement, 1);
+        let source = source.replace("local.get 1 call_ref $outer", "i32.const 42");
+        let other = wat::parse_str(source).unwrap();
+        let text = format!("({CONSUMER}");
+        let bytes = wat::parse_str(&text).unwrap();
+        let (oracle, actual) = instantiate_script(
+            &literals.engine,
+            &mut Store::new(&literals.engine, ()),
+            &text,
+            &bytes,
+            &mut Vec::new(),
+            Some((LIBRARY, &other)),
+        );
+        assert!(oracle.unwrap_err().downcast_ref::<Trap>().is_none());
+        assert_eq!(actual.err(), Some(LINK_ERROR), "{replacement}");
+    }
+}
+
+#[test]
+fn recursive_group_members_keep_their_declared_form() {
+    let engine = engine();
+    for text in [
+        "(module (rec (type (func (param (ref 2)))) (type (struct))) (type (func)))",
+        "(module (type (struct)) (func (type 0)))",
+        "(module (type (struct)) (func block (type 0) end))",
+        "(module (type (struct)) (func ref.null 0 call_ref 0))",
+        "(module (type (struct)) (table 1 funcref) (func i32.const 0 call_indirect (type 0)))",
+        "(module (type (struct)) (global (ref null 0) (ref.null func)))",
+    ] {
+        let bytes = wat::parse_str(text).unwrap();
+        assert!(Module::validate(&engine, &bytes).is_err(), "{text}");
+        assert_eq!(wasm_validate_core(&bytes), INVALID, "{text}");
+    }
+}
+
+#[test]
 fn typed_callbacks_preserve_signature_identity_and_reject_host_words() {
     const SOURCE: &str = r#"(module
         (type $f (func (param i32) (result i32)))
@@ -1293,10 +1370,14 @@ fn script_binary(module: &str) -> Result<Vec<u8>, String> {
     wat::parse_str(module).map_err(|e| e.to_string())
 }
 
-fn rejection(engine: &Engine, kind: &str, rest: &str) {
+fn asserted_module(rest: &str) -> &str {
     // Keep the module's own string literals, including quoted export names.
     let (prefix, _) = rest.rsplit_once('"').unwrap();
-    let module = prefix.rsplit_once('"').unwrap().0.trim();
+    prefix.rsplit_once('"').unwrap().0.trim()
+}
+
+fn rejection(engine: &Engine, kind: &str, rest: &str) {
+    let module = asserted_module(rest);
     let bytes = match script_binary(module) {
         Ok(bytes) => bytes,
         Err(_) if kind == MALFORMED && module.starts_with(QUOTE) => return,
@@ -2367,7 +2448,7 @@ fn default_array_initializers_retain_identity_and_length() {
 fn upstream_scalar_actions() {
     use std::{env, fs, path::PathBuf};
     // Script, modules, actions (including traps), invalid, malformed.
-    const FILES: [(&str, usize, usize, usize, usize); 99] = [
+    const FILES: [(&str, usize, usize, usize, usize); 102] = [
         ("elem.wast", 77, 48, 28, 5),
         ("table.wast", 18, 5, 19, 3),
         ("bulk-memory/table-sub.wast", 1, 0, 2, 0),
@@ -2391,6 +2472,9 @@ fn upstream_scalar_actions() {
         ("global.wast", 9, 67, 40, 7),
         ("ref_func.wast", 3, 10, 4, 0),
         ("type.wast", 1, 0, 0, 2),
+        ("type-canon.wast", 2, 0, 0, 0),
+        ("type-equivalence.wast", 21, 4, 1, 0),
+        ("type-rec.wast", 11, 5, 10, 0),
         ("start.wast", 5, 11, 3, 1),
         ("exports.wast", 56, 9, 32, 1),
         ("names.wast", 5, 485, 0, 0),
@@ -2481,6 +2565,7 @@ fn upstream_scalar_actions() {
     const REGISTER: &str = "register";
     const START_TRAP: &str = "(module";
     const INVALID_MODULE: &str = "assert_invalid";
+    const UNLINKABLE: &str = "assert_unlinkable";
     let root = PathBuf::from(env::var_os("VESPER_WASM_SPEC_CORE").unwrap());
     // Both interpreters link the same immutable imports and print sinks.
     // The scripts exercise call signatures without asserting on stdout.
@@ -2509,7 +2594,7 @@ fn upstream_scalar_actions() {
         let mut current = None;
         let mut instances: HashMap<&str, ScriptModule<'_>> = HashMap::new();
         let mut registered: HashMap<&str, &str> = HashMap::new();
-        let mut provider: Option<(&str, Vec<u8>)> = None;
+        let mut providers: HashMap<&str, Vec<u8>> = HashMap::new();
         let mut counts = (0, 0, 0, 0);
         for text in directives(&source) {
             let mut head = text.trim_start();
@@ -2536,9 +2621,10 @@ fn upstream_scalar_actions() {
             } else if text.contains(SPECTEST_IMPORT) {
                 Some((SPECTEST, functions.as_slice()))
             } else {
-                provider
-                    .as_ref()
-                    .map(|(name, bytes)| (*name, bytes.as_slice()))
+                providers.iter().find_map(|(&name, bytes)| {
+                    text.contains(&format!("(import \"{name}\""))
+                        .then_some((name, bytes.as_slice()))
+                })
             };
             match kind {
                 MODULE => {
@@ -2580,7 +2666,10 @@ fn upstream_scalar_actions() {
                                 // Later actions observe the owner's live table.
                                 owner.install_elements(import.module(), &bytes, &module);
                                 current = None;
-                            } else if matches!(import.ty(), wasmtime::ExternType::Global(_)) {
+                            } else if matches!(
+                                import.ty(),
+                                wasmtime::ExternType::Global(_) | wasmtime::ExternType::Func(_)
+                            ) {
                                 importer = Some(ScriptModule::linked(
                                     &literals.engine,
                                     text,
@@ -2619,8 +2708,11 @@ fn upstream_scalar_actions() {
                         .unwrap();
                     let target = target.strip_suffix(')').unwrap().trim();
                     if target.is_empty() {
-                        assert!(provider.is_none());
-                        provider = Some((name, instances[current.unwrap()].bytes.clone()));
+                        assert!(
+                            providers
+                                .insert(name, instances[current.unwrap()].bytes.clone())
+                                .is_none()
+                        );
                     } else {
                         assert!(instances.contains_key(target));
                         assert!(registered.insert(name, target).is_none());
@@ -2633,6 +2725,28 @@ fn upstream_scalar_actions() {
                     } else {
                         counts.3 += 1;
                     }
+                }
+                UNLINKABLE => {
+                    let module = asserted_module(rest);
+                    let bytes = script_binary(module).unwrap();
+                    assert_eq!(wasm_validate_core(&bytes), OK, "{text}");
+                    let guest = Module::new(&literals.engine, &bytes).unwrap();
+                    let name = guest.imports().next().unwrap().module();
+                    let owner = &instances[registered[name]];
+                    let (oracle, actual) = instantiate_script(
+                        &literals.engine,
+                        &mut Store::new(&literals.engine, ()),
+                        module,
+                        &bytes,
+                        &mut Vec::new(),
+                        Some((name, &owner.bytes)),
+                    );
+                    assert!(
+                        oracle.unwrap_err().downcast_ref::<Trap>().is_none(),
+                        "{text}"
+                    );
+                    assert_eq!(actual.err(), Some(LINK_ERROR), "{text}");
+                    counts.1 += 1;
                 }
                 TRAP if rest.starts_with(START_TRAP) => {
                     let action = rest.strip_suffix(')').unwrap().trim_end();

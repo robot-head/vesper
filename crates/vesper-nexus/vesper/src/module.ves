@@ -46,6 +46,9 @@ const TABLE_INITIALIZER: u8 = 0x40;
 const TABLE_RESERVED: u8 = 0;
 const MUTABLE: u8 = 1;
 const FUNCTION: u8 = 96;
+const RECURSIVE_GROUP: u8 = 0x4e;
+const STRUCT: u8 = 0x5f;
+const FIELD_PARTS: u64 = 2;
 const CONTINUATION: u8 = 0x5d;
 const ARRAY: u8 = 0x5e;
 const MAX_ARRAY_LENGTH: u64 = 65536;
@@ -65,6 +68,7 @@ pub const YIELD_PAIR: u8 = 4;
 pub const CONT_TYPE: u8 = 5;
 pub const MULTI_RESULT: u8 = 6;
 pub const ARRAY_TYPE: u8 = 7;
+pub const STRUCT_TYPE: u8 = 8;
 // In unreachable code an unknown operand refined by ref.as_non_null
 // is still a reference. It cannot satisfy a numeric operand.
 pub const BOTTOM_REF: u8 = 10;
@@ -80,6 +84,11 @@ pub const TYPE_INDEX_MASK: u8 = 0x3f;
 // Abstract heap type codes have bit 6 set. Clearing it gives each
 // abstract reference a distinct internal non-null value kind.
 const ABSTRACT_NULLABLE: u8 = 0x40;
+// Struct references use spare value kinds below the abstract heap
+// types. As with abstract references bit 6 denotes nullability.
+const STRUCT_REF: u8 = 0x10;
+const STRUCT_INDEX_MASK: u8 = 0x0f;
+const STRUCT_KIND_MASK: u8 = 0xb0;
 const MAX_TYPES: u64 = 128;
 const MAX_LOCALS: u64 = 4096;
 pub const MAX_FUNCTIONS: u64 = 1024;
@@ -96,11 +105,12 @@ pub copy struct Link {
 
 pub copy struct Signature {
     canonical: u64,
+    group: Cursor,
+    base: u64,
     params: u64,
     result: u8,
     arity: u64,
-    returns: Cursor,
-    local_types: bool
+    returns: Cursor
 }
 
 pub copy struct Function {
@@ -317,12 +327,19 @@ pub fn subtype(t: u8, expected: u8) -> bool {
         || (a == NULLFUNCREF && (b == FUNCREF || b >= TYPED_FUNC))
         || (a == NULLEXTERNREF && b == EXTERNREF)
         || (a == NULLEXNREF && b == EXNREF)
-        || (a == NULLREF && (b == ARRAYREF || b == ANYREF))
-        || (a == ARRAYREF && b == ANYREF)
+        || (a == NULLREF && (b == ARRAYREF || b == ANYREF || struct_ref(b)))
+        || ((a == ARRAYREF || struct_ref(a)) && b == ANYREF)
+}
+
+fn struct_ref(kind: u8) -> bool {
+    (kind & STRUCT_KIND_MASK) == STRUCT_REF
 }
 
 pub fn ref_kind(kind: u8) -> bool {
-    reference(kind | ABSTRACT_NULLABLE) || kind == BOTTOM_REF || kind >= TYPED_FUNC
+    reference(kind | ABSTRACT_NULLABLE)
+        || kind == BOTTOM_REF
+        || kind >= TYPED_FUNC
+        || struct_ref(kind)
 }
 
 fn heap_type(kind: u8) -> u8 {
@@ -334,7 +351,7 @@ fn heap_type(kind: u8) -> u8 {
 }
 
 pub fn non_null(kind: u8) -> u8 {
-    if reference(kind) {
+    if reference(kind) || struct_ref(kind) {
         kind & TYPE_INDEX_MASK
     } else if kind >= TYPED_FUNC {
         NON_NULL_TYPED | kind
@@ -351,6 +368,16 @@ pub fn function_ref(sig: Signature) -> u8 {
     }
 }
 
+fn indexed_heap(t: Signature) -> u8 eff [Fail[u64]] {
+    if t.result == STRUCT_TYPE {
+        require(t.canonical <= widen_u64(STRUCT_INDEX_MASK));
+        return STRUCT_REF | ABSTRACT_NULLABLE | wrapping_u8(t.canonical);
+    }
+    require(t.result != CONT_TYPE && t.result != ARRAY_TYPE && t.result != YIELD_PAIR);
+    require(t.canonical <= widen_u64(TYPE_INDEX_MASK));
+    TYPED_FUNC | wrapping_u8(t.canonical)
+}
+
 pub fn function_heap_type(
     in bytes: Slice[u8],
     inout c: Cursor,
@@ -362,9 +389,7 @@ pub fn function_heap_type(
     }
     c.pos = c.pos -% 1;
     let t = type_at(in types, leb(in bytes, inout c, TYPE_INDEX_BITS, true));
-    require(t.result != CONT_TYPE && t.result != ARRAY_TYPE && t.result != YIELD_PAIR);
-    require(t.canonical <= widen_u64(TYPE_INDEX_MASK));
-    TYPED_FUNC | wrapping_u8(t.canonical)
+    indexed_heap(t)
 }
 
 fn continuation_result(
@@ -405,108 +430,302 @@ fn tuple(
     in types: Slice[Signature],
     count: u64,
     base: u64,
+    fields: bool,
     inout values: ChunkSeq[u8]
-) -> bool eff [Fail[u64]] {
-    let start = c.pos;
-    while values.len() < start -% base {
+) eff [Fail[u64]] {
+    while values.len() < c.pos -% base {
         values.push(EMPTY);
     }
     for i in 0..count {
         values.push(value_type(in bytes, inout c, in types));
+        if fields {
+            let flag = read(in bytes, inout c);
+            require(flag <= MUTABLE);
+            values.push(flag);
+        }
     }
-    c.pos -% start != count
 }
 
 fn signature(
     in bytes: Slice[u8],
     inout c: Cursor,
     in types: Slice[Signature],
-    base: u64,
+    initial: Signature,
     inout values: ChunkSeq[u8]
 ) -> Signature eff [Fail[u64]] {
+    let mut sig = initial;
     let form = read(in bytes, inout c);
     if form == CONTINUATION || form == ARRAY {
+        require(sig.group.end == sig.group.pos +% 1);
         if form == CONTINUATION {
             let target = type_at(in types, leb(in bytes, inout c, TYPE_INDEX_BITS, true));
             require(target.arity == 0 && target.result == I32);
+            sig.result = CONT_TYPE;
         } else {
             let _ = valtype(in bytes, inout c);
             require(read(in bytes, inout c) <= MUTABLE);
+            sig.result = ARRAY_TYPE;
         }
-        return Signature {
-            canonical: types.len(),
-            params: 0,
-            result: if form == ARRAY { ARRAY_TYPE } else { CONT_TYPE },
-            arity: 0,
-            returns: Cursor { pos: 0, end: 0 },
-            local_types: false
-        };
+        return sig;
     }
-    require(form == FUNCTION);
+    require(form == FUNCTION || form == STRUCT);
     let arity = index(in bytes, inout c);
     require(arity <= MAX_LOCALS);
-    let params = c.pos;
-    let mut local_types = tuple(in bytes, inout c, in types, arity, base, inout values);
+    sig.params = c.pos;
+    tuple(in bytes, inout c, in types, arity, sig.base, form == STRUCT, inout values);
+    if form == STRUCT {
+        // Struct shape participates in group identity. Allocation and
+        // field instructions are outside this execution profile.
+        sig.result = STRUCT_TYPE;
+        sig.arity = arity *% FIELD_PARTS;
+        return sig;
+    }
+    sig.arity = arity;
     let n = index(in bytes, inout c);
     require(n <= MAX_LOCALS);
-    let returns = Cursor { pos: c.pos, end: c.pos +% n };
-    let result = if n == HANDLER_RESULTS && continuation_result(in bytes, c, in types) {
+    sig.returns = Cursor { pos: c.pos, end: c.pos +% n };
+    if n == HANDLER_RESULTS && continuation_result(in bytes, c, in types) {
+        require(sig.group.end == sig.group.pos +% 1);
         require(arity == 0 && valtype(in bytes, inout c) == I32 && read(in bytes, inout c) == REF);
         cont_type(in types, leb(in bytes, inout c, TYPE_INDEX_BITS, true));
-        YIELD_PAIR
+        sig.result = YIELD_PAIR;
     } else if n > 0 {
-        if tuple(in bytes, inout c, in types, n, base, inout values) {
-            local_types = true;
-        }
-        if n == 1 {
-            values.try_get(returns.pos -% base).unwrap_or(EMPTY)
+        tuple(in bytes, inout c, in types, n, sig.base, false, inout values);
+        sig.result = if n == 1 {
+            values.try_get(sig.returns.pos -% sig.base).unwrap_or(EMPTY)
         } else {
             MULTI_RESULT
-        }
-    } else {
-        EMPTY
-    };
-    // call_indirect compares structural signatures, including duplicate
-    // type declarations with different type indices.
-    let mut sig = Signature { canonical: types.len(), params, result, arity, returns, local_types };
-    sig.canonical = canonical_type(in values.as_slice(), base, sig, in types, types.len());
+        };
+    }
     sig
 }
 
-pub fn canonical_type(
-    in bytes: Slice[u8],
-    base: u64,
-    sig: Signature,
-    in types: Slice[Signature],
-    fallback: u64
-) -> u64 eff [Fail[u64]] {
-    // Canonical heap type indices only have meaning inside this module.
-    if fallback == NO_START && sig.local_types {
-        return NO_START;
+fn indexed_kind(kind: u8) -> u64 {
+    if kind >= TYPED_FUNC {
+        widen_u64(kind & TYPE_INDEX_MASK)
+    } else if struct_ref(kind) {
+        widen_u64(kind & STRUCT_INDEX_MASK)
+    } else {
+        NO_START
     }
-    for i in 0..types.len() {
-        let prior = type_at(in types, i);
-        if (fallback != NO_START || !prior.local_types)
-            && matches_signature(in bytes, base, sig, prior)
+}
+
+// References inside a recursive group compare by binder position.
+// References outside the group compare by previously established
+// canonical identities, translated through the provider map at link time.
+fn matching_kind(a: u8, b: u8, left: Cursor, right: Cursor, in mapped: Slice[u64]) -> bool {
+    let x = indexed_kind(a);
+    let y = indexed_kind(b);
+    if x == NO_START || y == NO_START {
+        return a == b;
+    }
+    if (non_null(a) == a) != (non_null(b) == b) {
+        return false;
+    }
+    if x >= left.pos || y >= right.pos {
+        return x >= left.pos && y >= right.pos && x -% left.pos == y -% right.pos;
+    }
+    if mapped.len() > 0 {
+        return mapped.try_get(x).unwrap_or(NO_START) == y;
+    }
+    x == y
+}
+
+fn value_position(sig: Signature, i: u64) -> u64 {
+    if i < sig.arity {
+        sig.params -% sig.base +% i
+    } else {
+        sig.returns.pos -% sig.base +% (i -% sig.arity)
+    }
+}
+
+fn comparable(sig: Signature) -> bool {
+    sig.result != CONT_TYPE && sig.result != ARRAY_TYPE && sig.result != YIELD_PAIR
+}
+
+fn matching_group(
+    in source: Slice[Signature],
+    in left: Slice[u8],
+    a: Cursor,
+    in target: Slice[Signature],
+    in right: Slice[u8],
+    b: Cursor,
+    in mapped: Slice[u64]
+) -> bool eff [Fail[u64]] {
+    if a.end -% a.pos != b.end -% b.pos {
+        return false;
+    }
+    for i in 0..a.end -% a.pos {
+        let x = type_at(in source, a.pos +% i);
+        let y = type_at(in target, b.pos +% i);
+        let results = x.returns.end -% x.returns.pos;
+        if !comparable(x)
+            || !comparable(y)
+            || (x.result == STRUCT_TYPE) != (y.result == STRUCT_TYPE)
+            || x.arity != y.arity
+            || results != y.returns.end -% y.returns.pos
         {
-            return prior.canonical;
+            return false;
+        }
+        for p in 0..x.arity +% results {
+            let t = left.try_get(value_position(x, p)).unwrap_or(EMPTY);
+            let u = right.try_get(value_position(y, p)).unwrap_or(EMPTY);
+            if !matching_kind(t, u, a, b, in mapped) {
+                return false;
+            }
         }
     }
-    fallback
+    true
 }
 
-fn relative(c: Cursor, base: u64) -> Cursor {
-    Cursor { pos: c.pos -% base, end: c.end -% base }
+fn find_group(
+    in source: Slice[Signature],
+    in left: Slice[u8],
+    group: Cursor,
+    in target: Slice[Signature],
+    in right: Slice[u8],
+    limit: u64,
+    in mapped: Slice[u64]
+) -> u64 eff [Fail[u64]] {
+    let mut i: u64 = 0;
+    while i < limit {
+        let prior = type_at(in target, i);
+        if prior.canonical == i
+            && matching_group(
+                in source,
+                in left,
+                group,
+                in target,
+                in right,
+                prior.group,
+                in mapped
+            )
+        {
+            return i;
+        }
+        i = prior.group.end;
+    }
+    NO_START
 }
 
-fn matches_signature(in bytes: Slice[u8], base: u64, a: Signature, b: Signature) -> bool {
-    let left = relative(Cursor { pos: a.params, end: a.params +% a.arity }, base);
-    let right = relative(Cursor { pos: b.params, end: b.params +% b.arity }, base);
-    a.result == b.result
-        && a.arity == b.arity
-        && (a.result != MULTI_RESULT
-            || same(in bytes, relative(a.returns, base), relative(b.returns, base)))
-        && same(in bytes, left, right)
+pub fn type_map(
+    in source: Slice[Signature],
+    in left: Slice[u8],
+    in target: Slice[Signature],
+    in right: Slice[u8]
+) -> ChunkSeq[u64] eff [Fail[u64]] {
+    let mut mapped = ChunkSeq::new[u64]();
+    while mapped.len() < source.len() {
+        let first = type_at(in source, mapped.len());
+        let group = first.group;
+        let base = if first.canonical < group.pos {
+            mapped.try_get(first.canonical).unwrap_or(NO_START)
+        } else {
+            find_group(
+                in source,
+                in left,
+                group,
+                in target,
+                in right,
+                target.len(),
+                in mapped.as_slice()
+            )
+        };
+        for i in group.pos..group.end {
+            mapped.push(
+                if base == NO_START {
+                    NO_START
+                } else {
+                    base +% (i -% group.pos)
+                }
+            );
+        }
+    }
+    mapped
+}
+
+fn read_group(
+    in bytes: Slice[u8],
+    inout section: Cursor,
+    base: u64,
+    inout types: ChunkSeq[Signature],
+    inout values: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    let count = if bytes.try_get(section.pos).unwrap_or(0) == RECURSIVE_GROUP {
+        let _ = read(in bytes, inout section);
+        index(in bytes, inout section)
+    } else {
+        1
+    };
+    require(count <= MAX_TYPES -% types.len());
+    if count == 0 {
+        return;
+    }
+    let group = Cursor { pos: types.len(), end: types.len() +% count };
+    // Predeclare exactly this group. This admits self and forward
+    // references within it, but never references to a later group.
+    for i in group.pos..group.end {
+        types.push(Signature {
+            canonical: i,
+            group,
+            base,
+            params: 0,
+            result: EMPTY,
+            arity: 0,
+            returns: Cursor { pos: 0, end: 0 }
+        });
+    }
+    for i in group.pos..group.end {
+        let initial = type_at(in types.as_slice(), i);
+        let sig = signature(in bytes, inout section, in types.as_slice(), initial, inout values);
+        types.try_set(i, sig);
+    }
+    let empty = ChunkSeq::new[u64]();
+    let prior = find_group(
+        in types.as_slice(),
+        in values.as_slice(),
+        group,
+        in types.as_slice(),
+        in values.as_slice(),
+        group.pos,
+        in empty.as_slice()
+    );
+    // Resolve references after every member has a known form, including
+    // forward references to structs and aliases of an earlier group.
+    for i in group.pos..group.end {
+        let mut sig = type_at(in types.as_slice(), i);
+        if prior != NO_START {
+            sig.canonical = prior +% (i -% group.pos);
+        }
+        if comparable(sig) {
+            let results = sig.returns.end -% sig.returns.pos;
+            for p in 0..sig.arity +% results {
+                let pos = value_position(sig, p);
+                let kind = values.try_get(pos).unwrap_or(EMPTY);
+                let index = indexed_kind(kind);
+                if index >= group.pos && index < group.end {
+                    let target = if prior == NO_START {
+                        index
+                    } else {
+                        prior +% (index -% group.pos)
+                    };
+                    let resolved = indexed_heap(type_at(in types.as_slice(), target));
+                    values.try_set(
+                        pos,
+                        if non_null(kind) == kind {
+                            non_null(resolved)
+                        } else {
+                            resolved
+                        }
+                    );
+                }
+            }
+            if results == 1 {
+                sig.result = values.try_get(sig.returns.pos -% base).unwrap_or(EMPTY);
+            }
+        }
+        types.try_set(i, sig);
+    }
 }
 
 pub fn function_at(in module: Module, n: u64) -> Function eff [Fail[u64]] {
@@ -711,6 +930,7 @@ pub fn read_module(
         in storage,
         in globals.as_slice(),
         in types.as_slice(),
+        in bytes[0..0],
         in elements.as_slice(),
         false,
         inout aliases
@@ -720,20 +940,13 @@ pub fn read_module(
 // Imported immutable globals belong to the provider's index spaces.
 // Resolve their types against the consumer's declarations before using
 // them in table or element initializers.
-fn import_global(
-    in bytes: Slice[u8],
-    entry: Global,
-    expected: u8,
-    in types: Slice[Signature],
-    in provider: Slice[Signature]
-) -> u64 eff [Fail[u64]] {
+fn import_global(entry: Global, expected: u8, in mapped_types: Slice[u64]) -> u64 eff [Fail[u64]] {
     if entry.mutable || (!scalar(entry.kind) && !subtype(entry.kind, FUNCREF)) {
         return Fail::raise(LINK_ERROR);
     }
     let mut actual = entry.kind;
     if actual >= TYPED_FUNC && expected >= TYPED_FUNC {
-        let sig = type_at(in provider, widen_u64(actual & TYPE_INDEX_MASK));
-        let mapped = canonical_type(in bytes, 0, sig, in types, NO_START);
+        let mapped = mapped_types.try_get(widen_u64(actual & TYPE_INDEX_MASK)).unwrap_or(NO_START);
         if mapped > widen_u64(TYPE_INDEX_MASK) {
             return Fail::raise(LINK_ERROR);
         }
@@ -775,6 +988,7 @@ pub fn read_linked(
     in storage: StorageExports,
     in provider_globals: Slice[Global],
     in provider_types: Slice[Signature],
+    in provider_values: Slice[u8],
     in provider_elements: Slice[u64],
     checking: bool,
     inout aliases: ChunkSeq[u64]
@@ -837,26 +1051,23 @@ pub fn read_linked(
             require(count <= MAX_TYPES);
             type_base = section.pos;
             for i in 0..count {
-                let sig = signature(
-                    in bytes,
-                    inout section,
-                    in types.as_slice(),
-                    type_base,
-                    inout type_values
-                );
-                types.push(sig);
+                read_group(in bytes, inout section, type_base, inout types, inout type_values);
             }
         } else if id == IMPORTS {
             require(count <= MAX_IMPORTS);
+            let mapped = type_map(
+                in provider_types,
+                in provider_values,
+                in types.as_slice(),
+                in type_values.as_slice()
+            );
             for i in 0..count {
                 let module = read_name(in bytes, inout section);
                 let field = read_name(in bytes, inout section);
                 let kind = read(in bytes, inout section);
                 if kind == FUNCTION_IMPORT {
                     let t = type_at(in types.as_slice(), index(in bytes, inout section));
-                    require(
-                        t.result != CONT_TYPE && t.result != ARRAY_TYPE && t.result != YIELD_PAIR
-                    );
+                    require(comparable(t) && t.result != STRUCT_TYPE);
                     if checking {
                         // Validation needs only the imported signature. These
                         // slots have no code or locals and cannot be executed.
@@ -876,9 +1087,8 @@ pub fn read_linked(
                             Option::Some(func) => func,
                             Option::None => return Fail::raise(LINK_ERROR),
                         };
-                        if t.local_types
-                            || f.signature.local_types
-                            || !matches_signature(in bytes, 0, t, f.signature)
+                        if mapped.try_get(f.signature.canonical).unwrap_or(NO_START)
+                            != t.canonical
                         {
                             return Fail::raise(LINK_ERROR);
                         }
@@ -890,6 +1100,7 @@ pub fn read_linked(
                         continue;
                     }
                     if symbol == SHARED_MEMORY
+                        || t.group.end != t.group.pos +% 1
                         || t.arity != parameters(symbol)
                         || t.result != result_type(symbol)
                     {
@@ -948,7 +1159,7 @@ pub fn read_linked(
                             Option::Some(g) => g,
                             Option::None => return Fail::raise(LINK_ERROR),
                         };
-                        import_global(in bytes, entry, t, in types.as_slice(), in provider_types)
+                        import_global(entry, t, in mapped.as_slice())
                     };
                     globals.push(Global { kind: t, mutable: flag == MUTABLE, value });
                 } else if kind == MEMORY_IMPORT {
@@ -1009,9 +1220,7 @@ pub fn read_linked(
             shift_callbacks(inout globals, count);
             for i in 0..count {
                 let sig = type_at(in types.as_slice(), index(in bytes, inout section));
-                require(
-                    sig.result != CONT_TYPE && sig.result != ARRAY_TYPE && sig.result != YIELD_PAIR
-                );
+                require(comparable(sig) && sig.result != STRUCT_TYPE);
                 declarations.push(sig);
                 declared.push(false);
             }
