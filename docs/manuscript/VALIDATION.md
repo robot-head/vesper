@@ -2,6 +2,43 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 installation, raw type rows and modal occurrences (#7802)
+
+**Owner review requested** for all Chapter 1 text, matrix, tracker and validation changes.
+
+Using Rust 1.100.0, Wasmtime 51.0.1, Lean 4.35.0 and Typst 0.15.1,
+the following commands built the composed CLI (SHA-256
+`ed48f52e23402a9037b102c851844173d9a64539be2fc850cf1ad5b031f78c04`).
+Use the cross-toolchain and artifact paths described below. D is writable
+space on disk. The first callback test build exhausted the temporary
+filesystem quota. The repeated build with TMPDIR set passed.
+
+```text
+env TMPDIR=D WASMTIME_BIN=WASMTIME bazel build //:cli_wasm //:vesper-port-builder.wasm
+env TMPDIR=D WASMTIME_BIN=WASMTIME cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- tail_arena stage2_modal --test-threads=2
+env TMPDIR=D WASMTIME_BIN=WASMTIME VESPER_CLI_WASM=CLI.wasm VESPER=VESPER cargo +1.100.0 test -j 2 --locked -p vesper-cli-tests --test verify_extract_cli -- measured_callback_scan measured_record_scan measured_table_scan lent_callback_forwarding --test-threads=1
+aspect manuscript test
+aspect ci check-automation-policy -- --base origin/main
+bazel query @vesper_cargo//:packages.bzl
+```
+
+All nine guest tests and four extraction controls passed. The guest
+controls exercise complete installation, exhausted row capacity,
+incorrect tokens, marker and type mismatches, and rollback of both
+arrays. They reject a type code of 259 that previously narrowed to 3
+and allowed a rewrite. Formatting, Clippy with warnings denied,
+manuscript unit tests, automation policy and Bazel sync passed.
+Stage 2 lint exited successfully on 60 files. Per-file warning
+counts were unchanged (1,567 total, 56 partial reports).
+
+The separate replays checked eight installation, thirteen type table
+and sixteen modal occurrence theorems. The installation replay checked
+3,400 declarations. The table proof assumes a finite sequence of
+extracted append steps. The occurrence proof assumes recursive dispatch
+and resolved inputs. The chapter command below first caught a missing
+matrix separator. The corrected run is in progress. No additional
+gap is marked closed.
+
 ## Chapter 1 plan decoder and repeated generic arguments (#7802)
 
 **Owner review requested** for §1, the matrix and both progress records.
@@ -30,8 +67,10 @@ The first chapter run reached the kernel helper's 128-theorem request
 limit for `ArenaCorrespondence`. The repaired caller checks the complete
 inventory and replays bounded batches with the same schema, dependency
 and axiom checks. Tests cover both sides of one and two full batches
-and reject missing or duplicate names. The integrated replay was
-restarted with the command below using the linked batch cleanup setup.
+and reject missing or duplicate names. At `58e356c55` all 539 citations
+passed the Lean and native replay steps with the linked batch cleanup
+setup below. The separate scan of declarations reachable from all
+artifact roots was still in progress at this checkpoint.
 No additional gaps are marked closed.
 
 ```text
