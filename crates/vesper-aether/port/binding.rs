@@ -1259,8 +1259,11 @@ unsafe extern "C" {
     fn vesper_aether_fork_encode_vmgenid_wire(w: *mut u64, out: *mut u64) -> i64;
     fn vesper_aether_fork_issue_epoch(result: *mut u64, next: *mut u64, limit: i64) -> i64;
     fn vesper_aether_fork_next_nonce(epoch: i64, next: *mut u64, nonce: *mut u64) -> i64;
+    fn vesper_aether_fork_read_page(page: *mut u64, within: i64, output: *mut u64) -> i64;
+    fn vesper_aether_fork_span(result: *mut u64, pages: i64, page_bytes: i64, offset: i64, length: i64, address_limit: i64) -> i64;
     fn vesper_aether_fork_validate_layout(result: *mut u64, pages: i64, page: i64, offset: i64, page_bytes: i64, max_pages: i64) -> i64;
     fn vesper_aether_fork_validate_ticket(result: *mut u64, epoch: i64, generation: *mut u64, clone_epoch: i64, clone_id: *mut u64, reseeded: i64) -> i64;
+    fn vesper_aether_fork_write_page(base: *mut u64, within: i64, input: *mut u64, page: *mut u64) -> i64;
     fn vesper_aether_guest_mem_locate(result: *mut u64, table: *mut u64, gpa: i64, len: i64) -> i64;
     fn vesper_aether_guest_mem_plan(result: *mut u64, layout: *mut u64, out_table: *mut u64) -> i64;
     fn vesper_aether_hotset_decode(result: *mut u64, bytes: *mut u64, expected: i64, pages: *mut u64) -> i64;
@@ -1490,6 +1493,25 @@ pub fn fork_next_nonce(epoch: u64, next: &mut u64, nonce: &mut [u8]) -> bool {
     raw != 0
 }
 
+/// Calls `fork_read_page` of the Vesper library `aether` (`vesper_aether_fork_read_page`).
+pub fn fork_read_page(page: &[u8], within: u64, output: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_aether_fork_read_page` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(page, |view_page| vesper_port_abi::with_slice_mut(output, |view_output| unsafe { vesper_aether_fork_read_page(view_page, within as i64, view_output) }));
+    raw as u64
+}
+
+/// Calls `fork_span` of the Vesper library `aether` (`vesper_aether_fork_span`).
+pub fn fork_span(pages: u64, page_bytes: u64, offset: u64, length: u64, address_limit: u64) -> Option<(u64, u64)> {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_aether_fork_span` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_fork_span(result.as_mut_ptr(), pages as i64, page_bytes as i64, offset as i64, length as i64, address_limit as i64) };
+    <Option<(u64, u64)> as Abi>::get(&result[0..])
+}
+
 /// Calls `fork_validate_layout` of the Vesper library `aether` (`vesper_aether_fork_validate_layout`).
 pub fn fork_validate_layout(pages: u64, page: u64, offset: u64, page_bytes: u64, max_pages: u64) -> Result<(), crate::port_types::ForkFault> {
     let mut result = [0u64; 2];
@@ -1512,6 +1534,15 @@ pub fn fork_validate_ticket(epoch: u64, generation: crate::port_types::VmGenId, 
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_aether_fork_validate_ticket(result.as_mut_ptr(), epoch as i64, arg_generation.as_mut_ptr(), clone_epoch as i64, arg_clone_id.as_mut_ptr(), reseeded as i64) };
     <Result<(), crate::port_types::ForkFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `fork_write_page` of the Vesper library `aether` (`vesper_aether_fork_write_page`).
+pub fn fork_write_page(base: &[u8], within: u64, input: &[u8], page: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_aether_fork_write_page` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(base, |view_base| vesper_port_abi::with_slice(input, |view_input| vesper_port_abi::with_slice_mut(page, |view_page| unsafe { vesper_aether_fork_write_page(view_base, within as i64, view_input, view_page) })));
+    raw as u64
 }
 
 /// Calls `guest_mem_locate` of the Vesper library `aether` (`vesper_aether_guest_mem_locate`).
