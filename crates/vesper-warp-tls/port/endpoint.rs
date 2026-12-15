@@ -487,6 +487,53 @@ fn raw_lost_echo_fires_pto_without_replaying_stream_bytes() {
 }
 
 #[test]
+fn raw_key_updates_require_an_ack_and_retire_on_idle_timeout() {
+    const STEP_NS: u64 = 10_000_000;
+    for cipher in [
+        Cipher::Aes128Gcm,
+        Cipher::Aes256Gcm,
+        Cipher::ChaCha20Poly1305,
+    ] {
+        let (mut client, mut server, _) = connected_keys_with(cipher);
+        let mut tx = raw(port::Responder::Discard);
+        let mut rx = raw(port::Responder::Echo);
+        let mut now = 0;
+        for generation in [0, 1] {
+            if generation > 0 {
+                port::raw_update_keys(&mut tx, &mut client).unwrap();
+            }
+            assert!(port::raw_update_keys(&mut tx, &mut client).is_err());
+            assert!(port::raw_offer(&mut tx, STREAM_ID, generation, false, b"x").unwrap());
+            let mut request = raw_packet(&mut tx, &mut client, SERVER_SCID, now);
+            now += STEP_NS;
+            port::raw_open(&mut rx, &mut server, &mut request, SERVER_SCID, now).unwrap();
+            let mut echo = raw_packet(&mut rx, &mut server, CLIENT_SCID, now);
+            now += STEP_NS;
+            port::raw_open(&mut tx, &mut client, &mut echo, CLIENT_SCID, now).unwrap();
+            let mut ack = raw_packet(&mut tx, &mut client, SERVER_SCID, now);
+            now += STEP_NS;
+            port::raw_open(&mut rx, &mut server, &mut ack, SERVER_SCID, now).unwrap();
+            for keys in [&client, &server] {
+                assert_eq!(keys.as_ref().state().recv_generation, generation);
+                assert_eq!(keys.as_ref().sealer().generation, generation);
+            }
+        }
+        assert_eq!(tx.as_ref().report().key_updates, 1);
+        assert_eq!(rx.as_ref().report().key_updates, 0);
+        for (path, keys) in [(&mut tx, &mut client), (&mut rx, &mut server)] {
+            let expiry = keys.as_ref().state().previous_deadline;
+            assert_eq!(port::raw_deadline(path), expiry);
+            port::raw_timeout(path, keys, expiry - 1).unwrap();
+            assert!(keys.as_ref().state().has_previous);
+            port::raw_timeout(path, keys, expiry).unwrap();
+            assert!(!keys.as_ref().state().has_previous);
+            assert_eq!(port::raw_deadline(path), u64::MAX);
+            port::close_data_keys(keys);
+        }
+    }
+}
+
+#[test]
 fn raw_bulk_stream_obeys_bbr_and_backpressures_a_full_queue() {
     const CHUNKS: u64 = 300;
     const DATA: &[u8] = &[7; 1_000];
@@ -495,6 +542,9 @@ fn raw_bulk_stream_obeys_bbr_and_backpressures_a_full_queue() {
     let (mut client, mut server, _) = connected_keys();
     let mut tx = raw(port::Responder::Discard);
     let mut rx = raw(port::Responder::Echo);
+    const KEY_INTERVAL: u64 = 16;
+    port::raw_set_key_interval(&mut tx, KEY_INTERVAL);
+    port::raw_set_key_interval(&mut rx, KEY_INTERVAL);
     let mut sent = 0;
     let mut deferred = 0;
     let mut paced = 0;
@@ -537,6 +587,11 @@ fn raw_bulk_stream_obeys_bbr_and_backpressures_a_full_queue() {
     }
     assert_eq!(sent, CHUNKS);
     assert!(deferred > 0 && paced > 0);
+    assert!(tx.as_ref().report().key_updates + rx.as_ref().report().key_updates > 1);
+    for keys in [&client, &server] {
+        assert!(keys.as_ref().state().recv_generation > 1);
+        assert!(keys.as_ref().sealer().generation > 1);
+    }
     for path in [&tx, &rx] {
         let report = path.as_ref().report();
         assert_eq!(report.stream_frames, CHUNKS);
