@@ -14,3 +14,9 @@ pub(crate) mod vesper;
 #[rustfmt::skip]
 #[path = "../port/perf_binding.rs"]
 pub(crate) mod perf;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[allow(unsafe_code, missing_docs, dead_code, clippy::all)]
+#[rustfmt::skip]
+#[path = "../port/watch_binding.rs"]
+pub(crate) mod watch;
