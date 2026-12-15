@@ -385,13 +385,6 @@ pub const COMPILER_PACKAGES: &[(&str, &str, &str, &str, CompilerExecCheck)] = &[
         CompilerExecCheck::Exact(2),
     ),
     (
-        "cranelift",
-        "@vesper/cranelift",
-        "packages/vesper-cranelift",
-        "{ let _ = ty_i8(); 0 }",
-        CompilerExecCheck::Exact(0),
-    ),
-    (
         "crypto",
         "@vesper/crypto",
         "packages/vesper-crypto",
@@ -470,13 +463,7 @@ pub const COMPILER_PACKAGES: &[(&str, &str, &str, &str, CompilerExecCheck)] = &[
     ),
 ];
 
-/// Compiler packages over `Ffi[Cranelift]` (native Cranelift glue over
-/// vesper-cranelift-sys): (stem, package, path, probe `src/lib.ves`). Stage 2
-/// declares the `Ffi$Cranelift` operations from cranelift.vsys
-/// (packages/vesper-stage2/src/vcl_decls.ves), and the Wasm backend lowers
-/// them to imports of `vesper:cranelift/vcl@0.1.0` (#2210). The fixed point
-/// only builds them: running one needs the Cranelift component composed in
-/// (crates/vesper-cranelift-sys/tests/support/stage2.rs).
+/// Compiler packages: (stem, package, path, probe `src/lib.ves`).
 pub const STAGE2_CRANELIFT_PACKAGES: &[(&str, &str, &str, &str)] = &[
     (
         "codegen-base",
