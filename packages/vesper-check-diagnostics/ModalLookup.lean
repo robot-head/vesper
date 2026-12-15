@@ -357,4 +357,200 @@ theorem free_signature (order : Array UInt32) (items : Array I) (functions : Arr
   refine ⟨f, row, keyEq, ?_, packed_signature r ds ok _ _⟩
   simp [signature_selection, SignatureArena.lookup, present, paramEq, resultEq]
 
+/-- The parser rows themselves are included in the same extraction.
+The equalities below test the actual array reads and field selection
+without specifying an arbitrary getter for either declaration kind. -/
+theorem adt_hit_exact (rows : Array AdtNode) (i : UInt64) (key : UInt32) :
+    adt_hit rows i key = row_matches rows AdtNode.name i key := by rfl
+
+theorem alias_hit_exact (rows : Array TypeAliasNode) (i : UInt64) (key : UInt32) :
+    alias_hit rows i key = row_matches rows TypeAliasNode.name i key := by rfl
+
+theorem item_entry_exact (order : Array UInt32) (items : Array ItemNode)
+    (functions : Array FnNode) (i : UInt64) (key absent : UInt32) :
+    top_level_entry order items functions i key absent =
+      function_entry order items functions ItemNode.kind ItemNode.node FnNode.name i key absent := by
+  rfl
+
+theorem typed_nominal (u : Module) {t : TextTable} (valid : t.unique)
+    {key : UInt32} {name : String} (query : t.spell key = some name)
+    (ordinary : name ≠ "Capsule")
+    (adts : Array AdtNode) (aliases : Array TypeAliasNode)
+    (fits : adts.size + aliases.size < 2 ^ 64)
+    (ac : adts.size = u.adts.length) (bc : aliases.size = u.aliases.length)
+    (an : ∀ i : Fin adts.size, t.spell adts[i].name = some (u.adts.get (i.cast ac)).name)
+    (bn : ∀ i : Fin aliases.size, t.spell aliases[i].name = some (u.aliases.get (i.cast bc)).name) :
+    emittedIndex (declaration_index (fun i => adt_hit adts i key)
+      (fun i => alias_hit aliases i key) adts.size.toUInt64 aliases.size.toUInt64) =
+      (nominal u.declarations name).position := by
+  simp only [adt_hit_exact, alias_hit_exact]
+  exact lookup_nominal u valid query ordinary adts aliases AdtNode.name TypeAliasNode.name
+    fits ac bc an bn
+
+private theorem getter_index (id : UInt32) : (UInt64.ofInt ↑id.toNat).toNat = id.toNat := by
+  have small := id.toNat_lt
+  simp [UInt64.ofInt]
+  omega
+
+theorem function_signature_exact (rows : Array FnNode) (id absent : UInt32) :
+    function_signature rows id absent =
+      ((rows[id.toNat]?).map (fun f => (f.params, f.result))).getD (absent, absent) := by
+  simp [function_signature, Id.run, pure, getter_index]
+  cases rows[id.toNat]? <;> rfl
+
+theorem signature_argument_exact (rows : Array ParamNode) (id absent : UInt32) :
+    signature_argument rows id absent =
+      ((rows[id.toNat]?).map ParamNode.ty).getD absent := by
+  simp [signature_argument, Id.run, pure, getter_index]
+  cases rows[id.toNat]? <;> rfl
+
+def storedArena (r : SignatureArena) (functions : Array FnNode) (params : Array ParamNode) :
+    SignatureArena :=
+  { r with
+    fnParams := fun id => (function_signature functions id r.absent).1
+    fnResult := fun id => (function_signature functions id r.absent).2
+    paramType := fun id => signature_argument params id r.absent }
+
+theorem stored_argument (r : SignatureArena) (functions : Array FnNode) (params : Array ParamNode)
+    (f : FnNode) (i : Nat)
+    (within : i < r.count ⟨f.params, f.result, 0, false⟩) :
+    let arena := storedArena r functions params
+    let first := ((r.lists f.params).getD ⟨0, 0⟩).first.toNat
+    let index := r.pool (first + i)
+    arena.argument ⟨f.params, f.result, 0, false⟩ i =
+      r.ty ((params[index.toNat]?).map ParamNode.ty |>.getD r.absent) := by
+  dsimp only
+  rw [parameter_decode (storedArena r functions params) _ _ within]
+  simp [storedArena, SignatureArena.parameter, signature_argument_exact]
+
+theorem typed_signature (order : Array UInt32) (items : Array ItemNode)
+    (functions : Array FnNode) (params : Array ParamNode)
+    (r : SignatureArena) (key base : UInt32)
+    (small : order.size < 2 ^ 64) (sentinel : functions.size ≤ r.absent.toNat)
+    {index : UInt32}
+    (hit : let entry := topEntry order items functions ItemNode.kind ItemNode.node FnNode.name key
+           ((List.range' 0 order.size).find? fun i => (entry i).isSome).bind entry = some index)
+    {n k : Nat} (ds : Declarations n) (ok : accepted ds k) (expected : PackedSignature) :
+    let arena := storedArena r functions params
+    let selected := free_function
+      (fun i => top_level_entry order items functions i key r.absent) order.size.toUInt64 r.absent
+    let value : Callable := ⟨r.absent, selected, base, 0⟩
+    ∃ f, functions[index.toNat]? = some f ∧ f.name = key ∧
+      (let provided : PackedSignature := ⟨f.params, f.result, 0, false⟩
+       arena.selected value = some provided ∧
+       (arena.compare ds (sourceRun ds k) provided expected ↔
+          arena.count provided = arena.count expected ∧
+          (arena.ty provided.result).erased = (arena.ty expected.result).erased ∧
+          (∀ a, actualOrigin ds (arena.ty provided.result) provided.inferred a →
+            actualOrigin ds (arena.ty expected.result) expected.inferred a) ∧
+          ∀ i < arena.count expected,
+            (arena.parameter provided i).erased = (arena.parameter expected i).erased ∧
+            ∀ a, typeOrigin ds [] (arena.parameter expected i) (restriction a) →
+              typeOrigin ds [] (arena.parameter provided i) (restriction a))) := by
+  simp only [item_entry_exact]
+  apply free_signature order items functions ItemNode.kind ItemNode.node FnNode.name FnNode.params
+    FnNode.result (storedArena r functions params) key base small sentinel _ hit ds ok expected
+  intro id f row
+  simp [storedArena, function_signature_exact, row]
+
+theorem emitted_last (hit : UInt64 → Bool) (n : UInt64) :
+    last_match hit n =
+      let distance := first_match (fun i => hit (n - 1 - i)) 0 n
+      if distance == n then n else n - 1 - distance := by rfl
+
+private theorem reverse_index (n i : UInt64) (within : i.toNat < n.toNat) :
+    (n - 1 - i).toNat = n.toNat - 1 - i.toNat := by
+  have sub : (n - 1).toNat = n.toNat - 1 :=
+    UInt64.toNat_sub_of_le n 1 (UInt64.le_iff_toNat_le.mpr (by change 1 ≤ n.toNat; omega))
+  rw [UInt64.toNat_sub_of_le (n - 1) i (UInt64.le_iff_toNat_le.mpr (by omega)), sub]
+
+theorem last_match_exact (hit : UInt64 → Bool) (n : UInt64) :
+    let index := last_match hit n
+    (index = n ∧ ∀ i : UInt64, i.toNat < n.toNat → hit i = false) ∨
+    (index.toNat < n.toNat ∧ hit index = true ∧
+      ∀ i : UInt64, index.toNat < i.toNat → i.toNat < n.toNat → hit i = false) := by
+  let scan := fun i : UInt64 => hit (n - 1 - i)
+  have spec := first_match_exact scan 0 n (by simpa using n.toNat_lt)
+  simp only [UInt64.toNat_zero, Nat.zero_add] at spec
+  rw [emitted_last]
+  change (let d := first_match scan 0 n
+          let index := if d == n then n else n - 1 - d
+          (index = n ∧ ∀ i : UInt64, i.toNat < n.toNat → hit i = false) ∨
+          (index.toNat < n.toNat ∧ hit index = true ∧
+            ∀ i : UInt64, index.toNat < i.toNat → i.toNat < n.toNat → hit i = false))
+  generalize first_match scan 0 n = d at *
+  have reflect (i : UInt64) (hi : i.toNat < n.toNat) :
+      scan (n.toNat - 1 - i.toNat).toUInt64 = hit i := by
+    have fit : (n.toNat - 1 - i.toNat).toUInt64.toNat = n.toNat - 1 - i.toNat :=
+      Nat.mod_eq_of_lt (by have := n.toNat_lt; omega)
+    unfold scan
+    congr 1
+    apply UInt64.toNat_inj.mp
+    rw [reverse_index _ _ (by omega)]
+    omega
+  cases found : (List.range' 0 n.toNat).find? (fun i => scan i.toUInt64) with
+  | none =>
+    rw [found] at spec
+    have miss : d = n := UInt64.toNat_inj.mp spec
+    left
+    refine ⟨by simp [miss], fun i hi => ?_⟩
+    rw [← reflect i hi]
+    exact Bool.eq_false_iff.mpr (List.find?_eq_none.mp found _ (by simp; omega))
+  | some j =>
+    rw [found] at spec
+    obtain ⟨test, k, bound, value, earlier⟩ := List.find?_eq_some_iff_getElem.mp found
+    simp at bound value earlier
+    have dval : d.toNat = j := spec
+    have within : d.toNat < n.toNat := by omega
+    have diff : d ≠ n := by rintro rfl; omega
+    right
+    simp only [beq_iff_eq, diff, ite_false, reverse_index n d within]
+    refine ⟨by omega, ?_, fun i later valid => ?_⟩
+    · simpa [scan, ← dval] using test
+    · rw [← reflect i valid]
+      exact earlier _ (by omega)
+
+def lexicalIndex (rows : Array Local) (key : UInt32) : UInt64 :=
+  last_match (fun i => local_hit rows i key) rows.size.toUInt64
+
+theorem local_hit_exact (rows : Array Local) (i : UInt64) (key : UInt32) (inside : i.toNat < rows.size) :
+    local_hit rows i key = true ↔ rows[i.toNat].name = key := by
+  change row_matches rows Local.name i key = true ↔ _
+  rw [row_matches_exact, Array.getElem?_eq_getElem inside]
+  simp
+
+/-- A missing result means *no* local binds this name. A hit selects
+the innermost binding, including when earlier bindings share the key. -/
+theorem innermost (rows : Array Local) (key : UInt32) (small : rows.size < 2 ^ 64) :
+    let index := lexicalIndex rows key
+    (index.toNat = rows.size ∧ ∀ i : Fin rows.size, rows[i].name ≠ key) ∨
+    (∃ h : index.toNat < rows.size, rows[index.toNat].name = key ∧
+      ∀ i : Fin rows.size, index.toNat < i.val → rows[i].name ≠ key) := by
+  have n : rows.size.toUInt64.toNat = rows.size := Nat.mod_eq_of_lt small
+  have lift (i : Fin rows.size) : i.val.toUInt64.toNat = i.val :=
+    Nat.mod_eq_of_lt (Nat.lt_trans i.isLt small)
+  have found (i : Fin rows.size) :
+      local_hit rows i.val.toUInt64 key = true ↔ rows[i].name = key := by
+    rw [local_hit_exact _ _ _ (by rw [lift]; exact i.isLt)]
+    simp [lift]
+  have spec := last_match_exact (fun i => local_hit rows i key) rows.size.toUInt64
+  dsimp only [lexicalIndex]
+  rcases spec with ⟨miss, all⟩ | ⟨within, chosen, later⟩
+  · left
+    refine ⟨by rw [miss, n], fun i eq => ?_⟩
+    have no := all i.val.toUInt64 (by rw [lift, n]; exact i.isLt)
+    exact Bool.false_ne_true (no.symm.trans ((found i).mpr eq))
+  · right
+    rw [n] at within
+    refine ⟨within, (local_hit_exact _ _ _ within).mp chosen, fun i hi eq => ?_⟩
+    have no := later i.val.toUInt64 (by rw [lift]; exact hi) (by rw [lift, n]; exact i.isLt)
+    exact Bool.false_ne_true (no.symm.trans ((found i).mpr eq))
+
+theorem may_resolve_free (rows : Array Local) (key : UInt32) (small : rows.size < 2 ^ 64) :
+    lexicalIndex rows key = rows.size.toUInt64 ↔ ∀ i : Fin rows.size, rows[i].name ≠ key := by
+  rw [← UInt64.toNat_inj, show rows.size.toUInt64.toNat = rows.size from Nat.mod_eq_of_lt small]
+  rcases innermost rows key small with ⟨miss, all⟩ | ⟨within, chosen, _⟩
+  · exact iff_of_true miss all
+  · exact iff_of_false (Nat.ne_of_lt within) (fun h => h ⟨_, within⟩ chosen)
+
 end Vesper.ModalCorrespondence
