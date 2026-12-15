@@ -61,9 +61,9 @@ pub const CONT_TYPE: u8 = 5;
 pub const MULTI_RESULT: u8 = 6;
 pub const ARRAY_TYPE: u8 = 7;
 const FUNCTION_IMPORT: u8 = 0;
-const TABLE_EXPORT: u8 = 1;
+const TABLE_KIND: u8 = 1;
 const MEMORY_IMPORT: u8 = 2;
-const GLOBAL_EXPORT: u8 = 3;
+const GLOBAL_KIND: u8 = 3;
 const MAX_TYPES: u64 = 128;
 const MAX_LOCALS: u64 = 4096;
 const MAX_FUNCTIONS: u64 = 1024;
@@ -354,11 +354,41 @@ fn find(in bytes: Slice[u8], in links: Slice[Link], field: Cursor) -> u64 eff [F
     Fail::raise(LINK_ERROR)
 }
 
+fn read_table(
+    in bytes: Slice[u8],
+    inout section: Cursor,
+    inout tables: ChunkSeq[Table],
+    inout elements: ChunkSeq[u64],
+    checking: bool
+) eff [Fail[u64]] {
+    require(tables.len() < MAX_TABLES);
+    let kind = read(in bytes, inout section);
+    require(reference(kind));
+    let flags = read(in bytes, inout section);
+    let n = index(in bytes, inout section);
+    require(flags <= 1);
+    let limit = if flags == 1 {
+        index(in bytes, inout section)
+    } else {
+        MAX_ELEMENTS
+    };
+    require(limit >= n || flags == 0);
+    let pos = elements.len();
+    tables.push(Table { kind, pos, size: n, capacity: n, limit });
+    if !checking {
+        require(n <= MAX_ELEMENTS -% elements.len());
+        for i in 0..n {
+            elements.push(0);
+        }
+    }
+}
+
 fn memory_type(
     in bytes: Slice[u8],
     inout c: Cursor,
     size: u64,
-    imported: bool
+    imported: bool,
+    checking: bool
 ) -> Limits eff [Fail[u64]] {
     let flags = read(in bytes, inout c);
     require(flags <= 1);
@@ -369,6 +399,9 @@ fn memory_type(
         MAX_PAGES
     };
     require(low <= high && high <= MAX_PAGES);
+    if checking {
+        return Limits { initial: low *% PAGE_BYTES, limit: high *% PAGE_BYTES };
+    }
     let pages = size / PAGE_BYTES;
     if size % PAGE_BYTES != 0 || pages < low || pages > MAX_PAGES || (imported && pages > high) {
         Fail::raise(LINK_ERROR);
@@ -419,6 +452,7 @@ pub fn read_module(
         namespace,
         in links,
         in empty.as_slice(),
+        false,
         inout aliases
     )
 }
@@ -432,6 +466,7 @@ pub fn read_linked(
     namespace: Cursor,
     in links: Slice[Link],
     in provider: Slice[Function],
+    checking: bool,
     inout aliases: ChunkSeq[u64]
 ) -> Module eff [Fail[u64]] {
     let mut file = range;
@@ -494,11 +529,24 @@ pub fn read_linked(
                 let field = read_name(in bytes, inout section);
                 let kind = read(in bytes, inout section);
                 if kind == FUNCTION_IMPORT {
+                    let t = type_at(in types.as_slice(), index(in bytes, inout section));
+                    require(
+                        t.result != CONT_TYPE && t.result != ARRAY_TYPE && t.result != YIELD_PAIR
+                    );
+                    if checking {
+                        // Validation needs only the imported signature. These
+                        // slots have no code or locals and cannot be executed.
+                        let empty = Cursor { pos: 0, end: 0 };
+                        aliases.push(0);
+                        declarations.push(t);
+                        declared.push(false);
+                        functions.push(Function { signature: t, base: 0, count: 0, body: empty });
+                        continue;
+                    }
                     if !same(in bytes, module, namespace) {
                         return Fail::raise(LINK_ERROR);
                     }
                     let symbol = find(in bytes, in links, field);
-                    let t = type_at(in types.as_slice(), index(in bytes, inout section));
                     if provider.len() > 0 {
                         let mut f = match provider.try_get(symbol) {
                             Option::Some(func) => func,
@@ -526,22 +574,32 @@ pub fn read_linked(
                         }
                     }
                     imports.push(symbol);
+                } else if checking && kind == TABLE_KIND {
+                    read_table(in bytes, inout section, inout tables, inout elements, true);
+                } else if checking && kind == GLOBAL_KIND {
+                    let t = valtype(in bytes, inout section);
+                    let flag = read(in bytes, inout section);
+                    require(flag <= MUTABLE);
+                    globals.push(Global { kind: t, mutable: flag == MUTABLE, value: 0 });
                 } else if kind == MEMORY_IMPORT {
                     if provider.len() > 0 {
                         return Fail::raise(LINK_ERROR);
                     }
                     shared_memory = same(in bytes, module, namespace);
-                    let linked = if shared_memory {
+                    let linked = if checking {
+                        true
+                    } else if shared_memory {
                         find(in bytes, in links, field) == SHARED_MEMORY
                     } else {
                         namespace.pos == namespace.end
                             && named(in bytes, module, in RING_MODULE)
                             && named(in bytes, field, in RING_MEMORY)
                     };
-                    if memory || !linked {
+                    require(!memory);
+                    if !linked {
                         return Fail::raise(LINK_ERROR);
                     }
-                    limits = memory_type(in bytes, inout section, memory_size, true);
+                    limits = memory_type(in bytes, inout section, memory_size, true, checking);
                     memory = true;
                 } else {
                     return Fail::raise(INVALID);
@@ -558,31 +616,18 @@ pub fn read_linked(
                 declared.push(false);
             }
         } else if id == TABLES {
-            require(count <= MAX_TABLES);
+            require(count <= MAX_TABLES -% tables.len());
             for i in 0..count {
-                let kind = read(in bytes, inout section);
-                require(reference(kind));
-                let flags = read(in bytes, inout section);
-                let n = index(in bytes, inout section);
-                require(flags <= 1 && n <= MAX_ELEMENTS -% elements.len());
-                let limit = if flags == 1 {
-                    index(in bytes, inout section)
-                } else {
-                    MAX_ELEMENTS
-                };
-                require(limit >= n);
-                let pos = elements.len();
-                tables.push(Table { kind, pos, size: n, capacity: n, limit });
-                for j in 0..n {
-                    elements.push(0);
-                }
+                read_table(in bytes, inout section, inout tables, inout elements, checking);
             }
         } else if id == MEMORY {
-            require(!memory && count == 1);
-            limits = memory_type(in bytes, inout section, memory_size, false);
-            memory = true;
+            if count > 0 {
+                require(!memory && count == 1);
+                limits = memory_type(in bytes, inout section, memory_size, false, checking);
+                memory = true;
+            }
         } else if id == GLOBALS {
-            require(count <= MAX_GLOBALS);
+            require(count <= MAX_GLOBALS -% globals.len());
             for i in 0..count {
                 let kind = valtype(in bytes, inout section);
                 let flag = read(in bytes, inout section);
@@ -618,9 +663,9 @@ pub fn read_linked(
                 if kind == FUNCTION_IMPORT {
                     require(slot < imports.len() +% declarations.len());
                     exports.push(Link { name, kind: slot });
-                } else if kind == TABLE_EXPORT {
+                } else if kind == TABLE_KIND {
                     require(slot < tables.len());
-                } else if kind == GLOBAL_EXPORT {
+                } else if kind == GLOBAL_KIND {
                     require(slot < globals.len());
                 } else {
                     require(kind == MEMORY_IMPORT && memory && slot == 0);
@@ -671,7 +716,7 @@ pub fn read_linked(
                 require(reference(kind) && (!active || kind == expected));
                 let n = index(in bytes, inout section);
                 require(n <= MAX_ELEMENTS);
-                if active && destination.pos +% n > destination.end {
+                if active && !checking && destination.pos +% n > destination.end {
                     return Fail::raise(BOUNDS);
                 }
                 let offset = passive_elements.len();
@@ -688,7 +733,7 @@ pub fn read_linked(
                         imports.len(),
                         inout declared
                     );
-                    if active {
+                    if active && !checking {
                         elements.try_set(destination.pos +% j, value);
                     } else if mode == PASSIVE {
                         passive_elements.push(value);
@@ -805,7 +850,7 @@ pub fn memory_provider(in bytes: Slice[u8], section: Cursor) -> Cursor eff [Fail
         require(index(in bytes, inout c) == 1);
         if id == MEMORY {
             require(!defined);
-            require(memory_type(in bytes, inout c, PAGE_BYTES, false).initial == PAGE_BYTES);
+            require(memory_type(in bytes, inout c, PAGE_BYTES, false, false).initial == PAGE_BYTES);
             defined = true;
         } else {
             require(id == EXPORTS && defined && !exported);
