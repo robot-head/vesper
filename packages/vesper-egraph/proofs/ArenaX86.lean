@@ -4,6 +4,10 @@
    No relocations, padding bytes or unexamined branch targets are admitted. -/
 namespace VesperProofs.ArenaX86
 
+local macro "x86_execution_budget " cmd:command : command =>
+  `(command| set_option maxRecDepth 8192 in
+      set_option maxHeartbeats 4000000 in $cmd)
+
 inductive Reg where
   | ax | cx | dx | bx | sp | bp | si | di | r8 | r9 | r10 | r11 | r12 | r13 | r14 | r15
   deriving BEq
@@ -207,8 +211,8 @@ def verify (pc : Nat) (bytes : List UInt8) : List Label → Bool
 def decode (bytes : List UInt8) : Option (Label → List Op × Exit) :=
   if verify 0 bytes layout then some block else none
 
-set_option maxRecDepth 4096 in
-set_option maxHeartbeats 2000000 in
+arena_decode_depth
+arena_leaf_reductions
 theorem decode_linked : decode allocator_dynamic_x86 = some block := by rfl
 
 theorem layout_complete (l : Label) : l ∈ layout := by cases l <;> simp [layout]
@@ -433,8 +437,7 @@ def reduced (c : Caller) (a n l k r : UInt64) (ok : Bool) : Option Observation :
     else fail
   else fail
 
-set_option maxRecDepth 8192 in
-set_option maxHeartbeats 4000000 in
+x86_execution_budget
 theorem execute_blocks (c : Caller) (a n l k : UInt64) :
     execute c block layout.length .entry (initial c a n l k) =
       if isZeroBit (k == 0) then reduced c a n l k (a % k) (k != 0)
