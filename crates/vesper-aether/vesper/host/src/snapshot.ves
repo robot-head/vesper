@@ -134,6 +134,45 @@ pub fn snapshot_allocate(
     Result::Ok(fd)
 }
 
+fn retry_small(error: SnapshotError) -> bool {
+    match error {
+        SnapshotError::CreateMemfd(_) | SnapshotError::AllocateMemfd(_) => true,
+        _ => false,
+    }
+}
+
+// A preference can retry only a huge-page allocation refusal. Do not
+// replay a page source or turn truncation and sealing errors into success.
+pub fn snapshot_preferred(capacity: u64) -> Result[(i32, bool), SnapshotError] eff [Ffi[KvmHost]] {
+    if valid_capacity(capacity, true) {
+        match snapshot_allocate(capacity, true) {
+            Result::Ok(fd) => return Result::Ok((fd, true)),
+            Result::Err(error) => {
+                if !retry_small(error) {
+                    return Result::Err(error);
+                }
+            },
+        }
+    }
+    match snapshot_allocate(capacity, false) {
+        Result::Ok(fd) => Result::Ok((fd, false)),
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
+const SEAL_PROBE: Str = "\x01";
+
+// The caller supplies a sealed memfd. A successful write means the
+// expected seal was ineffective. Report the actual errno on refusal.
+pub fn snapshot_try_write(fd: i32) -> Option[u32] eff [Ffi[KvmHost]] {
+    let (n, err) = KvmHost::pwrite(fd, in SEAL_PROBE.as_bytes(), 0);
+    if n < 0 {
+        Option::Some(err)
+    } else {
+        Option::None
+    }
+}
+
 fn page_request(index: u64, length: u64) -> bool {
     length == PAGE && index < MAX_RAM_MIB *% MIB / PAGE
 }
@@ -390,6 +429,15 @@ test {
             && mapped_slot(high, capacity, 0, PAGE) == Option::None
             && mapped_slot(1, capacity, 0, PAGE) == Option::None
             && mapped_slot(0, capacity, 0, PAGE) == Option::None
+    }
+
+    fn test_fallback_only_retries_huge_allocation_errors() -> bool {
+        retry_small(SnapshotError::CreateMemfd(EINVAL))
+            && retry_small(SnapshotError::AllocateMemfd(EINVAL))
+            && !retry_small(SnapshotError::InvalidSize)
+            && !retry_small(SnapshotError::ResizeMemfd(EINVAL))
+            && !retry_small(SnapshotError::AddSeals(EINVAL))
+            && !retry_small(SnapshotError::GetSeals(EINVAL))
     }
 
     fn test_page_io_bounds() -> bool {

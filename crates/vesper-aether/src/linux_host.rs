@@ -23,12 +23,15 @@ mod uffd_port;
 pub use uffd::*;
 #[cfg(feature = "uffd")]
 mod uffd {
-    use crate::host::{UffdError, UffdRoute, UffdStats, Unavailable};
+    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    use crate::host::Unavailable;
+    use crate::host::{UffdError, UffdRoute, UffdStats};
     use crate::hotset::{HotSet, PREFETCH_BATCH_PAGES};
     use crate::page_source::PageSource;
     use crate::{Error, PAGE_BYTES};
     use std::marker::PhantomData;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
     use std::os::unix::fs::FileExt;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -1576,7 +1579,11 @@ mod uffd {
     };
     #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
     fn allocate_snapshot(len: u64, huge: bool) -> Result<std::fs::File, UffdError> {
-        let fd = super::uffd_port::allocate_snapshot(len, huge)?;
+        snapshot_file(super::uffd_port::allocate_snapshot(len, huge)?)
+    }
+
+    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    fn snapshot_file(fd: RawFd) -> Result<std::fs::File, UffdError> {
         adopt(libc::c_long::from(fd))
             .map(std::fs::File::from)
             .map_err(|errno| UffdError::Os {
@@ -1719,6 +1726,33 @@ mod uffd {
         }
     }
 
+    #[test]
+    fn preferred_allocation_validates_size_and_never_replays_source_failure() {
+        for pages in [0, MAX_LAZY_PAGES + 1, usize::MAX] {
+            assert_eq!(
+                SealedMemfd::build_preferring_huge(pages, |_, _| unreachable!()).unwrap_err(),
+                UffdError::InvalidRegion
+            );
+        }
+        let mut seen = Vec::new();
+        let result = SealedMemfd::build_preferring_huge(PAGES_PER_HUGE_PAGE, |page, _| {
+            seen.push(page);
+            if page == 1 {
+                Err(Error::CorruptObject)
+            } else {
+                Ok(false)
+            }
+        });
+        assert_eq!(
+            result.unwrap_err(),
+            UffdError::Source {
+                index: 1,
+                error: Error::CorruptObject
+            }
+        );
+        assert_eq!(seen, [0, 1]);
+    }
+
     /// A memfd holding a frozen snapshot, sealed against writes, growth and
     /// shrinking (and against further sealing). Many [`MinorRegion`]s map it
     /// `MAP_PRIVATE` and share its page-cache pages until they write.
@@ -1746,7 +1780,7 @@ mod uffd {
         /// (`MFD_HUGETLB | MFD_HUGE_2MB`): `pages` (4 KiB pages) must be a
         /// whole number of huge pages. Where the kernel has no hugetlbfs or
         /// the pool has too few free pages this is
-        /// [`Unavailable::HugePages`]; regions over it fault and prefetch 2
+        /// [`crate::host::Unavailable::HugePages`]; regions over it fault and prefetch 2
         /// MiB at a time.
         pub fn build_huge(
             pages: usize,
@@ -1761,13 +1795,24 @@ mod uffd {
             pages: usize,
             mut fill: impl FnMut(usize, &mut [u8; PAGE_BYTES]) -> Result<bool, Error>,
         ) -> Result<Self, UffdError> {
-            if pages.is_multiple_of(PAGES_PER_HUGE_PAGE) {
-                match Self::build_with(pages, true, &mut fill) {
-                    Err(UffdError::Unavailable(Unavailable::HugePages { .. })) => {}
-                    other => return other,
-                }
+            #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+            {
+                let len = pages
+                    .checked_mul(PAGE_BYTES)
+                    .ok_or(UffdError::InvalidRegion)?;
+                let (fd, huge) = super::uffd_port::allocate_preferred(len as u64)?;
+                Self::populate(pages, huge, snapshot_file(fd)?, &mut fill)
             }
-            Self::build_with(pages, false, &mut fill)
+            #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+            {
+                if pages.is_multiple_of(PAGES_PER_HUGE_PAGE) {
+                    match Self::build_with(pages, true, &mut fill) {
+                        Err(UffdError::Unavailable(Unavailable::HugePages { .. })) => {}
+                        other => return other,
+                    }
+                }
+                Self::build_with(pages, false, &mut fill)
+            }
         }
 
         fn build_with(
@@ -1783,11 +1828,20 @@ mod uffd {
             }
             let len = (pages * PAGE_BYTES) as u64;
             let file = allocate_snapshot(len, huge)?;
+            Self::populate(pages, huge, file, fill)
+        }
+
+        fn populate(
+            pages: usize,
+            huge: bool,
+            file: std::fs::File,
+            fill: &mut PageFill<'_>,
+        ) -> Result<Self, UffdError> {
             let mut page = Box::new([0u8; PAGE_BYTES]);
             // hugetlbfs has no write(2). Its writable mapping must
             // be released on every exit and before applying F_SEAL_WRITE.
             let mut writer = if huge {
-                Some(SharedWriter::new(&file, len as usize)?)
+                Some(SharedWriter::new(&file, pages * PAGE_BYTES)?)
             } else {
                 None
             };
@@ -1843,10 +1897,17 @@ mod uffd {
         /// Attempts a write to the sealed file; returns the errno it gets
         /// (`EPERM` while sealed). For tests of the seal.
         pub fn try_write(&self) -> Option<i32> {
-            self.file
-                .write_at(&[1], 0)
-                .err()
-                .and_then(|e| e.raw_os_error())
+            #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+            {
+                super::uffd_port::snapshot_try_write(self.file.as_raw_fd())
+            }
+            #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+            {
+                self.file
+                    .write_at(&[1], 0)
+                    .err()
+                    .and_then(|e| e.raw_os_error())
+            }
         }
         /// Attempts a writable shared mapping; returns the errno (`EPERM`).
         pub fn try_map_shared_writable(&self) -> Option<i32> {

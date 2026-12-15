@@ -133,6 +133,7 @@ and `replay_pvh_guest` to exercise the same setup, exit handling and
 teardown on deterministic ioctl replies. `smoke()` also checks refusal
 paths, typed errors, device interactions and resource release order.
 Run `vesper test crates/vesper-aether/vesper/host` for the pure tests.
+
 ## Linux memory probes
 
 `probe_userfaultfd()` reads the unprivileged-userfaultfd sysctl and
@@ -173,8 +174,12 @@ descriptor on success. After filling the file and removing writable
 shared mappings, call `snapshot_seal(fd)` to apply and verify the four
 seals, or `snapshot_seals(fd)` to query them. Errors identify the
 operation and errno. The `vesper-port,uffd` adapter uses these calls
-for `SealedMemfd`, with Rust retaining the page source and handling
-the requested fallback to ordinary pages if the huge pool is unavailable.
+for `SealedMemfd`, with Rust retaining the page source.
+`snapshot_preferred` chooses huge pages only for an aligned capacity.
+A huge-page creation or allocation refusal retries on ordinary shmem
+before the first page-source callback. Truncation, population and sealing
+failures propagate. `snapshot_try_write` probes an already sealed file
+with a one-byte write and reports its errno.
 
 `snapshot_write_page` and `snapshot_read_page` use a whole 4 KiB
 slice and a page index. Both retry interrupted and short transfers at
@@ -261,7 +266,7 @@ Run the ABI tests with a configured port compiler.
 
 ```
 cargo +1.100.0 test -p vesper-aether --features vesper-port,kvm --lib kvm_port::
-cargo +1.100.0 test -p vesper-aether --features vesper-port,uffd --lib uffd::
+cargo +1.100.0 test -p vesper-aether --features vesper-port,uffd --lib linux_host::uffd
 VESPER_REQUIRE_UFFD=1 cargo +1.100.0 test -p vesper-aether --features vesper-port,uffd --test uffd --test shared_memfd
 ```
 
@@ -281,3 +286,40 @@ all 256 port values and the PVH boot through deterministic replay, check
 short-buffer rejection and verify unused output capacity is untouched.
 The separate CLI tests also work with the Rust host selected and compare
 the process boundary independently.
+
+## Port coverage and remaining work
+
+| Surface | Current coverage | What still needs a host |
+| --- | --- | --- |
+| KVM probe and built-in guests | [kvm.rs](../../tests/kvm.rs) and the [ABI tests](../../src/port/kvm.rs) cover the probe, port bytes and PVH boot with replay. | Run the same two guests on accessible Linux x86-64 KVM. |
+| Caller-provided PVH images and VirtIO | [boot.rs](../../tests/boot.rs) compares initialized RAM and exercises user-mode demand replay. The host CLI replays MMIO, queue completion and interrupt paths. | Run the guest drivers with KVM and check their output and device reports. Guest kernel faults require an unrestricted userfaultfd. |
+| Lazy restore and snapshots | [uffd.rs](../../tests/uffd.rs) and [shared_memfd.rs](../../tests/shared_memfd.rs) cover user-mode faults, races, errors, concurrent touches and private writes. [huge_memfd.rs](../../tests/huge_memfd.rs) covers allocation refusals and fallback. | Successful 2 MiB faults require a populated huge-page pool and COW reservations. Proving frame sharing directly requires visible pagemap entries. |
+
+The existing [PVH benchmark](../../tests/abba_pvh.rs) parses the same
+ten-byte guest used by the replay and every truncated input. The
+[slot benchmark](../../tests/abba_slot_plan.rs) compares single-VM and
+cross-VM checks. Neither measures a running guest. The other existing
+ABBA workloads exercise device models, guest memory, codecs and seccomp
+independently of KVM.
+
+The generated bindings and Rust reference implementations support
+comparison during the transition. The Rust API still owns descriptors,
+the lifetime of mapped memory, thread scheduling, unwind guards, atomic
+touches, page sources and callback buffers. It translates results and
+reconstructs verified plans. These adapters remain necessary for current
+Rust callers. They do not establish a Vesper-only consumer path.
+
+The default Linux implementation still uses `kvm-ioctls` and
+`kvm-bindings`. Linux AArch64 userfaultfd and the separate Windows
+WHPX backend remain Rust. The Vesper hardware RNG packages cover
+RDRAND and RNDR on their supported targets. OS entropy collection,
+mixing, fork and CAS orchestration, VMM thread setup and seccomp
+installation still involve Rust. These production paths need separate
+migration and qualification before their dependencies can be removed.
+
+The [crate flip gate](../../flip-gate.json) selects the queue and device
+reference suites for its differential run. Its ABBA list excludes the
+Linux host. The Bazel `:port` test library enables `vesper-port` alone.
+Before switching the host default, add the host differential suites and
+runner to the gate, link the host ABI for the relevant Bazel consumers,
+qualify the remaining hardware paths and check downstream builds.

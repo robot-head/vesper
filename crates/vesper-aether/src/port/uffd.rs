@@ -376,6 +376,14 @@ pub(super) fn allocate_snapshot(length: u64, huge: bool) -> Result<RawFd, UffdEr
     binding::host_snapshot_allocate(length, huge).map_err(|error| snapshot_error(error, huge))
 }
 
+pub(super) fn allocate_preferred(length: u64) -> Result<(RawFd, bool), UffdError> {
+    binding::host_snapshot_preferred(length).map_err(|error| snapshot_error(error, false))
+}
+
+pub(super) fn snapshot_try_write(fd: RawFd) -> Option<i32> {
+    binding::host_snapshot_try_write(fd).map(|errno| errno as i32)
+}
+
 pub(super) fn seal_snapshot(fd: RawFd) -> Result<u32, UffdError> {
     binding::host_snapshot_seal(fd).map_err(|error| snapshot_error(error, false))
 }
