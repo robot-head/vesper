@@ -381,6 +381,29 @@ the median.
 `@vesper/warp-udp` socket or `@vesper/warp-xdp` queues. The caller owns
 the readiness loop, clock and mapping from path IDs to addresses.
 
+For a dedicated socket or queue, use `@vesper/prism-h3-linux::turn`
+between application turns after `scheduled_attach`. Pass the service's
+endpoint, channel and TLS state. Keep one `pending_new(mtu)` per connection.
+
+- For UDP, put the current path ID and its `UdpPeer` in `Targets.first`.
+  An optional second binding supports migration and NAT rebinding. Keep
+  the old binding while validating a new address or retrying a blocked
+  send. Path IDs must be unique and stay bound to their peer. Only
+  protected short headers can arrive on the alternate path.
+- On read readiness call `receive_udp` or `receive_xdp`. The latter
+  checks the complete remote MAC, port and IP address against the
+  queue's configured peer using caller-supplied scratch space. Continue
+  on `Rx::Read` or `Rx::Ignored`. A result of `Rx::Idle` ends the current poll.
+- Call `send_udp` or `send_xdp` after application or receive work,
+  on write readiness and when `scheduled_deadline` is due. Each call
+  services up to one timer. Continue on `Tx::Sent`. For `Tx::Blocked`
+  retry after write readiness or a completion, still servicing deadlines.
+  `Tx::Idle` means there is no packet ready. Call `xdp_wake` once after
+  each published batch. A failed wake leaves published frames in the queue.
+
+For shared listeners and the handshake before attachment, use the
+individual packet operations.
+
 1. Allocate one `pending_new(mtu)` per connection. Call `prepare_handshake`
    before attaching the endpoint and `prepare_packet` afterwards. A zero
    length means no work. For a packet, select the returned path and call
@@ -451,6 +474,9 @@ tests HTTP and WebTransport application packets over each transport.
 For each mapped packet the test occupies the only free TX slot, checks
 that the stalled packet stays pending and delivers it after completion.
 The scheduled test continues on the connection used for the 64 echoes.
+It runs the dedicated transport turns, checks that foreign UDP and
+mapped sources are ignored and retries a blocked send on the same packet
+number.
 It rotates the traffic keys, routes a POST larger than the initial
 stream window through Prism and opens a WebTransport session. A truncated
 quarter stream ID checks that the HTTP/3 error reaches the peer. Each

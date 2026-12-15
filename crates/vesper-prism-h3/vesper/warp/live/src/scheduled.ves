@@ -22,7 +22,7 @@ use @vesper/crypto::{CryptoError, zeros, Size, random, wipe};
 use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
 use @vesper/warp-crypto::{Cipher, WcErr};
 use @vesper/warp-tls::{
-    QuicTls, Phase, BufferError, HandshakeError, ServerSignature, server_chain_new,
+    QuicTls, Phase, ConnectionPhase, BufferError, HandshakeError, ServerSignature, server_chain_new,
     server_chain_add, quic_tls_client, quic_tls_close
 };
 use @vesper/warp-tls::channel::{
@@ -49,15 +49,20 @@ use @vesper/warp-tls::wire::WireError;
 use @vesper/prism-h3::TransportError;
 use @vesper/prism-h3-warp::streams::WarpError;
 use @vesper/prism-h3-endpoint::{
-    Endpoint, EndpointConfig, ORIGINAL_PATH, scheduled_attach, scheduled_receive, endpoint_ready,
-    endpoint_open, endpoint_write, endpoint_queue, endpoint_take, endpoint_dispose,
+    Endpoint, EndpointConfig, ORIGINAL_PATH, scheduled_attach, scheduled_deadline, endpoint_phase,
+    endpoint_ready, endpoint_open, endpoint_write, endpoint_queue, endpoint_take, endpoint_dispose,
     endpoint_set_key_interval, endpoint_generation, endpoint_reason, CloseReason
 };
 use @vesper/prism-h3-linux::{
     Pending, pending_new, prepare_handshake, prepare_packet, prepare_launch, prepare_launch_cached,
     prepare_raw_leased, prepare_raw_cached, retire_raw, flush_udp, flush_xdp, poll_udp, poll_xdp
 };
-use @vesper/warp-udp::{DatagramError, BoundSocket, udp_descriptor, udp_local, udp_same_peer};
+use @vesper/prism-h3-linux::turn::{
+    Tx, Rx, Target, Targets, send_udp, send_xdp, receive_udp, receive_xdp
+};
+use @vesper/warp-udp::{
+    udp_send_to, DatagramError, BoundSocket, udp_descriptor, udp_local, udp_same_peer
+};
 use @vesper/warp-xdp::{
     Socket, ENTRIES, xdp_fill, xdp_counts, xdp_complete, xdp_close, xdp_send, xdp_replay_socket,
     xdp_retire_owner
@@ -78,6 +83,9 @@ const BACKLOG: Str = "busy";
 const TRUNCATED_QUARTER_ID: Str = "\x40";
 const ROTATE_AT: u64 = 8;
 const CLOCK_START: u64 = 1;
+const ALTERNATE_PATH: u64 = 1;
+const LONG_HEADER_BYTE: Str = "\x80";
+const FOREIGN_READS: u64 = 2;
 
 pub fn open_replay() -> Socket eff [Ffi[XdpSys], Ffi[Atomic], Fail[LinkError]] {
     let mut s = match xdp_replay_socket() {
@@ -251,6 +259,11 @@ fn flight(
     Fail::raise(LinkError::MissingFlight);
 }
 
+fn binding(in socket: BoundSocket) -> Targets eff [Ffi[WarpUdp], Fail[DatagramError]] {
+    let peer = udp_local(udp_descriptor(in socket));
+    Targets { first: Target { path: ORIGINAL_PATH, peer }, second: Option::None }
+}
+
 fn drain(
     inout a: Peer,
     inout b: Peer,
@@ -284,14 +297,65 @@ fn drain(
     Fail[WarpError],
     Fail[LinkError]
 ] {
+    let targets = binding(in right);
+    let sources = binding(in left);
+    let mut peer = zeros(a.address.len());
     for _ in 0..MAX_POLLS {
-        let p = prepare_packet(inout a.pending, inout a.channel, inout sender, in a.tls, now);
-        if p.len == 0 {
-            return;
-        }
-        let n = transfer(inout a, inout b, in left, in right, inout tx, inout rx, false);
+        let sent = if a.replay {
+            send_xdp(
+                inout a.pending,
+                inout a.channel,
+                inout sender,
+                in a.tls,
+                inout tx,
+                ORIGINAL_PATH,
+                in a.address.as_slice(),
+                in b.address.as_slice(),
+                now
+            )
+        } else {
+            send_udp(
+                inout a.pending,
+                inout a.channel,
+                inout sender,
+                in a.tls,
+                in left,
+                in targets,
+                now
+            )
+        };
+        let n = match sent {
+            Tx::Idle => return,
+            Tx::Blocked => Fail::raise(LinkError::MissingFlight),
+            Tx::Sent(n) => n,
+        };
         now = now +% STEP_NS;
-        scheduled_receive(inout b.channel, inout receiver, inout b.tls, inout b.buffer[0..n], now);
+        let received = if a.replay {
+            verified(replay_forward(in tx, in rx));
+            receive_xdp(
+                inout b.channel,
+                inout receiver,
+                inout b.tls,
+                inout rx,
+                ORIGINAL_PATH,
+                in b.address.as_slice(),
+                in a.address.as_slice(),
+                inout peer.as_slice_mut(),
+                inout b.buffer.as_slice_mut(),
+                now
+            )
+        } else {
+            receive_udp(
+                inout b.channel,
+                inout receiver,
+                inout b.tls,
+                in right,
+                in sources,
+                inout b.buffer.as_slice_mut(),
+                now
+            )
+        };
+        verified(received == Rx::Read(n));
     }
     Fail::raise(LinkError::PollLimit);
 }
@@ -1034,6 +1098,91 @@ fn datagram_turns(
     for i in 1..widen_u64(ENTRIES) +% 1 {
         sent.try_set(0, wrapping_u8(i));
         endpoint_queue(inout c, in sent[0..i]);
+        if i == 1 {
+            if a.replay {
+                // A foreign frame occupies the only TX slot. The endpoint must
+                // retain its sealed packet until the completion becomes visible.
+                while xdp_complete(inout left) {}
+                verified(xdp_send(
+                    inout left,
+                    in b.address.as_slice(),
+                    in b.address.as_slice(),
+                    in BACKLOG.as_bytes()
+                ));
+                let sent = send_xdp(
+                    inout a.pending,
+                    inout a.channel,
+                    inout c,
+                    in a.tls,
+                    inout left,
+                    ORIGINAL_PATH,
+                    in a.address.as_slice(),
+                    in b.address.as_slice(),
+                    now
+                );
+                verified(sent == Tx::Blocked && a.pending.packet.len > 0);
+                let next = c.io.path.next_pn;
+                let retry = prepare_packet(
+                    inout a.pending,
+                    inout a.channel,
+                    inout c,
+                    in a.tls,
+                    now
+                );
+                verified(retry.len != 0 && c.io.path.next_pn == next);
+                verified(replay_forward(in left, in right));
+                let mut peer = zeros(a.address.len());
+                let received = receive_xdp(
+                    inout b.channel,
+                    inout s,
+                    inout b.tls,
+                    inout right,
+                    ORIGINAL_PATH,
+                    in b.address.as_slice(),
+                    in a.address.as_slice(),
+                    inout peer.as_slice_mut(),
+                    inout b.buffer.as_slice_mut(),
+                    now
+                );
+                verified(received == Rx::Ignored);
+            } else {
+                let targets = binding(in server);
+                // Reject a foreign address, then a long header from
+                // the same address registered as a migration candidate.
+                let mut sources = binding(in client);
+                for attempt in 0..FOREIGN_READS +% 1 {
+                    if attempt == 1 {
+                        sources
+                            .second = Option::Some(Target {
+                                path: ALTERNATE_PATH,
+                                peer: targets.first.peer
+                            });
+                    }
+                    if attempt < FOREIGN_READS {
+                        let _ = udp_send_to(
+                            udp_descriptor(in server),
+                            targets.first.peer,
+                            in LONG_HEADER_BYTE.as_bytes()
+                        );
+                    }
+                    let received = receive_udp(
+                        inout b.channel,
+                        inout s,
+                        inout b.tls,
+                        in server,
+                        in sources,
+                        inout b.buffer.as_slice_mut(),
+                        now
+                    );
+                    let expected = if attempt < FOREIGN_READS {
+                        Rx::Ignored
+                    } else {
+                        Rx::Idle
+                    };
+                    verified(received == expected);
+                }
+            }
+        }
         drain(
             inout a,
             inout b,
@@ -1330,6 +1479,22 @@ fn service_roundtrip(
         now
     );
     verified(quiet.len == 0 && a.pending.suppressed == 1);
+    verified(endpoint_phase(in outgoing.endpoint) == ConnectionPhase::PeerDraining);
+    let expires = scheduled_deadline(in a.channel, in outgoing.endpoint);
+    verified(expires > now && expires != NO_DEADLINE);
+    now = expires;
+    drain(
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout outgoing.endpoint,
+        inout incoming.endpoint,
+        inout now
+    );
+    verified(endpoint_phase(in outgoing.endpoint) == ConnectionPhase::Terminated);
     true
 }
 
