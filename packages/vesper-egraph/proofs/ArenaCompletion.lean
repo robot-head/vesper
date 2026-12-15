@@ -302,4 +302,79 @@ theorem exit_exact (seed : ArithmeticSeeds) (base : Declare) (b : SessionBuilder
   rw [← last]
   simp only [nativeAt,first,second,third,placeAt,finishedBody,pipeline]
 
+-- A violation switches directly to the status and return. It has no payload,
+-- needs no context pointer, and can start with an empty SSA value table.
+structure ViolationRoom (b : Builder) : Prop extends Room b 1 where
+  instructions : b.f.insts.size + 2 ≤ invalid.toNat
+  values : b.f.vals.size + 1 < invalid.toNat
+  resultSpace : b.f.results.size + 1 < 2^32
+
+theorem violation_room (b : Builder) (code : Int64) (ok : ViolationRoom b) :
+    let c := coded b code
+    Room b 0 ∧ Room c.2 #[c.1].size := by
+  have first : Room b 0 := { ok.toRoom with args := by have := ok.args; omega }
+  have g := typed_one b (statusRow code) ty_i64.code #[] first
+  dsimp only [coded]
+  refine ⟨first,g.preserves.ready,g.preserves.writable,?_,?_,?_,?_,?_⟩
+  · rw [g.preserves.position,g.preserves.blocks]; exact ok.inside
+  · rw [g.count]; have := ok.instructions; omega
+  · rw [g.values,Array.size_push]; exact ok.values
+  · rw [g.args]; simpa using ok.args
+  · rw [g.results,Array.size_push]; exact ok.resultSpace
+
+theorem violation_target (b : SessionBuilder) (target : UInt32)
+    (small : b.raw.f.blocks.size < 2^64)
+    (ok : ViolationRoom { b.raw with position := target }) :
+    (switch_to_block b ⟨target⟩).2 = { b with raw := { b.raw with position := target } } := by
+  have accepted := accepted_block b.raw target small ⟨ok.writable.position,ok.inside⟩
+  have ready : Ready b.raw := ok.ready
+  simp only [switch_to_block,«$block_switch_to_block_0»,«Builder::switch_to_block»,
+    «$block_Builder::switch_to_block_0»,«$block_Builder::switch_to_block_2»,
+    «$block_Builder::switch_to_block_3»,no_error _ ready,accepted,Bool.not_true,
+    Bool.false_eq_true,ite_false]
+  rfl
+
+def violationBody (b : SessionBuilder) (target : UInt32) (code : Int64) :=
+  let c := coded { b.raw with position := target } code
+  saved b (returned c.2 c.1)
+
+theorem violation_calls (n : Native) (b : SessionBuilder) (block : Block) (code : Int64) :
+    openv n.calls.lit n.calls.ret b block code =
+      let c := n.one (switch_to_block b block).2.raw (statusRow code) #[] ty_i64.code
+      saved (switch_to_block b block).2 (n.many c.2 (row returnCat 0 0) #[c.1]) := by
+  rw [violation]
+  rfl
+
+def runViolation (seed : ArithmeticSeeds) (base : Declare) (k : Nat) :=
+  let c := (nativeAt seed base k).calls
+  openv c.lit c.ret
+
+theorem violation_exact (seed : ArithmeticSeeds) (base : Declare) (b : SessionBuilder)
+    (target : UInt32) (code : Int64) (small : b.raw.f.blocks.size < 2^64)
+    (ok : ViolationRoom { b.raw with position := target }) :
+    Stable (fun k => runViolation seed base k b ⟨target⟩ code)
+      (fun k => «emit_session_violation$fuel» (k+1) b ⟨target⟩ code)
+      (violationBody b target code) := by
+  obtain ⟨m,z⟩ := violation_room _ code ok
+  obtain ⟨⟨a,lit⟩,⟨d,ret⟩⟩ := status_return seed _ code m z
+  have targetEq := violation_target b target small ok
+  refine ⟨max a d + wrapperDepth,?_⟩
+  intro k enough
+  constructor
+  · unfold runViolation
+    dsimp only
+    rw [violation_calls,targetEq]
+    simp only [nativeAt,(lit k (by omega)).1,(ret k (by omega)).1]
+    rfl
+  · apply (violation_path k b ⟨target⟩ code _).mpr
+    rw [targetEq]
+    let u := { b with raw := { b.raw with position := target } }
+    refine ⟨bindValue u (coded u.raw code),?_,?_⟩
+    · rw [show k = k - wrapperDepth + wrapperDepth by omega,status_path]
+      simp only [u,(lit (k-wrapperDepth) (by omega)).2]
+      rfl
+    · rw [show k = k - wrapperDepth + wrapperDepth by omega,return_path]
+      simp only [bindValue,u,(ret (k-wrapperDepth) (by omega)).2]
+      rfl
+
 end Resumption.Vesper.Session
