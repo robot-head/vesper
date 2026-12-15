@@ -15023,6 +15023,8 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [Repeated writes preserve earlier intervals and snapshots. The new node count is exactly the number of active packages.],
   [#_evidence("LoomCorrespondence", "read_stored", "snapshot_exact", "checked_snapshot")],
   [Reading each new requirement interval returns exactly the capability IDs from finite-path uses, for any supplied diagnostic array and range.],
+  [#_evidence("Exchange", "steps", "exchange", "insufficient")],
+  [The generated loops preserve sequence contents under reserve and exchange both arrays on each iteration, including disjoint fields of a shared record.],
   [#_evidence("ReleaseContract", "least_closed", "ceiling_exact", "upgrade_chain", "client_transport", "distinct_brand_rejected", "table_exact", "table_transport", "ordered_extension", "layout_bounds", "field_access")],
   [Closed capability rows account for all finite paths. A compatible export preserves client predicates over identity and cost. At every aligned base where the object fits, each checked field starts on a word boundary and each of its bytes lies inside the payload before every later field in the variant.],
   [#_evidence("ScopedMemory", "separate_bytes", "diamond", "covered", "commute", "serializable", "path_order", "joined_order", "split_access", "common_order", "address_exact", "byte_covered", "machine_serializable", "unbounded_alias")],

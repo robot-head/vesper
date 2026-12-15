@@ -545,6 +545,28 @@ the new Vesper fixture had no findings. A native compiler build on the
 older snapshot ended in SIGKILL during object generation. That attempt
 does not establish native self-hosting.
 
+## Chapter 1 sequence exchange in generated loops (#7802)
+
+**Owner review required** for the Typst evidence row. The Stage 2 CLI
+with the swap lowering change (Wasm SHA-256
+`076718cbd2ec36ef87cddc398d52f41e1e1fd2957f794856686d627de50b9f27`)
+passed `check`, `fmt --check` and `lint tests/fixtures/lean_extract/swap_loop.ves --json`
+on that fixture. Invoke each with `wasmtime run --dir . CLI.wasm` and the
+fixture path. Moving `empty_and_repeated` out of the test block and running
+it with `fn main() -> i64 { if empty_and_repeated() { 0 } else { 1 } }`
+returned 0. Separate checks of the two invalid functions outside the
+test block exited 1 with generic #2922. The annotated diagnostic codes
+and messages still need the test engine.
+
+The Exchange portion of `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE`
+passed in isolation. Optimized and unoptimized extraction agreed, with
+`ExchangeExtracted.lean` SHA-256
+`f978553d94888f25d560b3e8fa25ee86277481bcd429f22d0a112f16ba64de38`.
+The kernel replay checked all three registered roots and dependencies
+with only `propext` and `Quot.sound`. This verifies the generated
+exchange loops for arbitrary inputs and rounds. It leaves the enclosing
+Loom sorting and diagnostic coverage proof open.
+
 ## Chapter 1 Loom snapshot commit (#7802)
 
 **Owner review requested** for §11.2, the matrix, tracker and this record.
