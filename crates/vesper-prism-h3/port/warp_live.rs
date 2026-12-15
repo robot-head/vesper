@@ -1,5 +1,5 @@
-//! The Vesper library owns the UDP sockets. Vesper sends and receives
-//! every handshake, HTTP/3 and WebTransport packet on the loopback pair.
+//! Vesper owns the UDP sockets and mapped replay queues. The fixture
+//! supplies the certificates and application bytes for each transport.
 extern crate vesper_crypto_sys;
 
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -19,12 +19,20 @@ const KEY: &[u8] = include_bytes!(concat!(
     "/crates/vesper-warp-tls/tests/fixtures/server.key.der"
 ));
 
-fn exchange(ip: &[u8], root: &[u8], body: &[u8], datagram: &[u8]) -> Result<bool, LiveError> {
+fn exchange(
+    ip: &[u8],
+    root: &[u8],
+    body: &[u8],
+    datagram: &[u8],
+    replay: bool,
+) -> Result<bool, LiveError> {
     let a = h3_live::bind_loopback(ip).unwrap();
     let b = h3_live::bind_loopback(ip).unwrap();
-    let outcome = h3_live::live(&a, &b, CERT, KEY, root, body, datagram);
-    h3_live::close_loopback(b);
-    h3_live::close_loopback(a);
+    let left = h3_live::open_replay().unwrap();
+    let right = h3_live::open_replay().unwrap();
+    let mut links = h3_live::links(a, b, left, right, replay);
+    let outcome = h3_live::live(&mut links, CERT, KEY, root, body, datagram);
+    h3_live::close_links(links);
     outcome
 }
 
@@ -37,10 +45,13 @@ fn protected_http_echo_and_webtransport_datagrams_after_verified_handshake() {
             Ipv4Addr::LOCALHOST.octets().as_slice(),
             Ipv6Addr::LOCALHOST.octets().as_slice(),
         ] {
-            assert!(
-                exchange(ip, ROOT, &body, &datagram).unwrap(),
-                "{ip:?} {body_len} {datagram_len}"
-            );
+            for replay in [false, true] {
+                let outcome = exchange(ip, ROOT, &body, &datagram, replay);
+                assert!(
+                    matches!(outcome, Ok(true)),
+                    "{ip:?} {body_len} {datagram_len} replay={replay} {outcome:?}"
+                );
+            }
         }
     }
 }
@@ -52,7 +63,8 @@ fn handshake_rejects_a_leaf_in_place_of_the_issuing_ca() {
             &Ipv4Addr::LOCALHOST.octets(),
             CERT,
             b"never sent",
-            b"never sent"
+            b"never sent",
+            false
         ),
         Err(LiveError::vesper__warp_2tls__HandshakeError(
             HandshakeError::UntrustedCertificate
