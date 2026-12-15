@@ -61,7 +61,7 @@ const EX_HANDLE: u8 = 16;
 const U64_CODE: u8 = 3;
 const MAX_WORD: u64 = 18446744073709551615;
 
-fn installation(token: u64, code: u8, absent: u32, in marker: Str, expected: bool) -> bool {
+fn installation(token: u64, code: u8, absent: u32, work: u64, in marker: Str, expected: bool) -> bool {
     let mut nodes = ChunkSeq::new[ExprNode]();
     let mut values = ChunkSeq::new[Lit]();
     let mut lists = ChunkSeq::new[ListRef]();
@@ -84,7 +84,7 @@ fn installation(token: u64, code: u8, absent: u32, in marker: Str, expected: boo
         word_type: U64_CODE, integer_kind: LIT_INT
     };
     let request = ArenaRequest { handler: 0, token, cursor: 5, limit: 8, alignment: 1, bytes: 3 };
-    let bump = ArenaBump { handler: 0, token, address: 5, next: 8, work: 3 };
+    let bump = ArenaBump { handler: 0, token, address: 5, next: 8, work };
     let installed = install(
         inout nodes, inout values, in rows, in lists, in tags, in offsets, in marker.as_bytes(),
         1, 0, EX_UNARY, EX_LITERAL, in request, in bump
@@ -102,11 +102,13 @@ fn installation(token: u64, code: u8, absent: u32, in marker: Str, expected: boo
 }
 
 fn installs() -> bool {
-    installation(7, U64_CODE, 10, "widen_u64", true)
-        && installation(7, U64_CODE, 9, "widen_u64", false)
-        && installation(8, U64_CODE, 10, "widen_u64", false)
-        && installation(7, 0, 10, "widen_u64", false)
-        && installation(7, U64_CODE, 10, "widen_i64", false)
+    installation(7, U64_CODE, 10, 3, "widen_u64", true)
+        && installation(7, U64_CODE, 9, 3, "widen_u64", false)
+        && installation(8, U64_CODE, 10, 3, "widen_u64", false)
+        && installation(7, 0, 10, 3, "widen_u64", false)
+        && installation(7, U64_CODE, 10, 3, "widen_i64", false)
+        && installation(7, U64_CODE, 10, 2, "widen_u64", false)
+        && installation(7, U64_CODE, 10, MAX_WORD, "widen_u64", false)
 }
 
 const FUNCTION_KIND: u8 = 2;
@@ -215,7 +217,9 @@ pub fn main() -> u64 {
 #[test]
 fn tail_arena_type_rows_refuse_narrowing_and_conflicts() {
     const PROBE: &str = r#"
-use @vesper/optimize::input::{TypeRow, append_type_row, type_rows_ready};
+use @vesper/optimize::input::{TypeRow, type_code, append_type_row, type_rows_ready, checked_type_rows};
+
+const TRIAL_ROWS: u64 = 4097;
 
 fn check(first: u64, last: u64, code: u64, valid: bool) -> bool {
     let mut words = ChunkSeq::new[u64]();
@@ -230,8 +234,11 @@ fn check(first: u64, last: u64, code: u64, valid: bool) -> bool {
     if !first_ok || type_rows_ready(in rows, in words, first_ok) { return false; }
     let second_ok = append_type_row(inout rows, in words, first_ok);
     if type_rows_ready(in rows, in words, second_ok) != valid { return false; }
+    let (accepted, result) = checked_type_rows(in words);
+    if accepted != valid || result.len() != rows.len() { return false; }
     words.push(0);
-    !type_rows_ready(in rows, in words, true)
+    let (unchecked, truncated) = checked_type_rows(in words);
+    !unchecked && truncated.len() == rows.len() && !type_rows_ready(in rows, in words, true)
 }
 
 pub fn main() -> u64 {
@@ -249,6 +256,17 @@ pub fn main() -> u64 {
     let words = ChunkSeq::new[u64]();
     if !type_rows_ready(in rows, in words, true) { return 11; }
     if append_type_row(inout rows, in words, true) { return 12; }
+    let (empty, none) = checked_type_rows(in words);
+    if !empty || none.len() != 0 { return 13; }
+    let mut data = ChunkSeq::new[u64]();
+    for i in 0..TRIAL_ROWS {
+        data.push(i);
+        data.push(i +% 1);
+        data.push(3);
+    }
+    let (ready, table) = checked_type_rows(in data);
+    if !ready || table.len() != TRIAL_ROWS { return 14; }
+    if type_code(in table, wrapping_u32(TRIAL_ROWS -% 1), wrapping_u32(TRIAL_ROWS)) != 3 { return 15; }
     0
 }
 "#;
@@ -1052,6 +1070,70 @@ pub fn main() -> u64 {
             let overlap = source.replace("s[mid..2]", "s[0..2]");
             let error = build(&stem, &manifest, &overlap).unwrap_err();
             assert!(error.contains("E0301"), "{stem}: {error}");
+        }
+    });
+}
+
+#[test]
+fn nested_slice_loans_use_the_parent_coordinates() {
+    const STEM: &str = "nested-slice-loans";
+    const LOAN_CONFLICT: &str = "E0301";
+    const SOURCE: &str = r#"
+fn patch(inout a: u64, inout b: u64) -> u64 {
+    a = 40;
+    b = 2;
+    a +% b
+}
+fn run() -> u64 eff [Fail[RuntimeError]] {
+    let mut s: ChunkSeq[ChunkSeq[u64]] = ChunkSeq::new[ChunkSeq[u64]]();
+    let mut xs = ChunkSeq::new[u64]();
+    xs.push(0);
+    xs.push(0);
+    s.push(sink xs);
+    patch(inout s[0..1][0][1], inout s[0][1])
+}
+pub fn main() -> u64 {
+    handle Fail[RuntimeError] in { run() } with {
+        return value => value,
+        raise(err, _) => 0,
+    }
+}
+"#;
+    with_large_stack(|| {
+        let wider = SOURCE
+            .replace(
+                "s.push(sink xs)",
+                "s.push(ChunkSeq::new[u64]()); s.push(sink xs)",
+            )
+            .replace(
+                "s[0..1][0][1], inout s[0][1]",
+                "s[0..2][1][1], inout s[1][1]",
+            );
+        let nested = wider.replace("[0..2][1][1]", "[0..2][1..2][0][1]");
+        for src in [
+            SOURCE.to_owned(),
+            SOURCE.replace(
+                "s[0..1][0][1], inout s[0][1]",
+                "s[0][1], inout s[0..1][0][1]",
+            ),
+            SOURCE.replace("s[0..1][0]", "s[0]"),
+            SOURCE.replace(
+                "patch(inout s[0..1][0]",
+                "let k: u64 = 0; patch(inout s[0..1][k]",
+            ),
+            wider.clone(),
+            nested.clone(),
+        ] {
+            let error = build(STEM, &manifest(STEM, &[], &[]), &src).unwrap_err();
+            assert!(error.contains(LOAN_CONFLICT), "{src}: {error}");
+        }
+        for src in [
+            SOURCE.replace("[0..1][0][1]", "[0..1][0][0]"),
+            wider.replace("[0..2][1][1]", "[0..2][1][0]"),
+            nested.replace("[1..2][0][1]", "[1..2][0][0]"),
+        ] {
+            let component = build_std(STEM, &[], &src);
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK, "{src}");
         }
     });
 }

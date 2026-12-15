@@ -2,18 +2,17 @@
 // capability in the sole expression of a parameterless function cannot be
 // shadowed by a receiver binding. Never select on a method's spelling alone.
 use @vesper/ast::{
-    Ast, ClauseNode, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_NAME, EX_LITERAL, EX_UNARY,
-    LIT_INT, TYPE_NAMED, none
+    Ast, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_NAME, EX_LITERAL, EX_UNARY, LIT_INT,
+    TYPE_NAMED, none
 };
 use @vesper/egraph::arena::{
-    arena_operators, ArenaDecl, arena_declarations, arena_handler, arena_signature, ArenaClause,
-    ArenaNode, ArenaRequest, ArenaSyntax, arena_call, arena_request, arena_sites, read_arena_clause
+    ArenaDecl, arena_declarations, arena_signature, ArenaNode, ArenaRequest, ArenaSyntax
 };
 use @vesper/egraph::tail_arena::{fuse_tail_arena};
 use self::arena_storage::{
     node_at, stored_word, tail_at, install, span_size, span_item, word_type_at, operation_at,
-    parameter_at, declaration_at, argument_at, binding_at, effect_at, clause_at, pattern_kind,
-    eligible_body
+    parameter_at, declaration_at, argument_at, binding_at, effect_at, pattern_kind, ArenaTags,
+    select_request, eligible_body
 };
 use self::input::{TypeRow, type_code};
 
@@ -113,86 +112,36 @@ fn binding(in a: Ast, list: u32, i: u64) -> u32 {
 //   alloc(n, p, k) => if p +% n <= limit { k(p, p +% n) } else { ... }
 // The else branch stays intact. The checked bump establishes that the
 // addition does not wrap and the test is true for this particular call.
-fn bound(
-    in a: Ast,
-    in types: ChunkSeq[TypeRow],
-    clause: ClauseNode,
-    label: u32,
-    field: u32
-) -> Option[u64] {
-    let source = ArenaClause {
-        label,
-        field,
-        name: clause.name,
-        pats: clause.pats,
-        body: clause.body,
-        le: a.names.lookup(in LE)?.id(),
-        add: a.names.lookup(in ADD)?.id(),
-        absent: none(),
-        if_kind: EX_IF,
-        block_kind: EX_BLOCK,
-        call_kind: EX_CALL,
-        binary_kind: EX_BINARY,
-        name_kind: EX_NAME
-    };
-    if !arena_operators(
-        in a.names.starts,
-        in a.names.text.as_bytes(),
-        a.names.len(),
-        source.le,
-        source.add
-    ) {
-        return None;
-    }
-    let (sites, valid) = arena_sites(
-        in |id| arena_node(in a, id),
-        in |list| list_len(in a, list),
-        in |list, i| binding(in a, list, i),
-        in |list, i| argument(in a, list, i),
-        in source
-    );
-    if !valid {
-        return None;
-    }
-    let read = read_arena_clause(in |i| arena_node(in a, i), in sites);
-    if !read.accepted {
-        return None;
-    }
-    word(in a, in types, read.limit)
-}
-
 fn request_for(in a: Ast, in types: ChunkSeq[TypeRow], id: u32) -> Option[ArenaRequest] {
-    let effect = arena_handler(
+    let syntax = arena_syntax();
+    let tags = ArenaTags {
+        handle: HANDLE,
+        bind: BIND,
+        branch: EX_IF,
+        binary: EX_BINARY,
+        name: EX_NAME,
+        le: a.names.lookup(in LE)?.id(),
+        add: a.names.lookup(in ADD)?.id()
+    };
+    select_request(
         in |i| arena_node(in a, i),
         in |i| pattern_kind(in a.pats.items, i),
         in |i| effect_at(in a.effect_nodes.items, i),
         in |list| list_len(in a, list),
-        HANDLE,
-        BIND,
-        none(),
-        id
-    )?;
-    let syntax = arena_syntax();
-    let (call, valid) = arena_call(
-        in |i| arena_node(in a, i),
-        in |list| list_len(in a, list),
         in |list, i| list_at(in a, list, i),
+        in |list, i| binding(in a, list, i),
         in |list, i| argument(in a, list, i),
         in |lo, hi| type_code(in types, lo, hi),
+        in |i| word(in a, in types, i),
+        in |effect, operation| local_allocator(in a, effect, operation),
+        in a.names.starts,
+        in a.names.text.as_bytes(),
+        a.names.len(),
+        in a.clauses.items,
         in syntax,
+        in tags,
         id
-    );
-    if !valid {
-        return None;
-    }
-    let op = clause_at(in a.clauses.items, call.operation)?;
-    if !local_allocator(in a, effect.name, op.name) {
-        return None;
-    }
-    let cursor = word(in a, in types, call.cursor)?;
-    let limit = bound(in a, in types, op, effect.label, call.field)?;
-    let bytes = word(in a, in types, call.amount)?;
-    Some(arena_request(id, in call, cursor, limit, bytes))
+    )
 }
 
 // Stage the two words in fresh rows, read them back using the normal

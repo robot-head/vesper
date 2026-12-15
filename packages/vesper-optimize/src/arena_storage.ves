@@ -6,7 +6,8 @@ use @vesper/egraph::arena::{
     ArenaBump, ArenaList, ArenaLiteral, ArenaNode, ArenaRequest, ArenaSyntax, arena_bits,
     arena_commit, arena_length, arena_marker, arena_rollback, arena_row, arena_space, arena_stage,
     arena_value, ArenaBinder, ArenaArgument, ArenaOp, ArenaEffect, ArenaDecl, arena_entry,
-    arena_binding, arena_argument, arena_u64_name
+    arena_binding, arena_argument, arena_u64_name, ArenaClause, arena_operators, arena_handler,
+    arena_call, arena_sites, read_arena_clause, arena_request
 };
 use self::input::{TypeRow, type_code};
 
@@ -383,4 +384,123 @@ pub fn eligible_body(
         return None;
     }
     Some(f.body)
+}
+
+pub copy struct ArenaTags {
+    handle: u8,
+    bind: u8,
+    branch: u8,
+    binary: u8,
+    name: u8,
+    le: u32,
+    add: u32
+}
+
+pub fn clause_limit(
+    in node: fn(u32) -> ArenaNode,
+    in length: fn(u32) -> u64,
+    in binding: fn(u32, u64) -> u32,
+    in argument: fn(u32, u64) -> u32,
+    in word: fn(u32) -> Option[u64],
+    in source: ArenaClause
+) -> Option[u64] {
+    let (sites, valid) = arena_sites(in node, in length, in binding, in argument, in source);
+    if !valid {
+        return None;
+    }
+    let read = read_arena_clause(in node, in sites);
+    if !read.accepted {
+        return None;
+    }
+    word(read.limit)
+}
+
+pub fn select_request(
+    in node: fn(u32) -> ArenaNode,
+    in pattern: fn(u32) -> u8,
+    in instance: fn(u32) -> Option[ArenaEffect],
+    in length: fn(u32) -> u64,
+    in entry: fn(u32, u64) -> u32,
+    in binding: fn(u32, u64) -> u32,
+    in argument: fn(u32, u64) -> u32,
+    in type_at_span: fn(u32, u32) -> u8,
+    in word: fn(u32) -> Option[u64],
+    in allocator: fn(u32, u32) -> bool,
+    in offsets: ChunkSeq[u64],
+    in text: Slice[u8],
+    count: u64,
+    in clauses: ChunkSeq[ClauseNode],
+    in syntax: ArenaSyntax,
+    in tags: ArenaTags,
+    id: u32
+) -> Option[ArenaRequest] {
+    if !arena_operators(in offsets, in text, count, tags.le, tags.add) {
+        return None;
+    }
+    let effect = match arena_handler(
+        in node,
+        in pattern,
+        in instance,
+        in length,
+        tags.handle,
+        tags.bind,
+        syntax.absent,
+        id
+    ) {
+        Some(e) => e,
+        None => return None,
+    };
+    let (call, valid) = arena_call(
+        in node,
+        in length,
+        in entry,
+        in argument,
+        in type_at_span,
+        in syntax,
+        id
+    );
+    if !valid {
+        return None;
+    }
+    let op = match clause_at(in clauses, call.operation) {
+        Some(row) => row,
+        None => return None,
+    };
+    if !allocator(effect.name, op.name) {
+        return None;
+    }
+    let cursor = match word(call.cursor) {
+        Some(first) => first,
+        None => return None,
+    };
+    let source = ArenaClause {
+        label: effect.label,
+        field: call.field,
+        name: op.name,
+        pats: op.pats,
+        body: op.body,
+        le: tags.le,
+        add: tags.add,
+        absent: syntax.absent,
+        if_kind: tags.branch,
+        block_kind: syntax.block_kind,
+        call_kind: syntax.call_kind,
+        binary_kind: tags.binary,
+        name_kind: tags.name
+    };
+    let limit = match clause_limit(
+        in node,
+        in length,
+        in binding,
+        in argument,
+        in word,
+        in source
+    ) {
+        Some(bound) => bound,
+        None => return None,
+    };
+    match word(call.amount) {
+        Some(bytes) => Some(arena_request(id, in call, cursor, limit, bytes)),
+        None => None,
+    }
 }

@@ -142,6 +142,7 @@ def _wal_listing(source):
 
 _STATE_MODULE = "StateExports"
 _ARENA_SOURCE = "packages/vesper-egraph/src/arena.ves"
+_ARENA_REPORT = "ArenaExtracted.report"
 _ARENA_MODULE_NAME = "ArenaCorrespondence"
 _EVIDENCE_PROOFS = [
     "tests/fixtures/lean_extract/evidence.proofs.lean",
@@ -150,6 +151,7 @@ _EVIDENCE_PROOFS = [
 _NESTED = "VesperProofs.NestedAllocation."
 _EVIDENCE_MODEL = "HandlerEvidence"
 _HELPERS = {
+    "CutCorrespondence": ["packages/vesper-stage2/proofs/LoanProjection.lean"],
     _STATE_MODULE: STATE_HELPERS + _EVIDENCE_PROOFS,
     "ElementCorrespondence": ["packages/vesper-wasm-backend/proofs/ViewCorrespondence.lean"],
     "ModalCorrespondence": [
@@ -172,6 +174,7 @@ _HELPERS = {
         "packages/vesper-egraph/proofs/ArenaPlan.lean",
         "packages/vesper-egraph/proofs/ArenaInstall.lean",
         "packages/vesper-egraph/proofs/ArenaAccess.lean",
+        "packages/vesper-egraph/proofs/ArenaSelection.lean",
     ],
 }
 _GENERATED = {
@@ -264,7 +267,8 @@ use @vesper/egraph::arena::{
     ArenaBump, ArenaList, ArenaLiteral, ArenaNode, ArenaRequest, ArenaSyntax, arena_bits,
     arena_commit, arena_length, arena_marker, arena_rollback, arena_row, arena_space, arena_stage,
     arena_value, ArenaBinder, ArenaArgument, ArenaOp, ArenaEffect, ArenaDecl, arena_entry,
-    arena_binding, arena_argument, arena_u64_name
+    arena_binding, arena_argument, arena_u64_name, ArenaClause, arena_operators, arena_handler,
+    arena_call, arena_sites, read_arena_clause, arena_request
 };
 use self::input::{TypeRow, type_code};
 """
@@ -281,13 +285,55 @@ use self::input::{TypeRow, type_code};
     before, found, suffix = source.partition(start)
     body, stop, rest = suffix.partition(end)
     _require(found and stop and start not in suffix and end not in rest and
-             "pub fn type_code(" in body and "pub fn type_code(" not in before + rest,
+             "pub fn type_code(" in body and "pub fn type_code(" not in before + rest and
+             "pub fn checked_type_rows(" in body and "pub fn checked_type_rows(" not in before + rest,
              "Expected one optimizer span search and type lookup")
     parts.append(start + body)
     parts.append(storage[len(imports):])
     unit = "ArenaStorage.ves"
     ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts))
     return unit
+
+_ARENA_TABLE = "checked_type_rows"
+_ARENA_BLOCKS = 5
+_ARENA_FUEL = "$fuel"
+_REPORT_PROOF = "-- proof\n"
+_REPORT_OMITTED = "-- omitted\n"
+_REPORT_TOTALITY = "-- totality\n"
+_REPORT_CONTRACTS = "-- contracts\n"
+
+def _arena_definitions(module):
+    # The Lean printer emits one complete declaration per line. Include its
+    # full signature and body. Ignore only the declaration modifiers.
+    defs = {}
+    for line in module.split("\n"):
+        _, found, definition = line.partition("def «")
+        if not found:
+            continue
+        name, close, _ = definition.partition("»")
+        _require(close and name not in defs, "Ambiguous definition in arena extraction: " + name)
+        defs[name] = definition
+    return defs
+
+def _arena_proof_report(report, executable):
+    # Use verify --extract's proof module intact. Check its executable
+    # counterpart, omitted definitions and fuel companions independently.
+    code, found, rest = report.partition(_REPORT_PROOF)
+    _require(found and code == executable, "Report executable differs from emit --emit lean")
+    proof, found, rest = rest.partition(_REPORT_OMITTED)
+    _require(found and proof.strip(), "Missing arena proof module")
+    omitted, found, rest = rest.partition(_REPORT_TOTALITY)
+    names = ["$block_%s_%d" % (_ARENA_TABLE, i) for i in range(_ARENA_BLOCKS)] + [_ARENA_TABLE]
+    _require(found and omitted.splitlines() == ["Vesper." + name for name in names], "Unexpected omissions in arena report")
+    totality, found, contracts = rest.partition(_REPORT_CONTRACTS)
+    _require(found and not contracts.strip(), "Unexpected arena contract obligations")
+    non_total = [row for row in totality.splitlines() if not row.endswith(": total")]
+    _require(non_total == [_ARENA_TABLE + ": fuel"], "Unexpected arena totality entries")
+    original = _arena_definitions(code)
+    audited = _arena_definitions(proof)
+    _require(all([name in original and name + _ARENA_FUEL in audited for name in names]), "Missing table CFG companion")
+    _require(audited == {k: v for k, v in original.items() if k not in names}, "Changed arena proof definitions")
+    return proof
 
 def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
     if spec.source == FISSION_SOURCE:
@@ -310,6 +356,14 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
         # If optimization changes it, require a separate correspondence proof.
         original = capture(ctx, tool, argv + ["--no-opt"], directory)
         _require(original == generated, "The original arena extraction differs from the audited module")
+        report_args = (["run", "--dir", ".", vesper] if wasmtime else []) + ["emit", "--emit", "lean-report", source]
+        report = capture(ctx, tool, report_args, directory)
+        unoptimized = capture(ctx, tool, report_args + ["--no-opt"], directory)
+        _require(report == unoptimized, "Arena extraction reports differ after optimization")
+        generated = _arena_proof_report(report, generated)
+        # The total proof module alone cannot detect a changed executable
+        # loop body. Bind the entire report to both bootstrap generations.
+        ctx.std.fs.write(artifacts + "/" + _ARENA_REPORT, report)
         source = ctx.std.fs.read_to_string(root + "/" + spec.source)
         return generated + "\n" + dynamic_arena_exports(ctx, root, vesper, artifacts, source, wasmtime)
     return generated
@@ -605,8 +659,29 @@ def _test_outline():
     error, _ = catch(_document, pdf)
     _require(error != None and "Unexpected chapters under" in str(error), "A chapter nested under the wrong part must fail")
 
+def _report_controls():
+    names = ["$block_%s_%d" % (_ARENA_TABLE, i) for i in range(_ARENA_BLOCKS)] + [_ARENA_TABLE]
+    code = "".join(["partial def «%s» := f\n" % name for name in names])
+    proof = "".join(["def «%s%s» := g\n" % (name, _ARENA_FUEL) for name in names])
+    executable = code + proof
+    omitted = "".join(["Vesper." + name + "\n" for name in names])
+    report = executable + _REPORT_PROOF + proof + _REPORT_OMITTED + omitted + _REPORT_TOTALITY + _ARENA_TABLE + ": fuel\n" + _REPORT_CONTRACTS
+    _require(_arena_proof_report(report, executable) == proof, "Unexpected report projection")
+    for mismatch in [
+        report + "missing contract\n",
+        report.replace(": fuel", ": partial"),
+        report.replace(_REPORT_PROOF, ""),
+        report.replace(_REPORT_TOTALITY, "Vesper.other\n" + _REPORT_TOTALITY),
+        report.replace(_REPORT_PROOF + proof, _REPORT_PROOF + proof.replace(":= g", ":= h")),
+        report.replace(_REPORT_PROOF + proof, _REPORT_PROOF + code),
+        report.replace(":= f", ":= h"),
+    ]:
+        error, _ = catch(_arena_proof_report, mismatch, executable)
+        _require(error != None, "Accepted altered arena report")
+
 def _test(ctx):
     _test_outline()
+    _report_controls()
     limit = AUDIT_THEOREM_LIMIT
     names = ["Example.item%d" % i for i in range(2 * limit + 1)]
     for size in [1, limit - 1, limit, limit + 1, 2 * limit, len(names)]:
@@ -627,6 +702,13 @@ def _test(ctx):
     error, _ = catch(validate_report, [theorem], mismatched, required)
     _require(error != None and "Expected kernel replay" in str(error), "Accepted a different audit schema")
     original_hashes = {"core": "a", "proof": "b"}
+    with_report = dict(original_hashes)
+    with_report[_ARENA_REPORT] = "c"
+    changed_report = dict(with_report)
+    changed_report[_ARENA_REPORT] = "d"
+    for observed in [original_hashes, changed_report]:
+        error, _ = catch(_check_inputs, with_report, observed)
+        _require(error != None and "Input mismatch" in str(error), "Accepted missing or changed arena report")
     _check_inputs(original_hashes, dict(original_hashes))
     for changed in [{"core": "a"}, {"core": "a", "proof": "c"}, {}]:
         error, _ = catch(_check_inputs, original_hashes, changed)
@@ -939,6 +1021,15 @@ _DEPENDENCIES = {
         _ARENA + "eligible_exact": ["Vesper.eligible_body", "Vesper.span_size"],
         _ARENA + "concrete_signature": [_ARENA + "signature_exact", _ARENA + "span_item_exact", _ARENA + "operation_at_exact", _ARENA + "parameter_at_exact", _ARENA + "word_type_exact", _ARENA + "u64_name_exact"],
         _ARENA + "concrete_handler": [_ARENA + "handler_exact", _ARENA + "pattern_kind_exact", _ARENA + "effect_at_exact"],
+        _ARENA + "clause_limit_exact": ["Vesper.clause_limit", "Vesper.arena_sites", "Vesper.read_arena_clause"],
+        _ARENA + "select_exact": ["Vesper.select_request", "Vesper.arena_handler", "Vesper.arena_call", "Vesper.arena_operators", _ARENA + "clause_at_exact", "Vesper.clause_limit", "Vesper.arena_request"],
+        _ARENA + "selected_install": [_ARENA + "select_exact", _ARENA + "call_exact", _ARENA + "decoded_install"],
+        _ARENA + "selected_source": [_ARENA + "select_exact", _ARENA + "clause_limit_exact", _ARENA + "checked_install", _ARENA + "check_exact", _ARENA + "install_exact"],
+        _ARENA + "successful_install": [_ARENA + "install_exactly", _ARENA + "commit_typed", _ARENA + "install_exact", _ARENA + "check_exact"],
+        _ARENA + "fresh_edges": [_ARENA + "stage_exact", _ARENA + "staged_exact", _ARENA + "fresh_node", _ARENA + "indexWord_exact"],
+        _ARENA + "word_frame": ["Vesper.stored_word", "Vesper.node_at"],
+        _ARENA + "published_reads": [_ARENA + "fresh_edges", _ARENA + "word_frame", _ARENA + "successful_install", _ARENA + "stage_result_exact", _ARENA + "tail_at_exact"],
+        _ARENA + "emitted_rewrite": [_ARENA + "selected_source", _ARENA + "successful_install", _ARENA + "published_reads", _ARENA + "dispatched_bump", _ARENA + "linked_dispatch", _ARENA + "emitted_fusion", _ARENA + "space_exact", _ARENA + "node_at_exact"],
         _ARENA + "binding_exact": ["Vesper.arena_binding", _ARENA + "index_widen"],
         _ARENA + "argument_exact": ["Vesper.arena_argument", _ARENA + "index_widen"],
         _ARENA + "scan_rows": ["Vesper.arena_scan", "Vesper.arena_declaration", _ARENA + "declarationRows", _ARENA + "scan"],
@@ -1052,6 +1143,30 @@ _DEPENDENCIES = {
         ],
         _ARENA + "typed_operand_source": [
             _ARENA + "typed_operand", _ARENA + "complete_table", _ARENA + "row_raw_iff",
+        ],
+        _ARENA + "table_loop_exact": [
+            "Vesper.$block_checked_type_rows_1$fuel", "Vesper.$block_checked_type_rows_2$fuel",
+            "Vesper.$block_checked_type_rows_3$fuel", "Vesper.$block_checked_type_rows_4$fuel._f",
+            "Vesper.append_type_row", _ARENA + "appended", _ARENA + "finished",
+        ],
+        _ARENA + "checked_type_rows_exact": [
+            "Vesper.checked_type_rows$fuel", "Vesper.$block_checked_type_rows_0$fuel",
+            _ARENA + "table_loop_exact", _ARENA + "rowCount",
+        ],
+        _ARENA + "table_build_exact": [
+            _ARENA + "TableBuild", _ARENA + "appended", _ARENA + "append_type_exact",
+        ],
+        _ARENA + "appended_size": [_ARENA + "appended", _ARENA + "append_type_exact"],
+        _ARENA + "counted_rows": [_ARENA + "rowCount"],
+        _ARENA + "checked_rows_count": [
+            _ARENA + "checked_type_rows_exact", _ARENA + "counted_rows", _ARENA + "appended_size",
+        ],
+        _ARENA + "checked_rows_iff": [
+            _ARENA + "checked_type_rows_exact", _ARENA + "counted_rows", _ARENA + "table_build_exact",
+            _ARENA + "complete_table", _ARENA + "table_ready_iff",
+        ],
+        _ARENA + "checked_lookup_iff": [
+            _ARENA + "checked_rows_iff", _ARENA + "type_code_source", "Vesper.type_code", _ARENA + "RawSpan",
         ],
         _ARENA + "stored_word_exact": [
             _ARENA + "StoredWord", _ARENA + "checked_word_exact",
@@ -1309,6 +1424,33 @@ _DEPENDENCIES = {
     },
     "CutCorrespondence": {
         _CUT + "comparisons": ["Vesper.cut_edges"],
+        _CUT + "emitted_before": ["Vesper.named_ends_before", _CUT + "EndBefore"],
+        _CUT + "emitted_same": ["Vesper.same_named_interval", _CUT + "SameRange"],
+        _CUT + "emitted_range": ["Vesper.is_range_step", _CUT + "RangeStep"],
+        _CUT + "emitted_projection": [
+            "Vesper.project", "Vesper.is_range_step", "Vesper.named_ends_before", "Vesper.same_named_interval",
+        ],
+        _CUT + "endpoint_sound": [_CUT + "loan_order", _CUT + "endpointOrder"],
+        _CUT + "before_sound": [_CUT + "endpoint_sound", _CUT + "emitted_before"],
+        _CUT + "same_sound": [_CUT + "emitted_same", _CUT + "Represents"],
+        _CUT + "emitted_composition": ["Vesper.compose_projection", "Vesper.LoanStep.kind"],
+        _CUT + "paths_disjoint": [
+            _CUT + "emitted_projection", _CUT + "before_sound", _CUT + "same_sound", _CUT + "emitted_range",
+            _CUT + "Selects",
+        ],
+        _CUT + "compose_selected": [_CUT + "emitted_composition", _CUT + "Selects"],
+        _CUT + "selected_prefix": [_CUT + "Selects"],
+        _CUT + "push_selected": [_CUT + "compose_selected", _CUT + "selected_prefix", _CUT + "pushProjection"],
+        _CUT + "normalize_selected": [_CUT + "push_selected"],
+        _CUT + "located_unique": [_CUT + "Located", _CUT + "Frame.increasing", _CUT + "Frame.unique"],
+        _CUT + "projected_bytes": [
+            _CUT + "normalize_selected", _CUT + "paths_disjoint", _CUT + "located_unique", _CUT + "Granted",
+            "Vesper.project", "Vesper.compose_projection",
+        ],
+        _CUT + "projected_serializable": [
+            _CUT + "projected_bytes", "Vesper.ScopedMemory.serializable", "Vesper.new_order",
+            "Vesper.follow_cut",
+        ],
         _CUT + "both_truths": ["Vesper.both_tests"],
         _CUT + "continuation": ["Vesper.remaining_arm"],
         _CUT + "guard_valid": [_CUT + "comparisons", _CUT + "both_truths"],
@@ -1472,6 +1614,15 @@ _DEPENDENCIES = {
             _MODAL + "escrow_lookup_exact", _MODAL + "escrow_receiver", _MODAL + "escrow_overlap_exact",
         ],
         _MODAL + "escrow_interval_overlap": ["Vesper.ranges_overlap"],
+        _MODAL + "escrow_origin_exact": [
+            "Vesper.matching_origin", "Vesper.ViewOrigin.result", "Vesper.ViewOrigin.place",
+        ],
+        _MODAL + "escrow_branch_exact": [
+            _MODAL + "last_match_exact", _MODAL + "escrow_origin_exact", _MODAL + "branchOverlap",
+        ],
+        _MODAL + "escrow_all_origins": [
+            _MODAL + "escrow_branch_exact", _MODAL + "escrow_disjoint_access",
+        ],
         _MODAL + "local_hit_exact": ["Vesper.local_hit", "Vesper.Local.name", _MODAL + "row_matches_exact"],
         _MODAL + "innermost": [_MODAL + "last_match_exact", _MODAL + "local_hit_exact"],
         _MODAL + "may_resolve_free": [_MODAL + "innermost", "Vesper.local_hit", "Vesper.last_match"],
@@ -1602,6 +1753,7 @@ def _standalone_audit(ctx, root, audits, lean, cli, wasmtime, native = None):
         _native_audit(ctx, root, work, audits, lean, native)
         audit_artifacts(ctx, lean, work, audits.keys())
     hashes = {spec.module: _file_hash(ctx, work + "/" + spec.module + ".lean") for spec in _GENERATED.values()}
+    hashes[_ARENA_REPORT] = _file_hash(ctx, work + "/" + _ARENA_REPORT)
     return {
         "theorems": len(axioms), "axioms": axioms, "extraction_sha256": hashes,
         "cli_sha256": _file_hash(ctx, cli), "auditor_sha256": _file_hash(ctx, work + "/Audit.lean"),
@@ -1784,6 +1936,8 @@ def _bootstrap_evidence(ctx):
         ctx.std.fs.write(path, supplied)
         extracted[spec.module] = _file_hash(ctx, path)
         hashes[spec.module + ".lean"] = extracted[spec.module]
+    extracted[_ARENA_REPORT] = _file_hash(ctx, chain + "/" + _ARENA_REPORT)
+    hashes[_ARENA_REPORT] = extracted[_ARENA_REPORT]
     _check_inputs(replay["extraction_sha256"], extracted)
     for key, path in inputs.items():
         _require(hashes[key] == _file_hash(ctx, path), "Changed extractor input: " + key)
