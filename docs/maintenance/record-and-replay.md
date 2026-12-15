@@ -151,9 +151,10 @@ so a test per function, as `vesper-span`, `vesper-bench` and `vesper-kinetic` ha
 that): it makes every plain call, and every session on fresh handles, and holds each function
 to its floor. A word layout comes from the
 declarations and is checked against the binding's `WORDS` assertions. It lists every function
-it does not replay in the file header and on stderr: `inout` struct values that are no
-session handle (`NdCursor`), `Option` of a struct, `i32` and other widths, arrays, other
-effects. `trim` cuts every session to its first 150 rows (a prefix of a session is a session;
+it does not replay in the file header and on stderr: `Option` of a struct as an argument,
+widths other than `i32`, `i64` and the unsigned ones, arrays, other effects. An `inout` copy
+struct (serde's `NdCursor`) is passed and its words after the call compared; an `Option` of a
+struct result is its tag then the struct, a `None` padded with zero words. `trim` cuts every session to its first 150 rows (a prefix of a session is a session;
 `trim <in> <out> <cap> [max row bytes] [session rows] [max session bytes]`) and keeps the
 cheapest sessions that between them call every function and fail in every way a call fails
 (fabric sessions of the silicon tests run to 450,000 rows); a failing plain row is kept for each
@@ -166,7 +167,7 @@ Measured:
 | `vesper-span` | 10 | 8 | 1,555 | 8 of 8 pass | 3 of 3 caught |
 | `vesper-bench` | 40 | 38 | 499 (of 56,563) | 38 of 38 pass, 1.4 min | 2 of 2 caught |
 | `vesper-kinetic` | 76 | 46 | 495 (of 5.2 million) | 46 of 46 pass, 2.5 min | 1 of 1 caught |
-| `vesper-serde` | 40 | 27 | 419 (of 1.0 million), 186 in sessions | 1 test, 14 s, passes | 5 of 5 caught |
+| `vesper-serde` | 40 | 35 | 490 (of 1.8 million), 201 in sessions | 1 test, 31 s, passes | 5 of 5 caught |
 | `vesper-silicon` | 106 | 92 | 1,394 (of 1.9 million), 877 in sessions | 1 test, 26 s, passes | 6 of 6 caught |
 
 `vesper-bench` has `i64`, slices of structs and struct-payload enums; `vesper-kinetic` has
@@ -293,7 +294,7 @@ record is an owned handle (`&mut Book`, a `Q` or `R` result), a `repr::` mirror 
 (Whole tree, 62 port crates: 2,516 exports, 1,606 recordable, 29 crates entirely
 recordable.) The glue generator reads the same declarations, so it covers an export when the
 recorder does and its types are scalars, `Str`, slices, and structs and enums of those;
-`Option[T]`, `i32`, arrays and handles are listed as not replayed.
+arrays and handles by value are listed as not replayed.
 
 Sizing (measured on span, bench and kinetic): one record run per crate (minutes, plus a
 `trim`), one `vesper-glue` run (seconds), and 1 to 3 mutants written by hand; the replay
@@ -325,8 +326,7 @@ returned, so they pin behaviour rather than prove it.
 ## Not built yet
 
 - A recorder and replay for callbacks, `repr::` slices, and calls that join two sessions.
-- `Option` of a struct, `i32`, arrays and `inout` struct values that are no handle in the
-  glue generator (serde's `batch_*` take an `inout NdCursor`; `vspa_*` use `i32`).
+- Arrays and `Option` arguments in the glue generator.
 - A per-function row cap in the recorder (kinetic's raw recording is 856 MB before `trim`).
 - Recording the cli tests against the shipped Stage 2 compiler, and dropping the rows
   that do not replay (needs a Stage 2 `vesper`; this box had only the tag's).
