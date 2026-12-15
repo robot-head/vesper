@@ -890,9 +890,11 @@ impl Abi for vesper__aether_2kvm__userfaultfd__UffdRoute {
 
 const _: () = assert!(<HostRegion as Abi>::WORDS == 5);
 const _: () = assert!(<HostReport as Abi>::WORDS == 7);
+const _: () = assert!(<Option<u32> as Abi>::WORDS == 2);
 const _: () = assert!(<Option<u64> as Abi>::WORDS == 2);
 const _: () = assert!(<Result<(), u32> as Abi>::WORDS == 2);
 const _: () = assert!(<Result<(bool, bool), u32> as Abi>::WORDS == 3);
+const _: () = assert!(<Result<(i32, bool), vesper__aether_2kvm__snapshot__SnapshotError> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<(i32, vesper__aether_2kvm__userfaultfd__UffdRoute), vesper__aether_2kvm__userfaultfd__UffdError> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<(u64, u64), u32> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<(u64, u64), vesper__aether_2kvm__events__FaultError> as Abi>::WORDS == 3);
@@ -943,9 +945,11 @@ unsafe extern "C" {
     fn vesper_aether_kvm_host_resolve_page(result: *mut u64, fd: i64, dst: i64, granule: i64, action: *mut u64) -> i64;
     fn vesper_aether_kvm_host_snapshot_allocate(result: *mut u64, capacity: i64, huge: i64) -> i64;
     fn vesper_aether_kvm_host_snapshot_copy(base: i64, capacity: i64, index: i64, page: *mut u64) -> i64;
+    fn vesper_aether_kvm_host_snapshot_preferred(result: *mut u64, capacity: i64) -> i64;
     fn vesper_aether_kvm_host_snapshot_read(result: *mut u64, fd: i64, index: i64, page: *mut u64) -> i64;
     fn vesper_aether_kvm_host_snapshot_seal(result: *mut u64, fd: i64) -> i64;
     fn vesper_aether_kvm_host_snapshot_seals(result: *mut u64, fd: i64) -> i64;
+    fn vesper_aether_kvm_host_snapshot_try_write(result: *mut u64, fd: i64) -> i64;
     fn vesper_aether_kvm_host_snapshot_write(result: *mut u64, fd: i64, index: i64, page: *mut u64) -> i64;
     fn vesper_aether_kvm_host_stop_new(result: *mut u64) -> i64;
     fn vesper_aether_kvm_host_stop_notify(fd: i64) -> i64;
@@ -1120,6 +1124,16 @@ pub fn host_snapshot_copy(base: u64, capacity: u64, index: u64, page: &[u8]) -> 
     raw != 0
 }
 
+/// Calls `host_snapshot_preferred` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_snapshot_preferred`).
+pub fn host_snapshot_preferred(capacity: u64) -> Result<(i32, bool), vesper__aether_2kvm__snapshot__SnapshotError> {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_aether_kvm_host_snapshot_preferred` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_kvm_host_snapshot_preferred(result.as_mut_ptr(), capacity as i64) };
+    <Result<(i32, bool), vesper__aether_2kvm__snapshot__SnapshotError> as Abi>::get(&result[0..])
+}
+
 /// Calls `host_snapshot_read` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_snapshot_read`).
 pub fn host_snapshot_read(fd: i32, index: u64, page: &mut [u8]) -> Result<(), u32> {
     let mut result = [0u64; 2];
@@ -1148,6 +1162,16 @@ pub fn host_snapshot_seals(fd: i32) -> Result<u32, vesper__aether_2kvm__snapshot
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_aether_kvm_host_snapshot_seals(result.as_mut_ptr(), fd as i64) };
     <Result<u32, vesper__aether_2kvm__snapshot__SnapshotError> as Abi>::get(&result[0..])
+}
+
+/// Calls `host_snapshot_try_write` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_snapshot_try_write`).
+pub fn host_snapshot_try_write(fd: i32) -> Option<u32> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_aether_kvm_host_snapshot_try_write` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_kvm_host_snapshot_try_write(result.as_mut_ptr(), fd as i64) };
+    <Option<u32> as Abi>::get(&result[0..])
 }
 
 /// Calls `host_snapshot_write` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_snapshot_write`).
