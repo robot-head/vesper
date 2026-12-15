@@ -2,6 +2,46 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 plan decoder and repeated generic arguments (#7802)
+
+**Owner review requested** for §1, the matrix and both progress records.
+The composed CLIs from the default and a separate disk-backed Bazel build
+agreed (SHA-256 `63aaf9ac8b4e557037a5aca6655effeb4736bffd08aa46f707a40994c7ab9e97`).
+A temporary filesystem build produced a truncated Stage 2 module.
+Both disk builds completed successfully.
+
+```text
+bazel build //:cli_wasm //:vesper-port-builder.wasm
+cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- tail_arena stage2_modal --test-threads=2
+env WASMTIME_BIN=WASMTIME VESPER_CLI_WASM=CLI.wasm VESPER=VESPER cargo +1.100.0 test --locked -p vesper-cli-tests --test verify_extract_cli -- measured_callback_scan measured_record_scan measured_table_scan lent_callback_forwarding
+aspect manuscript test
+aspect ci check-automation-policy -- --base origin/main
+```
+
+All eight guest tests and four extraction controls passed. Coverage
+includes a missing capability whose zero fallback would otherwise match,
+a high-bit token in signed storage, changes to every plan opcode and
+payload, and shared generic restrictions in different argument positions.
+The typed install and plan proofs passed separate kernel replays on
+extracted definitions, including the linked allocator results and
+dependencies. They do not prove that the e-graph always finds a plan.
+
+The first chapter run reached the kernel helper's 128-theorem request
+limit for `ArenaCorrespondence`. The repaired caller checks the complete
+inventory and replays bounded batches with the same schema, dependency
+and axiom checks. Tests cover both sides of one and two full batches
+and reject missing or duplicate names. The integrated replay was
+restarted with the command below using the linked batch cleanup setup.
+No additional gaps are marked closed.
+
+```text
+env RUSTUP_TOOLCHAIN=1.100.0 VESPER_FIBER_ARTIFACTS=TARGET WAL_ARM_SYSROOT=SYSROOT CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=LINKER QEMU_AARCH64=QEMU TMPDIR=D aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER
+```
+
+The manuscript unit tests, automation policy, formatting, Clippy and
+Bazel package sync passed. Stage 2 lint exited successfully on all 60
+files, including 56 partial reports and 1,567 warnings in total.
+
 ## Chapter 1 typed rows and compiler fixed point (#7802)
 
 **Owner review requested** for Chapter 1, matrix, tracker and validation changes.
@@ -29,8 +69,10 @@ cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -
 env WASMTIME_BIN=WASMTIME VESPER_CLI_WASM=CLI.wasm VESPER=VESPER cargo +1.100.0 test --locked -p vesper-cli-tests --test verify_extract_cli -- lent_callback_forwarding_requires_a_resolved_borrow_and_no_escape measured_callback_scan_requires_a_guard_and_a_stable_callback measured_record_scan_checks_fields_modes_and_captures
 ```
 
-The seven guest gates and three extraction tests passed. The Chapter 1 run passed Lean and native replay of 510 citations. Its
-full artifact scan was running at this checkpoint. The matrix was read before adding the `stage_checked` citation. Its separate
+The seven guest gates and three extraction tests passed. At `9b968dbc9`
+the Chapter 1 run passed Lean and native replay of 510 citations and
+the complete artifact scan in 11m 31s. The matrix was read before
+adding the `stage_checked` citation. Its separate
 native replay passed over 3,121 declarations with only `propext`,
 `Classical.choice` and `Quot.sound`. The typed storage proof uses the
 complete production `ExprNode` and `Lit` declarations. It assumes the
@@ -94,6 +136,40 @@ successfully for 57 files, 53 reporting partial analysis. Of 1,562
 warnings, the 178 in the two additional files with warnings matched
 `origin/main` by rule, function (accounting for the helper rename) and
 message. No lint exclusions were added.
+
+## Chapter 1 linked batch cleanup (#7802)
+
+**Owner review requested** for Appendix A.1, the tracker and this entry.
+For `examples/continuation_fission_batch.ves`, the generated package and
+linked-image check are part of the Chapter 1 and publication audits. The
+single-file object emitter declined this entry. Compiling the same file as
+`src/main.ves` of a temporary Loom package reached the native library
+backend. The shipped compiler and composed CLI supplied identical Lean
+inputs for the fixed-address AArch64 executable. The proof reads the
+entry, instructions, global offset table, and resume and reap pointers.
+It requires disjoint stack, image and mailbox storage.
+
+The five `Fission` theorems replayed 1,251 declarations with only
+`propext`, `Classical.choice` and `Quot.sound`. The audit includes the
+linked calls, callee saves, final packet, delayed cleanup arguments,
+the Rust poll guard, and a counterexample obtained by replacing the
+resume return instruction. The poll theorem assumes an admitted packet
+already on the ring. These results cover the two cuts and the normal
+return of this export. A general lowering theorem remains open.
+
+Use the same Rust compiler to build and consume the two ABI libraries.
+The website job installs LLVM, LLD, GNU AArch64 GCC and QEMU. For a
+relocatable cross toolchain set `WAL_ARM_SYSROOT` and
+`CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER` to its sysroot and linker.
+With both artifact variables set, the gate also links the generated worker
+to the real Rust shard. All eight combinations of cut flags and completion
+order passed on x86-64 and QEMU AArch64, including inline cleanup, a
+pending reaper, duplicate and out-of-range reports, and single invocation.
+
+```text
+cargo +1.100.0 build --locked -p vesper-fiber-abi --lib --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --target-dir target
+env RUSTUP_TOOLCHAIN=1.100.0 VESPER_FIBER_ARTIFACTS=/absolute/path/to/target QEMU_AARCH64=/absolute/path/to/qemu-aarch64 aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER
+```
 
 ## Chapter 1 cancellation delivery and exit routing (#7802)
 
