@@ -4671,6 +4671,7 @@ unsafe extern "C" {
     fn vesper_nexus_wasm_call_kv(result: *mut u64, guest: *mut u64, export: *mut u64, args: *mut u64, budget: i64, low: i64, high: i64, messages: *mut u64) -> i64;
     fn vesper_nexus_wasm_cancel(h: *mut u64) -> i64;
     fn vesper_nexus_wasm_core(result: *mut u64, bytes: *mut u64, export: *mut u64, args: *mut u64, mem: *mut u64, budget: i64) -> i64;
+    fn vesper_nexus_wasm_core_text(text: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_destroy(result: *mut u64, h: *mut u64, id: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_dispatch(result: *mut u64, h: *mut u64, job: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_filter_metrics(result: *mut u64, h: *mut u64, tenant: i64, fail: *mut u64) -> i64;
@@ -4929,6 +4930,20 @@ pub fn wasm_core(bytes: &[u8], export: &str, args: &[u64], mem: &mut [u8], budge
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_str(export, |view_export| vesper_port_abi::with_slice(args, |view_args| vesper_port_abi::with_slice_mut(mem, |view_mem| unsafe { vesper_nexus_wasm_core(result.as_mut_ptr(), view_bytes, view_export, view_args, view_mem, budget as i64) }))));
     vesper_port_abi::mirror_from_words::<repr::WasmRun>(&result[0..])
+}
+
+/// Calls `wasm_core_text` of the Vesper library `nexus` (`vesper_nexus_wasm_core_text`).
+pub fn wasm_core_text(text: &[u8]) -> Result<Vec<u8>, u64> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wasm_core_text` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(text, |view_text| unsafe { vesper_nexus_wasm_core_text(view_text, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
+        1 => Err(<u64 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wasm_core_text"),
+    }
 }
 
 /// Calls `wasm_destroy` of the Vesper library `nexus` (`vesper_nexus_wasm_destroy`).
