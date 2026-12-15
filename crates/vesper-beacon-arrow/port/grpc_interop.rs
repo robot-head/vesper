@@ -72,6 +72,72 @@ fn open_call(settings: &[u8]) -> Call {
 }
 
 #[test]
+fn otap_admission_matches_receiver_statuses_and_deadlines() {
+    const WAIT_ADMISSION: u64 = 15;
+    const STATUS_TIMEOUT: u64 = 14;
+    const RESERVED: u64 = 0;
+    const CLOSED: u64 = 1;
+    const FULL: u64 = 2;
+    const TIMEOUT_NS: u64 = 100;
+    let mut client = Call::new(MAX_MESSAGE);
+    let mut server = Call::listen(MAX_MESSAGE);
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(client.feed(&server.drain()), OK);
+    assert_eq!(
+        client.start(HOST.as_bytes(), ARROW_LOGS_PATH.as_bytes()),
+        OK
+    );
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(server.reply(), OK);
+    let (mut id, mut code) = (0, 0);
+    for (batch_id, queue, error, status_code, message) in [
+        (0, RESERVED, "", 0, ""),
+        (-1, CLOSED, "", 14, "receiver closed"),
+        (BATCH_ID, FULL, "", 8, "receiver queue full"),
+        (i64::MIN, FULL, "invalid IPC", 3, "invalid IPC"),
+    ] {
+        let batch = BatchArrowRecords {
+            batch_id,
+            arrow_payloads: vec![],
+            headers: vec![],
+        };
+        assert_eq!(client.batch(&batch.encode_to_vec(), 1), OK);
+        assert_eq!(server.feed(&client.drain()), OK);
+        assert!(server.next());
+        assert_eq!(
+            client.wait_ack(TIMEOUT_NS - 1, TIMEOUT_NS, &mut id, &mut code),
+            WAIT_STATUS
+        );
+        assert_eq!(
+            client.wait_ack(TIMEOUT_NS, TIMEOUT_NS, &mut id, &mut code),
+            STATUS_TIMEOUT
+        );
+        if queue == FULL && error.is_empty() {
+            assert_eq!(
+                server.admission(batch_id, &[], FULL, TIMEOUT_NS - 1, TIMEOUT_NS),
+                WAIT_ADMISSION
+            );
+        }
+        assert_eq!(
+            server.admission(batch_id, error.as_bytes(), queue, TIMEOUT_NS, TIMEOUT_NS),
+            OK
+        );
+        assert_eq!(client.feed(&server.drain()), OK);
+        assert_eq!(client.wait_ack(0, 0, &mut id, &mut code), OK);
+        assert_eq!((id, code), (batch_id as u64, status_code as u64));
+        let expected = BatchStatus {
+            batch_id,
+            status_code,
+            status_message: message.into(),
+        };
+        assert_eq!(
+            client.as_ref().message().as_slice(),
+            expected.encode_to_vec()
+        );
+    }
+}
+
+#[test]
 fn otap_window_correlates_statuses_and_releases_credit() {
     const WINDOW: u64 = 3;
     let mut client = Call::new(MAX_MESSAGE);

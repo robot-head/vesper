@@ -2,7 +2,8 @@
 // owner supplies authenticated TLS plaintext (ALPN h2). All HTTP/2,
 // HPACK and message boundaries are independent of TCP read boundaries.
 use @vesper/beacon-arrow::{
-    otap_frame_header_encode, otap_frame_header_parse, otap_pb_scan_batch, otap_pb_scan_status
+    otap_frame_header_encode, otap_frame_header_parse, otap_pb_scan_batch, otap_pb_scan_status,
+    otap_pb_status_len, otap_pb_status_into
 };
 use @vesper/beacon-arrow::transport::{FRAME_HEADER_BYTES, FRAME_COMPRESSED, FLAG_COMPRESSED};
 use @vesper/flux-compression::CompressionError;
@@ -119,6 +120,17 @@ pub const WAIT_STATUS: u64 = 10;
 pub const DUPLICATE_BATCH: u64 = 11;
 pub const UNEXPECTED_STATUS: u64 = 12;
 pub const STREAM_CLOSED: u64 = 13;
+pub const STATUS_TIMEOUT: u64 = 14;
+pub const WAIT_ADMISSION: u64 = 15;
+pub const RESERVED: u64 = 0;
+pub const CLOSED: u64 = 1;
+pub const FULL: u64 = 2;
+const ACCEPTED: i64 = 0;
+const INVALID_ARGUMENT: i64 = 3;
+const RESOURCE_EXHAUSTED: i64 = 8;
+const UNAVAILABLE: i64 = 14;
+const CLOSED_MESSAGE: Str = "receiver closed";
+const FULL_MESSAGE: Str = "receiver queue full";
 
 pub struct Call {
     pending: ChunkSeq[u64],
@@ -486,6 +498,66 @@ pub fn call_ack(inout c: Call, inout id: u64, inout code: u64) -> u64 {
         }
     }
     UNEXPECTED_STATUS
+}
+
+// Elapsed time is measured from the start of this receive attempt.
+// Check buffered statuses first, including when the timeout is zero.
+pub fn call_wait_ack(
+    inout c: Call,
+    elapsed_ns: u64,
+    timeout_ns: u64,
+    inout id: u64,
+    inout code: u64
+) -> u64 {
+    let result = call_ack(inout c, inout id, inout code);
+    if result == WAIT_STATUS && elapsed_ns >= timeout_ns {
+        return STATUS_TIMEOUT;
+    }
+    result
+}
+
+fn send_status(inout c: Call, id: i64, code: i64, in message: Slice[u8]) -> u64 {
+    let n = otap_pb_status_len(id, code, message.len());
+    if n > c.max_message {
+        return OVER_LIMIT;
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(n, 0);
+    if otap_pb_status_into(id, code, in message, inout bytes.as_slice_mut()) != n {
+        return BAD_MESSAGE;
+    }
+    call_send(inout c, in bytes.as_slice(), false)
+}
+
+// The sink owner reports whether it reserved a slot, is still waiting,
+// or has closed. A decode failure takes precedence over admission.
+pub fn call_admission(
+    inout c: Call,
+    id: i64,
+    in decode_error: Slice[u8],
+    queue_state: u64,
+    elapsed_ns: u64,
+    timeout_ns: u64
+) -> u64 {
+    if !c.server || !c.reply_started || c.half_closed || c.error != OK {
+        return BAD_STATE;
+    }
+    if !decode_error.is_empty() {
+        return send_status(inout c, id, INVALID_ARGUMENT, in decode_error);
+    }
+    if queue_state == RESERVED {
+        return send_status(inout c, id, ACCEPTED, in decode_error);
+    }
+    if queue_state == CLOSED {
+        return send_status(inout c, id, UNAVAILABLE, in CLOSED_MESSAGE.as_bytes());
+    }
+    if queue_state != FULL {
+        return BAD_STATE;
+    }
+    if elapsed_ns < timeout_ns {
+        return WAIT_ADMISSION;
+    }
+    send_status(inout c, id, RESOURCE_EXHAUSTED, in FULL_MESSAGE.as_bytes())
 }
 
 // Drain control traffic even with both DATA windows closed. SETTINGS
