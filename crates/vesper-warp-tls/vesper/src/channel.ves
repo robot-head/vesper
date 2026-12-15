@@ -39,7 +39,8 @@ pub copy enum ChannelError {
     ChannelPhase,
     ChannelIds,
     ChannelSize,
-    ChannelQueue
+    ChannelQueue,
+    ChannelVersion
 }
 
 pub copy enum Progress {
@@ -67,6 +68,8 @@ pub struct Channel {
     peer: ChunkSeq[u8],
     token: ChunkSeq[u8],
     sent_ns: u64,
+    deferred: ChunkSeq[Deferred],
+    pending: ChunkSeq[u8],
     retry_offset: u64,
     requested: u64,
     retry_cipher: Cipher,
@@ -245,6 +248,8 @@ fn channel_init(
         peer: copy_id(in original),
         token: ChunkSeq::new[u8](),
         sent_ns: NEVER,
+        deferred: ChunkSeq::new[Deferred](),
+        pending: ChunkSeq::new[u8](),
         retry_offset: 0,
         requested: 0,
         retry_cipher: tls.cipher,
@@ -546,8 +551,6 @@ fn packet(
             install(inout c, in tls);
         }
     } else {
-        // A Handshake packet reordered ahead of ServerHello can be
-        // discarded. The sender's normal loss timer will retransmit it.
         if !c.installed || c.path.handshake.retired {
             return;
         }
@@ -608,6 +611,157 @@ fn packet_error(error: SpaceError) eff [Fail[SpaceError]] {
     }
 }
 
+fn checked(
+    inout c: Channel,
+    inout tls: QuicTls,
+    initial: bool,
+    in destination: Slice[u8],
+    in peer: Slice[u8],
+    inout bytes: Slice[u8],
+    now_ns: u64
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[ReceiveError],
+    Fail[FrameErr],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ChannelError]
+] {
+    // A duplicate long packet may precede new packets in this
+    // datagram. Skip only its own bytes and keep processing.
+    let issue = handle Fail[SpaceError] in {
+        let handshake_problem = handle Fail[HandshakeError] in {
+            let wire_problem = handle Fail[WireError] in {
+                packet(inout c, inout tls, initial, in destination, in peer, inout bytes, now_ns);
+                Option::None[WireError]()
+            } with {
+                return v => v,
+                raise(e, _) => Option::Some(e),
+            };
+            self::closing::wire_failure(inout c, wire_problem);
+            Option::None[HandshakeError]()
+        } with {
+            return v => v,
+            raise(e, _) => Option::Some(e),
+        };
+        self::closing::tls_failure(inout c, handshake_problem);
+        Option::None[SpaceError]()
+    } with {
+        return value => value,
+        raise(error, _) => Option::Some(error),
+    };
+    match issue {
+        Option::Some(error) => packet_error(error),
+        Option::None => {},
+    }
+}
+
+// A client may receive a Handshake packet before the Initial that
+// supplies the server key share. Retain only bounded ciphertext until
+// the Initial authenticates the peer ID and installs Handshake keys.
+const MAX_DEFERRED: u64 = 8;
+
+copy struct Deferred {
+    start: u64,
+    end: u64,
+    scid_start: u64,
+    scid_end: u64
+}
+
+fn hold(inout c: Channel, in bytes: Slice[u8], scid_start: u64, scid_len: u64) {
+    if c.deferred.len() >= MAX_DEFERRED || bytes.len() > c.path.recovery.cc.max_datagram {
+        return;
+    }
+    for i in 0..c.deferred.len() {
+        match c.deferred.try_get(i) {
+            Option::Some(span) => {
+                if c.pending[span.start..span.end].eq(in bytes) {
+                    return;
+                }
+            },
+            Option::None => return,
+        }
+    }
+    let start = c.pending.len();
+    c.pending.extend(in bytes);
+    c.deferred.push(Deferred {
+        start,
+        end: c.pending.len(),
+        scid_start: start +% scid_start,
+        scid_end: start +% scid_start +% scid_len
+    });
+}
+
+fn replay(
+    inout c: Channel,
+    inout tls: QuicTls,
+    now_ns: u64
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[ReceiveError],
+    Fail[FrameErr],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ChannelError]
+] {
+    if !c.installed || c.pending.try_get(0) == Option::None {
+        return;
+    }
+    let mut bytes = replace(inout c.pending, ChunkSeq::new[u8]());
+    let spans = replace(inout c.deferred, ChunkSeq::new[Deferred]());
+    let peer = copy_id(in c.peer.as_slice());
+    let local = copy_id(in c.source.as_slice());
+    for i in 0..spans.len() {
+        let span = match spans.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => return,
+        };
+        if !bytes[span.scid_start..span.scid_end].eq(in peer.as_slice()) {
+            continue;
+        }
+        // Unauthenticated packets in the queue must not prevent valid
+        // ones from being opened. Preserve local and authenticated errors.
+        let issue = handle Fail[WcErr] in {
+            checked(
+                inout c,
+                inout tls,
+                false,
+                in local.as_slice(),
+                in peer.as_slice(),
+                inout bytes[span.start..span.end],
+                now_ns
+            );
+            Option::None[WcErr]()
+        } with {
+            return value => value,
+            raise(err, _) => Option::Some(err),
+        };
+        match issue {
+            Option::Some(WcErr::AuthenticationFailed) | Option::None => {},
+            Option::Some(err) => replay_error(err),
+        }
+        if c.progress == Progress::ChannelFailed {
+            return;
+        }
+    }
+}
+
+fn replay_error(error: WcErr) eff [Fail[WcErr]] {
+    Fail::raise(error);
+}
+
 pub fn channel_receive(
     inout c: Channel,
     inout tls: QuicTls,
@@ -655,11 +809,31 @@ pub fn channel_receive(
                 let keys = crypto_path_retry(inout c.path, in datagram, now_ns);
                 discard_traffic(inout c.secrets);
                 c.secrets = keys;
+                c.deferred = ChunkSeq::new[Deferred]();
+                c.pending = ChunkSeq::new[u8]();
                 c.peer = copy_id(in c.path.retry_scid.as_slice());
                 c.token = copy_id(in c.path.retry_token.as_slice());
                 return datagram.len();
             },
-            _ => return Fail::raise(ChannelError::ChannelPhase),
+            Parsed::VersionNegotiation { dcid, versions, .. } => {
+                // RFC 9000 §6.2. Only an untouched client can terminate
+                // on a negotiation response for its own connection ID.
+                if at == 0
+                    && !tls.server
+                    && !c.opened
+                    && !c.path.retried
+                    && c.progress == Progress::PollHandshake
+                    && datagram[dcid.start..dcid.start +% dcid.len].eq(in c.source.as_slice())
+                    && !self::admission::lists_v1(in datagram, versions)
+                {
+                    c.progress = Progress::ChannelFailed;
+                    c.failure.phase = ConnectionPhase::Terminated;
+                    discard_traffic(inout c.secrets);
+                    self::quic_tls_close(inout tls);
+                    Fail::raise(ChannelError::ChannelVersion);
+                }
+                return datagram.len();
+            },
         };
         if h.packet_type == PktType::OneRtt {
             break;
@@ -679,40 +853,25 @@ pub fn channel_receive(
         let end = at +% h.packet_end;
         let destination = copy_id(in datagram[d..d +% h.dcid.len]);
         let peer = copy_id(in datagram[s..s +% h.scid.len]);
-        // A duplicate long packet may precede new packets in this
-        // datagram. Skip only its own bytes and keep processing.
-        let issue = handle Fail[SpaceError] in {
-            let handshake_problem = handle Fail[HandshakeError] in {
-                let wire_problem = handle Fail[WireError] in {
-                    packet(
-                        inout c,
-                        inout tls,
-                        initial,
-                        in destination.as_slice(),
-                        in peer.as_slice(),
-                        inout datagram[at..end],
-                        now_ns
-                    );
-                    Option::None[WireError]()
-                } with {
-                    return v => v,
-                    raise(e, _) => Option::Some(e),
-                };
-                self::closing::wire_failure(inout c, wire_problem);
-                Option::None[HandshakeError]()
-            } with {
-                return v => v,
-                raise(e, _) => Option::Some(e),
-            };
-            self::closing::tls_failure(inout c, handshake_problem);
-            Option::None[SpaceError]()
-        } with {
-            return value => value,
-            raise(error, _) => Option::Some(error),
-        };
-        match issue {
-            Option::Some(error) => packet_error(error),
-            Option::None => {},
+        if !initial && !c.installed && !tls.server && c.progress == Progress::PollHandshake {
+            if destination.as_slice().eq(in c.source.as_slice())
+                && (!c.opened || peer.as_slice().eq(in c.peer.as_slice()))
+            {
+                hold(inout c, in datagram[at..end], h.scid.start, h.scid.len);
+            }
+        } else {
+            checked(
+                inout c,
+                inout tls,
+                initial,
+                in destination.as_slice(),
+                in peer.as_slice(),
+                inout datagram[at..end],
+                now_ns
+            );
+            if initial {
+                replay(inout c, inout tls, now_ns);
+            }
         }
         at = end;
         if c.progress == Progress::ChannelFailed && c.failure.phase != ConnectionPhase::Closing {
@@ -766,8 +925,15 @@ pub fn channel_begin_retry(
 pub fn channel_finish_retry(
     inout c: Channel,
     inout tls: QuicTls,
-    sink pending: RetryKey
+    sink pending: RetryKey,
+    now_ns: u64
 ) eff [
+    Fail[WcErr],
+    Fail[ReceiveError],
+    Fail[FrameErr],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[RecoveryError],
     Ffi[Crypto],
     Fail[CryptoError],
     Fail[WireError],
@@ -783,6 +949,7 @@ pub fn channel_finish_retry(
     finish(inout tls, sink pending, in c.initial.frames.crypto[c.retry_offset..end]);
     install(inout c, in tls);
     c.progress = Progress::PollHandshake;
+    replay(inout c, inout tls, now_ns);
 }
 
 // The host lends the same initially empty slot for the entire client
@@ -820,7 +987,7 @@ pub fn channel_receive_client(
         } else if c.progress == Progress::RetryReady {
             let pending = restore(c.held_group, in slot, inout c.held_kem);
             c.held_group = 0;
-            channel_finish_retry(inout c, inout tls, sink pending);
+            channel_finish_retry(inout c, inout tls, sink pending, now_ns);
         } else {
             break;
         }

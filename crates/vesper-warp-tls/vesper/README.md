@@ -58,6 +58,12 @@ discard, `recovery_inherit` carries the model into an application recovery
 instance with the same MTU. The scheduled Prism endpoint automatically
 performs this handoff.
 
+- Before server admission, call `admission::admit_version` with the
+  incoming datagram and a response buffer. Send a nonempty result
+  directly to its source and skip connection allocation. The client
+  ignores Version Negotiation after a Retry or authenticated response,
+  or when the list includes v1. A matching response without v1 returns
+  `ChannelVersion` and terminates the handshake silently.
 - Feed each datagram to `channel_receive`. It authenticates long-header
   packets, learns the peer source ID, validates client-side QUIC Retry
   and returns the number of bytes consumed. It discards repeated Retry
@@ -66,6 +72,10 @@ performs this handoff.
   short-header packet for the application path. Low-level receive calls
   report replay-window misses through `SpaceError::Tracking`. Use
   `stale_packet` to distinguish them from other receive errors.
+  The client can hold up to eight distinct Handshake packets of at most
+  one MTU each before ServerHello. It authenticates them after key
+  installation, dropping duplicates and failed tags. Excess packets
+  rely on normal retransmission. An accepted Retry clears the queue.
 - At `AcceptClient`, call `channel_accept` with the local transport
   parameters, ALPN, certificate chain, signature scheme and signing key.
   To use server preferences instead of a fixed cipher and ALPN,
@@ -117,8 +127,8 @@ NEW_TOKEN with `channel_use_token` before its first send.
 If the server sends TLS HelloRetryRequest, `channel_receive` stops at
 `RetryRequested`. Call `channel_begin_retry` to queue the second
 ClientHello. Hold its linear key while servicing the normal timer and
-packet loop. Consume the key at `RetryReady` with `channel_finish_retry`
-or on abandonment with `retry::abandon`. Feed any coalesced suffix
+packet loop. Consume the key at `RetryReady` with `channel_finish_retry`,
+supplying the current time for any buffered packets, or on abandonment with `retry::abandon`. Feed any coalesced suffix
 through `channel_receive` after installing the new keys.
 
 Hosts using export ABI v4 can instead drive the client with
