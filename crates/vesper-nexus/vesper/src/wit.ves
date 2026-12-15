@@ -12,8 +12,10 @@ pub const MAX_ITEMS: u64 = 4096;
 const MAX_TOKENS: u64 = 131072;
 const MAX_IDENT: u64 = 256;
 const MAX_SCOPES: u64 = 256;
-const IDENT: u8 = 1;
+pub const IDENT: u8 = 1;
 const NUMBER: u8 = 2;
+const KEYWORD: u8 = 3;
+const RESERVED: Str = "use type func u8 u16 u32 u64 s8 s16 s32 s64 f32 f64 char resource own borrow record flags variant enum bool string option result future stream error-context list map as from static interface tuple world import export package constructor include with async";
 const END: u8 = 0;
 pub const SPACE: u8 = 32;
 pub const LF: u8 = 10;
@@ -84,9 +86,16 @@ pub copy struct Scope {
     members: Cursor
 }
 
+pub copy struct Version {
+    major: u64,
+    minor: u64,
+    patch: u64
+}
+
 pub struct Document {
     package: ChunkSeq[u8],
     version: ChunkSeq[u8],
+    release: Version,
     tokens: ChunkSeq[Token],
     items: ChunkSeq[Member],
     scopes: ChunkSeq[Scope],
@@ -170,6 +179,29 @@ fn trivia(in b: Slice[u8], inout pos: u64) -> Cursor eff [Fail[u64]] {
     Cursor { pos: start, end: pos }
 }
 
+pub fn contains(in choices: Str, in word: Slice[u8]) -> bool {
+    let b = choices.as_bytes();
+    let mut start: u64 = 0;
+    for i in 0..(b.len() +% 1) {
+        if b.try_get(i).unwrap_or(SPACE) == SPACE {
+            if i -% start == word.len() {
+                let mut equal = true;
+                for j in 0..word.len() {
+                    if b.try_get(start +% j) != word.try_get(j) {
+                        equal = false;
+                        break;
+                    }
+                }
+                if equal {
+                    return true;
+                }
+            }
+            start = i +% 1;
+        }
+    }
+    false
+}
+
 fn lex(in b: Slice[u8]) -> ChunkSeq[Token] eff [Fail[u64]] {
     if b.len() > MAX_BINARY {
         return Fail::raise(TOO_LARGE);
@@ -217,13 +249,16 @@ fn lex(in b: Slice[u8]) -> ChunkSeq[Token] eff [Fail[u64]] {
             if pos -% start > MAX_IDENT {
                 return Fail::raise(TOO_LARGE);
             }
+            if first != PERCENT && contains(in RESERVED, in b[start..pos]) {
+                kind = KEYWORD;
+            }
         } else if digit(first) {
             kind = NUMBER;
             while digit(b.try_get(pos).unwrap_or(END)) {
                 pos = pos +% 1;
             }
         } else {
-            check(first != END && first != IDENT && first != NUMBER);
+            check(first != END && first != IDENT && first != NUMBER && first != KEYWORD);
             pos = pos +% 1;
         }
         if tokens.len() >= MAX_TOKENS {
@@ -262,6 +297,20 @@ pub fn ident(in doc: Document, inout c: Cursor) -> Cursor eff [Fail[u64]] {
     let t = token(in doc, c);
     expect(in doc, inout c, IDENT);
     t.text
+}
+
+fn keyword(in doc: Document, inout c: Cursor) -> Cursor eff [Fail[u64]] {
+    let t = token(in doc, c);
+    expect(in doc, inout c, KEYWORD);
+    t.text
+}
+
+pub fn type_name(in doc: Document, inout c: Cursor) -> Cursor eff [Fail[u64]] {
+    let t = token(in doc, c);
+    if eat(in doc, inout c, KEYWORD) {
+        return t.text;
+    }
+    ident(in doc, inout c)
 }
 
 fn until(in doc: Document, inout c: Cursor, kind: u8) -> Cursor eff [Fail[u64]] {
@@ -316,10 +365,10 @@ fn operation(in b: Slice[u8], inout doc: Document, inout c: Cursor, m: Member) e
     let mut op = m;
     if op.kind != CONSTRUCTOR {
         expect(in doc, inout c, COLON);
-        let mut key = ident(in doc, inout c);
+        let mut key = keyword(in doc, inout c);
         if op.kind == METHOD && named(in b, key, in "static") {
             op.kind = STATIC;
-            key = ident(in doc, inout c);
+            key = keyword(in doc, inout c);
         }
         if named(in b, key, in "async") || named(in b, key, in "interface") {
             Fail::raise(UNSUPPORTED);
@@ -340,33 +389,52 @@ fn resource(in b: Slice[u8], inout doc: Document, inout c: Cursor, m: Member) ef
         if eat(in doc, inout c, RBRACE) {
             break;
         }
+        let docs = token(in doc, c).docs;
+        let keep = attributes(in b, in doc, inout c);
         let first = token(in doc, c);
-        let name = ident(in doc, inout c);
-        let kind = if named(in b, name, in "constructor") {
+        let name = first.text;
+        let kind = if eat(in doc, inout c, KEYWORD) {
+            check(named(in b, name, in "constructor"));
             CONSTRUCTOR
         } else {
+            expect(in doc, inout c, IDENT);
             METHOD
         };
+        let start = doc.items.len();
         operation(
             in b,
             inout doc,
             inout c,
-            Member { owner: m.owner, kind, name, prefix: m.name, docs: first.docs, body: empty() }
+            Member { owner: m.owner, kind, name, prefix: m.name, docs, body: empty() }
         );
+        if !keep {
+            discard(inout doc, start);
+        }
     }
 }
 
-fn member(in b: Slice[u8], inout doc: Document, inout c: Cursor, world: bool) eff [Fail[u64]] {
+fn member(
+    in b: Slice[u8],
+    inout doc: Document,
+    inout c: Cursor,
+    world: bool,
+    docs: Cursor
+) eff [Fail[u64]] {
     let first = token(in doc, c);
-    let key = ident(in doc, inout c);
+    let key = first.text;
     let mut m = Member {
         owner: doc.scopes.len(),
         kind: FUNCTION,
         name: key,
         prefix: empty(),
-        docs: first.docs,
+        docs,
         body: empty()
     };
+    if eat(in doc, inout c, IDENT) {
+        check(!world);
+        return operation(in b, inout doc, inout c, m);
+    }
+    expect(in doc, inout c, KEYWORD);
     if named(in b, key, in "use") {
         m.kind = USE;
         m.prefix = ident(in doc, inout c);
@@ -378,8 +446,8 @@ fn member(in b: Slice[u8], inout doc: Document, inout c: Cursor, world: bool) ef
             }
             m.name = ident(in doc, inout c);
             m.body = m.name;
-            if token(in doc, c).kind == IDENT {
-                check(named(in b, ident(in doc, inout c), in "as"));
+            if token(in doc, c).kind == KEYWORD {
+                check(named(in b, keyword(in doc, inout c), in "as"));
                 m.name = ident(in doc, inout c);
             }
             add(inout doc, m);
@@ -430,7 +498,7 @@ fn member(in b: Slice[u8], inout doc: Document, inout c: Cursor, world: bool) ef
         m.kind = INCLUDE;
         m.name = ident(in doc, inout c);
         if !eat(in doc, inout c, SEMI) {
-            check(named(in b, ident(in doc, inout c), in "with"));
+            check(named(in b, keyword(in doc, inout c), in "with"));
             expect(in doc, inout c, LBRACE);
             m.body = until(in doc, inout c, RBRACE);
         }
@@ -438,8 +506,7 @@ fn member(in b: Slice[u8], inout doc: Document, inout c: Cursor, world: bool) ef
     } else if named(in b, key, in "flags") {
         Fail::raise(UNSUPPORTED);
     } else {
-        check(!world);
-        operation(in b, inout doc, inout c, m);
+        Fail::raise(PARSE);
     }
 }
 
@@ -486,7 +553,7 @@ fn merge_world(
     let mut c = directive.body;
     while c.pos < c.end {
         let original = ident(in doc, inout c);
-        check(named(in b, ident(in doc, inout c), in "as"));
+        check(named(in b, keyword(in doc, inout c), in "as"));
         let replacement = ident(in doc, inout c);
         if rules.len() >= MAX_ITEMS {
             return Fail::raise(TOO_LARGE);
@@ -589,7 +656,7 @@ fn expand_worlds(in b: Slice[u8], inout doc: Document) eff [Fail[u64]] {
     swap(inout doc.items, inout expansion.items);
 }
 
-fn version_part(in b: Slice[u8], in doc: Document, inout c: Cursor) -> Cursor eff [Fail[u64]] {
+fn version_part(in b: Slice[u8], in doc: Document, inout c: Cursor) -> u64 eff [Fail[u64]] {
     let part = token(in doc, c).text;
     expect(in doc, inout c, NUMBER);
     check(part.end == part.pos +% 1 || b.try_get(part.pos).unwrap_or(ZERO) != ZERO);
@@ -599,7 +666,72 @@ fn version_part(in b: Slice[u8], in doc: Document, inout c: Cursor) -> Cursor ef
         check(value <= (NONE -% d) / RADIX);
         value = value *% RADIX +% d;
     }
-    part
+    value
+}
+
+fn version(in b: Slice[u8], in doc: Document, inout c: Cursor) -> Version eff [Fail[u64]] {
+    let start = token(in doc, c).text.pos;
+    let major = version_part(in b, in doc, inout c);
+    expect(in doc, inout c, DOT);
+    let minor = version_part(in b, in doc, inout c);
+    expect(in doc, inout c, DOT);
+    let end = token(in doc, c).text.end;
+    let patch = version_part(in b, in doc, inout c);
+    // The WIT parser passes the exact span through semver. Whitespace
+    // or comments within the version would change that spelling.
+    for i in start..end {
+        let x = b.try_get(i).unwrap_or(END);
+        check(digit(x) || x == DOT);
+    }
+    Version { major, minor, patch }
+}
+
+fn released(since: Version, current: Version) -> bool {
+    if since.major != current.major {
+        return since.major < current.major;
+    }
+    if since.minor != current.minor {
+        return since.minor < current.minor;
+    }
+    since.patch <= current.patch
+}
+
+// The host generator uses the resolver's default empty feature set.
+// Parse gated declarations normally but omit them from the selected API.
+fn attributes(in b: Slice[u8], in doc: Document, inout c: Cursor) -> bool eff [Fail[u64]] {
+    let mut stable = false;
+    let mut gated = false;
+    let mut deprecated = false;
+    while eat(in doc, inout c, AT) {
+        let name = ident(in doc, inout c);
+        expect(in doc, inout c, LPAREN);
+        let key = ident(in doc, inout c);
+        expect(in doc, inout c, EQUAL);
+        if named(in b, name, in "unstable") {
+            check(!gated && !stable && named(in b, key, in "feature"));
+            let _ = ident(in doc, inout c);
+            gated = true;
+        } else {
+            check(named(in b, key, in "version"));
+            let v = version(in b, in doc, inout c);
+            if named(in b, name, in "since") {
+                check(!stable && !gated && doc.version.len() > 0 && released(v, doc.release));
+                stable = true;
+            } else {
+                check(!deprecated && named(in b, name, in "deprecated"));
+                deprecated = true;
+            }
+        }
+        expect(in doc, inout c, RPAREN);
+    }
+    check(!deprecated || stable || gated);
+    !gated
+}
+
+fn discard(inout doc.{items}: Document, start: u64) {
+    while doc.items.len() > start {
+        let _ = doc.items.pop();
+    }
 }
 
 pub fn full_name(in b: Slice[u8], in doc: Document, name: Cursor, inout dst: ChunkSeq[u8]) {
@@ -627,13 +759,14 @@ pub fn parse(in b: Slice[u8], in world: Str) -> Document eff [Fail[u64]] {
     let mut doc = Document {
         package: ChunkSeq::new[u8](),
         version: ChunkSeq::new[u8](),
+        release: Version { major: 0, minor: 0, patch: 0 },
         tokens: lex(in b),
         items: ChunkSeq::new[Member](),
         scopes: ChunkSeq::new[Scope](),
         selected: NONE
     };
     let mut c = Cursor { pos: 0, end: doc.tokens.len() };
-    check(named(in b, ident(in doc, inout c), in "package"));
+    check(named(in b, keyword(in doc, inout c), in "package"));
     let ns = ident(in doc, inout c);
     expect(in doc, inout c, COLON);
     let pkg = ident(in doc, inout c);
@@ -641,17 +774,13 @@ pub fn parse(in b: Slice[u8], in world: Str) -> Document eff [Fail[u64]] {
     doc.package.push(COLON);
     doc.package.extend(in b[pkg.pos..pkg.end]);
     if eat(in doc, inout c, AT) {
-        let major = version_part(in b, in doc, inout c);
-        expect(in doc, inout c, DOT);
-        let minor = version_part(in b, in doc, inout c);
-        expect(in doc, inout c, DOT);
-        let patch = version_part(in b, in doc, inout c);
+        let start = token(in doc, c).text.pos;
+        let release = version(in b, in doc, inout c);
+        let last = Cursor { pos: c.pos -% 1, end: c.pos };
+        let end = token(in doc, last).text.end;
+        doc.release = release;
         doc.version.push(AT);
-        doc.version.extend(in b[major.pos..major.end]);
-        doc.version.push(DOT);
-        doc.version.extend(in b[minor.pos..minor.end]);
-        doc.version.push(DOT);
-        doc.version.extend(in b[patch.pos..patch.end]);
+        doc.version.extend(in b[start..end]);
     }
     expect(in doc, inout c, SEMI);
     while c.pos < c.end {
@@ -659,14 +788,15 @@ pub fn parse(in b: Slice[u8], in world: Str) -> Document eff [Fail[u64]] {
             return Fail::raise(TOO_LARGE);
         }
         let key = token(in doc, c);
-        let tag = ident(in doc, inout c);
+        let enabled = attributes(in b, in doc, inout c);
+        let tag = keyword(in doc, inout c);
         let is_world = named(in b, tag, in "world");
         check(is_world || named(in b, tag, in "interface"));
         let name = ident(in doc, inout c);
         for i in 0..doc.scopes.len() {
             check(!same(in b, scope(in doc, i).name, name));
         }
-        if is_world && matches(in b, in doc, name, in world) {
+        if enabled && is_world && matches(in b, in doc, name, in world) {
             if doc.selected != NONE {
                 return Fail::raise(WORLD);
             }
@@ -678,7 +808,17 @@ pub fn parse(in b: Slice[u8], in world: Str) -> Document eff [Fail[u64]] {
             if eat(in doc, inout c, RBRACE) {
                 break;
             }
-            member(in b, inout doc, inout c, is_world);
+            let docs = token(in doc, c).docs;
+            let keep = attributes(in b, in doc, inout c);
+            let start = doc.items.len();
+            member(in b, inout doc, inout c, is_world, docs);
+            if !keep {
+                discard(inout doc, start);
+            }
+        }
+        if !enabled {
+            discard(inout doc, pos);
+            continue;
         }
         doc.scopes.push(Scope {
             name,

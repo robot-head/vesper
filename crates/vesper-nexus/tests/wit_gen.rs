@@ -1010,6 +1010,11 @@ fn unsupported_constructs_are_typed_errors() {
     let world =
         |body: &str| format!("package a:b;\ninterface i {{\n{body}\n}}\nworld w {{ import i; }}\n");
     assert_eq!(unsupported(&world("f: func(x: list<u8>);")), "list");
+    assert_eq!(unsupported(&world("f: func(x: map<string, u64>);")), "map");
+    assert_eq!(
+        unsupported(&world("f: func() -> error-context;")),
+        "error-context"
+    );
     assert_eq!(
         unsupported(&world("flags perms { read, write }\nf: func(p: perms);")),
         "flags"
@@ -1149,6 +1154,146 @@ fn keywords_are_escaped_in_both_outputs() {
     // Rust keeps these field names because both are Rust identifiers.
     assert!(b.rust.contains("pub sink: u32,"));
     assert!(b.rust.contains("pub out: u32,"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_dependencies_resolve_later_declarations_in_stable_order() {
+    for body in [
+        "record envelope { payload: option<item>, fallback: item }
+         record unrelated { x: u64 }
+         record item { value: string }
+         f: func(e: envelope) -> item;",
+        "type m = result<response, fault>;
+         variant response { data(tuple<point, point>), missing }
+         record point { x: u32, y: u32 }
+         enum fault { limit, denied }
+         f: func() -> m;",
+        "record owned { handle: own<blob>, count: alias }
+         type alias = u32;
+         resource blob;
+         f: func(x: owned);",
+        "record a { v: b } record b { v: c } record c { v: d } record d { v: u32 }
+         f: func(x: a) -> c;",
+    ] {
+        let source = format!("package a:b; interface i {{ {body} }} world w {{ import i; }}");
+        let expected = generate(&source, None).unwrap();
+        compare_port(&source, "", &expected);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_dependencies_reject_cycles_and_unknown_names() {
+    for body in [
+        "record item { x: item }",
+        "record a { x: b } variant b { leaf, next(a) }",
+        "type a = option<b>; type b = a;",
+        "record a { x: missing }",
+    ] {
+        let source = format!("package a:b; interface i {{ {body} }} world w {{ import i; }}");
+        assert!(generate(&source, None).is_err(), "{source}");
+        for emit in [wit_vesper, wit_rust] {
+            assert_eq!(emit(source.as_bytes(), ""), Err(WIT_PARSE), "{source}");
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_keyword_escapes_distinguish_names_from_grammar() {
+    let wit = r#"package a:b;
+        interface i {
+            record %u32 { %type: u32 }
+            %resource: func(%func: %u32) -> %u32;
+        }
+        world w { import i; export %f32: func() -> f32; }"#;
+    compare_port(wit, "", &generate(wit, None).unwrap());
+    for (from, to) in [
+        ("record %u32", "record u32"),
+        ("%type", "type"),
+        ("%resource", "resource"),
+        ("%func", "func"),
+        ("%f32", "f32"),
+        ("export", "%export"),
+        ("world w", "%world w"),
+        ("func()", "%func()"),
+        ("package", "%package"),
+    ] {
+        let invalid = wit.replace(from, to);
+        assert!(generate(&invalid, None).is_err(), "{invalid}");
+        for emit in [wit_vesper, wit_rust] {
+            assert!(emit(invalid.as_bytes(), "").is_err(), "{invalid}");
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_stability_annotations_match_the_default_resolver() {
+    let wit = r#"package a:b@2.10.5;
+        @unstable(feature = experimental)
+        interface hidden { run: func(); }
+        /// Interface docs.
+        @since(version = 2.9.9)
+        interface i {
+            @unstable(feature = experimental)
+            record hidden-item { value: string }
+            /// Visible type.
+            @since(version = 2.10.4)
+            record item { value: u32 }
+            resource handle {
+                @since(version = 2.10.5)
+                value: func() -> u32;
+                @unstable(feature = experimental)
+                change: func(n: u32);
+            }
+            /// Stable operation.
+            @deprecated(version = 2.11.0)
+            @since(version = 1.20.1)
+            process: func(x: item);
+        }
+        @unstable(feature = experimental)
+        world hidden-world { export unused: func(); }
+        /// World docs.
+        @since(version = 2.10.5)
+        world w {
+            @unstable(feature = experimental)
+            import hidden;
+            @since(version = 2.10.2)
+            import i;
+            @unstable(feature = experimental)
+            export unused: func();
+            @since(version = 2.10.5)
+            export run: func();
+        }"#;
+    let expected = generate(wit, Some("w")).unwrap();
+    assert!(!expected.vesper.contains("unused"));
+    compare_port(wit, "w", &expected);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_stability_and_version_errors_reject_invalid_packages() {
+    for annotation in [
+        "@since(version = 2.10.6)",
+        "@since(version = 2.11.0)",
+        "@since(version = 3.0.0)",
+        "@since(version = 2.10.05)",
+        "@since(version = 2. 10.5)",
+        "@since(version = 2.10)",
+        "@since(version = 1.0.0) @since(version = 1.0.0)",
+        "@since(version = 1.0.0) @unstable(feature = test)",
+        "@unstable(feature = test) @unstable(feature = active)",
+        "@deprecated(version = 1.0.0)",
+        "@bogus(version = 1.0.0)",
+    ] {
+        let invalid = format!("package a:b@2.10.5; world w {{ {annotation} export run: func(); }}");
+        assert!(generate(&invalid, None).is_err(), "{invalid}");
+        for emit in [wit_vesper, wit_rust] {
+            assert_eq!(emit(invalid.as_bytes(), ""), Err(WIT_PARSE), "{invalid}");
+        }
+    }
 }
 
 /// Mode computation is linear in the number of types: a chain of records
