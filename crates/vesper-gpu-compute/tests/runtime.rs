@@ -24,6 +24,25 @@ fn kernel(
 const ADD: &str = include_str!("support/add.wgsl");
 
 #[test]
+fn rejected_push_constants_leave_the_recorder_usable() {
+    let Some(ctx) = test_context() else { return };
+    let kernel = kernel(&ctx, &wgsl::spirv(ADD, "add"), "add", 2, 8).unwrap();
+    let a = ctx.buffer_from(&[0u32, 1]).unwrap();
+    let b = ctx.buffer(8).unwrap();
+    let mut rec = ctx.record().unwrap();
+    for words in [&[][..], &[2], &[2, 1, 0], &[0; 33]] {
+        assert!(matches!(
+            rec.dispatch(&kernel, &[&a, &b], words, [1, 1, 1]),
+            Err(GpuError::Shape(_))
+        ));
+    }
+    rec.dispatch(&kernel, &[&a, &b], &[2, 0xffff_fffe], [1, 1, 1])
+        .unwrap();
+    rec.submit().unwrap().wait().unwrap();
+    assert_eq!(b.to_u32().unwrap(), [0xffff_fffe, u32::MAX]);
+}
+
+#[test]
 fn chained_submissions_complete_in_timeline_order() {
     let Some(ctx) = test_context() else { return };
     let kernel = kernel(&ctx, &wgsl::spirv(ADD, "add"), "add", 2, 8).unwrap();

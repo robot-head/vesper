@@ -793,6 +793,7 @@ impl<'a> Recording<'a> {
             .rec
             .as_mut()
             .ok_or(GpuError::Shape(ALREADY_SUBMITTED))?;
+        #[cfg(not(feature = "vesper-wgsl"))]
         vesper!(
             binding::rec_dispatch(
                 self.ctx.inner.dev,
@@ -805,6 +806,20 @@ impl<'a> Recording<'a> {
                 groups[2],
             ),
             RecDispatchError
+        )?;
+        #[cfg(feature = "vesper-wgsl")]
+        vesper!(
+            binding::rec_dispatch_words(
+                self.ctx.inner.dev,
+                rec,
+                k.kern,
+                &handles,
+                immediates,
+                groups[0],
+                groups[1],
+                groups[2],
+            ),
+            RecDispatchWordsError
         )?;
         self.commands.kernels.push(kernel.inner.clone());
         self.commands

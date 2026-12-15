@@ -2707,12 +2707,43 @@ pub fn rec_dispatch(
     gy: u32,
     gz: u32,
 ) eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let empty = ChunkSeq::new[u32]();
     record_dispatch(
         in d,
         inout r,
         in k,
         in buffers,
         in immediates,
+        in empty.as_slice(),
+        gx,
+        gy,
+        gz,
+        Max::Bindings,
+        DescriptorType::StorageBuffer
+    )
+}
+
+// The typed path writes directly into the Vulkan command scratch buffer.
+// Keep the byte interface above for callers that already pack their layout.
+const IMMEDIATE_WORD_BYTES: u64 = 4;
+
+pub fn rec_dispatch_words(
+    in d: Dev,
+    inout r: Rec,
+    in k: Kern,
+    in buffers: Slice[u64],
+    in words: Slice[u32],
+    gx: u32,
+    gy: u32,
+    gz: u32,
+) eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    record_dispatch(
+        in d,
+        inout r,
+        in k,
+        in buffers,
+        in "".as_bytes(),
+        in words,
         gx,
         gy,
         gz,
@@ -2730,12 +2761,14 @@ pub fn rec_dispatch_image(
     gy: u32,
     gz: u32
 ) eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let empty = ChunkSeq::new[u32]();
     record_dispatch(
         in d,
         inout r,
         in k.kernel,
         in handles,
         in "".as_bytes(),
+        in empty.as_slice(),
         gx,
         gy,
         gz,
@@ -2750,6 +2783,7 @@ fn record_dispatch(
     in k: Kern,
     in buffers: Slice[u64],
     in immediates: Slice[u8],
+    in words: Slice[u32],
     gx: u32,
     gy: u32,
     gz: u32,
@@ -2762,7 +2796,13 @@ fn record_dispatch(
     if buffers.len() != k.bindings {
         return raise(Kind::Shape, BadShape::DispatchBuffers, 0);
     }
-    if immediates.len() != k.imm {
+    let byte_count = immediates.len();
+    let word_count = words.len();
+    if byte_count > Max::ImmediateBytes
+        || word_count > Max::ImmediateBytes / IMMEDIATE_WORD_BYTES
+        || byte_count + word_count * IMMEDIATE_WORD_BYTES != k.imm
+        || (byte_count > 0 && word_count > 0)
+    {
         return raise(Kind::Shape, BadShape::DispatchImmediates, 0);
     }
     if gx == 0 || gy == 0 || gz == 0 {
@@ -2804,6 +2844,9 @@ fn record_dispatch(
     );
     put64(inout s, DispatchBlock::Set, set);
     put_bytes(inout s, DispatchBlock::Immediates, in immediates);
+    for i in 0..words.len() {
+        put32(inout s, DispatchBlock::Immediates + i * IMMEDIATE_WORD_BYTES, words[i]);
+    }
     flush(in s);
     Vk::PfnUpdateDescriptorSets(
         pfn_update_descriptor_sets(d.library),
@@ -2825,14 +2868,14 @@ fn record_dispatch(
         0,
         0
     );
-    if immediates.len() > 0 {
+    if k.imm > 0 {
         Vk::PfnCmdPushConstants(
             pfn_cmd_push_constants(d.library),
             r.cmd,
             k.layout,
             ShaderStage::Compute,
             0,
-            narrow_u32(immediates.len()),
+            narrow_u32(k.imm),
             addr(in s, DispatchBlock::Immediates)
         );
     }
@@ -3377,16 +3420,6 @@ fn groups_for(n: u64, per: u64) -> u32 eff [Fail[GpuErr], Fail[RuntimeError], Fa
     u32_of(g, OverLimit::Groups)
 }
 
-fn immediates(in words: Slice[u32]) -> ChunkSeq[u8] eff [Fail[RuntimeError], Fail[ArithOverflow]] {
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    r#out.resize(words.len() * 4, 0);
-    let mut s = Scratch { base: 0, image: r#out };
-    for i in 0..words.len() {
-        put32(inout s, i * 4, words[i]);
-    }
-    s.image
-}
-
 // With `dry`, every tensor function makes all of its checks and records
 // nothing, so a caller can report a shape error before an ownership one.
 fn dispatch(
@@ -3402,8 +3435,7 @@ fn dispatch(
     if dry {
         return;
     }
-    let bytes = immediates(in imm);
-    rec_dispatch(in d, inout r, in k, in buffers, in bytes.as_slice(), gx, gy, 1);
+    rec_dispatch_words(in d, inout r, in k, in buffers, in imm, gx, gy, 1);
 }
 
 fn handles3(in a: Buf, in b: Buf, in c: Buf) -> ChunkSeq[u64] {
