@@ -10,12 +10,16 @@ This profile has deliberately narrow entry signatures, record and vector constru
 
 The CLI calls `@vesper/ignis-wgsl` in [core](core). Pass a byte slice to
 `wgsl_compile`. The returned `Compilation` owns its SPIR-V bytes and layout text.
-On rejection both are empty and `error_offset` locates the token in the source.
+Use `wgsl_compile_entry` to require a named entry and a SPIR-V execution model
+(vertex 0, fragment 4, compute 5). A paired graphics module keeps both entries.
+On rejection both outputs are empty. `error_offset` locates the token in the
+source or points to the end of the source when the requested entry is absent.
 The 1 MiB limit applies before the library copies the input.
 
 The differential compares workgroup dimensions, storage binding count and
 immediate size against naga for six tensor, four broadphase and three runtime
-shaders. It also checks four rejected inputs and the live allocation count.
+shaders. It also checks the binary for each named compute entry, 18 stage and
+name combinations against naga, four rejected inputs and the live allocation count.
 
 ```
 bazel test //crates/vesper-gpu-compute:wgsl_differential
@@ -23,8 +27,8 @@ bazel test -c opt //crates/vesper-gpu-compute:wgsl_differential --test_arg=--ign
 ```
 
 On a shared Linux x86-64 host pinned to CPU 6, standalone Stage 2 native
-compilation took a median 0.432× the release naga oracle time. Eleven ABBA
-epochs ranged from 0.314× to 0.559×. Each timed leg compiled all 13 entries
+compilation took a median 0.491× the release naga oracle time. Eleven ABBA
+epochs ranged from 0.316× to 0.558×. Each timed leg compiled all 13 entries
 64 times after warmup. Timing includes the in-memory interfaces and excludes
 file I/O, process startup, SPIR-V validation and dispatch.
 
