@@ -31,7 +31,7 @@ fn drop_flight(from: &mut tls::Channel, keys: &tls::QuicTls, now: u64) -> u64 {
     retry
 }
 
-fn flight(
+pub(super) fn flight(
     wire: &Wire,
     from: &mut tls::Channel,
     keys: &tls::QuicTls,
@@ -68,7 +68,7 @@ fn flight(
 }
 
 pub struct Pair {
-    wire: Arc<Wire>,
+    pub(super) wire: Arc<Wire>,
     pub client: ScheduledTransport,
     pub server: ScheduledTransport,
     pub(super) now: u64,

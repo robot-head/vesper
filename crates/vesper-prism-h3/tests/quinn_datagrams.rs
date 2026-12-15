@@ -43,13 +43,14 @@ fn transport_config() -> Arc<TransportConfig> {
 }
 
 fn server_config() -> Arc<ServerConfig> {
-    server_config_with(provider(), SERVER_CERT, SERVER_KEY)
+    server_config_with(provider(), SERVER_CERT, SERVER_KEY, false)
 }
 
 fn server_config_with(
     crypto: Arc<rustls::crypto::CryptoProvider>,
     cert: &[u8],
     key: &[u8],
+    zero_rtt: bool,
 ) -> Arc<ServerConfig> {
     let mut tls = rustls::ServerConfig::builder_with_provider(crypto)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -61,6 +62,9 @@ fn server_config_with(
         )
         .unwrap();
     tls.alpn_protocols = vec![b"h3".to_vec()];
+    if zero_rtt {
+        tls.max_early_data_size = u32::MAX;
+    }
     let mut cfg = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
     cfg.transport_config(transport_config());
     Arc::new(cfg)
@@ -598,6 +602,7 @@ mod interop {
             ticket: Option<&mut SessionTicket>,
             expect_retry: bool,
             trust: Option<(&tls::TrustStore, u64)>,
+            data: Option<&[u8]>,
         ) -> Result<ScheduledTransport, tls::ChannelVerifyWithStoreError> {
             let mut pending = ClientHandshake::default();
             let source = if self.server { wire::SERVER } else { CLIENT };
@@ -606,7 +611,13 @@ mod interop {
             let mut tls = if self.server {
                 tls::channel_listen(cipher)
             } else if let Some(ticket) = ticket {
-                ticket.resume_client(NAME, ALPN, &local, RESUME_MS).unwrap()
+                if data.is_some() {
+                    ticket
+                        .resume_early_client(NAME, ALPN, &local, RESUME_MS)
+                        .unwrap()
+                } else {
+                    ticket.resume_client(NAME, ALPN, &local, RESUME_MS).unwrap()
+                }
             } else {
                 tls::quic_tls_client_with_cipher(cipher, NAME, ALPN, &local, &mut vec![]).unwrap()
             };
@@ -618,6 +629,17 @@ mod interop {
             if self.server && expect_retry {
                 tls::channel_group(&mut path, tls::KeyGroup::Secp384r1).unwrap();
             }
+            let mut early = data.map(|bytes| {
+                let mut early =
+                    tls::early_start(&mut path, &tls, &local, wire::config().slots).unwrap();
+                let id = tls::early_open(&mut early, false).unwrap();
+                assert_eq!(
+                    tls::early_write(&mut early, id, bytes).unwrap(),
+                    bytes.len() as u64
+                );
+                tls::early_finish(&mut early, id).unwrap();
+                early
+            });
             let mut short = vec![];
             let mut lost_retry_flight = false;
             for _ in 0..POLLS {
@@ -635,6 +657,13 @@ mod interop {
                         continue;
                     }
                     self.transmit(n as usize, at);
+                }
+                if let Some(early) = &mut early {
+                    let n = tls::early_send(early, &path, &mut tls, self.now, &mut self.packet)
+                        .unwrap();
+                    if n > 0 {
+                        self.transmit(n as usize, at);
+                    }
                 }
                 self.peer.drive(at);
                 for mut d in std::mem::take(&mut self.peer.out) {
@@ -699,9 +728,13 @@ mod interop {
             }
             assert_eq!(path.as_ref().retry_offset() > 0, expect_retry);
             assert_eq!(lost_retry_flight, expect_retry);
-            let mut transport =
+            let mut transport = if let Some(early) = early {
+                ScheduledTransport::from_early(tls, path, early, &local, &wire::config(), self.now)
+                    .unwrap()
+            } else {
                 ScheduledTransport::from_channel(tls, path, &local, &wire::config(), self.now)
-                    .unwrap();
+                    .unwrap()
+            };
             for mut d in short {
                 transport.receive(&mut d, self.now).unwrap();
             }
@@ -760,7 +793,7 @@ mod interop {
     ) -> ScheduledTransport {
         let mut link = Link::new(server, config);
         let resumed = ticket.is_some();
-        let mut transport = link.establish(ticket, retry, None).unwrap();
+        let mut transport = link.establish(ticket, retry, None, None).unwrap();
         assert_eq!(transport.resumed(), resumed);
         let mut client = ClientConnection::new(H3Config::default());
         let mut service = ServerConnection::new(H3Config::default());
@@ -1130,10 +1163,10 @@ mod interop {
         const REVOKED: &[u8] =
             include_bytes!("../../vesper-warp-tls/tests/fixtures/revoked-crl.der");
         const EXPIRED: u64 = 1_956_528_001;
-        let cfg = server_config_with(provider(), LEAF, TEST_KEY);
+        let cfg = server_config_with(provider(), LEAF, TEST_KEY, false);
         let verify = |store: &tls::TrustStore, now| {
             let mut link = Link::new(false, Some(cfg.clone()));
-            match link.establish(None, false, Some((store, now))) {
+            match link.establish(None, false, Some((store, now)), None) {
                 Ok(_) => true,
                 Err(Handshake(UntrustedCertificate)) => false,
                 Err(e) => panic!("unexpected authentication error {e:?}"),
@@ -1178,16 +1211,71 @@ mod interop {
     }
 
     #[test]
+    fn zero_rtt_reaches_quinn_before_client_finished() {
+        const STREAM: u64 = 0;
+        const PAYLOAD: &[u8] = b"safe to replay";
+        let config = server_config_with(provider(), SERVER_CERT, SERVER_KEY, true);
+        let mut first = exchange(false, Some(config.clone()), None, false);
+        let mut ticket = first.take_ticket(ISSUED_MS).unwrap();
+        let mut link = Link::new(false, Some(config));
+        let mut client = link
+            .establish(Some(&mut ticket), false, None, Some(PAYLOAD))
+            .unwrap();
+        assert!(client.resumed() && client.early_accepted());
+        let conn = &mut link.peer.conn.as_mut().unwrap().1;
+        assert!(conn.is_handshaking());
+        let mut peer = QuinnTransport {
+            conn,
+            now: link.base + Duration::from_nanos(link.now),
+        };
+        assert_eq!(peer.accept(), Some(STREAM));
+        let mut buf = [0; MTU];
+        let got = peer.read(STREAM, &mut buf).unwrap();
+        assert!(got.fin);
+        assert_eq!(&buf[..got.len], PAYLOAD);
+        for _ in 0..POLLS {
+            let at = link.tick();
+            if client.deadline() <= link.now {
+                client.timeout(link.now).unwrap();
+            }
+            for _ in 0..PKT_QUEUE {
+                let n = client.send(link.now, &mut link.packet).unwrap();
+                if n == 0 {
+                    break;
+                }
+                link.transmit(n, at);
+            }
+            link.peer.drive(at);
+            for mut d in std::mem::take(&mut link.peer.out) {
+                link.wire.transfer(&mut d, false);
+                client.receive(&mut d, link.now).unwrap();
+            }
+            if client.ready() {
+                break;
+            }
+        }
+        assert!(client.ready());
+        assert!(!link.peer.conn.as_ref().unwrap().1.is_handshaking());
+    }
+
+    #[test]
     fn tls_retry_with_quinn_full_and_resumed() {
         use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519MLKEM768};
         for group in [SECP256R1, SECP384R1, X25519MLKEM768] {
             let mut crypto = rustls::crypto::aws_lc_rs::default_provider();
             crypto.kx_groups = vec![group];
-            let config = server_config_with(Arc::new(crypto), SERVER_CERT, SERVER_KEY);
+            let config = server_config_with(Arc::new(crypto), SERVER_CERT, SERVER_KEY, true);
             let mut first = exchange(false, Some(config.clone()), None, true);
             assert!(first.ticket_ready());
             let mut ticket = first.take_ticket(ISSUED_MS).unwrap();
-            exchange(false, Some(config), Some(&mut ticket), true);
+            let mut resumed = exchange(false, Some(config.clone()), Some(&mut ticket), true);
+            let mut another = resumed.take_ticket(ISSUED_MS).unwrap();
+            let mut link = Link::new(false, Some(config));
+            let retried = link
+                .establish(Some(&mut another), true, None, Some(b"defer"))
+                .unwrap();
+            assert!(retried.resumed());
+            assert!(!retried.early_accepted());
         }
     }
 

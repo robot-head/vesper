@@ -107,11 +107,23 @@ performs this handoff.
   client Finished. Dispose of the channel with `channel_dispose` and
   release the TLS state with `quic_tls_close` at teardown.
 
-For resumption, start with `quic_tls_resume_client` and disable early data.
+For resumption, start with `quic_tls_resume_client`. Leave early data
+disabled unless the operation is safe to replay.
 At `AcceptClient`, `channel_identity` provides an untrusted lookup key for
 the server ticket cache. With a matching ticket call `channel_resume`.
 A false result permits certificate negotiation with `channel_negotiate`.
 An error terminates the attempt. Ticket binders are verified in Vesper.
+
+For 0-RTT, issue a single-use ticket with early data enabled. Take it
+exclusively from the server cache before enabling `channel_allow_early`
+on the first `AcceptClient`. A server that skips this call can still
+resume the session while rejecting early data. `channel_receive` leaves a
+coalesced 0-RTT suffix unconsumed during ticket lookup and while early
+keys are active. After acceptance, open it with `quic_tls_open_early`
+and preserve its application packet numbers through confirmation. On
+rejection, pass it back to `channel_receive` to skip rejected packets.
+The Prism H3 endpoint manages this transition with `early_start` and
+`scheduled_attach_early`.
 
 To request address validation before allocating server state, use
 `admission::admit_initial` on the entire Initial datagram with the token
@@ -146,7 +158,7 @@ installing handshake keys. At the next `AcceptClient`, repeat the same
 selection procedure, including the ticket lookup. The retry transcript
 contains the synthetic message hash. The server rejects changes to the
 original parameters and verifies the updated binder before consuming a
-ticket. Use the low-level CRYPTO path for 0-RTT.
+ticket. HelloRetryRequest always rejects early data.
 
 ## QUIC v1 transport
 
