@@ -8,6 +8,7 @@ load("./lib/lean-signatures.axl", "lean_headers")
 load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
 load("./logos-sweep.axl", "ARENA_PROOF", "FISSION_DRIVER", "FISSION_SOURCE", "FISSION_VIEWS", "STATE_FIXTURE", "STATE_HELPERS", "STATE_INPUTS", "STATE_PROOF", "DYNAMIC_DRIVER", "arena_exports", "dynamic_arena_exports", "fission_exports", "state_exports")
 load("./model-audit.axl", "audit_artifacts")
+load("./lib/string-view.axl", "SLICE_SOURCES", "string_view", "test_string_view")
 
 _PARTS = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII"]
 _CHAPTER_COUNTS = [7, 5, 5, 9, 5, 8, 5]
@@ -245,7 +246,10 @@ _HELPERS = {
         "packages/vesper-egraph/proofs/LookupFold.lean",
         "packages/vesper-egraph/proofs/LookupToken.lean",
         "packages/vesper-egraph/proofs/LookupBoundary.lean",
+        "packages/vesper-egraph/proofs/LookupView.lean",
         "packages/vesper-egraph/proofs/LookupLexer.lean",
+        "packages/vesper-egraph/proofs/LookupWord.lean",
+        "packages/vesper-egraph/proofs/LookupDispatch.lean",
         "packages/vesper-egraph/proofs/ArenaChecked.lean",
         "packages/vesper-egraph/proofs/ArenaWindow.lean",
         "packages/vesper-egraph/proofs/ArenaBounds.lean",
@@ -255,6 +259,7 @@ _HELPERS = {
         "packages/vesper-egraph/proofs/ArenaEntry.lean",
         "packages/vesper-egraph/proofs/ArenaProposal.lean",
         "packages/vesper-egraph/proofs/ArenaRegistration.lean",
+        "packages/vesper-egraph/proofs/ArenaSolver.lean",
     ],
 }
 _TOKEN_BASE = "packages/vesper-front/src/"
@@ -461,6 +466,44 @@ def _arena_imports(selector, driver, solver):
     callback = "in propose: fn(ArenaRequest) -> Option[ArenaBump]"
     return [solver, dispatch, traversal.replace(_ARENA_PARAMETER, callback), driver.replace(_ARENA_PARAMETER, callback)]
 
+# Compile the complete, statically bound solver alongside the open
+# equations. Rename only the two colliding entry points, so every data
+# operand, method, plan check and control edge comes from production.
+_PRODUCTION_FUSE = "production_fuse"
+_PRODUCTION_PROPOSAL = "production_proposal"
+_SOLVER_SOURCE = "packages/vesper-egraph/src/graph.ves"
+_SOLVER_UTIL = "packages/vesper-egraph/src/util.ves"
+
+def _solver_sources(ctx, root, selector, solver, extractor):
+    graph = ctx.std.fs.read_to_string(root + "/" + _SOLVER_SOURCE)
+    util = ctx.std.fs.read_to_string(root + "/" + _SOLVER_UTIL)
+    sentinel = "const NONE: u32 = 4294967295;"
+    _require(graph.count(sentinel) == 1 and extractor.count(sentinel) == 1, "Divergent EGraph sentinel")
+    markers = [
+        (graph, "use self::util::{filled_u32, i64_at, mix, u32_at, u64_at, u8_at};"),
+        (extractor, "use self::graph::{EGraph};"),
+        (solver, "use self::graph::{egraph_new};"),
+        (solver, "use self::extract::{Extracted, extractor};"),
+    ]
+    for source, marker in markers:
+        _require(source.count(marker) == 1, "Changed EGraph binding: " + marker)
+    fusion = "pub fn " + _ARENA_FUSION + "("
+    _require(solver.count(fusion) == 1, "Expected one production fusion entry")
+    search = "pub fn " + _ARENA_SEARCH + "("
+    choice = "pub fn " + _ARENA_CHOICE + "("
+    dispatched = _checker_piece(selector, choice, "// Proposals have")
+    statics = _arena_bind(dispatched, choice, "pub fn " + _PRODUCTION_PROPOSAL + "(")
+    statics = _arena_bind(statics, _ARENA_FUSION + "(", _PRODUCTION_FUSE + "(")
+    actual = _arena_bind(fusion + solver.partition(fusion)[2], fusion, "pub fn " + _PRODUCTION_FUSE + "(")
+    return [
+        util, sentinel + graph.partition(sentinel)[2],
+        _checker_piece(extractor, "const NO_COST:", "pub struct Extracted {"),
+        "fn node_cost(" + extractor.partition("fn node_cost(")[2],
+        _checker_piece(solver, "const CURSOR:", "pub fn checked_candidate("),
+        _checker_piece(solver, search, fusion),
+        actual, statics,
+    ]
+
 def _arena_input(ctx, root, artifacts):
     storage = ctx.std.fs.read_to_string(root + "/" + _ARENA_STORAGE)
     imports = """use @vesper/ast::{
@@ -526,6 +569,7 @@ use self::input::{TypeRow, type_code};
     solver = ctx.std.fs.read_to_string(root + "/" + _ARENA_SOLVER)
     parts.append(_checker_piece(extractor, "pub struct Extracted {", "fn node_cost("))
     parts.append(_checker_piece(solver, "pub fn checked_candidate(", "pub fn " + _ARENA_SEARCH + "("))
+    production = _solver_sources(ctx, root, selector, solver, extractor)
     fusion = "pub fn " + _ARENA_FUSION + "("
     _require(solver.count(fusion) == 1, "Expected one tail solver entry")
     solver = fusion + solver.partition(fusion)[2]
@@ -538,6 +582,7 @@ use self::input::{TypeRow, type_code};
         error, _ = catch(_arena_imports, *args)
         _require(error != None, "Accepted a changed arena binding")
     parts.extend(_arena_imports(selector, driver, solver))
+    parts.extend(production)
     unit = "ArenaStorage.ves"
     ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts))
     return unit
@@ -696,7 +741,39 @@ _PLAN_SEARCH = "(" + _PLAN_REQUEST + " → (" + _PLAN_BUMP + " → (_root_.«Opt
 _SPEC_FUSED.update({name: _SPEC_PLANS for name in _PLAN_SUCCESSORS if name != _SPEC_PLANS})
 _ARENA_ROOTS = [_ARENA_TABLE, _ARENA_BODIES, _PASS, _SPEC_CHECKED, _SPECIALIZE, _SPEC_PLANS]
 _ARENA_ENTRIES = _ARENA_ROOTS + [_PLAN_LAMBDA]
-_ARENA_TOTALITY = [name + ": fuel" for name in _ARENA_ROOTS]
+# The kernel checks each real fuel companion. The missing block numbers
+# are returns which the executable keeps as total definitions.
+_SOLVER_BLOCKS = {
+    "EGraph::add": range(1),
+    "EGraph::add_uncanonical": range(10),
+    "EGraph::find": [i for i in range(6) if i not in [2]],
+    "EGraph::find_mut": [i for i in range(6) if i not in [2]],
+    "EGraph::has_leaf": range(1),
+    "EGraph::lookup": range(10),
+    "EGraph::make_class": range(10),
+    "EGraph::memo_get": range(4),
+    "EGraph::memo_grow": [i for i in range(11) if i not in [9]],
+    "EGraph::memo_insert": [i for i in range(8) if i not in [4]],
+    "EGraph::process_unions": [i for i in range(19) if i not in [6]],
+    "EGraph::rebuild": range(1),
+    "EGraph::rebuild_classes": [i for i in range(26) if i not in [20]],
+    "EGraph::slot_of": [i for i in range(22) if i not in [2, 6]],
+    "EGraph::union": [i for i in range(23) if i not in [4, 13]],
+    "Extracted::cost_of": range(1),
+    "Extracted::emit": range(7),
+    "Extracted::find_best": [i for i in range(29) if i not in [4, 14, 18]],
+    "egraph_new": range(5),
+    "extractor": range(32),
+    "node_cost": [i for i in range(12) if i not in [7]],
+    _PRODUCTION_FUSE: range(4),
+    _PRODUCTION_PROPOSAL: range(4),
+    _ARENA_SEARCH: range(4),
+    "sort_ids": [i for i in range(38) if i not in [6, 12, 24]],
+}
+_SOLVER_FUSED = ["EGraph::add", "EGraph::has_leaf", "EGraph::rebuild", "Extracted::cost_of", "Extracted::emit", _PRODUCTION_PROPOSAL]
+_SOLVER_OWNERS = {"$block_" + name + "_" + str(i): name for name, ids in _SOLVER_BLOCKS.items() for i in ids}
+_SPEC_FUSED.update({block: owner for block, owner in _SOLVER_OWNERS.items() if owner in _SOLVER_FUSED})
+_ARENA_TOTALITY = [name + ": fuel" for name in sorted(_ARENA_ROOTS + _SOLVER_BLOCKS.keys())]
 
 def _body_params(name):
     if name == _ARENA_BODIES:
@@ -723,7 +800,7 @@ def _table_params(name):
     return types
 
 _ARENA_SUCCESSORS = _TABLE_SUCCESSORS | _BODY_SUCCESSORS | _PASS_SUCCESSORS | _SPEC_SUCCESSORS | _SPEC_CHECK_SUCCESSORS | _PLAN_SUCCESSORS
-_ARENA_LOOPS = sorted(_ARENA_SUCCESSORS.keys())
+_ARENA_LOOPS = sorted(_ARENA_SUCCESSORS.keys() + _SOLVER_BLOCKS.keys() + _SOLVER_OWNERS.keys())
 _ARENA_SIMPLE_BLOCKS = [
     _TABLE_INIT, _TABLE_EXIT, _BODY_INIT, _BODY_HIT, _BODY_EXIT, _PASS_INIT, _PASS_RETURN, _PASS_STOP,
     _SPEC_INIT, _SPEC_SKIP, _SPEC_TAGS, _SPEC_RUN, _PLAN_INIT, _PLAN_BODY,
@@ -1706,11 +1783,28 @@ _TOKEN_TOTAL = [
     "k_wrap_mul", "k_wrap_mul_eq", "k_wrap_shl", "k_wrap_shr", "k_wrap_sub", "k_wrap_sub_eq",
     "const$ASCII_EQUALS", "const$BYTE_INFO", "const$NAMED_KIND_BITS",
     "const$PUNCTUATION_CLASS", "const$THIRD_BYTE", "const$THREE_BYTE_PUNCT", "const$TILDE_BYTE_INFO",
-    "const$TWO_BYTE_PUNCT",
+    "const$TWO_BYTE_PUNCT", "const$SCAN_WORD_BYTES", "byte", "shl",
+    "const$ASCII_APOSTROPHE", "const$ASCII_QUESTION", "const$ASCII_BANG", "const$ASCII_HASH",
+    "const$LOWER_BYTE_CLASS", "const$PROFILE_SOURCE", "const$PROFILE_SPEC", "const$PROFILE_SUGAR",
+    "const$ASCII_BYTE_PREFIX", "const$ASCII_RAW_PREFIX", "const$ASCII_BACKSLASH", "const$ASCII_DOUBLE_QUOTE",
+    "k_error", "k_backtick", "k_spec_hash", "scan_route", "profile_kind", "push_scanned",
 ]
 _TOKEN_REGIONS = [("T", "J", [("T0", "J"), ("T", "T0")])]
-_ALL_INDEX_REGIONS = _INDEX_REGIONS + _FOLD_REGIONS + _TOKEN_REGIONS
-_ALL_INDEX_ENTRIES = _INDEX_ENTRIES | {"D": _FOLD_ENTRY, "T": _TOKEN_REG}
+_WORD_REGIONS = [
+    ("R1", "R1", [("R3", ""), ("R4", "R1"), ("R2", "R4"), ("R1", "R2 R3")]),
+    ("R", "R1", [("R0", "R1"), ("R", "R0")]),
+    ("W", "R", [
+        ("W4", ""), ("W5", "W4"), ("W6", "R W4"), ("W1", "W5 W6"),
+        ("W8", ""), ("W10", "R W8"), ("W9", "W8"), ("W3", "W9 W10"),
+        ("W2", "W3"), ("W0", "W1 W2"), ("W", "W0"),
+    ]),
+    ("B", "W", [
+        ("B6", ""), ("B4", "B6"), ("B5", "B6"), ("B3", "B4 B5"), ("B1", "W B3"),
+        ("B2", "B3"), ("B0", "B1 B2"), ("B", "B0"),
+    ]),
+]
+_ALL_INDEX_REGIONS = _INDEX_REGIONS + _FOLD_REGIONS + _TOKEN_REGIONS + _WORD_REGIONS
+_ALL_INDEX_ENTRIES = _INDEX_ENTRIES | {"D": _FOLD_ENTRY, "T": _TOKEN_REG, "R": "word_slow", "W": "word_at", "B": "shebang_offset"}
 
 def _lookup_label(key):
     entry = _ALL_INDEX_ENTRIES[key[0]]
@@ -1742,7 +1836,8 @@ def _lookup_input(ctx, root, artifacts):
         _checker_piece(lower, "pub fn " + _FOLD_SPELLING + "(", "pub fn fold_boolean_op("),
         _checker_piece(front, "pub struct Tokens", "// Diagnostics, in order."),
         _checker_piece(util, "pub fn inc(", "pub fn max64("),
-        _checker_piece(util, "pub fn narrow(", "pub fn byte("),
+        _checker_piece(util, "pub fn narrow(", "pub fn hex_value("),
+        _checker_piece(util, "pub fn shl(", "// Saturating u64 arithmetic"),
         at,
         _checker_piece(util, "pub fn w32(", "// Appends the decimal digits"),
         _checker_piece(lower, "pub fn w(", "pub fn u32_at("),
@@ -1752,7 +1847,11 @@ def _lookup_input(ctx, root, artifacts):
         _checker_piece(kinds, "pub fn k_wrap_add(", "pub fn k_cast_wrap("),
         _checker_piece(kinds, "pub fn k_sat_add(", "pub fn k_cast_saturating("),
         _checker_piece(kinds, "pub fn k_wrap_add_eq(", "pub fn kind_name("),
-        _checker_piece(lex, "const ASCII_EQUALS:", "const LOWER_BYTE_CLASS:"),
+        _checker_piece(kinds, "pub fn k_error(", "pub fn k_eof("),
+        _checker_piece(kinds, "pub fn k_backtick(", "pub fn k_shr("),
+        _checker_piece(kinds, "pub fn k_spec_hash(", "pub fn k_strong_update("),
+        _checker_piece(lex, "const ASCII_APOSTROPHE:", "const RAW_NAME_PREFIX_BYTES:"),
+        _checker_piece(lex, "const PROFILE_SOURCE:", "pub fn lex_spec_with_limits("),
         _checker_piece(lex, "const TILDE_BYTE_INFO:", "// `.`, `..`"),
         _checker_piece(lex, "fn named_kind(", "fn lex_tokens("),
         _checker_piece(lex, "fn push_token(", "// The hash of the identifier"),
@@ -1785,7 +1884,7 @@ def _lookup_proof_report(report, executable):
     audited = _arena_definitions(proof)
     _require(all([name in original for name in _LOOKUP_LOOPS]), "Missing executable lookup block")
     _require(audited == {k: v for k, v in original.items() if k not in _LOOKUP_LOOPS}, "Changed lookup proof definitions")
-    direct = [_ALL_INDEX_ENTRIES[key] for key in ["L", "I", "J", "K", "N", "F", "T"]] + [_OWNED_COUNT]
+    direct = [_ALL_INDEX_ENTRIES[key] for key in ["L", "I", "J", "K", "N", "F", "T", "B"]] + [_OWNED_COUNT]
     loops = [name for name in _LOOKUP_LOOPS if not any([name.startswith("$block_" + fn + "_") for fn in direct])]
     _require(all([name + _ARENA_FUEL in audited for name in loops]), "Missing lookup companion")
     return proof
@@ -1855,6 +1954,11 @@ def _lookup_module(executable, report):
         payload.replace(_TOKEN_REG + _ARENA_FUEL, "other"),
         payload.replace(_TOKEN_INPUT + ": total", _TOKEN_INPUT + ": partial"),
         payload.replace("byte_info: total", "byte_info: partial"),
+        payload.replace("word_at: fuel", "word_at: partial"),
+        payload.replace("word_slow" + _ARENA_FUEL, "other"),
+        payload.replace("shebang_offset" + _ARENA_FUEL, "other"),
+        payload.replace("push_scanned: total", "push_scanned: partial"),
+        payload.replace("scan_route: total", "scan_route: partial"),
         payload.replace("punctuation: total", "punctuation: partial"),
         payload.replace(_FOLD_ENTRY + _ARENA_FUEL, "other"),
         payload.replace(_FOLD_SPELLING + ": total", _FOLD_SPELLING + ": partial"),
@@ -2320,6 +2424,7 @@ _FG_GATE = "fg_gate"
 _GATE = "gate"
 _OPERATION = "operation"
 _GRAPH_INDEX = "graph_index"
+_GRAPH_BFS = "«Bfs»"
 _GRAPH_LOOKUP = "requirements_in"
 _GRAPH_REQUIREMENTS = "requirements"
 _GRAPH_CALLEES = {
@@ -2328,17 +2433,53 @@ _GRAPH_CALLEES = {
         ["b", "g", "gi", "op_a", "op_b", "op_c", "op_d", "op_kind"],
     ),
 }
-_GRAPH_FIND_BLOCKS = list(range(10)) + [11]
+_FIND_DEF = "find_definition"
+_FIND_BLOCK = "$block_" + _FIND_DEF + "_"
+_FIND_INIT = _FIND_BLOCK + "0"
+_FIND_TEST = _FIND_BLOCK + "1"
+_FIND_PKG = _FIND_BLOCK + "2"
+_FIND_MISS = _FIND_BLOCK + "3"
+_FIND_ITEM = _FIND_BLOCK + "4"
+_FIND_SKIP = _FIND_BLOCK + "5"
+_FIND_MATCH = _FIND_BLOCK + "6"
+_FIND_HIT = _FIND_BLOCK + "7"
+_FIND_JOIN = _FIND_BLOCK + "8"
+_FIND_MORE = _FIND_BLOCK + "9"
+_FIND_NEXT = _FIND_BLOCK + "11"
+_FIND_SUCCESSORS = {
+    _FIND_DEF: [_FIND_INIT],
+    _FIND_INIT: [_FIND_TEST],
+    _FIND_TEST: [_FIND_PKG, _FIND_MISS],
+    _FIND_PKG: [_FIND_ITEM, _FIND_SKIP],
+    _FIND_MISS: [],
+    _FIND_ITEM: [_FIND_MATCH],
+    _FIND_SKIP: [_FIND_MATCH],
+    _FIND_MATCH: [_FIND_HIT, _FIND_JOIN],
+    _FIND_HIT: [],
+    _FIND_JOIN: [_FIND_MORE],
+    _FIND_MORE: [_FIND_NEXT],
+    _FIND_NEXT: [_FIND_TEST],
+}
+_ENQUEUE = "enqueue"
+_ENQUEUE_BLOCK = "$block_" + _ENQUEUE + "_"
+_ENQUEUE_TEST = _ENQUEUE_BLOCK + "0"
+_ENQUEUE_ADD = _ENQUEUE_BLOCK + "1"
+_ENQUEUE_SKIP = _ENQUEUE_BLOCK + "2"
+_ENQUEUE_DONE = _ENQUEUE_BLOCK + "3"
+_ENQUEUE_SUCCESSORS = {
+    _ENQUEUE: [_ENQUEUE_TEST],
+    _ENQUEUE_TEST: [_FIND_DEF, _ENQUEUE_ADD, _ENQUEUE_SKIP],
+    _ENQUEUE_ADD: [_ENQUEUE_DONE],
+    _ENQUEUE_SKIP: [_ENQUEUE_DONE],
+    _ENQUEUE_DONE: [],
+}
 _GRAPH_BLOCKS = {
     "add_req": list(range(7)) + list(range(8, 13)),
     "add_rule": [0, 1, 2, 3, 5, 6, 7, 8],
     "build_path": range(6),
-    "find_node": _GRAPH_FIND_BLOCKS,
-    "find_rule": _GRAPH_FIND_BLOCKS,
-    "find_visited": _GRAPH_FIND_BLOCKS,
     "push_path": range(5),
     _GRAPH_REQUIREMENTS: [0],
-    _GRAPH_LOOKUP: [i for i in range(52) if i not in [4, 11, 17, 21, 38, 39]],
+    _GRAPH_LOOKUP: [i for i in range(49) if i not in [4, 11, 17, 21, 38, 39]],
     "reverse": range(5),
 }
 _INDEX_BLOCK = "$block_" + _GRAPH_INDEX + "_"
@@ -2429,7 +2570,6 @@ def _gate_signature(name):
     words = _TABLE_WORDS_TYPE
     word = _TABLE_WORD
     graph = "«GraphIdx»"
-    bfs = "«Bfs»"
     state = "«Scratch»"
     result = "(" + " × ".join([_LOAN_UNIT, state, words]) + ")"
     if name in [_GRAPH_INDEX, _INDEX_INIT]:
@@ -2446,7 +2586,7 @@ def _gate_signature(name):
         edge = [word, word, word, word, graph, word, word]
         return edge + ([word] if name == _INDEX_KIND else []) + [words], graph
     if name == _GRAPH_LOOKUP:
-        return [words, graph, bfs, word, word, word, word, word], "(" + words + " × " + bfs + ")"
+        return [words, graph, _GRAPH_BFS, word, word, word, word, word], "(" + words + " × " + _GRAPH_BFS + ")"
     if name in [_FG_GATE, _FG_ENTRY, _GATE, _GATE_INIT]:
         return [words, words], words
     if name == _GATE_DONE:
@@ -2473,15 +2613,38 @@ def _gate_signature(name):
 
 _FORGE_SUCCESSORS = (
     _GRANT_SUCCESSORS | _CHAIN_SUCCESSORS | _REQ_SUCCESSORS | _STAMP_SUCCESSORS |
-    _ORDER_SUCCESSORS | _DISPATCH_SUCCESSORS | _KEY_SUCCESSORS | _GATE_SUCCESSORS | _INDEX_SUCCESSORS
+    _ORDER_SUCCESSORS | _DISPATCH_SUCCESSORS | _KEY_SUCCESSORS | _GATE_SUCCESSORS | _INDEX_SUCCESSORS |
+    _FIND_SUCCESSORS | _ENQUEUE_SUCCESSORS
 )
 _FORGE_ENTRIES = sorted([
     _CHAIN, _REQUIREMENT, _KEYS, _DISPATCH, _PERMITTED, _RECORD_ORDER, _SET_INSERT, _STAMPS,
-    _FG_GATE, _GATE, _OPERATION, _GRAPH_INDEX,
+    _FG_GATE, _GATE, _OPERATION, _GRAPH_INDEX, _FIND_DEF, _ENQUEUE,
 ] + _GRAPH_BLOCKS.keys())
 _CHAIN_RESULT = "(" + _LOAN_UNIT + " × " + _TABLE_WORDS_TYPE + ")"
 
 def _forge_signature(name):
+    if name in _ENQUEUE_SUCCESSORS:
+        args = [_GRAPH_BFS]
+        if name == _ENQUEUE_DONE:
+            args.append(_LOAN_UNIT)
+        elif name != _ENQUEUE_SKIP:
+            args += [_TABLE_WORD, _TABLE_WORD, _TABLE_WORD]
+        return args, "(" + _LOAN_UNIT + " × " + _GRAPH_BFS + ")"
+    if name in _FIND_SUCCESSORS:
+        word = _TABLE_WORD
+        words = _TABLE_WORDS_TYPE
+        if name == _FIND_DEF:
+            return [words, words, word, word], word
+        if name == _FIND_MISS:
+            return [], word
+        if name == _FIND_HIT:
+            return [word], word
+        args = [word, words, words, word]
+        if name == _FIND_INIT:
+            return args, word
+        if name in [_FIND_ITEM, _FIND_SKIP, _FIND_MATCH]:
+            args = [word] + args
+        return [word, word] + args + ([_TABLE_BOOL] if name == _FIND_MATCH else []), word
     if name in _GATE_SUCCESSORS or name in _GRAPH_CALLEES or name in _INDEX_SUCCESSORS:
         return _gate_signature(name)
     if name in _KEY_SUCCESSORS:
@@ -2516,7 +2679,8 @@ def _open_forge_blocks(executable):
     simple += [
         _FG_ENTRY, _GATE_INIT, _GATE_DONE, _OP_INIT, _OP_SOURCE, _OP_BEGIN,
         _OP_REQUIREMENTS, _OP_FAULT, _OP_SUCCESS, _OP_DISPATCH, _OP_DONE,
-        _INDEX_INIT, _INDEX_RULES, _INDEX_DONE,
+        _INDEX_INIT, _INDEX_RULES, _INDEX_DONE, _FIND_INIT, _FIND_HIT,
+        _ENQUEUE_TEST, _ENQUEUE_ADD, _ENQUEUE_SKIP, _ENQUEUE_DONE,
     ]
     return _open_blocks(executable, _FORGE_SUCCESSORS, simple, _FORGE_ENTRIES, _forge_signature, _GRAPH_CALLEES)
 
@@ -2552,6 +2716,8 @@ def _forge_module(report, executable, host):
         executable.replace("(«" + _OP_SUCCESS + "» ", "(«" + _OP_SOURCE + "» "),
         executable.replace("(«" + _GRAPH_LOOKUP + "» ", "(«" + _GRAPH_INDEX + "» "),
         executable.replace("(«" + _INDEX_CALL + "» ", "(«" + _INDEX_HANDLER + "» "),
+        executable.replace("(«" + _FIND_ITEM + "» ", "(«" + _FIND_SKIP + "» "),
+        executable.replace("(«" + _ENQUEUE_ADD + "» ", "(«" + _ENQUEUE_SKIP + "» "),
         executable.replace("«op_d» «op_kind»)", "«op_kind» «op_d»)"),
         executable.replace(") : " + _TABLE_BOOL + " := ", ") : " + _TABLE_WORD + " := "),
     ]:
@@ -2742,6 +2908,8 @@ def _compile_sources(ctx, root, audits, lean, vesper, wasmtime = None):
         _require(spec.module in proof.imports, "Missing generated import in " + spec.proof)
         if name in _HELPERS:
             parts = [ctx.std.fs.read_to_string(root + "/" + path) for path in [spec.proof] + _HELPERS[name]]
+            if name == _ARENA_MODULE_NAME:
+                parts.insert(1, string_view(ctx, root))
             ctx.std.fs.write(artifacts + "/" + name + ".lean", "\n".join(parts))
             proof = struct(tree = artifacts, relative = name + ".lean", imports = proof.imports)
         modules[name] = proof
@@ -3093,6 +3261,7 @@ def _report_controls():
     _report_checks(_ELEMENT_LOOPS, _ELEMENT_TOTALITY, _write_proof_report, [_SLOT_EMPTY], fused = _ELEMENT_FUSED)
 
 def _test(ctx):
+    test_string_view(ctx, ctx.std.env.aspect_root_dir())
     _test_outline()
     _report_controls()
     # Catch dependencies filed under a different module before extraction.
@@ -3430,6 +3599,11 @@ _LOOKUP_DEPS = {
         _INTER + "rejected_no_call", _INTER + "register_text_exact", _INTER + "registered_step",
         _LOOKUP_EMITTED + _TOKEN_REG + _ARENA_FUEL,
     ],
+    _INTER + "memory_boundary": [_INTER + "boundaryIR", _INTER + "leader_exact", _INTER + "source_byte_bound"],
+    _INTER + "slice_ir_exact": [_INTER + "memory_boundary", _INTER + "sliceIR", _INTER + "emitted_boundary"],
+    _INTER + "memory_view": [_INTER + "slice_ir_exact", _INTER + "slice_bytes", _INTER + "SourceMemory"],
+    _INTER + "memory_accepts": [_INTER + "slice_ir_exact", _INTER + "accepted_iff"],
+    _INTER + "memory_registration": [_INTER + "accepted_registration", _INTER + "memory_accepts", _INTER + "memory_view"],
     _INTER + "read_plus": [_LOOKUP_EMITTED + "byte_info", _LOOKUP_EMITTED + "const$BYTE_INFO"],
     _INTER + "read_le": [_LOOKUP_EMITTED + "byte_info", _LOOKUP_EMITTED + "const$BYTE_INFO"],
     _INTER + "read_mask": [_LOOKUP_EMITTED + "byte_info", _LOOKUP_EMITTED + "const$BYTE_INFO"],
@@ -3463,6 +3637,39 @@ _LOOKUP_DEPS = {
     _INTER + "scanned_registration": [
         _INTER + "arithmetic_scan", _INTER + "pushed_registration", _LOOKUP_EMITTED + "punctuation",
         _LOOKUP_EMITTED + "const$BYTE_INFO", _LOOKUP_EMITTED + "push_token", _LOOKUP_EMITTED + _TOKEN_REG + _ARENA_FUEL,
+    ],
+    _INTER + "octet_or": [_INTER + "octet"],
+    _INTER + "octet_shift": [_INTER + "octet"],
+    _INTER + "packed_lane": [_INTER + "packed", _INTER + "octet_or", _INTER + "octet_shift"],
+    _INTER + "packed_window": [_INTER + "packed_lane", _INTER + "Window"],
+    _INTER + "little_endian": [_INTER + "packed"],
+    _INTER + "offset_shift": [_LOOKUP_EMITTED + "shl", _LOOKUP_EMITTED + "narrow"],
+    _INTER + "append_byte": [_INTER + "appendByte", _INTER + "offset_shift", _LOOKUP_EMITTED + "byte"],
+    _INTER + "read_step": [_OPEN_LOOKUP + "R1", _LOOKUP_EMITTED + _lookup_label("R1") + _ARENA_FUEL],
+    _INTER + "read_loop": [_INTER + "append_byte", _INTER + "read_step", _INTER + "readLoop"],
+    _INTER + "slow_window": [_INTER + "read_loop", _OPEN_LOOKUP + "R", _LOOKUP_EMITTED + "word_slow" + _ARENA_FUEL],
+    _INTER + "read_eight": [
+        _INTER + "slow_window", _INTER + "little_endian", _OPEN_LOOKUP + "W", _LOOKUP_EMITTED + "word_at" + _ARENA_FUEL,
+    ],
+    _INTER + "loaded_window": [_INTER + "packed_window", _INTER + "read_eight"],
+    _INTER + "header_exact": [
+        _LOOKUP_EMITTED + "$block_shebang_offset_1" + _ARENA_FUEL,
+        _INTER + "read_eight", _INTER + "bom", _OPEN_LOOKUP + "B", _LOOKUP_EMITTED + "shebang_offset" + _ARENA_FUEL,
+    ],
+    _INTER + "not_header": [_INTER + "head_mask"],
+    _INTER + "route_operators": [_INTER + "not_header", _LOOKUP_EMITTED + "scan_route", _INTER + "punctuationRoute"],
+    _INTER + "operator_profile": [_INTER + "ArithmeticToken", _LOOKUP_EMITTED + "profile_kind"],
+    _INTER + "symbol_write": [
+        _LOOKUP_EMITTED + "push_scanned", _LOOKUP_EMITTED + "push_token", _LOOKUP_EMITTED + "named_kind",
+    ],
+    _INTER + "pair_writes": [_INTER + "symbol_write", _INTER + "completePair"],
+    _INTER + "dispatch_pair": [_INTER + "pair_writes", _INTER + "pushed_span", _LOOKUP_EMITTED + _TOKEN_INPUT],
+    _INTER + "lexer_registration": [
+        _INTER + "memory_view", _INTER + "sliceIR",
+        _INTER + "header_exact", _INTER + "packed_window", _INTER + "read_eight", _INTER + "route_operators",
+        _INTER + "arithmetic_scan", _INTER + "operator_profile", _INTER + "dispatch_pair", _INTER + "scannedPair",
+        _INTER + "slice_exact", _INTER + "intern_exact", _INTER + "register_text_exact", _INTER + "registered_step",
+        _LOOKUP_EMITTED + "const$BYTE_INFO", _LOOKUP_EMITTED + "punctuation", _LOOKUP_EMITTED + _TOKEN_REG + _ARENA_FUEL,
     ],
     _INTER + "visit_exact": [_INTER + "visit", _INTER + "Capacity"],
     _INTER + "visit_covers": [_INTER + "visit_exact"],
@@ -3909,6 +4116,30 @@ _DEPENDENCIES = {
             "Vesper." + name + _ARENA_FUEL for name in [_SPEC_CHECKED, _ARENA_TABLE, _SPECIALIZE]
         ],
         _ARENA + "entry_rejected": [_ARENA + "entry_fuel"],
+        _ARENA + "pending_pop": ["Vesper.pop_pending"],
+        _ARENA + "key_unpack": ["Vesper.key_pair", _ARENA + "index_widen"],
+        _ARENA + "solver_arity": ["Vesper.arena_arity", _ARENA + "solverArity"],
+        _ARENA + "solver_operands": [
+            _ARENA + "solver_arity", _ARENA + "graphSearch", _ARENA + "graphWord", "Vesper.key_pair", "Vesper.pop_pending",
+        ] + ["Vesper." + key + _ARENA_FUEL for key in [
+            _ARENA_SEARCH, "egraph_new", "EGraph::add", "EGraph::union", "EGraph::rebuild", "EGraph::process_unions",
+            "EGraph::rebuild_classes", "extractor", "Extracted::find_best",
+        ]],
+        _ARENA + "solver_binding": [
+            "Vesper." + _PRODUCTION_FUSE + _ARENA_FUEL, "Vesper." + _ARENA_SEARCH + _ARENA_FUEL, "Vesper.checked_candidate", _PLAN_CHECK_DECL,
+        ],
+        _ARENA + "solver_dispatch": ["Vesper." + _PRODUCTION_PROPOSAL + _ARENA_FUEL, "Vesper." + _PRODUCTION_FUSE + _ARENA_FUEL],
+        _ARENA + "solver_outcome": [
+            _ARENA + "solver_dispatch", _ARENA + "solver_binding", _ARENA + "solver_operands", _ARENA + "candidate_guard", _ARENA + "plan_result",
+        ],
+        _ARENA + "bound_proposal": [
+            _ARENA + "solver_dispatch", _ARENA + "solver_binding", _ARENA + "emittedSearch", "Vesper." + _ARENA_CHOICE,
+        ],
+        _ARENA + "emitted_result": [_ARENA + "solver_operands", _ARENA + "emittedSearch"],
+        _ARENA + "solver_history": [
+            _ARENA + "history_plans", _ARENA + "bound_proposal", _ARENA + "proposal_accepted", _ARENA + "emitted_result",
+            _ARENA + "LinkedAttempt", _LOOKUP_EMITTED + _LOOKUP_IDS + _ARENA_FUEL,
+        ],
         _ARENA + "candidate_guard": [
             "Vesper.checked_candidate", _ARENA + "dispatch_exact", "Vesper.check_arena_bump",
         ],
@@ -5416,6 +5647,56 @@ _DEPENDENCIES = {
             _FORGE_PROOF + "packed_nodes",
         ],
         _FORGE_PROOF + "indexed_gate": [_FORGE_PROOF + "packed_index", _FORGE_PROOF + "emitted_gate"],
+        _FORGE_PROOF + "find_loop": [_FORGE_PROOF + "index_next", _WIRE_PREFIX + _WIRE_MISSING],
+        _FORGE_PROOF + "emitted_find": [
+            _FORGE_PROOF + "find_loop",
+            "Vesper." + _FIND_DEF + _ARENA_FUEL,
+        ] + ["Vesper.TableEquations.open_" + name for name in _FIND_SUCCESSORS],
+        _FORGE_PROOF + "scan_first": [_FORGE_PROOF + "segment_head", _FORGE_PROOF + "segment_tail"],
+        _FORGE_PROOF + "find_first": [_FORGE_PROOF + "emitted_find", _FORGE_PROOF + "scan_first"],
+        _FORGE_PROOF + "same_definition": [_FORGE_PROOF + "sameDefinition"],
+        _FORGE_PROOF + "first_missing": [_FORGE_PROOF + "same_definition", _WIRE_PREFIX + _WIRE_MISSING],
+        _FORGE_PROOF + "first_present": [_FORGE_PROOF + "same_definition"],
+        _FORGE_PROOF + "definition_search": [
+            _FORGE_PROOF + "find_first",
+            _FORGE_PROOF + "first_missing",
+            _FORGE_PROOF + "first_present",
+        ],
+        _FORGE_PROOF + "indexed_search": [_FORGE_PROOF + "packed_index", _FORGE_PROOF + "definition_search"],
+        _FORGE_PROOF + "emitted_enqueue": [
+            _FORGE_PROOF + "emitted_find",
+            "Vesper." + _ENQUEUE + _ARENA_FUEL,
+        ] + ["Vesper.TableEquations.open_" + name for name in _ENQUEUE_SUCCESSORS],
+        _FORGE_PROOF + "empty_queue": ["Vesper.bfs_clear", _FORGE_PROOF + "QueueColumns"],
+        _FORGE_PROOF + "extend_queue": [_FORGE_PROOF + "insertVisit", _FORGE_PROOF + "QueueColumns"],
+        _FORGE_PROOF + "enqueue_first": [
+            _FORGE_PROOF + "emitted_enqueue",
+            _FORGE_PROOF + "definition_search",
+            _FORGE_PROOF + "extend_queue",
+        ],
+        _FORGE_PROOF + "discovery_order": [_FORGE_PROOF + "Discovery"],
+        _FORGE_PROOF + "discovery_sound": [_FORGE_PROOF + "Discovery", _FORGE_PROOF + "ReachableId"],
+        _FORGE_PROOF + "root_visit": [_FORGE_PROOF + "empty_queue", _FORGE_PROOF + "enqueue_first"],
+        _FORGE_PROOF + "next_visit": [_FORGE_PROOF + "enqueue_first", _FORGE_PROOF + "emitted_enqueue"],
+        _FORGE_PROOF + "queue_head": [_FORGE_PROOF + "word_present", "Vesper.at_c"],
+        _FORGE_PROOF + "discovery_closed": [_FORGE_PROOF + "discovery_order", _FORGE_PROOF + "discovery_sound"],
+        _FORGE_PROOF + "discovery_bound": [_FORGE_PROOF + "discovery_order", _FORGE_PROOF + "discovery_sound"],
+        _FORGE_PROOF + "visit_children": [_FORGE_PROOF + "discovery_bound", _FORGE_PROOF + "next_visit"],
+        _FORGE_PROOF + "process_head": [_FORGE_PROOF + "queue_head", _FORGE_PROOF + "visit_children"],
+        _FORGE_PROOF + "queue_complete": [_FORGE_PROOF + "discovery_closed", _FORGE_PROOF + "queue_head"],
+        _FORGE_PROOF + "visit_closure": [_FORGE_PROOF + "process_head", _FORGE_PROOF + "queue_complete"],
+        _FORGE_PROOF + "children_ready": [_FORGE_PROOF + "emitted_enqueue"],
+        _FORGE_PROOF + "queue_ready": [_FORGE_PROOF + "children_ready"],
+        _FORGE_PROOF + "enqueue_closure": [
+            _FORGE_PROOF + "queue_ready",
+            _FORGE_PROOF + "root_visit",
+            _FORGE_PROOF + "visit_closure",
+        ],
+        _FORGE_PROOF + "graph_visits": [
+            _FORGE_PROOF + "graphChildren",
+            _FORGE_PROOF + "graphDomain",
+            _FORGE_PROOF + "enqueue_closure",
+        ],
     },
 }
 
@@ -5688,7 +5969,7 @@ def _bootstrap_evidence(ctx):
                         "crates/vesper-fiber-abi/src/cleanup.rs", "crates/vesper-fiber-abi/src/escrow/finish.rs"]
         if name == _ARENA_MODULE_NAME:
             sources = sources + [DYNAMIC_DRIVER, _AST_ROWS, _ARENA_STORAGE, _ARENA_INPUT, _ARENA_MATCH, _ARENA_SPECIALIZE, _INTERNER, _INDEX_ARENA, _LOOKUP_STRINGS, _FOLD_LOWER, _TOKEN_OPTION] + _TOKEN_SOURCES
-            sources = sources + [_ARENA_SOLVER, _ARENA_EXTRACTOR]
+            sources = sources + [_ARENA_SOLVER, _ARENA_EXTRACTOR, _SOLVER_SOURCE, _SOLVER_UTIL] + SLICE_SOURCES
         if spec.module == _BRACKET_MODULE:
             sources = sources + _BRACKET_INPUTS
         if spec.module == _LOAN_MODULE:

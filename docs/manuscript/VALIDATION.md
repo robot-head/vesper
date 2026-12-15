@@ -2,6 +2,42 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 lexer and string-view replay (#7802)
+
+**Owner review requested for the manuscript, tracker, evidence matrix and validation record.**
+On `d76c23688` the bootstrap fixed point and extraction replay passed 985
+theorems. The separate native chapter audit timed out in `FiberLease`.
+On `b9df11f8f` the 24 targeted Stage 2 tests, 13 CLI tests and 24 Forge
+authority tests passed. The CLI corpus exposed a later Forge decline
+on `examples/continuation_fission.ves` after the macro header fix.
+
+The isolated packed-word and dispatch replay checked 20 theorems and
+60 dependency edges. The independent string-view replay checked five
+theorems and 14 edges. Both used only `propext`, `Quot.sound` and
+`Classical.choice`. The combined Lean file also compiled with
+`lexer_registration` using `memory_view` at the exact parsed range.
+The instruction reader checks the two fault codes against the hosted
+runtime. The empty result after a fault describes a returning handler.
+The hosted handler terminates. Neither the scratch allocation nor native
+instruction selection follows from this emitter proof.
+
+The hosted `stage2_native_objects` run passed with 164/164 objects
+for each of five targets. The Linux host linked the expanded string
+probe, including all ten ordered pairs of UTF-8 boundaries of “hé界”
+and the eight fault cases. Object checks alone do not establish
+execution on macOS or Windows.
+
+```text
+aspect manuscript test
+env WASMTIME_BIN=WASMTIME VESPER_NATIVE_STORAGE_ROOT=HOSTED cargo +1.100.0 test --locked -p vesper-stage2-gate --test fixed_point stage2_native_objects -- --exact --nocapture
+env WASMTIME_BIN=WASMTIME cargo +1.100.0 test --locked -p vesper-stage2-gate --test cli_front -- cli_front_answers_as_recorded --exact --nocapture
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
+```
+
+Use the five target objects built by `.aspect/hosted-sequence.axl` for
+`HOSTED`. The programs above must use the same checkout for extraction,
+execution and source hashes.
+
 ## Chapter 1 compiler and replay follow-up (#7802)
 
 **Owner review required for the manuscript and evidence matrix.**
@@ -26,6 +62,38 @@ bazel build //:cli_wasm //:vesper-port-builder.wasm
 env VESPER_PORT_COMPILER=NATIVE VESPER_PORT_BUILDER=BUILDER.wasm VESPER_PORT_WASMTIME=WASMTIME VESPER_STAGE2_SERIAL=1 cargo +1.100.0 test --locked -p vesper-forge --test authority
 WASMTIME run --dir .::. CLI.wasm forge lean tests/fixtures/lean_extract/escrow_views.ves
 aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
+```
+
+## Chapter 1 first-order arena graph search (#7802)
+
+**Owner review required for the manuscript and evidence matrix.** The
+arena extraction now includes the production search, e-graph and plan
+extractor. Renaming the two colliding entry points keeps the first-order
+solver and the parameterized traversal in one Lean module. For every
+successful visit using the emitted search, `solver_history` recovers the
+current AST request, graph result, decoded plan and matching first-order
+proposal. The solver equations distinguish exhaustion and rejection.
+This does not prove search termination or equivalence of the enclosing
+optimizer to its shipped binary.
+
+Both affected guests returned zero under Stage 2b, including the empty
+pending stack, cascading congruences and ordered-child regression.
+Stage 2 formatting passed. Lint reported the same 27 diagnostics by
+function and code as the baseline. Optimized and unoptimized extraction
+and report checks passed. Lean 4.35.0 compiled the combined module.
+In scratch the operand equation simplified for the emitted search. It
+failed after replacing bytes with the limit, address with the next cursor
+or the extractor's source class with the direct class.
+A focused kernel replay checked 9,701 declarations for ten claims and
+42 required dependencies with no macro markers and only `propext`,
+`Classical.choice` and `Quot.sound`.
+`aspect manuscript test` passed. Repeat publication validation and
+native builds on the integrated head.
+
+```text
+env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- tail_arena --test-threads 1
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
+bazel build //:vesper_shipped_unix
 ```
 
 ## Chapter 1 marker and lexer checks (#7802)
@@ -347,6 +415,26 @@ aspect manuscript test
 aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
 ```
+
+## Chapter 1 Forge visit queue (#7802)
+
+**Owner review requested** for queue traversal, the evidence matrix, gap 22 and this record.
+
+Use the definition search commands below. Forge now inserts both root forms and discovered children through `enqueue`. The native and Stage 2 builds produced the same object (SHA-256 `36fc29b259d84633ab447e685db2e14b64645428d0f6a46ff4be93a16aa7f4a6`) and the native binding was unchanged. All 26 authority tests passed, including repeated edges, cycles and two traversal orders for the first parent in fault and success paths. Rust formatting, the Clippy driver and Vesper formatting passed. Stage 2 lint reported zero diagnostics with partial analysis.
+
+Isolated Aspect checks compared optimized and unoptimized extraction and reports, rejected a changed insertion branch and verified required dependencies. Two Stage 2 builds emitted identical combined Lean source (SHA-256 `14ad8330e3b9d2459dbda7edb47c1371a167984a241ae50dc633b69b75ae108c`). Lean 4.35.0 kernel replay checked all 154 Forge theorems in two requests. Only `propext`, `Classical.choice` and `Quot.sound` occurred.
+
+`emitted_enqueue` covers the production insertion routine. Given complete successor lists for a finite domain whose indices fit below the sentinel, `enqueue_closure` iterates those emitted calls from cleared state and proves sufficient fuel, exact reachability, uniqueness and decreasing parent indices. `graph_visits` specializes the result to call and handler targets when their count is below the sentinel. It does not prove that `requirements_in` reads those lists, handles faults correctly, builds the required paths or emits all authorities.
+
+## Chapter 1 Forge definition search (#7802)
+
+**Owner review requested** for the search description, the evidence matrix, gap 22 and this record.
+
+Use the dispatch and reporting commands below with `crates/vesper-forge/vesper/src/authority.ves` for formatting and lint. The node, rule and visited checks now use the same `find_definition` routine. The native and Stage 2 Forge builds produced the same object (SHA-256 `6bcddc7e5f568e0fe5865d74e73e4d2e205870e7d4aba2c472db7decce211ade`) and the native binding was unchanged. All 25 authority tests passed, including a cycle with shared package and item numbers and a missing pair whose two numbers occur separately. Rust formatting, the Clippy driver and Vesper formatting passed. Stage 2 lint reported zero diagnostics with partial analysis.
+
+Isolated Aspect checks compared optimized and unoptimized extraction and reports, rejected a redirected item comparison and checked the dependencies of all 135 Forge theorems in two Lean 4.35.0 kernel replay requests. Only `propext`, `Classical.choice` and `Quot.sound` occurred. Two Stage 2 builds produced identical combined Lean source (SHA-256 `e47923d4b7e51f4dc59b011672ee6a9a3469e9f28051e950832069fa3882c106`).
+
+`emitted_find` proves sufficient fuel and the exact scan on arbitrary words. `indexed_search` proves first-match and absence behavior for packed graph columns whose indices are strictly below the sentinel. The visited table still needs its invariant throughout traversal. These proofs alone do not establish graph closure.
 
 ## Chapter 1 Forge graph index (#7802)
 
