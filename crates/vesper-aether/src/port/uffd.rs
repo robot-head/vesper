@@ -78,6 +78,10 @@ pub(super) fn open_ready(features: u64) -> Result<(RawFd, UffdRoute), Unavailabl
         .map_err(|error| unavailable(error, probe.unprivileged_userfaultfd, probe.cap_sys_ptrace))
 }
 
+pub(super) fn frame_of(address: usize) -> Option<u64> {
+    binding::host_frame_number(address as u64)
+}
+
 /// Free 2 MiB pages in the host pool, if reported by Linux.
 pub fn free_huge_pages() -> Option<u64> {
     binding::host_free_huge_pages()

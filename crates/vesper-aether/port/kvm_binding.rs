@@ -931,6 +931,7 @@ unsafe extern "C" {
     fn vesper_aether_kvm_live_allocations() -> i64;
     fn vesper_aether_kvm_host_cancel_faults(fd: i64, base: i64, capacity: i64) -> i64;
     fn vesper_aether_kvm_host_fault_target(result: *mut u64, base: i64, capacity: i64, granule: i64, address: i64, served: i64, budget: i64) -> i64;
+    fn vesper_aether_kvm_host_frame_number(result: *mut u64, address: i64) -> i64;
     fn vesper_aether_kvm_host_free_huge_pages(result: *mut u64) -> i64;
     fn vesper_aether_kvm_host_guest(result: *mut u64, pvh: i64, value: i64, replay: i64, regions: *mut u64, bytes: *mut u64) -> i64;
     fn vesper_aether_kvm_host_map_guest(result: *mut u64, fd: i64, capacity: i64, kind: *mut u64) -> i64;
@@ -986,6 +987,16 @@ pub fn host_fault_target(base: u64, capacity: u64, granule: u64, address: u64, s
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_aether_kvm_host_fault_target(result.as_mut_ptr(), base as i64, capacity as i64, granule as i64, address as i64, served as i64, budget as i64) };
     <Result<(u64, u64), vesper__aether_2kvm__events__FaultError> as Abi>::get(&result[0..])
+}
+
+/// Calls `host_frame_number` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_frame_number`).
+pub fn host_frame_number(address: u64) -> Option<u64> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_aether_kvm_host_frame_number` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_kvm_host_frame_number(result.as_mut_ptr(), address as i64) };
+    <Option<u64> as Abi>::get(&result[0..])
 }
 
 /// Calls `host_free_huge_pages` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_free_huge_pages`).

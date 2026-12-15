@@ -43,8 +43,11 @@ mod uffd {
     pub const PAGES_PER_HUGE_PAGE: usize = HUGE_PAGE_BYTES / PAGE_BYTES;
     /// `/proc/self/pagemap`: one LE u64 per virtual page, the frame number in
     /// bits 0..55 and "present" in bit 63.
+    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
     const PAGEMAP_ENTRY_BYTES: u64 = size_of::<u64>() as u64;
+    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
     const PAGEMAP_PFN_MASK: u64 = (1 << 55) - 1;
+    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
     const PAGEMAP_PRESENT_BIT: u32 = 63;
     /// Every seal a shared snapshot memfd carries.
     pub const SNAPSHOT_SEALS: u32 =
@@ -749,10 +752,27 @@ mod uffd {
         assert_eq!(byte, [0]);
     }
 
+    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    use super::uffd_port::frame_of;
+
+    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    use rust_frame_of as frame_of;
+
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[test]
+    fn pagemap_visibility_matches_kernel() {
+        let pages = [0xa5u8; PAGE_BYTES * 2];
+        let start = pages.as_ptr() as usize;
+        for address in [0, start, start + pages.len() - 1, usize::MAX] {
+            assert_eq!(frame_of(address), rust_frame_of(address));
+        }
+    }
+
     /// Physical frame number behind a virtual address, from
     /// `/proc/self/pagemap`. `None` if the page is not present or the kernel
     /// hides frame numbers (it does without `CAP_SYS_ADMIN`).
-    fn frame_of(address: usize) -> Option<u64> {
+    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    fn rust_frame_of(address: usize) -> Option<u64> {
         let f = std::fs::File::open("/proc/self/pagemap").ok()?;
         let mut e = [0u8; PAGEMAP_ENTRY_BYTES as usize];
         f.read_exact_at(&mut e, (address / PAGE_BYTES) as u64 * PAGEMAP_ENTRY_BYTES)

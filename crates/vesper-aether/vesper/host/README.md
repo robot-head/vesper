@@ -142,6 +142,11 @@ The returned `UffdProbe` includes a typed route or the kernel refusal.
 `free_huge_pages()` reads HugePages_Free from /proc/meminfo. An
 unreadable field is distinct from a pool containing zero free pages.
 
+`frame_number(address)` reads the current process’s pagemap entry for the
+containing 4 KiB page. It returns `None` for absent pages, an unreadable
+pagemap or a kernel-masked frame number. The Rust adapter uses this
+observation to compare shared pages before and after a private write.
+
 `ready_uffd(features, kernel_faults)` returns an open descriptor on
 success. The caller must close it. It tries userfaultfd(2), retries
 with UFFD_USER_MODE_ONLY for user-mode sessions and finally tries
