@@ -1196,6 +1196,31 @@ fn abba_restore_validation() {
 }
 
 #[test]
+fn borrowed_checkpoint_body_stops_before_digest_at_chunk_boundaries() {
+    use checkpoint::{ActivationCheckpoint, CheckpointLimits, vesper};
+    let limits = CheckpointLimits::default();
+    let mut cp = activation(&mut Rng(0xfeed));
+    cp.image = Some(Vec::new());
+    let overhead = cp.encode().len() - blake3::OUT_LEN;
+    for chunks in [1, 2, 3, 16] {
+        let boundary = chunks * blake3::CHUNK_LEN;
+        for len in [boundary - 1, boundary, boundary + 1] {
+            cp.image = Some(vec![0xa5; len - overhead]);
+            let mut bytes = cp.encode();
+            assert_eq!(bytes.len(), len + blake3::OUT_LEN);
+            assert_eq!(vesper::decode(&bytes, &limits).unwrap(), cp);
+            for at in [len - 1, len, bytes.len() - 1] {
+                bytes[at] ^= 1;
+                let expected = ActivationCheckpoint::decode(&bytes, &limits);
+                assert!(expected.is_err());
+                assert_eq!(vesper::decode(&bytes, &limits), expected);
+                bytes[at] ^= 1;
+            }
+        }
+    }
+}
+
+#[test]
 fn checkpoint_parser_reaches_fields_with_valid_digest() {
     use checkpoint::{ActivationCheckpoint, CheckpointLimits, vesper};
     let limits = CheckpointLimits::default();
