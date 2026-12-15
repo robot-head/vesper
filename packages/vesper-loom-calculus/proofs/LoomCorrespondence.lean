@@ -7529,4 +7529,196 @@ theorem prepared_scratch (h : Prepared b l nf) :
 
 end
 
+section
+
+
+-- A package name participates exactly when its winner table entry is
+-- present. Reuse the dense numbering invariant with this predicate.
+def winnerIndex (b : L) : L :=
+  { b with cmap := b.pof, clist := #[], marks := b.pof.map (fun mi => mi != Vesper.none) }
+
+def packageView (l : L) := { l with pof := #[], pname := #[], psel := #[] }
+
+structure PackageColumns (b : L) (i n : UInt64) (l : L) : Prop where
+  frame : packageView l = packageView b
+  width : b.pof.size = b.k.toNat
+  winners : l.psel = l.pname.map (sw b.pof)
+  columns : ∃ g, Numbered (winnerIndex b) true i n g ∧ g.cmap = l.pof ∧ g.clist = l.pname
+
+variable {b l : L} {i n : UInt64}
+
+theorem winner_entry (width : b.pof.size = b.k.toNat) (lt : i < b.k) :
+    sbool (winnerIndex b).marks i = (sw b.pof i != Vesper.none) := by
+  have inside : i.toNat < b.pof.size := by rw [width]; exact lt
+  simp [winnerIndex, bit_read, word_read, Array.getElem?_map, Array.getElem?_eq_getElem inside]
+
+theorem package_start (b : L) (width : b.pof.size = b.k.toNat) :
+    PackageColumns b 0 0 { b with pname := #[], psel := #[] } := by
+  refine ⟨rfl, width, by simp, winnerIndex b, numbered_start rfl ?_ width, rfl, rfl⟩
+  simp [winnerIndex, width]
+
+theorem package_entry {g : L} (ok : PackageColumns b i n l) (lt : i < b.k)
+    (cols : Numbered (winnerIndex b) true i n g) (same : g.cmap = l.pof) :
+    sw l.pof i = sw b.pof i ∧ sbool g.marks i = (sw l.pof i != Vesper.none) := by
+  have eq : sw g.cmap i = sw b.pof i := cols.unused i (by simp)
+  rw [same] at eq
+  refine ⟨eq, ?_⟩
+  simp [cols.mask, eq, winner_entry ok.width lt]
+
+def addPackage (l : L) (i n : UInt64) :=
+  { l with pname := l.pname.push i, psel := l.psel.push (sw l.pof i), pof := (setw l.pof i n).2 }
+
+theorem package_skip (ok : PackageColumns b i n l) (lt : i < b.k)
+    (skip : (sw l.pof i != Vesper.none) = false) : PackageColumns b (i + 1) n l := by
+  obtain ⟨g, cols, same, names⟩ := ok.columns
+  have off := (package_entry ok lt cols same).2.trans skip
+  exact ⟨ok.frame, ok.width, ok.winners, g, numbered_skip cols lt off, same, names⟩
+
+theorem package_add (ok : PackageColumns b i n l) (lt : i < b.k)
+    (yes : (sw l.pof i != Vesper.none) = true) : PackageColumns b (i + 1) (inc n) (addPackage l i n) := by
+  obtain ⟨g, cols, same, names⟩ := ok.columns
+  obtain ⟨winner, bit⟩ := package_entry ok lt cols same
+  refine ⟨ok.frame, ok.width, ?_, denseAdd true g i n, numbered_add cols lt (bit.trans yes), ?_, ?_⟩
+  · simp [addPackage, ok.winners, winner]
+  · simp [denseAdd, addPackage, same]
+  · simp [denseAdd, addPackage, names]
+
+end
+
+section
+
+
+def packageLoop : Nat → UInt64 → UInt64 → UInt64 → L → UInt64 × L
+  | 0 => fun _ _ _ _ => default
+  | f + 1 => openK1 (packageLoop f)
+
+def packageCode (f : Nat) := openK (packageLoop f)
+
+abbrev packageStepCost : Nat := 5
+abbrev packageEndCost : Nat := 2
+abbrev packageEntryCost : Nat := 2
+
+theorem package_loop {b : L} {i n : UInt64} {l : L}
+    (ok : PackageColumns b i n l) (le : i.toNat ≤ b.k.toNat) :
+    ∃ count out, PackageColumns b b.k count out ∧
+      Both (fun f => packageLoop f b.k i n l)
+        (fun f => «$block_package_indices_1$fuel» f b.k i n l) (count, out) := by
+  by_cases lt : i < b.k
+  · have before : i.toNat < b.k.toNat := lt
+    have step := successor lt
+    cases yes : (sw l.pof i != Vesper.none)
+    · obtain ⟨count, out, done, ⟨k, run⟩, j, check⟩ :=
+        package_loop (package_skip ok lt yes) (by omega)
+      refine ⟨count, out, done, ⟨k + 1, fun f => ?_⟩, j + packageStepCost, fun f => ?_⟩
+      · rw [← Nat.add_assoc, packageLoop]
+        simp only [openK1, decide_eq_true lt, yes]
+        exact run f
+      · rw [← Nat.add_assoc]
+        simp only [«$block_package_indices_1$fuel», «$block_package_indices_2$fuel»,
+          «$block_package_indices_5$fuel», «$block_package_indices_6$fuel»,
+          «$block_package_indices_7$fuel», decide_eq_true lt, yes]
+        exact check f
+    · obtain ⟨count, out, done, ⟨k, run⟩, j, check⟩ :=
+        package_loop (package_add ok lt yes) (by omega)
+      refine ⟨count, out, done, ⟨k + 1, fun f => ?_⟩, j + packageStepCost, fun f => ?_⟩
+      · rw [← Nat.add_assoc, packageLoop]
+        simp only [openK1, decide_eq_true lt, yes]
+        exact run f
+      · rw [← Nat.add_assoc]
+        simp only [«$block_package_indices_1$fuel», «$block_package_indices_2$fuel»,
+          «$block_package_indices_4$fuel», «$block_package_indices_6$fuel»,
+          «$block_package_indices_7$fuel», decide_eq_true lt, yes]
+        exact check f
+  · have eq := UInt64.toNat_inj.mp (Nat.le_antisymm le (Nat.le_of_not_lt lt))
+    subst i
+    refine ⟨n, l, ok, ⟨1, fun f => ?_⟩, packageEndCost, fun f => ?_⟩
+    · rw [packageLoop]
+      simp only [openK1, decide_eq_false lt]
+      rfl
+    · simp only [«$block_package_indices_1$fuel», «$block_package_indices_3$fuel», decide_eq_false lt]
+      rfl
+termination_by b.k.toNat - i.toNat
+decreasing_by all_goals omega
+
+theorem package_indices (b : L) (width : b.pof.size = b.k.toNat) :
+    ∃ count out, PackageColumns b b.k count out ∧
+      Both (fun f => packageCode f b b.k) (fun f => «package_indices$fuel» f b b.k) (count, out) := by
+  obtain ⟨count, out, done, ⟨k, run⟩, j, check⟩ := package_loop (package_start b width) (by simp)
+  refine ⟨count, out, done, ⟨k, fun f => run f⟩, j + packageEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  simp only [«package_indices$fuel», «$block_package_indices_0$fuel»]
+  exact check f
+
+end
+
+section
+
+
+variable {b l : L} {n : UInt64}
+
+theorem winner_names (ok : PackageColumns b b.k n l) (d : UInt64) :
+    d ∈ l.pname.toList ↔ d < b.k ∧ sw b.pof d ≠ Vesper.none := by
+  obtain ⟨g, cols, _, names⟩ := ok.columns
+  rw [← names]
+  apply (numbered_member cols).trans
+  apply and_congr_right
+  intro lt
+  simp [winner_entry ok.width lt]
+
+theorem package_lookup (ok : PackageColumns b b.k n l) {d : UInt64} (lt : d < b.k)
+    (present : sw b.pof d ≠ Vesper.none) :
+    sw l.pof d < n ∧ sw l.pname (sw l.pof d) = d := by
+  obtain ⟨g, cols, same, names⟩ := ok.columns
+  rw [← names, ← same]
+  exact numbered_target cols lt (by simpa [winner_entry ok.width lt])
+
+theorem package_missing (ok : PackageColumns b b.k n l) {d : UInt64} (lt : d < b.k) :
+    sw l.pof d = Vesper.none ↔ sw b.pof d = Vesper.none := by
+  constructor
+  · intro eq
+    by_cases present : sw b.pof d = Vesper.none
+    · exact present
+    have less := UInt64.lt_iff_toNat_lt.mp (package_lookup ok lt present).1
+    rw [eq] at less
+    have top : Vesper.none.toNat + 1 = UInt64.size := rfl
+    have bound := UInt64.toNat_lt n
+    unfold UInt64.size at top
+    omega
+  · intro absent
+    obtain ⟨g, cols, same, _⟩ := ok.columns
+    have unchanged : sw g.cmap d = sw b.pof d :=
+      cols.unused d (by simp [winner_entry ok.width lt, absent])
+    rwa [← same, unchanged]
+
+theorem package_slot (ok : PackageColumns b b.k n l) {p : UInt64} (lt : p < n) :
+    ∃ d, d < b.k ∧ sw b.pof d ≠ Vesper.none ∧ l.pname[p.toNat]? = some d ∧
+      l.psel[p.toNat]? = some (sw b.pof d) ∧ sw l.pof d = p := by
+  obtain ⟨g, cols, same, names⟩ := ok.columns
+  have width : l.pname.size = n.toNat := by rw [← names]; exact cols.width
+  have inside : p.toNat < l.pname.size := by rw [width]; exact lt
+  have hit : l.pname[p.toNat]? = some (sw l.pname p) := by
+    rw [word_read, Array.getElem?_eq_getElem inside]
+    rfl
+  have mem : sw l.pname p ∈ l.pname.toList := by simpa using Array.mem_of_getElem? hit
+  obtain ⟨bound, present⟩ := (winner_names ok _).mp mem
+  refine ⟨_, bound, present, hit, ?_, ?_⟩
+  · rw [ok.winners, Array.getElem?_map, hit]
+    rfl
+  · rw [← same, ← names]
+    exact numbered_inverse cols p lt
+
+def ManifestWinners (b : L) := ∀ d, d < b.k → sw b.pof d ≠ Vesper.none →
+  ∃ m, b.mans[(sw b.pof d).toNat]? = some m ∧ m.name = d
+
+theorem package_selected (ok : PackageColumns b b.k n l) (wins : ManifestWinners b)
+    {p : UInt64} (lt : p < n) :
+    ∃ m, Selected l p m ∧ l.pname[p.toNat]? = some m.name ∧ sw l.pof m.name = p := by
+  obtain ⟨d, bound, present, name, choice, lookup⟩ := package_slot ok lt
+  obtain ⟨m, hit, eq⟩ := wins d bound present
+  have mans := congrArg L.mans ok.frame
+  change l.mans = b.mans at mans
+  refine ⟨m, ⟨_, choice, by rwa [mans]⟩, by rwa [eq], by rwa [eq]⟩
+
+end
+
 end Vesper.LoomCorrespondence

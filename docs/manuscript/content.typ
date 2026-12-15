@@ -3482,6 +3482,8 @@ pub fn audit_ddc_bootstrap_quorum(
 + *OIDC-Scoped Namespaces, Slopsquatting Quarantine, and Lila Quorum:* Unscoped names (`std/*`) belong solely to Vesper's standard platform; third-party packages require `@org/pkg` identities bound via keyless Sigstore OIDC to Rekor v2 transparency logs and TUF metadata. During `vesper add` (especially under `VESPER_AGENT_MODE=1`), Loom checks edit distance, namespace age, and trust cost, while binary cache artifacts require at least two independent `Lila` builder attestations matching the exact `BLAKE3` output digest.
 + *Content-Addressed Store (`~/.vesper/store/`) and Reflink Workspaces:* Source trees, `.vhir` interfaces, pre-saturated e-graph bundles, native `.o` archives, and `.olean` proof certificates are indexed by `BLAKE3(derivation_inputs)` and materialized into workspaces via OS copy-on-write reflinks (`clonefile` on APFS, `FICLONE` on XFS/Btrfs).
 
+Given a table of manifest winners indexed by name, Loom assigns consecutive package numbers in increasing name ID order. `package_indices` verifies this scan. `package_selected` connects each package to its manifest when the table entries refer to manifests of the corresponding names.
+
 The capability pass marks manifest ceilings, dependency effects and feature effects. The feature pass marks default requests, dependency requests, feature names, subfeatures and root requests. Given valid packed intervals, in-range feature names and fresh indices, `prepare_indices` verifies the generated initializer through both traversals and row setup.
 
 Loom assigns capability and feature columns separately. Each pass visits string IDs in increasing order, gives each marked ID the next column and clears that mark. `dense_indices` proves both passes for a fresh destination list and maps and marks of the declared size. `numbered_features` supplies the lookup guarantees for requests whose IDs were marked.
@@ -15171,6 +15173,12 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [Given fresh indices and valid inputs, the generated initializer builds capability columns, reuses cleared marks for feature columns and initializes the rows.],
   [#_evidence("LoomCorrespondence", "prepared_span", "prepared_root", "prepared_default", "prepared_columns", "prepared_scratch")],
   [The columns contain exactly the in-range IDs from the corresponding traversal. Marks are clear. Root and default requests for live packages with representable feature matrices satisfy the lookup preconditions.],
+  [#_evidence("LoomCorrespondence", "winner_entry", "package_start", "package_entry", "package_skip", "package_add")],
+  [At each name the scan reads the original winner. It either skips an absent name or appends the name and its manifest index together.],
+  [#_evidence("LoomCorrespondence", "package_loop", "package_indices", "winner_names", "package_lookup", "package_missing")],
+  [Given a winner table of the declared size, the generated scan terminates, preserves absence and assigns consecutive package numbers in increasing name order.],
+  [#_evidence("LoomCorrespondence", "package_slot", "package_selected")],
+  [If every present winner refers to a manifest of that name, every assigned package has the selected manifest and its name maps back to the package.],
   [#_evidence("Exchange", "steps", "exchange", "insufficient")],
   [The generated loops preserve sequence contents under reserve and exchange both arrays on each iteration, including disjoint fields of a shared record.],
   [#_evidence("ReleaseContract", "least_closed", "ceiling_exact", "upgrade_chain", "client_transport", "distinct_brand_rejected", "table_exact", "table_transport", "ordered_extension", "layout_bounds", "field_access")],
