@@ -28,6 +28,51 @@ const SEALS: i32 = SEAL_SEAL | SEAL_SHRINK | SEAL_GROW | SEAL_WRITE;
 const ALLOCATE: i32 = 0;
 const WORD_BYTES: u64 = 8;
 
+const NO_RESERVE: i32 = 0x4000;
+
+pub copy enum GuestMapping {
+    LazyAnonymous,
+    SharedWriter,
+    PrivateCopy,
+    LazyCopy
+}
+
+fn mapping_flags(kind: GuestMapping) -> i32 {
+    match kind {
+        GuestMapping::LazyAnonymous => PRIVATE_ANON | NO_RESERVE,
+        GuestMapping::SharedWriter => SHARED,
+        GuestMapping::PrivateCopy => PRIVATE,
+        GuestMapping::LazyCopy => PRIVATE | NO_RESERVE,
+    }
+}
+
+// Use a fresh kernel-chosen address. Private hugetlb mappings reserve
+// COW pages immediately, preventing a deferred fault when the pool is
+// exhausted. Lazy mappings defer the ordinary page allocation.
+pub fn map_guest(
+    fd: i32,
+    capacity: u64,
+    kind: GuestMapping
+) -> Result[u64, u32] eff [Ffi[KvmHost]] {
+    if !valid_capacity(capacity, false) {
+        return Result::Err(EINVAL);
+    }
+    let flags = mapping_flags(kind);
+    let (base, err) = KvmHost::map_checked(0, capacity, RW, flags, fd, 0);
+    if base == MAP_FAILED {
+        Result::Err(err)
+    } else {
+        Result::Ok(base)
+    }
+}
+
+fn map_image(fd: i32, capacity: u64, kind: GuestMapping) -> u64 eff [Ffi[KvmHost]] {
+    match map_guest(fd, capacity, kind) {
+        Result::Ok(base) => base,
+        Result::Err(_) => MAP_FAILED,
+    }
+}
+
 pub copy enum PagePolicy {
     Small,
     PreferHuge,
@@ -139,12 +184,12 @@ fn check_snapshot(fd: i32, capacity: u64, base: u64) -> Option[bool] eff [Ffi[Kv
     if shrink == 0 || grow == 0 {
         return Option::Some(false);
     }
-    let shared = KvmHost::mmap(0, capacity, RW, SHARED, fd, 0);
+    let shared = map_image(fd, capacity, GuestMapping::SharedWriter);
     if shared != MAP_FAILED {
         let _ = KvmHost::munmap(shared, capacity);
         return Option::Some(false);
     }
-    let sibling = KvmHost::mmap(0, capacity, RW, PRIVATE, fd, 0);
+    let sibling = map_image(fd, capacity, GuestMapping::PrivateCopy);
     if sibling == MAP_FAILED {
         // A private hugetlb mapping needs its own COW reservation.
         return Option::None;
@@ -161,7 +206,7 @@ fn load_copy(
     in cmdline: Slice[u8],
     verify: bool
 ) -> Load eff [Ffi[KvmHost]] {
-    let writable = KvmHost::mmap(0, capacity, RW, SHARED, fd, 0);
+    let writable = map_image(fd, capacity, GuestMapping::SharedWriter);
     if writable == MAP_FAILED {
         return Load::Unavailable;
     }
@@ -178,7 +223,7 @@ fn load_copy(
         Result::Err(_) => return Load::Invalid,
         Result::Ok(_) => {},
     }
-    let base = KvmHost::mmap(0, capacity, RW, PRIVATE, fd, 0);
+    let base = map_image(fd, capacity, GuestMapping::PrivateCopy);
     if base == MAP_FAILED {
         return Load::Unavailable;
     }
@@ -242,6 +287,13 @@ pub fn shared_image(
 }
 
 test {
+    fn test_only_lazy_mappings_defer_reservation() -> bool {
+        mapping_flags(GuestMapping::SharedWriter) == SHARED
+            && mapping_flags(GuestMapping::PrivateCopy) == PRIVATE
+            && mapping_flags(GuestMapping::LazyCopy) == (PRIVATE | NO_RESERVE)
+            && mapping_flags(GuestMapping::LazyAnonymous) == (PRIVATE_ANON | NO_RESERVE)
+    }
+
     fn test_snapshot_size_must_match_host_and_granule() -> bool {
         let max = MAX_RAM_MIB *% MIB;
         valid_capacity(PAGE, false)
