@@ -23,6 +23,7 @@ const PREFIX: usize = size_of::<i32>();
 const MAX_REPLY: u64 = 1 << 20;
 const FRAGMENT: u64 = 71;
 const PAIRS: usize = 12;
+const REPLAY_CLIENT: &[u8] = b"flux-replay";
 
 fn frame<'a>(trace: &mut &'a [u8]) -> &'a [u8] {
     let size = i32::from_be_bytes(trace[..PREFIX].try_into().unwrap());
@@ -131,6 +132,119 @@ fn dial_replays_both_address_families_and_releases_its_socket() {
         assert_ne!(std::fs::read_link(&path).ok(), Some(socket));
         channel::channel_close(&mut channel);
         worker.join().unwrap();
+    }
+}
+
+fn local_endpoint(endpoints: &mut channel::Endpoints) -> TcpListener {
+    let ip = std::net::Ipv4Addr::LOCALHOST;
+    let listener = TcpListener::bind((ip, 0)).unwrap();
+    endpoints
+        .add(&ip.octets(), listener.local_addr().unwrap().port(), 0)
+        .unwrap();
+    listener
+}
+
+fn connect(
+    endpoints: &channel::Endpoints,
+    der: &[u8],
+    public: &[u8],
+) -> Result<channel::Channel, ChannelError> {
+    channel::channel_connect(
+        endpoints,
+        TIMEOUT_MS,
+        HOST.as_bytes(),
+        der,
+        public,
+        REPLAY_CLIENT,
+        None,
+        &[],
+        &[],
+        0,
+        MAX_REPLY,
+    )
+}
+
+#[test]
+fn session_negotiates_before_replaying_requests_without_sasl() {
+    let mut endpoints = channel::endpoints_new();
+    let listener = local_endpoint(&mut endpoints);
+    let peer = peer(&PKCS_ECDSA_P256_SHA256, &[]);
+    let worker = std::thread::spawn(move || {
+        let (server, _) = listener.accept().unwrap();
+        server.set_read_timeout(Some(TIMEOUT)).unwrap();
+        broker(rustls::StreamOwned::new(peer.server, server));
+    });
+    let mut session = connect(&endpoints, &peer.der, &peer.public).unwrap();
+    let mut trace = TRACE;
+    // Discovery has already exchanged the first pair.
+    frame(&mut trace);
+    frame(&mut trace);
+    for _ in 1..PAIRS {
+        let response = session.request(frame(&mut trace), MAX_REPLY).unwrap();
+        let header = PREFIX + size_of::<i32>();
+        assert_eq!(response, &frame(&mut trace)[header..]);
+    }
+    assert!(trace.is_empty());
+    session.close();
+    worker.join().unwrap();
+}
+
+#[test]
+fn failed_session_setup_closes_tcp_without_trying_the_next_peer() {
+    let empty = channel::endpoints_new();
+    assert!(matches!(
+        connect(&empty, &[], &[]),
+        Err(ChannelError::InvalidEndpoint)
+    ));
+    for bad_pin in [false, true] {
+        let mut endpoints = channel::endpoints_new();
+        let listener = local_endpoint(&mut endpoints);
+        let fallback = local_endpoint(&mut endpoints);
+        fallback.set_nonblocking(true).unwrap();
+        let peer = peer(&PKCS_ECDSA_P256_SHA256, &[]);
+        let worker = std::thread::spawn(move || {
+            let (server, _) = listener.accept().unwrap();
+            server.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let mut io = rustls::StreamOwned::new(peer.server, server);
+            if !bad_pin {
+                let mut trace = TRACE;
+                let expected = frame(&mut trace);
+                let mut request = vec![0; expected.len()];
+                io.read_exact(&mut request).unwrap();
+                assert_eq!(request, expected);
+                // Correlation ID only, missing the ApiVersions payload.
+                io.write_all(&[0, 0, 0, 4, 0, 0, 0, 1]).unwrap();
+                io.flush().unwrap();
+            }
+            match io.read(&mut [0]) {
+                Ok(0) => (),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                    ) => {}
+                other => panic!("expected peer shutdown, got {other:?}"),
+            }
+        });
+        let pin: &[u8] = if bad_pin { b"wrong" } else { &peer.der };
+        let error = connect(&endpoints, pin, &peer.public).err().unwrap();
+        if bad_pin {
+            assert_eq!(
+                error,
+                ChannelError::ChannelTls {
+                    error: ChannelTlsError::CertificateMismatch
+                }
+            );
+        } else {
+            assert!(matches!(error, ChannelError::ChannelWire { .. }));
+        }
+        worker.join().unwrap();
+        assert_eq!(
+            fallback.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 }
 
