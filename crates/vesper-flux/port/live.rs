@@ -170,7 +170,6 @@ auto.create.topics.enable=false
 struct Connection {
     _tcp: TcpStream,
     channel: channel::Channel,
-    corr: i64,
 }
 
 impl Drop for Connection {
@@ -198,11 +197,7 @@ impl Connection {
             &broker.public_key,
         )
         .unwrap();
-        let mut conn = Self {
-            _tcp: tcp,
-            channel,
-            corr: DISCOVERY_ID,
-        };
+        let mut conn = Self { _tcp: tcp, channel };
         let count = channel::channel_negotiate(
             &mut conn.channel,
             DISCOVERY_ID,
@@ -213,7 +208,8 @@ impl Connection {
         assert!(count > 0);
         // Local rejection must leave the connection usable for SASL.
         let mut invalid =
-            wire::kw_req_metadata(METADATA_VERSION, conn.corr + 1, CLIENT_ID, b"test").unwrap();
+            wire::kw_req_metadata(METADATA_VERSION, conn.channel.next_id(), CLIENT_ID, b"test")
+                .unwrap();
         invalid[VERSION_AT..VERSION_AT + size_of::<i16>()]
             .copy_from_slice(&UNSUPPORTED_VERSION.to_be_bytes());
         assert_eq!(
@@ -223,6 +219,15 @@ impl Connection {
                 version: i64::from(UNSUPPORTED_VERSION)
             })
         );
+        let stale =
+            wire::kw_req_metadata(METADATA_VERSION, DISCOVERY_ID, CLIENT_ID, b"test").unwrap();
+        assert!(matches!(
+            conn.channel.request(&stale, MAX_FRAME as u64),
+            Err(channel::ChannelError::ChannelWire {
+                error: channel::vesper__flux_2wire__KwErr::WireProtocol(_)
+            })
+        ));
+        assert_eq!(conn.channel.next_id(), DISCOVERY_ID + 1);
         conn.authenticate(mode);
         client::client_connection(routes, node, true).unwrap();
         conn
@@ -232,24 +237,13 @@ impl Connection {
         &mut self,
         request: impl FnOnce(i64) -> Result<Vec<u8>, E>,
     ) -> Vec<u8> {
-        self.exchange(false, request)
-    }
-
-    fn exchange<E: std::fmt::Debug>(
-        &mut self,
-        flexible: bool,
-        request: impl FnOnce(i64) -> Result<Vec<u8>, E>,
-    ) -> Vec<u8> {
-        self.corr += 1;
-        let bytes = request(self.corr).unwrap();
-        let reply = channel::channel_call(&mut self.channel, &bytes, MAX_FRAME as u64).unwrap();
-        let header = wire::kw_resp_header(&reply, self.corr, flexible).unwrap();
-        reply[header as usize..].to_vec()
+        let bytes = request(self.channel.next_id()).unwrap();
+        self.channel.request(&bytes, MAX_FRAME as u64).unwrap()
     }
 
     fn authenticate(&mut self, mechanism: Mechanism) {
-        let initial = self.corr + 1;
-        self.corr = channel::channel_authenticate(
+        let initial = self.channel.next_id();
+        let last = channel::channel_authenticate(
             &mut self.channel,
             mechanism,
             initial,
@@ -264,7 +258,8 @@ impl Connection {
             Mechanism::Plain => 1,
             Mechanism::Scram256 | Mechanism::Scram512 => 2,
         };
-        assert_eq!(self.corr, initial + additional_requests);
+        assert_eq!(last, initial + additional_requests);
+        assert_eq!(self.channel.next_id(), last + 1);
     }
 
     fn wait_leaders(&mut self, routes: &mut client::Client, topic: &[u8]) {
@@ -348,7 +343,8 @@ impl Connection {
             let deadline = Instant::now() + START_TIMEOUT;
             while member.as_ref().joining() {
                 assert!(Instant::now() < deadline, "member id challenge");
-                let frame = client::group_joined(&mut member, &reply, conn.corr + 1, CLIENT_ID)?;
+                let frame =
+                    client::group_joined(&mut member, &reply, conn.channel.next_id(), CLIENT_ID)?;
                 reply = conn.call(|_| Ok::<_, wire::KwErr>(frame));
             }
             client::group_synced(&mut member, &reply)
@@ -437,7 +433,7 @@ impl Connection {
                 client::producer_registered(&mut producer, topic, GROUP_REGISTRATION, &reply)
             });
             self.retry(routes, |conn, _| {
-                let reply = conn.exchange(true, |corr| {
+                let reply = conn.call(|corr| {
                     client::group_commit(
                         &producer,
                         &member,
@@ -458,7 +454,7 @@ impl Connection {
             assert!(!producer.as_ref().active());
             let deadline = Instant::now() + START_TIMEOUT;
             loop {
-                let reply = self.exchange(true, |corr| {
+                let reply = self.call(|corr| {
                     wire::kw_req_offset_fetch(
                         OFFSET_FETCH_VERSION,
                         corr,
@@ -640,6 +636,16 @@ fn native_sasl_ssl_against_apache_kafka() {
             client::client_bootstrap(&mut routes, LOOPBACK.as_bytes(), broker.port.into());
         assert_eq!(client::client_candidates(&routes), [bootstrap]);
         let mut conn = Connection::open(&broker, &mut routes, bootstrap, mode);
+        // Start at the signed boundary and exercise a negative ID on the wire.
+        let count = channel::channel_negotiate(
+            &mut conn.channel,
+            i64::from(i32::MAX),
+            CLIENT_ID,
+            MAX_FRAME as u64,
+        )
+        .unwrap();
+        assert!(count > 0);
+        assert_eq!(conn.channel.next_id(), i64::from(i32::MIN));
         let created = conn.call(|corr| {
             wire::kw_req_create_topic(CREATE_VERSION, corr, CLIENT_ID, mechanism.as_bytes(), 1)
         });
