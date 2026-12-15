@@ -57,6 +57,13 @@ two. The standalone H3 process separately checks that live Vesper objects
 return to baseline after HTTP requests, migration, resumption and disposal
 for each cipher. This checks for leaks independently of allocation frequency.
 
+Warp's custom raw `Responder::on_stream` is exposed as an iterator over
+the authenticated payload and a bounded reply encoder. The protected
+`raw_custom_dispatch` test checks overlapping STREAMs, an empty FIN,
+ACK skipping and transformed replies in one packet. Loss notifications
+remain available through `raw_event`. The host supplies connection and
+address metadata when observing protected sends.
+
 ## Prism H3 and UMEM
 
 | Rust suite | Candidate and remaining checks |

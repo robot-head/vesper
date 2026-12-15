@@ -380,6 +380,103 @@ fn raw_echo_and_ack_retire_only_ack_eliciting_packets() {
 }
 
 #[test]
+fn raw_custom_dispatch_empty_implicit_fin_and_bounded_writes() {
+    const PING: u8 = 1;
+    const STREAM_FIN: u8 = 0x09;
+    const ID: u8 = 4;
+    const MAX_OFFSET: u64 = (1 << 62) - 1;
+    const MARKER: u8 = 0xa5;
+    const PAYLOAD: &[u8] = b"response";
+    let input = [PING, STREAM_FIN, ID];
+    let item = port::raw_next(&input, 0).unwrap().get().unwrap();
+    assert_eq!(item.start, input.len() as u64);
+    assert_eq!(item.end, item.start);
+    assert!(!item.has_length.get());
+    assert!(item.fin.get());
+    assert_eq!(item.stream_id, u64::from(ID));
+    assert!(port::raw_next(&input, item.end).unwrap().get().is_none());
+    assert!(port::raw_next(&input[..input.len() - 1], 0).is_err());
+    let mut encoded = [MARKER; MIN_INITIAL];
+    let size = port::raw_encode(&mut encoded, item.stream_id, 0, true, PAYLOAD).unwrap() as usize;
+    assert!(size > PAYLOAD.len());
+    let mut short = [MARKER; MIN_INITIAL];
+    for len in 0..size {
+        assert_eq!(
+            port::raw_encode(&mut short[..len], item.stream_id, 0, true, PAYLOAD).unwrap(),
+            0
+        );
+        assert_eq!(short, [MARKER; MIN_INITIAL]);
+    }
+    assert!(port::raw_encode(&mut short, item.stream_id, MAX_OFFSET, false, PAYLOAD).is_err());
+    assert_eq!(short, [MARKER; MIN_INITIAL]);
+    let mut tx = raw(port::Responder::Discard);
+    for _ in 0..tx.as_ref().queue().len() {
+        assert!(port::raw_reply(&mut tx, &encoded[..size]).unwrap());
+    }
+    assert!(!port::raw_reply(&mut tx, &encoded[..size]).unwrap());
+}
+
+#[test]
+fn raw_custom_dispatch_preserves_overlaps_fin_and_coalesces_replies() {
+    const ID: u64 = 4096;
+    const OFFSET: u64 = 123;
+    const DATA: &[u8] = b"custom";
+    const RESPONSE: &[u8] = b"CUSTOM";
+    const PING: u8 = 1;
+    let (mut client, mut server, _) = connected_keys();
+    let mut tx = raw(port::Responder::Discard);
+    let mut rx = raw(port::Responder::Discard);
+    let mut frames = [0; MIN_INITIAL];
+    let mut used = port::raw_encode(&mut frames, ID, OFFSET, false, DATA).unwrap() as usize;
+    let end = OFFSET + DATA.len() as u64;
+    used += port::raw_encode(&mut frames[used..], ID, OFFSET, false, DATA).unwrap() as usize;
+    used += port::raw_encode(&mut frames[used..], ID, end, true, &[]).unwrap() as usize;
+    assert!(port::raw_reply(&mut tx, &[]).is_err());
+    assert!(port::raw_reply(&mut tx, &frames[..used - 1]).is_err());
+    frames[used] = PING;
+    assert!(port::raw_reply(&mut tx, &frames[..=used]).is_err());
+    assert_eq!(tx.as_ref().queued(), 0);
+    assert!(port::raw_reply(&mut tx, &frames[..used]).unwrap());
+    let mut wire = raw_packet(&mut tx, &mut client, SERVER_SCID, 0);
+    let got = port::raw_open(&mut rx, &mut server, &mut wire, SERVER_SCID, 1).unwrap();
+    let input = &wire[got.header_len as usize..][..got.payload_len as usize];
+    let mut at = 0;
+    let mut produced = 0;
+    for fin in [false, false, true] {
+        let item = port::raw_next(input, at).unwrap().get().unwrap();
+        assert_eq!(item.stream_id, ID);
+        assert_eq!(item.offset, if fin { end } else { OFFSET });
+        assert_eq!(item.fin.get(), fin);
+        assert!(item.has_length.get());
+        assert_eq!(
+            &input[item.start as usize..item.end as usize],
+            if fin { &[] } else { DATA }
+        );
+        at = item.end;
+        produced += port::raw_encode(
+            &mut frames[produced..],
+            item.stream_id,
+            item.offset,
+            fin,
+            if fin { &[] } else { RESPONSE },
+        )
+        .unwrap() as usize;
+    }
+    assert!(port::raw_next(input, at).unwrap().get().is_none());
+    assert!(port::raw_reply(&mut rx, &frames[..produced]).unwrap());
+    assert_eq!(rx.as_ref().queued(), 1);
+    let mut answer = raw_packet(&mut rx, &mut server, CLIENT_SCID, 1);
+    let opened = port::raw_open(&mut tx, &mut client, &mut answer, CLIENT_SCID, 2).unwrap();
+    let payload = &answer[opened.header_len as usize..][..opened.payload_len as usize];
+    let first = port::raw_next(payload, 0).unwrap().get().unwrap();
+    assert_eq!(&payload[first.start as usize..first.end as usize], RESPONSE);
+    assert_eq!(tx.as_ref().report().acked, 1);
+    assert_eq!(tx.as_ref().report().stream_frames, 3);
+    assert_eq!(rx.as_ref().report().echoed_bytes, 0);
+    assert!(payload.ends_with(&frames[..produced]));
+}
+
+#[test]
 fn raw_oversized_reply_falls_back_to_ack_only() {
     let (mut client, mut server, _) = connected_keys();
     let mut tx = raw(port::Responder::Discard);
