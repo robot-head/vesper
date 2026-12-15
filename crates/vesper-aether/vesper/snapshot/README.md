@@ -49,6 +49,17 @@ address, allowing a restore at a different location.
 `snapshot_hotset_entry` accepts only the canonical `hotset-` prefix
 followed by a decimal `u32` slot ID with no leading zeros.
 
+Build a table of `u64` pairs containing the slot ID and page count in
+snapshot order. If several VMs use the same slot ID, the first match
+determines its page count. Before saving a bundle, call
+`snapshot_hotset_record` for each recording to check both values.
+
+On restore, `snapshot_same_object` compares the manifest's artifact
+domain, blob kind, length and full digest. Page offsets are separate
+from object identity. For each remaining child, `snapshot_hotset_child`
+checks the canonical name and blob kind, looks up the slot's page count
+and checks the byte limit before the store opens the blob.
+
 ## Rust adapter and tests
 
 The Cargo `vesper-port` adapter converts metadata in batches of up to
@@ -57,18 +68,26 @@ The Rust host owns the page vectors. Linux x86-64 uses the [Vesper
 artifact reader](../artifact/README.md) for verified CAS access. Other
 platforms and the default build retain the Rust reader.
 
+The Linux integration test records faults, persists the hot set, reopens
+the store and restores the same snapshot under a different VM ID and
+host address. It checks that a private write stays private and verifies
+which pages still fault after prefetch in both COPY and CONTINUE modes.
+
 ```
 vesper test crates/vesper-aether/vesper/snapshot
 cargo +1.100.0 test --locked -p vesper-aether --features vesper-port --lib snapshot_port::
 cargo +1.100.0 test --locked -p vesper-aether --features vesper-port --test snapshot --test hotset_store
+VESPER_REQUIRE_UFFD=1 cargo +1.100.0 test --locked -p vesper-aether --features vesper-port,uffd --test shared_memfd recorded_bundle_prefetches_a_relocated_snapshot
 bazel test --config=stage2-ports //crates/vesper-aether:port_snapshot_test //crates/vesper-aether:port_hotset_store_test
 ```
 
 The map ABBA workload validates and materializes 64 VM slots of 64 pages
 each, all sharing one immutable host span. The manifest workload encodes
 one 1,024-page private slot and one 1,024-page shared slot, with the
-validation pass outside the timed windows.
+validation pass outside the timed windows. The bundle workload builds
+the slot table and validates 256 hot-set children without disk I/O.
 
 ```
 taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_snapshot_ -- --ignored --nocapture --test-threads=1
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_bundle_children -- --ignored --nocapture --test-threads=1
 ```

@@ -477,3 +477,12 @@ pub(crate) enum SnapshotQuery {
     SlotId(u32),
     Fault(u64),
 }
+
+/// Errors when validating a snapshot hot-set tree child or recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BundleFault {
+    UnexpectedEntry,
+    UnknownSlot(u32),
+    PageCount(u32),
+    Oversized,
+}

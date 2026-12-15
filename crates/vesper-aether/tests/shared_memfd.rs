@@ -446,3 +446,96 @@ fn seal_preferring_huge_falls_back_for_images_below_two_mib() {
     );
     assert_eq!(&sealed.memfd().read_page(0).unwrap()[..], &patterned(1)[..]);
 }
+
+#[test]
+fn recorded_bundle_prefetches_a_relocated_snapshot() {
+    use std::collections::BTreeMap;
+    use vesper_aether::hotset_store::{load_hot_sets, persist_hot_sets};
+    use vesper_aether::{
+        CasPage, Limits, MemorySlot, PAGE_SIZE_4K, PageMapping, Permission, SlotSnapshot,
+        SnapshotMap,
+    };
+    use vesper_loom_cas::{Domain, Store};
+
+    const TEST: &str = "recorded_bundle";
+    if !available(TEST) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let data = patterned(7);
+    let blob = store.put_blob(Domain::Artifact, data.as_ref()).unwrap();
+    let page = PageMapping::PrivateCow(CasPage {
+        object: blob.id,
+        object_len: blob.size,
+        offset: 0,
+    });
+    let mut slots = [SlotSnapshot {
+        slot: MemorySlot {
+            vm_id: 1,
+            slot_id: 3,
+            guest_start: 0,
+            host_virtual_start: 0x7000_0000,
+            byte_len: 4 * PAGE_SIZE_4K,
+            permission: Permission::Private,
+        },
+        pages: vec![page, PageMapping::Zero, page, PageMapping::Zero],
+    }];
+    let id = slots[0].slot.slot_id;
+    let bundle = {
+        let map = SnapshotMap::validate(&slots, Limits::default()).unwrap();
+        let src = map.slot_source(&store, slots[0].slot.vm_id, id).unwrap();
+        let cold = LazyRegion::new(src.page_count()).unwrap();
+        let (_, stats, order) = cold
+            .serve_recording(&src, 2, |t| {
+                assert_eq!(t.read_u8(2 * PAGE_BYTES), Some(data[0]));
+                assert_eq!(t.read_u8(PAGE_BYTES), Some(0));
+                assert!(t.write_u8(2 * PAGE_BYTES, 0xff));
+            })
+            .unwrap();
+        assert_eq!((stats.faults, stats.copied, stats.zeroed), (2, 1, 1));
+        assert_eq!(order, [2, 1]);
+        let hot = HotSet::from_fault_order(src.page_count(), &order, order.len()).unwrap();
+        persist_hot_sets(&store, &slots, &BTreeMap::from([(id, hot)]))
+            .unwrap()
+            .bundle
+    };
+    drop(store);
+
+    // Reopen the store with a fresh VM and HVA. The private write above
+    // must not appear in the snapshot, including on a prefetched page.
+    slots[0].slot.vm_id = 2;
+    slots[0].slot.host_virtual_start = 0x9000_0000;
+    let store = Store::open(dir.path()).unwrap();
+    let sets = load_hot_sets(&store, &bundle, &slots).unwrap();
+    let hot = &sets[&id];
+    assert_eq!(hot.pages(), [1, 2]);
+    let map = SnapshotMap::validate(&slots, Limits::default()).unwrap();
+    let src = map.slot_source(&store, slots[0].slot.vm_id, id).unwrap();
+    let check = |t: &Toucher<'_>| {
+        for i in [2, 1, 3, 0] {
+            let expected = if i % 2 == 0 {
+                data.as_ref()
+            } else {
+                &[0; PAGE_BYTES]
+            };
+            assert_eq!(t.read_page(i).unwrap().as_ref(), expected);
+        }
+    };
+    let copy = LazyRegion::new(src.page_count()).unwrap();
+    let pre = copy.prefetch(&src, hot).unwrap();
+    assert_eq!((pre.copied, pre.prefetched), (2, 2));
+    let (_, stats, order) = copy.serve_recording(&src, 2, check).unwrap();
+    assert_eq!(order, [3, 0]);
+    assert_eq!((stats.faults, stats.copied, stats.zeroed), (2, 1, 1));
+
+    let memfd = Arc::new(SealedMemfd::from_source(&src).unwrap());
+    let Some(minor) = minor_available(TEST, &memfd) else {
+        return;
+    };
+    let pre = minor.prefetch(hot).unwrap();
+    assert_eq!((pre.continued, pre.prefetched), (2, 2));
+    let (_, stats, order) = minor.serve_recording(2, check).unwrap();
+    assert_eq!(order, [3, 0]);
+    assert_eq!((stats.faults, stats.continued), (2, 2));
+}
