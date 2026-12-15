@@ -33,6 +33,15 @@ LOOM_CRATES = {
             directory = "vesper/boot",
         ),
         struct(
+            name = "entropy_package",
+            directory = "vesper/entropy",
+            deps = [
+                "//crates/vesper-aether:rng_package_x86_64",
+                "//packages/vesper-std/fs:package",
+                "//packages/vesper-std/hash:package",
+            ],
+        ),
+        struct(
             name = "host_package",
             directory = "vesper/host",
             deps = [

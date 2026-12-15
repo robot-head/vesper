@@ -272,11 +272,12 @@ VESPER_REQUIRE_UFFD=1 cargo +1.100.0 test -p vesper-aether --features vesper-por
 ```
 
 On Linux x86-64, the Bazel `:host_port_tests` suite builds the shipped
-Vesper runner and links the KVM, device and RNG objects into five
+Vesper runner and links the KVM, device, entropy and RNG objects into five
 integration tests. It supplies `VESPER_AETHER_KVM` and includes the
 runner tests normally ignored by Cargo. Its `:host_port` test library
 enables `vesper-port`, `kvm` and `uffd` without the Rust KVM crates.
-The default crate and device-only `:port` library remain unchanged.
+Both this suite and the `:port` library use the [clone entropy
+package](../entropy/README.md). The default crate keeps the Rust mixer.
 
 ```
 bazel test --config=stage2-ports //crates/vesper-aether:host_port_tests
@@ -318,6 +319,7 @@ Rust 1.100.0 throughout.
 | --- | ---: | ---: |
 | Live userfaultfd resolution | 1.059 | 1.011–1.112 |
 | Live userfaultfd resolution, reference compiler | 1.046 | 1.037–1.049 |
+| Clone entropy mixing | 20.61 | 19.18–29.05 |
 | PVH parse | 8.442 | 8.233–8.564 |
 | Slot plan | 11.316 | 10.492–11.588 |
 | Guest memory lookup | 5.42 | 5.10–6.06 |
@@ -336,11 +338,12 @@ Rust 1.100.0 throughout.
 The host was also running builds. The wide intervals for virtqueue,
 seccomp evaluation and net reflect timing variability. No guest ran
 during these benchmarks. The host refused access to `/dev/kvm`.
-Use the userfaultfd command above and run the remaining workloads with
+Use the userfaultfd command above, follow the [entropy workload](../entropy/README.md)
+and run the remaining workloads with
 the same port compiler and CPU affinity.
 
 ```
-taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib --test abba_pvh --test abba_slot_plan -- --ignored --nocapture --test-threads=1 --skip abba_uffd_resolution
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib --test abba_pvh --test abba_slot_plan -- --ignored --nocapture --test-threads=1 --skip abba_uffd_resolution --skip abba_entropy_mix
 ```
 
 ## Port coverage and remaining work
@@ -376,9 +379,10 @@ shared byte reference.
 The default Linux implementation still uses `kvm-ioctls` and
 `kvm-bindings`. Linux AArch64 userfaultfd and the separate Windows
 WHPX backend remain Rust. The Vesper hardware RNG packages cover
-RDRAND and RNDR on their supported targets. OS entropy collection,
-mixing, fork and CAS orchestration, VMM thread setup and seccomp
-installation still involve Rust. These production paths need separate
+RDRAND and RNDR on their supported targets. The Linux x86-64 Vesper port
+also gathers OS entropy and mixes both sources. Other platforms still
+use Rust for that step. Fork and CAS orchestration, VMM thread setup
+and seccomp installation still involve Rust. These production paths need separate
 migration and qualification before their dependencies can be removed.
 
 The [crate flip gate](../../flip-gate.json) selects the queue and device
