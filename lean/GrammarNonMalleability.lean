@@ -1,5 +1,5 @@
--- Vesper Grammar (§30.4): Strong non-malleability from roundtrip identity and
--- canonical LEB128 varint non-overlong uniqueness.
+-- Vesper Grammar (§30.4 and §2.2). Canonical encodings and prediction
+-- uniqueness for context-free grammar alternatives.
 --
 -- What is proved, and about which model:
 -- * `canonical_roundtrip_implies_non_malleable`: generic proof over `ByteArray`
@@ -10,6 +10,9 @@
 -- * `decodeCanonicalLeb` / `encodeCanonicalLeb`: executable canonical unsigned
 --   LEB128 codec rejecting overlong zero-padded continuations, proven injective
 --   (`canonical_leb128_injective`) across arbitrary-length encodings.
+-- * `LL.verified_trace` proves uniqueness of leftmost production choices
+--   after stable FIRST and FOLLOW passes with disjoint prediction sets.
+--   The theorem does not identify a hand-written parser with the grammar.
 --
 -- No `sorry`, no `admit`, and no custom axioms are used.
 
@@ -198,5 +201,356 @@ theorem canonical_leb128_boundary_vectors :
     decodeCanonicalLeb (encodeCanonicalLeb 16384) = some 16384 := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
     simp [encodeCanonicalLeb_eq, stepDecode]
+
+/-!
+The LL(k) conflict test in `crates/vesper-syntax/src/ll2_grammar.rs`.
+Alternatives have indices within each left-hand side, even if two right-hand
+sides coincide. The hypotheses below are local table closure at convergence
+and an empty conflict report. Neither mentions any complete derivation.
+-/
+namespace LL
+
+variable {T N : Type}
+
+inductive Symbol (T N : Type) where
+  | terminal (token : T)
+  | ref (name : N)
+
+structure Grammar (T N : Type) where
+  start : N
+  eof : T
+  rules : N → List (List (Symbol T N))
+
+abbrev Language (T : Type) := List T → Prop
+abbrev Table (T N : Type) := N → Language T
+
+-- `concat_sets` keeps a full prefix even if the second set is empty.
+def concatSets (k : Nat) (left right : Language T) : Language T :=
+  fun word => ∃ u, left u ∧
+    ((k ≤ u.length ∧ word = u) ∨
+      (u.length < k ∧ ∃ v, right v ∧ word = (u ++ v).take k))
+
+def singleton (word : List T) : Language T := fun v => v = word
+
+def symbolSet (first : Table T N) : Symbol T N → Language T
+  | .terminal token => singleton [token]
+  | .ref name => first name
+
+-- The Rust loop may stop when the accumulator is empty. The existential
+-- on the left of concatSets makes that state absorbing for every symbol.
+def firstFold (k : Nat) (first : Table T N) (acc : Language T)
+    (rhs : List (Symbol T N)) : Language T :=
+  rhs.foldl (fun current sym => concatSets k current (symbolSet first sym)) acc
+
+def firstSeq (k : Nat) (first : Table T N) (rhs : List (Symbol T N)) : Language T :=
+  firstFold k first (singleton []) rhs
+
+def predict (k : Nat) (first follow : Table T N) (name : N)
+    (rhs : List (Symbol T N)) : Language T :=
+  concatSets k (firstSeq k first rhs) (follow name)
+
+variable {g : Grammar T N} {k : Nat} {first follow : Table T N}
+
+structure Closed (g : Grammar T N) (k : Nat) (first follow : Table T N) : Prop where
+  production : ∀ {name : N} {i : Nat} {rhs word}, (g.rules name)[i]? = some rhs →
+    firstSeq k first rhs word → first name word
+  eof : follow g.start [g.eof]
+  occurrence : ∀ {parent : N} {i : Nat} {before : List (Symbol T N)} {name after word},
+    (g.rules parent)[i]? = some (before ++ .ref name :: after) →
+    concatSets k (firstSeq k first after) (follow parent) word → follow name word
+
+def NoConflicts (g : Grammar T N) (k : Nat) (first follow : Table T N) : Prop :=
+  ∀ {name : N} {i j : Nat} {left right word}, i < j →
+    (g.rules name)[i]? = some left → (g.rules name)[j]? = some right →
+    predict k first follow name left word → predict k first follow name right word → False
+
+-- `Derives g rhs tokens choices` records the indices of the productions
+-- used in leftmost order. An empty right-hand side consumes no tokens.
+inductive Derives (g : Grammar T N) : List (Symbol T N) → List T → List Nat → Prop where
+  | nil : Derives g [] [] []
+  | terminal (rest : Derives g tail tokens choices) :
+      Derives g (.terminal t :: tail) (t :: tokens) choices
+  | expand (rule : (g.rules name)[i]? = some rhs)
+      (body : Derives g rhs left inner) (rest : Derives g tail right outer) :
+      Derives g (.ref name :: tail) (left ++ right) (i :: (inner ++ outer))
+
+-- The right context of an occurrence comes from the remainder of its
+-- parent's production followed by the parent's own context.
+inductive Context (g : Grammar T N) : N → List T → Prop where
+  | root : Context g g.start [g.eof]
+  | nested {i : Nat} {before : List (Symbol T N)} (parentContext : Context g parent suffix)
+      (rule : (g.rules parent)[i]? = some (before ++ .ref name :: after))
+      (right : Derives g after tokens choices) :
+      Context g name (tokens ++ suffix)
+
+-- A singleton terminal and the EOF seed are stored untruncated, even
+-- when k = 0. In the right operand only their prefix can be observed.
+def Covers (k : Nat) (set : Language T) (word : List T) : Prop :=
+  ∃ v, set v ∧ v.take k = word.take k
+
+theorem concat_prefix {left right : Language T} {u v : List T}
+    (hu : left (u.take k)) (hv : Covers k right v) :
+    concatSets k left right ((u ++ v).take k) := by
+  refine ⟨u.take k, hu, ?_⟩
+  by_cases full : k ≤ u.length
+  · exact Or.inl ⟨by simp [full], List.take_append_of_le_length full⟩
+  obtain ⟨w, member, same⟩ := hv
+  refine Or.inr ⟨by simp; omega, w, member, ?_⟩
+  rw [List.take_of_length_le (show u.length ≤ k by omega), List.take_append, List.take_append]
+  have shorter := congrArg (List.take (k - u.length)) same
+  simp only [List.take_take, Nat.min_eq_left (Nat.sub_le k u.length)] at shorter
+  rw [shorter]
+
+private theorem first_acc (closed : Closed g k first follow)
+    {rhs : List (Symbol T N)} {word : List T} {trace : List Nat}
+    (derivation : Derives g rhs word trace) (acc : Language T) (prior : List T)
+    (member : acc (prior.take k)) : firstFold k first acc rhs ((prior ++ word).take k) := by
+  induction derivation generalizing acc prior with
+  | nil => simpa [firstFold] using member
+  | @terminal tail tokens choices t rest ih =>
+    have step := concat_prefix (right := symbolSet first (.terminal t)) (v := [t])
+      member ⟨[t], rfl, rfl⟩
+    simpa only [firstFold, List.foldl_cons, List.append_assoc, List.singleton_append] using
+      ih _ _ step
+  | @expand name i rhs left inner tail right outer rule body rest ihBody ihRest =>
+    have inside : firstSeq k first rhs (left.take k) := by
+      simpa [firstSeq] using ihBody (singleton []) [] (by simp [singleton])
+    have step := concat_prefix (right := symbolSet first (.ref name)) (v := left)
+      member ⟨left.take k, closed.production rule inside, by rw [List.take_take, Nat.min_self]⟩
+    simpa only [firstFold, List.foldl_cons, List.append_assoc] using ihRest _ _ step
+
+theorem first_sound (closed : Closed g k first follow)
+    {rhs : List (Symbol T N)} {word : List T} {trace : List Nat}
+    (derivation : Derives g rhs word trace) : firstSeq k first rhs (word.take k) := by
+  simpa [firstSeq] using first_acc closed derivation (singleton []) [] (by simp [singleton])
+
+theorem follow_sound (closed : Closed g k first follow)
+    {name : N} {suffix : List T} (context : Context g name suffix) :
+    Covers k (follow name) suffix := by
+  induction context with
+  | root => exact ⟨_, closed.eof, rfl⟩
+  | nested _ rule right ih =>
+    have member := closed.occurrence rule (concat_prefix (first_sound closed right) ih)
+    exact ⟨_, member, by rw [List.take_take, Nat.min_self]⟩
+
+theorem predict_sound (closed : Closed g k first follow)
+    {name : N} {suffix word : List T} {rhs : List (Symbol T N)} {trace : List Nat}
+    (context : Context g name suffix) (body : Derives g rhs word trace) :
+    predict k first follow name rhs ((word ++ suffix).take k) :=
+  concat_prefix (first_sound closed body) (follow_sound closed context)
+
+theorem prediction_unique (closed : Closed g k first follow)
+    (disjoint : NoConflicts g k first follow)
+    {name : N} {i j : Nat} {lhs rhs : List (Symbol T N)}
+    {left right afterLeft afterRight : List T} {xs ys : List Nat}
+    (rule₁ : (g.rules name)[i]? = some lhs) (rule₂ : (g.rules name)[j]? = some rhs)
+    (context₁ : Context g name afterLeft) (context₂ : Context g name afterRight)
+    (body₁ : Derives g lhs left xs) (body₂ : Derives g rhs right ys)
+    (same : (left ++ afterLeft).take k = (right ++ afterRight).take k) : i = j := by
+  have predicted := predict_sound closed context₁ body₁
+  rw [same] at predicted
+  have other := predict_sound closed context₂ body₂
+  rcases Nat.lt_trichotomy i j with before | eq | after
+  · exact (disjoint before rule₁ rule₂ predicted other).elim
+  · exact eq
+  · exact (disjoint after rule₂ rule₁ other predicted).elim
+
+-- Maintain the surrounding right contexts while descending into a
+-- production or advancing over a symbol. This is a syntactic invariant:
+-- it mentions neither the lookahead tables nor the computed predictions.
+private def Available (g : Grammar T N) (rhs : List (Symbol T N)) (suffix : List T) : Prop :=
+  ∀ {before : List (Symbol T N)} {name after tokens choices},
+    rhs = before ++ .ref name :: after → Derives g after tokens choices →
+    Context g name (tokens ++ suffix)
+
+private theorem available_start (g : Grammar T N) :
+    Available g [.ref g.start] [g.eof] := by
+  intro before name after tokens choices eq right
+  cases before with
+  | nil =>
+    simp at eq
+    obtain ⟨rfl, rfl⟩ := eq
+    cases right
+    exact .root
+  | cons sym rest =>
+    simp at eq
+
+private theorem available_rhs {name : N} {i : Nat} {rhs : List (Symbol T N)}
+    {suffix : List T} (rule : (g.rules name)[i]? = some rhs)
+    (context : Context g name suffix) : Available g rhs suffix := by
+  intro before child after tokens choices eq right
+  subst rhs
+  exact .nested context rule right
+
+private theorem available_tail {sym : Symbol T N} {tail : List (Symbol T N)} {suffix : List T}
+    (available : Available g (sym :: tail) suffix) : Available g tail suffix := by
+  intro before name after tokens choices eq right
+  subst tail
+  exact available (before := sym :: before) rfl right
+
+-- Even where an expansion ends is forced. We compare the input including
+-- the caller's suffix, without assuming either derivation consumed the same
+-- number of tokens, so the induction also covers nullable alternatives.
+private theorem unique_prefix (closed : Closed g k first follow)
+    (disjoint : NoConflicts g k first follow)
+    {rhs : List (Symbol T N)} {left right afterLeft afterRight : List T}
+    {xs ys : List Nat} (leftDerivation : Derives g rhs left xs)
+    (rightDerivation : Derives g rhs right ys)
+    (available₁ : Available g rhs afterLeft) (available₂ : Available g rhs afterRight)
+    (input : left ++ afterLeft = right ++ afterRight) :
+    left = right ∧ xs = ys ∧ afterLeft = afterRight := by
+  induction leftDerivation generalizing right ys afterLeft afterRight with
+  | nil =>
+    cases rightDerivation
+    exact ⟨rfl, rfl, input⟩
+  | terminal rest ih =>
+    cases rightDerivation with
+    | terminal rest₂ =>
+      have same := (List.cons.inj input).2
+      obtain ⟨eq, trace, suffix⟩ :=
+        ih rest₂ (available_tail available₁) (available_tail available₂) same
+      exact ⟨by rw [eq], trace, suffix⟩
+  | @expand name i body left₁ xs₁ tail right₁ ys₁ rule inside rest ihInside ihRest =>
+    cases rightDerivation with
+    | @expand _ j other left₂ xs₂ _ right₂ ys₂ rule₂ inside₂ rest₂ =>
+      have context₁ := available₁ (before := []) rfl rest
+      have context₂ := available₂ (before := []) rfl rest₂
+      rw [List.append_assoc, List.append_assoc] at input
+      have choice := prediction_unique closed disjoint rule rule₂ context₁ context₂
+        inside inside₂ (congrArg (List.take k) input)
+      subst j
+      have same := Option.some.inj (rule.symm.trans rule₂)
+      subst other
+      obtain ⟨bodyEq, innerEq, suffix⟩ := ihInside inside₂
+        (available_rhs rule context₁) (available_rhs rule context₂) input
+      obtain ⟨restEq, outerEq, endEq⟩ := ihRest rest₂
+        (available_tail available₁) (available_tail available₂) suffix
+      exact ⟨by rw [bodyEq, restEq], by rw [innerEq, outerEq], endEq⟩
+
+theorem trace_unique (closed : Closed g k first follow)
+    (disjoint : NoConflicts g k first follow) {tokens : List T} {xs ys : List Nat}
+    (left : Derives g [.ref g.start] tokens xs)
+    (right : Derives g [.ref g.start] tokens ys) : xs = ys :=
+  (unique_prefix closed disjoint left right (available_start g) (available_start g) rfl).2.1
+
+-- The final passes over the flat production list. Grouping by the left
+-- side preserves input order and duplicate alternatives exactly as by_lhs.
+abbrev Row (T N : Type) := N × List (Symbol T N)
+
+def fromRows [DecidableEq N] (start : N) (eof : T) (rows : List (Row T N)) : Grammar T N :=
+  ⟨start, eof, fun name =>
+    rows.filterMap (fun row => if row.1 = name then some row.2 else none)⟩
+
+def firstInsert (k : Nat) (table : Table T N) (row : Row T N) : Table T N :=
+  fun name word => table name word ∨
+    name = row.1 ∧ firstSeq k table row.2 word
+
+-- lhs_follow is snapshotted once per production in Grammar::analyze.
+-- Taking the union over all occurrences includes every suffix, including
+-- an empty suffix and repeated occurrences of the same nonterminal.
+def followInsert (k : Nat) (first table : Table T N) (row : Row T N) : Table T N :=
+  fun name word => table name word ∨ ∃ before after,
+    row.2 = before ++ .ref name :: after ∧
+    concatSets k (firstSeq k first after) (table row.1) word
+
+def passes (insert : Table T N → Row T N → Table T N) (rows : List (Row T N))
+    (seed : Table T N) : Nat → Table T N
+  | 0 => seed
+  | n + 1 => rows.foldl insert (passes insert rows seed n)
+
+def firstAfter (k : Nat) (rows : List (Row T N)) : Nat → Table T N :=
+  passes (firstInsert k) rows (fun _ _ => False)
+
+def followAfter (k : Nat) (rows : List (Row T N)) (start : N) (eof : T)
+    (first : Table T N) : Nat → Table T N :=
+  passes (followInsert k first) rows (fun name word => name = start ∧ word = [eof])
+
+private theorem retained {insert : Table T N → Row T N → Table T N}
+    (grows : ∀ table row name word, table name word → insert table row name word)
+    (rows : List (Row T N)) (table : Table T N) {name : N} {word : List T}
+    (member : table name word) : rows.foldl insert table name word := by
+  induction rows generalizing table with
+  | nil => exact member
+  | cons row rows ih => exact ih _ (grows table row _ _ member)
+
+-- All insertions are inflationary. If a whole pass leaves the table
+-- unchanged, no earlier insertion can have been undone later in the pass.
+private theorem row_fixed {insert : Table T N → Row T N → Table T N}
+    (grows : ∀ table row name word, table name word → insert table row name word)
+    {rows : List (Row T N)} {table : Table T N} (fixed : rows.foldl insert table = table)
+    {row : Row T N} (member : row ∈ rows) : insert table row = table := by
+  induction rows with
+  | nil => contradiction
+  | cons head rows ih =>
+    rw [List.foldl_cons] at fixed
+    have unchanged : insert table head = table := by
+      funext name word
+      apply propext
+      exact ⟨fun added => fixed ▸ retained grows rows _ added, grows table head name word⟩
+    rcases List.mem_cons.mp member with rfl | tail
+    · exact unchanged
+    · rw [unchanged] at fixed
+      exact ih fixed tail
+
+private theorem row_member [DecidableEq N] {start name : N} {eof : T}
+    {rows : List (Row T N)} {i : Nat} {rhs : List (Symbol T N)}
+    (rule : ((fromRows start eof rows).rules name)[i]? = some rhs) :
+    (name, rhs) ∈ rows := by
+  obtain ⟨⟨lhs, body⟩, mem, selected⟩ := List.mem_filterMap.mp (List.mem_of_getElem? rule)
+  simp at selected
+  obtain ⟨rfl, rfl⟩ := selected
+  exact mem
+
+theorem sweep_closed [DecidableEq N] (start : N) (eof : T) (rows : List (Row T N))
+    (k firstPasses followPasses : Nat)
+    (stableFirst : firstAfter k rows (firstPasses + 1) = firstAfter k rows firstPasses)
+    (stableFollow : followAfter k rows start eof (firstAfter k rows firstPasses)
+      (followPasses + 1) = followAfter k rows start eof (firstAfter k rows firstPasses) followPasses) :
+    Closed (fromRows start eof rows) k (firstAfter k rows firstPasses)
+      (followAfter k rows start eof (firstAfter k rows firstPasses) followPasses) := by
+  let f := firstAfter k rows firstPasses
+  let h := followAfter k rows start eof f followPasses
+  change rows.foldl (firstInsert k) f = f at stableFirst
+  change rows.foldl (followInsert k f) h = h at stableFollow
+  constructor
+  · intro name i rhs word rule member
+    have unchanged := row_fixed (fun _ _ _ _ => Or.inl) stableFirst (row_member rule)
+    have added : firstInsert k f (name, rhs) name word := Or.inr ⟨rfl, member⟩
+    exact Eq.mp (congrFun (congrFun unchanged name) word) added
+  · change followAfter k rows start eof f followPasses start [eof]
+    clear stableFollow h
+    induction followPasses with
+    | zero => exact ⟨rfl, rfl⟩
+    | succ n ih =>
+      exact retained (insert := followInsert k f) (fun _ _ _ _ => Or.inl) rows _ ih
+  · intro parent i before name after word rule member
+    have unchanged := row_fixed (fun _ _ _ _ => Or.inl) stableFollow (row_member rule)
+    have added : followInsert k f h (parent, before ++ .ref name :: after) name word :=
+      Or.inr ⟨before, after, rfl, member⟩
+    exact Eq.mp (congrFun (congrFun unchanged name) word) added
+
+theorem verified_trace [DecidableEq N] (start : N) (eof : T) (rows : List (Row T N))
+    (k firstPasses followPasses : Nat)
+    (stableFirst : firstAfter k rows (firstPasses + 1) = firstAfter k rows firstPasses)
+    (stableFollow : followAfter k rows start eof (firstAfter k rows firstPasses)
+      (followPasses + 1) = followAfter k rows start eof (firstAfter k rows firstPasses) followPasses)
+    (disjoint : NoConflicts (fromRows start eof rows) k (firstAfter k rows firstPasses)
+      (followAfter k rows start eof (firstAfter k rows firstPasses) followPasses))
+    {tokens : List T} {xs ys : List Nat}
+    (left : Derives (fromRows start eof rows) [.ref start] tokens xs)
+    (right : Derives (fromRows start eof rows) [.ref start] tokens ys) : xs = ys :=
+  trace_unique (sweep_closed start eof rows k firstPasses followPasses stableFirst stableFollow)
+    disjoint left right
+
+#print axioms sweep_closed
+#print axioms verified_trace
+#print axioms concat_prefix
+#print axioms first_sound
+#print axioms follow_sound
+#print axioms predict_sound
+#print axioms prediction_unique
+#print axioms trace_unique
+
+end LL
 
 end Vesper.GrammarNonMalleability
