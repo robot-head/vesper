@@ -12,10 +12,11 @@
 // a checked source: the answer is the checker's diagnostics of those
 // components and the coverage the `vesper.recovery` metadata reports.
 //
-// Resource budgets that Rust measures over serialized Rust values (the AST
-// metadata and aggregate work) are not reproduced; a document over
-// publish.ves's `DOCUMENT_BOUND_BYTES` (the checked snapshot's bound), or one
-// that could reach them, is declined.
+// The recovery parser's work allowance is reproduced exactly (tokens of the
+// document, and per complete declaration its tokens squared and four times its
+// bytes). The budgets Rust measures over serialized Rust values (the AST
+// metadata and the aggregate work) are bounded from above by tokens and bytes
+// instead: a document that could reach them is declined, never answered.
 use @vesper/ast::{
     Ast, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_LITERAL, EX_NAME, EX_TUPLE, EX_UNARY,
     ItemNode, PAT_CONSTRUCTOR, TYPE_INFER, TYPE_NAMED, TYPE_TUPLE, adt_at, arg_at, effect_decl_at,
@@ -41,30 +42,43 @@ use @vesper/lsp-features::json::{put, put_string, put_u64};
 use @vesper-std/hash::blake3::{blake3, digest_bytes};
 use self::lens::{put_word};
 use self::publish::{
-    DIAGNOSTIC_RECORD_BYTES, DOCUMENT_BOUND_BYTES, LABEL_RECORD_BYTES, MAX_DIAGNOSTICS,
-    MAX_DIAGNOSTIC_BYTES
+    DIAGNOSTIC_RECORD_BYTES, LABEL_RECORD_BYTES, MAX_DIAGNOSTICS, MAX_DIAGNOSTIC_BYTES
 };
 use self::recovery::{
     CODE_WIDTH, DECLARATION_WORDS, DECL_KIND, DECL_STATUS, DIAGNOSTIC_END, DIAGNOSTIC_HEAD_WORDS,
     DIAGNOSTIC_START, DIAGNOSTIC_TEXT_LEN, HEADER_DECLARATIONS, HEADER_DIAGNOSTICS, HEADER_LEAVES,
     HEADER_NODES, HEADER_SITES, HEADER_STATUS, HEADER_WORDS, LEAF_WORDS, NODE_WORDS, NONE64,
-    NO_LIMIT_OVERRIDE, SITE_END, SITE_OWNER, SITE_START, SPAN_WORDS, TABLES_OK, TABLE_EFFECT,
-    TABLE_ENUM, TABLE_FUNCTION, TABLE_STRUCT
+    NINE_DIGIT, NO_LIMIT_OVERRIDE, SITE_END, SITE_OWNER, SITE_START, SPAN_WORDS, TABLES_OK,
+    TABLE_EFFECT, TABLE_ENUM, TABLE_FUNCTION, TABLE_STRUCT, ZERO_DIGIT, number
 };
 
 const WORD_BYTES: u64 = 8;
 
-// The documents the analysis answers are the checked snapshot's.
-// Serialized AST bytes per source byte, with margin (`analysis_bound_holds`
-// measures at most 21.4), and the work the aggregate budget leaves after the
-// parser's half: every component serializes the context and one function.
-const SERIALIZED_PER_BYTE: u64 = 24;
-const AGGREGATE_WORK: u64 = 2097152;
-// The budget units the walk charges: a `&str` per scope entry (copy), a bound
-// per binding (its size plus a name of at most 256 bytes), and the factor the
-// check work multiplies the walk by.
+// Serialized (serde_json) bytes of the AST items, bounded from above for the
+// aggregate budget and the module metadata limit: per item a fixed part (the
+// smallest item serializes to 314 bytes), per token that is not trivia and per
+// source byte (names and strings). Measured on every item of the repository's
+// packages and on dense expression shapes (at most 50 bytes per token, 33 on
+// random programs); the margin is at least 2.5x. The module and the lists the
+// components serialize add a wrapper.
+const SERIALIZED_PER_ITEM: u64 = 512;
+const SERIALIZED_PER_TOKEN: u64 = 128;
+const SERIALIZED_PER_BYTE: u64 = 3;
+const SERIALIZED_WRAPPER: u64 = 256;
+// The parser's failure Rust reports when the allowance runs out.
+const PARSER_FAILURE: Str = "complete_item_parse_unavailable";
+// The recovery parser's work: one unit per token of the document and per
+// byte, then per complete declaration one, its tokens times one more, and four
+// per byte (`Work::parse`). A count within this margin of the allowance is
+// declined (the lexer's end-of-input token is the only uncertainty).
+const PARSER_UNIT: u64 = 1;
+const PARSER_BYTE_FACTOR: u64 = 4;
+const PARSER_WORK_MARGIN: u64 = 16;
+// The aggregate budget the analysis draws on is what the gate leaves.
+// The budget units the walk charges: a `&str` per scope entry (copy) and per
+// binding (plus the binding's name), and the factor the check work multiplies
+// the walk by.
 const NAME_REF_BYTES: u64 = 16;
-const BIND_WORK: u64 = 272;
 const CHECK_WORK_FACTOR: u64 = 4;
 
 // `RecoveryLimits::default()`; the analysis limits are @vesper/editor-guard's
@@ -884,8 +898,11 @@ fn walk_pattern(
     work = wrapping_add(work, 1);
     let n = pat_at(in a, p);
     if n.kind == PAT_BIND {
-        scope.push(n.a);
-        work = wrapping_add(work, BIND_WORK);
+        // `scope.insert(n)` of a set: a name bound again is the same entry.
+        if !contains_symbol(in scope, n.a) {
+            scope.push(n.a);
+        }
+        work = wrapping_add(work, wrapping_add(NAME_REF_BYTES, name_bytes(in a, n.a).len()));
     } else if n.kind == PAT_TUPLE {
         for i in 0..list_len(in a, n.a) {
             let r = walk_pattern(
@@ -1296,10 +1313,124 @@ pub fn scoped_recovery(in text: Str, in rows: ChunkSeq[u64]) -> Scoped {
             metadata: metadata_of(in bytes, in analyzed, in unavailable)
         };
     }
-    if head != LETTER_O || bytes.len() > DOCUMENT_BOUND_BYTES {
+    if head != LETTER_O {
         return declined();
     }
-    open_analysis(in text, in rows, in t, sink unavailable)
+    let open = match gate_open(in answer.as_slice()) {
+        Option::Some(o) => o,
+        Option::None => return declined(),
+    };
+    open_analysis(in text, in rows, in t, sink unavailable, in open)
+}
+
+// The budgets an open gate leaves: the aggregate work (`O <left> <parser>`)
+// and the recovery parser's allowance.
+struct GateOpen {
+    left: u64,
+    parser: u64
+}
+
+fn gate_open(in answer: Slice[u8]) -> Option[GateOpen] {
+    let left_from = REFUSAL_PREFIX_BYTES;
+    let left_to = digits_end(in answer, left_from);
+    let parser_from = wrapping_add(left_to, 1);
+    let parser_to = digits_end(in answer, parser_from);
+    let left = match number(in answer, left_from, left_to) {
+        Option::Some(n) => n,
+        Option::None => return Option::None,
+    };
+    let parser = match number(in answer, parser_from, parser_to) {
+        Option::Some(n) => n,
+        Option::None => return Option::None,
+    };
+    Option::Some(GateOpen { left: left, parser: parser })
+}
+
+fn digits_end(in bytes: Slice[u8], from: u64) -> u64 {
+    let mut at = from;
+    while at < bytes.len() {
+        let b = bytes.try_get(at).unwrap_or(0);
+        if b < ZERO_DIGIT || b > NINE_DIGIT {
+            break;
+        }
+        at = wrapping_add(at, 1);
+    }
+    at
+}
+
+// What the complete declarations cost: the recovery parser's work, and the
+// serialized bytes of the context items and of the functions (an upper bound,
+// see `SERIALIZED_PER_TOKEN`).
+struct Costs {
+    parser: u64,
+    context: u64,
+    functions: u64,
+    function_count: u64
+}
+
+fn leaf_word(in rows: ChunkSeq[u64], in t: Tables, i: u64, column: u64) -> u64 {
+    word_at(in rows, wrapping_add(wrapping_add(t.leaf_at, wrapping_mul(i, LEAF_WORDS)), column))
+}
+
+fn declaration_costs(in rows: ChunkSeq[u64], in t: Tables, length: u64) -> Costs {
+    // The lexer's tokens: every leaf, and the end-of-input token the table
+    // may leave out.
+    let mut tokens = t.leaves;
+    let last = if t.leaves == 0 {
+        0
+    } else {
+        leaf_word(in rows, in t, wrapping_sub(t.leaves, 1), LEAF_KIND)
+    };
+    if t.leaves == 0 || last != widen_u64(k_eof()) {
+        tokens = wrapping_add(tokens, 1);
+    }
+    let mut costs = Costs {
+        parser: wrapping_add(wrapping_mul(length, PARSER_UNIT), wrapping_mul(tokens, PARSER_UNIT)),
+        context: 0,
+        functions: 0,
+        function_count: 0
+    };
+    let mut at: u64 = 0;
+    for d in 0..t.declarations {
+        if declaration_word(in rows, in t, d, DECL_STATUS) != STATUS_COMPLETE {
+            continue;
+        }
+        let start = declaration_start(in rows, in t, d);
+        let end = declaration_end(in rows, in t, d);
+        while at < t.leaves && leaf_word(in rows, in t, at, LEAF_START) < start {
+            at = wrapping_add(at, 1);
+        }
+        let mut all: u64 = 0;
+        let mut syntax: u64 = 0;
+        let mut k = at;
+        while k < t.leaves && leaf_word(in rows, in t, k, LEAF_END) <= end {
+            all = wrapping_add(all, 1);
+            if token_class(leaf_word(in rows, in t, k, LEAF_KIND)) != TOKEN_TRIVIA {
+                syntax = wrapping_add(syntax, 1);
+            }
+            k = wrapping_add(k, 1);
+        }
+        let span = wrapping_sub(end, start);
+        let parse = wrapping_add(
+            wrapping_mul(all, wrapping_add(all, 1)),
+            wrapping_mul(span, PARSER_BYTE_FACTOR)
+        );
+        costs.parser = wrapping_add(costs.parser, wrapping_add(PARSER_UNIT, parse));
+        let serialized = wrapping_add(
+            SERIALIZED_PER_ITEM,
+            wrapping_add(
+                wrapping_mul(syntax, SERIALIZED_PER_TOKEN),
+                wrapping_mul(span, SERIALIZED_PER_BYTE)
+            )
+        );
+        if declaration_word(in rows, in t, d, DECL_KIND) == TABLE_FUNCTION {
+            costs.functions = wrapping_add(costs.functions, serialized);
+            costs.function_count = wrapping_add(costs.function_count, 1);
+        } else {
+            costs.context = wrapping_add(costs.context, serialized);
+        }
+    }
+    costs
 }
 
 // The complete declarations of an open gate.
@@ -1307,14 +1438,14 @@ fn open_analysis(
     in text: Str,
     in rows: ChunkSeq[u64],
     in t: Tables,
-    sink unavailable: ChunkSeq[u64]
+    sink unavailable: ChunkSeq[u64],
+    in open: GateOpen
 ) -> Scoped {
     let bytes = text.as_bytes();
     let mut pending = unavailable;
     let mut keep_complete = ChunkSeq::new[u8]();
     let mut keep_context = ChunkSeq::new[u8]();
     let mut indices = ChunkSeq::new[u64]();
-    let mut functions: u64 = 0;
     for d in 0..t.declarations {
         let complete = declaration_word(in rows, in t, d, DECL_STATUS) == STATUS_COMPLETE;
         let kind = declaration_word(in rows, in t, d, DECL_KIND);
@@ -1329,16 +1460,23 @@ fn open_analysis(
         if complete {
             indices.push(d);
         }
-        if kind == TABLE_FUNCTION {
-            functions = wrapping_add(functions, 1);
-        }
     }
-    // The aggregate work budget: every component serializes the context and
-    // one function, at most the whole document each time. That staging, the
-    // walks and the check work below draw on the one balance.
-    let serialized = wrapping_mul(bytes.len(), SERIALIZED_PER_BYTE);
-    let staging = wrapping_mul(wrapping_add(functions, 2), serialized);
-    if staging > AGGREGATE_WORK {
+    // The recovery parser parses the complete declarations within its
+    // allowance, or Rust refuses with the parser's failure.
+    let costs = declaration_costs(in rows, in t, bytes.len());
+    if costs.parser > wrapping_add(open.parser, PARSER_WORK_MARGIN) {
+        return failed(bytes.len(), in PARSER_FAILURE);
+    }
+    if wrapping_add(costs.parser, PARSER_WORK_MARGIN) > open.parser {
+        return declined();
+    }
+    // The aggregate work budget: the module is serialized once, then (unless
+    // the context is refused as a whole) the context once and every component
+    // serializes the context and one function. That staging, the walks and
+    // the check work below draw on the one balance.
+    let context_bytes = wrapping_add(SERIALIZED_WRAPPER, costs.context);
+    let module = wrapping_add(context_bytes, costs.functions);
+    if module > editor_limits().metadata_bytes || module > open.left {
         return declined();
     }
     let module_text = match blanked(in bytes, in rows, in t, in keep_complete) {
@@ -1404,6 +1542,16 @@ fn open_analysis(
     let mut nominal_cost: u64 = 0;
     let global = validate(in a, in context, inout nominal_cost);
     if global == DECLINE {
+        return declined();
+    }
+    let mut staging = module;
+    if global == NO_REASON {
+        staging = wrapping_add(
+            wrapping_add(staging, context_bytes),
+            wrapping_add(wrapping_mul(costs.function_count, context_bytes), costs.functions)
+        );
+    }
+    if staging > open.left {
         return declined();
     }
     // Rust charges every function's walk, and `nominal_cost * 4` per walked unit
@@ -1491,7 +1639,7 @@ fn open_analysis(
             let check_work = wrapping_mul(wrapping_mul(work, nominal_cost), CHECK_WORK_FACTOR);
             total_work = wrapping_add(total_work, check_work);
         }
-        if total_work > AGGREGATE_WORK {
+        if total_work > open.left {
             return declined();
         }
         if walked != NO_REASON {
