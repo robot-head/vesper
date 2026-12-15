@@ -32,6 +32,22 @@ failures by replacing that connection.
 
 The index tests independently build the little-endian headers, positions, ownership spans and BLAKE3 checksums. They cover every prefix of two sample files, rollback, corrupted frames, retention, rejoining with unpublished local positions and release only through a committed epoch. These tests exercise in-memory file images. Durability under power loss still needs verification with the storage host.
 
+## Kafka sink batches
+
+`vesper-kafka-batches` includes progress recovery and groups weighted
+rows by output partition. The Vesper planner counts destinations, computes
+exclusive ends and places each row in the next free slot of its partition.
+It preserves input order and marks each full batch and final partial batch.
+The adapter uses these indices to borrow the original cells. The host
+continues to own transactional delivery, record encoding calls and LSN checks.
+
+`output_plan_matches_partition_scans_and_batch_boundaries` compares 160
+combinations of input size, key column, partition count and batch cap against
+the independent Rust hash and scan. `output_plan_abba` measures ordering
+and row traversal for 4,096 rows with a batch cap of 64, excluding network
+and encoding. On CPU 6 the seven-sample Vesper/Rust elapsed time ratios
+were 8.891×, 0.801× and 0.119× at 1, 16 and 128 partitions respectively.
+
 ## Kafka sink recovery
 
 Enable `vesper-kafka-progress` to validate the stable OffsetFetch result

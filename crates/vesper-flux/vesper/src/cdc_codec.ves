@@ -1,7 +1,7 @@
 // Module cdc_codec of @vesper/flux: CdcHeader encode/decode (cdc.rs) and
 // KafkaGroupSource metadata/record codecs (kafka_group.rs).
 use self::{CdcErr, ClErr};
-use self::util::{cell, cmp_rows};
+use self::util::{cell, cmp_rows, word};
 use self::validate::mul_u64_to_u128;
 use self::cdc::{le16, le32};
 use self::image::{get, le64};
@@ -205,6 +205,81 @@ pub fn encode_cdc_value(
         put_u64(inout r#out, wrapping_u64(cell(in row, i)));
     }
     r#out
+}
+
+// Prefix sums separate partitions. Each following word encodes a row
+// index and the flag that flushes its batch. A weighted row has at least
+// two cells, so its index always fits after reserving the low bit.
+const BATCH_END: u64 = 1;
+const ROW_SHIFT: u64 = 1;
+const MAX_OUTPUT_PARTITIONS: u64 = 1024;
+
+fn output_div_rem(value: u64, divisor: u64) -> (u64, u64) eff [Fail[CdcErr]] {
+    handle Fail[RuntimeError] in {
+        (value / divisor, value % divisor)
+    } with {
+        return pair => pair,
+        raise(e, k) => Fail::raise(CdcErr::PolicySchema),
+    }
+}
+
+pub fn output_plan(
+    in cells: Slice[i64],
+    width: u64,
+    key: u64,
+    parts: u64,
+    batch_limit: u64
+) -> ChunkSeq[u64] eff [Fail[CdcErr]] {
+    let stride = width +% 1;
+    if key >= width
+        || stride == 0
+        || parts == 0
+        || parts > MAX_OUTPUT_PARTITIONS
+        || batch_limit == 0
+    {
+        Fail::raise(CdcErr::PolicySchema);
+    }
+    let (rows, remainder) = output_div_rem(cells.len(), stride);
+    if remainder != 0 {
+        Fail::raise(CdcErr::TruncatedRow);
+    }
+
+    let mut cursor = ChunkSeq::with_capacity[u64](parts);
+    for p in 0..parts {
+        cursor.push(0);
+    }
+    let mut targets = ChunkSeq::with_capacity[u64](rows);
+    for i in 0..rows {
+        let (_, p) = output_div_rem(splitmix64_hash(cell(in cells, i *% stride +% key)), parts);
+        targets.push(p);
+        let count = word(in cursor, p);
+        cursor.try_set(p, count +% 1);
+    }
+    let mut plan = ChunkSeq::with_capacity[u64](parts +% rows);
+    let mut total: u64 = 0;
+    for p in 0..parts {
+        let count = word(in cursor, p);
+        cursor.try_set(p, total);
+        total = total +% count;
+        plan.push(total);
+    }
+    for i in 0..rows {
+        plan.push(0);
+    }
+    for i in 0..rows {
+        let p = word(in targets, i);
+        let start = if p == 0 { 0 } else { word(in plan, p -% 1) };
+        let at = word(in cursor, p);
+        let next = at +% 1;
+        let mut entry = i << ROW_SHIFT;
+        let (_, within) = output_div_rem(next -% start, batch_limit);
+        if next == word(in plan, p) || within == 0 {
+            entry = entry | BATCH_END;
+        }
+        plan.try_set(parts +% at, entry);
+        cursor.try_set(p, next);
+    }
+    plan
 }
 
 pub fn splitmix64_hash(key: i64) -> u64 {

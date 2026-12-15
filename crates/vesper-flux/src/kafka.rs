@@ -1210,6 +1210,7 @@ impl<S: CommitSink> std::fmt::Debug for KafkaSink<S> {
     }
 }
 
+#[cfg(any(test, not(feature = "vesper-kafka-batches")))]
 fn output_partition(key: i64, partitions: i32) -> i32 {
     // partitions is 1..=1024, so the remainder fits.
     (crate::port::kf_splitmix64(key) % partitions as u64) as i32
@@ -1519,13 +1520,21 @@ impl<S: CommitSink> KafkaSink<S> {
         let mut published = 0u64;
         self.conn.run(|c| -> KResult<()> {
             producer.begin()?;
+            #[cfg(feature = "vesper-kafka-batches")]
+            let plan =
+                crate::port::OutputPlan::new(set, key, parts as usize, self.cfg.max_batch_records)
+                    .map_err(Fail::Local)?;
             for p in 0..parts {
                 let slot = p as usize;
+                #[cfg(feature = "vesper-kafka-batches")]
+                let rows = plan.partition(slot);
+                #[cfg(not(feature = "vesper-kafka-batches"))]
                 let rows = set
                     .entries()
-                    .filter(|(row, _)| output_partition(row[key], parts) == p);
+                    .filter(|(row, _)| output_partition(row[key], parts) == p)
+                    .map(|(row, weight)| (row.as_slice(), weight, false));
                 let mut batch: Vec<KafkaRecord> = Vec::new();
-                for (seq, (row, weight)) in rows.enumerate() {
+                for (seq, (row, weight, batch_end)) in rows.enumerate() {
                     let seq = u64::try_from(seq).map_err(|_| Fail::Local(Error::Overflow))?;
                     let header = CdcHeader {
                         source_lsn: next[slot],
@@ -1547,7 +1556,7 @@ impl<S: CommitSink> KafkaSink<S> {
                     next[slot] = next[slot]
                         .checked_add(1)
                         .ok_or(Fail::Local(Error::Overflow))?;
-                    if batch.len() == self.cfg.max_batch_records {
+                    if batch_end || batch.len() == self.cfg.max_batch_records {
                         let b = producer.prepare(c, &self.cfg.topic, p, &batch)?;
                         producer.deliver(c, &self.cfg.topic, p, &b)?;
                         published += batch.len() as u64;
@@ -1691,6 +1700,104 @@ pub fn read_kafka_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn output_fixture(rows: i64) -> ZSet {
+        let keys = [i64::MIN, -1, 0, 1, i64::MAX];
+        ZSet::from_cells(
+            2,
+            (0..rows)
+                .flat_map(|i| {
+                    [
+                        i,
+                        keys[i as usize % keys.len()],
+                        if i % 2 == 0 { -1 } else { 1 },
+                    ]
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn output_plan_matches_partition_scans_and_batch_boundaries() {
+        use crate::port::OutputPlan;
+        for count in [0, 1, 2, 31, 257] {
+            let set = output_fixture(count);
+            for key in 0..set.width() {
+                for parts in [1, 2, 7, MAX_OUTPUT_PARTITIONS] {
+                    for limit in [1, 2, 7, MAX_BATCH_RECORDS] {
+                        let plan = OutputPlan::new(&set, key, parts as usize, limit).unwrap();
+                        for p in 0..parts {
+                            let expected: Vec<_> = set
+                                .iter()
+                                .filter(|(row, _)| output_partition_ref(row[key], parts) == p)
+                                .collect();
+                            let mut got = plan.partition(p as usize);
+                            for (i, &(row, weight)) in expected.iter().enumerate() {
+                                let flush = (i + 1) % limit == 0 || i + 1 == expected.len();
+                                assert_eq!(got.next(), Some((row, weight, flush)));
+                            }
+                            assert_eq!(got.next(), None);
+                        }
+                    }
+                }
+            }
+        }
+        let set = output_fixture(1);
+        for (key, parts, limit) in [(2, 1, 1), (0, 0, 1), (0, 1025, 1), (0, 1, 0)] {
+            assert!(matches!(
+                OutputPlan::new(&set, key, parts, limit),
+                Err(Error::Schema)
+            ));
+        }
+    }
+
+    #[test]
+    #[ignore = "manual ABBA timing in an optimized build"]
+    fn output_plan_abba() {
+        const ROWS: i64 = 4096;
+        const LIMIT: usize = 64;
+        const SAMPLES: usize = 7;
+        let set = output_fixture(ROWS);
+        for parts in [1, 16, 128] {
+            let measure = |vesper: bool| {
+                let start = std::time::Instant::now();
+                let mut observed = Vec::with_capacity(set.len());
+                if vesper {
+                    let plan =
+                        crate::port::OutputPlan::new(&set, 0, parts as usize, LIMIT).unwrap();
+                    for p in 0..parts {
+                        for (row, weight, _) in plan.partition(p as usize) {
+                            observed.push((p, row[0], weight));
+                        }
+                    }
+                } else {
+                    for p in 0..parts {
+                        for (row, weight) in set
+                            .iter()
+                            .filter(|(row, _)| output_partition_ref(row[0], parts) == p)
+                        {
+                            observed.push((p, row[0], weight));
+                        }
+                    }
+                }
+                (start.elapsed().as_secs_f64(), observed)
+            };
+            assert_eq!(measure(false).1, measure(true).1);
+            let mut ratios = [0.0; SAMPLES];
+            for ratio in &mut ratios {
+                let a = measure(false).0;
+                let b = measure(true).0;
+                let b2 = measure(true).0;
+                let a2 = measure(false).0;
+                *ratio = (b + b2) / (a + a2);
+            }
+            ratios.sort_by(f64::total_cmp);
+            eprintln!(
+                "output plan {parts} partitions Vesper/Rust {:.3}x",
+                ratios[SAMPLES / 2]
+            );
+        }
+    }
 
     #[test]
     fn progress_checks_circuit_before_rejecting_the_out_of_range_slot() {

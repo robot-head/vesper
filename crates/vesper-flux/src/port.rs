@@ -884,6 +884,42 @@ pub(crate) fn kf_cdc_value(header: crate::CdcHeader, row: &[i64]) -> Vec<u8> {
     )
 }
 
+#[cfg(any(test, feature = "vesper-kafka-batches"))]
+pub(crate) struct OutputPlan<'a> {
+    set: &'a ZSet,
+    parts: usize,
+    words: Vec<u64>,
+}
+
+#[cfg(any(test, feature = "vesper-kafka-batches"))]
+impl<'a> OutputPlan<'a> {
+    pub(crate) fn new(
+        set: &'a ZSet,
+        key: usize,
+        parts: usize,
+        batch_limit: usize,
+    ) -> Result<Self, Error> {
+        let words =
+            binding::kf_output_plan(&set.cells, w(set.width), w(key), w(parts), w(batch_limit))
+                .map_err(cdc_error)?;
+        Ok(Self { set, parts, words })
+    }
+
+    pub(crate) fn partition(&self, p: usize) -> impl Iterator<Item = (&[i64], i64, bool)> {
+        const BATCH_END: u64 = 1;
+        const ROW_SHIFT: u32 = 1;
+        let (ends, entries) = self.words.split_at(self.parts);
+        let start = if p == 0 { 0 } else { ends[p - 1] as usize };
+        entries[start..ends[p] as usize].iter().map(|entry| {
+            let width = self.set.width;
+            let at = (entry >> ROW_SHIFT) as usize * (width + 1);
+            let row = &self.set.cells[at..=at + width];
+            (&row[..width], row[width], entry & BATCH_END != 0)
+        })
+    }
+}
+
+#[cfg(any(test, not(feature = "vesper-kafka-batches")))]
 pub(crate) fn kf_splitmix64(key: i64) -> u64 {
     binding::kf_splitmix64(key)
 }
