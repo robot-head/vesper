@@ -114,7 +114,13 @@ directly through their generated native bindings.
   indices and UTF-8, and decompresses Zstandard buffers with a shared 64 MiB
   budget per batch. Use `reader_new` and `reader_next` to retain dictionary
   values across batches. Keep one reader per schema ID and replace the
-  reader when the writer changes generations. `reader_bounded` accepts a
+  reader when the writer changes generations. For complete OTAP payloads
+  call `reader_payload` instead of feeding individual messages. It requires
+  one record batch, rejects in-band EOS, applies the caller's row limit
+  and shares the decompression budget across all messages. Each stream
+  accumulates both compressed-buffer expansion and wire bytes. A failed
+  payload clears both output arrays and terminates the reader.
+  `reader_bounded` accepts a
   smaller logical budget than the default 64 MiB. Each dictionary key costs
   16 bytes plus its decoded value length. Replacement releases the prior
   dictionary's charge. Invalid input or budget exhaustion ends the stream.

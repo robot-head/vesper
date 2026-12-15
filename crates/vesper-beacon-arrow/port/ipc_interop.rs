@@ -289,6 +289,143 @@ fn assert_same(expected: &[u8], actual: &[u8]) {
 }
 
 #[test]
+fn payload_requires_one_record_and_never_returns_partial_cells() {
+    let batch = LogsEncoder::new(EncoderConfig::default())
+        .encode_logs(&[logs("/logs")])
+        .unwrap();
+    let bytes = &batch.arrow_payloads[0].record;
+    let mut stream = Stream::new();
+    let mut at = 0;
+    let record_start = loop {
+        let consumed = stream.next(&bytes[at..]) as usize;
+        assert!(consumed > 0);
+        if stream.as_ref().kind() == RECORD {
+            break at;
+        }
+        at += consumed;
+    };
+    let repeated = [bytes.as_slice(), &bytes[record_start..]].concat();
+    let ended = [bytes.as_slice(), EOS].concat();
+    let mut lengths = vec![1];
+    let mut cells = vec![0];
+    for input in [
+        &bytes[..0],
+        &bytes[..record_start],
+        &bytes[..bytes.len() - 1],
+        &repeated,
+        &ended,
+    ] {
+        let mut reader = beacon_ipc::Reader::new();
+        let mut read = |input: &[u8], lengths: &mut Vec<i64>, cells: &mut Vec<u8>| {
+            reader.payload(input, u64::MAX, u64::MAX, u64::MAX, lengths, cells)
+        };
+        assert!(!read(input, &mut lengths, &mut cells));
+        assert!(lengths.is_empty() && cells.is_empty());
+        assert!(!read(bytes, &mut lengths, &mut cells));
+    }
+}
+
+#[test]
+fn payload_limits_match_arrow_decoder_including_dictionary_charges() {
+    use vesper_beacon_arrow::otap::{DecodeLimits, OtapDecoder};
+    for compression in [IpcCompression::None, IpcCompression::Zstd] {
+        let mut encoder = LogsEncoder::new(EncoderConfig {
+            ipc_compression: compression,
+            ..EncoderConfig::default()
+        });
+        let first = encoder.encode_logs(&[logs("/one"), logs("/one")]).unwrap();
+        let second = encoder.encode_logs(&[logs("/two"), logs("/one")]).unwrap();
+        let run = |limits: DecodeLimits, batches: &[&BatchArrowRecords]| {
+            let mut readers = HashMap::new();
+            let mut decoder = OtapDecoder::new(limits);
+            let mut lengths = Vec::new();
+            let mut cells = Vec::new();
+            let mut decompressed = 0;
+            let mut lifetime = 0;
+            for batch in batches {
+                let expected = decoder.decode(batch);
+                let mut accepted = true;
+                for payload in &batch.arrow_payloads {
+                    let reader = readers
+                        .entry(payload.schema_id.clone())
+                        .or_insert_with(beacon_ipc::Reader::new);
+                    let before = reader.as_ref().received();
+                    if !reader.payload(
+                        &payload.record,
+                        limits.max_rows as u64,
+                        limits.max_decompressed_bytes as u64,
+                        limits.max_stream_bytes as u64,
+                        &mut lengths,
+                        &mut cells,
+                    ) {
+                        assert!(cells.is_empty() && lengths.is_empty());
+                        accepted = false;
+                        break;
+                    }
+                    assert!(!lengths.is_empty());
+                    let after = reader.as_ref().received();
+                    decompressed =
+                        decompressed.max((after - before) as usize - payload.record.len());
+                    lifetime = lifetime.max(after as usize);
+                }
+                assert_eq!(
+                    accepted,
+                    expected.is_ok(),
+                    "{limits:?}, {:?}",
+                    expected.err()
+                );
+                if !accepted {
+                    return None;
+                }
+            }
+            Some((decompressed, lifetime))
+        };
+        let both = [&first, &second];
+        let (decoded, total) = run(DecodeLimits::default(), &both).unwrap();
+        assert_eq!(decoded > 0, compression == IpcCompression::Zstd);
+        let exact = DecodeLimits {
+            max_rows: 2,
+            max_decompressed_bytes: decoded,
+            max_stream_bytes: total,
+            ..DecodeLimits::default()
+        };
+        assert!(run(exact, &both).is_some());
+        assert!(
+            run(
+                DecodeLimits {
+                    max_rows: 1,
+                    ..exact
+                },
+                &both
+            )
+            .is_none()
+        );
+        assert!(
+            run(
+                DecodeLimits {
+                    max_stream_bytes: total - 1,
+                    ..exact
+                },
+                &both
+            )
+            .is_none()
+        );
+        if decoded > 0 {
+            assert!(
+                run(
+                    DecodeLimits {
+                        max_decompressed_bytes: decoded - 1,
+                        ..exact
+                    },
+                    &both
+                )
+                .is_none()
+            );
+        }
+    }
+}
+
+#[test]
 fn dictionary_replacement_releases_budget_and_deltas_consume_it() {
     const ENTRY_BYTES: u64 = 16;
     const KEY_DICTIONARY: u64 = 0;
