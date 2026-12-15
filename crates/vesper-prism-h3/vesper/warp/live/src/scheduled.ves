@@ -19,6 +19,12 @@ use @vesper/warp-tls::channel::{
 use @vesper/warp-tls::{
     RawPath, Responder, raw_new, raw_offer, raw_open, raw_send, raw_timeout, raw_deadline
 };
+use @vesper/warp-tls::{
+    LaunchQueue, launch_new, launch_register, launch_offer, launch_poll, launch_open,
+    launch_dispatch, launch_release, launch_deadline
+};
+use @vesper/warp-tls::listener::ListenerError;
+use @vesper/warp-tls::mux::NO_DEADLINE;
 use @vesper/warp-tls::update::{OneRtt, install, close};
 use @vesper/warp-tls::ids::RouteError;
 use @vesper/warp-tls::recovery::RecoveryError;
@@ -33,7 +39,7 @@ use @vesper/prism-h3-endpoint::{
     endpoint_queue, endpoint_take, endpoint_dispose
 };
 use @vesper/prism-h3-linux::{
-    Pending, pending_new, prepare_handshake, prepare_packet, prepare_raw, prepare_raw_leased,
+    Pending, pending_new, prepare_handshake, prepare_packet, prepare_launch, prepare_raw_leased,
     retire_raw, flush_udp, flush_xdp, poll_udp, poll_xdp
 };
 use @vesper/warp-udp::{DatagramError, BoundSocket, udp_descriptor, udp_local, udp_same_peer};
@@ -47,6 +53,8 @@ const CLIENT_V4: Str = "CLIENT\x11\x51\x7f\x00\x00\x01";
 const SERVER_V4: Str = "SERVER\x01\x7b\x7f\x00\x00\x01";
 const CLIENT_V6: Str = "CLIENT\x11\x51\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01";
 const SERVER_V6: Str = "SERVER\x01\x7b\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01";
+const RAW_ENDPOINTS: u64 = 2;
+const LAUNCH_CAPACITY: u64 = 1;
 const RAW_CLIENT: u64 = 1;
 const RAW_SERVER: u64 = 2;
 const RAW_DATA: Str = "raw";
@@ -278,6 +286,7 @@ fn cleaned(in socket: Socket) -> bool {
 }
 
 fn raw_transfer(
+    inout queue: LaunchQueue,
     inout a: Peer,
     inout b: Peer,
     in left: BoundSocket,
@@ -301,29 +310,44 @@ fn raw_transfer(
     Fail[AckErr],
     Fail[RecoveryError],
     Fail[DatagramError],
+    Fail[ListenerError],
     Fail[LinkError]
 ] {
-    let first = if a.replay {
-        prepare_raw_leased(
-            inout a.pending,
-            inout from.path,
-            inout from.keys,
-            in dcid,
-            from.owner,
-            ORIGINAL_PATH,
-            now
-        )
-    } else {
-        prepare_raw(inout a.pending, inout from.path, inout from.keys, in dcid, ORIGINAL_PATH, now)
+    let work = match launch_poll(inout queue, now) {
+        Option::Some(value) => value,
+        Option::None => return Fail::raise(LinkError::MissingFlight),
     };
-    verified(first.len > 0);
-    let leased = a.pending.lease != Option::None;
-    let pn = from.path.path.next_pn;
-    let next = prepare_raw(
+    verified(from.path.owner == Option::Some(work.owner));
+    if work.timeout {
+        let _ = raw_timeout(inout from.path, inout from.keys, now);
+    }
+    let lease = if a.replay {
+        Option::Some(from.owner)
+    } else {
+        Option::None
+    };
+    let first = prepare_launch(
         inout a.pending,
+        inout queue,
+        work.owner,
         inout from.path,
         inout from.keys,
         in dcid,
+        lease,
+        ORIGINAL_PATH,
+        now
+    );
+    verified(first.len > 0);
+    let leased = a.pending.lease != Option::None;
+    let pn = from.path.path.next_pn;
+    let next = prepare_launch(
+        inout a.pending,
+        inout queue,
+        work.owner,
+        inout from.path,
+        inout from.keys,
+        in dcid,
+        lease,
         ORIGINAL_PATH,
         now
     );
@@ -357,7 +381,16 @@ fn raw_transfer(
         }
     }
     now = now +% STEP_NS;
-    let _ = raw_open(inout to.path, inout to.keys, inout b.buffer[0..n], in dcid, now);
+    let target = launch_dispatch(in queue, in b.buffer[0..n]);
+    verified(to.path.owner == Option::Some(target.owner));
+    let _ = launch_open(
+        inout queue,
+        target.owner,
+        inout to.path,
+        inout to.keys,
+        inout b.buffer[0..n],
+        now
+    );
     if a.replay {
         let before = xdp_counts(in rx);
         let retired = retire_raw(inout b.pending, in to.path, inout rx, to.owner);
@@ -472,6 +505,7 @@ fn raw_exchange(
     Fail[AckErr],
     Fail[RecoveryError],
     Fail[DatagramError],
+    Fail[ListenerError],
     Fail[LinkError]
 ] {
     if a.replay {
@@ -518,10 +552,14 @@ fn raw_exchange(
     };
     wipe(inout up.as_slice_mut());
     wipe(inout down.as_slice_mut());
+    let mut queue = launch_new(RAW_ENDPOINTS, CLIENT_ID.len(), LAUNCH_CAPACITY);
+    let a_slot = launch_register(inout queue, inout sender.path, in CLIENT_ID.as_bytes());
+    let b_slot = launch_register(inout queue, inout receiver.path, in SERVER_ID.as_bytes());
     let rounds = widen_u64(ENTRIES) +% 1;
     for i in 0..rounds {
-        verified(raw_offer(inout sender.path, 0, i, false, in data));
+        verified(launch_offer(inout queue, a_slot, inout sender.path, 0, i, false, in data));
         raw_transfer(
+            inout queue,
             inout a,
             inout b,
             in client,
@@ -534,6 +572,7 @@ fn raw_exchange(
             inout now
         );
         raw_transfer(
+            inout queue,
             inout b,
             inout a,
             in server,
@@ -546,6 +585,7 @@ fn raw_exchange(
             inout now
         );
         raw_transfer(
+            inout queue,
             inout a,
             inout b,
             in client,
@@ -558,6 +598,11 @@ fn raw_exchange(
             inout now
         );
     }
+    verified(queue.used == 0 && queue.refused == 0 && queue.abandoned == 0);
+    verified(queue.released == rounds *% RAW_ENDPOINTS && queue.reserved == queue.released);
+    verified(launch_release(inout queue, a_slot, inout sender.path));
+    verified(launch_release(inout queue, b_slot, inout receiver.path));
+    verified(launch_deadline(in queue) == NO_DEADLINE);
     let sent = sender.path.report;
     let received = receiver.path.report;
     if a.replay {
@@ -616,6 +661,7 @@ pub fn scheduled(
     Fail[WarpError],
     Fail[TransportParameterError],
     Fail[TransportError],
+    Fail[ListenerError],
     Fail[LinkError]
 ] {
     let v6 = udp_local(udp_descriptor(in client)).ipv6;

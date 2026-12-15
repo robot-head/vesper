@@ -2,7 +2,10 @@
 // a packet as sent when sealed. Keep a single immutable datagram across
 // transient stalls so a retry does not consume another packet number.
 use @vesper/prism-h3-endpoint::{Endpoint, ORIGINAL_PATH, scheduled_send_to};
-use @vesper/warp-tls::{QuicTls, RawPath, raw_send, raw_event};
+use @vesper/warp-tls::{
+    QuicTls, RawPath, raw_send, raw_event, LaunchQueue, ListenerSlot, launch_send
+};
+use @vesper/warp-tls::listener::ListenerError;
 use @vesper/warp-tls::update::OneRtt;
 use @vesper/warp-tls::channel::{Channel, ChannelError, channel_send};
 use @vesper/warp-tls::ids::RouteError;
@@ -21,17 +24,23 @@ use @vesper/warp-xdp-codec::datagram::xdp_capacity;
 pub struct Pending {
     wire: ChunkSeq[u8],
     packet: Routed,
-    lease: Option[Lease]
+    lease: Option[Lease],
+    slot: Option[ListenerSlot]
 }
 
 pub fn pending_new(mtu: u64) -> Pending {
     let mut wire = ChunkSeq::new[u8]();
     wire.resize(mtu, 0);
-    Pending { wire, packet: Routed { path: ORIGINAL_PATH, len: 0 }, lease: Option::None }
+    Pending {
+        wire,
+        packet: Routed { path: ORIGINAL_PATH, len: 0 },
+        lease: Option::None,
+        slot: Option::None
+    }
 }
 
 pub fn prepare_handshake(
-    inout pending: Pending,
+    inout pending.{wire, packet, lease}: Pending,
     inout c: Channel,
     in tls: QuicTls,
     now_ns: u64
@@ -56,7 +65,7 @@ pub fn prepare_handshake(
 // Use only with the raw stream path. Pending owns the sealed packet
 // across a blocked send, including a retry of the same destination.
 pub fn prepare_raw(
-    inout pending: Pending,
+    inout pending.{wire, packet, lease}: Pending,
     inout raw: RawPath,
     inout keys: OneRtt,
     in dcid: Slice[u8],
@@ -88,7 +97,7 @@ pub fn prepare_raw(
 // Use one owner per raw connection incarnation for the lifetime of the
 // socket. ACK-only packets and close frames need no recovery lease.
 pub fn prepare_raw_leased(
-    inout pending: Pending,
+    inout pending.{wire, packet, lease}: Pending,
     inout raw: RawPath,
     inout keys: OneRtt,
     in dcid: Slice[u8],
@@ -111,6 +120,64 @@ pub fn prepare_raw_leased(
         pending.lease = Option::Some(Lease { owner, pn });
     }
     packet
+}
+
+// Stage a single departure from a shared launch queue. A pending
+// datagram belongs to one slot incarnation, even after a failed flush.
+// Use a distinct socket lease owner for each live XDP connection.
+pub fn prepare_launch(
+    inout pending: Pending,
+    inout q: LaunchQueue,
+    slot: ListenerSlot,
+    inout raw: RawPath,
+    inout keys: OneRtt,
+    in dcid: Slice[u8],
+    owner: Option[u64],
+    path: u64,
+    now_ns: u64
+) -> Routed eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[ListenerError]
+] {
+    if raw.owner != Option::Some(slot) {
+        Fail::raise(ListenerError::ExpiredSlot);
+    }
+    if pending.packet.len != 0 {
+        if pending.slot != Option::Some(slot) || pending.packet.path != path {
+            Fail::raise(ListenerError::ListenerConflict);
+        }
+        return pending.packet;
+    }
+    let pn = raw.path.next_pn;
+    let parked = raw.report.parked;
+    let len = launch_send(
+        inout q,
+        slot,
+        inout raw,
+        inout keys,
+        in dcid,
+        now_ns,
+        inout pending.wire.as_slice_mut()
+    );
+    if len > 0 {
+        pending.slot = Option::Some(slot);
+        pending.packet = Routed { path, len };
+        pending.lease = if raw.report.parked != parked {
+            match owner {
+                Option::Some(id) => Option::Some(Lease { owner: id, pn }),
+                Option::None => Option::None,
+            }
+        } else {
+            Option::None
+        };
+    }
+    pending.packet
 }
 
 // Consume the current batch before the next receive or timeout. If a
@@ -137,7 +204,7 @@ pub fn retire_raw(
 }
 
 pub fn prepare_packet(
-    inout pending: Pending,
+    inout pending.{wire, packet, lease}: Pending,
     inout c: Channel,
     inout e: Endpoint,
     in tls: QuicTls,
@@ -169,9 +236,10 @@ pub fn prepare_packet(
 
 // Also use this to abandon a stale datagram. The ordinary loss timer
 // will recover its reliable contents if the connection is still live.
-pub fn discard(inout pending.{packet, lease}: Pending) {
+pub fn discard(inout pending.{packet, lease, slot}: Pending) {
     pending.lease = Option::None;
     pending.packet.len = 0;
+    pending.slot = Option::None;
 }
 
 fn check_path(in pending: Pending, path: u64) eff [Fail[DatagramError]] {
