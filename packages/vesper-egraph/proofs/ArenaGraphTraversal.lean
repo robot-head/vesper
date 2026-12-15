@@ -178,4 +178,92 @@ theorem closed_linked (a : Ast) (codes : Array UInt64) {capacity : UInt64}
   rw [same]
   exact stable n enough
 
+/-- Count successful publications, including earlier writes in the same
+traversal. A rejected visit cannot contribute any rows. -/
+def PublicationCount (before : Ast) (prior : Bool) (out : Bool × Ast) : Prop :=
+  ∃ writes : Nat,
+    out.2.exprs.items.size = before.exprs.items.size + 5 * writes ∧
+    out.2.lits.items.size = before.lits.items.size + 2 * writes ∧
+    (writes = 0 → out.2 = before) ∧
+    (out.1 = false ↔ prior = false ∧ writes = 0)
+
+theorem count_zero (a : Ast) (prior : Bool) : PublicationCount a prior (prior, a) :=
+  ⟨0, rfl, rfl, fun _ => rfl, fun h => ⟨h,rfl⟩, fun h => h.1⟩
+
+theorem count_visits (p : Pass) {n xs a prior out} (trace : BoundRun p n xs a prior out)
+    (fits : FitsAst a) : PublicationCount a prior out := by
+  induction trace with
+  | done => exact count_zero _ _
+  | @visit n j body a prior xs out attempt rest ih =>
+    let q := boundPass p (n-9)
+    obtain ⟨width, step⟩ := attempt_result q a body fits
+    have suffix : PublicationCount (q.step a body).2 ((q.step a body).1 || prior) out := ih width
+    split at step
+    · rename_i hit
+      obtain ⟨b, published⟩ := step
+      obtain ⟨id, r, _, _, applied⟩ := publish_selected a q.k q.rows q.syn q.keys body b _ published
+      rw [interner_install_exact] at applied
+      obtain ⟨accepted, result⟩ := Prod.mk.inj applied
+      obtain ⟨_, nodes, values⟩ := install_growth q.rows q.syn b _ _ _ _ _ _ _ _ _ _ accepted
+      rw [hit, ← result] at suffix
+      obtain ⟨k, exprs, lits, _, flag⟩ := suffix
+      dsimp only at exprs lits
+      refine ⟨k+1, ?_, ?_, by omega, ?_⟩
+      · rw [exprs,nodes,Nat.mul_succ]
+        omega
+      · rw [lits,values,Nat.mul_succ]
+        omega
+      · simpa using flag
+    · rename_i miss
+      rw [step, Bool.eq_false_iff.mpr miss, Bool.false_or] at suffix
+      exact suffix
+
+theorem count_selection (a : Ast) (rows : Array TypeRow) (pair : Option (UInt32 × UInt32))
+    (n : Nat) (fits : FitsAst a) {out}
+    (run : «bound_specialize_operators$fuel» (m := Option) (n+4) a rows pair .Search = some out) :
+    PublicationCount a false out := by
+  cases pair with
+  | none =>
+    change some (false,a) = some out at run
+    rw [← Option.some.inj run]
+    exact count_zero _ _
+  | some pair =>
+    obtain ⟨le,add⟩ := pair
+    match n with
+    | 0 | 1 => contradiction
+    | k+2 =>
+      rw [(bound_select a k rows le add).1] at run
+      let p := selectedPass rows le add k
+      obtain ⟨xs, trace⟩ := body_trace_total (p.read a) 0 a.m_items.size.toUInt64
+      exact count_visits p (bound_trace p trace a false rfl k out run) fits
+
+/-- No source grammar, name history, valid type encoding or sufficient
+depth premise. Every completed refusal leaves the whole AST unchanged.
+Every changed result reports the exact growth of both backing arrays. -/
+theorem closed_growth (a : Ast) (codes : Array UInt64) (budget : Nat) (fits : FitsAst a)
+    {changed : Bool} {rows : Array TypeRow} {after : Ast}
+    (run : «closed_specialize_tail_arenas$fuel» (m := Option) budget a codes =
+      some ((changed,rows),after)) : PublicationCount a false (changed,after) := by
+  match budget with
+  | 0 | 1 => contradiction
+  | n+2 =>
+    rw [closed_run] at run
+    simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at run
+    obtain ⟨table, read, hit⟩ := run
+    split at hit
+    · rw [Option.bind_eq_some_iff] at hit
+      obtain ⟨pair, _, hit⟩ := hit
+      rw [Option.bind_eq_some_iff] at hit
+      obtain ⟨out, selected, answer⟩ := hit
+      rw [checked_type_rows_exact] at read
+      split at read
+      · rename_i enough
+        obtain ⟨k,rfl⟩ : ∃ k, n = k+4 := ⟨n-4, by omega⟩
+        obtain ⟨c,t⟩ := out
+        cases answer
+        exact count_selection a table.2 pair k fits selected
+      · contradiction
+    · cases hit
+      exact count_zero _ _
+
 end Vesper.ArenaCorrespondence
