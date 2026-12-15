@@ -1,5 +1,9 @@
 import ModalExtracted
 
+-- The generated verification module supplies total definitions and
+-- fuel-indexed loop companions in Lean's noncomputable section.
+noncomputable section
+
 /-!
 The update in modal_transfer.ves is re-extracted before replay. The row pass
 reads each declaration's inputs from a snapshot and sees earlier declarations'

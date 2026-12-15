@@ -2,6 +2,24 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 projection loop and integration (#7802)
+
+**Owner review requested** for the projection table and status updates.
+The Chapter 1 command extracts the production slice location loop with
+its three AST readers as parameters. Optimized and unoptimized executable
+equations and reports agreed on CLI `7233a0cd`. The proof import uses the
+compiler's verification module, with noncomputable loop companions.
+The full modal proof compiled. Replaying the four bound claims and three
+path claims checked 3,194 constants with only the standard three axioms
+and no macro markers. This covers arbitrary finite paths for supplied
+readers. The provenance of all compiler inputs remains open.
+
+All 26 targeted seed tests including WAL and projected callbacks passed
+on the nested-slice sources. Replaying the earlier CLI answer comparison
+without regeneration passed. The earlier combined snapshot at
+`c56fc8bc6` passed the direct kernel phase, then the native auditor refused
+the arena snapshot above 128 MiB. This run cannot certify publication.
+
 ## Chapter 1 nested suspension views (#7802)
 
 **Owner review requested** for the evidence matrix, review status and
