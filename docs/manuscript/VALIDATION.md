@@ -2,17 +2,49 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 branch guards and packed syntax (#7802)
+
+**Owner review requested** for the revised Chapter 1 evidence rows
+and the review tracker. Coverage remains partial for gaps 1, 2 and 10.
+
+```text
+cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- dynamic_slice_order nested_projections_through_an_inferred_callback caught_failures linear_field --test-threads=4
+```
+
+All five tests passed. The slice test includes ten executions returning
+42 and sixteen E0301 rejections. These cover mixed arguments in both
+orders, assignment after a comparison, shadowing, compound conditions
+and branches with a direct return. The write summary can conservatively
+discard an order when a different binding with the same spelling is
+assigned. The proof requires complete write information.
+
+At `ac8cff921`, `aspect manuscript chapter-one` accepted all 245
+cited theorems. That run preceded the additional slice, traversal and
+literal proofs. In a scratch copy, routing the update's left operand
+through the right edge instead caused Lean to reject `reader_exact`.
+The two arena tests passed again with five extra literal probes for
+operand indices, source spans, signs, high words and tags.
+
+Kernel replay checked 16 slice theorems (588 declarations) and 62
+modal theorems (1,697 declarations). Only `propext`, `Classical.choice`
+and `Quot.sound` occurred. Reversing the goal comparison in the extracted
+edge decision made `follow_exact` fail. The queue scan and parser
+traversals are transcriptions. The emitted functions cover the branch,
+edge, marker and parameter decisions. The modal proof assumes
+representable appends, fresh interned keys and resolved callables.
+
 ## Chapter 1 tree reads and linear ownership (#7802)
 
 **Owner review requested** for the Chapter 1 edits and Appendix A.1
 evidence rows. The reader follows the guard and update operands
-from the operation clause using supplied AST accessors. This leaves
-the accessors, outer handler traversal, symbol and literal lookup,
-and general lowering to verify.
+from the operation clause using supplied AST accessors. Given a
+recognized handler, the reader checks the call and fetches each
+literal and type from the selected operand and span. This leaves the
+accessors, effect resolution, symbol and suffix lookup and general
+lowering to verify.
 
-With Lean 4.35.0 the local kernel replay of `reader_exact`,
-`installed_tree`, `sites_exact` and `installed_clause` accepted
-1,033 constants. All four use only `propext`,
+With Lean 4.35.0 the local kernel replay of the eight theorems
+below accepted 1,209 constants. All eight use only `propext`,
 `Classical.choice` and `Quot.sound`. To reproduce from the repository
 root, set `LEAN_PATH` to an empty absolute directory, add the shipped
 compiler to `PATH`, then run these commands in order.
@@ -23,7 +55,7 @@ lean -R "$LEAN_PATH" -o "$LEAN_PATH/ArenaExtracted.olean" "$LEAN_PATH/ArenaExtra
 lean -R lean -o "$LEAN_PATH/EffectPlaces.olean" lean/EffectPlaces.lean
 lean -R lean -o "$LEAN_PATH/HandlerGrades.olean" lean/HandlerGrades.lean
 lean -R packages/vesper-egraph/proofs -o "$LEAN_PATH/ArenaCorrespondence.olean" packages/vesper-egraph/proofs/ArenaCorrespondence.lean
-vesper proof-audit ArenaCorrespondence --root "$LEAN_PATH" --lean "$LEAN_BIN" --timeout 120 --allow-axiom propext --allow-axiom Classical.choice --allow-axiom Quot.sound --theorem Vesper.ArenaCorrespondence.reader_exact --theorem Vesper.ArenaCorrespondence.installed_tree --theorem Vesper.ArenaCorrespondence.sites_exact --theorem Vesper.ArenaCorrespondence.installed_clause
+vesper proof-audit ArenaCorrespondence --root "$LEAN_PATH" --lean "$LEAN_BIN" --timeout 120 --allow-axiom propext --allow-axiom Classical.choice --allow-axiom Quot.sound --theorem Vesper.ArenaCorrespondence.reader_exact --theorem Vesper.ArenaCorrespondence.installed_tree --theorem Vesper.ArenaCorrespondence.sites_exact --theorem Vesper.ArenaCorrespondence.installed_clause --theorem Vesper.ArenaCorrespondence.call_exact --theorem Vesper.ArenaCorrespondence.word_exact --theorem Vesper.ArenaCorrespondence.request_exact --theorem Vesper.ArenaCorrespondence.installed_request
 ```
 
 `LEAN_BIN` is the absolute path to the toolchain's Lean binary.
