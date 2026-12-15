@@ -20,11 +20,10 @@ use @vesper/ast::lower::{push_decimal};
 use self::resource_grades::{ESCROW_MEM, IO_REAP, ceiling, quarantine_rows, symbol};
 
 use self::fission_views::{
-    EscrowView, ViewOrigin, call_place, escrow_overlap, matching_origin, ranges_overlap,
-    view_matches, view_source
+    EscrowView, ViewOrigin, call_place, escrow_overlap, matching_origin, possible_overlap,
+    view_index, view_source
 };
-use self::modal_transfer::{last_match};
-use @vesper/check-core-typing::methods::{AS_SLICE, AS_BYTES, AS_STR};
+use @vesper/check-core-typing::methods::{AS_SLICE, AS_SLICE_MUT, AS_BYTES, AS_STR};
 
 const REAPER: Str = "$reap$";
 const RESUME: Str = "resume";
@@ -274,7 +273,7 @@ copy struct Interval {
     hi: u64
 }
 
-fn interval(in a: Ast, x: ExprNode) -> Option[Interval] {
+fn slice_range(in a: Ast, x: ExprNode) -> Option[ExprNode] {
     if x.kind != EX_INDEX {
         return Option::None;
     }
@@ -282,6 +281,11 @@ fn interval(in a: Ast, x: ExprNode) -> Option[Interval] {
     if range.kind != EX_BINARY || !name_is(in a, range.a, in INTERVAL) {
         return Option::None;
     }
+    Option::Some(range)
+}
+
+fn interval(in a: Ast, x: ExprNode) -> Option[Interval] {
+    let range = slice_range(in a, x)?;
     let lo = number(in a, range.b)?;
     let hi = number(in a, range.c)?;
     if hi > lo {
@@ -406,24 +410,21 @@ fn prefix(in a: Ast, left: u32, right: u32) -> bool {
     let y = expr_at(in a, right);
     let x = expr_at(in a, left);
     if let Option::Some(l) = interval(in a, x) {
-        if let Option::Some(r) = interval(in a, y) {
-            return ranges_overlap(l.lo, l.hi, r.lo, r.hi) && same(in a, x.a, y.a);
+        if let Option::Some(r) = slice_range(in a, y) {
+            return possible_overlap(l.lo, l.hi, number(in a, r.b), number(in a, r.c))
+                && same(in a, x.a, y.a);
         }
     }
     same(in a, left, right)
         || ((y.kind == EX_FIELD || y.kind == EX_INDEX) && prefix(in a, left, y.a))
 }
 
-fn view_index(in p: Proof, name: u32) -> u64 {
-    last_match(in |i| view_matches(in p.views, i, name), p.views.len())
-}
-
 fn view_of(in p: Proof, name: u32) -> u32 {
-    let index = view_index(in p, name);
+    let index = view_index(in p.views, name);
     view_source(in p.views, index, none())
 }
 
-// Record the original place even when a shared view is copied or sliced.
+// Record the underlying place for shared views and mutable slice loans.
 fn borrowed_place(in a: Ast, in p: Proof, id: u32) -> u32 {
     let x = expr_at(in a, id);
     let mut source = none();
@@ -431,20 +432,18 @@ fn borrowed_place(in a: Ast, in p: Proof, id: u32) -> u32 {
         let field = expr_at(in a, x.a);
         if field.kind == EX_FIELD
             && (name_is(in a, field.b, in AS_SLICE)
+                || name_is(in a, field.b, in AS_SLICE_MUT)
                 || name_is(in a, field.b, in AS_BYTES)
                 || name_is(in a, field.b, in AS_STR))
         {
             source = field.a;
         }
-    } else if x.kind == EX_INDEX {
-        let range = expr_at(in a, x.b);
-        if range.kind == EX_BINARY && name_is(in a, range.a, in INTERVAL) {
-            source = id;
-        }
+    } else if slice_range(in a, x).is_some() {
+        source = id;
     } else if x.kind == EX_NAME {
         return view_of(in p, x.a);
     } else if (x.kind == EX_BLOCK || x.kind == EX_IF || x.kind == EX_MATCH)
-        && any_origin(in p, id, in |place| place != none())
+        && has_origin(in p, id, none())
     {
         return id;
     }
@@ -455,13 +454,19 @@ fn borrowed_place(in a: Ast, in p: Proof, id: u32) -> u32 {
     if prior == none() { source } else { prior }
 }
 
-fn any_origin(in p: Proof, result: u32, in overlaps: fn(u32) -> bool) -> bool {
-    let count = p.origins.len();
-    last_match(in |i| matching_origin(in p.origins, i, result, in overlaps), count) != count
+fn has_origin(in p: Proof, result: u32, place: u32) -> bool {
+    for i in 0..p.origins.len() {
+        if let Option::Some(row) = p.origins.try_get(i) {
+            if matching_origin(row, result, place == none() || row.place == place) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn add_origin(inout p: Proof, result: u32, place: u32) {
-    if !any_origin(in p, result, in |prior| prior == place) {
+    if !has_origin(in p, result, place) {
         p.origins.push(ViewOrigin { result, place });
     }
 }
@@ -491,9 +496,18 @@ fn inherit_view(in a: Ast, inout p: Proof, result: u32, value: u32) {
 }
 
 fn conflicts(in a: Ast, in p: Proof, loan: u32, place: u32) -> bool {
-    prefix(in a, loan, place)
-        || prefix(in a, place, loan)
-        || any_origin(in p, place, in |base| prefix(in a, loan, base) || prefix(in a, base, loan))
+    if prefix(in a, loan, place) || prefix(in a, place, loan) {
+        return true;
+    }
+    for i in 0..p.origins.len() {
+        if let Option::Some(row) = p.origins.try_get(i) {
+            let overlaps = prefix(in a, loan, row.place) || prefix(in a, row.place, loan);
+            if matching_origin(row, place, overlaps) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn frozen(in a: Ast, in p: Proof, id: u32) -> u32 {
@@ -511,8 +525,8 @@ fn frozen(in a: Ast, in p: Proof, id: u32) -> u32 {
                 let b = arg(in a, node.c, j);
                 if b.pass == TyPass::Escrow
                     && escrow_overlap(
-                        in |place| conflicts(in a, in p, b.expr, place),
-                        id,
+                        conflicts(in a, in p, b.expr, id),
+                        source != none() && conflicts(in a, in p, b.expr, source),
                         source,
                         none()
                     )
@@ -1417,7 +1431,7 @@ fn visit_stmt(in a: Ast, inout p: Proof, f: FnNode, stmt: StmtNode) {
         // unconditionally replaces the old source on the following path.
         let target = expr_at(in a, value.b);
         if target.kind == EX_NAME {
-            let index = view_index(in p, target.a);
+            let index = view_index(in p.views, target.a);
             let source = borrowed_place(in a, in p, value.c);
             if index >= p.view_floor && index < p.views.len() && source != none() {
                 let _ = p.views.try_set(index, EscrowView { name: target.a, source });

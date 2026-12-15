@@ -390,6 +390,25 @@ pub fn checked_type_rows(in codes: ChunkSeq[u64]) -> (bool, ChunkSeq[TypeRow]) {
     (type_rows_ready(in rows, in codes, valid), rows)
 }
 
+fn advance_span(
+    window: SearchInterval,
+    mid: u64,
+    start: u32,
+    end: u32,
+    row: Option[TypeRow]
+) -> Option[SearchInterval] {
+    match row {
+        Option::Some(row) => if row.start == start && row.end == end {
+            Some(SearchInterval { lower: mid, upper: mid, result: row.code })
+        } else if row.start < start || (row.start == start && row.end < end) {
+            Some(SearchInterval { lower: mid +% 1, upper: window.upper, result: 0 })
+        } else {
+            Some(SearchInterval { lower: window.lower, upper: mid, result: 0 })
+        },
+        Option::None => Option::None,
+    }
+}
+
 fn search_step(
     in get: fn(in ChunkSeq[TypeRow], u64) -> Option[TypeRow],
     in rows: ChunkSeq[TypeRow],
@@ -403,16 +422,7 @@ fn search_step(
         Option::None
     } else {
         let mid = lo +% ((hi -% lo) >> 1);
-        match get(in rows, mid) {
-            Option::Some(row) => if row.start == start && row.end == end {
-                Some(SearchInterval { lower: mid, upper: mid, result: row.code })
-            } else if row.start < start || (row.start == start && row.end < end) {
-                Some(SearchInterval { lower: mid +% 1, upper: hi, result: 0 })
-            } else {
-                Some(SearchInterval { lower: lo, upper: mid, result: 0 })
-            },
-            Option::None => Option::None,
-        }
+        advance_span(window, mid, start, end, get(in rows, mid))
     }
 }
 
@@ -449,9 +459,44 @@ pub fn span_code(
         .result
 }
 
+// The native path passes only row storage, keys and the interval.
+fn stored_span_step(
+    in rows: ChunkSeq[TypeRow],
+    start: u32,
+    end: u32,
+    window: SearchInterval
+) -> Option[SearchInterval] {
+    let lo = window.lower;
+    let hi = window.upper;
+    if lo >= hi {
+        Option::None
+    } else {
+        let mid = lo +% ((hi -% lo) >> 1);
+        advance_span(window, mid, start, end, rows.try_get(mid))
+    }
+}
+
+fn stored_span_search(
+    in rows: ChunkSeq[TypeRow],
+    start: u32,
+    end: u32,
+    remaining: u64,
+    window: SearchInterval
+) -> SearchInterval {
+    if remaining == 0 {
+        window
+    } else {
+        match stored_span_step(in rows, start, end, window) {
+            Option::Some(next) => stored_span_search(in rows, start, end, remaining -% 1, next),
+            Option::None => window,
+        }
+    }
+}
+
 // The code of the type at span `start..end`, or 0 when the map has none.
 pub fn type_code(in types: ChunkSeq[TypeRow], start: u32, end: u32) -> u8 {
-    span_code(in |in rs, i| rs.try_get(i), in types, types.len(), start, end)
+    let initial = SearchInterval { lower: 0, upper: types.len(), result: 0 };
+    stored_span_search(in types, start, end, SPAN_WIDTH_BITS, initial).result
 }
 
 fn wide(lo: u64, hi: u64) -> i128 {

@@ -11,14 +11,14 @@ theorem stored_word_eq :
   rfl
 
 def listLength (ls : Array ListRef) (i : UInt32) : UInt64 :=
-  arena_length ls (fun row => ⟨row.first, row.len⟩) i
+  span_size ls i
 
 theorem tail_at_exact :
     let block := node_at ns id
     tail_at ns lists tags id =
       if block.kind = tags.block_kind ∧ listLength lists block.a = 0 ∧
         block.d = tags.absent ∧ block.b ≠ tags.absent then some block.b else none := by
-  simp [tail_at, Id.run, pure, listLength, «$lambda_tail_at_6»]
+  simp [tail_at, Id.run, pure, listLength]
   grind
 
 theorem stage_result_exact (body : UInt32) :

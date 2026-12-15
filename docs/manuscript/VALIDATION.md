@@ -2,6 +2,88 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 selection on the compiler AST (#7802)
+
+**Owner review requested** for the matrix, tracker and validation record.
+
+At `70477140d`, bootstrap reproduced the composed extractions and WAL
+executable, replaying 521 claims plus the WAL checks. The additional
+five prefix cases passed. The full chapter replay used the new isolated
+native audit roots and was still running when this section was written.
+
+For CLI `899b608b` (full hash below), the original and optimized
+extractions agree. Direct reads and writes avoid capturing the AST in a
+closure. The new equivalence covers both acceptance and rejection for
+arbitrary ASTs, interner bytes, type rows, tags and handler indices.
+The successful rewrite proof composes the emitted scan with selection,
+installation, post-commit reads, work and the linked leaf. The mounted
+text and inferred types still need to be related to the source.
+
+Lean 4.35 kernel replay of the 13 projection and AST claims checked
+5,248 constants with only `propext`, `Classical.choice` and `Quot.sound`.
+The 15 guest checks include the 20 checked-source allocator cases and
+the five prefix cases. All six extraction controls passed. Use the
+commands below, including `aspect manuscript chapter-one` to repeat the
+integrated proof checks. Native compilation of the entire CLI is pending.
+Formatting, Clippy, automation policy, Bazel sync and manuscript tests
+passed. All 69 Vesper lint calls exited successfully with 64 partial
+graphs and 1,608 diagnostics. Counts for previously checked files were
+unchanged and the new selector had no findings.
+
+## Chapter 1 dynamic escrow ranges and mutable views (#7802)
+
+**Owner review requested** for the evidence matrix, tracker and validation.
+
+The previous checker missed a view when either endpoint was nonliteral.
+It also allowed a mutable slice loan to modify a frozen page. The latter
+changed an observed value from 7 to 9. The new check considers all bounds
+consistent with the known literals, retains known disjoint intervals and
+tracks `as_slice_mut` alongside shared views. Its lexical scan now uses
+direct row reads without aggregate-capturing closures.
+
+- Build `//:cli_wasm` and run
+  `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+  The scratch Stage 2 build passed 28 escrow cases. Ten examples returned
+  42 and emitted AArch64 objects. Eighteen produced E0301 on both `check`
+  and object emission and left no object. The matrix exercises each
+  unknown endpoint, both unknown, empty and adjacent intervals, and
+  mutable reads and writes before claim.
+- The isolated Lean 4.35 audit replayed 694 constants for the fourteen
+  escrow theorems and supporting lookup code, using only `propext`,
+  `Classical.choice` and `Quot.sound`. The proof covers direct reverse
+  search and the existence of a shared index for partially known ranges.
+  It still assumes complete source rows and correct AST place comparisons.
+  Native CLI compilation and all-site correspondence remain separate checks.
+
+## Chapter 1 direct type lookup (#7802)
+
+**Owner review requested** for the Typst evidence and this validation record.
+
+The earlier native planner rejected the call inside `type_code`. In an
+isolated reproduction it returned object reason 2. The direct search
+linked and returned 42 on x86-64. A 4,097-row lookup with malformed
+table controls exited 0 on x86-64 and under AArch64 QEMU. These probes
+used the extracted source declarations, outside the full shipped CLI.
+
+The CLI with SHA-256
+`899b608bc8168adc5546729eb8215178058f0f930c859f550b427cfc50b529be`
+passed the direct scan test and its eight mutations. Separate changes to
+the guard, recursive budget and absent arm all yielded fuel companions.
+An independently recursive probe also kept its caller out of the total
+proof module. The two span tests passed in the Stage 2 guest.
+
+Lean 4.35 replayed 15 lookup claims over 3,191 declarations from the
+combined arena extraction with only `propext`, `Classical.choice` and
+`Quot.sound`. Reading the row after the midpoint broke
+`stored_span_step_exact`. The proof compares the two emitted searches
+for all arrays and budgets. Native instruction correspondence remains open.
+
+```text
+env TMPDIR=D WASMTIME_BIN=WASMTIME VESPER_PORT_BUILDER=BUILDER.wasm VESPER_CLI_WASM=CLI.wasm VESPER=VESPER cargo +1.100.0 test --locked -p vesper-cli-tests --test verify_extract_cli -- measured_direct_probe
+env TMPDIR=D WASMTIME_BIN=WASMTIME VESPER_PORT_BUILDER=BUILDER.wasm cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- tail_arena_type_rows tail_arena_span_lookup
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER
+```
+
 ## Chapter 1 stored paths and audit snapshots (#7802)
 
 **Owner review requested** for the Typst evidence, tracker and validation updates.

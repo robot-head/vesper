@@ -1,7 +1,49 @@
 namespace Vesper.ModalCorrespondence
 
+theorem escrow_scan (rows : Array EscrowView) (key : UInt32) (n : UInt64) :
+    let bound := (scan_views rows key n ⟨n⟩).remaining
+    (bound = 0 ∧ ∀ i : UInt64, i.toNat < n.toNat → view_matches rows i key = false) ∨
+    (bound ≠ 0 ∧ (bound - 1).toNat < n.toNat ∧ view_matches rows (bound - 1) key = true ∧
+      ∀ i : UInt64, (bound - 1).toNat < i.toNat → i.toNat < n.toNat →
+        view_matches rows i key = false) := by
+  rw [scan_views]
+  by_cases zero : n = 0
+  · subst n
+    simp [Id.run, pure, bind]
+  have pos : 0 < n.toNat := Nat.pos_of_ne_zero fun h => zero (UInt64.toNat_inj.mp h)
+  have sub : (n - 1).toNat = n.toNat - 1 :=
+    UInt64.toNat_sub_of_le n 1 (UInt64.le_iff_toNat_le.mpr pos)
+  cases hit : view_matches rows (n - 1) key
+  · have extend (i : UInt64) (valid : i.toNat < n.toNat) :
+        i.toNat < (n - 1).toNat ∨ view_matches rows i key = false := by
+      by_cases atLast : i.toNat = (n - 1).toNat
+      · right
+        exact (UInt64.toNat_inj.mp atLast).symm ▸ hit
+      · left; omega
+    simp [step_view, hit, Id.run, pure, bind, zero]
+    rcases escrow_scan rows key (n - 1) with ⟨empty, all⟩ | ⟨nonempty, inside, chosen, later⟩
+    · exact .inl ⟨empty, fun i valid => (extend i valid).elim (all i) id⟩
+    · exact .inr ⟨nonempty, by omega, chosen,
+        fun i high valid => (extend i valid).elim (later i high) id⟩
+  · simp [step_view, hit, Id.run, pure, bind, zero]
+    exact ⟨by omega, fun _ _ _ => by omega⟩
+termination_by n.toNat
+decreasing_by omega
+
+theorem escrow_loop (rows : Array EscrowView) (key : UInt32) :
+    let n := rows.size.toUInt64
+    let index := view_index rows key
+    (index = n ∧ ∀ i : UInt64, i.toNat < n.toNat → view_matches rows i key = false) ∨
+    (index.toNat < n.toNat ∧ view_matches rows index key = true ∧
+      ∀ i : UInt64, index.toNat < i.toNat → i.toNat < n.toNat → view_matches rows i key = false) := by
+  rcases escrow_scan rows key rows.size.toUInt64 with ⟨miss, no⟩ | ⟨there, hit⟩
+  · left
+    exact ⟨by simp [view_index, Id.run, pure, miss], no⟩
+  · right
+    simpa [view_index, Id.run, pure, there] using hit
+
 def escrow_lookup (rows : Array EscrowView) (key missing : UInt32) : UInt32 :=
-  view_source rows (last_match (fun i => view_matches rows i key) rows.size.toUInt64) missing
+  view_source rows (view_index rows key) missing
 
 theorem escrow_receiver (callee base : UInt32) :
     call_place true callee base = base ∧ call_place false callee base = callee := by
@@ -24,7 +66,7 @@ theorem escrow_lookup_exact (rows : Array EscrowView) (key missing : UInt32) (sm
       view_matches rows i.val.toUInt64 key = true ↔ rows[i].name = key := by
     rw [escrow_match_exact _ _ _ (by rw [lift]; exact i.isLt)]
     simp [lift]
-  have spec := last_match_exact (fun i => view_matches rows i key) rows.size.toUInt64
+  have spec := escrow_loop rows key
   unfold escrow_lookup
   rcases spec with ⟨miss, all⟩ | ⟨within, chosen, later⟩
   · left
@@ -40,16 +82,19 @@ theorem escrow_lookup_exact (rows : Array EscrowView) (key missing : UInt32) (sm
     · have no := later i.val.toUInt64 (by rw [lift]; exact hi) (by rw [lift, n]; exact i.isLt)
       exact Bool.false_ne_true (no.symm.trans ((found i).mpr eq))
 
+def gateHit (overlaps : UInt32 → Bool) (place source missing : UInt32) :=
+  escrow_overlap (overlaps place) (source != missing && overlaps source) source missing
+
 theorem escrow_overlap_exact (overlaps : UInt32 → Bool) (place source missing : UInt32) :
-    escrow_overlap overlaps place source missing = true ↔
+    gateHit overlaps place source missing = true ↔
       overlaps place = true ∨ (source ≠ missing ∧ overlaps source = true) := by
   by_cases direct : overlaps place = true <;>
     by_cases alias : source = missing <;>
-      simp [escrow_overlap, Id.run, pure, direct, alias]
+      simp [gateHit, escrow_overlap, Id.run, pure, direct, alias]
 
 theorem escrow_disjoint_access (rows : Array EscrowView) (key missing callee base : UInt32)
     (overlaps : UInt32 → Bool) (small : rows.size < 2 ^ 64)
-    (accepted : escrow_overlap overlaps (call_place true callee base)
+    (accepted : gateHit overlaps (call_place true callee base)
       (escrow_lookup rows key missing) missing = false) :
     overlaps base = false ∧
       ∀ i : Fin rows.size, rows[i].name = key →
@@ -87,23 +132,28 @@ theorem escrow_interval_overlap (lo hi start stop : UInt64) (l : lo < hi) (r : s
   · rintro ⟨byte, _, _, _, _⟩
     omega
 
+def armHit (arms : Array ViewOrigin) (i : UInt64) (source : UInt32) (direct : UInt32 → Bool) : Bool :=
+  match arms[i.toNat]? with
+  | some row => matching_origin row source (direct row.place)
+  | none => false
+
 theorem escrow_origin_exact (arms : Array ViewOrigin) (i : UInt64)
     (inside : i.toNat < arms.size) (result : UInt32) (overlaps : UInt32 → Bool) :
-    matching_origin arms i result overlaps = true ↔
+    armHit arms i result overlaps = true ↔
       arms[i.toNat].result = result ∧ overlaps arms[i.toNat].place = true := by
   by_cases same : arms[i.toNat].result = result <;>
-    simp [matching_origin, Id.run, pure, Array.getElem?_eq_getElem inside, same]
+    simp [armHit, matching_origin, Id.run, pure, Array.getElem?_eq_getElem inside, same]
 
 def branchOverlap (arms : Array ViewOrigin) (direct : UInt32 → Bool) (source : UInt32) : Bool :=
   direct source ||
-    last_match (fun i => matching_origin arms i source direct) arms.size.toUInt64 != arms.size.toUInt64
+    last_match (fun i => armHit arms i source direct) arms.size.toUInt64 != arms.size.toUInt64
 
 theorem escrow_branch_exact (arms : Array ViewOrigin) (direct : UInt32 → Bool) (source : UInt32)
     (small : arms.size < 2 ^ 64) :
     branchOverlap arms direct source = false ↔ direct source = false ∧
       ∀ j : Fin arms.size, arms[j].result = source → direct arms[j].place = false := by
   have fit : arms.size.toUInt64.toNat = arms.size := Nat.mod_eq_of_lt small
-  have scan := last_match_exact (fun i => matching_origin arms i source direct) arms.size.toUInt64
+  have scan := last_match_exact (fun i => armHit arms i source direct) arms.size.toUInt64
   unfold branchOverlap
   rcases scan with ⟨miss, no⟩ | ⟨hit, chosen, _⟩
   · simp only [miss, bne_self_eq_false, Bool.or_false]
@@ -116,7 +166,7 @@ theorem escrow_branch_exact (arms : Array ViewOrigin) (direct : UInt32 → Bool)
     exact Bool.eq_false_iff.mpr fun h => exact ⟨hj, h⟩
   · rw [fit] at hit
     obtain ⟨value, found⟩ := (escrow_origin_exact _ _ hit _ _).mp chosen
-    have shorter : last_match (fun i => matching_origin arms i source direct) arms.size.toUInt64 ≠
+    have shorter : last_match (fun i => armHit arms i source direct) arms.size.toUInt64 ≠
         arms.size.toUInt64 := fun h => Nat.ne_of_lt hit (by rw [h, fit])
     apply iff_of_false
     · simp [shorter]
@@ -126,7 +176,7 @@ theorem escrow_branch_exact (arms : Array ViewOrigin) (direct : UInt32 → Bool)
 theorem escrow_all_origins (rows : Array EscrowView) (arms : Array ViewOrigin)
     (key missing callee base : UInt32) (direct : UInt32 → Bool)
     (small : rows.size < 2 ^ 64) (fits : arms.size < 2 ^ 64)
-    (accepted : escrow_overlap (branchOverlap arms direct) (call_place true callee base)
+    (accepted : gateHit (branchOverlap arms direct) (call_place true callee base)
       (escrow_lookup rows key missing) missing = false) :
     ∀ i : Fin rows.size, rows[i].name = key →
       (∀ j : Fin rows.size, i.val < j.val → rows[j].name ≠ key) →
@@ -163,5 +213,44 @@ theorem escrow_rebind (rows : Array EscrowView) (i : Fin rows.size)
       simp [next, Array.getElem_set, differs]
     rw [unchanged] at name
     exact False.elim (latest ⟨_, bound⟩ later name)
+
+theorem escrow_range_guard (lo hi : UInt64) (start stop : Option UInt64) :
+    possible_overlap lo hi start stop = true ↔
+      start.getD lo < stop.getD hi ∧ ranges_overlap lo hi (start.getD lo) (stop.getD hi) = true := by
+  cases start <;> cases stop <;>
+    simp [possible_overlap, «Option::unwrap_or», Id.run, pure] <;> split
+  all_goals
+    rename_i h
+    first
+    | have yes := of_decide_eq_true h
+      exact ⟨fun r => ⟨yes, r⟩, And.right⟩
+    | have no := of_decide_eq_false (Bool.eq_false_iff.mpr h)
+      exact iff_of_false Bool.false_ne_true (fun r => no r.1)
+
+/-- Literal endpoints constrain their corresponding edge. Unknown edges
+may be chosen independently. Rejection is exact for this information. -/
+theorem escrow_dynamic_bounds (lo hi : UInt64) (valid : lo < hi) (start stop : Option UInt64) :
+    possible_overlap lo hi start stop = true ↔
+      ∃ first last byte : UInt64, (start = none ∨ start = some first) ∧
+        (stop = none ∨ stop = some last) ∧
+        lo ≤ byte ∧ byte < hi ∧ first ≤ byte ∧ byte < last := by
+  rw [escrow_range_guard]
+  constructor
+  · rintro ⟨within, hit⟩
+    obtain ⟨byte, bounds⟩ := (escrow_interval_overlap lo hi _ _ valid within).mp hit
+    exact ⟨_, _, byte, by cases start <;> simp, by cases stop <;> simp, bounds⟩
+  · rintro ⟨first, last, byte, beginEq, endEq, low, high, left, right⟩
+    have l : start.getD lo ≤ byte := by
+      rcases beginEq with h | h
+      · simpa [h] using low
+      · simpa [h] using left
+    have r : byte < stop.getD hi := by
+      rcases endEq with h | h
+      · simpa [h] using high
+      · simpa [h] using right
+    have valid' : start.getD lo < stop.getD hi := by
+      simp only [UInt64.le_iff_toNat_le, UInt64.lt_iff_toNat_lt] at l r ⊢
+      omega
+    exact ⟨valid', (escrow_interval_overlap _ _ _ _ valid valid').mpr ⟨byte, low, high, l, r⟩⟩
 
 end Vesper.ModalCorrespondence

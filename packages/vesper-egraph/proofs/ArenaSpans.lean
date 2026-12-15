@@ -17,7 +17,7 @@ theorem step_get (get : Array TypeRow → UInt64 → Option TypeRow) (rows : Arr
         else if row.start < s ∨ row.start = s ∧ row.end < e then some ⟨midpoint lo hi + 1, hi, 0⟩
         else some ⟨lo, midpoint lo hi, 0⟩ := by
   have hne : ¬ hi ≤ lo := by simp only [UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le] at *; omega
-  simp [search_step, Id.run, pure, hne, midpoint]
+  simp [search_step, advance_span, Id.run, pure, hne, midpoint]
   cases get rows (lo + ((hi - lo) >>> (1 : UInt64))) with
   | none => rfl
   | some row =>
@@ -217,8 +217,31 @@ theorem span_code_exact (get : Array TypeRow → UInt64 → Option TypeRow) (row
 def spanReader (rows : Array TypeRow) (i : UInt64) : Option TypeRow :=
   rows[i.toNat]?
 
+theorem stored_span_step_exact (rows : Array TypeRow) (s e : UInt32) (window : SearchInterval) :
+    stored_span_step rows s e window = search_step spanReader rows s e window := by
+  rfl
+
+theorem stored_span_search_exact (rows : Array TypeRow) (s e : UInt32)
+    (fuel : UInt64) (window : SearchInterval) :
+    stored_span_search rows s e fuel window =
+      span_search (fun rs => search_step spanReader rs s e) rows fuel window := by
+  rw [stored_span_search, span_search]
+  by_cases done : fuel = 0
+  · simp [Id.run, bind, pure, done]
+  have pos : 0 < fuel.toNat := Nat.pos_of_ne_zero fun eq => done (UInt64.toNat_inj.mp eq)
+  have dec : (fuel - 1).toNat = fuel.toNat - 1 := by
+    rw [UInt64.toNat_sub_of_le fuel 1 (UInt64.le_iff_toNat_le.mpr pos)]
+    rfl
+  have ih (next : SearchInterval) := stored_span_search_exact rows s e (fuel - 1) next
+  cases h : search_step spanReader rows s e window <;>
+    simp [Id.run, bind, pure, done, stored_span_step_exact, h, ih]
+termination_by fuel.toNat
+decreasing_by omega
+
 theorem type_code_reader (rows : Array TypeRow) (s e : UInt32) :
-    type_code rows s e = span_code spanReader rows rows.size.toUInt64 s e := rfl
+    type_code rows s e = span_code spanReader rows rows.size.toUInt64 s e := by
+  simp [type_code, span_code, Id.run, pure, stored_span_search_exact]
+  rfl
 
 theorem type_code_binary (rows : Array TypeRow) (s e : UInt32) :
     type_code rows s e = binaryLookup (spanReader rows) s e 0 rows.size.toUInt64 :=
