@@ -2,7 +2,8 @@
 // Both images stay live across the warmups and all measured epochs.
 use @vesper/bench::{PortError};
 use @vesper/bench-kernel::{Kernel, KernelError, Scalar, invoke, unload, run_count};
-use @vesper/tool-bench-kit::{Arm, Config, Failure, Report, WindowHost, run_abba};
+use @vesper/tool-bench-kit::{Arm, Completion, Config, Failure, Invocation, Report};
+use self::window::{WindowHost, run_abba};
 use @vesper-std/process::monotonic_nanos;
 
 // One error slot per experiment: the first failing call stops its window.
@@ -70,6 +71,37 @@ fn finish(
     ArmEvidence { calls: calls, last: last, close: close }
 }
 
+// The real host: both images and the monotonic clock. No observer yet.
+impl WindowHost for Images {
+    fn now(inout self) -> Option[u64] eff [Ffi[StdProcess]] {
+        monotonic_nanos()
+    }
+    fn before_window(inout self, invocation: Invocation, count: u64) -> Option[u64] {
+        Option::None
+    }
+    fn invoke(inout self, arm: Arm) -> Option[u64] eff [Ffi[BenchImage]] {
+        call(inout self, arm)
+    }
+    fn after_window(inout self, completion: Completion) -> Option[u64] {
+        Option::None
+    }
+}
+
+fn guarded(
+    inout images: Images,
+    config: Config
+) -> Measurement eff [Ffi[BenchImage], Ffi[StdProcess]] {
+    handle Fail[PortError] in {
+        match run_abba(inout images, config) {
+            Result::Ok(report) => Measurement::Timed(report),
+            Result::Err(e) => Measurement::WindowFailure(e),
+        }
+    } with {
+        return value => value,
+        raise(e, _k) => Measurement::MeasurementFailure(e),
+    }
+}
+
 // Time only. The caller must also check both close results before publishing
 // a successful report. No PMU or allocation evidence is inferred here.
 pub fn measure(
@@ -79,37 +111,16 @@ pub fn measure(
 ) -> Evidence eff [Ffi[BenchImage], Ffi[StdProcess]] {
     let left_prior = run_count(in left);
     let right_prior = run_count(in right);
-    let pair = Images {
+    let mut images = Images {
         left: left,
         right: right,
         baseline: Option::None,
         candidate: Option::None,
         error: Option::None
     };
-    handle WindowHost state images = pair in {
-        handle Fail[PortError] in {
-            match run_abba(config) {
-                Result::Ok(report) => Measurement::Timed(report),
-                Result::Err(e) => Measurement::WindowFailure(e),
-            }
-        } with {
-            return value => value,
-            raise(e, _k) => Measurement::MeasurementFailure(e),
-        }
-    } with {
-        return (measurement, images) => {
-            let Images { left, right, baseline, candidate, error } = images;
-            let a = finish(sink left, baseline, left_prior);
-            let b = finish(sink right, candidate, right_prior);
-            Evidence { measurement: measurement, baseline: a, candidate: b, error: error }
-        },
-        now(images, k) => k(monotonic_nanos(), sink images),
-        before_window(_inv, _count, images, k) => k(Option::None, sink images),
-        invoke(arm, images, k) => {
-            let mut pair = images;
-            let failed = call(inout pair, arm);
-            k(failed, sink pair)
-        },
-        after_window(_done, images, k) => k(Option::None, sink images),
-    }
+    let measurement = guarded(inout images, config);
+    let Images { left, right, baseline, candidate, error } = images;
+    let a = finish(sink left, baseline, left_prior);
+    let b = finish(sink right, candidate, right_prior);
+    Evidence { measurement: measurement, baseline: a, candidate: b, error: error }
 }
