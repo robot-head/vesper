@@ -10,16 +10,18 @@
 //   iteration of the loop that moved it);
 // - E0309: the branches of an `if` or `match` leave a linear binding
 //   consumed on some paths and live on others.
-// - E0402: a Result ? can abandon an owned linear value on failure.
+// - E0402: a Result ?, Fail operation or declared Fail effect can abandon
+//   an owned linear value on failure.
 //
 // The pass walks each function body of the typed IR AST after
 // `typecheck_ast`, reading binding types from the spans it records. A
 // binding is consumed by a by-value use: a `sink` (bare) call argument, a
 // `let` or field initializer, a returned or block-tail value, or a `match`
 // that binds its payload. `in` and `inout` arguments, field reads and
-// method receivers only borrow. Where the walk cannot follow ownership (a
-// handler, captures from an enclosing scope, a move out of a field) the
-// bindings involved are no longer checked.
+// shared method receivers only borrow. A move out of a record splits its
+// obligations by field. A typed linear closure takes its free owners at
+// creation and its lifted body checks their uses in a fresh scope.
+// Opaque handlers can still leave the bindings involved unchecked.
 
 use @vesper/check-data::input::{Ctx};
 use @vesper/ast::generators::{
@@ -119,11 +121,23 @@ const UNIT_TYPE: Str = "Unit";
 const CRANELIFT_EFFECT: Str = "Ffi$Cranelift";
 
 // A binding's ownership state.
-enum Own: _ {
+enum Own: u64 {
     Live = 0,
     Moved = 1,
     // Not followed (see the module comment): never reported.
     Unknown = 2,
+    // Indices into Lc.parts from here on. A partially moved place cannot
+    // be passed whole, even once its last linear child has been consumed.
+    FirstSplit = 3,
+}
+
+// Immutable field lists in declaration order. The empty tail is Moved
+// (no more fields owed). Retain moved children to reject repeated reads.
+copy struct Part {
+    name: u32,
+    child: u64,
+    tail: u64,
+    owed: bool,
 }
 
 // What a fault reports.
@@ -152,6 +166,8 @@ pub enum LinearCode: _ {
     ScopeAbort = 18,
     PropagationAbort = 19,
     Discarded = 20,
+    BorrowedField = 21,
+    CaptureMode = 22,
 }
 
 copy struct Lb {
@@ -167,7 +183,7 @@ copy struct Lb {
     ty: u32,
     // Whether a pattern over this binding binds owned values.
     owned: bool,
-    state: u8,
+    state: u64,
     s0: u64,
     s1: u64,
 }
@@ -185,8 +201,8 @@ pub copy struct LinearFault {
 // states at its head, and the joined states of its `break`s.
 struct Lp {
     outer: u64,
-    head: ChunkSeq[u8],
-    exit: ChunkSeq[u8],
+    head: ChunkSeq[u64],
+    exit: ChunkSeq[u64],
     has_exit: bool,
     must_exhaust: bool,
 }
@@ -293,7 +309,8 @@ struct Lc {
     catches: ChunkSeq[CatchFrame],
     reached_clauses: ChunkSeq[bool],
     // Saved ownership of outer bindings at locally caught Result exits.
-    failure_states: ChunkSeq[u8],
+    failure_states: ChunkSeq[u64],
+    parts: ChunkSeq[Part],
     sequence_probe: bool,
     sequence_loops: ChunkSeq[SequenceLoop],
 }
@@ -314,6 +331,7 @@ fn report(inout lc: Lc, code: u8, b: Lb) {
 fn is_linear(inout c: Ctx, in lc: Lc, ty: u32) -> bool {
     ty != NONE32
         && (lc.track_propagation_exits
+            || c.types.kind(ty) == TyKind::Fn
             || (lc.handles.len() > 0 && mentions_handle(in c.types, in lc.handles, ty, 0)))
         && mode_of(inout c.types, in c.names, in c.world, ty, in lc.bounds) == TyMode::Linear
 }
@@ -513,28 +531,163 @@ fn binding(in lc: Lc, i: u64) -> Lb {
     }
 }
 
-fn set_state(inout lc: Lc, i: u64, state: u8) {
+fn set_state(inout lc: Lc, i: u64, state: u64) {
     let mut b = binding(in lc, i);
     b.state = state;
     let _ = lc.env.try_set(i, b);
 }
 
-fn snapshot(in lc: Lc, n: u64) -> ChunkSeq[u8] {
-    let mut states = ChunkSeq::new[u8]();
+fn owed(in lc: Lc, state: u64) -> bool {
+    if state < Own::FirstSplit {
+        return state == Own::Live;
+    }
+    if let Option::Some(part) = lc.parts.try_get(state -% Own::FirstSplit) {
+        return part.owed;
+    }
+    true
+}
+
+// Intern the immutable lists so a snapshot consists of one word per
+// binding. Branches moving the same places in different orders agree.
+fn prepend_part(inout lc: Lc, name: u32, child: u64, tail: u64) -> u64 {
+    for i in 0..lc.parts.len() {
+        if let Option::Some(p) = lc.parts.try_get(i) {
+            if p.name == name && p.child == child && p.tail == tail {
+                return add(Own::FirstSplit, i);
+            }
+        }
+    }
+    let live = owed(in lc, child) || owed(in lc, tail);
+    let state = add(Own::FirstSplit, lc.parts.len());
+    lc.parts.push(Part { name, child, tail, owed: live });
+    state
+}
+
+fn field_state(in lc: Lc, state: u64, field: u32) -> u64 {
+    if state < Own::FirstSplit {
+        return state;
+    }
+    let mut current = state;
+    while current >= Own::FirstSplit {
+        match lc.parts.try_get(current -% Own::FirstSplit) {
+            Option::Some(p) => {
+                if p.name == field {
+                    return p.child;
+                }
+                current = p.tail;
+            },
+            Option::None => return Own::Moved,
+        }
+    }
+    // A field with no linear obligation was never moved by this walk.
+    Own::Live
+}
+
+// Split only the records along the projection being moved. The path
+// contains field symbols from the outermost record to the selected leaf.
+fn move_field(
+    inout c: Ctx,
+    inout lc: Lc,
+    ty: u32,
+    state: u64,
+    in path: ChunkSeq[LoanStep],
+    depth: u64
+) -> u64 {
+    if depth == path.len() {
+        return Own::Moved;
+    }
+    let index = c.world.lookup(c.types.name(ty));
+    let adt = c.world.adt(index);
+    if index == NONE32 || adt.is_enum || adt.vn != 1 {
+        return Own::Unknown;
+    }
+    let mut selected = NONE32;
+    if let Option::Some(step) = path.try_get(depth) {
+        selected = n32(step.start);
+    }
+    let vars = c.world.vars_of(in c.types, adt, ty);
+    let variant = c.world.variant(w(adt.va));
+    let mut tail = Own::Moved;
+    let mut found = false;
+    let mut i = w(variant.fc);
+    while i > 0 {
+        i = i -% 1;
+        let field = c.world.field(add(w(variant.fa), i));
+        let part = substitute(inout c.types, field.ty, in vars);
+        if mode_of(inout c.types, in c.names, in c.world, part, in lc.bounds) != TyMode::Linear {
+            continue;
+        }
+        let mut child = field_state(in lc, state, field.name);
+        if field.name == selected {
+            child = move_field(inout c, inout lc, part, child, in path, inc(depth));
+            if child == Own::Unknown {
+                return Own::Unknown;
+            }
+            found = true;
+        }
+        tail = prepend_part(inout lc, field.name, child, tail);
+    }
+    if found { tail } else { Own::Unknown }
+}
+
+fn walk_record_field(
+    inout c: Ctx,
+    inout lc: Lc,
+    in a: Ast,
+    id: u64,
+    root: u32,
+    take: bool
+) -> bool {
+    let i = find(in lc, root);
+    if i == NONE64 {
+        return false;
+    }
+    let b = binding(in lc, i);
+    if b.strict_linear || (!take && b.state < Own::FirstSplit) {
+        return false;
+    }
+    if !b.owned && take {
+        report(inout lc, LinearCode::BorrowedField, b);
+        return true;
+    }
+    if !b.required || b.state == Own::Unknown {
+        return false;
+    }
+    let mut path = ChunkSeq::new[LoanStep]();
+    let _ = argument_place(in c.names, in a, id, inout path);
+    let mut state = b.state;
+    for step in path {
+        state = field_state(in lc, state, n32(step.start));
+    }
+    if state != Own::Live {
+        report(inout lc, LinearCode::Reused, b);
+    } else if take {
+        let next = move_field(inout c, inout lc, b.ty, b.state, in path, 0);
+        if next == Own::Unknown {
+            report(inout lc, LinearCode::Leaked, b);
+        } else {
+            set_state(inout lc, i, next);
+        }
+    }
+    true
+}
+
+fn snapshot(in lc: Lc, n: u64) -> ChunkSeq[u64] {
+    let mut states = ChunkSeq::new[u64]();
     for i in 0..n {
         states.push(binding(in lc, i).state);
     }
     states
 }
 
-fn restore(inout lc: Lc, in states: ChunkSeq[u8]) {
+fn restore(inout lc: Lc, in states: ChunkSeq[u64]) {
     for i in 0..states.len() {
         set_state(inout lc, i, states.try_get(i).unwrap_or(Own::Unknown));
     }
 }
 
 // Joins `other` into `into` over the bindings both cover.
-fn join_into(inout lc: Lc, inout into: ChunkSeq[u8], in other: ChunkSeq[u8]) {
+fn join_into(inout lc: Lc, inout into: ChunkSeq[u64], in other: ChunkSeq[u64]) {
     for i in 0..into.len() {
         let a = into.try_get(i).unwrap_or(Own::Unknown);
         let b = other.try_get(i).unwrap_or(Own::Unknown);
@@ -564,10 +717,19 @@ fn join_into(inout lc: Lc, inout into: ChunkSeq[u8], in other: ChunkSeq[u8]) {
 fn check_live(inout lc: Lc, from: u64) {
     for i in from..lc.env.len() {
         let b = binding(in lc, i);
-        if b.required && b.state == Own::Live {
+        if b.required && owed(in lc, b.state) {
             report(inout lc, LinearCode::Leaked, b);
         }
     }
+}
+
+fn has_obligation(in lc: Lc) -> bool {
+    for b in lc.env {
+        if b.required {
+            return true;
+        }
+    }
+    false
 }
 
 // Leaves a scope that began at env[mark].
@@ -792,7 +954,7 @@ fn use_name(inout lc: Lc, name: u32, moving: bool, e: Ex) {
     if !b.tracked || b.state == Own::Unknown {
         return;
     }
-    if b.state == Own::Moved {
+    if b.state == Own::Moved || b.state >= Own::FirstSplit {
         if b.region || !b.required {
             b.s0 = e.s0;
             b.s1 = e.s1;
@@ -2000,13 +2162,17 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
             walk(inout c, inout lc, in a, a.x(add(e.b, inc(wrapping_mul(i, PAIR_WORDS)))), true);
         }
     } else if k == X_FIELD {
-        walk(inout c, inout lc, in a, e.a, false);
         let ty = c.world.expr_type(e.s0, e.s1);
         let root = place_root(in a, id);
+        let take = moving && is_linear(inout c, in lc, ty);
+        if root != NONE32 && walk_record_field(inout c, inout lc, in a, id, root, take) {
+            return;
+        }
+        walk(inout c, inout lc, in a, e.a, false);
         if moving
             && root != NONE32
             && (strict_linear_resource(inout c, in lc, ty)
-                || is_linear(inout c, in lc, ty)
+                || take
                 || moves_affine_spill_field(inout c, in lc, root, ty))
         {
             // A move out of a field: not followed.
@@ -2029,11 +2195,11 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         check_operator_resume_abort(inout c, inout lc, e);
     } else if k == X_BINARY {
         walk(inout c, inout lc, in a, e.b, false);
-        if lc.resume != NONE64
-            && !lc.dead
+        if !lc.dead
             && (c.names.spells(n32(e.a), in SHORT_AND.as_bytes())
                 || c.names.spells(n32(e.a), in SHORT_OR.as_bytes())
                 || c.names.spells(n32(e.a), in SHORT_DEFAULT.as_bytes()))
+            && (lc.resume != NONE64 || has_obligation(in lc))
         {
             let mut skipped = snapshot(in lc, lc.env.len());
             walk(inout c, inout lc, in a, e.c, false);
@@ -2061,7 +2227,7 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
             if i != NONE64 && binding(in lc, i).state != Own::Unknown {
                 let old = binding(in lc, i);
                 if (!old.owned && (old.strict_linear || is_linear(inout c, in lc, old.ty)))
-                    || (old.required && old.state == Own::Live)
+                    || (old.required && owed(in lc, old.state))
                 {
                     report(inout lc, LinearCode::Leaked, old);
                 }
@@ -2325,6 +2491,9 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         }
         lc.dead = true;
     } else if k == X_CLOSURE {
+        if walk_owned_closure(inout c, inout lc, in a, e) {
+            return;
+        }
         // Captured moves leave the bindings; the body is a function of its
         // own.
         for i in 0..e.m {
@@ -2351,7 +2520,8 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
             lc.region_labels.push(handler.label);
             walk(inout c, inout lc, in a, handler.body, true);
             let _ = lc.region_labels.pop();
-        } else if lc.catches.len() != 0
+        } else if lc.catches.len() > 0
+            || (lc.handles.len() > 0 && handler.eff_name == c.names.lookup(in FAIL_NAME.as_bytes()))
             || (lc.track_propagation_exits && has_propagation_exit(in a, handler.body))
         {
             // A propagation exit in the handled body returns to the same
@@ -2965,8 +3135,9 @@ fn record_caught_operation(inout lc: Lc, in a: Ast, effect: u32, label: u32, ope
     }
 }
 
-fn record_call_effects(in c: Ctx, inout lc: Lc, in a: Ast, callee: Ex, name: u32) {
-    if lc.dead || lc.catches.len() == 0 {
+fn record_call_effects(in c: Ctx, inout lc: Lc, in a: Ast, call: Ex, callee: Ex, name: u32) {
+    let observe = lc.catches.len() > 0 || has_obligation(in lc);
+    if lc.dead || !observe {
         return;
     }
     let function = if name == NONE32 {
@@ -2979,6 +3150,14 @@ fn record_call_effects(in c: Ctx, inout lc: Lc, in a: Ast, callee: Ex, name: u32
     } else {
         if name != NONE32 {
             let (effect, op) = split_path(in c.names, name);
+            if call.n == 1
+                && c.names.spells(effect, in FAIL_NAME.as_bytes())
+                && c.names.spells(op, in POLL_FAILURE_OPERATION.as_bytes())
+            {
+                let value = a.ex(a.x(inc(call.b)));
+                check_failure_edge(in c, inout lc, in a, c.world.expr_type(value.s0, value.s1));
+                return;
+            }
             if effect != NONE32 && a.effect_index(effect) != NONE64 {
                 record_caught_operation(inout lc, in a, effect, 0, op);
             }
@@ -2998,7 +3177,14 @@ fn record_call_effects(in c: Ctx, inout lc: Lc, in a: Ast, callee: Ex, name: u32
     let row = c.types.row(row);
     for i in 0..w(row.n) {
         let effect = c.types.effect_at(add(w(row.a), i));
-        record_caught_operation(inout lc, in a, effect.name, effect.label, NONE32);
+        if effect.label == 0
+            && effect.n == 1
+            && c.names.spells(effect.name, in FAIL_NAME.as_bytes())
+        {
+            check_failure_edge(in c, inout lc, in a, u32_at(in c.types.items, w(effect.a)));
+        } else {
+            record_caught_operation(inout lc, in a, effect.name, effect.label, NONE32);
+        }
     }
 }
 
@@ -3200,7 +3386,10 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
             reserve_mutating_receiver(in c, inout lc, in a, e, callee);
         }
     } else if name == NONE32 {
-        walk(inout c, inout lc, in a, e.a, false);
+        let take = value_call
+            && c.types.node(value_type).mode == TyMode::Linear
+            && owned_value(in lc, in a, e.a);
+        walk(inout c, inout lc, in a, e.a, take);
     }
     for j in 0..e.n {
         let at = add(e.b, wrapping_mul(j, PAIR_WORDS));
@@ -3264,7 +3453,7 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
         report_stream_abort(inout lc, e);
     }
     if !handled_generator_call {
-        record_call_effects(in c, inout lc, in a, callee, name);
+        record_call_effects(in c, inout lc, in a, e, callee, name);
     }
 }
 
@@ -4077,7 +4266,7 @@ fn walk_arg(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8) {
 
 // Joins the current states (after the second branch) with `joined` (after
 // the first, dead when `first_dead`) over env[..n].
-fn merge(inout lc: Lc, inout joined: ChunkSeq[u8], first_dead: bool, n: u64) {
+fn merge(inout lc: Lc, inout joined: ChunkSeq[u64], first_dead: bool, n: u64) {
     let second_dead = lc.dead;
     if second_dead && first_dead {
         return;
@@ -4170,9 +4359,12 @@ fn leave_loop(inout lc: Lc, to_exit: bool, at: Ex) {
             } else {
                 for i in 0..frame.outer {
                     let b = binding(in lc, i);
+                    let entry = frame.head.try_get(i).unwrap_or(Own::Unknown);
+                    let exit = now.try_get(i).unwrap_or(Own::Unknown);
                     if b.tracked
-                        && frame.head.try_get(i).unwrap_or(Own::Unknown) == Own::Live
-                        && now.try_get(i).unwrap_or(Own::Unknown) == Own::Moved
+                        && entry != exit
+                        && entry != Own::Unknown
+                        && (exit == Own::Moved || exit >= Own::FirstSplit)
                     {
                         report(
                             inout lc,
@@ -4197,9 +4389,19 @@ fn leave_loop(inout lc: Lc, to_exit: bool, at: Ex) {
 // Fail handler. The operand has already moved any arguments it consumes.
 fn check_failure_exit(in c: Ctx, inout lc: Lc, in a: Ast, operand: Ex) {
     let ty = c.world.expr_type(operand.s0, operand.s1);
+    let error = if ty != NONE32 && c.types.arity(ty) == RESULT_ARITY {
+        c.types.arg(ty, RESULT_ERROR_ARG)
+    } else {
+        NONE32
+    };
+    check_failure_edge(in c, inout lc, in a, error);
+}
+
+// Record the post-argument state. The catcher can bypass subsequent
+// moves in the body and any owned locals below it must already be gone.
+fn check_failure_edge(in c: Ctx, inout lc: Lc, in a: Ast, error: u32) {
     let mut first: u64 = 0;
-    if ty != NONE32 && c.types.arity(ty) == RESULT_ARITY {
-        let error = c.types.arg(ty, RESULT_ERROR_ARG);
+    if error != NONE32 {
         let mut i = lc.catches.len();
         while i > 0 {
             i = i -% 1;
@@ -4230,7 +4432,7 @@ fn check_failure_exit(in c: Ctx, inout lc: Lc, in a: Ast, operand: Ex) {
     }
     for i in first..lc.env.len() {
         let b = binding(in lc, i);
-        if b.required && b.state == Own::Live {
+        if b.required && owed(in lc, b.state) {
             report(inout lc, LinearCode::PropagationAbort, b);
         }
     }
@@ -4330,7 +4532,8 @@ fn ownership_context(
         locating_projection: NONE64,
         catches: ChunkSeq::new[CatchFrame](),
         reached_clauses: ChunkSeq::new[bool](),
-        failure_states: ChunkSeq::new[u8](),
+        failure_states: ChunkSeq::new[u64](),
+        parts: ChunkSeq::new[Part](),
         sequence_probe: false,
         sequence_loops: ChunkSeq::new[SequenceLoop](),
     };
@@ -4377,6 +4580,76 @@ fn check_fn(
         bind(inout c, inout lc, pm.name, pm.ty, pm.pass == TyPass::Sink, pm.s0, pm.s1);
     }
     finish_body(inout c, inout lc, in a, func.body)
+}
+
+// Use the same free-name computation as prepare_closure in PlaceIR. The
+// lifted body has its own return, loop and failure targets. It must not
+// discharge unrelated bindings in the creator, even under shadowing.
+fn walk_owned_closure(inout c: Ctx, inout lc: Lc, in a: Ast, expr: Ex) -> bool {
+    let ty = c.world.expr_type(expr.s0, expr.s1);
+    let linear = c.types.kind(ty) == TyKind::Fn && c.types.node(ty).mode == TyMode::Linear;
+    if !linear && !has_obligation(in lc) {
+        return false;
+    }
+    let (names, known) = closure_free_names(in a, in c.names, inout lc.free_names, expr);
+    if !known {
+        report_stream_control(inout lc, LinearCode::CaptureMode, expr);
+        return true;
+    }
+    let mut captured = ChunkSeq::new[Lb]();
+    for i in 0..names.len() {
+        let name = u32_at(in names, i);
+        let index = find(in lc, name);
+        if index == NONE64 {
+            continue;
+        }
+        let b = binding(in lc, index);
+        check_scoped_loan_root(inout lc, name, expr);
+        if b.required {
+            if b.continuation || b.strict_linear {
+                forget_name(inout lc, name);
+                return true;
+            }
+            if !linear {
+                report(inout lc, LinearCode::CaptureMode, b);
+                return true;
+            }
+            use_name(inout lc, name, true, expr);
+            captured.push(b);
+        } else if is_linear(inout c, in lc, b.ty) && !b.owned {
+            report(inout lc, LinearCode::CaptureMode, b);
+            return true;
+        } else if b.tracked {
+            forget_name(inout lc, name);
+        }
+    }
+    if !linear || lc.fault.code != LinearCode::None {
+        return true;
+    }
+    let moves = StreamMoves {
+        types: copy_u32s(in lc.stream_types),
+        linear_frames: copy_u32s(in lc.linear_frames),
+        linear_items: copy_u32s(in lc.linear_items),
+        sites: copy_seq(in lc.stream_sites)
+    };
+    let mut child = ownership_context(
+        inout c,
+        in a,
+        a.function(a.fn_index(lc.func)),
+        in lc.handles,
+        lc.region_active,
+        has_propagation_exit(in a, expr.c),
+        in moves
+    );
+    child.env = captured;
+    for i in 0..expr.n {
+        let pm = a.param(add(expr.b, i));
+        let param_ty = c.types.arg(ty, i);
+        let owned = c.types.param_pass(ty, i) == TyPass::Sink;
+        bind(inout c, inout child, pm.name, param_ty, owned, pm.s0, pm.s1);
+    }
+    lc.fault = finish_body(inout c, inout child, in a, expr.c);
+    true
 }
 
 fn check_propagating_closures(
@@ -4536,9 +4809,11 @@ fn check_linear_handlers(
 // after a discovery. Each successful pass adds a distinct declared name.
 // mode_of still decides the actual usage for each instantiated binding.
 fn include_linear_containers(in c: Ctx, inout handles: ChunkSeq[u32]) {
-    let mut previous: u64 = 0;
-    while previous != handles.len() {
-        previous = handles.len();
+    // An explicit field floor can be the program's only source of
+    // linearity. The world encodes a field qualifier as mode plus one.
+    let linear_field = TyMode::Linear +% 1;
+    loop {
+        let previous = handles.len();
         for i in 0..c.world.adts.len() {
             let adt = c.world.adt(n32(i));
             if has_name(in handles, adt.name) {
@@ -4549,7 +4824,10 @@ fn include_linear_containers(in c: Ctx, inout handles: ChunkSeq[u32]) {
                 let variant = c.world.variant(add(w(adt.va), vi));
                 for fi in 0..w(variant.fc) {
                     let field = c.world.field(add(w(variant.fa), fi));
-                    if field.ty != NONE32 && mentions_handle(in c.types, in handles, field.ty, 0) {
+                    if field.modality == linear_field
+                        || (field.ty != NONE32
+                            && mentions_handle(in c.types, in handles, field.ty, 0))
+                    {
                         found = true;
                         break;
                     }
@@ -4559,6 +4837,9 @@ fn include_linear_containers(in c: Ctx, inout handles: ChunkSeq[u32]) {
                     break;
                 }
             }
+        }
+        if handles.len() == previous {
+            break;
         }
     }
 }
@@ -4860,6 +5141,12 @@ pub fn write_linear_fault(in names: Names, fault: LinearFault, inout r#out: Chun
         r#out.extend(
             in "E0302: discarded linear value must be destructured or consumed".as_bytes()
         );
+    } else if fault.code == LinearCode::CaptureMode {
+        r#out.extend(in "E0310: a linear capture requires an owned linear closure".as_bytes());
+    } else if fault.code == LinearCode::BorrowedField {
+        r#out.extend(in "E0305: cannot move a linear field out of borrowed binding '".as_bytes());
+        push_name(in names, fault.name, inout r#out);
+        r#out.extend(in "'".as_bytes());
     } else if fault.code == LinearCode::BorrowedBox {
         r#out.extend(in "E0305: cannot consume borrowed Box '".as_bytes());
         push_name(in names, fault.name, inout r#out);

@@ -11,7 +11,14 @@ use self::modes_4axis::{
     symbol, bound, base_type, annotation
 };
 use self::modal_types::{conflict};
+use self::modal_transfer::{merge_facts};
 use @vesper/check-data::names::{region_handle_name};
+
+const ALIAS_FACTS: u64 = RESTRICTED | ERASED | OWNED;
+const FIELD_FACTS: u64 = RESTRICTED | EXTERNAL | OWNED;
+// Never persisted. A nested argument violated its own annotation before
+// joining its siblings, whose restrictions may be different.
+const INVALID_FLOOR: u64 = 4096;
 
 pub fn nominal(in a: Ast, in graph: ChunkSeq[u64], name: u32) -> u64 {
     if name == none() {
@@ -54,7 +61,7 @@ pub fn facts(in a: Ast, in graph: ChunkSeq[u64], t: u32) -> u64 {
 
 // During the declaration fixed point a type parameter is a hole. Its
 // restrictions come from the actual arguments at each use of the type.
-fn field_facts(
+pub fn field_facts(
     in a: Ast,
     in graph: ChunkSeq[u64],
     t: u32,
@@ -92,7 +99,12 @@ fn field_facts(
         node.b
     };
     for i in 0..list_len(in a, args) {
-        bits = bits | field_facts(in a, in graph, list_at(in a, args, i), generics, alias_params);
+        let arg = list_at(in a, args, i);
+        let child = field_facts(in a, in graph, arg, generics, alias_params);
+        if conflict(child, annotation(in a, arg)) {
+            bits = bits | INVALID_FLOOR;
+        }
+        bits = bits | child;
     }
     bits
 }
@@ -144,7 +156,18 @@ pub fn graph_of(in a: Ast, inout error: Option[GateDiagnostic]) -> ChunkSeq[u64]
                 let index = a.adts.len() +% i;
                 let old = u64_at(in graph, index);
                 let inherited = field_facts(in a, in graph, alias.ty, none(), alias.params);
-                let bits = old | (inherited & (RESTRICTED | ERASED | OWNED));
+                if (inherited & INVALID_FLOOR) != 0
+                    || conflict(inherited, annotation(in a, alias.ty))
+                {
+                    reject_gate(
+                        inout error,
+                        GateReason::FieldMode,
+                        widen_u64(alias.start),
+                        widen_u64(alias.end)
+                    );
+                    return graph;
+                }
+                let bits = merge_facts(old, inherited, ALIAS_FACTS);
                 if old != bits {
                     graph.try_set(index, bits);
                     changed = true;
@@ -162,7 +185,9 @@ pub fn graph_of(in a: Ast, inout error: Option[GateDiagnostic]) -> ChunkSeq[u64]
                     empty = false;
                     let f = field_node(in a, list_at(in a, v.fields, k));
                     let field = field_facts(in a, in graph, f.ty, adt.generics, none());
-                    if (field & MODE_LIFO_BIT) != 0 || conflict(field, annotation(in a, f.ty)) {
+                    if (field & (MODE_LIFO_BIT | INVALID_FLOOR)) != 0
+                        || conflict(field, annotation(in a, f.ty))
+                    {
                         reject_gate(
                             inout error,
                             GateReason::FieldMode,
@@ -171,7 +196,7 @@ pub fn graph_of(in a: Ast, inout error: Option[GateDiagnostic]) -> ChunkSeq[u64]
                         );
                         return graph;
                     }
-                    bits = bits | (field & (RESTRICTED | EXTERNAL | OWNED));
+                    bits = merge_facts(bits, field, FIELD_FACTS);
                 }
             }
             let declared = bound(in a, adt.name, adt.name);

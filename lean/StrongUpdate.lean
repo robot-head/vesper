@@ -539,4 +539,103 @@ theorem incoming_required (valid : Valid rel h)
   intro after
   exact incompatible ((update_iff valid).mp after |>.2 j source separate old k edge)
 
+-- Result of resolving a call argument to a heap object. A shared loan
+-- supplies no replacement. An exclusive loan supplies its returned node.
+structure Argument where
+  target : Nat
+  replacement : Option Node
+
+def Compatible (a b : Argument) : Prop :=
+  a.target = b.target → a.replacement = none ∧ b.replacement = none
+
+def Changes (args : List Argument) (loc : Nat) : Prop :=
+  ∃ a ∈ args, a.target = loc ∧ ∃ v, a.replacement = some v
+
+def publish (h : Store) (args : List Argument) (loc : Nat) : Option Node :=
+  match args with
+  | [] => h loc
+  | a :: tail => match a.replacement with
+    | none => publish h tail loc
+    | some v => if a.target = loc then some v else publish h tail loc
+
+private theorem frame {args : List Argument} (stable : ¬ Changes args i) :
+    publish h args i = h i := by
+  induction args with
+  | nil => rfl
+  | cons a tail ih =>
+    have rest : ¬ Changes tail i := by
+      rintro ⟨b, mem, eq, out⟩
+      exact stable ⟨b, List.mem_cons_of_mem a mem, eq, out⟩
+    cases out : a.replacement with
+    | none => simp [publish, out, ih rest]
+    | some v =>
+      have ne : a.target ≠ i :=
+        fun eq => stable ⟨a, List.mem_cons_self, eq, v, out⟩
+      simp [publish, out, ne, ih rest]
+
+theorem alias_rejected {a b : Argument} {tail : List Argument}
+    (same : a.target = b.target) (write : a.replacement = some n) (other : b ∈ tail) :
+    ¬ (a :: tail).Pairwise Compatible := by
+  intro ok
+  have absent := ((List.pairwise_cons.mp ok).1 b other same).1
+  rw [write] at absent
+  cases absent
+
+-- Pairwise permissions are positional, so even two identical writes
+-- cannot masquerade as one. Shared aliases retain their pre-call value.
+theorem call_result {args : List Argument} {a : Argument}
+    (loans : args.Pairwise Compatible) (arg : a ∈ args) :
+    publish h args a.target = a.replacement.or (h a.target) := by
+  induction args with
+  | nil => cases arg
+  | cons first rest ih =>
+    obtain ⟨sep, tail⟩ := List.pairwise_cons.mp loans
+    rcases List.mem_cons.mp arg with eq | later
+    · subst first
+      have unchanged : ¬ Changes rest a.target := by
+        rintro ⟨b, mem, same, v, returned⟩
+        rw [(sep b mem same.symm).2] at returned
+        cases returned
+      cases out : a.replacement <;> simp [publish, out, frame unchanged, Option.or]
+    · cases out : first.replacement with
+      | none => simp [publish, out, ih tail later]
+      | some v =>
+        have ne : first.target ≠ a.target := by
+          intro same
+          rw [(sep a later same).1] at out
+          cases out
+        simp [publish, out, ne, ih tail later]
+
+-- Evaluate all changed sources against the same final store, including
+-- edges between outputs. Only unchanged sources pointing at outputs
+-- require an additional incoming check.
+def CallChecks (rel : Relation) (h : Store) (args : List Argument) : Prop :=
+  (∀ a ∈ args, ∀ v, a.replacement = some v → ∀ k j, v.field k = some j →
+    ∃ m, publish h args j = some m ∧ rel v.payload k m.payload) ∧
+  (∀ i, ¬ Changes args i → ∀ v, h i = some v → ∀ k j, v.field k = some j →
+    Changes args j → ∃ m, publish h args j = some m ∧ rel v.payload k m.payload)
+
+theorem call_valid_iff {args : List Argument} (valid : Valid rel h)
+    (loans : args.Pairwise Compatible) :
+    Valid rel (publish h args) ↔ CallChecks rel h args := by
+  constructor
+  · intro after
+    constructor
+    · intro a mem v result
+      exact after a.target v (by rw [call_result loans mem, result]; rfl)
+    · intro src fixed v found k j edge _
+      exact after src v (by rw [frame fixed, found]) k j edge
+  · rintro ⟨outgoing, incoming⟩ src v found k j edge
+    by_cases source : Changes args src
+    · obtain ⟨a, mem, eq, node, result⟩ := source
+      subst src
+      rw [call_result loans mem, result] at found
+      cases found
+      exact outgoing a mem v result k j edge
+    · rw [frame source] at found
+      by_cases target : Changes args j
+      · exact incoming src source v found k j edge target
+      · rw [frame target]
+        exact valid src v found k j edge
+
 end Vesper.StrongUpdate.Graph
