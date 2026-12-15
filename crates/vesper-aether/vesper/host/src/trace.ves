@@ -80,6 +80,8 @@ pub copy enum Fixture {
     KvmApiRefused,
     ExtensionErrors,
     SmallSlotLimit,
+    SmallWithoutReadonly,
+    RunSizeRefused,
     InvalidRunMapping,
     CpuRefused,
     SegmentsReadRefused,
@@ -113,7 +115,9 @@ const SREGS_BYTES: u64 = 312;
 const FIRST_SYSTEM_SEGMENT: u64 = 6;
 const SEGMENT_BYTES: u64 = 24;
 const WORD_BYTES: u64 = 8;
-const CODE_SLOT: u32 = 5;
+const OPEN_VM: u32 = PROBE_CALLS;
+const READ_RUN_SIZE: u32 = OPEN_VM +% 1;
+const CODE_SLOT: u32 = READ_RUN_SIZE +% 1;
 const DATA_SLOT: u32 = 6;
 const CREATE_CPU: u32 = 7;
 const READ_SEGMENTS: u32 = 8;
@@ -1916,8 +1920,8 @@ fn expected(in h: Driver, fd: i32, request: u64, argument: u64) -> bool {
         0 => kvm && request == 0xae00 && argument == 0,
         1 => kvm && request == 0xae03 && argument == 10,
         2 => kvm && request == 0xae03 && argument == 81,
-        3 => kvm && request == 0xae04 && argument == 0,
-        4 => kvm && request == 0xae01 && argument == 0,
+        OPEN_VM => kvm && !h.vm && request == 0xae01 && argument == 0,
+        READ_RUN_SIZE => kvm && h.vm && request == 0xae04 && argument == 0,
         CREATE_CPU => h.vm && fd == TRACE_VM && request == 0xae41 && argument == 0,
         _ =>
             index >= FIRST_RUN
@@ -1949,26 +1953,27 @@ pub fn ioctl(
         },
         1 => match h.fixture {
             Fixture::ExtensionErrors => (-1, EIO),
-            Fixture::SmallSlotLimit => (1, 0),
+            Fixture::SmallSlotLimit | Fixture::SmallWithoutReadonly => (1, 0),
             _ => (32, 0),
         },
         2 => match h.fixture {
             Fixture::ExtensionErrors => (-1, EIO),
-            Fixture::MissingReadonly => (0, 0),
+            Fixture::MissingReadonly | Fixture::SmallWithoutReadonly => (0, 0),
             Fixture::Pvh => (0, 0),
             _ => (1, 0),
         },
-        3 => if h.fixture == Fixture::InvalidRunMapping {
-            (-1, EIO)
-        } else {
-            (wrapping_i32(wrapping_i64(TRACE_LENGTH)), 0)
-        },
-        4 => match h.fixture {
+        OPEN_VM => match h.fixture {
             Fixture::VmRefused => (-1, EIO),
             _ => {
                 h.vm = true;
                 (TRACE_VM, 0)
             },
+        },
+        READ_RUN_SIZE => match h.fixture {
+            Fixture::RunSizeRefused => (-1, EIO),
+            // One byte short of the 48-byte Linux kvm_run prefix.
+            Fixture::InvalidRunMapping => (47, 0),
+            _ => (wrapping_i32(wrapping_i64(TRACE_LENGTH)), 0),
         },
         CREATE_CPU => {
             if h.fixture == Fixture::CpuRefused {
@@ -2063,6 +2068,12 @@ fn expected_failure(in h: Driver) -> bool {
         Fixture::ExtensionErrors => match h.failure {
             KvmError::HostUnavailable(Refusal::ReadOnlyMemory(limits)) =>
                 !limits.readonly_mem && limits.max_slots == 32,
+            _ => false,
+        },
+        Fixture::RunSizeRefused => failed_operation(in h, Operation::GetRunSize),
+        Fixture::SmallWithoutReadonly => match h.failure {
+            KvmError::HostUnavailable(Refusal::ReadOnlyMemory(limits)) =>
+                !limits.readonly_mem && limits.max_slots == 1,
             _ => false,
         },
         Fixture::SmallSlotLimit => match h.failure {
@@ -2298,11 +2309,13 @@ pub fn complete(in h: Driver, status: i64) -> bool {
         Fixture::MissingReadonly
         | Fixture::ExtensionErrors
         | Fixture::SmallSlotLimit
-        | Fixture::InvalidRunMapping => h.calls == PROBE_CALLS +% 1 && status == 77,
+        | Fixture::SmallWithoutReadonly => h.calls == PROBE_CALLS && status == 77,
+        Fixture::InvalidRunMapping => h.calls == CODE_SLOT && status == 77,
+        Fixture::RunSizeRefused => h.calls == CODE_SLOT && status == 1,
         Fixture::CpuRefused => h.calls == CREATE_CPU +% 1 && status == 1,
         Fixture::SegmentsReadRefused => h.calls == READ_SEGMENTS +% 1 && status == 1,
         Fixture::GeneralReadRefused => h.calls == READ_GENERAL +% 1 && status == 1,
-        Fixture::VmRefused => h.calls == 5 && status == 1,
+        Fixture::VmRefused => h.calls == READ_RUN_SIZE && status == 1,
         Fixture::RegionRefused => h.calls == DATA_SLOT +% 1 && status == 1,
         Fixture::MapRefused => h.calls == CREATE_CPU +% 1 && status == 1,
         Fixture::RegisterRefused => h.calls == WRITE_GENERAL +% 1 && status == 1,
@@ -2320,6 +2333,18 @@ test {
         }
         h.calls = 1;
         if !expected(in h, TRACE_KVM, 0xae03, 10) || expected(in h, TRACE_KVM, 0xae03, 81) {
+            return false;
+        }
+        h.calls = OPEN_VM;
+        if !expected(in h, TRACE_KVM, 0xae01, 0) || expected(in h, TRACE_KVM, 0xae04, 0) {
+            return false;
+        }
+        h.calls = READ_RUN_SIZE;
+        if expected(in h, TRACE_KVM, 0xae04, 0) {
+            return false;
+        }
+        h.vm = true;
+        if !expected(in h, TRACE_KVM, 0xae04, 0) || expected(in h, TRACE_VM, 0xae04, 0) {
             return false;
         }
         h.calls = FIRST_RUN;

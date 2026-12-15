@@ -49,10 +49,11 @@ fn unavailable(reason: Refusal) -> Unavailable {
 fn operation(op: Op) -> &'static str {
     match op {
         Op::MapGuest => "mmap",
-        Op::CreateVm => "KVM_CREATE_VM",
+        // kvm-ioctls groups the run-size query into create_vm and the
+        // actual run mapping into create_vcpu. Keep the public labels.
+        Op::CreateVm | Op::GetRunSize => "KVM_CREATE_VM",
         Op::SetRegion => "KVM_SET_USER_MEMORY_REGION",
-        Op::CreateCpu => "KVM_CREATE_VCPU",
-        Op::MapCpu => "mmap kvm_run",
+        Op::CreateCpu | Op::MapCpu => "KVM_CREATE_VCPU",
         Op::GetSegments => "KVM_GET_SREGS",
         Op::SetSegments => "KVM_SET_SREGS",
         Op::GetRegisters => "KVM_GET_REGS",
@@ -98,8 +99,13 @@ fn plan_error(error: Slot) -> PlanError {
     }
 }
 
-fn guest_error(error: Error) -> KvmError {
+fn guest_error(error: Error, slots: usize) -> KvmError {
     match error {
+        Error::HostUnavailable(Refusal::SlotLimit(limits)) => PlanError::TooManyRegions {
+            count: slots,
+            max: limits.max_slots as usize,
+        }
+        .into(),
         Error::HostUnavailable(reason) => unavailable(reason).into(),
         Error::Plan(error) => plan_error(error).into(),
         Error::Kvm(op, errno) => KvmError::Kvm {
@@ -145,8 +151,8 @@ fn verify(vm: u64, regions: &[Region], reported: Limits) -> Result<VerifiedKvmSl
 fn port(value: u8, replay: bool) -> Result<GuestRun, KvmError> {
     let mut regions = [EMPTY_REGION; PORT_SLOTS];
     let mut byte = [0];
-    let run =
-        binding::host_guest(false, value, replay, &mut regions, &mut byte).map_err(guest_error)?;
+    let run = binding::host_guest(false, value, replay, &mut regions, &mut byte)
+        .map_err(|error| guest_error(error, regions.len()))?;
     Ok(GuestRun {
         port: run.port,
         value: byte[0],
@@ -158,7 +164,8 @@ fn port(value: u8, replay: bool) -> Result<GuestRun, KvmError> {
 fn pvh(replay: bool) -> Result<PvhGuestRun, KvmError> {
     let mut ram = [EMPTY_REGION];
     let mut bytes = [0; PVH_BYTES];
-    let run = binding::host_guest(true, 0, replay, &mut ram, &mut bytes).map_err(guest_error)?;
+    let run = binding::host_guest(true, 0, replay, &mut ram, &mut bytes)
+        .map_err(|error| guest_error(error, ram.len()))?;
     Ok(PvhGuestRun {
         port_bytes: bytes.to_vec(),
         exits: run.exits,
@@ -211,6 +218,39 @@ mod tests {
         let partial = binding::host_capabilities(API, 17, ro).unwrap();
         assert_eq!(partial.max_slots, 17);
         assert_eq!(partial.readonly_mem, expected.1);
+    }
+
+    #[test]
+    fn guest_setup_errors_match_the_rust_operations() {
+        let limits_raw = binding::host_probe(true).unwrap();
+        let single = Limits {
+            max_slots: 1,
+            ..limits_raw
+        };
+        let slots = port(0, true).unwrap().plan.regions().to_vec();
+        let plan = KvmSlotPlan::from_regions(GUEST_VM_ID, slots).unwrap();
+        assert_eq!(
+            guest_error(
+                Error::HostUnavailable(Refusal::SlotLimit(single)),
+                PORT_SLOTS
+            ),
+            KvmError::Plan(plan.verify_reference(&limits(single)).unwrap_err())
+        );
+
+        let file = kvm_ioctls::Kvm::new_with_path(c"/dev/null").unwrap();
+        let errno = file.get_vcpu_mmap_size().unwrap_err().errno();
+        for (op, expected) in [
+            (Op::GetRunSize, "KVM_CREATE_VM"),
+            (Op::MapCpu, "KVM_CREATE_VCPU"),
+        ] {
+            assert_eq!(
+                guest_error(Error::Kvm(op, errno as u32), PORT_SLOTS),
+                KvmError::Kvm {
+                    op: expected,
+                    errno
+                }
+            );
+        }
     }
 
     #[test]
