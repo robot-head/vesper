@@ -1200,11 +1200,16 @@ fn recover_exchange(peer: SocketAddr, der: &[u8], public: &[u8], request: &[u8])
     malformed.headers.push(BAD_HPACK_INDEX);
     let rejected = malformed.encode_to_vec();
     for (batch, expected) in [(rejected.as_slice(), INVALID_ARGUMENT), (request, OK)] {
-        let mut tls = tls::tls_client(HOST.as_bytes(), ALPN, der, public).unwrap();
         let tcp = TcpStream::connect_timeout(&peer, IO_TIMEOUT).unwrap();
-        let mut socket =
-            pulse::socket_attach(tcp.as_raw_fd(), IO_TIMEOUT.as_millis().try_into().unwrap())
-                .unwrap();
+        let mut transport = channel::stream_attach(
+            tcp.as_raw_fd(),
+            IO_TIMEOUT.as_millis().try_into().unwrap(),
+            HOST.as_bytes(),
+            ALPN,
+            der,
+            public,
+        )
+        .unwrap();
         if expected == OK {
             assert_eq!(exchange.reconnect(), OK);
         }
@@ -1214,17 +1219,17 @@ fn recover_exchange(peer: SocketAddr, der: &[u8], public: &[u8], request: &[u8])
             if !exchange.as_ref().waiting() {
                 assert!(matches!(exchange.submit(batch), WAIT_CREDIT | OK));
             }
-            while tls::tls_connected(&tls) {
-                let frames = exchange.drain();
-                if frames.is_empty() {
-                    break;
+            let mut outbound = Vec::new();
+            if channel::stream_connected(&transport) {
+                loop {
+                    let frames = exchange.drain();
+                    if frames.is_empty() {
+                        break;
+                    }
+                    outbound.extend_from_slice(&frames);
                 }
-                tls::tls_send(&mut tls, &frames).unwrap();
             }
-            pulse::socket_write(&mut socket, &tls::tls_drain(&mut tls)).unwrap();
-            let bytes = pulse::socket_read(&mut socket, READ_FRAGMENT).unwrap();
-            let plaintext = tls::tls_feed(&mut tls, &bytes).unwrap();
-            assert!(!tls::tls_closed(&tls));
+            let plaintext = channel::stream_step(&mut transport, &outbound).unwrap();
             if plaintext.is_empty() {
                 continue;
             }
@@ -1245,7 +1250,7 @@ fn recover_exchange(peer: SocketAddr, der: &[u8], public: &[u8], request: &[u8])
         );
         assert!(!exchange.retryable());
         assert_eq!(exchange.as_ref().retired(), expected != OK);
-        pulse::socket_close(&mut socket);
+        channel::channel_close(&mut transport);
     }
     assert_eq!(exchange.as_ref().streams_opened(), 2);
     exchange.disconnect();
