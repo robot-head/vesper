@@ -2,6 +2,59 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 scans, rollback and nested park objects (#7802)
+
+**Owner review requested** for §1, the matrix, tracker and validation edits.
+The preceding Chapter 1 run at `67c1f95b7` passed 424 theorem checks
+(CLI SHA-256 `d1c661e277b98e2f4545a3a5546da6be187d4ec29be38bc0fdc8b794e3ecd277`).
+The next run replayed 465 citations with the Lean auditor and checked
+their required dependencies. The second replay through the native CLI
+and the artifact audit were still running at this checkpoint. The extraction
+CLI (SHA-256 `1f887ef8e282673f991c670ee45b40583682180aa15d1db2a6de83d47858ad18`)
+was built before factoring out the rollback helper. It read the updated
+source directly. This run uses the previous shipped compiler as the
+native auditor. A fresh fixed point and executable audit are outstanding.
+No new gap is marked closed.
+
+```text
+bazel build //:cli_wasm //:vesper-port-builder.wasm
+cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- tail_arena stage2_modal stage2_field_floors linear_field_floor stage2_package_fields --test-threads=2
+cargo +1.100.0 test --locked -p vesper-cli-tests --test verify_extract_cli -- measured_callback_scan_requires_a_guard_and_a_stable_callback lent_callback_forwarding_requires_a_resolved_borrow_and_no_escape
+bazel test //crates/vesper-fiber-abi:test/objects //crates/vesper-fiber-abi:test/unwind
+cargo +1.100.0 test --locked -p vesper-fiber-abi --test objects nested_allocations_match_lean -- --exact
+```
+
+Use the built CLI as `VESPER_CLI_WASM`, Wasmtime as `WASMTIME_BIN`
+and the shipped compiler as `VESPER`. The two callback gates passed.
+An earlier extractor declined the full arena module at the forwarded
+borrow. After the checker fix, optimized and unoptimized emission of
+`arena.ves` agreed (SHA-256 `560e64203d01df63be6526f0b1120328d8c187d296db9e2b8809b19d69f7824b`).
+Three arena and five modal and field tests passed in two invocations.
+The million-row scan initially exhausted 200 million guest fuel units.
+The witness gate now allows 1,500 units per stress-test row and checks
+rejection, rollback and restaging. Both Bazel targets passed. The object
+comparison checks all four targets in both optimization modes. It does
+not execute Windows or macOS code.
+
+The wider `callback_` filter still fails
+`effectful_recursive_callback_contract_admission_uses_total_proof_projection`.
+The shipped compiler declines `--olean-store` (#2831 diagnostic).
+The same explicit refusal is in `origin/main` at `be5ad78f9` in
+`packages/vesper-verify/src/extract.ves` (tracking issue #6621).
+The uncached command passed with `kernel_checked` scope
+`source_lean_fuel_projection`. Cache miss and hit remain unverified.
+
+```text
+vesper verify tests/fixtures/lean_extract/recursive_values.ves --extract --proofs tests/fixtures/lean_extract/recursive_values.proofs.lean --contract-proof down=VesperProofs.RecursiveValues.down_contract --contract-witness down=VesperProofs.RecursiveValues.down_input --allow-axiom propext --allow-axiom Classical.choice --allow-axiom Quot.sound --lean /absolute/path/to/lean --timeout 300 --json
+```
+
+Formatting, Rust 1.100.0 Clippy with warnings denied for touched targets,
+the automation policy and Bazel package query passed. Stage 2 lint exited
+successfully for 57 files, 53 reporting partial analysis. Of 1,562
+warnings, the 178 in the two additional files with warnings matched
+`origin/main` by rule, function (accounting for the helper rename) and
+message. No lint exclusions were added.
+
 ## Chapter 1 source selection, lexical calls and unwind rows (#7802)
 
 **Owner review requested** for the new matrix, §1 and tracker entries.
