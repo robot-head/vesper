@@ -13,4 +13,6 @@ bazel build //:cli_wasm
 aspect acceptance test-wgsl --stage2 bazel-bin/vesper-cli.wasm --driver /usr/share/vulkan/icd.d/lvp_icd.json
 ```
 
-Use `--compiler /path/to/vesper` in place of the Stage 2 argument for a native build. Without a driver the task checks ten modules with spirv-val and rejects six malformed inputs. With a driver it deletes the embedded shader directory in a private copy, installs only the new modules and runs the kernel, broadphase and generation tests. All fifteen comparisons ran on lavapipe. The task requires evidence of layer insertion and fails on Vulkan validation errors. The checked-in SPIR-V stays unchanged.
+Use `--compiler /path/to/vesper` in place of the Stage 2 argument for a native build. Without a driver the task checks the ten kernels and a short-circuit fixture with spirv-val and rejects eight malformed inputs. With a driver it deletes the embedded shader directory in a private copy, installs only the new modules and runs the kernel, broadphase, generation and short-circuit tests. The task requires evidence of layer insertion and fails on Vulkan validation errors. The checked-in SPIR-V stays unchanged.
+
+The short-circuit fixture counts storage writes from the right operand of `&&` and `||`. It checks skipped calls, a nested expression and the final condition of a loop. All sixteen tests ran on lavapipe.

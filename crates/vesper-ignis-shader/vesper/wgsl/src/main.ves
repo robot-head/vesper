@@ -13,7 +13,7 @@ use self::spirv::{
     OP_LOGICAL_EQUAL, OP_LOGICAL_NOT_EQUAL, OP_LOGICAL_OR, OP_LOGICAL_AND, OP_IEQUAL, OP_INOT_EQUAL,
     OP_UGREATER_THAN, OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN, OP_ULESS_THAN_EQUAL,
     OP_SHIFT_RIGHT_LOGICAL, OP_SHIFT_LEFT_LOGICAL, OP_BITWISE_OR, OP_BITWISE_XOR, OP_BITWISE_AND,
-    OP_NOT, OP_CONTROL_BARRIER, OP_LOOP_MERGE, OP_SELECTION_MERGE, OP_LABEL, OP_BRANCH,
+    OP_NOT, OP_CONTROL_BARRIER, OP_PHI, OP_LOOP_MERGE, OP_SELECTION_MERGE, OP_LABEL, OP_BRANCH,
     OP_BRANCH_CONDITIONAL, OP_RETURN, OP_RETURN_VALUE, MAGIC, VERSION, WORD_BYTES, SCALAR_BITS,
     GLSL, VOID, UINT, FLOAT, BOOL, VEC3, FIRST_ID, WORKGROUP, FUNCTION, PUSH, STORAGE, COMPUTE,
     LOCAL_SIZE, SCOPE_GROUP, ACQUIRE_RELEASE_WORKGROUP, GLSL_SIN, GLSL_COS, GLSL_EXP, GLSL_SQRT,
@@ -59,8 +59,9 @@ fn branch(inout c.{body, terminated}: Compiler, to: u32) {
     c.terminated = true;
 }
 
-fn label(inout c.{body, terminated}: Compiler, id: u32) {
+fn label(inout c.{body, block_id, terminated}: Compiler, id: u32) {
     op1(inout c.body, OP_LABEL, id);
+    c.block_id = id;
     c.terminated = false;
 }
 
@@ -79,9 +80,7 @@ fn binary(
     typecheck(a.ty == b.ty);
     let mut op = opcode;
     let mut ty = a.ty;
-    if op == OP_LOGICAL_AND || op == OP_LOGICAL_OR {
-        typecheck(ty == BOOL);
-    } else if op == OP_IEQUAL || op == OP_INOT_EQUAL {
+    if op == OP_IEQUAL || op == OP_INOT_EQUAL {
         typecheck(ty == UINT || ty == BOOL);
         if ty == BOOL {
             op = if op == OP_IEQUAL {
@@ -336,6 +335,29 @@ impl Compiler {
         (0, PREC_NONE)
     }
 
+    fn logical(inout self, left: Value, op: u32, minimum: u32) -> Value eff [Fail[Bad]] {
+        typecheck(left.ty == BOOL);
+        let from = self.block_id;
+        let rhs = fresh(inout self.bound);
+        let merge = fresh(inout self.bound);
+        op2(inout self.body, OP_SELECTION_MERGE, merge, 0);
+        if op == OP_LOGICAL_AND {
+            op3(inout self.body, OP_BRANCH_CONDITIONAL, left.id, rhs, merge);
+        } else {
+            op3(inout self.body, OP_BRANCH_CONDITIONAL, left.id, merge, rhs);
+        }
+        label(inout self, rhs);
+        let right = self.expression(minimum);
+        typecheck(right.ty == BOOL);
+        // A nested short-circuit expression ends at its own merge label.
+        let last = self.block_id;
+        branch(inout self, merge);
+        label(inout self, merge);
+        let id = fresh(inout self.bound);
+        op6(inout self.body, OP_PHI, BOOL, id, left.id, from, right.id, last);
+        Value { id, ty: BOOL }
+    }
+
     fn expression(inout self, minimum: u32) -> Value eff [Fail[Bad]] {
         enter(inout self.depth);
         let mut left = self.atom();
@@ -345,8 +367,12 @@ impl Compiler {
                 break;
             }
             let _ = self.lex.advance();
-            let right = self.expression(precedence +% 1);
-            left = binary(inout self, op, left, right);
+            if op == OP_LOGICAL_AND || op == OP_LOGICAL_OR {
+                left = self.logical(left, op, precedence +% 1);
+            } else {
+                let right = self.expression(precedence +% 1);
+                left = binary(inout self, op, left, right);
+            }
         }
         self.depth = self.depth -% 1;
         left
@@ -425,10 +451,15 @@ impl Compiler {
         let end = fresh(inout self.bound);
         branch(inout self, head);
         label(inout self, head);
+        // The back edge must target the loop header even if evaluating
+        // the condition introduces nested selection blocks.
+        let condition = fresh(inout self.bound);
+        op3(inout self.body, OP_LOOP_MERGE, end, step, 0);
+        branch(inout self, condition);
+        label(inout self, condition);
         let cond = self.expression(PREC_OR);
         typecheck(cond.ty == BOOL);
         self.lex.expect(in ";");
-        op3(inout self.body, OP_LOOP_MERGE, end, step, 0);
         op3(inout self.body, OP_BRANCH_CONDITIONAL, cond.id, body, end);
         // The continue block is dominated by the header. Emit it after
         // the loop body so the back edge is also last in the binary.
@@ -560,6 +591,7 @@ impl Compiler {
         }
         let first = fresh(inout self.bound);
         op1(inout self.functions, OP_LABEL, first);
+        self.block_id = first;
         self.terminated = false;
         self.block(0);
         if !self.terminated {
@@ -673,6 +705,7 @@ fn compiler(sink src: ChunkSeq[u8]) -> Compiler {
         bindings: 0,
         entry: false,
         result: VOID,
+        block_id: 0,
         terminated: false,
     }
 }
