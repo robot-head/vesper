@@ -145,7 +145,7 @@ last open reference, so exiting after an error or a three-second idle
 timeout releases any blocked fault. The parent waits for the helper to
 finish successfully before writing the RAM image or entering KVM.
 The guest starts with fully populated RAM. Serving kernel faults during
-guest execution and concurrent touchers remain outside this path.
+guest execution remains outside this path.
 
 Prefix either userfaultfd command with `--hotset PATH` to specify an
 AHS1 file produced by `HotSet::encode`. For example, run
@@ -179,6 +179,11 @@ including any repeats. These commands accept the same optional
 instead to prefetch twice and measure the second pass. These commands
 never open KVM.
 
+`--concurrent-uffd-pvh` and `--concurrent-copy-pvh` take the same four
+arguments and an optional `--hotset PATH` prefix. Each starts four
+workers that read overlapping pages. Their reply records the actual
+kernel event order, which can differ between runs.
+
 The AFR1 reply starts with the four ASCII bytes `AFR1`, then prefetch
 and demand-fault counters. Each group contains six little-endian u64
 fields in Rust `UffdStats` order (faults, copied, zeroed, raced,
@@ -198,7 +203,12 @@ fully prefetched, repeated and no-touch cases. Six malformed requests
 failed. With both COPY and CONTINUE, the second prefetch reported 703
 already-present pages on the sparse image and 1,024 on the full one.
 A syscall trace confirmed EEXIST on both the batch and per-page retries.
-These tests use one toucher. Concurrent fault races remain untested.
+Ten more sessions per runner compared the four-worker versions with
+Rust threads, including a permutation of all 1,024 pages. The test checks
+the exact set of cold pages, prefetch and resolution counts, and the
+accounting of any duplicate faults. A native Stage 2 syscall trace
+confirmed four CLONE_THREAD calls and the eventfd semaphore. The test
+does not require a duplicate fault because scheduling can coalesce them.
 
 ## VirtIO console transport
 

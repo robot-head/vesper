@@ -343,6 +343,9 @@ mod vesper_recording {
     use vesper_aether::hotset::HotSet;
     use vesper_aether::pvh::{build_test_pvh_elf, load_pvh, parse_pvh_elf};
 
+    const MINOR_CONCURRENT: &str = "--concurrent-uffd-pvh";
+    const COPY_CONCURRENT: &str = "--concurrent-copy-pvh";
+    const WORKERS: usize = 4;
     const MINOR: &str = "--record-uffd-pvh";
     const COPY: &str = "--record-copy-pvh";
     const HOTSET: &str = "--hotset";
@@ -387,15 +390,33 @@ mod vesper_recording {
         pages: &[usize],
         repeat: bool,
     ) -> Vec<u8> {
-        let budget = pages.len() as u64;
+        let concurrent = matches!(mode, MINOR_CONCURRENT | COPY_CONCURRENT);
+        let budget = (pages.len() * WORKERS) as u64;
         let touch = |t: &Toucher<'_>| {
-            for page in pages {
+            let read = |page: usize| {
                 let offset = page * PAGE_BYTES;
                 assert_eq!(t.read_u8(offset), Some(ram.0[offset]));
+            };
+            if concurrent {
+                let gate = std::sync::Barrier::new(WORKERS);
+                std::thread::scope(|scope| {
+                    for worker in 0..WORKERS {
+                        let gate = &gate;
+                        scope.spawn(move || {
+                            gate.wait();
+                            let shift = worker * pages.len() / WORKERS;
+                            for i in 0..pages.len() {
+                                read(pages[(shift + i) % pages.len()]);
+                            }
+                        });
+                    }
+                });
+            } else {
+                pages.iter().copied().for_each(read);
             }
         };
         let (prefetch, ((), served, order)) = match mode {
-            MINOR => {
+            MINOR | MINOR_CONCURRENT => {
                 let snapshot = Arc::new(SealedMemfd::from_source(ram).unwrap());
                 let region = MinorRegion::map_private(&snapshot).unwrap();
                 if repeat {
@@ -406,7 +427,7 @@ mod vesper_recording {
                     region.serve_recording(budget, touch).unwrap(),
                 )
             }
-            COPY => {
+            COPY | COPY_CONCURRENT => {
                 let region = LazyRegion::new(PAGES).unwrap();
                 if repeat {
                     assert_eq!(
@@ -441,6 +462,43 @@ mod vesper_recording {
         assert_eq!(order.len() as u64, served.faults);
         bytes.extend(indices(&order));
         bytes
+    }
+
+    // Arrival order and racing faults depend on scheduling. Check each
+    // record's accounting before comparing all resolved page counts and
+    // the complete set of observed cold pages.
+    fn normalized(bytes: &[u8]) -> (Vec<u8>, Vec<u32>) {
+        const MAGIC: &[u8] = b"AFR1";
+        const COUNTERS: usize = 6;
+        const STATS: usize = COUNTERS * size_of::<u64>();
+        const DEMAND: usize = MAGIC.len() + STATS;
+        const ORDER: usize = DEMAND + STATS;
+        const RACES: usize = 3 * size_of::<u64>();
+        assert!(bytes.starts_with(MAGIC));
+        assert!((bytes.len() - ORDER).is_multiple_of(size_of::<u32>()));
+        let mut order = bytes[ORDER..]
+            .as_chunks::<{ size_of::<u32>() }>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect::<Vec<_>>();
+        let demand: [u64; COUNTERS] = std::array::from_fn(|i| {
+            let start = DEMAND + i * size_of::<u64>();
+            u64::from_le_bytes(bytes[start..start + size_of::<u64>()].try_into().unwrap())
+        });
+        let [faults, copied, zeroed, raced, continued, prefetched] = demand;
+        assert_eq!(faults, order.len() as u64);
+        assert_eq!(faults, copied + zeroed + continued + raced);
+        assert_eq!(prefetched, 0);
+        order.sort_unstable();
+        order.dedup();
+        assert_eq!(faults - raced, order.len() as u64);
+        let mut header = bytes[..ORDER].to_vec();
+        for at in [DEMAND, DEMAND + RACES] {
+            header[at..at + size_of::<u64>()].fill(0);
+        }
+        (header, order)
     }
 
     #[test]
@@ -478,7 +536,9 @@ mod vesper_recording {
         let sparse = HotSet::new(PAGES, &(0..701).chain([712, 714]).collect::<Vec<_>>()).unwrap();
         let full = HotSet::new(PAGES, &(0..PAGES).collect::<Vec<_>>()).unwrap();
         let touches = [1023, 256, 0, 7, 1, 256, 999, 701, 714, 6, 32, 0, 712];
-        for mode in [MINOR, COPY] {
+        let shuffled = (0..PAGES).map(|i| (i * 37) % PAGES).collect::<Vec<_>>();
+        for mode in [MINOR, COPY, MINOR_CONCURRENT, COPY_CONCURRENT] {
+            let concurrent = matches!(mode, MINOR_CONCURRENT | COPY_CONCURRENT);
             for (hot, pages, repeat) in [
                 (&empty, &touches[..], false),
                 (&sparse, &touches, false),
@@ -486,7 +546,11 @@ mod vesper_recording {
                 (&empty, &[], false),
                 (&sparse, &touches, true),
                 (&full, &touches, true),
+                (&empty, &shuffled, false),
             ] {
+                if (concurrent && repeat) || (!concurrent && pages.len() == PAGES) {
+                    continue;
+                }
                 let result = invoke(mode, hot, &indices(pages), repeat);
                 if result.status.code() == Some(UNAVAILABLE)
                     && std::env::var_os("VESPER_REQUIRE_UFFD").is_none()
@@ -495,11 +559,12 @@ mod vesper_recording {
                     continue;
                 }
                 assert!(result.status.success(), "{mode}: {:?}", result.status);
-                assert_eq!(
-                    result.stdout,
-                    reference(mode, &ram, hot, pages, repeat),
-                    "{mode}"
-                );
+                let expected = reference(mode, &ram, hot, pages, repeat);
+                if concurrent {
+                    assert_eq!(normalized(&result.stdout), normalized(&expected), "{mode}");
+                } else {
+                    assert_eq!(result.stdout, expected, "{mode}");
+                }
             }
             for invalid in [
                 vec![0],

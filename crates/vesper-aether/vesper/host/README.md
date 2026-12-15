@@ -86,7 +86,15 @@ contains the page index of each kernel fault as observed by the helper.
 It records one word per distinct cold page in a shared anonymous
 mapping. The parent checks each entry against the first-touch order
 after `waitpid` succeeds. An incomplete record or out-of-bounds page
-fails the call. A session with no cold accesses needs no helper.
+fails the call. A session with no cold accesses needs no fault helper.
+
+`record_concurrent(options, in elf, in cmdline, in hotset, in touches)`
+returns the same record type. Four pthread workers visit the same touch
+list with staggered starting indices. The parent creates them after
+forking the fault helper and opens an eventfd semaphore once the group
+is ready. All workers join before the parent releases their context or
+the guest mapping. Faults can arrive in any order. The parent checks
+that every requested cold page appears once plus any reported races.
 
 ## Validation
 
