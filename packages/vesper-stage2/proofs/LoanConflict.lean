@@ -182,4 +182,59 @@ theorem checked_serializable {written : Slot → Bool} {env : Env}
     loans.size _ included row ⟨rfl, .inl rfl, writer⟩
   exact registered_serializable checkedRun limits countX countY space row separated x y trace
 
+def elementMatchKind : UInt8 := 3
+
+theorem emitted_match_read (loans : Array ArgumentLoan) (overlaps : ArgumentLoan → Bool)
+    (index : Slot) :
+    match_read_conflict loans overlaps index =
+      loan_conflict loans (fun loan => loan.kind == elementMatchKind && overlaps loan)
+        index false false := by
+  funext i
+  simp [match_read_conflict, loan_conflict, Id.run, pure, elementMatchKind]
+  cases loans[i.toNat]? <;> simp <;> grind
+
+theorem match_read_accepted (loans : Array ArgumentLoan) (overlaps : ArgumentLoan → Bool)
+    (index : Slot) (fits : loans.size < 2^64) :
+    first_conflict loans (match_read_conflict loans overlaps index) 0 = none ↔
+      ∀ (i : Nat) (loan : ArgumentLoan), loans[i]? = some loan →
+        loan.kind = elementMatchKind → loan.binding = index → loan.exclusive = true →
+          overlaps loan = false := by
+  rw [emitted_match_read, checked_loans _ _ _ _ _ _ fits]
+  simp [Competes]
+  grind
+
+/-- A checked read and the exclusive match view can be interleaved
+over any two covered traces, including later nested loan groups. -/
+theorem match_serializable {written : Slot → Bool} {env : Env}
+    {facts : List Edge} {slots width : Nat}
+    {layout : Layout} {origin : BitVec width}
+    {stored post : Array LoanStep} {loans later : Array ArgumentLoan}
+    {index absent : Slot}
+    {xs ys : List LoanStep}
+    (checkedRun : Walk written env facts) (limits : Bounded slots facts)
+    (countX : xs.length < 2^64) (countY : ys.length < 2^64)
+    (space : stored.size + (pathRows ys).size + post.size < 2^64)
+    (capacity : loans.size + 1 + later.size < 2^64)
+    (allowed :
+      let added := (store_loan stored loans index (pathRows ys) true elementMatchKind).2
+      let records := added.2 ++ later
+      let overlaps := fun (loan : ArgumentLoan) =>
+        loan_overlap (loan_step (pathRows xs) (added.1 ++ post)
+          (endpointOrder slots facts) loan.start absent) (pathRows xs).size.toUInt64 loan.count
+      first_conflict records (match_read_conflict records overlaps index) 0 = none)
+    {first second : List Op} {s t : State}
+    (x : ∀ op ∈ first, Granted origin layout env absent xs op)
+    (y : ∀ op ∈ second, Granted origin layout env absent ys op)
+    (trace : Schedule first second s t) :
+    t = ScopedMemory.run false second (ScopedMemory.run true first s) := by
+  let added := (store_loan stored loans index (pathRows ys) true elementMatchKind).2
+  let records := added.2 ++ later
+  have fits : records.size < 2^64 := by
+    simpa [records, added, emitted_store_loan, Nat.add_assoc] using capacity
+  have row := registered_loan stored (pathRows ys) loans later index true elementMatchKind
+  have separated := (match_read_accepted records _ index fits).mp allowed
+    loans.size _ row rfl rfl rfl
+  exact registered_serializable checkedRun limits countX countY space row separated x y trace
+
+
 end Vesper.CutCorrespondence

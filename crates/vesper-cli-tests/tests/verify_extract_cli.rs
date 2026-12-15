@@ -1379,10 +1379,14 @@ fn emit_callback_lean(source: &str) -> Output {
 }
 
 fn emit_lean_format(source: &str, format: &str) -> Output {
+    let f = Fixture::new(source.as_bytes());
+    run_fixture_cli(&f, &["emit", "--emit", format, "--no-opt"])
+}
+
+fn run_fixture_cli(f: &Fixture, args: &[&str]) -> Output {
     const COMPOSED_CLI: &str = "VESPER_CLI_WASM";
     const WASMTIME: &str = "WASMTIME_BIN";
     const EXPLAIN_DECLINES: &str = "VESPER_DECLINE_WHY";
-    let f = Fixture::new(source.as_bytes());
     let mut cmd = if let Some(component) = std::env::var_os(COMPOSED_CLI) {
         let mut cmd = Command::new(
             std::env::var_os(WASMTIME).expect("set WASMTIME_BIN with VESPER_CLI_WASM"),
@@ -1394,10 +1398,7 @@ fn emit_lean_format(source: &str, format: &str) -> Output {
     } else {
         support::vesper()
     };
-    run(cmd
-        .env(EXPLAIN_DECLINES, "1")
-        .args(["emit", "--emit", format, "--no-opt"])
-        .arg(&f.source))
+    run(cmd.env(EXPLAIN_DECLINES, "1").args(args).arg(&f.source))
 }
 
 #[test]
@@ -1770,6 +1771,115 @@ pub fn test(inout t: String) { change(inout t, in t); }"#,
         let rejected = emit_callback_lean(source);
         assert!(!rejected.status.success(), "{source}");
         assert!(rejected.stdout.is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn lean_matches_intern_growth_reuse_and_operator_ids() {
+    use std::fmt::Write;
+    const INTERN: &str = "packages/vesper-std/intern/src/lib.ves";
+    const TAIL: &str = "packages/vesper-optimize/src/tail_arena.ves";
+    const ENTRY: &str = "pub fn arena_operator_ids(";
+    // The ninth distinct symbol triggers rehashing. Repeat symbols on
+    // either side of the resize, including non-ASCII and empty strings.
+    const NAMES: &[&str] = &[
+        "",
+        "tag",
+        "γ",
+        "é",
+        "prefixABC",
+        "prefixABD",
+        "prefixABCDEF012345",
+        "γ",
+        "prefixABCE",
+        "a",
+        "<=",
+        "+%",
+        "prefixABC",
+        "+%",
+        "<=",
+        "",
+    ];
+    // The checksum folds first-occurrence IDs, then packs the pair below it.
+    const EXPECTED: &str = "12770997732759272746";
+    const FUEL: u32 = 500;
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let root = support::repo_root();
+    let intern = fs::read_to_string(root.join(INTERN)).unwrap();
+    let tail = fs::read_to_string(root.join(TAIL)).unwrap();
+    let section = |start: &str, end: &str| {
+        let body = &intern[intern.find(start).unwrap()..];
+        &body[..body.find(end).unwrap()]
+    };
+    let mut source = [
+        section("pub copy struct Symbol", "impl Eq for Symbol"),
+        section("pub struct Interner", "// The hash"),
+        section("pub fn hash_str(", "// Each scalar sequence"),
+        "impl Interner {",
+        section("    fn range(", "    // The symbol for `s`"),
+        section("    pub fn lookup_view(", "    // The byte length"),
+        "}",
+        &tail[tail.find(ENTRY).unwrap()..],
+        "fn main() -> u64 {",
+        "    let mut t = interner_new();",
+        "    let mut value: u64 = 1;",
+    ]
+    .join("\n");
+    for (i, name) in NAMES.iter().enumerate() {
+        write!(source, "\n    let sym{i} = t.intern(in {name:?});").unwrap();
+        write!(
+            source,
+            "\n    value = wrapping_add(wrapping_mul(value, 31), widen_u64(sym{i}.id));"
+        )
+        .unwrap();
+    }
+    source.push_str(
+        r#"
+    match arena_operator_ids(in t) {
+        Some(pair) => {
+            let (cmp, add) = pair;
+            wrapping_add(wrapping_mul(value, 1024),
+                wrapping_add(wrapping_mul(widen_u64(cmp), 32), widen_u64(add)))
+        },
+        None => 0,
+    }
+}
+"#,
+    );
+    let fixture = Fixture::new(source.as_bytes());
+    let runtime = run_fixture_cli(&fixture, &["run"]);
+    assert!(
+        runtime.status.success(),
+        "{}",
+        String::from_utf8_lossy(&runtime.stderr)
+    );
+    assert_eq!(String::from_utf8(runtime.stdout).unwrap().trim(), EXPECTED);
+    let emitted = emit_callback_lean(&source);
+    assert!(
+        emitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&emitted.stderr)
+    );
+    if let Some(lean) = lean() {
+        let path = fixture.root.join("Interner.lean");
+        let mut code = String::from_utf8(emitted.stdout).unwrap();
+        writeln!(
+            code,
+            "\n#eval Vesper.main\n#eval (Vesper.«main$fuel» {FUEL} : Option UInt64)"
+        )
+        .unwrap();
+        fs::write(&path, code).unwrap();
+        let checked = run(Command::new(lean).arg(path));
+        assert!(
+            checked.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&checked.stdout),
+            String::from_utf8_lossy(&checked.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(checked.stdout).unwrap().trim(),
+            format!("{EXPECTED}\nsome {EXPECTED}")
+        );
     }
 }
 

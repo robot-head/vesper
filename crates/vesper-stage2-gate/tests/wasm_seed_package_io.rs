@@ -1625,12 +1625,92 @@ pub fn main() -> u64 {
         }
         for alias in [
             "match s.try_get_mut(1) { Some(item) => patch(inout item.inner.left, inout item.inner.left), None => return 4, }",
+            "match s.try_get_mut(1) { Some(item) => patch(inout item.inner.left, inout s[1].inner.right), None => return 4, }",
+            "match s.try_get_mut(1) { Some(item) => patch(inout item.inner.left, inout s[1].inner.left), None => return 4, }",
+            "match s.try_get_mut(1) { Some(item) => patch(inout item.inner.left, inout s[0].inner.right), None => return 4, }",
             "patch(inout s[1].inner.left, inout s[1].inner.left)",
             "patch(inout s[1..2][0..1][0].inner.left, inout s[1].inner.left)",
         ] {
             let source = SOURCE.replace(DIRECT, alias);
             let error = build(STEM, &manifest, &source).unwrap_err();
             assert!(error.contains(LOAN_CONFLICT), "{alias}: {error}");
+        }
+    });
+}
+
+#[test]
+fn nested_slice_loans_hold_the_match_receiver_until_exit() {
+    const STEM: &str = "match-receiver-loans";
+    const UPDATE: &str = "plus(inout x, d.other.try_get(0).unwrap_or(0) +% d.tag);";
+    const SOURCE: &str = r#"
+struct Data { xs: ChunkSeq[u64], other: ChunkSeq[u64], tag: u64 }
+
+fn plus(inout x: u64, delta: u64) {
+    x = x +% delta;
+}
+
+pub fn main() -> u64 {
+    let mut d = Data { xs: ChunkSeq::new[u64](), other: ChunkSeq::new[u64](), tag: 1 };
+    d.xs.push(40);
+    d.xs.push(0);
+    d.other.push(1);
+    match d.xs.try_get_mut(0) {
+        Some(x) => { plus(inout x, d.other.try_get(0).unwrap_or(0) +% d.tag); },
+        None => return 1,
+    }
+    if d.xs.len() != 2 || d.xs.try_get(1).unwrap_or(1) != 0 { return 2; }
+    d.xs.try_get(0).unwrap_or(0)
+}
+"#;
+    const SHARED: &str = r#"
+struct Item { v: u64 }
+pub fn main() -> u64 {
+    let mut s = ChunkSeq::new[Item]();
+    s.push(Item { v: 41 });
+    match s.try_get(0) {
+        Some(x) => { return x.v +% s.len(); },
+        None => return 1,
+    }
+    2
+}
+"#;
+    with_large_stack(|| {
+        let manifest = manifest(STEM, &[], &[]);
+        // Sibling fields and shadowed names are independent. A copied
+        // payload does not keep its receiver borrowed.
+        for source in [
+            SOURCE.to_owned(),
+            SOURCE.replace(UPDATE, "let d = 2; plus(inout x, d);"),
+            SOURCE.replace(UPDATE, "match d.other.try_get_mut(0) { Some(y) => plus(inout x, y +% d.tag), None => return 3, }"),
+            SOURCE.replace(UPDATE, "d.tag = 2; plus(inout x, d.tag);"),
+            SOURCE.replace("try_get_mut(0)", "try_get_mut(d.xs.len() -% 2)"),
+            SOURCE
+                .replace("try_get_mut(0)", "try_get(0)")
+                .replace(UPDATE, "let _ = x; let _ = d.xs.try_set(0, 42);"),
+            SHARED.to_owned(),
+        ] {
+            let component = build(STEM, &manifest, &source).unwrap();
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK, "{source}");
+        }
+        for source in [
+            SOURCE.replace(UPDATE, "plus(inout x, d.xs.len());"),
+            SOURCE.replace(UPDATE, "plus(inout x, d.xs.try_get(1).unwrap_or(1));"),
+            SOURCE.replace(UPDATE, "let _ = d.xs.try_set(1, 2);"),
+            SOURCE.replace(UPDATE, "d.xs.push(0);"),
+            SOURCE.replace(
+                UPDATE,
+                "match d.xs.try_get_mut(1) { Some(y) => plus(inout y, x), None => return 3, }",
+            ),
+            SOURCE.replace(UPDATE, "let _ = d.other.try_get(d.xs.len());"),
+            SOURCE.replace(UPDATE, "let old = d.xs; let _ = old.len();"),
+            SOURCE.replace("None => return 1", "None => return d.xs.len()"),
+            SOURCE
+                .replace("Some(x) =>", "Some(x) if d.xs.len() != 0 =>")
+                .replace("None => return 1", "_ => return 1"),
+            SHARED.replace("return x.v", "s.push(Item { v: 1 }); return x.v"),
+        ] {
+            let error = build(STEM, &manifest, &source).unwrap_err();
+            assert!(error.contains(LOAN_CONFLICT), "{source}: {error}");
         }
     });
 }
@@ -9322,7 +9402,7 @@ fn stage2_modal_dispatch_handles_missing_dangling_and_shadowed_rows() {
     const STEM: &str = "modal-rows";
     const PROBE: &str = r#"
 use @vesper/ast::{FnNode, ItemNode, none};
-use @vesper/check-diagnostics::modal_rows::{name_target};
+use @vesper/check-diagnostics::modal_rows::{binding_alias, end_locals, name_target, push_local, record_alias};
 use @vesper/check-diagnostics::modal_transfer::{ITEM_FUNCTION};
 use @vesper/check-diagnostics::modal_state::{Local, plain};
 
@@ -9368,6 +9448,21 @@ pub fn main() -> u64 {
     locals.pop();
     let (outer, hidden) = name_target(in locals, in order, in items, in functions, key, none());
     if outer != 1 || hidden != none() { return 5; }
+    if binding_alias(in locals, unknown, other) != other { return 6; }
+    record_alias(inout locals, outer, other, none());
+    let mark = locals.len();
+    record_alias(inout locals, mark, key, none());
+    if locals.len() != mark || binding_alias(in locals, key, none()) != other { return 7; }
+    push_local(inout locals, key, plain(0), true, false, none());
+    if binding_alias(in locals, key, other) != none() { return 8; }
+    record_alias(inout locals, mark, key, none());
+    record_alias(inout locals, mark, none(), none());
+    if binding_alias(in locals, key, other) != key { return 9; }
+    end_locals(inout locals, mark);
+    if binding_alias(in locals, key, none()) != other { return 10; }
+    end_locals(inout locals, outer);
+    let (restored, first) = name_target(in locals, in order, in items, in functions, key, none());
+    if restored != outer || first != free { return 11; }
     42
 }
 "#;

@@ -21,6 +21,27 @@ control-flow or report cases were rejected. The histories are bounded
 by representable identifiers and byte offsets. This proof assumes
 successful allocation and does not establish parser provenance.
 
+The follow-up history audit replayed eight claims over 6,965 declarations
+with all 29 dependency checks, no macro markers and the same three axioms.
+It establishes first-occurrence numbering and the exact case in which
+an operator is absent. At `c243ebd6c` all ten CLI controls, 21 guest
+tests and 16 authority tests passed. In particular both sections of
+the Lean report use the UTF-8 byte count for `Str.len()` and extraction
+still refuses unsupported substring ranges and separate ghost proofs.
+
+```text
+env VESPER_LEAN=LEAN VESPER_CLI_WASM=CLI.wasm WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-cli-tests --test verify_extract_cli -- lean_matches_intern_growth_reuse_and_operator_ids lean_report_exposes_the_checked_loop_companion_and_rejects_omitted_obligations --test-threads=1
+```
+
+At `cfc392fca`, the frozen Chapter 1 audit replayed 907 theorems.
+At `be8b1d71a`, the draft publication check passed for 321 pages,
+999 matrix theorems and 43 Lean blocks. These are snapshot results.
+The follow-up module replay for the interner covered five more
+theorems over 8,177 declarations and all 21 registered dependencies.
+It found no macro markers and only the same three axioms. The proof
+uses the extracted lookup equations at sufficient depth and preserves
+the operator IDs at each eligible visit. It assumes a supplied search.
+
 A separate insertion trace included collisions, repeated names, the empty
 string, multibyte UTF-8, overlapping prefixes, growth and the final
 operator lookup. Stage 2 Wasm, the emitted executable Lean and the
@@ -93,6 +114,14 @@ aspect manuscript test
 aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
 ```
+
+## Chapter 1 Forge requirement reporting (#7802)
+
+**Owner review requested** for the requirement check, evidence matrix, gap 22 and this record.
+
+Isolated Aspect extraction compared optimized and unoptimized output and reports and rejected a changed policy edge. Two Stage 2 builds produced identical Forge Lean source (SHA-256 `69ab4fc14a68408a7391ec9d7d4010fc1204c50104b3447243127a0905377464`). Lean 4.35.0 kernel replay checked 1,163 constants across 49 Forge theorems with no macro markers and only `propext`, `Classical.choice` and `Quot.sound`. The extracted requirement proof covers both report loops, arbitrary initial scratch contents and the denial count bound. It assumes present grants and a complete path within the expansion count. Graph coverage, missing declarations and host encoding remain separate obligations.
+
+All 17 authority integration tests passed against the compiled Forge object, including distinct denials and witnesses across successive requirements. Rust formatting and Clippy passed for the test target. Reproduce the integration suite with `cargo +1.100.0 test --locked -p vesper-forge --test authority`. The full publication command `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER` includes extraction and replay. The isolated run did not validate the PDF.
 
 ## Chapter 1 Forge parent traversal (#7802)
 
@@ -384,8 +413,23 @@ suite. The checker accepts disjoint fields of one sequence in a call
 despite the broader refusal in “Disjoint element borrows”. This remains
 an owner-review question for gap 2.
 
+**Owner review required for element-match loans.** Standalone Stage 2
+previously accepted an argument writing the same field through both
+a `try_get_mut` binding and its original sequence. The checker now keeps
+the receiver borrowed through guards and arm bodies. The direct alias
+and accesses to another index of that sequence produce E0301. A
+disjoint record field, a shadowed local and a new borrow after the
+match remain usable. A shared `try_get` on a copy payload does not
+reserve the receiver. Non-copy payloads keep a shared loan.
+The standalone CLI emitted identical optimized and unoptimized cut
+proof inputs and reports. Lean 4.35 replayed 101 claims over 1,980
+declarations. All registered dependencies passed, with no macro
+markers and only `propext`, `Classical.choice` and `Quot.sound`.
+`match_serializable` assumes a registered receiver and covered accesses.
+The full typed traversal establishing those premises remains open.
+
 ```text
-env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- nested_slice_loans_write_back_current_element_fields
+env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- nested_slice_loans_
 aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 ```
 
@@ -573,6 +617,21 @@ Formatting, Clippy, automation policy, Bazel package sync and manuscript
 tests passed. The 69 lint invocations returned success with 64 partial
 graphs and unchanged diagnostic counts per file. Chapter and bootstrap
 replay for this revision remain pending.
+
+## Chapter 1 lexical stack operations (#7802)
+
+**Owner review requested for all manuscript changes.** The checker
+uses the extracted local push, immutable alias lookup and recording,
+and scope exit operations. Lean 4.35 kernel replay of the seven new
+claims in isolation reached 3,014 declarations and only `propext`,
+`Classical.choice` and `Quot.sound`. This establishes the operations
+on supplied bindings. It leaves the choice of scope boundaries and
+the placement of these calls in the parser and checker open.
+
+```text
+env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- stage2_modal_dispatch_handles_missing_dangling_and_shadowed_rows --exact
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
+```
 
 ## Chapter 1 direct modal table scans (#7802)
 
