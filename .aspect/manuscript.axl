@@ -345,7 +345,19 @@ _EXPORT_UTIL = _EXPORT_BASE + "src/util.ves"
 _EXPORT_MODULE = "ExportExtracted"
 _EXPORT_REPORT = _EXPORT_MODULE + ".report"
 _EXPORT = "Vesper.ExportCorrespondence."
+_LOOM_BASE = "packages/vesper-loom-calculus/"
+_LOOM_SRC = _LOOM_BASE + "src/"
+_LOOM_LIB = _LOOM_SRC + "lib.ves"
+_LOOM_UTIL = _LOOM_SRC + "util.ves"
+_LOOM_BIT = _LOOM_SRC + "anvil_test_table.ves"
+_LOOM_MODULE = "LoomExtracted"
+_LOOM_REPORT = _LOOM_MODULE + ".report"
+_LOOM = "Vesper.LoomCorrespondence."
 _GENERATED = {
+    "LoomCorrespondence": struct(
+        source = _LOOM_SRC + "solve.ves", module = _LOOM_MODULE,
+        proof = _LOOM_BASE + "proofs/LoomCorrespondence.lean",
+    ),
     "ExportCorrespondence": struct(
         source = _EXPORT_BASE + "src/abi.ves", module = _EXPORT_MODULE,
         proof = _EXPORT_BASE + "ExportCorrespondence.lean",
@@ -2639,6 +2651,96 @@ def _open_string_blocks(executable, omitted_names, regions, resolve, namespace):
     equations.append("end " + namespace)
     return "\n".join(equations)
 
+_PROPAGATE = "propagate"
+
+def _loom_label(key):
+    return _PROPAGATE if key == "W" else "$block_" + _PROPAGATE + "_" + key[1:]
+
+# Cut each loop exactly at its back edge. The worklist, parent and
+# capability loops form a single strongly connected component.
+_LOOM_REGIONS = [
+    ("W", "W1", [("W0", "W1"), ("W", "W0")]),
+    ("W1", "W1 W8", [
+        ("W7", "W1"), ("W6", "W7"), ("W4", "W6"), ("W5", "W6"),
+        ("W2", "W4 W5"), ("W3", "W8"), ("W1", "W2 W3"),
+    ]),
+    ("W8", "W14", [
+        ("W9", ""), ("W10", "W9"), ("W12", "W14"), ("W11", "W12"), ("W8", "W10 W11"),
+    ]),
+    ("W14", "W8 W17", [("W15", "W17"), ("W16", "W8"), ("W14", "W15 W16")]),
+    ("W17", "W14 W17", [
+        ("W30", "W14"), ("W29", "W30"), ("W28", "W29"), ("W27", "W29"),
+        ("W26", "W27 W28"), ("W25", "W26"), ("W24", "W26"), ("W19", "W24 W25"),
+        ("W23", "W17"), ("W22", "W23"), ("W21", "W22"), ("W20", "W22"),
+        ("W18", "W20 W21"), ("W17", "W18 W19"),
+    ]),
+]
+_LOOM_LOOPS = sorted([_loom_label(k) for _, _, blocks in _LOOM_REGIONS for k, _ in blocks])
+
+def _loom_rows(solve):
+    # Entry state is after construction of the reverse-edge index. Keep
+    # both original local bindings and every statement from queue reset.
+    start = "fn " + _PROPAGATE + "(inout l: L) {"
+    proc = _checker_piece(solve, start, "// Ceilings,")
+    head, sep, body = proc.partition("    fill_word(inout l.pcount, np, 0);")
+    reset = "    l.queue.clear();"
+    index, queue, rest = body.partition(reset)
+    _require(sep and queue and reset not in rest and head.splitlines() == [
+        start, "    let nc = l.nc;", "    let np = l.np;",
+    ], "Changed Loom worklist boundary")
+    _require("let nc" not in index and "let np" not in index, "Changed Loom worklist dimensions")
+    _require("    propagate(inout l);\n    final_checks(inout l);" in solve, "Missing Loom propagation call")
+    _require("use self::anvil_test_table::{missing_capability};" in solve, "Changed Loom predicate import")
+    for base in ["base", "tb"]:
+        call = "if missing_capability(sbool(in l.rrow, add(" + base + ", c)), sbool(in l.mk, id)) {"
+        _require(solve.count(call) == 1, "Changed Loom final check " + base)
+    return head + reset + rest
+
+def _loom_input(ctx, root, artifacts, source):
+    util = ctx.std.fs.read_to_string(root + "/" + _LOOM_UTIL)
+    solve = ctx.std.fs.read_to_string(root + "/" + source)
+    pred = ctx.std.fs.read_to_string(root + "/" + _LOOM_BIT)
+    lib = ctx.std.fs.read_to_string(root + "/" + _LOOM_LIB)
+    # Project the state to the fields used below. Any further field
+    # access in the suffix will fail compilation of the extracted unit.
+    fields = ["np", "nc", "rrow", "hasn", "queued", "queue", "pstart", "plist"]
+    header = "pub struct L {"
+    decl = _checker_piece(lib, header, "}")
+    members = [line for line in decl.splitlines() if line.strip().partition(":")[0] in fields]
+    _require([line.strip().partition(":")[0] for line in members] == fields, "Changed Loom worklist fields")
+    pieces = [
+        header + "\n" + "\n".join(members) + "\n}",
+        _checker_piece(util, "pub fn inc(", "pub fn min("),
+        _checker_piece(util, "pub fn sw(", "pub fn gb("),
+        _checker_piece(solve, "fn setb(", "fn setw("),
+        _checker_piece(pred, "pub fn missing_capability(", "}") + "\n}",
+        _loom_rows(solve),
+    ]
+    for bad in [
+        solve.replace("l.queue.clear();", ""),
+        solve.replace("propagate(inout l);", ""),
+        solve.replace("sbool(in l.mk, id)", "false"),
+    ]:
+        err, _ = catch(_loom_rows, bad)
+        _require(err, "Accepted a missing Loom worklist boundary")
+    unit = "LoomChecks.ves"
+    ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join([piece.strip() for piece in pieces]) + "\n")
+    return unit
+
+def _loom_equations(executable):
+    return _open_string_blocks(executable, _LOOM_LOOPS, _LOOM_REGIONS, _loom_label, "Vesper.LoomBlocks")
+
+def _loom_module(report, executable):
+    expected = [_PROPAGATE + ": fuel"]
+    proof = _proof_report(report, executable, _LOOM_LOOPS, expected)
+    equations = _loom_equations(executable)
+    for entry, _, _ in _LOOM_REGIONS:
+        err, _ = catch(_loom_equations, executable.replace("«" + _loom_label(entry) + "»", "«other»"))
+        _require(err, "Accepted a changed Loom block " + entry)
+    err, _ = catch(_proof_report, report.replace(expected[0], _PROPAGATE + ": total"), executable, _LOOM_LOOPS, expected)
+    _require(err, "Accepted a changed Loom totality report")
+    return proof + "\n" + equations
+
 _EXPORT_ENTRIES = {"O": "compatible_offsets", "E": "export_compatible"}
 
 def _export_label(key):
@@ -4920,7 +5022,10 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
     tool = wasmtime if wasmtime else vesper
     source = spec.source
     directory = root
-    if spec.module == _EXPORT_MODULE:
+    if spec.module == _LOOM_MODULE:
+        source = _loom_input(ctx, root, artifacts, source)
+        directory = artifacts
+    elif spec.module == _EXPORT_MODULE:
         source = _export_input(ctx, root, artifacts, source)
         directory = artifacts
     elif spec.module == _BRACKET_MODULE:
@@ -4943,13 +5048,16 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
         directory = artifacts
     argv = (["run", "--dir", ".", vesper] if wasmtime else []) + ["emit", "--emit", "lean", source]
     generated = capture(ctx, tool, argv, directory)
-    if spec.module in [_LOAN_MODULE, _ELEMENT_MODULE, _FORGE_MODULE, _BRACKET_MODULE, _EXPORT_MODULE, _MODAL_MODULE]:
+    if spec.module in [_LOAN_MODULE, _ELEMENT_MODULE, _FORGE_MODULE, _BRACKET_MODULE, _EXPORT_MODULE, _LOOM_MODULE, _MODAL_MODULE]:
         original = capture(ctx, tool, argv + ["--no-opt"], directory)
         _require(original == generated, "Extraction changed after optimization for " + source)
         report_args = (["run", "--dir", ".", vesper] if wasmtime else []) + ["emit", "--emit", "lean-report", source]
         report = capture(ctx, tool, report_args, directory)
         unoptimized = capture(ctx, tool, report_args + ["--no-opt"], directory)
         _require(report == unoptimized, "Reports differ after optimization for " + source)
+        if spec.module == _LOOM_MODULE:
+            ctx.std.fs.write(artifacts + "/" + _LOOM_REPORT, report)
+            return _loom_module(report, generated)
         if spec.module == _MODAL_MODULE:
             ctx.std.fs.write(artifacts + "/" + _MODAL_REPORT, report)
             return _slice_module(report, generated)
@@ -6922,6 +7030,93 @@ _DEPENDENCIES = {
             "worker_policy": ["decoded", "ready_iff", "release_once", "exit_history", "pending_cleanup", "poll_history"],
             "drain_complete": ["decoded", "ledger", "release_once", "no_early_release"],
         }.items()
+    },
+    "LoomCorrespondence": {
+        _LOOM + "Step.before": [_LOOM + "Step", _LOOM + "Runs"],
+        _LOOM + "enter": ["Vesper.LoomBlocks.openW", "Vesper.propagate$fuel"],
+        _LOOM + "seed_step": ["Vesper.LoomBlocks.openW1", "Vesper.$block_propagate_2$fuel", _LOOM + "seed"],
+        _LOOM + "seeded": ["Vesper.LoomBlocks.openW1", "Vesper.$block_propagate_3$fuel"],
+        _LOOM + "done": ["Vesper.LoomBlocks.openW8", "Vesper.$block_propagate_10$fuel"],
+        _LOOM + "pop": ["Vesper.LoomBlocks.openW8", "Vesper.$block_propagate_11$fuel", _LOOM + "takeChild"],
+        _LOOM + "visit": ["Vesper.LoomBlocks.openW14", "Vesper.$block_propagate_15$fuel"],
+        _LOOM + "visited": ["Vesper.LoomBlocks.openW14", "Vesper.$block_propagate_16$fuel"],
+        _LOOM + "bit_step": ["Vesper.LoomBlocks.openW17", "Vesper.$block_propagate_18$fuel", _LOOM + "install"],
+        _LOOM + "next_parent": ["Vesper.LoomBlocks.openW17", "Vesper.$block_propagate_27$fuel", _LOOM + "schedule"],
+        _LOOM + "successor": [],
+        _LOOM + "bit_read": ["Vesper.sbool"],
+        _LOOM + "word_read": ["Vesper.sw"],
+        _LOOM + "set_read": ["Vesper.setb", _LOOM + "bit_read"],
+        _LOOM + "set_size": ["Vesper.setb"],
+        _LOOM + "set_grows": ["Vesper.setb", _LOOM + "bit_read"],
+        _LOOM + "cell_bound": [_LOOM + "active"],
+        _LOOM + "address": [_LOOM + "cell_bound", _LOOM + "addr", "Vesper.add", "Vesper.mul"],
+        _LOOM + "distinct": [_LOOM + "address"],
+        _LOOM + "union_zero": [_LOOM + "UnionAt"],
+        _LOOM + "missing": ["Vesper.missing_capability"],
+        _LOOM + "update_cell": [_LOOM + "address", _LOOM + "distinct", _LOOM + "set_read"],
+        _LOOM + "union_step": [_LOOM + "update_cell", _LOOM + "set_grows", _LOOM + "missing"],
+        _LOOM + "union_run": [
+            _LOOM + "union_step",
+            _LOOM + "bit_step",
+            _LOOM + "next_parent",
+            _LOOM + "Step.before",
+        ],
+        _LOOM + "Good.length": [_LOOM + "Good", _LOOM + "budget"],
+        _LOOM + "pending_push": [_LOOM + "pending", _LOOM + "enqueue"],
+        _LOOM + "fresh_push": [_LOOM + "pending", _LOOM + "enqueue"],
+        _LOOM + "items_push": [_LOOM + "enqueue"],
+        _LOOM + "pop_good": [_LOOM + "set_read", _LOOM + "Good.length"],
+        _LOOM + "pop_debt": [_LOOM + "pop_good"],
+        _LOOM + "schedule_bits": [_LOOM + "schedule", _LOOM + "row"],
+        _LOOM + "preserved": [_LOOM + "pending_push"],
+        _LOOM + "rescheduled": [_LOOM + "fresh_push", _LOOM + "preserved"],
+        _LOOM + "propagate_good": [
+            _LOOM + "items_push",
+            _LOOM + "pending_push",
+            _LOOM + "fresh_push",
+            _LOOM + "schedule_bits",
+        ],
+        _LOOM + "propagate_debt": [_LOOM + "rescheduled", _LOOM + "preserved"],
+        _LOOM + "parent_run": [
+            _LOOM + "propagate_good",
+            _LOOM + "propagate_debt",
+            _LOOM + "union_run",
+            _LOOM + "union_zero",
+            _LOOM + "visit",
+            _LOOM + "visited",
+        ],
+        _LOOM + "queue_length": [_LOOM + "Good.length"],
+        _LOOM + "exhausted": [_LOOM + "done", _LOOM + "queue_length"],
+        _LOOM + "worklist": [
+            _LOOM + "exhausted",
+            _LOOM + "pop_good",
+            _LOOM + "pop_debt",
+            _LOOM + "word_read",
+            _LOOM + "parent_run",
+            _LOOM + "pop",
+        ],
+        _LOOM + "begin_queue": [_LOOM + "Initial"],
+        _LOOM + "extend_queue": [
+            _LOOM + "pending_push",
+            _LOOM + "fresh_push",
+            _LOOM + "items_push",
+            _LOOM + "set_read",
+        ],
+        _LOOM + "init_run": [_LOOM + "extend_queue", _LOOM + "seeded", _LOOM + "seed_step", _LOOM + "worklist"],
+        _LOOM + "emitted_closure": [
+            _LOOM + "enter",
+            _LOOM + "begin_queue",
+            _LOOM + "init_run",
+            "Vesper.ReleaseContract.least_closed",
+        ],
+        _LOOM + "bit_allowed": ["Vesper.missing_capability"],
+        _LOOM + "allowed_iff": [_LOOM + "bit_allowed"],
+        _LOOM + "worklist_ceiling": [
+            _LOOM + "emitted_closure",
+            _LOOM + "allowed_iff",
+            "Vesper.ReleaseContract.ceiling_exact",
+            "Vesper.propagate$fuel",
+        ],
     },
     "ExportCorrespondence": {
         _EXPORT + "identity_exact": ["Vesper.same_identity"],
@@ -9871,7 +10066,7 @@ def _standalone_audit(ctx, root, audits, lean, cli, wasmtime, native = None):
         _native_audit(ctx, root, work, modules, audits, lean, native)
         audit_artifacts(ctx, lean, work, audits.keys())
     hashes = {spec.module: _file_hash(ctx, work + "/" + spec.module + ".lean") for spec in _GENERATED.values()}
-    for report in [_ARENA_REPORT, _LOAN_REPORT, _MODAL_REPORT, _CHECK_REPORT, _ELEMENT_REPORT, _LOOKUP_REPORT, _RESUME_REPORT, _FORGE_REPORT, _EXPORT_REPORT] + LOOP_REPORTS:
+    for report in [_ARENA_REPORT, _LOAN_REPORT, _MODAL_REPORT, _CHECK_REPORT, _ELEMENT_REPORT, _LOOKUP_REPORT, _RESUME_REPORT, _FORGE_REPORT, _EXPORT_REPORT, _LOOM_REPORT] + LOOP_REPORTS:
         hashes[report] = _file_hash(ctx, work + "/" + report)
     return {
         "theorems": len(axioms), "axioms": axioms, "extraction_sha256": hashes,
@@ -10048,6 +10243,8 @@ def _bootstrap_evidence(ctx):
             sources = sources + [_ARENA_SOLVER, _ARENA_EXTRACTOR, _SOLVER_SOURCE, _SOLVER_UTIL] + SLICE_SOURCES + _RESUME_SOURCES
         if spec.module == _BRACKET_MODULE:
             sources = sources + _BRACKET_INPUTS
+        if spec.module == _LOOM_MODULE:
+            sources += [_LOOM_LIB, _LOOM_UTIL, _LOOM_BIT, "lean/ReleaseContract.lean"]
         if spec.module == _EXPORT_MODULE:
             sources += [_EXPORT_UTIL, "lean/ReleaseContract.lean", _LOOKUP_STRINGS]
         if spec.module == _LOAN_MODULE:
@@ -10077,7 +10274,7 @@ def _bootstrap_evidence(ctx):
         ctx.std.fs.write(path, supplied)
         extracted[spec.module] = _file_hash(ctx, path)
         hashes[spec.module + ".lean"] = extracted[spec.module]
-    for report in [_ARENA_REPORT, _LOAN_REPORT, _MODAL_REPORT, _CHECK_REPORT, _ELEMENT_REPORT, _LOOKUP_REPORT, _RESUME_REPORT, _FORGE_REPORT, _EXPORT_REPORT] + LOOP_REPORTS:
+    for report in [_ARENA_REPORT, _LOAN_REPORT, _MODAL_REPORT, _CHECK_REPORT, _ELEMENT_REPORT, _LOOKUP_REPORT, _RESUME_REPORT, _FORGE_REPORT, _EXPORT_REPORT, _LOOM_REPORT] + LOOP_REPORTS:
         extracted[report] = _file_hash(ctx, chain + "/" + report)
         hashes[report] = extracted[report]
     _check_inputs(replay["extraction_sha256"], extracted)

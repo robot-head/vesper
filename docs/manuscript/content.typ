@@ -3482,6 +3482,8 @@ pub fn audit_ddc_bootstrap_quorum(
 + *OIDC-Scoped Namespaces, Slopsquatting Quarantine, and Lila Quorum:* Unscoped names (`std/*`) belong solely to Vesper's standard platform; third-party packages require `@org/pkg` identities bound via keyless Sigstore OIDC to Rekor v2 transparency logs and TUF metadata. During `vesper add` (especially under `VESPER_AGENT_MODE=1`), Loom checks edit distance, namespace age, and trust cost, while binary cache artifacts require at least two independent `Lila` builder attestations matching the exact `BLAKE3` output digest.
 + *Content-Addressed Store (`~/.vesper/store/`) and Reflink Workspaces:* Source trees, `.vhir` interfaces, pre-saturated e-graph bundles, native `.o` archives, and `.olean` proof certificates are indexed by `BLAKE3(derivation_inputs)` and materialized into workspaces via OS copy-on-write reflinks (`clonefile` on APFS, `FICLONE` on XFS/Btrfs).
 
+The Loom worklist starts from the declared capabilities of each active package and the effects of its selected features. A changed row can cause an earlier package to be visited again. Each requeue requires at least one previously absent bit, so even a cycle needs at most `np + np * nc` queue entries for `np` packages and `nc` capability columns. Given the active reverse-edge index and initial rows, `LoomCorrespondence.emitted_closure` proves that the emitted worklist computes exactly the finite-path requirements. `worklist_ceiling` connects checks of those rows against faithful package and dependency masks to `ReleaseContract.ceiling_exact`. These results assume representable storage and leave construction of the index and masks, diagnostic emission and the compiler’s authority audit open.
+
 === 11.3 Declarative Manifest (`Loom.toml`) and Lockfile (`Loom.lock`)
 <ch-10-3>
 
@@ -14823,6 +14825,26 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [For slice lengths representable by the target word, the opened loop and its fuelled companion agree. They accept exactly equal offset arrays with every offset at most the payload size.],
   [#_evidence("ExportCorrespondence", "offsets_injective", "comparison", "checked_client")],
   [Given canonical descriptions, acceptance implies compatibility and transports the client predicate to a new implementation that respects its cost contract.],
+  [#_evidence("LoomCorrespondence", "Step.before", "enter", "seed_step", "seeded", "done", "pop")],
+  [At each queue boundary, the extracted executable equations and fuel companion advance to the same next state or return the exhausted queue.],
+  [#_evidence("LoomCorrespondence", "visit", "visited", "bit_step", "next_parent")],
+  [The emitted inner loops select the parent row, install only its missing bits and use the growth and queued flags to decide insertion.],
+  [#_evidence("LoomCorrespondence", "successor", "bit_read", "word_read", "set_read", "set_size", "set_grows")],
+  [The emitted readers, writer and word increments agree with array operations in bounds. Installing an absent bit increases the true-bit count.],
+  [#_evidence("LoomCorrespondence", "cell_bound", "address", "distinct")],
+  [All active dense coordinates have in-range, pairwise distinct word addresses under the worklist capacity bound.],
+  [#_evidence("LoomCorrespondence", "union_zero", "missing", "update_cell", "union_step", "union_run")],
+  [A full row scan produces the union, preserves the other rows and records strict growth whenever the queue update can append a parent.],
+  [#_evidence("LoomCorrespondence", "Good.length", "pending_push", "fresh_push", "items_push", "pop_good", "pop_debt")],
+  [Dequeuing passes outstanding propagation obligations to the reverse-edge interval. Every marked package still has a pending entry.],
+  [#_evidence("LoomCorrespondence", "schedule_bits", "preserved", "rescheduled", "propagate_good", "propagate_debt", "parent_run")],
+  [Visiting all parents pays each obligation or leaves a pending row. Each requeue consumes at least one new bit.],
+  [#_evidence("LoomCorrespondence", "queue_length", "exhausted", "worklist", "begin_queue")],
+  [On bounded inputs the head reaches the queue end, including on cycles. No unsatisfied reverse edge remains.],
+  [#_evidence("LoomCorrespondence", "extend_queue", "init_run", "emitted_closure")],
+  [Seeding visits every active package. Both emitted executions compute exactly the inductive requirements, without assuming closure.],
+  [#_evidence("LoomCorrespondence", "bit_allowed", "allowed_iff", "worklist_ceiling")],
+  [With accurate ceiling and budget bits, all emitted missing-bit comparisons succeed exactly when a checked row assignment exists.],
   [#_evidence("ReleaseContract", "least_closed", "ceiling_exact", "upgrade_chain", "client_transport", "distinct_brand_rejected", "table_exact", "table_transport", "ordered_extension", "layout_bounds", "field_access")],
   [Closed capability rows account for all finite paths. A compatible export preserves client predicates over identity and cost. At every aligned base where the object fits, each checked field starts on a word boundary and each of its bytes lies inside the payload before every later field in the variant.],
   [#_evidence("ScopedMemory", "separate_bytes", "diamond", "covered", "commute", "serializable", "path_order", "joined_order", "split_access", "common_order", "address_exact", "byte_covered", "machine_serializable", "unbounded_alias")],

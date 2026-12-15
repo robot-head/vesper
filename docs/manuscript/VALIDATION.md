@@ -290,6 +290,25 @@ the new Vesper fixture had no findings. A native compiler build on the
 older snapshot ended in SIGKILL during object generation. That attempt
 does not establish native self-hosting.
 
+## Chapter 1 Loom reverse-edge worklist (#7802)
+
+**Owner review requested** for §11.2, the evidence matrix, tracker and validation record.
+
+The Chapter 1 extraction takes the two dimension bindings and the entire suffix of `solve.ves`'s `propagate` from the queue reset. It projects `L` to the eight referenced fields and includes the original word, bit and arithmetic helpers. The optimized and unoptimized Lean and reports matched on the Stage 2 CLI (SHA-256 `45e630ed069ce287e6f178483adb8cf7e3cbfffcece337192e3ca6c00b8f6f41`). The module hash was `3738a29e51bb3714769c60bd91138a6680c5c5bd88a2c41aceacdc082cd02cfd`. Controls rejected missing queue reset, propagation and budget reads, renamed blocks and a changed totality classification.
+
+Lean 4.35.0 compiled the module, `ReleaseContract` and `LoomCorrespondence` without warnings. Focused replay of all 46 roots checked 740 constants. The registered dependencies passed and only `propext`, `Classical.choice` and `Quot.sound` occurred. `Input` assumes valid active reverse edges, initial rows, cleared active flags and sufficient word capacity. The proof derives termination, the queue bound and exact finite-path closure from those inputs. The policy result assumes faithful masks. Construction of the reverse index, selection of feature effects, mask construction, diagnostic emission, native correspondence and release coverage remain open.
+
+```text
+aspect manuscript test
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
+wasmtime run --dir . CLI.wasm check packages/vesper-loom-calculus
+wasmtime run --dir . CLI.wasm fmt --check packages/vesper-loom-calculus/src/solve.ves
+wasmtime run --dir . CLI.wasm lint packages/vesper-loom-calculus/src/solve.ves --json
+vesper test packages/vesper-loom-calculus
+```
+
+The Chapter 1 command includes this focused replay. The standalone CLI lacked the Rust test driver. In an isolated package copy, expose the test functions in `solve.ves` and `lock_graph.ves` as ordinary public functions, keep their local helpers and call them from `src/lib.ves`'s temporary `fn main() -> i64`, returning zero only if all ten succeed. `wasmtime run --dir . CLI.wasm run packages/vesper-loom-calculus` returned 0 on that probe before and after replacing the seven existing lint findings with `is_empty` and wrapping subtraction syntax. The three new cases cover a zero-column cycle, a two-bit cycle with exactly one requeue and an inactive child. The existing transitive Net case checks both ancestors and the root budget. Stage 2 package checking and formatting passed. Lint reported zero diagnostics with partial graph coverage.
+
 ## Chapter 1 export, parser and traversal checks (#7802)
 
 **Owner review requested** for §§1 and 12, the matrix and this evidence.
@@ -2915,7 +2934,7 @@ are filters for the Cargo commands below.
 | 20 | Fiber and driver state | `callee_saved_registers_survive_interleaved_switches`, `kernel_cancellation_during_io_on_every_host_driver` |
 | 21 | Prediction tables | `bracket_predictions_agree_with_the_parser`, `prediction_replay_rejects_missing_closure_facts` |
 | 22 | Macro limits | `quotation_bindings_and_runtime_caps_limit_cached_and_fresh_runs`, `a_nested_component_cannot_widen_an_ancestor_mount_grant` |
-| 23 | Export transport | `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
+| 23 | Loom and export transport | `LoomCorrespondence.worklist_ceiling`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
 | 24 | Compiler correspondence | The fixed point, export image checks, negative controls and chapter dependency replay are described below. |
 | 25 | WAL executable | The first and final compiler generations reproduced the same program. Its entry passed all seven cases. |
 | 26 | Unwind diagnostic | `chapter_one_wal_exits_preserve_ownership`, `result_propagation_stops_at_the_matching_handler` |
