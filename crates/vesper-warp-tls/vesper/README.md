@@ -206,6 +206,15 @@ application. Use the reliable Prism adapter for HTTP/3.
   `Responder::Echo` also queues a reply preserving the stream IDs,
   offsets, FIN flags and bytes. A reply that cannot fit with its ACK
   falls back to the ACK alone.
+* For a custom responder, select `Responder::Discard` and pass the
+  authenticated plaintext to `raw_next`. Start at zero and resume at
+  each returned `end` until the result is empty. Read the STREAM bytes
+  from `payload[start..end]`. Overlaps and empty FINs are preserved.
+  Build replies with `raw_encode` in successive slices of a scratch
+  buffer. A zero return means the next frame did not fit. Submit the
+  written prefix with `raw_reply` to queue all responses together.
+  A full queue refuses the reply. An empty, malformed or non-STREAM
+  submission raises a frame error without queuing a partial response.
 * Drain `raw_send` until it returns zero. Use `raw_deadline` and
   `raw_timeout` to resume deferred BBR departures and send PING probes.
   Read `raw_event` after receive and timeout for each loss or ACK. Its

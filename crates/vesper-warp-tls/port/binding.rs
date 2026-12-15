@@ -345,6 +345,24 @@ impl Abi for Phase {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RawFrame { pub stream_id: u64, pub offset: u64, pub fin: bool, pub has_length: bool, pub start: u64, pub end: u64 }
+
+impl Abi for RawFrame {
+    const WORDS: usize = 6;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.stream_id, &mut out[0..]);
+        Abi::put(&self.offset, &mut out[1..]);
+        Abi::put(&self.fin, &mut out[2..]);
+        Abi::put(&self.has_length, &mut out[3..]);
+        Abi::put(&self.start, &mut out[4..]);
+        Abi::put(&self.end, &mut out[5..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        RawFrame { stream_id: Abi::get(&words[0..]), offset: Abi::get(&words[1..]), fin: Abi::get(&words[2..]), has_length: Abi::get(&words[3..]), start: Abi::get(&words[4..]), end: Abi::get(&words[5..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Responder {
     Echo,
     Discard,
@@ -7601,6 +7619,18 @@ pub mod repr {
         pub timeout: vesper_port_abi::Word<bool>,
     }
 
+    /// Mirror of the Vesper copy struct `RawFrame` (6 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct RawFrame {
+        pub stream_id: u64,
+        pub offset: u64,
+        pub fin: vesper_port_abi::Word<bool>,
+        pub has_length: vesper_port_abi::Word<bool>,
+        pub start: u64,
+        pub end: u64,
+    }
+
     /// Mirror of the Vesper copy struct `vesper__crypto__CryptoError` (1 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -8323,6 +8353,38 @@ impl repr::ListenerWork {
     /// The Rust value of the mirror.
     pub fn to_value(&self) -> ListenerWork {
         <ListenerWork as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
+// The mirror of `RawFrame` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::RawFrame>() == 6 * 8);
+    assert!(core::mem::align_of::<repr::RawFrame>() == 8);
+    assert!(core::mem::offset_of!(repr::RawFrame, stream_id) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::RawFrame, offset) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::RawFrame, fin) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::RawFrame, has_length) == 3 * 8);
+    assert!(core::mem::offset_of!(repr::RawFrame, start) == 4 * 8);
+    assert!(core::mem::offset_of!(repr::RawFrame, end) == 5 * 8);
+};
+
+// SAFETY: `repr::RawFrame` is `#[repr(C)]`, 6 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::RawFrame {
+    const WORDS: usize = 6;
+}
+
+impl repr::RawFrame {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &RawFrame) -> Self {
+        let mut words = [0u64; 6];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> RawFrame {
+        <RawFrame as Abi>::get(vesper_port_abi::mirror_words(self))
     }
 }
 
@@ -9974,6 +10036,8 @@ impl repr::vesper__warp__TimeoutOut {
 
 // `vesper_port_abi::OptionMirror<repr::ListenerWork>` has the Vesper layout of its value.
 const _: () = assert!(core::mem::size_of::<vesper_port_abi::OptionMirror<repr::ListenerWork>>() == 5 * 8 && <vesper_port_abi::OptionMirror<repr::ListenerWork> as vesper_port_abi::Mirror>::WORDS == 5);
+// `vesper_port_abi::OptionMirror<repr::RawFrame>` has the Vesper layout of its value.
+const _: () = assert!(core::mem::size_of::<vesper_port_abi::OptionMirror<repr::RawFrame>>() == 7 * 8 && <vesper_port_abi::OptionMirror<repr::RawFrame> as vesper_port_abi::Mirror>::WORDS == 7);
 // `vesper_port_abi::OptionMirror<repr::vesper__warp_2tls__delivery__BbrStats>` has the Vesper layout of its value.
 const _: () = assert!(core::mem::size_of::<vesper_port_abi::OptionMirror<repr::vesper__warp_2tls__delivery__BbrStats>>() == 10 * 8 && <vesper_port_abi::OptionMirror<repr::vesper__warp_2tls__delivery__BbrStats> as vesper_port_abi::Mirror>::WORDS == 10);
 // `vesper_port_abi::OptionMirror<vesper_port_abi::Word<ConnectionEvent>>` has the Vesper layout of its value.
@@ -9989,8 +10053,10 @@ const _: () = assert!(<ListenerSlot as Abi>::WORDS == 2);
 const _: () = assert!(<ListenerWork as Abi>::WORDS == 4);
 const _: () = assert!(<Option<ConnectionEvent> as Abi>::WORDS == 2);
 const _: () = assert!(<Option<ListenerWork> as Abi>::WORDS == 5);
+const _: () = assert!(<Option<RawFrame> as Abi>::WORDS == 7);
 const _: () = assert!(<Option<vesper__warp_2tls__delivery__BbrStats> as Abi>::WORDS == 10);
 const _: () = assert!(<Phase as Abi>::WORDS == 1);
+const _: () = assert!(<RawFrame as Abi>::WORDS == 6);
 const _: () = assert!(<Responder as Abi>::WORDS == 1);
 const _: () = assert!(<ServerSignature as Abi>::WORDS == 1);
 const _: () = assert!(<bool as Abi>::WORDS == 1);
@@ -10240,10 +10306,13 @@ unsafe extern "C" {
     fn vesper_warp_tls_quic_tls_verified_server_flight(tls: *mut u64, flight: *mut u64, anchor: *mut u64, now_secs: i64, initial_scid: *mut u64, original_dcid: *mut u64, retried: i64, retry_scid: *mut u64, fail: *mut u64) -> i64;
     fn vesper_warp_tls_quic_tls_verified_with_store(tls: *mut u64, flight: *mut u64, trust: *mut u64, now_secs: i64, initial_scid: *mut u64, original_dcid: *mut u64, retried: i64, retry_scid: *mut u64, fail: *mut u64) -> i64;
     fn vesper_warp_tls_raw_deadline(raw: *mut u64) -> i64;
+    fn vesper_warp_tls_raw_encode(dst: *mut u64, stream_id: i64, offset: i64, fin: i64, data: *mut u64, fail: *mut u64) -> i64;
     fn vesper_warp_tls_raw_event(result: *mut u64, raw: *mut u64, index: i64, fail: *mut u64) -> i64;
     fn vesper_warp_tls_raw_new(result: *mut u64, responder: *mut u64, mtu: i64, peer_delay_ns: i64, peer_exponent: i64, local_exponent: i64, initial_rtt_ns: i64, history: i64, capacity: i64, max_lead_ns: i64, now_ns: i64, fail: *mut u64) -> i64;
+    fn vesper_warp_tls_raw_next(result: *mut u64, payload: *mut u64, cursor: i64, fail: *mut u64) -> i64;
     fn vesper_warp_tls_raw_offer(raw: *mut u64, stream_id: i64, offset: i64, fin: i64, data: *mut u64, fail: *mut u64) -> i64;
     fn vesper_warp_tls_raw_open(result: *mut u64, raw: *mut u64, keys: *mut u64, packet: *mut u64, dcid: *mut u64, now_ns: i64, fail: *mut u64) -> i64;
+    fn vesper_warp_tls_raw_reply(raw: *mut u64, frames: *mut u64, fail: *mut u64) -> i64;
     fn vesper_warp_tls_raw_send(raw: *mut u64, keys: *mut u64, dcid: *mut u64, now_ns: i64, dst: *mut u64, fail: *mut u64) -> i64;
     fn vesper_warp_tls_raw_set_key_interval(raw: *mut u64, packets: i64) -> i64;
     fn vesper_warp_tls_raw_stats(result: *mut u64, raw: *mut u64, now_ns: i64) -> i64;
@@ -12866,6 +12935,20 @@ pub fn raw_deadline(raw: &RawPath) -> u64 {
     raw_ as u64
 }
 
+/// Calls `raw_encode` of the Vesper library `warp_tls` (`vesper_warp_tls_raw_encode`).
+pub fn raw_encode(dst: &mut [u8], stream_id: u64, offset: u64, fin: bool, data: &[u8]) -> Result<u64, vesper__warp__FrameErr> {
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_warp_tls_raw_encode` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| vesper_port_abi::with_slice(data, |view_data| unsafe { vesper_warp_tls_raw_encode(view_dst, stream_id as i64, offset as i64, fin as i64, view_data, fail.as_mut_ptr()) }));
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(<vesper__warp__FrameErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_warp_tls_raw_encode"),
+    }
+}
+
 /// Calls `raw_event` of the Vesper library `warp_tls` (`vesper_warp_tls_raw_event`).
 pub fn raw_event(raw: &RawPath, index: u64) -> Result<repr::vesper__warp__RecEvent, vesper__warp_2tls__recovery__RecoveryError> {
     let mut result = [0u64; 5];
@@ -12903,6 +12986,21 @@ pub fn raw_new(responder: Responder, mtu: u64, peer_delay_ns: u64, peer_exponent
         1 => Err(RawNewError::vesper__warp_2tls__space__SpaceError(<vesper__warp_2tls__space__SpaceError as Abi>::get(&fail[1..]))),
         2 => Err(RawNewError::vesper__warp_2tls__recovery__RecoveryError(<vesper__warp_2tls__recovery__RecoveryError as Abi>::get(&fail[1..]))),
         status => panic!("invalid failure status {status} from vesper_warp_tls_raw_new"),
+    }
+}
+
+/// Calls `raw_next` of the Vesper library `warp_tls` (`vesper_warp_tls_raw_next`).
+pub fn raw_next(payload: &[u8], cursor: u64) -> Result<vesper_port_abi::OptionMirror<repr::RawFrame>, vesper__warp__FrameErr> {
+    let mut result = [0u64; 7];
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_warp_tls_raw_next` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(payload, |view_payload| unsafe { vesper_warp_tls_raw_next(result.as_mut_ptr(), view_payload, cursor as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(vesper_port_abi::mirror_from_words::<vesper_port_abi::OptionMirror<repr::RawFrame>>(&result[0..])),
+        1 => Err(<vesper__warp__FrameErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_warp_tls_raw_next"),
     }
 }
 
@@ -12946,6 +13044,20 @@ pub fn raw_open(raw: &mut RawPath, keys: &mut vesper__warp_2tls__update__OneRtt,
         4 => Err(RawOpenError::vesper__warp_2tls__recovery__RecoveryError(<vesper__warp_2tls__recovery__RecoveryError as Abi>::get(&fail[1..]))),
         5 => Err(RawOpenError::vesper__warp__FrameErr(<vesper__warp__FrameErr as Abi>::get(&fail[1..]))),
         status => panic!("invalid failure status {status} from vesper_warp_tls_raw_open"),
+    }
+}
+
+/// Calls `raw_reply` of the Vesper library `warp_tls` (`vesper_warp_tls_raw_reply`).
+pub fn raw_reply(raw: &mut RawPath, frames: &[u8]) -> Result<bool, vesper__warp__FrameErr> {
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_warp_tls_raw_reply` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw_ = vesper_port_abi::with_slice(frames, |view_frames| unsafe { vesper_warp_tls_raw_reply(raw.words.as_mut_ptr(), view_frames, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(raw_ != 0),
+        1 => Err(<vesper__warp__FrameErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_warp_tls_raw_reply"),
     }
 }
 
