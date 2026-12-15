@@ -96,7 +96,7 @@ function (span: 8 functions and 7 types in 590 lines). It is regular, so it is g
 `vesper-port-harness` (it runs at the tag, next to the recorder; the glue it writes is kept
 by hand afterwards). It reads the library's `pub` structs, enums and functions from
 `crates/<name>/vesper/src/*.ves`, keeps the functions `port/binding.rs` exports, and writes
-`Loom.toml`, `BUCK` and `src/main.ves` of the replay package:
+`Loom.toml` and `src/main.ves` of the replay package (no `BUCK`: `sync-loom-files` manages only `packages/*` and the `vesper`/`port` directories of a crate, so a generated one there is stale):
 
 ```sh
 cd ../tag && cargo build -p vesper-port-harness --bin vesper-glue
@@ -159,9 +159,12 @@ and stderr. They are recorded and replayed with no per-test glue:
 2. Replay. `@vesper-test/cli` (`packages/vesper-test-cli`) makes a fresh scratch directory,
    writes the files, runs `$VESPER` there through the black box with the arguments (`$S`
    and `$R` put back, and the working directory as recorded), and requires the same status,
-   stdout and stderr. A package is a golden and four lines:
-   `replay_all($VESPER, $VESPER_REPO, include_str("data/cli.calls"), least)`
-   (`tests/cli/recorded`). A row that differs is named on stderr (`cli row 7 differs`);
+   stdout and stderr. A package is a golden and a `main` that calls
+   `replay_all($VESPER, $VESPER_REPO, include_str("data/cli.calls"), least)` and exits 0 or 1
+   (`tests/cli/recorded`). It is built into an executable, not run by `vesper test`: a unit
+   test gets no environment, file or process host in the Stage 2 test engine, and
+   `aspect acceptance test-goldens` builds and runs every package under `tests/cli/` with
+   `VESPER` and `VESPER_REPO` set. A row that differs is named on stderr (`cli row 7 differs`);
    `vesper-glue drop in out 7` removes it.
 3. Delete the Rust files and their `BUILD` entries.
 
