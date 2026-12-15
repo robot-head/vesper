@@ -834,6 +834,14 @@ aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
 ```
 
+## Chapter 1 Forge rejection for absent declarations (#7802)
+
+**Owner review requested** for the declaration requirement, evidence matrix, gap 22 and this record.
+
+`stamp_cover` proves the declaration records for each expansion in the packed fragment. `host_report` preserves them through all subsequent operations. `decoded_gate` proves that every missing policy or ceiling forces a rejection containing the corresponding violation, under the same ancestry, capacity and host collection assumptions as below. This covers an empty operation list. Fragment construction and the compiled host still need independent verification.
+
+Use the definition search commands below. The generated source matched the incomplete declaration run. The linked queue build passed 39 authority tests. `literal_without_operations_still_checks_every_expansion_declaration` exercised all four combinations of policy and ceiling presence with zero operations. Rust formatting and the Clippy driver passed. Lean 4.35.0 compiled the full module and three kernel replay requests checked all 369 Forge theorems. The dependency report covers package declarations, so it checks `absence_event` against `resolved_member` while `List.mapM_cons` belongs to the Lean standard library. Only `propext`, `Classical.choice` and `Quot.sound` occurred.
+
 ## Chapter 1 Forge gate with incomplete declarations (#7802)
 
 **Owner review requested** for the gate report description, evidence matrix, gap 22 and this record.

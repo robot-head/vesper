@@ -8631,11 +8631,9 @@ theorem delta_then {l : GraphLayout} {h : GateRows} {a b c : Words}
   obtain ⟨ys, fine, next⟩ := next
   exact ⟨xs ++ ys, fun r h => (List.mem_append.mp h).elim (well r) (fine r), by simp [first, next]⟩
 
-theorem read_delta {l : GraphLayout} {h : GateRows} {out : Words} (delta : GateDelta l h #[] out) :
-    ∃ records, readGate out.size out.toList = some records ∧ out.toList = records.flatMap GateRecord.pack ∧
-      ∀ record ∈ records, record.validFor l ∧ record.indexedBy h := by
-  obtain ⟨records, valid, emitted⟩ := delta
-  simp at emitted
+theorem read_exact {l : GraphLayout} {out : Words} {records : List GateRecord}
+    (valid : ∀ record ∈ records, record.validFor l) (emitted : out.toList = records.flatMap GateRecord.pack) :
+    readGate out.size out.toList = some records := by
   have bound : ∀ rs : List GateRecord, rs.length ≤ (rs.flatMap GateRecord.pack).length := by
     intro rs
     induction rs with
@@ -8644,32 +8642,81 @@ theorem read_delta {l : GraphLayout} {h : GateRows} {out : Words} (delta : GateD
       have pos := List.length_pos_iff.mpr (read_positive r)
       rw [List.length_cons, List.flatMap_cons, List.length_append]
       omega
-  refine ⟨records, ?_, emitted, valid⟩
   rw [emitted]
-  apply read_more (l := l) (fun r member => (valid r member).1)
+  apply read_more valid
   simpa [← emitted] using bound records
 
-theorem delta_stamps (l : GraphLayout) (h : GateRows) (rows : List ExpansionRow) (i : UInt64) (o : Words)
+theorem read_delta {l : GraphLayout} {h : GateRows} {out : Words} (delta : GateDelta l h #[] out) :
+    ∃ records, readGate out.size out.toList = some records ∧ out.toList = records.flatMap GateRecord.pack ∧
+      ∀ record ∈ records, record.validFor l ∧ record.indexedBy h := by
+  obtain ⟨records, valid, emitted⟩ := delta
+  simp at emitted
+  exact ⟨records, read_exact (fun r member => (valid r member).1) emitted, emitted, valid⟩
+
+def StampEffects (rows : List ExpansionRow) (i : UInt64) (records : List GateRecord) : Prop :=
+  ∀ (k : Nat) (row : ExpansionRow), rows[k]? = some row →
+    (row.policy = absentRow → GateRecord.missingPolicy (i + k.toUInt64) ∈ records) ∧
+    (row.ceiling = absentRow → GateRecord.missingCeiling (i + k.toUInt64) ∈ records) ∧
+    (row.policy ≠ absentRow → row.ceiling ≠ absentRow → GateRecord.stamp (i + k.toUInt64) ∈ records)
+
+theorem stamp_head (l : GraphLayout) (h : GateRows) (row : ExpansionRow) (i : UInt64) (o : Words)
+    (present : i.toNat < h.expansions.length) :
+    ∃ records : List GateRecord, (∀ r ∈ records, r.validFor l ∧ r.indexedBy h) ∧
+      (stampRow i row.policy row.ceiling o).toList = o.toList ++ records.flatMap GateRecord.pack ∧
+      StampEffects [row] i records := by
+  have resolve (records : List GateRecord) :
+      StampEffects [row] i records ↔
+      (row.policy = absentRow → GateRecord.missingPolicy i ∈ records) ∧
+      (row.ceiling = absentRow → GateRecord.missingCeiling i ∈ records) ∧
+      (row.policy ≠ absentRow → row.ceiling ≠ absentRow → GateRecord.stamp i ∈ records) := by
+    constructor
+    · intro all
+      simpa using all 0 row rfl
+    · intro one k r read
+      cases k with
+      | zero => obtain rfl := Option.some.inj read; simpa using one
+      | succ k => simp at read
+  refine ⟨if row.policy = absentRow then
+      if row.ceiling = absentRow then [.missingPolicy i, .missingCeiling i] else [.missingPolicy i]
+    else if row.ceiling = absentRow then [.missingCeiling i] else [.stamp i], ?_⟩
+  by_cases p : row.policy = absentRow <;> by_cases c : row.ceiling = absentRow
+  all_goals simp [resolve, p, c, stampRow, GateRecord.pack, GateRecord.validFor,
+    GateRecord.indexedBy, present, missingPolicyTag, missingCeilingTag, stampTag,
+    REC_MISSING_POLICY, REC_MISSING_CEILING, REC_STAMP]
+
+theorem stamp_cover (l : GraphLayout) (h : GateRows) (rows : List ExpansionRow) (i : UInt64) (o : Words)
     (capacity : h.expansions.length ≤ GATE_NONE.toNat) (room : i.toNat + rows.length ≤ h.expansions.length) :
-    GateDelta l h o (stampRows rows i o) := by
+    ∃ records : List GateRecord, (∀ r ∈ records, r.validFor l ∧ r.indexedBy h) ∧
+      (stampRows rows i o).toList = o.toList ++ records.flatMap GateRecord.pack ∧ StampEffects rows i records := by
   induction rows generalizing i o with
-  | nil => exact delta_none _ _ _
+  | nil => exact ⟨[], by simp [stampRows, StampEffects]⟩
   | cons row rest ih =>
     rw [List.length_cons] at room
     have present : i.toNat < h.expansions.length := by omega
     have live : i < GATE_NONE := by rw [UInt64.lt_iff_toNat_lt]; omega
-    rw [stampRows]
-    refine delta_then ?_ (ih _ _ (by rw [index_next live]; omega))
-    rw [stampRow]
-    split
-    · split
-      · refine delta_then (b := (o.push missingPolicyTag).push i) ?_ ?_
-        · exact delta_single (.missingPolicy i) trivial present (by simp [GateRecord.pack, missingPolicyTag, REC_MISSING_POLICY])
-        · exact delta_single (.missingCeiling i) trivial present (by simp [GateRecord.pack, missingCeilingTag, REC_MISSING_CEILING])
-      · exact delta_single (.missingPolicy i) trivial present (by simp [GateRecord.pack, missingPolicyTag, REC_MISSING_POLICY])
-    · split
-      · exact delta_single (.missingCeiling i) trivial present (by simp [GateRecord.pack, missingCeilingTag, REC_MISSING_CEILING])
-      · exact delta_single (.stamp i) trivial present (by simp [GateRecord.pack, stampTag, REC_STAMP])
+    obtain ⟨first, well, head, covers⟩ := stamp_head l h row i o present
+    obtain ⟨later, good, after, more⟩ := ih (i + 1) (stampRow i row.policy row.ceiling o)
+      (by rw [index_next live]; omega)
+    refine ⟨first ++ later, fun r m => (List.mem_append.mp m).elim (well r) (good r),
+      by simp [stampRows, after, head], ?_⟩
+    intro k r read
+    cases k with
+    | zero =>
+      obtain ⟨p, c, s⟩ := covers 0 r read
+      exact ⟨fun a => List.mem_append_left _ (p a), fun a => List.mem_append_left _ (c a),
+        fun a b => List.mem_append_left _ (s a b)⟩
+    | succ k =>
+      obtain ⟨p, c, s⟩ := more k r read
+      rw [show i + (k + 1).toUInt64 = i + 1 + k.toUInt64 by
+        rw [UInt64.add_assoc, Nat.add_comm k, Nat.toUInt64_eq, UInt64.ofNat_add]; rfl]
+      exact ⟨fun a => List.mem_append_right _ (p a), fun a => List.mem_append_right _ (c a),
+        fun a b => List.mem_append_right _ (s a b)⟩
+
+theorem delta_stamps (l : GraphLayout) (h : GateRows) (rows : List ExpansionRow) (i : UInt64) (o : Words)
+    (capacity : h.expansions.length ≤ GATE_NONE.toNat) (room : i.toNat + rows.length ≤ h.expansions.length) :
+    GateDelta l h o (stampRows rows i o) := by
+  obtain ⟨records, well, emitted, _⟩ := stamp_cover l h rows i o capacity room
+  exact ⟨records, well, emitted⟩
 
 theorem fault_size {l : GraphLayout} {out : Words} (failure : GraphFailure l out) :
     out.size < 2^64 := by
@@ -9020,7 +9067,8 @@ theorem host_report (h : HostGate α β ε μ π) (g : HostGraph α) (limits : H
     let out := runGate z graph l.words h.rows.words
     Sufficient (fun f => «fg_gate$fuel» f l.words h.rows.words) out ∧
       ∃ records, readGate out.size out.toList = some records ∧
-        out.toList = records.flatMap GateRecord.pack ∧ ∀ record ∈ records, record.validFor l ∧ record.indexedBy h.rows := by
+        out.toList = records.flatMap GateRecord.pack ∧
+        StampEffects h.rows.expansions 0 records ∧ ∀ record ∈ records, record.validFor l ∧ record.indexedBy h.rows := by
   let l := g.layout limits
   have parts := gate_segments h.rows fits
   obtain ⟨table, _⟩ := packed_operations parts
@@ -9028,13 +9076,24 @@ theorem host_report (h : HostGate α β ε μ π) (g : HostGraph α) (limits : H
   have bound : h.rows.expansions.toArray.size ≤ GATE_NONE.toNat := by
     simpa [HostGate.rows] using h.ids.room
   have inputs := host_traversal h l n parts capacity valid
-  refine ⟨traversal_ready l tab table z idx stops n inputs, read_delta ?_⟩
+  refine ⟨traversal_ready l tab table z idx stops n inputs, ?_⟩
   rw [gate_directory tab table]
   obtain ⟨addresses, total⟩ := indexed_operations parts
   rw [List.toList_toArray]
   have limit : h.rows.expansions.length ≤ GATE_NONE.toNat := by simpa using bound
-  exact delta_then (delta_stamps _ _ _ _ _ limit (by simp))
-    (delta_operations l tab bound (report_indices h g limits same) z stops n _ _ _ _ inputs addresses total)
+  obtain ⟨first, well, packed, cover⟩ := stamp_cover l h.rows h.rows.expansions 0 #[] limit (by simp)
+  obtain ⟨more, valid, after⟩ := delta_operations l tab bound (report_indices h g limits same) z stops n _
+    0 initialScratch (stampRows h.rows.expansions 0 #[]) inputs addresses total
+  have layout : (walkOperations z (searchCalls l stops n) l.words h.rows.words h.rows.addresses
+      0 initialScratch (stampRows h.rows.expansions 0 #[])).toList =
+      (first ++ more).flatMap GateRecord.pack := by simp [after, packed]
+  have checked : ∀ r ∈ first ++ more, r.validFor l ∧ r.indexedBy h.rows :=
+    fun r m => (List.mem_append.mp m).elim (well r) (valid r)
+  refine ⟨first ++ more, read_exact (fun r m => (checked r m).1) layout, layout, ?_, checked⟩
+  intro k r read
+  obtain ⟨p, c, s⟩ := cover k r read
+  exact ⟨fun a => List.mem_append_left _ (p a), fun a => List.mem_append_left _ (c a),
+    fun a b => List.mem_append_left _ (s a b)⟩
 
 theorem report_faults {l : GraphLayout} {notes : List String} (cover : NotesCover l notes)
     {records : List GateRecord} (valid : ∀ record ∈ records, record.validFor l)
@@ -9229,11 +9288,11 @@ theorem host_events (registry : Metadata h) (g : HostGraph α) (limits : HostLim
       ∃ records events, readGate out.size out.toList = some records ∧
         out.toList = records.flatMap GateRecord.pack ∧
         records.mapM (resolveRecord registry notes) = some events ∧
-        resolveGate registry notes out = some events := by
-  obtain ⟨ready, records, read, packed, well⟩ := host_report h g limits same fits z idx stops n capacity valid
+        resolveGate registry notes out = some events ∧ StampEffects h.rows.expansions 0 records := by
+  obtain ⟨ready, records, read, packed, stamps, well⟩ := host_report h g limits same fits z idx stops n capacity valid
   obtain ⟨events, resolved⟩ := resolve_list records (resolveRecord registry notes)
     (fun record member => resolve_record registry cover (well record member).1 (well record member).2)
-  exact ⟨ready, records, events, read, packed, resolved, by simp [resolveGate, read, resolved]⟩
+  exact ⟨ready, records, events, read, packed, resolved, by simp [resolveGate, read, resolved], stamps⟩
 -- The public collections expose increasing key order. Repeated insertions
 -- at one key leave the last value. A set is the identity-key case.
 structure KeyOrder (κ : Type) where
@@ -9385,6 +9444,62 @@ def decodeGate (registry : Metadata h) (notes : List String) (errors : KeyOrder 
     (ids : KeyOrder ε) (out : Words) :=
   (resolveGate registry notes out).map (collectEvents errors ids)
 
+theorem resolved_member {A B : Type} {f : A → Option B} {xs : List A} {ys : List B}
+    (resolved : xs.mapM f = some ys) {x : A} {y : B} (member : x ∈ xs) (entry : f x = some y) : y ∈ ys := by
+  induction xs generalizing ys with
+  | nil => simp at member
+  | cons head rest ih =>
+    rw [List.mapM_cons] at resolved
+    cases first : f head with
+    | none => simp [first] at resolved
+    | some v =>
+      cases later : rest.mapM f with
+      | none => simp [first, later] at resolved
+      | some tail =>
+        simp [first, later] at resolved
+        subst ys
+        rcases List.mem_cons.mp member with rfl | next
+        · rw [entry] at first
+          simp [Option.some.inj first]
+        · exact List.mem_cons_of_mem _ (ih later next)
+
+inductive MissingDeclaration (h : HostGate α β ε μ π) : HostViolation α ε μ π → Prop where
+  | policy {e : ε} (known : e ∈ h.ids.keys) (missing : (h.expansion e).macroDef ∉ h.macros.keys) :
+      MissingDeclaration h (.missingPolicy e (h.expansion e).macroDef)
+  | ceiling {e : ε} (known : e ∈ h.ids.keys) (missing : (h.expansion e).caller ∉ h.ceilings.keys) :
+      MissingDeclaration h (.missingCeiling (h.expansion e).caller)
+
+theorem absence_event {registry : Metadata h} {notes : List String} {records : List GateRecord}
+    {events : List (HostEvent α ε μ π)} (stamps : StampEffects h.rows.expansions 0 records)
+    (resolved : records.mapM (resolveRecord registry notes) = some events)
+    {v : HostViolation α ε μ π} (missing : MissingDeclaration h v) :
+    HostEvent.violations [v] ∈ events := by
+  cases missing with
+  | @policy e known absent =>
+    have read := (origin_read h known).1
+    have field : (h.row e).policy = absentRow := (search_absent _ _).mpr absent
+    have member := (stamps _ _ read).1 field
+    simp at member
+    exact resolved_member resolved member (by simp [resolveRecord, (search_hit _ _ known).2])
+  | @ceiling e known absent =>
+    have read := (origin_read h known).1
+    have field : (h.row e).ceiling = absentRow := (search_absent _ _).mpr absent
+    have member := (stamps _ _ read).2.1 field
+    simp at member
+    exact resolved_member resolved member (by simp [resolveRecord, (search_hit _ _ known).2])
+
+theorem absence_rejected {errors : KeyOrder (HostViolation α ε μ π)} {ids : KeyOrder ε}
+    {events : List (HostEvent α ε μ π)} {decision : GateDecision α ε μ π}
+    (correct : DecisionCorrect errors ids events decision) {v : HostViolation α ε μ π}
+    (member : HostEvent.violations [v] ∈ events) :
+    ∃ violations, decision = .rejected violations ∧ v ∈ violations := by
+  cases decision with
+  | accepted =>
+    have empty := correct.1 _ member
+    simp [HostEvent.errors] at empty
+  | rejected violations =>
+    exact ⟨violations, rfl, (correct.2.2.2 v).mpr ⟨_, member, by simp [HostEvent.errors]⟩⟩
+
 theorem decoded_gate (registry : Metadata h) (g : HostGraph α) (limits : HostLimits g)
     (same : h.numbering.auths = g.auths) (fits : h.rows.words.size < 2^64)
     (z : GateStops) (idx : IndexStops) (stops : WalkStops) (n : Nat)
@@ -9397,9 +9512,12 @@ theorem decoded_gate (registry : Metadata h) (g : HostGraph α) (limits : HostLi
     let out := runGate z graph l.words h.rows.words
     Sufficient (fun f => «fg_gate$fuel» f l.words h.rows.words) out ∧
       ∃ events decision, resolveGate registry notes out = some events ∧
-        decodeGate registry notes errors ids out = some decision ∧ DecisionCorrect errors ids events decision := by
-  obtain ⟨ready, _, events, _, _, _, resolved⟩ :=
+        decodeGate registry notes errors ids out = some decision ∧ DecisionCorrect errors ids events decision ∧
+        ∀ v, MissingDeclaration h v → ∃ violations, decision = .rejected violations ∧ v ∈ violations := by
+  obtain ⟨ready, _, events, _, _, mapped, resolved, stamps⟩ :=
     host_events registry g limits same fits z idx stops n capacity valid notes cover
-  exact ⟨ready, events, _, resolved, by rw [decodeGate, resolved]; rfl, collected_events errors ids events⟩
+  have correct := collected_events errors ids events
+  refine ⟨ready, events, _, resolved, by rw [decodeGate, resolved]; rfl, correct, ?_⟩
+  exact fun _ absent => absence_rejected correct (absence_event stamps mapped absent)
 
 end Vesper.ForgeCorrespondence
