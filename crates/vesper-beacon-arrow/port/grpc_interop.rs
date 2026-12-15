@@ -418,6 +418,32 @@ fn otap_batch_header_table_matches_the_stream_decoder() {
 }
 
 #[test]
+fn server_accepts_skipped_odd_stream_ids_only() {
+    const STREAM_ID: std::ops::Range<usize> = 5..9;
+    for (id, expected) in [
+        (0u32, BAD_FRAME),
+        (2, BAD_FRAME),
+        (5, OK),
+        (0x7fff_ffff, OK),
+    ] {
+        let mut server = Call::listen(MAX_MESSAGE);
+        let mut client = Call::new(MAX_MESSAGE);
+        assert_eq!(server.feed(&client.drain()), OK);
+        assert_eq!(client.feed(&server.drain()), OK);
+        assert_eq!(server.feed(&client.drain()), OK);
+        assert_eq!(client.start(HOST.as_bytes(), OTLP_LOGS_PATH.as_bytes()), OK);
+        let mut wire = client.drain();
+        wire[STREAM_ID].copy_from_slice(&id.to_be_bytes());
+        assert_eq!(server.feed(&wire), expected, "stream {id}");
+        if expected == OK {
+            assert_eq!(server.reply(), OK);
+            assert_eq!(server.finish(OK), OK);
+            assert_eq!(&server.drain()[STREAM_ID], &id.to_be_bytes());
+        }
+    }
+}
+
+#[test]
 fn opening_dynamic_entries_before_settings_ack() {
     const FRAME_HEADER: usize = 9;
     const LENGTH_BYTES: usize = 3;
