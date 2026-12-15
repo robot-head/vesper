@@ -2,6 +2,35 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 audit size and integration (#7802)
+
+**Owner review requested** for the manuscript, evidence matrix and records.
+After integrating `e629f8f34`, `bazel build //:cli_wasm //:vesper-port-builder.wasm`
+passed. The composed CLI had SHA-256
+`45e630ed069ce287e6f178483adb8cf7e3cbfffcece337192e3ca6c00b8f6f41`.
+The earlier build spanning the merge had failed to resolve the new
+callbacks module. The separate shipped build on the older snapshot was
+killed under memory pressure. Its replacement still needs verification.
+
+The Chapter 1 command on `f0ce9db65` passed direct kernel replay and failed
+the native 128 MiB input bound on ArenaCorrespondence. At `cb469bb8c`
+the lexer mask and binary entry proofs use targeted rewrites. In a focused
+Lean 4.35.0 module importing the earlier extraction, the two rewritten
+proofs compiled to 597 KiB together. Direct replay through
+`lean -j1 --run tools/proof-audit/Audit.lean REQUEST.json` checked 15,348
+constants with no macro markers and only `propext`, `Classical.choice`
+and `Quot.sound`. Dependencies included `byte_info` for the mask and
+`binary$fuel`, `invoke_postfix` and `openM` for entry. Reproduce the
+integrated proof checks with the Chapter 1 command below. Full native
+replay and publication remain open.
+
+`cargo +1.100.0 test --locked -p vesper-forge --test authority` passed
+43 tests. `aspect manuscript test` passed. The draft compiled to 340 pages
+and passed `qpdf --check`. Vesper formatting and format checks passed on
+103 files. Stage 2 lint returned partial coverage on 96 files and
+reported 2,968 diagnostics overall. Automation policy, Bazel package
+query, handwritten Rust formatting and targeted Clippy passed.
+
 ## Chapter 1 projection loop and integration (#7802)
 
 **Owner review requested** for the projection table and status updates.
