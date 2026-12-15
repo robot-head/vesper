@@ -3482,7 +3482,7 @@ pub fn audit_ddc_bootstrap_quorum(
 + *OIDC-Scoped Namespaces, Slopsquatting Quarantine, and Lila Quorum:* Unscoped names (`std/*`) belong solely to Vesper's standard platform; third-party packages require `@org/pkg` identities bound via keyless Sigstore OIDC to Rekor v2 transparency logs and TUF metadata. During `vesper add` (especially under `VESPER_AGENT_MODE=1`), Loom checks edit distance, namespace age, and trust cost, while binary cache artifacts require at least two independent `Lila` builder attestations matching the exact `BLAKE3` output digest.
 + *Content-Addressed Store (`~/.vesper/store/`) and Reflink Workspaces:* Source trees, `.vhir` interfaces, pre-saturated e-graph bundles, native `.o` archives, and `.olean` proof certificates are indexed by `BLAKE3(derivation_inputs)` and materialized into workspaces via OS copy-on-write reflinks (`clonefile` on APFS, `FICLONE` on XFS/Btrfs).
 
-Loom validates each candidate in order. When the name has already appeared, Loom reports a duplicate and replaces the earlier manifest index. `ordered_winners` proves last occurrence in the supplied order, assuming valid indices, a fresh table and matching manifest checks that change only diagnostics and pool bytes. The generated capability checker preserves the rest of the state. Its spelling scan, the name and path scans and both binary searches terminate and agree with their fuel companions.
+Loom validates each candidate in order. When the name has already appeared, Loom reports a duplicate and replaces the earlier manifest index. `validated_packages` proves last occurrence in the supplied order and correct package numbering for valid candidates and a fresh table. The generated manifest checker can append reports and bytes to the pool. It leaves the candidate and package tables unchanged. Its spelling scan, the name and path scans and both binary searches terminate and agree with their fuel companions.
 
 Given a table of manifest winners indexed by name, Loom assigns consecutive package numbers in increasing name ID order. `package_indices` verifies this scan. `package_selected` connects each package to its manifest when the table entries refer to manifests of the corresponding names.
 
@@ -15263,6 +15263,12 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [Both binary searches strictly shrink a nonempty interval. Termination and agreement hold independently of table order. Search completeness still requires sorted inputs.],
   [#_evidence("LoomCorrespondence", "quote_report", "cap_loop_total", "cap_total")],
   [Quoted reports append to the pool and diagnostic array. The generated capability checker and its companion agree and leave all other state unchanged.],
+  [#_evidence("LoomCorrespondence", "checked_systems", "checked_nested", "checked_dependencies", "checked_features")],
+  [Checking a feature returns to the next feature after processing its capabilities, dependency references, nested features and system requirements. The executable Lean blocks and fuel companions agree.],
+  [#_evidence("LoomCorrespondence", "checked_dep_caps", "checked_paths", "manifest_total")],
+  [The manifest scan terminates for all states and indices. Both generated paths agree and all fields except the pool and diagnostics are preserved.],
+  [#_evidence("LoomCorrespondence", "manifest_validates", "validated_packages")],
+  [The manifest scan discharges the checker premise of the winner proof. Valid candidates and a fresh table suffice for the selected manifest and package index correspondence.],
   [#_evidence("Exchange", "steps", "exchange", "insufficient")],
   [The generated loops preserve sequence contents under reserve and exchange both arrays on each iteration, including disjoint fields of a shared record.],
   [#_evidence("ReleaseContract", "least_closed", "ceiling_exact", "upgrade_chain", "client_transport", "distinct_brand_rejected", "table_exact", "table_transport", "ordered_extension", "layout_bounds", "field_access")],
