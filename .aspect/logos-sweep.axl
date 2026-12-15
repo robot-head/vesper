@@ -422,8 +422,10 @@ _ELF_RELOCATIONS = ["SHT_REL", "SHT_RELA"]
 # Reject unresolved relocations and select by section index: all five text
 # sections can have the same name and the same section-relative address.
 def _state_words(obj, name):
-    _require(obj["FileSummary"]["Format"] == _ARM_FORMAT, "expected little-endian AArch64 ELF")
-    label = _state_label(name)
+    return _symbol_units(obj, _state_label(name), _ARM_FORMAT, _ARM_INSTRUCTION_BYTES)
+
+def _symbol_units(obj, label, expected, width):
+    _require(obj["FileSummary"]["Format"] == expected, "expected ELF format " + expected)
     matches = [s["Symbol"] for s in obj["Symbols"] if s["Symbol"]["Name"]["Name"] == label]
     _require(len(matches) == 1, "expected one symbol " + label)
     symbol = matches[0]
@@ -438,11 +440,11 @@ def _state_words(obj, name):
     start = symbol["Value"] - section["Address"]
     size = symbol["Size"]
     _require(size > 0 and start >= 0 and start + size <= len(data) and len(data) == section["Size"], "invalid symbol range for " + label)
-    _require(symbol["Value"] % _ARM_INSTRUCTION_BYTES == 0 and size % _ARM_INSTRUCTION_BYTES == 0, "unaligned code for " + label)
+    _require(symbol["Value"] % width == 0 and size % width == 0, "unaligned code for " + label)
     words = []
-    for offset in range(start, start + size, _ARM_INSTRUCTION_BYTES):
+    for offset in range(start, start + size, width):
         value = 0
-        for byte in reversed(data[offset:offset + _ARM_INSTRUCTION_BYTES]):
+        for byte in reversed(data[offset:offset + width]):
             value = value * _BYTE_RADIX + byte
         words.append(value)
     return words
@@ -463,30 +465,117 @@ def _check_state_abi(interface):
         for param in params:
             _require(param["ty"] == _STATE_WORD and param["pointer"] == (param["pass"] == _STATE_BORROW), "incorrect word representation for " + name)
 
-def _state_elf(ctx, repository, artifact, kind):
+def _read_elf(ctx, repository, artifact, kind):
     objects = json.decode(_run(ctx, repository, ["llvm-readobj", "--elf-output-style=JSON", "--file-header", "--sections", "--section-data", "--symbols", artifact]))
     _require(len(objects) == 1 and objects[0]["ElfHeader"]["Type"].split(" ")[0] == kind, "expected one ELF " + kind)
     obj = objects[0]
     if kind == _ELF_IMAGE:
         _require(not [s for s in obj["Sections"] if s["Section"]["Type"]["Name"] in _ELF_RELOCATIONS], "unexpected image relocations")
+    return obj
+
+def _state_elf(ctx, repository, artifact, kind):
+    obj = _read_elf(ctx, repository, artifact, kind)
     return {name: _state_words(obj, name) for name in _STATE_ARGUMENTS}
 
-def _linked_state(ctx, repository, artifact):
+def _linker(ctx, repository):
     linker = ctx.std.process.which("ld.lld")
     if not linker:
         lib = _run(ctx, repository, ["rustc", "--print", "target-libdir"]).strip()
         linker = lib.rsplit("/", 1)[0] + "/bin/gcc-ld/ld.lld"
+    return linker
+
+def _linked_state(ctx, repository, artifact):
+    linker = _linker(ctx, repository)
     linked = artifact + ".elf"
     driver = artifact + ".driver.o"
     _run(ctx, repository, ["llvm-mc", "-triple", _STATE_TARGET, "-filetype=obj", _STATE_DRIVER, "-o", driver])
     _run(ctx, repository, [linker, "--gc-sections", "-e", "_start", driver, artifact, "-o", linked])
     return linked
 
+_SWITCH_SOURCE = "crates/vesper-fiber-abi/src/switch.rs"
+_SWITCH_LABEL = "vesper_fiber_switch"
+_X86_TARGET = "x86_64-unknown-linux-gnu"
+_X86_FORMAT = "elf64-x86-64"
+_X86_CONFIG = '#[cfg(target_arch = "x86_64")]'
+_ARM_CONFIG = '#[cfg(all(target_arch = "aarch64", target_os = "linux"))]'
+_ASM_START = "\nstd::arch::global_asm!(\n"
+_ARM_BODY = "macro_rules! aarch64_switch_body {\n    () => {\n        concat!(\n"
+_ARM_EXPANSION = "aarch64_switch_body!(),"
+_SWITCH_END = '    ".size ' + _SWITCH_LABEL + ', .-' + _SWITCH_LABEL + '",'
+_X86_INSTRUCTION_UNIT = 1
+
+def _unique_body(source, start, end):
+    parts = source.split(start)
+    _require(len(parts) == 2, "missing or ambiguous switch source: " + start)
+    body, close, _ = parts[1].partition(end)
+    _require(close, "missing end of fiber switch")
+    return body
+
+def _asm_literal(line):
+    _require(line.startswith('"') and line.endswith('",'), "expected literal switch instruction: " + line)
+    return json.decode(line[:-1])
+
+# Read the actual global_asm! inputs, including the macro used by both
+# AArch64 platforms. Reject unfamiliar macro forms rather than dropping them.
+def _switch_assembly(source, target):
+    arm = target == _STATE_TARGET
+    _require(arm or target == _X86_TARGET, "unknown switch target")
+    config = _ARM_CONFIG if arm else _X86_CONFIG
+    block = _unique_body(source, config + _ASM_START, _SWITCH_END)
+    lines = [] if arm else [".intel_syntax noprefix"]
+    for raw in block.splitlines():
+        line = raw.strip()
+        if arm and line == _ARM_EXPANSION:
+            body = _unique_body(source, _ARM_BODY, "        )\n")
+            lines.append("".join([_asm_literal(op.strip()) for op in body.splitlines()]))
+        else:
+            lines.append(_asm_literal(line))
+    lines.append(_asm_literal(_SWITCH_END.strip()))
+    return "\n".join(lines) + "\n"
+
+def _runtime_switch(ctx, repository, directory, archive, target, expected, width):
+    # Only the member defining the trampoline is linked. The other members
+    # need the Rust executable's C runtime and exception personality.
+    prefix = archive + "["
+    marker = "]: " + _SWITCH_LABEL + " T "
+    symbols = _run(ctx, repository, ["llvm-nm", "--defined-only", "--print-file-name", "--format=posix", archive])
+    members = [line[len(prefix):].partition(marker)[0] for line in symbols.splitlines() if line.startswith(prefix) and marker in line]
+    _require(len(members) == 1 and "/" not in members[0] and members[0].endswith(".o"), "expected one switch object in " + archive)
+    _run(ctx, repository, ["llvm-ar", "x", "--output", directory, archive, members[0]])
+    member = directory + "/" + members[0]
+    obj = _read_elf(ctx, repository, member, _ELF_OBJECT)
+    units = _symbol_units(obj, _SWITCH_LABEL, expected, width)
+    linked = directory + "/" + target + ".elf"
+    _run(ctx, repository, [_linker(ctx, repository), "--gc-sections", "-e", _SWITCH_LABEL, member, "-o", linked])
+    image = _read_elf(ctx, repository, linked, _ELF_IMAGE)
+    _require(_symbol_units(image, _SWITCH_LABEL, expected, width) == units, "linked switch bytes differ for " + target)
+    return units
+
+def _switch_image(ctx, repository, directory, target):
+    source = ctx.std.fs.read_to_string(repository + "/" + _SWITCH_SOURCE)
+    path = directory + "/" + target
+    ctx.std.fs.write(path + ".s", _switch_assembly(source, target))
+    _run(ctx, repository, ["llvm-mc", "-triple", target, "-filetype=obj", path + ".s", "-o", path + ".o"])
+    obj = _read_elf(ctx, repository, path + ".o", _ELF_OBJECT)
+    expected, width = (_ARM_FORMAT, _ARM_INSTRUCTION_BYTES) if target == _STATE_TARGET else (_X86_FORMAT, _X86_INSTRUCTION_UNIT)
+    units = _symbol_units(obj, _SWITCH_LABEL, expected, width)
+    runtime = ctx.std.env.var("VESPER_FIBER_ARTIFACTS")
+    if runtime:
+        archive = runtime + "/" + target + "/debug/libvesper_fiber_abi.rlib"
+        _require(_runtime_switch(ctx, repository, directory, archive, target, expected, width) == units, "runtime switch differs for " + target)
+        _log(ctx, "verified object and linked switch against " + archive)
+    return units
+
 STATE_FIXTURE = "tests/fixtures/lean_extract/" + _STATE_FIXTURE + ".ves"
 STATE_SCALAR_PROOF = "tests/fixtures/lean_extract/aarch64.proofs.lean"
 STATE_PROOF = "tests/fixtures/lean_extract/" + _STATE_FIXTURE + ".proofs.lean"
 _STATE_DRIVER = "tests/fixtures/lean_extract/state_driver.s"
-STATE_INPUTS = [_STATE_DRIVER, _CLIF_CAST_SOURCE, _SATURATING_SOURCE, STATE_FIXTURE, STATE_SCALAR_PROOF, STATE_PROOF]
+STATE_HELPERS = [
+    STATE_SCALAR_PROOF,
+    "tests/fixtures/lean_extract/fiber_switch.proofs.lean",
+    "tests/fixtures/lean_extract/fiber_switch_x86.proofs.lean",
+]
+STATE_INPUTS = [_STATE_DRIVER, _CLIF_CAST_SOURCE, _SATURATING_SOURCE, STATE_FIXTURE, STATE_PROOF, _SWITCH_SOURCE] + STATE_HELPERS
 
 def state_exports(ctx, repository, compiler, destination, wasmtime = None):
     root = destination + "/" + _STATE_LIBRARY
@@ -512,6 +601,8 @@ def state_exports(ctx, repository, compiler, destination, wasmtime = None):
         _run(ctx, repository, [emulator, image])
         _log(ctx, "executed the five linked AArch64 exports under " + emulator)
     code = ["def " + name + "_code : List UInt32 := " + str(words[name]) for name in _STATE_ARGUMENTS]
+    code.append("def switch_code : List UInt32 := " + str(_switch_image(ctx, repository, root, _STATE_TARGET)))
+    code.append("def switch_x86_code : List UInt8 := " + str(_switch_image(ctx, repository, root, _X86_TARGET)))
     generated = _run(ctx, repository, cli + ["emit", unit, "--emit", "lean"])
     _require(generated.strip(), "empty state extraction")
     return "\n".join([generated] + code)
@@ -532,7 +623,7 @@ def _extract(ctx, repository, compiler, destination, unanswered = _UNANSWERED, r
         code = []
         if name == _STATE_FIXTURE:
             extracted = state_exports(ctx, repository, compiler, destination)
-            code = [ctx.std.fs.read_to_string(repository + "/" + STATE_SCALAR_PROOF)]
+            code = [ctx.std.fs.read_to_string(repository + "/" + helper) for helper in STATE_HELPERS]
         else:
             answer = _emit_lean(ctx, repository, compiler, path + ".ves")
             if name in unanswered:
@@ -1172,11 +1263,22 @@ def _test_state_words():
     obj["Sections"].append({"Section": {"Type": {"Name": "SHT_RELA"}, "Info": 1}})
     _test_error(_state_words, "unresolved relocations", obj, name)
     obj["FileSummary"]["Format"] = "elf64-x86-64"
-    _test_error(_state_words, "expected little-endian AArch64", obj, name)
+    _test_error(_state_words, "expected ELF format", obj, name)
 
 def _test(ctx):
     _test_state_abi()
     _test_state_words()
+    if ctx.std.env.var("VESPER_FIBER_ARTIFACTS"):
+        directory = scratch_dir(ctx, "fiber-abi-replay-")
+        for arch in [_STATE_TARGET, _X86_TARGET]:
+            _require(_switch_image(ctx, ctx.std.env.aspect_root_dir(), directory, arch), "empty switch symbol")
+    switch = ctx.std.fs.read_to_string(ctx.std.env.aspect_root_dir() + "/" + _SWITCH_SOURCE)
+    for target in [_STATE_TARGET, _X86_TARGET]:
+        body = _switch_assembly(switch, target)
+        _require(_SWITCH_LABEL + ":" in body, "missing switch entry")
+        _test_error(_switch_assembly, "ambiguous switch", switch + switch, target)
+        _test_error(_switch_assembly, "missing end", switch.replace(_SWITCH_END, ""), target)
+    _test_error(_switch_assembly, "expected literal", switch.replace(_ARM_EXPANSION, "other!(),"), _STATE_TARGET)
     graph = {
         "A": struct(imports = ["B", "external"]),
         "B": struct(imports = ["C"]),

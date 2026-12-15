@@ -4985,6 +4985,8 @@ The direct-fiber prototype in `crates/vesper-fiber-abi` separates handler select
 
 `lean/FiberLease.lean` checks these rules for a single modeled lease. Every run preserves the worker, stack base and fiber identity. Exiting after a read requires completion of its generation. The separate escrow barrier requires one terminal completion per outstanding ticket, in any order. For partially updated state the publication proof requires a private draft and an invariant checked at commit. Cancellation preserves the published value under those premises. It cannot undo arbitrary writes made through shared references. The model assumes truthful driver completions and gives no scheduling or device progress guarantee.
 
+The two Linux switch proofs in Appendix A.1 start at the entry to `vesper_fiber_switch`. They require valid, aligned, nonoverlapping frames and a separate writable slot for the saved stack pointer. The instruction models cover the words used by the AArch64 and System V x86-64 implementations. Checking those words alone cannot establish that the scheduler supplies valid frames or that a driver has completed an operation.
+
 === 15.6 SimPulse Deterministic Simulator and vesper top Live Telemetry
 <ch-14-6>
 Because `Async`, `Scope`, `Net`, `Storage`, `Clock`, and `Cancel` are ordinary lexical effects, Pulse swaps runtime semantics by changing the top-level `handle` block.
@@ -14087,7 +14089,7 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
 #table(
   columns: (46%, 54%),
   align: (left, left),
-  inset: 7pt,
+  inset: (x: 7pt, y: 5pt),
   table.header([*Module and theorem*], [*Scope of the result*]),
   [#_matrix-citations("", "StateExports", "VesperProofs.AArch64", "increment_refines", "saturating_add_refines", "changed_instruction_refuted", chapter: 1)],
   [For every pair of input words, the decoded AArch64 exports agree with the extracted increment and saturating addition. Changing the increment instruction breaks the result.],
@@ -14139,6 +14141,10 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [Common inequalities survive joins. In bounded address space, accesses to ordered slices serialize if every byte lies in its slice and the layout fits. Wraparound can invalidate separation.],
   [#_evidence("ScopedMemory", "Workers.projection", "Workers.untouched", "Workers.schedule_independent", "Workers.joined_separation", "Workers.checked_execution", "Workers.machine_schedules", "Workers.reschedule")],
   [With checked grants and bounds, every permutation of a valid worker schedule reaches the same private states and memory, including when later requests depend on earlier reads.],
+  [#_matrix-citations("", "StateExports", "VesperProofs.FiberSwitch", "decoded_switch", "switch_refines", "changed_instruction_refuted", "short_release_refuted", "round_trip", chapter: 1)],
+  [On valid disjoint frames, the AArch64 switch saves and restores the register banks, stack pointer and floating-point environment. Exchanging control and status or releasing too little space breaks the contract.],
+  [#_matrix-citations("", "StateExports", "VesperProofs.FiberSwitchX86", "decode_switch", "accesses_safe", "switch_correct", "resume_saved", "missing_ret", "wrong_spill_detected", "missing_argument_detected", chapter: 1)],
+  [On System V x86-64 an intact saved frame supports resumption after intervening work. The switch preserves callee saves and returns the new argument. A truncated return, wrong spill or missing argument transfer is detected.],
   [#_evidence("FiberLease", "stable_lease", "publication_safe", "cancellation_preserves_publication", "reading_requires_completion", "no_resume_after_exit", "stale_completion", "repeated_completion", "barrier_exact", "barrier_ready", "complete_at", "batch_barrier")],
   [A lease persists through suspension. Cancelled runs preserve publication. The slot counter reaches zero exactly when each admitted index has a terminal result for this generation.],
 )
