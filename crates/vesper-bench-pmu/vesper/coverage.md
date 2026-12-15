@@ -1,0 +1,35 @@
+# Counter provider coverage
+
+The production consumer in `crates/vesper-tools/src/bench.rs` installs
+`CountingAllocator`, chooses a core provider and optionally opens an
+extended event set. The Vesper benchmark runner can probe Linux events.
+It does not yet replace those observers. The Rust crate still needs the
+benchmark observer traits, libc, the port ABI and the build harness.
+
+The Linux release suite has 39 tests with ignored tests enabled. The
+groups below partition that suite. Counts include hardware tests which
+accept an explicit unavailable result. They cannot establish live parity.
+
+| Rust tests | Count | Vesper comparisons and remaining work |
+| --- | ---: | --- |
+| `events::tests` | 6 | Generic encodings, format parsing and bit placement have differential tests and an ABBA measurement. Event name round trips, discovery, alias selection and unavailable reasons still need end-to-end comparisons. |
+| `delta_tests` including `windows` | 5 | Shared delta, busy, exhaustion, ownership, rejected and stale token behavior, failed reads and timing. The scoped gate compares 6,250 boundaries. |
+| `linux::tests` | 4 | Group decoding, window arithmetic and open helpers exist. Compare attribute bytes, independent read fixtures, full-width accounting and partial descriptor cleanup through the provider. |
+| `linux::authority_tests` | 3 | Session guards cover thread ownership, exhaustion and stale authority for direct counters. Perf group disable failure, poisoning and restart require injected I/O failures. |
+| `linux::extended_tests` | 6 | The two decoder and delta comparisons exercise the original read ordering and scheduling rules. Unresolvable event handling and set-bound tokens still need observer integration. |
+| `rdpmc::tests` | 4 | Metadata comparisons exercise denied, unscheduled and malformed pages, width and offset arithmetic. Window tests reject multiplexing. A live mapping or a scripted sequence is needed for the contention test. |
+| Allocation unit and integration tests | 2 | The counting allocator, thread accounting and unavailable evidence remain Rust. |
+| Provider integration tests | 4 | Perf group, extended events, RDPMC and KPC require live same-host comparisons, including typed reasons when unavailable. |
+| Compile-fail examples | 5 | Linear resources and owner checks cover part of the contract. Verify transfer rejection for PerfGroup, Snapshot, CounterDelta, RdpmcCounters and KpcCounters separately. |
+
+## Extended events
+
+The Vesper decoder accepts the kernel group header and one through eight
+value/ID pairs. It checks the full input before writing caller storage.
+For every group size the comparison rotates kernel order, checks every
+prefix including the full read, flips every individual bit and appends a
+trailing byte. Including the empty request gives 37,225 comparisons.
+The delta suite crosses 54 snapshots with each other, including zero
+counts, regressions, partial scheduling and different vector lengths.
+Both compilers matched Rust on all 2,916 combinations. Neither test
+opens a hardware counter.

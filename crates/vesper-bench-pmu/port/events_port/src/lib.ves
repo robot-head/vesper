@@ -46,6 +46,107 @@ const DECIMAL_BASE: u64 = 10;
 
 const ERR_NONE: u32 = 0;
 
+// PERF_FORMAT_GROUP with both time fields and event IDs. Linux returns
+// pairs in kernel order, which need not be the caller's event order.
+const MAX_GROUP_EVENTS: u64 = 8;
+const WORD_BYTES: u64 = 8;
+const ENABLED_AT: u64 = WORD_BYTES;
+const RUNNING_AT: u64 = 16;
+const GROUP_HEADER: u64 = 24;
+const EVENT_BYTES: u64 = 16;
+pub const GROUP_LENGTH: u32 = 1;
+pub const GROUP_METADATA: u32 = 2;
+pub const GROUP_UNKNOWN_ID: u32 = 3;
+pub const GROUP_DUPLICATE_ID: u32 = 4;
+pub const GROUP_SIZE: u32 = 5;
+
+pub copy struct GroupHeader {
+    pub status: u32,
+    pub enabled: u64,
+    pub running: u64,
+}
+
+fn group_error(status: u32) -> GroupHeader {
+    GroupHeader { status, enabled: 0, running: 0 }
+}
+
+pub fn pmu_decode_group(
+    in bytes: Slice[u8],
+    in ids: Slice[u64],
+    inout values: Slice[u64]
+) -> GroupHeader {
+    let count = ids.len();
+    if count == 0
+        || count > MAX_GROUP_EVENTS
+        || values.len() != count
+        || bytes.len() != GROUP_HEADER +% count *% EVENT_BYTES
+    {
+        return group_error(GROUP_LENGTH);
+    }
+    let enabled = bytes.try_read_u64_le(ENABLED_AT).unwrap_or(0);
+    let running = bytes.try_read_u64_le(RUNNING_AT).unwrap_or(0);
+    if bytes.try_read_u64_le(0).unwrap_or(0) != count || running > enabled {
+        return group_error(GROUP_METADATA);
+    }
+    // Validate all IDs before publishing any counts. Pack the source
+    // positions in a word, one byte per requested slot.
+    let mut seen: u64 = 0;
+    let mut order: u64 = 0;
+    for i in 0..count {
+        let at = GROUP_HEADER +% i *% EVENT_BYTES;
+        let id = bytes.try_read_u64_le(at +% WORD_BYTES).unwrap_or(0);
+        let mut slot: u64 = 0;
+        while slot < count && ids.try_get(slot) != Option::Some(id) {
+            slot = slot +% 1;
+        }
+        if slot == count {
+            return group_error(GROUP_UNKNOWN_ID);
+        }
+        let bit = wrapping_shl_u64(1, wrapping_u32(slot));
+        if (seen & bit) != 0 {
+            return group_error(GROUP_DUPLICATE_ID);
+        }
+        seen = seen | bit;
+        order = order | wrapping_shl_u64(i, wrapping_u32(slot *% PACKED_HI_SHIFT));
+    }
+    for slot in 0..count {
+        let source = wrapping_shr_u64(order, wrapping_u32(slot *% PACKED_HI_SHIFT)) & PACKED_MASK;
+        let value = bytes.try_read_u64_le(GROUP_HEADER +% source *% EVENT_BYTES).unwrap_or(0);
+        let _ = values.try_set(slot, value);
+    }
+    GroupHeader { status: ERR_NONE, enabled, running }
+}
+
+pub fn pmu_group_delta(
+    enabled_before: u64,
+    running_before: u64,
+    in before: Slice[u64],
+    enabled_after: u64,
+    running_after: u64,
+    in after: Slice[u64],
+    inout delta: Slice[u64]
+) -> u32 {
+    if enabled_after < enabled_before || running_after < running_before {
+        return REGRESSION;
+    }
+    let elapsed = enabled_after -% enabled_before;
+    if elapsed == 0 || elapsed != running_after -% running_before {
+        return NOT_SCHEDULED;
+    }
+    if before.len() != after.len() || delta.len() != before.len() {
+        return GROUP_SIZE;
+    }
+    for i in 0..before.len() {
+        if after.try_get(i).unwrap_or(0) < before.try_get(i).unwrap_or(0) {
+            return REGRESSION;
+        }
+    }
+    for i in 0..before.len() {
+        let _ = delta.try_set(i, after.try_get(i).unwrap_or(0) -% before.try_get(i).unwrap_or(0));
+    }
+    ERR_NONE
+}
+
 // Shared RDPMC and KPC observation policy. The host supplies monotonic
 // samples and stable process/thread and provider instance identifiers.
 pub const WINDOW_OK: u32 = 0;
