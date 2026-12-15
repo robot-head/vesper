@@ -236,6 +236,9 @@ fn unconnected_listener_replies_to_the_sender_on_both_address_families() {
             port::close_data_keys(&mut client);
             owners.push((owner, server));
         }
+        const ARRIVAL_NS: u64 = 1;
+        const REPLY_NS: u64 = ARRIVAL_NS + ACK_DELAY_NS;
+        let mut replies = vec![];
         for _ in peers {
             let frame = udp_receive_from(fd, &mut wire).unwrap();
             let bytes = &mut wire[..frame.size as usize];
@@ -256,9 +259,26 @@ fn unconnected_listener_replies_to_the_sender_on_both_address_families() {
             ));
             assert_eq!(frame.peer, peer);
             let mut numbers = port::receive_space_new(PacketType::OneRtt, ACK_DELAY_NS).unwrap();
-            port::receive_data(&mut numbers, keys, bytes, peers[pos], 1).unwrap();
-            assert!(port::listener_release(&mut table, owner));
+            port::receive_data(&mut numbers, keys, bytes, peers[pos], ARRIVAL_NS).unwrap();
+            port::listener_arm(&mut table, owner, REPLY_NS, false).unwrap();
+            replies.push((*owner, pos, peer));
             port::close_data_keys(keys);
+        }
+        assert_eq!(port::listener_deadline(&table), REPLY_NS);
+        assert!(
+            port::listener_poll(&mut table, REPLY_NS - 1)
+                .unwrap()
+                .get()
+                .is_none()
+        );
+        for (owner, pos, peer) in replies {
+            let turn = port::listener_poll(&mut table, REPLY_NS)
+                .unwrap()
+                .get()
+                .unwrap();
+            assert_eq!(turn.owner, owner);
+            assert!(turn.timeout.get() && !turn.ready.get());
+            assert!(port::listener_release(&mut table, &owner));
             assert_eq!(
                 udp_send_to(fd, &peer, peers[pos]).unwrap() as usize,
                 peers[pos].len()

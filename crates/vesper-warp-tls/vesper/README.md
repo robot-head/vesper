@@ -232,6 +232,22 @@ For migration create a `Route` with `quic_tls_route` after confirmation, supplyi
 
 Use `listener_new` for a bounded connection table with one fixed local ID length. Reserve alias space for all simultaneous local IDs and the original destination of each unconfirmed server connection. `listener_dispatch` parses one packet of a coalesced datagram. It identifies a connection or a candidate for Initial processing or a stateless reset. Check token validity, packet protection and admission policy before accepting a new Initial. Use `listener_register` to reserve the local ID and optionally the original destination for Initial and 0-RTT packets. Keep connection state at the returned slot and verify the epoch with `listener_live` on delayed work. Use `listener_release` after draining.
 
+Schedule multiple connections with the same listener. A preallocated
+indexed heap holds at most one wakeup per live slot. After registration
+or a change to its state, call `listener_arm` with the current deadline
+in monotonic nanoseconds and a flag indicating immediate work. Use
+`channel_deadline` during the handshake and the data path's deadline
+afterwards. Setting the deadline to `NO_DEADLINE` from the mux module
+with no immediate work cancels the wakeup. Releasing a slot also cancels it.
+
+Wait for I/O or `listener_deadline`. Call `listener_poll` with a
+nondecreasing clock to take one due connection. A wakeup can report
+both a timeout and pending work. Handle the timeout first, run a bounded
+turn, then rearm with the updated deadline. Equal wake times use FIFO
+order. An immediately rearmed slot follows the other due connections.
+While a socket is blocked, leave the timer armed and enable immediate
+work only after write readiness returns.
+
 Servers can advertise one IPv4 and one IPv6 socket with `params_with_preferred`. Pass an empty slice and port zero to omit a family. Supply a fresh CID of the listener's configured length and its reset token. The route reserves sequence 1 for this ID, counting it against the active CID limit. `route_preferred` returns the address octets and port, preferring the current address family. A zero port means no address is available. After confirmation, use `route_preferred_path` on the server to identify the address pair containing the advertised local socket. On the client this call starts path validation, even if the server disabled general migration. Both peers continue using their original path for application sends until each validates its new path.
 
 Call `listener_sync` at confirmation, after each `route_issue` before sending its announcement, and after processing a retirement. It checks for conflicts and capacity before replacing the slot's aliases. Active IDs are bounded by the negotiated limit and 16 slots per side. Use `route_migrate` on the client to start validation with a spare peer ID. Call `route_poll` before every send and on validation timer expiry. Send a nonempty result on the exact returned path. A zero length permits normal traffic with `route_destination` on the current validated path. A failed validation keeps the old path. The server distinguishes port changes from active migration using the caller's address comparison. If a new port sends too few bytes for a padded probe, the server can first validate the address with a short PATH_CHALLENGE under the amplification limit. A fresh 1200-byte challenge verifies the path MTU before the server moves traffic. Rebinding retains the congestion controller.

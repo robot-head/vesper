@@ -778,6 +778,63 @@ fn close_repeats_only_after_authenticated_input_and_peer_drains_silently() {
 const ORIGINAL_PATH: u64 = 1;
 
 #[test]
+fn listener_deadlines_match_a_stable_sort_across_rearm_and_slot_reuse() {
+    const SLOTS: usize = 257;
+    const DISTINCT: usize = 19;
+    const STRIDE: usize = 79;
+    const CANCEL_INTERVAL: usize = 13;
+    const REPLACE_INTERVAL: usize = 11;
+    const NEVER: u64 = u64::MAX;
+    const NOW: u64 = 1_000;
+    let mut table =
+        port::listener_new(SLOTS as u64, SLOTS as u64, size_of::<u64>() as u64).unwrap();
+    let mut expected = Vec::new();
+    for i in 0..SLOTS {
+        let cid = (i as u64).to_le_bytes();
+        let mut slot = port::listener_register(&mut table, &cid, &[]).unwrap();
+        // Alternate moving across several parents and several children.
+        let initial = if i.is_multiple_of(2) { 0 } else { NOW };
+        port::listener_arm(&mut table, &slot, initial, false).unwrap();
+        if i.is_multiple_of(REPLACE_INTERVAL) {
+            assert!(port::listener_release(&mut table, &slot));
+            let stale = slot;
+            slot = port::listener_register(&mut table, &cid, &[]).unwrap();
+            assert!(port::listener_arm(&mut table, &stale, 0, true).is_err());
+        }
+        if i.is_multiple_of(CANCEL_INTERVAL) {
+            port::listener_arm(&mut table, &slot, NEVER, false).unwrap();
+        } else {
+            let deadline = 1 + (i * STRIDE % DISTINCT) as u64;
+            port::listener_arm(&mut table, &slot, deadline, false).unwrap();
+            expected.push((deadline, slot));
+        }
+    }
+    expected.sort_by_key(|&(deadline, _)| deadline);
+    for &(deadline, slot) in &expected {
+        assert_eq!(port::listener_deadline(&table), deadline);
+        let work = port::listener_poll(&mut table, NOW).unwrap().get().unwrap();
+        assert_eq!(work.owner, slot);
+        assert!(work.timeout.get() && !work.ready.get());
+        // A busy connection can queue at most one extra turn.
+        port::listener_arm(&mut table, &slot, NEVER, true).unwrap();
+        port::listener_arm(&mut table, &slot, NEVER, true).unwrap();
+    }
+    for (_, slot) in expected {
+        let work = port::listener_poll(&mut table, NOW).unwrap().get().unwrap();
+        assert_eq!(work.owner, slot);
+        assert!(work.ready.get() && !work.timeout.get());
+    }
+    assert_eq!(port::listener_deadline(&table), NEVER);
+    assert!(port::listener_poll(&mut table, NOW - 1).is_err());
+    assert!(
+        port::listener_poll(&mut table, NOW)
+            .unwrap()
+            .get()
+            .is_none()
+    );
+}
+
+#[test]
 fn listener_dispatch_distinguishes_all_cid_bytes_and_rejects_stale_slots() {
     use port::DispatchAction::{DeliverPacket, ResetCandidate};
     const MAX_CID: usize = 20;
