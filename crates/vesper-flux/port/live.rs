@@ -25,12 +25,10 @@ const SHA256: &str = "SCRAM-SHA-256";
 const SHA512: &str = "SCRAM-SHA-512";
 const CREATE_VERSION: i64 = 4;
 const METADATA_VERSION: i64 = 8;
-const INIT_PRODUCER_VERSION: i64 = 1;
 const TRANSACTION_TIMEOUT_MS: i64 = 30_000;
 const TRANSACTION_COORDINATOR: i64 = 1;
 const GROUP_COORDINATOR: i64 = 0;
 const OFFSET_FETCH_VERSION: i64 = 7;
-const GROUP_REGISTRATION: i64 = -1;
 const GROUP_SESSION_MS: i64 = 30_000;
 const GROUP_REBALANCE_MS: i64 = 30_000;
 const DISCOVERY_ID: i64 = 1;
@@ -324,14 +322,16 @@ impl Connection {
     fn retry<T>(
         &mut self,
         routes: &mut Routes,
-        mut attempt: impl FnMut(&mut Self, &mut Routes) -> Result<T, client::vesper__flux_2wire__KwErr>,
+        mut attempt: impl FnMut(&mut Self, &mut Routes) -> Result<T, channel::ChannelError>,
     ) -> T {
         let deadline = Instant::now() + START_TIMEOUT;
         let mut delay = 0;
         loop {
             match attempt(self, routes) {
                 Ok(value) => return value,
-                Err(client::vesper__flux_2wire__KwErr::BrokerCode { code, .. }) => {
+                Err(channel::ChannelError::ChannelWire {
+                    error: channel::vesper__flux_2wire__KwErr::BrokerCode { code, .. },
+                }) => {
                     delay = channel::routes_retry(
                         routes,
                         false,
@@ -347,8 +347,13 @@ impl Connection {
         }
     }
 
-    fn join(&mut self, routes: &mut Routes, topic: &[u8], node: i64) -> client::Member {
-        let mut member = client::group_new(
+    fn join(
+        &mut self,
+        routes: &mut Routes,
+        topic: &[u8],
+        node: i64,
+    ) -> channel::vesper__flux_2client__Member {
+        let mut member = channel::membership_new(
             topic,
             false,
             &[],
@@ -361,22 +366,20 @@ impl Connection {
         .unwrap();
         self.retry(routes, |conn, routes| {
             assert_eq!(conn.coordinator(routes, topic, GROUP_COORDINATOR), node);
-            let mut reply = conn.call(|corr| client::group_join(&mut member, corr, CLIENT_ID));
-            let deadline = Instant::now() + START_TIMEOUT;
-            while member.as_ref().joining() {
-                assert!(Instant::now() < deadline, "member id challenge");
-                let frame =
-                    client::group_joined(&mut member, &reply, conn.channel.next_id(), CLIENT_ID)?;
-                reply = conn.call(|_| Ok::<_, wire::KwErr>(frame));
-            }
-            client::group_synced(&mut member, &reply)
+            conn.channel.join(
+                &mut member,
+                CLIENT_ID,
+                MAX_FRAME as u64,
+                START_TIMEOUT.as_millis() as u64,
+            )
         });
         assert_eq!(member.as_ref().owned().to_vec(), [0]);
-        let heartbeat = self.call(|corr| client::group_heartbeat(&member, corr, CLIENT_ID));
-        client::group_heartbeat_ack(&mut member, &heartbeat).unwrap();
+        self.channel
+            .heartbeat(&mut member, CLIENT_ID, MAX_FRAME as u64)
+            .unwrap();
         assert_eq!(
-            client::group_poll(&member, 0, None),
-            Ok(client::GroupAction::PollRecords)
+            channel::membership_poll(&member, 0, None),
+            Ok(channel::vesper__flux_2client__GroupAction::PollRecords)
         );
         member
     }
@@ -386,26 +389,25 @@ impl Connection {
         let txn = topic;
         let mut producer = self.retry(routes, |conn, routes| {
             assert_eq!(conn.coordinator(routes, txn, TRANSACTION_COORDINATOR), node);
-            let init = conn.call(|corr| {
-                wire::kw_req_init_producer(
-                    INIT_PRODUCER_VERSION,
-                    corr,
-                    CLIENT_ID,
-                    true,
-                    txn,
-                    TRANSACTION_TIMEOUT_MS,
-                )
-            });
-            client::producer_init(true, txn, &init)
+            conn.channel.init_producer(
+                true,
+                txn,
+                TRANSACTION_TIMEOUT_MS,
+                CLIENT_ID,
+                MAX_FRAME as u64,
+            )
         });
         let mut start = 0;
         for commit in [false, true] {
-            client::producer_begin(&mut producer).unwrap();
+            channel::transaction_begin(&mut producer).unwrap();
             self.retry(routes, |conn, _| {
-                let reply = conn.call(|corr| {
-                    client::producer_add_partition(&producer, corr, CLIENT_ID, topic, PARTITION)
-                });
-                client::producer_registered(&mut producer, topic, PARTITION, &reply)
+                conn.channel.register_partition(
+                    &mut producer,
+                    topic,
+                    PARTITION,
+                    CLIENT_ID,
+                    MAX_FRAME as u64,
+                )
             });
             let value: &[u8] = if commit { b"committed" } else { b"aborted" };
             let ts = std::time::SystemTime::now()
@@ -423,14 +425,28 @@ impl Connection {
             );
             raw.truncate(n as usize);
             let packed = wire::kw_gzip_encode(&raw);
-            let batch =
-                client::producer_prepare(&mut producer, topic, PARTITION, &packed, GZIP, 1, ts, ts)
-                    .unwrap();
+            let batch = channel::transaction_prepare(
+                &mut producer,
+                topic,
+                PARTITION,
+                &packed,
+                GZIP,
+                1,
+                ts,
+                ts,
+            )
+            .unwrap();
             let mut deliver = || {
-                let reply = self.call(|corr| {
-                    client::producer_deliver(&producer, corr, CLIENT_ID, topic, PARTITION, &batch)
-                });
-                client::producer_ack(&mut producer, &reply, PARTITION).unwrap()
+                self.channel
+                    .deliver(
+                        &mut producer,
+                        topic,
+                        PARTITION,
+                        &batch,
+                        CLIENT_ID,
+                        MAX_FRAME as u64,
+                    )
+                    .unwrap()
             };
             let first = deliver();
             assert!(first >= 0);
@@ -440,28 +456,23 @@ impl Connection {
             let duplicate = deliver();
             assert!(duplicate == first || duplicate == -1);
             self.retry(routes, |conn, _| {
-                let reply = conn
-                    .call(|corr| client::producer_add_offsets(&producer, corr, CLIENT_ID, topic));
-                client::producer_registered(&mut producer, topic, GROUP_REGISTRATION, &reply)
+                conn.channel
+                    .register_offsets(&mut producer, topic, CLIENT_ID, MAX_FRAME as u64)
             });
             self.retry(routes, |conn, _| {
-                let reply = conn.call(|corr| {
-                    client::group_commit(
-                        &producer,
-                        &member,
-                        corr,
-                        CLIENT_ID,
-                        topic,
-                        &[topic.len() as u64, 0],
-                        &[PARTITION, first + 1],
-                    )
-                });
-                client::producer_complete(&mut producer, &reply, true)
+                conn.channel.commit_offsets(
+                    &mut producer,
+                    &member,
+                    topic,
+                    &[topic.len() as u64, 0],
+                    &[PARTITION, first + 1],
+                    CLIENT_ID,
+                    MAX_FRAME as u64,
+                )
             });
             self.retry(routes, |conn, _| {
-                let reply =
-                    conn.call(|corr| client::producer_end(&mut producer, corr, CLIENT_ID, commit));
-                client::producer_complete(&mut producer, &reply, false)
+                conn.channel
+                    .end_transaction(&mut producer, commit, CLIENT_ID, MAX_FRAME as u64)
             });
             assert!(!producer.as_ref().active());
             let deadline = Instant::now() + START_TIMEOUT;
@@ -500,8 +511,9 @@ impl Connection {
                 }
             }
         }
-        let left = self.call(|corr| client::group_leave(&member, corr, CLIENT_ID));
-        wire::kw_resp_code(&left).unwrap();
+        self.channel
+            .leave(&member, CLIENT_ID, MAX_FRAME as u64)
+            .unwrap();
         // Read through the abort marker to a later committed batch from
         // the same producer. Hidden records and markers still advance end.
         let deadline = Instant::now() + START_TIMEOUT;
