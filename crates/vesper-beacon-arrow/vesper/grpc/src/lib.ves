@@ -891,6 +891,51 @@ pub fn exchange_poll(
     OK
 }
 
+// Drive one batch across arbitrary TLS fragments. Start with empty input.
+// Retain the same batch until OK or an error. A pending status is never
+// resubmitted, even when the peer sends only a WINDOW_UPDATE.
+pub fn exchange_step(
+    inout x: Exchange,
+    in batch: Slice[u8],
+    in plaintext: Slice[u8],
+    elapsed_ns: u64
+) -> u64 {
+    if x.retired {
+        return RECONNECT;
+    }
+    if plaintext.len() > 0 {
+        let received = exchange_feed(inout x, in plaintext);
+        if received != OK {
+            return received;
+        }
+    }
+    if x.waiting {
+        return exchange_poll(inout x, elapsed_ns);
+    }
+    if elapsed_ns >= x.timeout_ns {
+        exchange_disconnect(inout x);
+        return STATUS_TIMEOUT;
+    }
+    let result = exchange_submit(inout x, in batch);
+    if result == OK { WAIT_STATUS } else { result }
+}
+
+// Flush all frames currently permitted by the peer's flow control before
+// blocking on the next read. Keep the preface queued throughout TLS setup.
+pub fn exchange_flush(inout x: Exchange, connected: bool) -> ChunkSeq[u8] {
+    let mut wire = ChunkSeq::new[u8]();
+    if connected {
+        loop {
+            let frame = exchange_drain(inout x);
+            if frame.is_empty() {
+                break;
+            }
+            wire.extend(in frame.as_slice());
+        }
+    }
+    wire
+}
+
 pub fn exchange_retryable(in x: Exchange) -> bool {
     x.status_code == wrapping_u64(RESOURCE_EXHAUSTED)
         || x.status_code == wrapping_u64(UNAVAILABLE)

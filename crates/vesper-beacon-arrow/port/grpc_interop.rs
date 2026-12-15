@@ -79,6 +79,39 @@ const FULL: u64 = 2;
 const TIMEOUT_NS: u64 = 100;
 
 #[test]
+fn exchange_step_retains_unsent_frames_and_times_out_before_credit() {
+    use beacon_grpc::{Exchange, Service};
+    const TWO_FRAMES: usize = 32_768;
+    let mut client = Exchange::new(Service::ArrowLogs, MAX_MESSAGE, TIMEOUT_NS);
+    assert_eq!(client.configure(HOST.as_bytes(), b"identity"), OK);
+    let batch = BatchArrowRecords {
+        batch_id: BATCH_ID,
+        arrow_payloads: vec![],
+        headers: vec![0; TWO_FRAMES],
+    }
+    .encode_to_vec();
+    assert_eq!(client.step(&batch, &[], 0), WAIT_CREDIT);
+    assert!(client.flush(false).is_empty());
+    assert_eq!(client.step(&batch, &[], TIMEOUT_NS), STATUS_TIMEOUT);
+    assert!(client.flush(true).is_empty());
+    assert_eq!(client.step(&batch, &[], 0), RECONNECT);
+    assert_eq!(client.reconnect(), OK);
+
+    let mut server = Call::listen(MAX_MESSAGE);
+    assert_eq!(client.step(&batch, &[], 0), WAIT_CREDIT);
+    assert!(client.flush(false).is_empty());
+    assert_eq!(server.feed(&client.flush(true)), OK);
+    assert_eq!(client.step(&batch, &server.drain(), 1), WAIT_STATUS);
+    assert_eq!(server.feed(&client.flush(true)), OK);
+    assert!(server.next());
+    assert_eq!(server.as_ref().message().as_slice(), batch);
+    assert_eq!(client.step(&batch, &[], TIMEOUT_NS - 1), WAIT_STATUS);
+    assert!(client.flush(true).is_empty());
+    assert_eq!(client.step(&batch, &[], TIMEOUT_NS), STATUS_TIMEOUT);
+    assert_eq!(client.as_ref().batch_id(), BATCH_ID as u64);
+}
+
+#[test]
 fn exchange_correlates_and_retires_failed_streams() {
     use beacon_grpc::{Exchange, Service};
     const BAD_STATE: u64 = 1;
@@ -1214,33 +1247,16 @@ fn recover_exchange(peer: SocketAddr, der: &[u8], public: &[u8], request: &[u8])
             assert_eq!(exchange.reconnect(), OK);
         }
         let start = Instant::now();
+        let mut plaintext = Vec::new();
         loop {
-            assert!(start.elapsed() < IO_TIMEOUT);
-            if !exchange.as_ref().waiting() {
-                assert!(matches!(exchange.submit(batch), WAIT_CREDIT | OK));
+            let elapsed = start.elapsed().as_nanos().try_into().unwrap();
+            match exchange.step(batch, &plaintext, elapsed) {
+                WAIT_CREDIT | WAIT_STATUS => (),
+                OK => break,
+                error => panic!("exchange failed: {error}"),
             }
-            let mut outbound = Vec::new();
-            if channel::stream_connected(&transport) {
-                loop {
-                    let frames = exchange.drain();
-                    if frames.is_empty() {
-                        break;
-                    }
-                    outbound.extend_from_slice(&frames);
-                }
-            }
-            let plaintext = channel::stream_step(&mut transport, &outbound).unwrap();
-            if plaintext.is_empty() {
-                continue;
-            }
-            assert_eq!(exchange.feed(&plaintext), OK);
-            if exchange.as_ref().waiting() {
-                match exchange.poll(start.elapsed().as_nanos().try_into().unwrap()) {
-                    WAIT_STATUS => continue,
-                    OK => break,
-                    error => panic!("exchange failed: {error}"),
-                }
-            }
+            let outbound = exchange.flush(channel::stream_connected(&transport));
+            plaintext = channel::stream_step(&mut transport, &outbound).unwrap();
         }
         assert_eq!(exchange.as_ref().batch_id(), BATCH_ID as u64);
         assert_eq!(exchange.as_ref().status_code(), expected);
