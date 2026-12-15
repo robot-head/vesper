@@ -491,3 +491,251 @@ fn webtransport_datagrams_travel_in_quic_datagram_frames() {
     })));
     assert!(n.h3s.error().is_none() && n.h3c.error().is_none());
 }
+
+#[cfg(feature = "vesper-endpoint")]
+#[path = "support/wire.rs"]
+mod wire;
+
+#[cfg(feature = "vesper-endpoint")]
+mod interop {
+    use super::*;
+    use vesper_prism_h3::endpoint::{Cipher, ScheduledTransport, binding as tls};
+    use wire::{ALPN, CLIENT, HISTORY, MS, MTU, NAME, ORIGINAL, PKT_QUEUE, RTT_NS, Wire};
+
+    const POLLS: u64 = 2_000;
+    const MIN_LOSS_SIZE: usize = MTU / 2;
+    const REQUEST_BYTES: usize = 8_192;
+    const RESPONSE_BYTES: usize = 50_000;
+    const HOST: &str = "warp.test";
+    const PATH: &str = "/quinn";
+
+    struct Link {
+        wire: Wire,
+        peer: Peer,
+        server: bool,
+        address: SocketAddr,
+        base: Instant,
+        now: u64,
+        packet: [u8; MTU],
+    }
+
+    impl Link {
+        fn new(server: bool) -> Self {
+            let base = Instant::now();
+            let mut peer = Peer {
+                ep: endpoint((!server).then(server_config)),
+                conn: None,
+                out: vec![],
+                buf: vec![],
+            };
+            let address = if server { S_ADDR } else { C_ADDR }.parse().unwrap();
+            if server {
+                let mut config = client_config();
+                config.initial_dst_cid_provider(Arc::new(|| {
+                    quinn_proto::ConnectionId::new(ORIGINAL)
+                }));
+                peer.conn = Some(peer.ep.connect(base, config, address, HOST).unwrap());
+            }
+            Self {
+                wire: Wire::new(),
+                peer,
+                server,
+                address,
+                base,
+                now: 0,
+                packet: [0; MTU],
+            }
+        }
+
+        fn tick(&mut self) -> Instant {
+            self.now += MS;
+            self.base + Duration::from_nanos(self.now)
+        }
+
+        fn transmit(&mut self, n: usize, at: Instant) {
+            self.wire.transfer(&mut self.packet[..n], !self.server);
+            self.peer.recv(at, self.address, &self.packet[..n]);
+        }
+
+        fn establish(&mut self) -> ScheduledTransport {
+            let source = if self.server { wire::SERVER } else { CLIENT };
+            let local = wire::params(source, self.server);
+            let cipher = Cipher::Aes128Gcm;
+            let mut tls = if self.server {
+                tls::channel_listen(cipher)
+            } else {
+                tls::quic_tls_client_with_cipher(cipher, NAME, ALPN, &local, &mut vec![]).unwrap()
+            };
+            let mut path =
+                tls::channel_new(&tls, ORIGINAL, source, MTU as u64, RTT_NS, HISTORY).unwrap();
+            let mut short = vec![];
+            for _ in 0..POLLS {
+                let at = self.tick();
+                if tls::channel_deadline(&path) <= self.now {
+                    tls::channel_timeout(&mut path, self.now).unwrap();
+                }
+                for _ in 0..PKT_QUEUE {
+                    let n = tls::channel_send(&mut path, &tls, self.now, &mut self.packet).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    self.transmit(n as usize, at);
+                }
+                self.peer.drive(at);
+                for mut d in std::mem::take(&mut self.peer.out) {
+                    self.wire.transfer(&mut d, self.server);
+                    let end = tls::channel_receive(&mut path, &mut tls, &mut d, self.now).unwrap()
+                        as usize;
+                    // Quinn can coalesce 1-RTT with the final Handshake bytes.
+                    if end < d.len() {
+                        short.push(d.split_off(end));
+                    }
+                }
+                match path.as_ref().progress() {
+                    tls::Progress::AcceptClient => {
+                        let mut chain = tls::server_chain_new();
+                        assert!(tls::server_chain_add(&mut chain, SERVER_CERT).unwrap());
+                        tls::channel_accept(
+                            &mut path,
+                            &mut tls,
+                            ALPN,
+                            &local,
+                            &chain,
+                            tls::ServerSignature::EcdsaP256,
+                            SERVER_KEY,
+                        )
+                        .unwrap();
+                    }
+                    tls::Progress::VerifyServer => {
+                        tls::channel_verify(&mut path, &mut tls, TEST_CA, NOW_SECS).unwrap();
+                        break;
+                    }
+                    tls::Progress::ChannelDone => break,
+                    tls::Progress::PollHandshake => {}
+                    tls::Progress::AttachApplication => unreachable!(),
+                }
+            }
+            let mut transport =
+                ScheduledTransport::from_channel(tls, path, &local, &wire::config(), self.now)
+                    .unwrap();
+            for mut d in short {
+                transport.receive(&mut d, self.now).unwrap();
+            }
+            transport
+        }
+    }
+
+    fn request(
+        client: &mut ClientConnection,
+        t: &mut impl Transport,
+        sent: &mut Option<u64>,
+    ) -> bool {
+        client.poll(t);
+        if sent.is_none() && client.peer_settings().is_some() {
+            let req = ClientRequest {
+                method: "POST".into(),
+                body: vec![3; REQUEST_BYTES],
+                ..ClientRequest::get(HOST, PATH)
+            };
+            *sent = Some(client.send_request(t, &req).unwrap());
+        }
+        if let Some(ClientEvent::Response(r)) = client.poll_event() {
+            assert_eq!(Some(r.stream_id), *sent);
+            assert_eq!(r.head.status, 200);
+            assert_eq!(r.body, vec![7; RESPONSE_BYTES]);
+            return true;
+        }
+        false
+    }
+
+    fn respond(server: &mut ServerConnection, t: &mut impl Transport) {
+        server.poll(t);
+        if let Some(Event::Request(r)) = server.poll_event() {
+            assert_eq!(r.head.path, PATH);
+            assert_eq!(r.body, vec![3; REQUEST_BYTES]);
+            let _ = r
+                .responder
+                .respond(
+                    server,
+                    t,
+                    Response {
+                        status: 200,
+                        fields: vec![],
+                        body: vec![7; RESPONSE_BYTES],
+                    },
+                )
+                .unwrap();
+        }
+    }
+
+    fn exchange(server: bool) {
+        let mut link = Link::new(server);
+        let mut transport = link.establish();
+        let mut client = ClientConnection::new(H3Config::default());
+        let mut service = ServerConnection::new(H3Config::default());
+        let mut sent = None;
+        let mut lost = false;
+        let mut dropped_flight = false;
+        for i in 0..POLLS {
+            let at = link.tick();
+            if transport.deadline() <= link.now {
+                transport.timeout(link.now).unwrap();
+            }
+            let conn = &mut link.peer.conn.as_mut().unwrap().1;
+            assert!(!conn.is_closed(), "Quinn closed early");
+            let established = !conn.is_handshaking();
+            let mut quinn = QuinnTransport { conn, now: at };
+            let done = if server {
+                if transport.ready() {
+                    respond(&mut service, &mut transport);
+                }
+                established && request(&mut client, &mut quinn, &mut sent)
+            } else {
+                if established {
+                    respond(&mut service, &mut quinn);
+                }
+                transport.ready() && request(&mut client, &mut transport, &mut sent)
+            };
+            if done {
+                assert!(dropped_flight && lost);
+                return;
+            }
+            for _ in 0..PKT_QUEUE {
+                let n = transport.send(link.now, &mut link.packet).unwrap();
+                if n == 0 {
+                    break;
+                }
+                // Lose the first Finished or HANDSHAKE_DONE flight.
+                if i == 0 {
+                    dropped_flight = true;
+                } else {
+                    link.transmit(n, at);
+                }
+            }
+            link.peer.drive(at);
+            for mut d in std::mem::take(&mut link.peer.out) {
+                if sent.is_some() && !lost && d.len() >= MIN_LOSS_SIZE {
+                    lost = true;
+                    continue;
+                }
+                link.wire.transfer(&mut d, server);
+                transport.receive(&mut d, link.now).unwrap();
+            }
+        }
+        panic!(
+            "client {:?}, server {:?}, sent {sent:?}",
+            client.error(),
+            service.error()
+        );
+    }
+
+    #[test]
+    fn vesper_client_reaches_quinn_server_over_udp() {
+        exchange(false);
+    }
+
+    #[test]
+    fn quinn_client_reaches_vesper_server_over_udp() {
+        exchange(true);
+    }
+}

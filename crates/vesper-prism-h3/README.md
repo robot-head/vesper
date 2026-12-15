@@ -131,8 +131,10 @@ Applications already managing the handshake packet transport can use
 use loopback UDP and lose the first Initial, client Finished and
 HANDSHAKE_DONE flights. They recover using the Vesper timers and retain
 the packet state through subsequent 1-RTT traffic. Run `cargo test -p vesper-prism-h3 --features vesper-endpoint`
-or select `:endpoint_warp_prism` and `:endpoint_warp_webtransport` under
-Bazel. These cases cover Prism routing, QPACK, WebTransport streams,
+or select `:endpoint_warp_prism`, `:endpoint_warp_webtransport` and
+`:endpoint_quinn_datagrams` under Bazel. The last target connects both
+Vesper roles to a Quinn peer over UDP and checks an 8192-byte request
+and 50,000-byte response despite handshake and application packet loss. These cases cover Prism routing, QPACK, WebTransport streams,
 session close, unreliable datagrams, STOP_SENDING and repeated reuse of
 bounded stream slots. The opt-in trait path currently uses fixed connection
 IDs. Use the Vesper packet API above for multi-address routing.
