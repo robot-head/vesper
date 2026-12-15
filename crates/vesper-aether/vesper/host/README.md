@@ -200,6 +200,12 @@ and issues COPY, ZEROPAGE, CONTINUE, WAKE and UNREGISTER. It checks
 the mapped byte count for each fault and prefetch run. COPY borrows the
 Rust page or batch until the synchronous ioctl returns.
 
+`prefetch_range` tries the entire range first. On EEXIST or EAGAIN,
+it retries one granule at a time, preserving already mapped pages.
+The result counts newly populated 4 KiB pages and already present
+granules. A repeated prefetch can therefore report zero new pages.
+Both the guest helper and the Rust adapter use this path.
+
 `wait_faults` uses ppoll for both the guest helper and the Rust-owned
 server thread. It waits for the helper’s pipe to close or the server’s
 eventfd to become readable. Both paths handle pending faults before

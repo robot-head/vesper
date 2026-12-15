@@ -269,6 +269,41 @@ fn hot_set_prefetch_removes_first_touch_faults() {
 }
 
 #[test]
+fn mixed_prefetch_retries_preserve_existing_pages_and_fill_gaps() {
+    if !available("mixed_prefetch") {
+        return;
+    }
+    const PAGES: usize = 16;
+    let src = source(PAGES);
+    let copy = LazyRegion::new(PAGES).unwrap();
+    let memfd = Arc::new(SealedMemfd::from_source(&src).unwrap());
+    let Some(minor) = minor_available("mixed_prefetch", &memfd) else {
+        return;
+    };
+    // Start with a present page so that the bulk operation encounters
+    // EEXIST before it can populate any portion of the requested range.
+    let first = HotSet::new(PAGES, &[0, 3, 6]).unwrap();
+    let all = HotSet::new(PAGES, &(0..PAGES).collect::<Vec<_>>()).unwrap();
+    for (hot, fresh, raced) in [(&first, 3, 0), (&all, 13, 3), (&all, 0, 16)] {
+        let c = copy.prefetch(&src, hot).unwrap();
+        let m = minor.prefetch(hot).unwrap();
+        assert_eq!((c.prefetched, c.copied, c.raced), (fresh, fresh, raced));
+        assert_eq!((m.prefetched, m.continued, m.raced), (fresh, fresh, raced));
+    }
+    let verify = |t: &Toucher<'_>| {
+        for i in 0..PAGES {
+            let expected = src.fill(i).unwrap();
+            assert_eq!(
+                t.read_page(i).unwrap().as_ref(),
+                expected.bytes().unwrap_or(&[0; PAGE_BYTES])
+            );
+        }
+    };
+    assert_eq!(copy.serve(&src, 0, verify).unwrap().1.faults, 0);
+    assert_eq!(minor.serve(0, verify).unwrap().1.faults, 0);
+}
+
+#[test]
 fn copy_path_prefetch_for_private_lazy_regions() {
     if !available("copy_prefetch") {
         return;
