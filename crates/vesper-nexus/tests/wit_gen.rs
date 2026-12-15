@@ -1184,12 +1184,80 @@ fn wit_dependencies_resolve_later_declarations_in_stable_order() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn wit_dependency_order_follows_the_world_and_transitive_uses() {
+    let provider = "interface b { record br { x: u8 } pong: func(); }";
+    let consumer = "interface a { use b.{br}; record ar { x: br } ping: func(); }";
+    for body in [
+        format!("interface a {{ record ar {{ x: u8 }} ping: func(); }} {provider} world w {{ import b; import a; }}"),
+        format!("{consumer} {provider} world w {{ import a; }}"),
+        format!("{provider} {consumer} world w {{ import a; }}"),
+        format!("{provider} {consumer} world w {{ import a; import b; }}"),
+        format!("{consumer} interface b {{ record br {{ x: u8 }} }} world w {{ import a; }}"),
+        format!("{provider} world w {{ use b.{{br}}; export run: func(x: br); }}"),
+        format!("{provider} interface a {{ use b.{{br}}; f: func(x: br); }} world w {{ export a; }}"),
+        format!("{provider} world w {{ import b; export b; }}"),
+        "interface a { resource ar; } interface b { resource br; } world w { import b; import a; }".into(),
+        "interface a { record ar { x: u8 } } interface b { record br { x: u8 } } world w { import b; import a; }".into(),
+    ] {
+        let source = format!("package ex:a; {body}");
+        compare_port(&source, "w", &generate(&source, Some("w")).unwrap());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_dependencies_reject_interface_cycles_and_ambiguous_exports() {
+    for body in [
+        "interface a { use b.{br}; type ar = u32; }
+         interface b { use a.{ar}; type br = u32; } world w { import a; }",
+        "interface a { type t = u32; } interface b { use a.{t}; }
+         interface c { use a.{t}; use b.{t as other}; }
+         world w { export a; export c; }",
+        "interface a { type t = u32; } interface b { use a.{t}; }
+         interface c { use b.{t as other}; use a.{t}; }
+         world w { export c; export a; }",
+    ] {
+        let source = format!("package ex:a; {body}");
+        assert!(generate(&source, Some("w")).is_err(), "{source}");
+        for emit in [wit_vesper, wit_rust] {
+            assert_eq!(emit(source.as_bytes(), "w"), Err(WIT_PARSE), "{source}");
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_world_include_renames_types_without_changing_labels() {
+    for body in [
+        "record val { x: u64 } export ping: func(x: val);",
+        "type val = u64; export ping: func(x: val);",
+        "resource val; import ping: func(x: val);",
+        "record val { val: u64 } variant choice { val(val), none }
+         record wrapper { val: val, choices: option<choice> }
+         export ping: func(val: val, x: wrapper) -> val;",
+        "resource val { constructor(); value: func() -> u32; }
+         export ping: func(x: borrow<val>);",
+    ] {
+        let source = format!(
+            "package ex:a; world parent {{ {body} }}
+             world child {{ include parent with {{ val as alt }} }}
+             world w {{ include child with {{ alt as final-name }} }}"
+        );
+        for name in ["parent", "child", "w"] {
+            compare_port(&source, name, &generate(&source, Some(name)).unwrap());
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn wit_dependencies_reject_cycles_and_unknown_names() {
     for body in [
         "record item { x: item }",
         "record a { x: b } variant b { leaf, next(a) }",
         "type a = option<b>; type b = a;",
         "record a { x: missing }",
+        "type %record = u32; f: func(x: record);",
     ] {
         let source = format!("package a:b; interface i {{ {body} }} world w {{ import i; }}");
         assert!(generate(&source, None).is_err(), "{source}");
