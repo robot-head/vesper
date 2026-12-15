@@ -7,7 +7,9 @@ use @vesper/ast::{
     list_len, lit_at, none, param_at, pat_at, type_at
 };
 use @vesper/ast::lower::{fold_integer_suffix_kind};
-use @vesper/egraph::arena::{ArenaRequest};
+use @vesper/egraph::arena::{
+    ArenaPattern, ArenaRequest, BYTE_ALIGNMENT, check_arena_install, check_arena_pattern
+};
 use @vesper/egraph::tail_arena::{fuse_tail_arena};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
@@ -20,7 +22,6 @@ const U64_CODE: u8 = 3;
 const U64_NAME: Str = "u64";
 const ADD: Str = "+%";
 const LE: Str = "<=";
-const BYTE_ALIGNMENT: u64 = 1;
 const RETURN_AND_OPERATION: u64 = 2;
 const OPERATION_PATTERNS: u64 = 3;
 const RESUME_PATTERN: u64 = 2;
@@ -98,57 +99,72 @@ fn argument(in a: Ast, list: u32, i: u64) -> Option[u32] {
     Some(arg.expr)
 }
 
-fn named(in a: Ast, id: u32, name: u32) -> bool {
+fn identifier(in a: Ast, id: u32) -> Option[u32] {
     let e = expr_at(in a, id);
-    e.kind == EX_NAME && e.a == name
-}
-
-fn sum(in a: Ast, id: u32, cursor: u32, bytes: u32) -> bool {
-    let e = expr_at(in a, id);
-    e.kind == EX_BINARY
-        && a.names.symbol_eq(symbol_from_id(e.a), in ADD)
-        && named(in a, e.b, cursor)
-        && named(in a, e.c, bytes)
+    if e.kind == EX_NAME { Some(e.a) } else { None }
 }
 
 // Match the actual binders in
 //   alloc(n, p, k) => if p +% n <= limit { k(p, p +% n) } else { ... }
 // The else branch stays intact. The checked bump establishes that the
 // addition does not wrap and the test is true for this particular call.
-fn bound(in a: Ast, in types: ChunkSeq[TypeRow], clause: ClauseNode) -> Option[u64] {
+fn bound(
+    in a: Ast,
+    in types: ChunkSeq[TypeRow],
+    clause: ClauseNode,
+    label: u32,
+    field: ExprNode
+) -> Option[u64] {
     if list_len(in a, clause.pats) != OPERATION_PATTERNS {
         return None;
     }
     let n = pat_at(in a, list_at(in a, clause.pats, 0));
     let p = pat_at(in a, list_at(in a, clause.pats, 1));
     let k = pat_at(in a, list_at(in a, clause.pats, RESUME_PATTERN));
-    if n.kind != BIND
-        || p.kind != BIND
-        || k.kind != BIND
-        || n.a == p.a
-        || n.a == k.a
-        || p.a == k.a
-    {
+    if n.kind != BIND || p.kind != BIND || k.kind != BIND {
         return None;
     }
     let branch = expr_at(in a, clause.body);
+    if branch.kind != EX_IF || branch.c == none() {
+        return None;
+    }
     let test = expr_at(in a, branch.a);
-    if branch.kind != EX_IF
-        || branch.c == none()
-        || test.kind != EX_BINARY
-        || !a.names.symbol_eq(symbol_from_id(test.a), in LE)
-        || !sum(in a, test.b, p.a, n.a)
-    {
+    if test.kind != EX_BINARY {
         return None;
     }
     let resume = expr_at(in a, tail(in a, branch.b)?);
     if resume.kind != EX_CALL
-        || !named(in a, resume.a, k.a)
         || list_len(in a, resume.b) != 0
         || list_len(in a, resume.c) != RESUME_ARGUMENTS
-        || !named(in a, argument(in a, resume.c, 0)?, p.a)
-        || !sum(in a, argument(in a, resume.c, 1)?, p.a, n.a)
     {
+        return None;
+    }
+    let guard = expr_at(in a, test.b);
+    let update = expr_at(in a, argument(in a, resume.c, 1)?);
+    if guard.kind != EX_BINARY || update.kind != EX_BINARY {
+        return None;
+    }
+    let pattern = ArenaPattern {
+        label,
+        receiver: identifier(in a, field.a)?,
+        operation: field.b,
+        clause: clause.name,
+        amount: n.a,
+        position: p.a,
+        continuation: k.a,
+        le: a.names.lookup(in LE)?.id(),
+        add: a.names.lookup(in ADD)?.id(),
+        comparison: test.a,
+        guard_op: guard.a,
+        guard_left: identifier(in a, guard.b)?,
+        guard_right: identifier(in a, guard.c)?,
+        callee: identifier(in a, resume.a)?,
+        answer: identifier(in a, argument(in a, resume.c, 0)?)?,
+        update_op: update.a,
+        update_left: identifier(in a, update.b)?,
+        update_right: identifier(in a, update.c)?
+    };
+    if !check_arena_pattern(in pattern) {
         return None;
     }
     word(in a, in types, test.c)
@@ -172,20 +188,19 @@ fn request_for(in a: Ast, in types: ChunkSeq[TypeRow], id: u32) -> Option[ArenaR
         || list_len(in a, call.c) != 1
         || field.kind != EX_FIELD
         || field.c != none()
-        || !named(in a, field.a, effect.label)
         || type_code(in types, call.start, call.end) != U64_CODE
     {
         return None;
     }
     let op = a.clauses.get(idx_from_raw[ClauseNode](list_at(in a, handler.e, 1)))?;
-    if op.name != field.b || !local_allocator(in a, effect.name, op.name) {
+    if !local_allocator(in a, effect.name, op.name) {
         return None;
     }
     Some(ArenaRequest {
         handler: widen_u64(id),
         token: widen_u64(handler.b),
         cursor: word(in a, in types, handler.c)?,
-        limit: bound(in a, in types, op)?,
+        limit: bound(in a, in types, op, effect.label, field)?,
         alignment: BYTE_ALIGNMENT,
         bytes: word(in a, in types, argument(in a, call.c, 0)?)?
     })
@@ -224,6 +239,11 @@ fn specialize(inout a: Ast, in types: ChunkSeq[TypeRow], body: u32) -> Option[bo
     block.b = literal(inout a, suffix, bump.address)?;
     handler.d = a.exprs.alloc(block).raw();
     if handler.d == none() {
+        return None;
+    }
+    let address = word(in a, in types, tail(in a, handler.d)?)?;
+    let state = word(in a, in types, handler.c)?;
+    if !check_arena_install(in request, in bump, address, state) {
         return None;
     }
     // Keep the original return clause: it receives both the allocation

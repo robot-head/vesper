@@ -7,18 +7,15 @@ use self::unknown_types::{field_node, variant_node, adt_node};
 use @vesper/check-collect::{name_text, is_scalar_text};
 use @vesper/check-data::types::{TyMode, RESULT_NAME};
 use self::modes_4axis::{
-    CAPSULE, OPTION_NAME, STRING_NAME, SEQUENCE_NAME, BOX_NAME, EXTERNAL, ERASED, OWNED, RESTRICTED,
-    symbol, bound, base_type, annotation
+    CAPSULE, OPTION_NAME, STRING_NAME, SEQUENCE_NAME, BOX_NAME, EXTERNAL, OWNED, symbol, bound,
+    base_type, annotation
 };
-use self::modal_types::{conflict};
-use self::modal_transfer::{merge_facts};
+use self::modal_types::{conflict, modal_bits};
+use self::modal_transfer::{
+    INVALID_FLOOR, annotation_facts, declaration_seed, join_argument, inherit_alias, inherit_field,
+    finish_aggregate
+};
 use @vesper/check-data::names::{region_handle_name};
-
-const ALIAS_FACTS: u64 = RESTRICTED | ERASED | OWNED;
-const FIELD_FACTS: u64 = RESTRICTED | EXTERNAL | OWNED;
-// Never persisted. A nested argument violated its own annotation before
-// joining its siblings, whose restrictions may be different.
-const INVALID_FLOOR: u64 = 4096;
 
 pub fn nominal(in a: Ast, in graph: ChunkSeq[u64], name: u32) -> u64 {
     if name == none() {
@@ -69,7 +66,8 @@ pub fn field_facts(
     alias_params: u32
 ) -> u64 {
     let node = type_at(in a, base_type(in a, t));
-    let mut bits = annotation(in a, t) & (RESTRICTED | ERASED);
+    let layout = modal_bits();
+    let mut bits = annotation_facts(annotation(in a, t), layout);
     if node.kind == TYPE_NAMED {
         // Alias parameters are symbol IDs. ADT parameters are generic rows.
         for i in 0..list_len(in a, alias_params) {
@@ -101,16 +99,14 @@ pub fn field_facts(
     for i in 0..list_len(in a, args) {
         let arg = list_at(in a, args, i);
         let child = field_facts(in a, in graph, arg, generics, alias_params);
-        if conflict(child, annotation(in a, arg)) {
-            bits = bits | INVALID_FLOOR;
-        }
-        bits = bits | child;
+        bits = join_argument(bits, child, annotation(in a, arg), layout);
     }
     bits
 }
 
 pub fn graph_of(in a: Ast, inout error: Option[GateDiagnostic]) -> ChunkSeq[u64] {
     let mut graph = ChunkSeq::new[u64]();
+    let layout = modal_bits();
     for i in 0..a.m_bounds.len() {
         if let Option::Some(b) = a.bounds.at(widen_u64(u32_at(in a.m_bounds, i))) {
             if b.owner != b.param && conflict(0, bound(in a, b.owner, b.param)) {
@@ -139,8 +135,7 @@ pub fn graph_of(in a: Ast, inout error: Option[GateDiagnostic]) -> ChunkSeq[u64]
     for i in 0..a.adts.len() {
         let adt = adt_node(in a, i);
         let bits = bound(in a, adt.name, adt.name);
-        let own: u64 = if adt.mode == TyMode::Copy { 0 } else { OWNED };
-        graph.push((bits & (RESTRICTED | ERASED)) | own);
+        graph.push(declaration_seed(bits, adt.mode == TyMode::Copy, layout));
     }
     // Alias rows follow the nominal rows. Preserve the conservative
     // isolation policy for opaque aliases while propagating restrictions
@@ -167,7 +162,7 @@ pub fn graph_of(in a: Ast, inout error: Option[GateDiagnostic]) -> ChunkSeq[u64]
                     );
                     return graph;
                 }
-                let bits = merge_facts(old, inherited, ALIAS_FACTS);
+                let bits = inherit_alias(old, inherited, layout);
                 if old != bits {
                     graph.try_set(index, bits);
                     changed = true;
@@ -196,15 +191,13 @@ pub fn graph_of(in a: Ast, inout error: Option[GateDiagnostic]) -> ChunkSeq[u64]
                         );
                         return graph;
                     }
-                    bits = merge_facts(bits, field, FIELD_FACTS);
+                    bits = inherit_field(bits, field, layout);
                 }
             }
             let declared = bound(in a, adt.name, adt.name);
             // A pinned opaque leaf might be thread-affine. A pinned owner
             // with a fully known representation can be sealed.
-            if empty && (declared & MODE_PINNED_BIT) != 0 {
-                bits = bits | EXTERNAL;
-            }
+            bits = finish_aggregate(bits, declared, empty, layout);
             if conflict(bits, declared) {
                 reject_gate(
                     inout error,

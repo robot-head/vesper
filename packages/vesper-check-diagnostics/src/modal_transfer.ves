@@ -1,5 +1,83 @@
-// One monotone graph update. Alias and aggregate edges differ in which
-// facts may pass through them. Keep this kernel independently extractable.
+// The caller builds this layout from the parser's individual modality
+// bits and the checker's private tags. The transfer functions derive the
+// masks for annotations, aliases, fields and crossings here.
+pub copy struct ModalBits {
+    pinned: u64,
+    contended: u64,
+    lifo: u64,
+    portable: u64,
+    uncontended: u64,
+    unordered: u64,
+    usage: u64,
+    external: u64,
+    erased: u64,
+    owned: u64
+}
+
+// Never persisted. A nested argument violated its own annotation before
+// joining its siblings, whose restrictions may be different.
+pub const INVALID_FLOOR: u64 = 4096;
+
+fn restrictions(m: ModalBits) -> u64 {
+    m.pinned | m.contended | m.lifo
+}
+
+pub fn annotation_facts(declared: u64, m: ModalBits) -> u64 {
+    declared & (restrictions(m) | m.erased)
+}
+
+pub fn declaration_seed(declared: u64, copyable: bool, m: ModalBits) -> u64 {
+    let own: u64 = if copyable { 0 } else { m.owned };
+    annotation_facts(declared, m) | own
+}
+
 pub fn merge_facts(previous: u64, child: u64, inherited: u64) -> u64 {
     previous | (child & inherited)
+}
+
+pub fn inherit_alias(previous: u64, child: u64, m: ModalBits) -> u64 {
+    merge_facts(previous, child, restrictions(m) | m.erased | m.owned)
+}
+
+pub fn inherit_field(previous: u64, child: u64, m: ModalBits) -> u64 {
+    merge_facts(previous, child, restrictions(m) | m.external | m.owned)
+}
+
+pub fn finish_aggregate(bits: u64, declared: u64, empty: bool, m: ModalBits) -> u64 {
+    if empty && (declared & m.pinned) != 0 {
+        bits | m.external
+    } else {
+        bits
+    }
+}
+
+pub fn crossing_defaults(bits: u64, m: ModalBits) -> u64 {
+    let mut need: u64 = 0;
+    if (bits & m.pinned) == 0 {
+        need = need | m.portable;
+    }
+    if (bits & m.contended) == 0 {
+        need = need | m.uncontended;
+    }
+    if (bits & m.lifo) == 0 {
+        need = need | m.unordered;
+    }
+    need
+}
+
+pub fn crossing_conflict(actual: u64, required: u64, m: ModalBits) -> bool {
+    let both = actual | required;
+    let usage = required & m.usage;
+    (usage != 0 && (usage & (usage -% 1)) != 0)
+        || ((required & m.portable) != 0 && (both & m.pinned) != 0)
+        || ((required & m.uncontended) != 0 && (both & m.contended) != 0)
+        || ((required & m.unordered) != 0 && (both & m.lifo) != 0)
+}
+
+pub fn join_argument(previous: u64, child: u64, required: u64, m: ModalBits) -> u64 {
+    if crossing_conflict(child, required, m) {
+        previous | INVALID_FLOOR | child
+    } else {
+        previous | child
+    }
 }

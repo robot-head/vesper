@@ -618,16 +618,65 @@ def check_fiber_image(ctx, directory, path, arm):
         _require(actual == unit, "runtime switch differs at byte " + str(start))
     _log(ctx, "verified %d bytes of %s in %s at file offset %d" % (size, _SWITCH_LABEL, path, offset))
 
+_ARENA_SAMPLE = "tests/fixtures/lean_extract/arena/allocate_once.ves"
+ARENA_PROOF = "tests/fixtures/lean_extract/arena_return.proofs.lean"
+_ARENA_LIBRARY = "arena"
+_ARENA_FUNCTION = "allocate_once"
+_ARENA_LABEL = "vesper_" + _ARENA_LIBRARY + "_" + _ARENA_FUNCTION
+_ARENA_INTERFACE = "vesper.native.export-abi/1"
+_STD_IMPORT = "import «Std»"
+
+def _arena_code(ctx, repository, root, cli, target, expected, width):
+    artifact = root + "/" + target + ".o"
+    interface = artifact + ".json"
+    _run(ctx, repository, cli + ["build", "--lib", "--target", target, "--lib-name", _ARENA_LIBRARY, root, "-o", artifact, "--interface", interface])
+    api = _json(ctx, interface)
+    _require(api["abi"] == _ARENA_INTERFACE and api["library"] == _ARENA_LIBRARY, "wrong allocator ABI")
+    _require(len(api["functions"]) == 1, "expected one allocator")
+    fn = api["functions"][0]
+    _require(fn["name"] == _ARENA_FUNCTION and fn["symbol"] == _ARENA_LABEL and not fn["params"], "wrong allocator entry")
+    _require(fn["result"] == _STATE_WORD and fn["result_words"] == 1 and not fn["result_pointer"] and not fn["errors"], "allocator must return one u64")
+    obj = _read_elf(ctx, repository, artifact, _ELF_OBJECT)
+    units = _symbol_units(obj, _ARENA_LABEL, expected, width)
+    linked = artifact + ".elf"
+    _run(ctx, repository, [_linker(ctx, repository), "--gc-sections", "-e", _ARENA_LABEL, artifact, "-o", linked])
+    image = _read_elf(ctx, repository, linked, _ELF_IMAGE)
+    _require(_symbol_units(image, _ARENA_LABEL, expected, width) == units, "allocator changed at link time")
+    return units
+
+# Keep the two complete extractions in separate namespaces. The normal
+# extractor optimizes before emission, so it cannot by itself witness the
+# semantics of the original operation dispatch.
+def arena_exports(ctx, repository, compiler, destination, source, wasmtime = None):
+    root = destination + "/" + _ARENA_LIBRARY
+    unit = root + "/src/lib.ves"
+    ctx.std.fs.create_dir_all(root + "/src")
+    ctx.std.fs.write(root + "/Loom.toml", _STATE_MANIFEST.replace(_STATE_LIBRARY, _ARENA_LIBRARY))
+    ctx.std.fs.write(unit, source)
+    cli = [wasmtime, "run", "--dir", root, compiler] if wasmtime else [compiler]
+    code = []
+    for namespace, flags in [("BeforeFusion", ["--no-opt"]), ("AfterFusion", [])]:
+        generated = _run(ctx, repository, cli + ["emit", unit, "--emit", "lean"] + flags)
+        _require(generated.startswith(_STD_IMPORT + "\n"), "unexpected allocator imports")
+        code.extend(["namespace " + namespace, generated[len(_STD_IMPORT):], "end " + namespace])
+    arm = _arena_code(ctx, repository, root, cli, _STATE_TARGET, _ARM_FORMAT, _ARM_INSTRUCTION_BYTES)
+    x86 = _arena_code(ctx, repository, root, cli, _X86_TARGET, _X86_FORMAT, _X86_INSTRUCTION_UNIT)
+    code.append("def allocator_arm : List UInt32 := " + str(arm))
+    code.append("def allocator_x86 : List UInt8 := " + str(x86))
+    _require(ctx.std.fs.read_to_string(unit) == source, "allocator source changed during verification")
+    return "\n".join(code)
+
 STATE_FIXTURE = "tests/fixtures/lean_extract/" + _STATE_FIXTURE + ".ves"
 STATE_SCALAR_PROOF = "tests/fixtures/lean_extract/aarch64.proofs.lean"
 STATE_PROOF = "tests/fixtures/lean_extract/" + _STATE_FIXTURE + ".proofs.lean"
 _STATE_DRIVER = "tests/fixtures/lean_extract/state_driver.s"
 STATE_HELPERS = [
     STATE_SCALAR_PROOF,
+    ARENA_PROOF,
     "tests/fixtures/lean_extract/fiber_switch.proofs.lean",
     "tests/fixtures/lean_extract/fiber_switch_x86.proofs.lean",
 ]
-STATE_INPUTS = [_STATE_DRIVER, _CLIF_CAST_SOURCE, _SATURATING_SOURCE, STATE_FIXTURE, STATE_PROOF, _SWITCH_SOURCE] + STATE_HELPERS
+STATE_INPUTS = [_STATE_DRIVER, _CLIF_CAST_SOURCE, _SATURATING_SOURCE, STATE_FIXTURE, STATE_PROOF, _SWITCH_SOURCE, _ARENA_SAMPLE] + STATE_HELPERS
 
 def state_exports(ctx, repository, compiler, destination, wasmtime = None):
     root = destination + "/" + _STATE_LIBRARY
@@ -657,6 +706,7 @@ def state_exports(ctx, repository, compiler, destination, wasmtime = None):
     code.append("def switch_x86_code : List UInt8 := " + str(_switch_image(ctx, repository, root, _X86_TARGET)))
     generated = _run(ctx, repository, cli + ["emit", unit, "--emit", "lean"])
     _require(generated.strip(), "empty state extraction")
+    code.append(arena_exports(ctx, repository, compiler, destination, ctx.std.fs.read_to_string(repository + "/" + _ARENA_SAMPLE), wasmtime))
     return "\n".join([generated] + code)
 
 def _extract(ctx, repository, compiler, destination, unanswered = _UNANSWERED, run_copy = _run, proof_projection = False):
