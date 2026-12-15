@@ -64,16 +64,19 @@ pub async fn verify_network_target(request: NetworkRequest) -> VerificationAttem
     verify_staged(request, staged).await
 }
 
-fn start_plan(request: &NetworkRequest) -> Result<(binding::repr::FetchPlan, &Vec<u8>), TufError> {
-    let limits = &request.limits;
+fn start_plan<'a>(
+    limits: &crate::Limits,
+    previous: &'a Option<crate::Checkpoint>,
+    bootstrap: &'a Vec<u8>,
+) -> Result<(binding::repr::FetchPlan, &'a Vec<u8>), TufError> {
     crate::validate_limits(limits)?;
-    let initial_root = match &request.previous {
+    let initial_root = match previous {
         Some(checkpoint) => checkpoint
             .state
             .roots
             .last()
             .ok_or_else(|| TufError("invalid checkpoint root chain".into()))?,
-        None => &request.bootstrap_root,
+        None => bootstrap,
     };
     let plan = binding::tuf_fetch_start(
         initial_root.len() as u64,
@@ -118,11 +121,145 @@ pub(crate) fn direct_update(
     validate_base_url(&request.metadata_base_url)?;
     validate_base_url(&request.targets_base_url)?;
     validate_relative_path(&request.target_name)?;
+    run_update(
+        Update {
+            repository_id: &request.repository_id,
+            target: &request.target_name,
+            bootstrap: &request.bootstrap_root,
+            previous_checkpoint: &request.previous,
+            limits: &request.limits,
+        },
+        progress,
+        sink,
+        None,
+        |source, path, limit| {
+            let base = match source {
+                Source::Metadata => &request.metadata_base_url,
+                Source::Target => &request.targets_base_url,
+            };
+            http_get_bounded(
+                &join_url(base, path)?,
+                limit,
+                request.connect_timeout,
+                request.read_timeout,
+            )
+        },
+    )
+}
+
+enum Source {
+    Metadata,
+    Target,
+}
+
+struct LocalStage<'a> {
+    request: &'a crate::LocalRequest,
+    directory: TempDir,
+}
+
+impl LocalStage<'_> {
+    fn stage(&self, checkpoint: &crate::Checkpoint) -> Result<(), TufError> {
+        let metadata = self.directory.path().join(crate::STAGING_METADATA_DIR);
+        let targets = self.directory.path().join(crate::STAGING_TARGETS_DIR);
+        let limits = &self.request.limits;
+        let mut files = 0;
+        crate::snapshot_tree(
+            &self.request.metadata_dir,
+            &metadata,
+            limits,
+            true,
+            &mut files,
+        )?;
+        crate::snapshot_tree(
+            &self.request.targets_dir,
+            &targets,
+            limits,
+            false,
+            &mut files,
+        )?;
+        crate::preflight_metadata(&metadata, limits)?;
+        crate::reserve_checkpoint_budget(&metadata, &checkpoint.state, limits)
+    }
+
+    fn read(&self, source: Source, name: &str, limit: u64) -> Result<Option<Vec<u8>>, TufError> {
+        validate_relative_path(name)?;
+        let directory = match source {
+            Source::Metadata => crate::STAGING_METADATA_DIR,
+            Source::Target => crate::STAGING_TARGETS_DIR,
+        };
+        let path = self.directory.path().join(directory).join(name);
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut bytes = Vec::new();
+        file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return crate::fail("TUF staging exceeds limits");
+        }
+        Ok(Some(bytes))
+    }
+}
+
+/// Opt-in blocking verification against a private snapshot of both local trees.
+/// Retain the authenticated prefix even when later metadata or artifact reads fail.
+pub fn verify_local(request: &crate::LocalRequest) -> VerificationAttempt {
+    let mut checkpoint = request.previous.clone();
+    let result = (|| {
+        if !crate::valid_name(&request.target_name) {
+            return crate::fail(
+                "target name must be a supported ASCII relative path (letters, digits, /._~+@-)",
+            );
+        }
+        let stage = LocalStage {
+            request,
+            directory: tempfile::tempdir()?,
+        };
+        run_update(
+            Update {
+                repository_id: &request.repository_id,
+                target: &request.target_name,
+                bootstrap: &request.bootstrap_root,
+                previous_checkpoint: &request.previous,
+                limits: &request.limits,
+            },
+            &mut checkpoint,
+            None,
+            Some(&stage),
+            |source, path, limit| stage.read(source, path, limit),
+        )
+    })();
+    VerificationAttempt { checkpoint, result }
+}
+
+struct Update<'a> {
+    repository_id: &'a str,
+    target: &'a String,
+    bootstrap: &'a Vec<u8>,
+    previous_checkpoint: &'a Option<crate::Checkpoint>,
+    limits: &'a crate::Limits,
+}
+
+fn run_update(
+    Update {
+        repository_id,
+        target,
+        bootstrap,
+        previous_checkpoint,
+        limits,
+    }: Update<'_>,
+    progress: &mut Option<crate::Checkpoint>,
+    sink: Option<&dyn crate::ProgressSink>,
+    local: Option<&LocalStage<'_>>,
+    read: impl Fn(Source, &str, u64) -> Result<Option<Vec<u8>>, TufError>,
+) -> Result<crate::VerifiedUpdate, TufError> {
+    let get = |source, path: &[u8], limit| {
+        let name = std::str::from_utf8(path).map_err(|e| TufError(e.to_string()))?;
+        read(source, name, limit)
+    };
     let started = SystemTime::now();
-    let limits = &request.limits;
-    let (mut plan, _) = start_plan(request)?;
-    let target = &request.target_name;
-    let bootstrap = &request.bootstrap_root;
+    let (mut plan, _) = start_plan(limits, previous_checkpoint, bootstrap)?;
     let budget = [
         limits.checkpoint_bytes as u64,
         limits.root_updates as u64,
@@ -132,8 +269,7 @@ pub(crate) fn direct_update(
         limits.files as u64,
         limits.directory_depth as u64,
     ];
-    let previous = request
-        .previous
+    let previous = previous_checkpoint
         .as_ref()
         .map(crate::Checkpoint::to_json)
         .transpose()?
@@ -141,12 +277,28 @@ pub(crate) fn direct_update(
     let initial = binding::tuf_resume_root(
         bootstrap,
         &clock_text(started)?,
-        &request.repository_id,
+        repository_id,
         &previous,
         &budget,
     );
     if initial.is_empty() {
         return crate::fail("invalid trusted root or checkpoint");
+    }
+    if let Some(local) = local {
+        let wire = binding::tuf_update_progress(
+            bootstrap,
+            &[],
+            &[],
+            &clock_text(started)?,
+            repository_id,
+            &previous,
+            &budget,
+            &[],
+            &[],
+        );
+        let initial_state = crate::Checkpoint::from_json(&wire, limits)?;
+        *progress = Some(initial_state.clone());
+        local.stage(&initial_state)?;
     }
     let mut pending = Vec::new();
     let mut updates = Vec::new();
@@ -158,15 +310,6 @@ pub(crate) fn direct_update(
     let mut docs = Vec::new();
     let mut doc_ends = Vec::new();
     let mut document = Some(initial);
-    let get = |base: &Url, path: &[u8], limit| {
-        let name = std::str::from_utf8(path).map_err(|e| TufError(e.to_string()))?;
-        http_get_bounded(
-            &join_url(base, name)?,
-            limit,
-            request.connect_timeout,
-            request.read_timeout,
-        )
-    };
     let mut last_sample = started;
     let staged_bytes = loop {
         let prior = (update_ends.len(), stamp.len(), snapshot.len());
@@ -190,7 +333,7 @@ pub(crate) fn direct_update(
         );
         // The Vesper planner appends a root or fills one of the two signed
         // top-level documents. Sync its authenticated prefix before any GET.
-        if let Some(store) = sink
+        if (sink.is_some() || local.is_some())
             && prior != (update_ends.len(), stamp.len(), snapshot.len())
         {
             let now = SystemTime::now();
@@ -204,7 +347,7 @@ pub(crate) fn direct_update(
                 &stamp,
                 &snapshot,
                 &clock_text(now)?,
-                &request.repository_id,
+                repository_id,
                 &previous,
                 &budget,
                 &updates,
@@ -212,16 +355,22 @@ pub(crate) fn direct_update(
                 &mut wire,
             );
             if !wire.is_empty() {
-                store.commit(&crate::Checkpoint::from_json(&wire, limits)?)?;
+                let state = crate::Checkpoint::from_json(&wire, limits)?;
+                if let Some(store) = sink {
+                    store.commit(&state)?;
+                }
+                if local.is_some() {
+                    *progress = Some(state);
+                }
             }
             if !accepted {
                 return crate::fail("TUF metadata verification failed");
             }
         }
         match action {
-            REQUEST_METADATA => document = get(&request.metadata_base_url, &path, plan.max_bytes)?,
+            REQUEST_METADATA => document = get(Source::Metadata, &path, plan.max_bytes)?,
             REQUEST_TARGET => {
-                let bytes = get(&request.targets_base_url, &path, plan.max_bytes)?
+                let bytes = get(Source::Target, &path, plan.max_bytes)?
                     .ok_or_else(|| TufError(format!("target not found: {target}")))?;
                 break Some(bytes);
             }
@@ -237,7 +386,7 @@ pub(crate) fn direct_update(
             &stamp,
             &snapshot,
             clock,
-            &request.repository_id,
+            repository_id,
             &previous,
             &budget,
             &updates,
@@ -255,13 +404,13 @@ pub(crate) fn direct_update(
         // The offline loader preflights the graph before applying downloaded
         // metadata. Only the initial state is returned on preflight failure.
         // A durable sink has already synced each verified prefix independently.
-        if sink.is_none() {
+        if sink.is_none() && local.is_none() {
             let wire = binding::tuf_update_progress(
                 bootstrap,
                 &[],
                 &[],
                 &sample,
-                &request.repository_id,
+                repository_id,
                 &previous,
                 &budget,
                 &[],
@@ -285,7 +434,7 @@ pub(crate) fn direct_update(
             &stamp,
             &snapshot,
             &sample,
-            &request.repository_id,
+            repository_id,
             &previous,
             &budget,
             &updates,
@@ -302,9 +451,9 @@ pub(crate) fn direct_update(
         if path.is_empty() {
             return crate::fail("TUF target authorization failed");
         }
-        let response = get(&request.targets_base_url, &path, plan.target_limit);
-        if !matches!(response, Ok(Some(_))) {
-            *progress = request.previous.clone();
+        let response = get(Source::Target, &path, plan.target_limit);
+        if local.is_none() && !matches!(response, Ok(Some(_))) {
+            *progress = previous_checkpoint.clone();
         }
         response?.ok_or_else(|| TufError(format!("target not found: {target}")))?
     };
@@ -318,7 +467,7 @@ pub(crate) fn direct_update(
         &stamp,
         &snapshot,
         &verified_at,
-        &request.repository_id,
+        repository_id,
         &previous,
         &budget,
         &updates,
@@ -374,7 +523,7 @@ fn stage_network_repository(request: &NetworkRequest) -> Result<StagedRepository
     fs::create_dir_all(&targets_dir).map_err(|e| TufError(format!("create targets dir: {e}")))?;
 
     let limits = &request.limits;
-    let (mut plan, initial_root) = start_plan(request)?;
+    let (mut plan, initial_root) = start_plan(limits, &request.previous, &request.bootstrap_root)?;
     let mut document = Some(initial_root.clone());
     let mut pending = Vec::new();
     let deferred = loop {

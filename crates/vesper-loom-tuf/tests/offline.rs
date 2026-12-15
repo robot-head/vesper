@@ -386,6 +386,11 @@ async fn empty_artifact_still_returns_authenticated_metadata() {
         assert!(update.bytes.is_empty());
         assert_eq!(update.sha256, digest(b""));
         assert_eq!(update.custom["loom"]["package"], "@example/pkg");
+        let local = vesper_loom_tuf::network::vesper::verify_local(&fixture.request(None))
+            .result
+            .unwrap();
+        assert_eq!(local.bytes, update.bytes);
+        assert_eq!(local.custom, update.custom);
     }
 }
 
@@ -860,7 +865,7 @@ async fn real_delegated_target_roundtrips_checkpoint_and_owned_bytes() {
     assert_eq!(verified.length, PAYLOAD.len() as u64);
     assert_eq!(verified.checkpoint.root_version().unwrap(), 1);
     assert_eq!(verified.custom["loom"]["package"], "@example/pkg");
-    compare_progress(&fixture, None, &verified.checkpoint);
+    compare_progress(&fixture, None, &verified.checkpoint, true);
     let checkpoint =
         Checkpoint::from_json(&verified.checkpoint.to_json().unwrap(), &Limits::default()).unwrap();
     fs::write(
@@ -874,6 +879,43 @@ async fn real_delegated_target_roundtrips_checkpoint_and_owned_bytes() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn local_vesper_reuses_authenticated_roots_and_checks_both_trees() {
+    use vesper_loom_tuf::network::vesper::verify_local;
+    let fixture = Fixture::new(Spec {
+        rotated: true,
+        ..Spec::default()
+    })
+    .await;
+    let reference = verify_target(fixture.request(None)).await.unwrap();
+    let update = verify_local(&fixture.request(None)).result.unwrap();
+    assert_eq!(update.bytes, reference.bytes);
+    assert_eq!(update.metadata.root, reference.metadata.root);
+    assert_eq!(update.metadata.timestamp, reference.metadata.timestamp);
+    assert_eq!(update.metadata.snapshot, reference.metadata.snapshot);
+    assert_eq!(update.metadata.roles, reference.metadata.roles);
+    assert_eq!(update.custom, reference.custom);
+    let request = fixture.request(Some(update.checkpoint));
+    fs::remove_file(request.metadata_dir.join("2.root.json")).unwrap();
+    assert_eq!(
+        verify_local(&request).result.unwrap().bytes,
+        reference.bytes
+    );
+    let extra = request.metadata_dir.join("unexpected.txt");
+    fs::write(&extra, b"{}").unwrap();
+    let attempt = verify_local(&request);
+    assert_eq!(
+        attempt.result.unwrap_err().to_string(),
+        "metadata contains a non-JSON file"
+    );
+    assert_eq!(attempt.checkpoint.unwrap().root_version().unwrap(), 2);
+    fs::remove_file(extra).unwrap();
+    fs::write(request.targets_dir.join(&request.target_name), b"damaged").unwrap();
+    let attempt = verify_local(&request);
+    assert!(attempt.result.is_err());
+    assert_eq!(attempt.checkpoint.unwrap().root_version().unwrap(), 2);
 }
 
 #[tokio::test]
@@ -1764,7 +1806,21 @@ fn version_two() -> Spec {
     }
 }
 
-fn compare_progress(fixture: &Fixture, previous: Option<&Checkpoint>, checkpoint: &Checkpoint) {
+fn compare_progress(
+    fixture: &Fixture,
+    previous: Option<&Checkpoint>,
+    checkpoint: &Checkpoint,
+    success: bool,
+) {
+    let attempt =
+        vesper_loom_tuf::network::vesper::verify_local(&fixture.request(previous.cloned()));
+    assert_eq!(attempt.result.is_ok(), success);
+    let state = |value: &Checkpoint| {
+        let mut wire: Value = serde_json::from_slice(&value.to_json().unwrap()).unwrap();
+        wire["state"].as_object_mut().unwrap().remove("verified_at");
+        wire["state"].take()
+    };
+    assert_eq!(state(&attempt.checkpoint.unwrap()), state(checkpoint));
     let request = fixture.request(None);
     let dir = request.metadata_dir;
     let expected = checkpoint.to_json().unwrap();
@@ -1809,7 +1865,7 @@ async fn attempt_retains_root_advancement_when_timestamp_fails() {
     let attempt = verify_target_attempt(newer.request(None)).await;
     assert!(attempt.result.is_err());
     let checkpoint = attempt.checkpoint.expect("authenticated root progression");
-    compare_progress(&newer, None, &checkpoint);
+    compare_progress(&newer, None, &checkpoint, false);
     assert_eq!(checkpoint.root_version().unwrap(), 2);
     let wire: Value = serde_json::from_slice(&checkpoint.to_json().unwrap()).unwrap();
     assert_eq!(wire["state"]["schema_version"], 2);
@@ -1851,7 +1907,7 @@ async fn attempt_retains_timestamp_and_snapshot_pin_when_snapshot_body_fails() {
     let attempt = verify_target_attempt(newer.request(Some(previous.clone()))).await;
     assert!(attempt.result.is_err());
     let checkpoint = attempt.checkpoint.unwrap();
-    compare_progress(&newer, Some(&previous), &checkpoint);
+    compare_progress(&newer, Some(&previous), &checkpoint, false);
     let wire: Value = serde_json::from_slice(&checkpoint.to_json().unwrap()).unwrap();
     assert_eq!(wire["state"]["timestamp_version"], 2);
     assert_eq!(wire["state"]["snapshot_version"], 2);
@@ -1905,7 +1961,7 @@ async fn attempt_retains_snapshot_role_floors_when_delegation_or_target_fails() 
         let attempt = verify_target_attempt(newer.request(Some(previous.clone()))).await;
         assert!(attempt.result.is_err());
         let checkpoint = attempt.checkpoint.unwrap();
-        compare_progress(&newer, Some(&previous), &checkpoint);
+        compare_progress(&newer, Some(&previous), &checkpoint, false);
         let wire: Value = serde_json::from_slice(&checkpoint.to_json().unwrap()).unwrap();
         assert_eq!(wire["state"]["timestamp_version"], 2);
         assert_eq!(wire["state"]["snapshot_version"], 2);
@@ -2316,7 +2372,10 @@ async fn exact_metadata_lengths_reject_larger_signed_pins_and_retain_error_progr
                     .unwrap(),
                 PAYLOAD
             );
-            let attempt = verify_target_attempt(fixture.request(Some(previous))).await;
+            let request = fixture.request(Some(previous));
+            let candidate = vesper_loom_tuf::network::vesper::verify_local(&request);
+            assert!(candidate.result.is_err());
+            let attempt = verify_target_attempt(request).await;
             let error = attempt.result.unwrap_err().to_string();
             let role = match which {
                 0 => "snapshot.json",
@@ -2329,6 +2388,19 @@ async fn exact_metadata_lengths_reject_larger_signed_pins_and_retain_error_progr
             );
             let checkpoint = attempt.checkpoint.unwrap();
             let wire: Value = serde_json::from_slice(&checkpoint.to_json().unwrap()).unwrap();
+            let local: Value =
+                serde_json::from_slice(&candidate.checkpoint.unwrap().to_json().unwrap()).unwrap();
+            for field in [
+                "roots",
+                "timestamp_version",
+                "snapshot_version",
+                "role_versions",
+            ] {
+                assert_eq!(
+                    local["state"][field], wire["state"][field],
+                    "{consistent} {role} {field}"
+                );
+            }
             assert_eq!(wire["state"]["timestamp_version"], 2);
             assert_eq!(wire["state"]["snapshot_version"], 2);
             assert_eq!(

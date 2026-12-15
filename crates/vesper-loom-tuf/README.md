@@ -12,6 +12,13 @@ filename and the final artifact check. The host supplies TCP and system
 clock samples. Vesper formats the samples and checks the signed timestamps.
 Rust adapts the authenticated custom metadata to the public API.
 
+`network::vesper::verify_local(&request)` accepts a borrowed `LocalRequest`.
+It uses the same Vesper update plan against a private copy of the local
+metadata and target directories. The host still snapshots both trees,
+preflights all files and reserves checkpoint space. This includes unrelated
+files. The opt-in path bypasses the Tough repository loader. It returns
+progress to the caller and does not persist it.
+
 Persist the returned checkpoint even when the result is an error. On Unix,
 `updater::update_network_direct` uses a locked store and syncs authenticated
 root, timestamp and snapshot progress before the next request. A storage
