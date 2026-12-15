@@ -57,6 +57,7 @@ const SERVER_NAME: u64 = 0;
 const SUPPORTED_GROUPS: u64 = 10;
 const SIGNATURE_ALGORITHMS: u64 = 13;
 const ALPN: u64 = 16;
+const PADDING: u64 = 21;
 const PRE_SHARED_KEY: u64 = 41;
 const EARLY_DATA: u64 = 42;
 const PSK_MODES: u64 = 45;
@@ -933,6 +934,7 @@ fn parse_name(in msg: Slice[u8], data: Cursor) -> ChunkSeq[u8] eff [Fail[WireErr
 fn parse_shares(
     in msg: Slice[u8],
     data: Cursor,
+    preferred: u64,
     inout selected: u64
 ) -> ChunkSeq[u8] eff [Fail[WireError]] {
     let mut list = contents(in msg, data, U16_BYTES);
@@ -946,14 +948,11 @@ fn parse_shares(
         let len = share_size(group, false);
         if len > 0 {
             legal(remaining(key) == len);
-            if selected == 0 || group == X25519 {
+            if group == preferred || (preferred == 0 && (selected == 0 || group == X25519)) {
                 selected = group;
                 share = bytes(in msg, key);
             }
         }
-    }
-    if selected == 0 {
-        Fail::raise(WireError::NoCommonAlgorithm);
     }
     share
 }
@@ -1043,6 +1042,35 @@ pub fn parse_client_hello_for(
     in alpn: Slice[u8],
     scheme: u64
 ) -> ClientHello eff [Fail[WireError]] {
+    parse_offer(cipher, in msg, in alpn, scheme, 0, false)
+}
+
+fn missing_share(
+    in msg: Slice[u8],
+    offered_groups: Cursor,
+    preferred: u64
+) -> u64 eff [Fail[WireError]] {
+    let mut groups = offered_groups;
+    while groups.at < groups.end {
+        let group = read(in msg, inout groups, U16_BYTES);
+        if share_size(group, false) != 0 && (preferred == 0 || preferred == group) {
+            return group;
+        }
+    }
+    Fail::raise(WireError::NoCommonAlgorithm)
+}
+
+// A server allowed to request one new share receives an empty share
+// with a mutually supported group. The regular parser still requires
+// a complete share in the first flight.
+pub fn parse_offer(
+    cipher: Cipher,
+    in msg: Slice[u8],
+    in alpn: Slice[u8],
+    scheme: u64,
+    preferred: u64,
+    allow_retry: bool
+) -> ClientHello eff [Fail[WireError]] {
     legal(signature_supported(scheme));
     let mut c = hello_body(in msg, CLIENT_HELLO);
     let suites = vector(in msg, inout c, U16_BYTES);
@@ -1066,6 +1094,7 @@ pub fn parse_client_hello_for(
     };
     let mut versions = false;
     let mut groups = all(in "".as_bytes());
+    let mut shares_present = false;
     let mut signatures = false;
     let mut protocol = false;
     let mut transport = false;
@@ -1084,7 +1113,8 @@ pub fn parse_client_hello_for(
             offered(in msg, contents(in msg, data, U16_BYTES), scheme);
             signatures = true;
         } else if id == KEY_SHARE {
-            hello.share = parse_shares(in msg, data, inout hello.group);
+            shares_present = true;
+            hello.share = parse_shares(in msg, data, preferred, inout hello.group);
         } else if id == ALPN {
             check_alpn(in msg, data, in alpn, false);
             protocol = true;
@@ -1111,7 +1141,13 @@ pub fn parse_client_hello_for(
         }
     }
     legal(!hello.early || hello.identity.len() > 0);
-    require(versions && groups.end > 0 && signatures && transport && hello.share.len() > 0);
+    require(versions && groups.end > 0 && signatures && transport && shares_present);
+    if hello.share.try_get(0) == Option::None {
+        if !allow_retry {
+            Fail::raise(WireError::NoCommonAlgorithm);
+        }
+        hello.group = missing_share(in msg, groups, preferred);
+    }
     offered(in msg, groups, hello.group);
     if !protocol {
         Fail::raise(WireError::NoApplicationProtocol);
@@ -1139,6 +1175,107 @@ pub struct RetryRequest {
     group: u64,
     cipher: Cipher,
     cookie: ChunkSeq[u8]
+}
+
+fn append64(inout dst: ChunkSeq[u8], piece: u64) {
+    dword(inout dst, piece >> (U32_BYTES *% OCTET_BITS));
+    dword(inout dst, piece);
+}
+
+pub fn retry_message(cipher: Cipher, group: u64) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    legal(share_size(group, false) != 0);
+    let mut dst = start_message(SERVER_HELLO);
+    word(inout dst, LEGACY_VERSION);
+    append64(inout dst, HRR_FIRST);
+    append64(inout dst, HRR_SECOND);
+    append64(inout dst, HRR_THIRD);
+    append64(inout dst, HRR_LAST);
+    dst.push(wrapping_u8(QUIC_SESSION_ID_LEN));
+    word(inout dst, suite_id(cipher));
+    dst.push(NULL_COMPRESSION);
+    let extensions = begin16(inout dst);
+    word(inout dst, SUPPORTED_VERSIONS);
+    word(inout dst, U16_BYTES);
+    word(inout dst, TLS13);
+    word(inout dst, KEY_SHARE);
+    word(inout dst, U16_BYTES);
+    word(inout dst, group);
+    end16(inout dst, extensions);
+    end_message(inout dst);
+    dst
+}
+
+// RFC 8446 §4.1.4. Preserve the original random, suites, compression
+// and all immutable extensions. A second offer can change padding,
+// remove early_data, replace the key share and update PSK ages/binders.
+fn stable_fields(in msg: Slice[u8], group: u64) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    let (_, list) = client_vectors(in msg);
+    let mut extensions = list;
+    let mut fields = ChunkSeq::new[u8]();
+    fields.extend(in msg[(HEADER_LEN)..list.at -% U16_BYTES]);
+    while extensions.at < extensions.end {
+        let start = extensions.at;
+        let kind = read(in msg, inout extensions, U16_BYTES);
+        let data = vector(in msg, inout extensions, U16_BYTES);
+        if kind == KEY_SHARE {
+            if group != 0 {
+                let mut shares = contents(in msg, data, U16_BYTES);
+                legal(read(in msg, inout shares, U16_BYTES) == group);
+                let _ = vector(in msg, inout shares, U16_BYTES);
+                done(shares);
+            }
+            word(inout fields, KEY_SHARE);
+        } else if kind == PADDING {
+            for at in data.at..data.end {
+                legal(msg.try_get(at) == Option::Some(0));
+            }
+        } else if kind == EARLY_DATA {
+            legal(group == 0);
+        } else if kind == COOKIE {
+            Fail::raise(WireError::UnsupportedExtension);
+        } else if kind != PRE_SHARED_KEY {
+            fields.extend(in msg[start..extensions.at]);
+        }
+    }
+    fields
+}
+
+fn psk_ids(in msg: Slice[u8]) -> Cursor eff [Fail[WireError]] {
+    let (_, list) = client_vectors(in msg);
+    let mut extensions = list;
+    while extensions.at < extensions.end {
+        let kind = read(in msg, inout extensions, U16_BYTES);
+        let mut ext = vector(in msg, inout extensions, U16_BYTES);
+        if kind == PRE_SHARED_KEY {
+            return vector(in msg, inout ext, U16_BYTES);
+        }
+    }
+    Cursor { at: 0, end: 0 }
+}
+
+pub fn check_second(in first: Slice[u8], in second: Slice[u8], group: u64) eff [Fail[WireError]] {
+    legal(group != 0);
+    let original = stable_fields(in first, 0);
+    let current = stable_fields(in second, group);
+    legal(original.as_slice().eq(in current.as_slice()));
+    // A client can drop incompatible PSKs, but cannot introduce a new
+    // identity or reorder identities from the original offer.
+    let mut old = psk_ids(in first);
+    let mut offered_ids = psk_ids(in second);
+    while offered_ids.at < offered_ids.end {
+        let next = vector(in second, inout offered_ids, U16_BYTES);
+        let _ = read(in second, inout offered_ids, U32_BYTES);
+        let mut matched = false;
+        while old.at < old.end {
+            let candidate = vector(in first, inout old, U16_BYTES);
+            let _ = read(in first, inout old, U32_BYTES);
+            if first[candidate.at..candidate.end].eq(in second[next.at..next.end]) {
+                matched = true;
+                break;
+            }
+        }
+        legal(matched);
+    }
 }
 
 pub fn is_retry(in msg: Slice[u8]) -> bool {
@@ -1557,6 +1694,87 @@ test {
         } with {
             return value => value,
             raise(err, _) => err == WireError::UnsupportedExtension,
+        }
+    }
+
+    fn changed(in first: Slice[u8], in second: Slice[u8], group: u64) -> bool {
+        handle Fail[WireError] in {
+            check_second(in first, in second, group);
+            false
+        } with {
+            return value => value,
+            raise(_, _) => true,
+        }
+    }
+
+    fn test_server_retry_preserves_client_offer() -> bool {
+        let alpn = "h3".as_bytes();
+        let group = SECP256R1;
+        let cipher = Cipher::Aes128Gcm;
+        handle Fail[WireError] in {
+            let first = client_hello(
+                in "random 0123456789012345678901234".as_bytes(),
+                in "share 01234567890123456789012345".as_bytes(),
+                in "example.com".as_bytes(),
+                in alpn,
+                in "\x0f\x00".as_bytes()
+            );
+            let offer = parse_offer(cipher, in first.as_slice(), in alpn, ED25519, group, true);
+            let message = retry_message(cipher, offer.group);
+            let request = parse_retry(in message.as_slice(), in first.as_slice());
+            let mut share = ChunkSeq::new[u8]();
+            share.resize(share_size(group, false), 0);
+            let mut second = second_offer(in first.as_slice(), in request, in share.as_slice(), 0);
+            check_second(in first.as_slice(), in second.as_slice(), group);
+            let parsed = parse_offer(cipher, in second.as_slice(), in alpn, ED25519, group, false);
+            second.try_set(HELLO_RANDOM_AT, 0);
+            offer.group == group
+                && offer.share.try_get(0) == Option::None
+                && parsed.group == group
+                && parsed.share.as_slice().eq(in share.as_slice())
+                && changed(in first.as_slice(), in second.as_slice(), group)
+                && changed(in first.as_slice(), in first.as_slice(), group)
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_server_retry_empty_share_list() -> bool {
+        let alpn = "h3".as_bytes();
+        let cipher = Cipher::Aes128Gcm;
+        handle Fail[WireError] in {
+            let first = client_hello(
+                in "random 0123456789012345678901234".as_bytes(),
+                in "share 01234567890123456789012345".as_bytes(),
+                in "example.com".as_bytes(),
+                in alpn,
+                in "\x0f\x00".as_bytes()
+            );
+            let (_, list) = client_vectors(in first.as_slice());
+            let mut extensions = list;
+            let mut empty = ChunkSeq::new[u8]();
+            empty.extend(in first[0..list.at -% U16_BYTES]);
+            let start = begin16(inout empty);
+            while extensions.at < extensions.end {
+                let at = extensions.at;
+                let kind = read(in first.as_slice(), inout extensions, U16_BYTES);
+                let _ = vector(in first.as_slice(), inout extensions, U16_BYTES);
+                if kind == KEY_SHARE {
+                    word(inout empty, KEY_SHARE);
+                    word(inout empty, U16_BYTES);
+                    word(inout empty, 0);
+                } else {
+                    empty.extend(in first[at..extensions.at]);
+                }
+            }
+            end16(inout empty, start);
+            end_message(inout empty);
+            let offer = parse_offer(cipher, in empty.as_slice(), in alpn, ED25519, 0, true);
+            share_size(offer.group, false) > 0 && offer.share.try_get(0) == Option::None
+        } with {
+            return value => value,
+            raise(_, _) => false,
         }
     }
 

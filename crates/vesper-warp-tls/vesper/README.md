@@ -6,7 +6,7 @@
 
 This package exchanges TLS 1.3 handshake messages on QUIC v1 CRYPTO streams. The client sends an initial X25519 key share and defaults to AES-128-GCM with SHA-256. Select AES-256-GCM with SHA-384 or ChaCha20-Poly1305 with SHA-256 using `quic_tls_client_with_cipher` or `quic_tls_server_with_cipher`. Pass the same suite to `crypto_path_with_cipher` and `receive_space_with_cipher`. Initial packets always use AES-128-GCM.
 
-The server accepts X25519, secp256r1, secp384r1 and X25519MLKEM768 shares in the first ClientHello. It requires a usable share and cannot initiate a retry. The client supports a single TLS HelloRetryRequest, including cookie-only retries. To handle it, call `wire::is_retry` on the received Initial CRYPTO message before `quic_tls_server_hello`. On a retry, call `retry::begin` with the elapsed milliseconds since sending the first ClientHello. Send its second ClientHello at the next CRYPTO offset, retaining the Initial keys. Consume the linear `RetryKey` with `retry::finish` when ServerHello arrives or `retry::abandon` if the connection fails. Close the failed connection with `quic_tls_close`. A retry updates the resumption binder, disables 0-RTT and returns queued early stream data to the 1-RTT sender after confirmation. QUIC Retry uses the separate `crypto_path_retry` API.
+The server accepts X25519, secp256r1, secp384r1 and X25519MLKEM768 shares. The low-level single-flight API requires a usable first share. The channel scheduler can request a new share. The client supports a single TLS HelloRetryRequest, including cookie-only retries. To handle it, call `wire::is_retry` on the received Initial CRYPTO message before `quic_tls_server_hello`. On a retry, call `retry::begin` with the elapsed milliseconds since sending the first ClientHello. Send its second ClientHello at the next CRYPTO offset, retaining the Initial keys. Consume the linear `RetryKey` with `retry::finish` when ServerHello arrives or `retry::abandon` if the connection fails. Close the failed connection with `quic_tls_close`. A retry updates the resumption binder, disables 0-RTT and returns queued early stream data to the 1-RTT sender after confirmation. QUIC Retry uses the separate `crypto_path_retry` API.
 
 To negotiate a list create `preferences_new()`, then call `preferences_cipher` and `preferences_protocol` in order of preference. Add at least one of each. The list accepts 4096 encoded ALPN bytes. Use `quic_tls_negotiate_client` or `quic_tls_negotiate_server`. The server picks its first mutually supported suite and protocol. On the client read the selected cipher after processing ServerHello, then call `crypto_path_select` before the first Handshake send. Construct the Handshake receive space with this cipher. Read the selected ALPN after processing the authenticated server flight.
 
@@ -100,8 +100,17 @@ Hosts using export ABI v4 can instead drive the client with
 and call `ecdh_clear` on teardown. The host stores only the opaque
 NIST private key across calls because the ABI cannot export a linear
 extern field inside a key owner. The remaining retry state belongs to
-the Vesper channel. The server still needs a usable first key share.
-Use the low-level CRYPTO path for 0-RTT.
+the Vesper channel.
+
+On the server, `channel_accept` and `channel_negotiate` request a
+new share if the client supports a common group but supplied no usable
+share. Use `channel_group` before receiving the first packet to restrict
+selection to one group. A queued retry returns to `PollHandshake` without
+installing handshake keys. At the next `AcceptClient`, repeat the same
+selection procedure, including the ticket lookup. The retry transcript
+contains the synthetic message hash. The server rejects changes to the
+original parameters and verifies the updated binder before consuming a
+ticket. Use the low-level CRYPTO path for 0-RTT.
 
 ## QUIC v1 transport
 

@@ -583,8 +583,11 @@ mod interop {
             };
             let mut path =
                 tls::channel_new(&tls, ORIGINAL, source, MTU as u64, RTT_NS, HISTORY).unwrap();
+            if self.server && expect_retry {
+                tls::channel_group(&mut path, tls::KeyGroup::Secp384r1).unwrap();
+            }
             let mut short = vec![];
-            let mut lost_second_hello = false;
+            let mut lost_retry_flight = false;
             for _ in 0..POLLS {
                 let at = self.tick();
                 if tls::channel_deadline(&path) <= self.now {
@@ -595,8 +598,8 @@ mod interop {
                     if n == 0 {
                         break;
                     }
-                    if expect_retry && !lost_second_hello && path.as_ref().retry_offset() != 0 {
-                        lost_second_hello = true;
+                    if expect_retry && !lost_retry_flight && path.as_ref().retry_offset() != 0 {
+                        lost_retry_flight = true;
                         continue;
                     }
                     self.transmit(n as usize, at);
@@ -643,7 +646,7 @@ mod interop {
                 }
             }
             assert_eq!(path.as_ref().retry_offset() > 0, expect_retry);
-            assert_eq!(lost_second_hello, expect_retry);
+            assert_eq!(lost_retry_flight, expect_retry);
             let mut transport =
                 ScheduledTransport::from_channel(tls, path, &local, &wire::config(), self.now)
                     .unwrap();
@@ -782,6 +785,11 @@ mod interop {
             let mut ticket = first.take_ticket(ISSUED_MS).unwrap();
             exchange(false, Some(config), Some(&mut ticket), true);
         }
+    }
+
+    #[test]
+    fn vesper_server_requests_a_different_quinn_key_share() {
+        exchange(true, None, None, true);
     }
 
     #[test]

@@ -120,7 +120,10 @@ trait results and erases the keys on drop.
    Service `channel_timeout` at `channel_deadline`. At `AcceptClient` call
    `channel_accept` with the certificate chain and signing key, or
    `channel_negotiate` to select the server's first supported cipher and
-   ALPN from its preferences. At `VerifyServer` call `channel_verify` with a trusted root and Unix time.
+   ALPN from its preferences. A server requesting a new key share
+   returns to `AcceptClient` when the second ClientHello arrives. Repeat
+   the ticket lookup and negotiation then. At `VerifyServer` call
+   `channel_verify` with a trusted root and Unix time.
 3. At `AttachApplication` on the client or `ChannelDone` on the server, call
    `ScheduledTransport::from_channel` with the TLS state, channel, exact
    local parameter bytes, `EndpointConfig` and monotonic time in nanoseconds.
@@ -137,6 +140,8 @@ cannot export a struct that owns it. Vesper processes the retry, updates
 the binder and transcript, and schedules the second ClientHello.
 The Quinn test requests P-256, P-384 and X25519MLKEM768 in fresh and
 resumed handshakes, dropping the first packet of the second ClientHello.
+The reverse exchange checks the Vesper server's `channel_group` policy
+against a Quinn client, dropping the first HelloRetryRequest.
 
 For server address validation, call `binding::admit_initial` on the
 first complete UDP datagram. Supply a dedicated 32-byte random key,

@@ -27,6 +27,7 @@ pub use self::crypto_path::{
     crypto_path_with_cipher, crypto_path_select
 };
 use self::recovery::RecoveryError;
+use self::channel::{Channel, Progress, ChannelError};
 pub use self::packet::{plain_packet, short_packet, stream_packet};
 pub use self::space::{
     ack_frame, ack_sent, ack_delivered, boundary, receive_space_new, receive_space_with_cipher,
@@ -955,6 +956,17 @@ pub copy enum ServerSignature {
 }
 
 // Ed25519 uses a raw seed. All other algorithms take DER PKCS #8.
+fn server_scheme(signature: ServerSignature) -> u64 {
+    match signature {
+        ServerSignature::Ed25519 => ED25519,
+        ServerSignature::EcdsaP256 => self::wire::ECDSA_P256,
+        ServerSignature::EcdsaP384 => self::wire::ECDSA_P384,
+        ServerSignature::RsaPssSha256 => self::wire::RSA_PSS_SHA256,
+        ServerSignature::RsaPssSha384 => self::wire::RSA_PSS_SHA384,
+        ServerSignature::RsaPssSha512 => self::wire::RSA_PSS_SHA512,
+    }
+}
+
 pub fn quic_tls_server_with_chain(
     cipher: Cipher,
     in hello: Slice[u8],
@@ -977,14 +989,7 @@ pub fn quic_tls_server_with_chain(
         Fail::raise(HandshakeError::OversizeFlight);
     }
     let _ = params_decode(in params, true);
-    let scheme = match signature {
-        ServerSignature::Ed25519 => ED25519,
-        ServerSignature::EcdsaP256 => self::wire::ECDSA_P256,
-        ServerSignature::EcdsaP384 => self::wire::ECDSA_P384,
-        ServerSignature::RsaPssSha256 => self::wire::RSA_PSS_SHA256,
-        ServerSignature::RsaPssSha384 => self::wire::RSA_PSS_SHA384,
-        ServerSignature::RsaPssSha512 => self::wire::RSA_PSS_SHA512,
-    };
+    let scheme = server_scheme(signature);
     let peer = parse_client_hello_for(cipher, in hello, in alpn, scheme);
     let session = session_new();
     answer_client(
@@ -1001,6 +1006,204 @@ pub fn quic_tls_server_with_chain(
         inout initial,
         inout flight
     )
+}
+
+fn server_offer(
+    in c: Channel,
+    cipher: Cipher,
+    in alpn: Slice[u8],
+    scheme: u64,
+    inout transcript: ChunkSeq[u8]
+) -> ClientHello eff [Fail[WireError], Fail[ChannelError]] {
+    let start = c.retry_offset;
+    let end = c.initial.frames.crypto.len();
+    self::channel::require(start == 0 || c.retry_cipher == cipher, ChannelError::ChannelPhase);
+    let mut peer = self::wire::parse_offer(
+        cipher,
+        in c.initial.frames.crypto[start..end],
+        in alpn,
+        scheme,
+        c.requested,
+        start == 0
+    );
+    transcript.extend(in c.retry_prefix.as_slice());
+    peer.truncated = peer.truncated +% transcript.len();
+    transcript.extend(in c.initial.frames.crypto[start..end]);
+    peer
+}
+
+pub fn channel_accept(
+    inout c: Channel,
+    inout tls: QuicTls,
+    in alpn: Slice[u8],
+    in local: Slice[u8],
+    in chain: ServerChain,
+    signature: ServerSignature,
+    in key: Slice[u8]
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WireError],
+    Fail[TransportParameterError],
+    Fail[HandshakeError],
+    Fail[RecoveryError],
+    Fail[SpaceError],
+    Fail[ChannelError]
+] {
+    self::channel::require(
+        c.progress == Progress::AcceptClient && tls.server && tls.phase == Phase::TlsClosed,
+        ChannelError::ChannelPhase
+    );
+    let mut initial = ChunkSeq::new[u8]();
+    let mut flight = ChunkSeq::new[u8]();
+    self::channel::server_parameters(in c, in local);
+    let scheme = server_scheme(signature);
+    let mut transcript = ChunkSeq::new[u8]();
+    let peer = server_offer(in c, tls.cipher, in alpn, scheme, inout transcript);
+    if peer.share.try_get(0) == Option::None {
+        self::channel::request_share(inout c, tls.cipher, peer.group);
+        return;
+    }
+    let session = session_new();
+    tls = answer_client(
+        tls.cipher,
+        sink session,
+        in peer,
+        in transcript.as_slice(),
+        in alpn,
+        in local,
+        in c.peer.as_slice(),
+        in chain,
+        scheme,
+        in key,
+        inout initial,
+        inout flight
+    );
+    self::channel::queue_server(inout c, in tls, in initial, in flight);
+}
+
+copy enum ResumeDecision {
+    NoMatchingTicket,
+    RejectBinder,
+    SelectedTicket
+}
+
+fn select_ticket(
+    in c: Channel,
+    in peer: ClientHello,
+    in transcript: ChunkSeq[u8],
+    inout tls: QuicTls,
+    inout ticket: Ticket,
+    in alpn: Slice[u8],
+    in local: Slice[u8],
+    now_ms: u64,
+    inout initial: ChunkSeq[u8],
+    inout flight: ChunkSeq[u8]
+) -> ResumeDecision eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WireError],
+    Fail[TransportParameterError],
+    Fail[HandshakeError]
+] {
+    handle Fail[TicketError] in {
+        tls = resume_offer(
+            inout ticket,
+            in peer,
+            in transcript.as_slice(),
+            in alpn,
+            in local,
+            in c.peer.as_slice(),
+            now_ms,
+            false,
+            inout initial,
+            inout flight
+        );
+        ResumeDecision::SelectedTicket
+    } with {
+        return value => value,
+        raise(err, _) => match err {
+            TicketError::TicketExpired => ResumeDecision::NoMatchingTicket,
+            TicketError::TicketContextMismatch => ResumeDecision::NoMatchingTicket,
+            TicketError::TicketUnavailable => ResumeDecision::NoMatchingTicket,
+            _ => ResumeDecision::RejectBinder,
+        },
+    }
+}
+
+// Unknown, expired or incompatible tickets leave the first flight
+// intact for a full certificate exchange. A bad binder is always fatal.
+// Early data is disabled for this HTTP-facing scheduler.
+pub fn channel_resume(
+    inout c: Channel,
+    inout tls: QuicTls,
+    inout ticket: Ticket,
+    in prefs: Preferences,
+    in local: Slice[u8],
+    now_ms: u64
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WireError],
+    Fail[TransportParameterError],
+    Fail[HandshakeError],
+    Fail[RecoveryError],
+    Fail[SpaceError],
+    Fail[ChannelError],
+    Fail[TicketError]
+] {
+    self::channel::require(
+        c.progress == Progress::AcceptClient && tls.server && tls.phase == Phase::TlsClosed,
+        ChannelError::ChannelPhase
+    );
+    let (cipher, alpn) = self::wire::choose(
+        in prefs,
+        in c.initial.frames.crypto[c.retry_offset..c.initial.frames.crypto.len()]
+    );
+    if cipher != ticket.cipher || !ticket.alpn.as_slice().eq(in alpn.as_slice()) {
+        return false;
+    }
+    let identity = self::channel::channel_identity(in c);
+    if !ticket.identity.as_slice().eq(in identity.as_slice()) {
+        return false;
+    }
+    let mut initial = ChunkSeq::new[u8]();
+    let mut flight = ChunkSeq::new[u8]();
+    self::channel::server_parameters(in c, in local);
+    let mut transcript = ChunkSeq::new[u8]();
+    let peer = server_offer(
+        in c,
+        cipher,
+        in alpn.as_slice(),
+        self::wire::ED25519,
+        inout transcript
+    );
+    if peer.share.try_get(0) == Option::None {
+        // The normal server negotiation queues the one permitted HRR.
+        // Leave the ticket available to verify the second binder.
+        return false;
+    }
+    let selected = select_ticket(
+        in c,
+        in peer,
+        in transcript,
+        inout tls,
+        inout ticket,
+        in alpn.as_slice(),
+        in local,
+        now_ms,
+        inout initial,
+        inout flight
+    );
+    if selected == ResumeDecision::NoMatchingTicket {
+        return false;
+    }
+    if selected == ResumeDecision::RejectBinder {
+        c.progress = Progress::ChannelDone;
+        Fail::raise(TicketError::InvalidTicketBinder);
+    }
+    self::channel::queue_server(inout c, in tls, in initial, in flight);
+    true
 }
 
 pub fn quic_tls_negotiate_server(
@@ -1062,6 +1265,40 @@ pub fn quic_tls_resume_server(
     let _ = params_decode(in params, true);
     let cipher = ticket.cipher;
     let peer = parse_client_hello_for(cipher, in hello, in alpn, ED25519);
+    resume_offer(
+        inout ticket,
+        in peer,
+        in hello,
+        in alpn,
+        in params,
+        in client_scid,
+        now_ms,
+        early,
+        inout initial,
+        inout flight
+    )
+}
+
+fn resume_offer(
+    inout ticket: Ticket,
+    in peer: ClientHello,
+    in hello: Slice[u8],
+    in alpn: Slice[u8],
+    in params: Slice[u8],
+    in client_scid: Slice[u8],
+    now_ms: u64,
+    early: bool,
+    inout initial: ChunkSeq[u8],
+    inout flight: ChunkSeq[u8]
+) -> QuicTls eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WireError],
+    Fail[TransportParameterError],
+    Fail[TicketError],
+    Fail[HandshakeError]
+] {
+    let cipher = ticket.cipher;
     let session = self::resumption::accept(
         inout ticket,
         in peer,

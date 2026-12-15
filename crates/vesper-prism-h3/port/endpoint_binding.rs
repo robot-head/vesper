@@ -79,6 +79,43 @@ impl Abi for EndpointConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum KeyGroup {
+    X25519,
+    Secp256r1,
+    Secp384r1,
+    X25519Mlkem768,
+}
+
+impl Abi for KeyGroup {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            KeyGroup::X25519 => {
+                out[0] = 0;
+            }
+            KeyGroup::Secp256r1 => {
+                out[0] = 1;
+            }
+            KeyGroup::Secp384r1 => {
+                out[0] = 2;
+            }
+            KeyGroup::X25519Mlkem768 => {
+                out[0] = 3;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => KeyGroup::X25519,
+            1 => KeyGroup::Secp256r1,
+            2 => KeyGroup::Secp384r1,
+            3 => KeyGroup::X25519Mlkem768,
+            tag => panic!("invalid KeyGroup tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ListenerError {
     ListenerCapacity,
     ListenerConflict,
@@ -2415,15 +2452,15 @@ impl<'a> AdmissionRef<'a> {
 /// Owned handle of a Vesper `Channel` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_h3_endpoint_Channel_drop`.
 pub struct Channel {
-    words: [u64; 267],
+    words: [u64; 270],
 }
 
 impl Channel {
     /// # Safety
     /// `words` must hold a `Channel` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 267];
-        owned.copy_from_slice(&words[..267]);
+        let mut owned = [0u64; 270];
+        owned.copy_from_slice(&words[..270]);
         Self { words: owned }
     }
 
@@ -2491,45 +2528,57 @@ impl<'a> ChannelRef<'a> {
         let w: &'a [u64] = self.words;
         <u64 as Abi>::get(&w[119..])
     }
-    pub fn held_group(&self) -> u64 {
+    pub fn requested(&self) -> u64 {
         let w: &'a [u64] = self.words;
         <u64 as Abi>::get(&w[120..])
     }
+    pub fn retry_cipher(&self) -> vesper__warp_2crypto__Cipher {
+        let w: &'a [u64] = self.words;
+        <vesper__warp_2crypto__Cipher as Abi>::get(&w[121..])
+    }
+    pub fn retry_prefix(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[122]) }
+    }
+    pub fn held_group(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[123..])
+    }
     pub fn held_kem(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[121]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[124]) }
     }
     pub fn secrets(&self) -> vesper__warp_2tls__schedule__TrafficKeysRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__warp_2tls__schedule__TrafficKeysRef { words: &w[122..124] }
+        vesper__warp_2tls__schedule__TrafficKeysRef { words: &w[125..127] }
     }
     pub fn initial(&self) -> vesper__warp_2tls__channel__InboxRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__warp_2tls__channel__InboxRef { words: &w[124..193] }
+        vesper__warp_2tls__channel__InboxRef { words: &w[127..196] }
     }
     pub fn handshake(&self) -> vesper__warp_2tls__channel__InboxRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__warp_2tls__channel__InboxRef { words: &w[193..262] }
+        vesper__warp_2tls__channel__InboxRef { words: &w[196..265] }
     }
     pub fn validated(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[262..])
+        <bool as Abi>::get(&w[265..])
     }
     pub fn credit(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[263..])
+        <u64 as Abi>::get(&w[266..])
     }
     pub fn admitted(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[264..])
+        <bool as Abi>::get(&w[267..])
     }
     pub fn opened(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[265..])
+        <bool as Abi>::get(&w[268..])
     }
     pub fn installed(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[266..])
+        <bool as Abi>::get(&w[269..])
     }
 }
 
@@ -4701,6 +4750,9 @@ pub struct ChannelTree {
     pub token: Vec<u8>,
     pub sent_ns: u64,
     pub retry_offset: u64,
+    pub requested: u64,
+    pub retry_cipher: vesper__warp_2crypto__Cipher,
+    pub retry_prefix: Vec<u8>,
     pub held_group: u64,
     pub held_kem: Vec<u8>,
     pub secrets: vesper__warp_2tls__schedule__TrafficKeysTree,
@@ -4725,6 +4777,9 @@ impl ChannelRef<'_> {
             token: self.token().to_vec(),
             sent_ns: self.sent_ns(),
             retry_offset: self.retry_offset(),
+            requested: self.requested(),
+            retry_cipher: self.retry_cipher(),
+            retry_prefix: self.retry_prefix().to_vec(),
             held_group: self.held_group(),
             held_kem: self.held_kem().to_vec(),
             secrets: self.secrets().decode(),
@@ -4743,7 +4798,7 @@ impl Channel {
     /// Builds the Vesper value of `tree` once, in this library's allocations
     /// (export ABI v4). Dropping the handle frees them.
     pub fn encode(tree: &ChannelTree) -> Self {
-        let mut words = [0u64; 267];
+        let mut words = [0u64; 270];
         // SAFETY: `words` is the value's size, and every allocation the
         // encoder makes belongs to this library and passes to the value.
         unsafe { encode_channel(tree, &mut words) };
@@ -4757,7 +4812,7 @@ impl Channel {
 }
 
 /// # Safety
-/// `w` holds 267 zeroed words; the value written there owns what it allocates.
+/// `w` holds 270 zeroed words; the value written there owns what it allocates.
 unsafe fn encode_channel(tree: &ChannelTree, w: &mut [u64]) {
     Abi::put(&tree.progress, &mut w[0..]);
     unsafe { encode_vesper__warp_2tls__crypto_1path___crypto_path(&tree.path, &mut w[1..114]) };
@@ -4767,16 +4822,19 @@ unsafe fn encode_channel(tree: &ChannelTree, w: &mut [u64]) {
     w[117] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.token) };
     Abi::put(&tree.sent_ns, &mut w[118..]);
     Abi::put(&tree.retry_offset, &mut w[119..]);
-    Abi::put(&tree.held_group, &mut w[120..]);
-    w[121] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.held_kem) };
-    unsafe { encode_vesper__warp_2tls__schedule___traffic_keys(&tree.secrets, &mut w[122..124]) };
-    unsafe { encode_vesper__warp_2tls__channel___inbox(&tree.initial, &mut w[124..193]) };
-    unsafe { encode_vesper__warp_2tls__channel___inbox(&tree.handshake, &mut w[193..262]) };
-    Abi::put(&tree.validated, &mut w[262..]);
-    Abi::put(&tree.credit, &mut w[263..]);
-    Abi::put(&tree.admitted, &mut w[264..]);
-    Abi::put(&tree.opened, &mut w[265..]);
-    Abi::put(&tree.installed, &mut w[266..]);
+    Abi::put(&tree.requested, &mut w[120..]);
+    Abi::put(&tree.retry_cipher, &mut w[121..]);
+    w[122] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.retry_prefix) };
+    Abi::put(&tree.held_group, &mut w[123..]);
+    w[124] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.held_kem) };
+    unsafe { encode_vesper__warp_2tls__schedule___traffic_keys(&tree.secrets, &mut w[125..127]) };
+    unsafe { encode_vesper__warp_2tls__channel___inbox(&tree.initial, &mut w[127..196]) };
+    unsafe { encode_vesper__warp_2tls__channel___inbox(&tree.handshake, &mut w[196..265]) };
+    Abi::put(&tree.validated, &mut w[265..]);
+    Abi::put(&tree.credit, &mut w[266..]);
+    Abi::put(&tree.admitted, &mut w[267..]);
+    Abi::put(&tree.opened, &mut w[268..]);
+    Abi::put(&tree.installed, &mut w[269..]);
 }
 
 /// An owned Rust tree of a Vesper `Endpoint` value (export ABI v4): `Endpoint::encode`
@@ -7956,6 +8014,7 @@ const _: () = assert!(<() as Abi>::WORDS == 1);
 const _: () = assert!(<Dispatch as Abi>::WORDS == 10);
 const _: () = assert!(<DispatchAction as Abi>::WORDS == 1);
 const _: () = assert!(<EndpointConfig as Abi>::WORDS == 6);
+const _: () = assert!(<KeyGroup as Abi>::WORDS == 1);
 const _: () = assert!(<ListenerError as Abi>::WORDS == 1);
 const _: () = assert!(<ListenerSlot as Abi>::WORDS == 2);
 const _: () = assert!(<Option<u64> as Abi>::WORDS == 2);
@@ -8062,6 +8121,7 @@ unsafe extern "C" {
     fn vesper_h3_endpoint_channel_confirm(c: *mut u64, tls: *mut u64, now_ns: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_channel_deadline(c: *mut u64) -> i64;
     fn vesper_h3_endpoint_channel_dispose(c: *mut u64) -> i64;
+    fn vesper_h3_endpoint_channel_group(c: *mut u64, group: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_channel_identity(c: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_channel_listen(result: *mut u64, cipher: *mut u64) -> i64;
     fn vesper_h3_endpoint_channel_negotiate(c: *mut u64, tls: *mut u64, prefs: *mut u64, local: *mut u64, chain: *mut u64, signature: *mut u64, key: *mut u64, fail: *mut u64) -> i64;
@@ -8264,7 +8324,7 @@ pub enum ChannelAdmittedError {
 
 /// Calls `channel_admitted` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_channel_admitted`).
 pub fn channel_admitted(tls: &QuicTls, a: &Admission, source: &[u8], mtu: u64, initial_rtt_ns: u64, history: u64) -> Result<Channel, ChannelAdmittedError> {
-    let mut result = [0u64; 267];
+    let mut result = [0u64; 270];
     let mut fail = [0u64; 6];
     // SAFETY: `vesper_h3_endpoint_channel_admitted` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -8320,6 +8380,22 @@ pub fn channel_dispose(c: &mut Channel) -> () {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_h3_endpoint_channel_dispose(c.words.as_mut_ptr()) };
     { let _ = raw; }
+}
+
+/// Calls `channel_group` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_channel_group`).
+pub fn channel_group(c: &mut Channel, group: KeyGroup) -> Result<(), vesper__warp_2tls__channel__ChannelError> {
+    let mut arg_group = [0u64; <KeyGroup as Abi>::WORDS];
+    Abi::put(&group, &mut arg_group);
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_h3_endpoint_channel_group` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_h3_endpoint_channel_group(c.words.as_mut_ptr(), arg_group.as_mut_ptr(), fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<vesper__warp_2tls__channel__ChannelError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_h3_endpoint_channel_group"),
+    }
 }
 
 /// The errors `channel_identity` can raise, in status order.
@@ -8403,7 +8479,7 @@ pub enum ChannelNewError {
 
 /// Calls `channel_new` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_channel_new`).
 pub fn channel_new(tls: &QuicTls, original: &[u8], source: &[u8], mtu: u64, initial_rtt_ns: u64, history: u64) -> Result<Channel, ChannelNewError> {
-    let mut result = [0u64; 267];
+    let mut result = [0u64; 270];
     let mut fail = [0u64; 6];
     // SAFETY: `vesper_h3_endpoint_channel_new` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -9860,6 +9936,11 @@ impl Channel {
     /// `channel_dispose` (`vesper_h3_endpoint_channel_dispose`).
     pub fn dispose(&mut self) -> () {
         channel_dispose(self)
+    }
+
+    /// `channel_group` (`vesper_h3_endpoint_channel_group`).
+    pub fn group(&mut self, group: KeyGroup) -> Result<(), vesper__warp_2tls__channel__ChannelError> {
+        channel_group(self, group)
     }
 
     /// `channel_identity` (`vesper_h3_endpoint_channel_identity`).
