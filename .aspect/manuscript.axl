@@ -4350,16 +4350,36 @@ def _copy_wiring(body):
         }""" in _resume_part(body, "fn body_inst(", "\n    }"), "Changed plan transfer")
 
 def _operand_wiring(table, body):
+    arm = _resume_part(table, "fn body_binary(", "\n    }")
+    encode = _resume_part(table, "fn body_inst(", "\n    }")
+    _require(_resume_part(table, "const INST_PLANNED:", ";") == _resume_part(body, "const INST_PLANNED:", ";"),
+             "Planner and emitter disagree on INST_PLANNED")
+    _require("""if select_planned_binary(planned, l0, inout kind) {
+            return true;
+        }""" in arm and
+             "let location = source_location(i.s0, i.s1);" in encode and
+             "let dest = self.body_value(in h, widen_u64(i.dest));" in encode and
+             "h.value_index(v)" in _resume_part(table, "fn body_value(", "\n    }"),
+             "Changed planned binary header")
     _require("""if !h.binary_operands(in self.program, i, inout ops) {
             return false;
-        }""" in _resume_part(table, "fn body_binary(", "\n    }") and
-             """append_operands(in ops, inout o);
+        }""" in arm and
+             """append_inst_header(kind_word, dest, post, location, inout o);
+        append_operands(in ops, inout o);
         if kind == INST_PLANNED {
-            append_planned(in self.plan, planned, inout o);""" in _resume_part(table, "fn body_inst(", "\n    }"),
+            append_planned(in self.plan, planned, inout o);""" in encode,
              "Changed binary operand selection or serialization")
     inst = _resume_part(body, "fn inst(inout self, inout b:", "\n    }")
     resolve = _resume_part(body, "fn resolve_operands(", "\n    }")
-    _require("""let location = w.next();
+    _require("""let head = read_inst_header(inout w);
+        let kind_word = head.kind_word;
+        let never_call = head.never_call;
+        let replayed = head.replayed;
+        let refresh_only = head.refresh_only;
+        let kind = head.kind;
+        let dest = head.dest;
+        let post = head.post;
+        let location = head.location;
         let (n, ops) = operand_words(inout w);""" in inst and
              """self.resolve_operands(inout b, kind_word, in ops);
         if refresh_only {""" in inst and
@@ -4373,6 +4393,10 @@ def _operand_text(table, body, api, ir):
     _operand_wiring(table, body)
     error, _ = catch(_operand_wiring, table.replace("append_operands(in ops, inout o);", ""), body)
     _require(error, "Accepted missing operand words")
+    error, _ = catch(_operand_wiring, table.replace("select_planned_binary(planned, l0,", "select_planned_binary(0, l0,"), body)
+    _require(error, "Accepted a fabricated plan hit")
+    error, _ = catch(_operand_wiring, table, body.replace("let location = head.location;", "let location = head.dest;"))
+    _require(error, "Accepted a misplaced source location")
     error, _ = catch(_operand_wiring, table, body.replace("self.operand_receivers(in ops);", ""))
     _require(error, "Accepted missing receiver refresh")
     error, _ = catch(_operand_wiring, table, body.replace("self.resolve_operands(inout b, kind_word, in ops)", "self.resolve_operands(inout b, dest, in ops)"))
@@ -4385,12 +4409,15 @@ def _operand_text(table, body, api, ir):
         ]
     ]
     return "\n".join([
-        "\n".join([_resume_part(body, "const " + name + ":", ";") + ";" for name in ["NO_READ", "NO_LOCATION", "ABORT_DROP"]]),
+        "\n".join([_resume_part(body, "const " + name + ":", ";") + ";"
+                   for name in ["NO_READ", "NO_LOCATION", "ABORT_DROP", "INST_PLANNED", "NEVER_CALL", "REPLAYED", "REFRESH_ONLY"]]),
+        _resume_part(table, "pub const LANE_I64:", ";") + ";",
+        _resume_part(table, "const MAX_SRCLOC:", "const PLAN_RECORD_WORDS:"),
         "impl Program {",
         _resume_part(ir, "    pub fn inst(in self,", "    pub fn tag(in self,"),
         "}",
         _resume_part(table, "pub struct Header {", "impl Gen {"),
-        _resume_part(body, "fn operand_words(", "fn planned_packet("),
+        _resume_part(body, "copy struct InstHeader {", "fn planned_packet("),
         _resume_part(api, "pub copy struct FuncRef {", "pub copy struct SigRef {"),
         _resume_part(body, "pub copy struct SessionEmit {", "pub fn session_emit_none("),
         _resume_part(body, "pub struct Body {", "impl Body {"),
@@ -4486,7 +4513,7 @@ def _resume_wiring(body, handlers, api, builder):
         };
         (x, y, z)""" in _resume_part(body, "fn operand_values(", "\n    }") and
              """let (x, y, z) = self.operand_values(inout b, kind_word, dest, location, n, in ops);
-        let v = if kind == INST_PLANNED {
+        let v = if head.planned {
             let r = planned_packet(inout b, inout w, self.optimize, x, y);
             if is_invalid(r) {
                 return false;
@@ -5400,6 +5427,8 @@ _OPERAND_REGIONS.extend([
     for op in ["WriteOps", "ReadOps"]
 ])
 _OPERAND_TOTAL = [
+    "select_planned_binary", "append_inst_header", "read_inst_header", "source_location",
+    "const$INST_PLANNED", "const$LANE_I64", "const$MAX_SRCLOC", "const$NEVER_CALL", "const$REPLAYED", "const$REFRESH_ONLY",
     "Body::operand_values", "Builder::set_srcloc", "set_srcloc", "Program::inst",
     "const$NO_READ", "const$NO_LOCATION", "const$ABORT_DROP",
     "Body::entry_read", "Body::value", "var_at", "Header::binary_operands", "Header::push_operand",
@@ -5679,6 +5708,7 @@ def _resume_module(report, executable):
     for bad in [
         report.replace("«" + _resume_label("S1") + _ARENA_FUEL + "»", "«altered»"),
         report.replace(_RESUME_ENTRIES["D"] + ": fuel", "missing"),
+        report.replace("read_inst_header: total", "read_inst_header: partial"),
         report.replace("Body::resolve_operands: fuel", "Body::resolve_operands: total"),
         report.replace("Body::operand_values: total", "Body::operand_values: partial"),
         report.replace("Body::read_operands: fuel", "Body::read_operands: total"),
@@ -5764,13 +5794,31 @@ fn operand_probe(inout b: SessionBuilder, x: Value, y: Value) -> bool {
     if !h.binary_operands(in p, p.inst(0), inout ops) || ops.len() != 2 { return false; }
     let mut words = ChunkSeq::new[u64]();
     words.push(81);
+    let mut kind: u64 = 0;
+    if select_planned_binary(NONE64, LANE_I64, inout kind) || select_planned_binary(0, 0, inout kind)
+        || kind != 0 || !select_planned_binary(0, LANE_I64, inout kind) || kind != INST_PLANNED {
+        return false;
+    }
+    if source_location(0, 0) != NO_LOCATION || source_location(0, 1) != 0
+        || source_location(NONE64, 1) != MAX_SRCLOC { return false; }
+    append_inst_header(kind | REPLAYED | NO_READ, 29, 17, source_location(8, 9), inout words);
+    append_inst_header(kind | NEVER_CALL | REFRESH_ONLY, 28, 15, NO_LOCATION, inout words);
     append_operands(in ops, inout words);
     words.push(widen_u64(PLAN_BINOP));
     words.push(SCALAR_BIN_ISUB);
     words.push(0);
     let mut reader = Words { args: words, at: 1 };
+    let head = read_inst_header(inout reader);
+    if !head.planned || head.kind != INST_PLANNED || !head.replayed || head.never_call || head.refresh_only
+        || (head.kind_word & NO_READ) == 0 || head.dest != 29 || head.post != 17 || head.location != 8 {
+        return false;
+    }
+    let other = read_inst_header(inout reader);
+    if !other.planned || other.replayed || !other.never_call || !other.refresh_only || other.location != NO_LOCATION {
+        return false;
+    }
     let (n, indices) = operand_words(inout reader);
-    if n != 2 || reader.at != 4 || at64(in indices, 0) != 0 || at64(in indices, 1) != 1 {
+    if n != 2 || reader.at != 12 || at64(in indices, 0) != 0 || at64(in indices, 1) != 1 {
         return false;
     }
     let a = temp(inout b, x);
@@ -5795,7 +5843,7 @@ fn operand_probe(inout b: SessionBuilder, x: Value, y: Value) -> bool {
     }
     set_srcloc(inout b, saved);
     let r = planned_packet(inout b, inout reader, false, left, right);
-    if left.id != x.id || right.id != y.id || is_invalid(r) || reader.at != 7 { return false; }
+    if left.id != x.id || right.id != y.id || is_invalid(r) || reader.at != 15 { return false; }
     let row = b.raw.f.value_inst(r.id);
     if b.raw.f.arg(row, 0) != x.id || b.raw.f.arg(row, 1) != y.id { return false; }
     state.entry_reads.push(y.id);
