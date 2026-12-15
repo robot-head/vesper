@@ -1,5 +1,11 @@
 # Manuscript publication checks
 
+## Chapter 1 buffer emission and native build (#7802)
+
+**Owner review requested** for the matrix and evidence. `copy_ready` derives non-wrapping loop arithmetic from the actual argument capacity. The session projection from the CLI built at `41bc68240` replayed 245 roots in two batches after correcting the required recursive dependencies to Lean's `$fuel._f` declarations. The native `vesper proof-audit` replayed 7,666 constants for the three new roots using only `propext`, `Quot.sound` and `Classical.choice`. Reproduce with `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`. No claim about native offsets or byte effects follows from builder agreement alone.
+
+`bazel build //:vesper_shipped_compiler --jobs=1 --local_resources=cpu=1` at `a1d20ae1c` failed after 2,571 seconds in `object-batched`. The builder trap followed `memory.grow` failure in function 22 of the component's memory64 core (maximum 262144 pages). The earlier group flush change did not suffice. The host OOM kill counter was unchanged. Fresh self-hosting remains unverified.
+
 ## Chapter 1 register and intern projections (#7802)
 
 **Owner review requested** for the evidence matrix, tracker and record. Focused `proof-audit` replay of `ArenaRegisters` covered 39 roots and 205 required dependencies (22,955 declarations). The `LookupProbeFuel` replay covered 11 new claims and a revised proof with 63 dependencies (15,812 declarations). Both used only the standard three axioms with no markers. Long identifiers still depend on hash, comparison and lowercase helper convergence. Repeat the integrated check with `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`.
