@@ -3,9 +3,10 @@
 // Queue storage is released on launch. Recovery retains packet metadata
 // for congestion control and loss notification, never the application data.
 use self::mux::{
-    Mux, ConnectionPhase, NO_DEADLINE, mux_raw, mux_timeout, mux_deadline, mux_send, mux_unreliable,
-    mux_open
+    Mux, ConnectionPhase, NO_DEADLINE, mux_raw, mux_timeout, traffic_deadline, mux_send,
+    mux_unreliable, mux_open
 };
+use self::listener::ListenerSlot;
 use self::update::{OneRtt, KEY_UPDATE_INTERVAL, initiate, permitted, retire};
 use self::space::{SpaceError, ack_frame, ack_sent};
 use self::params::{MAX_CID_LEN, VARINT_MAX, MAX_ACK_EXPONENT};
@@ -44,6 +45,7 @@ pub copy struct RawStats {
 }
 
 pub struct RawPath {
+    owner: Option[ListenerSlot],
     path: Mux,
     responder: Responder,
     exponent: u8,
@@ -91,6 +93,7 @@ pub fn raw_new(
         lost: 0
     };
     RawPath {
+        owner: Option::None,
         path,
         responder,
         exponent: local_exponent,
@@ -105,7 +108,11 @@ pub fn raw_new(
 }
 
 pub fn raw_deadline(in raw: RawPath) -> u64 {
-    let next = mux_deadline(in raw.path);
+    raw_wake(in raw, true)
+}
+
+pub fn raw_wake(in raw: RawPath, include_ack: bool) -> u64 {
+    let next = traffic_deadline(in raw.path, include_ack);
     if raw.path.life.phase == ConnectionPhase::Connected && raw.previous_deadline < next {
         raw.previous_deadline
     } else {
@@ -273,7 +280,7 @@ pub fn raw_reply(inout raw: RawPath, in frames: Slice[u8]) -> bool eff [Fail[Fra
     true
 }
 
-fn respond(inout raw: RawPath, in payload: Slice[u8]) eff [Fail[FrameErr]] {
+fn respond(inout raw: RawPath, in payload: Slice[u8], room: bool) eff [Fail[FrameErr]] {
     let mut at: u64 = 0;
     let start = tail(in raw) *% raw.path.limit;
     let end = start +% raw.path.limit;
@@ -289,7 +296,7 @@ fn respond(inout raw: RawPath, in payload: Slice[u8]) eff [Fail[FrameErr]] {
         raw.report.received_bytes = raw.report.received_bytes +% len;
         raw.report.stream_frames = raw.report.stream_frames +% 1;
         if raw.responder == Responder::Echo {
-            if raw.queued == raw.queue.len() {
+            if !room || raw.queued == raw.queue.len() {
                 raw.report.refused_replies = raw.report.refused_replies +% 1;
             } else if !too_large {
                 let n = raw_encode(
@@ -331,12 +338,30 @@ pub fn raw_open(
     Fail[RecoveryError],
     Fail[FrameErr]
 ] {
+    receive_raw(inout raw, inout keys, inout packet, in dcid, now_ns, true)
+}
+
+pub fn receive_raw(
+    inout raw: RawPath,
+    inout keys: OneRtt,
+    inout packet: Slice[u8],
+    in dcid: Slice[u8],
+    now_ns: u64,
+    room: bool
+) -> Opened eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[RecoveryError],
+    Fail[FrameErr]
+] {
     let info = mux_open(inout raw.path, inout keys, inout packet, in dcid, now_ns);
     raw.previous_deadline = retirement(in keys);
     if raw.path.life.phase == ConnectionPhase::Connected {
         feedback(inout raw);
         let end = info.header_len +% info.payload_len;
-        respond(inout raw, in packet[info.header_len..end]);
+        respond(inout raw, in packet[info.header_len..end], room);
     }
     info
 }
@@ -472,9 +497,9 @@ test {
                     // omits its length. The echo makes both lengths explicit.
                     let request = "\x0a\x00\x02ab\x0d\x00\x01c".as_bytes();
                     let expected = "\x0a\x00\x02ab\x0f\x00\x01\x01c".as_bytes();
-                    respond(inout raw, in request);
+                    respond(inout raw, in request, true);
                     let full = !raw_offer(inout raw, 0, 0, true, in "queued".as_bytes());
-                    respond(inout raw, in request);
+                    respond(inout raw, in request, true);
                     let unchanged = raw.queued == 1
                         && raw.path.data[0..expected.len()].eq(in expected)
                         && raw.report.stream_frames == 4
