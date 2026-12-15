@@ -103,7 +103,7 @@ fn all_beacon_schemas_match_arrow_without_a_peer_template() {
 
 #[derive(Default)]
 struct Peer {
-    streams: HashMap<String, Stream>,
+    streams: HashMap<String, beacon_ipc::Reader>,
     writers: HashMap<String, Stream>,
     encoded: HashMap<String, Vec<u8>>,
     original: HashMap<String, Vec<u8>>,
@@ -120,7 +120,7 @@ impl Peer {
             let s = self
                 .streams
                 .entry(payload.schema_id.clone())
-                .or_insert_with(Stream::new);
+                .or_insert_with(beacon_ipc::Reader::new);
             let writer = self
                 .writers
                 .entry(payload.schema_id.clone())
@@ -134,7 +134,8 @@ impl Peer {
             assert!(!input.is_empty());
             while !input.is_empty() {
                 let n = s.next(input) as usize;
-                let step = s.as_ref();
+                let state = s.as_ref();
+                let step = state.stream();
                 let kind = step.kind();
                 assert!(
                     n > 0,
@@ -207,7 +208,7 @@ impl Peer {
         assert!(self.records >= self.schemas);
         for (id, stream) in &mut self.streams {
             assert_eq!(stream.next(EOS), EOS.len() as u64);
-            assert!(stream.as_ref().ended());
+            assert!(stream.as_ref().stream().ended());
             assert_eq!(stream.next(EOS), 0);
             let original = self.original.get_mut(id).unwrap();
             let encoded = self.encoded.get_mut(id).unwrap();
@@ -249,6 +250,103 @@ fn assert_same(expected: &[u8], actual: &[u8]) {
             actual.len(),
             &actual[start..actual.len().min(at + 20)]
         );
+    }
+}
+
+#[test]
+fn dictionary_replacement_releases_budget_and_deltas_consume_it() {
+    const ENTRY_BYTES: u64 = 16;
+    const KEY_DICTIONARY: u64 = 0;
+    const LIMIT: u64 = ENTRY_BYTES + 1;
+    let mut source = Stream::new();
+    assert!(source.schema(Kind::LogAttrs as u64, false));
+    let mut reader = beacon_ipc::Reader::bounded(LIMIT);
+    let mut small = beacon_ipc::Reader::bounded(LIMIT - 1);
+    let schema = source.as_ref().wire().as_slice().to_vec();
+    for decoder in [&mut reader, &mut small] {
+        assert_eq!(decoder.next(&schema), schema.len() as u64);
+    }
+    let mut cell = Vec::new();
+    for (value, delta) in [(b'a', false), (b'b', false), (b'c', true)] {
+        let mut data = vec![0, 0, 0, 0, 1, 0, 0, 0];
+        data.push(value);
+        assert!(source.encode(
+            DICTIONARY,
+            1,
+            KEY_DICTIONARY,
+            delta,
+            false,
+            &[1, 0],
+            &[0, 0, 0, 8, 8, 1],
+            &data
+        ));
+        let bytes = source.as_ref().wire().as_slice().to_vec();
+        assert_eq!(small.next(&bytes), 0);
+        if delta {
+            assert_eq!(reader.next(&bytes), 0);
+            assert_eq!(reader.next(EOS), 0);
+        } else {
+            assert_eq!(reader.next(&bytes), bytes.len() as u64);
+            assert_eq!(reader.as_ref().retained(), LIMIT);
+        }
+        assert_eq!(reader.cell(0, 0, &mut cell), 0);
+    }
+}
+
+#[test]
+fn reader_resolves_dictionary_keys_across_batches_and_schema_rollover() {
+    const LIMIT: usize = 2;
+    const PARENT: u64 = 0;
+    const KEY: u64 = 1;
+    const TEXT: u64 = 3;
+    const INTEGER: u64 = 4;
+    const INVALID: u64 = 0;
+    const NULL: u64 = 1;
+    const VALUE: u64 = 2;
+    for compression in [IpcCompression::None, IpcCompression::Zstd] {
+        let mut encoder = LogsEncoder::new(EncoderConfig {
+            max_dictionary_entries: LIMIT,
+            ipc_compression: compression,
+            ..EncoderConfig::default()
+        });
+        let mut readers = HashMap::new();
+        let mut cell = Vec::new();
+        for route in ["/a", "", "/a", "/c", "/b", "/c"] {
+            let batch = encoder.encode_logs(&[logs(route), logs(route)]).unwrap();
+            let payload = batch
+                .arrow_payloads
+                .iter()
+                .find(|p| p.r#type == Kind::LogAttrs as i32)
+                .unwrap();
+            let reader = readers
+                .entry(payload.schema_id.clone())
+                .or_insert_with(beacon_ipc::Reader::new);
+            let mut input = payload.record.as_slice();
+            while !input.is_empty() {
+                let consumed = reader.next(input) as usize;
+                assert!(consumed > 0);
+                input = &input[consumed..];
+            }
+            assert_eq!(reader.as_ref().stream().kind(), RECORD);
+            for row in 0..2 {
+                assert_eq!(reader.cell(KEY, row, &mut cell), VALUE);
+                assert_eq!(cell, b"route");
+                assert_eq!(reader.cell(TEXT, row, &mut cell), VALUE);
+                assert_eq!(cell, route.as_bytes());
+                assert_eq!(reader.cell(PARENT, row, &mut cell), VALUE);
+                assert_eq!(cell, (row as u16).to_le_bytes());
+                assert_eq!(reader.cell(INTEGER, row, &mut cell), NULL);
+                assert!(cell.is_empty());
+            }
+            assert_eq!(reader.cell(TEXT, 2, &mut cell), INVALID);
+            assert_eq!(reader.cell(u64::MAX, 0, &mut cell), INVALID);
+        }
+        assert_eq!(readers.len(), 2);
+        for reader in readers.values_mut() {
+            assert_eq!(reader.next(EOS), EOS.len() as u64);
+            assert_eq!(reader.cell(KEY, 0, &mut cell), INVALID);
+            assert_eq!(reader.next(EOS), 0);
+        }
     }
 }
 

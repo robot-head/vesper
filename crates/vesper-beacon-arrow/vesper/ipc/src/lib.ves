@@ -568,3 +568,199 @@ pub fn stream_next(inout s: Stream, in input: Slice[u8]) -> u64 {
     s.failed = consumed == 0;
     consumed
 }
+
+// A receiving schema owns the decoded dictionary values. Retention is
+// bounded across all columns, including an offset pair for every key.
+pub struct Book {
+    entries: ChunkSeq[Range],
+    bytes: ChunkSeq[u8]
+}
+
+pub struct Reader {
+    stream: Stream,
+    books: ChunkSeq[Book],
+    retained: u64,
+    budget: u64
+}
+
+pub fn reader_new() -> Reader {
+    reader_bounded(MAX_BODY)
+}
+
+pub fn reader_bounded(limit: u64) -> Reader {
+    let budget = if limit < MAX_BODY { limit } else { MAX_BODY };
+    Reader { stream: stream_new(), books: ChunkSeq::new[Book](), retained: 0, budget }
+}
+
+const NULL_LENGTH: u64 = 18446744073709551615;
+const CELL_INVALID: u64 = 0;
+const CELL_NULL: u64 = 1;
+const CELL_VALUE: u64 = 2;
+
+fn scalar_range(in s: Stream, col: Column, cursor: u64, row: u64) -> Range eff [Fail[Error]] {
+    let mask = range(in s.ranges.as_slice(), cursor);
+    if !valid(in s.values.as_slice(), mask, row) {
+        return Range { start: 0, len: NULL_LENGTH };
+    }
+    let data = range(in s.ranges.as_slice(), cursor +% 1);
+    if col.width != 0 {
+        return Range { start: data.start +% row *% col.width, len: col.width };
+    }
+    let blob = range(in s.ranges.as_slice(), cursor +% PAIR);
+    let at = data.start +% row *% WORD;
+    let lo = read(in s.values.as_slice(), at, WORD);
+    let hi = read(in s.values.as_slice(), at +% WORD, WORD);
+    Range { start: blob.start +% lo, len: hi -% lo }
+}
+
+fn copy_cell(inout dest: ChunkSeq[u8], in bytes: Slice[u8], cell: Range) {
+    let end = cell.start +% cell.len;
+    dest.extend(in bytes[cell.start..end]);
+}
+
+fn remember(
+    inout book: Book,
+    in s: Stream,
+    col: Column,
+    retained: u64,
+    budget: u64
+) -> u64 eff [Fail[Error]] {
+    let mut used = retained;
+    if !s.delta {
+        used = used -% book.bytes.len() -% book.entries.len() *% PAIR_BYTES;
+        book.entries = ChunkSeq::new[Range]();
+        book.bytes = ChunkSeq::new[u8]();
+    }
+    used = used +% s.rows *% PAIR_BYTES;
+    check(used <= budget);
+    for row in 0..s.rows {
+        let cell = scalar_range(in s, col, 0, row);
+        let start = book.bytes.len();
+        if cell.len != NULL_LENGTH {
+            used = used +% cell.len;
+            check(used <= budget);
+            copy_cell(inout book.bytes, in s.values.as_slice(), cell);
+        }
+        book.entries.push(Range { start, len: cell.len });
+    }
+    used
+}
+
+fn cache_message(inout reader: Reader) eff [Fail[Error]] {
+    if reader.stream.kind == SCHEMA {
+        for _i in 0..reader.stream.layout.cols.len() {
+            reader.books.push(Book { entries: ChunkSeq::new[Range](), bytes: ChunkSeq::new[u8]() });
+        }
+    } else if reader.stream.kind == DICTIONARY {
+        let index = dictionary(in reader.stream.layout, reader.stream.dict_id);
+        let col = match reader.stream.layout.cols.try_get(index) {
+            Option::Some(c) => c,
+            Option::None => Fail::raise(Error::InvalidIpc),
+        };
+        let retained = reader.retained;
+        reader.retained = match reader.books.try_get_mut(index) {
+            Option::Some(book) =>
+                remember(inout book, in reader.stream, col, retained, reader.budget),
+            Option::None => Fail::raise(Error::InvalidIpc),
+        };
+    }
+}
+
+pub fn reader_next(inout reader: Reader, in input: Slice[u8]) -> u64 {
+    let consumed = stream_next(inout reader.stream, in input);
+    if consumed == 0 {
+        return 0;
+    }
+    let ok = handle Fail[Error] in {
+        cache_message(inout reader);
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    reader.stream.failed = !ok;
+    if ok { consumed } else { 0 }
+}
+
+fn cell(
+    in reader: Reader,
+    index: u64,
+    row: u64,
+    inout dest: ChunkSeq[u8]
+) -> u64 eff [Fail[Error]] {
+    check(
+        !reader.stream.failed
+            && reader.stream.kind == RECORD
+            && index < reader.stream.layout.cols.len()
+    );
+    let node = range(in reader.stream.nodes.as_slice(), index);
+    check(row < node.start);
+    let mut cursor: u64 = 0;
+    for i in 0..index {
+        let col = match reader.stream.layout.cols.try_get(i) {
+            Option::Some(c) => c,
+            Option::None => Fail::raise(Error::InvalidIpc),
+        };
+        cursor = cursor +% 1;
+        if col.tag != Type::Structure {
+            cursor = cursor +% 1;
+        }
+        if !col.dictionary && (col.tag == Type::Utf8 || col.tag == Type::Binary) {
+            cursor = cursor +% 1;
+        }
+    }
+    let col = match reader.stream.layout.cols.try_get(index) {
+        Option::Some(c) => c,
+        Option::None => Fail::raise(Error::InvalidIpc),
+    };
+    check(col.tag != Type::Structure && col.tag != Type::List);
+    let mask = range(in reader.stream.ranges.as_slice(), cursor);
+    if !valid(in reader.stream.values.as_slice(), mask, row) {
+        return CELL_NULL;
+    }
+    let data = range(in reader.stream.ranges.as_slice(), cursor +% 1);
+    if col.dictionary {
+        let key = read(
+            in reader.stream.values.as_slice(),
+            data.start +% row *% col.key_width,
+            col.key_width
+        );
+        match reader.books.try_get(index) {
+            Option::Some(book) => {
+                let entry = match book.entries.try_get(key) {
+                    Option::Some(e) => e,
+                    Option::None => Fail::raise(Error::InvalidIpc),
+                };
+                if entry.len == NULL_LENGTH {
+                    return CELL_NULL;
+                }
+                copy_cell(inout dest, in book.bytes.as_slice(), entry);
+            }
+            Option::None => Fail::raise(Error::InvalidIpc),
+        }
+    } else if col.tag == Type::Boolean {
+        dest.push(
+            if valid(in reader.stream.values.as_slice(), data, row) {
+                1
+            } else {
+                0
+            }
+        );
+    } else {
+        let value = scalar_range(in reader.stream, col, cursor, row);
+        copy_cell(inout dest, in reader.stream.values.as_slice(), value);
+    }
+    CELL_VALUE
+}
+
+// Scalar column indices use the same preorder as FieldNode. A list's
+// children use their own row indices. Empty values are distinct from null.
+pub fn reader_cell(in reader: Reader, index: u64, row: u64, inout dest: ChunkSeq[u8]) -> u64 {
+    dest.clear();
+    handle Fail[Error] in {
+        cell(in reader, index, row, inout dest)
+    } with {
+        return value => value,
+        raise(_, _) => CELL_INVALID,
+    }
+}
