@@ -18,8 +18,65 @@ use @vesper/prism-http2::{
 };
 use @vesper/prism-hpack::{
     HpackHeaderBlock, HpackLimits, HpackZeroDecoder, decode_hpack_zero, decode_hpack_opening,
-    hpack_zero_decoder
+    hpack_zero_decoder, decode_hpack_stream, HpackError
 };
+
+// Batch headers have their own HPACK context, independent of the HTTP/2
+// connection. Discard the stream after an error. Publish only complete blocks.
+pub struct BatchHeaders {
+    decoder: HpackZeroDecoder,
+    max_table: u64,
+    max_bytes: u64,
+    pub bytes: ChunkSeq[u8],
+    pub ends: ChunkSeq[u64]
+}
+
+pub fn batch_headers_new(max_table: u64, max_bytes: u64) -> BatchHeaders {
+    BatchHeaders {
+        decoder: hpack_zero_decoder(),
+        max_table,
+        max_bytes,
+        bytes: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64]()
+    }
+}
+
+pub fn batch_headers_decode(inout headers: BatchHeaders, in wire: Slice[u8]) -> u64 {
+    headers.bytes.clear();
+    headers.ends.clear();
+    let limits = HpackLimits {
+        max_block_bytes: headers.max_bytes,
+        max_fields: headers.max_bytes,
+        max_header_list_bytes: headers.max_bytes
+    };
+    let block = match decode_hpack_stream(
+        inout headers.decoder,
+        in wire,
+        limits,
+        headers.max_table
+    ) {
+        Result::Ok(value) => value,
+        Result::Err(HpackError::HpackBlockTooLarge) => return OVER_LIMIT,
+        Result::Err(HpackError::HpackHeaderListTooLarge) => return OVER_LIMIT,
+        Result::Err(_) => return BAD_HEADERS,
+    };
+    let mut ends = ChunkSeq::new[u64]();
+    for i in 0..block.fields.len() {
+        let field = match block.fields.try_get(i) {
+            Option::Some(value) => value,
+            Option::None => return BAD_HEADERS,
+        };
+        match String::from_utf8(in block.bytes[field.name_start..field.value_start]) {
+            Option::None => return BAD_HEADERS,
+            Option::Some(_) => {}
+        }
+        ends.push(field.value_start);
+        ends.push(field.value_end);
+    }
+    headers.bytes = block.bytes;
+    headers.ends = ends;
+    OK
+}
 
 const PREFACE: Str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const ZERO_TABLE_DISABLE_PUSH: Str = "\x00\x01\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00";

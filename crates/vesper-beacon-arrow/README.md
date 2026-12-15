@@ -145,6 +145,12 @@ directly through their generated native bindings.
   `call_send` queues a protobuf message, and `call_next` and `call_status`
   expose received messages and OTAP acknowledgements. The implementation
   negotiates a zero HPACK dynamic table and defaults to identity.
+  Until the peer acknowledges SETTINGS, the server accepts references
+  to the initial 4 KiB dynamic table. Each OTAP batch stream has a
+  separate context. Create one with `batch_headers_new` and call
+  `batch_headers_decode` in stream order. The result exposes contiguous
+  name and value bytes with two end offsets per field. Values may be
+  binary. Discard the stream on error.
   Select gzip or zstd with `call_compression` before starting a request or
   reply. The receiver limits both wire and expanded message sizes.
   The server accepts upstream `zstdarrow1` through `zstdarrow10` requests
