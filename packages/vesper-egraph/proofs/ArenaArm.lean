@@ -1,4 +1,13 @@
+-- The linked leaf certificates share a decoder depth and reduction budget.
+local macro "arena_decode_depth " cmd:command : command =>
+  `(command| set_option maxRecDepth 4096 in $cmd)
+local macro "arena_leaf_reductions " cmd:command : command =>
+  `(command| set_option maxHeartbeats 2000000 in $cmd)
+
 namespace Vesper.ArenaArm
+
+local macro "arm_trace_depth " cmd:command : command =>
+  `(command| set_option maxRecDepth 10000 in $cmd)
 
 -- AAPCS64 leaf. Stack and result are distinct, aligned regions, both
 -- writable. Slot indices below are in 64-bit words. No call can observe
@@ -80,7 +89,7 @@ def body : List Op :=
    .str 12 sp 3, .mov 9 0, .mov 10 13, .b 39, .addr 0 sp 32,
    .imm 1 0, .str 1 sp 4, .mov 9 0, .mov 10 8, .b 39]
 
-set_option maxRecDepth 4096 in
+arena_decode_depth
 theorem encoded : body.mapIdx encode = allocator_dynamic_arm.map UInt32.toNat := by decide
 
 inductive Value
@@ -209,8 +218,8 @@ def checked (p n lim pad : UInt64) : Option Return :=
 def computed (p n lim al rem : UInt64) :=
   checked p n lim (if (if rem = 0 then (1 : UInt64) else 0) = 0 then al - rem else 0)
 
-set_option maxRecDepth 10000 in
-set_option maxHeartbeats 2000000 in
+arm_trace_depth
+arena_leaf_reductions
 theorem trace (p n lim al : UInt64) (regs frame out : Memory) :
     run body body.length 0 (entry p n lim al regs frame out) =
     if al = 0 then
