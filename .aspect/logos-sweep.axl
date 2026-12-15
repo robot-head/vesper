@@ -737,6 +737,8 @@ def _fission_run(ctx, repository, runtime, target, artifact, runner = []):
 FISSION_VIEWS = "tests/fixtures/lean_extract/escrow_views.ves"
 _VIEW_RESULT = "42"
 _VIEW_DIAGNOSTIC = "[E0301]"
+_BOUND_DIAGNOSTIC = "[E0200]"
+_BOUND_MISMATCH = "expected u64, found bool"
 _VIEW_CONFLICT = "is frozen by escrow ticket"
 _VIEW_CUSTODY = "escrow needs an owned portable place"
 _REAP_OVERLAP = "reap clauses have overlapping mutable or escrow footprints"
@@ -780,6 +782,12 @@ def _fission_views(ctx, repository, cli, root):
     shared_pair = aliased.replace(borrow, separate + " let second = other.as_slice();").replace(shared, shared + ", in second: Slice[Page]")
     separate_pair = shared_pair.replace(shared + ", in second:", shared + ", inout second:").replace("let view = other.as_slice(); let second = other.as_slice();", "other.push(Page { id: 7 }); let view = other[0..1]; let mut second = other[1..2];")
     empty_capture = aliased.replace(method, "page[0..0]").replace("unwrap_or(Page { id: 0 })", "unwrap_or(Page { id: 7 })")
+    parents = "page.push(Page { id: 7 }); page.push(Page { id: 7 }); "
+    nested = aliased.replace("escrow page[0..1]", "escrow page[1..2]").replace(borrow, parents + borrow)
+    nested_read = before.replace("escrow page[0..1]", "escrow page[1..2]").replace(borrow, parents + borrow)
+    nested_dynamic = nested.replace(borrow, "let from = 0u64; let view = page[1..3][from..2];")
+    checked_bounds = aliased.replace(borrow, separate.replace("let view =", "other.push(Page { id: 7 }); let view ="))
+    nested_empty = nested.replace(method, "page[1..3][0..0]").replace("unwrap_or(Page { id: 0 })", "unwrap_or(Page { id: 7 })")
     cases = [
         ("claimed", fixture, None),
         ("reap-alias", aliased, _REAP_OVERLAP),
@@ -793,6 +801,16 @@ def _fission_views(ctx, repository, cli, root):
         ("reap-redirected", redirected_capture, None),
         ("reap-adjacent", adjacent, None),
         ("reap-empty", empty_capture, None),
+        ("reap-parent", nested.replace(method, "page[1..3][0..1]"), _REAP_OVERLAP),
+        ("reap-nested", nested.replace(method, "page[0..3][1..3][0..1]"), _REAP_OVERLAP),
+        ("reap-nested-dynamic", nested_dynamic, _REAP_OVERLAP),
+        ("reap-parent-overflow", nested.replace(method, "page[1..3][0..18446744073709551615]"), _REAP_OVERLAP),
+        ("read-nested", nested_read.replace(method, "page[0..3][1..3][0..1]"), _VIEW_CONFLICT),
+        ("reap-parent-adjacent", nested.replace(method, "page[1..3][1..2]"), None),
+        ("reap-nested-adjacent", nested.replace(method, "page[0..3][1..3][1..2]"), None),
+        ("reap-nested-empty", nested_empty, None),
+        ("nested-inner-type", checked_bounds.replace("other.as_slice()", "other[true..2][0..1]"), _BOUND_MISMATCH),
+        ("nested-outer-type", checked_bounds.replace("other.as_slice()", "other[0..2][false..1]"), _BOUND_MISMATCH),
         ("reap-shared-pair", shared_pair, None),
         ("reap-disjoint-pair", separate_pair, None),
         ("mutable-claimed", exclusive, None),
@@ -836,7 +854,8 @@ def _fission_views(ctx, repository, cli, root):
             for argv in [["check", src], emit]:
                 child = _command(ctx, repository, cli + argv, {}).stdin("null").stdout("piped").stderr("piped").spawn().wait_with_output()
                 output = child.stderr + child.stdout
-                _require(exit_code(child.status) != 0 and _VIEW_DIAGNOSTIC in output and error in output, "wrong escrow diagnostic for " + label + ": " + output)
+                code = _BOUND_DIAGNOSTIC if error == _BOUND_MISMATCH else _VIEW_DIAGNOSTIC
+                _require(exit_code(child.status) != 0 and code in output and error in output, "wrong escrow diagnostic for " + label + ": " + output)
             _require(not ctx.std.fs.exists(obj), "rejected escrow produced an object for " + label)
 
 def fission_exports(ctx, repository, compiler, destination, wasmtime = None):

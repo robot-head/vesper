@@ -20,8 +20,8 @@ use @vesper/ast::lower::{push_decimal};
 use self::resource_grades::{ESCROW_MEM, IO_REAP, ceiling, quarantine_rows, symbol};
 
 use self::fission_views::{
-    EscrowView, ReapCapture, ViewOrigin, call_place, escrow_overlap, matching_origin,
-    possible_overlap, reap_conflict, reap_ranges, view_index, view_source
+    EscrowView, ReapCapture, ViewOrigin, call_place, escrow_overlap, matching_origin, parent_bound,
+    reap_conflict, reap_ranges, view_index, view_source
 };
 use @vesper/check-core-typing::methods::{AS_SLICE, AS_SLICE_MUT, AS_BYTES, AS_STR};
 
@@ -406,13 +406,40 @@ fn same(in a: Ast, left: u32, right: u32) -> bool {
             || (x.kind == EX_FIELD && x.b == y.b && same(in a, x.a, y.a)))
 }
 
+copy struct SliceLocation {
+    base: u32,
+    lo: Option[u64],
+    hi: Option[u64]
+}
+
+// Descend through consecutive slice projections only. Field and element
+// projections change the coordinate system and must remain part of the base.
+fn slice_location(in a: Ast, base: u32, range: ExprNode) -> SliceLocation {
+    let mut at = base;
+    let mut lo = number(in a, range.b);
+    let mut hi = number(in a, range.c);
+    loop {
+        let parent = expr_at(in a, at);
+        if let Option::Some(bounds) = slice_range(in a, parent) {
+            let start = number(in a, bounds.b);
+            lo = parent_bound(start, lo);
+            hi = parent_bound(start, hi);
+            at = parent.a;
+        } else {
+            return SliceLocation { base: at, lo, hi };
+        }
+    }
+}
+
 fn prefix(in a: Ast, left: u32, right: u32) -> bool {
     let y = expr_at(in a, right);
     let x = expr_at(in a, left);
-    if let Option::Some(l) = interval(in a, x) {
+    if let Option::Some(l) = slice_range(in a, x) {
         if let Option::Some(r) = slice_range(in a, y) {
-            return possible_overlap(l.lo, l.hi, number(in a, r.b), number(in a, r.c))
-                && same(in a, x.a, y.a);
+            let first = slice_location(in a, x.a, l);
+            let second = slice_location(in a, y.a, r);
+            return same(in a, first.base, second.base)
+                && reap_ranges(first.lo, first.hi, second.lo, second.hi);
         }
     }
     same(in a, left, right)
@@ -1591,19 +1618,6 @@ fn frozen_captures(in a: Ast, in p: Proof) -> ChunkSeq[ReapCapture] {
 fn reap_places(in a: Ast, left: u32, right: u32) -> bool {
     if left == none() || right == none() {
         return false;
-    }
-    let x = expr_at(in a, left);
-    let y = expr_at(in a, right);
-    if let Option::Some(l) = slice_range(in a, x) {
-        if let Option::Some(r) = slice_range(in a, y) {
-            return same(in a, x.a, y.a)
-                && reap_ranges(
-                    number(in a, l.b),
-                    number(in a, l.c),
-                    number(in a, r.b),
-                    number(in a, r.c)
-                );
-        }
     }
     prefix(in a, left, right) || prefix(in a, right, left)
 }

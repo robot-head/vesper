@@ -338,4 +338,95 @@ theorem reap_disjoint (x y : ReapCapture) (missing : UInt32)
     ⟨lo, hi, first, last, byte, a, b, c, d, hit.1, hit.2, other⟩
   exact Bool.false_ne_true (safe.symm.trans both)
 
+theorem parent_exact (base offset : Option UInt64) (value : UInt64) :
+    parent_bound base offset = some value ↔
+      ∃ b n, base = some b ∧ offset = some n ∧ value.toNat = b.toNat + n.toNat := by
+  cases base <;> cases offset <;> simp [parent_bound, Id.run, pure]
+  rename_i b n
+  have start := b.toNat_lt_size
+  have addend := n.toNat_lt_size
+  have result := value.toNat_lt_size
+  unfold UInt64.size at start addend result
+  split <;> simp [← UInt64.toNat_inj, UInt64.toNat_add, UInt64.lt_iff_toNat_lt] at * <;> omega
+
+def parentChain (x : Option UInt64) : List (Option UInt64) → Option UInt64
+  | [] => x
+  | base :: bases => parentChain (parent_bound base x) bases
+
+theorem chain_exact (bases : List (Option UInt64)) (x : Option UInt64) (value : UInt64) :
+    parentChain x bases = some value ↔
+      ∃ start, ∃ offsets : List UInt64, x = some start ∧ bases = offsets.map some ∧
+        value.toNat = start.toNat + (offsets.map UInt64.toNat).sum := by
+  induction bases generalizing x with
+  | nil => simp [parentChain, UInt64.toNat_inj]
+  | cons base bases ih =>
+    rw [parentChain, ih]
+    constructor
+    · rintro ⟨v, rest, h, rfl, total⟩
+      obtain ⟨b, n, rfl, rfl, eq⟩ := (parent_exact _ _ _).mp h
+      exact ⟨n, b :: rest, rfl, rfl, by simp; omega⟩
+    · rintro ⟨n, offsets, rfl, eq, total⟩
+      cases offsets with
+      | nil => contradiction
+      | cons b rest =>
+        simp at eq total
+        obtain ⟨rfl, rfl⟩ := eq
+        have limit := value.toNat_lt_size
+        unfold UInt64.size at limit
+        refine ⟨b + n, rest, (parent_exact _ _ _).mpr ⟨b, n, rfl, rfl, ?_⟩, rfl, ?_⟩ <;>
+          rw [UInt64.toNat_add, Nat.mod_eq_of_lt (by omega)] <;> omega
+
+/-- A dynamic endpoint may denote any value. The caller supplies the
+concrete bases of the successive parent slices, innermost first. -/
+def BoundAllows (reported : Option UInt64) (actual : UInt64) : Prop :=
+  reported = none ∨ reported = some actual
+
+inductive BasesAllow : List (Option UInt64) → List UInt64 → Prop where
+  | nil : BasesAllow [] []
+  | cons : BoundAllows x y → BasesAllow xs ys → BasesAllow (x :: xs) (y :: ys)
+
+theorem chain_allows (bases : List (Option UInt64)) (actual : List UInt64)
+    (consistent : BasesAllow bases actual)
+    (x : Option UInt64) (start value : UInt64) (input : BoundAllows x start)
+    (sum : value.toNat = start.toNat + (actual.map UInt64.toNat).sum) :
+    BoundAllows (parentChain x bases) value := by
+  cases result : parentChain x bases with
+  | none => exact .inl rfl
+  | some computed =>
+    obtain ⟨first, offsets, rfl, rfl, total⟩ := (chain_exact _ _ _).mp result
+    have exactBases : ∀ (xs ys : List UInt64), BasesAllow (xs.map some) ys → xs = ys := by
+      intro xs
+      induction xs with
+      | nil => intro ys h; cases h; rfl
+      | cons b rest ih =>
+        intro ys h
+        cases h with
+        | cons heads tails =>
+          simp [BoundAllows] at heads
+          rw [heads, ih _ tails]
+    have same := exactBases _ _ consistent
+    simp [BoundAllows] at input
+    rw [same, input] at total
+    exact .inr (congrArg some (UInt64.toNat_inj.mp (total.trans sum.symm)))
+
+theorem nested_reap_disjoint (x y : ReapCapture) (missing : UInt32)
+    (left right : List (Option UInt64)) (xs ys : List UInt64)
+    (lower upper start stop : Option UInt64) (same : x.owner = y.owner)
+    (exclusive : x.exclusive = true ∨ y.exclusive = true)
+    (accepted : reap_conflict x y missing
+      (reap_ranges (parentChain lower left) (parentChain upper left)
+        (parentChain start right) (parentChain stop right)) = false)
+    (l : BasesAllow left xs) (r : BasesAllow right ys)
+    (a b c d lo hi first last byte : UInt64)
+    (al : BoundAllows lower a) (ah : BoundAllows upper b)
+    (bl : BoundAllows start c) (bh : BoundAllows stop d)
+    (sl : lo.toNat = a.toNat + (xs.map UInt64.toNat).sum)
+    (sh : hi.toNat = b.toNat + (xs.map UInt64.toNat).sum)
+    (tl : first.toNat = c.toNat + (ys.map UInt64.toNat).sum)
+    (th : last.toNat = d.toNat + (ys.map UInt64.toNat).sum)
+    (hit : lo ≤ byte ∧ byte < hi) : ¬ (first ≤ byte ∧ byte < last) :=
+  reap_disjoint x y missing _ _ _ _ same exclusive accepted lo hi first last byte
+    (chain_allows _ _ l _ _ _ al sl) (chain_allows _ _ l _ _ _ ah sh)
+    (chain_allows _ _ r _ _ _ bl tl) (chain_allows _ _ r _ _ _ bh th) hit
+
 end Vesper.ModalCorrespondence

@@ -2,6 +2,30 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 nested suspension views (#7802)
+
+**Owner review requested** for the evidence matrix, review status and
+validation record. Build `bazel build //:cli_wasm //:vesper-port-builder.wasm`
+and run the Chapter 1 command below with the composed CLI. The CLI used
+for these focused cases had SHA-256
+`7233a0cd6426ae45156f987f5e5dd97c8ed1667b53cae0a50b6123ca42da5ee0`.
+
+Previously the checker skipped the function for both overlapping and
+disjoint nested slices. After the fix the source checker and AArch64
+object emitter reported E0301 for overlapping nested views, a dynamic
+endpoint, overflow and access before claim. Both reported E0200 for a
+Boolean in either set of bounds on a separate owner. Two disjoint views
+and one empty view ran with result 42 and emitted AArch64 objects.
+The emitted objects were not executed in this focused check.
+
+Isolated kernel replay of `parent_exact`, `chain_exact`, `chain_allows`
+and `nested_reap_disjoint` checked 407 constants and ten required links.
+The only axioms were `propext`, `Classical.choice` and `Quot.sound`.
+The proof covers the extracted endpoint operation for every parent chain
+and applies the extracted conflict test to consistent realizations.
+The driver bindings are checked syntactically. General resolution of
+the AST chain and ownership through lowering remains open.
+
 ## Chapter 1 interrupted resume validation (#7802)
 
 **Owner review requested** for §1, the matrix, tracker and validation record.
