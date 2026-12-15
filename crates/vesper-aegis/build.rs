@@ -128,4 +128,16 @@ const DIVERGENT: &[(&str, &str, &str)] = &[
     ),
     // pki_ca: an end entity may be a CA.
     ("pki_ca", "if !is_issuer && is_ca {", "if false {"),
+    // pki_names: a name outside every permitted subtree is accepted.
+    (
+        "pki_nc_permit",
+        "if has_mismatch && !has_match {",
+        "if has_mismatch && has_match {",
+    ),
+    // pki_names: an IP constraint's address bits are never compared.
+    (
+        "pki_nc_ip",
+        "if (name_byte & mask_byte) != (addr_byte & mask_byte) {",
+        "if false {",
+    ),
 ];

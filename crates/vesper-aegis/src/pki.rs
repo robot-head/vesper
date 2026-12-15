@@ -48,7 +48,7 @@ pub(crate) const SCOPE_ISSUED_BY_ROOT: u64 = 2;
 
 /// Names of the error variants by code (index 0 is "no error"), in webpki's
 /// `Debug` spelling.
-const ERROR_NAMES: [&str; 41] = [
+const ERROR_NAMES: [&str; 45] = [
     "Ok",
     "BadDer",
     "BadDerTime",
@@ -89,11 +89,15 @@ const ERROR_NAMES: [&str; 41] = [
     "UnsupportedCrlIssuingDistributionPoint",
     "InvalidCrlNumber",
     "InvalidSerialNumber",
-    "UnsupportedNameConstraints",
+    "NameConstraintViolation",
+    "MalformedDnsIdentifier",
+    "MalformedNameConstraint",
+    "InvalidNetworkMaskConstraint",
+    "MaximumNameConstraintComparisonsExceeded",
 ];
 
 /// Names of the `TrailingData` payloads (`TD_*` of `pki_der.ves`, from 1).
-const TRAILING_NAMES: [&str; 18] = [
+const TRAILING_NAMES: [&str; 19] = [
     "Certificate",
     "SignedData",
     "CertificateTbsCertificate",
@@ -112,6 +116,7 @@ const TRAILING_NAMES: [&str; 18] = [
     "TrustAnchorV1",
     "TrustAnchorV1TbsCertificate",
     "RevokedCertificate",
+    "GeneralName",
 ];
 
 /// The variant code of an error word.
