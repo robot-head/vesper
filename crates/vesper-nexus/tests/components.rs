@@ -13,8 +13,10 @@ const FUEL: u64 = 10_000_000;
 mod reusable {
     use super::*;
     use vesper_nexus::interpreter::{
-        BORROWED, CONFIG, FINISHED, LINK_ERROR, OK, OUT_OF_FUEL, POISONED, PluginHost, RESOURCE,
-        TENANT_BUSY, UNREACHABLE, wasm_call, wasm_destroy, wasm_host, wasm_instantiate, wasm_state,
+        BATCH_ACTIVE, BORROWED, CONFIG, FINISHED, LINK_ERROR, OK, OUT_OF_FUEL, POISONED, PREEMPTED,
+        PluginHost, PluginRequest, RESOURCE, TENANT_BUSY, UNREACHABLE, wasm_admit, wasm_call,
+        wasm_destroy, wasm_dispatch, wasm_host, wasm_instantiate, wasm_instantiate_component,
+        wasm_progress, wasm_register_component, wasm_state,
     };
     use vesper_nexus::{CompiledComponent, PluginInstance};
 
@@ -264,6 +266,164 @@ mod reusable {
             ));
             assert_eq!(wasm_instantiate(&mut hosts.port, A, FUEL), Err(UNREACHABLE));
         }
+    }
+
+    #[test]
+    fn multiple_components_share_tenant_admission_startup_and_resources() {
+        let mut hosts = Hosts::new(BLOB_PLUGIN, 1);
+        let mut a = hosts.instantiate(A, FUEL);
+        assert!(wasm_register_component(&mut hosts.port, &[]).is_err());
+        let bytes = wat::parse_str(CTOR_THEN_TRAP).unwrap();
+        let trap = hosts.engine.compile(&bytes).unwrap();
+        let component = wasm_register_component(&mut hosts.port, &bytes).unwrap();
+        assert_eq!(component, 1);
+        assert_eq!(
+            wasm_instantiate_component(&mut hosts.port, u64::MAX, B, FUEL),
+            Err(LINK_ERROR)
+        );
+        assert!(matches!(
+            hosts.engine.instantiate_with_fuel(&trap, A, FUEL),
+            Err(PluginError::TenantBusy(A))
+        ));
+        assert_eq!(
+            wasm_instantiate_component(&mut hosts.port, component, A, FUEL),
+            Err(TENANT_BUSY)
+        );
+        assert!(matches!(
+            hosts.engine.instantiate_with_fuel(&trap, B, FUEL),
+            Err(PluginError::Instantiate(_))
+        ));
+        assert_eq!(
+            wasm_instantiate_component(&mut hosts.port, component, B, FUEL),
+            Err(UNREACHABLE)
+        );
+        hosts.run(&mut a, scenario::LEAK_RAW, 17);
+        assert!(matches!(
+            hosts.engine.instantiate_with_fuel(&trap, B, FUEL),
+            Err(PluginError::Instantiate(_))
+        ));
+        assert_eq!(
+            wasm_instantiate_component(&mut hosts.port, component, B, FUEL),
+            Err(RESOURCE)
+        );
+        hosts.check(&a);
+        hosts.destroy(a);
+        let b = hosts.instantiate(B, FUEL);
+        hosts.destroy(b);
+    }
+
+    #[test]
+    fn guest_handles_are_local_to_each_compiled_instance() {
+        const RAW: &str = "(call $raw (local.get $h))";
+        const HANDLE: &str = "(i64.extend_i32_u (local.get $h))";
+        const PEEK: &str = "(call $peek (local.get $arg))";
+        const TAG: &str = "(call $tag (i32.wrap_i64 (local.get $arg)))";
+        let text = BLOB_PLUGIN.replace(RAW, HANDLE).replace(PEEK, TAG);
+        let mut hosts = Hosts::new(&text, 4);
+        let mut a = hosts.instantiate(A, FUEL);
+        let mut b = hosts.instantiate(B, FUEL);
+        let first = hosts.run(&mut a, scenario::LEAK_RAW, 7);
+        assert_eq!(hosts.run(&mut b, scenario::LEAK_RAW, 9), first);
+        hosts.run(&mut a, scenario::HAPPY, 0);
+        let second = hosts.run(&mut b, scenario::LEAK_RAW, 11);
+        assert_ne!(first, second);
+        assert_eq!(hosts.run(&mut a, scenario::LEAK_RAW, 13), second);
+        assert_eq!(hosts.run(&mut a, scenario::PEEK_RAW, second), 13);
+        assert_eq!(hosts.run(&mut b, scenario::PEEK_RAW, second), 11);
+        hosts.destroy(a);
+        assert_eq!(hosts.run(&mut b, scenario::PEEK_RAW, first), 9);
+        hosts.run(&mut b, scenario::PEEK_RAW, 0);
+        assert!(b.is_poisoned());
+        hosts.destroy(b);
+    }
+
+    #[test]
+    fn full_registry_preserves_the_first_and_last_components() {
+        const CAPACITY: u64 = 16;
+        let bytes = wat::parse_str(BLOB_PLUGIN).unwrap();
+        let mut host = wasm_host(&bytes, 1).unwrap();
+        for index in 1..CAPACITY {
+            assert_eq!(wasm_register_component(&mut host, &bytes), Ok(index));
+        }
+        assert_eq!(wasm_register_component(&mut host, &bytes), Err(CONFIG));
+        for component in [0, CAPACITY - 1] {
+            let id = wasm_instantiate_component(&mut host, component, A, FUEL).unwrap();
+            let result = wasm_call(&mut host, id, scenario::HAPPY, 0);
+            assert_eq!((result.status, result.value), (OK, 7007));
+            wasm_destroy(&mut host, id).unwrap();
+        }
+    }
+
+    #[test]
+    fn scheduled_slices_resume_their_own_component() {
+        const RETURN_COUNTER: &str = "(return (local.get $i))";
+        const RETURN_NEXT: &str = "(return (i64.add (local.get $i) (i64.const 1)))";
+        const ITERATIONS: u64 = 100;
+        const QUANTUM: u64 = 20;
+        let mut hosts = Hosts::new(BLOB_PLUGIN, 2);
+        let mut a = hosts.instantiate(A, FUEL);
+        let bytes = wat::parse_str(BLOB_PLUGIN.replace(RETURN_COUNTER, RETURN_NEXT)).unwrap();
+        let changed = hosts.engine.compile(&bytes).unwrap();
+        let component = wasm_register_component(&mut hosts.port, &bytes).unwrap();
+        let mut b = hosts
+            .engine
+            .instantiate_with_fuel(&changed, B, FUEL)
+            .unwrap();
+        let id = wasm_instantiate_component(&mut hosts.port, component, B, FUEL).unwrap();
+        assert_eq!(id, b.instance_id());
+        assert_eq!(
+            hosts.run(&mut b, scenario::SPIN, ITERATIONS),
+            ITERATIONS + 1
+        );
+        let requests = [a.instance_id(), id].map(|id| PluginRequest {
+            id,
+            scenario: u64::from(scenario::SPIN),
+            arg: ITERATIONS,
+            quantum: QUANTUM,
+            deadline: u64::MAX,
+        });
+        wasm_admit(&mut hosts.port, &requests).unwrap();
+        assert_eq!(
+            wasm_register_component(&mut hosts.port, &bytes),
+            Err(BATCH_ACTIVE)
+        );
+        assert_eq!(
+            wasm_instantiate_component(&mut hosts.port, component, A, FUEL),
+            Err(BATCH_ACTIVE)
+        );
+        let first = hosts
+            .engine
+            .call_run(&mut a, scenario::SPIN, ITERATIONS)
+            .unwrap();
+        let second = hosts
+            .engine
+            .call_run(&mut b, scenario::SPIN, ITERATIONS)
+            .unwrap();
+        assert_ne!(first, second);
+        let mut completed = [false; 2];
+        while wasm_progress(&hosts.port).remaining > 0 {
+            for (index, done) in completed.iter_mut().enumerate() {
+                if *done {
+                    continue;
+                }
+                let event = wasm_dispatch(&mut hosts.port, index as u64).unwrap();
+                assert_eq!(event.tenant, [A, B][index]);
+                if event.status == PREEMPTED {
+                    continue;
+                }
+                assert_eq!(event.status, OK);
+                assert!(event.slice > 1);
+                assert_eq!(event.value, [first, second][index] as u64);
+                *done = true;
+            }
+        }
+        assert_eq!(completed, [true, true]);
+        hosts.check(&a);
+        hosts.check(&b);
+        hosts.destroy(a);
+        // Moving B into the vacant slot must preserve its component.
+        hosts.run(&mut b, scenario::SPIN, ITERATIONS);
+        hosts.destroy(b);
     }
 
     #[test]

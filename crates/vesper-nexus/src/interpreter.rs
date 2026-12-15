@@ -66,7 +66,10 @@
 //! discard the instance on a trap.
 //!
 //! `wasm_host` compiles a reusable blob plugin with shared, bounded
-//! resource and ticket tables. `wasm_instantiate` accepts at most one
+//! resource and ticket tables. Register additional plugins with
+//! `wasm_register_component` and pass the returned component index to
+//! `wasm_instantiate_component`. Index zero selects the initial plugin,
+//! as does `wasm_instantiate`. A host accepts at most one
 //! live instance per tenant. Keep the returned ID for `wasm_call`,
 //! `wasm_state` and `wasm_destroy`. Fuel is cumulative. A trap poisons
 //! that instance until destruction. The final state reports reclaimed
@@ -116,11 +119,12 @@ pub use crate::binding::{
     },
     wasm_admit, wasm_attach_core, wasm_attach_member, wasm_attach_pair, wasm_call, wasm_call_kv,
     wasm_cancel, wasm_core, wasm_destroy, wasm_dispatch, wasm_host, wasm_import_storage,
-    wasm_install_elements, wasm_instantiate, wasm_invoke, wasm_invoke_member, wasm_invoke_shared,
-    wasm_job, wasm_kv, wasm_link_core, wasm_link_libraries, wasm_open_core, wasm_open_kv,
-    wasm_play_journal, wasm_plugin, wasm_poll, wasm_progress, wasm_read_global, wasm_read_member,
-    wasm_record_journal, wasm_replay, wasm_schedule, wasm_share_memory, wasm_share_table,
-    wasm_start_kv, wasm_state, wasm_validate_core, wasm_values,
+    wasm_install_elements, wasm_instantiate, wasm_instantiate_component, wasm_invoke,
+    wasm_invoke_member, wasm_invoke_shared, wasm_job, wasm_kv, wasm_link_core, wasm_link_libraries,
+    wasm_open_core, wasm_open_kv, wasm_play_journal, wasm_plugin, wasm_poll, wasm_progress,
+    wasm_read_global, wasm_read_member, wasm_record_journal, wasm_register_component, wasm_replay,
+    wasm_schedule, wasm_share_memory, wasm_share_table, wasm_start_kv, wasm_state,
+    wasm_validate_core, wasm_values,
 };
 
 impl BlobSlot {
