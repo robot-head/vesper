@@ -224,7 +224,8 @@ theorem failure_exact (seed : ArithmeticSeeds) (base : Declare) (b : SessionBuil
     have endLit := (last k (by omega)).1
     dsimp only at lit endLit
     simp only [tag] at mid
-    simp only [failure_calls,lit,mid,endLit]
+    refine (failure_calls (nativeAt seed base k).calls.lit (runExit seed base k) b ctx index).trans ?_
+    simp only [lit,mid,endLit]
   · refine failure_path k b ctx index tag (failureBlock b ctx index) _
       (first k (by omega)).2 ?_ (last k (by omega)).2
     obtain ⟨n,rfl⟩ : ∃ n, k = n+1 := ⟨k-1,by omega⟩

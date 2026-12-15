@@ -1,5 +1,17 @@
 # Manuscript publication checks
 
+## Chapter 1 failure dependency check (#7802)
+
+**Owner review requested** for this record. The initial native audit
+accepted the proof terms, but the dependency check in
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE`
+found that simplification had eliminated the use of `failure_calls` in
+`failure_exact`. The revised proof composes that equality explicitly.
+The focused dependency replay and native audit passed for all 79 session
+roots, replaying 5,063 constants with only `propext`, `Classical.choice`
+and `Quot.sound`. The 363-page review PDF at `fe3d05709` passed
+`qpdf --check`. Neither check establishes publication readiness.
+
 ## Chapter 1 instruction packets and shared failure tail (#7802)
 
 **Owner review requested** for the evidence matrix and review records.
