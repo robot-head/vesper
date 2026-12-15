@@ -9,6 +9,118 @@ specification changes. The checked-in publication and receipts predate
 this draft. The [tracker](REVIEW-STATUS.md) distinguishes the checked
 examples from the remaining general proof obligations.
 
+### Compiler, runtime and proof replay after 2e5906dd6
+
+The shipped x86-64 Linux compiler built successfully. Its SHA-256 is
+`09b2310db4b79e35660604e57ca063245c44bbcca2826e1f4c93601d23c46767`.
+It passed 37 capability and effect tests, both benchmark entry tests
+and all eight contract tests, including building and executing the
+proof tool. The earlier failure in the compiled benchmark entry test
+no longer occurs. Clippy passed for the touched crates and all targets,
+including a run that built the Vesper ports.
+
+The bootstrap task reproduced the compiler and WAL hashes listed below.
+All five extractions matched between the two composed CLIs, including
+the new state and switch input. The bootstrap audit covered 55 theorems.
+The chapter run checked 177 named theorems in 21 modules. Its 16 root
+reports covered 37 distinct modules with 5,131 distinct theorem names,
+zero proof aliases and only `propext`, `Classical.choice` and `Quot.sound`.
+Repeating this run with the rebuilt native auditor produced byte-identical
+chapter reports. The switch comparison requires both Cargo target
+libraries and the commands below.
+
+Both publication checks accepted the same Typst 0.15.1 draft. It has
+305 pages, 375 bookmarks, 776 links, 206 preserved code blocks and
+eight embedded fonts. The two audits each checked 250 matrix theorems
+across 56 modules. The preceding draft failed both layout checks on
+a sparse last page. Tightening the vertical inset removed that page.
+QPDF found no syntax or stream errors. The review PDF SHA-256 is
+`2d21b6d7db98e1d3c8bde1dbabfbcd663d1f440dfc763e787c2f08a0d37169c3`.
+The website rebuild and all 18 checks passed. Use the same TARGET
+and QEMU as in the switch and state checks.
+
+```text
+typst compile --ignore-system-fonts --root . docs/manuscript/main.typ /tmp/draft.pdf
+qpdf --check /tmp/draft.pdf
+env VESPER_FIBER_ARTIFACTS=TARGET QEMU_AARCH64=QEMU TMPDIR=D aspect manuscript check-draft -- WASMTIME CLI.wasm LEAN TYPST /tmp/draft.pdf
+env VESPER_FIBER_ARTIFACTS=TARGET QEMU_AARCH64=QEMU TMPDIR=D aspect manuscript verify -- --pdf /tmp/draft.pdf --typst TYPST --lean LEAN --vesper VESPER
+```
+
+The website workflow now builds both archives and sets both variables
+for publication. Locally the switch comparison also passed with the
+workflow's stable Rust toolchain (1.100.1). Substituting an x86-64
+archive for the Arm one failed the ELF format check.
+
+### Linux fiber switches
+
+**Owner review requested** for the additions to §15.5 and Appendix A.1.
+The switch check assembles the two Linux definitions in
+`crates/vesper-fiber-abi/src/switch.rs` with LLVM. With
+`VESPER_FIBER_ARTIFACTS` set it requires exactly one defining object
+in each Rust archive. It compares that object and its linked symbol
+with the assembly input to Lean. This checked 33 AArch64 instructions
+and 54 System V x86-64 bytes. Leave the variable set for each proof
+and publication command when reproducing the archive comparison.
+
+```text
+cargo +1.100.0 build --locked -p vesper-fiber-abi --lib --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu
+env VESPER_FIBER_ARTIFACTS=TARGET aspect ci tests logos-sweep
+env VESPER_FIBER_ARTIFACTS=TARGET QEMU_AARCH64=QEMU VESPER_LEAN=LEAN VESPER_BIN=VESPER VESPER_AUDIT_REPORT=D/model.jsonl TMPDIR=D aspect ci lean
+env VESPER_FIBER_ARTIFACTS=TARGET QEMU_AARCH64=QEMU VESPER_AUDIT_REPORT=D/chapter.jsonl TMPDIR=D aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER
+```
+
+TARGET is the absolute Cargo target directory. The archive checks use
+`llvm-ar` and `llvm-nm` in addition to the object tools below. The Lean
+statements assume valid, separate frame ranges and a writable saved
+pointer slot. The round trips require the incoming frame to remain
+intact. The proofs use a decoder for the instructions in these symbols.
+They do not establish the hardware semantics of the instructions,
+prove valid inputs at every scheduler call or cover Windows or Darwin.
+
+For the runtime tests, use the AArch64 GNU linker with the matching
+Linux sysroot and a QEMU user-mode runner. The local run used GCC 15,
+QEMU 10.2.1 and the cross libc from Ubuntu. The AArch64 escrow, fiber
+lifecycle and floating-point environment suites passed seven tests.
+These were emulated runs. Setting VESPER_PROBE_RUNNER for the child
+processes allowed all 95 top-level fiber ABI and code generation tests
+to run. The timing test also passed separately. User-mode QEMU reported
+ENOSYS for io_uring, so the successful result there covers epoll only.
+Both drivers passed the kernel cancellation probe on the x86-64 host.
+
+The image check compared the proof inputs with the actual lifecycle
+executables on both architectures. It used the ELF load mappings and
+read the bytes with `od`. The 54 x86-64 bytes started at file offset
+7,817,120 (virtual address 7,821,216). The 132 Arm bytes started at
+5,478,000. Replacing the first instruction byte with zero in a copy of
+the Arm image failed the comparison at offset zero within the function.
+Fixtures cover a final file-backed byte, an overrun into zero-filled
+memory, partial and duplicate mappings, writable code and text relocations.
+
+The full-system task checks the copy of the executable that goes into
+the initramfs before booting an isolated AArch64 guest. It checks the
+actual completion messages from both drivers, the complete lifecycle
+suite and a clean shutdown. All 12 lifecycle tests passed on QEMU 10.2.1
+with the Ubuntu 7.0.0-14-generic kernel, including the blocked pipe read
+on each driver. Substitution of the passing escrow test binary failed the
+result checks and, after the image check was added, failed before boot
+because the switch symbol was missing. The guest used software CPU
+emulation. No physical Arm machine or storage device was tested here.
+
+```text
+env VESPER_PROBE_RUNNER='QEMU -L SYSROOT/usr/aarch64-linux-gnu' CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=GCC CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS='-C link-arg=--sysroot=SYSROOT' CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER='QEMU -L SYSROOT/usr/aarch64-linux-gnu' cargo +1.100.0 test --locked --target aarch64-unknown-linux-gnu -p vesper-fiber-abi -p vesper-fiber-codegen --all-targets --no-fail-fast -- --test-threads 1
+env VESPER_FIBER_ARTIFACTS=TARGET aspect acceptance test-fiber-images -- HOST_LIFECYCLE LIFECYCLE
+env VESPER_FIBER_ARTIFACTS=TARGET aspect acceptance test-fiber-guest -- IMAGE BUSYBOX LIBDIR LIFECYCLE
+```
+
+Use an uncompressed arm64 Linux Image, a static AArch64 BusyBox with
+init, mount and poweroff, the AArch64 runtime library directory and
+the `tests/lifecycle.rs` executable printed by Cargo. HOST_LIFECYCLE
+is the executable printed for the same suite on x86-64. The full-system
+task uses GNU cpio and `qemu-system-aarch64`. For a local emulator set
+QEMU_SYSTEM_AARCH64 to its absolute path. Reuse the cross-compilation
+environment and run `cargo +1.100.0 test --locked --target aarch64-unknown-linux-gnu -p vesper-fiber-codegen --test sh7 -- --ignored --nocapture`
+for the timing control.
+
 ### Ownership, arena and AArch64 replay
 
 **Owner review requested** for the executable correspondence example in
@@ -348,7 +460,9 @@ convention. Cross-compilation leaves execution on those hosts unverified.
 
 ### Self-hosted export checks
 
-Stage 2 also checked `riscv64gc-unknown-linux-gnu`, in addition to the five
+Both the rebuilt native CLI and the composed Wasm CLI passed the six
+Forge comparisons against `96e6905dc` and the Span control. These include
+`riscv64gc-unknown-linux-gnu`, in addition to the five
 targets above. The Forge library has 15 externals and no nominal types.
 The x86-64 Linux Span control has 12 externals and seven nominal types.
 The layout proof checks every field against the declared bounds and
@@ -361,14 +475,17 @@ Substitute an absolute scratch directory for D and the absolute path of
 `crates/vesper-forge-runner/vesper` for CURRENT. Use the corresponding
 directory under D/main for BASE. For Span use the current
 `crates/vesper-span/vesper` for both, with library name `span`.
+Repeat the two builds with VESPER in place of the Wasmtime invocation
+through CLI.wasm and prefix their output names with `native-`.
 
 ```text
 mkdir -p D/main
-git archive -o D/main.tar 02df4d0b6 crates/vesper-forge-runner/vesper
+git archive -o D/main.tar 96e6905dc crates/vesper-forge-runner/vesper
 tar -xf D/main.tar -C D/main
 WASMTIME --dir=BASE --dir=D CLI.wasm build --lib --target TARGET --lib-name forge_runner BASE -o D/base.o --interface D/base.json
 WASMTIME --dir=CURRENT --dir=D CLI.wasm build --lib --target TARGET --lib-name forge_runner CURRENT -o D/current.o --interface D/current.json
-aspect ci compare-export-builds -- WASMTIME CLI.wasm TARGET forge_runner BASE CURRENT D/base.o D/current.o
+env VESPER_LEAN=LEAN TMPDIR=D aspect ci compare-export-builds -- WASMTIME CLI.wasm TARGET forge_runner BASE CURRENT D/base.o D/current.o
+env VESPER_LEAN=LEAN TMPDIR=D aspect ci compare-export-builds -- VESPER TARGET forge_runner BASE CURRENT D/native-base.o D/native-current.o
 ```
 
 ### Repository checks
