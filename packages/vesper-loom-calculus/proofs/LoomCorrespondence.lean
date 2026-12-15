@@ -6376,4 +6376,201 @@ theorem initial_rows (l : L) (fit : rowSpace l) :
 
 end
 
+section
+
+
+def featureSlot (b : L) (p j : UInt64) := add (mul p b.nf) j
+
+structure FeatureSpan (b : L) (p : UInt64) (x : Span) : Prop where
+  packed : ValidSpan b x
+  inside : p < b.np
+  fits : b.np.toNat * b.nf.toNat < UInt64.size
+  length : b.frow.size = b.np.toNat * b.nf.toNat
+  mapped : ∀ d, member b x d → fx b d < b.nf ∧ sw b.flist (fx b d) = d
+  inverse : ∀ j, j < b.nf → fx b (sw b.flist j) = j
+
+def featuresWritten (b : L) (p : UInt64) (x : Span) (i : UInt64) (bits : Array Bool) :=
+  bits.size = b.frow.size ∧ ∀ slot,
+    sbool bits slot = true ↔ sbool b.frow slot = true ∨
+      ∃ d, seen b x i d ∧ featureSlot b p (fx b d) = slot
+
+variable {b : L} {p i : UInt64} {x : Span} {bits : Array Bool}
+
+theorem feature_slot_eq (valid : FeatureSpan b p x)
+    {q c d : UInt64} (inside : q < b.np) (left : c < b.nf) (right : d < b.nf)
+    (eq : featureSlot b p c = featureSlot b q d) : p = q ∧ c = d := by
+  have equal := congrArg UInt64.toNat eq
+  unfold featureSlot at equal
+  rw [(cell_exact valid.fits valid.inside left).1, (cell_exact valid.fits inside right).1] at equal
+  have same : p = q := by
+    apply UInt64.toNat_inj.mp
+    have l : c.toNat < b.nf.toNat := left
+    have r : d.toNat < b.nf.toNat := right
+    apply Nat.le_antisymm
+    · apply Nat.le_of_not_lt
+      intro h
+      have order := Nat.mul_le_mul_right b.nf.toNat
+        (show q.toNat + 1 ≤ p.toNat by omega)
+      rw [Nat.succ_mul] at order
+      omega
+    · apply Nat.le_of_not_lt
+      intro h
+      have order := Nat.mul_le_mul_right b.nf.toNat
+        (show p.toNat + 1 ≤ q.toNat by omega)
+      rw [Nat.succ_mul] at order
+      omega
+  rw [same] at equal
+  exact ⟨same, UInt64.toNat_inj.mp (by omega)⟩
+
+theorem feature_cell (valid : FeatureSpan b p x) (written : featuresWritten b p x x.count bits)
+    {q j : UInt64} (inside : q < b.np) (col : j < b.nf) :
+    sbool bits (featureSlot b q j) = true ↔ sbool b.frow (featureSlot b q j) = true ∨
+      (p = q ∧ member b x (sw b.flist j)) := by
+  rw [written.2]
+  refine or_congr Iff.rfl ?_
+  constructor
+  · rintro ⟨d, mem, slot⟩
+    obtain ⟨lt, id⟩ := valid.mapped d mem
+    obtain ⟨eq, same⟩ := feature_slot_eq valid inside lt col slot
+    exact ⟨eq, by rw [← same, id]; exact mem⟩
+  · rintro ⟨rfl, mem⟩
+    exact ⟨_, mem, by rw [valid.inverse j col]⟩
+
+end
+
+section
+
+
+def addRequest (b : L) (p : UInt64) (x : Span) (i : UInt64) (bits : Array Bool) :=
+  (setb bits (featureSlot b p (fx b (id_at b (add x.start i)))) true).2
+
+variable {b : L} {p i : UInt64} {x : Span} {bits : Array Bool}
+
+theorem requested_next (valid : FeatureSpan b p x) (lt : i < x.count)
+    (prior : featuresWritten b p x i bits) :
+    featuresWritten b p x (i + 1) (addRequest b p x i bits) := by
+  let id := id_at b (add x.start i)
+  have mem : member b x id := ⟨i, lt, span_id valid.packed lt⟩
+  have bound := cell_exact valid.fits valid.inside (valid.mapped id mem).1
+  have fits : (featureSlot b p (fx b id)).toNat < bits.size := by
+    rw [prior.1, valid.length, featureSlot, bound.1]
+    exact bound.2
+  refine ⟨(set_size _ _ _).trans prior.1, ?_⟩
+  intro slot
+  unfold addRequest
+  rw [set_read _ _ _ _ fits]
+  by_cases eq : featureSlot b p (fx b id) = slot
+  · refine ⟨fun _ => .inr ⟨id, (span_next valid.packed lt id).mpr (.inr rfl), eq⟩, ?_⟩
+    exact fun _ => ite_eq_left eq
+  · rw [ite_eq_right eq, prior.2]
+    refine or_congr Iff.rfl ?_
+    constructor
+    · rintro ⟨d, seen, atSlot⟩
+      exact ⟨d, (span_next valid.packed lt d).mpr (.inl seen), atSlot⟩
+    · rintro ⟨d, seen, atSlot⟩
+      rcases (span_next valid.packed lt d).mp seen with earlier | current
+      · exact ⟨d, earlier, atSlot⟩
+      · subst d
+        exact False.elim (eq atSlot)
+
+def requestLoop : Nat → UInt64 → UInt64 → UInt64 → UInt64 → L → Unit × L
+  | 0 => fun _ _ _ _ _ => default
+  | f + 1 => openq1 (requestLoop f)
+
+def requestCode (f : Nat) := openq (requestLoop f)
+def rootCode (f : Nat) := openx (requestCode f)
+
+abbrev requestStepCost : Nat := 3
+abbrev requestEndCost : Nat := 2
+abbrev requestEntryCost : Nat := 2
+
+theorem request_loop {i : UInt64} {bits : Array Bool} (valid : FeatureSpan b p x) (le : i.toNat ≤ x.count.toNat)
+    (prior : featuresWritten b p x i bits) :
+    ∃ result, featuresWritten b p x x.count result ∧
+      Both (fun f => requestLoop f i x.count x.start (mul p b.nf) { b with frow := bits })
+        (fun f => «$block_request_features_1$fuel» f i x.count x.start (mul p b.nf)
+          { b with frow := bits }) ((), { b with frow := result }) := by
+  by_cases lt : i < x.count
+  · have before : i.toNat < x.count.toNat := lt
+    have step := successor lt
+    obtain ⟨result, done, ⟨k, run⟩, j, check⟩ :=
+      request_loop valid (i := i + 1) (by omega) (requested_next valid lt prior)
+    refine ⟨result, done, ⟨k + 1, fun f => ?_⟩, j + requestStepCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, requestLoop]
+      simp only [openq1, decide_eq_true lt]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_request_features_1$fuel», «$block_request_features_2$fuel»,
+        «$block_request_features_4$fuel», decide_eq_true lt]
+      exact check f
+  · have eq := UInt64.toNat_inj.mp (Nat.le_antisymm le (Nat.le_of_not_lt lt))
+    subst i
+    refine ⟨bits, prior, ⟨1, fun f => ?_⟩, requestEndCost, fun f => ?_⟩
+    · rw [requestLoop]
+      simp only [openq1, decide_eq_false lt]
+      rfl
+    · simp only [«$block_request_features_1$fuel», «$block_request_features_3$fuel»,
+        decide_eq_false lt]
+      rfl
+termination_by x.count.toNat - i.toNat
+decreasing_by omega
+
+end
+
+section
+
+
+def requestedFeatures (b : L) (p : UInt64) (x : Span) (bits : Array Bool) :=
+  bits.size = b.frow.size ∧ ∀ q j, q < b.np → j < b.nf →
+    (sbool bits (featureSlot b q j) = true ↔ sbool b.frow (featureSlot b q j) = true ∨
+      (p = q ∧ member b x (sw b.flist j)))
+
+variable {b : L} {p : UInt64} {x : Span}
+
+theorem feature_request (valid : FeatureSpan b p x) :
+    ∃ bits, requestedFeatures b p x bits ∧
+      Both (fun f => requestCode f b (mul p b.nf) x.start x.count)
+        (fun f => «request_features$fuel» f b (mul p b.nf) x.start x.count)
+        ((), { b with frow := bits }) := by
+  have initial : featuresWritten b p x 0 b.frow := by
+    refine ⟨rfl, fun slot => ?_⟩
+    simp [seen]
+  obtain ⟨bits, written, ⟨k, run⟩, j, check⟩ := request_loop valid (by simp) initial
+  refine ⟨bits, ⟨written.1, fun _ _ => feature_cell valid written⟩,
+    ⟨k, fun f => run f⟩, j + requestEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  simp only [«request_features$fuel», «$block_request_features_0$fuel»]
+  exact check f
+
+def rootSpan (r : Root) : Span := ⟨r.feat_at, r.feat_n⟩
+def defaultSpan (m : Man) : Span := ⟨m.fs_at, m.fs_n⟩
+
+theorem root_request (r : Root) (valid : FeatureSpan b p (rootSpan r)) :
+    ∃ bits, requestedFeatures b p (rootSpan r) bits ∧
+      Both (fun f => rootCode f b p r) (fun f => «request_root$fuel» f b p r)
+        ((), { b with frow := bits, queue := b.queue.push p }) := by
+  obtain ⟨bits, done, ⟨k, run⟩, j, check⟩ := feature_request valid
+  refine ⟨bits, done, ⟨k, fun f => ?_⟩, j + 1, fun f => ?_⟩
+  · simp only [rootSpan] at run
+    simp only [rootCode, openx, run]
+    rfl
+  · simp only [rootSpan] at check
+    rw [← Nat.add_assoc]
+    simp only [«request_root$fuel», Bind.bind, Option.bind, check]
+    rfl
+
+theorem default_request (m : Man) (selected : Selected b p m)
+    (valid : FeatureSpan b p (defaultSpan m)) :
+    let current := man b (sw b.psel p)
+    ∃ bits, requestedFeatures b p (defaultSpan m) bits ∧
+      Both (fun f => requestCode f b (mul p b.nf) current.fs_at current.fs_n)
+        (fun f => «request_features$fuel» f b (mul p b.nf) current.fs_at current.fs_n)
+        ((), { b with frow := bits }) := by
+  have read : man b (sw b.psel p) = m := manifest_read rfl selected
+  dsimp only
+  rw [read]
+  exact feature_request valid
+
+end
+
 end Vesper.LoomCorrespondence
