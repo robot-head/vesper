@@ -2,6 +2,11 @@
 use std::{net::UdpSocket, time::Duration};
 use vesper_prism_h3::endpoint::{EndpointConfig, binding as tls};
 
+pub const ADDRESS_KEY: &[u8] = &[0x63; 32];
+pub const CLIENT_IP: &[u8] = &[127, 0, 0, 1];
+pub const RETRY_ID: &[u8] = b"retry";
+pub const RETRY_NS: u64 = 500 * MS;
+pub const NEW_NS: u64 = 60_000 * MS;
 pub const NAME: &[u8] = b"warp.test";
 pub const ALPN: &[u8] = b"h3";
 pub const ORIGINAL: &[u8] = b"original";
@@ -21,6 +26,10 @@ pub fn params(scid: &[u8], server: bool) -> Vec<u8> {
 }
 
 pub fn params_with_migration(scid: &[u8], server: bool, enabled: bool) -> Vec<u8> {
+    params_with_reset(scid, server, enabled, &[])
+}
+
+pub fn params_with_reset(scid: &[u8], server: bool, enabled: bool, token: &[u8]) -> Vec<u8> {
     use tls::repr::vesper__warp_2tls__params__ParamSpan as Span;
     let mut p = tls::params_default();
     p.initial_source_connection_id = Span {
@@ -36,6 +45,14 @@ pub fn params_with_migration(scid: &[u8], server: bool, enabled: bool) -> Vec<u8
             len: ORIGINAL.len() as u64,
         };
         source.extend(ORIGINAL);
+        if !token.is_empty() {
+            p.stateless_reset_token = Span {
+                present: vesper_port_abi::Word::new(true),
+                start: source.len() as u64,
+                len: token.len() as u64,
+            };
+            source.extend(token);
+        }
     }
     p.disable_active_migration = vesper_port_abi::Word::new(!enabled);
     p.max_idle_timeout_ms = MAX_IDLE_MS;

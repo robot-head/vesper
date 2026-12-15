@@ -71,6 +71,10 @@ fn server_config_with(
 }
 
 fn client_config() -> ClientConfig {
+    client_config_with_early(false)
+}
+
+fn client_config_with_early(enabled: bool) -> ClientConfig {
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(TEST_CA.to_vec())).unwrap();
     let time = Arc::new(FixedTime(UnixTime::since_unix_epoch(Duration::from_secs(
@@ -82,6 +86,7 @@ fn client_config() -> ClientConfig {
         .with_root_certificates(roots)
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"h3".to_vec()];
+    tls.enable_early_data = enabled;
     let mut cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(Arc::new(tls)).unwrap()));
     cfg.transport_config(transport_config());
     cfg
@@ -115,7 +120,10 @@ impl quinn_proto::crypto::HmacKey for ResetKey {
 }
 
 fn endpoint(server: Option<Arc<ServerConfig>>) -> Endpoint {
-    let config = quinn_proto::EndpointConfig::new(Arc::new(ResetKey));
+    const CID_KEY: u64 = 9;
+    let mut config = quinn_proto::EndpointConfig::new(Arc::new(ResetKey));
+    // A restarted peer must still recognize the CIDs it issued.
+    config.cid_generator(|| Box::new(quinn_proto::HashedConnectionIdGenerator::from_key(CID_KEY)));
     Endpoint::new(Arc::new(config), server, false, Some([9; 32]))
 }
 
@@ -128,12 +136,21 @@ struct Peer {
 
 impl Peer {
     fn recv(&mut self, at: Instant, from: SocketAddr, d: &[u8]) {
+        self.recv_with_retry(at, from, d, false);
+    }
+
+    fn recv_with_retry(&mut self, at: Instant, from: SocketAddr, d: &[u8], validate: bool) -> bool {
         self.buf.clear();
         match self
             .ep
             .handle(at, from, None, None, BytesMut::from(d), &mut self.buf)
         {
             Some(DatagramEvent::NewConnection(incoming)) => {
+                if validate && !incoming.remote_address_validated() {
+                    let t = self.ep.retry(incoming, &mut self.buf).unwrap();
+                    self.out.push(self.buf[..t.size].to_vec());
+                    return true;
+                }
                 let c = self.ep.accept(incoming, at, &mut self.buf, None).unwrap();
                 self.conn = Some(c);
             }
@@ -147,6 +164,7 @@ impl Peer {
             Some(DatagramEvent::Response(t)) => self.out.push(self.buf[..t.size].to_vec()),
             None => {}
         }
+        false
     }
 
     fn drive(&mut self, at: Instant) {
@@ -516,6 +534,8 @@ mod interop {
     };
     use wire::{ALPN, CLIENT, HISTORY, MS, MTU, NAME, ORIGINAL, PKT_QUEUE, RTT_NS, Wire};
 
+    const RESET_KEY: &[u8] = &[0x58; 32];
+    const PROBE: &[u8] = &[0x42; 96];
     const ISSUED_MS: u64 = 1_000;
     const RESUME_MS: u64 = ISSUED_MS + 1;
     const POLLS: u64 = 2_000;
@@ -533,10 +553,20 @@ mod interop {
         base: Instant,
         now: u64,
         packet: [u8; MTU],
+        validate: bool,
+        permit_early: bool,
+        retries: usize,
+        token: Vec<u8>,
+        server_params: Option<Vec<u8>>,
     }
 
     impl Link {
         fn new(server: bool, config: Option<Arc<ServerConfig>>) -> Self {
+            Self::with_config(server.then(client_config), config)
+        }
+
+        fn with_config(client: Option<ClientConfig>, config: Option<Arc<ServerConfig>>) -> Self {
+            let server = client.is_some();
             let base = Instant::now();
             let mut peer = Peer {
                 ep: endpoint(config),
@@ -545,8 +575,7 @@ mod interop {
                 buf: vec![],
             };
             let address = if server { S_ADDR } else { C_ADDR }.parse().unwrap();
-            if server {
-                let mut config = client_config();
+            if let Some(mut config) = client {
                 config.initial_dst_cid_provider(Arc::new(|| {
                     quinn_proto::ConnectionId::new(ORIGINAL)
                 }));
@@ -560,6 +589,11 @@ mod interop {
                 base,
                 now: 0,
                 packet: [0; MTU],
+                validate: false,
+                permit_early: false,
+                retries: 0,
+                token: vec![],
+                server_params: None,
             }
         }
 
@@ -570,7 +604,97 @@ mod interop {
 
         fn transmit(&mut self, n: usize, at: Instant) {
             self.wire.transfer(&mut self.packet[..n], !self.server);
-            self.peer.recv(at, self.address, &self.packet[..n]);
+            if self
+                .peer
+                .recv_with_retry(at, self.address, &self.packet[..n], self.validate)
+            {
+                self.retries += 1;
+            }
+        }
+
+        fn admit(&mut self, tls: &mut tls::QuicTls, local: &mut Vec<u8>) -> tls::Channel {
+            let port = self.wire.a.local_addr().unwrap().port();
+            for _ in 0..POLLS {
+                let at = self.tick();
+                self.peer.drive(at);
+                if self.peer.out.is_empty() {
+                    continue;
+                }
+                let mut d = self.peer.out.remove(0);
+                self.wire.transfer(&mut d, true);
+                let admission = tls::admit_initial(
+                    wire::ADDRESS_KEY,
+                    wire::CLIENT_IP,
+                    port,
+                    &d,
+                    self.now,
+                    wire::RETRY_NS,
+                    wire::NEW_NS,
+                )
+                .unwrap();
+                if !admission.as_ref().validated() {
+                    assert_eq!(self.retries, 0);
+                    self.retries += 1;
+                    let n = tls::admit_retry(
+                        &admission,
+                        wire::ADDRESS_KEY,
+                        wire::CLIENT_IP,
+                        port,
+                        wire::RETRY_ID,
+                        self.now,
+                        &mut self.packet,
+                    )
+                    .unwrap();
+                    // Retry supersedes all datagrams in the original flight.
+                    self.peer.out.clear();
+                    self.transmit(n as usize, at);
+                    continue;
+                }
+                assert_eq!(admission.as_ref().retried(), self.retries != 0);
+                *local = tls::admit_parameters(&admission, wire::SERVER, local).unwrap();
+                let mut channel = tls::channel_admitted(
+                    tls,
+                    &admission,
+                    wire::SERVER,
+                    MTU as u64,
+                    RTT_NS,
+                    HISTORY,
+                )
+                .unwrap();
+                tls::channel_receive(&mut channel, tls, &mut d, self.now).unwrap();
+                return channel;
+            }
+            panic!("missing validated Initial");
+        }
+
+        fn pump(&mut self, transport: &mut ScheduledTransport) {
+            let at = self.tick();
+            if transport.deadline() <= self.now {
+                transport.timeout(self.now).unwrap();
+            }
+            for _ in 0..PKT_QUEUE {
+                let n = transport.send(self.now, &mut self.packet).unwrap();
+                if n == 0 {
+                    break;
+                }
+                self.transmit(n, at);
+            }
+            self.peer.drive(at);
+            for mut d in std::mem::take(&mut self.peer.out) {
+                self.wire.transfer(&mut d, self.server);
+                transport.receive(&mut d, self.now).unwrap();
+            }
+        }
+
+        fn confirmed(&mut self) -> ScheduledTransport {
+            let mut transport = self.establish(None, false, None, None).unwrap();
+            for _ in 0..POLLS {
+                self.pump(&mut transport);
+                if transport.ready() && !self.peer.conn.as_ref().unwrap().1.is_handshaking() {
+                    return transport;
+                }
+            }
+            panic!("handshake did not confirm");
         }
 
         fn reject_certificate(&mut self, path: &mut tls::Channel, state: &tls::QuicTls) {
@@ -599,18 +723,25 @@ mod interop {
 
         fn establish(
             &mut self,
-            ticket: Option<&mut SessionTicket>,
+            mut ticket: Option<&mut SessionTicket>,
             expect_retry: bool,
             trust: Option<(&tls::TrustStore, u64)>,
             data: Option<&[u8]>,
         ) -> Result<ScheduledTransport, tls::ChannelVerifyWithStoreError> {
             let mut pending = ClientHandshake::default();
             let source = if self.server { wire::SERVER } else { CLIENT };
-            let local = wire::params(source, self.server);
+            let mut local = if let Some(params) = self.server_params.take() {
+                params
+            } else if self.server {
+                let token = tls::reset_secret(RESET_KEY, source).unwrap();
+                wire::params_with_reset(source, self.server, true, &token)
+            } else {
+                wire::params(source, self.server)
+            };
             let cipher = Cipher::Aes128Gcm;
             let mut tls = if self.server {
                 tls::channel_listen(cipher)
-            } else if let Some(ticket) = ticket {
+            } else if let Some(ticket) = ticket.take() {
                 if data.is_some() {
                     ticket
                         .resume_early_client(NAME, ALPN, &local, RESUME_MS)
@@ -621,8 +752,14 @@ mod interop {
             } else {
                 tls::quic_tls_client_with_cipher(cipher, NAME, ALPN, &local, &mut vec![]).unwrap()
             };
-            let mut path =
-                tls::channel_new(&tls, ORIGINAL, source, MTU as u64, RTT_NS, HISTORY).unwrap();
+            let mut path = if self.server && self.validate {
+                self.admit(&mut tls, &mut local)
+            } else {
+                tls::channel_new(&tls, ORIGINAL, source, MTU as u64, RTT_NS, HISTORY).unwrap()
+            };
+            if !self.token.is_empty() {
+                tls::channel_use_token(&mut path, &self.token).unwrap();
+            }
             if expect_retry {
                 tls::channel_bbr(&mut path, wire::MAX_PACING_LEAD_NS, self.now).unwrap();
             }
@@ -658,7 +795,9 @@ mod interop {
                     }
                     self.transmit(n as usize, at);
                 }
-                if let Some(early) = &mut early {
+                if !self.server
+                    && let Some(early) = &mut early
+                {
                     let n = tls::early_send(early, &path, &mut tls, self.now, &mut self.packet)
                         .unwrap();
                     if n > 0 {
@@ -682,6 +821,46 @@ mod interop {
                 }
                 match path.as_ref().progress() {
                     tls::Progress::AcceptClient => {
+                        if let Some(ticket) = ticket.take() {
+                            assert_eq!(tls::channel_identity(&path).unwrap(), ticket.identity());
+                            let mut prefs = tls::preferences_new();
+                            assert!(tls::preferences_cipher(&mut prefs, cipher).unwrap());
+                            assert!(tls::preferences_protocol(&mut prefs, ALPN).unwrap());
+                            if self.permit_early {
+                                tls::channel_allow_early(&mut path).unwrap();
+                            }
+                            assert!(
+                                ticket
+                                    .resume_server(&mut path, &mut tls, &prefs, &local, RESUME_MS)
+                                    .unwrap()
+                            );
+                            // Before ServerHello only 0-RTT can follow the Initial.
+                            assert!(!short.is_empty());
+                            if self.permit_early {
+                                let mut recv =
+                                    tls::early_start(&mut path, &tls, &local, wire::config().slots)
+                                        .unwrap();
+                                for mut d in short.drain(..) {
+                                    assert_eq!(
+                                        tls::early_receive(
+                                            &mut recv, &path, &mut tls, &mut d, self.now
+                                        )
+                                        .unwrap(),
+                                        d.len() as u64
+                                    );
+                                }
+                                early = Some(recv);
+                            } else {
+                                for mut d in short.drain(..) {
+                                    assert_eq!(
+                                        tls::channel_receive(&mut path, &mut tls, &mut d, self.now)
+                                            .unwrap(),
+                                        d.len() as u64
+                                    );
+                                }
+                            }
+                            continue;
+                        }
                         let mut chain = tls::server_chain_new();
                         assert!(tls::server_chain_add(&mut chain, SERVER_CERT).unwrap());
                         tls::channel_accept(
@@ -1038,6 +1217,261 @@ mod interop {
                 }
             }
         }
+    }
+
+    #[test]
+    fn quinn_client_accepts_a_vesper_preferred_address() {
+        const PREFERRED: &[u8] = b"server02";
+        const ALIASES: [&[u8]; 2] = [b"server03", b"server04"];
+        const ORIGINAL_PATH: u64 = 0;
+        const FIRST_ALIAS: u64 = 2;
+        let alternate = Wire::new();
+        let SocketAddr::V4(socket) = alternate.a.peer_addr().unwrap() else {
+            unreachable!()
+        };
+        let mut link = Link::new(true, None);
+        let token = tls::reset_secret(RESET_KEY, PREFERRED).unwrap();
+        link.server_params = Some(
+            tls::params_with_preferred(
+                &wire::params(wire::SERVER, true),
+                &socket.ip().octets(),
+                socket.port(),
+                &[],
+                0,
+                PREFERRED,
+                &token,
+            )
+            .unwrap(),
+        );
+        let mut server = link.confirmed();
+        // The preferred address already consumed sequence 1 and one
+        // active CID slot. Quinn keeps sending to the original address.
+        for (seq, cid) in (FIRST_ALIAS..).zip(ALIASES) {
+            let token = tls::reset_secret(RESET_KEY, cid).unwrap();
+            assert_eq!(server.issue_id(cid, &token).unwrap(), seq);
+        }
+        for _ in 0..PKT_QUEUE {
+            link.pump(&mut server);
+            if link
+                .peer
+                .conn
+                .as_ref()
+                .unwrap()
+                .1
+                .stats()
+                .frame_rx
+                .new_connection_id
+                >= ALIASES.len() as u64
+            {
+                break;
+            }
+        }
+        let peer = &mut link.peer.conn.as_mut().unwrap().1;
+        assert_eq!(
+            peer.stats().frame_rx.new_connection_id,
+            ALIASES.len() as u64
+        );
+        assert_eq!(peer.remote_address(), link.address);
+        peer.datagrams()
+            .send(Bytes::from_static(PROBE), false)
+            .unwrap();
+        link.pump(&mut server);
+        assert_eq!(server.recv_datagram().as_deref(), Some(PROBE));
+        assert_eq!(server.current_path(), ORIGINAL_PATH);
+    }
+
+    #[test]
+    fn quinn_client_sends_zero_rtt_to_vesper() {
+        const LIFETIME_SECS: u64 = 60;
+        for permit in [true, false] {
+            let config = client_config_with_early(true);
+            let mut first = Link::with_config(Some(config.clone()), None);
+            let mut server = first.confirmed();
+            let mut ticket = server.issue_early_ticket(ISSUED_MS, LIFETIME_SECS).unwrap();
+            first.pump(&mut server);
+
+            let mut link = Link::with_config(Some(config), None);
+            link.permit_early = permit;
+            let peer = &mut link.peer.conn.as_mut().unwrap().1;
+            assert!(peer.has_0rtt());
+            let id = peer.streams().open(Dir::Bi).unwrap();
+            assert_eq!(peer.send_stream(id).write(PROBE).unwrap(), PROBE.len());
+            peer.send_stream(id).finish().unwrap();
+
+            let mut resumed = link
+                .establish(Some(&mut ticket), false, None, None)
+                .unwrap();
+            assert!(resumed.resumed());
+            assert_eq!(resumed.early_accepted(), permit);
+            assert_eq!(link.peer.conn.as_ref().unwrap().1.accepted_0rtt(), permit);
+            // Rejected bytes must be replayed by the application. Quinn
+            // discards the tentative stream on rejection.
+            if !permit {
+                assert!(resumed.accept().is_none());
+                let peer = &mut link.peer.conn.as_mut().unwrap().1;
+                let replay = peer.streams().open(Dir::Bi).unwrap();
+                assert_eq!(replay, id);
+                assert_eq!(peer.send_stream(replay).write(PROBE).unwrap(), PROBE.len());
+                peer.send_stream(replay).finish().unwrap();
+                link.pump(&mut resumed);
+            }
+            let id = u64::from(id);
+            assert_eq!(resumed.accept(), Some(id));
+            let mut buf = [0; MTU];
+            let read = resumed.read(id, &mut buf).unwrap();
+            assert!(read.fin);
+            assert_eq!(&buf[..read.len], PROBE);
+            assert_eq!(resumed.write(id, PROBE).unwrap(), PROBE.len());
+            resumed.finish(id).unwrap();
+            link.pump(&mut resumed);
+            let mut peer = QuinnTransport {
+                conn: &mut link.peer.conn.as_mut().unwrap().1,
+                now: link.base + Duration::from_nanos(link.now),
+            };
+            buf.fill(0);
+            let read = peer.read(id, &mut buf).unwrap();
+            assert!(read.fin);
+            assert_eq!(&buf[..read.len], PROBE);
+        }
+    }
+
+    #[test]
+    fn quinn_client_reuses_a_vesper_new_token() {
+        let config = client_config();
+        let mut link = Link::with_config(Some(config.clone()), None);
+        link.validate = true;
+        let mut server = link.confirmed();
+        assert_eq!(link.retries, 1);
+        let port = link.wire.a.local_addr().unwrap().port();
+        assert!(
+            server
+                .issue_token(wire::ADDRESS_KEY, wire::CLIENT_IP, port, link.now)
+                .unwrap()
+        );
+        link.pump(&mut server);
+        assert_eq!(
+            link.peer
+                .conn
+                .as_ref()
+                .unwrap()
+                .1
+                .stats()
+                .frame_rx
+                .new_token,
+            1
+        );
+
+        let mut second = Link::with_config(Some(config), None);
+        second.wire = link.wire;
+        second.now = link.now;
+        second.validate = true;
+        second.confirmed();
+        assert_eq!(second.retries, 0);
+    }
+
+    #[derive(Default)]
+    struct TokenLog(std::sync::Mutex<std::collections::HashSet<u128>>);
+
+    impl quinn_proto::TokenLog for TokenLog {
+        fn check_and_insert(
+            &self,
+            nonce: u128,
+            _: std::time::SystemTime,
+            _: Duration,
+        ) -> Result<(), quinn_proto::TokenReuseError> {
+            if self.0.lock().unwrap().insert(nonce) {
+                Ok(())
+            } else {
+                Err(quinn_proto::TokenReuseError)
+            }
+        }
+    }
+
+    #[test]
+    fn vesper_client_reuses_a_quinn_new_token() {
+        let mut config = (*server_config()).clone();
+        let log = Arc::new(TokenLog::default());
+        let mut tokens = quinn_proto::ValidationTokenConfig::default();
+        tokens.log(log.clone()).sent(1);
+        config.validation_token_config(tokens);
+        let config = Arc::new(config);
+        let mut link = Link::new(false, Some(config.clone()));
+        link.validate = true;
+        let mut client = link.confirmed();
+        assert_eq!(link.retries, 1);
+        let token = client.take_token();
+        assert!(!token.is_empty());
+        assert!(client.take_token().is_empty());
+
+        let mut second = Link::new(false, Some(config));
+        second.wire = link.wire;
+        second.now = link.now;
+        second.validate = true;
+        second.token = token;
+        second.confirmed();
+        assert_eq!(second.retries, 0);
+        assert_eq!(log.0.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn quinn_client_accepts_a_vesper_stateless_reset() {
+        let mut link = Link::new(true, None);
+        let server = link.confirmed();
+        // Forget all connection state. Only the advertised CID and the
+        // endpoint reset key can be used to answer the next short packet.
+        drop(server);
+        let peer = &mut link.peer.conn.as_mut().unwrap().1;
+        peer.datagrams()
+            .send(Bytes::from_static(PROBE), false)
+            .unwrap();
+        let at = link.tick();
+        link.peer.drive(at);
+        let mut d = link.peer.out.pop().expect("Quinn did not send a probe");
+        link.wire.transfer(&mut d, true);
+        const SHORT_CID_OFFSET: usize = 1;
+        let cid = &d[SHORT_CID_OFFSET..SHORT_CID_OFFSET + wire::SERVER.len()];
+        assert_eq!(cid, wire::SERVER);
+        let n = tls::stateless_reset(RESET_KEY, cid, d.len() as u64, &mut link.packet).unwrap()
+            as usize;
+        assert!(n > 0 && n < d.len());
+        link.transmit(n, at);
+        let peer = &mut link.peer.conn.as_mut().unwrap().1;
+        assert!(std::iter::from_fn(|| peer.poll()).any(|e| matches!(
+            e,
+            quinn_proto::Event::ConnectionLost {
+                reason: quinn_proto::ConnectionError::Reset
+            }
+        )));
+    }
+
+    #[test]
+    fn vesper_client_accepts_a_quinn_stateless_reset() {
+        use vesper_prism_h3::endpoint::CloseReason;
+        let mut link = Link::new(false, Some(server_config()));
+        let mut client = link.confirmed();
+        link.peer.ep = endpoint(Some(server_config()));
+        link.peer.conn = None;
+        client.send_datagram(PROBE).unwrap();
+        let at = link.tick();
+        // A smaller ACK-only datagram may precede the queued probe.
+        let n = (0..PKT_QUEUE)
+            .map(|_| client.send(link.now, &mut link.packet).unwrap())
+            .find(|&n| n >= PROBE.len())
+            .expect("missing client probe");
+        link.transmit(n, at);
+        let mut d = link.peer.out.pop().expect("Quinn did not send a reset");
+        assert!(d.len() < n);
+        link.wire.transfer(&mut d, false);
+        assert!(client.receive(&mut d.clone(), link.now).is_err());
+        let last = d.len() - 1;
+        d[last] ^= 1;
+        assert!(!client.accept_reset(&d));
+        assert!(client.ready());
+        d[last] ^= 1;
+        assert!(client.accept_reset(&d));
+        assert_eq!(client.close_reason(), CloseReason::StatelessReset);
+        assert_eq!(client.connection_phase(), ConnectionPhase::Terminated);
+        assert_eq!(client.send(link.now, &mut link.packet).unwrap(), 0);
     }
 
     #[test]
