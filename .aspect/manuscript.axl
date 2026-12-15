@@ -358,12 +358,14 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/ArenaTemporaries.lean",
         "packages/vesper-egraph/proofs/ArenaResolver.lean",
         "packages/vesper-egraph/proofs/ArenaPlanned.lean",
+        "packages/vesper-egraph/proofs/ArenaPacket.lean",
     ],
     _SESSION_PROOFS: [
         "packages/vesper-egraph/proofs/ArenaSession.lean",
         "packages/vesper-egraph/proofs/ArenaExit.lean",
         "packages/vesper-egraph/proofs/ArenaCompletion.lean",
         "packages/vesper-egraph/proofs/ArenaExitRows.lean",
+        "packages/vesper-egraph/proofs/ArenaFailure.lean",
     ],
     "ArenaClifProofs": [
         "packages/vesper-egraph/proofs/ArenaClif.lean",
@@ -3964,6 +3966,36 @@ def _resume_part(source, first, last):
 # Check the calls surrounding the extracted loops. This is a drift check;
 # the SSA environment and successful builder checks are explicit proof inputs.
 def _resume_wiring(body, handlers, api, builder):
+    for method in ["fail_exit", "fail_exit_scalar"]:
+        failure = _resume_part(body, "    fn " + method + "(", "\n    }")
+        _require("""if self.session.active {""" in failure and
+                 """self.abort_drops(inout b, inout m);
+            self.drop_all(inout b, inout m);
+            return session_failure(inout b, self.session.ctx, index);
+        }""" in failure, "Changed session failure dispatch " + method)
+    _require("""let x = if n >= 1 {
+            self.value(at64(in ops, 0))
+        } else {
+            none
+        };
+        let y = if n >= 2 {
+            self.value(at64(in ops, 1))
+        } else {
+            none
+        };
+        let z = if n >= 3 {
+            self.value(at64(in ops, 2))
+        } else {
+            none
+        };
+        let v = if kind == INST_PLANNED {
+            let r = planned_packet(inout b, inout w, self.optimize, x, y);
+            if is_invalid(r) {
+                return false;
+            }
+            r
+        } else if kind == INST_READ {""" in _resume_part(body, "fn inst(inout self, inout b:", "\n    }"),
+             "Changed planned instruction operands or request dispatch")
     _require("""extra.push(self.bound_cont);
         extra.push(
             if self.resume_is_tail(in h, f, self.site_inst) {
@@ -4021,7 +4053,9 @@ def _resume_text(emitter, body, handlers, api, codes, machine, operations, types
              """if is_cv(row, CV_UEXTEND) && source_width < width {
             op = OP_ZERO_EXTEND;""" in operations, "Changed comparison extension")
     for before, after in [
+        ("planned_packet(inout b, inout w, self.optimize, x, y)", "planned_packet(inout b, inout w, self.optimize, y, x)"),
         ("let tail = w.next() != 0;", "let tail = false;"),
+        ("session_failure(inout b, self.session.ctx, index)", "session_failure(inout b, self.session.ctx, 0)"),
         ("if stateful { 2 } else { 1 }", "if stateful { 1 } else { 2 }"),
         ("entry, lane_type(lane)", "entry, ty_i64()"),
         ("let next = block_param(inout b, entry, 1);", "let next = block_param(inout b, entry, 0);"),
@@ -4188,7 +4222,7 @@ def _resolver_text(ssa, func, types):
         "impl Func {\n" + "\n\n".join(layout) + "\n}",
     ]) + "\n"
 
-def _session_text(control, api, codes, builder, emitter):
+def _session_text(control, api, codes, builder, emitter, body):
     methods = [_resume_part(builder, header, "\n    }") + "\n    }" for header in [
         "    pub fn binary_imm(",
         "    pub fn unary(",
@@ -4251,6 +4285,13 @@ def _session_text(control, api, codes, builder, emitter):
                  "Changed binary operation tag " + tag)
     _require(codeset.count("BIN_") == len(plan_tags) and plan.count("BIN_") == len(plan_tags), "Unknown binary tag")
     wrappers.extend([codeset.replace("BIN_", "SCALAR_BIN_"), plan.replace("BIN_", "SCALAR_BIN_")])
+    wrappers.append(_resume_part(api, "pub fn is_invalid(", "\n}") + "\n}")
+    wrappers.append(_resume_part(body, "fn planned_packet(", "\n}") + "\n}")
+    wrappers.extend([
+        _resume_part(body, "const SESSION_CTX_RESULT:", ";") + ";",
+        _resume_part(body, "const SESSION_EXIT_FAILED:", ";") + ";",
+        _resume_part(body, "fn session_failure(", "\n}") + "\n}",
+    ])
     wrappers.append(_resume_part(emitter, "pub fn temp(", "\n}") + "\n}")
     raw = "\n\n".join(wrappers)
     _require(raw.count("NativeBuilder") == 1 and "SessionBuilder" not in raw, "Changed API builder aliases")
@@ -4439,10 +4480,12 @@ _PLAN_ENTRIES = {
     "InsUshr": "ins_ushr",
     "Operand": "operand",
     "Planned": "planned",
+    "Packet": "planned_packet",
     "Rotate": "rotate",
 }
 
 _PLAN_WRAPPERS = {
+    "Packet": "Planned",
     "InsBand": "InsBinary",
     "InsBandImm": "InsBinaryImm",
     "InsBinary": "N",
@@ -4598,6 +4641,7 @@ _SESSION_ENTRIES = {
     "a": "create_block",
     "e": "emit_session_exit",
     "v": "emit_session_violation",
+    "Failure": "session_failure",
     "b": "ins_bitcast",
     "d": "ins_convert",
     "i": "ins_iconst",
@@ -4607,6 +4651,7 @@ _SESSION_ENTRIES = {
 }
 
 _SESSION_REGIONS = [
+    ("Failure", "i e", [("Failure0", "i e i"), ("Failure", "Failure0")]),
     ("j", "W", [("j0", "W"), ("j", "j0")]),
     ("k", "j", [("k0", "j"), ("k", "k0")]),
     ("c", "O", [
@@ -4655,6 +4700,8 @@ _SESSION_REGIONS = [
 ]
 
 _SESSION_TOTAL = [
+    "const$SESSION_CTX_RESULT",
+    "const$SESSION_EXIT_FAILED",
     "Builder::value_type",
     "declare_var",
     "value_type",
@@ -4899,7 +4946,7 @@ _RESUME_TOTAL = _STRING_TOTAL + _SESSION_TOTAL + _RESOLVER_TOTAL + _PLAN_TOTAL +
     "Func::blk", "Func::dest", "Func::make_block", "Func::nblocks", "Func::new_value",
     "Func::nparams", "Func::nvalues", "Func::param", "Func::put_blk", "no_block",
     "Option::is_none", "Option::is_some", "Option::or", "Option::unwrap_or", "Words::arg", "Words::next",
-    "at32", "at64", "const$NONE", "const$NONE64", "invalid", "n32", "u32_at", "w",
+    "at32", "at64", "const$NONE", "const$NONE64", "invalid", "is_invalid", "n32", "u32_at", "w",
 ]
 
 def _resume_report(report, executable):
@@ -4916,13 +4963,15 @@ def _resume_equations(executable):
 def _resume_module(report, executable):
     proof = _resume_report(report, executable)
     equations = _resume_equations(executable)
-    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3", "J9", "B8", "B34", "O6", "N13", "I10", "Q19", "K6", "G12", "M12", "U10", "W18", "j0", "k0", "Local0", "Machine2", "Read11", "Use0", "Planned10", "Planned13", "Operand0", "Coerce0"]:
+    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3", "J9", "B8", "B34", "O6", "N13", "I10", "Q19", "K6", "G12", "M12", "U10", "W18", "j0", "k0", "Local0", "Machine2", "Read11", "Use0", "Planned10", "Planned13", "Operand0", "Coerce0", "Packet0"]:
         bad = executable.replace("«" + _resume_label(key) + "»", "«altered»")
         error, _ = catch(_resume_equations, bad)
         _require(error, "Accepted changed continuation blocks")
     for bad in [
         report.replace("«" + _resume_label("S1") + _ARENA_FUEL + "»", "«altered»"),
         report.replace(_RESUME_ENTRIES["D"] + ": fuel", "missing"),
+        report.replace("planned_packet: fuel", "planned_packet: total"),
+        report.replace("session_failure: fuel", "session_failure: total"),
         report.replace("operand: fuel", "operand: total"),
         report.replace("const$SCALAR_BIN_UREM: total", "const$SCALAR_BIN_UREM: partial"),
         report.replace("Func::inst_block: total", "Func::inst_block: partial"),
@@ -5055,6 +5104,20 @@ fn main() -> u64 {
     let mut absent = SessionBuilder { raw: new_builder(sig, in abi.as_slice()), helpers: ChunkSeq::new[Func]() };
     emit_session_violation(inout absent, origin, violation_status);
     if absent.raw.ok() || absent.raw.f.insts.len() != 0 { return 89; }
+    let mut failure = SessionBuilder { raw: new_builder(sig, in abi.as_slice()), helpers: ChunkSeq::new[Func]() };
+    let entry_failure = create_block(inout failure);
+    switch_to_block(inout failure, entry_failure);
+    let failure_ctx = Value { id: failure.raw.append_block_param(entry_failure.id, TyCode::I64) };
+    let zero = session_failure(inout failure, failure_ctx, 41);
+    if !failure.raw.ok() || failure.raw.position == entry_failure.id || failure.raw.f.insts.len() != 5
+        || failure.raw.f.inst(0).imm != 42 || failure.raw.f.inst(1).cat != Cat::Store
+        || failure.raw.f.inst(1).offset != wrapping_u64(widen_i64(result_offset))
+        || failure.raw.f.arg(1, 0) != failure.raw.f.result(0, 0) || failure.raw.f.arg(1, 1) != failure_ctx.id
+        || failure.raw.f.inst(2).imm != wrapping_u64(failed) || failure.raw.f.blk(entry_failure.id).last != 3
+        || failure.raw.f.arg(3, 0) != failure.raw.f.result(2, 0) || failure.raw.f.inst(4).imm != 0
+        || failure.raw.f.result(4, 0) != zero.id || failure.raw.f.blk(failure.raw.position).last != 4 {
+        return 90;
+    }
     let mut f = new_func(sig, in abi.as_slice());
     let mut first = ChunkSeq::new[u32]();
     first.push(7);
@@ -5433,6 +5496,36 @@ fn main() -> u64 {
     if !fixture.raw.ok() || fixture.raw.var_types.len() != 8 || cmp.id == invalid() {
         return 106;
     }
+    let mut queue = ChunkSeq::new[u64]();
+    queue.push(1234);
+    queue.push(widen_u64(PLAN_BINOP));
+    queue.push(SCALAR_BIN_ISUB);
+    queue.push(0);
+    queue.push(widen_u64(PLAN_ICMP));
+    queue.push(8);
+    queue.push(0);
+    let mut reader = Words { args: queue, at: 1 };
+    let sub = planned_packet(inout fixture, inout reader, false, lhs, rhs);
+    if reader.at != 4 || sub.id == invalid() {
+        return 110;
+    }
+    let less = planned_packet(inout fixture, inout reader, true, sub, rhs);
+    if reader.at != 7 || less.id == invalid() {
+        return 111;
+    }
+    let si = fixture.raw.f.value_inst(sub.id);
+    let wi = fixture.raw.f.value_inst(less.id);
+    let ci = fixture.raw.f.value_inst(fixture.raw.f.arg(wi, 0));
+    if fixture.raw.f.inst(si).op != Bin::Isub || fixture.raw.f.arg(si, 0) != lhs.id
+        || fixture.raw.f.arg(si, 1) != rhs.id || fixture.raw.f.inst(ci).flags != cc_ule()
+        || fixture.raw.f.arg(ci, 0) != sub.id || fixture.raw.f.arg(ci, 1) != rhs.id
+    {
+        return 112;
+    }
+    let missing = planned_packet(inout fixture, inout reader, true, rhs, lhs);
+    if missing.id != invalid() || reader.at != 10 || !fixture.raw.ok() {
+        return 113;
+    }
     let f = fixture.raw.f;
     if f.inst(f.value_inst(total.id)).op != Bin::Iadd || f.inst(f.value_inst(diff.id)).op != Bin::Isub {
         return 107;
@@ -5467,11 +5560,11 @@ def _resume_controls(ctx, artifacts, tool, prefix, source, builder, ssa, func):
 
 def _resume_extraction(ctx, root, artifacts, tool, prefix):
     sources = [ctx.std.fs.read_to_string(root + "/" + src) for src in _RESUME_SOURCES]
-    emitter, _, _, api, codes, _, _, types, builder, ssa, func = sources
+    emitter, body, _, api, codes, _, _, types, builder, ssa, func = sources
     source = _resume_text(*sources)
     control = ctx.std.fs.read_to_string(root + "/" + _SESSION_CONTROL)
     source += "\n" + _resolver_text(ssa, func, types)
-    source += "\n" + _session_text(control, api, codes, builder, emitter)
+    source += "\n" + _session_text(control, api, codes, builder, emitter, body)
     _resume_controls(ctx, artifacts, tool, prefix, source, builder, ssa, func)
     ctx.std.fs.write(artifacts + "/" + _RESUME_SOURCE, source)
     args = prefix + ["emit", "--emit"]
@@ -8216,10 +8309,52 @@ _PLAN_EMISSION = _RESUME_EMITTED + "Scalar."
 _PLAN_FUEL_DEPS = [
     _RESUME_EMITTED + name + _ARENA_FUEL
     for name in _PLAN_LOOPS
-    if name not in _RESUME_FUSED and name != _PLAN_ENTRIES["Planned"]
+    if name not in _RESUME_FUSED and name not in [_PLAN_ENTRIES["Planned"], _PLAN_ENTRIES["Packet"]]
 ]
 
 _RESUME_DEPS = {
+    _SESSION + "status_bound": [_TRANSFER + "ensure", _TRANSFER + "mark_fields", _TRANSFER + "inserted"],
+    _SESSION + "status_commit": [
+        _SESSION + "IndexedStatus", _SESSION + "record", _SESSION + "status_bound", _TRANSFER + "mark_fields",
+    ],
+    _SESSION + "status_code": [_SESSION + "status_bound", _TRANSFER + "typed_one", _SESSION + "coded"],
+    _SESSION + "status_pipeline": [
+        _SESSION + "status_commit", _SESSION + "status_code", _SESSION + "capacity", _SESSION + "pipeline",
+    ],
+    _SESSION + "writable_fresh": [
+        _SESSION + "afterBlock", _TRANSFER + "narrow", _TRANSFER + "widen", _RESUME_EMITTED + "Builder::is_filled",
+    ],
+    _SESSION + "tag_room": [_SESSION + "Capacity.space", _TRANSFER + "typed_one", _SESSION + "coded"],
+    _SESSION + "slack": [_SESSION + "conversions", _SESSION + "Capacity", _SESSION + "wordPayload"],
+    _SESSION + "after_room": [_SESSION + "writable_fresh", _SESSION + "Remainder"],
+    _SESSION + "return_room": [_SESSION + "record", _SESSION + "returned"],
+    _SESSION + "spare_room": [
+        _SESSION + "layout", _SESSION + "capacity", _SESSION + "return_room", _SESSION + "Remainder",
+    ],
+    _SESSION + "zero_room": [
+        _SESSION + "slack", _SESSION + "body_aligned", _SESSION + "status_pipeline",
+        _SESSION + "spare_room", _SESSION + "after_room",
+    ],
+    _SESSION + "failure_room": [
+        _SESSION + "tag_room", _SESSION + "status_code", _SESSION + "Aligned.extend", _SESSION + "slack",
+        _SESSION + "zero_room", _SESSION + "failureBlock",
+    ],
+    _SESSION + "literal_exact": [
+        _TRANSFER + "single_exact", _SESSION + "status_path", _SESSION + "literal", _SESSION + "nativeAt",
+        _RESUME_EMITTED + "ins_iconst" + _ARENA_FUEL,
+    ],
+    _SESSION + "failure_calls": [
+        _RESUME_OPEN + "Failure", _SESSION + "instanceCode", _SESSION + "failureStatus", _SESSION + "failureOffset",
+    ],
+    _SESSION + "failure_path": [
+        _RESUME_EMITTED + "session_failure" + _ARENA_FUEL, _RESUME_EMITTED + "$block_session_failure_0" + _ARENA_FUEL,
+        _RESUME_EMITTED + "emit_session_exit" + _ARENA_FUEL, _RESUME_EMITTED + "ins_iconst" + _ARENA_FUEL,
+    ],
+    _SESSION + "failure_exact": [
+        _SESSION + "literal_exact", _SESSION + "failure_room", _SESSION + "exit_exact", _SESSION + "failure_calls",
+        _SESSION + "failure_path", _SESSION + "failureBlock", _SESSION + "runFailure",
+        _RESUME_EMITTED + "session_failure" + _ARENA_FUEL,
+    ],
     _TEMPORARY + "local_declarations": [
         _TEMPORARY + "temp_stored", _TEMPORARY + "saved_stacks", _TEMPORARY + "defined_again",
         _TEMPORARY + "declaration", _TEMPORARY + "Defined.keeps", _TEMPORARY + "LocalName",
@@ -8292,6 +8427,30 @@ _RESUME_DEPS = {
         _PLAN_EMISSION + "inputs_ready", _PLAN_EMISSION + "kept_room", _PLAN_EMISSION + "kept_value",
         _PLAN_EMISSION + "planned_compare", _PLAN_EMISSION + "readComparison", _TRANSFER + "compare_exact",
         _TRANSFER + "conversion_exact", _TRANSFER + "read_guard", _TRANSFER + "extended_value",
+    ],
+    _PLAN_EMISSION + "packet_open": [
+        _RESUME_OPEN + "Packet", _PLAN_EMISSION + "received", _RESUME_EMITTED + "Words::next",
+        _RESUME_EMITTED + "Words::arg", _RESUME_EMITTED + "n32", _TRANSFER + "header",
+    ],
+    _PLAN_EMISSION + "packet_exact": [
+        _PLAN_EMISSION + "packet_open", _RESUME_OPEN + "Packet", _RESUME_EMITTED + "planned_packet" + _ARENA_FUEL,
+        _PLAN_EMISSION + "packetAt", _PLAN_EMISSION + "planAt", _PLAN_EMISSION + "received",
+        _RESUME_EMITTED + "planned" + _ARENA_FUEL, _TRANSFER + "header",
+        _RESUME_EMITTED + "Words::next", _RESUME_EMITTED + "Words::arg",
+    ],
+    _PLAN_EMISSION + "packet_stable": [_PLAN_EMISSION + "packet_exact", _TRANSFER + "Stable"],
+    _PLAN_EMISSION + "cursor_after": [_PLAN_EMISSION + "advance", _TRANSFER + "packet"],
+    _PLAN_EMISSION + "packet_word": [
+        _PLAN_EMISSION + "packet_stable", _PLAN_EMISSION + "cursor_after", _PLAN_EMISSION + "planned_word",
+        _TRANSFER + "header_exact", _RESUME_EMITTED + "is_invalid",
+    ],
+    _PLAN_EMISSION + "packet_guard": [
+        _PLAN_EMISSION + "packet_stable", _PLAN_EMISSION + "cursor_after", _PLAN_EMISSION + "planned_guard",
+        _TRANSFER + "header_exact", _RESUME_EMITTED + "is_invalid",
+    ],
+    _PLAN_EMISSION + "packet_exhausted": [
+        _PLAN_EMISSION + "packet_stable", _RESUME_EMITTED + "Words::arg", _RESUME_EMITTED + "is_invalid",
+        _RESUME_EMITTED + "invalid", _RESUME_EMITTED + "planned" + _ARENA_FUEL,
     ],
     _PLAN_EMISSION + "zero_modulus": [_PLAN_EMISSION + "planned_word", _TRANSFER + "WordOp.value"],
     _TEMPORARY + "local_hit": [

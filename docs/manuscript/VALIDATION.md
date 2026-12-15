@@ -1,5 +1,26 @@
 # Manuscript publication checks
 
+## Chapter 1 instruction packets and shared failure tail (#7802)
+
+**Owner review requested** for the evidence matrix and review records.
+The production `planned_packet` and `session_failure` helpers are extracted
+by `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE`.
+The controls include a missing packet, valid operations and instance 41
+returning code 42 via the failure slot. With the composed CLI from
+`de7b896a9`, the continuation controls passed in both optimization modes.
+The focused packet replay checked ten roots, 52 required dependencies and
+20,274 constants with only `propext`, `Classical.choice` and `Quot.sound`.
+Missing immediates read as zero. The acceptance check for a missing
+request does not apply to every kind of truncation.
+
+Lean checked `failure_exact` against the generated module. Switching
+the counter increment to `+%` left the extracted module byte-identical.
+Combined dependency replay remains pending. Native `vesper fmt --check`
+passed on `packages/vesper-codegen-scalar/emit/src/body.ves`. Stage 2
+`vesper lint packages/vesper-codegen-scalar/emit/src/body.ves --json`
+reported partial coverage, no diagnostics in the changed functions and
+305 diagnostics elsewhere in the file.
+
 ## Chapter 1 ABI violation branch (#7802)
 
 **Owner review requested** for the Typst matrix and both review records.

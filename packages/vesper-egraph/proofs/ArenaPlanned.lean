@@ -339,7 +339,7 @@ theorem planned_word (s : Seeds) (b : SessionBuilder) (free : Space b) (env : UI
     (left : SSAWord (state b env) x.id l) (right : SSAWord (state b env) y.id r) (opt : Bool) :
     ∃ out, Stable (fun n => planAt s n b binaryPlan (request op) wordKind opt x y)
       (fun n => «planned$fuel» n b binaryPlan (request op) wordKind opt x y) out ∧
-      out.2.helpers = b.helpers ∧ out.2.raw.position = b.raw.position ∧
+      out.1.id ≠ invalid ∧ out.2.helpers = b.helpers ∧ out.2.raw.position = b.raw.position ∧
       observeWord env (unpack out) = WordOp.value l r op := by
   obtain ⟨last,inputs⟩ := inputs_ready s b free env room x y left right opt
   have cap := available_step (kept_room inputs.kept env room)
@@ -347,7 +347,7 @@ theorem planned_word (s : Seeds) (b : SessionBuilder) (free : Space b) (env : UI
   have rhs := kept_value inputs.kept env right
   have code : op.source ≠ 0 ∧ ¬op.source > lastBinary := by cases op <;> decide
   obtain ⟨done,saved,_⟩ := binary_stored last.raw op.source x.id y.id cap code lhs.valid rhs.valid s.emit
-  exact ⟨_,planned_binary s op b last x y opt inputs _ done,inputs.kept.helpers,
+  exact ⟨_,planned_binary s op b last x y opt inputs _ done,saved.valid.1,inputs.kept.helpers,
     saved.preserves.position.trans inputs.kept.position,read_word _ _ _ _ _ op lhs rhs cap _ saved⟩
 
 -- The first row supplies the boolean consumed by the extension. Read the
@@ -404,7 +404,7 @@ theorem zero_modulus (s : Seeds) (b : SessionBuilder) (free : Space b) (env : UI
     ∃ out, Stable (fun n => planAt s n b binaryPlan (request .remainder) wordKind opt x y)
       (fun n => «planned$fuel» n b binaryPlan (request .remainder) wordKind opt x y) out ∧
       observeWord env (unpack out) = none := by
-  obtain ⟨out,run,_,_,read⟩ := planned_word s b free env room .remainder x y l 0 left right opt
+  obtain ⟨out,run,_,_,_,read⟩ := planned_word s b free env room .remainder x y l 0 left right opt
   exact ⟨out,run,read⟩
 
 end Resumption.Vesper.Scalar
