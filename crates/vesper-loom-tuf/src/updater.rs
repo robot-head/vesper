@@ -263,6 +263,24 @@ impl ProgressSink for DurableSink {
     }
 }
 
+/// Blocking Vesper network update under an exclusive store lock. The store
+/// supplies the rollback floors. Caller-supplied checkpoints are rejected.
+/// Each authenticated root, timestamp and snapshot is synced before another
+/// request. A failed write stops the update without releasing target bytes.
+pub fn update_network_direct(
+    store: CheckpointStore,
+    mut request: crate::network::NetworkRequest,
+) -> Result<VerifiedUpdate, TufError> {
+    if request.previous.is_some() {
+        return crate::fail("durable network update requires store-owned progress");
+    }
+    request.previous = store.load_checkpoint(&request.limits)?;
+    let sink = DurableSink::new(store, request.limits.clone())?;
+    let update = crate::network::vesper::direct_update(&request, &mut None, Some(&sink))?;
+    sink.commit(&update.checkpoint)?;
+    Ok(update)
+}
+
 fn run_owned(store: CheckpointStore, request: UpdateRequest) -> Result<VerifiedUpdate, TufError> {
     let previous = store.load_checkpoint(&request.limits)?;
     let sink = Arc::new(DurableSink::new(store, request.limits.clone())?);

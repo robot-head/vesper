@@ -2,7 +2,7 @@
 //!
 //! Vesper chooses filenames and byte budgets, builds GET requests, and
 //! decodes response fragments. The host owns timed streams and a private
-//! directory. Only [`crate::verify_target_attempt`] can authorize bytes.
+//! directory for the staged path. [`verify_direct`] uses Vesper verification.
 
 use super::{
     MAX_HEADER_BYTES, NetworkRequest, READ_CHUNK_BYTES, StagedRepository, connect,
@@ -13,7 +13,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::Path,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tempfile::TempDir;
 use url::Url;
@@ -62,6 +62,278 @@ pub async fn verify_network_target(request: NetworkRequest) -> VerificationAttem
     verify_staged(request, staged).await
 }
 
+fn start_plan(request: &NetworkRequest) -> Result<(binding::repr::FetchPlan, &Vec<u8>), TufError> {
+    let limits = &request.limits;
+    crate::validate_limits(limits)?;
+    let initial_root = match &request.previous {
+        Some(checkpoint) => checkpoint
+            .state
+            .roots
+            .last()
+            .ok_or_else(|| TufError("invalid checkpoint root chain".into()))?,
+        None => &request.bootstrap_root,
+    };
+    let plan = binding::tuf_fetch_start(
+        initial_root.len() as u64,
+        limits.metadata_file_bytes,
+        limits.metadata_total_bytes,
+        limits.target_bytes,
+        limits.targets_total_bytes,
+        limits.files as u64,
+        limits.roles as u64,
+        limits.root_updates as u64,
+    )
+    .get()
+    .ok_or_else(|| TufError("initial root exceeds metadata limit".into()))?;
+    Ok((plan, initial_root))
+}
+
+/// Opt-in, blocking network client. The Vesper updater authorizes the
+/// artifact in memory. Persist returned progress even on a later failure.
+pub fn verify_direct(request: &NetworkRequest) -> VerificationAttempt {
+    let mut checkpoint = request.previous.clone();
+    let result = direct_update(request, &mut checkpoint, None);
+    VerificationAttempt { checkpoint, result }
+}
+
+fn clock_text(sample: SystemTime) -> Result<String, TufError> {
+    let (before, duration) = match sample.duration_since(UNIX_EPOCH) {
+        Ok(delta) => (false, delta),
+        Err(error) => (true, error.duration()),
+    };
+    let text = binding::tuf_clock_time(before, duration.as_secs(), duration.subsec_nanos().into());
+    if text.is_empty() {
+        return crate::fail("system clock outside supported timestamp range");
+    }
+    String::from_utf8(text).map_err(|e| TufError(e.to_string()))
+}
+
+pub(crate) fn direct_update(
+    request: &NetworkRequest,
+    progress: &mut Option<crate::Checkpoint>,
+    sink: Option<&dyn crate::ProgressSink>,
+) -> Result<crate::VerifiedUpdate, TufError> {
+    validate_base_url(&request.metadata_base_url)?;
+    validate_base_url(&request.targets_base_url)?;
+    validate_relative_path(&request.target_name)?;
+    let started = SystemTime::now();
+    let limits = &request.limits;
+    let (mut plan, _) = start_plan(request)?;
+    let target = &request.target_name;
+    let bootstrap = &request.bootstrap_root;
+    let budget = [
+        limits.checkpoint_bytes as u64,
+        limits.root_updates as u64,
+        limits.roles as u64,
+        limits.metadata_file_bytes,
+        limits.json_depth as u64,
+        limits.files as u64,
+        limits.directory_depth as u64,
+    ];
+    let previous = request
+        .previous
+        .as_ref()
+        .map(crate::Checkpoint::to_json)
+        .transpose()?
+        .unwrap_or_default();
+    let initial = binding::tuf_resume_root(
+        bootstrap,
+        &clock_text(started)?,
+        &request.repository_id,
+        &previous,
+        &budget,
+    );
+    if initial.is_empty() {
+        return crate::fail("invalid trusted root or checkpoint");
+    }
+    let mut pending = Vec::new();
+    let mut updates = Vec::new();
+    let mut update_ends = Vec::new();
+    let mut stamp = Vec::new();
+    let mut snapshot = Vec::new();
+    let mut names = Vec::new();
+    let mut name_ends = Vec::new();
+    let mut docs = Vec::new();
+    let mut doc_ends = Vec::new();
+    let mut document = Some(initial);
+    let get = |base: &Url, path: &[u8], limit| {
+        let name = std::str::from_utf8(path).map_err(|e| TufError(e.to_string()))?;
+        http_get_bounded(
+            &join_url(base, name)?,
+            limit,
+            request.connect_timeout,
+            request.read_timeout,
+        )
+    };
+    let mut last_sample = started;
+    let staged_bytes = loop {
+        let prior = (update_ends.len(), stamp.len(), snapshot.len());
+        let mut path = Vec::new();
+        let action = binding::tuf_stage_next(
+            &mut plan,
+            &budget,
+            target,
+            document.as_deref().unwrap_or_default(),
+            document.is_none(),
+            &mut pending,
+            &mut path,
+            &mut updates,
+            &mut update_ends,
+            &mut stamp,
+            &mut snapshot,
+            &mut names,
+            &mut name_ends,
+            &mut docs,
+            &mut doc_ends,
+        );
+        // The Vesper planner appends a root or fills one of the two signed
+        // top-level documents. Sync its authenticated prefix before any GET.
+        if let Some(store) = sink
+            && prior != (update_ends.len(), stamp.len(), snapshot.len())
+        {
+            let now = SystemTime::now();
+            if now < last_sample {
+                return crate::fail("system clock moved backward during verification");
+            }
+            last_sample = now;
+            let mut wire = Vec::new();
+            let accepted = binding::tuf_stage_progress(
+                bootstrap,
+                &stamp,
+                &snapshot,
+                &clock_text(now)?,
+                &request.repository_id,
+                &previous,
+                &budget,
+                &updates,
+                &update_ends,
+                &mut wire,
+            );
+            if !wire.is_empty() {
+                store.commit(&crate::Checkpoint::from_json(&wire, limits)?)?;
+            }
+            if !accepted {
+                return crate::fail("TUF metadata verification failed");
+            }
+        }
+        match action {
+            REQUEST_METADATA => document = get(&request.metadata_base_url, &path, plan.max_bytes)?,
+            REQUEST_TARGET => {
+                let bytes = get(&request.targets_base_url, &path, plan.max_bytes)?
+                    .ok_or_else(|| TufError(format!("target not found: {target}")))?;
+                break Some(bytes);
+            }
+            RESOLVE_TARGET => break None,
+            EXHAUSTED => return crate::fail("TUF staging exceeds limits"),
+            REQUIRED => return crate::fail("missing required TUF metadata or target"),
+            _ => return crate::fail("invalid TUF metadata or target name"),
+        }
+    };
+    let checkpoint_at = |clock: &str| {
+        let wire = binding::tuf_update_progress(
+            bootstrap,
+            &stamp,
+            &snapshot,
+            clock,
+            &request.repository_id,
+            &previous,
+            &budget,
+            &updates,
+            &update_ends,
+        );
+        crate::Checkpoint::from_json(&wire, limits)
+    };
+    let staged = SystemTime::now();
+    if staged < last_sample {
+        return crate::fail("system clock moved backward during verification");
+    }
+    let sample = clock_text(staged)?;
+    *progress = Some(checkpoint_at(&sample)?);
+    let bytes = if let Some(bytes) = staged_bytes {
+        bytes
+    } else {
+        let path = binding::tuf_artifact_path(
+            bootstrap,
+            &stamp,
+            &snapshot,
+            &sample,
+            &request.repository_id,
+            &previous,
+            &budget,
+            &updates,
+            &update_ends,
+            target,
+            &names,
+            &name_ends,
+            &docs,
+            &doc_ends,
+            // Signed length has a per-file bound. The transport additionally
+            // enforces the aggregate download budget, as in the staged client.
+            limits.target_bytes,
+        );
+        if path.is_empty() {
+            return crate::fail("TUF target authorization failed");
+        }
+        let response = get(&request.targets_base_url, &path, plan.target_limit);
+        if !matches!(response, Ok(Some(_))) {
+            *progress = request.previous.clone();
+        }
+        response?.ok_or_else(|| TufError(format!("target not found: {target}")))?
+    };
+    let now = SystemTime::now();
+    if now < staged {
+        return crate::fail("system clock moved backward during verification");
+    }
+    let verified_at = clock_text(now)?;
+    let entry = binding::tuf_verified_entry(
+        bootstrap,
+        &stamp,
+        &snapshot,
+        &verified_at,
+        &request.repository_id,
+        &previous,
+        &budget,
+        &updates,
+        &update_ends,
+        target,
+        &names,
+        &name_ends,
+        &docs,
+        &doc_ends,
+        &bytes,
+        plan.target_limit,
+    );
+    if entry.is_empty() {
+        return crate::fail("TUF artifact verification failed");
+    }
+    // Adapt the authorized opaque extension to the public Rust API.
+    #[derive(serde::Deserialize)]
+    struct Extensions {
+        #[serde(default)]
+        custom: std::collections::BTreeMap<String, serde_json::Value>,
+    }
+    let extensions: Extensions =
+        serde_json::from_slice(&entry).map_err(|e| TufError(e.to_string()))?;
+    let checkpoint = checkpoint_at(&verified_at)?;
+    let metadata = crate::MetadataVersions {
+        root: checkpoint.root_version()?,
+        timestamp: checkpoint.state.timestamp_version,
+        snapshot: checkpoint.state.snapshot_version,
+        roles: checkpoint.state.role_versions.clone(),
+    };
+    *progress = Some(checkpoint.clone());
+    Ok(crate::VerifiedUpdate {
+        length: bytes.len() as u64,
+        sha256: crate::hash(&bytes),
+        bytes,
+        target_name: target.clone(),
+        custom: extensions.custom,
+        metadata,
+        checkpoint,
+        verified_at,
+    })
+}
+
 fn stage_network_repository(request: &NetworkRequest) -> Result<StagedRepository, TufError> {
     validate_base_url(&request.metadata_base_url)?;
     validate_base_url(&request.targets_base_url)?;
@@ -74,27 +346,7 @@ fn stage_network_repository(request: &NetworkRequest) -> Result<StagedRepository
     fs::create_dir_all(&targets_dir).map_err(|e| TufError(format!("create targets dir: {e}")))?;
 
     let limits = &request.limits;
-    crate::validate_limits(limits)?;
-    let initial_root = match &request.previous {
-        Some(checkpoint) => checkpoint
-            .state
-            .roots
-            .last()
-            .ok_or_else(|| TufError("invalid checkpoint root chain".into()))?,
-        None => &request.bootstrap_root,
-    };
-    let mut plan = binding::tuf_fetch_start(
-        initial_root.len() as u64,
-        limits.metadata_file_bytes,
-        limits.metadata_total_bytes,
-        limits.target_bytes,
-        limits.targets_total_bytes,
-        limits.files as u64,
-        limits.roles as u64,
-        limits.root_updates as u64,
-    )
-    .get()
-    .ok_or_else(|| TufError("initial root exceeds metadata limit".into()))?;
+    let (mut plan, initial_root) = start_plan(request)?;
     let mut document = Some(initial_root.clone());
     let mut pending = Vec::new();
     let deferred = loop {
@@ -253,6 +505,21 @@ fn read_response(mut stream: impl Read, max_bytes: u64) -> Result<Option<Vec<u8>
 mod tests {
     use super::*;
     use std::{net::TcpListener, thread};
+
+    #[test]
+    fn direct_clock_matches_checkpoint_wire_format() {
+        for seconds in [0, 1, 86_400, 951_782_400, 1_700_000_000] {
+            for nanos in [0, 1, 100, 100_000, 100_000_000, 999_999_999] {
+                let delta = Duration::new(seconds, nanos);
+                for sample in [UNIX_EPOCH + delta, UNIX_EPOCH - delta] {
+                    let expected = jiff::Timestamp::try_from(sample).unwrap();
+                    assert_eq!(clock_text(sample).unwrap(), expected.to_string());
+                }
+            }
+        }
+        assert!(binding::tuf_clock_time(false, 0, 1_000_000_000).is_empty());
+        assert!(binding::tuf_clock_time(true, u64::MAX, 0).is_empty());
+    }
 
     fn spawn_single_response_server(response: &'static [u8]) -> (Url, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");

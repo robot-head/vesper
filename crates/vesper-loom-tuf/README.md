@@ -2,6 +2,22 @@
 
 `vesper-loom-tuf` verifies a target from a local repository or a bounded HTTP/1.1 snapshot. Vesper implements the fetch plan, HTTP framing, RFC 3339 parsing, OLPC canonicalization and role verification. The local verifier still uses `tough` 0.24.0 for repository authorization, and the host supplies TCP, the clock and private file storage.
 
+## Direct verification in Vesper
+
+`network::vesper::verify_direct(&request)` is a blocking, opt-in updater.
+It verifies the retained root chain, authenticated version floors, metadata
+pins, signatures and expiry in Vesper. Delegation order, path constraints
+and terminating roles select one entry for both the consistent snapshot
+filename and the final artifact check. The host supplies TCP and system
+clock samples. Vesper formats the samples and checks the signed timestamps.
+Rust adapts the authenticated custom metadata to the public API.
+
+Persist the returned checkpoint even when the result is an error. On Unix,
+`updater::update_network_direct` uses a locked store and syncs authenticated
+root, timestamp and snapshot progress before the next request. A storage
+failure stops the update. The direct API can report a less specific error
+than the default Tough loader. It still fetches all listed target roles.
+
 ## Network snapshots
 
 The existing client and Jiff time parsing remain the defaults. The opt-in `network::vesper::verify_network_target` starts at the retained root or the bootstrap root. It requests the next numbered root until a 404 or the configured rotation limit, then timestamp, snapshot, target roles and the requested artifact. For consistent snapshots the client stages versioned metadata first. The verifier resolves the target through the signed delegation tree, then Vesper uses the selected SHA-256 to prefix the artifact name. The client accepts HTTP URLs without credentials, query strings or fragments. It does not follow redirects. It bounds header size and line count and decodes Content-Length, chunked and close-delimited bodies incrementally.
