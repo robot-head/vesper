@@ -3144,6 +3144,8 @@ _LOOM_ENTRIES = {
     "F": "fill_word",
     "f": "fill_bool",
     "h": "initialize_rows",
+    "q": "request_features",
+    "x": "request_root",
     "R": _INDEX,
     "N": "check_node",
     "E": "check_edge",
@@ -3187,6 +3189,9 @@ def _loom_label(key):
 # Cut each loop exactly at its back edge. The worklist, parent and
 # capability loops form a single strongly connected component.
 _LOOM_REGIONS = [
+    ("q", "q1", [("q0", "q1"), ("q", "q0")]),
+    ("q1", "q1", [("q4", "q1"), ("q2", "q4"), ("q3", ""), ("q1", "q2 q3")]),
+    ("x", "q", [("x0", "q"), ("x", "x0")]),
     ("f", "f1", [("f0", "f1"), ("f", "f0")]),
     ("f1", "f1", [("f4", "f1"), ("f2", "f4"), ("f3", ""), ("f1", "f2 f3")]),
     ("h", "f F", [("h0", "f f f f f f F"), ("h", "h0")]),
@@ -3374,8 +3379,22 @@ _COMMIT_CALL = _LOOM_ENTRIES["J"] + "(inout l, diag_at, diag_n);"
 def _loom_fn(key):
     return "fn " + _LOOM_ENTRIES[key] + "("
 
+_ROOT_REQUEST = _LOOM_ENTRIES["x"] + "(inout l, p, r);"
+_DEFAULT_REQUEST = _LOOM_ENTRIES["q"] + "(inout l, base, m.fs_at, m.fs_n);"
+_ROOT_LOOKUP = "let r = root(in l, add(l.root_at, i));"
+_VISIT_LOOKUP = "let mi = sw(in l.psel, p);"
+
 def _loom_rows(solve):
     # Read each function intact. The call order is checked separately.
+    roots = _checker_piece(solve, "    // Roots.", "    // The additive fixed point")
+    selector = _ROOT_LOOKUP + "\n        setb(inout l.rootf, r.name, true);\n        let p = sw(in l.pof, r.name);"
+    _require(selector in roots and roots.count("            " + _ROOT_REQUEST + "\n        } else {") == 1,
+             "Changed Loom root feature request")
+    visit = _checker_piece(solve, "fn visit(", "    l.work.clear();")
+    manifest = _VISIT_LOOKUP + "\n    let m = man(in l, mi);"
+    _require(manifest in visit and "let nf = l.nf;" in visit and "let base = mul(p, nf);" in visit and
+             visit.endswith("    setb(inout l.reach, p, true);\n    " + _DEFAULT_REQUEST),
+             "Changed Loom default feature request")
     setup = _LOOM_ENTRIES["h"] + "(inout l, np);"
     _require(solve.count("    l.nf = dense(inout l, false);\n    " + setup + "\n    // Roots.") == 1,
              "Changed Loom row initialization")
@@ -3413,7 +3432,7 @@ def _loom_input(ctx, root, artifacts, source):
     fields = [
         "inw", "skat", "sk", "pub pool", "k", "roff", "rlen", "vers", "ids", "mans", "deps", "ssels", "diags",
         "dtmp", "udiags", "snaps", "gn", "gids", "ge", "gs", "gl", "changes",
-        "np", "nc", "nf", "clist", "flist", "pof", "sysof", "pname", "psel", "frow", "nrow", "rrow", "reach", "hasn",
+        "np", "nc", "nf", "clist", "fmap", "flist", "pof", "sysof", "pname", "psel", "frow", "nrow", "rrow", "reach", "hasn",
         "queued", "nfirst", "mk", "rootf", "usedsys", "queue", "work", "idx", "tmp", "se", "pcount", "pstart", "plist", "ea", "eb",
     ]
     header = "pub struct L {"
@@ -3435,6 +3454,8 @@ def _loom_input(ctx, root, artifacts, source):
     run_node = _LOOM_ENTRIES["T"] + "("
     run_edge = _LOOM_ENTRIES["A"] + "("
     pieces = [
+        _checker_piece(solve, "fn fx(", "}") + "\n}",
+        _checker_piece(solve, _loom_fn("q"), _loom_fn("h")),
         _checker_piece(solve, _loom_fn("h"), "}") + "\n}",
         _checker_piece(solve, _loom_fn("y"), "}") + "\n}",
         _checker_piece(lib, "pub copy struct Ver {", "}") + "\n}",
@@ -3466,7 +3487,7 @@ def _loom_input(ctx, root, artifacts, source):
         final.replace(node_name, run_node),
         checks.replace(node_name, run_node).replace(edge_name, run_edge),
         _checker_piece(lib, "pub copy struct Man {", "pub copy struct Feat {"),
-        _checker_piece(lib, "pub copy struct Dep {", "pub copy struct Root {"),
+        _checker_piece(lib, "pub copy struct Dep {", "pub copy struct SysSel {"),
         header + "\n" + "\n".join(members) + "\n}",
         _checker_piece(util, "pub fn inc(", "pub fn min("),
         _checker_piece(util, "pub fn sw(", "pub fn gb("),
@@ -3486,6 +3507,10 @@ def _loom_input(ctx, root, artifacts, source):
         edge + "\n        }\n    }\n}",
     ]
     for bad in [
+        solve.replace(_ROOT_REQUEST, ""),
+        solve.replace(_ROOT_LOOKUP, "let r = root(in l, i);"),
+        solve.replace(_VISIT_LOOKUP, "let mi = p;"),
+        solve.replace(_DEFAULT_REQUEST, ""),
         solve.replace(_LOOM_ENTRIES["h"] + "(inout l, np);", ""),
         solve.replace(_LOOM_ENTRIES["y"] + "(inout l, diag_at);", ""),
         solve.replace(_LOOM_ENTRIES["g"] + "(inout l, diag_at);", "0;"),
@@ -3516,13 +3541,13 @@ def _loom_equations(executable):
 
 def _loom_module(report, executable):
     totals = [
-        "diag", "empty_diag", "min", "okey", "ord", "sedge", "ssel", "ver",
+        "diag", "empty_diag", "fx", "min", "okey", "ord", "sedge", "ssel", "ver",
         "add", "const$NATIVE_EDGE_WORDS", "const$NODE_NATIVE_AT", "const$NODE_NATIVE_COUNT",
         "const$NODE_SPAN_WORDS", "dep", "edge_target", "emit_at", "gb", "id_at", "inc",
         "man", "mark", "missing_capability", "mul", "none", "sbool", "setb", "setw", "since",
         "slen", "soff", "sw",
     ]
-    direct = [_LOOM_ENTRIES[k] for k in ["D", "H", "c", "z", "y"]]
+    direct = [_LOOM_ENTRIES[k] for k in ["D", "H", "c", "z", "y", "x"]]
     args = [executable, _LOOM_LOOPS, _LOOM_ENTRIES.values(), totals, direct]
     proof = _string_proof_report(report, *args)
     equations = _loom_equations(executable)
@@ -10321,6 +10346,21 @@ _DEPENDENCIES = {
         _LOOM + "initial_rows": [
             _LOOM + "initialize_rows", _LOOM + "empty_matrix", _LOOM + "cell_exact", _LOOM + "rowSpace",
         ],
+        _LOOM + "feature_slot_eq": [_LOOM + "FeatureSpan", _LOOM + "cell_exact"],
+        _LOOM + "feature_cell": [_LOOM + "feature_slot_eq", _LOOM + "featuresWritten"],
+        _LOOM + "requested_next": [
+            _LOOM + "span_id", _LOOM + "span_next", _LOOM + "cell_exact", _LOOM + "set_read",
+        ],
+        _LOOM + "request_loop": [
+            _LOOM + "requested_next", "Vesper.LoomBlocks.openq1", "Vesper.$block_request_features_1$fuel",
+        ],
+        _LOOM + "feature_request": [
+            _LOOM + "request_loop", _LOOM + "feature_cell", "Vesper.LoomBlocks.openq", "Vesper.request_features$fuel",
+        ],
+        _LOOM + "root_request": [
+            _LOOM + "feature_request", _LOOM + "rootSpan", "Vesper.LoomBlocks.openx", "Vesper.request_root$fuel",
+        ],
+        _LOOM + "default_request": [_LOOM + "manifest_read", _LOOM + "feature_request", _LOOM + "defaultSpan"],
     },
     "ExportCorrespondence": {
         _EXPORT + "identity_exact": ["Vesper.same_identity"],

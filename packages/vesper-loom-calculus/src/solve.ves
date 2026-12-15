@@ -8,7 +8,7 @@
 // features) have nf flags per package, rrow (required capabilities) nc. nfirst holds four
 // words per node: its edges ea[at .. at + n] (dependency indices) and its
 // native edges eb[at .. at + 3n] (name, text, requirement).
-use self::{Dep, GNode, L, SEdge, Snap};
+use self::{Dep, GNode, L, Root, SEdge, Snap};
 use self::decode::{new_l};
 use self::anvil_test_table::{missing_capability};
 use self::util::{
@@ -171,6 +171,20 @@ fn dense(inout l: L, caps: bool) -> u64 {
     n
 }
 
+// Roots and manifest defaults both add features to the package's row.
+fn request_features(inout l: L, base: u64, at: u64, n: u64) {
+    for j in 0..n {
+        let f = fx(in l, id_at(in l, add(at, j)));
+        setb(inout l.frow, add(base, f), true);
+    }
+}
+
+fn request_root(inout l: L, p: u64, r: Root) {
+    let base = mul(p, l.nf);
+    request_features(inout l, base, r.feat_at, r.feat_n);
+    l.queue.push(p);
+}
+
 // Initialize the feature and capability matrices and discard earlier edges.
 fn initialize_rows(inout l: L, np: u64) {
     fill_bool(inout l.frow, mul(np, l.nf));
@@ -297,12 +311,7 @@ pub fn solve(inout l: L) {
                 put_id(inout l, rt);
                 emit_at(inout l, Code::VersionMismatch, r.name, so, sl, mo);
             }
-            let base = mul(p, l.nf);
-            for j in 0..r.feat_n {
-                let f = fx(in l, id_at(in l, add(r.feat_at, j)));
-                setb(inout l.frow, add(base, f), true);
-            }
-            l.queue.push(p);
+            request_root(inout l, p, r);
         } else {
             emit_lit(
                 inout l,
@@ -345,10 +354,7 @@ fn visit(inout l: L, p: u64) {
     let cbase = mul(p, nc);
     let first = !sbool(in l.reach, p);
     setb(inout l.reach, p, true);
-    for j in 0..m.fs_n {
-        let f = fx(in l, id_at(in l, add(m.fs_at, j)));
-        setb(inout l.frow, add(base, f), true);
-    }
+    request_features(inout l, base, m.fs_at, m.fs_n);
     l.work.clear();
     for c in 0..nf {
         if sbool(in l.frow, add(base, c)) {
@@ -1321,6 +1327,42 @@ test {
             && l.queued.is_empty()
             && l.nfirst.is_empty()
             && l.deps.len() == count
+    }
+
+    fn test_request_features() -> bool {
+        let mut l = cycle(0);
+        l.nf = 2;
+        let count = l.np;
+        initialize_rows(inout l, count);
+        l.fmap.push(1);
+        l.fmap.push(0);
+        l.ids.push(0);
+        l.ids.push(1);
+        l.ids.push(1);
+        let r = Root { name: 1, req: 0, feat_at: 1, feat_n: 2 };
+        request_root(inout l, 1, r);
+        if sbool(in l.frow, 0)
+            || sbool(in l.frow, 1)
+            || !sbool(in l.frow, 2)
+            || sbool(in l.frow, 3)
+        {
+            return false;
+        }
+        // A manifest default extends this same row. Empty requests
+        // still enqueue the root and must not clear either feature.
+        request_features(inout l, 2, 0, 1);
+        let empty = Root { name: 0, req: 0, feat_at: 3, feat_n: 0 };
+        request_root(inout l, 0, empty);
+        request_root(inout l, 1, r);
+        !sbool(in l.frow, 0)
+            && !sbool(in l.frow, 1)
+            && sbool(in l.frow, 2)
+            && sbool(in l.frow, 3)
+            && !sbool(in l.nrow, 2)
+            && l.queue.len() == 3
+            && sw(in l.queue, 0) == 1
+            && sw(in l.queue, 1) == 0
+            && sw(in l.queue, 2) == 1
     }
 
     fn test_empty_index() -> bool {
