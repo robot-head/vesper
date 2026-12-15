@@ -2493,6 +2493,147 @@ mod tests {
     use tough::schema::DelegatedRole;
 
     #[test]
+    fn delegation_scopes_match_tough() {
+        use tough::schema::Delegations;
+        let compare = |name: &str, pattern: &str, prefix: bool| {
+            let field = if prefix {
+                "path_hash_prefixes"
+            } else {
+                "paths"
+            };
+            let role: DelegatedRole = serde_json::from_value(serde_json::json!({
+                "name":"packages","keyids":[],"threshold":1,
+                (field):[pattern],"terminating":false
+            }))
+            .unwrap();
+            let mut delegations = Delegations::new();
+            delegations.roles.push(role);
+            let expected = delegations.target_is_delegated(&TargetName::new(name).unwrap());
+            assert_eq!(
+                binding::tuf_scope_matches(name, pattern.as_bytes(), prefix),
+                expected,
+                "name={name:?}, pattern={pattern:?}, prefix={prefix}"
+            );
+        };
+        for name in [
+            "file",
+            "pkg/file",
+            "pkg/a/file",
+            "pkg/aa/b/file",
+            "pkg/z.tar",
+            "pkg/a.tar",
+            "src/z.tar",
+            "src/12.tar",
+            "file-1",
+            "file-0",
+            "a+b",
+        ] {
+            for pattern in [
+                "*",
+                "**",
+                "**/",
+                "**/file",
+                "pkg/*",
+                "pkg/?",
+                "pkg/*/file",
+                "pkg/**/file",
+                "pkg/**",
+                "pkg/[a-z].tar",
+                "pkg/[!a-c].tar",
+                "pkg/[^x].tar",
+                "{pkg,src}/*.tar",
+                "{pkg,{src,lib}}/{a,z}.tar",
+                "file-[1-9]",
+                "file-?",
+                "file{,-1}",
+                "{pkg/,}file",
+                "file{,}",
+                "src/[0-9][0-9].tar",
+                "a+b",
+                "a\\+b",
+                "file",
+                "other",
+                "*/*",
+                "*?*?*",
+            ] {
+                compare(name, pattern, false);
+            }
+            let digest = sha256_hex(name.as_bytes());
+            for size in 1..=digest.len() {
+                compare(name, &digest[..size], true);
+                compare(name, &digest[..size].to_ascii_uppercase(), true);
+            }
+        }
+    }
+
+    #[test]
+    fn delegation_search_matches_tough_for_nested_scopes_and_termination() {
+        const ROLES: usize = 4;
+        const EDGES: usize = ROLES - 1;
+        // Root delegates to A then B. A delegates to C. A terminating
+        // miss in C must also prevent searching B at the root.
+        let children: [&[usize]; ROLES] = [&[1, 2], &[3], &[], &[]];
+        let name = TargetName::new("pkg/file").unwrap();
+        let expiry = "2999-01-01T00:00:00Z".parse().unwrap();
+        for present in 0..1usize << ROLES {
+            for scopes in 0..1usize << EDGES {
+                for stops in 0..1usize << EDGES {
+                    let mut nodes = Vec::new();
+                    let mut graph = Vec::new();
+                    for (index, edges) in children.iter().enumerate() {
+                        let mut node = Targets::new("1.0.0".into(), NonZeroU64::MIN, expiry);
+                        let mut slot = 0;
+                        if present & (1 << index) != 0 {
+                            slot = index as u64 + 1;
+                            node.add_target(
+                                name.clone(),
+                                serde_json::from_value(serde_json::json!({
+                                    "length": slot, "hashes": {"sha256":"00".repeat(32)}
+                                }))
+                                .unwrap(),
+                            );
+                        }
+                        graph.extend([slot, edges.len() as u64]);
+                        for &child in *edges {
+                            let bit = 1 << (child - 1);
+                            let matches = scopes & bit != 0;
+                            let terminating = stops & bit != 0;
+                            let scope = if matches { "pkg/*" } else { "other/*" };
+                            let selected =
+                                binding::tuf_scope_matches("pkg/file", scope.as_bytes(), false);
+                            graph.extend([child as u64, selected as u64, terminating as u64]);
+                            let role: DelegatedRole = serde_json::from_value(serde_json::json!({
+                                "name":child.to_string(),"keyids":[],"threshold":1,
+                                "paths":[scope],"terminating":terminating
+                            }))
+                            .unwrap();
+                            node.delegations.as_mut().unwrap().roles.push(role);
+                        }
+                        nodes.push(Some(node));
+                    }
+                    for (index, edges) in children.iter().enumerate().rev() {
+                        for (edge, &child) in edges.iter().enumerate() {
+                            let signed = nodes[child].take().unwrap();
+                            let parent = nodes[index].as_mut().unwrap();
+                            parent.delegations.as_mut().unwrap().roles[edge].targets =
+                                Some(Signed {
+                                    signed,
+                                    signatures: vec![],
+                                });
+                        }
+                    }
+                    let expected = nodes[0]
+                        .as_ref()
+                        .unwrap()
+                        .find_target(&name, false)
+                        .map_or(0, |target| target.length);
+                    assert_eq!(binding::tuf_find_target(&graph), expected, "{graph:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn expiry_recheck_detects_delegation_expiring_after_initial_metadata_verification() {
         let expiry: jiff::Timestamp = "2030-01-01T00:00:00Z".parse().unwrap();
         let mut top = Targets::new(
@@ -2822,6 +2963,18 @@ mod tests {
 
     #[test]
     fn rfc3339_matches_jiff_across_gregorian_cycle_and_offsets() {
+        let compare = |text: &str| {
+            let expected = text.parse::<jiff::Timestamp>().ok();
+            assert_eq!(parse_time(text), expected, "{text}");
+            assert_eq!(
+                binding::tuf_canonical_time(text.as_bytes()),
+                expected
+                    .map(expires_text_reference)
+                    .unwrap_or_default()
+                    .as_bytes(),
+                "{text}"
+            );
+        };
         for year in 1800..=2200 {
             for day in ["01-01", "02-28", "02-29", "03-01", "12-31"] {
                 for time in [
@@ -2832,14 +2985,18 @@ mod tests {
                     "T23:59:60.9Z",
                 ] {
                     let text = format!("{year}-{day}{time}");
-                    assert_eq!(parse_time(&text), text.parse().ok(), "{text}");
+                    compare(&text);
                 }
             }
         }
         for text in [
             "0000-01-01T00:00:00Z",
             "9999-12-31T23:59:59Z",
+            "9999-12-30T22:00:00.999999999Z",
+            "9999-12-30T22:00:01Z",
             "1969-12-31T23:59:59.999999999Z",
+            "2000-03-01T00:15:00.012300000+01:00",
+            "1999-12-31T23:59:59.000001-08:00",
             "2024-01-00T00:00:00Z",
             "2024-13-01T00:00:00Z",
             "2024-04-31T00:00:00Z",
@@ -2852,7 +3009,7 @@ mod tests {
             "2024-01-01T00:00:00",
             "2024-01-01T00:00:00Zjunk",
         ] {
-            assert_eq!(parse_time(text), text.parse().ok(), "{text}");
+            compare(text);
         }
     }
 
