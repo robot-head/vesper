@@ -1,3 +1,5 @@
+use super::pvh::{ENTRY_GPA, RAM_BYTES};
+
 // Ordered x86-64 UAPI fixtures for linux_host::run_port_write_guest.
 // The replay uses synthetic file descriptors and a real anonymous run
 // mapping. Only Kernel sends requests or releases resources via the OS.
@@ -5,6 +7,9 @@ pub copy enum Fixture {
     Kernel,
     Guest,
     Pvh,
+    Console,
+    ConsoleWrongPort,
+    ConsoleBadWidth,
     PvhMissingVersion,
     PvhReversed,
     PvhBadRegisters,
@@ -51,6 +56,10 @@ const EIO: u32 = 5;
 
 pub struct Driver {
     pub pvh: bool,
+    pub console: bool,
+    pub entry: u64,
+    pub ram_bytes: u64,
+    pub output: ChunkSeq[u8],
     fixture: Fixture,
     code: u64,
     data: u64,
@@ -65,6 +74,10 @@ pub struct Driver {
 pub fn driver(fixture: Fixture, code: u64, data: u64, area: u64) -> Driver {
     Driver {
         pvh: false,
+        console: false,
+        entry: ENTRY_GPA,
+        ram_bytes: RAM_BYTES,
+        output: ChunkSeq::new[u8](),
         fixture,
         code,
         data,
@@ -289,6 +302,27 @@ fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
         Fixture::NoWrite => true,
         _ => false,
     };
+    if h.console {
+        if index > HALT_RUN {
+            put(h.area, 8, 5);
+            return (0, 0);
+        }
+        // Two 16-bit values and one 8-bit value in a separate exit.
+        let io = match h.fixture {
+            Fixture::ConsoleBadWidth => 0x0000000100100301,
+            Fixture::ConsoleWrongPort => 0x0000000100110101,
+            _ => if index == IO_RUN {
+                0x0000000200100201
+            } else {
+                0x0000000100100101
+            },
+        };
+        put(h.area, 8, 2);
+        put(h.area, 32, io);
+        put(h.area, 40, 4096);
+        put(h.area, 4096, if index == IO_RUN { 0x64636261 } else { 0x65 });
+        return (0, 0);
+    }
     if h.pvh {
         if (index == HALT_RUN && h.fixture == Fixture::PvhMissingVersion)
             || (index > HALT_RUN && h.fixture != Fixture::PvhExtraByte)
@@ -446,6 +480,12 @@ pub fn complete(in h: Driver, status: i64) -> bool {
         Fixture::Kernel => false,
         Fixture::Guest => h.calls == HALT_RUN +% 1 && status == 0,
         Fixture::Pvh => h.calls == HALT_RUN +% 1 && status == 0,
+        Fixture::Console =>
+            h.calls == HALT_RUN +% 1
+                && status == 0
+                && h.output.as_slice().eq(in "abcde".as_bytes()),
+        Fixture::ConsoleBadWidth | Fixture::ConsoleWrongPort =>
+            h.calls == IO_RUN && status == 1 && h.output.try_get(0) == Option::None,
         Fixture::PvhMissingVersion => h.calls == HALT_RUN && status == 1,
         Fixture::PvhReversed => h.calls == IO_RUN && status == 1,
         Fixture::PvhBadRegisters => h.calls == WRITE_SEGMENTS && status == 1,

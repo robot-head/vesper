@@ -23,9 +23,41 @@ The PVH loader writes the GDT, start info, RAM map and command line.
 It installs the cached segments, descriptor table, control registers,
 entry address and EBX before the first run.
 
+## Caller-supplied PVH guests
+
+`--load-pvh FILE [CMDLINE [MIB]]` parses a Xen PVH ELF64 image and writes
+the initialized RAM to stdout. It never opens KVM. One fresh anonymous
+mapping holds 1 to 1,024 MiB, with 2 MiB as the default. Files are
+limited to 64 MiB and the command line must fit in 4,096 bytes including
+its terminator. The parser validates every segment, entry point and
+reserved range before any writes. PT_LOAD segments receive their file
+bytes and a zeroed remainder.
+
+`--pvh FILE [CMDLINE [MIB]]` boots a trusted image in the same RAM
+layout. The vCPU starts at its Xen physical entry. Guest port 0x10
+accepts 1-, 2- and 4-byte output elements, including repeated writes.
+After HLT, stdout receives the collected bytes in order. The run loop
+limits the console to 1 MiB and the guest to 65,536 exits. Neither
+bound interrupts a guest that never exits. Use an external timeout for
+guest execution. Unrecognized exits and malformed I/O are errors.
+
+To compare the full memory image against the Rust loader, set
+`VESPER_AETHER_KVM` to the absolute path of the compiled Vesper runner
+and run
+
+```
+cargo +1.100.0 test --offline -p vesper-aether --test boot -- --include-ignored --nocapture
+```
+
+The test compares 10 MiB across three successful loads, including a
+relocated entry, a second segment with a zeroed tail, pure BSS and a
+maximum length command line. It checks malformed images and memory
+sizes, then tries to run the tiny test ELF. Set
+`VESPER_AETHER_REQUIRE_KVM=1` to require a live boot.
+
 ## Replay
 
-Before opening the device, the binary runs seventeen deterministic traces
+Before opening the device, the binary runs twenty deterministic traces
 through the same setup, register initialization, exit loop and cleanup as
 the live path. The fixtures model the Linux x86-64 UAPI with synthetic
 file descriptors. They use real anonymous mappings and never send
@@ -50,15 +82,16 @@ The five PVH traces verify the one-slot mapping, guest bytes, GDT, start
 info, memory map, command line, all flat segment registers, TSS and vCPU
 entry state. They cover a successful boot without read-only slot support,
 a missing second byte, reversed order, excess output and a rejected
-register write.
+register write. Three additional traces verify complete multi-element
+console output, invalid output width and an unmapped I/O port.
 
 ## Test inventory
 
 The Rust `boot`, `pvh_port`, `slot_plan`, `slot_plan_port` and `kvm`
 suites passed 17 tests with `--features vesper-port,kvm`. The last two
-hardware cases checked unavailability. The smoke runner exercises only
-the built-in guests. The public host's typed error and return values,
-arbitrary guest support, VirtIO device wiring, UFFD lifetimes and
+hardware cases checked unavailability. The additional loader comparison
+passed against both native and standalone Vesper executables. The public
+host's typed error and return values, VirtIO device wiring, UFFD lifetimes and
 seccomp installation remain outside its coverage. Rust still owns the
 production Linux KVM interface.
 
@@ -79,7 +112,7 @@ Exit 0 requires both live guests to pass. Exit 77 means that opening
 failed trace, allocation, output or live run. A successful replay alone
 gives no evidence that the host permits virtualization.
 
-Both compiler paths passed the seventeen traces on an unprivileged Linux
+Both compiler paths passed the twenty traces on an unprivileged Linux
 x86-64 host and returned 77 on the live probe. The Rust probe reported
 permission denied opening `/dev/kvm` (errno 13). No permissions were
-changed. The four pure unit tests passed in the evaluator.
+changed. The five pure unit tests passed in the evaluator.

@@ -277,3 +277,115 @@ fn vmgenid_publishes_before_notifying_and_never_reuses() {
     assert_eq!(wire[0], 0x08);
     assert_eq!(wire[15], 0x11);
 }
+
+// Invoke the separately linked host. The ordinary Rust tests above do not
+// require an installed Vesper compiler, a native CLI or access to KVM.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires VESPER_AETHER_KVM pointing to the Vesper runner"]
+fn vesper_pvh_matches_guest_memory() {
+    use std::{fs, process::Command};
+
+    const MIB: usize = 1 << 20;
+    const LOAD: &str = "--load-pvh";
+    const RUN: &str = "--pvh";
+    const UNAVAILABLE: i32 = 77;
+    const ENTRY: u32 = 0x18_0000;
+    const PHOFF: usize = 32;
+    const PHNUM: usize = 56;
+    const ELF_HEADER: usize = 64;
+    const PROGRAM: usize = 56;
+    const ORIGINAL_PROGRAMS: usize = 2;
+    const FLAGS: usize = 4;
+    const PADDR: usize = 24;
+    const FILESZ: usize = 32;
+    const MEMSZ: usize = 40;
+    const READ: u32 = 4;
+    const PAGE: u64 = 4096;
+
+    let runner = std::env::var_os("VESPER_AETHER_KVM").expect("missing Vesper KVM runner");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("guest.elf");
+    let invoke = |mode: &str, elf: &[u8], cmdline: &str, mib: &str| {
+        fs::write(&file, elf).unwrap();
+        Command::new(&runner)
+            .arg(mode)
+            .arg(&file)
+            .args([cmdline, mib])
+            .output()
+            .unwrap()
+    };
+    let verify = |elf: &[u8], cmdline: &str, mib: usize| {
+        let actual = invoke(LOAD, elf, cmdline, &mib.to_string());
+        let len = mib * MIB;
+        let mut memory = GuestMemory::new(&[(0, len as u64)]).unwrap();
+        let oracle = parse_pvh_elf(elf, &memory)
+            .and_then(|image| load_pvh(&image, elf, &mut memory, cmdline));
+        if oracle.is_err() {
+            assert_eq!(actual.status.code(), Some(1));
+            assert!(actual.stdout.is_empty());
+            return;
+        }
+        assert!(actual.status.success());
+        let mut reference = vec![0; len];
+        memory.read(0, &mut reference).unwrap();
+        assert_eq!(actual.stdout.len(), len);
+        if let Some(index) = actual
+            .stdout
+            .iter()
+            .zip(&reference)
+            .position(|(a, b)| a != b)
+        {
+            panic!("PVH RAM mismatch at {index:#x}");
+        }
+    };
+
+    let elf = build_test_pvh_elf(ENTRY, &CODE);
+    verify(&elf, "", 2);
+    verify(&elf, "console=hvc0 quiet", 1);
+    verify(&elf, &"a".repeat(CMDLINE_MAX_BYTES), 2);
+    verify(&elf[..elf.len() - 1], "", 2);
+
+    // Move the program table and add a non-executable data segment
+    // backed by the same file bytes, with a zeroed tail and then pure BSS.
+    let mut multi = elf.clone();
+    let table = multi.len();
+    multi.extend_from_slice(&elf[ELF_HEADER..ELF_HEADER + ORIGINAL_PROGRAMS * PROGRAM]);
+    let data = multi.len();
+    multi.extend_from_slice(&elf[ELF_HEADER..ELF_HEADER + PROGRAM]);
+    patch(&mut multi, PHOFF, &(table as u64).to_le_bytes());
+    patch(
+        &mut multi,
+        PHNUM,
+        &((ORIGINAL_PROGRAMS + 1) as u16).to_le_bytes(),
+    );
+    patch(&mut multi, data + FLAGS, &READ.to_le_bytes());
+    patch(&mut multi, data + PADDR, &0x30_0000u64.to_le_bytes());
+    patch(&mut multi, data + MEMSZ, &PAGE.to_le_bytes());
+    verify(&multi, "console=hvc0 quiet", 4);
+    patch(&mut multi, data + FILESZ, &0u64.to_le_bytes());
+    verify(&multi, &"x".repeat(CMDLINE_MAX_BYTES - 1), 4);
+    patch(&mut multi, data + PADDR, &u64::from(ENTRY).to_le_bytes());
+    verify(&multi, "", 4);
+    patch(&mut multi, data + PADDR, &START_INFO_GPA.to_le_bytes());
+    verify(&multi, "", 4);
+
+    for size in ["0", "-1", "4MB", "1025"] {
+        let invalid = invoke(LOAD, &elf, "", size);
+        assert_eq!(invalid.status.code(), Some(1));
+        assert!(invalid.stdout.is_empty());
+    }
+    let failed = invoke(RUN, &multi, "", "4");
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(failed.stdout.is_empty());
+    let live = invoke(RUN, &elf, "", "2");
+    if live.status.code() == Some(UNAVAILABLE)
+        && std::env::var_os("VESPER_AETHER_REQUIRE_KVM").is_none()
+    {
+        assert!(live.stdout.is_empty());
+        eprintln!("skipped live PVH guest, KVM unavailable");
+    } else {
+        assert!(live.status.success());
+        assert_eq!(live.stdout, [HVM_START_MAGIC as u8, 1]);
+    }
+}
