@@ -44,6 +44,7 @@ pub const LIFT: u8 = 0;
 pub const LOWER: u8 = 1;
 pub const RESOURCE_DROP: u8 = 3;
 pub const SYNC: u8 = 0;
+pub const POST_RETURN_OPTION: u8 = 5;
 pub const INSTANTIATE: u8 = 0;
 pub const FROM_EXPORTS: u8 = 1;
 pub const CORE_INSTANCE: u8 = 0x12;
@@ -77,6 +78,7 @@ struct Graph {
     names: ChunkSeq[Cursor],
     core_exports: ChunkSeq[Cursor],
     core_export: Cursor,
+    cleanup: Cursor,
     exported: bool,
     symbols: ChunkSeq[u64],
     aliases: ChunkSeq[Callable],
@@ -98,6 +100,7 @@ fn graph() -> Graph {
         names: ChunkSeq::new[Cursor](),
         core_exports: ChunkSeq::new[Cursor](),
         core_export: none,
+        cleanup: none,
         exported: false,
         symbols: ChunkSeq::new[u64](),
         aliases: ChunkSeq::new[Callable](),
@@ -240,6 +243,7 @@ copy struct LiftType {
 copy struct Callable {
     host: u64,
     core: Cursor,
+    cleanup: Cursor,
     signature: LiftType
 }
 
@@ -373,7 +377,7 @@ fn alias(
             require(g.aliases.len() < MAX_IMPORTS);
             let none = Cursor { pos: 0, end: 0 };
             let signature = LiftType { id: NO_TYPE, params: none, result: EMPTY };
-            g.aliases.push(Callable { host: symbol, core: none, signature });
+            g.aliases.push(Callable { host: symbol, core: none, cleanup: none, signature });
         }
     }
 }
@@ -381,6 +385,14 @@ fn alias(
 fn callable(in functions: Slice[Callable], n: u64) -> Callable eff [Fail[u64]] {
     match functions.try_get(n) {
         Option::Some(f) => f,
+        Option::None => Fail::raise(LINK_ERROR),
+    }
+}
+
+fn alias_name(in names: Slice[Cursor], base: u64, id: u64) -> Cursor eff [Fail[u64]] {
+    require(id >= base);
+    match names.try_get(id -% base) {
+        Option::Some(name) => name,
         Option::None => Fail::raise(LINK_ERROR),
     }
 }
@@ -403,15 +415,17 @@ fn canonical(
     } else {
         require(kind == LIFT);
         expect(in bytes, inout c, SYNC);
-        let n = index(in bytes, inout c);
-        require(n >= g.lowered.len());
-        let core = match g.core_exports.try_get(n -% g.lowered.len()) {
-            Option::Some(name) => name,
-            Option::None => return Fail::raise(LINK_ERROR),
-        };
-        require(index(in bytes, inout c) == 0);
+        let base = g.lowered.len();
+        let core = alias_name(in g.core_exports.as_slice(), base, index(in bytes, inout c));
+        let options = index(in bytes, inout c);
+        let mut cleanup = Cursor { pos: 0, end: 0 };
+        if options != 0 {
+            require(options == 1);
+            expect(in bytes, inout c, POST_RETURN_OPTION);
+            cleanup = alias_name(in g.core_exports.as_slice(), base, index(in bytes, inout c));
+        }
         let sig = signature(in g.signatures.as_slice(), index(in bytes, inout c));
-        g.aliases.push(Callable { host: NO_BINDING, core, signature: sig });
+        g.aliases.push(Callable { host: NO_BINDING, core, cleanup, signature: sig });
     }
     require(g.aliases.len() <= MAX_IMPORTS && g.lowered.len() <= MAX_IMPORTS);
 }
@@ -419,7 +433,7 @@ fn canonical(
 fn export_function(
     in bytes: Slice[u8],
     inout c: Cursor,
-    inout g.{aliases, names, params, exported, core_export}: Graph
+    inout g.{aliases, names, params, exported, core_export, cleanup}: Graph
 ) eff [Fail[u64]] {
     expect(in bytes, inout c, IMPORT_NAME);
     let name = label(in bytes, inout c, inout g.names);
@@ -440,6 +454,7 @@ fn export_function(
         require(g.params.try_get(params.pos +% 1).unwrap_or(EMPTY) == U64);
         require(f.signature.result == S64);
         g.core_export = f.core;
+        g.cleanup = f.cleanup;
         g.exported = true;
     }
     // A component export introduces another function index. Later
@@ -484,6 +499,18 @@ fn validate_lifts(in bytes: Slice[u8], in m: Module, in g: Graph) eff [Fail[u64]
         let result = if tag == EMPTY { EMPTY } else { core_type(tag) };
         if def.signature.result != result {
             Fail::raise(LINK_ERROR);
+        }
+        if f.cleanup.end != 0 {
+            let post = function_at(in m, target(in bytes, in m, f.cleanup));
+            require(post.signature.result == EMPTY);
+            if result == EMPTY {
+                require(post.signature.arity == 0);
+            } else {
+                require(
+                    post.signature.arity == 1
+                        && m.locals.try_get(post.base).unwrap_or(EMPTY) == result
+                );
+            }
         }
     }
 }
@@ -663,6 +690,9 @@ pub fn link_host(in bytes: Slice[u8], inout exported: bool) -> Module eff [Fail[
         return Fail::raise(LINK_ERROR);
     }
     validate_lifts(in bytes, in module, in g);
+    if g.cleanup.end != 0 {
+        module.post = target(in bytes, in module, g.cleanup);
+    }
     module.entry = if g.exported {
         target(in bytes, in module, g.core_export)
     } else {
