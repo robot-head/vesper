@@ -1,5 +1,9 @@
 # Manuscript publication checks
 
+## Chapter 1 register publication (#7802)
+
+**Owner review requested** for the evidence matrix, tracker and validation changes. On the focused CLI431 extraction, `ArenaAssignment.lean` passed kernel replay over 34 roots and 22,464 declarations with 194 dependency checks, no markers and only `propext`, `Classical.choice` and `Quot.sound`. Repeat the combined replay through `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`. It covers field lookup, rejection, replay, declaration preservation, ordinary writes and readback. The final word and comparison results assume the selected planned path, zero word post, live operands, a permitted in-bounds scalar destination, three spare table entries and growth capacity. The integrated run and general handler reachability are outstanding.
+
 ## Chapter 1 response destinations (#7802)
 
 **Owner review requested** for the matrix, tracker and validation changes. Lean 4.35 checked `ArenaDestinations.lean` against the CLI431 session extraction. Focused kernel replay passed both batches (128 and 83 roots) including all five new roots and their required dependencies. Repeat through `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`. The proof relates allocation in the executable and fuel computations for any initial builder with the stated headroom, including capacity and pending-parameter invariants. It leaves branch selection and scheduler execution open.
