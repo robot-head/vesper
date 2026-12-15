@@ -196,8 +196,8 @@ fn collect(
     restore(inout dormant, inout gc.scratch);
 }
 
-fn machine(local_count: u64) -> Machine {
-    Machine { locals: ChunkSeq::with_capacity[u64](local_count), stack: ChunkSeq::new[u64]() }
+fn machine() -> Machine {
+    Machine { locals: ChunkSeq::new[u64](), stack: ChunkSeq::new[u64]() }
 }
 
 pub fn charge(inout consumed: u64, budget: u64, amount: u64, inout visible: u64) eff [Fail[u64]] {
@@ -390,6 +390,7 @@ pub fn empty_tables() -> Tables {
 
 pub struct Storage {
     ready: bool,
+    idle: Machine,
     heap: Heap,
     bank: Bank,
     tables: Tables,
@@ -403,6 +404,7 @@ pub struct Storage {
 pub fn empty_storage() -> Storage {
     Storage {
         ready: false,
+        idle: machine(),
         heap: empty_heap(),
         bank: empty_bank(),
         tables: empty_tables(),
@@ -767,7 +769,7 @@ pub fn arena() -> Arena {
             retained: 0,
             saved: Fiber {
                 active: Activation { pc: 0, end: 0, base: 0, height: 0, results: 0 },
-                vm: machine(0),
+                vm: machine(),
                 callers: ChunkSeq::new[Activation]()
             }
         }
@@ -935,7 +937,7 @@ fn run(
             }
         }
     }
-    let mut vm = machine(if timer.paused { 0 } else { entry.count });
+    let mut vm = machine();
     let mut callers = ChunkSeq::new[Activation]();
     let mut initializing = if timer.paused {
         timer.initializing
@@ -950,6 +952,10 @@ fn run(
         swap(inout callers, inout timer.saved.callers);
         timer.saved.active
     } else {
+        // Successful scalar calls leave no live frame or operands.
+        // Retain their capacity for subsequent calls on this instance.
+        // A trap drops the active stack, never partial guest state.
+        swap(inout vm, inout storage.idle);
         let first = if initializing {
             // Module startup calls the guest's start function. Wasmtime
             // meters that call separately from the guest's entry cost.
@@ -1278,7 +1284,7 @@ fn run(
                 }
             }
             let producer = pop(inout vm.stack) -% 1 -% module.imports.len();
-            let mut fresh = machine(0);
+            let mut fresh = machine();
             let first = enter(in module, in program, producer, inout fresh);
             let fiber = Fiber { active: first, vm: fresh, callers: ChunkSeq::new[Activation]() };
             token = token +% 1;
@@ -1568,10 +1574,14 @@ fn run(
         // caller copies it. Components always lift a single value.
         swap(inout vm.stack, inout timer.saved.vm.stack);
         timer.saved.vm.stack.len()
-    } else if sig.result == EMPTY {
-        0
     } else {
-        let raw = pop(inout vm.stack);
-        host_word(in storage.heap, sig.result, raw)
+        let value = if sig.result == EMPTY {
+            0
+        } else {
+            let raw = pop(inout vm.stack);
+            host_word(in storage.heap, sig.result, raw)
+        };
+        swap(inout vm, inout storage.idle);
+        value
     }
 }
