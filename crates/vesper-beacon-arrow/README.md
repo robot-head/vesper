@@ -120,9 +120,14 @@ directly through their generated native bindings.
   dictionary's charge. Invalid input or budget exhaustion ends the stream.
   For the current record, `reader_cell` takes a preorder column index and
   row and clears the output. It returns 0 for an invalid coordinate or
-  container column, 1 for null and 2 for a value, including empty strings.
-  Numeric cells use little-endian bytes and booleans use one byte. A
-  list's child uses its own row coordinates. The lower-level `stream_next`
+  structure column, 1 for null and 2 for a value, including empty strings.
+  Numeric cells use little-endian bytes and booleans use one byte. Lists of
+  64-bit values return the packed items. A list's child uses its own row
+  coordinates. `reader_columns` builds the column-major lengths and data
+  for `writer_batch`. It rejects null structures or null list elements
+  that the writer cannot represent. Tests rebuild logs, metrics including
+  empty and populated histograms, and traces from resolved values and
+  compare every decoded Arrow batch. The lower-level `stream_next`
   remains available to consumers that manage their own dictionary storage.
   `stream_schema` initializes a stream from its payload type and ID policy.
   For prebuilt arrays pass node pairs, ranges and unpadded data to

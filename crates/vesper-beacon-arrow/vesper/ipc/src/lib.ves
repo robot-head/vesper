@@ -613,7 +613,8 @@ fn scalar_range(in s: Stream, col: Column, cursor: u64, row: u64) -> Range eff [
     Range { start: blob.start +% lo, len: hi -% lo }
 }
 
-fn copy_cell(inout dest: ChunkSeq[u8], in bytes: Slice[u8], cell: Range) {
+fn copy_cell(inout dest: ChunkSeq[u8], in bytes: Slice[u8], cell: Range) eff [Fail[Error]] {
+    check(dest.len() <= MAX_BODY && cell.len <= MAX_BODY -% dest.len());
     let end = cell.start +% cell.len;
     dest.extend(in bytes[cell.start..end]);
 }
@@ -682,19 +683,7 @@ pub fn reader_next(inout reader: Reader, in input: Slice[u8]) -> u64 {
     if ok { consumed } else { 0 }
 }
 
-fn cell(
-    in reader: Reader,
-    index: u64,
-    row: u64,
-    inout dest: ChunkSeq[u8]
-) -> u64 eff [Fail[Error]] {
-    check(
-        !reader.stream.failed
-            && reader.stream.kind == RECORD
-            && index < reader.stream.layout.cols.len()
-    );
-    let node = range(in reader.stream.nodes.as_slice(), index);
-    check(row < node.start);
+fn column_cursor(in reader: Reader, index: u64) -> u64 eff [Fail[Error]] {
     let mut cursor: u64 = 0;
     for i in 0..index {
         let col = match reader.stream.layout.cols.try_get(i) {
@@ -709,11 +698,28 @@ fn cell(
             cursor = cursor +% 1;
         }
     }
+    cursor
+}
+
+fn cell(
+    in reader: Reader,
+    index: u64,
+    row: u64,
+    cursor: u64,
+    inout dest: ChunkSeq[u8]
+) -> u64 eff [Fail[Error]] {
+    check(
+        !reader.stream.failed
+            && reader.stream.kind == RECORD
+            && index < reader.stream.layout.cols.len()
+    );
+    let node = range(in reader.stream.nodes.as_slice(), index);
+    check(row < node.start);
     let col = match reader.stream.layout.cols.try_get(index) {
         Option::Some(c) => c,
         Option::None => Fail::raise(Error::InvalidIpc),
     };
-    check(col.tag != Type::Structure && col.tag != Type::List);
+    check(col.tag != Type::Structure);
     let mask = range(in reader.stream.ranges.as_slice(), cursor);
     if !valid(in reader.stream.values.as_slice(), mask, row) {
         return CELL_NULL;
@@ -738,7 +744,22 @@ fn cell(
             }
             Option::None => Fail::raise(Error::InvalidIpc),
         }
+    } else if col.tag == Type::List {
+        let child = match reader.stream.layout.cols.try_get(index +% 1) {
+            Option::Some(c) => c,
+            Option::None => Fail::raise(Error::InvalidIpc),
+        };
+        check(!child.dictionary && child.width == LONG);
+        let items = range(in reader.stream.nodes.as_slice(), index +% 1);
+        check(items.len == 0);
+        let at = data.start +% row *% WORD;
+        let lo = read(in reader.stream.values.as_slice(), at, WORD);
+        let hi = read(in reader.stream.values.as_slice(), at +% WORD, WORD);
+        let payload = range(in reader.stream.ranges.as_slice(), cursor +% PAIR +% 1);
+        let bytes = Range { start: payload.start +% lo *% LONG, len: (hi -% lo) *% LONG };
+        copy_cell(inout dest, in reader.stream.values.as_slice(), bytes);
     } else if col.tag == Type::Boolean {
+        check(dest.len() < MAX_BODY);
         dest.push(
             if valid(in reader.stream.values.as_slice(), data, row) {
                 1
@@ -758,9 +779,73 @@ fn cell(
 pub fn reader_cell(in reader: Reader, index: u64, row: u64, inout dest: ChunkSeq[u8]) -> u64 {
     dest.clear();
     handle Fail[Error] in {
-        cell(in reader, index, row, inout dest)
+        check(index < reader.stream.layout.cols.len());
+        cell(in reader, index, row, column_cursor(in reader, index), inout dest)
     } with {
         return value => value,
         raise(_, _) => CELL_INVALID,
     }
+}
+
+// Invert writer_batch's column-major format. Lists occupy a single cell
+// containing packed items. Structures are implicit and cannot carry nulls
+// in this format. Refuse to discard a parent validity bitmap.
+fn unpack_columns(
+    in reader: Reader,
+    inout lengths: ChunkSeq[i64],
+    inout bytes: ChunkSeq[u8]
+) eff [Fail[Error]] {
+    check(!reader.stream.failed && reader.stream.kind == RECORD);
+    let mut item = false;
+    for index in 0..reader.stream.layout.cols.len() {
+        let col = match reader.stream.layout.cols.try_get(index) {
+            Option::Some(c) => c,
+            Option::None => Fail::raise(Error::InvalidIpc),
+        };
+        let node = range(in reader.stream.nodes.as_slice(), index);
+        if item {
+            check(!col.dictionary && col.width == LONG && node.len == 0);
+            item = false;
+        } else if col.tag == Type::Structure {
+            check(node.len == 0);
+        } else {
+            let cursor = column_cursor(in reader, index);
+            check(node.start <= MAX_BODY / LONG -% lengths.len());
+            for row in 0..node.start {
+                let start = bytes.len();
+                let state = cell(in reader, index, row, cursor, inout bytes);
+                check(bytes.len() <= MAX_BODY);
+                lengths.push(
+                    if state == CELL_NULL {
+                        -1
+                    } else {
+                        wrapping_i64(bytes.len() -% start)
+                    }
+                );
+            }
+            item = col.tag == Type::List;
+        }
+    }
+    check(!item);
+}
+
+pub fn reader_columns(
+    in reader: Reader,
+    inout lengths: ChunkSeq[i64],
+    inout bytes: ChunkSeq[u8]
+) -> bool {
+    lengths.clear();
+    bytes.clear();
+    let ok = handle Fail[Error] in {
+        unpack_columns(in reader, inout lengths, inout bytes);
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    if !ok {
+        lengths.clear();
+        bytes.clear();
+    }
+    ok
 }
