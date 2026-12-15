@@ -439,6 +439,7 @@ test {
 }
 
 const NOISE: &str = "NOISE-FROM-A-TEST";
+const BUFFERED_NOISE: &str = "BUFFERED-NOISE-FROM-A-TEST";
 
 // What a library prints during a test must not reach the JSON report on
 // stdout (#7964): it goes to stderr under `--json`.
@@ -461,11 +462,12 @@ fn host_test_output_stays_out_of_the_json_report() {
     artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
 ) {
     fn write(fd: i32, nocapture in buf: CSlice[u8]) -> ForeignVal[i64];
+    fn puts(nocapture in text: CStr) -> ForeignVal[i32];
 }"#,
         ),
         (
             "host/src/lib.ves",
-            "pub fn say() -> i64 eff [Ffi[Noisy]] {\n    Noisy::write(1, in \"NOISE-FROM-A-TEST\\n\".as_bytes())\n}",
+            "pub fn say() -> i64 eff [Ffi[Noisy]] {\n    let buffered = Noisy::puts(in \"BUFFERED-NOISE-FROM-A-TEST\".as_bytes());\n    Noisy::write(1, in \"NOISE-FROM-A-TEST\\n\".as_bytes())\n}",
         ),
         (
             "app/src/suite.ves",
@@ -478,6 +480,12 @@ fn host_test_output_stays_out_of_the_json_report() {
     assert_eq!(report["total"], 1);
     assert!(
         String::from_utf8_lossy(&out.stderr).contains(NOISE),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // libc's buffered output is flushed into stderr, not left for exit.
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(BUFFERED_NOISE),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
