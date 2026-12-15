@@ -1981,6 +1981,33 @@ bytes and spans after multibyte trivia and the zero, one and default
 diagnostic caps. Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering stage2_parser_restores_depth_across_expression_entries`.
 
+## Chapter 1 concrete limit diagnostics (#7802)
+
+**Owner review required for all manuscript and evidence changes.**
+`decimal_exact` checks each recursive layer of the generated writer
+against decimal digits. Twenty layers suffice for all 64-bit inputs.
+`decimal_read` proves numeric read-back, ASCII range and absence of
+leading zeroes on nonzero values for arbitrary naturals.
+`render_exact` checks both generated formatter interfaces for every
+resource, initial buffer, limit, observed value and retained length.
+`parser_limit` uses the wrapping successor, while `lexer_limit` uses
+the supplied observation. `emitted_diagnostic` connects the message
+to the retained bytes, offset, code, span and labels. `binary_diagnostics`
+supplies both callbacks in the core binary theorem. The recursive
+parser imports, general diagnostics and grammar equivalence remain open.
+
+Focused Lean 4.35.0 replay of the equations from CLI SHA-256
+`8dec64af0ef4689ff8066058783e71ffc9cc1ae55be5bdd37cbb69547e016259`
+checked twelve
+claims, 61 required dependencies and 16,608 declarations with zero macro
+markers and only `propext`, `Classical.choice` and `Quot.sound`.
+Reproduce with `aspect manuscript test` and
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+Both standalone Stage 2 tests passed, including all five resource names,
+the maximum word, wrapping observation, nonempty buffer and the exact
+diagnostic at zero budget. Reproduce with
+`cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering stage2_parser_restores_depth_across_expression_entries`.
+
 ## Chapter 1 grammar certificate decoding (#7802)
 
 **Owner review required for all manuscript and evidence changes.**
