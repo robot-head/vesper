@@ -4,6 +4,52 @@ import HandlerGrades
 namespace Vesper.ArenaCorrespondence
 open HandlerGrades
 
+-- Compare the actual generated instance, including its sequencing operator,
+-- with the model at every state, answer and base monad.
+theorem emitted_instance (S O : Type) (m : Type → Type) [Monad m] :
+    (Vesper.instMonadHandlerCPS : Monad (Vesper.HandlerCPS S O m)) =
+      (EffectPlaces.instMonadHandlerCPS : Monad (EffectPlaces.HandlerCPS S O m)) := rfl
+
+-- Both aliases unfold to the same function type. Explicitly select the
+-- generated dictionary for the proofs below, regardless of import order.
+attribute [local instance high] Vesper.instMonadHandlerCPS
+
+theorem emitted_lift {S O A B : Type} {m : Type → Type} [Monad m] [LawfulMonad m]
+    (action : m A) (next : A → m B) :
+    (liftAction (action >>= next) : Vesper.HandlerCPS S O m B) =
+      (liftAction action >>= fun a => liftAction (next a)) := by
+  funext k s
+  change ((action >>= next) >>= fun b => k b s) =
+    (action >>= fun a => next a >>= fun b => k b s)
+  exact bind_assoc action next _
+
+-- Interpret body costs via the emitted lift and compose with the emitted
+-- bind. Operation dispatch still has the semantics of HandlerGrades.
+def viaPrelude (h : Handler) : Program → Vesper.HandlerCPS Nat (Outcome × Nat) Cost Nat
+  | .ret n => pure n
+  | .spend work body =>
+    liftAction (⟨(), work⟩ : Cost Unit) >>= fun _ => viaPrelude h body
+  | .request arg next => do
+    let value ← (operation h arg : Vesper.HandlerCPS Nat (Outcome × Nat) Cost Nat)
+    viaPrelude h (next value)
+  | .abort => fun _ state => ⟨(.aborted, state), 0⟩
+
+theorem emitted_cps (h : Handler) (p : Program) :
+    viaPrelude h p = extract h p := by
+  induction p with
+  | ret n => rfl
+  | abort => rfl
+  | spend work body ih =>
+    rw [viaPrelude, ih]
+    rfl
+  | request arg next ih =>
+    rw [viaPrelude, funext ih]
+    rfl
+
+theorem emitted_evaluator (h : Handler) (p : Program) (s : Nat) :
+    run h p s = viaPrelude h p (finish h) s := by
+  rw [emitted_cps, evaluator_matches_cps]
+
 def padding (cursor alignment : Nat) : Nat :=
   if cursor % alignment = 0 then 0 else alignment - cursor % alignment
 
@@ -160,6 +206,15 @@ theorem emitted_fusion (r : ArenaRequest) (b : ArenaBump)
   | mk pair work =>
     rcases pair with ⟨outcome, state⟩
     cases outcome <;> simp [resumed, charge]
+
+theorem prelude_fusion (r : ArenaRequest) (b : ArenaBump)
+    (ok : check_arena_bump r b = true) (k : Nat → Program) :
+    let h := arena r.limit.toNat
+    viaPrelude h (dispatch r k) (finish h) r.cursor.toNat =
+      charge b.work.toNat (viaPrelude h (k b.address.toNat) (finish h) b.next.toNat) := by
+  dsimp only
+  rw [emitted_cps, emitted_cps]
+  exact emitted_fusion r b ok k
 
 theorem rejected_exhaustion (r : ArenaRequest) (ha : r.alignment ≠ 0)
     (reject : check_arena_bump r (arena_candidate r) = false) (k : Nat → Program) :
