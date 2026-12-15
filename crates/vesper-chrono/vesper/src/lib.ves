@@ -427,6 +427,106 @@ pub fn chrono_capture_parse_format(in text: Slice[u8]) -> u64 {
     wrapping_shl_u64(mask, wrapping_u32(lo))
 }
 
+// Sysfs discovery is a request at a time. A missing type advances to
+// the next PMU. Once a type exists, malformed settings must stop discovery.
+pub copy enum ProbeDevice {
+    IntelPt,
+    CoreSight,
+    ArmSpeZero,
+    ArmSpe
+}
+
+pub copy enum ProbeField {
+    EventType,
+    TscFormat,
+    TimestampFormat,
+    Branch,
+    TsEnable
+}
+
+pub copy struct ProbeState {
+    device: ProbeDevice,
+    field: ProbeField,
+    event_type: u32,
+    config: u64
+}
+
+pub copy enum ProbeStep {
+    Read(ProbeState),
+    Found(ProbeState),
+    Absent,
+    EmptyType,
+    InvalidType,
+    OverflowType,
+    InvalidFormat
+}
+
+fn probe_device(device: ProbeDevice) -> ProbeState {
+    ProbeState { device, field: ProbeField::EventType, event_type: 0, config: 0 }
+}
+
+pub fn chrono_probe_start() -> ProbeState {
+    probe_device(ProbeDevice::IntelPt)
+}
+
+pub fn chrono_probe_next(state: ProbeState, present: bool, in text: Slice[u8]) -> ProbeStep {
+    let mut next = state;
+    match state.field {
+        ProbeField::EventType => {
+            if !present {
+                return match state.device {
+                    ProbeDevice::IntelPt => ProbeStep::Read(probe_device(ProbeDevice::CoreSight)),
+                    ProbeDevice::CoreSight =>
+                        ProbeStep::Read(probe_device(ProbeDevice::ArmSpeZero)),
+                    ProbeDevice::ArmSpeZero => ProbeStep::Read(probe_device(ProbeDevice::ArmSpe)),
+                    ProbeDevice::ArmSpe => ProbeStep::Absent
+                };
+            }
+            if text.is_empty() {
+                return ProbeStep::EmptyType;
+            }
+            let mut pos: u64 = 0;
+            if cap_byte_at(in text, pos) == CAP_ASCII_PLUS {
+                pos = pos +% 1;
+            }
+            if pos == text.len() {
+                return ProbeStep::InvalidType;
+            }
+            let mut value: u64 = 0;
+            while pos < text.len() {
+                let b = cap_byte_at(in text, pos);
+                if b < CAP_ASCII_ZERO || b > CAP_ASCII_NINE {
+                    return ProbeStep::InvalidType;
+                }
+                value = value *% CAP_DECIMAL_BASE +% widen_u64(b -% CAP_ASCII_ZERO);
+                if value > CHRONO_U32_MAX {
+                    return ProbeStep::OverflowType;
+                }
+                pos = pos +% 1;
+            }
+            next.event_type = wrapping_u32(value);
+            next.field = ProbeField::TscFormat;
+            return ProbeStep::Read(next);
+        },
+        _ => {}
+    }
+    if present {
+        let bits = chrono_capture_parse_format(in text);
+        if bits == 0 {
+            return ProbeStep::InvalidFormat;
+        }
+        next.config = state.config | bits;
+    }
+    next.field = match state.field {
+        ProbeField::TscFormat => ProbeField::TimestampFormat,
+        ProbeField::TimestampFormat => ProbeField::Branch,
+        ProbeField::Branch => ProbeField::TsEnable,
+        ProbeField::TsEnable => return ProbeStep::Found(next),
+        ProbeField::EventType => return ProbeStep::InvalidType
+    };
+    ProbeStep::Read(next)
+}
+
 use self::checkpoint::{
     ParkPoint, StackWord, StackShape, ActivationCheckpoint, CheckpointLimits, CheckpointFault,
     JournalEntry, CANCELLED, decode_checked, encode_checkpoint, slice_copy as checkpoint_frame
