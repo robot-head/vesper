@@ -1,5 +1,9 @@
 # Manuscript publication checks
 
+## Chapter 1 branch and seal replay (#7802)
+
+**Owner review requested** for the control-flow matrix and evidence. `ArenaControl.lean` checked without warnings against the CLI431 emission. `aspect manuscript test` with the session replay checked 179 registered roots in two batches, including all 26 new declarations with required dependencies and permitted axioms. Repeat through `aspect manuscript chapter-one` as below. The proof derives an empty pending parameter list for a newly created guard destination, shows that predecessor registration preserves it, and follows the emitted side effect loop. Response load composition, branch outcomes at runtime and scheduler delivery remain open. A subsequent native compiler build received SIGKILL during hoisting under host memory pressure, before exercising the revised batch release.
+
 ## Chapter 1 operand resolution and linked encoders (#7802)
 
 **Owner review requested** for the operand matrix, tracker and validation record. `ArenaResolve.lean` replay over the emitted CLI431 source passed 22 theorem checks, 114 required dependencies and 21,914 declarations without proof markers. The initial typed operands, needed live locals, space, layout and arm metadata remain premises. The two linked allocator encoders now name instruction encodings. With `import ArenaExtracted` followed by `ArenaArm.lean` and `ArenaX86.lean`, `lean -j1 -o Codes472.olean Codes472.lean` and `vesper proof-audit Codes472` over all 12 roots replayed 12,320 declarations. Both audits used only `propext`, `Classical.choice` and `Quot.sound`. Repeat with the integrated `aspect manuscript chapter-one` command below. At `29cfd7b47` that gate passed with CLI356 in 73m07s, with 31 audit reports, 60,353 theorem entries including imports, 27,723 distinct names, no proof aliases and the same permitted axioms. Final revalidation remains pending.
