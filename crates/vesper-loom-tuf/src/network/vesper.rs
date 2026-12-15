@@ -32,6 +32,8 @@ const RESOLVE_TARGET: u64 = 6;
 const GRAPH_DEPTH_OR_CYCLE: u64 = 2;
 const GRAPH_LIMIT: u64 = 3;
 const GRAPH_FILENAME: u64 = 5;
+const GRAPH_JSON: u64 = 6;
+const GRAPH_UNSIGNED: u64 = 7;
 
 /// The verifier supplies the selected role's SHA-256 after authenticating
 /// the staged metadata and applying the complete delegation search.
@@ -192,7 +194,14 @@ impl LocalStage<'_> {
             let entry = entry?;
             let name = entry.file_name();
             let path = entry.path();
-            let (bytes, value) = crate::read_local_metadata(&path, limits)?;
+            if path
+                .extension()
+                .is_none_or(|ext| ext != crate::METADATA_EXTENSION)
+            {
+                return crate::fail("metadata contains a non-JSON file");
+            }
+            let bytes = fs::read(&path)?;
+            crate::bound_json_bytes(&bytes, limits, "invalid metadata JSON")?;
             let stem = path.file_stem().unwrap_or_default();
             match binding::tuf_local_edges(
                 &mut graph,
@@ -203,9 +212,12 @@ impl LocalStage<'_> {
                 crate::GRAPH_OK => {}
                 GRAPH_LIMIT => return crate::fail("delegation count exceeds limit"),
                 GRAPH_FILENAME => return crate::fail("invalid encoded metadata filename"),
+                GRAPH_JSON => {
+                    return crate::fail("invalid metadata JSON: invalid scalar or nesting");
+                }
+                GRAPH_UNSIGNED => return crate::fail("metadata missing signed object"),
                 _ => return crate::fail("invalid delegated role name"),
             }
-            crate::check_metadata_collections(&value["signed"], limits)?;
             if !binding::tuf_reservation_add(&mut reservation, name.as_encoded_bytes(), &bytes)
                 || reservation.as_ref().roots() > limits.root_updates as u64
             {
@@ -733,6 +745,76 @@ fn read_response(mut stream: impl Read, max_bytes: u64) -> Result<Option<Vec<u8>
 mod tests {
     use super::*;
     use std::{net::TcpListener, thread};
+
+    #[test]
+    fn local_scalar_preflight_matches_serde_json() {
+        let limits = crate::Limits {
+            json_depth: 128,
+            ..Default::default()
+        };
+        let check = |raw: &[u8]| {
+            let mut graph = binding::tuf_local_graph();
+            crate::bound_json_bytes(raw, &limits, "json").unwrap();
+            let status = binding::tuf_local_edges(&mut graph, b"a", raw, limits.roles as u64);
+            let expected = serde_json::from_slice::<serde_json::Value>(raw).is_ok();
+            assert_eq!(
+                status == crate::GRAPH_OK,
+                expected,
+                "{}",
+                String::from_utf8_lossy(raw)
+            );
+        };
+        for (power, cutoff) in [
+            (289, 17976931348623156224u64),
+            (290, 1797693134862315648u64),
+            (291, 179769313486231599u64),
+            (292, 17976931348623157u64),
+            (293, 1797693134862315u64),
+            (294, 179769313486231u64),
+            (295, 17976931348623u64),
+            (296, 1797693134862u64),
+            (297, 179769313486u64),
+            (298, 17976931348u64),
+            (299, 1797693134u64),
+            (300, 179769313u64),
+            (301, 17976931u64),
+            (302, 1797693u64),
+            (303, 179769u64),
+            (304, 17976u64),
+            (305, 1797u64),
+            (306, 179u64),
+            (307, 17u64),
+            (308, 1u64),
+        ] {
+            for sig in [cutoff - 1, cutoff, cutoff + 1] {
+                check(format!(r#"{{"signed":{{}},"other":{sig}e{power}}}"#).as_bytes());
+            }
+        }
+        for scalar in [
+            "0e99999999999",
+            "-1e99999999999",
+            "1e-99999999999",
+            "179769313486231570000e288",
+            "18446744073709551616.0e289",
+            "0.00017976931348623157E+312",
+            r#""\ud800""#,
+            r#""\udc00""#,
+            r#""\ud800\udc00""#,
+        ] {
+            check(format!(r#"{{"signed":{{}},"other":{scalar}}}"#).as_bytes());
+        }
+        check(b"{\"signed\":{},\"other\":\"\xff\"}");
+        for depth in [126, 127] {
+            check(
+                format!(
+                    r#"{{"signed":{}0{}}}"#,
+                    "[".repeat(depth),
+                    "]".repeat(depth)
+                )
+                .as_bytes(),
+            );
+        }
+    }
 
     #[test]
     fn local_graph_matches_directory_preflight() {
