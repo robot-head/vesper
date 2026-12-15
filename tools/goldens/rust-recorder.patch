@@ -461,10 +461,10 @@ index 00000000..35fe9916
 +}
 diff --git a/crates/vesper-port-harness/src/bin/vesper-glue.rs b/crates/vesper-port-harness/src/bin/vesper-glue.rs
 new file mode 100644
-index 00000000..dcbc90c0
+index 00000000..62f9cc70
 --- /dev/null
 +++ b/crates/vesper-port-harness/src/bin/vesper-glue.rs
-@@ -0,0 +1,1602 @@
+@@ -0,0 +1,1615 @@
 +//! Replay glue generator (used only at the `rust-compiler-final` tag, next to
 +//! the recorder): writes the Vesper package that replays a recorded golden.
 +//!
@@ -1088,6 +1088,8 @@ index 00000000..dcbc90c0
 +    separator: bool,
 +    /// Types an `Option` result holds, whose word count a `None` pads out to.
 +    option_named: BTreeSet<String>,
++    /// Which first-argument positions the checks start from: 1 plain rows, 2 session rows.
++    arg_first: u8,
 +}
 +
 +impl Needs {
@@ -1500,8 +1502,6 @@ index 00000000..dcbc90c0
 +    for (f, plain_failure) in passes {
 +        let fname = &f.name;
 +        let session = in_session(f) && !plain_failure;
-+        // A session row names its function first: the arguments start one later.
-+        let off = usize::from(session);
 +        let mut hparams: Vec<(usize, String, bool)> = Vec::new();
 +        let call_args: Vec<String> = f
 +            .params
@@ -1540,11 +1540,18 @@ index 00000000..dcbc90c0
 +        } else {
 +            let _ = writeln!(checks, "fn check_{fname}(in text: Slice[u8], in ix: Index, c: Call) -> bool {{");
 +        }
++        if !f.params.is_empty() {
++            // The arguments are read one after the other from the first one's position.
++            let first = if session { "ARG_FIRST_SESSION" } else { "ARG_FIRST_PLAIN" };
++            need.arg_first |= if session { 2 } else { 1 };
++            let _ = writeln!(checks, "    let mut at: u64 = {first};");
++        }
 +        let mut pass: Vec<String> = Vec::new();
 +        let mut posts = String::new();
 +        for (i, p) in f.params.iter().enumerate() {
 +            let inout = p.mode == "inout";
-+            let ai = i + off;
++            let last = i + 1 == f.params.len();
++            let advance = if last { "" } else { "    at = wrapping_add(at, 1);\n" };
 +            if let Ty::Named(n) = &p.ty {
 +                if session_types.contains(n) {
 +                    pass.push(if inout { format!("inout h{i}") } else { format!("in h{i}") });
@@ -1554,7 +1561,7 @@ index 00000000..dcbc90c0
 +                        let _ = write!(posts, "push_separator(inout got);\nput_{}(inout got, in h{i});\n", snake(n));
 +                    }
 +                    hparams.push((i, n.clone(), inout));
-+                    let _ = writeln!(checks, "    let l{i} = arg_local(in text, in ix, c, {ai});");
++                    let _ = write!(checks, "    let l{i} = arg_local(in text, in ix, c, at);\n{advance}");
 +                    continue;
 +                }
 +            }
@@ -1562,7 +1569,7 @@ index 00000000..dcbc90c0
 +                Ty::Str => {
 +                    need.string = true;
 +                    pass.push(format!("in a{i}.as_str()"));
-+                    format!("arg_string(in text, in ix, c, {ai})")
++                    format!("arg_string(in text, in ix, c, at)")
 +                }
 +                Ty::Slice(e) => {
 +                    if inout {
@@ -1583,17 +1590,17 @@ index 00000000..dcbc90c0
 +                    match **e {
 +                        Ty::Scalar(Sc::U64) => {
 +                            need.words = true;
-+                            format!("arg_words(in text, in ix, c, {ai})")
++                            format!("arg_words(in text, in ix, c, at)")
 +                        }
 +                        Ty::Scalar(Sc::U8) => {
 +                            need.bytes = true;
-+                            format!("arg_bytes(in text, in ix, c, {ai})")
++                            format!("arg_bytes(in text, in ix, c, at)")
 +                        }
 +                        _ => {
 +                            need.words = true;
 +                            need.next_call(e);
 +                            need.items.insert(key(e), (**e).clone());
-+                            format!("items_{}(in text, in ix, c, {ai})", key(e))
++                            format!("items_{}(in text, in ix, c, at)", key(e))
 +                        }
 +                    }
 +                }
@@ -1609,7 +1616,7 @@ index 00000000..dcbc90c0
 +                    } else {
 +                        pass.push(format!("a{i}"));
 +                    }
-+                    sc.from_word(&format!("arg_word(in text, in ix, c, {ai})"))
++                    sc.from_word(&format!("arg_word(in text, in ix, c, at)"))
 +                }
 +                Ty::Named(n) => {
 +                    need.words = true;
@@ -1624,12 +1631,12 @@ index 00000000..dcbc90c0
 +                    } else {
 +                        pass.push(if p.mode == "in" { format!("in a{i}") } else { format!("a{i}") });
 +                    }
-+                    format!("arg_{}(in text, in ix, c, {ai})", snake(n))
++                    format!("arg_{}(in text, in ix, c, at)", snake(n))
 +                }
 +                _ => unreachable!(),
 +            };
 +            let binder = if inout { "let mut" } else { "let" };
-+            let _ = writeln!(checks, "    {binder} a{i} = {read};");
++            let _ = write!(checks, "    {binder} a{i} = {read};\n{advance}");
 +        }
 +        let _ = writeln!(checks, "    let mut got = ChunkSeq::new[u8]();");
 +        // A new handle of a type whose table the call also borrows (a clone) is put in the table
@@ -1979,6 +1986,12 @@ index 00000000..dcbc90c0
 +    if funcs.iter().any(|f| matches!(f.ret, Ty::Option(_))) {
 +        out.push_str("// The tags of `Option`.\nconst OPTION_NONE: u64 = 0;\nconst OPTION_SOME: u64 = 1;\n\n");
 +    }
++    if need.arg_first & 1 != 0 {
++        out.push_str("// The position of a plain row's first argument: its name is the row's own first token.\nconst ARG_FIRST_PLAIN: u64 = 0;\n\n");
++    }
++    if need.arg_first & 2 != 0 {
++        out.push_str("// A session row's first token is its id and step; its function is argument 0 and its arguments follow.\nconst ARG_FIRST_SESSION: u64 = 1;\n\n");
++    }
 +    if need.separator {
 +        out.push_str("// A separator between the tokens of a result.\nconst TOKEN_SEPARATOR: u8 = 32;\n\nfn push_separator(inout got: ChunkSeq[u8]) {\n    if got.len() != 0 {\n        got.push(TOKEN_SEPARATOR);\n    }\n}\n\n");
 +    }
@@ -2021,7 +2034,7 @@ index 00000000..dcbc90c0
 +            let _ = writeln!(out, "    if function.eq(in FN_{}.as_bytes()) {{\n        return step_{}(in text, in ix, c, inout t);\n    }}", upper(&f.name), f.name);
 +        }
 +        out.push_str("    false\n}\n\n");
-+        out.push_str("// The length of a session id in a row's first token: its mark and 16 hex digits.\nconst SESSION_ID_BYTES: u64 = 17;\n// The mark that starts a session row.\nconst SESSION_MARK: u8 = 126;\n\n");
++        out.push_str("// The length of a session id in a row's first token: its mark and 16 hex digits.\nconst SESSION_ID_BYTES: u64 = 17;\n// The position of the function name among a session row's arguments.\nconst ARG_FUNCTION: u64 = 0;\n// The mark that starts a session row.\nconst SESSION_MARK: u8 = 126;\n\n");
 +        out.push_str("fn is_session_row(in text: Slice[u8], c: Call) -> bool {\n    let (a, b) = name(in text, c);\n    match text.try_get(a) {\n        Option::Some(x) => x == SESSION_MARK && b >= wrapping_add(a, SESSION_ID_BYTES),\n        Option::None => false,\n    }\n}\n\n");
 +    }
 +    // The calls are counted by function, to hold each to its floor.
@@ -2045,7 +2058,7 @@ index 00000000..dcbc90c0
 +    } else {
 +        (
 +            "    let mut t = new_tables();\n    let mut last_a: u64 = 0;\n    let mut last_b: u64 = 0;\n".to_string(),
-+            "            if is_session_row(in text, c) {\n                let (a, _) = name(in text, c);\n                let end = wrapping_add(a, SESSION_ID_BYTES);\n                if !text[last_a..last_b].eq(in text[a..end]) {\n                    t = new_tables();\n                    last_a = a;\n                    last_b = end;\n                }\n                let (sa, sb) = arg(in text, in ix, c, 0);\n                count_call(inout counts, in text[sa..sb]);\n                all_match = step_call(in text, in ix, c, inout t, in text[sa..sb]) && all_match;\n            } else {\n                count_call(inout counts, in text[fa..fb]);\n                all_match = check_call(in text, in ix, c, in text[fa..fb]) && all_match;\n            }\n".to_string(),
++            "            if is_session_row(in text, c) {\n                let (a, _) = name(in text, c);\n                let end = wrapping_add(a, SESSION_ID_BYTES);\n                if !text[last_a..last_b].eq(in text[a..end]) {\n                    t = new_tables();\n                    last_a = a;\n                    last_b = end;\n                }\n                let (sa, sb) = arg(in text, in ix, c, ARG_FUNCTION);\n                count_call(inout counts, in text[sa..sb]);\n                all_match = step_call(in text, in ix, c, inout t, in text[sa..sb]) && all_match;\n            } else {\n                count_call(inout counts, in text[fa..fb]);\n                all_match = check_call(in text, in ix, c, in text[fa..fb]) && all_match;\n            }\n".to_string(),
 +        )
 +    };
 +    let _ = write!(
@@ -2510,3 +2523,34 @@ index 00000000..e6155884
 +    }
 +    out
 +}
+diff --git a/crates/vesper-silicon/vesper/src/lib.ves b/crates/vesper-silicon/vesper/src/lib.ves
+index 69c15d8e..9a5837ad 100644
+--- a/crates/vesper-silicon/vesper/src/lib.ves
++++ b/crates/vesper-silicon/vesper/src/lib.ves
+@@ -716,16 +716,16 @@ pub copy enum DtbFault {
+ // 0 `phandle` or 1 `linux,phandle`, `ph_c` its length in bytes), or 2 for
+ // a phandle two nodes hold (`ph_a`).
+ pub struct Fdt {
+-    version: u64,
+-    boot_cpuid: u64,
+-    rsv: ChunkSeq[u64],
+-    nodes: ChunkSeq[u64],
+-    props: ChunkSeq[u64],
+-    phandles: ChunkSeq[u64],
+-    ph_fault: u64,
+-    ph_a: u64,
+-    ph_b: u64,
+-    ph_c: u64
++    pub version: u64,
++    pub boot_cpuid: u64,
++    pub rsv: ChunkSeq[u64],
++    pub nodes: ChunkSeq[u64],
++    pub props: ChunkSeq[u64],
++    pub phandles: ChunkSeq[u64],
++    pub ph_fault: u64,
++    pub ph_a: u64,
++    pub ph_b: u64,
++    pub ph_c: u64
+ }
+ 
+ // DeviceTree::parse.
