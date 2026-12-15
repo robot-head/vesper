@@ -3,6 +3,8 @@
 use super::tx::{valid_layout, transmit, Backends, QueueKind};
 use super::disk::{disk_new, activate, config_len, config_word};
 use super::nic::{nic_new, nic_activate, nic_reset, pending};
+use super::socket::{socket_new, socket_activate, socket_reset, socket_pending};
+use @vesper/aether-vsock::VSOCK_F_SEQPACKET;
 use @vesper/aether-virtqueue::VQ_INDEX_MASK;
 use @vesper/aether-mmio::{
     MmioState, mmio_state_new, mmio_read, mmio_write, MMIO_WINDOW_BYTES, MMIO_VIRTIO_F_VERSION_1,
@@ -18,6 +20,11 @@ const BLOCK_GPA: u64 = 0xf0001000;
 const VIRTIO_BLOCK: u32 = 2;
 const NET_GPA: u64 = 0xf0002000;
 const VIRTIO_NET: u32 = 1;
+const SOCKET_GPA: u64 = 0xf0003000;
+const VIRTIO_SOCKET: u32 = 19;
+const SOCKET_RING_SIZE: u16 = 256;
+const EVENT_RING_SIZE: u16 = 64;
+const EVENT_QUEUE: u32 = 2;
 const QUEUE_SIZE: u16 = 128;
 const QUEUE_BYTES: u64 = 2;
 const QUEUES: u64 = 2;
@@ -30,15 +37,15 @@ pub struct Devices {
     terminal: Endpoint,
     storage: Endpoint,
     network: Endpoint,
+    vsock: Endpoint,
     backends: Backends,
 }
 
 struct Endpoint {
     device_id: u32,
-    rx_cursor: u64,
+    cursors: ChunkSeq[u64],
     offered: u64,
     bus: MmioState,
-    cursor: u64,
     base: u64,
     capacity: u64,
 }
@@ -51,41 +58,42 @@ enum Access: _ {
     Bytes = 53,
 }
 
+fn endpoint(
+    base: u64,
+    capacity: u64,
+    device_id: u32,
+    offered: u64,
+    in sizes: Slice[u8]
+) -> Endpoint {
+    let mut cursors = ChunkSeq::new[u64]();
+    cursors.resize(sizes.len() / QUEUE_BYTES, 0);
+    Endpoint {
+        device_id,
+        cursors,
+        offered: MMIO_VIRTIO_F_VERSION_1 | offered,
+        bus: mmio_state_new(device_id, in sizes),
+        base,
+        capacity
+    }
+}
+
 pub fn devices_new(base: u64, capacity: u64, in image: Slice[u8]) -> Devices {
     let mut sizes = ChunkSeq::new[u8]();
     sizes.resize(QUEUES *% QUEUE_BYTES, 0);
     sizes.try_write_u16_le(0, QUEUE_SIZE);
     sizes.try_write_u16_le(QUEUE_BYTES, QUEUE_SIZE);
     let disk = disk_new(in image);
-    let terminal = Endpoint {
-        bus: mmio_state_new(VIRTIO_CONSOLE, in sizes.as_slice()),
-        cursor: 0,
-        base,
-        capacity,
-        device_id: VIRTIO_CONSOLE,
-        rx_cursor: 0,
-        offered: MMIO_VIRTIO_F_VERSION_1
-    };
-    let storage = Endpoint {
-        bus: mmio_state_new(VIRTIO_BLOCK, in sizes[0..QUEUE_BYTES]),
-        cursor: 0,
-        base,
-        capacity,
-        device_id: VIRTIO_BLOCK,
-        rx_cursor: 0,
-        offered: MMIO_VIRTIO_F_VERSION_1 | disk.offered
-    };
     let nic = nic_new();
-    let network = Endpoint {
-        bus: mmio_state_new(VIRTIO_NET, in sizes.as_slice()),
-        cursor: 0,
-        base,
-        capacity,
-        device_id: VIRTIO_NET,
-        rx_cursor: 0,
-        offered: MMIO_VIRTIO_F_VERSION_1 | nic.offered
-    };
-    Devices { terminal, storage, network, backends: Backends { disk, nic } }
+    let socket = socket_new();
+    let terminal = endpoint(base, capacity, VIRTIO_CONSOLE, 0, in sizes.as_slice());
+    let storage = endpoint(base, capacity, VIRTIO_BLOCK, disk.offered, in sizes[0..QUEUE_BYTES]);
+    let network = endpoint(base, capacity, VIRTIO_NET, nic.offered, in sizes.as_slice());
+    sizes.resize((widen_u64(EVENT_QUEUE) +% 1) *% QUEUE_BYTES, 0);
+    sizes.try_write_u16_le(0, SOCKET_RING_SIZE);
+    sizes.try_write_u16_le(QUEUE_BYTES, SOCKET_RING_SIZE);
+    sizes.try_write_u16_le(widen_u64(EVENT_QUEUE) *% QUEUE_BYTES, EVENT_RING_SIZE);
+    let vsock = endpoint(base, capacity, VIRTIO_SOCKET, VSOCK_F_SEQPACKET, in sizes.as_slice());
+    Devices { terminal, storage, network, vsock, backends: Backends { disk, nic, socket } }
 }
 
 fn valid_mmio(base: u64, address: u64, width: u64, write: u64) -> bool {
@@ -113,6 +121,14 @@ fn notify(
         QueueKind::DiskIo
     } else if endpoint.device_id == VIRTIO_CONSOLE {
         QueueKind::ConsoleTx
+    } else if endpoint.device_id == VIRTIO_SOCKET {
+        if index == EVENT_QUEUE {
+            QueueKind::SocketEvent
+        } else if index == TX {
+            QueueKind::SocketTx
+        } else {
+            QueueKind::SocketRx
+        }
     } else if index == TX {
         QueueKind::NetTx
     } else {
@@ -122,8 +138,15 @@ fn notify(
         return false;
     }
     // A TX kick may unblock buffers the guest posted before transmission.
-    if kind == QueueKind::NetTx && mmio_run_check(in endpoint.bus, RX) == MMIO_OK {
-        return process(inout endpoint, inout backends, RX, QueueKind::NetRx, inout output);
+    if (kind == QueueKind::NetTx || kind == QueueKind::SocketTx)
+        && mmio_run_check(in endpoint.bus, RX) == MMIO_OK
+    {
+        let rx = if kind == QueueKind::NetTx {
+            QueueKind::NetRx
+        } else {
+            QueueKind::SocketRx
+        };
+        return process(inout endpoint, inout backends, RX, rx, inout output);
     }
     true
 }
@@ -138,12 +161,13 @@ fn process(
     if kind == QueueKind::NetRx && pending(in backends.nic) == 0 {
         return true;
     }
+    if (kind == QueueKind::SocketRx || kind == QueueKind::SocketEvent)
+        && !socket_pending(in backends.socket, kind == QueueKind::SocketEvent)
+    {
+        return true;
+    }
     let queue = mmio_queue(in endpoint.bus, index);
-    let cursor = if kind == QueueKind::NetRx {
-        endpoint.rx_cursor
-    } else {
-        endpoint.cursor
-    };
+    let cursor = endpoint.cursors.try_get(widen_u64(index)).unwrap_or(0);
     match transmit(
         endpoint.base,
         endpoint.capacity,
@@ -155,11 +179,7 @@ fn process(
     ) {
         Option::Some((count, interrupt)) => {
             let next = (cursor +% count) & VQ_INDEX_MASK;
-            if kind == QueueKind::NetRx {
-                endpoint.rx_cursor = next;
-            } else {
-                endpoint.cursor = next;
-            }
+            endpoint.cursors.try_set(widen_u64(index), next);
             mmio_run_done(
                 inout endpoint.bus,
                 count,
@@ -193,6 +213,20 @@ pub fn mmio_exit(
     let _ = KvmHost::load(inout address, area +% Access::Address, Access::Data -% Access::Address);
     let _ = KvmHost::load(inout width, area +% Access::Length, WORD_BYTES);
     let _ = KvmHost::load(inout write, area +% Access::Write, 1);
+    if address >= SOCKET_GPA {
+        if !valid_mmio(SOCKET_GPA, address, width, write) {
+            return false;
+        }
+        return access(
+            inout devices.vsock,
+            inout devices.backends,
+            area,
+            address -% SOCKET_GPA,
+            width,
+            write,
+            inout output
+        );
+    }
     if address >= NET_GPA {
         if !valid_mmio(NET_GPA, address, width, write) {
             return false;
@@ -250,6 +284,8 @@ fn access(
         config_len(in backends.disk)
     } else if endpoint.device_id == VIRTIO_NET {
         backends.nic.config.len()
+    } else if endpoint.device_id == VIRTIO_SOCKET {
+        backends.socket.config.len()
     } else {
         NO_CONFIG
     };
@@ -259,6 +295,8 @@ fn access(
         if result == MMIO_DO_CONFIG {
             let data = if endpoint.device_id == VIRTIO_NET {
                 backends.nic.config.try_read_u32_le(offset -% MMIO_CONFIG)
+            } else if endpoint.device_id == VIRTIO_SOCKET {
+                backends.socket.config.try_read_u32_le(offset -% MMIO_CONFIG)
             } else {
                 config_word(in backends.disk, offset -% MMIO_CONFIG)
             };
@@ -305,6 +343,8 @@ fn access(
             activate(inout backends.disk, negotiated);
         } else if endpoint.device_id == VIRTIO_NET {
             nic_activate(inout backends.nic, negotiated);
+        } else if endpoint.device_id == VIRTIO_SOCKET {
+            socket_activate(inout backends.socket, negotiated);
         }
     }
     if action == MMIO_DO_RESET {
@@ -312,15 +352,14 @@ fn access(
             activate(inout backends.disk, 0);
         } else if endpoint.device_id == VIRTIO_NET {
             nic_reset(inout backends.nic);
+        } else if endpoint.device_id == VIRTIO_SOCKET {
+            socket_reset(inout backends.socket, false);
         }
-        endpoint.cursor = 0;
-        endpoint.rx_cursor = 0;
+        for i in 0..endpoint.cursors.len() {
+            endpoint.cursors.try_set(i, 0);
+        }
     } else if action == MMIO_DO_READY_OFF {
-        if endpoint.device_id == VIRTIO_BLOCK || index == TX {
-            endpoint.cursor = 0;
-        } else {
-            endpoint.rx_cursor = 0;
-        }
+        endpoint.cursors.try_set(widen_u64(index), 0);
     }
     action == MMIO_OK
         || action == MMIO_DO_RESET

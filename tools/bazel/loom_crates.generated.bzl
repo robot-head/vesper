@@ -41,6 +41,7 @@ LOOM_CRATES = {
                 "//crates/vesper-aether:mmio_package",
                 "//crates/vesper-aether:net_package",
                 "//crates/vesper-aether:virtqueue_package",
+                "//crates/vesper-aether:vsock_package",
                 "//packages/vesper-std/env:package",
                 "//packages/vesper-std/fs:package",
             ],
@@ -57,6 +58,10 @@ LOOM_CRATES = {
         struct(
             name = "virtqueue_package",
             directory = "vesper/virtqueue",
+        ),
+        struct(
+            name = "vsock_package",
+            directory = "vesper/vsock",
         ),
     ],
     "crates/vesper-alloc": [

@@ -392,7 +392,7 @@ fn vesper_pvh_matches_guest_memory() {
     check_live(invoke(RUN, &elf, "", "2"), &[HVM_START_MAGIC as u8, 1]);
 
     // Read DeviceID and the first byte of device configuration.
-    // The first bytes are the MAC prefix and the disk's sector count.
+    // These are the MAC prefix, the guest CID and the disk's sector count.
     let probe = |base: u32| {
         const DEVICE_ID: u32 = 8;
         const CONFIG: u32 = 0x100;
@@ -408,9 +408,11 @@ fn vesper_pvh_matches_guest_memory() {
         code.push(HALT);
         build_test_pvh_elf(ENTRY, &code)
     };
+    const SOCKET_GPA: u32 = 0xf0003000;
     const NET_GPA: u32 = 0xf0002000;
     const DISK_GPA: u32 = 0xf0001000;
     check_live(invoke(RUN, &probe(NET_GPA), "", "2"), &[1, 2]);
+    check_live(invoke(RUN, &probe(SOCKET_GPA), "", "2"), &[19, 3]);
     let image = dir.path().join("disk.img");
     fs::write(&file, probe(DISK_GPA)).unwrap();
     let with_disk = || {
