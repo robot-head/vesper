@@ -9,6 +9,48 @@ specification changes. The checked-in publication and receipts predate
 this draft. The [tracker](REVIEW-STATUS.md) distinguishes the checked
 examples from the remaining general proof obligations.
 
+### Evidence by review item
+
+The numbering follows the [review tracker](REVIEW-STATUS.md). The source
+of the claims is [Chapter 1 at the reviewed revision](https://github.com/robot-head/vesper/blob/dab991a3827711198436490c528e021ff3b64eb8/docs/manuscript/content.typ#L130).
+The issue does not contain a separate list of 30 acceptance tests.
+The table identifies checks actually run. See the tracker for the scope
+of each theorem and the missing implementation or proof. The named tests
+are filters for the Cargo commands below.
+
+| Gap | Requirement | Regression tests or review evidence |
+| --- | --- | --- |
+| 1 | Usage floors | `stage2_field_floors_survive_aliases_and_combined_qualifiers`, `stage2_package_fields_follow_renamed_owner_bounds` |
+| 2 | Place separation | `dynamic_slice_order_stays_in_the_proving_branch`, `matches_element_set_oracle_on_small_domain` |
+| 3 | Scoped workers | `scope_checks_both_children_across_return_boundaries` |
+| 4 | One-shot handlers | `product_handler_state_follows_each_resumption`, `handler_clause_still_refuses_an_inout_capture` |
+| 5 | Lexical evidence | `parking_entries_reject_direct_evidence_at_either_depth`, `wrong_evidence_is_rejected_and_ownership_returned` |
+| 6 | Refinement inference | `stage2_symbolic_calls_and_while_invariants`, `postconditions_on_success_do_not_hide_overflow` |
+| 7 | Strong updates | `array_strong_updates_preserve_siblings_and_snapshots`, `strong_update_transitions_typestate_and_rejects_aliased` |
+| 8 | Ghost erasure | `stage2_ghost_evidence_leaves_identical_executable_bytes`, `native_proof_tool_checks_before_erasure` |
+| 9 | Extraction | The bootstrap compares the five emitted modules. The chapter auditor checks dependencies on the emitted handler instance and lift. |
+| 10 | Tail fusion | `tail_arena_checked_source_specialization_preserves_both_observables`, `tail_arena_witness_checks_the_extracted_bump`, `checked_byte_allocator_links_as_a_native_export` |
+| 11 | Research sources | Checked the OxCaml modes introduction and matched the five DOI titles against Crossref metadata. |
+| 12 | Outstanding operations | `every_ticket_needs_a_distinct_terminal_completion`, `worker_barrier_covers_normal_failure_and_cancel_edges` |
+| 13 | Cancellation | `dropping_a_retained_task_in_worker_callbacks_preserves_its_barrier`, `cancellation_resumes_each_parked_fiber_exactly_once` |
+| 14 | Projected calls | `nested_projections_through_an_inferred_callback` |
+| 15 | Build authority | `only_approved_expansions_can_delegate_to_a_private_child`, `approved_mounts_bind_host_and_guest_even_on_a_cache_hit` |
+| 16 | Rust comparison | Checked the links to the Rust manuals on forgetting, pinning and borrow splitting. §1.2 also distinguishes destructor panic from a returned failure. |
+| 17 | Exhaustion premises | Compared §1.3 with Theorem 2 for terminal runs, copy results and exposed effects. The open result case accounts for returned owners. |
+| 18 | Compiled ownership | `linear_field_moves_account_for_the_remaining_places`, `tracked_containers_and_overwrites_preserve_obligations` |
+| 19 | Ownership on failure | Compared the §1.3 reaper and stationary borrow with the caught failure and owned transaction in §1.4. |
+| 20 | Fiber and driver state | `callee_saved_registers_survive_interleaved_switches`, `kernel_cancellation_during_io_on_every_host_driver` |
+| 21 | Prediction tables | `bracket_predictions_agree_with_the_parser`, `prediction_replay_rejects_missing_closure_facts` |
+| 22 | Macro limits | `quotation_bindings_and_runtime_caps_limit_cached_and_fresh_runs`, `a_nested_component_cannot_widen_an_ancestor_mount_grant` |
+| 23 | Export transport | `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
+| 24 | Compiler correspondence | The fixed point, export image checks, negative controls and chapter dependency replay are described below. |
+| 25 | WAL executable | The first and final compiler generations reproduced the same program. Its entry passed all seven cases. |
+| 26 | Unwind diagnostic | `chapter_one_wal_exits_preserve_ownership`, `result_propagation_stops_at_the_matching_handler` |
+| 27 | Flush failure | The injected failure cases check abort, release, recycling and absence of publication. |
+| 28 | Count boundary | The WAL exercises the maximum and its predecessor. The audit checks `SingleSlot.append_contract`. |
+| 29 | Publication | The success cases check both fields. Each error case checks the old index and count. |
+| 30 | Listing and proof | Both publication checks compare the listing with the package and audit the generated WAL bridge. |
+
 ### Compiler, runtime and proof replay after 2e5906dd6
 
 The shipped x86-64 Linux compiler built successfully. Its SHA-256 is
@@ -28,6 +70,21 @@ zero proof aliases and only `propext`, `Classical.choice` and `Quot.sound`.
 Repeating this run with the rebuilt native auditor produced byte-identical
 chapter reports. The switch comparison requires both Cargo target
 libraries and the commands below.
+
+Two full `aspect ci lean` runs gave identical reports for 313 requested
+modules. The 145 roots covered 315 modules including imports and 27,667
+distinct theorem names. The same three permitted axioms appeared. Four
+roots outside the chapter also reported kernel-checked proof aliases.
+`ResourceModel42.Acceptance` reported three. The `Lean4LeanLevel42` roots
+`ReconstructionFinal`, `MapTreeValueFinal` and `CompletionFinal` reported
+one each. The audit checks copies of proofs of generated equations
+against the original declarations. This replay is distinct from the
+sealed Logos sweep. The fuel projection and execution limits described
+below still apply.
+
+```text
+jq -s '[length, ([.[].modules[]] | unique | length), ([.[].theorems[]] | unique | length), ([.[].axioms[]] | unique), [.[] | select(.proof_alias_count > 0) | [.root, .proof_alias_count]]]' D/model.jsonl
+```
 
 Both publication checks accepted the same Typst 0.15.1 draft. It has
 305 pages, 375 bookmarks, 776 links, 206 preserved code blocks and
@@ -50,6 +107,98 @@ The website workflow now builds both archives and sets both variables
 for publication. Locally the switch comparison also passed with the
 workflow's stable Rust toolchain (1.100.1). Substituting an x86-64
 archive for the Arm one failed the ELF format check.
+
+### Independent Logos replay
+
+The sealed Logos checker completed 313 modules in 50 batches. It
+checked 6,122,140 declarations across the batches, including repeated
+imports. There were zero declines and no withheld root declarations.
+The negative control was refused in batch 2. The exporter skipped
+468 unsafe or partial declarations in the requested modules, or 68,280
+across all batch closures including repeated imports. For example,
+`VesperExtracted.StateExports` had 1,325 checked declarations and two
+skipped recursive implementation helpers. The Lean kernel audit above
+checks dependencies and axiom use separately.
+
+Use the absolute paths of the built driver, Git, Lean, Lake and Cargo
+1.99.0. SEALED must be an absent directory. The setup fetches the pinned
+sources, checks them and builds and seals the independent checker.
+
+```text
+cargo build --locked -p vesper-oracles --bin logos42
+aspect ci tests logos-setup
+aspect maintenance logos42 setup -- --directory SEALED --driver DRIVER --lean LEAN --lake LAKE --git GIT --cargo CARGO
+env VESPER_FIBER_ARTIFACTS=TARGET QEMU_AARCH64=QEMU TMPDIR=D aspect maintenance logos-sweep sweep -- --root SEALED --driver DRIVER --lean LEAN --vesper VESPER --report D/sealed.json --jobs 10 --batch-jobs 4
+jq '[.status, .modules, (.batches|length), ([.batches[].logos_checked]|add), (.declined|length), ([.per_module[].withheld|length]|add), ([.per_module[].skipped_unsafe_or_partial|length]|add), .coverage_control]' D/sealed.json
+```
+
+### Linux WAL execution and controls
+
+The native CLI's interpreter and JIT returned zero. Its diagnostic for
+`examples/rejected/error_unwind.ves` was E0402 on the abortable effect,
+with the owning binding as a related span. The native and composed
+Wasm CLIs also emitted Linux objects for both x86-64 and AArch64.
+Each compiler and target combination was tested with optimization on
+and off. All eight linked executables returned zero. Inverting each
+of the seven assertions separately gave 56 more executables. Each
+returned one with no output. The verifier requires each assertion to
+occur exactly once and records both object and executable hashes.
+The object hashes differ across compilers. These are behavioral checks.
+The Lean proof of the extracted transaction does not extend through the
+two code generators.
+
+```text
+VESPER run examples/wal
+VESPER jit examples/wal
+VESPER check examples/rejected/error_unwind.ves --json
+aspect manuscript wal-native -- VESPER GCC QEMU
+aspect manuscript wal-native -- WASMTIME CLI.wasm GCC QEMU
+```
+
+Run on x86-64 Linux with host `cc`, an AArch64 GCC driver and the Arm
+static C library. QEMU here is the user-mode AArch64 emulator. An
+unconfigured host linker failed on the Arm object. The task uses
+`emit --emit object` and links that object with the cross driver.
+For a relocated toolchain set WAL_ARM_SYSROOT to its sysroot and
+include its binaries and host libraries in PATH and LD_LIBRARY_PATH.
+
+### Front-end corpus and additional lint checks
+
+```text
+env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2-gate --test goldens --test cli_front --no-fail-fast -- --test-threads 2 --nocapture
+env VESPER_STAGE2_LINT_CLI=COMPONENT TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2-gate --test cli_front -- --ignored typed_package_lint --nocapture
+```
+
+The first command passed. Across 1,184 sources, the front end answered
+23,510 cases with zero differences and declined 545. The gate recorded
+6,413 Forge comparisons. All 592 component builds and 24 verified builds
+answered. The generator fixture check and eight answers-file tests passed.
+The recording entry did not update the reference corpus. The separate
+component test is covered by the main comparison.
+
+The second command ran two additional tests normally ignored by Cargo.
+Both failed on this branch and on `96e6905dc`. For the first test the
+report includes L0601 at the requested span but does not report the
+expected partial catalog. For the second, the broken graph returns
+`status: invalid` before the expected `policy.unavailable` detail. The
+later probes in these tests were not reached. Running those inputs
+separately with the native compiler gave full coverage on the copied
+encoder and partial coverage with specific detail on the backend CFG
+module. Both original assertions remain in place. This is a separate
+result from linting the 36 edited files.
+
+For COMPONENT, use a wide-heap Stage B build of the uncomposed CLI
+component. For the comparison, repeat with an empty BASE directory,
+the same seed and these commands, using COMPONENT = BASE/cli.wasm.
+
+```text
+mkdir -p BASE/src
+git archive -o BASE/src.tar 96e6905dc packages crates
+tar -xf BASE/src.tar -C BASE/src
+WASMTIME run --dir BASE/src::. --dir BASE::/out --env VESPER_STAGE2_HEAP_PAGES=262144 --argv0 stage2 bootstrap/stage2-seed/stage2.wasm packages/vesper-stage2 /out/A.wasm main
+WASMTIME run --dir BASE/src::. --dir BASE::/out --env VESPER_STAGE2_HEAP_PAGES=262144 --argv0 stage2 BASE/A.wasm packages/vesper-stage2 /out/B.wasm main
+WASMTIME run --dir BASE/src::. --dir BASE::/out --env VESPER_STAGE2_HEAP_PAGES=262144 --argv0 stage2 BASE/B.wasm packages/vesper-cli /out/cli.wasm main
+```
 
 ### Linux fiber switches
 
@@ -502,7 +651,9 @@ invocation. The 36 touched Vesper files passed formatting. All lint
 invocations exited zero, but 31 reported partial coverage and 1,175
 diagnostics remained on inherited lines. No diagnostic pointed at an
 added line after updating the three moved wrapping operations. No
-exclusions were added. This is not a clean whole-tree lint result.
+exclusions were added. All 36 native reports also matched the Stage 2
+Wasm reports after accounting for the different manifest root in
+`policy.provenance.path`. This is not a clean whole-tree lint result.
 
 ```text
 rustfmt +1.100.0 --edition 2024 --check RUST
