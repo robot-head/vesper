@@ -2155,6 +2155,34 @@ the maximum word, wrapping observation, nonempty buffer and the exact
 diagnostic at zero budget. Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering stage2_parser_restores_depth_across_expression_entries`.
 
+## Chapter 1 wrapping update paths (#7802)
+
+**Owner review required for all manuscript and evidence changes.**
+`place_runs` and `place_exact` cover the entry and 39 generated blocks
+of the backwards `wrapping_place_at` scan, including early exits, trivia, byte offsets
+and the decreasing token index. `place_language` and `place_recognized`
+characterize acceptance by the reversed sequence of significant names
+and dots. The root may be `self`, but a member may not. Contextual names
+use the generated predicate.
+
+`lower_place` proves that the core parser and lowerer produce the same
+wrapping decision when they share token and index columns, token count,
+cursor and left span start. `place_decision` checks the invalid-place
+diagnostic branch. `binary_places` instantiates the generated reader and
+diagnostic callbacks for the full core loop. This does not establish
+the shared columns and span across the whole parser or the recursive
+body hypotheses.
+
+Focused Lean 4.35.0 replay of the CLI 305 equations checked twelve
+claims, 97 required dependencies and 13,898 declarations with zero macro
+markers and only `propext`, `Classical.choice` and `Quot.sound`.
+Reproduce with `aspect manuscript test` and
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+Both standalone Stage 2 probes passed, including names, member chains,
+trivia, contextual names, calls, indexing, malformed paths and both
+empty intervals. Reproduce with
+`cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering stage2_parser_restores_depth_across_expression_entries`.
+
 ## Chapter 1 grammar certificate decoding (#7802)
 
 **Owner review required for all manuscript and evidence changes.**
