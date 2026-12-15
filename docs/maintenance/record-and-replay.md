@@ -46,7 +46,8 @@ passed to the Vesper object: `Abi::put` of each argument, the bytes of each `&st
 
 A handle type that some exported function takes as `&H` or `&mut H` (`vesper-serde`'s
 `Doc`) is a session. The recorder follows each such handle by the words it has after each
-call (and by the thread that made it), and writes the calls on it as rows of one session:
+call (and by the thread that made it; a call on a handle only another thread made may be a
+handle that moved, so that other session is dropped), and writes the calls on it as rows of one session:
 
 ```
 ~3f7c9a4e1b2d5a60.000000 doc_new -> ok $0 w n0 n0
