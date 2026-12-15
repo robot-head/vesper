@@ -202,6 +202,111 @@ fn failed_runs_close_their_expansion() {
 }
 
 #[test]
+fn only_approved_expansions_can_delegate_to_a_private_child() {
+    let w = World::new();
+    let dir = w.template("outer", "connect()");
+    std::fs::write(dir.join("inner.vsp"), "hash_into(1)").unwrap();
+    let outer = w.template_request(&dir);
+    let inner = outer.clone().with_args(["/in/tpl/inner.vsp"]);
+    let private = d(DERIVE, 20);
+    let mut ctx = context(&outer, vec![], vec![]);
+    ctx.registry
+        .add_definition(DefInfo {
+            id: private,
+            path: "@vesper-wire/derive::private".into(),
+            kind: DefKind::Macro,
+            visibility: Visibility::Package,
+        })
+        .unwrap();
+    let mut child = ctx.bindings[0].clone();
+    child.macro_def = private;
+    ctx.bindings.push(child);
+    ctx.macro_policies.push(MacroPolicy {
+        macro_def: private,
+        version: 1,
+        emits: vec![],
+    });
+    let call = |site| MacroCall {
+        macro_def: private,
+        site,
+        input: vec![],
+        before: vec![],
+        after: vec![],
+        request: &inner,
+    };
+    let options = ExecOptions::default();
+    let mut s = ctx.open_session(SessionId(1)).unwrap();
+    // Application code has no direct access to this macro.
+    let direct = s
+        .expand(&w.runner, call(InvocationSite::Source(APP)), options)
+        .unwrap();
+    assert!(direct.rejection().is_some() && direct.execution.is_none());
+    for status in [CacheStatus::Miss, CacheStatus::Hit] {
+        let parent = expand(&mut s, &w.runner, &outer, "", "", options).unwrap();
+        assert_eq!(parent.execution.as_ref().unwrap().status, status);
+        assert!(matches!(parent.rejection(), Some(Rejection::Authority(_))));
+        let id = parent.expansion.unwrap();
+        let denied = s
+            .expand(&w.runner, call(InvocationSite::Expansion(id)), options)
+            .unwrap();
+        assert!(
+            matches!(
+                denied.rejection(),
+                Some(Rejection::Hygiene(ForgeError::ExpansionNotFinished(site))) if *site == id
+            ),
+            "nested verdict {:?}, execution {:?}",
+            denied.verdict,
+            denied.execution
+        );
+        assert!(denied.execution.is_none() && denied.expansion.is_none());
+        assert_eq!(w.executions(), 1);
+        assert_eq!(w.records(), 1);
+    }
+    // With both policies permitting the parent, its raw cache hit can
+    // delegate to the private macro and read the declared input.
+    ctx.macro_policies[0].emits = vec![exact(net())];
+    ctx.ceilings[0].grants = vec![exact(net())];
+    let mut allowed = ctx.open_session(SessionId(2)).unwrap();
+    let parent = expand(&mut allowed, &w.runner, &outer, "", "", options).unwrap();
+    assert!(parent.accepted().is_some());
+    assert_eq!(parent.execution.as_ref().unwrap().status, CacheStatus::Hit);
+    let nested = allowed
+        .expand(
+            &w.runner,
+            call(InvocationSite::Expansion(parent.expansion.unwrap())),
+            options,
+        )
+        .unwrap();
+    assert!(nested.accepted().is_some());
+    assert_eq!(w.executions(), 2);
+    // Even a warm child cache cannot be consulted via a rejected parent.
+    let bad = expand(&mut s, &w.runner, &outer, "", "", options).unwrap();
+    let blocked = s
+        .expand(
+            &w.runner,
+            call(InvocationSite::Expansion(bad.expansion.unwrap())),
+            options,
+        )
+        .unwrap();
+    assert!(blocked.rejection().is_some() && blocked.execution.is_none());
+    std::fs::write(dir.join("t.vsp"), "unresolved()").unwrap();
+    let unresolved = expand(&mut allowed, &w.runner, &outer, "", "", options).unwrap();
+    assert!(matches!(
+        unresolved.rejection(),
+        Some(Rejection::Hygiene(_))
+    ));
+    let blocked = allowed
+        .expand(
+            &w.runner,
+            call(InvocationSite::Expansion(unresolved.expansion.unwrap())),
+            options,
+        )
+        .unwrap();
+    assert!(blocked.rejection().is_some() && blocked.execution.is_none());
+    assert_eq!(w.executions(), 3);
+}
+
+#[test]
 fn argument_slots_and_bytes_are_bounded_before_expansion() {
     let w = World::new();
     let mut req = request("template");

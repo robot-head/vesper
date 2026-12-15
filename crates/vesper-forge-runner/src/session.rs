@@ -2,7 +2,7 @@
 //! and the fresh import/resolve/authority gate run on every use of a raw
 //! execution, hit or miss.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -237,6 +237,7 @@ impl ApprovalContext {
         }
         Ok(ForgeSession {
             host,
+            approved: BTreeSet::new(),
             graph: self.graph.clone(),
             policies,
             bindings: self
@@ -346,6 +347,9 @@ impl MacroOutcome {
 #[derive(Debug)]
 pub struct ForgeSession {
     host: HygieneHost,
+    // Finishing the flat import makes tokens resolvable. A macro may
+    // delegate only after both resolution and authority checking succeed.
+    approved: BTreeSet<ExpansionId>,
     graph: AuthorityGraph,
     policies: PolicySet,
     bindings: BTreeMap<DefId, MacroBinding>,
@@ -452,6 +456,16 @@ impl ForgeSession {
             }
         };
 
+        if let InvocationSite::Expansion(parent) = call.site
+            && !self.approved.contains(&parent)
+        {
+            let error = self
+                .host
+                .expansion(parent)
+                .err()
+                .unwrap_or(ForgeError::ExpansionNotFinished(parent));
+            return Ok(self.outcome(None, None, Verdict::Rejected(Rejection::Hygiene(error))));
+        }
         let expansion =
             match self
                 .host
@@ -538,7 +552,10 @@ impl ForgeSession {
             }
         };
         let verdict = match check_authority(self.session(), fragment, &self.graph, &self.policies) {
-            Ok(accepted) => Verdict::Accepted(Box::new(FreshApproval { tokens, accepted })),
+            Ok(accepted) => {
+                self.approved.insert(id);
+                Verdict::Accepted(Box::new(FreshApproval { tokens, accepted }))
+            }
             Err(r) => Verdict::Rejected(Rejection::Authority(r)),
         };
         Ok(self.outcome(Some(id), Some(summary), verdict))
