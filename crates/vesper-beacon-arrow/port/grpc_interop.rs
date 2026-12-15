@@ -138,6 +138,36 @@ fn otap_admission_matches_receiver_statuses_and_deadlines() {
 }
 
 #[test]
+fn reopening_cannot_discard_unacknowledged_batches() {
+    let mut client = Call::new(MAX_MESSAGE);
+    let mut server = Call::listen(MAX_MESSAGE);
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(client.feed(&server.drain()), OK);
+    assert_eq!(
+        client.start(HOST.as_bytes(), ARROW_LOGS_PATH.as_bytes()),
+        OK
+    );
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(server.reply(), OK);
+    let batch = BatchArrowRecords {
+        batch_id: BATCH_ID,
+        arrow_payloads: vec![],
+        headers: vec![],
+    }
+    .encode_to_vec();
+    assert_eq!(client.batch(&batch, 1), OK);
+    assert_eq!(client.half_close(), OK);
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert!(server.next());
+    assert_eq!(server.finish(OK), OK);
+    assert_eq!(client.feed(&server.drain()), OK);
+    let (mut id, mut code) = (0, 0);
+    assert_eq!(client.ack(&mut id, &mut code), STREAM_CLOSED);
+    assert_eq!(client.reopen(), STREAM_CLOSED);
+    assert_eq!(client.as_ref().pending().to_vec(), [BATCH_ID as u64]);
+}
+
+#[test]
 fn otap_window_correlates_statuses_and_releases_credit() {
     const WINDOW: u64 = 3;
     let mut client = Call::new(MAX_MESSAGE);
