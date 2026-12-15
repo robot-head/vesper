@@ -96,6 +96,151 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn tail_arena_checked_source_specialization_preserves_both_observables() {
+    const PROBE: &str = r#"
+use @vesper/ast::{
+    Ast, EX_CALL, EX_UNARY, expr_at, fn_node_at, item_at, lit_at
+};
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-lower-input::{optimizer_types};
+use @vesper/optimize::{optimize_checked};
+use @vesper/check-data::input::{Reader, read_ctx};
+use @vesper/check-lower-input::{run_lower_input_words_of};
+use @vesper/place-ir-lower::ast::{read_ast};
+use @vesper/place-ir-lower::lower::{l_new, lower_all};
+use @vesper/run-input::{run_checked};
+use @vesper/run::{RUN_OK};
+
+const INPUT_PRODUCED: u64 = 1;
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u32 = 8;
+const TEST_FUEL: u64 = 100000;
+const ENTRY: Str = "check";
+const TRUE: Str = "true";
+
+fn evaluate(in text: Str, in a: Ast) -> bool {
+    let words = run_lower_input_words_of(in text, in a);
+    if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
+        return false;
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in 1..words.len() {
+        let mut rest = words.try_get(i).unwrap_or(0);
+        for _ in 0..WORD_BYTES {
+            bytes.push(wrapping_u8(rest));
+            rest = wrapping_shr_u64(rest, BYTE_BITS);
+        }
+    }
+    let mut reader = Reader { pos: 0 };
+    let ctx = read_ctx(inout reader, in bytes.as_slice());
+    let ast = read_ast(inout reader, in bytes.as_slice(), in ctx);
+    let mut l = l_new(sink ctx, sink ast);
+    lower_all(inout l);
+    if l.skipped != 0 { return false; }
+    let answer = run_checked(in text, inout l, in ENTRY, TEST_FUEL);
+    if answer.status != RUN_OK || answer.message.len() != TRUE.len() { return false; }
+    for i in 0..TRUE.len() {
+        if answer.message.try_get(i).unwrap_or(0) != TRUE.as_bytes().try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+const ALLOCATOR_ITEM: u64 = 1;
+const BUMP: Str = "k(p, p +% n)";
+const CHECK: Str = "p +% n <= 12u64";
+const REQUEST: Str = "h.allocate(4u64)";
+const INITIAL: Str = "8u64";
+
+fn selected(in a: Ast, expected: bool, address: u64, next: u64) -> bool {
+    let item = item_at(in a, ALLOCATOR_ITEM);
+    let entry = fn_node_at(in a, item.node);
+    let handler = expr_at(in a, expr_at(in a, entry.body).b);
+    let state = expr_at(in a, handler.c);
+    let body = expr_at(in a, expr_at(in a, handler.d).b);
+    if state.kind != EX_UNARY || lit_at(in a, expr_at(in a, state.b).a).bits != next {
+        return false;
+    }
+    if !expected {
+        return body.kind == EX_CALL;
+    }
+    body.kind == EX_UNARY && lit_at(in a, expr_at(in a, body.b).a).bits == address
+}
+
+fn sample(
+    in state: Str, in call: Str, in guard: Str, in success: Str, in result: Str,
+    expected: bool, address: u64, next: u64
+) -> bool {
+    let mut source = String::new();
+    source.push_str("linear effect Heap { fn allocate(size: u64) -> u64; } ");
+    source.push_str("pub fn main() -> u64 { handle h: Heap state cursor = ");
+    source.push_str(in state);
+    source.push_str(" in { ");
+    source.push_str(in call);
+    source.push_str(" } with { return (x, s) => x +% s, allocate(n, p, k) => if ");
+    source.push_str(in guard);
+    source.push_str(" { ");
+    source.push_str(in success);
+    source.push_str(" } else { k(p, p) }, } } fn check() -> bool { main() == ");
+    source.push_str(in result);
+    source.push_str(" }");
+    if expected {
+        // An untyped parse has the same spelling but supplies no operand evidence.
+        let parsed = lower_source(source.as_str());
+        let absent = ChunkSeq::new[u64]();
+        let (untyped, _) = optimize_checked(sink parsed.ast, in absent, in absent);
+        if !selected(in untyped, false, address, address) { return false; }
+    }
+    let parsed = lower_source(source.as_str());
+    let rows = match optimizer_types(source.as_str(), sink parsed.ast) {
+        Some(r) => r,
+        None => return false,
+    };
+    if !evaluate(source.as_str(), in rows.ast) { return false; }
+    let (a, changed) = optimize_checked(sink rows.ast, in rows.codes, in rows.inferred);
+    (!expected || changed) && selected(in a, expected, address, next) && evaluate(source.as_str(), in a)
+}
+
+pub fn main() -> u64 {
+    if !sample(in INITIAL, in REQUEST, in CHECK, in BUMP, "20", true, 8, 12) { return 1; }
+    if !sample(in INITIAL, "h.allocate(0u64)", in CHECK, in BUMP, "16", true, 8, 8) { return 2; }
+    if !sample(in INITIAL, "h.allocate(5u64)", in CHECK, in BUMP, "16", false, 8, 8) { return 3; }
+    if !sample(in INITIAL, in REQUEST, in CHECK, "k(p, p +% p)", "24", false, 8, 8) { return 4; }
+    if !sample(in INITIAL, in REQUEST, "p +% n < 12u64", in BUMP, "16", false, 8, 8) { return 5; }
+    if !sample(in INITIAL, in REQUEST, in CHECK, "k(n, p +% n)", "16", false, 8, 8) { return 6; }
+    if !sample(in INITIAL, in REQUEST, in CHECK, "k(p, p +% n) +% 1u64", "21", false, 8, 8) { return 7; }
+    if !sample(in INITIAL, "h.allocate(18446744073709551615u64)", in CHECK, in BUMP,
+        "15", false, 8, 8) { return 8; }
+    if !sample(in INITIAL, "let n = 4u64; h.allocate(n)", in CHECK, in BUMP,
+        "20", false, 8, 8) { return 9; }
+    0
+}
+"#;
+    const PACKAGES: &[&str] = &[
+        "optimize",
+        "ast",
+        "check-lower-input",
+        "check-data",
+        "place-ir-lower",
+        "run-input",
+        "run",
+    ];
+    with_large_stack(|| {
+        // This guest runs the checker, optimizer and both IR evaluations
+        // for each sample. Keep the inner evaluator separately bounded.
+        const CHECKED_PIPELINE_FUEL: u64 = 1_000_000_000;
+        let stem = "tail-arena-checked-source";
+        let component = build(stem, &manifest(stem, &[], PACKAGES), PROBE).unwrap();
+        let ctx = Ctx {
+            fuel: Some(CHECKED_PIPELINE_FUEL),
+            ..Ctx::default()
+        };
+        assert_eq!(run(&component, &ctx).unwrap(), 0);
+    });
+}
+
+#[test]
 fn chapter_one_wal_exits_preserve_ownership() {
     with_large_stack(|| {
         let examples = repo().join("examples");

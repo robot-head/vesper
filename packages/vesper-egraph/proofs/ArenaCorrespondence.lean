@@ -228,6 +228,27 @@ theorem rejected_exhaustion (r : ArenaRequest) (ha : r.alignment ≠ 0)
   rw [← evaluator_matches_cps, dispatch, run]
   simp [arena, exhausted]
 
+-- For the byte-aligned source clause, account for the actual wrapping
+-- addition and the observed guard. No hypothesis is needed on either
+-- branch's answer, including an effectful answer represented by a function.
+theorem selected_clause {Answer : Type} (r : ArenaRequest) (b : ArenaBump)
+    (byte : r.alignment = 1) (ok : check_arena_bump r b = true)
+    (resume : UInt64 → UInt64 → Answer) (otherwise : Answer) :
+    (if r.cursor + r.bytes ≤ r.limit then resume r.cursor (r.cursor + r.bytes)
+      else otherwise) = resume b.address b.next ∧ b.work = r.bytes := by
+  obtain ⟨_, _, _, had, hn, hw, hi⟩ := (check_exact r b).mp ok
+  have address : b.address = r.cursor := by
+    apply UInt64.toNat_inj.mp
+    simp [had, byte, padding, Nat.mod_one]
+  rw [address] at hn
+  have next : b.next = r.cursor + r.bytes := by
+    apply UInt64.toNat_inj.mp
+    rw [UInt64.toNat_add, ← hn, Nat.mod_eq_of_lt b.next.toNat_lt]
+  have fits : r.cursor + r.bytes ≤ r.limit := next ▸ UInt64.le_iff_toNat_le.mpr hi
+  rw [ite_eq_left fits, address, next]
+  exact ⟨rfl, UInt64.toNat_inj.mp (by omega)⟩
+
+#print axioms selected_clause
 #print axioms check_exact
 #print axioms candidate_exact
 #print axioms rejected_exhaustion
