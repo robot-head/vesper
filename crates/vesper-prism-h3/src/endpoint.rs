@@ -24,7 +24,7 @@ pub mod binding;
 
 pub use binding::{
     CloseReason, ConnectionEvent, EndpointAttachError, EndpointReceiveError, EndpointSendError,
-    QuicTls,
+    QuicTls, StreamEvent,
     repr::{
         EndpointConfig, vesper__warp__TimeoutOut as Timeout,
         vesper__warp_2tls__delivery__BbrStats as BbrStats,
@@ -352,6 +352,19 @@ impl<S> VesperTransport<S> {
 
     pub fn dropped_connection_events(&self) -> u64 {
         binding::endpoint_dropped_events(&self.state)
+    }
+
+    /// Poll stream notifications independently of connection events.
+    /// Reading or accepting a stream does not drain its notifications.
+    pub fn poll_stream_event(&mut self) -> Option<StreamEvent> {
+        binding::endpoint_stream_event(&mut self.state)
+            .get()
+            .map(|event| event.get())
+    }
+
+    /// Number of new notifications discarded while the queue was full.
+    pub fn dropped_stream_events(&self) -> u64 {
+        binding::endpoint_dropped_stream_events(&self.state)
     }
 
     pub fn current_path(&self) -> u64 {

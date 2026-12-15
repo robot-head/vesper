@@ -35,6 +35,10 @@ use vesper_warp_shard::SlotHandle;
 use vesper_warp_umem::{SoftNic, SoftNicMode, UmemConfig};
 
 const MS: u64 = 1_000_000;
+#[cfg(feature = "vesper-endpoint")]
+const SETTLE_STEPS: u64 = 50;
+#[cfg(feature = "vesper-endpoint")]
+const CREDIT_WINDOW: usize = endpoint::wire::WINDOW as usize;
 const ALPN: &[u8] = b"h3";
 const TEST_CA: &[u8] = include_bytes!("fixtures/test-ca.der");
 const SERVER_CERT: &[u8] = include_bytes!("fixtures/server.der");
@@ -640,7 +644,10 @@ fn resumed_connection_reports_each_token_frame_and_validated_path() {
 #[cfg(feature = "vesper-endpoint")]
 #[test]
 fn vesper_endpoint_delivers_transport_events_and_credit() {
-    use vesper_prism_h3::{endpoint::Cipher, transport::TransportError};
+    use vesper_prism_h3::{
+        endpoint::{Cipher, StreamEvent},
+        transport::TransportError,
+    };
     const REUSES: usize = 96;
     const RESET: Code = Code::REQUEST_CANCELLED;
     let mut net = endpoint::Pair::new(Cipher::Aes128Gcm);
@@ -669,10 +676,38 @@ fn vesper_endpoint_delivers_transport_events_and_credit() {
         assert_eq!((r.len, r.fin, &buf), (1, true, b"a"));
         net.step();
     }
+    // No polling during the reuse sweep. The queue retains its oldest
+    // notifications even as closed stream slots are recycled.
+    let capacity = StreamConfig::default().event_capacity;
+    let per_stream = 2;
+    assert_eq!(
+        net.server.dropped_stream_events(),
+        (REUSES * per_stream - capacity) as u64
+    );
+    for ordinal in 0..capacity / per_stream {
+        let id = vesper_warp::stream::stream_id(Role::Client, true, ordinal as u64);
+        assert_eq!(
+            net.server.poll_stream_event(),
+            Some(StreamEvent::Opened(id))
+        );
+        assert_eq!(
+            net.server.poll_stream_event(),
+            Some(StreamEvent::Readable(id))
+        );
+    }
+    assert_eq!(net.server.poll_stream_event(), None);
     let id = net.client.open_bidi().unwrap();
     assert_eq!(net.client.write(id, b"x").unwrap(), 1);
     net.step();
     assert_eq!(net.server.accept(), Some(id));
+    assert_eq!(
+        net.server.poll_stream_event(),
+        Some(StreamEvent::Opened(id))
+    );
+    assert_eq!(
+        net.server.poll_stream_event(),
+        Some(StreamEvent::Readable(id))
+    );
     net.server.stop_sending(id, RESET);
     net.step();
     assert_eq!(
@@ -687,6 +722,43 @@ fn vesper_endpoint_delivers_transport_events_and_credit() {
     );
     net.client.close(Code::NO_ERROR);
     assert_eq!(net.client.open_bidi(), Err(TransportError::Closed));
+}
+
+#[cfg(feature = "vesper-endpoint")]
+#[test]
+fn vesper_stream_notifications_rearm_when_reads_release_credit() {
+    use endpoint::wire::WINDOW;
+    use vesper_prism_h3::endpoint::{Cipher, StreamEvent::*};
+    let mut net = endpoint::Pair::new(Cipher::Aes128Gcm);
+    let implicit = net.client.open_bidi().unwrap();
+    let id = net.client.open_bidi().unwrap();
+    let data = [1; WINDOW as usize + 1];
+    let mut out = [0; WINDOW as usize];
+    assert_eq!(net.client.write(id, &data).unwrap(), out.len());
+    net.step();
+    for event in [Opened(implicit), Opened(id), Readable(id)] {
+        assert_eq!(net.server.poll_stream_event(), Some(event));
+    }
+    assert_eq!(net.server.poll_stream_event(), None);
+    // Even after an ACK the sender has no remaining stream credit.
+    net.step();
+    assert_eq!(net.client.poll_stream_event(), None);
+    assert_eq!(net.server.read(id, &mut out).unwrap().len, out.len());
+    net.step();
+    assert_eq!(net.client.poll_stream_event(), Some(Writable(id)));
+    assert_eq!(net.client.poll_stream_event(), None);
+    net.client.finish(id).unwrap();
+    net.step();
+    assert_eq!(net.server.poll_stream_event(), Some(Readable(id)));
+    assert!(net.server.read(id, &mut out).unwrap().fin);
+    // FIN can be the first packet after the peer piggybacked the
+    // previous ACK on MAX_STREAM_DATA. Allow the negotiated ACK delay.
+    let delay = vesper_prism_h3::endpoint::binding::params_default().max_ack_delay_ms;
+    for _ in 0..=delay {
+        net.step();
+    }
+    assert_eq!(net.client.poll_stream_event(), Some(Finished(id)));
+    assert_eq!(net.client.poll_stream_event(), None);
 }
 
 #[cfg(feature = "vesper-endpoint")]
@@ -813,7 +885,31 @@ fn vesper_endpoint_keeps_pending_fin_until_ack_and_discards_unsent_reset_data() 
 #[cfg(feature = "vesper-endpoint")]
 #[test]
 fn vesper_endpoint_stream_events_match_warp() {
+    use vesper_prism_h3::endpoint::StreamEvent as Event;
     use vesper_prism_h3::endpoint::{Cipher, CloseReason, ConnectionPhase};
+    use vesper_warp::stream::StreamEvent as Oracle;
+    fn normalize(event: Oracle) -> Event {
+        match event {
+            Oracle::Opened(id) => Event::Opened(id),
+            Oracle::Readable(id) => Event::Readable(id),
+            Oracle::Writable(id) => Event::Writable(id),
+            Oracle::Finished(id) => Event::Finished(id),
+            Oracle::Reset {
+                stream_id,
+                error_code,
+            } => Event::PeerReset {
+                stream_id,
+                error_code,
+            },
+            Oracle::StopSending {
+                stream_id,
+                error_code,
+            } => Event::PeerStopSending {
+                stream_id,
+                error_code,
+            },
+        }
+    }
     const POLLS: usize = 200;
     const DELIVERY_POLLS: usize = 8;
     const SEED: u64 = 19;
@@ -909,6 +1005,22 @@ fn vesper_endpoint_stream_events_match_warp() {
         net.server.read(bidi, &mut []),
         warp.server_t().read(bidi, &mut [])
     );
+    for (peer, streams) in [
+        (
+            &mut net.client,
+            warp.client.streams_mut(warp.c_conn).unwrap(),
+        ),
+        (
+            &mut net.server,
+            warp.server.streams_mut(warp.s_conn.unwrap()).unwrap(),
+        ),
+    ] {
+        let oracle: Vec<_> = std::iter::from_fn(|| streams.poll_event().map(normalize)).collect();
+        let actual: Vec<_> = std::iter::from_fn(|| peer.poll_stream_event()).collect();
+        assert!(!oracle.is_empty());
+        assert_eq!(actual, oracle);
+        assert_eq!(peer.dropped_stream_events(), 0);
+    }
     let close = Code::STREAM_CREATION_ERROR;
     warp.server_t().close(close);
     net.server.close(close);
@@ -1155,7 +1267,6 @@ fn vesper_endpoint_drops_duplicate_packets_across_reordering() {
 fn vesper_endpoint_bbr_arms_the_next_datagram_deadline() {
     use vesper_prism_h3::endpoint::Cipher;
     let mut net = endpoint::Pair::new(Cipher::Aes256Gcm);
-    const SETTLE_STEPS: u64 = 50;
     for _ in 0..SETTLE_STEPS {
         net.step();
     }
@@ -1196,7 +1307,6 @@ fn vesper_endpoint_retires_the_previous_receive_key_on_time() {
         binding::ScheduledReceiveError::vesper__warp_2crypto__WcErr as Crypto,
         binding::vesper__warp_2crypto__WcErr::KeyRetired,
     };
-    const SETTLE_STEPS: u64 = 50;
     let mut net = endpoint::Pair::new(Cipher::ChaCha20Poly1305);
     net.client.send_datagram(b"prime").unwrap();
     for _ in 0..SETTLE_STEPS {
@@ -1253,27 +1363,57 @@ fn vesper_endpoint_retires_the_previous_receive_key_on_time() {
 #[test]
 fn vesper_endpoint_probes_the_latest_stream_credit_after_loss() {
     use vesper_prism_h3::endpoint::Cipher;
-    const WINDOW: usize = endpoint::wire::WINDOW as usize;
-    const SETTLE_STEPS: u64 = 50;
     let mut net = endpoint::Pair::new(Cipher::Aes128Gcm);
     for _ in 0..SETTLE_STEPS {
         net.step();
     }
     let id = net.client.open_bidi().unwrap();
     for i in 0..2 {
-        let data = [i; WINDOW];
-        assert_eq!(net.client.write(id, &data).unwrap(), WINDOW);
+        let data = [i; CREDIT_WINDOW];
+        assert_eq!(net.client.write(id, &data).unwrap(), CREDIT_WINDOW);
         while net.packet(true, &mut || false) {}
         if i == 0 {
             assert_eq!(net.server.accept(), Some(id));
         }
-        let mut buf = [0; WINDOW];
-        assert_eq!(net.server.read(id, &mut buf).unwrap().len, WINDOW);
+        let mut buf = [0; CREDIT_WINDOW];
+        assert_eq!(net.server.read(id, &mut buf).unwrap().len, CREDIT_WINDOW);
         assert_eq!(buf, data);
-        // Drop the second grant. The delayed ACK for the first has not
-        // left the client, so both payloads remain in the server history.
+        // Drop the second grant. The second data packet now carries
+        // the ACK for the first grant, freeing its history slot.
         while net.packet(false, &mut || i != 0) {}
     }
+    assert_eq!(net.client.write(id, b"x").unwrap(), 0);
+    net.now = net.server.deadline();
+    let probes = net.server.timeout(net.now).unwrap().packets.get();
+    assert_eq!(probes, 2);
+    assert!(net.packet(false, &mut || false));
+    assert_eq!(net.client.write(id, b"x").unwrap(), 1);
+}
+
+#[cfg(feature = "vesper-endpoint")]
+#[test]
+fn vesper_endpoint_second_probe_uses_newest_grant_when_both_are_unacked() {
+    use vesper_prism_h3::endpoint::Cipher;
+    const HALF: usize = CREDIT_WINDOW / 2;
+    let mut net = endpoint::Pair::new(Cipher::Aes128Gcm);
+    for _ in 0..SETTLE_STEPS {
+        net.step();
+    }
+    let id = net.client.open_bidi().unwrap();
+    assert_eq!(
+        net.client.write(id, &[0; CREDIT_WINDOW]).unwrap(),
+        CREDIT_WINDOW
+    );
+    while net.packet(true, &mut || false) {}
+    assert_eq!(net.server.accept(), Some(id));
+    // Consume in two steps so both grants are issued for a single
+    // data packet. Lose the client's packet acknowledging the first.
+    assert_eq!(net.server.read(id, &mut [0; HALF]).unwrap().len, HALF);
+    assert!(net.packet(false, &mut || false));
+    assert_eq!(net.client.write(id, &[1; HALF]).unwrap(), HALF);
+    assert!(net.packet(true, &mut || true));
+    assert_eq!(net.server.read(id, &mut [0; HALF]).unwrap().len, HALF);
+    assert!(net.packet(false, &mut || true));
     assert_eq!(net.client.write(id, b"x").unwrap(), 0);
     net.now = net.server.deadline();
     let probes = net.server.timeout(net.now).unwrap().packets.get();

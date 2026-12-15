@@ -12,9 +12,10 @@ use @vesper/prism-h3::pool::{
     CMD_CLOSE, CMD_FINISH, CMD_RESET, CMD_SET_PRIORITY, CMD_STOP_SENDING, cmd_clear
 };
 use @vesper/warp::{
-    AckRange, FrameErr, FrameW, PeerParams, PktType, RecvErr, RecvFlags, RecvSt, Sp, frame_encode,
-    frame_encode_stream_header, frame_parse_at, frame_stream_header_len, recv_buf_insert,
-    recv_buf_new, recv_buf_read, recv_stream_check_data, recv_stream_check_reset, stream_send_credit
+    AckRange, FrameErr, FrameW, PeerParams, PktType, RecvErr, RecvFlags, RecvSt, RecvState, Sp,
+    frame_encode, frame_encode_stream_header, frame_parse_at, frame_stream_header_len,
+    recv_buf_insert, recv_buf_new, recv_buf_read, recv_stream_check_data, recv_stream_check_reset,
+    recv_stream_state, stream_send_credit
 };
 use @vesper/warp-tls::datagram::datagram_at;
 use @vesper/warp-tls::{Phase, QuicTls, quic_tls_phase};
@@ -31,6 +32,23 @@ const MAX_STREAMS: u64 = 1 << 60;
 pub const H3_ALPN: Str = "h3";
 // One frame type and up to three varints (RESET_STREAM).
 const CONTROL_BYTES: u64 = 25;
+// Match Warp's default StreamConfig.event_capacity.
+const STREAM_EVENT_CAPACITY: u64 = 64;
+
+pub copy enum StreamEvent {
+    Opened(u64),
+    Readable(u64),
+    Writable(u64),
+    PeerReset {
+        stream_id: u64,
+        error_code: u64
+    },
+    PeerStopSending {
+        stream_id: u64,
+        error_code: u64
+    },
+    Finished(u64)
+}
 
 pub copy enum WarpError {
     WrongProtocol,
@@ -53,6 +71,8 @@ copy struct Stream {
     advertised: u64,
     flags: RecvFlags,
     reset_code: u64,
+    readable_signalled: bool,
+    want_writable: bool,
     requested_stop: bool,
     pending: u64,
     unacked: u64,
@@ -75,6 +95,10 @@ pub struct WarpTransport {
     frame_limit: u64,
     rotate: u64,
     track_delivery: bool,
+    events: ChunkSeq[StreamEvent],
+    event_head: u64,
+    event_count: u64,
+    events_dropped: u64,
     data: ChunkSeq[u8],
     have: ChunkSeq[u64],
     highest: u64,
@@ -95,6 +119,66 @@ pub struct WarpTransport {
     contents: ChunkSeq[u8],
     dropped: u64,
     head: u64
+}
+
+// The raw frame driver polls streams directly. Only the protected
+// endpoint tracks delivery and supplies stream notifications.
+fn notify(inout t: WarpTransport, event: StreamEvent) {
+    if !t.track_delivery {
+        return;
+    }
+    if t.event_count == STREAM_EVENT_CAPACITY {
+        t.events_dropped = t.events_dropped +% 1;
+        return;
+    }
+    let at = (t.event_head +% t.event_count) % STREAM_EVENT_CAPACITY;
+    if at == t.events.len() {
+        t.events.push(event);
+    } else {
+        t.events.try_set(at, event);
+    }
+    t.event_count = t.event_count +% 1;
+}
+
+pub fn warp_stream_event(inout t: WarpTransport) -> Option[StreamEvent] {
+    if t.event_count == 0 {
+        return Option::None;
+    }
+    let event = t.events.try_get(t.event_head);
+    t.event_head = (t.event_head +% 1) % STREAM_EVENT_CAPACITY;
+    t.event_count = t.event_count -% 1;
+    event
+}
+
+fn writable(inout t: WarpTransport, inout s: Stream) {
+    if s.want_writable
+        && s.stop == Option::None
+        && !s.fin
+        && s.pending == 0
+        && s.sent < s.credit
+        && t.sent < t.peer.initial_max_data
+    {
+        s.want_writable = false;
+        notify(inout t, StreamEvent::Writable(s.id));
+    }
+}
+
+// A MAX_DATA frame or cancellation of a staged write can unblock
+// writers on entirely different streams.
+fn connection_credit(inout t: WarpTransport, was_full: bool) {
+    if !was_full || !t.track_delivery || t.sent >= t.peer.initial_max_data {
+        return;
+    }
+    for i in 0..t.streams.len() {
+        let mut s = match t.streams.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => break,
+        };
+        if s.want_writable {
+            writable(inout t, inout s);
+            t.streams.try_set(i, s);
+        }
+    }
 }
 
 fn stream_limit(p: PeerParams, uni: bool) -> u64 {
@@ -178,6 +262,10 @@ pub fn transport(
         frame_limit: 0,
         rotate: 0,
         track_delivery: false,
+        events: ChunkSeq::new[StreamEvent](),
+        event_head: 0,
+        event_count: 0,
+        events_dropped: 0,
         data: ChunkSeq::new[u8](),
         have: ChunkSeq::new[u64](),
         highest: 0,
@@ -215,8 +303,9 @@ pub fn warp_promote(inout t: WarpTransport, in negotiated: WarpTransport) {
         let credit = stream_send_credit(t.peer, ours(in t, s.id), is_uni(s.id));
         if credit > s.credit {
             s.credit = credit;
-            t.streams.try_set(i, s);
         }
+        writable(inout t, inout s);
+        t.streams.try_set(i, s);
     }
 }
 
@@ -327,6 +416,8 @@ fn add(inout t: WarpTransport, id: u64) -> bool {
         },
         sent: 0,
         reset_code: 0,
+        readable_signalled: false,
+        want_writable: false,
         requested_stop: false,
         pending: 0,
         unacked: 0,
@@ -411,6 +502,7 @@ fn ensure(inout t: WarpTransport, id: u64, receiving: bool) -> u64 eff [Fail[War
                 if !add(inout t, opened) {
                     reject(WarpError::StreamBounds);
                 }
+                notify(inout t, StreamEvent::Opened(opened));
             }
             if uni {
                 t.incoming_uni = end;
@@ -477,6 +569,7 @@ fn ingest(
                 t.consumed = t.consumed +% (end -% s.rx.read);
                 s.flags.reset = true;
                 s.reset_code = code;
+                notify(inout t, StreamEvent::PeerReset { stream_id: id, error_code: code });
             }
             s.rx.highest = end;
         },
@@ -493,18 +586,27 @@ fn ingest(
         s.flags.has_final_size = true;
         s.flags.final_size = end;
     }
+    if !s.flags.reset
+        && !s.readable_signalled
+        && (s.rx.contig > s.rx.read || recv_stream_state(s.flags, in s.rx) == RecvState::DataRecvd)
+    {
+        s.readable_signalled = true;
+        notify(inout t, StreamEvent::Readable(id));
+    }
     t.highest = t.highest +% delta;
     t.streams.try_set(i, s);
 }
 
-fn stop(inout t: WarpTransport, i: u64, code: u64) {
+fn stop(inout t: WarpTransport, i: u64, code: u64, peer: bool) {
     match t.streams.try_get(i) {
         Option::Some(s) => {
-            if !s.retired && s.stop == Option::None {
+            let finished = s.fin && s.pending == 0 && s.unacked == 0 && t.track_delivery;
+            if !s.retired && s.stop == Option::None && !finished {
                 let mut v = s;
                 // Buffered bytes never sent to the peer do not count
                 // towards the RESET_STREAM final size or MAX_DATA.
                 v.sent = v.sent -% s.pending;
+                let was_full = t.sent == t.peer.initial_max_data;
                 t.sent = t.sent -% s.pending;
                 v.pending = 0;
                 if t.track_delivery {
@@ -512,6 +614,13 @@ fn stop(inout t: WarpTransport, i: u64, code: u64) {
                 }
                 v.stop = Option::Some(code);
                 t.streams.try_set(i, v);
+                if peer {
+                    notify(
+                        inout t,
+                        StreamEvent::PeerStopSending { stream_id: s.id, error_code: code }
+                    );
+                }
+                connection_credit(inout t, was_full);
                 t.control.push(FrameW::ResetStream {
                     stream_id: s.id,
                     error_code: code,
@@ -578,11 +687,16 @@ fn frames(
             },
             FrameW::StopSending { stream_id, error_code } => {
                 let i = ensure(inout t, stream_id, false);
-                stop(inout t, i, error_code);
+                stop(inout t, i, error_code, true);
+            },
+            FrameW::StreamDataBlocked { stream_id, .. } => {
+                let _ = ensure(inout t, stream_id, true);
             },
             FrameW::MaxData { max } => {
                 if max > t.peer.initial_max_data {
+                    let was_full = t.sent == t.peer.initial_max_data;
                     t.peer.initial_max_data = max;
+                    connection_credit(inout t, was_full);
                 }
             },
             FrameW::MaxStreamData { stream_id, max } => {
@@ -592,6 +706,7 @@ fn frames(
                         let mut s = v;
                         if max > s.credit {
                             s.credit = max;
+                            writable(inout t, inout s);
                             t.streams.try_set(i, s);
                         }
                     },
@@ -659,6 +774,7 @@ pub fn warp_read(inout t: WarpTransport, id: u64, inout dst: Slice[u8]) -> Read 
         Option::Some(v) => v,
         Option::None => return Read { len: 0, fin: false, reset: Option::None },
     };
+    s.readable_signalled = false;
     if s.flags.reset {
         s.flags.reset_read = true;
         t.streams.try_set(i, s);
@@ -747,6 +863,10 @@ fn write_frame(
         return blocked(FLUSH_STATUS_UNKNOWN, 0);
     }
     if s.pending != 0 {
+        if data.try_get(0) != Option::None {
+            s.want_writable = true;
+            t.streams.try_set(i, s);
+        }
         return blocked(FLUSH_STATUS_BLOCKED, 0);
     }
     let limit = min64(s.credit -% s.sent, t.peer.initial_max_data -% t.sent);
@@ -758,7 +878,11 @@ fn write_frame(
         }
         n = if dst.len() > h { dst.len() -% h } else { 0 };
     }
+    if n < data.len() {
+        s.want_writable = true;
+    }
     if n == 0 {
+        t.streams.try_set(i, s);
         return blocked(FLUSH_STATUS_BLOCKED, 0);
     }
     if queued {
@@ -904,7 +1028,7 @@ pub fn warp_finish_checked(inout t: WarpTransport, id: u64) eff [Fail[TransportE
 
 pub fn warp_reset(inout t: WarpTransport, id: u64, code: u64) {
     let i = find(in t, id);
-    stop(inout t, i, code);
+    stop(inout t, i, code, false);
 }
 
 pub fn warp_stop(inout t: WarpTransport, id: u64, code: u64) {
@@ -1000,6 +1124,10 @@ pub fn warp_ack(inout t: WarpTransport, in payload: Slice[u8]) eff [Fail[FrameEr
                 if v.unacked != 0 {
                     let mut s = v;
                     s.unacked = s.unacked -% 1;
+                    writable(inout t, inout s);
+                    if s.unacked == 0 && s.pending == 0 && s.fin && s.stop == Option::None {
+                        notify(inout t, StreamEvent::Finished(id));
+                    }
                     t.streams.try_set(i, s);
                 }
             },

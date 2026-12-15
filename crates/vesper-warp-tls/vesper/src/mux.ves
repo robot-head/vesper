@@ -612,34 +612,62 @@ pub fn mux_send(
     }
     let pn = path.next_pn;
     let phase = send_phase(in keys);
-    let n = ack_frame(in path.numbers, now_ns, exponent, false, inout path.ack.as_slice_mut());
-    let paced = n == 0 && path.probes == 0;
-    let frame = if n != 0 {
+    let probe = path.probes != 0;
+    let slot = if probe
+        || (room(in path, PROBES) && recovery_can_send(in path.recovery, path.mtu))
+    {
+        next(in path, probe)
+    } else {
+        path.slots.len()
+    };
+    let ready = !probe
+        && slot < path.slots.len()
+        && self::delivery::ready(inout path.recovery.bbr, now_ns);
+    // A due ACK always has priority. Otherwise send a pending ACK early
+    // only when it can ride along with the next reliable frame.
+    let mut n = ack_frame(in path.numbers, now_ns, exponent, ready, inout path.ack.as_slice_mut());
+    let together = ready && n != 0 && match path.slots.try_get(slot) {
+        Option::Some(p) =>
+            n +% p.len <= path.limit
+                && n +% p.len +% SHORT_PREFIX +% dcid.len() +% PN_BYTES +% Size::Tag <= dst.len(),
+        Option::None => false,
+    };
+    if !together && now_ns < path.numbers.state.deadline_ns {
+        n = 0;
+    }
+    let eliciting = n == 0 || together;
+    let frame = if !eliciting {
         short_packet(in dcid, in path.ack[0..n], pn, PN_BYTES, phase, inout dst)
     } else {
-        let probe = path.probes != 0;
-        if !probe && (!room(in path, PROBES) || !recovery_can_send(in path.recovery, path.mtu)) {
-            return 0;
-        }
-        let slot = next(in path, probe);
-        if paced
-            && slot < path.slots.len()
-            && !self::delivery::ready(inout path.recovery.bbr, now_ns)
-        {
+        if !probe && !ready {
             return 0;
         }
         let info = match path.slots.try_get(slot) {
             Option::Some(payload) => {
                 check_room(in path);
                 let at = slot *% path.limit;
-                let packet = short_packet(
-                    in dcid,
-                    in path.data[at..at +% payload.len],
-                    pn,
-                    PN_BYTES,
-                    phase,
-                    inout dst
-                );
+                // Store only reliable bytes in the recovery slot. A
+                // retransmission needs a new ACK range and delay.
+                let packet = if together {
+                    path.ack.try_copy_from(n, in path.data[at..at +% payload.len]);
+                    short_packet(
+                        in dcid,
+                        in path.ack[0..n +% payload.len],
+                        pn,
+                        PN_BYTES,
+                        phase,
+                        inout dst
+                    )
+                } else {
+                    short_packet(
+                        in dcid,
+                        in path.data[at..at +% payload.len],
+                        pn,
+                        PN_BYTES,
+                        phase,
+                        inout dst
+                    )
+                };
                 record(inout path, slot, pn, payload);
                 packet
             },
@@ -666,7 +694,6 @@ pub fn mux_send(
         frame.pn_offset,
         frame.payload_len
     );
-    let eliciting = n == 0;
     recovery_sent(
         inout path.recovery,
         PktType::OneRtt,
@@ -676,12 +703,13 @@ pub fn mux_send(
         eliciting,
         eliciting
     );
-    if paced {
-        let _ = self::delivery::schedule(inout path.recovery.bbr, wrapping_u32(size), now_ns);
-    }
-    if !eliciting {
+    if n != 0 {
         ack_sent(inout path.numbers);
-    } else {
+    }
+    if eliciting {
+        if !probe {
+            let _ = self::delivery::schedule(inout path.recovery.bbr, wrapping_u32(size), now_ns);
+        }
         restart(inout path, now_ns, false);
     }
     size

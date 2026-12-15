@@ -265,6 +265,13 @@ increment `dropped_connection_events()`. After draining, a terminated
 connection reports `ConnectionClosed` exactly once even if the queue
 filled.
 
+Drain `poll_stream_event()` separately. It reports implicitly opened
+streams, readable bytes or FIN, renewed write credit after short writes,
+peer resets, requests to stop sending and delivery of all bytes and FIN.
+A read rearms the readable notification. Accepting or reading a stream
+does not consume earlier events. The endpoint preserves its oldest 64
+unread stream notifications and counts overflow in `dropped_stream_events()`.
+
 Use `connection_phase` and `close_reason` after receive and timeout
 events. The reason distinguishes idle expiry, reset, application codes
 and transport errors, including the offending frame type. For a local
