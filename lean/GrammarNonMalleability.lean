@@ -542,6 +542,194 @@ theorem verified_trace [DecidableEq N] (start : N) (eof : T) (rows : List (Row T
   trace_unique (sweep_closed start eof rows k firstPasses followPasses stableFirst stableFollow)
     disjoint left right
 
+-- The stack is written with its top at the left. The Rust implementation
+-- pushes a reversed RHS. Fuel counts terminals and expansions, including
+-- empty expansions. EOF extends lookahead without extending the input.
+abbrev Selector (T N : Type) := N → List T → Option Nat
+
+def parseTrace [DecidableEq T] (g : Grammar T N) (k : Nat) (pick : Selector T N) :
+    Nat → List (Symbol T N) → List T → Option (List Nat)
+  | _, [], [] => some []
+  | _, [], _ :: _ => none
+  | 0, _ :: _, _ => none
+  | _ + 1, .terminal _ :: _, [] => none
+  | n + 1, .terminal t :: tail, a :: rest =>
+      if t = a then parseTrace g k pick n tail rest else none
+  | n + 1, .ref name :: tail, tokens => do
+      let i ← pick name ((tokens ++ [g.eof]).take k)
+      let rhs ← (g.rules name)[i]?
+      let trace ← parseTrace g k pick n (rhs ++ tail) tokens
+      return i :: trace
+
+private theorem split_trace {all front back : List (Symbol T N)} {input : List T} {trace : List Nat}
+    (d : Derives g all input trace) (eq : all = front ++ back) :
+    ∃ left right xs ys, Derives g front left xs ∧ Derives g back right ys ∧
+      input = left ++ right ∧ trace = xs ++ ys := by
+  induction d generalizing front back with
+  | nil =>
+    simp at eq
+    obtain ⟨rfl, rfl⟩ := eq
+    exact ⟨[], [], [], [], .nil, .nil, rfl, rfl⟩
+  | terminal rest ih =>
+    cases front with
+    | nil =>
+      simp only [List.nil_append] at eq
+      subst back
+      exact ⟨[], _, [], _, .nil, .terminal rest, rfl, rfl⟩
+    | cons s more =>
+      simp only [List.cons_append, List.cons.injEq] at eq
+      obtain ⟨rfl, eq⟩ := eq
+      obtain ⟨l, r, x, y, dl, dr, rfl, rfl⟩ := ih eq
+      exact ⟨_, _, _, _, .terminal dl, dr, rfl, rfl⟩
+  | expand rule body rest _ ih =>
+    cases front with
+    | nil =>
+      simp only [List.nil_append] at eq
+      subst back
+      exact ⟨[], _, [], _, .nil, .expand rule body rest, rfl, rfl⟩
+    | cons s more =>
+      simp only [List.cons_append, List.cons.injEq] at eq
+      obtain ⟨rfl, eq⟩ := eq
+      obtain ⟨l, r, x, y, dl, dr, rfl, rfl⟩ := ih eq
+      exact ⟨_, _, _, _, .expand rule body dl, dr, by simp, by simp⟩
+
+variable [DecidableEq T] {pick : Selector T N}
+
+-- Even an incorrect table cannot manufacture a successful derivation.
+theorem parse_sound {fuel : Nat} {stack : List (Symbol T N)} {input : List T} {trace : List Nat}
+    (ok : parseTrace g k pick fuel stack input = some trace) :
+    Derives g stack input trace ∧ input.length + trace.length ≤ fuel := by
+  induction fuel generalizing stack input trace with
+  | zero =>
+    cases stack <;> cases input <;> simp [parseTrace] at ok
+    subst trace
+    exact ⟨.nil, Nat.le_refl _⟩
+  | succ n ih =>
+    cases stack with
+    | nil =>
+      cases input <;> simp [parseTrace] at ok
+      subst trace
+      exact ⟨.nil, Nat.zero_le _⟩
+    | cons sym tail =>
+      cases sym with
+      | terminal t =>
+        cases input with
+        | nil => simp [parseTrace] at ok
+        | cons a rest =>
+          rw [parseTrace] at ok
+          split at ok
+          · subst a
+            obtain ⟨d, bound⟩ := ih ok
+            exact ⟨.terminal d, by simp only [List.length_cons]; omega⟩
+          · contradiction
+      | ref name =>
+        simp only [parseTrace, Option.bind_eq_some_iff, bind, Option.pure_def, Option.some.injEq] at ok
+        obtain ⟨i, _, rhs, rule, result, run, rfl⟩ := ok
+        obtain ⟨d, bound⟩ := ih run
+        obtain ⟨_, _, _, _, body, rest, rfl, rfl⟩ := split_trace d rfl
+        exact ⟨.expand rule body rest, by simp only [List.length_cons]; omega⟩
+
+-- A table may return any predicting alternative, but must return one
+-- whenever a prediction exists. Conflict freedom forces its local index.
+def CompleteTable (g : Grammar T N) (k : Nat) (first follow : Table T N)
+    (pick : Selector T N) : Prop :=
+  ∀ {name} {i : Nat} {rhs word}, (g.rules name)[i]? = some rhs → predict k first follow name rhs word →
+    ∃ j : Nat, ∃ body, pick name word = some j ∧ (g.rules name)[j]? = some body ∧
+      predict k first follow name body word
+
+private theorem parse_prefix (closed : Closed g k first follow)
+    (disjoint : NoConflicts g k first follow) (table : CompleteTable g k first follow pick)
+    {rhs tail : List (Symbol T N)} {tokens suffix : List T} {trace outer : List Nat} {fuel : Nat}
+    (d : Derives g rhs tokens trace) (available : Available g rhs (suffix ++ [g.eof]))
+    (done : parseTrace g k pick fuel tail suffix = some outer) :
+    parseTrace g k pick (tokens.length + trace.length + fuel) (rhs ++ tail) (tokens ++ suffix) =
+      some (trace ++ outer) := by
+  induction d generalizing tail suffix outer fuel with
+  | nil => simpa using done
+  | @terminal rest input choices t deriv ih =>
+    rw [List.length_cons, Nat.succ_add, Nat.succ_add, List.cons_append, List.cons_append,
+        parseTrace, ite_eq_left rfl]
+    exact ih (available_tail available) done
+  | @expand name i body left xs rest right ys rule inside last ihBody ihRest =>
+    have context := available (before := []) rfl last
+    have pred := predict_sound closed context inside
+    obtain ⟨j, other, picked, alt, pred'⟩ := table rule pred
+    have same : i = j := by
+      rcases Nat.lt_trichotomy i j with lt | eq | gt
+      · exact (disjoint lt rule alt pred pred').elim
+      · exact eq
+      · exact (disjoint gt alt rule pred' pred).elim
+    subst j
+    have suffixRun := ihRest (available_tail available) done
+    have avail : Available g body (right ++ (suffix ++ [g.eof])) := available_rhs rule context
+    rw [← List.append_assoc] at avail
+    have bodyRun := ihBody avail suffixRun
+    rw [List.length_cons, Nat.add_succ, Nat.succ_add, List.cons_append, parseTrace]
+    simp only [List.append_assoc, picked, rule, Option.bind_some, bind, Option.pure_def,
+      List.length_append, List.cons_append]
+    rw [show left.length + right.length + (xs.length + ys.length) + fuel =
+      left.length + xs.length + (right.length + ys.length + fuel) by omega, bodyRun]
+    rfl
+
+theorem parse_exact (closed : Closed g k first follow)
+    (disjoint : NoConflicts g k first follow) (table : CompleteTable g k first follow pick)
+    (fuel : Nat) (input : List T) (trace : List Nat) :
+    parseTrace g k pick fuel [.ref g.start] input = some trace ↔
+      Derives g [.ref g.start] input trace ∧ input.length + trace.length ≤ fuel := by
+  refine ⟨parse_sound, ?_⟩
+  rintro ⟨d, bound⟩
+  let extra := fuel - (input.length + trace.length)
+  have done : parseTrace g k pick extra [] [] = some [] := by simp [parseTrace]
+  have result := parse_prefix closed disjoint table d (available_start g) done
+  simpa only [List.append_nil, show input.length + trace.length + extra = fuel by
+    unfold extra; omega] using result
+
+-- Replay concrete finite rows. The representation condition concerns
+-- membership only, so neither the map order nor a tie-break is assumed.
+abbrev Entries (T N : Type) := N → List (List T × Nat)
+
+def lookup (entries : Entries T N) : Selector T N := fun name word =>
+  ((entries name).find? fun pair => decide (pair.1 = word)).map Prod.snd
+
+def Represents (g : Grammar T N) (k : Nat) (first follow : Table T N)
+    (entries : Entries T N) : Prop :=
+  ∀ name word (i : Nat), (word, i) ∈ entries name ↔
+    ∃ rhs, (g.rules name)[i]? = some rhs ∧ predict k first follow name rhs word
+
+theorem lookup_complete {entries : Entries T N} (rep : Represents g k first follow entries) :
+    CompleteTable g k first follow (lookup entries) := by
+  intro name i rhs word rule pred
+  have mem := (rep name word i).mpr ⟨rhs, rule, pred⟩
+  unfold lookup
+  cases found : (entries name).find? (fun pair => decide (pair.1 = word)) with
+  | none => exact (List.find?_eq_none.mp found _ mem (by simp)).elim
+  | some pair =>
+    obtain ⟨key, j⟩ := pair
+    have hit := List.find?_some found
+    have same : key = word := of_decide_eq_true hit
+    subst key
+    obtain ⟨body, alt, predicted⟩ := (rep name word j).mp (List.mem_of_find?_eq_some found)
+    exact ⟨j, body, rfl, alt, predicted⟩
+
+theorem verified_parser [DecidableEq N] (start : N) (eof : T) (rows : List (Row T N))
+    (k firstPasses followPasses : Nat) (entries : Entries T N)
+    (stableFirst : firstAfter k rows (firstPasses + 1) = firstAfter k rows firstPasses)
+    (stableFollow : followAfter k rows start eof (firstAfter k rows firstPasses)
+      (followPasses + 1) = followAfter k rows start eof (firstAfter k rows firstPasses) followPasses)
+    (disjoint : NoConflicts (fromRows start eof rows) k (firstAfter k rows firstPasses)
+      (followAfter k rows start eof (firstAfter k rows firstPasses) followPasses))
+    (rep : Represents (fromRows start eof rows) k (firstAfter k rows firstPasses)
+      (followAfter k rows start eof (firstAfter k rows firstPasses) followPasses) entries)
+    (fuel : Nat) (input : List T) (trace : List Nat) :
+    parseTrace (fromRows start eof rows) k (lookup entries) fuel [.ref start] input = some trace ↔
+      Derives (fromRows start eof rows) [.ref start] input trace ∧
+        input.length + trace.length ≤ fuel :=
+  parse_exact (sweep_closed start eof rows k firstPasses followPasses stableFirst stableFollow)
+    disjoint (lookup_complete rep) fuel input trace
+
+#print axioms verified_parser
+#print axioms parse_sound
+#print axioms parse_exact
 #print axioms sweep_closed
 #print axioms verified_trace
 #print axioms concat_prefix

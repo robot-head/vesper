@@ -130,14 +130,69 @@ pub struct Grammar {
 type Words = BTreeSet<Lookahead>;
 type Prefixes = BTreeMap<&'static str, Words>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Decision<'a> {
+    index: usize,
+    production: &'a Production,
+}
+
 /// A prediction table checked against every production of its grammar.
 #[derive(Debug)]
-pub struct Predictions<'a>(BTreeMap<&'static str, BTreeMap<Lookahead, &'a Production>>);
+pub struct Predictions<'a> {
+    start: &'static str,
+    rows: BTreeMap<&'static str, BTreeMap<Lookahead, Decision<'a>>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TraceError {
+    Rejected,
+    /// The budget ended before the parser reached a decision.
+    Exhausted,
+}
 
 impl<'a> Predictions<'a> {
     /// Select by grammar token classes, including EOF on a short final prefix.
     pub fn select(&self, lhs: &str, prefix: &[&str]) -> Option<&'a Production> {
-        self.0.get(lhs)?.get(prefix).copied()
+        Some(self.rows.get(lhs)?.get(prefix)?.production)
+    }
+
+    /// Return the zero-based alternative at each leftmost expansion.
+    /// Charge one step per expansion or consumed terminal. EOF extends
+    /// lookahead only and is never implicitly consumed as a terminal.
+    pub fn parse_trace(
+        &self,
+        mut tokens: &[&str],
+        mut budget: usize,
+    ) -> Result<Vec<usize>, TraceError> {
+        let mut stack = vec![Symbol::NonTerminal(self.start)];
+        let mut trace = Vec::new();
+        while let Some(symbol) = stack.pop() {
+            budget = budget.checked_sub(1).ok_or(TraceError::Exhausted)?;
+            match symbol {
+                Symbol::Terminal(expected) => {
+                    tokens = tokens
+                        .strip_prefix(&[expected])
+                        .ok_or(TraceError::Rejected)?;
+                }
+                Symbol::NonTerminal(name) => {
+                    let mut prefix = [EOF_TERMINAL; LOOKAHEAD_K];
+                    let count = tokens.len().min(LOOKAHEAD_K);
+                    prefix[..count].copy_from_slice(&tokens[..count]);
+                    let key = &prefix[..(count + 1).min(LOOKAHEAD_K)];
+                    let choice = self
+                        .rows
+                        .get(name)
+                        .and_then(|row| row.get(key))
+                        .ok_or(TraceError::Rejected)?;
+                    trace.push(choice.index);
+                    stack.extend(choice.production.rhs.iter().rev().cloned());
+                }
+            }
+        }
+        tokens
+            .is_empty()
+            .then_some(trace)
+            .ok_or(TraceError::Rejected)
     }
 }
 
@@ -180,7 +235,8 @@ fn replay<'a>(
     {
         return None;
     }
-    let mut rows = Predictions(BTreeMap::new());
+    let mut rows = BTreeMap::new();
+    let mut counts = BTreeMap::new();
     for prod in &grammar.productions {
         let mut body = Words::from([Lookahead::epsilon()]);
         let mut context = follow.get(prod.lhs)?.clone();
@@ -204,14 +260,23 @@ fn replay<'a>(
         if context.is_empty() || !body.is_subset(first.get(prod.lhs)?) {
             return None;
         }
-        let row = rows.0.entry(prod.lhs).or_default();
+        let row = rows.entry(prod.lhs).or_insert_with(BTreeMap::new);
+        let index = counts.entry(prod.lhs).or_default();
+        let decision = Decision {
+            index: *index,
+            production: prod,
+        };
+        *index += 1;
         for key in context {
-            if row.insert(key, prod).is_some() {
+            if row.insert(key, decision).is_some() {
                 return None;
             }
         }
     }
-    Some(rows)
+    Some(Predictions {
+        start: grammar.start,
+        rows,
+    })
 }
 
 impl Grammar {
@@ -222,22 +287,23 @@ impl Grammar {
 
     /// Verifies that the grammar is well-formed and unambiguously LL(2).
     pub fn verify_ll2(&self) -> Ll2Report {
-        self.analyze(|_, _| {}).0
+        self.analyze(|_, _, _| {}).0
     }
 
     /// Recheck FIRST and FOLLOW closure and each alternative's exact
     /// prediction set before making parser decisions available to clients.
     pub fn checked_predictions(&self) -> Option<Predictions<'_>> {
-        let mut forward = Predictions(BTreeMap::new());
-        let (report, first, follow) = self.analyze(|production, set| {
-            let row = forward.0.entry(production.lhs).or_default();
-            row.extend(set.iter().cloned().map(|word| (word, production)));
+        let mut forward = BTreeMap::new();
+        let (report, first, follow) = self.analyze(|index, production, set| {
+            let row = forward.entry(production.lhs).or_insert_with(BTreeMap::new);
+            let choice = Decision { index, production };
+            row.extend(set.iter().cloned().map(|word| (word, choice)));
         });
         if !report.is_valid_ll2() {
             return None;
         }
         let replayed = replay(self, &first, &follow)?;
-        (forward.0 == replayed.0).then_some(replayed)
+        (forward == replayed.rows).then_some(replayed)
     }
 
     // Expose the actual prediction sets to the parser correspondence tests.
@@ -245,7 +311,7 @@ impl Grammar {
     // or bounded terminal sequences. Stopping early can hide a conflict.
     fn analyze<'a>(
         &'a self,
-        mut predict: impl FnMut(&'a Production, &Words),
+        mut predict: impl FnMut(usize, &'a Production, &Words),
     ) -> (Ll2Report, Prefixes, Prefixes) {
         let defined = self.nonterminals();
 
@@ -373,10 +439,11 @@ impl Grammar {
             let nt_follow = follow.get(nt).cloned().unwrap_or_default();
             let predict_sets: Vec<BTreeSet<Lookahead>> = alts
                 .iter()
-                .map(|prod| {
+                .enumerate()
+                .map(|(index, prod)| {
                     let rhs_first = first_of_seq(&prod.rhs, &first, LOOKAHEAD_K);
                     let set = concat_sets(&rhs_first, &nt_follow, LOOKAHEAD_K);
-                    predict(prod, &set);
+                    predict(index, prod, &set);
                     set
                 })
                 .collect();
@@ -1956,6 +2023,52 @@ mod tests {
         );
         assert!(choices.select("Prefix", &[]).is_none());
         assert!(choices.select("Missing", &[EOF_TERMINAL]).is_none());
+        for (tokens, expected) in [
+            (&[][..], [0, 0, 0, 0]),
+            (&["a"], [0, 0, 1, 0]),
+            (&["b"], [0, 0, 0, 1]),
+            (&["a", "b"], [0, 0, 1, 1]),
+        ] {
+            let cost = tokens.len() + expected.len();
+            assert_eq!(choices.parse_trace(tokens, cost), Ok(expected.to_vec()));
+            assert_eq!(
+                choices.parse_trace(tokens, cost - 1),
+                Err(TraceError::Exhausted)
+            );
+        }
+        for tokens in [
+            &["b", "a"][..],
+            &["a", "b", "b"],
+            &[EOF_TERMINAL],
+            &["a", EOF_TERMINAL],
+        ] {
+            assert_eq!(
+                choices.parse_trace(tokens, usize::MAX),
+                Err(TraceError::Rejected)
+            );
+        }
+    }
+
+    #[test]
+    fn complete_module_trace_matches_alternatives_in_declaration_order() {
+        let grammar = normative_ll2_grammar();
+        let table = grammar.checked_predictions().unwrap();
+        let tokens = ["test", "{", "test", "{", "}", "}"];
+        // Module, ModuleItem, TestBlock, then the nested module and three empty Modules.
+        let expected = vec![0, 0, 0, 0, 0, 0, 1, 1, 1];
+        let budget = tokens.len() + expected.len();
+        assert_eq!(table.parse_trace(&tokens, budget), Ok(expected));
+        assert_eq!(table.parse_trace(&[], 0), Err(TraceError::Exhausted));
+        for invalid in [
+            &tokens[..tokens.len() - 1],
+            &["test", "{", "}", "}"],
+            &["test", "{", ")", "}"],
+        ] {
+            assert_eq!(
+                table.parse_trace(invalid, budget),
+                Err(TraceError::Rejected)
+            );
+        }
     }
 
     #[test]
@@ -1964,7 +2077,7 @@ mod tests {
             start: "S",
             productions: vec![p("S", vec![n("A"), t("b"), t("c")]), p("A", vec![t("a")])],
         };
-        let (_, first, follow) = grammar.analyze(|_, _| {});
+        let (_, first, follow) = grammar.analyze(|_, _, _| {});
         let table = replay(&grammar, &first, &follow).unwrap();
         assert!(table.select("A", &["a", "b"]).is_some());
         let mut missing = first.clone();
@@ -1987,7 +2100,7 @@ mod tests {
                 p("A", vec![t("x")]),
             ],
         };
-        let (report, first, follow) = grammar.analyze(|_, _| {});
+        let (report, first, follow) = grammar.analyze(|_, _, _| {});
         assert_eq!(report.conflicts[0].overlap, [Lookahead(vec!["x", "x"])]);
         assert!(replay(&grammar, &first, &follow).is_none());
         assert!(grammar.checked_predictions().is_none());
