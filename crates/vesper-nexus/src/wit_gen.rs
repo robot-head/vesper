@@ -39,6 +39,30 @@ use wit_parser::{
     WorldItem, WorldKey,
 };
 
+/// Generate Wasmtime host bindings from the same WIT declarations.
+#[cfg(not(target_arch = "wasm32"))]
+pub use crate::binding::wit_rust;
+/// Generate Vesper declarations with the bounded native WIT reader.
+/// Pass an empty world name to select the only world in a package.
+#[cfg(not(target_arch = "wasm32"))]
+pub use crate::binding::wit_vesper;
+/// Resolve one WIT source and return the selected world name and both
+/// generated texts in one native call. The returned object owns the
+/// bytes exposed by its `as_ref()` view.
+#[cfg(not(target_arch = "wasm32"))]
+pub use crate::binding::{GeneratedWit, wit_bindings};
+
+/// A source, token, declaration, nesting or output limit was reached.
+pub const WIT_TOO_LARGE: u64 = 1;
+/// A declaration was malformed or a referenced name was missing.
+pub const WIT_PARSE: u64 = 2;
+/// No unique world matched the selector.
+pub const WIT_WORLD: u64 = 3;
+/// This declaration cannot be lowered to a Vesper capability.
+pub const WIT_UNSUPPORTED: u64 = 4;
+/// Multiple declarations would produce the same name.
+pub const WIT_COLLISION: u64 = 5;
+
 /// Largest WIT source [`generate`] accepts.
 pub const MAX_WIT_BYTES: usize = 1 << 20;
 
