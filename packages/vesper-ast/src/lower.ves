@@ -71,7 +71,7 @@ use @vesper/front::parse::{
     token_index
 };
 use @vesper/front::lex::{lex_sugar_with_limits};
-use @vesper/front::tree::{NodeKind};
+use @vesper/front::tree::{Event, NodeKind};
 use @vesper/front::kinds::{
     k_upper, k_lower, k_float, k_int, k_string, k_struct, k_enum, k_effect, k_impl, k_fn, k_let,
     k_copy, k_affine, k_linear, k_eff, k_in, k_inout, k_sink, k_escrow, k_reap, k_self_kw, k_handle,
@@ -343,7 +343,7 @@ fn sync(inout l: L, i: u64) {
             },
         };
         l.evc = inc(l.evc);
-        if e < 2147483648 {
+        if e < Event::NodeStartBase {
             let t = w(e);
             if t == i {
                 return;
@@ -382,6 +382,17 @@ fn expect(inout l: L, k: u8) {
     eat(inout l, k);
 }
 
+// Record the last event position for each token before lowering begins.
+fn index_events(inout l: L) {
+    l.evpos.resize(l.p.ntok, 0);
+    for e in 0..l.p.ev.len() {
+        let v = u32_at(in l.p.ev, e);
+        if v < Event::NodeStartBase {
+            l.evpos.try_set(w(v), n32(e));
+        }
+    }
+}
+
 // Whether the `[` at the cursor opens an index (the CST holds an EXPR node
 // or `..` after it) rather than generic arguments.
 fn index_ahead(in l: L) -> bool {
@@ -392,11 +403,11 @@ fn index_ahead(in l: L) -> bool {
             Option::Some(v) => v,
             Option::None => return false,
         };
-        if v == 4294967295 {
+        if v == Event::NodeFinish {
             return false;
         }
-        if v >= 2147483648 {
-            return v == 2147483850;
+        if v >= Event::NodeStartBase {
+            return v == Event::NodeStartBase +% NodeKind::Expr;
         }
         let k = tk(in l, w(v));
         if !trivia_kind(k) {
@@ -7698,6 +7709,11 @@ test {
             && call_shape(in "fn test_case() { Box[Box[T]] /* gap */ ::make[U](x); }", EX_NAME, 2)
             && call_shape(in "fn test_case() { Box[Box[T]](x); }", EX_NAME, 1)
             && call_shape(in "fn test_case() { Box[k](x); }", EX_INDEX, 0)
+            && call_shape(in "fn test_case() { f[..](x); }", EX_INDEX, 0)
+            && call_shape(in "fn test_case() { f[ /* gap */ ..k](x); }", EX_INDEX, 0)
+            && call_shape(in "fn test_case() { f[k..](x); }", EX_INDEX, 0)
+            && call_shape(in "fn test_case() { f[k..j](x); }", EX_INDEX, 0)
+            && call_shape(in "fn test_case() { f[ /* type */ Box[T]](x); }", EX_NAME, 1)
     }
 
     fn test_reap_and_escrow_lower_without_losing_the_pass() -> bool {
@@ -8102,14 +8118,7 @@ fn run(inout l: L) {
         let s = intern_text(inout l, a, b);
         l.symmap.try_set(inc(k), wrapping_add(s, 1));
     }
-    // Token event positions, for `index_ahead`.
-    l.evpos.resize(l.p.ntok, 0);
-    for e in 0..l.p.ev.len() {
-        let v = u32_at(in l.p.ev, e);
-        if v < 2147483648 {
-            l.evpos.try_set(w(v), n32(e));
-        }
-    }
+    index_events(inout l);
     // `contextual_item_names`: `fn break` and friends stay names.
     let mut prev_fn = false;
     let mut depth: u64 = 0;
@@ -8203,10 +8212,10 @@ pub fn node_ahead(in l: L, kind: u32) -> bool {
             Option::Some(v) => v,
             Option::None => return false,
         };
-        if v == 4294967295 {
+        if v == Event::NodeFinish {
             // A node closing.
-        } else if v >= 2147483648 {
-            if wrapping_sub(v, 2147483648) == kind {
+        } else if v >= Event::NodeStartBase {
+            if v -% Event::NodeStartBase == kind {
                 return true;
             }
         } else if !trivia_kind(tk(in l, w(v))) {
@@ -8230,15 +8239,15 @@ fn skip_node(inout l: L, kind: u32) {
             },
         };
         e = inc(e);
-        if v == 4294967295 {
+        if v == Event::NodeFinish {
             if depth > 0 {
-                depth = wrapping_sub(depth, 1);
+                depth = depth -% 1;
                 if depth == 0 {
                     break;
                 }
             }
-        } else if v >= 2147483648 {
-            if depth > 0 || wrapping_sub(v, 2147483648) == kind {
+        } else if v >= Event::NodeStartBase {
+            if depth > 0 || v -% Event::NodeStartBase == kind {
                 depth = inc(depth);
             }
         } else if depth > 0 && !trivia_kind(tk(in l, w(v))) {

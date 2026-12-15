@@ -732,6 +732,35 @@ aspect manuscript test
 aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER
 ```
 
+## Chapter 1 index events (#7802)
+
+**Owner review required for all manuscript and evidence changes.**
+The lowerer uses the parser's `Event` and `NodeKind` constants, and its
+token-to-event loop now has the name `index_events`. The generated
+position table stores the last token occurrence. `indexed_ahead`
+connects table construction and search to the suffix after that event
+when its position fits in 32 bits. `reads_index_iff` characterizes the
+first visible event. Expression starts and range operators give a
+positive result. Finish markers, other nodes and exhausted streams do
+not. `marker_choice` checks the emitted node writers. For a visible
+opening bracket, `bracket_stream` proves the path from parser consumption
+through both forms of the lowerer's decision for arbitrary prior events
+and any suffix that does not repeat the bracket token. It requires
+fewer than `2^31` token rows and `2^32` events. Proving the entire
+parser generates the appropriate suffix on each branch remains open.
+
+Stage 2 CLI 148 emitted identical optimized and unoptimized definitions
+and reports in a scratch snapshot. Negative controls rejected changed
+marker and index users, missing fuel companions and changed loop edges.
+Focused Lean 4.35.0 kernel replay checked 17 claims, 72 required
+dependencies and 13,156 declarations with no macro markers. The only
+axioms were `propext`, `Classical.choice` and `Quot.sound`. The fresh
+seed-built Stage 2 test passed all 44 cases, adding four range forms
+and a type argument after trivia. Formatting was unchanged. The partial
+Stage 2 lint report had zero denied findings and 92 warnings, down from
+95. Reproduce these checks with the commands under associated-member
+dispatch above, including the integrated manuscript gate.
+
 ## Chapter 1 grammar certificate decoding (#7802)
 
 **Owner review required for all manuscript and evidence changes.**
