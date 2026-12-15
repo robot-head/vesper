@@ -660,12 +660,56 @@ def _fission_run(ctx, repository, runtime, target, artifact, runner = []):
     _run(ctx, repository, args + _fission_deps(ctx, root) + _fission_deps(ctx, runtime + "/debug"))
     _run(ctx, repository, runner + [out])
 
+FISSION_VIEWS = "tests/fixtures/lean_extract/escrow_views.ves"
+_VIEW_RESULT = "42"
+_VIEW_DIAGNOSTIC = "[E0301]"
+_VIEW_CONFLICT = "is frozen by escrow ticket"
+_VIEW_CUSTODY = "escrow needs an owned portable place"
+
+def _fission_views(ctx, repository, cli, root):
+    # Exercise the diagnostic and executable frontends against the same loan.
+    fixture = ctx.std.fs.read_to_string(repository + "/" + FISSION_VIEWS)
+    poll = "let value = Checkpoint::poll();"
+    receipt = "let receipt = claim(sink ticket, escrow page[0..1]);"
+    read = "let observed = view.try_get(0).unwrap_or(Page { id: 0 });"
+    borrow = "let view = page.as_slice();"
+    for token in [poll, receipt, read, borrow]:
+        _require(len(fixture.split(token)) == 2, "expected one escrow fixture site " + token)
+    before = fixture.replace(read, "").replace(poll, read + "\n" + poll)
+    separate = "let mut other = ChunkSeq::new[Page](); other.push(Page { id: 7 }); let view = other.as_slice();"
+    cases = [
+        ("claimed", fixture, None),
+        ("separate", before.replace(borrow, separate), None),
+        ("shadow", before.replace(borrow, borrow + "\n" + separate), None),
+        ("before", before, _VIEW_CONFLICT),
+        ("after", fixture.replace(read, "").replace(receipt, read + "\n" + receipt), _VIEW_CONFLICT),
+        ("read", before.replace(borrow, "").replace("view.try_get", "page.try_get"), _VIEW_CONFLICT),
+        ("write", fixture.replace(borrow, "").replace(read, read.replace("view.", "page.")).replace(poll, "page.push(Page { id: 9 });\n" + poll), _VIEW_CONFLICT),
+        ("custody", fixture.replace("escrow page[0..1]", "escrow view[0..1]"), _VIEW_CUSTODY),
+    ]
+    src = root + "/src/main.ves"
+    for label, source, error in cases:
+        ctx.std.fs.write(src, source)
+        obj = root + "/views-" + label + ".o"
+        emit = ["emit", "--emit", "object", "--target", _STATE_TARGET, root, "-o", obj]
+        if error == None:
+            _require(_run(ctx, repository, cli + ["run", src]).strip() == _VIEW_RESULT, "wrong result for " + label)
+            _run(ctx, repository, cli + emit)
+            _require(ctx.std.fs.exists(obj), "no object for " + label)
+        else:
+            for argv in [["check", src], emit]:
+                child = _command(ctx, repository, cli + argv, {}).stdin("null").stdout("piped").stderr("piped").spawn().wait_with_output()
+                output = child.stderr + child.stdout
+                _require(exit_code(child.status) != 0 and _VIEW_DIAGNOSTIC in output and error in output, "wrong escrow diagnostic for " + label + ": " + output)
+            _require(not ctx.std.fs.exists(obj), "rejected escrow produced an object for " + label)
+
 def fission_exports(ctx, repository, compiler, destination, wasmtime = None):
     root = destination + "/fission"
     ctx.std.fs.create_dir_all(root + "/src")
     ctx.std.fs.write(root + "/Loom.toml", _STATE_MANIFEST)
-    ctx.std.fs.copy(repository + "/" + FISSION_SOURCE, root + "/src/main.ves")
     cli = [wasmtime, "run", "--dir", ".", "--dir", root, compiler] if wasmtime else [compiler]
+    _fission_views(ctx, repository, cli, root)
+    ctx.std.fs.copy(repository + "/" + FISSION_SOURCE, root + "/src/main.ves")
     runtime = ctx.std.env.var("VESPER_FIBER_ARTIFACTS")
     emulator = ctx.std.env.var("QEMU_AARCH64")
     arm = root + "/" + _STATE_TARGET + ".o"
