@@ -438,6 +438,43 @@ impl<D: CrashMedium> QuarrySink<D> {
         record: &CommitRecord,
         outputs: &[(u64, ZSet)],
     ) -> Result<RecordId, Error> {
+        if cfg!(feature = "vesper-quarry-txn") {
+            use crate::port::binding::{self, SinkWrite};
+            let mut cursor = binding::sk_begin();
+            let mut bytes = Vec::new();
+            loop {
+                let (epoch, width, cells) = outputs
+                    .get(cursor.delta as usize)
+                    .map_or((0, 0, &[][..]), |(epoch, delta)| {
+                        (*epoch, delta.width as u64, delta.cells.as_slice())
+                    });
+                let action = binding::sk_write(
+                    &mut cursor,
+                    outputs.len() as u64,
+                    at.is_some(),
+                    epoch,
+                    width,
+                    cells,
+                    MAX_VALUE as u64,
+                    &mut bytes,
+                )
+                .map_err(crate::port::sink_error)?;
+                match action {
+                    SinkWrite::Append => {
+                        db.insert(txn, &bytes).map_err(dberr)?;
+                        bytes.clear();
+                    }
+                    SinkWrite::ReplaceCommit => {
+                        let id = at.ok_or(Error::Storage("sink record"))?;
+                        db.update(txn, id, &encode_record(record)).map_err(dberr)?;
+                        return Ok(id);
+                    }
+                    SinkWrite::InsertCommit => {
+                        return db.insert(txn, &encode_record(record)).map_err(dberr);
+                    }
+                }
+            }
+        }
         for (epoch, delta) in outputs {
             db.insert(txn, &encode_epoch(*epoch, delta.width)?)
                 .map_err(dberr)?;
@@ -594,6 +631,78 @@ fn scan_candidate<I: Copy>(rows: &[(I, Vec<u8>)], limits: Limits) -> Result<Reco
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transaction_writes_match_epoch_and_row_order() {
+        use crate::port::binding::{self, SinkWrite};
+        for replace in [false, true] {
+            for width in 0..=12 {
+                for rows in 0..=16 {
+                    let mut cursor = binding::sk_begin();
+                    let mut bytes = Vec::new();
+                    let mut cells = Vec::new();
+                    let mut expected = vec![encode_epoch_ref(1, width).unwrap()];
+                    for row in 0..rows {
+                        let data = vec![row; width];
+                        let weight = -1 - row;
+                        expected.push(encode_output_ref(1, &data, weight).unwrap());
+                        cells.extend(data);
+                        cells.push(weight);
+                    }
+                    for entry in expected {
+                        assert_eq!(
+                            binding::sk_write(
+                                &mut cursor,
+                                1,
+                                replace,
+                                1,
+                                width as u64,
+                                &cells,
+                                MAX_VALUE as u64,
+                                &mut bytes
+                            ),
+                            Ok(SinkWrite::Append)
+                        );
+                        assert_eq!(bytes, entry);
+                        bytes.clear();
+                    }
+                    assert_eq!(cursor.delta, 1);
+                    let final_write = if replace {
+                        SinkWrite::ReplaceCommit
+                    } else {
+                        SinkWrite::InsertCommit
+                    };
+                    assert_eq!(
+                        binding::sk_write(
+                            &mut cursor,
+                            1,
+                            replace,
+                            0,
+                            0,
+                            &[],
+                            MAX_VALUE as u64,
+                            &mut bytes
+                        ),
+                        Ok(final_write)
+                    );
+                    assert!(bytes.is_empty());
+                    assert!(
+                        binding::sk_write(
+                            &mut cursor,
+                            1,
+                            replace,
+                            0,
+                            0,
+                            &[],
+                            MAX_VALUE as u64,
+                            &mut bytes
+                        )
+                        .is_err()
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn recovery_matches_scan_order_and_error_precedence() {

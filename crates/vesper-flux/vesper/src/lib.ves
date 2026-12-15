@@ -1777,6 +1777,71 @@ pub copy enum SinkErr {
     Overflow
 }
 
+// One write per host call keeps the transaction bounded and preserves the
+// first database failure. Empty deltas still write their epoch marker.
+pub copy enum SinkWrite {
+    Append,
+    InsertCommit,
+    ReplaceCommit
+}
+
+pub copy struct SinkCursor {
+    pub delta: u64,
+    pub offset: u64,
+    pub marker: bool,
+    pub finished: bool
+}
+
+pub fn sk_begin() -> SinkCursor {
+    SinkCursor { delta: 0, offset: 0, marker: true, finished: false }
+}
+
+pub fn sk_write(
+    inout cursor: SinkCursor,
+    count: u64,
+    replace: bool,
+    epoch: u64,
+    width: u64,
+    in cells: Slice[i64],
+    max_value: u64,
+    inout bytes: ChunkSeq[u8]
+) -> SinkWrite eff [Fail[SinkErr]] {
+    if cursor.finished || cursor.delta > count {
+        Fail::raise(SinkErr::Record);
+    }
+    if cursor.delta == count {
+        cursor.finished = true;
+        bytes.clear();
+        return if replace {
+            SinkWrite::ReplaceCommit
+        } else {
+            SinkWrite::InsertCommit
+        };
+    }
+    if cursor.marker {
+        bytes = sink_encode_epoch(epoch, width);
+        cursor.marker = false;
+    } else {
+        let start = cursor.offset;
+        if start >= cells.len() || width >= cells.len() -% start {
+            Fail::raise(SinkErr::Output);
+        }
+        let end = start +% width;
+        let weight = match cells.try_get(end) {
+            Option::Some(w) => w,
+            Option::None => Fail::raise(SinkErr::Output),
+        };
+        bytes = sink_encode_output(epoch, in cells[start..end], weight, max_value);
+        cursor.offset = end +% 1;
+    }
+    if cursor.offset == cells.len() {
+        cursor.delta = cursor.delta +% 1;
+        cursor.offset = 0;
+        cursor.marker = true;
+    }
+    SinkWrite::Append
+}
+
 // Keep only epoch, record kind and width during a Quarry scan. The
 // database can return rows before their epoch or their commit record.
 pub struct SinkScan {
