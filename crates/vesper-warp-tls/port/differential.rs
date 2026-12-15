@@ -185,6 +185,131 @@ const RSA_TEST_KEY: &[u8] = include_bytes!(concat!(
 ));
 
 #[test]
+fn accepts_only_the_ip_or_dns_identity_authenticated_by_rustls() {
+    use vesper_warp_tls::{ClientSetup, QuicTls, ServerCids, rustls};
+    const SAN: &[u8] = include_bytes!("../tests/fixtures/ip-san.der");
+    let mut store = rustls::RootCertStore::empty();
+    store
+        .add(rustls::pki_types::CertificateDer::from(RSA_ROOT))
+        .unwrap();
+    let setup = ClientSetup::with_time(store, vec![ALPN.to_vec()], time(NOW_SECS)).unwrap();
+    let server = || {
+        QuicTls::server(
+            &server_setup_with(SAN, P384_TEST_KEY, ALPN),
+            &server_params(),
+            ServerCids {
+                original_dcid: ODCID,
+                client_scid: CLIENT_SCID,
+                retry_scid: None,
+            },
+        )
+        .unwrap()
+    };
+    for (name, expected) in [
+        ("127.0.0.1", true),
+        ("::1", true),
+        ("2001:db8::c000:201", true),
+        ("2001:DB8:0:0:0:0:C000:0201", true),
+        ("2001:db8::192.0.2.1", true),
+        ("warp.test", true),
+        ("WaRp.TeSt.", true),
+        ("127.0.0.2", false),
+        ("::ffff:127.0.0.1", false),
+        ("::", false),
+        // This string occurs only in a dNSName entry, never an iPAddress.
+        ("192.0.2.8", false),
+        ("wrong.test", false),
+    ] {
+        let mut oracle = Peer::new(
+            QuicTls::client(&setup, name, &client_params(), ODCID).unwrap(),
+            SERVER_SCID,
+        );
+        let mut peer = Peer::new(server(), CLIENT_SCID);
+        peer.receive(oracle.send()).unwrap();
+        assert_eq!(
+            oracle.receive(peer.send()).is_ok(),
+            expected,
+            "rustls {name}"
+        );
+        let (mut client, mut peer, flight) = exchange_server(name, Cipher::Aes128Gcm, server());
+        let observed = client.verified_server_flight(
+            &flight,
+            RSA_ROOT,
+            NOW_SECS,
+            SERVER_SCID,
+            ODCID,
+            false,
+            &[],
+        );
+        assert_eq!(observed.is_ok(), expected, "Vesper {name}");
+        if let Ok(reply) = observed {
+            peer.receive(vec![(Space::Handshake, 0, reply)]).unwrap();
+            assert!(peer.tls.is_handshake_confirmed());
+        } else {
+            assert_eq!(client.phase(), Phase::TlsClosed);
+        }
+        client.close();
+    }
+}
+
+#[test]
+fn client_identity_syntax_matches_rustls() {
+    use vesper_warp_tls::rustls::pki_types::ServerName;
+    let params = client_params().encode(Side::Client).unwrap();
+    for name in [
+        "",
+        ".",
+        "abc..def",
+        "a.",
+        "a..",
+        "a-.test",
+        "-warp.test",
+        "api_warp.test",
+        "10.255.0.001",
+        "00.1.2.3",
+        "256.1.2.3",
+        "127.1",
+        "1234",
+        "host.0xff",
+        "a.0xg",
+        "a.4",
+        "one.test.",
+        "127.0.0.1.",
+        "0.0.0.0",
+        "255.255.255.255",
+        "1:2:3:4:5:6:7:8",
+        "::",
+        "::1",
+        "::ffff:192.0.2.1",
+        "::ffff:192.0.2.256",
+        "1:2:3:4:5:6:127.0.0.1",
+        "1:2:3:4:5:6::127.0.0.1",
+        "127.0.0.1::",
+        "fe80::1%lo",
+        "::ffff:",
+        "[::1]",
+        "10000::1",
+        "1::2::3",
+        "1:::2",
+        "1:2:3:4:5:6:7:8::",
+        "::1:2:3:4:5:6:7:8",
+    ] {
+        let mut hello = vec![];
+        let attempted = port::QuicTls::client(name.as_bytes(), ALPN, &params, &mut hello);
+        assert_eq!(
+            attempted.is_ok(),
+            ServerName::try_from(name).is_ok(),
+            "{name}"
+        );
+        if let Ok(mut client) = attempted {
+            client.close();
+        } else {
+            assert!(hello.is_empty());
+        }
+    }
+}
+
+#[test]
 fn authenticates_rsa_pss_and_p384_server_flights_under_an_rsa_ca() {
     const P384: &[u8] = include_bytes!("../tests/fixtures/p384.der");
     for (cert, key) in [(RSA, RSA_TEST_KEY), (P384, P384_TEST_KEY)] {
