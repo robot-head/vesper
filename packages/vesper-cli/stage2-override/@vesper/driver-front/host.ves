@@ -16,6 +16,8 @@ use @vesper/ffi-rewrite::{
     decline_name
 };
 use @vesper/driver::cli::{cli_help};
+use @vesper/vsys::{parse_and_encode};
+use @vesper/vsys::lexer::{VsysError};
 use @vesper-std/env::{var_bytes};
 use @vesper-std/fmt::{fmt, write_u64};
 use @vesper-std/fs::{IoError, canonicalize_path, write_stderr, write_stdout};
@@ -2443,6 +2445,58 @@ fn session_vsys_sources(in s: HostSession) -> Option[ChunkSeq[ChunkSeq[u8]]] {
         texts.push(sink text);
     }
     Option::Some(texts)
+}
+
+// The handler word of a `Direct` library in the evaluator's library table
+// (`ffi_lowering::H_DIRECT`): `check` and `test` load them all that way.
+const LIBRARY_HANDLER_DIRECT: u64 = 0;
+const WORD_SHIFT_STEP: u32 = 8;
+const WORD_SHIFT_END: u32 = 64;
+
+fn encoded_library(in text: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    handle Fail[VsysError] in {
+        Option::Some(parse_and_encode(in text))
+    } with {
+        return v => v,
+        raise(_e, _k) => Option::None,
+    }
+}
+
+// `bytes` as a length word and its bytes packed little-endian into words.
+fn push_text_words(inout words: ChunkSeq[u64], in bytes: ChunkSeq[u8]) {
+    words.push(bytes.len());
+    let mut word: u64 = 0;
+    let mut shift: u32 = 0;
+    for byte in bytes.as_slice() {
+        word = word | wrapping_shl_u64(widen_u64(byte), shift);
+        shift = wrapping_add(shift, WORD_SHIFT_STEP);
+        if shift == WORD_SHIFT_END {
+            words.push(word);
+            word = 0;
+            shift = 0;
+        }
+    }
+    if shift != 0 {
+        words.push(word);
+    }
+}
+
+// The library table the evaluator's host reads (`jit_imports`): the count,
+// then each library's handler and its descriptor's canonical bytes. None when
+// the package has no `.vsys` libraries or one does not parse.
+pub fn dh_vsys_libraries(in s: HostSession) -> Option[ChunkSeq[u64]] {
+    let texts = session_vsys_sources(in s)?;
+    if texts.len() == 0 {
+        return Option::None;
+    }
+    let mut words = ChunkSeq::new[u64]();
+    words.push(texts.len());
+    for text in texts.as_slice() {
+        let encoded = encoded_library(in text.as_slice())?;
+        words.push(LIBRARY_HANDLER_DIRECT);
+        push_text_words(inout words, in encoded);
+    }
+    Option::Some(words)
 }
 
 fn vsys_ast_for(in s: HostSession, inout retry: bool) -> Option[Ast] {
