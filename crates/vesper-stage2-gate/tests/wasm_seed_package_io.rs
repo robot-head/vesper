@@ -308,6 +308,171 @@ fn tracked_containers_and_overwrites_preserve_obligations() {
 }
 
 #[test]
+fn linear_field_floor_requires_consuming_the_aggregate() {
+    const PROGRAM: &str = r#"
+copy struct Container { ticket: Ticket }
+copy struct Ticket { n: u64 @@ linear }
+pub fn main() -> u64 {
+    let t = Ticket { n: 42 };
+    BODY
+}
+"#;
+    with_large_stack(|| {
+        for (stem, body, code) in [
+            ("floor-drop", "42", "E0302"),
+            ("floor-read", "t.n", "E0302"),
+            (
+                "floor-wrapper",
+                "let _ = Container { ticket: t }; 42",
+                "E0302",
+            ),
+            ("floor-reuse", "let Ticket { n } = t; t.n", "E0303"),
+        ] {
+            let source = PROGRAM.replace("BODY", body);
+            let error = build(stem, &manifest(stem, &[], &[]), &source)
+                .err()
+                .unwrap_or_else(|| panic!("{stem}: ignored an explicit field floor"));
+            assert!(error.contains(code), "{stem}: {error}");
+        }
+        let source = PROGRAM.replace("BODY", "let Ticket { n } = t; let _ = n; n");
+        let component = build_std("floor-open", &[], &source);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
+fn linear_field_moves_account_for_the_remaining_places() {
+    const PROGRAM: &str = r#"
+linear struct Ticket { n: u64 }
+struct Pair { left: Ticket, right: Ticket }
+struct Bag { pair: Pair, tag: u64 }
+fn redeem(sink ticket: Ticket) -> u64 { let Ticket { n } = ticket; n }
+fn unpack(sink p: Pair) -> u64 {
+    let Pair { left, right } = p;
+    redeem(sink left) +% redeem(sink right)
+}
+pub fn main() -> u64 {
+    let bag = Bag { pair: Pair { left: Ticket { n: 20 }, right: Ticket { n: 21 } }, tag: 1 };
+    BODY
+}
+"#;
+    with_large_stack(|| {
+        for (stem, body, code) in [
+            ("lost-sibling", "redeem(sink bag.pair.left)", "E0302"),
+            (
+                "lost-short-circuit",
+                "let _ = bag.tag == 0 && redeem(sink bag.pair.left) == 20; redeem(sink bag.pair.right)",
+                "E0309",
+            ),
+            (
+                "reuse-field",
+                "redeem(sink bag.pair.left) +% redeem(sink bag.pair.left)",
+                "E0303",
+            ),
+            (
+                "reuse-root",
+                "redeem(sink bag.pair.left) +% unpack(sink bag.pair)",
+                "E0303",
+            ),
+            (
+                "read-moved",
+                "redeem(sink bag.pair.left) +% bag.pair.left.n",
+                "E0303",
+            ),
+            (
+                "different-paths",
+                "if bag.tag == 1 { redeem(sink bag.pair.left) } else { redeem(sink bag.pair.right) }",
+                "E0309",
+            ),
+        ] {
+            let source = PROGRAM.replace("BODY", body);
+            let error = build(stem, &manifest(stem, &[], &[]), &source)
+                .err()
+                .unwrap_or_else(|| panic!("{stem}: accepted invalid field move"));
+            assert!(error.contains(code), "{stem}: {error}");
+        }
+        for (stem, body) in [
+            (
+                "move-siblings",
+                "redeem(sink bag.pair.left) +% redeem(sink bag.pair.right) +% bag.tag",
+            ),
+            ("move-parent", "unpack(sink bag.pair) +% bag.tag"),
+            (
+                "move-both-orders",
+                "let n = if bag.tag == 1 { redeem(sink bag.pair.left) +% redeem(sink bag.pair.right) } else { redeem(sink bag.pair.right) +% redeem(sink bag.pair.left) }; n +% bag.tag",
+            ),
+            (
+                "same-paths",
+                "let n = if bag.tag == 1 { redeem(sink bag.pair.left) } else { redeem(sink bag.pair.left) }; n +% redeem(sink bag.pair.right) +% bag.tag",
+            ),
+        ] {
+            let component = build_std(stem, &[], &PROGRAM.replace("BODY", body));
+            assert_eq!(
+                run(&component, &Ctx::default()).unwrap(),
+                PROBE_OK,
+                "{stem}"
+            );
+        }
+    });
+}
+
+#[test]
+fn closure_creation_transfers_linear_ownership_once() {
+    const PROGRAM: &str = r#"
+linear struct Ticket { n: u64 }
+fn redeem(sink ticket: Ticket) -> u64 { let Ticket { n } = ticket; n }
+fn once(sink f: linear fn() -> u64) -> u64 { f() }
+pub fn main() -> u64 {
+    let ticket = Ticket { n: 42 };
+    BODY
+}
+"#;
+    with_large_stack(|| {
+        for (stem, body, code) in [
+            (
+                "capture-reuse",
+                "once(|| redeem(sink ticket)) +% redeem(sink ticket)",
+                "E0303",
+            ),
+            ("capture-drop", "once(|| ticket.n)", "E0302"),
+            (
+                "capture-double",
+                "once(|| redeem(sink ticket) +% redeem(sink ticket))",
+                "E0303",
+            ),
+            (
+                "capture-shadow",
+                "once(|| { let ticket = Ticket { n: 42 }; redeem(sink ticket) })",
+                "E0302",
+            ),
+            (
+                "capture-branch",
+                "once(|| { if ticket.n == 42 { redeem(sink ticket) } else { 0 } })",
+                "E0309",
+            ),
+        ] {
+            let source = PROGRAM.replace("BODY", body);
+            let error = build(stem, &manifest(stem, &[], &[]), &source)
+                .err()
+                .unwrap_or_else(|| panic!("{stem}: accepted invalid capture"));
+            assert!(error.contains(code), "{stem}: {error}");
+        }
+        for (stem, body) in [
+            ("capture-consumed", "once(|| redeem(sink ticket))"),
+            ("capture-return", "once(|| { return redeem(sink ticket); })"),
+            ("capture-nested", "once(|| once(|| redeem(sink ticket)))"),
+        ] {
+            let component = build_std(stem, &[], &PROGRAM.replace("BODY", body));
+            assert_eq!(
+                run(&component, &Ctx::default()).unwrap(),
+                PROBE_OK,
+                "{stem}"
+            );
+        }
+    });
+}
+
+#[test]
 fn nested_projections_through_an_inferred_callback() {
     const SOURCE: &str = r#"
 copy struct Counters {
@@ -357,6 +522,49 @@ pub fn main() -> u64 {
         let stem = "nested-overlap";
         let error = build(stem, &manifest(stem, &[], &[]), &overlap).unwrap_err();
         assert!(error.contains("E0301"), "{error}");
+    });
+}
+
+#[test]
+fn fail_effect_calls_preserve_the_enclosing_obligations() {
+    const SOURCE: &str = r#"
+linear struct Ticket { n: u64 }
+fn redeem(sink ticket: Ticket) -> u64 { let Ticket { n } = ticket; n }
+fn fault(error: i64) -> u64 eff [Fail[i64]] { Fail::raise(error) }
+pub fn main() -> u64 {
+    let ticket = Ticket { n: 42 };
+    let result: u64 = handle Fail[i64] in {
+        fault(1)
+    } with {
+        return value => value,
+        raise(err, _) => 0,
+    };
+    redeem(sink ticket) +% result
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("fail-borrow", &[], SOURCE);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        let skipped = SOURCE
+            .replace("redeem(sink ticket) +% result", "result")
+            .replace("fault(1)", "let x = fault(1); redeem(sink ticket) +% x");
+        let local = skipped
+            .replace("let ticket = Ticket { n: 42 };", "")
+            .replace("let x =", "let ticket = Ticket { n: 42 }; let x =");
+        let raised = local.replace(
+            "let x = fault(1); redeem(sink ticket) +% x",
+            "let error: i64 = 1; Fail::raise(error)",
+        );
+        for (stem, source, code) in [
+            ("fail-skips-move", skipped, "E0309"),
+            ("fail-orphan", local, "E0402"),
+            ("raise-orphan", raised, "E0402"),
+        ] {
+            let error = build(stem, &manifest(stem, &[], &[]), &source)
+                .err()
+                .unwrap_or_else(|| panic!("{stem}: accepted abandoned linear binding"));
+            assert!(error.contains(code), "{stem}: {error}");
+        }
     });
 }
 
@@ -7225,4 +7433,175 @@ fn stage2_runs_effect_polymorphic_generators_over_copy_callbacks() {
             );
         });
     }
+}
+
+const FIELD_MODE_ERROR: &str = "E0105";
+
+#[test]
+fn stage2_field_floors_survive_aliases_and_combined_qualifiers() {
+    const STEM: &str = "field-floors";
+    with_large_stack(|| {
+        for declaration in [
+            "linear struct Ticket { id: u64 } copy struct Lost { item: Ticket @@ copy }",
+            "linear struct Ticket { id: u64 } copy struct Lost { item: Ticket @@ copy + portable }",
+            "linear struct Ticket { id: u64 } type H = Ticket; copy enum Event { Empty, Data { item: H @@ affine } }",
+            "copy struct Bad[T] { item: T @@ copy }",
+            "linear + lifo struct G { id: u64 } type A = B; type B = G; linear struct W { g: A }",
+            "copy + pinned struct G { id: u64 } copy enum Payload { Empty, Data(G) } copy + portable struct W { g: Payload }",
+            "copy + pinned struct G { id: u64 } copy struct W { g: G @@ portable }",
+            "copy + contended struct G { id: u64 } copy struct W { g: G @@ uncontended }",
+            "copy + pinned struct G { id: u64 } copy struct Catch { value: Option[G @ portable] }",
+            "copy struct T { n: u64 @ pinned @@ portable }",
+        ] {
+            let src = format!("{declaration}\npub fn main() -> u64 {{ 42 }}");
+            let error = build(STEM, &manifest(STEM, &[], &[]), &src).unwrap_err();
+            assert!(error.contains(FIELD_MODE_ERROR), "{declaration}: {error}");
+        }
+        let good = r#"
+copy struct Count { n: u64 @@ copy + portable }
+struct Ticket { id: u64 }
+struct Receipt { item: Ticket @@ affine }
+copy struct Bounded[T: mod copy] { item: T @@ copy }
+copy + pinned struct G { id: u64 }
+copy struct W { g: G @@ pinned }
+pub fn main() -> u64 {
+    let a = Count { n: 40 };
+    let b = W { g: G { id: 2 } };
+    a.n +% b.g.id
+}
+"#;
+        let component = build_std(STEM, &[], good);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        let shadow = r#"
+linear + lifo struct G { id: u64 }
+type A[G] = Option[G];
+linear struct W { g: A[u64] }
+pub fn main() -> u64 { 42 }
+"#;
+        let component = build_std(STEM, &[], shadow);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
+fn stage2_package_fields_follow_renamed_owner_bounds() {
+    const STEM: &str = "package-field-modes";
+    const LIB: &str = r#"
+use self::payload::{Payload};
+type Local = Payload;
+copy + portable struct Wrapper { x: Local }
+pub fn main() -> u64 { 42 }
+"#;
+    with_large_stack(|| {
+        let dir = fresh(STEM);
+        write_probe(&dir.join("wrap"), &manifest(STEM, &[], &[]), LIB);
+        let path = dir.join("wrap/src/payload.ves");
+        std::fs::write(&path, "pub copy + pinned struct Payload { n: u64 }").unwrap();
+        let error = build_dir(&dir).unwrap_err();
+        assert!(error.contains(FIELD_MODE_ERROR), "{error}");
+        std::fs::write(path, "pub copy + portable struct Payload { n: u64 }").unwrap();
+        let component = build_dir(&dir).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
+fn stage2_checks_ghost_obligations_before_erasure() {
+    const GHOST: &str = "E1597";
+    with_large_stack(|| {
+        for (stem, declaration, body, code) in [
+            ("ghost-type", "", "let ghost x: u64 = true; 42", "E0200"),
+            ("ghost-name", "", "let ghost x: u64 = missing; 42", "E0201"),
+            ("ghost-leak", "", "let ghost x: u64 = 42; x", GHOST),
+            (
+                "ghost-branch",
+                "",
+                "let @0 x = true; if x { 42 } else { 0 }",
+                GHOST,
+            ),
+            (
+                "ghost-overflow",
+                "",
+                "let @0 x: u64 = 18446744073709551615 + 1; 42",
+                GHOST,
+            ),
+            ("ghost-partial", "", "let @0 x: u64 = 3 / 0; 42", GHOST),
+            (
+                "ghost-recursion",
+                "fn f() -> u64 { f() }",
+                "let @0 x = f(); 42",
+                GHOST,
+            ),
+            (
+                "ghost-linear-loss",
+                "@0 linear struct T { n: u64 }",
+                "let @0 t = T { n: 42 }; 42",
+                "E0302",
+            ),
+        ] {
+            let source = format!("{declaration}\npub fn main() -> u64 {{ {body} }}");
+            let error = build(stem, &manifest(stem, &[], &[]), &source).unwrap_err();
+            assert!(
+                error.contains("stage=typecheck") && error.contains(code),
+                "{stem}: {error}"
+            );
+        }
+    });
+}
+
+#[test]
+fn stage2_ghost_evidence_leaves_identical_executable_bytes() {
+    const STEM: &str = "ghost-evidence";
+    with_large_stack(|| {
+        let erased = build_std(STEM, &[], "pub fn main() -> u64 { 42 }");
+        assert_eq!(run(&erased, &Ctx::default()).unwrap(), PROBE_OK);
+        for source in [
+            "pub fn main() -> u64 { let ghost x: u64 = 999; 42 }",
+            "pub fn main() -> u64 { let @0 x: u64 = 18446744073709551615 +% 1; 42 }",
+            "fn f(x: u64) -> @0 u64 { x } pub fn main() -> u64 { let @0 x = f(0); 42 }",
+            "@0 linear struct T { n: u64 } pub fn main() -> u64 { let @0 t = T { n: 41 }; let @0 T { n } = t; 42 }",
+        ] {
+            let component = build_std(STEM, &[], source);
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+            assert!(
+                component == erased,
+                "ghost evidence changed code for {source}"
+            );
+        }
+    });
+}
+
+#[test]
+fn stage2_ghost_projection_uses_resolved_package_declarations() {
+    const STEM: &str = "package-ghosts";
+    const LIB: &str = r#"
+use self::proof::{T, value};
+pub fn main() -> u64 {
+    let t = T { x: 41, y: 42 };
+    value(@0 1, t.y)
+}
+"#;
+    const PROOF: &str = r#"
+pub copy struct T { pub ghost x: u64, pub y: u64 }
+pub fn value(@0 x: u64, y: u64) -> u64 { y }
+"#;
+    with_large_stack(|| {
+        let dir = fresh(STEM);
+        let package = dir.join("wrap");
+        write_probe(&package, &manifest(STEM, &[], &[]), LIB);
+        std::fs::write(package.join("src/proof.ves"), PROOF).unwrap();
+        let component = build_dir(&dir).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        for (source, code) in [
+            (LIB.replace("t.y", "t.x"), "E1597"),
+            (LIB.replace("value", "missing"), "E0111"),
+            (LIB.replace("@0 1", "@0 true"), "E0200"),
+        ] {
+            std::fs::write(package.join("src/lib.ves"), &source).unwrap();
+            let error = build_dir(&dir).unwrap_err();
+            assert!(error.contains(code), "{source}: {error}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    });
 }

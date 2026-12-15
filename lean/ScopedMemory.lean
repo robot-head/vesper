@@ -143,4 +143,89 @@ theorem split_access {facts : Facts} {value : Nat → Nat}
   apply separate_bytes _ left right
   exact Or.inl (Nat.add_le_add_left (Nat.mul_le_mul_right stride (path_order h p)) base)
 
+-- The compiler may retain a consequence reached by a different path on
+-- each incoming edge. Only the taken predecessor needs to hold at run time.
+def Common (incoming : List Facts) : Facts :=
+  fun i j => ∀ branch ∈ incoming, Path branch i j
+
+theorem common_order {incoming : List Facts} {value : Nat → Nat}
+    (entry : ∃ branch ∈ incoming, Holds branch value) : Holds (Common incoming) value := by
+  obtain ⟨branch, member, holds⟩ := entry
+  exact fun i j path => path_order holds (path branch member)
+
+variable {w : Nat}
+
+-- Each byte uses the target's actual modular multiply and adds. An
+-- exclusive upper bound may be exactly 2^w because it is never accessed.
+def address (base stride index byte : BitVec w) : BitVec w :=
+  base + index * stride + byte
+
+theorem address_exact (base stride index byte : BitVec w) :
+    (address base stride index byte).toNat =
+      base.toNat + index.toNat * stride.toNat + byte.toNat ↔
+      base.toNat + index.toNat * stride.toNat + byte.toNat < 2 ^ w := by
+  constructor
+  · intro exactAddr
+    rw [← exactAddr]
+    exact BitVec.isLt _
+  · intro fits
+    rw [address, BitVec.toNat_add, BitVec.toNat_add, BitVec.toNat_mul,
+      Nat.add_mod_mod, Nat.mod_add_mod, Nat.mod_eq_of_lt fits]
+
+-- The index and byte are the operands of an actual access, not the
+-- endpoints of a machine interval that may have wrapped.
+def InSlice (base stride : BitVec w) (lo hi : Nat) (op : Op) : Prop :=
+  ∃ index byte : BitVec w, lo ≤ index.toNat ∧ index.toNat < hi ∧
+    byte.toNat < stride.toNat ∧ op.address = (address base stride index byte).toNat
+
+theorem byte_covered {base stride : BitVec w} {lo hi : Nat} {op : Op}
+    (fits : base.toNat + hi * stride.toNat ≤ 2 ^ w)
+    (access : InSlice base stride lo hi op) :
+    Allows (slice base.toNat stride.toNat lo hi) op := by
+  obtain ⟨index, byte, lower, upper, offset, atByte⟩ := access
+  have low := Nat.mul_le_mul_right stride.toNat lower
+  have high := Nat.mul_le_mul_right stride.toNat (Nat.succ_le_of_lt upper)
+  rw [Nat.succ_mul] at high
+  rw [(address_exact ..).mpr (by omega)] at atByte
+  simp only [Allows, slice, atByte]
+  exact ⟨by omega, by omega, fun _ => trivial⟩
+
+theorem machine_serializable {base stride : BitVec w} {lo hi i j : Nat}
+    {incoming : List Facts} {value : Nat → Nat} {xs ys : List Op} {s t : State}
+    (entry : ∃ branch ∈ incoming, Holds branch value)
+    (cuts : Common incoming i j) (upper : value j ≤ hi)
+    (fits : base.toNat + hi * stride.toNat ≤ 2 ^ w)
+    (left : ∀ x ∈ xs, InSlice base stride lo (value i) x)
+    (right : ∀ y ∈ ys, InSlice base stride (value j) hi y)
+    (trace : Schedule xs ys s t) : t = run false ys (run true xs s) := by
+  have order := common_order entry i j cuts
+  have indices := Nat.mul_le_mul_right stride.toNat (Nat.le_trans order upper)
+  have fitsLeft : base.toNat + value i * stride.toNat ≤ 2 ^ w := by omega
+  apply serializable trace
+  intro x hx y hy
+  exact separate_bytes
+    (.inl (Nat.add_le_add_left (Nat.mul_le_mul_right stride.toNat order) base.toNat))
+    (byte_covered fitsLeft (left x hx)) (byte_covered fits (right y hy))
+
+-- A large enough stride-index product can alias distinct elements on
+-- every target with at least two address bits.
+theorem unbounded_alias (w : Nat) :
+    ∃ i j : BitVec (w + 2), i.toNat < j.toNat ∧ address 0 2 i 0 = address 0 2 j 0 := by
+  let j := BitVec.ofNat (w + 2) (2 ^ (w + 1))
+  have pos : 0 < 2 ^ (w + 1) := Nat.two_pow_pos _
+  have top : 2 ^ (w + 2) = 2 ^ (w + 1) * 2 := Nat.pow_succ _ _
+  have exactJ : j.toNat = 2 ^ (w + 1) := Nat.mod_eq_of_lt (by omega)
+  refine ⟨0, j, by simpa [exactJ] using pos, ?_⟩
+  apply BitVec.eq_of_toNat_eq
+  have two : (2 : BitVec (w + 2)).toNat = 2 := by
+    have prev : 2 ≤ 2 ^ (w + 1) := by
+      rw [Nat.pow_succ]
+      have := Nat.two_pow_pos w
+      omega
+    change 2 % 2 ^ (w + 2) = 2
+    exact Nat.mod_eq_of_lt (by omega)
+  simp only [address, BitVec.toNat_add, BitVec.toNat_mul, exactJ, two]
+  rw [← top]
+  simp
+
 end Vesper.ScopedMemory
