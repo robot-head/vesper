@@ -551,6 +551,87 @@ impl<'a> CoreStoreRef<'a> {
     }
 }
 
+/// Owned handle of a Vesper `KvInstance` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_nexus_KvInstance_drop`.
+pub struct KvInstance {
+    words: [u64; 48],
+}
+
+impl KvInstance {
+    /// # Safety
+    /// `words` must hold a `KvInstance` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 48];
+        owned.copy_from_slice(&words[..48]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> KvInstanceRef<'_> {
+        KvInstanceRef { words: &self.words }
+    }
+}
+
+impl Drop for KvInstance {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_nexus_KvInstance_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for KvInstance {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("KvInstance { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for KvInstance {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for KvInstance {}
+
+/// A borrowed view of a Vesper `KvInstance` value, read in place.
+#[derive(Clone, Copy)]
+pub struct KvInstanceRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> KvInstanceRef<'a> {
+    pub fn module(&self) -> vesper__nexus__module__ModuleRef<'a> {
+        let w: &'a [u64] = self.words;
+        vesper__nexus__module__ModuleRef { words: &w[0..33] }
+    }
+    pub fn program(&self) -> vesper__nexus__validate__ProgramRef<'a> {
+        let w: &'a [u64] = self.words;
+        vesper__nexus__validate__ProgramRef { words: &w[33..35] }
+    }
+    pub fn storage(&self) -> vesper__nexus__machine__StorageRef<'a> {
+        let w: &'a [u64] = self.words;
+        vesper__nexus__machine__StorageRef { words: &w[35..43] }
+    }
+    pub fn memory(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[43]) }
+    }
+    pub fn run(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[44..])
+    }
+    pub fn tuning(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[45..])
+    }
+    pub fn started(&self) -> bool {
+        let w: &'a [u64] = self.words;
+        <bool as Abi>::get(&w[46..])
+    }
+    pub fn poisoned(&self) -> bool {
+        let w: &'a [u64] = self.words;
+        <bool as Abi>::get(&w[47..])
+    }
+}
+
 /// Owned handle of a Vesper `PluginHost` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_nexus_PluginHost_drop`.
 pub struct PluginHost {
@@ -2848,6 +2929,7 @@ unsafe extern "C" {
     fn vesper_nexus_live_allocations() -> i64;
     fn vesper_nexus_CoreInstance_drop(value: *mut u64) -> i64;
     fn vesper_nexus_CoreStore_drop(value: *mut u64) -> i64;
+    fn vesper_nexus_KvInstance_drop(value: *mut u64) -> i64;
     fn vesper_nexus_PluginHost_drop(value: *mut u64) -> i64;
     fn vesper_nexus_PluginJob_drop(value: *mut u64) -> i64;
     fn vesper_nexus_vesper__nexus__batch__Invocation_drop(value: *mut u64) -> i64;
@@ -2874,6 +2956,7 @@ unsafe extern "C" {
     fn vesper_nexus_table_transfer_check(result: *mut u64, slot_live: i64, slot_gen: i64, handle_gen: i64, owner_tenant: i64, req_tenant: i64, active_borrows: i64, max_generation: i64) -> i64;
     fn vesper_nexus_wasm_admit(h: *mut u64, requests: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_call(result: *mut u64, h: *mut u64, id: i64, scenario: i64, arg: i64) -> i64;
+    fn vesper_nexus_wasm_call_kv(result: *mut u64, guest: *mut u64, export: *mut u64, args: *mut u64, budget: i64, low: i64, high: i64, messages: *mut u64) -> i64;
     fn vesper_nexus_wasm_cancel(h: *mut u64) -> i64;
     fn vesper_nexus_wasm_core(result: *mut u64, bytes: *mut u64, export: *mut u64, args: *mut u64, mem: *mut u64, budget: i64) -> i64;
     fn vesper_nexus_wasm_destroy(result: *mut u64, h: *mut u64, id: i64, fail: *mut u64) -> i64;
@@ -2887,6 +2970,7 @@ unsafe extern "C" {
     fn vesper_nexus_wasm_kv(result: *mut u64, bytes: *mut u64, export: *mut u64, args: *mut u64, budget: i64, low: i64, high: i64, messages: *mut u64) -> i64;
     fn vesper_nexus_wasm_link_core(result: *mut u64, bytes: *mut u64, name: *mut u64, library: *mut u64, mem: *mut u64, budget: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_open_core(result: *mut u64, bytes: *mut u64, mem: *mut u64, budget: i64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wasm_open_kv(result: *mut u64, bytes: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_play_journal(result: *mut u64, h: *mut u64, source: *mut u64, trace: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_plugin(result: *mut u64, bytes: *mut u64, args: *mut u64, budget: i64, tenant: i64, slots: *mut u64, tickets: *mut u64) -> i64;
     fn vesper_nexus_wasm_poll(result: *mut u64, job: *mut u64, slots: *mut u64, tickets: *mut u64) -> i64;
@@ -2897,6 +2981,7 @@ unsafe extern "C" {
     fn vesper_nexus_wasm_schedule(result: *mut u64, bytes: *mut u64, calls: *mut u64, slots: i64, seeded: i64, seed: i64, trace: *mut u64) -> i64;
     fn vesper_nexus_wasm_share_memory(result: *mut u64, owner: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_share_table(result: *mut u64, owner: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wasm_start_kv(result: *mut u64, guest: *mut u64, budget: i64, low: i64, high: i64, messages: *mut u64) -> i64;
     fn vesper_nexus_wasm_state(result: *mut u64, h: *mut u64, id: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_validate_core(bytes: *mut u64) -> i64;
     fn vesper_nexus_wasm_values(result: *mut u64, bytes: *mut u64, export: *mut u64, args: *mut u64, mem: *mut u64, budget: i64, results: *mut u64) -> i64;
@@ -2998,6 +3083,16 @@ pub fn wasm_call(h: &mut PluginHost, id: u64, scenario: u32, arg: u64) -> repr::
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_nexus_wasm_call(result.as_mut_ptr(), h.words.as_mut_ptr(), id as i64, scenario as i64, arg as i64) };
     vesper_port_abi::mirror_from_words::<repr::WasmRun>(&result[0..])
+}
+
+/// Calls `wasm_call_kv` of the Vesper library `nexus` (`vesper_nexus_wasm_call_kv`).
+pub fn wasm_call_kv(guest: &mut KvInstance, export: &str, args: &[u64], budget: u64, low: u64, high: u64, messages: &mut [u8]) -> repr::KvRun {
+    let mut result = [0u64; 8];
+    // SAFETY: `vesper_nexus_wasm_call_kv` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(export, |view_export| vesper_port_abi::with_slice(args, |view_args| vesper_port_abi::with_slice_mut(messages, |view_messages| unsafe { vesper_nexus_wasm_call_kv(result.as_mut_ptr(), guest.words.as_mut_ptr(), view_export, view_args, budget as i64, low as i64, high as i64, view_messages) })));
+    vesper_port_abi::mirror_from_words::<repr::KvRun>(&result[0..])
 }
 
 /// Calls `wasm_cancel` of the Vesper library `nexus` (`vesper_nexus_wasm_cancel`).
@@ -3168,6 +3263,21 @@ pub fn wasm_open_core(bytes: &[u8], mem: &mut [u8], budget: u64) -> Result<CoreI
     }
 }
 
+/// Calls `wasm_open_kv` of the Vesper library `nexus` (`vesper_nexus_wasm_open_kv`).
+pub fn wasm_open_kv(bytes: &[u8]) -> Result<KvInstance, u64> {
+    let mut result = [0u64; 48];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wasm_open_kv` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_nexus_wasm_open_kv(result.as_mut_ptr(), view_bytes, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(unsafe { KvInstance::from_words(&result[0..]) }),
+        1 => Err(<u64 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wasm_open_kv"),
+    }
+}
+
 /// Calls `wasm_play_journal` of the Vesper library `nexus` (`vesper_nexus_wasm_play_journal`).
 pub fn wasm_play_journal(h: &mut PluginHost, source: &[u8], trace: &mut [repr::PluginEvent]) -> Result<repr::JournalRun, u64> {
     let mut result = [0u64; 3];
@@ -3293,6 +3403,16 @@ pub fn wasm_share_table(owner: &mut CoreInstance) -> Result<CoreStore, u64> {
         1 => Err(<u64 as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_nexus_wasm_share_table"),
     }
+}
+
+/// Calls `wasm_start_kv` of the Vesper library `nexus` (`vesper_nexus_wasm_start_kv`).
+pub fn wasm_start_kv(guest: &mut KvInstance, budget: u64, low: u64, high: u64, messages: &mut [u8]) -> repr::KvRun {
+    let mut result = [0u64; 8];
+    // SAFETY: `vesper_nexus_wasm_start_kv` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(messages, |view_messages| unsafe { vesper_nexus_wasm_start_kv(result.as_mut_ptr(), guest.words.as_mut_ptr(), budget as i64, low as i64, high as i64, view_messages) });
+    vesper_port_abi::mirror_from_words::<repr::KvRun>(&result[0..])
 }
 
 /// Calls `wasm_state` of the Vesper library `nexus` (`vesper_nexus_wasm_state`).

@@ -88,17 +88,22 @@
 //! a fresh one-page memory. A successful call can return a WIT error
 //! in `failed`, with the variant discriminant in `fault` and its payload
 //! in `value`. Guest traps use the separate `status` field.
+//! `wasm_open_kv` validates a reusable guest. `wasm_start_kv` runs the
+//! optional start function once, or `wasm_call_kv` starts the instance
+//! on first use. Each call has its own fuel and message budget. Guest
+//! traps and invalid lifted results poison the instance.
 pub use crate::binding::{
-    CoreInstance, CoreStore, PluginHost, PluginJob,
+    CoreInstance, CoreStore, KvInstance, PluginHost, PluginJob,
     repr::{
         BatchState, BlobSlot, JournalRun, KvRun, PluginCall, PluginEvent, PluginRequest,
         PluginState, ScheduleResult, WasmRun,
     },
-    wasm_admit, wasm_call, wasm_cancel, wasm_core, wasm_destroy, wasm_dispatch, wasm_host,
-    wasm_import_storage, wasm_instantiate, wasm_invoke, wasm_invoke_shared, wasm_job, wasm_kv,
-    wasm_link_core, wasm_open_core, wasm_play_journal, wasm_plugin, wasm_poll, wasm_progress,
-    wasm_read_global, wasm_record_journal, wasm_replay, wasm_schedule, wasm_share_memory,
-    wasm_share_table, wasm_state, wasm_validate_core, wasm_values,
+    wasm_admit, wasm_call, wasm_call_kv, wasm_cancel, wasm_core, wasm_destroy, wasm_dispatch,
+    wasm_host, wasm_import_storage, wasm_instantiate, wasm_invoke, wasm_invoke_shared, wasm_job,
+    wasm_kv, wasm_link_core, wasm_open_core, wasm_open_kv, wasm_play_journal, wasm_plugin,
+    wasm_poll, wasm_progress, wasm_read_global, wasm_record_journal, wasm_replay, wasm_schedule,
+    wasm_share_memory, wasm_share_table, wasm_start_kv, wasm_state, wasm_validate_core,
+    wasm_values,
 };
 
 impl BlobSlot {

@@ -14,7 +14,7 @@ use self::module::{
 };
 use self::validate::{Program, validate, validate_bodies, link_program};
 use self::schedule::{Guest, Task, task, poll, schedule, release};
-use self::kv::{call as kv_call};
+use self::kv::{call as kv_call, open as kv_open};
 use self::wit_emit::{generate};
 use self::wit_rust::{generate_rust};
 use self::instances::{Runtime, compile, instantiate, call, inspect, destroy};
@@ -747,6 +747,44 @@ pub copy struct KvRun {
     written: u64
 }
 
+pub struct KvInstance {
+    module: Module,
+    program: Program,
+    storage: Storage,
+    memory: ChunkSeq[u8],
+    run: u64,
+    tuning: u64,
+    started: bool,
+    poisoned: bool
+}
+
+pub fn wasm_open_kv(in bytes: Slice[u8]) -> KvInstance eff [Fail[u64]] {
+    kv_open(in bytes)
+}
+
+pub fn wasm_start_kv(
+    inout guest: KvInstance,
+    budget: u64,
+    low: u64,
+    high: u64,
+    inout messages: Slice[u8]
+) -> KvRun {
+    let args = ChunkSeq::new[u64]();
+    run_kv(inout guest, true, in "", in args.as_slice(), budget, low, high, inout messages)
+}
+
+pub fn wasm_call_kv(
+    inout guest: KvInstance,
+    in export: Str,
+    in args: Slice[u64],
+    budget: u64,
+    low: u64,
+    high: u64,
+    inout messages: Slice[u8]
+) -> KvRun {
+    run_kv(inout guest, false, in export, in args, budget, low, high, inout messages)
+}
+
 pub fn wasm_kv(
     in bytes: Slice[u8],
     in export: Str,
@@ -756,27 +794,43 @@ pub fn wasm_kv(
     high: u64,
     inout messages: Slice[u8]
 ) -> KvRun {
-    let mut result = KvRun {
-        status: 0,
-        consumed: 0,
-        value: 0,
-        failed: false,
-        fault: 0,
-        floors: 0,
-        logs: 0,
-        written: 0
-    };
+    handle Fail[u64] in {
+        let mut guest = wasm_open_kv(in bytes);
+        wasm_call_kv(inout guest, in export, in args, budget, low, high, inout messages)
+    } with {
+        return run => run,
+        raise(code, _) => empty_kv_run(code),
+    }
+}
+
+fn empty_kv_run(status: u64) -> KvRun {
+    KvRun { status, consumed: 0, value: 0, failed: false, fault: 0, floors: 0, logs: 0, written: 0 }
+}
+
+fn run_kv(
+    inout guest: KvInstance,
+    start: bool,
+    in export: Str,
+    in args: Slice[u64],
+    budget: u64,
+    low: u64,
+    high: u64,
+    inout messages: Slice[u8]
+) -> KvRun {
+    let mut result = empty_kv_run(0);
     let mut pool = arena();
     pool.host.low = low;
     pool.host.high = high;
     pool.host.limit = messages.len();
+    swap(inout guest.storage, inout pool.storage);
     let status = handle Fail[u64] in {
-        kv_call(in bytes, in export, in args, budget, inout pool, inout result);
+        kv_call(inout guest, start, in export, in args, budget, inout pool, inout result);
         0
     } with {
         return value => value,
         raise(code, _) => code,
     };
+    swap(inout guest.storage, inout pool.storage);
     drain(inout pool);
     result.status = status;
     result.floors = pool.host.floors;

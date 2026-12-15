@@ -652,10 +652,13 @@ fn generated_kv_bindings_round_trip_enums_variants_and_strings() {
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        use vesper_nexus::interpreter::{OK, wasm_kv};
+        use vesper_nexus::interpreter::{OK, wasm_call_kv, wasm_open_kv, wasm_start_kv};
         const DENIED: u64 = 1;
         let bytes = wat::parse_str(KV_GUEST).unwrap();
         let mut messages = [0; 16];
+        let mut guest = wasm_open_kv(&bytes).unwrap();
+        let start = wasm_start_kv(&mut guest, KV_BUDGET, 0, 0, &mut messages);
+        assert_eq!((start.status, start.consumed, start.logs), (OK, 0, 0));
         let mut logged = Vec::new();
         let mut floors = 0;
         let mut consumed = 0;
@@ -664,7 +667,7 @@ fn generated_kv_bindings_round_trip_enums_variants_and_strings() {
             ("run", 0, 0, Some(DENIED)),
             ("set-level", 1, 0, None),
         ] {
-            let actual = wasm_kv(&bytes, name, &[input], KV_BUDGET, 0, 0, &mut messages);
+            let actual = wasm_call_kv(&mut guest, name, &[input], KV_BUDGET, 0, 0, &mut messages);
             assert_eq!(actual.status, OK, "{name} {actual:?}");
             assert_eq!(actual.value, expected);
             assert_eq!(actual.failed.get().then_some(actual.fault), fault);
@@ -734,8 +737,105 @@ fn kv_variants_payloads_and_utf8_match_generated_component_bindings() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn kv_reuses_startup_globals_memory_and_canonical_results() {
+    use vesper_nexus::interpreter::{
+        FINISHED, INVALID, LINK_ERROR, OK, OUT_OF_FUEL, POISONED, wasm_call_kv, wasm_kv,
+        wasm_open_kv, wasm_start_kv,
+    };
+    const DATA: &str = r#"(data (i32.const 64) "kv")"#;
+    const LOG: &str = "(call $log (i32.const 64) (i32.const 2))";
+    const SCALE: &str = "(i64.const 10)";
+    const START: &str = "(start $init)";
+    const RUN: &str = "run";
+    let text = KV_GUEST
+        .replace(
+            LOG,
+            &format!(
+                r#"
+          (global.set $times (i64.add (global.get $times) (i64.const 1)))
+          {LOG}
+          (i32.store8 (i32.const 64) (i32.add (i32.load8_u (i32.const 64)) (i32.const 1)))"#
+            ),
+        )
+        .replace(
+            DATA,
+            &format!(
+                r#"{DATA}
+          (global $times (mut i64) (i64.const 0))
+          (func $init
+            {LOG}
+            (global.set $times (i64.const 4))
+            (i32.store8 (i32.const 64) (i32.const 97)))
+          {START}"#
+            ),
+        )
+        .replace(SCALE, "(global.get $times)");
+    let bytes = wat::parse_str(&text).unwrap();
+    let (mut store, exports) = kv_instance(&text);
+    let mut guest = wasm_open_kv(&bytes).unwrap();
+    let mut log = [0; 8];
+    let start = wasm_start_kv(&mut guest, KV_BUDGET, 0, 0, &mut log);
+    assert_eq!((start.status, start.logs, start.written), (OK, 1, 2));
+    let (baseline, _) = kv_instance(&text.replace(START, ""));
+    assert_eq!(
+        start.consumed,
+        baseline.get_fuel().unwrap() - store.get_fuel().unwrap()
+    );
+    assert_eq!(
+        &log[..start.written as usize],
+        store.data().logged[0].as_bytes()
+    );
+    assert_eq!(
+        wasm_start_kv(&mut guest, KV_BUDGET, 0, 0, &mut log).status,
+        FINISHED
+    );
+    for (name, arg, status) in [("missing", 0, LINK_ERROR), ("set-level", 2, INVALID)] {
+        let rejected = wasm_call_kv(&mut guest, name, &[arg], KV_BUDGET, 0, 0, &mut log);
+        assert_eq!((rejected.status, rejected.consumed), (status, 0));
+    }
+    for (index, seed) in [2, 0, 4].into_iter().enumerate() {
+        store.set_fuel(KV_BUDGET).unwrap();
+        let before = store.data().floors;
+        let (expected,) = exports.run.call(&mut store, (seed,)).unwrap();
+        let result = wasm_call_kv(&mut guest, RUN, &[seed], KV_BUDGET, 0, 0, &mut log);
+        assert_eq!(result.status, OK);
+        assert_eq!(result.failed.get(), expected.is_err());
+        assert_eq!(result.value, expected.unwrap_or(0));
+        assert_eq!(result.consumed, KV_BUDGET - store.get_fuel().unwrap());
+        assert_eq!(result.floors, u64::from(store.data().floors - before));
+        assert_eq!(result.logs, 1);
+        assert_eq!(
+            &log[..result.written as usize],
+            store.data().logged[index + 1].as_bytes()
+        );
+        if index == 0 {
+            let mut messages = [0; 8];
+            let fresh = wasm_kv(&bytes, RUN, &[seed], KV_BUDGET, 0, 0, &mut messages);
+            assert_eq!(
+                (fresh.status, fresh.logs, fresh.value),
+                (OK, 2, result.value)
+            );
+            assert_eq!(fresh.consumed, start.consumed + result.consumed);
+            assert_eq!(&messages[..fresh.written as usize], b"kvav");
+        }
+    }
+    let mut exhausted = wasm_open_kv(&bytes).unwrap();
+    assert_eq!(
+        wasm_start_kv(&mut exhausted, 1, 0, 0, &mut log).status,
+        OUT_OF_FUEL
+    );
+    assert_eq!(
+        wasm_call_kv(&mut exhausted, RUN, &[1], KV_BUDGET, 0, 0, &mut log).status,
+        POISONED
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn kv_linkage_and_canonical_abi_fail_closed() {
-    use vesper_nexus::interpreter::{BOUNDS, INVALID, OK, OUT_OF_FUEL, wasm_kv};
+    use vesper_nexus::interpreter::{
+        BOUNDS, INVALID, OK, OUT_OF_FUEL, POISONED, wasm_call_kv, wasm_kv, wasm_open_kv,
+    };
     for text in [
         KV_GUEST.replace("vesper:kv/store@0.2.0", "vesper:kv/store@0.2.1"),
         KV_GUEST.replace("(param \"msg\" string)", "(param \"msg\" u64)"),
@@ -790,6 +890,16 @@ fn kv_linkage_and_canonical_abi_fail_closed() {
         let result = wasm_kv(&bytes, "run", &[0], KV_BUDGET, 0, 0, &mut [0; 2]);
         assert_eq!(result.status, error);
         assert!(result.consumed > 0);
+        let mut guest = wasm_open_kv(&bytes).unwrap();
+        assert_eq!(
+            wasm_call_kv(&mut guest, "run", &[0], KV_BUDGET, 0, 0, &mut [0; 2]).status,
+            error
+        );
+        assert!(exports.run.call(&mut store, (1,)).is_err());
+        assert_eq!(
+            wasm_call_kv(&mut guest, "run", &[1], KV_BUDGET, 0, 0, &mut [0; 2]).status,
+            POISONED
+        );
     }
 }
 

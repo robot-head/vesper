@@ -1,11 +1,12 @@
 // Binary linker and canonical ABI for the plugin-kv world. Resolve
 // aliases by component index space and validate the nested tuning
 // interface and both lifted signatures before executing either export.
-use self::{PAGE_BYTES, BlobSlot, KvRun};
-use self::machine::{Arena, execute};
+use self::{PAGE_BYTES, BlobSlot, KvRun, KvInstance};
+use self::machine::{Arena, check_entry, resume_guest, empty_storage, START_ONLY, CALL_ONLY};
+use self::validate::{validate};
 use self::binary::{
     Cursor, CUSTOM, COMPONENT, I32, I64, EMPTY, INVALID, LINK_ERROR, BOUNDS, MAX_IMPORTS, header,
-    index, span, read, read_name, named, require, custom
+    index, span, read, read_name, named, require, custom, POISONED, FINISHED
 };
 use self::component::{
     CORE_MODULE, CORE_INSTANCES, ALIASES, TYPES, CANON, IMPORTS, EXPORTS, TYPE_FUNC, TYPE_INSTANCE,
@@ -14,7 +15,9 @@ use self::component::{
     FROM_EXPORTS, CORE_INSTANCE, NO_BINDING, RUN_BINDING, RUN, expect, bind
 };
 use self::host::{FLOOR, LOG, LEVELS, SHARED_MEMORY};
-use self::module::{Link, Module, decode, function_at, memory_provider, same};
+use self::module::{
+    Link, Module, decode, function_at, memory_provider, same, initialize, lookup, NO_START
+};
 
 const NESTED: u8 = 4;
 const INSTANCES: u8 = 5;
@@ -553,44 +556,89 @@ fn lift_result(
     }
 }
 
+pub fn open(in b: Slice[u8]) -> KvInstance eff [Fail[u64]] {
+    let module = link(in b, in RUN);
+    let run = module.entry;
+    let tuning = lookup(in b, in module, in SET_NAME);
+    let program = validate(in b, in module);
+    let mut memory = ChunkSeq::with_capacity[u8](PAGE_BYTES);
+    for i in 0..PAGE_BYTES {
+        memory.push(0);
+    }
+    initialize(in b, in module, inout memory.as_slice_mut());
+    KvInstance {
+        module,
+        program,
+        storage: empty_storage(),
+        memory,
+        run,
+        tuning,
+        started: false,
+        poisoned: false
+    }
+}
+
 pub fn call(
-    in b: Slice[u8],
+    inout guest: KvInstance,
+    start: bool,
     in export: Str,
     in args: Slice[u64],
     budget: u64,
     inout pool: Arena,
     inout result.{consumed, failed, fault, value}: KvRun
 ) eff [Fail[u64]] {
+    if guest.poisoned {
+        Fail::raise(POISONED);
+    }
     let name = Cursor { pos: 0, end: export.as_bytes().len() };
     let tuning = named(in export.as_bytes(), name, in SET_NAME);
-    if !tuning && !named(in export.as_bytes(), name, in RUN) {
-        Fail::raise(LINK_ERROR);
+    if start {
+        if guest.started {
+            Fail::raise(FINISHED);
+        }
+        if guest.module.start == NO_START {
+            guest.started = true;
+            return;
+        }
+        guest.module.entry = guest.module.start;
+        pool.timer.phase = START_ONLY;
+    } else {
+        if !tuning && !named(in export.as_bytes(), name, in RUN) {
+            Fail::raise(LINK_ERROR);
+        }
+        require(args.len() == 1 && (!tuning || args.try_get(0).unwrap_or(LEVELS) < LEVELS));
+        guest.module.entry = if tuning { guest.tuning } else { guest.run };
+        if guest.started {
+            pool.timer.phase = CALL_ONLY;
+        }
     }
-    require(args.len() == 1 && (!tuning || args.try_get(0).unwrap_or(LEVELS) < LEVELS));
-    let module = link(in b, in export);
-    let mut mem = ChunkSeq::with_capacity[u8](PAGE_BYTES);
-    for i in 0..PAGE_BYTES {
-        mem.push(0);
-    }
+    check_entry(in guest.module, args.len(), false);
+    // Pre-entry errors leave the instance callable. Traps during guest
+    // execution or canonical lifting prevent another entry.
+    guest.started = true;
+    guest.poisoned = true;
     let mut slots = ChunkSeq::new[BlobSlot]();
     let mut tickets = ChunkSeq::new[BlobSlot]();
-    let raw = execute(
-        in b,
-        in module,
+    let raw = resume_guest(
+        in guest.module,
+        in guest.program,
         in args,
-        inout mem.as_slice_mut(),
+        inout guest.memory.as_slice_mut(),
         budget,
         inout result.consumed,
-        false,
         0,
         inout slots.as_slice_mut(),
         inout tickets.as_slice_mut(),
         inout pool
     );
-    if tuning {
+    if start {
+        guest.poisoned = false;
+        return;
+    } else if tuning {
         require(raw < LEVELS);
         result.value = raw;
     } else {
-        lift_result(in mem.as_slice(), raw, inout result);
+        lift_result(in guest.memory.as_slice(), raw, inout result);
     }
+    guest.poisoned = false;
 }
