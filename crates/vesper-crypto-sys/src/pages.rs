@@ -102,8 +102,8 @@ pub const FAIL_KIND_ZERO_SIZE: u32 = 3;
 /// Bytes of the `vcr_pages_new` failure record: a `u32` kind and an `i32`
 /// OS error.
 pub const PAGES_FAIL_LEN: usize = 8;
-/// Bytes of the kind word in the failure record.
-const FAIL_KIND_BYTES: usize = 4;
+/// Bytes of the kind word in the failure record (the OS error follows it).
+pub const FAIL_KIND_BYTES: usize = 4;
 /// The OS error word of a failure that has none, as the record's `i32`.
 const NO_OS_ERROR_RECORD: i32 = -1;
 

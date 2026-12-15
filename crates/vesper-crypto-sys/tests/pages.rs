@@ -22,7 +22,7 @@ fn new_pages(len: u64, require_lock: u32) -> (*mut Pages, [u8; PAGES_FAIL_LEN]) 
 }
 
 fn fail_kind(fail: &[u8; PAGES_FAIL_LEN]) -> u32 {
-    u32::from_le_bytes(fail[..4].try_into().unwrap())
+    u32::from_le_bytes(fail[..FAIL_KIND_BYTES].try_into().unwrap())
 }
 
 #[test]
