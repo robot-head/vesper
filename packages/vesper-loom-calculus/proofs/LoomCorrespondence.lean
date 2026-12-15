@@ -13,6 +13,10 @@ inductive PC where
   | pull (nc h : UInt64) (l : L)
   | edges (j stop nc h cb : UInt64) (l : L)
   | bits (c limit j stop pb : UInt64) (grew : Bool) (nc h cb p : UInt64) (l : L)
+  | compare (l : L) (base start count : UInt64)
+  | mark (i n nc base count : UInt64) (l : L) (start : UInt64)
+  | collect (c nc base count : UInt64) (l : L) (start : UInt64)
+  | clear (i n : UInt64) (l : L) (start : UInt64)
 
 def execute : Nat → PC → Unit × L
   | 0, _ => default
@@ -22,7 +26,14 @@ def execute : Nat → PC → Unit × L
     let edges := fun j stop nc h cb l => execute f (.edges j stop nc h cb l)
     let bits := fun c limit j stop pb grew nc h cb p l =>
       execute f (.bits c limit j stop pb grew nc h cb p l)
+    let mark := fun i n nc base count l start => execute f (.mark i n nc base count l start)
+    let collect := fun c nc base count l start => execute f (.collect c nc base count l start)
+    let clear := fun i n l start => execute f (.clear i n l start)
     match pc with
+    | .compare l base start count => openC mark l base start count
+    | .mark i n nc base count l start => openC1 mark collect i n nc base count l start
+    | .collect c nc base count l start => openC5 collect clear c nc base count l start
+    | .clear i n l start => openC12 clear i n l start
     | .entry l => openW init l
     | .init i n nc l => openW1 init pull i n nc l
     | .pull nc h l => openW8 edges nc h l
@@ -37,6 +48,10 @@ noncomputable def fuel (f : Nat) : PC → Option (Unit × L)
   | .edges j stop nc h cb l => «$block_propagate_14$fuel» f j stop nc h cb l
   | .bits c limit j stop pb grew nc h cb p l =>
     «$block_propagate_17$fuel» f c limit j stop pb grew nc h cb p l
+  | .compare l base start count => «collect_excess$fuel» f l base start count
+  | .mark i n nc base count l start => «$block_collect_excess_1$fuel» f i n nc base count l start
+  | .collect c nc base count l start => «$block_collect_excess_5$fuel» f c nc base count l start
+  | .clear i n l start => «$block_collect_excess_12$fuel» f i n l start
 
 -- Each emitted region costs one open-block step and a path-dependent
 -- number of ordinary fuel steps. Keep the two costs independent.
@@ -408,8 +423,11 @@ def pending (l : L) (h p : UInt64) : Prop :=
 
 def budget (b : L) := b.np.toNat + b.np.toNat * b.nc.toNat
 
+-- Seeding and propagation can only change flags, the queue and rows.
+def fixed (l : L) : L := { l with rrow := #[], queue := #[], queued := #[] }
+
 structure Good (g : Network) (b l : L) (h : UInt64) : Prop where
-  metadata : l.hasn = b.hasn ∧ l.pstart = b.pstart ∧ l.plist = b.plist
+  metadata : fixed l = fixed b
   rows : l.rrow.size = b.rrow.size
   flags : l.queued.size = b.queued.size
   bound : h.toNat ≤ l.queue.size
@@ -525,11 +543,10 @@ theorem rescheduled (inv : Good g b l h) (union : UnionAt b l u p q b.nc flag)
 theorem propagate_good (ok : Input g b) (inv : Good g b l h) (ap : active b p)
     (edge : g.edge p q) (union : UnionAt b l u p q b.nc flag) :
     Good g b (schedule u p flag) h := by
-  have unchanged : u.hasn = l.hasn ∧ u.pstart = l.pstart ∧ u.plist = l.plist ∧
-      u.queue = l.queue ∧ u.queued = l.queued := by
+  have unchanged : fixed u = fixed b ∧ u.queue = l.queue ∧ u.queued = l.queued := by
     rw [union.frame]
-    exact ⟨rfl, rfl, rfl, rfl, rfl⟩
-  obtain ⟨nodes, starts, list, queue, flags⟩ := unchanged
+    exact ⟨inv.metadata, rfl, rfl⟩
+  obtain ⟨fixedEq, queue, flags⟩ := unchanged
   have upper := inv.charged
   have direct : ∀ r d, g.direct r d → row b (schedule u p flag) r d := by
     intro r d bit
@@ -569,8 +586,7 @@ theorem propagate_good (ok : Input g b) (inv : Good g b l h) (ap : active b p)
       exact inv.marked _ ar on
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, marked, direct, sound⟩
   · unfold schedule
-    split <;> exact ⟨nodes.trans inv.metadata.1, starts.trans inv.metadata.2.1,
-      list.trans inv.metadata.2.2⟩
+    split <;> exact fixedEq
   · unfold schedule
     split <;> exact union.size.trans inv.rows
   · unfold schedule
@@ -646,7 +662,7 @@ theorem parent_run (ok : Input g b) (aq : active b q) (inv : Good g b l h)
     obtain ⟨v, good, paid, run⟩ := ih (propagate_good ok inv ap edge union)
       (propagate_debt inv debt lt rfl union) beginNext endNext
     exact ⟨v, good, paid, fun out next =>
-      (visit _ _ _ _ _ _ _ (by rw [inv.metadata.2.2]) lt).before (bits out (run out next))⟩
+      (visit _ _ _ _ _ _ _ (by exact congrArg (fun x => sw x.plist i) inv.metadata) lt).before (bits out (run out next))⟩
 
 end
 
@@ -705,7 +721,7 @@ theorem worklist (ok : Input g b) (inv : Good g b l h) (debt : Debt g b l h quie
     have step : (inc h).toNat = h.toNat + 1 := successor go
     obtain ⟨v, run, good, closed⟩ := ih stable paid (by omega)
     refine ⟨v, (pop _ _ _ _ hit go).before ?_, good, closed⟩
-    rw [inv.metadata.2.1]
+    rw [show l.pstart = b.pstart from by have eq := congrArg L.pstart inv.metadata; exact eq]
     exact resume v run
 
 structure Initial (g : Network) (b l : L) (i : UInt64) : Prop where
@@ -714,7 +730,7 @@ structure Initial (g : Network) (b l : L) (i : UInt64) : Prop where
   pendingBelow : ∀ r, active b r → r < i → pending l 0 r
 
 theorem begin_queue (ok : Input g b) : Initial g b { b with queue := #[] } 0 := by
-  refine ⟨⟨⟨rfl, rfl, rfl⟩, rfl, rfl, Nat.le_refl _, Nat.zero_le _, ?_, ?_, ?_, ?_⟩,
+  refine ⟨⟨rfl, rfl, rfl, Nat.le_refl _, Nat.zero_le _, ?_, ?_, ?_, ?_⟩,
     Nat.le_refl _, ?_⟩
   · simp
   · intro r ar set
@@ -735,7 +751,7 @@ theorem extend_queue (ok : Input g b) (init : Initial g b l i) (go : i < b.np) :
     simp only [UInt64.lt_iff_toNat_lt, step] at before
     rw [← UInt64.toNat_inj, UInt64.lt_iff_toNat_lt]
     omega
-  rw [seed, inv.metadata.1]
+  rw [seed, show l.hasn = b.hasn from by have eq := congrArg L.hasn inv.metadata; exact eq]
   split
   · rename_i included
     have ai : active b i := ⟨go, included⟩
@@ -784,10 +800,10 @@ theorem init_run (ok : Input g b) (init : Initial g b l i)
 -- Both emitted paths terminate, exhaust the queue and compute precisely
 -- the inductive uses. No closed-row assumption is made.
 theorem emitted_closure (ok : Input g b) :
-    ∃ v, Runs (.entry b) v ∧ v.queue.size ≤ budget b ∧
+    ∃ v, Runs (.entry b) v ∧ fixed v = fixed b ∧ v.queue.size ≤ budget b ∧
       ∀ r d, row b v r d ↔ Uses g r d := by
   obtain ⟨v, run, good, closed⟩ := init_run ok (begin_queue ok) b.np.toNat (by simp)
-  exact ⟨v, (enter b).before run, good.length ok,
+  exact ⟨v, (enter b).before run, good.metadata, good.length ok,
     fun r d => ⟨good.sound r d, fun used => least_closed g _ closed used⟩⟩
 
 end
@@ -825,7 +841,7 @@ theorem worklist_ceiling {g : Network} {b : L} (ok : Input g b) (m : Masks g) :
     ∃ v, (∃ n, ∀ f, execute (f + n) (.entry b) = ((), v)) ∧
       (∃ n, ∀ f, «propagate$fuel» (f + n) b = some ((), v)) ∧
       (Within m b v ↔ ∃ solution, Checked g solution) := by
-  obtain ⟨v, run, _, exactRows⟩ := emitted_closure ok
+  obtain ⟨v, run, _, _, exactRows⟩ := emitted_closure ok
   refine ⟨v, run.code, run.proof, ?_⟩
   rw [ceiling_exact]
   constructor
@@ -845,6 +861,423 @@ theorem worklist_ceiling {g : Network} {b : L} (ok : Input g b) (m : Masks g) :
       have aq := ((ok.edge p q).mp e).1
       exact (allowed_iff aq _ _).mpr (fun c bit =>
         (m.edges _ _ _).mpr (edges p q c e ((exactRows _ _).mp bit)))
+
+end
+
+section
+
+-- The same production scan checks a package's ceiling and a dependency's
+-- effect budget. A declaration is an interval of interned capability IDs.
+structure Span where
+  start : UInt64
+  count : UInt64
+
+def writeMark (l : L) (start i : UInt64) (value : Bool) : L :=
+  { l with marks := (setb l.marks (id_at l (add start i)) value).2 }
+
+def emptyWork (l : L) : L := { l with work := #[] }
+
+def appendMissing (l : L) (base c : UInt64) : L :=
+  let id := sw l.clist c
+  if missing_capability (sbool l.rrow (add base c)) (sbool l.marks id) then
+    { l with work := l.work.push id }
+  else l
+
+abbrev maskEntryCost : Nat := 2
+abbrev markCost : Nat := 3
+abbrev markedCost : Nat := 2
+abbrev compareCost : Nat := 5
+abbrev comparedCost : Nat := 2
+abbrev clearCost : Nat := 3
+abbrev clearedCost : Nat := 2
+
+theorem mask_entry (l : L) (base : UInt64) (x : Span) :
+    Step (.compare l base x.start x.count) (.mark 0 x.count l.nc base x.count l x.start) := by
+  refine ⟨fun _ => rfl, maskEntryCost, fun f => ?_⟩
+  simp only [fuel, «collect_excess$fuel», «$block_collect_excess_0$fuel»]
+
+theorem mark_step (l : L) (i nc base : UInt64) (x : Span) (lt : i < x.count) :
+    Step (.mark i x.count nc base x.count l x.start)
+      (.mark (i + 1) x.count nc base x.count (writeMark l x.start i true) x.start) := by
+  refine ⟨fun f => ?_, markCost, fun f => ?_⟩
+  · rw [execute]
+    simp only [openC1, decide_eq_true lt]
+    rfl
+  · simp only [fuel, «$block_collect_excess_1$fuel», «$block_collect_excess_2$fuel», «$block_collect_excess_4$fuel», decide_eq_true lt]
+    rfl
+
+theorem mark_done (l : L) (nc base : UInt64) (x : Span) :
+    Step (.mark x.count x.count nc base x.count l x.start)
+      (.collect 0 nc base x.count (emptyWork l) x.start) := by
+  refine ⟨fun f => ?_, markedCost, fun f => ?_⟩
+  · rw [execute]
+    simp only [openC1, decide_eq_false (UInt64.lt_irrefl x.count)]
+    rfl
+  · simp only [fuel, «$block_collect_excess_1$fuel», «$block_collect_excess_3$fuel», decide_eq_false (UInt64.lt_irrefl x.count)]
+    rfl
+
+theorem compare_step (l : L) (c nc base : UInt64) (x : Span) (lt : c < nc) :
+    Step (.collect c nc base x.count l x.start)
+      (.collect (c + 1) nc base x.count (appendMissing l base c) x.start) := by
+  refine ⟨fun f => ?_, compareCost, fun f => ?_⟩
+  · rw [execute]
+    simp only [openC5, decide_eq_true lt, ite_true, appendMissing]
+    split <;> rfl
+  · simp only [fuel, «$block_collect_excess_5$fuel», «$block_collect_excess_6$fuel», «$block_collect_excess_8$fuel», «$block_collect_excess_9$fuel», «$block_collect_excess_10$fuel», «$block_collect_excess_11$fuel», decide_eq_true lt, ite_true, appendMissing]
+    split <;> rfl
+
+theorem compare_done (l : L) (nc base : UInt64) (x : Span) :
+    Step (.collect nc nc base x.count l x.start) (.clear 0 x.count l x.start) := by
+  refine ⟨fun f => ?_, comparedCost, fun f => ?_⟩
+  · rw [execute]
+    simp only [openC5, decide_eq_false (UInt64.lt_irrefl nc)]
+    rfl
+  · simp only [fuel, «$block_collect_excess_5$fuel», «$block_collect_excess_7$fuel», decide_eq_false (UInt64.lt_irrefl nc)]
+    rfl
+
+theorem clear_step (l : L) (i : UInt64) (x : Span) (lt : i < x.count) :
+    Step (.clear i x.count l x.start)
+      (.clear (i + 1) x.count (writeMark l x.start i false) x.start) := by
+  refine ⟨fun f => ?_, clearCost, fun f => ?_⟩
+  · rw [execute]
+    simp only [openC12, decide_eq_true lt]
+    rfl
+  · simp only [fuel, «$block_collect_excess_12$fuel», «$block_collect_excess_13$fuel», «$block_collect_excess_15$fuel», decide_eq_true lt]
+    rfl
+
+theorem clear_done (l : L) (x : Span) : Runs (.clear x.count x.count l x.start) l := by
+  refine ⟨⟨1, fun _ => ?_⟩, clearedCost, fun f => ?_⟩
+  · rw [execute]
+    simp only [openC12, decide_eq_false (UInt64.lt_irrefl x.count)]
+    rfl
+  · simp only [fuel, «$block_collect_excess_12$fuel», «$block_collect_excess_14$fuel», decide_eq_false (UInt64.lt_irrefl x.count)]
+    rfl
+
+end
+
+section
+
+def seen (b : L) (x : Span) (i d : UInt64) : Prop :=
+  ∃ j, j < i ∧ b.ids[x.start.toNat + j.toNat]? = some d
+
+def member (b : L) (x : Span) (d : UInt64) := seen b x x.count d
+
+structure ValidSpan (b : L) (x : Span) : Prop where
+  extent : x.start.toNat + x.count.toNat ≤ b.ids.size
+  limit : b.ids.size ≤ UInt64.size
+  targets : ∀ d, member b x d → d.toNat < b.marks.size
+
+structure Scratch (b : L) : Prop where
+  empty : ∀ d, sbool b.marks d = false
+  limit : b.marks.size ≤ UInt64.size
+  columns : b.clist.size = b.nc.toNat
+
+def withMask (b : L) (m : Array Bool) (w : Array UInt64) : L :=
+  { b with marks := m, work := w }
+
+def Represents (b : L) (m : Array Bool) (set : UInt64 → Prop) : Prop :=
+  m.size = b.marks.size ∧ ∀ d, sbool m d = true ↔ set d
+
+variable {b : L} {x : Span} {m : Array Bool} {i : UInt64}
+
+theorem span_id (valid : ValidSpan b x) (lt : i < x.count) :
+    b.ids[x.start.toNat + i.toNat]? = some (id_at b (add x.start i)) := by
+  have small := UInt64.lt_iff_toNat_lt.mp lt
+  have inside := Nat.lt_of_lt_of_le (Nat.add_lt_add_left small x.start.toNat) valid.extent
+  have bound := Nat.lt_of_lt_of_le inside valid.limit
+  change _ = some (sw b.ids (x.start + i))
+  rw [word_read, UInt64.toNat_add, Nat.mod_eq_of_lt bound, Array.getElem?_eq_getElem inside]
+  rfl
+
+theorem span_next (valid : ValidSpan b x) (lt : i < x.count) (d : UInt64) :
+    seen b x (i + 1) d ↔ seen b x i d ∨ id_at b (add x.start i) = d := by
+  have shift := successor lt
+  constructor
+  · rintro ⟨j, earlier, same⟩
+    by_cases eq : j = i
+    · subst j
+      exact Or.inr (Option.some.inj ((span_id valid lt).symm.trans same))
+    · rw [UInt64.lt_iff_toNat_lt] at earlier
+      rw [← UInt64.toNat_inj] at eq
+      exact Or.inl ⟨j, UInt64.lt_iff_toNat_lt.mpr (by omega), same⟩
+  · rintro (⟨j, earlier, same⟩ | rfl)
+    · rw [UInt64.lt_iff_toNat_lt] at earlier
+      exact ⟨j, UInt64.lt_iff_toNat_lt.mpr (by omega), same⟩
+    · exact ⟨i, UInt64.lt_iff_toNat_lt.mpr (by omega), span_id valid lt⟩
+
+theorem span_bit (valid : ValidSpan b x) (lt : i < x.count) (size : m.size = b.marks.size) :
+    (id_at b (add x.start i)).toNat < m.size := by
+  rw [size]
+  exact valid.targets _ ⟨i, lt, span_id valid lt⟩
+
+def write (b : L) (x : Span) (m : Array Bool) (i : UInt64) (v : Bool) :=
+  (setb m (id_at b (add x.start i)) v).2
+
+theorem marked_bit (valid : ValidSpan b x) (lt : i < x.count)
+    (rep : Represents b m (seen b x i)) :
+    Represents b (write b x m i true) (seen b x (i + 1)) := by
+  refine ⟨(set_size _ _ _).trans rep.1, fun d => ?_⟩
+  rw [write, set_read _ _ _ _ (span_bit valid lt rep.1), span_next valid lt]
+  split
+  · rename_i eq
+    exact ⟨fun _ => Or.inr eq, fun _ => rfl⟩
+  · rename_i ne
+    exact ⟨fun h => Or.inl ((rep.2 d).mp h), fun h => (rep.2 d).mpr (h.resolve_right ne)⟩
+
+-- A repeated ID can be cleared before its last occurrence. The live
+-- marks are precisely declared IDs that have not yet been visited.
+def live (b : L) (x : Span) (i d : UInt64) := member b x d ∧ ¬seen b x i d
+
+theorem cleared_bit (valid : ValidSpan b x) (lt : i < x.count)
+    (rep : Represents b m (live b x i)) :
+    Represents b (write b x m i false) (live b x (i + 1)) := by
+  refine ⟨(set_size _ _ _).trans rep.1, fun d => ?_⟩
+  rw [write, set_read _ _ _ _ (span_bit valid lt rep.1)]
+  by_cases eq : id_at b (add x.start i) = d
+  · simp [eq, live, span_next valid lt]
+  · rw [ite_eq_right eq, rep.2]
+    simp [live, span_next valid lt, eq]
+
+theorem restored (ready : Scratch b) (rep : Represents b m (live b x x.count)) :
+    m = b.marks := by
+  apply Array.ext rep.1
+  intro k km kb
+  have index : k.toUInt64.toNat = k :=
+    Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le kb ready.limit)
+  have off := ready.empty k.toUInt64
+  have now := rep.2 k.toUInt64
+  have off' : sbool m k.toUInt64 = false := Bool.eq_false_iff.mpr
+    (fun h => ((now.mp h).2 (now.mp h).1).elim)
+  rw [bit_read, index, Array.getElem?_eq_getElem kb] at off
+  rw [bit_read, index, Array.getElem?_eq_getElem km] at off'
+  exact off'.trans off.symm
+
+end
+
+section
+
+variable {b : L} {x : Span} {m : Array Bool} {i : UInt64}
+
+theorem mark_run (valid : ValidSpan b x) (base : UInt64) (rep : Represents b m (seen b x i))
+    (left : Nat) (endAt : i.toNat + left = x.count.toNat) :
+    ∃ flags, Represents b flags (member b x) ∧ ∀ out,
+      Runs (.collect 0 b.nc base x.count (withMask b flags #[]) x.start) out →
+      Runs (.mark i x.count b.nc base x.count (withMask b m b.work) x.start) out := by
+  induction left generalizing i m with
+  | zero =>
+    have eq := UInt64.toNat_inj.mp endAt
+    subst i
+    exact ⟨m, rep, fun _ => (mark_done (withMask b m b.work) b.nc base x).before⟩
+  | succ left ih =>
+    have lt : i < x.count := UInt64.lt_iff_toNat_lt.mpr (by omega)
+    obtain ⟨flags, final, run⟩ := ih (marked_bit valid lt rep) (by rw [successor lt]; omega)
+    exact ⟨flags, final, fun out next => (mark_step _ _ _ _ _ lt).before (run out next)⟩
+
+theorem clear_run (valid : ValidSpan b x) (ready : Scratch b) (w : Array UInt64)
+    (rep : Represents b m (live b x i))
+    (left : Nat) (endAt : i.toNat + left = x.count.toNat) :
+    Runs (.clear i x.count (withMask b m w) x.start) { b with work := w } := by
+  induction left generalizing i m with
+  | zero =>
+    have eq := UInt64.toNat_inj.mp endAt
+    subst i
+    rw [restored ready rep]
+    exact clear_done _ _
+  | succ left ih =>
+    have lt : i < x.count := UInt64.lt_iff_toNat_lt.mpr (by omega)
+    apply (clear_step _ _ _ lt).before
+    exact ih (cleared_bit valid lt rep) (by rw [successor lt]; omega)
+
+def denied (b : L) (base : UInt64) (x : Span) (c : UInt64) : Prop :=
+  sbool b.rrow (add base c) = true ∧ ¬member b x (sw b.clist c)
+
+-- Retain order and multiplicity as well as the empty/nonempty decision.
+noncomputable def excess (b : L) (base : UInt64) (x : Span) : Nat → Array UInt64
+  | 0 => #[]
+  | c + 1 => by
+    classical
+    exact if denied b base x c.toUInt64 then (excess b base x c).push (sw b.clist c.toUInt64)
+      else excess b base x c
+
+theorem excess_next (rep : Represents b m (member b x)) (base : UInt64) (lt : i < b.nc) :
+    appendMissing (withMask b m (excess b base x i.toNat)) base i =
+      withMask b m (excess b base x (i + 1).toNat) := by
+  have equivalence :
+      missing_capability (sbool b.rrow (add base i)) (sbool m (sw b.clist i)) = true ↔
+        denied b base x i := by
+    rw [denied, ← rep.2]
+    cases sbool b.rrow (add base i) <;> cases sbool m (sw b.clist i) <;> decide
+  rw [successor lt, excess]
+  have index : i.toNat.toUInt64 = i := UInt64.ofNat_toNat
+  by_cases d : denied b base x i
+  · have hit := equivalence.mpr d
+    rw [ite_eq_left (show denied b base x i.toNat.toUInt64 by rw [index]; exact d)]
+    simp only [index, appendMissing, withMask, hit]
+    rfl
+  · have miss := mt equivalence.mp d
+    rw [ite_eq_right (show ¬denied b base x i.toNat.toUInt64 by rw [index]; exact d)]
+    simp only [appendMissing, withMask, miss]
+    rfl
+
+theorem compare_run (valid : ValidSpan b x) (ready : Scratch b)
+    (rep : Represents b m (member b x)) (base : UInt64)
+    (left : Nat) (endAt : i.toNat + left = b.nc.toNat) :
+    Runs (.collect i b.nc base x.count (withMask b m (excess b base x i.toNat)) x.start)
+      { b with work := excess b base x b.nc.toNat } := by
+  induction left generalizing i with
+  | zero =>
+    have eq := UInt64.toNat_inj.mp endAt
+    subst i
+    apply (compare_done _ _ _ _).before
+    have initial : Represents b m (live b x 0) := by
+      exact ⟨rep.1, fun d => by simp [live, seen, rep.2]⟩
+    exact clear_run valid ready _ initial x.count.toNat (by simp)
+  | succ left ih =>
+    have lt : i < b.nc := UInt64.lt_iff_toNat_lt.mpr (by omega)
+    apply (compare_step _ _ _ _ x lt).before
+    rw [excess_next rep base lt]
+    exact ih (by rw [successor lt]; omega)
+
+theorem emitted_mask (valid : ValidSpan b x) (ready : Scratch b) (base : UInt64) :
+    Runs (.compare b base x.start x.count) { b with work := excess b base x b.nc.toNat } := by
+  have initial : Represents b b.marks (seen b x 0) := by
+    exact ⟨rfl, fun d => by simp [seen, ready.empty]⟩
+  obtain ⟨flags, rep, run⟩ := mark_run valid base initial x.count.toNat (by simp)
+  exact (mask_entry b base x).before
+    (run _ (compare_run (i := 0) valid ready rep base b.nc.toNat (by simp)))
+
+end
+
+section
+
+variable {g : Network} {b v : L} {x : Span}
+
+theorem no_excess (b : L) (base : UInt64) (x : Span) (n : Nat) (small : n ≤ b.nc.toNat) :
+    excess b base x n = #[] ↔ ∀ c, c.toNat < n → ¬denied b base x c := by
+  induction n with
+  | zero => simp [excess]
+  | succ n ih =>
+    have fit : n.toUInt64.toNat = n :=
+      Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.le_of_succ_le small) (UInt64.toNat_lt b.nc))
+    rw [excess]
+    split
+    · rename_i deniedNow
+      constructor
+      · intro h
+        have sz := congrArg Array.size h
+        simp at sz
+      · intro none
+        exact (none n.toUInt64 (by omega) deniedNow).elim
+    · rename_i allowedNow
+      rw [ih (Nat.le_of_succ_le small)]
+      constructor
+      · intro earlier c before
+        by_cases eq : c.toNat = n
+        · have same := UInt64.toNat_inj.mp (eq.trans fit.symm)
+          rw [same]
+          exact allowedNow
+        · exact earlier c (by omega)
+      · exact fun all c lt => all c (Nat.lt_succ_of_lt lt)
+
+theorem Runs.unique {a : PC} {u : L} (one : Runs a u) (two : Runs a v) : u = v := by
+  obtain ⟨i, first⟩ := one.code
+  obtain ⟨j, second⟩ := two.code
+  have left := first j
+  rw [Nat.add_comm] at left
+  exact congrArg Prod.snd (left.symm.trans (second i))
+
+def accepted (v : L) (base : UInt64) (x : Span) : Prop :=
+  Runs (.compare v base x.start x.count) { v with work := #[] }
+
+theorem mask_exact (valid : ValidSpan b x) (ready : Scratch b) (base : UInt64) :
+    accepted b base x ↔ ∀ c, c < b.nc → sbool b.rrow (add base c) = true →
+      member b x (sw b.clist c) := by
+  have actual := emitted_mask valid ready base
+  constructor
+  · intro success c lt bit
+    have empty : excess b base x b.nc.toNat = #[] :=
+      congrArg L.work (actual.unique success)
+    apply Classical.byContradiction
+    exact fun missing => (no_excess _ _ _ _ (Nat.le_refl _)).mp empty c
+      (UInt64.lt_iff_toNat_lt.mp lt) ⟨bit, missing⟩
+  · intro permits
+    have empty := (no_excess b base x _ (Nat.le_refl _)).mpr
+      (fun c lt no => no.2 (permits c (UInt64.lt_iff_toNat_lt.mpr lt) no.1))
+    rwa [empty] at actual
+
+-- These are the manifest and dependency spans selected by the caller.
+-- No premise supplies or assumes a correct constructed mask.
+structure Spans (g : Network) (b : L) where
+  node : UInt64 → Span
+  edge : UInt64 → UInt64 → Span
+  ceilings : ∀ p, active b p → ValidSpan b (node p)
+  budgets : ∀ p q, g.edge p q → ValidSpan b (edge p q)
+  package : ∀ p c, active b p → c < b.nc →
+    (member b (node p) (sw b.clist c) ↔ g.ceiling p c)
+  dependency : ∀ p q c, g.edge p q → c < b.nc →
+    (member b (edge p q) (sw b.clist c) ↔ g.budget p q c)
+
+def CheckedSpans (s : Spans g b) (v : L) : Prop :=
+  (∀ p, active b p → accepted v (mul p v.nc) (s.node p)) ∧
+    ∀ p q, g.edge p q → accepted v (mul q v.nc) (s.edge p q)
+
+theorem checked_span (frame : fixed v = fixed b) (ready : Scratch b)
+    (valid : ValidSpan b x) {p : UInt64} (ap : active b p) :
+    accepted v (mul p v.nc) x ↔ ∀ c, row b v p c → member b x (sw b.clist c) := by
+  have width := congrArg L.nc frame
+  have ids := congrArg L.ids frame
+  have columns := congrArg L.clist frame
+  change v.nc = b.nc at width
+  change v.ids = b.ids at ids
+  change v.clist = b.clist at columns
+  have marks := congrArg L.marks frame
+  change v.marks = b.marks at marks
+  have live : Scratch v := by
+    constructor
+    · rw [marks]
+      exact ready.empty
+    · rw [marks]
+      exact ready.limit
+    · rw [columns, width]
+      exact ready.columns
+  have fits : ValidSpan v x := by
+    constructor
+    · rw [ids]
+      exact valid.extent
+    · rw [ids]
+      exact valid.limit
+    · simp only [member, seen, ids, marks]
+      exact valid.targets
+  rw [mask_exact fits live]
+  simp only [width, columns, member, seen, ids]
+  exact ⟨fun h c bit => h c bit.2.1 bit.2.2, fun h c lt bit => h c ⟨ap, lt, bit⟩⟩
+
+theorem packed_ceiling (ok : Input g b) (ready : Scratch b) (s : Spans g b) :
+    ∃ v, Runs (.entry b) v ∧
+      (CheckedSpans s v ↔ ∃ solution, Checked g solution) := by
+  obtain ⟨v, run, frame, _, exactRows⟩ := emitted_closure ok
+  refine ⟨v, run, ?_⟩
+  rw [ceiling_exact]
+  constructor
+  · rintro ⟨nodes, edges⟩
+    constructor
+    · intro p c used
+      have bit := (exactRows _ _).mpr used
+      exact (s.package p c bit.1 bit.2.1).mp
+        ((checked_span frame ready (s.ceilings p bit.1) bit.1).mp (nodes p bit.1) c bit)
+    · intro p q c e used
+      have bit := (exactRows _ _).mpr used
+      exact (s.dependency p q c e bit.2.1).mp
+        ((checked_span frame ready (s.budgets p q e) bit.1).mp (edges p q e) c bit)
+  · rintro ⟨nodes, edges⟩
+    constructor
+    · intro p ap
+      exact (checked_span frame ready (s.ceilings p ap) ap).mpr (fun c bit =>
+        (s.package p c ap bit.2.1).mpr (nodes p c ((exactRows _ _).mp bit)))
+    · intro p q e
+      have aq := ((ok.edge p q).mp e).1
+      exact (checked_span frame ready (s.budgets p q e) aq).mpr (fun c bit =>
+        (s.dependency p q c e bit.2.1).mpr (edges p q c e ((exactRows _ _).mp bit)))
 
 end
 

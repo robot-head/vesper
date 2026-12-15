@@ -2704,13 +2704,22 @@ def _open_string_blocks(executable, omitted_names, regions, resolve, namespace):
     return "\n".join(equations)
 
 _PROPAGATE = "propagate"
+_COLLECT_EXCESS = "collect_excess"
 
 def _loom_label(key):
-    return _PROPAGATE if key == "W" else "$block_" + _PROPAGATE + "_" + key[1:]
+    entry = _PROPAGATE if key[0] == "W" else _COLLECT_EXCESS
+    return entry if len(key) == 1 else "$block_" + entry + "_" + key[1:]
 
 # Cut each loop exactly at its back edge. The worklist, parent and
 # capability loops form a single strongly connected component.
 _LOOM_REGIONS = [
+    ("C", "C1", [("C0", "C1"), ("C", "C0")]),
+    ("C1", "C1 C5", [("C4", "C1"), ("C2", "C4"), ("C3", "C5"), ("C1", "C2 C3")]),
+    ("C5", "C5 C12", [
+        ("C11", "C5"), ("C10", "C11"), ("C8", "C10"), ("C9", "C10"),
+        ("C6", "C8 C9"), ("C7", "C12"), ("C5", "C6 C7"),
+    ]),
+    ("C12", "C12", [("C15", "C12"), ("C13", "C15"), ("C14", ""), ("C12", "C13 C14")]),
     ("W", "W1", [("W0", "W1"), ("W", "W0")]),
     ("W1", "W1 W8", [
         ("W7", "W1"), ("W6", "W7"), ("W4", "W6"), ("W5", "W6"),
@@ -2743,9 +2752,9 @@ def _loom_rows(solve):
     _require("let nc" not in index and "let np" not in index, "Changed Loom worklist dimensions")
     _require("    propagate(inout l);\n    final_checks(inout l);" in solve, "Missing Loom propagation call")
     _require("use self::anvil_test_table::{missing_capability};" in solve, "Changed Loom predicate import")
-    for base in ["base", "tb"]:
-        call = "if missing_capability(sbool(in l.rrow, add(" + base + ", c)), sbool(in l.mk, id)) {"
-        _require(solve.count(call) == 1, "Changed Loom final check " + base)
+    for args in ["base, m.ceil_at, m.ceil_n", "tb, d.eff_at, d.eff_n"]:
+        call = _COLLECT_EXCESS + "(inout l, " + args + ");"
+        _require(solve.count(call) == 1, "Changed Loom mask call " + args)
     return head + reset + rest
 
 def _loom_input(ctx, root, artifacts, source):
@@ -2755,7 +2764,7 @@ def _loom_input(ctx, root, artifacts, source):
     lib = ctx.std.fs.read_to_string(root + "/" + _LOOM_LIB)
     # Project the state to the fields used below. Any further field
     # access in the suffix will fail compilation of the extracted unit.
-    fields = ["np", "nc", "rrow", "hasn", "queued", "queue", "pstart", "plist"]
+    fields = ["ids", "np", "nc", "clist", "rrow", "hasn", "queued", "mk", "queue", "work", "pstart", "plist"]
     header = "pub struct L {"
     decl = _checker_piece(lib, header, "}")
     members = [line for line in decl.splitlines() if line.strip().partition(":")[0] in fields]
@@ -2767,29 +2776,39 @@ def _loom_input(ctx, root, artifacts, source):
         _checker_piece(solve, "fn setb(", "fn setw("),
         _checker_piece(pred, "pub fn missing_capability(", "}") + "\n}",
         _loom_rows(solve),
+        _checker_piece(util, "pub fn id_at(", "pub fn soff("),
+        _checker_piece(solve, "fn " + _COLLECT_EXCESS + "(", "fn check_node("),
     ]
     for bad in [
         solve.replace("l.queue.clear();", ""),
         solve.replace("propagate(inout l);", ""),
-        solve.replace("sbool(in l.mk, id)", "false"),
+        solve.replace("d.eff_at, d.eff_n", "d.name, d.eff_n"),
+        solve.replace("m.ceil_at, m.ceil_n", "m.name, m.ceil_n"),
     ]:
         err, _ = catch(_loom_rows, bad)
         _require(err, "Accepted a missing Loom worklist boundary")
     unit = "LoomChecks.ves"
-    ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join([piece.strip() for piece in pieces]) + "\n")
+    # Lean reserves L.mk for the constructor. Rename only this field
+    # and its three projections in the extracted translation unit.
+    code = "\n\n".join([piece.strip() for piece in pieces]) + "\n"
+    mark = "mk: ChunkSeq[bool]"
+    _require("marks" not in code and code.count(mark) == 1 and code.count("l.mk,") == 3,
+             "Changed Loom mask field")
+    code = code.replace(mark, "marks: ChunkSeq[bool]").replace("l.mk,", "l.marks,")
+    ctx.std.fs.write(artifacts + "/" + unit, code)
     return unit
 
 def _loom_equations(executable):
     return _open_string_blocks(executable, _LOOM_LOOPS, _LOOM_REGIONS, _loom_label, "Vesper.LoomBlocks")
 
 def _loom_module(report, executable):
-    expected = [_PROPAGATE + ": fuel"]
+    expected = [_COLLECT_EXCESS + ": fuel", _PROPAGATE + ": fuel"]
     proof = _proof_report(report, executable, _LOOM_LOOPS, expected)
     equations = _loom_equations(executable)
     for entry, _, _ in _LOOM_REGIONS:
         err, _ = catch(_loom_equations, executable.replace("«" + _loom_label(entry) + "»", "«other»"))
         _require(err, "Accepted a changed Loom block " + entry)
-    err, _ = catch(_proof_report, report.replace(expected[0], _PROPAGATE + ": total"), executable, _LOOM_LOOPS, expected)
+    err, _ = catch(_proof_report, report.replace(expected[0], _COLLECT_EXCESS + ": total"), executable, _LOOM_LOOPS, expected)
     _require(err, "Accepted a changed Loom totality report")
     return proof + "\n" + equations
 
@@ -7350,6 +7369,43 @@ _DEPENDENCIES = {
             _LOOM + "allowed_iff",
             "Vesper.ReleaseContract.ceiling_exact",
             "Vesper.propagate$fuel",
+        ],
+        _LOOM + "mask_entry": ["Vesper.LoomBlocks.openC", "Vesper.collect_excess$fuel"],
+        _LOOM + "mark_step": ["Vesper.LoomBlocks.openC1", _LOOM + "writeMark"],
+        _LOOM + "mark_done": ["Vesper.LoomBlocks.openC1", _LOOM + "emptyWork"],
+        _LOOM + "compare_step": ["Vesper.LoomBlocks.openC5", _LOOM + "appendMissing"],
+        _LOOM + "compare_done": ["Vesper.LoomBlocks.openC5"],
+        _LOOM + "clear_step": ["Vesper.LoomBlocks.openC12", _LOOM + "writeMark"],
+        _LOOM + "clear_done": ["Vesper.LoomBlocks.openC12"],
+        _LOOM + "span_id": [_LOOM + "word_read", "Vesper.id_at"],
+        _LOOM + "span_next": [_LOOM + "span_id", _LOOM + "successor"],
+        _LOOM + "span_bit": [_LOOM + "span_id"],
+        _LOOM + "marked_bit": [_LOOM + "span_bit", _LOOM + "span_next", _LOOM + "set_read"],
+        _LOOM + "cleared_bit": [_LOOM + "span_bit", _LOOM + "span_next", _LOOM + "set_read"],
+        _LOOM + "restored": [_LOOM + "bit_read"],
+        _LOOM + "mark_run": [_LOOM + "mark_done", _LOOM + "mark_step", _LOOM + "marked_bit"],
+        _LOOM + "clear_run": [
+            _LOOM + "clear_done",
+            _LOOM + "clear_step",
+            _LOOM + "cleared_bit",
+            _LOOM + "restored",
+        ],
+        _LOOM + "excess_next": ["Vesper.missing_capability", _LOOM + "excess"],
+        _LOOM + "compare_run": [
+            _LOOM + "compare_step",
+            _LOOM + "compare_done",
+            _LOOM + "clear_run",
+            _LOOM + "excess_next",
+        ],
+        _LOOM + "emitted_mask": [_LOOM + "mask_entry", _LOOM + "mark_run", _LOOM + "compare_run"],
+        _LOOM + "no_excess": [_LOOM + "excess", _LOOM + "denied"],
+        _LOOM + "Runs.unique": [_LOOM + "Runs"],
+        _LOOM + "mask_exact": [_LOOM + "emitted_mask", _LOOM + "Runs.unique", _LOOM + "no_excess"],
+        _LOOM + "checked_span": [_LOOM + "mask_exact", _LOOM + "fixed"],
+        _LOOM + "packed_ceiling": [
+            _LOOM + "emitted_closure",
+            _LOOM + "checked_span",
+            "Vesper.ReleaseContract.ceiling_exact",
         ],
     },
     "ExportCorrespondence": {
