@@ -2,6 +2,45 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 parser progress and byte addresses (#7802)
+
+**Owner review requested** for the Chapter 1 text, evidence matrix,
+review tracker and this record.
+
+At `32ebe3ea0`, the Chapter 1 command below replayed 1,337 theorems in
+29 modules, including the native audit. At `c5dce75c1` the native audit
+timed out on Fission. Neither run certifies the subsequent additions.
+Use the rebuilt component, native CLI, Lean 4.35.0 and Typst 0.15.1
+with the linked runtime setup below.
+
+```text
+env QEMU_AARCH64=QEMU VESPER_FIBER_ARTIFACTS=TARGET aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
+aspect manuscript test
+aspect ci tests release-validation
+```
+
+Focused kernel replay covered 20 storage, 27 event and 16 progress
+theorems, checking 73, 99 and 61 dependency links respectively.
+The optimizer search replay checked 12 roots and 121 links. The
+audits used only the three standard axioms. Mutating the threshold,
+branch or child order failed the parser controls. The successful
+trace preserves the operator order and earlier arena rows. Progress
+depends on operand parsing, source sites and space bounds. The full
+recursive parser and its executable correspondence are still open.
+
+The release comparison below also replays `field_access` on the
+decoded variants of both objects. Its aligned base can be anywhere
+the object fits, including immediately below the address limit.
+The proof covers every field byte and every later field in the same
+variant. It does not prove that each native instruction uses those
+addresses. The wide mirror comparison passed on all six targets with
+this additional root. Only the Linux x86-64 consumer ran natively.
+
+At `c5dce75c1` the separate `aspect manuscript bootstrap-evidence`
+command below passed with 1,175 theorems. It used the pinned seed,
+the CLI core and component from the same build and the WAL executable
+compiled by that component.
+
 ## Chapter 1 wide mirrors and graph closure (#7802)
 
 **Owner review requested** for §§1 and 12 and these evidence updates.
@@ -216,6 +255,41 @@ WASMTIME run --dir .::. CLI.wasm forge lean tests/fixtures/lean_extract/escrow_v
 aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 ```
 
+## Chapter 1 production arena search (#7802)
+
+**Owner review required for the manuscript and evidence matrix.** The
+generated solver terminates for all requests and candidates at every
+depth of at least 1,026 layers. The bound allows a full cycle of memo
+probes with no assumption about the hash distribution. The proof follows
+all nine insertions, the union, the nine pending reinsertions, class
+sorting, cost propagation and extraction. The selected five-node plan
+decodes every valid candidate, including the full range of stored words.
+The generated production proposal agrees with `checked_candidate` at
+every depth of at least 1,031 layers. A failed check returns an explicit
+rejection. These sufficient bounds make no minimality claim.
+`closed_sufficient` gives a threshold for the entire emitted traversal
+on any AST with a valid name insertion history and any encoded table.
+Every deeper run returns the same result, including on malformed tables
+and missing operators. The higher-order checker using the checked candidate
+and the reconstructed operator lookup returns that same result at the
+corresponding depth. Correspondence with the shipped executable
+remains open.
+
+The five new proof files compiled with Lean 4.35.0 as two scratch
+modules importing the generated optimizer and correspondence proofs from
+the closed-import check below. Kernel replay checked 11,817 declarations
+for 12 claims with 121 required dependencies, no macro markers and only
+`propext`, `Classical.choice` and `Quot.sound`. `aspect manuscript test`
+passed. The integrated Stage 2 run passed all 26 cases, including
+`tail_arena_witness_checks_the_extracted_bump` with high-bit words,
+overflow, exhaustion, zero alignment and corrupted plans. Repeat the
+full replay on the integrated compiler.
+
+```text
+aspect manuscript test
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
+```
+
 ## Chapter 1 closed optimizer imports (#7802)
 
 **Owner review required for the manuscript and evidence matrix.** The
@@ -227,7 +301,7 @@ exhaustion. `closed_history` recovers the ordered attempts, decoded
 graph plans and linked allocator conclusion without supplying a lookup
 or search callback. It requires an insertion history and representable sizes. The
 proof works at every fuel depth because increasing the lookup budget
-preserves completed results, including misses. Search termination and
+preserves completed results, including misses. At this stage search termination and
 whole-compiler executable equivalence remain open.
 
 Stage 2 optimized and unoptimized extraction and report checks passed
@@ -619,6 +693,26 @@ aspect manuscript test
 aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
 ```
+
+## Chapter 1 Forge host gate tables (#7802)
+
+**Owner review requested** for the gate directory and permission description, evidence matrix, gap 22 and this record.
+
+Use the definition search commands below. Aspect checks the Rust header positions, offset reservation and writes, ordered dictionaries, projection of expansion origins, parent and operation rows, and gate binding. Changes to the offset, source projection, parent lookup, origin row or gate argument failed the source checks. Optimized and unoptimized extraction still gave the same generated source as the graph walk branch run. Lean 4.35.0 compiled the full proof. Three kernel replay requests checked all 312 Forge theorems and the declared dependencies. Only `propext`, `Classical.choice` and `Quot.sound` occurred.
+
+`packed_gate` derives the index, grant and operation reads for arbitrary variable-length runs. `host_gate` derives the gate trace from numbered host records and typed operations. `host_dispatch` verifies the audit decision against typed grants on the successful lookup branch. A finite invocation path to source has distinct identifiers, so its length is bounded by the expansion directory. The trace requires these paths, the relevant policies and caller ceilings, search and collection contracts, a common graph dictionary and representable input sizes. Source checks do not certify Rust compilation, native binding behavior, generation of the input graph or expansion records, or the interpretation of the entire output.
+
+All 34 authority tests passed on the queue build. A source-only operation between generated calls preserved the later expansion index and did not trigger a macro denial. The final call failed on a missing exact grant and succeeded with a matching effect grant. Rust formatting and the Clippy driver passed.
+
+## Chapter 1 Forge typed authorities and success decoding (#7802)
+
+**Owner review requested** for the interning and decoding description, evidence matrix, gap 22 and this record.
+
+Use the definition search commands below. Aspect checks the Rust authority and effect collections, numbering and grant lookups, the operation words, the host call and the success cursor. Mutations redirecting the search, authority rows, grant lookup, path coordinates record insertion or the handler effect package failed those checks. The extracted Lean source still has SHA-256 `542f6f1b3512f74558613ab1ecd50280e8396f83432d45afbd9e953c3035acaf`. Lean 4.35.0 compiled the full proof and three kernel replay requests checked the 278 Forge theorems and their declared dependencies. Only `propext`, `Classical.choice` and `Quot.sound` occurred.
+
+`host_use` and `host_handler` relate the fuelled graph routines to typed host requirements on arbitrary input rows under the graph bounds. They cover initial handler rules and show that the success decoder reaches the end of the report, reading distinct keys and the recorded paths converted to 32-bit coordinates. `interned_grants` covers exact and effect matches and absent keys. The collection contracts assume unique keys below the absence marker, a correct search, the specified unions for authorities and effects, and host-sized counts. Node and edge identifiers are already encoded. Source checks bind the Rust operations to these contracts. They do not verify the Rust language, standard library, FFI, graph construction from executable code, fault decoding or the full gate tables.
+
+All 33 authority tests passed on the queue build, including colliding text and integer displays, distinct packages, maximum definition coordinates and absent grants. Rust formatting and the Clippy driver passed.
 
 ## Chapter 1 Forge reachable requirements (#7802)
 

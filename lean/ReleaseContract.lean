@@ -199,4 +199,43 @@ theorem layout_bounds (layouts : List VariantLayout)
     obtain ⟨position, bounds⟩ := ih _ valid.2
     exact ⟨by simpa [Nat.add_assoc] using position, bounds⟩
 
+-- The ABI consumer addresses bytes relative to an aligned object base.
+-- The release task supplies the word width and address space for the target.
+def aligned (word limit : Nat) (v : VariantLayout) : Bool :=
+  decide (0 < word ∧ v.size < limit ∧ v.size % word = 0 ∧ v.payloadStart % word = 0) &&
+    v.fields.all (fun f => decide (f.1 % word = 0 ∧ f.2 % word = 0))
+
+def FieldAccess (word limit : Nat) (v : VariantLayout) : Prop :=
+  ∀ base, base % word = 0 → base + v.size ≤ limit →
+    ∀ before offset width after,
+      v.fields = before ++ (offset, width) :: after →
+      (base + offset) % word = 0 ∧ width % word = 0 ∧
+      ∀ byte, byte < width →
+        base + v.payloadStart ≤ base + offset + byte ∧
+        base + offset + byte < base + v.size ∧
+        base + offset + byte < limit ∧
+        ∀ middle next count tail, after = middle ++ (next, count) :: tail →
+          base + offset + byte < base + next
+
+theorem field_access (word limit : Nat) (layouts : List VariantLayout)
+    (bounds : ∀ v ∈ layouts, LayoutBounds v)
+    (ok : layouts.all (aligned word limit) = true) :
+    ∀ v ∈ layouts, FieldAccess word limit v := by
+  intro v mem base ha fits before offset width after split
+  have valid := List.all_eq_true.mp ok v mem
+  have here : (offset, width) ∈ v.fields := by simp [split]
+  obtain ⟨pos, _, endBound⟩ := bounds v mem _ _ _ _ split
+  simp only [aligned, Bool.and_eq_true] at valid
+  have spans := List.all_eq_true.mp valid.2 (offset, width) here
+  have parts : offset % word = 0 ∧ width % word = 0 := of_decide_eq_true spans
+  refine ⟨by rw [Nat.add_mod, ha, parts.1]; simp, parts.2, ?_⟩
+  intro byte within
+  refine ⟨by omega, by omega, by omega, ?_⟩
+  intro middle next count tail later
+  have joined : v.fields = (before ++ (offset, width) :: middle) ++ (next, count) :: tail := by
+    simp [split, later]
+  have following := (bounds v mem _ _ _ _ joined).1
+  simp only [List.map_append, List.map_cons, List.sum_append, List.sum_cons] at following
+  omega
+
 end Vesper.ReleaseContract

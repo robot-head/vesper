@@ -1,0 +1,134 @@
+namespace Vesper.ArenaCorrespondence
+open TableEquations
+
+variable (p : Pass) (a : Ast)
+
+theorem attempt_sufficient (body : UInt32) (n : Nat)
+    (done : ∀ r, «production_proposal$fuel» (m := Option) (n+2) .Search r = some (p.propose r)) :
+    boundAttempt p a body (n+8) = some (p.step a body) := by
+  rw [attempt_exact]
+  unfold boundAttempt
+  cases tail : tail_at a.exprs.items a.lists.items p.syn body with
+  | none =>
+    simp only [«bound_attempt_body$fuel», «$block_bound_attempt_body_0$fuel»,
+      «$block_bound_attempt_body_2$fuel», tail]
+    rfl
+  | some id =>
+    cases request : interner_request a p.k p.rows p.syn p.keys id with
+    | none =>
+      simp only [«bound_attempt_body$fuel», «$block_bound_attempt_body_0$fuel»,
+        «$block_bound_attempt_body_3$fuel», «$block_bound_attempt_body_1$fuel»,
+        «$block_bound_attempt_body_6$fuel», tail, request]
+      rfl
+    | some r =>
+      simp only [«bound_attempt_body$fuel», «$block_bound_attempt_body_0$fuel»,
+        «$block_bound_attempt_body_3$fuel», «$block_bound_attempt_body_1$fuel»,
+        «$block_bound_attempt_body_7$fuel», «$block_bound_attempt_body_5$fuel», tail, request,
+        done, Option.bind_eq_bind, Option.bind_some]
+      cases p.propose r <;> rfl
+
+/-- Seven frames enter the checked search through production_proposal. -/
+def proposalDepth : Nat := searchDepth + 7
+
+theorem attempt_at (body : UInt32) (n : Nat) (go : p.propose = checked_candidate)
+    (enough : proposalDepth+6 ≤ n) :
+    boundAttempt p a body n = some (p.step a body) := by
+  unfold proposalDepth searchDepth at enough
+  obtain ⟨m, rfl⟩ : ∃ m, n = m+8 := ⟨n-8, by omega⟩
+  apply attempt_sufficient
+  intro r
+  rw [go, show m+2 = (m+2-proposalDepth)+searchDepth+7 by
+    unfold proposalDepth searchDepth
+    omega]
+  exact proposal_complete _ r
+
+theorem traversal_budget {r : ModuleRows} {start limit : UInt64} {xs : List RowVisit}
+    (go : p.propose = checked_candidate) (trace : BodyTrace r limit start xs) :
+    ∃ need : Nat, ∀ a c, p.read a = r → ∀ n ≥ need,
+      boundLoop p a start limit c n = some (drive p xs a c) := by
+  induction trace with
+  | @done i next cost scan =>
+    refine ⟨max cost 2 + 1, ?_⟩
+    intro a c stable n enough
+    obtain ⟨m, rfl⟩ : ∃ m, n = m+1 := ⟨n-1, by omega⟩
+    rw [bound_next, stable, scan_result scan, ite_eq_left (by omega)]
+    obtain ⟨j, rfl⟩ : ∃ j, m = j+2 := ⟨m-2, by omega⟩
+    rfl
+  | @hit i next cost b xs scan tail ih =>
+    obtain ⟨need, ih⟩ := ih
+    refine ⟨max (max cost (need+4)) (proposalDepth+8) + 1, ?_⟩
+    intro a c stable n enough
+    obtain ⟨m, rfl⟩ : ∃ m, n = m+1 := ⟨n-1, by omega⟩
+    rw [bound_next, stable, scan_result scan, ite_eq_left (by omega)]
+    simp only [Option.bind_some, bound_visit, ite_eq_left (show 4 ≤ m by omega),
+      attempt_at p a b _ go (show proposalDepth+6 ≤ m-2 by omega)]
+    exact ih _ _ ((attempt_frame ..).trans stable) _ (by omega)
+
+open _root_.Lookup.Vesper.InternerProof
+
+theorem operators_budget (a : Ast) (rows : Array TypeRow) (ids : Option (UInt32 × UInt32)) :
+    ∃ need result, ∀ n ≥ need,
+      «bound_specialize_operators$fuel» (m := Option) n a rows ids .Search = some result ∧
+      «specialize_operators$fuel» (m := Option) n a rows ids checked_candidate = some result := by
+  cases ids with
+  | none =>
+    refine ⟨6, (false, a), ?_⟩
+    intro n enough
+    rw [← Nat.sub_add_cancel enough]
+    exact ⟨(bound_select a (n-6) rows 0 0).2, (specialize_fuel a rows checked_candidate 0 0 (n-6+2)).2⟩
+  | some pair =>
+    obtain ⟨le, add⟩ := pair
+    let p := operatorPass rows checked_candidate le add
+    obtain ⟨xs, trace⟩ := body_trace_total (p.read a) 0 a.m_items.size.toUInt64
+    obtain ⟨need, run⟩ := traversal_budget p rfl trace
+    obtain ⟨cost, regular⟩ := pass_budget p trace
+    refine ⟨max need cost+6, drive p xs a false, ?_⟩
+    intro n enough
+    obtain ⟨m, rfl⟩ : ∃ m, n = m+6 := ⟨n-6, by omega⟩
+    rw [(bound_select a m rows le add).1]
+    refine ⟨run a false rfl m (by omega), ?_⟩
+    rw [(specialize_fuel a rows checked_candidate le add (m+2)).1]
+    have rhs := regular a false rfl m
+    rw [ite_eq_left (by omega)] at rhs
+    exact rhs
+
+/-- No shape, type-code validity or matching-body hypothesis is
+necessary for termination of the closed traversal. For each input,
+all sufficiently deep runs return the same answer. The higher-order
+checker starts one frame later. Its lookup starts after both entry
+frames and its proposal calls the checked candidate directly. -/
+theorem closed_sufficient (a : Ast) (codes : Array UInt64) {capacity : UInt64} {initial : Lookup.Vesper.Interner}
+    {history : List String} (start : Initializes capacity initial)
+    (added : Added initial history (lookupTable a.names)) :
+    ∃ need result, ∀ n ≥ need, «closed_specialize_tail_arenas$fuel» (m := Option) n a codes =
+      some result ∧
+      «specialize_checked$fuel» (m := Option) (n-1) a codes (lookupFrom emptyBase (n-2)) checked_candidate =
+        some result := by
+  let table := finished codes (appended codes (rowCount codes) true #[])
+  obtain ⟨lookupLimit, lookup⟩ := history_lookup a start added emptyBase
+  obtain ⟨scanLimit, result, scan⟩ := operators_budget a table.2 (historyIds history)
+  let need := max (3 * rowCount codes + 4) (max lookupLimit scanLimit)
+  refine ⟨need+2, ?_⟩
+  by_cases guard : (table.1 && «Arena::len» a.effect_decls != 0) = true
+  · refine ⟨((result.1, table.2), result.2), ?_⟩
+    intro n enough
+    obtain ⟨m, rfl⟩ : ∃ m, n = m+2 := ⟨n-2, by omega⟩
+    unfold need at enough
+    have ids := lookup m (by omega)
+    have calls := scan m (by omega)
+    rw [closed_run, Nat.add_sub_cancel, show m+2-1 = m+1 by omega, entry_fuel,
+      checked_type_rows_exact, ite_eq_left (by omega)]
+    change (some table).bind _ = _ ∧ (some table).bind _ = _
+    simp only [Option.bind_eq_bind, Option.bind_some, guard, ↓reduceIte, ids.1, ids.2, calls.1, calls.2]
+    exact ⟨rfl, rfl⟩
+  · refine ⟨((false, table.2), a), ?_⟩
+    intro n enough
+    obtain ⟨m, rfl⟩ : ∃ m, n = m+2 := ⟨n-2, by omega⟩
+    unfold need at enough
+    rw [closed_run, show m+2-1 = m+1 by omega, entry_fuel,
+      checked_type_rows_exact, ite_eq_left (by omega)]
+    change (some table).bind _ = _ ∧ (some table).bind _ = _
+    simp only [Option.bind_some, guard]
+    exact ⟨rfl, rfl⟩
+
+end Vesper.ArenaCorrespondence

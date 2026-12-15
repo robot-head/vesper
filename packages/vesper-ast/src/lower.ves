@@ -41,7 +41,7 @@ use self::{
     BOUNDED_EFFECT_GRADE_NAME, EQUALITY_EFFECT_GRADE_NAME, GHOST_EXPR_OPERATOR, GHOST_LET_OPERATOR,
     GHOST_ARG_OPERATOR, GHOST_TYPE_NAME, GHOST_DECL_NAME, GHOST_MEASURE_TYPE_NAME,
     GHOST_INDEX_BOUND_NAME, GHOST_INDEX_EXPR_NAME, MODE_SPEC_TYPE_NAME, EX_FIELD, EX_UNARY,
-    EXPLICIT_PASS_BASE, PROJECTION_BRANCH_WORDS, PROJECTION_BRANCH_PATH
+    EXPLICIT_PASS_BASE, PROJECTION_BRANCH_WORDS, PROJECTION_BRANCH_PATH, ABSENT_CHILD
 };
 use self::text::{parse_float, parse_f32, decode_string};
 use self::{OUT_RECEIVER_MARKER, OUT_STORAGE};
@@ -53,7 +53,7 @@ use self::generators::{
     GENERATOR_KEYWORD_NODE, STMT_EXPR, PAT_BIND, INFERRED_TYPE, EX_STRUCT, capture_constructor_type,
     EX_ASSIGN, EX_INDEX
 };
-use @vesper-std/arena::{idx_from_raw};
+use @vesper-std/arena::{Arena, idx_from_raw};
 use @vesper-std/intern::{Interner, symbol_from_id};
 use self::generator_graph::{name_at_least};
 use @vesper/front::{P, Tokens};
@@ -784,15 +784,27 @@ pub fn mk(inout l: L, kind: u8, start: u64, end: u64, a: u32, b: u32, c: u32) ->
     if kind == EX_NAME {
         note_inline_reference(inout l, a);
     }
-    let i = l.ast.exprs.alloc(ExprNode {
+    store_expr(inout l.ast.exprs, kind, start, end, a, b, c)
+}
+
+fn store_expr(
+    inout exprs: Arena[ExprNode],
+    kind: u8,
+    start: u64,
+    end: u64,
+    a: u32,
+    b: u32,
+    c: u32
+) -> u32 {
+    let i = exprs.alloc(ExprNode {
         kind: kind,
         start: n32(start),
         end: n32(end),
         a: a,
         b: b,
         c: c,
-        d: none(),
-        e: none()
+        d: ABSENT_CHILD,
+        e: ABSENT_CHILD
     });
     i.raw()
 }
@@ -7558,6 +7570,40 @@ test {
             && nested_operator(in "fn f() { x +% y +% z }", in "+%", in "+%", true)
             && nested_operator(in "fn f() { x +% (y +% z) }", in "+%", in "+%", false)
             && !nested_operator(in "fn f() { x +%= y }", in "+%", in "+%", true)
+    }
+
+    fn test_binary_children() -> bool {
+        let source = "fn f() { x +% y /* café */ <= z +% w +% u }";
+        let l = lower_source(in source);
+        if !l.p.d.code.is_empty() || l.desync != 0 {
+            return false;
+        }
+        let mut i = l.ast.exprs.len();
+        while i > 0 {
+            i = i -% 1;
+            let node = expr_at(in l.ast, n32(i));
+            if node.kind == EX_BINARY {
+                let lhs = expr_at(in l.ast, node.b);
+                let rhs = expr_at(in l.ast, node.c);
+                let inner = expr_at(in l.ast, rhs.b);
+                return l.ast.names.symbol_eq(symbol_from_id(node.a), in "<=")
+                    && l.ast.names.symbol_eq(symbol_from_id(lhs.a), in "+%")
+                    && lhs.kind == EX_BINARY
+                    && rhs.kind == EX_BINARY
+                    && inner.kind == EX_BINARY
+                    && lhs.a == rhs.a
+                    && inner.a == rhs.a
+                    && node.b < rhs.b
+                    && rhs.b < node.c
+                    && node.c < n32(i)
+                    && node.start == lhs.start
+                    && node.end == rhs.end
+                    && rhs.start == inner.start
+                    && node.d == none()
+                    && node.e == none();
+            }
+        }
+        false
     }
 
     fn call_shape(in source: Str, expected: u8, type_count: u64) -> bool {
