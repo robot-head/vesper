@@ -219,48 +219,49 @@ def Ready.point : Ready α → CancelPoint
   | .yielded => .afterYield
   | .io .. => .duringIo
 
-structure Owner (α : Type) where
+structure Owner (α β : Type) where
+  continuation : β
   slot : UInt64
   original : Ready α
   wrapped : Bool
 
-def Owner.entry (o : Owner α) : ReadyEntry :=
+def Owner.entry (o : Owner α β) : ReadyEntry :=
   if o.wrapped then cancelled (o.original.entry o.slot) else o.original.entry o.slot
 
-def Owner.cancel (o : Owner α) : Owner α := {o with wrapped := true}
+def Owner.cancel (o : Owner α β) : Owner α β := {o with wrapped := true}
 
-def Owner.event (o : Owner α) : Wake α :=
+def Owner.event (o : Owner α β) : Wake α :=
   if o.wrapped then .cancelled o.original.wake else o.original.wake
 
-theorem dispatch_owner (tags : Operation → UInt32) (o : Owner α) (scope : Bool) :
+theorem dispatch_owner (tags : Operation → UInt32) (o : Owner α β) (scope : Bool) :
     o.event.inner = o.original.wake ∧
     dispatch.validate tags (o.original.pending tags) o.event scope =
       some ⟨o.wrapped, scope, o.original.point⟩ := by
   rw [validates_exactly]
-  obtain ⟨slot, original, wrapped⟩ := o
+  obtain ⟨_, slot, original, wrapped⟩ := o
   cases wrapped <;> cases original <;>
     simp [Owner.event, Ready.wake, Wake.inner, Wake.wrapped, Ready.pending, Ready.point, Expected]
 
-theorem enqueue_owner (os : List (Owner α)) (id : UInt64) (r : Ready α)
+theorem enqueue_owner (os : List (Owner α β)) (id : UInt64) (c : β) (r : Ready α)
     (h : Live s (os.map Owner.entry)) (room : s.ready.size+1 < 2^64) :
-    Live (r.enqueue id s) ((os ++ [Owner.mk id r false]).map Owner.entry) := by
+    Live (r.enqueue id s) ((os ++ [Owner.mk c id r false]).map Owner.entry) := by
   rw [List.map_append]
   cases r with
   | spawn => exact spawn s _ h room id
   | yielded => exact yielded s _ h room id
   | io _ ok bytes errno => exact io s _ h room id ok bytes errno
 
-theorem cancel_owners (os : List (Owner α)) (h : Live s (os.map Owner.entry)) (fuel : Nat) :
+theorem cancel_owners (os : List (Owner α β)) (h : Live s (os.map Owner.entry)) (fuel : Nat) :
     ∃ after, «scheduler_cancel_all$fuel» (m := Option) (fuel + 3*os.length + 4) s =
       some (os.length.toUInt64, after) ∧ Live after ((os.map Owner.cancel).map Owner.entry) := by
-  have same : ∀ o : Owner α, cancelled o.entry = o.cancel.entry := by
+  have same : ∀ o : Owner α β, cancelled o.entry = o.cancel.entry := by
     intro o
     simp [Owner.entry, Owner.cancel, cancelled]
     split <;> rfl
   simpa only [List.length_map, List.map_map, Function.comp_def, same] using
     cancel_all s _ h fuel
 
-theorem pop_owner (tags : Operation → UInt32) (o : Owner α) (os : List (Owner α)) (scope : Bool)
+theorem pop_owner (tags : Operation → UInt32) (o : Owner α β) (os : List (Owner α β)) (scope : Bool)
     (h : Live s ((o::os).map Owner.entry)) :
     ∃ d e, parseDispatch dispatchSource = some d ∧ (scheduler_pop_ready s).1 = some e ∧
       e.fiber_id = o.slot ∧ Live (scheduler_pop_ready s).2 (os.map Owner.entry) ∧
@@ -269,7 +270,7 @@ theorem pop_owner (tags : Operation → UInt32) (o : Owner α) (os : List (Owner
         some ⟨o.wrapped, scope, o.original.point⟩ := by
   obtain ⟨head, tail⟩ := pop s _ o.entry h
   refine ⟨dispatch, o.entry, dispatch_decoded, head, ?_, tail, dispatch_owner tags o scope⟩
-  obtain ⟨slot, original, wrapped⟩ := o
+  obtain ⟨_, slot, original, wrapped⟩ := o
   cases wrapped <;> cases original <;> rfl
 
 open TableEquations
@@ -349,5 +350,476 @@ theorem cancel_exact (rest : Cursor) (k fuel : Nat) (h : Live s xs) :
       simp only [«scheduler_cancel_all$fuel», «$block_scheduler_cancel_all_0$fuel»]
       exact proof
     · exact cancel_short s xs ⟨pre,eq,hd,bound⟩ fuel (by omega)
+
+-- The free list is written top first. Payloads may include a continuation,
+-- file, buffer and completion. Neither the queue nor its slot IDs copy them.
+section
+
+structure Slab (α : Type) where
+  slots : Array (Option α)
+  free : List Nat
+
+def Slab.insert (s : Slab α) (x : α) : UInt64 × Slab α :=
+  match s.free with
+  | i :: rest => (i.toUInt64, ⟨s.slots.setIfInBounds i (some x), rest⟩)
+  | [] => (s.slots.size.toUInt64, ⟨s.slots.push (some x), []⟩)
+
+def Slab.remove (s : Slab α) (id : UInt64) : Option (α × Slab α) := do
+  let some x ← s.slots[id.toNat]? | none
+  return (x, ⟨s.slots.setIfInBounds id.toNat none, id.toNat :: s.free⟩)
+
+def Slab.live (s : Slab α) (f : α → α) : Slab α :=
+  ⟨s.slots.map (Option.map f), s.free⟩
+
+abbrev Payload (α β : Type) := β × Ready α × Bool
+
+def Owner.value (o : Owner α β) : Payload α β := (o.continuation, o.original, o.wrapped)
+
+structure Tracks (s : Slab (Payload α β)) (os : List (Owner α β)) : Prop where
+  width : s.slots.size < 2^64
+  count : s.slots.size = s.free.length + os.length
+  vacant : ∀ i ∈ s.free, s.slots[i]? = some none
+  present : ∀ o ∈ os, s.slots[o.slot.toNat]? = some (some o.value)
+  freeOnce : s.free.Nodup
+  liveOnce : (os.map Owner.slot).Nodup
+
+theorem start_tracking : Tracks (α := α) (β := β) ⟨#[], []⟩ [] := by
+  constructor <;> simp
+
+variable {s : Slab (Payload α β)} {os : List (Owner α β)}
+
+theorem free_disjoint (h : Tracks s os) {i : Nat} (free : i ∈ s.free) {o : Owner α β}
+    (owned : o ∈ os) : i ≠ o.slot.toNat := by
+  intro eq
+  have a := h.vacant i free
+  rw [eq, h.present o owned] at a
+  cases a
+
+theorem remove_slot (o : Owner α β) (h : Tracks s (o::os)) :
+    ∃ t, s.remove o.slot = some (o.value,t) ∧ Tracks t os := by
+  have row := h.present o (by simp)
+  have unique := List.nodup_cons.mp h.liveOnce
+  have occupied : o.slot.toNat < s.slots.size := by
+    apply Nat.lt_of_not_ge
+    intro bad
+    rw [Array.getElem?_eq_none (by omega)] at row
+    cases row
+  refine ⟨⟨s.slots.setIfInBounds o.slot.toNat none,o.slot.toNat::s.free⟩, ?_, ?_⟩
+  · simp [Slab.remove, row]
+  constructor
+  · simpa using h.width
+  · have count := h.count
+    simp at count ⊢
+    omega
+  · intro i mem
+    rcases List.mem_cons.mp mem with eq | free
+    · subst i
+      exact Array.getElem?_setIfInBounds_self_of_lt occupied
+    · rw [Array.getElem?_setIfInBounds_ne (free_disjoint h free (by simp : o ∈ o::os)).symm]
+      exact h.vacant i free
+  · intro x mem
+    have different : o.slot.toNat ≠ x.slot.toNat := by
+      intro eq
+      exact unique.1 (List.mem_map.mpr ⟨x,mem,(UInt64.toNat_inj.mp eq).symm⟩)
+    rw [Array.getElem?_setIfInBounds_ne different]
+    exact h.present x (by simp [mem])
+  · exact List.nodup_cons.mpr ⟨fun mem => free_disjoint h mem (by simp : o ∈ o::os) rfl, h.freeOnce⟩
+  · exact unique.2
+
+theorem cancel_slots (h : Tracks s os) :
+    Tracks (s.live fun v => (v.1,v.2.1,true)) (os.map Owner.cancel) := by
+  constructor
+  · simpa [Slab.live] using h.width
+  · simpa [Slab.live] using h.count
+  · intro i free
+    simp [Slab.live, h.vacant i free]
+  · intro o owned
+    obtain ⟨x,mem,rfl⟩ := List.mem_map.mp owned
+    simp [Slab.live, Owner.cancel, h.present x mem, Owner.value]
+  · exact h.freeOnce
+  · simpa [List.map_map, Function.comp_def, Owner.cancel] using h.liveOnce
+
+theorem append_slot (h : Tracks s os) (o : Owner α β) (t : Slab (Payload α β))
+    (width : t.slots.size < 2^64)
+    (count : t.slots.size = t.free.length + (os.length + 1))
+    (vacant : ∀ i ∈ t.free, t.slots[i]? = some none)
+    (kept : ∀ x ∈ os, t.slots[x.slot.toNat]? = some (some x.value))
+    (newRow : t.slots[o.slot.toNat]? = some (some o.value))
+    (once : t.free.Nodup) (fresh : ∀ x ∈ os, x.slot ≠ o.slot) :
+    Tracks t (os ++ [o]) := by
+  refine ⟨width, by simpa using count, vacant, ?_, once, ?_⟩
+  · intro x mem
+    rcases List.mem_append.mp mem with old | eq
+    · exact kept x old
+    · simpa [List.mem_singleton.mp eq] using newRow
+  · rw [List.map_append, List.nodup_append]
+    refine ⟨h.liveOnce, by simp, ?_⟩
+    intro a mem b last
+    obtain ⟨x,old,rfl⟩ := List.mem_map.mp mem
+    have eq : b = o.slot := by simpa using last
+    rw [eq]
+    exact fresh x old
+
+theorem insert_slot (h : Tracks s os) (c : β) (r : Ready α)
+    (room : s.free = [] → s.slots.size + 1 < 2^64) :
+    let pair := s.insert (c,r,false)
+    Tracks pair.2 (os ++ [Owner.mk c pair.1 r false]) := by
+  have size := h.count
+  unfold Slab.insert
+  cases slots : s.free with
+  | nil =>
+    have bound := narrow _ h.width
+    have old : ∀ x ∈ os, x.slot.toNat ≠ s.slots.size := by
+      intro x mem eq
+      have row := h.present x mem
+      rw [Array.getElem?_eq_none (by omega)] at row
+      cases row
+    apply append_slot h
+    · simpa using room slots
+    · simp [slots] at size ⊢
+      omega
+    · simp
+    · intro x mem
+      simp [Array.getElem?_push, old x mem, h.present x mem]
+    · simp [bound, Owner.value]
+    · simp
+    · intro x mem eq
+      exact old x mem ((congrArg UInt64.toNat eq).trans bound)
+  | cons i rest =>
+    have uniq := h.freeOnce
+    rw [slots, List.nodup_cons] at uniq
+    have free : i ∈ s.free := by simp [slots]
+    have vacant := h.vacant i free
+    have valid : i < s.slots.size := by
+      apply Nat.lt_of_not_ge
+      intro bad
+      rw [Array.getElem?_eq_none bad] at vacant
+      cases vacant
+    have bound := narrow i (Nat.lt_trans valid h.width)
+    apply append_slot h
+    · simpa using h.width
+    · simp [slots] at size ⊢
+      omega
+    · intro j mem
+      rw [Array.getElem?_setIfInBounds_ne (show i ≠ j from fun eq => uniq.1 (eq.symm ▸ mem))]
+      exact h.vacant j (by simp [slots, mem])
+    · intro x mem
+      rw [Array.getElem?_setIfInBounds_ne (free_disjoint h free mem)]
+      exact h.present x mem
+    · simp only [bound, Owner.value]
+      exact Array.getElem?_setIfInBounds_self_of_lt valid
+    · exact uniq.2
+    · intro x mem eq
+      exact free_disjoint h free mem (bound.symm.trans (congrArg UInt64.toNat eq.symm))
+
+structure Joined (q : SchedulerState) (slab : Slab (Payload α β)) (owners : List (Owner α β)) : Prop where
+  order : Live q (owners.map Owner.entry)
+  storage : Tracks slab owners
+
+variable {q : SchedulerState}
+
+theorem start_joined : Joined (α := α) (β := β) scheduler_new ⟨#[], []⟩ [] :=
+  ⟨initial, start_tracking⟩
+
+theorem enqueue_joined (h : Joined q s os) (c : β) (r : Ready α)
+    (room : q.ready.size + 1 < 2^64) :
+    let pair := s.insert (c,r,false)
+    Joined (r.enqueue pair.1 q) pair.2 (os ++ [Owner.mk c pair.1 r false]) := by
+  refine ⟨enqueue_owner q os _ c r h.order room, insert_slot h.storage c r ?_⟩
+  intro vacant
+  have size := h.storage.count
+  obtain ⟨pre,eq,_⟩ := h.order
+  have len := congrArg List.length eq
+  simp at len
+  simp [vacant] at size
+  omega
+
+theorem cancel_joined (h : Joined q s os) (fuel : Nat) :
+    ∃ after, «scheduler_cancel_all$fuel» (m := Option) (fuel + 3*os.length + 4) q =
+      some (os.length.toUInt64, after) ∧
+      Joined after (s.live fun v => (v.1,v.2.1,true)) (os.map Owner.cancel) := by
+  obtain ⟨after,run,marked⟩ := cancel_owners q os h.order fuel
+  exact ⟨after,run,marked,cancel_slots h.storage⟩
+
+theorem pop_joined (o : Owner α β) (h : Joined q s (o::os)) (tags : Operation → UInt32)
+    (scope : Bool) :
+    ∃ d e t, parseDispatch dispatchSource = some d ∧ (scheduler_pop_ready q).1 = some e ∧
+      s.remove e.fiber_id = some ((o.continuation,o.original,o.wrapped),t) ∧
+      Joined (scheduler_pop_ready q).2 t os ∧ o.event.inner = o.original.wake ∧
+      d.validate tags (o.original.pending tags) o.event scope =
+        some ⟨o.wrapped, scope, o.original.point⟩ := by
+  obtain ⟨d,e,decoded,popRow,id,tail,wake,validate⟩ := pop_owner q tags o os scope h.order
+  obtain ⟨t,taken,rest⟩ := remove_slot o h.storage
+  exact ⟨d,e,t,decoded,popRow,id.symm ▸ taken,⟨tail,rest⟩,wake,validate⟩
+
+end
+
+-- Read the fields and the operation order from the two Rust modules.
+-- Unrecognized syntax has no transition. Checked flags select each supported
+-- instruction under Vec, Option and iterator semantics.
+structure Layout where
+  reuse : Bool
+  returned : Bool
+  release : Bool
+  visit : Bool
+  deriving DecidableEq
+
+noncomputable def parseSlab (words : List String) : Option Layout := do
+  let [header, fields, implementation, constructor, init, insert, action, reuse, fresh, remove, live] :=
+    words.splitOn "{" | none
+  guard <| header == ["pub(crate)", "struct", "Slab<T>"]
+  guard <| fields == ["slots:", "Vec<Option<T>>,", "free:", "Vec<usize>,", "}", "impl<T>", "Slab<T>"]
+  guard <| implementation == ["pub", "fn", "new()", "->", "Self"]
+  guard <| constructor == ["Self"]
+  guard <| init == ["slots:", "Vec::new(),", "free:", "Vec::new(),", "}", "}", "pub", "fn",
+    "insert(&mut", "self,", "value:", "T)", "->", "u64"]
+  let ["match", pop] := insert | none
+  guard <| action == ["Some(slot)", "=>"]
+  let ["self.slots[slot]", "=", "Some(value);", old, "as", "u64", "}", "None", "=>"] := reuse | none
+  let ["self.slots.push(Some(value));", "(self.slots.len()", "-", offset, "as", "u64", "}", "}",
+    "}", "pub", "fn", "remove(&mut", "self,", "slot:", "u64)", "->", "T"] := fresh | none
+  let ["let", "value", "=", "self.slots[slot", "as", "usize]", take, ".expect(\"the", "scheduler",
+    "port", "names", "a", "live", "slot\");", pushFree, "as", "usize);", "value", "}",
+    "pub", "fn", "live_mut(&mut", "self)", "->", "impl", "Iterator<Item", "=", "&mut", "T>"] := remove | none
+  let [each, "}", "}"] := live | none
+  return ⟨pop == "self.free.pop()", old == "slot" && offset == "1)",
+    take == ".take()" && pushFree == "self.free.push(slot",
+    each == "self.slots.iter_mut().filter_map(Option::as_mut)"⟩
+
+theorem slab_decoded : parseSlab slabWords = some ⟨true,true,true,true⟩ := by
+  decide +kernel
+
+structure Route where
+  start : Bool
+  yielded : Bool
+  io : Bool
+  take : Bool
+  wrap : Bool
+  deriving DecidableEq
+
+noncomputable def parsePort (words : List String) : Option Route := do
+  let header :: impl :: init :: spawn :: yielded :: io :: pop :: count :: cancel :: _ :=
+    words.splitOn "fn" | none
+  guard <| header == ["use",
+    "super::{Event,", "IoEvent};", "use", "crate::port::scheduler", "as", "port;", "use",
+    "crate::slab::Slab;", "use", "std::collections::VecDeque;", "pub", "struct",
+    "Queues<C>(Box<Inner<C>>);", "pub", "struct", "Inner<C>", "{", "state:",
+    "port::SchedulerState,", "ready:", "Slab<(C,", "Event)>,", "completed:", "Slab<Vec<u8>>,",
+    "failures:", "Slab<String>,", "}"]
+  guard <| impl == ["failure_slot(slot:", "u64)", "->", "u32", "{", "u32::try_from(slot).expect(\"failure",
+    "slots", "fit", "the", "port's", "u32", "code\")", "}", "impl<C>", "Inner<C>", "{"]
+  guard <| init == ["new()", "->", "Self", "{", "Self", "{", "state:", "port::scheduler_new(),", "ready:",
+    "Slab::new(),", "completed:", "Slab::new(),", "failures:", "Slab::new(),", "}", "}", "pub"]
+  let ["spawn(&mut", "self,", "continuation:", "C)", "{", "let", "slot", "=",
+    "self.ready.insert((continuation,", storedStart, startCall, "self.state,", "slot);", "}",
+    "pub"] := spawn | none
+  let ["yielded(&mut", "self,", "continuation:", "C)", "{", "let", "slot", "=",
+    "self.ready.insert((continuation,", storedYield, "port::scheduler_apply_step(&mut",
+    "self.state,", yieldArg, "}", "pub"] := yielded | none
+  let "io(&mut" :: "self," :: "continuation:" :: "C," :: "event:" :: "IoEvent)" :: "{" :: "let" :: "(ok," ::
+    "bytes," :: "errno)" :: "=" :: "match" :: "&event.result" :: "{" :: "Ok(bytes)" :: "=>" :: ok :: "*bytes" ::
+    "as" :: "u64," :: "0)," :: "Err(error)" :: "=>" :: err :: "0," :: "error.raw_os_error().unwrap_or(0)" ::
+    "as" :: "u32)," :: "};" :: "let" :: "slot" :: "=" :: "self.ready.insert((continuation," :: storedIo ::
+    ioCall :: "self.state," :: "slot," :: "ok," :: "bytes," :: "errno);" :: "}" :: "pub" :: [] := io | none
+  let "pop_ready(&mut" :: "self)" :: "->" :: "Option<(C," :: "Event)>" :: "{" :: "let" :: "entry" :: "=" ::
+    "port::scheduler_pop_ready(&mut" :: "self.state)?;" :: "let" :: "(continuation," :: "event)" :: "=" ::
+    slot :: "debug_assert!(" :: "matches!(" :: "(&entry.event," :: "&event)," ::
+    "(port::FiberEvent::Start," :: "Event::Start)" :: "|" :: "(port::FiberEvent::Yield," ::
+    "Event::Yield)" :: "|" :: "(port::FiberEvent::IoOk(_)," :: "Event::Io(_))" :: "|" ::
+    "(port::FiberEvent::IoErr(_)," :: "Event::Io(_))" :: "|" :: "(port::FiberEvent::Cancelled," ::
+    "Event::Cancelled(_))" :: ")," :: "\"the" :: "Vesper" :: "entry" :: "and" :: "the" :: "Rust" :: "event" ::
+    "disagree\"" :: ");" :: "Some((continuation," :: "event))" :: "}" :: "pub" :: [] := pop | none
+  guard <| count == ["ready_is_empty(&self)", "->", "bool", "{", "port::scheduler_ready_count(&self.state)",
+    "==", "0", "}", "pub"]
+  let ["cancel_ready(&mut", "self)", "{", "port::scheduler_cancel_all(&mut", "self.state);", "for",
+    "(_,", "event)", "in", "self.ready.live_mut()", "{", "if", condition,
+    "Event::Cancelled(_))", "{", "let", "owned", "=", "std::mem::replace(event,",
+    "Event::Yield);", "*event", "=", wrap, "}", "}", "}", "pub"] := cancel | none
+  return ⟨storedStart == "Event::Start));" && startCall == "port::scheduler_spawn(&mut",
+    storedYield == "Event::Yield));" && yieldArg == "port::StepKind::Yield(slot));",
+    ok == "(true," && err == "(false," && storedIo == "Event::Io(event)));" &&
+      ioCall == "port::scheduler_enqueue_io(&mut",
+    slot == "self.ready.remove(entry.fiber_id);",
+    condition == "!matches!(event," && wrap == "Event::Cancelled(Box::new(owned));"⟩
+
+theorem port_decoded : parsePort portWords = some ⟨true,true,true,true,true⟩ := by
+  decide +kernel
+
+def consistent : FiberEvent → Ready α → Bool → Bool
+  | .Cancelled, _, true => true
+  | .Start, .spawn, false | .Yield, .yielded, false => true
+  | .IoOk _, .io .., false | .IoErr _, .io .., false => true
+  | _, _, _ => false
+
+theorem tag_agrees (o : Owner α β) : consistent o.entry.event o.original o.wrapped = true := by
+  obtain ⟨_,_,r,w⟩ := o
+  cases r with
+  | spawn | yielded => cases w <;> rfl
+  | io _ ok _ _ => cases w <;> cases ok <;> rfl
+
+inductive Action (α β : Type) where
+  | put (c : β) (event : Ready α)
+  | cancel
+  | take
+
+structure Machine (α β : Type) where
+  q : SchedulerState
+  slab : Slab (Payload α β)
+
+abbrev Answer (α β : Type) := Option (Payload α β)
+
+def wrap (v : Payload α β) : Payload α β := (v.1, v.2.1, true)
+
+def reference (xs : List (Payload α β)) : Action α β → Answer α β × List (Payload α β)
+  | .put c r => (none, xs ++ [(c,r,false)])
+  | .cancel => (none, xs.map wrap)
+  | .take => (xs.head?, xs.tail)
+
+def Machine.act (m : Machine α β) (rest : Cursor) :
+    Action α β → Option (Answer α β × Machine α β)
+  | .put c r =>
+    let pair := m.slab.insert (c,r,false)
+    some (none, ⟨r.enqueue pair.1 m.q,pair.2⟩)
+  | .cancel =>
+    let out := executeCancel rest (m.q.ready.size + 1) m.q
+    some (none, ⟨out.2,m.slab.live wrap⟩)
+  | .take => do
+    let (entry,next) := scheduler_pop_ready m.q
+    let some e := entry | return (none,⟨next,m.slab⟩)
+    let (v,after) ← m.slab.remove e.fiber_id
+    guard (consistent e.event v.2.1 v.2.2)
+    return (some v,⟨next,after⟩)
+
+def Models (m : Machine α β) (xs : List (Payload α β)) :=
+  ∃ os, Joined m.q m.slab os ∧ xs = os.map Owner.value
+
+def Fits (m : Machine α β) : Action α β → Prop
+  | .put .. => m.q.ready.size + 1 < 2^64
+  | _ => True
+
+theorem cancel_machine (q : SchedulerState) (slab : Slab (Payload α β)) (os : List (Owner α β))
+    (h : Joined q slab os) (rest : Cursor) :
+    Joined (executeCancel rest (q.ready.size + 1) q).2 (slab.live wrap) (os.map Owner.cancel) := by
+  obtain ⟨pre, eq, _⟩ := h.order
+  have len := congrArg List.length eq
+  simp only [Array.length_toList, List.length_append] at len
+  have exactLoop := (cancel_exact q _ rest pre.length (3*os.length + 4) h.order).2.2
+  rw [List.length_map, ite_eq_left (Nat.le_refl _)] at exactLoop
+  obtain ⟨after,run,joined⟩ := cancel_joined h 0
+  rw [Nat.zero_add, exactLoop] at run
+  have same := congrArg Prod.snd (Option.some.inj run)
+  rw [len, List.length_map, same]
+  exact joined
+
+theorem act_refines (m : Machine α β) (xs : List (Payload α β)) (h : Models m xs)
+    (rest : Cursor) (a : Action α β) (fits : Fits m a) :
+    ∃ next, m.act rest a = some ((reference xs a).1,next) ∧
+      Models next (reference xs a).2 := by
+  obtain ⟨os,joined,rfl⟩ := h
+  cases a with
+  | put c r =>
+    have enqueued := enqueue_joined joined c r fits
+    refine ⟨_,rfl,_,enqueued,?_⟩
+    simp [reference, Owner.value]
+  | cancel =>
+    refine ⟨_,rfl,_,cancel_machine _ _ _ joined rest,?_⟩
+    simp [reference, List.map_map, Function.comp_def, Owner.value, Owner.cancel, wrap]
+  | take =>
+    cases os with
+    | nil =>
+      refine ⟨m, ?_, [], joined, rfl⟩
+      simp [Machine.act, empty m.q joined.order, reference]
+    | cons o os =>
+      obtain ⟨e,tail⟩ := pop m.q _ o.entry joined.order
+      obtain ⟨t,taken,after⟩ := remove_slot o joined.storage
+      have slot : o.entry.fiber_id = o.slot := by
+        obtain ⟨_,_,original,wrapped⟩ := o
+        cases original <;> cases wrapped <;> rfl
+      refine ⟨⟨(scheduler_pop_ready m.q).2,t⟩,?_,os,⟨tail,after⟩,rfl⟩
+      simp [Machine.act, e, slot, taken, reference, Owner.value, tag_agrees, guard]
+
+def checks (l : Layout) (p : Route) : Action α β → Bool
+  | .put _ r => l.reuse && l.returned &&
+    match r with
+    | .spawn => p.start
+    | .yielded => p.yielded
+    | .io .. => p.io
+  | .cancel => l.visit && p.wrap
+  | .take => l.release && p.take
+
+noncomputable def decoded (m : Machine α β) (rest : Cursor) (a : Action α β) := do
+  let l ← parseSlab slabWords
+  let p ← parsePort portWords
+  guard (checks l p a)
+  m.act rest a
+
+theorem decoded_act (m : Machine α β) (rest : Cursor) (a : Action α β) :
+    decoded m rest a = m.act rest a := by
+  unfold decoded
+  rw [port_decoded, slab_decoded]
+  cases a with
+  | put _ r => cases r <;> rfl
+  | _ => rfl
+
+theorem decoded_step (m : Machine α β) (xs : List (Payload α β)) (h : Models m xs)
+    (rest : Cursor) (a : Action α β) (fits : Fits m a) :
+    ∃ next, decoded m rest a = some ((reference xs a).1,next) ∧
+      Models next (reference xs a).2 := by
+  rw [decoded_act]
+  exact act_refines m xs h rest a fits
+
+def Representable (rest : Cursor) (m : Machine α β) : List (Action α β) → Prop
+  | [] => True
+  | a :: as => Fits m a ∧ ∀ result next, m.act rest a = some (result,next) →
+      Representable rest next as
+
+noncomputable def run (rest : Cursor) (m : Machine α β) :
+    List (Action α β) → Option (List (Answer α β) × Machine α β)
+  | [] => some ([],m)
+  | a::as => do
+    let (v,next) ← decoded m rest a
+    let (vs,final) ← run rest next as
+    return (v::vs,final)
+
+def fifo (xs : List (Payload α β)) : List (Action α β) → List (Answer α β) × List (Payload α β)
+  | [] => ([],xs)
+  | a::as =>
+    let step := reference xs a
+    let tail := fifo step.2 as
+    (step.1::tail.1,tail.2)
+
+theorem replay_queue (rest : Cursor) (m : Machine α β) (xs : List (Payload α β))
+    (h : Models m xs) (actions : List (Action α β)) (fits : Representable rest m actions) :
+    ∃ final, run rest m actions = some ((fifo xs actions).1,final) ∧
+      Models final (fifo xs actions).2 := by
+  induction actions generalizing m xs with
+  | nil => exact ⟨m,rfl,h⟩
+  | cons a as ih =>
+    rw [Representable] at fits
+    obtain ⟨next,step,model⟩ := decoded_step m xs h rest a fits.1
+    have eq := decoded_act m rest a
+    obtain ⟨final,tail,model'⟩ := ih next _ model (fits.2 _ _ (eq.symm.trans step))
+    exact ⟨final, by simp [run, step, tail, fifo], model'⟩
+
+theorem ready_history (rest : Cursor) (actions : List (Action α β))
+    (fits : Representable rest ⟨scheduler_new,⟨#[],[]⟩⟩ actions) :
+    ∃ final, run rest ⟨scheduler_new,⟨#[],[]⟩⟩ actions = some ((fifo [] actions).1,final) ∧
+      Models final (fifo [] actions).2 :=
+  replay_queue rest _ [] ⟨[],start_joined,rfl⟩ actions fits
+
+-- Mutation controls use the same Rust inputs as the successful decodes.
+theorem reject_stale_slot :
+    parseSlab (slabWords.replace ".take()" ".clone()") ≠ some ⟨true,true,true,true⟩ := by
+  decide +kernel
+
+theorem reject_wrong_head :
+    parsePort (portWords.replace "self.ready.remove(entry.fiber_id);" "self.ready.remove(0);") ≠
+      some ⟨true,true,true,true,true⟩ := by
+  decide +kernel
+
+theorem reject_nested_cancel :
+    parsePort (portWords.replace "!matches!(event," "matches!(event,") ≠
+      some ⟨true,true,true,true,true⟩ := by
+  decide +kernel
 
 end Vesper.QueueCorrespondence
