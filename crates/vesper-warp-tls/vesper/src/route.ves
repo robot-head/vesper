@@ -56,6 +56,10 @@ pub struct Route {
     received: u64,
     sent: u64,
     challenges: ChunkSeq[u64],
+    // An address can be validated by a short challenge before the
+    // path is known to carry the minimum QUIC datagram (RFC 9000 §8.2.3).
+    short_probes: u64,
+    address_validated: bool,
     sent_ns: u64,
     deadline_ns: u64,
     respond: bool,
@@ -149,6 +153,8 @@ pub fn initial_route(
         received: 0,
         sent: 0,
         challenges: ChunkSeq::new[u64](),
+        short_probes: 0,
+        address_validated: false,
         sent_ns: 0,
         deadline_ns: NO_DEADLINE,
         respond: false,
@@ -276,6 +282,8 @@ fn begin(inout route: Route, from: u64, slot: u64, port_only: bool, now_ns: u64,
     route.port_only = port_only;
     route.received = 0;
     route.sent = 0;
+    route.short_probes = 0;
+    route.address_validated = false;
     route.challenges.clear();
     route.deadline_ns = endpoint_idle_deadline(now_ns, TIMER_TICK, timeout, PROBE_ATTEMPTS);
 }
@@ -333,6 +341,10 @@ fn timer(inout route: Route, in path: Mux, now_ns: u64) -> bool eff [Fail[RouteE
         || (action == RETRY && route.challenges.len() < PROBE_ATTEMPTS)
 }
 
+fn probe_mask(index: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(index))
+}
+
 fn promote(inout route: Route, inout path: Mux, now_ns: u64) eff [Fail[RouteError]] {
     if route.candidate_id != route.peer.active {
         let old = route.peer.active;
@@ -378,6 +390,7 @@ pub fn route_feedback(
     let mut at: u64 = 0;
     let mut non_probing = false;
     let mut validated = false;
+    let mut short_response = false;
     while at < payload.len() {
         let frame = recovery_frame_at(in payload, at, PktType::OneRtt);
         at = frame.end;
@@ -418,6 +431,8 @@ pub fn route_feedback(
                     for i in 0..route.challenges.len() {
                         if route.challenges.try_get(i) == Option::Some(data) {
                             validated = true;
+                            short_response = (route.short_probes & probe_mask(i)) != 0;
+                            break;
                         }
                     }
                 }
@@ -433,6 +448,21 @@ pub fn route_feedback(
         validated = false;
     }
     if validated {
+        if short_response {
+            // Lift the amplification limit on this candidate only. Use
+            // fresh challenges so a duplicate cannot verify the MTU.
+            route.address_validated = true;
+            route.challenges.clear();
+            route.short_probes = 0;
+            route
+                .deadline_ns = endpoint_idle_deadline(
+                    now_ns,
+                    TIMER_TICK,
+                    pto(in path),
+                    PROBE_ATTEMPTS
+                );
+            return;
+        }
         promote(inout route, inout path, now_ns);
         return;
     }
@@ -593,7 +623,9 @@ pub fn route_poll(
         route.peer.active
     };
     let cid = destination(in route.peer, slot);
-    let validated = !route.server || target == route.current;
+    let validated = !route.server
+        || target == route.current
+        || (candidate && route.address_validated);
     let received = if candidate {
         route.received
     } else {
@@ -601,7 +633,7 @@ pub fn route_poll(
     };
     let sent = if candidate { route.sent } else { 0 };
     let pad = handshake_amp_allows(validated, sent, received, MIN_UDP_PAYLOAD);
-    if !pad && (!reply || !handshake_amp_allows(validated, sent, received, CONTROL_BYTES)) {
+    if !pad && !handshake_amp_allows(validated, sent, received, CONTROL_BYTES) {
         return idle;
     }
     let data = if reply { route.response } else { challenge() };
@@ -633,6 +665,9 @@ pub fn route_poll(
     if reply {
         route.respond = false;
     } else {
+        if !pad {
+            route.short_probes = route.short_probes | probe_mask(route.challenges.len());
+        }
         route.challenges.push(data);
         route.sent_ns = now_ns;
     }
