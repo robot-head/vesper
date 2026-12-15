@@ -1232,6 +1232,8 @@ const REF_NULL_EXN: &str = "ref.null exn";
 const REF_NULL_NOEXN: &str = "ref.null noexn";
 const REF_NULL: &str = "ref.null";
 const REF_FUNC: &str = "ref.func";
+const REF_I31: &str = "ref.i31";
+const REF_STRUCT: &str = "ref.struct";
 const MALFORMED: &str = "assert_malformed";
 const RETURN: &str = "assert_return";
 const TRAP: &str = "assert_trap";
@@ -1491,6 +1493,22 @@ fn check_value(
         .unwrap()
         .strip_suffix(')')
         .unwrap();
+    if literal == REF_STRUCT {
+        let Val::AnyRef(Some(r)) = output else {
+            panic!("{line}")
+        };
+        assert!(r.is_struct(store).unwrap(), "{line}");
+        assert_ne!(actual, 0, "{line}");
+        return;
+    }
+    if literal == REF_I31 {
+        let Val::AnyRef(Some(r)) = output else {
+            panic!("{line}")
+        };
+        let payload = r.unwrap_i31(store).unwrap().get_u32();
+        assert_eq!(actual, I31_MARKER | u64::from(payload), "{line}");
+        return;
+    }
     if let Some(id) = literal.strip_prefix(REF_EXTERN) {
         let Val::ExternRef(Some(r)) = output else {
             panic!("{line}")
@@ -1816,6 +1834,9 @@ impl<'a> ScriptModule<'a> {
         const TYPE_MISMATCH: &str = "\"indirect call type mismatch\"";
         const NULL_CALLEE: &str = "\"null function reference\"";
         const NULL_VALUE: &str = "\"null reference\"";
+        const NULL_I31: &str = "\"null i31 reference\"";
+        const NULL_STRUCT: &str = "\"null structure reference\"";
+        const CAST_FAILURE: &str = "\"cast failure\"";
         // The tail-call scripts exercise over a million guest activations.
         const SCRIPT_BUDGET: u64 = 16_000_000;
         let ScriptStore {
@@ -1933,7 +1954,10 @@ impl<'a> ScriptModule<'a> {
                     (NULL_ELEMENT, Trap::IndirectCallToNull)
                 }
                 TYPE_MISMATCH => (BAD_SIGNATURE, Trap::BadSignature),
-                NULL_CALLEE | NULL_VALUE => (NULL_REFERENCE, Trap::NullReference),
+                NULL_CALLEE | NULL_VALUE | NULL_I31 | NULL_STRUCT => {
+                    (NULL_REFERENCE, Trap::NullReference)
+                }
+                CAST_FAILURE => (BAD_CAST, Trap::CastFailure),
                 _ => panic!("{line}"),
             };
             assert_eq!(actual.status, status, "{line}");
@@ -3141,6 +3165,114 @@ fn upstream_scalar_actions() {
 }
 
 const LINKING: &str = "linking.wast";
+
+#[test]
+#[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
+fn upstream_gc() {
+    run_scripts(&[
+        ("gc/binary-gc.wast", 0, 0, 0, 1),
+        ("gc/i31.wast", 7, 65, 0, 0),
+        ("gc/ref_eq.wast", 1, 82, 6, 0),
+        ("gc/struct.wast", 6, 19, 4, 2),
+    ]);
+}
+
+#[test]
+#[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
+fn upstream_exceptions() {
+    run_scripts(&[("exceptions/tag.wast", 6, 4, 2, 0)]);
+}
+
+#[test]
+fn allocations_keep_table_global_and_local_roots_across_collections() {
+    const SOURCE: &str = r#"module
+        (type $t (struct (field i32) (field (mut (ref null $t)))))
+        (table 1 (ref null $t))
+        (global $saved (mut (ref null $t)) (ref.null $t))
+        (func (export "run") (param $count i32) (result i32 i32 i32 i32)
+            (local $local (ref null $t))
+            (local $temporary (ref null $t))
+            (global.set $saved (struct.new $t (i32.const 11) (ref.null $t)))
+            (table.set (i32.const 0) (struct.new $t (i32.const 17) (ref.null $t)))
+            (local.set $local (struct.new $t (i32.const 23)
+                (struct.new $t (i32.const 31) (ref.null $t))))
+            (loop $again
+                (local.set $temporary (struct.new_default $t))
+                (struct.set $t 1 (local.get $temporary) (local.get $temporary))
+                (br_if $again (local.tee $count (i32.sub (local.get $count) (i32.const 1)))))
+            (struct.get $t 0 (global.get $saved))
+            (struct.get $t 0 (table.get (i32.const 0)))
+            (struct.get $t 0 (local.get $local))
+            (struct.get $t 0 (struct.get $t 1 (local.get $local))))
+        (func (export "fresh") (result i32)
+            (ref.eq (struct.new_default $t) (table.get (i32.const 0)))))"#;
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    let mut module = ScriptModule::new(&literals.engine, SOURCE, false);
+    // More than twice the object limit. The dead self-cycles must be reclaimed.
+    for action in [
+        r#"(invoke "run" (i32.const 10000)) (i32.const 11) (i32.const 17) (i32.const 23) (i32.const 31))"#,
+        r#"(invoke "fresh") (i32.const 0))"#,
+    ] {
+        module.action(&mut literals, RETURN, action);
+    }
+}
+
+#[test]
+fn full_live_heap_fails_and_recovers_after_releasing_roots() {
+    const HEAP_BUDGET: u64 = 1_000_000;
+    const FILL: &str = "fill";
+    const RELEASE: &str = "release";
+    let bytes = parse_named(
+        r#"(module
+        (type $t (struct))
+        (table 4096 eqref)
+        (func (export "fill") (local $i i32)
+            (loop $again
+                (table.set (local.get $i) (struct.new_default $t))
+                (br_if $again (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (table.size))))
+            (drop (struct.new_default $t)))
+        (func (export "release")
+            (table.fill (i32.const 0) (ref.null eq) (table.size))
+            (drop (struct.new_default $t))))"#,
+    );
+    let mut instance = wasm_open_core(&bytes, &mut [], HEAP_BUDGET).unwrap();
+    for (name, status) in [(FILL, RESOURCE), (RELEASE, OK)] {
+        let result = wasm_invoke(&mut instance, name, &[], &mut [], HEAP_BUDGET, &mut []);
+        assert_eq!(result.status, status, "{name}");
+    }
+}
+
+#[test]
+fn i31_payloads_type_tests_casts_and_equality() {
+    const SOURCE: &str = r#"module
+        (func (export "same") (result i32)
+            (ref.eq (ref.i31 (i32.const 0)) (ref.i31 (i32.const 0x80000000))))
+        (func (export "zero") (result (ref i31)) (ref.i31 (i32.const 0)))
+        (func (export "negative") (result (ref i31)) (ref.i31 (i32.const -1)))
+        (func (export "is") (result i32) (ref.test (ref i31) (ref.i31 (i32.const 1))))
+        (func (export "nullable") (result i32) (ref.test i31ref (ref.null any)))
+        (func (export "nonnull") (result i32) (ref.test (ref i31) (ref.null any)))
+        (func (export "cast") (result i32) (i31.get_u (ref.cast (ref i31) (ref.null any)))))"#;
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    let mut module = ScriptModule::new(&literals.engine, SOURCE, false);
+    for action in [
+        r#"(invoke "same") (i32.const 1))"#,
+        r#"(invoke "zero") (ref.i31))"#,
+        r#"(invoke "negative") (ref.i31))"#,
+        r#"(invoke "is") (i32.const 1))"#,
+        r#"(invoke "nullable") (i32.const 1))"#,
+        r#"(invoke "nonnull") (i32.const 0))"#,
+    ] {
+        module.action(&mut literals, RETURN, action);
+    }
+    module.action(&mut literals, TRAP, r#"(invoke "cast") "cast failure")"#);
+}
 
 #[test]
 #[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
