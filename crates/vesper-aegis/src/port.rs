@@ -1767,13 +1767,12 @@ fn attest_error(e: vesper::AtErr, b_in: &[u8]) -> AttestError {
 pub(crate) mod crypto {
     use super::vesper;
 
-    /// Algorithm codes of `@vesper/crypto` (`HashAlg`).
-    pub(crate) const SHA256: u32 = 1;
-    pub(crate) const SHA384: u32 = 2;
-    pub(crate) const SHA512: u32 = 3;
-    /// Algorithm codes of `@vesper/crypto` (`EcdsaAlg`).
-    pub(crate) const ECDSA_P256_SHA256_FIXED: u32 = 1;
-    pub(crate) const ECDSA_P384_SHA384_FIXED: u32 = 2;
+    /// The algorithm codes of the crypto shim (`@vesper/crypto`'s `HashAlg`
+    /// and `EcdsaAlg`), defined once in `vesper-crypto-sys`.
+    pub(crate) use vesper_crypto_sys::ecdsa::{
+        P256_SHA256_FIXED as ECDSA_P256_SHA256_FIXED, P384_SHA384_FIXED as ECDSA_P384_SHA384_FIXED,
+    };
+    pub(crate) use vesper_crypto_sys::hash::{SHA256, SHA384, SHA512};
     /// The verdict word of a successful call.
     const OK: u64 = 1;
     /// The largest digest (SHA-512).
