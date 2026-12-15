@@ -2,6 +2,7 @@
 
 load("@std//hash.axl", "sha256")
 load("./ci-gate.axl", "GATE_CONTEXT")
+load("./lib/export-layout.axl", "WORD_BYTES", "checked_layouts")
 load("./lib/kernel-replay.axl", "kernel_replay")
 load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
 
@@ -105,14 +106,22 @@ _OBJECT_FORMATS = {
     "x86_64-pc-windows-msvc": "COFF-x86-64",
 }
 _TARGET_DARWIN = "-apple-darwin"
+_TARGET_WINDOWS = "-pc-windows-msvc"
+_TARGET_RV64 = "riscv64gc-unknown-linux-gnu"
+_ADDRESS_SIZE = "64bit"
+_RELOCATABLE = "Relocatable (0x1)"
+_ELF_LITTLE_ENDIAN = "LittleEndian (0x1)"
+_COFF_OBJECT_HEADER_SIZE = "0"
+_RV64_DOUBLE_ABI = "EF_RISCV_FLOAT_ABI_DOUBLE (0x4)"
 _ABI_TAGS = ["vesper.native.export-abi/" + str(v) for v in [1, 2, 3, 4]]
 _SYMBOL_TYPE_TEXT = "T"
 _FORMAT_PREFIX = "Format: "
 _SYMBOL_COLUMNS = 4  # llvm-nm --format=posix prints name, type, value, size.
 _SYMBOL_NAME = 0
 _SYMBOL_TYPE = 1
-_COMPARE_USAGE = "aspect ci compare-export-builds -- COMPILER TARGET LIBRARY OLD_ROOT NEW_ROOT OLD_OBJECT NEW_OBJECT"
+_COMPARE_USAGE = "aspect ci compare-export-builds -- [WASMTIME] COMPILER TARGET LIBRARY OLD_ROOT NEW_ROOT OLD_OBJECT NEW_OBJECT"
 _COMPARE_ARGUMENTS = 7
+_COMPARE_WASM_ARGUMENTS = _COMPARE_ARGUMENTS + 1
 _EXPORT_MODULE = "ExportEvidence"
 _PROOF_SOURCE = """import ReleaseContract
 
@@ -121,6 +130,10 @@ open ReleaseContract
 
 def baseline : Table := %s
 def candidate : Table := %s
+def layouts : List VariantLayout := %s
+
+theorem fields : ∀ v ∈ layouts, LayoutBounds v :=
+  layout_bounds layouts (by decide)
 
 theorem valid : checkTable baseline candidate = true :=
   ordered_extension baseline candidate (by decide) (by decide) rfl
@@ -136,12 +149,13 @@ theorem preserved
 end Vesper.ExportEvidence
 """
 
-def _lean_table(interface, target, keys):
+def _lean_table(build, target, keys):
     # Use complete JSON values, without reducing strings to hashes. Quote
     # them again as data so that even quotes in ABI names stay in literals.
+    interface = build.interface
     metadata = {k: v for k, v in interface.items() if k not in ["types", "functions"]}
-    entries = [("metadata", [target, metadata])]
-    entries.extend([("type/" + key, value) for key, value in interface["types"].items()])
+    entries = [("metadata", [target, WORD_BYTES, metadata])]
+    entries.extend([("type/" + key, [value, build.layouts[key]]) for key, value in interface["types"].items()])
     entries.extend([("function/" + f["symbol"], f) for f in interface["functions"]])
     # Intern each qualified key once across the two interfaces. The
     # original string remains in the compared declaration. Natural keys
@@ -152,6 +166,19 @@ def _lean_table(interface, target, keys):
         rows.append((index, json.encode(json.encode([key, value]))))
     return "[\n" + ",\n".join(["  (%d, %s)" % row for row in sorted(rows)]) + "]"
 
+def _lean_layouts(old, new):
+    rows = []
+    for version, build in [("baseline", old), ("candidate", new)]:
+        for name, layout in build.layouts.items():
+            for case, fields in layout["variants"].items():
+                rows.append("  ⟨%s, %d, %d, [%s]⟩" % (
+                    json.encode("/".join([version, name, case])),
+                    layout["size"],
+                    layout["payload_start"],
+                    ", ".join(["(%d, %d)" % (offset, width) for offset, width in fields]),
+                ))
+    return "[\n" + ",\n".join(rows) + "]"
+
 def _prove_export_tables(ctx, root, work, target, old, new):
     prefix = capture(ctx, "lean", ["--print-prefix"], root).strip()
     lean = prefix + "/bin/lean"
@@ -159,10 +186,11 @@ def _prove_export_tables(ctx, root, work, target, old, new):
     ctx.std.fs.copy(root + "/lean/ReleaseContract.lean", work + "/ReleaseContract.lean")
     source = work + "/" + _EXPORT_MODULE + ".lean"
     keys = {}
-    ctx.std.fs.write(source, _PROOF_SOURCE % (_lean_table(old, target, keys), _lean_table(new, target, keys)))
+    ctx.std.fs.write(source, _PROOF_SOURCE % (_lean_table(old, target, keys), _lean_table(new, target, keys), _lean_layouts(old, new)))
     for module in ["ReleaseContract", _EXPORT_MODULE]:
         check(ctx, lean, ["-o", module + ".olean", module + ".lean"], work, {"LEAN_PATH": work})
     required = {
+        "Vesper.ExportEvidence.fields": ["Vesper.ExportEvidence.layouts", "Vesper.ReleaseContract.layout_bounds"],
         "Vesper.ExportEvidence.valid": ["Vesper.ReleaseContract.checkTable", "Vesper.ReleaseContract.ordered_extension", "Vesper.ExportEvidence.baseline", "Vesper.ExportEvidence.candidate"],
         "Vesper.ExportEvidence.preserved": ["Vesper.ReleaseContract.table_transport", "Vesper.ExportEvidence.valid"],
     }
@@ -184,6 +212,21 @@ def _coverage_error(interface, target, header, symbols):
     formats = [line[len(_FORMAT_PREFIX):] for line in header.splitlines() if line.startswith(_FORMAT_PREFIX)]
     if target not in _OBJECT_FORMATS or formats != [_OBJECT_FORMATS[target]]:
         return "object format does not match " + target
+    arch = "riscv64" if target == _TARGET_RV64 else target.split("-")[0]
+    expected = {"Arch": arch, "AddressSize": _ADDRESS_SIZE}
+    if target.endswith(_TARGET_WINDOWS):
+        expected["OptionalHeaderSize"] = _COFF_OBJECT_HEADER_SIZE
+    elif target.endswith(_TARGET_DARWIN):
+        expected["FileType"] = _RELOCATABLE
+    else:
+        expected["Type"] = _RELOCATABLE
+        expected["DataEncoding"] = _ELF_LITTLE_ENDIAN
+    for field, value in expected.items():
+        prefix = field + ": "
+        if [line.strip()[len(prefix):] for line in header.splitlines() if line.strip().startswith(prefix)] != [value]:
+            return field + " does not match a relocatable object for " + target
+    if target == _TARGET_RV64 and _RV64_DOUBLE_ABI not in [line.strip() for line in header.splitlines()]:
+        return "missing RISC-V double-float calling convention"
     names = [f["symbol"] for f in interface["functions"]]
     names.extend(interface.get("runtime", {}).values())
     names.extend([ty["drop_symbol"] for ty in interface["types"].values() if "drop_symbol" in ty])
@@ -217,13 +260,18 @@ def _interface_errors(old, new):
             errors.append("removed or changed function " + symbol)
     return errors
 
-def _rebuild_export(ctx, root, compiler, target, library, source, candidate, stem):
+def _rebuild_export(ctx, root, compiler, target, library, source, candidate, work, name, wasmtime):
+    stem = work + "/" + name
     obj = stem + ".o"
     manifest = stem + ".json"
-    capture(ctx, compiler, [
+    argv = [
         "build", "--lib", "--target", target, "--lib-name", library, source,
         "-o", obj, "--interface", manifest,
-    ], root)
+    ]
+    if wasmtime:
+        capture(ctx, wasmtime, ["run", "--dir", source, "--dir", work, compiler] + argv, root)
+    else:
+        capture(ctx, compiler, argv, root)
     digest = _hash_file(ctx, obj)
     if digest != _hash_file(ctx, candidate):
         fail("Supplied object differs from a fresh build: " + candidate)
@@ -235,39 +283,53 @@ def _rebuild_export(ctx, root, compiler, target, library, source, candidate, ste
     error = _coverage_error(interface, target, header, symbols)
     if error:
         fail(candidate + ": " + error)
-    return struct(interface = interface, receipt = {
+    layouts = checked_layouts(interface)
+    if type(layouts) == "string":
+        fail(candidate + ": " + layouts)
+    return struct(interface = interface, layouts = layouts, receipt = {
         "object_sha256": digest,
         "interface_sha256": _hash_file(ctx, manifest),
         "types": sorted(interface["types"]),
+        "byte_layouts": layouts,
         "symbols": sorted([line.split()[_SYMBOL_NAME] for line in symbols.splitlines()]),
     })
 
 def _compare_exports(ctx: TaskContext) -> int:
     args = ctx.args.tool_args
+    root = ctx.std.env.aspect_root_dir()
+    wasmtime = None
+    if len(args) == _COMPARE_WASM_ARGUMENTS:
+        wasmtime = root_path(root, args[0])
+        args = args[1:]
     if len(args) != _COMPARE_ARGUMENTS:
         fail(_COMPARE_USAGE)
     compiler, target, library, old_source, new_source, old_obj, new_obj = args
     if target not in _OBJECT_FORMATS:
         fail("Unrecognized native target: " + target)
-    root = ctx.std.env.aspect_root_dir()
     compiler = root_path(root, compiler)
     compiler_hash = _hash_file(ctx, compiler)
+    runtime_hash = _hash_file(ctx, wasmtime) if wasmtime else None
     work = scratch_dir(ctx, "vesper-exports-")
-    old = _rebuild_export(ctx, root, compiler, target, library, root_path(root, old_source), root_path(root, old_obj), work + "/old")
-    new = _rebuild_export(ctx, root, compiler, target, library, root_path(root, new_source), root_path(root, new_obj), work + "/new")
+    old = _rebuild_export(ctx, root, compiler, target, library, root_path(root, old_source), root_path(root, old_obj), work, "old", wasmtime)
+    new = _rebuild_export(ctx, root, compiler, target, library, root_path(root, new_source), root_path(root, new_obj), work, "new", wasmtime)
     errors = _interface_errors(old.interface, new.interface)
     if errors:
         fail("\n".join(errors))
     if compiler_hash != _hash_file(ctx, compiler):
         fail("Compiler changed during export comparison")
+    if wasmtime and runtime_hash != _hash_file(ctx, wasmtime):
+        fail("Wasmtime changed during export comparison")
     ctx.std.io.stdout.write(json.encode({
-        "schema_version": 1,
+        "schema_version": 2,
+        "object_format": _OBJECT_FORMATS[target],
+        "word_bytes": WORD_BYTES,
         "compiler_sha256": compiler_hash,
+        "wasmtime_sha256": runtime_hash,
         "library": library,
         "target": target,
         "baseline": old.receipt,
         "candidate": new.receipt,
-        "proof": _prove_export_tables(ctx, root, work, target, old.interface, new.interface),
+        "proof": _prove_export_tables(ctx, root, work, target, old, new),
     }) + "\n")
     return 0
 
@@ -279,13 +341,68 @@ compare_export_builds = task(
     args = {"tool_args": args.trailing_var_args(description = _COMPARE_USAGE)},
 )
 
+def _test_layouts():
+    scalar = {"kind": "scalar", "name": "u64"}
+    wide = dict(scalar, name = "i128")
+    pair = {"kind": "tuple", "items": [wide, scalar]}
+    value = {"kind": "named", "name": "Value", "args": []}
+    first = {"name": "pair", "offset": 1, "ty": pair}
+    last = {"name": "next", "offset": 4, "ty": {"kind": "box", "inner": value}}
+    empty = {"name": "Empty", "fields": []}
+    full = {"name": "Full", "fields": [first, last]}
+    decl = {"name": "Value", "enum": True, "words": 5, "variants": [empty, full]}
+    arg = {"ty": value, "pointer": True}
+    fn = {
+        "symbol": "f", "params": [arg],
+        "result": {"kind": "named", "name": "Result", "args": [scalar, value]},
+        "result_words": 6, "result_pointer": True, "errors": [pair], "fail_record_words": 4,
+    }
+    base = {"types": {"Value": decl}, "functions": [fn]}
+    layouts = checked_layouts(base)
+    if layouts != {"Value": {"size": 40, "payload_start": 8, "variants": {"Empty": [], "Full": [(8, 24), (32, 8)]}}}:
+        fail("Incorrect nested enum byte layout: %s" % layouts)
+    for invalid in [
+        dict(decl, words = 4), dict(decl, words = 6),
+        dict(decl, variants = [empty, full, full]),
+        dict(decl, variants = [dict(full, fields = [dict(first, offset = 0), last])]),
+        dict(decl, variants = [dict(full, fields = [first, dict(last, offset = 3)])]),
+        dict(decl, variants = [dict(full, fields = [first, dict(last, offset = 5)])]),
+        dict(decl, variants = [dict(full, fields = [first, dict(last, name = "pair")])]),
+        dict(decl, variants = [dict(full, fields = [first, dict(last, ty = dict(value, name = "Hidden"))])]),
+        dict(decl, enum = False, variants = [{"name": "Value", "fields": [dict(last, offset = 0, ty = value)]}]),
+    ]:
+        if type(checked_layouts(dict(base, types = {"Value": invalid}))) != "string":
+            fail("Accepted an invalid word layout: %s" % invalid)
+    singleton = dict(decl, words = 1, enum = False, variants = [
+        {"name": "Value", "fields": [{"name": "x", "ty": scalar, "offset": 0}]},
+    ])
+    direct = dict(fn, params = [arg], result = scalar, result_words = 1, result_pointer = False)
+    one_word = {"types": {"Value": singleton}, "functions": [direct]}
+    if type(checked_layouts(one_word)) != "dict":
+        fail("Rejected a one-word record parameter and a scalar result")
+    for invalid in [
+        dict(direct, result_pointer = True),
+        dict(direct, params = [dict(arg, pointer = False)]),
+        dict(direct, params = [dict(arg, ty = scalar)]),
+        dict(direct, params = [{"ty": scalar, "pointer": False, "pass": "inout"}]),
+    ]:
+        if type(checked_layouts(dict(one_word, functions = [invalid]))) != "string":
+            fail("Accepted an incorrect one-word call layout: %s" % invalid)
+    for invalid in [
+        dict(fn, result_words = 5), dict(fn, fail_record_words = 3),
+        dict(fn, result_pointer = False), dict(fn, params = [dict(arg, pointer = False)]),
+        dict(fn, errors = []), dict(fn, result = dict(fn["result"], args = [value])),
+    ]:
+        if type(checked_layouts(dict(base, functions = [invalid]))) != "string":
+            fail("Accepted an invalid call layout: %s" % invalid)
+
 def _test_exports():
     fn = {"symbol": "entry", "result_words": 1}
     layout = {"fields": [{"name": "a", "offset": 0}, {"name": "b", "offset": 1}]}
     base = {"abi": _ABI_TAGS[-1], "library": "test", "types": {"Pair": layout}, "functions": [fn], "runtime": {"seq_new": "alloc"}}
     symbols = "entry T 0 20\nalloc T 0 10\n"
     target = "x86_64-unknown-linux-gnu"
-    header = _FORMAT_PREFIX + _OBJECT_FORMATS[target]
+    header = _FORMAT_PREFIX + _OBJECT_FORMATS[target] + "\nArch: x86_64\nAddressSize: 64bit\n  Type: Relocatable (0x1)\n  DataEncoding: LittleEndian (0x1)"
     if _coverage_error(base, target, header, symbols):
         fail("Rejected an exact symbol inventory")
     for invalid in ["", "entry T 0 1", symbols + "extra T 0 1", symbols + symbols, symbols.replace("T", "D")]:
@@ -293,6 +410,15 @@ def _test_exports():
             fail("Accepted an incorrect symbol inventory")
     if not _coverage_error(base, "aarch64-unknown-linux-gnu", header, symbols):
         fail("Accepted a wrong-target object")
+    for invalid in [
+        header.replace("Arch: x86_64", "Arch: aarch64"),
+        header.replace("64bit", "32bit"),
+        header.replace("LittleEndian", "BigEndian"),
+        header.replace("Relocatable", "Executable"),
+        header + "\nArch: x86_64",
+    ]:
+        if not _coverage_error(base, target, invalid, symbols):
+            fail("Accepted a mismatched object header")
     if not _coverage_error(dict(base, functions = [fn, fn]), target, header, symbols):
         fail("Accepted two declarations for one symbol")
     if _interface_errors(base, dict(base, functions = [fn, {"symbol": "added"}])):
@@ -309,6 +435,7 @@ def _test_exports():
             fail("Accepted a changed native export")
 
 def _test(ctx: TaskContext) -> int:
+    _test_layouts()
     _test_exports()
     sha = "a" * 40
     for invalid in [None, "", "main", "v1.0.0", "a" * 39, "A" * 40, sha + ";bad"]:
@@ -328,7 +455,7 @@ def _test(ctx: TaskContext) -> int:
             older = {"id": 0, "context": name, "state": state}
             if linux_checks([failed] + good).missing != [name] or linux_checks(good + [older]) != original:
                 fail("Did not use the latest status for " + name)
-    ctx.std.io.stdout.write("Passed exact-candidate and latest-Linux-status cases\n")
+    ctx.std.io.stdout.write("Passed release identity, Linux status, object header, symbol and layout cases\n")
     return 0
 
 test_release_validation = task(
