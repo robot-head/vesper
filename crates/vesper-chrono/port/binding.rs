@@ -1460,6 +1460,69 @@ impl Abi for vesper__chrono__lineage__HopKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__chrono__timeline__InOutWriteEvent { pub lamport_seq: u64, pub fiber_id: u64, pub place_hash: u64, pub span_id: u32 }
+
+impl Abi for vesper__chrono__timeline__InOutWriteEvent {
+    const WORDS: usize = 4;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.lamport_seq, &mut out[0..]);
+        Abi::put(&self.fiber_id, &mut out[1..]);
+        Abi::put(&self.place_hash, &mut out[2..]);
+        Abi::put(&self.span_id, &mut out[3..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__chrono__timeline__InOutWriteEvent { lamport_seq: Abi::get(&words[0..]), fiber_id: Abi::get(&words[1..]), place_hash: Abi::get(&words[2..]), span_id: Abi::get(&words[3..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__chrono__timeline__Link { pub left: u64, pub right: u64, pub height: u64 }
+
+impl Abi for vesper__chrono__timeline__Link {
+    const WORDS: usize = 3;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.left, &mut out[0..]);
+        Abi::put(&self.right, &mut out[1..]);
+        Abi::put(&self.height, &mut out[2..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__chrono__timeline__Link { left: Abi::get(&words[0..]), right: Abi::get(&words[1..]), height: Abi::get(&words[2..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__chrono__timeline__SnapshotEpoch { pub epoch_id: u32, pub start_lamport_seq: u64, pub arena_cow_offset: u64 }
+
+impl Abi for vesper__chrono__timeline__SnapshotEpoch {
+    const WORDS: usize = 3;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.epoch_id, &mut out[0..]);
+        Abi::put(&self.start_lamport_seq, &mut out[1..]);
+        Abi::put(&self.arena_cow_offset, &mut out[2..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__chrono__timeline__SnapshotEpoch { epoch_id: Abi::get(&words[0..]), start_lamport_seq: Abi::get(&words[1..]), arena_cow_offset: Abi::get(&words[2..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__chrono__timeline__TimelineQuery { pub found: bool, pub has_snapshot: bool, pub snapshot: vesper__chrono__timeline__SnapshotEpoch, pub write: vesper__chrono__timeline__InOutWriteEvent, pub probes: u32 }
+
+impl Abi for vesper__chrono__timeline__TimelineQuery {
+    const WORDS: usize = 10;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.found, &mut out[0..]);
+        Abi::put(&self.has_snapshot, &mut out[1..]);
+        Abi::put(&self.snapshot, &mut out[2..]);
+        Abi::put(&self.write, &mut out[5..]);
+        Abi::put(&self.probes, &mut out[9..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__chrono__timeline__TimelineQuery { found: Abi::get(&words[0..]), has_snapshot: Abi::get(&words[1..]), snapshot: Abi::get(&words[2..]), write: Abi::get(&words[5..]), probes: Abi::get(&words[9..]) }
+    }
+}
+
 /// Owned handle of a Vesper `vesper__chrono_2bundle__redact__RedactionPolicy` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_chrono_vesper__chrono_2bundle__redact__RedactionPolicy_drop`.
 pub struct vesper__chrono_2bundle__redact__RedactionPolicy {
@@ -1634,6 +1697,83 @@ impl<'a> vesper__chrono_2bundle__ring__FlightRecorderRef<'a> {
     }
 }
 
+/// Owned handle of a Vesper `vesper__chrono__timeline__ChronoTimelineIndex` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_chrono_vesper__chrono__timeline__ChronoTimelineIndex_drop`.
+pub struct vesper__chrono__timeline__ChronoTimelineIndex {
+    words: [u64; 7],
+}
+
+impl vesper__chrono__timeline__ChronoTimelineIndex {
+    /// # Safety
+    /// `words` must hold a `vesper__chrono__timeline__ChronoTimelineIndex` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 7];
+        owned.copy_from_slice(&words[..7]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> vesper__chrono__timeline__ChronoTimelineIndexRef<'_> {
+        vesper__chrono__timeline__ChronoTimelineIndexRef { words: &self.words }
+    }
+}
+
+impl Drop for vesper__chrono__timeline__ChronoTimelineIndex {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_chrono_vesper__chrono__timeline__ChronoTimelineIndex_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for vesper__chrono__timeline__ChronoTimelineIndex {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("vesper__chrono__timeline__ChronoTimelineIndex { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for vesper__chrono__timeline__ChronoTimelineIndex {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for vesper__chrono__timeline__ChronoTimelineIndex {}
+
+/// A borrowed view of a Vesper `vesper__chrono__timeline__ChronoTimelineIndex` value, read in place.
+#[derive(Clone, Copy)]
+pub struct vesper__chrono__timeline__ChronoTimelineIndexRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> vesper__chrono__timeline__ChronoTimelineIndexRef<'a> {
+    pub fn nodes(&self) -> vesper_port_abi::SeqRef<'a, vesper__chrono__timeline__Link> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[0]) }
+    }
+    pub fn root(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[1..])
+    }
+    pub fn snapshots(&self) -> vesper_port_abi::SeqRef<'a, vesper__chrono__timeline__SnapshotEpoch> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[2]) }
+    }
+    pub fn writes(&self) -> vesper_port_abi::SeqRef<'a, vesper__chrono__timeline__InOutWriteEvent> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[3]) }
+    }
+    pub fn has_last_write(&self) -> bool {
+        let w: &'a [u64] = self.words;
+        <bool as Abi>::get(&w[4..])
+    }
+    pub fn last_write_seq(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[5..])
+    }
+    pub fn write_count(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[6..])
+    }
+}
+
 const _: () = assert!(<ArenaDeltaCheckResult as Abi>::WORDS == 3);
 const _: () = assert!(<CheckpointHeader as Abi>::WORDS == 10);
 const _: () = assert!(<FlowSummary as Abi>::WORDS == 4);
@@ -1642,6 +1782,7 @@ const _: () = assert!(<Option<RestoreFault> as Abi>::WORDS == 13);
 const _: () = assert!(<Option<vesper__chrono__ete_1flow__A64Flow> as Abi>::WORDS == 4);
 const _: () = assert!(<Option<vesper__chrono__ete__EteError> as Abi>::WORDS == 5);
 const _: () = assert!(<Option<vesper__chrono__ipt__PtError> as Abi>::WORDS == 5);
+const _: () = assert!(<Option<vesper__chrono__timeline__SnapshotEpoch> as Abi>::WORDS == 4);
 const _: () = assert!(<ProbeDevice as Abi>::WORDS == 1);
 const _: () = assert!(<ProbeField as Abi>::WORDS == 1);
 const _: () = assert!(<ProbeState as Abi>::WORDS == 4);
@@ -1688,6 +1829,10 @@ const _: () = assert!(<vesper__chrono__ipt__PtPacket as Abi>::WORDS == 5);
 const _: () = assert!(<vesper__chrono__ipt__PtPacketAt as Abi>::WORDS == 7);
 const _: () = assert!(<vesper__chrono__ipt__Tnt as Abi>::WORDS == 2);
 const _: () = assert!(<vesper__chrono__lineage__HopKind as Abi>::WORDS == 2);
+const _: () = assert!(<vesper__chrono__timeline__InOutWriteEvent as Abi>::WORDS == 4);
+const _: () = assert!(<vesper__chrono__timeline__Link as Abi>::WORDS == 3);
+const _: () = assert!(<vesper__chrono__timeline__SnapshotEpoch as Abi>::WORDS == 3);
+const _: () = assert!(<vesper__chrono__timeline__TimelineQuery as Abi>::WORDS == 10);
 
 unsafe extern "C" {
     fn vesper_chrono_seq_new(capacity: i64, stride: i64) -> i64;
@@ -1695,6 +1840,7 @@ unsafe extern "C" {
     fn vesper_chrono_live_allocations() -> i64;
     fn vesper_chrono_vesper__chrono_2bundle__redact__RedactionPolicy_drop(value: *mut u64) -> i64;
     fn vesper_chrono_vesper__chrono_2bundle__ring__FlightRecorder_drop(value: *mut u64) -> i64;
+    fn vesper_chrono_vesper__chrono__timeline__ChronoTimelineIndex_drop(value: *mut u64) -> i64;
     fn vesper_chrono_chrono_bundle_limits(result: *mut u64) -> i64;
     fn vesper_chrono_chrono_capture_pages(data_pages: i64, aux_pages: i64) -> i64;
     fn vesper_chrono_chrono_capture_parse_format(text: *mut u64) -> i64;
@@ -1706,7 +1852,11 @@ unsafe extern "C" {
     fn vesper_chrono_chrono_decode_ete(result: *mut u64, bytes: *mut u64, resync: i64, width: *mut u64, decoded: *mut u64) -> i64;
     fn vesper_chrono_chrono_decode_pt(result: *mut u64, bytes: *mut u64, resync: i64, decoded: *mut u64) -> i64;
     fn vesper_chrono_chrono_export_recording(recorder: *mut u64, policy: *mut u64, metadata: *mut u64, key: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_chrono_chrono_index_snapshot(index: *mut u64, epoch: *mut u64) -> i64;
+    fn vesper_chrono_chrono_index_write(index: *mut u64, write: *mut u64) -> i64;
+    fn vesper_chrono_chrono_last_writer(result: *mut u64, index: *mut u64, place: i64, before: i64) -> i64;
     fn vesper_chrono_chrono_mint(result: *mut u64, recorder: *mut u64, fiber: i64, time_ns: i64, span: i64, parent: *mut u64) -> i64;
+    fn vesper_chrono_chrono_nearest_snapshot(result: *mut u64, index: *mut u64, seq: i64) -> i64;
     fn vesper_chrono_chrono_open_epoch(result: *mut u64, bytes: *mut u64, key: *mut u64, limits: *mut u64, epoch: i64, detail: *mut u64, image: *mut u64) -> i64;
     fn vesper_chrono_chrono_policy(result: *mut u64) -> i64;
     fn vesper_chrono_chrono_probe_next(result: *mut u64, state: *mut u64, present: i64, text: *mut u64) -> i64;
@@ -1724,6 +1874,7 @@ unsafe extern "C" {
     fn vesper_chrono_chrono_redact_region(policy: *mut u64, region: *mut u64) -> i64;
     fn vesper_chrono_chrono_redact_value(policy: *mut u64, value: *mut u64) -> i64;
     fn vesper_chrono_chrono_stack_displacement(result: *mut u64, original: *mut u64, rebuilt: *mut u64, fixed: i64) -> i64;
+    fn vesper_chrono_chrono_timeline(result: *mut u64) -> i64;
     fn vesper_chrono_chrono_tracked_arena_delta_check(result: *mut u64, arena_len: i64, arena_shard_len: i64, arena_shard_count: i64, arena_epoch: i64, delta_len: i64, delta_shard_len: i64, delta_epoch: i64, is_keyframe: i64, require_keyframe: i64, shard_pairs: *mut u64) -> i64;
     fn vesper_chrono_chrono_tracked_arena_dirty(shard_count: i64, pages_per_shard: i64, pending: *mut u64, pages: *mut u64) -> i64;
     fn vesper_chrono_chrono_tracked_arena_geometry(len: i64, shard_len: i64, page: i64, min_shard_len: i64, max_shard_len: i64) -> i64;
@@ -1863,6 +2014,39 @@ pub fn chrono_export_recording(recorder: &vesper__chrono_2bundle__ring__FlightRe
     }
 }
 
+/// Calls `chrono_index_snapshot` of the Vesper library `chrono` (`vesper_chrono_chrono_index_snapshot`).
+pub fn chrono_index_snapshot(index: &mut vesper__chrono__timeline__ChronoTimelineIndex, epoch: vesper__chrono__timeline__SnapshotEpoch) -> u32 {
+    let mut arg_epoch = [0u64; <vesper__chrono__timeline__SnapshotEpoch as Abi>::WORDS];
+    Abi::put(&epoch, &mut arg_epoch);
+    // SAFETY: `vesper_chrono_chrono_index_snapshot` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_chrono_chrono_index_snapshot(index.words.as_mut_ptr(), arg_epoch.as_mut_ptr()) };
+    raw as u32
+}
+
+/// Calls `chrono_index_write` of the Vesper library `chrono` (`vesper_chrono_chrono_index_write`).
+pub fn chrono_index_write(index: &mut vesper__chrono__timeline__ChronoTimelineIndex, write: vesper__chrono__timeline__InOutWriteEvent) -> u32 {
+    let mut arg_write = [0u64; <vesper__chrono__timeline__InOutWriteEvent as Abi>::WORDS];
+    Abi::put(&write, &mut arg_write);
+    // SAFETY: `vesper_chrono_chrono_index_write` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_chrono_chrono_index_write(index.words.as_mut_ptr(), arg_write.as_mut_ptr()) };
+    raw as u32
+}
+
+/// Calls `chrono_last_writer` of the Vesper library `chrono` (`vesper_chrono_chrono_last_writer`).
+pub fn chrono_last_writer(index: &vesper__chrono__timeline__ChronoTimelineIndex, place: u64, before: u64) -> vesper__chrono__timeline__TimelineQuery {
+    let mut result = [0u64; 10];
+    let mut arg_index = index.words;
+    // SAFETY: `vesper_chrono_chrono_last_writer` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_chrono_chrono_last_writer(result.as_mut_ptr(), arg_index.as_mut_ptr(), place as i64, before as i64) };
+    <vesper__chrono__timeline__TimelineQuery as Abi>::get(&result[0..])
+}
+
 /// Calls `chrono_mint` of the Vesper library `chrono` (`vesper_chrono_chrono_mint`).
 pub fn chrono_mint(recorder: &mut vesper__chrono_2bundle__ring__FlightRecorder, fiber: u64, time_ns: u64, span: u32, parent: Option<u64>) -> Result<u64, u32> {
     let mut result = [0u64; 2];
@@ -1873,6 +2057,17 @@ pub fn chrono_mint(recorder: &mut vesper__chrono_2bundle__ring__FlightRecorder, 
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_chrono_chrono_mint(result.as_mut_ptr(), recorder.words.as_mut_ptr(), fiber as i64, time_ns as i64, span as i64, arg_parent.as_mut_ptr()) };
     <Result<u64, u32> as Abi>::get(&result[0..])
+}
+
+/// Calls `chrono_nearest_snapshot` of the Vesper library `chrono` (`vesper_chrono_chrono_nearest_snapshot`).
+pub fn chrono_nearest_snapshot(index: &vesper__chrono__timeline__ChronoTimelineIndex, seq: u64) -> Option<vesper__chrono__timeline__SnapshotEpoch> {
+    let mut result = [0u64; 4];
+    let mut arg_index = index.words;
+    // SAFETY: `vesper_chrono_chrono_nearest_snapshot` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_chrono_chrono_nearest_snapshot(result.as_mut_ptr(), arg_index.as_mut_ptr(), seq as i64) };
+    <Option<vesper__chrono__timeline__SnapshotEpoch> as Abi>::get(&result[0..])
 }
 
 /// Calls `chrono_open_epoch` of the Vesper library `chrono` (`vesper_chrono_chrono_open_epoch`).
@@ -2065,6 +2260,16 @@ pub fn chrono_stack_displacement(original: Option<u64>, rebuilt: Option<u64>, fi
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_chrono_chrono_stack_displacement(result.as_mut_ptr(), arg_original.as_mut_ptr(), arg_rebuilt.as_mut_ptr(), fixed as i64) };
     <Result<u64, RestoreFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `chrono_timeline` of the Vesper library `chrono` (`vesper_chrono_chrono_timeline`).
+pub fn chrono_timeline() -> vesper__chrono__timeline__ChronoTimelineIndex {
+    let mut result = [0u64; 7];
+    // SAFETY: `vesper_chrono_chrono_timeline` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_chrono_chrono_timeline(result.as_mut_ptr()) };
+    unsafe { vesper__chrono__timeline__ChronoTimelineIndex::from_words(&result[0..]) }
 }
 
 /// Calls `chrono_tracked_arena_delta_check` of the Vesper library `chrono` (`vesper_chrono_chrono_tracked_arena_delta_check`).
