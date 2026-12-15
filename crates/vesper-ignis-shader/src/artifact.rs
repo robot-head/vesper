@@ -122,7 +122,18 @@ fn check_spirv(bytes: &[u8], entry: &str) -> Result<&'static str, Error> {
 }
 
 #[cfg(vesper_port)]
-use crate::port::blob;
+use crate::port::{accepts_reflected_stage, blob};
+
+#[cfg(not(vesper_port))]
+fn accepts_reflected_stage(stage: &str, reported: Option<&Value>) -> bool {
+    match reported {
+        Some(value) => value == stage,
+        None => matches!(
+            stage,
+            "raygeneration" | "closesthit" | "anyhit" | "miss" | "intersection" | "callable"
+        ),
+    }
+}
 
 #[cfg(not(vesper_port))]
 fn blob<'a>(data: &mut &'a [u8]) -> Result<&'a [u8], Error> {
@@ -180,23 +191,12 @@ impl Bundle {
                         .map_err(|_| Error::Artifact("invalid cross-target source"))?;
                     stages[i]
                 };
-                // Slang 2026.24 omits the stage key for ray entry points.
-                // Recover only those from the checked SPIR-V execution model.
-                if points[i].get("stage").is_none()
-                    && matches!(
-                        stage,
-                        "raygeneration"
-                            | "closesthit"
-                            | "anyhit"
-                            | "miss"
-                            | "intersection"
-                            | "callable"
-                    )
-                {
-                    points[i]["stage"] = Value::String(stage.to_owned());
-                }
-                if points[i]["stage"] != stage {
+                let reported = points[i].get("stage");
+                if !accepts_reflected_stage(stage, reported) {
                     return Err(Error::Artifact("shader stage mismatch"));
+                }
+                if reported.is_none() {
+                    points[i]["stage"] = Value::String(stage.to_owned());
                 }
                 code.push(binary.to_vec());
             }
@@ -319,6 +319,70 @@ mod tests {
             words.push(u32::from_le_bytes(chunk));
         }
         words.into_iter().flat_map(u32::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn portable_stages_only_infer_omitted_ray_keys() {
+        use ExecutionModel::*;
+        use serde_json::json;
+        for (model, stage, ray) in [
+            (GLCompute, "compute", false),
+            (Vertex, "vertex", false),
+            (Fragment, "fragment", false),
+            (MeshEXT, "mesh", false),
+            (TaskEXT, "amplification", false),
+            (RayGenerationKHR, "raygeneration", true),
+            (ClosestHitKHR, "closesthit", true),
+            (AnyHitKHR, "anyhit", true),
+            (MissKHR, "miss", true),
+            (IntersectionKHR, "intersection", true),
+            (CallableKHR, "callable", true),
+        ] {
+            let code = spirv_with_entry(model, "main");
+            let binaries = [code.as_slice(), b"hlsl", b"metal"];
+            for target in 0..binaries.len() {
+                for reported in [
+                    None,
+                    Some(json!(stage)),
+                    Some(json!("")),
+                    Some(json!("wrong")),
+                    Some(Value::Null),
+                    Some(json!(1)),
+                ] {
+                    let mut bytes = MAGIC.to_vec();
+                    for (index, binary) in binaries.iter().enumerate() {
+                        let mut point = json!({"name":"main"});
+                        if index != target {
+                            point["stage"] = json!(stage);
+                        } else if let Some(value) = &reported {
+                            point["stage"] = value.clone();
+                        }
+                        let reflection = json!({"entryPoints":[point]}).to_string();
+                        for part in [reflection.as_bytes(), *binary] {
+                            bytes.extend_from_slice(&(part.len() as u32).to_le_bytes());
+                            bytes.extend_from_slice(part);
+                        }
+                    }
+                    let result = Bundle::decode(
+                        blake3::hash(&bytes),
+                        &bytes,
+                        &["main"],
+                        Targets::Portable,
+                        None,
+                    );
+                    if reported.as_ref().map_or(ray, |value| value == stage) {
+                        for artifact in result.unwrap().artifacts {
+                            assert_eq!(artifact.reflection["entryPoints"][0]["stage"], stage);
+                        }
+                    } else {
+                        assert!(
+                            matches!(result, Err(Error::Artifact("shader stage mismatch"))),
+                            "{model:?} target {target} stage {reported:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

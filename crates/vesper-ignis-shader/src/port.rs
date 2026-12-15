@@ -50,6 +50,17 @@ pub(crate) fn validate_request(source: &str, entries: &[&str]) -> Result<(), Err
     }
 }
 
+pub(crate) fn accepts_reflected_stage(stage: &str, reported: Option<&serde_json::Value>) -> bool {
+    binding::accepts_reflected_stage(
+        stage.as_bytes(),
+        reported
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .as_bytes(),
+        reported.is_some(),
+    )
+}
+
 pub(crate) fn check_spirv(bytes: &[u8], entry: &str) -> Result<&'static str, Error> {
     match binding::check_spirv(bytes, entry.as_bytes()) {
         STAGE_COMPUTE => Ok("compute"),
