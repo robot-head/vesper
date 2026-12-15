@@ -15,9 +15,10 @@ mod reusable {
     use vesper_nexus::interpreter::{
         BATCH_ACTIVE, BORROWED, CONFIG, FINISHED, LINK_ERROR, OK, OUT_OF_FUEL, POISONED, PREEMPTED,
         PluginHost, PluginRejection, PluginRequest, REJECT_CONSUME, REJECT_DROP, REJECT_PEEK_RAW,
-        REJECT_UNLEND, RESOURCE, TENANT_BUSY, UNREACHABLE, wasm_admit, wasm_call, wasm_destroy,
-        wasm_dispatch, wasm_host, wasm_instantiate, wasm_instantiate_component, wasm_progress,
-        wasm_register_component, wasm_state, wasm_take_rejections,
+        REJECT_UNLEND, RESOURCE, TENANT_BUSY, UNREACHABLE, wasm_admit, wasm_call,
+        wasm_component_text, wasm_destroy, wasm_dispatch, wasm_host, wasm_instantiate,
+        wasm_instantiate_component, wasm_progress, wasm_register_component, wasm_state,
+        wasm_take_rejections,
     };
     use vesper_nexus::table::{
         TABLE_STATUS_ACTIVE_BORROWS, TABLE_STATUS_INVALID_HANDLE, TABLE_STATUS_UNAUTHORIZED,
@@ -113,6 +114,108 @@ mod reusable {
                 FINISHED
             );
         }
+    }
+
+    #[test]
+    fn component_text_registers_and_executes_the_plugin_world() {
+        for text in [BLOB_PLUGIN, &split_blob_adapters()] {
+            let mut hosts = Hosts::new(text, 4);
+            let encoded = wasm_component_text(text.as_bytes()).unwrap();
+            hosts.engine.compile(&encoded).unwrap();
+            hosts.port = wasm_host(text.as_bytes(), 4).unwrap();
+            let mut guest = hosts.instantiate(A, FUEL);
+            hosts.run(&mut guest, scenario::HAPPY, 0);
+            let first = hosts.run(&mut guest, scenario::LEAK_RAW, 42);
+            hosts.run(&mut guest, scenario::PEEK_RAW, first);
+            hosts.run(&mut guest, scenario::LEND_UNLEND_DROP, 0);
+            let ticket = hosts.run(&mut guest, scenario::LEAK_LEND, 0);
+            hosts.run(&mut guest, scenario::UNLEND, ticket);
+            hosts.run(&mut guest, scenario::SPIN, 128);
+            hosts.run(&mut guest, scenario::DROP_WHILE_LENT, 0);
+            hosts.destroy(guest);
+            for mode in [
+                scenario::DOUBLE_DROP,
+                scenario::USE_AFTER_MOVE,
+                scenario::BORROW_AFTER_DROP,
+                scenario::FOREVER,
+            ] {
+                let mut guest = hosts.instantiate(B, 5000);
+                hosts.run(&mut guest, mode, 0);
+                assert!(guest.is_poisoned());
+                hosts.destroy(guest);
+            }
+        }
+    }
+
+    #[test]
+    fn component_text_start_failures_reclaim_the_only_slot() {
+        let mut hosts = Hosts::new(BLOB_PLUGIN, 1);
+        for (text, expected) in [(CTOR_THEN_TRAP, UNREACHABLE), (CTOR_NO_RUN, LINK_ERROR)] {
+            let encoded = wasm_component_text(text.as_bytes()).unwrap();
+            hosts.engine.compile(&encoded).unwrap();
+            let id = wasm_register_component(&mut hosts.port, text.as_bytes()).unwrap();
+            for tenant in [A, A, B] {
+                assert_eq!(
+                    wasm_instantiate_component(&mut hosts.port, id, tenant, FUEL),
+                    Err(expected)
+                );
+                let mut guest = hosts.instantiate(tenant, FUEL);
+                hosts.run(&mut guest, scenario::HAPPY, 0);
+                hosts.destroy(guest);
+            }
+        }
+    }
+
+    #[test]
+    fn component_text_lifts_post_return_and_retains_private_state() {
+        let mut hosts = Hosts::new(CLEANUP, 1);
+        let encoded = wasm_component_text(CLEANUP.as_bytes()).unwrap();
+        hosts.engine.compile(&encoded).unwrap();
+        hosts.port = wasm_host(CLEANUP.as_bytes(), 1).unwrap();
+        let mut guest = hosts.instantiate(A, FUEL);
+        for value in [0, 7, 12, 13] {
+            hosts.run(&mut guest, scenario::HAPPY, value);
+        }
+        hosts.destroy(guest);
+    }
+
+    #[test]
+    fn component_text_rejections_leave_the_registry_unchanged() {
+        let mut hosts = Hosts::new(BLOB_PLUGIN, 1);
+        for (before, after) in [
+            ("(own $blob)", "(borrow $blob)"),
+            ("resource.drop $blob", "resource.drop $missing"),
+            (
+                r#"canon lower (func $host "unlend")"#,
+                r#"canon lower (func $other "unlend")"#,
+            ),
+            ("(func $ctor (param i32)", "(func $ctor (param i64)"),
+            ("(func $tag (param i32)", "(func $ctor (param i32)"),
+            ("(instance $hi)", "(instance $unknown)"),
+            ("(instantiate $m", "(instantiate $other"),
+            ("(result s64)", "(result s32)"),
+            ("(core func $i", "(core func $invalid"),
+            ("(core module $m", "(core module $m (table 1 funcref)"),
+        ] {
+            let text = BLOB_PLUGIN.replacen(before, after, 1);
+            assert_ne!(text, BLOB_PLUGIN);
+            assert!(
+                wasm_register_component(&mut hosts.port, text.as_bytes()).is_err(),
+                "{text}"
+            );
+        }
+        for text in [
+            b"".as_slice(),
+            b"(component",
+            b"(component \xff)",
+            b"(component) ()",
+        ] {
+            assert!(wasm_register_component(&mut hosts.port, text).is_err());
+        }
+        assert_eq!(
+            wasm_register_component(&mut hosts.port, BLOB_PLUGIN.as_bytes()),
+            Ok(1)
+        );
     }
 
     fn split_blob_adapters() -> String {
