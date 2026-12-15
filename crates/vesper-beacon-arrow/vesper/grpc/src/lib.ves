@@ -6,8 +6,10 @@ use self::protocol::{
     FIRST_STREAM, STREAM_STEP, MAX_FRAME, WINDOW, MAX_MESSAGE, SETTINGS, SETTING_BYTES, PATH_START,
     ZERO_TABLE, POST, HTTPS, AUTHORITY_NAME, PATH_NAME, TE_TRAILERS, IDENTITY, ZERO, BASE,
     STATUS_DIGITS, MAX_STATUS, UNSET, smaller, octet, valid, literal, begin_headers, write_mime,
-    replenish, same
+    replenish, same, LITERAL_NAME
 };
+use self::reason::{encode_reason, reason_limit, GRPC_MESSAGE};
+use @vesper/beacon-arrow::proto::{is_utf8};
 use self::encoding::{codec, encoding_headers, envelope, expand};
 use self::receive::{receive};
 use @vesper/beacon-arrow::{
@@ -16,8 +18,8 @@ use @vesper/beacon-arrow::{
 };
 use @vesper/beacon-arrow::transport::{FRAME_HEADER_BYTES, FRAME_COMPRESSED};
 use @vesper/prism-http2::{
-    HTTP2_DATA_FRAME, HTTP2_END_HEADERS, HTTP2_END_STREAM, HTTP2_HEADERS_FRAME,
-    HTTP2_STREAM_ID_MASK, Http2StreamReader, append_http2_frame_header
+    HTTP2_CONTINUATION_FRAME, HTTP2_DATA_FRAME, HTTP2_END_HEADERS, HTTP2_END_STREAM,
+    HTTP2_HEADERS_FRAME, HTTP2_STREAM_ID_MASK, Http2StreamReader, append_http2_frame_header
 };
 use @vesper/prism-hpack::{
     HpackLimits, HpackZeroDecoder, hpack_zero_decoder, decode_hpack_stream, HpackError
@@ -104,7 +106,7 @@ const INVALID_ARGUMENT: i64 = 3;
 const RESOURCE_EXHAUSTED: i64 = 8;
 const UNAVAILABLE: i64 = 14;
 const EMPTY: Str = "";
-const MESSAGE_NAME: Str = "\x00\x0cgrpc-message";
+
 const CLOSED_MESSAGE: Str = "receiver closed";
 const FULL_MESSAGE: Str = "receiver queue full";
 
@@ -128,6 +130,7 @@ pub struct Call {
     block: ChunkSeq[u8],
     body: ChunkSeq[u8],
     message: ChunkSeq[u8],
+    reason: ChunkSeq[u8],
     cursor: u64,
     checked: u64,
     has_message: bool,
@@ -203,6 +206,7 @@ fn connection(max_message: u64, server: bool, dynamic: bool) -> Call {
         block: ChunkSeq::new[u8](),
         body: ChunkSeq::new[u8](),
         message: ChunkSeq::new[u8](),
+        reason: ChunkSeq::new[u8](),
         cursor: 0,
         checked: 0,
         has_message: false,
@@ -297,6 +301,7 @@ pub fn call_reopen(
         control,
         message,
         has_message,
+        reason,
         delivered,
         credit,
         initial,
@@ -346,6 +351,7 @@ pub fn call_reopen(
     c.half_closed = false;
     c.response = false;
     c.reply_started = false;
+    c.reason.clear();
     c.delivered = 0;
     c.route.clear();
     c.outbound = IDENTITY;
@@ -726,8 +732,10 @@ pub fn call_finish(inout c: Call, status: u64) -> u64 {
     finish(inout c, status, in EMPTY.as_bytes())
 }
 
-// Only fixed, short ASCII queue errors are passed here. They need no
-// percent escaping and their HPACK string lengths fit a single byte.
+pub fn call_finish_reason(inout c: Call, status: u64, in reason: Slice[u8]) -> u64 {
+    finish(inout c, status, in reason)
+}
+
 fn finish(
     inout c.{
         server,
@@ -738,6 +746,7 @@ fn finish(
         unsent,
         control,
         reader,
+        max_payload,
         reset_table,
         status
     }: Call,
@@ -751,34 +760,51 @@ fn finish(
         return WAIT_CREDIT;
     }
     let digits: u64 = if status < BASE { 1 } else { STATUS_DIGITS };
-    let update: u64 = if c.reset_table { 1 } else { 0 };
-    let extra: u64 = if reason.is_empty() {
-        0
-    } else {
-        MESSAGE_NAME.len() +% 1 +% reason.len()
-    };
-    let length = STATUS_NAME.len() +% 1 +% digits +% update +% extra;
-    append_http2_frame_header(
-        inout c.control,
-        c.reader.stream_id,
-        length,
-        HTTP2_HEADERS_FRAME,
-        HTTP2_END_HEADERS | HTTP2_END_STREAM
-    );
+    let mut block = ChunkSeq::new[u8]();
     if c.reset_table {
-        c.control.push(ZERO_TABLE);
-        c.reset_table = false;
+        block.push(ZERO_TABLE);
     }
-    c.control.extend(in STATUS_NAME.as_bytes());
-    c.control.push(wrapping_u8(digits));
+    block.extend(in STATUS_NAME.as_bytes());
+    block.push(wrapping_u8(digits));
     if digits == STATUS_DIGITS {
-        c.control.push(ZERO +% wrapping_u8(status / BASE));
+        block.push(ZERO +% wrapping_u8(status / BASE));
     }
-    c.control.push(ZERO +% wrapping_u8(status % BASE));
+    block.push(ZERO +% wrapping_u8(status % BASE));
     if !reason.is_empty() {
-        c.control.extend(in MESSAGE_NAME.as_bytes());
-        literal(inout c.control, in reason);
+        let limit = reason_limit(digits);
+        if reason.len() > limit {
+            return OVER_LIMIT;
+        }
+        if !is_utf8(in reason, 0, reason.len()) {
+            return BAD_MESSAGE;
+        }
+        let mut encoded = ChunkSeq::new[u8]();
+        if !encode_reason(inout encoded, in reason, limit) {
+            return OVER_LIMIT;
+        }
+        block.push(LITERAL_NAME);
+        literal(inout block, in GRPC_MESSAGE.as_bytes());
+        literal(inout block, in encoded.as_slice());
     }
+    // END_STREAM belongs to HEADERS. Only the final fragment ends the block.
+    let mut at: u64 = 0;
+    while at < block.len() {
+        let n = smaller(c.max_payload, block.len() -% at);
+        let end = at +% n;
+        let kind = if at == 0 {
+            HTTP2_HEADERS_FRAME
+        } else {
+            HTTP2_CONTINUATION_FRAME
+        };
+        let mut flags: u8 = if at == 0 { HTTP2_END_STREAM } else { 0 };
+        if end == block.len() {
+            flags = flags | HTTP2_END_HEADERS;
+        }
+        append_http2_frame_header(inout c.control, c.reader.stream_id, n, kind, flags);
+        c.control.extend(in block[at..end]);
+        at = end;
+    }
+    c.reset_table = false;
     c.status = status;
     c.half_closed = true;
     OK

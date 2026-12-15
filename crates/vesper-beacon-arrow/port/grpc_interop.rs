@@ -704,6 +704,89 @@ fn reject_malformed_shutdown_and_idle_stream_resets() {
     );
 }
 
+fn status_pair() -> (Call, Call) {
+    let mut client = Call::new(MAX_MESSAGE);
+    let mut server = Call::listen(MAX_MESSAGE);
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(client.feed(&server.drain()), OK);
+    assert_eq!(client.start(HOST.as_bytes(), OTLP_LOGS_PATH.as_bytes()), OK);
+    assert_eq!(client.half_close(), OK);
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(server.reply(), OK);
+    assert_eq!(client.feed(&server.drain()), OK);
+    (client, server)
+}
+
+#[test]
+fn status_reason_is_bounded_fragmented_and_reset_on_reopen() {
+    const OVER_LIMIT: u64 = 6;
+    const UNAVAILABLE: u64 = 14;
+    const FRAME: usize = 16384;
+    const HEADER: usize = 9;
+    const MAX_LIST: usize = 65536;
+    const ENTRY_OVERHEAD: usize = 32;
+    const CAPACITY: usize = MAX_LIST - ENTRY_OVERHEAD * 2 - b"grpc-status14grpc-message".len();
+    let (mut client, mut server) = status_pair();
+    assert_eq!(server.finish_reason(UNAVAILABLE, b"\xff"), BAD_MESSAGE);
+    assert_eq!(
+        server.finish_reason(UNAVAILABLE, &vec![b' '; CAPACITY]),
+        OVER_LIMIT
+    );
+    assert_eq!(
+        server.finish_reason(UNAVAILABLE, &vec![b'x'; CAPACITY + 1]),
+        OVER_LIMIT
+    );
+    assert!(server.drain().is_empty());
+    let mut message = "🌍 %?#+{}\n".as_bytes().to_vec();
+    let encoded = b"%F0%9F%8C%8D%20%25%3F%23+%7B%7D%0A";
+    message.resize(message.len() + CAPACITY - encoded.len(), b'a');
+    assert_eq!(server.finish_reason(UNAVAILABLE, &message), OK);
+    let wire = server.drain();
+    assert!(wire.windows(encoded.len()).any(|w| w == encoded));
+    assert_eq!(wire[3..5], [1, 1]);
+    assert_eq!(wire[HEADER + FRAME + 3..HEADER + FRAME + 5], [9, 0]);
+    for part in wire.chunks(97) {
+        assert_eq!(client.feed(part), OK);
+    }
+    assert_eq!(client.as_ref().status(), UNAVAILABLE);
+    assert_eq!(client.as_ref().reason().as_slice(), message);
+    assert_eq!(client.reopen(), OK);
+    assert!(client.as_ref().reason().as_slice().is_empty());
+}
+
+#[test]
+fn status_reason_preserves_bad_escapes_and_reports_utf8_offsets() {
+    const UNKNOWN: u64 = 2;
+    const UNAVAILABLE: u64 = 14;
+    for (encoded, decoded) in [
+        ("%ZZ+%a%", b"%ZZ+%a%".as_slice()),
+        ("%41%e2%82%AC", "A€".as_bytes()),
+        ("ab%ff", b"ab\xff"),
+        ("a%e2%82", b"a\xe2\x82"),
+        ("a%E2%82x", b"a\xe2\x82x"),
+        ("%F0%90%80z", b"\xf0\x90\x80z"),
+        ("x%E0%80", b"x\xe0\x80"),
+    ] {
+        let (mut client, mut server) = status_pair();
+        let placeholder = vec![b'x'; encoded.len()];
+        assert_eq!(server.finish_reason(UNAVAILABLE, &placeholder), OK);
+        let mut wire = server.drain();
+        assert!(wire.ends_with(&placeholder));
+        let start = wire.len() - encoded.len();
+        wire[start..].copy_from_slice(encoded.as_bytes());
+        assert_eq!(client.feed(&wire), OK);
+        let (code, message) = match std::str::from_utf8(decoded) {
+            Ok(text) => (UNAVAILABLE, text.to_owned()),
+            Err(e) => (
+                UNKNOWN,
+                format!("Error deserializing status message header: {e}"),
+            ),
+        };
+        assert_eq!(client.as_ref().status(), code);
+        assert_eq!(client.as_ref().reason().as_slice(), message.as_bytes());
+    }
+}
+
 #[test]
 fn reopen_preserves_connection_credit_and_requires_consumed_trailers() {
     const BAD_STATE: u64 = 1;
@@ -749,7 +832,7 @@ fn reject_interleaved_continuation_and_truncated_envelope() {
 }
 
 fn exercise(peer: SocketAddr, der: &[u8], public: &[u8], path: &str, request: &[u8]) {
-    exercise_streams(peer, der, public, &[(path, request.to_vec())], false);
+    exercise_streams(peer, der, public, &[(path, request.to_vec())], false, None);
 }
 
 fn exercise_streams(
@@ -758,6 +841,7 @@ fn exercise_streams(
     public: &[u8],
     streams: &[(&str, Vec<u8>)],
     dynamic: bool,
+    expected_error: Option<(u64, &[u8])>,
 ) {
     let mut tls = tls::tls_client(HOST.as_bytes(), ALPN, der, public).unwrap();
     let tcp = TcpStream::connect_timeout(&peer, IO_TIMEOUT).unwrap();
@@ -850,11 +934,16 @@ fn exercise_streams(
                 replies += 1;
             }
             if call.as_ref().status() != u64::MAX {
-                assert_eq!(call.as_ref().status(), OK);
+                if let Some((code, reason)) = expected_error {
+                    assert_eq!(call.as_ref().status(), code);
+                    assert_eq!(call.as_ref().reason().as_slice(), reason);
+                } else {
+                    assert_eq!(call.as_ref().status(), OK);
+                }
                 break;
             }
         }
-        assert_eq!(replies, 1);
+        assert_eq!(replies, usize::from(expected_error.is_none()));
     }
     pulse::socket_close(&mut socket);
 }
@@ -1084,7 +1173,7 @@ fn otlp_exports(peer: SocketAddr, der: &[u8], public: &[u8], dynamic: bool) {
         }
         streams.push((path, m.write().unwrap()));
     }
-    exercise_streams(peer, der, public, &streams, dynamic);
+    exercise_streams(peer, der, public, &streams, dynamic, None);
 }
 
 #[tokio::test]
@@ -1114,9 +1203,12 @@ async fn export_signals(dynamic: bool) {
         .await
         .unwrap();
     });
-    tokio::task::spawn_blocking(move || otlp_exports(peer, &der, &public, dynamic))
-        .await
-        .unwrap();
+    let (der, public) = tokio::task::spawn_blocking(move || {
+        otlp_exports(peer, &der, &public, dynamic);
+        (der, public)
+    })
+    .await
+    .unwrap();
     let OtlpReceived::Traces(traces) = rx.recv().await.unwrap() else {
         panic!("missing spans")
     };
@@ -1142,6 +1234,20 @@ async fn export_signals(dynamic: bool) {
             .value,
         Some(vesper_beacon_arrow::otlp::proto::any_value::Value::StringValue(OTLP_BODY.into()))
     );
+    drop(rx);
+    tokio::task::spawn_blocking(move || {
+        const UNAVAILABLE: u64 = 14;
+        exercise_streams(
+            peer,
+            &der,
+            &public,
+            &[(OTLP_LOGS_PATH, Vec::new())],
+            dynamic,
+            Some((UNAVAILABLE, b"receiver closed")),
+        );
+    })
+    .await
+    .unwrap();
     stop.send(()).unwrap();
     server.await.unwrap();
 }
