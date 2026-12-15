@@ -444,6 +444,52 @@ fn server_accepts_skipped_odd_stream_ids_only() {
 }
 
 #[test]
+fn dynamic_tables_survive_reopen_in_both_directions() {
+    const INSERT: &[u8] = b"\x40\x03x-a\x01v";
+    const REUSE: &[u8] = b"\xbe";
+    const EVICT: &[u8] = b"\x20";
+    const ZERO_UPDATE: u8 = 0x20;
+    const HEADER: usize = 9;
+    const LENGTH: usize = 3;
+    fn indexed(mut wire: Vec<u8>, extra: &[u8], evict: bool) -> Vec<u8> {
+        assert_eq!(wire.remove(HEADER), ZERO_UPDATE);
+        if evict {
+            wire.insert(HEADER, EVICT[0]);
+        }
+        wire.extend_from_slice(extra);
+        let length = u32::try_from(wire.len() - HEADER).unwrap().to_be_bytes();
+        wire[..LENGTH].copy_from_slice(&length[1..]);
+        wire
+    }
+    let mut client = Call::dynamic(MAX_MESSAGE, false);
+    let mut server = Call::dynamic(MAX_MESSAGE, true);
+    let preface = client.drain();
+    assert!(preface.ends_with(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0]));
+    assert_eq!(server.feed(&preface), OK);
+    let settings = server.drain();
+    assert!(settings.starts_with(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1]));
+    assert_eq!(client.feed(&settings), OK);
+    assert_eq!(server.feed(&client.drain()), OK);
+    for extra in [INSERT, REUSE] {
+        assert_eq!(client.start(HOST.as_bytes(), OTLP_LOGS_PATH.as_bytes()), OK);
+        assert_eq!(server.feed(&indexed(client.drain(), extra, false)), OK);
+        assert_eq!(client.half_close(), OK);
+        assert_eq!(server.feed(&client.drain()), OK);
+        assert_eq!(server.reply(), OK);
+        assert_eq!(client.feed(&indexed(server.drain(), extra, false)), OK);
+        assert_eq!(server.finish(OK), OK);
+        assert_eq!(client.feed(&server.drain()), OK);
+        assert_eq!(client.reopen(), OK);
+        assert_eq!(server.reopen(), OK);
+    }
+    assert_eq!(client.start(HOST.as_bytes(), OTLP_LOGS_PATH.as_bytes()), OK);
+    assert_eq!(
+        server.feed(&indexed(client.drain(), REUSE, true)),
+        BAD_HEADERS
+    );
+}
+
+#[test]
 fn opening_dynamic_entries_before_settings_ack() {
     const FRAME_HEADER: usize = 9;
     const LENGTH_BYTES: usize = 3;
@@ -610,15 +656,25 @@ fn reject_interleaved_continuation_and_truncated_envelope() {
 }
 
 fn exercise(peer: SocketAddr, der: &[u8], public: &[u8], path: &str, request: &[u8]) {
-    exercise_streams(peer, der, public, &[(path, request.to_vec())]);
+    exercise_streams(peer, der, public, &[(path, request.to_vec())], false);
 }
 
-fn exercise_streams(peer: SocketAddr, der: &[u8], public: &[u8], streams: &[(&str, Vec<u8>)]) {
+fn exercise_streams(
+    peer: SocketAddr,
+    der: &[u8],
+    public: &[u8],
+    streams: &[(&str, Vec<u8>)],
+    dynamic: bool,
+) {
     let mut tls = tls::tls_client(HOST.as_bytes(), ALPN, der, public).unwrap();
     let tcp = TcpStream::connect_timeout(&peer, IO_TIMEOUT).unwrap();
     let mut socket =
         pulse::socket_attach(tcp.as_raw_fd(), IO_TIMEOUT.as_millis().try_into().unwrap()).unwrap();
-    let mut call = Call::new(MAX_MESSAGE);
+    let mut call = if dynamic {
+        Call::dynamic(MAX_MESSAGE, false)
+    } else {
+        Call::new(MAX_MESSAGE)
+    };
     for (index, &(path, ref request)) in streams.iter().enumerate() {
         if index != 0 {
             assert_eq!(call.reopen(), OK);
@@ -718,11 +774,17 @@ async fn tonic_exports_to_vesper_server_over_tls() {
         (GrpcCompression::Gzip, "gzip"),
         (GrpcCompression::Zstd, "zstd"),
     ] {
-        receive_exports(encoding, name).await;
+        for dynamic in [false, true] {
+            receive_exports(encoding, name, dynamic).await;
+        }
     }
 }
 
-async fn receive_exports(encoding: vesper_beacon_arrow::grpc::GrpcCompression, name: &'static str) {
+async fn receive_exports(
+    encoding: vesper_beacon_arrow::grpc::GrpcCompression,
+    name: &'static str,
+    dynamic: bool,
+) {
     use std::io::{Read, Write};
     use vesper_beacon_arrow::grpc::{ClientTls, ConnectOptions, OtlpClient};
     use vesper_beacon_arrow::otlp::proto::{ExportLogsServiceRequest, ResourceLogs};
@@ -751,7 +813,11 @@ async fn receive_exports(encoding: vesper_beacon_arrow::grpc::GrpcCompression, n
             rustls::ServerConnection::new(config.into()).unwrap(),
             socket,
         );
-        let mut call = Call::listen(MAX_MESSAGE);
+        let mut call = if dynamic {
+            Call::dynamic(MAX_MESSAGE, true)
+        } else {
+            Call::listen(MAX_MESSAGE)
+        };
         tls.write_all(&call.drain()).unwrap();
         let mut buf = [0u8; READ_FRAGMENT as usize];
         for nonempty in [false, true] {
@@ -854,7 +920,7 @@ async fn logs_over_tls_to_tonic() {
     server.await.unwrap();
 }
 
-fn otlp_exports(peer: SocketAddr, der: &[u8], public: &[u8]) {
+fn otlp_exports(peer: SocketAddr, der: &[u8], public: &[u8], dynamic: bool) {
     const RESOURCE_GROUP: u64 = 1;
     const SCOPE_GROUP: u64 = 2;
     const RECORD: u64 = 2;
@@ -901,11 +967,17 @@ fn otlp_exports(peer: SocketAddr, der: &[u8], public: &[u8]) {
         }
         streams.push((path, m.write().unwrap()));
     }
-    exercise_streams(peer, der, public, &streams);
+    exercise_streams(peer, der, public, &streams, dynamic);
 }
 
 #[tokio::test]
 async fn otlp_all_signals_over_tls_to_tonic() {
+    for dynamic in [false, true] {
+        export_signals(dynamic).await;
+    }
+}
+
+async fn export_signals(dynamic: bool) {
     let cert = rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).unwrap();
     let der = cert.cert.der().to_vec();
     let public = cert.signing_key.public_key_raw().to_vec();
@@ -925,7 +997,7 @@ async fn otlp_all_signals_over_tls_to_tonic() {
         .await
         .unwrap();
     });
-    tokio::task::spawn_blocking(move || otlp_exports(peer, &der, &public))
+    tokio::task::spawn_blocking(move || otlp_exports(peer, &der, &public, dynamic))
         .await
         .unwrap();
     let OtlpReceived::Traces(traces) = rx.recv().await.unwrap() else {
@@ -1110,6 +1182,7 @@ service:
         otlp_peer,
         cert.cert.der(),
         cert.signing_key.public_key_raw(),
+        false,
     );
     let output = collector.dir.join("logs.json");
     let deadline = Instant::now() + IO_TIMEOUT;

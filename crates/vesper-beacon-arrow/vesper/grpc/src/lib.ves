@@ -195,6 +195,7 @@ pub struct Call {
     inbound: u64,
     accepts: u64,
     server: bool,
+    dynamic: bool,
     preface_bytes: u64,
     reply_started: bool,
     route: ChunkSeq[u8],
@@ -232,16 +233,37 @@ fn smaller(a: u64, b: u64) -> u64 {
 }
 
 pub fn call_new(max_message: u64) -> Call {
+    connection(max_message, false, false)
+}
+
+// Retain the HTTP/2 default receive table across streams. The local
+// encoder can still choose zero capacity independently in its direction.
+pub fn call_dynamic(max_message: u64, server: bool) -> Call {
+    connection(max_message, server, true)
+}
+
+fn initial_settings(inout control: ChunkSeq[u8], in payload: Slice[u8], dynamic: bool) {
+    // Omit SETTINGS_HEADER_TABLE_SIZE to retain the initial capacity.
+    let start: u64 = if dynamic { SETTING_BYTES } else { 0 };
+    append_http2_frame_header(inout control, 0, payload.len() -% start, SETTINGS, 0);
+    control.extend(in payload[start..payload.len()]);
+}
+
+fn connection(max_message: u64, server: bool, dynamic: bool) -> Call {
     let mut control = ChunkSeq::new[u8]();
-    control.extend(in PREFACE.as_bytes());
-    append_http2_frame_header(inout control, 0, ZERO_TABLE_DISABLE_PUSH.len(), SETTINGS, 0);
-    control.extend(in ZERO_TABLE_DISABLE_PUSH.as_bytes());
+    if server {
+        initial_settings(inout control, in ZERO_TABLE_ONE_STREAM.as_bytes(), dynamic);
+    } else {
+        control.extend(in PREFACE.as_bytes());
+        initial_settings(inout control, in ZERO_TABLE_DISABLE_PUSH.as_bytes(), dynamic);
+    }
     Call {
         pending: ChunkSeq::new[u64](),
         outbound: IDENTITY,
         inbound: IDENTITY,
         accepts: 0,
-        server: false,
+        server,
+        dynamic,
         preface_bytes: 0,
         reply_started: false,
         route: ChunkSeq::new[u8](),
@@ -941,12 +963,7 @@ fn expand(inout message: ChunkSeq[u8], in bytes: Slice[u8], id: u64, limit: u64)
 
 // One peer per Call. The TLS owner negotiates h2 before handing off bytes.
 pub fn call_listen(max_message: u64) -> Call {
-    let mut c = call_new(max_message);
-    c.server = true;
-    c.control.clear();
-    append_http2_frame_header(inout c.control, 0, ZERO_TABLE_ONE_STREAM.len(), SETTINGS, 0);
-    c.control.extend(in ZERO_TABLE_ONE_STREAM.as_bytes());
-    c
+    connection(max_message, true, false)
 }
 
 fn request_headers(inout c.{response, route}: Call, in h: HpackHeaderBlock) -> u64 {
@@ -1226,7 +1243,7 @@ fn stream_frame(inout c: Call, in bytes: Slice[u8]) -> u64 {
             max_fields: MAX_FIELDS,
             max_header_list_bytes: MAX_HEADERS
         };
-        let decoded = if c.server && !c.ready {
+        let decoded = if c.dynamic || (c.server && !c.ready) {
             decode_hpack_opening(inout c.decoder, in c.block.as_slice(), limits)
         } else {
             decode_hpack_zero(inout c.decoder, in c.block.as_slice(), limits)
