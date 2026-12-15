@@ -84,7 +84,9 @@
 //! reusable host to retain guest state.
 //!
 //! `wasm_host` compiles a reusable blob plugin with shared, bounded
-//! resource and ticket tables. Register additional plugins with
+//! resource and ticket tables. Both registration paths accept component
+//! binaries or the plugin text profile of `wasm_component_text`.
+//! Register additional plugins with
 //! `wasm_register_component` and pass the returned component index to
 //! `wasm_instantiate_component`. Index zero selects the initial plugin,
 //! as does `wasm_instantiate`. A host accepts at most one
@@ -149,8 +151,8 @@ pub use crate::binding::{
         PluginRejection, PluginRequest, PluginState, RingLease, ScheduleResult, WasmRun,
     },
     wasm_add_filter, wasm_admit, wasm_apply_filter, wasm_attach_core, wasm_attach_member,
-    wasm_attach_pair, wasm_call, wasm_call_handles, wasm_call_kv, wasm_cancel, wasm_core,
-    wasm_core_text, wasm_destroy, wasm_dispatch, wasm_filter_metrics, wasm_filter_ring,
+    wasm_attach_pair, wasm_call, wasm_call_handles, wasm_call_kv, wasm_cancel, wasm_component_text,
+    wasm_core, wasm_core_text, wasm_destroy, wasm_dispatch, wasm_filter_metrics, wasm_filter_ring,
     wasm_filter_text, wasm_host, wasm_import_storage, wasm_install_elements, wasm_instantiate,
     wasm_instantiate_component, wasm_invoke, wasm_invoke_member, wasm_invoke_shared, wasm_job,
     wasm_kv, wasm_kv_capacity, wasm_lease_slot, wasm_link_core, wasm_link_libraries,

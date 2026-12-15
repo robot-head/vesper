@@ -4918,6 +4918,7 @@ unsafe extern "C" {
     fn vesper_nexus_wasm_call_handles(result: *mut u64, instance: *mut u64, export: *mut u64, blob: i64, right: i64, budget: i64, dropped: *mut u64) -> i64;
     fn vesper_nexus_wasm_call_kv(result: *mut u64, guest: *mut u64, export: *mut u64, args: *mut u64, budget: i64, low: i64, high: i64, messages: *mut u64) -> i64;
     fn vesper_nexus_wasm_cancel(h: *mut u64) -> i64;
+    fn vesper_nexus_wasm_component_text(text: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_core(result: *mut u64, bytes: *mut u64, export: *mut u64, args: *mut u64, mem: *mut u64, budget: i64) -> i64;
     fn vesper_nexus_wasm_core_text(text: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_destroy(result: *mut u64, h: *mut u64, id: i64, fail: *mut u64) -> i64;
@@ -5180,6 +5181,20 @@ pub fn wasm_cancel(h: &mut PluginHost) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_nexus_wasm_cancel(h.words.as_mut_ptr()) };
     raw as u64
+}
+
+/// Calls `wasm_component_text` of the Vesper library `nexus` (`vesper_nexus_wasm_component_text`).
+pub fn wasm_component_text(text: &[u8]) -> Result<Vec<u8>, u64> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wasm_component_text` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(text, |view_text| unsafe { vesper_nexus_wasm_component_text(view_text, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
+        1 => Err(<u64 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wasm_component_text"),
+    }
 }
 
 /// Calls `wasm_core` of the Vesper library `nexus` (`vesper_nexus_wasm_core`).
