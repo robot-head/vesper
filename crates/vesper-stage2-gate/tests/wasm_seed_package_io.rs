@@ -1951,12 +1951,22 @@ pub fn main() -> u64 {
                 "else-return-cut",
                 SOURCE.replace("if b <= c {", "if c >= b {} else { return 0; } if true {"),
             ),
+            (
+                "repeated-surviving-cut-snapshots",
+                after_branches(
+                    "if a <= b {} else { return 0; } if b <= c {} else { return 0; } if a == b {}",
+                ),
+            ),
         ] {
             let component = build_std(stem, &[], &src);
             assert_eq!(run(&component, &Ctx::default()).unwrap(), 42, "{stem}");
         }
         for (stem, src) in [
             ("unordered-cuts", SOURCE.replace("b <= c", "c <= b")),
+            (
+                "surviving-cut-disposes-rejected-arm",
+                after_branches("if a <= b {} else { return 0; } if c < b {} else { return 0; }"),
+            ),
             (
                 "only-one-branch-orders",
                 after_branches("if b == 1 { if a > c { return 0; } }"),

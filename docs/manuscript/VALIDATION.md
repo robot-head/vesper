@@ -1,5 +1,24 @@
 # Manuscript publication checks
 
+## Chapter 1 branch snapshot lifetime (#7802)
+
+**Owner review requested** for this record. Running
+`vesper lint packages/vesper-cli/src/front.ves --json` with the
+native compiler from `7b2cbc2ba` under AddressSanitizer identified
+an invalid read in the copy of the checker's cut-order table.
+The true-arm join now borrows its snapshot and restores the facts
+in checker-owned storage. The new positive and negative cases in
+`cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- dynamic_slice_order_stays_in_the_proving_branch --exact`
+passed in 298.06s. The rebuilt native linter still needs verification.
+The previous shipped linter reported partial analysis, 53 warnings
+and no denials for `packages/vesper-stage2/src/linear.ves`. None of
+the diagnostics were in `join_cuts`. No exclusions were added.
+
+The additional continuation controls for aliased operands, negative
+offsets and statuses, no dead block and a double-precision result
+passed with and without optimization. The generated Lean source
+matched the 44-root replay below byte for byte.
+
 ## Chapter 1 emitted exit paths and parser proof partition (#7802)
 
 **Owner review requested** for the matrix, tracker and validation record.
