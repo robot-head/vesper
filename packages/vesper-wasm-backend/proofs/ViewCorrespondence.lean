@@ -435,7 +435,7 @@ theorem guarded_coverage (buf : Buffer base byte count)
   obtain ⟨view, bound⟩ := guarded_access buf path passed
   exact request_covered view buf.fits bound issued
 
-variable {ι L : Type} [DecidableEq ι] {code : Code ι L}
+variable {ι L : Type} [DecidableEq ι] {code : ScopedMemory.Workers.Code ι L}
     {env : Nat → Nat} {sections : ι → Section → Prop}
 
 /-- The worker's source grant supplies the root section, not the access
@@ -456,7 +456,7 @@ theorem guarded_issue {op : Op} {i : ι} (buf : Buffer base byte count)
   obtain ⟨view, bound⟩ := guarded_access buf path passed
   exact ⟨l, grant, lo, hi, p, index, write, value, lane, view, bot, top, bound, mode, emitted⟩
 
-def GuardedRun (code : Code ι L) (base : BitVec (width wide)) (byte : Bool)
+def GuardedRun (code : ScopedMemory.Workers.Code ι L) (base : BitVec (width wide)) (byte : Bool)
     (count : Nat) (env : Nat → Nat) (sections : ι → Section → Prop) :
     List ι → World ι L → World ι L → Prop
   | [], s, t => s = t

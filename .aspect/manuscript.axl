@@ -149,6 +149,7 @@ _LOAN_MODULE = "CutExtracted"
 _ELEMENT_MODULE = "ElementExtracted"
 _ELEMENT_REPORT = _ELEMENT_MODULE + ".report"
 _WASM_LOWER = "packages/vesper-wasm-backend/src/lower.ves"
+_WASM_ENC = "packages/vesper-wasm-backend/src/enc.ves"
 _BLOCK_RUN = "packages/vesper-egraph/proofs/BlockRun.lean"
 _ARENA_MODULE_NAME = "ArenaCorrespondence"
 _EVIDENCE_PROOFS = [
@@ -173,6 +174,7 @@ _HELPERS = {
         "packages/vesper-wasm-backend/proofs/ElementBindings.lean",
         _BLOCK_RUN,
         "packages/vesper-wasm-backend/proofs/ElementTable.lean",
+        "packages/vesper-wasm-backend/proofs/ElementLocals.lean",
     ],
     "ModalCorrespondence": [
         "packages/vesper-check-diagnostics/ModalLookup.lean",
@@ -755,7 +757,7 @@ def _arena_definitions(module):
         defs[name] = definition
     return defs
 
-def _proof_report(report, executable, names, expected_totality):
+def _proof_report(report, executable, names, expected_totality, fused = {}):
     # Use verify --extract's proof module intact. Check its executable
     # counterpart, omitted definitions and fuel companions independently.
     code, found, rest = report.partition(_REPORT_PROOF)
@@ -770,7 +772,11 @@ def _proof_report(report, executable, names, expected_totality):
     _require(non_total == expected_totality, "Unexpected totality entries")
     original = _arena_definitions(code)
     audited = _arena_definitions(proof)
-    _require(all([name in original and name + _ARENA_FUEL in audited for name in names]), "Missing CFG companion")
+    for name in names:
+        owner = fused.get(name, name)
+        _require(name in original and owner in names and owner + _ARENA_FUEL in audited, "Missing CFG companion " + name)
+        if name in fused:
+            _require(name + _ARENA_FUEL not in audited, "Unexpected separate companion for " + name)
     _require(audited == {k: v for k, v in original.items() if k not in names}, "Changed proof definitions")
     return proof
 
@@ -804,7 +810,6 @@ _WRITE_SUCCESSORS = {
     _WRITE: [_WRITE_INIT],
 }
 _WRITE_LOOPS = sorted(_WRITE_SUCCESSORS.keys())
-_WRITE_TOTALITY = [_WRITE + ": fuel"]
 
 _WRITE_RESULT = "(" + _LOAN_UNIT + " × " + _TABLE_WORDS_TYPE + ")"
 
@@ -817,8 +822,98 @@ def _write_signature(name):
 def _open_write_blocks(executable):
     return _open_blocks(executable, _WRITE_SUCCESSORS, [_WRITE_INIT, _WRITE_RETURN, _WRITE_BREAK], [_WRITE], _write_signature)
 
+_LEB = "uleb"
+_LEB_GET = "Code::get"
+_LEB_SET = "Code::set"
+_LEB_OP = "Code::op_u"
+_LEB_GET_BLOCK, _LEB_SET_BLOCK, _LEB_OP_BLOCK = ["$block_" + name + "_0" for name in [_LEB_GET, _LEB_SET, _LEB_OP]]
+_LEB_INIT, _LEB_SMALL, _LEB_BIG, _LEB_START, _LEB_STEP, _LEB_DONE, _LEB_LAST, _LEB_NEXT, _LEB_PUSH = [
+    "$block_" + _LEB + "_" + str(i) for i in [0, 1, 2, 3, 5, 6, 7, 8, 9]
+]
+_LEB_ENTRIES = [_LEB_GET, _LEB_OP, _LEB_SET, _LEB]
+_LEB_SUCCESSORS = {
+    _LEB_GET: [_LEB_GET_BLOCK],
+    _LEB_SET: [_LEB_SET_BLOCK],
+    _LEB_GET_BLOCK: [_LEB_OP],
+    _LEB_SET_BLOCK: [_LEB_OP],
+    _LEB_OP: [_LEB_OP_BLOCK],
+    _LEB_OP_BLOCK: [_LEB],
+    _LEB: [_LEB_INIT],
+    _LEB_INIT: [_LEB_SMALL, _LEB_BIG],
+    _LEB_SMALL: [],
+    _LEB_BIG: [_LEB_START],
+    _LEB_START: [_LEB_STEP],
+    _LEB_STEP: [_LEB_LAST, _LEB_NEXT],
+    _LEB_LAST: [_LEB_DONE],
+    _LEB_DONE: [],
+    _LEB_NEXT: [_LEB_PUSH],
+    _LEB_PUSH: [_LEB_STEP],
+}
+_LEB_PARTIAL = [_LEB_STEP, _LEB_NEXT, _LEB_PUSH]
+_LEB_BYTE = "_root_.«UInt8»"
+_LEB_BUFFER = "(_root_.«Array» " + _LEB_BYTE + ")"
+_LEB_CODE = "«Code»"
+_LEB_RESULT = "(" + _LOAN_UNIT + " × " + _LEB_BUFFER + ")"
+_LEB_CODE_RESULT = "(" + _LOAN_UNIT + " × " + _LEB_CODE + ")"
+
+def _leb_signature(name):
+    if name in [_LEB_GET, _LEB_SET]:
+        return [_LEB_CODE, _BODY_INDEX], _LEB_CODE_RESULT
+    if name in [_LEB_GET_BLOCK, _LEB_SET_BLOCK]:
+        return [_BODY_INDEX, _LEB_CODE], _LEB_CODE_RESULT
+    if name == _LEB_OP:
+        return [_LEB_CODE, _LEB_BYTE, _TABLE_WORD], _LEB_CODE_RESULT
+    if name == _LEB_OP_BLOCK:
+        return [_TABLE_WORD, _LEB_BYTE, _LEB_CODE], _LEB_CODE_RESULT
+    if name == _LEB_STEP:
+        return [_TABLE_WORD, _LEB_BUFFER], _LEB_RESULT
+    if name == _LEB_DONE:
+        return [_LEB_BUFFER, _LOAN_UNIT], _LEB_RESULT
+    if name == _LEB_LAST:
+        return [_LEB_BYTE, _LEB_BUFFER], _LEB_RESULT
+    if name in [_LEB_NEXT, _LEB_PUSH]:
+        return [_TABLE_WORD, _LEB_BYTE, _LEB_BUFFER], _LEB_RESULT
+    return [_LEB_BUFFER, _TABLE_WORD], _LEB_RESULT
+
+def _open_leb_blocks(executable):
+    simple = [name for name in _LEB_SUCCESSORS if name not in _LEB_PARTIAL]
+    return _open_blocks(executable, _LEB_SUCCESSORS, simple, _LEB_ENTRIES, _leb_signature)
+
+# The structured companion for Code::op_u combines the entry and
+# its single block. immediate_exact checks both executable equations.
+_LEB_FUSED = {_LEB_OP_BLOCK: _LEB_OP}
+_ELEMENT_LOOPS = sorted(_WRITE_LOOPS + _LEB_SUCCESSORS.keys())
+_ELEMENT_TOTALITY = [name + ": fuel" for name in sorted(_LEB_ENTRIES + [_WRITE])]
+_LEB_CONTROL = [name for name in _LEB_SUCCESSORS if name == _LEB or name.startswith("$block_" + _LEB + "_")]
+_LOCAL_CONTROL = [_LEB_GET, _LEB_GET_BLOCK, _LEB_SET, _LEB_SET_BLOCK]
+
+def _leb_block_controls(executable):
+    for bad in [
+        executable.replace("def «" + _LEB_STEP + "»", "def «other»"),
+        executable.replace("(«" + _LEB_PUSH + "» ", "(«" + _LEB_LAST + "» "),
+        executable.replace("(«" + _LEB_OP + "» ", "(«" + _LEB + "» "),
+        executable.replace(") : " + _LEB_CODE_RESULT + " := ", ") : " + _LEB_RESULT + " := "),
+    ]:
+        error, _ = catch(_open_leb_blocks, bad)
+        _require(error != None, "Accepted changed executable local encoding CFG")
+
+def _local_code(ctx, root):
+    enc = ctx.std.fs.read_to_string(root + "/" + _WASM_ENC)
+    parts = [
+        _checker_piece(enc, "pub const OP_LOCAL_GET:", "pub const OP_LOCAL_TEE:"),
+        _checker_piece(enc, "pub const OP_I64_EXTEND_I32_U:", "pub const OP_I64_REINTERPRET_F64:"),
+        _checker_piece(enc, "const ULEB_SINGLE_MAX:", "const SLEB_SINGLE_MIN:"),
+        _checker_piece(enc, "pub fn uleb(", "// `x` as signed LEB128"),
+        _checker_piece(enc, "pub struct Code {", "pub fn code_new("),
+        "impl Code {",
+        _checker_piece(enc, "    pub fn is_wide(", "    // Narrows the i64"),
+        _checker_piece(enc, "    pub fn addr_value(", "    pub fn tee("),
+        "}",
+    ]
+    return "\n".join(parts)
+
 def _write_proof_report(report, executable):
-    return _proof_report(report, executable, _WRITE_LOOPS, _WRITE_TOTALITY)
+    return _proof_report(report, executable, _ELEMENT_LOOPS, _ELEMENT_TOTALITY, _LEB_FUSED)
 
 def _write_block_controls(executable):
     for bad in [
@@ -837,6 +932,7 @@ def _element_input(ctx, root, artifacts, source):
         _checker_piece(util, "pub fn w(value:", "pub fn n32("),
         _checker_piece(lower, "pub fn " + _WRITE + "(", "pub fn get32("),
         _checker_piece(util, "pub fn u64_at(", "pub fn u8_at("),
+        _local_code(ctx, root),
     ]
     unit = "ElementRows.ves"
     ctx.std.fs.write(artifacts + "/" + unit, "\n".join(parts))
@@ -1061,7 +1157,8 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
         _require(report == unoptimized, "Reports differ after optimization for " + source)
         if spec.module == _ELEMENT_MODULE:
             _write_block_controls(generated)
-            equations = _open_write_blocks(generated)
+            _leb_block_controls(generated)
+            equations = _open_write_blocks(generated) + _open_leb_blocks(generated)
             proof = _write_proof_report(report, generated)
             ctx.std.fs.write(artifacts + "/" + _ELEMENT_REPORT, report)
             return "\n".join([proof, equations])
@@ -1416,9 +1513,9 @@ def _test_outline():
     error, _ = catch(_document, pdf)
     _require(error != None and "Unexpected chapters under" in str(error), "A chapter nested under the wrong part must fail")
 
-def _report_checks(names, totality, project, nullary = []):
+def _report_checks(names, totality, project, nullary = [], fused = {}):
     code = "".join([("abbrev" if name in nullary else "partial def") + " «%s» := f\n" % name for name in names])
-    companions = "".join(["def «%s%s» := g\n" % (name, _ARENA_FUEL) for name in names])
+    companions = "".join(["def «%s%s» := g\n" % (name, _ARENA_FUEL) for name in names if name not in fused])
     # A total function in the same module keeps its constant return.
     retained = "abbrev «$block_fixture_1» := tag\n"
     proof = retained + companions
@@ -1443,7 +1540,7 @@ def _report_controls():
     _report_checks(_ARENA_LOOPS, _ARENA_TOTALITY, _arena_proof_report)
     _report_checks(_CHECK_LOOPS, _CHECK_TOTALITY, _checker_proof_report, [_BOUNDS_REVERSED, _BOUNDS_UNDERFLOW])
     _report_checks(_LOAN_LOOPS, _LOAN_TOTALITY, _loan_proof_report)
-    _report_checks(_WRITE_LOOPS, _WRITE_TOTALITY, _write_proof_report)
+    _report_checks(_ELEMENT_LOOPS, _ELEMENT_TOTALITY, _write_proof_report, fused = _LEB_FUSED)
 
 def _test(ctx):
     _test_outline()
@@ -2605,6 +2702,34 @@ _DEPENDENCIES = {
         _ELEMENT + "transferred_access": [
             _ELEMENT + "read_installed", _ELEMENT + "written_access", _ELEMENT + "binding_roundtrip",
         ],
+        _ELEMENT + "leb_step_fuel": [
+            "Vesper.TableEquations.open_" + name for name in _LEB_CONTROL
+        ] + ["Vesper." + name + _ARENA_FUEL for name in _LEB_CONTROL],
+        _ELEMENT + "leb_run_iff": [_ELEMENT + "leb_step_fuel", _ARENA + "block_run_iff"],
+        _ELEMENT + "leb_digits": [_ELEMENT + "lebLow", _ELEMENT + "lebRest"],
+        _ELEMENT + "leb_loop": [_ELEMENT + "leb_digits", _ELEMENT + "LebExact"],
+        _ELEMENT + "leb_run": [_ELEMENT + "leb_loop", _ELEMENT + "lebCost"],
+        _ELEMENT + "leb_exact": [_ELEMENT + "leb_run", _ELEMENT + "lebBytes"],
+        _ELEMENT + "immediate_exact": [
+            _ELEMENT + "leb_run_iff", _ELEMENT + "leb_exact", "Vesper.Code::op_u$fuel",
+            "Vesper.TableEquations.open_Code::op_u", "Vesper.TableEquations.open_$block_Code::op_u_0",
+        ],
+        _ELEMENT + "address_value": ["Vesper.Code::addr_value", "Vesper.Code::op"],
+        _ELEMENT + "local_matches": [_ELEMENT + "emitImmediate"] + [
+            "Vesper.TableEquations.open_" + name for name in _LOCAL_CONTROL
+        ],
+        _ELEMENT + "local_exact": [_ELEMENT + "local_matches", _ELEMENT + "immediate_exact", _ELEMENT + "decodeLocal"],
+        _ELEMENT + "local_fuel": [_ELEMENT + "local_matches", _ELEMENT + "immediate_exact"] + [
+            "Vesper." + name + _ARENA_FUEL for name in _LOCAL_CONTROL
+        ],
+        _ELEMENT + "extension_exact": [_ELEMENT + "address_value"],
+        _ELEMENT + "decoded_address_prefix": [_ELEMENT + "address_emission", _ELEMENT + "decodeSavedAddress"],
+        _ELEMENT + "save_emission": [
+            _ELEMENT + "decoded_address_prefix", _ELEMENT + "extension_exact", _ELEMENT + "local_exact",
+            "Vesper.Code::is_wide", _ELEMENT + "executeSave",
+        ],
+        _ELEMENT + "saved_value": [_ELEMENT + "save_emission", _ELEMENT + "address_decoded"],
+        _ELEMENT + "saved_access": [_ELEMENT + "saved_value", _ELEMENT + "transferred_access"],
         _ELEMENT + "address_emission": ["Vesper.emit_element_address"],
         _ELEMENT + "memory_emission": ["Vesper.emit_element_memory"],
         _ELEMENT + "address_decoded": [_ELEMENT + "address_emission"],
@@ -3294,7 +3419,7 @@ def _bootstrap_evidence(ctx):
         if spec.module == _LOAN_MODULE:
             sources = sources + [_PLACE_AST, _PLACE_CODES, "packages/vesper-stage2/src/linear.ves"]
         if spec.module == _ELEMENT_MODULE:
-            sources = sources + [_CHECK_UTIL, _WASM_LOWER]
+            sources = sources + [_CHECK_UTIL, _WASM_LOWER, _WASM_ENC]
         if name == "ModalCorrespondence":
             sources = sources + [_AST_ROWS, _MODAL_STATE, _MODAL_ROWS, _ESCROW_VIEWS]
         for path in sources:

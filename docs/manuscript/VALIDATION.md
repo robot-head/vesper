@@ -2,6 +2,35 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 extraction and local operands (#7802)
+
+**Owner review requested** for the saved-address proofs in the evidence
+matrix and the accompanying review and validation entries.
+
+At `ea5cb756e`, the chapter and bootstrap tasks passed with 805 and
+659 claims. At `adc614e4b` the inclusive range report and composed CLI
+were byte-identical before and after the wrapping operator cleanup.
+The two allocator guests passed again. The merge with `58ae1a907`
+uses main's named task offset helper and retains the call-count and
+freestanding log fixes.
+
+The next composed CLI SHA-256 is
+`b9bc902f99664c9f1cdb91105d59843cb83a61a49e6d54ecbda697309153ff26`.
+Nine CLI controls passed with Lean 4.35 selected. Add
+`cfg_preserves_checked_little_endian_reads_and_utf8` to the eight CLI
+filters below and set `VESPER_LEAN=LEAN`. The test includes a user
+method with the intrinsic's spelling, unsupported widths and byte order,
+UTF-8 length, a final complete word, a short read and maximal offset.
+The loop control checks that the generated proof no longer references
+a missing constant. The saved-address replay is detailed below.
+The combined chapter and bootstrap checks are separate from these tests.
+
+Formatting, Clippy, automation policy, Bazel package sync and manuscript
+controls passed. Stage 2 lint succeeded on 80 files with 75 partial
+reports and 2,050 warnings. The newly touched CFG and emission files
+also had 23 and 45 warnings on the previous snapshot. No warning was
+suppressed.
+
 ## Chapter 1 dispatch, table writes and range checks (#7802)
 
 **Owner review requested** for all changes under `docs/manuscript/`,
@@ -132,6 +161,20 @@ one broke both `write_step_fuel` and the executable loop proof.
 identifiers, the selected binding slot and the correct saved local.
 It leaves instruction selection, slot resolution and allocation stability
 open. The Chapter 1 command below repeats extraction and replay.
+
+**Owner review required for the saved-address evidence.** A Stage 2
+driver called `lean_lower_input_bytes` and
+`extract_report_bytes_from_lowering` on the combined element, table and
+encoder input. Before the fix, the Stage 2 CLI emitted fuel companions
+for `Code::get` and `Code::set` that referred to missing scalar constant
+declarations. The corrected extraction passed the executable
+block and dependency checks. Lean 4.35 replayed 77 theorems over
+1,226 declarations with no macro markers and only `propext`,
+`Classical.choice` and `Quot.sound`. Replacing the local write opcode
+with the read opcode broke `local_matches` and `local_fuel`.
+`saved_access` establishes the saved local contents for the composed
+instructions. General dispatcher selection and the lifetime of the
+saved local remain open.
 
 ```text
 env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- nested_slice_loans_write_back_current_element_fields
