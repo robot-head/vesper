@@ -577,7 +577,10 @@ def overlapping (regs : Registers) (mem : Words) :=
 
 def examplePc : UInt64 := 0x4000
 
-set_option maxRecDepth 8192 in
+local macro "overwritten_pc_depth " cmd:command : command =>
+  `(command| set_option maxRecDepth 8192 in $cmd)
+
+overwritten_pc_depth
 theorem overwritten_pc :
     let result := run allocator_dynamic_x86 (overlapping (fun _ => 0) (fun _ => examplePc))
     result.map Returned.pc = some someTag ∧ result.map Returned.pc ≠ some examplePc := by

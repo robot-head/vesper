@@ -118,7 +118,10 @@ Each popped id then takes eleven blocks to reach the loop again. -/
 def pendingDepth (count : Nat) := searchDepth - 3 - (9 - count) * 11
 
 section ClassSorting
-set_option maxHeartbeats 4000000
+local macro "class_sorting_budget " cmd:command : command =>
+  `(command| set_option maxHeartbeats 4000000 in $cmd)
+
+class_sorting_budget
 theorem classes_plan (n : Nat) (r : ArenaRequest) (b : ArenaBump) (slots : Array UInt32) :
     «EGraph::rebuild_classes$fuel» (m := Option) (n+(searchDepth-1)) (pendingGraph r b slots 0) =
       some ((), solvedGraph (pendingGraph r b slots 0) r b) := by
