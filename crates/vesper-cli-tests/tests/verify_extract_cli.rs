@@ -1527,15 +1527,111 @@ pub fn identity(in source: Named) -> u64 {
 }
 
 #[test]
+fn cfg_preserves_checked_little_endian_reads_and_utf8() {
+    const SOURCE: &str = r#"pub struct Buffer { text: String }
+pub fn read(in b: Slice[u8], at: u64) -> Option[u64] {
+    let mut answer: Option[u64] = None;
+    for _ in 0..1 {
+        answer = b.try_read_u64_le(at);
+    }
+    answer
+}
+
+pub fn char_count(in t: Buffer) -> u64 {
+    let mut answer: u64 = 0;
+    for _ in 0..1 {
+        answer = t.text.as_bytes().len();
+    }
+    answer
+}
+"#;
+    const SHADOW: &str = r#"pub copy struct Reader { n: u64 }
+impl Reader {
+    pub fn try_read_u64_le(in self, i: u64) -> Option[u64] { Some(self.n) }
+}
+
+pub fn read(in b: Reader, at: u64) -> Option[u64] {
+    let mut answer: Option[u64] = None;
+    for _ in 0..1 {
+        answer = b.try_read_u64_le(at);
+    }
+    answer
+}
+"#;
+    const CHECKS: &str = r#"
+namespace Vesper
+
+def testBytes : Array UInt8 := #[0, 1, 2, 3, 4, 5, 6, 7, 8]
+def loopFuel : Nat := 16
+
+example : «read$fuel» loopFuel testBytes 1 = some (some 0x0807060504030201) := by decide
+example : «read$fuel» loopFuel testBytes 2 = some none := by decide
+example : «read$fuel» loopFuel testBytes (UInt64.ofNat (2^64 - 1)) = some none := by decide
+example : «char_count$fuel» loopFuel ⟨"é"⟩ = some 2 := by decide
+
+end Vesper
+"#;
+    const WORD: &str = "_root_.«ByteArray».«toUInt64LE!»";
+    const CONVERSION: &str = "_root_.«ByteArray».«data» (_root_.«String».«toUTF8»";
+    const USER_METHOD: &str = "def «Reader::try_read_u64_le»";
+    const EXECUTABLE_AND_FUEL: usize = 2;
+    const METHOD: &str = "try_read_u64_le";
+
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let result = emit_callback_lean(SOURCE);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let module = String::from_utf8(result.stdout).unwrap();
+    assert_eq!(module.matches(WORD).count(), EXECUTABLE_AND_FUEL);
+    assert_eq!(module.matches(CONVERSION).count(), EXECUTABLE_AND_FUEL);
+    if let Some(lean) = lean() {
+        let fixture = Fixture::new(SOURCE.as_bytes());
+        let path = fixture.root.join("Read.lean");
+        fs::write(&path, module + CHECKS).unwrap();
+        let checked = run(Command::new(lean).arg(path));
+        assert!(
+            checked.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&checked.stdout),
+            String::from_utf8_lossy(&checked.stderr),
+        );
+    }
+
+    let result = emit_callback_lean(SHADOW);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let module = String::from_utf8(result.stdout).unwrap();
+    assert!(module.contains(USER_METHOD) && !module.contains(WORD));
+    for source in [
+        SOURCE.replace(METHOD, "try_read_u64_be"),
+        SOURCE
+            .replace(METHOD, "try_read_u32_le")
+            .replace("Option[u64]", "Option[u32]"),
+    ] {
+        let refused = emit_callback_lean(&source);
+        assert!(!refused.status.success(), "{source}");
+        assert!(refused.stdout.is_empty(), "{source}");
+    }
+}
+
+#[test]
 fn lean_report_exposes_the_checked_loop_companion_and_rejects_omitted_obligations() {
     const REPORT: &str = "lean-report";
-    const LOOP: &str = r#"pub fn count(n: u64) -> u64 {
+    const LOOP: &str = r#"const LIMIT: u64 = 258;
+pub fn count(n: u64) -> u64 {
     let mut answer = 0u64;
     for _ in 0..n {
         answer = answer +% 1;
     }
     answer
-}"#;
+}
+pub fn from_constant() -> u64 { count(LIMIT) }"#;
     const PROOF: &str = r#"use @vesper-std/verify::{Int,ghost_calc};
 @proof fn chain(x:Int) {ghost calc {x*x == x*x+0; <= x*x+1 }}
 fn keep(x:bool)->bool ensures result==x {x}"#;
@@ -1544,6 +1640,8 @@ fn keep(x:bool)->bool ensures result==x {x}"#;
     const TOTALITY_SECTION: &str = "-- totality\n";
     const CONTRACTS_SECTION: &str = "-- contracts\n";
     const LOOP_FUEL: &str = "def «count$fuel»";
+    const CALLER_FUEL: &str = "def «from_constant$fuel»";
+    const SKIPPED_CONSTANT: &str = "«const$LIMIT»";
     const PARTIAL_DEFINITION: &str = "partial def";
     const EXECUTABLE_LOOP: &str = "Vesper.count";
     const LOOP_STATUS: &str = "count: fuel";
@@ -1564,6 +1662,22 @@ fn keep(x:bool)->bool ensures result==x {x}"#;
     assert!(code.contains(PARTIAL_DEFINITION) && code.contains(LOOP_FUEL));
     let (proof, rest) = rest.split_once(OMITTED_SECTION).unwrap();
     assert!(proof.contains(LOOP_FUEL) && !proof.contains(PARTIAL_DEFINITION));
+    for module in [code, proof] {
+        assert!(module.contains(CALLER_FUEL));
+        assert!(!module.contains(SKIPPED_CONSTANT));
+    }
+    if let Some(lean) = lean() {
+        let fixture = Fixture::new(LOOP.as_bytes());
+        let path = fixture.root.join("Counter.lean");
+        fs::write(&path, proof).unwrap();
+        let checked = run(Command::new(lean).arg(path));
+        assert!(
+            checked.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&checked.stdout),
+            String::from_utf8_lossy(&checked.stderr),
+        );
+    }
     let (omitted, rest) = rest.split_once(TOTALITY_SECTION).unwrap();
     assert!(omitted.lines().any(|name| name == EXECUTABLE_LOOP));
     let (totality, contracts) = rest.split_once(CONTRACTS_SECTION).unwrap();

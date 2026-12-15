@@ -219,7 +219,7 @@ theorem request_covered (view : View wide byte base count lo hi ptr)
 
 variable {ι L : Type} [DecidableEq ι]
     {env : Nat → Nat} {sections : ι → Section → Prop}
-    {code : Code ι L}
+    {code : ScopedMemory.Workers.Code ι L}
 
 /-- The layout certificate bounds each declared interval by the single
 backing allocation. No individual request carries a machine bound. -/
@@ -260,7 +260,7 @@ theorem issue_covered {op : Op} {i : ι}
   exact ⟨l, grant, ⟨j, k, Nat.le_trans bot below, Nat.lt_of_lt_of_le above top, offset,
     atByte⟩, fun h => mode (stores.symm.trans h)⟩
 
-def EmittedRun (code : Code ι L) (base : BitVec (width wide)) (byte : Bool)
+def EmittedRun (code : ScopedMemory.Workers.Code ι L) (base : BitVec (width wide)) (byte : Bool)
     (count : Nat) (env : Nat → Nat) (sections : ι → Section → Prop) :
     List ι → World ι L → World ι L → Prop
   | [], s, t => s = t
