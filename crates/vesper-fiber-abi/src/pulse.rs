@@ -41,6 +41,8 @@
 // The seed and standalone scheduler share the cancellation and exit paths.
 #[path = "cleanup.rs"]
 mod cleanup;
+#[path = "resume.rs"]
+mod resume;
 
 use crate::abi::exit;
 use crate::abi::{OP_READ, OP_YIELD, WORD_BYTES};
@@ -425,18 +427,13 @@ impl Resume for NativeTask {
         let Some(state) = self.state.take() else {
             return Step::Failed("native task resumed without a fiber".into());
         };
-        // Unwrap cancellation wrappers; the interrupted event still carries
-        // the owned file/buffer of a completed request.
-        let mut event = event;
-        let mut requested = false;
-        while let Event::Cancelled(inner) = event {
-            requested = true;
-            event = *inner;
-        }
+        // Only the matching interrupted event can return the task's owners.
+        let (event, cancel) = match self.validate_resume(&state, event) {
+            Ok(pair) => pair,
+            Err(reason) => return self.fault(state, reason.into()),
+        };
         match (state, event) {
-            (State::Fresh(fiber), Event::Start)
-                if self.take_cancel(requested, CancelPoint::BeforeStart) =>
-            {
+            (State::Fresh(fiber), Event::Start) if cancel => {
                 let e = fiber.cancel();
                 self.record_exit(&e);
                 Step::Complete(encode_exit(&e))
@@ -445,27 +442,7 @@ impl Resume for NativeTask {
                 let outcome = fiber.start();
                 self.step(outcome)
             }
-            (State::Fresh(fiber), other) => {
-                if let Event::Io(io) = other {
-                    self.file = Some(io.file);
-                }
-                self.fault(State::Fresh(fiber), "resumed before start".into())
-            }
-            (State::Parked(k), Event::Start) => {
-                self.fault(State::Parked(k), "started twice".into())
-            }
-            // Validate the interrupted operation before delivering cancellation.
-            // A yield cannot return the driver's file and buffer. Conversely, a
-            // spurious I/O event must never overwrite a yielded task's data.
-            (State::Parked(k), Event::Yield) if k.request().op != OP_YIELD => {
-                self.fault(State::Parked(k), "yield delivered to a read".into())
-            }
-            (State::Parked(k), Event::Io(_)) if k.request().op != OP_READ => {
-                self.fault(State::Parked(k), "I/O delivered to a yield".into())
-            }
-            (State::Parked(k), Event::Yield)
-                if self.take_cancel(requested, CancelPoint::AfterYield) =>
-            {
+            (State::Parked(k), Event::Yield) if cancel => {
                 let outcome = k.cancel();
                 self.step(outcome)
             }
@@ -473,9 +450,7 @@ impl Resume for NativeTask {
                 let r = Resumption::value(k.request().evidence, 0);
                 self.resume_or_fault(k, r)
             }
-            (State::Parked(k), Event::Io(io))
-                if self.take_cancel(requested, CancelPoint::DuringIo) =>
-            {
+            (State::Parked(k), Event::Io(io)) if cancel => {
                 // The original completion returned the request's owners;
                 // only now may the cancellation edge run.
                 self.file = Some(io.file);
@@ -487,7 +462,7 @@ impl Resume for NativeTask {
                 let r = self.io_resumption(&mut k, io);
                 self.resume_or_fault(k, r)
             }
-            (State::Parked(_), Event::Cancelled(_)) => unreachable!("unwrapped above"),
+            _ => unreachable!("validate_resume returned a mismatched event"),
         }
     }
 }
@@ -822,5 +797,78 @@ impl<D: Driver<NativeTask>> NativeRuntime<D> {
             reason,
             runtime: self,
         })
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+    use crate::abi::FiberContext;
+    use crate::evidence::{EvidenceRegistry, EvidenceVector};
+    use vesper_pulse::scheduler::{Event, IoEvent};
+
+    unsafe extern "C" fn complete(_: *mut FiberContext, _: u64) -> u64 {
+        exit::COMPLETE
+    }
+
+    fn fresh(scope: &Scope, file: Option<File>) -> NativeTask {
+        let evidence = EvidenceVector::install(&mut EvidenceRegistry::new(), &[]).unwrap();
+        // SAFETY: the static entry uses the fiber ABI and returns without touching the context.
+        let fiber = unsafe {
+            Fiber::new(
+                complete,
+                0,
+                Rc::new(evidence),
+                Rc::new(()),
+                Default::default(),
+            )
+            .unwrap()
+        };
+        NativeTask::scoped(fiber, file, scope)
+    }
+
+    #[test]
+    fn foreign_completion_cannot_replace_an_unstarted_tasks_file() {
+        for has_file in [false, true] {
+            for wrappers in [0, 1, 2] {
+                let scope = Scope::default();
+                let original =
+                    has_file.then(|| File::open(std::env::current_exe().unwrap()).unwrap());
+                let size = original.as_ref().map(|file| file.metadata().unwrap().len());
+                let task = fresh(&scope, original);
+                let id = task.fiber_id();
+                let mut event = Event::Io(IoEvent {
+                    file: null_file().unwrap(),
+                    buffer: Vec::new(),
+                    result: Ok(0),
+                });
+                for _ in 0..wrappers {
+                    event = Event::Cancelled(Box::new(event));
+                }
+                assert!(matches!(task.resume(event), Step::Failed(_)));
+                let retained = scope.borrow_mut().retained.pop().unwrap().task;
+                assert_eq!(retained.cancelled_at(), None);
+                let (TaskOwner::Created(fiber), file) = retained.into_owner().unwrap() else {
+                    panic!("fresh owner changed state");
+                };
+                assert_eq!(fiber.id(), id);
+                assert_eq!(file.map(|f| f.metadata().unwrap().len()), size);
+                assert!(scope.borrow().records.is_empty());
+                fiber.cancel();
+            }
+        }
+    }
+
+    #[test]
+    fn nested_start_cancellation_records_one_exit() {
+        let scope = Scope::default();
+        let task = fresh(&scope, None);
+        let event = Event::Cancelled(Box::new(Event::Cancelled(Box::new(Event::Start))));
+        assert!(matches!(task.resume(event), Step::Complete(_)));
+        let state = scope.borrow();
+        assert_eq!(state.records.len(), 1);
+        assert_eq!(state.records[0].cancelled, Some(CancelPoint::BeforeStart));
+        assert_eq!(state.records[0].status, exit::CANCELLED);
+        assert!(state.retained.is_empty());
     }
 }

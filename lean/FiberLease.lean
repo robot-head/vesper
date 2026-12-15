@@ -812,6 +812,65 @@ inductive CancelPoint where
   | beforeStart | afterYield | duringIo
   deriving DecidableEq
 
+inductive Operation where
+  | yieldOp | readOp
+  deriving DecidableEq
+
+structure Dispatch where
+  initial : Bool
+  wrapped : Bool
+  yieldRejectsDifferent : Bool
+  yieldTag : Operation
+  readRejectsDifferent : Bool
+  readTag : Operation
+  before : CancelPoint
+  after : CancelPoint
+  during : CancelPoint
+  deriving DecidableEq
+
+def opTag : String → Option Operation
+  | "OP_YIELD" => some .yieldOp
+  | "OP_READ" => some .readOp
+  | _ => none
+
+def pointTag : String → Option CancelPoint
+  | "CancelPoint::BeforeStart," => some .beforeStart
+  | "CancelPoint::AfterYield" => some .afterYield
+  | "CancelPoint::DuringIo," => some .duringIo
+  | _ => none
+
+def dispatchSource : String := include_str "../crates/vesper-fiber-abi/src/resume.rs"
+
+noncomputable def parseDispatch (src : String) : Option Dispatch := do
+  let [imports, signature, beginning, unwrap, fresh, parked] := (tokens src).splitOn "{" | none
+  guard <| imports == ["use", "super::{CancelPoint,", "Event,", "NativeTask,", "OP_READ,",
+      "OP_YIELD,", "State};", "impl", "NativeTask"]
+  guard <| signature == ["pub(super)", "fn", "validate_resume(", "&mut", "self,", "state:", "&State,",
+      "mut", "event:", "Event,", ")", "->", "Result<(Event,", "bool),", "&'static", "str>"]
+  let ["let", "mut", "requested", "=", initial, "while", "let", "Event::Cancelled(inner)",
+      "=", "event"] := beginning | none
+  let ["requested", "=", active, "event", "=", "*inner;", "}", "let", "point", "=", "match",
+      "(state,", "&event)"] := unwrap | none
+  let ["(State::Fresh(_),", "Event::Start)", "=>", before, "(State::Fresh(_),", "_)", "=>",
+      "return", "Err(\"resumed", "before", "start\"),", "(State::Parked(_),",
+      "Event::Start)", "=>", "return", "Err(\"started", "twice\"),", "(State::Parked(k),",
+      "Event::Yield)", "if", "k.request().op", yieldCmp, yieldOp, "=>"] := fresh | none
+  let after :: "}" :: "(State::Parked(k)," :: "Event::Io(_))" :: "if" :: "k.request().op" ::
+      readCmp :: readOp :: "=>" :: during :: rest := parked | none
+  guard <| rest == ["(_,", "Event::Yield)", "=>", "return", "Err(\"yield",
+      "delivered", "to", "a", "read\"),", "(_,", "Event::Io(_))", "=>", "return",
+      "Err(\"I/O", "delivered", "to", "a", "yield\"),", "(_,", "Event::Cancelled(_))", "=>",
+      "unreachable!(\"unwrapped", "above\"),", "};", "Ok((event,",
+      "self.take_cancel(requested,", "point)))", "}", "}"]
+  return ⟨← polarity "true;" "false;" initial, ← polarity "true;" "false;" active,
+    ← polarity "==" "!=" yieldCmp, ← opTag yieldOp, ← polarity "==" "!=" readCmp,
+    ← opTag readOp, ← pointTag before, ← pointTag after, ← pointTag during⟩
+
+def dispatch : Dispatch :=
+  ⟨false, true, true, .yieldOp, true, .readOp, .beforeStart, .afterYield, .duringIo⟩
+
+theorem dispatch_decoded : parseDispatch dispatchSource = some dispatch := by decide +kernel
+
 structure Attempt where
   requested : Bool
   scope : Bool
@@ -936,5 +995,133 @@ theorem cleanup_history (epoch n : Nat) (ns : List Notice) (complete status : UI
   have eqSent := Bool.eq_iff_iff.mpr sent
   have h := exit_history epoch n _ live (status == complete)
   simpa [AllTerminal, project_terminals, drainedBatch, eqSent] using h
+
+-- The payload ranges over the scheduler's entire completion, including its
+-- owners. A fresh task has no pending opcode. A parked task has a u32 opcode.
+inductive Wake (α : Type) where
+  | start | yielded | io (completion : α) | cancelled (interrupted : Wake α)
+
+def Wake.inner : Wake α → Wake α
+  | .cancelled w => w.inner
+  | w => w
+
+def Wake.wrapped : Wake α → Bool
+  | .cancelled _ => true
+  | _ => false
+
+def Dispatch.strip (d : Dispatch) (sent : Bool) : Wake α → Bool × Wake α
+  | .cancelled w => d.strip d.wrapped w
+  | w => (sent, w)
+
+theorem interrupted (w : Wake α) (sent : Bool) :
+    dispatch.strip sent w = (sent || w.wrapped, w.inner) := by
+  induction w generalizing sent with
+  | cancelled w ih =>
+    rw [Dispatch.strip, ih]
+    simp [dispatch, Wake.wrapped, Wake.inner]
+  | _ => simp [Dispatch.strip, Wake.inner, Wake.wrapped]
+
+def Dispatch.route (d : Dispatch) (tags : Operation → UInt32) :
+    Option UInt32 → Wake α → Option CancelPoint
+  | none, .start => some d.before
+  | some op, .yielded =>
+    if (op != tags d.yieldTag) == d.yieldRejectsDifferent then none else some d.after
+  | some op, .io _ =>
+    if (op != tags d.readTag) == d.readRejectsDifferent then none else some d.during
+  | _, _ => none
+
+def Dispatch.validate (d : Dispatch) (tags : Operation → UInt32)
+    (op : Option UInt32) (event : Wake α) (scope : Bool) : Option Attempt :=
+  let (requested, w) := d.strip d.initial event
+  (d.route tags op w).map fun point => ⟨requested, scope, point⟩
+
+def Expected (tags : Operation → UInt32) (op : Option UInt32) (w : Wake α)
+    (point : CancelPoint) : Prop :=
+  match point with
+  | .beforeStart => op = none ∧ w = .start
+  | .afterYield => op = some (tags .yieldOp) ∧ w = .yielded
+  | .duringIo => op = some (tags .readOp) ∧ ∃ data, w = .io data
+
+theorem validates_exactly (tags : Operation → UInt32) (op : Option UInt32) (event : Wake α)
+    (scope : Bool) (a : Attempt) :
+    dispatch.validate tags op event scope = some a ↔
+      a.requested = event.wrapped ∧ a.scope = scope ∧ Expected tags op event.inner a.point := by
+  obtain ⟨requested, localScope, point⟩ := a
+  rw [Dispatch.validate, interrupted]
+  generalize event.inner = w
+  cases point <;> cases op <;> cases w <;>
+    simp [Dispatch.route, dispatch, Expected] <;> grind
+
+inductive Arrival (α : Type) where
+  | resume (op : Option UInt32) (event : Wake α) (scope : Bool)
+  | terminal (done : Completion)
+  | acknowledge | fault | recover
+
+def Arrival.notice (d : Dispatch) (tags : Operation → UInt32) : Arrival α → Notice
+  | .resume op event scope =>
+    match d.validate tags op event scope with
+    | some a => .resume a
+    | none => .fault
+  | .terminal done => .terminal done
+  | .acknowledge => .acknowledge
+  | .fault => .fault
+  | .recover => .recover
+
+def Arrival.eligible (tags : Operation → UInt32) : Arrival α → Attempt → Prop
+  | .resume op event scope, a =>
+    a.requested = event.wrapped ∧ a.scope = scope ∧ Expected tags op event.inner a.point
+  | _, _ => False
+
+theorem fault_iff (tags : Operation → UInt32) (op : Option UInt32) (event : Wake α)
+    (scope : Bool) :
+    Arrival.notice dispatch tags (.resume op event scope) = .fault ↔
+      ¬ ∃ point, Expected tags op event.inner point := by
+  have accepted : (∃ a, dispatch.validate tags op event scope = some a) ↔
+      ∃ point, Expected tags op event.inner point := by
+    simp only [validates_exactly]
+    exact ⟨fun ⟨a, _, _, good⟩ => ⟨a.point, good⟩,
+      fun ⟨p, good⟩ => ⟨⟨event.wrapped, scope, p⟩, rfl, rfl, good⟩⟩
+  rw [← accepted]
+  cases h : dispatch.validate tags op event scope <;> simp [Arrival.notice, h]
+
+theorem validated_attempts (tags : Operation → UInt32) (history : List (Arrival α)) (a : Attempt) :
+    a ∈ attempts (history.map (Arrival.notice dispatch tags)) ↔
+      ∃ e ∈ history, e.eligible tags a := by
+  simp only [attempts, List.mem_filterMap, List.mem_map]
+  constructor
+  · rintro ⟨_, ⟨e, member, rfl⟩, found⟩
+    refine ⟨e, member, ?_⟩
+    cases e <;> simp [Arrival.notice, Arrival.eligible] at *
+    rename_i op event scope
+    cases h : dispatch.validate tags op event scope <;> simp [h] at found
+    subst a
+    exact (validates_exactly _ _ _ _ _).mp h
+  · rintro ⟨e, member, valid⟩
+    refine ⟨_, ⟨e, member, rfl⟩, ?_⟩
+    cases e <;> simp [Arrival.notice, Arrival.eligible] at *
+    rw [(validates_exactly _ _ _ _ _).mpr valid]
+
+theorem validated_history (tags : Operation → UInt32) (history : List (Arrival α))
+    (epoch n : Nat) (complete status : UInt64)
+    (live : (run guards (fresh epoch n)
+      (project cleanup none (history.map (Arrival.notice dispatch tags)))).owner = .task) :
+    ∃ d c p, parseDispatch dispatchSource = some d ∧ parseCleanup taskSource finishSource = some c ∧
+      parse source = some p ∧
+      let ns := history.map (Arrival.notice d tags)
+      let s := run p (fresh epoch n) (project c none ns)
+      deliveries c none (attempts ns) = (((attempts ns).find? Attempt.active).map Attempt.point).toList ∧
+      (c.recordExit p complete status s.cancelled s.tickets.remaining = .claim ↔
+        status = complete ∧ (¬ ∃ e ∈ history, ∃ a, e.eligible tags a ∧ a.active = true) ∧
+          drainedBatch epoch n ns) := by
+  let ns := history.map (Arrival.notice dispatch tags)
+  obtain ⟨c, p, dc, dp, once, _, claim, _⟩ := cleanup_history epoch n ns complete status live
+  refine ⟨dispatch, c, p, dispatch_decoded, dc, dp, once, ?_⟩
+  have fired : (attempts ns).any Attempt.active = true ↔
+      ∃ e ∈ history, ∃ a, e.eligible tags a ∧ a.active = true := by
+    rw [List.any_eq_true]
+    simp only [ns, validated_attempts]
+    grind
+  rw [claim, ← fired]
+  simp [ns]
 
 end Vesper.FiberLease.Worker
