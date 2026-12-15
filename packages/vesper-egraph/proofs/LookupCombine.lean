@@ -343,6 +343,8 @@ theorem cast_total (labels : LabelPass) (skip : Skipping) (p : P) (k : UInt8)
     let u := out.2
     ToOperator first.pos p first ∧ first.t = p.t ∧
     ToOperator second.pos target second ∧ second.t = target.t ∧
+    Settles (fun n => «bump$fuel» n p) (first.pos,q) ∧
+    Settles (fun n => «bump$fuel» n target) (second.pos,afterBump second) ∧
     Exhausted after depthKind after.max_depth r.report halted ∧
     ∀ n ≥ budget, ∀ (next : InfixLoop) (cp min : UInt64),
     castLoop labels skip n next cp lhs k
@@ -363,7 +365,7 @@ theorem cast_total (labels : LabelPass) (skip : Skipping) (p : P) (k : UInt8)
   obtain ⟨halted, path, _, _, ⟨e, record⟩, ⟨f, write⟩⟩ := depth_exact labels skip after r.report value
   refine ⟨first, second, halted, max (max a b) (max (max c d) (max e f)),?_⟩
   dsimp only
-  refine ⟨one, t, two, s, path,?_⟩
+  refine ⟨one, t, two, s, ⟨b, fuel⟩, ⟨d, step⟩, path,?_⟩
   intro n enough next cp min
   exact cast_step labels skip n next cp min first.pos second.pos lhs r p q v k valid rfl
     (recordedDepth after halted value) (Option.some.inj (read n (by omega))) (fuel _ (by omega))

@@ -38,6 +38,8 @@ def CastPath (p : P) (lhs : Ex) (r : InfixInputs) (k : UInt8) (out : Ex × P) : 
     let after := castAfter r k first second
     ToOperator first.pos p first ∧ first.t = p.t ∧
     ToOperator second.pos target second ∧ second.t = target.t ∧
+    Settles (fun n => «bump$fuel» n p) (first.pos,q) ∧
+    Settles (fun n => «bump$fuel» n target) (second.pos,afterBump second) ∧
     Exhausted after depthKind after.max_depth r.report halted ∧
     out = recordedDepth after halted (castValue lhs after)
 
@@ -122,13 +124,13 @@ theorem core_step (labels : LabelPass) (skip : Skipping) (base : Shifter)
     core_iteration labels skip lhs r p floor core
   let enter := (enteredDepth p halted).2
   let place := checkedPlace enter r lhs 0 k
-  obtain ⟨first, second, rejected, b, one, two, three, four, stop, cast⟩ :=
+  obtain ⟨first, second, rejected, b, one, two, three, four, firstRun, secondRun, stop, cast⟩ :=
     cast_total labels skip enter k lhs r
   let valid := castTarget (afterBump first) k
   let after := castAfter r k first second
   let coerced := recordedDepth after rejected (castValue lhs after)
   have castPath : CastPath enter lhs r k coerced :=
-    ⟨first, second, rejected, one, two, three, four, stop, rfl⟩
+    ⟨first, second, rejected, one, two, three, four, firstRun, secondRun, stop, rfl⟩
   obtain ⟨exhausted, c, done, ordinary⟩ :=
     infix_return labels skip base lhs rhs r q k step.option_operator place.1 step.right_expr
   let value := leftResult lhs rhs step.right_expr step.option_operator place.1 k

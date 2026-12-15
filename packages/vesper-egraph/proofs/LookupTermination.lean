@@ -106,7 +106,7 @@ theorem cast_grows {p : P} {lhs : Ex} {r : InfixInputs} {k : UInt8} {out : Ex ×
     (calls : PreservesRoom r) (room : CoreRoom p)
     (low : lhs.h.toNat + checkedHeight.toNat + 1 < UInt32.size)
     (path : CastPath p lhs r k out) : HeightGrows lhs out := by
-  obtain ⟨first, second, halted, one, _, two, _, halt, rfl⟩ := path
+  obtain ⟨first, second, halted, one, _, two, _, _, _, halt, rfl⟩ := path
   let q := afterBump first
   let valid := castTarget q k
   have target : CoreRoom (targetParser r q valid) := by
