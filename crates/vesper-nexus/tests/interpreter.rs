@@ -1227,6 +1227,8 @@ const I32_CONST: &str = "i32.const";
 const I64_CONST: &str = "i64.const";
 const F32_CONST: &str = "f32.const";
 const F64_CONST: &str = "f64.const";
+const V128_CONST: &str = "v128.const";
+const VECTOR_WORDS: usize = 2;
 const REF_EXTERN: &str = "ref.extern ";
 const EXTERNAL_VALUE: &str = "ref.extern";
 const REF_HOST: &str = "ref.host ";
@@ -1269,21 +1271,23 @@ impl Literals {
             I64_CONST => Val::I64(bits(value.trim(), false) as i64),
             // Use the existing WAT parser for the exact hexadecimal
             // significands, NaN payloads and signed zeros in the scripts.
-            F32_CONST | F64_CONST => *self.floats.entry(literal.into()).or_insert_with(|| {
-                let ty = ty.split_once('.').unwrap().0;
-                let text = format!(r#"(func (export "run") (result {ty}) ({literal}))"#);
-                let module = Module::new(&self.engine, text).unwrap();
-                let mut store = Store::new(&self.engine, ());
-                store.set_fuel(BUDGET).unwrap();
-                let mut result = [Val::I32(0)];
-                Instance::new(&mut store, &module, &[])
-                    .unwrap()
-                    .get_func(&mut store, RUN)
-                    .unwrap()
-                    .call(&mut store, &[], &mut result)
-                    .unwrap();
-                result[0]
-            }),
+            F32_CONST | F64_CONST | V128_CONST => {
+                *self.floats.entry(literal.into()).or_insert_with(|| {
+                    let ty = ty.split_once('.').unwrap().0;
+                    let text = format!(r#"(func (export "run") (result {ty}) ({literal}))"#);
+                    let module = Module::new(&self.engine, text).unwrap();
+                    let mut store = Store::new(&self.engine, ());
+                    store.set_fuel(BUDGET).unwrap();
+                    let mut result = [Val::I32(0)];
+                    Instance::new(&mut store, &module, &[])
+                        .unwrap()
+                        .get_func(&mut store, RUN)
+                        .unwrap()
+                        .call(&mut store, &[], &mut result)
+                        .unwrap();
+                    result[0]
+                })
+            }
             _ => panic!("{literal}"),
         }
     }
@@ -1903,6 +1907,16 @@ impl<'a> ScriptModule<'a> {
         let mut input = Vec::new();
         while let Some(arg) = tail.trim_start().strip_prefix('(') {
             let (literal, next) = arg.split_once(')').unwrap();
+            if literal.starts_with(V128_CONST) {
+                let Val::V128(value) = literals.parse(literal) else {
+                    panic!("{literal}")
+                };
+                params.push(Val::V128(value));
+                let bits = value.as_u128();
+                input.extend([bits as u64, (bits >> u64::BITS) as u64]);
+                tail = next;
+                continue;
+            }
             let (param, word) = if let Some(id) = literal.strip_prefix(REF_EXTERN) {
                 let id = bits(id, true);
                 (
@@ -1934,10 +1948,21 @@ impl<'a> ScriptModule<'a> {
         let budget = SCRIPT_BUDGET;
         store.set_fuel(budget).unwrap();
         let function = self.oracle.get_func(&mut *store, name).unwrap();
-        let arity = function.ty(&*store).results().len();
+        let ty = function.ty(&*store);
+        let arity = ty.results().len();
+        let words = ty
+            .results()
+            .map(|t| {
+                if matches!(t, wasmtime::ValType::V128) {
+                    VECTOR_WORDS
+                } else {
+                    1
+                }
+            })
+            .sum::<usize>();
         let mut output = vec![Val::I32(0); arity];
         let oracle = function.call(&mut *store, &params, &mut output);
-        let mut results = vec![0; arity];
+        let mut results = vec![0; words];
         let actual = if let Some(member) = self.member {
             wasm_invoke_member(
                 &mut self.instance.borrow_mut(),
@@ -2013,17 +2038,28 @@ impl<'a> ScriptModule<'a> {
         } else {
             oracle.unwrap();
             assert_eq!(actual.status, OK, "{line}");
-            assert_eq!(actual.value, arity as u64, "{line}");
+            assert_eq!(actual.value, words as u64, "{line}");
             const EITHER: &str = "either ";
             let values = directives(expected);
             assert_eq!(values.len(), arity, "{line}");
-            for i in 0..arity {
-                let value = values[i].strip_suffix(')').unwrap();
+            let mut result = results.into_iter();
+            for (literal, output) in values.into_iter().zip(output) {
+                let value = literal.strip_suffix(')').unwrap();
+                let actual = result.next().unwrap();
+                if let Val::V128(vector) = output {
+                    let high = result.next().unwrap();
+                    let actual = u128::from(actual) | (u128::from(high) << u64::BITS);
+                    let Val::V128(expected) = literals.parse(value) else {
+                        panic!("{line}")
+                    };
+                    assert_eq!(actual, expected.as_u128(), "{line}");
+                    assert_eq!(actual, vector.as_u128(), "{line}");
+                    continue;
+                }
                 if let Some(choices) = value.strip_prefix(EITHER) {
                     // Huge grows may fail. Both engines must agree on the
                     // result, which must be one of the permitted integers.
-                    let actual = results[i];
-                    assert_eq!(raw(&output[i]), actual, "{line}");
+                    assert_eq!(raw(&output), actual, "{line}");
                     assert!(
                         directives(choices).into_iter().any(|choice| {
                             raw(&literals.parse(choice.strip_suffix(')').unwrap())) == actual
@@ -2035,9 +2071,9 @@ impl<'a> ScriptModule<'a> {
                 check_value(
                     literals,
                     store,
-                    &format!("({}", values[i]),
-                    output[i],
-                    results[i],
+                    &format!("({literal}"),
+                    output,
+                    actual,
                     line,
                 );
             }
@@ -3272,6 +3308,59 @@ fn moving_an_earlier_memory_preserves_live_aliases_and_trapping_copy_is_atomic()
         RETURN,
         r#"(invoke "read") (i32.const 0x626161))"#,
     );
+}
+
+#[test]
+fn vectors_keep_both_words_through_calls_tees_select_and_branches() {
+    const MODULE: &str = r#"module
+        (func $pick (param v128 i32 v128) (result v128 i32)
+            (local v128)
+            block (result v128)
+                local.get 0 local.get 2 local.get 1 select (result v128)
+                local.tee 3 br 0
+            end
+            drop local.get 3 local.get 1)
+        (func (export "test") (result i32 v128 i32)
+            i32.const 5
+            v128.const i64x2 10 20 i32.const 0 v128.const i64x2 30 40 call $pick))"#;
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    let mut module = ScriptModule::new(&literals.engine, MODULE, false);
+    module.action(
+        &mut literals,
+        RETURN,
+        r#"(invoke "test") (i32.const 5) (v128.const i64x2 30 40) (i32.const 0))"#,
+    );
+    for body in ["local.get 1", "local.get 0 i64.add", "local.get 0 drop"] {
+        let text = format!("(module (func (param v128) (result v128) {body}))");
+        let bytes = wat::parse_str(text).unwrap();
+        assert!(Module::validate(&literals.engine, &bytes).is_err());
+        assert_eq!(wasm_validate_core(&bytes), INVALID);
+    }
+}
+
+#[test]
+#[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
+fn upstream_simd_memory() {
+    run_scripts(&[
+        ("simd/simd_address.wast", 3, 42, 2, 2),
+        ("simd/simd_align.wast", 46, 8, 12, 34),
+        ("simd/simd_load16_lane.wast", 1, 32, 3, 0),
+        ("simd/simd_load32_lane.wast", 1, 20, 3, 0),
+        ("simd/simd_load64_lane.wast", 1, 12, 3, 0),
+        ("simd/simd_load8_lane.wast", 1, 48, 3, 0),
+        ("simd/simd_load_extend.wast", 2, 84, 12, 6),
+        ("simd/simd_load_splat.wast", 2, 112, 8, 4),
+        ("simd/simd_load_zero.wast", 2, 27, 4, 6),
+        ("simd/simd_select.wast", 1, 6, 0, 0),
+        ("simd/simd_store.wast", 2, 17, 6, 3),
+        ("simd/simd_store16_lane.wast", 1, 32, 3, 2),
+        ("simd/simd_store32_lane.wast", 1, 20, 3, 2),
+        ("simd/simd_store64_lane.wast", 1, 12, 3, 2),
+        ("simd/simd_store8_lane.wast", 1, 48, 3, 2),
+    ]);
 }
 
 #[test]
