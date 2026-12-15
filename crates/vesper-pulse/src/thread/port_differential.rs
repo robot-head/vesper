@@ -96,6 +96,20 @@ macro_rules! scenarios {
                 });
             });
             seen.push(format!("late {}", late.load(SeqCst)));
+            // A thread started by a scoped thread after the body returned is
+            // joined too.
+            let nested = AtomicU64::new(0);
+            $m::scope(|scope| {
+                let nested = &nested;
+                let _ = $m::spawn_scoped(scope, "pulse-parent".into(), move || {
+                    thread::sleep(Duration::from_millis(2));
+                    let _ = $m::spawn_scoped(scope, "pulse-child".into(), move || {
+                        thread::sleep(Duration::from_millis(2));
+                        nested.store(i + 1, SeqCst);
+                    });
+                });
+            });
+            seen.push(format!("nested {}", nested.load(SeqCst)));
             // A panic in the scope's own body still joins its threads.
             if i % BODY_PANIC_EVERY == 0 {
                 let ran = AtomicU64::new(0);
