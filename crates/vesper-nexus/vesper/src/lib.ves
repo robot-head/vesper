@@ -28,7 +28,8 @@ use self::instances::{Runtime, compile, register, instantiate, call, inspect, de
 use self::batch::{Queue, queue, admit, step, replay, cancel};
 use self::journal::{record, playback};
 use self::ring::{
-    Filter, Slot, check_registration, filter, lease_slot, verify_slot, apply_filter, metrics
+    Filter, Slot, check_registration, filter, lease_slot, verify_slot, apply_filter, metrics,
+    TenantImage, tenant_index, add_private, private_range, UNKNOWN_TENANT
 };
 
 pub struct PluginHost {
@@ -1543,6 +1544,166 @@ pub fn wasm_apply_filter(
     timestamp: u64
 ) -> WasmRun eff [Fail[u64]] {
     apply_filter(inout h, tenant, lease, inout mem, length, widen_u64(schema), timestamp)
+}
+
+// The collection owns each guest and its image together. Assign a unique
+// issuer to every collection. Serials advance across all tenants, including
+// after removal and re-registration of the same tenant.
+pub struct TenantRings {
+    issuer: u64,
+    serial: u64,
+    images: ChunkSeq[TenantImage]
+}
+
+pub fn wasm_tenant_rings(issuer: u64) -> TenantRings {
+    TenantRings { issuer, serial: 1, images: ChunkSeq::new[TenantImage]() }
+}
+
+pub fn wasm_tenant_add(
+    inout h.{images, issuer}: TenantRings,
+    tenant: u64,
+    slots: u64,
+    slot_bytes: u64,
+    in bytes: Slice[u8],
+    budget: u64
+) -> u64 eff [Fail[u64]] {
+    add_private(inout h.images, h.issuer, tenant, slots, slot_bytes, in bytes, budget)
+}
+
+pub fn wasm_tenant_id(in h: TenantRings, index: u64) -> u64 eff [Fail[u64]] {
+    match h.images.try_get(index) {
+        Option::Some(image) => image.tenant,
+        Option::None => Fail::raise(UNKNOWN_TENANT),
+    }
+}
+
+pub fn wasm_tenant_metrics(in h: TenantRings, tenant: u64) -> FilterMetrics eff [Fail[u64]] {
+    let i = tenant_index(in h.images.as_slice(), tenant);
+    match h.images.try_get(i) {
+        Option::Some(image) => metrics(in image.ring, tenant),
+        Option::None => Fail::raise(UNKNOWN_TENANT),
+    }
+}
+
+pub fn wasm_tenant_free(in h: TenantRings, tenant: u64) -> u64 eff [Fail[u64]] {
+    let i = tenant_index(in h.images.as_slice(), tenant);
+    match h.images.try_get(i) {
+        Option::Some(image) => image.ring.free.len(),
+        Option::None => Fail::raise(UNKNOWN_TENANT),
+    }
+}
+
+pub fn wasm_tenant_lease(
+    inout h.{images, serial}: TenantRings,
+    tenant: u64
+) -> RingLease eff [Fail[u64]] {
+    let serial = h.serial;
+    let lease = private_lease(inout h, tenant, serial);
+    h.serial = h.serial +% 1;
+    lease
+}
+
+fn private_lease(
+    inout h.{images}: TenantRings,
+    tenant: u64,
+    serial: u64
+) -> RingLease eff [Fail[u64]] {
+    let i = tenant_index(in h.images.as_slice(), tenant);
+    if let Option::Some(image) = h.images.try_get_mut(i) {
+        image.ring.serial = serial;
+        return lease_slot(inout image.ring, tenant);
+    }
+    Fail::raise(UNKNOWN_TENANT)
+}
+
+pub fn wasm_tenant_release(
+    inout h.{images}: TenantRings,
+    tenant: u64,
+    lease: RingLease
+) -> u64 eff [Fail[u64]] {
+    let i = tenant_index(in h.images.as_slice(), tenant);
+    if let Option::Some(image) = h.images.try_get_mut(i) {
+        return wasm_release_slot(inout image.ring, tenant, lease);
+    }
+    Fail::raise(UNKNOWN_TENANT)
+}
+
+pub fn wasm_tenant_write(
+    inout h.{images}: TenantRings,
+    tenant: u64,
+    lease: RingLease,
+    in bytes: Slice[u8]
+) eff [Fail[u64]] {
+    let i = tenant_index(in h.images.as_slice(), tenant);
+    if let Option::Some(image) = h.images.try_get_mut(i) {
+        let pos = private_range(in image, lease, false, bytes.len());
+        for j in 0..bytes.len() {
+            image.memory.try_set(pos +% j, bytes.try_get(j).unwrap_or(0));
+        }
+        return;
+    }
+    Fail::raise(UNKNOWN_TENANT)
+}
+
+pub fn wasm_tenant_read(
+    in h: TenantRings,
+    tenant: u64,
+    lease: RingLease,
+    grant: bool,
+    inout bytes: Slice[u8]
+) eff [Fail[u64]] {
+    let i = tenant_index(in h.images.as_slice(), tenant);
+    if let Option::Some(image) = h.images.try_get(i) {
+        let pos = private_range(in image, lease, grant, bytes.len());
+        for j in 0..bytes.len() {
+            bytes.try_set(j, image.memory.try_get(pos +% j).unwrap_or(0));
+        }
+        return;
+    }
+    Fail::raise(UNKNOWN_TENANT)
+}
+
+pub fn wasm_tenant_apply(
+    inout h.{images}: TenantRings,
+    tenant: u64,
+    lease: RingLease,
+    length: u64,
+    schema: u32,
+    timestamp: u64
+) -> WasmRun eff [Fail[u64]] {
+    let i = tenant_index(in h.images.as_slice(), tenant);
+    if let Option::Some(image) = h.images.try_get_mut(i) {
+        return wasm_apply_filter(
+            inout image.ring,
+            tenant,
+            lease,
+            inout image.memory.as_slice_mut(),
+            length,
+            schema,
+            timestamp
+        );
+    }
+    Fail::raise(UNKNOWN_TENANT)
+}
+
+// Revoke outstanding leases and return their count. Keep enumeration
+// stable when removing a tenant from the middle of the collection.
+pub fn wasm_tenant_remove(inout h.{images}: TenantRings, tenant: u64) -> u64 eff [Fail[u64]] {
+    let i = tenant_index(in h.images.as_slice(), tenant);
+    if i == h.images.len() {
+        return Fail::raise(UNKNOWN_TENANT);
+    }
+    if let Option::Some(mut removed) = h.images.pop() {
+        let mut pos = h.images.len();
+        while pos > i {
+            pos = pos -% 1;
+            if let Option::Some(entry) = h.images.try_get_mut(pos) {
+                swap(inout entry, inout removed);
+            }
+        }
+        return removed.ring.slots.len() -% removed.ring.free.len();
+    }
+    Fail::raise(UNKNOWN_TENANT)
 }
 
 // `SharedPluginRing::new`: validates ring geometry and computes Wasm page count.
