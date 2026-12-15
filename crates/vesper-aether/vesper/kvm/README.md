@@ -49,12 +49,36 @@ and run
 cargo +1.100.0 test --offline -p vesper-aether --test boot -- --include-ignored --nocapture
 ```
 
-The test compares 12 MiB across four successful loads, including a
-relocated entry, a second segment with a zeroed tail, pure BSS and a
-maximum length command line and a guest with a console interrupt
-handler. It checks malformed images and memory sizes, then tries to
+The test compares 15 MiB across five successful loads for each of
+anonymous and sealed RAM. It covers a relocated entry, a second
+segment with a zeroed tail, pure BSS, a maximum length command line,
+a three-MiB image and a guest with a console interrupt handler. It checks malformed images and memory sizes, then tries to
 run the tiny test ELF. Set
 `VESPER_AETHER_REQUIRE_KVM=1` to require a live boot.
+
+## Sealed guest memory
+
+Use `--shared-pvh` or `--shared-pvh-irq` in place of `--pvh` or
+`--pvh-irq` for private copy-on-write RAM over an immutable memfd.
+The runner reserves every page with `fallocate`, initializes the ELF and
+PVH data in a shared mapping, then unmaps that writable view. It seals
+the file against writes, resizing and further seals and checks the
+reported seal mask. The private mapping keeps its backing alive after
+the descriptor closes.
+
+`--load-shared-pvh` accepts the same arguments as `--load-pvh`. Before
+dumping the initialized RAM it checks that the kernel rejects growth,
+shrinkage and shared writable mappings. It also changes the first and
+last words in a second private mapping and checks that the original
+mapping stays unchanged.
+
+Whole multiples of 2 MiB try huge pages first, falling back to 4 KiB
+pages if allocation or mapping fails. `--load-huge-pvh` requires a
+multiple of 2 MiB and exits 77 if the huge-page backing is unavailable.
+On this host the huge-page pool was empty. The kernel returned ENOSPC
+during allocation, then the ordinary memfd received all four seals
+and passed the isolation checks. This path does not register
+userfaultfd or serve on-demand faults.
 
 ## VirtIO console transport
 

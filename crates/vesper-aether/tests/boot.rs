@@ -381,6 +381,10 @@ fn vesper_pvh_matches_guest_memory() {
     const LOAD: &str = "--load-pvh";
     const RUN: &str = "--pvh";
     const IRQ: &str = "--pvh-irq";
+    const SHARED_LOAD: &str = "--load-shared-pvh";
+    const HUGE_LOAD: &str = "--load-huge-pvh";
+    const SHARED_RUN: &str = "--shared-pvh";
+    const SHARED_IRQ: &str = "--shared-pvh-irq";
     const UNAVAILABLE: i32 = 77;
     const ENTRY: u32 = 0x18_0000;
     const PHOFF: usize = 32;
@@ -409,6 +413,15 @@ fn vesper_pvh_matches_guest_memory() {
     };
     let verify = |elf: &[u8], cmdline: &str, mib: usize| {
         let actual = invoke(LOAD, elf, cmdline, &mib.to_string());
+        let shared = invoke(SHARED_LOAD, elf, cmdline, &mib.to_string());
+        assert_eq!(
+            actual.status, shared.status,
+            "sealed PVH load returned a different status"
+        );
+        assert!(
+            actual.stdout == shared.stdout,
+            "sealed and anonymous mappings differ"
+        );
         let len = mib * MIB;
         let mut memory = GuestMemory::new(&[(0, len as u64)]).unwrap();
         let oracle = parse_pvh_elf(elf, &memory)
@@ -434,6 +447,18 @@ fn vesper_pvh_matches_guest_memory() {
 
     let elf = build_test_pvh_elf(ENTRY, &CODE);
     verify(&elf, "", 2);
+    verify(&elf, "", 3);
+    let unaligned = invoke(HUGE_LOAD, &elf, "", "3");
+    assert_eq!(unaligned.status.code(), Some(1));
+    assert!(unaligned.stdout.is_empty());
+    let huge = invoke(HUGE_LOAD, &elf, "", "2");
+    if huge.status.code() == Some(UNAVAILABLE) {
+        assert!(huge.stdout.is_empty());
+        eprintln!("skipped huge PVH backing, 2 MiB pages unavailable");
+    } else {
+        assert!(huge.status.success());
+        assert!(huge.stdout == invoke(LOAD, &elf, "", "2").stdout);
+    }
     verify(&elf, "console=hvc0 quiet", 1);
     verify(&elf, &"a".repeat(CMDLINE_MAX_BYTES), 2);
     verify(&elf[..elf.len() - 1], "", 2);
@@ -482,10 +507,15 @@ fn vesper_pvh_matches_guest_memory() {
         }
     };
     check_live(invoke(RUN, &elf, "", "2"), &[HVM_START_MAGIC as u8, 1]);
+    check_live(
+        invoke(SHARED_RUN, &elf, "", "2"),
+        &[HVM_START_MAGIC as u8, 1],
+    );
     let irq_guest = console_irq_guest(ENTRY);
     verify(&irq_guest, "", 2);
     check_live(invoke(RUN, &irq_guest, "", "2"), &[b'!', 1]);
     check_live(invoke(IRQ, &irq_guest, "", "2"), &[b'!', 1, 0]);
+    check_live(invoke(SHARED_IRQ, &irq_guest, "", "2"), &[b'!', 1, 0]);
 
     // Read DeviceID and the first byte of device configuration.
     // These are the MAC prefix, the guest CID and the disk's sector count.

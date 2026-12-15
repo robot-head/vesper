@@ -1,0 +1,181 @@
+// Seal a loaded PVH image once, then map private copies as guest RAM.
+// All mappings are page-aligned and owned by this single-vCPU runner.
+use super::pvh::load_elf;
+use super::trace::MAP_FAILED;
+
+pub const PAGE: u64 = 4096;
+pub const RW: i32 = 3;
+pub const SHARED: i32 = 1;
+const PRIVATE: i32 = 2;
+const SNAPSHOT: Str = "vesper-aether-snapshot";
+const CLOEXEC: u32 = 1;
+const ALLOW_SEALING: u32 = 2;
+const HUGETLB: u32 = 4;
+const HUGE_ORDER: u32 = 21;
+const HUGE_SHIFT: u32 = 26;
+const HUGE_2MB: u32 = HUGE_ORDER << HUGE_SHIFT;
+const HUGE_BYTES: u64 = 1 << HUGE_ORDER;
+const ADD_SEALS: i32 = 1033;
+const GET_SEALS: i32 = 1034;
+const SEAL_SEAL: i32 = 1;
+const SEAL_SHRINK: i32 = 2;
+const SEAL_GROW: i32 = 4;
+const SEAL_WRITE: i32 = 8;
+const SEALS: i32 = SEAL_SEAL | SEAL_SHRINK | SEAL_GROW | SEAL_WRITE;
+const ALLOCATE: i32 = 0;
+const WORD_BYTES: u64 = 8;
+
+pub copy enum Load {
+    Loaded(u64, u64),
+    Invalid,
+    Unavailable
+}
+
+fn allocate(capacity: u64, huge: bool) -> i32 eff [Ffi[KvmHost]] {
+    let extra: u32 = if huge { HUGETLB | HUGE_2MB } else { 0 };
+    let fd = match KvmHost::memfd_create(in SNAPSHOT.as_bytes(), CLOEXEC | ALLOW_SEALING | extra) {
+        Result::Ok(fd) => fd,
+        Result::Err(_) => return -1,
+    };
+    if fd < 0 {
+        return -1;
+    }
+    // Populate every page, including holes in the source image.
+    let size = wrapping_i64(capacity);
+    if KvmHost::ftruncate(fd, size) != 0 || KvmHost::fallocate(fd, ALLOCATE, 0, size) != 0 {
+        let _ = KvmHost::close(fd);
+        return -1;
+    }
+    fd
+}
+
+fn seal(fd: i32) -> bool eff [Ffi[KvmHost]] {
+    if KvmHost::fcntl(fd, ADD_SEALS, widen_i64(SEALS)) != 0 {
+        return false;
+    }
+    let actual = KvmHost::fcntl(fd, GET_SEALS, 0);
+    actual >= 0 && (actual & SEALS) == SEALS
+}
+
+fn read_word(addr: u64) -> u64 eff [Ffi[KvmHost]] {
+    let mut result: u64 = 0;
+    let _ = KvmHost::load(inout result, addr, WORD_BYTES);
+    result
+}
+
+fn isolated(primary: u64, sibling: u64, offset: u64) -> bool eff [Ffi[KvmHost]] {
+    let initial = read_word(primary +% offset);
+    if read_word(sibling +% offset) != initial {
+        return false;
+    }
+    let changed = ~initial;
+    let _ = KvmHost::store(sibling +% offset, in changed, WORD_BYTES);
+    read_word(sibling +% offset) == changed && read_word(primary +% offset) == initial
+}
+
+// The dump path also verifies the file's seal and private-copy semantics.
+// Only mappings of this new anonymous descriptor are ever modified.
+fn check_snapshot(fd: i32, capacity: u64, base: u64) -> Option[bool] eff [Ffi[KvmHost]] {
+    let size = wrapping_i64(capacity);
+    if KvmHost::ftruncate(fd, 0) == 0 || KvmHost::ftruncate(fd, size +% size) == 0 {
+        return Option::Some(false);
+    }
+    let shared = KvmHost::mmap(0, capacity, RW, SHARED, fd, 0);
+    if shared != MAP_FAILED {
+        let _ = KvmHost::munmap(shared, capacity);
+        return Option::Some(false);
+    }
+    let sibling = KvmHost::mmap(0, capacity, RW, PRIVATE, fd, 0);
+    if sibling == MAP_FAILED {
+        // A private hugetlb mapping needs its own COW reservation.
+        return Option::None;
+    }
+    let passed = isolated(base, sibling, 0) && isolated(base, sibling, capacity -% WORD_BYTES);
+    let _ = KvmHost::munmap(sibling, capacity);
+    Option::Some(passed)
+}
+
+fn load_copy(
+    fd: i32,
+    capacity: u64,
+    in elf: Slice[u8],
+    in cmdline: Slice[u8],
+    verify: bool
+) -> Load eff [Ffi[KvmHost]] {
+    let writable = KvmHost::mmap(0, capacity, RW, SHARED, fd, 0);
+    if writable == MAP_FAILED {
+        return Load::Unavailable;
+    }
+    let loaded = load_elf(writable, capacity, in elf, in cmdline);
+    // Linux refuses F_SEAL_WRITE while a writable shared map exists.
+    if KvmHost::munmap(writable, capacity) != 0 {
+        return Load::Invalid;
+    }
+    let entry = match loaded {
+        Option::None => return Load::Invalid,
+        Option::Some(entry) => entry,
+    };
+    if !seal(fd) {
+        return Load::Invalid;
+    }
+    let base = KvmHost::mmap(0, capacity, RW, PRIVATE, fd, 0);
+    if base == MAP_FAILED {
+        return Load::Unavailable;
+    }
+    if verify {
+        match check_snapshot(fd, capacity, base) {
+            Option::Some(true) => {},
+            Option::Some(false) => {
+                let _ = KvmHost::munmap(base, capacity);
+                return Load::Invalid;
+            },
+            Option::None => {
+                let _ = KvmHost::munmap(base, capacity);
+                return Load::Unavailable;
+            },
+        }
+    }
+    Load::Loaded(base, entry)
+}
+
+fn build(
+    capacity: u64,
+    in elf: Slice[u8],
+    in cmdline: Slice[u8],
+    verify: bool,
+    huge: bool
+) -> Load eff [Ffi[KvmHost]] {
+    let fd = allocate(capacity, huge);
+    if fd < 0 {
+        return Load::Unavailable;
+    }
+    let image = load_copy(fd, capacity, in elf, in cmdline, verify);
+    // The returned private mapping holds the file alive until munmap.
+    let _ = KvmHost::close(fd);
+    image
+}
+
+pub fn shared_image(
+    capacity: u64,
+    in elf: Slice[u8],
+    in cmdline: Slice[u8],
+    verify: bool,
+    require_huge: bool
+) -> Load eff [Ffi[KvmHost]] {
+    if capacity == 0 || capacity % PAGE != 0 {
+        return Load::Invalid;
+    }
+    if capacity % HUGE_BYTES == 0 {
+        let image = build(capacity, in elf, in cmdline, verify, true);
+        match image {
+            Load::Unavailable => {},
+            _ => return image,
+        }
+    } else if require_huge {
+        return Load::Invalid;
+    }
+    if require_huge {
+        return Load::Unavailable;
+    }
+    build(capacity, in elf, in cmdline, verify, false)
+}
