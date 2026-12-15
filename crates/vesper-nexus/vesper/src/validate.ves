@@ -1,10 +1,12 @@
 // Decode the whole body before running any instruction. Each structured
 // branch records its destination and stack height, including forward
 // branches whose matching end is only known later in the pass.
-use self::binary::{Cursor, read, index, leb, require, INVALID, I32, EMPTY, scalar};
+use self::binary::{
+    Cursor, read, index, leb, require, INVALID, I32, EMPTY, scalar, reference, FUNCREF
+};
 use self::module::{
     Module, Function, function_at, type_at, cont_type, CONT_REF, NULLABLE_CONT, PRODUCER_REF,
-    YIELD_PAIR, TYPE_INDEX_BITS, CONT_TYPE, same
+    YIELD_PAIR, TYPE_INDEX_BITS, CONT_TYPE, same, table_at, valtype
 };
 use self::host::{parameter, parameters, result_type};
 use self::float::{conversion, convert_from, convert_to, saturating_opcode};
@@ -14,7 +16,8 @@ use self::ops::{
     MEM_GROW, CONST32, F64_CONST, constant_type, constant, is_unary, CALL_INDIRECT, GLOBAL_GET,
     GLOBAL_SET, unary_input, unary_output, is_memory, comparison, alignment, binary_type, REF_FUNC,
     CONT_NEW, SUSPEND, RESUME, SIMD, V128_LOAD, V128_STORE, V128_CONST, I64X2_ADD, LANE_BYTES,
-    VECTOR_BYTES, LOG2_VECTOR
+    VECTOR_BYTES, LOG2_VECTOR, REF_NULL, REF_IS_NULL, TABLE_GET, TABLE_SET, TABLE_GROW, TABLE_SIZE,
+    TABLE_FILL, TABLE_COPY, SELECT_TYPED
 };
 
 const UNKNOWN: u8 = 0;
@@ -36,6 +39,19 @@ pub copy struct Instruction {
 pub struct Program {
     code: ChunkSeq[Instruction],
     starts: ChunkSeq[u64]
+}
+
+pub fn writes_tables(in program: Program) -> bool {
+    for i in 0..program.code.len() {
+        if let Option::Some(inst) = program.code.try_get(i) {
+            if inst.op == TABLE_SET
+                || (inst.op == MISC_PREFIX && inst.arg >= TABLE_COPY && inst.arg != TABLE_SIZE)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 copy struct Frame {
@@ -78,12 +94,13 @@ fn take(inout types: ChunkSeq[u8], scope: Frame, expected: u8) -> u8 eff [Fail[u
         t == UNKNOWN
             || expected == UNKNOWN
             || t == expected
+            || (t == PRODUCER_REF && expected == FUNCREF)
             || (t == CONT_REF && expected == NULLABLE_CONT)
     );
     t
 }
 
-// Numeric tuples use spans in the module's type section. Pop in reverse
+// Tuples use spans in the module's type section. Pop in reverse
 // operand order and preserve the declaration order when re-pushing.
 fn take_group(
     in bytes: Slice[u8],
@@ -166,7 +183,7 @@ fn validate_function(
             let mut inputs = empty;
             let mut outputs = empty;
             let mut handler = false;
-            if scalar(first) {
+            if scalar(first) || reference(first) {
                 outputs = Cursor { pos: c.pos -% 1, end: c.pos };
             } else if first != EMPTY {
                 c.pos = c.pos -% 1;
@@ -289,13 +306,37 @@ fn validate_function(
                 require(g.mutable);
                 let _ = take(inout state.values, scope, g.kind);
             }
+        } else if op == TABLE_GET || op == TABLE_SET {
+            inst.height = index(in bytes, inout c);
+            let kind = table_at(in module.tables.as_slice(), inst.height).kind;
+            if op == TABLE_SET {
+                let _ = take(inout state.values, scope, kind);
+            }
+            let _ = take(inout state.values, scope, I32);
+            if op == TABLE_GET {
+                state.values.push(kind);
+            }
+        } else if op == REF_NULL {
+            let kind = read(in bytes, inout c);
+            require(reference(kind));
+            state.values.push(kind);
+        } else if op == REF_IS_NULL {
+            let kind = take(inout state.values, scope, UNKNOWN);
+            require(kind == UNKNOWN || reference(kind) || kind == PRODUCER_REF);
+            state.values.push(I32);
         } else if op == REF_FUNC {
             let slot = index(in bytes, inout c);
-            inst.arg = slot -% module.imports.len();
-            require(module.declared.try_get(inst.arg).unwrap_or(false));
-            let producer = function_at(in module, inst.arg);
-            require(producer.signature.arity == 0 && producer.signature.result == I32);
-            state.values.push(PRODUCER_REF);
+            let local = slot -% module.imports.len();
+            require(module.declared.try_get(local).unwrap_or(false));
+            let sig = function_at(in module, local).signature;
+            inst.arg = slot +% 1;
+            state.values.push(
+                if sig.arity == 0 && sig.result == I32 {
+                    PRODUCER_REF
+                } else {
+                    FUNCREF
+                }
+            );
         } else if op == CONT_NEW {
             cont_type(in module.types.as_slice(), index(in bytes, inout c));
             let _ = take(inout state.values, scope, PRODUCER_REF);
@@ -325,7 +366,7 @@ fn validate_function(
             let sig = type_at(in module.types.as_slice(), index(in bytes, inout c));
             require(sig.result != CONT_TYPE && sig.result != YIELD_PAIR);
             inst.height = index(in bytes, inout c);
-            require(inst.height < module.tables.len());
+            require(table_at(in module.tables.as_slice(), inst.height).kind == FUNCREF);
             inst.arg = sig.canonical;
             let _ = take(inout state.values, scope, I32);
             let inputs = Cursor { pos: sig.params, end: sig.params +% sig.arity };
@@ -384,6 +425,14 @@ fn validate_function(
                 let _ = take(inout state.values, scope, LOW_LANE);
                 inst.carry = 1;
             }
+        } else if op == SELECT_TYPED {
+            require(index(in bytes, inout c) == 1);
+            let kind = valtype(in bytes, inout c);
+            let _ = take(inout state.values, scope, I32);
+            let _ = take(inout state.values, scope, kind);
+            let _ = take(inout state.values, scope, kind);
+            state.values.push(kind);
+            inst.op = SELECT;
         } else if op == SELECT {
             let _ = take(inout state.values, scope, I32);
             let b = take(inout state.values, scope, UNKNOWN);
@@ -400,6 +449,25 @@ fn validate_function(
                 inst.arg = 1;
                 let _ = take(inout state.values, scope, convert_from(inst.op));
                 state.values.push(convert_to(inst.op));
+            } else if sub >= TABLE_COPY && sub <= TABLE_FILL {
+                inst.arg = sub;
+                inst.height = index(in bytes, inout c);
+                let kind = table_at(in module.tables.as_slice(), inst.height).kind;
+                if sub != TABLE_SIZE {
+                    let _ = take(inout state.values, scope, I32);
+                    if sub == TABLE_COPY {
+                        inst.end = index(in bytes, inout c);
+                        require(table_at(in module.tables.as_slice(), inst.end).kind == kind);
+                        let _ = take(inout state.values, scope, I32);
+                    } else {
+                        let _ = take(inout state.values, scope, kind);
+                    }
+                }
+                if sub == TABLE_GROW || sub == TABLE_SIZE {
+                    state.values.push(I32);
+                } else {
+                    let _ = take(inout state.values, scope, I32);
+                }
             } else {
                 require(sub <= MEM_FILL);
                 inst.arg = sub;
