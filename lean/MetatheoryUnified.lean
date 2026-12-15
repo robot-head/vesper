@@ -159,6 +159,54 @@ theorem modalPair_preserves_field_floors (declared : ModeVec) (left right : Moda
     Vesper.UnifiedTypeTheory.modevec_le_trans right.wellFormed
       (Vesper.UnifiedTypeTheory.modevec_le_trans floors.2 aggregate)⟩
 
+/-- Every alternative contributes its fields, even when another variant
+    happens to be live at the use site. -/
+def aggregateMode (declared : ModeVec) (variants : List (List ModalField)) : ModeVec :=
+  variants.flatten.foldl (fun mode field => modalJoin mode field.floor) declared
+
+theorem join_le_iff (x y limit : ModeVec) :
+    ModeVec.Le (modalJoin x y) limit ↔ ModeVec.Le x limit ∧ ModeVec.Le y limit := by
+  simp only [ModeVec.Le, modalJoin, upperBy_rank, Nat.max_le]
+  grind
+
+theorem aggregate_le_iff (declared limit : ModeVec) (variants : List (List ModalField)) :
+    ModeVec.Le (aggregateMode declared variants) limit ↔
+    ModeVec.Le declared limit ∧ ∀ row ∈ variants, ∀ field ∈ row, ModeVec.Le field.floor limit := by
+  have fold (fields : List ModalField) (start : ModeVec) :
+      ModeVec.Le (fields.foldl (fun mode field => modalJoin mode field.floor) start) limit ↔
+      ModeVec.Le start limit ∧ ∀ f ∈ fields, ModeVec.Le f.floor limit := by
+    induction fields generalizing start with
+    | nil => simp
+    | cons f rest ih =>
+      rw [List.foldl_cons, ih, join_le_iff]
+      simp only [List.forall_mem_cons, and_assoc]
+  rw [aggregateMode, fold]
+  simp only [List.mem_flatten]
+  grind
+
+/-- Model of dependency edges from an aggregate or alias to a component.
+    Cycles are allowed. Only a stable solution may be used for admission. -/
+inductive Depends (edge : Nat → Nat → Prop) : Nat → Nat → Prop where
+  | direct {a b} : edge a b → Depends edge a b
+  | via {a b c} : edge a b → Depends edge b c → Depends edge a c
+
+theorem inherited_restrictions {edge : Nat → Nat → Prop} {a b : Nat}
+    (modes : Nat → ModeVec)
+    (stable : ∀ i j, edge i j → ModeVec.Le (modes j) (modes i))
+    (path : Depends edge a b) : ModeVec.Le (modes b) (modes a) := by
+  induction path with
+  | direct h => exact stable _ _ h
+  | via h _ ih => exact Vesper.UnifiedTypeTheory.modevec_le_trans ih (stable _ _ h)
+
+theorem ordered_dependency_rejected {edge : Nat → Nat → Prop} {a b : Nat}
+    (modes : Nat → ModeVec)
+    (stable : ∀ i j, edge i j → ModeVec.Le (modes j) (modes i))
+    (path : Depends edge a b) (ordered : (modes b).ord = .lifo) :
+    (modes a).ord ≠ .unordered := by
+  have bound := (inherited_restrictions modes stable path).2.2.2
+  intro unordered
+  simp [ordered, unordered] at bound
+
 private theorem coreUsage_rank (usage : UsageMode) :
     (coreUsage usage).rank = usage.rank := by
   cases usage <;> rfl

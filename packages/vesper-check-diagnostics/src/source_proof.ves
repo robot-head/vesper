@@ -142,7 +142,16 @@ copy struct Post {
     pred: Pred
 }
 
+copy struct Application {
+    name: u32,
+    start: u64,
+    result: Val,
+    reach: u64
+}
+
 struct Prover {
+    calls: ChunkSeq[Application],
+    call_args: ChunkSeq[Val],
     ctx: Context,
     wires: ChunkSeq[u64],
     kids: ChunkSeq[Val],
@@ -1894,6 +1903,83 @@ fn effect_free(in a: Ast, f: FnNode) -> bool {
     list_len(in a, row.instances) == 0 && row.tail == none()
 }
 
+// Ground applications of deterministic scalar functions. An empty effect
+// row alone is insufficient for foreign calls, hidden state or callbacks.
+// Admit only expressions built from parameters, literals and primitive ops.
+fn scalar_body(in a: Ast, in args: ChunkSeq[Local], id: u32, depth: u64) -> bool {
+    if id == none() || depth >= DEPTH_LIMIT {
+        return false;
+    }
+    let e = expr_at(in a, id);
+    let next = depth +% 1;
+    if e.kind == EX_BLOCK {
+        return list_len(in a, e.a) == 0 && scalar_body(in a, in args, e.b, next);
+    }
+    if e.kind == EX_NAME {
+        return lookup(in args, e.a) < args.len();
+    }
+    if e.kind == EX_LITERAL {
+        let lit = lit_at(in a, e.a);
+        return lit.kind == LIT_INT || lit.kind == LIT_BOOL;
+    }
+    if e.kind == EX_BINARY {
+        if let Option::Some(op) = op_of(in a, e.a) {
+            let _ = op;
+            return scalar_body(in a, in args, e.b, next) && scalar_body(in a, in args, e.c, next);
+        }
+    }
+    false
+}
+
+fn equal_wire(inout p: Prover, left: Val, right: Val) -> Option[u64] {
+    let x = term_of(in p, left)?;
+    let y = term_of(in p, right)?;
+    let eq = binary(inout p.ctx, Op::TermEq, in x, in y)?;
+    holds(inout p.ctx, in eq)
+}
+
+// Ackermann reduction. Each application already has its own fresh result.
+// Under joint reachability, equality of every argument forces equal results.
+// No implication is added for a different function or a non-scalar call.
+fn constrain_call(
+    inout p: Prover,
+    name: u32,
+    in args: ChunkSeq[Local],
+    result: Val,
+    reach: u64
+) -> Option[bool] {
+    for i in 0..p.calls.len() {
+        if !spend(inout p) {
+            return Option::None;
+        }
+        let prior = p.calls.try_get(i)?;
+        if prior.name != name {
+            continue;
+        }
+        let mut guard = lit_and(inout p.ctx, prior.reach, reach)?;
+        for j in 0..args.len() {
+            if !spend(inout p) {
+                return Option::None;
+            }
+            let old = p.call_args.try_get(prior.start +% j)?;
+            let arg = args.try_get(j)?;
+            let same = equal_wire(inout p, old, arg.val)?;
+            guard = lit_and(inout p.ctx, guard, same)?;
+        }
+        let conclusion = equal_wire(inout p, prior.result, result)?;
+        if !assume_under(inout p.ctx, guard, conclusion) {
+            return Option::None;
+        }
+    }
+    let start = p.call_args.len();
+    for i in 0..args.len() {
+        let arg = args.try_get(i)?;
+        p.call_args.push(arg.val);
+    }
+    p.calls.push(Application { name, start, result, reach });
+    Option::Some(true)
+}
+
 fn call_value(
     in a: Ast,
     inout p: Prover,
@@ -1914,7 +2000,7 @@ fn call_value(
         if let Option::Some(f) = a.fns.at(i) {
             if f.name == callee.a {
                 target = Option::Some(f);
-                matches = wrapping_add(matches, 1);
+                matches = matches +% 1;
             }
         }
     }
@@ -2030,6 +2116,21 @@ fn call_value(
     }
     let result = fresh_typed(in a, inout p, f.result, 0);
     if result.kind == V_UNKNOWN {
+        return unknown();
+    }
+    let mut deterministic = typed(shape_of(result))
+        && lookup(in fr.locals, f.name) == fr.locals.len();
+    for i in 0..count {
+        let arg = old.try_get(i).unwrap_or(Local { name: none(), val: unknown() });
+        if moved.try_get(i).unwrap_or(true) || !typed(shape_of(arg.val)) {
+            deterministic = false;
+        }
+    }
+    if deterministic
+        && scalar_body(in a, in old, f.body, 0)
+        && !constrain_call(inout p, f.name, in old, result, fr.reach).unwrap_or(false)
+    {
+        p.declined = true;
         return unknown();
     }
     let result_pred = pred_of(in a, f.result);
@@ -2184,6 +2285,8 @@ fn verify_function(in a: Ast, f: FnNode) -> Decision {
         return unsupported;
     }
     let mut p = Prover {
+        calls: ChunkSeq::new[Application](),
+        call_args: ChunkSeq::new[Val](),
         ctx: ctx,
         wires: ChunkSeq::new[u64](),
         kids: ChunkSeq::new[Val](),

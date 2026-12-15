@@ -168,3 +168,26 @@ fn array_strong_updates_preserve_siblings_and_snapshots() {
     reject(&ARRAY.replace("xs[1] = 7;", "xs[0] = 7;"));
     reject(&ARRAY.replace("== 7", "== 8"));
 }
+
+#[test]
+fn scalar_calls_obey_congruence_only_on_equal_reachable_inputs() {
+    accept("fn mix(x: u32) -> u32 { x ^ 7 } fn f(x: u32) -> { v: bool | v } { mix(x) == mix(x) }");
+    accept(
+        "fn mix(x: u32) -> u32 { x ^ 7 } fn f(x: u32, y: u32) -> { v: bool | v } { if x == y { mix(x) == mix(y) } else { true } }",
+    );
+    reject(
+        "fn mix(x: u32) -> u32 { x ^ 7 } fn f(x: u32, y: u32) -> { v: bool | v } { mix(x) == mix(y) }",
+    );
+    reject(
+        "fn mix(x: u32) -> u32 { x ^ 7 } fn other(x: u32) -> u32 { x ^ 8 } fn f(x: u32) -> { v: bool | v } { mix(x) == other(x) }",
+    );
+    reject(
+        "fn pair(x: u32, y: u32) -> u32 { x ^ y } fn f(x: u32, y: u32) -> { v: bool | v } { pair(x,y) == pair(x,x) }",
+    );
+    accept(
+        "fn pair(x: u32, y: u32) -> u32 { x ^ y } fn f(x: u32, y: u32) -> { v: bool | v } { if x == y { pair(x,y) == pair(y,x) } else { true } }",
+    );
+    reject(
+        "fn mix(x: u32) -> u32 { x ^ 7 } fn f(x: u32, y: u32) -> { v: bool | v } { if x == y { mix(x) == mix(y) } else { mix(x) == mix(y) } }",
+    );
+}

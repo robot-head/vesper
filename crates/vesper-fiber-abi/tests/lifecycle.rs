@@ -374,6 +374,91 @@ fn submission_and_completion_errors_keep_every_owner() {
 }
 
 #[test]
+fn io_cannot_resume_a_yield_even_during_cancellation() {
+    let (jit, evidence, _) = setup();
+    for cancelled in [false, true] {
+        let fiber = jit.spawn_pulse_read(1, evidence.clone()).unwrap();
+        let task = NativeTask::new(fiber, Some(dev_null()));
+        let Step::Yield(task) = task.resume(Event::Start) else {
+            panic!("expected initial yield");
+        };
+        let io = Event::Io(vesper_pulse::scheduler::IoEvent {
+            file: dev_null(),
+            buffer: vec![1],
+            result: Ok(1),
+        });
+        let event = if cancelled {
+            Event::Cancelled(Box::new(io))
+        } else {
+            io
+        };
+        assert!(
+            matches!(task.resume(event), Step::Failed(m) if m.contains("I/O delivered to a yield"))
+        );
+    }
+}
+
+#[test]
+fn yield_cannot_complete_a_read_even_during_cancellation() {
+    use std::task::Poll;
+    use vesper_fiber_abi::escrow::PulseWorkerShard;
+
+    let (jit, evidence, _) = setup();
+    for event in [Event::Yield, Event::Cancelled(Box::new(Event::Yield))] {
+        let shard = PulseWorkerShard::admit(1, 1, 1).unwrap();
+        let mut rt = NativeRuntime::with_escrow(DelayedDriver::default(), shard);
+        let (fiber, config) = fixed_read(&jit, &evidence);
+        let (id, ticket) = rt
+            .spawn_with_escrow(
+                &mut Some((fiber, Some(dev_null()))),
+                |payload, result| {
+                    assert_eq!(u64::from(payload[0]), result);
+                    Poll::Ready(())
+                },
+                |_, payload| payload[0] = 42,
+            )
+            .unwrap();
+        rt.tick(false).unwrap();
+        rt.tick(false).unwrap();
+        let (_, mut request) = rt.driver().pending.pop_front().expect("outstanding read");
+        let token = request.continuation.parked_mut().unwrap().token();
+        let step = request.continuation.resume(event);
+        assert!(matches!(step, Step::Failed(ref m) if m.contains("owner retained")));
+        assert!(rt.records().is_empty());
+        assert_stack_reserved(config);
+        let mut retained = rt.take_retained();
+        assert_eq!(retained.len(), 1);
+        let task = &mut retained[0].task;
+        assert_eq!(task.fiber_id(), id);
+        assert_eq!(task.cancelled_at(), None);
+        assert_eq!(task.parked_mut().unwrap().token(), token);
+        let busy = rt.drain(1, false).unwrap_err();
+        assert!(matches!(busy.reason, Incomplete::Stalled { .. }));
+        let rt = busy.runtime;
+        // Deliver the actual completion, including the driver-owned resources.
+        let completion = Event::Io(vesper_pulse::scheduler::IoEvent {
+            file: request.file,
+            buffer: request.buffer,
+            result: Ok(0),
+        });
+        let step = retained
+            .pop()
+            .unwrap()
+            .task
+            .resume(Event::Cancelled(Box::new(completion)));
+        assert!(matches!(step, Step::Complete(_)));
+        assert_eq!(rt.pending_reapers(), 1);
+        let waiting = rt.drain(1, false).unwrap_err();
+        assert_eq!(waiting.runtime.pending_reapers(), 1);
+        assert!(ticket.complete(42));
+        assert!(!ticket.complete(42));
+        let drained = waiting.runtime.drain(1, false).unwrap();
+        assert_eq!(drained.records.len(), 1);
+        assert_eq!(drained.records[0].cancelled, Some(CancelPoint::DuringIo));
+    }
+}
+
+#[test]
 fn faulted_tasks_are_retained_and_recoverable() {
     let (jit, evidence, _) = setup();
     let async_id = evidence.identity(1).unwrap();

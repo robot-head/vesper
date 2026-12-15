@@ -42,6 +42,308 @@ fn with_base(src: &str, base: &str) -> String {
 }
 
 #[test]
+fn chapter_one_wal_exits_preserve_ownership() {
+    with_large_stack(|| {
+        let examples = repo().join("examples");
+        let wal = std::fs::read_to_string(examples.join("wal/src/lib.ves")).unwrap();
+        let component = build_std("wal-exits", &[], &wal);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), 0);
+
+        let mut bad = std::fs::read_to_string(examples.join("rejected/error_unwind.ves")).unwrap();
+        bad.push_str(
+            r#"
+pub fn main() -> u64 {
+    handle Fail[i64] in { bad(); 0 } with {
+        return value => value,
+        raise(err, _) => 1,
+    }
+}
+"#,
+        );
+        let stem = "wal-unwind";
+        let error = build(stem, &manifest(stem, &[], &[]), &bad).unwrap_err();
+        assert!(error.contains("E0402") && error.contains("tx"), "{error}");
+    });
+}
+
+#[test]
+fn scope_checks_both_children_across_return_boundaries() {
+    const PAIR: &str = r#"
+use @vesper-std/core::pulse::{Pulse};
+copy struct Pair { a: u64, b: u64 }
+pub fn main() -> u64 {
+    let mut p = Pair { a: 0, b: 1 };
+    let (x, y) = Pulse::scope(|| { LEFT }, || { p.b });
+    x +% y
+}
+"#;
+    with_large_stack(|| {
+        for (stem, left) in [
+            ("scope-tail", "p.a = 41; p.a"),
+            ("scope-return", "p.a = 41; return p.a;"),
+            ("scope-early", "p.a = 41; if p.a == 41 { return 41; } p.a"),
+        ] {
+            let source = PAIR.replace("LEFT", left);
+            let overlap = source.replace("p.b", "p.a");
+            let error = build(stem, &manifest(stem, &["core"], &[]), &overlap).unwrap_err();
+            assert!(error.contains("E0301"), "{stem}: {error}");
+            let component = build_std(stem, &["core"], &source);
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), 42, "{stem}");
+        }
+    });
+}
+
+#[test]
+fn dynamic_slice_order_stays_in_the_proving_branch() {
+    const SOURCE: &str = r#"
+fn fill(inout low: Slice[u64], inout high: Slice[u64]) {
+    let _ = low.try_set(0, 40);
+    let _ = high.try_set(0, 2);
+}
+fn partition(in a: u64, in b: u64, in c: u64) -> u64 eff [Fail[RuntimeError]] {
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    s.push(0);
+    s.push(0);
+    s.push(0);
+    if b <= c {
+        if a <= b {
+            fill(inout s[0..a], inout s[c..3]);
+        }
+    }
+    s[0] +% s[2]
+}
+pub fn main() -> u64 {
+    handle Fail[RuntimeError] in { partition(in 1, in 1, in 2) } with {
+        return value => value,
+        raise(err, _) => 0,
+    }
+}
+"#;
+    with_large_stack(|| {
+        for (stem, src) in [
+            ("ordered-cuts", SOURCE.to_owned()),
+            ("equal-cuts", SOURCE.replace("a <= b", "a == b")),
+        ] {
+            let component = build_std(stem, &[], &src);
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), 42, "{stem}");
+        }
+        for (stem, src) in [
+            ("unordered-cuts", SOURCE.replace("b <= c", "c <= b")),
+            (
+                "cyclic-cuts",
+                SOURCE
+                    .replace("b <= c", "b == c")
+                    .replace("a <= b", "a >= b"),
+            ),
+            (
+                "shadowed-cut",
+                SOURCE.replace("fill(inout s", "let c: u64 = 0; fill(inout s"),
+            ),
+            (
+                "joined-cuts",
+                SOURCE.replace(
+                    "    s[0] +%",
+                    "    fill(inout s[0..a], inout s[c..3]);\n    s[0] +%",
+                ),
+            ),
+        ] {
+            let error = build(stem, &manifest(stem, &[], &[]), &src).unwrap_err();
+            assert!(error.contains("E0301"), "{stem}: {error}");
+        }
+    });
+}
+
+#[test]
+fn linear_temporaries_must_be_consumed() {
+    fn program(body: &str) -> String {
+        format!("linear struct Ticket {{ n: u64 }}\npub fn main() -> u64 {{ {body} }}")
+    }
+    with_large_stack(|| {
+        for (stem, body) in [
+            ("linear-wildcard", "let _ = Ticket { n: 42 }; 1"),
+            ("linear-statement", "Ticket { n: 42 }; 1"),
+            ("linear-aggregate", "let _ = (Ticket { n: 42 }, 0); 1"),
+            ("linear-moved", "let t = Ticket { n: 42 }; let _ = t; 1"),
+            (
+                "linear-tuple-field",
+                "let (_, n) = (Ticket { n: 42 }, 1); n",
+            ),
+            (
+                "linear-match",
+                "let pair = (Ticket { n: 42 }, 1); match pair { (_, n) => n, }",
+            ),
+        ] {
+            let error = build(stem, &manifest(stem, &[], &[]), &program(body)).unwrap_err();
+            assert!(error.contains("E0302"), "{stem}: {error}");
+        }
+        for (stem, body) in [
+            ("linear-open", "let Ticket { n } = Ticket { n: 42 }; n"),
+            (
+                "linear-open-pair",
+                "let (Ticket { n }, _) = (Ticket { n: 42 }, 1); n",
+            ),
+            (
+                "linear-discard-copy",
+                "let Ticket { n: _ } = Ticket { n: 42 }; 42",
+            ),
+        ] {
+            let component = build_std(stem, &[], &program(body));
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), 42, "{stem}");
+        }
+    });
+}
+
+#[test]
+fn tracked_containers_and_overwrites_preserve_obligations() {
+    const WRAPPER: &str = "struct Outer { inner: Inner } struct Inner { t: Ticket }";
+    const VALUE: &str = "Outer { inner: Inner { t: Ticket { n: 42 } } }";
+    fn source(defs: &str, body: &str) -> String {
+        format!("linear struct Ticket {{ n: u64 }}\n{defs}\npub fn main() -> u64 {{ {body} }}")
+    }
+    with_large_stack(|| {
+        for (stem, src) in [
+            (
+                "linear-nested-drop",
+                source(WRAPPER, &format!("let _ = {VALUE}; 0")),
+            ),
+            (
+                "linear-overwrite",
+                source(
+                    "",
+                    "let mut t = Ticket { n: 1 }; t = Ticket { n: 42 }; let Ticket { n } = t; n",
+                ),
+            ),
+            (
+                "linear-inout",
+                source(
+                    "fn overwrite(inout t: Ticket) { t = Ticket { n: 2 }; }",
+                    "let mut t = Ticket { n: 1 }; overwrite(inout t); let Ticket { n } = t; n",
+                ),
+            ),
+            (
+                "linear-field",
+                source(
+                    "struct Outer { t: Ticket }",
+                    "let mut outer = Outer { t: Ticket { n: 1 } }; outer.t = Ticket { n: 42 }; let Outer { t: Ticket { n } } = outer; n",
+                ),
+            ),
+            (
+                "linear-temporary-match",
+                source(
+                    "fn issue() -> Ticket { Ticket { n: 42 } }",
+                    "match issue() { _ => 42, }",
+                ),
+            ),
+        ] {
+            let error = build(stem, &manifest(stem, &[], &[]), &src).unwrap_err();
+            assert!(error.contains("E0302"), "{stem}: {error}");
+        }
+        let unpack = source(
+            WRAPPER,
+            &format!("let Outer {{ inner: Inner {{ t: Ticket {{ n }} }} }} = {VALUE}; n"),
+        );
+        let replace = source(
+            "",
+            "let mut t = Ticket { n: 1 }; let Ticket { n: old } = t; t = Ticket { n: 42 }; let Ticket { n } = t; n",
+        );
+        for (stem, src) in [("linear-unpack", unpack), ("linear-replace", replace)] {
+            let component = build_std(stem, &[], &src);
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), 42, "{stem}");
+        }
+    });
+}
+
+#[test]
+fn nested_projections_through_an_inferred_callback() {
+    const SOURCE: &str = r#"
+copy struct Counters {
+    written: u64,
+    rejected: u64
+}
+
+copy struct Broker {
+    index: u64,
+    metrics: Counters,
+    config: Counters
+}
+
+impl Broker {
+    fn publish(inout self.{index, metrics.written}, in config: u64) {
+        self.index = config;
+        self.metrics.written = self.metrics.written +% 1;
+    }
+}
+
+fn publish_batch(inout broker.{index, metrics.written}: Broker, in config: Counters) {
+    broker.publish(config.written);
+}
+
+pub fn main() -> u64 {
+    let mut broker = Broker {
+        index: 0,
+        metrics: Counters { written: 0, rejected: 7 },
+        config: Counters { written: 41, rejected: 0 }
+    };
+    let update = |inout b: Broker| {
+        publish_batch(inout b, in b.config);
+    };
+    update(inout broker);
+    if broker.metrics.rejected == 7 && broker.config.written == 41 {
+        broker.index +% broker.metrics.written
+    } else {
+        0
+    }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("nested-forward", &[], SOURCE);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+
+        let overlap = SOURCE.replace("in b.config", "in b.metrics");
+        let stem = "nested-overlap";
+        let error = build(stem, &manifest(stem, &[], &[]), &overlap).unwrap_err();
+        assert!(error.contains("E0301"), "{error}");
+    });
+}
+
+#[test]
+fn result_propagation_stops_at_the_matching_handler() {
+    const SOURCE: &str = r#"
+linear struct Ticket { id: u64 }
+fn check() -> Result[u64, i64] { Err(1) }
+pub fn main() -> u64 {
+    let ticket = Ticket { id: 42 };
+    let value: u64 = handle Fail[i64] in { check()? } with {
+        return n => n,
+        raise(err, _) => 0,
+    };
+    let Ticket { id } = ticket;
+    id +% value
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("caught-owner", &[], SOURCE);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        let moved = SOURCE
+            .replace("let Ticket { id } = ticket;\n    id +% value", "value")
+            .replace(
+                "check()?",
+                "let n = check()?; let Ticket { id } = ticket; n +% id",
+            );
+        let local = moved
+            .replace("let ticket = Ticket { id: 42 };", "")
+            .replace("let n =", "let ticket = Ticket { id: 42 }; let n =");
+        for (stem, source, code) in [
+            ("caught-local", local, "E0402"),
+            ("caught-skipped-move", moved, "E0309"),
+        ] {
+            let error = build(stem, &manifest(stem, &[], &[]), &source).unwrap_err();
+            assert!(error.contains(code), "{stem}: {error}");
+        }
+    });
+}
+
+#[test]
 fn stage2_preserves_scoped_generator_dictionaries() {
     with_large_stack(|| {
         let fixtures = support::repo().join("tests/fixtures/bounded_generics");

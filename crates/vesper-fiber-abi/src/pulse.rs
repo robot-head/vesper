@@ -216,8 +216,9 @@ impl NativeTask {
             _ => None,
         }
     }
-    /// Take the live owner and the task's file out of the task. `None` only
-    /// for a task that no longer owns a fiber.
+    /// Take an unbound live owner and its file. A missing owner or an
+    /// outstanding escrow lease returns `None`. Dropping a bound task
+    /// reports the loss and transfers its lease to the worker's reaper.
     pub fn into_owner(mut self) -> Option<(TaskOwner, Option<File>)> {
         // A fiber bound to a shard cannot leave it with a live loan.
         if self.escrow.is_some() {
@@ -475,6 +476,15 @@ impl Resume for NativeTask {
             (State::Parked(k), Event::Start) => {
                 self.fault(State::Parked(k), "started twice".into())
             }
+            // Validate the interrupted operation before delivering cancellation.
+            // A yield cannot return the driver's file and buffer. Conversely, a
+            // spurious I/O event must never overwrite a yielded task's data.
+            (State::Parked(k), Event::Yield) if k.request().op != OP_YIELD => {
+                self.fault(State::Parked(k), "yield delivered to a read".into())
+            }
+            (State::Parked(k), Event::Io(_)) if k.request().op != OP_READ => {
+                self.fault(State::Parked(k), "I/O delivered to a yield".into())
+            }
             (State::Parked(k), Event::Yield) if cancel => {
                 let outcome = self.deliver_cancel(k, CancelPoint::AfterYield);
                 self.step(outcome)
@@ -726,8 +736,20 @@ impl<D: Driver<NativeTask>> NativeRuntime<D> {
         self.scope.borrow().records.clone()
     }
     /// Recover tasks whose owners were retained after a fault.
+    /// A task with a live escrow lease still belongs to this worker.
     pub fn take_retained(&mut self) -> Vec<RetainedTask> {
-        std::mem::take(&mut self.scope.borrow_mut().retained)
+        let mut scope = self.scope.borrow_mut();
+        let mut retained = std::mem::take(&mut scope.retained);
+        for entry in &mut retained {
+            // fault() breaks the Rc cycle while the scope owns the task.
+            // Restore the binding before handing the task back so drain
+            // cannot retire a shard with a live loan.
+            if entry.task.escrow.is_some() {
+                scope.live.insert(entry.task.fiber_id());
+                entry.task.scope = Some(Rc::clone(&self.scope));
+            }
+        }
+        retained
     }
     /// Cancel every task (idempotent per task: each receives at most one
     /// cancellation). A driver error is returned with the runtime intact and

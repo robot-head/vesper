@@ -1,5 +1,6 @@
 -- Refinement havoc for scalar stores and aliased integer heap fields.
--- This does not model allocation, linear payloads, or production checker refinement.
+-- Graph below adds fresh allocation and pointer fields. Linear ownership
+-- and correspondence with the production checker remain separate.
 namespace Vesper.StrongUpdate
 
 abbrev Store := Nat → Int
@@ -428,3 +429,114 @@ end Vesper.StrongUpdate.Heap
 #print axioms Vesper.StrongUpdate.Heap.forget_mutable_stable
 #print axioms Vesper.StrongUpdate.Heap.forget_mutable_least
 #print axioms Vesper.StrongUpdate.Heap.sharing_preserves_weakened_context
+
+/-! A typed heap with fresh allocation and pointer fields. The edge predicate
+    relates a source payload, its field number and the target payload. Thus
+    changing a payload can invalidate an untouched incoming edge. -/
+namespace Vesper.StrongUpdate.Graph
+
+structure Node where
+  payload : Int
+  field : Nat → Option Nat
+
+abbrev Store := Nat → Option Node
+abbrev Relation := Int → Nat → Int → Prop
+
+def Valid (rel : Relation) (h : Store) : Prop :=
+  ∀ i n, h i = some n → ∀ k j, n.field k = some j →
+    ∃ m, h j = some m ∧ rel n.payload k m.payload
+
+def put (h : Store) (i : Nat) (n : Node) : Store :=
+  fun j => if j = i then some n else h j
+
+def Outgoing (rel : Relation) (h : Store) (i : Nat) (n : Node) : Prop :=
+  ∀ k j, n.field k = some j →
+    ∃ m, put h i n j = some m ∧ rel n.payload k m.payload
+
+def Incoming (rel : Relation) (h : Store) (i : Nat) (n : Node) : Prop :=
+  ∀ j m, j ≠ i → h j = some m → ∀ k, m.field k = some i → rel m.payload k n.payload
+
+variable {rel : Relation} {h : Store} {i : Nat} {n : Node}
+
+/-- Every changed dependency is either sourced at the modified node or
+    points into it. This test is both sufficient and necessary. -/
+theorem update_iff (valid : Valid rel h) :
+    Valid rel (put h i n) ↔ Outgoing rel h i n ∧ Incoming rel h i n := by
+  constructor
+  · intro after
+    refine ⟨after i n (by simp [put]), ?_⟩
+    intro j m ne old k edge
+    obtain ⟨v, found, ok⟩ := after j m (by simp [put, ne, old]) k i edge
+    simp [put] at found
+    subst v
+    exact ok
+  · rintro ⟨outgoing, incoming⟩ j m found k target edge
+    by_cases same : j = i
+    · subst j
+      simp [put] at found
+      subst m
+      exact outgoing k target edge
+    · simp [put, same] at found
+      by_cases hit : target = i
+      · subst target
+        exact ⟨n, by simp [put], incoming j m same found k edge⟩
+      · obtain ⟨v, old, ok⟩ := valid j m found k target edge
+        exact ⟨v, by simp [put, hit, old], ok⟩
+
+/-- Allocation may install a self-reference. No old node could name an
+    unallocated address in a valid graph. -/
+theorem allocate (valid : Valid rel h) (fresh : h i = none)
+    (outgoing : Outgoing rel h i n) :
+    Valid rel (put h i n) ∧ put h i n i = some n ∧ ∀ j, j ≠ i → put h i n j = h j := by
+  refine ⟨(update_iff valid).mpr ⟨outgoing, ?_⟩, by simp [put], ?_⟩
+  · intro j m _ old k edge
+    obtain ⟨v, occupied, _⟩ := valid j m old k i edge
+    simp [fresh] at occupied
+  · intro j ne
+    simp [put, ne]
+
+def redirect (n : Node) (k target : Nat) : Node :=
+  { n with field := fun slot => if slot = k then some target else n.field slot }
+
+/-- Pointer replacement leaves the payload unchanged. All incoming
+    refinements survive, including aliases of the modified object. -/
+theorem redirect_valid (valid : Valid rel h) (old : h i = some n)
+    {target k : Nat} {m : Node} (live : h target = some m)
+    (compatible : rel n.payload k m.payload) :
+    Valid rel (put h i (redirect n k target)) := by
+  have payload (j : Nat) (v : Node) (lookup : h j = some v) :
+      ∃ w, put h i (redirect n k target) j = some w ∧ w.payload = v.payload := by
+    by_cases same : j = i
+    · subst j
+      rw [old] at lookup
+      cases lookup
+      exact ⟨redirect n k target, by simp [put], rfl⟩
+    · exact ⟨v, by simp [put, same, lookup], rfl⟩
+  apply (update_iff valid).mpr
+  constructor
+  · intro slot j edge
+    by_cases changed : slot = k
+    · subst slot
+      simp [redirect] at edge
+      subst j
+      obtain ⟨v, read, eq⟩ := payload target m live
+      exact ⟨v, read, by rw [eq]; exact compatible⟩
+    · simp [redirect, changed] at edge
+      obtain ⟨v, found, ok⟩ := valid i n old slot j edge
+      obtain ⟨w, read, eq⟩ := payload j v found
+      exact ⟨w, read, by rw [eq]; exact ok⟩
+  · intro j v _ found slot edge
+    obtain ⟨w, read, ok⟩ := valid j v found slot i edge
+    rw [old] at read
+    cases read
+    exact ok
+
+-- An update may satisfy its own local checks yet break a sibling's contract.
+theorem incoming_required (valid : Valid rel h)
+    {j k : Nat} {source : Node} (separate : j ≠ i) (old : h j = some source)
+    (edge : source.field k = some i) (incompatible : ¬ rel source.payload k n.payload) :
+    ¬ Valid rel (put h i n) := by
+  intro after
+  exact incompatible ((update_iff valid).mp after |>.2 j source separate old k edge)
+
+end Vesper.StrongUpdate.Graph
