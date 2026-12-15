@@ -1,4 +1,5 @@
 use self::events::{ConnectionEvent, EventQueue, queue, notify, poll};
+use @vesper/warp-bbr::send_allowed;
 // Sans-I/O QUIC v1 Initial and Handshake scheduler. A Channel stays paired
 // with its QuicTls until confirmation, including while 1-RTT is pending.
 // The caller owns UDP and supplies certificates only at the two trust steps.
@@ -1175,6 +1176,73 @@ fn transmit(
             inout dst
         )
     }
+}
+
+// Account for the application queue while the client still retains
+// unacknowledged Handshake packets. Never send a stream ahead of Finished.
+pub fn channel_allows_streams(in c: Channel, in_flight: u64, mtu: u64) -> bool {
+    if c.progress != Progress::AttachApplication
+        || c.path.handshake.tx.state.next != c.path.handshake.tx.state.end
+    {
+        return false;
+    }
+    match c.path.recovery.bbr.controller {
+        Option::Some(b) =>
+            in_flight <= NEVER -% b.inflight && send_allowed(b.inflight +% in_flight, b.cwnd),
+        Option::None => {
+            let mut cc = c.path.recovery.cc;
+            self::congestion::sent(inout cc, in_flight);
+            self::congestion::can_send(in cc, mtu)
+        },
+    }
+}
+
+const APPLICATION_ERROR: u64 = 0x0c;
+
+// A client can close after authenticating the server but before learning
+// whether the peer received Finished. Send a Handshake transport close
+// followed by the 1-RTT close in the same datagram (RFC 9000 §10.2.3).
+pub fn channel_close_prefix(
+    inout c: Channel,
+    in tls: QuicTls,
+    application: bool,
+    code: u64,
+    frame_type: u64,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[RecoveryError],
+    Fail[HdrErr]
+] {
+    if !c.attached
+        || c.progress != Progress::AttachApplication
+        || tls.server
+        || tls.phase != Phase::TlsComplete
+        || c.path.handshake.retired
+    {
+        return 0;
+    }
+    if dst.len() < MIN_UDP_PAYLOAD {
+        Fail::raise(HdrErr::BufferTooSmall { needed: MIN_UDP_PAYLOAD, available: dst.len() });
+    }
+    let reason = if application { APPLICATION_ERROR } else { code };
+    let n = self::crypto_path::close_packet(
+        inout c.path.handshake,
+        in tls.hs.client.as_slice(),
+        in c.peer.as_slice(),
+        in c.source.as_slice(),
+        in "".as_bytes(),
+        reason,
+        frame_type,
+        0,
+        inout dst
+    );
+    discard_initial(inout c, now_ns);
+    n
 }
 
 pub fn channel_send(

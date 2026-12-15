@@ -153,6 +153,15 @@ enabled when comparing both adapters in one process.
    `timeout` at `deadline()` and drain again. Keep draining after an
    application close to deliver CONNECTION_CLOSE.
 
+After authenticating the server, clients can opt into 1-RTT writes
+before handshake confirmation with `enable_unconfirmed_writes()`. This
+permits opening, writing and finishing streams. Read and migration
+operations still require confirmation. The scheduler appends a short
+packet after Finished when the complete stream frame fits. A larger
+frame remains queued for the next datagram. Closing at this point sends
+a Handshake transport close and a 1-RTT close in one datagram so a peer
+that has yet to receive Finished can still read the error.
+
 On a failed handshake check `channel.as_ref().progress()` before cleanup.
 For `Progress::ChannelFailed`, read `channel.as_ref().failure()` for the
 transport code, offending frame type and closing or draining state. Drain
@@ -175,7 +184,8 @@ For BBRv3 call `binding::channel_bbr` with the channel, maximum launch
 lead and current time in nanoseconds before sending any handshake
 packets. Use the same MTU in `EndpointConfig`. This choice survives
 QUIC Retry. On confirmation the scheduler carries the delivery model
-into the application packet space. The transport's `bbr` method reports
+into the application packet space unless that space already tracks
+0-RTT or unconfirmed stream writes with its own BBR state. The transport's `bbr` method reports
 the window, flight, rate, RTT and next departure. After a zero-length
 send, include `deadline` in the poll timeout to wake for queued traffic.
 The default remains NewReno.

@@ -159,6 +159,12 @@ impl Drop for Schedule {
 pub type ScheduledTransport = VesperTransport<Schedule>;
 
 impl ScheduledTransport {
+    /// Allow 1-RTT stream writes after server authentication. Data may
+    /// accompany Finished. Reads and migration still require confirmation.
+    pub fn enable_unconfirmed_writes(&mut self) -> Result<bool, RecoveryError> {
+        binding::scheduled_enable_writes(&self.schedule.0, &mut self.state)
+    }
+
     /// Finish a channel started with `binding::early_start`. On rejection
     /// the application can open new streams and decide what to resend.
     pub fn from_early(
