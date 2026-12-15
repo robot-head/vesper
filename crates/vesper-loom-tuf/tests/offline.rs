@@ -1176,6 +1176,23 @@ async fn all_persisted_role_version_floors_reject_valid_signed_rollbacks() {
             .unwrap_err()
             .to_string();
         assert!(error.contains("rollback"), "{error}");
+        let attempt = vesper_loom_tuf::network::vesper::verify_local(
+            &fixture.request(Some(checkpoint.clone())),
+        );
+        let direct = attempt.result.unwrap_err().to_string();
+        assert!(error.contains(&direct), "default {error}, direct {direct}");
+        assert!(direct.contains("rollback"), "{direct}");
+        let role = if error.contains("pinned snapshot") {
+            "timestamp.json"
+        } else {
+            "snapshot.json"
+        };
+        corrupt_signature(&fixture, role);
+        let rejected = vesper_loom_tuf::network::vesper::verify_local(
+            &fixture.request(Some(checkpoint.clone())),
+        );
+        let error = rejected.result.unwrap_err().to_string();
+        assert!(!error.contains("rollback"), "{error}");
     }
     let next = Fixture::new(Spec {
         versions: Versions {

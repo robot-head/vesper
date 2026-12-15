@@ -208,6 +208,7 @@ unsafe extern "C" {
     fn vesper_loom_tuf_tuf_safe_component(part: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_scope_matches(target: *mut u64, pattern: *mut u64, hash_prefix: i64) -> i64;
     fn vesper_loom_tuf_tuf_sha256_hex(data: i64) -> i64;
+    fn vesper_loom_tuf_tuf_stage_diagnose(bootstrap: i64, stamp: i64, snapshot: i64, clock: *mut u64, repository: *mut u64, previous: *mut u64, limits: *mut u64, updates: *mut u64, update_ends: *mut u64, progress: *mut u64, diagnostic: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_stage_next(plan: *mut u64, limits: *mut u64, target: *mut u64, document: i64, missing: i64, pending: *mut u64, path: *mut u64, updates: *mut u64, update_ends: *mut u64, stamp: *mut u64, snapshot: *mut u64, names: *mut u64, name_ends: *mut u64, docs: *mut u64, doc_ends: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_stage_progress(bootstrap: i64, stamp: i64, snapshot: i64, clock: *mut u64, repository: *mut u64, previous: *mut u64, limits: *mut u64, updates: *mut u64, update_ends: *mut u64, progress: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_state_checksum(schema_version: i64, timestamp_version: i64, snapshot_version: i64, repo_id: *mut u64, bootstrap_sha256: *mut u64, verified_at: *mut u64, roots_flat: *mut u64, root_lens: *mut u64, role_names_flat: *mut u64, role_name_lens: *mut u64, role_versions: *mut u64) -> i64;
@@ -564,6 +565,15 @@ pub fn tuf_sha256_hex(data: &[u8]) -> Vec<u8> {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_seq(data, |seq_data| unsafe { vesper_loom_tuf_tuf_sha256_hex(seq_data as i64) });
     unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `tuf_stage_diagnose` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_stage_diagnose`).
+pub fn tuf_stage_diagnose(bootstrap: &[u8], stamp: &[u8], snapshot: &[u8], clock: &str, repository: &str, previous: &[u8], limits: &[u64], updates: &[u8], update_ends: &[u64], progress: &mut Vec<u8>, diagnostic: &mut Vec<u8>) -> bool {
+    // SAFETY: `vesper_loom_tuf_tuf_stage_diagnose` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_seq(bootstrap, |seq_bootstrap| vesper_port_abi::with_seq(stamp, |seq_stamp| vesper_port_abi::with_seq(snapshot, |seq_snapshot| vesper_port_abi::with_str(clock, |view_clock| vesper_port_abi::with_str(repository, |view_repository| vesper_port_abi::with_slice(previous, |view_previous| vesper_port_abi::with_slice(limits, |view_limits| vesper_port_abi::with_slice(updates, |view_updates| vesper_port_abi::with_slice(update_ends, |view_update_ends| vesper_port_abi::with_seq_mut(RUNTIME, progress, |seq_progress| vesper_port_abi::with_seq_mut(RUNTIME, diagnostic, |seq_diagnostic| unsafe { vesper_loom_tuf_tuf_stage_diagnose(seq_bootstrap as i64, seq_stamp as i64, seq_snapshot as i64, view_clock, view_repository, view_previous, view_limits, view_updates, view_update_ends, seq_progress, seq_diagnostic) })))))))))));
+    raw != 0
 }
 
 /// Calls `tuf_stage_next` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_stage_next`).

@@ -22,8 +22,11 @@ progress to the caller and does not persist it.
 Persist the returned checkpoint even when the result is an error. On Unix,
 `updater::update_network_direct` uses a locked store and syncs authenticated
 root, timestamp and snapshot progress before the next request. A storage
-failure stops the update. The direct API can report a less specific error
-than the default Tough loader. It still fetches all listed target roles.
+failure stops the update. Authenticated rollbacks identify the timestamp
+or pinned snapshot floor, or name the missing or downgraded role. Invalid
+signatures do not produce rollback diagnostics. Other verification errors
+can be less specific than the default Tough loader. The direct API still
+fetches all listed target roles.
 
 ## Network snapshots
 
