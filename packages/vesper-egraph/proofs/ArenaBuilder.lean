@@ -240,18 +240,28 @@ def created (b : Builder) : Builder :=
 theorem no_error (b : Builder) (ready : Ready b) : «Builder::ok» b = true :=
   (ready_iff b (by rw [ready.1]; decide)).mpr ready
 
-theorem create (b : Builder) (p : Prepared b) (base : Declare) (k : Nat) :
+-- Depth through the raw builder and the two SSA declaration passes.
+abbrev blockDepth : Nat := 12
+
+theorem create_empty (b : Builder) (ok : Ready b) (id : (blockId b.f).toNat = b.f.blocks.size)
+    (sync : b.ssa.preds.size = b.f.blocks.size) (base : Declare) (k : Nat) :
     openZ (openT (openT1 (openT1 base))) b = (blockId b.f,created b) ∧
-    «Builder::create_block$fuel» (k+12) b = some (blockId b.f,created b) := by
-  have ids := fresh_ids b.f p.space
-  have next := declare_one b.ssa (blockId b.f) (p.sync.trans ids.2.1.symm) base k
+    «Builder::create_block$fuel» (k+blockDepth) b = some (blockId b.f,created b) := by
+  unfold blockDepth
+  have made : «Func::make_block» b.f = (blockId b.f,fresh b.f) := rfl
+  have next := declare_one b.ssa (blockId b.f) (sync.trans id.symm) base k
   constructor
-  · simp only [openZ,no_error b p.ready,ids.1,next.1]
+  · simp only [openZ,no_error b ok,made,next.1]
     rfl
   · simp only [«Builder::create_block$fuel»,«$block_Builder::create_block_0$fuel»,
       «$block_Builder::create_block_2$fuel»,«$block_Builder::create_block_3$fuel»,
-      no_error b p.ready,ids.1,next.2]
+      no_error b ok,made,next.2]
     rfl
+
+theorem create (b : Builder) (p : Prepared b) (base : Declare) (k : Nat) :
+    openZ (openT (openT1 (openT1 base))) b = (blockId b.f,created b) ∧
+    «Builder::create_block$fuel» (k+blockDepth) b = some (blockId b.f,created b) := by
+  exact create_empty b p.ready (fresh_ids b.f p.space).2.1 p.sync base k
 
 theorem append (b : Builder) (ready : Ready b) (block ty id : UInt32)
     (small : b.f.blocks.size < 2^64) (valid : InRange block b.f.blocks.size)
