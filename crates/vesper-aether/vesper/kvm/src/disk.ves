@@ -1,0 +1,83 @@
+// One ephemeral virtio-blk device. Requests and flushes affect private
+// memory only. No guest operation has a host file descriptor.
+use @vesper/aether-block::{
+    BlkState, blk_state_new, blk_activate, blk_device_features, blk_config_space, blk_request,
+    BLK_CONFIG_BYTES, BLK_SECTOR_BYTES
+};
+
+const SERIAL: Str = "Aether RAM disk";
+const READ_ONLY: bool = false;
+const QUEUE_COUNT: u16 = 1;
+const QUEUE: u16 = 0;
+const CONFIG_WORD: u64 = 4;
+pub const DISK_LIMIT: u64 = 67108864;
+
+pub struct Disk {
+    state: BlkState,
+    data: ChunkSeq[u8],
+    durable: ChunkSeq[u8],
+    config: ChunkSeq[u8],
+    pub offered: u64,
+}
+
+pub fn valid_disk(size: u64) -> bool {
+    size > 0 && size <= DISK_LIMIT && size % BLK_SECTOR_BYTES == 0
+}
+
+pub fn disk_new(in image: Slice[u8]) -> Disk {
+    let state = blk_state_new(READ_ONLY, in SERIAL.as_bytes(), QUEUE_COUNT);
+    let offered = blk_device_features(in state);
+    let mut data = ChunkSeq::new[u8]();
+    data.extend(in image);
+    let mut durable = ChunkSeq::new[u8]();
+    durable.extend(in image);
+    let mut config = ChunkSeq::new[u8]();
+    if valid_disk(image.len()) {
+        config.resize(BLK_CONFIG_BYTES, 0);
+        let _ = blk_config_space(image.len(), READ_ONLY, QUEUE_COUNT, inout config.as_slice_mut());
+    }
+    Disk { state, data, durable, config, offered }
+}
+
+pub fn config_len(in disk: Disk) -> u64 {
+    disk.config.len()
+}
+
+pub fn config_word(in disk: Disk, offset: u64) -> Option[u32] {
+    if offset % CONFIG_WORD != 0 {
+        return Option::None;
+    }
+    disk.config.try_read_u32_le(offset)
+}
+
+pub fn activate(inout disk.{state}: Disk, features: u64) {
+    blk_activate(inout disk.state, features);
+}
+
+pub fn request(
+    inout disk.{state, data, durable}: Disk,
+    in bytes: Slice[u8],
+    inout response: Slice[u8]
+) -> bool {
+    let size = response.len();
+    let count = blk_request(
+        inout disk.state,
+        inout disk.data.as_slice_mut(),
+        inout disk.durable.as_slice_mut(),
+        QUEUE,
+        in bytes,
+        size,
+        inout response
+    );
+    count == size
+}
+
+test {
+    fn test_disk_requires_whole_sectors() -> bool {
+        valid_disk(BLK_SECTOR_BYTES)
+            && valid_disk(DISK_LIMIT)
+            && !valid_disk(0)
+            && !valid_disk(BLK_SECTOR_BYTES -% 1)
+            && !valid_disk(DISK_LIMIT +% BLK_SECTOR_BYTES)
+    }
+}

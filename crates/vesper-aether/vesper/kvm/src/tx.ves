@@ -1,11 +1,14 @@
-// Single-vCPU polling console. KVM has stopped this vCPU, so guest RAM
+// Single-vCPU split ring. KVM has stopped this vCPU, so guest RAM
 // stays stable throughout validation, payload copy and used publication.
+use super::disk::{Disk, request};
 use @vesper/aether-mmio::MmioQueue;
 use @vesper/aether-virtqueue::{
     vq_split_walk, VQ_HEADER, VQ_BUFFER_WORDS, VQ_DESCRIPTOR_BYTES, VQ_INDEX_MASK
 };
 
-pub const MAX_CONSOLE_BYTES: u64 = 1048576;
+pub const MAX_TRANSFER: u64 = 1048576;
+const USED_LENGTH_SHIFT: u32 = 32;
+const BUFFER_DIRECTION: u64 = 2;
 const AVAIL_STRIDE: u64 = 2;
 const USED_STRIDE: u64 = 8;
 const RING_HEADER: u64 = 4;
@@ -39,13 +42,17 @@ fn available_bytes(n: u64) -> u64 {
     RING_HEADER +% n *% AVAIL_STRIDE +% EVENT_BYTES
 }
 
+fn used_bytes(n: u64) -> u64 {
+    RING_HEADER +% n *% USED_STRIDE +% EVENT_BYTES
+}
+
 // RingLayout::validate plus disjoint areas. Reserve both event fields
 // even though the console does not negotiate EVENT_IDX.
 pub fn valid_layout(q: MmioQueue, capacity: u64) -> bool {
     let n = widen_u64(q.num);
     let descriptors = n *% VQ_DESCRIPTOR_BYTES;
     let available = available_bytes(n);
-    let used = RING_HEADER +% n *% USED_STRIDE +% EVENT_BYTES;
+    let used = used_bytes(n);
     n != 0
         && q.num <= q.max
         && (n & (n -% 1)) == 0
@@ -57,23 +64,49 @@ pub fn valid_layout(q: MmioQueue, capacity: u64) -> bool {
         && separate(q.driver, available, q.device, used)
 }
 
+copy struct Chain {
+    input: u64,
+    input_end: u64,
+    reply: u64,
+    reply_end: u64,
+    used: u64,
+}
+
+copy struct Scatter {
+    gpa: u64,
+    start: u64,
+    end: u64,
+}
+
+struct Batch {
+    bytes: ChunkSeq[u8],
+    response: ChunkSeq[u8],
+    chains: ChunkSeq[Chain],
+    writes: ChunkSeq[Scatter],
+}
+
 fn read_chain(
     base: u64,
     capacity: u64,
-    n: u64,
+    q: MmioQueue,
     in capture: Slice[u64],
     inout busy: Slice[u8],
-    inout bytes: ChunkSeq[u8]
+    inout batch: Batch,
+    block: bool
 ) -> bool eff [Ffi[KvmHost]] {
-    if capture.try_get(Capture::Writable) != Option::Some(0) {
-        return false;
-    }
+    let n = widen_u64(q.num);
+    let writable = capture.try_get(Capture::Writable).unwrap_or(0);
     let buffers = capture.try_get(Capture::Buffers).unwrap_or(0);
     let count = capture.try_get(Capture::Indices).unwrap_or(0);
-    if count == 0 || count > n || count != buffers {
+    let head = capture.try_get(Capture::Head).unwrap_or(n);
+    if head >= n || count == 0 || count > n || count != buffers || (writable > 0) != block {
         return false;
     }
+    busy.try_set(head, 1);
     let indices = VQ_HEADER +% n *% VQ_BUFFER_WORDS;
+    let input = batch.bytes.len();
+    let reply = batch.response.len();
+    let mut reply_end = reply;
     for i in 0..count {
         let index = capture.try_get(indices +% i).unwrap_or(n);
         if index >= n {
@@ -83,30 +116,76 @@ fn read_chain(
         let row = VQ_HEADER +% i *% VQ_BUFFER_WORDS;
         let gpa = capture.try_get(row).unwrap_or(capacity);
         let size = capture.try_get(row +% 1).unwrap_or(0);
-        let at = bytes.len();
+        let at = batch.bytes.len();
         if gpa >= capacity
             || size == 0
             || size > capacity -% gpa
-            || size > MAX_CONSOLE_BYTES -% at
+            || size > MAX_TRANSFER -% at -% reply_end
         {
             return false;
         }
-        bytes.resize(at +% size, 0);
-        KvmHost::bcopy(base +% gpa, inout bytes[at..at +% size]);
+        if capture.try_get(row +% BUFFER_DIRECTION) == Option::Some(1) {
+            // A device response must not overwrite a ring table.
+            if !separate(gpa, size, q.desc, n *% VQ_DESCRIPTOR_BYTES)
+                || !separate(gpa, size, q.driver, available_bytes(n))
+                || !separate(gpa, size, q.device, used_bytes(n))
+            {
+                return false;
+            }
+            let start = reply_end;
+            reply_end = reply_end +% size;
+            batch.writes.push(Scatter { gpa, start, end: reply_end });
+        } else {
+            batch.bytes.resize(at +% size, 0);
+            KvmHost::bcopy(base +% gpa, inout batch.bytes[at..at +% size]);
+        }
     }
+    if reply_end -% reply != writable {
+        return false;
+    }
+    batch.response.resize(reply_end, 0);
+    let used = head | wrapping_shl_u64(writable, USED_LENGTH_SHIFT);
+    batch.chains.push(Chain { input, input_end: batch.bytes.len(), reply, reply_end, used });
     true
 }
 
-// Store the used ID with zero bytes written to each guest buffer. The
-// used index is written last, after the whole notification has succeeded.
-fn publish(base: u64, n: u64, cursor: u64, in ids: Slice[u64]) eff [Ffi[KvmHost]] {
-    for i in 0..ids.len() {
-        let slot = (cursor +% i) & (n -% 1);
-        let id = ids.try_get(i).unwrap_or(0);
-        let _ = KvmHost::store(base +% RING_HEADER +% slot *% USED_STRIDE, in id, USED_STRIDE);
+// No requests are processed until all descriptors and response ranges
+// have been checked. Store the used index after publishing every result.
+fn complete(
+    base: u64,
+    q: MmioQueue,
+    cursor: u64,
+    inout batch: Batch,
+    inout output: ChunkSeq[u8],
+    inout disk: Disk,
+    block: bool
+) -> bool eff [Ffi[KvmHost]] {
+    if block {
+        for chain in batch.chains.as_slice() {
+            if !request(
+                inout disk,
+                in batch.bytes[chain.input..chain.input_end],
+                inout batch.response[chain.reply..chain.reply_end]
+            ) {
+                return false;
+            }
+        }
+        for span in batch.writes.as_slice() {
+            let _ = KvmHost::copy_bytes(base +% span.gpa, in batch.response[span.start..span.end]);
+        }
+    } else {
+        output.extend(in batch.bytes.as_slice());
     }
-    let next = (cursor +% ids.len()) & VQ_INDEX_MASK;
-    let _ = KvmHost::store(base +% RING_INDEX, in next, AVAIL_STRIDE);
+    let used = base +% q.device;
+    let mut next = cursor;
+    for chain in batch.chains.as_slice() {
+        let slot = next & (widen_u64(q.num) -% 1);
+        let entry = chain.used;
+        let _ = KvmHost::store(used +% RING_HEADER +% slot *% USED_STRIDE, in entry, USED_STRIDE);
+        next = (next +% 1) & VQ_INDEX_MASK;
+    }
+    let _ = KvmHost::store(used +% RING_INDEX, in next, AVAIL_STRIDE);
+    true
 }
 
 // One (guest address, local offset, length) record for contiguous RAM.
@@ -123,7 +202,9 @@ pub fn transmit(
     capacity: u64,
     q: MmioQueue,
     cursor: u64,
-    inout output: ChunkSeq[u8]
+    inout output: ChunkSeq[u8],
+    inout disk: Disk,
+    block: bool
 ) -> Option[(u64, bool)] eff [Ffi[KvmHost]] {
     if !valid_layout(q, capacity) {
         return Option::None;
@@ -145,11 +226,17 @@ pub fn transmit(
     busy.resize(n +% n, 0);
     let mut capture = ChunkSeq::new[u64]();
     capture.resize(VQ_HEADER +% n *% VQ_BUFFER_WORDS +% n, 0);
-    let mut ids = ChunkSeq::new[u64]();
-    ids.resize(n, 0);
-    let mut count: u64 = 0;
-    let mut bytes = ChunkSeq::new[u8]();
-    let remaining = MAX_CONSOLE_BYTES -% output.len();
+    let mut batch = Batch {
+        bytes: ChunkSeq::new[u8](),
+        response: ChunkSeq::new[u8](),
+        chains: ChunkSeq::new[Chain](),
+        writes: ChunkSeq::new[Scatter]()
+    };
+    let remaining = if block {
+        MAX_TRANSFER
+    } else {
+        MAX_TRANSFER -% output.len()
+    };
     for i in 0..n {
         let result = vq_split_walk(
             in mem.as_slice(),
@@ -162,7 +249,7 @@ pub fn transmit(
             NO_HINT,
             DIRECT_ONLY,
             n,
-            remaining -% bytes.len(),
+            remaining -% batch.bytes.len() -% batch.response.len(),
             n,
             inout capture.as_slice_mut()
         );
@@ -177,25 +264,19 @@ pub fn transmit(
             || !read_chain(
                 base,
                 capacity,
-                n,
+                q,
                 in capture.as_slice(),
                 inout busy.as_slice_mut(),
-                inout bytes
+                inout batch,
+                block
             )
         {
             return Option::None;
         }
-        let head = capture.try_get(Capture::Head).unwrap_or(n);
-        if head >= n {
-            return Option::None;
-        }
-        busy.try_set(head, 1);
-        ids.try_set(i, head);
-        count = count +% 1;
     }
-    if count > 0 {
-        output.extend(in bytes.as_slice());
-        publish(base +% q.device, n, cursor, in ids[0..count]);
+    let count = batch.chains.len();
+    if count > 0 && !complete(base, q, cursor, inout batch, inout output, inout disk, block) {
+        return Option::None;
     }
     Option::Some((count, count > 0 && (flags & AVAIL_NO_INTERRUPT) == 0))
 }

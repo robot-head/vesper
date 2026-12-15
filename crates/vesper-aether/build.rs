@@ -15,7 +15,7 @@ const PARTS: &[&str] = &[
     "virtqueue/src/lib",
     "src/seccomp",
     "src/guest_mem",
-    "src/block",
+    "block/src/lib",
     "src/net",
     "src/vsock",
     "src/vmgenid",
