@@ -344,6 +344,23 @@ through atomic views of a `.vsys` mapping (`tests/ffi/foreign_atomics`), so
 moving them is the next slice: an aperture mapping behind the shim, and the
 ledger as `Atomic[u64]` cells.
 
+Re-checked 2026-12-15: two of the three blockers were stale. `Atomic[T]` is
+in source (#1037 closed; the pulse and ebpf ports use it), and "G5" is the
+JIT library loader, not a callback feature. The gate's `evaluate` callback
+does not need Vesper to call Rust: `run` can split into two crossings (admit
+and open, then seal after Rust evaluates). What remains is the Vault
+`SecretSlot`, which is Rust `Drop` discipline over mlocked pages, and a
+Vesper source file cannot hold the raw pages.
+
+Matt chose (2026-12-15) to put the pages behind the crypto shim.
+`vesper-crypto-sys::pages` owns the locked mapping and the `vcr_pages_*` calls
+(`new`, `info`, `read`, `write`, `wipe`, `all_zero`, `free`) expose it to
+Vesper through `@vesper/crypto` (`Pages`, a linear extern type whose one exit
+is `pages_free`). `vesper-vault`'s `SecretSlot` now holds that `Pages`, so
+`region` and `libc` left Vault's dependencies. Next slices: Vault's slot and
+AEAD key lifecycle in Vesper over `Pages`, then `VaultEnclaveGate` split into
+the two crossings.
+
 ## What is left
 
 The crate's remaining Rust, by the part that will move it:

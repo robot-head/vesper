@@ -49,23 +49,25 @@ the Vesper object. The recorder is a patch to the tag, `tools/goldens/rust-recor
 `vesper-port-abi` gets a `record` feature (the runtime that writes the golden), and
 `vesper-port-harness` rewrites the binding the compiler generates so that every `pub fn`
 reports its arguments and result. It handles the flat export ABI: scalars and `Abi`
-values, `&str`, `&[u8]`, `&[T]`, and `()`, scalar, `Abi`, `String` and `Vec<T>` results,
-alone or under `Result`. It lists the functions it cannot record.
+values, `&str`, `&[u8]`, `&[T]`, `&T`, `&mut T` and `&mut [T]` (recorded before the call,
+and again after the result as the call left it), and `()`, scalar, `Abi`, `String` and
+`Vec<T>` results, alone or under `Result`.
 
 ```sh
 git worktree add ../tag rust-compiler-final && cd ../tag
 git apply /path/to/tools/goldens/rust-recorder.patch
 git lfs pull --include bootstrap/stage2-seed/stage2.wasm
 cargo build --release -p vesper --bin vesper        # 8 minutes on 4 cores
-export VESPER_PORT_COMPILER=$PWD/target/release/vesper VESPER_PORT_RECORD=1
+export VESPER_PORT_COMPILER=$PWD/target/release/vesper VESPER_PORT_RECORD=span
 export VESPER_RECORD_OUT=/path/to/span.calls
 export VESPER_RECORD_PROVENANCE="rust-compiler-final $(git rev-parse --short HEAD) $(date +%F)"
 cargo test -p vesper-span --features vesper-port-abi/record --test span --test port_memory
 git checkout crates/*/port/binding.rs               # the instrumented bindings
 ```
 
-`VESPER_PORT_RECORD` makes the harness write the instrumented binding instead of
-checking it, so run it in a scratch worktree. The recording is repeatable: running it
+`VESPER_PORT_RECORD=<library>` makes the harness write the instrumented binding of that
+library (and only that one) instead of checking it, so run it in a scratch worktree. A
+function the recorder cannot record is left as it is and named in a build warning. The recording is repeatable: running it
 again gives the same file. Copy it to `crates/<name>/replay/data/<name>.calls`.
 
 ## Replaying (the Vesper side)
@@ -81,12 +83,52 @@ For each exported function the glue decodes the arguments from the words, calls 
 function under a `handle Fail[...]`, encodes the result as the same tokens, and `matches`
 compares them with the recorded ones. One `@test` per function, with a floor on the
 number of rows (`LEAST_*`) so an emptied golden cannot pass. Run it with
-`vesper test crates/<name>/replay --fuel 200000000`; the span replay needs under 30M
-steps per test.
+`vesper test crates/<name>/replay --fuel 400000000`; the span replay needs under 30M
+steps per test, the bench replay under 400M.
 
-The glue is the part that costs: about 75 lines of Vesper per exported function
-(span: 8 functions and 7 types in 590 lines). It is regular, because the binding states
-every signature and type layout, so it can be generated (see the cost table).
+The glue is the part that costs when written by hand: about 75 lines of Vesper per exported
+function (span: 8 functions and 7 types in 590 lines). It is regular, so it is generated
+(next section).
+
+### Generating the glue (`vesper-glue`)
+
+`tools/goldens/rust-recorder.patch` also adds `vesper-glue`, a std-only Rust binary in
+`vesper-port-harness` (it runs at the tag, next to the recorder; the glue it writes is kept
+by hand afterwards). It reads the library's `pub` structs, enums and functions from
+`crates/<name>/vesper/src/*.ves`, keeps the functions `port/binding.rs` exports, and writes
+`Loom.toml` and `src/main.ves` of the replay package (no `BUCK`: `sync-loom-files` manages only `packages/*` and the `vesper`/`port` directories of a crate, so a generated one there is stale):
+
+```sh
+cd ../tag && cargo build -p vesper-port-harness --bin vesper-glue
+# keep at most 12 rows per function, spread over the recording, plus the 2 with the smallest
+# arguments (the edge cases a mutant flips; a golden is read whole by include_str, which stops
+# at 1 MiB, and a replay costs 10 to 100 ms a call, so rows are CI minutes):
+target/debug/vesper-glue trim /tmp/bench.raw.calls /tmp/bench/bench.calls 12   # [max row bytes]
+target/debug/vesper-glue crates/vesper-bench /tmp/bench/bench.calls ../vesper/crates/vesper-bench/replay
+mkdir ../vesper/crates/vesper-bench/replay/data && cp /tmp/bench/bench.calls $_
+```
+
+It supports scalars (`u8` to `u64`, `usize`, `i64`, `f32`, `f64`, `bool`), `Str` and
+`Slice[scalar or struct]` arguments including `inout` slices (their end state is compared
+too), `Unit`, scalar, `String`, `ChunkSeq[scalar or struct]`, struct and enum results (enums
+with tuple or named payloads), and `eff [Fail[E]]`. A word layout comes from the
+declarations and is checked against the binding's `WORDS` assertions. It lists every function
+it does not replay in the file header and on stderr: `inout` struct values, `Option[T]`,
+`i32` and other widths, arrays, other effects.
+
+Measured:
+
+| Crate | Exports | Replayed | Rows | Result | Mutants |
+|---|--:|--:|--:|---|---|
+| `vesper-span` | 10 | 8 | 1,555 | 8 of 8 pass | 3 of 3 caught |
+| `vesper-bench` | 40 | 38 | 499 (of 56,563) | 38 of 38 pass, 1.4 min | 2 of 2 caught |
+| `vesper-kinetic` | 76 | 46 | 495 (of 5.2 million) | 46 of 46 pass, 2.5 min | 1 of 1 caught |
+
+`vesper-bench` has `i64`, slices of structs and struct-payload enums; `vesper-kinetic` has
+floats and `&mut [T]` buffers. The glue type-checked on the first run for each. Functions not
+replayed are ones with no recorded calls (a row over 6,000 bytes is dropped by `trim`) and
+the types above. Replaying exposed one gap in `@vesper-test/golden`, now fixed: `matches`
+compared only the first result token, which a function with `&mut` arguments does not have.
 
 ## Adequacy: mutants
 
@@ -99,24 +141,42 @@ A crate's replay is not done until the Rust tests' own divergence edits fail it.
 
 ## Command-line tests (Anvil black box)
 
-`crates/vesper-cli-tests` has 146 files that spawn the shipped `vesper` and assert on
-status, stdout and stderr. The black box (`@vesper-test/blackbox`) is the same thing
-from Vesper: a scratch directory, a scrubbed environment, a captured process.
-`tests/cli/byte-string-run` is the first converted file (3 cases, 1 test file less):
+`crates/vesper-cli-tests` has 146 files that spawn `$VESPER` and assert on status, stdout
+and stderr. They are recorded and replayed with no per-test glue:
 
-1. Record. Every case is `(command, files, status, stdout, stderr)`. Run the Rust tests
-   against the compiler under test, once, with `$VESPER` pointing at a recording
-   launcher, and write a row per spawn: the command and arguments, the files of the
-   scratch directory they name (as `s<hex>` tokens), and the answer. The existing
-   answers goldens of `crates/vesper-stage2-gate/goldens` are the same idea in Rust.
-   `tests/cli/byte-string-run/data` was recorded by running each source with `vesper run`
-   at the tag; a recording launcher written as a Vesper executable (it is the black box
-   in reverse) is the part that is not built yet.
-2. Replay. `src/main.ves` of the package is a program (`main` exits 0 or 1), not a `test` block: a unit test in the Stage 2 test engine gets no environment, file or process host, so `aspect acceptance test-goldens` builds each package under `tests/cli/` with `vesper build` and runs it with `VESPER` set. It opens a scratch directory (`scratch::open`),
-   writes the recorded files, `prepare`s `$VESPER` there, `add_arg`s the arguments, `run`s,
-   and compares status and the captured streams with the row. `$SCRATCH` paths in the
-   output are normalised by `golden::match_output`. The task sets `VESPER`.
-3. Delete the Rust file and its entry in the Bazel `BUILD`, as `byte_string_run.rs` was.
+1. Record (at the tag, `tools/goldens/rust-cli-recorder.patch`). `vesper-cli-shim` stands
+   in for the compiler: it runs the real one with the same arguments, directory, stdin and
+   environment, passes everything through, and appends one row per run,
+   `vesper <argv> <files> <stdin> <cwd> -> ok n<status> s<stdout> s<stderr>`. The files are
+   the test's scratch directory (the first directory under the temp directory that an
+   argument names) as it was before the run; its path is written `$S` and the repository
+   `$R`, in the arguments and in the output. `vesper-cli-record` runs every test of every
+   test binary on its own with the shim, and keeps a test's rows only if the test passed.
+   ```sh
+   cargo test -p vesper-cli-tests --no-run          # prints the test binaries
+   vesper-cli-record <shim> <real vesper> <repo> out.calls <test binary>...
+   vesper-glue trim out.calls tests/cli/<name>/data/cli.calls 250   # vesper-glue: PR #7812
+   ```
+2. Replay. `@vesper-test/cli` (`packages/vesper-test-cli`) makes a fresh scratch directory,
+   writes the files, runs `$VESPER` there through the black box with the arguments (`$S`
+   and `$R` put back, and the working directory as recorded), and requires the same status,
+   stdout and stderr. A package is a golden and a `main` that calls
+   `replay_all($VESPER, $VESPER_REPO, include_str("data/cli.calls"), least)` and exits 0 or 1
+   (`tests/cli/recorded`). It is built into an executable, not run by `vesper test`: a unit
+   test gets no environment, file or process host in the Stage 2 test engine, and
+   `aspect acceptance test-goldens` builds and runs every package under `tests/cli/` with
+   `VESPER` and `VESPER_REPO` set. A row that differs is named on stderr (`cli row 7 differs`);
+   `vesper-glue drop in out 7` removes it.
+3. Delete the Rust files and their `BUILD` entries.
+
+Measured at the tag: 714 tests in 145 binaries, 433 pass on the tag's Rust compiler
+(2,065 rows), 281 fail or time out there because they were written against the Stage 2
+compiler. Record with `<real vesper>` set to the shipped Stage 2 compiler instead: a test
+that passes there has validated every row it recorded. `tests/cli/recorded` replays 250 of
+the 2,065 rows (check, run, emit, build, forge, jit, lint, verify, lsp, fmt, test, graph).
+Rows that cannot replay faithfully, about 2%, are dropped: output that depends on a
+build cache (`--ui=ansi` progress), or on the name of the scratch directory (the default
+library name comes from it).
 
 Tests that inspect more than output (files the command wrote, a long-running server, a
 signal) need the interactive half of the black box (`start_piped`, `poll`); they are a
@@ -124,52 +184,63 @@ small share of the 146 files (`lsp_cli`, `anvil_cli`, `*_serve`).
 
 ## Cost per crate
 
-Measured on the 26 crates of lanes R9 and R10 (`crates/*/port/binding.rs` at main). An
-export is "flat" when the recorder handles it (no `&mut` handle, mirror or callback
-argument); "stateful" ones need a recorder that also logs the state a handle passes
-through, which does not exist yet.
+Measured on the 25 crates of lanes R9 and R10 (`crates/*/port/binding.rs` at main). An
+export is "recordable" when the recorder handles its arguments and result: scalars and
+`Abi` values, `&str`, `&[T]`, and `&T`, `&mut T` and `&mut [T]` (a `&mut` argument is
+recorded before the call and again, after the result, as the call left it). What it cannot
+record is an owned handle (`&mut Book`, a `Q` or `R` result), a `repr::` mirror struct
+(raw words of a Vesper copy struct, not an `Abi` value), and a callback.
 
-| Crate | Rust test lines | Exports | Flat | Stateful |
+| Crate | Rust test lines | Exports | Recordable | Not recordable |
 |---|--:|--:|--:|--:|
-| ebpf | 10,713 | 164 | 134 | 30 |
-| alloc | 9,499 | 26 | 3 | 23 |
-| kinetic | 8,253 | 77 | 41 | 36 |
-| serde | 7,760 | 40 | 15 | 25 |
-| quarry | 7,221 | 124 | 64 | 60 |
-| grammar | 7,138 | 37 | 28 | 9 |
-| silicon | 6,977 | 107 | 25 | 82 |
-| chorus | 5,736 | 97 | 23 | 74 |
-| tensor | 5,407 | 60 | 29 | 31 |
-| ignis | 4,184 | 57 | 25 | 32 |
-| crucible | 3,623 | 40 | 7 | 33 |
-| warp-tcp | 3,097 | 63 | 32 | 31 |
-| resonance | 3,014 | 37 | 14 | 23 |
-| bench | 2,848 | 41 | 41 | 0 |
-| fusion | 2,542 | 32 | 23 | 9 |
-| vault | 1,771 | 23 | 11 | 12 |
-| aura | 1,565 | 41 | 6 | 35 |
-| warp-bbr | 1,519 | 43 | 17 | 26 |
-| semver | 1,493 | 4 | 4 | 0 |
-| warp-shard | 1,375 | 30 | 6 | 24 |
-| warp-crypto | 1,244 | 50 | 12 | 38 |
-| warp-wheel | 1,149 | 35 | 6 | 29 |
-| beacon | 903 | 17 | 8 | 9 |
-| simpulse | 817 | 26 | 4 | 22 |
-| simd | 787 | 18 | 11 | 7 |
-| **Total** | **101,250** | **1,299** | **599** | **700** |
+| ebpf | 10,713 | 163 | 157 | 6 |
+| alloc | 9,499 | 25 | 2 | 23 |
+| kinetic | 8,253 | 76 | 76 | 0 |
+| serde | 7,760 | 39 | 10 | 29 |
+| quarry | 7,221 | 123 | 122 | 1 |
+| grammar | 7,138 | 36 | 36 | 0 |
+| silicon | 6,977 | 106 | 18 | 88 |
+| chorus | 5,736 | 96 | 18 | 78 |
+| tensor | 5,407 | 59 | 59 | 0 |
+| ignis | 4,184 | 56 | 22 | 34 |
+| crucible | 3,623 | 39 | 4 | 35 |
+| warp-tcp | 3,097 | 62 | 41 | 21 |
+| resonance | 3,014 | 36 | 32 | 4 |
+| bench | 2,848 | 40 | 40 | 0 |
+| fusion | 2,542 | 31 | 31 | 0 |
+| vault | 1,771 | 22 | 15 | 7 |
+| aura | 1,565 | 40 | 5 | 35 |
+| warp-bbr | 1,519 | 42 | 16 | 26 |
+| semver | 1,493 | 3 | 3 | 0 |
+| warp-shard | 1,375 | 29 | 6 | 23 |
+| warp-crypto | 1,244 | 49 | 17 | 32 |
+| warp-wheel | 1,149 | 34 | 5 | 29 |
+| beacon | 903 | 16 | 4 | 12 |
+| simpulse | 817 | 25 | 3 | 22 |
+| simd | 787 | 17 | 17 | 0 |
+| **Total** | **100,635** | **1,264** | **759** | **505** |
 
-(Whole tree, 62 port crates: 2,579 exports, 1,309 flat, 18 crates entirely flat.)
+(Whole tree, 62 port crates: 2,516 exports, 1,606 recordable, 29 crates entirely
+recordable.) The glue generator reads the same declarations, so it covers an export when the
+recorder does and its types are scalars, `Str`, slices, and structs and enums of those;
+`Option[T]`, `i32`, arrays and handles are listed as not replayed.
 
-Sizing from the span pilot (about 75 lines of replay glue per export, 1 record run per
-crate, 1 to 3 mutants):
+Sizing (measured on span, bench and kinetic): one record run per crate (minutes, plus a
+`trim`), one `vesper-glue` run (seconds), and 1 to 3 mutants written by hand; the replay
+glue is generated (span 590 lines, bench 2,600, kinetic about 2,000). Time goes to
+`vesper test` (bench 1.4 minutes, kinetic 2.5 minutes in the evaluator at 12 rows per
+function; `aspect acceptance test-goldens` reruns only the tests a mutant must fail, with
+`--filter`, about 5 seconds each) and to the exports the generator skips. A replay is CI
+time: keep the rows per function low and rely on the smallest-input rows and mutants for
+adequacy, not volume.
 
-- Crates that are entirely flat (`bench`, `semver`, the loom family, `forge`, `lint`,
-  `nexus`): about one lane-day each by hand, a few hours with a generator.
-- Flat functions of the other crates: 599 exports, about 45k lines of hand-written glue,
-  which is the reason to generate it.
-- Stateful functions: 700 exports. They need the recorder to log handle state and the
-  replay to rebuild it (a sequence of calls on a handle id). This is the real new work;
-  it should be done once in `vesper-port-abi` and the glue generator, not per crate.
+- Recordable exports (759 of 1,264 in R9/R10, 1,606 of 2,516 in the tree): record, trim,
+  generate, run, write mutants. About a lane-day per large crate, a few hours per small one.
+- Not recordable (505 in R9/R10): owned handles (`alloc`'s `Book`, `silicon`, `chorus`,
+  `quarry`), `repr::` mirror structs (`beacon`, `aura`), callbacks. The recorder has to
+  log a handle as a session (the `new`, the calls that take it, the accessors the tests
+  read) and the replay has to rebuild it; that is a design of its own, and the largest
+  part of what is left.
 
 What a golden does not cover: assertions about the Rust wrapper types themselves
 (budgets surfaced as Rust errors, `Debug` text, `Send` bounds), which die with the Rust
@@ -178,9 +249,12 @@ returned, so they pin behaviour rather than prove it.
 
 ## Not built yet
 
-- A glue generator (AXL, from `port/binding.rs`: field order, enum tags, signatures).
-- A recorder for stateful exports (`&mut` handles, mirrors, callbacks).
-- The command-line recording launcher.
+- A recorder and replay for owned handles, `repr::` mirrors and callbacks (505 of 1,264
+  exports in R9/R10): a session per handle.
+- `Option[T]`, `i32`, arrays and `inout` struct values in the glue generator.
+- A per-function row cap in the recorder (kinetic's raw recording is 856 MB before `trim`).
+- Recording the cli tests against the shipped Stage 2 compiler, and dropping the rows
+  that do not replay (needs a Stage 2 `vesper`; this box had only the tag's).
 - The Stage 2 `vesper test` has not run these replays (the box that built them had only
   the tag's compiler): `aspect acceptance test-goldens` in the acceptance job is their
   first Stage 2 run.
