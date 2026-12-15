@@ -229,6 +229,32 @@ application. Use the reliable Prism adapter for HTTP/3.
   `raw_deadline` while idle so `raw_timeout` erases the previous
   receive key when its retention window ends.
 
+### Shared raw launch queue
+
+For multiple raw paths, create one `launch_new` queue with the connection
+count, fixed local CID width and shared packet budget. Use
+`launch_register` with an empty raw FIFO. Keep the returned slot, path and
+keys together until `launch_release`. The queue reserves space across all
+connections. Each path holds its own payloads and the listener maintains
+one pending wake per owner.
+
+* Submit application data through `launch_offer` or `launch_reply`. A
+  false result leaves the packet number and queue untouched. Use
+  `launch_dispatch` to identify the owner of an incoming datagram, then
+  `launch_open` with that owner's path and keys. Automatic echo replies
+  share the budget. A refused echo still leaves its ACK pending.
+* Drain `launch_poll` with a monotonic time. If the result indicates a
+  timeout, call `raw_timeout` on that owner and consume its recovery
+  events first. Call `launch_send` once on the selected connection.
+  Send a nonempty result immediately. Preserve the packet outside the
+  queue if the socket blocks. Each call rearms the owner for pending work.
+  Sleep until `launch_deadline` when no other input is available.
+* Sealing at departure preserves packet numbers across pacing waits.
+  With a full queue an ACK waits behind its connection's paced data.
+  Probes, idle expiry and key retirement still run. Closing a slot
+  cancels its wake and returns unsent reservations. Destroy the old
+  path and keys and keep the replacement slot's new epoch.
+
 For multiple streams use `Mux` in place of the single-stream path. A scheduler such as the Prism H3 adapter queues retransmittable frame payloads with `mux_offer` up to `mux_capacity`. Use `mux_open`, `mux_send` and `mux_timeout` to drive authenticated input, ACKs, loss recovery and probes. The recovery driver reuses Warp RTT and loss kernels for all three packet number spaces and applies NewReno congestion control by default.
 
 The low-level recovery driver also supports the Vesper BBRv3 controller.

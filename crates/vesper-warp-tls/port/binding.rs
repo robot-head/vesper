@@ -2779,6 +2779,95 @@ impl<'a> FlightReaderRef<'a> {
     }
 }
 
+/// Owned handle of a Vesper `LaunchQueue` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_warp_tls_LaunchQueue_drop`.
+pub struct LaunchQueue {
+    words: [u64; 20],
+}
+
+impl LaunchQueue {
+    /// # Safety
+    /// `words` must hold a `LaunchQueue` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 20];
+        owned.copy_from_slice(&words[..20]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> LaunchQueueRef<'_> {
+        LaunchQueueRef { words: &self.words }
+    }
+}
+
+impl Drop for LaunchQueue {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_warp_tls_LaunchQueue_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for LaunchQueue {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("LaunchQueue { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for LaunchQueue {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for LaunchQueue {}
+
+/// A borrowed view of a Vesper `LaunchQueue` value, read in place.
+#[derive(Clone, Copy)]
+pub struct LaunchQueueRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> LaunchQueueRef<'a> {
+    pub fn table(&self) -> vesper__warp_2tls__listener__ListenerRef<'a> {
+        let w: &'a [u64] = self.words;
+        vesper__warp_2tls__listener__ListenerRef { words: &w[0..11] }
+    }
+    pub fn held(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[11]) }
+    }
+    pub fn local(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[12]) }
+    }
+    pub fn capacity(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[13..])
+    }
+    pub fn used(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[14..])
+    }
+    pub fn reserved(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[15..])
+    }
+    pub fn released(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[16..])
+    }
+    pub fn abandoned(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[17..])
+    }
+    pub fn refused(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[18..])
+    }
+    pub fn deferred_acks(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[19..])
+    }
+}
+
 /// Owned handle of a Vesper `Preferences` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_warp_tls_Preferences_drop`.
 pub struct Preferences {
@@ -2932,15 +3021,15 @@ impl<'a> QuicTlsRef<'a> {
 /// Owned handle of a Vesper `RawPath` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_warp_tls_RawPath_drop`.
 pub struct RawPath {
-    words: [u64; 232],
+    words: [u64; 235],
 }
 
 impl RawPath {
     /// # Safety
     /// `words` must hold a `RawPath` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 232];
-        owned.copy_from_slice(&words[..232]);
+        let mut owned = [0u64; 235];
+        owned.copy_from_slice(&words[..235]);
         Self { words: owned }
     }
 
@@ -2976,45 +3065,49 @@ pub struct RawPathRef<'a> {
 }
 
 impl<'a> RawPathRef<'a> {
+    pub fn owner(&self) -> Option<ListenerSlot> {
+        let w: &'a [u64] = self.words;
+        <Option<ListenerSlot> as Abi>::get(&w[0..])
+    }
     pub fn path(&self) -> vesper__warp_2tls__mux__MuxRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__warp_2tls__mux__MuxRef { words: &w[0..213] }
+        vesper__warp_2tls__mux__MuxRef { words: &w[3..216] }
     }
     pub fn responder(&self) -> Responder {
         let w: &'a [u64] = self.words;
-        <Responder as Abi>::get(&w[213..])
+        <Responder as Abi>::get(&w[216..])
     }
     pub fn exponent(&self) -> u8 {
         let w: &'a [u64] = self.words;
-        <u8 as Abi>::get(&w[214..])
+        <u8 as Abi>::get(&w[217..])
     }
     pub fn update_interval(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[215..])
+        <u64 as Abi>::get(&w[218..])
     }
     pub fn previous_deadline(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[216..])
+        <u64 as Abi>::get(&w[219..])
     }
     pub fn report(&self) -> vesper__warp_2tls__raw__RawStats {
         let w: &'a [u64] = self.words;
-        <vesper__warp_2tls__raw__RawStats as Abi>::get(&w[217..])
+        <vesper__warp_2tls__raw__RawStats as Abi>::get(&w[220..])
     }
     pub fn queue(&self) -> vesper_port_abi::SeqRef<'a, vesper__warp_2tls__raw__Pending> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[228]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[231]) }
     }
     pub fn head(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[229..])
+        <u64 as Abi>::get(&w[232..])
     }
     pub fn queued(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[230..])
+        <u64 as Abi>::get(&w[233..])
     }
     pub fn payload(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[231]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[234]) }
     }
 }
 
@@ -5524,6 +5617,72 @@ unsafe fn encode_flight_reader(tree: &FlightReaderTree, w: &mut [u64]) {
     Abi::put(&tree.failed, &mut w[12..]);
 }
 
+/// An owned Rust tree of a Vesper `LaunchQueue` value (export ABI v4): `LaunchQueue::encode`
+/// builds the Vesper value from it once, and `LaunchQueueRef::decode` reads one back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LaunchQueueTree {
+    pub table: vesper__warp_2tls__listener__ListenerTree,
+    pub held: Vec<u64>,
+    pub local: Vec<u8>,
+    pub capacity: u64,
+    pub used: u64,
+    pub reserved: u64,
+    pub released: u64,
+    pub abandoned: u64,
+    pub refused: u64,
+    pub deferred_acks: u64,
+}
+
+impl LaunchQueueRef<'_> {
+    /// Copies the value into an owned Rust tree (export ABI v4).
+    pub fn decode(&self) -> LaunchQueueTree {
+        LaunchQueueTree {
+            table: self.table().decode(),
+            held: self.held().to_vec(),
+            local: self.local().to_vec(),
+            capacity: self.capacity(),
+            used: self.used(),
+            reserved: self.reserved(),
+            released: self.released(),
+            abandoned: self.abandoned(),
+            refused: self.refused(),
+            deferred_acks: self.deferred_acks(),
+        }
+    }
+}
+
+impl LaunchQueue {
+    /// Builds the Vesper value of `tree` once, in this library's allocations
+    /// (export ABI v4). Dropping the handle frees them.
+    pub fn encode(tree: &LaunchQueueTree) -> Self {
+        let mut words = [0u64; 20];
+        // SAFETY: `words` is the value's size, and every allocation the
+        // encoder makes belongs to this library and passes to the value.
+        unsafe { encode_launch_queue(tree, &mut words) };
+        Self { words }
+    }
+
+    /// Copies the value into an owned Rust tree (export ABI v4).
+    pub fn decode(&self) -> LaunchQueueTree {
+        self.as_ref().decode()
+    }
+}
+
+/// # Safety
+/// `w` holds 20 zeroed words; the value written there owns what it allocates.
+unsafe fn encode_launch_queue(tree: &LaunchQueueTree, w: &mut [u64]) {
+    unsafe { encode_vesper__warp_2tls__listener___listener(&tree.table, &mut w[0..11]) };
+    w[11] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.held) };
+    w[12] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.local) };
+    Abi::put(&tree.capacity, &mut w[13..]);
+    Abi::put(&tree.used, &mut w[14..]);
+    Abi::put(&tree.reserved, &mut w[15..]);
+    Abi::put(&tree.released, &mut w[16..]);
+    Abi::put(&tree.abandoned, &mut w[17..]);
+    Abi::put(&tree.refused, &mut w[18..]);
+    Abi::put(&tree.deferred_acks, &mut w[19..]);
+}
+
 /// An owned Rust tree of a Vesper `Preferences` value (export ABI v4): `Preferences::encode`
 /// builds the Vesper value from it once, and `PreferencesRef::decode` reads one back.
 #[derive(Clone, Debug, PartialEq)]
@@ -5639,6 +5798,7 @@ unsafe fn encode_quic_tls(tree: &QuicTlsTree, w: &mut [u64]) {
 /// builds the Vesper value from it once, and `RawPathRef::decode` reads one back.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RawPathTree {
+    pub owner: Option<ListenerSlot>,
     pub path: vesper__warp_2tls__mux__MuxTree,
     pub responder: Responder,
     pub exponent: u8,
@@ -5655,6 +5815,7 @@ impl RawPathRef<'_> {
     /// Copies the value into an owned Rust tree (export ABI v4).
     pub fn decode(&self) -> RawPathTree {
         RawPathTree {
+            owner: self.owner(),
             path: self.path().decode(),
             responder: self.responder(),
             exponent: self.exponent(),
@@ -5673,7 +5834,7 @@ impl RawPath {
     /// Builds the Vesper value of `tree` once, in this library's allocations
     /// (export ABI v4). Dropping the handle frees them.
     pub fn encode(tree: &RawPathTree) -> Self {
-        let mut words = [0u64; 232];
+        let mut words = [0u64; 235];
         // SAFETY: `words` is the value's size, and every allocation the
         // encoder makes belongs to this library and passes to the value.
         unsafe { encode_raw_path(tree, &mut words) };
@@ -5687,18 +5848,19 @@ impl RawPath {
 }
 
 /// # Safety
-/// `w` holds 232 zeroed words; the value written there owns what it allocates.
+/// `w` holds 235 zeroed words; the value written there owns what it allocates.
 unsafe fn encode_raw_path(tree: &RawPathTree, w: &mut [u64]) {
-    unsafe { encode_vesper__warp_2tls__mux___mux(&tree.path, &mut w[0..213]) };
-    Abi::put(&tree.responder, &mut w[213..]);
-    Abi::put(&tree.exponent, &mut w[214..]);
-    Abi::put(&tree.update_interval, &mut w[215..]);
-    Abi::put(&tree.previous_deadline, &mut w[216..]);
-    Abi::put(&tree.report, &mut w[217..]);
-    w[228] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.queue) };
-    Abi::put(&tree.head, &mut w[229..]);
-    Abi::put(&tree.queued, &mut w[230..]);
-    w[231] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.payload) };
+    Abi::put(&tree.owner, &mut w[0..]);
+    unsafe { encode_vesper__warp_2tls__mux___mux(&tree.path, &mut w[3..216]) };
+    Abi::put(&tree.responder, &mut w[216..]);
+    Abi::put(&tree.exponent, &mut w[217..]);
+    Abi::put(&tree.update_interval, &mut w[218..]);
+    Abi::put(&tree.previous_deadline, &mut w[219..]);
+    Abi::put(&tree.report, &mut w[220..]);
+    w[231] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.queue) };
+    Abi::put(&tree.head, &mut w[232..]);
+    Abi::put(&tree.queued, &mut w[233..]);
+    w[234] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.payload) };
 }
 
 /// An owned Rust tree of a Vesper `Reassembler` value (export ABI v4): `Reassembler::encode`
@@ -10143,6 +10305,7 @@ unsafe extern "C" {
     fn vesper_warp_tls_live_allocations() -> i64;
     fn vesper_warp_tls_box_new(size: i64) -> i64;
     fn vesper_warp_tls_FlightReader_drop(value: *mut u64) -> i64;
+    fn vesper_warp_tls_LaunchQueue_drop(value: *mut u64) -> i64;
     fn vesper_warp_tls_Preferences_drop(value: *mut u64) -> i64;
     fn vesper_warp_tls_QuicTls_drop(value: *mut u64) -> i64;
     fn vesper_warp_tls_RawPath_drop(value: *mut u64) -> i64;
@@ -10229,6 +10392,16 @@ unsafe extern "C" {
     fn vesper_warp_tls_flight_reader_receive(reader: *mut u64, offset: i64, data: *mut u64, output: *mut u64, fail: *mut u64) -> i64;
     fn vesper_warp_tls_handshake_message_len(stream: *mut u64, offset: i64, fail: *mut u64) -> i64;
     fn vesper_warp_tls_initial_keys(result: *mut u64, dcid: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_warp_tls_launch_deadline(q: *mut u64) -> i64;
+    fn vesper_warp_tls_launch_dispatch(result: *mut u64, q: *mut u64, packet: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_warp_tls_launch_new(result: *mut u64, slots: i64, cid_len: i64, capacity: i64, fail: *mut u64) -> i64;
+    fn vesper_warp_tls_launch_offer(q: *mut u64, owner: *mut u64, raw: *mut u64, stream_id: i64, offset: i64, fin: i64, data: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_warp_tls_launch_open(result: *mut u64, q: *mut u64, owner: *mut u64, raw: *mut u64, keys: *mut u64, packet: *mut u64, now_ns: i64, fail: *mut u64) -> i64;
+    fn vesper_warp_tls_launch_poll(result: *mut u64, q: *mut u64, now_ns: i64, fail: *mut u64) -> i64;
+    fn vesper_warp_tls_launch_register(result: *mut u64, q: *mut u64, raw: *mut u64, local: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_warp_tls_launch_release(q: *mut u64, owner: *mut u64, raw: *mut u64) -> i64;
+    fn vesper_warp_tls_launch_reply(q: *mut u64, owner: *mut u64, raw: *mut u64, frames: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_warp_tls_launch_send(q: *mut u64, owner: *mut u64, raw: *mut u64, keys: *mut u64, dcid: *mut u64, now_ns: i64, dst: *mut u64, fail: *mut u64) -> i64;
     fn vesper_warp_tls_listener_arm(t: *mut u64, owner: *mut u64, deadline_ns: i64, ready: i64, fail: *mut u64) -> i64;
     fn vesper_warp_tls_listener_deadline(t: *mut u64) -> i64;
     fn vesper_warp_tls_listener_dispatch(result: *mut u64, t: *mut u64, datagram: *mut u64, fail: *mut u64) -> i64;
@@ -11473,6 +11646,193 @@ pub fn initial_keys(dcid: &[u8]) -> Result<vesper__warp_2tls__schedule__TrafficK
         1 => Err(InitialKeysError::vesper__warp_2crypto__WcErr(<vesper__warp_2crypto__WcErr as Abi>::get(&fail[1..]))),
         2 => Err(InitialKeysError::vesper__crypto__CryptoError(<vesper__crypto__CryptoError as Abi>::get(&fail[1..]))),
         status => panic!("invalid failure status {status} from vesper_warp_tls_initial_keys"),
+    }
+}
+
+/// Calls `launch_deadline` of the Vesper library `warp_tls` (`vesper_warp_tls_launch_deadline`).
+pub fn launch_deadline(q: &LaunchQueue) -> u64 {
+    // SAFETY: `vesper_warp_tls_launch_deadline` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_tls_launch_deadline(q.words.as_ptr().cast_mut()) };
+    raw as u64
+}
+
+/// Calls `launch_dispatch` of the Vesper library `warp_tls` (`vesper_warp_tls_launch_dispatch`).
+pub fn launch_dispatch(q: &LaunchQueue, packet: &[u8]) -> Result<repr::vesper__warp_2tls__listener__Dispatch, vesper__warp__HdrErr> {
+    let mut result = [0u64; 10];
+    let mut fail = [0u64; 5];
+    // SAFETY: `vesper_warp_tls_launch_dispatch` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(packet, |view_packet| unsafe { vesper_warp_tls_launch_dispatch(result.as_mut_ptr(), q.words.as_ptr().cast_mut(), view_packet, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(vesper_port_abi::mirror_from_words::<repr::vesper__warp_2tls__listener__Dispatch>(&result[0..])),
+        1 => Err(<vesper__warp__HdrErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_warp_tls_launch_dispatch"),
+    }
+}
+
+/// Calls `launch_new` of the Vesper library `warp_tls` (`vesper_warp_tls_launch_new`).
+pub fn launch_new(slots: u64, cid_len: u64, capacity: u64) -> Result<LaunchQueue, vesper__warp_2tls__listener__ListenerError> {
+    let mut result = [0u64; 20];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_warp_tls_launch_new` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_tls_launch_new(result.as_mut_ptr(), slots as i64, cid_len as i64, capacity as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(unsafe { LaunchQueue::from_words(&result[0..]) }),
+        1 => Err(<vesper__warp_2tls__listener__ListenerError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_warp_tls_launch_new"),
+    }
+}
+
+/// The errors `launch_offer` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LaunchOfferError {
+    vesper__warp_2tls__listener__ListenerError(vesper__warp_2tls__listener__ListenerError),
+    vesper__warp__FrameErr(vesper__warp__FrameErr),
+}
+
+/// Calls `launch_offer` of the Vesper library `warp_tls` (`vesper_warp_tls_launch_offer`).
+pub fn launch_offer(q: &mut LaunchQueue, owner: &repr::ListenerSlot, raw: &mut RawPath, stream_id: u64, offset: u64, fin: bool, data: &[u8]) -> Result<bool, LaunchOfferError> {
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_warp_tls_launch_offer` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw_ = vesper_port_abi::with_slice(data, |view_data| unsafe { vesper_warp_tls_launch_offer(q.words.as_mut_ptr(), (owner as *const repr::ListenerSlot).cast_mut().cast::<u64>(), raw.words.as_mut_ptr(), stream_id as i64, offset as i64, fin as i64, view_data, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(raw_ != 0),
+        1 => Err(LaunchOfferError::vesper__warp_2tls__listener__ListenerError(<vesper__warp_2tls__listener__ListenerError as Abi>::get(&fail[1..]))),
+        2 => Err(LaunchOfferError::vesper__warp__FrameErr(<vesper__warp__FrameErr as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_warp_tls_launch_offer"),
+    }
+}
+
+/// The errors `launch_open` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LaunchOpenError {
+    vesper__crypto__CryptoError(vesper__crypto__CryptoError),
+    vesper__warp_2crypto__WcErr(vesper__warp_2crypto__WcErr),
+    vesper__warp__HdrErr(vesper__warp__HdrErr),
+    vesper__warp_2tls__space__SpaceError(vesper__warp_2tls__space__SpaceError),
+    vesper__warp__FrameErr(vesper__warp__FrameErr),
+    vesper__warp_2tls__recovery__RecoveryError(vesper__warp_2tls__recovery__RecoveryError),
+    vesper__warp_2tls__listener__ListenerError(vesper__warp_2tls__listener__ListenerError),
+}
+
+/// Calls `launch_open` of the Vesper library `warp_tls` (`vesper_warp_tls_launch_open`).
+pub fn launch_open(q: &mut LaunchQueue, owner: &repr::ListenerSlot, raw: &mut RawPath, keys: &mut vesper__warp_2tls__update__OneRtt, packet: &mut [u8], now_ns: u64) -> Result<repr::vesper__warp_2crypto__Opened, LaunchOpenError> {
+    let mut result = [0u64; 4];
+    let mut fail = [0u64; 6];
+    // SAFETY: `vesper_warp_tls_launch_open` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw_ = vesper_port_abi::with_slice_mut(packet, |view_packet| unsafe { vesper_warp_tls_launch_open(result.as_mut_ptr(), q.words.as_mut_ptr(), (owner as *const repr::ListenerSlot).cast_mut().cast::<u64>(), raw.words.as_mut_ptr(), keys.words.as_mut_ptr(), view_packet, now_ns as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(vesper_port_abi::mirror_from_words::<repr::vesper__warp_2crypto__Opened>(&result[0..])),
+        1 => Err(LaunchOpenError::vesper__crypto__CryptoError(<vesper__crypto__CryptoError as Abi>::get(&fail[1..]))),
+        2 => Err(LaunchOpenError::vesper__warp_2crypto__WcErr(<vesper__warp_2crypto__WcErr as Abi>::get(&fail[1..]))),
+        3 => Err(LaunchOpenError::vesper__warp__HdrErr(<vesper__warp__HdrErr as Abi>::get(&fail[1..]))),
+        4 => Err(LaunchOpenError::vesper__warp_2tls__space__SpaceError(<vesper__warp_2tls__space__SpaceError as Abi>::get(&fail[1..]))),
+        5 => Err(LaunchOpenError::vesper__warp__FrameErr(<vesper__warp__FrameErr as Abi>::get(&fail[1..]))),
+        6 => Err(LaunchOpenError::vesper__warp_2tls__recovery__RecoveryError(<vesper__warp_2tls__recovery__RecoveryError as Abi>::get(&fail[1..]))),
+        7 => Err(LaunchOpenError::vesper__warp_2tls__listener__ListenerError(<vesper__warp_2tls__listener__ListenerError as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_warp_tls_launch_open"),
+    }
+}
+
+/// Calls `launch_poll` of the Vesper library `warp_tls` (`vesper_warp_tls_launch_poll`).
+pub fn launch_poll(q: &mut LaunchQueue, now_ns: u64) -> Result<vesper_port_abi::OptionMirror<repr::ListenerWork>, vesper__warp_2tls__listener__ListenerError> {
+    let mut result = [0u64; 5];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_warp_tls_launch_poll` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_warp_tls_launch_poll(result.as_mut_ptr(), q.words.as_mut_ptr(), now_ns as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(vesper_port_abi::mirror_from_words::<vesper_port_abi::OptionMirror<repr::ListenerWork>>(&result[0..])),
+        1 => Err(<vesper__warp_2tls__listener__ListenerError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_warp_tls_launch_poll"),
+    }
+}
+
+/// Calls `launch_register` of the Vesper library `warp_tls` (`vesper_warp_tls_launch_register`).
+pub fn launch_register(q: &mut LaunchQueue, raw: &mut RawPath, local: &[u8]) -> Result<repr::ListenerSlot, vesper__warp_2tls__listener__ListenerError> {
+    let mut result = [0u64; 2];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_warp_tls_launch_register` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw_ = vesper_port_abi::with_slice(local, |view_local| unsafe { vesper_warp_tls_launch_register(result.as_mut_ptr(), q.words.as_mut_ptr(), raw.words.as_mut_ptr(), view_local, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(vesper_port_abi::mirror_from_words::<repr::ListenerSlot>(&result[0..])),
+        1 => Err(<vesper__warp_2tls__listener__ListenerError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_warp_tls_launch_register"),
+    }
+}
+
+/// Calls `launch_release` of the Vesper library `warp_tls` (`vesper_warp_tls_launch_release`).
+pub fn launch_release(q: &mut LaunchQueue, owner: &repr::ListenerSlot, raw: &mut RawPath) -> bool {
+    // SAFETY: `vesper_warp_tls_launch_release` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw_ = unsafe { vesper_warp_tls_launch_release(q.words.as_mut_ptr(), (owner as *const repr::ListenerSlot).cast_mut().cast::<u64>(), raw.words.as_mut_ptr()) };
+    raw_ != 0
+}
+
+/// The errors `launch_reply` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LaunchReplyError {
+    vesper__warp_2tls__listener__ListenerError(vesper__warp_2tls__listener__ListenerError),
+    vesper__warp__FrameErr(vesper__warp__FrameErr),
+}
+
+/// Calls `launch_reply` of the Vesper library `warp_tls` (`vesper_warp_tls_launch_reply`).
+pub fn launch_reply(q: &mut LaunchQueue, owner: &repr::ListenerSlot, raw: &mut RawPath, frames: &[u8]) -> Result<bool, LaunchReplyError> {
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_warp_tls_launch_reply` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw_ = vesper_port_abi::with_slice(frames, |view_frames| unsafe { vesper_warp_tls_launch_reply(q.words.as_mut_ptr(), (owner as *const repr::ListenerSlot).cast_mut().cast::<u64>(), raw.words.as_mut_ptr(), view_frames, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(raw_ != 0),
+        1 => Err(LaunchReplyError::vesper__warp_2tls__listener__ListenerError(<vesper__warp_2tls__listener__ListenerError as Abi>::get(&fail[1..]))),
+        2 => Err(LaunchReplyError::vesper__warp__FrameErr(<vesper__warp__FrameErr as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_warp_tls_launch_reply"),
+    }
+}
+
+/// The errors `launch_send` can raise, in status order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LaunchSendError {
+    vesper__crypto__CryptoError(vesper__crypto__CryptoError),
+    vesper__warp_2crypto__WcErr(vesper__warp_2crypto__WcErr),
+    vesper__warp_2tls__listener__ListenerError(vesper__warp_2tls__listener__ListenerError),
+    vesper__warp__FrameErr(vesper__warp__FrameErr),
+    vesper__warp__HdrErr(vesper__warp__HdrErr),
+    vesper__warp__AckErr(vesper__warp__AckErr),
+    vesper__warp_2tls__recovery__RecoveryError(vesper__warp_2tls__recovery__RecoveryError),
+}
+
+/// Calls `launch_send` of the Vesper library `warp_tls` (`vesper_warp_tls_launch_send`).
+pub fn launch_send(q: &mut LaunchQueue, owner: &repr::ListenerSlot, raw: &mut RawPath, keys: &mut vesper__warp_2tls__update__OneRtt, dcid: &[u8], now_ns: u64, dst: &mut [u8]) -> Result<u64, LaunchSendError> {
+    let mut fail = [0u64; 5];
+    // SAFETY: `vesper_warp_tls_launch_send` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw_ = vesper_port_abi::with_slice(dcid, |view_dcid| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_warp_tls_launch_send(q.words.as_mut_ptr(), (owner as *const repr::ListenerSlot).cast_mut().cast::<u64>(), raw.words.as_mut_ptr(), keys.words.as_mut_ptr(), view_dcid, now_ns as i64, view_dst, fail.as_mut_ptr()) }));
+    match fail[0] {
+        0 => Ok(raw_ as u64),
+        1 => Err(LaunchSendError::vesper__crypto__CryptoError(<vesper__crypto__CryptoError as Abi>::get(&fail[1..]))),
+        2 => Err(LaunchSendError::vesper__warp_2crypto__WcErr(<vesper__warp_2crypto__WcErr as Abi>::get(&fail[1..]))),
+        3 => Err(LaunchSendError::vesper__warp_2tls__listener__ListenerError(<vesper__warp_2tls__listener__ListenerError as Abi>::get(&fail[1..]))),
+        4 => Err(LaunchSendError::vesper__warp__FrameErr(<vesper__warp__FrameErr as Abi>::get(&fail[1..]))),
+        5 => Err(LaunchSendError::vesper__warp__HdrErr(<vesper__warp__HdrErr as Abi>::get(&fail[1..]))),
+        6 => Err(LaunchSendError::vesper__warp__AckErr(<vesper__warp__AckErr as Abi>::get(&fail[1..]))),
+        7 => Err(LaunchSendError::vesper__warp_2tls__recovery__RecoveryError(<vesper__warp_2tls__recovery__RecoveryError as Abi>::get(&fail[1..]))),
+        status => panic!("invalid failure status {status} from vesper_warp_tls_launch_send"),
     }
 }
 
@@ -12973,7 +13333,7 @@ pub enum RawNewError {
 
 /// Calls `raw_new` of the Vesper library `warp_tls` (`vesper_warp_tls_raw_new`).
 pub fn raw_new(responder: Responder, mtu: u64, peer_delay_ns: u64, peer_exponent: u8, local_exponent: u8, initial_rtt_ns: u64, history: u64, capacity: u64, max_lead_ns: u64, now_ns: u64) -> Result<RawPath, RawNewError> {
-    let mut result = [0u64; 232];
+    let mut result = [0u64; 235];
     let mut arg_responder = [0u64; <Responder as Abi>::WORDS];
     Abi::put(&responder, &mut arg_responder);
     let mut fail = [0u64; 6];

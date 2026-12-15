@@ -631,6 +631,114 @@ fn raw_key_updates_require_an_ack_and_retire_on_idle_timeout() {
 }
 
 #[test]
+fn shared_launch_queue_orders_owners_defers_acks_and_reclaims_stale_slots() {
+    const SLOTS: u64 = 2;
+    const CAPACITY: u64 = 2;
+    const OTHER: &[u8] = b"peer";
+    const DATA: &[u8] = &[7; 1_000];
+    const NEXT: u64 = DATA.len() as u64;
+    let width = CLIENT_SCID.len() as u64;
+    assert_eq!(width, OTHER.len() as u64);
+    assert!(port::launch_new(SLOTS, width, 0).is_err());
+    let mut q = port::launch_new(SLOTS, width, CAPACITY).unwrap();
+    let (mut client, mut server, _) = connected_keys();
+    let mut tx = raw(port::Responder::Discard);
+    let mut rx = raw(port::Responder::Echo);
+    let a = port::launch_register(&mut q, &mut tx, CLIENT_SCID).unwrap();
+    let b = port::launch_register(&mut q, &mut rx, OTHER).unwrap();
+    assert!(port::launch_offer(&mut q, &a, &mut tx, STREAM_ID, 0, false, DATA).unwrap());
+    assert!(port::launch_offer(&mut q, &b, &mut rx, STREAM_ID, 0, false, DATA).unwrap());
+    assert!(!port::launch_offer(&mut q, &a, &mut tx, STREAM_ID, NEXT, true, DATA).unwrap());
+    assert_eq!(tx.as_ref().queued(), 1);
+    assert_eq!(q.as_ref().used(), CAPACITY);
+    let first = port::launch_poll(&mut q, 0).unwrap().get().unwrap();
+    assert_eq!(first.owner, a);
+    let mut packet = [0; MIN_INITIAL];
+    let len = port::launch_send(&mut q, &a, &mut tx, &mut client, OTHER, 0, &mut packet).unwrap();
+    assert!(len > 0);
+    assert!(port::launch_offer(&mut q, &a, &mut tx, STREAM_ID, NEXT, true, DATA).unwrap());
+    let input = &mut packet[..len as usize];
+    assert_eq!(port::launch_dispatch(&q, input).unwrap().owner, b);
+    assert!(port::launch_open(&mut q, &a, &mut tx, &mut client, input, 1).is_err());
+    port::launch_open(&mut q, &b, &mut rx, &mut server, input, 1).unwrap();
+    assert_eq!(rx.as_ref().report().refused_replies, 1);
+    assert_eq!(rx.as_ref().queued(), 1);
+    let second = port::launch_poll(&mut q, 1).unwrap().get().unwrap();
+    assert_eq!(second.owner, b);
+    let len = port::launch_send(
+        &mut q,
+        &b,
+        &mut rx,
+        &mut server,
+        CLIENT_SCID,
+        1,
+        &mut packet,
+    )
+    .unwrap();
+    assert!(len > 0);
+    assert!(port::launch_offer(&mut q, &b, &mut rx, STREAM_ID, NEXT, true, DATA).unwrap());
+    port::launch_open(
+        &mut q,
+        &a,
+        &mut tx,
+        &mut client,
+        &mut packet[..len as usize],
+        2,
+    )
+    .unwrap();
+    assert_eq!(tx.as_ref().report().acked, 1);
+    assert_eq!(
+        port::launch_poll(&mut q, 2).unwrap().get().unwrap().owner,
+        a
+    );
+    let due = port::raw_stats(&tx, 2).get().unwrap().next_edt_ns;
+    assert!(due > 2);
+    assert_eq!(
+        port::launch_send(&mut q, &a, &mut tx, &mut client, OTHER, 2, &mut packet).unwrap(),
+        0
+    );
+    assert_eq!(q.as_ref().deferred_acks(), 1);
+    assert_eq!(q.as_ref().used(), CAPACITY);
+    assert!(port::launch_release(&mut q, &b, &mut rx));
+    assert_eq!(port::launch_deadline(&q), due);
+    assert!(port::launch_poll(&mut q, due - 1).unwrap().get().is_none());
+    let expired = port::launch_poll(&mut q, due).unwrap().get().unwrap();
+    assert!(expired.timeout.get());
+    assert_eq!(expired.owner, a);
+    port::raw_timeout(&mut tx, &mut client, due).unwrap();
+    let len = port::launch_send(&mut q, &a, &mut tx, &mut client, OTHER, due, &mut packet).unwrap();
+    assert!(len > 0);
+    port::raw_open(
+        &mut rx,
+        &mut server,
+        &mut packet[..len as usize],
+        OTHER,
+        due + 1,
+    )
+    .unwrap();
+    assert_eq!(rx.as_ref().report().acked, 1);
+    assert_eq!(q.as_ref().used(), 0);
+    assert_eq!(q.as_ref().refused(), 2);
+    assert_eq!(q.as_ref().abandoned(), 1);
+    assert_eq!(
+        q.as_ref().reserved(),
+        q.as_ref().abandoned() + q.as_ref().released()
+    );
+    assert!(port::launch_poll(&mut q, due - 1).is_err());
+    assert!(port::launch_release(&mut q, &a, &mut tx));
+    assert_eq!(port::launch_deadline(&q), u64::MAX);
+    let mut fresh = raw(port::Responder::Discard);
+    let replacement = port::launch_register(&mut q, &mut fresh, CLIENT_SCID).unwrap();
+    assert_eq!(a.index, replacement.index);
+    assert_ne!(a.epoch, replacement.epoch);
+    assert!(port::launch_offer(&mut q, &a, &mut fresh, STREAM_ID, 0, false, DATA).is_err());
+    assert!(!port::launch_release(&mut q, &a, &mut fresh));
+    assert!(port::launch_release(&mut q, &replacement, &mut fresh));
+    port::close_data_keys(&mut client);
+    port::close_data_keys(&mut server);
+}
+
+#[test]
 fn raw_bulk_stream_obeys_bbr_and_backpressures_a_full_queue() {
     const CHUNKS: u64 = 300;
     const DATA: &[u8] = &[7; 1_000];
