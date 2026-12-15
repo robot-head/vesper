@@ -263,8 +263,10 @@ LOOM_CRATES = {
             name = "channel_package",
             directory = "vesper/channel",
             deps = [
+                "//crates/vesper-flux:auth_package",
                 "//crates/vesper-flux:pulse_package",
                 "//crates/vesper-flux:tls_package",
+                "//crates/vesper-flux:wire_package",
             ],
         ),
         struct(
