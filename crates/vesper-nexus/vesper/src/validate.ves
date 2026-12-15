@@ -67,7 +67,8 @@ pub fn append_callbacks(
     in bytes: Slice[u8],
     in guest: Module,
     in aliases: Slice[u64],
-    inout owner.{functions, locals, types, type_values, globals}: Module,
+    private_base: u64,
+    inout owner.{functions, locals, types, type_values, globals, tables}: Module,
     inout program: Program
 ) eff [Fail[u64]] {
     let first = owner.functions.len();
@@ -79,6 +80,17 @@ pub fn append_callbacks(
     require(offset +% code.code.len() <= MAX_OPS);
     let mut callbacks = ChunkSeq::new[Function]();
     let mut imported = ChunkSeq::new[u64]();
+    let mut table_slots = ChunkSeq::new[u64]();
+    let mut next = owner.tables.len();
+    for i in 0..guest.tables.len() {
+        let t = table_at(in guest.tables.as_slice(), i);
+        if t.owner == NO_START {
+            table_slots.push(next);
+            next = next +% 1;
+        } else {
+            table_slots.push(t.owner);
+        }
+    }
     let mapped = type_map(
         in guest.types.as_slice(),
         in guest.type_values.as_slice(),
@@ -118,12 +130,38 @@ pub fn append_callbacks(
             inst.arg = inst.arg +% first;
         } else if op == GLOBAL_GET || op == GLOBAL_SET {
             inst.arg = attached_global(inst.arg, guest.globals.len(), owner.globals.len());
+        } else if is_memory(op) || op == MEM_SIZE {
+            if private_base != NO_START {
+                // Reserve zero for the owner's external memory image.
+                // Fixed-size member memories live in the storage arena.
+                inst.height = private_base +% 1;
+                inst.carry = guest.storage_exports.initial;
+                inst.end = if inst.end > guest.storage_exports.limit {
+                    NO_START
+                } else {
+                    0
+                };
+            }
+        } else if (private_base != NO_START && op == MEM_GROW)
+            || (op == MISC_PREFIX && inst.arg < TABLE_INIT)
+            || (op == SIMD && (inst.height == V128_LOAD || inst.height == V128_STORE))
+        {
+            Fail::raise(LINK_ERROR);
         } else if op == CALL_INDIRECT || op == RETURN_CALL_INDIRECT {
             let kind = mapped.try_get(inst.arg).unwrap_or(NO_START);
             if kind == NO_START {
                 Fail::raise(LINK_ERROR);
             }
             inst.arg = kind;
+            inst.height = table_slots.try_get(inst.height).unwrap_or(NO_START);
+        } else if op == TABLE_GET
+            || op == TABLE_SET
+            || (op == MISC_PREFIX && inst.arg >= TABLE_COPY && inst.arg <= TABLE_FILL)
+        {
+            inst.height = table_slots.try_get(inst.height).unwrap_or(NO_START);
+            if op == MISC_PREFIX && inst.arg == TABLE_COPY {
+                inst.end = table_slots.try_get(inst.end).unwrap_or(NO_START);
+            }
         } else if op == RESUME
             || op == SUSPEND
             || op == CONT_NEW
@@ -410,6 +448,7 @@ pub fn link_program(
             in bytes,
             in extra.module,
             in no_imports.as_slice(),
+            NO_START,
             inout module,
             inout program
         );
