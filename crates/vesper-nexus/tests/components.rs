@@ -200,6 +200,64 @@ mod reusable {
         assert_eq!(wasm_register_component(&mut hosts.port, &bytes), Ok(1));
     }
 
+    const MULTI_EXPORT: &str = r#"(component
+        (core module $m
+            (global $sum (mut i64) (i64.const 0))
+            (func (export "step") (param i32 i64) (result i64)
+                (global.set $sum (i64.add (global.get $sum) (local.get 1)))
+                (global.get $sum))
+            (func (export "other") (param i32 i64) (result i64)
+                (i64.const 99))
+            (func (export "ping"))
+            (func (export "float") (param f32 f64) (result f64) (local.get 1))
+            (func (export "check") (param i32) (result i32) (local.get 0)))
+        (core instance $i (instantiate $m))
+        (type $action (func (param "mode" u32) (param "value" u64) (result s64)))
+        (alias core export $i "step" (core func $step))
+        (alias core export $i "other" (core func $other))
+        (func $a (type $action) (canon lift (core func $step)))
+        (func $b (type $action) (canon lift (core func $other)))
+        (export "backup" (func $b))
+        (func (export "notify") (canon lift (core func $i "ping")))
+        (func (export "sample") (param "in-a" f32) (param "in-b" f64) (result f64)
+            (canon lift (core func $i "float")))
+        (export "run" (func $a) (func (type $action)))
+        (func (export "check") (param "value" u8) (result bool)
+            (canon lift (core func $i "check"))))"#;
+
+    #[test]
+    fn run_is_selected_by_name_across_lifts_and_export_aliases() {
+        for (binding, values) in [("$a", [3, 8]), ("$b", [99, 99])] {
+            let source = MULTI_EXPORT.replace(
+                r#"(export "run" (func $a)"#,
+                &format!(r#"(export "run" (func {binding})"#),
+            );
+            let mut hosts = Hosts::new(&source, 4);
+            let mut instance = hosts.instantiate(A, FUEL);
+            assert_eq!(hosts.run(&mut instance, scenario::HAPPY, 3), values[0]);
+            assert_eq!(hosts.run(&mut instance, scenario::HAPPY, 5), values[1]);
+            hosts.destroy(instance);
+        }
+    }
+
+    #[test]
+    fn invalid_unused_lifts_and_duplicate_exports_are_rejected() {
+        let engine = NexusEngine::new(NexusConfig::default()).unwrap();
+        for (before, after) in [
+            (r#"(export "notify")"#, r#"(export "backup")"#),
+            (r#"(param "in-b" f64)"#, r#"(param "in-a" f64)"#),
+            (r#"(param "in-a" f32)"#, r#"(param "in-a" f64)"#),
+            ("(result bool)", "(result u64)"),
+            (r#"(core func $i "float")"#, r#"(core func $i "missing")"#),
+            (r#"(core func $i "ping")"#, r#"(core func $i "other")"#),
+        ] {
+            let source = MULTI_EXPORT.replacen(before, after, 1);
+            let bytes = wat::parse_str(&source).unwrap();
+            assert!(engine.compile(&bytes).is_err(), "{source}");
+            assert!(wasm_host(&bytes, 4).is_err(), "{source}");
+        }
+    }
+
     #[test]
     fn freestanding_component_lifts_a_differently_named_core_export() {
         const GUEST: &str = r#"(component
