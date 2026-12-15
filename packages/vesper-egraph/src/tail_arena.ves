@@ -6,7 +6,7 @@ use self::arena::{
     WORK, ADDRESS, BUMP
 };
 use self::graph::{egraph_new};
-use self::extract::{extractor};
+use self::extract::{Extracted, extractor};
 
 const CURSOR: u32 = 2;
 const LIMIT: u32 = 3;
@@ -30,13 +30,19 @@ fn arena_arity() -> ChunkSeq[u8] {
     arity
 }
 
-pub fn fuse_tail_arena(in request: ArenaRequest) -> Option[ArenaBump] {
-    let (aligned, next, charged) = dispatch_arena(
+pub fn checked_proposal(
+    in request: ArenaRequest,
+    in search: fn(in ArenaRequest, in ArenaBump) -> Option[Extracted]
+) -> Option[ArenaBump] {
+    let (aligned, next, charged) = match dispatch_arena(
         request.cursor,
         request.bytes,
         request.limit,
         request.alignment
-    )?;
+    ) {
+        Some(words) => words,
+        None => return None,
+    };
     let candidate = ArenaBump {
         handler: request.handler,
         token: request.token,
@@ -47,6 +53,21 @@ pub fn fuse_tail_arena(in request: ArenaRequest) -> Option[ArenaBump] {
     if !check_arena_bump(in request, in candidate) {
         return None;
     }
+    let plan = match search(in request, in candidate) {
+        Some(found) => found,
+        None => return None,
+    };
+    decode_arena(
+        in request,
+        in plan.expr_op,
+        in plan.expr_data,
+        in plan.expr_child0,
+        in plan.expr_child1
+    )
+}
+
+// The solver proposes a plan. Only checked_proposal can admit it.
+pub fn search_arena(in request: ArenaRequest, in candidate: ArenaBump) -> Option[Extracted] {
     let arity = arena_arity();
     let mut graph = egraph_new(in arity);
     let cap = graph.add(CAPABILITY, wrapping_i64(request.handler), 0, 0);
@@ -64,11 +85,9 @@ pub fn fuse_tail_arena(in request: ArenaRequest) -> Option[ArenaBump] {
     if !plan.find_best(in graph, source) {
         return None;
     }
-    decode_arena(
-        in request,
-        in plan.expr_op,
-        in plan.expr_data,
-        in plan.expr_child0,
-        in plan.expr_child1
-    )
+    Some(plan)
+}
+
+pub fn fuse_tail_arena(in request: ArenaRequest) -> Option[ArenaBump] {
+    checked_proposal(in request, in |in r, in b| search_arena(in r, in b))
 }

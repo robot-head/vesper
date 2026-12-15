@@ -2,6 +2,32 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 optimizer proposals (#7802)
+
+**Owner review requested** for the evidence matrix, tracker and validation record.
+
+At `c847763be`, the chapter and bootstrap audits passed with 897 and 751
+claims. The draft PDF passed `qpdf --check` after locating QPDF on the
+local path. The initial combined draft command lacked QPDF. The next
+live chapter audit read a newer Forge proof after generating the previous
+extraction. Repeat against a frozen checkout of the same revision.
+
+The optimizer now supplies its emitted proposal closure to the checked
+entry. The closure checks dispatch results before search and decodes the
+actual returned expression. It can reject a plan even if the initial
+candidate fits. Lean 4.35.0 replayed all six new proofs over 7,546
+declarations in isolation. The audit found all required dependencies,
+no macro markers and only `propext`, `Classical.choice` and `Quot.sound`.
+The result holds for arbitrary returned plans. It does not prove that
+search always succeeds or that every backend lowers arbitrary programs
+correctly.
+
+```text
+env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- tail_arena
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
+aspect manuscript check-draft -- WASMTIME CLI.wasm LEAN TYPST PDF
+```
+
 ## Chapter 1 checked optimizer entry (#7802)
 
 **Owner review requested** for the evidence matrix and progress records.
@@ -34,6 +60,22 @@ aspect manuscript test
 aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
 ```
+
+## Chapter 1 Forge grant scan (#7802)
+
+**Owner review requested** for the discussion of grants, evidence matrix, gap 22 and this record.
+
+The manuscript extraction now includes the production `permitted` loop from `crates/vesper-forge/vesper/src/gate.ves` and its word reader. The Aspect checks compared original and optimized executable definitions and proof reports and rejected changed control flow, definitions and result types. The two local Stage 2 builds produced the same `ForgeExtracted.report` (SHA-256 `075c9dd7a021385a5f8fd84af8bb822c0e72a8b7ab269f5772c62a6462ca6248`). The proof connects all 18 executable equations to the fuel scan at arbitrary lengths and accounts for the complete table layout using unbounded offsets.
+
+The Forge kernel replay checked 615 constants for 15 theorems, with no macro markers and only `propext`, `Classical.choice` and `Quot.sound`. All 15 authority integration tests passed in an isolated Rust 1.100.0 test binary linked with the compiled Forge object. Reproduce with `cargo +1.100.0 test --locked -p vesper-forge --test authority` and `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`. The host's table construction, graph traversal and component import coverage still need proofs.
+
+## Chapter 1 typed quotation parents (#7802)
+
+**Owner review requested** for the quotation discussion, evidence matrix, gap 15 and this record.
+
+All ten `quote_cache` integration tests passed in an isolated Rust 1.100.0 test binary linked with freshly built Forge and Forge runner objects. Reproduce with `cargo +1.100.0 test --locked -p vesper-forge-runner --test quote_cache`. Rejections on both a miss and a hit prevented a nested call. An authorized hit permitted a child. A caller mismatch without inputs and a distinct import of identical text both failed before dispatch. Input identity now costs one pointer comparison per input.
+
+The composed Stage 2 CLI emitted identical optimized and unoptimized Lean. The Forge audit replayed 374 constants across three theorems without macro markers. `emitted_begin` depends on both `Vesper.fg_host_check_begin_expansion` and `Vesper.host_check_begin_expansion`, using only `propext`, `Classical.choice` and `Quot.sound`. The extraction resolves the utility import alias and checks the exported wrapper. The proof assumes accurate host status. The cross-tool authority boundary is still open.
 
 ## Chapter 1 aggregate resource accounting (#7802)
 

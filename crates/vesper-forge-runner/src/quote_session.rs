@@ -178,14 +178,12 @@ pub fn expand_fragment(
     {
         return Err(Error::InputSource);
     }
-    for input in &call.inputs {
-        budget
-            .charge_work(call.source.original_source().len())
-            .map_err(Error::Typed)?;
-        if input.original_source() != call.source.original_source() {
-            return Err(Error::InputSource);
-        }
-    }
+    budget
+        .charge_work(call.inputs.len())
+        .map_err(Error::Typed)?;
+    call.source
+        .validate_invocation(host, call.site, &call.inputs)
+        .map_err(|_| Error::InputSource)?;
     let expansion = host
         .begin_expr_expansion(call.binding.macro_def, call.site, call.inputs, budget)
         .map_err(Error::Typed)?;
@@ -218,6 +216,7 @@ pub fn expand_fragment(
             return Err(Error::Runner(error));
         }
     };
+    let id = expansion.id();
     let expanded = match adapter::finish_expr_outcome(
         host,
         expansion,
@@ -241,6 +240,7 @@ pub fn expand_fragment(
     ) {
         Ok(v) => v,
         Err(error) => {
+            host.reject_expr(id).map_err(|e| Error::Typed(e.into()))?;
             return Ok(FragmentOutcome {
                 execution,
                 verdict: Verdict::Rejected(Rejection::Body(error)),
@@ -249,7 +249,11 @@ pub fn expand_fragment(
     };
     let verdict = match check_authority(host.session(), body.into_fragment(), graph, policies) {
         Ok(v) => Verdict::Accepted(Box::new(v)),
-        Err(e) => Verdict::Rejected(Rejection::Authority(e)),
+        Err(e) => {
+            host.reject_expr(id)
+                .map_err(|error| Error::Typed(error.into()))?;
+            Verdict::Rejected(Rejection::Authority(e))
+        }
     };
     Ok(FragmentOutcome { execution, verdict })
 }
