@@ -324,6 +324,16 @@ the new Vesper fixture had no findings. A native compiler build on the
 older snapshot ended in SIGKILL during object generation. That attempt
 does not establish native self-hosting.
 
+## Chapter 1 Loom capability mask construction (#7802)
+
+**Owner review requested** for §11.2, the matrix, tracker and this record.
+
+The two marking, collection and clearing sequences in `solve.ves` are identical after substituting each caller's start, count and row base. Both now call `collect_excess`. The extraction takes that implementation and `id_at` and projects the four additional fields `ids`, `clist`, `work` and `mk`. The last becomes `marks` in the isolated unit because Lean reserves `L.mk` for the constructor. The extraction checks the declaration and all three references. Changing either call's declaration offsets, removing propagation, renaming a loop block or changing totality fails a control.
+
+Use the commands in the worklist entry below. With the same CLI, the optimized and unoptimized executable and reports agreed. The new generated module SHA-256 was `f918aa1bf6b3ab5f38467206630233bd6250acc45d40fb203d56a91948d2dd9a`. Focused kernel replay verified 69 roots, 1,015 constants and the registered dependencies with only `propext`, `Classical.choice` and `Quot.sound`. The standalone package probe now ran twelve tests and returned 0. The two new cases cover stale output with zero columns, nonidentity column order, repeated IDs, empty budgets, complete budgets and reuse of the mark array. Package checking and formatting passed. Stage 2 lint reported zero diagnostics with partial graph analysis.
+
+`packed_ceiling` derives the masks and the exact report from the supplied intervals. It assumes faithful selection of manifest and dependency intervals, an initially clear mark array, valid interned IDs and representable lengths. The reverse index, diagnostic consumers, executable correspondence and release coverage remain separate obligations.
+
 ## Chapter 1 Loom reverse-edge worklist (#7802)
 
 **Owner review requested** for §11.2, the evidence matrix, tracker and validation record.
@@ -2968,7 +2978,7 @@ are filters for the Cargo commands below.
 | 20 | Fiber and driver state | `callee_saved_registers_survive_interleaved_switches`, `kernel_cancellation_during_io_on_every_host_driver` |
 | 21 | Prediction tables | `bracket_predictions_agree_with_the_parser`, `prediction_replay_rejects_missing_closure_facts` |
 | 22 | Macro limits | `quotation_bindings_and_runtime_caps_limit_cached_and_fresh_runs`, `a_nested_component_cannot_widen_an_ancestor_mount_grant` |
-| 23 | Loom and export transport | `LoomCorrespondence.worklist_ceiling`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
+| 23 | Loom and export transport | `LoomCorrespondence.packed_ceiling`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
 | 24 | Compiler correspondence | The fixed point, export image checks, negative controls and chapter dependency replay are described below. |
 | 25 | WAL executable | The first and final compiler generations reproduced the same program. Its entry passed all seven cases. |
 | 26 | Unwind diagnostic | `chapter_one_wal_exits_preserve_ownership`, `result_propagation_stops_at_the_matching_handler` |
