@@ -4,13 +4,16 @@ use self::{BlobSlot, fuel_charge, PAGE_BYTES, U32_MAX_U64};
 use self::binary::{
     I32, I64, F32, EMPTY, LINK_ERROR, UNREACHABLE, OUT_OF_FUEL, INVALID, STACK_OVERFLOW,
     NULL_REFERENCE, INVALID_CONTINUATION, UNHANDLED_TAG, BOUNDS, TABLE_BOUNDS, NULL_ELEMENT,
-    BAD_SIGNATURE, BAD_CAST, EXNREF, WORD_BITS
+    BAD_SIGNATURE, BAD_CAST, EXNREF
 };
 use self::module::{
     Module, function_at, NO_START, MULTI_RESULT, Table, table_at, MAX_ELEMENTS, ref_kind, non_null,
     STRUCT_TYPE, PACKED8
 };
 use self::component::{RUN_PARAMS};
+use self::vectors::{
+    Words, vector_memory, vector_store, lane_memory, transfer, extract_lane, extract
+};
 use self::images::{Bank, empty_bank, initialize, image_at, visible_size, grow_image};
 use self::float::{conversion, convert, MASK64};
 use self::arrays::{allocation_size, array_op};
@@ -23,15 +26,13 @@ use self::ops::{
     MISC_PREFIX, MEM_INIT, DATA_DROP, MEM_COPY, MEM_FILL, TRAP, NOP, BLOCK, LOOP, IF, ELSE, END, BR,
     BR_IF, BR_TABLE, RETURN, CALL, DROP, SELECT, GET, SET, TEE, STORE32, MEM_SIZE, CONST32, CONST64,
     F32_CONST, F64_CONST, is_unary, is_memory, cost, unary, binary, memory, effective_address,
-    REF_FUNC, CONT_NEW, SUSPEND, RESUME, SIMD, V128_LOAD, V128_STORE, V128_CONST, I64X2_ADD,
-    LANE_BYTES, VECTOR_BYTES, CALL_INDIRECT, MEM_GROW, GLOBAL_GET, GLOBAL_SET, REF_NULL,
-    REF_IS_NULL, TABLE_GET, TABLE_SET, TABLE_GROW, TABLE_SIZE, TABLE_FILL, TABLE_INIT, ELEM_DROP,
-    REF_EQ, GC_PREFIX, RETURN_CALL, RETURN_CALL_INDIRECT, CALL_REF, RETURN_CALL_REF,
-    REF_AS_NON_NULL, BR_ON_NULL, BR_ON_NON_NULL, TRY_TABLE, THROW, THROW_REF, REF_I31, I31_GET_S,
-    I31_GET_U, REF_TEST, REF_TEST_NULL, REF_CAST_NULL, BR_ON_CAST, ANY_CONVERT_EXTERN,
-    EXTERN_CONVERT_ANY, i31_ref, i31_value, STRUCT_NEW_DEFAULT, STRUCT_NEW, ARRAY_NEW,
-    ARRAY_NEW_ELEM, ARRAY_INIT_ELEM, I32X4_EXTRACT_LANE, WORDS_PER_LANE, STRUCT_GET, STRUCT_GET_S,
-    STRUCT_SET, unpack_field
+    REF_FUNC, CONT_NEW, SUSPEND, RESUME, SIMD, V128_CONST, I64X2_ADD, CALL_INDIRECT, MEM_GROW,
+    GLOBAL_GET, GLOBAL_SET, REF_NULL, REF_IS_NULL, TABLE_GET, TABLE_SET, TABLE_GROW, TABLE_SIZE,
+    TABLE_FILL, TABLE_INIT, ELEM_DROP, REF_EQ, GC_PREFIX, RETURN_CALL, RETURN_CALL_INDIRECT,
+    CALL_REF, RETURN_CALL_REF, REF_AS_NON_NULL, BR_ON_NULL, BR_ON_NON_NULL, TRY_TABLE, THROW,
+    THROW_REF, REF_I31, I31_GET_S, I31_GET_U, REF_TEST, REF_TEST_NULL, REF_CAST_NULL, BR_ON_CAST,
+    ANY_CONVERT_EXTERN, EXTERN_CONVERT_ANY, i31_ref, i31_value, STRUCT_NEW_DEFAULT, STRUCT_NEW,
+    ARRAY_NEW, ARRAY_NEW_ELEM, ARRAY_INIT_ELEM, STRUCT_GET, STRUCT_GET_S, STRUCT_SET, unpack_field
 };
 
 pub const ENTRY_COST: u64 = 1;
@@ -236,12 +237,10 @@ fn vector(
     if inst.height == V128_CONST {
         stack.push(inst.arg);
         stack.push(inst.end);
-    } else if inst.height == I32X4_EXTRACT_LANE {
+    } else if extract_lane(inst.height) {
         let high = pop(inout stack);
         let low = pop(inout stack);
-        let lane = if inst.arg < WORDS_PER_LANE { low } else { high };
-        let shift = wrapping_u32((inst.arg % WORDS_PER_LANE) *% WORD_BITS);
-        stack.push(wrapping_shr_u64(lane, shift) & U32_MAX_U64);
+        stack.push(extract(inst.height, inst.arg, Words { low, high }));
     } else if inst.height == I64X2_ADD {
         let high = pop(inout stack);
         let low = pop(inout stack);
@@ -250,16 +249,21 @@ fn vector(
         stack.push(low_sum);
         stack.push(high_sum);
     } else {
-        let store = inst.height == V128_STORE;
-        let high = if store { pop(inout stack) } else { 0 };
-        let low = if store { pop(inout stack) } else { 0 };
-        let at = effective_address(pop(inout stack), inst.arg, VECTOR_BYTES, visible);
-        if store {
-            mem.try_write_u64_le(at, low);
-            mem.try_write_u64_le(at +% LANE_BYTES, high);
-        } else {
-            stack.push(mem.try_read_u64_le(at).unwrap_or(0));
-            stack.push(mem.try_read_u64_le(at +% LANE_BYTES).unwrap_or(0));
+        let with_input = vector_store(inst.height) || lane_memory(inst.height);
+        let high = if with_input { pop(inout stack) } else { 0 };
+        let low = if with_input { pop(inout stack) } else { 0 };
+        let output = transfer(
+            inout mem,
+            visible,
+            pop(inout stack),
+            inst.arg,
+            inst.height,
+            inst.carry,
+            Words { low, high }
+        );
+        if !vector_store(inst.height) {
+            stack.push(output.low);
+            stack.push(output.high);
         }
     }
 }
@@ -338,6 +342,7 @@ pub struct Storage {
     tables: Tables,
     element_sizes: ChunkSeq[u64],
     globals: ChunkSeq[u64],
+    upper: ChunkSeq[u64],
     dropped: ChunkSeq[bool],
     visible: u64
 }
@@ -350,6 +355,7 @@ pub fn empty_storage() -> Storage {
         tables: empty_tables(),
         element_sizes: ChunkSeq::new[u64](),
         globals: ChunkSeq::new[u64](),
+        upper: ChunkSeq::new[u64](),
         dropped: ChunkSeq::new[bool](),
         visible: 0
     }
@@ -767,6 +773,7 @@ pub fn prepare_storage(in module: Module, inout storage: Storage) {
         for i in 0..module.globals.len() {
             if let Option::Some(g) = module.globals.try_get(i) {
                 storage.globals.push(g.value);
+                storage.upper.push(g.upper);
             }
         }
         storage.ready = true;
@@ -982,10 +989,7 @@ fn run(
         // An offset that cannot fit even at address zero in the largest
         // declared memory becomes an explicit trap in Wasmtime. Publish
         // the pending fuel here just as for an explicit unreachable.
-        if (is_memory(op)
-            || (op == SIMD && (inst.height == V128_LOAD || inst.height == V128_STORE)))
-            && inst.end == NO_START
-        {
+        if (is_memory(op) || (op == SIMD && vector_memory(inst.height))) && inst.end == NO_START {
             consumed = charged;
             return Fail::raise(BOUNDS);
         }
@@ -1183,15 +1187,35 @@ fn run(
             }
         } else if op == GLOBAL_GET {
             vm.stack.push(storage.globals.try_get(inst.arg).unwrap_or(0));
+            if inst.carry != 0 {
+                vm.stack.push(storage.upper.try_get(inst.arg).unwrap_or(0));
+            }
         } else if op == GLOBAL_SET {
+            if inst.carry != 0 {
+                storage.upper.try_set(inst.arg, pop(inout vm.stack));
+            }
             storage.globals.try_set(inst.arg, pop(inout vm.stack));
         } else if op == GET {
             vm.stack.push(vm.locals.try_get(active.base +% inst.arg).unwrap_or(0));
+            if inst.carry != 0 {
+                vm.stack.push(vm.locals.try_get(active.base +% inst.arg +% 1).unwrap_or(0));
+            }
         } else if op == SET || op == TEE {
+            let high = if inst.carry != 0 {
+                pop(inout vm.stack)
+            } else {
+                0
+            };
             let value = pop(inout vm.stack);
             vm.locals.try_set(active.base +% inst.arg, value);
+            if inst.carry != 0 {
+                vm.locals.try_set(active.base +% inst.arg +% 1, high);
+            }
             if op == TEE {
                 vm.stack.push(value);
+                if inst.carry != 0 {
+                    vm.stack.push(high);
+                }
             }
         } else if op == CONT_NEW {
             if dormant.len() +% handlers.len() >= MAX_FIBERS {
@@ -1314,9 +1338,22 @@ fn run(
             }
         } else if op == SELECT {
             let cond = pop(inout vm.stack);
+            let right_high = if inst.carry != 0 {
+                pop(inout vm.stack)
+            } else {
+                0
+            };
             let right = pop(inout vm.stack);
+            let left_high = if inst.carry != 0 {
+                pop(inout vm.stack)
+            } else {
+                0
+            };
             let left = pop(inout vm.stack);
             vm.stack.push(if cond != 0 { left } else { right });
+            if inst.carry != 0 {
+                vm.stack.push(if cond != 0 { left_high } else { right_high });
+            }
         } else if op == MISC_PREFIX {
             if inst.arg == ELEM_DROP {
                 storage.element_sizes.try_set(inst.end, 0);
