@@ -3,8 +3,31 @@
 
 pub(crate) use crate::devices::net::NetStats;
 pub(crate) use crate::devices::vsock::{VsockHeader, VsockStats};
-pub(crate) use crate::fork::VmGenIdWire;
+pub(crate) use crate::fork::{VmGenId, VmGenIdWire};
 pub(crate) use crate::slot_plan::{KvmHostLimits, PlannedRegion};
+
+/// Errors returned before a snapshot consumes a sealer or writes guest RAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForkFault {
+    EmptyImage,
+    Budget,
+    InvalidLayout,
+    TicketMismatch,
+    AlreadyReseeded,
+}
+
+#[cfg(feature = "vesper-port")]
+impl From<ForkFault> for crate::fork::ForkError {
+    fn from(error: ForkFault) -> Self {
+        match error {
+            ForkFault::EmptyImage => Self::EmptyImage,
+            ForkFault::Budget => Self::Budget,
+            ForkFault::InvalidLayout => Self::InvalidLayout,
+            ForkFault::TicketMismatch => Self::TicketMismatch,
+            ForkFault::AlreadyReseeded => Self::AlreadyReseeded,
+        }
+    }
+}
 
 /// `PlanError` as the Vesper verifier returns it (counts as u64).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
