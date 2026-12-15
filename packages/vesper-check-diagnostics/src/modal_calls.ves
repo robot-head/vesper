@@ -10,7 +10,7 @@ use self::ghost::{PAIR_WORDS, marked, erased, argument};
 use self::modes_4axis::{
     CAPSULE, SEAL, OPEN, OWNED, RESTRICTED, UNSEALABLE, symbol, bound, base_type
 };
-use self::modal_state::{Value, Flow, fail, plain, typed};
+use self::modal_state::{Value, Flow, fail, plain, typed, find_local, ProofCall};
 use self::modal_types::{mentions, requirements, compatible, modal_bits};
 use self::modal_transfer::{loses_order, call_conflict, parameter_word};
 use self::modal_graph::{facts};
@@ -19,9 +19,17 @@ use self::modal_signatures::{typed_contract};
 use self::modal_storage::{allocation};
 use self::modal_builtins::{destination, operand};
 use self::modal_resolve::{resolve, check_arguments};
-use self::ghost_purity::{total, intrinsic};
+use self::ghost_purity::{intrinsic};
+use self::ghost_transfer::{proof_target, proof_argument};
 
-pub fn call(in a: Ast, in g: ChunkSeq[u64], inout s: Flow, e: ExprNode, ghost: bool) -> Value {
+pub fn call(
+    in a: Ast,
+    in g: ChunkSeq[u64],
+    inout s: Flow,
+    site: u32,
+    e: ExprNode,
+    ghost: bool
+) -> Value {
     let target = expr_at(in a, e.a);
     let name = if target.kind == EX_NAME {
         target.a
@@ -40,14 +48,23 @@ pub fn call(in a: Ast, in g: ChunkSeq[u64], inout s: Flow, e: ExprNode, ghost: b
     } else if sig.kind == TYPE_FUNCTION {
         f.result = sig.b;
     }
-    if ghost {
-        let mut active = ChunkSeq::new[u32]();
-        if !(id == none() && intrinsic(in a, name))
-            && !total(in a, id, inout active, inout s.proof_ops)
-        {
-            fail(inout s, GateReason::GhostEffect, e);
-        }
-    } else if erased(in a, f.result) {
+    let slot = find_local(in s, name);
+    let alias = match s.locals.try_get(slot) {
+        Option::Some(binding) => binding.immutable_alias,
+        Option::None => none(),
+    };
+    let kind = proof_target(
+        target.kind == EX_NAME,
+        slot < s.locals.len(),
+        id,
+        alias,
+        none(),
+        intrinsic(in a, name),
+        receiver != 0
+    );
+    s.proof_calls
+        .push(ProofCall { owner: s.owner, site: site, target: id, kind: kind, erased: ghost });
+    if !ghost && erased(in a, f.result) {
         fail(inout s, GateReason::GhostLeak, e);
     }
     check_arguments(in a, in g, inout s, e, f);
@@ -96,7 +113,7 @@ pub fn call(in a: Ast, in g: ChunkSeq[u64], inout s: Flow, e: ExprNode, ghost: b
             p.ty = slot;
         }
         let proof = marked(in a, arg.expr, GHOST_ARG_OPERATOR);
-        if proof != erased(in a, p.ty) {
+        if !proof_argument(proof, erased(in a, p.ty)) {
             fail(inout s, GateReason::GhostLeak, expr_at(in a, arg.expr));
         }
         let pass = if p.ty == none() { arg.pass } else { p.pass };
