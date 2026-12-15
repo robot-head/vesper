@@ -174,8 +174,12 @@ the requested fallback to ordinary pages if the huge pool is unavailable.
 `snapshot_write_page` and `snapshot_read_page` use a whole 4 KiB
 slice and a page index. Both retry interrupted and short transfers at
 the next byte of the same page. The Rust adapter uses them for ordinary
-memfd population and sealed page reads. Huge-page snapshots are still
-populated through the shared writable mapping.
+memfd population and sealed page reads. Huge-page snapshots use a shared
+writable mapping because hugetlbfs does not support write(2).
+`snapshot_copy_page` checks the source length and the destination slot
+before copying. The Rust writer calls `unmap_guest` on drop, including
+when the page source fails. Linux requires this mapping to be gone before
+the host can apply F_SEAL_WRITE.
 
 `map_guest(fd, capacity, kind)` creates a fresh read/write mapping.
 Use `GuestMapping::SharedWriter` before sealing and `PrivateCopy` for

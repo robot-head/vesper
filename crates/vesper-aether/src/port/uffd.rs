@@ -391,6 +391,41 @@ pub(super) fn mmap(len: usize, kind: Mapping, fd: RawFd) -> Result<usize, UffdEr
         })
 }
 
+/// A private handle to a writable shared mapping. The file and mapping
+/// are owned only by the snapshot builder until sealing.
+pub(super) struct SharedWriter {
+    base: u64,
+    capacity: u64,
+}
+
+impl SharedWriter {
+    pub(super) fn new(file: &std::fs::File, len: usize) -> Result<Self, UffdError> {
+        let base = mmap(len, Mapping::SharedWriter, file.as_raw_fd())?;
+        Ok(Self {
+            base: base as u64,
+            capacity: len as u64,
+        })
+    }
+
+    pub(super) fn write_page(
+        &mut self,
+        index: usize,
+        page: &[u8; crate::PAGE_BYTES],
+    ) -> Result<(), UffdError> {
+        if binding::host_snapshot_copy(self.base, self.capacity, index as u64, page) {
+            Ok(())
+        } else {
+            Err(UffdError::InvalidRegion)
+        }
+    }
+}
+
+impl Drop for SharedWriter {
+    fn drop(&mut self) {
+        let _ = binding::host_unmap_guest(self.base, self.capacity);
+    }
+}
+
 pub(super) fn snapshot_write_page(
     file: &std::fs::File,
     index: usize,
