@@ -5,17 +5,16 @@
 // where each lies, and a work buffer of `work_words` words; everything
 // parsed lives in that buffer as offsets into the blob.
 //
-// Narrowing against webpki, in the strict direction: a certificate or the
-// trust anchor carrying a nameConstraints extension is refused
-// (`E_UNSUPPORTED_NAME_CONSTRAINTS`) instead of matched, and the payloads
-// of the `...Context` error variants are not produced.
+// Narrowing against webpki: the payloads of the `...Context` error variants
+// are not produced.
 use @vesper/crypto::{EcdsaAlg, RsaAlg};
 use self::distrusted::{DISTRUSTED_COUNT, DISTRUSTED_KEY_LEN, distrusted_byte};
 use self::pki_cert::{
-    ABSENT, CERT_WORDS, C_ALG, C_BASIC_CONSTRAINTS, C_TBS, C_EKU, C_ISSUER, C_KEY_USAGE,
+    ABSENT, CERT_WORDS, C_ALG, C_BASIC_CONSTRAINTS, C_TBS, C_EKU, C_ISSUER, C_KEY_USAGE, C_SAN,
     C_NAME_CONSTRAINTS, C_SERIAL, C_SIG, C_SPKI, C_SUBJECT, C_TBS_FULL, C_VALIDITY, cert_field,
     has_field, parse_anchor, parse_cert
 };
+use self::pki_names::{check_certificate, constraint_lists};
 use self::pki_crl::{
     CRL_WORDS, K_ALG, K_ISSUER, K_SIG, K_TBS_END, K_TBS_FULL, crl_authoritative, crl_find_serial,
     crl_get, crl_next_update, key_usage_crl_sign, parse_crl
@@ -28,11 +27,10 @@ use self::pki_der::{
     E_MAXIMUM_PATH_DEPTH_EXCEEDED, E_MAXIMUM_SIGNATURE_CHECKS_EXCEEDED,
     E_PATH_LEN_CONSTRAINT_VIOLATED, E_REQUIRED_EKU_NOT_FOUND, E_UNKNOWN_ISSUER,
     E_UNKNOWN_REVOCATION_STATUS, E_UNSUPPORTED_CRL_SIGNATURE_ALGORITHM,
-    E_UNSUPPORTED_CRL_SIGNATURE_ALGORITHM_FOR_PUBLIC_KEY, E_UNSUPPORTED_NAME_CONSTRAINTS,
-    E_UNSUPPORTED_SIGNATURE_ALGORITHM, E_UNSUPPORTED_SIGNATURE_ALGORITHM_FOR_PUBLIC_KEY, E_OK,
-    TAG_BIT_STRING, TAG_OID, TAG_SEQUENCE, TD_SPKI, TWO_BYTE_DER_SIZE, bit_string_whole, byte_at,
-    err_code, is_fatal, expect, most_specific, optional_bool, small_integer, span_eq, tlv, trailing,
-    unix_time, wget, wset
+    E_UNSUPPORTED_CRL_SIGNATURE_ALGORITHM_FOR_PUBLIC_KEY, E_UNSUPPORTED_SIGNATURE_ALGORITHM,
+    E_UNSUPPORTED_SIGNATURE_ALGORITHM_FOR_PUBLIC_KEY, E_OK, TAG_BIT_STRING, TAG_OID, TAG_SEQUENCE,
+    TD_SPKI, TWO_BYTE_DER_SIZE, bit_string_whole, byte_at, err_code, is_fatal, expect,
+    most_specific, optional_bool, small_integer, span_eq, tlv, trailing, unix_time, wget, wset
 };
 use self::sigs::{ecdsa_check, rsa_check};
 
@@ -71,6 +69,7 @@ pub const OUT_WORDS: u64 = 4;
 // levels), then the records.
 const W_SIGNATURES: u64 = 0;
 const W_BUILD_CALLS: u64 = 1;
+const W_NAME_COMPARISONS: u64 = 2;
 const W_STACK: u64 = 8;
 const F_PATH: u64 = 0;
 const F_ERR: u64 = 1;
@@ -83,6 +82,7 @@ const HEADER_WORDS: u64 = 48;
 // Budgets and limits of webpki.
 const MAX_SIGNATURE_CHECKS: u64 = 100;
 const MAX_BUILD_CHAIN_CALLS: u64 = 200_000;
+const MAX_NAME_CONSTRAINT_COMPARISONS: u64 = 250_000;
 // The leaf plus `MAX_SUB_CA_COUNT` intermediates.
 const MAX_SUB_CA_COUNT: u64 = 6;
 const MAX_DEPTH: u64 = 8;
@@ -693,20 +693,58 @@ fn check_signed_chain(
     E_OK
 }
 
-// Whether the certificate at `base` or any certificate of the path
-// `0..=d` carries nameConstraints.
-fn path_has_name_constraints(in w: Slice[u64], d: u64) -> bool {
-    let mut k: u64 = 0;
+// `check_signed_chain_name_constraints` for the path `0..=d` under the
+// anchor record `abase`: each certificate's constraints (the anchor's
+// first) bind the certificates from the one below it down to the leaf, and
+// the anchor's bind the head too.
+fn check_path_names(in b: Slice[u8], inout w: Slice[u64], d: u64, abase: u64) -> u64 {
+    let (as_, ae) = cert_field(in w, abase, C_NAME_CONSTRAINTS);
+    let mut cs = as_;
+    let mut ce = ae;
+    let mut i: u64 = 0;
     loop {
-        if k > d {
+        if i > d {
             break;
         }
-        if has_field(in w, cert_base(stack_at(in w, F_PATH, k)), C_NAME_CONSTRAINTS) {
-            return true;
+        let top = wrapping_sub(d, i);
+        if cs != ABSENT {
+            let (e1, ps, pe, xs, xe, rest) = constraint_lists(in b, cs, ce);
+            if e1 != E_OK {
+                return e1;
+            }
+            let mut n = top;
+            loop {
+                let nb = cert_base(stack_at(in w, F_PATH, n));
+                let (ss, se) = cert_field(in w, nb, C_SAN);
+                let r = check_certificate(
+                    in b,
+                    inout w,
+                    W_NAME_COMPARISONS,
+                    ss,
+                    se,
+                    ps,
+                    pe,
+                    xs,
+                    xe
+                );
+                if r != E_OK {
+                    return r;
+                }
+                if n == 0 {
+                    break;
+                }
+                n = wrapping_sub(n, 1);
+            }
+            if rest != ce {
+                return E_BAD_DER;
+            }
         }
-        k = wrapping_add(k, 1);
+        let (ns, ne) = cert_field(in w, cert_base(stack_at(in w, F_PATH, top)), C_NAME_CONSTRAINTS);
+        cs = ns;
+        ce = ne;
+        i = wrapping_add(i, 1);
     }
-    false
+    E_OK
 }
 
 // What entering a level reports: `(status, error)`.
@@ -748,12 +786,15 @@ fn enter(
                     return (ENTER_BREAK, r);
                 }
                 err = most_specific(err, r);
-            } else if has_field(in w, abase, C_NAME_CONSTRAINTS)
-                || path_has_name_constraints(in w, d)
-            {
-                err = most_specific(err, E_UNSUPPORTED_NAME_CONSTRAINTS);
             } else {
-                return (ENTER_SUCCESS, E_OK);
+                let names = check_path_names(in b, inout w, d, abase);
+                if names == E_OK {
+                    return (ENTER_SUCCESS, E_OK);
+                }
+                if is_fatal(names) {
+                    return (ENTER_BREAK, names);
+                }
+                err = most_specific(err, names);
             }
         }
     }
@@ -916,6 +957,7 @@ pub fn verify_path(
     let anchor = wrapping_add(n_inter, 1);
     wset(inout w, W_SIGNATURES, MAX_SIGNATURE_CHECKS);
     wset(inout w, W_BUILD_CALLS, MAX_BUILD_CHAIN_CALLS);
+    wset(inout w, W_NAME_COMPARISONS, MAX_NAME_CONSTRAINT_COMPARISONS);
     let ea = parse_anchor(
         in blob,
         wget(in meta, wrapping_add(M_ROOT, 0)),

@@ -359,16 +359,17 @@ variant names for `AttestError::CertificateChain`. `chain.rs` keeps its
 public API (`TrustRoot`, `verify_chain`, `verify_chain_with_crls`,
 `verify_issued_by`, `verify_by_certificate`).
 
-Two things differ from webpki, both in the strict direction:
+| `pki_names.ves` | `subject_name/mod.rs`, `dns_name.rs`, `ip_address.rs`: name constraints (DNS and IP matching, fail-closed directory, URI and other forms, the 250,000-comparison budget) |
 
-* A certificate or trust anchor with a `nameConstraints` extension is
-  refused (`UnsupportedNameConstraints`, rank 230) instead of matched. No
-  Intel, AMD or CCA chain in the vendor samples carries one, and webpki's
-  DNS and IP matching (about 2,000 lines) is not needed for hardware roots.
-  `tests/chain_differential.rs::name_constraints_are_refused` pins it.
-* The `...Context` error payloads (the algorithm ids of an unsupported
-  signature algorithm, the EKUs present) are not produced; the variant
-  names are.
+Name constraints follow webpki exactly, quirks included: a certificate's
+constraints bind every certificate below it (the anchor's bind the whole
+path), unsupported name forms fail every permitted subtree and match every
+excluded one, and bytes left over after the two subtree lists are reported
+only after the names were checked.
+
+One thing differs from webpki: the `...Context` error payloads (the
+algorithm ids of an unsupported signature algorithm, the EKUs present) are
+not produced; the variant names are.
 
 `vesper-crypto-sys` gains two additive ECDSA codes, `P256_SHA384_ASN1` (5)
 and `P384_SHA256_ASN1` (6), because webpki's `CHAIN_ALGS` accepts those
@@ -384,7 +385,14 @@ glue: 0 differing verdicts across about 20,000 comparisons per seed set
 (`VESPER_AEGIS_DIFF_SEED`, `VESPER_AEGIS_DIFF_CASES`). It found two layout
 and ordering bugs while the port was written. The vendor samples and every
 earlier aegis test pass unchanged. Divergence checks: `pki_revoked`,
-`pki_expiry`, `pki_time`, `pki_ca`.
+`pki_expiry`, `pki_time`, `pki_ca`, `pki_nc_permit`, `pki_nc_ip`. The first version of this
+part refused name-constrained chains; Codex review pointed out that breaks
+the 0-diff rule, and the owner chose to port the matching (pinned cases in
+`name_constraints_match_webpki`, the budget in
+`name_constraint_budget_is_enforced`, and the generator now gives CAs
+permitted and excluded DNS, IP, directory and e-mail subtrees and
+certificates DNS, IP, e-mail and URI names; 14 seeds of 1,500 chains
+agree).
 
 Speed (A B B A, 5 epochs, valid 0-3 intermediate chains with CRLs, release,
 4-core cloud box): Vesper 1.48 s against webpki 1.50 s for 1,000 path

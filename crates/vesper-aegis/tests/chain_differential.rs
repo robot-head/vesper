@@ -2,15 +2,15 @@
 //! replaced. Generated chains and CRLs (rcgen) and seeded mutations of
 //! them must get the same verdict from both, error variant included.
 //!
-//! The one deliberate difference: a certificate with a nameConstraints
-//! extension is refused by the Vesper validator (`UnsupportedNameConstraints`)
-//! where webpki would match the names, so those cases are only required to
-//! be refused (see `name_constraints_are_refused`).
+//! Name constraints are part of the comparison: CAs carry permitted and
+//! excluded DNS, IP, directory and e-mail subtrees, and certificates carry
+//! DNS (wildcard and mixed case), IP, e-mail and URI names.
 
 use rcgen::{
-    BasicConstraints, CertificateParams, CertificateRevocationListParams, CrlDistributionPoint,
-    CrlIssuingDistributionPoint, CrlScope, CustomExtension, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose, RevocationReason, RevokedCertParams,
+    BasicConstraints, CertificateParams, CertificateRevocationListParams, CidrSubnet,
+    CrlDistributionPoint, CrlIssuingDistributionPoint, CrlScope, CustomExtension,
+    DistinguishedName, DnType, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, Issuer, KeyIdMethod,
+    KeyPair, KeyUsagePurpose, NameConstraints, RevocationReason, RevokedCertParams, SanType,
     SerialNumber, date_time_ymd,
 };
 use rustls_pki_types::{
@@ -251,18 +251,81 @@ fn key(rng: &mut Rng) -> KeyPair {
     KeyPair::generate_for(alg).unwrap()
 }
 
+/// DNS names, addresses and other names a certificate may present.
+fn random_name(rng: &mut Rng) -> SanType {
+    const DNS: &[&str] = &[
+        "a.vesper.test",
+        "b.vesper.test",
+        "vesper.test",
+        "x.other.test",
+        "*.vesper.test",
+        "A.VESPER.TEST",
+        "a.b.vesper.test",
+        "other.test",
+        "*.other.test",
+        "sub.x.other.test",
+    ];
+    match rng.below(10) {
+        0 => SanType::IpAddress("10.1.2.3".parse().unwrap()),
+        1 => SanType::IpAddress("192.168.1.5".parse().unwrap()),
+        2 => SanType::IpAddress("2001:db8::1".parse().unwrap()),
+        3 => SanType::Rfc822Name("a@vesper.test".try_into().unwrap()),
+        4 => SanType::URI("https://a.vesper.test/".try_into().unwrap()),
+        _ => SanType::DnsName(DNS[rng.below(DNS.len())].try_into().unwrap()),
+    }
+}
+
+/// One subtree of a nameConstraints extension.
+fn random_subtree(rng: &mut Rng) -> GeneralSubtree {
+    const DNS: &[&str] = &[
+        "vesper.test",
+        ".vesper.test",
+        "other.test",
+        "a.vesper.test",
+        "x.other.test",
+        "",
+    ];
+    match rng.below(9) {
+        0 => GeneralSubtree::IpAddress(CidrSubnet::from_v4_prefix([10, 0, 0, 0], 8)),
+        1 => GeneralSubtree::IpAddress(CidrSubnet::from_v4_prefix([192, 168, 1, 0], 24)),
+        2 => GeneralSubtree::IpAddress(CidrSubnet::from_v6_prefix(
+            [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            32,
+        )),
+        3 => GeneralSubtree::Rfc822Name("vesper.test".to_string()),
+        4 => GeneralSubtree::DirectoryName(DistinguishedName::new()),
+        _ => GeneralSubtree::DnsName(DNS[rng.below(DNS.len())].to_string()),
+    }
+}
+
+fn random_constraints(rng: &mut Rng) -> NameConstraints {
+    let permitted_subtrees = (0..rng.below(3)).map(|_| random_subtree(rng)).collect();
+    let excluded_subtrees = (0..rng.below(3)).map(|_| random_subtree(rng)).collect();
+    NameConstraints {
+        permitted_subtrees,
+        excluded_subtrees,
+    }
+}
+
 /// Certificate parameters with a random mix of the features path
 /// validation looks at.
 fn params(rng: &mut Rng, cn: &str, serial: u64, ca: bool, issuer_cn: &str) -> CertificateParams {
-    let names = if rng.chance(3) {
-        vec![format!(
-            "{}.vesper.test",
-            cn.to_lowercase().replace(' ', "-")
-        )]
-    } else {
-        Vec::new()
-    };
-    let mut p = CertificateParams::new(names).unwrap();
+    let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+    if rng.chance(3) {
+        p.subject_alt_names.push(SanType::DnsName(
+            format!("{}.vesper.test", cn.to_lowercase().replace(' ', "-"))
+                .try_into()
+                .unwrap(),
+        ));
+    }
+    if rng.chance(2) {
+        for _ in 0..1 + rng.below(3) {
+            p.subject_alt_names.push(random_name(rng));
+        }
+    }
+    if rng.chance(3) {
+        p.name_constraints = Some(random_constraints(rng));
+    }
     p.distinguished_name.push(DnType::CommonName, cn);
     p.serial_number = Some(SerialNumber::from(serial));
     p.is_ca = if ca {
@@ -479,26 +542,37 @@ fn diff(before: &[u8], after: &[u8]) -> String {
     )
 }
 
-/// Whether both verdicts agree, allowing the Vesper validator's stricter
-/// refusal of nameConstraints.
+/// Whether both verdicts agree.
 fn agree(reference: &str, vesper: &str) -> bool {
-    reference == vesper || vesper == "chain:UnsupportedNameConstraints"
+    reference == vesper
 }
 
-/// A chain whose intermediate carries nameConstraints that its leaf
-/// satisfies: webpki accepts it, the Vesper validator refuses it by name.
-#[test]
-fn name_constraints_are_refused() {
-    use rcgen::{GeneralSubtree, NameConstraints};
+/// A chain with the constraints of `permitted` and `excluded` on its
+/// intermediate (or, with `on_root`, on its trust anchor) and a leaf
+/// presenting `names`: both validators must reach the same verdict, and
+/// it is `expected`.
+fn constrained(
+    on_root: bool,
+    permitted: Vec<GeneralSubtree>,
+    excluded: Vec<GeneralSubtree>,
+    names: Vec<SanType>,
+    expected: &str,
+) {
     let mut rng = Rng(7);
-    let root_params = {
-        let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
-        p.distinguished_name.push(DnType::CommonName, "NC Root");
-        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        p.not_before = date_time_ymd(2024, 1, 1);
-        p.not_after = date_time_ymd(2030, 1, 1);
-        p
+    let nc = NameConstraints {
+        permitted_subtrees: permitted,
+        excluded_subtrees: excluded,
     };
+    let mut root_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    root_params
+        .distinguished_name
+        .push(DnType::CommonName, "NC Root");
+    root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    root_params.not_before = date_time_ymd(2024, 1, 1);
+    root_params.not_after = date_time_ymd(2030, 1, 1);
+    if on_root {
+        root_params.name_constraints = Some(nc.clone());
+    }
     let root_key = key(&mut rng);
     let root_cert = root_params.self_signed(&root_key).unwrap();
     let root = ca_from("NC Root", root_params, root_key, root_cert.der().to_vec());
@@ -509,23 +583,132 @@ fn name_constraints_are_refused() {
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params.not_before = date_time_ymd(2024, 1, 1);
     ca_params.not_after = date_time_ymd(2030, 1, 1);
-    ca_params.name_constraints = Some(NameConstraints {
-        permitted_subtrees: vec![GeneralSubtree::DnsName("vesper.test".into())],
-        excluded_subtrees: vec![],
-    });
+    if !on_root {
+        ca_params.name_constraints = Some(nc);
+    }
     let ca_key = key(&mut rng);
     let ca_cert = ca_params.signed_by(&ca_key, &root.issuer).unwrap();
     let ca = ca_from("NC CA", ca_params, ca_key, ca_cert.der().to_vec());
-    let mut leaf_params = CertificateParams::new(vec!["a.vesper.test".to_string()]).unwrap();
+    let mut leaf_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    leaf_params.subject_alt_names = names;
     leaf_params.not_before = date_time_ymd(2024, 1, 1);
     leaf_params.not_after = date_time_ymd(2030, 1, 1);
     let leaf_key = key(&mut rng);
     let leaf = leaf_params.signed_by(&leaf_key, &ca.issuer).unwrap();
     let inter = vec![ca.der.clone()];
-    assert_eq!(reference(leaf.der(), &inter, &root.der, None), "ok");
-    assert_eq!(
-        vesper(leaf.der(), &inter, &root.der, None),
-        "chain:UnsupportedNameConstraints"
+    let want = reference(leaf.der(), &inter, &root.der, None);
+    assert_eq!(want, expected, "reference verdict");
+    assert_eq!(vesper(leaf.der(), &inter, &root.der, None), want);
+}
+
+fn dns(name: &str) -> SanType {
+    SanType::DnsName(name.try_into().unwrap())
+}
+
+fn dns_subtree(name: &str) -> GeneralSubtree {
+    GeneralSubtree::DnsName(name.to_string())
+}
+
+/// Pinned verdicts of the name constraint rules, on an intermediate and on
+/// the trust anchor.
+#[test]
+fn name_constraints_match_webpki() {
+    for on_root in [false, true] {
+        constrained(
+            on_root,
+            vec![dns_subtree("vesper.test")],
+            vec![],
+            vec![dns("a.vesper.test")],
+            "ok",
+        );
+        constrained(
+            on_root,
+            vec![dns_subtree("vesper.test")],
+            vec![],
+            vec![dns("a.other.test")],
+            "chain:NameConstraintViolation",
+        );
+        constrained(
+            on_root,
+            vec![],
+            vec![dns_subtree("other.test")],
+            vec![dns("a.other.test")],
+            "chain:NameConstraintViolation",
+        );
+        constrained(
+            on_root,
+            vec![],
+            vec![dns_subtree("other.test")],
+            vec![dns("a.vesper.test")],
+            "ok",
+        );
+        // A wildcard under a permitted subtree is permitted by its suffix,
+        // and one under an excluded subtree is excluded.
+        constrained(
+            on_root,
+            vec![dns_subtree("vesper.test")],
+            vec![],
+            vec![dns("*.vesper.test")],
+            "ok",
+        );
+        constrained(
+            on_root,
+            vec![],
+            vec![dns_subtree("vesper.test")],
+            vec![dns("*.vesper.test")],
+            "chain:NameConstraintViolation",
+        );
+        constrained(
+            on_root,
+            vec![GeneralSubtree::IpAddress(CidrSubnet::from_v4_prefix(
+                [10, 0, 0, 0],
+                8,
+            ))],
+            vec![],
+            vec![SanType::IpAddress("10.1.2.3".parse().unwrap())],
+            "ok",
+        );
+        constrained(
+            on_root,
+            vec![GeneralSubtree::IpAddress(CidrSubnet::from_v4_prefix(
+                [10, 0, 0, 0],
+                8,
+            ))],
+            vec![],
+            vec![SanType::IpAddress("11.1.2.3".parse().unwrap())],
+            "chain:NameConstraintViolation",
+        );
+        // Directory names are not matched: every certificate fails a
+        // permitted directory subtree.
+        constrained(
+            on_root,
+            vec![GeneralSubtree::DirectoryName(DistinguishedName::new())],
+            vec![],
+            vec![dns("a.vesper.test")],
+            "chain:NameConstraintViolation",
+        );
+        constrained(
+            on_root,
+            vec![dns_subtree("vesper.test")],
+            vec![],
+            vec![],
+            "ok",
+        );
+    }
+}
+
+/// Past webpki's budget of 250,000 subtree comparisons both validators
+/// stop with the same fatal error.
+#[test]
+fn name_constraint_budget_is_enforced() {
+    let excluded: Vec<GeneralSubtree> = (0..5000).map(|i| dns_subtree(&format!("{i}.t"))).collect();
+    let names: Vec<SanType> = (0..60).map(|i| dns(&format!("h{i}.vesper.test"))).collect();
+    constrained(
+        false,
+        vec![],
+        excluded,
+        names,
+        "chain:MaximumNameConstraintComparisonsExceeded",
     );
 }
 
