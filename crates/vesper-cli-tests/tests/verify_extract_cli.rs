@@ -1651,10 +1651,16 @@ end Vesper
 #[test]
 fn constant_array_literals_follow_the_declared_element_types() {
     const SOURCE: &str = r#"const BIN: u64 = 9;
+const MASK: u64 = 3;
+const END: u64 = 18446744073709551615;
+const HIGH: bool = true;
 const DATA: [u64; 4] = [0, 1, BIN, 87120160832775];
 const NEST: (u8, (u32, u64)) = (255, (4294967295, 87120160832775));
 
 pub fn entry(i: u64) -> u64 { DATA[i & 3] }
+pub fn masked(i: u64) -> u64 {
+    if HIGH && i == END { BIN } else { DATA[i & MASK] }
+}
 pub fn nested() -> (u8, (u32, u64)) { NEST }"#;
     const CHECKS: &str = r#"
 namespace Vesper
@@ -1662,6 +1668,9 @@ example : entry 0 = 0 := by decide
 example : entry 2 = 9 := by decide
 example : entry 3 = 87120160832775 := by decide
 example : entry 4 = 0 := by decide
+example : masked 0 = 0 := by decide
+example : masked 7 = 87120160832775 := by decide
+example : masked 18446744073709551615 = 9 := by decide
 example : nested = (255, (4294967295, 87120160832775)) := by decide
 end Vesper
 "#;
@@ -1675,6 +1684,9 @@ end Vesper
         String::from_utf8_lossy(&emitted.stderr)
     );
     let module = String::from_utf8(emitted.stdout).unwrap();
+    for scalar in ["BIN", "MASK", "END", "HIGH"] {
+        assert!(!module.contains(&format!("«const${scalar}»")), "{scalar}");
+    }
     for name in ["const$DATA", "const$NEST"] {
         let body = module
             .lines()
@@ -1731,6 +1743,22 @@ pub fn byte(in source: Str, at: u64) -> Option[u8] {
 pub struct Pair { left: String, right: String }
 pub fn update_pair(inout t: Pair) { t.left.push_str(in t.right); }
 
+pub fn scan_class(in bytes: Slice[u8], lo: u64, hi: u64, high: bool) -> Option[u64] {
+    bytes.find_not_in(lo, hi, high)
+}
+
+pub fn scan_tail(in bytes: Slice[u8], start: u64, lo: u64, hi: u64, high: bool) -> u64 {
+    let end = bytes.len();
+    if start >= end {
+        end
+    } else {
+        match bytes[start..end].find_not_in(lo, hi, high) {
+            Option::Some(at) => wrapping_add(start, at),
+            Option::None => end,
+        }
+    }
+}
+
 pub fn chain(in text: String, lo: u64, hi: u64) -> u64 {
     let mut n: u64 = 0;
     for _ in 0..1 {
@@ -1743,6 +1771,20 @@ pub fn chain(in text: String, lo: u64, hi: u64) -> u64 {
 "#;
     const CHECKS: &str = r#"
 namespace Vesper
+
+def boundaryMask : UInt64 := 0x8000000000000001
+def classBytes : Array UInt8 := #[0, 63, 64, 127, 128, 255]
+
+example : scan_class #[] 0 0 false = none := by decide
+example : scan_class classBytes boundaryMask boundaryMask false = some 4 := by decide
+example : scan_class classBytes boundaryMask boundaryMask true = none := by decide
+example : scan_class classBytes 1 boundaryMask true = some 1 := by decide
+example : scan_class classBytes boundaryMask 0 true = some 2 := by decide
+example : scan_class classBytes boundaryMask 1 true = some 3 := by decide
+example : scan_tail classBytes 1 0 boundaryMask true = 1 := by decide
+example : scan_tail classBytes 2 0 boundaryMask false = 4 := by decide
+example : scan_tail classBytes 2 0 boundaryMask true = 6 := by decide
+example : scan_tail classBytes 6 0 0 false = 6 := by decide
 
 example : «chain$fuel» 20 "é" 1 2 = some 1 := by decide
 example : resize #[1, 2] 1 9 = ((), #[1]) := by decide
@@ -1779,9 +1821,11 @@ impl Impl {
     pub fn push_char(in self, x: u32) -> u32 { self.n }
     pub fn resize(in self, x: u64, y: u32) -> u32 { self.n }
     pub fn reserve(in self, n: u64) -> u32 { self.n }
+    pub fn find_not_in(in self, lo: u64, hi: u64, high: bool) -> u32 { self.n }
 }
-pub fn all(in v: Impl) -> (u32, u32, u32, u32, u32, u32) {
-    (v.len(), v.try_byte_at(0), v.push_str(0), v.push_char(0), v.resize(0, 0), v.reserve(0))
+pub fn all(in v: Impl) -> (u32, u32, u32, u32, u32, u32, u32) {
+    (v.len(), v.try_byte_at(0), v.push_str(0), v.push_char(0), v.resize(0, 0), v.reserve(0),
+        v.find_not_in(0, 0, false))
 }
 "#;
     const METHODS: &[&str] = &[
@@ -1791,9 +1835,11 @@ pub fn all(in v: Impl) -> (u32, u32, u32, u32, u32, u32) {
         "push_char",
         "resize",
         "reserve",
+        "find_not_in",
     ];
     const BYTE_COUNT: &str = "_root_.«String».«utf8ByteSize»";
     const VALID: &str = "_root_.«Nat».«isValidChar»";
+    const FIRST_INDEX: &str = "_root_.«List».«findIdx?»";
     const FILL: &str = "_root_.«Array».«replicate»";
 
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
@@ -1804,7 +1850,7 @@ pub fn all(in v: Impl) -> (u32, u32, u32, u32, u32, u32) {
         String::from_utf8_lossy(&result.stderr)
     );
     let module = String::from_utf8(result.stdout).unwrap();
-    for op in [BYTE_COUNT, VALID, FILL] {
+    for op in [BYTE_COUNT, VALID, FILL, FIRST_INDEX] {
         assert!(module.contains(op), "{op}");
     }
     if let Some(lean) = lean() {
@@ -1829,7 +1875,7 @@ pub fn all(in v: Impl) -> (u32, u32, u32, u32, u32, u32) {
     for method in METHODS {
         assert!(module.contains(&format!("def «Impl::{method}»")));
     }
-    for op in [BYTE_COUNT, VALID, FILL] {
+    for op in [BYTE_COUNT, VALID, FILL, FIRST_INDEX] {
         assert!(!module.contains(op), "{op}");
     }
     for source in [
