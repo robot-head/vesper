@@ -1,5 +1,11 @@
 # Manuscript publication checks
 
+## Chapter 1 park dispatch (#7802)
+
+**Owner review requested** for the matrix, tracker and evidence. The CLI431 session extraction passed replay of all 230 roots (128 and 102), including the dependency on the generated `session_park_emit_v2$fuel`. Native `vesper proof-audit` on the eight new `ArenaDispatch.lean` roots replayed 7,199 declarations with only `propext`, `Classical.choice` and `Quot.sound`. `park_ready` covers both buffer modes and all three response tests during emission. Establishing the initial conditions at all reachable call sites and executing the emitted instructions remain open.
+
+At `28aaccb4f` with CLI414 (`e04ad95188ae2a1203477c4ea744e9d23068147cb32ba269971f08c7d8e21779`), `VESPER_AUDIT_REPORT=chapter.jsonl aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER` passed in 63m27s. The 31 reports contained 67,627 theorem entries including imports, 29,327 distinct names, zero proof aliases and the same three permitted axioms. This run predates the dispatch proof. Use the same command for integrated replay.
+
 ## Chapter 1 comparison and continuation (#7802)
 
 **Owner review requested** for the matrix and evidence. With CLI431, replay of the 222 session roots initially rejected a misspelled dependency on `Turn`. After correcting the qualified name, both batches passed in 55.7s with the dependency enforced. `ArenaTurn.lean` covers a single branch and the sealed continuation. Repeat via `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`.
