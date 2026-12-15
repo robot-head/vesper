@@ -147,6 +147,8 @@ _ARENA_SOURCE = "packages/vesper-egraph/src/arena.ves"
 _ARENA_REPORT = "ArenaExtracted.report"
 _CHECK_REPORT = "CheckedRows.report"
 _LOAN_REPORT = "CutExtracted.report"
+_MODAL_MODULE = "ModalExtracted"
+_MODAL_REPORT = _MODAL_MODULE + ".report"
 _LOAN_MODULE = "CutExtracted"
 _FORGE_MODULE = "ForgeExtracted"
 _FORGE_REPORT = _FORGE_MODULE + ".report"
@@ -240,6 +242,7 @@ _HELPERS = {
         "packages/vesper-check-diagnostics/ModalResolution.lean",
         "packages/vesper-check-diagnostics/ModalStack.lean",
         "packages/vesper-check-diagnostics/FissionViews.lean",
+        "packages/vesper-check-diagnostics/FissionLocation.lean",
         "packages/vesper-check-diagnostics/ModalGeneric.lean",
         "packages/vesper-check-diagnostics/ModalOccurrences.lean",
     ],
@@ -353,7 +356,7 @@ _GENERATED = {
         proof = "packages/vesper-stage2/proofs/LinearCorrespondence.lean",
     ),
     "ModalCorrespondence": struct(
-        source = "packages/vesper-check-diagnostics/src/modal_transfer.ves", module = "ModalExtracted",
+        source = "packages/vesper-check-diagnostics/src/modal_transfer.ves", module = _MODAL_MODULE,
         proof = "packages/vesper-check-diagnostics/ModalCorrespondence.lean",
     ),
     "ForgeCorrespondence": struct(
@@ -415,6 +418,28 @@ _ESCROW_VIEWS = "packages/vesper-check-diagnostics/src/fission_views.ves"
 _ESCROW_DRIVER = "packages/vesper-check-diagnostics/src/fission.ves"
 _MODAL_TYPES = ["AdtNode", "TypeAliasNode", "ItemNode", "FnNode", "ParamNode", "TypeNode", "ListRef"]
 
+# Lift AST reads as functions of their remaining arguments. The loop, its
+# return value and the order of all reads come from the production driver.
+_SLICE_IMPORTS = {
+    "expr_at": ("u32", "ExprNode", 1),
+    "number": ("u32", "Option[u64]", 3),
+    "slice_range": ("ExprNode", "Option[ExprNode]", 1),
+}
+
+def _slice_loop(driver):
+    body = _checker_piece(driver, "copy struct SliceLocation {", "fn prefix(")
+    bindings = []
+    adapters = []
+    for name, (arg, result, uses) in _SLICE_IMPORTS.items():
+        signature = "fn(" + arg + ") -> " + result
+        bindings.append("in " + name + ": " + signature)
+        adapters.append("fn apply_" + name + "(in f: " + signature + ", x: " + arg + ") -> " + result + " { f(x) }")
+        call = name + "(in a, "
+        _require(body.count(call) == uses, "Unexpected parent projection read " + name)
+        body = body.replace(call, "apply_" + name + "(in " + name + ", ")
+    start = "fn " + _SLICE_SCAN + "("
+    return _arena_bind(body, start + "in a: Ast,", "\n".join(adapters) + "\npub " + start + ", ".join(bindings) + ",")
+
 def _modal_input(ctx, root, artifacts, source):
     driver = ctx.std.fs.read_to_string(root + "/" + _ESCROW_DRIVER)
     for binding in [
@@ -435,6 +460,8 @@ def _modal_input(ctx, root, artifacts, source):
     parts.extend(_copy_records(ctx, root, _MODAL_STATE, ["Value", "Local"]))
     parts.extend([ctx.std.fs.read_to_string(root + "/" + source), getters[len(imports):]])
     parts.append(ctx.std.fs.read_to_string(root + "/" + _ESCROW_VIEWS))
+    parts.extend(_ast_records(ctx, root, ["ExprNode"]))
+    parts.append(_slice_loop(driver))
     unit = "ModalRows.ves"
     ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts))
     return unit
@@ -1005,6 +1032,47 @@ def _open_blocks(executable, successors, simple, entries, signature, entry_bindi
         modifier = "noncomputable " if uses_ast or name in _PLAN_SUCCESSORS else ""
         lines.append(modifier + "def «open_" + name + "»" + binders + equations[name])
     return "\n".join(lines + ["end Vesper.TableEquations", ""])
+
+_SLICE_SCAN = "slice_location"
+_SLICE_BLOCK = "$block_" + _SLICE_SCAN + "_"
+_SLICE_INIT = _SLICE_BLOCK + "0"
+_SLICE_TEST = _SLICE_BLOCK + "1"
+_SLICE_NEXT = _SLICE_BLOCK + "3"
+_SLICE_ADD = _SLICE_BLOCK + "4"
+_SLICE_DONE = _SLICE_BLOCK + "5"
+_SLICE_EDGES = {
+    _SLICE_INIT: [_SLICE_TEST],
+    _SLICE_TEST: [_SLICE_ADD, _SLICE_DONE],
+    _SLICE_NEXT: [_SLICE_TEST],
+    _SLICE_ADD: [_SLICE_NEXT],
+    _SLICE_DONE: [],
+    _SLICE_SCAN: [_SLICE_INIT],
+}
+_SLICE_OPTION = "(_root_.«Option» " + _TABLE_WORD + ")"
+_SLICE_NODE = "«ExprNode»"
+_SLICE_RESULT = "«SliceLocation»"
+_SLICE_READ = "(" + _BODY_INDEX + " → " + _SLICE_NODE + ")"
+_SLICE_NUMBER = "(" + _BODY_INDEX + " → " + _SLICE_OPTION + ")"
+_SLICE_RANGE = "(" + _SLICE_NODE + " → (_root_.«Option» " + _SLICE_NODE + "))"
+_SLICE_READERS = [_SLICE_READ, _SLICE_NUMBER, _SLICE_RANGE]
+
+def _slice_signature(name):
+    if name == _SLICE_SCAN:
+        return _SLICE_READERS + [_BODY_INDEX, _SLICE_NODE], _SLICE_RESULT
+    if name == _SLICE_INIT:
+        return [_BODY_INDEX, _SLICE_READ, _SLICE_NUMBER, _SLICE_NODE, _SLICE_RANGE], _SLICE_RESULT
+    if name == _SLICE_ADD:
+        return [_SLICE_OPTION, _SLICE_NODE, _SLICE_NODE, _SLICE_OPTION] + _SLICE_READERS, _SLICE_RESULT
+    cursor = [_SLICE_OPTION, _BODY_INDEX, _SLICE_OPTION]
+    return cursor if name == _SLICE_DONE else cursor + _SLICE_READERS, _SLICE_RESULT
+
+def _slice_module(report, generated):
+    proof = _proof_report(report, generated, _SLICE_EDGES.keys(), [_SLICE_SCAN + ": fuel"])
+    entries = ["expr_at", "number", "slice_range", "base", "range"]
+    initial = ["base", "expr_at", "number", "range", "slice_range"]
+    equations = _open_blocks(generated, _SLICE_EDGES, [_SLICE_INIT, _SLICE_DONE], [_SLICE_SCAN],
+                             _slice_signature, {_SLICE_SCAN: (entries, initial)})
+    return "\n".join([proof, equations])
 
 def _arena_signature(name):
     if name == _PLAN_INIT:
@@ -4171,7 +4239,7 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
     elif spec.module == _BRACKET_MODULE:
         source = _bracket_input(ctx, root, artifacts, source)
         directory = artifacts
-    elif spec.module == "ModalExtracted":
+    elif spec.module == _MODAL_MODULE:
         source = _modal_input(ctx, root, artifacts, source)
         directory = artifacts
     elif spec.module == _LOAN_MODULE:
@@ -4188,13 +4256,16 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
         directory = artifacts
     argv = (["run", "--dir", ".", vesper] if wasmtime else []) + ["emit", "--emit", "lean", source]
     generated = capture(ctx, tool, argv, directory)
-    if spec.module in [_LOAN_MODULE, _ELEMENT_MODULE, _FORGE_MODULE, _BRACKET_MODULE, _EXPORT_MODULE]:
+    if spec.module in [_LOAN_MODULE, _ELEMENT_MODULE, _FORGE_MODULE, _BRACKET_MODULE, _EXPORT_MODULE, _MODAL_MODULE]:
         original = capture(ctx, tool, argv + ["--no-opt"], directory)
         _require(original == generated, "Extraction changed after optimization for " + source)
         report_args = (["run", "--dir", ".", vesper] if wasmtime else []) + ["emit", "--emit", "lean-report", source]
         report = capture(ctx, tool, report_args, directory)
         unoptimized = capture(ctx, tool, report_args + ["--no-opt"], directory)
         _require(report == unoptimized, "Reports differ after optimization for " + source)
+        if spec.module == _MODAL_MODULE:
+            ctx.std.fs.write(artifacts + "/" + _MODAL_REPORT, report)
+            return _slice_module(report, generated)
         if spec.module == _EXPORT_MODULE:
             ctx.std.fs.write(artifacts + "/" + _EXPORT_REPORT, report)
             return _export_module(report, generated)
@@ -7307,6 +7378,17 @@ _DEPENDENCIES = {
         _MODAL + "reap_separation": [
             _MODAL + "reap_pair_exact", "Vesper.reap_conflict",
         ],
+        _MODAL + "path_steps": [
+            _MODAL + "ParentPath", _MODAL + "parentSteps", _MODAL + "parentChain", "Vesper.parent_bound",
+            "Vesper." + _SLICE_TEST + _ARENA_FUEL, "Vesper." + _SLICE_ADD + _ARENA_FUEL,
+            "Vesper." + _SLICE_DONE + _ARENA_FUEL,
+        ] + ["Vesper.TableEquations.open_" + name for name in [_SLICE_TEST, _SLICE_NEXT, _SLICE_ADD, _SLICE_DONE]],
+        _MODAL + "path_location": [
+            _MODAL + "path_steps", _MODAL + "locationSteps", "Vesper.TableEquations.open_" + _SLICE_SCAN,
+            "Vesper.TableEquations.open_" + _SLICE_INIT, "Vesper." + _SLICE_SCAN + _ARENA_FUEL,
+            "Vesper." + _SLICE_INIT + _ARENA_FUEL,
+        ],
+        _MODAL + "path_separation": [_MODAL + "path_location", _MODAL + "nested_reap_disjoint"],
         _MODAL + "parent_exact": ["Vesper.parent_bound"],
         _MODAL + "chain_exact": [_MODAL + "parentChain", _MODAL + "parent_exact"],
         _MODAL + "chain_allows": [_MODAL + "chain_exact", _MODAL + "BoundAllows", _MODAL + "BasesAllow"],
@@ -8521,7 +8603,7 @@ def _standalone_audit(ctx, root, audits, lean, cli, wasmtime, native = None):
         _native_audit(ctx, root, work, modules, audits, lean, native)
         audit_artifacts(ctx, lean, work, audits.keys())
     hashes = {spec.module: _file_hash(ctx, work + "/" + spec.module + ".lean") for spec in _GENERATED.values()}
-    for report in [_ARENA_REPORT, _LOAN_REPORT, _CHECK_REPORT, _ELEMENT_REPORT, _LOOKUP_REPORT, _FORGE_REPORT, _EXPORT_REPORT] + LOOP_REPORTS:
+    for report in [_ARENA_REPORT, _LOAN_REPORT, _MODAL_REPORT, _CHECK_REPORT, _ELEMENT_REPORT, _LOOKUP_REPORT, _FORGE_REPORT, _EXPORT_REPORT] + LOOP_REPORTS:
         hashes[report] = _file_hash(ctx, work + "/" + report)
     return {
         "theorems": len(axioms), "axioms": axioms, "extraction_sha256": hashes,
@@ -8726,7 +8808,7 @@ def _bootstrap_evidence(ctx):
         ctx.std.fs.write(path, supplied)
         extracted[spec.module] = _file_hash(ctx, path)
         hashes[spec.module + ".lean"] = extracted[spec.module]
-    for report in [_ARENA_REPORT, _LOAN_REPORT, _CHECK_REPORT, _ELEMENT_REPORT, _LOOKUP_REPORT, _FORGE_REPORT, _EXPORT_REPORT] + LOOP_REPORTS:
+    for report in [_ARENA_REPORT, _LOAN_REPORT, _MODAL_REPORT, _CHECK_REPORT, _ELEMENT_REPORT, _LOOKUP_REPORT, _FORGE_REPORT, _EXPORT_REPORT] + LOOP_REPORTS:
         extracted[report] = _file_hash(ctx, chain + "/" + report)
         hashes[report] = extracted[report]
     _check_inputs(replay["extraction_sha256"], extracted)

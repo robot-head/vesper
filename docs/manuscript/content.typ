@@ -14207,6 +14207,8 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [Replacing the innermost lexical binding's source preserves its priority over earlier bindings of the same name. The proof assumes the checker selected the correct binding and that the assignment is unconditional on the subsequent path.],
   [#_evidence("ModalCorrespondence", "escrow_origin_exact", "escrow_branch_exact", "escrow_all_origins")],
   [For a shared view returned by a block or choice, the extracted search considers every recorded source of the selected binding. An accepted receiver is disjoint from every such source. Completeness of source collection across arbitrary programs remains open.],
+  [#_evidence("ModalCorrespondence", "path_steps", "path_location", "path_separation")],
+  [On each finite path to a non-slice base, the emitted loop equations and their fuel companion return that base and the translated endpoints. Given consistent AST reads, the conflict test separates accepted exclusive slices on the same owner.],
   [#_evidence("ModalCorrespondence", "parent_exact", "chain_exact", "chain_allows", "nested_reap_disjoint")],
   [For supplied chains of parent slices, the extracted addition reports an endpoint exactly when every offset is known and the mathematical sum fits. Accepted exclusive captures on a common base remain disjoint for every consistent realization of the bounds. The chain must describe the actual projections.],
   [#_evidence("ModalCorrespondence", "reap_pair_exact", "reap_separation", "reap_disjoint", "reap_range_guard", "reap_dynamic_bounds")],
