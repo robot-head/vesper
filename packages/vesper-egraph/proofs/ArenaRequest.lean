@@ -7,8 +7,8 @@ def constantRow (ty : Ty) (code : Int64) :=
 def made (b : SessionBuilder) (ty : Ty) (code : Int64) :=
   bindValue b (oneAnswer (builtArgs b.raw (constantRow ty code) #[] ty.code))
 
-def written (b : SessionBuilder) (ctx v : Value) (off : Int32) :=
-  saved b (stored b.raw v.id ctx.id off)
+def written (b : SessionBuilder) (ctx v : Value) (off : Int32) (flags : UInt32 := mem_trusted) :=
+  saved b (stored b.raw v.id ctx.id off flags)
 
 def Keeps (b c : SessionBuilder) :=
   ∀ {v : UInt32}, InRange v b.raw.f.vals.size → InRange v c.raw.f.vals.size
@@ -50,27 +50,27 @@ theorem make_constant (s : ParkSeeds) (b : SessionBuilder) (ctx : Value) (n : Na
     simp only [(run (k-wrapperDepth) (by omega)).2]
     rfl
 
-theorem save_call (many : Many) (b : SessionBuilder) (v ctx : Value) (off : Int32) :
-    opens (openw many) b mem_trusted v ctx off =
-      saved b (many b.raw (storeRow off) #[v.id,ctx.id]) := by
+theorem save_call (many : Many) (b : SessionBuilder) (v ctx : Value) (off : Int32) (flags : UInt32 := mem_trusted) :
+    opens (openw many) b flags v ctx off =
+      saved b (many b.raw (storeRow off flags) #[v.id,ctx.id]) := by
   rfl
 
 theorem write_field (s : ParkSeeds) (b : SessionBuilder) (ctx : Value) (n : Nat)
     (v : Value) (off : Int32) (ok : Capacity b.raw ctx.id (n+2))
-    (valid : InRange v.id b.raw.f.vals.size) :
-    ∃ (out : Sink) (q : Nat), written b ctx v off = out ∧
+    (valid : InRange v.id b.raw.f.vals.size) (flags : UInt32 := mem_trusted) :
+    ∃ (out : Sink) (q : Nat), written b ctx v off flags = out ∧
       Capacity out.2.raw ctx.id n ∧ Keeps b out.2 ∧
-      ∀ k ≥ q, (parkOps s k).save b mem_trusted v ctx off = out ∧
-        «ins_store$fuel» k b mem_trusted v ctx off = some out := by
+      ∀ k ≥ q, (parkOps s k).save b flags v ctx off = out ∧
+        «ins_store$fuel» k b flags v ctx off = some out := by
   have room : Room b.raw 2 := {ok.space.toRoom with args := by have := ok.args; omega}
   have width := Nat.lt_trans room.vals (Nat.lt_trans invalid.toNat_lt (by decide : 2^32 < 2^64))
-  have cat : (storeRow off).cat = storeCat := rfl
-  have localRow : LocalRow (storeRow off) := by constructor <;> rw [cat] <;> decide
+  have cat : (storeRow off flags).cat = storeCat := rfl
+  have localRow : LocalRow (storeRow off flags) := by constructor <;> rw [cat] <;> decide
   obtain ⟨q,run⟩ := no_values b.raw room.writable room.ready width _ localRow #[v.id,ctx.id]
     (by change 2 < 2^64; decide) (by simp [valid,ok.context]) s.arithmetic
-  have h := record b.raw (storeRow off) #[v.id,ctx.id] room
-  have writable := after_store b.raw v.id ctx.id off room
-  have keeps : Keeps b (written b ctx v off).2 := by
+  have h := record b.raw (storeRow off flags) #[v.id,ctx.id] room
+  have writable := after_store b.raw v.id ctx.id off room flags
+  have keeps : Keeps b (written b ctx v off flags).2 := by
     intro x live
     simp only [written,saved,stored,h.unchanged]
     exact live
@@ -86,10 +86,10 @@ theorem write_field (s : ParkSeeds) (b : SessionBuilder) (ctx : Value) (n : Nat)
     · rw [h.results]; have := ok.results; omega
   · intro k hk
     constructor
-    · change opens (openw (insertAt s.arithmetic k)) b mem_trusted v ctx off = _
-      rw [save_call]
+    · change opens (openw (insertAt s.arithmetic k)) b flags v ctx off = _
+      rw [save_call _ _ _ _ _ flags]
       exact congrArg (saved b) (run k (by omega)).1
-    rw [show k = k - storeDepth + storeDepth by omega,store_path]
+    rw [show k = k - storeDepth + storeDepth by omega,store_path _ _ _ _ _ flags]
     simp only [(run (k-storeDepth) (by omega)).2]
     rfl
 
@@ -144,8 +144,8 @@ theorem constant_tables (b : SessionBuilder) (ty : Ty) (code : Int64) :
   simp only [made,bindValue,oneAnswer,builtArgs,build_tables,ready_tables]
   rfl
 
-theorem store_tables (b : SessionBuilder) (ctx v : Value) (off : Int32) :
-    tables (written b ctx v off).2.raw.f = tables b.raw.f := by
+theorem store_tables (b : SessionBuilder) (ctx v : Value) (off : Int32) (flags : UInt32 := mem_trusted) :
+    tables (written b ctx v off flags).2.raw.f = tables b.raw.f := by
   simp only [written,saved,stored,commit,place_tables,ready_tables]
   rfl
 

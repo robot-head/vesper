@@ -1,8 +1,8 @@
 namespace Resumption.Vesper.Session
 open Transfer ResumeEquations
 
-theorem store_state (b : Builder) (v ctx : UInt32) (off : Int32) (room : Room b 2) :
-    let t := (stored b v ctx off).2
+theorem store_state (b : Builder) (v ctx : UInt32) (off : Int32) (room : Room b 2) (flags : UInt32 := mem_trusted) :
+    let t := (stored b v ctx off flags).2
     t.ssa = b.ssa ∧ t.f.dests = b.f.dests := by
   have w : Writable (withArgs b #[v,ctx]) :=
     ⟨room.writable.position,room.writable.openBlock,room.writable.fits⟩
@@ -14,21 +14,21 @@ theorem store_state (b : Builder) (v ctx : UInt32) (off : Int32) (room : Room b 
     unfold next
     rw [pos,kept.blocks]
     exact room.inside
-  have h := (read_back next (operandRow b (storeRow off) #[v,ctx]) size inside).1
-  have term : is_terminator (operandRow b (storeRow off) #[v,ctx]).cat = false := rfl
+  have h := (read_back next (operandRow b (storeRow off flags) #[v,ctx]) size inside).1
+  have term : is_terminator (operandRow b (storeRow off flags) #[v,ctx]).cat = false := rfl
   simp only [stored,commit,installed,term,Bool.false_eq_true,ite_false]
   exact ⟨saved,h.dests.trans kept.dests⟩
 
 theorem stored_headroom (b : SessionBuilder) (ctx v : Value) (off : Int32)
-    (n : Nat) (ok : Headroom b.raw ctx.id (n+2)) :
-    let out := (written b ctx v off).2
+    (n : Nat) (ok : Headroom b.raw ctx.id (n+2)) (flags : UInt32 := mem_trusted) :
+    let out := (written b ctx v off flags).2
     Headroom out.raw ctx.id n ∧ Keeps b out ∧ out.raw.f.blocks.size = b.raw.f.blocks.size := by
   have a := ok.capacity
   have room : Room b.raw 2 := {a.space.toRoom with args := by have := a.args; omega}
-  let t := (stored b.raw v.id ctx.id off).2
-  have h := record b.raw (storeRow off) #[v.id,ctx.id] room
-  have writable := after_store b.raw v.id ctx.id off room
-  obtain ⟨ssa,dests⟩ := store_state b.raw v.id ctx.id off room
+  let t := (stored b.raw v.id ctx.id off flags).2
+  have h := record b.raw (storeRow off flags) #[v.id,ctx.id] room
+  have writable := after_store b.raw v.id ctx.id off room flags
+  obtain ⟨ssa,dests⟩ := store_state b.raw v.id ctx.id off room flags
   have rows : RowsReady t := by
     refine ⟨(committed _ _ _ room ok.rows.toAligned).2,?_,?_⟩
     · change t.ssa.sealed.size = t.f.blocks.size

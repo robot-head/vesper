@@ -1,5 +1,11 @@
 # Manuscript publication checks
 
+## Chapter 1 staging operations (#7802)
+
+**Owner review requested** for the matrix and evidence. Rebuilt the complete session proof group against the CLI431 extraction after generalizing store flags, retaining the existing trusted defaults. The two kernel replay batches passed 242 roots, including the five new staged operation roots, in 95s. The memory operations preserve live identifiers, block count and imported signatures. The staged request theorem still requires these facts for the whole intervening path. Repeat via `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`.
+
+At `a5ae740c5` with CLI475 (`db49af1d894d6592433fa4163e2200f2588889e60176601f34657ee9ab642b3b`), `aspect manuscript bootstrap-evidence -- WASMTIME CLI LEAN WAL CORE WAC` passed in 39m03s. The report contains five replay entries and 3,154 theorems with only `propext`, `Classical.choice` and `Quot.sound`. This predates the new staging proofs.
+
 ## Chapter 1 extractor and native export regressions (#7802)
 
 **Owner review requested** for the validation record. With `VESPER` set to compiler SHA-256 `7e9a5941ccfa246b341481745d9c8c823c10dad6b76a1e8bc2443568a7c88871`, `VESPER_CLI_WASM` set to CLI509 (`5a92b80d6becb47aa901b3fb900297f949afd2c84bc7da0df6a3413f2eec7f13`), `VESPER_LEAN` selecting Lean 4.35 and `WASMTIME_BIN` selecting Wasmtime, `cargo +1.100.0 test -j 1 --locked -p vesper-cli-tests --test verify_extract_cli --test native_export_cli -- --test-threads=1 --nocapture` passed 35 extraction tests in 301.56s and 9 export tests in 0.78s, with none ignored. This includes the scalar constant and class scan regressions. The executable under test depends on the individual test. Wasm fixtures use the composed CLI and direct commands use the native compiler.

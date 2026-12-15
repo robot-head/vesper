@@ -98,8 +98,8 @@ def bindValue (b : SessionBuilder) (r : UInt32 × Builder) : Binding :=
 def saved (b : SessionBuilder) (r : UInt32 × Builder) : Sink :=
   ((),{ b with raw := r.2 })
 
-def storeRow (off : Int32) :=
-  { row storeCat storeOp 0 with flags := mem_trusted, offset := UInt64.ofInt (Int64.ofInt off.toInt).toInt }
+def storeRow (off : Int32) (flags : UInt32 := mem_trusted) :=
+  { row storeCat storeOp 0 with flags := flags, offset := UInt64.ofInt (Int64.ofInt off.toInt).toInt }
 
 def statusRow (code : Int64) :=
   { row constantCat 0 ty_i64.code with imm := UInt64.ofInt code.toInt }
@@ -108,9 +108,9 @@ def statusRow (code : Int64) :=
 abbrev storeDepth : Nat := 7
 abbrev wrapperDepth : Nat := 2
 
-theorem store_path (k : Nat) (b : SessionBuilder) (v ctx : Value) (off : Int32) :
-    «ins_store$fuel» (m := Option) (k+storeDepth) b mem_trusted v ctx off =
-      (do let r ← «Builder::none$fuel» k b.raw (storeRow off) #[v.id,ctx.id]
+theorem store_path (k : Nat) (b : SessionBuilder) (v ctx : Value) (off : Int32) (flags : UInt32 := mem_trusted) :
+    «ins_store$fuel» (m := Option) (k+storeDepth) b flags v ctx off =
+      (do let r ← «Builder::none$fuel» k b.raw (storeRow off flags) #[v.id,ctx.id]
           pure (saved b r)) := by
   simp only [Nat.add_succ, Nat.add_zero,
     «ins_store$fuel», «Builder::store$fuel», «$block_Builder::store_0$fuel»,

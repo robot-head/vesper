@@ -194,8 +194,8 @@ structure Space (b : Builder) : Prop extends Room b exitSlots where
   values : b.f.vals.size + 1 < invalid.toNat
   resultSpace : b.f.results.size + 1 < 2^32
 
-def stored (b : Builder) (x ctx : UInt32) (off : Int32) :=
-  commit b (storeRow off) #[x,ctx]
+def stored (b : Builder) (x ctx : UInt32) (off : Int32) (flags : UInt32 := mem_trusted) :=
+  commit b (storeRow off flags) #[x,ctx]
 
 def coded (b : Builder) (code : Int64) :=
   oneAnswer (builtArgs b (statusRow code) #[] ty_i64.code)
@@ -203,13 +203,13 @@ def coded (b : Builder) (code : Int64) :=
 def returned (b : Builder) (v : UInt32) := commit b (row returnCat 0 0) #[v]
 
 theorem after_store (b : Builder) (x ctx : UInt32) (off : Int32)
-    (ok : Room b #[x,ctx].size) :
-    let out := (stored b x ctx off).2
+    (ok : Room b #[x,ctx].size) (flags : UInt32 := mem_trusted) :
+    let out := (stored b x ctx off flags).2
     Ready out ∧ Writable out := by
   have w : Writable (withArgs b #[x,ctx]) :=
     ⟨ok.writable.position,ok.writable.openBlock,ok.writable.fits⟩
   obtain ⟨a,c,_,_⟩ := ensure_ready _ w ok.ready
-  have term : is_terminator (operandRow b (storeRow off) #[x,ctx]).cat = false := rfl
+  have term : is_terminator (operandRow b (storeRow off flags) #[x,ctx]).cat = false := rfl
   simp only [stored,commit,installed,term,Bool.false_eq_true,ite_false]
   exact ⟨⟨a.1,a.2⟩,⟨c.position,c.openBlock,c.fits⟩⟩
 
