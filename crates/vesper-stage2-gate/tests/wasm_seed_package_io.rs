@@ -9873,14 +9873,29 @@ fn stage2_infix_grouping_matches_lowering() {
     const IMPORTS: &str = r#"
 use @vesper/ast::{EX_BINARY, EX_UNARY, expr_at, none};
 use @vesper/ast::lower::{lower_source, n32};
-use @vesper/front::parse::{precedence};
-use @vesper/front::kinds::{k_eq, k_wrap_mul_eq};
+use @vesper/front::parse::{precedence, wrapping_place_at};
+use @vesper/front::util::{u8_at, w32};
+use @vesper/front::kinds::{k_eq, k_wrap_add_eq, k_wrap_mul_eq};
 use @vesper-std/intern::{symbol_from_id};
 "#;
     const MAIN: &str = r#"
 fn infix_acceptance(in source: Str, valid: bool) -> bool {
     let l = lower_source(in source);
     l.p.d.code.is_empty() == valid && (!valid || l.desync == 0)
+}
+
+fn place_probe(in src: Str, valid: bool) -> bool {
+    let l = lower_source(in src);
+    let start: u64 = "fn f() { ".as_bytes().len();
+    for op in 0..l.p.ntok {
+        if u8_at(in l.p.t.kind, op) == k_wrap_add_eq() {
+            let end = w32(in l.p.t.start, op);
+            return wrapping_place_at(in l.p, op, start) == valid
+                && !wrapping_place_at(in l.p, op, end)
+                && !wrapping_place_at(in l.p, 0, start);
+        }
+    }
+    false
 }
 
 pub fn main() -> u64 {
@@ -9908,6 +9923,14 @@ pub fn main() -> u64 {
         && infix_acceptance(in "fn f() { -1 +% -x +% ~y +% *z }", true)
         && infix_acceptance(in "fn f() { !x == !y }", true)
         && infix_acceptance(in "fn f() { x +% ~ }", false)
+        && place_probe(in "fn f() { x +%= y }", true)
+        && place_probe(in "fn f() { self.value /* gap */ .count +%= y }", true)
+        && place_probe(in "fn f() { state.linear +%= y }", true)
+        && place_probe(in "fn f() { value.self +%= y }", false)
+        && place_probe(in "fn f() { f() +%= y }", false)
+        && place_probe(in "fn f() { x[0] +%= y }", false)
+        && place_probe(in "fn f() { value. +%= y }", false)
+        && place_probe(in "fn f() { X +%= y }", false)
         && test_binary_grouping() && test_cast_operand()
         && test_binary_children()
         && nested_operator(in "fn f() { x +% y * z }", in "+%", in "*", false)
