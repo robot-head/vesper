@@ -58,14 +58,26 @@ and omit the block device. Set these fields on `BootOptions`.
 | `huge` | Require 2 MiB huge pages on a shared direct mapping |
 | `fault_mode` | `Restore::Direct`, `Restore::Minor` or `Restore::Missing` |
 
-Minor and missing fault modes require a shared 4 KiB mapping. The host
-uses a helper process during single-threaded user-mode restore and
-finishes every fault before entering KVM. Use an external timeout for
-guest execution because the exit budget only counts returned calls.
+Minor and missing fault modes require a shared 4 KiB mapping.
+`run_image` finishes every user-mode fault before entering KVM.
+`run_demand_image` takes the same arguments and keeps the helper
+running from registration through KVM teardown. Choose `Restore::Minor`
+or `Restore::Missing`. The helper uses a userfaultfd capable of handling
+kernel-originated faults. The call returns `KvmError::RestoreUnavailable`
+if the host denies that capability. Both modes fork the helper before
+opening KVM. Call them from a single-threaded process. Closing a control
+pipe stops the helper, and the caller checks its status before returning
+the guest result.
+
+`replay_demand(mode)` exercises PVH boot, console, block and network
+ioctl replay with the same helper and live user-mode faults. It returns
+0 on success, 77 for unavailable restore support or 1 on failure.
+Use an external timeout for guest execution because the exit budget
+only counts returned calls.
 The disk, network and socket backends are per-run in-memory devices.
 The guest output combines writes to port 0x10 and VirtIO console data.
 
-On an orderly halt, `run_image` returns `GuestRun.devices` as
+On an orderly halt, both entry points return `GuestRun.devices` as
 `Option::Some(DeviceReport)`. The built-in port and PVH probes return
 `Option::None` because they use no MMIO backends. The report owns the
 following values after guest RAM has been released.

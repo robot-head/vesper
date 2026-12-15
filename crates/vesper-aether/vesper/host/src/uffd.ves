@@ -1,7 +1,7 @@
 // Resolve a private sealed mapping with UFFDIO_CONTINUE or restore
 // anonymous RAM from that image with UFFDIO_COPY/UFFDIO_ZEROPAGE.
-// This is the user-mode-only syscall route. Complete user-space faults
-// before registering the mapping with KVM or handing it to write(2).
+// Eager and recording sessions need only user-mode faults. A live guest
+// requires a userfaultfd opened with kernel fault support.
 use super::snapshot::{Load, PAGE, RW, PRIVATE_ANON};
 use super::trace::{EINTR, MAP_FAILED};
 use super::hotset::RUN_WORDS;
@@ -11,7 +11,8 @@ use super::record::{
 };
 
 const SYS_USERFAULTFD: i64 = 323;
-const CLOEXEC_NONBLOCK_USER_ONLY: i64 = 0x80801;
+const CLOEXEC_NONBLOCK: i64 = 0x80800;
+const USER_MODE_ONLY: i64 = 1;
 const API: u64 = 0xaa;
 const MINOR_SHMEM: u64 = 1 << 10;
 const NEGOTIATE: u64 = 0xc018aa3f;
@@ -31,7 +32,10 @@ const EVENT_MASK: u64 = 0xff;
 const MINOR_FLAG: u64 = 4;
 const MESSAGE_BYTES: u64 = 32;
 const READABLE: u16 = 1;
-const IDLE_MILLIS: i32 = 3000;
+const HANGUP: u16 = 0x10;
+const PIPE_CLOEXEC: i32 = 0x80000;
+const POLL_PAIR: u64 = 2;
+const UNTIL_EVENT: i32 = -1;
 const WAIT_OPTIONS: i32 = 0;
 const EPERM: u32 = 1;
 const EACCES: u32 = 13;
@@ -43,7 +47,22 @@ pub copy enum Session {
     Populate,
     Record,
     RepeatPrefetch,
-    Concurrent
+    Concurrent,
+    GuestFaults,
+    ReplayGuest
+}
+
+pub fn demand(session: Session) -> bool {
+    session == Session::GuestFaults || session == Session::ReplayGuest
+}
+
+pub struct Service {
+    pid: i32,
+    stop: i32,
+}
+
+pub fn inactive() -> Service {
+    Service { pid: -1, stop: -1 }
 }
 
 pub copy enum Restore {
@@ -227,13 +246,16 @@ fn valid_fault(region: Region, event: u64, flags: u64, address: u64, expected: u
 
 fn serve(
     fd: i32,
+    stop: i32,
     region: Region,
     in zeros: Slice[u8],
     in runs: Slice[u64],
     in order: Slice[u64],
     log: u64,
-    concurrent: bool
+    session: Session
 ) -> bool eff [Ffi[KvmHost]] {
+    let concurrent = session == Session::Concurrent;
+    let guest = demand(session);
     let recording = log != MAP_FAILED;
     let limit = if recording {
         order.len()
@@ -243,8 +265,8 @@ fn serve(
     let mut index: u64 = 0;
     let mut events: u64 = 0;
     let mut next: u64 = 0;
-    while index < limit {
-        if !recording && runs.try_get(next) == Option::Some(index) {
+    loop {
+        if !recording && !guest && runs.try_get(next) == Option::Some(index) {
             index = index +% runs.try_get(next +% 1).unwrap_or(0);
             next = next +% RUN_WORDS;
             continue;
@@ -254,12 +276,28 @@ fn serve(
         } else {
             index *% PAGE
         };
-        let mut item = PollFd { fd, events: READABLE, revents: 0 };
-        let (ready, err) = KvmHost::poll(inout item, 1, IDLE_MILLIS);
+        let mut items = FaultPoll {
+            fd,
+            events: READABLE,
+            revents: 0,
+            stop,
+            stop_events: 0,
+            stop_revents: 0
+        };
+        let (ready, err) = KvmHost::poll_faults(inout items, POLL_PAIR, UNTIL_EVENT);
         if ready < 0 && err == EINTR {
             continue;
         }
-        if ready != 1 || item.revents != READABLE {
+        if ready <= 0 {
+            return false;
+        }
+        if items.stop_revents == HANGUP && items.revents == 0 {
+            if session == Session::ReplayGuest {
+                return index > 0 && index < limit;
+            }
+            return guest || index == limit;
+        }
+        if items.revents != READABLE || (!guest && index >= limit) {
             return false;
         }
         let mut fault = UffdMessage { event: 0, flags: 0, address: 0, thread: 0 };
@@ -267,7 +305,7 @@ fn serve(
         if n < 0 && (error == EINTR || error == EAGAIN) {
             continue;
         }
-        let offset = if concurrent {
+        let offset = if concurrent || guest {
             (fault.address -% region.base) & ~(PAGE -% 1)
         } else {
             expected_offset
@@ -295,7 +333,6 @@ fn serve(
         }
         index = index +% 1;
     }
-    true
 }
 
 fn reap(pid: i32) -> bool eff [Ffi[KvmHost]] {
@@ -309,17 +346,19 @@ fn reap(pid: i32) -> bool eff [Ffi[KvmHost]] {
     }
 }
 
-// The runner forks before opening KVM. The helper holds the only open
-// descriptor while its parent touches RAM. On failure or idle timeout the
-// helper exits and the last close releases any blocked parent fault.
+// Only the parent retains the stop pipe's writer. The guest can remain
+// idle without a timeout. Parent death closes the writer as well, so
+// the helper is never left waiting for a predeclared number of faults.
 fn populate(
     region: Region,
     in runs: Slice[u64],
     in touches: Slice[u64],
     session: Session,
-    inout record: FaultRecord
+    inout record: FaultRecord,
+    inout service: Service
 ) -> Option[bool] eff [Ffi[KvmHost]] {
-    let recording = session != Session::Populate;
+    let guest = demand(session);
+    let recording = session != Session::Populate && !guest;
     let concurrent = session == Session::Concurrent;
     let order = if recording {
         match expected(region.capacity, in runs, in touches) {
@@ -329,7 +368,12 @@ fn populate(
     } else {
         ChunkSeq::new[u64]()
     };
-    let (raw, err) = KvmHost::syscall(SYS_USERFAULTFD, CLOEXEC_NONBLOCK_USER_ONLY);
+    let flags = if session == Session::GuestFaults {
+        CLOEXEC_NONBLOCK
+    } else {
+        CLOEXEC_NONBLOCK | USER_MODE_ONLY
+    };
+    let (raw, err) = KvmHost::syscall(SYS_USERFAULTFD, flags);
     if raw < 0 {
         return failure(err);
     }
@@ -375,7 +419,11 @@ fn populate(
         let _ = KvmHost::close(fd);
         return Option::Some(false);
     }
-    let served = touch(fd, region, in runs, in touches, in order.as_slice(), log, concurrent);
+    let started = start(fd, region, in runs, in order.as_slice(), log, session, inout service);
+    if guest {
+        return Option::Some(started);
+    }
+    let served = started && touch(region, in touches, log, concurrent, inout service);
     if !recording {
         return Option::Some(served);
     }
@@ -399,30 +447,73 @@ fn visit(base: u64, in touches: Slice[u64]) eff [Ffi[KvmHost]] {
     }
 }
 
-fn touch(
+pub fn finish(inout service: Service) -> bool eff [Ffi[KvmHost]] {
+    if service.pid < 0 {
+        return true;
+    }
+    let closed = KvmHost::close(service.stop);
+    let ok = reap(service.pid);
+    service.pid = -1;
+    service.stop = -1;
+    closed == 0 && ok
+}
+
+fn start(
     fd: i32,
     region: Region,
     in runs: Slice[u64],
-    in touches: Slice[u64],
     in order: Slice[u64],
     log: u64,
-    concurrent: bool
+    session: Session,
+    inout service: Service
 ) -> bool eff [Ffi[KvmHost]] {
     let mut zeros = ChunkSeq::new[u8]();
     zeros.resize(PAGE, 0);
+    let mut pipe = PipeEnds { reader: -1, writer: -1 };
+    let (opened, _) = KvmHost::pipe2(inout pipe, PIPE_CLOEXEC);
+    if opened != 0 {
+        let _ = KvmHost::close(fd);
+        return false;
+    }
     let pid = KvmHost::fork();
     if pid == 0 {
-        let ok = serve(fd, region, in zeros.as_slice(), in runs, in order, log, concurrent);
+        let _ = KvmHost::close(pipe.writer);
+        let ok = serve(
+            fd,
+            pipe.reader,
+            region,
+            in zeros.as_slice(),
+            in runs,
+            in order,
+            log,
+            session
+        );
         KvmHost::exit_child(if ok { 0 } else { 1 });
         return false;
     }
+    // The child alone owns the userfaultfd. An error closes its last
+    // reference and releases blocked faults before waitpid reports failure.
     let _ = KvmHost::close(fd);
+    let _ = KvmHost::close(pipe.reader);
     if pid < 0 {
+        let _ = KvmHost::close(pipe.writer);
         return false;
     }
+    service.pid = pid;
+    service.stop = pipe.writer;
+    true
+}
+
+fn touch(
+    region: Region,
+    in touches: Slice[u64],
+    log: u64,
+    concurrent: bool,
+    inout service: Service
+) -> bool eff [Ffi[KvmHost]] {
     if concurrent {
         let ok = concurrent_touch(region.base, in touches);
-        return reap(pid) && ok;
+        return finish(inout service) && ok;
     }
     if log != MAP_FAILED {
         visit(region.base, in touches);
@@ -434,7 +525,7 @@ fn touch(
             offset = offset +% PAGE;
         }
     }
-    reap(pid)
+    finish(inout service)
 }
 
 pub fn restore(
@@ -445,7 +536,8 @@ pub fn restore(
     in runs: Slice[u64],
     in touches: Slice[u64],
     session: Session,
-    inout record: FaultRecord
+    inout record: FaultRecord,
+    inout service: Service
 ) -> Load eff [Ffi[KvmHost]] {
     if mode == Restore::Direct {
         return Load::Loaded(source, entry);
@@ -464,7 +556,8 @@ pub fn restore(
         in runs,
         in touches,
         session,
-        inout record
+        inout record,
+        inout service
     );
     if mode == Restore::Missing {
         let _ = KvmHost::munmap(source, capacity);
