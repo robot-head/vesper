@@ -461,10 +461,10 @@ index 00000000..35fe9916
 +}
 diff --git a/crates/vesper-port-harness/src/bin/vesper-glue.rs b/crates/vesper-port-harness/src/bin/vesper-glue.rs
 new file mode 100644
-index 00000000..9d5c549e
+index 00000000..dcbc90c0
 --- /dev/null
 +++ b/crates/vesper-port-harness/src/bin/vesper-glue.rs
-@@ -0,0 +1,1578 @@
+@@ -0,0 +1,1602 @@
 +//! Replay glue generator (used only at the `rust-compiler-final` tag, next to
 +//! the recorder): writes the Vesper package that replays a recorded golden.
 +//!
@@ -520,6 +520,7 @@ index 00000000..9d5c549e
 +    U64,
 +    Usize,
 +    Bool,
++    I32,
 +    I64,
 +    F32,
 +    F64,
@@ -534,6 +535,7 @@ index 00000000..9d5c549e
 +            "u64" => Sc::U64,
 +            "usize" => Sc::Usize,
 +            "bool" => Sc::Bool,
++            "i32" => Sc::I32,
 +            "i64" => Sc::I64,
 +            "f32" => Sc::F32,
 +            "f64" => Sc::F64,
@@ -548,6 +550,7 @@ index 00000000..9d5c549e
 +            Sc::U64 => "u64",
 +            Sc::Usize => "usize",
 +            Sc::Bool => "bool",
++            Sc::I32 => "i32",
 +            Sc::I64 => "i64",
 +            Sc::F32 => "f32",
 +            Sc::F64 => "f64",
@@ -558,6 +561,7 @@ index 00000000..9d5c549e
 +        match self {
 +            Sc::U64 => v.to_string(),
 +            Sc::Bool => format!("if {v} {{ 1 }} else {{ 0 }}"),
++            Sc::I32 => format!("wrapping_u64(widen_i64({v}))"),
 +            Sc::I64 => format!("wrapping_u64({v})"),
 +            Sc::F64 => format!("to_bits_f64({v})"),
 +            Sc::F32 => format!("widen_u64(to_bits_f32({v}))"),
@@ -570,6 +574,7 @@ index 00000000..9d5c549e
 +            Sc::U64 => e.to_string(),
 +            Sc::Usize => format!("size_of_word({e})"),
 +            Sc::Bool => format!("{e} != 0"),
++            Sc::I32 => format!("wrapping_i32(wrapping_u32({e}))"),
 +            Sc::I64 => format!("wrapping_i64({e})"),
 +            Sc::U32 => format!("wrapping_u32({e})"),
 +            Sc::U16 => format!("wrapping_u16({e})"),
@@ -808,7 +813,7 @@ index 00000000..9d5c549e
 +    }
 +    if let Some(inner) = t.strip_prefix("Option[").and_then(|r| r.strip_suffix(']')) {
 +        return match parse_ty(inner, known)? {
-+            elem @ Ty::Scalar(_) => Ok(Ty::Option(Box::new(elem))),
++            elem @ (Ty::Scalar(_) | Ty::Named(_)) => Ok(Ty::Option(Box::new(elem))),
 +            _ => Err(format!("unsupported element type `{inner}`")),
 +        };
 +    }
@@ -1027,7 +1032,7 @@ index 00000000..9d5c549e
 +                }
 +                Ok(())
 +            }
-+            Ty::Slice(e) | Ty::Seq(e) => self.reach(e, seen),
++            Ty::Slice(e) | Ty::Seq(e) | Ty::Option(e) => self.reach(e, seen),
 +            _ => Ok(()),
 +        }
 +    }
@@ -1081,6 +1086,8 @@ index 00000000..9d5c549e
 +    put_items: BTreeMap<String, Ty>,
 +    /// Some function has an `inout` parameter, whose end state follows the result.
 +    separator: bool,
++    /// Types an `Option` result holds, whose word count a `None` pads out to.
++    option_named: BTreeSet<String>,
 +}
 +
 +impl Needs {
@@ -1116,7 +1123,7 @@ index 00000000..9d5c549e
 +fn supported(model: &Model, f: &Func, used: &mut BTreeSet<String>, sessions: &BTreeSet<String>) -> Result<(), String> {
 +    for p in &f.params {
 +        if let (Ty::Named(n), "inout") = (&p.ty, p.mode.as_str()) {
-+            if !sessions.contains(n) {
++            if !sessions.contains(n) && !matches!(model.decls.get(n), Some(Decl::Struct(_))) {
 +                return Err(format!("`inout` parameter of type `{n}`"));
 +            }
 +        }
@@ -1608,7 +1615,15 @@ index 00000000..9d5c549e
 +                    need.words = true;
 +                    need.next_call(&p.ty);
 +                    need.arg_named.insert(n.clone());
-+                    pass.push(if p.mode == "in" { format!("in a{i}") } else { format!("a{i}") });
++                    if inout {
++                        // A copy struct the call updates: its words after the call follow the result.
++                        pass.push(format!("inout a{i}"));
++                        need.separator = true;
++                        need.put_named.insert(n.clone());
++                        let _ = write!(posts, "push_separator(inout got);\nput_{}(inout got, a{i});\n", snake(n));
++                    } else {
++                        pass.push(if p.mode == "in" { format!("in a{i}") } else { format!("a{i}") });
++                    }
 +                    format!("arg_{}(in text, in ix, c, {ai})", snake(n))
 +                }
 +                _ => unreachable!(),
@@ -1638,6 +1653,14 @@ index 00000000..9d5c549e
 +                Ty::String => format!("push_bytes(inout got, in {v}.as_bytes());"),
 +                Ty::Option(e) => {
 +                    // The recorder writes the tag, then the value, as one `w` token.
++                    if let Ty::Named(n) = &**e {
++                        // A `None` is its tag and as many zero words as the value has.
++                        need.option_named.insert(n.clone());
++                        let (s, w) = (snake(n), upper(&snake(n)));
++                        return format!(
++                            "let mut ow = ChunkSeq::new[u64]();\n            match {v} {{\n                Option::Some(x) => {{\n                    ow.push(OPTION_SOME);\n                    push_{s}(inout ow, x);\n                }},\n                Option::None => {{\n                    ow.push(OPTION_NONE);\n                    for _ in 0..{w}_WORDS {{\n                        ow.push(0);\n                    }}\n                }},\n            }}\n            push_words(inout got, in ow.as_slice());"
++                        );
++                    }
 +                    let Ty::Scalar(sc) = &**e else { unreachable!() };
 +                    format!(
 +                        "let mut ow = ChunkSeq::new[u64]();\n            match {v} {{\n                Option::Some(x) => {{\n                    ow.push(OPTION_SOME);\n                    ow.push({});\n                }},\n                Option::None => {{\n                    ow.push(OPTION_NONE);\n                    ow.push(0);\n                }},\n            }}\n            push_words(inout got, in ow.as_slice());",
@@ -1730,7 +1753,8 @@ index 00000000..9d5c549e
 +
 +    // The codec of every named type.
 +    let mut codec = String::new();
-+    let width_const: BTreeSet<String> = need.items.values().filter_map(|t| if let Ty::Named(n) = t { Some(n.clone()) } else { None }).collect();
++    let mut width_const: BTreeSet<String> = need.items.values().filter_map(|t| if let Ty::Named(n) = t { Some(n.clone()) } else { None }).collect();
++    width_const.extend(need.option_named.iter().cloned());
 +    for n in &used {
 +        // An owned handle is read out through its public fields, not as words.
 +        if handles.contains(n) {
