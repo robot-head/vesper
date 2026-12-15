@@ -49,7 +49,7 @@ const CONTINUATION: u8 = 0x5d;
 const ARRAY: u8 = 0x5e;
 const MAX_ARRAY_LENGTH: u64 = 65536;
 const REF: u8 = 0x64;
-const NULLABLE_REF_TYPE: u8 = 0x63;
+pub const NULLABLE_REF_TYPE: u8 = 0x63;
 const DECLARATIVE: u64 = 3;
 const ELEMENT_EXPRESSIONS: u64 = 4;
 const FUNCTION_ELEMENT: u8 = 0;
@@ -69,6 +69,8 @@ const FUNCTION_IMPORT: u8 = 0;
 const TABLE_KIND: u8 = 1;
 const MEMORY_IMPORT: u8 = 2;
 const GLOBAL_KIND: u8 = 3;
+// High-bit value kinds encode module-local, canonical function types.
+pub const TYPED_FUNC: u8 = 0x80;
 const MAX_TYPES: u64 = 128;
 const MAX_LOCALS: u64 = 4096;
 const MAX_FUNCTIONS: u64 = 1024;
@@ -280,6 +282,21 @@ pub fn cont_type(in types: Slice[Signature], index: u64) eff [Fail[u64]] {
     require(type_at(in types, index).result == CONT_TYPE);
 }
 
+pub fn function_heap_type(
+    in bytes: Slice[u8],
+    inout c: Cursor,
+    in types: Slice[Signature]
+) -> u8 eff [Fail[u64]] {
+    let first = read(in bytes, inout c);
+    if reference(first) {
+        return first;
+    }
+    c.pos = c.pos -% 1;
+    let t = type_at(in types, leb(in bytes, inout c, TYPE_INDEX_BITS, true));
+    require(t.result != CONT_TYPE && t.result != ARRAY_TYPE && t.result != YIELD_PAIR);
+    TYPED_FUNC | wrapping_u8(t.canonical)
+}
+
 fn signature(
     in bytes: Slice[u8],
     inout c: Cursor,
@@ -312,7 +329,10 @@ fn signature(
     let n = index(in bytes, inout c);
     require(n <= MAX_LOCALS);
     let returns = Cursor { pos: c.pos, end: c.pos +% n };
-    let result = if n == 1 {
+    let result = if n == 1 && bytes.try_get(c.pos).unwrap_or(EMPTY) == NULLABLE_REF_TYPE {
+        c.pos = c.pos +% 1;
+        function_heap_type(in bytes, inout c, in types)
+    } else if n == 1 {
         valtype(in bytes, inout c)
     } else if n == HANDLER_RESULTS && bytes.try_get(c.pos +% 1).unwrap_or(EMPTY) == REF {
         require(arity == 0 && valtype(in bytes, inout c) == I32 && read(in bytes, inout c) == REF);
@@ -339,6 +359,10 @@ pub fn canonical_type(
     in types: Slice[Signature],
     fallback: u64
 ) -> u64 eff [Fail[u64]] {
+    // Canonical heap type indices only have meaning inside this module.
+    if fallback == NO_START && sig.result >= TYPED_FUNC {
+        return NO_START;
+    }
     for i in 0..types.len() {
         let prior = type_at(in types, i);
         if matches_signature(in bytes, sig, prior) {
@@ -353,7 +377,7 @@ fn matches_signature(in bytes: Slice[u8], a: Signature, b: Signature) -> bool {
     let right = Cursor { pos: b.params, end: b.params +% b.arity };
     a.result == b.result
         && a.arity == b.arity
-        && same(in bytes, a.returns, b.returns)
+        && (a.result != MULTI_RESULT || same(in bytes, a.returns, b.returns))
         && same(in bytes, left, right)
 }
 
@@ -651,7 +675,7 @@ pub fn read_linked(
                             Option::Some(func) => func,
                             Option::None => return Fail::raise(LINK_ERROR),
                         };
-                        if !matches_signature(in bytes, t, f.signature) {
+                        if t.result >= TYPED_FUNC || !matches_signature(in bytes, t, f.signature) {
                             return Fail::raise(LINK_ERROR);
                         }
                         f.signature = t;

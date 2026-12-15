@@ -20,7 +20,8 @@ use self::ops::{
     F32_CONST, F64_CONST, is_unary, is_memory, cost, unary, binary, memory, REF_FUNC, CONT_NEW,
     SUSPEND, RESUME, SIMD, V128_LOAD, V128_STORE, V128_CONST, I64X2_ADD, LANE_BYTES, VECTOR_BYTES,
     CALL_INDIRECT, MEM_GROW, GLOBAL_GET, GLOBAL_SET, REF_NULL, REF_IS_NULL, TABLE_GET, TABLE_SET,
-    TABLE_GROW, TABLE_SIZE, TABLE_FILL, TABLE_INIT, ELEM_DROP, REF_EQ, GC_PREFIX
+    TABLE_GROW, TABLE_SIZE, TABLE_FILL, TABLE_INIT, ELEM_DROP, REF_EQ, GC_PREFIX, RETURN_CALL,
+    RETURN_CALL_INDIRECT
 };
 
 const ENTRY_COST: u64 = 1;
@@ -763,7 +764,9 @@ fn run(
         charge(inout charged, budget, cost(op), inout consumed);
         // Calls and explicit traps publish pending fuel. Hardware traps
         // expose the last published counter in Wasmtime's Store.
-        if op == CALL || op == CALL_INDIRECT || op == TRAP || op == RESUME || op == SUSPEND {
+        let tail = op == RETURN_CALL || op == RETURN_CALL_INDIRECT;
+        let call = tail || op == CALL || op == CALL_INDIRECT;
+        if call || op == TRAP || op == RESUME || op == SUSPEND {
             consumed = charged;
         }
         // An offset that cannot fit even at address zero in the largest
@@ -908,12 +911,15 @@ fn run(
             unwind(inout vm.stack, active.height +% arm.height, 0);
             vm.stack.push(value);
             vm.stack.push(token);
-        } else if op == CALL || op == CALL_INDIRECT {
-            if op == CALL_INDIRECT {
+        } else if call {
+            if op == CALL_INDIRECT || op == RETURN_CALL_INDIRECT {
                 inst.arg = indirect(in module, in storage, inst, pop(inout vm.stack));
             }
             match module.imports.try_get(inst.arg) {
                 Option::Some(symbol) => {
+                    if tail {
+                        active.pc = active.end;
+                    }
                     let arg = pop(inout vm.stack);
                     if symbol == LOG {
                         let ptr = pop(inout vm.stack);
@@ -928,10 +934,17 @@ fn run(
                     }
                 },
                 Option::None => {
-                    if callers.len() >= MAX_CALL_DEPTH {
-                        return Fail::raise(STACK_OVERFLOW);
+                    if tail {
+                        // Retain just the new arguments above the caller's
+                        // stack base, then replace this activation in place.
+                        unwind(inout vm.stack, active.height, inst.carry);
+                        unwind(inout vm.locals, active.base, 0);
+                    } else {
+                        if callers.len() >= MAX_CALL_DEPTH {
+                            return Fail::raise(STACK_OVERFLOW);
+                        }
+                        callers.push(active);
                     }
-                    callers.push(active);
                     checkpoint = true;
                     let callee = inst.arg -% module.imports.len();
                     active = enter(in module, in program, callee, inout vm);

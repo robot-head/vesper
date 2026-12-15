@@ -7,8 +7,8 @@ use self::binary::{
 };
 use self::module::{
     Module, Function, function_at, type_at, cont_type, CONT_REF, NULLABLE_CONT, PRODUCER_REF,
-    YIELD_PAIR, TYPE_INDEX_BITS, CONT_TYPE, same, table_at, valtype, MAX_MODULE_LOCALS, NO_START,
-    ARRAY_TYPE, canonical_type
+    YIELD_PAIR, TYPE_INDEX_BITS, CONT_TYPE, table_at, valtype, MAX_MODULE_LOCALS, NO_START,
+    ARRAY_TYPE, canonical_type, TYPED_FUNC, NULLABLE_REF_TYPE, function_heap_type
 };
 use self::host::{parameter, parameters, result_type};
 use self::float::{conversion, convert_from, convert_to, saturating_opcode};
@@ -20,7 +20,7 @@ use self::ops::{
     alignment, binary_type, REF_FUNC, CONT_NEW, SUSPEND, RESUME, SIMD, V128_LOAD, V128_STORE,
     V128_CONST, I64X2_ADD, LANE_BYTES, VECTOR_BYTES, LOG2_VECTOR, REF_NULL, REF_IS_NULL, TABLE_GET,
     TABLE_SET, TABLE_GROW, TABLE_SIZE, TABLE_FILL, TABLE_COPY, SELECT_TYPED, TABLE_INIT, ELEM_DROP,
-    REF_EQ, GC_PREFIX, ARRAY_LEN
+    REF_EQ, GC_PREFIX, ARRAY_LEN, RETURN_CALL, RETURN_CALL_INDIRECT
 };
 
 const UNKNOWN: u8 = 0;
@@ -87,48 +87,91 @@ fn frame(in frames: Slice[Frame], depth: u64) -> Frame eff [Fail[u64]] {
     }
 }
 
+fn subtype(t: u8, expected: u8) -> bool {
+    t == expected
+        || ((t == PRODUCER_REF || t >= TYPED_FUNC) && expected == FUNCREF)
+        || (t == CONT_REF && expected == NULLABLE_CONT)
+}
+
 fn take(inout types: ChunkSeq[u8], scope: Frame, expected: u8) -> u8 eff [Fail[u64]] {
     if types.len() == scope.base && scope.dead {
         return UNKNOWN;
     }
     require(types.len() > scope.base);
     let t = types.pop().unwrap_or(UNKNOWN);
-    require(
-        t == UNKNOWN
-            || expected == UNKNOWN
-            || t == expected
-            || (t == PRODUCER_REF && expected == FUNCREF)
-            || (t == CONT_REF && expected == NULLABLE_CONT)
-    );
+    require(t == UNKNOWN || expected == UNKNOWN || subtype(t, expected));
     t
+}
+
+// A single nullable function result can include a signed heap type
+// immediate. Its span counts the result, not the extra binary bytes.
+fn group_type(in bytes: Slice[u8], in module: Module, pos: u64) -> u8 eff [Fail[u64]] {
+    let kind = bytes.try_get(pos).unwrap_or(EMPTY);
+    if kind == NULLABLE_REF_TYPE {
+        let mut c = Cursor { pos: pos +% 1, end: bytes.len() };
+        return function_heap_type(in bytes, inout c, in module.types.as_slice());
+    }
+    kind
+}
+
+fn matches_group(
+    in bytes: Slice[u8],
+    in module: Module,
+    actual: Cursor,
+    expected: Cursor,
+    exact: bool
+) -> bool eff [Fail[u64]] {
+    let count = actual.end -% actual.pos;
+    if count != expected.end -% expected.pos {
+        return false;
+    }
+    for i in 0..count {
+        let a = group_type(in bytes, in module, actual.pos +% i);
+        let b = group_type(in bytes, in module, expected.pos +% i);
+        if a != b && (exact || !subtype(a, b)) {
+            return false;
+        }
+    }
+    true
 }
 
 // Tuples use spans in the module's type section. Pop in reverse
 // operand order and preserve the declaration order when re-pushing.
 fn take_group(
     in bytes: Slice[u8],
+    in module: Module,
     inout types: ChunkSeq[u8],
     scope: Frame,
     group: Cursor
 ) eff [Fail[u64]] {
     for i in 0..group.end -% group.pos {
-        let _ = take(inout types, scope, bytes.try_get(group.end -% i -% 1).unwrap_or(EMPTY));
+        let _ = take(inout types, scope, group_type(in bytes, in module, group.end -% i -% 1));
     }
 }
 
-fn push_group(in bytes: Slice[u8], inout types: ChunkSeq[u8], group: Cursor) eff [Fail[u64]] {
+fn push_group(
+    in bytes: Slice[u8],
+    in module: Module,
+    inout types: ChunkSeq[u8],
+    group: Cursor
+) eff [Fail[u64]] {
     require(types.len() +% group.end -% group.pos <= MAX_OPS);
     for i in group.pos..group.end {
-        types.push(bytes.try_get(i).unwrap_or(EMPTY));
+        types.push(group_type(in bytes, in module, i));
     }
 }
 
-fn close(in bytes: Slice[u8], inout types: ChunkSeq[u8], scope: Frame) eff [Fail[u64]] {
+fn close(
+    in bytes: Slice[u8],
+    in module: Module,
+    inout types: ChunkSeq[u8],
+    scope: Frame
+) eff [Fail[u64]] {
     if scope.handler {
         let _ = take(inout types, scope, CONT_REF);
         let _ = take(inout types, scope, I32);
     } else {
-        take_group(in bytes, inout types, scope, scope.outputs);
+        take_group(in bytes, in module, inout types, scope, scope.outputs);
     }
     require(types.len() == scope.base);
 }
@@ -193,7 +236,7 @@ pub fn link_program(
         if let Option::Some(item) = program.code.try_get(i) {
             // Both direct calls and non-null function references address
             // the provider's private slots, regardless of import order.
-            if item.op == CALL || item.op == REF_FUNC {
+            if item.op == CALL || item.op == RETURN_CALL || item.op == REF_FUNC {
                 let mut relocated = item;
                 relocated.arg = item.arg +% first_private;
                 program.code.try_set(i, relocated);
@@ -303,7 +346,7 @@ fn validate_function(
                 handler = sig.result == YIELD_PAIR;
             }
             require(state.scopes.len() < MAX_NESTING);
-            take_group(in bytes, inout state.values, scope, inputs);
+            take_group(in bytes, in module, inout state.values, scope, inputs);
             state.scopes.push(Frame {
                 opener: pc,
                 alternate: 0,
@@ -313,9 +356,9 @@ fn validate_function(
                 handler,
                 dead: false
             });
-            push_group(in bytes, inout state.values, inputs);
+            push_group(in bytes, in module, inout state.values, inputs);
         } else if op == ELSE || op == END {
-            close(in bytes, inout state.values, scope);
+            close(in bytes, in module, inout state.values, scope);
             let _ = state.scopes.pop();
             let mut opening = code.try_get(scope.opener).unwrap_or(instruction(TRAP));
             if op == ELSE {
@@ -325,7 +368,7 @@ fn validate_function(
                 alternate.alternate = pc;
                 alternate.dead = false;
                 state.scopes.push(alternate);
-                push_group(in bytes, inout state.values, scope.inputs);
+                push_group(in bytes, in module, inout state.values, scope.inputs);
             } else {
                 opening.end = pc +% 1;
                 if scope.alternate != 0 {
@@ -333,14 +376,14 @@ fn validate_function(
                     other.end = pc +% 1;
                     code.try_set(scope.alternate, other);
                 } else if opening.op == IF {
-                    require(same(in bytes, scope.inputs, scope.outputs));
+                    require(matches_group(in bytes, in module, scope.inputs, scope.outputs, false));
                     opening.arg = opening.end;
                 }
                 if scope.handler {
                     state.values.push(I32);
                     state.values.push(CONT_REF);
                 } else {
-                    push_group(in bytes, inout state.values, scope.outputs);
+                    push_group(in bytes, in module, inout state.values, scope.outputs);
                 }
             }
             code.try_set(scope.opener, opening);
@@ -368,7 +411,7 @@ fn validate_function(
                     require(!target.handler);
                     target.outputs
                 };
-                require(i == 0 || same(in bytes, label, t));
+                require(i == 0 || matches_group(in bytes, in module, label, t, true));
                 label = t;
                 inst.arg = target.opener;
                 inst.height = target.base;
@@ -377,9 +420,9 @@ fn validate_function(
                     code.push(inst);
                 }
             }
-            take_group(in bytes, inout state.values, scope, label);
+            take_group(in bytes, in module, inout state.values, scope, label);
             if op == BR_IF {
-                push_group(in bytes, inout state.values, label);
+                push_group(in bytes, in module, inout state.values, label);
             } else {
                 unreachable(inout state.values, inout state.scopes, scope);
             }
@@ -388,7 +431,7 @@ fn validate_function(
             }
         } else if op == RETURN || op == TRAP {
             if op == RETURN {
-                take_group(in bytes, inout state.values, scope, f.signature.returns);
+                take_group(in bytes, in module, inout state.values, scope, f.signature.returns);
             }
             unreachable(inout state.values, inout state.scopes, scope);
         } else if op == GET || op == SET || op == TEE {
@@ -425,8 +468,7 @@ fn validate_function(
                 state.values.push(kind);
             }
         } else if op == REF_NULL {
-            let kind = read(in bytes, inout c);
-            require(reference(kind));
+            let kind = function_heap_type(in bytes, inout c, in module.types.as_slice());
             state.values.push(kind);
         } else if op == REF_EQ || op == GC_PREFIX {
             if op == GC_PREFIX {
@@ -438,7 +480,9 @@ fn validate_function(
             state.values.push(I32);
         } else if op == REF_IS_NULL {
             let kind = take(inout state.values, scope, UNKNOWN);
-            require(kind == UNKNOWN || reference(kind) || kind == PRODUCER_REF);
+            require(
+                kind == UNKNOWN || reference(kind) || kind == PRODUCER_REF || kind >= TYPED_FUNC
+            );
             state.values.push(I32);
         } else if op == REF_FUNC {
             let slot = index(in bytes, inout c);
@@ -478,37 +522,58 @@ fn validate_function(
                 inst.carry = 1;
             }
             state.values.push(I32);
-        } else if op == CALL_INDIRECT {
-            let sig = type_at(in module.types.as_slice(), index(in bytes, inout c));
-            require(
-                sig.result != CONT_TYPE && sig.result != ARRAY_TYPE && sig.result != YIELD_PAIR
-            );
-            inst.height = index(in bytes, inout c);
-            require(table_at(in module.tables.as_slice(), inst.height).kind == FUNCREF);
-            inst.arg = sig.canonical;
-            let _ = take(inout state.values, scope, I32);
-            let inputs = Cursor { pos: sig.params, end: sig.params +% sig.arity };
-            take_group(in bytes, inout state.values, scope, inputs);
-            push_group(in bytes, inout state.values, sig.returns);
-        } else if op == CALL {
-            let slot = index(in bytes, inout c);
-            inst.arg = slot;
-            match module.imports.try_get(slot) {
-                Option::Some(symbol) => {
-                    for p in 0..parameters(symbol) {
-                        let _ = take(inout state.values, scope, parameter(symbol));
-                    }
-                    let t = result_type(symbol);
-                    if t != EMPTY {
-                        state.values.push(t);
-                    }
-                },
-                Option::None => {
-                    let sig = function_at(in module, slot -% module.imports.len()).signature;
-                    let inputs = Cursor { pos: sig.params, end: sig.params +% sig.arity };
-                    take_group(in bytes, inout state.values, scope, inputs);
-                    push_group(in bytes, inout state.values, sig.returns);
-                },
+        } else if op == CALL_INDIRECT
+            || op == CALL
+            || op == RETURN_CALL
+            || op == RETURN_CALL_INDIRECT
+        {
+            let indirect = op == CALL_INDIRECT || op == RETURN_CALL_INDIRECT;
+            let tail = op == RETURN_CALL || op == RETURN_CALL_INDIRECT;
+            inst.arg = index(in bytes, inout c);
+            if !indirect && inst.arg < module.imports.len() {
+                let symbol = module.imports.try_get(inst.arg).unwrap_or(0);
+                for p in 0..parameters(symbol) {
+                    let _ = take(inout state.values, scope, parameter(symbol));
+                }
+                let t = result_type(symbol);
+                if tail {
+                    require(f.signature.result == t);
+                } else if t != EMPTY {
+                    state.values.push(t);
+                }
+            } else {
+                let sig = if indirect {
+                    let target = type_at(in module.types.as_slice(), inst.arg);
+                    require(
+                        target.result != CONT_TYPE
+                            && target.result != ARRAY_TYPE
+                            && target.result != YIELD_PAIR
+                    );
+                    inst.height = index(in bytes, inout c);
+                    require(table_at(in module.tables.as_slice(), inst.height).kind == FUNCREF);
+                    inst.arg = target.canonical;
+                    let _ = take(inout state.values, scope, I32);
+                    target
+                } else {
+                    function_at(in module, inst.arg -% module.imports.len()).signature
+                };
+                let inputs = Cursor { pos: sig.params, end: sig.params +% sig.arity };
+                take_group(in bytes, in module, inout state.values, scope, inputs);
+                if tail {
+                    require(matches_group(
+                        in bytes,
+                        in module,
+                        sig.returns,
+                        f.signature.returns,
+                        false
+                    ));
+                    inst.carry = sig.arity;
+                } else {
+                    push_group(in bytes, in module, inout state.values, sig.returns);
+                }
+            }
+            if tail {
+                unreachable(inout state.values, inout state.scopes, scope);
             }
         } else if op == SIMD {
             let sub = index(in bytes, inout c);
