@@ -65,6 +65,23 @@ guest execution because the exit budget only counts returned calls.
 The disk, network and socket backends are per-run in-memory devices.
 The guest output combines writes to port 0x10 and VirtIO console data.
 
+On an orderly halt, `run_image` returns `GuestRun.devices` as
+`Option::Some(DeviceReport)`. The built-in port and PVH probes return
+`Option::None` because they use no MMIO backends. The report owns the
+following values after guest RAM has been released.
+
+| Field | Contents |
+| --- | --- |
+| `disk` | Final working image including writes since the last FLUSH |
+| `flushed` | Contents at the last FLUSH, or the original image before the first FLUSH |
+| `block`, `network`, `vsock` | Device counters from the shared VirtIO models |
+| `console_bus`, `block_bus`, `network_bus`, `vsock_bus` | MMIO notifications, captured and completed chains, interrupt and feature counters |
+
+Both images are empty when no disk was attached. The block backend
+takes ownership of the input buffer and makes one copy for the flush
+boundary. Pass either returned buffer into the next `run_image` call to
+reuse that state. A FLUSH never writes a host file.
+
 `dump_image(options, in elf, in cmdline, in hotset)` streams initialized
 RAM to stdout without opening KVM. Its process status is 0 on success,
 77 when the requested memory backend is unavailable and 1 on failure.

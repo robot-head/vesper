@@ -337,7 +337,10 @@ overlapping queue areas.
 Four block traces exercise capacity and block-size reads, a sector
 read, a write followed by a scattered readback, flush, out-of-range
 and unsupported requests, device identification and used-ring wrap.
-They also reject access without an image, a missing status buffer and
+A final write after FLUSH checks that the working image returned to the
+library caller differs from the flushed copy. Replay checks per-device
+counters for block, console, network and vsock traffic.
+The negative cases reject access without an image, a missing status buffer and
 a destination overlapping queue memory.
 
 Three network traces check the MAC, link status and MTU, preposted
