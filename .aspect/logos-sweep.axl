@@ -121,17 +121,30 @@ def _seconds(start):
 def _parent(path):
     return path.rsplit("/", 1)[0] or "/"
 
-def _command(ctx, cwd, argv, env):
-    # Use the packaged Stage 2 CLI directly when supplied as a local
-    # precompiled component. Extraction reads just the source directory.
-    if argv[0].endswith(".cwasm") and argv[1:2] == ["emit"]:
+def _wasmtime_argv(runtime, cwd, argv):
+    # A precompiled Stage 2 component runs under Wasmtime. `emit` reads one
+    # source directory; `build` also writes its object and interface beside the
+    # unit, so that directory is mapped at its own path.
+    if argv[1:2] == ["emit"]:
         _require(len(argv) == 5 and argv[3] == "--emit", "unexpected extractor invocation")
         source = root_path(cwd, argv[2])
-        runtime = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
-        argv = [
+        return [
             runtime, "run", "--allow-precompiled", "--dir", _parent(source) + "::.",
             "--argv0", "vesper", argv[0], "emit", source.rsplit("/", 1)[-1],
         ] + argv[3:]
+    if argv[1:2] == ["build"]:
+        _require("-o" in argv and "--interface" in argv, "unexpected native build invocation")
+        directories = {_parent(root_path(cwd, argv[argv.index(flag) + 1])): True for flag in ["-o", "--interface"]}
+        _require(len(directories) == 1, "the object and interface must share a directory")
+        directory = list(directories)[0]
+        return [runtime, "run", "--allow-precompiled", "--dir", directory + "::" + directory, "--argv0", "vesper", argv[0]] + argv[1:]
+    return argv
+
+def _command(ctx, cwd, argv, env):
+    # Use the packaged Stage 2 CLI directly when supplied as a local
+    # precompiled component.
+    if argv[0].endswith(".cwasm"):
+        argv = _wasmtime_argv(ctx.std.env.var("WASMTIME_BIN") or "wasmtime", cwd, argv)
     child = ctx.std.process.command(argv[0]).args(argv[1:]).current_dir(cwd)
     for key, value in env.items():
         child.env(key, value)
@@ -855,6 +868,17 @@ def _test_object(functions, fixup = None):
         elf += section
     return bytes(elf)
 
+def _test_wasmtime(ctx):
+    cwd = "/work"
+    build = ["/c/vesper.cwasm", "build", "/w/in.ves", "--lib", "-o", "/w/out.o", "--interface", "/w/out.json"]
+    wrapped = _wasmtime_argv("wt", cwd, build)
+    _require(wrapped[:7] == ["wt", "run", "--allow-precompiled", "--dir", "/w::/w", "--argv0", "vesper"] and wrapped[7:] == build,
+             "a precompiled build maps the output directory at its own path")
+    _test_error(_wasmtime_argv, "share a directory", "wt", cwd, build[:-1] + ["/v/out.json"])
+    _require(_wasmtime_argv("wt", cwd, ["/c/vesper.cwasm", "emit", "/w/in.ves", "--emit", "lean"])[3:5] == ["--dir", "/w::."],
+             "a precompiled emit keeps its source directory")
+    _require(_wasmtime_argv("wt", cwd, ["/c/vesper.cwasm", "check"]) == ["/c/vesper.cwasm", "check"], "other commands pass through")
+
 def _test_exports(ctx):
     scalar = [("inc", [2432829440, 3596551104]), ("add", [1, 2, 3])]
     words = aarch64_exports(_test_object(scalar), ["inc", "add"])
@@ -1155,6 +1179,7 @@ def _test(ctx):
     _require(not coverage.problems and coverage.batches[0]["attempts"] == 2, "expected decline remains explicit in the report")
     _require(len(_coverage(ctx, replay, [["A"]], ["A"], {}).problems) == 1, "unexpected decline prevents complete status")
     _require(len(_coverage(ctx, replay, [["A"]], ["A"], dict(expected, Other = "old")).problems) == 1, "stale decline prevents complete status")
+    _test_wasmtime(ctx)
     _test_exports(ctx)
     _test_extract(ctx)
     ctx.std.io.stdout.write("Passed Logos ordering, retry, coverage control and receipt fixtures\n")
