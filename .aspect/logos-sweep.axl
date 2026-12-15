@@ -424,6 +424,12 @@ _ELF_RELOCATIONS = ["SHT_REL", "SHT_RELA"]
 def _state_words(obj, name):
     return _symbol_units(obj, _state_label(name), _ARM_FORMAT, _ARM_INSTRUCTION_BYTES)
 
+def _little_endian(data):
+    value = 0
+    for byte in reversed(data):
+        value = value * _BYTE_RADIX + byte
+    return value
+
 def _symbol_units(obj, label, expected, width):
     _require(obj["FileSummary"]["Format"] == expected, "expected ELF format " + expected)
     matches = [s["Symbol"] for s in obj["Symbols"] if s["Symbol"]["Name"]["Name"] == label]
@@ -441,13 +447,7 @@ def _symbol_units(obj, label, expected, width):
     size = symbol["Size"]
     _require(size > 0 and start >= 0 and start + size <= len(data) and len(data) == section["Size"], "invalid symbol range for " + label)
     _require(symbol["Value"] % width == 0 and size % width == 0, "unaligned code for " + label)
-    words = []
-    for offset in range(start, start + size, width):
-        value = 0
-        for byte in reversed(data[offset:offset + width]):
-            value = value * _BYTE_RADIX + byte
-        words.append(value)
-    return words
+    return [_little_endian(data[offset:offset + width]) for offset in range(start, start + size, width)]
 
 def _state_label(name):
     return "vesper_" + _STATE_LIBRARY + "_" + name
@@ -565,6 +565,58 @@ def _switch_image(ctx, repository, directory, target):
         _require(_runtime_switch(ctx, repository, directory, archive, target, expected, width) == units, "runtime switch differs for " + target)
         _log(ctx, "verified object and linked switch against " + archive)
     return units
+
+_ELF_SHARED = "SharedObject"
+_ELF_LOAD = "PT_LOAD"
+_ELF_EXECUTE = "PF_X"
+_ELF_WRITE = "PF_W"
+_ELF_TEXTREL = "TEXTREL"
+_NM_CODE = "T"
+_NM_FIELDS = 4
+
+def _switch_file_offset(image, expected, address, size):
+    _require(image["FileSummary"]["Format"] == expected, "wrong switch image architecture")
+    _require(image["ElfHeader"]["Type"].split(" ")[0] in [_ELF_IMAGE, _ELF_SHARED], "expected executable or PIE")
+    for entry in image.get("DynamicSection", []):
+        _require(entry["Type"] != _ELF_TEXTREL and _ELF_TEXTREL not in entry.get("Flags", []), "switch image declares text relocations")
+    offsets = []
+    for header in image["ProgramHeaders"]:
+        segment = header["ProgramHeader"]
+        if segment["Type"]["Name"] != _ELF_LOAD:
+            continue
+        delta = address - segment["VirtualAddress"]
+        if delta + size <= 0 or delta >= segment["MemSize"]:
+            continue
+        flags = [f["Name"] for f in segment["Flags"]["Flags"]]
+        _require(_ELF_EXECUTE in flags and _ELF_WRITE not in flags, "switch must be in read-only executable memory")
+        _require(delta >= 0 and delta + size <= min(segment["FileSize"], segment["MemSize"]), "switch crosses load boundary")
+        offsets.append(segment["Offset"] + delta)
+    _require(len(offsets) == 1, "expected one file mapping for the switch")
+    return offsets[0]
+
+# Inspect the file the kernel actually loads. Use the program headers, not
+# the section address as a file offset. Both Rust test executables are PIEs.
+def check_fiber_image(ctx, directory, path, arm):
+    repository = ctx.std.env.aspect_root_dir()
+    target, expected, width = (_STATE_TARGET, _ARM_FORMAT, _ARM_INSTRUCTION_BYTES) if arm else (_X86_TARGET, _X86_FORMAT, _X86_INSTRUCTION_UNIT)
+    units = _switch_image(ctx, repository, directory, target)
+    symbols = _run(ctx, repository, ["llvm-nm", "--defined-only", "--print-size", "--format=posix", "--radix=d", path])
+    entries = [line.split() for line in symbols.splitlines() if line.startswith(_SWITCH_LABEL + " ")]
+    _require(len(entries) == 1 and len(entries[0]) == _NM_FIELDS and entries[0][1] == _NM_CODE, "expected one global switch in " + path)
+    _, _, value, length = entries[0]
+    address, size = int(value), int(length)
+    _require(size == width * len(units) and address % width == 0, "bad switch size or alignment")
+    images = json.decode(_run(ctx, repository, ["llvm-readobj", "--elf-output-style=JSON", "--file-header", "--program-headers", "--dynamic-table", path]))
+    _require(len(images) == 1, "expected one runtime image")
+    offset = _switch_file_offset(images[0], expected, address, size)
+    raw = _run(ctx, repository, ["od", "-An", "-v", "-tu1", "-j", str(offset), "-N", str(size), path])
+    code = [int(byte) for byte in raw.split()]
+    _require(len(code) == size, "truncated switch")
+    for index, unit in enumerate(units):
+        start = index * width
+        actual = _little_endian(code[start:start + width])
+        _require(actual == unit, "runtime switch differs at byte " + str(start))
+    _log(ctx, "verified %d bytes of %s in %s at file offset %d" % (size, _SWITCH_LABEL, path, offset))
 
 STATE_FIXTURE = "tests/fixtures/lean_extract/" + _STATE_FIXTURE + ".ves"
 STATE_SCALAR_PROOF = "tests/fixtures/lean_extract/aarch64.proofs.lean"
@@ -1227,6 +1279,35 @@ def _test_state_abi():
     interface["functions"] = functions + [replace]
     _test_error(_check_state_abi, "incorrect export inventory", interface)
 
+def _test_switch_mapping():
+    segment = {
+        "Type": {"Name": _ELF_LOAD},
+        "Flags": {"Flags": [{"Name": _ELF_EXECUTE}]},
+        "VirtualAddress": 4096,
+        "Offset": 256,
+        "FileSize": 128,
+        "MemSize": 160,
+    }
+    header = {"ProgramHeader": segment}
+    image = {
+        "FileSummary": {"Format": _X86_FORMAT},
+        "ElfHeader": {"Type": _ELF_SHARED},
+        "ProgramHeaders": [header],
+    }
+    _require(_switch_file_offset(image, _X86_FORMAT, 4160, 64) == 320, "last file-backed byte must be accepted")
+    _test_error(_switch_file_offset, "architecture", image, _ARM_FORMAT, 4160, 64)
+    _test_error(_switch_file_offset, "load boundary", image, _X86_FORMAT, 4160, 65)
+    _test_error(_switch_file_offset, "load boundary", image, _X86_FORMAT, 4095, 2)
+    _test_error(_switch_file_offset, "one file mapping", image, _X86_FORMAT, 4256, 1)
+    image["ProgramHeaders"] = [header, header]
+    _test_error(_switch_file_offset, "one file mapping", image, _X86_FORMAT, 4160, 64)
+    image["ProgramHeaders"] = [header]
+    image["DynamicSection"] = [{"Type": "FLAGS", "Flags": [_ELF_TEXTREL]}]
+    _test_error(_switch_file_offset, "relocations", image, _X86_FORMAT, 4160, 64)
+    image["DynamicSection"] = []
+    segment["Flags"]["Flags"].append({"Name": _ELF_WRITE})
+    _test_error(_switch_file_offset, "read-only executable", image, _X86_FORMAT, 4160, 64)
+
 def _test_state_words():
     name = "inc"
     section = {
@@ -1268,6 +1349,7 @@ def _test_state_words():
 def _test(ctx):
     _test_state_abi()
     _test_state_words()
+    _test_switch_mapping()
     if ctx.std.env.var("VESPER_FIBER_ARTIFACTS"):
         directory = scratch_dir(ctx, "fiber-abi-replay-")
         for arch in [_STATE_TARGET, _X86_TARGET]:
