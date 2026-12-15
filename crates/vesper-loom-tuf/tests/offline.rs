@@ -6,13 +6,76 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs};
 use tempfile::TempDir;
 use tough::sign::Sign;
-use vesper_loom_tuf::{Checkpoint, Limits, LocalRequest, verify_target, verify_target_attempt};
+use vesper_loom_tuf::{
+    Checkpoint, Limits, LocalRequest, TufError, VerificationAttempt, VerifiedUpdate, verify_target,
+    verify_target_attempt,
+};
 
 #[rustfmt::skip]
 #[path = "../port/binding.rs"]
 mod binding;
 
 const PAYLOAD: &[u8] = b"authenticated source archive fixture\n";
+
+// Every local fixture exercises the same request against both engines.
+// Separate calls sample different wall clocks. Compare all authenticated
+// state except that sample and the checksum that covers it.
+fn authenticated_state(checkpoint: &Checkpoint) -> Value {
+    let mut wire: Value = serde_json::from_slice(&checkpoint.to_json().unwrap()).unwrap();
+    wire["state"].as_object_mut().unwrap().remove("verified_at");
+    wire["state"].take()
+}
+
+fn compare_updates(
+    candidate: &Result<VerifiedUpdate, TufError>,
+    reference: &Result<VerifiedUpdate, TufError>,
+) {
+    match (candidate, reference) {
+        (Ok(actual), Ok(expected)) => {
+            assert_eq!(actual.bytes, expected.bytes);
+            assert_eq!(actual.target_name, expected.target_name);
+            assert_eq!(actual.length, expected.length);
+            assert_eq!(actual.sha256, expected.sha256);
+            assert_eq!(actual.custom, expected.custom);
+            assert_eq!(json!(actual.metadata), json!(expected.metadata));
+            assert_eq!(
+                authenticated_state(&actual.checkpoint),
+                authenticated_state(&expected.checkpoint)
+            );
+        }
+        (Err(_), Err(_)) => {}
+        _ => panic!(
+            "Vesper {:?}, reference {:?}",
+            candidate.as_ref().err(),
+            reference.as_ref().err()
+        ),
+    }
+}
+
+async fn compare_target(request: LocalRequest) -> Result<VerifiedUpdate, TufError> {
+    let candidate = vesper_loom_tuf::network::vesper::verify_local(&request);
+    let reference = verify_target(request).await;
+    compare_updates(&candidate.result, &reference);
+    reference
+}
+
+async fn compare_attempt(request: LocalRequest) -> VerificationAttempt {
+    let candidate = vesper_loom_tuf::network::vesper::verify_local(&request);
+    let reference = verify_target_attempt(request).await;
+    compare_attempts(&candidate, &reference);
+    reference
+}
+
+fn compare_attempts(candidate: &VerificationAttempt, reference: &VerificationAttempt) {
+    compare_updates(&candidate.result, &reference.result);
+    assert_eq!(
+        candidate.checkpoint.as_ref().map(authenticated_state),
+        reference.checkpoint.as_ref().map(authenticated_state),
+        "progress after Vesper {:?}, reference {:?}",
+        candidate.result.as_ref().err(),
+        reference.result.as_ref().err()
+    );
+}
 
 #[derive(Clone)]
 struct Versions {
@@ -341,32 +404,7 @@ async fn network_attempt(
             reference.to_string()
         );
     }
-    assert_eq!(
-        candidate.result.as_ref().ok().map(|v| v.bytes.as_slice()),
-        attempt.result.as_ref().ok().map(|v| v.bytes.as_slice()),
-        "candidate {:?}, reference {:?}",
-        candidate.result.as_ref().err(),
-        attempt.result.as_ref().err()
-    );
-    let state = |checkpoint: &Checkpoint| {
-        let mut wire: Value = serde_json::from_slice(&checkpoint.to_json().unwrap()).unwrap();
-        wire["state"].as_object_mut().unwrap().remove("verified_at");
-        wire["state"].take()
-    };
-    assert_eq!(
-        candidate.checkpoint.as_ref().map(state),
-        attempt.checkpoint.as_ref().map(state),
-        "progress after {:?}",
-        attempt.result.as_ref().err()
-    );
-    if let Ok(entry) = candidate.result {
-        let verified = attempt.result.as_ref().unwrap();
-        assert_eq!(entry.length, verified.length);
-        assert_eq!(entry.sha256, verified.sha256);
-        assert_eq!(entry.custom, verified.custom);
-        assert_eq!(json!(entry.metadata), json!(verified.metadata));
-        assert_eq!(state(&entry.checkpoint), state(&verified.checkpoint));
-    }
+    compare_attempts(&candidate, &attempt);
     attempt
 }
 
@@ -499,7 +537,7 @@ async fn vesper_resolves_signed_roles_in_delegation_order() {
             })
             .await;
             let local = fixture.request(None);
-            let expected = verify_target(fixture.request(None)).await;
+            let expected = compare_target(fixture.request(None)).await;
             assert_eq!(expected.is_ok(), !wrong_scope, "{expected:?}");
             let top = fs::read(local.metadata_dir.join("1.targets.json")).unwrap();
             let child = fs::read(local.metadata_dir.join("1.packages.json")).unwrap();
@@ -605,7 +643,7 @@ async fn authenticated_lookup_checks_delegated_snapshot_pins() {
         );
         fs::write(dir.join("snapshot.json"), snap).unwrap();
         fs::write(dir.join("timestamp.json"), stamp).unwrap();
-        let expected = verify_target(fixture.request(None)).await;
+        let expected = compare_target(fixture.request(None)).await;
         assert_eq!(expected.is_ok(), slot != 0, "{expected:?}");
     }
 }
@@ -620,7 +658,7 @@ async fn consistent_target_follows_delegation_order_independently_of_snapshot_or
             ..Spec::default()
         })
         .await;
-        let expected = verify_target(fixture.request(None)).await.unwrap();
+        let expected = compare_target(fixture.request(None)).await.unwrap();
         for order in [["targets", role, "packages"], ["targets", "packages", role]] {
             let mut names = Vec::new();
             let mut docs = Vec::new();
@@ -756,7 +794,7 @@ async fn artifact_path_follows_the_rotated_root_naming_rule() {
         };
         assert!(path(&[], &[], &[]).is_empty());
         let filename = path(&next, &[next.len() as u64], &[]);
-        let verified = verify_target(fixture.request(None)).await.unwrap();
+        let verified = compare_target(fixture.request(None)).await.unwrap();
         assert_eq!(
             filename,
             path(&[], &[], &verified.checkpoint.to_json().unwrap())
@@ -775,7 +813,7 @@ async fn deferred_consistent_target_keeps_download_limit_and_previous_checkpoint
         ..Spec::default()
     })
     .await;
-    let previous = verify_target(fixture.request(None))
+    let previous = compare_target(fixture.request(None))
         .await
         .unwrap()
         .checkpoint;
@@ -819,7 +857,7 @@ async fn network_and_offline_match_signed_delegation_verdicts() {
             },
         ] {
             let fixture = Fixture::new(Spec { consistent, ..spec }).await;
-            let local = verify_target_attempt(fixture.request(None)).await;
+            let local = compare_attempt(fixture.request(None)).await;
             let network = network_attempt(&fixture, consistent, fixture.request(None)).await;
             assert_eq!(local.checkpoint.is_some(), network.checkpoint.is_some());
             match (local.result, network.result) {
@@ -859,7 +897,7 @@ async fn network_and_offline_match_signed_delegation_verdicts() {
 #[tokio::test]
 async fn real_delegated_target_roundtrips_checkpoint_and_owned_bytes() {
     let fixture = Fixture::new(Spec::default()).await;
-    let verified = verify_target(fixture.request(None)).await.unwrap();
+    let verified = compare_target(fixture.request(None)).await.unwrap();
     assert_eq!(verified.bytes, PAYLOAD);
     assert_eq!(verified.sha256, digest(PAYLOAD));
     assert_eq!(verified.length, PAYLOAD.len() as u64);
@@ -875,7 +913,7 @@ async fn real_delegated_target_roundtrips_checkpoint_and_owned_bytes() {
     .unwrap();
     assert_eq!(verified.bytes, PAYLOAD);
     assert!(
-        verify_target(fixture.request(Some(checkpoint)))
+        compare_target(fixture.request(Some(checkpoint)))
             .await
             .is_err()
     );
@@ -889,7 +927,7 @@ async fn local_vesper_reuses_authenticated_roots_and_checks_both_trees() {
         ..Spec::default()
     })
     .await;
-    let reference = verify_target(fixture.request(None)).await.unwrap();
+    let reference = compare_target(fixture.request(None)).await.unwrap();
     let update = verify_local(&fixture.request(None)).result.unwrap();
     assert_eq!(update.bytes, reference.bytes);
     assert_eq!(update.metadata.root, reference.metadata.root);
@@ -925,7 +963,7 @@ async fn root_rotation_survives_removal_of_previous_root_files() {
         ..Spec::default()
     })
     .await;
-    let verified = verify_target(fixture.request(None)).await.unwrap();
+    let verified = compare_target(fixture.request(None)).await.unwrap();
     assert_eq!(verified.checkpoint.root_version().unwrap(), 2);
     let second = fs::read(fixture.dir.path().join("metadata/2.root.json")).unwrap();
     let end = second.len() as u64;
@@ -970,12 +1008,12 @@ async fn root_rotation_survives_removal_of_previous_root_files() {
     assert_eq!(resolve(&[], &invalid, &[invalid.len() as u64], 2), 0);
     fs::remove_file(fixture.dir.path().join("metadata/1.root.json")).unwrap();
     fs::remove_file(fixture.dir.path().join("metadata/2.root.json")).unwrap();
-    let update = verify_target(fixture.request(Some(verified.checkpoint)))
+    let update = compare_target(fixture.request(Some(verified.checkpoint)))
         .await
         .unwrap();
     assert_eq!(update.checkpoint.root_version().unwrap(), 2);
     let old = Fixture::new(Spec::default()).await;
-    let error = verify_target(old.request(Some(update.checkpoint)))
+    let error = compare_target(old.request(Some(update.checkpoint)))
         .await
         .unwrap_err()
         .to_string();
@@ -995,7 +1033,7 @@ async fn checkpoint_identity_and_bootstrap_match_the_reference() {
     ] {
         let mut request = fixture.request(None);
         request.repository_id.clone_from(&identity);
-        let result = verify_target(request).await;
+        let result = compare_target(request).await;
         assert_eq!(result.is_ok(), accepted, "{identity:?}");
         assert_eq!(resume_target(&fixture, &identity, &[]) != 0, accepted);
         if let Ok(verified) = result {
@@ -1008,7 +1046,7 @@ async fn checkpoint_identity_and_bootstrap_match_the_reference() {
     fixture.bootstrap = serde_json::to_vec(&bootstrap).unwrap();
     let request = fixture.request(None);
     assert_eq!(resume_target(&fixture, &request.repository_id, &[]), 0);
-    assert!(verify_target(request).await.is_err());
+    assert!(compare_target(request).await.is_err());
 }
 
 fn shadow_payload() -> Vec<u8> {
@@ -1128,7 +1166,7 @@ async fn all_persisted_role_version_floors_reject_valid_signed_rollbacks() {
         ..Spec::default()
     })
     .await;
-    let checkpoint = verify_target(initial.request(None))
+    let checkpoint = compare_target(initial.request(None))
         .await
         .unwrap()
         .checkpoint;
@@ -1171,7 +1209,7 @@ async fn all_persisted_role_version_floors_reject_valid_signed_rollbacks() {
         .await;
         assert_eq!(resolve(&fixture, &[]), 2);
         assert_eq!(resolve(&fixture, &previous), 0);
-        let error = verify_target(fixture.request(Some(checkpoint.clone())))
+        let error = compare_target(fixture.request(Some(checkpoint.clone())))
             .await
             .unwrap_err()
             .to_string();
@@ -1205,7 +1243,9 @@ async fn all_persisted_role_version_floors_reject_valid_signed_rollbacks() {
     })
     .await;
     assert_eq!(resolve(&next, &previous), 2);
-    verify_target(next.request(Some(checkpoint))).await.unwrap();
+    compare_target(next.request(Some(checkpoint)))
+        .await
+        .unwrap();
 }
 
 /// Documents the verifier boundary: no state advancement is returned on failure. A complete TUF
@@ -1213,7 +1253,7 @@ async fn all_persisted_role_version_floors_reject_valid_signed_rollbacks() {
 #[tokio::test]
 async fn failed_target_leaves_older_checkpoint_usable_despite_newer_authenticated_metadata() {
     let old = Fixture::new(Spec::default()).await;
-    let checkpoint = verify_target(old.request(None)).await.unwrap().checkpoint;
+    let checkpoint = compare_target(old.request(None)).await.unwrap().checkpoint;
     let newer = Fixture::new(Spec {
         rotated: true,
         versions: Versions {
@@ -1226,11 +1266,11 @@ async fn failed_target_leaves_older_checkpoint_usable_despite_newer_authenticate
     })
     .await;
     // First prove these newer metadata bytes are valid and advance the successful state.
-    let advanced = verify_target(newer.request(Some(checkpoint.clone())))
+    let advanced = compare_target(newer.request(Some(checkpoint.clone())))
         .await
         .unwrap()
         .checkpoint;
-    assert!(verify_target(old.request(Some(advanced))).await.is_err());
+    assert!(compare_target(old.request(Some(advanced))).await.is_err());
     // A target failure discards that advancement in this API. The caller only has its old state.
     fs::write(
         newer.dir.path().join("targets/pkg/artifact.bin"),
@@ -1238,11 +1278,11 @@ async fn failed_target_leaves_older_checkpoint_usable_despite_newer_authenticate
     )
     .unwrap();
     assert!(
-        verify_target(newer.request(Some(checkpoint.clone())))
+        compare_target(newer.request(Some(checkpoint.clone())))
             .await
             .is_err()
     );
-    verify_target(old.request(Some(checkpoint))).await.unwrap();
+    compare_target(old.request(Some(checkpoint))).await.unwrap();
 }
 
 #[tokio::test]
@@ -1253,7 +1293,7 @@ async fn expiry_freeze_checks_include_every_role_and_root() {
             ..Spec::default()
         })
         .await;
-        let error = verify_target(fixture.request(None))
+        let error = compare_target(fixture.request(None))
             .await
             .unwrap_err()
             .to_string();
@@ -1315,14 +1355,14 @@ async fn wrong_hash_truncation_and_shorter_than_signed_length_return_no_update()
             contents,
         )
         .unwrap();
-        assert!(verify_target(fixture.request(None)).await.is_err());
+        assert!(compare_target(fixture.request(None)).await.is_err());
     }
     let fixture = Fixture::new(Spec {
         length_delta: 1,
         ..Spec::default()
     })
     .await;
-    let error = verify_target(fixture.request(None))
+    let error = compare_target(fixture.request(None))
         .await
         .unwrap_err()
         .to_string();
@@ -1343,7 +1383,7 @@ async fn invalid_signature_and_snapshot_hash_are_not_accepted() {
         document["signatures"][0]["sig"] = json!("00".repeat(64));
         fs::write(path, serde_json::to_vec(&document).unwrap()).unwrap();
         assert!(
-            verify_target(fixture.request(None)).await.is_err(),
+            compare_target(fixture.request(None)).await.is_err(),
             "{filename}"
         );
     }
@@ -1356,7 +1396,7 @@ async fn delegation_scope_cannot_be_bypassed_by_raw_target_enumeration() {
         ..Spec::default()
     })
     .await;
-    assert!(verify_target(fixture.request(None)).await.is_err());
+    assert!(compare_target(fixture.request(None)).await.is_err());
 }
 
 fn edited_checkpoint(
@@ -1382,7 +1422,7 @@ fn edited_checkpoint(
 #[tokio::test]
 async fn corrupt_mismatched_or_missing_checkpoint_fields_fail_closed() {
     let fixture = Fixture::new(Spec::default()).await;
-    let checkpoint = verify_target(fixture.request(None))
+    let checkpoint = compare_target(fixture.request(None))
         .await
         .unwrap()
         .checkpoint;
@@ -1401,17 +1441,25 @@ async fn corrupt_mismatched_or_missing_checkpoint_fields_fail_closed() {
     for field in ["timestamp_version", "snapshot_version"] {
         let invalid = edited_checkpoint(&checkpoint, |v| v["state"][field] = json!(999), false);
         assert_eq!(resume(&fixture, &invalid), 0);
-        assert!(verify_target(fixture.request(Some(invalid))).await.is_err());
+        assert!(
+            compare_target(fixture.request(Some(invalid)))
+                .await
+                .is_err()
+        );
     }
     let mut request = fixture.request(Some(checkpoint.clone()));
     request.repository_id = "different-registry".into();
-    assert!(verify_target(request).await.is_err());
+    assert!(compare_target(request).await.is_err());
     let mut request = fixture.request(Some(checkpoint.clone()));
     request.bootstrap_root.push(b' ');
-    assert!(verify_target(request).await.is_err());
+    assert!(compare_target(request).await.is_err());
     let invalid = edited_checkpoint(&checkpoint, |v| v["state"]["roots"][0] = json!([0]), true);
     assert_eq!(resume(&fixture, &invalid), 0);
-    assert!(verify_target(fixture.request(Some(invalid))).await.is_err());
+    assert!(
+        compare_target(fixture.request(Some(invalid)))
+            .await
+            .is_err()
+    );
     let future = edited_checkpoint(
         &checkpoint,
         |v| v["state"]["verified_at"] = json!("2999-01-01T00:00:00Z"),
@@ -1419,7 +1467,7 @@ async fn corrupt_mismatched_or_missing_checkpoint_fields_fail_closed() {
     );
     assert_eq!(resume(&fixture, &future), 0);
     assert!(
-        verify_target(fixture.request(Some(future)))
+        compare_target(fixture.request(Some(future)))
             .await
             .unwrap_err()
             .to_string()
@@ -1430,7 +1478,7 @@ async fn corrupt_mismatched_or_missing_checkpoint_fields_fail_closed() {
         ..Spec::default()
     })
     .await;
-    let rotated_checkpoint = verify_target(rotated.request(None))
+    let rotated_checkpoint = compare_target(rotated.request(None))
         .await
         .unwrap()
         .checkpoint;
@@ -1485,7 +1533,7 @@ async fn corrupt_mismatched_or_missing_checkpoint_fields_fail_closed() {
     );
     assert_eq!(resume(&rotated, &invalid), 0);
     assert!(
-        verify_target(rotated.request(Some(invalid)))
+        compare_target(rotated.request(Some(invalid)))
             .await
             .unwrap_err()
             .to_string()
@@ -1520,7 +1568,7 @@ async fn noncanonical_paths_and_resource_exhaustion_are_rejected() {
     ] {
         let mut request = fixture.request(None);
         request.target_name = name.into();
-        assert!(verify_target(request).await.is_err(), "{name}");
+        assert!(compare_target(request).await.is_err(), "{name}");
     }
     for which in 0..7 {
         let mut request = fixture.request(None);
@@ -1533,7 +1581,7 @@ async fn noncanonical_paths_and_resource_exhaustion_are_rejected() {
             5 => request.limits.roles = 1,
             _ => request.limits.checkpoint_bytes = 1,
         }
-        assert!(verify_target(request).await.is_err(), "limit {which}");
+        assert!(compare_target(request).await.is_err(), "limit {which}");
     }
 }
 
@@ -1545,20 +1593,20 @@ async fn symlinks_and_special_files_are_rejected_without_following() {
     let target = fixture.dir.path().join("targets/pkg/artifact.bin");
     fs::remove_file(&target).unwrap();
     symlink("/dev/zero", &target).unwrap();
-    assert!(verify_target(fixture.request(None)).await.is_err());
+    assert!(compare_target(fixture.request(None)).await.is_err());
     let fixture = Fixture::new(Spec::default()).await;
     let link = fixture.dir.path().join("link");
     symlink(fixture.dir.path().join("metadata"), &link).unwrap();
     let mut request = fixture.request(None);
     request.metadata_dir = link;
-    assert!(verify_target(request).await.is_err());
+    assert!(compare_target(request).await.is_err());
     let fixture = Fixture::new(Spec::default()).await;
     let fifo = fixture.dir.path().join("targets/fifo");
     use std::os::unix::ffi::OsStrExt;
     let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
     // SAFETY: name is a valid NUL-terminated pathname and mkfifo retains no pointer.
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-    assert!(verify_target(fixture.request(None)).await.is_err());
+    assert!(compare_target(fixture.request(None)).await.is_err());
 }
 
 #[cfg(unix)]
@@ -1575,11 +1623,11 @@ async fn symlink_ancestor_in_writable_directory_is_rejected() {
     symlink(fixture.dir.path(), &link).unwrap();
     let mut request = fixture.request(None);
     request.metadata_dir = link.join("metadata");
-    let error = verify_target(request).await.unwrap_err().to_string();
+    let error = compare_target(request).await.unwrap_err().to_string();
     assert!(error.contains("symlink directory ancestor"), "{error}");
     let mut request = fixture.request(None);
     request.targets_dir = link.join("targets");
-    let error = verify_target(request).await.unwrap_err().to_string();
+    let error = compare_target(request).await.unwrap_err().to_string();
     assert!(error.contains("symlink directory ancestor"), "{error}");
 }
 
@@ -1597,7 +1645,7 @@ async fn system_symlink_ancestor_is_accepted() {
     );
     let dir = tempfile::tempdir_in("/var/tmp").unwrap();
     let fixture = Fixture::new_in(Spec::default(), dir).await;
-    verify_target(fixture.request(None)).await.unwrap();
+    compare_target(fixture.request(None)).await.unwrap();
 }
 
 #[tokio::test]
@@ -1610,7 +1658,7 @@ async fn metadata_directory_must_be_flat_bounded_json() {
         } else {
             fs::write(path, b"unrelated").unwrap();
         }
-        assert!(verify_target(fixture.request(None)).await.is_err());
+        assert!(compare_target(fixture.request(None)).await.is_err());
     }
 }
 
@@ -1659,7 +1707,7 @@ async fn authenticated_lookup_bounds_signed_cycles_and_json_work() {
         assert_eq!(resume_with_limits(&fixture, repository, &[], &limits), 0);
         let mut constrained = fixture.request(None);
         constrained.limits = limits;
-        assert!(verify_target(constrained).await.is_err());
+        assert!(compare_target(constrained).await.is_err());
     }
     let huge = Limits {
         files: usize::MAX,
@@ -1695,7 +1743,7 @@ async fn authenticated_lookup_bounds_signed_cycles_and_json_work() {
     let network = network_attempt(&fixture, false, fixture.request(None)).await;
     assert!(network.result.unwrap_err().to_string().contains("cycle"));
     assert!(
-        verify_target(request)
+        compare_target(request)
             .await
             .unwrap_err()
             .to_string()
@@ -1710,7 +1758,7 @@ async fn delegation_cycles_and_depth_are_bounded_before_signature_work() {
     let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     document["signed"]["delegations"] = json!({"roles":[{"name":"packages"}]});
     fs::write(path, serde_json::to_vec(&document).unwrap()).unwrap();
-    let error = verify_target(fixture.request(None))
+    let error = compare_target(fixture.request(None))
         .await
         .unwrap_err()
         .to_string();
@@ -1720,7 +1768,7 @@ async fn delegation_cycles_and_depth_are_bounded_before_signature_work() {
     let mut request = fixture.request(None);
     request.limits.directory_depth = 1;
     assert!(
-        verify_target(request)
+        compare_target(request)
             .await
             .unwrap_err()
             .to_string()
@@ -1756,7 +1804,7 @@ async fn numeric_role_names_cannot_disconnect_preflight_depth_or_cycle_edges() {
             .unwrap_err()
             .to_string();
         assert!(local.contains("delegation graph depth or cycle"), "{local}");
-        let error = verify_target(request).await.unwrap_err().to_string();
+        let error = compare_target(request).await.unwrap_err().to_string();
         assert!(error.contains("delegation graph depth or cycle"), "{error}");
     }
 }
@@ -1884,7 +1932,7 @@ async fn attempt_retains_root_advancement_when_timestamp_fails() {
     })
     .await;
     corrupt_signature(&newer, "timestamp.json");
-    let attempt = verify_target_attempt(newer.request(None)).await;
+    let attempt = compare_attempt(newer.request(None)).await;
     assert!(attempt.result.is_err());
     let checkpoint = attempt.checkpoint.expect("authenticated root progression");
     compare_progress(&newer, None, &checkpoint, false);
@@ -1898,7 +1946,7 @@ async fn attempt_retains_root_advancement_when_timestamp_fails() {
         Checkpoint::from_json(&checkpoint.to_json().unwrap(), &Limits::default()).unwrap();
     let old = Fixture::new(Spec::default()).await;
     assert!(
-        verify_target_attempt(old.request(Some(checkpoint.clone())))
+        compare_attempt(old.request(Some(checkpoint.clone())))
             .await
             .result
             .is_err()
@@ -1911,7 +1959,7 @@ async fn attempt_retains_root_advancement_when_timestamp_fails() {
     fs::remove_file(valid.dir.path().join("metadata/1.root.json")).unwrap();
     fs::remove_file(valid.dir.path().join("metadata/2.root.json")).unwrap();
     assert_eq!(
-        verify_target_attempt(valid.request(Some(checkpoint)))
+        compare_attempt(valid.request(Some(checkpoint)))
             .await
             .result
             .unwrap()
@@ -1923,10 +1971,10 @@ async fn attempt_retains_root_advancement_when_timestamp_fails() {
 #[tokio::test]
 async fn attempt_retains_timestamp_and_snapshot_pin_when_snapshot_body_fails() {
     let old = Fixture::new(Spec::default()).await;
-    let previous = verify_target(old.request(None)).await.unwrap().checkpoint;
+    let previous = compare_target(old.request(None)).await.unwrap().checkpoint;
     let newer = Fixture::new(version_two()).await;
     corrupt_signature(&newer, "snapshot.json");
-    let attempt = verify_target_attempt(newer.request(Some(previous.clone()))).await;
+    let attempt = compare_attempt(newer.request(Some(previous.clone()))).await;
     assert!(attempt.result.is_err());
     let checkpoint = attempt.checkpoint.unwrap();
     compare_progress(&newer, Some(&previous), &checkpoint, false);
@@ -1935,7 +1983,7 @@ async fn attempt_retains_timestamp_and_snapshot_pin_when_snapshot_body_fails() {
     assert_eq!(wire["state"]["snapshot_version"], 2);
     assert_eq!(wire["state"]["role_versions"]["packages.json"], 1);
     assert!(
-        verify_target_attempt(old.request(Some(checkpoint.clone())))
+        compare_attempt(old.request(Some(checkpoint.clone())))
             .await
             .result
             .is_err()
@@ -1950,7 +1998,7 @@ async fn attempt_retains_timestamp_and_snapshot_pin_when_snapshot_body_fails() {
         ..Spec::default()
     })
     .await;
-    let replay = verify_target_attempt(rollback_pin.request(Some(checkpoint.clone()))).await;
+    let replay = compare_attempt(rollback_pin.request(Some(checkpoint.clone()))).await;
     assert!(
         replay
             .result
@@ -1959,7 +2007,7 @@ async fn attempt_retains_timestamp_and_snapshot_pin_when_snapshot_body_fails() {
             .contains("pinned snapshot rollback")
     );
     let valid = Fixture::new(version_two()).await;
-    verify_target_attempt(valid.request(Some(checkpoint)))
+    compare_attempt(valid.request(Some(checkpoint)))
         .await
         .result
         .unwrap();
@@ -1969,7 +2017,7 @@ async fn attempt_retains_timestamp_and_snapshot_pin_when_snapshot_body_fails() {
 async fn attempt_retains_snapshot_role_floors_when_delegation_or_target_fails() {
     for fail_delegation in [true, false] {
         let old = Fixture::new(Spec::default()).await;
-        let previous = verify_target(old.request(None)).await.unwrap().checkpoint;
+        let previous = compare_target(old.request(None)).await.unwrap().checkpoint;
         let newer = Fixture::new(version_two()).await;
         if fail_delegation {
             corrupt_signature(&newer, "packages.json");
@@ -1980,7 +2028,7 @@ async fn attempt_retains_snapshot_role_floors_when_delegation_or_target_fails() 
             )
             .unwrap();
         }
-        let attempt = verify_target_attempt(newer.request(Some(previous.clone()))).await;
+        let attempt = compare_attempt(newer.request(Some(previous.clone()))).await;
         assert!(attempt.result.is_err());
         let checkpoint = attempt.checkpoint.unwrap();
         compare_progress(&newer, Some(&previous), &checkpoint, false);
@@ -1989,7 +2037,7 @@ async fn attempt_retains_snapshot_role_floors_when_delegation_or_target_fails() 
         assert_eq!(wire["state"]["snapshot_version"], 2);
         assert_eq!(wire["state"]["role_versions"]["packages.json"], 2);
         assert!(
-            verify_target_attempt(old.request(Some(checkpoint.clone())))
+            compare_attempt(old.request(Some(checkpoint.clone())))
                 .await
                 .result
                 .is_err()
@@ -2004,7 +2052,7 @@ async fn attempt_retains_snapshot_role_floors_when_delegation_or_target_fails() 
             ..Spec::default()
         })
         .await;
-        let replay = verify_target_attempt(rollback.request(Some(checkpoint))).await;
+        let replay = compare_attempt(rollback.request(Some(checkpoint))).await;
         assert!(
             replay
                 .result
@@ -2019,11 +2067,11 @@ async fn attempt_retains_snapshot_role_floors_when_delegation_or_target_fails() 
 async fn attempt_does_not_promote_unauthenticated_metadata_or_unverified_state() {
     let fixture = Fixture::new(Spec::default()).await;
     corrupt_signature(&fixture, "timestamp.json");
-    let attempt = verify_target_attempt(fixture.request(None)).await;
+    let attempt = compare_attempt(fixture.request(None)).await;
     assert!(attempt.result.is_err());
     let checkpoint = attempt.checkpoint.unwrap();
     let valid = Fixture::new(Spec::default()).await;
-    let update = verify_target_attempt(valid.request(Some(checkpoint)))
+    let update = compare_attempt(valid.request(Some(checkpoint)))
         .await
         .result
         .unwrap();
@@ -2033,7 +2081,7 @@ async fn attempt_does_not_promote_unauthenticated_metadata_or_unverified_state()
         |value| value["state"]["repository_id"] = json!("different-registry"),
         true,
     );
-    let attempt = verify_target_attempt(valid.request(Some(invalid))).await;
+    let attempt = compare_attempt(valid.request(Some(invalid))).await;
     assert!(attempt.result.is_err());
     assert!(attempt.checkpoint.is_none());
     let legacy = edited_checkpoint(
@@ -2041,7 +2089,7 @@ async fn attempt_does_not_promote_unauthenticated_metadata_or_unverified_state()
         |value| value["state"]["schema_version"] = json!(1),
         true,
     );
-    verify_target_attempt(valid.request(Some(legacy)))
+    compare_attempt(valid.request(Some(legacy)))
         .await
         .result
         .unwrap();
@@ -2051,10 +2099,7 @@ async fn attempt_does_not_promote_unauthenticated_metadata_or_unverified_state()
 async fn checkpoint_budget_is_reserved_before_remote_root_authentication() {
     let bad = Fixture::new(Spec::default()).await;
     corrupt_signature(&bad, "timestamp.json");
-    let baseline = verify_target_attempt(bad.request(None))
-        .await
-        .checkpoint
-        .unwrap();
+    let baseline = compare_attempt(bad.request(None)).await.checkpoint.unwrap();
     let newer = Fixture::new(Spec {
         rotated: true,
         ..Spec::default()
@@ -2071,7 +2116,7 @@ async fn checkpoint_budget_is_reserved_before_remote_root_authentication() {
             .contains("checkpoint exceeds limit")
     );
     assert_eq!(local.checkpoint.unwrap().root_version().unwrap(), 1);
-    let attempt = verify_target_attempt(request).await;
+    let attempt = compare_attempt(request).await;
     assert!(
         attempt
             .result
@@ -2175,8 +2220,7 @@ async fn store_persists_failure_progress_across_reopen_then_allows_verified_succ
     let mut store = CheckpointStore::create(&path).unwrap();
     let newer = Fixture::new(version_two()).await;
     corrupt_signature(&newer, "packages.json");
-    let attempt =
-        verify_target_attempt(newer.request(store.load_checkpoint(&limits).unwrap())).await;
+    let attempt = compare_attempt(newer.request(store.load_checkpoint(&limits).unwrap())).await;
     assert!(attempt.result.is_err());
     store
         .commit_checkpoint(&attempt.checkpoint.unwrap(), &limits)
@@ -2184,7 +2228,7 @@ async fn store_persists_failure_progress_across_reopen_then_allows_verified_succ
     drop(store);
     let mut store = CheckpointStore::open(&path).unwrap();
     let old = Fixture::new(Spec::default()).await;
-    let attempt = verify_target_attempt(old.request(store.load_checkpoint(&limits).unwrap())).await;
+    let attempt = compare_attempt(old.request(store.load_checkpoint(&limits).unwrap())).await;
     assert!(attempt.result.is_err());
     store
         .commit_checkpoint(&attempt.checkpoint.unwrap(), &limits)
@@ -2192,16 +2236,14 @@ async fn store_persists_failure_progress_across_reopen_then_allows_verified_succ
     drop(store);
     let mut store = CheckpointStore::open(&path).unwrap();
     let valid = Fixture::new(version_two()).await;
-    let attempt =
-        verify_target_attempt(valid.request(store.load_checkpoint(&limits).unwrap())).await;
+    let attempt = compare_attempt(valid.request(store.load_checkpoint(&limits).unwrap())).await;
     assert_eq!(attempt.result.unwrap().bytes, PAYLOAD);
     store
         .commit_checkpoint(&attempt.checkpoint.unwrap(), &limits)
         .unwrap();
     drop(store);
     let store = CheckpointStore::open(&path).unwrap();
-    let attempt =
-        verify_target_attempt(valid.request(store.load_checkpoint(&limits).unwrap())).await;
+    let attempt = compare_attempt(valid.request(store.load_checkpoint(&limits).unwrap())).await;
     assert_eq!(attempt.result.unwrap().bytes, PAYLOAD);
 }
 
@@ -2215,7 +2257,7 @@ async fn source_directory_spaces_do_not_require_encoded_temporary_paths() {
     let mut request = fixture.request(None);
     request.metadata_dir = metadata;
     request.targets_dir = targets;
-    verify_target_attempt(request).await.result.unwrap();
+    compare_attempt(request).await.result.unwrap();
 }
 
 #[tokio::test]
@@ -2375,7 +2417,7 @@ async fn exact_metadata_lengths_reject_larger_signed_pins_and_retain_error_progr
                 ..Spec::default()
             })
             .await;
-            let previous = verify_target_attempt(old.request(None))
+            let previous = compare_attempt(old.request(None))
                 .await
                 .result
                 .unwrap()
@@ -2406,7 +2448,7 @@ async fn exact_metadata_lengths_reject_larger_signed_pins_and_retain_error_progr
             let request = fixture.request(Some(previous));
             let candidate = vesper_loom_tuf::network::vesper::verify_local(&request);
             assert!(candidate.result.is_err());
-            let attempt = verify_target_attempt(request).await;
+            let attempt = compare_attempt(request).await;
             let error = attempt.result.unwrap_err().to_string();
             let role = match which {
                 0 => "snapshot.json",
@@ -2439,7 +2481,7 @@ async fn exact_metadata_lengths_reject_larger_signed_pins_and_retain_error_progr
                 if which == 0 { 1 } else { 2 }
             );
             assert!(
-                verify_target_attempt(old.request(Some(checkpoint.clone())))
+                compare_attempt(old.request(Some(checkpoint.clone())))
                     .await
                     .result
                     .is_err()
@@ -2450,7 +2492,7 @@ async fn exact_metadata_lengths_reject_larger_signed_pins_and_retain_error_progr
             })
             .await;
             assert_eq!(
-                verify_target_attempt(valid.request(Some(checkpoint)))
+                compare_attempt(valid.request(Some(checkpoint)))
                     .await
                     .result
                     .unwrap()
@@ -2473,7 +2515,7 @@ async fn unicode_target_names_are_rejected_explicitly_and_supported_ascii_names_
     // The metadata is real and valid; Tough preserves the escaped leaf name and cannot open it.
     backend.targets().signed.find_target(&name, false).unwrap();
     assert!(backend.read_target(&name).await.is_err());
-    let attempt = verify_target_attempt(fixture.request(None)).await;
+    let attempt = compare_attempt(fixture.request(None)).await;
     assert!(
         attempt
             .result
@@ -2488,7 +2530,7 @@ async fn unicode_target_names_are_rejected_explicitly_and_supported_ascii_names_
     })
     .await;
     assert_eq!(
-        verify_target_attempt(valid.request(None))
+        compare_attempt(valid.request(None))
             .await
             .result
             .unwrap()
@@ -2499,7 +2541,7 @@ async fn unicode_target_names_are_rejected_explicitly_and_supported_ascii_names_
         let mut request = valid.request(None);
         request.target_name = name.into();
         assert!(
-            verify_target_attempt(request)
+            compare_attempt(request)
                 .await
                 .result
                 .unwrap_err()

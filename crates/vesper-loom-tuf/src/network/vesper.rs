@@ -263,7 +263,8 @@ impl LocalStage<'_> {
 /// Opt-in blocking verification against a private snapshot of both local trees.
 /// Retain the authenticated prefix even when later metadata or artifact reads fail.
 pub fn verify_local(request: &crate::LocalRequest) -> VerificationAttempt {
-    let mut checkpoint = request.previous.clone();
+    // Only report progress after the supplied checkpoint has been authenticated.
+    let mut checkpoint = None;
     let result = (|| {
         if !crate::valid_name(&request.target_name) {
             return crate::fail(
