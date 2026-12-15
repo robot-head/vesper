@@ -23,7 +23,8 @@ const CLIENT_ID: &[u8] = b"flux-native";
 const PLAIN: &str = "PLAIN";
 const SHA256: &str = "SCRAM-SHA-256";
 const SHA512: &str = "SCRAM-SHA-512";
-const CREATE_VERSION: i64 = 4;
+const EARLIEST: i64 = -2;
+const LATEST: i64 = -1;
 const METADATA_VERSION: i64 = 8;
 const TRANSACTION_TIMEOUT_MS: i64 = 30_000;
 
@@ -522,6 +523,41 @@ impl Connection {
         }
     }
 
+    fn offset(&mut self, topic: &[u8], timestamp: i64, committed: bool) -> i64 {
+        self.channel
+            .list_offset(
+                CLIENT_ID,
+                topic,
+                PARTITION,
+                timestamp,
+                committed,
+                MAX_FRAME as u64,
+            )
+            .unwrap()
+    }
+
+    fn release_prefix(&mut self, topic: &[u8], start: i64) {
+        assert!(start > 0);
+        let end = self.offset(topic, LATEST, true);
+        assert!(end > start);
+        assert_eq!(self.offset(topic, EARLIEST, false), 0);
+        let before = self.channel.next_id();
+        assert!(
+            self.channel
+                .delete_records(CLIENT_ID, topic, PARTITION, -1, MAX_FRAME as u64)
+                .is_err()
+        );
+        assert_eq!(self.channel.next_id(), before);
+        self.channel
+            .delete_records(CLIENT_ID, topic, PARTITION, start, MAX_FRAME as u64)
+            .unwrap();
+        for committed in [false, true] {
+            assert_eq!(self.offset(topic, EARLIEST, committed), start);
+            assert_eq!(self.offset(topic, LATEST, committed), end);
+        }
+        self.verify_transactions(topic, start);
+    }
+
     fn round_trip(&mut self, topic: &[u8], codec: i64, offset: i64) {
         let value = topic.repeat(10000);
         let ts = std::time::SystemTime::now()
@@ -629,11 +665,10 @@ fn native_sasl_ssl_against_apache_kafka() {
         .unwrap();
         assert!(count > 0);
         assert_eq!(conn.channel.next_id(), i64::from(i32::MIN));
-        let created = conn.call(|corr| {
-            wire::kw_req_create_topic(CREATE_VERSION, corr, CLIENT_ID, mechanism.as_bytes(), 1)
-        });
-        wire::kw_resp_create_topic(&created).unwrap();
         let topic = mechanism.as_bytes();
+        conn.channel
+            .create_topic(CLIENT_ID, topic, 1, MAX_FRAME as u64)
+            .unwrap();
         conn.wait_leaders(&mut routes, topic);
         assert_eq!(channel::routes_partitions(&routes, topic), 1);
         let leader = channel::routes_leader(&routes, topic, PARTITION).unwrap();
@@ -688,9 +723,12 @@ fn native_sasl_ssl_against_apache_kafka() {
                 Some(leader)
             );
             recovered.verify_transactions(topic, start);
+            recovered.release_prefix(topic, start);
             eprintln!(
                 "Kafka restarted on preserved storage and Vesper recovered both isolation levels"
             );
+        } else {
+            conn.release_prefix(topic, start);
         }
         eprintln!(
             "Apache Kafka accepted native {mechanism}, discovery, reconnect, four compressed Produce/Fetch pairs, duplicate delivery, abort and commit"
