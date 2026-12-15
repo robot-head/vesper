@@ -133,4 +133,29 @@ and `replay_pvh_guest` to exercise the same setup, exit handling and
 teardown on deterministic ioctl replies. `smoke()` also checks refusal
 paths, typed errors, device interactions and resource release order.
 Run `vesper test crates/vesper-aether/vesper/host` for the pure tests.
-The Rust library still exposes its original Linux host entry points.
+## Rust consumers
+
+On Linux x86-64, selecting both Cargo features `kvm` and `vesper-port`
+routes the existing `host::probe_kvm`, `host::run_port_write_guest` and
+`host::run_pvh_guest` functions through the [native ABI](../kvm-abi/src/lib.ves).
+With only `kvm`, Cargo uses the original Rust implementation. The ABI
+is a separately built object. Bazel exposes it through
+`//crates/vesper-aether:aether_kvm` on Linux x86-64.
+
+The exported Vesper functions accept caller-owned output slices.
+They check capacities before boot and return counts, limits and typed
+errors. The Rust adapter reconstructs a verified slot plan from the
+returned regions. As in the Rust implementation, the addresses describe
+the completed run and the mappings have already been released.
+
+Run the ABI tests with a configured port compiler.
+
+```
+cargo +1.100.0 test -p vesper-aether --features vesper-port,kvm --lib kvm_port::
+```
+
+They compare the live result or refusal against the Rust host, exercise
+all 256 port values and the PVH boot through deterministic replay, check
+short-buffer rejection and verify unused output capacity is untouched.
+The separate CLI tests also work with the Rust host selected and compare
+the process boundary independently.

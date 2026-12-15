@@ -1,0 +1,77 @@
+// Typed exports for the Rust host adapters. Only scalars, fixed-size
+// values and caller-owned slices cross the ABI. Dynamic buffers
+// returned by the host stay in the Vesper library.
+use @vesper/aether-kvm::{
+    KvmError, KvmHostLimits, PlannedRegion, probe_kvm, replay_probe, run_pvh_guest,
+    replay_pvh_guest, run_port_write_guest, replay_port_write_guest
+};
+
+const PORT_SLOTS: u64 = 2;
+const PVH_BYTES: u64 = 2;
+
+pub copy struct HostReport {
+    pub limits: KvmHostLimits,
+    pub exits: u32,
+    pub port: u16,
+    pub region_count: u64,
+    pub byte_count: u64,
+}
+
+pub fn host_probe(replay: bool) -> Result[KvmHostLimits, KvmError] eff [Ffi[KvmHost]] {
+    if replay { replay_probe() } else { probe_kvm() }
+}
+
+pub fn host_guest(
+    pvh: bool,
+    value: u8,
+    replay: bool,
+    inout regions: Slice[PlannedRegion],
+    inout bytes: Slice[u8]
+) -> Result[HostReport, KvmError] eff [Ffi[KvmHost]] {
+    // Built-in guests need at most two KVM slots and two port bytes.
+    // Check capacities before running the guest.
+    let slots = if pvh { 1 } else { PORT_SLOTS };
+    let writes = if pvh { PVH_BYTES } else { 1 };
+    if regions.len() < slots || bytes.len() < writes {
+        return Result::Err(KvmError::LoadFailed);
+    }
+    let result = if pvh {
+        if replay {
+            replay_pvh_guest()
+        } else {
+            run_pvh_guest()
+        }
+    } else {
+        if replay {
+            replay_port_write_guest(value)
+        } else {
+            run_port_write_guest(value)
+        }
+    };
+    let run = match result {
+        Result::Ok(run) => run,
+        Result::Err(error) => return Result::Err(error),
+    };
+    let region_count = run.regions.len();
+    let byte_count = run.port_bytes.len();
+    if region_count != slots || byte_count != writes {
+        return Result::Err(KvmError::ReplayMismatch);
+    }
+    let mut i: u64 = 0;
+    for region in run.regions.as_slice() {
+        regions.try_set(i, region);
+        i = i +% 1;
+    }
+    i = 0;
+    for byte in run.port_bytes.as_slice() {
+        bytes.try_set(i, byte);
+        i = i +% 1;
+    }
+    Result::Ok(HostReport {
+        limits: run.limits,
+        exits: run.exits,
+        port: run.port,
+        region_count,
+        byte_count
+    })
+}

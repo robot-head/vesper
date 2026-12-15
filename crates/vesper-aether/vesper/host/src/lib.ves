@@ -45,6 +45,8 @@ const SET_REGS: u64 = 0x4090ae82;
 pub const GET_SREGS: u64 = 0x8138ae83;
 const SET_SREGS: u64 = 0x4138ae84;
 const PHYS_BITS: u8 = 36;
+// Legacy KVM hosts return zero when KVM_CAP_NR_MEMSLOTS is absent.
+const LEGACY_SLOTS: u32 = 32;
 const PVH_WRITES: u32 = 2;
 const REQUIRED_SLOTS: u32 = 2;
 const KEEP_NON_SELECTOR: u64 = 0xffff0000ffffffff;
@@ -353,11 +355,19 @@ fn probe(inout host: Driver, kvm: i32) -> Option[KvmHostLimits] eff [Ffi[KvmHost
     let (api, _) = ioctl(inout host, kvm, GET_API_VERSION, 0);
     let (slots, _) = ioctl(inout host, kvm, CHECK_EXTENSION, CAP_NR_MEMSLOTS);
     let (ro, _) = ioctl(inout host, kvm, CHECK_EXTENSION, CAP_READONLY_MEM);
+    capabilities(api, slots, ro)
+}
+
+fn capabilities(api: i32, slots: i32, ro: i32) -> Option[KvmHostLimits] {
     if api != API_VERSION || slots < 0 || ro < 0 {
         return Option::None;
     }
     Option::Some(KvmHostLimits {
-        max_slots: wrapping_u32(widen_i64(slots)),
+        max_slots: if slots > 0 {
+            wrapping_u32(widen_i64(slots))
+        } else {
+            LEGACY_SLOTS
+        },
         readonly_mem: ro > 0,
         guest_phys_bits: PHYS_BITS
     })
@@ -1079,6 +1089,17 @@ pub fn replay_pvh_guest() -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
 }
 
 test {
+    fn test_legacy_slot_count_is_distinct_from_a_probe_failure() -> bool {
+        let old = match capabilities(API_VERSION, 0, 0) {
+            Option::Some(limits) => limits,
+            Option::None => return false,
+        };
+        old.max_slots == LEGACY_SLOTS
+            && !old.readonly_mem
+            && capabilities(API_VERSION, -1, 1) == Option::None
+            && capabilities(API_VERSION, 1, -1) == Option::None
+    }
+
     fn test_exit_buffer_bounds() -> bool {
         let mut header = exit_header();
         header.reason = EXIT_IO;
