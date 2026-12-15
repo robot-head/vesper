@@ -28,14 +28,9 @@ theorem room_skip {p q : P} {i : UInt64} (path : ToOperator i p q)
     split <;> exact room
   | next _ _ rest ih => exact ih room
 
-theorem room_operand {r : InfixInputs} (calls : PreservesRoom r) (step : BinaryStep)
-    {p : P} {out : Ex × P} (room : CoreRoom p)
-    (result : WrapperResult p (rhsEntry r step) r.report out) : CoreRoom out.2 := by
-  have body : CoreRoom (restoreDepth p (innerExpr (rhsEntry r step) (bodyState p))) := by
-    unfold rhsEntry
-    split
-    · exact calls.expr (bodyState p) room
-    · exact calls.binary (bodyState p) _ _ room
+theorem room_wrapper {p : P} {out : Ex × P} {key : ExprEntry} {report : ReportLimit}
+    (room : CoreRoom p) (body : CoreRoom (restoreDepth p (innerExpr key (bodyState p))))
+    (result : WrapperResult p key report out) : CoreRoom out.2 := by
   unfold WrapperResult at result
   split at result
   · rw [result]; exact room
@@ -50,6 +45,16 @@ theorem room_operand {r : InfixInputs} (calls : PreservesRoom r) (step : BinaryS
     exact room_halt halt body
   rw [result]
   exact body
+
+theorem room_operand {r : InfixInputs} (calls : PreservesRoom r) (step : BinaryStep)
+    {p : P} {out : Ex × P} (room : CoreRoom p)
+    (result : WrapperResult p (rhsEntry r step) r.report out) : CoreRoom out.2 := by
+  have body : CoreRoom (restoreDepth p (innerExpr (rhsEntry r step) (bodyState p))) := by
+    unfold rhsEntry
+    split
+    · exact calls.expr (bodyState p) room
+    · exact calls.binary (bodyState p) _ _ room
+  exact room_wrapper room body result
 
 def HeightGrows (lhs : Ex) (out : Ex × P) :=
   CoreRoom out.2 ∧ (out.2.halted = false → lhs.h.toNat < out.1.h.toNat)

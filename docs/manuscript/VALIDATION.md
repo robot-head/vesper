@@ -1770,6 +1770,36 @@ writes, chained casts, wrapping updates and option fallback. The depth
 probe checks budgets 0 through 31 in both profiles. Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering stage2_parser_restores_depth_across_expression_entries`.
 
+## Chapter 1 prefix dispatch and binary wrapper (#7802)
+
+**Owner review required for all manuscript and evidence changes.**
+`prefix_exact` follows the generated prefix check, including token
+consumption and the recursive call at power 24, or the postfix path
+with its incoming pipeline flag. `start_shape` checks negated literals,
+unary height, source span and purity. `binary_inner_total` links the
+opening checkpoint to the entire core infix loop and its final result.
+`inner_unique` proves independence from the open equations' base
+procedures. `binary_operand_total` substitutes that program into the
+operand wrapper at the actual gate state and checks depth restoration,
+early refusal and result recording.
+
+This requires a shared byte-sized minimum, the core profile and enough
+height room for a checked write. The error handler and imported recursive
+binary, expression and postfix bodies must preserve the profile and
+height bound. These premises still need proof for the concrete imports.
+The result does not establish whole-parser grammar equivalence.
+
+With the CLI 248 equations, focused Lean 4.35.0 replay checked 13 new
+claims and two previous claims, 84 required dependencies and 16,467
+declarations. It reported zero macro markers and only `propext`,
+`Classical.choice` and `Quot.sound`. Reproduce with
+`aspect manuscript test` and
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+Both standalone Stage 2 tests passed, including all four unary starts,
+an incomplete unary operand and the depth boundary sweep on both
+profiles. Reproduce with
+`cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering stage2_parser_restores_depth_across_expression_entries`.
+
 ## Chapter 1 grammar certificate decoding (#7802)
 
 **Owner review required for all manuscript and evidence changes.**
