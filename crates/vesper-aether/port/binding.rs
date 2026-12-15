@@ -1297,6 +1297,136 @@ impl<'a> NetStateRef<'a> {
     }
 }
 
+/// Owned handle of a Vesper `SnapshotIndex` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_aether_SnapshotIndex_drop`.
+pub struct SnapshotIndex {
+    words: [u64; 3],
+}
+
+impl SnapshotIndex {
+    /// # Safety
+    /// `words` must hold a `SnapshotIndex` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 3];
+        owned.copy_from_slice(&words[..3]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> SnapshotIndexRef<'_> {
+        SnapshotIndexRef { words: &self.words }
+    }
+}
+
+impl Drop for SnapshotIndex {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_aether_SnapshotIndex_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for SnapshotIndex {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SnapshotIndex { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for SnapshotIndex {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for SnapshotIndex {}
+
+/// A borrowed view of a Vesper `SnapshotIndex` value, read in place.
+#[derive(Clone, Copy)]
+pub struct SnapshotIndexRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> SnapshotIndexRef<'a> {
+    pub fn rows(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[0]) }
+    }
+    pub fn by_id(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[1]) }
+    }
+    pub fn by_start(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[2]) }
+    }
+}
+
+/// Owned handle of a Vesper `SnapshotMappings` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_aether_SnapshotMappings_drop`.
+pub struct SnapshotMappings {
+    words: [u64; 12],
+}
+
+impl SnapshotMappings {
+    /// # Safety
+    /// `words` must hold a `SnapshotMappings` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 12];
+        owned.copy_from_slice(&words[..12]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> SnapshotMappingsRef<'_> {
+        SnapshotMappingsRef { words: &self.words }
+    }
+}
+
+impl Drop for SnapshotMappings {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_aether_SnapshotMappings_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for SnapshotMappings {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SnapshotMappings { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for SnapshotMappings {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for SnapshotMappings {}
+
+/// A borrowed view of a Vesper `SnapshotMappings` value, read in place.
+#[derive(Clone, Copy)]
+pub struct SnapshotMappingsRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> SnapshotMappingsRef<'a> {
+    pub fn received(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[0..])
+    }
+    pub fn remaining(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[1..])
+    }
+    pub fn shared(&self) -> Option<crate::port_types::SnapshotBlob> {
+        let w: &'a [u64] = self.words;
+        <Option<crate::port_types::SnapshotBlob> as Abi>::get(&w[2..])
+    }
+    pub fn positions(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[10]) }
+    }
+    pub fn blobs(&self) -> vesper_port_abi::SeqRef<'a, crate::port_types::SnapshotBlob> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[11]) }
+    }
+}
+
 /// Owned handle of a Vesper `VmGenIdState` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_aether_VmGenIdState_drop`.
 pub struct VmGenIdState {
@@ -1484,6 +1614,7 @@ const _: () = assert!(<Result<(u32, u64), crate::port_types::BundleFault> as Abi
 const _: () = assert!(<Result<(u32, u64), crate::port_types::PvhFault> as Abi>::WORDS == 4);
 const _: () = assert!(<Result<(u64, bool), crate::port_types::HotFault> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<crate::port_types::BootCpuState, crate::port_types::PvhFault> as Abi>::WORDS == 39);
+const _: () = assert!(<Result<crate::port_types::SnapshotPage, crate::port_types::SnapshotFault> as Abi>::WORDS == 9);
 const _: () = assert!(<Result<u32, crate::port_types::SeccompFault> as Abi>::WORDS == 4);
 const _: () = assert!(<Result<u64, crate::port_types::HotFault> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<u64, crate::port_types::MemFault> as Abi>::WORDS == 4);
@@ -1537,6 +1668,8 @@ unsafe extern "C" {
     fn vesper_aether_GuestLayout_drop(value: *mut u64) -> i64;
     fn vesper_aether_MmioState_drop(value: *mut u64) -> i64;
     fn vesper_aether_NetState_drop(value: *mut u64) -> i64;
+    fn vesper_aether_SnapshotIndex_drop(value: *mut u64) -> i64;
+    fn vesper_aether_SnapshotMappings_drop(value: *mut u64) -> i64;
     fn vesper_aether_VmGenIdState_drop(value: *mut u64) -> i64;
     fn vesper_aether_VsockState_drop(value: *mut u64) -> i64;
     fn vesper_aether_blk_activate(st: *mut u64, features: i64) -> i64;
@@ -1622,12 +1755,18 @@ unsafe extern "C" {
     fn vesper_aether_snapshot_hotset_child(result: *mut u64, slots: *mut u64, name: *mut u64, blob: i64, length: i64, limit: i64) -> i64;
     fn vesper_aether_snapshot_hotset_entry(result: *mut u64, name: *mut u64) -> i64;
     fn vesper_aether_snapshot_hotset_record(result: *mut u64, slots: *mut u64, id: i64, count: i64) -> i64;
+    fn vesper_aether_snapshot_index_build(result: *mut u64, slots: *mut u64, index: *mut u64) -> i64;
+    fn vesper_aether_snapshot_index_empty(result: *mut u64) -> i64;
+    fn vesper_aether_snapshot_index_query(result: *mut u64, index: *mut u64, vm: i64, query: *mut u64) -> i64;
     fn vesper_aether_snapshot_limits(result: *mut u64, count: i64, limits: *mut u64, ceiling: *mut u64) -> i64;
     fn vesper_aether_snapshot_locate(result: *mut u64, table: *mut u64, vm: i64, query: *mut u64) -> i64;
     fn vesper_aether_snapshot_manifest_capacity(room: i64) -> i64;
     fn vesper_aether_snapshot_manifest_header(result: *mut u64, count: i64, output: *mut u64) -> i64;
     fn vesper_aether_snapshot_manifest_pages(result: *mut u64, pages: *mut u64, output: *mut u64) -> i64;
     fn vesper_aether_snapshot_manifest_slot(result: *mut u64, slot: *mut u64, output: *mut u64) -> i64;
+    fn vesper_aether_snapshot_mapping_at(result: *mut u64, mappings: *mut u64, index: i64) -> i64;
+    fn vesper_aether_snapshot_mappings_append(result: *mut u64, mappings: *mut u64, pages: *mut u64) -> i64;
+    fn vesper_aether_snapshot_mappings_new(result: *mut u64, slot: *mut u64) -> i64;
     fn vesper_aether_snapshot_overlaps(result: *mut u64, slots: *mut u64) -> i64;
     fn vesper_aether_snapshot_pages(result: *mut u64, slot: *mut u64, first: i64, pages: *mut u64, max_bytes: i64) -> i64;
     fn vesper_aether_snapshot_same_object(a: *mut u64, b: *mut u64) -> i64;
@@ -2503,6 +2642,39 @@ pub fn snapshot_hotset_record(slots: &[u64], id: u32, count: u64) -> Option<crat
     <Option<crate::port_types::BundleFault> as Abi>::get(&result[0..])
 }
 
+/// Calls `snapshot_index_build` of the Vesper library `aether` (`vesper_aether_snapshot_index_build`).
+pub fn snapshot_index_build(slots: &[crate::port_types::SnapshotSlot], index: &mut SnapshotIndex) -> Option<crate::port_types::SnapshotFault> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_aether_snapshot_index_build` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(slots, |view_slots| unsafe { vesper_aether_snapshot_index_build(result.as_mut_ptr(), view_slots, index.words.as_mut_ptr()) });
+    <Option<crate::port_types::SnapshotFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `snapshot_index_empty` of the Vesper library `aether` (`vesper_aether_snapshot_index_empty`).
+pub fn snapshot_index_empty() -> SnapshotIndex {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_aether_snapshot_index_empty` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_snapshot_index_empty(result.as_mut_ptr()) };
+    unsafe { SnapshotIndex::from_words(&result[0..]) }
+}
+
+/// Calls `snapshot_index_query` of the Vesper library `aether` (`vesper_aether_snapshot_index_query`).
+pub fn snapshot_index_query(index: &SnapshotIndex, vm: u64, query: crate::port_types::SnapshotQuery) -> Option<(u64, u64, u64)> {
+    let mut result = [0u64; 4];
+    let mut arg_index = index.words;
+    let mut arg_query = [0u64; <crate::port_types::SnapshotQuery as Abi>::WORDS];
+    Abi::put(&query, &mut arg_query);
+    // SAFETY: `vesper_aether_snapshot_index_query` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_snapshot_index_query(result.as_mut_ptr(), arg_index.as_mut_ptr(), vm as i64, arg_query.as_mut_ptr()) };
+    <Option<(u64, u64, u64)> as Abi>::get(&result[0..])
+}
+
 /// Calls `snapshot_limits` of the Vesper library `aether` (`vesper_aether_snapshot_limits`).
 pub fn snapshot_limits(count: u64, limits: crate::port_types::SnapshotLimits, ceiling: crate::port_types::SnapshotLimits) -> Option<crate::port_types::SnapshotFault> {
     let mut result = [0u64; 2];
@@ -2568,6 +2740,39 @@ pub fn snapshot_manifest_slot(slot: crate::port_types::SnapshotSlot, output: &mu
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(output, |view_output| unsafe { vesper_aether_snapshot_manifest_slot(result.as_mut_ptr(), arg_slot.as_mut_ptr(), view_output) });
     <Option<u64> as Abi>::get(&result[0..])
+}
+
+/// Calls `snapshot_mapping_at` of the Vesper library `aether` (`vesper_aether_snapshot_mapping_at`).
+pub fn snapshot_mapping_at(mappings: &SnapshotMappings, index: u64) -> Result<crate::port_types::SnapshotPage, crate::port_types::SnapshotFault> {
+    let mut result = [0u64; 9];
+    let mut arg_mappings = mappings.words;
+    // SAFETY: `vesper_aether_snapshot_mapping_at` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_snapshot_mapping_at(result.as_mut_ptr(), arg_mappings.as_mut_ptr(), index as i64) };
+    <Result<crate::port_types::SnapshotPage, crate::port_types::SnapshotFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `snapshot_mappings_append` of the Vesper library `aether` (`vesper_aether_snapshot_mappings_append`).
+pub fn snapshot_mappings_append(mappings: &mut SnapshotMappings, pages: &[crate::port_types::SnapshotPage]) -> Option<crate::port_types::SnapshotFault> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_aether_snapshot_mappings_append` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(pages, |view_pages| unsafe { vesper_aether_snapshot_mappings_append(result.as_mut_ptr(), mappings.words.as_mut_ptr(), view_pages) });
+    <Option<crate::port_types::SnapshotFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `snapshot_mappings_new` of the Vesper library `aether` (`vesper_aether_snapshot_mappings_new`).
+pub fn snapshot_mappings_new(slot: crate::port_types::SnapshotSlot) -> SnapshotMappings {
+    let mut result = [0u64; 12];
+    let mut arg_slot = [0u64; <crate::port_types::SnapshotSlot as Abi>::WORDS];
+    Abi::put(&slot, &mut arg_slot);
+    // SAFETY: `vesper_aether_snapshot_mappings_new` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_snapshot_mappings_new(result.as_mut_ptr(), arg_slot.as_mut_ptr()) };
+    unsafe { SnapshotMappings::from_words(&result[0..]) }
 }
 
 /// Calls `snapshot_overlaps` of the Vesper library `aether` (`vesper_aether_snapshot_overlaps`).
@@ -2983,6 +3188,30 @@ impl NetState {
     /// `net_state_new` (`vesper_aether_net_state_new`).
     pub fn new(mac: &[u8], mtu: u16, pairs: u16) -> NetState {
         net_state_new(mac, mtu, pairs)
+    }
+}
+
+impl SnapshotIndex {
+    /// `snapshot_index_empty` (`vesper_aether_snapshot_index_empty`).
+    pub fn empty() -> SnapshotIndex {
+        snapshot_index_empty()
+    }
+
+    /// `snapshot_index_query` (`vesper_aether_snapshot_index_query`).
+    pub fn query(&self, vm: u64, query: crate::port_types::SnapshotQuery) -> Option<(u64, u64, u64)> {
+        snapshot_index_query(self, vm, query)
+    }
+}
+
+impl SnapshotMappings {
+    /// `snapshot_mappings_append` (`vesper_aether_snapshot_mappings_append`).
+    pub fn append(&mut self, pages: &[crate::port_types::SnapshotPage]) -> Option<crate::port_types::SnapshotFault> {
+        snapshot_mappings_append(self, pages)
+    }
+
+    /// `snapshot_mappings_new` (`vesper_aether_snapshot_mappings_new`).
+    pub fn new(slot: crate::port_types::SnapshotSlot) -> SnapshotMappings {
+        snapshot_mappings_new(slot)
     }
 }
 

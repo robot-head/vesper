@@ -519,7 +519,12 @@ owns the page allocations, clone lifetimes and root-key derivation.
 
 [Snapshot metadata](../snapshot/README.md) validation, lookup and page
 address calculations also use Vesper under `vesper-port`, as do manifest
-encoding and hot-set bundle validation. On Linux x86-64 the
+encoding and hot-set bundle validation. Vesper owns two sorted indexes
+for binary search by slot ID or fault address within each VM. Queries
+return the original slot index. Vesper stores one descriptor for each
+shared span and a sparse list of private copy-on-write pages per slot.
+The Rust page source borrows that slot for subsequent fills and returns
+a zero fill without allocating a page. On Linux x86-64 the
 [artifact reader](../artifact/README.md) opens and verifies the whole
 blob before it copies one page.
 
@@ -625,8 +630,9 @@ Rust 1.100.0 throughout.
 | Clone entropy mixing | 20.61 | 19.18–29.05 |
 | Fork epochs and nonces | 10.92 | 10.15–11.37 |
 | Write and read a 16-page clone overlay | 1.00 | 0.99–1.00 |
-| Snapshot map validation and lookup table construction | 2.61 | 2.55–2.64 |
-| Snapshot manifest encoding | 8.58 | 8.20–8.80 |
+| Snapshot map validation and index construction | 1.82 | 1.80–1.85 |
+| Snapshot fault lookup, 256 shuffled slots across four VMs | 1.74 | 1.73–1.75 |
+| Snapshot manifest encoding | 8.04 | 7.96–8.10 |
 | Hot-set bundle validation | 2.27 | 2.25–2.29 |
 | Record and encode a hot set | 0.51 | 0.45–0.53 |
 | Read one page from a verified 64 KiB artifact | 0.99 | 0.98–1.00 |
