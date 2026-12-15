@@ -1,5 +1,16 @@
 # Manuscript publication checks
 
+## Chapter 1 extended comparison (#7802)
+
+**Owner review requested** for all manuscript changes. The focused
+ArenaCorrespondence replay of the nine conversion and eighteen branch
+theorems checked 18,286 constants and 150 dependencies using only
+`propext`, `Classical.choice` and `Quot.sound`. Both optimization modes
+passed the runtime controls and produced matching extraction and reports.
+Reproduce with `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE`.
+This result extends the direct branch run below through unsigned extension.
+It assumes typed SSA reads and space for three instructions.
+
 ## Chapter 1 conditional branch emission (#7802)
 
 **Owner review requested** for the matrix and both records. In the
