@@ -21,6 +21,7 @@
 // both rewrites depend only on the row and the imports, so a row the
 // parser shares between owners gets the rewrite every Rust copy gets.
 
+use self::callbacks::callbacks_supported;
 use self::drops::{append_drops};
 use self::generated::{append_generated, append_open_type};
 use @vesper/check-lower-input::{TYPE_ROW_NAMED, TYPE_ROW_TUPLE, TypeRows, expression_type_rows_why};
@@ -38,7 +39,7 @@ use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 use @vesper/ffi-lowering::{
     S, Err, Sh, Sp, ConstRow, Reader, Inst, Item, s_new, read_library, generate, slice_count,
-    put_op_name, check_collisions, unported_check, UNPORTED_NONE, UNPORTED_PINNED,
+    put_op_name, check_collisions, unsupported_storage, UNPORTED_NONE, UNPORTED_PINNED,
     UNPORTED_CALLBACK, UNPORTED_DROP, has_slice_parameters, slice_length, H_DIRECT, P_FUNCTION
 };
 
@@ -132,6 +133,9 @@ pub struct R {
     // a later local binder disqualifies a trampoline (Rust expr_binders).
     locals: ChunkSeq[u32],
     callbacks: ChunkSeq[CallbackUse],
+    // AST symbols of the callback roots and rewritten direct call sites.
+    callback_roots: ChunkSeq[u32],
+    direct_calls: ChunkSeq[u32],
     // Pass 1 slice sites: (call start, end, n), then n x (arg start, end,
     // element type, nullable, in place).
     sites: ChunkSeq[u64],
@@ -196,6 +200,8 @@ fn r_new(
         err: no_err(),
         locals: ChunkSeq::new[u32](),
         callbacks: ChunkSeq::new[CallbackUse](),
+        callback_roots: ChunkSeq::new[u32](),
+        direct_calls: ChunkSeq::new[u32](),
         sites: ChunkSeq::new[u64](),
         insts: ChunkSeq::new[u64](),
         inst_lens: ChunkSeq::new[u64](),
@@ -471,6 +477,7 @@ fn function(inout r: R, fi: u32) {
         };
         let arg = expr_at(in r.ast, use_site.arg);
         if arg.kind == E_NAME && plain_function(in r, arg.a) {
+            r.callback_roots.push(arg.a);
             continue;
         }
         let p = r.state.par(use_site.param);
@@ -690,6 +697,7 @@ fn expr(inout r: R, expr_id: u32) {
         if lib != NONE64 {
             let name = call(inout r, lib, callee.a, at, node.c, node.start, node.end);
             if name != NONE {
+                r.direct_calls.push(expr_id);
                 let ok = r.ast.exprs.set(
                     idx_from_raw[ExprNode](node.a),
                     ExprNode {
@@ -1669,7 +1677,7 @@ fn bridge_state(in texts: ChunkSeq[ChunkSeq[u8]]) -> (S, u64) {
     if generate(inout state).msg != NONE {
         return (state, DECLINE_GENERATE);
     }
-    let unported = unported_check(in state);
+    let unported = unsupported_storage(in state);
     if unported != UNPORTED_NONE {
         return (state, unported_reason(unported));
     }
@@ -1886,6 +1894,9 @@ pub fn bridge_lower(
     module(inout r);
     if r.has_err {
         return BridgeLowered::BridgeDeclined(DECLINE_REWRITE);
+    }
+    if !callbacks_supported(in r.ast, in r.state, in r.callback_roots, in r.direct_calls) {
+        return BridgeLowered::BridgeDeclined(DECLINE_CALLBACK);
     }
     let insts = used_instances(in r);
     let inst_lens = r.inst_lens;
