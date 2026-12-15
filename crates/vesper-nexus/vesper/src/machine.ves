@@ -25,6 +25,7 @@ use self::ops::{
 
 const ENTRY_COST: u64 = 1;
 const GROW_COST_PER_PAGE: u64 = 1;
+const SMALL_BULK_OP_COST: u64 = 128;
 const BULK_COST_PER_BYTE: u64 = 1;
 const COST_PER_ELEMENT: u64 = 1;
 const TABLE_GROWTH_FACTOR: u64 = 2;
@@ -447,10 +448,14 @@ fn bulk_table(
     let count = pop(inout stack);
     let value = pop(inout stack);
     if inst.arg == TABLE_GROW {
-        if count > t.limit -% t.size || count > MAX_ELEMENTS -% storage.live_elements {
+        let failed = count > t.limit -% t.size || count > MAX_ELEMENTS -% storage.live_elements;
+        let amount = count *% COST_PER_ELEMENT;
+        if !failed || (count == inst.carry && amount <= SMALL_BULK_OP_COST) {
+            charge(inout charged, budget, amount, inout consumed);
+        }
+        if failed {
             stack.push(U32_MAX_U64);
         } else {
-            charge(inout charged, budget, count *% COST_PER_ELEMENT, inout consumed);
             grow_table(inout storage, inst.height, t, count, value);
             stack.push(t.size);
         }
@@ -589,7 +594,7 @@ pub fn resume_guest(
     inout pool: Arena
 ) -> u64 eff [Fail[u64]] {
     if !pool.storage.ready {
-        pool.storage.visible = module.memory_initial;
+        pool.storage.visible = module.storage_exports.initial;
         pool.storage.tables.extend(in module.tables.as_slice());
         pool.storage.elements.extend(in module.elements.as_slice());
         pool.storage.live_elements = module.elements.len();
@@ -756,7 +761,7 @@ fn run(
         // the pending fuel here just as for an explicit unreachable.
         if (is_memory(op)
             || (op == SIMD && (inst.height == V128_LOAD || inst.height == V128_STORE)))
-            && inst.end > module.memory_limit
+            && inst.end > module.storage_exports.limit
         {
             consumed = charged;
             return Fail::raise(BOUNDS);
@@ -977,9 +982,15 @@ fn run(
             vm.stack.push(storage.visible / PAGE_BYTES);
         } else if op == MEM_GROW {
             let delta = pop(inout vm.stack);
-            let previous = grow(inout mem, inout storage.visible, module.memory_limit, delta);
-            if previous != U32_MAX_U64 {
-                charge(inout charged, budget, delta *% GROW_COST_PER_PAGE, inout consumed);
+            let previous = grow(
+                inout mem,
+                inout storage.visible,
+                module.storage_exports.limit,
+                delta
+            );
+            let amount = delta *% GROW_COST_PER_PAGE;
+            if previous != U32_MAX_U64 || (delta == inst.carry && amount <= SMALL_BULK_OP_COST) {
+                charge(inout charged, budget, amount, inout consumed);
             }
             vm.stack.push(previous);
         } else if is_memory(op) {

@@ -219,7 +219,26 @@ pub fn table_at(in tables: Slice[Table], id: u64) -> Table eff [Fail[u64]] {
 
 copy struct Limits {
     initial: u64,
-    limit: u64
+    limit: u64,
+    bounded: bool
+}
+
+pub struct StorageExports {
+    globals: ChunkSeq[Link],
+    memories: ChunkSeq[Link],
+    initial: u64,
+    limit: u64,
+    bounded: bool
+}
+
+pub fn no_exports() -> StorageExports {
+    StorageExports {
+        globals: ChunkSeq::new[Link](),
+        memories: ChunkSeq::new[Link](),
+        initial: 0,
+        limit: 0,
+        bounded: false
+    }
 }
 
 pub struct Module {
@@ -235,15 +254,14 @@ pub struct Module {
     locals: ChunkSeq[u8],
     functions: ChunkSeq[Function],
     exports: ChunkSeq[Link],
-    global_exports: ChunkSeq[Link],
+    storage_exports: StorageExports,
     segments: ChunkSeq[Segment],
     counted: bool,
     passive_bytes: ChunkSeq[u8],
     entry: u64,
     start: u64,
     memory: bool,
-    memory_initial: u64,
-    memory_limit: u64,
+    imported_memory: bool,
     shared_memory: bool
 }
 
@@ -457,13 +475,21 @@ fn memory_type(
     };
     require(low <= high && high <= MAX_PAGES);
     if checking {
-        return Limits { initial: low *% PAGE_BYTES, limit: high *% PAGE_BYTES };
+        return Limits {
+            initial: low *% PAGE_BYTES,
+            limit: high *% PAGE_BYTES,
+            bounded: flags == 1
+        };
     }
     let pages = size / PAGE_BYTES;
     if size % PAGE_BYTES != 0 || pages < low || pages > MAX_PAGES || (imported && pages > high) {
         Fail::raise(LINK_ERROR);
     }
-    Limits { initial: if imported { size } else { low *% PAGE_BYTES }, limit: high *% PAGE_BYTES }
+    Limits {
+        initial: if imported { size } else { low *% PAGE_BYTES },
+        limit: high *% PAGE_BYTES,
+        bounded: flags == 1
+    }
 }
 
 pub fn decode(
@@ -475,7 +501,7 @@ pub fn decode(
     in links: Slice[Link]
 ) -> Module eff [Fail[u64]] {
     let mut module = read_module(in bytes, range, memory_size, namespace, in links);
-    if module.memory && module.memory_initial != memory_size {
+    if module.memory && module.storage_exports.initial != memory_size {
         return Fail::raise(LINK_ERROR);
     }
     module.entry = lookup(in bytes, in module, in export);
@@ -502,7 +528,7 @@ pub fn read_module(
 ) -> Module eff [Fail[u64]] {
     let empty = ChunkSeq::new[Function]();
     let globals = ChunkSeq::new[Global]();
-    let global_links = ChunkSeq::new[Link]();
+    let storage = no_exports();
     let mut aliases = ChunkSeq::new[u64]();
     read_linked(
         in bytes,
@@ -511,7 +537,7 @@ pub fn read_module(
         namespace,
         in links,
         in empty.as_slice(),
-        in global_links.as_slice(),
+        in storage,
         in globals.as_slice(),
         false,
         inout aliases
@@ -527,7 +553,7 @@ pub fn read_linked(
     namespace: Cursor,
     in links: Slice[Link],
     in provider: Slice[Function],
-    in global_links: Slice[Link],
+    in storage: StorageExports,
     in provider_globals: Slice[Global],
     checking: bool,
     inout aliases: ChunkSeq[u64]
@@ -548,13 +574,15 @@ pub fn read_linked(
     let mut functions = ChunkSeq::new[Function]();
     let mut exports = ChunkSeq::new[Link]();
     let mut global_exports = ChunkSeq::new[Link]();
+    let mut memory_exports = ChunkSeq::new[Link]();
+    let mut imported_memory = false;
     let mut segments = ChunkSeq::new[Segment]();
     let mut passive_bytes = ChunkSeq::new[u8]();
     let mut counted = false;
     let mut data_count: u64 = 0;
     let mut start = NO_START;
     let mut memory = false;
-    let mut limits = Limits { initial: 0, limit: 0 };
+    let mut limits = Limits { initial: 0, limit: 0, bounded: false };
     let mut shared_memory = false;
     let mut prior: u8 = CUSTOM;
     while file.pos < file.end {
@@ -650,7 +678,7 @@ pub fn read_linked(
                         if !same(in bytes, module, namespace) || flag == MUTABLE {
                             return Fail::raise(LINK_ERROR);
                         }
-                        let slot = find(in bytes, in global_links, field);
+                        let slot = find(in bytes, in storage.globals.as_slice(), field);
                         let entry = match provider_globals.try_get(slot) {
                             Option::Some(g) => g,
                             Option::None => return Fail::raise(LINK_ERROR),
@@ -662,12 +690,16 @@ pub fn read_linked(
                     };
                     globals.push(Global { kind: t, mutable: flag == MUTABLE, value });
                 } else if kind == MEMORY_IMPORT {
-                    if provider.len() > 0 {
-                        return Fail::raise(LINK_ERROR);
-                    }
                     shared_memory = same(in bytes, module, namespace);
+                    let guest_memory = storage.memories.len() > 0;
                     let linked = if checking {
                         true
+                    } else if guest_memory {
+                        shared_memory
+                            && find(in bytes, in storage.memories.as_slice(), field)
+                                == SHARED_MEMORY
+                    } else if provider.len() > 0 {
+                        false
                     } else if shared_memory {
                         find(in bytes, in links, field) == SHARED_MEMORY
                     } else {
@@ -679,7 +711,29 @@ pub fn read_linked(
                     if !linked {
                         return Fail::raise(LINK_ERROR);
                     }
-                    limits = memory_type(in bytes, inout section, memory_size, true, checking);
+                    limits = memory_type(
+                        in bytes,
+                        inout section,
+                        memory_size,
+                        true,
+                        checking || guest_memory
+                    );
+                    if guest_memory {
+                        // A consumer's minimum may be smaller and its maximum
+                        // larger. Execution uses the supplied memory's limits.
+                        if storage.initial < limits.initial
+                            || storage.limit > limits.limit
+                            || (limits.bounded && !storage.bounded)
+                        {
+                            return Fail::raise(LINK_ERROR);
+                        }
+                        limits = Limits {
+                            initial: storage.initial,
+                            limit: storage.limit,
+                            bounded: storage.bounded
+                        };
+                    }
+                    imported_memory = true;
                     memory = true;
                 } else {
                     return Fail::raise(INVALID);
@@ -787,6 +841,7 @@ pub fn read_linked(
                     global_exports.push(Link { name, kind: slot });
                 } else {
                     require(kind == MEMORY_IMPORT && memory && slot == 0);
+                    memory_exports.push(Link { name, kind: SHARED_MEMORY });
                 }
             }
         } else if id == START {
@@ -923,15 +978,20 @@ pub fn read_linked(
         locals,
         functions,
         exports,
-        global_exports,
+        storage_exports: StorageExports {
+            globals: global_exports,
+            memories: memory_exports,
+            initial: limits.initial,
+            limit: limits.limit,
+            bounded: limits.bounded
+        },
         segments,
         counted,
         passive_bytes,
         entry: 0,
         start,
         memory,
-        memory_initial: limits.initial,
-        memory_limit: limits.limit,
+        imported_memory,
         shared_memory
     }
 }
@@ -943,7 +1003,7 @@ pub fn initialize(in bytes: Slice[u8], in module: Module, inout mem: Slice[u8]) 
                 continue;
             }
             let n = s.data.end -% s.data.pos;
-            if s.offset +% n > module.memory_initial {
+            if s.offset +% n > module.storage_exports.initial {
                 Fail::raise(BOUNDS);
             }
             for j in 0..n {
