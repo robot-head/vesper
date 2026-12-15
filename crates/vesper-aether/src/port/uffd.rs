@@ -246,3 +246,20 @@ pub(super) fn fault_target(
         FaultError::OutsideRegion => UffdError::FaultOutsideRegion { address },
     })
 }
+
+pub(super) fn prefetch_range(
+    fd: RawFd,
+    start: u64,
+    length: usize,
+    granule: usize,
+    source: Option<&[u8]>,
+) -> Result<(u64, u64), i32> {
+    let action = match source {
+        Some(bytes) if bytes.len() == length => Action::CopyFrom(bytes.as_ptr() as u64),
+        Some(_) => return Err(libc::EINVAL),
+        None => Action::ContinueRange,
+    };
+    // The source slice is live across the whole call, including retries.
+    binding::host_prefetch_range(fd, start, length as u64, granule as u64, action)
+        .map_err(|errno| errno as i32)
+}

@@ -882,6 +882,55 @@ mod uffd {
         }
     }
 
+    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    use super::uffd_port::prefetch_range;
+    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    use rust_prefetch_range as prefetch_range;
+
+    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    fn rust_prefetch_range(
+        fd: RawFd,
+        start: u64,
+        length: usize,
+        granule: usize,
+        source: Option<&[u8]>,
+    ) -> Result<(u64, u64), i32> {
+        let resolve = |offset: usize, len: usize| {
+            let dst = start + offset as u64;
+            match source {
+                Some(bytes) => copy_range(fd, dst, &bytes[offset..offset + len]),
+                None => continue_range(fd, dst, len as u64),
+            }
+        };
+        match resolve(0, length) {
+            Ok(()) => return Ok(((length / PAGE_BYTES) as u64, 0)),
+            Err(libc::EEXIST | libc::EAGAIN) => {}
+            Err(errno) => return Err(errno),
+        }
+        let mut mapped = 0;
+        let mut raced = 0;
+        for offset in (0..length).step_by(granule) {
+            match resolve(offset, granule) {
+                Ok(()) => mapped += (granule / PAGE_BYTES) as u64,
+                Err(libc::EEXIST) => raced += 1,
+                Err(errno) => return Err(errno),
+            }
+        }
+        Ok((mapped, raced))
+    }
+
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[test]
+    fn prefetch_range_invalid_descriptor_matches() {
+        let page = [0u8; PAGE_BYTES];
+        for source in [None, Some(&page[..])] {
+            assert_eq!(
+                prefetch_range(-1, PAGE_BYTES as u64, PAGE_BYTES, PAGE_BYTES, source),
+                rust_prefetch_range(-1, PAGE_BYTES as u64, PAGE_BYTES, PAGE_BYTES, source),
+            );
+        }
+    }
+
     /// One registered mapping plus its userfaultfd.
     #[derive(Debug)]
     struct Registered {
@@ -1194,36 +1243,20 @@ mod uffd {
                     }
                 }
                 let len = run.pages * PAGE_BYTES;
-                match copy_range(fd, self.reg.page_address(run.start), &batch[..len]) {
-                    Ok(()) => {
-                        stats.copied += run.pages as u64;
-                        stats.prefetched += run.pages as u64;
-                    }
-                    Err(e) if e == libc::EEXIST || e == libc::EAGAIN => {
-                        for i in 0..run.pages {
-                            let page = &batch[i * PAGE_BYTES..(i + 1) * PAGE_BYTES];
-                            match copy_range(fd, self.reg.page_address(run.start + i), page) {
-                                Ok(()) => {
-                                    stats.copied += 1;
-                                    stats.prefetched += 1;
-                                }
-                                Err(e) if e == libc::EEXIST => stats.raced += 1,
-                                Err(errno) => {
-                                    return Err(UffdError::Os {
-                                        op: "UFFDIO_COPY (prefetch)",
-                                        errno,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    Err(errno) => {
-                        return Err(UffdError::Os {
-                            op: "UFFDIO_COPY (prefetch)",
-                            errno,
-                        });
-                    }
-                }
+                let (mapped, raced) = prefetch_range(
+                    fd,
+                    self.reg.page_address(run.start),
+                    len,
+                    PAGE_BYTES,
+                    Some(&batch[..len]),
+                )
+                .map_err(|errno| UffdError::Os {
+                    op: "UFFDIO_COPY (prefetch)",
+                    errno,
+                })?;
+                stats.copied += mapped;
+                stats.prefetched += mapped;
+                stats.raced += raced;
             }
             Ok(stats)
         }
@@ -1560,39 +1593,16 @@ mod uffd {
             for (first, end) in ranges {
                 let pages = end - first;
                 let start = self.reg.page_address(first);
-                match continue_range(fd, start, (pages * PAGE_BYTES) as u64) {
-                    Ok(()) => {
-                        stats.continued += pages as u64;
-                        stats.prefetched += pages as u64;
-                    }
-                    Err(e) if e == libc::EEXIST || e == libc::EAGAIN => {
-                        for g in (first..end).step_by(per) {
-                            match continue_range(
-                                fd,
-                                self.reg.page_address(g),
-                                self.reg.granule as u64,
-                            ) {
-                                Ok(()) => {
-                                    stats.continued += per as u64;
-                                    stats.prefetched += per as u64;
-                                }
-                                Err(e) if e == libc::EEXIST => stats.raced += 1,
-                                Err(errno) => {
-                                    return Err(UffdError::Os {
-                                        op: "UFFDIO_CONTINUE (prefetch)",
-                                        errno,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    Err(errno) => {
-                        return Err(UffdError::Os {
+                let (mapped, raced) =
+                    prefetch_range(fd, start, pages * PAGE_BYTES, self.reg.granule, None).map_err(
+                        |errno| UffdError::Os {
                             op: "UFFDIO_CONTINUE (prefetch)",
                             errno,
-                        });
-                    }
-                }
+                        },
+                    )?;
+                stats.continued += mapped;
+                stats.prefetched += mapped;
+                stats.raced += raced;
             }
             Ok(stats)
         }

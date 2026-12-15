@@ -2,7 +2,8 @@
 // anonymous RAM from that image with UFFDIO_COPY/UFFDIO_ZEROPAGE.
 // Eager and recording sessions need only user-mode faults. A live guest
 // requires a userfaultfd opened with kernel fault support.
-use super::snapshot::{Load, PAGE, RW, PRIVATE_ANON};
+use super::{MAX_RAM_MIB, MIB};
+use super::snapshot::{Load, PAGE, HUGE_BYTES, RW, PRIVATE_ANON};
 use super::trace::{EINTR, MAP_FAILED};
 use super::events::{page_target, READABLE, HANGUP, EAGAIN, FaultEvent, wait_faults, read_fault};
 use super::hotset::RUN_WORDS;
@@ -104,13 +105,14 @@ fn register(fd: i32, region: Region) -> Option[bool] eff [Ffi[KvmHost]] {
     }
 }
 
+const EIO: u32 = 5;
 const EEXIST: u32 = 17;
 
 copy enum Resolution {
     Mapped,
     Present,
     RetryPages,
-    Failed
+    Failed(u32)
 }
 
 pub copy enum UffdAction {
@@ -163,13 +165,13 @@ pub fn uffd_range(
 fn resolve_result(result: Result[bool, u32]) -> Resolution {
     match result {
         Result::Ok(true) => Resolution::Mapped,
-        Result::Ok(false) => Resolution::Failed,
+        Result::Ok(false) => Resolution::Failed(EIO),
         Result::Err(err) => if err == EEXIST {
             Resolution::Present
         } else if err == EAGAIN {
             Resolution::RetryPages
         } else {
-            Resolution::Failed
+            Resolution::Failed(err)
         },
     }
 }
@@ -188,7 +190,7 @@ fn resolve(
         || length > region.capacity -% offset
         || (zero_page && (length != PAGE || region.mode != Restore::Missing))
     {
-        return Resolution::Failed;
+        return Resolution::Failed(EINVAL);
     }
     let action = if zero_page {
         UffdAction::ZeroPage
@@ -220,8 +222,60 @@ fn resolve_fault(
     }
 }
 
-// A batch may race an already-present page or make partial progress.
-// Retry the entire run page by page, including pages from a partial copy.
+fn valid_prefetch(start: u64, length: u64, granule: u64, action: UffdAction) -> bool {
+    let mask = granule -% 1;
+    if length == 0
+        || length > MAX_RAM_MIB *% MIB
+        || start +% length < start
+        || (granule != PAGE && granule != HUGE_BYTES)
+        || ((start | length) & mask) != 0
+    {
+        return false;
+    }
+    match action {
+        UffdAction::CopyFrom(src) => granule == PAGE && src +% length >= src,
+        UffdAction::ContinueRange => true,
+        _ => false,
+    }
+}
+
+// Return the number of 4 KiB pages prefetched and the number of granules
+// already present. A partly populated range must retry each granule,
+// since EEXIST can also describe a prefix installed by the first ioctl.
+pub fn prefetch_range(
+    fd: i32,
+    start: u64,
+    length: u64,
+    granule: u64,
+    action: UffdAction
+) -> Result[(u64, u64), u32] eff [Ffi[KvmHost]] {
+    if !valid_prefetch(start, length, granule, action) {
+        return Result::Err(EINVAL);
+    }
+    match resolve_result(uffd_range(fd, start, length, action)) {
+        Resolution::Mapped => return Result::Ok((length / PAGE, 0)),
+        Resolution::Failed(err) => return Result::Err(err),
+        Resolution::Present | Resolution::RetryPages => {},
+    }
+    let mut offset: u64 = 0;
+    let mut pages: u64 = 0;
+    let mut races: u64 = 0;
+    while offset < length {
+        let single = match action {
+            UffdAction::CopyFrom(src) => UffdAction::CopyFrom(src +% offset),
+            _ => UffdAction::ContinueRange,
+        };
+        match resolve_result(uffd_range(fd, start +% offset, granule, single)) {
+            Resolution::Mapped => pages = pages +% granule / PAGE,
+            Resolution::Present => races = races +% 1,
+            Resolution::RetryPages => return Result::Err(EAGAIN),
+            Resolution::Failed(err) => return Result::Err(err),
+        }
+        offset = offset +% granule;
+    }
+    Result::Ok((pages, races))
+}
+
 fn prefetch(
     fd: i32,
     region: Region,
@@ -229,23 +283,24 @@ fn prefetch(
     inout stats: UffdStats
 ) -> Option[u64] eff [Ffi[KvmHost]] {
     let minor = region.mode == Restore::Minor;
+    let size = region.capacity / PAGE;
     let mut total: u64 = 0;
     let mut i: u64 = 0;
     while i < runs.len() {
         let start = runs.try_get(i).unwrap_or(0);
         let count = runs.try_get(i +% 1).unwrap_or(0);
-        match resolve(fd, region, start *% PAGE, count *% PAGE, false) {
-            Resolution::Mapped => account(inout stats, minor, count, 0),
-            Resolution::Failed => return Option::None,
-            Resolution::Present | Resolution::RetryPages => {
-                for page in start..start +% count {
-                    match resolve(fd, region, page *% PAGE, PAGE, false) {
-                        Resolution::Mapped => account(inout stats, minor, 1, 0),
-                        Resolution::Present => account(inout stats, minor, 0, 1),
-                        _ => return Option::None,
-                    }
-                }
-            },
+        if start >= size || count > size -% start {
+            return Option::None;
+        }
+        let offset = start *% PAGE;
+        let action = if minor {
+            UffdAction::ContinueRange
+        } else {
+            UffdAction::CopyFrom(region.source +% offset)
+        };
+        match prefetch_range(fd, region.base +% offset, count *% PAGE, PAGE, action) {
+            Result::Ok((mapped, races)) => account(inout stats, minor, mapped, races),
+            Result::Err(_) => return Option::None,
         }
         total = total +% count;
         i = i +% RUN_WORDS;
@@ -578,14 +633,27 @@ pub fn restore(
 }
 
 test {
+    fn test_valid_prefetch_requires_aligned_granules_and_full_ranges() -> bool {
+        let copy = UffdAction::CopyFrom(0x1000);
+        let minor = UffdAction::ContinueRange;
+        valid_prefetch(PAGE, PAGE, PAGE, copy)
+            && valid_prefetch(HUGE_BYTES, HUGE_BYTES, HUGE_BYTES, minor)
+            && !valid_prefetch(HUGE_BYTES, HUGE_BYTES, HUGE_BYTES, copy)
+            && !valid_prefetch(PAGE, HUGE_BYTES, HUGE_BYTES, minor)
+            && !valid_prefetch(PAGE, 0, PAGE, copy)
+            && !valid_prefetch(PAGE, PAGE, PAGE, UffdAction::WakeRange)
+            && !valid_prefetch(PAGE, PAGE, PAGE, UffdAction::CopyFrom(0xffffffffffffffff))
+            && !valid_prefetch(0xfffffffffffff000, PAGE, PAGE, minor)
+    }
+
     fn test_batch_resolution_requires_exact_progress() -> bool {
         let bytes = PAGE +% PAGE;
         resolve_result(progress(0, EEXIST, wrapping_i64(bytes), bytes)) == Resolution::Mapped
-            && resolve_result(progress(0, 0, wrapping_i64(PAGE), bytes)) == Resolution::Failed
+            && resolve_result(progress(0, 0, wrapping_i64(PAGE), bytes)) == Resolution::Failed(EIO)
             && resolve_result(progress(-1, EEXIST, 0, bytes)) == Resolution::Present
             && resolve_result(progress(-1, EAGAIN, wrapping_i64(PAGE), bytes))
                 == Resolution::RetryPages
-            && resolve_result(progress(-1, EINVAL, 0, bytes)) == Resolution::Failed
+            && resolve_result(progress(-1, EINVAL, 0, bytes)) == Resolution::Failed(EINVAL)
     }
 
     fn test_page_order_and_mapping_bounds() -> bool {

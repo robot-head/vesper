@@ -670,6 +670,7 @@ const _: () = assert!(<Option<u64> as Abi>::WORDS == 2);
 const _: () = assert!(<Result<(), u32> as Abi>::WORDS == 2);
 const _: () = assert!(<Result<(bool, bool), u32> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<(i32, vesper__aether_2kvm__userfaultfd__UffdRoute), vesper__aether_2kvm__userfaultfd__UffdError> as Abi>::WORDS == 3);
+const _: () = assert!(<Result<(u64, u64), u32> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<(u64, u64), vesper__aether_2kvm__events__FaultError> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<HostReport, vesper__aether_2kvm__error__KvmError> as Abi>::WORDS == 8);
 const _: () = assert!(<Result<bool, u32> as Abi>::WORDS == 2);
@@ -702,6 +703,7 @@ unsafe extern "C" {
     fn vesper_aether_kvm_host_free_huge_pages(result: *mut u64) -> i64;
     fn vesper_aether_kvm_host_guest(result: *mut u64, pvh: i64, value: i64, replay: i64, regions: *mut u64, bytes: *mut u64) -> i64;
     fn vesper_aether_kvm_host_map_guest(result: *mut u64, fd: i64, capacity: i64, kind: *mut u64) -> i64;
+    fn vesper_aether_kvm_host_prefetch_range(result: *mut u64, fd: i64, start: i64, length: i64, granule: i64, action: *mut u64) -> i64;
     fn vesper_aether_kvm_host_probe(result: *mut u64, replay: i64) -> i64;
     fn vesper_aether_kvm_host_snapshot_allocate(result: *mut u64, capacity: i64, huge: i64) -> i64;
     fn vesper_aether_kvm_host_snapshot_read(result: *mut u64, fd: i64, index: i64, page: *mut u64) -> i64;
@@ -770,6 +772,18 @@ pub fn host_map_guest(fd: i32, capacity: u64, kind: vesper__aether_2kvm__snapsho
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_aether_kvm_host_map_guest(result.as_mut_ptr(), fd as i64, capacity as i64, arg_kind.as_mut_ptr()) };
     <Result<u64, u32> as Abi>::get(&result[0..])
+}
+
+/// Calls `host_prefetch_range` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_prefetch_range`).
+pub fn host_prefetch_range(fd: i32, start: u64, length: u64, granule: u64, action: vesper__aether_2kvm__uffd__UffdAction) -> Result<(u64, u64), u32> {
+    let mut result = [0u64; 3];
+    let mut arg_action = [0u64; <vesper__aether_2kvm__uffd__UffdAction as Abi>::WORDS];
+    Abi::put(&action, &mut arg_action);
+    // SAFETY: `vesper_aether_kvm_host_prefetch_range` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_kvm_host_prefetch_range(result.as_mut_ptr(), fd as i64, start as i64, length as i64, granule as i64, arg_action.as_mut_ptr()) };
+    <Result<(u64, u64), u32> as Abi>::get(&result[0..])
 }
 
 /// Calls `host_probe` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_probe`).
