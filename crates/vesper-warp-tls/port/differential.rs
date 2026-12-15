@@ -584,13 +584,51 @@ fn server_exchange_identity(
     root: &[u8],
     identity: Option<(&port::ServerChain, port::ServerSignature, &[u8])>,
 ) -> (port::QuicTls, Peer, Vec<u8>) {
-    use vesper_warp_tls::{ClientSetup, ConnectionId, QuicTls, rustls};
+    use vesper_warp_tls::{ClientSetup, rustls};
     let mut store = rustls::RootCertStore::empty();
     store
         .add(rustls::pki_types::CertificateDer::from(root.to_vec()))
         .unwrap();
     let setup = ClientSetup::with_time(store, vec![ALPN.to_vec()], time(NOW_SECS)).unwrap();
-    let client = QuicTls::client(&setup, SERVER_NAME, &client_params(), ODCID).unwrap();
+    server_with_setup(cipher, &setup, identity)
+}
+
+#[test]
+fn accepts_each_aws_lc_group_without_a_retry_when_the_share_is_present() {
+    use rustls::crypto::aws_lc_rs::{
+        default_provider,
+        kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768},
+    };
+    use vesper_warp_tls::{ClientSetup, rustls};
+    let mut chain = port::ServerChain::new();
+    assert!(chain.add(SERVER_CERT).unwrap());
+    for group in [X25519, SECP256R1, SECP384R1, X25519MLKEM768] {
+        let mut provider = default_provider();
+        provider.kx_groups = vec![group];
+        let config = rustls::ClientConfig::builder_with_details(
+            std::sync::Arc::new(provider),
+            time(NOW_SECS),
+        )
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots())
+        .with_no_client_auth();
+        let setup = ClientSetup::from_config(config, vec![ALPN.to_vec()]).unwrap();
+        verify_server(server_with_setup(
+            Cipher::Aes128Gcm,
+            &setup,
+            Some((&chain, port::ServerSignature::EcdsaP256, SERVER_KEY)),
+        ));
+    }
+}
+
+fn server_with_setup(
+    cipher: Cipher,
+    setup: &vesper_warp_tls::ClientSetup,
+    identity: Option<(&port::ServerChain, port::ServerSignature, &[u8])>,
+) -> (port::QuicTls, Peer, Vec<u8>) {
+    use vesper_warp_tls::{ConnectionId, QuicTls};
+    let client = QuicTls::client(setup, SERVER_NAME, &client_params(), ODCID).unwrap();
     let mut client = Peer::new(client, SERVER_SCID);
     let hello = fragmented(&client.send().pop().unwrap().2, false, true);
     let params = TransportParameters {

@@ -4,7 +4,9 @@
 
 ## Profile and ownership
 
-This package exchanges TLS 1.3 handshake messages on QUIC v1 CRYPTO streams. It uses X25519 and defaults to AES-128-GCM with SHA-256. Select AES-256-GCM with SHA-384 or ChaCha20-Poly1305 with SHA-256 using `quic_tls_client_with_cipher` or `quic_tls_server_with_cipher`. Pass the same suite to `crypto_path_with_cipher` and `receive_space_with_cipher`. Initial packets always use AES-128-GCM.
+This package exchanges TLS 1.3 handshake messages on QUIC v1 CRYPTO streams. The client sends an initial X25519 key share and defaults to AES-128-GCM with SHA-256. Select AES-256-GCM with SHA-384 or ChaCha20-Poly1305 with SHA-256 using `quic_tls_client_with_cipher` or `quic_tls_server_with_cipher`. Pass the same suite to `crypto_path_with_cipher` and `receive_space_with_cipher`. Initial packets always use AES-128-GCM.
+
+The server accepts X25519, secp256r1, secp384r1 and X25519MLKEM768 shares in the first ClientHello. It requires a usable share and cannot initiate a retry. The client supports a single TLS HelloRetryRequest, including cookie-only retries. To handle it, call `wire::is_retry` on the received Initial CRYPTO message before `quic_tls_server_hello`. On a retry, call `retry::begin` with the elapsed milliseconds since sending the first ClientHello. Send its second ClientHello at the next CRYPTO offset, retaining the Initial keys. Consume the linear `RetryKey` with `retry::finish` when ServerHello arrives or `retry::abandon` if the connection fails. Close the failed connection with `quic_tls_close`. A retry updates the resumption binder, disables 0-RTT and returns queued early stream data to the 1-RTT sender after confirmation. QUIC Retry uses the separate `crypto_path_retry` API.
 
 To negotiate a list create `preferences_new()`, then call `preferences_cipher` and `preferences_protocol` in order of preference. Add at least one of each. The list accepts 4096 encoded ALPN bytes. Use `quic_tls_negotiate_client` or `quic_tls_negotiate_server`. The server picks its first mutually supported suite and protocol. On the client read the selected cipher after processing ServerHello, then call `crypto_path_select` before the first Handshake send. Construct the Handshake receive space with this cipher. Read the selected ALPN after processing the authenticated server flight.
 
@@ -12,7 +14,7 @@ Both peers support Ed25519, ECDSA P-256 and P-384, and RSA-PSS signatures using 
 
 The RSA and P-384 test certificates for `warp.test` share a synthetic RSA test root. Both leaf keys are public test data. The RSA key comes from the crypto-sys fixtures. Use these credentials only in tests.
 
-Use `quic_tls_verified_server_flight` with a trusted DER root and current Unix time in seconds. It validates the server chain through Aegis, checks the server identity and digitalSignature usage, then verifies CertificateVerify with the leaf key. This profile accepts up to 32 presented certificates. HelloRetryRequest is unsupported.
+Use `quic_tls_verified_server_flight` with a trusted DER root and current Unix time in seconds. It validates the server chain through Aegis, checks the server identity and digitalSignature usage, then verifies CertificateVerify with the leaf key. This profile accepts up to 32 presented certificates.
 
 Pass an ASCII DNS name or an unbracketed IPv4 or IPv6 address to the client constructor. The client removes a terminal DNS root dot for SNI and matches DNS subject alternative names case-insensitively. For IP addresses it omits SNI and compares the address octets only with iPAddress entries. A numeric dNSName cannot authenticate an IP address. The `ip-san.der` fixture exercises both name types using the existing P-384 test key and synthetic RSA test root.
 
@@ -79,6 +81,8 @@ bazel test --config=stage2-ports //crates/vesper-warp-tls:tls_differential --tes
 ```
 
 The native test target links the generated Vesper object and bindings only into the differential. It compares parameter wire bytes and errors, replays fragmented CRYPTO input, drives both sides against rustls and exercises key updates. The Quinn tests compare protected packets and exchange a bidirectional stream with an in-memory server endpoint. The harness drops the first request packet and reorders the others. Quinn's ACK triggers a congestion-window reduction and retransmission. The response arrives in reverse order, including a replay. A separate probe test supplies a synthetic ACK after opening both encrypted probes.
+
+On Linux, `//crates/vesper-warp-tls:retry_differential` forces rustls to request each alternate group with each supported cipher. It also exercises a repeated retry and resumption with a new share while the Vesper client owns the ephemeral key.
 
 On Linux, loopback tests use real UDP with an independent Quinn endpoint. They drop the first Initial and Finished, recover by timer, validate the server certificate chain and deliver application data. Each cipher is also exercised with Quinn's Retry, checking that the server accepts the echoed address token. The migration test rebinds to a new UDP port, drops a probe, validates the replacement path, changes IDs and checks the old reset token is retired. Socket tests deliver two independent protected connections to one listener on both IPv4 and IPv6. They cover conflicting binds, close and rebind, truncation, zero-length datagrams and nonblocking reads.
 
