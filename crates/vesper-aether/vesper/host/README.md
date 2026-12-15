@@ -496,7 +496,7 @@ fixture, which runs before the live probe.
 | Probe, guest execution and shutdown | `kvm`, `boot`, replay setup and teardown failures | Live port, PVH, IRQ and demand-paged guest tests require access to KVM. |
 | MMIO and split and packed virtqueues | `mmio_port`, `virtqueue`, `virtio_packed`, `ring_reset`, `devices`, `device_features`, replay | Guest-driven checks on KVM remain. The Vesper runner bounds each notification to 1 MiB. |
 | Block | `block_port`, `device_features`, `boot`, replay queue 7 in both ring formats, read-only error and missing MQ negotiation | Validate the disk probe and per-queue completions with a real guest driver. |
-| Network | `net_port`, `device_features`, replay loopback | The runner exposes one fixed queue pair and requires a complete RX frame per chain. The shared device model also supports multiqueue control and mergeable RX. |
+| Network | `net_port`, `device_features`, replay loopback, split-frame retry and invalid mergeable chains | The runner exposes one fixed queue pair. The shared model also supports multiqueue control. |
 | Vsock and VM generation | `vsock_port`, `vmgenid_port`, replay stream and packet traffic | The runner uses an in-memory peer. VM generation updates are tested separately from KVM boot. |
 | Snapshot, fork and restore | `fork`, `fork_wire_port`, `snapshot`, `hotset`, `hotset_store`, `shared_memfd`, `huge_memfd`, `uffd`, host unit tests | Rust owns the CAS and fork orchestration and shared atomic byte access. Hardware limits for restore are listed above. |
 | Sandbox and proof checks | `seccomp`, `lean_model` | The filter model and proof checks run separately from the Rust VMM thread's filter installation. |
