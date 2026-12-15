@@ -823,3 +823,367 @@ theorem reject_nested_cancel :
   decide +kernel
 
 end Vesper.QueueCorrespondence
+
+namespace Vesper.QueueCorrespondence
+
+
+open FiberLease.Worker
+
+structure Task (σ β : Type) where
+  scope : Option σ
+  pending : Option UInt32
+  owner : β
+
+abbrev NativeEvent (α σ β : Type) := Payload α (Task σ β)
+
+def InStep (tags : Operation → UInt32) (v : NativeEvent α σ β) : Prop :=
+  v.1.pending = v.2.1.pending tags
+
+def Task.cancelled (lookup : σ → Bool) (t : Task σ β) := t.scope.any lookup
+
+def incoming (lookup : σ → Bool) (v : NativeEvent α σ β) : Arrival α :=
+  let event := if v.2.2 then Wake.cancelled v.2.1.wake else v.2.1.wake
+  .resume v.1.pending event (v.1.cancelled lookup)
+
+theorem valid_arrival (tags : Operation → UInt32) (lookup : σ → Bool)
+    (v : NativeEvent α σ β) (ok : InStep tags v) :
+    ∃ d, parseDispatch dispatchSource = some d ∧
+      (incoming lookup v).notice d tags =
+        .resume ⟨v.2.2, v.1.cancelled lookup, v.2.1.point⟩ := by
+  refine ⟨dispatch, dispatch_decoded, ?_⟩
+  have matchesEvent := (dispatch_owner tags ⟨v.1,0,v.2.1,v.2.2⟩ (v.1.cancelled lookup)).2
+  simp only [Owner.event] at matchesEvent
+  unfold InStep at ok
+  simp only [incoming, Arrival.notice, ok, matchesEvent]
+
+def Offered (tags : Operation → UInt32) : Action α (Task σ β) → Prop
+  | .put t r => t.pending = r.pending tags
+  | _ => True
+
+def AllMatch (tags : Operation → UInt32) (xs : List (NativeEvent α σ β)) :=
+  ∀ v ∈ xs, InStep tags v
+
+theorem keep_matching (tags : Operation → UInt32) (xs : List (NativeEvent α σ β))
+    (old : AllMatch tags xs) (a : Action α (Task σ β)) (offer : Offered tags a) :
+    AllMatch tags (reference xs a).2 ∧
+      ∀ v, (reference xs a).1 = some v → InStep tags v := by
+  cases a with
+  | put t r =>
+    refine ⟨?_, fun _ h => by cases h⟩
+    intro v mem
+    rcases List.mem_append.mp mem with present | singleton
+    · exact old v present
+    · rw [List.mem_singleton.mp singleton]
+      exact offer
+  | cancel =>
+    refine ⟨?_, fun _ h => by cases h⟩
+    intro v mem
+    obtain ⟨x,existsX,rfl⟩ := List.mem_map.mp mem
+    exact old x existsX
+  | take =>
+    cases xs with
+    | nil => exact ⟨old, fun _ h => by cases h⟩
+    | cons v vs =>
+      refine ⟨fun w mem => old w (by simp [show w ∈ vs from mem]), ?_⟩
+      intro x h
+      cases h
+      exact old v (by simp)
+
+theorem all_replies (tags : Operation → UInt32) (xs : List (NativeEvent α σ β))
+    (old : AllMatch tags xs) (as : List (Action α (Task σ β)))
+    (issued : ∀ a ∈ as, Offered tags a) :
+    AllMatch tags (fifo xs as).2 ∧ ∀ v, some v ∈ (fifo xs as).1 → InStep tags v := by
+  induction as generalizing xs with
+  | nil => exact ⟨old, by simp [fifo]⟩
+  | cons a as ih =>
+    obtain ⟨next,answer⟩ := keep_matching tags xs old a (issued a (by simp))
+    obtain ⟨final,answers⟩ := ih _ next (fun b mem => issued b (by simp [mem]))
+    refine ⟨final,?_⟩
+    intro v mem
+    rcases List.mem_cons.mp mem with first | later
+    · exact answer v first.symm
+    · exact answers v later
+
+-- File and buffer identity travel with the suspended task. The contents
+-- of a successful read may change without changing this identity.
+structure Request (α σ β : Type) where
+  id : UInt64
+  task : Task σ β
+  resources : α
+
+abbrev Book (α σ β : Type) := Slab (Request α σ β)
+
+def Reading (tags : Operation → UInt32) (book : Book α σ β) : Prop :=
+  ∀ (i : Nat) (r : Request α σ β), book.slots[i]? = some (some r) → r.task.pending = some (tags .readOp)
+
+def nextToken (book : Book α σ β) : UInt64 :=
+  (book.free.head?.getD book.slots.size).toUInt64
+
+theorem inserted_token (book : Book α σ β) (r : Request α σ β) :
+    (book.insert r).1 = nextToken book := by
+  unfold Slab.insert nextToken
+  cases book.free <;> rfl
+
+theorem inserted_read (tags : Operation → UInt32) (book : Book α σ β)
+    (old : Reading tags book) (req : Request α σ β) (read : req.task.pending = some (tags .readOp)) :
+    Reading tags (book.insert req).2 := by
+  intro i r slot
+  unfold Slab.insert at slot
+  cases free : book.free with
+  | nil =>
+    rw [free] at slot
+    simp only [Array.getElem?_push] at slot
+    split at slot
+    · cases slot
+      exact read
+    · exact old i r slot
+  | cons j rest =>
+    rw [free] at slot
+    simp only [Array.getElem?_setIfInBounds] at slot
+    split at slot
+    · split at slot
+      · cases slot
+        exact read
+      · cases slot
+    · exact old i r slot
+
+def takeRequest (book : Book α σ β) (token id : UInt64) :
+    Option (Request α σ β × Book α σ β) := do
+  let some r ← book.slots[token.toNat]? | none
+  if r.id = id then book.remove token else none
+
+theorem take_iff (book : Book α σ β) (token id : UInt64) (r : Request α σ β)
+    (after : Book α σ β) :
+    takeRequest book token id = some (r,after) ↔
+      book.slots[token.toNat]? = some (some r) ∧ r.id = id ∧
+      after = ⟨book.slots.setIfInBounds token.toNat none, token.toNat :: book.free⟩ := by
+  cases row : book.slots[token.toNat]? with
+  | none => simp [takeRequest,row]
+  | some cell =>
+    cases cell with
+    | none => simp [takeRequest,row]
+    | some value =>
+      by_cases eq : value.id = id
+      · simp [takeRequest, Slab.remove, row, eq]
+        grind
+      · simp [takeRequest, row, eq]
+        grind
+
+theorem take_once (book : Book α σ β) (token id : UInt64) (r : Request α σ β)
+    (after : Book α σ β) (taken : takeRequest book token id = some (r,after)) (other : UInt64) :
+    takeRequest after token other = none := by
+  obtain ⟨row,_,rfl⟩ := (take_iff book token id r after).mp taken
+  have bound : token.toNat < book.slots.size := by
+    apply Nat.lt_of_not_ge
+    intro bad
+    rw [Array.getElem?_eq_none bad] at row
+    cases row
+  simp [takeRequest, Array.getElem?_setIfInBounds_self_of_lt bound]
+
+theorem taken_read (tags : Operation → UInt32) (book : Book α σ β)
+    (old : Reading tags book) (token id : UInt64) (r : Request α σ β)
+    (after : Book α σ β) (taken : takeRequest book token id = some (r,after)) :
+    Reading tags after ∧ r.id = id ∧ r.task.pending = some (tags .readOp) := by
+  obtain ⟨row,eq,rfl⟩ := (take_iff book token id r after).mp taken
+  refine ⟨?_,eq,old token.toNat r row⟩
+  intro i value slot
+  simp only [Array.getElem?_setIfInBounds] at slot
+  split at slot
+  · split at slot <;> cases slot
+  · exact old i value slot
+
+-- Check every method used on the live request path. Quarantine is a
+-- separate operation after the driver has been closed.
+noncomputable def parseRequest (words : List String) : Option Bool := do
+  let [["pub(crate)"],newBook,next,_,insert,batch,take,finish] := words.splitOn "fn" | none
+  guard <| newBook == ["new()", "->", "Self", "{", "Self", "{", "slots:", "Vec::new(),", "free:", "Vec::new(),",
+    "}", "}", "pub(crate)"]
+  guard <| next == ["next_token(&self)", "->", "u64", "{",
+    "self.free.last().copied().unwrap_or(self.slots.len())", "as", "u64", "}",
+    "#[cfg(target_os", "=", "\"linux\")]", "pub(crate)"]
+  guard <| insert == ["insert(&mut", "self,", "id:", "RequestId,", "request:", "Request<T>)", "{", "let", "slot",
+    "=", "Slot", "{", "id,", "file:", "request.file,", "buffer:", "request.buffer,",
+    "continuation:", "request.continuation,", "operation:", "request.operation,", "offset:",
+    "request.offset,", "};", "match", "self.free.pop()", "{", "Some(index)", "=>",
+    "self.slots[index]", "=", "Some(slot),", "None", "=>", "self.slots.push(Some(slot)),", "}",
+    "}", "pub(crate)"]
+  guard <| batch == ["collect<'a>(", "&mut", "self,", "batch:", "impl", "ExactSizeIterator<Item", "=",
+    "Finished<'a>>,", "mut", "error:", "Option<io::Error>,", ")", "->",
+    "Result<Vec<Completion<T>>,", "PollError<T>>", "{", "let", "mut", "completed", "=",
+    "Vec::with_capacity(batch.len());", "for", "entry", "in", "batch", "{", "match",
+    "self.finish(entry)", "{", "Ok(item)", "=>", "completed.push(item),", "Err(invalid)", "=>",
+    "{", "error.get_or_insert(invalid);", "}", "}", "}", "match", "error", "{", "Some(error)",
+    "=>", "Err(PollError", "{", "error,", "completed", "}),", "None", "=>", "Ok(completed),",
+    "}", "}"]
+  let "take(&mut" :: "self," :: "token:" :: "u64," :: "id:" :: "RequestId)" :: "->" ::
+    "io::Result<Slot<T>>" :: "{" :: "let" :: "index" :: "=" ::
+    "usize::try_from(token).map_err(io::Error::other)?;" :: "let" :: "slot" :: "=" :: "self" ::
+    ".slots" :: ".get_mut(index)" :: ".and_then(|entry|" :: "entry.take_if(|slot|" ::
+    "slot.id" :: cmp :: "id))" :: ".ok_or_else(||" :: "{" ::
+    "io::Error::new(io::ErrorKind::InvalidData," :: "\"unmatched" :: "I/O" ::
+    "completion\")" :: "})?;" :: "self.free.push(index);" :: "Ok(slot)" :: "}" :: [] := take | none
+  guard <| finish == ["finish(&mut", "self,", "finished:", "Finished<'_>)", "->", "io::Result<Completion<T>>",
+    "{", "let", "Slot", "{", "id,", "file,", "mut", "buffer,", "continuation,", "operation,",
+    "offset,", "}", "=", "self.take(finished.token,", "RequestId(finished.id))?;", "let",
+    "result", "=", "if", "finished.ok", "{", "let", "n", "=", "finished.bytes", "as", "usize;",
+    "if", "operation", "==", "Operation::Read", "{", "let", "start", "=", "finished.start",
+    "as", "usize;", "buffer[..n].copy_from_slice(&finished.data[start..start", "+", "n]);",
+    "buffer.truncate(n);", "}", "Ok(n)", "}", "else", "{", "Err(finished.error.expect(\"a",
+    "failed", "request", "has", "an", "error\"))", "};", "Ok(Completion", "{", "id,",
+    "request:", "Request", "{", "file,", "buffer,", "continuation,", "operation,", "offset,",
+    "},", "result,", "})", "}"]
+  polarity "==" "!=" cmp
+
+theorem request_decoded : parseRequest requestWords = some true := by decide +kernel
+
+theorem reversed_id :
+    parseRequest (requestWords.replace "==" "!=") = some false := by decide +kernel
+
+theorem reject_copied_owner :
+    parseRequest (requestWords.replace "request.continuation," "request.continuation.clone(),") =
+      none := by decide +kernel
+
+noncomputable def checkedTake (source : List String) (book : Book α σ β) (token id : UInt64) :
+    Option (Request α σ β × Book α σ β) := do
+  let equal ← parseRequest source
+  let some r ← book.slots[token.toNat]? | none
+  if (r.id == id) == equal then book.remove token else none
+
+theorem production_take (book : Book α σ β) (token id : UInt64) :
+    checkedTake requestWords book token id = takeRequest book token id := by
+  unfold checkedTake takeRequest
+  rw [request_decoded]
+  cases row : book.slots[token.toNat]? with
+  | none => rfl
+  | some cell =>
+    cases cell with
+    | none => rfl
+    | some r => simp
+
+theorem reject_mismatch (book : Book α σ β) (token id : UInt64) (r : Request α σ β)
+    (stored : book.slots[token.toNat]? = some (some r)) (wrong : r.id ≠ id) :
+    checkedTake requestWords book token id = none := by
+  rw [production_take]
+  simp [takeRequest,stored,wrong]
+
+inductive Report where
+  | bytes (size : UInt64)
+  | error (code : UInt32)
+
+def Report.ready (resources : α) : Report → Ready α
+  | .bytes n => .io resources true n 0
+  | .error code => .io resources false 0 code
+
+-- A step reaches the scheduler only after immediate resumptions and
+-- argument checks. A rejected submission retains its original request.
+inductive Input (α σ β : Type) where
+  | spawn (scope : Option σ) (owner : β)
+  | yieldNow (task : Task σ β)
+  | submit (task : Task σ β) (resources : α) (decision : Except UInt32 UInt64)
+  | terminal (token id : UInt64) (result : Report)
+  | cancel
+  | take
+
+abbrev Issued (α σ β : Type) := List (Action α (Task σ β))
+
+noncomputable def issue (tags : Operation → UInt32) (book : Book α σ β) :
+    Input α σ β → Issued α σ β × Book α σ β
+  | .spawn scope owner => ([.put ⟨scope,none,owner⟩ .spawn], book)
+  | .yieldNow t =>
+    if t.pending = some (tags .yieldOp) then ([.put t .yielded], book) else ([],book)
+  | .submit t resources decision =>
+    if t.pending = some (tags .readOp) then
+      match decision with
+      | .ok id => ([], (book.insert ⟨id,t,resources⟩).2)
+      | .error code => ([.put t ((Report.error code).ready resources)],book)
+    else ([],book)
+  | .terminal token id result =>
+    match checkedTake requestWords book token id with
+    | some (r,next) => ([.put r.task (result.ready r.resources)],next)
+    | none => ([],book)
+  | .cancel => ([.cancel],book)
+  | .take => ([.take],book)
+
+theorem issue_valid (tags : Operation → UInt32) (book : Book α σ β)
+    (old : Reading tags book) (input : Input α σ β) :
+    Reading tags (issue tags book input).2 ∧ ∀ a ∈ (issue tags book input).1, Offered tags a := by
+  cases input with
+  | spawn | cancel | take => simp [issue,old,Offered,Ready.pending]
+  | yieldNow t =>
+    by_cases h : t.pending = some (tags .yieldOp) <;> simp [issue,h,old,Offered,Ready.pending]
+  | submit t resources decision =>
+    by_cases h : t.pending = some (tags .readOp)
+    · cases decision with
+      | ok id =>
+        simp only [issue,h,↓reduceIte]
+        exact ⟨inserted_read tags book old _ h, by simp⟩
+      | error code => simp [issue,h,old,Offered,Report.ready,Ready.pending]
+    · simp [issue,h,old]
+  | terminal token id result =>
+    cases eq : takeRequest book token id with
+    | none => simp [issue,production_take,eq,old]
+    | some pair =>
+      obtain ⟨r,next⟩ := pair
+      obtain ⟨after,_,read⟩ := taken_read tags book old token id r next eq
+      cases result <;> simp [issue,production_take,eq,after,Offered,Report.ready,Ready.pending,read]
+
+noncomputable def drive (tags : Operation → UInt32) (book : Book α σ β) :
+    List (Input α σ β) → Issued α σ β × Book α σ β
+  | [] => ([],book)
+  | i::is =>
+    let step := issue tags book i
+    let rest := drive tags step.2 is
+    (step.1 ++ rest.1,rest.2)
+
+theorem drive_valid (tags : Operation → UInt32) (book : Book α σ β)
+    (old : Reading tags book) (inputs : List (Input α σ β)) :
+    Reading tags (drive tags book inputs).2 ∧
+      ∀ a ∈ (drive tags book inputs).1, Offered tags a := by
+  induction inputs generalizing book with
+  | nil => exact ⟨old,by simp [drive]⟩
+  | cons i inputs ih =>
+    obtain ⟨next,first⟩ := issue_valid tags book old i
+    obtain ⟨last,later⟩ := ih _ next
+    refine ⟨last,fun a mem => ?_⟩
+    rcases List.mem_append.mp mem with left | right
+    · exact first a left
+    · exact later a right
+
+theorem issued_history (tags : Operation → UInt32) (inputs : List (Input α σ β))
+    (rest : Cursor) (fits : Representable rest ⟨scheduler_new,⟨#[],[]⟩⟩
+      (drive tags ⟨#[],[]⟩ inputs).1) :
+    ∃ answers final, run rest ⟨scheduler_new,⟨#[],[]⟩⟩ (drive tags ⟨#[],[]⟩ inputs).1 =
+      some (answers,final) ∧
+      ∀ v, some v ∈ answers → ∀ lookup : σ → Bool,
+      ∃ d, parseDispatch dispatchSource = some d ∧
+        (incoming lookup v).notice d tags =
+          .resume ⟨v.2.2,v.1.cancelled lookup,v.2.1.point⟩ := by
+  have offered := (drive_valid tags ⟨#[],[]⟩ (by simp [Reading]) inputs).2
+  have valid := (all_replies tags [] (by simp [AllMatch]) _ offered).2
+  obtain ⟨final,runEq,_⟩ := ready_history rest _ fits
+  exact ⟨_,final,runEq,fun v mem lookup => valid_arrival tags lookup v (valid v mem)⟩
+
+theorem terminal_owner (tags : Operation → UInt32) (book : Book α σ β)
+    (old : Reading tags book) (token id : UInt64) (r : Request α σ β)
+    (after : Book α σ β) (taken : checkedTake requestWords book token id = some (r,after))
+    (outcome : Report) :
+    book.slots[token.toNat]? = some (some r) ∧ r.id = id ∧
+    issue tags book (.terminal token id outcome) =
+      ([.put r.task (outcome.ready r.resources)],after) ∧
+    (∀ other, checkedTake requestWords after token other = none) ∧
+    Reading tags after ∧ r.task.pending = some (tags .readOp) := by
+  rw [production_take] at taken
+  obtain ⟨kept,same,op⟩ := taken_read tags book old token id r after taken
+  refine ⟨((take_iff book token id r after).mp taken).1,same,by simp [issue,production_take,taken],
+    fun other => ?_,kept,op⟩
+  rw [production_take]
+  exact take_once book token id r after taken other
+
+theorem stale_completion (tags : Operation → UInt32) (book : Book α σ β)
+    (token id : UInt64) (r : Request α σ β) (outcome : Report)
+    (stored : book.slots[token.toNat]? = some (some r)) (wrong : r.id ≠ id)
+    (inputs : List (Input α σ β)) :
+    drive tags book (.terminal token id outcome :: inputs) = drive tags book inputs := by
+  simp [drive,issue,reject_mismatch book token id r stored wrong]
+
+end Vesper.QueueCorrespondence

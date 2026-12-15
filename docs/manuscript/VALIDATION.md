@@ -2,6 +2,36 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 completion identity (#7802)
+
+**Owner review requested** for the matrix and review records. The shared
+Rust slab checks both the slot and the non-reused request ID before
+moving an owner. A rejected record yields a poll error without discarding
+other completions in the batch. With the CLI from `7b2cbc2ba`, the queue
+extraction and all required dependencies passed focused replay in a scratch
+copy of `aspect manuscript test` using the production extraction and
+kernel procedures. The native command in the worker entry below passed
+64 queue claims over 2,108 constants with only the three permitted axioms.
+The proof reads the Rust slab methods. It derives dispatch validity for
+the projected task transitions. Establishing those inputs for every
+driver and every emitted cleanup path is still open for items 12 and 20.
+
+- `cargo +1.100.0 test --locked -p vesper-pulse -- --test-threads=1 --nocapture`
+  with the Stage 2 port builder passed 105 tests on Linux. Eighteen
+  measurement tests were ignored. The reported differential counts
+  totalled 5,041,290 cases with zero discrepancies, including 60,000 epoll
+  and 40,000 io_uring cases. The three new tests cover stale and duplicate
+  reports, out-of-range tokens, mixed batches and error precedence.
+- `cargo +1.100.0 clippy --locked -p vesper-pulse --all-targets --target aarch64-apple-darwin --target x86_64-apple-darwin -- -D warnings`
+  passed. `cargo +1.100.0 check --locked -p vesper-pulse --all-targets --target aarch64-apple-darwin`
+  passed with the port compiler. The Arm64 kqueue Mach-O object exported
+  15 functions and the generated Rust binding matched byte for byte. The
+  Intel macOS library build declined foreign descriptors (reason 8),
+  as specified by `test_intel_macos_has_objects_without_foreign_descriptors`.
+  Neither platform was executed here.
+- `aspect manuscript bootstrap-evidence` passed at `079bb09f4` in 27m31s.
+  That run predates the new CLIF comparison and request slab checks.
+
 ## Chapter 1 optimized allocator CLIF (#7802)
 
 **Owner review requested** for the matrix and review records. Run
