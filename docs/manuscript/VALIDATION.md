@@ -1049,6 +1049,35 @@ with only `propext` and `Quot.sound`. This verifies the generated
 exchange loops for arbitrary inputs and rounds. It leaves the enclosing
 Loom sorting and diagnostic coverage proof open.
 
+## Chapter 1 Loom selected feature effects (#7802)
+
+**Owner review required** for the Typst changes. The extraction now
+includes the packed requirements table, the system request scan and
+the entire selected feature loop. `visit_requirements` composes
+`prepare_visit` and `select_effects`. When the visit refreshes a
+node, the capability row contains exactly the manifest ceiling and
+effects of features reachable from incoming requests or defaults.
+`selected_effects` also characterizes the dependency marks and
+membership of the new system edge list, including both parsed
+requirement and name checks. It does not assert a sort order or
+multiplicity. The proof retains the input order, validity and
+representability premises. The cache-hit path preserves prior rows as
+proved in the visit prefix. Establishing when those cached rows were
+built belongs to the outer package loop.
+
+The worklist commands below with Stage 2 CLI SHA-256
+`94e11235366384feb465ba6a481001be75e8758b5fab4bba3ea57d24d1c6fbb8`
+produced matching optimized and unoptimized extraction with SHA-256
+`fb9b233df9432a52d996ff0fc0ca5b36b300b897c4a6fb4c171e2a0e586cbf2a`.
+Lean compiled without warnings. Registered replay checked 447 roots
+with required dependencies and only `propext`, `Classical.choice`
+and `Quot.sound`. Formatting and package checking passed. Lint found
+no diagnostics with partial graph coverage. The standalone probe
+returned 0 across 31 lifted test bodies. `test_selected_effects`
+covers an inactive declaration, repeated dependency and capability
+names, nonidentity capability indices, valid and invalid system names,
+a malformed requirement, an empty selection and state reuse.
+
 ## Chapter 1 Loom visit prefix (#7802)
 
 **Owner review required** for the Typst changes. `prepare_visit`
@@ -4693,7 +4722,7 @@ are filters for the Cargo commands below.
 | 20 | Fiber and driver state | `callee_saved_registers_survive_interleaved_switches`, `kernel_cancellation_during_io_on_every_host_driver` |
 | 21 | Prediction tables | `bracket_predictions_agree_with_the_parser`, `prediction_replay_rejects_missing_closure_facts` |
 | 22 | Macro limits | `quotation_bindings_and_runtime_caps_limit_cached_and_fresh_runs`, `a_nested_component_cannot_widen_an_ancestor_mount_grant` |
-| 23 | Loom and export transport | `LoomCorrespondence.checked_complete`, `initial_rows`, `visit_start`, `refresh_rows_exact`, `test_visit_refresh`, `visit_features`, `prepared_expansion`, `test_nested_feature_closure`, `validated_packages`, `manifest_total`, `test_manifest_dependencies`, `cap_total`, `test_manifest_reports`, `ordered_packages`, `test_select_winners`, `package_indices`, `package_selected`, `test_package_indices`, `prepare_indices`, `prepared_root`, `prepared_default`, `test_initialize_universes`, `dense_indices`, `numbered_features`, `test_dense_indices`, `root_request`, `default_request`, `test_request_features`, `test_initialize_rows`, `checked_foreign`, `foreign_exact`, `test_foreign_head`, `test_foreign_warning`, `test_complete_snapshot`, `test_snapshot_ranges`, `test_sorted_snapshot`, `test_final_reports`, `test_index_order_and_reuse`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
+| 23 | Loom and export transport | `LoomCorrespondence.checked_complete`, `initial_rows`, `visit_requirements`, `selected_effects`, `test_selected_effects`, `visit_start`, `refresh_rows_exact`, `test_visit_refresh`, `visit_features`, `prepared_expansion`, `test_nested_feature_closure`, `validated_packages`, `manifest_total`, `test_manifest_dependencies`, `cap_total`, `test_manifest_reports`, `ordered_packages`, `test_select_winners`, `package_indices`, `package_selected`, `test_package_indices`, `prepare_indices`, `prepared_root`, `prepared_default`, `test_initialize_universes`, `dense_indices`, `numbered_features`, `test_dense_indices`, `root_request`, `default_request`, `test_request_features`, `test_initialize_rows`, `checked_foreign`, `foreign_exact`, `test_foreign_head`, `test_foreign_warning`, `test_complete_snapshot`, `test_snapshot_ranges`, `test_sorted_snapshot`, `test_final_reports`, `test_index_order_and_reuse`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
 | 24 | Compiler correspondence | The fixed point, export image checks, negative controls and chapter dependency replay are described below. |
 | 25 | WAL executable | The first and final compiler generations reproduced the same program. Its entry passed all seven cases. |
 | 26 | Unwind diagnostic | `chapter_one_wal_exits_preserve_ownership`, `result_propagation_stops_at_the_matching_handler` |
