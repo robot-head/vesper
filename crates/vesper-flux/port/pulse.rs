@@ -165,6 +165,82 @@ fn connect(
 }
 
 #[test]
+fn coordinator_retry_obeys_budget_and_publishes_only_success() {
+    const FIND_COORDINATOR: i16 = 10;
+    const VERSION: i16 = 2;
+    const LOADING: i16 = 14;
+    const GROUP: u8 = 0;
+    const NODE: i32 = 7;
+    const KEY: &[u8] = b"events";
+    let mut endpoints = channel::endpoints_new();
+    let listener = local_endpoint(&mut endpoints);
+    let peer = peer(&PKCS_ECDSA_P256_SHA256, &[]);
+    let worker = std::thread::spawn(move || {
+        let (server, _) = listener.accept().unwrap();
+        server.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut io = rustls::StreamOwned::new(peer.server, server);
+        let mut trace = TRACE;
+        let discovery = frame(&mut trace);
+        let mut actual = vec![0; discovery.len()];
+        io.read_exact(&mut actual).unwrap();
+        assert_eq!(actual, discovery);
+        io.write_all(frame(&mut trace)).unwrap();
+        io.flush().unwrap();
+        for (id, code) in [(2_i32, LOADING), (3, LOADING), (4, 0)] {
+            let mut expected = FIND_COORDINATOR.to_be_bytes().to_vec();
+            expected.extend(VERSION.to_be_bytes());
+            expected.extend(id.to_be_bytes());
+            for field in [REPLAY_CLIENT, KEY] {
+                expected.extend((field.len() as i16).to_be_bytes());
+                expected.extend(field);
+            }
+            expected.push(GROUP);
+            let mut len = [0; PREFIX];
+            io.read_exact(&mut len).unwrap();
+            assert_eq!(i32::from_be_bytes(len), expected.len() as i32);
+            actual.resize(expected.len(), 0);
+            io.read_exact(&mut actual).unwrap();
+            assert_eq!(actual, expected);
+            let mut reply = id.to_be_bytes().to_vec();
+            reply.extend(0_i32.to_be_bytes()); // throttle
+            reply.extend(code.to_be_bytes());
+            reply.extend((-1_i16).to_be_bytes()); // null message
+            reply.extend(NODE.to_be_bytes());
+            reply.extend((HOST.len() as i16).to_be_bytes());
+            reply.extend(HOST.as_bytes());
+            reply.extend(9092_i32.to_be_bytes());
+            io.write_all(&(reply.len() as i32).to_be_bytes()).unwrap();
+            io.write_all(&reply).unwrap();
+            io.flush().unwrap();
+        }
+    });
+    let mut session = connect(&endpoints, &peer.der, &peer.public).unwrap();
+    let mut routes = channel::routes_new();
+    let group = i64::from(GROUP);
+    assert!(matches!(
+        channel::channel_coordinator(&mut session, &mut routes, REPLAY_CLIENT, KEY, group, MAX_REPLY, 0),
+        Err(ChannelError::ChannelWire {
+            error: channel::vesper__flux_2wire__KwErr::BrokerCode { code, .. }
+        }) if code == i64::from(LOADING)
+    ));
+    assert!(channel::routes_candidates(&routes).is_empty());
+    let found = channel::channel_coordinator(
+        &mut session,
+        &mut routes,
+        REPLAY_CLIENT,
+        KEY,
+        group,
+        MAX_REPLY,
+        TIMEOUT_MS as u64,
+    )
+    .unwrap();
+    assert_eq!(found, i64::from(NODE));
+    assert_eq!(channel::routes_candidates(&routes), [found]);
+    session.close();
+    worker.join().unwrap();
+}
+
+#[test]
 fn session_negotiates_before_replaying_requests_without_sasl() {
     let mut endpoints = channel::endpoints_new();
     let listener = local_endpoint(&mut endpoints);

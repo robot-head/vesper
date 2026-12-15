@@ -9,7 +9,7 @@ extern crate vesper_flux; // links the existing Flux port and its hash objects
 #[path = "binding.rs"]
 mod wire;
 
-use channel::vesper__flux_2auth__Mechanism as Mechanism;
+use channel::{vesper__flux_2auth__Mechanism as Mechanism, vesper__flux_2client__Client as Routes};
 use rcgen::{CertificateParams, KeyPair};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
@@ -25,7 +25,6 @@ const SHA256: &str = "SCRAM-SHA-256";
 const SHA512: &str = "SCRAM-SHA-512";
 const CREATE_VERSION: i64 = 4;
 const METADATA_VERSION: i64 = 8;
-const FIND_COORDINATOR_VERSION: i64 = 2;
 const INIT_PRODUCER_VERSION: i64 = 1;
 const TRANSACTION_TIMEOUT_MS: i64 = 30_000;
 const TRANSACTION_COORDINATOR: i64 = 1;
@@ -177,9 +176,9 @@ impl Drop for Connection {
 }
 
 impl Connection {
-    fn open(broker: &Broker, routes: &mut client::Client, node: i64, mode: Mechanism) -> Self {
+    fn open(broker: &Broker, routes: &mut Routes, node: i64, mode: Mechanism) -> Self {
         let mut host = Vec::new();
-        let port = client::client_endpoint(routes, node, &mut host).unwrap();
+        let port = channel::routes_endpoint(routes, node, &mut host).unwrap();
         assert_eq!(host, LOOPBACK.as_bytes());
         assert_eq!(port, i64::from(broker.port));
         let ip = std::str::from_utf8(&host)
@@ -228,13 +227,13 @@ impl Connection {
         ));
         assert_eq!(conn.channel.next_id(), DISCOVERY_ID + 1);
         conn.authenticate(mode);
-        client::client_connection(routes, node, true).unwrap();
+        channel::routes_connection(routes, node, true).unwrap();
         conn
     }
 
-    fn establish(broker: &Broker, routes: &mut client::Client, node: i64, mode: Mechanism) -> Self {
+    fn establish(broker: &Broker, routes: &mut Routes, node: i64, mode: Mechanism) -> Self {
         let mut host = Vec::new();
-        let port = client::client_endpoint(routes, node, &mut host).unwrap();
+        let port = channel::routes_endpoint(routes, node, &mut host).unwrap();
         assert_eq!(host, LOOPBACK.as_bytes());
         assert_eq!(port, i64::from(broker.port));
         let ip = std::str::from_utf8(&host)
@@ -263,7 +262,7 @@ impl Connection {
         .unwrap();
         assert!(channel.as_ref().negotiated());
         assert!(!channel.as_ref().versions().is_empty());
-        client::client_connection(routes, node, true).unwrap();
+        channel::routes_connection(routes, node, true).unwrap();
         Self { channel }
     }
 
@@ -296,35 +295,36 @@ impl Connection {
         assert_eq!(self.channel.next_id(), last + 1);
     }
 
-    fn wait_leaders(&mut self, routes: &mut client::Client, topic: &[u8]) {
-        let deadline = Instant::now() + START_TIMEOUT;
-        let mut delay = 0;
-        loop {
-            let metadata =
-                self.call(|corr| wire::kw_req_metadata(METADATA_VERSION, corr, CLIENT_ID, topic));
-            delay = client::client_wait_leaders(
-                routes,
-                topic,
-                &metadata,
-                1,
-                Instant::now() >= deadline,
-                delay,
-            )
-            .unwrap();
-            if delay == 0 {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(delay));
-        }
+    fn wait_leaders(&mut self, routes: &mut Routes, topic: &[u8]) {
+        channel::channel_wait_leaders(
+            &mut self.channel,
+            routes,
+            CLIENT_ID,
+            topic,
+            1,
+            MAX_FRAME as u64,
+            START_TIMEOUT.as_millis() as u64,
+        )
+        .unwrap();
+    }
+
+    fn coordinator(&mut self, routes: &mut Routes, key: &[u8], kind: i64) -> i64 {
+        channel::channel_coordinator(
+            &mut self.channel,
+            routes,
+            CLIENT_ID,
+            key,
+            kind,
+            MAX_FRAME as u64,
+            START_TIMEOUT.as_millis() as u64,
+        )
+        .unwrap()
     }
 
     fn retry<T>(
         &mut self,
-        routes: &mut client::Client,
-        mut attempt: impl FnMut(
-            &mut Self,
-            &mut client::Client,
-        ) -> Result<T, client::vesper__flux_2wire__KwErr>,
+        routes: &mut Routes,
+        mut attempt: impl FnMut(&mut Self, &mut Routes) -> Result<T, client::vesper__flux_2wire__KwErr>,
     ) -> T {
         let deadline = Instant::now() + START_TIMEOUT;
         let mut delay = 0;
@@ -332,7 +332,7 @@ impl Connection {
             match attempt(self, routes) {
                 Ok(value) => return value,
                 Err(client::vesper__flux_2wire__KwErr::BrokerCode { code, .. }) => {
-                    delay = client::client_retry(
+                    delay = channel::routes_retry(
                         routes,
                         false,
                         code,
@@ -347,7 +347,7 @@ impl Connection {
         }
     }
 
-    fn join(&mut self, routes: &mut client::Client, topic: &[u8], node: i64) -> client::Member {
+    fn join(&mut self, routes: &mut Routes, topic: &[u8], node: i64) -> client::Member {
         let mut member = client::group_new(
             topic,
             false,
@@ -360,19 +360,7 @@ impl Connection {
         )
         .unwrap();
         self.retry(routes, |conn, routes| {
-            let body = conn.call(|corr| {
-                wire::kw_req_find_coordinator(
-                    FIND_COORDINATOR_VERSION,
-                    corr,
-                    CLIENT_ID,
-                    topic,
-                    GROUP_COORDINATOR,
-                )
-            });
-            assert_eq!(
-                client::client_found(routes, GROUP_COORDINATOR, topic, &body)?,
-                node
-            );
+            assert_eq!(conn.coordinator(routes, topic, GROUP_COORDINATOR), node);
             let mut reply = conn.call(|corr| client::group_join(&mut member, corr, CLIENT_ID));
             let deadline = Instant::now() + START_TIMEOUT;
             while member.as_ref().joining() {
@@ -393,21 +381,11 @@ impl Connection {
         member
     }
 
-    fn transactions(&mut self, routes: &mut client::Client, topic: &[u8], node: i64) {
+    fn transactions(&mut self, routes: &mut Routes, topic: &[u8], node: i64) {
         let member = self.join(routes, topic, node);
         let txn = topic;
         let mut producer = self.retry(routes, |conn, routes| {
-            let lookup = conn.call(|corr| {
-                wire::kw_req_find_coordinator(
-                    FIND_COORDINATOR_VERSION,
-                    corr,
-                    CLIENT_ID,
-                    txn,
-                    TRANSACTION_COORDINATOR,
-                )
-            });
-            let id = client::client_found(routes, TRANSACTION_COORDINATOR, txn, &lookup)?;
-            assert_eq!(id, node);
+            assert_eq!(conn.coordinator(routes, txn, TRANSACTION_COORDINATOR), node);
             let init = conn.call(|corr| {
                 wire::kw_req_init_producer(
                     INIT_PRODUCER_VERSION,
@@ -508,7 +486,7 @@ impl Connection {
                         break;
                     }
                     Err(wire::KwErr::Code { code, .. }) => {
-                        let delay = client::client_retry(
+                        let delay = channel::routes_retry(
                             routes,
                             false,
                             code,
@@ -665,10 +643,10 @@ fn native_sasl_ssl_against_apache_kafka() {
         (SHA256, Mechanism::Scram256),
         (SHA512, Mechanism::Scram512),
     ] {
-        let mut routes = client::client_new();
+        let mut routes = channel::routes_new();
         let bootstrap =
-            client::client_bootstrap(&mut routes, LOOPBACK.as_bytes(), broker.port.into());
-        assert_eq!(client::client_candidates(&routes), [bootstrap]);
+            channel::routes_bootstrap(&mut routes, LOOPBACK.as_bytes(), broker.port.into());
+        assert_eq!(channel::routes_candidates(&routes), [bootstrap]);
         let mut conn = Connection::open(&broker, &mut routes, bootstrap, mode);
         // Start at the signed boundary and exercise a negative ID on the wire.
         let count = channel::channel_negotiate(
@@ -686,24 +664,24 @@ fn native_sasl_ssl_against_apache_kafka() {
         wire::kw_resp_create_topic(&created).unwrap();
         let topic = mechanism.as_bytes();
         conn.wait_leaders(&mut routes, topic);
-        assert_eq!(client::client_partitions(&routes, topic), 1);
-        let leader = client::client_leader(&routes, topic, PARTITION).unwrap();
+        assert_eq!(channel::routes_partitions(&routes, topic), 1);
+        let leader = channel::routes_leader(&routes, topic, PARTITION).unwrap();
         // Lose the bootstrap stream after discovery. I/O recovery clears
         // routes but retains learned broker addresses for reconnection.
         drop(conn);
-        let delay = client::client_retry(&mut routes, true, 0, false, 0);
+        let delay = channel::routes_retry(&mut routes, true, 0, false, 0);
         assert!(delay > 0);
         std::thread::sleep(Duration::from_millis(delay));
-        assert_eq!(client::client_candidates(&routes), [leader, bootstrap]);
+        assert_eq!(channel::routes_candidates(&routes), [leader, bootstrap]);
         let mut conn = Connection::open(&broker, &mut routes, leader, mode);
         let next_id = conn.channel.next_id();
         conn.wait_leaders(&mut routes, topic);
         assert_eq!(
-            client::client_leader(&routes, topic, PARTITION),
+            channel::routes_leader(&routes, topic, PARTITION),
             Some(leader)
         );
         drop(conn);
-        client::client_connection(&mut routes, leader, false).unwrap();
+        channel::routes_connection(&mut routes, leader, false).unwrap();
         let mut conn = Connection::establish(&broker, &mut routes, leader, mode);
         assert_eq!(conn.channel.next_id(), next_id);
         conn.wait_leaders(&mut routes, topic);

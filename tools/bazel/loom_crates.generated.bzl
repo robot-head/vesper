@@ -264,6 +264,7 @@ LOOM_CRATES = {
             directory = "vesper/channel",
             deps = [
                 "//crates/vesper-flux:auth_package",
+                "//crates/vesper-flux:client_package",
                 "//crates/vesper-flux:pulse_package",
                 "//crates/vesper-flux:tls_package",
                 "//crates/vesper-flux:wire_package",

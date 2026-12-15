@@ -15,6 +15,15 @@ Flux already routes Kafka request framing, response parsing, consumer protocol a
 
 `channel_connect` tries the resolved addresses in order under one TCP timeout, sets TCP_NODELAY, negotiates broker API versions and optionally performs SASL. TLS or Kafka setup failure closes the connection and returns the error without trying another peer.
 
+`routes_new` creates a routing table that survives reconnects. After broker
+negotiation, `channel_wait_leaders` refreshes topic metadata until the expected
+partition count is available. `channel_coordinator` discovers group and transaction
+coordinators. Both operations use the channel's correlation counter and retry
+transient Kafka errors under a monotonic backoff budget. A zero budget allows
+one attempt. Each socket operation still uses the channel's I/O timeout.
+The caller selects a connection for the returned node and handles transport
+failures by replacing that connection.
+
 `channel_dial` takes a resolved IPv4 or IPv6 address, port, scope ID, timeout, server name and trusted leaf and key. Vesper owns this nonblocking Linux socket through connection setup, TLS and retirement. `channel_open` also accepts a borrowed descriptor. After negotiation, use `channel_next_id` with a Flux encoder and `channel_request` to check its ID and receive the response body. This handles classic and flexible response headers and wraps the signed counter. The lower-level `channel_call` returns the response including its header and excluding the length prefix. The host calls `channel_close` before dropping the TCP stream. The channel makes a best-effort TLS close notification on a clean shutdown.
 
 ## Durable source positions
