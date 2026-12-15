@@ -53,8 +53,9 @@ followed by a decimal `u32` slot ID with no leading zeros.
 
 The Cargo `vesper-port` adapter converts metadata in batches of up to
 256 pages. It builds the lookup table once, using 32 bytes per slot.
-The Rust host owns the page vectors and performs verified
-CAS file access. The reference implementation remains the default.
+The Rust host owns the page vectors. Linux x86-64 uses the [Vesper
+artifact reader](../artifact/README.md) for verified CAS access. Other
+platforms and the default build retain the Rust reader.
 
 ```
 vesper test crates/vesper-aether/vesper/snapshot

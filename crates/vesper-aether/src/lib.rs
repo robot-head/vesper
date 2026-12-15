@@ -39,6 +39,11 @@ mod rng_binding;
 #[allow(unsafe_code, missing_docs)]
 #[path = "../port/entropy_binding.rs"]
 mod entropy_binding;
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "vesper-port"))]
+#[rustfmt::skip]
+#[allow(unsafe_code, missing_docs)]
+#[path = "../port/artifact_binding.rs"]
+mod artifact_binding;
 #[cfg_attr(not(feature = "vesper-port"), allow(dead_code))]
 #[path = "port/types.rs"]
 mod port_types;
@@ -111,8 +116,8 @@ pub mod virtio;
 pub mod vmm_thread;
 
 use std::fmt;
-use std::io::{self, Read};
-use vesper_loom_cas::{Domain, ObjectId, ObjectKind, Store, blob_id};
+use std::io;
+use vesper_loom_cas::{Domain, ObjectId, ObjectKind, Store};
 
 pub const PAGE_SIZE_4K: u64 = 4096;
 pub const PAGE_BYTES: usize = PAGE_SIZE_4K as usize;
@@ -558,9 +563,6 @@ impl ResolvedPage {
     }
 }
 
-/// The owner, group and other write bits of a Unix file mode.
-#[cfg(unix)]
-const WRITE_PERMISSION_BITS: u32 = 0o222;
 /// Win32 `CreateFile` flags and file attributes (winnt.h / winbase.h).
 #[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -569,9 +571,28 @@ const FILE_SHARE_READ: u32 = 0x0000_0001;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
-#[cfg(any(unix, windows))]
-fn read_page(store: &Store, page: CasPage, limit: u64) -> Result<Box<[u8; PAGE_BYTES]>, Error> {
+#[cfg(all(
+    any(unix, windows),
+    not(all(target_os = "linux", target_arch = "x86_64", feature = "vesper-port"))
+))]
+use rust_read_page as read_page;
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "vesper-port"))]
+use snapshot_port::read_artifact as read_page;
+
+#[cfg(all(
+    any(unix, windows),
+    any(
+        test,
+        not(all(target_os = "linux", target_arch = "x86_64", feature = "vesper-port"))
+    )
+))]
+fn rust_read_page(
+    store: &Store,
+    page: CasPage,
+    limit: u64,
+) -> Result<Box<[u8; PAGE_BYTES]>, Error> {
     use std::fs::OpenOptions;
+    use std::io::Read;
     page.validate(limit)?;
     let mut options = OpenOptions::new();
     options.read(true);
@@ -606,7 +627,7 @@ fn read_page(store: &Store, page: CasPage, limit: u64) -> Result<Box<[u8; PAGE_B
     if file.read(&mut trailing)? != 0 {
         return Err(Error::WrongLength);
     }
-    if blob_id(Domain::Artifact, &bytes) != page.object {
+    if vesper_loom_cas::blob_id(Domain::Artifact, &bytes) != page.object {
         return Err(Error::CorruptObject);
     }
     let after = file.metadata()?;
@@ -620,7 +641,13 @@ fn read_page(store: &Store, page: CasPage, limit: u64) -> Result<Box<[u8; PAGE_B
     output.copy_from_slice(slice);
     Ok(output)
 }
-#[cfg(any(unix, windows))]
+#[cfg(all(
+    any(unix, windows),
+    any(
+        test,
+        not(all(target_os = "linux", target_arch = "x86_64", feature = "vesper-port"))
+    )
+))]
 fn safe_metadata(metadata: &std::fs::Metadata) -> bool {
     if !metadata.is_file()
         || metadata.file_type().is_symlink()
@@ -631,6 +658,8 @@ fn safe_metadata(metadata: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        // Owner, group and other write bits.
+        const WRITE_PERMISSION_BITS: u32 = 0o222;
         // Conservative Unix alias policy; owned bytes still provide integrity
         // against mutation by privileged writers or pre-existing descriptors.
         metadata.mode() & WRITE_PERMISSION_BITS == 0 && metadata.nlink() == 1
