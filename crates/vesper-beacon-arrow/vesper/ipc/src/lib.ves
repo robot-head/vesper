@@ -10,6 +10,7 @@ use self::flat::{
 use self::schema::{Column, Layout, Type, empty, dictionary, schema};
 use self::plan::{Payload, otap_schema};
 use @vesper/beacon-arrow::scalars::payload_signal;
+use @vesper/beacon-arrow::otap_quasi_decode;
 use self::columns::{Dictionaries, dictionaries, assemble};
 use @vesper/beacon-arrow::ipc::{message, write_framed, framed_len, write_eos};
 use @vesper/beacon-arrow::ipc_read::{
@@ -528,6 +529,162 @@ pub fn writer_batch(
         w.wire.clear();
     }
     ok
+}
+
+// The canonical OTAP attribute layout is column-major. A parent ID is
+// relative only when both the key and the typed value repeat.
+const ATTR_COLUMNS: u64 = 9;
+const KEY_COLUMN: u64 = 1;
+const TYPE_COLUMN: u64 = 2;
+const SERIALIZED_COLUMN: u64 = 8;
+const BINARY_COLUMN: u64 = 7;
+const ATTR_STRING: u64 = 1;
+const ATTR_INT: u64 = 2;
+const ATTR_DOUBLE: u64 = 3;
+const ATTR_BOOL: u64 = 4;
+const ATTR_MAP: u64 = 5;
+const ATTR_SLICE: u64 = 6;
+const ATTR_BYTES: u64 = 7;
+const ID16_MAX: u64 = 65535;
+const ID32_MAX: u64 = 4294967295;
+const FLOAT_MAGNITUDE: u64 = 0x7fffffffffffffff;
+const FLOAT_INFINITY: u64 = 0x7ff0000000000000;
+
+fn matching_cells(in cells: Slice[u8], a: Range, b: Range, real: bool) -> bool eff [Fail[Error]] {
+    if a.len != b.len {
+        return false;
+    }
+    if real {
+        let x = read(in cells, a.start, LONG);
+        let y = read(in cells, b.start, LONG);
+        // Both zeros compare equal. A NaN never continues an ID run.
+        return (x == y && (x & FLOAT_MAGNITUDE) <= FLOAT_INFINITY)
+            || ((x | y) & FLOAT_MAGNITUDE) == 0;
+    }
+    for i in 0..a.len {
+        if cells.try_get(a.start +% i) != cells.try_get(b.start +% i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn attribute_ids(
+    width: u64,
+    plain: bool,
+    in lengths: Slice[i64],
+    in cells: Slice[u8],
+    inout parents: ChunkSeq[u32]
+) eff [Fail[Error]] {
+    check(width == SHORT || width == WORD);
+    check(lengths.len() % ATTR_COLUMNS == 0 && cells.len() <= MAX_BODY);
+    let n = lengths.len() / ATTR_COLUMNS;
+    check(n <= MAX_ROWS);
+    let mut cursors = ChunkSeq::with_capacity[u64](ATTR_COLUMNS);
+    let mut end: u64 = 0;
+    for col in 0..ATTR_COLUMNS {
+        cursors.push(end);
+        for i in 0..n {
+            let size = lengths.try_get(col *% n +% i).unwrap_or(-1);
+            check(size >= -1);
+            if size > 0 {
+                check(wrapping_u64(size) <= cells.len() -% end);
+                end = end +% wrapping_u64(size);
+            }
+        }
+    }
+    check(end == cells.len());
+    let mut prior_key = Range { start: 0, len: 0 };
+    let mut prior_value = prior_key;
+    let mut prior_type: u64 = 0;
+    let mut raw = ChunkSeq::with_capacity[u8](n *% WORD);
+    let mut same = ChunkSeq::with_capacity[u8](n);
+    let mut decoded = ChunkSeq::with_capacity[u8](n *% WORD);
+    for i in 0..n {
+        let mut key = Range { start: 0, len: 0 };
+        let mut value = key;
+        let mut tag: u64 = 0;
+        let mut selected = ATTR_COLUMNS;
+        for col in 0..ATTR_COLUMNS {
+            let at = cursors.try_get(col).unwrap_or(0);
+            let size = lengths.try_get(col *% n +% i).unwrap_or(-1);
+            let len = if size < 0 { 0 } else { wrapping_u64(size) };
+            cursors.try_set(col, at +% len);
+            if col == 0 {
+                check(len == width);
+                raw.extend(in cells[at..at +% width]);
+                for j in width..WORD {
+                    raw.push(0);
+                }
+            } else if col == KEY_COLUMN {
+                check(size >= 0 && is_utf8(in cells, at, at +% len));
+                key = Range { start: at, len };
+            } else if col == TYPE_COLUMN {
+                check(len == BYTE);
+                tag = read(in cells, at, BYTE);
+                check(tag >= ATTR_STRING && tag <= ATTR_BYTES);
+                selected = if tag == ATTR_BYTES {
+                    BINARY_COLUMN
+                } else if tag == ATTR_MAP || tag == ATTR_SLICE {
+                    SERIALIZED_COLUMN
+                } else {
+                    TYPE_COLUMN +% tag
+                };
+            } else if col == selected {
+                check(size >= 0);
+                if tag == ATTR_DOUBLE || tag == ATTR_INT {
+                    check(len == LONG);
+                } else if tag == ATTR_BOOL {
+                    check(len == BYTE && read(in cells, at, BYTE) <= 1);
+                } else if tag == ATTR_STRING {
+                    check(is_utf8(in cells, at, at +% len));
+                }
+                value = Range { start: at, len };
+            }
+        }
+        let repeat = !plain
+            && tag == prior_type
+            && selected != SERIALIZED_COLUMN
+            && matching_cells(in cells, key, prior_key, false)
+            && matching_cells(in cells, value, prior_value, tag == ATTR_DOUBLE);
+        same.push(if repeat { 1 } else { 0 });
+        prior_key = key;
+        prior_type = tag;
+        prior_value = value;
+    }
+    for i in 0..raw.len() {
+        decoded.push(0);
+    }
+    let max_id = if width == WORD { ID32_MAX } else { ID16_MAX };
+    check(
+        otap_quasi_decode(
+            in raw.as_slice(),
+            in same.as_slice(),
+            max_id,
+            inout decoded.as_slice_mut()
+        )
+            == 0
+    );
+    for i in 0..n {
+        parents.push(wrapping_u32(read(in decoded.as_slice(), i *% WORD, WORD)));
+    }
+}
+
+pub fn attribute_parents(
+    width: u64,
+    plain: bool,
+    in lengths: Slice[i64],
+    in cells: Slice[u8],
+    inout parents: ChunkSeq[u32]
+) -> bool {
+    parents.clear();
+    handle Fail[Error] in {
+        attribute_ids(width, plain, in lengths, in cells, inout parents);
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
 }
 
 // Stable row permutations keep each parent's events in transmission order.

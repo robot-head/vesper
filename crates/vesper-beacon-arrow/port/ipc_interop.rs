@@ -310,6 +310,24 @@ impl Peer {
                         let end = actual.ends[index] as usize;
                         assert_eq!(&actual.lengths[start..end], lengths);
                         assert_eq!(&actual.cells[offset..offset + cells.len()], cells);
+                        if payload.r#type == Kind::LogAttrs as i32
+                            || payload.r#type == Kind::NumberDpAttrs as i32
+                        {
+                            let (width, expected) = if payload.r#type == Kind::LogAttrs as i32 {
+                                (2, vec![0, 1])
+                            } else {
+                                (4, vec![0])
+                            };
+                            let mut parents = Vec::new();
+                            assert!(beacon_ipc::attribute_parents(
+                                width,
+                                false,
+                                &lengths,
+                                &cells,
+                                &mut parents
+                            ));
+                            assert_eq!(parents, expected);
+                        }
                         start = end;
                         offset += cells.len();
                         let scalar_writer = self
@@ -814,6 +832,59 @@ fn invalid_cell_shapes_and_dictionary_overflow_never_emit_partial_records() {
     ];
     assert!(!writer.batch(2, &lengths, &[0, 0, 1, 0, b'a', b'b', 0, 0]));
     assert!(writer.as_ref().wire().as_slice().is_empty());
+}
+
+#[test]
+fn attribute_runs_use_typed_equality_and_checked_parent_widths() {
+    const COLUMNS: usize = 9;
+    const DOUBLE_COLUMN: usize = 5;
+    const ROWS: usize = 2;
+    for width in [2usize, 4] {
+        for (a, b, repeated) in [
+            (0.0_f64, -0.0_f64, true),
+            (f64::NAN, f64::NAN, false),
+            (f64::INFINITY, f64::INFINITY, true),
+            (0.5, -0.5, false),
+        ] {
+            let mut lengths = [-1; ROWS * COLUMNS];
+            lengths[..ROWS].fill(width as i64);
+            lengths[ROWS..ROWS * 3].fill(1);
+            lengths[ROWS * DOUBLE_COLUMN..ROWS * (DOUBLE_COLUMN + 1)].fill(8);
+            let mut cells = Vec::new();
+            for raw in [7u32, 2] {
+                cells.extend_from_slice(&raw.to_le_bytes()[..width]);
+            }
+            cells.extend_from_slice(b"kk");
+            cells.extend_from_slice(&[schema::value_type::DOUBLE; ROWS]);
+            cells.extend_from_slice(&a.to_le_bytes());
+            cells.extend_from_slice(&b.to_le_bytes());
+            let mut parents = Vec::new();
+            for plain in [false, true] {
+                assert!(beacon_ipc::attribute_parents(
+                    width as u64,
+                    plain,
+                    &lengths,
+                    &cells,
+                    &mut parents
+                ));
+                assert_eq!(parents, [7, if repeated && !plain { 9 } else { 2 }]);
+            }
+            cells[..width].fill(u8::MAX);
+            assert_eq!(
+                beacon_ipc::attribute_parents(width as u64, false, &lengths, &cells, &mut parents),
+                !repeated
+            );
+            cells.pop();
+            assert!(!beacon_ipc::attribute_parents(
+                width as u64,
+                false,
+                &lengths,
+                &cells,
+                &mut parents
+            ));
+            assert!(parents.is_empty());
+        }
+    }
 }
 
 fn corpus(ipc_compression: IpcCompression) {
