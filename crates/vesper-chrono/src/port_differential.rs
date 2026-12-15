@@ -921,6 +921,56 @@ fn abba_record_effect() {
 }
 
 #[test]
+fn authenticated_epochs_match_retention_and_limits() {
+    use crate::port::vesper as v;
+    use crate::{Bundle, BundleKey, BundleLimits, FlightRecorder, RecorderConfig};
+    use checkpoint::{CheckpointError, CheckpointLimits, vesper};
+    const KEY: [u8; 32] = [7; 32];
+    let config = RecorderConfig {
+        snapshot_slots: 2,
+        ..RecorderConfig::small()
+    };
+    let mut reference = FlightRecorder::new(config).unwrap();
+    let mut native = native_recorder(config);
+    let mut rng = Rng(0xceed);
+    let limits = CheckpointLimits::default();
+    let key = BundleKey::new(KEY);
+    let mut epochs = Vec::new();
+    for time in 1..=16 {
+        let cp = activation(&mut rng);
+        let id = checkpoint::capture_epoch(&mut reference, time, &cp).unwrap();
+        assert_eq!(vesper::capture_epoch(&mut native, time, &cp).unwrap(), id);
+        epochs.push(id);
+        let mut bytes =
+            v::chrono_export_recording(&native, &v::chrono_policy(), &[], &KEY).unwrap();
+        let opened = Bundle::open(&bytes, &key, &BundleLimits::default()).unwrap();
+        for &epoch in &epochs {
+            let actual = vesper::open_epoch(&bytes, &KEY, vesper::bundle_limits(), epoch, &limits);
+            let expected = checkpoint::checkpoint_from_bundle(&opened, epoch, &limits);
+            match actual {
+                Ok(value) => assert_eq!(expected.unwrap(), value),
+                Err(vesper::EpochError::Checkpoint(error @ CheckpointError::NoSuchEpoch(_))) => {
+                    assert_eq!(expected.unwrap_err(), error)
+                }
+                Err(error) => panic!("{error:?}"),
+            }
+        }
+        let mut tight = vesper::bundle_limits();
+        tight.max_bytes = bytes.len() as u64 - 1;
+        assert!(matches!(
+            vesper::open_epoch(&bytes, &KEY, tight, id, &limits),
+            Err(vesper::EpochError::Bundle { .. })
+        ));
+        *bytes.last_mut().unwrap() ^= 1;
+        assert!(Bundle::open(&bytes, &key, &BundleLimits::default()).is_err());
+        assert!(matches!(
+            vesper::open_epoch(&bytes, &KEY, vesper::bundle_limits(), epochs[0], &limits),
+            Err(vesper::EpochError::Bundle { .. })
+        ));
+    }
+}
+
+#[test]
 fn checkpoint_codec_matches_layout_and_exact_failures() {
     use checkpoint::{ActivationCheckpoint, CheckpointLimits, vesper};
     const CASES: usize = 1024;

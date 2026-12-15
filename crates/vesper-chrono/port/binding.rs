@@ -304,6 +304,25 @@ impl Abi for RestoreFault {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__chrono_2bundle__bundle__BundleLimits { pub max_bytes: u64, pub max_records: u64, pub max_payload: u64, pub max_snapshots: u64, pub max_image: u64, pub max_metadata: u64, pub max_redactions: u64 }
+
+impl Abi for vesper__chrono_2bundle__bundle__BundleLimits {
+    const WORDS: usize = 7;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.max_bytes, &mut out[0..]);
+        Abi::put(&self.max_records, &mut out[1..]);
+        Abi::put(&self.max_payload, &mut out[2..]);
+        Abi::put(&self.max_snapshots, &mut out[3..]);
+        Abi::put(&self.max_image, &mut out[4..]);
+        Abi::put(&self.max_metadata, &mut out[5..]);
+        Abi::put(&self.max_redactions, &mut out[6..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__chrono_2bundle__bundle__BundleLimits { max_bytes: Abi::get(&words[0..]), max_records: Abi::get(&words[1..]), max_payload: Abi::get(&words[2..]), max_snapshots: Abi::get(&words[3..]), max_image: Abi::get(&words[4..]), max_metadata: Abi::get(&words[5..]), max_redactions: Abi::get(&words[6..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct vesper__chrono_2bundle__redact__FieldRule { pub effect_id: u16, pub op_tag: u16, pub offset: u64, pub len: u64 }
 
 impl Abi for vesper__chrono_2bundle__redact__FieldRule {
@@ -1632,12 +1651,14 @@ const _: () = assert!(<RestoreFault as Abi>::WORDS == 12);
 const _: () = assert!(<Result<CheckpointHeader, vesper__chrono__checkpoint__CheckpointFault> as Abi>::WORDS == 11);
 const _: () = assert!(<Result<FlowSummary, vesper__chrono__ete_1flow__EteFlowError> as Abi>::WORDS == 5);
 const _: () = assert!(<Result<FlowSummary, vesper__chrono__ipt_1flow__PtFlowError> as Abi>::WORDS == 5);
+const _: () = assert!(<Result<Option<u64>, u32> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<u32, u32> as Abi>::WORDS == 2);
 const _: () = assert!(<Result<u64, RestoreFault> as Abi>::WORDS == 13);
 const _: () = assert!(<Result<u64, u32> as Abi>::WORDS == 2);
 const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<u32 as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
+const _: () = assert!(<vesper__chrono_2bundle__bundle__BundleLimits as Abi>::WORDS == 7);
 const _: () = assert!(<vesper__chrono_2bundle__redact__FieldRule as Abi>::WORDS == 4);
 const _: () = assert!(<vesper__chrono_2bundle__redact__ImageRegion as Abi>::WORDS == 2);
 const _: () = assert!(<vesper__chrono_2bundle__redact__SecretSpan as Abi>::WORDS == 2);
@@ -1674,6 +1695,7 @@ unsafe extern "C" {
     fn vesper_chrono_live_allocations() -> i64;
     fn vesper_chrono_vesper__chrono_2bundle__redact__RedactionPolicy_drop(value: *mut u64) -> i64;
     fn vesper_chrono_vesper__chrono_2bundle__ring__FlightRecorder_drop(value: *mut u64) -> i64;
+    fn vesper_chrono_chrono_bundle_limits(result: *mut u64) -> i64;
     fn vesper_chrono_chrono_capture_pages(data_pages: i64, aux_pages: i64) -> i64;
     fn vesper_chrono_chrono_capture_parse_format(text: *mut u64) -> i64;
     fn vesper_chrono_chrono_checkpoint_decode(result: *mut u64, bytes: *mut u64, limits: *mut u64, parked: *mut u64, data: *mut u64, words: *mut u64, entries: *mut u64, frames: *mut u64, image: *mut u64) -> i64;
@@ -1685,6 +1707,7 @@ unsafe extern "C" {
     fn vesper_chrono_chrono_decode_pt(result: *mut u64, bytes: *mut u64, resync: i64, decoded: *mut u64) -> i64;
     fn vesper_chrono_chrono_export_recording(recorder: *mut u64, policy: *mut u64, metadata: *mut u64, key: *mut u64, fail: *mut u64) -> i64;
     fn vesper_chrono_chrono_mint(result: *mut u64, recorder: *mut u64, fiber: i64, time_ns: i64, span: i64, parent: *mut u64) -> i64;
+    fn vesper_chrono_chrono_open_epoch(result: *mut u64, bytes: *mut u64, key: *mut u64, limits: *mut u64, epoch: i64, detail: *mut u64, image: *mut u64) -> i64;
     fn vesper_chrono_chrono_policy(result: *mut u64) -> i64;
     fn vesper_chrono_chrono_probe_next(result: *mut u64, state: *mut u64, present: i64, text: *mut u64) -> i64;
     fn vesper_chrono_chrono_probe_start(result: *mut u64) -> i64;
@@ -1721,6 +1744,16 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_chrono_live_allocations() }
+}
+
+/// Calls `chrono_bundle_limits` of the Vesper library `chrono` (`vesper_chrono_chrono_bundle_limits`).
+pub fn chrono_bundle_limits() -> vesper__chrono_2bundle__bundle__BundleLimits {
+    let mut result = [0u64; 7];
+    // SAFETY: `vesper_chrono_chrono_bundle_limits` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_chrono_chrono_bundle_limits(result.as_mut_ptr()) };
+    <vesper__chrono_2bundle__bundle__BundleLimits as Abi>::get(&result[0..])
 }
 
 /// Calls `chrono_capture_pages` of the Vesper library `chrono` (`vesper_chrono_chrono_capture_pages`).
@@ -1840,6 +1873,21 @@ pub fn chrono_mint(recorder: &mut vesper__chrono_2bundle__ring__FlightRecorder, 
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_chrono_chrono_mint(result.as_mut_ptr(), recorder.words.as_mut_ptr(), fiber as i64, time_ns as i64, span as i64, arg_parent.as_mut_ptr()) };
     <Result<u64, u32> as Abi>::get(&result[0..])
+}
+
+/// Calls `chrono_open_epoch` of the Vesper library `chrono` (`vesper_chrono_chrono_open_epoch`).
+pub fn chrono_open_epoch(bytes: &[u8], key: &[u8], limits: vesper__chrono_2bundle__bundle__BundleLimits, epoch: u32, detail: &mut u64, image: &mut Vec<u8>) -> Result<Option<u64>, u32> {
+    let mut result = [0u64; 3];
+    let mut arg_limits = [0u64; <vesper__chrono_2bundle__bundle__BundleLimits as Abi>::WORDS];
+    Abi::put(&limits, &mut arg_limits);
+    let mut arg_detail = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*detail, &mut arg_detail);
+    // SAFETY: `vesper_chrono_chrono_open_epoch` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_slice(key, |view_key| vesper_port_abi::with_seq_mut(RUNTIME, image, |seq_image| unsafe { vesper_chrono_chrono_open_epoch(result.as_mut_ptr(), view_bytes, view_key, arg_limits.as_mut_ptr(), epoch as i64, arg_detail.as_mut_ptr(), seq_image) })));
+    *detail = <u64 as Abi>::get(&arg_detail);
+    <Result<Option<u64>, u32> as Abi>::get(&result[0..])
 }
 
 /// Calls `chrono_policy` of the Vesper library `chrono` (`vesper_chrono_chrono_policy`).
