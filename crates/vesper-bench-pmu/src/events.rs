@@ -365,6 +365,109 @@ pub fn resolve_event(
     ))
 }
 
+#[cfg(vesper_port)]
+fn encoded_words(
+    text: &str,
+    formats: &BTreeMap<String, FormatSpec>,
+) -> Result<(u64, u64), Unavailable> {
+    const INVALID_TEXT: u32 = 1;
+    const INVALID_VALUE: u32 = 2;
+    const UNKNOWN_TERM: u32 = 3;
+    const EXCESS_BITS: u32 = 4;
+    let mut names = Vec::new();
+    let mut name_ends = Vec::new();
+    let mut words = Vec::new();
+    let mut ends = Vec::new();
+    let mut lows = Vec::new();
+    let mut highs = Vec::new();
+    for (name, spec) in formats {
+        names.extend_from_slice(name.as_bytes());
+        name_ends.push(names.len() as u64);
+        words.push(spec.word);
+        for &(lo, hi) in &spec.ranges {
+            lows.push(lo);
+            highs.push(hi);
+        }
+        ends.push(lows.len() as u64);
+    }
+    let result = crate::binding::pmu_encode_event(
+        text.as_bytes(),
+        &names,
+        &name_ends,
+        &words,
+        &ends,
+        &lows,
+        &highs,
+        false,
+    );
+    let actual = match result.status.get() {
+        0 => Ok((result.config, result.config1)),
+        INVALID_TEXT => Err(bad("sysfs event")),
+        INVALID_VALUE => Err(bad("sysfs event value")),
+        UNKNOWN_TERM => Err(bad("sysfs event term")),
+        EXCESS_BITS => Err(bad("sysfs event value exceeds format")),
+        code => panic!("unknown status {code}"),
+    };
+
+    #[cfg(test)]
+    if actual.is_err() {
+        assert_eq!((result.config, result.config1), (0, 0));
+    }
+    actual
+}
+
+/// Opt-in counterpart of `resolve_event`. Only the requested sysfs files
+/// are read. Vesper orders the requests and encodes the selected event.
+#[cfg(vesper_port)]
+pub fn resolve_event_vesper(
+    event: HardwareEvent,
+    devices: &[&dyn PmuDevice],
+) -> Result<EventEncoding, Unavailable> {
+    use crate::binding::{pmu_alias_request, pmu_parse_event};
+    const ALIAS_BYTES: usize = "stall_slot_backend".len();
+    if let Some((event_type, config)) = event.generic() {
+        return Ok(EventEncoding {
+            event,
+            event_type,
+            config,
+            config1: 0,
+            source: GENERIC_SOURCE.into(),
+        });
+    }
+    let id = pmu_parse_event(event.name().as_bytes()).ok_or_else(|| bad("event name"))?;
+    let mut alias = [0; ALIAS_BYTES];
+    let mut ordinal = 0;
+    loop {
+        let request = pmu_alias_request(id, devices.len() as u64, ordinal, &mut alias);
+        if request.length == 0 {
+            return Err(Unavailable::new(
+                UnavailableReason::EventNotExposed,
+                event.name(),
+            ));
+        }
+        let device = devices
+            .get(request.device as usize)
+            .ok_or_else(|| bad("sysfs pmu index"))?;
+        let name = alias
+            .get(..request.length as usize)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .ok_or_else(|| bad("sysfs event alias"))?;
+        let Some(text) = device.event(name) else {
+            ordinal += 1;
+            continue;
+        };
+        let event_type = device.type_id().ok_or_else(|| bad("sysfs pmu type"))?;
+        let (config, config1) = encoded_words(&text, &formats_of(*device)?)?;
+        return Ok(EventEncoding {
+            event,
+            event_type,
+            config,
+            config1,
+            source: format!("sysfs:{}/{name}", device.name()),
+        });
+    }
+}
+
 /// The host's core PMU devices under `/sys/bus/event_source/devices`.
 pub struct SysfsDevice {
     name: String,
@@ -638,11 +741,63 @@ mod tests {
 
     #[cfg(vesper_port)]
     #[test]
+    fn ordered_device_resolution_matches_rust() {
+        let fixtures = [
+            INTEL,
+            ARM,
+            Fixture {
+                events: &[],
+                ..INTEL
+            },
+            Fixture {
+                type_id: None,
+                ..ARM
+            },
+            Fixture {
+                formats: &[("event", "unknown:0")],
+                ..ARM
+            },
+            Fixture {
+                events: &[("slots", "unknown=1"), ("stall_slot", "event=1")],
+                ..INTEL
+            },
+            Fixture {
+                events: &[("sve_inst_spec", "event=0x42,long")],
+                ..ARM
+            },
+            Fixture {
+                events: &[("slots", "event=256")],
+                ..INTEL
+            },
+            Fixture {
+                events: &[("slots", "event=+"), ("ase_spec", "")],
+                ..INTEL
+            },
+        ];
+        let host = host_core_pmus();
+        let devices: Vec<&dyn PmuDevice> = host.iter().map(|d| d as &dyn PmuDevice).collect();
+        for event in HardwareEvent::ALL {
+            let check = |input: &[&dyn PmuDevice]| {
+                assert_eq!(
+                    resolve_event_vesper(event, input),
+                    resolve_event(event, input),
+                    "{event:?}"
+                );
+            };
+            check(&[]);
+            check(&devices);
+            for first in &fixtures {
+                check(&[first]);
+                for second in &fixtures {
+                    check(&[first, second]);
+                }
+            }
+        }
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
     fn sysfs_event_words_match_rust() {
-        const INVALID_TEXT: u32 = 1;
-        const INVALID_VALUE: u32 = 2;
-        const UNKNOWN_TERM: u32 = 3;
-        const EXCESS_BITS: u32 = 4;
         let formats: BTreeMap<_, _> = [
             ("event", "config:0-7"),
             ("umask", "config:8-15"),
@@ -653,46 +808,12 @@ mod tests {
         .into_iter()
         .map(|(name, spec)| (name.to_owned(), parse_format_rust(spec).unwrap()))
         .collect();
-        let mut names = Vec::new();
-        let mut name_ends = Vec::new();
-        let mut words = Vec::new();
-        let mut ends = Vec::new();
-        let mut lows = Vec::new();
-        let mut highs = Vec::new();
-        for (name, spec) in &formats {
-            names.extend_from_slice(name.as_bytes());
-            name_ends.push(names.len() as u64);
-            words.push(spec.word);
-            for &(lo, hi) in &spec.ranges {
-                lows.push(lo);
-                highs.push(hi);
-            }
-            ends.push(lows.len() as u64);
-        }
         let check = |text: &str| {
-            let result = crate::binding::pmu_encode_event(
-                text.as_bytes(),
-                &names,
-                &name_ends,
-                &words,
-                &ends,
-                &lows,
-                &highs,
-                false,
+            assert_eq!(
+                encoded_words(text, &formats),
+                encode_sysfs_event(text, &formats),
+                "{text:?}"
             );
-            let actual = match result.status.get() {
-                0 => Ok((result.config, result.config1)),
-                INVALID_TEXT => Err(bad("sysfs event")),
-                INVALID_VALUE => Err(bad("sysfs event value")),
-                UNKNOWN_TERM => Err(bad("sysfs event term")),
-                EXCESS_BITS => Err(bad("sysfs event value exceeds format")),
-                code => panic!("unknown status {code}"),
-            };
-            let expected = encode_sysfs_event(text, &formats);
-            assert_eq!(actual, expected, "{text:?}");
-            if actual.is_err() {
-                assert_eq!((result.config, result.config1), (0, 0));
-            }
         };
         for text in [
             "",

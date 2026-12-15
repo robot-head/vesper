@@ -144,12 +144,33 @@ fn prepare(in page: Page, inout header: Slice[u8]) -> Option[u32] eff [Ffi[Mappe
     Option::Some(start)
 }
 
+// Keep retry accounting and acceptance identical for both instruction sets.
+fn next_attempt(inout attempts: u32) -> bool {
+    if attempts >= MAX_ATTEMPTS {
+        return false;
+    }
+    attempts = attempts +% 1;
+    true
+}
+
+fn finish_sample(
+    in header: Slice[u8],
+    raw: u64,
+    arm: bool,
+    start: u32,
+    end: u32
+) -> Option[PageReading] {
+    if (start & WRITING) != 0 || end != start {
+        return Option::None;
+    }
+    Option::Some(decode(in header, raw, arm))
+}
+
 fn sample(in page: Page) -> PageReading eff [Ffi[StdCpu], Ffi[Mapped], Ffi[Atomic]] {
     let mut attempt: u32 = 0;
     let mut header = ChunkSeq::new[u8]();
     header.resize(HEAD_BYTES, 0);
-    while attempt < MAX_ATTEMPTS {
-        attempt = attempt +% 1;
+    while next_attempt(inout attempt) {
         let start = match prepare(in page, inout header.as_slice_mut()) {
             Option::Some(stable) => stable,
             Option::None => continue,
@@ -163,8 +184,9 @@ fn sample(in page: Page) -> PageReading eff [Ffi[StdCpu], Ffi[Mapped], Ffi[Atomi
             continue;
         }
         let raw = x86_rdpmc(index -% 1);
-        if sequence(in page) == start {
-            return decode(in header.as_slice(), raw, false);
+        match finish_sample(in header.as_slice(), raw, false, start, sequence(in page)) {
+            Option::Some(reading) => return reading,
+            Option::None => continue,
         }
     }
     unavailable(CONTENDED)
@@ -174,8 +196,7 @@ fn sample_arm(in page: Page) -> PageReading eff [Ffi[StdCpu], Ffi[Mapped], Ffi[A
     let mut attempt: u32 = 0;
     let mut header = ChunkSeq::new[u8]();
     header.resize(HEAD_BYTES, 0);
-    while attempt < MAX_ATTEMPTS {
-        attempt = attempt +% 1;
+    while next_attempt(inout attempt) {
         let start = match prepare(in page, inout header.as_slice_mut()) {
             Option::Some(stable) => stable,
             Option::None => continue,
@@ -193,8 +214,9 @@ fn sample_arm(in page: Page) -> PageReading eff [Ffi[StdCpu], Ffi[Mapped], Ffi[A
         } else {
             aarch64_pmevcntr(index -% 1)
         };
-        if sequence(in page) == start {
-            return decode(in header.as_slice(), raw, true);
+        match finish_sample(in header.as_slice(), raw, true, start, sequence(in page)) {
+            Option::Some(reading) => return reading,
+            Option::None => continue,
         }
     }
     unavailable(CONTENDED)
@@ -440,6 +462,53 @@ test {
 
     fn scheduled(inout header: Slice[u8]) {
         let _ = header.try_write_u32_le(INDEX, 1);
+    }
+
+    fn scripted_sequence(in header: Slice[u8], changes: u32, arm: bool) -> PageReading {
+        let mut attempts: u32 = 0;
+        while next_attempt(inout attempts) {
+            let start = attempts << 1;
+            let end = if attempts <= changes {
+                start +% 2
+            } else {
+                start
+            };
+            match finish_sample(in header, widen_u64(attempts), arm, start, end) {
+                Option::Some(reading) => return reading,
+                Option::None => continue,
+            }
+        }
+        unavailable(CONTENDED)
+    }
+
+    fn test_sequence_retry_bound() -> bool {
+        let mut head = ChunkSeq::new[u8]();
+        head.resize(HEAD_BYTES, 0);
+        scheduled(inout head.as_slice_mut());
+        field(inout head.as_slice_mut(), CAPABILITIES, CAP_USER_RDPMC);
+        field(inout head.as_slice_mut(), COUNTER_WIDTH, 48);
+        field(inout head.as_slice_mut(), OFFSET, 7);
+        for arch in 0..2 {
+            let arm = arch != 0;
+            let stable = scripted_sequence(in head.as_slice(), 0, arm);
+            let changed = scripted_sequence(in head.as_slice(), 5, arm);
+            let last = scripted_sequence(in head.as_slice(), MAX_ATTEMPTS -% 1, arm);
+            let torn = scripted_sequence(in head.as_slice(), MAX_ATTEMPTS, arm);
+            if stable.status != OK
+                || stable.count != 8
+                || changed.count != 13
+                || last.count != 7 +% widen_u64(MAX_ATTEMPTS)
+                || torn.status != CONTENDED
+                || torn.count != 0
+            {
+                return false;
+            }
+            match finish_sample(in head.as_slice(), 1, arm, WRITING, WRITING) {
+                Option::Some(_) => return false,
+                Option::None => {},
+            }
+        }
+        true
     }
 
     fn test_arm_page_indices() -> bool {
