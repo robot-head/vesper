@@ -605,6 +605,55 @@ impl Abi for vesper__aether_2kvm__snapshot__SnapshotError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__aether_2kvm__uffd__PageResolution {
+    Copied,
+    Zeroed,
+    Continued,
+    Raced,
+    ResolveFailed(u32),
+    WakeFailed(u32),
+}
+
+impl Abi for vesper__aether_2kvm__uffd__PageResolution {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__aether_2kvm__uffd__PageResolution::Copied => {
+                out[0] = 0;
+            }
+            vesper__aether_2kvm__uffd__PageResolution::Zeroed => {
+                out[0] = 1;
+            }
+            vesper__aether_2kvm__uffd__PageResolution::Continued => {
+                out[0] = 2;
+            }
+            vesper__aether_2kvm__uffd__PageResolution::Raced => {
+                out[0] = 3;
+            }
+            vesper__aether_2kvm__uffd__PageResolution::ResolveFailed(f0) => {
+                out[0] = 4;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__aether_2kvm__uffd__PageResolution::WakeFailed(f0) => {
+                out[0] = 5;
+                Abi::put(f0, &mut out[1..]);
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__aether_2kvm__uffd__PageResolution::Copied,
+            1 => vesper__aether_2kvm__uffd__PageResolution::Zeroed,
+            2 => vesper__aether_2kvm__uffd__PageResolution::Continued,
+            3 => vesper__aether_2kvm__uffd__PageResolution::Raced,
+            4 => vesper__aether_2kvm__uffd__PageResolution::ResolveFailed(Abi::get(&words[1..])),
+            5 => vesper__aether_2kvm__uffd__PageResolution::WakeFailed(Abi::get(&words[1..])),
+            tag => panic!("invalid vesper__aether_2kvm__uffd__PageResolution tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum vesper__aether_2kvm__uffd__UffdAction {
     CopyFrom(u64),
     ZeroPage,
@@ -757,6 +806,7 @@ const _: () = assert!(<vesper__aether_2kvm__probe__UffdProbe as Abi>::WORDS == 6
 const _: () = assert!(<vesper__aether_2kvm__region__RegionError as Abi>::WORDS == 3);
 const _: () = assert!(<vesper__aether_2kvm__snapshot__GuestMapping as Abi>::WORDS == 1);
 const _: () = assert!(<vesper__aether_2kvm__snapshot__SnapshotError as Abi>::WORDS == 2);
+const _: () = assert!(<vesper__aether_2kvm__uffd__PageResolution as Abi>::WORDS == 2);
 const _: () = assert!(<vesper__aether_2kvm__uffd__UffdAction as Abi>::WORDS == 2);
 const _: () = assert!(<vesper__aether_2kvm__userfaultfd__UffdError as Abi>::WORDS == 2);
 const _: () = assert!(<vesper__aether_2kvm__userfaultfd__UffdRoute as Abi>::WORDS == 1);
@@ -765,6 +815,7 @@ unsafe extern "C" {
     fn vesper_aether_kvm_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_aether_kvm_seq_free(seq: i64) -> i64;
     fn vesper_aether_kvm_live_allocations() -> i64;
+    fn vesper_aether_kvm_host_cancel_faults(fd: i64, base: i64, capacity: i64) -> i64;
     fn vesper_aether_kvm_host_fault_target(result: *mut u64, base: i64, capacity: i64, granule: i64, address: i64, served: i64, budget: i64) -> i64;
     fn vesper_aether_kvm_host_free_huge_pages(result: *mut u64) -> i64;
     fn vesper_aether_kvm_host_guest(result: *mut u64, pvh: i64, value: i64, replay: i64, regions: *mut u64, bytes: *mut u64) -> i64;
@@ -773,6 +824,7 @@ unsafe extern "C" {
     fn vesper_aether_kvm_host_prefetch_range(result: *mut u64, fd: i64, start: i64, length: i64, granule: i64, action: *mut u64) -> i64;
     fn vesper_aether_kvm_host_probe(result: *mut u64, replay: i64) -> i64;
     fn vesper_aether_kvm_host_region(result: *mut u64, capacity: i64, backing: i64, kind: *mut u64) -> i64;
+    fn vesper_aether_kvm_host_resolve_page(result: *mut u64, fd: i64, dst: i64, granule: i64, action: *mut u64) -> i64;
     fn vesper_aether_kvm_host_snapshot_allocate(result: *mut u64, capacity: i64, huge: i64) -> i64;
     fn vesper_aether_kvm_host_snapshot_read(result: *mut u64, fd: i64, index: i64, page: *mut u64) -> i64;
     fn vesper_aether_kvm_host_snapshot_seal(result: *mut u64, fd: i64) -> i64;
@@ -798,6 +850,15 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_aether_kvm_live_allocations() }
+}
+
+/// Calls `host_cancel_faults` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_cancel_faults`).
+pub fn host_cancel_faults(fd: i32, base: u64, capacity: u64) -> bool {
+    // SAFETY: `vesper_aether_kvm_host_cancel_faults` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_kvm_host_cancel_faults(fd as i64, base as i64, capacity as i64) };
+    raw != 0
 }
 
 /// Calls `host_fault_target` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_fault_target`).
@@ -884,6 +945,18 @@ pub fn host_region(capacity: u64, backing: i32, kind: vesper__aether_2kvm__snaps
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_aether_kvm_host_region(result.as_mut_ptr(), capacity as i64, backing as i64, arg_kind.as_mut_ptr()) };
     <Result<HostRegion, vesper__aether_2kvm__region__RegionError> as Abi>::get(&result[0..])
+}
+
+/// Calls `host_resolve_page` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_resolve_page`).
+pub fn host_resolve_page(fd: i32, dst: u64, granule: u64, action: vesper__aether_2kvm__uffd__UffdAction) -> vesper__aether_2kvm__uffd__PageResolution {
+    let mut result = [0u64; 2];
+    let mut arg_action = [0u64; <vesper__aether_2kvm__uffd__UffdAction as Abi>::WORDS];
+    Abi::put(&action, &mut arg_action);
+    // SAFETY: `vesper_aether_kvm_host_resolve_page` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_kvm_host_resolve_page(result.as_mut_ptr(), fd as i64, dst as i64, granule as i64, arg_action.as_mut_ptr()) };
+    <vesper__aether_2kvm__uffd__PageResolution as Abi>::get(&result[0..])
 }
 
 /// Calls `host_snapshot_allocate` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_snapshot_allocate`).

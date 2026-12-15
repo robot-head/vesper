@@ -209,6 +209,13 @@ and issues COPY, ZEROPAGE, CONTINUE, WAKE and UNREGISTER. It checks
 the mapped byte count for each fault and prefetch run. COPY borrows the
 Rust page or batch until the synchronous ioctl returns.
 
+`resolve_page` serves one demand fault. The guest helper and Rust adapter
+use its result to distinguish copies, zero fills, continuations and races.
+When another resolver has already populated the page, the host wakes the
+blocked waiter and preserves the existing bytes. On cancellation or a
+panicking page source, the Rust session calls `cancel_faults` to unregister
+the range and explicitly wake any remaining MINOR waiters.
+
 `prefetch_range` tries the entire range first. On EEXIST or EAGAIN,
 it retries one granule at a time, preserving already mapped pages.
 The result counts newly populated 4 KiB pages and already present

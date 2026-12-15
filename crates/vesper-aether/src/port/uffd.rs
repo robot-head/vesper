@@ -2,12 +2,14 @@
 #![deny(unsafe_code)]
 
 use super::host_binding as binding;
+use super::uffd::FaultPage;
 use crate::host::{UffdError, UffdProbe, UffdRoute, Unavailable};
 use binding::{
     vesper__aether_2kvm__events__FaultError as FaultError,
     vesper__aether_2kvm__events__FaultEvent as Event,
     vesper__aether_2kvm__region__RegionError as RegionError,
     vesper__aether_2kvm__snapshot__SnapshotError as SnapshotError,
+    vesper__aether_2kvm__uffd__PageResolution as Resolution,
     vesper__aether_2kvm__uffd__UffdAction as Action,
     vesper__aether_2kvm__userfaultfd__UffdError as Error,
     vesper__aether_2kvm__userfaultfd__UffdRoute as Route,
@@ -130,6 +132,7 @@ pub(super) fn register_range(fd: RawFd, start: u64, len: u64, minor: bool) -> Re
     binding::host_uffd_register(fd, start, len, minor).map_err(|errno| errno as i32)
 }
 
+#[cfg(test)]
 fn range(fd: RawFd, start: u64, len: u64, action: Action) -> Result<(), i32> {
     match binding::host_uffd_range(fd, start, len, action) {
         Ok(true) => Ok(()),
@@ -138,6 +141,7 @@ fn range(fd: RawFd, start: u64, len: u64, action: Action) -> Result<(), i32> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn copy_range(fd: RawFd, start: u64, bytes: &[u8]) -> Result<(), i32> {
     // UFFDIO_COPY reads synchronously. Keep the source borrowed across
     // the call and derive its pointer and length from the same slice.
@@ -149,20 +153,65 @@ pub(super) fn copy_range(fd: RawFd, start: u64, bytes: &[u8]) -> Result<(), i32>
     )
 }
 
+#[cfg(test)]
 pub(super) fn zero_page(fd: RawFd, start: u64) -> Result<(), i32> {
     range(fd, start, crate::PAGE_BYTES as u64, Action::ZeroPage)
 }
 
+#[cfg(test)]
 pub(super) fn continue_range(fd: RawFd, start: u64, len: u64) -> Result<(), i32> {
     range(fd, start, len, Action::ContinueRange)
 }
 
+#[cfg(test)]
 pub(super) fn wake_range(fd: RawFd, start: u64, len: u64) -> Result<(), i32> {
     range(fd, start, len, Action::WakeRange)
 }
 
+#[cfg(test)]
 pub(super) fn unregister_range(fd: RawFd, start: u64, len: u64) -> Result<(), i32> {
     range(fd, start, len, Action::Unregister)
+}
+
+pub(super) fn resolve_page(
+    fd: RawFd,
+    dst: u64,
+    page: FaultPage<'_>,
+    stats: &mut crate::host::UffdStats,
+) -> Result<(), UffdError> {
+    // The source, whether owned or borrowed, is live for this synchronous call.
+    let (granule, action) = match page {
+        FaultPage::Zero => (crate::PAGE_BYTES as u64, Action::ZeroPage),
+        FaultPage::Copy(bytes) => (
+            crate::PAGE_BYTES as u64,
+            Action::CopyFrom(bytes.as_ptr() as u64),
+        ),
+        FaultPage::Continue(len) => (len, Action::ContinueRange),
+    };
+    match binding::host_resolve_page(fd, dst, granule, action) {
+        Resolution::Copied => stats.copied += 1,
+        Resolution::Continued => stats.continued += 1,
+        Resolution::Zeroed => stats.zeroed += 1,
+        Resolution::Raced => stats.raced += 1,
+        Resolution::ResolveFailed(errno) => {
+            return Err(UffdError::Os {
+                op: "UFFDIO_COPY/ZEROPAGE/CONTINUE",
+                errno: errno as i32,
+            });
+        }
+        Resolution::WakeFailed(errno) => {
+            stats.raced += 1;
+            return Err(UffdError::Os {
+                op: "UFFDIO_WAKE",
+                errno: errno as i32,
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn cancel_faults(fd: RawFd, base: u64, len: u64) {
+    let _ = binding::host_cancel_faults(fd, base, len);
 }
 
 pub(super) fn wait_faults(fd: RawFd, stop: RawFd) -> Result<(bool, bool), UffdError> {
