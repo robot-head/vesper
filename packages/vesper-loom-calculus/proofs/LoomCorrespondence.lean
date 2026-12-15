@@ -3138,6 +3138,275 @@ end
 section
 
 
+-- A literal comparator reads the byte at every offset up to the given bound.
+def literalByte (s : String) (j : UInt64) := s.toUTF8.data[j.toNat]?.getD 0
+
+def sameBytes (l : L) (off i n : UInt64) (s : String) :=
+  ∀ j : UInt64, i.toNat ≤ j.toNat → j.toNat < n.toNat →
+    gb l (add off j) = literalByte s j
+
+theorem same_bytes_next (l : L) (off i n : UInt64) (s : String) (lt : i < n) :
+    sameBytes l off i n s ↔
+      gb l (add off i) = literalByte s i ∧ sameBytes l off (i + 1) n s := by
+  have step := successor lt
+  constructor
+  · intro h
+    exact ⟨h i (by omega) lt, fun j bound => h j (by omega)⟩
+  · rintro ⟨head, tail⟩ j first last
+    by_cases eq : j = i
+    · rwa [eq]
+    · have : j.toNat ≠ i.toNat := fun h => eq (UInt64.toNat_inj.mp h)
+      exact tail j (by omega) last
+
+theorem literal_loop_exact (l : L) (off i n : UInt64) (s : String) (v : Bool)
+    (runs : ∃ k, ∀ f, literalLoop (f + k) i n l off s = v) :
+    v = true ↔ sameBytes l off i n s := by
+  obtain ⟨k, run⟩ := runs
+  by_cases lt : i < n
+  · obtain ⟨w, tail⟩ := literal_loop (i + 1) n l off s
+    have valid := literal_loop_exact l off (i + 1) n s w tail.code
+    obtain ⟨j, r⟩ := tail.code
+    have step : v = if gb l (add off i) != literalByte s i then false else w := by
+      rw [← run (j + 1), Nat.add_right_comm, literalLoop, Nat.add_comm j k]
+      cases read : s.toUTF8.data[i.toNat]? <;>
+        simp only [openL5, decide_eq_true lt, literalByte, read, Option.getD, ↓reduceIte, r] <;>
+        split <;> rfl
+    rw [step, same_bytes_next l off i n s lt]
+    by_cases eq : gb l (add off i) = literalByte s i
+    · simp [eq, valid]
+    · simp [eq]
+  · have stop : v = true := by
+      rw [← run 1, Nat.add_comm, literalLoop]
+      simp only [openL5, decide_eq_false lt]
+      rfl
+    have before : ¬ i.toNat < n.toNat := lt
+    exact ⟨fun _ _ _ _ => by omega, fun _ => stop⟩
+termination_by n.toNat - i.toNat
+decreasing_by
+  rw [successor lt]
+  have : i.toNat < n.toNat := lt
+  omega
+
+def readsLiteral (l : L) (off n : UInt64) (s : String) :=
+  n.toNat = s.utf8ByteSize ∧ sameBytes l off 0 n s
+
+theorem literal_exact (l : L) (off n : UInt64) (s : String) (fit : s.utf8ByteSize < UInt64.size)
+    (v : Bool) (runs : ∃ k, ∀ f, literal (f + k) l off n s = v) :
+    v = true ↔ readsLiteral l off n s := by
+  obtain ⟨w, loop⟩ := literal_loop 0 n l off s
+  have valid := literal_loop_exact l off 0 n s w loop.code
+  obtain ⟨k, run⟩ := runs
+  obtain ⟨j, r⟩ := loop.code
+  have step : v = if n != s.utf8ByteSize.toUInt64 then false else w := by
+    rw [← run j, Nat.add_comm]
+    simp only [literal, openL, r]
+    split <;> rfl
+  have size : s.utf8ByteSize.toUInt64.toNat = s.utf8ByteSize := Nat.mod_eq_of_lt fit
+  have eq : n = s.utf8ByteSize.toUInt64 ↔ n.toNat = s.utf8ByteSize := by
+    rw [← UInt64.toNat_inj, size]
+  rw [step]
+  by_cases h : n = s.utf8ByteSize.toUInt64
+  · simp [readsLiteral, h, size, valid]
+  · simp [readsLiteral, h, mt eq.mpr h]
+
+end
+
+section
+
+
+structure FirstBracket (l : L) (off i n h : UInt64) : Prop where
+  start : i.toNat ≤ h.toNat
+  stop : h.toNat ≤ n.toNat
+  prior : ∀ j : UInt64, i.toNat ≤ j.toNat → j.toNat < h.toNat →
+    gb l (add off j) ≠ leftBracket
+  endAt : h = n ∨ gb l (add off h) = leftBracket
+
+def foreignLiteral (l : L) (off h : UInt64) :=
+  readsLiteral l off h unsafeName ∨ readsLiteral l off h ffiName
+
+theorem compare_head (l : L) (off h : UInt64) (a d : Bool)
+    (one : ∃ k, ∀ f, literal (f + k) l off h unsafeName = a)
+    (two : ∃ k, ∀ f, literal (f + k) l off h ffiName = d) :
+    (a || d) = true ↔ foreignLiteral l off h := by
+  rw [Bool.or_eq_true, literal_exact l off h unsafeName (by decide) a one,
+    literal_exact l off h ffiName (by decide) d two]
+  rfl
+
+theorem foreign_loop_exact (l : L) (off i n : UInt64) (v : Bool) (inside : i.toNat ≤ n.toNat)
+    (runs : ∃ k, ∀ f, foreignLoop (f + k) i n n off l = v) :
+    ∃ h, FirstBracket l off i n h ∧ (v = true ↔ foreignLiteral l off h) := by
+  obtain ⟨k, run⟩ := runs
+  by_cases lt : i < n
+  · have before : i.toNat < n.toNat := lt
+    by_cases cut : (gb l (add off i) == leftBracket) = true
+    · obtain ⟨a, first⟩ := literal_call l off i unsafeName
+      obtain ⟨d, second⟩ := literal_call l off i ffiName
+      have spec := compare_head l off i a d first.code second.code
+      obtain ⟨x, rx, _⟩ := first.bound
+      obtain ⟨y, ry, _⟩ := second.bound
+      refine ⟨i, ⟨Nat.le_refl _, inside, fun _ _ _ => by omega, .inr (beq_iff_eq.mp cut)⟩, ?_⟩
+      have r := rx (x + y + k) (by omega)
+      have t := ry (x + y + k) (by omega)
+      rw [← run (x + y + 1), Nat.add_right_comm, foreignLoop]
+      unfold leftBracket at cut
+      unfold unsafeName at r
+      unfold ffiName at t
+      simp only [openB1, decide_eq_true lt, cut, r, t]
+      cases a <;> exact spec
+    · have step := successor lt
+      have next : ∃ j, ∀ f, foreignLoop (f + j) (i + 1) n n off l = v := by
+        refine ⟨k, fun f => ?_⟩
+        specialize run (f + 1)
+        rw [Nat.add_right_comm, foreignLoop] at run
+        unfold leftBracket at cut
+        simp only [openB1, decide_eq_true lt, cut] at run
+        exact run
+      obtain ⟨h, head, spec⟩ := foreign_loop_exact l off (i + 1) n v (by omega) next
+      refine ⟨h, ⟨Nat.le_trans (by omega) head.start, head.stop, ?_, head.endAt⟩, spec⟩
+      intro j lo hi
+      by_cases eq : i = j
+      · rw [← eq]
+        exact fun same => cut (beq_iff_eq.mpr same)
+      · have : i.toNat ≠ j.toNat := fun h => eq (UInt64.toNat_inj.mp h)
+        exact head.prior j (by omega) hi
+  · have endAt : n.toNat ≤ i.toNat := Nat.le_of_not_lt lt
+    obtain ⟨a, first⟩ := literal_call l off n unsafeName
+    obtain ⟨d, second⟩ := literal_call l off n ffiName
+    have spec := compare_head l off n a d first.code second.code
+    obtain ⟨x, rx, _⟩ := first.bound
+    obtain ⟨y, ry, _⟩ := second.bound
+    refine ⟨n, ⟨inside, Nat.le_refl _, fun _ _ _ => by omega, .inl rfl⟩, ?_⟩
+    have r := rx (x + y + k) (by omega)
+    have t := ry (x + y + k) (by omega)
+    rw [← run (x + y + 1), Nat.add_right_comm, foreignLoop]
+    unfold unsafeName at r
+    unfold ffiName at t
+    simp only [openB1, decide_eq_false lt, r, t]
+    cases a <;> exact spec
+termination_by n.toNat - i.toNat
+decreasing_by omega
+
+end
+
+section
+
+
+-- Use the actual byte interval in the pool. The generated fallback byte
+-- for out-of-range reads is unreachable on a representable interval.
+structure InPool (l : L) (off n : UInt64) : Prop where
+  inside : off.toNat + n.toNat ≤ l.pool.size
+  fit : off.toNat + n.toNat ≤ UInt64.size
+
+def spelling (l : L) (off n : UInt64) := (l.pool.toList.drop off.toNat).take n.toNat
+
+theorem spelling_length (l : L) (off n : UInt64) (ok : InPool l off n) :
+    (spelling l off n).length = n.toNat := by
+  have := ok.inside
+  simp only [spelling, List.length_take, List.length_drop, Array.length_toList]
+  omega
+
+theorem spelling_byte (l : L) (off n : UInt64) (ok : InPool l off n) (j : UInt64)
+    (read : j.toNat < (spelling l off n).length) :
+    (spelling l off n)[j.toNat] = gb l (add off j) := by
+  have valid := ok.inside
+  have fit := ok.fit
+  have lt : j.toNat < n.toNat := by rwa [← spelling_length l off n ok]
+  have addEq : (add off j).toNat = off.toNat + j.toNat := by
+    change (off + j).toNat = _
+    rw [UInt64.toNat_add]
+    change (off.toNat + j.toNat) % UInt64.size = _
+    exact Nat.mod_eq_of_lt (by omega)
+  have h : (add off j).toNat < l.pool.size := by omega
+  simp only [spelling, List.getElem_take, List.getElem_drop]
+  simp only [gb, «$block_gb_0», Array.getElem?_eq_getElem h, «$block_gb_2»,
+    «$block_gb_1», Array.getElem_toList]
+  simp only [addEq]
+  rfl
+
+theorem literal_bytes (l : L) (off n h : UInt64) (ok : InPool l off n)
+    (le : h.toNat ≤ n.toNat) (s : String) :
+    readsLiteral l off h s ↔
+      (spelling l off n).take h.toNat = s.toUTF8.data.toList := by
+  have len : ((spelling l off n).take h.toNat).length = h.toNat := by
+    rw [List.length_take, spelling_length l off n ok, Nat.min_eq_left le]
+  have size : s.toUTF8.data.toList.length = s.utf8ByteSize := by simp
+  have point : ∀ j : UInt64, j.toNat < h.toNat → j.toNat < s.utf8ByteSize →
+      (((spelling l off n).take h.toNat)[j.toNat]? = s.toUTF8.data.toList[j.toNat]? ↔
+        gb l (add off j) = literalByte s j) := by
+    intro j inHead inText
+    have bound : j.toNat < s.toUTF8.data.size := by simpa using inText
+    rw [List.getElem?_eq_getElem (by omega), List.getElem_take, spelling_byte l off n ok j]
+    simp only [literalByte, Array.getElem?_toList, Array.getElem?_eq_getElem bound,
+      Option.some.injEq, Option.getD]
+  constructor
+  · rintro ⟨width, same⟩
+    apply List.ext_getElem (by omega)
+    intro i lhs rhs
+    let j := i.toUInt64
+    have hj : j.toNat = i := Nat.mod_eq_of_lt (Nat.lt_trans (by omega) (UInt64.toNat_lt h))
+    have eq := (point j (by omega) (by omega)).mpr (same j (by simp) (by omega))
+    rw [hj, List.getElem?_eq_getElem lhs, List.getElem?_eq_getElem rhs] at eq
+    exact Option.some.inj eq
+  · intro eq
+    have width : h.toNat = s.utf8ByteSize := by rw [← len, eq, size]
+    exact ⟨width, fun j _ live => (point j live (by omega)).mp (by rw [eq])⟩
+
+end
+
+section
+
+
+def beforeBracket (xs : List UInt8) := xs.takeWhile (fun b => b != leftBracket)
+
+theorem first_bracket (l : L) (off n h : UInt64) (ok : InPool l off n)
+    (cut : FirstBracket l off 0 n h) :
+    beforeBracket (spelling l off n) = (spelling l off n).take h.toNat := by
+  have size := spelling_length l off n ok
+  have fit := cut.stop
+  have before : ∀ b ∈ (spelling l off n).take h.toNat, (b != leftBracket) = true := by
+    intro b mem
+    obtain ⟨k, hk, eq⟩ := List.getElem_of_mem mem
+    have small : k < h.toNat := by rw [List.length_take] at hk; omega
+    let j := k.toUInt64
+    have hj : j.toNat = k := Nat.mod_eq_of_lt (Nat.lt_trans small (UInt64.toNat_lt h))
+    have read := spelling_byte l off n ok j (by omega)
+    simp only [hj] at read
+    rw [List.getElem_take, read] at eq
+    rw [← eq]
+    simpa using cut.prior j (by simp) (by omega)
+  have stop : beforeBracket ((spelling l off n).drop h.toNat) = [] := by
+    by_cases last : h = n
+    · rw [last, List.drop_eq_nil_of_le (by omega)]
+      rfl
+    · have : h.toNat ≠ n.toNat := fun e => last (UInt64.toNat_inj.mp e)
+      rw [beforeBracket, List.drop_eq_getElem_cons (by omega), spelling_byte l off n ok h,
+        cut.endAt.resolve_left last]
+      exact List.takeWhile_cons_of_neg (by simp)
+  have eq := List.takeWhile_append_of_pos (p := fun b => b != leftBracket)
+    (l₂ := (spelling l off n).drop h.toNat) before
+  unfold beforeBracket at *
+  rw [List.take_append_drop, stop, List.append_nil] at eq
+  exact eq
+
+def foreignName (xs : List UInt8) :=
+  beforeBracket xs = unsafeName.toUTF8.data.toList ∨
+  beforeBracket xs = ffiName.toUTF8.data.toList
+
+theorem foreign_exact (l : L) (id : UInt64) (ok : InPool l (soff l id) (slen l id)) :
+    ∃ v, Both (fun f => foreignHead f l id) (fun f => «foreign$fuel» f l id) v ∧
+      (v = true ↔ foreignName (spelling l (soff l id) (slen l id))) := by
+  obtain ⟨v, both⟩ := foreign_call l id
+  obtain ⟨h, cut, spec⟩ :=
+    foreign_loop_exact l (soff l id) 0 (slen l id) v (by simp) both.code
+  refine ⟨v, both, ?_⟩
+  rw [spec, foreignLiteral, foreignName, first_bracket l _ _ h ok cut,
+    literal_bytes l _ _ h ok cut.stop, literal_bytes l _ _ h ok cut.stop]
+
+end
+
+section
+
+
 abbrev packageEscape : UInt64 := 13
 abbrev edgeEscape : UInt64 := 14
 abbrev unsafeWarning : UInt64 := 15
@@ -3169,31 +3438,96 @@ theorem Observed.thenRun (first : Observed v l a) (last : Observed l o b) :
   exact ⟨fun h => ⟨⟨h.1.1, h.2.1⟩, h.1.2, h.2.2⟩,
     fun h => ⟨⟨h.1.1, h.2.1⟩, h.1.2, h.2.2⟩⟩
 
+
+def warningNames (l : L) :=
+  (l.diags.toList.filter (fun d => d.code == unsafeWarning)).map Diag.pkg
+
+theorem warning_push (l : L) (d : Diag) :
+    warningNames { l with diags := l.diags.push d } =
+      warningNames l ++ if d.code == unsafeWarning then [d.pkg] else [] := by
+  simp only [warningNames, Array.toList_push, List.filter_append, List.map_append]
+  cases eq : d.code == unsafeWarning <;> simp [eq]
+
+def validColumns (l : L) (i n : UInt64) :=
+  ∀ j : UInt64, i.toNat ≤ j.toNat → j.toNat < n.toNat →
+    InPool l (soff l (sw l.clist j)) (slen l (sw l.clist j))
+
+def requested (l : L) (base j : UInt64) :=
+  sbool l.rrow (add base j) = true ∧
+    foreignName (spelling l (soff l (sw l.clist j)) (slen l (sw l.clist j)))
+
+def found (l : L) (base i n : UInt64) :=
+  ∃ j : UInt64, i.toNat ≤ j.toNat ∧ j.toNat < n.toNat ∧ requested l base j
+
+def foreignDecision (l out : L) (name base i n : UInt64) :=
+  validColumns l i n →
+    (found l base i n → warningNames out = warningNames l ++ [name]) ∧
+    (¬ found l base i n → warningNames out = warningNames l)
+
+theorem foreign_test (l : L) (base i : UInt64) (v : Bool)
+    (test : Both (fun f => foreignHead f l (sw l.clist i))
+      (fun f => «foreign$fuel» f l (sw l.clist i)) v)
+    (ok : InPool l (soff l (sw l.clist i)) (slen l (sw l.clist i))) :
+    (sbool l.rrow (add base i) && v) = true ↔ requested l base i := by
+  obtain ⟨w, both, spec⟩ := foreign_exact l _ ok
+  obtain ⟨k, r⟩ := test.code
+  obtain ⟨j, t⟩ := both.code
+  have eq : v = w := by rw [← r j, Nat.add_comm, t]
+  rw [eq, Bool.and_eq_true, spec]
+  rfl
+
+theorem foreign_skipped (l out : L) (name base i n : UInt64) (lt : i < n)
+    (skip : InPool l (soff l (sw l.clist i)) (slen l (sw l.clist i)) → ¬ requested l base i)
+    (tail : foreignDecision l out name base (i + 1) n) :
+    foreignDecision l out name base i n := by
+  intro valid
+  have step := successor lt
+  have miss := skip (valid i (by omega) lt)
+  have eq : found l base i n ↔ found l base (i + 1) n := by
+    constructor
+    · rintro ⟨j, lo, hi, yes⟩
+      have ne : i.toNat ≠ j.toNat := by
+        intro h
+        rw [UInt64.toNat_inj.mp h] at miss
+        exact miss yes
+      exact ⟨j, by omega, hi, yes⟩
+    · rintro ⟨j, lo, hi, yes⟩
+      exact ⟨j, by omega, hi, yes⟩
+  rw [eq]
+  exact tail fun j lo => valid j (by omega)
+
 theorem report_result (v : L) (code pkg so sl : UInt64) (start : String)
     (esc : code = packageEscape ∨ code = edgeEscape) (fits : v.work.size < UInt64.size) :
-    ∃ out, Observed v out (v.work = #[]) ∧
+    ∃ out, Observed v out (v.work = #[]) ∧ warningNames out = warningNames v ∧
       Both (fun f => report f v code pkg so sl start)
         (fun f => «emit_excess$fuel» f v code pkg so sl start) ((), out) := by
   by_cases empty : v.work.size.toUInt64 = 0
   · have eq := congrArg UInt64.toNat empty
     have size : v.work.size = 0 := (Nat.mod_eq_of_lt fits).symm.trans eq
-    exact ⟨v, (unchanged v).iff (by simp [Array.size_eq_zero_iff.mp size]),
+    exact ⟨v, (unchanged v).iff (by simp [Array.size_eq_zero_iff.mp size]), rfl,
       empty_report v code pkg so sl start empty⟩
   · obtain ⟨pool, ml, both⟩ := nonempty_report v code pkg so sl start empty
-    refine ⟨_, ?_, both⟩
-    refine ⟨rfl, [diagnostic code pkg so sl (mark v) ml], by simp, ?_⟩
-    have ne : v.work ≠ #[] := by intro e; apply empty; rw [e]; rfl
-    rcases esc with rfl | rfl <;> simp [noEscalation, diagnostic, ne]
+    refine ⟨_, ?_, ?_, both⟩
+    · refine ⟨rfl, [diagnostic code pkg so sl (mark v) ml], by simp, ?_⟩
+      have ne : v.work ≠ #[] := by intro e; apply empty; rw [e]; rfl
+      rcases esc with rfl | rfl <;> simp [noEscalation, diagnostic, ne]
+    · change warningNames { v with diags := v.diags.push (diagnostic code pkg so sl (mark v) ml) } = _
+      rw [warning_push]
+      rcases esc with rfl | rfl <;> simp [diagnostic, packageEscape, edgeEscape, unsafeWarning]
 
 theorem warning_result (v : L) (pkg : UInt64) (subject message : String) :
-    ∃ out, Observed v out True ∧
+    ∃ out, Observed v out True ∧ warningNames out = warningNames v ++ [pkg] ∧
       Both (fun f => warning f v unsafeWarning pkg subject message)
         (fun f => «emit_lit$fuel» f v unsafeWarning pkg subject message) ((), out) := by
   obtain ⟨pool, sl, mo, ml, both⟩ := warning_report v unsafeWarning pkg subject message
-  refine ⟨_, ?_, both⟩
-  refine ⟨rfl, [diagnostic unsafeWarning pkg (mark v) sl mo ml], by simp, ?_⟩
-  simp [noEscalation, diagnostic]
-  decide
+  refine ⟨_, ?_, ?_, both⟩
+  · refine ⟨rfl, [diagnostic unsafeWarning pkg (mark v) sl mo ml], by simp, ?_⟩
+    simp [noEscalation, diagnostic]
+    decide
+  · let d := diagnostic unsafeWarning pkg (mark v) sl mo ml
+    change warningNames { v with diags := v.diags.push d } = _
+    rw [warning_push]
+    rfl
 
 theorem report_size (v : L) (base : UInt64) (x : Span) (n : Nat) :
     (excess v base x n).size ≤ n := by
@@ -3260,7 +3594,7 @@ variable {b v l : L} {p j : UInt64}
 theorem live_report (ok : Declarations b) (view : dataView v = dataView b)
     (same : stable l = stable v) (name : UInt64) (ap : active v p) (lt : j < edgeCount v p)
     (live : edge_target v (addressOf v p j) ≠ Vesper.none) :
-    ∃ out, Observed l out (edgePass v name p j) ∧
+    ∃ out, Observed l out (edgePass v name p j) ∧ warningNames out = warningNames l ∧
       Both (fun f => runEdge f l name (addressOf v p j))
         (fun f => «run_edge$fuel» f l name (addressOf v p j)) ((), out) := by
   obtain ⟨q, d, link⟩ := live_link ok.table view ((view_active view).mp ap) lt live
@@ -3278,7 +3612,7 @@ theorem live_report (ok : Declarations b) (view : dataView v = dataView b)
     · exact fun yes => congrArg L.work (actual.unique (yes live))
   obtain ⟨ids, fits, empty, collect⟩ := scan_result same scratch valid (mul q v.nc)
   let scan := { l with work := ids }
-  obtain ⟨out, seen, send⟩ := report_result scan edgeEscape name (soff scan d.name)
+  obtain ⟨out, seen, sameNames, send⟩ := report_result scan edgeEscape name (soff scan d.name)
     (slen scan d.name) edgeMessage (Or.inr rfl) fits
   obtain ⟨x, rx, cx⟩ := collect.bound
   obtain ⟨y, ry, cy⟩ := send.bound
@@ -3291,7 +3625,7 @@ theorem live_report (ok : Declarations b) (view : dataView v = dataView b)
     rw [same]; exact read
   have nc : l.nc = v.nc := congrArg (a₁ := stable l) (a₂ := stable v) L.nc same
   have original : Observed l scan True := ⟨rfl, [], by simp [scan, noEscalation]⟩
-  refine ⟨out, (original.thenRun seen).iff (by rw [true_and]; exact empty.trans pass),
+  refine ⟨out, (original.thenRun seen).iff (by rw [true_and]; exact empty.trans pass), sameNames,
     ⟨k, fun f => ?_⟩, k + callMaskCost, fun f => ?_⟩
   · have r := rx (f + k) (by unfold k; omega)
     have t := ry (f + k) (by unfold k; omega)
@@ -3312,14 +3646,14 @@ theorem live_report (ok : Declarations b) (view : dataView v = dataView b)
 
 theorem edge_report (ok : Declarations b) (view : dataView v = dataView b)
     (same : stable l = stable v) (name : UInt64) (ap : active v p) (lt : j < edgeCount v p) :
-    ∃ out, Observed l out (edgePass v name p j) ∧
+    ∃ out, Observed l out (edgePass v name p j) ∧ warningNames out = warningNames l ∧
       Both (fun f => runEdge f l name (addressOf v p j))
         (fun f => «run_edge$fuel» f l name (addressOf v p j)) ((), out) := by
   by_cases skip : edge_target v (addressOf v p j) = Vesper.none
   · have tgt : edge_target l (addressOf v p j) = Vesper.none := by
       change edge_target (stable l) _ = _
       rw [same]; exact skip
-    refine ⟨l, (unchanged l).iff (by simp [edgePass, skip]), ⟨0, fun f => ?_⟩,
+    refine ⟨l, (unchanged l).iff (by simp [edgePass, skip]), rfl, ⟨0, fun f => ?_⟩,
       skipMaskCost, fun f => ?_⟩
     · simp only [runEdge, openA, tgt, beq_self_eq_true]
       rfl
@@ -3356,16 +3690,18 @@ abbrev loopExitCost : Nat := 2
 theorem edge_reports {l : L} (ok : Declarations b) (view : dataView v = dataView b)
     (same : stable l = stable v) (name : UInt64) (ap : active v p) (i : UInt64) :
     ∃ out, Observed l out (remaining (edgePass v name p) i (edgeCount v p)) ∧
+      warningNames out = warningNames l ∧
       Both (fun f => edgeLoop f i (edgeCount v p) (beginEdge v p) name l)
         (fun f => «$block_run_node_19$fuel» f i (edgeCount v p) (beginEdge v p) name l)
         ((), out) := by
   by_cases lt : i < edgeCount v p
-  · obtain ⟨mid, first, edge⟩ := edge_report ok view same name ap lt
-    obtain ⟨out, last, rest⟩ := edge_reports ok view (first.frame.trans same) name ap (i + 1)
+  · obtain ⟨mid, first, one, edge⟩ := edge_report ok view same name ap lt
+    obtain ⟨out, last, two, rest⟩ := edge_reports ok view (first.frame.trans same) name ap (i + 1)
     obtain ⟨x, rx, cx⟩ := edge.bound
     obtain ⟨y, ry, cy⟩ := rest.bound
     let k := x + y
-    refine ⟨out, (first.thenRun last).iff (remaining_step _ lt), ⟨k + 1, fun f => ?_⟩,
+    refine ⟨out, (first.thenRun last).iff (remaining_step _ lt), two.trans one,
+      ⟨k + 1, fun f => ?_⟩,
       k + loopBodyCost, fun f => ?_⟩
     · have r := rx (f + k) (by unfold k; omega)
       unfold addressOf at r
@@ -3378,7 +3714,7 @@ theorem edge_reports {l : L} (ok : Declarations b) (view : dataView v = dataView
       simp only [«$block_run_node_19$fuel», «$block_run_node_20$fuel»,
         «$block_run_node_22$fuel», decide_eq_true lt, r, Bind.bind, Option.bind]
       exact cy (f + k) (by unfold k; omega)
-  · refine ⟨l, (unchanged l).iff (remaining_done _ lt), ⟨1, fun f => ?_⟩,
+  · refine ⟨l, (unchanged l).iff (remaining_done _ lt), rfl, ⟨1, fun f => ?_⟩,
       loopExitCost, fun f => ?_⟩
     · rw [edgeLoop]
       simp only [openT19, decide_eq_false lt]
@@ -3417,7 +3753,7 @@ theorem edge_bounds (same : stable l = stable v) (p : UInt64) :
 
 theorem ffi_reports (ok : Declarations b) (view : dataView v = dataView b)
     (same : stable l = stable v) (name base : UInt64) (ap : active v p) (i n : UInt64) :
-    ∃ out, Observed l out (edgePolicy v name p) ∧
+    ∃ out, Observed l out (edgePolicy v name p) ∧ foreignDecision l out name base i n ∧
       Both (fun f => ffiLoop f i n name base l p)
         (fun f => «$block_run_node_8$fuel» f i n name base l p) ((), out) := by
   by_cases lt : i < n
@@ -3426,15 +3762,19 @@ theorem ffi_reports (ok : Declarations b) (view : dataView v = dataView b)
     by_cases hit : (sbool l.rrow (add base i) && value) = true
     · obtain ⟨bit, yes⟩ := Bool.and_eq_true_iff.mp hit
       subst value
-      obtain ⟨mid, first, warn⟩ := warning_result l name ffiSubject ffiMessage
-      obtain ⟨out, last, rest⟩ := edge_reports ok view (first.frame.trans same) name ap 0
+      obtain ⟨mid, first, issued, warn⟩ := warning_result l name ffiSubject ffiMessage
+      obtain ⟨out, last, kept, rest⟩ := edge_reports ok view (first.frame.trans same) name ap 0
       obtain ⟨count, start⟩ := edge_bounds (first.frame.trans same) p
       obtain ⟨y, ry, cy⟩ := warn.bound
       obtain ⟨z, rz, cz⟩ := rest.bound
       simp only [edgeCount, beginEdge, nodeStride] at count start
       let k := x + y + z
-      refine ⟨out, (first.thenRun last).iff (by rw [true_and]; rfl),
+      refine ⟨out, (first.thenRun last).iff (by rw [true_and]; rfl), ?_,
         ⟨k + 1, fun f => ?_⟩, k + ffiCost, fun f => ?_⟩
+      · intro valid
+        have now : requested l base i :=
+          (foreign_test l base i true test (valid i (by omega) lt)).mp hit
+        exact ⟨fun _ => kept.trans issued, fun none => False.elim (none ⟨i, by omega, lt, now⟩)⟩
       · have r := rx (f + k) (by unfold k; omega)
         have t := ry (f + k) (by unfold k; omega)
         unfold unsafeWarning ffiSubject ffiMessage at t
@@ -3450,10 +3790,12 @@ theorem ffi_reports (ok : Declarations b) (view : dataView v = dataView b)
           «$block_run_node_10$fuel», «$block_run_node_7$fuel», decide_eq_true lt,
           bit, r, t, count, start, Bind.bind, Option.bind]
         exact cz (f + k) (by unfold k; omega)
-    · obtain ⟨out, last, rest⟩ := ffi_reports ok view same name base ap (i + 1) n
+    · obtain ⟨out, last, tail, rest⟩ := ffi_reports ok view same name base ap (i + 1) n
       obtain ⟨y, ry, cy⟩ := rest.bound
       let k := x + y
-      refine ⟨out, last, ⟨k + 1, fun f => ?_⟩, k + ffiCost, fun f => ?_⟩
+      refine ⟨out, last, foreign_skipped l out name base i n lt ?_ tail,
+        ⟨k + 1, fun f => ?_⟩, k + ffiCost, fun f => ?_⟩
+      · exact fun valid => mt (foreign_test l base i value test valid).mpr hit
       · have r := rx (f + k) (by unfold k; omega)
         have t := ry (f + k) (by unfold k; omega)
         rw [← Nat.add_assoc, ffiLoop]
@@ -3475,11 +3817,14 @@ theorem ffi_reports (ok : Declarations b) (view : dataView v = dataView b)
             «$block_run_node_15$fuel», «$block_run_node_16$fuel», «$block_run_node_18$fuel»,
             decide_eq_true lt, bit, r, Bind.bind, Option.bind]
           exact t
-  · obtain ⟨out, last, rest⟩ := edge_reports ok view same name ap 0
+  · obtain ⟨out, last, kept, rest⟩ := edge_reports ok view same name ap 0
     obtain ⟨count, start⟩ := edge_bounds same p
     simp only [edgeCount, beginEdge, nodeStride] at count start
     obtain ⟨⟨k, run⟩, j, check⟩ := rest
-    refine ⟨out, last, ⟨k + 1, fun f => ?_⟩, j + ffiEndCost, fun f => ?_⟩
+    refine ⟨out, last, ?_, ⟨k + 1, fun f => ?_⟩, j + ffiEndCost, fun f => ?_⟩
+    · intro _
+      have endAt : n.toNat ≤ i.toNat := Nat.le_of_not_lt lt
+      exact ⟨fun ⟨_, _, _, _⟩ => by omega, fun _ => kept⟩
     · rw [← Nat.add_assoc, ffiLoop]
       simp only [openT8, decide_eq_false lt, count, start]
       exact run f
@@ -3520,20 +3865,21 @@ variable {b v l : L} {p : UInt64}
 theorem after_report (ok : Declarations b) (view : dataView v = dataView b)
     (same : stable l = stable v) (ap : active v p) (name nc : UInt64) (forbid : Bool) :
     ∃ out, Observed l out (edgePolicy v name p) ∧
+      (if forbid then foreignDecision l out name (mul p nc) 0 nc else warningNames out = warningNames l) ∧
       Both (fun f => afterNode f l p name nc forbid)
         (fun f => afterFuel f l p name nc forbid) ((), out) := by
   cases forbid
-  · obtain ⟨out, seen, ⟨k, run⟩, j, check⟩ := edge_reports ok view same name ap 0
+  · obtain ⟨out, seen, kept, ⟨k, run⟩, j, check⟩ := edge_reports ok view same name ap 0
     obtain ⟨count, start⟩ := edge_bounds same p
-    refine ⟨out, seen, ⟨k, fun f => ?_⟩, j + skipFfiCost, fun f => ?_⟩
+    refine ⟨out, seen, kept, ⟨k, fun f => ?_⟩, j + skipFfiCost, fun f => ?_⟩
     · simp only [afterNode, count, start]
       exact run f
     · rw [← Nat.add_assoc]
       simp only [edgeCount, beginEdge, nodeStride] at count start
       simp only [afterFuel, «$block_run_node_6$fuel», «$block_run_node_7$fuel», count, start]
       exact check f
-  · obtain ⟨out, seen, run, j, check⟩ := ffi_reports ok view same name (mul p nc) ap 0 nc
-    refine ⟨out, seen, run, j + 1, fun f => ?_⟩
+  · obtain ⟨out, seen, issued, run, j, check⟩ := ffi_reports ok view same name (mul p nc) ap 0 nc
+    refine ⟨out, seen, issued, run, j + 1, fun f => ?_⟩
     rw [← Nat.add_assoc]
     simp only [afterFuel, «$block_run_node_5$fuel»]
     exact check f
@@ -3558,11 +3904,11 @@ theorem active_report (ok : Declarations b) (view : dataView v = dataView b)
   let scan := { l with work := ids }
   obtain ⟨pool, text⟩ := write_text scan packageSubject
   let title := { scan with pool }
-  obtain ⟨mid, first, send⟩ := report_result title packageEscape m.name (mark scan)
+  obtain ⟨mid, first, _, send⟩ := report_result title packageEscape m.name (mark scan)
     (since title (mark scan)) packageMessage (Or.inl rfl) fits
   have original : Observed l title True :=
     ⟨rfl, [], by simp [title, scan, noEscalation]⟩
-  obtain ⟨out, last, rest⟩ := after_report ok view (first.frame.trans same) ap m.name l.nc m.forbid
+  obtain ⟨out, last, _, rest⟩ := after_report ok view (first.frame.trans same) ap m.name l.nc m.forbid
   obtain ⟨x, rx, cx⟩ := collect.bound
   obtain ⟨y, ry, cy⟩ := text.bound
   obtain ⟨z, rz, cz⟩ := send.bound
