@@ -683,6 +683,30 @@ with only `propext` and `Quot.sound`. This verifies the generated
 exchange loops for arbitrary inputs and rounds. It leaves the enclosing
 Loom sorting and diagnostic coverage proof open.
 
+## Chapter 1 Loom warning coverage through commit (#7802)
+
+**Owner review required** for the Typst changes. The byte writers now
+prove that the existing pool is a prefix of the resulting pool. The
+node and edge loop proofs carry this invariant through every diagnostic
+append. `warning_coverage` uses the original capability spellings and
+finite-path uses to characterize all newly warned package names before
+sorting. `checked_foreign` proves the corresponding code decision for
+the actual diagnostic range in the committed snapshot. An earlier
+warning in that range is retained. The result assumes valid initial
+spelling intervals and the same declaration and capacity conditions as
+`checked_complete`. It does not assert a particular diagnostic order or
+a per-package multiplicity after sorting.
+
+Using the CLI and commands below, both extraction modes agreed on the
+same generated Lean module. Lean compiled without warnings and registered
+replay checked 275 roots and their dependencies using only `propext`,
+`Classical.choice` and `Quot.sound`. Stage 2 package checking and formatting
+passed. Lint found no issues with partial graph coverage. The 20-body
+standalone probe printed 0. Its extended foreign warning regression
+starts with two prior checking passes, propagates the requirements
+through a cycle, and checks the package reported in the new snapshot
+and the original pool spellings.
+
 ## Chapter 1 Loom foreign capability scan (#7802)
 
 **Owner review required** for the Typst changes. `foreign_exact`
@@ -3735,7 +3759,7 @@ are filters for the Cargo commands below.
 | 20 | Fiber and driver state | `callee_saved_registers_survive_interleaved_switches`, `kernel_cancellation_during_io_on_every_host_driver` |
 | 21 | Prediction tables | `bracket_predictions_agree_with_the_parser`, `prediction_replay_rejects_missing_closure_facts` |
 | 22 | Macro limits | `quotation_bindings_and_runtime_caps_limit_cached_and_fresh_runs`, `a_nested_component_cannot_widen_an_ancestor_mount_grant` |
-| 23 | Loom and export transport | `LoomCorrespondence.checked_complete`, `foreign_exact`, `test_foreign_head`, `test_foreign_warning`, `test_complete_snapshot`, `test_snapshot_ranges`, `test_sorted_snapshot`, `test_final_reports`, `test_index_order_and_reuse`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
+| 23 | Loom and export transport | `LoomCorrespondence.checked_complete`, `checked_foreign`, `foreign_exact`, `test_foreign_head`, `test_foreign_warning`, `test_complete_snapshot`, `test_snapshot_ranges`, `test_sorted_snapshot`, `test_final_reports`, `test_index_order_and_reuse`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
 | 24 | Compiler correspondence | The fixed point, export image checks, negative controls and chapter dependency replay are described below. |
 | 25 | WAL executable | The first and final compiler generations reproduced the same program. Its entry passed all seven cases. |
 | 26 | Unwind diagnostic | `chapter_one_wal_exits_preserve_ownership`, `result_propagation_stops_at_the_matching_handler` |
