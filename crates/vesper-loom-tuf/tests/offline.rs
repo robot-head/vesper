@@ -111,6 +111,7 @@ impl Default for Versions {
 #[derive(Default)]
 struct Spec {
     payload: Option<&'static [u8]>,
+    omit_custom: bool,
     versions: Versions,
     rotated: bool,
     expired: Option<&'static str>,
@@ -223,7 +224,10 @@ impl Fixture {
             &root1
         };
         let payload = spec.payload.unwrap_or(PAYLOAD);
-        let target = json!({"length":payload.len() as u64 + spec.length_delta,"hashes":{"sha256":digest(payload)},"custom":{"loom":{"package":"@example/pkg","version":"1.0.0"}}});
+        let mut target = json!({"length":payload.len() as u64 + spec.length_delta,"hashes":{"sha256":digest(payload)}});
+        if !spec.omit_custom {
+            target["custom"] = json!({"loom":{"package":"@example/pkg","version":"1.0.0"}});
+        }
         let target_name = spec.target_name.unwrap_or("pkg/artifact.bin");
         let delegated = signed(json!({"_type":"targets","spec_version":"1.0.0","version":spec.versions.delegated,"expires":expiry(&spec,"delegated"),
             "targets":{target_name:target}}), &[&delegated_key]).await;
@@ -444,6 +448,29 @@ async fn snapshot_root_entry_does_not_require_refetching_the_bootstrap() {
             .result
             .unwrap();
         assert_eq!(local.bytes, update.bytes);
+    }
+}
+
+#[tokio::test]
+async fn optional_custom_data_is_distinct_from_failed_verification() {
+    for consistent in [false, true] {
+        let fixture = Fixture::new(Spec {
+            consistent,
+            omit_custom: true,
+            ..Spec::default()
+        })
+        .await;
+        let network = network_attempt(&fixture, consistent, fixture.request(None))
+            .await
+            .result
+            .unwrap();
+        let local = vesper_loom_tuf::network::vesper::verify_local(&fixture.request(None))
+            .result
+            .unwrap();
+        for update in [network, local] {
+            assert!(update.custom.is_empty());
+            assert_eq!(update.sha256, digest(fixture.payload));
+        }
     }
 }
 
