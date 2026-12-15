@@ -1074,6 +1074,40 @@ passed for both profiles, both operators, a contextual name, empty and
 reversed ranges. Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io stage2_ranged_tokens_preserve_dispatch_rows -- --exact`.
 
+## Chapter 1 outer lexical loop and limit exits (#7802)
+
+**Owner review required for all manuscript and evidence changes.**
+The two emitted `lex_tokens` control-flow graphs now yield `attemptIR`
+alongside the successful-write projection. It retains the replacement
+of the last kind and optional symbol at the token cap, the diagnostic
+overflow error row, both limit flags and the diagnostic count passed to
+the next iteration. The extractor checks the code append in `diag_push`
+and rejects a mutation that clears the column. Mutated limit kinds change
+the generated equations.
+
+`lex_table_exact` proves that at most one more iteration than the token
+budget suffices, even when a recognizer repeats a cursor. At sufficiently
+large read depths, the executable and fuel equations give the same table,
+including a final EOF row and aligned active columns. A result without
+a limit flag supplies `Complete`. For any such table, `lex_table_read`
+identifies the actual visit to every nonfinal row and gives the source
+range at an operator boundary. Source lengths must fit 32 bits. The
+non-punctuation recognizers and symbol storage still supply values at
+the checked joins. Their concrete behavior, preflight, full diagnostic
+contents and the surrounding parser remain open.
+
+CLI 170 emitted identical optimized and unoptimized projections. Lean
+4.35.0 focused kernel replay checked 10 claims, 54 required dependencies
+and 14,448 declarations with no macro markers and only `propext`,
+`Classical.choice` and `Quot.sound`. Reproduce with
+`aspect manuscript test` and the integrated
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+
+The standalone Stage 2 test passed for exact capacity, classified and
+unclassified token exhaustion and both sides of the diagnostic limit.
+Reproduce with
+`cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io stage2_lexer_limit_exits_preserve_columns -- --exact`.
+
 ## Chapter 1 grammar certificate decoding (#7802)
 
 **Owner review required for all manuscript and evidence changes.**

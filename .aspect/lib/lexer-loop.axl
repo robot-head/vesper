@@ -5,6 +5,10 @@ load("./process.axl", "capture")
 _IR_LOOP = "lex_tokens"
 _PUNCTUATION = "punctuation"
 _PUSH = "push_scanned"
+_DIAG_PUSH = "diag_push"
+_DIAG_PUSH_LIMIT = "diag_push_limit"
+_DIAG_CODE = "d.code"
+_LIMIT_KIND = ".limit_kind"
 _MUTATORS = ["intern", "intern_new", "slot_insert", "slots_grow"]
 _SYMBOL_FIELDS = ["slots", "slot_shift", "sym_start", "sym_end", "sym_hash"]
 _MUTABLE = "Inout"
@@ -230,7 +234,12 @@ def _call(cfg, slots, name, args):
         call = "(" + name + " " + " ".join(args) + ")"
         slots[t] = call + ".2"
         return call + ".1"
-    _check(name in ["diag_push", "diag_push_limit", "limit_message"], name)
+    if name == _DIAG_PUSH:
+        slots["count"] = "(" + slots["count"] + " + 1)"
+        return "()"
+    if name == _DIAG_PUSH_LIMIT:
+        slots["limitedOnly"] = True
+    _check(name in [_DIAG_PUSH_LIMIT, "limit_message"], name)
     return "()"
 
 def _sequence(cfg, slots, op, args):
@@ -246,6 +255,12 @@ def _sequence(cfg, slots, op, args):
         slots[key] = "(tagNone " + slots[key] + " true)"
     elif op == _SEQ_TRY_SET:
         slots["limitedOnly"] = True
+        key = cfg.slots["t"]
+        prior = slots[key]
+        target, index, value = args
+        _check(target in [prior + ".kind", prior + ".sym"], target)
+        field = target[len(prior) + 1:]
+        slots[key] = "({ " + prior + " with " + field + " := " + target + ".setIfInBounds " + index + ".toNat " + value + " })"
     else:
         _check(op in [_SEQ_NEW, _SEQ_AS_SLICE, {_BUILTIN_STR: _BUILTIN_AS_BYTES}], str(op))
     return "()"
@@ -253,7 +268,7 @@ def _sequence(cfg, slots, op, args):
 def _instruction(cfg, slots, values, item):
     op, a = _operation(item)
     if op == _OP_READ:
-        if _place(a) == "d.code":
+        if _place(a) == _DIAG_CODE:
             return "diag"
         return slots[a["root"]] + "".join(["." + field for field in a["path"]])
     if op == _OP_CONSTANT:
@@ -290,16 +305,19 @@ def _instruction(cfg, slots, values, item):
         elif place == cfg.slots["at"]:
             slots[place] = values[a["value"]]
         else:
-            _check(place == cfg.slots["t"] + ".limit_kind", place)
+            _check(place == cfg.slots["t"] + _LIMIT_KIND, place)
+        if place != cfg.slots["at"]:
+            key = cfg.slots["t"]
+            slots[key] = "({ " + slots[key] + " with " + place[len(key) + 1:] + " := " + values[a["value"]] + " })"
     else:
         _check(op in [_OP_LOOP, _OP_UNIT], op)
     return "()"
 
-def _compile(cfg, phase):
+def _compile(cfg, phase, capture_exit = False):
     t, at = cfg.slots["t"], cfg.slots["at"]
     slots = {
         "b": "b", "classify": "classify", "profile": "profile",
-        "d": "()", "max_tok": "maxTok", "max_diag": "maxDiag",
+        "count": "diagnostics", "d": "()", "max_tok": "maxTok", "max_diag": "maxDiag",
     }
     allowed = {
         _INIT: ["t", "at", "n", "shebang_start"],
@@ -326,11 +344,15 @@ def _compile(cfg, phase):
             _check(not slots.get("limitedOnly") and not slots.get("limited"), "limit continued")
             if phase == _INIT:
                 _check(slots[cfg.slots["n"]] == "b.size.toUInt64" and slots[cfg.slots["shebang_start"]] == "header", "source length or header")
-            pieces.append(("some " if phase == _WRITE else "") + "(" + slots[t] + ", " + slots[at] + ")")
+            state = "(" + slots[t] + ", " + slots[at] + ")"
+            if capture_exit:
+                pieces.append("Sum.inr (" + state + ", " + slots["count"] + ")")
+            else:
+                pieces.append(("some " if phase == _WRITE else "") + state)
             continue
         if pc == cfg.finish and phase != _FINISH:
             _check(phase == _SCAN or slots.get("limited"), "unmarked early return")
-            pieces.append("none")
+            pieces.append("Sum.inl " + slots[t] if capture_exit else "none")
             continue
         if phase == _SCAN and pc == cfg.join:
             _check(len(incoming) == 1, "scanner tuple")
@@ -348,6 +370,8 @@ def _compile(cfg, phase):
                 _check(place in [cfg.slots[s] for s in allowed[phase]], place)
             if op == _EFFECT_SET:
                 _check(phase == _WRITE, place)
+            if op in [_DIAG_PUSH, _DIAG_PUSH_LIMIT]:
+                _check(place == "d" and phase == _WRITE, place)
             if op in ["push_token", _PUSH]:
                 _check(place == t and phase in [_WRITE, _FINISH], place)
         values = dict(zip(block["params"], incoming))
@@ -382,12 +406,19 @@ def _compile(cfg, phase):
     fail("Cyclic or changed projected loop body")
 
 def lexer_ir(functions):
+    # Only the diagnostic count survives to a subsequent iteration. The
+    # normal error call appends one code and the limit paths cannot resume.
+    body = functions[_DIAG_PUSH]["blocks"]
+    _check(len(body) == 1 and not _targets(body[0]), _DIAG_PUSH)
+    changes = _effects(functions, body[0])
+    _check([(op, place) for op, place in changes if place in ["d", _DIAG_CODE]] == [(_SEQ_PUSH, _DIAG_CODE)], _DIAG_CODE)
     frame = _intern_frame(functions)
     cfg = _regions(functions)
     return "\n\n".join([
         "def storeSymbol (t : Tokens) (tag : UInt32 × Tokens) : Tokens :=\n  { t with sym := t.sym.push tag.1, " + ", ".join([s + " := tag.2." + s for s in frame]) + " }",
         "def initIR (b : Array UInt8) (classify : Bool) : Tokens × UInt64 :=\n  " + _compile(cfg, _INIT),
         "def sourceIR (b : Array UInt8) (pos : UInt64) (other : UInt8 × UInt64) (loaded header : UInt64) : Option (UInt64 × UInt8 × UInt64) :=\n  " + _compile(cfg, _SCAN),
+        "def attemptIR (tagNone : Tokens → Bool → Tokens) (t : Tokens) (pos word : UInt64) (pair : UInt8 × UInt64) (profile : UInt8) (classify : Bool) (diagnostics maxTok maxDiag : UInt64) (tag : UInt32 × Tokens) : Sum Tokens ((Tokens × UInt64) × UInt64) :=\n  " + _compile(cfg, _WRITE, capture_exit = True),
         "def writeIR (t : Tokens) (pos word : UInt64) (pair : UInt8 × UInt64) (profile : UInt8) (classify : Bool) (diagnostics maxTok maxDiag : UInt64) (tag : UInt32 × Tokens) : Option (Tokens × UInt64) :=\n  " + _compile(cfg, _WRITE),
         "def endIR (tagNone : Tokens → Bool → Tokens) (b : Array UInt8) (t : Tokens) (classify : Bool) : Tokens :=\n  " + _compile(cfg, _FINISH),
     ])
@@ -412,6 +443,18 @@ def _controls(functions, program):
     _control(functions, program, tag[0], "place", "t.kind", True)
     cursor = [i["op"][_OP_WRITE] for i in cfg.blocks[cfg.write]["instructions"] if _operation(i)[0] == _OP_WRITE]
     _control(functions, program, cursor[0], "place", cfg.slots["t"] + ".limited", True)
+    writes = [
+        i["op"][_OP_SEQ]
+        for i in functions[_DIAG_PUSH]["blocks"][_ENTRY]["instructions"]
+        if _operation(i)[0] == _OP_SEQ and _place(i["op"][_OP_SEQ]["args"][0]["place"]) == _DIAG_CODE
+    ]
+    _check(len(writes) == 1, "diagnostic count")
+    _control(functions, program, writes[0], "op", _SEQ_CLEAR, True)
+    for block in cfg.blocks:
+        kinds = [a["value"] for op, a in [_operation(i) for i in block["instructions"]] if op == _OP_WRITE and a["place"].endswith(_LIMIT_KIND)]
+        for item in block["instructions"]:
+            if item["dest"] in kinds:
+                _control(functions, program, item["op"][_OP_CONSTANT], _LITERAL_INT, 0, False)
     for pc in [cfg.head, cfg.join, cfg.commit]:
         branch = cfg.blocks[pc]["terminator"][_TERM_BRANCH]
         _control(functions, program, branch, "yes", branch["no"], False)
