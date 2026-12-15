@@ -11,12 +11,18 @@ use @vesper/flux-tls::{
 };
 
 use @vesper/flux-wire::KwErr;
+use @vesper/flux-client::{
+    Client, client_new, client_bootstrap, client_endpoint, client_candidates, client_connection,
+    client_leader, client_partitions, client_found, client_wait_leaders, client_retry
+};
 use @vesper/flux-wire::kafka_api::{
-    API_VERSIONS, I32_MAX, P_CORRELATION, client_flexible_response, r32, req_api_versions,
-    resp_api_versions, resp_header, r16
+    req_find_coordinator, req_metadata, API_VERSIONS, I32_MAX, P_CORRELATION,
+    client_flexible_response, r32, req_api_versions, resp_api_versions, resp_header, r16
 };
 
 const DISCOVERY_VERSION: i64 = 0;
+const METADATA_VERSION: i64 = 8;
+const COORDINATOR_VERSION: i64 = 2;
 const VERSION_WORDS: u64 = 3;
 const VERSION_MAX: u64 = 2;
 const READ_CHUNK: u64 = 4096;
@@ -577,6 +583,154 @@ pub fn channel_request(
     } with {
         return value => value,
         raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
+
+// Routing survives replacement of the encrypted transport. No socket or
+// credentials are retained in the broker and partition tables.
+pub fn routes_new() -> Client {
+    client_new()
+}
+
+pub fn routes_bootstrap(inout routes: Client, in host: Slice[u8], port: i64) -> i64 {
+    client_bootstrap(inout routes, in host, port)
+}
+
+pub fn routes_candidates(in routes: Client) -> ChunkSeq[i64] {
+    client_candidates(in routes)
+}
+
+pub fn routes_endpoint(
+    in routes: Client,
+    node: i64,
+    inout host: ChunkSeq[u8]
+) -> i64 eff [Fail[KwErr]] {
+    client_endpoint(in routes, node, inout host)
+}
+
+pub fn routes_connection(inout routes: Client, node: i64, open: bool) eff [Fail[KwErr]] {
+    client_connection(inout routes, node, open);
+}
+
+pub fn routes_partitions(in routes: Client, in topic: Slice[u8]) -> u64 {
+    client_partitions(in routes, in topic)
+}
+
+pub fn routes_leader(in routes: Client, in topic: Slice[u8], partition: i64) -> Option[i64] {
+    client_leader(in routes, in topic, partition)
+}
+
+pub fn routes_retry(
+    inout routes: Client,
+    io: bool,
+    code: i64,
+    expired: bool,
+    previous: u64
+) -> u64 {
+    client_retry(inout routes, io, code, expired, previous)
+}
+
+// poll with no descriptors sleeps on a monotonic timeout. A backoff must
+// leave time for another attempt. Propagate signals instead of spinning.
+fn retry_pause(start: u64, budget: u64, delay: u64) eff [Ffi[FluxTcp], Fail[ChannelError]] {
+    let elapsed = now_ms() -% start;
+    if elapsed >= budget || delay >= budget -% elapsed {
+        Fail::raise(ChannelError::ChannelTransport { error: SocketError::SocketTimeout });
+    }
+    let mut empty = TcpWait { fd: BORROWED, events: 0, returned: 0 };
+    let (ready, code) = FluxTcp::poll(inout empty, 0, wrapping_i32(delay));
+    if ready < 0 {
+        Fail::raise(transport(code));
+    }
+    if now_ms() -% start >= budget {
+        Fail::raise(ChannelError::ChannelTransport { error: SocketError::SocketTimeout });
+    }
+}
+
+pub fn channel_wait_leaders(
+    inout channel: Channel,
+    inout routes: Client,
+    in cid: Slice[u8],
+    in topic: Slice[u8],
+    expected: u64,
+    max_response: u64,
+    retry_ms: u64
+) eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        delay = handle Fail[KwErr] in {
+            let request = req_metadata(
+                METADATA_VERSION,
+                channel_next_id(in channel),
+                in cid,
+                in topic
+            );
+            let reply = channel_request(inout channel, in request.as_slice(), max_response);
+            let expired = now_ms() -% start >= retry_ms;
+            client_wait_leaders(
+                inout routes,
+                in topic,
+                in reply.as_slice(),
+                expected,
+                expired,
+                delay
+            )
+        } with {
+            return value => value,
+            raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+        };
+        if delay == 0 {
+            return;
+        }
+        retry_pause(start, retry_ms, delay);
+    }
+}
+
+pub fn channel_coordinator(
+    inout channel: Channel,
+    inout routes: Client,
+    in cid: Slice[u8],
+    in key: Slice[u8],
+    kind: i64,
+    max_response: u64,
+    retry_ms: u64
+) -> i64 eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        let result: Result[i64, KwErr] = handle Fail[KwErr] in {
+            let request = req_find_coordinator(
+                COORDINATOR_VERSION,
+                channel_next_id(in channel),
+                in cid,
+                in key,
+                kind
+            );
+            let reply = channel_request(inout channel, in request.as_slice(), max_response);
+            client_found(inout routes, kind, in key, in reply.as_slice())
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error),
+        };
+        match result {
+            Result::Ok(node) => {
+                return node;
+            },
+            Result::Err(error) => {
+                match error {
+                    KwErr::BrokerCode { code, at: _, len: _ } => {
+                        let expired = now_ms() -% start >= retry_ms;
+                        delay = client_retry(inout routes, false, code, expired, delay);
+                        if delay == 0 {
+                            Fail::raise(ChannelError::ChannelWire { error });
+                        }
+                    },
+                    _ => Fail::raise(ChannelError::ChannelWire { error }),
+                }
+            },
+        }
+        retry_pause(start, retry_ms, delay);
     }
 }
 
