@@ -67,7 +67,8 @@ use @vesper/front::parse::{
     BracketType, LINT_ALLOW, LINT_DENY, LINT_WARN, MUST_INSPECT, bracket_member_at, bracket_type_at,
     dyn_trait_start, value_type_arg, hard_depth, head_word, parse_surface_tokens,
     parse_template_tokens, parse_test_tokens, parse_tokens, sugar_operator_at, integer_word,
-    integer_wide, operand_end, mode_axis_bit_at, wrapping_place_at, wrapping_update_kind
+    integer_wide, operand_end, mode_axis_bit_at, wrapping_place_at, wrapping_update_kind,
+    token_index
 };
 use @vesper/front::lex::{lex_sugar_with_limits};
 use @vesper/front::tree::{NodeKind};
@@ -307,12 +308,7 @@ fn tend(in l: L, i: u64) -> u64 {
 
 // `Parser::index`.
 fn idx(in l: L, n: u64) -> u64 {
-    let j = wrapping_add(w(u32_at(in l.p.rank, l.pos)), n);
-    if j < l.p.sig.len() {
-        w(u32_at(in l.p.sig, j))
-    } else {
-        wrapping_sub(l.p.ntok, 1)
-    }
+    token_index(in l.p, l.pos, n)
 }
 
 pub fn kind(in l: L) -> u8 {
@@ -5974,9 +5970,22 @@ fn region(inout l: L) -> u32 {
     mk5(inout l, HANDLER_EXPR_KIND, start, end, eff_node, none(), none(), body, clauses)
 }
 
+const BIND_NONE: u8 = 0;
+const BIND_ASSIGNMENT: u8 = 1;
+const BIND_OR: u8 = 2;
+const BIND_AND: u8 = 3;
+const BIND_EQUALITY: u8 = 4;
+const BIND_COMPARISON: u8 = 5;
+const BIND_BIT_OR: u8 = 6;
+const BIND_BIT_XOR: u8 = 7;
+const BIND_BIT_AND: u8 = 8;
+const BIND_SHIFT: u8 = 9;
+const BIND_ADDITIVE: u8 = 10;
+const BIND_MULTIPLICATIVE: u8 = 11;
+
 // The binding power of the operator at the cursor (0 for none) and
 // whether it is an assignment.
-fn precedence(k: u8) -> (u8, bool) {
+fn lower_precedence(k: u8) -> (u8, bool) {
     if k == k_eq()
         || k == k_plus_eq()
         || k == k_minus_eq()
@@ -5990,15 +5999,15 @@ fn precedence(k: u8) -> (u8, bool) {
         || k == k_shr_eq()
         || wrapping_update_kind(k)
     {
-        (1, true)
+        (BIND_ASSIGNMENT, true)
     } else if k == k_or() {
-        (2, false)
+        (BIND_OR, false)
     } else if k == k_and() {
-        (3, false)
+        (BIND_AND, false)
     } else if k == k_eq_eq() || k == k_ne() {
-        (4, false)
+        (BIND_EQUALITY, false)
     } else if k == k_lt() || k == k_le() || k == k_gt() || k == k_ge() {
-        (5, false)
+        (BIND_COMPARISON, false)
     } else {
         precedence_bits(k)
     }
@@ -6006,13 +6015,13 @@ fn precedence(k: u8) -> (u8, bool) {
 
 fn precedence_bits(k: u8) -> (u8, bool) {
     if k == k_pipe() {
-        (6, false)
+        (BIND_BIT_OR, false)
     } else if k == k_caret() {
-        (7, false)
+        (BIND_BIT_XOR, false)
     } else if k == k_amp() {
-        (8, false)
+        (BIND_BIT_AND, false)
     } else if k == k_shl() || k == k_shr() || k == k_wrap_shl() || k == k_wrap_shr() {
-        (9, false)
+        (BIND_SHIFT, false)
     } else if k == k_plus()
         || k == k_minus()
         || k == k_wrap_add()
@@ -6020,16 +6029,16 @@ fn precedence_bits(k: u8) -> (u8, bool) {
         || k == k_sat_add()
         || k == k_sat_sub()
     {
-        (10, false)
+        (BIND_ADDITIVE, false)
     } else if k == k_star()
         || k == k_slash()
         || k == k_percent()
         || k == k_wrap_mul()
         || k == k_sat_mul()
     {
-        (11, false)
+        (BIND_MULTIPLICATIVE, false)
     } else {
-        (0, false)
+        (BIND_NONE, false)
     }
 }
 
@@ -6039,6 +6048,49 @@ const CAST_PRECEDENCE: u8 = 23;
 const OPTION_PRECEDENCE: u8 = 3;
 // Match the CST parser so an unparenthesized `|` starts the row tail.
 const EFFECT_GRADE_PRECEDENCE: u8 = 14;
+
+// Preserve the binding powers of surface and core operators, including
+// the right-associative option operators and assignment expressions.
+copy struct BinaryStep {
+    enabled: bool,
+    cast: bool,
+    option_operator: bool,
+    wrapping: bool,
+    assignment: bool,
+    right_expr: bool,
+    next_min: u8,
+    node_kind: u8
+}
+
+const PRECEDENCE_SCALE: u64 = 2;
+
+fn binary_step(k: u8, custom: u64, min: u8) -> BinaryStep {
+    let option_operator = k == k_coalesce() || k == k_require_some();
+    let cast = k == k_cast_widen()
+        || k == k_cast_wrap()
+        || k == k_cast_check()
+        || k == k_cast_saturating();
+    let (core, right) = lower_precedence(k);
+    let prec: u8 = if custom != 0 {
+        wrapping_u8(custom)
+    } else if cast {
+        CAST_PRECEDENCE
+    } else if option_operator {
+        OPTION_PRECEDENCE
+    } else {
+        wrapping_u8(widen_u64(core) *% PRECEDENCE_SCALE)
+    };
+    BinaryStep {
+        enabled: prec != 0 && prec >= min,
+        cast: cast,
+        option_operator: option_operator,
+        wrapping: custom == 0 && wrapping_update_kind(k),
+        assignment: custom == 0 && k == k_eq(),
+        right_expr: right && custom == 0,
+        next_min: if option_operator { prec } else { prec +% 1 },
+        node_kind: if right { EX_ASSIGN } else { EX_BINARY }
+    }
+}
 
 fn binary(inout l: L, min: u8) -> u32 {
     let k = kind(in l);
@@ -6077,25 +6129,11 @@ fn binary(inout l: L, min: u8) -> u32 {
             (0, 0)
         };
         let k = kind(in l);
-        let option_operator = k == k_coalesce() || k == k_require_some();
-        let cast = k == k_cast_widen()
-            || k == k_cast_wrap()
-            || k == k_cast_check()
-            || k == k_cast_saturating();
-        let (core, right) = precedence(k);
-        let prec: u8 = if custom != 0 {
-            wrapping_u8(custom)
-        } else if cast {
-            CAST_PRECEDENCE
-        } else if option_operator {
-            OPTION_PRECEDENCE
-        } else {
-            wrapping_u8(wrapping_mul(widen_u64(core), 2))
-        };
-        if prec == 0 || prec < min {
+        let step = binary_step(k, custom, min);
+        if !step.enabled {
             break;
         }
-        if cast {
+        if step.cast {
             bump(inout l);
             // `Parser::binary`: an invalid target is skipped when it is a name and
             // the cast falls back to `i64`.
@@ -6127,8 +6165,7 @@ fn binary(inout l: L, min: u8) -> u32 {
         }
         let operator_start = cur_start(in l);
         let operator_end = tend(in l, idx(in l, 0));
-        let wrapping = custom == 0
-            && wrapping_update_kind(k)
+        let wrapping = step.wrapping
             && wrapping_place_at(in l.p, idx(in l, 0), espan_start(in l, lhs));
         let op = if custom != 0 {
             // `consume_sugar_operator`: the operator's text.
@@ -6145,23 +6182,21 @@ fn binary(inout l: L, min: u8) -> u32 {
             let oi = bump(inout l);
             tok_name(inout l, oi)
         };
-        let rhs = if right && custom == 0 {
+        let rhs = if step.right_expr {
             expr(inout l)
-        } else if option_operator {
-            binary(inout l, prec)
         } else {
-            binary(inout l, wrapping_add(prec, 1))
+            binary(inout l, step.next_min)
         };
         let s = espan_start(in l, lhs);
         let e = espan_end(in l, rhs);
-        lhs = if option_operator {
+        lhs = if step.option_operator {
             option_fallback(inout l, lhs, rhs, operator_start, operator_end, k == k_require_some())
         } else if wrapping {
             wrapping_update(inout l, lhs, rhs, k)
-        } else if k == k_eq() && custom == 0 {
+        } else if step.assignment {
             assignment(inout l, lhs, rhs, op, operator_start, operator_end)
         } else {
-            mk(inout l, if right { 12 } else { 11 }, s, e, op, lhs, rhs)
+            mk(inout l, step.node_kind, s, e, op, lhs, rhs)
         };
     }
     lhs
@@ -7479,6 +7514,50 @@ test {
             && operator_occurrences(in repeated, in "+%", 2)
             && operator_occurrences(in plain, in "<=", 0)
             && operator_occurrences(in plain, in "+%", 0)
+    }
+
+    // @case compare_equal(k_le(), 10, 11, true)
+    // @case compare_tighter(k_le(), 11, 11, false)
+    // @case sum_equal(k_wrap_add(), 20, 21, true)
+    // @case sum_tighter(k_wrap_add(), 21, 21, false)
+    // @case sum_inside_compare(k_wrap_add(), 11, 21, true)
+    fn test_binary_step(kind: u8, min: u8, expected_rhs: u8, enabled: bool) -> bool {
+        let step = binary_step(kind, 0, min);
+        step.enabled == enabled
+            && step.next_min == expected_rhs
+            && step.node_kind == EX_BINARY
+            && !step.right_expr
+            && !step.cast
+            && !step.wrapping
+            && !step.option_operator
+            && !step.assignment
+    }
+
+    fn nested_operator(in source: Str, in outer: Str, in inner: Str, left: bool) -> bool {
+        let l = lower_source(in source);
+        if !l.p.d.code.is_empty() || l.desync != 0 {
+            return false;
+        }
+        let mut i = l.ast.exprs.len();
+        while i > 0 {
+            i = i -% 1;
+            let node = expr_at(in l.ast, n32(i));
+            if node.kind == EX_BINARY {
+                let child = expr_at(in l.ast, if left { node.b } else { node.c });
+                return l.ast.names.symbol_eq(symbol_from_id(node.a), in outer)
+                    && child.kind == EX_BINARY
+                    && l.ast.names.symbol_eq(symbol_from_id(child.a), in inner);
+            }
+        }
+        false
+    }
+
+    fn test_binary_grouping() -> bool {
+        nested_operator(in "fn f() { x +% y /* café */ <= z }", in "<=", in "+%", true)
+            && nested_operator(in "fn f() { x <= y +% z }", in "<=", in "+%", false)
+            && nested_operator(in "fn f() { x +% y +% z }", in "+%", in "+%", true)
+            && nested_operator(in "fn f() { x +% (y +% z) }", in "+%", in "+%", false)
+            && !nested_operator(in "fn f() { x +%= y }", in "+%", in "+%", true)
     }
 
     fn call_shape(in source: Str, expected: u8, type_count: u64) -> bool {
