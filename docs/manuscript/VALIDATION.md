@@ -798,6 +798,43 @@ with only `propext` and `Quot.sound`. This verifies the generated
 exchange loops for arbitrary inputs and rounds. It leaves the enclosing
 Loom sorting and diagnostic coverage proof open.
 
+## Chapter 1 Loom universe initialization (#7802)
+
+**Owner review required** for the Typst changes. `initialize_universes`
+groups the five adjacent operations before root processing in `solve`.
+The extractor checks their order, mode flags, count assignments and
+the call after both destination lists are cleared. Negative controls
+remove a marking pass or the enclosing invocation.
+
+`prepare_indices` follows the emitted entry, executable loop blocks and
+fuel companions through marking, numbering and row initialization.
+It assumes arrays sized to the string count, clear marks, empty
+destination lists, valid packed ID intervals returned by the record
+readers and in-range feature names. The traversals include selected
+manifest defaults and ceilings, dependency requests and effects,
+feature names, subfeatures and effects, and root requests. A feature
+or capability appears in its column list exactly when its in-range
+ID occurs in the corresponding traversal. `prepared_root` and
+`prepared_default` establish request preconditions for live packages
+and representable feature matrices. `prepared_scratch` proves the marks
+are clear and the capability count agrees with the column list.
+The existing snapshot proof now uses a separate `sorted_frame` lemma
+for the expanded record projection.
+
+This does not establish the validity of input table offsets, the chosen
+versions or package mappings, the later feature fixed point, diagnostic
+ordering or native execution. The worklist verification commands below
+with the same Stage 2 CLI produced identical optimized and unoptimized
+extraction with module SHA-256
+`f6ac1119455fcfa8d87a60a8a452b0b70df86dc1b0b51fc8779fba71fce984cc`.
+Lean compiled without warnings and registered replay verified 329 roots
+with required dependencies and only `propext`, `Classical.choice` and
+`Quot.sound`. Formatting and package checking passed. Lint found no
+diagnostics with partial graph coverage. The standalone probe returned
+0 across 24 lifted test bodies, including nonzero selection and root
+offsets, repeated intervals, excluded records, both numbering modes,
+matrix dimensions, mark reuse and empty selections.
+
 ## Chapter 1 Loom dense numbering (#7802)
 
 **Owner review required** for the Typst changes. Extraction now includes
@@ -4038,7 +4075,7 @@ are filters for the Cargo commands below.
 | 20 | Fiber and driver state | `callee_saved_registers_survive_interleaved_switches`, `kernel_cancellation_during_io_on_every_host_driver` |
 | 21 | Prediction tables | `bracket_predictions_agree_with_the_parser`, `prediction_replay_rejects_missing_closure_facts` |
 | 22 | Macro limits | `quotation_bindings_and_runtime_caps_limit_cached_and_fresh_runs`, `a_nested_component_cannot_widen_an_ancestor_mount_grant` |
-| 23 | Loom and export transport | `LoomCorrespondence.checked_complete`, `initial_rows`, `dense_indices`, `numbered_features`, `test_dense_indices`, `root_request`, `default_request`, `test_request_features`, `test_initialize_rows`, `checked_foreign`, `foreign_exact`, `test_foreign_head`, `test_foreign_warning`, `test_complete_snapshot`, `test_snapshot_ranges`, `test_sorted_snapshot`, `test_final_reports`, `test_index_order_and_reuse`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
+| 23 | Loom and export transport | `LoomCorrespondence.checked_complete`, `initial_rows`, `prepare_indices`, `prepared_root`, `prepared_default`, `test_initialize_universes`, `dense_indices`, `numbered_features`, `test_dense_indices`, `root_request`, `default_request`, `test_request_features`, `test_initialize_rows`, `checked_foreign`, `foreign_exact`, `test_foreign_head`, `test_foreign_warning`, `test_complete_snapshot`, `test_snapshot_ranges`, `test_sorted_snapshot`, `test_final_reports`, `test_index_order_and_reuse`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
 | 24 | Compiler correspondence | The fixed point, export image checks, negative controls and chapter dependency replay are described below. |
 | 25 | WAL executable | The first and final compiler generations reproduced the same program. Its entry passed all seven cases. |
 | 26 | Unwind diagnostic | `chapter_one_wal_exits_preserve_ownership`, `result_propagation_stops_at_the_matching_handler` |

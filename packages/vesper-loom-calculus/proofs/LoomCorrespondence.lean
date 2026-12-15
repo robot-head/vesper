@@ -6020,18 +6020,27 @@ end
 section
 
 
+theorem sorted_frame {b l sorted : L}
+    (view : stable (dataView l) = stable (dataView b))
+    (frame : sortView sorted = sortView l) :
+    stable (dataView sorted) =
+      stable (dataView { b with idx := sorted.idx, tmp := sorted.tmp, dtmp := sorted.dtmp }) := by
+  let align := fun t : L => { t with idx := sorted.idx, tmp := sorted.tmp, dtmp := sorted.dtmp }
+  have dropped (t : L) : align (stable (dataView (sortView t))) = align (stable (dataView t)) := by
+    cases t
+    rfl
+  have same := congrArg (fun t => align (stable (dataView t))) frame
+  rw [dropped, dropped, view] at same
+  exact same
+
 theorem sorted_snapshot {b l sorted out : L} {da dn : UInt64}
     (view : stable (dataView l) = stable (dataView b))
     (rows : ∀ p c, row b l p c ↔ Uses (declarationGraph b) p c)
     (display : Display l da dn sorted)
     (copied : snapshotRows sorted out da dn) : exactSnapshot b out := by
   let base := { b with idx := sorted.idx, tmp := sorted.tmp, dtmp := sorted.dtmp }
-  have aligned : stable (dataView sorted) = stable (dataView base) := by
-    let align := fun t : L => { t with idx := sorted.idx, tmp := sorted.tmp, dtmp := sorted.dtmp }
-    change align (stable (dataView (sortView sorted))) = align (stable (dataView b))
-    rw [display.frame]
-    change align (stable (dataView l)) = _
-    rw [← view]
+  have aligned : stable (dataView sorted) = stable (dataView base) :=
+    sorted_frame view display.frame
   have exactRows : ∀ p c, row base sorted p c ↔ Uses (declarationGraph base) p c := by
     intro p c
     change row b (sortView sorted) p c ↔ Uses (declarationGraph b) p c
@@ -6829,6 +6838,694 @@ theorem numbered_features (ok : Numbered b false b.k n l)
     unfold seen at mem
     rw [ids] at mem
     exact numbered_target ok (targets d mem) (marked d mem)
+
+end
+
+section
+
+
+-- The universe builder unions packed intervals into the existing
+-- marks, including overlaps within and between successive calls.
+def markRangeLoop : Nat → UInt64 → UInt64 → UInt64 → L → Unit × L
+  | 0 => fun _ _ _ _ => default
+  | f + 1 => openw1 (markRangeLoop f)
+
+def rangeCode (f : Nat) := openw (markRangeLoop f)
+
+abbrev rangeStepCost : Nat := 3
+abbrev rangeEndCost : Nat := 2
+abbrev rangeEntryCost : Nat := 2
+
+variable {b : L} {x : Span} {bits : Array Bool} {i : UInt64} {P : UInt64 → Prop}
+
+theorem range_next (valid : ValidSpan b x) (lt : i < x.count)
+    (old : Represents b bits (fun d => P d ∨ seen b x i d)) :
+    Represents b (write b x bits i true) (fun d => P d ∨ seen b x (i + 1) d) := by
+  refine ⟨(set_size _ _ _).trans old.1, fun d => ?_⟩
+  dsimp only
+  rw [write, set_read _ _ _ _ (span_bit valid lt old.1), span_next valid lt]
+  split
+  · rename_i eq
+    exact ⟨fun _ => Or.inr (Or.inr eq), fun _ => rfl⟩
+  · rename_i ne
+    simp only [old.2, ne, or_false]
+
+theorem mark_range_loop {i : UInt64} {bits : Array Bool} (valid : ValidSpan b x) (le : i.toNat ≤ x.count.toNat)
+    (old : Represents b bits (fun d => P d ∨ seen b x i d)) :
+    ∃ out, Represents b out (fun d => P d ∨ member b x d) ∧
+      Both (fun f => markRangeLoop f i x.count x.start { b with marks := bits })
+        (fun f => «$block_mark_range_1$fuel» f i x.count x.start { b with marks := bits })
+        ((), { b with marks := out }) := by
+  by_cases lt : i < x.count
+  · have before : i.toNat < x.count.toNat := lt
+    have step := successor lt
+    obtain ⟨out, done, ⟨k, run⟩, j, check⟩ :=
+      mark_range_loop valid (i := i + 1) (by omega) (range_next valid lt old)
+    refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, j + rangeStepCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, markRangeLoop]
+      simp only [openw1, decide_eq_true lt]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_mark_range_1$fuel», «$block_mark_range_2$fuel», «$block_mark_range_4$fuel»,
+        decide_eq_true lt]
+      exact check f
+  · have eq := UInt64.toNat_inj.mp (Nat.le_antisymm le (Nat.le_of_not_lt lt))
+    subst i
+    refine ⟨bits, old, ⟨1, fun f => ?_⟩, rangeEndCost, fun f => ?_⟩
+    · rw [markRangeLoop]
+      simp only [openw1, decide_eq_false lt]
+      rfl
+    · simp only [«$block_mark_range_1$fuel», «$block_mark_range_3$fuel», decide_eq_false lt]
+      rfl
+termination_by x.count.toNat - i.toNat
+decreasing_by omega
+
+theorem range_union (valid : ValidSpan b x) (old : Represents b bits P) :
+    ∃ out, Represents b out (fun d => P d ∨ member b x d) ∧
+      Both (fun f => rangeCode f { b with marks := bits } x.start x.count)
+        (fun f => «mark_range$fuel» f { b with marks := bits } x.start x.count)
+        ((), { b with marks := out }) := by
+  have start : Represents b bits (fun d => P d ∨ seen b x 0 d) :=
+    ⟨old.1, fun d => by simp [seen, old.2]⟩
+  obtain ⟨out, done, ⟨k, run⟩, j, check⟩ := mark_range_loop valid (by simp) start
+  refine ⟨out, done, ⟨k, fun f => run f⟩, j + rangeEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  simp only [«mark_range$fuel», «$block_mark_range_0$fuel»]
+  exact check f
+
+end
+
+section
+
+
+def rootMarks : Nat → UInt64 → UInt64 → L → Unit × L
+  | 0 => fun _ _ _ => default
+  | f + 1 => openM25 (rangeCode f) (rootMarks f) openM24
+
+mutual
+  def selectionMarks : Nat → UInt64 → UInt64 → Bool → L → Unit × L
+    | 0 => fun _ _ _ _ => default
+    | f + 1 => openM1 (rangeCode f) (depMarks f) (rootMarks f) openM24
+
+  def depMarks : Nat → UInt64 → UInt64 → UInt64 → UInt64 → Man → Bool → L → Unit × L
+    | 0 => fun _ _ _ _ _ _ _ => default
+    | f + 1 => openM7 (rangeCode f) (depMarks f) (featMarks f)
+
+  def featMarks : Nat → UInt64 → UInt64 → UInt64 → UInt64 → Man → Bool → L → Unit × L
+    | 0 => fun _ _ _ _ _ _ _ => default
+    | f + 1 => openM14 (rangeCode f) (featMarks f) (selectionMarks f)
+end
+
+def universeCode (f : Nat) := openM (selectionMarks f)
+
+abbrev IdFamily := UInt64 → UInt64 → Prop
+
+def gathered (R : IdFamily) (i d : UInt64) := ∃ j, j < i ∧ R j d
+
+variable {b : L} {bits : Array Bool} {i n : UInt64} {P : UInt64 → Prop} {R : IdFamily}
+
+theorem gathered_zero (old : Represents b bits P) (R : IdFamily) :
+    Represents b bits (fun d => P d ∨ gathered R 0 d) :=
+  ⟨old.1, fun d => by simp [gathered, old.2]⟩
+
+theorem gathered_next (lt : i < n)
+    (old : Represents b bits (fun d => (P d ∨ gathered R i d) ∨ R i d)) :
+    Represents b bits (fun d => P d ∨ gathered R (i + 1) d) := by
+  have step := successor lt
+  refine ⟨old.1, fun d => ?_⟩
+  rw [old.2]
+  simp only [or_assoc]
+  apply or_congr_right
+  constructor
+  · rintro (⟨j, before, hit⟩ | hit)
+    · exact ⟨j, UInt64.lt_iff_toNat_lt.mpr (by have : j.toNat < i.toNat := before; omega), hit⟩
+    · exact ⟨i, UInt64.lt_iff_toNat_lt.mpr (by omega), hit⟩
+  · rintro ⟨j, before, hit⟩
+    by_cases eq : j = i
+    · exact Or.inr (eq ▸ hit)
+    · have ne : j.toNat ≠ i.toNat := mt UInt64.toNat_inj.mp eq
+      exact Or.inl ⟨j, UInt64.lt_iff_toNat_lt.mpr (by have : j.toNat < (i + 1).toNat := before; omega), hit⟩
+
+def rootInterval (b : L) (i : UInt64) := rootSpan (root b (add b.root_at i))
+
+def rootIds (b : L) : IdFamily := fun i => member b (rootInterval b i)
+
+end
+
+section
+
+
+abbrev rootMarkCost : Nat := 3
+abbrev rootRangeOffset : Nat := 1
+
+theorem root_marks {b : L} {P : UInt64 → Prop} {bits : Array Bool} {i : UInt64}
+    (valid : ∀ j, j < b.root_n → ValidSpan b (rootInterval b j)) (le : i.toNat ≤ b.root_n.toNat)
+    (old : Represents b bits (fun d => P d ∨ gathered (rootIds b) i d)) :
+    ∃ out, Represents b out (fun d => P d ∨ gathered (rootIds b) b.root_n d) ∧
+      Both (fun f => rootMarks f i b.root_n { b with marks := bits })
+        (fun f => «$block_mark_universe_25$fuel» f i b.root_n { b with marks := bits })
+        ((), { b with marks := out }) := by
+  by_cases lt : i < b.root_n
+  · have before : i.toNat < b.root_n.toNat := lt
+    have step := successor lt
+    obtain ⟨mid, marked, ran⟩ := range_union (valid i lt) old
+    obtain ⟨out, done, rest⟩ :=
+      root_marks valid (P := P) (i := i + 1) (by omega) (gathered_next (R := rootIds b) lt marked)
+    obtain ⟨a, ar, ac⟩ := ran.bound
+    obtain ⟨c, cr, cc⟩ := rest.bound
+    let k := a + c
+    let z := { b with marks := bits }
+    let r := root z (add b.root_at i)
+    refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + rootMarkCost, fun f => ?_⟩
+    · have run := ar (f + k) (by unfold k; omega)
+      change rangeCode (f + k) z r.feat_at r.feat_n = _ at run
+      simp only [z, r] at run
+      rw [← Nat.add_assoc, rootMarks]
+      simp only [openM25, decide_eq_true lt, run]
+      exact cr (f + k) (by unfold k; omega)
+    · have check := ac (f + k + rootRangeOffset) (by unfold k; omega)
+      change «mark_range$fuel» (m := Option) (f + k + rootRangeOffset) z r.feat_at r.feat_n = _ at check
+      simp only [z, r, rootRangeOffset] at check
+      rw [← Nat.add_assoc]
+      simp only [«$block_mark_universe_25$fuel», «$block_mark_universe_26$fuel»,
+        «$block_mark_universe_28$fuel», decide_eq_true lt, Bind.bind, Option.bind, check]
+      exact cc (f + k) (by unfold k; omega)
+  · have eq := UInt64.toNat_inj.mp (Nat.le_antisymm le (Nat.le_of_not_lt lt))
+    subst i
+    refine ⟨bits, old, ⟨1, fun f => ?_⟩, rootMarkCost, fun f => ?_⟩
+    · rw [rootMarks]
+      simp only [openM25, decide_eq_false lt]
+      rfl
+    · simp only [«$block_mark_universe_25$fuel», «$block_mark_universe_27$fuel»,
+        «$block_mark_universe_24$fuel», decide_eq_false lt]
+      rfl
+termination_by b.root_n.toNat - i.toNat
+decreasing_by omega
+
+end
+
+section
+
+
+def featInterval (caps : Bool) (f : Feat) : Span :=
+  if caps then ⟨f.eff_at, f.eff_n⟩ else ⟨f.sub_at, f.sub_n⟩
+
+def featureIds (b : L) (caps : Bool) (m : Man) : IdFamily := fun j d =>
+  let f := feat b (add m.feat_at j)
+  (caps = false ∧ f.name = d) ∨ member b (featInterval caps f) d
+
+def depInterval (caps : Bool) (d : Dep) : Span :=
+  if caps then budgetSpan d else ⟨d.feat_at, d.feat_n⟩
+
+def dependencyIds (b : L) (caps : Bool) (m : Man) : IdFamily := fun j =>
+  member b (depInterval caps (dep b (add m.dep_at j)))
+
+def manifestInterval (caps : Bool) (m : Man) :=
+  if caps then ceilingSpan m else defaultSpan m
+
+def manifestIds (b : L) (caps : Bool) : IdFamily := fun i d =>
+  let m := man b (add b.sel_at i)
+  member b (manifestInterval caps m) d ∨ gathered (dependencyIds b caps m) m.dep_n d ∨
+    gathered (featureIds b caps m) m.feat_n d
+
+structure MarkInputs (b : L) (caps : Bool) (m : Man) : Prop where
+  own : ValidSpan b (manifestInterval caps m)
+  dependencies : ∀ j, j < m.dep_n → ValidSpan b (depInterval caps (dep b (add m.dep_at j)))
+  features : ∀ j, j < m.feat_n →
+    let f := feat b (add m.feat_at j)
+    ValidSpan b (featInterval caps f) ∧ (caps = false → f.name.toNat < b.marks.size)
+
+def withFeature (caps : Bool) (bits : Array Bool) (f : Feat) :=
+  if caps then bits else (setb bits f.name true).2
+
+variable {b : L} {bits : Array Bool} {P : UInt64 → Prop} {caps : Bool} {m : Man} {j : UInt64}
+
+theorem with_feature (f : Feat) (fits : caps = false → f.name.toNat < b.marks.size)
+    (old : Represents b bits P) :
+    Represents b (withFeature caps bits f) (fun d => P d ∨ (caps = false ∧ f.name = d)) := by
+  cases caps
+  · refine ⟨(set_size _ _ _).trans old.1, fun d => ?_⟩
+    have inside : f.name.toNat < bits.size := by rw [old.1]; exact fits rfl
+    simp only [withFeature, Bool.false_eq_true, ↓reduceIte, set_read _ _ _ _ inside, true_and]
+    split
+    · rename_i eq
+      simp [eq]
+    · rename_i ne
+      simp [ne, old.2]
+  · simpa [withFeature] using old
+
+theorem feature_union (valid : MarkInputs b caps m) (lt : j < m.feat_n)
+    (old : Represents b bits P) :
+    let f := feat b (add m.feat_at j)
+    let x := featInterval caps f
+    let l := { b with marks := withFeature caps bits f }
+    ∃ out, Represents b out (fun d => P d ∨ featureIds b caps m j d) ∧
+      Both (fun k => rangeCode k l x.start x.count) (fun k => «mark_range$fuel» k l x.start x.count)
+        ((), { b with marks := out }) := by
+  obtain ⟨span, name⟩ := valid.features j lt
+  obtain ⟨out, after, run⟩ := range_union span (with_feature _ name old)
+  refine ⟨out, ⟨after.1, fun d => ?_⟩, run⟩
+  simpa only [featureIds, or_assoc] using after.2 d
+
+theorem feat_marks_read (b : L) (bits : Array Bool) (i : UInt64) :
+    feat { b with marks := bits } i = feat b i := rfl
+
+end
+
+section
+
+
+def markResult (b : L) (Q : UInt64 → Prop) (run : Nat → Unit × L) (check : Nat → Option (Unit × L)) :=
+  ∃ out, Represents b out Q ∧ Both run check ((), { b with marks := out })
+
+def selectionResult (b : L) (Q : UInt64 → Prop) (caps : Bool) (i : UInt64) (bits : Array Bool) :=
+  markResult b Q (fun f => selectionMarks f i b.sel_n caps { b with marks := bits })
+    (fun f => «$block_mark_universe_1$fuel» f i b.sel_n caps { b with marks := bits })
+
+def featureResult (b : L) (Q : UInt64 → Prop) (caps : Bool) (m : Man) (i j : UInt64)
+    (bits : Array Bool) :=
+  markResult b Q (fun f => featMarks f i b.sel_n j m.feat_n m caps { b with marks := bits })
+    (fun f => «$block_mark_universe_14$fuel» f i b.sel_n j m.feat_n m caps { b with marks := bits })
+
+abbrev featureMarkCost : Nat := 5
+abbrev featureRangeOffset : Nat := 2
+abbrev featureEndCost : Nat := 3
+
+variable {b : L} {caps : Bool} {i : UInt64} {m : Man} {P Q : UInt64 → Prop}
+
+theorem feature_marks {bits : Array Bool} {j : UInt64}
+    (valid : MarkInputs b caps m) (le : j.toNat ≤ m.feat_n.toNat)
+    (old : Represents b bits (fun d => P d ∨ gathered (featureIds b caps m) j d))
+    (next : ∀ z, Represents b z (fun d => P d ∨ gathered (featureIds b caps m) m.feat_n d) →
+      selectionResult b Q caps (i + 1) z) :
+    featureResult b Q caps m i j bits := by
+  by_cases lt : j < m.feat_n
+  · have before : j.toNat < m.feat_n.toNat := lt
+    have step := successor lt
+    obtain ⟨mid, marked, ran⟩ := feature_union valid lt old
+    obtain ⟨out, done, rest⟩ :=
+      feature_marks valid (j := j + 1) (by omega) (gathered_next lt marked) next
+    obtain ⟨a, ar, ac⟩ := ran.bound
+    obtain ⟨c, cr, cc⟩ := rest.bound
+    let k := a + c
+    refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + featureMarkCost, fun f => ?_⟩
+    · have run := ar (f + k) (by unfold k; omega)
+      rw [← Nat.add_assoc, featMarks]
+      cases caps <;> simp only [withFeature, featInterval, Bool.false_eq_true, ↓reduceIte] at run <;>
+        simp only [openM14, decide_eq_true lt, feat_marks_read, run] <;>
+        exact cr (f + k) (by unfold k; omega)
+    · have check := ac (f + k + featureRangeOffset) (by unfold k; omega)
+      rw [← Nat.add_assoc]
+      cases caps
+      · simp only [withFeature, featInterval, Bool.false_eq_true, ↓reduceIte, featureRangeOffset] at check
+        simp only [«$block_mark_universe_14$fuel», «$block_mark_universe_15$fuel»,
+          «$block_mark_universe_18$fuel», «$block_mark_universe_19$fuel», «$block_mark_universe_20$fuel»,
+          decide_eq_true lt, Bind.bind, Option.bind, feat_marks_read, check]
+        exact cc (f + k) (by unfold k; omega)
+      · simp only [withFeature, featInterval, ↓reduceIte, featureRangeOffset] at check
+        simp only [«$block_mark_universe_14$fuel», «$block_mark_universe_15$fuel»,
+          «$block_mark_universe_17$fuel», «$block_mark_universe_19$fuel», «$block_mark_universe_20$fuel»,
+          decide_eq_true lt, Bind.bind, Option.bind, feat_marks_read, check]
+        exact cc (f + k) (by unfold k; omega)
+  · have eq := UInt64.toNat_inj.mp (Nat.le_antisymm le (Nat.le_of_not_lt lt))
+    subst j
+    obtain ⟨out, done, ⟨k, run⟩, h, check⟩ := next bits old
+    refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, h + featureEndCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, featMarks]
+      simp only [openM14, decide_eq_false lt]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_mark_universe_14$fuel», «$block_mark_universe_16$fuel»,
+        «$block_mark_universe_21$fuel», decide_eq_false lt]
+      exact check f
+termination_by m.feat_n.toNat - j.toNat
+decreasing_by omega
+
+end
+
+section
+
+
+theorem dep_marks_read (b : L) (bits : Array Bool) (i : UInt64) :
+    dep { b with marks := bits } i = dep b i := rfl
+
+def depResult (b : L) (Q : UInt64 → Prop) (caps : Bool) (m : Man) (i j : UInt64)
+    (bits : Array Bool) :=
+  markResult b Q (fun f => depMarks f i j m.dep_n b.sel_n m caps { b with marks := bits })
+    (fun f => «$block_mark_universe_7$fuel» f i j m.dep_n b.sel_n m caps { b with marks := bits })
+
+abbrev depMarkCost : Nat := 5
+abbrev depRangeOffset : Nat := 2
+abbrev depEndCost : Nat := 2
+
+variable {b : L} {caps : Bool} {i : UInt64} {m : Man} {P Q : UInt64 → Prop}
+
+theorem dependency_marks {bits : Array Bool} {j : UInt64}
+    (valid : MarkInputs b caps m) (le : j.toNat ≤ m.dep_n.toNat)
+    (old : Represents b bits (fun d => P d ∨ gathered (dependencyIds b caps m) j d))
+    (next : ∀ z, Represents b z (fun d => P d ∨ gathered (dependencyIds b caps m) m.dep_n d) →
+      featureResult b Q caps m i 0 z) :
+    depResult b Q caps m i j bits := by
+  by_cases lt : j < m.dep_n
+  · have before : j.toNat < m.dep_n.toNat := lt
+    have step := successor lt
+    obtain ⟨mid, marked, ran⟩ := range_union (valid.dependencies j lt) old
+    obtain ⟨out, done, rest⟩ :=
+      dependency_marks valid (j := j + 1) (by omega) (gathered_next (R := dependencyIds b caps m) lt marked) next
+    obtain ⟨a, ar, ac⟩ := ran.bound
+    obtain ⟨c, cr, cc⟩ := rest.bound
+    let k := a + c
+    refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + depMarkCost, fun f => ?_⟩
+    · have run := ar (f + k) (by unfold k; omega)
+      rw [← Nat.add_assoc, depMarks]
+      cases caps <;> simp only [depInterval, budgetSpan, Bool.false_eq_true, ↓reduceIte] at run <;>
+        simp only [openM7, decide_eq_true lt, dep_marks_read, run] <;>
+        exact cr (f + k) (by unfold k; omega)
+    · have check := ac (f + k + depRangeOffset) (by unfold k; omega)
+      rw [← Nat.add_assoc]
+      cases caps
+      · simp only [depInterval, Bool.false_eq_true, ↓reduceIte, depRangeOffset] at check
+        simp only [«$block_mark_universe_7$fuel», «$block_mark_universe_8$fuel»,
+          «$block_mark_universe_11$fuel», «$block_mark_universe_12$fuel», «$block_mark_universe_13$fuel»,
+          decide_eq_true lt, Bind.bind, Option.bind, dep_marks_read, check]
+        exact cc (f + k) (by unfold k; omega)
+      · simp only [depInterval, budgetSpan, ↓reduceIte, depRangeOffset] at check
+        simp only [«$block_mark_universe_7$fuel», «$block_mark_universe_8$fuel»,
+          «$block_mark_universe_10$fuel», «$block_mark_universe_12$fuel», «$block_mark_universe_13$fuel»,
+          decide_eq_true lt, Bind.bind, Option.bind, dep_marks_read, check]
+        exact cc (f + k) (by unfold k; omega)
+  · have eq := UInt64.toNat_inj.mp (Nat.le_antisymm le (Nat.le_of_not_lt lt))
+    subst j
+    obtain ⟨out, done, ⟨k, run⟩, h, check⟩ := next bits old
+    refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, h + depEndCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, depMarks]
+      simp only [openM7, decide_eq_false lt]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_mark_universe_7$fuel», «$block_mark_universe_9$fuel»,
+        decide_eq_false lt]
+      exact check f
+termination_by m.dep_n.toNat - j.toNat
+decreasing_by omega
+
+end
+
+section
+
+
+theorem man_marks_read (b : L) (bits : Array Bool) (i : UInt64) :
+    man { b with marks := bits } i = man b i := rfl
+
+abbrev manifestMarkCost : Nat := 4
+abbrev manifestRangeOffset : Nat := 1
+
+variable {b : L} {caps : Bool} {i : UInt64} {bits : Array Bool} {P Q : UInt64 → Prop}
+
+theorem manifest_marks (lt : i < b.sel_n)
+    (valid : MarkInputs b caps (man b (add b.sel_at i))) (old : Represents b bits P)
+    (next : ∀ z, Represents b z (fun d => P d ∨ manifestIds b caps i d) →
+      selectionResult b Q caps (i + 1) z) :
+    selectionResult b Q caps i bits := by
+  let m := man b (add b.sel_at i)
+  obtain ⟨mid, marked, ran⟩ := range_union valid.own old
+  have cont : depResult b Q caps m i 0 mid := by
+    apply dependency_marks valid (by simp) (gathered_zero marked _)
+    intro z depDone
+    apply feature_marks valid (by simp) (gathered_zero depDone _)
+    intro w featDone
+    apply next w
+    exact ⟨featDone.1, fun d => by simpa only [manifestIds, or_assoc] using featDone.2 d⟩
+  obtain ⟨out, done, rest⟩ := cont
+  obtain ⟨a, ar, ac⟩ := ran.bound
+  obtain ⟨c, cr, cc⟩ := rest.bound
+  let k := a + c
+  refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + manifestMarkCost, fun f => ?_⟩
+  · have run := ar (f + k) (by unfold k; omega)
+    rw [← Nat.add_assoc, selectionMarks]
+    cases caps <;> simp only [manifestInterval, ceilingSpan, defaultSpan, Bool.false_eq_true, ↓reduceIte] at run <;>
+      simp only [openM1, decide_eq_true lt, man_marks_read, run] <;>
+      exact cr (f + k) (by unfold k; omega)
+  · have check := ac (f + k + manifestRangeOffset) (by unfold k; omega)
+    rw [← Nat.add_assoc]
+    cases caps
+    · simp only [manifestInterval, defaultSpan, Bool.false_eq_true, ↓reduceIte, manifestRangeOffset] at check
+      simp only [«$block_mark_universe_1$fuel», «$block_mark_universe_2$fuel»,
+        «$block_mark_universe_5$fuel», «$block_mark_universe_6$fuel»,
+        decide_eq_true lt, Bind.bind, Option.bind, man_marks_read, check]
+      exact cc (f + k) (by unfold k; omega)
+    · simp only [manifestInterval, ceilingSpan, ↓reduceIte, manifestRangeOffset] at check
+      simp only [«$block_mark_universe_1$fuel», «$block_mark_universe_2$fuel»,
+        «$block_mark_universe_4$fuel», «$block_mark_universe_6$fuel»,
+        decide_eq_true lt, Bind.bind, Option.bind, man_marks_read, check]
+      exact cc (f + k) (by unfold k; omega)
+
+end
+
+section
+
+
+structure UniverseInputs (b : L) (caps : Bool) : Prop where
+  manifests : ∀ i, i < b.sel_n → MarkInputs b caps (man b (add b.sel_at i))
+  roots : caps = false → ∀ i, i < b.root_n → ValidSpan b (rootInterval b i)
+
+def universeIds (b : L) (caps : Bool) (d : UInt64) :=
+  gathered (manifestIds b caps) b.sel_n d ∨ (caps = false ∧ gathered (rootIds b) b.root_n d)
+
+abbrev selectionRootCost : Nat := 3
+abbrev selectionDoneCost : Nat := 4
+abbrev universeEntryCost : Nat := 2
+
+variable {b : L} {caps : Bool}
+
+theorem selection_end (valid : UniverseInputs b caps) {bits : Array Bool}
+    (old : Represents b bits (gathered (manifestIds b caps) b.sel_n)) :
+    selectionResult b (universeIds b caps) caps b.sel_n bits := by
+  have done : ¬ b.sel_n < b.sel_n := by simp
+  cases caps
+  · obtain ⟨out, marked, ⟨k, run⟩, h, check⟩ :=
+      root_marks (valid.roots rfl) (by simp) (gathered_zero old _)
+    refine ⟨out, ⟨marked.1, fun d => by simpa [universeIds] using marked.2 d⟩,
+      ⟨k + 1, fun f => ?_⟩, h + selectionRootCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, selectionMarks]
+      simp only [openM1, decide_eq_false done]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_mark_universe_1$fuel», «$block_mark_universe_3$fuel»,
+        «$block_mark_universe_22$fuel», decide_eq_false done]
+      exact check f
+  · refine ⟨bits, ⟨old.1, fun d => by simpa [universeIds] using old.2 d⟩,
+      ⟨1, fun f => ?_⟩, selectionDoneCost, fun f => ?_⟩
+    · rw [selectionMarks]
+      simp only [openM1, decide_eq_false done]
+      rfl
+    · simp only [«$block_mark_universe_1$fuel», «$block_mark_universe_3$fuel»,
+        «$block_mark_universe_23$fuel», «$block_mark_universe_24$fuel», decide_eq_false done]
+      rfl
+
+theorem selection_marks (valid : UniverseInputs b caps) {i : UInt64} {bits : Array Bool}
+    (le : i.toNat ≤ b.sel_n.toNat)
+    (old : Represents b bits (gathered (manifestIds b caps) i)) :
+    selectionResult b (universeIds b caps) caps i bits := by
+  by_cases lt : i < b.sel_n
+  · have before : i.toNat < b.sel_n.toNat := lt
+    have step := successor lt
+    apply manifest_marks lt (valid.manifests i lt) old
+    intro z now
+    have inc : Represents b z (fun d => (False ∨ gathered (manifestIds b caps) i d) ∨ manifestIds b caps i d) :=
+      ⟨now.1, fun d => by simpa using now.2 d⟩
+    have next := gathered_next lt inc
+    exact selection_marks valid (i := i + 1) (bits := z) (by omega)
+      ⟨next.1, fun d => by simpa using next.2 d⟩
+  · have eq := UInt64.toNat_inj.mp (Nat.le_antisymm le (Nat.le_of_not_lt lt))
+    subst i
+    exact selection_end valid old
+termination_by b.sel_n.toNat - i.toNat
+decreasing_by omega
+
+theorem universe_marks (valid : UniverseInputs b caps) (clean : ∀ d, sbool b.marks d = false) :
+    ∃ bits, Represents b bits (universeIds b caps) ∧
+      Both (fun f => universeCode f b caps) (fun f => «mark_universe$fuel» f b caps)
+        ((), { b with marks := bits }) := by
+  have start : Represents b b.marks (gathered (manifestIds b caps) 0) :=
+    ⟨rfl, fun d => by simp [gathered, clean]⟩
+  obtain ⟨bits, marked, ⟨k, run⟩, h, check⟩ := selection_marks valid (by simp) start
+  refine ⟨bits, marked, ⟨k, fun f => run f⟩, h + universeEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  simp only [«mark_universe$fuel», «$block_mark_universe_0$fuel»]
+  exact check f
+
+end
+
+section
+
+
+def capped (b l : L) (n : UInt64) := { b with nc := n, cmap := l.cmap, clist := l.clist }
+
+variable {b l : L} {n : UInt64}
+
+theorem capped_state {bits : Array Bool} (ok : Numbered { b with marks := bits } true b.k n l)
+    (size : b.marks.size = b.k.toNat) (clean : ∀ d, sbool b.marks d = false) :
+    { l with nc := n } = capped b l n := by
+  have same : l.marks = b.marks := by
+    apply Array.ext (ok.maskSize.trans size.symm)
+    intro k kl kb
+    have index : k.toUInt64.toNat = k :=
+      Nat.mod_eq_of_lt (Nat.lt_trans (Nat.lt_of_lt_of_eq kb size) (UInt64.toNat_lt b.k))
+    have pre := clean k.toUInt64
+    have post := numbered_cleared ok k.toUInt64
+    rw [bit_read, index, Array.getElem?_eq_getElem kb] at pre
+    rw [bit_read, index, Array.getElem?_eq_getElem kl] at post
+    exact post.trans pre.symm
+  have frame := congrArg (fun z => { z with nc := n, marks := l.marks, cmap := l.cmap, clist := l.clist }) ok.frame
+  exact frame.trans (congrArg (fun mask => { capped b l n with marks := mask }) same)
+
+theorem capped_span {x : Span} (valid : ValidSpan b x) (l : L) (n : UInt64) :
+    ValidSpan (capped b l n) x := ⟨valid.extent, valid.limit, valid.targets⟩
+
+theorem capped_inputs (valid : UniverseInputs b false) (l : L) (n : UInt64) :
+    UniverseInputs (capped b l n) false := by
+  refine ⟨fun i lt => ?_, fun off i lt => capped_span (valid.roots off i lt) l n⟩
+  have h := valid.manifests i lt
+  exact ⟨capped_span h.own l n, fun j lj => capped_span (h.dependencies j lj) l n,
+    fun j lj => ⟨capped_span (h.features j lj).1 l n, (h.features j lj).2⟩⟩
+
+end
+
+section
+
+
+def prepareCode (f : Nat) := openZ (universeCode f) (denseCode f) (runInitialize f)
+
+theorem prepare_both (b x c y l : L) (nc nf : UInt64)
+    (a : Both (fun f => universeCode f b true) (fun f => «mark_universe$fuel» f b true) ((), x))
+    (d : Both (fun f => denseCode f x true) (fun f => «dense$fuel» f x true) (nc, c))
+    (e : Both (fun f => universeCode f { c with nc := nc } false)
+      (fun f => «mark_universe$fuel» f { c with nc := nc } false) ((), y))
+    (g : Both (fun f => denseCode f y false) (fun f => «dense$fuel» f y false) (nf, l)) :
+    Both (fun f => prepareCode f b b.np) (fun f => «initialize_universes$fuel» f b b.np)
+      ((), initialized { l with nf := nf } b.np) := by
+  obtain ⟨i, ri, ci⟩ := a.bound
+  obtain ⟨j, rj, cj⟩ := d.bound
+  obtain ⟨m, rm, cm⟩ := e.bound
+  obtain ⟨n, rn, cn⟩ := g.bound
+  obtain ⟨p, rp, cp⟩ := (initialize_rows { l with nf := nf } b.np).bound
+  let k := i + j + m + n + p
+  refine ⟨⟨k, fun f => ?_⟩, k + 1, fun f => ?_⟩
+  · specialize ri (f + k) (by unfold k; omega)
+    specialize rj (f + k) (by unfold k; omega)
+    specialize rm (f + k) (by unfold k; omega)
+    specialize rn (f + k) (by unfold k; omega)
+    specialize rp (f + k) (by unfold k; omega)
+    simp only [prepareCode, openZ, ri, rj, rm, rn, rp]
+    rfl
+  · specialize ci (f + k) (by unfold k; omega)
+    specialize cj (f + k) (by unfold k; omega)
+    specialize cm (f + k) (by unfold k; omega)
+    specialize cn (f + k) (by unfold k; omega)
+    specialize cp (f + k) (by unfold k; omega)
+    rw [← Nat.add_assoc]
+    simp only [«initialize_universes$fuel», Bind.bind, Option.bind, ci, cj, cm, cn, cp]
+    rfl
+
+end
+
+section
+
+
+structure FreshIndices (b : L) : Prop where
+  clean : ∀ d, sbool b.marks d = false
+  mask : b.marks.size = b.k.toNat
+  caps : b.cmap.size = b.k.toNat
+  features : b.fmap.size = b.k.toNat
+  noCaps : b.clist = #[]
+  noFeatures : b.flist = #[]
+
+structure Prepared (b l : L) (nf : UInt64) where
+  capBits : Array Bool
+  featBits : Array Bool
+  c : L
+  nc : UInt64
+  capIds : Represents b capBits (universeIds b true)
+  caps : Numbered { b with marks := capBits } true b.k nc c
+  featIds : Represents b featBits (universeIds b false)
+  features : Numbered { capped b c nc with marks := featBits } false b.k nf l
+
+variable {b l : L} {nf : UInt64}
+
+theorem prepare_indices (fresh : FreshIndices b)
+    (caps : UniverseInputs b true) (features : UniverseInputs b false) :
+    ∃ l nf, Nonempty (Prepared b l nf) ∧
+      Both (fun f => prepareCode f b b.np) (fun f => «initialize_universes$fuel» f b b.np)
+        ((), initialized { l with nf := nf } b.np) := by
+  obtain ⟨capBits, capIds, a⟩ := universe_marks caps fresh.clean
+  obtain ⟨nc, c, numbered, d⟩ := dense_indices true { b with marks := capBits }
+    fresh.noCaps (capIds.1.trans fresh.mask) fresh.caps
+  have state := capped_state (b := b) numbered fresh.mask fresh.clean
+  obtain ⟨featBits, featIds, e⟩ := universe_marks (capped_inputs features c nc) fresh.clean
+  obtain ⟨nf, l, numberedF, g⟩ := dense_indices false { capped b c nc with marks := featBits }
+    fresh.noFeatures (featIds.1.trans fresh.mask) fresh.features
+  refine ⟨l, nf, ⟨⟨capBits, featBits, c, nc, capIds, numbered, featIds, numberedF⟩⟩, ?_⟩
+  apply prepare_both b _ c _ l nc nf a d _ g
+  rw [state]
+  exact e
+
+theorem prepared_span (h : Prepared b l nf) (size : b.marks.size = b.k.toNat)
+    {x : Span} (valid : ValidSpan b x) (marked : ∀ d, member b x d → universeIds b false d)
+    {p : UInt64} (inside : p < b.np) (fits : b.np.toNat * nf.toNat < UInt64.size) :
+    FeatureSpan (initialized { l with nf := nf } b.np) p x := by
+  let start := { capped b h.c h.nc with marks := h.featBits }
+  have packed : ValidSpan start x := by
+    refine ⟨valid.extent, valid.limit, fun d mem => ?_⟩
+    change d.toNat < h.featBits.size
+    rw [h.featIds.1]
+    exact valid.targets d mem
+  exact numbered_features h.features (h.featIds.1.trans size) packed
+    (fun d mem => (h.featIds.2 d).mpr (marked d mem)) inside fits
+
+theorem prepared_root (h : Prepared b l nf) (size : b.marks.size = b.k.toNat)
+    (valid : UniverseInputs b false) {i : UInt64} (lt : i < b.root_n)
+    {p : UInt64} (inside : p < b.np) (fits : b.np.toNat * nf.toNat < UInt64.size) :
+    FeatureSpan (initialized { l with nf := nf } b.np) p (rootInterval b i) :=
+  prepared_span h size (valid.roots rfl i lt)
+    (fun _ mem => Or.inr ⟨rfl, i, lt, mem⟩) inside fits
+
+theorem prepared_default (h : Prepared b l nf) (size : b.marks.size = b.k.toNat)
+    (valid : UniverseInputs b false) {i : UInt64} (lt : i < b.sel_n)
+    {p : UInt64} (inside : p < b.np) (fits : b.np.toNat * nf.toNat < UInt64.size) :
+    FeatureSpan (initialized { l with nf := nf } b.np) p (defaultSpan (man b (add b.sel_at i))) :=
+  prepared_span h size (valid.manifests i lt).own
+    (fun _ mem => Or.inl ⟨i, lt, Or.inl mem⟩) inside fits
+
+end
+
+section
+
+
+variable {b l : L} {nf : UInt64}
+
+theorem prepared_columns (h : Prepared b l nf) (d : UInt64) :
+    (d ∈ l.clist.toList ↔ d < b.k ∧ universeIds b true d) ∧
+    (d ∈ l.flist.toList ↔ d < b.k ∧ universeIds b false d) := by
+  have frame := congrArg L.clist h.features.frame
+  change l.clist = h.c.clist at frame
+  rw [frame]
+  constructor
+  · exact (numbered_member h.caps).trans (and_congr_right fun _ => h.capIds.2 d)
+  · exact (numbered_member h.features).trans (and_congr_right fun _ => h.featIds.2 d)
+
+theorem prepared_scratch (h : Prepared b l nf) :
+    Scratch (initialized { l with nf := nf } b.np) := by
+  have cols := congrArg L.clist h.features.frame
+  have count := congrArg L.nc h.features.frame
+  change l.clist = h.c.clist at cols
+  change l.nc = h.nc at count
+  refine ⟨numbered_cleared (l := l) h.features, ?_, ?_⟩
+  · change l.marks.size ≤ _
+    rw [h.features.maskSize]
+    exact Nat.le_of_lt (UInt64.toNat_lt b.k)
+  · change l.clist.size = l.nc.toNat
+    rw [cols, count]
+    exact h.caps.width
 
 end
 

@@ -3482,6 +3482,8 @@ pub fn audit_ddc_bootstrap_quorum(
 + *OIDC-Scoped Namespaces, Slopsquatting Quarantine, and Lila Quorum:* Unscoped names (`std/*`) belong solely to Vesper's standard platform; third-party packages require `@org/pkg` identities bound via keyless Sigstore OIDC to Rekor v2 transparency logs and TUF metadata. During `vesper add` (especially under `VESPER_AGENT_MODE=1`), Loom checks edit distance, namespace age, and trust cost, while binary cache artifacts require at least two independent `Lila` builder attestations matching the exact `BLAKE3` output digest.
 + *Content-Addressed Store (`~/.vesper/store/`) and Reflink Workspaces:* Source trees, `.vhir` interfaces, pre-saturated e-graph bundles, native `.o` archives, and `.olean` proof certificates are indexed by `BLAKE3(derivation_inputs)` and materialized into workspaces via OS copy-on-write reflinks (`clonefile` on APFS, `FICLONE` on XFS/Btrfs).
 
+The capability pass marks manifest ceilings, dependency effects and feature effects. The feature pass marks default requests, dependency requests, feature names, subfeatures and root requests. Given valid packed intervals, in-range feature names and fresh indices, `prepare_indices` verifies the generated initializer through both traversals and row setup.
+
 Loom assigns capability and feature columns separately. Each pass visits string IDs in increasing order, gives each marked ID the next column and clears that mark. `dense_indices` proves both passes for a fresh destination list and maps and marks of the declared size. `numbered_features` supplies the lookup guarantees for requests whose IDs were marked.
 
 Before processing roots, Loom clears both feature matrices, the required capability rows, the reachability and queue flags and the previous edge ranges. `LoomCorrespondence.initial_rows` establishes their initial values for representable dimensions. A selected root adds its requested features to the corresponding package row and enqueues that package. A visit adds the selected manifest’s default features to the same row. `root_request` and `default_request` verify these updates given valid packed intervals and dense feature indices.
@@ -15137,7 +15139,7 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The generated index loop covers the entire requested suffix. Its sorted and deduplicated output retains exactly the original diagnostic codes.],
   [#_evidence("LoomCorrespondence", "keep_diags", "commit_diags", "finish_both")],
   [Writing the snapshot preserves the diagnostic array. The emitted finish call passes the retained count into commit.],
-  [#_evidence("LoomCorrespondence", "no_codes", "empty_codes", "display_result", "sorted_snapshot", "checked_finish")],
+  [#_evidence("LoomCorrespondence", "no_codes", "empty_codes", "display_result", "sorted_frame", "sorted_snapshot", "checked_finish")],
   [A snapshot records a graph exactly when its input suffix and new reports are both empty. The visible range is free of escalation codes exactly when the earlier suffix was free of them and a checked solution exists.],
   [#_evidence("LoomCorrespondence", "complete_both", "checked_complete")],
   [The executable blocks and fuel companion of the generated post-selection entry agree on the full result, including the node requirements and diagnostic range.],
@@ -15159,6 +15161,16 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [With matching array lengths and an empty destination list, the generated loop terminates, clears the marks and assigns consecutive columns in either mode. Forward and reverse lookups agree.],
   [#_evidence("LoomCorrespondence", "numbered_caps", "numbered_features")],
   [The capability pass leaves clean scratch space. After row initialization each valid packed feature interval with marked targets satisfies the request preconditions for an existing package and representable dimensions.],
+  [#_evidence("LoomCorrespondence", "range_next", "mark_range_loop", "range_union", "gathered_zero", "gathered_next")],
+  [The emitted range loop adds the IDs of a valid interval to existing marks. Each traversal prefix includes exactly the IDs of records visited so far.],
+  [#_evidence("LoomCorrespondence", "with_feature", "feature_union", "feat_marks_read", "feature_marks", "dep_marks_read", "dependency_marks")],
+  [Feature names and subfeatures belong to the feature pass. Feature and dependency effects belong to the capability pass. Dependency feature requests belong to the feature pass.],
+  [#_evidence("LoomCorrespondence", "man_marks_read", "manifest_marks", "root_marks", "selection_end", "selection_marks", "universe_marks")],
+  [For valid packed intervals and feature name indices the generated traversal adds manifest ceilings or default requests, includes dependencies and features and visits root requests only in the feature pass.],
+  [#_evidence("LoomCorrespondence", "capped_state", "capped_span", "capped_inputs", "prepare_both", "prepare_indices")],
+  [Given fresh indices and valid inputs, the generated initializer builds capability columns, reuses cleared marks for feature columns and initializes the rows.],
+  [#_evidence("LoomCorrespondence", "prepared_span", "prepared_root", "prepared_default", "prepared_columns", "prepared_scratch")],
+  [The columns contain exactly the in-range IDs from the corresponding traversal. Marks are clear. Root and default requests for live packages with representable feature matrices satisfy the lookup preconditions.],
   [#_evidence("Exchange", "steps", "exchange", "insufficient")],
   [The generated loops preserve sequence contents under reserve and exchange both arrays on each iteration, including disjoint fields of a shared record.],
   [#_evidence("ReleaseContract", "least_closed", "ceiling_exact", "upgrade_chain", "client_transport", "distinct_brand_rejected", "table_exact", "table_transport", "ordered_extension", "layout_bounds", "field_access")],
