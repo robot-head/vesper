@@ -67,3 +67,111 @@ pub fn new_order(
 ) -> bool {
     !prior(lower, upper) && yes(lower, upper) && no(lower, upper)
 }
+
+pub enum LoanStepKind: u8 {
+    Field = 0,
+    Interval = 1,
+    UnknownIndex = 2,
+    // A range whose bounds are not both literals; names shared between one
+    // range's end and another's start still prove the two disjoint (§13).
+    NamedInterval = 3,
+    Element = 4,
+}
+
+pub copy struct LoanStep {
+    kind: u8,
+    start: u64,
+    end: u64,
+    // A bound's binding index at loan creation, or a tagged constant symbol.
+    // Unstable or unresolved bounds are NONE64. Literal bounds use start/end.
+    start_name: u64,
+    end_name: u64,
+}
+
+pub enum Project: u8 {
+    Continue = 0,
+    Separate = 1,
+    Overlap = 2,
+}
+
+// Whether `first` ends where `second` starts or before: a shared bound name
+// (`s[lo..mid]` and `s[mid..hi]`) or literal bounds that are in order.
+fn named_ends_before(
+    in ordered: fn(u64, u64) -> bool,
+    first: LoanStep,
+    second: LoanStep,
+    absent: u64
+) -> bool {
+    if first.end != absent && second.start != absent {
+        return first.end <= second.start;
+    }
+    if first.end_name == absent || second.start_name == absent {
+        return false;
+    }
+    ordered(first.end_name, second.start_name)
+}
+
+// The same range: each bound is known (a literal or a name) and equal.
+fn same_named_interval(left: LoanStep, right: LoanStep, absent: u64) -> bool {
+    let known = (left.start != absent || left.start_name != absent)
+        && (left.end != absent || left.end_name != absent);
+    known
+        && left.start == right.start
+        && left.end == right.end
+        && left.start_name == right.start_name
+        && left.end_name == right.end_name
+}
+
+// Whether `step` is a slice interval, literal or with a named bound.
+fn is_range_step(step: LoanStep) -> bool {
+    step.kind == LoanStepKind::Element
+        || step.kind == LoanStepKind::Interval
+        || step.kind == LoanStepKind::NamedInterval
+}
+
+// Compare deeper projections only when the enclosing views have the
+// same origin. Two overlapping views may index the same byte at
+// different relative offsets.
+pub fn project(
+    in ordered: fn(u64, u64) -> bool,
+    left: LoanStep,
+    right: LoanStep,
+    absent: u64
+) -> u8 {
+    if left.kind == LoanStepKind::Field && right.kind == LoanStepKind::Field {
+        if left.start == right.start {
+            Project::Continue
+        } else {
+            Project::Separate
+        }
+    } else if !is_range_step(left) || !is_range_step(right) {
+        Project::Overlap
+    } else if named_ends_before(in ordered, left, right, absent)
+        || named_ends_before(in ordered, right, left, absent)
+    {
+        Project::Separate
+    } else if left.kind == right.kind && same_named_interval(left, right, absent) {
+        Project::Continue
+    } else {
+        Project::Overlap
+    }
+}
+
+// An element and a one-element slice cover the same bytes but have
+// different child coordinates. Compose a bounded literal subview or
+// element with its parent slice before comparing sibling projections.
+pub fn compose_projection(view: LoanStep, step: LoanStep) -> Option[LoanStep] {
+    if view.kind == LoanStepKind::Interval
+        && (step.kind == LoanStepKind::Element || step.kind == LoanStepKind::Interval)
+        && view.start < view.end
+        && step.start < step.end
+        && step.end <= view.end -% view.start
+    {
+        let mut joined = step;
+        joined.start = view.start +% step.start;
+        joined.end = view.start +% step.end;
+        Some(joined)
+    } else {
+        None
+    }
+}
