@@ -173,3 +173,14 @@ pub(super) fn seal_snapshot(fd: RawFd) -> Result<u32, UffdError> {
 pub(super) fn snapshot_seals(fd: RawFd) -> Result<u32, UffdError> {
     binding::host_snapshot_seals(fd).map_err(|error| snapshot_error(error, false))
 }
+
+pub(super) use binding::vesper__aether_2kvm__snapshot__GuestMapping as Mapping;
+
+pub(super) fn mmap(len: usize, kind: Mapping, fd: RawFd) -> Result<usize, UffdError> {
+    binding::host_map_guest(fd, len as u64, kind)
+        .map(|base| base as usize)
+        .map_err(|errno| UffdError::Os {
+            op: "mmap",
+            errno: errno as i32,
+        })
+}

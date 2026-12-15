@@ -629,7 +629,27 @@ mod uffd {
         check(&msg, false);
     }
 
-    fn mmap(len: usize, flags: libc::c_int, fd: RawFd) -> Result<usize, UffdError> {
+    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    use super::uffd_port::{Mapping, mmap};
+    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    #[derive(Clone, Copy)]
+    enum Mapping {
+        LazyAnonymous,
+        SharedWriter,
+        PrivateCopy,
+        LazyCopy,
+    }
+    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    use rust_mmap as mmap;
+
+    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    fn rust_mmap(len: usize, kind: Mapping, fd: RawFd) -> Result<usize, UffdError> {
+        let flags = match kind {
+            Mapping::LazyAnonymous => libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            Mapping::SharedWriter => libc::MAP_SHARED,
+            Mapping::PrivateCopy => libc::MAP_PRIVATE,
+            Mapping::LazyCopy => libc::MAP_PRIVATE | libc::MAP_NORESERVE,
+        };
         // SAFETY: a fresh mapping at a kernel-chosen address; no existing
         // memory is affected. `fd` is -1 or a live descriptor we hold.
         let base = unsafe {
@@ -649,6 +669,25 @@ mod uffd {
             });
         }
         Ok(base as usize)
+    }
+
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[test]
+    fn guest_mapping_refusals_match() {
+        for kind in [
+            Mapping::SharedWriter,
+            Mapping::PrivateCopy,
+            Mapping::LazyCopy,
+        ] {
+            assert_eq!(
+                mmap(PAGE_BYTES, kind, -1).unwrap_err(),
+                rust_mmap(PAGE_BYTES, kind, -1).unwrap_err(),
+            );
+        }
+        assert_eq!(
+            mmap(0, Mapping::LazyAnonymous, -1).unwrap_err(),
+            rust_mmap(0, Mapping::LazyAnonymous, -1).unwrap_err(),
+        );
     }
 
     /// Physical frame number behind a virtual address, from
@@ -737,9 +776,8 @@ mod uffd {
         fn new(
             pages: usize,
             features: u64,
-            flags: libc::c_int,
+            kind: Mapping,
             map_fd: RawFd,
-            minor: bool,
             granule: usize,
         ) -> Result<Self, UffdError> {
             if pages == 0 || pages > MAX_LAZY_PAGES {
@@ -747,7 +785,8 @@ mod uffd {
             }
             let len = pages * PAGE_BYTES;
             let (fd, route) = open_ready(features)?;
-            let base = mmap(len, flags, map_fd)?;
+            let base = mmap(len, kind, map_fd)?;
+            let minor = matches!(kind, Mapping::PrivateCopy | Mapping::LazyCopy);
             // From here Drop unmaps the region on every error path.
             let region = Self {
                 fd,
@@ -960,14 +999,7 @@ mod uffd {
     impl LazyRegion {
         pub fn new(pages: usize) -> Result<Self, UffdError> {
             Ok(Self {
-                reg: Registered::new(
-                    pages,
-                    0,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-                    -1,
-                    false,
-                    PAGE_BYTES,
-                )?,
+                reg: Registered::new(pages, 0, Mapping::LazyAnonymous, -1, PAGE_BYTES)?,
             })
         }
         pub fn page_count(&self) -> usize {
@@ -1192,7 +1224,7 @@ mod uffd {
                 // hugetlbfs has no write(2): fill through a shared mapping,
                 // unmapped again before sealing (F_SEAL_WRITE needs no
                 // writable shared mapping to exist).
-                let base = mmap(len as usize, libc::MAP_SHARED, file.as_raw_fd())?;
+                let base = mmap(len as usize, Mapping::SharedWriter, file.as_raw_fd())?;
                 struct Unmap(usize, usize);
                 impl Drop for Unmap {
                     fn drop(&mut self) {
@@ -1283,7 +1315,7 @@ mod uffd {
         }
         /// Attempts a writable shared mapping; returns the errno (`EPERM`).
         pub fn try_map_shared_writable(&self) -> Option<i32> {
-            match mmap(PAGE_BYTES, libc::MAP_SHARED, self.file.as_raw_fd()) {
+            match mmap(PAGE_BYTES, Mapping::SharedWriter, self.file.as_raw_fd()) {
                 Ok(base) => {
                     // SAFETY: unmaps the page we just mapped.
                     unsafe { libc::munmap(base as *mut libc::c_void, PAGE_BYTES) };
@@ -1312,27 +1344,17 @@ mod uffd {
         /// copy-on-write pages up front (no `MAP_NORESERVE`), so an exhausted
         /// pool is an `mmap` error here rather than `SIGBUS` on a later write.
         pub fn map_private(memfd: &Arc<SealedMemfd>) -> Result<Self, UffdError> {
-            let (features, flags, granule) = if memfd.huge {
+            let (features, kind, granule) = if memfd.huge {
                 (
                     UFFD_FEATURE_MINOR_HUGETLBFS,
-                    libc::MAP_PRIVATE,
+                    Mapping::PrivateCopy,
                     HUGE_PAGE_BYTES,
                 )
             } else {
-                (
-                    UFFD_FEATURE_MINOR_SHMEM,
-                    libc::MAP_PRIVATE | libc::MAP_NORESERVE,
-                    PAGE_BYTES,
-                )
+                (UFFD_FEATURE_MINOR_SHMEM, Mapping::LazyCopy, PAGE_BYTES)
             };
-            let reg = Registered::new(
-                memfd.pages,
-                features,
-                flags,
-                memfd.file.as_raw_fd(),
-                true,
-                granule,
-            )?;
+            let reg =
+                Registered::new(memfd.pages, features, kind, memfd.file.as_raw_fd(), granule)?;
             Ok(Self {
                 reg,
                 memfd: Arc::clone(memfd),

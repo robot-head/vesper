@@ -162,6 +162,14 @@ operation and errno. The `vesper-port,uffd` adapter uses these calls
 for `SealedMemfd`, with Rust retaining the page source and handling
 the requested fallback to ordinary pages if the huge pool is unavailable.
 
+`map_guest(fd, capacity, kind)` creates a fresh read/write mapping.
+Use `GuestMapping::SharedWriter` before sealing and `PrivateCopy` for
+a private snapshot. `LazyAnonymous` and `LazyCopy` defer reservations
+for missing and minor faults on ordinary pages. The Rust adapter
+uses `PrivateCopy` for hugetlbfs to reserve copy-on-write pages
+up front. The caller must unmap the returned address after the last
+access. The Rust adapter does this on drop.
+
 ## Rust consumers
 
 On Linux x86-64, selecting both Cargo features `kvm` and `vesper-port`
