@@ -204,6 +204,9 @@ directly through their generated native bindings.
   trailers. On admission drain the empty response and call `call_finish`
   with `OK`. For streaming replies use `call_reply`, queue response messages
   with `call_send` and `last = false`, then send trailers with `call_finish`.
+  Use `call_finish_reason` to include a UTF-8 status message. The client
+  exposes the decoded bytes in `reason` until `call_reopen`. Invalid UTF-8
+  produces `UNKNOWN` with the decoded byte offset, as in tonic.
   If the latter returns `WAIT_CREDIT`, drain pending frames and process
   window updates before trying again. The first request can arrive before
   the settings acknowledgment if it uses literal and static fields only.
