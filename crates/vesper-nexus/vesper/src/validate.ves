@@ -11,9 +11,10 @@ use self::module::{
     value_type, MAX_MODULE_LOCALS, NO_START, ARRAY_TYPE, STRUCT_TYPE, type_map, TYPED_FUNC,
     NON_NULL_TYPED, TYPE_INDEX_MASK, function_heap_type, subtype, function_ref, MAX_FUNCTIONS,
     MAX_GLOBALS, FunctionLibrary, Tag, FIELD_PARTS, indexed_heap, field_type, unpacked,
-    MAX_ARRAY_LENGTH, mapped_kind
+    MAX_ARRAY_LENGTH, mapped_kind, plan_types, Signature
 };
 use self::casts::{hierarchy, inherits};
+use self::images::{area, image_at};
 use self::host::{parameter, parameters, result_type};
 use self::float::{conversion, convert_from, convert_to, saturating_opcode};
 use self::ops::{
@@ -51,6 +52,7 @@ const HIGH_LANE: u8 = 0x7a;
 pub copy struct Instruction {
     op: u8,
     reference: u8,
+    memory: u64,
     arg: u64,
     end: u64,
     height: u64,
@@ -83,7 +85,6 @@ pub fn append_callbacks(
     in bytes: Slice[u8],
     in guest: Module,
     in aliases: Slice[u64],
-    private_base: u64,
     inout owner.{functions, locals, types, type_values, globals, tables}: Module,
     inout program: Program
 ) eff [Fail[u64]] {
@@ -112,11 +113,21 @@ pub fn append_callbacks(
             table_slots.push(t.owner);
         }
     }
-    let mapped = type_map(
+    let mut mapped = type_map(
         in guest.types.as_slice(),
         in guest.type_values.as_slice(),
         in owner.types.as_slice(),
         in owner.type_values.as_slice()
+    );
+    let mut additions = ChunkSeq::new[Signature]();
+    let mut values = ChunkSeq::new[u8]();
+    plan_types(
+        in guest,
+        owner.types.len(),
+        owner.type_values.len(),
+        inout mapped,
+        inout additions,
+        inout values
     );
     for i in 0..guest.functions.len() {
         let mut f = function_at(in guest, i);
@@ -129,8 +140,7 @@ pub fn append_callbacks(
             f.base = f.base +% base;
         }
         f.signature.canonical = mapped.try_get(f.signature.canonical).unwrap_or(NO_START);
-        // Keep result kinds available to the host ABI even for private
-        // tuple signatures that have no canonical match in the owner.
+        // Keep private tuple result kinds available to the host ABI.
         let result_offset = owner.type_values.len();
         f.signature.returns.pos = f.signature.returns.pos +% result_offset;
         f.signature.returns.end = f.signature.returns.end +% result_offset;
@@ -162,26 +172,12 @@ pub fn append_callbacks(
             inst.arg = inst.arg +% first;
         } else if op == GLOBAL_GET || op == GLOBAL_SET {
             inst.arg = attached_global(inst.arg, guest.globals.len(), owner.globals.len());
-        } else if is_memory(op) || op == MEM_SIZE {
-            if private_base != NO_START {
-                // Reserve zero for the owner's external memory image.
-                // Fixed-size member memories live in the storage arena.
-                inst.height = private_base +% 1;
-                inst.carry = guest.storage_exports.initial;
-                inst.end = if inst.end > guest.storage_exports.limit {
-                    NO_START
-                } else {
-                    0
-                };
-            }
-        } else if (private_base != NO_START && op == MEM_GROW)
-            || (op == GC_PREFIX
-                && (inst.arg == ARRAY_INIT_DATA
-                    || inst.arg == ARRAY_INIT_ELEM
-                    || inst.arg == ARRAY_NEW_DATA
-                    || inst.arg == ARRAY_NEW_ELEM))
-            || (op == MISC_PREFIX && inst.arg < TABLE_INIT)
-            || (op == SIMD && (inst.height == V128_LOAD || inst.height == V128_STORE))
+        } else if (op == GC_PREFIX
+            && (inst.arg == ARRAY_INIT_DATA
+                || inst.arg == ARRAY_INIT_ELEM
+                || inst.arg == ARRAY_NEW_DATA
+                || inst.arg == ARRAY_NEW_ELEM))
+            || (op == MISC_PREFIX && (inst.arg == MEM_INIT || inst.arg == DATA_DROP))
         {
             Fail::raise(LINK_ERROR);
         } else if op == CALL_INDIRECT || op == RETURN_CALL_INDIRECT {
@@ -220,7 +216,8 @@ pub fn append_callbacks(
     }
     owner.functions.extend(in callbacks.as_slice());
     owner.locals.extend(in guest.locals.as_slice());
-    owner.type_values.extend(in guest.type_values.as_slice());
+    owner.types.extend(in additions.as_slice());
+    owner.type_values.extend(in values.as_slice());
     program.starts.extend(in imported.as_slice());
     for i in 0..code.starts.len() {
         program.starts.push(offset +% code.starts.try_get(i).unwrap_or(0));
@@ -268,7 +265,7 @@ fn type_state() -> TypeState {
 }
 
 fn instruction(op: u8) -> Instruction {
-    Instruction { op, reference: EMPTY, arg: 0, end: 0, height: 0, carry: 0 }
+    Instruction { op, reference: EMPTY, memory: 0, arg: 0, end: 0, height: 0, carry: 0 }
 }
 
 fn frame(in frames: Slice[Frame], depth: u64) -> Frame eff [Fail[u64]] {
@@ -445,6 +442,7 @@ pub fn link_program(
     in aliases: Slice[u64]
 ) -> Program eff [Fail[u64]] {
     if provider.imports.len() > 0
+        || provider.storage_exports.images.len() > 1
         || provider.seed.objects.len() > 0
         || provider.imported_memory
         || (provider.memory && !module.shared_memory)
@@ -534,7 +532,6 @@ pub fn link_program(
             in bytes,
             in extra.module,
             in no_imports.as_slice(),
-            NO_START,
             inout module,
             inout program
         );
@@ -633,24 +630,27 @@ fn catch_list(
 fn bind_memory(
     in module: Module,
     slot: u64,
-    inout inst.{op, height, carry, end}: Instruction
+    inout inst.{memory, end}: Instruction
 ) eff [Fail[u64]] {
-    let image = match module.storage_exports.images.try_get(slot) {
-        Option::Some(v) => v,
-        Option::None => return Fail::raise(INVALID),
+    let image = image_at(in module.storage_exports.images.as_slice(), slot);
+    inst.memory = area(image);
+    inst.end = if inst.end > image.limits.limit {
+        NO_START
+    } else {
+        0
     };
-    if image.base != NO_START {
-        if inst.op == MEM_GROW {
-            return Fail::raise(LINK_ERROR);
-        }
-        inst.height = image.base +% 1;
-        inst.carry = image.limits.initial;
-        inst.end = if inst.end > image.limits.limit {
-            NO_START
-        } else {
-            0
-        };
-    }
+}
+
+fn memarg(in bytes: Slice[u8], inout c: Cursor, max_align: u64) -> u64 eff [Fail[u64]] {
+    let mut align = index(in bytes, inout c);
+    let slot = if (align & MEMORY_INDEX_FLAG) != 0 {
+        align = align -% MEMORY_INDEX_FLAG;
+        index(in bytes, inout c)
+    } else {
+        0
+    };
+    require(align <= max_align);
+    slot
 }
 
 fn take_element(
@@ -1257,9 +1257,10 @@ fn validate_function(
                 let _ = take(inout state.values, scope, LOW_LANE);
                 state.values.push(I32);
             } else if sub == V128_LOAD || sub == V128_STORE {
-                require(module.memory && index(in bytes, inout c) <= LOG2_VECTOR);
+                let slot = memarg(in bytes, inout c, LOG2_VECTOR);
                 inst.arg = index(in bytes, inout c);
                 inst.end = inst.arg +% VECTOR_BYTES;
+                bind_memory(in module, slot, inout inst);
                 if sub == V128_STORE {
                     let _ = take(inout state.values, scope, HIGH_LANE);
                     let _ = take(inout state.values, scope, LOW_LANE);
@@ -1354,9 +1355,12 @@ fn validate_function(
                     require(module.counted && inst.height < module.segments.len());
                 }
                 if sub != DATA_DROP {
-                    require(module.memory && index(in bytes, inout c) == 0);
+                    bind_memory(in module, index(in bytes, inout c), inout inst);
                     if sub == MEM_COPY {
-                        require(index(in bytes, inout c) == 0);
+                        inst.end = area(image_at(
+                            in module.storage_exports.images.as_slice(),
+                            index(in bytes, inout c)
+                        ));
                     }
                     let _ = take(inout state.values, scope, I32);
                     let _ = take(inout state.values, scope, I32);
@@ -1376,14 +1380,7 @@ fn validate_function(
             }
             state.values.push(I32);
         } else if is_memory(op) {
-            let mut align = index(in bytes, inout c);
-            let slot = if (align & MEMORY_INDEX_FLAG) != 0 {
-                align = align -% MEMORY_INDEX_FLAG;
-                index(in bytes, inout c)
-            } else {
-                0
-            };
-            require(align <= alignment(op));
+            let slot = memarg(in bytes, inout c, alignment(op));
             inst.arg = index(in bytes, inout c);
             inst.end = inst.arg +% wrapping_shl_u64(1, wrapping_u32(alignment(op)));
             bind_memory(in module, slot, inout inst);

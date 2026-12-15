@@ -1735,6 +1735,24 @@ impl<'a> ScriptModule<'a> {
         bytes: Vec<u8>,
         module: &Module,
     ) -> Self {
+        let (oracle, member) = self.try_attach(name, peer, &bytes, module);
+        Self {
+            family: Rc::clone(&self.family),
+            oracle: oracle.unwrap(),
+            instance: Rc::clone(&self.instance),
+            member: Some(member.unwrap_or_else(|e| panic!("failed to attach {name}: {e}"))),
+            isolated: HashMap::new(),
+            bytes,
+        }
+    }
+
+    fn try_attach(
+        &self,
+        name: &str,
+        peer: Option<(&str, &Self)>,
+        bytes: &[u8],
+        module: &Module,
+    ) -> (wasmtime::Result<Instance>, Result<u64, u64>) {
         let ScriptStore { store, memory, .. } = &mut *self.family.borrow_mut();
         let mut linker = wasmtime::Linker::new(store.engine());
         linker.instance(&mut *store, name, self.oracle).unwrap();
@@ -1743,7 +1761,7 @@ impl<'a> ScriptModule<'a> {
             linker.instance(&mut *store, label, other.oracle).unwrap();
         }
         store.set_fuel(BUDGET).unwrap();
-        let oracle = linker.instantiate(store, module).unwrap();
+        let oracle = linker.instantiate(store, module);
         let member = if let Some((label, other)) = peer {
             wasm_attach_pair(
                 &mut self.instance.borrow_mut(),
@@ -1751,7 +1769,7 @@ impl<'a> ScriptModule<'a> {
                 name,
                 other.member.unwrap(),
                 label,
-                &bytes,
+                bytes,
                 memory,
                 BUDGET,
             )
@@ -1760,20 +1778,12 @@ impl<'a> ScriptModule<'a> {
                 &mut self.instance.borrow_mut(),
                 self.member.unwrap_or(0),
                 name,
-                &bytes,
+                bytes,
                 memory,
                 BUDGET,
             )
-        }
-        .unwrap_or_else(|e| panic!("failed to attach {name}: {e}"));
-        Self {
-            family: Rc::clone(&self.family),
-            oracle,
-            instance: Rc::clone(&self.instance),
-            member: Some(member),
-            isolated: HashMap::new(),
-            bytes,
-        }
+        };
+        (oracle, member)
     }
 
     fn reject_attachment(
@@ -1784,23 +1794,9 @@ impl<'a> ScriptModule<'a> {
         expected: u64,
         trap: Option<Trap>,
     ) {
-        let ScriptStore { store, memory, .. } = &mut *self.family.borrow_mut();
-        let mut linker = wasmtime::Linker::new(store.engine());
-        linker.instance(&mut *store, name, self.oracle).unwrap();
-        store.set_fuel(BUDGET).unwrap();
-        let error = linker.instantiate(store, module).unwrap_err();
-        assert_eq!(error.downcast_ref::<Trap>(), trap.as_ref());
-        assert_eq!(
-            wasm_attach_member(
-                &mut self.instance.borrow_mut(),
-                self.member.unwrap_or(0),
-                name,
-                bytes,
-                memory,
-                BUDGET
-            ),
-            Err(expected)
-        );
+        let (oracle, result) = self.try_attach(name, None, bytes, module);
+        assert_eq!(oracle.unwrap_err().downcast_ref::<Trap>(), trap.as_ref());
+        assert_eq!(result, Err(expected));
     }
 
     fn install_elements(&mut self, name: &str, bytes: &[u8], module: &Module) {
@@ -3226,6 +3222,94 @@ fn upstream_gc() {
 }
 
 #[test]
+fn moving_an_earlier_memory_preserves_live_aliases_and_trapping_copy_is_atomic() {
+    const ROOT: &str = "root";
+    const OWNER: &str = r#"module
+        (memory $first 1)
+        (memory $middle (export "middle") 1 3)
+        (memory $last (export "last") 1 1)
+        (data (memory $last) (i32.const 0) "abc")
+        (func (export "read") (result i32)
+            (i32.load $last (i32.const 0))))"#;
+    const GUEST: &str = r#"(module
+        (memory $a (import "root" "last") 1)
+        (memory $b (import "root" "middle") 1)
+        (memory $c (import "root" "last") 1)
+        (func (export "grow") (result i32)
+            (memory.copy $a $c (i32.const 1) (i32.const 0) (i32.const 2))
+            (memory.grow $b (i32.const 1)))
+        (func (export "fail")
+            (memory.copy $a $b (i32.const 0) (i32.const 131071) (i32.const 2))))"#;
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    let mut owner = ScriptModule::new(&literals.engine, OWNER, false);
+    let bytes = parse_named(GUEST);
+    let guest = Module::new(&literals.engine, &bytes).unwrap();
+    let mut guest = owner.attach(ROOT, bytes, &guest);
+    guest.action(&mut literals, RETURN, r#"(invoke "grow") (i32.const 1))"#);
+    guest.action(
+        &mut literals,
+        TRAP,
+        r#"(invoke "fail") "out of bounds memory access")"#,
+    );
+    owner.action(
+        &mut literals,
+        RETURN,
+        r#"(invoke "read") (i32.const 0x626161))"#,
+    );
+}
+
+#[test]
+#[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
+fn upstream_multi_memory() {
+    run_scripts(&[
+        ("multi-memory/address0.wast", 1, 91, 0, 0),
+        ("multi-memory/address1.wast", 1, 126, 0, 0),
+        ("multi-memory/align0.wast", 1, 4, 0, 0),
+        ("multi-memory/binary0.wast", 5, 0, 0, 2),
+        ("multi-memory/data0.wast", 7, 0, 0, 0),
+        ("multi-memory/data1.wast", 0, 14, 0, 0),
+        ("multi-memory/data_drop0.wast", 1, 10, 0, 0),
+        ("multi-memory/exports0.wast", 8, 0, 0, 0),
+        ("multi-memory/float_exprs0.wast", 1, 13, 0, 0),
+        ("multi-memory/float_exprs1.wast", 1, 2, 0, 0),
+        ("multi-memory/float_memory0.wast", 2, 28, 0, 0),
+        ("multi-memory/imports0.wast", 1, 6, 0, 0),
+        ("multi-memory/imports1.wast", 1, 4, 0, 0),
+        ("multi-memory/imports2.wast", 5, 14, 0, 0),
+        ("multi-memory/imports3.wast", 1, 8, 0, 0),
+        ("multi-memory/imports4.wast", 5, 8, 0, 0),
+        ("multi-memory/linking0.wast", 1, 4, 0, 0),
+        ("multi-memory/linking1.wast", 4, 9, 0, 0),
+        ("multi-memory/linking2.wast", 2, 8, 0, 0),
+        ("multi-memory/linking3.wast", 2, 10, 0, 0),
+        ("multi-memory/load0.wast", 1, 2, 0, 0),
+        ("multi-memory/load1.wast", 2, 15, 0, 0),
+        ("multi-memory/load2.wast", 1, 37, 0, 0),
+        ("multi-memory/memory-multi.wast", 2, 4, 0, 0),
+        ("multi-memory/memory_copy0.wast", 1, 28, 0, 0),
+        ("multi-memory/memory_copy1.wast", 1, 13, 0, 0),
+        ("multi-memory/memory_fill0.wast", 1, 15, 0, 0),
+        ("multi-memory/memory_grow.wast", 3, 47, 0, 0),
+        ("multi-memory/memory_init0.wast", 1, 12, 0, 0),
+        ("multi-memory/memory_size0.wast", 1, 7, 0, 0),
+        ("multi-memory/memory_size1.wast", 1, 14, 0, 0),
+        ("multi-memory/memory_size2.wast", 1, 20, 0, 0),
+        ("multi-memory/memory_size3.wast", 0, 0, 2, 0),
+        ("multi-memory/memory_size_import.wast", 2, 4, 0, 0),
+        ("multi-memory/memory_trap0.wast", 1, 13, 0, 0),
+        ("multi-memory/memory_trap1.wast", 1, 167, 0, 0),
+        ("multi-memory/start0.wast", 1, 8, 0, 0),
+        ("multi-memory/store0.wast", 1, 4, 0, 0),
+        ("multi-memory/store1.wast", 3, 8, 0, 0),
+        ("multi-memory/store2.wast", 2, 22, 0, 0),
+        ("multi-memory/traps0.wast", 1, 14, 0, 0),
+    ]);
+}
+
+#[test]
 #[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
 fn upstream_gc_casts() {
     run_scripts(&[
@@ -3601,6 +3685,52 @@ fn upstream_linking() {
     run_scripts(&[(LINKING, 24, 139, 0, 0)]);
 }
 
+const SPECTEST: &str = "spectest";
+const MEMORY_SCRIPTS: &str = "multi-memory/";
+const SPEC_HOST: &str = r#"module
+    (memory (export "memory") 1 2)
+    (table (export "table") 10 20 funcref)
+    (global (export "global_i32") i32 (i32.const 666))
+    (func (export "print"))
+    (func (export "print_i32") (param i32)))"#;
+
+// All providers in a script belong to the same live store. A second
+// namespace can name another member, so keep spectest in the first slot.
+fn memory_member<'a>(
+    modules: &HashMap<&str, ScriptModule<'a>>,
+    registered: &HashMap<&str, &str>,
+    module: &Module,
+    bytes: Vec<u8>,
+    rejection: Option<(u64, Option<Trap>)>,
+) -> Option<ScriptModule<'a>> {
+    let mut namespaces: Vec<_> = module.imports().map(|i| i.module()).collect();
+    namespaces.sort_unstable();
+    namespaces.dedup();
+    if namespaces.is_empty() {
+        namespaces.push(SPECTEST);
+    }
+    if let Some(i) = namespaces.iter().position(|&s| s == SPECTEST) {
+        namespaces.swap(0, i);
+    }
+    let [name, others @ ..] = namespaces.as_slice() else {
+        unreachable!()
+    };
+    let owner = &modules[registered[name]];
+    let peer = match others {
+        [] => None,
+        [second] => Some((*second, &modules[registered[second]])),
+        _ => panic!("too many memory providers {namespaces:?}"),
+    };
+    if let Some((status, trap)) = rejection {
+        let (oracle, actual) = owner.try_attach(name, peer, &bytes, module);
+        assert_eq!(oracle.unwrap_err().downcast_ref::<Trap>(), trap.as_ref());
+        assert_eq!(actual, Err(status));
+        None
+    } else {
+        Some(owner.attach_peer(name, peer, bytes, module))
+    }
+}
+
 fn run_scripts(files: &[(&str, usize, usize, usize, usize)]) {
     use std::{env, fs, path::PathBuf};
     const DEFINITION: &str = "definition ";
@@ -3611,7 +3741,6 @@ fn run_scripts(files: &[(&str, usize, usize, usize, usize)]) {
     const SPECTEST_IMPORT: &str = "(import \"spectest\"";
     const SPECTEST_MEMORY: &str = "(import \"spectest\" \"memory\"";
     const SPECTEST_TABLE: &str = "(import \"spectest\" \"table\"";
-    const SPECTEST: &str = "spectest";
     const MODULE: &str = "module";
     const REGISTER: &str = "register";
     const START_TRAP: &str = "(module";
@@ -3653,6 +3782,15 @@ fn run_scripts(files: &[(&str, usize, usize, usize, usize)]) {
         let mut current = None;
         let mut instances: HashMap<&str, ScriptModule<'_>> = HashMap::new();
         let mut registered: HashMap<&str, &str> = HashMap::new();
+        let memory_store = file.starts_with(MEMORY_SCRIPTS)
+            && (source.contains(SPECTEST) || source.contains(REGISTER));
+        if memory_store {
+            instances.insert(
+                SPECTEST,
+                ScriptModule::new(&literals.engine, SPEC_HOST, false),
+            );
+            registered.insert(SPECTEST, SPECTEST);
+        }
         let mut providers: HashMap<&str, Vec<u8>> = HashMap::new();
         let mut counts = (0, 0, 0, 0);
         for text in directives(&source) {
@@ -3712,7 +3850,11 @@ fn run_scripts(files: &[(&str, usize, usize, usize, usize)]) {
                         ""
                     };
                     current = Some(name);
-                    let importer = if registered.is_empty() {
+                    let importer = if memory_store {
+                        let bytes = parse_named(&format!("({text}"));
+                        let module = Module::new(&literals.engine, &bytes).unwrap();
+                        memory_member(&instances, &registered, &module, bytes, None)
+                    } else if registered.is_empty() {
                         None
                     } else {
                         let bytes = parse_named(&format!("({text}"));
@@ -3780,7 +3922,11 @@ fn run_scripts(files: &[(&str, usize, usize, usize, usize)]) {
                         .split_once('"')
                         .unwrap();
                     let target = target.strip_suffix(')').unwrap().trim();
-                    if target.is_empty() && file == LINKING {
+                    if target.is_empty() && (file == LINKING || memory_store) {
+                        if let Some(id) = current.filter(|id| !id.is_empty()) {
+                            assert!(registered.insert(name, id).is_none());
+                            continue;
+                        }
                         let guest = instances.remove(current.unwrap()).unwrap();
                         assert!(instances.insert(name, guest).is_none());
                         assert!(registered.insert(name, name).is_none());
@@ -3809,6 +3955,17 @@ fn run_scripts(files: &[(&str, usize, usize, usize, usize)]) {
                     let bytes = script_binary(module).unwrap();
                     assert_eq!(wasm_validate_core(&bytes), OK, "{text}");
                     let guest = Module::new(&literals.engine, &bytes).unwrap();
+                    if memory_store {
+                        memory_member(
+                            &instances,
+                            &registered,
+                            &guest,
+                            bytes,
+                            Some((LINK_ERROR, None)),
+                        );
+                        counts.1 += 1;
+                        continue;
+                    }
                     let name = guest.imports().next().unwrap().module();
                     if file == LINKING && name == SPECTEST {
                         let provider = guest
@@ -3876,6 +4033,20 @@ fn run_scripts(files: &[(&str, usize, usize, usize, usize)]) {
                         )
                     };
                     let bytes = wat::parse_str(module).unwrap();
+                    if memory_store {
+                        let guest = Module::new(&literals.engine, &bytes).unwrap();
+                        if guest.imports().len() > 0 {
+                            memory_member(
+                                &instances,
+                                &registered,
+                                &guest,
+                                bytes,
+                                Some((expected, Some(trap))),
+                            );
+                            counts.1 += 1;
+                            continue;
+                        }
+                    }
                     if file == LINKING {
                         let guest = Module::new(&literals.engine, &bytes).unwrap();
                         let name = guest.imports().next().unwrap().module();

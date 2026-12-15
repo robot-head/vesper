@@ -4,11 +4,11 @@
 use self::{CoreInstance, UNTOUCHED_ELEMENT};
 use self::binary::{Cursor, LINK_ERROR, MAX_BINARY, FUNCREF, EXTERNREF, BOUNDS, named};
 use self::machine::{prepare_storage, Tables};
+use self::images::{MAX_PRIVATE_BYTES, check_space, install, write_data};
 use self::module::{
     Link, MAX_GLOBALS, MAX_EXPORTS, MAX_TABLES, MAX_ELEMENTS, Module, Table, Global, NO_START,
-    no_exports, read_linked, subtype, initialize_at, initialize, FUNCTION_IMPORT, GLOBAL_KIND,
-    TABLE_KIND, MEMORY_IMPORT, TAG_KIND, mapped_kind, type_map, StorageExports, MemberExport, Tag,
-    MAX_MEMORIES, MAX_TYPES, same
+    no_exports, read_linked, subtype, FUNCTION_IMPORT, GLOBAL_KIND, TABLE_KIND, MEMORY_IMPORT,
+    TAG_KIND, mapped_kind, type_map, StorageExports, MemberExport, Tag, MAX_TYPES, same
 };
 use self::validate::{append_callbacks, attached_global};
 
@@ -17,10 +17,6 @@ pub struct Attachment {
     start: u64,
     exports: ChunkSeq[MemberExport]
 }
-
-// The caller provides the owner's linear memory. Private members
-// collectively get a separate bounded arena of fixed-size images.
-const MAX_PRIVATE_BYTES: u64 = 1048576;
 
 pub fn member_slot(
     in instance: CoreInstance,
@@ -182,11 +178,7 @@ fn member_exports(
     for i in 0..guest.storage_exports.memories.len() {
         if let Option::Some(mut symbol) = guest.storage_exports.memories.try_get(i) {
             if let Option::Some(image) = guest.storage_exports.images.try_get(symbol.kind) {
-                symbol.kind = if guest.imported_memory {
-                    image.slot
-                } else {
-                    owner.module.storage_exports.images.len()
-                };
+                symbol.kind = image.slot;
                 output.push(MemberExport { member, symbol, kind: MEMORY_IMPORT });
             }
         }
@@ -316,7 +308,7 @@ pub fn attach(
     let mut functions = ChunkSeq::new[Link]();
     select_provider(in owner, provider, inout functions, inout supplied);
     supplied.live_tables.extend(in owner.storage.tables.slots.as_slice());
-    supplied.images.extend(in owner.module.storage_exports.images.as_slice());
+    supplied.images.extend(in owner.storage.bank.images.as_slice());
     supplied.tag_info.extend(in owner.module.storage_exports.tag_info.as_slice());
     let elements = ChunkSeq::new[u64]();
     let mut aliases = ChunkSeq::new[u64]();
@@ -345,14 +337,7 @@ pub fn attach(
         return Fail::raise(LINK_ERROR);
     }
     check_tables(in guest, in owner.storage.tables);
-    let private_base = owner.storage.private_memory.len();
-    let private = guest.memory && !guest.imported_memory;
-    if private
-        && (guest.storage_exports.initial > MAX_PRIVATE_BYTES -% private_base
-            || supplied.images.len() >= MAX_MEMORIES)
-    {
-        return Fail::raise(LINK_ERROR);
-    }
+    check_space(in owner.storage.bank, in guest);
     let mut globals = ChunkSeq::new[Global]();
     let mut tables = ChunkSeq::new[Table]();
     let mut tags = ChunkSeq::new[Tag]();
@@ -368,7 +353,6 @@ pub fn attach(
         in source.as_slice(),
         in guest,
         in aliases.as_slice(),
-        if private { private_base } else { NO_START },
         inout owner.module,
         inout owner.program
     );
@@ -395,33 +379,11 @@ pub fn attach(
     owner.module.storage_exports.tag_info.extend(in tags.as_slice());
     // Active elements become observable before data initialization.
     // A callback installed before a trap keeps its private memory.
-    let mut data_base = NO_START;
-    if let Option::Some(mut image) = guest.storage_exports.images.try_get(0) {
-        if private {
-            image.base = private_base;
-            image.slot = owner.module.storage_exports.images.len();
-            owner.module.storage_exports.images.push(image);
-        }
-        data_base = image.base;
-    }
-    if private {
-        for i in 0..guest.storage_exports.initial {
-            owner.storage.private_memory.push(0);
-        }
-    }
+    install(in guest, inout owner.storage.bank);
     if guest.element_trap {
         return Fail::raise(BOUNDS);
     }
-    if data_base != NO_START {
-        initialize_at(
-            in owner.source.as_slice(),
-            in guest,
-            inout owner.storage.private_memory.as_slice_mut(),
-            data_base
-        );
-    } else {
-        initialize(in owner.source.as_slice(), in guest, inout mem);
-    }
+    write_data(in owner.source.as_slice(), in guest, inout mem, inout owner.storage.bank);
     // Each attached binary occupies a disjoint range in the source.
     // Its starting offset is stable as later modules are appended.
     let start = if guest.start == NO_START {

@@ -7,10 +7,11 @@ use self::binary::{
     BAD_SIGNATURE, BAD_CAST, EXNREF, WORD_BITS
 };
 use self::module::{
-    Module, function_at, NO_START, initialize, MULTI_RESULT, Table, table_at, MAX_ELEMENTS,
-    ref_kind, non_null, STRUCT_TYPE, PACKED8
+    Module, function_at, NO_START, MULTI_RESULT, Table, table_at, MAX_ELEMENTS, ref_kind, non_null,
+    STRUCT_TYPE, PACKED8
 };
 use self::component::{RUN_PARAMS};
+use self::images::{Bank, empty_bank, initialize, image_at, visible_size, grow_image};
 use self::float::{conversion, convert};
 use self::arrays::{allocation_size, array_op};
 use self::casts::{test_cast, host_kind, needs_wrapper, wrap, host_word, derives};
@@ -335,7 +336,7 @@ pub fn empty_tables() -> Tables {
 pub struct Storage {
     ready: bool,
     heap: Heap,
-    private_memory: ChunkSeq[u8],
+    bank: Bank,
     tables: Tables,
     element_sizes: ChunkSeq[u64],
     globals: ChunkSeq[u64],
@@ -347,7 +348,7 @@ pub fn empty_storage() -> Storage {
     Storage {
         ready: false,
         heap: empty_heap(),
-        private_memory: ChunkSeq::new[u8](),
+        bank: empty_bank(),
         tables: empty_tables(),
         element_sizes: ChunkSeq::new[u64](),
         globals: ChunkSeq::new[u64](),
@@ -470,7 +471,7 @@ fn dispatch_exception(
 // length operations. Failed bounds checks must not write a partial range.
 fn bulk_memory(
     in module: Module,
-    in storage: Storage,
+    inout storage.{bank, dropped, visible}: Storage,
     inout mem: Slice[u8],
     inst: Instruction,
     dst: u64,
@@ -480,7 +481,12 @@ fn bulk_memory(
     budget: u64,
     inout consumed: u64
 ) eff [Fail[u64]] {
-    if dst +% count > storage.visible || (inst.arg == MEM_COPY && src +% count > storage.visible) {
+    let target = inst.memory;
+    let source = inst.end;
+    if dst +% count > visible_size(in storage.bank, target, storage.visible)
+        || (inst.arg == MEM_COPY
+            && src +% count > visible_size(in storage.bank, source, storage.visible))
+    {
         Fail::raise(BOUNDS);
     }
     let mut payload: u64 = 0;
@@ -500,21 +506,32 @@ fn bulk_memory(
         payload = segment.data.pos +% src;
     }
     charge(inout charged, budget, count *% BULK_COST_PER_BYTE, inout consumed);
-    if inst.arg == MEM_FILL {
-        let byte = wrapping_u8(src);
-        for i in 0..count {
-            mem.try_set(dst +% i, byte);
-        }
-    } else if inst.arg == MEM_INIT {
-        for i in 0..count {
-            mem.try_set(dst +% i, module.passive_bytes.try_get(payload +% i).unwrap_or(0));
-        }
+    let start = if source == 0 {
+        src
     } else {
-        let backwards = dst > src && dst < src +% count;
-        for i in 0..count {
-            let at = if backwards { count -% i -% 1 } else { i };
-            let byte = mem.try_get(src +% at).unwrap_or(0);
-            mem.try_set(dst +% at, byte);
+        src +% image_at(in storage.bank.images.as_slice(), source -% 1).base
+    };
+    let dest = if target == 0 {
+        dst
+    } else {
+        dst +% image_at(in storage.bank.images.as_slice(), target -% 1).base
+    };
+    let backwards = inst.arg == MEM_COPY && source == target && dst > src && dst < src +% count;
+    for i in 0..count {
+        let at = if backwards { count -% i -% 1 } else { i };
+        let byte = if inst.arg == MEM_FILL {
+            wrapping_u8(src)
+        } else if inst.arg == MEM_INIT {
+            module.passive_bytes.try_get(payload +% at).unwrap_or(0)
+        } else if source == 0 {
+            mem.try_get(start +% at).unwrap_or(0)
+        } else {
+            storage.bank.bytes.try_get(start +% at).unwrap_or(0)
+        };
+        if target == 0 {
+            mem.try_set(dest +% at, byte);
+        } else {
+            storage.bank.bytes.try_set(dest +% at, byte);
         }
     }
 }
@@ -701,7 +718,7 @@ pub fn execute(
 ) -> u64 eff [Fail[u64]] {
     check_entry(in module, args.len(), component);
     let program = validate(in bytes, in module);
-    initialize(in bytes, in module, inout mem);
+    initialize(in bytes, in module, inout mem, inout pool.storage.bank);
     resume_guest(
         in module,
         in program,
@@ -955,7 +972,7 @@ fn run(
         // the pending fuel here just as for an explicit unreachable.
         if (is_memory(op)
             || (op == SIMD && (inst.height == V128_LOAD || inst.height == V128_STORE)))
-            && inst.end > module.storage_exports.limit
+            && inst.end == NO_START
         {
             consumed = charged;
             return Fail::raise(BOUNDS);
@@ -1263,7 +1280,18 @@ fn run(
                 },
             }
         } else if op == SIMD {
-            vector(inst, inout vm.stack, inout mem, storage.visible);
+            if inst.memory == 0 {
+                vector(inst, inout vm.stack, inout mem, storage.visible);
+            } else {
+                let image = image_at(in storage.bank.images.as_slice(), inst.memory -% 1);
+                inst.arg = inst.arg +% image.base;
+                vector(
+                    inst,
+                    inout vm.stack,
+                    inout storage.bank.bytes.as_slice_mut(),
+                    image.base +% image.limits.initial
+                );
+            }
         } else if op == DROP {
             let _ = pop(inout vm.stack);
             if inst.carry != 0 {
@@ -1295,7 +1323,7 @@ fn run(
                 let dst = pop(inout vm.stack);
                 bulk_memory(
                     in module,
-                    in storage,
+                    inout storage,
                     inout mem,
                     inst,
                     dst,
@@ -1313,20 +1341,15 @@ fn run(
             let value = pop(inout vm.stack);
             vm.stack.push(unary(op, value));
         } else if op == MEM_SIZE {
-            let size = if inst.height == 0 {
-                storage.visible
-            } else {
-                inst.carry
-            };
+            let size = visible_size(in storage.bank, inst.memory, storage.visible);
             vm.stack.push(size / PAGE_BYTES);
         } else if op == MEM_GROW {
             let delta = pop(inout vm.stack);
-            let previous = grow(
-                inout mem,
-                inout storage.visible,
-                module.storage_exports.limit,
-                delta
-            );
+            let previous = if inst.memory == 0 {
+                grow(inout mem, inout storage.visible, module.storage_exports.limit, delta)
+            } else {
+                grow_image(inout storage.bank, inst.memory, delta)
+            };
             let amount = delta *% GROW_COST_PER_PAGE;
             if previous != U32_MAX_U64 || (delta == inst.carry && amount <= SMALL_BULK_OP_COST) {
                 charge(inout charged, budget, amount, inout consumed);
@@ -1339,16 +1362,16 @@ fn run(
                 0
             };
             let address = pop(inout vm.stack);
-            let loaded = if inst.height == 0 {
+            let loaded = if inst.memory == 0 {
                 memory(inout mem, storage.visible, op, address, inst.arg, value)
             } else {
-                let base = inst.height -% 1;
+                let image = image_at(in storage.bank.images.as_slice(), inst.memory -% 1);
                 memory(
-                    inout storage.private_memory.as_slice_mut(),
-                    base +% inst.carry,
+                    inout storage.bank.bytes.as_slice_mut(),
+                    image.base +% image.limits.initial,
                     op,
                     address,
-                    base +% inst.arg,
+                    image.base +% inst.arg,
                     value
                 )
             };
