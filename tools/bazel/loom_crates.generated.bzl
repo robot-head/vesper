@@ -25,6 +25,12 @@ LOOM_CRATES = {
             deps = ["//packages/vesper-std/cpu:package"],
         ),
         struct(
+            name = "artifact_package",
+            directory = "vesper/artifact",
+            deps = ["//crates/vesper-loom-cas:codec_package"],
+            vsys = ["stat-linux-x86_64.vsys"],
+        ),
+        struct(
             name = "block_package",
             directory = "vesper/block",
         ),

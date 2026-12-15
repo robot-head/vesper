@@ -272,7 +272,9 @@ root-key derivation.
 
 [Snapshot metadata](../snapshot/README.md) validation, lookup and page
 address calculations also use Vesper under `vesper-port`, as do manifest
-encoding and canonical hot-set entry parsing.
+encoding and canonical hot-set entry parsing. On Linux x86-64 the
+[artifact reader](../artifact/README.md) opens and verifies the whole
+blob before it copies one page.
 
 Run the ABI tests with a configured port compiler.
 
@@ -283,7 +285,7 @@ VESPER_REQUIRE_UFFD=1 cargo +1.100.0 test -p vesper-aether --features vesper-por
 ```
 
 On Linux x86-64, the Bazel `:host_port_tests` suite builds the shipped
-Vesper runner and links the KVM, device, entropy and RNG objects into five
+Vesper runner and links the KVM, device, artifact, entropy and RNG objects into five
 integration tests. It supplies `VESPER_AETHER_KVM` and includes the
 runner tests normally ignored by Cargo. Its `:host_port` test library
 enables `vesper-port`, `kvm` and `uffd` without the Rust KVM crates.
@@ -334,6 +336,7 @@ Rust 1.100.0 throughout.
 | Fork epochs and nonces | 10.92 | 10.15–11.37 |
 | Snapshot map validation and lookup table construction | 2.61 | 2.55–2.64 |
 | Snapshot manifest encoding | 8.58 | 8.20–8.80 |
+| Read one page from a verified 64 KiB artifact | 0.99 | 0.98–1.00 |
 | PVH parse | 8.442 | 8.233–8.564 |
 | Slot plan | 11.316 | 10.492–11.588 |
 | Guest memory lookup | 5.42 | 5.10–6.06 |
@@ -358,12 +361,13 @@ The fork counter workload issues 256 epochs and 16 nonces per epoch.
 taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_fork_counters -- --ignored --nocapture --test-threads=1
 ```
 
-Use the userfaultfd command above, follow the [entropy workload](../entropy/README.md)
-and [snapshot workloads](../snapshot/README.md), then run the remaining workloads with
-the same port compiler and CPU affinity.
+Use the userfaultfd command above and the instructions for
+[entropy](../entropy/README.md), [snapshot metadata](../snapshot/README.md)
+and [verified artifact reads](../artifact/README.md). Run the remaining
+workloads with the same port compiler and CPU affinity.
 
 ```
-taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib --test abba_pvh --test abba_slot_plan -- --ignored --nocapture --test-threads=1 --skip abba_uffd_resolution --skip abba_entropy_mix --skip abba_fork_counters --skip abba_snapshot_map --skip abba_snapshot_manifest
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib --test abba_pvh --test abba_slot_plan -- --ignored --nocapture --test-threads=1 --skip abba_uffd_resolution --skip abba_entropy_mix --skip abba_fork_counters --skip abba_snapshot_map --skip abba_snapshot_manifest --skip abba_artifact_page
 ```
 
 ## Port coverage and remaining work
