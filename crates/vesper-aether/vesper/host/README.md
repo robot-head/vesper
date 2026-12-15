@@ -167,14 +167,19 @@ the completed run and the mappings have already been released.
 Selecting `vesper-port,uffd` also routes `host::probe_userfaultfd`,
 `host::free_huge_pages` and the userfaultfd opens for `LazyRegion` and
 `MinorRegion` through Vesper. This path works without the `kvm` feature.
-Rust takes ownership of each descriptor and manages the region lifetime.
+Rust owns each descriptor and the region lifetime. The Vesper host
+registers the range, checks that it supports the required operations,
+and issues COPY, ZEROPAGE, CONTINUE, WAKE and UNREGISTER. It checks
+the mapped byte count for each fault and prefetch run. COPY borrows the
+Rust page or batch until the synchronous ioctl returns. The Rust
+adapter retains the page source and drives the serving thread.
 With only `uffd`, Cargo uses the Rust implementation.
 
 Run the ABI tests with a configured port compiler.
 
 ```
 cargo +1.100.0 test -p vesper-aether --features vesper-port,kvm --lib kvm_port::
-cargo +1.100.0 test -p vesper-aether --features vesper-port,uffd --lib live_uffd
+cargo +1.100.0 test -p vesper-aether --features vesper-port,uffd --lib uffd::
 VESPER_REQUIRE_UFFD=1 cargo +1.100.0 test -p vesper-aether --features vesper-port,uffd --test uffd --test shared_memfd
 ```
 

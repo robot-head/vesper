@@ -33,14 +33,6 @@ mod uffd {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-    const UFFDIO_REGISTER: u64 = 0xC020_AA00;
-    const UFFDIO_UNREGISTER: u64 = 0x8010_AA01;
-    const UFFDIO_WAKE: u64 = crate::seccomp::ioctl::UFFDIO_WAKE as u64;
-    const UFFDIO_COPY: u64 = crate::seccomp::ioctl::UFFDIO_COPY as u64;
-    const UFFDIO_ZEROPAGE: u64 = crate::seccomp::ioctl::UFFDIO_ZEROPAGE as u64;
-    const UFFDIO_CONTINUE: u64 = crate::seccomp::ioctl::UFFDIO_CONTINUE as u64;
-    const UFFDIO_REGISTER_MODE_MISSING: u64 = 1;
-    const UFFDIO_REGISTER_MODE_MINOR: u64 = 1 << 2;
     const UFFD_FEATURE_MINOR_HUGETLBFS: u64 = 1 << 9;
     const UFFD_FEATURE_MINOR_SHMEM: u64 = 1 << 10;
     /// One 2 MiB huge page.
@@ -49,10 +41,6 @@ mod uffd {
     pub const PAGES_PER_HUGE_PAGE: usize = HUGE_PAGE_BYTES / PAGE_BYTES;
     const UFFD_EVENT_PAGEFAULT: u8 = 0x12;
     const UFFD_PAGEFAULT_FLAG_MINOR: u64 = 1 << 2;
-    const BIT_WAKE: u64 = 1 << 0x02;
-    const BIT_COPY: u64 = 1 << 0x03;
-    const BIT_ZEROPAGE: u64 = 1 << 0x04;
-    const BIT_CONTINUE: u64 = 1 << 0x07;
     /// `/proc/self/pagemap`: one LE u64 per virtual page, the frame number in
     /// bits 0..55 and "present" in bit 63.
     const PAGEMAP_ENTRY_BYTES: u64 = size_of::<u64>() as u64;
@@ -66,37 +54,6 @@ mod uffd {
     /// 1 GiB per lazily restored region.
     pub const MAX_LAZY_PAGES: usize = 1 << 18;
 
-    #[repr(C)]
-    struct UffdioRange {
-        start: u64,
-        len: u64,
-    }
-    #[repr(C)]
-    struct UffdioRegister {
-        range: UffdioRange,
-        mode: u64,
-        ioctls: u64,
-    }
-    #[repr(C)]
-    struct UffdioCopy {
-        dst: u64,
-        src: u64,
-        len: u64,
-        mode: u64,
-        copy: i64,
-    }
-    #[repr(C)]
-    struct UffdioZeropage {
-        range: UffdioRange,
-        mode: u64,
-        zeropage: i64,
-    }
-    #[repr(C)]
-    struct UffdioContinue {
-        range: UffdioRange,
-        mode: u64,
-        mapped: i64,
-    }
     /// `struct uffd_msg`: 8-byte header, then `pagefault.flags`,
     /// `pagefault.address` and the thread-id union.
     #[repr(C)]
@@ -109,22 +66,9 @@ mod uffd {
     }
     const UFFD_MSG_BYTES: usize = size_of::<UffdMsg>();
     const _: () = assert!(std::mem::size_of::<UffdMsg>() == 32);
-    const _: () = assert!(std::mem::size_of::<UffdioRegister>() == 32);
-    const _: () = assert!(std::mem::size_of::<UffdioCopy>() == 40);
-    const _: () = assert!(std::mem::size_of::<UffdioZeropage>() == 32);
-    const _: () = assert!(std::mem::size_of::<UffdioContinue>() == 32);
 
     fn errno() -> i32 {
         std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-    }
-
-    /// # Safety
-    /// `arg` must point to a live, writable value of the structure that
-    /// `request` names, for the duration of the call.
-    unsafe fn ioctl_ptr<T>(fd: RawFd, request: u64, arg: *mut T) -> Result<(), i32> {
-        // SAFETY: forwarded caller contract; the kernel reads/writes *arg only.
-        let r = unsafe { libc::ioctl(fd, request as _, arg) };
-        if r < 0 { Err(errno()) } else { Ok(()) }
     }
 
     fn adopt(fd: libc::c_long) -> Result<OwnedFd, i32> {
@@ -135,6 +79,15 @@ mod uffd {
         // SAFETY: the kernel just returned this new descriptor; we own it.
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
+
+    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    use super::uffd_port::{
+        continue_range, copy_range, register_range, unregister_range, wake_range, zero_page,
+    };
+    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    use rust_uffd::{
+        continue_range, copy_range, register_range, unregister_range, wake_range, zero_page,
+    };
 
     #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
     pub use super::uffd_port::{free_huge_pages, probe_userfaultfd};
@@ -155,10 +108,139 @@ mod uffd {
     #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
     mod rust_uffd {
         use super::{
-            AsRawFd, OwnedFd, RawFd, UFFD_FEATURE_MINOR_HUGETLBFS, UffdError, UffdRoute,
-            Unavailable, adopt, ioctl_ptr,
+            AsRawFd, OwnedFd, PAGE_BYTES, RawFd, UFFD_FEATURE_MINOR_HUGETLBFS, UffdError,
+            UffdRoute, Unavailable, adopt, errno,
         };
         use crate::host::UffdProbe;
+        const UFFDIO_REGISTER: u64 = 0xC020_AA00;
+        const UFFDIO_UNREGISTER: u64 = 0x8010_AA01;
+        const UFFDIO_WAKE: u64 = crate::seccomp::ioctl::UFFDIO_WAKE as u64;
+        const UFFDIO_COPY: u64 = crate::seccomp::ioctl::UFFDIO_COPY as u64;
+        const UFFDIO_ZEROPAGE: u64 = crate::seccomp::ioctl::UFFDIO_ZEROPAGE as u64;
+        const UFFDIO_CONTINUE: u64 = crate::seccomp::ioctl::UFFDIO_CONTINUE as u64;
+        const UFFDIO_REGISTER_MODE_MISSING: u64 = 1;
+        const UFFDIO_REGISTER_MODE_MINOR: u64 = 1 << 2;
+        const BIT_WAKE: u64 = 1 << 0x02;
+        const BIT_COPY: u64 = 1 << 0x03;
+        const BIT_ZEROPAGE: u64 = 1 << 0x04;
+        const BIT_CONTINUE: u64 = 1 << 0x07;
+        #[repr(C)]
+        struct UffdioRange {
+            start: u64,
+            len: u64,
+        }
+        #[repr(C)]
+        struct UffdioRegister {
+            range: UffdioRange,
+            mode: u64,
+            ioctls: u64,
+        }
+        #[repr(C)]
+        struct UffdioCopy {
+            dst: u64,
+            src: u64,
+            len: u64,
+            mode: u64,
+            copy: i64,
+        }
+        #[repr(C)]
+        struct UffdioZeropage {
+            range: UffdioRange,
+            mode: u64,
+            zeropage: i64,
+        }
+        #[repr(C)]
+        struct UffdioContinue {
+            range: UffdioRange,
+            mode: u64,
+            mapped: i64,
+        }
+        const _: () = assert!(std::mem::size_of::<UffdioRegister>() == 32);
+        const _: () = assert!(std::mem::size_of::<UffdioCopy>() == 40);
+        const _: () = assert!(std::mem::size_of::<UffdioZeropage>() == 32);
+        const _: () = assert!(std::mem::size_of::<UffdioContinue>() == 32);
+        /// # Safety
+        /// `arg` must point to a live, writable value of the structure that
+        /// `request` names, for the duration of the call.
+        unsafe fn ioctl_ptr<T>(fd: RawFd, request: u64, arg: *mut T) -> Result<(), i32> {
+            // SAFETY: forwarded caller contract; the kernel reads/writes *arg only.
+            let r = unsafe { libc::ioctl(fd, request as _, arg) };
+            if r < 0 { Err(errno()) } else { Ok(()) }
+        }
+
+        pub(super) fn register_range(
+            fd: RawFd,
+            start: u64,
+            len: u64,
+            minor: bool,
+        ) -> Result<bool, i32> {
+            let (mode, need) = if minor {
+                (UFFDIO_REGISTER_MODE_MINOR, BIT_WAKE | BIT_CONTINUE)
+            } else {
+                (
+                    UFFDIO_REGISTER_MODE_MISSING,
+                    BIT_WAKE | BIT_COPY | BIT_ZEROPAGE,
+                )
+            };
+            let mut reg = UffdioRegister {
+                range: UffdioRange { start, len },
+                mode,
+                ioctls: 0,
+            };
+            // SAFETY: a live uffdio_register over the owned mapping.
+            unsafe { ioctl_ptr(fd, UFFDIO_REGISTER, &mut reg) }?;
+            Ok(reg.ioctls & need == need)
+        }
+
+        pub(super) fn copy_range(fd: RawFd, dst: u64, bytes: &[u8]) -> Result<(), i32> {
+            let mut c = UffdioCopy {
+                dst,
+                src: bytes.as_ptr() as u64,
+                len: bytes.len() as u64,
+                mode: 0,
+                copy: 0,
+            };
+            // SAFETY: the slice lives through the call and describes the
+            // full source range. The destination is in our registration.
+            unsafe { ioctl_ptr(fd, UFFDIO_COPY, &mut c) }
+        }
+
+        pub(super) fn zero_page(fd: RawFd, start: u64) -> Result<(), i32> {
+            let mut z = UffdioZeropage {
+                range: UffdioRange {
+                    start,
+                    len: PAGE_BYTES as u64,
+                },
+                mode: 0,
+                zeropage: 0,
+            };
+            // SAFETY: live uffdio_zeropage over one page of the region.
+            unsafe { ioctl_ptr(fd, UFFDIO_ZEROPAGE, &mut z) }
+        }
+
+        pub(super) fn continue_range(fd: RawFd, start: u64, len: u64) -> Result<(), i32> {
+            let mut c = UffdioContinue {
+                range: UffdioRange { start, len },
+                mode: 0,
+                mapped: 0,
+            };
+            // SAFETY: live uffdio_continue over pages of a MINOR-registered
+            // mapping we own; the kernel maps existing page-cache pages only.
+            unsafe { ioctl_ptr(fd, UFFDIO_CONTINUE, &mut c) }
+        }
+
+        pub(super) fn wake_range(fd: RawFd, start: u64, len: u64) -> Result<(), i32> {
+            let mut range = UffdioRange { start, len };
+            // SAFETY: a live uffdio_range over pages of our registration.
+            unsafe { ioctl_ptr(fd, UFFDIO_WAKE, &mut range) }
+        }
+
+        pub(super) fn unregister_range(fd: RawFd, start: u64, len: u64) -> Result<(), i32> {
+            let mut range = UffdioRange { start, len };
+            // SAFETY: a live uffdio_range over our complete mapping.
+            unsafe { ioctl_ptr(fd, UFFDIO_UNREGISTER, &mut range) }
+        }
+
         const UFFD_API: u64 = 0xAA;
         const UFFDIO_API: u64 = 0xC018_AA3F;
         const USERFAULTFD_IOC_NEW: u64 = 0xAA00;
@@ -315,6 +397,38 @@ mod uffd {
         }
     }
 
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[test]
+    fn uffd_range_errors_match_on_closed_descriptor() {
+        let bytes = [0u8; PAGE_BYTES];
+        let length = PAGE_BYTES as u64;
+        let fd = -1;
+        let start = length;
+        for minor in [false, true] {
+            assert_eq!(
+                register_range(fd, start, length, minor),
+                rust_uffd::register_range(fd, start, length, minor)
+            );
+        }
+        assert_eq!(
+            copy_range(fd, start, &bytes),
+            rust_uffd::copy_range(fd, start, &bytes)
+        );
+        assert_eq!(zero_page(fd, start), rust_uffd::zero_page(fd, start));
+        assert_eq!(
+            continue_range(fd, start, length),
+            rust_uffd::continue_range(fd, start, length)
+        );
+        assert_eq!(
+            wake_range(fd, start, length),
+            rust_uffd::wake_range(fd, start, length)
+        );
+        assert_eq!(
+            unregister_range(fd, start, length),
+            rust_uffd::unregister_range(fd, start, length)
+        );
+    }
+
     fn mmap(len: usize, flags: libc::c_int, fd: RawFd) -> Result<usize, UffdError> {
         // SAFETY: a fresh mapping at a kernel-chosen address; no existing
         // memory is affected. `fd` is -1 or a live descriptor we hold.
@@ -378,30 +492,8 @@ mod uffd {
                 .fill(index)
                 .map_err(|error| UffdError::Source { index, error })?;
             let r = match fill.bytes() {
-                None => {
-                    let mut z = UffdioZeropage {
-                        range: UffdioRange {
-                            start: dst,
-                            len: PAGE_BYTES as u64,
-                        },
-                        mode: 0,
-                        zeropage: 0,
-                    };
-                    // SAFETY: live uffdio_zeropage over one page of the region.
-                    unsafe { ioctl_ptr(fd, UFFDIO_ZEROPAGE, &mut z) }.map(|()| stats.zeroed += 1)
-                }
-                Some(bytes) => {
-                    let mut c = UffdioCopy {
-                        dst,
-                        src: bytes.as_ptr() as u64,
-                        len: PAGE_BYTES as u64,
-                        mode: 0,
-                        copy: 0,
-                    };
-                    // SAFETY: `src` is a live 4 KiB buffer (held by `fill`
-                    // until after the call); `dst` is one page of the region.
-                    unsafe { ioctl_ptr(fd, UFFDIO_COPY, &mut c) }.map(|()| stats.copied += 1)
-                }
+                None => zero_page(fd, dst).map(|()| stats.zeroed += 1),
+                Some(bytes) => copy_range(fd, dst, bytes).map(|()| stats.copied += 1),
             };
             drop(fill);
             Ok(r)
@@ -412,16 +504,6 @@ mod uffd {
     /// granule (4 KiB, or 2 MiB on a huge-page memfd) at a time.
     struct ContinueShared {
         granule: u64,
-    }
-    fn continue_range(fd: RawFd, start: u64, len: u64) -> Result<(), i32> {
-        let mut c = UffdioContinue {
-            range: UffdioRange { start, len },
-            mode: 0,
-            mapped: 0,
-        };
-        // SAFETY: live uffdio_continue over pages of a MINOR-registered
-        // mapping we own; the kernel maps existing page-cache pages only.
-        unsafe { ioctl_ptr(fd, UFFDIO_CONTINUE, &mut c) }
     }
     impl Resolve for ContinueShared {
         fn resolve(
@@ -451,14 +533,13 @@ mod uffd {
     }
 
     impl Registered {
-        /// Maps (`map_fd` = -1: anonymous) and registers in `mode`, requiring `need`.
+        /// Maps and registers anonymous MISSING or file-backed MINOR faults.
         fn new(
             pages: usize,
             features: u64,
             flags: libc::c_int,
             map_fd: RawFd,
-            mode: u64,
-            need: (u64, &'static str),
+            minor: bool,
             granule: usize,
         ) -> Result<Self, UffdError> {
             if pages == 0 || pages > MAX_LAZY_PAGES {
@@ -475,35 +556,27 @@ mod uffd {
                 pages,
                 granule,
                 route,
-                minor: mode == UFFDIO_REGISTER_MODE_MINOR,
+                minor,
                 unregistered: AtomicBool::new(false),
                 serving: AtomicBool::new(false),
             };
-            let mut reg = UffdioRegister {
-                range: region.range(),
-                mode,
-                ioctls: 0,
-            };
-            // SAFETY: `reg` is a live uffdio_register; the range is our mapping.
-            unsafe { ioctl_ptr(region.fd.as_raw_fd(), UFFDIO_REGISTER, &mut reg) }.map_err(
-                |errno| UffdError::Os {
+            let ready = register_range(region.fd.as_raw_fd(), base as u64, len as u64, minor)
+                .map_err(|errno| UffdError::Os {
                     op: "UFFDIO_REGISTER",
                     errno,
-                },
-            )?;
-            if reg.ioctls & need.0 != need.0 {
-                return Err(UffdError::Unavailable(Unavailable::MissingFeature(need.1)));
+                })?;
+            if !ready {
+                let need = if minor {
+                    "UFFDIO_CONTINUE"
+                } else {
+                    "UFFDIO_COPY/UFFDIO_ZEROPAGE"
+                };
+                return Err(UffdError::Unavailable(Unavailable::MissingFeature(need)));
             }
             if base % granule != 0 {
                 return Err(UffdError::InvalidRegion);
             }
             Ok(region)
-        }
-        fn range(&self) -> UffdioRange {
-            UffdioRange {
-                start: self.base as u64,
-                len: self.len as u64,
-            }
         }
         fn page_address(&self, index: usize) -> u64 {
             self.base as u64 + (index * PAGE_BYTES) as u64
@@ -511,10 +584,7 @@ mod uffd {
 
         fn fail(&self, error: UffdError) -> UffdError {
             if !self.unregistered.swap(true, Ordering::SeqCst) {
-                let mut range = self.range();
-                // SAFETY: `range` is a live uffdio_range over our mapping.
-                // Unregistering wakes threads blocked on MISSING faults only.
-                let _ = unsafe { ioctl_ptr(self.fd.as_raw_fd(), UFFDIO_UNREGISTER, &mut range) };
+                let _ = unregister_range(self.fd.as_raw_fd(), self.base as u64, self.len as u64);
                 // The kernel does not wake MINOR waiters on unregister: wake
                 // them explicitly (they then fault in the page normally).
                 let _ = self.wake(self.base as u64, self.len as u64);
@@ -523,13 +593,9 @@ mod uffd {
         }
 
         fn wake(&self, dst: u64, len: u64) -> Result<(), UffdError> {
-            let mut range = UffdioRange { start: dst, len };
-            // SAFETY: live uffdio_range over pages of our region.
-            unsafe { ioctl_ptr(self.fd.as_raw_fd(), UFFDIO_WAKE, &mut range) }.map_err(|errno| {
-                UffdError::Os {
-                    op: "UFFDIO_WAKE",
-                    errno,
-                }
+            wake_range(self.fd.as_raw_fd(), dst, len).map_err(|errno| UffdError::Os {
+                op: "UFFDIO_WAKE",
+                errno,
             })
         }
 
@@ -762,11 +828,7 @@ mod uffd {
                     0,
                     libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
                     -1,
-                    UFFDIO_REGISTER_MODE_MISSING,
-                    (
-                        BIT_WAKE | BIT_COPY | BIT_ZEROPAGE,
-                        "UFFDIO_COPY/UFFDIO_ZEROPAGE",
-                    ),
+                    false,
                     PAGE_BYTES,
                 )?,
             })
@@ -847,32 +909,16 @@ mod uffd {
                         None => dst.fill(0),
                     }
                 }
-                let len = (run.pages * PAGE_BYTES) as u64;
-                let mut c = UffdioCopy {
-                    dst: self.reg.page_address(run.start),
-                    src: batch.as_ptr() as u64,
-                    len,
-                    mode: 0,
-                    copy: 0,
-                };
-                // SAFETY: `src` is our live batch buffer of at least `len`
-                // bytes; `dst..dst+len` lies in the registered region.
-                match unsafe { ioctl_ptr(fd, UFFDIO_COPY, &mut c) } {
+                let len = run.pages * PAGE_BYTES;
+                match copy_range(fd, self.reg.page_address(run.start), &batch[..len]) {
                     Ok(()) => {
                         stats.copied += run.pages as u64;
                         stats.prefetched += run.pages as u64;
                     }
                     Err(e) if e == libc::EEXIST || e == libc::EAGAIN => {
                         for i in 0..run.pages {
-                            let mut c = UffdioCopy {
-                                dst: self.reg.page_address(run.start + i),
-                                src: batch[i * PAGE_BYTES..].as_ptr() as u64,
-                                len: PAGE_BYTES as u64,
-                                mode: 0,
-                                copy: 0,
-                            };
-                            // SAFETY: as above, one page.
-                            match unsafe { ioctl_ptr(fd, UFFDIO_COPY, &mut c) } {
+                            let page = &batch[i * PAGE_BYTES..(i + 1) * PAGE_BYTES];
+                            match copy_range(fd, self.reg.page_address(run.start + i), page) {
                                 Ok(()) => {
                                     stats.copied += 1;
                                     stats.prefetched += 1;
@@ -1185,8 +1231,7 @@ mod uffd {
                 features,
                 flags,
                 memfd.file.as_raw_fd(),
-                UFFDIO_REGISTER_MODE_MINOR,
-                (BIT_WAKE | BIT_CONTINUE, "UFFDIO_CONTINUE"),
+                true,
                 granule,
             )?;
             Ok(Self {
