@@ -22,6 +22,7 @@ const VERSION_MAX: u64 = 2;
 const READ_CHUNK: u64 = 4096;
 
 pub copy enum ChannelError {
+    InvalidEndpoint,
     DiscoveryRequired,
     ChannelWire {
         error: KwErr
@@ -43,6 +44,7 @@ pub copy enum ChannelError {
 
 pub struct Channel {
     socket: Socket,
+    owned_fd: i32,
     client: TlsClient,
     negotiated: bool,
     correlation: i64,
@@ -113,7 +115,7 @@ fn exchange(
 
 // Erase keys and release Pulse's driver and poller. The descriptor still
 // belongs to the caller. Attempt close_notify only on a clean shutdown.
-fn retire(inout channel: Channel, notify: bool) eff [Ffi[PulseSys], Ffi[Crypto]] {
+fn retire(inout channel: Channel, notify: bool) eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp]] {
     let ready = handle Fail[TlsError] in {
         tls_close(inout channel.client);
         true
@@ -130,10 +132,126 @@ fn retire(inout channel: Channel, notify: bool) eff [Ffi[PulseSys], Ffi[Crypto]]
         };
     }
     socket_close(inout channel.socket);
+    if channel.owned_fd != BORROWED {
+        let _ = FluxTcp::close(channel.owned_fd);
+        channel.owned_fd = BORROWED;
+    }
 }
 
-pub fn channel_close(inout channel: Channel) eff [Ffi[PulseSys], Ffi[Crypto]] {
+pub fn channel_close(inout channel: Channel) eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp]] {
     retire(inout channel, true);
+}
+
+const AF_INET: u16 = 2;
+const AF_INET6: u16 = 10;
+const SOCK_STREAM: i32 = 1;
+const SOCK_CLOEXEC: i32 = 524288;
+const SOCK_NONBLOCK: i32 = 2048;
+const SOCKADDR_IN: u32 = 16;
+const SOCKADDR_IN6: u32 = 28;
+const IPV4_BYTES: u64 = 4;
+const IPV6_BYTES: u64 = 16;
+const SECOND_WORD: u64 = 4;
+const THIRD_WORD: u64 = 8;
+const FOURTH_WORD: u64 = 12;
+const EINPROGRESS: u32 = 115;
+const POLLOUT: u16 = 4;
+const SOL_SOCKET: i32 = 1;
+const SO_ERROR: i32 = 4;
+const ERROR_BYTES: u32 = 4;
+const BORROWED: i32 = -1;
+
+fn transport(errno: u32) -> ChannelError {
+    ChannelError::ChannelTransport { error: SocketError::SocketIo { errno } }
+}
+
+// A writable socket can indicate a failed connection. Read SO_ERROR before
+// sending the TLS ClientHello. Report interrupted waits to the retry policy.
+fn connect_to(
+    fd: i32,
+    in addr: TcpAddress,
+    timeout_ms: i32
+) eff [Ffi[FluxTcp], Fail[ChannelError]] {
+    let size = if addr.family == AF_INET6 {
+        SOCKADDR_IN6
+    } else {
+        SOCKADDR_IN
+    };
+    let (rc, code) = FluxTcp::connect(fd, in addr, size);
+    if rc == 0 {
+        return;
+    }
+    if code != EINPROGRESS {
+        Fail::raise(transport(code));
+    }
+    let mut item = TcpWait { fd, events: POLLOUT, returned: 0 };
+    let (ready, wait_error) = FluxTcp::poll(inout item, 1, timeout_ms);
+    if ready < 0 {
+        Fail::raise(transport(wait_error));
+    }
+    if ready == 0 {
+        Fail::raise(ChannelError::ChannelTransport { error: SocketError::SocketTimeout });
+    }
+    let mut pending: i32 = 0;
+    let mut len = ERROR_BYTES;
+    let (result, option_error) = FluxTcp::getsockopt(
+        fd,
+        SOL_SOCKET,
+        SO_ERROR,
+        inout pending,
+        inout len
+    );
+    if result < 0 {
+        Fail::raise(transport(option_error));
+    }
+    if pending != 0 {
+        Fail::raise(transport(wrapping_u32(pending)));
+    }
+}
+
+// The resolver supplies address octets separately from the TLS server name.
+// Unlike channel_open, this entry owns its descriptor until retirement.
+pub fn channel_dial(
+    in ip: Slice[u8],
+    port: u16,
+    scope_id: u32,
+    timeout_ms: i32,
+    in host: Slice[u8],
+    in pinned_der: Slice[u8],
+    in pinned_public: Slice[u8]
+) -> Channel eff [Ffi[FluxTcp], Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
+    let v6 = ip.len() == IPV6_BYTES;
+    if timeout_ms < 0 || (!v6 && (ip.len() != IPV4_BYTES || scope_id != 0)) {
+        Fail::raise(ChannelError::InvalidEndpoint);
+    }
+    let word = FluxTcp::htonl(ip.try_read_u32_be(0).unwrap_or(0));
+    let addr = TcpAddress {
+        family: if v6 { AF_INET6 } else { AF_INET },
+        port: FluxTcp::htons(port),
+        ipv4_or_flow: if v6 { 0 } else { word },
+        first: if v6 { word } else { 0 },
+        second: FluxTcp::htonl(ip.try_read_u32_be(SECOND_WORD).unwrap_or(0)),
+        third: FluxTcp::htonl(ip.try_read_u32_be(THIRD_WORD).unwrap_or(0)),
+        fourth: FluxTcp::htonl(ip.try_read_u32_be(FOURTH_WORD).unwrap_or(0)),
+        scope_id
+    };
+    let kind = SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK;
+    let (fd, code) = FluxTcp::socket(wrapping_i32(widen_u64(addr.family)), kind, 0);
+    if fd < 0 {
+        Fail::raise(transport(code));
+    }
+    let mut channel = handle Fail[ChannelError] in {
+        connect_to(fd, in addr, timeout_ms);
+        channel_open(fd, timeout_ms, in host, in pinned_der, in pinned_public)
+    } with {
+        return value => value,
+        raise(error, _) => {
+            let _ = FluxTcp::close(fd);
+            Fail::raise(error)
+        },
+    };
+    channel.owned_fd = fd;
+    channel
 }
 
 // Borrow an already connected TCP descriptor. A failed handshake closes
@@ -144,7 +262,7 @@ pub fn channel_open(
     in host: Slice[u8],
     in pinned_der: Slice[u8],
     in pinned_public: Slice[u8]
-) -> Channel eff [Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
+) -> Channel eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
     let mut socket = handle Fail[SocketError] in {
         socket_attach(fd, timeout_ms)
     } with {
@@ -167,6 +285,7 @@ pub fn channel_open(
     let mut channel = Channel {
         socket,
         client,
+        owned_fd: BORROWED,
         negotiated: false,
         correlation: 0,
         versions: ChunkSeq::new[i64]()
@@ -197,7 +316,7 @@ pub fn channel_negotiate(
     correlation: i64,
     in client: Slice[u8],
     max_response: u64
-) -> u64 eff [Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
+) -> u64 eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
     let versions = handle Fail[KwErr] in {
         let request = req_api_versions(DISCOVERY_VERSION, correlation, in client);
         let reply = drive(inout channel, false, in request.as_slice(), max_response);
@@ -220,7 +339,7 @@ pub fn channel_call(
     inout channel: Channel,
     in request: Slice[u8],
     max_response: u64
-) -> ChunkSeq[u8] eff [Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
+) -> ChunkSeq[u8] eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
     if channel.negotiated {
         let mut at = LENGTH_SIZE;
         let (key, version) = handle Fail[KwErr] in {
@@ -254,7 +373,7 @@ pub fn channel_request(
     inout channel: Channel,
     in request: Slice[u8],
     max_response: u64
-) -> ChunkSeq[u8] eff [Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
+) -> ChunkSeq[u8] eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
     if !channel.negotiated {
         Fail::raise(ChannelError::DiscoveryRequired);
     }
@@ -289,7 +408,7 @@ pub fn channel_authenticate(
     in password: Slice[u8],
     max_rounds: u64,
     max_response: u64
-) -> i64 eff [Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
+) -> i64 eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
     let result: Result[i64, AuthError] = handle Fail[AuthError] in {
         let mut request = ChunkSeq::new[u8]();
         let mut state = auth_start(
@@ -345,7 +464,7 @@ fn drive(
     opening: bool,
     in request: Slice[u8],
     max_response: u64
-) -> ChunkSeq[u8] eff [Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
+) -> ChunkSeq[u8] eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
     let outcome: Result[ChunkSeq[u8], ChannelError] = handle Fail[TlsError] in {
         drive_transport(inout channel, opening, in request, max_response)
     } with {

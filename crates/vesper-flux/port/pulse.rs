@@ -1,5 +1,5 @@
 //! Replay the Apache Kafka trace over real loopback sockets. The Rust
-//! host supplies a connected fd. Pulse performs every client read and
+//! host tests both borrowed descriptors and Vesper-owned connections. Pulse performs every client read and
 //! write, including the TLS handshake and encrypted application records.
 extern crate vesper_crypto_sys;
 
@@ -92,6 +92,74 @@ fn pulse_kafka_tls_replay() {
     }
     channel::channel_close(&mut channel);
     worker.join().unwrap();
+}
+
+#[test]
+fn dial_replays_both_address_families_and_releases_its_socket() {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    for (addr, octets) in [
+        ("127.0.0.1", Ipv4Addr::LOCALHOST.octets().to_vec()),
+        ("::1", Ipv6Addr::LOCALHOST.octets().to_vec()),
+    ] {
+        let listener = TcpListener::bind((addr, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = peer(&PKCS_ECDSA_P256_SHA256, &[]);
+        let worker = std::thread::spawn(move || {
+            let (server, _) = listener.accept().unwrap();
+            server.set_read_timeout(Some(TIMEOUT)).unwrap();
+            broker(rustls::StreamOwned::new(peer.server, server));
+        });
+        let mut channel = channel::channel_dial(
+            &octets,
+            port,
+            0,
+            TIMEOUT_MS,
+            HOST.as_bytes(),
+            &peer.der,
+            &peer.public,
+        )
+        .unwrap();
+        let path = format!("/proc/self/fd/{}", channel.as_ref().owned_fd());
+        let socket = std::fs::read_link(&path).unwrap();
+        let mut trace = TRACE;
+        for _ in 0..PAIRS {
+            let response =
+                channel::channel_call(&mut channel, frame(&mut trace), MAX_REPLY).unwrap();
+            assert_eq!(response, &frame(&mut trace)[PREFIX..]);
+        }
+        channel::channel_close(&mut channel);
+        assert_ne!(std::fs::read_link(&path).ok(), Some(socket));
+        channel::channel_close(&mut channel);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn dial_rejects_invalid_endpoints_and_reports_connect_errors() {
+    let ip = std::net::Ipv4Addr::LOCALHOST.octets();
+    let dial = |addr: &[u8], scope, timeout| {
+        channel::channel_dial(addr, 0, scope, timeout, HOST.as_bytes(), &[], &[]).err()
+    };
+    for (addr, scope, timeout) in [
+        (&ip[..3], 0, TIMEOUT_MS),
+        (&ip[..], 1, TIMEOUT_MS),
+        (&ip[..], 0, -1),
+    ] {
+        assert_eq!(
+            dial(addr, scope, timeout),
+            Some(ChannelError::InvalidEndpoint)
+        );
+    }
+    let Some(ChannelError::ChannelTransport {
+        error: ChannelSocketError::SocketIo { errno },
+    }) = dial(&ip, 0, TIMEOUT_MS)
+    else {
+        panic!("expected TCP refusal before TLS");
+    };
+    assert_eq!(
+        std::io::Error::from_raw_os_error(errno as i32).kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
 }
 
 #[test]

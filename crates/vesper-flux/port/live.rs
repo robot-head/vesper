@@ -12,7 +12,6 @@ mod wire;
 use channel::vesper__flux_2auth__Mechanism as Mechanism;
 use rcgen::{CertificateParams, KeyPair};
 use std::net::{TcpListener, TcpStream};
-use std::os::fd::AsRawFd;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -168,7 +167,6 @@ auto.create.topics.enable=false
 }
 
 struct Connection {
-    _tcp: TcpStream,
     channel: channel::Channel,
 }
 
@@ -184,20 +182,21 @@ impl Connection {
         let port = client::client_endpoint(routes, node, &mut host).unwrap();
         assert_eq!(host, LOOPBACK.as_bytes());
         assert_eq!(port, i64::from(broker.port));
-        let tcp = TcpStream::connect((
-            std::str::from_utf8(&host).unwrap(),
+        let ip = std::str::from_utf8(&host)
+            .unwrap()
+            .parse::<std::net::Ipv4Addr>()
+            .unwrap();
+        let channel = channel::channel_dial(
+            &ip.octets(),
             u16::try_from(port).unwrap(),
-        ))
-        .unwrap();
-        let channel = channel::channel_open(
-            tcp.as_raw_fd(),
+            0,
             TIMEOUT_MS,
             HOST.as_bytes(),
             &broker.cert,
             &broker.public_key,
         )
         .unwrap();
-        let mut conn = Self { _tcp: tcp, channel };
+        let mut conn = Self { channel };
         let count = channel::channel_negotiate(
             &mut conn.channel,
             DISCOVERY_ID,
