@@ -1130,6 +1130,7 @@ impl<'a> ScriptModule<'a> {
         const UNDEFINED_ELEMENT: &str = "\"undefined element\"";
         const TABLE_ACCESS: &str = "\"out of bounds table access\"";
         const UNINITIALIZED_ELEMENT: &str = "\"uninitialized element\"";
+        const UNINITIALIZED_AT_TWO: &str = "\"uninitialized element 2\"";
         const TYPE_MISMATCH: &str = "\"indirect call type mismatch\"";
         const SCRIPT_BUDGET: u64 = 1_000_000;
         const CALL: &str = "(invoke ";
@@ -1195,7 +1196,9 @@ impl<'a> ScriptModule<'a> {
                 INVALID_INTEGER => (BAD_CONVERSION, Trap::BadConversionToInteger),
                 UNREACHABLE_CODE => (UNREACHABLE, Trap::UnreachableCodeReached),
                 UNDEFINED_ELEMENT | TABLE_ACCESS => (TABLE_BOUNDS, Trap::TableOutOfBounds),
-                UNINITIALIZED_ELEMENT => (NULL_ELEMENT, Trap::IndirectCallToNull),
+                UNINITIALIZED_ELEMENT | UNINITIALIZED_AT_TWO => {
+                    (NULL_ELEMENT, Trap::IndirectCallToNull)
+                }
                 TYPE_MISMATCH => (BAD_SIGNATURE, Trap::BadSignature),
                 _ => panic!("{line}"),
             };
@@ -1302,11 +1305,83 @@ fn mutable_tables_preserve_overlapping_copies_and_indirect_dispatch() {
 }
 
 #[test]
+fn passive_elements_drop_per_instance_and_validate_before_writes() {
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    let text = r#"module
+      (type $t (func (result i32)))
+      (table $t 2 funcref)
+      (func $x (result i32) i32.const 23)
+      (elem $p funcref (ref.func $x) (ref.null func))
+      (elem $d declare func $x)
+      (func (export "init") (param i32 i32)
+        (table.init $t $p (i32.const 0) (local.get 0) (local.get 1)))
+      (func (export "declared") (param i32)
+        (table.init $t $d (i32.const 0) (i32.const 0) (local.get 0)))
+      (func (export "drop") (elem.drop $p))
+      (func (export "read") (result i32)
+        (call_indirect $t (type $t) (i32.const 0))))"#;
+    let mut first = ScriptModule::new(&literals.engine, text, false);
+    let mut second = ScriptModule::new(&literals.engine, text, false);
+    for (kind, line) in [
+        (RETURN, r#"(invoke "init" (i32.const 0) (i32.const 2)))"#),
+        (
+            TRAP,
+            r#"(invoke "init" (i32.const 1) (i32.const 2)) "out of bounds table access")"#,
+        ),
+        (RETURN, r#"(invoke "read") (i32.const 23))"#),
+        (RETURN, r#"(invoke "declared" (i32.const 0)))"#),
+        (
+            TRAP,
+            r#"(invoke "declared" (i32.const 1)) "out of bounds table access")"#,
+        ),
+        (RETURN, r#"(invoke "drop"))"#),
+        (RETURN, r#"(invoke "drop"))"#),
+        (RETURN, r#"(invoke "init" (i32.const 0) (i32.const 0)))"#),
+        (
+            TRAP,
+            r#"(invoke "init" (i32.const 1) (i32.const 0)) "out of bounds table access")"#,
+        ),
+        (
+            TRAP,
+            r#"(invoke "init" (i32.const 0) (i32.const 1)) "out of bounds table access")"#,
+        ),
+        (RETURN, r#"(invoke "read") (i32.const 23))"#),
+    ] {
+        first.action(&mut literals, kind, line);
+    }
+    second.action(
+        &mut literals,
+        TRAP,
+        r#"(invoke "read") "uninitialized element")"#,
+    );
+    second.action(
+        &mut literals,
+        RETURN,
+        r#"(invoke "init" (i32.const 0) (i32.const 1)))"#,
+    );
+    second.action(&mut literals, RETURN, r#"(invoke "read") (i32.const 23))"#);
+    for text in [
+        "(module (table 1 funcref) (elem externref) (func unreachable table.init 0))",
+        "(module (table 1 funcref) (elem funcref) (func unreachable table.init 1))",
+        "(module (func elem.drop 0))",
+        "(module (table 1 funcref) (elem (i32.const 0) externref (ref.null extern)))",
+    ] {
+        let bytes = wat::parse_str(text).unwrap();
+        assert!(Module::validate(&literals.engine, &bytes).is_err());
+        assert_eq!(wasm_open_core(&bytes, &mut [], BUDGET).err(), Some(INVALID));
+    }
+}
+
+#[test]
 #[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
 fn upstream_scalar_actions() {
     use std::{env, fs, path::PathBuf};
     // Script, modules, invocations (including traps), invalid, malformed.
-    const FILES: [(&str, usize, usize, usize, usize); 57] = [
+    const FILES: [(&str, usize, usize, usize, usize); 58] = [
+        ("bulk-memory/bulk.wast", 13, 104, 0, 0),
         ("table_size.wast", 1, 36, 2, 0),
         ("table_get.wast", 1, 10, 5, 0),
         ("table_set.wast", 1, 18, 7, 0),
