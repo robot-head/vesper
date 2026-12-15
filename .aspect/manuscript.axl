@@ -3,7 +3,7 @@
 load("@std//hash.axl", "sha256")
 load("./lib/html-fixture.axl", "fragment_attribute", "tags")
 load("./lib/kernel-replay.axl", "AUDIT_SCHEMA_VERSION", "STANDARD_AXIOMS", "kernel_replay", "validate_report")
-load("./lib/lean-modules.axl", "lean_modules", "lean_order")
+load("./lib/lean-modules.axl", "lean_modules", "lean_order", "lean_source_args")
 load("./lib/lean-signatures.axl", "lean_headers")
 load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
 load("./logos-sweep.axl", "ARENA_PROOF", "STATE_FIXTURE", "STATE_HELPERS", "STATE_INPUTS", "STATE_PROOF", "arena_exports", "state_exports")
@@ -195,7 +195,11 @@ def _compile_sources(ctx, root, audits, lean, vesper, wasmtime = None):
         source = modules[name]
         output = artifacts + "/" + source.relative[:-5] + ".olean"
         ctx.std.fs.create_dir_all(output.rpartition("/")[0])
-        capture(ctx, lean, ["-o", output, source.relative], source.tree, {"LEAN_PATH": artifacts})
+        # Lean reports elaboration errors on stdout. Keep those diagnostics
+        # visible on failure without mixing them into the JSON receipt.
+        job = command(ctx, lean, ["-o", output] + lean_source_args(source), source.tree, {"LEAN_PATH": artifacts})
+        result = job.stdout("piped").stderr("piped").spawn().wait_with_output()
+        _require(result.status.success, "Lean failed for %s\n%s%s" % (name, result.stdout, result.stderr))
     return artifacts
 
 def _audit_sources(ctx, root, audits, lean, vesper):
@@ -559,6 +563,7 @@ test = task(
 
 _WAL_CANDIDATE = "wal.wasm"
 _WAL_ENTRY = "vesper:program/entry@0.1.0#main"
+_WAL_RECEIPT_VERSION = 1
 _WAL_MODEL = "WalSafety"
 _AUDIT = "tools/proof-audit/Audit.lean"
 _WAL_MODEL_THEOREMS = ["Vesper.WalSafety.SingleSlot." + name for name in ["crc_correspondence", "append_contract"]]
@@ -834,7 +839,8 @@ chapter_one = task(
 )
 
 _WAL_USAGE = "aspect manuscript wal-evidence -- WASMTIME STAGE2.wasm CLI.wasm LEAN CANDIDATE.wasm"
-_BOOTSTRAP_USAGE = "aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN CANDIDATE.wasm CORE.wasm WAC CRANELIFT.wasm"
+_BOOTSTRAP_INPUTS = ["WASMTIME", "CLI.wasm", "LEAN", "CANDIDATE.wasm", "CORE.wasm", "WAC"]
+_BOOTSTRAP_USAGE = "aspect manuscript bootstrap-evidence -- " + " ".join(_BOOTSTRAP_INPUTS)
 _WAL_NATIVE_INPUTS = ["COMPILER", "AARCH64_GCC", "QEMU"]
 _WAL_NATIVE_USAGE = "aspect manuscript wal-native -- [WASMTIME] " + " ".join(_WAL_NATIVE_INPUTS)
 _WAL_X86 = "x86_64-unknown-linux-gnu"
@@ -908,10 +914,10 @@ def _check_inputs(expected, actual):
         _require(value == actual.get(key), "Input mismatch for " + key)
 
 def _bootstrap_evidence(ctx):
-    if len(ctx.args.tool_args) != 7:
+    if len(ctx.args.tool_args) != len(_BOOTSTRAP_INPUTS):
         ctx.std.process.exit(2, _BOOTSTRAP_USAGE)
     root, cwd = ctx.std.env.aspect_root_dir(), ctx.std.env.current_dir()
-    wasmtime, cli, lean, candidate, core, wac, cranelift = [root_path(cwd, value) for value in ctx.args.tool_args]
+    wasmtime, cli, lean, candidate, core, wac = [root_path(cwd, value) for value in ctx.args.tool_args]
     chain = scratch_dir(ctx, "manuscript-bootstrap-")
     stage = root + "/" + _STAGE_SEED
     hashes = {_STAGE_SEED: _file_hash(ctx, stage)}
@@ -939,9 +945,9 @@ def _bootstrap_evidence(ctx):
         "--env", _WIDE_HEAP, "--argv0", "stage2", stage, "packages/vesper-cli", "/out/cli_wasm_core.wasm", "main",
     ], chain)
     capture(ctx, "cmp", [core, rebuilt], chain)
-    capture(ctx, wac, ["plug", rebuilt, "--plug", cranelift, "--plug", receipt, "-o", composed], chain)
+    capture(ctx, wac, ["plug", rebuilt, "--plug", receipt, "-o", composed], chain)
     inputs = {
-        "wasmtime": wasmtime, "wac": wac, "cranelift": cranelift, "receipt": receipt,
+        "wasmtime": wasmtime, "wac": wac, "receipt": receipt,
         "cli_wasm_core.wasm": rebuilt, "recomposed.wasm": composed, "cli.wasm": cli,
     }
     for key, path in inputs.items():
@@ -1033,7 +1039,7 @@ def _check_wal(ctx, root, wasmtime, stage, cli, lean, candidate, chain, generati
     _require(hashes["stage2.wasm"] == _file_hash(ctx, stage) and hashes["cli.wasm"] == _file_hash(ctx, cli),
              "Tool changed during verification")
     ctx.std.io.stdout.write(json.encode({
-        "schema_version": 1,
+        "schema_version": _WAL_RECEIPT_VERSION,
         "entry": _WAL_ENTRY,
         "sha256": hashes,
         "lean": capture(ctx, lean, ["--version"], work).strip(),
