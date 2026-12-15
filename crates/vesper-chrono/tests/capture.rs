@@ -5,6 +5,57 @@ use vesper_chrono::capture::{
     CaptureConfig, CaptureError, SYSFS_PMU_ROOT, TracePmu, capture_command, parse_format, probe,
 };
 
+#[cfg(vesper_port)]
+#[test]
+fn sysfs_device_priority_and_errors_match_vesper() {
+    use vesper_chrono::capture::probe_vesper;
+
+    const DEVICES: [&str; 4] = ["intel_pt", "cs_etm", "arm_spe_0", "arm_spe"];
+    const FORMATS: [&str; 4] = ["tsc", "timestamp", "branch", "ts_enable"];
+    let root = std::env::temp_dir().join(format!("chrono-probe-parity-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let check = || assert_eq!(probe_vesper(&root), probe(&root));
+    check();
+    for device in DEVICES.into_iter().rev() {
+        let dir = root.join(device);
+        let formats = dir.join("format");
+        std::fs::create_dir_all(&formats).unwrap();
+        let kind = dir.join("type");
+        for text in [
+            "",
+            "+",
+            "-1",
+            "9.0",
+            "4294967296",
+            "4294967296x",
+            "+4294967295",
+            "0",
+            " 9\n",
+        ] {
+            std::fs::write(&kind, text).unwrap();
+            check();
+        }
+        for mask in 0..(1 << FORMATS.len()) {
+            for (bit, name) in FORMATS.iter().enumerate() {
+                let path = formats.join(name);
+                if mask & (1 << bit) != 0 {
+                    std::fs::write(path, format!("config:{bit}-{}\n", bit + 1)).unwrap();
+                } else if path.exists() {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+            check();
+        }
+        for name in FORMATS {
+            let path = formats.join(name);
+            std::fs::write(&path, "config:64").unwrap();
+            check();
+            std::fs::write(path, "config:0-63").unwrap();
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn format_fields_parse() {
     assert_eq!(parse_format("config:10\n"), Some(1 << 10));
