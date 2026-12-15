@@ -8,6 +8,7 @@ use vesper_prism_h3::{
     transport::{Transport, TransportError},
 };
 use wire::*;
+pub(super) use wire::{MTU, PKT_QUEUE};
 
 const SERVER_CERT: &[u8] = include_bytes!("../fixtures/server.der");
 const SERVER_KEY: &[u8] = include_bytes!("../fixtures/server.key.der");
@@ -65,7 +66,7 @@ pub struct Pair {
     wire: Arc<Wire>,
     pub client: ScheduledTransport,
     pub server: ScheduledTransport,
-    now: u64,
+    pub(super) now: u64,
 }
 
 const ADDRESS_KEY: &[u8] = &[0x63; 32];
@@ -490,6 +491,17 @@ impl Pair {
         assert!(self.server.sync_listener(&mut listener, &owner).is_err());
     }
 
+    pub fn client_packet(&mut self) -> bool {
+        let mut buf = [0; MTU];
+        let n = self.client.send(self.now, &mut buf).unwrap();
+        if n == 0 {
+            return false;
+        }
+        self.wire.transfer(&mut buf[..n], true);
+        self.server.receive(&mut buf[..n], self.now).unwrap();
+        true
+    }
+
     pub fn step(&mut self) {
         self.now += MS;
         for ep in [&mut self.client, &mut self.server] {
@@ -497,12 +509,9 @@ impl Pair {
                 ep.timeout(self.now).unwrap();
             }
         }
-        transfer(
-            &self.wire,
-            &mut self.client,
-            &mut self.server,
-            self.now,
-            true,
+        assert!(
+            (0..PKT_QUEUE).any(|_| !self.client_packet()),
+            "client failed to drain"
         );
         transfer(
             &self.wire,

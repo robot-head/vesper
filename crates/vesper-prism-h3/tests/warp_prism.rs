@@ -626,3 +626,124 @@ fn vesper_endpoint_delivers_transport_events_and_credit() {
     net.client.close(Code::NO_ERROR);
     assert_eq!(net.client.open_bidi(), Err(TransportError::Closed));
 }
+
+#[cfg(feature = "vesper-endpoint")]
+#[test]
+fn vesper_endpoint_matches_warp_priority_order_after_reprioritization() {
+    use vesper_prism_h3::endpoint::Cipher;
+    use vesper_warp::stream::{PacketFrames, Priority, SentFrame, StreamSet};
+    const STREAMS: usize = 5;
+    use endpoint::MTU;
+    let mut net = endpoint::Pair::new(Cipher::Aes128Gcm);
+    net.step();
+    let cfg = StreamConfig::default();
+    let mut reference = StreamSet::new(Role::Client, cfg, cfg.local_params()).unwrap();
+    let ids: [_; STREAMS] = std::array::from_fn(|_| {
+        let id = net.client.open_bidi().unwrap();
+        assert_eq!(id, reference.open(false).unwrap());
+        id
+    });
+    for (pn, priorities) in [
+        [(4, true), (1, false), (4, true), (1, false), (0, true)],
+        [(3, true), (3, true), (3, true), (3, true), (3, true)],
+        [(7, false), (3, true), (1, false), (0, false), (7, true)],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (&id, (urgency, incremental)) in ids.iter().zip(priorities).rev() {
+            assert_eq!(net.client.write(id, b"x").unwrap(), 1);
+            assert_eq!(reference.write(id, b"x").unwrap(), 1);
+            net.client.set_priority(id, urgency, incremental);
+            reference
+                .set_priority(
+                    id,
+                    Priority {
+                        urgency,
+                        incremental,
+                    },
+                )
+                .unwrap();
+        }
+        let mut record = PacketFrames::default();
+        assert!(reference.fill(&mut [0; MTU], &mut record) > 0);
+        let expected: Vec<_> = record
+            .frames()
+            .iter()
+            .filter_map(|frame| match frame {
+                SentFrame::Stream { stream_id, .. } => Some(*stream_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(expected.len(), STREAMS);
+        reference.commit(pn as u64, &record);
+        let mut received = vec![];
+        while net.client_packet() {
+            for id in ids {
+                let mut b = [0];
+                if let Ok(r) = net.server.read(id, &mut b)
+                    && r.len > 0
+                {
+                    assert_eq!(&b, b"x");
+                    received.push(id);
+                }
+            }
+        }
+        assert_eq!(received, expected);
+        reference.on_packet_acked(pn as u64);
+        net.step();
+    }
+}
+
+#[cfg(feature = "vesper-endpoint")]
+#[test]
+fn vesper_endpoint_keeps_pending_fin_until_ack_and_discards_unsent_reset_data() {
+    use endpoint::{MTU, PKT_QUEUE as POLLS};
+    use vesper_prism_h3::{endpoint::Cipher, transport::TransportError};
+    let mut net = endpoint::Pair::new(Cipher::Aes128Gcm);
+    net.step();
+    let id = net.client.open_uni().unwrap();
+    let payload = b"terminal";
+    assert_eq!(net.client.write(id, payload).unwrap(), payload.len());
+    net.client.finish(id).unwrap();
+    let mut dropped = 0;
+    for _ in 0..POLLS {
+        if net.client.send(net.now, &mut [0; MTU]).unwrap() == 0 {
+            break;
+        }
+        dropped += 1;
+    }
+    assert!(dropped > 0);
+    assert_eq!(net.client.finish(id), Ok(()));
+    assert_eq!(net.server.accept(), None);
+    for _ in 0..POLLS {
+        let deadline = net.client.deadline().min(net.server.deadline());
+        assert_ne!(deadline, u64::MAX);
+        net.now = net.now.max(deadline);
+        net.step();
+        if net.server.accept() == Some(id) {
+            break;
+        }
+    }
+    let mut bytes = [0; MTU];
+    let r = net.server.read(id, &mut bytes).unwrap();
+    assert!(r.fin);
+    assert_eq!(&bytes[..r.len], payload);
+    for _ in 0..POLLS {
+        net.step();
+    }
+    assert_eq!(net.client.finish(id), Err(TransportError::UnknownStream));
+    let id = net.client.open_uni().unwrap();
+    assert_eq!(net.client.write(id, payload).unwrap(), payload.len());
+    net.client.reset(id, Code::REQUEST_CANCELLED);
+    net.step();
+    assert_eq!(net.server.accept(), Some(id));
+    assert_eq!(
+        net.server.read(id, &mut bytes),
+        Err(TransportError::Reset(Code::REQUEST_CANCELLED.0))
+    );
+    assert_eq!(
+        net.server.read(id, &mut bytes),
+        Err(TransportError::UnknownStream)
+    );
+}

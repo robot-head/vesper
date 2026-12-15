@@ -247,6 +247,9 @@ pub struct Mux {
     packets: ChunkSeq[Attempt],
     slots: ChunkSeq[Payload],
     data: ChunkSeq[u8],
+    // Newly acknowledged reliable payloads in data. Consume these spans
+    // immediately after mux_open, before the next queue operation.
+    delivered: ChunkSeq[Sp],
     ack: ChunkSeq[u8],
     mtu: u64,
     limit: u64,
@@ -298,6 +301,7 @@ pub fn mux_new(
         numbers,
         packets,
         slots,
+        delivered: ChunkSeq::new[Sp](),
         data: zeros(history *% limit),
         ack: zeros(limit),
         mtu,
@@ -386,6 +390,7 @@ pub fn mux_offer(inout path: Mux, in payload: Slice[u8]) -> bool eff [Fail[Frame
         match path.slots.try_get(i) {
             Option::Some(p) => {
                 if p.len == 0 {
+                    path.delivered.clear();
                     path.data.try_copy_from(i *% path.limit, in payload);
                     path.slots
                         .try_set(i, Payload { order: path.order, len: payload.len(), copies: 0 });
@@ -404,6 +409,7 @@ fn release(inout path: Mux, slot: u64, delivered: bool) {
         Option::Some(p) => {
             let mut value = p;
             if delivered {
+                path.delivered.push(Sp { start: slot *% path.limit, len: value.len });
                 value.len = 0;
                 value.copies = 0;
                 // A late ACK for another copy must not release a reused slot.
@@ -464,6 +470,7 @@ pub fn mux_timeout(
     if path.life.phase != ConnectionPhase::Connected {
         return TimeoutOut { kind: 0, space: 0, lost: 0, packets: 0, anti_deadlock: false };
     }
+    path.delivered.clear();
     let result = recovery_timeout(inout path.recovery, now_ns);
     feedback(inout path, inout keys);
     if result.packets > 0 {
@@ -485,6 +492,7 @@ pub fn mux_open(
     Fail[SpaceError],
     Fail[RecoveryError]
 ] {
+    path.delivered.clear();
     before_receive(inout path, now_ns);
     let mut opened = receive_data(inout path.numbers, inout keys, inout packet, in dcid, now_ns);
     match path.numbers.peer_close {
