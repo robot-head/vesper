@@ -23,14 +23,14 @@ use super::encode::EXP_SCALE_RANGE;
 use super::ipc::IpcReader;
 use super::model::{ExpBuckets, NumberValue};
 use super::proto::{ArrowPayloadType, BatchArrowRecords};
-use super::schema::{self, value_type, SPAN_ID_BYTES, TRACE_ID_BYTES};
+use super::schema::{self, SPAN_ID_BYTES, TRACE_ID_BYTES, value_type};
 use arrow_array::{
+    Array, ArrayRef, ArrowPrimitiveType, RecordBatch, StructArray,
     cast::AsArray,
     types::{
         DurationNanosecondType, Float64Type, Int32Type, Int64Type, TimestampNanosecondType,
-        UInt16Type, UInt32Type, UInt64Type, UInt8Type,
+        UInt8Type, UInt16Type, UInt32Type, UInt64Type,
     },
-    Array, ArrayRef, ArrowPrimitiveType, RecordBatch, StructArray,
 };
 use arrow_schema::{ArrowError, DataType, Field, TimeUnit};
 use std::cell::Cell;
@@ -425,12 +425,12 @@ impl OtapDecoder {
         self.string_budget.set(self.limits.max_decoded_string_bytes);
         match self.limits.headers {
             HeaderPolicy::Reject if !batch.headers.is_empty() => {
-                return Err(DecodeError::HeadersUnsupported)
+                return Err(DecodeError::HeadersUnsupported);
             }
             HeaderPolicy::KeepRaw { max_bytes } | HeaderPolicy::Decode { max_bytes, .. }
                 if batch.headers.len() > max_bytes =>
             {
-                return Err(DecodeError::HeadersTooLarge)
+                return Err(DecodeError::HeadersTooLarge);
             }
             _ => {}
         }
@@ -873,63 +873,104 @@ fn ids(c: &C<'_>) -> Result<(Vec<Option<u32>>, u32), DecodeError> {
 const ID_OK: u64 = 0;
 const ID_OVERFLOW: u64 = 1;
 
+fn decode_ids(
+    values: &mut [u32],
+    valid: &[u8],
+    same: &[u8],
+    max: u32,
+    name: &'static str,
+) -> Result<(), DecodeError> {
+    match crate::binding::otap_decode_ids(values, valid, same, u64::from(max)) {
+        ID_OK => Ok(()),
+        ID_OVERFLOW => Err(DecodeError::IdOverflow(name)),
+        _ => unreachable!("id masks are built from the same column"),
+    }
+}
+
+#[test]
+fn typed_identifiers_match_the_packed_codecs() {
+    use crate::binding::{
+        otap_decode_ids, otap_delta_decode, otap_quasi_decode, otap_row_delta_decode,
+    };
+
+    for max in [u32::from(u16::MAX), u32::MAX] {
+        let limit = u64::from(max);
+        for input in [[0, 1, 2, 3], [max, 1, 0, 1], [1, 0, max, 1], [0, max, 0, 0]] {
+            let packed: Vec<_> = input.iter().flat_map(|id| id.to_le_bytes()).collect();
+            for bits in 0..(1 << input.len()) {
+                let mask: Vec<_> = (0..input.len())
+                    .map(|i| u8::from(bits & (1 << i) != 0))
+                    .collect();
+                let mut expected = vec![0; packed.len()];
+                let status = otap_delta_decode(&packed, &mask, limit, &mut expected);
+                let mut values = input;
+                assert_eq!(otap_decode_ids(&mut values, &mask, &[], limit), status);
+                if status == ID_OK {
+                    for (i, bytes) in expected.as_chunks::<4>().0.iter().enumerate() {
+                        let want = if mask[i] == 0 {
+                            input[i]
+                        } else {
+                            u32::from_le_bytes(*bytes)
+                        };
+                        assert_eq!(values[i], want);
+                    }
+                }
+                let status = otap_quasi_decode(&packed, &mask, limit, &mut expected);
+                let mut values = input;
+                assert_eq!(otap_decode_ids(&mut values, &[], &mask, limit), status);
+                if status == ID_OK {
+                    assert_eq!(values.map(u32::to_le_bytes), expected.as_chunks::<4>().0);
+                }
+            }
+            let mut expected = vec![0; packed.len()];
+            let status = otap_row_delta_decode(&packed, limit, &mut expected);
+            let mut values = input;
+            assert_eq!(otap_decode_ids(&mut values, &[], &[], limit), status);
+            if status == ID_OK {
+                assert_eq!(values.map(u32::to_le_bytes), expected.as_chunks::<4>().0);
+            }
+        }
+    }
+    let mut values = [1, 2];
+    assert_ne!(otap_decode_ids(&mut values, &[1], &[], 10), ID_OK);
+    assert_ne!(otap_decode_ids(&mut values, &[], &[1], 10), ID_OK);
+    assert_eq!(values, [1, 2]);
+    assert_eq!(otap_decode_ids(&mut [], &[], &[], 10), ID_OK);
+}
+
 /// Delta (each non-null value adds to the previous non-null id) or plain.
 fn delta_ids(c: &C<'_>) -> Result<Vec<Option<u32>>, DecodeError> {
-    let (values, max) = ids(c)?;
+    let (mut values, max) = ids(c)?;
     if codec(c, Codec::Delta)? == Codec::Plain {
         return Ok(values);
     }
-    let mut raw = Vec::with_capacity(values.len() * size_of::<u32>());
+    let mut raw = Vec::with_capacity(values.len());
     let mut valid = Vec::with_capacity(values.len());
     for v in &values {
         valid.push(u8::from(v.is_some()));
-        raw.extend_from_slice(&v.unwrap_or(0).to_le_bytes());
+        raw.push(v.unwrap_or(0));
     }
-    let mut decoded = vec![0u8; raw.len()];
-    match crate::binding::otap_delta_decode(&raw, &valid, u64::from(max), &mut decoded) {
-        ID_OK => {}
-        ID_OVERFLOW => return Err(DecodeError::IdOverflow(c.name)),
-        _ => unreachable!("unexpected delta decode code"),
+    decode_ids(&mut raw, &valid, &[], max, c.name)?;
+    for (slot, value) in values.iter_mut().zip(raw) {
+        if slot.is_some() {
+            *slot = Some(value);
+        }
     }
-    Ok(values
-        .into_iter()
-        .enumerate()
-        .map(|(i, v)| {
-            v.map(|_| {
-                let start = i * size_of::<u32>();
-                u32::from_le_bytes(
-                    decoded[start..start + size_of::<u32>()]
-                        .try_into()
-                        .expect("4 bytes"),
-                )
-            })
-        })
-        .collect())
+    Ok(values)
 }
+
 /// Quasi-delta: a difference to the previous row's id when `same(i)`.
 fn quasi_ids(c: &C<'_>, same: impl Fn(usize) -> bool) -> Result<Vec<u32>, DecodeError> {
     let (values, max) = ids(c)?;
     let quasi = codec(c, Codec::Quasi)? == Codec::Quasi;
-    let mut raw = Vec::with_capacity(values.len() * size_of::<u32>());
+    let mut raw = Vec::with_capacity(values.len());
     let mut same_mask = Vec::with_capacity(values.len());
     for (i, v) in values.into_iter().enumerate() {
-        let v = v.ok_or(DecodeError::NullValue(c.name))?;
-        raw.extend_from_slice(&v.to_le_bytes());
+        raw.push(v.ok_or(DecodeError::NullValue(c.name))?);
         same_mask.push(u8::from(quasi && i > 0 && same(i)));
     }
-    let mut decoded = vec![0u8; raw.len()];
-    match crate::binding::otap_quasi_decode(&raw, &same_mask, u64::from(max), &mut decoded) {
-        ID_OK => {}
-        ID_OVERFLOW => return Err(DecodeError::IdOverflow(c.name)),
-        _ => unreachable!("unexpected quasi decode code"),
-    }
-    Ok(decoded
-        .as_chunks::<{ size_of::<u32>() }>()
-        .0
-        .iter()
-        .copied()
-        .map(u32::from_le_bytes)
-        .collect())
+    decode_ids(&mut raw, &[], &same_mask, max, c.name)?;
+    Ok(raw)
 }
 
 // ------------------------------------------------------------------ related data
@@ -1231,32 +1272,14 @@ struct MetricMeta {
 fn row_delta_parents(c: &C<'_>) -> Result<Vec<u32>, DecodeError> {
     let (raw, max) = ids(c)?;
     let plain = codec(c, Codec::Delta)? == Codec::Plain;
-    let mut bytes = Vec::with_capacity(raw.len() * size_of::<u32>());
-    for v in raw {
-        let v = v.ok_or(DecodeError::NullValue("parent_id"))?;
-        bytes.extend_from_slice(&v.to_le_bytes());
+    let mut values = raw
+        .into_iter()
+        .map(|v| v.ok_or(DecodeError::NullValue("parent_id")))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !plain {
+        decode_ids(&mut values, &[], &[], max, "parent_id")?;
     }
-    if plain {
-        return Ok(bytes
-            .as_chunks::<{ size_of::<u32>() }>()
-            .0
-            .iter()
-            .copied()
-            .map(u32::from_le_bytes)
-            .collect());
-    }
-    let mut decoded = vec![0u8; bytes.len()];
-    match crate::binding::otap_row_delta_decode(&bytes, u64::from(max), &mut decoded) {
-        ID_OK => Ok(decoded
-            .as_chunks::<{ size_of::<u32>() }>()
-            .0
-            .iter()
-            .copied()
-            .map(u32::from_le_bytes)
-            .collect()),
-        ID_OVERFLOW => Err(DecodeError::IdOverflow("parent_id")),
-        _ => unreachable!("unexpected row delta decode code"),
-    }
+    Ok(values)
 }
 
 fn checked_total(counts: &[u64], start: u64) -> Result<u64, DecodeError> {
@@ -1653,7 +1676,7 @@ impl Cx<'_> {
         for i in 0..n {
             let attributes = match ids[i] {
                 Some(id) if !seen.insert(id) => {
-                    return Err(DecodeError::DuplicateId("span_events.id"))
+                    return Err(DecodeError::DuplicateId("span_events.id"));
                 }
                 Some(id) => attrs.claim(id, self.budget)?,
                 None => Vec::new(),
@@ -1706,7 +1729,7 @@ impl Cx<'_> {
         for i in 0..n {
             let attributes = match ids[i] {
                 Some(id) if !seen.insert(id) => {
-                    return Err(DecodeError::DuplicateId("span_links.id"))
+                    return Err(DecodeError::DuplicateId("span_links.id"));
                 }
                 Some(id) => attrs.claim(id, self.budget)?,
                 None => Vec::new(),

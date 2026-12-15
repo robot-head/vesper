@@ -23,6 +23,7 @@ unsafe extern "C" {
     fn vesper_beacon_arrow_otap_check_signed_i64(value: i64) -> i64;
     fn vesper_beacon_arrow_otap_checked_end_time_ns(start_ns: i64, duration_ns: i64, end_ns: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_checked_total(counts: *mut u64, start: i64, total: *mut u64) -> i64;
+    fn vesper_beacon_arrow_otap_decode_ids(values: *mut u64, valid: *mut u64, same: *mut u64, max_id: i64) -> i64;
     fn vesper_beacon_arrow_otap_delta_decode(values: *mut u64, valid: *mut u64, max_id: i64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_delta_encode(ids: *mut u64, valid: *mut u64, out: *mut u64) -> i64;
     fn vesper_beacon_arrow_otap_exp_side_check(counts: *mut u64, max_buckets: i64, max_offset_len: i64, total: *mut u64) -> i64;
@@ -171,6 +172,15 @@ pub fn otap_checked_total(counts: &[u64], start: u64, total: &mut u64) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(counts, |view_counts| unsafe { vesper_beacon_arrow_otap_checked_total(view_counts, start as i64, arg_total.as_mut_ptr()) });
     *total = <u64 as Abi>::get(&arg_total);
+    raw as u64
+}
+
+/// Calls `otap_decode_ids` of the Vesper library `beacon_arrow` (`vesper_beacon_arrow_otap_decode_ids`).
+pub fn otap_decode_ids(values: &mut [u32], valid: &[u8], same: &[u8], max_id: u64) -> u64 {
+    // SAFETY: `vesper_beacon_arrow_otap_decode_ids` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(values, |view_values| vesper_port_abi::with_slice(valid, |view_valid| vesper_port_abi::with_slice(same, |view_same| unsafe { vesper_beacon_arrow_otap_decode_ids(view_values, view_valid, view_same, max_id as i64) })));
     raw as u64
 }
 
