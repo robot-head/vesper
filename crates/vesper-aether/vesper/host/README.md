@@ -268,6 +268,13 @@ session guard calls `notify_stop` when dropped, including on unwind.
 That function writes a single event counter and retries on EINTR.
 With only `uffd`, Cargo uses the Rust implementation.
 
+`GuestMemory` with `vesper-port` resolves each whole guest access before
+copying or clearing any bytes. Reads, writes and zero fills cannot cross
+regions, even if adjacent. The VM generation device lends the resolved
+range to Vesper and queries its publication history in Rust. Only a
+successful restore publication raises a notification, after writing all
+16 bytes. A boot publication leaves the notification state unchanged.
+
 The portable `vesper-port` implementation also issues fork epochs and
 96-bit nonces and checks snapshot layout and resume tickets. The
 in-memory and mapped clones both validate the ticket before writing
@@ -364,7 +371,9 @@ Rust 1.100.0 throughout.
 | PVH parse | 8.442 | 8.233–8.564 |
 | Slot plan | 11.316 | 10.492–11.588 |
 | Guest memory lookup | 5.42 | 5.10–6.06 |
+| Guest memory transfers | 2.30 | 2.22–2.32 |
 | VMGenID wire format | 27.63 | 26.83–28.07 |
+| VMGenID publication | 2.11 | 2.06–2.17 |
 | Vsock wire format | 31.26 | 30.80–31.63 |
 | Virtqueue | 1.358 | 1.319–6.039 |
 | Hot set | 2.888 | 2.778–2.986 |
@@ -387,6 +396,15 @@ first and last bytes. It starts each iteration without private pages.
 taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_fork_ -- --ignored --nocapture --test-threads=1
 ```
 
+The transfer workload writes, reads and clears 256 KiB of guest memory
+in 1 KiB chunks. The publication workload regenerates 256 distinct IDs,
+taking the interrupt after each write.
+
+```
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_guest_transfer -- --ignored --nocapture --test-threads=1
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_vmgenid_publish -- --ignored --nocapture --test-threads=1
+```
+
 The COPY workload stages 512 alternating zero and borrowed pages into
 a reusable 2 MiB buffer without issuing an ioctl.
 
@@ -407,7 +425,7 @@ and [verified artifact reads](../artifact/README.md). Run the remaining
 workloads with the same port compiler and CPU affinity.
 
 ```
-taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib --test abba_pvh --test abba_slot_plan -- --ignored --nocapture --test-threads=1 --skip abba_uffd_resolution --skip abba_entropy_mix --skip abba_fork_ --skip abba_snapshot_map --skip abba_snapshot_manifest --skip abba_artifact_page --skip abba_bundle_children --skip abba_recording --skip abba_copy_batch
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib --test abba_pvh --test abba_slot_plan -- --ignored --nocapture --test-threads=1 --skip abba_uffd_resolution --skip abba_entropy_mix --skip abba_fork_ --skip abba_snapshot_map --skip abba_snapshot_manifest --skip abba_artifact_page --skip abba_bundle_children --skip abba_recording --skip abba_copy_batch --skip abba_guest_transfer --skip abba_vmgenid_publish
 ```
 
 ## Port coverage and remaining work

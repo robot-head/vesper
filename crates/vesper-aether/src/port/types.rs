@@ -6,6 +6,14 @@ pub(crate) use crate::devices::vsock::{VsockHeader, VsockStats};
 pub(crate) use crate::fork::{VmGenId, VmGenIdWire};
 pub(crate) use crate::slot_plan::{KvmHostLimits, PlannedRegion};
 
+/// Rejected VM generation publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VmGenIdFault {
+    ZeroId,
+    Reused,
+    Unmapped,
+}
+
 /// Errors returned before a snapshot consumes a sealer or writes guest RAM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ForkFault {
