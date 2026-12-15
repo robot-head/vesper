@@ -39,6 +39,19 @@ test {
     const MAX_STRING_BYTES: u64 = 262144;
     const MAX_TOTAL_STRING_BYTES: u64 = 1048576;
     const MAX_WORK: u64 = 16777216;
+    const MAX_INDEX_BYTES: u64 = 4194304;
+    // The JSONTestSuite run raises the depth limit; its two generated cases.
+    const SUITE_MAX_DEPTH: u64 = 128;
+    const SUITE_ARRAY_OPENERS: u64 = 100000;
+    const SUITE_OBJECT_OPENERS: u64 = 50000;
+    const SUITE_ARRAY_OFFSET: u64 = 128;
+    const SUITE_OBJECT_OFFSET: u64 = 320;
+    // `ErrorKind::DepthLimit` in `kind_code`.
+    const DEPTH_LIMIT_KIND: u64 = 6;
+    const OPEN_BRACKET: u8 = 91;
+    const OPEN_BRACE: u8 = 123;
+    const QUOTE: u8 = 34;
+    const COLON: u8 = 58;
 
     fn masks_data() -> Str {
         include_str("data/stage1_masks.txt")
@@ -50,6 +63,10 @@ test {
 
     fn index_data() -> Str {
         include_str("data/stage1_index.txt")
+    }
+
+    fn suite_data() -> Str {
+        include_str("data/stage1_suite.txt")
     }
 
     fn parse_data() -> Str {
@@ -289,6 +306,26 @@ test {
         dec_u64(in b, wrapping_add(kind_end, 1), e)
     }
 
+    // The limits of the JSONTestSuite run: the defaults with depth 128.
+    fn suite_limits() -> Limits {
+        let mut lim = limits(MAX_INDEX_BYTES);
+        lim.max_depth = SUITE_MAX_DEPTH;
+        lim
+    }
+
+    // `input` fails with the depth limit at `offset`.
+    fn depth_limit_at(in input: Slice[u8], offset: u64) -> bool {
+        let mut doc = Doc { tokens: ChunkSeq::new[Token](), capacity: 0, work: 0, entries: 0 };
+        handle Fail[Error] in {
+            parse_two_stage(inout doc, in input, suite_limits());
+            false
+        } with {
+            return result => result,
+            raise(error, _continuation) =>
+                kind_code(error.kind) == DEPTH_LIMIT_KIND && error.offset == offset
+        }
+    }
+
     fn limits(max_index_bytes: u64) -> Limits {
         Limits {
             max_input_bytes: MAX_INPUT_BYTES,
@@ -526,8 +563,10 @@ test {
         }
     }
 
-    fn parse(first: u64, end: u64) -> bool {
-        let d = parse_data();
+    // `end - first` rows of a recorded parse file: `hex`, then the index
+    // budget (or, in the suite file, the name of the JSONTestSuite case, which
+    // runs with the suite's depth limit), then the answer.
+    fn replay_parse(in d: Str, first: u64, end: u64, suite: bool) -> bool {
         let b = d.as_bytes();
         let n = b.len();
         let mut line: u64 = 0;
@@ -541,7 +580,10 @@ test {
                 let t1 = stop_at(in b, line, eol, TAB);
                 let t2 = stop_at(in b, wrapping_add(t1, 1), eol, TAB);
                 let input = hex_bytes(in b, line, t1);
-                let lim = limits(dec_u64(in b, wrapping_add(t1, 1), t2));
+                let mut lim = suite_limits();
+                if !suite {
+                    lim = limits(dec_u64(in b, wrapping_add(t1, 1), t2));
+                }
                 let res = wrapping_add(t2, 1);
                 let failed = byte(in b, res) == FAILED_TAG;
                 let want_kind = recorded_kind(in b, wrapping_add(res, 2), eol);
@@ -570,14 +612,51 @@ test {
     }
 
     fn test_stage1_parse_1() -> bool {
-        parse(0, 130)
+        replay_parse(parse_data(), 0, 130, false)
     }
 
     fn test_stage1_parse_2() -> bool {
-        parse(130, 260)
+        replay_parse(parse_data(), 130, 260, false)
     }
 
     fn test_stage1_parse_3() -> bool {
-        parse(260, 370)
+        replay_parse(parse_data(), 260, 370, false)
+    }
+
+    // The 316 JSONTestSuite files (tests/json_test_suite.rs): every y_ file
+    // parses (but the two duplicate-key ones, rejected by policy), every n_
+    // file fails, the i_ files as the Rust crate answered; each answer is the
+    // one all of the Rust crate's stage 1 paths gave.
+    fn test_json_test_suite_1() -> bool {
+        replay_parse(suite_data(), 0, 110, true)
+    }
+
+    fn test_json_test_suite_2() -> bool {
+        replay_parse(suite_data(), 110, 220, true)
+    }
+
+    fn test_json_test_suite_3() -> bool {
+        replay_parse(suite_data(), 220, 316, true)
+    }
+
+    // The two generated JSONTestSuite cases of the Rust test: 100,000 opening
+    // brackets and 50,000 `[{"":` repeats end in the depth limit at the
+    // recorded offsets.
+    fn test_json_test_suite_deep_openers() -> bool {
+        let mut arrays: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut objects: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for _ in 0..SUITE_ARRAY_OPENERS {
+            arrays.push(OPEN_BRACKET);
+        }
+        for _ in 0..SUITE_OBJECT_OPENERS {
+            objects.push(OPEN_BRACKET);
+            objects.push(OPEN_BRACE);
+            objects.push(QUOTE);
+            objects.push(QUOTE);
+            objects.push(COLON);
+        }
+        objects.push(NEWLINE);
+        depth_limit_at(in arrays.as_slice(), SUITE_ARRAY_OFFSET)
+            && depth_limit_at(in objects.as_slice(), SUITE_OBJECT_OFFSET)
     }
 }
