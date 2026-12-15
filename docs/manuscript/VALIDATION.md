@@ -1,5 +1,25 @@
 # Manuscript publication checks
 
+## Chapter 1 final exit table (#7802)
+
+**Owner review requested** for the Typst matrix, tracker and validation record.
+The focused continuation checks in
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE`
+used CLI SHA-256 `14faba0f6854e8a7c0ad2ad9a4a3586c0971b96f1f765d60869c7f9630ec69d8`.
+Optimized and unoptimized controls passed. The continuation module
+with the Std import hashed to
+`89e0e43f29f7c451c726358062f249a5d4d86741cc34509df8cef0aabdb6ca16`.
+Dependency checks passed on 58 roots and the native auditor replayed
+4,612 constants. Four additional reader claims compiled against this
+module and passed native replay over 4,622 constants. The only axioms
+were `propext`, `Classical.choice` and `Quot.sound`. The combined
+proof still needs integrated replay. The read-back covers the emitted
+function tables before native compilation.
+
+The Wasm CLI above returned partial lint JSON with no warnings or
+denials for `packages/vesper-cli/src/front.ves`. The native linter
+requires a separate check.
+
 ## Chapter 1 branch snapshot lifetime (#7802)
 
 **Owner review requested** for this record. Running
