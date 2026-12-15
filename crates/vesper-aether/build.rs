@@ -20,7 +20,7 @@ const PARTS: &[&str] = &[
     "src/net",
     "src/vsock",
     "src/vmgenid",
-    "src/mmio",
+    "mmio/src/lib",
     "src/fork",
 ];
 

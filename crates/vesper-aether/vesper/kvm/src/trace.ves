@@ -8,6 +8,11 @@ pub copy enum Fixture {
     Guest,
     Pvh,
     Console,
+    Mmio,
+    MmioBadWidth,
+    MmioOutside,
+    MmioReadOnly,
+    MmioBadStatus,
     ConsoleWrongPort,
     ConsoleBadWidth,
     PvhMissingVersion,
@@ -287,6 +292,71 @@ pub fn registers(
     }
 }
 
+// Independent raw UAPI fixture. Each read starts with poison in the
+// data field. Confirm the previous readback, including its untouched
+// upper half, before overwriting the union for the next KVM_RUN.
+const MMIO_STEPS: u32 = 15;
+const MMIO_READ: u64 = 4;
+const MMIO_WRITE: u64 = 0x100000004;
+const MMIO_POISON: u64 = 0xa5a5a5a5ffffffff;
+
+fn mmio_request(in h: Driver, step: u32) -> (u64, u64, u64) {
+    match h.fixture {
+        Fixture::MmioBadWidth => return (0, 8, MMIO_POISON),
+        Fixture::MmioOutside => return (0x200, MMIO_READ, MMIO_POISON),
+        Fixture::MmioReadOnly => return (0, MMIO_WRITE, 1),
+        Fixture::MmioBadStatus => return (0x70, MMIO_WRITE, 4),
+        _ => (),
+    }
+    match step {
+        0 => (0, MMIO_READ, MMIO_POISON),
+        1 => (8, MMIO_READ, MMIO_POISON),
+        2 => (0x14, MMIO_WRITE, 1),
+        3 => (0x10, MMIO_READ, MMIO_POISON),
+        4 => (0x70, MMIO_WRITE, 1),
+        5 => (0x70, MMIO_WRITE, 3),
+        6 => (0x24, MMIO_WRITE, 1),
+        7 => (0x20, MMIO_WRITE, 1),
+        8 => (0x70, MMIO_WRITE, 11),
+        9 => (0x70, MMIO_READ, MMIO_POISON),
+        10 => (0x70, MMIO_WRITE, 15),
+        11 => (0x70, MMIO_READ, MMIO_POISON),
+        12 => (0x34, MMIO_READ, MMIO_POISON),
+        13 => (0x70, MMIO_WRITE, 0),
+        _ => (0x70, MMIO_READ, MMIO_POISON),
+    }
+}
+
+fn mmio_reply(in h: Driver, step: u32) -> bool eff [Ffi[KvmHost]] {
+    let data = word(h.area, 40);
+    match step {
+        1 => data == 0xa5a5a5a574726976,
+        2 => data == 0xa5a5a5a500000003,
+        4 => data == 0xa5a5a5a500000001,
+        10 => data == 0xa5a5a5a50000000b,
+        12 => data == 0xa5a5a5a50000000f,
+        13 => data == 0xa5a5a5a500000080,
+        15 => data == 0xa5a5a5a500000000,
+        _ => true,
+    }
+}
+
+fn mmio_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
+    if !mmio_reply(in h, step) {
+        return (-1, EIO);
+    }
+    if step == MMIO_STEPS {
+        put(h.area, 8, 5);
+    } else {
+        let (offset, access, data) = mmio_request(in h, step);
+        put(h.area, 8, 6);
+        put(h.area, 32, 0xf0000000 +% offset);
+        put(h.area, 40, data);
+        put(h.area, 48, access);
+    }
+    (0, 0)
+}
+
 // Encode the little-endian kvm_run union, not a RunIo value. Both paths
 // have to snapshot and decode the same 48 bytes and follow data_offset.
 fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
@@ -302,6 +372,14 @@ fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
         Fixture::NoWrite => true,
         _ => false,
     };
+    match h.fixture {
+        Fixture::Mmio
+        | Fixture::MmioBadWidth
+        | Fixture::MmioOutside
+        | Fixture::MmioReadOnly
+        | Fixture::MmioBadStatus => return mmio_trace(in h, index -% IO_RUN),
+        _ => (),
+    }
     if h.console {
         if index > HALT_RUN {
             put(h.area, 8, 5);
@@ -480,6 +558,11 @@ pub fn complete(in h: Driver, status: i64) -> bool {
         Fixture::Kernel => false,
         Fixture::Guest => h.calls == HALT_RUN +% 1 && status == 0,
         Fixture::Pvh => h.calls == HALT_RUN +% 1 && status == 0,
+        Fixture::Mmio => h.calls == IO_RUN +% MMIO_STEPS && status == 0,
+        Fixture::MmioBadWidth
+        | Fixture::MmioOutside
+        | Fixture::MmioReadOnly
+        | Fixture::MmioBadStatus => h.calls == IO_RUN && status == 1,
         Fixture::Console =>
             h.calls == HALT_RUN +% 1
                 && status == 0

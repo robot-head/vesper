@@ -1,0 +1,93 @@
+// KVM_EXIT_MMIO overlays the exit union at byte 32 of struct kvm_run.
+// The vCPU is stopped until the next KVM_RUN, when KVM consumes read data.
+use @vesper/aether-mmio::{
+    MmioState, mmio_state_new, mmio_read, mmio_write, MMIO_WINDOW_BYTES, MMIO_VIRTIO_F_VERSION_1,
+    MMIO_KIND_MASK, MMIO_PAYLOAD_SHIFT, MMIO_OK, MMIO_DO_RESET, MMIO_DO_ACTIVATE, MMIO_DO_READY_OFF
+};
+
+pub const EXIT_MMIO: u32 = 6;
+const CONSOLE_GPA: u64 = 0xf0000000;
+const VIRTIO_CONSOLE: u32 = 3;
+const QUEUE_SIZE: u16 = 128;
+const QUEUE_BYTES: u64 = 2;
+const QUEUES: u64 = 2;
+const WORD_BYTES: u64 = 4;
+const NO_CONFIG: u64 = 0;
+
+enum Access: _ {
+    Address = 32,
+    Data = 40,
+    Length = 48,
+    Write = 52,
+    Bytes = 53,
+}
+
+pub fn console_new() -> MmioState {
+    let mut sizes = ChunkSeq::new[u8]();
+    sizes.resize(QUEUES *% QUEUE_BYTES, 0);
+    sizes.try_write_u16_le(0, QUEUE_SIZE);
+    sizes.try_write_u16_le(QUEUE_BYTES, QUEUE_SIZE);
+    mmio_state_new(VIRTIO_CONSOLE, in sizes.as_slice())
+}
+
+fn valid_mmio(address: u64, width: u64, write: u64) -> bool {
+    address >= CONSOLE_GPA
+        && width == WORD_BYTES
+        && write <= 1
+        && address -% CONSOLE_GPA <= MMIO_WINDOW_BYTES -% WORD_BYTES
+        && (address & (WORD_BYTES -% 1)) == 0
+}
+
+pub fn mmio_exit(inout console: MmioState, area: u64, length: u64) -> bool eff [Ffi[KvmHost]] {
+    if length < Access::Bytes {
+        return false;
+    }
+    let mut address: u64 = 0;
+    let mut width: u64 = 0;
+    let mut write: u64 = 0;
+    let _ = KvmHost::load(inout address, area +% Access::Address, Access::Data -% Access::Address);
+    let _ = KvmHost::load(inout width, area +% Access::Length, WORD_BYTES);
+    let _ = KvmHost::load(inout write, area +% Access::Write, 1);
+    if !valid_mmio(address, width, write) {
+        return false;
+    }
+    let offset = address -% CONSOLE_GPA;
+    if write == 0 {
+        let result = mmio_read(in console, offset, width, MMIO_VIRTIO_F_VERSION_1, NO_CONFIG);
+        if (result & MMIO_KIND_MASK) != MMIO_OK {
+            return false;
+        }
+        let value = wrapping_shr_u64(result, MMIO_PAYLOAD_SHIFT);
+        let _ = KvmHost::store(area +% Access::Data, in value, WORD_BYTES);
+        return true;
+    }
+    let mut value: u64 = 0;
+    let _ = KvmHost::load(inout value, area +% Access::Data, WORD_BYTES);
+    let result = mmio_write(
+        inout console,
+        offset,
+        width,
+        wrapping_u32(value),
+        MMIO_VIRTIO_F_VERSION_1,
+        NO_CONFIG
+    );
+    let action = result & MMIO_KIND_MASK;
+    // Queue readiness requires a validated ring and notifications require
+    // a live device. Never report completion for either without one.
+    action == MMIO_OK
+        || action == MMIO_DO_RESET
+        || action == MMIO_DO_ACTIVATE
+        || action == MMIO_DO_READY_OFF
+}
+
+test {
+    fn test_mmio_checks_entire_access_and_direction() -> bool {
+        valid_mmio(CONSOLE_GPA, WORD_BYTES, 0)
+            && valid_mmio(CONSOLE_GPA +% MMIO_WINDOW_BYTES -% WORD_BYTES, WORD_BYTES, 1)
+            && !valid_mmio(CONSOLE_GPA -% 1, WORD_BYTES, 0)
+            && !valid_mmio(CONSOLE_GPA +% MMIO_WINDOW_BYTES, WORD_BYTES, 0)
+            && !valid_mmio(CONSOLE_GPA +% 1, WORD_BYTES, 0)
+            && !valid_mmio(CONSOLE_GPA, 8, 1)
+            && !valid_mmio(CONSOLE_GPA, WORD_BYTES, 2)
+    }
+}
