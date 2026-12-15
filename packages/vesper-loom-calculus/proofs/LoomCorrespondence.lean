@@ -6205,4 +6205,175 @@ theorem checked_foreign {b : L} (ok : Declarations b) (space : roomForNodes b)
 
 end
 
+section
+
+
+def clearLoop : Nat → UInt64 → UInt64 → Array Bool → Unit × Array Bool
+  | 0 => fun _ _ _ => default
+  | f + 1 => openf1 (clearLoop f)
+
+def clearBits (f : Nat) := openf (clearLoop f)
+
+theorem clear_loop (i n : UInt64) (le : i.toNat ≤ n.toNat) :
+    Both (fun f => clearLoop f i n (Array.replicate i.toNat false))
+      (fun f => «$block_fill_bool_1$fuel» f i n (Array.replicate i.toNat false))
+      ((), Array.replicate n.toNat false) := by
+  by_cases lt : i < n
+  · have before : i.toNat < n.toNat := lt
+    obtain ⟨⟨k, run⟩, j, check⟩ := clear_loop (i + 1) n (by rw [successor lt]; omega)
+    rw [successor lt, Array.replicate_succ] at run check
+    refine ⟨⟨k + 1, fun f => ?_⟩, j + fillPushCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, clearLoop]
+      simp only [openf1, decide_eq_true lt]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_fill_bool_1$fuel», «$block_fill_bool_2$fuel»,
+        «$block_fill_bool_4$fuel», decide_eq_true lt]
+      exact check f
+  · have eq := UInt64.toNat_inj.mp (Nat.le_antisymm le (Nat.le_of_not_lt lt))
+    subst i
+    refine ⟨⟨1, fun f => ?_⟩, fillReturnCost, fun f => ?_⟩
+    · rw [clearLoop]
+      simp only [openf1, decide_eq_false lt]
+      rfl
+    · simp only [«$block_fill_bool_1$fuel», «$block_fill_bool_3$fuel», decide_eq_false lt]
+      rfl
+termination_by n.toNat - i.toNat
+decreasing_by rw [successor lt]; omega
+
+theorem clear_bits (s : Array Bool) (n : UInt64) :
+    ∃ k, ∀ f, k ≤ f → clearBits f s n = ((), Array.replicate n.toNat false) ∧
+      «fill_bool$fuel» f s n = some ((), Array.replicate n.toNat false) := by
+  obtain ⟨⟨k, run⟩, j, check⟩ := clear_loop 0 n (by simp)
+  refine ⟨k + j + fillCallCost, fun f bound => ?_⟩
+  constructor
+  · have eq := run (f - k)
+    rw [Nat.sub_add_cancel (by omega)] at eq
+    exact eq
+  · obtain ⟨d, rfl⟩ := Nat.exists_eq_add_of_le bound
+    rw [Nat.add_right_comm]
+    simp only [«fill_bool$fuel», «$block_fill_bool_0$fuel»]
+    have eq := check (k + d)
+    rw [Nat.add_right_comm] at eq
+    exact eq
+
+end
+
+section
+
+
+def initialized (l : L) (np : UInt64) :=
+  { l with
+    frow := Array.replicate (mul np l.nf).toNat false
+    nrow := Array.replicate (mul np l.nf).toNat false
+    rrow := Array.replicate (mul np l.nc).toNat false
+    reach := Array.replicate np.toNat false
+    hasn := Array.replicate np.toNat false
+    queued := Array.replicate np.toNat false
+    nfirst := Array.replicate (mul np nodeStride).toNat 0
+    ea := #[]
+    eb := #[]
+    queue := #[] }
+
+def runInitialize (f : Nat) := openh (clearBits f) (fillCode f)
+
+abbrev initializeCost : Nat := 2
+
+theorem initialize_rows (l : L) (np : UInt64) :
+    Both (fun f => runInitialize f l np) (fun f => «initialize_rows$fuel» f l np)
+      ((), initialized l np) := by
+  obtain ⟨a, feature⟩ := clear_bits l.frow (mul np l.nf)
+  obtain ⟨b, node⟩ := clear_bits l.nrow (mul np l.nf)
+  obtain ⟨c, required⟩ := clear_bits l.rrow (mul np l.nc)
+  obtain ⟨d, reachable⟩ := clear_bits l.reach np
+  obtain ⟨e, active⟩ := clear_bits l.hasn np
+  obtain ⟨g, queued⟩ := clear_bits l.queued np
+  obtain ⟨h, spans⟩ := fill_run l.nfirst (mul np nodeStride) 0
+  let k := a + b + c + d + e + g + h
+  refine ⟨⟨k, fun f => ?_⟩, k + initializeCost, fun f => ?_⟩
+  all_goals
+    specialize feature (f + k) (by unfold k; omega)
+    specialize node (f + k) (by unfold k; omega)
+    specialize required (f + k) (by unfold k; omega)
+    specialize reachable (f + k) (by unfold k; omega)
+    specialize active (f + k) (by unfold k; omega)
+    specialize queued (f + k) (by unfold k; omega)
+    specialize spans (f + k) (by unfold k; omega)
+    unfold nodeStride at spans
+  · simp only [runInitialize, openh, feature.1, node.1, required.1, reachable.1, active.1,
+      queued.1, spans.1]
+    rfl
+  · rw [← Nat.add_assoc]
+    simp only [«initialize_rows$fuel», «$block_initialize_rows_0$fuel», Bind.bind, Option.bind,
+      feature.2, node.2, required.2, reachable.2, active.2, queued.2, spans.2]
+    rfl
+
+end
+
+section
+
+
+def rowSpace (l : L) :=
+  l.np.toNat * l.nf.toNat < UInt64.size ∧
+  l.np.toNat * l.nc.toNat < UInt64.size ∧
+  l.np.toNat * nodeStride.toNat < UInt64.size
+
+def vacant (np width : UInt64) (bits : Array Bool) :=
+  bits.size = np.toNat * width.toNat ∧
+  ∀ p j, p < np → j < width → bits[(add (mul p width) j).toNat]? = some false
+
+theorem cell_exact {np width p j : UInt64} (fit : np.toNat * width.toNat < UInt64.size)
+    (lp : p < np) (lj : j < width) :
+    (add (mul p width) j).toNat = p.toNat * width.toNat + j.toNat ∧
+    p.toNat * width.toNat + j.toNat < np.toNat * width.toNat := by
+  have next : p.toNat + 1 ≤ np.toNat := lp
+  have stride := Nat.mul_le_mul_right width.toNat next
+  rw [Nat.succ_mul] at stride
+  have col : j.toNat < width.toNat := lj
+  refine ⟨?_, by omega⟩
+  change (p * width + j).toNat = _
+  unfold UInt64.size at fit
+  rw [UInt64.toNat_add, UInt64.toNat_mul,
+    Nat.mod_eq_of_lt (show p.toNat * width.toNat < UInt64.size by unfold UInt64.size; omega),
+    Nat.mod_eq_of_lt (by omega)]
+
+theorem empty_matrix {np width : UInt64} (fit : np.toNat * width.toNat < UInt64.size) :
+    vacant np width (Array.replicate (mul np width).toNat false) := by
+  have size : (mul np width).toNat = np.toNat * width.toNat := by
+    change (np * width).toNat = _
+    rw [UInt64.toNat_mul]
+    exact Nat.mod_eq_of_lt fit
+  refine ⟨by simp [size], ?_⟩
+  intro p j lp lj
+  obtain ⟨address, bound⟩ := cell_exact fit lp lj
+  rw [size, address]
+  simp [bound]
+
+theorem initial_rows (l : L) (fit : rowSpace l) :
+    ∃ out, Both (fun f => runInitialize f l l.np)
+      (fun f => «initialize_rows$fuel» f l l.np) ((), out) ∧
+      out = initialized l l.np ∧ vacant l.np l.nf out.frow ∧
+      vacant l.np l.nf out.nrow ∧ vacant l.np l.nc out.rrow ∧
+      out.queued.size = l.np.toNat ∧
+      (∀ p, p < l.np → out.queued[p.toNat]? = some false ∧
+        out.reach[p.toNat]? = some false ∧ out.hasn[p.toNat]? = some false) ∧
+      (∀ p j, p < l.np → j < nodeStride →
+        out.nfirst[(add (mul p nodeStride) j).toNat]? = some 0) ∧
+      out.ea = #[] ∧ out.eb = #[] ∧ out.queue = #[] := by
+  obtain ⟨features, caps, spans⟩ := fit
+  refine ⟨_, initialize_rows l l.np, rfl, empty_matrix features, empty_matrix features,
+    empty_matrix caps, by simp [initialized], ?_, ?_, rfl, rfl, rfl⟩
+  · intro p live
+    have bound : p.toNat < l.np.toNat := live
+    simp [initialized, bound]
+  · intro p j lp lj
+    obtain ⟨address, bound⟩ := cell_exact spans lp lj
+    have size : (mul l.np nodeStride).toNat = l.np.toNat * nodeStride.toNat := by
+      change (l.np * nodeStride).toNat = _
+      rw [UInt64.toNat_mul]
+      exact Nat.mod_eq_of_lt spans
+    simp [initialized, size, address, bound]
+
+end
+
 end Vesper.LoomCorrespondence
