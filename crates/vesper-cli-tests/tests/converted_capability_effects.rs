@@ -145,32 +145,83 @@ pub fn main() -> u64 {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const TARGET: &str = "x86_64-unknown-linux-gnu";
+
 // Exercise the package export path independently of the IR evaluator.
 // Encode both arguments so reversing the return bindings is observable.
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn checked_byte_allocator_links_as_a_native_export() {
-    const TARGET: &str = "x86_64-unknown-linux-gnu";
-    const SOURCE: &str = r#"linear effect Heap { fn allocate(size: u64) -> u64; }
+    const SOURCE: &str =
+        include_str!("../../../tests/fixtures/lean_extract/arena/allocate_once.ves");
+    const LIBRARY: &str = "arena";
+    const DRIVER: &str = r#"#include <stdint.h>
+extern uint64_t vesper_arena_allocate_once(void);
+int main(void) {
+    const uint64_t expected = 812;
+    return vesper_arena_allocate_once() != expected;
+}
+"#;
+    let temp = Temp::package(SOURCE);
+    let object = temp.0.join("selected.o");
+    let build = compiler_for(&temp)
+        .args(["build", "--lib", "--target", TARGET, "--lib-name", LIBRARY])
+        .arg(&temp.0)
+        .arg("-o")
+        .arg(&object)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    link_and_run(&temp, &object, DRIVER);
+}
 
-pub fn allocate_once() -> u64 {
-    handle h: Heap state cursor = 8u64 in {
-        h.allocate(4u64)
-    } with {
-        return (x, s) => x *% 100u64 +% s,
-        allocate(n, p, k) => if p +% n <= 12u64 { k(p, p +% n) } else { k(p, p) },
+// Emission sets a flag in the first root's task. Changing the count
+// instead consumes the handler facts as more tasks and loses both edges.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn named_entry_preserves_failure_handler_facts() {
+    const SOURCE: &str = r#"copy enum Fault { Missing }
+fn checked(x: u64) -> u64 eff [Fail[Fault]] {
+    if x == 0 { Fail::raise(Fault::Missing); }
+    x
+}
+pub fn resolve(x: u64) -> u64 {
+    handle Fail[Fault] in { checked(x) } with {
+        return value => value +% 1,
+        raise(_, _) => 7,
     }
 }
 "#;
     const DRIVER: &str = r#"#include <stdint.h>
-extern uint64_t vesper_selected_allocate_once(void);
+extern uint64_t resolve(uint64_t);
 int main(void) {
-    const uint64_t expected = 812;
-    return vesper_selected_allocate_once() != expected;
+    return resolve(0) != 7 || resolve(41) != 42;
 }
 "#;
+    const ENTRY: &str = "resolve";
     let temp = Temp::package(SOURCE);
-    let mut compiler = if let Some(cli) = std::env::var_os("VESPER_CLI_WASM") {
+    for flags in [&[][..], &["--no-opt"]] {
+        let object = temp.0.join("entry.o");
+        let build = compiler_for(&temp)
+            .arg("emit")
+            .arg(&temp.0)
+            .args([
+                "--emit", "object", "--entry", ENTRY, "--target", TARGET, "-o",
+            ])
+            .arg(&object)
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{flags:?}: {build:?}");
+        link_and_run(&temp, &object, DRIVER);
+        fs::remove_file(object).unwrap();
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn compiler_for(temp: &Temp) -> std::process::Command {
+    if let Some(cli) = std::env::var_os("VESPER_CLI_WASM") {
         let mut cmd = std::process::Command::new(
             std::env::var_os("WASMTIME_BIN").expect("set WASMTIME_BIN with VESPER_CLI_WASM"),
         );
@@ -178,26 +229,14 @@ int main(void) {
         cmd
     } else {
         support::vesper()
-    };
-    let object = temp.0.join("selected.o");
-    let build = compiler
-        .args([
-            "build",
-            "--lib",
-            "--target",
-            TARGET,
-            "--lib-name",
-            "selected",
-        ])
-        .arg(&temp.0)
-        .arg("-o")
-        .arg(&object)
-        .output()
-        .unwrap();
-    assert!(build.status.success(), "{build:?}");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn link_and_run(temp: &Temp, object: &std::path::Path, source: &str) {
     let driver = temp.0.join("driver.c");
     let exe = temp.0.join("driver");
-    fs::write(&driver, DRIVER).unwrap();
+    fs::write(&driver, source).unwrap();
     let link = std::process::Command::new("cc")
         .arg(driver)
         .arg(object)

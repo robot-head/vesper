@@ -255,6 +255,35 @@ pub fn main() -> u64 {
 // layout runner's benchmark library both define InvalidThreshold.
 #[test]
 fn stage2_build_support_packages() {
+    const CALLS: &str = r#"
+use @vesper/codegen-calls::data::{Task, empty_calls, put_calls, read_calls};
+use @vesper/check-data::input::{Reader, ctx_new};
+const WORD_BYTES: u64 = 8;
+pub fn main() -> u64 {
+    let mut ctx = ctx_new();
+    ctx.nmap.push(0);
+    ctx.nmap.push(1);
+    let mut calls = empty_calls();
+    calls.tasks.push(Task { entry: 0, optimize: true, trace_host: false, library: false, more_roots: false, emit: true });
+    calls.tasks.push(Task { entry: 1, optimize: false, trace_host: false, library: false, more_roots: true, emit: false });
+    let mut words = ChunkSeq::new[u64]();
+    put_calls(in calls, in ctx.types, inout words);
+    let end = words.len() *% WORD_BYTES;
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(end +% WORD_BYTES, 0);
+    for i in 0..words.len() {
+        if !bytes.try_write_u64_le(i *% WORD_BYTES, words.try_get(i).unwrap_or(0)) { return 1; }
+    }
+    let mut reader = Reader { pos: 0 };
+    let decoded = read_calls(inout reader, in bytes.as_slice(), in ctx);
+    if reader.pos != end || decoded.tasks.len() != 2 { return 2; }
+    let first = decoded.task(0);
+    let second = decoded.task(1);
+    if !first.emit || !first.optimize || first.entry != 0 { return 3; }
+    if second.emit || !second.more_roots || second.entry != 1 { return 4; }
+    0
+}
+"#;
     const BTREE: &str = r#"
 use @vesper/loom-btree::{LoomTable, new_store, put, commit, snapshot_bytes, open_store, generation, get};
 pub fn main() -> u64 {
@@ -304,6 +333,9 @@ pub fn main() -> u64 {
     with_large_stack(|| {
         let dir = fresh("build-support");
         let compiler = stage_a(&dir);
+        let manifest = programs::manifest("build-support", &[], &["codegen-calls", "check-data"]);
+        let bytes = build(&compiler, &dir, &manifest, CALLS).expect("build call table probe");
+        assert_eq!(run(&bytes, &Ctx::default()).unwrap(), 0, "task flags");
         for (package, source) in [
             ("loom-btree", BTREE),
             ("loom-quorum", QUORUM),
