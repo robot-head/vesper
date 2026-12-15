@@ -8,6 +8,12 @@ The comparison build enables both `warp-compat` and `vesper-endpoint`.
 Rustls and Quinn are independent peers in that test build. A passing
 comparison tests only the named behavior.
 
+For direct QUIC TLS use, `vesper-warp-tls --no-default-features --features vesper-endpoint`
+builds the same Vesper channel without Rust Warp or Prism. Its
+`tests/endpoint_standalone.rs` checks Initial loss recovery, verified
+handshakes, protected confirmation and cleanup across the three ciphers.
+The default feature is `rustls-compat`.
+
 ## Callers and contracts
 
 | Existing caller | Candidate surface | Remaining dependency |

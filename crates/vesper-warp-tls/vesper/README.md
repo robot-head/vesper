@@ -1,6 +1,17 @@
 # Warp TLS candidate
 
-[Issue #7823](https://github.com/robot-head/vesper/issues/7823) tracks this Vesper implementation. The Rust crate still drives shipping connections. Its public API and tests are unchanged.
+[Issue #7823](https://github.com/robot-head/vesper/issues/7823) tracks this Vesper implementation. Warp's installed Rust endpoint keeps the default `rustls-compat` API until differential testing covers all profiles.
+
+## Direct use
+
+Loom consumers import `@vesper/warp-tls`. Cargo consumers can enable `vesper-endpoint` on `vesper-warp-tls` and import `vesper_warp_tls::endpoint`. Disable default features to omit rustls and the Rust Warp crypto crate. The standalone build links the Vesper implementation to `vesper-crypto-sys` through the generated ABI. Bazel consumers can depend on `//crates/vesper-warp-tls:standalone_port`. Both builds check the committed binding against compiler output.
+
+[The direct consumer test](../tests/endpoint_standalone.rs) drives both peers with an explicit clock, drops the first Initial, wakes the sender at the probe timeout, authenticates the server certificate and confirms the handshake with a protected packet. It runs each supported cipher and checks cleanup after each connection.
+
+```text
+cargo test -p vesper-warp-tls --no-default-features --features vesper-endpoint --test endpoint_standalone
+bazel test --config=stage2-ports //crates/vesper-warp-tls:endpoint_standalone
+```
 
 ## Profile and ownership
 
