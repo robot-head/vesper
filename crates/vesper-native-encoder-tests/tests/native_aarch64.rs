@@ -2527,7 +2527,8 @@ fn aarch64_spills_live_values_and_limits_the_combined_frame() {
     const SHIFTED_IMMEDIATE_MASK: u32 = 0xffc0_03ff;
     const SUB_SP_PAGES: u32 = 0xd140_03ff;
     const ADD_SP_PAGES: u32 = 0x9140_03ff;
-    const STR_XZR_SP: u32 = 0xf900_03ff;
+    // STR XZR, [X16]: each probe puts its page's address in X16 first.
+    const STR_XZR_X16: u32 = 0xf900_021f;
     const STR_X12_SP: u32 = 0xf900_03ec;
     const LDR_X14_SP: u32 = 0xf940_03ee;
     const MULTIWORD_CONSTANT: u64 = 0x1234_5678_9abc_def0;
@@ -2578,7 +2579,7 @@ fn aarch64_spills_live_values_and_limits_the_combined_frame() {
         words[words.len() - 2] & SHIFTED_IMMEDIATE_MASK,
         ADD_SP_PAGES
     );
-    assert!(words.contains(&STR_XZR_SP));
+    assert!(words.contains(&STR_XZR_X16));
     assert!(binding::aarch64_integer_leaf(&packet(FRAME_LIMIT)).is_empty());
 }
 
