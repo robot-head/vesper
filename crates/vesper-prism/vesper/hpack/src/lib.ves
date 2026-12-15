@@ -167,6 +167,21 @@ fn read_field(
     Result::Ok(next)
 }
 
+// An opening request can precede the SETTINGS acknowledgment. Decode
+// literal and static fields only. Dynamic references still fail, and the
+// first block after the ACK must announce capacity zero as usual.
+pub fn decode_hpack_opening(
+    inout decoder: HpackZeroDecoder,
+    in bytes: Slice[u8],
+    limits: HpackLimits
+) -> Result[HpackHeaderBlock, HpackError] {
+    let pending = decoder.expect_size_update;
+    decoder.expect_size_update = false;
+    let result = decode_hpack_zero(inout decoder, in bytes, limits);
+    decoder.expect_size_update = pending;
+    result
+}
+
 // Decode one complete HPACK header block at dynamic table capacity zero.
 // Output preserves wire field order and never-indexed markers. The caller
 // validates HTTP field names, values, pseudo-header ordering and semantics.
@@ -327,6 +342,32 @@ test {
         bad.push(0xff);
         field_matches(in block, 0, in ":authority", in "www.example.com", false)
             && rejects(inout decoder, in bad.as_slice(), limits(), HpackError::HpackInvalidHuffman)
+    }
+
+    fn test_opening_block_keeps_post_ack_update_requirement() -> bool {
+        let mut decoder = hpack_zero_decoder();
+        let mut field = ChunkSeq::new[u8]();
+        field.push(0x83);
+        match decode_hpack_opening(inout decoder, in field.as_slice(), limits()) {
+            Result::Ok(block) => if block.fields.len() != 1 {
+                return false;
+            },
+            Result::Err(_) => return false,
+        }
+        if !rejects(
+            inout decoder,
+            in field.as_slice(),
+            limits(),
+            HpackError::HpackMissingZeroTableUpdate
+        ) {
+            return false;
+        }
+        field.clear();
+        field.push(0xbe);
+        match decode_hpack_opening(inout decoder, in field.as_slice(), limits()) {
+            Result::Err(HpackError::HpackDynamicIndex) => true,
+            _ => false,
+        }
     }
 
     fn test_requires_zero_update_and_rejects_dynamic_indexes() -> bool {

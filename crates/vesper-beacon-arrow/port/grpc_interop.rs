@@ -66,6 +66,73 @@ fn open_call(settings: &[u8]) -> Call {
 }
 
 #[test]
+fn bidirectional_server_routes_messages_and_drains_before_trailers() {
+    const BAD_STATE: u64 = 1;
+    const UNAVAILABLE: u64 = 14;
+    const MESSAGE_BYTES: usize = 80_000;
+    const FRAGMENT: usize = 4093;
+    let mut client = Call::new(MAX_MESSAGE);
+    let mut server = Call::listen(MAX_MESSAGE);
+    assert_eq!(server.reply(), BAD_STATE);
+    for byte in client.drain() {
+        assert_eq!(server.feed(&[byte]), OK);
+    }
+    assert_eq!(client.feed(&server.drain()), OK);
+    assert_eq!(server.feed(&client.drain()), OK);
+    for (path, status) in [(OTLP_LOGS_PATH, OK), (OTLP_TRACES_PATH, UNAVAILABLE)] {
+        assert_eq!(client.start(HOST.as_bytes(), path.as_bytes()), OK);
+        assert_eq!(client.send(b"request", true), OK);
+        for byte in client.drain() {
+            assert_eq!(server.feed(&[byte]), OK);
+        }
+        assert_eq!(server.as_ref().route().as_slice(), path.as_bytes());
+        assert!(server.next());
+        assert_eq!(server.as_ref().message().as_slice(), b"request");
+        assert_eq!(server.reply(), OK);
+        assert_eq!(server.reply(), BAD_STATE);
+        let payload = vec![0x5a; MESSAGE_BYTES];
+        assert_eq!(server.send(&payload, false), OK);
+        assert_eq!(server.finish(status), WAIT_CREDIT);
+        loop {
+            let wire = server.drain();
+            assert!(!wire.is_empty());
+            for part in wire.chunks(FRAGMENT) {
+                assert_eq!(client.feed(part), OK);
+            }
+            assert_eq!(server.feed(&client.drain()), OK);
+            if client.next() {
+                break;
+            }
+        }
+        assert_eq!(client.as_ref().message().as_slice(), payload);
+        assert_eq!(server.finish(status), OK);
+        assert_eq!(client.feed(&server.drain()), OK);
+        assert_eq!(client.as_ref().status(), status);
+        assert_eq!(client.reopen(), OK);
+        assert_eq!(server.reopen(), OK);
+        assert!(server.as_ref().route().as_slice().is_empty());
+    }
+}
+
+#[test]
+fn server_rejects_bad_preface_and_invalid_request_method() {
+    let mut server = Call::listen(MAX_MESSAGE);
+    assert_eq!(server.feed(b"PRX"), BAD_FRAME);
+    let mut server = Call::listen(MAX_MESSAGE);
+    let mut client = Call::new(MAX_MESSAGE);
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(client.feed(&server.drain()), OK);
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(client.start(HOST.as_bytes(), OTLP_LOGS_PATH.as_bytes()), OK);
+    let mut wire = client.drain();
+    const METHOD_INDEX: usize = 10;
+    const GET: u8 = 0x82;
+    wire[METHOD_INDEX] = GET;
+    assert_eq!(server.feed(&wire), BAD_HEADERS);
+    assert!(server.as_ref().route().as_slice().is_empty());
+}
+
+#[test]
 fn stream_window_splits_prefix_and_reopens_without_replaying_it() {
     let mut call = open_call(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 2]);
     assert_eq!(call.send(b"abc", true), OK);
@@ -253,6 +320,105 @@ fn exercise_streams(peer: SocketAddr, der: &[u8], public: &[u8], streams: &[(&st
         assert_eq!(replies, 1);
     }
     pulse::socket_close(&mut socket);
+}
+
+#[tokio::test]
+async fn tonic_exports_to_vesper_server_over_tls() {
+    use std::io::{Read, Write};
+    use vesper_beacon_arrow::grpc::{ClientTls, ConnectOptions, GrpcCompression, OtlpClient};
+    use vesper_beacon_arrow::otlp::proto::{ExportLogsServiceRequest, ResourceLogs};
+    const SCHEMA_URL: &str = "https://example.test/otel/v1";
+    let cert = rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).unwrap();
+    let ca_pem = cert.cert.pem().into_bytes();
+    let mut config = rustls::ServerConfig::builder_with_provider(
+        rustls::crypto::ring::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![cert.cert.der().clone()],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+    )
+    .unwrap();
+    config.alpn_protocols = vec![ALPN.to_vec()];
+    let listener = StdListener::bind(("127.0.0.1", 0)).unwrap();
+    let peer = listener.local_addr().unwrap();
+    let server = tokio::task::spawn_blocking(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        socket.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+        let mut tls = rustls::StreamOwned::new(
+            rustls::ServerConnection::new(config.into()).unwrap(),
+            socket,
+        );
+        let mut call = Call::listen(MAX_MESSAGE);
+        tls.write_all(&call.drain()).unwrap();
+        let mut buf = [0u8; READ_FRAGMENT as usize];
+        for nonempty in [false, true] {
+            if nonempty {
+                assert_eq!(call.reopen(), OK);
+            }
+            while !call.as_ref().reader().ended() {
+                let n = tls.read(&mut buf).unwrap();
+                assert_ne!(n, 0);
+                assert_eq!(call.feed(&buf[..n]), OK);
+                tls.write_all(&call.drain()).unwrap();
+            }
+            assert_eq!(tls.conn.alpn_protocol(), Some(ALPN));
+            assert_eq!(call.as_ref().route().as_slice(), OTLP_LOGS_PATH.as_bytes());
+            assert!(call.next());
+            let mut expected = Otlp::new(Signal::Logs, MAX_MESSAGE, FIELD_LIMIT);
+            if nonempty {
+                const RESOURCE_GROUP: u64 = 1;
+                const SCHEMA: u64 = 3;
+                let resource = expected.child(0, RESOURCE_GROUP).unwrap();
+                expected
+                    .bytes(resource, SCHEMA, SCHEMA_URL.as_bytes())
+                    .unwrap();
+            }
+            let message = call.as_ref().message();
+            assert_eq!(message.as_slice(), expected.write().unwrap());
+            let parsed =
+                Otlp::read(Signal::Logs, message.as_slice(), MAX_MESSAGE, FIELD_LIMIT).unwrap();
+            assert_eq!(parsed.write().unwrap(), message.as_slice());
+            assert!(!call.next());
+            assert_eq!(call.reply(), OK);
+            assert_eq!(call.send(b"", false), OK);
+            tls.write_all(&call.drain()).unwrap();
+            assert_eq!(call.finish(OK), OK);
+            tls.write_all(&call.drain()).unwrap();
+        }
+        tls.conn.send_close_notify();
+        tls.flush().unwrap();
+    });
+    let options = ConnectOptions {
+        tls: Some(ClientTls {
+            ca_pem,
+            domain: Some(HOST.into()),
+            identity: None,
+        }),
+        ..Default::default()
+    };
+    let mut client =
+        OtlpClient::connect_with(&format!("https://{peer}"), &options, GrpcCompression::None)
+            .await
+            .unwrap();
+    for request in [
+        ExportLogsServiceRequest::default(),
+        ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                schema_url: SCHEMA_URL.into(),
+                ..Default::default()
+            }],
+        },
+    ] {
+        tokio::time::timeout(IO_TIMEOUT, client.export_logs(request))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    server.await.unwrap();
 }
 
 #[tokio::test]
