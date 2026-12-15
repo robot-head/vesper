@@ -11,7 +11,7 @@ use self::module::{
     value_type, MAX_MODULE_LOCALS, NO_START, ARRAY_TYPE, STRUCT_TYPE, type_map, TYPED_FUNC,
     NON_NULL_TYPED, TYPE_INDEX_MASK, function_heap_type, subtype, function_ref, MAX_FUNCTIONS,
     MAX_GLOBALS, FunctionLibrary, Tag, FIELD_PARTS, indexed_heap, field_type, unpacked,
-    MAX_ARRAY_LENGTH, mapped_kind, plan_types, Signature
+    MAX_ARRAY_LENGTH, mapped_kind, plan_types, Signature, address
 };
 use self::casts::{hierarchy, inherits};
 use self::images::{area, image_at};
@@ -20,18 +20,18 @@ use self::float::{conversion, convert_from, convert_to, saturating_opcode};
 use self::ops::{
     MISC_PREFIX, MEM_INIT, DATA_DROP, MEM_COPY, MEM_FILL, TRAP, NOP, BLOCK, LOOP, IF, ELSE, END, BR,
     BR_IF, BR_TABLE, RETURN, CALL, DROP, SELECT, GET, SET, TEE, STORE32, memory_type, MEM_SIZE,
-    MEM_GROW, CONST32, F64_CONST, constant_type, constant, is_unary, CALL_INDIRECT, GLOBAL_GET,
-    GLOBAL_SET, unary_input, unary_output, is_memory, comparison, alignment, binary_type, REF_FUNC,
-    CONT_NEW, SUSPEND, RESUME, SIMD, V128_LOAD, V128_STORE, V128_CONST, I64X2_ADD, LANE_BYTES,
-    VECTOR_BYTES, LOG2_VECTOR, REF_NULL, REF_IS_NULL, TABLE_GET, TABLE_SET, TABLE_GROW, TABLE_SIZE,
-    TABLE_FILL, TABLE_COPY, SELECT_TYPED, TABLE_INIT, ELEM_DROP, REF_EQ, GC_PREFIX, ARRAY_LEN,
-    RETURN_CALL, RETURN_CALL_INDIRECT, CALL_REF, RETURN_CALL_REF, REF_AS_NON_NULL, BR_ON_NULL,
-    BR_ON_NON_NULL, TRY_TABLE, THROW, THROW_REF, REF_I31, I31_GET_S, I31_GET_U, REF_TEST,
-    REF_TEST_NULL, REF_CAST, REF_CAST_NULL, STRUCT_NEW, STRUCT_NEW_DEFAULT, STRUCT_GET, STRUCT_SET,
-    ARRAY_NEW, ARRAY_NEW_DEFAULT, ARRAY_NEW_FIXED, ARRAY_NEW_DATA, ARRAY_NEW_ELEM, ARRAY_GET,
-    ARRAY_GET_U, ARRAY_SET, ARRAY_FILL, ARRAY_COPY, ARRAY_INIT_DATA, ARRAY_INIT_ELEM,
-    I32X4_EXTRACT_LANE, WORD_LANES, ANY_CONVERT_EXTERN, EXTERN_CONVERT_ANY, BR_ON_CAST,
-    BR_ON_CAST_FAIL
+    MEM_GROW, CONST32, CONST64, F64_CONST, constant_type, constant, is_unary, CALL_INDIRECT,
+    GLOBAL_GET, GLOBAL_SET, unary_input, unary_output, is_memory, comparison, alignment,
+    binary_type, REF_FUNC, CONT_NEW, SUSPEND, RESUME, SIMD, V128_LOAD, V128_STORE, V128_CONST,
+    I64X2_ADD, LANE_BYTES, VECTOR_BYTES, LOG2_VECTOR, REF_NULL, REF_IS_NULL, TABLE_GET, TABLE_SET,
+    TABLE_GROW, TABLE_SIZE, TABLE_FILL, TABLE_COPY, SELECT_TYPED, TABLE_INIT, ELEM_DROP, REF_EQ,
+    GC_PREFIX, ARRAY_LEN, RETURN_CALL, RETURN_CALL_INDIRECT, CALL_REF, RETURN_CALL_REF,
+    REF_AS_NON_NULL, BR_ON_NULL, BR_ON_NON_NULL, TRY_TABLE, THROW, THROW_REF, REF_I31, I31_GET_S,
+    I31_GET_U, REF_TEST, REF_TEST_NULL, REF_CAST, REF_CAST_NULL, STRUCT_NEW, STRUCT_NEW_DEFAULT,
+    STRUCT_GET, STRUCT_SET, ARRAY_NEW, ARRAY_NEW_DEFAULT, ARRAY_NEW_FIXED, ARRAY_NEW_DATA,
+    ARRAY_NEW_ELEM, ARRAY_GET, ARRAY_GET_U, ARRAY_SET, ARRAY_FILL, ARRAY_COPY, ARRAY_INIT_DATA,
+    ARRAY_INIT_ELEM, I32X4_EXTRACT_LANE, WORD_LANES, ANY_CONVERT_EXTERN, EXTERN_CONVERT_ANY,
+    BR_ON_CAST, BR_ON_CAST_FAIL
 };
 
 const UNKNOWN: u8 = 0;
@@ -53,6 +53,7 @@ pub copy struct Instruction {
     op: u8,
     reference: u8,
     memory: u64,
+    index_kind: u8,
     arg: u64,
     end: u64,
     height: u64,
@@ -265,7 +266,16 @@ fn type_state() -> TypeState {
 }
 
 fn instruction(op: u8) -> Instruction {
-    Instruction { op, reference: EMPTY, memory: 0, arg: 0, end: 0, height: 0, carry: 0 }
+    Instruction {
+        op,
+        reference: EMPTY,
+        memory: 0,
+        index_kind: I32,
+        arg: 0,
+        end: 0,
+        height: 0,
+        carry: 0
+    }
 }
 
 fn frame(in frames: Slice[Frame], depth: u64) -> Frame eff [Fail[u64]] {
@@ -630,18 +640,21 @@ fn catch_list(
 fn bind_memory(
     in module: Module,
     slot: u64,
-    inout inst.{memory, end}: Instruction
-) eff [Fail[u64]] {
+    inout inst.{memory, index_kind}: Instruction
+) -> u64 eff [Fail[u64]] {
     let image = image_at(in module.storage_exports.images.as_slice(), slot);
     inst.memory = area(image);
-    inst.end = if inst.end > image.limits.limit {
-        NO_START
-    } else {
-        0
-    };
+    inst.index_kind = image.limits.index_kind;
+    image.limits.limit
 }
 
-fn memarg(in bytes: Slice[u8], inout c: Cursor, max_align: u64) -> u64 eff [Fail[u64]] {
+fn memarg(
+    in bytes: Slice[u8],
+    in module: Module,
+    inout c: Cursor,
+    max_align: u64,
+    inout inst.{memory, index_kind, arg, end}: Instruction
+) eff [Fail[u64]] {
     let mut align = index(in bytes, inout c);
     let slot = if (align & MEMORY_INDEX_FLAG) != 0 {
         align = align -% MEMORY_INDEX_FLAG;
@@ -650,7 +663,20 @@ fn memarg(in bytes: Slice[u8], inout c: Cursor, max_align: u64) -> u64 eff [Fail
         0
     };
     require(align <= max_align);
-    slot
+    let limit = bind_memory(in module, slot, inout inst);
+    inst.arg = address(in bytes, inout c, inst.index_kind);
+    let width = wrapping_shl_u64(1, wrapping_u32(max_align));
+    if inst.arg > limit || width > limit -% inst.arg {
+        inst.end = NO_START;
+    }
+}
+
+// Copies use the narrower of the two address types for their length.
+// Passive data and element segments always have i32 indices.
+fn take_range(inout values: ChunkSeq[u8], scope: Frame, dst: u8, src: u8) eff [Fail[u64]] {
+    let _ = take(inout values, scope, if src == I32 { I32 } else { dst });
+    let _ = take(inout values, scope, src);
+    let _ = take(inout values, scope, dst);
 }
 
 fn take_element(
@@ -1035,13 +1061,13 @@ fn validate_function(
             }
         } else if op == TABLE_GET || op == TABLE_SET {
             inst.height = index(in bytes, inout c);
-            let kind = table_at(in module.tables.as_slice(), inst.height).kind;
+            let t = table_at(in module.tables.as_slice(), inst.height);
             if op == TABLE_SET {
-                take_as(in module, inout state.values, scope, kind);
+                take_as(in module, inout state.values, scope, t.kind);
             }
-            let _ = take(inout state.values, scope, I32);
+            let _ = take(inout state.values, scope, t.index_kind);
             if op == TABLE_GET {
-                state.values.push(kind);
+                state.values.push(t.kind);
             }
         } else if op == REF_NULL {
             let kind = function_heap_type(in bytes, inout c, in module.types.as_slice());
@@ -1219,11 +1245,9 @@ fn validate_function(
                         );
                     } else {
                         inst.height = index(in bytes, inout c);
-                        require(subtype(
-                            table_at(in module.tables.as_slice(), inst.height).kind,
-                            FUNCREF
-                        ));
-                        let _ = take(inout state.values, scope, I32);
+                        let t = table_at(in module.tables.as_slice(), inst.height);
+                        require(subtype(t.kind, FUNCREF));
+                        let _ = take(inout state.values, scope, t.index_kind);
                     }
                     inst.arg = target.canonical;
                     target
@@ -1257,15 +1281,12 @@ fn validate_function(
                 let _ = take(inout state.values, scope, LOW_LANE);
                 state.values.push(I32);
             } else if sub == V128_LOAD || sub == V128_STORE {
-                let slot = memarg(in bytes, inout c, LOG2_VECTOR);
-                inst.arg = index(in bytes, inout c);
-                inst.end = inst.arg +% VECTOR_BYTES;
-                bind_memory(in module, slot, inout inst);
+                memarg(in bytes, in module, inout c, LOG2_VECTOR, inout inst);
                 if sub == V128_STORE {
                     let _ = take(inout state.values, scope, HIGH_LANE);
                     let _ = take(inout state.values, scope, LOW_LANE);
                 }
-                let _ = take(inout state.values, scope, I32);
+                let _ = take(inout state.values, scope, inst.index_kind);
             } else {
                 require(sub == I64X2_ADD);
                 for operand in 0..2 {
@@ -1315,37 +1336,27 @@ fn validate_function(
                 };
                 if sub == TABLE_INIT {
                     inst.height = index(in bytes, inout c);
-                    require(inherits(
-                        in module.types.as_slice(),
-                        segment.kind,
-                        table_at(in module.tables.as_slice(), inst.height).kind
-                    ));
-                    let _ = take(inout state.values, scope, I32);
-                    let _ = take(inout state.values, scope, I32);
-                    let _ = take(inout state.values, scope, I32);
+                    let t = table_at(in module.tables.as_slice(), inst.height);
+                    require(inherits(in module.types.as_slice(), segment.kind, t.kind));
+                    take_range(inout state.values, scope, t.index_kind, I32);
                 }
             } else if sub >= TABLE_COPY && sub <= TABLE_FILL {
                 inst.arg = sub;
                 inst.height = index(in bytes, inout c);
-                let kind = table_at(in module.tables.as_slice(), inst.height).kind;
-                if sub != TABLE_SIZE {
-                    let _ = take(inout state.values, scope, I32);
-                    if sub == TABLE_COPY {
-                        inst.end = index(in bytes, inout c);
-                        require(inherits(
-                            in module.types.as_slice(),
-                            table_at(in module.tables.as_slice(), inst.end).kind,
-                            kind
-                        ));
-                        let _ = take(inout state.values, scope, I32);
-                    } else {
-                        take_as(in module, inout state.values, scope, kind);
-                    }
+                let t = table_at(in module.tables.as_slice(), inst.height);
+                if sub == TABLE_COPY {
+                    inst.end = index(in bytes, inout c);
+                    let src = table_at(in module.tables.as_slice(), inst.end);
+                    require(inherits(in module.types.as_slice(), src.kind, t.kind));
+                    take_range(inout state.values, scope, t.index_kind, src.index_kind);
+                } else if sub != TABLE_SIZE {
+                    let _ = take(inout state.values, scope, t.index_kind);
+                    take_as(in module, inout state.values, scope, t.kind);
                 }
                 if sub == TABLE_GROW || sub == TABLE_SIZE {
-                    state.values.push(I32);
-                } else {
-                    let _ = take(inout state.values, scope, I32);
+                    state.values.push(t.index_kind);
+                } else if sub == TABLE_FILL {
+                    let _ = take(inout state.values, scope, t.index_kind);
                 }
             } else {
                 require(sub <= MEM_FILL);
@@ -1355,16 +1366,26 @@ fn validate_function(
                     require(module.counted && inst.height < module.segments.len());
                 }
                 if sub != DATA_DROP {
-                    bind_memory(in module, index(in bytes, inout c), inout inst);
+                    let _ = bind_memory(in module, index(in bytes, inout c), inout inst);
                     if sub == MEM_COPY {
-                        inst.end = area(image_at(
+                        let src = image_at(
                             in module.storage_exports.images.as_slice(),
                             index(in bytes, inout c)
-                        ));
+                        );
+                        inst.end = area(src);
+                        take_range(
+                            inout state.values,
+                            scope,
+                            inst.index_kind,
+                            src.limits.index_kind
+                        );
+                    } else if sub == MEM_INIT {
+                        take_range(inout state.values, scope, inst.index_kind, I32);
+                    } else {
+                        let _ = take(inout state.values, scope, inst.index_kind);
+                        let _ = take(inout state.values, scope, I32);
+                        let _ = take(inout state.values, scope, inst.index_kind);
                     }
-                    let _ = take(inout state.values, scope, I32);
-                    let _ = take(inout state.values, scope, I32);
-                    let _ = take(inout state.values, scope, I32);
                 }
             }
         } else if conversion(op) {
@@ -1374,20 +1395,17 @@ fn validate_function(
             let _ = take(inout state.values, scope, unary_input(op));
             state.values.push(unary_output(op));
         } else if op == MEM_SIZE || op == MEM_GROW {
-            bind_memory(in module, index(in bytes, inout c), inout inst);
+            let _ = bind_memory(in module, index(in bytes, inout c), inout inst);
             if op == MEM_GROW {
-                let _ = take(inout state.values, scope, I32);
+                let _ = take(inout state.values, scope, inst.index_kind);
             }
-            state.values.push(I32);
+            state.values.push(inst.index_kind);
         } else if is_memory(op) {
-            let slot = memarg(in bytes, inout c, alignment(op));
-            inst.arg = index(in bytes, inout c);
-            inst.end = inst.arg +% wrapping_shl_u64(1, wrapping_u32(alignment(op)));
-            bind_memory(in module, slot, inout inst);
+            memarg(in bytes, in module, inout c, alignment(op), inout inst);
             if op >= STORE32 {
                 let _ = take(inout state.values, scope, memory_type(op));
             }
-            let _ = take(inout state.values, scope, I32);
+            let _ = take(inout state.values, scope, inst.index_kind);
             if op < STORE32 {
                 state.values.push(memory_type(op));
             }
@@ -1401,7 +1419,7 @@ fn validate_function(
             // Remember a literal delta for Wasmtime's small constant
             // growth charge, which applies even when the grow fails.
             if let Option::Some(previous) = code.try_get(pc -% 1) {
-                if previous.op == CONST32 {
+                if previous.op == CONST32 || previous.op == CONST64 {
                     inst.carry = previous.arg;
                 }
             }

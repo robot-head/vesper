@@ -12,7 +12,7 @@ use self::module::{
 };
 use self::component::{RUN_PARAMS};
 use self::images::{Bank, empty_bank, initialize, image_at, visible_size, grow_image};
-use self::float::{conversion, convert};
+use self::float::{conversion, convert, MASK64};
 use self::arrays::{allocation_size, array_op};
 use self::casts::{test_cast, host_kind, needs_wrapper, wrap, host_word, derives};
 use self::heap::{Heap, Marks, empty_heap, marks, roots, compact, full, allocate, object};
@@ -22,15 +22,16 @@ use self::blob::{invoke, result_type};
 use self::ops::{
     MISC_PREFIX, MEM_INIT, DATA_DROP, MEM_COPY, MEM_FILL, TRAP, NOP, BLOCK, LOOP, IF, ELSE, END, BR,
     BR_IF, BR_TABLE, RETURN, CALL, DROP, SELECT, GET, SET, TEE, STORE32, MEM_SIZE, CONST32, CONST64,
-    F32_CONST, F64_CONST, is_unary, is_memory, cost, unary, binary, memory, REF_FUNC, CONT_NEW,
-    SUSPEND, RESUME, SIMD, V128_LOAD, V128_STORE, V128_CONST, I64X2_ADD, LANE_BYTES, VECTOR_BYTES,
-    CALL_INDIRECT, MEM_GROW, GLOBAL_GET, GLOBAL_SET, REF_NULL, REF_IS_NULL, TABLE_GET, TABLE_SET,
-    TABLE_GROW, TABLE_SIZE, TABLE_FILL, TABLE_INIT, ELEM_DROP, REF_EQ, GC_PREFIX, RETURN_CALL,
-    RETURN_CALL_INDIRECT, CALL_REF, RETURN_CALL_REF, REF_AS_NON_NULL, BR_ON_NULL, BR_ON_NON_NULL,
-    TRY_TABLE, THROW, THROW_REF, REF_I31, I31_GET_S, I31_GET_U, REF_TEST, REF_TEST_NULL,
-    REF_CAST_NULL, BR_ON_CAST, ANY_CONVERT_EXTERN, EXTERN_CONVERT_ANY, i31_ref, i31_value,
-    STRUCT_NEW_DEFAULT, STRUCT_NEW, ARRAY_NEW, ARRAY_NEW_ELEM, ARRAY_INIT_ELEM, I32X4_EXTRACT_LANE,
-    WORDS_PER_LANE, STRUCT_GET, STRUCT_GET_S, STRUCT_SET, unpack_field
+    F32_CONST, F64_CONST, is_unary, is_memory, cost, unary, binary, memory, effective_address,
+    REF_FUNC, CONT_NEW, SUSPEND, RESUME, SIMD, V128_LOAD, V128_STORE, V128_CONST, I64X2_ADD,
+    LANE_BYTES, VECTOR_BYTES, CALL_INDIRECT, MEM_GROW, GLOBAL_GET, GLOBAL_SET, REF_NULL,
+    REF_IS_NULL, TABLE_GET, TABLE_SET, TABLE_GROW, TABLE_SIZE, TABLE_FILL, TABLE_INIT, ELEM_DROP,
+    REF_EQ, GC_PREFIX, RETURN_CALL, RETURN_CALL_INDIRECT, CALL_REF, RETURN_CALL_REF,
+    REF_AS_NON_NULL, BR_ON_NULL, BR_ON_NON_NULL, TRY_TABLE, THROW, THROW_REF, REF_I31, I31_GET_S,
+    I31_GET_U, REF_TEST, REF_TEST_NULL, REF_CAST_NULL, BR_ON_CAST, ANY_CONVERT_EXTERN,
+    EXTERN_CONVERT_ANY, i31_ref, i31_value, STRUCT_NEW_DEFAULT, STRUCT_NEW, ARRAY_NEW,
+    ARRAY_NEW_ELEM, ARRAY_INIT_ELEM, I32X4_EXTRACT_LANE, WORDS_PER_LANE, STRUCT_GET, STRUCT_GET_S,
+    STRUCT_SET, unpack_field
 };
 
 pub const ENTRY_COST: u64 = 1;
@@ -252,10 +253,7 @@ fn vector(
         let store = inst.height == V128_STORE;
         let high = if store { pop(inout stack) } else { 0 };
         let low = if store { pop(inout stack) } else { 0 };
-        let at = pop(inout stack) +% inst.arg;
-        if at +% VECTOR_BYTES > visible {
-            Fail::raise(BOUNDS);
-        }
+        let at = effective_address(pop(inout stack), inst.arg, VECTOR_BYTES, visible);
         if store {
             mem.try_write_u64_le(at, low);
             mem.try_write_u64_le(at +% LANE_BYTES, high);
@@ -483,11 +481,19 @@ fn bulk_memory(
 ) eff [Fail[u64]] {
     let target = inst.memory;
     let source = inst.end;
-    if dst +% count > visible_size(in storage.bank, target, storage.visible)
-        || (inst.arg == MEM_COPY
-            && src +% count > visible_size(in storage.bank, source, storage.visible))
-    {
-        Fail::raise(BOUNDS);
+    let _ = effective_address(
+        dst,
+        0,
+        count,
+        visible_size(in storage.bank, target, storage.visible)
+    );
+    if inst.arg == MEM_COPY {
+        let _ = effective_address(
+            src,
+            0,
+            count,
+            visible_size(in storage.bank, source, storage.visible)
+        );
     }
     let mut payload: u64 = 0;
     if inst.arg == MEM_INIT {
@@ -538,10 +544,10 @@ fn bulk_memory(
 
 fn grow(inout mem: Slice[u8], inout visible: u64, limit: u64, delta: u64) -> u64 {
     let old = visible / PAGE_BYTES;
-    let end = visible +% delta *% PAGE_BYTES;
-    if end > limit || end > mem.len() {
+    if delta > (limit -% visible) / PAGE_BYTES || delta > (mem.len() -% visible) / PAGE_BYTES {
         return U32_MAX_U64;
     }
+    let end = visible +% delta *% PAGE_BYTES;
     for i in visible..end {
         mem.try_set(i, 0);
     }
@@ -550,7 +556,7 @@ fn grow(inout mem: Slice[u8], inout visible: u64, limit: u64, delta: u64) -> u64
 }
 
 fn table_position(t: Table, start: u64, count: u64) -> u64 eff [Fail[u64]] {
-    if start +% count > t.size {
+    if start > t.size || count > t.size -% start {
         return Fail::raise(TABLE_BOUNDS);
     }
     t.pos +% start
@@ -606,7 +612,13 @@ fn bulk_table(
             charge(inout charged, budget, amount, inout consumed);
         }
         if failed {
-            stack.push(U32_MAX_U64);
+            stack.push(
+                if t.index_kind == I64 {
+                    MASK64
+                } else {
+                    U32_MAX_U64
+                }
+            );
         } else {
             grow_table(inout storage.tables, inst.height, t, count, value);
             stack.push(t.size);
@@ -1284,6 +1296,9 @@ fn run(
                 vector(inst, inout vm.stack, inout mem, storage.visible);
             } else {
                 let image = image_at(in storage.bank.images.as_slice(), inst.memory -% 1);
+                if inst.arg > image.limits.initial {
+                    return Fail::raise(BOUNDS);
+                }
                 inst.arg = inst.arg +% image.base;
                 vector(
                     inst,
@@ -1354,7 +1369,13 @@ fn run(
             if previous != U32_MAX_U64 || (delta == inst.carry && amount <= SMALL_BULK_OP_COST) {
                 charge(inout charged, budget, amount, inout consumed);
             }
-            vm.stack.push(previous);
+            vm.stack.push(
+                if previous == U32_MAX_U64 && inst.index_kind == I64 {
+                    MASK64
+                } else {
+                    previous
+                }
+            );
         } else if is_memory(op) {
             let value = if op >= STORE32 {
                 pop(inout vm.stack)
@@ -1366,6 +1387,9 @@ fn run(
                 memory(inout mem, storage.visible, op, address, inst.arg, value)
             } else {
                 let image = image_at(in storage.bank.images.as_slice(), inst.memory -% 1);
+                if inst.arg > image.limits.initial {
+                    return Fail::raise(BOUNDS);
+                }
                 memory(
                     inout storage.bank.bytes.as_slice_mut(),
                     image.base +% image.limits.initial,

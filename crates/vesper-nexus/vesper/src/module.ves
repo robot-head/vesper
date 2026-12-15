@@ -1,11 +1,13 @@
 // Core binary profile used by the Nexus ring and component adapters.
 // Keep function indices stable across imports, declarations and code.
 // Multiple memory imports are supported for live instance linking.
-use self::{PAGE_BYTES, UNTOUCHED_ELEMENT};
+use self::{PAGE_BYTES, UNTOUCHED_ELEMENT, U32_MAX_U64};
+use self::float::{MASK64};
 use self::binary::{
-    Cursor, I32, EMPTY, CUSTOM, CORE, INVALID, LINK_ERROR, MAX_IMPORTS, read, index, span, header,
-    require, named, custom, read_name, leb, BOUNDS, scalar, reference, FUNCREF, ARRAYREF, EXTERNREF,
-    ANYREF, EXNREF, NULLREF, NULLFUNCREF, NULLEXTERNREF, NULLEXNREF, EQREF, I31REF, STRUCTREF, V128
+    Cursor, I32, I64, LONG_BITS, EMPTY, CUSTOM, CORE, INVALID, LINK_ERROR, MAX_IMPORTS, read, index,
+    span, header, require, named, custom, read_name, leb, BOUNDS, scalar, reference, FUNCREF,
+    ARRAYREF, EXTERNREF, ANYREF, EXNREF, NULLREF, NULLFUNCREF, NULLEXTERNREF, NULLEXNREF, EQREF,
+    I31REF, STRUCTREF, V128
 };
 use self::host::{parameter, parameters, result_type, SHARED_MEMORY};
 use self::heap::{Heap, empty_heap, allocate};
@@ -108,6 +110,9 @@ pub const MAX_FUNCTIONS: u64 = 1024;
 pub const MAX_EXPORTS: u64 = 1024;
 pub const MAX_MODULE_LOCALS: u64 = 131072;
 const MAX_PAGES: u64 = 65536;
+const MAX_WIDE_PAGES: u64 = 0x1_0000_0000_0000;
+const HAS_MAXIMUM: u8 = 1;
+const WIDE_INDEX: u8 = 4;
 const RING_MODULE: Str = "nexus";
 const RING_MEMORY: Str = "ring";
 
@@ -151,6 +156,7 @@ pub copy struct Global {
 
 pub copy struct Table {
     kind: u8,
+    index_kind: u8,
     owner: u64,
     pos: u64,
     size: u64,
@@ -382,6 +388,7 @@ pub fn table_at(in tables: Slice[Table], id: u64) -> Table eff [Fail[u64]] {
 }
 
 pub copy struct Limits {
+    index_kind: u8,
     initial: u64,
     limit: u64,
     bounded: bool
@@ -415,6 +422,7 @@ pub struct StorageExports {
     peer: Cursor,
     other: ChunkSeq[MemberExport],
     attaching: bool,
+    index_kind: u8,
     initial: u64,
     limit: u64,
     bounded: bool
@@ -432,6 +440,7 @@ pub fn no_exports() -> StorageExports {
         peer: Cursor { pos: 0, end: 0 },
         other: ChunkSeq::new[MemberExport](),
         attaching: false,
+        index_kind: I32,
         initial: 0,
         limit: 0,
         bounded: false
@@ -1187,6 +1196,19 @@ fn resolve(
     Fail::raise(LINK_ERROR)
 }
 
+fn address_type(flags: u8) -> u8 eff [Fail[u64]] {
+    require(flags <= HAS_MAXIMUM || flags == WIDE_INDEX || flags == (WIDE_INDEX | HAS_MAXIMUM));
+    if (flags & WIDE_INDEX) != 0 { I64 } else { I32 }
+}
+
+pub fn address(in bytes: Slice[u8], inout c: Cursor, kind: u8) -> u64 eff [Fail[u64]] {
+    if kind == I64 {
+        leb(in bytes, inout c, LONG_BITS, false)
+    } else {
+        index(in bytes, inout c)
+    }
+}
+
 fn read_table(
     in bytes: Slice[u8],
     inout section: Cursor,
@@ -1200,29 +1222,43 @@ fn read_table(
     let kind = value_type(in bytes, inout section, in types);
     require(ref_kind(kind) && (explicit || non_null(kind) != kind));
     let flags = read(in bytes, inout section);
-    let n = index(in bytes, inout section);
-    require(flags <= 1);
-    let limit = if flags == 1 {
-        index(in bytes, inout section)
+    let index_kind = address_type(flags);
+    let bounded = (flags & HAS_MAXIMUM) != 0;
+    let n = address(in bytes, inout section, index_kind);
+    let limit = if bounded {
+        address(in bytes, inout section, index_kind)
+    } else if index_kind == I64 {
+        MASK64
     } else {
-        MAX_ELEMENTS
+        U32_MAX_U64
     };
-    require(limit >= n || flags == 0);
+    require(limit >= n);
     let pos = elements.len();
     tables.push(Table {
         kind,
+        index_kind,
         owner: NO_START,
         pos,
         size: n,
         capacity: n,
         limit,
-        bounded: flags == 1
+        bounded
     });
     if !checking {
         require(n <= MAX_ELEMENTS -% elements.len());
         for i in 0..n {
             elements.push(0);
         }
+    }
+}
+
+// A declared maximum can cover all 2^64 bytes. The actual backing
+// allocation is always smaller, so saturate that one limit for comparisons.
+fn page_bytes(pages: u64) -> u64 {
+    if pages == MAX_WIDE_PAGES {
+        MASK64
+    } else {
+        pages *% PAGE_BYTES
     }
 }
 
@@ -1234,29 +1270,35 @@ fn memory_type(
     checking: bool
 ) -> Limits eff [Fail[u64]] {
     let flags = read(in bytes, inout c);
-    require(flags <= 1);
-    let low = index(in bytes, inout c);
-    let high = if flags == 1 {
-        index(in bytes, inout c)
+    let index_kind = address_type(flags);
+    let bounded = (flags & HAS_MAXIMUM) != 0;
+    let maximum = if index_kind == I64 {
+        MAX_WIDE_PAGES
     } else {
         MAX_PAGES
     };
-    require(low <= high && high <= MAX_PAGES);
-    if checking {
-        return Limits {
-            initial: low *% PAGE_BYTES,
-            limit: high *% PAGE_BYTES,
-            bounded: flags == 1
-        };
-    }
+    let low = address(in bytes, inout c, index_kind);
+    let high = if bounded {
+        address(in bytes, inout c, index_kind)
+    } else {
+        maximum
+    };
+    require(low <= high && high <= maximum);
     let pages = size / PAGE_BYTES;
-    if size % PAGE_BYTES != 0 || pages < low || pages > MAX_PAGES || (imported && pages > high) {
+    if !checking
+        && (size % PAGE_BYTES != 0 || pages < low || pages > maximum || (imported && pages > high))
+    {
         Fail::raise(LINK_ERROR);
     }
     Limits {
-        initial: if imported { size } else { low *% PAGE_BYTES },
-        limit: high *% PAGE_BYTES,
-        bounded: flags == 1
+        index_kind,
+        initial: if !checking && imported {
+            size
+        } else {
+            page_bytes(low)
+        },
+        limit: page_bytes(high),
+        bounded
     }
 }
 
@@ -1475,7 +1517,7 @@ pub fn read_linked(
     let mut data_count: u64 = 0;
     let mut start = NO_START;
     let mut memory = false;
-    let mut limits = Limits { initial: 0, limit: 0, bounded: false };
+    let mut limits = Limits { index_kind: I32, initial: 0, limit: 0, bounded: false };
     let mut shared_memory = false;
     let mut prior: u8 = CUSTOM;
     while file.pos < file.end {
@@ -1628,6 +1670,7 @@ pub fn read_linked(
                         if mapped_kind(t.kind, requested.kind, in mapped.as_slice())
                             != requested.kind
                             || t.size < requested.size
+                            || t.index_kind != requested.index_kind
                             || (requested.bounded && (!t.bounded || t.limit > requested.limit))
                         {
                             return Fail::raise(LINK_ERROR);
@@ -1733,12 +1776,16 @@ pub fn read_linked(
                         true,
                         checking || guest_memory
                     );
+                    if !checking && !guest_memory && requested.index_kind != I32 {
+                        return Fail::raise(LINK_ERROR);
+                    }
                     let mut actual = requested;
                     let mut base = NO_START;
                     if guest_memory {
                         // A consumer's minimum may be smaller and its maximum
                         // larger. Execution uses the supplied memory's limits.
                         actual = Limits {
+                            index_kind: storage.index_kind,
                             initial: storage.initial,
                             limit: storage.limit,
                             bounded: storage.bounded
@@ -1754,6 +1801,7 @@ pub fn read_linked(
                             }
                         }
                         if actual.initial < requested.initial
+                            || actual.index_kind != requested.index_kind
                             || actual.limit > requested.limit
                             || (requested.bounded && !actual.bounded)
                         {
@@ -1941,8 +1989,17 @@ pub fn read_linked(
                     let t = table_at(in tables.as_slice(), table);
                     expected = t.kind;
                     destination = Cursor { pos: t.pos, end: t.pos +% t.size };
-                    destination.pos = destination.pos
-                        +% scalar_initializer(in bytes, inout section, I32, in globals.as_slice());
+                    let offset = scalar_initializer(
+                        in bytes,
+                        inout section,
+                        t.index_kind,
+                        in globals.as_slice()
+                    );
+                    destination.pos = if offset > t.size {
+                        NO_START
+                    } else {
+                        destination.pos +% offset
+                    };
                 }
                 let kind = if mode != ACTIVE && expressions {
                     value_type(in bytes, inout section, in types.as_slice())
@@ -1963,7 +2020,10 @@ pub fn read_linked(
                 );
                 let n = index(in bytes, inout section);
                 require(n <= MAX_ELEMENTS);
-                if active && !checking && destination.pos +% n > destination.end {
+                if active
+                    && !checking
+                    && (destination.pos > destination.end || n > destination.end -% destination.pos)
+                {
                     if !storage.attaching {
                         return Fail::raise(BOUNDS);
                     }
@@ -2036,11 +2096,14 @@ pub fn read_linked(
                 } else {
                     0
                 };
-                require(target < images.len());
+                let image = match images.try_get(target) {
+                    Option::Some(image) => image,
+                    Option::None => return Fail::raise(INVALID),
+                };
                 let offset = scalar_initializer(
                     in bytes,
                     inout section,
-                    I32,
+                    image.limits.index_kind,
                     in globals.as_slice()
                 );
                 let data = span(in bytes, inout section);
@@ -2096,6 +2159,7 @@ pub fn read_linked(
             other: ChunkSeq::new[MemberExport](),
             attaching: false,
             initial: limits.initial,
+            index_kind: limits.index_kind,
             limit: limits.limit,
             bounded: limits.bounded
         },
@@ -2128,7 +2192,8 @@ pub fn memory_provider(in bytes: Slice[u8], section: Cursor) -> Cursor eff [Fail
         require(index(in bytes, inout c) == 1);
         if id == MEMORY {
             require(!defined);
-            require(memory_type(in bytes, inout c, PAGE_BYTES, false, false).initial == PAGE_BYTES);
+            let limits = memory_type(in bytes, inout c, PAGE_BYTES, false, false);
+            require(limits.initial == PAGE_BYTES && limits.index_kind == I32);
             defined = true;
         } else {
             require(id == EXPORTS && defined && !exported);
