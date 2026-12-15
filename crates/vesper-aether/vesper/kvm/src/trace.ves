@@ -19,6 +19,10 @@ pub copy enum Fixture {
     SocketStream,
     SocketPacket,
     SocketShortRx,
+    IrqNow,
+    IrqWindow,
+    IrqCleared,
+    IrqRefused,
     TxLoop,
     TxAlias,
     TxOverrun,
@@ -79,6 +83,8 @@ const EIO: u32 = 5;
 pub struct Driver {
     pub pvh: bool,
     pub console: bool,
+    pub irq: bool,
+    injections: u32,
     pub entry: u64,
     pub ram_bytes: u64,
     pub output: ChunkSeq[u8],
@@ -98,6 +104,17 @@ pub fn driver(fixture: Fixture, code: u64, data: u64, area: u64) -> Driver {
     Driver {
         pvh: false,
         console: false,
+        irq: match fixture {
+            Fixture::IrqNow
+            | Fixture::IrqWindow
+            | Fixture::IrqCleared
+            | Fixture::IrqRefused
+            | Fixture::Block
+            | Fixture::SocketPacket
+            | Fixture::Network => true,
+            _ => false,
+        },
+        injections: 0,
         entry: ENTRY_GPA,
         ram_bytes: RAM_BYTES,
         output: ChunkSeq::new[u8](),
@@ -305,6 +322,10 @@ pub fn registers(
     };
     let valid = ok && h.mapped && fd == TRACE_VCPU && size(request) == REGS_BYTES;
     record(inout h, valid);
+    if index == WRITE_GENERAL {
+        // The fixture reuses this page as wire scratch until KVM_SET_REGS.
+        put(h.area, 0, WINDOW_POISON);
+    }
     match h.fixture {
         Fixture::RegisterRefused => if index == WRITE_GENERAL { -1 } else { 0 },
         _ => 0,
@@ -896,6 +917,77 @@ fn socket_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
     pair_access(in h, step, true)
 }
 
+// These extra KVM_RUN exits occur while a console interrupt is pending.
+// The first is interrupted, the second reports an open interrupt window.
+const INTERRUPTED_WINDOW: u32 = 20;
+const OPEN_WINDOW: u32 = 21;
+const EXTRA_EXITS: u32 = 2;
+const ACK_STEP: u32 = 22;
+const WINDOW_POISON: u64 = 0x1122334455667700;
+const READY_BIT: u64 = 1 << 32;
+
+fn requested(in h: Driver, index: u32) -> bool eff [Ffi[KvmHost]] {
+    if !h.irq {
+        return true;
+    }
+    let step = index -% IO_RUN;
+    let waiting = match h.fixture {
+        Fixture::IrqWindow => step == INTERRUPTED_WINDOW || step == OPEN_WINDOW,
+        Fixture::IrqCleared => step > TX_NOTIFY && step <= ACK_STEP,
+        _ => false,
+    };
+    let expected: u64 = if waiting { 1 } else { 0 };
+    word(h.area, 0) == (WINDOW_POISON | expected)
+}
+
+fn irq_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
+    if h.fixture == Fixture::IrqWindow {
+        if step == INTERRUPTED_WINDOW {
+            return (-1, EINTR);
+        }
+        if step == OPEN_WINDOW {
+            put(h.area, 8, 7);
+            return (0, 0);
+        }
+        if step > OPEN_WINDOW {
+            return tx_trace(in h, step -% EXTRA_EXITS);
+        }
+    }
+    tx_trace(in h, step)
+}
+
+pub fn inject(
+    inout h: Driver,
+    fd: i32,
+    request: u64,
+    in value: KvmInterrupt
+) -> bool eff [Ffi[KvmHost]] {
+    if live(in h) {
+        let (rc, _) = KvmHost::interrupt(fd, request, in value);
+        return rc == 0;
+    }
+    // The interrupt ioctl occurs between guest exits. Check it against
+    // the preceding KVM_RUN without advancing the exit index.
+    let (step, vector): (u32, u32) = match h.fixture {
+        Fixture::IrqNow | Fixture::IrqRefused => (TX_NOTIFY, 0x40),
+        Fixture::IrqWindow => (OPEN_WINDOW, 0x40),
+        Fixture::Block => (BLOCK_NOTIFY, 0x41),
+        Fixture::Network => (PAIR_NOTIFY, 0x42),
+        Fixture::SocketPacket => (PAIR_NOTIFY, 0x43),
+        _ => (0, 0),
+    };
+    h.injections = h.injections +% 1;
+    h.ok = h.ok
+        && h.irq
+        && h.mapped
+        && fd == TRACE_VCPU
+        && request == 0x4004ae86
+        && size(request) == 4
+        && value.irq == vector
+        && h.calls == IO_RUN +% step;
+    h.fixture != Fixture::IrqRefused
+}
+
 // Encode the little-endian kvm_run union, not a RunIo value. Both paths
 // have to snapshot and decode the same 48 bytes and follow data_offset.
 fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
@@ -920,6 +1012,8 @@ fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
         | Fixture::BlockAbsent
         | Fixture::BlockMissingStatus
         | Fixture::BlockTableWrite => return disk_trace(in h, index -% IO_RUN),
+        Fixture::IrqNow | Fixture::IrqWindow | Fixture::IrqCleared | Fixture::IrqRefused =>
+            return irq_trace(in h, index -% IO_RUN),
         Fixture::Tx
         | Fixture::TxLoop
         | Fixture::TxAlias
@@ -1052,7 +1146,18 @@ pub fn ioctl(
             h.cpu = true;
             (TRACE_VCPU, 0)
         },
-        _ => next_exit(in h, index),
+        _ => {
+            h.ok = h.ok && requested(in h, index);
+            let (rc, err) = next_exit(in h, index);
+            if h.irq
+                && rc == 0
+                && h.fixture != Fixture::IrqCleared
+                && (h.fixture != Fixture::IrqWindow || index >= IO_RUN +% OPEN_WINDOW)
+            {
+                put(h.area, 8, word(h.area, 8) | READY_BIT);
+            }
+            (rc, err)
+        },
     }
 }
 
@@ -1105,7 +1210,12 @@ pub fn release(inout h: Driver, fd: i32) eff [Ffi[KvmHost]] {
 }
 
 pub fn complete(in h: Driver, status: i64) -> bool {
-    if !h.ok || h.vm || h.cpu || h.mapped {
+    let expected: u32 = if h.irq && h.fixture != Fixture::IrqCleared {
+        1
+    } else {
+        0
+    };
+    if !h.ok || h.vm || h.cpu || h.mapped || h.injections != expected {
         return false;
     }
     match h.fixture {
@@ -1121,7 +1231,12 @@ pub fn complete(in h: Driver, status: i64) -> bool {
         Fixture::BlockAbsent => h.calls == IO_RUN && status == 1,
         Fixture::BlockMissingStatus | Fixture::BlockTableWrite =>
             h.calls == IO_RUN +% BLOCK_NOTIFY && status == 1,
-        Fixture::Tx =>
+        Fixture::IrqRefused => h.calls == IO_RUN +% TX_NOTIFY && status == 1,
+        Fixture::IrqWindow =>
+            h.calls == IO_RUN +% TX_HALT +% EXTRA_EXITS
+                && status == 0
+                && h.output.as_slice().eq(in "abcdec".as_bytes()),
+        Fixture::Tx | Fixture::IrqNow | Fixture::IrqCleared =>
             h.calls == IO_RUN +% TX_HALT
                 && status == 0
                 && h.output.as_slice().eq(in "abcdec".as_bytes()),
