@@ -28,7 +28,7 @@ use self::host::{
     kv_get, kv_put, kv_span, check_string, CURSOR_NEW, CURSOR_NEXT, CURSOR_SKIP, CURSOR_DROP,
     cursor_new, cursor_next, cursor_skip, cursor_drop
 };
-use self::validate::{Instruction, Program, validate};
+use self::validate::{Instruction, Program, Catch, validate};
 use self::blob::{invoke, result_type, DROP as RESOURCE_DROP};
 use self::ops::{
     MISC_PREFIX, MEM_INIT, DATA_DROP, MEM_COPY, MEM_FILL, TRAP, NOP, BLOCK, LOOP, IF, ELSE, END, BR,
@@ -75,12 +75,50 @@ struct Fiber {
 struct Continuation {
     token: u64,
     fiber: Fiber,
+    skipped: ChunkSeq[Handler],
     started: bool
 }
 
 struct Handler {
-    resume: Instruction,
+    first: u64,
+    end: u64,
     fiber: Fiber
+}
+
+copy struct Selection {
+    index: u64,
+    arm: Catch
+}
+
+fn matching(
+    in program: Program,
+    in handlers: Slice[Handler],
+    identity: u64
+) -> Selection eff [Fail[u64]] {
+    let mut cursor = handlers.len();
+    while cursor > 0 {
+        cursor = cursor -% 1;
+        if let Option::Some(h) = handlers.try_get(cursor) {
+            for i in h.first..h.end {
+                if let Option::Some(arm) = program.handlers.try_get(i) {
+                    if arm.identity == identity {
+                        return Selection { index: cursor, arm };
+                    }
+                }
+            }
+        }
+    }
+    Fail::raise(UNHANDLED_TAG)
+}
+
+fn full_fibers(in dormant: Slice[Continuation], active: u64) -> bool {
+    let mut count = dormant.len() +% active;
+    for i in 0..dormant.len() {
+        if let Option::Some(k) = dormant.try_get(i) {
+            count = count +% k.skipped.len();
+        }
+    }
+    count >= MAX_FIBERS
 }
 
 struct Collector {
@@ -184,12 +222,22 @@ fn collect(
         }
     }
     while dormant.len() > 0 {
-        if let Option::Some(k) = dormant.pop() {
+        if let Option::Some(mut k) = dormant.pop() {
             if gc.marks.try_get(dormant.len()).unwrap_or(false) {
                 mark_machine(in k.fiber.vm, in gc.tokens.as_slice(), inout gc.marks);
+                for j in 0..k.skipped.len() {
+                    if let Option::Some(h) = k.skipped.try_get(j) {
+                        mark_machine(in h.fiber.vm, in gc.tokens.as_slice(), inout gc.marks);
+                    }
+                }
                 gc.scratch.push(sink k);
             } else {
                 retained = retained -% weight(in k.fiber);
+                while k.skipped.len() > 0 {
+                    if let Option::Some(h) = k.skipped.pop() {
+                        retained = retained -% weight(in h.fiber);
+                    }
+                }
             }
         }
     }
@@ -441,6 +489,11 @@ fn compact_objects(
     for i in 0..dormant.len() {
         if let Option::Some(k) = dormant.try_get(i) {
             machine_roots(in storage.heap, in k.fiber.vm, inout seen);
+            for j in 0..k.skipped.len() {
+                if let Option::Some(h) = k.skipped.try_get(j) {
+                    machine_roots(in storage.heap, in h.fiber.vm, inout seen);
+                }
+            }
         }
     }
     compact(inout storage.heap, inout seen);
@@ -871,7 +924,11 @@ pub fn drain(inout pool.{dormant, handlers}: Arena) {
     // Sequences of affine elements require explicit draining, even
     // after a guest trap interrupts a suspended set of calls.
     while pool.dormant.len() > 0 {
-        let _ = pool.dormant.pop();
+        if let Option::Some(mut k) = pool.dormant.pop() {
+            while k.skipped.len() > 0 {
+                let _ = k.skipped.pop();
+            }
+        }
     }
     while pool.handlers.len() > 0 {
         let _ = pool.handlers.pop();
@@ -1290,9 +1347,9 @@ fn run(
                 }
             }
         } else if op == CONT_NEW {
-            if dormant.len() +% handlers.len() >= MAX_FIBERS {
+            if full_fibers(in dormant.as_slice(), handlers.len()) {
                 collect(in vm, in handlers.as_slice(), inout dormant, inout gc, inout retained);
-                if dormant.len() +% handlers.len() >= MAX_FIBERS {
+                if full_fibers(in dormant.as_slice(), handlers.len()) {
                     return Fail::raise(STACK_OVERFLOW);
                 }
             }
@@ -1302,7 +1359,12 @@ fn run(
             let fiber = Fiber { active: first, vm: fresh, callers: ChunkSeq::new[Activation]() };
             token = token +% 1;
             retained = retained +% weight(in fiber);
-            dormant.push(Continuation { token, fiber, started: false });
+            dormant.push(Continuation {
+                token,
+                fiber,
+                skipped: ChunkSeq::new[Handler](),
+                started: false
+            });
             vm.stack.push(token);
         } else if op == RESUME {
             let mut next = claim(inout dormant, pop(inout vm.stack), inout gc.scratch);
@@ -1314,30 +1376,44 @@ fn run(
             swap(inout vm, inout next.fiber.vm);
             swap(inout callers, inout next.fiber.callers);
             retained = retained +% weight(in next.fiber);
-            handlers.push(Handler { resume: inst, fiber: next.fiber });
+            handlers.push(Handler { first: inst.arg, end: inst.end, fiber: next.fiber });
+            while next.skipped.len() > 0 {
+                if let Option::Some(h) = next.skipped.pop() {
+                    handlers.push(sink h);
+                }
+            }
         } else if op == SUSPEND {
+            // The continuation captures every intervening resume. Save
+            // the innermost first so the outer frames are restored first.
+            let choice = matching(in program, in handlers.as_slice(), inst.arg);
+            let mut skipped = ChunkSeq::new[Handler]();
+            while handlers.len() > choice.index +% 1 {
+                if let Option::Some(h) = handlers.pop() {
+                    skipped.push(sink h);
+                }
+            }
             let mut handler = match handlers.pop() {
                 Option::Some(h) => h,
                 Option::None => return Fail::raise(UNHANDLED_TAG),
             };
-            let arm = handler.resume;
-            if arm.carry == 0 || arm.arg != inst.arg {
-                return Fail::raise(UNHANDLED_TAG);
-            }
-            let value = pop(inout vm.stack);
+            let arm = choice.arm;
+            let base = vm.stack.len() -% inst.carry;
             retained = retained -% weight(in handler.fiber);
             swap(inout active, inout handler.fiber.active);
             swap(inout vm, inout handler.fiber.vm);
             swap(inout callers, inout handler.fiber.callers);
-            retained = retained +% weight(in handler.fiber);
-            token = token +% 1;
-            dormant.push(Continuation { token, fiber: handler.fiber, started: true });
-            active.pc = match program.code.try_get(arm.end) {
+            active.pc = match program.code.try_get(arm.opener) {
                 Option::Some(target) => target.end,
                 Option::None => return Fail::raise(INVALID),
             };
-            unwind(inout vm.stack, active.height +% arm.height, 0);
-            vm.stack.push(value);
+            unwind(inout vm.stack, active.height +% arm.base, 0);
+            for i in base..handler.fiber.vm.stack.len() {
+                vm.stack.push(handler.fiber.vm.stack.try_get(i).unwrap_or(0));
+            }
+            unwind(inout handler.fiber.vm.stack, base, 0);
+            retained = retained +% weight(in handler.fiber);
+            token = token +% 1;
+            dormant.push(Continuation { token, fiber: handler.fiber, skipped, started: true });
             vm.stack.push(token);
         } else if call {
             if op == CALL_INDIRECT || op == RETURN_CALL_INDIRECT {
