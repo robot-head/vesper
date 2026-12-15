@@ -4,7 +4,8 @@
 use self::{PAGE_BYTES};
 use self::binary::{
     Cursor, I32, EMPTY, CUSTOM, CORE, INVALID, LINK_ERROR, MAX_IMPORTS, read, index, span, header,
-    require, named, custom, read_name, leb, WORD_BITS, BOUNDS, scalar, reference, FUNCREF, ARRAYREF
+    require, named, custom, read_name, leb, WORD_BITS, BOUNDS, scalar, reference, FUNCREF, ARRAYREF,
+    EXTERNREF, ANYREF, EXNREF, NULLREF, NULLFUNCREF, NULLEXTERNREF, NULLEXNREF
 };
 use self::host::{parameter, parameters, result_type, SHARED_MEMORY};
 use self::ops::{
@@ -48,7 +49,7 @@ const FUNCTION: u8 = 96;
 const CONTINUATION: u8 = 0x5d;
 const ARRAY: u8 = 0x5e;
 const MAX_ARRAY_LENGTH: u64 = 65536;
-const REF: u8 = 0x64;
+pub const REF: u8 = 0x64;
 pub const NULLABLE_REF_TYPE: u8 = 0x63;
 const DECLARATIVE: u64 = 3;
 const ELEMENT_EXPRESSIONS: u64 = 4;
@@ -60,17 +61,25 @@ pub const TYPE_INDEX_BITS: u64 = 33;
 // continuations share the same structural type () -> i32.
 pub const CONT_REF: u8 = 1;
 pub const NULLABLE_CONT: u8 = 2;
-pub const PRODUCER_REF: u8 = 3;
 pub const YIELD_PAIR: u8 = 4;
 pub const CONT_TYPE: u8 = 5;
 pub const MULTI_RESULT: u8 = 6;
 pub const ARRAY_TYPE: u8 = 7;
+// In unreachable code an unknown operand refined by ref.as_non_null
+// is still a reference. It cannot satisfy a numeric operand.
+pub const BOTTOM_REF: u8 = 10;
 const FUNCTION_IMPORT: u8 = 0;
 const TABLE_KIND: u8 = 1;
 const MEMORY_IMPORT: u8 = 2;
 const GLOBAL_KIND: u8 = 3;
-// High-bit value kinds encode module-local, canonical function types.
+// Function reference kinds encode nullability and a module-local
+// structural type. Ordinary signatures may exceed this reference limit.
 pub const TYPED_FUNC: u8 = 0x80;
+pub const NON_NULL_TYPED: u8 = 0xc0;
+pub const TYPE_INDEX_MASK: u8 = 0x3f;
+// Abstract heap type codes have bit 6 set. Clearing it gives each
+// abstract reference a distinct internal non-null value kind.
+const ABSTRACT_NULLABLE: u8 = 0x40;
 const MAX_TYPES: u64 = 128;
 const MAX_LOCALS: u64 = 4096;
 const MAX_FUNCTIONS: u64 = 1024;
@@ -90,7 +99,8 @@ pub copy struct Signature {
     params: u64,
     result: u8,
     arity: u64,
-    returns: Cursor
+    returns: Cursor,
+    local_types: bool
 }
 
 pub copy struct Function {
@@ -132,7 +142,7 @@ fn immutable(in globals: Slice[Global], slot: u64, kind: u8) -> u64 eff [Fail[u6
         Option::Some(g) => g,
         Option::None => return Fail::raise(INVALID),
     };
-    require(!entry.mutable && entry.kind == kind);
+    require(!entry.mutable && subtype(entry.kind, kind));
     entry.value
 }
 
@@ -173,6 +183,7 @@ fn read_reference(
     expressions: bool,
     kind: u8,
     in types: Slice[Signature],
+    in declarations: Slice[Signature],
     in globals: Slice[Global],
     imports: u64,
     inout declared: ChunkSeq[bool]
@@ -185,7 +196,7 @@ fn read_reference(
     let value = if op == GLOBAL_GET {
         immutable(in globals, index(in bytes, inout c), kind)
     } else if op == REF_NULL {
-        require(read(in bytes, inout c) == kind);
+        require(subtype(function_heap_type(in bytes, inout c, in types), kind));
         0
     } else if op == CONST32 {
         // Default arrays in element expressions have no observable payload
@@ -201,9 +212,11 @@ fn read_reference(
         require(type_at(in types, index(in bytes, inout c)).result == ARRAY_TYPE);
         identity | n
     } else {
-        require(op == REF_FUNC && kind == FUNCREF);
+        require(op == REF_FUNC);
         let slot = index(in bytes, inout c);
         require(slot >= imports && slot -% imports < declared.len());
+        let target = type_at(in declarations, slot -% imports);
+        require(subtype(function_ref(target), kind));
         declared.try_set(slot -% imports, true);
         slot +% 1
     };
@@ -250,6 +263,8 @@ pub fn no_exports() -> StorageExports {
 
 pub struct Module {
     types: ChunkSeq[Signature],
+    type_base: u64,
+    type_values: ChunkSeq[u8],
     tags: u64,
     declared: ChunkSeq[bool],
     imports: ChunkSeq[u64],
@@ -282,6 +297,60 @@ pub fn cont_type(in types: Slice[Signature], index: u64) eff [Fail[u64]] {
     require(type_at(in types, index).result == CONT_TYPE);
 }
 
+pub fn subtype(t: u8, expected: u8) -> bool {
+    if t == expected || (t == CONT_REF && expected == NULLABLE_CONT) {
+        return true;
+    }
+    if !ref_kind(t) || !ref_kind(expected) {
+        return false;
+    }
+    if t == BOTTOM_REF {
+        return true;
+    }
+    if non_null(expected) == expected && non_null(t) != t {
+        return false;
+    }
+    let a = heap_type(t);
+    let b = heap_type(expected);
+    a == b
+        || (a >= TYPED_FUNC && b == FUNCREF)
+        || (a == NULLFUNCREF && (b == FUNCREF || b >= TYPED_FUNC))
+        || (a == NULLEXTERNREF && b == EXTERNREF)
+        || (a == NULLEXNREF && b == EXNREF)
+        || (a == NULLREF && (b == ARRAYREF || b == ANYREF))
+        || (a == ARRAYREF && b == ANYREF)
+}
+
+pub fn ref_kind(kind: u8) -> bool {
+    reference(kind | ABSTRACT_NULLABLE) || kind == BOTTOM_REF || kind >= TYPED_FUNC
+}
+
+fn heap_type(kind: u8) -> u8 {
+    if kind >= TYPED_FUNC {
+        TYPED_FUNC | (kind & TYPE_INDEX_MASK)
+    } else {
+        kind | ABSTRACT_NULLABLE
+    }
+}
+
+pub fn non_null(kind: u8) -> u8 {
+    if reference(kind) {
+        kind & TYPE_INDEX_MASK
+    } else if kind >= TYPED_FUNC {
+        NON_NULL_TYPED | kind
+    } else {
+        kind
+    }
+}
+
+pub fn function_ref(sig: Signature) -> u8 {
+    if sig.canonical > widen_u64(TYPE_INDEX_MASK) {
+        non_null(FUNCREF)
+    } else {
+        NON_NULL_TYPED | wrapping_u8(sig.canonical)
+    }
+}
+
 pub fn function_heap_type(
     in bytes: Slice[u8],
     inout c: Cursor,
@@ -294,13 +363,66 @@ pub fn function_heap_type(
     c.pos = c.pos -% 1;
     let t = type_at(in types, leb(in bytes, inout c, TYPE_INDEX_BITS, true));
     require(t.result != CONT_TYPE && t.result != ARRAY_TYPE && t.result != YIELD_PAIR);
+    require(t.canonical <= widen_u64(TYPE_INDEX_MASK));
     TYPED_FUNC | wrapping_u8(t.canonical)
+}
+
+fn continuation_result(
+    in bytes: Slice[u8],
+    cursor: Cursor,
+    in types: Slice[Signature]
+) -> bool eff [Fail[u64]] {
+    let mut c = cursor;
+    if read(in bytes, inout c) != I32 || read(in bytes, inout c) != REF {
+        return false;
+    }
+    let id = leb(in bytes, inout c, TYPE_INDEX_BITS, true);
+    id < types.len() && type_at(in types, id).result == CONT_TYPE
+}
+
+pub fn value_type(
+    in bytes: Slice[u8],
+    inout c: Cursor,
+    in types: Slice[Signature]
+) -> u8 eff [Fail[u64]] {
+    let first = bytes.try_get(c.pos).unwrap_or(EMPTY);
+    if first != REF && first != NULLABLE_REF_TYPE {
+        return valtype(in bytes, inout c);
+    }
+    let _ = read(in bytes, inout c);
+    let kind = function_heap_type(in bytes, inout c, in types);
+    if first == NULLABLE_REF_TYPE {
+        return kind;
+    }
+    non_null(kind)
+}
+
+// The validator indexes tuples by operand position. Pack multi-byte
+// references into one kind per operand at each tuple's source offset.
+fn tuple(
+    in bytes: Slice[u8],
+    inout c: Cursor,
+    in types: Slice[Signature],
+    count: u64,
+    base: u64,
+    inout values: ChunkSeq[u8]
+) -> bool eff [Fail[u64]] {
+    let start = c.pos;
+    while values.len() < start -% base {
+        values.push(EMPTY);
+    }
+    for i in 0..count {
+        values.push(value_type(in bytes, inout c, in types));
+    }
+    c.pos -% start != count
 }
 
 fn signature(
     in bytes: Slice[u8],
     inout c: Cursor,
-    in types: Slice[Signature]
+    in types: Slice[Signature],
+    base: u64,
+    inout values: ChunkSeq[u8]
 ) -> Signature eff [Fail[u64]] {
     let form = read(in bytes, inout c);
     if form == CONTINUATION || form == ARRAY {
@@ -316,68 +438,74 @@ fn signature(
             params: 0,
             result: if form == ARRAY { ARRAY_TYPE } else { CONT_TYPE },
             arity: 0,
-            returns: Cursor { pos: 0, end: 0 }
+            returns: Cursor { pos: 0, end: 0 },
+            local_types: false
         };
     }
     require(form == FUNCTION);
     let arity = index(in bytes, inout c);
     require(arity <= MAX_LOCALS);
     let params = c.pos;
-    for i in 0..arity {
-        let _ = valtype(in bytes, inout c);
-    }
+    let mut local_types = tuple(in bytes, inout c, in types, arity, base, inout values);
     let n = index(in bytes, inout c);
     require(n <= MAX_LOCALS);
     let returns = Cursor { pos: c.pos, end: c.pos +% n };
-    let result = if n == 1 && bytes.try_get(c.pos).unwrap_or(EMPTY) == NULLABLE_REF_TYPE {
-        c.pos = c.pos +% 1;
-        function_heap_type(in bytes, inout c, in types)
-    } else if n == 1 {
-        valtype(in bytes, inout c)
-    } else if n == HANDLER_RESULTS && bytes.try_get(c.pos +% 1).unwrap_or(EMPTY) == REF {
+    let result = if n == HANDLER_RESULTS && continuation_result(in bytes, c, in types) {
         require(arity == 0 && valtype(in bytes, inout c) == I32 && read(in bytes, inout c) == REF);
         cont_type(in types, leb(in bytes, inout c, TYPE_INDEX_BITS, true));
         YIELD_PAIR
-    } else if n > 1 {
-        for i in 0..n {
-            let _ = valtype(in bytes, inout c);
+    } else if n > 0 {
+        if tuple(in bytes, inout c, in types, n, base, inout values) {
+            local_types = true;
         }
-        MULTI_RESULT
+        if n == 1 {
+            values.try_get(returns.pos -% base).unwrap_or(EMPTY)
+        } else {
+            MULTI_RESULT
+        }
     } else {
         EMPTY
     };
     // call_indirect compares structural signatures, including duplicate
     // type declarations with different type indices.
-    let mut sig = Signature { canonical: types.len(), params, result, arity, returns };
-    sig.canonical = canonical_type(in bytes, sig, in types, types.len());
+    let mut sig = Signature { canonical: types.len(), params, result, arity, returns, local_types };
+    sig.canonical = canonical_type(in values.as_slice(), base, sig, in types, types.len());
     sig
 }
 
 pub fn canonical_type(
     in bytes: Slice[u8],
+    base: u64,
     sig: Signature,
     in types: Slice[Signature],
     fallback: u64
 ) -> u64 eff [Fail[u64]] {
     // Canonical heap type indices only have meaning inside this module.
-    if fallback == NO_START && sig.result >= TYPED_FUNC {
+    if fallback == NO_START && sig.local_types {
         return NO_START;
     }
     for i in 0..types.len() {
         let prior = type_at(in types, i);
-        if matches_signature(in bytes, sig, prior) {
+        if (fallback != NO_START || !prior.local_types)
+            && matches_signature(in bytes, base, sig, prior)
+        {
             return prior.canonical;
         }
     }
     fallback
 }
 
-fn matches_signature(in bytes: Slice[u8], a: Signature, b: Signature) -> bool {
-    let left = Cursor { pos: a.params, end: a.params +% a.arity };
-    let right = Cursor { pos: b.params, end: b.params +% b.arity };
+fn relative(c: Cursor, base: u64) -> Cursor {
+    Cursor { pos: c.pos -% base, end: c.end -% base }
+}
+
+fn matches_signature(in bytes: Slice[u8], base: u64, a: Signature, b: Signature) -> bool {
+    let left = relative(Cursor { pos: a.params, end: a.params +% a.arity }, base);
+    let right = relative(Cursor { pos: b.params, end: b.params +% b.arity }, base);
     a.result == b.result
         && a.arity == b.arity
-        && (a.result != MULTI_RESULT || same(in bytes, a.returns, b.returns))
+        && (a.result != MULTI_RESULT
+            || same(in bytes, relative(a.returns, base), relative(b.returns, base)))
         && same(in bytes, left, right)
 }
 
@@ -393,12 +521,14 @@ fn definition(
     inout section: Cursor,
     sig: Signature,
     in types: Slice[Signature],
+    base_offset: u64,
+    in values: Slice[u8],
     inout locals: ChunkSeq[u8]
 ) -> Function eff [Fail[u64]] {
     let base = locals.len();
     require(sig.arity <= MAX_MODULE_LOCALS -% base);
     for i in 0..sig.arity {
-        locals.push(bytes.try_get(sig.params +% i).unwrap_or(EMPTY));
+        locals.push(values.try_get(sig.params -% base_offset +% i).unwrap_or(EMPTY));
     }
     let mut body = span(in bytes, inout section);
     let groups = index(in bytes, inout body);
@@ -407,8 +537,16 @@ fn definition(
         let n = index(in bytes, inout body);
         let kind = read(in bytes, inout body);
         let t = if kind == NULLABLE_REF_TYPE {
-            cont_type(in types, leb(in bytes, inout body, TYPE_INDEX_BITS, true));
-            NULLABLE_CONT
+            let mut temp = body;
+            let id = leb(in bytes, inout temp, TYPE_INDEX_BITS, true);
+            if id < types.len() && type_at(in types, id).result == CONT_TYPE {
+                body = temp;
+                NULLABLE_CONT
+            } else {
+                function_heap_type(in bytes, inout body, in types)
+            }
+        } else if kind == REF {
+            non_null(function_heap_type(in bytes, inout body, in types))
         } else {
             require(scalar(kind) || reference(kind));
             kind
@@ -461,13 +599,15 @@ fn find(in bytes: Slice[u8], in links: Slice[Link], field: Cursor) -> u64 eff [F
 fn read_table(
     in bytes: Slice[u8],
     inout section: Cursor,
+    in types: Slice[Signature],
+    explicit: bool,
     inout tables: ChunkSeq[Table],
     inout elements: ChunkSeq[u64],
     checking: bool
 ) eff [Fail[u64]] {
     require(tables.len() < MAX_TABLES);
-    let kind = read(in bytes, inout section);
-    require(reference(kind));
+    let kind = value_type(in bytes, inout section, in types);
+    require(ref_kind(kind) && (explicit || non_null(kind) != kind));
     let flags = read(in bytes, inout section);
     let n = index(in bytes, inout section);
     require(flags <= 1);
@@ -590,6 +730,8 @@ pub fn read_linked(
     let mut file = range;
     header(in bytes, inout file, CORE);
     let mut types = ChunkSeq::new[Signature]();
+    let mut type_base: u64 = 0;
+    let mut type_values = ChunkSeq::new[u8]();
     let mut tags: u64 = 0;
     let mut declared = ChunkSeq::new[bool]();
     let mut imports = ChunkSeq::new[u64]();
@@ -641,8 +783,15 @@ pub fn read_linked(
         let count = index(in bytes, inout section);
         if id == TYPES {
             require(count <= MAX_TYPES);
+            type_base = section.pos;
             for i in 0..count {
-                let sig = signature(in bytes, inout section, in types.as_slice());
+                let sig = signature(
+                    in bytes,
+                    inout section,
+                    in types.as_slice(),
+                    type_base,
+                    inout type_values
+                );
                 types.push(sig);
             }
         } else if id == IMPORTS {
@@ -675,7 +824,10 @@ pub fn read_linked(
                             Option::Some(func) => func,
                             Option::None => return Fail::raise(LINK_ERROR),
                         };
-                        if t.result >= TYPED_FUNC || !matches_signature(in bytes, t, f.signature) {
+                        if t.local_types
+                            || f.signature.local_types
+                            || !matches_signature(in bytes, 0, t, f.signature)
+                        {
                             return Fail::raise(LINK_ERROR);
                         }
                         f.signature = t;
@@ -698,7 +850,15 @@ pub fn read_linked(
                     }
                     imports.push(symbol);
                 } else if kind == TABLE_KIND {
-                    read_table(in bytes, inout section, inout tables, inout elements, true);
+                    read_table(
+                        in bytes,
+                        inout section,
+                        in types.as_slice(),
+                        true,
+                        inout tables,
+                        inout elements,
+                        true
+                    );
                     if !checking {
                         if imported_table
                             || !same(in bytes, module, namespace)
@@ -809,7 +969,15 @@ pub fn read_linked(
                     section.pos = section.pos +% 1;
                     require(read(in bytes, inout section) == TABLE_RESERVED);
                 }
-                read_table(in bytes, inout section, inout tables, inout elements, checking);
+                read_table(
+                    in bytes,
+                    inout section,
+                    in types.as_slice(),
+                    explicit,
+                    inout tables,
+                    inout elements,
+                    checking
+                );
                 if explicit {
                     let t = table_at(in tables.as_slice(), tables.len() -% 1);
                     let value = read_reference(
@@ -818,6 +986,7 @@ pub fn read_linked(
                         true,
                         t.kind,
                         in types.as_slice(),
+                        in declarations.as_slice(),
                         in globals.as_slice(),
                         imports.len(),
                         inout declared
@@ -838,16 +1007,17 @@ pub fn read_linked(
         } else if id == GLOBALS {
             require(count <= MAX_GLOBALS -% globals.len());
             for i in 0..count {
-                let kind = valtype(in bytes, inout section);
+                let kind = value_type(in bytes, inout section, in types.as_slice());
                 let flag = read(in bytes, inout section);
                 require(flag <= MUTABLE);
-                let value = if reference(kind) {
+                let value = if ref_kind(kind) {
                     read_reference(
                         in bytes,
                         inout section,
                         true,
                         kind,
                         in types.as_slice(),
+                        in declarations.as_slice(),
                         in globals.as_slice(),
                         imports.len(),
                         inout declared
@@ -930,14 +1100,14 @@ pub fn read_linked(
                         +% scalar_initializer(in bytes, inout section, I32, in globals.as_slice());
                 }
                 let kind = if mode != ACTIVE && expressions {
-                    read(in bytes, inout section)
+                    value_type(in bytes, inout section, in types.as_slice())
                 } else {
                     if mode != ACTIVE {
                         require(read(in bytes, inout section) == FUNCTION_ELEMENT);
                     }
                     FUNCREF
                 };
-                require(reference(kind) && (!active || kind == expected));
+                require(ref_kind(kind) && (!active || subtype(kind, expected)));
                 let n = index(in bytes, inout section);
                 require(n <= MAX_ELEMENTS);
                 if active && !checking && destination.pos +% n > destination.end {
@@ -954,6 +1124,7 @@ pub fn read_linked(
                         expressions,
                         kind,
                         in types.as_slice(),
+                        in declarations.as_slice(),
                         in globals.as_slice(),
                         imports.len(),
                         inout declared
@@ -978,6 +1149,8 @@ pub fn read_linked(
                     inout section,
                     sig,
                     in types.as_slice(),
+                    type_base,
+                    in type_values.as_slice(),
                     inout locals
                 ));
             }
@@ -1023,6 +1196,8 @@ pub fn read_linked(
     }
     Module {
         types,
+        type_base,
+        type_values,
         tags,
         declared,
         imports,
