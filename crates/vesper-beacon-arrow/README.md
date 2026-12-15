@@ -326,6 +326,15 @@ inconsistent inputs; a `catch_unwind` guard remains as defense in depth. A
 3,000,000-case mutation run reached it zero times. Any error drops all stream
 state.
 
+The opt-in Vesper IPC `Receiver` consumes the payload types, UTF-8 schema IDs
+and record fragments of one batch in wire order. The caller supplies byte
+lengths for the concatenated IDs and records. Each output end indexes the
+cell-length vector for the corresponding payload. The receiver keeps one
+dictionary stream per payload type, replaces it on schema rollover and
+clears all streams and outputs on rejection. This covers framing, column
+materialization and signal selection. Header decoding and reconstruction
+of parent and child telemetry records remain separate.
+
 **Transport.** `BatchTransport::exchange` sends a batch and returns its
 `BatchStatus`. `FramedTransport<S: Read + Write>` uses gRPC's length-prefixed
 message framing over any byte stream, and `OtapReceiver::serve` is the

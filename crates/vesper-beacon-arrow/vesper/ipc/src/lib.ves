@@ -8,7 +8,8 @@ use self::flat::{
     read, follow, scalar, target, vector
 };
 use self::schema::{Column, Layout, Type, empty, dictionary, schema};
-use self::plan::otap_schema;
+use self::plan::{Payload, otap_schema};
+use @vesper/beacon-arrow::scalars::payload_signal;
 use self::columns::{Dictionaries, dictionaries, assemble};
 use @vesper/beacon-arrow::ipc::{message, write_framed, framed_len, write_eos};
 use @vesper/beacon-arrow::ipc_read::{
@@ -942,6 +943,212 @@ pub fn reader_payload(
     );
     if !ok {
         reader.stream.failed = true;
+        lengths.clear();
+        bytes.clear();
+    }
+    ok
+}
+
+// Each payload type has one live IPC stream. Replacing its schema discards
+// the old dictionaries. An error invalidates all streams, as in OtapDecoder.
+pub struct InputStream {
+    kind: u64,
+    name: ChunkSeq[u8],
+    reader: Reader
+}
+
+pub struct Receiver {
+    streams: ChunkSeq[InputStream]
+}
+
+pub copy struct ReceiveLimits {
+    payloads: u64,
+    streams: u64,
+    schema_bytes: u64,
+    payload_bytes: u64,
+    rows: u64,
+    decompressed: u64,
+    stream_bytes: u64
+}
+
+pub fn receiver_new() -> Receiver {
+    Receiver { streams: ChunkSeq::new[InputStream]() }
+}
+
+fn input_stream(kind: u64, in name: Slice[u8], limit: u64) -> InputStream {
+    let mut owned = ChunkSeq::new[u8]();
+    owned.extend(in name);
+    InputStream { kind, name: owned, reader: reader_bounded(limit) }
+}
+
+fn accept_record(
+    inout receiver: Receiver,
+    kind: u64,
+    in name: Slice[u8],
+    in record: Slice[u8],
+    limits: ReceiveLimits,
+    inout lengths: ChunkSeq[i64],
+    inout bytes: ChunkSeq[u8]
+) -> bool {
+    let count = receiver.streams.len();
+    let mut index = count;
+    for i in 0..count {
+        match receiver.streams.try_get(i) {
+            Option::Some(slot) => {
+                if slot.kind == kind {
+                    index = i;
+                } else if slot.name.as_slice().eq(in name) {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+    }
+    if index == count {
+        if count >= limits.streams {
+            return false;
+        }
+        receiver.streams.push(input_stream(kind, in name, limits.stream_bytes));
+    }
+    match receiver.streams.try_get_mut(index) {
+        Option::Some(slot) => {
+            if !slot.name.as_slice().eq(in name) {
+                slot.name.clear();
+                slot.name.extend(in name);
+                slot.reader = reader_bounded(limits.stream_bytes);
+            }
+            reader_payload(
+                inout slot.reader,
+                in record,
+                limits.rows,
+                limits.decompressed,
+                limits.stream_bytes,
+                inout lengths,
+                inout bytes
+            )
+        },
+        Option::None => false,
+    }
+}
+
+const NO_SIGNAL: u64 = 0;
+
+fn receive_batch(
+    inout receiver: Receiver,
+    limits: ReceiveLimits,
+    in kinds: Slice[u64],
+    in names: Slice[u8],
+    in name_sizes: Slice[u64],
+    in records: Slice[u8],
+    in record_sizes: Slice[u64],
+    inout signal: u64,
+    inout ends: ChunkSeq[u64],
+    inout lengths: ChunkSeq[i64],
+    inout bytes: ChunkSeq[u8]
+) -> bool {
+    if kinds.len() > limits.payloads
+        || kinds.len() != name_sizes.len()
+        || kinds.len() != record_sizes.len()
+    {
+        return false;
+    }
+    let mut next_name: u64 = 0;
+    let mut next_record: u64 = 0;
+    let mut main = false;
+    let mut sizes = ChunkSeq::new[i64]();
+    let mut cells = ChunkSeq::new[u8]();
+    for i in 0..kinds.len() {
+        let kind = kinds.try_get(i).unwrap_or(0);
+        let mut primary = false;
+        let group = payload_signal(wrapping_i64(kind), inout primary);
+        if group == NO_SIGNAL {
+            if kind != Payload::ResourceAttrs && kind != Payload::ScopeAttrs {
+                return false;
+            }
+        } else {
+            if signal != NO_SIGNAL && signal != group {
+                return false;
+            }
+            signal = group;
+            main = main || primary;
+        }
+        for j in 0..i {
+            if kinds.try_get(j) == Option::Some(kind) {
+                return false;
+            }
+        }
+        let n = name_sizes.try_get(i).unwrap_or(0);
+        let r = record_sizes.try_get(i).unwrap_or(0);
+        if n == 0
+            || n > limits.schema_bytes
+            || n > names.len() -% next_name
+            || r > limits.payload_bytes
+            || r > records.len() -% next_record
+        {
+            return false;
+        }
+        let name_end = next_name +% n;
+        let record_end = next_record +% r;
+        if !is_utf8(in names, next_name, name_end)
+            || !accept_record(
+                inout receiver,
+                kind,
+                in names[next_name..name_end],
+                in records[next_record..record_end],
+                limits,
+                inout sizes,
+                inout cells
+            )
+        {
+            return false;
+        }
+        lengths.extend(in sizes.as_slice());
+        bytes.extend(in cells.as_slice());
+        ends.push(lengths.len());
+        next_name = name_end;
+        next_record = record_end;
+    }
+    next_name == names.len()
+        && next_record == records.len()
+        && (main || kinds.try_get(0) == Option::None)
+}
+
+// Cell lengths are in payload order. Each end indexes the length vector.
+// Only publish outputs after the entire batch belongs to one signal.
+pub fn receiver_batch(
+    inout receiver: Receiver,
+    limits: ReceiveLimits,
+    in kinds: Slice[u64],
+    in names: Slice[u8],
+    in name_sizes: Slice[u64],
+    in records: Slice[u8],
+    in record_sizes: Slice[u64],
+    inout signal: u64,
+    inout ends: ChunkSeq[u64],
+    inout lengths: ChunkSeq[i64],
+    inout bytes: ChunkSeq[u8]
+) -> bool {
+    signal = NO_SIGNAL;
+    ends.clear();
+    lengths.clear();
+    bytes.clear();
+    let ok = receive_batch(
+        inout receiver,
+        limits,
+        in kinds,
+        in names,
+        in name_sizes,
+        in records,
+        in record_sizes,
+        inout signal,
+        inout ends,
+        inout lengths,
+        inout bytes
+    );
+    if !ok {
+        receiver.streams.clear();
+        signal = NO_SIGNAL;
+        ends.clear();
         lengths.clear();
         bytes.clear();
     }

@@ -3,10 +3,11 @@
 use arrow_ipc::MetadataVersion;
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
-use beacon_ipc::{Stream, Writer};
+use beacon_ipc::{ReceiveLimits, Receiver, Stream, Writer};
 use core::num::NonZeroU64;
 use std::collections::HashMap;
 use vesper_beacon::{PrimaryAttribute, SpanPool, SpanSchema, TelemetryRing};
+use vesper_beacon_arrow::otap::DecodeLimits;
 use vesper_beacon_arrow::otap::proto::{ArrowPayloadType as Kind, BatchArrowRecords};
 use vesper_beacon_arrow::otap::{
     EncoderConfig, IpcCompression, LogRecord, LogsEncoder, MetricsEncoder, NumberPoint,
@@ -102,7 +103,58 @@ fn all_beacon_schemas_match_arrow_without_a_peer_template() {
 }
 
 #[derive(Default)]
+struct Received {
+    signal: u64,
+    ends: Vec<u64>,
+    lengths: Vec<i64>,
+    cells: Vec<u8>,
+}
+impl Received {
+    fn decode(
+        &mut self,
+        candidate: &mut Receiver,
+        l: DecodeLimits,
+        batch: &BatchArrowRecords,
+    ) -> bool {
+        let limits = ReceiveLimits {
+            payloads: l.max_payloads as u64,
+            streams: l.max_streams as u64,
+            schema_bytes: l.max_schema_id_bytes as u64,
+            payload_bytes: l.max_payload_bytes as u64,
+            rows: l.max_rows as u64,
+            decompressed: l.max_decompressed_bytes as u64,
+            stream_bytes: l.max_stream_bytes as u64,
+        };
+        let mut names = Vec::new();
+        let mut kinds = Vec::new();
+        let mut name_sizes = Vec::new();
+        let mut records = Vec::new();
+        let mut record_sizes = Vec::new();
+        for p in &batch.arrow_payloads {
+            kinds.push(p.r#type as u64);
+            name_sizes.push(p.schema_id.len() as u64);
+            names.extend_from_slice(p.schema_id.as_bytes());
+            record_sizes.push(p.record.len() as u64);
+            records.extend_from_slice(&p.record);
+        }
+        candidate.batch(
+            limits,
+            &kinds,
+            &names,
+            &name_sizes,
+            &records,
+            &record_sizes,
+            &mut self.signal,
+            &mut self.ends,
+            &mut self.lengths,
+            &mut self.cells,
+        )
+    }
+}
+
+#[derive(Default)]
 struct Peer {
+    receiver: Option<Receiver>,
     streams: HashMap<String, beacon_ipc::Reader>,
     writers: HashMap<String, Stream>,
     scalar_writers: HashMap<String, Writer>,
@@ -118,7 +170,15 @@ struct Peer {
 impl Peer {
     fn accept(&mut self, batch: BatchArrowRecords, compression: IpcCompression) {
         assert!(!batch.arrow_payloads.is_empty());
-        for payload in batch.arrow_payloads {
+        let mut actual = Received::default();
+        assert!(actual.decode(
+            self.receiver.get_or_insert_with(Receiver::new),
+            DecodeLimits::default(),
+            &batch
+        ));
+        let mut start = 0;
+        let mut offset = 0;
+        for (index, payload) in batch.arrow_payloads.into_iter().enumerate() {
             let s = self
                 .streams
                 .entry(payload.schema_id.clone())
@@ -184,6 +244,11 @@ impl Peer {
                             "unpack {}",
                             payload.r#type
                         );
+                        let end = actual.ends[index] as usize;
+                        assert_eq!(&actual.lengths[start..end], lengths);
+                        assert_eq!(&actual.cells[offset..offset + cells.len()], cells);
+                        start = end;
+                        offset += cells.len();
                         let scalar_writer = self
                             .scalar_writers
                             .entry(payload.schema_id.clone())
@@ -322,6 +387,107 @@ fn payload_requires_one_record_and_never_returns_partial_cells() {
         assert!(!read(input, &mut lengths, &mut cells));
         assert!(lengths.is_empty() && cells.is_empty());
         assert!(!read(bytes, &mut lengths, &mut cells));
+    }
+}
+
+#[test]
+fn receiver_matches_arrow_stream_replacement_and_recovery() {
+    use vesper_beacon_arrow::otap::OtapDecoder;
+    const LOG_SIGNAL: u64 = 3;
+    for compression in [IpcCompression::None, IpcCompression::Zstd] {
+        let config = EncoderConfig {
+            ipc_compression: compression,
+            ..EncoderConfig::default()
+        };
+        let mut encoder = LogsEncoder::new(config);
+        let first = encoder.encode_logs(&[logs("/one"), logs("/one")]).unwrap();
+        let second = encoder.encode_logs(&[logs("/two"), logs("/one")]).unwrap();
+        let mut replaced = first.clone();
+        for p in &mut replaced.arrow_payloads {
+            p.schema_id.push_str("-new");
+        }
+        let mut duplicate = first.clone();
+        duplicate
+            .arrow_payloads
+            .push(first.arrow_payloads[0].clone());
+        let mut bad = first.clone();
+        bad.arrow_payloads.last_mut().unwrap().record.pop();
+        let mut invalid_name = first.clone();
+        invalid_name.arrow_payloads[0].schema_id.clear();
+        let mut wrong_kind = first.clone();
+        wrong_kind.arrow_payloads[0].r#type = Kind::Spans as i32;
+        let mut absent = first.clone();
+        absent.arrow_payloads.clear();
+        let run = |l: DecodeLimits, batches: &[&BatchArrowRecords]| {
+            let mut candidate = Receiver::new();
+            let mut oracle = OtapDecoder::new(l);
+            let mut out = Received {
+                signal: 1,
+                ends: vec![1],
+                lengths: vec![1],
+                cells: vec![1],
+            };
+            for (step, batch) in batches.iter().enumerate() {
+                let expected = oracle.decode(batch);
+                let ok = out.decode(&mut candidate, l, batch);
+                let Received {
+                    signal,
+                    ends,
+                    lengths,
+                    cells,
+                } = &out;
+                assert_eq!(ok, expected.is_ok(), "step {step} {compression:?} {l:?}");
+                assert_eq!(candidate.as_ref().streams().len(), oracle.stream_count());
+                if ok && !batch.arrow_payloads.is_empty() {
+                    assert_eq!(*signal, LOG_SIGNAL);
+                    assert_eq!(ends.len(), batch.arrow_payloads.len());
+                    assert_eq!(ends.last().copied(), Some(lengths.len() as u64));
+                    assert_eq!(
+                        lengths.iter().filter(|n| **n > 0).sum::<i64>() as usize,
+                        cells.len()
+                    );
+                } else {
+                    assert_eq!(*signal, 0);
+                    assert!(ends.is_empty() && lengths.is_empty() && cells.is_empty());
+                }
+            }
+        };
+        let defaults = DecodeLimits::default();
+        run(
+            defaults,
+            &[&first, &second, &absent, &replaced, &second, &first],
+        );
+        for invalid in [&duplicate, &bad, &invalid_name, &wrong_kind] {
+            run(defaults, &[&first, invalid, &second, &first]);
+        }
+        for limits in [
+            DecodeLimits {
+                max_streams: 0,
+                ..defaults
+            },
+            DecodeLimits {
+                max_schema_id_bytes: 0,
+                ..defaults
+            },
+            DecodeLimits {
+                max_payloads: 0,
+                ..defaults
+            },
+            DecodeLimits {
+                max_payload_bytes: 0,
+                ..defaults
+            },
+            DecodeLimits {
+                max_rows: 1,
+                ..defaults
+            },
+            DecodeLimits {
+                max_stream_bytes: 1,
+                ..defaults
+            },
+        ] {
+            run(limits, &[&first, &second]);
+        }
     }
 }
 
