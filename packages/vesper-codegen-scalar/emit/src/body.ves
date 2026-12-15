@@ -28,7 +28,8 @@ use @vesper/cranelift-native::api::{
     define_trampoline, linkage_preemptible, seal_all_blocks, Module, Builder, Data
 };
 use @vesper/codegen-control-emit::{
-    emit_session_data_offset, emit_session_exit, emit_session_park_emit, emit_session_park_prep
+    CTX_RESULT, EXIT_FAILED, emit_session_exit, session_data_addr_v2, session_park_emit_v2,
+    session_park_prep_v2
 };
 use @vesper/codegen-numeric::boxes::{define_box_runtime};
 use @vesper/codegen-numeric::vector::{vector_lane_op, vector_slice_full, vector_slice_io};
@@ -652,35 +653,11 @@ const INST_DISARM_BOXES: u64 = 154;
 const INST_EXIT_JOIN: u64 = 155;
 const INST_SESSION_PARK: u64 = 156;
 
-// Fiber ABI v2 offsets and tags (`crates/vesper-fiber-abi/src/abi.rs`).
-const SESSION_CTX_EVIDENCE: i32 = 48;
-const SESSION_CTX_DATA_BASE: i32 = 56;
-const SESSION_CTX_PARK: u64 = 72;
-const SESSION_CTX_RESULT: i32 = 160;
-const SESSION_EV_SLOTS: i32 = 8;
-const SESSION_SLOT_SIZE: u64 = 32;
-const SESSION_SLOT_ID: i32 = 0;
-const SESSION_SLOT_FN: i32 = 16;
-const SESSION_SLOT_STATE: i32 = 24;
-const SESSION_PARK_EVIDENCE: u64 = 0;
-const SESSION_PARK_OP: u64 = 8;
-const SESSION_PARK_FLAGS: u64 = 12;
-const SESSION_PARK_ARG0: u64 = 16;
-const SESSION_PARK_ARG1: u64 = 24;
-const SESSION_RES_EVIDENCE: i32 = 24;
-const SESSION_RES_KIND: i32 = 0;
-const SESSION_RES_VALUE: i32 = 8;
-const SESSION_RES_DATA_BASE: i32 = 16;
-const SESSION_KIND_VALUE: i64 = 0;
-const SESSION_KIND_ERROR: i64 = 1;
-const SESSION_KIND_CANCELLED: i64 = 2;
-const SESSION_EXIT_FAILED: i64 = 1;
-
 // Both failure paths have stored the error and released their drop slots.
 // The result identifies the instance. The zero belongs to the dead block.
 fn session_failure(inout b: Builder, ctx: Value, index: u64) -> Value {
     let code = ins_iconst(inout b, ty_i64(), wrapping_i64((index +% 1)));
-    emit_session_exit(inout b, ctx, SESSION_CTX_RESULT, SESSION_EXIT_FAILED, 0, code, true);
+    emit_session_exit(inout b, ctx, CTX_RESULT, EXIT_FAILED, 0, code, true);
     ins_iconst(inout b, ty_i64(), 0)
 }
 
@@ -4441,11 +4418,10 @@ impl Body {
     ) -> Value {
         if self.session.active {
             let ptr = module_pointer_type(in m);
-            let dest = emit_session_data_offset(
+            let dest = session_data_addr_v2(
                 inout b,
                 ptr,
                 self.session.ctx,
-                SESSION_CTX_DATA_BASE,
                 self.session.failure_offset
             );
             let mut offset: u64 = 0;
@@ -4497,11 +4473,10 @@ impl Body {
     ) -> Value {
         if self.session.active {
             let ptr = module_pointer_type(in m);
-            let dest = emit_session_data_offset(
+            let dest = session_data_addr_v2(
                 inout b,
                 ptr,
                 self.session.ctx,
-                SESSION_CTX_DATA_BASE,
                 self.session.failure_offset
             );
             let value = coerce(inout b, error, kind, self.optimize);
@@ -4570,20 +4545,13 @@ impl Body {
         }
         let ptr = module_pointer_type(in m);
         let r#out = self.storage(inout b, in m, result_size);
-        let prep = emit_session_park_prep(
+        let prep = session_park_prep_v2(
             inout b,
             ptr,
             self.session.ctx,
             depth,
             has_buffer,
-            wrapping_i64(staging_offset),
-            SESSION_CTX_EVIDENCE,
-            SESSION_EV_SLOTS,
-            SESSION_SLOT_SIZE,
-            SESSION_SLOT_ID,
-            SESSION_SLOT_FN,
-            SESSION_SLOT_STATE,
-            SESSION_CTX_DATA_BASE
+            wrapping_i64(staging_offset)
         );
         let mut buf_ptr = Value { id: invalid() };
         if has_buffer {
@@ -4601,7 +4569,7 @@ impl Body {
         } else {
             0
         };
-        let em = emit_session_park_emit(
+        let em = session_park_emit_v2(
             inout b,
             ptr,
             self.session.park_fn,
@@ -4612,20 +4580,7 @@ impl Body {
             arg1,
             self.session.violation,
             has_buffer,
-            wrapping_i64(staging_offset),
-            SESSION_CTX_PARK,
-            SESSION_PARK_EVIDENCE,
-            SESSION_PARK_OP,
-            SESSION_PARK_FLAGS,
-            SESSION_PARK_ARG0,
-            SESSION_PARK_ARG1,
-            SESSION_RES_EVIDENCE,
-            SESSION_RES_KIND,
-            SESSION_RES_VALUE,
-            SESSION_RES_DATA_BASE,
-            SESSION_KIND_VALUE,
-            SESSION_KIND_ERROR,
-            SESSION_KIND_CANCELLED
+            wrapping_i64(staging_offset)
         );
         let park_join = create_block(inout b);
         // `on_value` (current block): copy buffer back if Read, store value ctor.
