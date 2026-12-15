@@ -79,6 +79,7 @@ LOOM_CRATES = {
             name = "kvm-abi_package",
             directory = "vesper/kvm-abi",
             deps = ["//crates/vesper-aether:host_package"],
+            vsys = ["atomic-linux.vsys"],
         ),
         struct(
             name = "mmio_package",
@@ -145,6 +146,7 @@ LOOM_CRATES = {
             deps = [
                 "//crates/vesper-aura-gtk:port_package",
                 "//crates/vesper-aura:port_package",
+                "//packages/vesper-std/env:package",
                 "//packages/vesper-std/fs:package",
             ],
         ),
@@ -230,6 +232,9 @@ LOOM_CRATES = {
                 "perf-linux.vsys",
                 "perf-macos.vsys",
                 "perf-windows.vsys",
+                "pmc-linux.vsys",
+                "pmc-macos.vsys",
+                "pmc-windows.vsys",
             ],
         ),
         struct(
@@ -248,7 +253,11 @@ LOOM_CRATES = {
             name = "provider_package",
             directory = "vesper/kpc/provider",
             deps = ["//crates/vesper-bench-pmu:events_port_package"],
-            vsys = ["kpc.vsys"],
+            vsys = [
+                "kpc-linux.vsys",
+                "kpc-macos.vsys",
+                "kpc-windows.vsys",
+            ],
         ),
         struct(
             name = "rdpmc_package",
@@ -902,12 +911,6 @@ LOOM_CRATES = {
             directory = "vesper",
         ),
     ],
-    "crates/vesper-serde": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-        ),
-    ],
     "crates/vesper-silicon": [
         struct(
             name = "port_package",
@@ -1034,6 +1037,10 @@ LOOM_CRATES = {
         ),
     ],
     "crates/vesper-warp-umem": [
+        struct(
+            name = "port_package",
+            directory = "vesper",
+        ),
         struct(
             name = "xdp_package",
             directory = "vesper/xdp",
