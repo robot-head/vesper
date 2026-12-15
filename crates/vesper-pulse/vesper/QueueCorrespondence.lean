@@ -1455,4 +1455,182 @@ theorem scheduled_exit (tags : Operation → UInt32)
   rw [answers_agree select scope done tags 0 answers valid]
   exact ⟨rfl,claim,detach,route⟩
 
+inductive ExitField where
+  | status | result
+  deriving DecidableEq
+
+structure ReturnPath where
+  write : ExitField
+  parked : Bool
+  status : ExitField
+  result : ExitField
+  checkEvidence : Bool
+  deriving DecidableEq
+
+def exitField : String → Option ExitField
+  | "ctx.exit_status," => some .status
+  | "ctx.result," => some .result
+  | _ => none
+
+-- Read the exit assignment separately from both projections. A stale
+-- status and an entry result with the same value can mask a swapped field.
+def parseReturn (bodies : List (List String)) : Option ReturnPath := do
+  let [main,start,runFiber,state,outcome,resume,states,lookup] := bodies | none
+  guard (states == ["Created", "=", "0,", "Running", "=", "1,", "Parked", "=", "2,", "Exited", "=", "3,",
+    "Poisoned", "=", "4,"])
+  guard (lookup == ["{", "[", "Self::Created,", "Self::Running,", "Self::Parked,", "Self::Exited,",
+    "Self::Poisoned,", "]", ".into_iter()", ".find(|state|", "*state", "as", "u32", "==", "raw)"])
+  guard (state == ["{", "FiberState::from_raw(self.ctx().state).unwrap_or(FiberState::Poisoned)"])
+  guard (start == ["->", "Outcome", "{", "debug_assert_eq!(self.state(),", "FiberState::Created);",
+    "self.run(None);", "Box::new(self).into_outcome()"])
+  guard (runFiber == ["Option<ResumeSignal>)", "{", "let", "c", "=", "self.ctx.as_ptr();", "let", "capture", "=",
+    "crate::unwind::capture::begin(self.capture_scheduler,", "self.stack.top()", "as", "u64);",
+    "unsafe", "{", "let", "mut", "signal", "=", "signal.unwrap_or_default();",
+    "signal.data_base", "=", "self.data.base();", "(*c).resume", "=", "signal;",
+    "(*c).data_base", "=", "self.data.base();", "(*c).data_len", "=", "self.data.len()", "as",
+    "u64;", "(*c).state", "=", "FiberState::Running", "as", "u32;", "(*c).generation", "=",
+    "next_generation((*c).generation)", ".expect(\"created", "or", "parked", "generation",
+    "must", "have", "a", "successor\");", "vesper_fiber_switch(", "&raw", "mut",
+    "(*c).scheduler_sp,", "(*c).saved_sp,", "&raw", "const", "(*c).resume", "as", "u64,", ");",
+    "}", "self.scheduler_image", "=", "capture.finish();", "self.data.release_retired();",
+    "if", "self.state()", "==", "FiberState::Parked", "{", "self.parks", "+=", "1;", "}"])
+  let "ctx:" :: "*mut" :: "FiberContext," :: "_arg:" :: "u64)" :: "->" :: "!" :: "{" ::
+    "unsafe" :: "{" :: "let" :: "entry:" :: "EntryFn" :: "=" :: "std::mem::transmute::<u64," ::
+    "EntryFn>((*ctx).entry);" :: "let" :: "status" :: "=" :: "entry(ctx," ::
+    "(*ctx).entry_arg);" :: write :: "=" :: "status;" :: "(*ctx).state" :: "=" :: tag ::
+    "as" :: "u32;" :: "let" :: "mut" :: "discarded" :: "=" :: "0u64;" ::
+    "vesper_fiber_switch(&mut" :: "discarded," :: "(*ctx).scheduler_sp," :: "0);" :: "}" ::
+    "std::process::abort()" :: [] := main | none
+  let "->" :: "Outcome" :: "{" :: "match" :: "self.state()" :: "{" :: "FiberState::Parked" ::
+    "=>" :: "Outcome::Parked(Parked" :: "{" :: "fiber:" :: "self" :: "})," :: "_" :: "=>" ::
+    "{" :: "let" :: "ctx" :: "=" :: "self.ctx();" :: "Outcome::Exited(Exit" :: "{" ::
+    "fiber_id:" :: "ctx.fiber_id," :: "status:" :: status :: "result:" :: result :: "data:" ::
+    "self.data.bytes().to_vec()," :: "parks:" :: "self.parks," :: "data_relocations:" ::
+    "self.data.relocations()," :: "})" :: "}" :: "}" :: [] := outcome | none
+  let "Resumption)" :: "->" :: "Result<Outcome," :: "Rejected>" :: "{" :: "let" :: "parked" ::
+    "=" :: "self.fiber.ctx().park.evidence;" :: "if" :: "resumption.evidence" :: op ::
+    "parked" :: "{" :: "return" :: "Err(Rejected" :: "{" :: "error:" ::
+    "ResumeError::WrongEvidence" :: "{" :: "parked," :: "offered:" :: "resumption.evidence," ::
+    "}," :: "continuation:" :: "self," :: "});" :: "}" :: "self.fiber.run(Some(ResumeSignal" ::
+    "{" :: "kind:" :: "resumption.kind" :: "as" :: "u32," :: "value:" :: "resumption.value," ::
+    "evidence:" :: "resumption.evidence," :: "..Default::default()" :: "}));" ::
+    "Ok(self.fiber.into_outcome())" :: [] := resume | none
+  let field ← match write with
+    | "(*ctx).exit_status" => some ExitField.status
+    | "(*ctx).result" => some ExitField.result
+    | _ => none
+  let park ← match tag with
+    | "FiberState::Exited" => some false
+    | "FiberState::Parked" => some true
+    | _ => none
+  let check ← match op with
+    | "!=" => some true
+    | "==" => some false
+    | _ => none
+  return ⟨field,park,← exitField status,← exitField result,check⟩
+
+def returnPath : ReturnPath := ⟨.status,false,.status,.result,true⟩
+
+theorem return_decoded : parseReturn returnBodies = some returnPath := by decide +kernel
+
+theorem missing_status :
+    parseReturn (returnBodies.map (·.erase "status;")) = none := by decide +kernel
+
+inductive Request where
+  | start
+  | resume (parked offered : UInt64)
+
+def Request.valid : Request → Bool
+  | .start => true
+  | .resume parked offered => parked == offered
+
+structure ExitWords where
+  id : UInt64
+  status : UInt64
+  result : UInt64
+  parks : Nat
+  deriving DecidableEq
+
+def ExitWords.fetch (w : ExitWords) : ExitField → UInt64
+  | .status => w.status
+  | .result => w.result
+
+def ExitWords.store (w : ExitWords) (v : UInt64) : ExitField → ExitWords
+  | .status => { w with status := v }
+  | .result => { w with result := v }
+
+inductive Returned where
+  | rejected | parked | exited (w : ExitWords)
+  deriving DecidableEq
+
+-- Project the fields read by the exit adapter. The continuation supplies
+-- the status and the context at entry return. It is never called when
+-- the resumption is rejected. Assume the return switch and data cleanup
+-- finish and preserve these context fields.
+def ReturnPath.call (p : ReturnPath) (request : Request)
+    (runEntry : Unit → UInt64 × ExitWords) : Returned :=
+  let accept := match request with
+    | .start => true
+    | .resume _ _ => request.valid == p.checkEvidence
+  if !accept then .rejected else
+  let (v,w) := runEntry ()
+  let c := w.store v p.write
+  if p.parked then .parked else
+  .exited ⟨c.id,c.fetch p.status,c.fetch p.result,c.parks⟩
+
+theorem returned (p : ReturnPath) (decoded : parseReturn returnBodies = some p)
+    (r : Request) (f : Unit → UInt64 × ExitWords) :
+    p.call r f = if r.valid then .exited { (f ()).2 with status := (f ()).1 } else .rejected := by
+  rw [return_decoded] at decoded
+  cases decoded
+  cases r with
+  | start => rfl
+  | resume a b =>
+    by_cases eq : a = b <;>
+      simp [ReturnPath.call, returnPath, Request.valid, eq, ExitWords.store, ExitWords.fetch]
+
+theorem mismatch (p : ReturnPath) (decoded : parseReturn returnBodies = some p)
+    (a b : UInt64) (h : a ≠ b) (f g : Unit → UInt64 × ExitWords) :
+    p.call (.resume a b) f = .rejected ∧ p.call (.resume a b) g = .rejected := by
+  simp [returned p decoded, Request.valid, h]
+
+theorem wrong_projection (v : UInt64) (w : ExitWords) (ne : w.result ≠ v) :
+    ({returnPath with status := .result} : ReturnPath).call .start (fun _ => (v,w)) ≠
+      .exited {w with status := v} := by
+  change Returned.exited ⟨w.id,w.result,w.result,w.parks⟩ ≠ _
+  simp [ne]
+
+theorem scheduled_return (tags : Operation → UInt32)
+    (inputs : List (QueueCorrespondence.Input α σ β)) (rest : Cursor)
+    (fits : Representable rest ⟨scheduler_new,⟨#[],[]⟩⟩ (drive tags ⟨#[],[]⟩ inputs).1) :
+    ∃ answers final, QueueCorrespondence.run rest ⟨scheduler_new,⟨#[],[]⟩⟩
+        (drive tags ⟨#[],[]⟩ inputs).1 = some (answers,final) ∧
+      ∀ (select : β → Bool) (scope : Nat → σ → Bool) (done : Nat → List Completion)
+        (epoch n : Nat) (typed : Bool) (req : Request) (entry : Unit → UInt64 × ExitWords),
+      req.valid →
+      ∃ path w d h c p, parseReturn returnBodies = some path ∧
+        path.call req entry = .exited w ∧
+        w = { (entry ()).2 with status := (entry ()).1 } ∧
+        parseDispatch dispatchSource = some d ∧ parseHandler taskBodies = some h ∧
+        parseCleanup taskSource finishSource = some c ∧ parse source = some p ∧
+        let ns := observe select scope done (fun f v => (incoming f v).notice d tags) 0 answers
+        let ref := observe select scope done resumeView 0 answers
+        let s := FiberLease.Worker.run p (fresh epoch n) (project c none ns)
+        let status := (entry ()).1
+        let result := h.finish typed w.status c p s
+        ns = ref ∧
+        (result.1 = .claim ↔ status = completeCode ∧
+          (attempts ref).any Attempt.active = false ∧ drainedBatch epoch n ref) ∧
+        (result.1 = .detach ↔ status ≠ completeCode ∨
+          (attempts ref).any Attempt.active = true ∨ ¬ drainedBatch epoch n ref) ∧
+        (result.2 = .complete ↔ status = completeCode ∨ status = cancelledCode ∨
+          status = failedCode ∧ typed) := by
+  obtain ⟨answers,final,replay,all⟩ := scheduled_exit tags inputs rest fits
+  refine ⟨answers,final,replay,?_⟩
+  intro select scope done epoch n typed req entry ok
+  obtain ⟨d,h,c,p,dispatch,handler,cleanup,policy,conclusion⟩ :=
+    all select scope done epoch n (entry ()).1 typed
+  exact ⟨returnPath,{ (entry ()).2 with status := (entry ()).1 },d,h,c,p,return_decoded,
+    by rw [returned _ return_decoded,ite_eq_left ok],rfl,dispatch,handler,cleanup,policy,conclusion⟩
+
 end Vesper.TaskExit

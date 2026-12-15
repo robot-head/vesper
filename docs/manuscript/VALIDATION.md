@@ -1,5 +1,23 @@
 # Manuscript publication checks
 
+## Chapter 1 continuation exit fields (#7802)
+
+**Owner review requested** for the Typst matrix, tracker and validation
+record. The QueueCorrespondence portion of
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE`
+passed on the CLI identified below. Native replay checked 84 roots
+and 2,402 constants using only `propext`, `Classical.choice` and
+`Quot.sound`. Removing the status assignment defeats decoding. Reading
+the result as the status gives a different exit when the words differ.
+The statement quantifies over entry returns. It does not verify each
+generated exit or prove the context survives arbitrary user code.
+
+At `cabb2f73f` the following Stage 2 checks passed in 176.69s (three
+selected). They recheck the projected callback and WAL cases as well
+as infix grouping. Subsequent parser probes are recorded separately.
+
+`cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- nested_projections_through_an_inferred_callback chapter_one_wal_exits_preserve_ownership stage2_infix_grouping_matches_lowering --test-threads=1 --exact --nocapture`
+
 ## Chapter 1 Rust first switch and native allocator budgets (#7802)
 
 **Owner review requested** for the matrix, tracker and validation record.
