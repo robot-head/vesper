@@ -47,7 +47,8 @@ pub use self::element_code::{
 use self::element_code::{
     VT_I64, OP_I32_OR, OP_I64_OR, OP_I64_SHR_U, BT_EMPTY, OP_I32_WRAP_I64, OP_I64_CONST,
     OP_I64_LOAD, OP_I64_LOAD8_U, OP_I64_SHL, OP_I64_STORE, OP_I64_STORE8, element_stride,
-    emit_element_address, emit_element_memory, emit_index_guard, emit_interval_guard
+    ElementBinding, bound_element, decode_element, encode_element, emit_element_address,
+    emit_element_memory, emit_index_guard, emit_interval_guard
 };
 
 const VT_I32: u8 = 127;
@@ -2170,6 +2171,16 @@ impl L {
         r#out
     }
 
+    fn element_binding(in self, name: u32) -> Option[ElementBinding] {
+        let slot = self.slot_index(name);
+        bound_element(in self.cur_fn.elem_names, slot)
+    }
+
+    fn write_element(inout self, binding: ElementBinding, val: u32) {
+        let zero = self.const_local(0);
+        self.elem_store(binding.address, zero, binding.stride, val);
+    }
+
     fn write_name(inout self, name: u32, val: u32) eff [Fail[WErr]] {
         let slot = self.name_slot(name);
         if slot.cell {
@@ -2178,15 +2189,8 @@ impl L {
             self.cur_fn.code.get(val);
             self.cur_fn.code.set(slot.local);
         }
-        let slot_pos = self.slot_index(name);
-        if slot_pos != NONE64 && slot_pos < self.cur_fn.elem_names.len() {
-            let elem_entry = u64_at(in self.cur_fn.elem_names, slot_pos);
-            if elem_entry != 0 {
-                let addr = wrapping_u32(wrapping_sub(elem_entry, 1) & LOW32);
-                let stride = wrapping_shr_u64(wrapping_sub(elem_entry, 1), 32);
-                let zero = self.const_local(0);
-                self.elem_store(addr, zero, stride, val);
-            }
+        if let Some(binding) = self.element_binding(name) {
+            self.write_element(binding, val);
         }
     }
 
@@ -2214,7 +2218,16 @@ impl L {
             self.write_name(root, val);
             return;
         }
-        let base = self.read_name(root);
+        // Two different view bindings can refer to disjoint fields of
+        // one sequence element. Copy the current record so the second
+        // writeback preserves the first and neither mutates snapshots.
+        let base = match self.element_binding(root) {
+            Some(binding) => {
+                let zero = self.const_local(0);
+                self.elem_load(binding.address, zero, binding.stride)
+            },
+            None => self.read_name(root),
+        };
         let ty = self.local_type(root);
         let updated = self.cow(base, ty, in segs, 0, val);
         self.write_name(root, updated);
@@ -4835,12 +4848,7 @@ impl L {
                     self.cur_fn.code.op(OP_I64_NE);
                     self.cur_fn.code.open(OP_IF);
                     if cell.elem_entry != 0 {
-                        let addr = wrapping_u32(wrapping_sub(cell.elem_entry, 1) & LOW32);
-                        let stride = wrapping_shr_u64(wrapping_sub(cell.elem_entry, 1), 32);
-                        let zero = self.local();
-                        self.cur_fn.code.i64_const(0);
-                        self.cur_fn.code.set(zero);
-                        self.elem_store(addr, zero, stride, val);
+                        self.write_element(decode_element(cell.elem_entry), val);
                     } else {
                         let segs = self.path_names(cell.path);
                         if cell.index_local == NONE32 {
@@ -6718,14 +6726,8 @@ impl L {
     fn write_arg(inout self, args_at: u64, arg_index: u64, val: u32) eff [Fail[WErr]] {
         let arg_at = self.seq_arg(args_at, arg_index);
         let vid = self.ctx.ir.word(inc(arg_at));
-        let elem_entry = u64_at(in self.cur_fn.elems, vid);
-        if elem_entry != 0 {
-            let addr = wrapping_u32(wrapping_sub(elem_entry, 1) & LOW32);
-            let stride = wrapping_shr_u64(wrapping_sub(elem_entry, 1), 32);
-            let zero = self.local();
-            self.cur_fn.code.i64_const(0);
-            self.cur_fn.code.set(zero);
-            self.elem_store(addr, zero, stride, val);
+        if let Some(binding) = bound_element(in self.cur_fn.elems, vid) {
+            self.write_element(binding, val);
             return;
         }
         let root = self.ctx.ir.word(add(arg_at, 2));
@@ -6997,11 +6999,7 @@ impl L {
             self.elem_addr(base, index, stride);
             self.cur_fn.code.addr_value();
             self.cur_fn.code.set(addr);
-            set64(
-                inout self.cur_fn.elems,
-                wrapping_u32(dest_val),
-                inc(widen_u64(addr) | wrapping_shl_u64(stride, 32))
-            );
+            set64(inout self.cur_fn.elems, wrapping_u32(dest_val), encode_element(addr, stride));
             self.set_value(dest_val, val);
         } else if seq_op == SQ_SET || seq_op == SQ_SLICE_SET {
             let index = self.seq_val(args_at, 1);
@@ -7023,7 +7021,7 @@ impl L {
                 set64(
                     inout self.cur_fn.elems,
                     wrapping_u32(dest_val),
-                    inc(widen_u64(addr) | wrapping_shl_u64(stride, 32))
+                    encode_element(addr, stride)
                 );
             }
             let val = self.elem_load(base, index, stride);

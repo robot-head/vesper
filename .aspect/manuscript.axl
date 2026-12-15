@@ -143,6 +143,7 @@ def _wal_listing(source):
 _STATE_MODULE = "StateExports"
 _ARENA_SOURCE = "packages/vesper-egraph/src/arena.ves"
 _ARENA_REPORT = "ArenaExtracted.report"
+_CHECK_REPORT = "CheckedRows.report"
 _LOAN_REPORT = "CutExtracted.report"
 _LOAN_MODULE = "CutExtracted"
 _BLOCK_RUN = "packages/vesper-egraph/proofs/BlockRun.lean"
@@ -164,7 +165,10 @@ _HELPERS = {
         "packages/vesper-stage2/proofs/LoanTraversal.lean",
     ],
     _STATE_MODULE: STATE_HELPERS + _EVIDENCE_PROOFS,
-    "ElementCorrespondence": ["packages/vesper-wasm-backend/proofs/ViewCorrespondence.lean"],
+    "ElementCorrespondence": [
+        "packages/vesper-wasm-backend/proofs/ViewCorrespondence.lean",
+        "packages/vesper-wasm-backend/proofs/ElementBindings.lean",
+    ],
     "ModalCorrespondence": [
         "packages/vesper-check-diagnostics/ModalLookup.lean",
         "packages/vesper-check-diagnostics/FissionViews.lean",
@@ -191,6 +195,8 @@ _HELPERS = {
         "packages/vesper-egraph/proofs/ArenaSelection.lean",
         "packages/vesper-egraph/proofs/ArenaMatch.lean",
         "packages/vesper-egraph/proofs/ArenaInterner.lean",
+        "packages/vesper-egraph/proofs/ArenaChecked.lean",
+        "packages/vesper-egraph/proofs/ArenaWindow.lean",
         "packages/vesper-egraph/proofs/ArenaPublish.lean",
     ],
 }
@@ -696,6 +702,160 @@ def _arena_proof_report(report, executable):
 def _loan_proof_report(report, executable):
     return _proof_report(report, executable, _LOAN_LOOPS, _LOAN_TOTALITY)
 
+_CHECK_DATA = "packages/vesper-check-data/src/"
+_CHECK_LOWER_INPUT = "packages/vesper-check-lower-input/src/lib.ves"
+
+def _checker_piece(text, start, end):
+    parts = text.split("\n" + start)
+    _require(len(parts) == 2, "Expected one checker declaration " + start)
+    body, close, _ = parts[1].partition("\n" + end)
+    _require(body and close, "Unexpected checker declaration boundary " + start)
+    return start + body
+
+def _checker_input(ctx, root, artifacts):
+    # Keep the checker TypeNode and the AST TypeNode in different modules.
+    # Use their complete production records and the production node lookup.
+    table = ctx.std.fs.read_to_string(root + "/" + _CHECK_DATA + "types.ves")
+    util = ctx.std.fs.read_to_string(root + "/" + _CHECK_DATA + "util.ves")
+    lower = ctx.std.fs.read_to_string(root + "/" + _CHECK_LOWER_INPUT)
+    parts = [
+        _checker_piece(table, "pub enum TyKind: _ {", "// `Mode`"),
+        _checker_piece(table, "pub copy struct TypeNode {", "pub fn zero_slots("),
+    ]
+    parts.extend(_copy_records(ctx, root, _CHECK_DATA + "world.ves", ["SpanRow"]))
+    parts.extend([
+        _checker_piece(util, "pub fn w(value:", "pub fn n32("),
+        "impl Types {\n" + _checker_piece(table, "    pub fn node(in self,", "    pub fn kind(") + "\n}",
+        _checker_piece(lower, "const CODE_U8:", "// The words per row"),
+        _checker_piece(lower, "fn code_of(", "// A list of `words`"),
+    ])
+    parts.append(_checker_piece(lower, "fn first_row_from(", "// The types the optimizer reads"))
+    unit = "CheckedRows.ves"
+    ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts))
+    return unit
+
+_START_SEARCH = "first_row_from"
+_START_BLOCK = "$block_" + _START_SEARCH + "_"
+_START_INIT = _START_BLOCK + "0"
+_START_TEST = _START_BLOCK + "1"
+_START_EXIT = _START_BLOCK + "2"
+_START_DONE = _START_BLOCK + "3"
+_START_MORE = _START_BLOCK + "4"
+_START_READ = _START_BLOCK + "5"
+_START_NEXT = _START_BLOCK + "7"
+_START_COMPARE = _START_BLOCK + "8"
+_START_MISSING = _START_BLOCK + "9"
+_START_LEFT = _START_BLOCK + "10"
+_START_RIGHT = _START_BLOCK + "11"
+_START_JOIN = _START_BLOCK + "12"
+_START_SUCCESSORS = {
+    _START_SEARCH: [_START_INIT],
+    _START_INIT: [_START_TEST],
+    _START_TEST: [_START_DONE, _START_MORE],
+    _START_DONE: [_START_EXIT],
+    _START_MORE: [_START_READ],
+    _START_READ: [_START_COMPARE, _START_MISSING],
+    _START_MISSING: [_START_EXIT],
+    _START_COMPARE: [_START_LEFT, _START_RIGHT],
+    _START_LEFT: [_START_JOIN],
+    _START_RIGHT: [_START_JOIN],
+    _START_JOIN: [_START_NEXT],
+    _START_NEXT: [_START_TEST],
+    _START_EXIT: [],
+}
+
+_CHECK_SCAN = "emit_checked_rows"
+_CHECK_BLOCK = "$block_" + _CHECK_SCAN + "_"
+_CHECK_INIT = _CHECK_BLOCK + "0"
+_CHECK_TEST = _CHECK_BLOCK + "1"
+_CHECK_BODY = _CHECK_BLOCK + "2"
+_CHECK_DONE = _CHECK_BLOCK + "3"
+_CHECK_FAIL = _CHECK_BLOCK + "4"
+_CHECK_KEEP = _CHECK_BLOCK + "5"
+_CHECK_JOIN = _CHECK_BLOCK + "6"
+_CHECK_NEXT = _CHECK_BLOCK + "8"
+_EMIT_SUCCESSORS = {
+    _CHECK_SCAN: [_CHECK_INIT],
+    _CHECK_INIT: [_CHECK_TEST],
+    _CHECK_TEST: [_CHECK_BODY, _CHECK_DONE],
+    _CHECK_BODY: [_CHECK_FAIL, _CHECK_KEEP],
+    _CHECK_KEEP: [_CHECK_JOIN],
+    _CHECK_JOIN: [_CHECK_NEXT],
+    _CHECK_NEXT: [_CHECK_TEST],
+    _CHECK_DONE: [],
+    _CHECK_FAIL: [],
+}
+_CHECK_SUCCESSORS = _START_SUCCESSORS | _EMIT_SUCCESSORS
+_CHECK_SIMPLE = [_START_INIT, _START_EXIT, _START_DONE, _START_MISSING, _CHECK_INIT, _CHECK_DONE, _CHECK_FAIL]
+_CHECK_LOOPS = sorted(_CHECK_SUCCESSORS.keys())
+_CHECK_TOTALITY = [_CHECK_SCAN + ": fuel", _START_SEARCH + ": fuel"]
+_CHECK_MASK = "(_root_.«Array» " + _TABLE_BOOL + ")"
+_CHECK_ROWS = "(_root_.«Array» «SpanRow»)"
+_CHECK_TYPES = "«Types»"
+_CHECK_ANSWER = "(" + _TABLE_BOOL + " × " + _TABLE_WORDS_TYPE + " × " + _CHECK_MASK + ")"
+
+def _checker_signature(name):
+    if name in _START_SUCCESSORS:
+        if name in [_START_SEARCH, _START_INIT]:
+            return [_CHECK_ROWS, _TABLE_WORD], _TABLE_WORD
+        if name in [_START_MISSING, _START_DONE, _START_EXIT]:
+            return [_TABLE_WORD], _TABLE_WORD
+        args = [_TABLE_WORD, _TABLE_WORD, _CHECK_ROWS, _TABLE_WORD]
+        if name == _START_COMPARE:
+            args = [_TABLE_WORD, _TABLE_WORD, "«SpanRow»", _TABLE_WORD, _CHECK_ROWS, _TABLE_WORD]
+        return args, _TABLE_WORD
+    if name == _CHECK_SCAN:
+        return [
+            _TABLE_WORDS_TYPE, _CHECK_MASK, _CHECK_TYPES, _CHECK_ROWS, _CHECK_MASK, _TABLE_WORD,
+            _TABLE_WORD, _TABLE_WORD, _TABLE_WORD, _BODY_INDEX, _BODY_INDEX,
+        ], _CHECK_ANSWER
+    if name in [_CHECK_DONE, _CHECK_FAIL]:
+        return [_TABLE_WORDS_TYPE, _CHECK_MASK], _CHECK_ANSWER
+    args = [_CHECK_ROWS, _TABLE_WORD, _TABLE_WORD, _TABLE_WORD, _CHECK_MASK, _CHECK_MASK, _CHECK_TYPES, _BODY_INDEX, _BODY_INDEX]
+    head = [_TABLE_WORDS_TYPE, _TABLE_WORD] if name == _CHECK_INIT else [_TABLE_WORD, _TABLE_WORD, _TABLE_WORDS_TYPE]
+    return head + args, _CHECK_ANSWER
+
+def _open_checker_blocks(executable):
+    return _open_blocks(executable, _CHECK_SUCCESSORS, _CHECK_SIMPLE, [_CHECK_SCAN, _START_SEARCH], _checker_signature)
+
+def _checker_proof_report(report, executable):
+    proof = _proof_report(report, executable, _CHECK_LOOPS, _CHECK_TOTALITY)
+    # Constant returns (including the numeric word tag) are emitted as
+    # abbreviations. Check these definitions as well as the CFG functions.
+    original = [row for row in executable.splitlines() if row.startswith("abbrev ")]
+    audited = [row for row in proof.splitlines() if row.startswith("abbrev ")]
+    _require(original == audited, "Checker abbreviation changed in proof module")
+    return proof
+
+def _checker_extraction(ctx, root, artifacts, tool, prefix):
+    source = _checker_input(ctx, root, artifacts)
+    args = prefix + ["emit", "--emit"]
+    executable = capture(ctx, tool, args + ["lean", source], artifacts)
+    original = capture(ctx, tool, args + ["lean", source, "--no-opt"], artifacts)
+    _require(executable == original, "Checker table emission changed after optimization")
+    report = capture(ctx, tool, args + ["lean-report", source], artifacts)
+    unoptimized = capture(ctx, tool, args + ["lean-report", source, "--no-opt"], artifacts)
+    _require(report == unoptimized, "Checker table reports differ after optimization")
+    equations = _open_checker_blocks(executable)
+    for bad in [
+        executable.replace("def «" + _START_READ + "»", "def «other»"),
+        executable.replace("(«" + _START_MISSING + "» ", "(«" + _START_DONE + "» "),
+        executable.replace("def «" + _CHECK_TEST + "»", "def «other»"),
+        executable.replace("(«" + _CHECK_FAIL + "» ", "(«" + _CHECK_DONE + "» "),
+        executable.replace("» : " + _CHECK_ROWS, "» : " + _CHECK_MASK),
+    ]:
+        error, _ = catch(_open_checker_blocks, bad)
+        _require(error != None, "Accepted changed checker table CFG")
+    proof = _checker_proof_report(report, executable)
+    code, _, payload = report.partition(_REPORT_PROOF)
+    changed = payload.replace("abbrev «$block_code_of_", "abbrev «other_")
+    error, _ = catch(_checker_proof_report, code + _REPORT_PROOF + changed, executable)
+    _require(error != None, "Accepted altered checker result tags")
+    ctx.std.fs.write(artifacts + "/" + _CHECK_REPORT, report)
+    header = "import «Std»\n"
+    _require(proof.startswith(header), "Unexpected checker import")
+    return "\n".join(["namespace Checked", proof[len(header):], equations, "end Checked", ""])
+
 def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
     if spec.source == FISSION_SOURCE:
         return fission_exports(ctx, root, vesper, artifacts, wasmtime)
@@ -744,7 +904,8 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
         ctx.std.fs.write(artifacts + "/" + _ARENA_REPORT, report)
         source = ctx.std.fs.read_to_string(root + "/" + spec.source)
         dynamic = dynamic_arena_exports(ctx, root, vesper, artifacts, source, wasmtime)
-        return "\n".join([generated, dynamic, equations])
+        checker = _checker_extraction(ctx, root, artifacts, tool, ["run", "--dir", ".", vesper] if wasmtime else [])
+        return "\n".join([generated, dynamic, equations, checker])
     return generated
 
 def _compile_sources(ctx, root, audits, lean, vesper, wasmtime = None):
@@ -1093,6 +1254,7 @@ def _report_checks(names, totality, project):
 
 def _report_controls():
     _report_checks(_ARENA_LOOPS, _ARENA_TOTALITY, _arena_proof_report)
+    _report_checks(_CHECK_LOOPS, _CHECK_TOTALITY, _checker_proof_report)
     _report_checks(_LOAN_LOOPS, _LOAN_TOTALITY, _loan_proof_report)
 
 def _test(ctx):
@@ -1510,6 +1672,97 @@ _DEPENDENCIES = {
             _ARENA + "interner_install_exact",
             _ARENA + "install_growth",
             _ARENA + "space_exact",
+        ],
+        _ARENA + "start_step_fuel": [
+            _ARENA + "startBlock", _ARENA + "startFuel", _ARENA + "startMid", "Checked.Vesper.SpanRow.start",
+        ] + ["Checked.Vesper.TableEquations.open_" + block for block in _START_SUCCESSORS] + [
+            "Checked.Vesper." + block + _ARENA_FUEL for block in _START_SUCCESSORS
+        ],
+        _ARENA + "start_run_iff": [
+            _ARENA + "start_step_fuel", _ARENA + "block_run_iff",
+        ],
+        _ARENA + "start_halves": [
+            _ARENA + "startMid",
+        ],
+        _ARENA + "start_trace": [
+            _ARENA + "start_halves", _ARENA + "startBlock", _ARENA + "ByStart", _ARENA + "CutAt",
+        ],
+        _ARENA + "start_cut": [
+            _ARENA + "start_trace", _ARENA + "block_run_unique",
+        ],
+        _ARENA + "start_companion": [
+            _ARENA + "start_run_iff", _ARENA + "start_trace",
+        ],
+        _ARENA + "window_exists": [
+            _ARENA + "start_trace", _ARENA + "WindowRuns",
+        ],
+        _ARENA + "window_exact": [
+            _ARENA + "start_cut", _ARENA + "WindowRuns",
+        ],
+        _ARENA + "window_complete": [
+            _ARENA + "window_exact", _ARENA + "checker_completion",
+        ],
+        _ARENA + "window_word": [
+            _ARENA + "window_exact", _ARENA + "checker_absolute", _ARENA + "WorldWord",
+        ],
+        _ARENA + "world_lookup_word": [
+            _ARENA + "window_word", _ARENA + "checked_lookup_word",
+        ],
+        _ARENA + "checker_word_iff": [
+            "Checked.Vesper.code_of", "Checked.Vesper.Types::node", "Checked.Vesper.w",
+            "Checked.Vesper.Types.nodes", "Checked.Vesper.Types.s_u64", "Checked.Vesper.TypeNode.kind",
+            "Checked.Vesper.TypeNode.n", "Checked.Vesper.TypeNode.name", _ARENA + "NamedWord",
+            _ARENA + "index_widen",
+        ],
+        _ARENA + "emit_one_exact": [
+            "Checked.Vesper.emit_checked_row", "Checked.Vesper.code_of", "Checked.Vesper.SpanRow.start",
+            "Checked.Vesper.SpanRow.end", "Checked.Vesper.SpanRow.ty", "Checked.Vesper.Option::unwrap_or",
+            _ARENA + "Kept", _ARENA + "extendCodes",
+        ],
+        _ARENA + "checker_step_fuel": [
+            _ARENA + "checkerBlock", _ARENA + "checkerFuel", "Checked.Vesper.emit_checked_row",
+        ] + ["Checked.Vesper.TableEquations.open_" + block for block in _EMIT_SUCCESSORS] + [
+            "Checked.Vesper." + block + _ARENA_FUEL for block in _EMIT_SUCCESSORS
+        ],
+        _ARENA + "checker_run_iff": [
+            _ARENA + "checker_step_fuel", _ARENA + "block_run_iff",
+        ],
+        _ARENA + "extend_word_iff": [
+            _ARENA + "extendCodes", _ARENA + "checker_word_iff", _ARENA + "RawSpan",
+        ],
+        _ARENA + "emit_word_iff": [
+            _ARENA + "emit_one_exact", _ARENA + "extend_word_iff", _ARENA + "Carries",
+        ],
+        _ARENA + "checker_trace": [
+            _ARENA + "emit_word_iff", _ARENA + "checkerBlock", _ARENA + "Present", _ARENA + "Seen",
+        ],
+        _ARENA + "checker_completion": [
+            _ARENA + "checker_trace", _ARENA + "checker_run_iff", _ARENA + "block_run_unique",
+        ],
+        _ARENA + "checker_provenance": [
+            _ARENA + "checker_trace", _ARENA + "block_run_unique", _ARENA + "emit_word_iff",
+        ],
+        _ARENA + "checked_lookup_word": [
+            _ARENA + "checker_provenance", _ARENA + "executable_table_lookup", "Vesper.type_code",
+        ],
+        _ARENA + "checked_operand_source": [
+            _ARENA + "checker_provenance", _ARENA + "executable_operand", "Vesper.arena_checked_word",
+            "Vesper.type_code",
+        ],
+        _ARENA + "checker_absolute": [
+            _ARENA + "Seen", _ARENA + "Carries", _ARENA + "NamedWord", "Checked.Vesper.SpanRow.end",
+            "Checked.Vesper.SpanRow.start",
+        ],
+        _ARENA + "reject_aliased_words": [
+            _ARENA + "checker_word_iff", "Checked.Vesper.Types.s_u64",
+        ],
+        _ARENA + "reject_missing_type": [
+            _ARENA + "checker_word_iff", "Checked.Vesper.Types.nodes",
+        ],
+        _ARENA + "selected_checker_words": [
+            _ARENA + "checked_lookup_word", _ARENA + "interner_request_exact", _ARENA + "ast_request_exact",
+            _ARENA + "select_exact", _ARENA + "clause_limit_exact", _ARENA + "call_exact",
+            _ARENA + "checked_word_exact", _ARENA + "CheckedExpr",
         ],
         _ARENA + "interner_request_exact": [
             "Vesper.interner_request", "Vesper.ast_request", "Vesper.Interner.text",
@@ -2008,6 +2261,14 @@ _DEPENDENCIES = {
             _ELEMENT + "reschedule_emitted",
         ],
         _ELEMENT + "stride_exact": ["Vesper.element_stride"],
+        _ELEMENT + "binding_roundtrip": ["Vesper.encode_element", "Vesper.decode_element", "Vesper.element_stride"],
+        _ELEMENT + "binding_lookup": ["Vesper.bound_element", "Vesper.decode_element"],
+        _ELEMENT + "binding_loaded": [_ELEMENT + "binding_roundtrip", _ELEMENT + "binding_lookup"],
+        _ELEMENT + "binding_access": [
+            _ELEMENT + "binding_loaded", _ELEMENT + "address_decoded",
+            "Vesper.emit_element_address", "Vesper.emit_element_memory",
+        ],
+        _ELEMENT + "binding_coverage": [_ELEMENT + "binding_access", _VIEW + "guarded_coverage"],
         _ELEMENT + "address_emission": ["Vesper.emit_element_address"],
         _ELEMENT + "memory_emission": ["Vesper.emit_element_memory"],
         _ELEMENT + "address_decoded": [_ELEMENT + "address_emission"],
@@ -2517,7 +2778,7 @@ def _standalone_audit(ctx, root, audits, lean, cli, wasmtime, native = None):
         _native_audit(ctx, root, work, modules, audits, lean, native)
         audit_artifacts(ctx, lean, work, audits.keys())
     hashes = {spec.module: _file_hash(ctx, work + "/" + spec.module + ".lean") for spec in _GENERATED.values()}
-    for report in [_ARENA_REPORT, _LOAN_REPORT]:
+    for report in [_ARENA_REPORT, _LOAN_REPORT, _CHECK_REPORT]:
         hashes[report] = _file_hash(ctx, work + "/" + report)
     return {
         "theorems": len(axioms), "axioms": axioms, "extraction_sha256": hashes,
@@ -2703,7 +2964,7 @@ def _bootstrap_evidence(ctx):
         ctx.std.fs.write(path, supplied)
         extracted[spec.module] = _file_hash(ctx, path)
         hashes[spec.module + ".lean"] = extracted[spec.module]
-    for report in [_ARENA_REPORT, _LOAN_REPORT]:
+    for report in [_ARENA_REPORT, _LOAN_REPORT, _CHECK_REPORT]:
         extracted[report] = _file_hash(ctx, chain + "/" + report)
         hashes[report] = extracted[report]
     _check_inputs(replay["extraction_sha256"], extracted)

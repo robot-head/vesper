@@ -1401,6 +1401,74 @@ fn emit_lean_format(source: &str, format: &str) -> Output {
 }
 
 #[test]
+fn recursive_inout_state_derives_instances_for_nested_generic_fields() {
+    const SOURCE: &str = r#"pub struct Store[T] { items: ChunkSeq[T] }
+pub struct Value[T] { value: T }
+pub struct Nested[T] { cell: Value[T] }
+pub struct Mixed[P, T] {
+    rows: Store[P],
+    data: Nested[T]
+}
+pub struct Payload { tag: u64 }
+pub struct Other { bit: bool }
+pub struct Unused { zero: Never }
+pub struct T { impossible: Never }
+pub struct Optional[T] { item: Option[T] }
+pub struct State {
+    first: Nested[Payload],
+    second: Nested[Other],
+    mixed: Mixed[Unused, Payload],
+    maybe: Optional[Unused],
+    count: u64
+}
+pub fn advance(inout state: State) {
+    for i in 0..state.mixed.rows.items.len() {
+        state.count = state.count +% i;
+    }
+}"#;
+    const INSTANCE: &str = "deriving «Inhabited»";
+    const LOOP: &str = "partial def «$block_advance_";
+    const END: &str = "\nend\n";
+
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let output = emit_callback_lean(SOURCE);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let module = String::from_utf8(output.stdout).unwrap();
+    assert!(module.contains(LOOP));
+    // Both instantiations of Nested require the payload's default.
+    // Mixed's other argument occurs only beneath an empty array.
+    // Optional can choose none. The global T is shadowed by the binders.
+    for name in [
+        "Value", "Nested", "Mixed", "Payload", "Other", "Store", "State", "Optional", "T", "Unused",
+    ] {
+        let start = format!("structure «{name}»");
+        let (_, rest) = module.split_once(&start).unwrap();
+        let (declaration, _) = rest.split_once(END).unwrap();
+        assert_eq!(
+            declaration.contains(INSTANCE),
+            !matches!(name, "Unused" | "T"),
+            "{name}"
+        );
+    }
+    if let Some(lean) = lean() {
+        let fixture = Fixture::new(SOURCE.as_bytes());
+        let path = fixture.root.join("State.lean");
+        fs::write(&path, module).unwrap();
+        let checked = run(Command::new(lean).arg(path));
+        assert!(
+            checked.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&checked.stdout),
+            String::from_utf8_lossy(&checked.stderr),
+        );
+    }
+}
+
+#[test]
 fn string_bytes_only_converts_the_resolved_read_only_method() {
     const BYTES: &str = r#"pub struct Storage {
     text: String

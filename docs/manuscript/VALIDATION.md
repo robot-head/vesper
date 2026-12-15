@@ -2,6 +2,63 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 combined compiler checks (#7802)
+
+**Owner review requested** for this record, the gap tracker and all
+new Typst evidence rows.
+
+The full chapter and bootstrap checks at `c2f1436d8` passed with
+726 and 580 theorems respectively. The newer composed CLI
+(`756ed547366bb22aa7ab4a02a816b0a5d355567b96dbe54bc931353926cd3a3d`)
+passed eight extraction controls, including a recursive inout record
+with generic fields. The old extractor failed to derive the required
+Lean instance for `Ast`. The new fixture also checks that generic
+parameters unused by a default constructor create no extra obligation.
+
+The Stage 2 native builder twice trapped in `object-batched`. The
+allocation backtrace and Stage 2 symbol table identify a repeated
+program-wide block scan in `with_graph_locals`. The replacement indexes
+the first enclosing function once per call-word computation. The new
+guest compares every slot with the former scan on overlapping,
+nonmonotone, empty and boundary ranges. Native linking and certificate
+verification are still pending.
+
+```text
+env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- nested_call_owners tail_arena stage2_modal dynamic_slice_order_stays_in_the_proving_branch nested_slice_loans chapter_one_wal_exits_preserve_ownership nested_projections_through_an_inferred_callback scoped_slice_access_preserves_sibling_and_frame_bytes --test-threads 1
+env TMPDIR=D VESPER_CLI_WASM=CLI.wasm WASMTIME_BIN=WASMTIME cargo +1.100.0 test --locked -p vesper-cli-tests --test verify_extract_cli -- recursive_inout_state_derives_instances_for_nested_generic_fields string_bytes_only_converts_the_resolved_read_only_method measured_direct_probe lent_callback_forwarding_requires_a_resolved_borrow_and_no_escape measured_callback_scan_requires_a_guard_and_a_stable_callback measured_record_scan_checks_fields_modes_and_captures measured_table_scan_requires_flat_copy_rows_and_unchanged_loans lean_report_exposes_the_checked_loop_companion_and_rejects_omitted_obligations --test-threads 1
+bazel build //:vesper_shipped_compiler --jobs=1
+```
+
+All 19 guest tests passed. Formatting, Clippy, automation policy, Bazel
+package sync and manuscript tests passed. Stage 2 lint returned success on
+79 files, including 74 partial reports and 1,984 warnings. The same
+files had 1,994 warnings before this increment.
+
+## Chapter 1 indexed field writeback (#7802)
+
+**Owner review requested** for the element binding evidence row and
+the gap 2 and 3 tracking changes.
+
+The new guest probe checks each modified field, an earlier copy, the
+other element and the enclosing tag. Before the fix, the direct case
+failed its field check and subslice cases stopped at backend site 211.
+With the fix, three positive cases returned 42 on both memory32 and
+memory64. An index at the upper bound took the handled error path and
+both same-field aliases failed with E0301 on both widths.
+
+Isolated Lean 4.35 replay of the extracted element code and its proof
+helpers checked all 48 claims over 742 declarations. The five binding
+claims had the required dependencies. Only `propext`, `Classical.choice`
+and `Quot.sound` were used. Removing the decoder's subtraction of the
+sentinel bias broke `binding_roundtrip`. The proofs assume that the
+saved local holds the checked address. They leave binding lifetime,
+allocation stability and the copy-on-write implementation open.
+
+```text
+env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- nested_slice_loans_write_back_current_element_fields
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
+```
+
 ## Chapter 1 publication and projection loops (#7802)
 
 **Owner review requested** for the Typst evidence matrix, tracker and
@@ -79,6 +136,51 @@ passed. All 76 Stage 2 lint invocations returned success, including 71
 partial reports with 1,731 warnings in total. The seven newly covered
 files had the same warning counts before and after the changes. The
 bootstrap check for `6d7f056d5` also passed with 567 theorems.
+
+## Chapter 1 checker type rows and arena selection (#7802)
+
+**Owner review requested** for the Typst evidence rows, review tracker
+and this validation record.
+
+The production checker now isolates its existing optimizer row loop and
+one-row update. Both still read the module window, checked expression
+rows, type nodes and intrinsic mask. The standalone extractor takes the
+full checker records and the actual `Types.node` method. Its namespace
+separates checker and syntax-tree records that share the name `TypeNode`.
+
+On the scratch Stage 2 build, both the executable Lean output and
+`lean-report` matched byte for byte before and after optimization.
+The checker report and control-flow checks rejected changed edges,
+argument types, missing blocks and a changed result abbreviation.
+Lean 4.35.0 checked the correspondence. Direct kernel replay of all 15
+new claims covered 6,018 declarations, with no macro markers and only
+`propext`, `Classical.choice` and `Quot.sound`. Replacing the word code
+by the smaller integer code broke `checker_word_iff`. Inverting the skip
+test broke `emit_one_exact`. The checked-source optimization probe
+compiled with Stage 2b and returned 0 under Wasmtime.
+
+The complete repository replay uses the following commands with the
+rebuilt tools. The focused run above does not replace that replay.
+
+```text
+aspect manuscript test
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
+cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io tail_arena_checked_source_specialization_preserves_both_observables -- --exact
+```
+
+The follow-up extraction also includes the unmodified `first_row_from`
+search. Its 13 emitted control-flow equations agree with the fuelled
+companion. The ordered partition theorem covers repeated starts, empty
+tables and the full 64-bit range of representable table sizes. The
+complete input and report matched in both optimization modes. The new
+edge and block controls passed. A further 11 claims replayed over
+6,261 declarations with the same three axioms and no macro markers.
+`aspect manuscript test` passed after registration.
+
+`WindowRuns` composes the emitted search results using the caller’s
+sentinel and count arithmetic. Proving the actual call wiring, source
+inference, sorting, symbol registration and intrinsic exclusion remains
+open.
 
 ## Chapter 1 interner text and operator checks (#7802)
 

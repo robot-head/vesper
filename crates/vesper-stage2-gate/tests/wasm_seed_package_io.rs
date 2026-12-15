@@ -980,6 +980,67 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn nested_call_owners_preserve_the_first_enclosing_graph() {
+    const PROBE: &str = r#"
+use @vesper/native-walk::calls::{instruction_owners};
+use @vesper/place-ir::{program_new, Program, FnRow, BlockRow, InstRow};
+
+fn graph(inout p: Program, at: u64, count: u64) {
+    p.fns.push(FnRow { name: 0, ha: 0, hn: 0, b0: at, bc: count, ta: 0, tn: 0 });
+}
+
+fn block(inout p: Program, at: u64, count: u64) {
+    p.blocks.push(BlockRow { ha: 0, hn: 0, i0: at, ic: count, term: 0, ta: 0, tn: 0 });
+}
+
+// Reference the previous lookup, including graph order and half-open bounds.
+fn scan(in p: Program, i: u64) -> u64 {
+    for j in 0..p.fn_count() {
+        let f = p.function(j);
+        for k in f.b0..(f.b0 +% f.bc) {
+            let b = p.block(k);
+            if b.i0 <= i && i < b.i0 +% b.ic { return j; }
+        }
+    }
+    p.fn_count()
+}
+
+pub fn main() -> u64 {
+    let mut p = program_new();
+    if !instruction_owners(in p, true).is_empty() { return 1; }
+    let row = InstRow { dest: 0, ty: 0, s0: 0, s1: 0, has_token: 0,
+        tin: 0, tout: 0, fallible: 0, op: 0, a: 0, n: 0 };
+    p.insts.resize(12, row);
+    block(inout p, 8, 2);
+    block(inout p, 2, 3);
+    block(inout p, 0, 3);
+    block(inout p, 5, 0);
+    block(inout p, 9, 4);
+    block(inout p, 18446744073709551615, 2);
+    graph(inout p, 0, 2);
+    graph(inout p, 2, 0);
+    graph(inout p, 2, 4);
+    if !instruction_owners(in p, false).is_empty() { return 2; }
+    let owners = instruction_owners(in p, true);
+    if owners.len() != p.insts.len() { return 3; }
+    for i in 0..p.insts.len() {
+        if owners.try_get(i) != Some(scan(in p, i)) { return 4; }
+    }
+    42
+}
+"#;
+    with_large_stack(|| {
+        let stem = "nested-call-owners";
+        let mut package = manifest(stem, &[], &["place-ir"]);
+        package.push_str(
+            "\"@vesper/native-walk\" = { version = \"^0.1\", path = \"/repo/packages/vesper-codegen-walk\" }\n",
+        );
+        let component = build(stem, &package, PROBE).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), 42);
+    });
+}
+
+#[test]
 fn chapter_one_wal_exits_preserve_ownership() {
     with_large_stack(|| {
         let examples = repo().join("examples");
@@ -1393,6 +1454,84 @@ pub fn main() -> u64 {
         ] {
             let component = build_std(STEM, &[], &src);
             assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK, "{src}");
+        }
+    });
+}
+
+#[test]
+fn nested_slice_loans_write_back_current_element_fields() {
+    const STEM: &str = "nested-loan-writeback";
+    const DIRECT: &str = "patch(inout s[1].inner.left, inout s[1].inner.right)";
+    const SOURCE: &str = r#"
+copy struct Pair { left: u64, right: u64 }
+copy struct Item { inner: Pair, tag: u64 }
+
+fn patch(inout a: u64, inout b: u64) {
+    a = 40;
+    b = 2;
+}
+
+fn run() -> u64 eff [Fail[RuntimeError]] {
+    let mut s = ChunkSeq::new[Item]();
+    s.push(Item { inner: Pair { left: 13, right: 14 }, tag: 15 });
+    s.push(Item { inner: Pair { left: 7, right: 9 }, tag: 11 });
+    let snapshot = s[1];
+    patch(inout s[1].inner.left, inout s[1].inner.right);
+    if snapshot.inner.left != 7 || snapshot.inner.right != 9 || snapshot.tag != 11 {
+        return 1;
+    }
+    if s[0].inner.left != 13 || s[0].inner.right != 14 || s[0].tag != 15 {
+        return 2;
+    }
+    if s[1].inner.left != 40 || s[1].inner.right != 2 || s[1].tag != 11 {
+        return 3;
+    }
+    s[1].inner.left +% s[1].inner.right
+}
+pub fn main() -> u64 {
+    handle Fail[RuntimeError] in { run() } with {
+        return value => value,
+        raise(err, _) => 0,
+    }
+}
+"#;
+    with_large_stack(|| {
+        let manifest = manifest(STEM, &[], &[]);
+        // Distinct view bindings can point to one record. Each update
+        // must preserve its sibling, the other element and the old copy.
+        for (call, expected) in [
+            (DIRECT, PROBE_OK),
+            (
+                "patch(inout s[0..2][1].inner.left, inout s[1].inner.right)",
+                PROBE_OK,
+            ),
+            (
+                "patch(inout s[1..2][0..1][0].inner.left, inout s[0..2][1].inner.right)",
+                PROBE_OK,
+            ),
+            (
+                "patch(inout s[1..2][1].inner.left, inout s[0].inner.right)",
+                0,
+            ),
+        ] {
+            let source = SOURCE.replace(DIRECT, call);
+            let narrow = build(STEM, &manifest, &source).unwrap();
+            let wide = support::programs::build_wide(STEM, &manifest, &source).unwrap();
+            for component in [narrow, wide] {
+                assert_eq!(
+                    run(&component, &Ctx::default()).unwrap(),
+                    expected,
+                    "{call}"
+                );
+            }
+        }
+        for alias in [
+            "patch(inout s[1].inner.left, inout s[1].inner.left)",
+            "patch(inout s[1..2][0..1][0].inner.left, inout s[1].inner.left)",
+        ] {
+            let source = SOURCE.replace(DIRECT, alias);
+            let error = build(STEM, &manifest, &source).unwrap_err();
+            assert!(error.contains(LOAN_CONFLICT), "{alias}: {error}");
         }
     });
 }
