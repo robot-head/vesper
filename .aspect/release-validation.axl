@@ -123,6 +123,12 @@ _COMPARE_USAGE = "aspect ci compare-export-builds -- [WASMTIME] COMPILER TARGET 
 _COMPARE_ARGUMENTS = 7
 _COMPARE_WASM_ARGUMENTS = _COMPARE_ARGUMENTS + 1
 _EXPORT_MODULE = "ExportEvidence"
+_EXPORT_RECEIPT_VERSION = 3
+_ABI_CRATE = "vesper_port_abi"
+_ABI_SOURCE = "crates/vesper-port-abi/src"
+_ABI_MODULES = ["lib.rs", "fnptr.rs", "host.rs", "mirror.rs", "seq.rs"]
+_RUSTC = "rustc"
+_RUST_EDITION = "2024"
 _PROOF_SOURCE = """import ReleaseContract
 
 namespace Vesper.ExportEvidence
@@ -260,13 +266,92 @@ def _interface_errors(old, new):
             errors.append("removed or changed function " + symbol)
     return errors
 
-def _rebuild_export(ctx, root, compiler, target, library, source, candidate, work, name, wasmtime):
+_MIRROR_REPR = "repr_c"
+_MIRROR_CONVERTED = "converted"
+_BINDING_CRATE = "binding"
+_RUST_DIGITS = "0123456789"
+_RUST_INITIAL = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+
+def _rust_ident(name, positional = False):
+    if not name:
+        return None
+    if positional and all([char in _RUST_DIGITS for char in name.elems()]):
+        return name if str(int(name)) == name else None
+    if name[0] not in _RUST_INITIAL or not all([char in _RUST_INITIAL + _RUST_DIGITS for char in name.elems()]):
+        return None
+    return "r#" + name
+
+def _mirror_consumer(types, layouts):
+    # Independent consumer of the public Rust types. Infer each field's
+    # actual type from a projection, even when adjacent fields have the
+    # same offset modulo alignment or the generator omits its own checks.
+    lines = []
+    for name, declaration in types.items():
+        mirror = declaration.get("mirror")
+        if mirror == None or mirror.get("kind") == _MIRROR_CONVERTED:
+            continue
+        record = _rust_ident(name)
+        if not record or mirror.get("kind") != _MIRROR_REPR or declaration["enum"]:
+            fail("Unexpected Rust mirror for " + name)
+        layout = layouts[name]
+        fields = declaration["variants"][0]["fields"]
+        spans = layout["variants"][name]
+        if len(fields) != len(spans):
+            fail("Incomplete field coverage for " + name)
+        lines.extend([
+            "const _: () = {",
+            "    const fn width<R, F>(_: fn(&R) -> &F) -> usize { core::mem::size_of::<F>() }",
+            "    type Row = " + _BINDING_CRATE + "::repr::" + record + ";",
+            "    assert!(core::mem::size_of::<Row>() == %d);" % layout["size"],
+            "    assert!(core::mem::align_of::<Row>() == %d);" % WORD_BYTES,
+        ])
+        for field, span in zip(fields, spans):
+            member = _rust_ident(field["name"], positional = True)
+            if not member:
+                fail("Invalid Rust member in " + name)
+            offset, width = span
+            lines.extend([
+                "    assert!(core::mem::offset_of!(Row, %s) == %d);" % (member, offset),
+                "    assert!(width::<Row, _>(|v| &v.%s) == %d);" % (member, width),
+            ])
+        lines.append("};")
+    return "\n".join(lines) + "\n"
+
+def _check_binding(ctx, work, rust, stem, binding, interface, layouts):
+    metadata = work + "/lib" + _BINDING_CRATE + ".rmeta"
+    check(ctx, _RUSTC, rust.args + ["--crate-name", _BINDING_CRATE, binding, "-o", metadata], work)
+    consumer = stem + "_consumer.rs"
+    ctx.std.fs.write(consumer, _mirror_consumer(interface["types"], layouts))
+    check(ctx, _RUSTC, rust.args + [
+        "-L", "dependency=" + work, "--extern", _BINDING_CRATE + "=" + metadata,
+        consumer, "-o", stem + "_consumer.rmeta",
+    ], work)
+    return _hash_file(ctx, consumer)
+
+def _binding_compiler(ctx, root, work, target):
+    # Evaluate the generated size, alignment and offset assertions for the
+    # object target, including when the release host has a different ABI.
+    args = ["--target", target, "--edition", _RUST_EDITION, "--crate-type", "lib", "--emit", "metadata"]
+    runtime = work + "/lib" + _ABI_CRATE + ".rmeta"
+    files = [_ABI_SOURCE + "/" + name for name in _ABI_MODULES]
+    hashes = {path: _hash_file(ctx, root + "/" + path) for path in files}
+    check(ctx, _RUSTC, args + ["--crate-name", _ABI_CRATE, _ABI_SOURCE + "/lib.rs", "-o", runtime], root)
+    if hashes != {path: _hash_file(ctx, root + "/" + path) for path in files}:
+        fail("Rust ABI runtime changed during compilation")
+    return struct(
+        args = args + ["--extern", _ABI_CRATE + "=" + runtime],
+        version = capture(ctx, _RUSTC, ["--version", "--verbose"], root).strip(),
+        sources = hashes,
+    )
+
+def _rebuild_export(ctx, root, compiler, target, library, source, candidate, work, name, wasmtime, rust):
     stem = work + "/" + name
     obj = stem + ".o"
     manifest = stem + ".json"
+    binding = stem + ".rs"
     argv = [
         "build", "--lib", "--target", target, "--lib-name", library, source,
-        "-o", obj, "--interface", manifest,
+        "-o", obj, "--interface", manifest, "--rust-binding", binding,
     ]
     if wasmtime:
         capture(ctx, wasmtime, ["run", "--dir", source, "--dir", work, compiler] + argv, root)
@@ -286,7 +371,13 @@ def _rebuild_export(ctx, root, compiler, target, library, source, candidate, wor
     layouts = checked_layouts(interface)
     if type(layouts) == "string":
         fail(candidate + ": " + layouts)
+    binding_hash = _hash_file(ctx, binding)
+    consumer_hash = _check_binding(ctx, work, rust, stem, binding, interface, layouts)
+    if binding_hash != _hash_file(ctx, binding):
+        fail("Generated binding changed during compilation")
     return struct(interface = interface, layouts = layouts, receipt = {
+        "binding_sha256": binding_hash,
+        "consumer_sha256": consumer_hash,
         "object_sha256": digest,
         "interface_sha256": _hash_file(ctx, manifest),
         "types": sorted(interface["types"]),
@@ -310,8 +401,9 @@ def _compare_exports(ctx: TaskContext) -> int:
     compiler_hash = _hash_file(ctx, compiler)
     runtime_hash = _hash_file(ctx, wasmtime) if wasmtime else None
     work = scratch_dir(ctx, "vesper-exports-")
-    old = _rebuild_export(ctx, root, compiler, target, library, root_path(root, old_source), root_path(root, old_obj), work, "old", wasmtime)
-    new = _rebuild_export(ctx, root, compiler, target, library, root_path(root, new_source), root_path(root, new_obj), work, "new", wasmtime)
+    rust = _binding_compiler(ctx, root, work, target)
+    old = _rebuild_export(ctx, root, compiler, target, library, root_path(root, old_source), root_path(root, old_obj), work, "old", wasmtime, rust)
+    new = _rebuild_export(ctx, root, compiler, target, library, root_path(root, new_source), root_path(root, new_obj), work, "new", wasmtime, rust)
     errors = _interface_errors(old.interface, new.interface)
     if errors:
         fail("\n".join(errors))
@@ -320,7 +412,9 @@ def _compare_exports(ctx: TaskContext) -> int:
     if wasmtime and runtime_hash != _hash_file(ctx, wasmtime):
         fail("Wasmtime changed during export comparison")
     ctx.std.io.stdout.write(json.encode({
-        "schema_version": 2,
+        "schema_version": _EXPORT_RECEIPT_VERSION,
+        "rustc": rust.version,
+        "rust_abi_sources": rust.sources,
         "object_format": _OBJECT_FORMATS[target],
         "word_bytes": WORD_BYTES,
         "compiler_sha256": compiler_hash,
@@ -336,12 +430,43 @@ def _compare_exports(ctx: TaskContext) -> int:
 compare_export_builds = task(
     kind = "compare-export-builds",
     group = ["ci"],
-    summary = "Rebuild two native objects and compare their exported signatures, layouts and symbol coverage",
+    summary = "Rebuild two native objects and check target Rust bindings, exported signatures, layouts and symbol coverage",
     implementation = _compare_exports,
     args = {"tool_args": args.trailing_var_args(description = _COMPARE_USAGE)},
 )
 
+def _test_mirror_consumer():
+    decl = {
+        "enum": False,
+        "mirror": {"kind": _MIRROR_REPR},
+        "variants": [{"fields": [{"name": "type"}, {"name": "next"}]}],
+    }
+    layout = {"size": 24, "variants": {"Pair": [(0, 16), (16, 8)]}}
+    generated = _mirror_consumer({"Pair": decl}, {"Pair": layout})
+    for expected in [
+        "size_of::<Row>() == 24", "align_of::<Row>() == 8",
+        "offset_of!(Row, r#type) == 0", "offset_of!(Row, r#next) == 16",
+        "width::<Row, _>(|v| &v.r#type) == 16", "width::<Row, _>(|v| &v.r#next) == 8",
+    ]:
+        if expected not in generated:
+            fail("Missing Rust layout assertion " + expected)
+    if _rust_ident("0", positional = True) != "0" or _rust_ident("01", positional = True) != None:
+        fail("Ambiguous positional Rust field")
+    for invalid in [
+        dict(decl, enum = True),
+        dict(decl, mirror = {"kind": "unknown"}),
+        dict(decl, variants = [{"fields": []}]),
+        dict(decl, variants = [{"fields": [{"name": "x.y"}, {"name": "next"}]}]),
+    ]:
+        error, _ = catch(_mirror_consumer, {"Pair": invalid}, {"Pair": layout})
+        if not error:
+            fail("Accepted a malformed mirror")
+    converted = dict(decl, mirror = {"kind": _MIRROR_CONVERTED})
+    if _mirror_consumer({"Pair": converted}, {}).strip():
+        fail("Treated a converted value as a C mirror")
+
 def _test_layouts():
+    _test_mirror_consumer()
     scalar = {"kind": "scalar", "name": "u64"}
     wide = dict(scalar, name = "i128")
     pair = {"kind": "tuple", "items": [wide, scalar]}

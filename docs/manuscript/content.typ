@@ -1713,7 +1713,7 @@ The gate indexes the graph by recording each node and handler rule in input orde
 
 The same lookup searches node, rule and visited tables. A definition matches only if the package and item match in the same row. The search returns the first such index or the absence marker. The proof requires paired columns with every index below the marker.
 
-The first visit assigns a queue position and a parent together. A later visit changes neither. Starting from cleared scratch space, the extracted insertion routine visits each reachable definition once when supplied all its successors in queue order. The proof requires a finite set containing the root and all targets, with room below the absence marker for every index. It leaves open the correspondence between the supplied successors and the edge reader, including when a fault stops traversal.
+The first visit assigns a queue position and a parent together. A later visit changes neither. Starting from cleared scratch space, the extracted insertion routine visits each reachable definition once when supplied all its successors in queue order. The proof requires a finite set containing the root and all targets, with room below the absence marker for every index.
 
 To recover a witness, Forge follows parent indices back to the root. It reverses the package and item columns separately. The path proof shows that these columns describe the same walk in root-first order. Each successive pair of definitions follows a graph edge.
 
@@ -1721,9 +1721,13 @@ When a handler rule is missing, the collector returns failure without changing i
 
 On success Forge writes the authority count and then the records in collection order. Each record contains the authority, its path length and the package and item for each step. The gate reads these records to check permissions and include the witness in any rejection. A graph fault instead carries the information for its particular case, including the note index on an unresolved edge.
 
-Each queue iteration looks up the next definition and reads its direct requirements before its edges. A call queues its target. A handler edge applies the construction rule before queuing its handler. Thus a fault on the current definition can stop traversal before Forge visits an earlier edge's target. The branch proofs relate these steps to the emitted code, given the selected records and the result of the rest of the walk.
+Each queue iteration looks up the next definition and reads its direct requirements before its edges. A call queues its target. A handler edge applies the construction rule before queuing its handler. Thus a fault on the current definition can stop traversal before Forge visits an earlier edge's target.
 
-The gate writes declaration records before walking the operation directory. An operation with no expansion origins gets a source marker. A failed graph lookup adds a fault record and processing continues with the next operation. A successful lookup leads to the authority checks and an audit listing the collected keys. The proof of this sequence assumes correct tables, requirement lookups that stabilize with sufficient fuel, and valid encodings of successful responses. It does not establish that the graph captures every reachable effect.
+On a packed graph, a use succeeds exactly when every reachable definition is present, all its edges are resolved and each handler edge has a rule. A handler operation also requires its initial rule. An indirect call fails. Success reports each required authority once, collecting the initial rule, the direct requirements of reachable definitions and the rules of their handler edges. A cycle contributes no extra copies. An unreachable fault cannot invalidate a use.
+
+The traversal proof covers arbitrary finite graphs whose node, rule and visit indices stay below the absence marker. It assumes that the packed graph, record additions and worst-case output fit the word address space. It allows a full simple path for each authority. One iteration per possible definition and one final queue check suffice. The proof establishes agreement with the fuelled graph routines for all sufficiently large fuel values.
+
+The gate writes declaration records before walking the operation directory. An operation with no expansion origins gets a source marker. A failed graph lookup adds a fault record and processing continues with the next operation. A successful lookup leads to the authority checks and an audit listing the collected keys. The proof uses the graph result above and assumes correct operation, origin, expansion and grant tables. It leaves open how the host builds these tables and whether the graph captures every effect of the compiled program.
 
 The component host accounts for all linear memories in a store together and keeps a separate total for table elements. When one allocation grows, the host replaces its previous charge. The extracted `policy_growth` check rejects a sum that would wrap around, even when the configured limit is the largest machine word. This proof assumes that the host supplies the actual sizes and accounts for each allocation.
 
@@ -4291,6 +4295,8 @@ theorem revisions_preserve_reservations {hist next : DescriptorHistory}
 `vesper semver` (`packages/vesper-tool-semver`, using `packages/vesper-semver`) conservatively compares supported, resolved source interfaces. Its diagnostics do not prove contextual substitutability for the whole language. A source-compatible change can still alter sizes, alignments, field offsets, calling conventions, or caller resource bounds; precompiled consumers and layout-sensitive graded callers need a separate checked layout contract not certified by the current source-interface schema.
 
 The separate `@vesper/semver` function `abi::export_compatible` compares a matched pair of exports given canonical target signatures, ordered fields, model identities, layouts and resource grades. It rejects a changed identity, a raised upper bound or a changed exact grade. For representable slice lengths, `ExportCorrespondence.comparison` relates the emitted decision to the compatibility relation, including checks for missing names, zero alignment and offsets past the payload. An offset at the end can denote a zero-width field. Checking field widths requires separate layout evidence. In `ReleaseContract.client_transport`, a client predicate over identity and observed cost survives a compatible upgrade if it holds for all costs allowed by the old contract. This assumes faithful descriptions and a new implementation that respects its bound. The release command does not yet derive these descriptions from binaries or check every export.
+
+For two supplied library builds, `aspect ci compare-export-builds` rebuilds the objects, checks external symbols and compiles both generated Rust bindings for the selected target. A separate Rust consumer checks each public C mirror's size, alignment, field offsets and field widths against the interface. In particular, a signed or unsigned 128-bit integer occupies two eight-byte words in the mirror. Converted values have no C mirror to measure. These checks do not prove that the machine instructions implement the advertised argument and result conventions.
 
 === 12.1 Modal, Effect-Row, and Field-Tree Subtyping Orders
 <ch-11-1>
@@ -14583,6 +14589,16 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The queue exits with the stored records. A live entry selects the missing-node or direct-list branch from the search result and the supplied witness, assuming the subsequent computation agrees with its fuelled form.],
   [#_evidence("ForgeCorrespondence", "lookup_indirect", "lookup_use", "lookup_missing", "lookup_handler", "emitted_requirements")],
   [An indirect call immediately fails. A use seeds the root. A handler first applies its rule. The entry and wrapper proofs compose the selected branch and the remaining queue computation.],
+  [#_evidence("ForgeCorrespondence", "select_row", "selected_unique", "selected_member", "selected_iff", "node_selected", "node_missing", "node_body", "selected_body")],
+  [The first matching row determines the exact direct list and packed edges. Lookup reports absence for a missing definition.],
+  [#_evidence("ForgeCorrespondence", "stored_size", "stored_room", "stored_extend", "rule_selected", "rule_missing", "update_records", "update_path", "update_target", "prefix_keeps")],
+  [Visits, parent links and authority records stay within their bounds through path updates, rule lookups and insertions.],
+  [#_evidence("ForgeCorrespondence", "call_needs", "handler_needs", "handler_absent", "call_tail", "handler_tail", "fault_bad", "unresolved_bad", "process_edges", "process_node")],
+  [Each selected node either faults on an invalid edge or supplies all its targets and precisely its direct and handler requirements to the next queue iteration.],
+  [#_evidence("ForgeCorrespondence", "progress_advance", "progress_exit", "walk_complete", "cleared_storage", "walk_start", "walk_outcome")],
+  [Under the index and capacity bounds, induction over the queue gives the complete reachable set of requirements or a fault from a reachable definition.],
+  [#_evidence("ForgeCorrespondence", "lookup_complete", "emitted_graph", "row_outcome", "graph_gate")],
+  [The emitted graph routines and gate agree with their fuelled versions for sufficiently large fuel. The gate trace uses the resulting records for operations with encoded origins and applicable grants.]
   [#_evidence("ExportCorrespondence", "identity_exact", "layout_exact", "read_at", "opened", "fueled", "scan", "matches_all", "offsets")],
   [For slice lengths representable by the target word, the opened loop and its fuelled companion agree. They accept exactly equal offset arrays with every offset at most the payload size.],
   [#_evidence("ExportCorrespondence", "offsets_injective", "comparison", "checked_client")],

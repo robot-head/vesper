@@ -981,6 +981,55 @@ fn repeated_edges_keep_the_first_parent_for_faults_and_witnesses() {
 }
 
 #[test]
+fn handler_entry_closes_a_cycle_but_ignores_disconnected_faults() {
+    let mut g = AuthorityGraph::new("handler-closure");
+    let root = OperationKind::Handler {
+        effect: NET_EFFECT,
+        handler: TCP_HANDLER,
+    };
+    g.add_handler_rule(HandlerRule {
+        effect: NET_EFFECT,
+        requires: [net()].into(),
+    })
+    .unwrap();
+    for node in [
+        AuthorityNode::new(SNEAKY)
+            .direct(ffi(LIB_B))
+            .edge(GraphEdge::Unresolved {
+                note: "unreachable".into(),
+            }),
+        AuthorityNode::new(TCP_HANDLER)
+            .calls(TCP_HANDLER)
+            .calls(CYCLE_A),
+        AuthorityNode::new(CYCLE_A)
+            .edge(GraphEdge::Handler {
+                effect: NET_EFFECT,
+                handler: TCP_HANDLER,
+            })
+            .calls(CYCLE_B),
+    ] {
+        g.add_node(node).unwrap();
+    }
+    assert_eq!(
+        g.requirements(&root),
+        Err(GraphFault::MissingNode {
+            def: CYCLE_B,
+            path: vec![TCP_HANDLER, CYCLE_A, CYCLE_B],
+        })
+    );
+    g.add_node(
+        AuthorityNode::new(CYCLE_B)
+            .direct(ffi(LIB_A))
+            .calls(CYCLE_A),
+    )
+    .unwrap();
+    let reqs = g.requirements(&root).unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[&net()].is_empty());
+    assert_eq!(reqs[&ffi(LIB_A)], [TCP_HANDLER, CYCLE_A, CYCLE_B]);
+}
+
+#[test]
 fn graph_lookups_match_both_columns_through_cycles() {
     let mut g = AuthorityGraph::new("identity");
     // Each pair of neighbors shares one column. The final edge revisits

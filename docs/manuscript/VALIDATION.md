@@ -2,6 +2,53 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 wide mirrors and graph closure (#7802)
+
+**Owner review requested** for §§1 and 12 and these evidence updates.
+The previous binding for the wide record had three words instead of
+five. Rust 1.100.0 rejected the size assertion with E0080. The new
+generator shares the planner's signed and unsigned width classification.
+`aspect ci tests release-validation` passed. The comparison command
+rejected the old binding and accepted the new binding and independent
+consumer for each of the six supported targets. Schema 3 records both
+source hashes, the Rust ABI source hashes and the Rust compiler identity.
+The independent checker covers public C mirrors with ASCII field and
+type names or tuple positions. It fails closed on unrecognized names.
+Converted types have no C mirror.
+
+Use a fresh absolute directory D, the rebuilt CLI component CLI, and
+WASMTIME. Repeat for each TARGET in `.aspect/release-validation.axl`
+with its Rust standard library installed. Here P denotes the absolute
+path of `tests/fixtures/lean_extract/wide_mirror`. Both sides of this
+identity test use the same object. It checks reconstruction, target
+metadata, field layout and kernel replay, without testing an upgrade.
+
+```text
+WASMTIME run --dir P --dir D CLI build --lib --lib-name wide --target TARGET P -o D/wide.o --interface D/wide.json --rust-binding D/wide.rs
+env RUSTUP_TOOLCHAIN=1.100.0 aspect ci compare-export-builds -- WASMTIME CLI TARGET wide P P D/wide.o D/wide.o
+env VESPER_CLI_WASM=CLI WASMTIME_BIN=WASMTIME cargo +1.100.0 test --locked -p vesper-cli-tests --test native_export_cli -- wide_fields_and_optional_payloads_use_two_word_cells --exact
+```
+
+For x86-64 Linux the linked object also returned the exact five words
+and decoded values for 40 records, plus five present and one absent
+optional value. The allocation counter was zero. The other targets
+were cross-compiled only.
+
+```text
+rustc +1.100.0 --edition 2024 --crate-name vesper_port_abi --crate-type rlib crates/vesper-port-abi/src/lib.rs -o D/libvesper_port_abi.rlib
+rustc +1.100.0 --edition 2024 --crate-type rlib --extern vesper_port_abi=D/libvesper_port_abi.rlib D/wide.rs -o D/libwide.rlib
+rustc +1.100.0 --edition 2024 -L dependency=D --extern vesper_port_abi=D/libvesper_port_abi.rlib --extern wide=D/libwide.rlib -C link-arg=D/wide.o P/probe.rs -o D/checkprobe
+D/checkprobe
+```
+
+The preceding parser snapshot passed 26 Stage 2 guest tests. This
+increment passed 31 Forge authority tests and 13 CLI extraction cases.
+Stage 2 lint returned 94 partial reports across 101 sources. The three
+binding generator files retained their 107 previous diagnostics and
+the new Vesper fixture had no findings. A native compiler build on the
+older snapshot ended in SIGKILL during object generation. That attempt
+does not establish native self-hosting.
+
 ## Chapter 1 export, parser and traversal checks (#7802)
 
 **Owner review requested** for §§1 and 12, the matrix and this evidence.
@@ -572,6 +619,16 @@ aspect manuscript test
 aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
 ```
+
+## Chapter 1 Forge reachable requirements (#7802)
+
+**Owner review requested** for graph traversal, the evidence matrix, gap 22 and this record.
+
+Use the definition search commands below. The combined extraction remained byte-identical to the graph walk branch run (SHA-256 `542f6f1b3512f74558613ab1ecd50280e8396f83432d45afbd9e953c3035acaf`). Lean 4.35.0 checked the complete Forge proof. Two kernel replay requests checked 253 theorems and the declared dependencies. Only `propext`, `Classical.choice` and `Quot.sound` occurred. The queue build passed 31 authority tests. The new handler regression covers a missing final node, a self-loop, a repeated rule, a disconnected fault and the empty initial witness. Rust formatting and the Clippy driver passed.
+
+`emitted_graph` proves sufficient fuel and exact success or failure for packed indirect, use and handler operations. It proves uniqueness and membership of success keys by induction over the emitted edge and queue loops, including cycles and first-match lookup. `graph_gate` now discharges both graph calls and the successful response layout inside the emitted gate. The proof assumes the operation and expansion directories, origin data and recorded policies for applicable authorities. It requires packed graph words below the address bound, node, rule and visit indices below the absence marker, room for additions and enough output space for a maximal simple path per authority. At least one more queue check than the size of the supplied finite set of possible visits suffices.
+
+The result concerns the packed graph. Connecting compiler and host construction, interning and decoding to actual component and callback execution remains open.
 
 ## Chapter 1 Forge graph walk branches (#7802)
 

@@ -6086,4 +6086,807 @@ theorem emitted_requirements (z : WalkStops) (idx : IndexStops) (rounds : Nat) (
     simp only [«requirements$fuel», built, lookup, Option.bind_eq_bind, Option.bind_some]
     rfl
 
+open ForgeHost
+
+-- Each graph table is searched by the first matching definition.
+-- Keep the selected row itself, so graph edges and requirements use
+-- exactly the same shadowing rule as the extracted search.
+def Selected {α : Type} (rows : List α) (id : α → DefinitionId) (key : DefinitionId) (row : α) : Prop :=
+  ∃ j, ∃ h : j < rows.length, rows[j] = row ∧ id row = key ∧ ∀ i, (lt : i < j) → id rows[i] ≠ key
+
+theorem select_row {α : Type} (rows : List α) (id : α → DefinitionId) (key : DefinitionId) :
+    key ∉ rows.map id ∨ ∃ row, Selected rows id key row := by
+  cases found : (rows.map id).findIdx? (sameDefinition key) with
+  | none =>
+    left
+    intro member
+    have absent := (List.findIdx?_eq_none_iff.mp found) _ member
+    simp [sameDefinition] at absent
+  | some j =>
+    obtain ⟨bound, hit, first⟩ := List.findIdx?_eq_some_iff_getElem.mp found
+    simp only [same_definition, List.getElem_map] at hit first
+    rw [List.length_map] at bound
+    exact Or.inr ⟨rows[j], j, bound, rfl, hit, first⟩
+
+theorem selected_unique {α : Type} {rows : List α} {id : α → DefinitionId} {key : DefinitionId}
+    {a b : α} (x : Selected rows id key a) (y : Selected rows id key b) : a = b := by
+  obtain ⟨i, hi, rfl, akey, left⟩ := x
+  obtain ⟨j, hj, rfl, bkey, right⟩ := y
+  have same : i = j := by
+    by_cases lt : i < j
+    · exact (right i lt akey).elim
+    by_cases gt : j < i
+    · exact (left j gt bkey).elim
+    omega
+  subst j
+  rfl
+
+theorem selected_member {α : Type} {rows : List α} {id : α → DefinitionId} {key : DefinitionId}
+    {a : α} (x : Selected rows id key a) : a ∈ rows ∧ key ∈ rows.map id := by
+  obtain ⟨j, bound, rfl, rfl, _⟩ := x
+  exact ⟨List.getElem_mem bound, List.mem_map_of_mem (List.getElem_mem bound)⟩
+
+abbrev PickNode (nodes : List NodeRow) := Selected nodes (fun n => n.id)
+abbrev PickRule (rules : List RuleRow) := Selected rules RuleRow.id
+
+def follows (nodes : List NodeRow) : GraphStep :=
+  fun src dst => ∃ node, PickNode nodes src node ∧ dst ∈ node.edges.filterMap graphTarget
+
+def edgeNeeds (rules : List RuleRow) (edges : List GraphEdge) (a : UInt64) : Prop :=
+  ∃ eff target rule, GraphEdge.handler eff target ∈ edges ∧ PickRule rules eff rule ∧ a ∈ rule.direct
+
+def nodeNeeds (nodes : List NodeRow) (rules : List RuleRow) (src : DefinitionId) (a : UInt64) : Prop :=
+  ∃ node, PickNode nodes src node ∧ (a ∈ node.direct ∨ edgeNeeds rules node.edges a)
+
+def edgeValid (rules : List RuleRow) : GraphEdge → Prop
+  | .call _ => True
+  | .handler eff _ => ∃ row, PickRule rules eff row
+  | .unresolved _ => False
+
+def nodeValid (nodes : List NodeRow) (rules : List RuleRow) (src : DefinitionId) : Prop :=
+  ∃ node, PickNode nodes src node ∧ ∀ e ∈ node.edges, edgeValid rules e
+
+def subjectKeys (records : List AuthorityWitness) := records.map (·.auth)
+
+structure GraphLayout where
+  nodes : List NodeRow
+  rules : List RuleRow
+  fits : (packGraph nodes rules).size < 2^64
+  nodeRoom : nodes.length ≤ GATE_NONE.toNat
+  ruleRoom : rules.length ≤ GATE_NONE.toNat
+  auths : List UInt64
+  direct : ∀ n ∈ nodes, n.direct ⊆ auths
+  handler : ∀ r ∈ rules, r.direct ⊆ auths
+  directRoom : ∀ n ∈ nodes, auths.length + n.direct.length < 2^64
+  handlerRoom : ∀ r ∈ rules, auths.length + r.direct.length < 2^64
+
+def GraphLayout.words (l : GraphLayout) := packGraph l.nodes l.rules
+def GraphLayout.index (l : GraphLayout) := graphColumns l.nodes l.rules
+
+structure SearchSpace (l : GraphLayout) (root : DefinitionId) extends GraphDomain (follows l.nodes) root where
+  -- Capacity for all authority records and their longest simple witnesses.
+  output : REQ_RECORDS + l.auths.length * (recordHeader + keys.length * PATH_STEP_WORDS) < 2^64
+
+structure Stored (l : GraphLayout) (root : DefinitionId) (domain : SearchSpace l root)
+    (r : Reqs) (entries : List AuthorityWitness) : Prop where
+  columns : r = storedColumns entries
+  unique : (subjectKeys entries).Nodup
+  known : subjectKeys entries ⊆ l.auths
+  paths : ∀ w ∈ entries, w.trail.length ≤ domain.keys.length
+
+variable {layout : GraphLayout} {root : DefinitionId} {domain : SearchSpace layout root}
+  {r : Reqs} {entries : List AuthorityWitness}
+
+theorem stored_size (h : Stored layout root domain r entries) : entries.length ≤ layout.auths.length := by
+  simpa [subjectKeys] using h.unique.length_le_of_subset h.known
+
+theorem stored_room (h : Stored layout root domain r entries) :
+    (successReport entries).size < 2^64 := by
+  have upper : (entries.flatMap witnessReport).length ≤
+      entries.length * (recordHeader + domain.keys.length * PATH_STEP_WORDS) := by
+    have paths := h.paths
+    clear h
+    induction entries with
+    | nil => simp
+    | cons w rest ih =>
+      have tail := ih (fun v hv => paths v (by simp [hv]))
+      have step := paths w (by simp)
+      simp only [List.flatMap_cons, List.length_append, witnessReport, pathReport, List.length_cons,
+        step_count, Nat.succ_mul]
+      unfold recordHeader PATH_STEP_WORDS at *
+      omega
+  have size := Nat.mul_le_mul_right (recordHeader + domain.keys.length * PATH_STEP_WORDS) (stored_size h)
+  have limit := domain.output
+  simp only [successReport, List.size_toArray, List.length_cons]
+  unfold REQ_RECORDS at limit
+  omega
+
+theorem stored_extend (h : Stored layout root domain r entries)
+    (auths : List UInt64) (known : auths ⊆ layout.auths)
+    (trail : List DefinitionId) (len : trail.length ≤ domain.keys.length) :
+    Stored layout root domain (rememberAll r trail auths) (keepWitnesses entries auths trail) ∧
+    ∀ a, a ∈ subjectKeys (keepWitnesses entries auths trail) ↔ a ∈ subjectKeys entries ∨ a ∈ auths := by
+  obtain ⟨columns, unique, ext, member⟩ := first_witnesses entries auths trail h.unique
+  have paths : ∀ w ∈ keepWitnesses entries auths trail, w.trail.length ≤ domain.keys.length := by
+    have old := h.paths
+    clear h columns unique member ext
+    induction auths generalizing entries with
+    | nil => exact old
+    | cons a rest ih =>
+      apply ih (entries := keepFirst entries a trail) (fun _ ha => known (List.mem_cons_of_mem _ ha))
+      intro w hw
+      dsimp only [keepFirst] at hw
+      split at hw
+      · exact old w hw
+      · simp only [List.mem_append, List.mem_singleton] at hw
+        rcases hw with prior | rfl
+        · exact old w prior
+        · exact len
+  refine ⟨⟨by rw [h.columns]; exact columns, unique, ?_, paths⟩, member⟩
+  intro a ha
+  exact ((member a).mp ha).elim (fun old => h.known old) (fun fresh => known fresh)
+
+theorem rule_selected (z : WalkStops) (b : Bfs) (h : Stored layout root domain b.r entries)
+    (trail : List DefinitionId) (len : trail.length ≤ domain.keys.length)
+    (left : b.pp = (trail.map (·.pkg)).toArray) (right : b.pi = (trail.map (·.item)).toArray)
+    {eff : DefinitionId} {row : RuleRow} (picked : PickRule layout.rules eff row) :
+    RuleRun z layout.words layout.index eff b true (rememberAll b.r trail row.direct) := by
+  have count := stored_size h
+  have room := domain.room
+  have fits := UInt64.toNat_lt GATE_NONE
+  obtain ⟨ready, _, check⟩ := packed_handler layout.nodes layout.rules layout.fits layout.ruleRoom
+    z.rules eff trail b.r (by omega) (by
+      intro rule member
+      have bound := layout.handlerRoom rule member
+      rw [h.columns]
+      simp only [storedColumns, List.size_toArray, List.length_map]
+      omega)
+  obtain ⟨j, hj, rfl, key, first⟩ := picked
+  obtain ⟨run, _⟩ := check j hj key first
+  rw [run] at ready
+  unfold RuleRun
+  rw [left, right]
+  exact ⟨run, ready⟩
+
+theorem rule_missing (z : WalkStops) (b : Bfs) (l : GraphLayout)
+    {eff : DefinitionId} (missing : eff ∉ l.rules.map RuleRow.id) :
+    RuleRun z l.words l.index eff b false b.r := by
+  have search := definition_search z.rules.find (l.rules.map RuleRow.id) eff
+    (by simpa using l.ruleRoom)
+  apply omitted_rule
+  simpa only [GraphLayout.index, graphColumns, withNodes, withRules, emptyIndex, Array.empty_append,
+    List.map_map, Function.comp_def] using search.2.1.mpr missing
+
+theorem node_selected (z : WalkStops) (l : GraphLayout) (src : DefinitionId)
+    {node : NodeRow} (picked : PickNode l.nodes src node) :
+    ∃ j, findDefinition z.rules.find l.index.node_pkg l.index.node_item src = j ∧ j ≠ GATE_NONE ∧
+      ∃ k : Nat, j.toNat = k ∧ l.nodes[k]? = some node := by
+  obtain ⟨j, hj, rfl, key, first⟩ := picked
+  have search := definition_search z.rules.find (l.nodes.map (·.id)) src
+    (by simpa using l.nodeRoom)
+  have same := (search.2.2 j (by simpa)).mpr ⟨by simpa, by
+    intro i lt
+    simpa using first i lt⟩
+  have room := l.nodeRoom
+  have bound := UInt64.toNat_lt GATE_NONE
+  have fit : j.toUInt64.toNat = j := Nat.mod_eq_of_lt (show j < 2^64 by omega)
+  refine ⟨j.toUInt64, ?_, by rw [Ne, ← UInt64.toNat_inj, fit]; omega, j, fit, List.getElem?_eq_getElem hj⟩
+  simpa only [GraphLayout.index, graphColumns, withNodes, withRules, emptyIndex, Array.empty_append,
+    List.map_map, Function.comp_def] using same
+
+theorem node_missing (z : WalkStops) (l : GraphLayout) (src : DefinitionId)
+    (missing : src ∉ l.nodes.map (·.id)) :
+    findDefinition z.rules.find l.index.node_pkg l.index.node_item src = GATE_NONE := by
+  have search := definition_search z.rules.find (l.nodes.map (·.id)) src (by simpa using l.nodeRoom)
+  simpa only [GraphLayout.index, graphColumns, withNodes, withRules, emptyIndex, Array.empty_append,
+    List.map_map, Function.comp_def] using search.2.1.mpr missing
+
+def NodeBody (g : Words) (p : UInt64) (node : NodeRow) : Prop :=
+  let next := p + 1 + node.direct.length.toUInt64
+  DirectWords g p node.direct ∧ at_s g next = node.edges.length.toUInt64 ∧
+  node.edges.length < 2^64 ∧ Segment g (next + 1).toNat (node.edges.flatMap GraphEdge.pack)
+
+theorem node_body {g : Words} {p : UInt64} {nodes : List NodeRow}
+    (h : Segment g p.toNat (nodes.flatMap NodeRow.pack)) {node : NodeRow}
+    {j : Nat} (which : nodes[j]? = some node) :
+    ∃ pos, (bodyOffsets NodeRow.pack p.toNat nodes)[j]? = some pos ∧ NodeBody g pos node := by
+  induction nodes generalizing p j with
+  | nil => simp at which
+  | cons first rest ih =>
+    simp only [List.flatMap_cons] at h
+    obtain ⟨front, tail⟩ := segment_split h
+    cases j with
+    | zero =>
+      simp at which
+      subst node
+      unfold NodeRow.pack at front
+      obtain ⟨direct, edges⟩ := segment_split front
+      obtain ⟨_, _, offset, next, _⟩ := direct_offsets direct
+      refine ⟨p + definitionWidth, by simp only [bodyOffsets, List.getElem?_cons_zero, offset], ?_⟩
+      rw [← next] at edges
+      obtain ⟨tags, _⟩ := segment_tail edges
+      have bound := segment_bound tags
+      have count := (edge_offsets tags).2
+      have nd := segment_head (segment_tail (segment_tail direct).1).1
+      have atCount : p + definitionWidth + 1 + first.direct.length.toUInt64 = directEnd g p := by
+        dsimp only [directEnd]
+        rw [show p + definitionWidth = p + 1 + 1 by rw [UInt64.add_assoc]; rfl, nd, UInt64.add_assoc _ 1]
+      refine ⟨?_, ?_⟩
+      · rw [show p + definitionWidth = p + 1 + 1 by rw [UInt64.add_assoc]; rfl]
+        exact (segment_tail (segment_tail direct).1).1
+      · rw [atCount]
+        exact ⟨segment_head edges, by omega, tags⟩
+    | succ j =>
+      have step := (node_offsets front).1
+      rw [← step] at tail
+      simp only [bodyOffsets, List.getElem?_cons_succ, ← step]
+      exact ih tail (by simpa using which)
+
+theorem selected_body (z : WalkStops) (l : GraphLayout) (src : DefinitionId)
+    {node : NodeRow} (picked : PickNode l.nodes src node) :
+    ∃ j, findDefinition z.rules.find l.index.node_pkg l.index.node_item src = j ∧
+      j ≠ GATE_NONE ∧ NodeBody l.words (at_c l.index.node_pos j) node := by
+  obtain ⟨j, same, valid, k, eq, which⟩ := node_selected z l src picked
+  have table : Segment l.words graphStart.toNat (l.nodes.flatMap NodeRow.pack ++ l.rules.flatMap RuleRow.pack) :=
+    ⟨l.fits, [l.nodes.length.toUInt64, l.rules.length.toUInt64], [],
+      by simp [GraphLayout.words, packGraph], rfl⟩
+  obtain ⟨pos, read, result⟩ := node_body (segment_split table).1 which
+  have address : at_c l.index.node_pos j = pos := by
+    apply word_present
+    simp only [GraphLayout.index, graphColumns, withRules, withNodes, emptyIndex, Array.empty_append,
+      eq, List.getElem?_toArray]
+    exact read
+  exact ⟨j, same, valid, address.symm ▸ result⟩
+
+structure LiveState (l : GraphLayout) (root : DefinitionId) (domain : SearchSpace l root)
+    (b : Bfs) (ids : List DefinitionId) (parents : List UInt64) (entries : List AuthorityWitness) : Prop where
+  visited : Visited (follows l.nodes) root b ids parents
+  stored : Stored l root domain b.r entries
+
+variable {b : Bfs} {ids : List DefinitionId} {parents : List UInt64}
+
+theorem update_records (state : LiveState layout root domain b ids parents entries)
+    (auths : List UInt64) (known : auths ⊆ layout.auths)
+    (trail : List DefinitionId) (len : trail.length ≤ domain.keys.length) :
+    LiveState layout root domain { b with r := rememberAll b.r trail auths } ids parents
+      (keepWitnesses entries auths trail) := by
+  have v := state.visited
+  have c := v.columns
+  exact ⟨⟨⟨c.packages, c.items, c.ancestors, c.queue⟩, v.tree⟩,
+    (stored_extend state.stored auths known trail len).1⟩
+
+theorem update_path (state : LiveState layout root domain b ids parents entries)
+    (trail : List DefinitionId) :
+    LiveState layout root domain (withTrail b trail) ids parents entries := by
+  have v := state.visited
+  have c := v.columns
+  exact ⟨⟨⟨c.packages, c.items, c.ancestors, c.queue⟩, v.tree⟩, state.stored⟩
+
+theorem update_target (state : LiveState layout root domain b ids parents entries)
+    (stop : FindResume) (parent : UInt64) {src target : DefinitionId}
+    (idAt : ids[parent.toNat]? = some src) (edge : follows layout.nodes src target) :
+    let next := (runEnqueue stop b target parent).2
+    next.pp = b.pp ∧ next.pi = b.pi ∧
+    ∃ more previous, LiveState layout root domain next more previous entries ∧
+      ids <+: more ∧ (∀ d, d ∈ more ↔ d ∈ ids ∨ d = target) := by
+  have room := Nat.le_trans (discovery_bound state.visited.tree domain.toGraphDomain) domain.room
+  obtain ⟨_, more, previous, seen, ext, cover, _⟩ := next_visit state.visited room stop parent idAt edge
+  have same : let next := (runEnqueue stop b target parent).2
+              next.pp = b.pp ∧ next.pi = b.pi ∧ next.r = b.r := by
+    rw [(emitted_enqueue stop b target parent).1]
+    split <;> exact ⟨rfl, rfl, rfl⟩
+  exact ⟨same.1, same.2.1, more, previous,
+    ⟨seen, by rw [same.2.2]; exact state.stored⟩, ext, cover⟩
+
+def BadReport (result : Words × Bfs) := sq result.1 REQ_CODE.toUInt64 ≠ REQ_OK
+
+def EdgesValid (rules : List RuleRow) (edges : List GraphEdge) : Prop :=
+  ∀ e ∈ edges, edgeValid rules e
+
+def AfterEdges (l : GraphLayout) (root : DefinitionId) (domain : SearchSpace l root)
+    (z : WalkStops) (rounds : Nat) (head : UInt64) (claim : Words × Bfs → Prop)
+    (ids : List DefinitionId) (entries : List AuthorityWitness) (edges : List GraphEdge) : Prop :=
+  ∀ {post more previous final}, LiveState l root domain post more previous final →
+    EdgesValid l.rules edges → ids <+: more →
+    (∀ d, d ∈ more ↔ d ∈ ids ∨ d ∈ edges.filterMap graphTarget) →
+    (∀ a, a ∈ subjectKeys final ↔ a ∈ subjectKeys entries ∨ edgeNeeds l.rules edges a) →
+    ∃ result, QueueRun z rounds l.words l.index head post result ∧ claim result
+
+theorem prefix_keeps {α : Type} {xs ys : List α} (ext : xs <+: ys) {i : Nat} {a : α}
+    (atId : xs[i]? = some a) : ys[i]? = some a := by
+  obtain ⟨tail, eq⟩ := ext
+  rw [← eq, List.getElem?_append_left (List.getElem?_eq_some_iff.mp atId).choose]
+  exact atId
+
+theorem call_needs (rules : List RuleRow) (target : DefinitionId) (rest : List GraphEdge) (a : UInt64) :
+    edgeNeeds rules (.call target :: rest) a ↔ edgeNeeds rules rest a := by
+  simp [edgeNeeds]
+
+theorem handler_needs {rules : List RuleRow} {eff : DefinitionId} {rule : RuleRow}
+    (choice : PickRule rules eff rule) (target : DefinitionId) (rest : List GraphEdge) (a : UInt64) :
+    edgeNeeds rules (.handler eff target :: rest) a ↔ a ∈ rule.direct ∨ edgeNeeds rules rest a := by
+  constructor
+  · rintro ⟨k, t, r, member, picked, want⟩
+    rcases List.mem_cons.mp member with first | later
+    · cases first
+      exact Or.inl ((selected_unique picked choice) ▸ want)
+    · exact Or.inr ⟨k, t, r, later, picked, want⟩
+  · rintro (direct | ⟨k, t, r, later, picked, want⟩)
+    · exact ⟨eff, target, rule, by simp, choice, direct⟩
+    · exact ⟨k, t, r, List.mem_cons_of_mem _ later, picked, want⟩
+
+theorem handler_absent {rules : List RuleRow} {eff : DefinitionId}
+    (missing : eff ∉ rules.map RuleRow.id) (target : DefinitionId) :
+    ¬ edgeValid rules (.handler eff target) := by
+  rintro ⟨_, picked⟩
+  exact missing (selected_member picked).2
+
+theorem call_tail {z : WalkStops} {rounds : Nat} {head : UInt64} {claim : Words × Bfs → Prop}
+    {target : DefinitionId} {rest : List GraphEdge} {more : List DefinitionId}
+    (done : AfterEdges layout root domain z rounds head claim ids entries (.call target :: rest))
+    (ext : ids <+: more) (cover : ∀ d, d ∈ more ↔ d ∈ ids ∨ d = target) :
+    AfterEdges layout root domain z rounds head claim more entries rest := by
+  intro post final previous rows state valid later targets keys
+  apply done state _ (ext.trans later)
+  · intro d
+    rw [targets, cover]
+    simp [graphTarget, or_assoc]
+  · intro a
+    rw [keys, call_needs]
+  · intro e member
+    rcases List.mem_cons.mp member with rfl | tail
+    · exact True.intro
+    · exact valid e tail
+
+theorem handler_tail {z : WalkStops} {rounds : Nat} {head : UInt64} {claim : Words × Bfs → Prop}
+    {eff target : DefinitionId} {rest : List GraphEdge} {more : List DefinitionId}
+    {rule : RuleRow} {new : List AuthorityWitness}
+    (done : AfterEdges layout root domain z rounds head claim ids entries (.handler eff target :: rest))
+    (picked : PickRule layout.rules eff rule)
+    (ext : ids <+: more) (cover : ∀ d, d ∈ more ↔ d ∈ ids ∨ d = target)
+    (added : ∀ a, a ∈ subjectKeys new ↔ a ∈ subjectKeys entries ∨ a ∈ rule.direct) :
+    AfterEdges layout root domain z rounds head claim more new rest := by
+  intro post final previous rows state valid later targets keys
+  apply done state _ (ext.trans later)
+  · intro d
+    rw [targets, cover]
+    simp [graphTarget, or_assoc]
+  · intro a
+    rw [keys, added, handler_needs picked, or_assoc]
+  · intro e member
+    rcases List.mem_cons.mp member with rfl | tail
+    · exact ⟨rule, picked⟩
+    · exact valid e tail
+
+theorem fault_bad (tag : UInt64) (invalid : tag ≠ REQ_OK) (src : DefinitionId)
+    (trail : List DefinitionId) (b : Bfs) :
+    BadReport (faultWords (faultHeader tag src) trail, b) := by
+  have code : sq (faultWords (faultHeader tag src) trail) REQ_CODE.toUInt64 = tag :=
+    word_present (by simp [faultWords, faultHeader, REQ_CODE])
+  exact fun eq => invalid (code.symm.trans eq)
+
+theorem unresolved_bad (src : DefinitionId) (note : UInt64)
+    (trail : List DefinitionId) (b : Bfs) :
+    BadReport (faultWords ((faultHeader unresolvedTag src).push note) trail, b) := by
+  have code : sq (faultWords ((faultHeader unresolvedTag src).push note) trail) REQ_CODE.toUInt64 =
+      unresolvedTag := word_present (by simp [faultWords, faultHeader, REQ_CODE])
+  exact fun eq => (by decide : unresolvedTag ≠ REQ_OK) (code.symm.trans eq)
+
+theorem process_edges (state : LiveState layout root domain b ids parents entries)
+    (z : WalkStops) (rounds : Nat) (head parent : UInt64) (src : DefinitionId)
+    (idAt : ids[parent.toNat]? = some src) (trail : List DefinitionId)
+    (len : trail.length ≤ domain.keys.length)
+    (left : b.pp = (trail.map (·.pkg)).toArray) (right : b.pi = (trail.map (·.item)).toArray)
+    (es : List GraphEdge) (i n pos : UInt64) (room : i.toNat + es.length = n.toNat)
+    (packed : Segment layout.words pos.toNat (es.flatMap GraphEdge.pack))
+    (links : ∀ d ∈ es.filterMap graphTarget, follows layout.nodes src d)
+    (claim : Words × Bfs → Prop)
+    (bad : ∀ e ∈ es, ¬edgeValid layout.rules e → ∀ result, BadReport result → claim result)
+    (done : AfterEdges layout root domain z rounds head claim ids entries es) :
+    ∃ result, EdgeRun z (scanQueue z rounds) layout.words layout.index es.length
+      i n pos head parent src b result ∧ claim result := by
+  induction es generalizing i pos b ids parents entries with
+  | nil =>
+    obtain ⟨result, queue, good⟩ := done state (by simp [EdgesValid]) (by simp) (by simp)
+      (by simp [edgeNeeds])
+    have last : ¬ i < n := by simp [UInt64.lt_iff_toNat_lt, ← room]
+    exact ⟨result, edge_done z _ _ _ i n pos head parent src b result last queue.1 queue.2, good⟩
+  | cons e rest ih =>
+    rw [List.length_cons] at room
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have nextRoom : (i + 1).toNat + rest.length = n.toNat := by rw [index_next more]; omega
+    rw [List.flatMap_cons] at packed
+    obtain ⟨front, tail⟩ := segment_split packed
+    have bound := segment_bound front
+    have short : trail.length < 2^64 := Nat.lt_of_le_of_lt (Nat.le_trans len domain.room) (UInt64.toNat_lt _)
+    have badTail := fun e' h => bad e' (List.mem_cons_of_mem _ h)
+    have invalid := bad e (by simp)
+    cases e with
+    | unresolved note =>
+      exact ⟨_, unknown_edge z _ _ _ rest.length i n pos head parent src b note more front
+        trail short left right, invalid (fun h => h) _ (unresolved_bad src note trail b)⟩
+    | call target =>
+      have next : (pos + callWidth).toNat = pos.toNat + (GraphEdge.call target).pack.length := by
+        rw [UInt64.toNat_add, show callWidth.toNat = (GraphEdge.call target).pack.length from rfl,
+          Nat.mod_eq_of_lt bound]
+      rw [← next] at tail
+      have link := links target (by simp [graphTarget])
+      obtain ⟨pkg, item, _, _, updated, ext, cover⟩ := update_target state z.rules.find parent idAt link
+      obtain ⟨result, run, good⟩ := ih updated (prefix_keeps ext idAt) (pkg.trans left)
+        (item.trans right) _ _ nextRoom tail (fun d h => links d (by simp [graphTarget, h]))
+        badTail (call_tail done ext cover)
+      exact ⟨result, call_edge z _ _ _ rest.length i n pos head parent src target b result more front run, good⟩
+    | handler eff target =>
+      rcases select_row layout.rules RuleRow.id eff with missing | ⟨rule, picked⟩
+      · exact ⟨_, handler_fault z _ _ _ rest.length i n pos head parent src eff target b more front
+          trail short left right (rule_missing z b layout missing), invalid (handler_absent missing target) _
+            (fault_bad REQ_MISSING_HANDLER_RULE (by decide) eff trail b)⟩
+      have next : (pos + handlerWidth).toNat = pos.toNat + (GraphEdge.handler eff target).pack.length := by
+        rw [UInt64.toNat_add, show handlerWidth.toNat = (GraphEdge.handler eff target).pack.length from rfl,
+          Nat.mod_eq_of_lt bound]
+      rw [← next] at tail
+      have known := layout.handler rule (selected_member picked).1
+      have added := (stored_extend state.stored rule.direct known trail len).2
+      have records := update_records state rule.direct known trail len
+      have link := links target (by simp [graphTarget])
+      obtain ⟨pkg, item, _, _, updated, ext, cover⟩ := update_target records z.rules.find parent idAt link
+      obtain ⟨result, run, good⟩ := ih updated (prefix_keeps ext idAt) (pkg.trans left)
+        (item.trans right) _ _ nextRoom tail (fun d h => links d (by simp [graphTarget, h]))
+        badTail (handler_tail done picked ext cover added)
+      exact ⟨result, handler_found z _ _ _ rest.length i n pos head parent src eff target b _ result
+        more front (rule_selected z b state.stored trail len left right picked) run, good⟩
+
+theorem selected_iff {α : Type} {rows : List α} {id : α → DefinitionId} {key : DefinitionId}
+    {row : α} (picked : Selected rows id key row) (p : α → Prop) :
+    (∃ r, Selected rows id key r ∧ p r) ↔ p row := by
+  constructor
+  · rintro ⟨r, choice, valid⟩
+    exact (selected_unique choice picked) ▸ valid
+  · exact fun valid => ⟨row, picked, valid⟩
+
+def AfterNode (l : GraphLayout) (root : DefinitionId) (domain : SearchSpace l root)
+    (z : WalkStops) (rounds : Nat) (head : UInt64) (claim : Words × Bfs → Prop)
+    (ids : List DefinitionId) (entries : List AuthorityWitness) (src : DefinitionId) : Prop :=
+  ∀ {post more previous final}, LiveState l root domain post more previous final →
+    nodeValid l.nodes l.rules src → ids <+: more →
+    (∀ d, d ∈ more ↔ d ∈ ids ∨ follows l.nodes src d) →
+    (∀ a, a ∈ subjectKeys final ↔ a ∈ subjectKeys entries ∨ nodeNeeds l.nodes l.rules src a) →
+    ∃ result, QueueRun z rounds l.words l.index head post result ∧ claim result
+
+theorem process_node (state : LiveState layout root domain b ids parents entries)
+    (z : WalkStops) (rounds : Nat) (head parent : UInt64) (src : DefinitionId)
+    (idAt : ids[parent.toNat]? = some src) (trail : List DefinitionId)
+    (len : trail.length ≤ domain.keys.length)
+    (left : b.pp = (trail.map (·.pkg)).toArray) (right : b.pi = (trail.map (·.item)).toArray)
+    {node : NodeRow} (picked : PickNode layout.nodes src node) (claim : Words × Bfs → Prop)
+    (bad : ¬nodeValid layout.nodes layout.rules src → ∀ result, BadReport result → claim result)
+    (done : AfterNode layout root domain z rounds head claim ids entries src) :
+    ∃ j result, findDefinition z.rules.find layout.index.node_pkg layout.index.node_item src = j ∧
+      j ≠ GATE_NONE ∧ NodeRun z (scanQueue z rounds) layout.words layout.index head parent j src b result ∧
+      claim result := by
+  obtain ⟨j, found, hit, direct, count, edgeSize, packed⟩ := selected_body z layout src picked
+  have known := layout.direct node (selected_member picked).1
+  have space : b.r.auth.size + node.direct.length < 2^64 := by
+    have bound := layout.directRoom node (selected_member picked).1
+    have size := stored_size state.stored
+    rw [state.stored.columns]
+    simp only [storedColumns, List.size_toArray, List.length_map]
+    omega
+  have short : trail.length < 2^64 := Nat.lt_of_le_of_lt (Nat.le_trans len domain.room) (UInt64.toNat_lt _)
+  have added := (stored_extend state.stored node.direct known trail len).2
+  have records := update_records state node.direct known trail len
+  have fits : node.edges.length.toUInt64.toNat = node.edges.length := by
+    simpa [Nat.toUInt64_eq] using Nat.mod_eq_of_lt edgeSize
+  have tail : AfterEdges layout root domain z rounds head claim ids
+      (keepWitnesses entries node.direct trail) node.edges := by
+    intro post more previous final updated valid ext targets keys
+    apply done updated ⟨node, picked, valid⟩ ext
+    · intro d
+      rw [targets, follows, selected_iff picked]
+    · intro a
+      rw [keys, added, nodeNeeds, selected_iff picked, or_assoc]
+  have invalid : ∀ e ∈ node.edges, ¬edgeValid layout.rules e → ∀ result, BadReport result → claim result := by
+    intro e member invalid
+    apply bad
+    intro valid
+    rw [nodeValid, selected_iff picked] at valid
+    exact invalid (valid e member)
+  obtain ⟨result, run, good⟩ := process_edges records z rounds head parent src idAt trail len
+    left right node.edges 0 node.edges.length.toUInt64 _ (by simp [fits]) packed
+    (fun _ h => ⟨node, picked, h⟩) claim invalid tail
+  refine ⟨j, result, found, hit, node_direct z _ _ _ head parent j src b result trail node.direct
+    left right short space direct ?_, good⟩
+  rw [count, fits]
+  exact run
+
+def Complete (l : GraphLayout) (root : DefinitionId) : Prop :=
+  ∀ src, ReachableId (follows l.nodes) root src → nodeValid l.nodes l.rules src
+
+def Required (l : GraphLayout) (root : DefinitionId) (seeds : List UInt64) (a : UInt64) : Prop :=
+  a ∈ seeds ∨ ∃ src, ReachableId (follows l.nodes) root src ∧ nodeNeeds l.nodes l.rules src a
+
+def SearchOutcome (l : GraphLayout) (root : DefinitionId) (seeds : List UInt64)
+    (result : Words × Bfs) : Prop :=
+  (¬Complete l root ∧ BadReport result) ∨
+  (Complete l root ∧ ∃ entries, result.1 = successReport entries ∧ result.2.r = storedColumns entries ∧
+    (successReport entries).size < 2^64 ∧ (subjectKeys entries).Nodup ∧
+    ∀ a, a ∈ subjectKeys entries ↔ Required l root seeds a)
+
+structure Progress (l : GraphLayout) (seeds : List UInt64) (head : Nat)
+    (ids : List DefinitionId) (entries : List AuthorityWitness) : Prop where
+  processed : Processed (follows l.nodes) ids head
+  clean : ∀ i < head, ∀ src, ids[i]? = some src → nodeValid l.nodes l.rules src
+  records : ∀ a, a ∈ subjectKeys entries ↔ a ∈ seeds ∨
+    ∃ i < head, ∃ src, ids[i]? = some src ∧ nodeNeeds l.nodes l.rules src a
+
+variable {seeds : List UInt64}
+
+theorem progress_advance {head : Nat} {src : DefinitionId} {more : List DefinitionId}
+    {final : List AuthorityWitness} (progress : Progress layout seeds head ids entries)
+    (idAt : ids[head]? = some src) (valid : nodeValid layout.nodes layout.rules src)
+    (ext : ids <+: more) (cover : ∀ d, d ∈ more ↔ d ∈ ids ∨ follows layout.nodes src d)
+    (added : ∀ a, a ∈ subjectKeys final ↔ a ∈ subjectKeys entries ∨ nodeNeeds layout.nodes layout.rules src a) :
+    Progress layout seeds (head + 1) more final := by
+  have same : ∀ i < head + 1, more[i]? = ids[i]? := by
+    have pos := (List.getElem?_eq_some_iff.mp idAt).choose
+    obtain ⟨tail, eq⟩ := ext
+    intro i lt
+    rw [← eq, List.getElem?_append_left (by omega)]
+  constructor
+  · intro i lt key atKey dst edge
+    rw [same i lt] at atKey
+    apply (cover dst).mpr
+    rcases Nat.lt_or_eq_of_le (Nat.le_of_lt_succ lt) with early | rfl
+    · exact .inl (progress.processed i early key atKey dst edge)
+    · rw [idAt] at atKey
+      cases atKey
+      exact .inr edge
+  · intro i lt key atKey
+    rw [same i lt] at atKey
+    rcases Nat.lt_or_eq_of_le (Nat.le_of_lt_succ lt) with early | rfl
+    · exact progress.clean i early key atKey
+    · rw [idAt] at atKey
+      cases atKey
+      exact valid
+  · intro a
+    rw [added, progress.records]
+    constructor
+    · rintro ((seed | ⟨i, lt, key, atKey, need⟩) | need)
+      · exact .inl seed
+      · exact .inr ⟨i, Nat.lt_succ_of_lt lt, key, prefix_keeps ext atKey, need⟩
+      · exact .inr ⟨head, by omega, src, prefix_keeps ext idAt, need⟩
+    · rintro (seed | ⟨i, lt, key, atKey, need⟩)
+      · exact .inl (.inl seed)
+      rw [same i lt] at atKey
+      rcases Nat.lt_or_eq_of_le (Nat.le_of_lt_succ lt) with early | rfl
+      · exact .inl (.inr ⟨i, early, key, atKey, need⟩)
+      · rw [idAt] at atKey
+        cases atKey
+        exact .inr need
+
+theorem progress_exit (state : LiveState layout root domain b ids parents entries)
+    (head : UInt64) (progress : Progress layout seeds head.toNat ids entries)
+    (exit : ¬ head < b.q.size.toUInt64) :
+    SearchOutcome layout root seeds (successReport entries, b) := by
+  have all := queue_complete state.visited domain.toGraphDomain head progress.processed exit
+  have room := Nat.le_trans (discovery_bound state.visited.tree domain.toGraphDomain) domain.room
+  rw [(queue_head state.visited.columns room head).1] at exit
+  have upto : ∀ key, ReachableId (follows layout.nodes) root key ↔
+      ∃ i < head.toNat, ids[i]? = some key := by
+    intro key
+    rw [← all, List.mem_iff_getElem?]
+    constructor
+    · rintro ⟨i, atKey⟩
+      have pos := (List.getElem?_eq_some_iff.mp atKey).choose
+      exact ⟨i, by omega, atKey⟩
+    · rintro ⟨i, _, atKey⟩
+      exact ⟨i, atKey⟩
+  refine .inr ⟨?_, entries, rfl, state.stored.columns, stored_room state.stored, state.stored.unique, ?_⟩
+  · intro key reachable
+    obtain ⟨i, lt, atKey⟩ := (upto key).mp reachable
+    exact progress.clean i lt key atKey
+  · intro a
+    rw [progress.records, Required]
+    apply or_congr Iff.rfl
+    constructor
+    · rintro ⟨i, lt, src, atKey, need⟩
+      exact ⟨src, (upto src).mpr ⟨i, lt, atKey⟩, need⟩
+    · rintro ⟨src, reachable, need⟩
+      obtain ⟨i, lt, atKey⟩ := (upto src).mp reachable
+      exact ⟨i, lt, src, atKey, need⟩
+
+theorem walk_complete (z : WalkStops) (rounds : Nat)
+    (state : LiveState layout root domain b ids parents entries)
+    (head : UInt64) (progress : Progress layout seeds head.toNat ids entries)
+    (enough : domain.keys.length - head.toNat < rounds) :
+    ∃ result, QueueRun z rounds layout.words layout.index head b result ∧
+      SearchOutcome layout root seeds result := by
+  induction rounds generalizing head b ids parents entries with
+  | zero => omega
+  | succ rounds ih =>
+    by_cases live : head < b.q.size.toUInt64
+    · have bound := discovery_bound state.visited.tree domain.toGraphDomain
+      have room := Nat.le_trans bound domain.room
+      obtain ⟨lt, read⟩ := queue_head state.visited.columns room head
+      have pos := lt.mp live
+      let src := ids[head.toNat]
+      have idAt : ids[head.toNat]? = some src := List.getElem?_eq_getElem pos
+      obtain ⟨qi, pkg, item⟩ := read src idAt
+      obtain ⟨trail, _, _, short, path, ready⟩ := emitted_path state.visited room z.paths idAt
+      have pathReady : PathReady z b head trail := ⟨path, ready⟩
+      have len : trail.length ≤ domain.keys.length := by omega
+      have bad : ¬nodeValid layout.nodes layout.rules src → ∀ result, BadReport result →
+          SearchOutcome layout root seeds result := by
+        intro invalid result fault
+        exact .inl ⟨fun complete => invalid (complete src
+          (discovery_sound state.visited.tree src (List.mem_iff_getElem?.mpr ⟨_, idAt⟩))), fault⟩
+      rcases select_row layout.nodes (·.id) src with missing | ⟨node, picked⟩
+      · have fits : trail.length < 2^64 := Nat.lt_of_le_of_lt (Nat.le_trans len domain.room) (UInt64.toNat_lt _)
+        have fault := missing_node z.push (withTrail b trail) layout.words src trail fits rfl rfl
+        have invalid : ¬nodeValid layout.nodes layout.rules src := by
+          rintro ⟨_, selected, _⟩
+          exact missing (selected_member selected).2
+        exact ⟨_, queue_visit z rounds _ _ head b _ src trail live qi pkg item pathReady _
+          (node_missing z layout src missing) (fun _ => fault) (fun ne => False.elim (ne rfl)),
+          bad invalid _ (fault_bad REQ_MISSING_NODE (by decide) src trail _)⟩
+      have done : AfterNode layout root domain z rounds (head + 1)
+          (SearchOutcome layout root seeds) ids entries src := by
+        intro post more previous final updated valid ext cover added
+        apply ih updated
+        · rw [index_next live]
+          exact progress_advance progress idAt valid ext cover added
+        · rw [index_next live]
+          omega
+      obtain ⟨j, result, found, hit, run, outcome⟩ := process_node (update_path state trail)
+        z rounds (head + 1) head src idAt trail len rfl rfl picked _ bad done
+      exact ⟨result, queue_visit z rounds _ _ head b _ src trail live qi pkg item pathReady j found
+        (fun eq => False.elim (hit eq)) (fun _ => run), outcome⟩
+    · exact ⟨_, queue_exit z rounds _ _ head b entries (UInt64.not_lt.mp live) state.stored.columns
+        (stored_room state.stored), progress_exit state head progress live⟩
+
+theorem cleared_storage (b : Bfs) (space : SearchSpace layout root) :
+    Stored layout root space (bfs_clear b).2.r [] := by
+  exact ⟨rfl, by simp [subjectKeys], by simp [subjectKeys], by simp⟩
+
+theorem walk_start (z : WalkStops) (rounds : Nat) (b : Bfs)
+    (empty : QueueColumns b [] []) (stored : Stored layout root domain b.r entries)
+    (keys : ∀ a, a ∈ subjectKeys entries ↔ a ∈ seeds)
+    (enough : domain.keys.length < rounds) :
+    ∃ result, QueueRun z rounds layout.words layout.index 0 (queueRoot z b root) result ∧
+      SearchOutcome layout root seeds result := by
+  obtain ⟨eq, columns⟩ := (enqueue_first empty (by simp) z.rules.find root GATE_NONE).2 (by simp)
+  have state : LiveState layout root domain (queueRoot z b root) [root] [GATE_NONE] entries :=
+    ⟨⟨columns, .start⟩, by rw [queueRoot, eq]; exact stored⟩
+  apply walk_complete z rounds state
+  · exact ⟨by simp [Processed], by simp, by simpa using keys⟩
+  · simpa using enough
+
+-- Inputs use actual operation words. Missing root rules and indirect
+-- operations fault before a queue is needed, so require no search space.
+inductive OperationSpec (l : GraphLayout) (rounds : Nat) :
+    UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → Prop → (UInt64 → Prop) → Prop where
+  | indirect (a i c d : UInt64) :
+      OperationSpec l rounds AUTH_OP_INDIRECT a i c d False (fun _ => False)
+  | missing (eff src : DefinitionId) (absent : eff ∉ l.rules.map RuleRow.id) :
+      OperationSpec l rounds AUTH_OP_HANDLER eff.pkg eff.item src.pkg src.item False (fun _ => False)
+  | use (src : DefinitionId) (c d : UInt64) (space : SearchSpace l src)
+      (enough : space.keys.length < rounds) :
+      OperationSpec l rounds AUTH_OP_USE src.pkg src.item c d (Complete l src) (Required l src [])
+  | handler (eff src : DefinitionId) (rule : RuleRow) (picked : PickRule l.rules eff rule)
+      (space : SearchSpace l src) (enough : space.keys.length < rounds) :
+      OperationSpec l rounds AUTH_OP_HANDLER eff.pkg eff.item src.pkg src.item
+        (Complete l src) (Required l src rule.direct)
+
+def LookupOutcome (valid : Prop) (needs : UInt64 → Prop) (reqs : Words) : Prop :=
+  (sq reqs REQ_CODE.toUInt64 = REQ_OK ↔ valid) ∧
+  (valid → ∃ entries, reqs = successReport entries ∧ reqs.size < 2^64 ∧
+    (sq reqs countField).toNat = (subjectKeys entries).length ∧
+    PackedRecords reqs firstRecord.toNat (subjectKeys entries) ∧
+    (subjectKeys entries).Nodup ∧ ∀ a, a ∈ subjectKeys entries ↔ needs a)
+
+theorem walk_outcome (z : ReportStops) {result : Words × Bfs}
+    (outcome : SearchOutcome layout root seeds result) :
+    LookupOutcome (Complete layout root) (Required layout root seeds) result.1 := by
+  rcases outcome with ⟨invalid, bad⟩ | ⟨valid, entries, eq, stored, fits, unique, keys⟩
+  · exact ⟨iff_of_false bad invalid, fun h => False.elim (invalid h)⟩
+  obtain ⟨_, success, ok, count, encoded, _⟩ := success_records z layout.words result.2 entries stored fits
+  rw [success] at ok count encoded
+  rw [eq]
+  exact ⟨iff_of_true ok valid, fun _ => ⟨entries, rfl, fits, count, encoded, unique, keys⟩⟩
+
+variable {rounds : Nat} {kind a i c d : UInt64} {valid : Prop} {needs : UInt64 → Prop}
+
+theorem lookup_complete (z : WalkStops) (b : Bfs)
+    (op : OperationSpec layout rounds kind a i c d valid needs) :
+    ∃ result, LookupRun z rounds layout.words layout.index b kind a i c d result ∧
+      LookupOutcome valid needs result.1 := by
+  cases op with
+  | indirect a i c d =>
+    exact ⟨_, lookup_indirect z rounds _ _ b a i c d, iff_of_false
+      (by decide : sq #[REQ_UNKNOWN_CALLEE] REQ_CODE.toUInt64 ≠ REQ_OK) id,
+      fun h => False.elim h⟩
+  | missing eff src absent =>
+    have code : sq #[REQ_MISSING_HANDLER_RULE, eff.pkg, eff.item, 0] REQ_CODE.toUInt64 =
+        REQ_MISSING_HANDLER_RULE := word_present (by simp [REQ_CODE])
+    have bad := fun h => (by decide : REQ_MISSING_HANDLER_RULE ≠ REQ_OK) (code.symm.trans h)
+    exact ⟨_, lookup_missing z rounds _ _ b eff src (rule_missing z _ layout absent),
+      iff_of_false bad id, fun h => False.elim h⟩
+  | use src c d space enough =>
+    obtain ⟨result, run, outcome⟩ := walk_start (seeds := []) z rounds _ (empty_queue b)
+      (cleared_storage b space) (by simp [subjectKeys]) enough
+    exact ⟨result, lookup_use z rounds _ _ b src c d result run, walk_outcome z.reports outcome⟩
+  | handler eff src rule picked space enough =>
+    have empty := cleared_storage b space
+    have known := layout.handler rule (selected_member picked).1
+    obtain ⟨stored, keys⟩ := stored_extend empty rule.direct known [] (by simp)
+    let start := { (bfs_clear b).2 with r := rememberAll (bfs_clear b).2.r [] rule.direct }
+    have columns : QueueColumns start [] [] := ⟨rfl, rfl, rfl, rfl⟩
+    obtain ⟨result, run, outcome⟩ := walk_start (seeds := rule.direct) z rounds start columns stored
+      (by simpa [subjectKeys] using keys) enough
+    exact ⟨result, lookup_handler z rounds _ _ b eff src _ result
+      (rule_selected z _ empty [] (by simp) rfl rfl picked) run, walk_outcome z.reports outcome⟩
+
+theorem emitted_graph (z : WalkStops) (idx : IndexStops)
+    (op : OperationSpec layout rounds kind a i c d valid needs) :
+    let reqs := graphRequirements z idx rounds layout.words kind a i c d
+    Sufficient (fun f => «requirements$fuel» f layout.words kind a i c d) reqs ∧
+      LookupOutcome valid needs reqs := by
+  obtain ⟨result, run, outcome⟩ := lookup_complete z bfs_new op
+  have index : indexed idx layout.words = layout.index :=
+    packed_index idx layout.nodes layout.rules layout.fits
+  rw [← index] at run
+  obtain ⟨answer, ready⟩ := emitted_requirements z idx rounds _ kind a i c d result run
+  dsimp only
+  rw [answer]
+  exact ⟨ready, outcome⟩
+
+def searchCalls (l : GraphLayout) (z : WalkStops) (n : Nat) : GraphCalls :=
+  ⟨fun _ => l.index, lookupGraph z n⟩
+
+def RowSpec (l : GraphLayout) (n : Nat) (x : Words) (row : UInt64)
+    (ok : Prop) (wanted : UInt64 → Prop) :=
+  OperationSpec l n (wd x (row + opKind)) (wd x (row + opA)) (wd x (row + opB))
+    (wd x (row + opC)) (wd x (row + opD)) ok wanted
+
+theorem row_outcome (z : WalkStops) (s : Scratch) {x : Words} {row : UInt64}
+    (op : RowSpec layout rounds x row valid needs) :
+    let graph := searchCalls layout z rounds
+    LookupReady graph layout.words x row s ∧
+      LookupOutcome valid needs (graphAnswer graph layout.words layout.index x row s).1 := by
+  obtain ⟨result, ⟨answer, ready⟩, outcome⟩ := lookup_complete z s.bfs op
+  rw [← answer] at ready outcome
+  exact ⟨ready, outcome⟩
+
+-- Host-side assumptions concern the input origins and permissions for
+-- declaratively reachable authorities only. No graph answers are assumed.
+structure RowOrigins (t : AuthorityTable) (x : Words) (rows : Array ExpansionRow)
+    (row : UInt64) (wanted : UInt64 → Prop) where
+  origins : List UInt64
+  room : origins.length = (wd x (row + originCount)).toNat
+  read : ∀ k id, origins[k]? = some id → x[row.toNat + firstOrigin.toNat + k]? = some id
+  valid : ∀ id ∈ origins, ∀ key, wanted key → Recorded t x rows id key
+
+theorem graph_gate {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow} {ops : List UInt64}
+    (tab : ExpansionTable x rows) (table : OperationTable x ops)
+    (z : GateStops) (idx : IndexStops) (stops : WalkStops) (l : GraphLayout) (n : Nat)
+    (inputs : ∀ row ∈ ops, wd x (row + originCount) ≠ 0 →
+      ∃ ok wanted, RowSpec l n x row ok wanted ∧ (ok → Nonempty (RowOrigins t x rows row wanted))) :
+    let graph := searchCalls l stops n
+    Sufficient (fun f => «fg_gate$fuel» f l.words x) (runGate z graph l.words x) ∧
+    GateTrace t rows graph l.words x ops 0 initialScratch (stampRows rows.toList 0 #[])
+      (runGate z graph l.words x) := by
+  apply indexed_gate tab table z idx (lookupGraph stops n) l.nodes l.rules l.fits
+  · intro row member generated s
+    obtain ⟨_, _, op, _⟩ := inputs row member generated
+    exact (row_outcome stops s op).1
+  · intro row member generated s
+    obtain ⟨_, _, op, origins⟩ := inputs row member generated
+    obtain ⟨ok, records⟩ := (row_outcome stops s op).2
+    intro reqs success
+    have valid := ok.mp success
+    obtain ⟨input⟩ := origins valid
+    obtain ⟨entries, _, size, count, encoded, _, keys⟩ := records valid
+    exact ⟨⟨input.origins, subjectKeys entries, input.room, input.read, count, encoded, size,
+      fun id found key needed => input.valid id found key ((keys key).mp needed)⟩⟩
+
 end Vesper.ForgeCorrespondence
