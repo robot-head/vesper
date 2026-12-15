@@ -1566,14 +1566,32 @@ mod uffd {
                 touch,
             )
         }
-        /// Maps the hot set before any touch: one `UFFDIO_CONTINUE` per run of
-        /// up to 2 MiB; pages already mapped are retried singly (raced). On a
+        /// Maps each coalesced range with one `UFFDIO_CONTINUE` before any touch.
+        /// Already mapped pages are retried one granule at a time. On a
         /// huge-page memfd each run is widened to whole 2 MiB pages, and the
         /// counts are of the 4 KiB pages mapped.
         pub fn prefetch(&self, hot: &HotSet) -> Result<UffdStats, UffdError> {
             if hot.page_count() != self.reg.pages || self.reg.unregistered.load(Ordering::SeqCst) {
                 return Err(UffdError::InvalidRegion);
             }
+            #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+            {
+                super::uffd_port::prefetch_minor(
+                    self.reg.fd.as_raw_fd(),
+                    self.reg.base,
+                    self.reg.len,
+                    self.reg.granule,
+                    hot,
+                )
+            }
+            #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+            {
+                self.rust_prefetch(hot)
+            }
+        }
+
+        #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+        fn rust_prefetch(&self, hot: &HotSet) -> Result<UffdStats, UffdError> {
             let fd = self.reg.fd.as_raw_fd();
             let per = self.reg.granule / PAGE_BYTES;
             let mut stats = UffdStats::default();

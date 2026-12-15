@@ -263,3 +263,25 @@ pub(super) fn prefetch_range(
     binding::host_prefetch_range(fd, start, length as u64, granule as u64, action)
         .map_err(|errno| errno as i32)
 }
+
+pub(super) fn prefetch_minor(
+    fd: RawFd,
+    base: usize,
+    length: usize,
+    granule: usize,
+    hot: &crate::hotset::HotSet,
+) -> Result<crate::host::UffdStats, UffdError> {
+    let pages: Vec<u64> = hot.pages().iter().map(|&page| page as u64).collect();
+    let (mapped, raced) =
+        binding::host_prefetch_minor(fd, base as u64, length as u64, granule as u64, &pages)
+            .map_err(|errno| UffdError::Os {
+                op: "UFFDIO_CONTINUE (prefetch)",
+                errno: errno as i32,
+            })?;
+    Ok(crate::host::UffdStats {
+        continued: mapped,
+        prefetched: mapped,
+        raced,
+        ..Default::default()
+    })
+}

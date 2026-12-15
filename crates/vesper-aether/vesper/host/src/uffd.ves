@@ -276,6 +276,72 @@ pub fn prefetch_range(
     Result::Ok((pages, races))
 }
 
+// Each private fault resolves a whole granule. Align hot page indices
+// before coalescing, including adjacent runs split by batch boundaries.
+// The returned words hold half-open byte ranges relative to the mapping.
+fn minor_ranges(
+    base: u64,
+    capacity: u64,
+    granule: u64,
+    in pages: Slice[u64]
+) -> Option[ChunkSeq[u64]] {
+    let mask = granule -% 1;
+    let limit = capacity / PAGE;
+    if !valid_prefetch(base, capacity, granule, UffdAction::ContinueRange) || pages.len() > limit {
+        return Option::None;
+    }
+    let mut ranges = ChunkSeq::new[u64]();
+    let mut end: u64 = 0;
+    let mut last: u64 = 0;
+    for page in pages {
+        if page >= limit || (end != 0 && page <= last) {
+            return Option::None;
+        }
+        last = page;
+        let first = (page *% PAGE) & ~mask;
+        if first >= end {
+            if end == 0 || first > end {
+                ranges.push(first);
+                ranges.push(first +% granule);
+            } else {
+                let index = ranges.len() -% 1;
+                ranges.try_set(index, first +% granule);
+            }
+            end = first +% granule;
+        }
+    }
+    Option::Some(ranges)
+}
+
+pub fn prefetch_minor(
+    fd: i32,
+    base: u64,
+    capacity: u64,
+    granule: u64,
+    in pages: Slice[u64]
+) -> Result[(u64, u64), u32] eff [Ffi[KvmHost]] {
+    let ranges = match minor_ranges(base, capacity, granule, in pages) {
+        Option::Some(ranges) => ranges,
+        Option::None => return Result::Err(EINVAL),
+    };
+    let mut mapped: u64 = 0;
+    let mut raced: u64 = 0;
+    let mut i: u64 = 0;
+    while i < ranges.len() {
+        let start = ranges.try_get(i).unwrap_or(0);
+        let end = ranges.try_get(i +% 1).unwrap_or(0);
+        match prefetch_range(fd, base +% start, end -% start, granule, UffdAction::ContinueRange) {
+            Result::Err(err) => return Result::Err(err),
+            Result::Ok((count, retries)) => {
+                mapped = mapped +% count;
+                raced = raced +% retries;
+            },
+        }
+        i = i +% RUN_WORDS;
+    }
+    Result::Ok((mapped, raced))
+}
+
 fn prefetch(
     fd: i32,
     region: Region,
@@ -633,6 +699,40 @@ pub fn restore(
 }
 
 test {
+    fn test_minor_ranges_align_before_coalescing() -> bool {
+        let mut pages = ChunkSeq::new[u64]();
+        pages.push(1);
+        pages.push(511);
+        pages.push(512);
+        pages.push(513);
+        pages.push(1536);
+        let capacity = HUGE_BYTES *% 4;
+        let spans = match minor_ranges(0, capacity, HUGE_BYTES, in pages.as_slice()) {
+            Option::Some(spans) => spans,
+            Option::None => return false,
+        };
+        if spans.len() != 4
+            || spans.try_get(0) != Option::Some(0)
+            || spans.try_get(1) != Option::Some(HUGE_BYTES *% 2)
+            || spans.try_get(2) != Option::Some(HUGE_BYTES *% 3)
+            || spans.try_get(3) != Option::Some(capacity)
+        {
+            return false;
+        }
+        let ordinary = match minor_ranges(0, capacity, PAGE, in pages.as_slice()) {
+            Option::Some(spans) => spans,
+            Option::None => return false,
+        };
+        if ordinary.len() != 6 || ordinary.try_get(3) != Option::Some(PAGE *% 514) {
+            return false;
+        }
+        pages.push(1536);
+        match minor_ranges(0, capacity, HUGE_BYTES, in pages.as_slice()) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+
     fn test_valid_prefetch_requires_aligned_granules_and_full_ranges() -> bool {
         let copy = UffdAction::CopyFrom(0x1000);
         let minor = UffdAction::ContinueRange;
