@@ -1,6 +1,6 @@
 // KVM_EXIT_MMIO overlays the exit union at byte 32 of struct kvm_run.
 // The vCPU is stopped until the next KVM_RUN, when KVM consumes read data.
-use super::tx::{valid_layout, transmit, Backends, QueueKind};
+use super::tx::{valid_layout, transmit, Backends, QueueKind, NO_HINT, SplitCursor, initial_cursor};
 use super::disk::{disk_new, activate};
 use super::nic::{nic_new, nic_activate, nic_reset, pending};
 use super::socket::{socket_new, socket_activate, socket_reset, socket_pending};
@@ -13,8 +13,15 @@ use @vesper/aether-mmio::{
     MMIO_VIRTIO_F_VERSION_1, MMIO_KIND_MASK, MMIO_PAYLOAD_SHIFT, MMIO_OK, MMIO_DO_RESET,
     MMIO_DO_ACTIVATE, MMIO_DO_READY_OFF, MMIO_DO_READY_ON, MMIO_DO_NOTIFY, mmio_queue,
     mmio_queue_set_ready, mmio_run_check, mmio_run_done, mmio_negotiated, mmio_interrupt_status,
-    MMIO_DO_CONFIG, MMIO_CONFIG
+    MMIO_DO_CONFIG, MMIO_CONFIG, MMIO_DO_NOTIFY_DATA, MMIO_DO_QUEUE_RESET, MMIO_F_RING_RESET,
+    MMIO_F_NOTIFICATION_DATA, MMIO_F_EVENT_IDX
 };
+
+const NOTIFY_NEXT_SHIFT: u32 = 16;
+const TRANSPORT_FEATURES: u64 = MMIO_VIRTIO_F_VERSION_1
+    | MMIO_F_RING_RESET
+    | MMIO_F_NOTIFICATION_DATA
+    | MMIO_F_EVENT_IDX;
 
 pub const EXIT_MMIO: u32 = 6;
 const CONSOLE_GPA: u64 = 0xf0000000;
@@ -97,7 +104,7 @@ pub fn interrupt_lines(in devices: Devices) -> u32 {
 
 struct Endpoint {
     device_id: u32,
-    cursors: ChunkSeq[u64],
+    cursors: ChunkSeq[SplitCursor],
     offered: u64,
     bus: MmioState,
     base: u64,
@@ -119,12 +126,12 @@ fn endpoint(
     offered: u64,
     in sizes: Slice[u8]
 ) -> Endpoint {
-    let mut cursors = ChunkSeq::new[u64]();
-    cursors.resize(sizes.len() / QUEUE_BYTES, 0);
+    let mut cursors = ChunkSeq::new[SplitCursor]();
+    cursors.resize(sizes.len() / QUEUE_BYTES, initial_cursor());
     Endpoint {
         device_id,
         cursors,
-        offered: MMIO_VIRTIO_F_VERSION_1 | offered,
+        offered: TRANSPORT_FEATURES | offered,
         bus: mmio_state_new(device_id, in sizes),
         base,
         capacity
@@ -167,11 +174,16 @@ fn notify(
     inout endpoint: Endpoint,
     inout backends: Backends,
     index: u32,
+    hint: u64,
     inout output: ChunkSeq[u8]
 ) -> bool eff [Ffi[KvmHost]] {
     if mmio_run_check(in endpoint.bus, index) != MMIO_OK {
         return false;
     }
+    let slot = widen_u64(index);
+    let mut cursor = endpoint.cursors.try_get(slot).unwrap_or(initial_cursor());
+    cursor.hint = hint;
+    endpoint.cursors.try_set(slot, cursor);
     if endpoint.device_id == VIRTIO_CONSOLE && index != TX {
         // No host input. Leave posted receive buffers pending.
         return true;
@@ -226,19 +238,21 @@ fn process(
         return true;
     }
     let queue = mmio_queue(in endpoint.bus, index);
-    let cursor = endpoint.cursors.try_get(widen_u64(index)).unwrap_or(0);
+    let mut cursor = endpoint.cursors.try_get(widen_u64(index)).unwrap_or(initial_cursor());
+    let event_idx = (mmio_negotiated(in endpoint.bus) & MMIO_F_EVENT_IDX) != 0;
     match transmit(
         endpoint.base,
         endpoint.capacity,
         queue,
         cursor,
+        event_idx,
         inout output,
         inout backends,
         kind
     ) {
         Option::Some((count, interrupt)) => {
-            let next = (cursor +% count) & VQ_INDEX_MASK;
-            endpoint.cursors.try_set(widen_u64(index), next);
+            cursor.used = (cursor.used +% count) & VQ_INDEX_MASK;
+            endpoint.cursors.try_set(widen_u64(index), cursor);
             mmio_run_done(
                 inout endpoint.bus,
                 count,
@@ -394,7 +408,12 @@ fn access(
         return true;
     }
     if action == MMIO_DO_NOTIFY {
-        return notify(inout endpoint, inout backends, wrapping_u32(value), inout output);
+        return notify(inout endpoint, inout backends, wrapping_u32(value), NO_HINT, inout output);
+    }
+    if action == MMIO_DO_NOTIFY_DATA {
+        let queue = wrapping_u32(value & VQ_INDEX_MASK);
+        let hint = (wrapping_shr_u64(value, NOTIFY_NEXT_SHIFT) & VQ_INDEX_MASK) +% 1;
+        return notify(inout endpoint, inout backends, queue, hint, inout output);
     }
     if action == MMIO_DO_ACTIVATE {
         let negotiated = mmio_negotiated(in endpoint.bus);
@@ -415,15 +434,13 @@ fn access(
             socket_reset(inout backends.socket, false);
         }
         for i in 0..endpoint.cursors.len() {
-            endpoint.cursors.try_set(i, 0);
+            endpoint.cursors.try_set(i, initial_cursor());
         }
-    } else if action == MMIO_DO_READY_OFF {
-        endpoint.cursors.try_set(widen_u64(index), 0);
+    } else if action == MMIO_DO_READY_OFF || action == MMIO_DO_QUEUE_RESET {
+        endpoint.cursors.try_set(widen_u64(index), initial_cursor());
+        return true;
     }
-    action == MMIO_OK
-        || action == MMIO_DO_RESET
-        || action == MMIO_DO_ACTIVATE
-        || action == MMIO_DO_READY_OFF
+    action == MMIO_OK || action == MMIO_DO_RESET || action == MMIO_DO_ACTIVATE
 }
 
 test {

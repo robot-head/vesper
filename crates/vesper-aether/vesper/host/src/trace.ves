@@ -13,11 +13,15 @@ pub copy enum Fixture {
     Pvh,
     Console,
     Tx,
+    TxEvents,
+    TxResetUnnegotiated,
+    TxHintUnnegotiated,
     Block,
     BlockAbsent,
     BlockMissingStatus,
     BlockTableWrite,
     Network,
+    NetworkHint,
     NetworkTxWritable,
     NetworkRxTable,
     SocketStream,
@@ -415,7 +419,7 @@ fn mmio_reply(in h: Driver, step: u32) -> bool eff [Ffi[KvmHost]] {
     match step {
         1 => data == 0xa5a5a5a574726976,
         2 => data == 0xa5a5a5a500000003,
-        4 => data == 0xa5a5a5a500000001,
+        4 => data == 0xa5a5a5a500000141,
         10 => data == 0xa5a5a5a50000000b,
         12 => data == 0xa5a5a5a50000000f,
         13 => data == 0xa5a5a5a500000080,
@@ -569,10 +573,86 @@ fn tx_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
             }
         ),
         18 => (0x44, MMIO_WRITE, 1),
-        19 | 20 | 24 => (0x50, MMIO_WRITE, 1),
+        19 => match h.fixture {
+            Fixture::TxResetUnnegotiated => (0xc0, MMIO_WRITE, 1),
+            Fixture::TxHintUnnegotiated => (0x50, MMIO_WRITE, 0x10001),
+            _ => (0x50, MMIO_WRITE, 1),
+        },
+        20 | 24 => (0x50, MMIO_WRITE, 1),
         21 | 23 | 25 => (0x60, MMIO_READ, MMIO_POISON),
         22 => (0x64, MMIO_WRITE, 1),
         _ => (0x70, MMIO_WRITE, 0),
+    };
+    put(h.area, 8, 6);
+    put(h.area, 32, 0xf0000000 +% offset);
+    put(h.area, 40, data);
+    put(h.area, 48, access);
+    (0, 0)
+}
+
+// Negotiate EVENT_IDX, NOTIFICATION_DATA and RING_RESET together.
+// There are two available chains. Bound the first kick at zero, then
+// advance to one twice, then two. Only crossing used_event (1) raises
+// an interrupt, including when the legacy flags request suppression.
+const EVENT_HALT: u32 = 31;
+const EVENT_POISON: u64 = 0xfeedface12340000;
+
+fn event_reply(in h: Driver, step: u32) -> bool eff [Ffi[KvmHost]] {
+    let data = word(h.area, 40);
+    let used = word(h.code, 0x5000);
+    let event = word(h.code, 0x5024);
+    match step {
+        1 => data == 0xa5a5a5a520000000,
+        15 => used == 0 && event == EVENT_POISON,
+        16 | 18 => used == 1 << 16 && event == EVENT_POISON +% 1,
+        17 | 23 | 24 => data == 0xa5a5a5a500000000,
+        19 => used == 2 << 16 && word(h.code, 0x5008) == 2 << 32 && event == EVENT_POISON +% 2,
+        20 => data == 0xa5a5a5a500000001,
+        25 => data == 0xa5a5a5a50000000f,
+        31 => used == 1 << 16 && event == EVENT_POISON +% 1,
+        _ => true,
+    }
+}
+
+fn event_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
+    if !event_reply(in h, step) {
+        return (-1, EIO);
+    }
+    if step == EVENT_HALT {
+        put(h.area, 8, 5);
+        return (0, 0);
+    }
+    if step == 0 || step == 25 {
+        tx_prepare(in h);
+        put(h.code, 0x4008, 1 << 32);
+        put(h.code, 0x5024, EVENT_POISON +% 0xffff);
+    } else if step == 18 {
+        put(h.code, 0x4000, 0x0002000000020001);
+    }
+    let (offset, access, data): (u64, u64, u64) = match step {
+        0 => (0x10, MMIO_READ, MMIO_POISON),
+        1 => (0x70, MMIO_WRITE, 1),
+        2 => (0x70, MMIO_WRITE, 3),
+        3 => (0x20, MMIO_WRITE, 0x20000000),
+        4 => (0x24, MMIO_WRITE, 1),
+        5 => (0x20, MMIO_WRITE, 0x141),
+        6 => (0x70, MMIO_WRITE, 11),
+        7 => (0x70, MMIO_WRITE, 15),
+        8 => (0x30, MMIO_WRITE, 1),
+        9 | 25 => (0x38, MMIO_WRITE, 4),
+        10 | 26 => (0x80, MMIO_WRITE, 0x3000),
+        11 | 27 => (0x90, MMIO_WRITE, 0x4000),
+        12 | 28 => (0xa0, MMIO_WRITE, 0x5000),
+        13 | 29 => (0x44, MMIO_WRITE, 1),
+        14 => (0x50, MMIO_WRITE, 1),
+        15 | 17 | 30 => (0x50, MMIO_WRITE, 0x10001),
+        16 | 19 => (0x60, MMIO_READ, MMIO_POISON),
+        18 => (0x50, MMIO_WRITE, 0x20001),
+        20 => (0x64, MMIO_WRITE, 1),
+        21 => (0xc0, MMIO_WRITE, 1),
+        22 => (0xc0, MMIO_READ, MMIO_POISON),
+        23 => (0x44, MMIO_READ, MMIO_POISON),
+        _ => (0x70, MMIO_READ, MMIO_POISON),
     };
     put(h.area, 8, 6);
     put(h.area, 32, 0xf0000000 +% offset);
@@ -719,6 +799,7 @@ fn disk_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
 // Poison after the payload checks that only the used length is copied.
 const PAIR_NOTIFY: u32 = 24;
 const PAIR_HALT: u32 = 30;
+const NETWORK_HINT_HALT: u32 = 26;
 
 fn network_prepare(in h: Driver) eff [Ffi[KvmHost]] {
     let ram = h.code;
@@ -796,6 +877,23 @@ fn network_reply(in h: Driver, step: u32) -> bool eff [Ffi[KvmHost]] {
 }
 
 fn network_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
+    // The first receive notification announces zero chains even though
+    // one is posted. TX must respect that bound until another RX kick.
+    if h.fixture == Fixture::NetworkHint {
+        if step == 25 {
+            if !network_reply(in h, PAIR_NOTIFY) || word(h.code, 0x18000) != 1 << 16 {
+                return (-1, EIO);
+            }
+            return pair_access(in h, step, false);
+        }
+        if step == NETWORK_HINT_HALT {
+            if !network_reply(in h, 25) {
+                return (-1, EIO);
+            }
+            put(h.area, 8, 5);
+            return (0, 0);
+        }
+    }
     if !network_reply(in h, step) {
         return (-1, EIO);
     }
@@ -829,7 +927,15 @@ fn pair_access(in h: Driver, step: u32, socket: bool) -> (i32, u32) eff [Ffi[Kvm
         4 => (0x70, MMIO_WRITE, 1),
         5 => (0x70, MMIO_WRITE, 3),
         6 => (0x24, MMIO_WRITE, 1),
-        7 => (0x20, MMIO_WRITE, 1),
+        7 => (
+            0x20,
+            MMIO_WRITE,
+            if h.fixture == Fixture::NetworkHint {
+                0x41
+            } else {
+                1
+            }
+        ),
         8 => (0x24, MMIO_WRITE, 0),
         9 => (0x20, MMIO_WRITE, if socket { 2 } else { 0x10028 }),
         10 => (0x70, MMIO_WRITE, 11),
@@ -844,6 +950,24 @@ fn pair_access(in h: Driver, step: u32, socket: bool) -> (i32, u32) eff [Ffi[Kvm
         20 => (0xa0, MMIO_WRITE, 0x18000),
         22 => (0x70, MMIO_WRITE, 15),
         23 => (0x50, MMIO_WRITE, 0),
+        24 => (
+            0x50,
+            MMIO_WRITE,
+            if h.fixture == Fixture::NetworkHint {
+                0x10001
+            } else {
+                1
+            }
+        ),
+        25 => (
+            0x50,
+            MMIO_WRITE,
+            if h.fixture == Fixture::NetworkHint {
+                0x10000
+            } else {
+                1
+            }
+        ),
         27 => (0x50, MMIO_WRITE, if socket { 1 } else { 0 }),
         28 => if socket {
             (0x30, MMIO_WRITE, 2)
@@ -962,7 +1086,7 @@ fn socket_reply(in h: Driver, step: u32, packet: bool) -> bool eff [Ffi[KvmHost]
         1 => data == 0xa5a5a5a500000013,
         2 => data == 0xa5a5a5a500000003,
         3 => data == 0xa5a5a5a500000000,
-        4 => data == 0xa5a5a5a500000002,
+        4 => data == 0xa5a5a5a520000002,
         24 => word(ram, 0x15000) == 0 && word(ram, 0x19000) == MMIO_POISON,
         25 =>
             word(ram, 0x15000) == 1 << 16
@@ -1107,15 +1231,20 @@ fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
     match h.fixture {
         Fixture::SocketStream | Fixture::SocketPacket | Fixture::SocketShortRx =>
             return socket_trace(in h, index -% IO_RUN),
-        Fixture::Network | Fixture::NetworkTxWritable | Fixture::NetworkRxTable =>
-            return network_trace(in h, index -% IO_RUN),
+        Fixture::Network
+        | Fixture::NetworkHint
+        | Fixture::NetworkTxWritable
+        | Fixture::NetworkRxTable => return network_trace(in h, index -% IO_RUN),
         Fixture::Block
         | Fixture::BlockAbsent
         | Fixture::BlockMissingStatus
         | Fixture::BlockTableWrite => return disk_trace(in h, index -% IO_RUN),
         Fixture::IrqNow | Fixture::IrqWindow | Fixture::IrqCleared | Fixture::IrqRefused =>
             return irq_trace(in h, index -% IO_RUN),
+        Fixture::TxEvents => return event_trace(in h, index -% IO_RUN),
         Fixture::Tx
+        | Fixture::TxResetUnnegotiated
+        | Fixture::TxHintUnnegotiated
         | Fixture::TxLoop
         | Fixture::TxAlias
         | Fixture::TxOverrun
@@ -1363,6 +1492,11 @@ pub fn save_devices(inout h.{ok, fixture, devices}: Driver, sink report: DeviceR
                 && report.block_bus.chains_completed == widen_u64(BLOCK_HALT -% BLOCK_NOTIFY)
                 && report.disk.try_read_u64_le(SECOND_SECTOR) == Option::Some(UNFLUSHED_WORD)
                 && report.flushed.try_read_u64_le(SECOND_SECTOR) == Option::Some(FLUSHED_WORD),
+        Fixture::NetworkHint =>
+            report.network.tx_frames == 1
+                && report.network.rx_frames == 1
+                && report.network_bus.notifications == 3
+                && report.network_bus.chains_completed == 2,
         Fixture::Network =>
             report.network.tx_frames == 2
                 && report.network.rx_frames == 2
@@ -1372,6 +1506,11 @@ pub fn save_devices(inout h.{ok, fixture, devices}: Driver, sink report: DeviceR
         Fixture::SocketPacket => report.vsock.messages_rx == 1 && report.vsock.messages_tx == 1,
         Fixture::SocketStream => report.vsock_bus.chains_completed == 8,
         Fixture::Tx => report.console_bus.chains_completed == 3,
+        Fixture::TxEvents =>
+            report.console_bus.chains_completed == 3
+                && report.console_bus.notifications == 5
+                && report.console_bus.interrupts == 1
+                && report.console_bus.interrupts_suppressed == 2,
         _ => true,
     };
     h.ok = h.ok && valid;
@@ -1395,6 +1534,7 @@ pub fn complete(in h: Driver, status: i64) -> bool {
         Fixture::ProbeOnly => h.calls == PROBE_CALLS && status == 0,
         Fixture::Guest => h.calls == HALT_RUN +% 1 && status == 0,
         Fixture::Pvh => h.calls == HALT_RUN +% 1 && status == 0,
+        Fixture::NetworkHint => h.calls == IO_RUN +% NETWORK_HINT_HALT && status == 0,
         Fixture::SocketStream | Fixture::SocketPacket | Fixture::Network =>
             h.calls == IO_RUN +% PAIR_HALT && status == 0 && h.output.try_get(0) == Option::None,
         Fixture::SocketShortRx | Fixture::NetworkTxWritable | Fixture::NetworkRxTable =>
@@ -1413,7 +1553,13 @@ pub fn complete(in h: Driver, status: i64) -> bool {
             h.calls == IO_RUN +% TX_HALT
                 && status == 0
                 && h.output.as_slice().eq(in "abcdec".as_bytes()),
-        Fixture::TxLoop
+        Fixture::TxEvents =>
+            h.calls == IO_RUN +% EVENT_HALT
+                && status == 0
+                && h.output.as_slice().eq(in "abcdeabc".as_bytes()),
+        Fixture::TxResetUnnegotiated
+        | Fixture::TxHintUnnegotiated
+        | Fixture::TxLoop
         | Fixture::TxAlias
         | Fixture::TxOverrun
         | Fixture::TxWritable
