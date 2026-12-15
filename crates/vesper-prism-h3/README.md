@@ -95,8 +95,44 @@ session. A positive length is a protected, unreliable packet. A successful
 zero length means the capsule fallback queued the data on the CONNECT
 stream. Both paths deliver `SessionDatagram` events. The receive queue
 holds up to 64 datagrams and 256 KiB between driver polls. Excess
-datagrams count toward the session's dropped total. The Rust-facing
-`Transport` adapter remains in use.
+datagrams count toward the session's dropped total.
+
+## Opt-in transport for existing applications
+
+Enable the Cargo feature `vesper-endpoint` to use
+`endpoint::VesperTransport` with the existing `ClientConnection`,
+`ServerConnection` and `prism::serve` APIs. The default remains
+`warp::WarpTransport`. The new adapter forwards the Rust trait calls to
+`@vesper/prism-h3-endpoint`. Vesper owns the protected packet path,
+stream storage, credit updates, loss recovery and QUIC DATAGRAM queue.
+The Rust wrapper pairs the handshake and endpoint handles, converts
+trait results and erases the keys on drop.
+
+1. Use `endpoint::binding` to encode transport parameters and exchange
+   the TLS messages over QUIC CRYPTO streams. The caller supplies the
+   Initial and Handshake packet transport, server certificate, signing key,
+   trusted root and verification time. Use ALPN `h3`.
+2. After the client sends Finished or the server verifies it, call
+   `VesperTransport::attach` with the handshake, the exact local parameter
+   bytes, the local and peer connection IDs and an `EndpointConfig`.
+   Include enough stream slots for the local advertised limits plus
+   outgoing streams. Keep one monotonic clock in nanoseconds.
+3. Supply each protected short-header packet to `receive`. Poll the
+   application once `ready()` reports confirmation. The server queues
+   HANDSHAKE_DONE and the client buffers authenticated stream data until
+   it sees that frame.
+4. Drain `send` into an MTU-sized buffer until it returns zero. Service
+   `timeout` at `deadline()` and drain again. Keep draining after an
+   application close to deliver CONNECTION_CLOSE.
+
+The tests in `tests/support/endpoint.rs` exchange the handshake messages
+directly, drop the first protected HANDSHAKE_DONE and then drive actual
+1-RTT packets. Run `cargo test -p vesper-prism-h3 --features vesper-endpoint`
+or select `:endpoint_warp_prism` and `:endpoint_warp_webtransport` under
+Bazel. These cases cover Prism routing, QPACK, WebTransport streams,
+session close, unreliable datagrams, STOP_SENDING and repeated reuse of
+bounded stream slots. The opt-in trait path currently uses fixed connection
+IDs. Use the Vesper packet API above for multi-address routing.
 
 ## Builds
 

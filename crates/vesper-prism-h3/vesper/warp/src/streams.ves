@@ -6,6 +6,7 @@ use @vesper/prism-h3::core::{
     FLUSH_STATUS_BLOCKED, FLUSH_STATUS_CLOSED, FLUSH_STATUS_OK, FLUSH_STATUS_RESET,
     FLUSH_STATUS_UNKNOWN
 };
+use @vesper/prism-h3::priority::MAX_URGENCY;
 use @vesper/prism-h3::int::{byte, min64, word};
 use @vesper/prism-h3::pool::{
     CMD_CLOSE, CMD_FINISH, CMD_RESET, CMD_SET_PRIORITY, CMD_STOP_SENDING, cmd_clear
@@ -196,8 +197,23 @@ pub fn warp_attach(
     local: PeerParams,
     slots: u64
 ) -> WarpTransport eff [Fail[WarpError], Fail[TransportParameterError]] {
-    if quic_tls_phase(in tls) != Phase::Confirmed
-        || tls.opened_stream
+    if quic_tls_phase(in tls) != Phase::Confirmed {
+        reject(WarpError::WrongProtocol);
+    }
+    let t = authenticated_streams(in tls, local, slots);
+    tls.opened_stream = true;
+    t
+}
+
+// A client can receive protected streams before HANDSHAKE_DONE. Only
+// expose them to the application once the connection is confirmed.
+pub fn authenticated_streams(
+    in tls: QuicTls,
+    local: PeerParams,
+    slots: u64
+) -> WarpTransport eff [Fail[WarpError], Fail[TransportParameterError]] {
+    if tls.opened_stream
+        || (tls.phase != Phase::Confirmed && (tls.server || tls.phase != Phase::TlsComplete))
         || !same(in tls.alpn.as_slice(), in H3_ALPN.as_bytes())
     {
         reject(WarpError::WrongProtocol);
@@ -213,7 +229,6 @@ pub fn warp_attach(
     };
     let mut t = transport(tls.server, local, peer, slots);
     t.peer_datagram = p.max_datagram_frame_size;
-    tls.opened_stream = true;
     t
 }
 
@@ -717,12 +732,56 @@ pub fn warp_finish(inout t: WarpTransport, id: u64) {
     }
 }
 
+pub fn warp_known(in t: WarpTransport, id: u64, receive: bool) -> bool {
+    if is_uni(id) && ours(in t, id) == receive {
+        return false;
+    }
+    match t.streams.try_get(find(in t, id)) {
+        Option::Some(s) => !s.retired,
+        Option::None => false,
+    }
+}
+
+pub fn warp_finish_checked(inout t: WarpTransport, id: u64) eff [Fail[TransportError]] {
+    if !warp_known(in t, id, false) {
+        Fail::raise(TransportError::UnknownStream);
+    }
+    match t.streams.try_get(find(in t, id)) {
+        Option::Some(s) => match s.stop {
+            Option::Some(code) => Fail::raise(TransportError::Reset(code)),
+            Option::None => warp_finish(inout t, id),
+        },
+        Option::None => Fail::raise(TransportError::UnknownStream),
+    }
+}
+
+pub fn warp_reset(inout t: WarpTransport, id: u64, code: u64) {
+    let i = find(in t, id);
+    stop(inout t, i, code);
+}
+
+pub fn warp_stop(inout t: WarpTransport, id: u64, code: u64) {
+    t.control.push(FrameW::StopSending { stream_id: id, error_code: code });
+}
+
+pub fn warp_priority(inout t: WarpTransport, id: u64, urgency: u8, incremental: bool) {
+    let i = find(in t, id);
+    match t.streams.try_get(i) {
+        Option::Some(v) => {
+            let mut s = v;
+            s.urgency = wrapping_u8(min64(widen_u64(urgency), MAX_URGENCY));
+            s.incremental = incremental;
+            t.streams.try_set(i, s);
+        },
+        Option::None => {},
+    }
+}
+
 pub fn commands(inout t: WarpTransport, inout c: ConnCore) {
     for k in 0..c.cmd.kinds.len() {
         let tag = word(in c.cmd.kinds.as_slice(), k);
         let id = word(in c.cmd.a.as_slice(), k);
         let b = word(in c.cmd.b.as_slice(), k);
-        let i = find(in t, id);
         if tag == CMD_FINISH {
             warp_finish(inout t, id);
         } else if tag == CMD_CLOSE && t.closed == Option::None {
@@ -734,19 +793,11 @@ pub fn commands(inout t: WarpTransport, inout c: ConnCore) {
                 reason: Sp { start: 0, len: 0 }
             });
         } else if tag == CMD_RESET {
-            stop(inout t, i, b);
+            warp_reset(inout t, id, b);
         } else if tag == CMD_STOP_SENDING {
-            t.control.push(FrameW::StopSending { stream_id: id, error_code: b });
+            warp_stop(inout t, id, b);
         } else if tag == CMD_SET_PRIORITY {
-            match t.streams.try_get(i) {
-                Option::Some(v) => {
-                    let mut s = v;
-                    s.urgency = wrapping_u8(b);
-                    s.incremental = b >> PRIORITY_SHIFT != 0;
-                    t.streams.try_set(i, s);
-                },
-                Option::None => {},
-            }
+            warp_priority(inout t, id, wrapping_u8(b), b >> PRIORITY_SHIFT != 0);
         }
     }
     cmd_clear(inout c.cmd);

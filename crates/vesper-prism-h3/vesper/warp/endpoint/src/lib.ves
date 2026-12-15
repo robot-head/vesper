@@ -1,0 +1,380 @@
+// @export abi 4 options
+// A single HTTP/3 Transport for applications that keep their own HTTP
+// client or service object. Warp owns the stream rings, packet numbers,
+// keys, recovery and flow control together until endpoint_dispose.
+pub use @vesper/warp-tls::{
+    QuicTls, ServerSignature, server_chain_new, server_chain_add, quic_tls_client,
+    quic_tls_client_with_cipher, quic_tls_server, quic_tls_server_with_chain, quic_tls_server_hello,
+    quic_tls_verified_server_flight, quic_tls_client_finished, quic_tls_close
+};
+use @vesper/warp-tls::{
+    ConnectionPhase, HandshakeError, Phase, quic_tls_one_rtt, mux_capacity, mux_send, mux_connected,
+    mux_close, mux_offer, mux_open, mux_datagram, mux_handshake_done
+};
+pub use @vesper/warp-tls::params::{params_default, params_encode};
+use @vesper/warp-tls::update::{OneRtt, close};
+use @vesper/warp-tls::params::{TransportParameterError, params_decode};
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::datagram::TYPE_LEN;
+use @vesper/warp::{AckErr, FrameErr, HdrErr, TimeoutOut};
+use @vesper/warp-crypto::WcErr;
+use @vesper/crypto::CryptoError;
+use @vesper/prism-h3::int::min64;
+use @vesper/prism-h3::core::{
+    FLUSH_STATUS_OK, FLUSH_STATUS_BLOCKED, FLUSH_STATUS_RESET, FLUSH_STATUS_CLOSED
+};
+use @vesper/prism-h3::TransportError;
+use @vesper/prism-h3-warp::{
+    local_credit, packet_io_new, packet_io_pending, packet_confirm, packet_idle, packet_deadline,
+    packet_timeout
+};
+use @vesper/prism-h3-warp::protected::PacketIo;
+use @vesper/prism-h3-warp::streams::{
+    WarpTransport, WarpError, authenticated_streams, warp_open, warp_accept, warp_control,
+    warp_read, warp_write, warp_finish_checked, warp_receive, warp_known, warp_reset, warp_stop,
+    warp_priority
+};
+
+const NS_PER_MS: u64 = 1000000;
+
+pub copy struct EndpointConfig {
+    slots: u64,
+    history: u64,
+    mtu: u64,
+    initial_rtt_ns: u64,
+    retire_window_ns: u64,
+    key_id: u64
+}
+
+pub struct Endpoint {
+    confirmed: bool,
+    io: PacketIo,
+    keys: OneRtt,
+    streams: WarpTransport,
+    now_ns: u64,
+    datagram: ChunkSeq[u8],
+    queued: bool,
+    incoming: u64
+}
+
+// A server accepts only after client Finished. The client can ACK and
+// buffer server streams while still waiting for HANDSHAKE_DONE.
+pub fn endpoint_attach(
+    inout state: QuicTls,
+    in local: Slice[u8],
+    in source: Slice[u8],
+    in destination: Slice[u8],
+    config: EndpointConfig,
+    now_ns: u64
+) -> Endpoint eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HandshakeError],
+    Fail[TransportParameterError],
+    Fail[RecoveryError],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[WarpError]
+] {
+    let p = params_decode(in local, state.server);
+    let mut streams = authenticated_streams(in state, local_credit(p), config.slots);
+    streams.local_datagram = p.max_datagram_frame_size;
+    let delay = p.max_ack_delay_ms *% NS_PER_MS;
+    let exp = wrapping_u8(p.ack_delay_exponent);
+    let mut io = if state.phase == Phase::Confirmed {
+        state.opened_stream = true;
+        packet_io_new(
+            in state,
+            in source,
+            in destination,
+            config.mtu,
+            delay,
+            exp,
+            config.initial_rtt_ns,
+            config.history
+        )
+    } else {
+        packet_io_pending(
+            in state,
+            in source,
+            in destination,
+            config.mtu,
+            delay,
+            exp,
+            config.initial_rtt_ns,
+            config.history
+        )
+    };
+    if !packet_idle(inout io, in state, in local, now_ns)
+        || (state.server && !mux_handshake_done(inout io.path, in state))
+    {
+        Fail::raise(WarpError::InvalidBudget);
+    }
+    let keys = quic_tls_one_rtt(inout state, config.key_id, config.retire_window_ns);
+    Endpoint {
+        confirmed: state.phase == Phase::Confirmed,
+        streams,
+        io,
+        keys,
+        now_ns,
+        datagram: ChunkSeq::new[u8](),
+        queued: false,
+        incoming: 0
+    }
+}
+
+pub fn endpoint_dispose(inout e: Endpoint) eff [Ffi[Crypto]] {
+    e.confirmed = false;
+    close(inout e.keys);
+}
+
+pub fn endpoint_ready(in e: Endpoint) -> bool {
+    e.confirmed
+        && e.streams.closed == Option::None
+        && e.io.path.life.phase == ConnectionPhase::Connected
+}
+
+pub fn endpoint_receive(
+    inout e.{confirmed, now_ns, streams, io, keys}: Endpoint,
+    inout tls: QuicTls,
+    inout packet: Slice[u8],
+    now_ns: u64
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HandshakeError],
+    Fail[SpaceError],
+    Fail[RecoveryError],
+    Fail[FrameErr],
+    Fail[WarpError]
+] {
+    e.now_ns = now_ns;
+    let opened = if !e.confirmed {
+        packet_confirm(inout e.io, inout e.keys, inout tls, inout packet, now_ns)
+    } else {
+        mux_open(inout e.io.path, inout e.keys, inout packet, in e.io.source.as_slice(), now_ns)
+    };
+    if tls.phase == Phase::Confirmed {
+        tls.opened_stream = true;
+        e.confirmed = true;
+    }
+    let end = opened.header_len +% opened.payload_len;
+    match warp_receive(inout e.streams, in packet[opened.header_len..end]) {
+        Result::Ok(_) => {},
+        Result::Err(err) => Fail::raise(err),
+    }
+}
+
+pub fn endpoint_deadline(in e: Endpoint) -> u64 {
+    packet_deadline(in e.io)
+}
+
+pub fn endpoint_timeout(inout e: Endpoint, now_ns: u64) -> TimeoutOut eff [Fail[RecoveryError]] {
+    e.now_ns = now_ns;
+    packet_timeout(inout e.io, inout e.keys, now_ns)
+}
+
+fn enqueue(inout e: Endpoint, n: u64) eff [Fail[FrameErr]] {
+    if n != 0 && !mux_offer(inout e.io.path, in e.io.frames[0..n]) {
+        Fail::raise(FrameErr::Encode);
+    }
+}
+
+pub fn endpoint_send(
+    inout e: Endpoint,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[RecoveryError]
+] {
+    e.now_ns = now_ns;
+    if mux_connected(inout e.io.path, now_ns) && endpoint_ready(in e) {
+        let cap = mux_capacity(in e.io.path);
+        if cap > 0 {
+            let n = warp_control(inout e.streams, inout e.io.frames[0..cap]);
+            enqueue(inout e, n);
+        }
+    }
+    let n = mux_send(
+        inout e.io.path,
+        inout e.keys,
+        in e.io.destination.as_slice(),
+        e.io.exponent,
+        now_ns,
+        inout dst
+    );
+    if n != 0 || !e.queued || !endpoint_ready(in e) {
+        return n;
+    }
+    let sent = mux_datagram(
+        inout e.io.path,
+        inout e.keys,
+        in e.io.destination.as_slice(),
+        e.streams.peer_datagram,
+        in e.datagram.as_slice(),
+        now_ns,
+        inout dst
+    );
+    if sent != 0 {
+        e.datagram.clear();
+        e.queued = false;
+    }
+    sent
+}
+
+fn require_ready(in e: Endpoint) eff [Fail[TransportError]] {
+    if e.streams.closed != Option::None || e.io.path.life.phase != ConnectionPhase::Connected {
+        Fail::raise(TransportError::Closed);
+    }
+    if !e.confirmed {
+        Fail::raise(TransportError::NotReady);
+    }
+}
+
+pub fn endpoint_open(inout e: Endpoint, uni: bool) -> u64 eff [Fail[TransportError]] {
+    require_ready(in e);
+    match warp_open(inout e.streams, uni) {
+        Result::Ok(id) => id,
+        Result::Err(err) => Fail::raise(err),
+    }
+}
+
+pub fn endpoint_accept(inout e: Endpoint) -> Option[u64] {
+    if !endpoint_ready(in e) {
+        return Option::None;
+    }
+    warp_accept(inout e.streams)
+}
+
+pub fn endpoint_write(
+    inout e: Endpoint,
+    id: u64,
+    in data: Slice[u8]
+) -> u64 eff [Fail[TransportError]] {
+    require_ready(in e);
+    let cap = mux_capacity(in e.io.path);
+    let w = warp_write(inout e.streams, id, in data, inout e.io.frames[0..cap]);
+    if w.status == FLUSH_STATUS_BLOCKED {
+        return 0;
+    }
+    if w.status == FLUSH_STATUS_RESET {
+        Fail::raise(TransportError::Reset(w.code));
+    }
+    if w.status == FLUSH_STATUS_CLOSED {
+        Fail::raise(TransportError::Closed);
+    }
+    if w.status != FLUSH_STATUS_OK {
+        Fail::raise(TransportError::UnknownStream);
+    }
+    let ok = handle Fail[FrameErr] in {
+        enqueue(inout e, w.used);
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    if !ok {
+        Fail::raise(TransportError::Closed);
+    }
+    w.len
+}
+
+pub fn endpoint_finish(inout e: Endpoint, id: u64) eff [Fail[TransportError]] {
+    require_ready(in e);
+    warp_finish_checked(inout e.streams, id);
+}
+
+pub copy struct ReadOutcome {
+    len: u64,
+    fin: bool
+}
+
+pub fn endpoint_read(
+    inout e: Endpoint,
+    id: u64,
+    inout dst: Slice[u8]
+) -> ReadOutcome eff [Fail[TransportError]] {
+    require_ready(in e);
+    if !warp_known(in e.streams, id, true) {
+        Fail::raise(TransportError::UnknownStream);
+    }
+    let r = warp_read(inout e.streams, id, inout dst);
+    match r.reset {
+        Option::None => ReadOutcome { len: r.len, fin: r.fin },
+        Option::Some(code) => Fail::raise(TransportError::Reset(code)),
+    }
+}
+
+pub fn endpoint_reset(inout e: Endpoint, id: u64, code: u64) {
+    if endpoint_ready(in e) && warp_known(in e.streams, id, false) {
+        warp_reset(inout e.streams, id, code);
+    }
+}
+
+pub fn endpoint_stop(inout e: Endpoint, id: u64, code: u64) {
+    if endpoint_ready(in e) && warp_known(in e.streams, id, true) {
+        warp_stop(inout e.streams, id, code);
+    }
+}
+
+pub fn endpoint_priority(inout e: Endpoint, id: u64, urgency: u8, incremental: bool) {
+    warp_priority(inout e.streams, id, urgency, incremental);
+}
+
+pub fn endpoint_close(inout e.{now_ns, io, streams}: Endpoint, code: u64) eff [Fail[FrameErr]] {
+    if mux_close(inout e.io.path, true, code, 0, in "".as_bytes(), e.now_ns) {
+        e.streams.closed = Option::Some(code);
+    }
+}
+
+pub fn endpoint_max_datagram(in e: Endpoint) -> Option[u64] {
+    let limit = min64(e.io.path.limit, e.streams.peer_datagram);
+    if !endpoint_ready(in e) || limit < TYPE_LEN || e.streams.local_datagram == 0 {
+        return Option::None;
+    }
+    Option::Some(limit -% TYPE_LEN)
+}
+
+// One outbound unreliable payload waits behind any reliable packet.
+// Empty datagrams are valid, so length cannot signal queue occupancy.
+pub fn endpoint_queue(inout e: Endpoint, in data: Slice[u8]) eff [Fail[TransportError]] {
+    require_ready(in e);
+    let max = match endpoint_max_datagram(in e) {
+        Option::Some(limit) => limit,
+        Option::None => Fail::raise(TransportError::Unsupported),
+    };
+    if data.len() > max {
+        Fail::raise(TransportError::H3TooLarge);
+    }
+    if e.queued {
+        Fail::raise(TransportError::NotReady);
+    }
+    e.datagram.extend(in data);
+    e.queued = true;
+}
+
+pub fn endpoint_take(inout e: Endpoint, inout dst: ChunkSeq[u8]) -> bool {
+    if !endpoint_ready(in e) {
+        return false;
+    }
+    let span = match e.streams.datagrams.try_get(e.incoming) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    dst.extend(in e.streams.contents[span.start..span.start +% span.len]);
+    e.incoming = e.incoming +% 1;
+    if e.incoming == e.streams.datagrams.len() {
+        e.streams.datagrams.clear();
+        e.streams.contents.clear();
+        e.incoming = 0;
+    }
+    true
+}
