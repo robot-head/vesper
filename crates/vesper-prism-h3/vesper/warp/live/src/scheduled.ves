@@ -1,0 +1,447 @@
+// Shared end-to-end harness. All four DMA queues use real mappings,
+// with replay_forward playing the kernel in place of a live NIC.
+use self::{
+    LinkError, parameters, CLIENT_ID, SERVER_ID, ORIGINAL_ID, HOST, ALPN, MTU, HISTORY,
+    INITIAL_RTT_NS, MAX_POLLS, STREAM_SLOTS, RETIRE_NS, STEP_NS, NOW_SECS
+};
+use @vesper/crypto::{CryptoError, zeros};
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-crypto::{Cipher, WcErr};
+use @vesper/warp-tls::{
+    QuicTls, BufferError, HandshakeError, ServerSignature, server_chain_new, server_chain_add,
+    quic_tls_client, quic_tls_close
+};
+use @vesper/warp-tls::channel::{
+    Channel, Progress, ChannelError, channel_new, channel_listen, channel_receive, channel_accept,
+    channel_verify, channel_dispose
+};
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::params::TransportParameterError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::wire::WireError;
+use @vesper/prism-h3::TransportError;
+use @vesper/prism-h3-warp::streams::WarpError;
+use @vesper/prism-h3-endpoint::{
+    Endpoint, EndpointConfig, scheduled_attach, scheduled_receive, endpoint_ready, endpoint_queue,
+    endpoint_take, endpoint_dispose
+};
+use @vesper/prism-h3-linux::{
+    Pending, pending_new, prepare_handshake, prepare_packet, flush_udp, flush_xdp, poll_udp,
+    poll_xdp
+};
+use @vesper/warp-udp::{DatagramError, BoundSocket, udp_descriptor, udp_local, udp_same_peer};
+use @vesper/warp-xdp::{Socket, ENTRIES, xdp_fill, xdp_close, xdp_send, xdp_replay_socket};
+use @vesper/warp-xdp::queue::replay_forward;
+
+const CLIENT_V4: Str = "CLIENT\x11\x51\x7f\x00\x00\x01";
+const SERVER_V4: Str = "SERVER\x01\x7b\x7f\x00\x00\x01";
+const CLIENT_V6: Str = "CLIENT\x11\x51\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01";
+const SERVER_V6: Str = "SERVER\x01\x7b\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01";
+const BACKLOG: Str = "busy";
+const CLOCK_START: u64 = 1;
+
+pub fn open_replay() -> Socket eff [Ffi[XdpSys], Ffi[Atomic], Fail[LinkError]] {
+    let mut s = match xdp_replay_socket() {
+        Option::Some(mapped) => mapped,
+        Option::None => Fail::raise(LinkError::MissingFlight),
+    };
+    // One TX slot forces backpressure. Other frames remain on the fill ring.
+    for _ in 1..widen_u64(ENTRIES) {
+        if !xdp_fill(inout s) {
+            xdp_close(sink s);
+            Fail::raise(LinkError::MissingFlight);
+        }
+    }
+    s
+}
+
+pub fn close_replay(sink socket: Socket) eff [Ffi[XdpSys]] {
+    xdp_close(sink socket);
+}
+
+struct Peer {
+    channel: Channel,
+    tls: QuicTls,
+    pending: Pending,
+    address: ChunkSeq[u8],
+    replay: bool,
+    buffer: ChunkSeq[u8]
+}
+
+fn address(in ip: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in ip.as_bytes());
+    bytes
+}
+
+fn verified(ok: bool) eff [Fail[LinkError]] {
+    if !ok {
+        Fail::raise(LinkError::InvalidPacket);
+    }
+}
+
+fn transfer(
+    inout a: Peer,
+    inout b: Peer,
+    in left: BoundSocket,
+    in right: BoundSocket,
+    inout tx: Socket,
+    inout rx: Socket,
+    busy: bool
+) -> u64 eff [Ffi[XdpSys], Ffi[Atomic], Ffi[WarpUdp], Fail[DatagramError], Fail[LinkError]] {
+    let packet = a.pending.packet;
+    if !a.replay {
+        verified(flush_udp(
+            inout a.pending,
+            packet.path,
+            in left,
+            udp_local(udp_descriptor(in right))
+        ));
+        let data = match poll_udp(in right, inout b.buffer.as_slice_mut()) {
+            Option::Some(data) => data,
+            Option::None => Fail::raise(LinkError::MissingFlight),
+        };
+        verified(
+            udp_same_peer(data.peer, udp_local(udp_descriptor(in left))) && data.size == packet.len
+        );
+        return data.size;
+    }
+    let mut peer = zeros(a.address.as_slice().len());
+    if busy {
+        verified(xdp_send(
+            inout tx,
+            in a.address.as_slice(),
+            in b.address.as_slice(),
+            in BACKLOG.as_bytes()
+        ));
+        verified(
+            !flush_xdp(
+                inout a.pending,
+                packet.path,
+                inout tx,
+                in a.address.as_slice(),
+                in b.address.as_slice()
+            )
+        );
+        verified(a.pending.packet.len == packet.len && replay_forward(in tx, in rx));
+        let n = poll_xdp(
+            inout rx,
+            in b.address.as_slice(),
+            inout peer.as_slice_mut(),
+            inout b.buffer.as_slice_mut()
+        );
+        verified(b.buffer[0..n].eq(in BACKLOG.as_bytes()));
+    }
+    verified(flush_xdp(
+        inout a.pending,
+        packet.path,
+        inout tx,
+        in a.address.as_slice(),
+        in b.address.as_slice()
+    ));
+    verified(replay_forward(in tx, in rx));
+    let n = poll_xdp(
+        inout rx,
+        in b.address.as_slice(),
+        inout peer.as_slice_mut(),
+        inout b.buffer.as_slice_mut()
+    );
+    verified(n == packet.len && peer.as_slice().eq(in a.address.as_slice()));
+    n
+}
+
+fn flight(
+    inout a: Peer,
+    inout b: Peer,
+    in left: BoundSocket,
+    in right: BoundSocket,
+    inout tx: Socket,
+    inout rx: Socket,
+    inout now: u64,
+    expected: Progress
+) eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[LinkError]
+] {
+    for _ in 0..MAX_POLLS {
+        let p = prepare_handshake(inout a.pending, inout a.channel, in a.tls, now);
+        if p.len == 0 {
+            break;
+        }
+        let n = transfer(
+            inout a,
+            inout b,
+            in left,
+            in right,
+            inout tx,
+            inout rx,
+            now == CLOCK_START
+        );
+        now = now +% STEP_NS;
+        let end = channel_receive(inout b.channel, inout b.tls, inout b.buffer[0..n], now);
+        verified(end == n);
+        if b.channel.progress == expected {
+            return;
+        }
+    }
+    Fail::raise(LinkError::MissingFlight);
+}
+
+fn drain(
+    inout a: Peer,
+    inout b: Peer,
+    in left: BoundSocket,
+    in right: BoundSocket,
+    inout tx: Socket,
+    inout rx: Socket,
+    inout sender: Endpoint,
+    inout receiver: Endpoint,
+    inout now: u64
+) eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[LinkError]
+] {
+    for _ in 0..MAX_POLLS {
+        let p = prepare_packet(inout a.pending, inout a.channel, inout sender, in a.tls, now);
+        if p.len == 0 {
+            return;
+        }
+        let n = transfer(inout a, inout b, in left, in right, inout tx, inout rx, false);
+        now = now +% STEP_NS;
+        scheduled_receive(inout b.channel, inout receiver, inout b.tls, inout b.buffer[0..n], now);
+    }
+    Fail::raise(LinkError::PollLimit);
+}
+
+pub fn scheduled(
+    in client: BoundSocket,
+    in server: BoundSocket,
+    inout left: Socket,
+    inout right: Socket,
+    replay: bool,
+    in certificate: Slice[u8],
+    in key: Slice[u8],
+    in root: Slice[u8]
+) -> bool eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportParameterError],
+    Fail[TransportError],
+    Fail[LinkError]
+] {
+    let v6 = udp_local(udp_descriptor(in client)).ipv6;
+    let mut now = CLOCK_START;
+    let cparams = parameters(false, in CLIENT_ID.as_bytes(), in ORIGINAL_ID.as_bytes());
+    let sparams = parameters(true, in SERVER_ID.as_bytes(), in ORIGINAL_ID.as_bytes());
+    let mut hello = ChunkSeq::new[u8]();
+    let ctls = quic_tls_client(
+        in HOST.as_bytes(),
+        in ALPN.as_bytes(),
+        in cparams.as_slice(),
+        inout hello
+    );
+    let stls = channel_listen(Cipher::Aes128Gcm);
+    let mut a = Peer {
+        channel: channel_new(
+            in ctls,
+            in ORIGINAL_ID.as_bytes(),
+            in CLIENT_ID.as_bytes(),
+            MTU,
+            INITIAL_RTT_NS,
+            HISTORY
+        ),
+        tls: ctls,
+        address: if v6 {
+            address(in CLIENT_V6)
+        } else {
+            address(in CLIENT_V4)
+        },
+        pending: pending_new(MTU),
+        replay,
+        buffer: zeros(MTU)
+    };
+    let mut b = Peer {
+        channel: channel_new(
+            in stls,
+            in ORIGINAL_ID.as_bytes(),
+            in SERVER_ID.as_bytes(),
+            MTU,
+            INITIAL_RTT_NS,
+            HISTORY
+        ),
+        tls: stls,
+        address: if v6 {
+            address(in SERVER_V6)
+        } else {
+            address(in SERVER_V4)
+        },
+        pending: pending_new(MTU),
+        replay,
+        buffer: zeros(MTU)
+    };
+    match poll_udp(in server, inout b.buffer.as_slice_mut()) {
+        Option::Some(_) => Fail::raise(LinkError::InvalidPacket),
+        Option::None => {},
+    }
+    flight(
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout now,
+        Progress::AcceptClient
+    );
+    let mut chain = server_chain_new();
+    verified(server_chain_add(inout chain, in certificate));
+    channel_accept(
+        inout b.channel,
+        inout b.tls,
+        in ALPN.as_bytes(),
+        in sparams.as_slice(),
+        in chain,
+        ServerSignature::EcdsaP256,
+        in key
+    );
+    flight(
+        inout b,
+        inout a,
+        in server,
+        in client,
+        inout right,
+        inout left,
+        inout now,
+        Progress::VerifyServer
+    );
+    channel_verify(inout a.channel, inout a.tls, in root, NOW_SECS);
+    flight(
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout now,
+        Progress::ChannelDone
+    );
+    let cfg = EndpointConfig {
+        slots: STREAM_SLOTS,
+        history: HISTORY,
+        mtu: MTU,
+        initial_rtt_ns: INITIAL_RTT_NS,
+        retire_window_ns: RETIRE_NS,
+        key_id: 1
+    };
+    let mut c = scheduled_attach(in a.channel, inout a.tls, in cparams.as_slice(), cfg, now);
+    let mut s = scheduled_attach(in b.channel, inout b.tls, in sparams.as_slice(), cfg, now);
+    drain(
+        inout b,
+        inout a,
+        in server,
+        in client,
+        inout right,
+        inout left,
+        inout s,
+        inout c,
+        inout now
+    );
+    verified(endpoint_ready(in c) && endpoint_ready(in s));
+    let mut sent = zeros(MTU);
+    let mut received = ChunkSeq::new[u8]();
+    // More than one full rotation including both RX and TX on each side.
+    for i in 1..widen_u64(ENTRIES) +% 1 {
+        sent.try_set(0, wrapping_u8(i));
+        endpoint_queue(inout c, in sent[0..i]);
+        drain(
+            inout a,
+            inout b,
+            in client,
+            in server,
+            inout left,
+            inout right,
+            inout c,
+            inout s,
+            inout now
+        );
+        received.clear();
+        verified(endpoint_take(inout s, inout received) && received.as_slice().eq(in sent[0..i]));
+        endpoint_queue(inout s, in received.as_slice());
+        drain(
+            inout b,
+            inout a,
+            in server,
+            in client,
+            inout right,
+            inout left,
+            inout s,
+            inout c,
+            inout now
+        );
+        received.clear();
+        verified(endpoint_take(inout c, inout received) && received.as_slice().eq(in sent[0..i]));
+    }
+    endpoint_dispose(inout c);
+    endpoint_dispose(inout s);
+    channel_dispose(inout a.channel);
+    channel_dispose(inout b.channel);
+    quic_tls_close(inout a.tls);
+    quic_tls_close(inout b.tls);
+    true
+}

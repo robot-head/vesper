@@ -199,6 +199,36 @@ remains available after termination. The differential suite compares
 stream events and six concurrent HTTP echoes under 5% packet loss with
 Warp, then checks the HTTP/3 close code for a duplicate control stream.
 
+### Linux packet I/O
+
+`@vesper/prism-h3-linux` connects the scheduler to either a nonblocking
+`@vesper/warp-udp` socket or `@vesper/warp-xdp` queues. The caller owns
+the readiness loop, clock and mapping from path IDs to addresses.
+
+1. Allocate one `pending_new(mtu)` per connection. Call `prepare_handshake`
+   before attaching the endpoint and `prepare_packet` afterwards. A zero
+   length means no work. For a packet, select the returned path and call
+   `flush_udp` or `flush_xdp` with the corresponding address pair.
+2. A false result retains the sealed packet. Retry after write readiness
+   or a TX completion. The recovery timer starts at sealing. Call
+   `discard` if the pending packet becomes stale, including when entering
+   draining. For AF_XDP reserve RX buffers with `xdp_fill` and leave space
+   for TX. After a batch call `xdp_wake`. Retry a failed wake without
+   resubmitting the packet. `flush_xdp` recycles completed frames.
+3. Drain reads with `poll_udp` (none means would block) or `poll_xdp`
+   (zero indicates empty or discarded). Check the source address and
+   dispatch by CID before passing a complete, nonempty datagram to
+   `channel_receive`, `channel_receive_client` or `scheduled_receive_from`.
+   Continue driving scheduler deadlines while waiting for I/O.
+
+The Linux `:live_differential` test runs both IP families over loopback
+UDP and separately over mapped AF_XDP replay sockets. Both paths carry
+a certificate-verified handshake and 64 protected datagram echoes. The
+mapped case starts with TX blocked and wraps the ring indices. It uses
+anonymous mappings and emulates the NIC side of the four queues.
+
+### Resumption
+
 For resumption, keep the server's `issue_ticket` result in a cache keyed
 by `SessionTicket::identity`. On the client, call `take_ticket` when
 `ticket_ready()` is true. Use `resume_client` for the next connection

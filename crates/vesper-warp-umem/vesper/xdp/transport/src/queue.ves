@@ -1,6 +1,6 @@
 // SPSC ring operations on a borrowed mmap. The socket owner decides
 // which UMEM chunks are free, and when a driver wakeup is required.
-use self::{XdpRing, FRAME_SIZE, ENTRIES, ACQUIRE, RELEASE};
+use self::{Socket, REPLAY_FD, XdpRing, FRAME_SIZE, ENTRIES, ACQUIRE, RELEASE};
 use @vesper/warp-xdp-codec::{
     ADDRESS_STRIDE, DESCRIPTOR_BYTES, LENGTH_OFFSET, ring_bytes, xdp_slot, xdp_transmit, xdp_receive
 };
@@ -198,8 +198,75 @@ fn equal(in data: Slice[u8], in expected: Slice[u8]) -> bool {
     true
 }
 
+pub fn replay_layout() -> Layout {
+    Layout { head: TEST_HEAD, tail: TEST_TAIL, flags: TEST_FLAGS, slots: TEST_SLOTS }
+}
+
+// Simulate one NIC transfer across two anonymous queue sets. Take all
+// four slots before publishing any counter to preserve backpressure.
+pub fn replay_forward(in source: Socket, in target: Socket) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
+    if source.fd != REPLAY_FD || target.fd != REPLAY_FD {
+        return false;
+    }
+    let tx = match cursor(in source.tx, source.tx_layout, DESCRIPTOR_BYTES, false) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let done = match cursor(
+        in source.completion_ring,
+        source.completion_layout,
+        ADDRESS_STRIDE,
+        true
+    ) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let free = match cursor(in target.fill_ring, target.fill_layout, ADDRESS_STRIDE, false) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let rx = match cursor(in target.rx, target.rx_layout, DESCRIPTOR_BYTES, true) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let mut desc = ChunkSeq::new[u8]();
+    desc.resize(DESCRIPTOR_BYTES, 0);
+    XdpSys::bcopy(tx.slot, inout desc.as_slice_mut());
+    let from = desc.as_slice().try_read_u64_le(0).unwrap_or(NONE);
+    let n = widen_u64(desc.as_slice().try_read_u32_le(LENGTH_OFFSET).unwrap_or(0));
+    let mut addr = ChunkSeq::new[u8]();
+    addr.resize(ADDRESS_STRIDE, 0);
+    XdpSys::bcopy(free.slot, inout addr.as_slice_mut());
+    let to = addr.as_slice().try_read_u64_le(0).unwrap_or(NONE);
+    let size = widen_u64(FRAME_SIZE);
+    if n == 0
+        || n > size
+        || from >= source.memory.length
+        || to >= target.memory.length
+        || n > source.memory.length -% from
+        || n > target.memory.length -% to
+        || (from & (size -% 1)) != 0
+        || (to & (size -% 1)) != 0
+    {
+        return false;
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(n, 0);
+    XdpSys::bcopy(source.memory.address +% from, inout bytes.as_slice_mut());
+    let _ = XdpSys::memcpy(target.memory.address +% to, in bytes.as_slice());
+    set_address(inout desc.as_slice_mut(), to);
+    let _ = XdpSys::memcpy(rx.slot, in desc.as_slice());
+    set_address(inout addr.as_slice_mut(), from);
+    let _ = XdpSys::memcpy(done.slot, in addr.as_slice());
+    Atomic::store(tx.counter, tx.next, RELEASE);
+    Atomic::store(free.counter, free.next, RELEASE);
+    Atomic::store(rx.counter, rx.next, RELEASE);
+    Atomic::store(done.counter, done.next, RELEASE);
+    true
+}
+
 pub fn replay_queue(in ring: XdpRing, in memory: XdpRing) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
-    let layout = Layout { head: TEST_HEAD, tail: TEST_TAIL, flags: TEST_FLAGS, slots: TEST_SLOTS };
+    let layout = replay_layout();
     let address = widen_u64(FRAME_SIZE);
     Atomic::store(ring.address +% layout.head, 0, RELEASE);
     Atomic::store(ring.address +% layout.tail, 0, RELEASE);

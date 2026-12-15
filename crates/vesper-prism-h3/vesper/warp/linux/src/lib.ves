@@ -1,0 +1,172 @@
+// Linux packet scheduling for a caller-owned readiness loop. QUIC counts
+// a packet as sent when sealed. Keep a single immutable datagram across
+// transient stalls so a retry does not consume another packet number.
+use @vesper/prism-h3-endpoint::{Endpoint, ORIGINAL_PATH, scheduled_send_to};
+use @vesper/warp-tls::QuicTls;
+use @vesper/warp-tls::channel::{Channel, ChannelError, channel_send};
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::route::Routed;
+use @vesper/crypto::CryptoError;
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp::{AckErr, FrameErr, HdrErr};
+use @vesper/warp-udp::{
+    BoundSocket, DatagramError, UdpPeer, ReceivedDatagram, udp_descriptor, udp_send_to,
+    udp_poll_from
+};
+use @vesper/warp-xdp::{FRAME_SIZE, Socket, xdp_complete, xdp_read, xdp_send};
+use @vesper/warp-xdp-codec::datagram::xdp_capacity;
+
+pub struct Pending {
+    wire: ChunkSeq[u8],
+    packet: Routed
+}
+
+pub fn pending_new(mtu: u64) -> Pending {
+    let mut wire = ChunkSeq::new[u8]();
+    wire.resize(mtu, 0);
+    Pending { wire, packet: Routed { path: ORIGINAL_PATH, len: 0 } }
+}
+
+pub fn prepare_handshake(
+    inout pending: Pending,
+    inout c: Channel,
+    in tls: QuicTls,
+    now_ns: u64
+) -> Routed eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[ChannelError]
+] {
+    if pending.packet.len == 0 {
+        let len = channel_send(inout c, in tls, now_ns, inout pending.wire.as_slice_mut());
+        pending.packet = Routed { path: ORIGINAL_PATH, len };
+    }
+    pending.packet
+}
+
+pub fn prepare_packet(
+    inout pending: Pending,
+    inout c: Channel,
+    inout e: Endpoint,
+    in tls: QuicTls,
+    now_ns: u64
+) -> Routed eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[ChannelError],
+    Fail[RouteError]
+] {
+    if pending.packet.len == 0 {
+        pending
+            .packet = scheduled_send_to(
+                inout c,
+                inout e,
+                in tls,
+                now_ns,
+                inout pending.wire.as_slice_mut()
+            );
+    }
+    pending.packet
+}
+
+// Also use this to abandon a stale datagram. The ordinary loss timer
+// will recover its reliable contents if the connection is still live.
+pub fn discard(inout pending.{packet}: Pending) {
+    pending.packet.len = 0;
+}
+
+fn check_path(in pending: Pending, path: u64) eff [Fail[DatagramError]] {
+    if pending.packet.path != path {
+        Fail::raise(DatagramError::BadAddress);
+    }
+    if pending.packet.len == 0 || pending.packet.len > pending.wire.len() {
+        Fail::raise(DatagramError::BadDatagramSize);
+    }
+}
+
+// False means the socket is not writable. Fatal errors leave the
+// datagram intact until the caller redirects or discards the packet.
+pub fn flush_udp(
+    inout pending: Pending,
+    path: u64,
+    in socket: BoundSocket,
+    remote: UdpPeer
+) -> bool eff [Ffi[WarpUdp], Fail[DatagramError]] {
+    check_path(in pending, path);
+    let issue = handle Fail[DatagramError] in {
+        let _ = udp_send_to(
+            udp_descriptor(in socket),
+            remote,
+            in pending.wire[0..pending.packet.len]
+        );
+        Option::None[DatagramError]()
+    } with {
+        return value => value,
+        raise(err, _) => Option::Some(err),
+    };
+    match issue {
+        Option::None => {
+            discard(inout pending);
+            true
+        },
+        Option::Some(DatagramError::WouldBlock) => false,
+        Option::Some(err) => Fail::raise(err),
+    }
+}
+
+// The source tuple must be checked against the listener's path table
+// before forwarding the datagram to channel_receive or scheduled_receive_from.
+pub fn poll_udp(
+    in socket: BoundSocket,
+    inout dst: Slice[u8]
+) -> Option[ReceivedDatagram] eff [Ffi[WarpUdp], Fail[DatagramError]] {
+    udp_poll_from(udp_descriptor(in socket), inout dst)
+}
+
+// Reclaim completed frames before publishing TX. Wake the driver once
+// after a batch. A failed wake must never republish its descriptors.
+pub fn flush_xdp(
+    inout pending: Pending,
+    path: u64,
+    inout socket: Socket,
+    in local: Slice[u8],
+    in remote: Slice[u8]
+) -> bool eff [Ffi[XdpSys], Ffi[Atomic], Fail[DatagramError]] {
+    check_path(in pending, path);
+    let capacity = xdp_capacity(widen_u64(FRAME_SIZE), in local, in remote);
+    if capacity == 0 {
+        Fail::raise(DatagramError::BadAddress);
+    }
+    if pending.packet.len > capacity {
+        Fail::raise(DatagramError::BadDatagramSize);
+    }
+    while xdp_complete(inout socket) {}
+    if !xdp_send(inout socket, in local, in remote, in pending.wire[0..pending.packet.len]) {
+        return false;
+    }
+    discard(inout pending);
+    true
+}
+
+pub fn poll_xdp(
+    inout socket: Socket,
+    in local: Slice[u8],
+    inout remote: Slice[u8],
+    inout dst: Slice[u8]
+) -> u64 eff [Ffi[XdpSys], Ffi[Atomic], Fail[DatagramError]] {
+    if xdp_capacity(widen_u64(FRAME_SIZE), in local, in local) == 0 || remote.len() < local.len() {
+        Fail::raise(DatagramError::BadAddress);
+    }
+    xdp_read(inout socket, in local, inout remote, inout dst)
+}

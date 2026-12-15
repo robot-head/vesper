@@ -624,9 +624,25 @@ LOOM_CRATES = {
             ],
         ),
         struct(
+            name = "linux_package",
+            directory = "vesper/warp/linux",
+            deps = [
+                "//crates/vesper-prism-h3:endpoint_package",
+                "//crates/vesper-warp-crypto:port_package",
+                "//crates/vesper-warp-tls:port_package",
+                "//crates/vesper-warp-tls:udp_package",
+                "//crates/vesper-warp-umem:codec_package",
+                "//crates/vesper-warp-umem:transport_package",
+                "//crates/vesper-warp:port_package",
+                "//packages/vesper-crypto:package",
+            ],
+        ),
+        struct(
             name = "live_package",
             directory = "vesper/warp/live",
             deps = [
+                "//crates/vesper-prism-h3:endpoint_package",
+                "//crates/vesper-prism-h3:linux_package",
                 "//crates/vesper-prism-h3:peer_package",
                 "//crates/vesper-prism-h3:port_package",
                 "//crates/vesper-prism-h3:warp_package",
@@ -635,6 +651,7 @@ LOOM_CRATES = {
                 "//crates/vesper-warp-crypto:port_package",
                 "//crates/vesper-warp-tls:port_package",
                 "//crates/vesper-warp-tls:udp_package",
+                "//crates/vesper-warp-umem:transport_package",
                 "//crates/vesper-warp:port_package",
                 "//packages/vesper-crypto:package",
             ],
