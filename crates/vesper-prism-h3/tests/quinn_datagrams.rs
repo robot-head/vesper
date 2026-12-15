@@ -876,6 +876,81 @@ mod interop {
         exchange(false, Some(server_config()), None, false);
     }
 
+    #[test]
+    fn vesper_client_follows_quinn_preferred_address_but_accepts_original_replies() {
+        const ORIGINAL_PATH: u64 = 0;
+        const PREFERRED_PATH: u64 = 1;
+        let alternate = Wire::new();
+        let SocketAddr::V4(socket) = alternate.a.peer_addr().unwrap() else {
+            unreachable!()
+        };
+        let mut config = (*server_config()).clone();
+        config.preferred_address_v4(Some(socket));
+        let mut link = Link::new(false, Some(Arc::new(config)));
+        let mut transport = link.establish(None, false, None, None).unwrap();
+        assert_eq!(transport.preferred_address(true), Some(socket.into()));
+        let mut client = ClientConnection::new(H3Config::default());
+        let mut service = ServerConnection::new(H3Config::default());
+        let mut sent = None;
+        let mut probing = false;
+        for _ in 0..POLLS {
+            let at = link.tick();
+            if transport.deadline() <= link.now {
+                transport.timeout(link.now).unwrap();
+            }
+            let conn = &mut link.peer.conn.as_mut().unwrap().1;
+            assert!(!conn.is_closed());
+            if transport.ready() && !probing {
+                transport
+                    .bind_preferred_path(PREFERRED_PATH, true, link.now)
+                    .unwrap();
+                probing = true;
+            }
+            let moved = transport.current_path() == PREFERRED_PATH;
+            if moved {
+                assert_eq!(transport.destination_sequence(), 1);
+                respond(&mut service, &mut QuinnTransport { conn, now: at });
+                if request(&mut client, &mut transport, &mut sent) {
+                    return;
+                }
+            }
+            let mut probe = false;
+            for _ in 0..PKT_QUEUE {
+                let tx = transport.send_to(link.now, &mut link.packet).unwrap();
+                if tx.len == 0 {
+                    break;
+                }
+                if tx.path == PREFERRED_PATH {
+                    let d = &mut link.packet[..tx.len as usize];
+                    alternate.transfer(d, true);
+                    link.peer.recv(at, link.address, d);
+                    probe |= !moved;
+                } else {
+                    assert!(!moved);
+                    link.transmit(tx.len as usize, at);
+                }
+            }
+            link.peer.drive(at);
+            for mut d in std::mem::take(&mut link.peer.out) {
+                // Quinn-proto does not switch the source of ordinary replies.
+                let path = if probe {
+                    alternate.transfer(&mut d, false);
+                    PREFERRED_PATH
+                } else {
+                    link.wire.transfer(&mut d, false);
+                    ORIGINAL_PATH
+                };
+                transport
+                    .receive_from(&mut d, path, true, link.now)
+                    .unwrap();
+            }
+        }
+        panic!(
+            "preferred-address exchange timed out on path {}",
+            transport.current_path()
+        );
+    }
+
     fn start_client(protocol: &[u8]) -> (tls::QuicTls, tls::Channel, [u8; MTU]) {
         let client = tls::quic_tls_client_with_cipher(
             Cipher::Aes128Gcm,

@@ -17,6 +17,10 @@ pub const PKT_QUEUE: usize = HISTORY as usize;
 pub const WINDOW: u64 = 1024;
 
 pub fn params(scid: &[u8], server: bool) -> Vec<u8> {
+    params_with_migration(scid, server, true)
+}
+
+pub fn params_with_migration(scid: &[u8], server: bool, enabled: bool) -> Vec<u8> {
     use tls::repr::vesper__warp_2tls__params__ParamSpan as Span;
     let mut p = tls::params_default();
     p.initial_source_connection_id = Span {
@@ -33,6 +37,7 @@ pub fn params(scid: &[u8], server: bool) -> Vec<u8> {
         };
         source.extend(ORIGINAL);
     }
+    p.disable_active_migration = vesper_port_abi::Word::new(!enabled);
     p.max_idle_timeout_ms = MAX_IDLE_MS;
     p.initial_max_streams_bidi = STREAM_LIMIT;
     p.initial_max_streams_uni = STREAM_LIMIT;
@@ -49,7 +54,7 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 pub const RTT_NS: u64 = 10 * MS;
 
 pub struct Wire {
-    pub(super) a: UdpSocket,
+    pub(crate) a: UdpSocket,
     b: UdpSocket,
 }
 

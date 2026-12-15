@@ -227,6 +227,16 @@ authentication fails, pass the original wire bytes to `accept_reset`.
 A matching peer token immediately terminates the connection in silence.
 `matches_reset` checks the token without changing the connection.
 
+To offer a preferred server socket, call `binding::params_with_preferred`
+before accepting the handshake. Use empty octets and port zero for an
+absent family. After confirmation, reserve the additional listener alias
+with `sync_listener` and associate the advertised socket with its path
+using `bind_preferred_path`. Clients can look up `preferred_address` and
+call `bind_preferred_path` to probe it or ignore the offer. Continue using
+both sockets for `send_to` and `receive_from` until validation completes.
+If probing times out the original path stays active. After a move, a
+client continues to accept replies from the server's original address.
+
 Use `connection_phase` and `close_reason` after receive and timeout
 events. The reason distinguishes idle expiry, reset, application codes
 and transport errors, including the offending frame type. For a local

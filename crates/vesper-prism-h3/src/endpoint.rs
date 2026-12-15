@@ -344,6 +344,29 @@ impl<S> VesperTransport<S> {
         binding::endpoint_issue(&mut self.state, cid, token)
     }
 
+    /// Return the advertised server address in the current family when available.
+    pub fn preferred_address(&self, current_is_v6: bool) -> Option<std::net::SocketAddr> {
+        let mut bytes = Vec::new();
+        let port = binding::endpoint_preferred(&self.state, current_is_v6, &mut bytes);
+        if let Ok(ip) = <[u8; 4]>::try_from(bytes.as_slice()) {
+            Some((ip, port).into())
+        } else {
+            Some((<[u8; 16]>::try_from(bytes.as_slice()).ok()?, port).into())
+        }
+    }
+
+    /// Map a stable path handle to the advertised server socket after
+    /// confirmation. Clients begin probing. Servers wait for a packet on
+    /// this path. Keep both sockets available to send_to and receive_from.
+    pub fn bind_preferred_path(
+        &mut self,
+        target: u64,
+        port_only: bool,
+        now_ns: u64,
+    ) -> Result<(), RouteError> {
+        binding::endpoint_preferred_path(&mut self.state, target, port_only, now_ns)
+    }
+
     /// Start client path validation. Use send_to and receive_from until
     /// current_path changes or validation expires.
     pub fn migrate(&mut self, target: u64, now_ns: u64) -> Result<(), RouteError> {
