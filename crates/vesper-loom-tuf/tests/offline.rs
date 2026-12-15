@@ -187,6 +187,242 @@ impl Fixture {
     }
 }
 
+// Serve only the signed fixture map. No request path is opened on disk.
+async fn network_attempt(
+    fixture: &Fixture,
+    consistent: bool,
+    local: LocalRequest,
+) -> vesper_loom_tuf::VerificationAttempt {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::{TcpListener, TcpStream},
+        thread,
+        time::Duration,
+    };
+    use vesper_loom_tuf::network::{NetworkRequest, vesper::verify_network_target};
+
+    let mut files = BTreeMap::new();
+    for entry in fs::read_dir(&local.metadata_dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        files.insert(format!("/meta/{name}"), fs::read(entry.path()).unwrap());
+    }
+    let path = if consistent {
+        format!("{}.{}", digest(PAYLOAD), fixture.target_name)
+    } else {
+        fixture.target_name.clone()
+    };
+    files.insert(
+        format!("/data/{path}"),
+        fs::read(local.targets_dir.join(path)).unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let timeout = Duration::from_secs(5);
+    let server = thread::spawn(move || {
+        loop {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(timeout)).unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut first = String::new();
+            if reader.read_line(&mut first).unwrap() == 0 {
+                break;
+            }
+            let path = first
+                .strip_prefix("GET ")
+                .unwrap()
+                .strip_suffix(" HTTP/1.1\r\n")
+                .unwrap();
+            for line in reader.lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            if let Some(bytes) = files.get(path) {
+                let mut reply =
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", bytes.len())
+                        .into_bytes();
+                reply.extend_from_slice(bytes);
+                socket.write_all(&reply).unwrap();
+            } else {
+                socket.write_all(b"HTTP/1.1 404 Not Found\r\n\r\n").unwrap();
+            }
+        }
+    });
+    let attempt = verify_network_target(NetworkRequest {
+        repository_id: local.repository_id,
+        bootstrap_root: local.bootstrap_root,
+        metadata_base_url: format!("http://{addr}/meta").parse().unwrap(),
+        targets_base_url: format!("http://{addr}/data/").parse().unwrap(),
+        target_name: local.target_name,
+        previous: local.previous,
+        limits: local.limits,
+        connect_timeout: timeout,
+        read_timeout: timeout,
+    })
+    .await;
+    drop(TcpStream::connect_timeout(&addr, timeout).unwrap());
+    server.join().unwrap();
+    attempt
+}
+
+#[tokio::test]
+async fn network_plan_bounds_local_root_remote_metadata_and_artifact_independently() {
+    let fixture = Fixture::new(Spec {
+        rotated: true,
+        ..Spec::default()
+    })
+    .await;
+    let metadata = fixture.dir.path().join("metadata");
+    let remote: u64 = [
+        "2.root.json",
+        "timestamp.json",
+        "snapshot.json",
+        "targets.json",
+        "packages.json",
+    ]
+    .iter()
+    .map(|name| fs::metadata(metadata.join(name)).unwrap().len())
+    .sum();
+    let initial = fixture.bootstrap.len() as u64;
+    let rotated = fs::metadata(metadata.join("2.root.json")).unwrap().len();
+    assert!(rotated > initial);
+    let target = PAYLOAD.len() as u64;
+    let limits = Limits {
+        metadata_file_bytes: rotated,
+        metadata_total_bytes: remote,
+        target_bytes: target,
+        targets_total_bytes: target,
+        ..Limits::default()
+    };
+    let mut local = fixture.request(None);
+    local.limits = limits.clone();
+    let exact = network_attempt(&fixture, false, local)
+        .await
+        .result
+        .unwrap();
+    assert_eq!(exact.bytes, PAYLOAD);
+
+    let too_large = "HTTP response exceeds limit";
+    let root_error = "initial root exceeds metadata limit";
+    let mut resumed = fixture.request(Some(exact.checkpoint.clone()));
+    resumed.limits.metadata_file_bytes = rotated - 1;
+    let denied = network_attempt(&fixture, false, resumed).await;
+    assert_eq!(denied.result.unwrap_err().to_string(), root_error);
+    assert_eq!(
+        denied.checkpoint.unwrap().to_json().unwrap(),
+        exact.checkpoint.to_json().unwrap()
+    );
+
+    for (short, expected) in [
+        (
+            Limits {
+                metadata_file_bytes: initial - 1,
+                ..limits.clone()
+            },
+            root_error,
+        ),
+        (
+            Limits {
+                metadata_file_bytes: initial,
+                ..limits.clone()
+            },
+            too_large,
+        ),
+        (
+            Limits {
+                metadata_total_bytes: remote - 1,
+                ..limits.clone()
+            },
+            too_large,
+        ),
+        (
+            Limits {
+                target_bytes: target - 1,
+                ..limits.clone()
+            },
+            too_large,
+        ),
+        (
+            Limits {
+                targets_total_bytes: target - 1,
+                ..limits
+            },
+            too_large,
+        ),
+    ] {
+        let mut local = fixture.request(None);
+        local.limits = short;
+        let attempt = network_attempt(&fixture, false, local).await;
+        assert_eq!(attempt.result.unwrap_err().to_string(), expected);
+        assert!(attempt.checkpoint.is_none());
+    }
+}
+
+#[tokio::test]
+async fn network_and_offline_match_signed_delegation_verdicts() {
+    for consistent in [false, true] {
+        for spec in [
+            Spec::default(),
+            Spec {
+                rotated: true,
+                ..Spec::default()
+            },
+            Spec {
+                expired: Some("timestamp"),
+                ..Spec::default()
+            },
+            Spec {
+                wrong_scope: true,
+                ..Spec::default()
+            },
+            Spec {
+                snapshot_length_delta: 1,
+                ..Spec::default()
+            },
+            Spec {
+                length_delta: 1,
+                ..Spec::default()
+            },
+        ] {
+            let fixture = Fixture::new(Spec { consistent, ..spec }).await;
+            let local = verify_target_attempt(fixture.request(None)).await;
+            let network = network_attempt(&fixture, consistent, fixture.request(None)).await;
+            assert_eq!(local.checkpoint.is_some(), network.checkpoint.is_some());
+            match (local.result, network.result) {
+                (Ok(expected), Ok(actual)) => {
+                    assert_eq!(expected.bytes, actual.bytes);
+                    assert_eq!(expected.sha256, actual.sha256);
+                    assert_eq!(expected.custom, actual.custom);
+                    assert_eq!(
+                        expected.checkpoint.root_version().unwrap(),
+                        actual.checkpoint.root_version().unwrap()
+                    );
+                    // Resume directly from the latest trusted root, even
+                    // after every older root disappears from the server.
+                    if actual.checkpoint.root_version().unwrap() > 1 {
+                        fs::remove_file(fixture.dir.path().join("metadata/2.root.json")).unwrap();
+                        let resumed = network_attempt(
+                            &fixture,
+                            consistent,
+                            fixture.request(Some(actual.checkpoint)),
+                        )
+                        .await;
+                        assert_eq!(resumed.result.unwrap().bytes, PAYLOAD);
+                    }
+                }
+                (Err(expected), Err(actual)) => {
+                    let error_class = |err: vesper_loom_tuf::TufError| {
+                        err.to_string().split(':').next().unwrap().to_owned()
+                    };
+                    assert_eq!(error_class(expected), error_class(actual));
+                }
+                (expected, actual) => panic!("offline {expected:?}, network {actual:?}"),
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn real_delegated_target_roundtrips_checkpoint_and_owned_bytes() {
     let fixture = Fixture::new(Spec::default()).await;
