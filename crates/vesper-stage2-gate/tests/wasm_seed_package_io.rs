@@ -643,6 +643,74 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn caught_failures_agree_on_the_remaining_linear_fields() {
+    const PROGRAM: &str = r#"
+linear struct Ticket { n: u64 }
+struct Pair { left: Ticket, right: Ticket }
+fn redeem(sink ticket: Ticket) -> u64 { let Ticket { n } = ticket; n }
+fn attempt(ok: bool) -> Result[u64, i64] { if ok { Ok(1) } else { Err(2) } }
+pub fn main() -> u64 {
+    let pair = Pair { left: Ticket { n: 20 }, right: Ticket { n: 21 } };
+    let left = redeem(sink pair.left);
+    let answer = handle Fail[i64] in {
+        let a = attempt(FIRST)?;
+        MIDDLE
+        let b = attempt(SECOND)?;
+        TAIL
+    } with {
+        return value => value,
+        raise(err, _) => 1,
+    };
+    FINISH
+}
+"#;
+    let source = |first: bool, second: bool, middle: &str, tail: &str, finish: &str| {
+        PROGRAM
+            .replace("FIRST", &first.to_string())
+            .replace("SECOND", &second.to_string())
+            .replace("MIDDLE", middle)
+            .replace("TAIL", tail)
+            .replace("FINISH", finish)
+    };
+    with_large_stack(move || {
+        for (stem, first, second) in [
+            ("catch-first", false, true),
+            ("catch-second", true, false),
+            ("catch-neither", true, true),
+        ] {
+            let src = source(
+                first,
+                second,
+                "",
+                "b",
+                "left +% answer +% redeem(sink pair.right)",
+            );
+            let component = build_std(stem, &[], &src);
+            assert_eq!(
+                run(&component, &Ctx::default()).unwrap(),
+                PROBE_OK,
+                "{stem}"
+            );
+        }
+        for (stem, middle, tail, code) in [
+            ("catch-leak", "", "b", "E0302"),
+            (
+                "catch-disagree",
+                "let _ = redeem(sink pair.right);",
+                "b",
+                "E0309",
+            ),
+            ("catch-skips-tail", "", "redeem(sink pair.right)", "E0309"),
+            ("catch-reuse", "", "redeem(sink pair.left)", "E0303"),
+        ] {
+            let src = source(true, false, middle, tail, "left +% answer");
+            let error = build(stem, &manifest(stem, &[], &[]), &src).unwrap_err();
+            assert!(error.contains(code), "{stem}: {error}");
+        }
+    });
+}
+
+#[test]
 fn closure_creation_transfers_linear_ownership_once() {
     const PROGRAM: &str = r#"
 linear struct Ticket { n: u64 }
