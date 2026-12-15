@@ -2566,6 +2566,27 @@ trivia, contextual names, calls, indexing, malformed paths and both
 empty intervals. Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering stage2_parser_restores_depth_across_expression_entries`.
 
+## Chapter 1 interner growth and contextual preservation (#7802)
+
+Owner review required. Gaps 10 and 21 remain open. The emitted slot insertion
+and growth blocks and their fuel companions agree at all sufficient depths,
+including every collision path. Initialization and ordinary or escaped
+lower-case rows preserve the occupancy and contextual invariants, assuming
+sufficient width for the next identifier and doubled slot count. The
+source decision uses depths computed from the current table. This still
+requires preservation for other kinds, production fuel correspondence for
+the complete probing path and parser context throughout a run.
+
+- Reproduce with `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+  Focused Lean 4.35.0 kernel replay checked 15,392 declarations for 38 claims
+  and 154 required dependencies with only `propext`, `Classical.choice` and
+  `Quot.sound` and no macro markers.
+- Reproduce with `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_lexer_entry_profiles_and_preflight`
+  with Stage 2 and Wasmtime configured. The focused test binary built
+  with prebuilt dependencies passed. The regression checks the half-full
+  boundary, the first insertion requiring a larger table, and repeated
+  escaped and plain spellings.
+
 ## Chapter 1 symbol probing and integer target spellings (#7802)
 
 Owner review required. Gaps 10 and 21 remain open. The lower-case

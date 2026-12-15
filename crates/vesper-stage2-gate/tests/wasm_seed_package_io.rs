@@ -9641,6 +9641,26 @@ use @vesper/front::diag::{diags_new};
 use @vesper/front::lex::{lex, lex_raw, lex_with_limits, lex_spec_with_limits, lex_sugar_with_limits, lex_sugar_raw_with_limits, hard_source_bytes, hard_tokens, hard_diagnostics, token_kind, token_sym, token_word, token_start, token_end};
 use @vesper/front::kinds::{k_error, k_spec_hash, k_backtick, k_eof, k_bom, k_shebang, k_coalesce, k_require_some, k_question, k_bang};
 
+fn contextual_growth() -> bool {
+    let full = "u8 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 r#u8".as_bytes();
+    let more = "u8 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 x16 r#u8 u8".as_bytes();
+    let mut d = diags_new();
+    let t = lex(in full, inout d);
+    let u = lex(in more, inout d);
+    let fragment_words: u64 = 64;
+    let half: u64 = 16;
+    let doubled: u64 = 2;
+    let final_plain = u.kind.len() -% 2;
+    let final_raw = final_plain -% 2;
+    d.code.len() == 0 && t.sym_start.len() == half && t.slots.len() == fragment_words
+        && u.sym_start.len() == half +% 1 && u.slots.len() == fragment_words *% doubled
+        && t.slot_shift == u.slot_shift +% 1
+        && token_sym(in u, 0) == token_sym(in u, final_raw)
+        && token_sym(in u, 0) == token_sym(in u, final_plain)
+        && token_word(in u, 0) == token_word(in u, final_plain)
+        && token_word(in u, final_raw) == 0
+}
+
 fn contextual_boundaries() -> bool {
     // The long names share the entire packed prefix. Only one is a contextual word.
     let src = "u8xxxxxx u8xxxxxxx from_bit from_bits from_bitx from_bits from_bitx".as_bytes();
@@ -9733,7 +9753,7 @@ pub fn main() -> u64 {
     let bytes = hard_source_bytes();
     let rows = hard_tokens();
     let errors = hard_diagnostics();
-    if !contextual_tags() || !contextual_boundaries() ||
+    if !contextual_growth() || !contextual_tags() || !contextual_boundaries() ||
         !shebang_lines() || !fixed_tokens() || !rejects(bytes +% 1, rows, errors) || !rejects(bytes, rows +% 1, errors)
         || !rejects(bytes, rows, errors +% 1) || !rejects(bytes, 0, errors)
         || !rejects(bytes, rows, 0) || !rejects(0, rows, errors) {
