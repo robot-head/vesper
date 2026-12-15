@@ -125,6 +125,11 @@ LOOM_CRATES = {
             ],
         ),
         struct(
+            name = "otlp_package",
+            directory = "vesper/otlp",
+            deps = ["//crates/vesper-beacon-arrow:port_package"],
+        ),
+        struct(
             name = "values_package",
             directory = "vesper/values",
             deps = [

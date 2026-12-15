@@ -1,21 +1,105 @@
 //! Differential against the OTAP streams emitted by the Arrow Rust writer.
 //! Every payload is a fragment of one long-lived stream per schema ID.
+use arrow_ipc::MetadataVersion;
 use arrow_ipc::reader::StreamReader;
-use beacon_ipc::Stream;
+use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
+use beacon_ipc::{Stream, Writer};
 use core::num::NonZeroU64;
 use std::collections::HashMap;
 use vesper_beacon::{PrimaryAttribute, SpanPool, SpanSchema, TelemetryRing};
-use vesper_beacon_arrow::otap::proto::BatchArrowRecords;
+use vesper_beacon_arrow::otap::proto::{ArrowPayloadType as Kind, BatchArrowRecords};
 use vesper_beacon_arrow::otap::{
     EncoderConfig, IpcCompression, LogRecord, LogsEncoder, MetricsEncoder, NumberPoint,
     NumberValue, OtapSpan, Severity, SpanEvent, TraceEncoder,
 };
+use vesper_beacon_arrow::otap::{IdEncoding, schema};
 
 const SCHEMA: u64 = 1;
 const DICTIONARY: u64 = 2;
 const RECORD: u64 = 3;
 const EOS: &[u8] = &[255, 255, 255, 255, 0, 0, 0, 0];
 const BODY: &str = "telemetry";
+const IPC_ALIGNMENT: usize = 8;
+
+#[test]
+fn all_beacon_schemas_match_arrow_without_a_peer_template() {
+    for mode in [IdEncoding::Transport, IdEncoding::Plain] {
+        let plain = mode == IdEncoding::Plain;
+        for (kind, expected) in [
+            (Kind::ResourceAttrs, schema::attrs16_schema_with(mode)),
+            (Kind::ScopeAttrs, schema::attrs16_schema_with(mode)),
+            (Kind::UnivariateMetrics, schema::metrics_schema_with(mode)),
+            (
+                Kind::NumberDataPoints,
+                schema::number_points_schema_with(mode),
+            ),
+            (
+                Kind::HistogramDataPoints,
+                schema::histogram_points_schema_with(mode),
+            ),
+            (
+                Kind::ExpHistogramDataPoints,
+                schema::exp_histogram_points_schema_with(mode),
+            ),
+            (Kind::NumberDpAttrs, schema::attrs32_schema_with(mode)),
+            (Kind::HistogramDpAttrs, schema::attrs32_schema_with(mode)),
+            (Kind::ExpHistogramDpAttrs, schema::attrs32_schema_with(mode)),
+            (Kind::NumberDpExemplars, schema::exemplars_schema_with(mode)),
+            (
+                Kind::HistogramDpExemplars,
+                schema::exemplars_schema_with(mode),
+            ),
+            (
+                Kind::ExpHistogramDpExemplars,
+                schema::exemplars_schema_with(mode),
+            ),
+            (
+                Kind::NumberDpExemplarAttrs,
+                schema::attrs32_schema_with(mode),
+            ),
+            (
+                Kind::HistogramDpExemplarAttrs,
+                schema::attrs32_schema_with(mode),
+            ),
+            (
+                Kind::ExpHistogramDpExemplarAttrs,
+                schema::attrs32_schema_with(mode),
+            ),
+            (Kind::Logs, schema::logs_schema_with(mode)),
+            (Kind::LogAttrs, schema::attrs16_schema_with(mode)),
+            (Kind::Spans, schema::spans_schema_with(mode)),
+            (Kind::SpanAttrs, schema::attrs16_schema_with(mode)),
+            (Kind::SpanEvents, schema::span_events_schema_with(mode)),
+            (Kind::SpanLinks, schema::span_links_schema_with(mode)),
+            (Kind::SpanEventAttrs, schema::attrs32_schema_with(mode)),
+            (Kind::SpanLinkAttrs, schema::attrs32_schema_with(mode)),
+        ] {
+            let options =
+                IpcWriteOptions::try_new(IPC_ALIGNMENT, false, MetadataVersion::V5).unwrap();
+            let reference =
+                StreamWriter::try_new_with_options(Vec::new(), &expected, options).unwrap();
+            let mut stream = Stream::new();
+            assert!(stream.schema(kind as u64, plain), "{kind:?} {mode:?}");
+            let output = stream.as_ref().wire();
+            assert_eq!(output.as_slice(), reference.get_ref(), "{kind:?} {mode:?}");
+            let actual = StreamReader::try_new(output.as_slice(), None)
+                .unwrap()
+                .schema();
+            assert_eq!(actual.as_ref(), &expected);
+            assert!(!stream.schema(kind as u64, plain));
+        }
+    }
+    for kind in [
+        Kind::Unknown,
+        Kind::SummaryDataPoints,
+        Kind::MultivariateMetrics,
+        Kind::MetricAttrs,
+    ] {
+        let mut stream = Stream::new();
+        assert!(!stream.schema(kind as u64, false));
+        assert!(stream.schema(Kind::Logs as u64, false));
+    }
+}
 
 #[derive(Default)]
 struct Peer {
@@ -79,7 +163,8 @@ impl Peer {
                 match kind {
                     SCHEMA => {
                         self.schemas += 1;
-                        assert_eq!(writer.next(wire), n as u64);
+                        assert!(writer.schema(payload.r#type as u64, false));
+                        assert_eq!(writer.as_ref().wire().as_slice(), wire);
                     }
                     DICTIONARY => {
                         self.dictionaries += 1;
@@ -147,6 +232,89 @@ fn logs(value: &'static str) -> LogRecord {
     log.set_body(BODY);
     log.attributes.insert("route", value).unwrap();
     log
+}
+
+fn assert_same(expected: &[u8], actual: &[u8]) {
+    if expected != actual {
+        let at = expected
+            .iter()
+            .zip(actual)
+            .position(|(a, b)| a != b)
+            .unwrap_or(expected.len().min(actual.len()));
+        let start = at.saturating_sub(12);
+        panic!(
+            "first difference at {at}, expected {} bytes {:?}, received {} bytes {:?}",
+            expected.len(),
+            &expected[start..expected.len().min(at + 20)],
+            actual.len(),
+            &actual[start..actual.len().min(at + 20)]
+        );
+    }
+}
+
+#[test]
+fn independent_columns_emit_dictionary_deltas_and_roll_over_together() {
+    const CAP: usize = 2;
+    const KEY: &[u8] = b"route";
+    let mut encoder = LogsEncoder::new(EncoderConfig {
+        max_dictionary_entries: CAP,
+        ..EncoderConfig::default()
+    });
+    let mut writer = Writer::new(Kind::LogAttrs as u64, false, false, CAP as u64);
+    for (generation, route) in [(0, "/a"), (0, "/a"), (0, "/b"), (1, "/c"), (1, "/b")] {
+        let batch = encoder.encode_logs(&[logs(route), logs(route)]).unwrap();
+        let payload = batch
+            .arrow_payloads
+            .iter()
+            .find(|p| p.r#type == Kind::LogAttrs as i32)
+            .unwrap();
+        let lengths = [
+            2,
+            2,
+            KEY.len() as i64,
+            KEY.len() as i64,
+            1,
+            1,
+            route.len() as i64,
+            route.len() as i64,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+        ];
+        let mut cells = Vec::new();
+        cells.extend_from_slice(&0u16.to_le_bytes());
+        cells.extend_from_slice(&1u16.to_le_bytes());
+        cells.extend_from_slice(&KEY.repeat(2));
+        cells.extend_from_slice(&[schema::value_type::STR; 2]);
+        cells.extend_from_slice(&route.as_bytes().repeat(2));
+        assert!(writer.batch(2, &lengths, &cells));
+        assert_eq!(writer.as_ref().generation(), generation);
+        assert_same(&payload.record, writer.as_ref().wire().as_slice());
+    }
+}
+
+#[test]
+fn invalid_cell_shapes_and_dictionary_overflow_never_emit_partial_records() {
+    const CAP: u64 = 1;
+    let cells = [0, 0, b'a', 0, 0];
+    let lengths = [2, 1, 1, -1, -1, -1, -1, -1, -1];
+    let mut writer = Writer::new(Kind::LogAttrs as u64, false, false, CAP);
+    assert!(!writer.batch(1, &lengths, &cells));
+    assert!(writer.as_ref().wire().as_slice().is_empty());
+    assert!(!writer.batch(1, &lengths, &cells[..4]));
+    let mut writer = Writer::new(Kind::LogAttrs as u64, false, false, CAP);
+    let lengths = [
+        2, 2, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    ];
+    assert!(!writer.batch(2, &lengths, &[0, 0, 1, 0, b'a', b'b', 0, 0]));
+    assert!(writer.as_ref().wire().as_slice().is_empty());
 }
 
 fn corpus(ipc_compression: IpcCompression) {

@@ -2,7 +2,8 @@
 //! client passes arbitrary read fragments through Vesper TLS and HTTP/2.
 extern crate vesper_crypto_sys;
 use beacon_grpc::Call;
-use beacon_ipc::Stream;
+use beacon_ipc::Writer;
+use beacon_otlp::{Otlp, Signal};
 use std::net::{SocketAddr, TcpListener as StdListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
@@ -11,9 +12,11 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use vesper_beacon_arrow::grpc::{
-    ARROW_LOGS_PATH, OtapService, ServerConfig, ServerTls, serve_otap_tls,
+    ARROW_LOGS_PATH, OTLP_LOGS_PATH, OTLP_METRICS_PATH, OTLP_TRACES_PATH, OtapService,
+    OtlpReceived, OtlpService, ServerConfig, ServerTls, serve_otap_tls, serve_otlp_tls,
 };
-use vesper_beacon_arrow::otap::proto::{BatchStatus, ProtoMessage};
+use vesper_beacon_arrow::otap::proto::{ArrowPayloadType, BatchStatus, ProtoMessage};
+use vesper_beacon_arrow::otap::schema::value_type;
 use vesper_beacon_arrow::otap::{
     DecodedValue, EncoderConfig, LogRecord, LogsEncoder, Resource, ResourceGroup, Scope, Severity,
 };
@@ -27,10 +30,16 @@ const MAX_MESSAGE: u64 = 1 << 20;
 const OK: u64 = 0;
 const BATCH_ID: i64 = 301;
 const BODY: &str = "OTAP from Vesper";
+const OTLP_BODY: &str = "native export event";
+const OTLP_SPAN: &str = "fixture.request";
+const OTLP_GAUGE: &str = "fixture.temperature";
+const FIELD_LIMIT: u64 = 1024;
 const BAD_WINDOW: u64 = 3;
 const BAD_HEADERS: u64 = 4;
 const BAD_MESSAGE: u64 = 5;
-const IPC_SCHEMA: u64 = 1;
+const DICTIONARY_CAP: u64 = 256;
+const LOG_TIMESTAMP: u64 = 5;
+const ABSENT: i64 = -1;
 const WAIT_CREDIT: u64 = 8;
 const SETTINGS_ACK: &[u8] = &[0, 0, 0, 4, 1, 0, 0, 0, 0];
 const EMPTY_SETTINGS: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
@@ -87,7 +96,7 @@ fn reject_interleaved_continuation_and_truncated_envelope() {
     assert!(!call.next());
 }
 
-fn exercise(peer: SocketAddr, der: &[u8], public: &[u8], request: &[u8]) {
+fn exercise(peer: SocketAddr, der: &[u8], public: &[u8], path: &str, request: &[u8]) {
     let mut tls = tls::tls_client(HOST.as_bytes(), ALPN, der, public).unwrap();
     let tcp = TcpStream::connect_timeout(&peer, IO_TIMEOUT).unwrap();
     let mut socket =
@@ -96,7 +105,7 @@ fn exercise(peer: SocketAddr, der: &[u8], public: &[u8], request: &[u8]) {
     let mut replies = 0;
     loop {
         if call.as_ref().ready() && !call.as_ref().started() {
-            assert_eq!(call.start(HOST.as_bytes(), ARROW_LOGS_PATH.as_bytes()), OK);
+            assert_eq!(call.start(HOST.as_bytes(), path.as_bytes()), OK);
             assert_eq!(call.send(request, true), OK);
         }
         while tls::tls_connected(&tls) {
@@ -115,6 +124,26 @@ fn exercise(peer: SocketAddr, der: &[u8], public: &[u8], request: &[u8]) {
         }
         assert_eq!(call.feed(&plaintext), OK);
         while call.next() {
+            if path != ARROW_LOGS_PATH {
+                let response = Otlp::read(
+                    Signal::Response,
+                    call.as_ref().message().as_slice(),
+                    MAX_MESSAGE,
+                    FIELD_LIMIT,
+                )
+                .unwrap();
+                // Any nonzero numeric value is a rejected item count.
+                assert!(
+                    response
+                        .as_ref()
+                        .nodes()
+                        .to_vec()
+                        .iter()
+                        .all(|n| n.value == 0)
+                );
+                replies += 1;
+                continue;
+            }
             let expected = BatchStatus::ok(BATCH_ID);
             assert_eq!(call.as_ref().message().as_slice(), expected.encode_to_vec());
             let mut id = 0;
@@ -155,7 +184,7 @@ async fn logs_over_tls_to_tonic() {
         .unwrap();
     });
     let request = log_request();
-    tokio::task::spawn_blocking(move || exercise(peer, &der, &public, &request))
+    tokio::task::spawn_blocking(move || exercise(peer, &der, &public, ARROW_LOGS_PATH, &request))
         .await
         .unwrap();
     let got = tokio::time::timeout(IO_TIMEOUT, rx.recv())
@@ -167,9 +196,110 @@ async fn logs_over_tls_to_tonic() {
     server.await.unwrap();
 }
 
+fn otlp_exports(peer: SocketAddr, der: &[u8], public: &[u8]) {
+    const RESOURCE_GROUP: u64 = 1;
+    const SCOPE_GROUP: u64 = 2;
+    const RECORD: u64 = 2;
+    const TRACE_ID: u64 = 1;
+    const SPAN_ID: u64 = 2;
+    const SPAN_NAME: u64 = 5;
+    const SPAN_START: u64 = 7;
+    const SPAN_END: u64 = 8;
+    const LOG_BODY: u64 = 5;
+    const STRING: u64 = 1;
+    const METRIC_NAME: u64 = 1;
+    const GAUGE: u64 = 5;
+    const POINT: u64 = 1;
+    const INT_VALUE: u64 = 6;
+    for (signal, path) in [
+        (Signal::Traces, OTLP_TRACES_PATH),
+        (Signal::Metrics, OTLP_METRICS_PATH),
+        (Signal::Logs, OTLP_LOGS_PATH),
+    ] {
+        let mut m = Otlp::new(signal, MAX_MESSAGE, FIELD_LIMIT);
+        let resource = m.child(0, RESOURCE_GROUP).unwrap();
+        let scope = m.child(resource, SCOPE_GROUP).unwrap();
+        let item = m.child(scope, RECORD).unwrap();
+        match signal {
+            Signal::Traces => {
+                m.bytes(item, TRACE_ID, &[1; 16]).unwrap();
+                m.bytes(item, SPAN_ID, &[2; 8]).unwrap();
+                m.bytes(item, SPAN_NAME, OTLP_SPAN.as_bytes()).unwrap();
+                m.number(item, SPAN_START, 10).unwrap();
+                m.number(item, SPAN_END, 20).unwrap();
+            }
+            Signal::Metrics => {
+                m.bytes(item, METRIC_NAME, OTLP_GAUGE.as_bytes()).unwrap();
+                let gauge = m.child(item, GAUGE).unwrap();
+                let point = m.child(gauge, POINT).unwrap();
+                m.number(point, INT_VALUE, 42).unwrap();
+            }
+            Signal::Logs => {
+                let body = m.child(item, LOG_BODY).unwrap();
+                m.bytes(body, STRING, OTLP_BODY.as_bytes()).unwrap();
+            }
+            Signal::Response => unreachable!(),
+        }
+        exercise(peer, der, public, path, &m.write().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn otlp_all_signals_over_tls_to_tonic() {
+    let cert = rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).unwrap();
+    let der = cert.cert.der().to_vec();
+    let public = cert.signing_key.public_key_raw().to_vec();
+    let tls = ServerTls {
+        cert_pem: cert.cert.pem().into_bytes(),
+        key_pem: cert.signing_key.serialize_pem().into_bytes(),
+        client_ca_pem: None,
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let peer = listener.local_addr().unwrap();
+    let (service, mut rx) = OtlpService::new(ServerConfig::default());
+    let (stop, shutdown) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        serve_otlp_tls(listener, service, Some(&tls), async {
+            let _ = shutdown.await;
+        })
+        .await
+        .unwrap();
+    });
+    tokio::task::spawn_blocking(move || otlp_exports(peer, &der, &public))
+        .await
+        .unwrap();
+    let OtlpReceived::Traces(traces) = rx.recv().await.unwrap() else {
+        panic!("missing spans")
+    };
+    assert_eq!(
+        traces.resource_spans[0].scope_spans[0].spans[0].name,
+        OTLP_SPAN
+    );
+    let OtlpReceived::Metrics(metrics) = rx.recv().await.unwrap() else {
+        panic!("missing metrics")
+    };
+    assert_eq!(
+        metrics.resource_metrics[0].scope_metrics[0].metrics[0].name,
+        OTLP_GAUGE
+    );
+    let OtlpReceived::Logs(logs) = rx.recv().await.unwrap() else {
+        panic!("missing logs")
+    };
+    assert_eq!(
+        logs.resource_logs[0].scope_logs[0].log_records[0]
+            .body
+            .as_ref()
+            .unwrap()
+            .value,
+        Some(vesper_beacon_arrow::otlp::proto::any_value::Value::StringValue(OTLP_BODY.into()))
+    );
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
 fn log_request() -> Vec<u8> {
     let mut record = LogRecord {
-        time_unix_ns: Some(5),
+        time_unix_ns: Some(LOG_TIMESTAMP),
         severity: Severity::INFO,
         ..LogRecord::default()
     };
@@ -183,37 +313,47 @@ fn log_request() -> Vec<u8> {
         .unwrap();
     batch.batch_id = BATCH_ID;
     let expected = batch.encode_to_vec();
-    for payload in &mut batch.arrow_payloads {
-        // The first fragment includes a schema followed by dictionaries
-        // and a record batch. Give the writer only the normalized columns.
-        let mut decoder = Stream::new();
-        let mut encoder = Stream::new();
-        let source = std::mem::take(&mut payload.record);
-        let mut input = source.as_slice();
-        while !input.is_empty() {
-            let n = decoder.next(input) as usize;
-            assert_ne!(n, 0);
-            let step = decoder.as_ref();
-            if step.kind() == IPC_SCHEMA {
-                assert_eq!(encoder.next(step.wire().as_slice()), n as u64);
-            } else {
-                assert!(encoder.encode(
-                    step.kind(),
-                    step.rows(),
-                    step.dict_id(),
-                    step.delta(),
-                    false,
-                    step.nodes().as_slice(),
-                    step.ranges().as_slice(),
-                    step.values().as_slice(),
-                ));
-            }
-            payload
-                .record
-                .extend_from_slice(encoder.as_ref().wire().as_slice());
-            input = &input[n..];
-        }
-    }
+    // The writer receives only scalar cells. Its schema, dictionary
+    // batches, null masks and record buffers must match the Rust oracle.
+    let [payload] = batch.arrow_payloads.as_mut_slice() else {
+        panic!("one log payload")
+    };
+    assert_eq!(payload.r#type, ArrowPayloadType::Logs as i32);
+    let mut writer = Writer::new(ArrowPayloadType::Logs as u64, false, false, DICTIONARY_CAP);
+    let mut cells = vec![0; 3 * size_of::<u16>()]; // log, resource and scope IDs
+    cells.extend_from_slice(&LOG_TIMESTAMP.to_le_bytes());
+    cells.extend_from_slice(&i32::from(Severity::INFO.number()).to_le_bytes());
+    cells.push(value_type::STR);
+    cells.extend_from_slice(BODY.as_bytes());
+    let lengths = [
+        2, // id
+        2,
+        ABSENT,
+        ABSENT, // resource
+        2,
+        ABSENT,
+        ABSENT,
+        ABSENT,
+        ABSENT, // scope and schema URL
+        8,
+        ABSENT,
+        ABSENT,
+        ABSENT, // time and trace context
+        4,
+        ABSENT, // severity
+        1,
+        BODY.len() as i64,
+        ABSENT,
+        ABSENT,
+        ABSENT,
+        ABSENT,
+        ABSENT, // body
+        ABSENT,
+        ABSENT,
+        ABSENT, // dropped attributes, flags and event name
+    ];
+    assert!(writer.batch(1, &lengths, &cells));
+    payload.record = writer.as_ref().wire().to_vec();
     let request = batch.encode_to_vec();
     assert_eq!(request, expected);
     request
@@ -238,6 +378,8 @@ fn logs_over_tls_to_collector() {
     let binary = std::env::var_os("VESPER_OTELCOL").expect("set VESPER_OTELCOL");
     let listener = StdListener::bind(("127.0.0.1", 0)).unwrap();
     let peer = listener.local_addr().unwrap();
+    let otlp_listener = StdListener::bind(("127.0.0.1", 0)).unwrap();
+    let otlp_peer = otlp_listener.local_addr().unwrap();
     let cert = rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).unwrap();
     let dir = std::env::temp_dir().join(format!("beacon-grpc-peer-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
@@ -245,6 +387,13 @@ fn logs_over_tls_to_collector() {
     std::fs::write(dir.join("key.pem"), cert.signing_key.serialize_pem()).unwrap();
     let config = format!(
         r#"receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: {otlp_peer}
+        tls:
+          cert_file: cert.pem
+          key_file: key.pem
   otelarrow:
     protocols:
       grpc:
@@ -262,12 +411,19 @@ service:
       level: none
   pipelines:
     logs:
-      receivers: [otelarrow]
+      receivers: [otelarrow, otlp]
+      exporters: [file]
+    metrics:
+      receivers: [otlp]
+      exporters: [file]
+    traces:
+      receivers: [otlp]
       exporters: [file]
 "#
     );
     std::fs::write(dir.join("collector.yaml"), config).unwrap();
     drop(listener);
+    drop(otlp_listener);
     let child = Command::new(binary)
         .current_dir(&dir)
         .arg("--config=collector.yaml")
@@ -275,7 +431,7 @@ service:
         .unwrap();
     let mut collector = Collector { dir, child };
     let deadline = Instant::now() + IO_TIMEOUT;
-    while TcpStream::connect(peer).is_err() {
+    while TcpStream::connect(peer).is_err() || TcpStream::connect(otlp_peer).is_err() {
         assert!(
             collector.child.try_wait().unwrap().is_none(),
             "collector exited"
@@ -287,17 +443,27 @@ service:
         peer,
         cert.cert.der(),
         cert.signing_key.public_key_raw(),
+        ARROW_LOGS_PATH,
         &log_request(),
+    );
+    otlp_exports(
+        otlp_peer,
+        cert.cert.der(),
+        cert.signing_key.public_key_raw(),
     );
     let output = collector.dir.join("logs.json");
     let deadline = Instant::now() + IO_TIMEOUT;
-    while !std::fs::read_to_string(&output)
-        .unwrap_or_default()
-        .contains(BODY)
-    {
+    loop {
+        let exported = std::fs::read_to_string(&output).unwrap_or_default();
+        if [BODY, OTLP_BODY, OTLP_SPAN, OTLP_GAUGE]
+            .iter()
+            .all(|v| exported.contains(v))
+        {
+            break;
+        }
         assert!(
             Instant::now() < deadline,
-            "collector did not export the OTAP record"
+            "collector did not export all four records: {exported}"
         );
         std::thread::sleep(POLL_INTERVAL);
     }

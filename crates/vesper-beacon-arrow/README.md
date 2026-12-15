@@ -113,12 +113,23 @@ directly through their generated native bindings.
   The reader verifies node lengths, validity bitmaps, offsets, dictionary
   indices and UTF-8, and decompresses Zstandard buffers with a shared 64 MiB
   budget per batch. Callers retain dictionary values between messages.
-  To write batches, initialize a separate stream with the shared schema via
-  `stream_next`, then pass node pairs, buffer ranges and unpadded data to
-  `stream_encode`. The writer constructs FlatBuffer tables, aligns the
-  buffers and optionally applies Zstandard. `:ipc_differential` compares
-  uncompressed output byte for byte and decodes the compressed output with
-  Arrow Rust for logs, metrics and traces.
+  `stream_schema` initializes a stream from its payload type and ID policy.
+  For prebuilt arrays pass node pairs, ranges and unpadded data to
+  `stream_encode`. For scalar input use `writer_new` and `writer_batch`.
+  Each length describes a scalar or list in column order, with -1 for
+  null. Provide little-endian numbers, raw ID bytes and concatenated list
+  items. The writer generates validity bitmaps, offsets and dictionary
+  indices. A generation change requires a new schema ID for that payload.
+  `:ipc_differential` compares all 23 emitted schemas under both ID policies
+  with Arrow Rust, tests dictionary deltas and rollover, compares uncompressed
+  payload bytes and independently decodes compressed logs, metrics and traces.
+* `vesper/otlp` reads and writes OTLP export requests and partial-success
+  responses. Start a message at node zero with `otlp_new` and add typed
+  fields using `otlp_child`, `otlp_number` and `otlp_bytes`. The field
+  schema controls packing, presence, oneofs and merge behavior.
+  `:otlp_differential` compares the codec with prost across traces, logs,
+  all four supported metric families, nested values and exemplars. It also
+  checks every truncated prefix and two bit flips at every byte position.
 * `vesper/values` reads and writes structured OTAP CBOR cells as preorder
   node pairs plus a byte pool. `:cbor_differential` checks the encoding
   against ciborium, including all half-precision bit patterns.
@@ -130,17 +141,26 @@ directly through their generated native bindings.
   negotiates a zero HPACK dynamic table and sends uncompressed gRPC messages.
   Linux `:grpc_differential` supplies a connected descriptor, runs TCP I/O
   through Pulse and uses the Vesper TLS client with a pinned certificate,
-  public key and ALPN `h2`. The peer is a tonic server on loopback.
+  public key and ALPN `h2`. The tonic loopback peers receive OTAP logs and
+  OTLP traces, metrics and logs.
 
 Run the optional real collector test with the absolute path to an
 `otelcol-contrib` binary accessible to the test. This test starts a loopback
-receiver, sends a log batch rebuilt by the IPC writer and the OTAP protobuf
-codec, and checks the acknowledgement and exported JSON. It was exercised
-with Collector Contrib 0.165.0.
+receiver, sends an OTAP log built from scalar cells and three OTLP exports,
+and checks the acknowledgements and exported JSON for all four records.
+It was exercised with Collector Contrib 0.165.0.
 
 ```sh
-bazel test //crates/vesper-beacon-arrow:grpc_differential --test_env=VESPER_OTELCOL --test_arg=--include-ignored
+bazel test --config=stage2-ports //crates/vesper-beacon-arrow:ipc_differential //crates/vesper-beacon-arrow:otlp_differential
+bazel test --config=stage2-ports //crates/vesper-beacon-arrow:grpc_differential --test_env=VESPER_OTELCOL --test_arg=--include-ignored
 ```
+
+The production Rust path still maps application models to columns and OTLP
+fields, coordinates generation IDs across payload streams and implements the
+general gRPC client and server. Remaining comparisons include full record
+construction and dictionary reconstruction across the application corpus,
+server admission and response streaming, concurrent streams, compressed
+gRPC messages, TLS trust and authentication, and reconnection and deadlines.
 
 ## OTAP (`vesper_beacon_arrow::otap`)
 
