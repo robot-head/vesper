@@ -47,6 +47,7 @@ fn flight(
             return;
         }
         wire.transfer(&mut packet[..len], receive.as_ref().server());
+        let mut duplicate = packet;
         let consumed = if let Some(storage) = pending.as_deref_mut() {
             storage
                 .receive(to, receive, &mut packet[..len], now)
@@ -55,6 +56,10 @@ fn flight(
             tls::channel_receive(to, receive, &mut packet[..len], now).unwrap()
         };
         assert_eq!(consumed, len as u64);
+        let progress = to.as_ref().progress();
+        let again = tls::channel_receive(to, receive, &mut duplicate[..len], now).unwrap();
+        assert_eq!(again, len as u64);
+        assert_eq!(to.as_ref().progress(), progress);
         if to.as_ref().progress() == tls::Progress::ChannelDone {
             return;
         }
@@ -117,6 +122,10 @@ fn admit(
             tls::channel_receive(left, client, &mut reply[..n], now).unwrap(),
             n as u64
         );
+        assert_eq!(
+            tls::channel_receive(left, client, &mut reply[..n], now).unwrap(),
+            n as u64
+        );
         first = receive(left, client);
         assert!(check(&first, wrong, now).is_err());
         assert!(check(&first, port, now + RETRY_NS + 1).is_err());
@@ -133,7 +142,11 @@ fn admit(
     if cached {
         tls::channel_group(&mut right, tls::KeyGroup::Secp256r1).unwrap();
     }
+    let mut duplicate = first;
     tls::channel_receive(&mut right, server, &mut first, now).unwrap();
+    let credit = right.as_ref().credit();
+    tls::channel_receive(&mut right, server, &mut duplicate, now).unwrap();
+    assert_eq!(right.as_ref().credit(), credit);
     flight(wire, left, client, &mut right, server, None, now);
     (right, remote)
 }

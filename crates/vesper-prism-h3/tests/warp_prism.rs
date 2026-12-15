@@ -1003,3 +1003,46 @@ fn vesper_endpoint_lossy_service_and_close_match_warp() {
         CloseReason::PeerApplication(close.0)
     );
 }
+
+#[cfg(feature = "vesper-endpoint")]
+#[test]
+fn vesper_endpoint_drops_duplicate_packets_across_reordering() {
+    use vesper_prism_h3::endpoint::Cipher;
+    let mut net = endpoint::Pair::new(Cipher::Aes128Gcm);
+    net.step();
+    let mut packets = vec![];
+    for payload in [b"first".as_slice(), b"second"] {
+        net.client.send_datagram(payload).unwrap();
+        for _ in 0..endpoint::PKT_QUEUE {
+            let mut packet = [0; endpoint::MTU];
+            let n = net.client.send(net.now, &mut packet).unwrap();
+            if n == 0 {
+                break;
+            }
+            packets.push(packet[..n].to_vec());
+        }
+    }
+    assert!(packets.len() >= 2);
+    for packet in packets.iter().rev() {
+        net.server.receive(&mut packet.clone(), net.now).unwrap();
+    }
+    assert_eq!(
+        net.server.recv_datagram().as_deref(),
+        Some(b"second".as_slice())
+    );
+    assert_eq!(
+        net.server.recv_datagram().as_deref(),
+        Some(b"first".as_slice())
+    );
+    let deadline = net.server.deadline();
+    for packet in &mut packets {
+        net.server.receive(packet, net.now + 1).unwrap();
+    }
+    assert_eq!(net.server.recv_datagram(), None);
+    assert_eq!(net.server.deadline(), deadline);
+    net.step();
+    for packet in &mut packets {
+        net.server.receive(packet, net.now).unwrap();
+    }
+    assert_eq!(net.server.recv_datagram(), None);
+}
