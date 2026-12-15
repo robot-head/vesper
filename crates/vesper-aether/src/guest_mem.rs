@@ -160,6 +160,12 @@ impl GuestMemory {
         (&self.bytes, &self.table)
     }
 
+    /// The PVH loader resolves GPAs using the paired layout words.
+    #[cfg(feature = "vesper-port")]
+    pub(crate) fn boot_memory(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+
     /// Return the whole device range or an empty slice for an unmapped range.
     /// Callers must validate its size before writing any bytes.
     #[cfg(feature = "vesper-port")]
@@ -170,12 +176,29 @@ impl GuestMemory {
         }
     }
 
-    /// Independent backing-store write for device differential tests.
-    #[cfg(all(test, feature = "vesper-port"))]
+    /// The Rust loader and device differentials must not call the candidate
+    /// memory operations when both implementations are linked.
     pub(crate) fn write_reference(&mut self, gpa: u64, bytes: &[u8]) -> Result<(), MemError> {
-        let off = self.locate_reference(gpa, bytes.len() as u64)?;
-        self.bytes[off..off + bytes.len()].copy_from_slice(bytes);
-        Ok(())
+        #[cfg(feature = "vesper-port")]
+        {
+            let off = self.locate_reference(gpa, bytes.len() as u64)?;
+            self.bytes[off..off + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        self.write(gpa, bytes)
+    }
+
+    pub(crate) fn zero_reference(&mut self, gpa: u64, len: u64) -> Result<(), MemError> {
+        #[cfg(feature = "vesper-port")]
+        {
+            let off = self.locate_reference(gpa, len)?;
+            let n = usize::try_from(len).map_err(|_| MemError::TooLarge)?;
+            self.bytes[off..off + n].fill(0);
+            Ok(())
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        self.fill_zero(gpa, len)
     }
 
     /// Read-write device authorizations covering exactly the guest RAM.

@@ -2,27 +2,15 @@
 // from pvh::build_test_pvh_elf, use the same loader.
 use @vesper/aether-boot::{
     BOOT_GDT_GPA, START_INFO_GPA, CMDLINE_GPA, ELF_HEADER_BYTES, PHDR_BYTES, MAX_PHDRS,
-    XEN_ELFNOTE_PHYS32_ENTRY, pvh_parse
+    XEN_ELFNOTE_PHYS32_ENTRY, pvh_parse, pvh_records, pvh_cmdline, RAM_PAIR_WORDS, MEMMAP_GPA,
+    CMDLINE_MAX_BYTES, BOOT_GDT_BYTES, INFO_BYTES, MAP_BYTES, CR0_PE_ET, CODE_LIMIT_SELECTOR,
+    DATA_LIMIT_SELECTOR, TSS_LIMIT_SELECTOR, FLAT_SEGMENT_FLAGS
 };
 
 pub const RAM_BYTES: u64 = 2097152;
 pub const ENTRY_GPA: u64 = 0x100000;
 pub const MAGIC_BYTE: u64 = 0x78;
-pub const INFO_VERSION: u64 = 1;
-const START_MAGIC: u64 = 0x336ec578;
-const MEMMAP_GPA: u64 = 0x7000;
-const MEMMAP_RAM: u64 = 1;
 pub const CMDLINE: Str = "console=none";
-const CMDLINE_MAX_BYTES: u64 = 4096;
-const CODE_GDT: u64 = 0x00cf9b000000ffff;
-const DATA_GDT: u64 = 0x00cf93000000ffff;
-const TSS_GDT: u64 = 0x00008b0000000067;
-const GDT_BYTES: u64 = 32;
-const CR0_PE_ET: u64 = 0x11;
-const CODE_LIMIT_SELECTOR: u64 = 0x010b0008ffffffff;
-const DATA_LIMIT_SELECTOR: u64 = 0x01030010ffffffff;
-const TSS_LIMIT_SELECTOR: u64 = 0x010b001800000067;
-const FLAT_SEGMENT_FLAGS: u64 = 0x0000000100010100;
 
 const ELF_IDENT: u64 = 0x00010102464c457f;
 const ET_EXEC: u16 = 2;
@@ -72,27 +60,6 @@ enum Note: _ {
     Kind = 8,
     Owner = 12,
     Entry = 16
-}
-
-enum Info: _ {
-    Magic = 0,
-    Version = 4,
-    Cmdline = 24,
-    Map = 40,
-    Count = 48
-}
-
-enum Map: _ {
-    Address = 0,
-    Size = 8,
-    Kind = 16
-}
-
-enum Gdt: _ {
-    Null = 0,
-    Code = 8,
-    Data = 16,
-    Task = 24
 }
 
 enum Segment: _ {
@@ -147,8 +114,6 @@ pub fn guest_elf() -> ChunkSeq[u8] {
     elf
 }
 
-const REGION_WORDS: u64 = 2;
-
 fn table(words: u64) -> ChunkSeq[u64] {
     let mut values = ChunkSeq::with_capacity[u64](words);
     values.resize(words, 0);
@@ -161,15 +126,14 @@ fn parse(
     capacity: u64,
     inout segments: Slice[u64]
 ) -> Option[(u64, u64)] {
-    if cmdline.len() >= CMDLINE_MAX_BYTES || capacity < CMDLINE_GPA +% CMDLINE_MAX_BYTES {
+    if capacity < CMDLINE_GPA +% CMDLINE_MAX_BYTES {
         return Option::None;
     }
-    for byte in cmdline {
-        if byte == 0 {
-            return Option::None;
-        }
+    match pvh_cmdline(in cmdline) {
+        Result::Err(_) => return Option::None,
+        Result::Ok(_) => (),
     }
-    let mut ram = table(REGION_WORDS);
+    let mut ram = table(RAM_PAIR_WORDS);
     ram.try_set(1, capacity);
     match pvh_parse(in elf, in ram.as_slice(), inout segments) {
         Result::Ok((entry, count)) => Option::Some((widen_u64(entry), count)),
@@ -177,8 +141,18 @@ fn parse(
     }
 }
 
-fn put(base: u64, offset: u64, value: u64) eff [Ffi[KvmHost]] {
-    let _ = KvmHost::store(base +% offset, in value, WORD_BYTES);
+const MAP_OFFSET: u64 = BOOT_GDT_BYTES +% INFO_BYTES;
+const RECORD_BYTES: u64 = MAP_OFFSET +% MAP_BYTES;
+
+fn records(capacity: u64) -> Option[ChunkSeq[u8]] {
+    let mut ram = table(RAM_PAIR_WORDS);
+    ram.try_set(1, capacity);
+    let mut bytes = ChunkSeq::with_capacity[u8](RECORD_BYTES);
+    bytes.resize(RECORD_BYTES, 0);
+    if !pvh_records(in ram.as_slice(), 0, BOOT_GDT_BYTES, MAP_OFFSET, inout bytes.as_slice_mut()) {
+        return Option::None;
+    }
+    Option::Some(bytes)
 }
 
 // The caller supplies a fresh, zeroed anonymous mapping of capacity
@@ -195,6 +169,10 @@ pub fn load_elf(
         Option::Some(pair) => pair,
         Option::None => return Option::None,
     };
+    let data = match records(capacity) {
+        Option::Some(bytes) => bytes,
+        Option::None => return Option::None,
+    };
     for i in 0..count {
         let row = i *% SEGMENT_WORDS;
         let address = segments.try_get(row +% Segment::Address).unwrap_or(0);
@@ -206,24 +184,15 @@ pub fn load_elf(
             let _ = KvmHost::copy_bytes(base +% address, in elf[start..start +% len]);
         }
     }
-    let gdt = base +% BOOT_GDT_GPA;
-    put(gdt, Gdt::Null, 0);
-    put(gdt, Gdt::Code, CODE_GDT);
-    put(gdt, Gdt::Data, DATA_GDT);
-    put(gdt, Gdt::Task, TSS_GDT);
+    let bytes = data.as_slice();
+    let info = BOOT_GDT_BYTES;
+    let map = MAP_OFFSET;
+    let _ = KvmHost::copy_bytes(base +% BOOT_GDT_GPA, in bytes[0..info]);
+    let _ = KvmHost::copy_bytes(base +% START_INFO_GPA, in bytes[info..map]);
+    let _ = KvmHost::copy_bytes(base +% MEMMAP_GPA, in bytes[map..RECORD_BYTES]);
     if cmdline.try_get(0) != Option::None {
         let _ = KvmHost::copy_bytes(base +% CMDLINE_GPA, in cmdline);
     }
-    let map = base +% MEMMAP_GPA;
-    put(map, Map::Address, 0);
-    put(map, Map::Size, capacity);
-    put(map, Map::Kind, MEMMAP_RAM);
-    let info = base +% START_INFO_GPA;
-    put(info, Info::Magic, START_MAGIC);
-    put(info, Info::Version, INFO_VERSION);
-    put(info, Info::Cmdline, CMDLINE_GPA);
-    put(info, Info::Map, MEMMAP_GPA);
-    put(info, Info::Count, 1);
     Option::Some(entry)
 }
 
@@ -285,7 +254,7 @@ pub fn cpu(
     special.tr_limit_selector = TSS_LIMIT_SELECTOR;
     special.tr_flags = 0;
     special.gdt0 = BOOT_GDT_GPA;
-    special.gdt1 = GDT_BYTES -% 1;
+    special.gdt1 = BOOT_GDT_BYTES -% 1;
     special.cr0 = CR0_PE_ET;
     special.cr4 = 0;
     special.efer = 0;
