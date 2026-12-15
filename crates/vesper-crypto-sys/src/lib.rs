@@ -49,7 +49,7 @@
 pub mod pages;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicPtr, Ordering};
 
 use aes::cipher::typenum::Unsigned;
 use aes::cipher::{
@@ -787,6 +787,40 @@ pub mod ecdh {
 
 pub struct Ecdh(ring::agreement::EphemeralPrivateKey);
 
+/// Export ABI v4 lends extern handles to a call and cannot retain one
+/// inside an exported struct. Let its owner supply an opaque, initially
+/// empty slot across calls. The slot stores only the non-exportable key.
+pub type EcdhSlot = AtomicPtr<core::ffi::c_void>;
+
+/// Transfers a fresh handle to the slot. A failed transfer consumes the
+/// supplied key and leaves the previous occupant intact.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vcr_ecdh_put(slot: &EcdhSlot, key: *mut Ecdh) -> u32 {
+    if key.is_null() {
+        return FAILED;
+    }
+    if slot
+        .compare_exchange(
+            std::ptr::null_mut(),
+            key.cast(),
+            Ordering::Release,
+            Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        // SAFETY: this sink received ownership and the transfer failed.
+        unsafe { vcr_ecdh_free(key) };
+        return FAILED;
+    }
+    OK
+}
+
+/// Returns the held key once. Owners must drain the slot on abandonment.
+#[unsafe(no_mangle)]
+pub extern "C" fn vcr_ecdh_take(slot: &EcdhSlot) -> *mut Ecdh {
+    slot.swap(std::ptr::null_mut(), Ordering::Acquire).cast()
+}
+
 /// Creates one ephemeral key and writes its uncompressed SEC1 public
 /// point. Returns null without writing on an unsupported curve or error.
 #[unsafe(no_mangle)]
@@ -1399,6 +1433,8 @@ pub fn symbols() -> Vec<(&'static str, *const u8)> {
         ("vcr_aes_free", vcr_aes_free as *const u8),
         ("vcr_aes_encrypt_block", vcr_aes_encrypt_block as *const u8),
         ("vcr_chacha20_block", vcr_chacha20_block as *const u8),
+        ("vcr_ecdh_put", vcr_ecdh_put as *const u8),
+        ("vcr_ecdh_take", vcr_ecdh_take as *const u8),
         ("vcr_ecdh_new", vcr_ecdh_new as *const u8),
         ("vcr_ecdh_agree", vcr_ecdh_agree as *const u8),
         ("vcr_ecdh_free", vcr_ecdh_free as *const u8),
