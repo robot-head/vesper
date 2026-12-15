@@ -168,6 +168,12 @@ The host reads the requested files and translates errors to `CaptureError`.
 The discovery test compares 117 cases with `capture::probe`, including
 both SPE names, invalid type values and every subset of format files.
 
+The private recorder differential tests compare 512 ring, epoch, eviction
+and error cases against Rust, including sealed bytes. A separate case checks
+parented obligation creation, hops, writes, digest and redaction of fields,
+images and values. The recorder must encode creation as Mint even when a
+parent exists. These tests use the generated ABI directly.
+
 The opt-in `checkpoint::vesper::{encode, decode}` adapter passes parked
 frames, journal entries, stack offsets and optional byte images to Vesper.
 Vesper writes version 2 and reads both versions, verifies the BLAKE3
