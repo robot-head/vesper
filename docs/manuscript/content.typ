@@ -1693,6 +1693,10 @@ The design defaults `macro_emits_effects` to an empty set. In the Stage 2 declar
 
 In `lean/AnvilIntegrationSafety.lean`, `transitive_confinement` checks the corresponding policy model for finite paths. Each step must justify its emissions against both sets and pass only a subset of its caller's rights to the next step. The theorem assumes complete effect inventories and decoded policy names. A host that runs components must also restrict imports and preopened directories. The declarative check runs without a WASI guest.
 
+For typed quotations, the runner checks the source package against the outermost caller before component execution. Every input must come from the same imported source. A failed parse, body resolution or authority check retires the expansion, so it cannot be the parent of a later call. The parent check requires a finished expansion in the same session.
+
+Forge stores each grant as a tag and an index. An exact grant names one authority, including its arguments. An argument-independent grant names an effect. Given a correctly encoded grant table, the extracted scan succeeds precisely when it finds one of these matches. The host must still supply the correct effect index and the complete grants of each caller and macro.
+
 The component host accounts for all linear memories in a store together and keeps a separate total for table elements. When one allocation grows, the host replaces its previous charge. The extracted `policy_growth` check rejects a sum that would wrap around, even when the configured limit is the largest machine word. This proof assumes that the host supplies the actual sizes and accounts for each allocation.
 
 ```rust
@@ -14317,6 +14321,8 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The caller supplies the AST tags and the two interned operators to the traversal. With a consistent index, missing operators prevent publication and every selected request uses the pair returned by lookup. The proposal function remains a parameter.],
   [#_evidence("ArenaCorrespondence", "entry_equation", "entry_fuel", "entry_rejected", "entry_changed", "entry_agrees", "entry_linked")],
   [The optimizer entry returns the original tree on a rejected table. For representable sizes, each successful rewrite uses complete, sorted type rows. The emitted entry agrees with its fuel program when the calls it makes agree. Each successful visit inherits the linked allocator result under the same ABI assumptions.],
+  [#_evidence("ArenaCorrespondence", "proposal_exact", "proposal_accepted", "proposal_linked", "plans_call", "plans_fuel", "plans_linked")],
+  [The generated callback checks the dispatch and decodes the plan returned by the solver. For any solver, each successful visit has a matching plan and agrees with the linked address, cursor and charge under the ABI assumptions. The solver may return no plan.],
   [#_evidence("ArenaCorrespondence", "drive_prefix", "attempt_linked", "module_linked")],
   [At any visit, the preceding visits determine the current AST. On success the installed words agree with the two linked allocator implementations, the continuation, alignment and work. On rejection the next visit receives the unchanged AST.],
   [#_evidence("ArenaCorrespondence", "bounds_equations", "searches_exist", "bounds_fuel")],
@@ -14351,6 +14357,12 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The extracted Forge limit check accepts precisely the allowed seven pairs of bounds and required nonzero inputs.],
   [#_evidence("ForgeCorrespondence", "emitted_growth")],
   [A growth request succeeds exactly when the previous charge fits the aggregate, the allocation does not shrink, and the new aggregate equals the mathematical sum within the cap.],
+  [#_evidence("ForgeCorrespondence", "emitted_begin")],
+  [The extracted entry point requires a known macro. A direct call requires a known package, while a nested call requires the same session and a finished parent. The host supplies these facts.],
+  [#_evidence("ForgeCorrespondence", "grant_loop_step", "fuel_step", "index_next", "fuel_scan", "scan_exact", "emitted_permitted", "grant_exact")],
+  [The executable grant scan and its fuel equations agree for every table with sufficient fuel. The scan checks all entries up to the first match and rejects an empty run.],
+  [#_evidence("ForgeCorrespondence", "word_present", "encoded_effect", "encoded_size", "encoded_match", "packed_grants")],
+  [Given the host layout, the packed scan accepts exactly a matching authority index or an argument-independent grant for its effect. The layout uses mathematical offsets and the proof rules out address wrap for the reads.],
   [#_evidence("ReleaseContract", "least_closed", "ceiling_exact", "upgrade_chain", "client_transport", "distinct_brand_rejected", "table_exact", "table_transport", "ordered_extension", "layout_bounds")],
   [Closed capability rows account for all finite paths. A compatible export preserves client predicates over identity and cost. Checked field layouts stay within their payload and follow the declared order.],
   [#_evidence("ScopedMemory", "separate_bytes", "diamond", "covered", "commute", "serializable", "path_order", "joined_order", "split_access", "common_order", "address_exact", "byte_covered", "machine_serializable", "unbounded_alias")],

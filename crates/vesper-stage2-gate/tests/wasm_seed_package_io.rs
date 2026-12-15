@@ -396,7 +396,7 @@ use @vesper/egraph::arena::{
     ArenaEffect, ArenaDecl, ArenaOp, arena_operators, arena_handler, arena_signature, arena_declaration,
     arena_declarations, arena_word, check_arena_bump, check_arena_install, check_arena_pattern
 };
-use @vesper/egraph::tail_arena::{fuse_tail_arena};
+use @vesper/egraph::tail_arena::{checked_proposal, fuse_tail_arena, search_arena};
 
 fn matches_handler(kind: u8, binder: u8, present: bool, label: u32, args: u64) -> bool {
     let selected = arena_handler(
@@ -452,6 +452,20 @@ fn plan_probe() -> bool {
         handler: 0, token: 9223372036854775808, cursor: 5, limit: 11, alignment: 4, bytes: 3
     };
     if decoded(in r, in ops, in data, in lhs, in rhs) { return false; }
+    if checked_proposal(in r, in |in _req, in _candidate| None).is_some() {
+        return false;
+    }
+    let broken = checked_proposal(in r, in |in req, in candidate| {
+        match search_arena(in req, in candidate) {
+            None => None,
+            Some(found) => {
+                let mut plan = found;
+                plan.expr_child1.clear();
+                Some(plan)
+            },
+        }
+    });
+    if broken.is_some() { return false; }
     // Actual extractor postorder. High-bit tokens use signed storage.
     ops.push(WORK);
     ops.push(ADDRESS);
