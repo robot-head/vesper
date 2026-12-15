@@ -435,8 +435,9 @@ runner builds. The live queries matched Rust's refusal at open.
 The CLI returns a generic failure after guest setup errors. Replay
 checks the host library's typed errors, including the operation and
 errno for failed ioctls. The separate UFFD tests cover concurrent
-workers. Seccomp installation remains outside this coverage. The Rust library still uses
-its original Linux entry points.
+workers. Seccomp installation remains outside this coverage. Linux
+x86-64 Rust users can opt into the [native Vesper host](../host/README.md#rust-consumers)
+with the `kvm` and `vesper-port` Cargo features together.
 
 Release ABBA with the native Stage 2 object measured the shared PVH ELF
 parser at 7.779× Rust (95% median interval 7.747–7.898) and the slot-plan
@@ -458,4 +459,4 @@ gives no evidence that the host permits virtualization.
 All three builds passed the 67 traces on an unprivileged Linux
 x86-64 host and returned 77 on the live probe. The Rust probe reported
 permission denied opening `/dev/kvm` (errno 13). No permissions were
-changed. The twenty-one pure unit tests passed in the evaluator.
+changed. The twenty-two pure unit tests passed in the evaluator.

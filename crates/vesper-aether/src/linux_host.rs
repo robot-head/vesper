@@ -5,7 +5,8 @@
 //! `-sys` crate runs bindgen against kernel headers at build time, which the
 //! hermetic Bazel build cannot do. The numbers use the generic `_IOC` encoding
 //! shared by x86_64 and AArch64; this module is built only there. KVM goes
-//! through the `kvm-ioctls` crate. Every unsafe block states its invariant.
+//! through `kvm-ioctls` by default, or the Vesper host ABI with `vesper-port`.
+//! Every unsafe block states its invariant.
 #![allow(unsafe_code)]
 
 #[cfg(feature = "uffd")]
@@ -1409,18 +1410,35 @@ mod seccomp_install {
     }
 }
 
+/// I/O port the test guest writes to.
 #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+pub const GUEST_PORT: u16 = 0x10;
+#[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+const GUEST_VM_ID: u64 = 1;
+#[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+const PVH_VM_ID: u64 = 2;
+
+#[cfg(all(feature = "kvm", feature = "vesper-port", target_arch = "x86_64"))]
+#[path = "port/kvm.rs"]
+mod kvm_port;
+#[cfg(all(feature = "kvm", feature = "vesper-port", target_arch = "x86_64"))]
+pub use kvm_port::*;
+
+#[cfg(all(feature = "kvm", not(feature = "vesper-port"), target_arch = "x86_64"))]
 pub use kvm::*;
-#[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "kvm",
+    any(test, not(feature = "vesper-port")),
+    target_arch = "x86_64"
+))]
 mod kvm {
+    use super::{GUEST_PORT, GUEST_VM_ID, PVH_VM_ID};
     use crate::host::{GuestRun, KvmError, PvhGuestRun, Unavailable};
     use crate::pvh::{BootCpuState, SegmentState};
     use crate::slot_plan::{KVM_MEM_READONLY, KvmHostLimits, KvmSlotPlan, PlannedRegion};
     use kvm_bindings::kvm_userspace_memory_region;
     use kvm_ioctls::{Cap, Kvm, VcpuExit};
 
-    /// I/O port the test guest writes to.
-    pub const GUEST_PORT: u16 = 0x10;
     const CODE_GPA: u64 = 0x1000;
     const DATA_GPA: u64 = 0x2000;
     const EXIT_BUDGET: u32 = 16;
@@ -1428,9 +1446,6 @@ mod kvm {
     const KVM_API_VERSION: i32 = 12;
     /// Every x86_64 CPU has MAXPHYADDR >= 36.
     const MIN_GUEST_PHYS_BITS: u8 = 36;
-    /// The VM ids of the two test runs' slot plans.
-    const GUEST_VM_ID: u64 = 1;
-    const PVH_VM_ID: u64 = 2;
     /// The PVH run's RAM (from GPA 0) and its kernel's entry point.
     const PVH_RAM_BYTES: u64 = 2 << 20;
     const PVH_ENTRY_GPA: u32 = 0x10_0000;

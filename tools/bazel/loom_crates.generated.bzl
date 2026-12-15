@@ -60,6 +60,11 @@ LOOM_CRATES = {
             ],
         ),
         struct(
+            name = "kvm-abi_package",
+            directory = "vesper/kvm-abi",
+            deps = ["//crates/vesper-aether:host_package"],
+        ),
+        struct(
             name = "mmio_package",
             directory = "vesper/mmio",
         ),
