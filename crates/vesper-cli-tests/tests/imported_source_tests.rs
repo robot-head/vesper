@@ -74,6 +74,7 @@ fn ast_lowering() {
 #[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn ported_crate_packages() {
     run_suites(&[
+        ("packages/vesper-fusion-api", 45),
         ("packages/vesper-semver", 83),
         ("crates/vesper-prism-h3/vesper", 22),
     ]);
