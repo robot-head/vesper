@@ -2,9 +2,7 @@
 // (crates/vesper-migrate/src/lib.rs). Every table is a flat `ChunkSeq` of copy
 // rows, and every name or text a range of one arena, so a lifted function is
 // a few ranges of the tables rather than a tree of owned strings.
-use self::text::{
-    BYTE_LBRACKET, BYTE_RBRACKET, Sp, compare, put, put_signed, put_u64, sp, sp_len
-};
+use self::text::{BYTE_LBRACKET, BYTE_RBRACKET, Sp, compare, put, put_signed, put_u64, sp, sp_len};
 use @vesper/migrate::{DeclarationNode};
 use @vesper/tool-kit::{byte_at};
 
@@ -67,7 +65,7 @@ pub fn scalar_signed(s: u8) -> bool {
 
 // The scalar spelled `name`, else `S_NONE`.
 pub fn scalar_of(in name: Slice[u8]) -> u8 {
-    for s in 1..wrapping_add(widen_u64(SCALAR_COUNT), 1) {
+    for s in 1..(widen_u64(SCALAR_COUNT) +% 1) {
         let code = wrapping_u8(s);
         if text_eq(in name, scalar_name(code)) {
             return code;
@@ -173,6 +171,7 @@ pub const E_PREPROCESSOR: u8 = 2;
 pub const E_IO: u8 = 3;
 pub const E_DUPLICATE: u8 = 4;
 pub const E_SYNTHESIS: u8 = 5;
+pub const E_OPTIONS: u8 = 6;
 
 pub fn error_kind_name(k: u8) -> Str {
     if k == E_LIMIT {
@@ -185,8 +184,38 @@ pub fn error_kind_name(k: u8) -> Str {
         "Io"
     } else if k == E_DUPLICATE {
         "Duplicate"
-    } else {
+    } else if k == E_SYNTHESIS {
         "Synthesis"
+    } else {
+        "Options"
+    }
+}
+
+// Resource budgets of one analysis (`Limits`).
+pub copy struct Limits {
+    pub source_bytes: u64,
+    pub total_bytes: u64,
+    pub files: u64,
+    pub nesting: u64,
+    pub items: u64,
+    pub parameters: u64,
+}
+
+const DEFAULT_SOURCE_BYTES: u64 = 1048576;
+const DEFAULT_TOTAL_BYTES: u64 = 8388608;
+const DEFAULT_FILES: u64 = 256;
+const DEFAULT_NESTING: u64 = 128;
+const DEFAULT_ITEMS: u64 = 4096;
+const DEFAULT_PARAMETERS: u64 = 64;
+
+pub fn default_limits() -> Limits {
+    Limits {
+        source_bytes: DEFAULT_SOURCE_BYTES,
+        total_bytes: DEFAULT_TOTAL_BYTES,
+        files: DEFAULT_FILES,
+        nesting: DEFAULT_NESTING,
+        items: DEFAULT_ITEMS,
+        parameters: DEFAULT_PARAMETERS,
     }
 }
 
@@ -275,6 +304,7 @@ pub const WK_NONE: u8 = 0;
 pub const WK_INT: u8 = 1;
 pub const WK_BYTES: u8 = 2;
 pub const WK_STRUCT: u8 = 3;
+pub const WK_BOOL: u8 = 4;
 
 // A struct field: the Vesper type text and the wire type when the field has
 // one (`WK_INT` with `signed` and `bits`, `WK_BYTES` with `n` bytes,
@@ -495,7 +525,7 @@ pub fn dup(inout st: St, s: Sp) -> Sp {
     while i < s.b {
         let c = byte_at(in st.arena.as_slice(), i);
         st.arena.push(c);
-        i = wrapping_add(i, 1);
+        i = (i +% 1);
     }
     sp(a, st.arena.len())
 }
@@ -581,16 +611,16 @@ pub fn sort_refusals(inout st: St, inout rows: ChunkSeq[Refusal]) {
         let key = rows.try_get(i).unwrap_or(blank_refusal());
         let mut j = i;
         while j > 0 {
-            let prev = rows.try_get(wrapping_sub(j, 1)).unwrap_or(blank_refusal());
+            let prev = rows.try_get((j -% 1)).unwrap_or(blank_refusal());
             if refusal_cmp(in st, prev, key) == 2 {
                 rows.try_set(j, prev);
-                j = wrapping_sub(j, 1);
+                j = (j -% 1);
             } else {
                 break;
             }
         }
         rows.try_set(j, key);
-        i = wrapping_add(i, 1);
+        i = (i +% 1);
     }
 }
 
@@ -599,22 +629,22 @@ pub fn sort_refusals(inout st: St, inout rows: ChunkSeq[Refusal]) {
 pub fn all_refusals(inout st: St) -> ChunkSeq[Refusal] {
     let mut all: ChunkSeq[Refusal] = ChunkSeq::new[Refusal]();
     for i in 0..st.refusals.len() {
-        all.push(st.refusals.try_get(i).unwrap_or(blank_refusal()));
+        all.push(refusals_row(in st, i));
     }
     for i in 0..st.fns.len() {
-        let f = st.fns.try_get(i).unwrap();
+        let f = fns_row(in st, i);
         if !f.sys_ok {
             all.push(f.refusal);
         }
     }
     for i in 0..st.structs.len() {
-        let s = st.structs.try_get(i).unwrap();
+        let s = structs_row(in st, i);
         if !s.wire_ok {
             all.push(s.refusal);
         }
     }
     for i in 0..st.enums.len() {
-        let e = st.enums.try_get(i).unwrap();
+        let e = enums_row(in st, i);
         if !e.carrier_ok {
             all.push(e.refusal);
         }
@@ -626,7 +656,7 @@ pub fn all_refusals(inout st: St) -> ChunkSeq[Refusal] {
 // The struct or enum named `name`: its row index, or the table length.
 pub fn find_struct(in st: St, name: Sp) -> u64 {
     for i in 0..st.structs.len() {
-        let s = st.structs.try_get(i).unwrap();
+        let s = structs_row(in st, i);
         if sp_same(in st, s.name, name) {
             return i;
         }
@@ -636,7 +666,7 @@ pub fn find_struct(in st: St, name: Sp) -> u64 {
 
 pub fn find_enum(in st: St, name: Sp) -> u64 {
     for i in 0..st.enums.len() {
-        let e = st.enums.try_get(i).unwrap();
+        let e = enums_row(in st, i);
         if sp_same(in st, e.name, name) {
             return i;
         }
@@ -677,4 +707,82 @@ pub fn signed_text(inout st: St, negative: bool, mag: u64) -> Sp {
 
 pub fn len_of(s: Sp) -> u64 {
     sp_len(s)
+}
+
+// Rows for the fallbacks of `Option::unwrap_or`.
+pub fn blank_lparam() -> LParam {
+    LParam { name: sp(0, 0), mode: MODE_VALUE, has_footprint: false, fp0: 0, fpn: 0, ty: sp(0, 0) }
+}
+
+pub fn blank_lfn() -> LFn {
+    LFn {
+        name: sp(0, 0),
+        p0: 0,
+        pn: 0,
+        result: sp(0, 0),
+        sys_ok: false,
+        s0: 0,
+        sn: 0,
+        res: blank_sysval(),
+        refusal: blank_refusal(),
+        a0: 0,
+        an: 0,
+    }
+}
+
+pub fn blank_lstruct() -> LStruct {
+    LStruct { name: sp(0, 0), f0: 0, fc: 0, wire_ok: false, refusal: blank_refusal() }
+}
+
+pub fn blank_lvar() -> LVar {
+    LVar { name: sp(0, 0), negative: false, mag: 0 }
+}
+
+pub fn blank_lenum() -> LEnum {
+    LEnum {
+        name: sp(0, 0),
+        v0: 0,
+        vc: 0,
+        carrier_ok: false,
+        carrier: S_NONE,
+        refusal: blank_refusal(),
+    }
+}
+
+// Row readers over `in St`: reading a copy row through an `inout St` borrow
+// is refused by the native body hook, a read through `in St` is not.
+pub fn enums_row(in st: St, i: u64) -> LEnum {
+    st.enums.try_get(i).unwrap_or(blank_lenum())
+}
+
+pub fn fns_row(in st: St, i: u64) -> LFn {
+    st.fns.try_get(i).unwrap_or(blank_lfn())
+}
+
+pub fn rej_refs_row(in st: St, i: u64) -> Refusal {
+    st.rej_refs.try_get(i).unwrap_or(blank_refusal())
+}
+
+pub fn refusals_row(in st: St, i: u64) -> Refusal {
+    st.refusals.try_get(i).unwrap_or(blank_refusal())
+}
+
+pub fn structs_row(in st: St, i: u64) -> LStruct {
+    st.structs.try_get(i).unwrap_or(blank_lstruct())
+}
+
+pub fn sfields_row(in st: St, i: u64) -> LField {
+    st.sfields.try_get(i).unwrap_or(blank_field())
+}
+
+pub fn sysps_row(in st: St, i: u64) -> SysParam {
+    st.sysps.try_get(i).unwrap_or(blank_sysparam())
+}
+
+pub fn variants_row(in st: St, i: u64) -> LVar {
+    st.variants.try_get(i).unwrap_or(blank_lvar())
+}
+
+pub fn lparams_row(in st: St, i: u64) -> LParam {
+    st.lparams.try_get(i).unwrap_or(blank_lparam())
 }

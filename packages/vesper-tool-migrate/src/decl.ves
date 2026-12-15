@@ -6,23 +6,57 @@ use @vesper/migrate::{
     migrate_c_eval_binary, migrate_c_eval_int_literal, migrate_c_eval_unary,
     migrate_c_int_specifiers, migrate_rust_path_type_tag, migrate_type_parts
 };
+use self::model::{enums_row, rej_refs_row};
 use self::model::{
     CT_ARRAY, CT_BOOL, CT_ENUM, CT_POINTER, CT_REFUSED, CT_SCALAR, CT_STRUCT, CT_VOID, CTy,
-    E_DUPLICATE, E_LIMIT, E_SYNTAX, NULL_NONNULL, NULL_NULLABLE, NULL_UNSPECIFIED, R_BITFIELD,
-    R_FLOATING, R_FUNCTION_POINTER, R_GENERIC, R_INTERIOR, R_PLATFORM_WIDTH, R_UNSUPPORTED_TYPE,
-    Refusal, S_I16, S_I32, S_I64, S_I8, S_NONE, S_U16, S_U32, S_U64, S_U8, S_USIZE, St, SV_BOOL,
-    SV_ENUM, SV_SCALAR, SysVal, blank_cty, blank_sysval, bracket_text, decimal_text, dup, fail,
-    fail_str, find_enum, find_struct, intern, intern_str, put_sp, refusal, refusal_str, scalar_name,
-    scalar_of, sp_cmp, sp_is, sp_same, syntax, text_eq
+    E_DUPLICATE, E_LIMIT, E_SYNTAX, NULL_NONNULL, NULL_NULLABLE, NULL_UNSPECIFIED, R_AGGREGATE,
+    R_BITFIELD, R_FLOATING, R_FUNCTION_POINTER, R_GENERIC, R_INTERIOR, R_PLATFORM_WIDTH,
+    R_UNSUPPORTED_TYPE, Refusal, S_I16, S_I32, S_I64, S_I8, S_NONE, S_U16, S_U32, S_U64, S_U8,
+    S_USIZE, St, SV_BOOL, SV_ENUM, SV_SCALAR, SysVal, blank_cty, blank_sysval, bracket_text,
+    decimal_text, dup, fail, fail_str, find_enum, find_struct, intern, intern_str, put_sp, refusal,
+    refusal_str, scalar_name, scalar_of, sp_cmp, sp_is, sp_same, syntax, text_eq
 };
 use self::text::{
-    BYTE_COMMA, BYTE_DOT, BYTE_LBRACKET, BYTE_LPAREN, BYTE_MINUS, BYTE_RBRACKET, BYTE_LT, BYTE_RPAREN,
-    BYTE_SPACE, Sp, all_ident_bytes, digits_value, eq_str, find_byte, find_seq, is_alnum, is_space,
-    put, put_signed, put_u64, rfind_seq, sp, starts_with_str, trim_range
+    BYTE_COMMA, BYTE_DOT, BYTE_LBRACKET, BYTE_LPAREN, BYTE_MINUS, BYTE_RBRACKET, BYTE_LT,
+    BYTE_RPAREN, BYTE_SPACE, Sp, all_ident_bytes, digits_value, eq_str, find_byte, find_seq,
+    is_alnum, is_space, put, put_signed, put_u64, rfind_seq, sp, starts_with_str, trim_range
 };
 use @vesper/tool-kit::{byte_at, same};
 
 // DeclarationNode.kind and Declarations.error in @vesper/migrate.
+pub fn blank_node() -> DeclarationNode {
+    DeclarationNode {
+        kind: 0,
+        shape: 0,
+        conditional: false,
+        body: 0,
+        end_body: 0,
+        lifetime: 0,
+        end_lifetime: 0,
+        bounded: false,
+        receiver: false,
+        name: 0,
+        end_name: 0,
+        ty: 0,
+        end_ty: 0,
+        pointer: false,
+        shared: false,
+        array: false,
+        nonnull: false,
+        nullable: false,
+        nonnull_all: false,
+        returns_nonnull: false,
+        c_abi: false,
+        no_mangle: false,
+        variadic: false,
+        private_symbol: false,
+        no_prototype: false,
+        size: 0,
+        end_size: 0,
+        children: 0,
+    }
+}
+
 pub const FUNCTION: u64 = 0;
 pub const RECORD: u64 = 1;
 pub const ENUMERATION: u64 = 2;
@@ -74,6 +108,15 @@ pub const TAG_UNARY: u8 = 16;
 pub const TAG_RESULT: u8 = 17;
 pub const TAG_NAMED: u8 = 19;
 
+// Result tags of migrate_c_builtin_tag and migrate_c_int_specifiers.
+const BUILTIN_FIRST_SCALAR: u8 = 1;
+const BUILTIN_LAST_SCALAR: u8 = 9;
+const BUILTIN_BOOL: u8 = 10;
+const INT_FIRST_SCALAR: u8 = 1;
+const INT_LAST_SCALAR: u8 = 8;
+const INT_MIXED: u8 = 100;
+const INT_PLAIN_CHAR: u8 = 101;
+const INT_LONG: u8 = 102;
 const SIGNED_SIZE: Str = "isize";
 const UNKNOWN_TYPE_PREFIX: Str = "unknown type `";
 const UNKNOWN_TYPE_SUFFIX: Str = "` (not a public crate item or supported std type)";
@@ -84,12 +127,15 @@ const HEX: u8 = 16;
 const PLUS_OPERATOR_BASE: u64 = 13;
 const SIGN_BIT: u64 = 9223372036854775808;
 const I32_MAX: u64 = 2147483647;
-const I32_MIN_BITS: u64 = 18446744071562067968;
+pub const I32_MIN_BITS: u64 = 18446744071562067968;
 const U64_MAX: u64 = 18446744073709551615;
 const MAX_SYNTAX_DEPTH_WORDS: u64 = 2;
 
 pub fn node_at(in tree: Declarations, i: u64) -> DeclarationNode {
-    tree.nodes.try_get(i).unwrap()
+    match tree.nodes.try_get(i) {
+        Option::Some(n) => n,
+        Option::None => blank_node(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -121,7 +167,7 @@ pub fn local_type(in st: St, s: Sp) -> Sp {
     let head = t[0..first];
     if eq_str(in head, in "crate") || eq_str(in head, in "self") || eq_str(in head, in "super") {
         let last = rfind_seq(in t, in "::".as_bytes());
-        return sp(wrapping_add(s.a, wrapping_add(last, 2)), s.b);
+        return sp((s.a +% (last +% 2)), s.b);
     }
     s
 }
@@ -131,7 +177,7 @@ pub fn head_before_angle(in st: St, s: Sp) -> Sp {
     let t = st.arena[s.a..s.b];
     let cut = find_byte(in t, BYTE_LT, 0);
     let r = trim_range(in t, 0, cut);
-    sp(wrapping_add(s.a, r.0), wrapping_add(s.a, r.1))
+    sp((s.a +% r.a), (s.a +% r.b))
 }
 
 // The last `::` segment of `s`.
@@ -141,7 +187,7 @@ pub fn last_segment(in st: St, s: Sp) -> Sp {
     if last >= t.len() {
         return s;
     }
-    sp(wrapping_add(s.a, wrapping_add(last, 2)), s.b)
+    sp((s.a +% (last +% 2)), s.b)
 }
 
 // ---------------------------------------------------------------------------
@@ -150,7 +196,7 @@ pub fn last_segment(in st: St, s: Sp) -> Sp {
 // Whether `set` holds the name `s`.
 pub fn set_has(in st: St, in set: ChunkSeq[Sp], s: Sp) -> bool {
     for i in 0..set.len() {
-        if sp_same(in st, set.try_get(i).unwrap(), s) {
+        if sp_same(in st, set.try_get(i).unwrap_or(sp(0, 0)), s) {
             return true;
         }
     }
@@ -173,7 +219,7 @@ pub fn unique(inout st: St, inout set: ChunkSeq[Sp], s: Sp, in what: Str) eff [F
 // The row of `names` holding `s`, or `names.len()`.
 pub fn index_of(in st: St, in names: ChunkSeq[Sp], s: Sp) -> u64 {
     for i in 0..names.len() {
-        if sp_same(in st, names.try_get(i).unwrap(), s) {
+        if sp_same(in st, names.try_get(i).unwrap_or(sp(0, 0)), s) {
             return i;
         }
     }
@@ -204,11 +250,13 @@ pub fn parse_integer(in text: Slice[u8]) -> Int {
         negative = true;
         s = text[1..text.len()];
     }
-    let suffixes = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"];
+    let suffixes = [
+        "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"
+    ];
     for k in 0..12 {
         let suffix = suffixes[k];
         if ends_with_text(in s, suffix) {
-            s = s[0..wrapping_sub(s.len(), suffix.as_bytes().len())];
+            s = s[0..(s.len() -% suffix.as_bytes().len())];
             break;
         }
     }
@@ -250,7 +298,7 @@ pub fn parse_integer(in text: Slice[u8]) -> Int {
         // Every digit valid in the radix but the total overflowed.
         let mut valid = true;
         for i in 0..digits.len() {
-            let one = digits.as_slice()[i..wrapping_add(i, 1)];
+            let one = digits.as_slice()[i..(i +% 1)];
             if !digits_value(in one, radix, inout probe) {
                 valid = false;
             }
@@ -267,7 +315,7 @@ fn ends_with_text(in s: Slice[u8], in suffix: Str) -> bool {
     if b.len() > s.len() {
         return false;
     }
-    same(in s[wrapping_sub(s.len(), b.len())..s.len()], in b)
+    same(in s[(s.len() -% b.len())..s.len()], in b)
 }
 
 // `integer(span)` of a node span: fails as "invalid integer constant".
@@ -298,10 +346,10 @@ pub fn in_i32(v: u64) -> bool {
 
 // `eval_int_literal`: a C literal of the radix, within `int`.
 pub fn eval_literal(radix: u8, in digits: Slice[u8], inout v: u64) -> bool {
-    let mut out: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    out.push(0);
-    if migrate_c_eval_int_literal(radix, in digits, inout out.as_slice_mut()) {
-        v = out.try_get(0).unwrap();
+    let mut outb: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    outb.push(0);
+    if migrate_c_eval_int_literal(radix, in digits, inout outb.as_slice_mut()) {
+        v = outb.try_get(0).unwrap_or(0);
         return true;
     }
     false
@@ -309,22 +357,29 @@ pub fn eval_literal(radix: u8, in digits: Slice[u8], inout v: u64) -> bool {
 
 // `c_literal`: hexadecimal, octal (a leading `0`) or decimal.
 pub fn c_literal(in s: Slice[u8], inout v: u64) -> bool {
-    if s.len() >= 2 && byte_at(in s, 0) == 48 && (byte_at(in s, 1) == 120 || byte_at(in s, 1) == 88) {
+    if s.len() >= 2
+        && byte_at(in s, 0) == 48
+        && (byte_at(in s, 1) == 120 || byte_at(in s, 1) == 88)
+    {
         let digits = s[2..s.len()];
-        if digits.len() == 0 {
+        if digits.is_empty() {
             return false;
         }
         return eval_literal(HEX, in digits, inout v);
     }
-    let radix = if s.len() > 0 && byte_at(in s, 0) == 48 { OCTAL } else { DECIMAL };
+    let radix = if s.len() > 0 && byte_at(in s, 0) == 48 {
+        OCTAL
+    } else {
+        DECIMAL
+    };
     eval_literal(radix, in s, inout v)
 }
 
 // The value of the constant `name`, if an enumerator defined it.
 pub fn constant_of(in st: St, s: Sp, inout v: u64) -> bool {
     for i in 0..st.const_names.len() {
-        if sp_same(in st, st.const_names.try_get(i).unwrap(), s) {
-            v = st.const_values.try_get(i).unwrap();
+        if sp_same(in st, st.const_names.try_get(i).unwrap_or(sp(0, 0)), s) {
+            v = st.const_values.try_get(i).unwrap_or(0);
             return true;
         }
     }
@@ -342,10 +397,10 @@ pub fn expression(in st: St, in tree: Declarations, from: u64, to: u64, inout re
                 return false;
             }
             let token = sp(n.ty, n.end_ty);
-            if !constant_of(in st, token, inout value) {
-                if !c_literal(in st.arena[token.a..token.b], inout value) {
-                    return false;
-                }
+            if !constant_of(in st, token, inout value)
+                && !c_literal(in st.arena[token.a..token.b], inout value)
+            {
+                return false;
             }
         } else if n.kind == NEGATE {
             let v = match stack.pop() {
@@ -355,12 +410,12 @@ pub fn expression(in st: St, in tree: Declarations, from: u64, to: u64, inout re
             if !in_i32(v) {
                 return false;
             }
-            let mut out: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            out.push(0);
-            if !migrate_c_eval_unary(true, v, inout out.as_slice_mut()) {
+            let mut outb: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            outb.push(0);
+            if !migrate_c_eval_unary(true, v, inout outb.as_slice_mut()) {
                 return false;
             }
-            value = out.try_get(0).unwrap();
+            value = outb.try_get(0).unwrap_or(0);
         } else if n.kind >= PLUS && n.kind <= BIT_OR {
             let right = match stack.pop() {
                 Option::Some(x) => x,
@@ -370,20 +425,20 @@ pub fn expression(in st: St, in tree: Declarations, from: u64, to: u64, inout re
                 Option::Some(x) => x,
                 Option::None => return false,
             };
-            let mut out: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            out.push(0);
-            let op = wrapping_u8(wrapping_sub(n.kind, PLUS_OPERATOR_BASE));
-            if !migrate_c_eval_binary(op, left, right, inout out.as_slice_mut()) {
+            let mut outb: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            outb.push(0);
+            let op = wrapping_u8((n.kind -% PLUS_OPERATOR_BASE));
+            if !migrate_c_eval_binary(op, left, right, inout outb.as_slice_mut()) {
                 return false;
             }
-            value = out.try_get(0).unwrap();
+            value = outb.try_get(0).unwrap_or(0);
         } else {
             return false;
         }
         stack.push(value);
     }
     if stack.len() == 1 {
-        result = stack.try_get(0).unwrap();
+        result = stack.try_get(0).unwrap_or(0);
         return true;
     }
     false
@@ -399,7 +454,7 @@ pub fn push_ty(inout st: St, t: CTy) -> u64 {
 }
 
 pub fn ty_row(in st: St, i: u64) -> CTy {
-    st.tys.try_get(i).unwrap()
+    st.tys.try_get(i).unwrap_or(blank_cty(0))
 }
 
 pub fn refused_ty(inout st: St, reason: u8, in detail: Str) -> u64 {
@@ -428,7 +483,7 @@ pub fn named_ty(inout st: St, kind: u8, name: Sp) -> u64 {
 pub fn alias_row(in st: St, name: Sp) -> u64 {
     let i = index_of(in st, in st.alias_names, name);
     if i < st.alias_names.len() {
-        return st.alias_tys.try_get(i).unwrap();
+        return st.alias_tys.try_get(i).unwrap_or(0);
     }
     st.tys.len()
 }
@@ -449,10 +504,10 @@ pub fn define_alias(inout st: St, key: Sp, ty: u64) eff [Fail[u8]] {
 // The C builtin type `name` of `<stdint.h>`, `<stddef.h>` and `<stdbool.h>`.
 pub fn builtin_ty(inout st: St, name: Sp) -> u64 {
     let tag = migrate_c_builtin_tag(in st.arena[name.a..name.b]);
-    if tag == 10 {
+    if tag == BUILTIN_BOOL {
         return simple_ty(inout st, CT_BOOL);
     }
-    if tag >= 1 && tag <= 9 {
+    if tag >= BUILTIN_FIRST_SCALAR && tag <= BUILTIN_LAST_SCALAR {
         return scalar_ty(inout st, tag);
     }
     st.tys.len()
@@ -461,20 +516,20 @@ pub fn builtin_ty(inout st: St, name: Sp) -> u64 {
 // `integer_type`: the type of an integer specifier combination.
 pub fn integer_ty(inout st: St, in tags: Slice[u8]) -> u64 {
     let c = migrate_c_int_specifiers(in tags);
-    if c >= 1 && c <= 8 {
+    if c >= INT_FIRST_SCALAR && c <= INT_LAST_SCALAR {
         return scalar_ty(inout st, c);
     }
-    if c == 100 {
+    if c == INT_MIXED {
         return refused_ty(inout st, R_UNSUPPORTED_TYPE, in "mixed type specifiers");
     }
-    if c == 101 {
+    if c == INT_PLAIN_CHAR {
         return refused_ty(
             inout st,
             R_PLATFORM_WIDTH,
             in "plain `char` has implementation-defined signedness; use int8_t/uint8_t"
         );
     }
-    if c == 102 {
+    if c == INT_LONG {
         return refused_ty(
             inout st,
             R_PLATFORM_WIDTH,
@@ -543,7 +598,7 @@ pub fn unalias(inout st: St, d: DeclarationNode, initial: Sp) -> Unal eff [Fail[
                     // The group of the second node, relative to `t`.
                     if inner.end_ty <= text.len() && inner.ty <= inner.end_ty {
                         let r = trim_range(in text, inner.ty, inner.end_ty);
-                        let group = sp(wrapping_add(t.a, r.0), wrapping_add(t.a, r.1));
+                        let group = sp((t.a +% r.a), (t.a +% r.b));
                         // Only unwrap a name: complex types need the aggregate
                         // checks even when parenthesized.
                         if sp_len_nonzero(group) && all_ident_bytes(in st.arena[group.a..group.b]) {
@@ -558,10 +613,10 @@ pub fn unalias(inout st: St, d: DeclarationNode, initial: Sp) -> Unal eff [Fail[
         if at >= st.ra_names.len() {
             break;
         }
-        if st.ra_ambiguous.try_get(at).unwrap() {
+        if st.ra_ambiguous.try_get(at).unwrap_or(false) {
             return Unal { ok: false, node: node, t: t };
         }
-        let alias = st.ra_nodes.try_get(at).unwrap();
+        let alias = st.ra_nodes.try_get(at).unwrap_or(blank_node());
         if set_has(in st, in seen, t)
             || alias.shape == CALLBACK
             || (node.pointer && alias.pointer)
@@ -641,7 +696,7 @@ pub fn rust_value(inout st: St, t: Sp) -> ValueResult {
     }
     let e = find_enum(in st, t);
     if e < st.enums.len() {
-        let row = st.enums.try_get(e).unwrap();
+        let row = enums_row(in st, e);
         if !row.carrier_ok {
             let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
             put(inout o, in "enum `");
@@ -661,7 +716,7 @@ pub fn rust_value(inout st: St, t: Sp) -> ValueResult {
         put_sp(inout o, in st, t);
         put(inout o, in "` by value is not modelled by .vsys");
         let d = intern(inout st, in o.as_slice());
-        return ValueResult { ok: false, value: v, reason: 15, detail: d };
+        return ValueResult { ok: false, value: v, reason: R_AGGREGATE, detail: d };
     }
     if eq_str(in text, in SIGNED_SIZE) {
         let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -699,19 +754,24 @@ pub fn render_type(inout st: St, text: Sp) -> TypeResult eff [Fail[u8]] {
     render_part(inout st, text, 0, inout budget)
 }
 
-fn render_part(inout st: St, text_in: Sp, depth: u64, inout budget: u64) -> TypeResult eff [Fail[u8]] {
+fn render_part(
+    inout st: St,
+    text_in: Sp,
+    depth: u64,
+    inout budget: u64
+) -> TypeResult eff [Fail[u8]] {
     if depth > st.type_depth {
         return fail_str(inout st, E_LIMIT, 0, in "type nesting exceeded");
     }
     let r = trim_range(in st.arena[text_in.a..text_in.b], 0, sp_len_of(text_in));
-    let mut text = sp(wrapping_add(text_in.a, r.0), wrapping_add(text_in.a, r.1));
+    let mut text = sp((text_in.a +% r.a), (text_in.a +% r.b));
     if !contains_angle(in st, text) {
         text = local_type(in st, text);
     }
     let alias_at = index_of(in st, in st.ra_names, text);
     if alias_at < st.ra_names.len() {
-        let ambiguous = st.ra_ambiguous.try_get(alias_at).unwrap();
-        let alias = st.ra_nodes.try_get(alias_at).unwrap();
+        let ambiguous = st.ra_ambiguous.try_get(alias_at).unwrap_or(false);
+        let alias = st.ra_nodes.try_get(alias_at).unwrap_or(blank_node());
         if ambiguous || alias.private_symbol || alias.pointer || alias.shape == CALLBACK {
             let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
             unknown_type_text(in st, text, inout o);
@@ -720,7 +780,7 @@ fn render_part(inout st: St, text_in: Sp, depth: u64, inout budget: u64) -> Type
         // A short chain of tuple aliases can double the expansion at every
         // hop: bound all branches together, in addition to depth.
         let body = ty_of(inout st, alias);
-        let size = wrapping_sub(body.b, body.a);
+        let size = (body.b -% body.a);
         if size > budget {
             return fail_str(
                 inout st,
@@ -729,8 +789,8 @@ fn render_part(inout st: St, text_in: Sp, depth: u64, inout budget: u64) -> Type
                 in "type alias expansion exceeds source byte budget"
             );
         }
-        budget = wrapping_sub(budget, size);
-        let target = render_part(inout st, body, wrapping_add(depth, 1), inout budget);
+        budget = (budget -% size);
+        let target = render_part(inout st, body, (depth +% 1), inout budget);
         if !target.ok {
             return target;
         }
@@ -751,7 +811,7 @@ fn render_part(inout st: St, text_in: Sp, depth: u64, inout budget: u64) -> Type
     if tree.error != 0 {
         return syntax(inout st, in "malformed Rust type");
     }
-    if tree.nodes.len() == 0 {
+    if tree.nodes.is_empty() {
         return syntax(inout st, in "missing type");
     }
     let head = node_at(in tree, 0);
@@ -768,12 +828,12 @@ fn render_part(inout st: St, text_in: Sp, depth: u64, inout budget: u64) -> Type
         if node.end_ty > sp_len_of(text) || node.ty > node.end_ty {
             return syntax(inout st, in "invalid declaration span");
         }
-        let value = sp(wrapping_add(text.a, node.ty), wrapping_add(text.a, node.end_ty));
+        let value = sp((text.a +% node.ty), (text.a +% node.end_ty));
         if node.kind == OPERAND {
             let n = array_len(inout st, value);
             args.push(decimal_text(inout st, n));
         } else {
-            let part = render_part(inout st, value, wrapping_add(depth, 1), inout budget);
+            let part = render_part(inout st, value, (depth +% 1), inout budget);
             if !part.ok {
                 return part;
             }
@@ -781,11 +841,11 @@ fn render_part(inout st: St, text_in: Sp, depth: u64, inout budget: u64) -> Type
         }
     }
     if head.kind == PAREN {
-        if args.len() == 0 {
+        if args.is_empty() {
             return type_ok(intern_str(inout st, in "Unit"));
         }
         if args.len() == 1 && head.shape == PLAIN {
-            return type_ok(args.try_get(0).unwrap());
+            return type_ok(args.try_get(0).unwrap_or(sp(0, 0)));
         }
         let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
         o.push(BYTE_LPAREN);
@@ -797,9 +857,9 @@ fn render_part(inout st: St, text_in: Sp, depth: u64, inout budget: u64) -> Type
         if args.len() == 2 {
             let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
             o.push(BYTE_LBRACKET);
-            put_sp(inout o, in st, args.try_get(0).unwrap());
+            put_sp(inout o, in st, args.try_get(0).unwrap_or(sp(0, 0)));
             put(inout o, in "; ");
-            put_sp(inout o, in st, args.try_get(1).unwrap());
+            put_sp(inout o, in st, args.try_get(1).unwrap_or(sp(0, 0)));
             o.push(BYTE_RBRACKET);
             return type_ok(intern(inout st, in o.as_slice()));
         }
@@ -808,11 +868,11 @@ fn render_part(inout st: St, text_in: Sp, depth: u64, inout budget: u64) -> Type
     if head.end_name > sp_len_of(text) || head.name > head.end_name {
         return syntax(inout st, in "invalid declaration span");
     }
-    let name_abs = sp(wrapping_add(text.a, head.name), wrapping_add(text.a, head.end_name));
+    let name_abs = sp((text.a +% head.name), (text.a +% head.end_name));
     let t = local_type(in st, name_abs);
     let rej = rejected_row(in st, t);
     if rej < st.rej_names.len() {
-        let err = st.rej_refs.try_get(rej).unwrap();
+        let err = rej_refs_row(in st, rej);
         let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
         put(inout o, in "uses `");
         put_sp(inout o, in st, t);
@@ -856,7 +916,7 @@ fn render_part(inout st: St, text_in: Sp, depth: u64, inout budget: u64) -> Type
 }
 
 pub fn sp_len_of(s: Sp) -> u64 {
-    wrapping_sub(s.b, s.a)
+    (s.b -% s.a)
 }
 
 fn contains_angle(in st: St, s: Sp) -> bool {
@@ -870,7 +930,7 @@ pub fn join_args(inout o: ChunkSeq[u8], in st: St, in args: ChunkSeq[Sp]) {
             o.push(BYTE_COMMA);
             o.push(BYTE_SPACE);
         }
-        put_sp(inout o, in st, args.try_get(i).unwrap());
+        put_sp(inout o, in st, args.try_get(i).unwrap_or(sp(0, 0)));
     }
 }
 
@@ -898,13 +958,25 @@ pub fn aggregate_label(inout st: St, d: DeclarationNode, t: Sp) -> Label eff [Fa
     if d.array {
         let elem = render_type(inout st, t);
         if !elem.ok {
-            return Label { ok: false, has: false, text: sp(0, 0), reason: elem.reason, detail: elem.detail };
+            return Label {
+                ok: false,
+                has: false,
+                text: sp(0, 0),
+                reason: elem.reason,
+                detail: elem.detail
+            };
         }
         if d.size == d.end_size {
             if !d.pointer {
                 return syntax(inout st, in "unsized array by value");
             }
-            return Label { ok: true, has: true, text: slice_type(inout st, elem.text), reason: 0, detail: sp(0, 0) };
+            return Label {
+                ok: true,
+                has: true,
+                text: slice_type(inout st, elem.text),
+                reason: 0,
+                detail: sp(0, 0)
+            };
         }
         let size = span(inout st, d.size, d.end_size);
         let n = array_len(inout st, size);
@@ -914,12 +986,24 @@ pub fn aggregate_label(inout st: St, d: DeclarationNode, t: Sp) -> Label eff [Fa
         put(inout o, in "; ");
         put_u64(inout o, n);
         o.push(BYTE_RBRACKET);
-        return Label { ok: true, has: true, text: intern(inout st, in o.as_slice()), reason: 0, detail: sp(0, 0) };
+        return Label {
+            ok: true,
+            has: true,
+            text: intern(inout st, in o.as_slice()),
+            reason: 0,
+            detail: sp(0, 0)
+        };
     }
     if compound {
         let r = render_type(inout st, t);
         if !r.ok {
-            return Label { ok: false, has: false, text: sp(0, 0), reason: r.reason, detail: r.detail };
+            return Label {
+                ok: false,
+                has: false,
+                text: sp(0, 0),
+                reason: r.reason,
+                detail: r.detail
+            };
         }
         return Label { ok: true, has: true, text: r.text, reason: 0, detail: sp(0, 0) };
     }
