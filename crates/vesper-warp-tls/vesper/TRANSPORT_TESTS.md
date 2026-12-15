@@ -66,6 +66,20 @@ address metadata when observing protected sends.
 
 ## Prism H3 and UMEM
 
+The scheduled Vesper service in `vesper-prism-h3/vesper/warp/endpoint/src/service.ves`
+uses the same connection and stream offsets as Warp. Two tests cover the
+boundary between HTTP and the reliable transport.
+
+- `test_scheduled_direct_delivery_waits_for_data_and_fin` checks both ACK
+  orders for the frames produced by the HTTP driver. A single ACK must
+  leave the stream live and the last ACK reports `Finished` exactly once.
+- The Linux `:live_differential` scheduled exchange covers Warp's
+  `stream_endpoint.rs::closing_suppresses_queued_packets`. Each peer has
+  a protected STREAM packet waiting on TX when an invalid HTTP datagram
+  causes closure. The local peer sends only CONNECTION_CLOSE, its retry
+  keeps the same packet number and the draining peer sends nothing.
+  This runs over IPv4 and IPv6 UDP and mapped AF_XDP replay.
+
 | Rust suite | Candidate and remaining checks |
 | --- | --- |
 | H3 `src/{error,frame,message,priority,capsule}.rs`, `src/qpack/{huffman,prefix}.rs`, `frame_codec.rs`, `message_rules.rs`, `qpack_{encode_golden,qifs,rfc,tables}.rs`, `robustness.rs` | Run unchanged against the Vesper core in both builds, including malformed and golden inputs. |

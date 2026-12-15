@@ -63,7 +63,10 @@ pub fn local_credit(p: TransportParameters) -> PeerParams {
 
 test {
     use @vesper/prism-h3::{TransportError, SessionError, h3_code_webtransport};
-    use self::streams::{StreamEvent, warp_stream_event, warp_reset, warp_stage};
+    use @vesper/warp::FrameErr;
+    use self::streams::{
+        StreamEvent, warp_stream_event, warp_reset, warp_stage, warp_ack, warp_known
+    };
     use @vesper/prism-router::{RouterLimits, RouteFault, router_core_new, router_core_insert};
     use @vesper/prism-target::{TargetLimits, Utf8Policy};
 
@@ -306,6 +309,57 @@ test {
                 && buf[0..k].eq(in "\x15\x00\x03".as_bytes())
                 && warp_open(inout t, false) == Result::Ok(4)
                 && warp_open(inout t, true) == Result::Ok(2)
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn direct_delivery(fin_first: bool) -> bool eff [Fail[WarpError], Fail[FrameErr]] {
+        let mut t = transport(false, params(), params(), 16);
+        t.track_delivery = true;
+        let id = match warp_open(inout t, true) {
+            Result::Ok(id) => id,
+            Result::Err(_) => return false,
+        };
+        let mut data = ChunkSeq::new[u8]();
+        data.resize(32, 0);
+        let w = warp_write(inout t, id, in "body".as_bytes(), inout data.as_slice_mut());
+        warp_finish(inout t, id);
+        let mut fin = ChunkSeq::new[u8]();
+        fin.resize(32, 0);
+        let n = warp_control(inout t, inout fin.as_slice_mut());
+        if w.len != 4 || n == 0 {
+            return false;
+        }
+        if fin_first {
+            warp_ack(inout t, in fin[0..n]);
+        } else {
+            warp_ack(inout t, in data[0..w.used]);
+        }
+        let mut scratch = ChunkSeq::new[u8]();
+        scratch.resize(32, 0);
+        let _ = warp_control(inout t, inout scratch.as_slice_mut());
+        if warp_stream_event(inout t) != Option::None || !warp_known(in t, id, false) {
+            return false;
+        }
+        if fin_first {
+            warp_ack(inout t, in data[0..w.used]);
+        } else {
+            warp_ack(inout t, in fin[0..n]);
+        }
+        warp_stream_event(inout t) == Option::Some(StreamEvent::Finished(id))
+            && warp_stream_event(inout t) == Option::None
+    }
+
+    fn test_scheduled_direct_delivery_waits_for_data_and_fin() -> bool {
+        handle Fail[WarpError] in {
+            handle Fail[FrameErr] in {
+                direct_delivery(false) && direct_delivery(true)
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
         } with {
             return ok => ok,
             raise(_, _) => false,
