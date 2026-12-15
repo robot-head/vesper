@@ -13,6 +13,9 @@ pub copy enum Fixture {
     BlockAbsent,
     BlockMissingStatus,
     BlockTableWrite,
+    Network,
+    NetworkTxWritable,
+    NetworkRxTable,
     TxLoop,
     TxAlias,
     TxOverrun,
@@ -594,6 +597,142 @@ fn disk_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
     (0, 0)
 }
 
+// A split TX chain loops back to a larger scatter/gather RX chain.
+// Poison after the payload checks that only the used length is copied.
+const NET_NOTIFY: u32 = 24;
+const NET_HALT: u32 = 30;
+
+fn network_prepare(in h: Driver) eff [Ffi[KvmHost]] {
+    let ram = h.code;
+    put(
+        ram,
+        0x13000,
+        if h.fixture == Fixture::NetworkRxTable {
+            0x13000
+        } else {
+            0x19000
+        }
+    );
+    put(ram, 0x13008, 0x0001000300000010);
+    put(ram, 0x13010, 0x1a000);
+    put(ram, 0x13018, 0x0000000200000018);
+    put(ram, 0x13020, 0x1d000);
+    put(ram, 0x13028, 0x000000020000000c);
+    put(ram, 0x14000, 1 << 16);
+    put(ram, 0x14008, 0);
+    put(ram, 0x15000, 0);
+    put(ram, 0x16000, 0x1b000);
+    put(ram, 0x16008, 0x0001000100000010);
+    put(ram, 0x16010, 0x1c000);
+    put(
+        ram,
+        0x16018,
+        if h.fixture == Fixture::NetworkTxWritable {
+            0x0000000200000010
+        } else {
+            16
+        }
+    );
+    put(ram, 0x17000, 1 << 16);
+    put(ram, 0x17008, 0);
+    put(ram, 0x18000, 0);
+    put(ram, 0x19000, MMIO_POISON);
+    put(ram, 0x1a010, MMIO_POISON);
+    put(ram, 0x1b000, 0);
+    put(ram, 0x1b008, 0x1122334400000000);
+    put(ram, 0x1c000, 0x8877665544332211);
+    put(ram, 0x1c008, 0x0123456789abcdef);
+    put(ram, 0x1d000, MMIO_POISON);
+}
+
+fn network_reply(in h: Driver, step: u32) -> bool eff [Ffi[KvmHost]] {
+    let data = word(h.area, 40);
+    let ram = h.code;
+    match step {
+        1 | 29 => data == 0xa5a5a5a500000001,
+        2 => data == 0xa5a5a5a500000002,
+        3 => data == 0xa5a5a5a500010100,
+        4 => data == 0xa5a5a5a505dc0001,
+        24 => word(ram, 0x15000) == 0 && word(ram, 0x19000) == MMIO_POISON,
+        25 =>
+            word(ram, 0x15000) == 1 << 16
+                && word(ram, 0x15004) == 32 << 32
+                && word(ram, 0x18000) == 1 << 16
+                && word(ram, 0x18004) == 0
+                && word(ram, 0x19000) == 0
+                && word(ram, 0x19008) == 0x1122334400010000
+                && word(ram, 0x1a000) == 0x8877665544332211
+                && word(ram, 0x1a008) == 0x0123456789abcdef
+                && word(ram, 0x1a010) == MMIO_POISON,
+        26 => word(ram, 0x18000) == 2 << 16 && word(ram, 0x15000) == 1 << 16,
+        27 => word(ram, 0x18000) == 3 << 16 && word(ram, 0x15000) == 1 << 16,
+        28 =>
+            word(ram, 0x15000) == 3 << 16
+                && word(ram, 0x1500c) == 2
+                && word(ram, 0x15014) == 32 << 32
+                && word(ram, 0x1d000) == MMIO_POISON
+                && word(ram, 0x1a008) == 0xfedcba9876543210
+                && word(ram, 0x1a010) == MMIO_POISON,
+        _ => true,
+    }
+}
+
+fn network_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
+    if !network_reply(in h, step) {
+        return (-1, EIO);
+    }
+    if step == NET_HALT {
+        put(h.area, 8, 5);
+        return (0, 0);
+    }
+    if step == 0 {
+        network_prepare(in h);
+    } else if step == 25 {
+        // Invalid GSO header. Consume TX without delivering a frame.
+        put(h.code, 0x17000, 2 << 16);
+        put(h.code, 0x1b000, 0x100);
+    } else if step == 26 {
+        put(h.code, 0x17000, 3 << 16);
+        put(h.code, 0x1b000, 0);
+        put(h.code, 0x1c008, 0xfedcba9876543210);
+    } else if step == 27 {
+        // The first chain is too small. The second receives the queued frame.
+        put(h.code, 0x14000, 0x0002000000030000);
+    }
+    let (offset, access, data): (u64, u64, u64) = match step {
+        0 => (8, MMIO_READ, MMIO_POISON),
+        1 => (0x100, MMIO_READ, MMIO_POISON),
+        2 => (0x104, MMIO_READ, MMIO_POISON),
+        3 => (0x108, MMIO_READ, MMIO_POISON),
+        4 => (0x70, MMIO_WRITE, 1),
+        5 => (0x70, MMIO_WRITE, 3),
+        6 => (0x24, MMIO_WRITE, 1),
+        7 => (0x20, MMIO_WRITE, 1),
+        8 => (0x24, MMIO_WRITE, 0),
+        9 => (0x20, MMIO_WRITE, 0x10028),
+        10 => (0x70, MMIO_WRITE, 11),
+        11 | 17 => (0x38, MMIO_WRITE, 4),
+        12 => (0x80, MMIO_WRITE, 0x13000),
+        13 => (0x90, MMIO_WRITE, 0x14000),
+        14 => (0xa0, MMIO_WRITE, 0x15000),
+        15 | 21 => (0x44, MMIO_WRITE, 1),
+        16 => (0x30, MMIO_WRITE, 1),
+        18 => (0x80, MMIO_WRITE, 0x16000),
+        19 => (0x90, MMIO_WRITE, 0x17000),
+        20 => (0xa0, MMIO_WRITE, 0x18000),
+        22 => (0x70, MMIO_WRITE, 15),
+        23 | 27 => (0x50, MMIO_WRITE, 0),
+        28 => (0x60, MMIO_READ, MMIO_POISON),
+        29 => (0x64, MMIO_WRITE, 1),
+        _ => (0x50, MMIO_WRITE, 1),
+    };
+    put(h.area, 8, 6);
+    put(h.area, 32, 0xf0002000 +% offset);
+    put(h.area, 40, data);
+    put(h.area, 48, access);
+    (0, 0)
+}
+
 // Encode the little-endian kvm_run union, not a RunIo value. Both paths
 // have to snapshot and decode the same 48 bytes and follow data_offset.
 fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
@@ -610,6 +749,8 @@ fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
         _ => false,
     };
     match h.fixture {
+        Fixture::Network | Fixture::NetworkTxWritable | Fixture::NetworkRxTable =>
+            return network_trace(in h, index -% IO_RUN),
         Fixture::Block
         | Fixture::BlockAbsent
         | Fixture::BlockMissingStatus
@@ -806,6 +947,10 @@ pub fn complete(in h: Driver, status: i64) -> bool {
         Fixture::Kernel => false,
         Fixture::Guest => h.calls == HALT_RUN +% 1 && status == 0,
         Fixture::Pvh => h.calls == HALT_RUN +% 1 && status == 0,
+        Fixture::Network =>
+            h.calls == IO_RUN +% NET_HALT && status == 0 && h.output.try_get(0) == Option::None,
+        Fixture::NetworkTxWritable | Fixture::NetworkRxTable =>
+            h.calls == IO_RUN +% NET_NOTIFY && status == 1,
         Fixture::Block =>
             h.calls == IO_RUN +% BLOCK_HALT && status == 0 && h.output.try_get(0) == Option::None,
         Fixture::BlockAbsent => h.calls == IO_RUN && status == 1,

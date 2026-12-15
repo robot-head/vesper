@@ -1,0 +1,126 @@
+// One queue pair with a local loopback. No socket, TAP or host network.
+// Frame ownership stays here while the shared model accounts for queue
+// depth, drops, header requirements and the negotiated features.
+use @vesper/aether-net::{
+    NetState, net_state_new, net_config, net_device_features, net_activate, net_reset,
+    net_rx_backlog, net_tx, net_inject, net_rx_first, NET_CONFIG_BYTES, NET_HDR_BYTES,
+    NET_ETHERNET_HEADER_BYTES, NET_F_MRG_RXBUF, NET_RX_BACKLOG, NET_TX_ACCEPT, NET_RX_ONE
+};
+
+const PAIRS: u16 = 1;
+const PAIR: u16 = 0;
+const MTU: u16 = 1500;
+const LENGTH_BYTES: u64 = 2;
+const NUM_BUFFERS_OFFSET: u64 = 10;
+const SINGLE_BUFFER: u16 = 1;
+const MAC: u64 = 0x010000000002;
+const MAC_BYTES: u64 = 6;
+const WORD: u64 = 8;
+
+pub struct Nic {
+    state: NetState,
+    frames: ChunkSeq[u8],
+    front: u64,
+    pub config: ChunkSeq[u8],
+    pub offered: u64,
+}
+
+pub fn nic_new() -> Nic {
+    let mut mac = ChunkSeq::new[u8]();
+    mac.resize(WORD, 0);
+    mac.try_write_u64_le(0, MAC);
+    let state = net_state_new(in mac[0..MAC_BYTES], MTU, PAIRS);
+    let mut config = ChunkSeq::new[u8]();
+    config.resize(NET_CONFIG_BYTES, 0);
+    let _ = net_config(in state, inout config.as_slice_mut());
+    // Each RX chain must hold a complete frame.
+    let features = net_device_features(in state);
+    let offered = features ^ (features & NET_F_MRG_RXBUF);
+    Nic { state, frames: ChunkSeq::new[u8](), front: 0, config, offered }
+}
+
+pub fn nic_activate(inout nic.{state}: Nic, features: u64) {
+    net_activate(inout nic.state, features);
+}
+
+pub fn nic_reset(inout nic.{state, front}: Nic) {
+    net_reset(inout nic.state);
+    nic.front = 0;
+}
+
+pub fn pending(in nic: Nic) -> u64 {
+    net_rx_backlog(in nic.state)
+}
+
+fn stride() -> u64 {
+    LENGTH_BYTES +% NET_ETHERNET_HEADER_BYTES +% widen_u64(MTU)
+}
+
+pub fn loopback(inout nic: Nic, in readable: Slice[u8]) {
+    let queued = pending(in nic);
+    if net_tx(inout nic.state, in readable, queued) != NET_TX_ACCEPT {
+        return;
+    }
+    let header = NET_HDR_BYTES;
+    let length = readable.len() -% header;
+    if !net_inject(inout nic.state, PAIR, length) {
+        return;
+    }
+    let slot = (nic.front +% queued) % NET_RX_BACKLOG;
+    let offset = slot *% stride();
+    let end = offset +% LENGTH_BYTES +% length;
+    if end > nic.frames.len() {
+        nic.frames.resize(end, 0);
+    }
+    nic.frames.try_write_u16_le(offset, wrapping_u16(length));
+    let _ = nic.frames.try_copy_from(offset +% LENGTH_BYTES, in readable[header..readable.len()]);
+}
+
+// The response starts zeroed. A short or mixed-direction chain consumes
+// no frame. The caller publishes a zero-length completion for that chain.
+pub fn receive(inout nic: Nic, readable_empty: bool, inout response: Slice[u8]) -> u64 {
+    if pending(in nic) == 0 {
+        return 0;
+    }
+    let slot = nic.front *% stride();
+    let length = widen_u64(nic.frames.try_read_u16_le(slot).unwrap_or(0));
+    if net_rx_first(inout nic.state, PAIR, length, readable_empty, response.len()) != NET_RX_ONE {
+        return 0;
+    }
+    let frame = slot +% LENGTH_BYTES;
+    response.try_write_u16_le(NUM_BUFFERS_OFFSET, SINGLE_BUFFER);
+    let _ = response.try_copy_from(NET_HDR_BYTES, in nic.frames[frame..frame +% length]);
+    nic.front = (nic.front +% 1) % NET_RX_BACKLOG;
+    NET_HDR_BYTES +% length
+}
+
+test {
+    fn test_frame_lifetime_and_backpressure() -> bool {
+        let mut nic = nic_new();
+        let mut packet = ChunkSeq::new[u8]();
+        packet.resize(32, 0);
+        let mut reply = ChunkSeq::new[u8]();
+        reply.resize(64, 0);
+        packet.try_set(1, 1);
+        loopback(inout nic, in packet.as_slice());
+        if pending(in nic) != 0 {
+            return false;
+        }
+        packet.try_set(1, 0);
+        packet.try_set(NET_HDR_BYTES, 123);
+        loopback(inout nic, in packet.as_slice());
+        if receive(inout nic, true, inout reply[0..31]) != 0 || pending(in nic) != 1 {
+            return false;
+        }
+        if receive(inout nic, true, inout reply.as_slice_mut()) != 32
+            || reply.try_get(NET_HDR_BYTES) != Option::Some(123)
+            || reply.try_read_u16_le(NUM_BUFFERS_OFFSET) != Option::Some(1)
+            || pending(in nic) != 0
+        {
+            return false;
+        }
+        loopback(inout nic, in packet.as_slice());
+        nic_reset(inout nic);
+        pending(in nic) == 0 && nic.front == 0
+    }
+}

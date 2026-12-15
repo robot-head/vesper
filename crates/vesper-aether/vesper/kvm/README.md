@@ -84,9 +84,23 @@ transport stages the completions before scattering response bytes and
 publishing the used index. The Rust loader comparison includes a
 511-byte invalid disk and a guest that probes a three-sector disk.
 
+## VirtIO network loopback
+
+MMIO address 0xf0002000 exposes one queue pair with a 1,500-byte
+MTU and MAC address 02:00:00:00:00:01. This is an in-memory loopback
+with no host network access. Queue 1 transmits a frame to the device.
+Queue 0 receives it into one writable chain with a new 12-byte header.
+The `@vesper/aether-net` model validates transmit headers and accounts
+for up to 256 pending frames. A transmit notification also checks for
+posted receive buffers. If none are ready the frame waits for an RX
+notification. A short receive chain completes with zero used bytes
+and leaves the frame queued. Reset drops the backlog. The guest
+can negotiate MAC, link status and MTU. Mergeable receive buffers
+and multiple queue pairs are disabled.
+
 ## Replay
 
-Before opening the device, the binary runs 36 deterministic traces
+Before opening the device, the binary runs 39 deterministic traces
 through the same setup, register initialization, exit loop and cleanup as
 the live path. The fixtures model the Linux x86-64 UAPI with synthetic
 file descriptors. They use real anonymous mappings and never send
@@ -133,6 +147,12 @@ and unsupported requests, device identification and used-ring wrap.
 They also reject access without an image, a missing status buffer and
 a destination overlapping queue memory.
 
+Three network traces check the MAC, link status and MTU, preposted
+receive buffers, chained transmit and receive, invalid GSO drops,
+a short chain followed by successful delivery, interrupt status
+and untouched bytes beyond the used length. A writable TX descriptor
+and an RX destination inside its own ring must fail.
+
 ## Test inventory
 
 The Rust `boot`, `pvh_port`, `slot_plan`, `slot_plan_port` and `kvm`
@@ -160,7 +180,7 @@ Exit 0 requires both live guests to pass. Exit 77 means that opening
 failed trace, allocation, output or live run. A successful replay alone
 gives no evidence that the host permits virtualization.
 
-All three builds passed the 36 traces on an unprivileged Linux
+All three builds passed the 39 traces on an unprivileged Linux
 x86-64 host and returned 77 on the live probe. The Rust probe reported
 permission denied opening `/dev/kvm` (errno 13). No permissions were
-changed. The eight pure unit tests passed in the evaluator.
+changed. The nine pure unit tests passed in the evaluator.

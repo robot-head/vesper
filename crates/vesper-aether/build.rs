@@ -16,7 +16,7 @@ const PARTS: &[&str] = &[
     "src/seccomp",
     "src/guest_mem",
     "block/src/lib",
-    "src/net",
+    "net/src/lib",
     "src/vsock",
     "src/vmgenid",
     "mmio/src/lib",
