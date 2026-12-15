@@ -688,16 +688,19 @@ impl<D: Driver<NativeTask>> NativeRuntime<D> {
         prepare: impl FnOnce(&mut Fiber, &mut [u8]),
     ) -> Option<(u64, ReapToken)> {
         let (fiber, _) = owner.as_mut()?;
-        let (lease, token) = self
+        let reserved = self
             .scope
             .borrow_mut()
             .shard
             .as_mut()
             .filter(|shard| shard.accepts_tickets(tickets))?
-            .acquire_batch(step, |payload| {
-                prepare(fiber, payload);
-                tickets
-            })?;
+            .reserve(step)?;
+        // Preparation may drop or resume another retained task. It needs
+        // the scope available to transfer that task's lease to its ring.
+        let (lease, token) = reserved.prepare(|payload| {
+            prepare(fiber, payload);
+            tickets
+        });
         let (fiber, file) = owner.take()?;
         let mut task = NativeTask::scoped(fiber, file, &self.scope);
         task.escrow = Some(lease);
@@ -723,13 +726,23 @@ impl<D: Driver<NativeTask>> NativeRuntime<D> {
     pub fn tick(&mut self, wait: bool) -> io::Result<bool> {
         let ran = self.scheduler.tick(wait && self.pending_reapers() == 0);
         self.collect();
-        let reaped = self
+        let poll = self
             .scope
             .borrow_mut()
             .shard
             .as_mut()
-            .and_then(PulseWorkerShard::poll_one)
-            .is_some_and(|poll| poll.is_ready());
+            .and_then(PulseWorkerShard::take_reap);
+        let reaped = poll.is_some_and(|poll| {
+            // Like prepare, the cleanup callback can release another task.
+            let polled = poll();
+            self.scope
+                .borrow_mut()
+                .shard
+                .as_mut()
+                .expect("admitted worker")
+                .finish_reap(polled)
+                .is_ready()
+        });
         ran.map(|ran| ran || reaped)
     }
     fn collect(&mut self) {
