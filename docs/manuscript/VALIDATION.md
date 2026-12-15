@@ -1,5 +1,21 @@
 # Manuscript publication checks
 
+## Chapter 1 emitted temporary lookups (#7802)
+
+**Owner review requested** for the Typst matrix and both records.
+The continuation controls from
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`
+passed in both modes with the CLI identified in the next section.
+Focused replay covered 16 roots and 264 required dependencies across
+18,338 constants, with only `Classical.choice`, `propext` and
+`Quot.sound`. The two temporary lookups assume a valid indexed
+table, a writable block, an idle SSA call stack and bounded result
+storage. The CFG pop regression passed on the composed CLI, including
+negative cases, user-defined methods, empty and discarded results and
+the Lean equations for arbitrary arrays. Reproduce with
+`cargo +1.100.0 test --locked -p vesper-cli-tests --test verify_extract_cli -- cfg_pop_reads_before_updating_the_original_field --exact`
+with `VESPER_LEAN` set to the Lean 4.35.0 binary.
+
 ## Chapter 1 session insertion and integrated replay (#7802)
 
 **Owner review requested** for all manuscript changes.
