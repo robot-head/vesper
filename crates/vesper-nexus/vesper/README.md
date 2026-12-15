@@ -70,6 +70,14 @@ The differential checks the three fault variants, call fuel, UTF-8 and malformed
 
 These are opt-in execution paths. The KV linker admits the fixture's interface subset, one-page memory provider and instance layout. The other store operations, general stack switching, the full SimPulse journal with timer and I/O events, and production scheduling still use the Rust host.
 
+## Stream filters
+
+`wasm_filter_ring` manages at most 4,096 slots and 256 filter instances. Give each ring a unique issuer and a fixed host-owned image of the size returned by `ring_geometry_pages`. A private ring accepts one tenant. Use disjoint images for private rings. The interpreter checks lengths but cannot identify a different allocation of the same size. A shared ring lets every guest access every slot, so reserve it for cooperating tenants.
+
+`wasm_add_filter` accepts a binary module importing `nexus.ring` and exporting `filter: (i32) -> i32`. It runs startup once under the per-call budget. Use `wasm_lease_slot` to obtain a payload offset and capacity, write complete 16-byte records directly into the image, then call `wasm_apply_filter` with the acting tenant and lease. The broker checks the issuer, live slot serial, tenant and bounds before publishing the 24-byte grant. A call returns the number of bytes written or a guest status. Traps and invalid lengths count toward the filter's input and fuel metrics. A trapped guest remains callable with its earlier writes intact. Release the slot with `wasm_release_slot`. Discarding a lease leaves its slot occupied.
+
+`tests/ring.rs` compares grants, payloads and metrics with the Rust broker, including exact Wasmtime fuel. The ring-only build checks the same bytes and counters with Wasmi, which uses a different fuel schedule. The Vesper broker still relies on the host to pair each ring with its image. The Rust broker retains the drop auditor and the measured zero-allocation guarantee.
+
 ## WIT bindings
 
 `wit_vesper` emits guest capability declarations and `wit_rust` emits Wasmtime host bindings. Both take UTF-8 bytes for one package and a short or qualified world name. An empty selector picks the only world. The shared reader resolves local interfaces, imported and renamed types, aliases, records, enums, variants and resource operations. Local world includes can refer to later declarations and nest through other worlds. Root import and export functions can be renamed with `with`. The resolver appends included declarations after local ones, merges repeated named interfaces and rejects cycles or shadowed functions. It computes the ownership mode of each type and checks generated names before emitting either target.

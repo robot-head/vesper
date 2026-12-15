@@ -104,6 +104,199 @@ fn grant_wire_layout_matches_section_30_2() {
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod interpreted {
+    use super::*;
+    use vesper_nexus::interpreter::*;
+
+    const BUDGET: u64 = 1_000_000;
+    const ISSUER: u64 = 19;
+    const SLOTS: u64 = 2;
+    const STRIDE: u64 = 4096;
+    const SCHEMA: u32 = 0xfedc_ba98;
+    const STAMP: u64 = 0xfedc_ba98_7654_3210;
+    const RECORD: u64 = RECORD_BYTES as u64;
+
+    fn register(h: &mut FilterRing, tenant: u64, image: &mut [u8], text: &str) {
+        let bytes = wat::parse_str(text).unwrap();
+        wasm_add_filter(h, tenant, &bytes, image, BUDGET).unwrap();
+    }
+
+    #[test]
+    fn grants_payloads_and_per_tenant_metrics_match_the_broker() {
+        let mut reference = broker();
+        let mut h = wasm_filter_ring(ISSUER, SLOTS, STRIDE, true).unwrap();
+        let mut image = vec![0; PAGE_BYTES];
+        let base = image.as_ptr();
+        register(&mut h, A, &mut image, FILTER_THRESHOLD_WAT);
+        register(&mut h, B, &mut image, FILTER_EVEN_DOUBLE_WAT);
+        let expected = [reference.lease(A).unwrap(), reference.lease(B).unwrap()];
+        let slots = [
+            wasm_lease_slot(&mut h, A).unwrap(),
+            wasm_lease_slot(&mut h, B).unwrap(),
+        ];
+        assert_eq!(wasm_lease_slot(&mut h, A).unwrap_err(), RING_FULL);
+        for ((tenant, lease), slot) in [A, B].into_iter().zip(expected).zip(slots) {
+            let start = slot.payload as usize;
+            let end = start + slot.capacity as usize;
+            assert_eq!(slot.slot, u64::from(lease.slot()));
+            assert_eq!(
+                slot.capacity,
+                u64::from(reference.ring().payload_capacity())
+            );
+            for count in [0, 1, 15, 100, 0] {
+                let records: Vec<_> = (0..count).map(|i| (i, i * 37 % 250)).collect();
+                let n = fill(reference.payload_mut(&lease).unwrap(), &records);
+                assert_eq!(fill(&mut image[start..end], &records), n);
+                let written = reference.apply(&lease, n, SCHEMA, STAMP).unwrap();
+                let run =
+                    wasm_apply_filter(&mut h, tenant, &slot, &mut image, n.into(), SCHEMA, STAMP)
+                        .unwrap();
+                assert_eq!((run.status, run.value), (OK, u64::from(written)));
+                assert_eq!(image.as_ptr(), base);
+                assert_eq!(
+                    reference.payload(&lease, n).unwrap(),
+                    &image[start..start + n as usize]
+                );
+                let grant = reference.read_grant(&lease).unwrap();
+                let mut descriptor = Vec::new();
+                for word in [
+                    grant.ring_offset,
+                    grant.byte_len,
+                    grant.schema_id,
+                    grant.tenant_flags,
+                ] {
+                    descriptor.extend(word.to_le_bytes());
+                }
+                descriptor.extend(grant.record_timestamp_ns.to_le_bytes());
+                assert_eq!(&image[start - GRANT_BYTES as usize..start], descriptor);
+                let actual = wasm_filter_metrics(&h, tenant).unwrap();
+                let want = reference.metrics(tenant).unwrap();
+                assert_eq!(actual.udf_invocations, want.udf_invocations);
+                assert_eq!(actual.udf_traps, want.udf_traps);
+                assert_eq!(actual.bytes_in, want.bytes_in);
+                assert_eq!(actual.bytes_out, want.bytes_out);
+                #[cfg(not(feature = "ring-host"))]
+                assert_eq!(actual.fuel_consumed, want.fuel_consumed);
+            }
+            reference.release(lease).unwrap();
+            wasm_release_slot(&mut h, tenant, &slot).unwrap();
+        }
+    }
+
+    #[test]
+    fn private_leases_cannot_cross_rings_tenants_or_slot_reuse() {
+        let mut left = wasm_filter_ring(ISSUER, 1, STRIDE, false).unwrap();
+        let mut right = wasm_filter_ring(ISSUER + 1, 1, STRIDE, false).unwrap();
+        let mut first = vec![0; PAGE_BYTES];
+        let mut second = vec![0; PAGE_BYTES];
+        register(&mut left, A, &mut first, FILTER_THRESHOLD_WAT);
+        register(&mut right, A, &mut second, FILTER_EVEN_DOUBLE_WAT);
+        assert_eq!(
+            wasm_add_filter(&mut left, B, &[], &mut first, BUDGET),
+            Err(TENANT_BUSY)
+        );
+        assert_eq!(wasm_lease_slot(&mut left, B).unwrap_err(), UNKNOWN_TENANT);
+        let old = wasm_lease_slot(&mut left, A).unwrap();
+        let live = wasm_lease_slot(&mut right, A).unwrap();
+        assert_eq!(wasm_release_slot(&mut right, A, &old), Err(FOREIGN_LEASE));
+        assert_eq!(wasm_release_slot(&mut left, B, &old), Err(FOREIGN_LEASE));
+        assert_eq!(wasm_release_slot(&mut left, A, &old), Ok(1));
+        assert_eq!(wasm_release_slot(&mut left, A, &old), Err(FOREIGN_LEASE));
+        let new = wasm_lease_slot(&mut left, A).unwrap();
+        assert_eq!(old.slot, new.slot);
+        assert_ne!(old.serial, new.serial);
+        let mut forged = new;
+        forged.payload += RECORD;
+        for (tenant, slot, length, error) in [
+            (A, old, RECORD, FOREIGN_LEASE),
+            (A, live, RECORD, FOREIGN_LEASE),
+            (B, new, RECORD, FOREIGN_LEASE),
+            (A, forged, RECORD, FOREIGN_LEASE),
+            (A, new, 1, UNALIGNED_INPUT),
+            (A, new, STRIDE, BOUNDS),
+        ] {
+            assert_eq!(
+                wasm_apply_filter(&mut left, tenant, &slot, &mut first, length, SCHEMA, STAMP)
+                    .unwrap_err(),
+                error
+            );
+        }
+        assert_eq!(
+            wasm_apply_filter(&mut left, A, &new, &mut [], RECORD, SCHEMA, STAMP).unwrap_err(),
+            CONFIG
+        );
+        assert!(first.iter().all(|&v| v == 0));
+        assert_eq!(wasm_filter_metrics(&left, A).unwrap().fuel_consumed, 0);
+        assert_eq!(wasm_release_slot(&mut left, A, &new), Ok(1));
+        assert_eq!(wasm_release_slot(&mut right, A, &live), Ok(1));
+    }
+
+    #[test]
+    fn failed_start_wrong_signature_and_traps_keep_the_ring_usable() {
+        const START: &str = r#"(module (import "nexus" "ring" (memory 1))
+            (func $start (loop br 0)) (start $start)
+            (func (export "filter") (param i32) (result i32) i32.const 0))"#;
+        const PRIVATE: &str = r#"(module (memory 1) (data (i32.const 0) "x")
+            (func (export "filter") (param i32) (result i32) i32.const 0))"#;
+        const WRONG: &str = r#"(module (import "nexus" "ring" (memory 1))
+            (func (export "filter") (param i64) (result i32) i32.const 0))"#;
+        const COUNTER: &str = r#"(module (import "nexus" "ring" (memory 1))
+            (global $i (mut i32) (i32.const 0))
+            (func (export "filter") (param i32) (result i32)
+                (global.set $i (i32.add (global.get $i) (i32.const 1)))
+                (if (i32.eq (global.get $i) (i32.const 1)) (then unreachable))
+                (if (i32.eq (global.get $i) (i32.const 2)) (then (return (i32.const -1))))
+                (if (i32.eq (global.get $i) (i32.const 3)) (then (return (i32.const 1))))
+                (if (i32.eq (global.get $i) (i32.const 4)) (then (return (i32.const 32))))
+                (if (i32.eq (global.get $i) (i32.const 5)) (then (loop br 0)))
+                i32.const 16))"#;
+        const LOW_FUEL: u64 = 100;
+        let mut h = wasm_filter_ring(ISSUER, SLOTS, STRIDE, true).unwrap();
+        let mut image = vec![0; PAGE_BYTES];
+        for (text, code) in [
+            (START, OUT_OF_FUEL),
+            (PRIVATE, LINK_ERROR),
+            (WRONG, LINK_ERROR),
+        ] {
+            let bytes = wat::parse_str(text).unwrap();
+            assert_eq!(
+                wasm_add_filter(&mut h, A, &bytes, &mut image, LOW_FUEL),
+                Err(code)
+            );
+            assert_eq!(wasm_filter_metrics(&h, A).unwrap_err(), UNKNOWN_TENANT);
+        }
+        assert!(image.iter().all(|&b| b == 0));
+        let bytes = wat::parse_str(COUNTER).unwrap();
+        assert_eq!(
+            wasm_add_filter(&mut h, A, &bytes, &mut image, LOW_FUEL),
+            Ok(1)
+        );
+        let slot = wasm_lease_slot(&mut h, A).unwrap();
+        let mut fuel = 0;
+        for status in [
+            UNREACHABLE,
+            FILTER_CONTRACT,
+            FILTER_CONTRACT,
+            FILTER_CONTRACT,
+            OUT_OF_FUEL,
+            OK,
+        ] {
+            let run =
+                wasm_apply_filter(&mut h, A, &slot, &mut image, RECORD, SCHEMA, STAMP).unwrap();
+            assert_eq!(run.status, status);
+            fuel += run.consumed;
+        }
+        let stats = wasm_filter_metrics(&h, A).unwrap();
+        assert_eq!((stats.udf_traps, stats.udf_invocations), (5, 1));
+        assert_eq!(
+            (stats.fuel_consumed, stats.bytes_in, stats.bytes_out),
+            (fuel, 6 * RECORD, RECORD)
+        );
+        wasm_release_slot(&mut h, A, &slot).unwrap();
+    }
+}
+
 #[test]
 fn two_tenants_transform_records_in_place() {
     let mut b = broker();
