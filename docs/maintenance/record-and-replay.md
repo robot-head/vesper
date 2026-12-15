@@ -172,7 +172,7 @@ and stderr. They are recorded and replayed with no per-test glue:
 Measured at the tag: 714 tests in 145 binaries, 433 pass on the tag's Rust compiler
 (2,065 rows), 281 fail or time out there because they were written against the Stage 2
 compiler. Record with `<real vesper>` set to the shipped Stage 2 compiler instead: a test
-that passes there has validated every row it recorded. `tests/cli/recorded` replays 243 of
+that passes there has validated every row it recorded. `tests/cli/recorded` replays 242 of
 the 2,057 rows (check, run, emit, build, forge, jit, lint, verify, lsp, fmt, test, graph).
 Rows that cannot replay faithfully, about 2%, are dropped: output that depends on a
 build cache (`--ui=ansi` progress), on the name of the scratch directory (the default
