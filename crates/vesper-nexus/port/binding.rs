@@ -256,6 +256,21 @@ impl Abi for TableBorrowResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TableCounts { pub live: u64, pub retired: u64, pub capacity: u64 }
+
+impl Abi for TableCounts {
+    const WORDS: usize = 3;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.live, &mut out[0..]);
+        Abi::put(&self.retired, &mut out[1..]);
+        Abi::put(&self.capacity, &mut out[2..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        TableCounts { live: Abi::get(&words[0..]), retired: Abi::get(&words[1..]), capacity: Abi::get(&words[2..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TableDropResult { pub status: u32, pub next_generation: u32, pub retired: bool }
 
 impl Abi for TableDropResult {
@@ -267,6 +282,20 @@ impl Abi for TableDropResult {
     }
     fn get(words: &[u64]) -> Self {
         TableDropResult { status: Abi::get(&words[0..]), next_generation: Abi::get(&words[1..]), retired: Abi::get(&words[2..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TableToken { pub issuer: u64, pub raw: u64 }
+
+impl Abi for TableToken {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.issuer, &mut out[0..]);
+        Abi::put(&self.raw, &mut out[1..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        TableToken { issuer: Abi::get(&words[0..]), raw: Abi::get(&words[1..]) }
     }
 }
 
@@ -1104,6 +1133,79 @@ impl<'a> TenantRingsRef<'a> {
     pub fn images(&self) -> vesper_port_abi::OpaqueSeq<'a> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::OpaqueSeq::from_handle(w[2]) }
+    }
+}
+
+/// Owned handle of a Vesper `WitTable` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_nexus_WitTable_drop`.
+pub struct WitTable {
+    words: [u64; 6],
+}
+
+impl WitTable {
+    /// # Safety
+    /// `words` must hold a `WitTable` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 6];
+        owned.copy_from_slice(&words[..6]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> WitTableRef<'_> {
+        WitTableRef { words: &self.words }
+    }
+}
+
+impl Drop for WitTable {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_nexus_WitTable_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for WitTable {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("WitTable { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for WitTable {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for WitTable {}
+
+/// A borrowed view of a Vesper `WitTable` value, read in place.
+#[derive(Clone, Copy)]
+pub struct WitTableRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> WitTableRef<'a> {
+    pub fn issuer(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[0..])
+    }
+    pub fn capacity(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[1..])
+    }
+    pub fn ceiling(&self) -> u32 {
+        let w: &'a [u64] = self.words;
+        <u32 as Abi>::get(&w[2..])
+    }
+    pub fn slots(&self) -> vesper_port_abi::SeqRef<'a, BlobSlot> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[3]) }
+    }
+    pub fn free(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[4]) }
+    }
+    pub fn retired(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[5..])
     }
 }
 
@@ -3048,6 +3150,15 @@ pub mod repr {
         pub active_borrows: vesper_port_abi::Word<u32>,
     }
 
+    /// Mirror of the Vesper copy struct `TableCounts` (3 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct TableCounts {
+        pub live: u64,
+        pub retired: u64,
+        pub capacity: u64,
+    }
+
     /// Mirror of the Vesper copy struct `TableDropResult` (3 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3055,6 +3166,14 @@ pub mod repr {
         pub status: vesper_port_abi::Word<u32>,
         pub next_generation: vesper_port_abi::Word<u32>,
         pub retired: vesper_port_abi::Word<bool>,
+    }
+
+    /// Mirror of the Vesper copy struct `TableToken` (2 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct TableToken {
+        pub issuer: u64,
+        pub raw: u64,
     }
 
     /// Mirror of the Vesper copy struct `WasmRun` (3 words).
@@ -3735,6 +3854,35 @@ impl repr::TableBorrowResult {
     }
 }
 
+// The mirror of `TableCounts` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::TableCounts>() == 3 * 8);
+    assert!(core::mem::align_of::<repr::TableCounts>() == 8);
+    assert!(core::mem::offset_of!(repr::TableCounts, live) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::TableCounts, retired) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::TableCounts, capacity) == 2 * 8);
+};
+
+// SAFETY: `repr::TableCounts` is `#[repr(C)]`, 3 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::TableCounts {
+    const WORDS: usize = 3;
+}
+
+impl repr::TableCounts {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &TableCounts) -> Self {
+        let mut words = [0u64; 3];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> TableCounts {
+        <TableCounts as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
 // The mirror of `TableDropResult` has exactly the Vesper layout.
 const _: () = {
     assert!(core::mem::size_of::<repr::TableDropResult>() == 3 * 8);
@@ -3761,6 +3909,34 @@ impl repr::TableDropResult {
     /// The Rust value of the mirror.
     pub fn to_value(&self) -> TableDropResult {
         <TableDropResult as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
+// The mirror of `TableToken` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::TableToken>() == 2 * 8);
+    assert!(core::mem::align_of::<repr::TableToken>() == 8);
+    assert!(core::mem::offset_of!(repr::TableToken, issuer) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::TableToken, raw) == 1 * 8);
+};
+
+// SAFETY: `repr::TableToken` is `#[repr(C)]`, 2 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::TableToken {
+    const WORDS: usize = 2;
+}
+
+impl repr::TableToken {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &TableToken) -> Self {
+        let mut words = [0u64; 2];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> TableToken {
+        <TableToken as Abi>::get(vesper_port_abi::mirror_words(self))
     }
 }
 
@@ -4416,7 +4592,9 @@ const _: () = assert!(<RingGeometryResult as Abi>::WORDS == 2);
 const _: () = assert!(<RingLease as Abi>::WORDS == 5);
 const _: () = assert!(<ScheduleResult as Abi>::WORDS == 2);
 const _: () = assert!(<TableBorrowResult as Abi>::WORDS == 2);
+const _: () = assert!(<TableCounts as Abi>::WORDS == 3);
 const _: () = assert!(<TableDropResult as Abi>::WORDS == 3);
+const _: () = assert!(<TableToken as Abi>::WORDS == 2);
 const _: () = assert!(<WasmRun as Abi>::WORDS == 3);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
 const _: () = assert!(<vesper__nexus__binary__Cursor as Abi>::WORDS == 2);
@@ -4451,6 +4629,7 @@ unsafe extern "C" {
     fn vesper_nexus_PluginHost_drop(value: *mut u64) -> i64;
     fn vesper_nexus_PluginJob_drop(value: *mut u64) -> i64;
     fn vesper_nexus_TenantRings_drop(value: *mut u64) -> i64;
+    fn vesper_nexus_WitTable_drop(value: *mut u64) -> i64;
     fn vesper_nexus_vesper__nexus__batch__Invocation_drop(value: *mut u64) -> i64;
     fn vesper_nexus_vesper__nexus__batch__Queue_drop(value: *mut u64) -> i64;
     fn vesper_nexus_vesper__nexus__blob__Audit_drop(value: *mut u64) -> i64;
@@ -4542,6 +4721,16 @@ unsafe extern "C" {
     fn vesper_nexus_wasm_validate_core(bytes: *mut u64) -> i64;
     fn vesper_nexus_wasm_values(result: *mut u64, bytes: *mut u64, export: *mut u64, args: *mut u64, mem: *mut u64, budget: i64, results: *mut u64) -> i64;
     fn vesper_nexus_wit_rust(source: *mut u64, world: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wit_table(result: *mut u64, issuer: i64, capacity: i64, max_generation: i64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wit_table_begin(t: *mut u64, tenant: i64, token: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wit_table_counts(result: *mut u64, t: *mut u64) -> i64;
+    fn vesper_nexus_wit_table_drop(t: *mut u64, tenant: i64, token: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wit_table_end(t: *mut u64, tenant: i64, token: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wit_table_insert(result: *mut u64, t: *mut u64, tenant: i64, value: i64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wit_table_lookup(t: *mut u64, tenant: i64, token: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wit_table_reclaim(t: *mut u64, tenant: i64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wit_table_slot(result: *mut u64, t: *mut u64, index: i64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wit_table_transfer(result: *mut u64, t: *mut u64, from: i64, token: *mut u64, to: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wit_vesper(source: *mut u64, world: *mut u64, fail: *mut u64) -> i64;
 }
 
@@ -5406,6 +5595,146 @@ pub fn wit_rust(source: &[u8], world: &str) -> Result<Vec<u8>, u64> {
     }
 }
 
+/// Calls `wit_table` of the Vesper library `nexus` (`vesper_nexus_wit_table`).
+pub fn wit_table(issuer: u64, capacity: u64, max_generation: u32) -> Result<WitTable, u32> {
+    let mut result = [0u64; 6];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wit_table` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_wit_table(result.as_mut_ptr(), issuer as i64, capacity as i64, max_generation as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(unsafe { WitTable::from_words(&result[0..]) }),
+        1 => Err(<u32 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wit_table"),
+    }
+}
+
+/// Calls `wit_table_begin` of the Vesper library `nexus` (`vesper_nexus_wit_table_begin`).
+pub fn wit_table_begin(t: &mut WitTable, tenant: u64, token: &repr::TableToken) -> Result<(), u32> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wit_table_begin` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_wit_table_begin(t.words.as_mut_ptr(), tenant as i64, (token as *const repr::TableToken).cast_mut().cast::<u64>(), fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<u32 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wit_table_begin"),
+    }
+}
+
+/// Calls `wit_table_counts` of the Vesper library `nexus` (`vesper_nexus_wit_table_counts`).
+pub fn wit_table_counts(t: &WitTable) -> repr::TableCounts {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_nexus_wit_table_counts` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_wit_table_counts(result.as_mut_ptr(), t.words.as_ptr().cast_mut()) };
+    vesper_port_abi::mirror_from_words::<repr::TableCounts>(&result[0..])
+}
+
+/// Calls `wit_table_drop` of the Vesper library `nexus` (`vesper_nexus_wit_table_drop`).
+pub fn wit_table_drop(t: &mut WitTable, tenant: u64, token: &repr::TableToken) -> Result<u64, u32> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wit_table_drop` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_wit_table_drop(t.words.as_mut_ptr(), tenant as i64, (token as *const repr::TableToken).cast_mut().cast::<u64>(), fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(<u32 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wit_table_drop"),
+    }
+}
+
+/// Calls `wit_table_end` of the Vesper library `nexus` (`vesper_nexus_wit_table_end`).
+pub fn wit_table_end(t: &mut WitTable, tenant: u64, token: &repr::TableToken) -> Result<(), u32> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wit_table_end` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_wit_table_end(t.words.as_mut_ptr(), tenant as i64, (token as *const repr::TableToken).cast_mut().cast::<u64>(), fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<u32 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wit_table_end"),
+    }
+}
+
+/// Calls `wit_table_insert` of the Vesper library `nexus` (`vesper_nexus_wit_table_insert`).
+pub fn wit_table_insert(t: &mut WitTable, tenant: u64, value: u64) -> Result<repr::TableToken, u32> {
+    let mut result = [0u64; 2];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wit_table_insert` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_wit_table_insert(result.as_mut_ptr(), t.words.as_mut_ptr(), tenant as i64, value as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(vesper_port_abi::mirror_from_words::<repr::TableToken>(&result[0..])),
+        1 => Err(<u32 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wit_table_insert"),
+    }
+}
+
+/// Calls `wit_table_lookup` of the Vesper library `nexus` (`vesper_nexus_wit_table_lookup`).
+pub fn wit_table_lookup(t: &WitTable, tenant: u64, token: &repr::TableToken) -> Result<u64, u32> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wit_table_lookup` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_wit_table_lookup(t.words.as_ptr().cast_mut(), tenant as i64, (token as *const repr::TableToken).cast_mut().cast::<u64>(), fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(raw as u64),
+        1 => Err(<u32 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wit_table_lookup"),
+    }
+}
+
+/// Calls `wit_table_reclaim` of the Vesper library `nexus` (`vesper_nexus_wit_table_reclaim`).
+pub fn wit_table_reclaim(t: &mut WitTable, tenant: u64) -> Result<Vec<u64>, u32> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wit_table_reclaim` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_wit_table_reclaim(t.words.as_mut_ptr(), tenant as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }),
+        1 => Err(<u32 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wit_table_reclaim"),
+    }
+}
+
+/// Calls `wit_table_slot` of the Vesper library `nexus` (`vesper_nexus_wit_table_slot`).
+pub fn wit_table_slot(t: &WitTable, index: u64) -> Result<repr::BlobSlot, u32> {
+    let mut result = [0u64; 6];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wit_table_slot` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_wit_table_slot(result.as_mut_ptr(), t.words.as_ptr().cast_mut(), index as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(vesper_port_abi::mirror_from_words::<repr::BlobSlot>(&result[0..])),
+        1 => Err(<u32 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wit_table_slot"),
+    }
+}
+
+/// Calls `wit_table_transfer` of the Vesper library `nexus` (`vesper_nexus_wit_table_transfer`).
+pub fn wit_table_transfer(t: &mut WitTable, from: u64, token: &repr::TableToken, to: u64) -> Result<repr::TableToken, u32> {
+    let mut result = [0u64; 2];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wit_table_transfer` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_wit_table_transfer(result.as_mut_ptr(), t.words.as_mut_ptr(), from as i64, (token as *const repr::TableToken).cast_mut().cast::<u64>(), to as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(vesper_port_abi::mirror_from_words::<repr::TableToken>(&result[0..])),
+        1 => Err(<u32 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wit_table_transfer"),
+    }
+}
+
 /// Calls `wit_vesper` of the Vesper library `nexus` (`vesper_nexus_wit_vesper`).
 pub fn wit_vesper(source: &[u8], world: &str) -> Result<Vec<u8>, u64> {
     let mut fail = [0u64; 2];
@@ -5417,5 +5746,52 @@ pub fn wit_vesper(source: &[u8], world: &str) -> Result<Vec<u8>, u64> {
         0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
         1 => Err(<u64 as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_nexus_wit_vesper"),
+    }
+}
+
+impl WitTable {
+    /// `wit_table_begin` (`vesper_nexus_wit_table_begin`).
+    pub fn begin(&mut self, tenant: u64, token: &repr::TableToken) -> Result<(), u32> {
+        wit_table_begin(self, tenant, token)
+    }
+
+    /// `wit_table_counts` (`vesper_nexus_wit_table_counts`).
+    pub fn counts(&self) -> repr::TableCounts {
+        wit_table_counts(self)
+    }
+
+    /// `wit_table_drop` (`vesper_nexus_wit_table_drop`).
+    pub fn drop(&mut self, tenant: u64, token: &repr::TableToken) -> Result<u64, u32> {
+        wit_table_drop(self, tenant, token)
+    }
+
+    /// `wit_table_end` (`vesper_nexus_wit_table_end`).
+    pub fn end(&mut self, tenant: u64, token: &repr::TableToken) -> Result<(), u32> {
+        wit_table_end(self, tenant, token)
+    }
+
+    /// `wit_table_insert` (`vesper_nexus_wit_table_insert`).
+    pub fn insert(&mut self, tenant: u64, value: u64) -> Result<repr::TableToken, u32> {
+        wit_table_insert(self, tenant, value)
+    }
+
+    /// `wit_table_lookup` (`vesper_nexus_wit_table_lookup`).
+    pub fn lookup(&self, tenant: u64, token: &repr::TableToken) -> Result<u64, u32> {
+        wit_table_lookup(self, tenant, token)
+    }
+
+    /// `wit_table_reclaim` (`vesper_nexus_wit_table_reclaim`).
+    pub fn reclaim(&mut self, tenant: u64) -> Result<Vec<u64>, u32> {
+        wit_table_reclaim(self, tenant)
+    }
+
+    /// `wit_table_slot` (`vesper_nexus_wit_table_slot`).
+    pub fn slot(&self, index: u64) -> Result<repr::BlobSlot, u32> {
+        wit_table_slot(self, index)
+    }
+
+    /// `wit_table_transfer` (`vesper_nexus_wit_table_transfer`).
+    pub fn transfer(&mut self, from: u64, token: &repr::TableToken, to: u64) -> Result<repr::TableToken, u32> {
+        wit_table_transfer(self, from, token, to)
     }
 }
