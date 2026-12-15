@@ -35,11 +35,12 @@ fn shared_worker_claims_only_an_uncancelled_complete_batch() {
     const TICKETS: usize = 3;
     const POLLS_BEFORE_READY: usize = 3;
     const FIRST: u64 = u64::MAX;
-    const EXITS: [u64; 4] = [
+    const EXITS: [u64; 5] = [
         exit::COMPLETE,
         exit::FAILED,
         exit::CANCELLED,
         exit::ABI_VIOLATION,
+        u64::MAX,
     ];
     thread_local! {
         static CALLS: Cell<usize> = const { Cell::new(0) };

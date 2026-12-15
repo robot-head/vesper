@@ -38,6 +38,10 @@
 //! delivered to an unstarted task) report `Step::Failed`. Inside a
 //! [`NativeRuntime`] the task's live owner is retained, not dropped, and can
 //! be recovered with [`NativeRuntime::take_retained`].
+// The seed and standalone scheduler share the cancellation and exit paths.
+#[path = "cleanup.rs"]
+mod cleanup;
+
 use crate::abi::exit;
 use crate::abi::{OP_READ, OP_YIELD, WORD_BYTES};
 use crate::escrow::{NativeLease, PulseWorkerShard, ReapStep, ReapToken, SharedWorker};
@@ -233,23 +237,6 @@ impl NativeTask {
     fn scope_cancelled(&self) -> bool {
         self.scope.as_ref().is_some_and(|s| s.borrow().cancelled)
     }
-    fn record_exit(&mut self, e: &Exit) {
-        if let Some(scope) = &self.scope {
-            let mut scope = scope.borrow_mut();
-            if let Some(lease) = self.escrow.take() {
-                let shard = scope.shard.as_ref().expect("admitted worker");
-                shard.finish(lease, e.status, self.cancel.is_some());
-            }
-            scope.live.remove(&e.fiber_id);
-            scope.records.push(TaskRecord {
-                fiber_id: e.fiber_id,
-                status: e.status,
-                result: e.result,
-                cancelled: self.cancel,
-                parks: e.parks,
-            });
-        }
-    }
     /// Report a fault without losing the owner when a scope can hold it.
     fn fault(mut self, state: State, reason: String) -> Step<Self> {
         self.state = Some(state);
@@ -266,10 +253,6 @@ impl NativeTask {
             }
             None => Step::Failed(format!("native fiber {id}: {reason}")),
         }
-    }
-    fn deliver_cancel(&mut self, k: Parked, at: CancelPoint) -> Outcome {
-        self.cancel = Some(at);
-        k.cancel()
     }
 }
 
@@ -450,10 +433,10 @@ impl Resume for NativeTask {
             requested = true;
             event = *inner;
         }
-        let cancel = (requested || self.scope_cancelled()) && self.cancel.is_none();
         match (state, event) {
-            (State::Fresh(fiber), Event::Start) if cancel => {
-                self.cancel = Some(CancelPoint::BeforeStart);
+            (State::Fresh(fiber), Event::Start)
+                if self.take_cancel(requested, CancelPoint::BeforeStart) =>
+            {
                 let e = fiber.cancel();
                 self.record_exit(&e);
                 Step::Complete(encode_exit(&e))
@@ -480,20 +463,24 @@ impl Resume for NativeTask {
             (State::Parked(k), Event::Io(_)) if k.request().op != OP_READ => {
                 self.fault(State::Parked(k), "I/O delivered to a yield".into())
             }
-            (State::Parked(k), Event::Yield) if cancel => {
-                let outcome = self.deliver_cancel(k, CancelPoint::AfterYield);
+            (State::Parked(k), Event::Yield)
+                if self.take_cancel(requested, CancelPoint::AfterYield) =>
+            {
+                let outcome = k.cancel();
                 self.step(outcome)
             }
             (State::Parked(k), Event::Yield) => {
                 let r = Resumption::value(k.request().evidence, 0);
                 self.resume_or_fault(k, r)
             }
-            (State::Parked(k), Event::Io(io)) if cancel => {
+            (State::Parked(k), Event::Io(io))
+                if self.take_cancel(requested, CancelPoint::DuringIo) =>
+            {
                 // The original completion returned the request's owners;
                 // only now may the cancellation edge run.
                 self.file = Some(io.file);
                 drop(io.buffer);
-                let outcome = self.deliver_cancel(k, CancelPoint::DuringIo);
+                let outcome = k.cancel();
                 self.step(outcome)
             }
             (State::Parked(mut k), Event::Io(io)) => {

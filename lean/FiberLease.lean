@@ -730,4 +730,211 @@ theorem suffix_hidden (p : Policy) (production : parse source = some p)
     · simp [complete, Policy.remainingAfter, guards, Test.eval, view, live]
   · simp [poll_exact, view, first]
 
+/- The two method bodies run in both scheduler adapters. Interpret only
+the lease and cancellation effects. A matching state has an admitted task
+with a live escrow lease and a worker, as required by record_exit. -/
+def taskSource : String := include_str "../crates/vesper-fiber-abi/src/cleanup.rs"
+def finishSource : String := include_str "../crates/vesper-fiber-abi/src/escrow/finish.rs"
+
+structure Cleanup where
+  either : Bool
+  fresh : Bool
+  delivered : Bool
+  equal : Bool
+  yes : Action
+  no : Action
+  deriving DecidableEq
+
+def polarity (positive negative token : String) : Option Bool :=
+  if positive == token then some true else if negative == token then some false else none
+
+def transfer : String → Option Action
+  | "shard.pool.claim(lease.0);" => some .claim
+  | "shard.detach(lease);" => some .detach
+  | _ => none
+
+noncomputable def parseTask (task : String) : Option (Bool × Bool × Bool) := do
+  let [imports, cancel, test, install, record, bound, lease, forward, fields] :=
+    (tokens task).splitOn "{" | none
+  guard <| imports == ["use", "super::{CancelPoint,", "Exit,", "NativeTask,", "TaskRecord};", "impl", "NativeTask"]
+  guard <| cancel == ["pub(super)", "fn", "take_cancel(&mut", "self,", "requested:", "bool,", "at:", "CancelPoint)",
+        "->", "bool"]
+  let [_, _, join, _, _, first] := test | none
+  guard <| test == ["if", "(requested", join, "self.scope_cancelled())", "&&", first]
+  guard <| install == ["self.cancel", "=", "Some(at);", "true", "}", "else"]
+  guard <| record == ["false", "}", "}", "pub(super)", "fn", "record_exit(&mut", "self,", "e:", "&Exit)"]
+  guard <| bound == ["if", "let", "Some(scope)", "=", "&self.scope"]
+  guard <| lease == ["let", "mut", "scope", "=", "scope.borrow_mut();", "if", "let", "Some(lease)", "=",
+        "self.escrow.take()"]
+  let [_, _, _, _, _, _, _, sent, _, _, _] := forward | none
+  guard <| forward == ["let", "shard", "=", "scope.shard.as_ref().expect(\"admitted", "worker\");",
+        "shard.finish(lease,", "e.status,", sent, "}", "scope.live.remove(&e.fiber_id);",
+        "scope.records.push(TaskRecord"]
+  guard <| fields == ["fiber_id:", "e.fiber_id,", "status:", "e.status,", "result:", "e.result,", "cancelled:",
+        "self.cancel,", "parks:", "e.parks,", "});", "}", "}", "}"]
+  return (← polarity "||" "&&" join, ← polarity "self.cancel.is_none()" "self.cancel.is_some()" first,
+          ← polarity "self.cancel.is_some());" "self.cancel.is_none());" sent)
+
+noncomputable def parseFinish (finish : String) : Option (Bool × Action × Action) := do
+  let [worker, signature, decision, accept, reject] :=
+    (tokens finish).splitOn "{" | none
+  guard <| worker == ["use", "super::{NativeLease,", "SharedWorker,", "policy};", "impl", "SharedWorker"]
+  guard <| signature == ["///", "A", "return", "with", "outstanding", "tickets", "still", "owes",
+        "compensation.", "Failure,", "///", "cancellation", "and", "owner", "loss", "always",
+        "transfer", "the", "lease", "to", "the", "ring.",
+        "pub", "fn", "finish(&self,", "lease:", "NativeLease,", "status:", "u64,", "cancelled:", "bool)"]
+  let [_, _, _, _, _, _, _, _, cmp, _, _, _, _] := decision | none
+  guard <| decision == ["let", "mut", "shard", "=", "self.0.borrow_mut();", "if", "policy::can_claim(",
+        "status", cmp, "crate::abi::exit::COMPLETE,", "cancelled,",
+        "lease.0.state.slot.remaining.get(),", ")"]
+  let [yes, _, _] := accept | none
+  guard <| accept == [yes, "}", "else"]
+  let [no, _, _, _] := reject | none
+  guard <| reject == [no, "}", "}", "}"]
+  return (← polarity "==" "!=" cmp, ← transfer yes, ← transfer no)
+
+noncomputable def parseCleanup (task finish : String) : Option Cleanup := do
+  let (either, first, sent) ← parseTask task
+  let (equal, yes, no) ← parseFinish finish
+  return ⟨either, first, sent, equal, yes, no⟩
+
+def cleanup : Cleanup := ⟨true, true, true, true, .claim, .detach⟩
+
+theorem task_decoded : parseTask taskSource = some (true, true, true) := by decide +kernel
+
+theorem finish_decoded : parseFinish finishSource = some (true, .claim, .detach) := by decide +kernel
+
+theorem cleanup_decoded : parseCleanup taskSource finishSource = some cleanup := by
+  rw [parseCleanup, task_decoded, finish_decoded]
+  rfl
+
+inductive CancelPoint where
+  | beforeStart | afterYield | duringIo
+  deriving DecidableEq
+
+structure Attempt where
+  requested : Bool
+  scope : Bool
+  point : CancelPoint
+
+def Attempt.active (a : Attempt) : Bool := a.requested || a.scope
+
+def Cleanup.takeCancel (c : Cleanup) (a : Attempt) (prev : Option CancelPoint) : Bool :=
+  (if c.either then a.requested || a.scope else a.requested && a.scope) &&
+  (if c.fresh then prev.isNone else prev.isSome)
+
+def deliveries (c : Cleanup) (prev : Option CancelPoint) : List Attempt → List CancelPoint
+  | [] => []
+  | a :: rest =>
+    if c.takeCancel a prev then a.point :: deliveries c (some a.point) rest
+    else deliveries c prev rest
+
+theorem no_redelivery (atPoint : CancelPoint) (attempts : List Attempt) :
+    deliveries cleanup (some atPoint) attempts = [] := by
+  induction attempts with
+  | nil => rfl
+  | cons a rest ih => rw [deliveries, ite_eq_right (by simp [Cleanup.takeCancel, cleanup]), ih]
+
+theorem delivery_once (attempts : List Attempt) :
+    deliveries cleanup none attempts = ((attempts.find? Attempt.active).map Attempt.point).toList := by
+  induction attempts with
+  | nil => rfl
+  | cons a rest ih =>
+    rw [deliveries, List.find?_cons]
+    rw [show cleanup.takeCancel a none = a.active by simp [Cleanup.takeCancel, cleanup, Attempt.active]]
+    cases a.active
+    · simp [ih]
+    · simp [no_redelivery]
+
+def Cleanup.recordExit (c : Cleanup) (p : Policy) (complete status : UInt64) (sent : Bool)
+    (remaining : Nat) : Action :=
+  let completed := if c.equal then status == complete else status != complete
+  let cancelled := if c.delivered then sent else !sent
+  if p.canClaim completed cancelled remaining then c.yes else c.no
+
+theorem method_exit (complete status : UInt64) (s : Cell) (live : s.owner = .task) :
+    cleanup.recordExit guards complete status s.cancelled s.tickets.remaining =
+    action guards s (.exit (status == complete)) := by
+  simp [Cleanup.recordExit, cleanup, action, live]
+
+inductive Notice where
+  | resume (a : Attempt)
+  | terminal (cqe : Completion)
+  | acknowledge | fault | recover
+
+def attempts (ns : List Notice) : List Attempt :=
+  ns.filterMap fun n => match n with | .resume a => some a | _ => none
+
+def project (c : Cleanup) (prev : Option CancelPoint) : List Notice → List Input
+  | [] => []
+  | .terminal e :: rest => .terminal e :: project c prev rest
+  | .acknowledge :: rest => .acknowledge :: project c prev rest
+  | .fault :: rest => .fault :: project c prev rest
+  | .recover :: rest => .recover :: project c prev rest
+  | .resume a :: rest =>
+    if c.takeCancel a prev then .cancel :: project c (some a.point) rest else project c prev rest
+
+theorem projection (c : Cleanup) (prev : Option CancelPoint) (ns : List Notice) :
+    Input.cancel ∈ project c prev ns ↔ deliveries c prev (attempts ns) ≠ [] := by
+  induction ns generalizing prev with
+  | nil => simp [project, attempts, deliveries]
+  | cons n rest ih =>
+    cases n with
+    | resume a =>
+      change Input.cancel ∈ project c prev (.resume a :: rest) ↔
+        deliveries c prev (a :: attempts rest) ≠ []
+      rw [project, deliveries]
+      split <;> simp [ih]
+    | _ => simp [project, ih, attempts]
+
+theorem delivery_history (epoch n : Nat) (ns : List Notice) :
+    (run guards (fresh epoch n) (project cleanup none ns)).cancelled = true ↔
+      (attempts ns).any Attempt.active = true := by
+  rw [cancellation_history, projection, delivery_once]
+  simp [fresh, List.find?_eq_none]
+
+def terminals (ns : List Notice) : List Completion :=
+  ns.filterMap fun n => match n with | .terminal e => some e | _ => none
+
+theorem project_terminals (c : Cleanup) (prev : Option CancelPoint) (ns : List Notice) :
+    completions (project c prev ns) = terminals ns := by
+  induction ns generalizing prev with
+  | nil => rfl
+  | cons n rest ih =>
+    cases n with
+    | resume a =>
+      rw [project]
+      split
+      · exact ih (some a.point)
+      · exact ih prev
+    | terminal e => exact congrArg (List.cons e) (ih prev)
+    | _ => exact ih prev
+
+def drainedBatch (epoch n : Nat) (ns : List Notice) : Prop :=
+  ∀ i, i < n → (epoch, i) ∈ (terminals ns).map Prod.fst
+
+/-- The numeric ABI constant is a parameter. The proof holds for every
+value of COMPLETE and every return register, including unknown statuses.
+A notice of a resume represents a validated event with the owner returned,
+so a cancellation acknowledgement cannot trigger delivery. -/
+theorem cleanup_history (epoch n : Nat) (ns : List Notice) (complete status : UInt64)
+    (live : (run guards (fresh epoch n) (project cleanup none ns)).owner = .task) :
+    ∃ c p, parseCleanup taskSource finishSource = some c ∧ parse source = some p ∧
+      let events := project c none ns
+      let s := run p (fresh epoch n) events
+      let effect := c.recordExit p complete status s.cancelled s.tickets.remaining
+      deliveries c none (attempts ns) =
+        (((attempts ns).find? Attempt.active).map Attempt.point).toList ∧
+      effect = action p s (.exit (status == complete)) ∧
+      (effect = .claim ↔ status = complete ∧
+        (attempts ns).any Attempt.active = false ∧ drainedBatch epoch n ns) ∧
+      (effect = .detach ↔ status ≠ complete ∨
+        (attempts ns).any Attempt.active = true ∨ ¬ drainedBatch epoch n ns) := by
+  refine ⟨cleanup, guards, cleanup_decoded, decoded, delivery_once _, method_exit _ _ _ live, ?_⟩
+  rw [method_exit complete status _ live]
+  have sent := delivery_history epoch n ns
+  have eqSent := Bool.eq_iff_iff.mpr sent
+  have h := exit_history epoch n _ live (status == complete)
+  simpa [AllTerminal, project_terminals, drainedBatch, eqSent] using h
+
 end Vesper.FiberLease.Worker

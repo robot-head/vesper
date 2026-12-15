@@ -1,6 +1,7 @@
 //! Chapter 6 split frame ABI. Only the worker owns the free list and
 //! completion ring. The allocation made during admission never moves.
 // The production guards and updates are parsed by lean/FiberLease.lean.
+mod finish;
 mod policy;
 
 use std::{
@@ -392,21 +393,6 @@ impl SharedWorker {
             prepare(payload);
             tickets
         }))
-    }
-
-    /// A return with outstanding tickets still owes compensation. Failure,
-    /// cancellation and owner loss always transfer the lease to the ring.
-    pub fn finish(&self, lease: NativeLease, status: u64, cancelled: bool) {
-        let mut shard = self.0.borrow_mut();
-        if policy::can_claim(
-            status == crate::abi::exit::COMPLETE,
-            cancelled,
-            lease.0.state.slot.remaining.get(),
-        ) {
-            shard.pool.claim(lease.0);
-        } else {
-            shard.detach(lease);
-        }
     }
 
     pub fn detach(&self, lease: NativeLease) {
