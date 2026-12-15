@@ -1372,7 +1372,13 @@ const SHARED_LOAN: &str = "ownership-shared";
 const SCAN_MEASURE: &str = "termination_by «remaining».toNat";
 const PARTIAL_SCAN: &str = "partial def «scan»";
 
+const LEAN_OUTPUT: &str = "lean";
+
 fn emit_callback_lean(source: &str) -> Output {
+    emit_lean_format(source, LEAN_OUTPUT)
+}
+
+fn emit_lean_format(source: &str, format: &str) -> Output {
     const COMPOSED_CLI: &str = "VESPER_CLI_WASM";
     const WASMTIME: &str = "WASMTIME_BIN";
     const EXPLAIN_DECLINES: &str = "VESPER_DECLINE_WHY";
@@ -1390,8 +1396,65 @@ fn emit_callback_lean(source: &str) -> Output {
     };
     run(cmd
         .env(EXPLAIN_DECLINES, "1")
-        .args(["emit", "--emit", "lean", "--no-opt"])
+        .args(["emit", "--emit", format, "--no-opt"])
         .arg(&f.source))
+}
+
+#[test]
+fn lean_report_exposes_the_checked_loop_companion_and_rejects_omitted_obligations() {
+    const REPORT: &str = "lean-report";
+    const LOOP: &str = r#"pub fn count(n: u64) -> u64 {
+    let mut answer = 0u64;
+    for _ in 0..n {
+        answer = answer +% 1;
+    }
+    answer
+}"#;
+    const PROOF: &str = r#"use @vesper-std/verify::{Int,ghost_calc};
+@proof fn chain(x:Int) {ghost calc {x*x == x*x+0; <= x*x+1 }}
+fn keep(x:bool)->bool ensures result==x {x}"#;
+    const PROOF_SECTION: &str = "-- proof\n";
+    const OMITTED_SECTION: &str = "-- omitted\n";
+    const TOTALITY_SECTION: &str = "-- totality\n";
+    const CONTRACTS_SECTION: &str = "-- contracts\n";
+    const LOOP_FUEL: &str = "def «count$fuel»";
+    const PARTIAL_DEFINITION: &str = "partial def";
+    const EXECUTABLE_LOOP: &str = "Vesper.count";
+    const LOOP_STATUS: &str = "count: fuel";
+    const MISSING_OBLIGATION: &str = "lean-report cannot include separate ghost proofs";
+
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let emitted = emit_callback_lean(LOOP);
+    let reported = emit_lean_format(LOOP, REPORT);
+    assert!(emitted.status.success());
+    assert!(
+        reported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reported.stderr)
+    );
+    let report = String::from_utf8(reported.stdout).unwrap();
+    let (code, rest) = report.split_once(PROOF_SECTION).unwrap();
+    assert_eq!(code.as_bytes(), emitted.stdout);
+    assert!(code.contains(PARTIAL_DEFINITION) && code.contains(LOOP_FUEL));
+    let (proof, rest) = rest.split_once(OMITTED_SECTION).unwrap();
+    assert!(proof.contains(LOOP_FUEL) && !proof.contains(PARTIAL_DEFINITION));
+    let (omitted, rest) = rest.split_once(TOTALITY_SECTION).unwrap();
+    assert!(omitted.lines().any(|name| name == EXECUTABLE_LOOP));
+    let (totality, contracts) = rest.split_once(CONTRACTS_SECTION).unwrap();
+    assert!(totality.lines().any(|row| row == LOOP_STATUS));
+    assert!(contracts.trim().is_empty());
+    for source in [
+        PROOF,
+        "pub fn bad() -> u64 { true }",
+        "pub fn bad(s: Str) -> u64 { s.len() }",
+    ] {
+        let output = emit_lean_format(source, REPORT);
+        assert!(!output.status.success(), "{source}");
+        assert!(output.stdout.is_empty(), "{source}");
+        if source == PROOF {
+            assert!(String::from_utf8_lossy(&output.stderr).contains(MISSING_OBLIGATION));
+        }
+    }
 }
 
 #[test]
