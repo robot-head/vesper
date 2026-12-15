@@ -636,6 +636,99 @@ mod tests {
         }
     }
 
+    #[cfg(vesper_port)]
+    #[test]
+    fn sysfs_event_words_match_rust() {
+        const PACKED_HI_SHIFT: u64 = 8;
+        const INVALID_TEXT: u32 = 1;
+        const INVALID_VALUE: u32 = 2;
+        const UNKNOWN_TERM: u32 = 3;
+        const EXCESS_BITS: u32 = 4;
+        let formats: BTreeMap<_, _> = [
+            ("event", "config:0-7"),
+            ("umask", "config:8-15"),
+            ("edge", "config:18"),
+            ("split", "config1:1-2,10-12,63"),
+            ("full", "config1:0-63"),
+        ]
+        .into_iter()
+        .map(|(name, spec)| (name.to_owned(), parse_format_rust(spec).unwrap()))
+        .collect();
+        let mut names = Vec::new();
+        let mut rows = Vec::new();
+        let mut ranges = Vec::new();
+        for (name, spec) in &formats {
+            names.extend_from_slice(name.as_bytes());
+            ranges.extend(
+                spec.ranges
+                    .iter()
+                    .map(|&(lo, hi)| u64::from(lo) | (u64::from(hi) << PACKED_HI_SHIFT)),
+            );
+            rows.extend([
+                names.len() as u64,
+                u64::from(spec.word),
+                ranges.len() as u64,
+            ]);
+        }
+        let check = |text: &str| {
+            let result = crate::binding::pmu_encode_event(text.as_bytes(), &names, &rows, &ranges);
+            let actual = match result.status.get() {
+                0 => Ok((result.config, result.config1)),
+                INVALID_TEXT => Err(bad("sysfs event")),
+                INVALID_VALUE => Err(bad("sysfs event value")),
+                UNKNOWN_TERM => Err(bad("sysfs event term")),
+                EXCESS_BITS => Err(bad("sysfs event value exceeds format")),
+                code => panic!("unknown status {code}"),
+            };
+            let expected = encode_sysfs_event(text, &formats);
+            assert_eq!(actual, expected, "{text:?}");
+            if actual.is_err() {
+                assert_eq!((result.config, result.config1), (0, 0));
+            }
+        };
+        for text in [
+            "",
+            " ",
+            "edge",
+            "edge,edge",
+            "event=0x00,umask=0x81",
+            "event=1,event=2",
+            "event=0x+f",
+            "event=0Xff",
+            "edge=0,",
+            ",edge",
+            "edge=2",
+            "event=+",
+            "event=0x",
+            "event=-1",
+            "event=1=2",
+            "missing",
+            "unknown=bad",
+            "edge,unknown",
+            "edge,split=64",
+            "full=18446744073709551615",
+            "full=18446744073709551616",
+            "full=0xffffffffffffffff",
+            "full=0x10000000000000000",
+            "\u{2003}event\u{85}=\u{a0}+12\u{3000},\tedge\r\n",
+        ] {
+            check(text);
+        }
+        for size in [
+            MAX_SYSFS_EVENT_LEN - 1,
+            MAX_SYSFS_EVENT_LEN,
+            MAX_SYSFS_EVENT_LEN + 1,
+        ] {
+            let prefix = "event=";
+            check(&format!("{prefix}{}", "0".repeat(size - prefix.len())));
+        }
+        const TWICE_BYTE_RANGE: usize = 2 * (u8::MAX as usize + 1);
+        for value in 0..=TWICE_BYTE_RANGE {
+            check(&format!("event={value},umask=0x{value:X},edge"));
+            check(&format!("split=0x{value:x}"));
+        }
+    }
+
     #[test]
     fn events_port_matches_rust() {
         for event in HardwareEvent::ALL {

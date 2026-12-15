@@ -6,6 +6,21 @@
 use vesper_port_abi::Abi;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EventWords { pub status: u32, pub config: u64, pub config1: u64 }
+
+impl Abi for EventWords {
+    const WORDS: usize = 3;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.status, &mut out[0..]);
+        Abi::put(&self.config, &mut out[1..]);
+        Abi::put(&self.config1, &mut out[2..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        EventWords { status: Abi::get(&words[0..]), config: Abi::get(&words[1..]), config1: Abi::get(&words[2..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GenericEncodingResult { pub ok: bool, pub event_type: u32, pub config: u64 }
 
 impl Abi for GenericEncodingResult {
@@ -119,6 +134,15 @@ impl Abi for WindowToken {
 /// layout (export ABI v3): `in`/`inout` parameters and slices of them are
 /// lent to Vesper in place.
 pub mod repr {
+    /// Mirror of the Vesper copy struct `EventWords` (3 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct EventWords {
+        pub status: vesper_port_abi::Word<u32>,
+        pub config: u64,
+        pub config1: u64,
+    }
+
     /// Mirror of the Vesper copy struct `GenericEncodingResult` (3 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -187,6 +211,35 @@ pub mod repr {
         pub start: u64,
     }
 
+}
+
+// The mirror of `EventWords` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::EventWords>() == 3 * 8);
+    assert!(core::mem::align_of::<repr::EventWords>() == 8);
+    assert!(core::mem::offset_of!(repr::EventWords, status) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::EventWords, config) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::EventWords, config1) == 2 * 8);
+};
+
+// SAFETY: `repr::EventWords` is `#[repr(C)]`, 3 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::EventWords {
+    const WORDS: usize = 3;
+}
+
+impl repr::EventWords {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &EventWords) -> Self {
+        let mut words = [0u64; 3];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> EventWords {
+        <EventWords as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
 }
 
 // The mirror of `GenericEncodingResult` has exactly the Vesper layout.
@@ -397,6 +450,7 @@ impl repr::WindowToken {
     }
 }
 
+const _: () = assert!(<EventWords as Abi>::WORDS == 3);
 const _: () = assert!(<GenericEncodingResult as Abi>::WORDS == 3);
 const _: () = assert!(<GroupHeader as Abi>::WORDS == 3);
 const _: () = assert!(<Option<u32> as Abi>::WORDS == 2);
@@ -420,6 +474,7 @@ unsafe extern "C" {
     fn vesper_bench_pmu_pmu_checked_delta(result: *mut u64, start_cycles: i64, start_instructions: i64, cycles: i64, instructions: i64, elapsed: i64) -> i64;
     fn vesper_bench_pmu_pmu_core_device(name: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_decode_group(result: *mut u64, bytes: *mut u64, ids: *mut u64, values: *mut u64) -> i64;
+    fn vesper_bench_pmu_pmu_encode_event(result: *mut u64, text: *mut u64, names: *mut u64, formats: *mut u64, ranges: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_end_status(state: *mut u64, token: *mut u64, owner: i64) -> i64;
     fn vesper_bench_pmu_pmu_generic_encoding(result: *mut u64, event_id: i64) -> i64;
     fn vesper_bench_pmu_pmu_group_delta(enabled_before: i64, running_before: i64, before: *mut u64, enabled_after: i64, running_after: i64, after: *mut u64, delta: *mut u64) -> i64;
@@ -505,6 +560,16 @@ pub fn pmu_decode_group(bytes: &[u8], ids: &[u64], values: &mut [u64]) -> repr::
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_slice(ids, |view_ids| vesper_port_abi::with_slice_mut(values, |view_values| unsafe { vesper_bench_pmu_pmu_decode_group(result.as_mut_ptr(), view_bytes, view_ids, view_values) })));
     vesper_port_abi::mirror_from_words::<repr::GroupHeader>(&result[0..])
+}
+
+/// Calls `pmu_encode_event` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_encode_event`).
+pub fn pmu_encode_event(text: &[u8], names: &[u8], formats: &[u64], ranges: &[u64]) -> repr::EventWords {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_bench_pmu_pmu_encode_event` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(text, |view_text| vesper_port_abi::with_slice(names, |view_names| vesper_port_abi::with_slice(formats, |view_formats| vesper_port_abi::with_slice(ranges, |view_ranges| unsafe { vesper_bench_pmu_pmu_encode_event(result.as_mut_ptr(), view_text, view_names, view_formats, view_ranges) }))));
+    vesper_port_abi::mirror_from_words::<repr::EventWords>(&result[0..])
 }
 
 /// Calls `pmu_end_status` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_end_status`).

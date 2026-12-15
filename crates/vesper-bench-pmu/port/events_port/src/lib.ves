@@ -2,6 +2,8 @@
 //
 // @export abi 3
 
+use @vesper-std/unicode::utf8::{byte_len, code_point, decode_at};
+
 const PERF_TYPE_HARDWARE: u32 = 0;
 const PERF_TYPE_HW_CACHE: u32 = 3;
 const PERF_COUNT_HW_BRANCH_MISSES: u64 = 5;
@@ -478,6 +480,201 @@ pub fn pmu_place_bits(in ranges: Slice[u64], value: u64) -> PlaceBitsResult {
         return PlaceBitsResult { ok: false, word: 0 };
     }
     PlaceBitsResult { ok: true, word: acc }
+}
+
+// Trim Unicode White_Space, matching str::trim on sysfs input.
+const WS_NEL: u64 = 133;
+const WS_NBSP: u64 = 160;
+const WS_OGHAM: u64 = 5760;
+const WS_EN_QUAD: u64 = 8192;
+const WS_HAIR: u64 = 8202;
+const WS_LINE_SEP: u64 = 8232;
+const WS_PARA_SEP: u64 = 8233;
+const WS_NNBSP: u64 = 8239;
+const WS_MMSP: u64 = 8287;
+const WS_IDEOGRAPHIC: u64 = 12288;
+const ASCII_EQUALS: u8 = 61;
+const ASCII_PLUS: u8 = 43;
+const ASCII_X: u8 = 120;
+const ASCII_A: u8 = 97;
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_F: u8 = 70;
+const HEX_BASE: u64 = 16;
+const MAX_SYSFS_EVENT_LEN: u64 = 512;
+
+fn event_space(c: u64) -> bool {
+    (c >= widen_u64(ASCII_TAB) && c <= widen_u64(ASCII_CR))
+        || c == widen_u64(ASCII_SPACE)
+        || c == WS_NEL
+        || c == WS_NBSP
+        || c == WS_OGHAM
+        || (c >= WS_EN_QUAD && c <= WS_HAIR)
+        || c == WS_LINE_SEP
+        || c == WS_PARA_SEP
+        || c == WS_NNBSP
+        || c == WS_MMSP
+        || c == WS_IDEOGRAPHIC
+}
+
+fn event_trim(in text: Slice[u8], start: u64, end: u64) -> (u64, u64) {
+    let mut first = end;
+    let mut last = end;
+    let mut pos = start;
+    while pos < end {
+        let decoded = decode_at(in text, pos);
+        let next = pos +% byte_len(decoded);
+        if !event_space(code_point(decoded)) {
+            if first == end {
+                first = pos;
+            }
+            last = next;
+        }
+        pos = next;
+    }
+    (first, last)
+}
+
+fn event_number(in text: Slice[u8], start: u64, end: u64) -> Option[u64] {
+    let mut pos = start;
+    let mut base = DECIMAL_BASE;
+    if end -% pos >= HEX_PREFIX_LEN
+        && byte_at(in text, pos) == ASCII_ZERO
+        && byte_at(in text, pos +% 1) == ASCII_X
+    {
+        base = HEX_BASE;
+        pos = pos +% HEX_PREFIX_LEN;
+    }
+    if pos < end && byte_at(in text, pos) == ASCII_PLUS {
+        pos = pos +% 1;
+    }
+    if pos == end {
+        return Option::None;
+    }
+    let mut value: u64 = 0;
+    for i in pos..end {
+        let b = byte_at(in text, i);
+        let digit = if b >= ASCII_ZERO && b <= ASCII_NINE {
+            widen_u64(b -% ASCII_ZERO)
+        } else if b >= ASCII_A && b <= ASCII_F {
+            DECIMAL_BASE +% widen_u64(b -% ASCII_A)
+        } else if b >= ASCII_UPPER_A && b <= ASCII_UPPER_F {
+            DECIMAL_BASE +% widen_u64(b -% ASCII_UPPER_A)
+        } else {
+            return Option::None;
+        };
+        if digit >= base || value > (U64_MAX -% digit) / base {
+            return Option::None;
+        }
+        value = value *% base +% digit;
+    }
+    Option::Some(value)
+}
+
+const HEX_PREFIX_LEN: u64 = 2;
+const FORMAT_STRIDE: u64 = 3;
+const FORMAT_WORD_AT: u64 = 1;
+const FORMAT_END_AT: u64 = 2;
+const EVENT_TEXT_ERROR: u32 = 1;
+const EVENT_VALUE_ERROR: u32 = 2;
+const EVENT_TERM_ERROR: u32 = 3;
+const EVENT_WIDTH_ERROR: u32 = 4;
+
+pub copy struct EventWords {
+    status: u32,
+    config: u64,
+    config1: u64
+}
+
+fn event_error(status: u32) -> EventWords {
+    EventWords { status, config: 0, config1: 0 }
+}
+
+fn same_term(in text: Slice[u8], in name: Slice[u8]) -> bool {
+    if text.len() != name.len() {
+        return false;
+    }
+    for i in 0..name.len() {
+        if byte_at(in text, i) != byte_at(in name, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Each format row gives the exclusive name end, config word and exclusive
+// range end. The parser consumes the packed ranges from pmu_parse_format.
+pub fn pmu_encode_event(
+    in text: Slice[u8],
+    in names: Slice[u8],
+    in formats: Slice[u64],
+    in ranges: Slice[u64]
+) -> EventWords {
+    let (start, end) = event_trim(in text, 0, text.len());
+    if start == end || end -% start > MAX_SYSFS_EVENT_LEN {
+        return event_error(EVENT_TEXT_ERROR);
+    }
+    let mut config: u64 = 0;
+    let mut config1: u64 = 0;
+    let mut pos = start;
+    loop {
+        let mut stop = pos;
+        while stop < end && byte_at(in text, stop) != ASCII_COMMA {
+            stop = stop +% 1;
+        }
+        let mut eq = pos;
+        while eq < stop && byte_at(in text, eq) != ASCII_EQUALS {
+            eq = eq +% 1;
+        }
+        let (a, b) = event_trim(in text, pos, eq);
+        let mut value: u64 = 1;
+        if eq < stop {
+            let (first, last) = event_trim(in text, eq +% 1, stop);
+            value = match event_number(in text, first, last) {
+                Option::Some(number) => number,
+                Option::None => return event_error(EVENT_VALUE_ERROR)
+            };
+        }
+        let mut found = false;
+        let mut name: u64 = 0;
+        let mut lo: u64 = 0;
+        for row in 0..(formats.len() / FORMAT_STRIDE) {
+            let offset = row *% FORMAT_STRIDE;
+            let next = u64_at(in formats, offset);
+            let word = u64_at(in formats, offset +% FORMAT_WORD_AT);
+            let hi = u64_at(in formats, offset +% FORMAT_END_AT);
+            if next < name
+                || next > names.len()
+                || hi < lo
+                || hi > ranges.len()
+                || word > widen_u64(CONFIG1_WORD)
+            {
+                return event_error(EVENT_TERM_ERROR);
+            }
+            if same_term(in text[a..b], in names[name..next]) {
+                let placed = pmu_place_bits(in ranges[lo..hi], value);
+                if !placed.ok {
+                    return event_error(EVENT_WIDTH_ERROR);
+                }
+                if word == widen_u64(CONFIG_WORD) {
+                    config = config | placed.word;
+                } else {
+                    config1 = config1 | placed.word;
+                }
+                found = true;
+                break;
+            }
+            name = next;
+            lo = hi;
+        }
+        if !found {
+            return event_error(EVENT_TERM_ERROR);
+        }
+        if stop == end {
+            break;
+        }
+        pos = stop +% 1;
+    }
+    EventWords { status: ERR_NONE, config, config1 }
 }
 
 fn is_ws(b: u8) -> bool {
