@@ -15,7 +15,12 @@ const RUN: &str = "run";
 const FILTER: &str = "filter";
 
 fn engine() -> Engine {
-    Engine::new(Config::new().consume_fuel(true)).unwrap()
+    Engine::new(
+        Config::new()
+            .consume_fuel(true)
+            .relaxed_simd_deterministic(true),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -1489,6 +1494,69 @@ fn invocation_name(text: &str) -> (std::borrow::Cow<'_, str>, &str) {
     panic!("unterminated export name in {text}");
 }
 
+const EITHER: &str = "either";
+const CANONICAL: &str = "nan:canonical";
+const ARITHMETIC: &str = "nan:arithmetic";
+
+fn matches_nan(ty: &str, value: &str, bits: u64) -> bool {
+    const NAN32: u64 = 0x7fc00000;
+    const NAN64: u64 = 0x7ff8000000000000;
+    const SIGN32: u64 = 1 << 31;
+    const SIGN64: u64 = 1 << 63;
+    let (sign, quiet) = match ty {
+        F32_CONST => (SIGN32, NAN32),
+        F64_CONST => (SIGN64, NAN64),
+        _ => panic!("{ty}"),
+    };
+    match value {
+        CANONICAL => bits & !sign == quiet,
+        ARITHMETIC => bits & quiet == quiet,
+        _ => false,
+    }
+}
+
+fn vector_matches(literals: &mut Literals, value: &str, oracle: u128, actual: u128) -> bool {
+    const F32X4: &str = "f32x4";
+    const F64X2: &str = "f64x2";
+    const NAN_CLASS: &str = "nan:";
+    if let Some(choices) = value.strip_prefix(EITHER) {
+        // Both engines must match the same permitted result.
+        return directives(choices).into_iter().any(|choice| {
+            vector_matches(literals, choice.strip_suffix(')').unwrap(), oracle, actual)
+        });
+    }
+    if !value.contains(NAN_CLASS) {
+        let Val::V128(expected) = literals.parse(value) else {
+            panic!("{value}")
+        };
+        return actual == expected.as_u128() && actual == oracle;
+    }
+    // NaN requirements are lane-specific. Keep exact checks for the
+    // other lanes even when one lane permits multiple representations.
+    let mut tokens = value.split_whitespace();
+    assert_eq!(tokens.next(), Some(V128_CONST), "{value}");
+    let (ty, width) = match tokens.next() {
+        Some(F32X4) => (F32_CONST, u32::BITS),
+        Some(F64X2) => (F64_CONST, u64::BITS),
+        _ => panic!("{value}"),
+    };
+    let mask = (1_u128 << width) - 1;
+    for lane in 0..u128::BITS / width {
+        let shift = lane * width;
+        let expected = tokens.next().unwrap();
+        let a = ((oracle >> shift) & mask) as u64;
+        let b = ((actual >> shift) & mask) as u64;
+        if matches!(expected, CANONICAL | ARITHMETIC) {
+            if !matches_nan(ty, expected, a) || !matches_nan(ty, expected, b) {
+                return false;
+            }
+        } else if a != b || a != raw(&literals.parse(&format!("{ty} {expected}"))) {
+            return false;
+        }
+    }
+    tokens.next().is_none()
+}
+
 fn check_value(
     literals: &mut Literals,
     store: &mut Store<()>,
@@ -1497,12 +1565,6 @@ fn check_value(
     actual: u64,
     line: &str,
 ) {
-    const CANONICAL: &str = "nan:canonical";
-    const ARITHMETIC: &str = "nan:arithmetic";
-    const NAN32: u64 = 0x7fc00000;
-    const NAN64: u64 = 0x7ff8000000000000;
-    const SIGN32: u64 = 1 << 31;
-    const SIGN64: u64 = 1 << 63;
     let literal = expected
         .strip_prefix('(')
         .unwrap()
@@ -1587,17 +1649,15 @@ fn check_value(
     }
     let (ty, value) = literal.split_once(' ').unwrap();
     if matches!(value.trim(), CANONICAL | ARITHMETIC) {
-        let (sign, quiet) = match (ty, output) {
-            (F32_CONST, Val::F32(_)) => (SIGN32, NAN32),
-            (F64_CONST, Val::F64(_)) => (SIGN64, NAN64),
-            _ => panic!("{line}"),
-        };
+        assert!(
+            matches!(
+                (ty, output),
+                (F32_CONST, Val::F32(_)) | (F64_CONST, Val::F64(_))
+            ),
+            "{line}"
+        );
         for bits in [actual, raw(&output)] {
-            if value.trim() == CANONICAL {
-                assert_eq!(bits & !sign, quiet, "{line}");
-            } else {
-                assert_eq!(bits & quiet, quiet, "{line}");
-            }
+            assert!(matches_nan(ty, value.trim(), bits), "{line}");
         }
     } else {
         let value = literals.parse(literal);
@@ -2039,7 +2099,6 @@ impl<'a> ScriptModule<'a> {
             oracle.unwrap();
             assert_eq!(actual.status, OK, "{line}");
             assert_eq!(actual.value, words as u64, "{line}");
-            const EITHER: &str = "either ";
             let values = directives(expected);
             assert_eq!(values.len(), arity, "{line}");
             let mut result = results.into_iter();
@@ -2049,11 +2108,11 @@ impl<'a> ScriptModule<'a> {
                 if let Val::V128(vector) = output {
                     let high = result.next().unwrap();
                     let actual = u128::from(actual) | (u128::from(high) << u64::BITS);
-                    let Val::V128(expected) = literals.parse(value) else {
-                        panic!("{line}")
-                    };
-                    assert_eq!(actual, expected.as_u128(), "{line}");
-                    assert_eq!(actual, vector.as_u128(), "{line}");
+                    assert!(
+                        vector_matches(literals, value, vector.as_u128(), actual),
+                        "{line} Wasmtime={:032x} Vesper={actual:032x}",
+                        vector.as_u128()
+                    );
                     continue;
                 }
                 if let Some(choices) = value.strip_prefix(EITHER) {
@@ -3377,6 +3436,82 @@ fn vectors_keep_both_words_through_calls_tees_select_and_branches() {
         assert!(Module::validate(&literals.engine, &bytes).is_err());
         assert_eq!(wasm_validate_core(&bytes), INVALID);
     }
+}
+
+#[test]
+#[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
+fn upstream_relaxed_simd() {
+    run_scripts(&[
+        ("relaxed-simd/i16x8_relaxed_q15mulr_s.wast", 1, 2, 0, 0),
+        ("relaxed-simd/i32x4_relaxed_trunc.wast", 1, 0, 0, 0),
+        ("relaxed-simd/i8x16_relaxed_swizzle.wast", 1, 5, 0, 0),
+        ("relaxed-simd/relaxed_dot_product.wast", 1, 11, 0, 0),
+        ("relaxed-simd/relaxed_laneselect.wast", 1, 11, 0, 0),
+        ("relaxed-simd/relaxed_madd_nmadd.wast", 2, 18, 0, 0),
+        ("relaxed-simd/relaxed_min_max.wast", 1, 24, 0, 0),
+    ]);
+}
+
+// The upstream relaxed truncation script declares functions without
+// invoking them. Exercise signed and unsigned saturation and zero fill.
+#[test]
+fn relaxed_truncation() {
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    for (op, input, expected) in [
+        (
+            "i32x4.relaxed_trunc_f32x4_s",
+            "f32x4 nan inf -inf -3.5",
+            "0 2147483647 -2147483648 -3",
+        ),
+        (
+            "i32x4.relaxed_trunc_f32x4_u",
+            "f32x4 nan inf -inf 4.5",
+            "0 4294967295 0 4",
+        ),
+        (
+            "i32x4.relaxed_trunc_f64x2_s_zero",
+            "f64x2 3e10 -8.75",
+            "2147483647 -8 0 0",
+        ),
+        (
+            "i32x4.relaxed_trunc_f64x2_u_zero",
+            "f64x2 3e10 -8.75",
+            "4294967295 0 0 0",
+        ),
+    ] {
+        let text =
+            format!(r#"module (func (export "run") (param v128) (result v128) local.get 0 {op}))"#);
+        let mut module = ScriptModule::new(&literals.engine, &text, false);
+        let action =
+            format!(r#"(invoke "run" (v128.const {input})) (v128.const i32x4 {expected}))"#);
+        module.action(&mut literals, RETURN, &action);
+    }
+}
+
+#[test]
+#[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
+fn upstream_simd_floats_and_lanes() {
+    run_scripts(&[
+        ("simd/simd_conversions.wast", 2, 232, 18, 30),
+        ("simd/simd_f32x4.wast", 2, 772, 8, 8),
+        ("simd/simd_f32x4_arith.wast", 3, 1803, 16, 0),
+        ("simd/simd_f32x4_cmp.wast", 2, 2581, 18, 6),
+        ("simd/simd_f32x4_pmin_pmax.wast", 1, 3872, 6, 8),
+        ("simd/simd_f32x4_rounding.wast", 1, 176, 8, 16),
+        ("simd/simd_f64x2.wast", 2, 793, 8, 0),
+        ("simd/simd_f64x2_arith.wast", 3, 1806, 16, 0),
+        ("simd/simd_f64x2_cmp.wast", 2, 2659, 18, 6),
+        ("simd/simd_f64x2_pmin_pmax.wast", 1, 3872, 6, 8),
+        ("simd/simd_f64x2_rounding.wast", 1, 176, 8, 16),
+        ("simd/simd_i32x4_trunc_sat_f32x4.wast", 1, 102, 4, 0),
+        ("simd/simd_i32x4_trunc_sat_f64x2.wast", 1, 102, 4, 0),
+        ("simd/simd_lane.wast", 12, 274, 83, 106),
+        ("simd/simd_load.wast", 14, 17, 5, 3),
+        ("simd/simd_splat.wast", 4, 158, 22, 1),
+    ]);
 }
 
 #[test]

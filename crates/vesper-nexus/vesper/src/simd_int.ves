@@ -2,7 +2,7 @@
 // 8, 16, 32 and 64 bit lanes. Holes in each group are not integer ops.
 use self::binary::{LONG_BITS, OCTET_BITS, WORD_BITS};
 use self::ops::{compare, EQ32, LT_S32, LANE_BYTES, I64X2_ADD};
-use self::float::{MASK64};
+use self::float::{MASK64, SIGN64};
 use self::vectors::{Words, lane, lane_mask, replace, HALF_BITS};
 
 const FIRST_COMPARE: u64 = 0x23;
@@ -18,7 +18,7 @@ const AND: u64 = 0x4e;
 const AND_NOT: u64 = 0x4f;
 const OR: u64 = 0x50;
 const XOR: u64 = 0x51;
-const BITSELECT: u64 = 0x52;
+pub const BITSELECT: u64 = 0x52;
 const ANY_TRUE: u64 = 0x53;
 const BYTE_GROUP: u64 = 0x60;
 const HALF_GROUP: u64 = 0x80;
@@ -30,6 +30,8 @@ const NEG: u64 = 1;
 const POPCNT: u64 = 2;
 const ALL_TRUE: u64 = 3;
 const BITMASK: u64 = 4;
+const NARROW_S: u64 = 5;
+const NARROW_U: u64 = 6;
 const SHL: u64 = 0x0b;
 const SHR_S: u64 = 0x0c;
 const SHR_U: u64 = 0x0d;
@@ -49,7 +51,7 @@ const PAIR8_S: u64 = 0x7c;
 const PAIR8_U: u64 = 0x7d;
 const PAIR16_S: u64 = 0x7e;
 const PAIR16_U: u64 = 0x7f;
-const Q15_MUL: u64 = 0x82;
+pub const Q15_MUL: u64 = 0x82;
 const DOT: u64 = 0xba;
 const EXTEND_LOW_S: u64 = 0x07;
 const EXTEND_HIGH_U: u64 = 0x0a;
@@ -82,6 +84,9 @@ pub fn shift_input(sub: u64) -> bool {
 }
 
 pub fn inputs(sub: u64) -> u64 {
+    if narrow_op(sub) {
+        return BINARY_INPUTS;
+    }
     if sub == DOT || sub == Q15_MUL {
         return BINARY_INPUTS;
     }
@@ -198,7 +203,7 @@ fn arithmetic(op: u64, x: u64, y: u64, sign: u64, mask: u64, shift: u32) -> u64 
     }
 }
 
-fn extended(word: u64, index: u64, bits: u64, signed: bool) -> u64 {
+pub fn extended(word: u64, index: u64, bits: u64, signed: bool) -> u64 {
     let sign = if signed {
         wrapping_shl_u64(1, wrapping_u32(bits -% 1))
     } else {
@@ -330,7 +335,52 @@ fn word(sub: u64, a: u64, b: u64, c: u64, shift: u64) -> u64 {
     result
 }
 
+fn narrow_op(sub: u64) -> bool {
+    let op = sub % GROUP_SIZE;
+    sub >= BYTE_GROUP && sub < WORD_GROUP && (op == NARROW_S || op == NARROW_U)
+}
+
+// Both variants interpret each input as signed. The destination
+// signedness determines the limits used for saturation.
+fn narrow(input: Words, width: u64, signed: bool) -> u64 {
+    let mask = lane_mask(width);
+    let sign = wrapping_shl_u64(1, wrapping_u32(width -% 1));
+    let minimum = if signed { 0 -% sign } else { 0 };
+    let maximum = if signed { sign -% 1 } else { mask };
+    let bits = width *% PAIR_SIZE;
+    let mut word: u64 = 0;
+    for i in 0..LANE_BYTES {
+        if i *% width >= LONG_BITS {
+            break;
+        }
+        let source = if i *% bits < LONG_BITS {
+            input.low
+        } else {
+            input.high
+        };
+        let value = extended(source, i, bits, true);
+        let clamped = if value >= SIGN64 {
+            if !signed || value < minimum {
+                minimum
+            } else {
+                value
+            }
+        } else if value > maximum {
+            maximum
+        } else {
+            value
+        };
+        word = replace(word, i, width, clamped);
+    }
+    word
+}
+
 pub fn operate(sub: u64, a: Words, b: Words, c: Words, shift: u64) -> Words {
+    if narrow_op(sub) {
+        let width = lane_bits(sub);
+        let signed = sub % GROUP_SIZE == NARROW_S;
+        return Words { low: narrow(a, width, signed), high: narrow(b, width, signed) };
+    }
     let op = sub % GROUP_SIZE;
     if sub >= HALF_GROUP
         && ((op >= EXTEND_LOW_S && op <= EXTEND_HIGH_U) || (op >= MUL_LOW_S && op <= MUL_HIGH_U))
