@@ -282,6 +282,31 @@ remains available after termination. The differential suite compares
 stream events and six concurrent HTTP echoes under 5% packet loss with
 Warp, then checks the HTTP/3 close code for a duplicate control stream.
 
+### Protected stream timing
+
+The [transport comparison inventory](../vesper-warp-tls/vesper/TRANSPORT_TESTS.md)
+maps the original suites to their Vesper coverage and lists open cases.
+To compare application round trips, set `VESPER_PORT_COMPILER` to the
+native Stage 2 compiler and run this command on an available Linux CPU.
+
+```text
+taskset -c 6 cargo +1.100.0 test --release --locked --jobs 1 -p vesper-prism-h3 --features vesper-endpoint --test warp_prism -- --ignored --exact protected_stream_round_trip_abba --nocapture
+```
+
+Each leg verifies 512 round trips of 512 bytes per direction on a
+single established bidirectional stream. Both arms use a 1 KiB stream
+window and 16 KiB connection window. The installed Warp endpoint
+transfers protected packets through SoftNic. The Vesper endpoint passes
+protected datagrams directly between the two schedulers. The timings
+include packet I/O in memory, protection, recovery, credit and stream
+events. They exclude handshake setup and kernel network I/O.
+
+Two nine-epoch ABBA runs on CPU 6 produced paired median Vesper/Rust
+ratios of 1.399× and 1.411×. The second run measured median round trips
+of 41,882 ns for installed Warp and 60,232 ns for Vesper. The paired
+median divides the two arms' totals within each epoch before taking
+the median.
+
 ### Linux packet I/O
 
 `@vesper/prism-h3-linux` connects the scheduler to either a nonblocking
