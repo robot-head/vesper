@@ -16,6 +16,9 @@ pub copy enum Fixture {
     Network,
     NetworkTxWritable,
     NetworkRxTable,
+    SocketStream,
+    SocketPacket,
+    SocketShortRx,
     TxLoop,
     TxAlias,
     TxOverrun,
@@ -599,8 +602,8 @@ fn disk_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
 
 // A split TX chain loops back to a larger scatter/gather RX chain.
 // Poison after the payload checks that only the used length is copied.
-const NET_NOTIFY: u32 = 24;
-const NET_HALT: u32 = 30;
+const PAIR_NOTIFY: u32 = 24;
+const PAIR_HALT: u32 = 30;
 
 fn network_prepare(in h: Driver) eff [Ffi[KvmHost]] {
     let ram = h.code;
@@ -681,7 +684,7 @@ fn network_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
     if !network_reply(in h, step) {
         return (-1, EIO);
     }
-    if step == NET_HALT {
+    if step == PAIR_HALT {
         put(h.area, 8, 5);
         return (0, 0);
     }
@@ -699,17 +702,21 @@ fn network_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
         // The first chain is too small. The second receives the queued frame.
         put(h.code, 0x14000, 0x0002000000030000);
     }
+    pair_access(in h, step, false)
+}
+
+fn pair_access(in h: Driver, step: u32, socket: bool) -> (i32, u32) eff [Ffi[KvmHost]] {
     let (offset, access, data): (u64, u64, u64) = match step {
         0 => (8, MMIO_READ, MMIO_POISON),
         1 => (0x100, MMIO_READ, MMIO_POISON),
         2 => (0x104, MMIO_READ, MMIO_POISON),
-        3 => (0x108, MMIO_READ, MMIO_POISON),
+        3 => (if socket { 0x10 } else { 0x108 }, MMIO_READ, MMIO_POISON),
         4 => (0x70, MMIO_WRITE, 1),
         5 => (0x70, MMIO_WRITE, 3),
         6 => (0x24, MMIO_WRITE, 1),
         7 => (0x20, MMIO_WRITE, 1),
         8 => (0x24, MMIO_WRITE, 0),
-        9 => (0x20, MMIO_WRITE, 0x10028),
+        9 => (0x20, MMIO_WRITE, if socket { 2 } else { 0x10028 }),
         10 => (0x70, MMIO_WRITE, 11),
         11 | 17 => (0x38, MMIO_WRITE, 4),
         12 => (0x80, MMIO_WRITE, 0x13000),
@@ -721,16 +728,172 @@ fn network_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
         19 => (0x90, MMIO_WRITE, 0x17000),
         20 => (0xa0, MMIO_WRITE, 0x18000),
         22 => (0x70, MMIO_WRITE, 15),
-        23 | 27 => (0x50, MMIO_WRITE, 0),
-        28 => (0x60, MMIO_READ, MMIO_POISON),
-        29 => (0x64, MMIO_WRITE, 1),
+        23 => (0x50, MMIO_WRITE, 0),
+        27 => (0x50, MMIO_WRITE, if socket { 1 } else { 0 }),
+        28 => if socket {
+            (0x30, MMIO_WRITE, 2)
+        } else {
+            (0x60, MMIO_READ, MMIO_POISON)
+        },
+        29 => if socket {
+            (0x34, MMIO_READ, MMIO_POISON)
+        } else {
+            (0x64, MMIO_WRITE, 1)
+        },
         _ => (0x50, MMIO_WRITE, 1),
     };
+    let base: u64 = if socket { 0xf0003000 } else { 0xf0002000 };
     put(h.area, 8, 6);
-    put(h.area, 32, 0xf0002000 +% offset);
+    put(h.area, 32, base +% offset);
     put(h.area, 40, data);
     put(h.area, 48, access);
     (0, 0)
+}
+
+// Stream echo stalls on zero peer credit. Sequenced-packet echo holds
+// the first fragment until the guest completes the message and record.
+fn socket_prepare(in h: Driver, step: u32, packet: bool) eff [Ffi[KvmHost]] {
+    let ram = h.code;
+    if step == 0 {
+        put(ram, 0x13000, 0x19000);
+        put(
+            ram,
+            0x13008,
+            if h.fixture == Fixture::SocketShortRx {
+                0x20000002b
+            } else {
+                0x200000040
+            }
+        );
+        put(ram, 0x13010, 0x1a000);
+        put(ram, 0x13018, 0x200000040);
+        put(ram, 0x14000, 1 << 16);
+        put(ram, 0x14008, 0);
+        put(ram, 0x15000, 0);
+        put(ram, 0x16000, 0x1b000);
+        put(ram, 0x16008, 44);
+        put(ram, 0x17000, 1 << 16);
+        put(ram, 0x17008, 0);
+        put(ram, 0x18000, 0);
+        put(ram, 0x19000, MMIO_POISON);
+        put(ram, 0x19038, MMIO_POISON);
+        put(ram, 0x1b000, 3);
+        put(ram, 0x1b008, 2);
+        put(ram, 0x1b010, if packet { 0x800000009 } else { 0x700000009 });
+        put(
+            ram,
+            0x1b018,
+            if packet {
+                0x1000200000000
+            } else {
+                0x1000100000000
+            }
+        );
+        put(ram, 0x1b020, 0);
+        put(ram, 0x1b028, 0);
+    } else if step == 25 {
+        put(ram, 0x14000, 3 << 16);
+        put(ram, 0x14008, 1);
+        put(ram, 0x17000, 2 << 16);
+        put(ram, 0x16008, 48);
+        put(
+            ram,
+            0x1b018,
+            if packet {
+                0x5000200000004
+            } else {
+                0x5000100000004
+            }
+        );
+        put(ram, 0x1b028, 0x1122334400000000);
+    } else if step == 26 {
+        put(ram, 0x17000, 3 << 16);
+        put(ram, 0x16008, if packet { 48 } else { 44 });
+        put(
+            ram,
+            0x1b018,
+            if packet {
+                0x5000200000004
+            } else {
+                0x6000100000000
+            }
+        );
+        put(ram, 0x1b020, if packet { 0x1000000003 } else { 0x1000000000 });
+        put(ram, 0x1b028, 0x5566778800000000);
+    } else if step == 27 {
+        put(ram, 0x14000, 4 << 16);
+        put(ram, 0x17000, 4 << 16);
+        put(ram, 0x16008, 44);
+        put(
+            ram,
+            0x1b018,
+            if packet {
+                0x4000200000000
+            } else {
+                0x4000100000000
+            }
+        );
+        put(ram, 0x1b020, 3);
+        put(ram, 0x1b028, 0);
+    }
+}
+
+fn socket_reply(in h: Driver, step: u32, packet: bool) -> bool eff [Ffi[KvmHost]] {
+    let data = word(h.area, 40);
+    let ram = h.code;
+    let kind: u64 = if packet { 2 << 32 } else { 1 << 32 };
+    let length: u64 = if packet { 8 } else { 4 };
+    match step {
+        1 => data == 0xa5a5a5a500000013,
+        2 => data == 0xa5a5a5a500000003,
+        3 => data == 0xa5a5a5a500000000,
+        4 => data == 0xa5a5a5a500000002,
+        24 => word(ram, 0x15000) == 0 && word(ram, 0x19000) == MMIO_POISON,
+        25 =>
+            word(ram, 0x15000) == 1 << 16
+                && word(ram, 0x15004) == 44 << 32
+                && word(ram, 0x18000) == 1 << 16
+                && word(ram, 0x18004) == 0
+                && word(ram, 0x19000) == 2
+                && word(ram, 0x19008) == 3
+                && word(ram, 0x19010) == (if packet { 0x900000008 } else { 0x900000007 })
+                && word(ram, 0x19018) == ((2 << 48) | kind),
+        26 => word(ram, 0x18000) == 2 << 16 && word(ram, 0x15000) == 1 << 16,
+        27 =>
+            word(ram, 0x15000) == 3 << 16
+                && word(ram, 0x1500c) == (44 +% length) << 32
+                && word(ram, 0x15014) == ((44 << 32) | 1)
+                && word(ram, 0x19018) == ((5 << 48) | kind | length)
+                && word(ram, 0x19020)
+                    == (
+                        if packet {
+                            0x1000000000003
+                        } else {
+                            0x1000000000000
+                        }
+                    )
+                && word(ram, 0x19028) == 0x1122334400000000
+                && (!packet || (word(ram, 0x19030) & 0xffffffff) == 0x55667788)
+                && word(ram, 0x19038) == MMIO_POISON
+                && word(ram, 0x1a018) == ((6 << 48) | kind)
+                && (word(ram, 0x1a028) & 0xffffffff) == length,
+        28 => word(ram, 0x15000) == 4 << 16 && word(ram, 0x19018) == ((3 << 48) | kind),
+        30 => data == 0xa5a5a5a500000040,
+        _ => true,
+    }
+}
+
+fn socket_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
+    let packet = h.fixture == Fixture::SocketPacket;
+    if !socket_reply(in h, step, packet) {
+        return (-1, EIO);
+    }
+    if step == PAIR_HALT {
+        put(h.area, 8, 5);
+        return (0, 0);
+    }
+    socket_prepare(in h, step, packet);
+    pair_access(in h, step, true)
 }
 
 // Encode the little-endian kvm_run union, not a RunIo value. Both paths
@@ -749,6 +912,8 @@ fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
         _ => false,
     };
     match h.fixture {
+        Fixture::SocketStream | Fixture::SocketPacket | Fixture::SocketShortRx =>
+            return socket_trace(in h, index -% IO_RUN),
         Fixture::Network | Fixture::NetworkTxWritable | Fixture::NetworkRxTable =>
             return network_trace(in h, index -% IO_RUN),
         Fixture::Block
@@ -947,10 +1112,10 @@ pub fn complete(in h: Driver, status: i64) -> bool {
         Fixture::Kernel => false,
         Fixture::Guest => h.calls == HALT_RUN +% 1 && status == 0,
         Fixture::Pvh => h.calls == HALT_RUN +% 1 && status == 0,
-        Fixture::Network =>
-            h.calls == IO_RUN +% NET_HALT && status == 0 && h.output.try_get(0) == Option::None,
-        Fixture::NetworkTxWritable | Fixture::NetworkRxTable =>
-            h.calls == IO_RUN +% NET_NOTIFY && status == 1,
+        Fixture::SocketStream | Fixture::SocketPacket | Fixture::Network =>
+            h.calls == IO_RUN +% PAIR_HALT && status == 0 && h.output.try_get(0) == Option::None,
+        Fixture::SocketShortRx | Fixture::NetworkTxWritable | Fixture::NetworkRxTable =>
+            h.calls == IO_RUN +% PAIR_NOTIFY && status == 1,
         Fixture::Block =>
             h.calls == IO_RUN +% BLOCK_HALT && status == 0 && h.output.try_get(0) == Option::None,
         Fixture::BlockAbsent => h.calls == IO_RUN && status == 1,

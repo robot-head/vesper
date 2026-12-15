@@ -98,9 +98,24 @@ and leaves the frame queued. Reset drops the backlog. The guest
 can negotiate MAC, link status and MTU. Mergeable receive buffers
 and multiple queue pairs are disabled.
 
+## VirtIO vsock
+
+MMIO address 0xf0003000 exposes guest CID 3. The runner registers two
+local echo listeners on host CID 2. Port 7 uses streams and port 8 uses
+sequenced packets after feature negotiation. Neither listener opens a
+host socket. The RX and TX queues each allow 256 entries, and the
+event queue allows 64. The shared `@vesper/aether-vsock` model
+handles connection state, packetization, credit and events. Pending
+echoes use up to 64 KiB per connection and preserve message boundaries
+and end-of-record flags. After the peer grants credit or the outbox
+drains, the service retries queued replies. A transport reset clears
+connections and signals the event queue. The runner has no live
+snapshot restore path to trigger that reset, so the evaluator tests it
+directly.
+
 ## Replay
 
-Before opening the device, the binary runs 39 deterministic traces
+Before opening the device, the binary runs 42 deterministic traces
 through the same setup, register initialization, exit loop and cleanup as
 the live path. The fixtures model the Linux x86-64 UAPI with synthetic
 file descriptors. They use real anonymous mappings and never send
@@ -153,6 +168,13 @@ a short chain followed by successful delivery, interrupt status
 and untouched bytes beyond the used length. A writable TX descriptor
 and an RX destination inside its own ring must fail.
 
+Three vsock traces check the CID and feature bits, connection
+establishment, stream output delayed until credit arrives, a fragmented
+sequenced packet ending a record, credit returns, shutdown, the event
+queue size and a rejected receive buffer smaller than the 44-byte
+header. The optional live PVH tests read each device ID and the first
+configuration byte of each device.
+
 ## Test inventory
 
 The Rust `boot`, `pvh_port`, `slot_plan`, `slot_plan_port` and `kvm`
@@ -180,7 +202,7 @@ Exit 0 requires both live guests to pass. Exit 77 means that opening
 failed trace, allocation, output or live run. A successful replay alone
 gives no evidence that the host permits virtualization.
 
-All three builds passed the 39 traces on an unprivileged Linux
+All three builds passed the 42 traces on an unprivileged Linux
 x86-64 host and returned 77 on the live probe. The Rust probe reported
 permission denied opening `/dev/kvm` (errno 13). No permissions were
-changed. The nine pure unit tests passed in the evaluator.
+changed. The ten pure unit tests passed in the evaluator.

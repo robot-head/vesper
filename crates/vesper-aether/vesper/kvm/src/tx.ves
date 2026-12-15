@@ -2,6 +2,7 @@
 // stays stable throughout validation, payload copy and used publication.
 use super::disk::{Disk, request};
 use super::nic::{Nic, pending, loopback, receive};
+use super::socket::{Socket, socket_pending, socket_tx, socket_rx, socket_full};
 use @vesper/aether-mmio::MmioQueue;
 use @vesper/aether-virtqueue::{
     vq_split_walk, VQ_HEADER, VQ_BUFFER_WORDS, VQ_DESCRIPTOR_BYTES, VQ_INDEX_MASK
@@ -27,13 +28,17 @@ const REGION_WORDS: u64 = 3;
 pub struct Backends {
     pub disk: Disk,
     pub nic: Nic,
+    pub socket: Socket,
 }
 
 pub copy enum QueueKind {
     ConsoleTx,
     DiskIo,
     NetTx,
-    NetRx
+    NetRx,
+    SocketTx,
+    SocketRx,
+    SocketEvent
 }
 
 enum Capture: _ {
@@ -114,7 +119,10 @@ fn read_chain(
     let buffers = capture.try_get(Capture::Buffers).unwrap_or(0);
     let count = capture.try_get(Capture::Indices).unwrap_or(0);
     let head = capture.try_get(Capture::Head).unwrap_or(n);
-    let wants_reply = kind == QueueKind::DiskIo || kind == QueueKind::NetRx;
+    let wants_reply = kind == QueueKind::DiskIo
+        || kind == QueueKind::NetRx
+        || kind == QueueKind::SocketRx
+        || kind == QueueKind::SocketEvent;
     if head >= n || count == 0 || count > n || count != buffers || (writable > 0) != wants_reply {
         return false;
     }
@@ -212,6 +220,29 @@ fn complete(
                 chain.input == chain.input_end,
                 inout batch.response[chain.reply..chain.reply_end]
             );
+        } else if kind == QueueKind::SocketTx {
+            if socket_full(in backends.socket) {
+                break;
+            }
+            if !socket_tx(inout backends.socket, in batch.bytes[chain.input..chain.input_end]) {
+                return Option::None;
+            }
+        } else if kind == QueueKind::SocketRx || kind == QueueKind::SocketEvent {
+            let event = kind == QueueKind::SocketEvent;
+            if !socket_pending(in backends.socket, event) {
+                break;
+            }
+            if chain.input != chain.input_end {
+                return Option::None;
+            }
+            written = match socket_rx(
+                inout backends.socket,
+                event,
+                inout batch.response[chain.reply..chain.reply_end]
+            ) {
+                Option::Some(n) => n,
+                Option::None => return Option::None,
+            };
         }
         // Keep excess capacity of a posted RX buffer untouched.
         let limit = chain.reply +% written;
