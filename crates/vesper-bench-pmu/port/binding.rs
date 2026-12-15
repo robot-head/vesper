@@ -6,6 +6,20 @@
 use vesper_port_abi::Abi;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AliasRequest { pub device: u64, pub length: u64 }
+
+impl Abi for AliasRequest {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.device, &mut out[0..]);
+        Abi::put(&self.length, &mut out[1..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        AliasRequest { device: Abi::get(&words[0..]), length: Abi::get(&words[1..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EventWords { pub status: u32, pub config: u64, pub config1: u64 }
 
 impl Abi for EventWords {
@@ -134,6 +148,14 @@ impl Abi for WindowToken {
 /// layout (export ABI v3): `in`/`inout` parameters and slices of them are
 /// lent to Vesper in place.
 pub mod repr {
+    /// Mirror of the Vesper copy struct `AliasRequest` (2 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct AliasRequest {
+        pub device: u64,
+        pub length: u64,
+    }
+
     /// Mirror of the Vesper copy struct `EventWords` (3 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -211,6 +233,34 @@ pub mod repr {
         pub start: u64,
     }
 
+}
+
+// The mirror of `AliasRequest` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::AliasRequest>() == 2 * 8);
+    assert!(core::mem::align_of::<repr::AliasRequest>() == 8);
+    assert!(core::mem::offset_of!(repr::AliasRequest, device) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::AliasRequest, length) == 1 * 8);
+};
+
+// SAFETY: `repr::AliasRequest` is `#[repr(C)]`, 2 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::AliasRequest {
+    const WORDS: usize = 2;
+}
+
+impl repr::AliasRequest {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &AliasRequest) -> Self {
+        let mut words = [0u64; 2];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> AliasRequest {
+        <AliasRequest as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
 }
 
 // The mirror of `EventWords` has exactly the Vesper layout.
@@ -450,6 +500,7 @@ impl repr::WindowToken {
     }
 }
 
+const _: () = assert!(<AliasRequest as Abi>::WORDS == 2);
 const _: () = assert!(<EventWords as Abi>::WORDS == 3);
 const _: () = assert!(<GenericEncodingResult as Abi>::WORDS == 3);
 const _: () = assert!(<GroupHeader as Abi>::WORDS == 3);
@@ -469,6 +520,7 @@ unsafe extern "C" {
     fn vesper_bench_pmu_live_allocations() -> i64;
     fn vesper_bench_pmu_pmu_after(result: *mut u64, state: *mut u64, token: *mut u64, owner: i64, end: i64, readable: i64, scheduled: i64, cycles: i64, instructions: i64) -> i64;
     fn vesper_bench_pmu_pmu_alias(event: i64, index: i64, dst: *mut u64) -> i64;
+    fn vesper_bench_pmu_pmu_alias_request(result: *mut u64, event: i64, devices: i64, ordinal: i64, dst: *mut u64) -> i64;
     fn vesper_bench_pmu_pmu_before(result: *mut u64, state: *mut u64, owner: i64, start: i64, readable: i64, cycles: i64, instructions: i64) -> i64;
     fn vesper_bench_pmu_pmu_begin_status(state: *mut u64, owner: i64) -> i64;
     fn vesper_bench_pmu_pmu_checked_delta(result: *mut u64, start_cycles: i64, start_instructions: i64, cycles: i64, instructions: i64, elapsed: i64) -> i64;
@@ -512,6 +564,16 @@ pub fn pmu_alias(event: u32, index: u32, dst: &mut [u8]) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_bench_pmu_pmu_alias(event as i64, index as i64, view_dst) });
     raw as u64
+}
+
+/// Calls `pmu_alias_request` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_alias_request`).
+pub fn pmu_alias_request(event: u32, devices: u64, ordinal: u64, dst: &mut [u8]) -> repr::AliasRequest {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_bench_pmu_pmu_alias_request` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_bench_pmu_pmu_alias_request(result.as_mut_ptr(), event as i64, devices as i64, ordinal as i64, view_dst) });
+    vesper_port_abi::mirror_from_words::<repr::AliasRequest>(&result[0..])
 }
 
 /// Calls `pmu_before` of the Vesper library `bench_pmu` (`vesper_bench_pmu_pmu_before`).
