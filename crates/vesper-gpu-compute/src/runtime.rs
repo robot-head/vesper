@@ -458,9 +458,8 @@ impl Context {
         Ok(buffer)
     }
 
-    /// Creates a compute pipeline for one of the crate's own kernels: the
-    /// committed SPIR-V that `tests/spirv.rs` checks is naga's validated
-    /// output for the WGSL beside it.
+    /// Creates a compute pipeline for one of the crate's bundled kernels.
+    /// Both sets of SPIR-V modules use the same binding interface.
     pub(crate) fn kernel(&self, spec: &shader::KernelSpec) -> Result<Kernel, GpuError> {
         self.create_kernel(spec.spirv, spec.entry, spec.bindings, spec.immediate_bytes)
     }
