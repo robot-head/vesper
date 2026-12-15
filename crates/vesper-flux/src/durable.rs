@@ -231,6 +231,9 @@ fn signed_sum(
         if set.width != width {
             return Err(Error::Schema);
         }
+        #[cfg(feature = "vesper-spine-policy")]
+        acc.acc.durable_batch(set, *sign < 0, budget)?;
+        #[cfg(not(feature = "vesper-spine-policy"))]
         for (row, w) in set.entries() {
             acc.add(0, row, i128::from(w) * sign, budget)?;
         }
@@ -652,6 +655,9 @@ impl DurableCheckpointer {
             let mut acc = Accumulator::new(&[*width], eval)?;
             for b in spine {
                 let batch = read_batch(store, b, &fingerprint, node, *width, limits, &mut budget)?;
+                #[cfg(feature = "vesper-spine-policy")]
+                acc.acc.durable_batch(&batch, false, &mut budget)?;
+                #[cfg(not(feature = "vesper-spine-policy"))]
                 for (row, w) in batch.entries() {
                     acc.add(0, row, i128::from(w), &mut budget)?;
                 }

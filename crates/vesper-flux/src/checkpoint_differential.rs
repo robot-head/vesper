@@ -317,6 +317,108 @@ fn checkpoint_codec_matches_the_rust_codec() {
     }
 }
 
+fn accumulate(
+    candidate: bool,
+    parts: &[(&ZSet, bool)],
+    max_rows: usize,
+    remaining: usize,
+) -> (Result<Vec<i64>, Error>, usize) {
+    let mut budget = crate::Budget { remaining };
+    let mut acc = crate::zset::Accumulator::new(
+        &[parts[0].0.width],
+        Limits {
+            max_rows,
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    let result = (|| {
+        for &(set, subtract) in parts {
+            if candidate {
+                acc.acc.durable_batch(set, subtract, &mut budget)?;
+            } else {
+                for (row, weight) in set.entries() {
+                    let w = i128::from(weight);
+                    acc.add(0, row, if subtract { -w } else { w }, &mut budget)?;
+                }
+            }
+        }
+        acc.acc.finish(0)
+    })();
+    (result, budget.remaining)
+}
+
+#[test]
+fn signed_batches_match_row_charges_and_failures() {
+    for width in 0..=3 {
+        let batch = |weights: &[i64]| {
+            let mut cells = Vec::new();
+            for (key, &weight) in weights.iter().enumerate() {
+                cells.extend(std::iter::repeat_n(key as i64, width));
+                cells.push(weight);
+                if width == 0 {
+                    break;
+                }
+            }
+            ZSet::from_cells(width, cells)
+        };
+        let a = batch(&[i64::MIN, i64::MAX, -1, 1]);
+        let b = batch(&[1, -1, i64::MIN]);
+        for parts in [
+            &[(&a, true)][..],
+            &[(&a, false), (&a, true)],
+            &[(&a, true), (&b, true)],
+            &[(&b, true), (&a, false)],
+            &[(&a, false), (&b, false)],
+            &[(&b, true), (&b, true)],
+        ] {
+            for rows in 0..=4 {
+                for work in 0..=32 {
+                    assert_eq!(
+                        accumulate(true, parts, rows, work),
+                        accumulate(false, parts, rows, work),
+                        "width={width} rows={rows} work={work} parts={parts:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "manual ABBA timing in an optimized build"]
+fn signed_batch_abba() {
+    use std::{hint::black_box, time::Instant};
+    const EPOCHS: usize = 9;
+    const ROWS: usize = 4096;
+    const REPEATS: usize = 8;
+    let set = ZSet::from_cells(1, (0..ROWS as i64).flat_map(|i| [i, i + 1]).collect());
+    let parts = [(&set, false), (&set, true)];
+    let run = |candidate: bool| {
+        let start = Instant::now();
+        for _ in 0..REPEATS {
+            let (result, _) = accumulate(candidate, black_box(&parts), ROWS, usize::MAX);
+            assert!(result.unwrap().is_empty());
+        }
+        start.elapsed().as_nanos()
+    };
+    run(false);
+    run(true);
+    let mut ratios = [0.0; EPOCHS];
+    for ratio in &mut ratios {
+        let a = run(false);
+        let b = run(true);
+        let b2 = run(true);
+        let a2 = run(false);
+        *ratio = (b + b2) as f64 / (a + a2) as f64;
+    }
+    ratios.sort_by(f64::total_cmp);
+    eprintln!(
+        "Batch Vesper/Rust median {:.3}, {ratios:?}",
+        ratios[EPOCHS / 2]
+    );
+}
+
 fn view(p: &super::durable::ParsedManifest) -> String {
     format!("{} {:?} {:?} {:?}", p.ticks, p.source, p.nodes, p.parent)
 }
