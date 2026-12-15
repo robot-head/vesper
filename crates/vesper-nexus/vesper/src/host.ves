@@ -1,5 +1,5 @@
 // Host signatures and canonical lowering for plugin-kv.
-use self::binary::{EMPTY, I32, I64, BOUNDS, INVALID, LINK_ERROR};
+use self::binary::{EMPTY, I32, I64, BOUNDS, INVALID, LINK_ERROR, RESOURCE};
 use self::blob::{
     parameter as blob_parameter, result_type as blob_result, Handles, handles, Audit, audit
 };
@@ -11,6 +11,13 @@ pub const KV_GET: u64 = 13;
 pub const KV_PUT: u64 = 14;
 pub const KV_SPAN: u64 = 15;
 pub const KV_RENAME: u64 = 16;
+pub const CURSOR_NEW: u64 = 23;
+pub const CURSOR_NEXT: u64 = 24;
+pub const CURSOR_SKIP: u64 = 25;
+pub const CURSOR_DROP: u64 = 26;
+const MAX_CURSORS: u64 = 4096;
+const SOME_ENTRY: u8 = 1;
+const NO_ENTRY: u8 = 0;
 pub const LEVELS: u64 = 2;
 const STRING_WORDS: u64 = 2;
 pub const PAIR: u64 = 2;
@@ -34,7 +41,7 @@ const TYPE_OFFSET: u64 = 20;
 pub fn parameters(symbol: u64) -> u64 {
     if symbol == LOG {
         STRING_WORDS
-    } else if symbol == KV_GET {
+    } else if symbol == KV_GET || symbol == CURSOR_NEXT || symbol == CURSOR_SKIP {
         PAIR
     } else if symbol == KV_PUT {
         ENTRY_FIELDS +% 1
@@ -48,7 +55,15 @@ pub fn parameters(symbol: u64) -> u64 {
 }
 
 pub fn parameter(symbol: u64, pos: u64) -> u8 {
-    if symbol == LOG || symbol == FLOOR || symbol == KV_RENAME {
+    if symbol == CURSOR_NEW {
+        I64
+    } else if symbol == LOG
+        || symbol == FLOOR
+        || symbol == KV_RENAME
+        || symbol == CURSOR_SKIP
+        || symbol == CURSOR_NEXT
+        || symbol == CURSOR_DROP
+    {
         I32
     } else if symbol == KV_GET {
         if pos == 0 { I64 } else { I32 }
@@ -60,9 +75,19 @@ pub fn parameter(symbol: u64, pos: u64) -> u8 {
 }
 
 pub fn result_type(symbol: u64) -> u8 {
-    if symbol == LOG || symbol == KV_GET || symbol == KV_PUT || symbol == KV_SPAN {
+    if symbol == LOG
+        || symbol == KV_GET
+        || symbol == KV_PUT
+        || symbol == KV_SPAN
+        || symbol == CURSOR_NEXT
+        || symbol == CURSOR_DROP
+    {
         EMPTY
-    } else if symbol == FLOOR || symbol == KV_RENAME {
+    } else if symbol == FLOOR
+        || symbol == KV_RENAME
+        || symbol == CURSOR_NEW
+        || symbol == CURSOR_SKIP
+    {
         I32
     } else {
         blob_result(symbol)
@@ -76,13 +101,26 @@ pub copy struct Entry {
     tag: u32
 }
 
+pub copy struct Position {
+    key: u64,
+    live: bool,
+    exhausted: bool
+}
+
 pub struct KvData {
     capacity: u64,
-    entries: ChunkSeq[Entry]
+    entries: ChunkSeq[Entry],
+    cursors: ChunkSeq[Position],
+    free: ChunkSeq[u64]
 }
 
 pub fn kv_data() -> KvData {
-    KvData { capacity: 0, entries: ChunkSeq::new[Entry]() }
+    KvData {
+        capacity: 0,
+        entries: ChunkSeq::new[Entry](),
+        cursors: ChunkSeq::new[Position](),
+        free: ChunkSeq::new[u64]()
+    }
 }
 
 pub struct Store {
@@ -117,32 +155,45 @@ fn check_result(in mem: Slice[u8], ptr: u64, size: u64) eff [Fail[u64]] {
     }
 }
 
-fn find_entry(in data: KvData, key: u64) -> u64 {
-    for i in 0..data.entries.len() {
-        if let Option::Some(e) = data.entries.try_get(i) {
-            if e.key == key {
-                return i;
+// Keep the table sorted so even a skip of u32::MAX costs one search.
+// A cursor stores a key so insertion before it preserves its position.
+fn lower_bound(in data: KvData, key: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = data.entries.len();
+    while lo < hi {
+        let mid = lo +% (hi -% lo) / 2;
+        if let Option::Some(e) = data.entries.try_get(mid) {
+            if e.key < key {
+                lo = mid +% 1;
+            } else {
+                hi = mid;
             }
         }
     }
-    data.entries.len()
+    lo
+}
+
+fn write_entry(inout mem: Slice[u8], base: u64, e: Entry) {
+    mem.try_write_u64_le(base, e.key);
+    mem.try_write_u64_le(base +% VALUE_OFFSET, e.value);
+    mem.try_set(base +% LEVEL_OFFSET, e.level);
+    mem.try_write_u32_le(base +% TYPE_OFFSET, e.tag);
 }
 
 pub fn kv_get(in data: KvData, key: u64, inout mem: Slice[u8], ptr: u64) eff [Fail[u64]] {
     check_result(in mem, ptr, ENTRY_RESULT_SIZE);
     let base = ptr +% RESULT_PAYLOAD;
-    let index = find_entry(in data, key);
+    let index = lower_bound(in data, key);
     if let Option::Some(e) = data.entries.try_get(index) {
-        mem.try_set(ptr, SUCCESS);
-        mem.try_write_u64_le(base, e.key);
-        mem.try_write_u64_le(base +% VALUE_OFFSET, e.value);
-        mem.try_set(base +% LEVEL_OFFSET, e.level);
-        mem.try_write_u32_le(base +% TYPE_OFFSET, e.tag);
-    } else {
-        mem.try_set(ptr, ERR);
-        mem.try_set(base, MISSING);
-        mem.try_write_u64_le(ptr +% FAULT_PAYLOAD, key);
+        if e.key == key {
+            mem.try_set(ptr, SUCCESS);
+            write_entry(inout mem, base, e);
+            return;
+        }
     }
+    mem.try_set(ptr, ERR);
+    mem.try_set(base, MISSING);
+    mem.try_write_u64_le(ptr +% FAULT_PAYLOAD, key);
 }
 
 pub fn kv_put(
@@ -158,22 +209,98 @@ pub fn kv_put(
     if level >= LEVELS {
         Fail::raise(INVALID);
     }
-    let index = find_entry(in data, key);
+    let index = lower_bound(in data, key);
+    let replace = match data.entries.try_get(index) {
+        Option::Some(e) => e.key == key,
+        Option::None => false,
+    };
     if data.capacity == 0 {
         mem.try_set(ptr, ERR);
         mem.try_set(ptr +% RESULT_PAYLOAD, DENIED);
-    } else if index == data.capacity {
+    } else if !replace && data.entries.len() >= data.capacity {
         mem.try_set(ptr, ERR);
         mem.try_set(ptr +% RESULT_PAYLOAD, QUOTA);
         mem.try_write_u32_le(ptr +% FAULT_PAYLOAD, wrapping_u32(data.capacity));
     } else {
         let e = Entry { key, value, level: wrapping_u8(level), tag: wrapping_u32(tag) };
-        if index == data.entries.len() {
+        if !replace {
+            let mut at = data.entries.len();
             data.entries.push(e);
-        } else {
-            data.entries.try_set(index, e);
+            while at > index {
+                let prior = data.entries.try_get(at -% 1).unwrap_or(e);
+                data.entries.try_set(at, prior);
+                at = at -% 1;
+            }
         }
+        data.entries.try_set(index, e);
         mem.try_set(ptr, SUCCESS);
+    }
+}
+
+pub fn cursor_new(inout data.{cursors, free}: KvData, start: u64) -> u64 eff [Fail[u64]] {
+    let p = Position { key: start, live: true, exhausted: false };
+    if let Option::Some(index) = data.free.pop() {
+        data.cursors.try_set(index, p);
+        return index +% 1;
+    }
+    if data.cursors.len() >= MAX_CURSORS {
+        return Fail::raise(RESOURCE);
+    }
+    data.cursors.push(p);
+    data.cursors.len()
+}
+
+fn position(in cursors: Slice[Position], handle: u64) -> Position eff [Fail[u64]] {
+    if let Option::Some(p) = cursors.try_get(handle -% 1) {
+        if p.live {
+            return p;
+        }
+    }
+    Fail::raise(RESOURCE)
+}
+
+pub fn cursor_drop(inout data.{cursors, free}: KvData, handle: u64) eff [Fail[u64]] {
+    let mut p = position(in data.cursors.as_slice(), handle);
+    p.live = false;
+    data.cursors.try_set(handle -% 1, p);
+    data.free.push(handle -% 1);
+}
+
+fn advance(inout data: KvData, handle: u64, count: u64) -> Option[Entry] eff [Fail[u64]] {
+    let mut p = position(in data.cursors.as_slice(), handle);
+    if p.exhausted || count == 0 {
+        return Option::None;
+    }
+    let at = lower_bound(in data, p.key) +% count -% 1;
+    let entry = data.entries.try_get(at);
+    if let Option::Some(e) = entry {
+        p.key = e.key +% 1;
+        p.exhausted = p.key == 0;
+    } else {
+        p.exhausted = true;
+    }
+    data.cursors.try_set(handle -% 1, p);
+    entry
+}
+
+pub fn cursor_skip(inout data: KvData, handle: u64, count: u64) -> u64 eff [Fail[u64]] {
+    // Transfer ownership back to the guest in the just-vacated slot.
+    let _ = advance(inout data, handle, count);
+    handle
+}
+
+pub fn cursor_next(
+    inout data: KvData,
+    handle: u64,
+    inout mem: Slice[u8],
+    ptr: u64
+) eff [Fail[u64]] {
+    check_result(in mem, ptr, ENTRY_RESULT_SIZE);
+    if let Option::Some(e) = advance(inout data, handle, 1) {
+        mem.try_set(ptr, SOME_ENTRY);
+        write_entry(inout mem, ptr +% RESULT_PAYLOAD, e);
+    } else {
+        mem.try_set(ptr, NO_ENTRY);
     }
 }
 

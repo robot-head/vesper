@@ -696,8 +696,137 @@ fn kv_store_component() -> String {
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn kv_cursor_component() -> String {
+    let source = kv_store_component()
+        .replace(
+            r#"(export "entry" (type $entry (eq $record)))"#,
+            r#"(export "entry" (type $entry (eq $record)))
+    (export "cursor" (type $cursor (sub resource)))
+    (export "[constructor]cursor" (func (param "start" u64) (result (own $cursor))))
+    (export "[method]cursor.next" (func (param "self" (borrow $cursor)) (result (option $entry))))
+    (export "[static]cursor.skip" (func (param "c" (own $cursor)) (param "n" u32) (result (own $cursor))))"#,
+        )
+        .replace(
+            "(core module $m\n",
+            r#"(alias export $store "cursor" (type $cursor))
+  (core func $new (canon lower (func $store "[constructor]cursor")))
+  (core func $next (canon lower (func $store "[method]cursor.next") (memory $memory)))
+  (core func $skip (canon lower (func $store "[static]cursor.skip")))
+  (core func $drop (canon resource.drop $cursor))
+  (core module $m
+    (import "h" "new" (func $new (param i64) (result i32)))
+    (import "h" "next" (func $next (param i32 i32)))
+    (import "h" "skip" (func $skip (param i32 i32) (result i32)))
+    (import "h" "drop" (func $drop (param i32)))
+"#,
+        )
+        .replace(
+            r#"(export "log" (func $log))"#,
+            r#"(export "log" (func $log))
+    (export "new" (func $new)) (export "next" (func $next))
+    (export "skip" (func $skip)) (export "drop" (func $drop))"#,
+        );
+    let (prefix, rest) = source.split_once("(call $log").unwrap();
+    let (_, suffix) = rest.split_once("(core instance $i").unwrap();
+    format!(
+        r#"{prefix}(local $c i32)
+      (call $put (local.get $seed) (i64.const 9) (i32.const 1) (i32.const 5) (i32.const 32))
+      (local.set $c (call $new (i64.const 0)))
+      (local.set $c (call $skip (local.get $c) (i32.const 1)))
+      (call $next (local.get $c) (i32.const 0))
+      (call $drop (local.get $c))
+      (if (i32.eqz (i32.load8_u (i32.const 0)))
+        (then (i64.store (i32.const 8) (i64.const 0))))
+      (i32.store8 (i32.const 0) (i32.const 0))
+      (i32.const 0)))
+  (core instance $i{suffix}"#
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn kv_cursor_ownership_and_iteration_match_wasmtime() {
+    use vesper_nexus::interpreter::{OK, wasm_call_kv, wasm_kv_capacity, wasm_open_kv};
+    const CAPACITY: u32 = 8;
+    let fixture = kv_cursor_component();
+    for (start, skip) in [(0, 1), (0, 0), (7, 2), (u64::MAX, 0), (0, u32::MAX)] {
+        let source = fixture
+            .replace("$new (i64.const 0)", &format!("$new (i64.const {start})"))
+            .replace(
+                "$skip (local.get $c) (i32.const 1)",
+                &format!("$skip (local.get $c) (i32.const {skip})"),
+            );
+        let (mut store, exports) = kv_instance(&source);
+        store.data_mut().capacity = CAPACITY;
+        let mut guest = wasm_open_kv(&wat::parse_str(&source).unwrap()).unwrap();
+        wasm_kv_capacity(&mut guest, CAPACITY.into()).unwrap();
+        for key in [9, 3, 5, u64::MAX, 7, 8, 1, 3] {
+            store.set_fuel(KV_BUDGET).unwrap();
+            let (expected,) = exports.run.call(&mut store, (key,)).unwrap();
+            let actual = wasm_call_kv(&mut guest, "run", &[key], KV_BUDGET, 0, 0, &mut []);
+            assert_eq!(actual.status, OK);
+            assert!(!actual.failed.get());
+            assert_eq!(
+                actual.value,
+                expected.unwrap(),
+                "start={start} skip={skip} key={key}"
+            );
+            assert_eq!(actual.consumed, KV_BUDGET - store.get_fuel().unwrap());
+            assert!(store.data().positions.is_empty());
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn kv_cursor_position_survives_calls_and_interleaved_writes() {
+    use vesper_nexus::interpreter::{OK, wasm_call_kv, wasm_kv_capacity, wasm_open_kv};
+    const CAPACITY: u32 = 8;
+    let source = kv_cursor_component()
+        .replace("(local $c i32)", "")
+        .replace("(func (export \"set-level\")", "(global $c (mut i32) (i32.const 0)) (func (export \"set-level\")")
+        .replace("(local.set $c (call $new (i64.const 0)))", "(if (i32.eqz (global.get $c)) (then (global.set $c (call $new (i64.const 0)))))")
+        .replace("(local.set $c (call $skip (local.get $c) (i32.const 1)))", "")
+        .replace("(call $drop (local.get $c))", "(if (i64.eqz (local.get $seed)) (then (call $drop (global.get $c)) (global.set $c (i32.const 0))))")
+        .replace("(local.get $c)", "(global.get $c)");
+    let (mut store, exports) = kv_instance(&source);
+    store.data_mut().capacity = CAPACITY;
+    let mut guest = wasm_open_kv(&wat::parse_str(&source).unwrap()).unwrap();
+    wasm_kv_capacity(&mut guest, CAPACITY.into()).unwrap();
+    for key in [3, 5, 7, u64::MAX, 1, 0, 8, 0] {
+        store.set_fuel(KV_BUDGET).unwrap();
+        let (expected,) = exports.run.call(&mut store, (key,)).unwrap();
+        let actual = wasm_call_kv(&mut guest, "run", &[key], KV_BUDGET, 0, 0, &mut []);
+        assert_eq!(actual.status, OK);
+        assert!(!actual.failed.get());
+        assert_eq!(actual.value, expected.unwrap());
+        assert_eq!(actual.consumed, KV_BUDGET - store.get_fuel().unwrap());
+    }
+    assert!(store.data().positions.is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn kv_cursor_use_after_drop_traps_in_both_engines() {
+    use vesper_nexus::interpreter::{POISONED, RESOURCE, wasm_call_kv, wasm_open_kv};
+    const DROP: &str = "(call $drop (local.get $c))";
+    for invalid in [DROP, "(call $next (local.get $c) (i32.const 0))"] {
+        let source = kv_cursor_component().replace(DROP, &format!("{DROP} {invalid}"));
+        let (mut store, exports) = kv_instance(&source);
+        let mut guest = wasm_open_kv(&wat::parse_str(&source).unwrap()).unwrap();
+        for expected in [RESOURCE, POISONED] {
+            assert!(exports.run.call(&mut store, (1,)).is_err());
+            let actual = wasm_call_kv(&mut guest, "run", &[1], KV_BUDGET, 0, 0, &mut []);
+            assert_eq!(actual.status, expected);
+        }
+    }
+}
+
 #[derive(Default)]
 struct KvHost {
+    next_cursor: u32,
+    positions: std::collections::BTreeMap<u32, Option<u64>>,
     capacity: u32,
     entries: std::collections::BTreeMap<u64, kv_bindings::types::Entry>,
     logged: Vec<String>,
@@ -710,21 +839,35 @@ impl kv_bindings::plugin_kv::Host for KvHost {
     }
 }
 impl kv_bindings::store::Host for KvHost {
-    fn cursor_new(&mut self, _: u64) -> wasmtime::Result<Resource<kv_bindings::store::Cursor>> {
-        wasmtime::bail!("not used")
+    fn cursor_new(&mut self, start: u64) -> wasmtime::Result<Resource<kv_bindings::store::Cursor>> {
+        self.next_cursor += 1;
+        self.positions.insert(self.next_cursor, Some(start));
+        Ok(Resource::new_own(self.next_cursor))
     }
     fn cursor_next(
         &mut self,
-        _: Resource<kv_bindings::store::Cursor>,
+        cursor: Resource<kv_bindings::store::Cursor>,
     ) -> wasmtime::Result<Option<kv_bindings::types::Entry>> {
-        wasmtime::bail!("not used")
+        let position = self.positions.get_mut(&cursor.rep()).unwrap();
+        let entry =
+            position.and_then(|key| self.entries.range(key..).next().map(|(_, &entry)| entry));
+        *position = entry.and_then(|e| e.key.checked_add(1));
+        Ok(entry)
     }
     fn cursor_skip(
         &mut self,
-        _: Resource<kv_bindings::store::Cursor>,
-        _: u32,
+        cursor: Resource<kv_bindings::store::Cursor>,
+        count: u32,
     ) -> wasmtime::Result<Resource<kv_bindings::store::Cursor>> {
-        wasmtime::bail!("not used")
+        for _ in 0..count {
+            if self
+                .cursor_next(Resource::new_borrow(cursor.rep()))?
+                .is_none()
+            {
+                break;
+            }
+        }
+        Ok(cursor)
     }
     fn get(
         &mut self,
@@ -767,7 +910,11 @@ impl kv_bindings::store::Host for KvHost {
             kv_bindings::types::Level::Low => kv_bindings::types::Level::Low,
         })
     }
-    fn cursor_drop(&mut self, _: Resource<kv_bindings::store::Cursor>) -> wasmtime::Result<()> {
+    fn cursor_drop(
+        &mut self,
+        cursor: Resource<kv_bindings::store::Cursor>,
+    ) -> wasmtime::Result<()> {
+        assert!(self.positions.remove(&cursor.rep()).is_some());
         Ok(())
     }
 }

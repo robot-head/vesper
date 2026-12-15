@@ -12,11 +12,13 @@ use self::component::{
     CORE_MODULE, CORE_INSTANCES, ALIASES, TYPES, CANON, IMPORTS, EXPORTS, TYPE_FUNC, TYPE_INSTANCE,
     U32, U64, DECL_TYPE, DECL_EXPORT, CORE_KIND, FUNCTION_KIND, TYPE_KIND, INSTANCE_KIND,
     IMPORT_NAME, SINGLE_RESULT, INSTANCE_EXPORT, CORE_EXPORT, LIFT, LOWER, SYNC, INSTANTIATE,
-    FROM_EXPORTS, CORE_INSTANCE, NO_BINDING, RUN_BINDING, RUN, expect, bind
+    FROM_EXPORTS, CORE_INSTANCE, NO_BINDING, RUN_BINDING, RUN, expect, bind, SUB_RESOURCE, OWN,
+    BORROW, RESOURCE_DROP
 };
 use self::host::{
     FLOOR, LOG, LEVELS, SHARED_MEMORY, KV_GET, KV_PUT, KV_SPAN, KV_RENAME, kv_data, ENTRY_FIELDS,
-    PAIR, RESULT_SIZE, RESULT_PAYLOAD, FAULT_PAYLOAD, ERR, QUOTA, DENIED
+    CURSOR_NEW, CURSOR_NEXT, CURSOR_SKIP, CURSOR_DROP, PAIR, RESULT_SIZE, RESULT_PAYLOAD,
+    FAULT_PAYLOAD, ERR, QUOTA, DENIED
 };
 use self::module::{Link, Module, decode, function_at, memory_provider, same, lookup, NO_START};
 use self::images::{initialize};
@@ -35,6 +37,7 @@ const MEMORY_OPTION: u8 = 3;
 const RECORD: u8 = 0x72;
 const TUPLE: u8 = 0x6f;
 const BOOL: u8 = 0x7f;
+const OPTION: u8 = 0x6b;
 const INSTANCE_COUNT: u64 = 3;
 const TUNING_ARGUMENTS: u64 = 2;
 const LEVEL: u64 = 1;
@@ -42,6 +45,11 @@ const FAULT: u64 = 2;
 const ENTRY: u64 = 3;
 const RUN_RESULT: u64 = 4;
 const SET: u64 = 5;
+const CURSOR: u64 = 6;
+const OWN_CURSOR: u64 = 27;
+const BORROW_CURSOR: u64 = 28;
+const OPTION_ENTRY: u64 = 29;
+const CURSOR_NAME: Str = "cursor";
 const MEMORY_INSTANCE: u64 = 0;
 const HOST_INSTANCE: u64 = 1;
 const GUEST_INSTANCE: u64 = 2;
@@ -135,6 +143,12 @@ fn store_method(in b: Slice[u8], name: Cursor) -> u64 eff [Fail[u64]] {
         KV_SPAN
     } else if named(in b, name, in "rename") {
         KV_RENAME
+    } else if named(in b, name, in "[constructor]cursor") {
+        CURSOR_NEW
+    } else if named(in b, name, in "[method]cursor.next") {
+        CURSOR_NEXT
+    } else if named(in b, name, in "[static]cursor.skip") {
+        CURSOR_SKIP
     } else {
         Fail::raise(LINK_ERROR)
     }
@@ -144,7 +158,19 @@ fn store_signature(in b: Slice[u8], inout c: Cursor, in types: Slice[u64]) -> u6
     let arity = index(in b, inout c);
     let param = read_name(in b, inout c);
     let mut method = FLOOR;
-    if named(in b, param, in "key") {
+    if named(in b, param, in "start") {
+        require(arity == 1);
+        expect(in b, inout c, U64);
+        method = CURSOR_NEW;
+    } else if named(in b, param, in "self") {
+        require(arity == 1 && resolve(in b, inout c, in types) == BORROW_CURSOR);
+        method = CURSOR_NEXT;
+    } else if named(in b, param, in "c") {
+        require(arity == PAIR && resolve(in b, inout c, in types) == OWN_CURSOR);
+        label(in b, inout c, in "n");
+        expect(in b, inout c, U32);
+        method = CURSOR_SKIP;
+    } else if named(in b, param, in "key") {
         require(arity == 1);
         expect(in b, inout c, U64);
         method = KV_GET;
@@ -174,6 +200,8 @@ fn store_signature(in b: Slice[u8], inout c: Cursor, in types: Slice[u64]) -> u6
         let result = resolve(in b, inout c, in types);
         require(
             (method == FLOOR && result == LEVEL)
+                || ((method == CURSOR_NEW || method == CURSOR_SKIP) && result == OWN_CURSOR)
+                || (method == CURSOR_NEXT && result == OPTION_ENTRY)
                 || (method == KV_GET && result == GET_RESULT)
                 || (method == KV_PUT && result == PUT_RESULT)
                 || (method == KV_SPAN && result == SPAN_RESULT)
@@ -190,6 +218,16 @@ fn store_declaration(
     let kind = read(in b, inout c);
     if kind == TYPE_FUNC {
         store_signature(in b, inout c, in types)
+    } else if kind == OWN || kind == BORROW {
+        require(resolve(in b, inout c, in types) == CURSOR);
+        if kind == OWN {
+            OWN_CURSOR
+        } else {
+            BORROW_CURSOR
+        }
+    } else if kind == OPTION {
+        require(resolve(in b, inout c, in types) == ENTRY);
+        OPTION_ENTRY
     } else if kind == RECORD {
         require(index(in b, inout c) == ENTRY_FIELDS);
         label(in b, inout c, in "key");
@@ -245,7 +283,11 @@ fn store_type(in b: Slice[u8], inout c: Cursor, in outer: Slice[u64]) -> u64 eff
             expect(in b, inout c, IMPORT_NAME);
             let name = read_name(in b, inout c);
             let kind = read(in b, inout c);
-            let id = if kind == TYPE_KIND {
+            let id = if kind == TYPE_KIND && named(in b, name, in CURSOR_NAME) {
+                expect(in b, inout c, SUB_RESOURCE);
+                types.push(CURSOR);
+                CURSOR
+            } else if kind == TYPE_KIND {
                 expect(in b, inout c, EQUALITY);
                 let def = resolve(in b, inout c, in types.as_slice());
                 let symbol = if def == LEVEL_DEF {
@@ -413,7 +455,7 @@ fn import_item(
 fn alias(
     in b: Slice[u8],
     inout c: Cursor,
-    inout g.{aliased, core, funcs, instances, memory, stored}: Graph
+    inout g.{aliased, core, funcs, instances, memory, stored, types}: Graph
 ) eff [Fail[u64]] {
     let kind = read(in b, inout c);
     if kind == FUNCTION_KIND {
@@ -422,6 +464,11 @@ fn alias(
         let id = store_method(in b, read_name(in b, inout c));
         require((g.stored & flag(id)) != 0);
         g.funcs.push(id);
+    } else if kind == TYPE_KIND {
+        expect(in b, inout c, INSTANCE_EXPORT);
+        require(index(in b, inout c) == 0 && (g.stored & flag(CURSOR)) != 0);
+        label(in b, inout c, in CURSOR_NAME);
+        g.types.push(CURSOR);
     } else {
         require(kind == CORE_KIND);
         let field = read(in b, inout c);
@@ -450,6 +497,11 @@ fn canonical(
     inout g.{core, funcs, aliased, types}: Graph
 ) eff [Fail[u64]] {
     let mode = read(in b, inout c);
+    if mode == RESOURCE_DROP {
+        require(resolve(in b, inout c, in g.types.as_slice()) == CURSOR);
+        g.core.push(CURSOR_DROP);
+        return;
+    }
     expect(in b, inout c, SYNC);
     let symbol = if mode == LIFT {
         resolve(in b, inout c, in g.core.as_slice())
@@ -462,7 +514,8 @@ fn canonical(
         || symbol == KV_GET
         || symbol == KV_PUT
         || symbol == KV_SPAN
-        || symbol == KV_RENAME;
+        || symbol == KV_RENAME
+        || symbol == CURSOR_NEXT;
     if symbol == RUN_BINDING || uses_memory {
         require(g.aliased && options == 1);
         expect(in b, inout c, MEMORY_OPTION);
@@ -475,7 +528,7 @@ fn canonical(
         require(resolve(in b, inout c, in g.types.as_slice()) == symbol);
         g.funcs.push(symbol);
     } else {
-        require(uses_memory || symbol == FLOOR);
+        require(uses_memory || symbol == FLOOR || symbol == CURSOR_NEW || symbol == CURSOR_SKIP);
         g.core.push(symbol);
     }
 }
