@@ -11,7 +11,10 @@ theorem read_le : byte_info 60 = 87120160832775 := by rfl
 set_option maxRecDepth 4096 in
 theorem read_mask (x : UInt64) : byte_info x = byte_info (x &&& 255) := by
   unfold byte_info
-  simp only [UInt64.and_assoc, UInt64.and_self]
+  dsimp only
+  have mask : ((x &&& 255) &&& 255) = (x &&& 255) := by
+    rw [UInt64.and_assoc, UInt64.and_self]
+  rw [mask]
 
 theorem field_exact (w : UInt64) (i : UInt32) (small : i.toNat < 64) :
     (field w i).toNat = w.toNat / 2^i.toNat % 256 := by
