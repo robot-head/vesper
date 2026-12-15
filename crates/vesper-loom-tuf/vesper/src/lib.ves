@@ -4416,6 +4416,12 @@ pub fn tuf_reservation_add(
 
 // Restore a canonical checkpoint emitted by the updater. The store must
 // protect against deletion and rewind. A checksum alone cannot detect either.
+const BAD_CHECKPOINT: Str = "corrupt or mismatched checkpoint";
+const FUTURE_CHECKPOINT: Str = "system time precedes checkpoint";
+const BAD_CHECKPOINT_TIME: Str = "invalid checkpoint time";
+const BAD_ROOT_CHAIN: Str = "invalid checkpoint root chain";
+const LARGE_CHECKPOINT_ROOT: Str = "checkpoint root exceeds limit";
+
 fn restore_checkpoint(
     in previous: Slice[u8],
     in limits: Slice[u64],
@@ -4427,7 +4433,8 @@ fn restore_checkpoint(
     inout lengths: ChunkSeq[u64],
     inout header: ChunkSeq[u64],
     inout spans: ChunkSeq[u64],
-    inout versions: ChunkSeq[u64]
+    inout versions: ChunkSeq[u64],
+    inout diagnostic: ChunkSeq[u8]
 ) -> bool eff [Ffi[Crypto]] {
     if previous.is_empty() {
         trusted.extend(in bootstrap.as_slice());
@@ -4439,6 +4446,7 @@ fn restore_checkpoint(
     let root_limit = limits.try_get(BUDGET_ROOTS).unwrap_or(0);
     let role_limit = limits.try_get(BUDGET_ROLES).unwrap_or(0);
     if previous.len() > checkpoint_limit {
+        diagnostic.extend(in BAD_CHECKPOINT.as_bytes());
         return false;
     }
     header.resize(CK_OUT_LEN, 0);
@@ -4457,6 +4465,7 @@ fn restore_checkpoint(
     )
         != CK_ERR_OK
     {
+        diagnostic.extend(in BAD_CHECKPOINT.as_bytes());
         return false;
     }
     let repo_start = at_u64(in header, CK_OUT_REPO_START);
@@ -4475,9 +4484,8 @@ fn restore_checkpoint(
     if !slices_equal(in previous[repo_start..repo_end], in encoded[1..encoded.len() -% 1])
         || digest.is_empty()
         || !slices_equal(in previous[boot_start..boot_end], in digest.as_slice())
-        || !parse_time(in previous[time_start..time_end], inout sample.as_slice_mut())
-        || unexpired(in previous[time_start..time_end], in now)
     {
+        diagnostic.extend(in BAD_CHECKPOINT.as_bytes());
         return false;
     }
     let n = at_u64(in header, CK_OUT_ROLE_COUNT);
@@ -4486,6 +4494,7 @@ fn restore_checkpoint(
         || at_u64(in lengths, 0) != bootstrap.len()
         || !bytes_eq_at(in roots, 0, in bootstrap, 0, bootstrap.len())
     {
+        diagnostic.extend(in BAD_ROOT_CHAIN.as_bytes());
         return false;
     }
     let mut names = ChunkSeq::new[u8]();
@@ -4496,6 +4505,7 @@ fn restore_checkpoint(
         let start = at_u64(in spans, pos);
         let end = at_u64(in spans, pos +% 1);
         if at_u64(in versions, i) == 0 {
+            diagnostic.extend(in BAD_CHECKPOINT.as_bytes());
             return false;
         }
         if slices_equal(in previous[start..end], in "targets.json".as_bytes()) {
@@ -4519,6 +4529,7 @@ fn restore_checkpoint(
         false,
         has_targets
     ) {
+        diagnostic.extend(in BAD_CHECKPOINT.as_bytes());
         return false;
     }
     let checksum = tuf_state_checksum(
@@ -4537,12 +4548,14 @@ fn restore_checkpoint(
     if checksum.is_empty()
         || !slices_equal(in previous[sum_start..sum_end], in checksum.as_slice())
     {
+        diagnostic.extend(in BAD_CHECKPOINT.as_bytes());
         return false;
     }
     trusted.extend(in bootstrap.as_slice());
     let mut at = bootstrap.len();
     for i in 1..root_count {
         if at_u64(in lengths, i) > limits.try_get(BUDGET_FILE).unwrap_or(0) {
+            diagnostic.extend(in LARGE_CHECKPOINT_ROOT.as_bytes());
             return false;
         }
         let end = at +% at_u64(in lengths, i);
@@ -4552,6 +4565,14 @@ fn restore_checkpoint(
         }
         trusted = next;
         at = end;
+    }
+    if !parse_time(in previous[time_start..time_end], inout sample.as_slice_mut()) {
+        diagnostic.extend(in BAD_CHECKPOINT_TIME.as_bytes());
+        return false;
+    }
+    if unexpired(in previous[time_start..time_end], in now) {
+        diagnostic.extend(in FUTURE_CHECKPOINT.as_bytes());
+        return false;
     }
     roots.resize(at, 0);
     lengths.resize(root_count, 0);
@@ -4843,6 +4864,26 @@ pub fn tuf_resume_root(
     in previous: Slice[u8],
     in limits: Slice[u64]
 ) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let mut diagnostic = ChunkSeq::new[u8]();
+    tuf_resume_diagnose(
+        in bootstrap,
+        in clock,
+        in repository,
+        in previous,
+        in limits,
+        inout diagnostic
+    )
+}
+
+pub fn tuf_resume_diagnose(
+    in bootstrap: ChunkSeq[u8],
+    in clock: Str,
+    in repository: Str,
+    in previous: Slice[u8],
+    in limits: Slice[u64],
+    inout diagnostic: ChunkSeq[u8]
+) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    diagnostic.resize(0, 0);
     let mut now = ChunkSeq::with_capacity[u64](INSTANT_WORDS);
     now.resize(INSTANT_WORDS, 0);
     let mut trusted = ChunkSeq::new[u8]();
@@ -4868,7 +4909,8 @@ pub fn tuf_resume_root(
             inout lengths,
             inout header,
             inout spans,
-            inout versions
+            inout versions,
+            inout diagnostic
         )
         || tuf_parse_root(in trusted, inout root, inout pool) != ROOT_OK
         || !root_authorizes(
@@ -5037,7 +5079,8 @@ fn authenticate_roles(
             inout lengths,
             inout header,
             inout spans,
-            inout versions
+            inout versions,
+            inout diagnostic
         )
     {
         return false;

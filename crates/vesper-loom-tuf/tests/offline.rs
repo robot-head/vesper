@@ -43,7 +43,18 @@ fn compare_updates(
                 authenticated_state(&expected.checkpoint)
             );
         }
-        (Err(_), Err(_)) => {}
+        (Err(actual), Err(expected)) => {
+            if matches!(
+                expected.to_string().as_str(),
+                "corrupt or mismatched checkpoint"
+                    | "system time precedes checkpoint"
+                    | "invalid checkpoint time"
+                    | "invalid checkpoint root chain"
+                    | "checkpoint root exceeds limit"
+            ) {
+                assert_eq!(actual.to_string(), expected.to_string());
+            }
+        }
         _ => panic!(
             "Vesper {:?}, reference {:?}",
             candidate.as_ref().err(),
