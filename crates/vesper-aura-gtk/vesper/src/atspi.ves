@@ -92,7 +92,9 @@ pub copy enum AtspiFault {
 pub struct AtspiClient {
     session: u64,
     bus: u64,
-    rounds: u64
+    rounds: u64,
+    // A queue of the per-call queues of calls that gave up before their reply.
+    abandoned: u64
 }
 
 // The accessibility tree of one application, in depth-first order: node `i`'s
@@ -138,12 +140,32 @@ fn part(in text: Slice[u8], start: u64, len: u64) -> Slice[u8] {
     text[start..wrapping_add(start, len)]
 }
 
+// Release the abandoned calls whose callback has delivered since: the late
+// result and the call's queue. A call still pending stays on the list.
+fn reclaim_abandoned(in client: AtspiClient) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
+    let pending = AuraGlib::g_async_queue_length(client.abandoned);
+    for _ in 0..pending {
+        let queue = AuraGlib::g_async_queue_try_pop(client.abandoned);
+        if queue == NULL {
+            break;
+        }
+        let late = AuraGlib::g_async_queue_try_pop(queue);
+        if late == NULL {
+            AuraGlib::g_async_queue_push(client.abandoned, queue);
+        } else {
+            AuraGobject::g_object_unref(late);
+            AuraGlib::g_async_queue_unref(queue);
+        }
+    }
+}
+
 // Call a method and wait for its reply, running the main loop meanwhile. The
 // reply variant (a new reference), or NULL when the call failed or timed out.
 // `parameters` is a floating variant or NULL and is consumed. Each call has a
 // queue of its own, so a reply that arrives after its call gave up can never be
 // taken for the answer to a later call; that queue is not freed then, because
-// the late callback would write into it.
+// the late callback would write into it; it goes to `client.abandoned` and the
+// next call (or the close) reclaims it once its callback has delivered.
 fn dbus_call(
     in client: AtspiClient,
     connection: u64,
@@ -154,6 +176,7 @@ fn dbus_call(
     parameters: u64,
     in reply: Slice[u8]
 ) -> u64 eff [Ffi[AuraGio], Ffi[AuraGlib], Ffi[AuraGobject]] {
+    reclaim_abandoned(client);
     let queue = AuraGlib::g_async_queue_new();
     let reply_type = match AuraGlib::g_variant_type_new(in reply) {
         Result::Ok(t) => t,
@@ -193,6 +216,7 @@ fn dbus_call(
         AuraGlib::g_usleep(POLL_MICROS);
     }
     if result == NULL {
+        AuraGlib::g_async_queue_push(client.abandoned, queue);
         return NULL;
     }
     AuraGlib::g_async_queue_unref(queue);
@@ -301,7 +325,9 @@ pub fn atspi_connect(
     if session == NULL {
         return Result::Err(AtspiFault::Unavailable);
     }
-    let mut client = AtspiClient { session: session, bus: NULL, rounds: timeout_ms };
+    let mut client = AtspiClient { session: session, bus: NULL, rounds: timeout_ms,
+        abandoned: AuraGlib::g_async_queue_new()
+    };
     let reply = dbus_call(
         in client,
         session,
@@ -347,15 +373,28 @@ pub fn atspi_connect(
     Result::Ok(client)
 }
 
-fn atspi_release(client: AtspiClient) eff [Ffi[AuraGobject]] {
+fn atspi_release(client: AtspiClient) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
     if client.bus != NULL {
         AuraGobject::g_object_unref(client.bus);
     }
     AuraGobject::g_object_unref(client.session);
+    // Give the callbacks of calls that timed out a last chance to deliver. A
+    // call still pending after that keeps its queue (its callback may still run).
+    for _ in 0..client.rounds {
+        reclaim_abandoned(client);
+        if AuraGlib::g_async_queue_length(client.abandoned) == 0 {
+            break;
+        }
+        let _ = AuraGlib::g_main_context_iteration(NULL, GBOOLEAN_FALSE);
+        AuraGlib::g_usleep(POLL_MICROS);
+    }
+    if AuraGlib::g_async_queue_length(client.abandoned) == 0 {
+        AuraGlib::g_async_queue_unref(client.abandoned);
+    }
 }
 
 // Close the connection.
-pub fn atspi_close(sink client: AtspiClient) eff [Ffi[AuraGobject]] {
+pub fn atspi_close(sink client: AtspiClient) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
     atspi_release(client);
 }
 
@@ -668,6 +707,10 @@ const LEAD_TWO_FIRST: u64 = 192;
 const LEAD_THREE_FIRST: u64 = 224;
 const LEAD_FOUR_FIRST: u64 = 240;
 const LEAD_FIVE_FIRST: u64 = 248;
+const UTF8_ONE: u64 = 1;
+const UTF8_TWO: u64 = 2;
+const UTF8_THREE: u64 = 3;
+const UTF8_FOUR: u64 = 4;
 const LEAD_TWO_MASK: u64 = 31;
 const LEAD_THREE_MASK: u64 = 15;
 const LEAD_FOUR_MASK: u64 = 7;
@@ -701,28 +744,28 @@ fn is_white_space(cp: u64) -> bool {
 // bits; `0` length for a byte that cannot lead.
 fn lead_length(lead: u64) -> u64 {
     if lead < ASCII_LIMIT {
-        return 1;
+        return UTF8_ONE;
     }
     if lead >= LEAD_TWO_FIRST && lead < LEAD_THREE_FIRST {
-        return 2;
+        return UTF8_TWO;
     }
     if lead >= LEAD_THREE_FIRST && lead < LEAD_FOUR_FIRST {
-        return 3;
+        return UTF8_THREE;
     }
     if lead >= LEAD_FOUR_FIRST && lead < LEAD_FIVE_FIRST {
-        return 4;
+        return UTF8_FOUR;
     }
     0
 }
 
 fn lead_bits(lead: u64, length: u64) -> u64 {
-    if length == 1 {
+    if length == UTF8_ONE {
         return lead;
     }
-    if length == 2 {
+    if length == UTF8_TWO {
         return lead & LEAD_TWO_MASK;
     }
-    if length == 3 {
+    if length == UTF8_THREE {
         return lead & LEAD_THREE_MASK;
     }
     lead & LEAD_FOUR_MASK
