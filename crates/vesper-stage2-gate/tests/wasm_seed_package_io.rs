@@ -1376,13 +1376,25 @@ fn swap_loop_exchanges_pre_update_values_and_rejects_invalid_places() {
             + "pub fn main() -> u64 { if empty_and_repeated() { 42 } else { 0 } }";
         let component = build_std(STEM, &[], &positive);
         assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
-        for (name, code) in [
-            ("same_place", LOAN_CONFLICT),
-            ("different_types", TYPE_MISMATCH),
+        for (name, code, args) in [
+            ("same_place", LOAN_CONFLICT, "inout columns"),
+            (
+                "different_types",
+                TYPE_MISMATCH,
+                "inout columns, inout count",
+            ),
         ] {
-            let negative = case(name) + "pub fn main() -> u64 { 0 }";
-            let error = build(STEM, &manifest(STEM, &[], &[]), &negative)
-                .expect_err("reject an invalid swap in a loop");
+            let negative = format!(
+                "{}pub fn main() -> u64 {{
+                    let mut columns = Columns {{ left: ChunkSeq::new[u64](), right: ChunkSeq::new[u64]() }};
+                    let mut count: u64 = 0;
+                    {name}({args});
+                    count
+                }}", case(name)
+            );
+            let Err(error) = build(STEM, &manifest(STEM, &[], &[]), &negative) else {
+                panic!("accepted the reachable invalid swap {name}");
+            };
             assert!(error.contains(code), "{name}: {error}");
         }
     });
