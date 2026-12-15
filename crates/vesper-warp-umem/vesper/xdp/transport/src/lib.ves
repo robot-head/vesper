@@ -29,6 +29,7 @@ const OFFSETS_BYTES: u32 = 128;
 pub const FRAME_SIZE: u32 = 4096;
 // One bit per frame in each of the RX and TX ownership masks.
 pub const ENTRIES: u32 = 64;
+const FRAME_INDEX_MASK: u64 = 63;
 pub const REPLAY_FD: i32 = -1;
 const REPLAY_CHUNKS: u64 = 2;
 const READ_WRITE: i32 = 3;
@@ -149,6 +150,13 @@ fn configure_umem(fd: i32, address: u64, length: u64) -> Option[Offsets] eff [Ff
     }
 }
 
+// Give each connection incarnation a distinct owner, even if its slot
+// is reused. Packet numbers here belong to the application data space.
+pub copy struct Lease {
+    owner: u64,
+    pn: u64
+}
+
 pub linear struct Socket {
     fd: i32,
     memory: XdpRing,
@@ -162,6 +170,9 @@ pub linear struct Socket {
     completion_layout: Layout,
     rx_mask: u64,
     tx_mask: u64,
+    lease_mask: u64,
+    // One entry per frame. Array extents require a literal.
+    leases: [Lease; 64],
     zero_copy: bool
 }
 
@@ -264,6 +275,7 @@ fn activate(
         unmap(sink memory);
         return Option::None;
     }
+    let leases = [Lease { owner: 0, pn: 0 }; 64];
     Option::Some(Socket {
         fd,
         memory,
@@ -277,6 +289,8 @@ fn activate(
         completion_layout,
         rx_mask: 0,
         tx_mask: 0,
+        lease_mask: 0,
+        leases,
         zero_copy
     })
 }
@@ -366,6 +380,8 @@ pub fn xdp_close(sink socket: Socket) eff [Ffi[XdpSys]] {
         completion_layout,
         rx_mask,
         tx_mask,
+        lease_mask,
+        leases,
         zero_copy
     } = socket;
     if fd != REPLAY_FD {
@@ -383,7 +399,7 @@ fn frame_bit(index: u64) -> u64 {
 }
 
 fn free(in socket: Socket) -> u64 {
-    let busy = socket.rx_mask | socket.tx_mask;
+    let busy = socket.rx_mask | socket.tx_mask | socket.lease_mask;
     for i in 0..widen_u64(ENTRIES) {
         if (busy & frame_bit(i)) == 0 {
             return i;
@@ -397,11 +413,15 @@ fn free(in socket: Socket) -> u64 {
 pub copy struct FrameCounts {
     free: u64,
     rx: u64,
-    tx: u64
+    tx: u64,
+    held: u64,
+    leased: u64
 }
 
 pub fn xdp_counts(in socket: Socket) -> FrameCounts {
-    let mut counts = FrameCounts { free: 0, rx: 0, tx: 0 };
+    // free + rx + tx + held == ENTRIES. A lease overlaps either tx
+    // (the NIC still owns the frame) or held (only recovery owns it).
+    let mut counts = FrameCounts { free: 0, rx: 0, tx: 0, held: 0, leased: 0 };
     for i in 0..widen_u64(ENTRIES) {
         let bit = frame_bit(i);
         if (socket.rx_mask & bit) != 0 {
@@ -410,7 +430,13 @@ pub fn xdp_counts(in socket: Socket) -> FrameCounts {
         if (socket.tx_mask & bit) != 0 {
             counts.tx = counts.tx +% 1;
         }
-        if ((socket.rx_mask | socket.tx_mask) & bit) == 0 {
+        if (socket.lease_mask & bit) != 0 {
+            counts.leased = counts.leased +% 1;
+            if (socket.tx_mask & bit) == 0 {
+                counts.held = counts.held +% 1;
+            }
+        }
+        if ((socket.rx_mask | socket.tx_mask | socket.lease_mask) & bit) == 0 {
             counts.free = counts.free +% 1;
         }
     }
@@ -434,12 +460,67 @@ pub fn xdp_fill(inout socket: Socket) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
     true
 }
 
+fn set_lease(inout leases: [Lease; 64], index: u64, lease: Lease) {
+    leases[index & FRAME_INDEX_MASK] = lease;
+}
+
+fn find(in socket: Socket, lease: Lease) -> u64 {
+    for i in 0..widen_u64(ENTRIES) {
+        if (socket.lease_mask & frame_bit(i)) != 0 && socket.leases[i & FRAME_INDEX_MASK] == lease {
+            return i;
+        }
+    }
+    NONE
+}
+
+// The completion ring and QUIC recovery can return their interests
+// in either order. Each clears only the bit it owns.
+pub fn xdp_retire(inout socket: Socket, lease: Lease) -> bool {
+    let i = find(in socket, lease);
+    if i == NONE {
+        return false;
+    }
+    socket.lease_mask = socket.lease_mask ^ frame_bit(i);
+    true
+}
+
+pub fn xdp_retire_owner(inout socket.{lease_mask, leases}: Socket, owner: u64) -> u64 {
+    let mut n: u64 = 0;
+    for i in 0..widen_u64(ENTRIES) {
+        let bit = frame_bit(i);
+        if (socket.lease_mask & bit) != 0 && socket.leases[i & FRAME_INDEX_MASK].owner == owner {
+            socket.lease_mask = socket.lease_mask ^ bit;
+            n = n +% 1;
+        }
+    }
+    n
+}
+
 pub fn xdp_send(
     inout socket: Socket,
     in local: Slice[u8],
     in remote: Slice[u8],
     in body: Slice[u8]
 ) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
+    xdp_submit(inout socket, in local, in remote, in body, Option::None)
+}
+
+// A false result has no effect on the TX ring or lease table.
+pub fn xdp_submit(
+    inout socket: Socket,
+    in local: Slice[u8],
+    in remote: Slice[u8],
+    in body: Slice[u8],
+    lease: Option[Lease]
+) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
+    match lease {
+        Option::Some(id) => {
+            if find(in socket, id) != NONE {
+                return false;
+            }
+        },
+        Option::None => {},
+    }
     let i = free(in socket);
     if i == NONE
         || !send(
@@ -455,6 +536,13 @@ pub fn xdp_send(
         return false;
     }
     socket.tx_mask = socket.tx_mask | frame_bit(i);
+    match lease {
+        Option::Some(id) => {
+            set_lease(inout socket.leases, i, id);
+            socket.lease_mask = socket.lease_mask | frame_bit(i);
+        },
+        Option::None => {},
+    }
     true
 }
 
@@ -551,5 +639,5 @@ fn report(in message: Slice[u8]) -> bool eff [Ffi[XdpSys]] {
 }
 
 pub fn replay_report() -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
-    replay() && report(in PASSED.as_bytes())
+    replay() && self::queue::replay_leases() && report(in PASSED.as_bytes())
 }

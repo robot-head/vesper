@@ -2,11 +2,11 @@
 // a packet as sent when sealed. Keep a single immutable datagram across
 // transient stalls so a retry does not consume another packet number.
 use @vesper/prism-h3-endpoint::{Endpoint, ORIGINAL_PATH, scheduled_send_to};
-use @vesper/warp-tls::{QuicTls, RawPath, raw_send};
+use @vesper/warp-tls::{QuicTls, RawPath, raw_send, raw_event};
 use @vesper/warp-tls::update::OneRtt;
 use @vesper/warp-tls::channel::{Channel, ChannelError, channel_send};
 use @vesper/warp-tls::ids::RouteError;
-use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::recovery::{RecoveryError, EVENT_ACKED, EVENT_LOST};
 use @vesper/warp-tls::route::Routed;
 use @vesper/crypto::CryptoError;
 use @vesper/warp-crypto::WcErr;
@@ -15,18 +15,19 @@ use @vesper/warp-udp::{
     BoundSocket, DatagramError, UdpPeer, ReceivedDatagram, udp_descriptor, udp_send_to,
     udp_poll_from
 };
-use @vesper/warp-xdp::{FRAME_SIZE, Socket, xdp_complete, xdp_read, xdp_send};
+use @vesper/warp-xdp::{FRAME_SIZE, Lease, Socket, xdp_complete, xdp_read, xdp_submit, xdp_retire};
 use @vesper/warp-xdp-codec::datagram::xdp_capacity;
 
 pub struct Pending {
     wire: ChunkSeq[u8],
-    packet: Routed
+    packet: Routed,
+    lease: Option[Lease]
 }
 
 pub fn pending_new(mtu: u64) -> Pending {
     let mut wire = ChunkSeq::new[u8]();
     wire.resize(mtu, 0);
-    Pending { wire, packet: Routed { path: ORIGINAL_PATH, len: 0 } }
+    Pending { wire, packet: Routed { path: ORIGINAL_PATH, len: 0 }, lease: Option::None }
 }
 
 pub fn prepare_handshake(
@@ -45,6 +46,7 @@ pub fn prepare_handshake(
     Fail[ChannelError]
 ] {
     if pending.packet.len == 0 {
+        pending.lease = Option::None;
         let len = channel_send(inout c, in tls, now_ns, inout pending.wire.as_slice_mut());
         pending.packet = Routed { path: ORIGINAL_PATH, len };
     }
@@ -69,6 +71,7 @@ pub fn prepare_raw(
     Fail[RecoveryError]
 ] {
     if pending.packet.len == 0 {
+        pending.lease = Option::None;
         let len = raw_send(
             inout raw,
             inout keys,
@@ -79,6 +82,56 @@ pub fn prepare_raw(
         pending.packet = Routed { path, len };
     }
     pending.packet
+}
+
+// Use one owner per raw connection incarnation for the lifetime of the
+// socket. ACK-only packets and close frames need no recovery lease.
+pub fn prepare_raw_leased(
+    inout pending: Pending,
+    inout raw: RawPath,
+    inout keys: OneRtt,
+    in dcid: Slice[u8],
+    owner: u64,
+    path: u64,
+    now_ns: u64
+) -> Routed eff [
+    Ffi[Crypto],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError]
+] {
+    let pn = raw.path.next_pn;
+    let parked = raw.report.parked;
+    let packet = prepare_raw(inout pending, inout raw, inout keys, in dcid, path, now_ns);
+    if raw.report.parked != parked {
+        pending.lease = Option::Some(Lease { owner, pn });
+    }
+    packet
+}
+
+// Consume the current batch before the next receive or timeout. If a
+// blocked packet expires before publication, discard its pending copy.
+pub fn retire_raw(
+    inout pending: Pending,
+    in raw: RawPath,
+    inout socket: Socket,
+    owner: u64
+) -> u64 eff [Fail[RecoveryError]] {
+    let mut count: u64 = 0;
+    for i in 0..raw.path.recovery.state.n_events {
+        let event = raw_event(in raw, i);
+        if event.kind == EVENT_ACKED || event.kind == EVENT_LOST {
+            let id = Lease { owner, pn: event.pn };
+            if pending.lease == Option::Some(id) {
+                discard(inout pending);
+            } else if xdp_retire(inout socket, id) {
+                count = count +% 1;
+            }
+        }
+    }
+    count
 }
 
 pub fn prepare_packet(
@@ -99,6 +152,7 @@ pub fn prepare_packet(
     Fail[RouteError]
 ] {
     if pending.packet.len == 0 {
+        pending.lease = Option::None;
         pending
             .packet = scheduled_send_to(
                 inout c,
@@ -113,7 +167,8 @@ pub fn prepare_packet(
 
 // Also use this to abandon a stale datagram. The ordinary loss timer
 // will recover its reliable contents if the connection is still live.
-pub fn discard(inout pending.{packet}: Pending) {
+pub fn discard(inout pending.{packet, lease}: Pending) {
+    pending.lease = Option::None;
     pending.packet.len = 0;
 }
 
@@ -183,7 +238,13 @@ pub fn flush_xdp(
         Fail::raise(DatagramError::BadDatagramSize);
     }
     while xdp_complete(inout socket) {}
-    if !xdp_send(inout socket, in local, in remote, in pending.wire[0..pending.packet.len]) {
+    if !xdp_submit(
+        inout socket,
+        in local,
+        in remote,
+        in pending.wire[0..pending.packet.len],
+        pending.lease
+    ) {
         return false;
     }
     discard(inout pending);

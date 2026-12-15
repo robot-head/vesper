@@ -341,6 +341,15 @@ its 1-RTT keys, destination CID and path ID. Flush and retry the pending
 packet as above. The application owns its raw frame dispatch and calls
 `raw_open` on the authenticated connection's incoming datagrams.
 
+To retain XDP frames through loss recovery, use `prepare_raw_leased`
+with a unique connection owner and submit with `flush_xdp`. Call
+`retire_raw` after each successful `raw_open` and `raw_timeout` before
+the next operation replaces the event batch. This releases leases on
+ACK and loss and discards a blocked packet if it expired before submit.
+ACK-only packets use ordinary TX completion. At teardown discard any
+pending packet and call `xdp_retire_owner` on the socket. Never reuse
+the owner ID on that socket.
+
 The Linux `:live_differential` test runs both IP families over loopback
 UDP and separately over mapped AF_XDP replay sockets. Both paths carry
 a certificate-verified handshake and 64 protected datagram echoes. The
@@ -349,8 +358,12 @@ anonymous mappings and emulates the NIC side of the four queues.
 A separate pair of raw connections uses fresh test keys for 65 STREAM
 echoes through the same socket path. On mapped queues each send starts
 with the TX slot occupied. The test checks that retry preserves the
-packet number, completion restores exactly one frame, and recovery
-retires each packet on ACK.
+packet number and the frame remains unavailable until both completion
+and ACK. It exercises each release order, fills all 64 frames across
+two owners, checks stale and duplicate releases and closes a socket
+with work outstanding. Dropping a protected STREAM packet leaves its
+completed frame parked through a probe timeout. An ACK of the probe
+triggers loss detection and releases that frame.
 
 A separate deterministic Vesper harness in this target runs the packet
 loss cases from Warp's `handshake_endpoint` suite. It drops each of the

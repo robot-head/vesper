@@ -14,9 +14,19 @@ and registers the fd in its socket map.
 - Call `xdp_send` with the local address, destination and QUIC packet.
   A true result publishes the descriptor. Use `xdp_wake` to notify the
   driver and drain `xdp_complete` to release transmitted frames.
-- Inspect ownership with `xdp_counts`. Frames remain in `tx` until a
-  completion, and `rx` covers the fill ring and unread RX descriptors.
-  Check that `free + rx + tx` equals `ENTRIES`.
+- For a QUIC application packet tracked by recovery, call `xdp_submit`
+  with a `Lease` containing the connection owner and packet number.
+  Give each connection incarnation a distinct owner for the socket's
+  lifetime. The owner and packet number pair must never be reused.
+  Duplicate active leases and a full ring return false. Call `xdp_retire`
+  on ACK or loss, and `xdp_retire_owner` when closing a connection.
+  A leased frame becomes available after both retirement and completion,
+  in either order.
+- Inspect ownership with `xdp_counts`. The `tx` count includes every
+  frame awaiting completion. The `held` count covers completed frames
+  still awaiting retirement. The `rx` count includes the fill ring and
+  unread RX descriptors. Check that `free + rx + tx + held` equals
+  `ENTRIES`. The separate `leased` count spans both `tx` and `held`.
 - Remove the redirect entry and consume the socket with `xdp_close`.
 
 Each address is six MAC octets, two network-order UDP port octets and
