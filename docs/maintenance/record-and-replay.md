@@ -88,6 +88,21 @@ The glue is the part that costs: about 75 lines of Vesper per exported function
 (span: 8 functions and 7 types in 590 lines). It is regular, because the binding states
 every signature and type layout, so it can be generated (see the cost table).
 
+### A package that links native objects: `tests/executable/<name>`
+
+`vesper test` refuses a package whose closure has a `[package] objects` entry (`@vesper-std/hash-sys`
+for BLAKE3, so `@vesper/fmt`): the unit-test engine has no object linker. Its replay is a program
+instead: the same glue, with `pub fn main() -> u64` returning a bit per function that did not
+replay (0 when all did), in `tests/executable/<name>`. `aspect acceptance test-goldens` builds it with
+`vesper build` and runs it; a mutant is caught when it exits non-zero. The calls that need the host
+itself (`blake3`) are left out of the golden. `vesper-fmt` (`tests/executable/fmt`) and
+`vesper-lean-syntax` (`tests/replay/lean-syntax`, a unit-test replay) were retired this way (#7776); a
+crate whose Rust is gone has no `crates/<name>/replay`, so its replay lives under `tests/`.
+
+An owned handle result (`RecoveryFormat`) is not recordable by the flat recorder. For `vesper-fmt` the
+recording at the tag had one row per accessor (`recovery_ok`, `recovery_edits`, ...) written from the
+Rust wrapper that called the port, and the glue makes the `format_recovery` call again for each row.
+
 ## Adequacy: mutants
 
 A replay that no change can fail proves nothing. `replay/mutants.json` lists edits to the

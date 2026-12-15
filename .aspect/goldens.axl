@@ -23,6 +23,11 @@ _REPOSITORY_VARIABLE = "VESPER_REPO"
 # environment, files and processes, which `vesper test` does not give a unit
 # test, so each is built into an executable whose exit status is the verdict.
 _COMMAND_LINE_PREFIX = "tests/cli/"
+# Replay packages of a library whose package links native objects (a `Ffi`
+# library such as BLAKE3): the unit-test engine has no object linker, so each
+# is built into an executable like a command-line one, and its exit status is
+# the verdict. A mutant is caught when the executable exits non-zero.
+_EXECUTABLE_PREFIX = "tests/executable/"
 _STAGING_PREFIX = ".goldens-"
 _EXECUTABLE = "/replay"
 
@@ -58,6 +63,9 @@ def _failed_tests(report: str) -> dict:
                 failed[test["name"]] = True
     return failed
 
+def _is_executable(package: str) -> bool:
+    return package.startswith(_COMMAND_LINE_PREFIX) or package.startswith(_EXECUTABLE_PREFIX)
+
 def _mutant_errors(ctx: TaskContext, vesper: str, root: str, package: str) -> list[str]:
     path = root + "/" + package + _MUTANTS
     if not ctx.std.fs.exists(path):
@@ -70,8 +78,15 @@ def _mutant_errors(ctx: TaskContext, vesper: str, root: str, package: str) -> li
             errors.append("%s: mutant %s: `from` must occur exactly once in %s" % (package, mutant["name"], mutant["file"]))
             continue
         ctx.std.fs.write(source, original.replace(mutant["from"], mutant["to"]))
-        result = _run(ctx, vesper, root, package, True)
+        hosted = _is_executable(package)
+        result = _run_command_line(ctx, vesper, root, package) if hosted else _run(ctx, vesper, root, package, True)
         ctx.std.fs.write(source, original)
+        if hosted:
+            if result.status.success:
+                errors.append("%s: mutant %s was not caught" % (package, mutant["name"]))
+            else:
+                ctx.std.io.stdout.write("%s: mutant %s caught\n" % (package, mutant["name"]))
+            continue
         failed = _failed_tests(result.stdout) if result.stdout else {}
         missing = [name for name in mutant["fails"] if name not in failed]
         if missing:
@@ -88,7 +103,7 @@ def _test_goldens(ctx: TaskContext) -> int:
     vesper = ctx.std.env.var("VESPER_GOLDEN_BINARY") or executable(ctx, root, VESPER)
     errors = []
     for package in packages:
-        if package.startswith(_COMMAND_LINE_PREFIX):
+        if _is_executable(package):
             result = _run_command_line(ctx, vesper, root, package)
         else:
             result = _run(ctx, vesper, root, package, False)
