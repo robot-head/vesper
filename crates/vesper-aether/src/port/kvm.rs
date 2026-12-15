@@ -3,10 +3,7 @@
 //! the returned region values. The guest mappings have been released.
 #![deny(unsafe_code)]
 
-#[rustfmt::skip]
-#[allow(unsafe_code, missing_docs)]
-#[path = "../../port/kvm_binding.rs"]
-mod binding;
+use super::host_binding as binding;
 
 use super::{GUEST_VM_ID, PVH_VM_ID};
 use crate::host::{GuestRun, KvmError, PvhGuestRun, Unavailable};

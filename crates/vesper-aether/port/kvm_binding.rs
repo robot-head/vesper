@@ -360,7 +360,105 @@ impl Abi for vesper__aether_2kvm__error__Refusal {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__aether_2kvm__probe__UffdProbe { pub unprivileged_userfaultfd: Option<u8>, pub cap_sys_ptrace: bool, pub route: Result<vesper__aether_2kvm__userfaultfd__UffdRoute, vesper__aether_2kvm__userfaultfd__UffdError> }
+
+impl Abi for vesper__aether_2kvm__probe__UffdProbe {
+    const WORDS: usize = 6;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.unprivileged_userfaultfd, &mut out[0..]);
+        Abi::put(&self.cap_sys_ptrace, &mut out[2..]);
+        Abi::put(&self.route, &mut out[3..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__aether_2kvm__probe__UffdProbe { unprivileged_userfaultfd: Abi::get(&words[0..]), cap_sys_ptrace: Abi::get(&words[2..]), route: Abi::get(&words[3..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__aether_2kvm__userfaultfd__UffdError {
+    NoSyscall,
+    Denied(u32),
+    ApiRefused(u32),
+    NoRegister,
+    NoMinorShmem,
+    NoMinorHugetlbfs,
+}
+
+impl Abi for vesper__aether_2kvm__userfaultfd__UffdError {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__aether_2kvm__userfaultfd__UffdError::NoSyscall => {
+                out[0] = 0;
+            }
+            vesper__aether_2kvm__userfaultfd__UffdError::Denied(f0) => {
+                out[0] = 1;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__aether_2kvm__userfaultfd__UffdError::ApiRefused(f0) => {
+                out[0] = 2;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__aether_2kvm__userfaultfd__UffdError::NoRegister => {
+                out[0] = 3;
+            }
+            vesper__aether_2kvm__userfaultfd__UffdError::NoMinorShmem => {
+                out[0] = 4;
+            }
+            vesper__aether_2kvm__userfaultfd__UffdError::NoMinorHugetlbfs => {
+                out[0] = 5;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__aether_2kvm__userfaultfd__UffdError::NoSyscall,
+            1 => vesper__aether_2kvm__userfaultfd__UffdError::Denied(Abi::get(&words[1..])),
+            2 => vesper__aether_2kvm__userfaultfd__UffdError::ApiRefused(Abi::get(&words[1..])),
+            3 => vesper__aether_2kvm__userfaultfd__UffdError::NoRegister,
+            4 => vesper__aether_2kvm__userfaultfd__UffdError::NoMinorShmem,
+            5 => vesper__aether_2kvm__userfaultfd__UffdError::NoMinorHugetlbfs,
+            tag => panic!("invalid vesper__aether_2kvm__userfaultfd__UffdError tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__aether_2kvm__userfaultfd__UffdRoute {
+    Syscall,
+    SyscallUserModeOnly,
+    DevNode,
+}
+
+impl Abi for vesper__aether_2kvm__userfaultfd__UffdRoute {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__aether_2kvm__userfaultfd__UffdRoute::Syscall => {
+                out[0] = 0;
+            }
+            vesper__aether_2kvm__userfaultfd__UffdRoute::SyscallUserModeOnly => {
+                out[0] = 1;
+            }
+            vesper__aether_2kvm__userfaultfd__UffdRoute::DevNode => {
+                out[0] = 2;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__aether_2kvm__userfaultfd__UffdRoute::Syscall,
+            1 => vesper__aether_2kvm__userfaultfd__UffdRoute::SyscallUserModeOnly,
+            2 => vesper__aether_2kvm__userfaultfd__UffdRoute::DevNode,
+            tag => panic!("invalid vesper__aether_2kvm__userfaultfd__UffdRoute tag {tag} from Vesper"),
+        }
+    }
+}
+
 const _: () = assert!(<HostReport as Abi>::WORDS == 7);
+const _: () = assert!(<Option<u64> as Abi>::WORDS == 2);
+const _: () = assert!(<Result<(i32, vesper__aether_2kvm__userfaultfd__UffdRoute), vesper__aether_2kvm__userfaultfd__UffdError> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<HostReport, vesper__aether_2kvm__error__KvmError> as Abi>::WORDS == 8);
 const _: () = assert!(<Result<vesper__aether_2boot__KvmHostLimits, vesper__aether_2kvm__error__KvmError> as Abi>::WORDS == 7);
 const _: () = assert!(<vesper__aether_2boot__KvmHostLimits as Abi>::WORDS == 3);
@@ -369,13 +467,19 @@ const _: () = assert!(<vesper__aether_2boot__SlotError as Abi>::WORDS == 5);
 const _: () = assert!(<vesper__aether_2kvm__error__KvmError as Abi>::WORDS == 6);
 const _: () = assert!(<vesper__aether_2kvm__error__Operation as Abi>::WORDS == 1);
 const _: () = assert!(<vesper__aether_2kvm__error__Refusal as Abi>::WORDS == 4);
+const _: () = assert!(<vesper__aether_2kvm__probe__UffdProbe as Abi>::WORDS == 6);
+const _: () = assert!(<vesper__aether_2kvm__userfaultfd__UffdError as Abi>::WORDS == 2);
+const _: () = assert!(<vesper__aether_2kvm__userfaultfd__UffdRoute as Abi>::WORDS == 1);
 
 unsafe extern "C" {
     fn vesper_aether_kvm_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_aether_kvm_seq_free(seq: i64) -> i64;
     fn vesper_aether_kvm_live_allocations() -> i64;
+    fn vesper_aether_kvm_host_free_huge_pages(result: *mut u64) -> i64;
     fn vesper_aether_kvm_host_guest(result: *mut u64, pvh: i64, value: i64, replay: i64, regions: *mut u64, bytes: *mut u64) -> i64;
     fn vesper_aether_kvm_host_probe(result: *mut u64, replay: i64) -> i64;
+    fn vesper_aether_kvm_host_uffd_open(result: *mut u64, features: i64) -> i64;
+    fn vesper_aether_kvm_host_uffd_probe(result: *mut u64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `aether_kvm`.
@@ -388,6 +492,16 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_aether_kvm_live_allocations() }
+}
+
+/// Calls `host_free_huge_pages` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_free_huge_pages`).
+pub fn host_free_huge_pages() -> Option<u64> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_aether_kvm_host_free_huge_pages` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_kvm_host_free_huge_pages(result.as_mut_ptr()) };
+    <Option<u64> as Abi>::get(&result[0..])
 }
 
 /// Calls `host_guest` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_guest`).
@@ -408,4 +522,24 @@ pub fn host_probe(replay: bool) -> Result<vesper__aether_2boot__KvmHostLimits, v
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_aether_kvm_host_probe(result.as_mut_ptr(), replay as i64) };
     <Result<vesper__aether_2boot__KvmHostLimits, vesper__aether_2kvm__error__KvmError> as Abi>::get(&result[0..])
+}
+
+/// Calls `host_uffd_open` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_uffd_open`).
+pub fn host_uffd_open(features: u64) -> Result<(i32, vesper__aether_2kvm__userfaultfd__UffdRoute), vesper__aether_2kvm__userfaultfd__UffdError> {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_aether_kvm_host_uffd_open` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_kvm_host_uffd_open(result.as_mut_ptr(), features as i64) };
+    <Result<(i32, vesper__aether_2kvm__userfaultfd__UffdRoute), vesper__aether_2kvm__userfaultfd__UffdError> as Abi>::get(&result[0..])
+}
+
+/// Calls `host_uffd_probe` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_uffd_probe`).
+pub fn host_uffd_probe() -> vesper__aether_2kvm__probe__UffdProbe {
+    let mut result = [0u64; 6];
+    // SAFETY: `vesper_aether_kvm_host_uffd_probe` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_kvm_host_uffd_probe(result.as_mut_ptr()) };
+    <vesper__aether_2kvm__probe__UffdProbe as Abi>::get(&result[0..])
 }

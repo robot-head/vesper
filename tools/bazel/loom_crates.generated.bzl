@@ -43,6 +43,7 @@ LOOM_CRATES = {
                 "//crates/vesper-aether:net_package",
                 "//crates/vesper-aether:virtqueue_package",
                 "//crates/vesper-aether:vsock_package",
+                "//packages/vesper-std/fs:package",
             ],
             vsys = ["kvm-linux.vsys"],
         ),
