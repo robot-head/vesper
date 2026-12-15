@@ -162,12 +162,23 @@ theorem transfer_signature {b c : Builder} (same : tables c.f = tables b.f)
 -- Four literals, five two-operand stores and a unary call.
 def requestSpace : Nat := 4 + 5 * 2 + 1
 
+def beforeCall (b : SessionBuilder) (r : Request) :=
+  let x := made b ty_i64 r.arg0
+  let y := made x.2 ty_i64 r.arg1
+  let ev := written y.2 r.ctx r.evidence parkEvidence
+  let op := made ev.2 ty_i32 r.op
+  let name := written op.2 r.ctx op.1 parkOp
+  let flags := made name.2 ty_i32 0
+  let clear := written flags.2 r.ctx flags.1 parkFlags
+  let first := written clear.2 r.ctx x.1 parkFirst
+  (written first.2 r.ctx y.1 parkSecond).2
+
 theorem request_ready (s : ParkSeeds) (r : Request) (b : SessionBuilder) (ty : UInt32)
     (ok : Capacity b.raw r.ctx.id requestSpace)
     (live : InRange r.evidence.id b.raw.f.vals.size)
     (abi : ParkSignature b.raw r.ctx r.callee ty) :
     ∃ (last : SessionBuilder) (q : Nat),
-      Room last.raw 1 ∧ ParkSignature last.raw r.ctx r.callee ty ∧
+      last = beforeCall b r ∧ Room last.raw 1 ∧ ParkSignature last.raw r.ctx r.callee ty ∧
       ∀ k ≥ q, issue (parkOps s (k+3)) r b =
           bindValue last (oneAnswer (called last r.ctx r.callee ty)) ∧
         issueFuel k r b = some (issue (parkOps s (k+3)) r b) := by
@@ -188,7 +199,8 @@ theorem request_ready (s : ParkSeeds) (r : Request) (b : SessionBuilder) (ty : U
     rw [← e₉,store_tables,← e₈,store_tables,← e₇,store_tables,← e₆,constant_tables,
       ← e₅,store_tables,← e₄,constant_tables,← e₃,store_tables,← e₂,constant_tables,← e₁,constant_tables]
   obtain ⟨p,call⟩ := invoke_exact s last.2 r.ctx r.callee ty room h₉.context good
-  refine ⟨last.2,p₁+p₂+p₃+p₄+p₅+p₆+p₇+p₈+p₉+p,room,good,?_⟩
+  refine ⟨last.2,p₁+p₂+p₃+p₄+p₅+p₆+p₇+p₈+p₉+p,?_,room,good,?_⟩
+  · simp only [beforeCall,e₁,e₂,e₃,e₄,e₅,e₆,e₇,e₈,e₉]
   intro k hk
   have act : (parkOps s (k+3)).invoke last.2 r.callee #[r.ctx.id] =
       delivered last.2 (called last.2 r.ctx r.callee ty) := (call (k+3) (by omega)).1
