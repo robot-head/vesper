@@ -537,12 +537,76 @@ fn included(in expansion: Expansion, index: u64) -> Member eff [Fail[u64]] {
 copy struct Rename {
     original: Cursor,
     replacement: Cursor,
-    matched: bool
+    is_type: bool
+}
+
+fn rename(in b: Slice[u8], in rules: Slice[Rename], name: Cursor, is_type: bool) -> Cursor {
+    for rule in rules {
+        if rule.is_type == is_type && same(in b, name, rule.original) {
+            return rule.replacement;
+        }
+    }
+    name
+}
+
+// A parent's signature tokens can be shared by several includes. Copy
+// only bodies that actually change. Field names, case names and parameter
+// names are local to their declarations, even when they match a type.
+fn rename_body(
+    in b: Slice[u8],
+    inout doc: Document,
+    m: Member,
+    in rules: Slice[Rename]
+) -> Cursor eff [Fail[u64]] {
+    if m.kind == USE || m.kind == ENUM {
+        return m.body;
+    }
+    let mut c = m.body;
+    let start = doc.tokens.len();
+    let mut depth: u64 = 0;
+    while c.pos < c.end {
+        let mut t = token(in doc, c);
+        let index = c.pos;
+        c.pos = c.pos +% 1;
+        if t.kind == LPAREN {
+            depth = depth +% 1;
+        } else if t.kind == RPAREN {
+            check(depth > 0);
+            depth = depth -% 1;
+        } else if t.kind == IDENT
+            && (m.kind != VARIANT || depth > 0)
+            && (c.pos == c.end || token(in doc, c).kind != COLON)
+        {
+            let name = rename(in b, in rules, t.text, true);
+            if name.pos != t.text.pos {
+                if start == doc.tokens.len() {
+                    if start +% (m.body.end -% m.body.pos) > MAX_TOKENS {
+                        return Fail::raise(TOO_LARGE);
+                    }
+                    for i in m.body.pos..index {
+                        let prior = token(in doc, Cursor { pos: i, end: index });
+                        doc.tokens.push(prior);
+                    }
+                }
+                t.text = name;
+                doc.tokens.push(t);
+                continue;
+            }
+        }
+        if doc.tokens.len() > start {
+            doc.tokens.push(t);
+        }
+    }
+    if start == doc.tokens.len() {
+        m.body
+    } else {
+        Cursor { pos: start, end: doc.tokens.len() }
+    }
 }
 
 fn merge_world(
     in b: Slice[u8],
-    in doc: Document,
+    inout doc: Document,
     inout expansion: Expansion,
     start: u64,
     directive: Member
@@ -550,6 +614,7 @@ fn merge_world(
     let target = world_id(in b, in doc, directive.name);
     let range = expansion.ranges.try_get(target).unwrap_or(empty());
     let mut rules = ChunkSeq::new[Rename]();
+    let mut changed_types = false;
     let mut c = directive.body;
     while c.pos < c.end {
         let original = ident(in doc, inout c);
@@ -558,7 +623,20 @@ fn merge_world(
         if rules.len() >= MAX_ITEMS {
             return Fail::raise(TOO_LARGE);
         }
-        rules.push(Rename { original, replacement, matched: false });
+        let mut found = false;
+        for i in range.pos..range.end {
+            let m = included(in expansion, i);
+            let is_type = m.kind <= USE || m.kind == ALIAS;
+            if (is_type || m.kind == IMPORT_FUNC || m.kind == EXPORT_FUNC)
+                && same(in b, m.name, original)
+            {
+                rules.push(Rename { original, replacement, is_type });
+                changed_types = changed_types || is_type;
+                found = true;
+                break;
+            }
+        }
+        check(found);
         if c.pos < c.end {
             expect(in doc, inout c, COMMA);
         }
@@ -567,15 +645,16 @@ fn merge_world(
         let mut m = included(in expansion, i);
         m.owner = directive.owner;
         if m.kind == IMPORT_FUNC || m.kind == EXPORT_FUNC {
-            for j in 0..rules.len() {
-                if let Option::Some(rule) = rules.try_get_mut(j) {
-                    if same(in b, m.name, rule.original) {
-                        m.name = rule.replacement;
-                        rule.matched = true;
-                        break;
-                    }
-                }
+            m.name = rename(in b, in rules.as_slice(), m.name, false);
+        }
+        if changed_types {
+            if m.kind <= USE || m.kind == ALIAS {
+                m.name = rename(in b, in rules.as_slice(), m.name, true);
             }
+            if m.kind == METHOD || m.kind == STATIC || m.kind == CONSTRUCTOR {
+                m.prefix = rename(in b, in rules.as_slice(), m.prefix, true);
+            }
+            m.body = rename_body(in b, inout doc, m, in rules.as_slice());
         }
         // Identical named interface IDs merge. A second root function
         // with the same name and direction would shadow the first one.
@@ -596,14 +675,11 @@ fn merge_world(
             append_member(inout expansion.items, m);
         }
     }
-    for rule in rules.as_slice() {
-        check(rule.matched);
-    }
 }
 
 fn expand_scope(
     in b: Slice[u8],
-    in doc: Document,
+    inout doc: Document,
     inout expansion: Expansion,
     id: u64
 ) eff [Fail[u64]] {
@@ -618,7 +694,8 @@ fn expand_scope(
     for i in members.pos..members.end {
         let m = item(in doc, i);
         if m.kind == INCLUDE {
-            expand_scope(in b, in doc, inout expansion, world_id(in b, in doc, m.name));
+            let target = world_id(in b, in doc, m.name);
+            expand_scope(in b, inout doc, inout expansion, target);
         }
     }
     let start = expansion.items.len();
@@ -631,7 +708,7 @@ fn expand_scope(
     for i in members.pos..members.end {
         let m = item(in doc, i);
         if m.kind == INCLUDE {
-            merge_world(in b, in doc, inout expansion, start, m);
+            merge_world(in b, inout doc, inout expansion, start, m);
         }
     }
     expansion.ranges.try_set(id, Cursor { pos: start, end: expansion.items.len() });
@@ -646,7 +723,7 @@ fn expand_worlds(in b: Slice[u8], inout doc: Document) eff [Fail[u64]] {
         expansion.ranges.push(Cursor { pos: NONE, end: NONE });
     }
     for i in 0..doc.scopes.len() {
-        expand_scope(in b, in doc, inout expansion, i);
+        expand_scope(in b, inout doc, inout expansion, i);
     }
     for i in 0..doc.scopes.len() {
         let mut s = scope(in doc, i);
