@@ -51,8 +51,12 @@ the first Initial. Use one monotonic clock in nanoseconds.
 
 - Feed each datagram to `channel_receive`. It authenticates long-header
   packets, learns the peer source ID, validates client-side QUIC Retry
-  and returns the number of bytes consumed. Preserve any remaining
-  short-header packet for the application path.
+  and returns the number of bytes consumed. It discards repeated Retry
+  packets and skips duplicate or retired long-header packet numbers
+  while processing the rest of the datagram. Preserve any remaining
+  short-header packet for the application path. Low-level receive calls
+  report replay-window misses through `SpaceError::Tracking`. Use
+  `stale_packet` to distinguish them from other receive errors.
 - At `AcceptClient`, call `channel_accept` with the local transport
   parameters, ALPN, certificate chain, signature scheme and signing key.
   To use server preferences instead of a fixed cipher and ALPN,

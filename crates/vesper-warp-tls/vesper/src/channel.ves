@@ -23,7 +23,7 @@ use @vesper/crypto::hash;
 use @vesper/warp-crypto::cipher_secret_len;
 use self::resumption::{session_new};
 use self::schedule::{HandshakeKeys, TrafficKeys, discard_traffic};
-use self::space::{ReceiveSpace, SpaceError};
+use self::space::{ReceiveSpace, SpaceError, stale_packet};
 use self::wire::{Preferences, ServerChain, WireError, choose, proposed_ticket};
 use @vesper/crypto::CryptoError;
 use @vesper/warp::{AckErr, FrameErr, HdrErr, PktType, Parsed, RecvErr, TimeoutOut, header_parse};
@@ -568,6 +568,12 @@ fn packet(
     }
 }
 
+fn packet_error(error: SpaceError) eff [Fail[SpaceError]] {
+    if !stale_packet(error) {
+        Fail::raise(error);
+    }
+}
+
 pub fn channel_receive(
     inout c: Channel,
     inout tls: QuicTls,
@@ -599,7 +605,11 @@ pub fn channel_receive(
         let h = match header_parse(in datagram[at..datagram.len()], c.source.len()) {
             Parsed::Protected { h } => h,
             Parsed::Retry { .. } => {
-                require(at == 0 && !tls.server, ChannelError::ChannelPhase);
+                // RFC 9000 §17.2.5: ignore subsequent Retry packets.
+                if tls.server || c.path.retried || c.path.peer_seen || c.path.initial.retired {
+                    return datagram.len();
+                }
+                require(at == 0, ChannelError::ChannelPhase);
                 let keys = crypto_path_retry(inout c.path, in datagram, now_ns);
                 discard_traffic(inout c.secrets);
                 c.secrets = keys;
@@ -627,15 +637,27 @@ pub fn channel_receive(
         let end = at +% h.packet_end;
         let destination = copy_id(in datagram[d..d +% h.dcid.len]);
         let peer = copy_id(in datagram[s..s +% h.scid.len]);
-        packet(
-            inout c,
-            inout tls,
-            initial,
-            in destination.as_slice(),
-            in peer.as_slice(),
-            inout datagram[at..end],
-            now_ns
-        );
+        // A duplicate long packet may precede new packets in this
+        // datagram. Skip only its own bytes and keep processing.
+        let issue = handle Fail[SpaceError] in {
+            packet(
+                inout c,
+                inout tls,
+                initial,
+                in destination.as_slice(),
+                in peer.as_slice(),
+                inout datagram[at..end],
+                now_ns
+            );
+            Option::None[SpaceError]()
+        } with {
+            return value => value,
+            raise(error, _) => Option::Some(error),
+        };
+        match issue {
+            Option::Some(error) => packet_error(error),
+            Option::None => {},
+        }
         at = end;
         if c.progress == Progress::RetryRequested || c.progress == Progress::RetryReady {
             break;
