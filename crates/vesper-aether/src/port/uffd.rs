@@ -4,15 +4,21 @@
 use super::host_binding as binding;
 use super::uffd::FaultPage;
 use crate::host::{UffdError, UffdProbe, UffdRoute, Unavailable};
+#[cfg(test)]
+use binding::vesper__aether_2kvm__events__FaultEvent as Event;
 use binding::{
     vesper__aether_2kvm__events__FaultError as FaultError,
-    vesper__aether_2kvm__events__FaultEvent as Event,
+    vesper__aether_2kvm__events__NextFault as NextFault,
     vesper__aether_2kvm__region__RegionError as RegionError,
     vesper__aether_2kvm__snapshot__SnapshotError as SnapshotError,
     vesper__aether_2kvm__uffd__PageResolution as Resolution,
     vesper__aether_2kvm__uffd__UffdAction as Action,
     vesper__aether_2kvm__userfaultfd__UffdError as Error,
     vesper__aether_2kvm__userfaultfd__UffdRoute as Route,
+};
+pub(super) use binding::{
+    vesper__aether_2kvm__events__FaultPhase as FaultPhase,
+    vesper__aether_2kvm__events__FaultSession as FaultSession,
 };
 use std::os::fd::{AsRawFd, RawFd};
 
@@ -214,6 +220,102 @@ pub(super) fn cancel_faults(fd: RawFd, base: u64, len: u64) {
     let _ = binding::host_cancel_faults(fd, base, len);
 }
 
+fn target_error(error: FaultError, address: u64) -> UffdError {
+    match error {
+        FaultError::BadGranule => UffdError::InvalidRegion,
+        FaultError::BudgetExhausted => UffdError::FaultBudget,
+        FaultError::OutsideRegion => UffdError::FaultOutsideRegion { address },
+    }
+}
+
+pub(super) fn next_fault(
+    session: FaultSession,
+    phase: &mut FaultPhase,
+    served: u64,
+) -> Result<Option<(usize, u64)>, UffdError> {
+    match binding::host_next_fault(session, *phase, served) {
+        NextFault::PendingPage(index, dst, next) => {
+            *phase = next;
+            Ok(Some((index as usize, dst)))
+        }
+        NextFault::Stopped => Ok(None),
+        NextFault::PollFailed(errno) => Err(UffdError::Os {
+            op: "ppoll",
+            errno: errno as i32,
+        }),
+        NextFault::ReadFailed(errno) => Err(UffdError::Os {
+            op: "read(userfaultfd)",
+            errno: errno as i32,
+        }),
+        NextFault::TruncatedEvent => Err(UffdError::Os {
+            op: "short read(userfaultfd)",
+            errno: 0,
+        }),
+        NextFault::WrongEvent(kind) => Err(UffdError::UnexpectedEvent(kind)),
+        NextFault::TargetError(error, address) => Err(target_error(error, address)),
+    }
+}
+
+#[test]
+fn pending_faults_drain_before_stop() {
+    use std::os::unix::net::UnixDatagram;
+    const PAGE: u64 = crate::PAGE_BYTES as u64;
+    const PAGEFAULT: u8 = 0x12;
+    const MESSAGE_BYTES: usize = 32;
+    const ADDRESS: usize = 16;
+    let (fault, writer) = UnixDatagram::pair().unwrap();
+    let (stop, signal) = UnixDatagram::pair().unwrap();
+    fault.set_nonblocking(true).unwrap();
+    let session = FaultSession {
+        fd: fault.as_raw_fd(),
+        stop: stop.as_raw_fd(),
+        minor: false,
+        base: PAGE,
+        capacity: PAGE + PAGE,
+        granule: PAGE,
+        budget: 2,
+    };
+    let send = |address: u64| {
+        let mut message = [0u8; MESSAGE_BYTES];
+        message[0] = PAGEFAULT;
+        message[ADDRESS..ADDRESS + size_of::<u64>()].copy_from_slice(&address.to_le_bytes());
+        writer.send(&message).unwrap();
+    };
+    let mut phase = FaultPhase::Waiting;
+    signal.send(&[1]).unwrap();
+    let second = session.base + PAGE;
+    send(second + 1);
+    send(session.base);
+    assert_eq!(next_fault(session, &mut phase, 0), Ok(Some((1, second))));
+    assert_eq!(phase, FaultPhase::Stopping);
+    assert_eq!(
+        next_fault(session, &mut phase, 1),
+        Ok(Some((0, session.base)))
+    );
+    assert_eq!(next_fault(session, &mut phase, 2), Ok(None));
+    phase = FaultPhase::Waiting;
+    send(second);
+    assert_eq!(
+        next_fault(session, &mut phase, 2),
+        Err(UffdError::FaultBudget)
+    );
+    send(1);
+    assert_eq!(
+        next_fault(session, &mut phase, 0),
+        Err(UffdError::FaultOutsideRegion { address: 1 })
+    );
+    writer.send(&[0]).unwrap();
+    assert_eq!(
+        next_fault(session, &mut phase, 0),
+        Err(UffdError::Os {
+            op: "short read(userfaultfd)",
+            errno: 0
+        })
+    );
+    assert_eq!(next_fault(session, &mut phase, 0), Ok(None));
+}
+
+#[cfg(test)]
 pub(super) fn wait_faults(fd: RawFd, stop: RawFd) -> Result<(bool, bool), UffdError> {
     binding::host_uffd_wait(fd, stop).map_err(|errno| UffdError::Os {
         op: "ppoll",
@@ -221,6 +323,7 @@ pub(super) fn wait_faults(fd: RawFd, stop: RawFd) -> Result<(bool, bool), UffdEr
     })
 }
 
+#[cfg(test)]
 pub(super) fn read_fault(fd: RawFd, minor: bool) -> Result<Option<u64>, UffdError> {
     match binding::host_uffd_read(fd, minor) {
         Event::Address(address) => Ok(Some(address)),
@@ -325,6 +428,7 @@ pub(super) fn notify_stop(fd: RawFd) -> bool {
     binding::host_stop_notify(fd)
 }
 
+#[cfg(test)]
 pub(super) fn fault_target(
     base: usize,
     len: usize,
@@ -342,11 +446,7 @@ pub(super) fn fault_target(
         budget,
     )
     .map(|(index, dst)| (index as usize, dst))
-    .map_err(|error| match error {
-        FaultError::BadGranule => UffdError::InvalidRegion,
-        FaultError::BudgetExhausted => UffdError::FaultBudget,
-        FaultError::OutsideRegion => UffdError::FaultOutsideRegion { address },
-    })
+    .map_err(|error| target_error(error, address))
 }
 
 pub(super) fn prefetch_range(
