@@ -2,6 +2,33 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 dynamic requests, emitted accesses and updates (#7802)
+
+**Owner review requested** for the new evidence rows and status entries.
+Gaps 3, 7 and 10 remain partial. At `1f6b588e3`, `aspect manuscript
+chapter-one` accepted all 282 citations with CLI SHA-256
+`463b4f06bb821fd6b2573657089d5f8c46a1817535e4ae191fe31c5f8da08d26`.
+
+```text
+bazel build //:cli_wasm //:vesper-port-builder.wasm --jobs=7
+cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- tail_arena scoped_slice_access_preserves_sibling_and_frame_bytes --test-threads=2
+```
+
+The rebuild and both arena tests passed. Remainder is guarded before
+acquiring the continuation so that a possible arithmetic failure cannot
+abandon it. The schedule proof includes rejection and preserves the
+cursor on that path. It assumes positive alignment for each request.
+
+The slice regression exercises both memory widths and both element
+sizes. Six generated modules matched the pre-refactor bytes. Changing
+the word shift from three to two in scratch broke both emission proofs.
+This does not certify view packing or the scheduler. Five source proof
+tests (15 cases) passed in a Stage 2 probe. The update proof assumes
+authorized, accurately resolved loans and matching value representations.
+Standalone kernel replay checked 447 declarations for the Wasm bridge,
+591 for the cut checks and 2,359 for the update bridge. Only
+`propext`, `Classical.choice` and `Quot.sound` occurred.
+
 ## Chapter 1 branch guards and packed syntax (#7802)
 
 **Owner review requested** for the revised Chapter 1 evidence rows
