@@ -3,14 +3,15 @@
 // branches whose matching end is only known later in the pass.
 use self::binary::{
     Cursor, read, index, leb, require, INVALID, I32, EMPTY, scalar, reference, FUNCREF, LINK_ERROR,
-    ARRAYREF, EXTERNREF, EQREF, I31REF, ANYREF, EXNREF
+    ARRAYREF, EXTERNREF, EQREF, I31REF, ANYREF, EXNREF, V128
 };
 use self::module::{
     Module, Function, function_at, type_at, cont_type, CONT_REF, NULLABLE_CONT, ref_kind, non_null,
     REF, NULLABLE_REF_TYPE, BOTTOM_REF, YIELD_PAIR, TYPE_INDEX_BITS, CONT_TYPE, table_at,
     value_type, MAX_MODULE_LOCALS, NO_START, ARRAY_TYPE, STRUCT_TYPE, type_map, TYPED_FUNC,
     NON_NULL_TYPED, TYPE_INDEX_MASK, function_heap_type, subtype, function_ref, MAX_FUNCTIONS,
-    MAX_GLOBALS, FunctionLibrary, Tag, FIELD_PARTS, indexed_heap, field_type, unpacked
+    MAX_GLOBALS, FunctionLibrary, Tag, FIELD_PARTS, indexed_heap, field_type, unpacked,
+    MAX_ARRAY_LENGTH
 };
 use self::host::{parameter, parameters, result_type};
 use self::float::{conversion, convert_from, convert_to, saturating_opcode};
@@ -25,7 +26,9 @@ use self::ops::{
     RETURN_CALL, RETURN_CALL_INDIRECT, CALL_REF, RETURN_CALL_REF, REF_AS_NON_NULL, BR_ON_NULL,
     BR_ON_NON_NULL, TRY_TABLE, THROW, THROW_REF, REF_I31, I31_GET_S, I31_GET_U, REF_TEST,
     REF_TEST_NULL, REF_CAST, REF_CAST_NULL, STRUCT_NEW, STRUCT_NEW_DEFAULT, STRUCT_GET, STRUCT_SET,
-    ARRAY_NEW_DEFAULT
+    ARRAY_NEW, ARRAY_NEW_DEFAULT, ARRAY_NEW_FIXED, ARRAY_NEW_DATA, ARRAY_NEW_ELEM, ARRAY_GET,
+    ARRAY_GET_U, ARRAY_SET, ARRAY_FILL, ARRAY_COPY, ARRAY_INIT_DATA, ARRAY_INIT_ELEM,
+    I32X4_EXTRACT_LANE, WORD_LANES
 };
 
 const UNKNOWN: u8 = 0;
@@ -38,7 +41,7 @@ const CATCH_ALL: u8 = 2;
 const CATCH_ALL_REF: u8 = 3;
 const MEMORY_INDEX_FLAG: u64 = 0x40;
 // Two distinct word kinds prevent mixing a partial vector with scalars.
-const LOW_LANE: u8 = 0x7b;
+const LOW_LANE: u8 = V128;
 const HIGH_LANE: u8 = 0x7a;
 
 pub copy struct Instruction {
@@ -161,6 +164,11 @@ pub fn append_callbacks(
                 };
             }
         } else if (private_base != NO_START && op == MEM_GROW)
+            || (op == GC_PREFIX
+                && (inst.arg == ARRAY_INIT_DATA
+                    || inst.arg == ARRAY_INIT_ELEM
+                    || inst.arg == ARRAY_NEW_DATA
+                    || inst.arg == ARRAY_NEW_ELEM))
             || (op == MISC_PREFIX && inst.arg < TABLE_INIT)
             || (op == SIMD && (inst.height == V128_LOAD || inst.height == V128_STORE))
         {
@@ -613,6 +621,87 @@ fn bind_memory(
     }
 }
 
+fn take_element(inout values: ChunkSeq[u8], scope: Frame, kind: u8) eff [Fail[u64]] {
+    if kind == V128 {
+        let _ = take(inout values, scope, HIGH_LANE);
+        let _ = take(inout values, scope, LOW_LANE);
+    } else {
+        let _ = take(inout values, scope, unpacked(kind));
+    }
+}
+
+fn validate_array(
+    in bytes: Slice[u8],
+    inout c: Cursor,
+    in module: Module,
+    scope: Frame,
+    inout values: ChunkSeq[u8],
+    inout inst.{arg, height, end, carry}: Instruction
+) eff [Fail[u64]] {
+    let sub = inst.arg;
+    let sig = type_at(in module.types.as_slice(), index(in bytes, inout c));
+    require(sig.result == ARRAY_TYPE);
+    let target = indexed_heap(sig);
+    let kind = field_type(sig, 0, in module.type_values.as_slice(), sub >= ARRAY_SET);
+    inst.end = widen_u64(kind);
+    if sub == ARRAY_NEW_DATA || sub == ARRAY_INIT_DATA {
+        inst.height = index(in bytes, inout c);
+        require(!ref_kind(kind) && module.counted && inst.height < module.segments.len());
+    } else if sub == ARRAY_NEW_ELEM || sub == ARRAY_INIT_ELEM {
+        inst.height = index(in bytes, inout c);
+        let segment = match module.element_segments.try_get(inst.height) {
+            Option::Some(s) => s,
+            Option::None => return Fail::raise(INVALID),
+        };
+        require(ref_kind(kind) && subtype(segment.kind, kind));
+    }
+    if sub <= ARRAY_NEW_ELEM {
+        if sub == ARRAY_NEW_FIXED {
+            inst.carry = index(in bytes, inout c);
+            require(inst.carry <= MAX_ARRAY_LENGTH);
+            for i in 0..inst.carry {
+                take_element(inout values, scope, kind);
+            }
+        } else {
+            let _ = take(inout values, scope, I32);
+            if sub == ARRAY_NEW {
+                take_element(inout values, scope, kind);
+            } else if sub == ARRAY_NEW_DEFAULT {
+                require(!ref_kind(kind) || non_null(kind) != kind);
+            } else {
+                let _ = take(inout values, scope, I32);
+            }
+        }
+        values.push(non_null(target));
+        return;
+    }
+    if sub >= ARRAY_FILL {
+        let _ = take(inout values, scope, I32);
+    }
+    if sub == ARRAY_SET || sub == ARRAY_FILL {
+        take_element(inout values, scope, kind);
+    } else if sub == ARRAY_COPY {
+        let source = type_at(in module.types.as_slice(), index(in bytes, inout c));
+        require(source.result == ARRAY_TYPE);
+        require(subtype(field_type(source, 0, in module.type_values.as_slice(), false), kind));
+        let _ = take(inout values, scope, I32);
+        let _ = take(inout values, scope, indexed_heap(source));
+    } else if sub == ARRAY_INIT_DATA || sub == ARRAY_INIT_ELEM {
+        let _ = take(inout values, scope, I32);
+    }
+    let _ = take(inout values, scope, I32);
+    let _ = take(inout values, scope, target);
+    if sub >= ARRAY_GET && sub <= ARRAY_GET_U {
+        require((sub == ARRAY_GET) == (kind == unpacked(kind)));
+        if kind == V128 {
+            values.push(LOW_LANE);
+            values.push(HIGH_LANE);
+        } else {
+            values.push(unpacked(kind));
+        }
+    }
+}
+
 fn validate_function(
     in bytes: Slice[u8],
     in module: Module,
@@ -886,6 +975,7 @@ fn validate_function(
                 state.values.push(non_null(indexed_heap(sig)));
             } else if sub >= STRUCT_GET && sub <= STRUCT_SET {
                 let sig = type_at(in module.types.as_slice(), index(in bytes, inout c));
+                require(sig.result == STRUCT_TYPE);
                 inst.height = index(in bytes, inout c);
                 let kind = field_type(
                     sig,
@@ -902,11 +992,8 @@ fn validate_function(
                     require((sub == STRUCT_GET) == (unpacked(kind) == kind));
                     state.values.push(unpacked(kind));
                 }
-            } else if sub == ARRAY_NEW_DEFAULT {
-                let sig = type_at(in module.types.as_slice(), index(in bytes, inout c));
-                require(sig.result == ARRAY_TYPE);
-                let _ = take(inout state.values, scope, I32);
-                state.values.push(non_null(ARRAYREF));
+            } else if sub >= ARRAY_NEW && sub <= ARRAY_INIT_ELEM && sub != ARRAY_LEN {
+                validate_array(in bytes, inout c, in module, scope, inout state.values, inout inst);
             } else if sub == I31_GET_S || sub == I31_GET_U {
                 let _ = take(inout state.values, scope, I31REF);
                 state.values.push(I32);
@@ -1045,6 +1132,12 @@ fn validate_function(
                 inst.arg = bytes.try_read_u64_le(c.pos).unwrap_or(0);
                 inst.end = bytes.try_read_u64_le(c.pos +% LANE_BYTES).unwrap_or(0);
                 c.pos = c.pos +% VECTOR_BYTES;
+            } else if sub == I32X4_EXTRACT_LANE {
+                inst.arg = widen_u64(read(in bytes, inout c));
+                require(inst.arg < WORD_LANES);
+                let _ = take(inout state.values, scope, HIGH_LANE);
+                let _ = take(inout state.values, scope, LOW_LANE);
+                state.values.push(I32);
             } else if sub == V128_LOAD || sub == V128_STORE {
                 require(module.memory && index(in bytes, inout c) <= LOG2_VECTOR);
                 inst.arg = index(in bytes, inout c);
@@ -1061,7 +1154,7 @@ fn validate_function(
                     let _ = take(inout state.values, scope, LOW_LANE);
                 }
             }
-            if sub != V128_STORE {
+            if sub != V128_STORE && sub != I32X4_EXTRACT_LANE {
                 state.values.push(LOW_LANE);
                 state.values.push(HIGH_LANE);
             }

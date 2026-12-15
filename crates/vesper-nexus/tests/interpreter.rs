@@ -854,6 +854,10 @@ fn recursive_group_members_keep_their_declared_form() {
         "(module (type (struct)) (func ref.null 0 call_ref 0))",
         "(module (type (struct)) (table 1 funcref) (func i32.const 0 call_indirect (type 0)))",
         "(module (type (struct)) (global (ref null 0) (ref.null func)))",
+        "(module (type (array i32)) (func ref.null 0 struct.get 0 0 drop))",
+        "(module (type (array i32)) (func (type 0)))",
+        "(module (type (array (ref i31))) (func i32.const 0 array.new_default 0 drop))",
+        "(module (type (array (mut i8))) (type (array i16)) (func unreachable array.copy 0 1))",
     ] {
         let bytes = wat::parse_str(text).unwrap();
         assert!(Module::validate(&engine, &bytes).is_err(), "{text}");
@@ -1234,6 +1238,8 @@ const REF_NULL: &str = "ref.null";
 const REF_FUNC: &str = "ref.func";
 const REF_I31: &str = "ref.i31";
 const REF_STRUCT: &str = "ref.struct";
+const REF_ARRAY: &str = "ref.array";
+const REF_EQ: &str = "ref.eq";
 const MALFORMED: &str = "assert_malformed";
 const RETURN: &str = "assert_return";
 const TRAP: &str = "assert_trap";
@@ -1494,11 +1500,16 @@ fn check_value(
         .unwrap()
         .strip_suffix(')')
         .unwrap();
-    if literal == REF_STRUCT {
+    if matches!(literal, REF_STRUCT | REF_ARRAY | REF_EQ) {
         let Val::AnyRef(Some(r)) = output else {
             panic!("{line}")
         };
-        assert!(r.is_struct(store).unwrap(), "{line}");
+        let matches = match literal {
+            REF_STRUCT => r.is_struct(store),
+            REF_ARRAY => r.is_array(store),
+            _ => r.is_eqref(store),
+        };
+        assert!(matches.unwrap(), "{line}");
         assert_ne!(actual, 0, "{line}");
         return;
     }
@@ -1837,6 +1848,8 @@ impl<'a> ScriptModule<'a> {
         const NULL_VALUE: &str = "\"null reference\"";
         const NULL_I31: &str = "\"null i31 reference\"";
         const NULL_STRUCT: &str = "\"null structure reference\"";
+        const NULL_ARRAY: &str = "\"null array reference\"";
+        const ARRAY_ACCESS: &str = "\"out of bounds array access\"";
         const CAST_FAILURE: &str = "\"cast failure\"";
         // The tail-call scripts exercise over a million guest activations.
         const SCRIPT_BUDGET: u64 = 16_000_000;
@@ -1955,6 +1968,8 @@ impl<'a> ScriptModule<'a> {
                 INTEGER_OVERFLOW => (OVERFLOW, Trap::IntegerOverflow),
                 CALL_STACK => (STACK_OVERFLOW, Trap::StackOverflow),
                 ACCESS => (BOUNDS, Trap::MemoryOutOfBounds),
+                NULL_ARRAY => (NULL_REFERENCE, Trap::NullReference),
+                ARRAY_ACCESS => (ARRAY_BOUNDS, Trap::ArrayOutOfBounds),
                 INVALID_INTEGER => (BAD_CONVERSION, Trap::BadConversionToInteger),
                 UNREACHABLE_CODE => (UNREACHABLE, Trap::UnreachableCodeReached),
                 UNDEFINED_ELEMENT | TABLE_ACCESS => (TABLE_BOUNDS, Trap::TableOutOfBounds),
@@ -3187,6 +3202,20 @@ fn upstream_gc() {
 
 #[test]
 #[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
+fn upstream_gc_arrays() {
+    run_scripts(&[
+        ("gc/array.wast", 7, 41, 6, 1),
+        ("gc/array_copy.wast", 2, 38, 4, 0),
+        ("gc/array_fill.wast", 1, 26, 3, 0),
+        ("gc/array_init_data.wast", 3, 43, 2, 0),
+        ("gc/array_init_elem.wast", 3, 30, 3, 0),
+        ("gc/array_new_data.wast", 6, 24, 0, 0),
+        ("gc/array_new_elem.wast", 5, 19, 0, 0),
+    ]);
+}
+
+#[test]
+#[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
 fn upstream_exceptions() {
     run_scripts(&[
         ("exceptions/tag.wast", 6, 4, 2, 0),
@@ -3274,6 +3303,47 @@ fn allocations_keep_table_global_and_local_roots_across_collections() {
     ] {
         module.action(&mut literals, RETURN, action);
     }
+}
+
+#[test]
+fn nested_arrays_retain_aliases_and_failed_copies_preserve_destinations() {
+    const SOURCE: &str = r#"module
+        (type $leaf (array (mut i8)))
+        (type $tree (array (mut (ref null $leaf))))
+        (global $root (mut (ref null $tree)) (ref.null $tree))
+        (func (export "setup") (param $count i32)
+            (global.set $root
+                (array.new_fixed $tree 3
+                    (array.new_fixed $leaf 1 (i32.const 123))
+                    (array.new_fixed $leaf 1 (i32.const 42))
+                    (ref.null $leaf)))
+            (array.copy $tree $tree (global.get $root) (i32.const 1)
+                (global.get $root) (i32.const 0) (i32.const 2))
+            (loop $again
+                (drop (array.new_default $leaf (i32.const 1)))
+                (br_if $again (local.tee $count (i32.sub (local.get $count) (i32.const 1)))))
+            (array.set $leaf (array.get $tree (global.get $root) (i32.const 1))
+                (i32.const 0) (i32.const -1))
+            (array.copy $tree $tree (global.get $root) (i32.const 0)
+                (global.get $root) (i32.const 2) (i32.const 2)))
+        (func (export "read") (result i32 i32)
+            (array.get_u $leaf (array.get $tree (global.get $root) (i32.const 0)) (i32.const 0))
+            (array.get_s $leaf (array.get $tree (global.get $root) (i32.const 2)) (i32.const 0))))"#;
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    let mut module = ScriptModule::new(&literals.engine, SOURCE, false);
+    module.action(
+        &mut literals,
+        TRAP,
+        r#"(invoke "setup" (i32.const 10000)) "out of bounds array access")"#,
+    );
+    module.action(
+        &mut literals,
+        RETURN,
+        r#"(invoke "read") (i32.const 255) (i32.const 42))"#,
+    );
 }
 
 #[test]
