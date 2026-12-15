@@ -2,6 +2,27 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 Linux first switch (#7802)
+
+**Owner review requested** for the matrix and tracker. The first-frame
+checks read the non-Windows initializer and both cfg branches. They
+interpret the array and stores in an aligned word memory. They assume
+valid initial caller placement and accessible stack storage, as well as
+the ABI layout, start address and initial floating-point images. They
+reach the start routine. They do not verify that routine or all possible
+callers. Item 20 remains open.
+
+- `cargo +1.100.0 test -j 2 --locked -p vesper-fiber-abi --test round_trip -- --test-threads=1 --nocapture`
+  passed all 17 cases on Linux x86-64 including the minimum-size stack
+  with canaries on both sides of the written range.
+- `aspect ci tests logos-sweep` and `aspect manuscript test` passed.
+  The focused StateExports extraction with CLI `2e5c6de5b` executed the
+  five AArch64 exports under QEMU, matched both linked Linux switch
+  symbols, and passed kernel dependency checks. Native replay checked
+  48 roots and 2,482 constants using only the three permitted axioms
+  before the frame size expressions were factored. Regenerate with
+  `aspect manuscript chapter-one` and the five inputs below.
+
 ## Chapter 1 scheduler answers and exit decisions (#7802)
 
 **Owner review requested** for the matrix and tracker. Repeating the
