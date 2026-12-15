@@ -10,6 +10,7 @@
 //! | AES-128/256-GCM, ChaCha20-Poly1305 | RustCrypto `aes-gcm`, `chacha20poly1305` |
 //! | AES block, ChaCha20 block (QUIC header protection) | RustCrypto `aes`, `chacha20` |
 //! | SHA-256/384/512, HMAC, HKDF | RustCrypto `sha2`, `hmac`, `hkdf` |
+//! | Ephemeral ECDH P-256/P-384 | `ring` |
 //! | X25519 | `x25519-dalek` |
 //! | Ed25519 (strict verification) | `ed25519-dalek` |
 //! | ML-KEM-768 (FIPS 203) | Cryspen `libcrux-ml-kem` (portable, AVX2, NEON) |
@@ -178,15 +179,17 @@ enum HandleKind {
     Block,
     Hash,
     Pages,
+    Ecdh,
 }
 
 /// The number of [`HandleKind`]s.
-const HANDLE_KINDS: usize = HandleKind::Pages as usize + 1;
+const HANDLE_KINDS: usize = HandleKind::Ecdh as usize + 1;
+const CORE_HANDLES: usize = HandleKind::Pages as usize + 1;
 
 static LIVE: [AtomicI64; HANDLE_KINDS] = [const { AtomicI64::new(0) }; HANDLE_KINDS];
 
 /// Live `(Aead, Block, Hash, Pages)` handles, for leak tests.
-pub fn live_handles() -> [i64; HANDLE_KINDS] {
+pub fn live_handles() -> [i64; CORE_HANDLES] {
     [
         HandleKind::Aead,
         HandleKind::Block,
@@ -194,6 +197,11 @@ pub fn live_handles() -> [i64; HANDLE_KINDS] {
         HandleKind::Pages,
     ]
     .map(|kind| LIVE[kind as usize].load(Ordering::SeqCst))
+}
+
+/// Outstanding ephemeral ECDH keys. Keep the original counters stable.
+pub fn live_ecdh_handles() -> i64 {
+    LIVE[HandleKind::Ecdh as usize].load(Ordering::SeqCst)
 }
 
 fn born<T>(kind: HandleKind, value: T) -> *mut T {
@@ -768,6 +776,88 @@ pub unsafe extern "C" fn vcr_chacha20_block(
 }
 
 // ---------------------------------------------------------------------------
+// Ephemeral ECDH. ring owns the private key until the caller completes
+// or abandons the agreement. No private scalar crosses the ABI.
+pub mod ecdh {
+    pub const P256: u32 = 1;
+    pub const P384: u32 = 2;
+    pub(super) const P256_BYTES: usize = 32;
+    pub(super) const P384_BYTES: usize = 48;
+}
+
+pub struct Ecdh(ring::agreement::EphemeralPrivateKey);
+
+/// Creates one ephemeral key and writes its uncompressed SEC1 public
+/// point. Returns null without writing on an unsupported curve or error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vcr_ecdh_new(group: u32, public: *mut u8, len: usize) -> *mut Ecdh {
+    use ring::agreement::{ECDH_P256, ECDH_P384, EphemeralPrivateKey};
+    let alg = match group {
+        ecdh::P256 => &ECDH_P256,
+        ecdh::P384 => &ECDH_P384,
+        _ => return std::ptr::null_mut(),
+    };
+    // SAFETY: the caller provides an exclusive output slice.
+    let public = unsafe { slice_mut(public, len) };
+    catch_unwind(AssertUnwindSafe(|| {
+        let key = EphemeralPrivateKey::generate(alg, &ring::rand::SystemRandom::new()).ok()?;
+        let point = key.compute_public_key().ok()?;
+        if point.as_ref().len() != public.len() {
+            return None;
+        }
+        public.copy_from_slice(point.as_ref());
+        Some(born(HandleKind::Ecdh, Ecdh(key)))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Consumes the key even on error. The caller supplies a SEC1 point and
+/// an exact-width output buffer for the shared secret.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vcr_ecdh_agree(
+    key: *mut Ecdh,
+    peer: *const u8,
+    peer_len: usize,
+    out: *mut u8,
+    out_len: usize,
+) -> u32 {
+    use ring::agreement::{UnparsedPublicKey, agree_ephemeral};
+    if key.is_null() {
+        return FAILED;
+    }
+    // SAFETY: the sink import transfers this live handle exactly once.
+    let Ecdh(private) = *unsafe { Box::from_raw(key) };
+    LIVE[HandleKind::Ecdh as usize].fetch_sub(1, Ordering::SeqCst);
+    // SAFETY: the input and exclusive output follow the .vsys contract.
+    let (peer, out) = unsafe { (slice(peer, peer_len), slice_mut(out, out_len)) };
+    guard(|| {
+        let expected = if private.algorithm() == &ring::agreement::ECDH_P256 {
+            ecdh::P256_BYTES
+        } else {
+            ecdh::P384_BYTES
+        };
+        if out.len() != expected {
+            return LENGTH;
+        }
+        let point = UnparsedPublicKey::new(private.algorithm(), peer);
+        agree_ephemeral(private, &point, |shared| {
+            out.copy_from_slice(shared);
+            OK
+        })
+        .unwrap_or(AUTH)
+    })
+}
+
+/// Abandons an unused key.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vcr_ecdh_free(key: *mut Ecdh) {
+    // SAFETY: a null or unconsumed handle from vcr_ecdh_new.
+    unsafe { die(HandleKind::Ecdh, key) }
+}
+
+// ---------------------------------------------------------------------------
 // X25519 (RFC 7748).
 
 /// `out = X25519(scalar, point)`. Returns [`AUTH`] (and writes nothing)
@@ -1309,6 +1399,9 @@ pub fn symbols() -> Vec<(&'static str, *const u8)> {
         ("vcr_aes_free", vcr_aes_free as *const u8),
         ("vcr_aes_encrypt_block", vcr_aes_encrypt_block as *const u8),
         ("vcr_chacha20_block", vcr_chacha20_block as *const u8),
+        ("vcr_ecdh_new", vcr_ecdh_new as *const u8),
+        ("vcr_ecdh_agree", vcr_ecdh_agree as *const u8),
+        ("vcr_ecdh_free", vcr_ecdh_free as *const u8),
         ("vcr_x25519", vcr_x25519 as *const u8),
         ("vcr_x25519_base", vcr_x25519_base as *const u8),
         ("vcr_ed25519_public", vcr_ed25519_public as *const u8),
