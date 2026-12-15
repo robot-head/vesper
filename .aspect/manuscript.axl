@@ -363,6 +363,7 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/ArenaPlanned.lean",
         "packages/vesper-egraph/proofs/ArenaPacket.lean",
         "packages/vesper-egraph/proofs/ArenaProducer.lean",
+        "packages/vesper-egraph/proofs/ArenaRecords.lean",
     ],
     _SESSION_PROOFS: [
         "packages/vesper-egraph/proofs/ArenaSession.lean",
@@ -4101,6 +4102,7 @@ def _resume_part(source, first, last):
     return (first + parts[1].partition(last)[0]).rstrip()
 
 _SCALAR_PRODUCER = "packages/vesper-codegen-scalar/src/lib.ves"
+_RECORD_PROGRAM = "packages/vesper-place-ir/src/lib.ves"
 _SCALAR_BODY = "packages/vesper-codegen-scalar/src/body.ves"
 _SESSION_NATIVE = "packages/vesper-native-lib/src/session.ves"
 _PRODUCER_TAGS = [
@@ -4128,6 +4130,39 @@ def _copy_wiring(body):
     _require("""if kind == INST_PLANNED {
             append_planned(in self.plan, planned, inout o);
         }""" in _resume_part(body, "fn body_inst(", "\n    }"), "Changed plan transfer")
+
+def _record_wiring(body):
+    _require("""let first = self.program.block(f.b0).i0;
+        let record = plan_records(
+            in self.program,
+            in self.plan,
+            f.b0,
+            first,
+            u64_at(in self.plan_from, fi),
+            u64_at(in self.plan_to, fi)
+        );""" in _resume_part(body, "pub fn body_blocks(", "\n    }") and
+             """let (off, planned) = plan_offset(in record, first, x);
+        let call = at(in slots.calls, off);""" in _resume_part(body, "fn body_emit(", "\n    }"),
+             "Changed plan indexing or lookup")
+
+def _record_text(body, util, ir, codes):
+    _record_wiring(body)
+    for before, after in [
+        ("u64_at(in self.plan_to, fi)", "u64_at(in self.plan_from, fi)"),
+        ("plan_offset(in record, first, x)", "plan_offset(in record, x, first)"),
+    ]:
+        error, _ = catch(_record_wiring, body.replace(before, after))
+        _require(error, "Accepted changed plan index wiring")
+    return "\n".join([
+        _resume_part(codes, "pub enum Term: _ {", "// Pattern kinds."),
+        _resume_part(ir, "pub copy struct FnRow {", "impl Program {"),
+        "impl Program {",
+        _resume_part(ir, "    pub fn block(in self,", "    pub fn inst(in self,"),
+        "}",
+        _resume_part(util, "pub fn inc(", "pub fn add("),
+        _resume_part(body, "fn grow(inout s:", "pub fn grow_set("),
+        _resume_part(body, "fn at(in s:", "// One function's header"),
+    ])
 
 def _producer_text(source, util, body):
     _copy_wiring(body)
@@ -4935,6 +4970,7 @@ _SESSION_TOTAL = [
 ]
 
 _RESUME_ENTRIES = {
+    "Records": "plan_records",
     "Copy": "append_planned",
     "S": "continuation_slot",
     "V": "resume_values",
@@ -4973,6 +5009,11 @@ def _resume_label(key):
     return name if key == prefix else "$block_" + name + "_" + key[len(prefix):]
 
 _RESUME_REGIONS = [
+    ("Records1", "Records1", [
+        ("Records2", ""), ("Records3", "Records2"), ("Records5", "Records1"), ("Records4", "Records5"),
+        ("Records1", "Records3 Records4"),
+    ]),
+    ("Records", "Records1", [("Records0", "Records1"), ("Records", "Records0")]),
     ("Copy1", "Copy1", [("Copy4", "Copy1"), ("Copy2", "Copy4"), ("Copy3", ""), ("Copy1", "Copy2 Copy3")]),
     ("Copy", "Copy1", [("Copy0", "Copy1"), ("Copy", "Copy0")]),
     ("S1", "S1", [
@@ -5138,6 +5179,7 @@ _RESUME_FUSED.update({
 })
 _RESUME_FUSED.update({_resume_label(tag + "0"): _PLAN_ENTRIES[tag] for tag in _PLAN_WRAPPERS})
 _PRODUCER_TOTAL = ["const$PRODUCER_" + tag for tag in _PRODUCER_TAGS] + [
+    "const$PLAN_INST_INDEX", "inc", "at", "grow", "set", "plan_offset", "program_new", "Program::block",
     "const$PLAN_RECORD_WORDS", "const$PLAN_REQUEST_START", "const$PLAN_REQUEST_END", "u64_at",
     "Ops::is_comparison", "Ops::plan_cc", "Ops::word_request", "Ops::plan_word", "add", "append_record",
 ]
@@ -5187,13 +5229,15 @@ def _resume_equations(executable):
 def _resume_module(report, executable):
     proof = _resume_report(report, executable)
     equations = _resume_equations(executable)
-    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3", "J9", "B8", "B34", "O6", "N13", "I10", "Q19", "K6", "G12", "M12", "U10", "W18", "j0", "k0", "Local0", "Machine2", "Read11", "Use0", "Planned10", "Planned13", "Operand0", "Coerce0", "Packet0", "Copy4"]:
+    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3", "J9", "B8", "B34", "O6", "N13", "I10", "Q19", "K6", "G12", "M12", "U10", "W18", "j0", "k0", "Local0", "Machine2", "Read11", "Use0", "Planned10", "Planned13", "Operand0", "Coerce0", "Packet0", "Copy4", "Records5"]:
         bad = executable.replace("«" + _resume_label(key) + "»", "«altered»")
         error, _ = catch(_resume_equations, bad)
         _require(error, "Accepted changed continuation blocks")
     for bad in [
         report.replace("«" + _resume_label("S1") + _ARENA_FUEL + "»", "«altered»"),
         report.replace(_RESUME_ENTRIES["D"] + ": fuel", "missing"),
+        report.replace("plan_records: fuel", "plan_records: total"),
+        report.replace("Program::block: total", "Program::block: partial"),
         report.replace("append_planned: fuel", "append_planned: partial"),
         report.replace("Ops::plan_word: total", "Ops::plan_word: partial"),
         report.replace("const$PRODUCER_CC_SLE: total", "const$PRODUCER_CC_SLE: partial"),
@@ -5260,6 +5304,32 @@ def _producer_probe(source):
         for entry in cases
     ]
     return """
+fn record_probe() -> bool {
+    let mut p = program_new();
+    p.blocks.push(BlockRow { ha: 0, hn: 0, i0: 1, ic: 20, term: 0, ta: 0, tn: 0 });
+    p.blocks.push(BlockRow { ha: 0, hn: 0, i0: 100, ic: 8, term: 0, ta: 0, tn: 0 });
+    p.blocks.push(BlockRow { ha: 0, hn: 0, i0: 120, ic: 4, term: 0, ta: 0, tn: 0 });
+    let mut rows = ChunkSeq::new[u64]();
+    append_record(inout rows, 7, 0, 2, 5, 1, 0);
+    append_record(inout rows, 7, 1, 1, 4, 8, 0);
+    let first = plan_records(in p, in rows, 1, 100, 0, rows.len());
+    let (lo, initial) = plan_offset(in first, 100, 102);
+    let (hi, second) = plan_offset(in first, 100, 121);
+    let (_, missing) = plan_offset(in first, 100, 106);
+    let (_, past) = plan_offset(in first, 100, 122);
+    if lo != 2 || initial != 0 || hi != 21 || second != 6 || missing != NONE64 || past != NONE64 {
+        return false;
+    }
+    append_record(inout rows, 7, 0, 2, 5, 2, 0);
+    let updated = plan_records(in p, in rows, 1, 100, 0, rows.len());
+    let (_, newer) = plan_offset(in updated, 100, 102);
+    let (_, kept) = plan_offset(in updated, 100, 121);
+    let later = plan_records(in p, in rows, 1, 100, 12, rows.len());
+    let (_, absent) = plan_offset(in later, 100, 121);
+    let empty = plan_records(in p, in rows, 1, 100, 6, 6);
+    newer == 12 && kept == 6 && absent == NONE64 && empty.len() == 0
+}
+
 fn record_matches(in ops: Ops, op: u32, unsigned: bool, code: u64, arg: u64) -> bool {
     let mut plan = ChunkSeq::new[u64]();
     plan.push(42);
@@ -5286,6 +5356,7 @@ fn producer_probe() -> bool {
 _RESUME_MAIN = """
 fn main() -> u64 {
     if !producer_probe() { return 114; }
+    if !record_probe() { return 118; }
     let mut names = ChunkSeq::new[u64]();
     let mut params = ChunkSeq::new[u64]();
     if continuation_slot(in names, in params, 0, 1) != NONE64 { return 1; }
@@ -5888,6 +5959,9 @@ def _resume_extraction(ctx, root, artifacts, tool, prefix):
     planner = ctx.std.fs.read_to_string(root + "/" + _SCALAR_PRODUCER)
     util = ctx.std.fs.read_to_string(root + "/" + _CHECK_UTIL)
     table = ctx.std.fs.read_to_string(root + "/" + _SCALAR_BODY)
+    ir = ctx.std.fs.read_to_string(root + "/" + _RECORD_PROGRAM)
+    tags = ctx.std.fs.read_to_string(root + "/" + _PLACE_CODES)
+    source += "\n" + _record_text(table, util, ir, tags)
     source += "\n" + _producer_text(planner, util, table)
     _resume_controls(ctx, artifacts, tool, prefix, source, builder, ssa, func)
     ctx.std.fs.write(artifacts + "/" + _RESUME_SOURCE, source)
@@ -8508,6 +8582,11 @@ _RESOLVER_FUEL_DEPS = [
     if name not in _RESUME_FUSED
 ]
 _PLAN_LOOPS = [_resume_label(key) for _, _, blocks in _PLAN_REGIONS for key, _ in blocks]
+_RECORD_LOOPS = [_resume_label(tag) for tag in ["Records", "Records0", "Records1", "Records2", "Records3", "Records4", "Records5"]]
+_RECORD_FUEL_DEPS = [
+    _RESUME_EMITTED + name + (_ARENA_FUEL_BODY if name in [_resume_label("Records4"), _resume_label("Records5")] else _ARENA_FUEL)
+    for name in _RECORD_LOOPS
+] + [_RESUME_EMITTED + _resume_label("Records1") + _ARENA_FUEL_BODY]
 _COPY_LOOPS = [_resume_label(tag) for tag in ["Copy", "Copy0", "Copy1", "Copy2", "Copy3", "Copy4"]]
 _COPY_FUEL_DEPS = [
     _RESUME_EMITTED + name + (_ARENA_FUEL_BODY if name in [_resume_label("Copy2"), _resume_label("Copy4")] else _ARENA_FUEL)
@@ -8517,7 +8596,7 @@ _RESUME_FUEL_DEPS = [
     _RESUME_EMITTED + name + (_ARENA_FUEL_BODY if name in _RESUME_BACK_EDGES else _ARENA_FUEL)
     for name in _RESUME_LOOPS
     if name not in _SESSION_LOOPS and name not in _RESOLVER_LOOPS and name not in _PLAN_LOOPS and
-       name not in _COPY_LOOPS and
+       name not in _COPY_LOOPS and name not in _RECORD_LOOPS and
        name not in _RESUME_FUSED and name not in _PARAM_LOOPS and
        not any([name in block for block in _GUARD_LOOPS.values()])
 ]
@@ -8901,6 +8980,59 @@ _RESUME_DEPS = {
     _PLAN_EMISSION + "emit_guard": [
         _PLAN_EMISSION + "dispatch", _PLAN_EMISSION + "transfer_guard", _PLAN_EMISSION + "packet_guard",
         _TRANSFER + "GuardOp.test", _PLAN_EMISSION + "readComparison",
+    ],
+    _PLAN_EMISSION + "table_read": [
+        _RESUME_EMITTED + "at", _RESUME_EMITTED + "u64_at", _PLAN_EMISSION + "lookup",
+    ],
+    _PLAN_EMISSION + "grow_exact": [_RESUME_EMITTED + "grow", _RESUME_EMITTED + "$block_grow_1"],
+    _PLAN_EMISSION + "grow_keeps": [_PLAN_EMISSION + "lookup", _PLAN_EMISSION + "grow_exact"],
+    _PLAN_EMISSION + "write_slot": [
+        _RESUME_EMITTED + "set", _RESUME_EMITTED + "inc", _PLAN_EMISSION + "grow_keeps", _RESUME_EMITTED + "$block_set_0",
+    ],
+    _PLAN_EMISSION + "next_row": [_RESUME_EMITTED + "add"],
+    _PLAN_EMISSION + "index_loop": [
+        _RESUME_OPEN + "Records1", _PLAN_EMISSION + "indexRows", _PLAN_EMISSION + "next_row",
+        _PLAN_EMISSION + "putRow", _PLAN_EMISSION + "rowKey", _RESUME_EMITTED + "Program::block",
+        _RESUME_EMITTED + "set", _RESUME_EMITTED + "u64_at",
+    ],
+    _PLAN_EMISSION + "records_exact": [
+        _RESUME_OPEN + "Records", _PLAN_EMISSION + "recordAt", _PLAN_EMISSION + "index_loop",
+    ] + _RECORD_FUEL_DEPS,
+    _PLAN_EMISSION + "record_bound": [_PLAN_EMISSION + "write_slot", _PLAN_EMISSION + "indexRows"],
+    _PLAN_EMISSION + "untouched": [_PLAN_EMISSION + "write_slot", _PLAN_EMISSION + "Absent"],
+    _PLAN_EMISSION + "last_record": [
+        _PLAN_EMISSION + "untouched", _PLAN_EMISSION + "write_slot", _PLAN_EMISSION + "next_row",
+    ],
+    _PLAN_EMISSION + "offset_exact": [_PLAN_EMISSION + "table_read", _RESUME_EMITTED + "plan_offset"],
+    _PLAN_EMISSION + "locate_record": [
+        _PLAN_EMISSION + "records_exact", _PLAN_EMISSION + "record_bound", _PLAN_EMISSION + "offset_exact",
+        _PLAN_EMISSION + "locate", _PLAN_EMISSION + "locationFuel",
+    ],
+    _PLAN_EMISSION + "locate_miss": [_PLAN_EMISSION + "locate_record", _PLAN_EMISSION + "untouched"],
+    _PLAN_EMISSION + "locate_hit": [_PLAN_EMISSION + "locate_record", _PLAN_EMISSION + "last_record"],
+    _PLAN_EMISSION + "stored_site": [_PLAN_EMISSION + "site", _RESUME_EMITTED + "u64_at"],
+    _PLAN_EMISSION + "record_key": [
+        _PLAN_EMISSION + "stored_site", _PLAN_EMISSION + "write_exact", _PLAN_EMISSION + "mapAt",
+        _PLAN_EMISSION + "targetInst", _RESUME_EMITTED + "Program::block",
+    ],
+    _PLAN_EMISSION + "Positioned.room": [
+        _PLAN_EMISSION + "Positioned.bounded", _PLAN_EMISSION + "Positioned.ordered",
+        _PLAN_EMISSION + "Positioned.valid", _PLAN_EMISSION + "targetBlock",
+    ],
+    _PLAN_EMISSION + "Positioned.fits": [_PLAN_EMISSION + "Positioned.complete"],
+    _PLAN_EMISSION + "selected_index": [
+        _PLAN_EMISSION + "locate_hit", _PLAN_EMISSION + "record_key", _PLAN_EMISSION + "Positioned.room",
+        _PLAN_EMISSION + "Positioned.fits", _PLAN_EMISSION + "Positioned.last", _PLAN_EMISSION + "Positioned.aligned",
+    ],
+    _PLAN_EMISSION + "indexed_dispatch": [
+        _PLAN_EMISSION + "selected_index", _PLAN_EMISSION + "indexed", _PLAN_EMISSION + "indexedFuel",
+        _PLAN_EMISSION + "execute", _PLAN_EMISSION + "reported",
+    ],
+    _PLAN_EMISSION + "indexed_word": [
+        _PLAN_EMISSION + "indexed_dispatch", _PLAN_EMISSION + "producer_word", _PLAN_EMISSION + "emit_word",
+    ],
+    _PLAN_EMISSION + "indexed_guard": [
+        _PLAN_EMISSION + "indexed_dispatch", _PLAN_EMISSION + "producer_guard", _PLAN_EMISSION + "emit_guard",
     ],
     _PLAN_EMISSION + "zero_modulus": [_PLAN_EMISSION + "planned_word", _TRANSFER + "WordOp.value"],
     _TEMPORARY + "local_hit": [
@@ -15697,7 +15829,7 @@ def _bootstrap_evidence(ctx):
         if name == _ARENA_MODULE_NAME:
             sources = sources + [DYNAMIC_DRIVER, ARENA_CLIF_SYNTAX, _AST_ROWS, _ARENA_STORAGE, _ARENA_INPUT, _ARENA_MATCH, _ARENA_SPECIALIZE, _INTERNER, _INDEX_ARENA, _LOOKUP_STRINGS, _FOLD_LOWER, _TOKEN_OPTION] + _TOKEN_SOURCES + LOOP_INPUTS + _PARSER_INPUTS + [_BRACKET_WORD_SOURCE]
             sources = sources + [_ARENA_SOLVER, _ARENA_EXTRACTOR, _SOLVER_SOURCE, _SOLVER_UTIL, _SESSION_CONTROL,
-                                 _SESSION_NATIVE, _SCALAR_PRODUCER, _SCALAR_BODY, _CHECK_UTIL] + SLICE_SOURCES + _RESUME_SOURCES
+                                 _SESSION_NATIVE, _SCALAR_PRODUCER, _SCALAR_BODY, _CHECK_UTIL, _RECORD_PROGRAM, _PLACE_CODES] + SLICE_SOURCES + _RESUME_SOURCES
         if spec.module == _BRACKET_MODULE:
             sources = sources + _BRACKET_INPUTS
         if spec.module == _LOOM_MODULE:

@@ -1,5 +1,26 @@
 # Manuscript publication checks
 
+## Chapter 1 scalar plan index (#7802)
+
+**Owner review requested** for the evidence matrix and both review records.
+The actual body emitter now calls `plan_records` and `plan_offset`. The
+focused continuation run with composed CLI
+`2fc389c5743d4180b761c70c57107d8cdaf5808d12c653bdab58795994f4810f`
+checked identical Lean and report output with and without optimization.
+The executable controls exercise nonzero block and instruction origins,
+offset zero, gaps, out-of-range keys and replacement. The focused kernel
+replay of `ArenaRecords.lean` checked 22 theorem roots, 21,036 constants
+and all 78 dependency checks. Only `propext`, `Quot.sound` and
+`Classical.choice` occurred. To repeat in the full pipeline, run
+`aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`.
+The updated CLI built with `bazel build //:cli_wasm //:vesper-port-builder.wasm`
+(SHA-256 `e04ad95188ae2a1203477c4ea744e9d23068147cb32ba269971f08c7d8e21779`).
+`vesper fmt --check packages/vesper-codegen-scalar/src/body.ves` passed.
+`vesper lint packages/vesper-codegen-scalar/src/body.ves --json` returned
+partial coverage, 100 diagnostics and zero remaining denials. The full
+pipeline on this revision, caller invariants and native code correspondence
+remain unverified.
+
 ## Chapter 1 session entry and record readback (#7802)
 
 **Owner review requested** for the matrix and review records.
