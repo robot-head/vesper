@@ -9,20 +9,19 @@
 
 /// The files of the port, in order.
 const PARTS: &[&str] = &[
-    "util",
-    "slot_plan",
-    "pvh",
-    "hotset",
-    "packed",
-    "vq",
-    "seccomp",
-    "guest_mem",
-    "block",
-    "net",
-    "vsock",
-    "vmgenid",
-    "mmio",
-    "fork",
+    "boot/src/lib",
+    "src/util",
+    "src/hotset",
+    "src/packed",
+    "src/vq",
+    "src/seccomp",
+    "src/guest_mem",
+    "src/block",
+    "src/net",
+    "src/vsock",
+    "src/vmgenid",
+    "src/mmio",
+    "src/fork",
 ];
 
 fn main() {
@@ -30,7 +29,7 @@ fn main() {
     {
         let mut source = String::new();
         for part in PARTS {
-            let path = format!("vesper/src/{part}.ves");
+            let path = format!("vesper/{part}.ves");
             println!("cargo:rerun-if-changed={path}");
             source.push_str(&std::fs::read_to_string(&path).expect("read a port file"));
             source.push('\n');
@@ -76,8 +75,8 @@ const DIVERGENT_EDITS: &[(&str, &str)] = &[
     ),
     // pvh: a segment may end one byte past the file.
     (
-        "        if add_overflows(offset, filesz) || wrapping_add(offset, filesz) > n {",
-        "        if add_overflows(offset, filesz) || wrapping_add(offset, filesz) > wrapping_add(n, 1) {",
+        "        if add_overflows(offset, filesz) || offset +% filesz > n {",
+        "        if add_overflows(offset, filesz) || offset +% filesz > n +% 1 {",
     ),
     // hotset: equal indices count as increasing.
     (
