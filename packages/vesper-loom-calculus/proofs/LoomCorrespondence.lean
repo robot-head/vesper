@@ -4521,4 +4521,1039 @@ theorem checked_snapshot {b : L} (ok : Declarations b) (space : roomForNodes b) 
 
 end
 
+section
+
+
+def compareLoop : Nat → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → L → UInt64
+  | 0 => fun _ _ _ _ _ _ _ => default
+  | f + 1 => openb1 (compareLoop f)
+
+def compareBytes (f : Nat) := openb (compareLoop f)
+def compareDiags (f : Nat) := opend (compareBytes f)
+
+abbrev byteLessCost : Nat := 3
+abbrev byteMoreCost : Nat := 5
+abbrev byteNextCost : Nat := 7
+abbrev byteStopCost : Nat := 2
+abbrev compareEntryCost : Nat := 2
+abbrev earlier : UInt64 := 0
+abbrev sameOrder : UInt64 := 1
+abbrev later : UInt64 := 2
+
+theorem compare_loop (i n al ao bl bo : UInt64) (l : L) :
+    ∃ v, Both (fun f => compareLoop f i n al ao bl bo l)
+      (fun f => «$block_bytes_ord_1$fuel» f i n al ao bl bo l) v := by
+  by_cases lt : i < n
+  · by_cases before : gb l (add ao i) < gb l (add bo i)
+    · refine ⟨earlier, ⟨1, fun f => ?_⟩, byteLessCost, fun f => ?_⟩
+      · rw [compareLoop]
+        simp only [openb1, decide_eq_true lt, decide_eq_true before]
+        rfl
+      · simp only [«$block_bytes_ord_1$fuel», «$block_bytes_ord_2$fuel», «$block_bytes_ord_4$fuel»,
+          decide_eq_true lt, decide_eq_true before]
+        rfl
+    by_cases after : gb l (add ao i) > gb l (add bo i)
+    · refine ⟨later, ⟨1, fun f => ?_⟩, byteMoreCost, fun f => ?_⟩
+      · rw [compareLoop]
+        simp only [openb1, decide_eq_true lt, decide_eq_false before, decide_eq_true after]
+        rfl
+      · simp only [«$block_bytes_ord_1$fuel», «$block_bytes_ord_2$fuel», «$block_bytes_ord_5$fuel»,
+          «$block_bytes_ord_6$fuel», «$block_bytes_ord_8$fuel», decide_eq_true lt,
+          decide_eq_false before, decide_eq_true after]
+        rfl
+    obtain ⟨v, ⟨k, run⟩, j, check⟩ := compare_loop (i + 1) n al ao bl bo l
+    refine ⟨v, ⟨k + 1, fun f => ?_⟩, j + byteNextCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, compareLoop]
+      simp only [openb1, decide_eq_true lt, decide_eq_false before, decide_eq_false after]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_bytes_ord_1$fuel», «$block_bytes_ord_2$fuel», «$block_bytes_ord_5$fuel»,
+        «$block_bytes_ord_6$fuel», «$block_bytes_ord_9$fuel», «$block_bytes_ord_10$fuel»,
+        «$block_bytes_ord_12$fuel», decide_eq_true lt, decide_eq_false before, decide_eq_false after]
+      exact check f
+  · refine ⟨ord al bl, ⟨1, fun f => ?_⟩, byteStopCost, fun f => ?_⟩
+    · rw [compareLoop]
+      simp only [openb1, decide_eq_false lt]
+      rfl
+    · simp only [«$block_bytes_ord_1$fuel», «$block_bytes_ord_3$fuel», decide_eq_false lt]
+      rfl
+termination_by n.toNat - i.toNat
+decreasing_by
+  rw [successor lt]
+  have : i.toNat < n.toNat := lt
+  omega
+
+theorem compare_bytes (l : L) (ao al bo bl : UInt64) :
+    ∃ v, Both (fun f => compareBytes f l ao al bo bl)
+      (fun f => «bytes_ord$fuel» f l ao al bo bl) v := by
+  obtain ⟨v, ⟨k, run⟩, j, check⟩ := compare_loop 0 (Vesper.min al bl) al ao bl bo l
+  refine ⟨v, ⟨k, fun f => ?_⟩, j + compareEntryCost, fun f => ?_⟩
+  · exact run f
+  · rw [← Nat.add_assoc]
+    simp only [«bytes_ord$fuel», «$block_bytes_ord_0$fuel»]
+    exact check f
+
+end
+
+section
+
+
+abbrev diagnosticCost : Nat := 8
+abbrev messageCost : Nat := 2
+
+theorem order_eq (a b : UInt64) (h : ord a b = sameOrder) : a = b := by
+  simp [ord, sameOrder] at h
+  split at h <;> try contradiction
+  split at h <;> try contradiction
+  have n : ¬ a.toNat < b.toNat := ‹¬ a < b›
+  have m : ¬ b.toNat < a.toNat := ‹¬ b < a›
+  exact UInt64.toNat_inj.mp (by omega)
+
+theorem compare_diags (l : L) (s : Array Diag) (a b : UInt64) :
+    ∃ v, Both (fun f => compareDiags f l s a b)
+      (fun f => «diag_ord$fuel» f l s a b) v ∧
+      (v = sameOrder → (diag s a).code = (diag s b).code) := by
+  let x := diag s a
+  let y := diag s b
+  let code := ord x.code y.code
+  let pkg := ord (okey x.pkg) (okey y.pkg)
+  obtain ⟨src, hs⟩ := compare_bytes l x.so x.sl y.so y.sl
+  obtain ⟨msg, hm⟩ := compare_bytes l x.mo x.ml y.mo y.ml
+  obtain ⟨i, rs, cs⟩ := hs.bound
+  obtain ⟨j, rm, cm⟩ := hm.bound
+  let k := i + j
+  refine ⟨if code != sameOrder then code else if pkg != sameOrder then pkg else
+    if src != sameOrder then src else msg, ⟨⟨k, fun f => ?_⟩, k + diagnosticCost, fun f => ?_⟩, ?_⟩
+  · have r := rs (f + k) (by unfold k; omega)
+    have t := rm (f + k) (by unfold k; omega)
+    simp only [x, y, code, pkg, sameOrder, compareDiags, opend, r, t] at *
+    split <;> first | rfl | (split <;> first | rfl | (split <;> rfl))
+  · have r := cs (f + k + messageCost) (by unfold k messageCost; omega)
+    have t := cm (f + k) (by unfold k; omega)
+    rw [← Nat.add_assoc]
+    simp only [x, y] at r t
+    simp only [«diag_ord$fuel», «$block_diag_ord_0$fuel», «$block_diag_ord_1$fuel»,
+      «$block_diag_ord_2$fuel», «$block_diag_ord_3$fuel», «$block_diag_ord_5$fuel»,
+      «$block_diag_ord_6$fuel», «$block_diag_ord_7$fuel», «$block_diag_ord_9$fuel»,
+      «$block_diag_ord_10$fuel», «$block_diag_ord_11$fuel»,
+      Bind.bind, Option.bind, x, y, sameOrder, code, pkg, r, t]
+    split <;> first | rfl | (split <;> first | rfl | (split <;> rfl))
+  · split
+    · exact order_eq _ _
+    · rename_i h
+      exact fun _ => order_eq _ _ (by simpa using h)
+
+end
+
+section
+
+
+-- The generated dispatcher contains comparators for unrelated sorts.
+-- Quantify over their implementations to show the selected branch is independent.
+structure OtherOrders where
+  occurrence : L → UInt64 → UInt64 → UInt64
+  version : L → UInt64 → UInt64 → UInt64
+  upgrade : L → UInt64 → UInt64 → UInt64
+  strings : L → Unit × L
+
+abbrev diagnosticsKind : UInt64 := 3
+abbrev dispatchCost : Nat := 11
+abbrev dispatchReturnCost : Nat := 4
+
+def runBefore (other : OtherOrders) (f : Nat) :=
+  openc (openo other.occurrence other.version (compareDiags f) other.upgrade)
+
+theorem dispatch (other : OtherOrders) (l : L) (a b : UInt64) :
+    ∃ v, Both (fun f => runBefore other f l diagnosticsKind a b)
+      (fun f => «before$fuel» f l diagnosticsKind a b) v := by
+  obtain ⟨v, ⟨⟨k, r⟩, j, c⟩, _⟩ := compare_diags l l.diags a b
+  refine ⟨v == earlier, ⟨k, fun f => ?_⟩, j + dispatchCost, fun f => ?_⟩
+  · simp only [runBefore, openc, openo, r]
+    rfl
+  · have h := c (f + dispatchReturnCost)
+    rw [Nat.add_right_comm] at h
+    rw [← Nat.add_assoc]
+    simp only [«before$fuel», «order_of$fuel», «$block_order_of_0$fuel»,
+      «$block_order_of_2$fuel», «$block_order_of_5$fuel», «$block_order_of_16$fuel»,
+      «$block_order_of_22$fuel», «$block_order_of_24$fuel», «$block_order_of_17$fuel»,
+      «$block_order_of_6$fuel», «$block_order_of_3$fuel», h,
+      Bind.bind, Option.bind]
+    rfl
+
+end
+
+section
+
+
+mutual
+  def passLoop (other : OtherOrders) : Nat → UInt64 → UInt64 → UInt64 → L → Unit × L
+    | 0 => fun _ _ _ _ => default
+    | f + 1 => opens5 (segmentLoop other f)
+
+  def segmentLoop (other : OtherOrders) : Nat → UInt64 → UInt64 → UInt64 → UInt64 → L → Unit × L
+    | 0 => fun _ _ _ _ _ => default
+    | f + 1 => opens11 (passLoop other f) (mergeLoop other f)
+
+  def mergeLoop (other : OtherOrders) :
+      Nat → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → L → Unit × L
+    | 0 => fun _ _ _ _ _ _ _ _ => default
+    | f + 1 => opens17 (runBefore other f) (segmentLoop other f) (mergeLoop other f)
+end
+
+abbrev SortedRun (p : L → Prop) (run : Nat → Unit × L) (check : Nat → Option (Unit × L)) :=
+  ∃ out, p out ∧ Both run check ((), out)
+
+def segment (p : L → Prop) (o : OtherOrders) (n w i : UInt64) (l : L) :=
+  SortedRun p (fun f => segmentLoop o f n w i diagnosticsKind l)
+    (fun f => «$block_sort_11$fuel» f n w i diagnosticsKind l)
+
+def merged (p : L → Prop) (o : OtherOrders) (n w m h a b : UInt64) (l : L) :=
+  SortedRun p (fun f => mergeLoop o f n w m h a b diagnosticsKind l)
+    (fun f => «$block_sort_17$fuel» f n w m h a b diagnosticsKind l)
+
+def portion (s : Words) (a b : UInt64) := (s.toList.take b.toNat).drop a.toNat
+
+theorem portion_next (s : Words) (a b : UInt64) (lt : a < b) (fit : b.toNat ≤ s.size) :
+    portion s a b = sw s a :: portion s (inc a) b := by
+  have step : (inc a).toNat = a.toNat + 1 := successor lt
+  have before : a.toNat < b.toNat := lt
+  have read : a.toNat < s.size := Nat.lt_of_lt_of_le before fit
+  unfold portion
+  rw [step, List.drop_eq_getElem_cons (by simp only [List.length_take, Array.length_toList]; omega),
+    List.getElem_take, word_read, Array.getElem?_eq_getElem read]
+  rfl
+
+theorem portion_empty (s : Words) (a b : UInt64) (done : ¬ a < b) :
+    portion s a b = [] := by
+  have : ¬ a.toNat < b.toNat := done
+  rw [portion, List.drop_eq_nil_of_le (by rw [List.length_take]; omega)]
+
+theorem portion_complete (s : Words) (a b : UInt64) (le : a.toNat ≤ b.toNat) :
+    s.toList.take a.toNat ++ portion s a b = s.toList.take b.toNat := by
+  have h := List.take_append_drop a.toNat (s.toList.take b.toNat)
+  rw [List.take_take, Nat.min_eq_left le] at h
+  exact h
+
+def mergeContents (l : L) (m h a b : UInt64) :=
+  l.tmp.toList ++ (portion l.idx a m ++ portion l.idx b h)
+
+def emitIndex (l : L) (i : UInt64) := { l with tmp := l.tmp.push (sw l.idx i) }
+
+theorem emit_left (l : L) (m h a b : UInt64) (lt : a < m) (fit : m.toNat ≤ l.idx.size) :
+    mergeContents (emitIndex l a) m h (inc a) b = mergeContents l m h a b := by
+  simp only [mergeContents, emitIndex, Array.toList_push, portion_next l.idx a m lt fit,
+    List.append_assoc, List.nil_append, List.cons_append]
+
+theorem emit_right (l : L) (m h a b : UInt64) (lt : b < h) (fit : h.toNat ≤ l.idx.size) :
+    (mergeContents (emitIndex l b) m h a (inc b)).Perm (mergeContents l m h a b) := by
+  simp only [mergeContents, emitIndex, Array.toList_push, portion_next l.idx b h lt fit,
+    List.append_assoc, List.singleton_append]
+  exact List.Perm.append_left _ List.perm_middle.symm
+
+end
+
+section
+
+
+abbrev mergeCost : Nat := 7
+abbrev afterCompare : Nat := 4
+abbrev drainCost : Nat := 5
+abbrev mergedCost : Nat := 4
+
+theorem merge_compared (p : L → Prop) (o : OtherOrders) (n w m h a b : UInt64) (l : L)
+    (lt : a < m) (rt : b < h)
+    (left : merged p o n w m h (inc a) b (emitIndex l a))
+    (right : merged p o n w m h a (inc b) (emitIndex l b)) :
+    merged p o n w m h a b l := by
+  obtain ⟨takeB, hw⟩ := dispatch o l (sw l.idx b) (sw l.idx a)
+  obtain ⟨x, rx, cx⟩ := hw.bound
+  cases takeB
+  · obtain ⟨out, post, done⟩ := left
+    obtain ⟨y, ry, cy⟩ := done.bound
+    let k := x + y
+    refine ⟨out, post, ⟨k + 1, fun f => ?_⟩, k + mergeCost, fun f => ?_⟩
+    · have r := rx (f + k) (by unfold k; omega)
+      rw [← Nat.add_assoc, mergeLoop]
+      simp only [opens17, decide_eq_true lt, decide_eq_true rt, r]
+      exact ry (f + k) (by unfold k; omega)
+    · have r := cx (f + k + afterCompare) (by unfold k afterCompare; omega)
+      rw [← Nat.add_assoc]
+      simp only [«$block_sort_17$fuel», «$block_sort_19$fuel», «$block_sort_22$fuel»,
+        «$block_sort_26$fuel», «$block_sort_27$fuel», «$block_sort_24$fuel», «$block_sort_21$fuel»,
+        decide_eq_true lt, decide_eq_true rt, r, Bind.bind, Option.bind]
+      exact cy (f + k) (by unfold k; omega)
+  · obtain ⟨out, post, done⟩ := right
+    obtain ⟨y, ry, cy⟩ := done.bound
+    let k := x + y
+    refine ⟨out, post, ⟨k + 1, fun f => ?_⟩, k + mergeCost, fun f => ?_⟩
+    · have r := rx (f + k) (by unfold k; omega)
+      rw [← Nat.add_assoc, mergeLoop]
+      simp only [opens17, decide_eq_true lt, decide_eq_true rt, r]
+      exact ry (f + k) (by unfold k; omega)
+    · have r := cx (f + k + afterCompare) (by unfold k afterCompare; omega)
+      rw [← Nat.add_assoc]
+      simp only [«$block_sort_17$fuel», «$block_sort_19$fuel», «$block_sort_22$fuel»,
+        «$block_sort_25$fuel», «$block_sort_27$fuel», «$block_sort_24$fuel», «$block_sort_21$fuel»,
+        decide_eq_true lt, decide_eq_true rt, r, Bind.bind, Option.bind]
+      exact cy (f + k) (by unfold k; omega)
+
+theorem merge_loop (p : L → Prop) (o : OtherOrders) (n w m h a b : UInt64) (l : L)
+    (mf : m.toNat ≤ l.idx.size) (hf : h.toNat ≤ l.idx.size)
+    (next : ∀ t : Words, t.toList.Perm (mergeContents l m h a b) →
+      segment p o n w h { l with tmp := t }) :
+    merged p o n w m h a b l := by
+  by_cases lt : a < m
+  · have left := merge_loop p o n w m h (inc a) b (emitIndex l a) mf hf (by
+      rw [emit_left l m h a b lt mf]
+      exact next)
+    by_cases rt : b < h
+    · exact merge_compared p o n w m h a b l lt rt left
+        (merge_loop p o n w m h a (inc b) (emitIndex l b) mf hf fun t perm =>
+          next t (perm.trans (emit_right l m h a b rt hf)))
+    obtain ⟨out, post, ⟨k, run⟩, j, check⟩ := left
+    refine ⟨out, post, ⟨k + 1, fun f => ?_⟩, j + drainCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, mergeLoop]
+      simp only [opens17, decide_eq_true lt, decide_eq_false rt]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_sort_17$fuel», «$block_sort_19$fuel», «$block_sort_23$fuel»,
+        «$block_sort_24$fuel», «$block_sort_21$fuel», decide_eq_true lt, decide_eq_false rt]
+      exact check f
+  by_cases rt : b < h
+  · obtain ⟨out, post, ⟨k, run⟩, j, check⟩ :=
+      merge_loop p o n w m h a (inc b) (emitIndex l b) mf hf fun t perm =>
+        next t (perm.trans (emit_right l m h a b rt hf))
+    refine ⟨out, post, ⟨k + 1, fun f => ?_⟩, j + drainCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, mergeLoop]
+      simp only [opens17, decide_eq_false lt, decide_eq_true rt]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_sort_17$fuel», «$block_sort_20$fuel», «$block_sort_28$fuel»,
+        «$block_sort_30$fuel», «$block_sort_21$fuel», decide_eq_false lt, decide_eq_true rt]
+      exact check f
+  obtain ⟨out, post, ⟨k, run⟩, j, check⟩ := next l.tmp (by
+    simp only [mergeContents, portion_empty l.idx a m lt, portion_empty l.idx b h rt, List.append_nil]
+    exact .refl _)
+  refine ⟨out, post, ⟨k + 1, fun f => ?_⟩, j + mergedCost, fun f => ?_⟩
+  · rw [← Nat.add_assoc, mergeLoop]
+    simp only [opens17, decide_eq_false lt, decide_eq_false rt]
+    exact run f
+  · rw [← Nat.add_assoc]
+    simp only [«$block_sort_17$fuel», «$block_sort_20$fuel», «$block_sort_29$fuel»,
+      «$block_sort_18$fuel», decide_eq_false lt, decide_eq_false rt]
+    exact check f
+termination_by (m.toNat - a.toNat) + (h.toNat - b.toNat)
+decreasing_by
+  all_goals
+    first
+    | have step : (inc a).toNat = a.toNat + 1 := successor lt
+      have : a.toNat < m.toNat := lt
+      omega
+    | have step : (inc b).toNat = b.toNat + 1 := successor rt
+      have : b.toNat < h.toNat := rt
+      omega
+
+end
+
+section
+
+
+abbrev mergeArity : UInt64 := 2
+abbrev wordBytes : Nat := 8
+
+-- One word of scratch space per index must be byte-addressable.
+def indexFits (n : Nat) : Prop := wordBytes * n ≤ UInt64.size
+
+def nextWidth (w : UInt64) := mul w mergeArity
+
+theorem width_exact (w n : UInt64) (fit : indexFits n.toNat) (lt : w.toNat < n.toNat) :
+    (nextWidth w).toNat = w.toNat * 2 := by
+  change (w * 2).toNat = _
+  rw [UInt64.toNat_mul]
+  change w.toNat * 2 % UInt64.size = _
+  unfold indexFits wordBytes at fit
+  exact Nat.mod_eq_of_lt (by omega)
+
+def endpoint (n i w : UInt64) := Vesper.min (add i w) n
+
+theorem endpoint_exact (n i w : UInt64) (fit : indexFits n.toNat) (lt : i.toNat < n.toNat)
+    (bound : w.toNat ≤ n.toNat * 2) :
+    (endpoint n i w).toNat = Min.min (i.toNat + w.toNat) n.toNat := by
+  have plus : (add i w).toNat = i.toNat + w.toNat := by
+    change (i + w).toNat = _
+    rw [UInt64.toNat_add]
+    change (i.toNat + w.toNat) % UInt64.size = _
+    unfold indexFits wordBytes at fit
+    exact Nat.mod_eq_of_lt (by omega)
+  simp only [endpoint, Vesper.min, «$block_min_0», «$block_min_1», «$block_min_2», «$block_min_3»]
+  by_cases low : add i w < n
+  · have : (add i w).toNat < n.toNat := low
+    simp only [decide_eq_true low]
+    exact plus.trans (Nat.min_eq_left (by omega)).symm
+  · have : ¬ (add i w).toNat < n.toNat := low
+    simp only [decide_eq_false low]
+    change n.toNat = _
+    exact (Nat.min_eq_right (by omega)).symm
+
+def passed (p : L → Prop) (o : OtherOrders) (n w : UInt64) (l : L) :=
+  SortedRun p (fun f => passLoop o f n w diagnosticsKind l)
+    (fun f => «$block_sort_5$fuel» f n w diagnosticsKind l)
+
+abbrev segmentCost : Nat := 3
+
+theorem segment_loop (p : L → Prop) (o : OtherOrders) (n w i : UInt64) (l : L)
+    (fit : indexFits n.toNat) (pos : 0 < w.toNat) (small : w.toNat < n.toNat)
+    (len : n.toNat = l.idx.size) (built : l.tmp.toList.Perm (l.idx.toList.take i.toNat))
+    (next : ∀ t : Words, t.toList.Perm l.idx.toList →
+      passed p o n (nextWidth w) { l with idx := t, tmp := l.idx }) :
+    segment p o n w i l := by
+  by_cases done : i ≥ n
+  · have enough : l.idx.toList.length ≤ i.toNat := by
+      rw [Array.length_toList, ← len]
+      exact done
+    rw [List.take_of_length_le enough] at built
+    obtain ⟨out, post, ⟨k, run⟩, j, check⟩ := next l.tmp built
+    refine ⟨out, post, ⟨k + 1, fun f => ?_⟩, j + segmentCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, segmentLoop]
+      simp only [opens11, decide_eq_true done]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_sort_11$fuel», «$block_sort_13$fuel», «$block_sort_12$fuel», decide_eq_true done]
+      exact check f
+  have lt : i.toNat < n.toNat := Nat.lt_of_not_le done
+  let m := endpoint n i w
+  let h := endpoint n i (nextWidth w)
+  have mid : m.toNat = Min.min (i.toNat + w.toNat) n.toNat :=
+    endpoint_exact n i w fit lt (by omega)
+  have dbl := width_exact w n fit small
+  have high : h.toNat = Min.min (i.toNat + (nextWidth w).toNat) n.toNat :=
+    endpoint_exact n i (nextWidth w) fit lt (by omega)
+  have advance : i.toNat < h.toNat := by omega
+  have finish : ∀ t : Words, t.toList.Perm (mergeContents l m h i m) →
+      segment p o n w h { l with tmp := t } := by
+    intro t perm
+    have complete : t.toList.Perm (l.idx.toList.take h.toNat) := by
+      unfold mergeContents at perm
+      have q := perm.trans (built.append_right _)
+      rw [← List.append_assoc, portion_complete l.idx i m (by omega),
+        portion_complete l.idx m h (by omega)] at q
+      exact q
+    exact segment_loop p o n w h { l with tmp := t } fit pos small len complete next
+  obtain ⟨out, post, ⟨k, run⟩, j, check⟩ :=
+    merge_loop p o n w m h i m l (by omega) (by omega) finish
+  refine ⟨out, post, ⟨k + 1, fun f => ?_⟩, j + segmentCost, fun f => ?_⟩
+  · rw [← Nat.add_assoc, segmentLoop]
+    simp only [opens11, decide_eq_false done]
+    exact run f
+  · rw [← Nat.add_assoc]
+    simp only [«$block_sort_11$fuel», «$block_sort_14$fuel», «$block_sort_15$fuel», decide_eq_false done]
+    exact check f
+termination_by n.toNat - i.toNat
+decreasing_by exact Nat.sub_lt_sub_left lt advance
+
+end
+
+section
+
+
+-- A successful allocation of the index scratch sequence has room for the
+-- required count. Native Storage::bytes checks count * stride against isize::MAX.
+-- Both Wasm address modes cap the packed sequence capacity at LOW32.
+def allocatedIndices (count : Nat) : Prop :=
+  ∃ cap : Nat, count ≤ cap ∧ (cap * wordBytes ≤ Int64.maxValue.toInt.toNat ∨
+    cap ≤ (UInt32.size - 1))
+
+theorem allocated_index_fits (count : Nat) (allocated : allocatedIndices count) :
+    indexFits count := by
+  obtain ⟨cap, room, limit⟩ := allocated
+  unfold indexFits wordBytes
+  have native : wordBytes * Int64.maxValue.toInt.toNat ≤ wordBytes * UInt64.size := by decide
+  have wasm : wordBytes * (UInt32.size - 1) ≤ UInt64.size := by decide
+  unfold wordBytes at native wasm limit
+  omega
+
+def scratchView (l : L) := { l with idx := #[], tmp := #[] }
+
+def reordered (l out : L) :=
+  scratchView out = scratchView l ∧ out.idx.toList.Perm l.idx.toList
+
+abbrev passCost : Nat := 3
+abbrev sortCost : Nat := 4
+
+theorem pass_loop (p : L → Prop) (o : OtherOrders) (n w : UInt64) (l : L)
+    (fit : indexFits n.toNat) (pos : 0 < w.toNat) (len : n.toNat = l.idx.size)
+    (post : ∀ out, reordered l out → p out) : passed p o n w l := by
+  by_cases done : w ≥ n
+  · refine ⟨l, post l ⟨rfl, .refl _⟩, ⟨1, fun f => ?_⟩, passCost, fun f => ?_⟩
+    · rw [passLoop]
+      simp only [opens5, decide_eq_true done]
+      rfl
+    · simp only [«$block_sort_5$fuel», «$block_sort_7$fuel», «$block_sort_6$fuel», decide_eq_true done]
+      rfl
+  have lt : w.toNat < n.toNat := Nat.lt_of_not_le done
+  have dbl := width_exact w n fit lt
+  have next : ∀ t : Words, t.toList.Perm l.idx.toList →
+      passed p o n (nextWidth w) { l with idx := t, tmp := l.idx } := by
+    intro t perm
+    have size : n.toNat = t.size := by simpa [len] using perm.length_eq.symm
+    exact pass_loop p o n (nextWidth w) { l with idx := t, tmp := l.idx } fit (by omega)
+      size fun out q => post out ⟨q.1, q.2.trans perm⟩
+  obtain ⟨out, good, ⟨k, run⟩, j, check⟩ :=
+    segment_loop p o n w 0 { l with tmp := #[] } fit pos lt len (by simp) next
+  refine ⟨out, good, ⟨k + 1, fun f => ?_⟩, j + passCost, fun f => ?_⟩
+  · rw [← Nat.add_assoc, passLoop]
+    simp only [opens5, decide_eq_false done]
+    exact run f
+  · rw [← Nat.add_assoc]
+    simp only [«$block_sort_5$fuel», «$block_sort_8$fuel», «$block_sort_9$fuel», decide_eq_false done]
+    exact check f
+termination_by n.toNat - w.toNat
+decreasing_by exact Nat.sub_lt_sub_left lt (show w.toNat < (nextWidth w).toNat by omega)
+
+def runSort (o : OtherOrders) (f : Nat) := opens o.strings (passLoop o f)
+
+theorem sort_indices (o : OtherOrders) (l : L) (fit : indexFits l.idx.size) :
+    SortedRun (reordered l) (fun f => runSort o f l diagnosticsKind)
+      (fun f => «sort$fuel» f l diagnosticsKind) := by
+  have len : l.idx.size.toUInt64.toNat = l.idx.size := by
+    change l.idx.size % UInt64.size = _
+    rw [Nat.mod_eq_of_lt]
+    unfold indexFits wordBytes at fit
+    have : 0 < UInt64.size := by decide
+    omega
+  obtain ⟨out, post, ⟨k, run⟩, j, check⟩ := pass_loop (reordered l) o l.idx.size.toUInt64 1 l
+    (by rwa [len]) (by decide) len fun _ => id
+  refine ⟨out, post, ⟨k, fun f => run f⟩, j + sortCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  simp only [«sort$fuel», «$block_sort_0$fuel», «$block_sort_2$fuel», «$block_sort_3$fuel»]
+  exact check f
+
+end
+
+section
+
+
+def restoreLoop : Nat → UInt64 → UInt64 → L → UInt64 × L
+  | 0 => fun _ _ _ => default
+  | f + 1 => openg15 (restoreLoop f)
+
+def uniqueLoop : Nat → UInt64 → UInt64 → UInt64 → UInt64 → L → UInt64 × L
+  | 0 => fun _ _ _ _ _ => default
+  | f + 1 => openg5 (compareDiags f) (uniqueLoop f) (restoreLoop f)
+
+def prepareLoop (o : OtherOrders) : Nat → UInt64 → UInt64 → UInt64 → L → UInt64 × L
+  | 0 => fun _ _ _ _ => default
+  | f + 1 => openg1 (runSort o f) (prepareLoop o f) (uniqueLoop f)
+
+def runDiagnostics (o : OtherOrders) (f : Nat) := openg (prepareLoop o f)
+
+abbrev restoreCost : Nat := 3
+abbrev restoredDiagsCost : Nat := 2
+
+theorem diag_read (s : Array Diag) (i : UInt64) (ok : i.toNat < s.size) :
+    diag s i = s[i.toNat] := by
+  simp [diag, Array.getElem?_eq_getElem ok]
+
+def restoredDiags (i : UInt64) (l : L) :=
+  { l with diags := (l.diags.toList ++ l.dtmp.toList.drop i.toNat).toArray }
+
+theorem restore_loop (i n : UInt64) (l : L) (len : n.toNat = l.dtmp.size) :
+    Both (fun f => restoreLoop f i n l)
+      (fun f => «$block_sort_diags_15$fuel» f i n l) (l.dtmp.size.toUInt64, restoredDiags i l) := by
+  by_cases lt : i < n
+  · let more := { l with diags := l.diags.push (diag l.dtmp i) }
+    have read : i.toNat < l.dtmp.size := len ▸ (show i.toNat < n.toNat from lt)
+    have same : restoredDiags i l = restoredDiags (i + 1) more := by
+      simp only [restoredDiags, more, Array.toList_push, successor lt, diag_read l.dtmp i read,
+        List.append_assoc, List.singleton_append]
+      rw [List.drop_eq_getElem_cons (show i.toNat < l.dtmp.toList.length by simpa using read)]
+      rfl
+    obtain ⟨⟨k, run⟩, j, check⟩ := restore_loop (i + 1) n more len
+    rw [same]
+    refine ⟨⟨k + 1, fun f => ?_⟩, j + restoreCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, restoreLoop]
+      simp only [openg15, decide_eq_true lt]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_sort_diags_15$fuel», «$block_sort_diags_16$fuel», «$block_sort_diags_18$fuel», decide_eq_true lt]
+      exact check f
+  · have stop : l.dtmp.toList.length ≤ i.toNat := by
+      rw [Array.length_toList, ← len]
+      exact Nat.le_of_not_lt lt
+    have same : restoredDiags i l = l := by simp [restoredDiags, List.drop_eq_nil_of_le stop]
+    rw [same]
+    refine ⟨⟨1, fun f => ?_⟩, restoredDiagsCost, fun f => ?_⟩
+    · rw [restoreLoop]
+      simp only [openg15, decide_eq_false lt]
+      rfl
+    · simp only [«$block_sort_diags_15$fuel», «$block_sort_diags_17$fuel», decide_eq_false lt]
+      rfl
+termination_by n.toNat - i.toNat
+decreasing_by
+  rw [successor lt]
+  have : i.toNat < n.toNat := lt
+  omega
+
+end
+
+section
+
+
+def codes (xs : List Diag) := xs.map Diag.code
+
+def toRead (l : L) (i : UInt64) :=
+  l.dtmp.toList ++ (l.idx.toList.drop i.toNat).map (diag l.diags)
+
+def withDiag (l : L) (x : UInt64) :=
+  { l with dtmp := l.dtmp.push (diag l.diags x) }
+
+theorem codes_next (l : L) (i n : UInt64) (len : n.toNat = l.idx.size) (lt : i < n) :
+    toRead l i = toRead (withDiag l (sw l.idx i)) (i + 1) := by
+  have read : i.toNat < l.idx.size := len ▸ (show i.toNat < n.toNat from lt)
+  simp only [toRead, withDiag, Array.toList_push, successor lt, word_read,
+    Array.getElem?_eq_getElem read, List.append_assoc, List.singleton_append]
+  rw [List.drop_eq_getElem_cons (show i.toNat < l.idx.toList.length by simpa using read)]
+  rfl
+
+theorem codes_skip (l : L) (i n : UInt64) (len : n.toNat = l.idx.size) (lt : i < n)
+    (duplicate : (diag l.diags (sw l.idx i)).code ∈ codes l.dtmp.toList) (c : UInt64) :
+    c ∈ codes (toRead l i) ↔ c ∈ codes (toRead l (i + 1)) := by
+  rw [codes_next l i n len lt]
+  simp only [toRead, withDiag, codes, Array.toList_push, List.map_append, List.map_cons,
+    List.map_nil, List.mem_append, List.mem_singleton] at *
+  exact ⟨fun h => h.elim (fun g => .inl (g.elim id fun e => e.symm ▸ duplicate)) .inr,
+    fun h => h.imp_left .inl⟩
+
+def uniqueRun (p : UInt64 → L → Prop) (i n last da : UInt64) (l : L) :=
+  ∃ dn out, p dn out ∧ Both (fun f => uniqueLoop f i n last da l)
+    (fun f => «$block_sort_diags_5$fuel» f i n last da l) (dn, out)
+
+abbrev uniqueCost : Nat := 7
+abbrev uniqueTailCost : Nat := 4
+abbrev uniqueDoneCost : Nat := 2
+
+end
+
+section
+
+
+theorem unique_step (p : UInt64 → L → Prop) (i n last da : UInt64) (l : L)
+    (lt : i < n) (seen : last ≠ Vesper.none → (diag l.diags last).code ∈ codes l.dtmp.toList)
+    (take : uniqueRun p (i + 1) n (sw l.idx i) da (withDiag l (sw l.idx i)))
+    (skip : (diag l.diags (sw l.idx i)).code ∈ codes l.dtmp.toList →
+      uniqueRun p (i + 1) n last da l) : uniqueRun p i n last da l := by
+  by_cases first : last = Vesper.none
+  · obtain ⟨dn, out, post, ⟨k, run⟩, j, check⟩ := take
+    refine ⟨dn, out, post, ⟨k + 1, fun f => ?_⟩, j + uniqueCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, uniqueLoop]
+      simp only [openg5, decide_eq_true lt, first, bne_self_eq_false]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_sort_diags_5$fuel», «$block_sort_diags_6$fuel», «$block_sort_diags_9$fuel»,
+        «$block_sort_diags_10$fuel», «$block_sort_diags_11$fuel», «$block_sort_diags_13$fuel», «$block_sort_diags_14$fuel»,
+        decide_eq_true lt, first, bne_self_eq_false]
+      exact check f
+  have live : (last != Vesper.none) = true := by simpa using first
+  obtain ⟨v, both, code⟩ := compare_diags l l.diags last (sw l.idx i)
+  obtain ⟨x, rx, cx⟩ := both.bound
+  by_cases equal : (v == 1) = true
+  · have dup : (diag l.diags (sw l.idx i)).code ∈ codes l.dtmp.toList := by
+      rw [← code (by simpa using equal)]
+      exact seen first
+    obtain ⟨dn, out, post, h⟩ := skip dup
+    obtain ⟨y, ry, cy⟩ := h.bound
+    let k := x + y
+    refine ⟨dn, out, post, ⟨k + 1, fun f => ?_⟩, k + uniqueCost, fun f => ?_⟩
+    · have r := rx (f + k) (by unfold k; omega)
+      rw [← Nat.add_assoc, uniqueLoop]
+      simp only [openg5, decide_eq_true lt, live, r, equal]
+      exact ry (f + k) (by unfold k; omega)
+    · have r := cx (f + k + uniqueTailCost) (by unfold k uniqueTailCost; omega)
+      rw [← Nat.add_assoc]
+      simp only [«$block_sort_diags_5$fuel», «$block_sort_diags_6$fuel», «$block_sort_diags_8$fuel»,
+        «$block_sort_diags_10$fuel», «$block_sort_diags_12$fuel», «$block_sort_diags_13$fuel», «$block_sort_diags_14$fuel»,
+        decide_eq_true lt, live, r, equal, Bind.bind, Option.bind]
+      exact cy (f + k) (by unfold k; omega)
+  · have diff : (v == 1) = false := Bool.eq_false_iff.mpr equal
+    obtain ⟨dn, out, post, h⟩ := take
+    obtain ⟨y, ry, cy⟩ := h.bound
+    let k := x + y
+    refine ⟨dn, out, post, ⟨k + 1, fun f => ?_⟩, k + uniqueCost, fun f => ?_⟩
+    · have r := rx (f + k) (by unfold k; omega)
+      rw [← Nat.add_assoc, uniqueLoop]
+      simp only [openg5, decide_eq_true lt, live, r, diff]
+      exact ry (f + k) (by unfold k; omega)
+    · have r := cx (f + k + uniqueTailCost) (by unfold k uniqueTailCost; omega)
+      rw [← Nat.add_assoc]
+      simp only [«$block_sort_diags_5$fuel», «$block_sort_diags_6$fuel», «$block_sort_diags_8$fuel»,
+        «$block_sort_diags_10$fuel», «$block_sort_diags_11$fuel», «$block_sort_diags_13$fuel», «$block_sort_diags_14$fuel»,
+        decide_eq_true lt, live, r, diff, Bind.bind, Option.bind]
+      exact cy (f + k) (by unfold k; omega)
+
+end
+
+section
+
+
+def writtenBack (l : L) (da : UInt64) := restoredDiags 0 { l with diags := l.diags.extract 0 da.toNat }
+
+theorem unique_loop (p : UInt64 → L → Prop) (i n last da : UInt64) (l : L)
+    (len : n.toNat = l.idx.size) (size : l.dtmp.size ≤ i.toNat) (inside : i.toNat ≤ n.toNat)
+    (seen : last ≠ Vesper.none → (diag l.diags last).code ∈ codes l.dtmp.toList)
+    (post : ∀ t : Array Diag, t.size ≤ n.toNat →
+      (∀ c, c ∈ codes t.toList ↔ c ∈ codes (toRead l i)) →
+      p t.size.toUInt64 (writtenBack { l with dtmp := t } da)) :
+    uniqueRun p i n last da l := by
+  by_cases lt : i < n
+  · have before : i.toNat < n.toNat := lt
+    have step := successor lt
+    refine unique_step p i n last da l lt seen ?_ ?_
+    · refine unique_loop p (i + 1) n (sw l.idx i) da (withDiag l (sw l.idx i)) len
+        (by simp only [withDiag, Array.size_push]; omega) (by omega) ?_ ?_
+      · intro _
+        simp [withDiag, codes]
+      · intro t bounded kept
+        exact post t bounded (by rw [codes_next l i n len lt]; exact kept)
+    · intro dup
+      exact unique_loop p (i + 1) n last da l len (by omega) (by omega) seen fun t bounded kept =>
+        post t bounded fun c => (kept c).trans (codes_skip l i n len lt dup c).symm
+  have stop : l.idx.toList.length ≤ i.toNat := by
+    rw [Array.length_toList, ← len]
+    exact Nat.le_of_not_lt lt
+  have count := Nat.le_trans size inside
+  have fits : l.dtmp.size.toUInt64.toNat = l.dtmp.size := by
+    exact Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt count (UInt64.toNat_lt n))
+  obtain ⟨⟨k, run⟩, j, check⟩ :=
+    restore_loop 0 l.dtmp.size.toUInt64 { l with diags := l.diags.extract 0 da.toNat } fits
+  refine ⟨_, _, post l.dtmp count (by simp [toRead, List.drop_eq_nil_of_le stop]),
+    ⟨k + 1, fun f => ?_⟩, j + uniqueDoneCost, fun f => ?_⟩
+  · rw [← Nat.add_assoc, uniqueLoop]
+    simp only [openg5, decide_eq_false lt]
+    exact run f
+  · rw [← Nat.add_assoc]
+    simp only [«$block_sort_diags_5$fuel», «$block_sort_diags_7$fuel», decide_eq_false lt]
+    exact check f
+termination_by n.toNat - i.toNat
+decreasing_by all_goals omega
+
+end
+
+section
+
+
+def positions (da i : UInt64) :=
+  (List.range' da.toNat (i.toNat - da.toNat)).map Nat.toUInt64
+
+theorem positions_read (ds : Array Diag) (da n : UInt64) (len : n.toNat = ds.size) :
+    (positions da n).map (diag ds) = ds.toList.drop da.toNat := by
+  apply List.ext_getElem (by simp [positions, len])
+  intro j _ h
+  simp only [List.length_drop, Array.length_toList] at h
+  have room : da.toNat + j < ds.size := by omega
+  have fit : (da.toNat + j).toUInt64.toNat = da.toNat + j :=
+    Nat.mod_eq_of_lt (Nat.lt_trans room (len ▸ UInt64.toNat_lt n))
+  simp only [positions, List.getElem_map, List.getElem_range', Nat.one_mul, List.getElem_drop]
+  rw [diag_read _ _ (by rwa [fit])]
+  simp only [fit, Array.getElem_toList]
+
+def preparedRun (p : UInt64 → L → Prop) (o : OtherOrders) (i n da : UInt64) (l : L) :=
+  ∃ dn out, p dn out ∧ Both (fun f => prepareLoop o f i n da l)
+    (fun f => «$block_sort_diags_1$fuel» f i n da l) (dn, out)
+
+abbrev prepareCost : Nat := 3
+abbrev sortCallCost : Nat := 2
+
+theorem prepare_loop (p : UInt64 → L → Prop) (o : OtherOrders) (i n da : UInt64) (l : L)
+    (start : da.toNat ≤ i.toNat) (endAt : i.toNat ≤ n.toNat)
+    (built : l.idx.toList = positions da i) (fit : indexFits (n.toNat - da.toNat))
+    (next : ∀ t, scratchView t = scratchView l → t.idx.toList.Perm (positions da n) →
+      uniqueRun p 0 t.idx.size.toUInt64 Vesper.none da { t with dtmp := #[] }) :
+    preparedRun p o i n da l := by
+  by_cases lt : i < n
+  · have before : i.toNat < n.toNat := lt
+    have step := successor lt
+    let more := { l with idx := l.idx.push i }
+    have pushed : more.idx.toList = positions da (i + 1) := by
+      simp only [more, Array.toList_push, built, positions, step,
+        show i.toNat + 1 - da.toNat = i.toNat - da.toNat + 1 by omega, List.range'_1_concat,
+        List.map_append, show da.toNat + (i.toNat - da.toNat) = i.toNat by omega]
+      simp
+    obtain ⟨dn, out, post, ⟨k, run⟩, j, check⟩ :=
+      prepare_loop p o (i + 1) n da more (by omega) (by omega) pushed fit next
+    refine ⟨dn, out, post, ⟨k + 1, fun f => ?_⟩, j + prepareCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, prepareLoop]
+      simp only [openg1, decide_eq_true lt]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_sort_diags_1$fuel», «$block_sort_diags_2$fuel», «$block_sort_diags_4$fuel», decide_eq_true lt]
+      exact check f
+  have endEq : i = n := UInt64.toNat_inj.mp (Nat.le_antisymm endAt (Nat.le_of_not_lt lt))
+  subst i
+  have size : l.idx.size = n.toNat - da.toNat := by simpa [positions] using congrArg List.length built
+  obtain ⟨t, ⟨view, perm⟩, sorted⟩ := sort_indices o l (by rwa [size])
+  rw [built] at perm
+  obtain ⟨dn, out, post, both⟩ := next t view perm
+  obtain ⟨x, rx, cx⟩ := sorted.bound
+  obtain ⟨y, ry, cy⟩ := both.bound
+  let k := x + y
+  refine ⟨dn, out, post, ⟨k + 1, fun f => ?_⟩, k + sortCallCost, fun f => ?_⟩
+  · have r := rx (f + k) (by unfold k; omega)
+    rw [← Nat.add_assoc, prepareLoop]
+    simp only [openg1, decide_eq_false lt, r]
+    exact ry (f + k) (by unfold k; omega)
+  · have r := cx (f + k) (by unfold k; omega)
+    rw [← Nat.add_assoc]
+    simp only [«$block_sort_diags_1$fuel», «$block_sort_diags_3$fuel», decide_eq_false lt, r, Bind.bind, Option.bind]
+    exact cy (f + k) (by unfold k; omega)
+termination_by n.toNat - i.toNat
+decreasing_by omega
+
+end
+
+section
+
+
+def sortView (l : L) := { scratchView l with diags := #[], dtmp := #[] }
+
+structure Display (l : L) (da dn : UInt64) (out : L) : Prop where
+  frame : sortView out = sortView l
+  range : dn.toNat = out.dtmp.size
+  body : out.diags.toList = l.diags.toList.take da.toNat ++ out.dtmp.toList
+  coverage : ∀ c, c ∈ codes out.dtmp.toList ↔ c ∈ codes (l.diags.toList.drop da.toNat)
+
+theorem display_unique (l : L) (da n : UInt64) (len : n.toNat = l.diags.size) (t : L)
+    (view : scratchView t = scratchView l) (perm : t.idx.toList.Perm (positions da n)) :
+    uniqueRun (Display l da) 0 t.idx.size.toUInt64 Vesper.none da { t with dtmp := #[] } := by
+  have size : t.idx.size = n.toNat - da.toNat := by simpa [positions] using perm.length_eq
+  have exactSize : t.idx.size.toUInt64.toNat = t.idx.size :=
+    Nat.mod_eq_of_lt (by rw [size]; exact Nat.lt_of_le_of_lt (Nat.sub_le _ _) (UInt64.toNat_lt n))
+  have same : t.diags = l.diags := by
+    change (scratchView t).diags = (scratchView l).diags
+    rw [view]
+  refine unique_loop _ _ _ _ _ _ exactSize (by simp) (by simp) (by simp) ?_
+  intro ds bound kept
+  have fit : ds.size < UInt64.size := Nat.lt_of_le_of_lt bound (UInt64.toNat_lt _)
+  refine ⟨?_, Nat.mod_eq_of_lt fit, ?_, ?_⟩
+  · change sortView (scratchView t) = sortView (scratchView l)
+    rw [view]
+  · simp [writtenBack, restoredDiags, same, List.extract]
+  · intro c
+    change c ∈ codes ds.toList ↔ _
+    rw [kept]
+    simp only [toRead, UInt64.toNat_zero, List.drop_zero,
+      List.nil_append, same]
+    rw [← positions_read l.diags da n len]
+    exact ((perm.map (diag l.diags)).map Diag.code).mem_iff
+
+abbrev diagnosticsCost : Nat := 2
+
+theorem sort_diagnostics (o : OtherOrders) (l : L) (da : UInt64)
+    (start : da.toNat ≤ l.diags.size) (small : l.diags.size < UInt64.size)
+    (allocated : allocatedIndices (l.diags.size - da.toNat)) :
+    ∃ dn out, Display l da dn out ∧ Both (fun f => runDiagnostics o f l da)
+      (fun f => «sort_diags$fuel» f l da) (dn, out) := by
+  let n := l.diags.size.toUInt64
+  have len : n.toNat = l.diags.size := Nat.mod_eq_of_lt small
+  obtain ⟨dn, out, post, ⟨k, run⟩, j, check⟩ :=
+    prepare_loop (Display l da) o da n da { l with idx := #[] } (by simp) (by rwa [len])
+      (by simp [positions]) (by rw [len]; exact allocated_index_fits _ allocated)
+      (display_unique l da n len)
+  refine ⟨dn, out, post, ⟨k, fun f => run f⟩, j + diagnosticsCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  simp only [«sort_diags$fuel», «$block_sort_diags_0$fuel»]
+  exact check f
+
+end
+
+section
+
+
+theorem keep_diags (l : L) (i : UInt64) (n : Nat) :
+    (storeMany snapshotNode l i n).diags = l.diags := by
+  induction n generalizing l i with
+  | zero => rfl
+  | succ n ih =>
+    rw [storeMany, ih, snapshotNode]
+    split
+    · unfold copyFeatures copyEdges copySystems
+      simp only [appendNode]
+      change (withoutEdges (storeMany _ _ _ _)).diags = _
+      rw [store_frame (fun v => pushNative v _) (fun _ _ => rfl),
+        store_frame (fun v => pushDependency v _) (fun _ _ => rfl)]
+      rfl
+    · rfl
+
+theorem commit_diags (l out : L) (da dn : UInt64)
+    (run : Both (fun f => runCommit f l da dn) (fun f => «commit$fuel» f l da dn) ((), out)) :
+    out.diags = l.diags := by
+  obtain ⟨o, saved, both⟩ := save_snapshot l da dn
+  obtain ⟨i, r⟩ := run.code
+  obtain ⟨j, q⟩ := both.code
+  specialize r j
+  specialize q i
+  rw [Nat.add_comm, q] at r
+  cases r
+  obtain ⟨_, _, _, _, _, _, _, rfl⟩ := saved
+  exact keep_diags l 0 l.np.toNat
+
+def runFinish (o : OtherOrders) (f : Nat) := openz (runDiagnostics o f) (runCommit f)
+
+theorem finish_both (o : OtherOrders) (l sorted out : L) (da dn : UInt64)
+    (sort : Both (fun f => runDiagnostics o f l da)
+      (fun f => «sort_diags$fuel» f l da) (dn, sorted))
+    (commit : Both (fun f => runCommit f sorted da dn)
+      (fun f => «commit$fuel» f sorted da dn) ((), out)) :
+    Both (fun f => runFinish o f l da) (fun f => «finish_snapshot$fuel» f l da) ((), out) := by
+  obtain ⟨x, rx, cx⟩ := sort.bound
+  obtain ⟨y, ry, cy⟩ := commit.bound
+  let k := x + y
+  refine ⟨⟨k, fun f => ?_⟩, k + 1, fun f => ?_⟩
+  · have r := rx (f + k) (by unfold k; omega)
+    have t := ry (f + k) (by unfold k; omega)
+    simp only [runFinish, openz, r, t]
+    rfl
+  · have r := cx (f + k) (by unfold k; omega)
+    have t := cy (f + k) (by unfold k; omega)
+    rw [← Nat.add_assoc]
+    simp only [«finish_snapshot$fuel», Bind.bind, Option.bind, r, t]
+    rfl
+
+end
+
+section
+
+
+theorem no_codes (xs : List Diag) :
+    noEscalation xs ↔ packageEscape ∉ codes xs ∧ edgeEscape ∉ codes xs := by
+  constructor
+  · intro safe
+    constructor
+    · intro bad
+      obtain ⟨d, mem, eq⟩ := List.mem_map.mp bad
+      exact (safe d mem).1 eq
+    · intro bad
+      obtain ⟨d, mem, eq⟩ := List.mem_map.mp bad
+      exact (safe d mem).2 eq
+  · rintro ⟨pkg, edge⟩ d mem
+    exact ⟨fun eq => pkg (List.mem_map.mpr ⟨d, mem, eq⟩),
+      fun eq => edge (List.mem_map.mpr ⟨d, mem, eq⟩)⟩
+
+theorem empty_codes (xs ys : List Diag) (same : ∀ c, c ∈ codes xs ↔ c ∈ codes ys) :
+    xs = [] ↔ ys = [] := by
+  cases xs with
+  | nil =>
+    cases ys with
+    | nil => simp
+    | cons d ds => simpa [codes] using same d.code
+  | cons d ds =>
+    cases ys with
+    | nil => simpa [codes] using same d.code
+    | cons => simp
+
+def shownDiags (out : L) (s : Snap) :=
+  (out.diags.toList.drop s.diag_at.toNat).take s.diag_n.toNat
+
+theorem display_result {l sorted out : L} {da dn : UInt64} (s : Snap)
+    (display : Display l da dn sorted) (same : out.diags = sorted.diags)
+    (start : da.toNat ≤ l.diags.size) (atEq : s.diag_at = da) (nEq : s.diag_n = dn)
+    (graph : s.graph = true ↔ dn = 0) :
+    out.diags.toList.take da.toNat = l.diags.toList.take da.toNat ∧
+    (∀ c, c ∈ codes (shownDiags out s) ↔ c ∈ codes (l.diags.toList.drop da.toNat)) ∧
+    (s.graph = true ↔ l.diags.toList.drop da.toNat = []) := by
+  have count : (l.diags.toList.take da.toNat).length = da.toNat := by simp [Nat.min_eq_left start]
+  have shown : shownDiags out s = sorted.dtmp.toList := by
+    rw [shownDiags, atEq, nEq, same, display.body, display.range]
+    rw [List.drop_append_of_le_length (by omega)]
+    simp
+    exact List.take_of_length_le (by simp)
+  refine ⟨?_, by rw [shown]; exact display.coverage, ?_⟩
+  · rw [same, display.body, List.take_append_of_le_length (by omega)]
+    exact List.take_of_length_le (by omega)
+  · rw [graph, ← empty_codes _ _ display.coverage, ← UInt64.toNat_inj, display.range]
+    simp
+
+end
+
+section
+
+
+theorem sorted_snapshot {b l sorted out : L} {da dn : UInt64}
+    (view : stable (dataView l) = stable (dataView b))
+    (rows : ∀ p c, row b l p c ↔ Uses (declarationGraph b) p c)
+    (display : Display l da dn sorted)
+    (copied : snapshotRows sorted out da dn) : exactSnapshot b out := by
+  let base := { b with idx := sorted.idx, tmp := sorted.tmp, dtmp := sorted.dtmp }
+  have aligned : stable (dataView sorted) = stable (dataView base) := by
+    let align := fun t : L => { t with idx := sorted.idx, tmp := sorted.tmp, dtmp := sorted.dtmp }
+    change align (stable (dataView (sortView sorted))) = align (stable (dataView b))
+    rw [display.frame]
+    change align (stable (dataView l)) = _
+    rw [← view]
+  have exactRows : ∀ p c, row base sorted p c ↔ Uses (declarationGraph base) p c := by
+    intro p c
+    change row b (sortView sorted) p c ↔ Uses (declarationGraph b) p c
+    rw [display.frame]
+    exact rows p c
+  exact snapshot_exact (b := base) aligned exactRows copied
+
+-- The range can include diagnostics accumulated before the capability checks.
+-- Distinguish these from the new reports and preserve them in the graph decision.
+theorem checked_finish {b : L} (ok : Declarations b) (space : roomForNodes b)
+    (o : OtherOrders) (da : UInt64) (start : da.toNat ≤ b.diags.size) :
+    ∃ l v result added, IndexRuns (.build b) l ∧ Runs (.entry l) v ∧
+      Both (fun f => runChecks f v) (fun f => «final_checks$fuel» f v) ((), result) ∧
+      result.diags.toList = b.diags.toList ++ added ∧
+      (noEscalation added ↔ ∃ solution, Checked (declarationGraph b) solution) ∧
+      (result.diags.size < UInt64.size → allocatedIndices (result.diags.size - da.toNat) →
+        ∃ out s, Both (fun f => runFinish o f result da)
+          (fun f => «finish_snapshot$fuel» f result da) ((), out) ∧ exactSnapshot b out ∧
+          out.snaps = b.snaps.push s ∧ s.diag_at = da ∧
+          out.diags.toList.take da.toNat = b.diags.toList.take da.toNat ∧
+          (∀ c, c ∈ codes (shownDiags out s) ↔
+            c ∈ codes (b.diags.toList.drop da.toNat) ∨ c ∈ codes added) ∧
+          (s.graph = true ↔ b.diags.toList.drop da.toNat = [] ∧ added = []) ∧
+          (noEscalation (shownDiags out s) ↔ noEscalation (b.diags.toList.drop da.toNat) ∧
+            ∃ solution, Checked (declarationGraph b) solution)) := by
+  obtain ⟨l, v, result, added, index, run, final, rows, view, posted, decision⟩ := checked_reports ok
+  refine ⟨l, v, result, added, index, run, final, posted, decision, ?_⟩
+  intro small allocated
+  have beginAt : da.toNat ≤ b.diags.toList.length := by simpa using start
+  have valid : da.toNat ≤ result.diags.size := by
+    rw [← Array.length_toList, posted, List.length_append]
+    omega
+  obtain ⟨dn, sorted, display, both⟩ := sort_diagnostics o result da valid small allocated
+  have room : roomForNodes sorted := by
+    change roomForNodes (sortView sorted)
+    rw [display.frame]
+    change roomForNodes (stable (dataView result))
+    rw [view]
+    exact space
+  obtain ⟨out, copied, commit⟩ := committed_rows sorted room da dn
+  have exactRows := sorted_snapshot view rows display copied
+  obtain ⟨s, snaps, _, _, atEq, nEq, graph, _⟩ := copied
+  obtain ⟨kept, coverage, clean⟩ := display_result s display (commit_diags _ _ _ _ commit)
+    valid atEq nEq graph
+  rw [posted, List.take_append_of_le_length beginAt] at kept
+  have portionEq : result.diags.toList.drop da.toNat = b.diags.toList.drop da.toNat ++ added := by
+    rw [posted, List.drop_append_of_le_length beginAt]
+  rw [portionEq, List.append_eq_nil_iff] at clean
+  have covered : ∀ c, c ∈ codes (shownDiags out s) ↔
+      c ∈ codes (b.diags.toList.drop da.toNat) ∨ c ∈ codes added := by
+    intro c
+    rw [coverage, portionEq, codes, List.map_append, List.mem_append]
+    rfl
+  refine ⟨out, s, finish_both o _ _ _ _ _ both commit, exactRows, ?_, atEq, kept, covered, clean, ?_⟩
+  · have same : sorted.snaps = b.snaps := by
+      change (sortView sorted).snaps = (stable (dataView b)).snaps
+      rw [display.frame]
+      change (stable (dataView result)).snaps = _
+      rw [view]
+    rw [snaps, same]
+  · rw [← decision, no_codes, no_codes, no_codes, covered, covered]
+    exact ⟨fun h => ⟨⟨fun x => h.1 (.inl x), fun x => h.2 (.inl x)⟩,
+      ⟨fun x => h.1 (.inr x), fun x => h.2 (.inr x)⟩⟩,
+      fun h => ⟨fun x => x.elim h.1.1 h.2.1, fun x => x.elim h.1.2 h.2.2⟩⟩
+
+end
+
 end Vesper.LoomCorrespondence
