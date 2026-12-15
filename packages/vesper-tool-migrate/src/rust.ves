@@ -25,12 +25,13 @@ use self::model::{
     R_IMPL_DEFINED_CARRIER, R_INTERIOR, R_UNSUPPORTED_ITEM, R_UNSUPPORTED_TYPE, R_WIRE_LAYOUT,
     Refusal, S_NONE, S_USIZE, St, WK_BOOL, WK_BYTES, WK_INT, WK_STRUCT, blank_field, blank_refusal,
     fail, fail_str, find_enum, find_struct, intern, intern_str, item_of, put_sp, refusal,
-    refusal_str, scalar_bits, scalar_of, scalar_signed, sort_refusals, sp_cmp, sp_is, syntax
+    refusal_str, scalar_bits, scalar_of, scalar_signed, sort_refusals, sp_cmp, sp_is, syntax,
+    CMP_GREATER
 };
 use self::reader::resolve;
 use self::rust_fn::{rust_function};
 use self::synth::{check_pointer_pointees, check_wire_layouts};
-use self::text::{BYTE_LF, BYTE_SLASH, Sp, find_seq, put, put_u64, sp, sp_len};
+use self::text::{BYTE_BACKSLASH, BYTE_LF, BYTE_SLASH, Sp, find_seq, put, put_u64, sp, sp_len};
 
 const NESTING_DEFAULT: u64 = 128;
 const SINGLE_MODULE_NOTE: Str = "out-of-line module not followed from a single source; analyse the crate directory";
@@ -315,7 +316,7 @@ fn fill_wire(inout row: LField, kind: u8, scalar: u8, name: Sp, len: u64) {
 }
 
 fn blank_disc() -> Disc {
-    Disc { negative: false, mag: 0, huge: false }
+    Disc { negative: false, hi: 0, mag: 0 }
 }
 
 fn blank_pend_fn() -> PendFn {
@@ -326,39 +327,57 @@ fn blank_pend_rec() -> PendRec {
     PendRec { key: sp(0, 0), node: blank_node(), first: 0, count: 0 }
 }
 
-// The value of an enum variant: `negative`, a magnitude and whether it
-// overflows 64 bits (`huge`).
+// The value of an enum variant: `negative`, and its magnitude as the 128-bit
+// words `hi` and `mag` (at most `i128::MAX`, as Rust's `i128`).
 copy struct Disc {
     negative: bool,
+    hi: u64,
     mag: u64,
-    huge: bool,
 }
 
 const U64_LIMIT: u64 = 18446744073709551615;
+// The high word of `i128::MAX`.
+const I128_MAX_HIGH: u64 = 9223372036854775807;
 const U32_MAX: u64 = 4294967295;
 const U16_MAX: u64 = 65535;
 const U8_MAX: u64 = 255;
 const BITS_BYTE: u64 = 8;
 const BITS_SHORT: u64 = 16;
 const BITS_INT: u64 = 32;
+// `\\\\` and one more byte: the shortest verbatim or UNC path.
+const WINDOWS_PREFIX_BYTES: u64 = 3;
+const ENUM_OVERFLOW: Str = "enum overflow";
+// Two backslashes and one more byte: the shortest verbatim or UNC path.
+// Whether `v` is `i128::MAX`, which has no successor.
+fn disc_is_last(v: Disc) -> bool {
+    !v.negative && v.hi == I128_MAX_HIGH && v.mag == U64_LIMIT
+}
 
-// `value + 1`.
+// `value + 1`; `v` is not `i128::MAX`.
 fn disc_next(v: Disc) -> Disc {
-    if v.negative && v.mag > 0 {
-        return Disc { negative: v.mag > 1, mag: (v.mag -% 1), huge: v.huge };
+    if v.negative && (v.hi > 0 || v.mag > 0) {
+        let mut hi = v.hi;
+        let mut mag = v.mag;
+        if mag == 0 {
+            hi = (hi -% 1);
+            mag = U64_LIMIT;
+        } else {
+            mag = (mag -% 1);
+        }
+        return Disc { negative: hi > 0 || mag > 0, hi: hi, mag: mag };
     }
-    if v.huge || v.mag == U64_LIMIT {
-        return Disc { negative: false, mag: U64_LIMIT, huge: true };
+    if v.mag == U64_LIMIT {
+        return Disc { negative: false, hi: (v.hi +% 1), mag: 0 };
     }
-    Disc { negative: false, mag: (v.mag +% 1), huge: false }
+    Disc { negative: false, hi: v.hi, mag: (v.mag +% 1) }
 }
 
 // Whether `v` lies in `[0, 2^bits)`.
 fn disc_fits(v: Disc, bits: u64) -> bool {
-    if v.negative && v.mag > 0 {
+    if v.negative && (v.hi > 0 || v.mag > 0) {
         return false;
     }
-    if v.huge {
+    if v.hi > 0 {
         return false;
     }
     v.mag <= bits_max(bits)
@@ -400,7 +419,7 @@ fn rust_enum(
     let mut names: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
     let mut rows: ChunkSeq[LVar] = ChunkSeq::new[LVar]();
     let mut values: ChunkSeq[Disc] = ChunkSeq::new[Disc]();
-    let mut next = Disc { negative: false, mag: 0, huge: false };
+    let mut next = Disc { negative: false, hi: 0, mag: 0 };
     for k in 0..count {
         let var = node_at(in tree, (first +% k));
         if var.kind != VARIANT {
@@ -412,10 +431,13 @@ fn rust_enum(
         if var.ty != var.end_ty {
             let lit = ty_of(inout st, var);
             let n = integer_at(inout st, lit);
-            value = Disc { negative: n.negative && n.mag > 0, mag: n.mag, huge: n.huge };
+            value = Disc { negative: n.negative && (n.hi > 0 || n.lo > 0), hi: n.hi, mag: n.lo };
         }
-        rows.push(LVar { name: id, negative: value.negative, mag: value.mag });
+        rows.push(LVar { name: id, negative: value.negative, hi: value.hi, mag: value.mag });
         values.push(value);
+        if disc_is_last(value) {
+            return syntax(inout st, in ENUM_OVERFLOW);
+        }
         next = disc_next(value);
     }
     let repr_text = ty_of(inout st, d);
@@ -487,7 +509,7 @@ fn order_of(in st: St, in names: ChunkSeq[Sp]) -> ChunkSeq[u64] {
         let mut j = i;
         while j > 0 {
             let prev = order.try_get((j -% 1)).unwrap_or(0);
-            if sp_cmp(in st, names.try_get(prev).unwrap_or(sp(0, 0)), key) == 2 {
+            if sp_cmp(in st, names.try_get(prev).unwrap_or(sp(0, 0)), key) == CMP_GREATER {
                 order.try_set(j, prev);
                 j = (j -% 1);
             } else {
@@ -821,17 +843,33 @@ pub fn analyze_rust_source(inout st: St, in crate_name: Slice[u8], limits: Limit
 // ---------------------------------------------------------------------------
 // Crate directories.
 
+// The separator of the native path `a`: Windows canonical paths use the
+// backslash, every other path (where a backslash is a name character) the slash.
+fn separator_of(in pbuf: ChunkSeq[u8], a: Sp) -> u8 {
+    // Verbatim `\\?\C:\...` and UNC `\\server\...` paths, which is what the
+    // Windows `canonicalize_path` answers. Windows also takes `/` after a
+    // user-written drive path, so no other form needs the backslash.
+    if (a.b -% a.a) >= WINDOWS_PREFIX_BYTES
+        && byte_at(in pbuf.as_slice(), a.a) == BYTE_BACKSLASH
+        && byte_at(in pbuf.as_slice(), (a.a +% 1)) == BYTE_BACKSLASH
+    {
+        return BYTE_BACKSLASH;
+    }
+    BYTE_SLASH
+}
+
 // `Path::join`.
 fn join_into(inout pbuf: ChunkSeq[u8], a: Sp, in name: Slice[u8]) -> Sp {
     let at = pbuf.len();
+    let sep = separator_of(in pbuf, a);
     let mut i = a.a;
     while i < a.b {
         let c = byte_at(in pbuf.as_slice(), i);
         pbuf.push(c);
         i = (i +% 1);
     }
-    if a.b > a.a && byte_at(in pbuf.as_slice(), (a.b -% 1)) != BYTE_SLASH {
-        pbuf.push(BYTE_SLASH);
+    if a.b > a.a && byte_at(in pbuf.as_slice(), (a.b -% 1)) != sep {
+        pbuf.push(sep);
     }
     pbuf.extend(in name);
     sp(at, pbuf.len())
@@ -920,9 +958,10 @@ fn below(in pbuf: ChunkSeq[u8], path: Sp, root: Sp) -> bool {
         }
     }
     let after = (path.a +% n);
+    let sep = separator_of(in pbuf, root);
     after >= path.b
-        || byte_at(in pbuf.as_slice(), after) == BYTE_SLASH
-        || (n > 0 && byte_at(in pbuf.as_slice(), ((root.a +% n) -% 1)) == BYTE_SLASH)
+        || byte_at(in pbuf.as_slice(), after) == sep
+        || (n > 0 && byte_at(in pbuf.as_slice(), ((root.a +% n) -% 1)) == sep)
 }
 
 fn same_range(in pbuf: ChunkSeq[u8], a: Sp, b: Sp) -> bool {
