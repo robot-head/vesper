@@ -4,7 +4,7 @@
 use @vesper/aether-net::{
     NetState, net_state_new, net_config, net_device_features, net_activate, net_reset,
     net_rx_backlog, net_tx, net_inject, net_rx_first, NET_CONFIG_BYTES, NET_HDR_BYTES,
-    NET_ETHERNET_HEADER_BYTES, NET_F_MRG_RXBUF, NET_RX_BACKLOG, NET_TX_ACCEPT, NET_RX_ONE
+    NET_ETHERNET_HEADER_BYTES, NET_RX_BACKLOG, NET_TX_ACCEPT, NET_RX_ONE, net_rx_merged
 };
 
 const PAIRS: u16 = 1;
@@ -12,7 +12,6 @@ const PAIR: u16 = 0;
 const MTU: u16 = 1500;
 const LENGTH_BYTES: u64 = 2;
 const NUM_BUFFERS_OFFSET: u64 = 10;
-const SINGLE_BUFFER: u16 = 1;
 const MAC: u64 = 0x010000000002;
 const MAC_BYTES: u64 = 6;
 const WORD: u64 = 8;
@@ -33,9 +32,7 @@ pub fn nic_new() -> Nic {
     let mut config = ChunkSeq::new[u8]();
     config.resize(NET_CONFIG_BYTES, 0);
     let _ = net_config(in state, inout config.as_slice_mut());
-    // Each RX chain must hold a complete frame.
-    let features = net_device_features(in state);
-    let offered = features ^ (features & NET_F_MRG_RXBUF);
+    let offered = net_device_features(in state);
     Nic { state, frames: ChunkSeq::new[u8](), front: 0, config, offered }
 }
 
@@ -76,22 +73,26 @@ pub fn loopback(inout nic: Nic, in readable: Slice[u8]) {
     let _ = nic.frames.try_copy_from(offset +% LENGTH_BYTES, in readable[header..readable.len()]);
 }
 
-// The response starts zeroed. A short or mixed-direction chain consumes
-// no frame. The caller publishes a zero-length completion for that chain.
-pub fn receive(inout nic: Nic, readable_empty: bool, inout response: Slice[u8]) -> u64 {
-    if pending(in nic) == 0 {
-        return 0;
-    }
+// The caller has checked that a frame is queued. The shared model
+// counts single-chain deliveries here. A merge waits for all buffers.
+pub fn first_buffer(inout nic: Nic, readable_empty: bool, writable: u64) -> (u8, u64) {
     let slot = nic.front *% stride();
     let length = widen_u64(nic.frames.try_read_u16_le(slot).unwrap_or(0));
-    if net_rx_first(inout nic.state, PAIR, length, readable_empty, response.len()) != NET_RX_ONE {
-        return 0;
-    }
-    let frame = slot +% LENGTH_BYTES;
-    response.try_write_u16_le(NUM_BUFFERS_OFFSET, SINGLE_BUFFER);
+    let plan = net_rx_first(inout nic.state, PAIR, length, readable_empty, writable);
+    (plan, NET_HDR_BYTES +% length)
+}
+
+// The transport lays the response ranges of consecutive chains next to
+// each other in the staging buffer. Only the first receives a header.
+pub fn receive(inout nic: Nic, chains: u64, inout response: Slice[u8]) {
+    let frame = nic.front *% stride() +% LENGTH_BYTES;
+    let length = response.len() -% NET_HDR_BYTES;
+    response.try_write_u16_le(NUM_BUFFERS_OFFSET, wrapping_u16(chains));
     let _ = response.try_copy_from(NET_HDR_BYTES, in nic.frames[frame..frame +% length]);
+    if chains > 1 {
+        net_rx_merged(inout nic.state, PAIR, chains);
+    }
     nic.front = (nic.front +% 1) % NET_RX_BACKLOG;
-    NET_HDR_BYTES +% length
 }
 
 test {
@@ -109,11 +110,16 @@ test {
         packet.try_set(1, 0);
         packet.try_set(NET_HDR_BYTES, 123);
         loopback(inout nic, in packet.as_slice());
-        if receive(inout nic, true, inout reply[0..31]) != 0 || pending(in nic) != 1 {
+        let (short, _) = first_buffer(inout nic, true, 31);
+        if short == NET_RX_ONE || pending(in nic) != 1 {
             return false;
         }
-        if receive(inout nic, true, inout reply.as_slice_mut()) != 32
-            || reply.try_get(NET_HDR_BYTES) != Option::Some(123)
+        let (plan, length) = first_buffer(inout nic, true, reply.len());
+        if plan != NET_RX_ONE || length != 32 {
+            return false;
+        }
+        receive(inout nic, 1, inout reply[0..length]);
+        if reply.try_get(NET_HDR_BYTES) != Option::Some(123)
             || reply.try_read_u16_le(NUM_BUFFERS_OFFSET) != Option::Some(1)
             || pending(in nic) != 0
         {

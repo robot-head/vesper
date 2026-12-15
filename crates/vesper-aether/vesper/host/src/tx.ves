@@ -5,7 +5,8 @@ use super::packed::{
     PACKED_EVENT_ALIGN
 };
 use super::disk::{Disk, request};
-use super::nic::{Nic, pending, loopback, receive};
+use super::nic::{Nic, pending, loopback, receive, first_buffer, nic_new, nic_activate};
+use @vesper/aether-net::{NET_RX_SMALL, NET_RX_NO_HEADER, NET_RX_ONE, NET_RX_MORE, NET_F_MRG_RXBUF};
 use super::socket::{Socket, socket_pending, socket_tx, socket_rx, socket_full};
 use @vesper/aether-mmio::{
     MmioQueue, MMIO_F_EVENT_IDX, MMIO_F_INDIRECT_DESC, MMIO_F_IN_ORDER, MMIO_F_RING_PACKED
@@ -318,6 +319,52 @@ fn publish(base: u64, q: MmioQueue, packed: bool, index: u64, result: Used) eff 
     let _ = KvmHost::store(used +% RING_HEADER +% slot *% USED_STRIDE, in entry, USED_STRIDE);
 }
 
+// Compute the end of one RX frame in the contiguous response buffer.
+// Leave every chain posted when a mergeable frame still needs room.
+// An empty completion consumes a malformed or undersized single chain.
+fn frame_end(
+    inout nic: Nic,
+    in chains: Slice[Chain],
+    start: u64,
+    inout response: Slice[u8]
+) -> Result[Option[u64], ()] {
+    let first = match chains.try_get(start) {
+        Option::Some(chain) => chain,
+        Option::None => return Result::Err(()),
+    };
+    let (plan, need) = first_buffer(
+        inout nic,
+        first.input == first.input_end,
+        first.reply_end -% first.reply
+    );
+    if plan == NET_RX_SMALL {
+        return Result::Ok(Option::Some(first.reply));
+    }
+    if plan == NET_RX_NO_HEADER {
+        return Result::Err(());
+    }
+    let end = first.reply +% need;
+    let mut count: u64 = 1;
+    if plan == NET_RX_MORE {
+        let mut room = first.reply_end;
+        while room < end {
+            let chain = match chains.try_get(start +% count) {
+                Option::Some(chain) => chain,
+                Option::None => return Result::Ok(Option::None),
+            };
+            if chain.input != chain.input_end || chain.reply == chain.reply_end {
+                return Result::Err(());
+            }
+            room = chain.reply_end;
+            count = count +% 1;
+        }
+    } else if plan != NET_RX_ONE {
+        return Result::Err(());
+    }
+    receive(inout nic, count, inout response[first.reply..end]);
+    Result::Ok(Option::Some(end))
+}
+
 // No requests are processed until all descriptors and response ranges
 // have been checked. Store the used index after publishing every result.
 fn complete(
@@ -350,19 +397,30 @@ fn complete(
     let mut count: u64 = 0;
     let mut first: u64 = 0;
     let mut entry = Used { id: 0, written: 0 };
+    let mut frame_limit: u64 = 0;
     for chain in batch.chains.as_slice() {
         let mut written = chain.reply_end -% chain.reply;
         if kind == QueueKind::NetTx {
             loopback(inout backends.nic, in batch.bytes[chain.input..chain.input_end]);
         } else if kind == QueueKind::NetRx {
-            if pending(in backends.nic) == 0 {
-                break;
+            if chain.reply >= frame_limit {
+                if pending(in backends.nic) == 0 {
+                    break;
+                }
+                match frame_end(
+                    inout backends.nic,
+                    in batch.chains.as_slice(),
+                    count,
+                    inout batch.response.as_slice_mut()
+                ) {
+                    Result::Err(_) => return Option::None,
+                    Result::Ok(Option::None) => break,
+                    Result::Ok(Option::Some(end)) => frame_limit = end,
+                }
             }
-            written = receive(
-                inout backends.nic,
-                chain.input == chain.input_end,
-                inout batch.response[chain.reply..chain.reply_end]
-            );
+            if frame_limit < chain.reply_end {
+                written = frame_limit -% chain.reply;
+            }
         } else if kind == QueueKind::SocketTx {
             if socket_full(in backends.socket) {
                 break;
@@ -612,6 +670,53 @@ pub fn transmit(
 }
 
 test {
+    fn test_frame_merge_waits_for_three_chains() -> bool {
+        let mut nic = nic_new();
+        nic_activate(inout nic, NET_F_MRG_RXBUF);
+        let mut packet = ChunkSeq::new[u8]();
+        packet.resize(48, 0);
+        packet.try_set(47, 123);
+        loopback(inout nic, in packet.as_slice());
+        let mut chains = ChunkSeq::new[Chain]();
+        let first = Chain {
+            input: 0,
+            input_end: 0,
+            reply: 0,
+            reply_end: 12,
+            head: 0,
+            slots: 1,
+            first_write: 0,
+            end_write: 1
+        };
+        let mut next = first;
+        next.reply = 12;
+        next.reply_end = 24;
+        chains.push(first);
+        chains.push(next);
+        let mut response = ChunkSeq::new[u8]();
+        response.resize(64, 0);
+        response.try_set(48, 7);
+        match frame_end(inout nic, in chains.as_slice(), 0, inout response.as_slice_mut()) {
+            Result::Ok(Option::None) => {},
+            _ => return false,
+        }
+        if pending(in nic) != 1 || response.try_read_u16_le(10) != Option::Some(0) {
+            return false;
+        }
+        next.reply = 24;
+        next.reply_end = 64;
+        chains.push(next);
+        match frame_end(inout nic, in chains.as_slice(), 0, inout response.as_slice_mut()) {
+            Result::Ok(Option::Some(end)) =>
+                end == 48
+                    && pending(in nic) == 0
+                    && response.try_read_u16_le(10) == Option::Some(3)
+                    && response.try_get(47) == Option::Some(123)
+                    && response.try_get(48) == Option::Some(7),
+            _ => false,
+        }
+    }
+
     fn test_indirect_table_requires_complete_entries_outside_the_ring() -> bool {
         let q = MmioQueue { max: 128, num: 4, ready: true, desc: 0, driver: 64, device: 80 };
         valid_table(q, 192, false, 128, 64)

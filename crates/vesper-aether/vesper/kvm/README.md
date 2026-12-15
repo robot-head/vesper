@@ -315,14 +315,18 @@ that returns an I/O error and leaves both disk copies unchanged.
 MMIO address 0xf0002000 exposes one queue pair with a 1,500-byte
 MTU and MAC address 02:00:00:00:00:01. This is an in-memory loopback
 with no host network access. Queue 1 transmits a frame to the device.
-Queue 0 receives it into one writable chain with a new 12-byte header.
+Queue 0 receives it with a new 12-byte header.
 The `@vesper/aether-net` model validates transmit headers and accounts
 for up to 256 pending frames. A transmit notification also checks for
 posted receive buffers. If none are ready the frame waits for an RX
-notification. A short receive chain completes with zero used bytes
-and leaves the frame queued. Reset drops the backlog. The guest
-can negotiate MAC, link status and MTU. Mergeable receive buffers
-and multiple queue pairs are disabled.
+notification. Without mergeable buffers, a short receive chain completes
+with zero used bytes and leaves the frame queued. With `MRG_RXBUF`,
+the first buffer must hold the header. The runner waits until enough
+writable chains are posted for the whole frame and puts the chain count
+in `num_buffers`. Replay checks a delayed second chain, preservation of
+unused bytes, a short header and a malformed continuation. Reset drops
+the backlog. The guest can also negotiate MAC, link status and MTU.
+Multiple queue pairs are disabled.
 
 ## VirtIO vsock
 

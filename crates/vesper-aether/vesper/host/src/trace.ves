@@ -39,6 +39,9 @@ pub copy enum Fixture {
     BlockTableWrite,
     Network,
     NetworkHint,
+    NetworkMerge,
+    NetworkMergeShort,
+    NetworkMergeBad,
     NetworkTxWritable,
     NetworkRxTable,
     SocketStream,
@@ -1119,7 +1122,7 @@ fn packed_block_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] 
 // Poison after the payload checks that only the used length is copied.
 const PAIR_NOTIFY: u32 = 24;
 const PAIR_HALT: u32 = 30;
-const NETWORK_HINT_HALT: u32 = 26;
+const NETWORK_RETRY_HALT: u32 = 26;
 
 fn network_prepare(in h: Driver) eff [Ffi[KvmHost]] {
     let ram = h.code;
@@ -1196,6 +1199,60 @@ fn network_reply(in h: Driver, step: u32) -> bool eff [Ffi[KvmHost]] {
     }
 }
 
+fn merge_fixture(fixture: Fixture) -> bool {
+    fixture == Fixture::NetworkMerge
+        || fixture == Fixture::NetworkMergeShort
+        || fixture == Fixture::NetworkMergeBad
+}
+
+// Post a 16-byte writable chain for a 32-byte frame, then a second
+// 24-byte chain. The gap in notifications must leave the first posted.
+fn merge_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
+    let ram = h.code;
+    if step == 0 {
+        network_prepare(in h);
+        let first: u64 = if h.fixture == Fixture::NetworkMergeShort {
+            0x0000000200000008
+        } else {
+            0x0000000200000010
+        };
+        put(ram, 0x13008, first);
+        if h.fixture == Fixture::NetworkMergeBad {
+            // Descriptor one is readable and chains into writable two.
+            put(ram, 0x13018, 0x0002000100000004);
+        }
+    }
+    if step <= PAIR_NOTIFY {
+        if !network_reply(in h, step) {
+            return (-1, EIO);
+        }
+        return pair_access(in h, step, false);
+    }
+    if step == 25 {
+        if word(ram, 0x15000) != 0
+            || word(ram, 0x19000) != MMIO_POISON
+            || word(ram, 0x18000) != 1 << 16
+        {
+            return (-1, EIO);
+        }
+        put(ram, 0x14000, 0x0001000000020000);
+        return pair_access(in h, 27, false);
+    }
+    if word(ram, 0x15000) != 2 << 16
+        || word(ram, 0x15004) != 16 << 32
+        || word(ram, 0x1500c) != 0x1000000001
+        || word(ram, 0x19000) != 0
+        || word(ram, 0x19008) != 0x1122334400020000
+        || word(ram, 0x1a000) != 0x8877665544332211
+        || word(ram, 0x1a008) != 0x0123456789abcdef
+        || word(ram, 0x1a010) != MMIO_POISON
+    {
+        return (-1, EIO);
+    }
+    put(h.area, 8, 5);
+    (0, 0)
+}
+
 fn network_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
     // The first receive notification announces zero chains even though
     // one is posted. TX must respect that bound until another RX kick.
@@ -1206,7 +1263,7 @@ fn network_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
             }
             return pair_access(in h, step, false);
         }
-        if step == NETWORK_HINT_HALT {
+        if step == NETWORK_RETRY_HALT {
             if !network_reply(in h, 25) {
                 return (-1, EIO);
             }
@@ -1257,7 +1314,17 @@ fn pair_access(in h: Driver, step: u32, socket: bool) -> (i32, u32) eff [Ffi[Kvm
             }
         ),
         8 => (0x24, MMIO_WRITE, 0),
-        9 => (0x20, MMIO_WRITE, if socket { 2 } else { 0x10028 }),
+        9 => (
+            0x20,
+            MMIO_WRITE,
+            if socket {
+                2
+            } else if merge_fixture(h.fixture) {
+                0x18028
+            } else {
+                0x10028
+            }
+        ),
         10 => (0x70, MMIO_WRITE, 11),
         11 | 17 => (0x38, MMIO_WRITE, 4),
         12 => (0x80, MMIO_WRITE, 0x13000),
@@ -1551,6 +1618,8 @@ fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
     match h.fixture {
         Fixture::SocketStream | Fixture::SocketPacket | Fixture::SocketShortRx =>
             return socket_trace(in h, index -% IO_RUN),
+        Fixture::NetworkMerge | Fixture::NetworkMergeShort | Fixture::NetworkMergeBad =>
+            return merge_trace(in h, index -% IO_RUN),
         Fixture::Network
         | Fixture::NetworkHint
         | Fixture::NetworkTxWritable
@@ -1844,6 +1913,11 @@ pub fn save_devices(inout h.{ok, fixture, devices}: Driver, sink report: DeviceR
                 && report.block_bus.chains_completed == widen_u64(BLOCK_HALT -% BLOCK_NOTIFY)
                 && report.disk.try_read_u64_le(SECOND_SECTOR) == Option::Some(UNFLUSHED_WORD)
                 && report.flushed.try_read_u64_le(SECOND_SECTOR) == Option::Some(FLUSHED_WORD),
+        Fixture::NetworkMerge =>
+            report.network.tx_frames == 1
+                && report.network.rx_frames == 1
+                && report.network.rx_merged == 1
+                && report.network_bus.chains_completed == 3,
         Fixture::NetworkHint =>
             report.network.tx_frames == 1
                 && report.network.rx_frames == 1
@@ -1901,7 +1975,10 @@ pub fn complete(in h: Driver, status: i64) -> bool {
         Fixture::ProbeOnly => h.calls == PROBE_CALLS && status == 0,
         Fixture::Guest => h.calls == HALT_RUN +% 1 && status == 0,
         Fixture::Pvh => h.calls == HALT_RUN +% 1 && status == 0,
-        Fixture::NetworkHint => h.calls == IO_RUN +% NETWORK_HINT_HALT && status == 0,
+        Fixture::NetworkMergeShort => h.calls == IO_RUN +% PAIR_NOTIFY && status == 1,
+        Fixture::NetworkMergeBad => h.calls == IO_RUN +% PAIR_NOTIFY +% 1 && status == 1,
+        Fixture::NetworkMerge | Fixture::NetworkHint =>
+            h.calls == IO_RUN +% NETWORK_RETRY_HALT && status == 0,
         Fixture::SocketStream | Fixture::SocketPacket | Fixture::Network =>
             h.calls == IO_RUN +% PAIR_HALT && status == 0 && h.output.try_get(0) == Option::None,
         Fixture::SocketShortRx | Fixture::NetworkTxWritable | Fixture::NetworkRxTable =>
