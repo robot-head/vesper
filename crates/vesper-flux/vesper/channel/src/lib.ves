@@ -12,7 +12,8 @@ use @vesper/flux-tls::{
 
 use @vesper/flux-wire::KwErr;
 use @vesper/flux-wire::kafka_api::{
-    API_VERSIONS, req_api_versions, resp_api_versions, resp_header, r16
+    API_VERSIONS, I32_MAX, P_CORRELATION, client_flexible_response, r32, req_api_versions,
+    resp_api_versions, resp_header, r16
 };
 
 const DISCOVERY_VERSION: i64 = 0;
@@ -21,6 +22,7 @@ const VERSION_MAX: u64 = 2;
 const READ_CHUNK: u64 = 4096;
 
 pub copy enum ChannelError {
+    DiscoveryRequired,
     ChannelWire {
         error: KwErr
     },
@@ -43,6 +45,7 @@ pub struct Channel {
     socket: Socket,
     client: TlsClient,
     negotiated: bool,
+    correlation: i64,
     versions: ChunkSeq[i64]
 }
 
@@ -161,7 +164,13 @@ pub fn channel_open(
             Fail::raise(ChannelError::ChannelTls { error })
         },
     };
-    let mut channel = Channel { socket, client, negotiated: false, versions: ChunkSeq::new[i64]() };
+    let mut channel = Channel {
+        socket,
+        client,
+        negotiated: false,
+        correlation: 0,
+        versions: ChunkSeq::new[i64]()
+    };
     let _ = drive(inout channel, true, in host[0..0], 0);
     channel
 }
@@ -201,6 +210,7 @@ pub fn channel_negotiate(
     let count = versions.len() / VERSION_WORDS;
     channel.versions = versions;
     channel.negotiated = true;
+    channel.correlation = correlation;
     count
 }
 
@@ -226,6 +236,47 @@ pub fn channel_call(
         }
     }
     drive(inout channel, false, in request, max_response)
+}
+
+// The signed Kafka request ID wraps just like the reference i32 counter.
+pub fn channel_next_id(in channel: Channel) -> i64 {
+    let maximum = wrapping_i64(I32_MAX);
+    if channel.correlation == maximum {
+        -1 -% maximum
+    } else {
+        channel.correlation +% 1
+    }
+}
+
+// Use with the Flux request encoders after discovery. A rejected request
+// does not consume an ID. A response consumes it even if its tags are invalid.
+pub fn channel_request(
+    inout channel: Channel,
+    in request: Slice[u8],
+    max_response: u64
+) -> ChunkSeq[u8] eff [Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
+    if !channel.negotiated {
+        Fail::raise(ChannelError::DiscoveryRequired);
+    }
+    let expected = channel_next_id(in channel);
+    handle Fail[KwErr] in {
+        let mut at = LENGTH_SIZE;
+        let key = r16(in request, inout at);
+        let _ = r16(in request, inout at);
+        if r32(in request, inout at) != expected {
+            Fail::raise(KwErr::WireProtocol(P_CORRELATION));
+        }
+        let mut reply = channel_call(inout channel, in request, max_response);
+        channel.correlation = expected;
+        let start = resp_header(in reply.as_slice(), expected, client_flexible_response(key));
+        let end = reply.len();
+        let _ = reply.try_copy_within(start, end, 0);
+        reply.resize(end -% start, 0);
+        reply
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
 }
 
 // Return the last correlation ID consumed by the PLAIN or SCRAM exchange.
@@ -259,7 +310,10 @@ pub fn channel_authenticate(
         raise(error, _) => Result::Err(error),
     };
     match result {
-        Result::Ok(id) => id,
+        Result::Ok(id) => {
+            channel.correlation = id;
+            id
+        },
         Result::Err(error) => {
             retire(inout channel, false);
             Fail::raise(ChannelError::ChannelAuth { error })
