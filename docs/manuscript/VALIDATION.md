@@ -1551,6 +1551,43 @@ comments, all four casts, invalid targets and a missing right operand.
 Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io stage2_infix_grouping_matches_lowering -- --exact`.
 
+## Chapter 1 parser operator consumption and recursion (#7802)
+
+**Owner review required for all manuscript and evidence changes.**
+The parser masked every token kind into the 128-slot precedence table,
+so a malformed byte could alias an assignment or arithmetic token. The
+new guard returns zero outside the table. `unknown_operator` checks the
+entire rejected range against the generated front end and lowerer.
+`binary_core` proves agreement over every token byte and every shared
+minimum. It checks enabled state, flags, left or right association, the
+recursive floor and AST tag. The kernel exhausts the finite byte domain
+for the static power and proves the minimum comparison symbolically.
+
+`infix_read_total` covers place validation, diagnostics, trivia and token
+consumption. `infix_operand_total` checks recursive wrapper selection and
+depth restoration. `core_iteration` composes these with entry and both
+limits from the head of the actual core loop through its immediate
+return, cast entry or post-operand continuation. The fuel bound is
+independent of the continuation. Imported inner bodies, formatting,
+valid-place inspection, surface readers and the remaining loop blocks
+still need end-to-end correspondence.
+
+CLI 248, including the guard, matched CLI 237's regenerated equations
+byte for byte. Both matched optimized and unoptimized output, including
+the report, and rejected the extraction controls. Lean 4.35.0 replayed
+the 12 prior infix and 19 new claims together, with 144 required
+dependencies, 15,986 declarations, zero macro markers and only
+`propext`, `Classical.choice` and `Quot.sound`. Reproduce with
+`aspect manuscript test` and
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+
+The standalone Stage 2 probe passed all high token bytes, boundaries,
+assignment chains, valid and invalid wrapping places, option fallback
+chains and malformed operands. Reproduce with
+`cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io stage2_infix_grouping_matches_lowering -- --exact`.
+CLI 237 formatting was unchanged. Lint reported zero denied findings
+and the same 60 warnings by rule, function and message as the baseline.
+
 ## Chapter 1 grammar certificate decoding (#7802)
 
 **Owner review required for all manuscript and evidence changes.**
