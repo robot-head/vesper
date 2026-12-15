@@ -231,6 +231,249 @@ fn connected_keys() -> (DataKeys, DataKeys, port::vesper__warp_2tls__route__Rout
     pair
 }
 
+fn raw(responder: port::Responder) -> port::RawPath {
+    const CAPACITY: u64 = 2;
+    const MAX_LEAD_NS: u64 = INITIAL_RTT_NS;
+    port::raw_new(
+        responder,
+        MIN_INITIAL as u64,
+        ACK_DELAY_NS,
+        ACK_DELAY_EXPONENT,
+        ACK_DELAY_EXPONENT,
+        INITIAL_RTT_NS,
+        HISTORY,
+        CAPACITY,
+        MAX_LEAD_NS,
+        0,
+    )
+    .unwrap()
+}
+
+fn raw_packet(raw: &mut port::RawPath, keys: &mut DataKeys, cid: &[u8], now: u64) -> Vec<u8> {
+    let mut buf = vec![0; MIN_INITIAL];
+    let n = port::raw_send(raw, keys, cid, now, &mut buf).unwrap();
+    buf.truncate(n as usize);
+    buf
+}
+
+#[test]
+fn raw_echo_and_ack_retire_only_ack_eliciting_packets() {
+    const STREAM: u64 = 12;
+    const OFFSET: u64 = 4096;
+    const DATA: &[u8] = b"raw echo";
+    let (mut client, mut server, _) = connected_keys();
+    let mut tx = raw(port::Responder::Discard);
+    let mut rx = raw(port::Responder::Echo);
+    assert!(port::raw_offer(&mut tx, STREAM, OFFSET, true, DATA).unwrap());
+    assert!(port::raw_send(&mut tx, &mut client, SERVER_SCID, 0, &mut []).is_err());
+    assert_eq!(tx.as_ref().queued(), 1);
+    let mut request = raw_packet(&mut tx, &mut client, SERVER_SCID, 0);
+    let mut damaged = request.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    assert!(port::raw_open(&mut rx, &mut server, &mut damaged, SERVER_SCID, 1).is_err());
+    assert_eq!(rx.as_ref().report().stream_frames, 0);
+    assert_eq!(rx.as_ref().queued(), 0);
+    let mut duplicate = request.clone();
+    let got = port::raw_open(&mut rx, &mut server, &mut request, SERVER_SCID, 1).unwrap();
+    assert_eq!(got.packet_number, 0);
+    assert!(port::raw_open(&mut rx, &mut server, &mut duplicate, SERVER_SCID, 1).is_err());
+    assert_eq!(rx.as_ref().report().echoed_bytes, DATA.len() as u64);
+    let mut response = raw_packet(&mut rx, &mut server, CLIENT_SCID, 1);
+    let echo = port::raw_open(&mut tx, &mut client, &mut response, CLIENT_SCID, 2).unwrap();
+    let data = &response[echo.header_len as usize..][..echo.payload_len as usize];
+    // The echoed STREAM, including ID, offset, length and FIN, follows the ACK.
+    let original = &request[got.header_len as usize..][..got.payload_len as usize];
+    assert!(data.len() > original.len() && data.ends_with(original));
+    assert_eq!(tx.as_ref().report().received_bytes, DATA.len() as u64);
+    assert_eq!(tx.as_ref().report().acked, 1);
+    let mut ack = raw_packet(&mut tx, &mut client, SERVER_SCID, 2);
+    port::raw_open(&mut rx, &mut server, &mut ack, SERVER_SCID, 3).unwrap();
+    assert!(raw_packet(&mut rx, &mut server, CLIENT_SCID, 3).is_empty());
+    assert_eq!(tx.as_ref().report().ack_only, 1);
+    assert_eq!(rx.as_ref().report().ack_only, 0);
+    for path in [&tx, &rx] {
+        let stats = path.as_ref().report();
+        assert_eq!(stats.parked, 1);
+        assert_eq!(stats.acked, 1);
+        assert_eq!(stats.lost, 0);
+        let bbr = port::raw_stats(path, 3).get().unwrap();
+        assert_eq!(bbr.inflight, 0);
+        assert!(bbr.delivered > 0);
+    }
+}
+
+#[test]
+fn raw_oversized_reply_falls_back_to_ack_only() {
+    let (mut client, mut server, _) = connected_keys();
+    let mut tx = raw(port::Responder::Discard);
+    let mut rx = raw(port::Responder::Echo);
+    let data = [7u8; MIN_INITIAL];
+    // Find the exact largest frame the path accepts. A response cannot
+    // fit the same STREAM and an ACK under the negotiated packet budget.
+    let largest = (1..=MIN_INITIAL)
+        .rev()
+        .find(|&len| port::raw_offer(&mut tx, STREAM_ID, 0, false, &data[..len]).is_ok_and(|ok| ok))
+        .unwrap();
+    assert_eq!(tx.as_ref().queued(), 1);
+    let mut request = raw_packet(&mut tx, &mut client, SERVER_SCID, 0);
+    port::raw_open(&mut rx, &mut server, &mut request, SERVER_SCID, 1).unwrap();
+    let mut ack = raw_packet(&mut rx, &mut server, CLIENT_SCID, 1);
+    port::raw_open(&mut tx, &mut client, &mut ack, CLIENT_SCID, 2).unwrap();
+    assert_eq!(rx.as_ref().report().received_bytes, largest as u64);
+    assert_eq!(rx.as_ref().report().oversize_replies, 1);
+    assert_eq!(rx.as_ref().report().ack_only, 1);
+    assert_eq!(tx.as_ref().report().received_bytes, 0);
+    assert_eq!(tx.as_ref().report().acked, 1);
+    assert_eq!(rx.as_ref().queued(), 0);
+}
+
+#[test]
+fn raw_failed_probe_preserves_one_slot_history_and_late_ack() {
+    const SINGLE: u64 = 1;
+    let (mut client, mut server, _) = connected_keys();
+    let mut tx = port::raw_new(
+        port::Responder::Discard,
+        MIN_INITIAL as u64,
+        ACK_DELAY_NS,
+        ACK_DELAY_EXPONENT,
+        ACK_DELAY_EXPONENT,
+        INITIAL_RTT_NS,
+        SINGLE,
+        SINGLE,
+        INITIAL_RTT_NS,
+        0,
+    )
+    .unwrap();
+    let mut rx = raw(port::Responder::Discard);
+    assert!(port::raw_offer(&mut tx, STREAM_ID, 0, false, b"held").unwrap());
+    let mut packet = raw_packet(&mut tx, &mut client, SERVER_SCID, 0);
+    port::raw_open(&mut rx, &mut server, &mut packet, SERVER_SCID, 1).unwrap();
+    let mut ack = raw_packet(&mut rx, &mut server, CLIENT_SCID, 1);
+    let now = port::raw_deadline(&tx);
+    assert!(
+        port::raw_timeout(&mut tx, &mut client, now)
+            .unwrap()
+            .packets
+            .get()
+            > 0
+    );
+    let mut out = [0; MIN_INITIAL];
+    assert!(port::raw_send(&mut tx, &mut client, SERVER_SCID, now, &mut out).is_err());
+    assert_eq!(tx.as_ref().path().next_pn(), 1);
+    assert_eq!(tx.as_ref().report().parked, 1);
+    assert!(port::raw_stats(&tx, now).get().unwrap().inflight > 0);
+    port::raw_open(&mut tx, &mut client, &mut ack, CLIENT_SCID, now).unwrap();
+    assert_eq!(tx.as_ref().report().acked, 1);
+    assert_eq!(port::raw_stats(&tx, now).get().unwrap().inflight, 0);
+    assert!(raw_packet(&mut tx, &mut client, SERVER_SCID, now).is_empty());
+}
+
+#[test]
+fn raw_lost_echo_fires_pto_without_replaying_stream_bytes() {
+    const DATA: &[u8] = b"first";
+    const LOST: u8 = 1;
+    let (mut client, mut server, _) = connected_keys();
+    let mut tx = raw(port::Responder::Discard);
+    let mut rx = raw(port::Responder::Echo);
+    assert!(port::raw_offer(&mut tx, STREAM_ID, 0, false, DATA).unwrap());
+    let mut request = raw_packet(&mut tx, &mut client, SERVER_SCID, 0);
+    port::raw_open(&mut rx, &mut server, &mut request, SERVER_SCID, 1).unwrap();
+    assert!(!raw_packet(&mut rx, &mut server, CLIENT_SCID, 1).is_empty());
+    // Drop the complete response, including its ACK.
+    let now = port::raw_deadline(&rx);
+    assert!(now > INITIAL_RTT_NS && now < u64::MAX);
+    assert!(
+        port::raw_timeout(&mut rx, &mut server, now)
+            .unwrap()
+            .packets
+            .get()
+            > 0
+    );
+    let mut probe = raw_packet(&mut rx, &mut server, CLIENT_SCID, now);
+    port::raw_open(&mut tx, &mut client, &mut probe, CLIENT_SCID, now + 1).unwrap();
+    assert_eq!(tx.as_ref().report().stream_frames, 0);
+    let mut ack = raw_packet(&mut tx, &mut client, SERVER_SCID, now + 1);
+    let end = now + 2;
+    port::raw_open(&mut rx, &mut server, &mut ack, SERVER_SCID, end).unwrap();
+    let report = rx.as_ref().report();
+    assert_eq!(report.lost, 1);
+    assert_eq!(report.parked, report.acked + report.lost);
+    let events = rx.as_ref().path().recovery().state().n_events;
+    assert!((0..events).any(|i| {
+        let e = port::raw_event(&rx, i).unwrap();
+        e.kind.get() == LOST && e.pn == 0
+    }));
+    let bbr = port::raw_stats(&rx, end).get().unwrap();
+    assert!(bbr.lost > 0);
+    assert_eq!(bbr.inflight, 0);
+    assert!(raw_packet(&mut rx, &mut server, CLIENT_SCID, end).is_empty());
+}
+
+#[test]
+fn raw_bulk_stream_obeys_bbr_and_backpressures_a_full_queue() {
+    const CHUNKS: u64 = 300;
+    const DATA: &[u8] = &[7; 1_000];
+    const MAX_STEPS: u64 = 10_000;
+    const STEP_NS: u64 = 1_000_000;
+    let (mut client, mut server, _) = connected_keys();
+    let mut tx = raw(port::Responder::Discard);
+    let mut rx = raw(port::Responder::Echo);
+    let mut sent = 0;
+    let mut deferred = 0;
+    let mut paced = 0;
+    let mut now = 0;
+    for _ in 0..MAX_STEPS {
+        while sent < CHUNKS {
+            let offset = sent * DATA.len() as u64;
+            if !port::raw_offer(&mut tx, STREAM_ID, offset, false, DATA).unwrap() {
+                deferred += 1;
+                break;
+            }
+            sent += 1;
+        }
+        let earliest = port::raw_stats(&tx, now).get().unwrap().next_edt_ns;
+        let before = tx.as_ref().report().parked;
+        let mut request = raw_packet(&mut tx, &mut client, SERVER_SCID, now);
+        if tx.as_ref().report().parked > before {
+            assert!(now >= earliest);
+            if tx.as_ref().queued() > 0 {
+                let next = port::raw_stats(&tx, now).get().unwrap().next_edt_ns;
+                if next > now {
+                    assert!(raw_packet(&mut tx, &mut client, SERVER_SCID, now).is_empty());
+                    assert_eq!(port::raw_deadline(&tx), next);
+                    paced += 1;
+                }
+            }
+        }
+        now += STEP_NS;
+        if !request.is_empty() {
+            port::raw_open(&mut rx, &mut server, &mut request, SERVER_SCID, now).unwrap();
+        }
+        let mut response = raw_packet(&mut rx, &mut server, CLIENT_SCID, now);
+        now += STEP_NS;
+        if !response.is_empty() {
+            port::raw_open(&mut tx, &mut client, &mut response, CLIENT_SCID, now).unwrap();
+        }
+        if tx.as_ref().report().stream_frames == CHUNKS && rx.as_ref().report().acked == CHUNKS {
+            break;
+        }
+    }
+    assert_eq!(sent, CHUNKS);
+    assert!(deferred > 0 && paced > 0);
+    for path in [&tx, &rx] {
+        let report = path.as_ref().report();
+        assert_eq!(report.stream_frames, CHUNKS);
+        assert_eq!(report.received_bytes, CHUNKS * DATA.len() as u64);
+        assert_eq!(report.parked, CHUNKS);
+        assert_eq!(report.acked, CHUNKS);
+        assert_eq!(report.lost, 0);
+        assert_eq!(path.as_ref().queued(), 0);
+        let bbr = port::raw_stats(path, now).get().unwrap();
+        assert!(bbr.max_bw > 0);
+        assert_eq!(bbr.inflight, 0);
+    }
+}
+
 fn new_mux() -> port::vesper__warp_2tls__mux__Mux {
     port::mux_new(
         MIN_INITIAL as u64,
