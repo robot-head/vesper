@@ -704,6 +704,14 @@ literal = '''# [ { . text } ]'''
     assert_eq!(f.text(), POLICY_SOURCE);
 }
 #[test]
+fn empty_string_constructor_keeps_the_caller_in_checked_lint() {
+    let f = Fixture::new("pub fn blank() -> String { String::new() }\n");
+    let report = f.json(&["--json"]);
+    assert_eq!(report["status"], "checked");
+    assert_eq!(report["skipped"], serde_json::json!([]));
+}
+
+#[test]
 fn discovers_package_policy_and_rejects_invalid_manifest() {
     let f = Fixture::new(POLICY_SOURCE);
     fs::write(
