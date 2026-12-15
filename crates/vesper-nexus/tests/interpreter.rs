@@ -630,6 +630,57 @@ fn bulk_memory_preserves_overlap_bounds_and_segment_lifetime() {
 }
 
 #[test]
+fn typed_callbacks_preserve_signature_identity_and_reject_host_words() {
+    const SOURCE: &str = r#"(module
+        (type $f (func (param i32) (result i32)))
+        (type $same (func (param i32) (result i32)))
+        (type $other (func (param i32) (result i64)))
+        (func $inc (type $f) local.get 0 i32.const 1 i32.add)
+        (func $wrong (type $other) local.get 0 i64.extend_i32_u)
+        (elem declare func $inc $wrong)
+        (global $target (ref $same) (ref.func $inc))
+        (func $pair (result (ref $f) i32) global.get $target i32.const 41)
+        (func $apply (export "apply") (param (ref $same) i32) (result i32)
+            local.get 1 local.get 0 return_call_ref $f)
+        (func (export "optional") (param (ref null $same)) (result i32)
+            i32.const 0 local.get 0 call_ref $f)
+        (func (export "run") (result i32) call $pair call $apply))"#;
+    let bytes = wat::parse_str(SOURCE).unwrap();
+    let engine = engine();
+    let module = Module::new(&engine, &bytes).unwrap();
+    let mut store = Store::new(&engine, ());
+    store.set_fuel(BUDGET).unwrap();
+    let function = Instance::new(&mut store, &module, &[])
+        .unwrap()
+        .get_typed_func::<(), u32>(&mut store, RUN)
+        .unwrap();
+    store.set_fuel(BUDGET).unwrap();
+    let expected = function.call(&mut store, ()).unwrap();
+    let actual = wasm_core(&bytes, RUN, &[], &mut [], BUDGET);
+    assert_eq!((actual.status, actual.value), (OK, expected.into()));
+    assert_eq!(actual.consumed, BUDGET - store.get_fuel().unwrap());
+    for raw in [0, 1, 2, u64::MAX] {
+        let refused = wasm_core(&bytes, "apply", &[raw, 0], &mut [], BUDGET);
+        assert_eq!((refused.status, refused.consumed), (LINK_ERROR, 0));
+        let nullable = wasm_core(&bytes, "optional", &[raw], &mut [], BUDGET);
+        assert_eq!(
+            nullable.status,
+            if raw == 0 { NULL_REFERENCE } else { LINK_ERROR }
+        );
+    }
+    for bad in [
+        SOURCE.replace("(ref.func $inc)", "(ref.func $wrong)"),
+        SOURCE.replace("(ref.func $inc)", "(ref.null $f)"),
+        SOURCE.replace("return_call_ref $f", "return_call_ref $other"),
+        SOURCE.replace("global.get $target", "ref.null $same"),
+    ] {
+        let bytes = wat::parse_str(bad).unwrap();
+        assert!(Module::validate(&engine, &bytes).is_err());
+        assert_eq!(wasm_validate_core(&bytes), INVALID);
+    }
+}
+
+#[test]
 fn indirect_call_traps_and_global_state_match_across_invocations() {
     let bytes = wat::parse_str(
         r#"(module
@@ -941,6 +992,12 @@ const F64_CONST: &str = "f64.const";
 const REF_EXTERN: &str = "ref.extern ";
 const REF_NULL_FUNC: &str = "ref.null func";
 const REF_NULL_EXTERN: &str = "ref.null extern";
+const REF_NULL_NOEXTERN: &str = "ref.null noextern";
+const REF_NULL_NOFUNC: &str = "ref.null nofunc";
+const REF_NULL_ANY: &str = "ref.null any";
+const REF_NULL_NONE: &str = "ref.null none";
+const REF_NULL_EXN: &str = "ref.null exn";
+const REF_NULL_NOEXN: &str = "ref.null noexn";
 const REF_NULL: &str = "ref.null";
 const REF_FUNC: &str = "ref.func";
 const MALFORMED: &str = "assert_malformed";
@@ -1172,13 +1229,28 @@ fn check_value(
     }
     if matches!(
         literal,
-        REF_NULL_FUNC | REF_NULL_EXTERN | REF_NULL | REF_FUNC
+        REF_NULL_FUNC
+            | REF_NULL_NOFUNC
+            | REF_NULL_EXTERN
+            | REF_NULL_NOEXTERN
+            | REF_NULL_ANY
+            | REF_NULL_NONE
+            | REF_NULL_EXN
+            | REF_NULL_NOEXN
+            | REF_NULL
+            | REF_FUNC
     ) {
         assert!(
             matches!(
                 (literal, output),
-                (REF_NULL_FUNC | REF_NULL, Val::FuncRef(None))
-                    | (REF_NULL_EXTERN | REF_NULL, Val::ExternRef(None))
+                (
+                    REF_NULL_FUNC | REF_NULL_NOFUNC | REF_NULL,
+                    Val::FuncRef(None)
+                ) | (
+                    REF_NULL_EXTERN | REF_NULL_NOEXTERN | REF_NULL,
+                    Val::ExternRef(None)
+                ) | (REF_NULL_ANY | REF_NULL_NONE | REF_NULL, Val::AnyRef(None))
+                    | (REF_NULL_EXN | REF_NULL_NOEXN | REF_NULL, Val::ExnRef(None))
                     | (REF_FUNC, Val::FuncRef(Some(_)))
             ),
             "{line}"
@@ -1344,6 +1416,8 @@ impl<'a> ScriptModule<'a> {
         const UNINITIALIZED_ELEMENT: &str = "\"uninitialized element\"";
         const UNINITIALIZED_AT_TWO: &str = "\"uninitialized element 2\"";
         const TYPE_MISMATCH: &str = "\"indirect call type mismatch\"";
+        const NULL_CALLEE: &str = "\"null function reference\"";
+        const NULL_VALUE: &str = "\"null reference\"";
         // The tail-call scripts exercise over a million guest activations.
         const SCRIPT_BUDGET: u64 = 16_000_000;
         let ScriptStore {
@@ -1446,6 +1520,7 @@ impl<'a> ScriptModule<'a> {
                     (NULL_ELEMENT, Trap::IndirectCallToNull)
                 }
                 TYPE_MISMATCH => (BAD_SIGNATURE, Trap::BadSignature),
+                NULL_CALLEE | NULL_VALUE => (NULL_REFERENCE, Trap::NullReference),
                 _ => panic!("{line}"),
             };
             assert_eq!(actual.status, status, "{line}");
@@ -1833,18 +1908,25 @@ fn live_table_preserves_externrefs_and_growth_on_trap() {
             "{text}"
         );
     }
-    let bytes = wat::parse_str(
+    for source in [
         r#"(module
-      (func $f (export "call"))
-      (table (export "t") 1 funcref (ref.func $f)))"#,
-    )
-    .unwrap();
-    let mut local = wasm_open_core(&bytes, &mut [], BUDGET).unwrap();
-    assert_eq!(wasm_share_table(&mut local).err(), Some(LINK_ERROR));
-    assert_eq!(
-        wasm_invoke(&mut local, "call", &[], &mut [], BUDGET, &mut []).status,
-        OK
-    );
+          (func $f (export "call"))
+          (table (export "t") 1 funcref (ref.func $f)))"#,
+        r#"(module
+          (type $t (func))
+          (table (export "t") 1 funcref)
+          (global $callback (ref $t) (ref.func $f))
+          (func $f (export "call") i32.const 0 global.get $callback table.set))"#,
+    ] {
+        let bytes = wat::parse_str(source).unwrap();
+        Module::validate(&literals.engine, &bytes).unwrap();
+        let mut local = wasm_open_core(&bytes, &mut [], BUDGET).unwrap();
+        assert_eq!(wasm_share_table(&mut local).err(), Some(LINK_ERROR));
+        assert_eq!(
+            wasm_invoke(&mut local, "call", &[], &mut [], BUDGET, &mut []).status,
+            OK
+        );
+    }
 }
 
 #[test]
@@ -2122,7 +2204,20 @@ fn default_array_initializers_retain_identity_and_length() {
 fn upstream_scalar_actions() {
     use std::{env, fs, path::PathBuf};
     // Script, modules, actions (including traps), invalid, malformed.
-    const FILES: [(&str, usize, usize, usize, usize); 84] = [
+    const FILES: [(&str, usize, usize, usize, usize); 97] = [
+        ("bulk-memory/table-sub.wast", 1, 0, 2, 0),
+        ("ref_null.wast", 2, 32, 0, 0),
+        ("local_init.wast", 2, 4, 4, 0),
+        ("br_table.wast", 1, 161, 24, 2),
+        ("unreached-valid.wast", 3, 11, 0, 0),
+        ("ref.wast", 1, 0, 12, 0),
+        ("skip-stack-guard-page.wast", 1, 10, 0, 0),
+        ("ref_as_non_null.wast", 2, 4, 1, 0),
+        ("ref_is_null.wast", 2, 18, 2, 0),
+        ("br_on_null.wast", 3, 6, 1, 0),
+        ("br_on_non_null.wast", 3, 8, 1, 0),
+        ("call_ref.wast", 4, 27, 4, 0),
+        ("return_call_ref.wast", 5, 35, 13, 0),
         ("return_call.wast", 3, 36, 14, 0),
         ("return_call_indirect.wast", 3, 50, 20, 11),
         ("table_grow.wast", 9, 43, 7, 0),

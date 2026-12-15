@@ -4,10 +4,11 @@ use self::{BlobSlot, fuel_charge, PAGE_BYTES, U32_MAX_U64};
 use self::binary::{
     I32, I64, F32, EMPTY, LINK_ERROR, UNREACHABLE, OUT_OF_FUEL, INVALID, STACK_OVERFLOW,
     NULL_REFERENCE, INVALID_CONTINUATION, UNHANDLED_TAG, BOUNDS, TABLE_BOUNDS, NULL_ELEMENT,
-    BAD_SIGNATURE, FUNCREF, ARRAYREF
+    BAD_SIGNATURE, EXTERNREF
 };
 use self::module::{
-    Module, function_at, NO_START, initialize, MULTI_RESULT, Table, table_at, MAX_ELEMENTS
+    Module, function_at, NO_START, initialize, MULTI_RESULT, Table, table_at, MAX_ELEMENTS,
+    ref_kind, non_null
 };
 use self::component::{RUN_PARAMS};
 use self::float::{conversion, convert};
@@ -21,7 +22,7 @@ use self::ops::{
     SUSPEND, RESUME, SIMD, V128_LOAD, V128_STORE, V128_CONST, I64X2_ADD, LANE_BYTES, VECTOR_BYTES,
     CALL_INDIRECT, MEM_GROW, GLOBAL_GET, GLOBAL_SET, REF_NULL, REF_IS_NULL, TABLE_GET, TABLE_SET,
     TABLE_GROW, TABLE_SIZE, TABLE_FILL, TABLE_INIT, ELEM_DROP, REF_EQ, GC_PREFIX, RETURN_CALL,
-    RETURN_CALL_INDIRECT
+    RETURN_CALL_INDIRECT, CALL_REF, RETURN_CALL_REF, REF_AS_NON_NULL, BR_ON_NULL, BR_ON_NON_NULL
 };
 
 pub const ENTRY_COST: u64 = 1;
@@ -678,8 +679,13 @@ fn run(
     if !timer.paused && timer.phase != START_ONLY {
         for i in 0..sig.arity {
             let kind = module.locals.try_get(entry.base +% i).unwrap_or(EMPTY);
-            if (kind == FUNCREF || kind == ARRAYREF) && args.try_get(i).unwrap_or(0) != 0 {
-                return Fail::raise(LINK_ERROR);
+            if ref_kind(kind) {
+                let raw = args.try_get(i).unwrap_or(0);
+                if (raw == 0 && non_null(kind) == kind)
+                    || (raw != 0 && non_null(kind) != non_null(EXTERNREF))
+                {
+                    return Fail::raise(LINK_ERROR);
+                }
             }
         }
     }
@@ -768,8 +774,8 @@ fn run(
         charge(inout charged, budget, cost(op), inout consumed);
         // Calls and explicit traps publish pending fuel. Hardware traps
         // expose the last published counter in Wasmtime's Store.
-        let tail = op == RETURN_CALL || op == RETURN_CALL_INDIRECT;
-        let call = tail || op == CALL || op == CALL_INDIRECT;
+        let tail = op == RETURN_CALL || op == RETURN_CALL_INDIRECT || op == RETURN_CALL_REF;
+        let call = tail || op == CALL || op == CALL_INDIRECT || op == CALL_REF;
         if call || op == TRAP || op == RESUME || op == SUSPEND {
             consumed = charged;
         }
@@ -793,7 +799,12 @@ fn run(
             }
         } else if op == ELSE {
             active.pc = inst.end;
-        } else if op == BR || op == BR_IF || op == BR_TABLE {
+        } else if op == BR
+            || op == BR_IF
+            || op == BR_TABLE
+            || op == BR_ON_NULL
+            || op == BR_ON_NON_NULL
+        {
             if op == BR_TABLE {
                 let selector = pop(inout vm.stack);
                 let offset = if selector < inst.arg {
@@ -806,7 +817,16 @@ fn run(
                     Option::None => return Fail::raise(INVALID),
                 };
             }
-            if op != BR_IF || pop(inout vm.stack) != 0 {
+            let take_branch = if op == BR_ON_NULL || op == BR_ON_NON_NULL {
+                let value = pop(inout vm.stack);
+                if value != 0 {
+                    vm.stack.push(value);
+                }
+                (value == 0) == (op == BR_ON_NULL)
+            } else {
+                op != BR_IF || pop(inout vm.stack) != 0
+            };
+            if take_branch {
                 let target = match program.code.try_get(inst.arg) {
                     Option::Some(v) => v,
                     Option::None => return Fail::raise(INVALID),
@@ -837,6 +857,10 @@ fn run(
                 return Fail::raise(NULL_REFERENCE);
             }
             vm.stack.push(value & U32_MAX_U64);
+        } else if op == REF_AS_NON_NULL {
+            if vm.stack.try_get(vm.stack.len() -% 1).unwrap_or(0) == 0 {
+                return Fail::raise(NULL_REFERENCE);
+            }
         } else if op == REF_IS_NULL {
             let value = pop(inout vm.stack);
             vm.stack.push(if value == 0 { 1 } else { 0 });
@@ -918,6 +942,14 @@ fn run(
         } else if call {
             if op == CALL_INDIRECT || op == RETURN_CALL_INDIRECT {
                 inst.arg = indirect(in module, in storage, inst, pop(inout vm.stack));
+            } else if op == CALL_REF || op == RETURN_CALL_REF {
+                // The validator proved the static signature. A nullable
+                // function reference can still trap at the call site.
+                let reference = pop(inout vm.stack);
+                if reference == 0 {
+                    return Fail::raise(NULL_REFERENCE);
+                }
+                inst.arg = reference -% 1;
             }
             match module.imports.try_get(inst.arg) {
                 Option::Some(symbol) => {
