@@ -3,9 +3,9 @@ Stage 1 escape detection of design §20.3: the branchless odd-backslash-run
 kernel satisfies the bit-serial recurrence of the scalar reference, for every
 64-bit backslash mask and both carry-in values.
 
-`computeEscapedMask` transliterates `escaped_mask_branchless` in
-`crates/vesper-serde/src/simd/mod.rs` (the simdjson kernel). The reference
-`compute_escaped_mask_64` in `src/helpers.rs` is the unique mask `e` with
+`computeEscapedMask` transliterates `escaped_mask` in
+`packages/vesper-serde/src/helpers.ves` (the simdjson kernel). The reference
+`compute_escaped_mask_64` of the Rust crate at the tag `rust-compiler-final` is the unique mask `e` with
   e[0] = carry_in,  e[i+1] = bs[i] && !e[i],  carry_out = bs[63] && !e[63]
 (byte i+1 is escaped iff byte i is an unescaped backslash), so proving that
 recurrence for the kernel's output proves the two equal.
