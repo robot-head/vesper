@@ -143,4 +143,70 @@ theorem barrier_ready (b : Barrier) (unique : b.pending.Nodup)
   simp only [List.eq_nil_iff_forall_not_mem, barrier_exact b unique]
   simp
 
+-- The shard represents the pending set by a table of terminal results
+-- and a separate remaining count. Only the admitted prefix is live.
+structure Tickets where
+  epoch : Nat
+  count : Nat
+  slot : Nat → Option UInt64
+  remaining : Nat
+
+def Tickets.fresh (epoch count : Nat) : Tickets :=
+  ⟨epoch, count, fun _ => none, count⟩
+
+def Tickets.completeAt (t : Tickets) (epoch index : Nat) (result : UInt64) : Tickets :=
+  if epoch = t.epoch ∧ index < t.count ∧ t.slot index = none then
+    { t with remaining := t.remaining - 1,
+             slot := fun i => if i = index then some result else t.slot i }
+  else t
+
+structure Represents (t : Tickets) (b : Barrier) : Prop where
+  generation : t.epoch = b.epoch
+  unique : b.pending.Nodup
+  counter : t.remaining = b.pending.length
+  empty : ∀ i, i ∈ b.pending ↔ i < t.count ∧ t.slot i = none
+
+theorem complete_at (t : Tickets) (b : Barrier) (h : Represents t b)
+    (e i : Nat) (result : UInt64) :
+    Represents (t.completeAt e i result) (terminal b e i) ∧
+    ((e = t.epoch ∧ i < t.count ∧ t.slot i = none) → 0 < t.remaining) := by
+  by_cases current : e = b.epoch
+  · subst e
+    by_cases pending : i ∈ b.pending
+    · have ok := (h.empty i).mp pending
+      have decr := List.length_erase_of_mem pending
+      have pos := List.length_pos_of_mem pending
+      simp only [Tickets.completeAt, h.generation, ok.1, ok.2, terminal, and_self, ite_true]
+      refine ⟨⟨rfl, h.unique.erase _, ?_, ?_⟩, ?_⟩
+      · simp [h.counter, decr]
+      · intro j
+        by_cases same : j = i
+        · subst j
+          simp [h.unique.not_mem_erase]
+        · simp [h.unique.mem_erase_iff, same, h.empty]
+      · simp [h.counter, pos]
+    · have absent := mt (h.empty i).mpr pending
+      simp [Tickets.completeAt, terminal, h.generation, absent, List.erase_of_not_mem pending, h]
+  · simp [Tickets.completeAt, terminal, h.generation, current, h]
+
+def Tickets.deliver (t : Tickets) : List ((Nat × Nat) × UInt64) → Tickets
+  | [] => t
+  | ((e, i), value) :: rest => (t.completeAt e i value).deliver rest
+
+theorem batch_barrier (epoch n : Nat) (events : List ((Nat × Nat) × UInt64)) :
+    ((Tickets.fresh epoch n).deliver events).remaining = 0 ↔
+      ∀ i, i < n → (epoch, i) ∈ events.map Prod.fst := by
+  have run (t : Tickets) (b : Barrier) (h : Represents t b) :
+      Represents (t.deliver events) (drain b (events.map Prod.fst)) := by
+    induction events generalizing t b with
+    | nil => exact h
+    | cons event rest ih =>
+      obtain ⟨⟨e, i⟩, v⟩ := event
+      exact ih _ _ (complete_at t b h e i v).1
+  let b : Barrier := ⟨epoch, List.range n⟩
+  have initial : Represents (Tickets.fresh epoch n) b :=
+    ⟨rfl, List.nodup_range, by simp [Tickets.fresh, b], by simp [Tickets.fresh, b]⟩
+  rw [(run _ _ initial).counter, List.length_eq_zero_iff, barrier_ready b initial.unique]
+  simp [b]
+
 end Vesper.FiberLease

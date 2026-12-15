@@ -219,6 +219,7 @@ struct ReapStatus {
 /// bytes are withheld from the generated reaper until the CQE arrives.
 pub struct PulseWorkerShard {
     pool: EscrowPool<ReapStatus>,
+    max_tickets: usize,
 }
 
 impl PulseWorkerShard {
@@ -253,7 +254,12 @@ impl PulseWorkerShard {
                 step: |_, _| unreachable!("free escrow cell"),
             })
         })?;
-        Some(Self { pool })
+        Some(Self { pool, max_tickets })
+    }
+
+    /// Reject an oversized cut before preparing or submitting any work.
+    pub(crate) fn accepts_tickets(&self, tickets: usize) -> bool {
+        tickets <= self.max_tickets
     }
 
     pub fn acquire(

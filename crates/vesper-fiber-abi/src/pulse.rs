@@ -673,13 +673,31 @@ impl<D: Driver<NativeTask>> NativeRuntime<D> {
         step: ReapStep,
         prepare: impl FnOnce(&mut Fiber, &mut [u8]),
     ) -> Option<(u64, ReapToken)> {
+        self.spawn_with_escrow_batch(owner, 1, step, prepare)
+    }
+
+    /// Admit one worker with a ticket for each outstanding operation at
+    /// its cut. A zero-ticket cut only owes cleanup on abnormal exit.
+    /// Reject oversize batches before touching either owner or invoking
+    /// `prepare`. Each terminal completion must use its own ticket index.
+    pub fn spawn_with_escrow_batch(
+        &mut self,
+        owner: &mut Option<(Fiber, Option<File>)>,
+        tickets: usize,
+        step: ReapStep,
+        prepare: impl FnOnce(&mut Fiber, &mut [u8]),
+    ) -> Option<(u64, ReapToken)> {
         let (fiber, _) = owner.as_mut()?;
         let (lease, token) = self
             .scope
             .borrow_mut()
             .shard
-            .as_mut()?
-            .acquire(step, |payload| prepare(fiber, payload))?;
+            .as_mut()
+            .filter(|shard| shard.accepts_tickets(tickets))?
+            .acquire_batch(step, |payload| {
+                prepare(fiber, payload);
+                tickets
+            })?;
         let (fiber, file) = owner.take()?;
         let mut task = NativeTask::scoped(fiber, file, &self.scope);
         task.escrow = Some(lease);
