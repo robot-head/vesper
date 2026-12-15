@@ -342,7 +342,8 @@ fn run_update(
             }
             last_sample = now;
             let mut wire = Vec::new();
-            let accepted = binding::tuf_stage_progress(
+            let mut diagnostic = Vec::new();
+            let accepted = binding::tuf_stage_diagnose(
                 bootstrap,
                 &stamp,
                 &snapshot,
@@ -353,6 +354,7 @@ fn run_update(
                 &updates,
                 &update_ends,
                 &mut wire,
+                &mut diagnostic,
             );
             if !wire.is_empty() {
                 let state = crate::Checkpoint::from_json(&wire, limits)?;
@@ -364,6 +366,9 @@ fn run_update(
                 }
             }
             if !accepted {
+                if !diagnostic.is_empty() {
+                    return crate::fail(String::from_utf8_lossy(&diagnostic).into_owned());
+                }
                 return crate::fail("TUF metadata verification failed");
             }
         }

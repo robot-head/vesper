@@ -3825,6 +3825,7 @@ pub fn tuf_authenticate_top_roles(
     let previous_limits = ChunkSeq::new[u64]();
     let mut ignored = ChunkSeq::new[u8]();
     let mut consistent = false;
+    let mut diagnostic = ChunkSeq::new[u8]();
     authenticate_roles(
         in trusted,
         in stamp,
@@ -3838,6 +3839,7 @@ pub fn tuf_authenticate_top_roles(
         in previous_limits.as_slice(),
         in "",
         inout ignored,
+        inout diagnostic,
         inout consistent,
         inout snap,
         inout sb
@@ -4043,10 +4045,11 @@ fn respects_floors(
     in previous: Slice[u8],
     timestamp: u64,
     in snap: ChunkSeq[u64],
-    in blob: ChunkSeq[u8],
+    in blob: Slice[u8],
     in header: ChunkSeq[u64],
     in spans: ChunkSeq[u64],
-    in versions: ChunkSeq[u64]
+    in versions: ChunkSeq[u64],
+    inout diagnostic: ChunkSeq[u8]
 ) -> bool {
     let count = at_u64(in snap, META_COUNT_WORD);
     if count > MAX_ROLES_LIMIT {
@@ -4077,6 +4080,8 @@ fn respects_floors(
             at = stop +% at_u64(in snap, slot +% PIN_HASH_LEN);
         }
         if !present {
+            push_str_bytes(inout diagnostic, in "role rollback or removal: ");
+            diagnostic.extend(in name.as_slice());
             return false;
         }
     }
@@ -4131,15 +4136,22 @@ fn apply_root_updates(
 
 fn timestamp_progress(
     in ts: ChunkSeq[u64],
-    in blob: ChunkSeq[u8],
-    in header: ChunkSeq[u64]
+    in blob: Slice[u8],
+    in header: Slice[u64],
+    inout diagnostic: ChunkSeq[u8]
 ) -> bool {
     let at = at_u64(in ts, META_PAYLOAD_WORD) +% at_u64(in ts, META_EXPIRY_WORD);
     let end = at +% at_u64(in ts, META_HEAD_WORDS);
-    slices_equal(in blob[at..end], in "snapshot.json".as_bytes())
-        && at_u64(in ts, META_VERSION_WORD) >= header.try_get(CK_OUT_TS_VER).unwrap_or(0)
+    if !slices_equal(in blob[at..end], in "snapshot.json".as_bytes()) {
+        return false;
+    }
+    let current = at_u64(in ts, META_VERSION_WORD) >= header.try_get(CK_OUT_TS_VER).unwrap_or(0)
         && at_u64(in ts, META_HEAD_WORDS +% PIN_VERSION)
-            >= header.try_get(CK_OUT_SNAP_VER).unwrap_or(0)
+            >= header.try_get(CK_OUT_SNAP_VER).unwrap_or(0);
+    if !current {
+        push_str_bytes(inout diagnostic, in "timestamp or pinned snapshot rollback");
+    }
+    current
 }
 
 // The checkpoint checksum covers a map in bytewise key order. Snapshot
@@ -4400,6 +4412,38 @@ pub fn tuf_stage_progress(
     in update_ends: Slice[u64],
     inout progress: ChunkSeq[u8]
 ) -> bool eff [Ffi[Crypto]] {
+    let mut diagnostic = ChunkSeq::new[u8]();
+    tuf_stage_diagnose(
+        in bootstrap,
+        in stamp,
+        in snapshot,
+        in clock,
+        in repository,
+        in previous,
+        in limits,
+        in updates,
+        in update_ends,
+        inout progress,
+        inout diagnostic
+    )
+}
+
+// Report signed role floors only after authenticating the corresponding metadata.
+// Unauthenticated documents must never supply a role name for an error.
+pub fn tuf_stage_diagnose(
+    in bootstrap: ChunkSeq[u8],
+    in stamp: ChunkSeq[u8],
+    in snapshot: ChunkSeq[u8],
+    in clock: Str,
+    in repository: Str,
+    in previous: Slice[u8],
+    in limits: Slice[u64],
+    in updates: Slice[u8],
+    in update_ends: Slice[u64],
+    inout progress: ChunkSeq[u8],
+    inout diagnostic: ChunkSeq[u8]
+) -> bool eff [Ffi[Crypto]] {
+    diagnostic.resize(0, 0);
     progress.resize(0, 0);
     let mut now = ChunkSeq::with_capacity[u64](INSTANT_WORDS);
     now.resize(INSTANT_WORDS, 0);
@@ -4425,6 +4469,7 @@ pub fn tuf_stage_progress(
         in update_ends,
         in clock,
         inout progress,
+        inout diagnostic,
         inout consistent,
         inout snap,
         inout sb
@@ -4445,6 +4490,7 @@ fn authenticate_roles(
     in update_ends: Slice[u64],
     in sample: Str,
     inout progress: ChunkSeq[u8],
+    inout diagnostic: ChunkSeq[u8],
     inout consistent: bool,
     inout snap: ChunkSeq[u64],
     inout sb: ChunkSeq[u8]
@@ -4521,7 +4567,7 @@ fn authenticate_roles(
             at_u64(in ts, META_PAYLOAD_WORD),
             at_u64(in ts, META_EXPIRY_WORD)
         )
-        && timestamp_progress(in ts, in tb, in header);
+        && timestamp_progress(in ts, in tb.as_slice(), in header.as_slice(), inout diagnostic);
     let snapshot_ok = stamp_ok
         && (limits.is_empty() || bounded_metadata(in snapshot, in limits))
         && tuf_parse_meta_role(in snapshot, inout snap, inout sb) == META_OK
@@ -4548,10 +4594,11 @@ fn authenticate_roles(
             in previous,
             at_u64(in ts, META_VERSION_WORD),
             in snap,
-            in sb,
+            in sb.as_slice(),
             in header,
             in spans,
-            in versions
+            in versions,
+            inout diagnostic
         );
     if sample.as_bytes().len() > 0 {
         progress = encode_progress(
@@ -5627,6 +5674,7 @@ fn authenticated_slot(
     let mut now = ChunkSeq::with_capacity[u64](INSTANT_WORDS);
     now.resize(INSTANT_WORDS, 0);
     let mut ignored = ChunkSeq::new[u8]();
+    let mut diagnostic = ChunkSeq::new[u8]();
     if !parse_time(in clock.as_bytes(), inout now.as_slice_mut())
         || !authenticate_roles(
             in bootstrap,
@@ -5641,6 +5689,7 @@ fn authenticated_slot(
             in update_ends,
             in "",
             inout ignored,
+            inout diagnostic,
             inout consistent,
             inout snap,
             inout sb
