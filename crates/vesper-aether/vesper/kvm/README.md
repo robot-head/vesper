@@ -334,10 +334,12 @@ then valid pair count to queue 16 and loops a frame from queue 3 to 2.
 
 ## VirtIO vsock
 
-MMIO address 0xf0003000 exposes guest CID 3. The runner registers two
+The CLI exposes guest CID 3 at MMIO address 0xf0003000. It registers two
 local echo listeners on host CID 2. Port 7 uses streams and port 8 uses
-sequenced packets after feature negotiation. Neither listener opens a
-host socket. The RX and TX queues each allow 256 entries, and the
+sequenced packets after feature negotiation. The typed boot API can
+select another guest CID and listener ports or disable either listener.
+Replay also uses CID 0xfffffffe, a stream on port 44 and a sequenced
+packet listener on port 7. Neither listener opens a host socket. The RX and TX queues each allow 256 entries, and the
 event queue allows 64. The shared `@vesper/aether-vsock` model
 handles connection state, packetization, credit and events. Pending
 echoes use up to 64 KiB per connection and preserve message boundaries
@@ -349,7 +351,7 @@ directly.
 
 ## Replay
 
-Before opening the device, the binary runs 67 deterministic traces
+Before opening the device, the binary runs 77 deterministic traces
 through the same setup, register initialization, exit loop and cleanup as
 the live path. The fixtures model the Linux x86-64 UAPI with synthetic
 file descriptors. They use real anonymous mappings and never send
@@ -414,7 +416,9 @@ counters for block, console, network and vsock traffic.
 The negative cases reject access without an image, a missing status buffer and
 a destination overlapping queue memory. Two more traces repeat the block
 round trip through indirect tables and reject an earlier response that
-would overwrite a later request's table.
+would overwrite a later request's table. Multiqueue and read-only
+fixtures check the custom ID, queue 7 counters, refusal without MQ
+and unchanged disk contents on a rejected write.
 
 A separate network trace checks that a transmit kick cannot consume
 a posted receive chain beyond its advertised bound. The next receive
@@ -423,13 +427,17 @@ Three network traces check the MAC, link status and MTU, preposted
 receive buffers, chained transmit and receive, invalid GSO drops,
 a short chain followed by successful delivery, interrupt status
 and untouched bytes beyond the used length. A writable TX descriptor
-and an RX destination inside its own ring must fail.
+and an RX destination inside its own ring must fail. Mergeable RX
+fixtures check retry, the minimum header and invalid continuation
+buffers. Multiqueue replay checks control ACKs and pair isolation.
 
-Three vsock traces check the CID and feature bits, connection
+Five vsock traces check the CID and feature bits, connection
 establishment, stream output delayed until credit arrives, a fragmented
 sequenced packet ending a record, credit returns, shutdown, the event
 queue size and a rejected receive buffer smaller than the 44-byte
-header. The optional live PVH tests read each device ID and the first
+header. The two additional configurations check a high guest CID and
+nondefault stream and sequenced-packet ports. The optional live PVH
+tests read each device ID and the first
 configuration byte of each device.
 
 Four interrupt traces cover immediate delivery, an interrupted wait
@@ -472,7 +480,7 @@ Exit 0 requires both live guests to pass. Exit 77 means that opening
 failed trace, allocation, output or live run. A successful replay alone
 gives no evidence that the host permits virtualization.
 
-All three builds passed the 67 traces on an unprivileged Linux
+The original three-build comparison passed its 67 traces on an unprivileged Linux
 x86-64 host and returned 77 on the live probe. The Rust probe reported
 permission denied opening `/dev/kvm` (errno 13). No permissions were
 changed. The twenty-two pure unit tests passed in the evaluator.

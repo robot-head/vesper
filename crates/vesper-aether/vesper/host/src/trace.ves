@@ -47,6 +47,8 @@ pub copy enum Fixture {
     NetworkRxTable,
     SocketStream,
     SocketPacket,
+    SocketCustomStream,
+    SocketCustomPacket,
     SocketShortRx,
     IrqNow,
     IrqWindow,
@@ -1460,6 +1462,10 @@ fn pair_access(in h: Driver, step: u32, socket: bool) -> (i32, u32) eff [Ffi[Kvm
 
 // Stream echo stalls on zero peer credit. Sequenced-packet echo holds
 // the first fragment until the guest completes the message and record.
+fn custom_peer(fixture: Fixture) -> bool {
+    fixture == Fixture::SocketCustomStream || fixture == Fixture::SocketCustomPacket
+}
+
 fn socket_prepare(in h: Driver, step: u32, packet: bool) eff [Ffi[KvmHost]] {
     let ram = h.code;
     if step == 0 {
@@ -1485,9 +1491,22 @@ fn socket_prepare(in h: Driver, step: u32, packet: bool) eff [Ffi[KvmHost]] {
         put(ram, 0x18000, 0);
         put(ram, 0x19000, MMIO_POISON);
         put(ram, 0x19038, MMIO_POISON);
-        put(ram, 0x1b000, 3);
+        put(
+            ram,
+            0x1b000,
+            if custom_peer(h.fixture) {
+                0xfffffffe
+            } else {
+                3
+            }
+        );
         put(ram, 0x1b008, 2);
-        put(ram, 0x1b010, if packet { 0x800000009 } else { 0x700000009 });
+        let ports: u64 = match h.fixture {
+            Fixture::SocketCustomStream => 0x2c00000009,
+            Fixture::SocketPacket => 0x800000009,
+            _ => 0x700000009,
+        };
+        put(ram, 0x1b010, ports);
         put(
             ram,
             0x1b018,
@@ -1549,11 +1568,21 @@ fn socket_prepare(in h: Driver, step: u32, packet: bool) eff [Ffi[KvmHost]] {
 fn socket_reply(in h: Driver, step: u32, packet: bool) -> bool eff [Ffi[KvmHost]] {
     let data = word(h.area, 40);
     let ram = h.code;
+    let guest: u64 = if custom_peer(h.fixture) {
+        0xfffffffe
+    } else {
+        3
+    };
+    let ports: u64 = match h.fixture {
+        Fixture::SocketCustomStream => 0x90000002c,
+        Fixture::SocketPacket => 0x900000008,
+        _ => 0x900000007,
+    };
     let kind: u64 = if packet { 2 << 32 } else { 1 << 32 };
     let length: u64 = if packet { 8 } else { 4 };
     match step {
         1 => data == 0xa5a5a5a500000013,
-        2 => data == 0xa5a5a5a500000003,
+        2 => data == (0xa5a5a5a500000000 | guest),
         3 => data == 0xa5a5a5a500000000,
         4 => data == 0xa5a5a5a530000002,
         24 => word(ram, 0x15000) == 0 && word(ram, 0x19000) == MMIO_POISON,
@@ -1563,8 +1592,8 @@ fn socket_reply(in h: Driver, step: u32, packet: bool) -> bool eff [Ffi[KvmHost]
                 && word(ram, 0x18000) == 1 << 16
                 && word(ram, 0x18004) == 0
                 && word(ram, 0x19000) == 2
-                && word(ram, 0x19008) == 3
-                && word(ram, 0x19010) == (if packet { 0x900000008 } else { 0x900000007 })
+                && word(ram, 0x19008) == guest
+                && word(ram, 0x19010) == ports
                 && word(ram, 0x19018) == ((2 << 48) | kind),
         26 => word(ram, 0x18000) == 2 << 16 && word(ram, 0x15000) == 1 << 16,
         27 =>
@@ -1592,7 +1621,7 @@ fn socket_reply(in h: Driver, step: u32, packet: bool) -> bool eff [Ffi[KvmHost]
 }
 
 fn socket_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
-    let packet = h.fixture == Fixture::SocketPacket;
+    let packet = h.fixture == Fixture::SocketPacket || h.fixture == Fixture::SocketCustomPacket;
     if !socket_reply(in h, step, packet) {
         return (-1, EIO);
     }
@@ -1698,8 +1727,11 @@ fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
         _ => false,
     };
     match h.fixture {
-        Fixture::SocketStream | Fixture::SocketPacket | Fixture::SocketShortRx =>
-            return socket_trace(in h, index -% IO_RUN),
+        Fixture::SocketStream
+        | Fixture::SocketPacket
+        | Fixture::SocketCustomStream
+        | Fixture::SocketCustomPacket
+        | Fixture::SocketShortRx => return socket_trace(in h, index -% IO_RUN),
         Fixture::NetworkMerge | Fixture::NetworkMergeShort | Fixture::NetworkMergeBad =>
             return merge_trace(in h, index -% IO_RUN),
         Fixture::NetworkMulti => return network_multi(in h, index -% IO_RUN),
@@ -2018,8 +2050,10 @@ pub fn save_devices(inout h.{ok, fixture, devices}: Driver, sink report: DeviceR
                 && report.network.tx_dropped == 1
                 && report.network.rx_dropped_small_buffer == 1
                 && report.network_bus.chains_completed == 6,
-        Fixture::SocketPacket => report.vsock.messages_rx == 1 && report.vsock.messages_tx == 1,
-        Fixture::SocketStream => report.vsock_bus.chains_completed == 8,
+        Fixture::SocketPacket | Fixture::SocketCustomPacket =>
+            report.vsock.messages_rx == 1 && report.vsock.messages_tx == 1,
+        Fixture::SocketStream | Fixture::SocketCustomStream =>
+            report.vsock_bus.chains_completed == 8,
         Fixture::PackedTx =>
             report.console_bus.chains_completed == 5
                 && report.console_bus.interrupts == 1
@@ -2069,7 +2103,11 @@ pub fn complete(in h: Driver, status: i64) -> bool {
         Fixture::NetworkMergeBad => h.calls == IO_RUN +% PAIR_NOTIFY +% 1 && status == 1,
         Fixture::NetworkMerge | Fixture::NetworkHint =>
             h.calls == IO_RUN +% NETWORK_RETRY_HALT && status == 0,
-        Fixture::SocketStream | Fixture::SocketPacket | Fixture::Network =>
+        Fixture::SocketStream
+        | Fixture::SocketPacket
+        | Fixture::SocketCustomStream
+        | Fixture::SocketCustomPacket
+        | Fixture::Network =>
             h.calls == IO_RUN +% PAIR_HALT && status == 0 && h.output.try_get(0) == Option::None,
         Fixture::SocketShortRx | Fixture::NetworkTxWritable | Fixture::NetworkRxTable =>
             h.calls == IO_RUN +% PAIR_NOTIFY && status == 1,

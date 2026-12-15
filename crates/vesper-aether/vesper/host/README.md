@@ -101,6 +101,14 @@ pairs. Shrinking the count discards queued frames on disabled pairs.
 A TX kick services only the associated RX queue. The host loops frames
 back within the same pair and never opens a host network interface.
 
+Set `devices.vsock` to a `SocketOptions` value to select the guest CID
+and local echo listeners. The default CID is 3 and valid CIDs run from 3
+through 4,294,967,294. The `stream_port` and `packet_port` fields each
+take an `Option[u32]`. Port 7 handles streams and port 8 handles sequenced
+packets by default. Use `Option::None` to disable either listener. Two
+enabled listeners cannot share a port. The device rejects invalid
+options before the host allocates memory for the guest.
+
 On an orderly halt, all three entry points return `GuestRun.devices` as
 `Option::Some(DeviceReport)`. The built-in port and PVH probes return
 `Option::None` because they use no MMIO backends. The report owns the
@@ -506,7 +514,7 @@ fixture, which runs before the live probe.
 | MMIO and split and packed virtqueues | `mmio_port`, `virtqueue`, `virtio_packed`, `ring_reset`, `devices`, `device_features`, replay | Guest-driven checks on KVM remain. The Vesper runner bounds each notification to 1 MiB. |
 | Block | `block_port`, `device_features`, `boot`, replay queue 7 in both ring formats, read-only error and missing MQ negotiation | Validate the disk probe and per-queue completions with a real guest driver. |
 | Network | `net_port`, `device_features`, replay loopback, split-frame retry, invalid mergeable chains and multiqueue control | Live guest-driver coverage remains. Loopback provides no external frame source, link-change callback or TX consumer. |
-| Vsock and VM generation | `vsock_port`, `vmgenid_port`, replay stream and packet traffic | The runner uses an in-memory peer. VM generation updates are tested separately from KVM boot. |
+| Vsock and VM generation | `vsock_port`, `vmgenid_port`, replay stream and packet traffic with default and custom CIDs and ports | The runner uses an in-memory peer. Host-initiated connections and live transport reset have no guest-run callback. VM generation updates are tested separately from KVM boot. |
 | Snapshot, fork and restore | `fork`, `fork_wire_port`, `snapshot`, `hotset`, `hotset_store`, `shared_memfd`, `huge_memfd`, `uffd`, host unit tests | Rust owns the CAS and fork orchestration and shared atomic byte access. Hardware limits for restore are listed above. |
 | Sandbox and proof checks | `seccomp`, `lean_model` | The filter model and proof checks run separately from the Rust VMM thread's filter installation. |
 
