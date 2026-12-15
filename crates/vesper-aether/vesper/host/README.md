@@ -171,8 +171,14 @@ Rust owns each descriptor and the region lifetime. The Vesper host
 registers the range, checks that it supports the required operations,
 and issues COPY, ZEROPAGE, CONTINUE, WAKE and UNREGISTER. It checks
 the mapped byte count for each fault and prefetch run. COPY borrows the
-Rust page or batch until the synchronous ioctl returns. The Rust
-adapter retains the page source and drives the serving thread.
+Rust page or batch until the synchronous ioctl returns.
+
+`wait_faults` uses ppoll for both the guest helper and the Rust-owned
+server thread. It waits for the helper’s pipe to close or the server’s
+eventfd to become readable. Both paths handle pending faults before
+stopping. `read_fault` checks the 32-byte Linux message, distinguishes
+retryable reads and rejects unexpected events or a mismatched fault
+mode. The Rust adapter owns the page source and serving thread.
 With only `uffd`, Cargo uses the Rust implementation.
 
 Run the ABI tests with a configured port compiler.

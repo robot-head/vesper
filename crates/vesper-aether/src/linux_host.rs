@@ -39,8 +39,6 @@ mod uffd {
     pub const HUGE_PAGE_BYTES: usize = 2 << 20;
     /// 4 KiB pages per 2 MiB huge page.
     pub const PAGES_PER_HUGE_PAGE: usize = HUGE_PAGE_BYTES / PAGE_BYTES;
-    const UFFD_EVENT_PAGEFAULT: u8 = 0x12;
-    const UFFD_PAGEFAULT_FLAG_MINOR: u64 = 1 << 2;
     /// `/proc/self/pagemap`: one LE u64 per virtual page, the frame number in
     /// bits 0..55 and "present" in bit 63.
     const PAGEMAP_ENTRY_BYTES: u64 = size_of::<u64>() as u64;
@@ -53,19 +51,6 @@ mod uffd {
         (libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE) as u32;
     /// 1 GiB per lazily restored region.
     pub const MAX_LAZY_PAGES: usize = 1 << 18;
-
-    /// `struct uffd_msg`: 8-byte header, then `pagefault.flags`,
-    /// `pagefault.address` and the thread-id union.
-    #[repr(C)]
-    struct UffdMsg {
-        event: u8,
-        reserved1: u8,
-        reserved2: u16,
-        reserved3: u32,
-        arg: [u64; 3],
-    }
-    const UFFD_MSG_BYTES: usize = size_of::<UffdMsg>();
-    const _: () = assert!(std::mem::size_of::<UffdMsg>() == 32);
 
     fn errno() -> i32 {
         std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
@@ -82,11 +67,13 @@ mod uffd {
 
     #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
     use super::uffd_port::{
-        continue_range, copy_range, register_range, unregister_range, wake_range, zero_page,
+        continue_range, copy_range, read_fault, register_range, unregister_range, wait_faults,
+        wake_range, zero_page,
     };
     #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
     use rust_uffd::{
-        continue_range, copy_range, register_range, unregister_range, wake_range, zero_page,
+        continue_range, copy_range, read_fault, register_range, unregister_range, wait_faults,
+        wake_range, zero_page,
     };
 
     #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
@@ -112,6 +99,97 @@ mod uffd {
             UffdRoute, Unavailable, adopt, errno,
         };
         use crate::host::UffdProbe;
+        const UFFD_EVENT_PAGEFAULT: u8 = 0x12;
+        const UFFD_PAGEFAULT_FLAG_MINOR: u64 = 1 << 2;
+        /// `struct uffd_msg`: 8-byte header, then `pagefault.flags`,
+        /// `pagefault.address` and the thread-id union.
+        #[repr(C)]
+        struct UffdMsg {
+            event: u8,
+            reserved1: u8,
+            reserved2: u16,
+            reserved3: u32,
+            arg: [u64; 3],
+        }
+        const UFFD_MSG_BYTES: usize = size_of::<UffdMsg>();
+        const _: () = assert!(std::mem::size_of::<UffdMsg>() == 32);
+
+        pub(super) fn wait_faults(fd: RawFd, stop_fd: RawFd) -> Result<(bool, bool), UffdError> {
+            loop {
+                let mut fds = [
+                    libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: stop_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                // `ppoll` rather than `poll`: the VMM seccomp profile allows
+                // only `ppoll` (x86_64 glibc `poll` issues syscall 7).
+                // SAFETY: `fds` is a live array of two pollfd records; a null
+                // timeout and signal mask mean block indefinitely, unchanged mask.
+                let n = unsafe {
+                    libc::ppoll(
+                        fds.as_mut_ptr(),
+                        fds.len() as libc::nfds_t,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                    )
+                };
+                if n < 0 {
+                    let e = errno();
+                    if e == libc::EINTR {
+                        continue;
+                    }
+                    return Err(UffdError::Os {
+                        op: "ppoll",
+                        errno: e,
+                    });
+                }
+                return Ok((fds[0].revents != 0, fds[1].revents != 0));
+            }
+        }
+
+        pub(super) fn read_fault(fd: RawFd, minor: bool) -> Result<Option<u64>, UffdError> {
+            let mut msg = UffdMsg {
+                event: 0,
+                reserved1: 0,
+                reserved2: 0,
+                reserved3: 0,
+                arg: [0; 3],
+            };
+            // SAFETY: reads at most 32 bytes into the live 32-byte `msg`.
+            let n = unsafe { libc::read(fd, (&raw mut msg).cast(), UFFD_MSG_BYTES) };
+            if n < 0 {
+                let e = errno();
+                if e == libc::EAGAIN || e == libc::EINTR {
+                    return Ok(None);
+                }
+                return Err(UffdError::Os {
+                    op: "read(userfaultfd)",
+                    errno: e,
+                });
+            }
+            if n != UFFD_MSG_BYTES as isize {
+                return Err(UffdError::Os {
+                    op: "short read(userfaultfd)",
+                    errno: 0,
+                });
+            }
+            if msg.event != UFFD_EVENT_PAGEFAULT {
+                return Err(UffdError::UnexpectedEvent(msg.event));
+            }
+            // A MINOR region reports only minor faults and vice versa.
+            if (msg.arg[0] & UFFD_PAGEFAULT_FLAG_MINOR != 0) != minor {
+                return Err(UffdError::UnexpectedEvent(msg.event));
+            }
+            Ok(Some(msg.arg[1]))
+        }
+
         const UFFDIO_REGISTER: u64 = 0xC020_AA00;
         const UFFDIO_UNREGISTER: u64 = 0x8010_AA01;
         const UFFDIO_WAKE: u64 = crate::seccomp::ioctl::UFFDIO_WAKE as u64;
@@ -429,6 +507,47 @@ mod uffd {
         );
     }
 
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[test]
+    fn uffd_events_and_stop_notifications_match() {
+        use std::os::unix::net::UnixDatagram;
+        let (fault, writer) = UnixDatagram::pair().unwrap();
+        let (stop, signal) = UnixDatagram::pair().unwrap();
+        fault.set_nonblocking(true).unwrap();
+        let fd = fault.as_raw_fd();
+        let stop_fd = stop.as_raw_fd();
+        assert_eq!(read_fault(fd, true), rust_uffd::read_fault(fd, true));
+        assert_eq!(read_fault(-1, false), rust_uffd::read_fault(-1, false));
+
+        // Paired datagrams present identical records to both implementations.
+        // Keep the second descriptor readable to test simultaneous signals.
+        signal.send(&[1]).unwrap();
+        assert_eq!(
+            wait_faults(fd, stop_fd),
+            rust_uffd::wait_faults(fd, stop_fd)
+        );
+        let mut msg = [0u8; 32];
+        msg[0] = 0x12;
+        msg[8] = 4;
+        msg[16..24].copy_from_slice(&0x1234_5678_9876_5432u64.to_le_bytes());
+        let check = |bytes: &[u8], minor: bool| {
+            writer.send(bytes).unwrap();
+            writer.send(bytes).unwrap();
+            assert_eq!(
+                wait_faults(fd, stop_fd),
+                rust_uffd::wait_faults(fd, stop_fd)
+            );
+            assert_eq!(read_fault(fd, minor), rust_uffd::read_fault(fd, minor));
+        };
+        check(&msg, true);
+        check(&msg, false);
+        check(&msg[..msg.len() - 1], true);
+        msg[8] = 0;
+        check(&msg, false);
+        msg[0] = 0xff;
+        check(&msg, false);
+    }
+
     fn mmap(len: usize, flags: libc::c_int, fd: RawFd) -> Result<usize, UffdError> {
         // SAFETY: a fresh mapping at a kernel-chosen address; no existing
         // memory is affected. `fd` is -1 or a live descriptor we hold.
@@ -688,45 +807,12 @@ mod uffd {
             let mut stats = UffdStats::default();
             let mut order = Vec::new();
             loop {
-                let mut fds = [
-                    libc::pollfd {
-                        fd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                    libc::pollfd {
-                        fd: stop_fd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                ];
-                // `ppoll` rather than `poll`: the VMM seccomp profile allows
-                // only `ppoll` (x86_64 glibc `poll` issues syscall 7).
-                // SAFETY: `fds` is a live array of two pollfd records; a null
-                // timeout and signal mask mean block indefinitely, unchanged mask.
-                let n = unsafe {
-                    libc::ppoll(
-                        fds.as_mut_ptr(),
-                        fds.len() as libc::nfds_t,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                    )
-                };
-                if n < 0 {
-                    let e = errno();
-                    if e == libc::EINTR {
-                        continue;
-                    }
-                    return Err(self.fail(UffdError::Os {
-                        op: "ppoll",
-                        errno: e,
-                    }));
-                }
-                if fds[0].revents != 0 {
+                let (ready, stop) = wait_faults(fd, stop_fd).map_err(|error| self.fail(error))?;
+                if ready {
                     self.drain(resolver, budget, &mut stats, &mut order)
                         .map_err(|e| self.fail(e))?;
                 }
-                if fds[1].revents != 0 {
+                if stop {
                     return Ok((stats, order));
                 }
             }
@@ -741,43 +827,13 @@ mod uffd {
         ) -> Result<(), UffdError> {
             let fd = self.fd.as_raw_fd();
             loop {
-                let mut msg = UffdMsg {
-                    event: 0,
-                    reserved1: 0,
-                    reserved2: 0,
-                    reserved3: 0,
-                    arg: [0; 3],
+                let Some(address) = read_fault(fd, self.minor)? else {
+                    return Ok(());
                 };
-                // SAFETY: reads at most 32 bytes into the live 32-byte `msg`.
-                let n = unsafe { libc::read(fd, (&raw mut msg).cast(), UFFD_MSG_BYTES) };
-                if n < 0 {
-                    let e = errno();
-                    if e == libc::EAGAIN || e == libc::EINTR {
-                        return Ok(());
-                    }
-                    return Err(UffdError::Os {
-                        op: "read(userfaultfd)",
-                        errno: e,
-                    });
-                }
-                if n != UFFD_MSG_BYTES as isize {
-                    return Err(UffdError::Os {
-                        op: "short read(userfaultfd)",
-                        errno: 0,
-                    });
-                }
-                if msg.event != UFFD_EVENT_PAGEFAULT {
-                    return Err(UffdError::UnexpectedEvent(msg.event));
-                }
-                // A MINOR region reports only minor faults and vice versa.
-                if (msg.arg[0] & UFFD_PAGEFAULT_FLAG_MINOR != 0) != self.minor {
-                    return Err(UffdError::UnexpectedEvent(msg.event));
-                }
                 stats.faults += 1;
                 if stats.faults > budget {
                     return Err(UffdError::FaultBudget);
                 }
-                let address = msg.arg[1];
                 let offset = address
                     .checked_sub(self.base as u64)
                     .filter(|o| *o < self.len as u64)

@@ -4,6 +4,7 @@
 // requires a userfaultfd opened with kernel fault support.
 use super::snapshot::{Load, PAGE, RW, PRIVATE_ANON};
 use super::trace::{EINTR, MAP_FAILED};
+use super::events::{READABLE, HANGUP, EAGAIN, FaultEvent, wait_faults, read_fault};
 use super::hotset::RUN_WORDS;
 use super::workers::{WORKERS, concurrent_touch};
 use super::record::{
@@ -23,15 +24,7 @@ const REGISTER_MISSING: u64 = 1;
 const CONTINUE_OP: u64 = 0x80;
 const COPY_ZERO_OPS: u64 = 0x18;
 const WAKE_OP: u64 = 4;
-const PAGE_FAULT: u64 = 0x12;
-const EVENT_MASK: u64 = 0xff;
-const MINOR_FLAG: u64 = 4;
-const MESSAGE_BYTES: u64 = 32;
-const READABLE: u16 = 1;
-const HANGUP: u16 = 0x10;
 const PIPE_CLOEXEC: i32 = 0x80000;
-const POLL_PAIR: u64 = 2;
-const UNTIL_EVENT: i32 = -1;
 const WAIT_OPTIONS: i32 = 0;
 const EPERM: u32 = 1;
 const EACCES: u32 = 13;
@@ -111,7 +104,6 @@ fn register(fd: i32, region: Region) -> Option[bool] eff [Ffi[KvmHost]] {
     }
 }
 
-const EAGAIN: u32 = 11;
 const EEXIST: u32 = 17;
 
 copy enum Resolution {
@@ -261,10 +253,8 @@ fn prefetch(
     Option::Some(total)
 }
 
-fn valid_fault(region: Region, event: u64, flags: u64, address: u64, expected: u64) -> bool {
-    (event & EVENT_MASK) == PAGE_FAULT
-        && ((flags & MINOR_FLAG) != 0) == (region.mode == Restore::Minor)
-        && address >= region.base
+fn valid_page(region: Region, address: u64, expected: u64) -> bool {
+    address >= region.base
         && address -% region.base < region.capacity
         && ((address -% region.base) & ~(PAGE -% 1)) == expected
 }
@@ -301,43 +291,30 @@ fn serve(
         } else {
             index *% PAGE
         };
-        let mut items = FaultPoll {
-            fd,
-            events: READABLE,
-            revents: 0,
-            stop,
-            stop_events: 0,
-            stop_revents: 0
+        let (ready, stopped) = match wait_faults(fd, stop, true) {
+            Result::Ok(pair) => pair,
+            Result::Err(_) => return false,
         };
-        let (ready, err) = KvmHost::poll_faults(inout items, POLL_PAIR, UNTIL_EVENT);
-        if ready < 0 && err == EINTR {
-            continue;
-        }
-        if ready <= 0 {
-            return false;
-        }
-        if items.stop_revents == HANGUP && items.revents == 0 {
+        if stopped == HANGUP && ready == 0 {
             if session == Session::ReplayGuest {
                 return index > 0 && index < limit;
             }
             return guest || index == limit;
         }
-        if items.revents != READABLE || (!guest && index >= limit) {
+        if ready != READABLE || (!guest && index >= limit) {
             return false;
         }
-        let mut fault = UffdMessage { event: 0, flags: 0, address: 0, thread: 0 };
-        let (n, error) = KvmHost::next_fault(fd, inout fault, MESSAGE_BYTES);
-        if n < 0 && (error == EINTR || error == EAGAIN) {
-            continue;
-        }
+        let address = match read_fault(fd, region.mode == Restore::Minor) {
+            FaultEvent::RetryRead => continue,
+            FaultEvent::Address(address) => address,
+            _ => return false,
+        };
         let offset = if concurrent || guest {
-            (fault.address -% region.base) & ~(PAGE -% 1)
+            (address -% region.base) & ~(PAGE -% 1)
         } else {
             expected_offset
         };
-        if n != wrapping_i64(MESSAGE_BYTES)
-            || !valid_fault(region, fault.event, fault.flags, fault.address, offset)
-        {
+        if !valid_page(region, address, offset) {
             return false;
         }
         let flags = match resolve_fault(fd, region, offset, in zeros) {
@@ -345,7 +322,7 @@ fn serve(
             Option::Some(flags) => flags,
         };
         if recording {
-            let page = (fault.address -% region.base) / PAGE;
+            let page = (address -% region.base) / PAGE;
             let event = (page +% 1) | flags;
             if concurrent && events >= limit *% WORKERS {
                 return false;
@@ -610,18 +587,16 @@ test {
             && resolve_result(progress(-1, EINVAL, 0, bytes)) == Resolution::Failed
     }
 
-    fn test_fault_mode_order_and_mapping_bounds() -> bool {
+    fn test_page_order_and_mapping_bounds() -> bool {
         let region = Region {
             mode: Restore::Minor,
             source: 0x3000,
             base: 0x3000,
             capacity: 0x2000
         };
-        valid_fault(region, PAGE_FAULT, MINOR_FLAG, 0x4fff, PAGE)
-            && !valid_fault(region, PAGE_FAULT, 0, 0x4000, PAGE)
-            && !valid_fault(region, 0, MINOR_FLAG, 0x4000, PAGE)
-            && !valid_fault(region, PAGE_FAULT, MINOR_FLAG, 0x3000, PAGE)
-            && !valid_fault(region, PAGE_FAULT, MINOR_FLAG, 0x2fff, PAGE)
-            && !valid_fault(region, PAGE_FAULT, MINOR_FLAG, 0x5000, PAGE)
+        valid_page(region, 0x4fff, PAGE)
+            && !valid_page(region, 0x3000, PAGE)
+            && !valid_page(region, 0x2fff, PAGE)
+            && !valid_page(region, 0x5000, PAGE)
     }
 }

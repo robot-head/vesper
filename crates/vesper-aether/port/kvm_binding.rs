@@ -361,6 +361,51 @@ impl Abi for vesper__aether_2kvm__error__Refusal {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__aether_2kvm__events__FaultEvent {
+    RetryRead,
+    Address(u64),
+    ReadError(u32),
+    ShortRead,
+    UnexpectedEvent(u8),
+}
+
+impl Abi for vesper__aether_2kvm__events__FaultEvent {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__aether_2kvm__events__FaultEvent::RetryRead => {
+                out[0] = 0;
+            }
+            vesper__aether_2kvm__events__FaultEvent::Address(f0) => {
+                out[0] = 1;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__aether_2kvm__events__FaultEvent::ReadError(f0) => {
+                out[0] = 2;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__aether_2kvm__events__FaultEvent::ShortRead => {
+                out[0] = 3;
+            }
+            vesper__aether_2kvm__events__FaultEvent::UnexpectedEvent(f0) => {
+                out[0] = 4;
+                Abi::put(f0, &mut out[1..]);
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__aether_2kvm__events__FaultEvent::RetryRead,
+            1 => vesper__aether_2kvm__events__FaultEvent::Address(Abi::get(&words[1..])),
+            2 => vesper__aether_2kvm__events__FaultEvent::ReadError(Abi::get(&words[1..])),
+            3 => vesper__aether_2kvm__events__FaultEvent::ShortRead,
+            4 => vesper__aether_2kvm__events__FaultEvent::UnexpectedEvent(Abi::get(&words[1..])),
+            tag => panic!("invalid vesper__aether_2kvm__events__FaultEvent tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct vesper__aether_2kvm__probe__UffdProbe { pub unprivileged_userfaultfd: Option<u8>, pub cap_sys_ptrace: bool, pub route: Result<vesper__aether_2kvm__userfaultfd__UffdRoute, vesper__aether_2kvm__userfaultfd__UffdError> }
 
 impl Abi for vesper__aether_2kvm__probe__UffdProbe {
@@ -501,6 +546,7 @@ impl Abi for vesper__aether_2kvm__userfaultfd__UffdRoute {
 
 const _: () = assert!(<HostReport as Abi>::WORDS == 7);
 const _: () = assert!(<Option<u64> as Abi>::WORDS == 2);
+const _: () = assert!(<Result<(bool, bool), u32> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<(i32, vesper__aether_2kvm__userfaultfd__UffdRoute), vesper__aether_2kvm__userfaultfd__UffdError> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<HostReport, vesper__aether_2kvm__error__KvmError> as Abi>::WORDS == 8);
 const _: () = assert!(<Result<bool, u32> as Abi>::WORDS == 2);
@@ -511,6 +557,7 @@ const _: () = assert!(<vesper__aether_2boot__SlotError as Abi>::WORDS == 5);
 const _: () = assert!(<vesper__aether_2kvm__error__KvmError as Abi>::WORDS == 6);
 const _: () = assert!(<vesper__aether_2kvm__error__Operation as Abi>::WORDS == 1);
 const _: () = assert!(<vesper__aether_2kvm__error__Refusal as Abi>::WORDS == 4);
+const _: () = assert!(<vesper__aether_2kvm__events__FaultEvent as Abi>::WORDS == 2);
 const _: () = assert!(<vesper__aether_2kvm__probe__UffdProbe as Abi>::WORDS == 6);
 const _: () = assert!(<vesper__aether_2kvm__uffd__UffdAction as Abi>::WORDS == 2);
 const _: () = assert!(<vesper__aether_2kvm__userfaultfd__UffdError as Abi>::WORDS == 2);
@@ -526,7 +573,9 @@ unsafe extern "C" {
     fn vesper_aether_kvm_host_uffd_open(result: *mut u64, features: i64) -> i64;
     fn vesper_aether_kvm_host_uffd_probe(result: *mut u64) -> i64;
     fn vesper_aether_kvm_host_uffd_range(result: *mut u64, fd: i64, start: i64, length: i64, action: *mut u64) -> i64;
+    fn vesper_aether_kvm_host_uffd_read(result: *mut u64, fd: i64, minor: i64) -> i64;
     fn vesper_aether_kvm_host_uffd_register(result: *mut u64, fd: i64, start: i64, length: i64, minor: i64) -> i64;
+    fn vesper_aether_kvm_host_uffd_wait(result: *mut u64, fd: i64, stop: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `aether_kvm`.
@@ -603,6 +652,16 @@ pub fn host_uffd_range(fd: i32, start: u64, length: u64, action: vesper__aether_
     <Result<bool, u32> as Abi>::get(&result[0..])
 }
 
+/// Calls `host_uffd_read` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_uffd_read`).
+pub fn host_uffd_read(fd: i32, minor: bool) -> vesper__aether_2kvm__events__FaultEvent {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_aether_kvm_host_uffd_read` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_kvm_host_uffd_read(result.as_mut_ptr(), fd as i64, minor as i64) };
+    <vesper__aether_2kvm__events__FaultEvent as Abi>::get(&result[0..])
+}
+
 /// Calls `host_uffd_register` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_uffd_register`).
 pub fn host_uffd_register(fd: i32, start: u64, length: u64, minor: bool) -> Result<bool, u32> {
     let mut result = [0u64; 2];
@@ -611,4 +670,14 @@ pub fn host_uffd_register(fd: i32, start: u64, length: u64, minor: bool) -> Resu
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_aether_kvm_host_uffd_register(result.as_mut_ptr(), fd as i64, start as i64, length as i64, minor as i64) };
     <Result<bool, u32> as Abi>::get(&result[0..])
+}
+
+/// Calls `host_uffd_wait` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_uffd_wait`).
+pub fn host_uffd_wait(fd: i32, stop: i32) -> Result<(bool, bool), u32> {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_aether_kvm_host_uffd_wait` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_kvm_host_uffd_wait(result.as_mut_ptr(), fd as i64, stop as i64) };
+    <Result<(bool, bool), u32> as Abi>::get(&result[0..])
 }
