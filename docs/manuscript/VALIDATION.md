@@ -1,5 +1,11 @@
 # Manuscript publication checks
 
+## Chapter 1 buffered park emission (#7802)
+
+**Owner review requested** for the new matrix row and records. The focused Lean 4.35.0 build imported the session and local resolver proofs from the same extraction as the copy proof. Native `vesper proof-audit` checked 8,357 declarations across `use_staged`, `local_stage` and `buffered_ready` with only the three standard axioms. The kernel dependency replay and manuscript controls passed in 40.4 seconds after syncing the scratch Loom sources. The earlier scratch run had passed replay but failed to find the new Loom matrix entries. The joint proof family has its own checked import closure. Run `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER` for the integrated audit. Establishing a live local binding at preparation and executing the emitted memory operations remain separate obligations.
+
+`aspect manuscript test`, Logos sweep fixtures, the automation policy against `origin/main`, scoped Clippy, handwritten Rust formatting, the Bazel package query, Typst and `qpdf --check` passed. The 376-page PDF is a draft. No Vesper or Rust source changed since `0815e5f65`.
+
 ## Chapter 1 constructor replay after integration (#7802)
 
 **Owner review requested** for the constructor, identifier and dependency evidence. The constructor extraction passed both controls. Isolated replay checked 17 roots, 92 dependencies and 23,203 declarations with only the standard three axioms and no markers. The `first_registers` result starts at initial construction. It does not establish preservation across the intervening graph operations. Reproduce with `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`.
