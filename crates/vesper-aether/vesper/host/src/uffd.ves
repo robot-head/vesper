@@ -5,6 +5,9 @@
 use super::snapshot::{Load, PAGE, RW, PRIVATE_ANON};
 use super::trace::{EINTR, MAP_FAILED};
 use super::hotset::RUN_WORDS;
+use super::record::{
+    UffdStats, FaultRecord, WORD_BYTES, ZEROED, RACED, expected, allocate, collect, account
+};
 
 const SYS_USERFAULTFD: i64 = 323;
 const CLOEXEC_NONBLOCK_USER_ONLY: i64 = 0x80801;
@@ -12,6 +15,7 @@ const API: u64 = 0xaa;
 const MINOR_SHMEM: u64 = 1 << 10;
 const NEGOTIATE: u64 = 0xc018aa3f;
 const REGISTER: u64 = 0xc020aa00;
+const WAKE: u64 = 0x8010aa02;
 const CONTINUE: u64 = 0xc020aa07;
 const ZERO_PAGE: u64 = 0xc020aa04;
 const COPY: u64 = 0xc028aa03;
@@ -33,6 +37,12 @@ const EACCES: u32 = 13;
 const EINVAL: u32 = 22;
 const ENOSYS: u32 = 38;
 const EOPNOTSUPP: u32 = 95;
+
+pub copy enum Session {
+    Populate,
+    Record,
+    RepeatPrefetch
+}
 
 pub copy enum Restore {
     Direct,
@@ -88,57 +98,116 @@ fn register(fd: i32, region: Region) -> Option[bool] eff [Ffi[KvmHost]] {
     }
 }
 
+const EAGAIN: u32 = 11;
+const EEXIST: u32 = 17;
+
+copy enum Resolution {
+    Mapped,
+    Present,
+    RetryPages,
+    Failed
+}
+
+fn resolve_result(rc: i32, err: u32, mapped: i64, length: u64) -> Resolution {
+    if rc == 0 {
+        if mapped == wrapping_i64(length) {
+            Resolution::Mapped
+        } else {
+            Resolution::Failed
+        }
+    } else if err == EEXIST {
+        Resolution::Present
+    } else if err == EAGAIN {
+        Resolution::RetryPages
+    } else {
+        Resolution::Failed
+    }
+}
+
+// During prefetch, the sealed source contains the whole contiguous run,
+// including zero-filled holes. Demand faults can avoid copying zero pages.
 fn resolve(
     fd: i32,
     region: Region,
     offset: u64,
     length: u64,
-    in zeros: Slice[u8]
-) -> bool eff [Ffi[KvmHost]] {
+    zero_page: bool
+) -> Resolution eff [Ffi[KvmHost]] {
     if length == 0
         || offset > region.capacity
         || length > region.capacity -% offset
-        || (region.mode == Restore::Missing && length != PAGE)
+        || (zero_page && (length != PAGE || region.mode != Restore::Missing))
     {
-        return false;
+        return Resolution::Failed;
     }
     let dst = region.base +% offset;
     let src = region.source +% offset;
-    let minor = region.mode == Restore::Minor;
-    if !minor && KvmHost::memcmp(src, in zeros) != 0 {
-        let mut copy = UffdCopy { dst, src, length: PAGE, mode: 0, copied: 0 };
-        let (rc, _) = KvmHost::resolve_copy(fd, COPY, inout copy);
-        return rc == 0 && copy.copied == wrapping_i64(PAGE);
+    if region.mode == Restore::Missing && !zero_page {
+        let mut copy = UffdCopy { dst, src, length, mode: 0, copied: 0 };
+        let (rc, err) = KvmHost::resolve_copy(fd, COPY, inout copy);
+        return resolve_result(rc, err, copy.copied, length);
     }
-    let request = if minor { CONTINUE } else { ZERO_PAGE };
+    let request = if zero_page { ZERO_PAGE } else { CONTINUE };
     let mut range = UffdRange { start: dst, length, mode: 0, mapped: 0 };
-    let (rc, _) = KvmHost::resolve_range(fd, request, inout range);
-    rc == 0 && range.mapped == wrapping_i64(length)
+    let (rc, err) = KvmHost::resolve_range(fd, request, inout range);
+    resolve_result(rc, err, range.mapped, length)
 }
 
-// Minor faults can map a complete contiguous run with one ioctl. The
-// missing-page source chooses between COPY and ZEROPAGE for each page.
+fn resolve_fault(
+    fd: i32,
+    region: Region,
+    offset: u64,
+    in zeros: Slice[u8]
+) -> Option[u64] eff [Ffi[KvmHost]] {
+    let zero_page = region.mode == Restore::Missing
+        && KvmHost::memcmp(region.source +% offset, in zeros) == 0;
+    match resolve(fd, region, offset, PAGE, zero_page) {
+        Resolution::Mapped => Option::Some(if zero_page { ZEROED } else { 0 }),
+        Resolution::Present => {
+            // WAKE takes only the start and length prefix of the range.
+            let mut range = UffdRange {
+                start: region.base +% offset,
+                length: PAGE,
+                mode: 0,
+                mapped: 0
+            };
+            let (rc, _) = KvmHost::resolve_range(fd, WAKE, inout range);
+            if rc == 0 {
+                Option::Some(RACED)
+            } else {
+                Option::None
+            }
+        },
+        _ => Option::None,
+    }
+}
+
+// A batch may race an already-present page or make partial progress.
+// Retry the entire run page by page, including pages from a partial copy.
 fn prefetch(
     fd: i32,
     region: Region,
-    in zeros: Slice[u8],
-    in runs: Slice[u64]
+    in runs: Slice[u64],
+    inout stats: UffdStats
 ) -> Option[u64] eff [Ffi[KvmHost]] {
+    let minor = region.mode == Restore::Minor;
     let mut total: u64 = 0;
     let mut i: u64 = 0;
     while i < runs.len() {
         let start = runs.try_get(i).unwrap_or(0);
         let count = runs.try_get(i +% 1).unwrap_or(0);
-        if region.mode == Restore::Minor {
-            if !resolve(fd, region, start *% PAGE, count *% PAGE, in zeros) {
-                return Option::None;
-            }
-        } else {
-            for page in start..start +% count {
-                if !resolve(fd, region, page *% PAGE, PAGE, in zeros) {
-                    return Option::None;
+        match resolve(fd, region, start *% PAGE, count *% PAGE, false) {
+            Resolution::Mapped => account(inout stats, minor, count, 0),
+            Resolution::Failed => return Option::None,
+            Resolution::Present | Resolution::RetryPages => {
+                for page in start..start +% count {
+                    match resolve(fd, region, page *% PAGE, PAGE, false) {
+                        Resolution::Mapped => account(inout stats, minor, 1, 0),
+                        Resolution::Present => account(inout stats, minor, 0, 1),
+                        _ => return Option::None,
+                    }
                 }
-            }
+            },
         }
         total = total +% count;
         i = i +% RUN_WORDS;
@@ -158,18 +227,29 @@ fn serve(
     fd: i32,
     region: Region,
     in zeros: Slice[u8],
-    in runs: Slice[u64]
+    in runs: Slice[u64],
+    in order: Slice[u64],
+    log: u64
 ) -> bool eff [Ffi[KvmHost]] {
-    // The single toucher reads each cold page once in ascending order.
-    // Reject extra, duplicate or unrelated events.
-    let mut offset: u64 = 0;
+    let recording = log != MAP_FAILED;
+    let limit = if recording {
+        order.len()
+    } else {
+        region.capacity / PAGE
+    };
+    let mut index: u64 = 0;
     let mut next: u64 = 0;
-    while offset < region.capacity {
-        if runs.try_get(next) == Option::Some(offset / PAGE) {
-            offset = offset +% runs.try_get(next +% 1).unwrap_or(0) *% PAGE;
+    while index < limit {
+        if !recording && runs.try_get(next) == Option::Some(index) {
+            index = index +% runs.try_get(next +% 1).unwrap_or(0);
             next = next +% RUN_WORDS;
             continue;
         }
+        let offset = if recording {
+            order.try_get(index).unwrap_or(0) *% PAGE
+        } else {
+            index *% PAGE
+        };
         let mut item = PollFd { fd, events: READABLE, revents: 0 };
         let (ready, err) = KvmHost::poll(inout item, 1, IDLE_MILLIS);
         if ready < 0 && err == EINTR {
@@ -180,16 +260,24 @@ fn serve(
         }
         let mut fault = UffdMessage { event: 0, flags: 0, address: 0, thread: 0 };
         let (n, error) = KvmHost::next_fault(fd, inout fault, MESSAGE_BYTES);
-        if n < 0 && error == EINTR {
+        if n < 0 && (error == EINTR || error == EAGAIN) {
             continue;
         }
         if n != wrapping_i64(MESSAGE_BYTES)
             || !valid_fault(region, fault.event, fault.flags, fault.address, offset)
-            || !resolve(fd, region, offset, PAGE, in zeros)
         {
             return false;
         }
-        offset = offset +% PAGE;
+        let flags = match resolve_fault(fd, region, offset, in zeros) {
+            Option::None => return false,
+            Option::Some(flags) => flags,
+        };
+        if recording {
+            let page = (fault.address -% region.base) / PAGE;
+            let event = (page +% 1) | flags;
+            let _ = KvmHost::store(log +% index *% WORD_BYTES, in event, WORD_BYTES);
+        }
+        index = index +% 1;
     }
     true
 }
@@ -208,7 +296,22 @@ fn reap(pid: i32) -> bool eff [Ffi[KvmHost]] {
 // The runner forks before opening KVM. The helper holds the only open
 // descriptor while its parent touches RAM. On failure or idle timeout the
 // helper exits and the last close releases any blocked parent fault.
-fn populate(region: Region, in runs: Slice[u64]) -> Option[bool] eff [Ffi[KvmHost]] {
+fn populate(
+    region: Region,
+    in runs: Slice[u64],
+    in touches: Slice[u64],
+    session: Session,
+    inout record: FaultRecord
+) -> Option[bool] eff [Ffi[KvmHost]] {
+    let recording = session != Session::Populate;
+    let order = if recording {
+        match expected(region.capacity, in runs, in touches) {
+            Option::Some(order) => order,
+            Option::None => return Option::Some(false),
+        }
+    } else {
+        ChunkSeq::new[u64]()
+    };
     let (raw, err) = KvmHost::syscall(SYS_USERFAULTFD, CLOEXEC_NONBLOCK_USER_ONLY);
     if raw < 0 {
         return failure(err);
@@ -219,30 +322,82 @@ fn populate(region: Region, in runs: Slice[u64]) -> Option[bool] eff [Ffi[KvmHos
         let _ = KvmHost::close(fd);
         return available;
     }
-    let mut zeros = ChunkSeq::new[u8]();
-    zeros.resize(PAGE, 0);
-    let count = prefetch(fd, region, in zeros.as_slice(), in runs);
-    if count == Option::None || count == Option::Some(region.capacity / PAGE) {
+    // A warm recording measures the second pass over the same mapping.
+    if session == Session::RepeatPrefetch {
+        let mut first = record.prefetch;
+        if prefetch(fd, region, in runs, inout first) == Option::None {
+            let _ = KvmHost::close(fd);
+            return Option::Some(false);
+        }
+    }
+    let count = prefetch(fd, region, in runs, inout record.prefetch);
+    if count == Option::None
+        || count == Option::Some(region.capacity / PAGE)
+        || (recording && order.try_get(0) == Option::None)
+    {
         let _ = KvmHost::close(fd);
+        if recording && count != Option::None {
+            visit(region.base, in touches);
+        }
         return Option::Some(count != Option::None);
     }
+    let log = if recording {
+        allocate(order.len())
+    } else {
+        MAP_FAILED
+    };
+    if recording && log == MAP_FAILED {
+        let _ = KvmHost::close(fd);
+        return Option::Some(false);
+    }
+    let served = touch(fd, region, in runs, in touches, in order.as_slice(), log);
+    if !recording {
+        return Option::Some(served);
+    }
+    let ok = served
+        && collect(log, in order.as_slice(), region.mode == Restore::Minor, inout record);
+    let _ = KvmHost::munmap(log, order.len() *% WORD_BYTES);
+    Option::Some(ok)
+}
+
+fn visit(base: u64, in touches: Slice[u64]) eff [Ffi[KvmHost]] {
+    let mut value: u64 = 0;
+    for index in touches {
+        let _ = KvmHost::load(inout value, base +% index *% PAGE, 1);
+    }
+}
+
+fn touch(
+    fd: i32,
+    region: Region,
+    in runs: Slice[u64],
+    in touches: Slice[u64],
+    in order: Slice[u64],
+    log: u64
+) -> bool eff [Ffi[KvmHost]] {
+    let mut zeros = ChunkSeq::new[u8]();
+    zeros.resize(PAGE, 0);
     let pid = KvmHost::fork();
     if pid == 0 {
-        let ok = serve(fd, region, in zeros.as_slice(), in runs);
+        let ok = serve(fd, region, in zeros.as_slice(), in runs, in order, log);
         KvmHost::exit_child(if ok { 0 } else { 1 });
-        return Option::Some(false);
+        return false;
     }
     let _ = KvmHost::close(fd);
     if pid < 0 {
-        return Option::Some(false);
+        return false;
     }
-    let mut value: u64 = 0;
-    let mut offset: u64 = 0;
-    while offset < region.capacity {
-        let _ = KvmHost::load(inout value, region.base +% offset, 1);
-        offset = offset +% PAGE;
+    if log != MAP_FAILED {
+        visit(region.base, in touches);
+    } else {
+        let mut value: u64 = 0;
+        let mut offset: u64 = 0;
+        while offset < region.capacity {
+            let _ = KvmHost::load(inout value, region.base +% offset, 1);
+            offset = offset +% PAGE;
+        }
     }
-    Option::Some(reap(pid))
+    reap(pid)
 }
 
 pub fn restore(
@@ -250,7 +405,10 @@ pub fn restore(
     source: u64,
     capacity: u64,
     entry: u64,
-    in runs: Slice[u64]
+    in runs: Slice[u64],
+    in touches: Slice[u64],
+    session: Session,
+    inout record: FaultRecord
 ) -> Load eff [Ffi[KvmHost]] {
     if mode == Restore::Direct {
         return Load::Loaded(source, entry);
@@ -264,7 +422,13 @@ pub fn restore(
         let _ = KvmHost::munmap(source, capacity);
         return Load::Invalid;
     }
-    let result = populate(Region { mode, source, base, capacity }, in runs);
+    let result = populate(
+        Region { mode, source, base, capacity },
+        in runs,
+        in touches,
+        session,
+        inout record
+    );
     if mode == Restore::Missing {
         let _ = KvmHost::munmap(source, capacity);
     }
@@ -280,6 +444,15 @@ pub fn restore(
 }
 
 test {
+    fn test_batch_resolution_requires_exact_progress() -> bool {
+        let bytes = PAGE +% PAGE;
+        resolve_result(0, EEXIST, wrapping_i64(bytes), bytes) == Resolution::Mapped
+            && resolve_result(0, 0, wrapping_i64(PAGE), bytes) == Resolution::Failed
+            && resolve_result(-1, EEXIST, 0, bytes) == Resolution::Present
+            && resolve_result(-1, EAGAIN, wrapping_i64(PAGE), bytes) == Resolution::RetryPages
+            && resolve_result(-1, EINVAL, 0, bytes) == Resolution::Failed
+    }
+
     fn test_fault_mode_order_and_mapping_bounds() -> bool {
         let region = Region {
             mode: Restore::Minor,

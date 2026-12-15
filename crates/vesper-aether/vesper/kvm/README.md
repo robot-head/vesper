@@ -154,7 +154,10 @@ with the compiled binary named `vesper-kvm`. The shared
 `@vesper/aether-hotset` decoder checks that page counts match RAM,
 indices are strictly increasing and the file length is exact. Minor
 faults prefetch contiguous runs of up to 512 pages with a single
-`UFFDIO_CONTINUE`. Copy mode checks individual source pages for zeros.
+`UFFDIO_CONTINUE`. Copy mode uses one `UFFDIO_COPY` per run, including
+zero-filled holes, and checks individual cold pages for zeros. Both
+modes retry a partially successful batch or a batch that encounters
+an existing page one page at a time.
 The helper skips prefetched pages. A fully prefetched image needs no
 helper.
 
@@ -162,9 +165,40 @@ The native Stage 2 boot test with `VESPER_REQUIRE_UFFD=1` performed 18
 registrations. Each mode handled five image dumps, three additional
 4 MiB images with empty, sparse and full hot sets, and one 2 MiB boot
 attempt. A syscall trace recorded 5,703 continues for 7,424 pages,
-39 copies and 7,385 zero-page operations. The fully prefetched 4 MiB
-minor mapping used two 512-page operations. Both modes matched the
+38 copies for 1,759 pages and 5,665 zero-page operations. Each fully
+prefetched 4 MiB mapping used two 512-page operations. Both modes matched the
 Rust loader. The live KVM probe remained unavailable.
+
+### Record fault order
+
+Run `--record-uffd-pvh FILE CMDLINE MIB ORDER` for a minor mapping or
+`--record-copy-pvh FILE CMDLINE MIB ORDER` for anonymous restore. The
+ORDER file contains little-endian u32 page indices in access order,
+including any repeats. These commands accept the same optional
+`--hotset PATH` prefix and otherwise start cold. Use `--repeat-hotset PATH`
+instead to prefetch twice and measure the second pass. These commands
+never open KVM.
+
+The AFR1 reply starts with the four ASCII bytes `AFR1`, then prefetch
+and demand-fault counters. Each group contains six little-endian u64
+fields in Rust `UffdStats` order (faults, copied, zeroed, raced,
+continued, prefetched). Little-endian u32 page indices follow in kernel
+event order. Their count equals the demand-fault count.
+
+With `VESPER_AETHER_KVM` set and `VESPER_REQUIRE_UFFD=1`, run
+
+```
+cargo +1.100.0 test --offline -p vesper-aether --test uffd -- --include-ignored --nocapture
+```
+
+The Vesper differential compares both groups and exact fault order
+with Rust `MinorRegion` and `LazyRegion` using the same PVH image. Each
+runner matched twelve real userfaultfd sessions covering cold, sparse,
+fully prefetched, repeated and no-touch cases. Six malformed requests
+failed. With both COPY and CONTINUE, the second prefetch reported 703
+already-present pages on the sparse image and 1,024 on the full one.
+A syscall trace confirmed EEXIST on both the batch and per-page retries.
+These tests use one toucher. Concurrent fault races remain untested.
 
 ## VirtIO console transport
 
@@ -345,4 +379,4 @@ gives no evidence that the host permits virtualization.
 All three builds passed the 46 traces on an unprivileged Linux
 x86-64 host and returned 77 on the live probe. The Rust probe reported
 permission denied opening `/dev/kvm` (errno 13). No permissions were
-changed. The fourteen pure unit tests passed in the evaluator.
+changed. The sixteen pure unit tests passed in the evaluator.

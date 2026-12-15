@@ -1,5 +1,5 @@
 // Machine-readable host queries. Keep process-local HVAs inside the runner.
-use @vesper/aether-kvm::{KvmHostLimits, PlannedRegion};
+use @vesper/aether-kvm::{UffdStats, FaultRecord, KvmHostLimits, PlannedRegion};
 use @vesper-std/env::arg_bytes;
 use super::decimal;
 
@@ -121,6 +121,46 @@ pub fn encode(
     }
     reply.extend(in data);
     reply
+}
+
+// AFR1 stores a prefetch summary, a demand-fault summary and indices in
+// kernel event order. Each summary follows the Rust UffdStats field order.
+const RECORD_MAGIC: u32 = 0x31524641;
+const RECORD_HEADER: u64 = 4;
+pub const INDEX_BYTES: u64 = 4;
+const STATS_BYTES: u64 = 48;
+const ORDER_AT: u64 = RECORD_HEADER + STATS_BYTES + STATS_BYTES;
+
+enum Count: _ {
+    Faults = 0,
+    Copied = 8,
+    Zeroed = 16,
+    Raced = 24,
+    Continued = 32,
+    Prefetched = 40
+}
+
+fn write_stats(inout bytes: ChunkSeq[u8], at: u64, stats: UffdStats) {
+    bytes.try_write_u64_le(at +% Count::Faults, stats.faults);
+    bytes.try_write_u64_le(at +% Count::Copied, stats.copied);
+    bytes.try_write_u64_le(at +% Count::Zeroed, stats.zeroed);
+    bytes.try_write_u64_le(at +% Count::Raced, stats.raced);
+    bytes.try_write_u64_le(at +% Count::Continued, stats.continued);
+    bytes.try_write_u64_le(at +% Count::Prefetched, stats.prefetched);
+}
+
+pub fn encode_record(in record: FaultRecord) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(ORDER_AT +% record.order.len() *% INDEX_BYTES, 0);
+    bytes.try_write_u32_le(0, RECORD_MAGIC);
+    write_stats(inout bytes, RECORD_HEADER, record.prefetch);
+    write_stats(inout bytes, RECORD_HEADER +% STATS_BYTES, record.served);
+    let mut at = ORDER_AT;
+    for page in record.order.as_slice() {
+        bytes.try_write_u32_le(at, wrapping_u32(page));
+        at = at +% INDEX_BYTES;
+    }
+    bytes
 }
 
 test {

@@ -3,10 +3,10 @@ use @vesper-std/fs::{IoError, read_path_limit};
 use @vesper/aether-kvm::{
     KvmHostLimits, PlannedRegion, KvmError, Refusal, GuestRun, BootOptions, Restore, MIB,
     MAX_RAM_MIB, MAX_ELF, RAM_BYTES, PAGE, DISK_LIMIT, ENOENT, SKIP, dump_image, run_image,
-    valid_disk, hotset_limit, smoke, report, probe_kvm, run_port_write_guest, run_pvh_guest,
-    replay_probe, replay_port_write_guest, replay_pvh_guest
+    record_image, MAX_TOUCHES, valid_disk, hotset_limit, smoke, report, probe_kvm,
+    run_port_write_guest, run_pvh_guest, replay_probe, replay_port_write_guest, replay_pvh_guest
 };
-use self::reply::{HOST, REPLAY_HOST, Query, Request, encode, request};
+use self::reply::{HOST, REPLAY_HOST, Query, Request, encode, request, encode_record, INDEX_BYTES};
 
 const LOAD_FLAG: Str = "--load-pvh";
 const RUN_FLAG: Str = "--pvh";
@@ -19,6 +19,9 @@ const MINOR_LOAD: Str = "--load-uffd-pvh";
 const MINOR_RUN: Str = "--uffd-pvh";
 const COPY_LOAD: Str = "--load-copy-pvh";
 const COPY_RUN: Str = "--copy-pvh";
+const MINOR_RECORD: Str = "--record-uffd-pvh";
+const COPY_RECORD: Str = "--record-copy-pvh";
+const REPEAT_HOTSET: Str = "--repeat-hotset";
 const HOTSET_FLAG: Str = "--hotset";
 const HOTSET_ARGS: u64 = 2;
 const MODE_ARG: u64 = 1;
@@ -53,16 +56,35 @@ fn ram_capacity(in text: Slice[u8]) -> u64 {
     decimal(in text, MAX_RAM_MIB).unwrap_or(0) *% MIB
 }
 
+fn read_touches(in path: Slice[u8]) -> Option[ChunkSeq[u64]] eff [Ffi[StdFs], Fail[IoError]] {
+    let limit = MAX_TOUCHES *% INDEX_BYTES;
+    let bytes = read_path_limit(in path, limit +% 1);
+    if bytes.len() > limit || bytes.len() % INDEX_BYTES != 0 {
+        return Option::None;
+    }
+    let mut touches = ChunkSeq::new[u64]();
+    touches.resize(bytes.len() / INDEX_BYTES, 0);
+    for i in 0..touches.len() {
+        let page = bytes.try_read_u32_le(i *% INDEX_BYTES).unwrap_or(0);
+        touches.try_set(i, widen_u64(page));
+    }
+    Option::Some(touches)
+}
+
 fn external(
     in mode: Slice[u8],
-    with_hotset: bool
+    with_hotset: bool,
+    repeat_prefetch: bool
 ) -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[KvmHost], Fail[IoError]] {
     let huge = mode.eq(in HUGE_LOAD.as_bytes());
     let minor_dump = mode.eq(in MINOR_LOAD.as_bytes());
     let copy_dump = mode.eq(in COPY_LOAD.as_bytes());
-    let fault_mode = if minor_dump || mode.eq(in MINOR_RUN.as_bytes()) {
+    let minor_record = mode.eq(in MINOR_RECORD.as_bytes());
+    let copy_record = mode.eq(in COPY_RECORD.as_bytes());
+    let recording = minor_record || copy_record;
+    let fault_mode = if minor_record || minor_dump || mode.eq(in MINOR_RUN.as_bytes()) {
         Restore::Minor
-    } else if copy_dump || mode.eq(in COPY_RUN.as_bytes()) {
+    } else if copy_record || copy_dump || mode.eq(in COPY_RUN.as_bytes()) {
         Restore::Missing
     } else {
         Restore::Direct
@@ -76,7 +98,7 @@ fn external(
     if !shared && !dump && !irq && !mode.eq(in RUN_FLAG.as_bytes()) {
         return 1;
     }
-    if with_hotset && !faults {
+    if (with_hotset && !faults) || (repeat_prefetch && !recording) {
         return 1;
     }
     let shift = if with_hotset { HOTSET_ARGS } else { 0 };
@@ -95,18 +117,31 @@ fn external(
     if capacity == 0 {
         return 1;
     }
-    let disk = match arg_bytes(DISK_ARG +% shift) {
+    let (disk, touches) = match arg_bytes(DISK_ARG +% shift) {
         Option::Some(file) => {
             if dump {
                 return 1;
             }
-            let data = read_path_limit(in file.as_slice(), DISK_LIMIT +% 1);
-            if !valid_disk(data.len()) {
+            if recording {
+                let pages = match read_touches(in file.as_slice()) {
+                    Option::Some(pages) => pages,
+                    Option::None => return 1,
+                };
+                (ChunkSeq::new[u8](), pages)
+            } else {
+                let data = read_path_limit(in file.as_slice(), DISK_LIMIT +% 1);
+                if !valid_disk(data.len()) {
+                    return 1;
+                }
+                (data, ChunkSeq::new[u64]())
+            }
+        },
+        Option::None => {
+            if recording {
                 return 1;
             }
-            data
+            (ChunkSeq::new[u8](), ChunkSeq::new[u64]())
         },
-        Option::None => ChunkSeq::new[u8](),
     };
     match arg_bytes(DISK_ARG +% shift +% 1) {
         Option::Some(_) => return 1,
@@ -130,6 +165,23 @@ fn external(
         ChunkSeq::new[u8]()
     };
     let options = BootOptions { capacity, shared, irq, huge, fault_mode };
+    if recording {
+        return match record_image(
+            options,
+            in elf.as_slice(),
+            in cmdline.as_slice(),
+            in hotset.as_slice(),
+            in touches.as_slice(),
+            repeat_prefetch
+        ) {
+            Result::Ok(record) => {
+                let bytes = encode_record(in record);
+                if report(in bytes.as_slice()) { 0 } else { 1 }
+            },
+            Result::Err(KvmError::RestoreUnavailable) => SKIP,
+            Result::Err(_) => 1,
+        };
+    }
     if dump {
         return dump_image(options, in elf.as_slice(), in cmdline.as_slice(), in hotset.as_slice());
     }
@@ -227,9 +279,16 @@ fn query_host(replay: bool) -> i64 eff [Ffi[StdEnv], Ffi[KvmHost]] {
 fn main() -> i64 eff [Ffi[KvmHost], Ffi[StdEnv], Ffi[StdFs]] {
     handle Fail[IoError] in {
         match arg_bytes(MODE_ARG) {
-            Option::Some(mode) => if mode.as_slice().eq(in HOTSET_FLAG.as_bytes()) {
+            Option::Some(mode) =>
+                if mode.as_slice().eq(in HOTSET_FLAG.as_bytes())
+                    || mode.as_slice().eq(in REPEAT_HOTSET.as_bytes())
+            {
                 match arg_bytes(MODE_ARG +% HOTSET_ARGS) {
-                    Option::Some(command) => external(in command.as_slice(), true),
+                    Option::Some(command) => external(
+                        in command.as_slice(),
+                        true,
+                        mode.as_slice().eq(in REPEAT_HOTSET.as_bytes())
+                    ),
                     Option::None => 1,
                 }
             } else {
@@ -238,7 +297,7 @@ fn main() -> i64 eff [Ffi[KvmHost], Ffi[StdEnv], Ffi[StdFs]] {
                 } else if mode.as_slice().eq(in REPLAY_HOST.as_bytes()) {
                     query_host(true)
                 } else {
-                    external(in mode.as_slice(), false)
+                    external(in mode.as_slice(), false, false)
                 }
             },
             Option::None => smoke(),

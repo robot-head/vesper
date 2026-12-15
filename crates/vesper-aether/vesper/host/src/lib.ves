@@ -8,7 +8,9 @@ use self::tx::MAX_TRANSFER;
 pub use self::snapshot::PAGE;
 use self::snapshot::{Load, PagePolicy, shared_image, RW, SHARED, PRIVATE_ANON};
 pub use self::uffd::Restore;
-use self::uffd::restore;
+use self::uffd::{restore, Session};
+pub use self::record::{FaultRecord, UffdStats, MAX_TOUCHES};
+use self::record::empty_record;
 pub use self::hotset::hotset_limit;
 use self::hotset::{decode_runs, first_page};
 pub use self::disk::{DISK_LIMIT, valid_disk};
@@ -612,8 +614,12 @@ fn prepare(
     in elf: Slice[u8],
     in cmdline: Slice[u8],
     in hotset: Slice[u8],
-    dump: bool
+    dump: bool,
+    session: Session,
+    in touches: Slice[u64],
+    inout record: FaultRecord
 ) -> Load eff [Ffi[KvmHost]] {
+    let recording = session != Session::Populate;
     let capacity = options.capacity;
     let fault_mode = options.fault_mode;
     let faults = fault_mode != Restore::Direct;
@@ -622,6 +628,7 @@ fn prepare(
         || capacity % PAGE != 0
         || elf.len() > MAX_ELF
         || (faults && (!options.shared || options.huge))
+        || (recording && (!faults || touches.len() > MAX_TOUCHES))
         || (options.huge && !options.shared)
         || (!faults && hotset.try_get(0) != Option::None)
     {
@@ -633,6 +640,8 @@ fn prepare(
                 Option::Some(runs) => runs,
                 Option::None => return Load::Invalid,
             }
+        } else if recording {
+            ChunkSeq::new[u64]()
         } else {
             first_page()
         };
@@ -645,8 +654,16 @@ fn prepare(
         };
         let image = shared_image(capacity, in elf, in cmdline, dump && !faults, policy);
         match image {
-            Load::Loaded(address, start) =>
-                restore(fault_mode, address, capacity, start, in runs.as_slice()),
+            Load::Loaded(address, start) => restore(
+                fault_mode,
+                address,
+                capacity,
+                start,
+                in runs.as_slice(),
+                in touches,
+                session,
+                inout record
+            ),
             _ => image,
         }
     } else {
@@ -664,13 +681,67 @@ fn prepare(
     }
 }
 
+pub fn record_image(
+    options: BootOptions,
+    in elf: Slice[u8],
+    in cmdline: Slice[u8],
+    in hotset: Slice[u8],
+    in touches: Slice[u64],
+    repeat_prefetch: bool
+) -> Result[FaultRecord, KvmError] eff [Ffi[KvmHost]] {
+    let mut record = empty_record();
+    let session = if repeat_prefetch {
+        Session::RepeatPrefetch
+    } else {
+        Session::Record
+    };
+    match prepare(
+        options,
+        in elf,
+        in cmdline,
+        in hotset,
+        false,
+        session,
+        in touches,
+        inout record
+    ) {
+        Load::Invalid => Result::Err(KvmError::LoadFailed),
+        Load::Unavailable => Result::Err(KvmError::RestoreUnavailable),
+        Load::Loaded(base, _) => {
+            let _ = KvmHost::munmap(base, options.capacity);
+            Result::Ok(record)
+        },
+    }
+}
+
+fn load_image(
+    options: BootOptions,
+    in elf: Slice[u8],
+    in cmdline: Slice[u8],
+    in hotset: Slice[u8],
+    dump: bool
+) -> Load eff [Ffi[KvmHost]] {
+    let touches = ChunkSeq::new[u64]();
+    let mut record = empty_record();
+    prepare(
+        options,
+        in elf,
+        in cmdline,
+        in hotset,
+        dump,
+        Session::Populate,
+        in touches.as_slice(),
+        inout record
+    )
+}
+
 pub fn dump_image(
     options: BootOptions,
     in elf: Slice[u8],
     in cmdline: Slice[u8],
     in hotset: Slice[u8]
 ) -> i64 eff [Ffi[KvmHost]] {
-    match prepare(options, in elf, in cmdline, in hotset, true) {
+    match load_image(options, in elf, in cmdline, in hotset, true) {
         Load::Invalid => 1,
         Load::Unavailable => SKIP,
         Load::Loaded(base, _) => {
@@ -691,7 +762,7 @@ pub fn run_image(
     if disk.try_get(0) != Option::None && !valid_disk(disk.len()) {
         return Result::Err(KvmError::LoadFailed);
     }
-    match prepare(options, in elf, in cmdline, in hotset, false) {
+    match load_image(options, in elf, in cmdline, in hotset, false) {
         Load::Invalid => Result::Err(KvmError::LoadFailed),
         Load::Unavailable => Result::Err(KvmError::RestoreUnavailable),
         Load::Loaded(base, entry) => {
