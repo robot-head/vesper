@@ -9,11 +9,21 @@
 //! Every unsafe block states its invariant.
 #![allow(unsafe_code)]
 
+#[cfg(all(any(feature = "uffd", feature = "kvm"), feature = "vesper-port", target_arch = "x86_64"))]
+#[rustfmt::skip]
+#[allow(unsafe_code, missing_docs)]
+#[path = "../port/kvm_binding.rs"]
+mod host_binding;
+
+#[cfg(all(feature = "uffd", feature = "vesper-port", target_arch = "x86_64"))]
+#[path = "port/uffd.rs"]
+mod uffd_port;
+
 #[cfg(feature = "uffd")]
 pub use uffd::*;
 #[cfg(feature = "uffd")]
 mod uffd {
-    use crate::host::{UffdError, UffdProbe, UffdRoute, UffdStats, Unavailable};
+    use crate::host::{UffdError, UffdRoute, UffdStats, Unavailable};
     use crate::hotset::{HotSet, PREFETCH_BATCH_PAGES};
     use crate::page_source::PageSource;
     use crate::{Error, PAGE_BYTES};
@@ -23,16 +33,12 @@ mod uffd {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-    const UFFD_API: u64 = 0xAA;
-    const UFFDIO_API: u64 = 0xC018_AA3F;
     const UFFDIO_REGISTER: u64 = 0xC020_AA00;
     const UFFDIO_UNREGISTER: u64 = 0x8010_AA01;
     const UFFDIO_WAKE: u64 = crate::seccomp::ioctl::UFFDIO_WAKE as u64;
     const UFFDIO_COPY: u64 = crate::seccomp::ioctl::UFFDIO_COPY as u64;
     const UFFDIO_ZEROPAGE: u64 = crate::seccomp::ioctl::UFFDIO_ZEROPAGE as u64;
     const UFFDIO_CONTINUE: u64 = crate::seccomp::ioctl::UFFDIO_CONTINUE as u64;
-    const USERFAULTFD_IOC_NEW: u64 = 0xAA00;
-    const UFFD_USER_MODE_ONLY: libc::c_int = 1;
     const UFFDIO_REGISTER_MODE_MISSING: u64 = 1;
     const UFFDIO_REGISTER_MODE_MINOR: u64 = 1 << 2;
     const UFFD_FEATURE_MINOR_HUGETLBFS: u64 = 1 << 9;
@@ -43,13 +49,10 @@ mod uffd {
     pub const PAGES_PER_HUGE_PAGE: usize = HUGE_PAGE_BYTES / PAGE_BYTES;
     const UFFD_EVENT_PAGEFAULT: u8 = 0x12;
     const UFFD_PAGEFAULT_FLAG_MINOR: u64 = 1 << 2;
-    const BIT_REGISTER: u64 = 1 << 0x00;
-    const BIT_UNREGISTER: u64 = 1 << 0x01;
     const BIT_WAKE: u64 = 1 << 0x02;
     const BIT_COPY: u64 = 1 << 0x03;
     const BIT_ZEROPAGE: u64 = 1 << 0x04;
     const BIT_CONTINUE: u64 = 1 << 0x07;
-    const CAP_SYS_PTRACE: u32 = 19;
     /// `/proc/self/pagemap`: one LE u64 per virtual page, the frame number in
     /// bits 0..55 and "present" in bit 63.
     const PAGEMAP_ENTRY_BYTES: u64 = size_of::<u64>() as u64;
@@ -63,12 +66,6 @@ mod uffd {
     /// 1 GiB per lazily restored region.
     pub const MAX_LAZY_PAGES: usize = 1 << 18;
 
-    #[repr(C)]
-    struct UffdioApi {
-        api: u64,
-        features: u64,
-        ioctls: u64,
-    }
     #[repr(C)]
     struct UffdioRange {
         start: u64,
@@ -112,7 +109,6 @@ mod uffd {
     }
     const UFFD_MSG_BYTES: usize = size_of::<UffdMsg>();
     const _: () = assert!(std::mem::size_of::<UffdMsg>() == 32);
-    const _: () = assert!(std::mem::size_of::<UffdioApi>() == 24);
     const _: () = assert!(std::mem::size_of::<UffdioRegister>() == 32);
     const _: () = assert!(std::mem::size_of::<UffdioCopy>() == 40);
     const _: () = assert!(std::mem::size_of::<UffdioZeropage>() == 32);
@@ -140,117 +136,183 @@ mod uffd {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    fn open_uffd() -> Result<(OwnedFd, UffdRoute), i32> {
-        let flags = libc::O_CLOEXEC | libc::O_NONBLOCK;
-        // SAFETY: userfaultfd(2) takes one int and returns a descriptor or -1.
-        let first = adopt(unsafe { libc::syscall(libc::SYS_userfaultfd, flags) });
-        let first_err = match first {
-            Ok(fd) => return Ok((fd, UffdRoute::Syscall)),
-            Err(e) => e,
-        };
-        // SAFETY: as above, with UFFD_USER_MODE_ONLY (Linux 5.11+).
-        let umo =
-            adopt(unsafe { libc::syscall(libc::SYS_userfaultfd, flags | UFFD_USER_MODE_ONLY) });
-        if let Ok(fd) = umo {
-            return Ok((fd, UffdRoute::SyscallUserModeOnly));
-        }
-        // SAFETY: a valid NUL-terminated path; open returns a descriptor or -1.
-        let dev = adopt(libc::c_long::from(unsafe {
-            libc::open(c"/dev/userfaultfd".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC)
-        }));
-        if let Ok(dev) = dev {
-            // SAFETY: USERFAULTFD_IOC_NEW takes the flags as a plain int.
-            let fd = unsafe { libc::ioctl(dev.as_raw_fd(), USERFAULTFD_IOC_NEW as _, flags) };
-            if let Ok(fd) = adopt(libc::c_long::from(fd)) {
-                return Ok((fd, UffdRoute::DevNode));
-            }
-        }
-        Err(first_err)
+    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    pub use super::uffd_port::{free_huge_pages, probe_userfaultfd};
+    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    fn open_ready(features: u64) -> Result<(OwnedFd, UffdRoute), UffdError> {
+        let (fd, route) = super::uffd_port::open_ready(features)?;
+        let file = adopt(libc::c_long::from(fd)).map_err(|errno| UffdError::Os {
+            op: "userfaultfd",
+            errno,
+        })?;
+        Ok((file, route))
     }
 
-    /// `UFFDIO_API` with `features` requested. A kernel without one of them
-    /// answers `EINVAL`, reported as the missing feature.
-    fn handshake(fd: RawFd, features: u64) -> Result<(), Unavailable> {
-        let name = if features & UFFD_FEATURE_MINOR_HUGETLBFS != 0 {
-            "UFFD_FEATURE_MINOR_HUGETLBFS"
-        } else {
-            "UFFD_FEATURE_MINOR_SHMEM"
+    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    use rust_uffd::open_ready;
+    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    pub use rust_uffd::{free_huge_pages, probe_userfaultfd};
+    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    mod rust_uffd {
+        use super::{
+            AsRawFd, OwnedFd, RawFd, UFFD_FEATURE_MINOR_HUGETLBFS, UffdError, UffdRoute,
+            Unavailable, adopt, ioctl_ptr,
         };
-        let mut api = UffdioApi {
-            api: UFFD_API,
-            features,
-            ioctls: 0,
-        };
-        // SAFETY: `api` is a live uffdio_api for the call.
-        unsafe { ioctl_ptr(fd, UFFDIO_API, &mut api) }.map_err(|errno| {
-            if errno == libc::EINVAL && features != 0 {
-                Unavailable::MissingFeature(name)
-            } else {
-                Unavailable::KernelRefused {
-                    op: "UFFDIO_API",
-                    errno,
+        use crate::host::UffdProbe;
+        const UFFD_API: u64 = 0xAA;
+        const UFFDIO_API: u64 = 0xC018_AA3F;
+        const USERFAULTFD_IOC_NEW: u64 = 0xAA00;
+        const UFFD_USER_MODE_ONLY: libc::c_int = 1;
+        const BIT_REGISTER: u64 = 1 << 0x00;
+        const BIT_UNREGISTER: u64 = 1 << 0x01;
+        const CAP_SYS_PTRACE: u32 = 19;
+
+        #[repr(C)]
+        struct UffdioApi {
+            api: u64,
+            features: u64,
+            ioctls: u64,
+        }
+        const _: () = assert!(std::mem::size_of::<UffdioApi>() == 24);
+
+        fn open_uffd() -> Result<(OwnedFd, UffdRoute), i32> {
+            let flags = libc::O_CLOEXEC | libc::O_NONBLOCK;
+            // SAFETY: userfaultfd(2) takes one int and returns a descriptor or -1.
+            let first = adopt(unsafe { libc::syscall(libc::SYS_userfaultfd, flags) });
+            let first_err = match first {
+                Ok(fd) => return Ok((fd, UffdRoute::Syscall)),
+                Err(e) => e,
+            };
+            // SAFETY: as above, with UFFD_USER_MODE_ONLY (Linux 5.11+).
+            let umo =
+                adopt(unsafe { libc::syscall(libc::SYS_userfaultfd, flags | UFFD_USER_MODE_ONLY) });
+            if let Ok(fd) = umo {
+                return Ok((fd, UffdRoute::SyscallUserModeOnly));
+            }
+            // SAFETY: a valid NUL-terminated path; open returns a descriptor or -1.
+            let dev = adopt(libc::c_long::from(unsafe {
+                libc::open(c"/dev/userfaultfd".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC)
+            }));
+            if let Ok(dev) = dev {
+                // SAFETY: USERFAULTFD_IOC_NEW takes the flags as a plain int.
+                let fd = unsafe { libc::ioctl(dev.as_raw_fd(), USERFAULTFD_IOC_NEW as _, flags) };
+                if let Ok(fd) = adopt(libc::c_long::from(fd)) {
+                    return Ok((fd, UffdRoute::DevNode));
                 }
             }
-        })?;
-        if api.ioctls & (BIT_REGISTER | BIT_UNREGISTER) != (BIT_REGISTER | BIT_UNREGISTER) {
-            return Err(Unavailable::MissingFeature("UFFDIO_REGISTER"));
+            Err(first_err)
         }
-        if api.features & features != features {
-            return Err(Unavailable::MissingFeature(name));
-        }
-        Ok(())
-    }
 
-    fn cap_sys_ptrace() -> bool {
-        let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
-            return false;
-        };
-        status
-            .lines()
-            .find_map(|l| l.strip_prefix("CapEff:"))
-            .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
-            .is_some_and(|caps| caps & (1 << CAP_SYS_PTRACE) != 0)
-    }
-
-    /// Reads the sysctl and capability, then actually opens a descriptor and
-    /// runs the API handshake; `route` is `Ok` only if both succeeded.
-    pub fn probe_userfaultfd() -> UffdProbe {
-        let unprivileged_userfaultfd =
-            std::fs::read_to_string("/proc/sys/vm/unprivileged_userfaultfd")
-                .ok()
-                .and_then(|s| s.trim().parse().ok());
-        let cap_sys_ptrace = cap_sys_ptrace();
-        let route = match open_uffd() {
-            Ok((fd, route)) => handshake(fd.as_raw_fd(), 0).map(|()| route),
-            Err(errno) if errno == libc::ENOSYS => {
-                Err(Unavailable::MissingFeature("userfaultfd(2)"))
+        /// `UFFDIO_API` with `features` requested. A kernel without one of them
+        /// answers `EINVAL`, reported as the missing feature.
+        fn handshake(fd: RawFd, features: u64) -> Result<(), Unavailable> {
+            let name = if features & UFFD_FEATURE_MINOR_HUGETLBFS != 0 {
+                "UFFD_FEATURE_MINOR_HUGETLBFS"
+            } else {
+                "UFFD_FEATURE_MINOR_SHMEM"
+            };
+            let mut api = UffdioApi {
+                api: UFFD_API,
+                features,
+                ioctls: 0,
+            };
+            // SAFETY: `api` is a live uffdio_api for the call.
+            unsafe { ioctl_ptr(fd, UFFDIO_API, &mut api) }.map_err(|errno| {
+                if errno == libc::EINVAL && features != 0 {
+                    Unavailable::MissingFeature(name)
+                } else {
+                    Unavailable::KernelRefused {
+                        op: "UFFDIO_API",
+                        errno,
+                    }
+                }
+            })?;
+            if api.ioctls & (BIT_REGISTER | BIT_UNREGISTER) != (BIT_REGISTER | BIT_UNREGISTER) {
+                return Err(Unavailable::MissingFeature("UFFDIO_REGISTER"));
             }
-            Err(errno) => Err(Unavailable::UserfaultfdDenied {
+            if api.features & features != features {
+                return Err(Unavailable::MissingFeature(name));
+            }
+            Ok(())
+        }
+
+        fn cap_sys_ptrace() -> bool {
+            let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+                return false;
+            };
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix("CapEff:"))
+                .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+                .is_some_and(|caps| caps & (1 << CAP_SYS_PTRACE) != 0)
+        }
+
+        /// Reads the sysctl and capability, then actually opens a descriptor and
+        /// runs the API handshake; `route` is `Ok` only if both succeeded.
+        pub fn probe_userfaultfd() -> UffdProbe {
+            let unprivileged_userfaultfd =
+                std::fs::read_to_string("/proc/sys/vm/unprivileged_userfaultfd")
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok());
+            let cap_sys_ptrace = cap_sys_ptrace();
+            let route = match open_uffd() {
+                Ok((fd, route)) => handshake(fd.as_raw_fd(), 0).map(|()| route),
+                Err(errno) if errno == libc::ENOSYS => {
+                    Err(Unavailable::MissingFeature("userfaultfd(2)"))
+                }
+                Err(errno) => Err(Unavailable::UserfaultfdDenied {
+                    unprivileged_userfaultfd,
+                    cap_sys_ptrace,
+                    errno,
+                }),
+            };
+            UffdProbe {
                 unprivileged_userfaultfd,
                 cap_sys_ptrace,
-                errno,
-            }),
-        };
-        UffdProbe {
-            unprivileged_userfaultfd,
-            cap_sys_ptrace,
-            route,
+                route,
+            }
+        }
+
+        /// Opens a descriptor and handshakes with `features`.
+        pub(super) fn open_ready(features: u64) -> Result<(OwnedFd, UffdRoute), UffdError> {
+            let probe = probe_userfaultfd();
+            probe.route?;
+            let (fd, route) = open_uffd().map_err(|errno| {
+                UffdError::Unavailable(Unavailable::UserfaultfdDenied {
+                    unprivileged_userfaultfd: probe.unprivileged_userfaultfd,
+                    cap_sys_ptrace: probe.cap_sys_ptrace,
+                    errno,
+                })
+            })?;
+            handshake(fd.as_raw_fd(), features)?;
+            Ok((fd, route))
+        }
+
+        /// Free 2 MiB pages in the host pool (`HugePages_Free`), if readable.
+        pub fn free_huge_pages() -> Option<u64> {
+            let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+            info.lines()
+                .find_map(|l| l.strip_prefix("HugePages_Free:"))
+                .and_then(|v| v.trim().parse().ok())
         }
     }
 
-    /// Opens a descriptor and handshakes with `features`.
-    fn open_ready(features: u64) -> Result<(OwnedFd, UffdRoute), UffdError> {
-        let probe = probe_userfaultfd();
-        probe.route?;
-        let (fd, route) = open_uffd().map_err(|errno| {
-            UffdError::Unavailable(Unavailable::UserfaultfdDenied {
-                unprivileged_userfaultfd: probe.unprivileged_userfaultfd,
-                cap_sys_ptrace: probe.cap_sys_ptrace,
-                errno,
-            })
-        })?;
-        handshake(fd.as_raw_fd(), features)?;
-        Ok((fd, route))
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[test]
+    fn live_uffd_probes_and_descriptors_match() {
+        assert_eq!(probe_userfaultfd(), rust_uffd::probe_userfaultfd());
+        let before = rust_uffd::free_huge_pages();
+        let reported = free_huge_pages();
+        // A running VM may change the shared host pool between reads.
+        if before == rust_uffd::free_huge_pages() {
+            assert_eq!(reported, before);
+        }
+        for features in [0, UFFD_FEATURE_MINOR_SHMEM, UFFD_FEATURE_MINOR_HUGETLBFS] {
+            assert_eq!(
+                open_ready(features).map(|(_, route)| route),
+                rust_uffd::open_ready(features).map(|(_, route)| route)
+            );
+        }
     }
 
     fn mmap(len: usize, flags: libc::c_int, fd: RawFd) -> Result<usize, UffdError> {
@@ -850,14 +912,6 @@ mod uffd {
         file: std::fs::File,
         pages: usize,
         huge: bool,
-    }
-
-    /// Free 2 MiB pages in the host pool (`HugePages_Free`), if readable.
-    pub fn free_huge_pages() -> Option<u64> {
-        let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-        info.lines()
-            .find_map(|l| l.strip_prefix("HugePages_Free:"))
-            .and_then(|v| v.trim().parse().ok())
     }
 
     /// Fills page `index`; `false` leaves it zero.

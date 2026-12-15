@@ -57,8 +57,13 @@ fn main() {
         _ => None,
     };
     // Rust remains the default host. Only the explicit Linux x86-64
-    // Vesper port + KVM combination needs the Linux syscall bindings.
-    if cfg!(all(feature = "vesper-port", feature = "kvm")) && arch == "x86_64" && os == "linux" {
+    // Vesper port + KVM or userfaultfd needs the Linux syscall bindings.
+    if cfg!(all(
+        feature = "vesper-port",
+        any(feature = "kvm", feature = "uffd")
+    )) && arch == "x86_64"
+        && os == "linux"
+    {
         vesper_port_harness::Port::new("aether_kvm", "vesper/kvm-abi")
             .binding("port/kvm_binding.rs")
             .build();

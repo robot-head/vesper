@@ -137,7 +137,8 @@ pages and `UFFDIO_ZEROPAGE` for zero pages. These modes accept the same
 arguments as `--load-pvh`. Use `--uffd-pvh` and `--copy-pvh` to run a
 guest instead of dumping memory.
 
-Each mode uses 4 KiB pages and requests `UFFD_USER_MODE_ONLY`. By
+Each mode uses 4 KiB pages. The host tries userfaultfd(2), retries
+with `UFFD_USER_MODE_ONLY` and finally tries /dev/userfaultfd. By
 default the runner prefetches the first page, forks a helper and touches
 each remaining page once in ascending order. The helper checks the address,
 fault type and expected page of every event. Its descriptor is the

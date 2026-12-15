@@ -1,8 +1,8 @@
 # Aether Linux KVM host
 
 `@vesper/aether-kvm` runs on Linux x86-64. It uses the `Ffi[KvmHost]`
-capability and the Linux ABI in `kvm-linux.vsys`. Import it from a
-sibling package with this Loom dependency.
+capability and the Linux ABI in `kvm-linux.vsys`. The procfs probes also
+use `Ffi[StdFs]`. Import it from a sibling package with this Loom dependency.
 
 ```toml
 [dependencies]
@@ -133,6 +133,22 @@ and `replay_pvh_guest` to exercise the same setup, exit handling and
 teardown on deterministic ioctl replies. `smoke()` also checks refusal
 paths, typed errors, device interactions and resource release order.
 Run `vesper test crates/vesper-aether/vesper/host` for the pure tests.
+## Linux memory probes
+
+`probe_userfaultfd()` reads the unprivileged-userfaultfd sysctl and
+effective CAP_SYS_PTRACE flag. It opens a userfaultfd, negotiates
+UFFDIO_API, checks REGISTER and UNREGISTER support and closes the file.
+The returned `UffdProbe` includes a typed route or the kernel refusal.
+`free_huge_pages()` reads HugePages_Free from /proc/meminfo. An
+unreadable field is distinct from a pool containing zero free pages.
+
+`ready_uffd(features, kernel_faults)` returns an open descriptor on
+success. The caller must close it. It tries userfaultfd(2), retries
+with UFFD_USER_MODE_ONLY for user-mode sessions and finally tries
+USERFAULTFD_IOC_NEW on /dev/userfaultfd. Kernel-mode sessions skip the
+user-only route. Feature negotiation distinguishes missing minor-fault
+support for shmem and hugetlbfs.
+
 ## Rust consumers
 
 On Linux x86-64, selecting both Cargo features `kvm` and `vesper-port`
@@ -142,16 +158,24 @@ With only `kvm`, Cargo uses the original Rust implementation. The ABI
 is a separately built object. Bazel exposes it through
 `//crates/vesper-aether:aether_kvm` on Linux x86-64.
 
-The exported Vesper functions accept caller-owned output slices.
+The built-in guest functions accept caller-owned output slices.
 They check capacities before boot and return counts, limits and typed
 errors. The Rust adapter reconstructs a verified slot plan from the
 returned regions. As in the Rust implementation, the addresses describe
 the completed run and the mappings have already been released.
 
+Selecting `vesper-port,uffd` also routes `host::probe_userfaultfd`,
+`host::free_huge_pages` and the userfaultfd opens for `LazyRegion` and
+`MinorRegion` through Vesper. This path works without the `kvm` feature.
+Rust takes ownership of each descriptor and manages the region lifetime.
+With only `uffd`, Cargo uses the Rust implementation.
+
 Run the ABI tests with a configured port compiler.
 
 ```
 cargo +1.100.0 test -p vesper-aether --features vesper-port,kvm --lib kvm_port::
+cargo +1.100.0 test -p vesper-aether --features vesper-port,uffd --lib live_uffd
+VESPER_REQUIRE_UFFD=1 cargo +1.100.0 test -p vesper-aether --features vesper-port,uffd --test uffd --test shared_memfd
 ```
 
 They compare the live result or refusal against the Rust host, exercise
