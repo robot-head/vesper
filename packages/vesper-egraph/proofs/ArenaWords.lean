@@ -143,7 +143,7 @@ theorem suffix_exact (node : UInt32 → ArenaNode) (offsets : Array UInt64) (tex
     (count : UInt64) (id : UInt32) (unary literal : UInt8) :
     arena_suffix node offsets text count id unary literal = true ↔
       HasSuffix node offsets text count id unary literal := by
-  simp [arena_suffix, Id.run, pure, span_exact, HasSuffix, Spells]
+  simp [arena_suffix, arena_marker, Id.run, pure, span_exact, HasSuffix, Spells]
   rw [show "widen_u64".utf8ByteSize = markerBytes from rfl]
   have branch (p : Prop) [Decidable p] (b : Bool) : (if p then b else false) = true ↔
       p ∧ b = true := by by_cases h : p <;> simp [h]

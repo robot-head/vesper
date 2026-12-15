@@ -48,17 +48,66 @@ fn with_base(src: &str, base: &str) -> String {
 fn tail_arena_reads_only_parser_generated_word_literals() {
     const PROBE: &str = r#"
 use @vesper/ast::{
-    ExprNode, Lit, EX_LITERAL, EX_UNARY, EX_CALL, EX_FIELD, EX_BLOCK, LIT_INT, expr_at, fn_node_at, item_at, none
+    ExprNode, Lit, ListRef, EX_LITERAL, EX_UNARY, EX_CALL, EX_FIELD, EX_BLOCK, LIT_INT, expr_at, fn_node_at, item_at, none
 };
 use @vesper/ast::lower::{lower_source, fold_integer_suffix_kind};
 use @vesper/egraph::arena::{
-    ArenaSyntax, arena_suffix, arena_checked_word, arena_u64_name
+    ArenaRequest, ArenaBump, ArenaSyntax, arena_suffix, arena_checked_word, arena_u64_name
 };
+use @vesper/optimize::input::{TypeRow};
+use @vesper/optimize::arena_storage::{node_at, value_at, install};
 
-use @vesper/optimize::arena_storage::{node_at, value_at};
-
+const EX_HANDLE: u8 = 16;
 const U64_CODE: u8 = 3;
 const MAX_WORD: u64 = 18446744073709551615;
+
+fn installation(token: u64, code: u8, absent: u32, in marker: Str, expected: bool) -> bool {
+    let mut nodes = ChunkSeq::new[ExprNode]();
+    let mut values = ChunkSeq::new[Lit]();
+    let mut lists = ChunkSeq::new[ListRef]();
+    let mut rows = ChunkSeq::new[TypeRow]();
+    let mut offsets = ChunkSeq::new[u64]();
+    let root = ExprNode { kind: EX_HANDLE, start: 0, end: 10, a: 0, b: 7, c: 1, d: 3, e: 0 };
+    nodes.push(root);
+    nodes.push(ExprNode { kind: EX_UNARY, start: 1, end: 2, a: 0, b: 2, c: 0, d: 0, e: 0 });
+    nodes.push(ExprNode { kind: EX_LITERAL, start: 1, end: 1, a: 0, b: 0, c: 0, d: 0, e: 0 });
+    nodes.push(ExprNode { kind: EX_BLOCK, start: 3, end: 9, a: 0, b: 4, c: 0, d: absent, e: 0 });
+    nodes.push(ExprNode { kind: EX_CALL, start: 4, end: 8, a: 0, b: 0, c: 0, d: 0, e: 0 });
+    values.push(Lit { kind: LIT_INT, neg: false, bits: 5, hi: 0 });
+    lists.push(ListRef { first: 0, len: 0 });
+    rows.push(TypeRow { start: 1, end: 2, code: U64_CODE });
+    rows.push(TypeRow { start: 4, end: 8, code });
+    offsets.push(0);
+    offsets.push(9);
+    let tags = ArenaSyntax {
+        absent, block_kind: EX_BLOCK, call_kind: EX_CALL, field_kind: EX_FIELD,
+        word_type: U64_CODE, integer_kind: LIT_INT
+    };
+    let request = ArenaRequest { handler: 0, token, cursor: 5, limit: 8, alignment: 1, bytes: 3 };
+    let bump = ArenaBump { handler: 0, token, address: 5, next: 8, work: 3 };
+    let installed = install(
+        inout nodes, inout values, in rows, in lists, in tags, in offsets, in marker.as_bytes(),
+        1, 0, EX_UNARY, EX_LITERAL, in request, in bump
+    );
+    let h = node_at(in nodes, 0);
+    if installed != expected || h.b != 7 || value_at(in values, 0).bits != 5 {
+        return false;
+    }
+    if !expected {
+        return nodes.len() == 5 && values.len() == 1 && h.c == 1 && h.d == 3;
+    }
+    nodes.len() == 10 && values.len() == 3 && h.c == 6 && h.d == 9
+        && node_at(in nodes, 9).b == 8 && node_at(in nodes, 8).start == 4
+        && value_at(in values, 1).bits == 8 && value_at(in values, 2).bits == 5
+}
+
+fn installs() -> bool {
+    installation(7, U64_CODE, 10, "widen_u64", true)
+        && installation(7, U64_CODE, 9, "widen_u64", false)
+        && installation(8, U64_CODE, 10, "widen_u64", false)
+        && installation(7, 0, 10, "widen_u64", false)
+        && installation(7, U64_CODE, 10, "widen_i64", false)
+}
 
 fn projections() -> bool {
     let mut nodes = ChunkSeq::new[ExprNode]();
@@ -120,6 +169,7 @@ pub fn main() -> u64 {
     if !test_value("fn f() -> u64 { -42i64 }", false, 0) { return 7; }
     if !test_value("fn f() -> u64 { 0x2Au64 }", true, 42) { return 8; }
     if !projections() { return 9; }
+    if !installs() { return 10; }
     0
 }
 "#;
@@ -131,6 +181,53 @@ pub fn main() -> u64 {
             PROBE,
         )
         .unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), 0);
+    });
+}
+
+#[test]
+fn tail_arena_type_rows_refuse_narrowing_and_conflicts() {
+    const PROBE: &str = r#"
+use @vesper/optimize::input::{TypeRow, append_type_row, type_rows_ready};
+
+fn check(first: u64, last: u64, code: u64, valid: bool) -> bool {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(1);
+    words.push(2);
+    words.push(3);
+    words.push(first);
+    words.push(last);
+    words.push(code);
+    let mut rows = ChunkSeq::new[TypeRow]();
+    let first_ok = append_type_row(inout rows, in words, true);
+    if !first_ok || type_rows_ready(in rows, in words, first_ok) { return false; }
+    let second_ok = append_type_row(inout rows, in words, first_ok);
+    if type_rows_ready(in rows, in words, second_ok) != valid { return false; }
+    words.push(0);
+    !type_rows_ready(in rows, in words, true)
+}
+
+pub fn main() -> u64 {
+    if !check(1, 2, 3, true) { return 1; }
+    if !check(1, 2, 4, false) { return 2; }
+    if !check(1, 1, 3, false) { return 3; }
+    if !check(0, 2, 3, false) { return 4; }
+    if !check(4, 2, 3, false) { return 5; }
+    if !check(3, 4, 259, false) { return 6; }
+    if !check(4294967296, 4294967297, 3, false) { return 7; }
+    if !check(3, 4294967296, 3, false) { return 8; }
+    if !check(4294967295, 4294967295, 255, true) { return 9; }
+    if !check(1, 3, 1, true) { return 10; }
+    let mut rows = ChunkSeq::new[TypeRow]();
+    let words = ChunkSeq::new[u64]();
+    if !type_rows_ready(in rows, in words, true) { return 11; }
+    if append_type_row(inout rows, in words, true) { return 12; }
+    0
+}
+"#;
+    with_large_stack(|| {
+        let stem = "tail-arena-rows";
+        let component = build(stem, &manifest(stem, &[], &["optimize"]), PROBE).unwrap();
         assert_eq!(run(&component, &Ctx::default()).unwrap(), 0);
     });
 }
@@ -589,6 +686,7 @@ use @vesper/ast::{
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-lower-input::{optimizer_types};
 use @vesper/optimize::{optimize_checked};
+use @vesper/optimize::input::{CHECKED_ROW_WORDS, ROW_PAYLOAD};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-lower-input::{run_lower_input_words_of};
 use @vesper/place-ir-lower::ast::{read_ast};
@@ -596,6 +694,8 @@ use @vesper/place-ir-lower::lower::{l_new, lower_all};
 use @vesper/run-input::{run_checked};
 use @vesper/run::{RUN_OK};
 
+const WORD_CODE: u64 = 3;
+const ALIASED_WORD_CODE: u64 = 259;
 const INPUT_PRODUCED: u64 = 1;
 const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u32 = 8;
@@ -676,6 +776,25 @@ fn sample(
         let absent = ChunkSeq::new[u64]();
         let (untyped, _) = optimize_checked(sink parsed.ast, in absent, in absent);
         if !selected(in untyped, false, address, address) { return false; }
+    }
+    if expected && address != next {
+        // Every word operand would still appear to have type u64 after
+        // narrowing an out-of-range code with the same low byte.
+        let parsed = lower_source(source.as_str());
+        let mut forged = match optimizer_types(source.as_str(), sink parsed.ast) {
+            Some(r) => r,
+            None => return false,
+        };
+        let mut changed = false;
+        for i in 0..(forged.codes.len() / CHECKED_ROW_WORDS) {
+            let at = i *% CHECKED_ROW_WORDS +% ROW_PAYLOAD;
+            if forged.codes.try_get(at).unwrap_or(0) == WORD_CODE {
+                if !forged.codes.try_set(at, ALIASED_WORD_CODE) { return false; }
+                changed = true;
+            }
+        }
+        let (discarded, _) = optimize_checked(sink forged.ast, in forged.codes, in forged.inferred);
+        if !changed || !selected(in discarded, false, address, address) { return false; }
     }
     let parsed = lower_source(source.as_str());
     let rows = match optimizer_types(source.as_str(), sink parsed.ast) {
@@ -8507,6 +8626,7 @@ pub fn main() -> u64 { call(42) }
         let bounded = nominal.replace("T: mod copy", "T: mod copy + portable");
         let lifo = format!("linear + lifo struct T {{ id: u64 }}\n{plain}");
         let inferred = COMMON.replace("[copy fn(u64) -> u64]", "");
+        let explicit_first = UNRELATED.replace("[u64, u64]", "[u64 @ pinned, u64]");
         let alias = format!(
             "type Callback = copy fn(u64) -> u64;\n{}",
             COMMON.replace("[copy fn(u64) -> u64]", "[Callback]")
@@ -8519,6 +8639,7 @@ pub fn main() -> u64 { call(42) }
                 .replace("portable", "uncontended"),
             plain.replace("-> T { x }", "-> T @ pinned { x }"),
             plain.replace("choose[u64]", "choose[u64 @ pinned]"),
+            UNRELATED.replace("[u64, u64]", "[u64, u64 @ pinned]"),
             COMMON.replace("f(42)", "f(x)"),
             inferred.replace("f(42)", "f(x)"),
             COMMON.replace("fn(u64)", "fn(u64 @ pinned)"),
@@ -8527,7 +8648,15 @@ pub fn main() -> u64 { call(42) }
             assert!(error.contains(MODE_MISMATCH), "{src}: {error}");
         }
         for src in [
-            UNRELATED, &plain, COMMON, &inferred, &alias, &nominal, &bounded, &lifo,
+            UNRELATED,
+            &explicit_first,
+            &plain,
+            COMMON,
+            &inferred,
+            &alias,
+            &nominal,
+            &bounded,
+            &lifo,
         ] {
             let component = build_std(STEM, &[], src);
             assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK, "{src}");
@@ -8796,13 +8925,23 @@ fn stage2_modal_graph_transfer_uses_source_declarations() {
     const PROBE: &str = r#"
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-diagnostics::modal_graph::{graph_of};
-use @vesper/check-diagnostics::modal_types::{defaults, conflict};
+use @vesper/check-diagnostics::modal_types::{defaults, conflict, mentions};
+use @vesper/check-diagnostics::index_binders::{generic_name};
+use @vesper/check-diagnostics::unknown_types::{fn_node};
+use @vesper/ast::{none};
 use @vesper/check-diagnostics::modes_4axis::{EXTERNAL, OWNED};
 use @vesper/check-diagnostics::gate_diagnostic::{GateDiagnostic, gate_code};
 use @vesper/front::parse::{
     MODE_PINNED_BIT, MODE_CONTENDED_BIT, MODE_COPY_BIT, MODE_LINEAR_BIT, MODE_UNORDERED_BIT
 };
 const FIELD_ERROR: Str = "E0105";
+
+fn exposed(in src: Str, expected: bool) -> bool {
+    let a = lower_source(in src).ast;
+    let f = fn_node(in a, 0);
+    let key = generic_name(in a, f.generics, 0);
+    key != none() && f.result != none() && mentions(in a, f.result, key) == expected
+}
 
 fn rejected(in src: Str) -> bool {
     let a = lower_source(in src).ast;
@@ -8886,6 +9025,24 @@ pub fn main() -> u64 {
     }
     if !conflict(0, MODE_COPY_BIT | MODE_LINEAR_BIT) {
         return 14;
+    }
+    if !exposed("fn f[T](x: T) -> T { x }", true) {
+        return 15;
+    }
+    if !exposed("fn f[T](x: T) -> (u64, Option[T], T) { x }", true) {
+        return 16;
+    }
+    if !exposed("fn f[T](x: T) -> (Option[u64], Capsule[T]) { x }", false) {
+        return 17;
+    }
+    if !exposed("fn f[T](x: T) -> fn(T) -> T { x }", false) {
+        return 18;
+    }
+    if !exposed("fn f[T](x: T) -> Option[(u64, Option[T @ portable])] { x }", true) {
+        return 19;
+    }
+    if !exposed("fn f[T](x: T) -> u64 { x }", false) {
+        return 20;
     }
     0
 }

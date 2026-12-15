@@ -447,7 +447,7 @@ def WordAt (node : NodeAt) (lit : LiteralAt) (ty : TypeAt) (tags : ArenaSyntax)
 theorem word_exact (node : NodeAt) (lit : LiteralAt) (ty : TypeAt) (tags : ArenaSyntax)
     (id : UInt32) (word : UInt64) :
     arena_word node lit ty tags id = (word, true) ↔ WordAt node lit ty tags id word := by
-  simp [WordAt, arena_word, Id.run, pure]
+  simp [WordAt, arena_word, arena_bits, Id.run, pure]
   grind
 
 theorem request_exact (id : UInt32) (call : ArenaCall) (cursor limit bytes : UInt64) :

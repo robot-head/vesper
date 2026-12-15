@@ -1,8 +1,10 @@
-use @vesper/ast::{ExprNode, Lit};
+use @vesper/ast::{ExprNode, Lit, ListRef};
 use @vesper/egraph::arena::{
-    ArenaBump, ArenaLiteral, ArenaNode, ArenaRequest, arena_commit, arena_row, arena_stage,
+    ArenaBump, ArenaList, ArenaLiteral, ArenaNode, ArenaRequest, ArenaSyntax, arena_bits,
+    arena_commit, arena_length, arena_marker, arena_rollback, arena_row, arena_space, arena_stage,
     arena_value
 };
+use self::input::{TypeRow, type_code};
 
 fn projected(e: ExprNode) -> ArenaNode {
     ArenaNode { kind: e.kind, a: e.a, b: e.b, c: e.c, d: e.d, e: e.e, start: e.start, end: e.end }
@@ -85,4 +87,145 @@ pub fn commit(
         address,
         state
     )
+}
+
+pub fn stored_word(
+    in nodes: ChunkSeq[ExprNode],
+    in values: ChunkSeq[Lit],
+    in rows: ChunkSeq[TypeRow],
+    in syntax: ArenaSyntax,
+    in offsets: ChunkSeq[u64],
+    in text: Slice[u8],
+    count: u64,
+    id: u32,
+    unary: u8,
+    integer: u8
+) -> Option[u64] {
+    let suffix = node_at(in nodes, id);
+    let operand = node_at(in nodes, suffix.b);
+    if !arena_marker(suffix, operand, in offsets, in text, count, unary, integer) {
+        return None;
+    }
+    let value = value_at(in values, operand.a);
+    let code = type_code(in rows, suffix.start, suffix.end);
+    let (bits, valid) = arena_bits(value, code, in syntax);
+    if valid { Some(bits) } else { None }
+}
+
+pub fn tail_at(
+    in nodes: ChunkSeq[ExprNode],
+    in lists: ChunkSeq[ListRef],
+    in syntax: ArenaSyntax,
+    id: u32
+) -> Option[u32] {
+    let block = node_at(in nodes, id);
+    let size = arena_length[ListRef](
+        in lists,
+        in |row| ArenaList { first: row.first, len: row.len },
+        block.a
+    );
+    if block.kind != syntax.block_kind
+        || size != 0
+        || block.d != syntax.absent
+        || block.b == syntax.absent
+    {
+        return None;
+    }
+    Some(block.b)
+}
+
+fn stage_result(
+    in nodes: ChunkSeq[ExprNode],
+    in values: ChunkSeq[Lit],
+    in rows: ChunkSeq[TypeRow],
+    in lists: ChunkSeq[ListRef],
+    in syntax: ArenaSyntax,
+    in offsets: ChunkSeq[u64],
+    in text: Slice[u8],
+    count: u64,
+    cursor: u32,
+    replacement: u32,
+    unary: u8,
+    integer: u8
+) -> Option[(u64, u64)] {
+    let id = match tail_at(in nodes, in lists, in syntax, replacement) {
+        Some(t) => t,
+        None => return None,
+    };
+    let address = match stored_word(
+        in nodes,
+        in values,
+        in rows,
+        in syntax,
+        in offsets,
+        in text,
+        count,
+        id,
+        unary,
+        integer
+    ) {
+        Some(v) => v,
+        None => return None,
+    };
+    match stored_word(
+        in nodes,
+        in values,
+        in rows,
+        in syntax,
+        in offsets,
+        in text,
+        count,
+        cursor,
+        unary,
+        integer
+    ) {
+        Some(v) => Some((address, v)),
+        None => None,
+    }
+}
+
+pub fn install(
+    inout nodes: ChunkSeq[ExprNode],
+    inout values: ChunkSeq[Lit],
+    in rows: ChunkSeq[TypeRow],
+    in lists: ChunkSeq[ListRef],
+    in syntax: ArenaSyntax,
+    in offsets: ChunkSeq[u64],
+    in text: Slice[u8],
+    count: u64,
+    id: u32,
+    unary: u8,
+    integer: u8,
+    in request: ArenaRequest,
+    in bump: ArenaBump
+) -> bool {
+    let n = nodes.len();
+    let k = values.len();
+    if !arena_space(n, k, syntax.absent) {
+        return false;
+    }
+    let handler = node_at(in nodes, id);
+    let (cursor, body) = stage(inout nodes, inout values, handler, syntax.integer_kind, in bump);
+    let accepted = match stage_result(
+        in nodes,
+        in values,
+        in rows,
+        in lists,
+        in syntax,
+        in offsets,
+        in text,
+        count,
+        cursor,
+        body,
+        unary,
+        integer
+    ) {
+        Some((address, state)) =>
+            commit(inout nodes, handler, id, cursor, body, in request, in bump, address, state),
+        None => false,
+    };
+    if !accepted {
+        arena_rollback[ExprNode, Lit](inout nodes, inout values, n, k);
+    }
+    accepted
 }
