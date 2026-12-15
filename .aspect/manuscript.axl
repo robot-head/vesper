@@ -155,8 +155,10 @@ _HELPERS = {
     "ModalCorrespondence": ["packages/vesper-check-diagnostics/ModalLookup.lean"],
     _ARENA_MODULE_NAME: [
         "packages/vesper-egraph/proofs/ArenaWords.lean",
+        "packages/vesper-egraph/proofs/ArenaSpans.lean",
         "packages/vesper-egraph/proofs/ArenaLists.lean",
         "packages/vesper-egraph/proofs/ArenaMutation.lean",
+        "packages/vesper-egraph/proofs/ArenaStorage.lean",
         "packages/vesper-egraph/proofs/ArenaOperators.lean",
         "packages/vesper-egraph/proofs/ArenaArm.lean",
         "packages/vesper-egraph/proofs/ArenaX86.lean",
@@ -200,16 +202,79 @@ _GENERATED = {
     ),
 }
 
+_AST_ROWS = "packages/vesper-ast/src/lib.ves"
+
+def _copy_records(ctx, root, source, names):
+    # Inline the complete production record, never a stand-in containing
+    # only the fields a particular extractor happens to read.
+    ast = ctx.std.fs.read_to_string(root + "/" + source)
+    parts = []
+    for name in names:
+        marker = "pub copy struct " + name + " {\n"
+        pieces = ast.split("\n" + marker)
+        _require(len(pieces) == 2, "Expected one copy record " + name)
+        fields, close, _ = pieces[1].partition("\n}\n")
+        _require(close and fields and "{" not in fields and "}" not in fields, "Invalid copy record " + name)
+        parts.append(marker + fields + "\n}")
+    return parts
+
+def _ast_records(ctx, root, names):
+    return _copy_records(ctx, root, _AST_ROWS, names)
+
+_MODAL_ROWS = "packages/vesper-check-diagnostics/src/modal_rows.ves"
+_MODAL_STATE = "packages/vesper-check-diagnostics/src/modal_state.ves"
+_MODAL_TYPES = ["AdtNode", "TypeAliasNode", "ItemNode", "FnNode", "ParamNode"]
+
+def _modal_input(ctx, root, artifacts, source):
+    # The standalone extractor needs a single source file. Only remove
+    # the import lines whose definitions we actually supply.
+    getters = ctx.std.fs.read_to_string(root + "/" + _MODAL_ROWS)
+    imports = "use @vesper/ast::{" + ", ".join(_MODAL_TYPES) + "};\n"
+    imports += "use self::modal_transfer::{row_matches, function_entry};\nuse self::modal_state::{Local};\n"
+    _require(getters.startswith(imports), "Unexpected modal row dependencies")
+    parts = _ast_records(ctx, root, _MODAL_TYPES)
+    parts.extend(_copy_records(ctx, root, _MODAL_STATE, ["Value", "Local"]))
+    parts.extend([ctx.std.fs.read_to_string(root + "/" + source), getters[len(imports):]])
+    unit = "ModalRows.ves"
+    ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts))
+    return unit
+
+_ARENA_STORAGE = "packages/vesper-optimize/src/arena_storage.ves"
+
+def _arena_input(ctx, root, artifacts):
+    storage = ctx.std.fs.read_to_string(root + "/" + _ARENA_STORAGE)
+    imports = """use @vesper/ast::{ExprNode, Lit};
+use @vesper/egraph::arena::{
+    ArenaBump, ArenaLiteral, ArenaNode, ArenaRequest, arena_commit, arena_row, arena_stage,
+    arena_value
+};
+"""
+    _require(storage.startswith(imports), "Unexpected arena storage dependencies")
+    parts = [ctx.std.fs.read_to_string(root + "/" + _ARENA_SOURCE)]
+    parts.extend(_ast_records(ctx, root, ["ExprNode", "Lit"]))
+    parts.append(storage[len(imports):])
+    unit = "ArenaStorage.ves"
+    ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts))
+    return unit
+
 def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
     if spec.source == STATE_FIXTURE:
         return state_exports(ctx, root, vesper, artifacts, wasmtime)
     tool = wasmtime if wasmtime else vesper
-    argv = (["run", "--dir", ".", vesper] if wasmtime else []) + ["emit", "--emit", "lean", spec.source]
-    generated = capture(ctx, tool, argv, root)
+    source = spec.source
+    directory = root
+    if spec.module == "ModalExtracted":
+        source = _modal_input(ctx, root, artifacts, source)
+        directory = artifacts
+    elif source == _ARENA_SOURCE:
+        source = _arena_input(ctx, root, artifacts)
+        directory = artifacts
+    argv = (["run", "--dir", ".", vesper] if wasmtime else []) + ["emit", "--emit", "lean", source]
+    generated = capture(ctx, tool, argv, directory)
     if spec.source == _ARENA_SOURCE:
         # The dynamic operation and the checker share one audited module.
         # If optimization changes it, require a separate correspondence proof.
-        original = capture(ctx, tool, argv + ["--no-opt"], root)
+        original = capture(ctx, tool, argv + ["--no-opt"], directory)
         _require(original == generated, "The original arena extraction differs from the audited module")
         source = ctx.std.fs.read_to_string(root + "/" + spec.source)
         return generated + "\n" + dynamic_arena_exports(ctx, root, vesper, artifacts, source, wasmtime)
@@ -652,6 +717,13 @@ _DEPENDENCIES = {
         _WORKER + name: [_WORKER + dep for dep in deps]
         for name, deps in {
             "decoded": ["parse", "source", "guards"],
+            "task_decoded": ["parseTask", "taskSource"],
+            "finish_decoded": ["parseFinish", "finishSource"],
+            "cleanup_decoded": ["parseCleanup", "task_decoded", "finish_decoded", "cleanup"],
+            "cleanup_history": [
+                "cleanup_decoded", "decoded", "delivery_once", "delivery_history",
+                "method_exit", "project_terminals", "exit_history",
+            ],
             "worker_policy": ["decoded", "ready_iff", "release_once", "exit_history", "pending_cleanup", "poll_history"],
             "drain_complete": ["decoded", "ledger", "release_once", "no_early_release"],
         }.items()
@@ -761,6 +833,19 @@ _DEPENDENCIES = {
         _ARENA + "rollback_exact": ["Vesper.arena_rollback"],
         _ARENA + "rollback_staged": [_ARENA + "staged_exact", _ARENA + "rollback_exact"],
         _ARENA + "rollback_rejected": [_ARENA + "commit_rejected", _ARENA + "rollback_staged"],
+        _ARENA + "projected_exact": ["Vesper.projected"],
+        _ARENA + "expression_exact": ["Vesper.expression", _ARENA + "projected_exact"],
+        _ARENA + "expression_roundtrip": ["Vesper.expression", "Vesper.projected"],
+        _ARENA + "literal_exact": ["Vesper.literal", _ARENA + "unpack"],
+        _ARENA + "node_at_exact": ["Vesper.node_at", _ARENA + "row_exact"],
+        _ARENA + "value_at_exact": ["Vesper.value_at", _ARENA + "value_exact"],
+        _ARENA + "stage_exact": ["Vesper.stage", "Vesper.arena_stage"],
+        _ARENA + "commit_typed": ["Vesper.commit", _ARENA + "commit_frame", _ARENA + "node_at_exact", _ARENA + "expression_exact"],
+        _ARENA + "typed_word": ["Vesper.node_at", "Vesper.value_at", _ARENA + "stored_word_exact"],
+        _ARENA + "fresh_node": [_ARENA + "node_at_exact", _ARENA + "expression_exact", _ARENA + "indexWord_exact"],
+        _ARENA + "fresh_literal": [_ARENA + "value_at_exact", _ARENA + "literal_exact", _ARENA + "indexWord_exact"],
+        _ARENA + "stage_reads": [_ARENA + "stage_exact", _ARENA + "staged_exact", _ARENA + "fresh_node", _ARENA + "fresh_literal"],
+        _ARENA + "stage_checked": [_ARENA + "checked_word_exact", _ARENA + "stage_reads", _ARENA + "fresh_node"],
         _ARENA + "binding_exact": ["Vesper.arena_binding", _ARENA + "index_widen"],
         _ARENA + "argument_exact": ["Vesper.arena_argument", _ARENA + "index_widen"],
         _ARENA + "scan_rows": ["Vesper.arena_scan", "Vesper.arena_declaration", _ARENA + "declarationRows", _ARENA + "scan"],
@@ -806,6 +891,33 @@ _DEPENDENCIES = {
             "Vesper.ArenaSyntax.mk", "Vesper.ArenaSyntax.word_type",
         ],
         _ARENA + "checked_word_read": [_ARENA + "checked_word_exact"],
+        _ARENA + "step_empty": ["Vesper.search_step", "Vesper.SearchInterval"],
+        _ARENA + "step_get": ["Vesper.search_step", "Vesper.SpanKey", _ARENA + "midpoint"],
+        _ARENA + "midpoint_bounds": [_ARENA + "midpoint"],
+        _ARENA + "hit_result": ["Vesper.span_search", _ARENA + "step_empty"],
+        _ARENA + "span_binary_equation": [
+            "Vesper.span_search", _ARENA + "binaryLookup",
+            _ARENA + "step_empty", _ARENA + "step_get", _ARENA + "midpoint_bounds", _ARENA + "hit_result",
+        ],
+        _ARENA + "binary_lookup_exact": ["Vesper.span_code", _ARENA + "span_binary_equation"],
+        _ARENA + "span_code_exact": [
+            _ARENA + "binary_lookup_exact", _ARENA + "SpanAnswer",
+            _ARENA + "SpanWitness", _ARENA + "SpanTable",
+        ],
+        _ARENA + "span_entry_exact": ["Vesper.span_entry", "Vesper.SpanKey"],
+        _ARENA + "span_rows_exact": [
+            _ARENA + "span_code_exact", _ARENA + "span_entry_exact",
+            _ARENA + "SpanRows", _ARENA + "SortedSpans",
+        ],
+        _ARENA + "stored_type_sound": [
+            _ARENA + "span_code_exact", _ARENA + "span_entry_exact",
+            _ARENA + "SpanRows",
+        ],
+        _ARENA + "stored_type_exact": [_ARENA + "stored_type_sound", _ARENA + "span_rows_exact"],
+        _ARENA + "stored_word_type": [
+            "Vesper.arena_checked_word", _ARENA + "checked_word_exact",
+            _ARENA + "stored_type_sound",
+        ],
         _ARENA + "stored_word_exact": [
             _ARENA + "StoredWord", _ARENA + "checked_word_exact",
             _ARENA + "row_exact", _ARENA + "value_exact",
@@ -1173,6 +1285,25 @@ _DEPENDENCIES = {
             _MODAL + "free_function_exact", _MODAL + "signature_selection", _MODAL + "packed_signature",
             "Vesper.signature_source", "Vesper.signature_conflict", "Vesper.parameter_word",
         ],
+        _MODAL + "adt_hit_exact": ["Vesper.adt_hit", "Vesper.row_matches", "Vesper.AdtNode.name"],
+        _MODAL + "alias_hit_exact": ["Vesper.alias_hit", "Vesper.row_matches", "Vesper.TypeAliasNode.name"],
+        _MODAL + "item_entry_exact": [
+            "Vesper.top_level_entry", "Vesper.function_entry", "Vesper.ItemNode.kind",
+            "Vesper.ItemNode.node", "Vesper.FnNode.name",
+        ],
+        _MODAL + "typed_nominal": [_MODAL + "adt_hit_exact", _MODAL + "alias_hit_exact", _MODAL + "lookup_nominal"],
+        _MODAL + "function_signature_exact": ["Vesper.function_signature", "Vesper.FnNode.params", "Vesper.FnNode.result"],
+        _MODAL + "signature_argument_exact": ["Vesper.signature_argument", "Vesper.ParamNode.ty"],
+        _MODAL + "stored_argument": [_MODAL + "signature_argument_exact", _MODAL + "parameter_decode"],
+        _MODAL + "typed_signature": [
+            _MODAL + "free_signature", _MODAL + "item_entry_exact", _MODAL + "function_signature_exact",
+            "Vesper.signature_argument", "Vesper.signature_conflict",
+        ],
+        _MODAL + "emitted_last": ["Vesper.last_match", "Vesper.first_match"],
+        _MODAL + "last_match_exact": [_MODAL + "emitted_last", _MODAL + "first_match_exact"],
+        _MODAL + "local_hit_exact": ["Vesper.local_hit", "Vesper.Local.name", _MODAL + "row_matches_exact"],
+        _MODAL + "innermost": [_MODAL + "last_match_exact", _MODAL + "local_hit_exact"],
+        _MODAL + "may_resolve_free": [_MODAL + "innermost", "Vesper.local_hit", "Vesper.last_match"],
         _MODAL + "source_crossing": _CROSSING,
         _MODAL + "source_signature": _CROSSING,
         _MODAL + "module_seeds": [_MODAL + "emitted_seed", "Vesper.declaration_seed"],
@@ -1409,7 +1540,9 @@ def _bootstrap_evidence(ctx):
     for name, spec in _GENERATED.items():
         sources = STATE_INPUTS + _EVIDENCE_PROOFS if name == _STATE_MODULE else [spec.source, spec.proof] + _HELPERS.get(name, [])
         if name == _ARENA_MODULE_NAME:
-            sources = sources + [DYNAMIC_DRIVER]
+            sources = sources + [DYNAMIC_DRIVER, _AST_ROWS, _ARENA_STORAGE]
+        if name == "ModalCorrespondence":
+            sources = sources + [_AST_ROWS, _MODAL_STATE, _MODAL_ROWS]
         for path in sources:
             inputs[path] = root + "/" + path
             hashes[path] = _file_hash(ctx, inputs[path])

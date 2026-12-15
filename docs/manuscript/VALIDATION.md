@@ -2,14 +2,54 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 typed rows and compiler fixed point (#7802)
+
+**Owner review requested** for Chapter 1, matrix, tracker and validation changes.
+The bootstrap run passed in 7m 2s with Wasmtime 51.0.1 and Lean 4.35.0.
+The seed produced A. B and C were byte-identical
+(`752da80f9e9ecc1ed29c1c7881ef04d074d22ee53d72ce06f60f9b4f49b3ee1c`).
+C reproduced the CLI core, and its recomposed CLI matched the extractions
+from the supplied CLI (`e4053c9e42b5a3f8c18026ad79b61a78d55b1868f0d7f87826bcf39a4e4d4806`).
+Bootstrap replay checked 365 citations, including `stage_checked`.
+A and C produced the same WAL executable
+(`ce955486246b57ebbfacabecaff338827141de034379239013217fd45af87a35`).
+The entry returned zero and all five WAL claims replayed. These checks
+do not establish semantic preservation for arbitrary compilations.
+
+Use the artifact and QEMU paths described below. D is a writable
+directory. CLI.wasm is the composed `bazel-bin/vesper-cli.wasm` and
+WAC is the Bazel tool at `bazel-vesper/external/+wac+wac_linux_x86_64/dist/wac`.
+
+```text
+bazel build //:cli_wasm //:vesper-port-builder.wasm
+WASMTIME run --dir .::. --dir D::/out --env VESPER_STAGE2_CORE=1 bazel-bin/stage2_compiler_stage2b.wasm examples/wal /out/wal.wasm
+env VESPER_FIBER_ARTIFACTS=TARGET QEMU_AARCH64=QEMU TMPDIR=D aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN D/wal.wasm bazel-bin/cli_wasm_core.wasm WAC
+env VESPER_FIBER_ARTIFACTS=TARGET QEMU_AARCH64=QEMU TMPDIR=D aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER
+cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- tail_arena stage2_modal --test-threads=2
+env WASMTIME_BIN=WASMTIME VESPER_CLI_WASM=CLI.wasm VESPER=VESPER cargo +1.100.0 test --locked -p vesper-cli-tests --test verify_extract_cli -- lent_callback_forwarding_requires_a_resolved_borrow_and_no_escape measured_callback_scan_requires_a_guard_and_a_stable_callback measured_record_scan_checks_fields_modes_and_captures
+```
+
+The seven guest gates and three extraction tests passed. The Chapter 1 run passed Lean and native replay of 510 citations. Its
+full artifact scan was running at this checkpoint. The matrix was read before adding the `stage_checked` citation. Its separate
+native replay passed over 3,121 declarations with only `propext`,
+`Classical.choice` and `Quot.sound`. The typed storage proof uses the
+complete production `ExprNode` and `Lit` declarations. It assumes the
+original cursor read and call type. The type search proof still takes a
+projection of the type row. Formatting, Clippy with warnings denied,
+automation policy and Bazel package sync passed. Stage 2 lint succeeded
+on 60 files with partial analysis on 56 and 1,568 warnings. The seven
+warnings in the newly included optimizer input file concern unchanged
+functions.
+
 ## Chapter 1 scans, rollback and nested park objects (#7802)
 
 **Owner review requested** for §1, the matrix, tracker and validation edits.
 The preceding Chapter 1 run at `67c1f95b7` passed 424 theorem checks
 (CLI SHA-256 `d1c661e277b98e2f4545a3a5546da6be187d4ec29be38bc0fdc8b794e3ecd277`).
-The next run replayed 465 citations with the Lean auditor and checked
-their required dependencies. The second replay through the native CLI
-and the artifact audit were still running at this checkpoint. The extraction
+The next run at `86dd2065c` passed all 465 citations, required dependencies,
+native CLI replay and the artifact audit in 9m 30s. The allocator module
+covered 2,824 declarations, with only `propext`, `Classical.choice` and
+`Quot.sound` in the axiom report. The extraction
 CLI (SHA-256 `1f887ef8e282673f991c670ee45b40583682180aa15d1db2a6de83d47858ad18`)
 was built before factoring out the rollback helper. It read the updated
 source directly. This run uses the previous shipped compiler as the
@@ -54,6 +94,47 @@ successfully for 57 files, 53 reporting partial analysis. Of 1,562
 warnings, the 178 in the two additional files with warnings matched
 `origin/main` by rule, function (accounting for the helper rename) and
 message. No lint exclusions were added.
+
+## Chapter 1 cancellation delivery and exit routing (#7802)
+
+**Owner review requested** for the worker paragraph, Appendix A.1, review
+tracker and this record. Gap 12 remains open. Lean reads `take_cancel`,
+`record_exit` and `finish` from the Rust modules shared by both adapters.
+The proof assumes a scoped task with a live lease, a worker and validated
+resume events. It quantifies over every status word and every value of
+the ABI success constant. It does not establish that all compiler exits
+invoke these methods or that the driver validates every event.
+
+The first combined decoder exceeded the native audit memory limit.
+Decoding each file separately passed at the original limit. Replaying
+all 14 worker citations checked 930 declarations. The expected dependencies
+were present and the only axioms were `propext`, `Classical.choice` and
+`Quot.sound`. In separate scratch copies, replacing `is_none` with
+`is_some` in `take_cancel` and replacing detachment with a claim in the
+negative branch of `finish` both failed kernel checking.
+
+Use an empty artifact directory D, the shipped VESPER compiler, Lean
+4.35.0 LEAN, WASMTIME and a cross toolchain with linker AARCH64_GCC,
+SYSROOT and QEMU. Pass the runner to the isolated cancellation probe too.
+
+```text
+lean -j1 -M8192 -R lean -o D/FiberLease.olean lean/FiberLease.lean
+VESPER proof-audit FiberLease --root D --lean LEAN --timeout 120 --allow-axiom propext --allow-axiom Classical.choice --allow-axiom Quot.sound --theorem Vesper.FiberLease.Worker.task_decoded --theorem Vesper.FiberLease.Worker.finish_decoded --theorem Vesper.FiberLease.Worker.cleanup_decoded --theorem Vesper.FiberLease.Worker.delivery_once --theorem Vesper.FiberLease.Worker.delivery_history --theorem Vesper.FiberLease.Worker.method_exit --theorem Vesper.FiberLease.Worker.project_terminals --theorem Vesper.FiberLease.Worker.cleanup_history --theorem Vesper.FiberLease.Worker.decoded --theorem Vesper.FiberLease.Worker.worker_policy --theorem Vesper.FiberLease.Worker.ledger --theorem Vesper.FiberLease.Worker.drain_complete --theorem Vesper.FiberLease.Worker.reuse --theorem Vesper.FiberLease.Worker.suffix_hidden
+env VESPER_PORT_COMPILER=VESPER VESPER_PORT_WASMTIME=WASMTIME cargo +1.100.0 test --locked -p vesper-fiber-abi --test escrow --test lifecycle --test scheduler -p vesper-pulse-rt --lib
+env CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=AARCH64_GCC CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Clink-arg=--sysroot=SYSROOT CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="QEMU -L SYSROOT/usr/aarch64-linux-gnu" VESPER_PROBE_RUNNER="QEMU -L SYSROOT/usr/aarch64-linux-gnu" cargo +1.100.0 test --locked -p vesper-fiber-abi --test escrow --test lifecycle --test scheduler --target aarch64-unknown-linux-gnu -- --nocapture
+env VESPER_PORT_COMPILER=VESPER VESPER_PORT_WASMTIME=WASMTIME cargo +1.100.0 clippy --locked -p vesper-fiber-abi --test escrow --test lifecycle --test scheduler -p vesper-pulse-rt --lib -- -D warnings
+aspect ci tests lean-replay-scope
+aspect manuscript test
+```
+
+All 48 native tests passed, including cancellation through io_uring and
+epoll. All 28 AArch64 tests passed under QEMU with epoll. QEMU returned
+ENOSYS for io_uring, so that driver was only exercised natively. The
+empty-batch regression covers cancellation before start and a generated
+cancellation edge that suspends again before handing off the lease.
+The status sweep includes the maximum unsigned word. Clippy, rustfmt,
+replay scope, manuscript tests, automation policy and the Bazel package
+query passed.
 
 ## Chapter 1 source selection, lexical calls and unwind rows (#7802)
 
