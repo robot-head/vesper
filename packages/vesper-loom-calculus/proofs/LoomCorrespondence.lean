@@ -11364,4 +11364,561 @@ theorem transfer_features (valid : FeatureSpan b p (depInterval false d)) :
   exact check f
 end
 
+section
+
+
+abbrev dotByte : UInt8 := 46
+abbrev zeroByte : UInt8 := 48
+abbrev nineByte : UInt8 := 57
+
+def firstBoundary (stop : UInt64 → Bool) (i n v : UInt64) :=
+  i.toNat ≤ v.toNat ∧ (i.toNat ≤ n.toNat → v.toNat ≤ n.toNat) ∧ (v.toNat < n.toNat → stop v = true) ∧
+    ∀ j : UInt64, i.toNat ≤ j.toNat → j.toNat < v.toNat → stop j = false
+
+theorem boundary_more {stop : UInt64 → Bool} {i n v : UInt64}
+    (lt : i < n) (go : stop i = false) (rest : firstBoundary stop (i + 1) n v) :
+    firstBoundary stop i n v := by
+  obtain ⟨lower, upper, atEnd, earlier⟩ := rest
+  have l : i.toNat < n.toNat := lt
+  have next := successor lt
+  refine ⟨by omega, fun _ => upper (by omega), atEnd, fun j lo hi => ?_⟩
+  by_cases eq : j = i
+  · rwa [eq]
+  have different : j.toNat ≠ i.toNat := fun h => eq (UInt64.toNat_inj.mp h)
+  exact earlier j (by omega) hi
+
+abbrev boundaryStepCost : Nat := 5
+abbrev boundaryEndCost : Nat := 4
+abbrev boundaryEntryCost : Nat := 2
+
+def dotScan : Nat → UInt64 → UInt64 → L → UInt64
+  | 0 => fun _ _ _ => default
+  | f + 1 => opene1 (dotScan f)
+
+def dotScanCode (f : Nat) := opene (dotScan f)
+
+theorem dotScan_loop (i n : UInt64) (l : L) :
+    ∃ v, firstBoundary (fun j => gb l j == dotByte) i n v ∧
+      Both (fun f => dotScan f i n l) (fun f => «$block_seg_end_1$fuel» f i n l) v := by
+  by_cases ge : i ≥ n
+  · refine ⟨i, ⟨Nat.le_refl _, id, fun h => False.elim (Nat.not_lt_of_ge ge h), fun _ _ _ => by omega⟩,
+      ⟨1, fun f => ?_⟩, boundaryEndCost, fun f => ?_⟩
+    · rw [dotScan]
+      simp only [opene1, decide_eq_true ge]
+      rfl
+    · simp only [«$block_seg_end_1$fuel», «$block_seg_end_3$fuel»,
+        «$block_seg_end_5$fuel», «$block_seg_end_6$fuel», decide_eq_true ge]
+      rfl
+  have lt : i < n := Nat.lt_of_not_ge ge
+  cases hit : (gb l i == dotByte)
+  · obtain ⟨v, rest, ⟨k, run⟩, j, check⟩ := dotScan_loop (i + 1) n l
+    refine ⟨v, boundary_more lt hit rest, ⟨k + 1, fun f => ?_⟩,
+      j + boundaryStepCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, dotScan]
+      simp only [opene1, decide_eq_false ge, hit]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_seg_end_1$fuel», «$block_seg_end_4$fuel»,
+        «$block_seg_end_5$fuel», «$block_seg_end_7$fuel», «$block_seg_end_8$fuel»,
+        decide_eq_false ge, hit]
+      exact check f
+  · refine ⟨i, ⟨Nat.le_refl _, id, fun _ => hit, fun _ _ _ => by omega⟩,
+      ⟨1, fun f => ?_⟩, boundaryEndCost, fun f => ?_⟩
+    · rw [dotScan]
+      simp only [opene1, decide_eq_false ge, hit]
+      rfl
+    · simp only [«$block_seg_end_1$fuel», «$block_seg_end_4$fuel»,
+        «$block_seg_end_5$fuel», «$block_seg_end_6$fuel», decide_eq_false ge, hit]
+      rfl
+termination_by n.toNat - i.toNat
+decreasing_by
+  rw [successor lt]
+  have l : i.toNat < n.toNat := lt
+  omega
+
+theorem dotScan_total (l : L) (i n : UInt64) :
+    ∃ v, firstBoundary (fun j => gb l j == dotByte) i n v ∧
+      Both (fun f => dotScanCode f l i n) (fun f => «seg_end$fuel» f l i n) v := by
+  obtain ⟨v, done, ⟨k, run⟩, j, check⟩ := dotScan_loop i n l
+  refine ⟨v, done, ⟨k, fun f => run f⟩, j + boundaryEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  simp only [«seg_end$fuel», «$block_seg_end_0$fuel»]
+  exact check f
+
+def zeroScan : Nat → UInt64 → UInt64 → L → UInt64
+  | 0 => fun _ _ _ => default
+  | f + 1 => openk1 (zeroScan f)
+
+def zeroScanCode (f : Nat) := openk (zeroScan f)
+
+theorem zeroScan_loop (i n : UInt64) (l : L) :
+    ∃ v, firstBoundary (fun j => gb l j != zeroByte) i n v ∧
+      Both (fun f => zeroScan f i n l) (fun f => «$block_skip_zeros_1$fuel» f i n l) v := by
+  by_cases ge : i ≥ n
+  · refine ⟨i, ⟨Nat.le_refl _, id, fun h => False.elim (Nat.not_lt_of_ge ge h), fun _ _ _ => by omega⟩,
+      ⟨1, fun f => ?_⟩, boundaryEndCost, fun f => ?_⟩
+    · rw [zeroScan]
+      simp only [openk1, decide_eq_true ge]
+      rfl
+    · simp only [«$block_skip_zeros_1$fuel», «$block_skip_zeros_3$fuel»,
+        «$block_skip_zeros_5$fuel», «$block_skip_zeros_6$fuel», decide_eq_true ge]
+      rfl
+  have lt : i < n := Nat.lt_of_not_ge ge
+  cases hit : (gb l i != zeroByte)
+  · obtain ⟨v, rest, ⟨k, run⟩, j, check⟩ := zeroScan_loop (i + 1) n l
+    refine ⟨v, boundary_more lt hit rest, ⟨k + 1, fun f => ?_⟩,
+      j + boundaryStepCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, zeroScan]
+      simp only [openk1, decide_eq_false ge, hit]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_skip_zeros_1$fuel», «$block_skip_zeros_4$fuel»,
+        «$block_skip_zeros_5$fuel», «$block_skip_zeros_7$fuel», «$block_skip_zeros_8$fuel»,
+        decide_eq_false ge, hit]
+      exact check f
+  · refine ⟨i, ⟨Nat.le_refl _, id, fun _ => hit, fun _ _ _ => by omega⟩,
+      ⟨1, fun f => ?_⟩, boundaryEndCost, fun f => ?_⟩
+    · rw [zeroScan]
+      simp only [openk1, decide_eq_false ge, hit]
+      rfl
+    · simp only [«$block_skip_zeros_1$fuel», «$block_skip_zeros_4$fuel»,
+        «$block_skip_zeros_5$fuel», «$block_skip_zeros_6$fuel», decide_eq_false ge, hit]
+      rfl
+termination_by n.toNat - i.toNat
+decreasing_by
+  rw [successor lt]
+  have l : i.toNat < n.toNat := lt
+  omega
+
+theorem zeroScan_total (l : L) (i n : UInt64) :
+    ∃ v, firstBoundary (fun j => gb l j != zeroByte) i n v ∧
+      Both (fun f => zeroScanCode f l i n) (fun f => «skip_zeros$fuel» f l i n) v := by
+  obtain ⟨v, done, ⟨k, run⟩, j, check⟩ := zeroScan_loop i n l
+  refine ⟨v, done, ⟨k, fun f => run f⟩, j + boundaryEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  simp only [«skip_zeros$fuel», «$block_skip_zeros_0$fuel»]
+  exact check f
+end
+
+section
+
+
+def digitScan : Nat → UInt64 → UInt64 → L → UInt64 → Bool
+  | 0 => fun _ _ _ _ => default
+  | f + 1 => opena1 (digitScan f)
+
+def digitScanCode (f : Nat) := opena (digitScan f)
+
+def decimalRange (l : L) (off i n : UInt64) :=
+  ∀ j : UInt64, i.toNat ≤ j.toNat → j.toNat < n.toNat →
+    ¬ gb l (add off j) < zeroByte ∧ ¬ gb l (add off j) > nineByte
+
+abbrev digitDoneCost : Nat := 2
+abbrev digitFailCost : Nat := 5
+abbrev digitMoreCost : Nat := 7
+abbrev digitEntryCost : Nat := 2
+
+theorem digitScan_loop (i n : UInt64) (l : L) (off : UInt64) :
+    ∃ result, (result = true ↔ decimalRange l off i n) ∧
+      Both (fun f => digitScan f i n l off)
+        (fun f => «$block_all_digits_1$fuel» f i n l off) result := by
+  by_cases lt : i < n
+  · have bound : i.toNat < n.toNat := lt
+    by_cases low : gb l (add off i) < zeroByte
+    · refine ⟨false, iff_of_false (by decide) (fun h => (h i (Nat.le_refl _) bound).1 low),
+        ⟨1, fun f => ?_⟩, digitFailCost, fun f => ?_⟩
+      · rw [digitScan]
+        simp only [opena1, decide_eq_true lt, decide_eq_true low]
+        rfl
+      · simp only [«$block_all_digits_1$fuel», «$block_all_digits_2$fuel», «$block_all_digits_4$fuel»,
+          «$block_all_digits_6$fuel», «$block_all_digits_7$fuel», decide_eq_true lt, decide_eq_true low]
+        rfl
+    by_cases high : gb l (add off i) > nineByte
+    · refine ⟨false, iff_of_false (by decide) (fun h => (h i (Nat.le_refl _) bound).2 high),
+        ⟨1, fun f => ?_⟩, digitFailCost, fun f => ?_⟩
+      · rw [digitScan]
+        simp only [opena1, decide_eq_true lt, decide_eq_false low, decide_eq_true high]
+        rfl
+      · simp only [«$block_all_digits_1$fuel», «$block_all_digits_2$fuel», «$block_all_digits_5$fuel»,
+          «$block_all_digits_6$fuel», «$block_all_digits_7$fuel», decide_eq_true lt, decide_eq_false low,
+          decide_eq_true high]
+        rfl
+    obtain ⟨result, digits, ⟨k, run⟩, j, check⟩ := digitScan_loop (i + 1) n l off
+    refine ⟨result, ?_, ⟨k + 1, fun f => ?_⟩, j + digitMoreCost, fun f => ?_⟩
+    · rw [digits]
+      have next := successor lt
+      constructor
+      · intro rest m lo hi
+        by_cases eq : m.toNat = i.toNat
+        · rw [UInt64.toNat_inj.mp eq]
+          exact ⟨low, high⟩
+        exact rest m (by omega) hi
+      · exact fun all m lo hi => all m (by omega) hi
+    · rw [← Nat.add_assoc, digitScan]
+      simp only [opena1, decide_eq_true lt, decide_eq_false low, decide_eq_false high]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_all_digits_1$fuel», «$block_all_digits_2$fuel», «$block_all_digits_5$fuel»,
+        «$block_all_digits_6$fuel», «$block_all_digits_8$fuel», «$block_all_digits_9$fuel»,
+        «$block_all_digits_11$fuel», decide_eq_true lt, decide_eq_false low, decide_eq_false high]
+      exact check f
+  · have bound : ¬ i.toNat < n.toNat := lt
+    refine ⟨true, iff_of_true rfl (fun _ _ _ => by omega), ⟨1, fun f => ?_⟩, digitDoneCost, fun f => ?_⟩
+    · rw [digitScan]
+      simp only [opena1, decide_eq_false lt]
+      rfl
+    · simp only [«$block_all_digits_1$fuel», «$block_all_digits_3$fuel», decide_eq_false lt]
+      rfl
+termination_by n.toNat - i.toNat
+decreasing_by
+  rw [successor lt]
+  omega
+
+theorem digitScan_total (l : L) (off n : UInt64) :
+    ∃ result, (result = true ↔ decimalRange l off 0 n) ∧
+      Both (fun f => digitScanCode f l off n) (fun f => «all_digits$fuel» f l off n) result := by
+  obtain ⟨result, done, ⟨k, run⟩, j, check⟩ := digitScan_loop 0 n l off
+  refine ⟨result, done, ⟨k, fun f => run f⟩, j + digitEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  simp only [«all_digits$fuel», «$block_all_digits_0$fuel»]
+  exact check f
+end
+
+section
+
+
+def identifierLoop : Nat → UInt64 → UInt64 → UInt64 → UInt64 → Bool → Bool → L → UInt64
+  | 0 => fun _ _ _ _ _ _ _ => default
+  | f + 1 =>
+    let tail := openi16 (identifierLoop f)
+    let order := openi13 (openi17 (zeroScanCode f) (compareBytes f) tail)
+      (openi18 (compareBytes f) tail) (openi15 (compareBytes f) tail)
+    openi5 (dotScanCode f) (openi9 (dotScanCode f) (digitScanCode f) order)
+
+def identifierCode (f : Nat) := openi (identifierLoop f)
+def prereleaseCode (f : Nat) := openp (identifierCode f)
+
+def IdentifierResult (ae be pa pb : UInt64) (done build : Bool) (l : L) :=
+  ∃ v, Both (fun f => identifierLoop f ae be pa pb done build l)
+    (fun f => «$block_ident_ord_5$fuel» f ae be pa pb done build l) v
+
+def NextSegment (ae be ea : UInt64) (build : Bool) (l : L) :=
+  ea < ae → ∀ pb done, IdentifierResult ae be (inc ea) pb done build l
+
+def IdentifierTail (ae be pb : UInt64) (done : Bool) (ea eb : UInt64)
+    (build : Bool) (l : L) (o : UInt64) :=
+  ∃ v, Both (fun f => openi16 (identifierLoop f) ae be pb done ea eb build l o)
+    (fun f => «$block_ident_ord_16$fuel» f ae be pb done ea eb build l o) v
+
+abbrev identUnequalCost : Nat := 2
+abbrev identFinishedCost : Nat := 9
+abbrev identNextCost : Nat := 7
+
+theorem identifier_tail (ae be pb : UInt64) (done : Bool) (ea eb : UInt64)
+    (build : Bool) (l : L) (next : NextSegment ae be ea build l) (o : UInt64) :
+    IdentifierTail ae be pb done ea eb build l o := by
+  by_cases diff : (o != sameOrder) = true
+  · refine ⟨o, ⟨0, fun f => ?_⟩, identUnequalCost, fun f => ?_⟩
+    · simp only [openi16, diff]
+      rfl
+    · simp only [«$block_ident_ord_16$fuel», «$block_ident_ord_35$fuel», diff]
+      rfl
+  have eq := Bool.eq_false_iff.mpr diff
+  by_cases left : ea ≥ ae
+  · refine ⟨if decide (eb ≥ be) || done then sameOrder else earlier,
+      ⟨0, fun f => ?_⟩, identFinishedCost, fun f => ?_⟩
+    · cases done <;> by_cases right : eb ≥ be <;>
+        simp only [openi16, eq, decide_eq_true left, right] <;> rfl
+    · cases done <;> by_cases right : eb ≥ be <;>
+        simp only [«$block_ident_ord_16$fuel», «$block_ident_ord_36$fuel», «$block_ident_ord_37$fuel»,
+          «$block_ident_ord_39$fuel», «$block_ident_ord_40$fuel», «$block_ident_ord_41$fuel»,
+          «$block_ident_ord_42$fuel», «$block_ident_ord_6$fuel», «$block_ident_ord_46$fuel»,
+          «$block_ident_ord_47$fuel», «$block_ident_ord_48$fuel»,
+          eq, decide_eq_true left, right] <;> rfl
+  have lt : ea < ae := Nat.lt_of_not_ge left
+  by_cases right : eb ≥ be
+  · obtain ⟨v, ⟨k, run⟩, j, check⟩ := next lt pb true
+    refine ⟨v, ⟨k, fun f => ?_⟩, j + identNextCost, fun f => ?_⟩
+    · simp only [openi16, eq, decide_eq_false left, decide_eq_true right]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_ident_ord_16$fuel», «$block_ident_ord_36$fuel», «$block_ident_ord_37$fuel»,
+        «$block_ident_ord_39$fuel», «$block_ident_ord_41$fuel», «$block_ident_ord_43$fuel»,
+        «$block_ident_ord_44$fuel»,
+        eq, decide_eq_false left, decide_eq_true right]
+      exact check f
+  · obtain ⟨v, ⟨k, run⟩, j, check⟩ := next lt (inc eb) done
+    refine ⟨v, ⟨k, fun f => ?_⟩, j + identNextCost, fun f => ?_⟩
+    · simp only [openi16, eq, decide_eq_false left, decide_eq_false right]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_ident_ord_16$fuel», «$block_ident_ord_36$fuel», «$block_ident_ord_37$fuel»,
+        «$block_ident_ord_40$fuel», «$block_ident_ord_41$fuel», «$block_ident_ord_43$fuel»,
+        «$block_ident_ord_44$fuel»,
+        eq, decide_eq_false left, decide_eq_false right]
+      exact check f
+end
+
+section
+
+
+abbrev identBuildCost : Nat := 6
+abbrev identZerosBudget : Nat := 5
+abbrev identBytesBudget : Nat := 4
+abbrev identShortBudget : Nat := 2
+
+theorem build_segment (ae be pa pb : UInt64) (done : Bool) (ea eb : UInt64)
+    (build : Bool) (l : L) (next : NextSegment ae be ea build l) :
+    ∃ v, Both (fun f => openi17 (zeroScanCode f) (compareBytes f) (openi16 (identifierLoop f))
+      ae be pa pb done ea eb build l)
+      (fun f => «$block_ident_ord_17$fuel» f ae be pa pb done ea eb build l) v := by
+  obtain ⟨ta, _, left⟩ := zeroScan_total l pa ea
+  obtain ⟨tb, _, right⟩ := zeroScan_total l pb eb
+  obtain ⟨o, bytes⟩ := compare_bytes l ta (ea - ta) tb (eb - tb)
+  let len := ord (ea - ta) (eb - tb)
+  let result := if len != sameOrder then len else if o != sameOrder then o else ord (ea - pa) (eb - pb)
+  obtain ⟨v, tail⟩ := identifier_tail ae be pb done ea eb build l next result
+  obtain ⟨a, ra, ca⟩ := left.bound
+  obtain ⟨b, rb, cb⟩ := right.bound
+  obtain ⟨c, rc, cc⟩ := bytes.bound
+  obtain ⟨d, rd, cd⟩ := tail.bound
+  let k := a + b + c + d
+  refine ⟨v, ⟨k, fun f => ?_⟩, k + identBuildCost, fun f => ?_⟩
+  · have x := ra (f + k) (by unfold k; omega)
+    have y := rb (f + k) (by unfold k; omega)
+    have z := rc (f + k) (by unfold k; omega)
+    have t := rd (f + k) (by unfold k; omega)
+    simp only [openi17, x, y, z]
+    by_cases lenEq : (len != sameOrder) = true <;> by_cases oEq : (o != sameOrder) = true <;>
+      simp only [result, len, sameOrder, lenEq, oEq] at t ⊢ <;> exact t
+  · have x := ca (f + k + identZerosBudget) (by unfold k; omega)
+    have y := cb (f + k + identZerosBudget) (by unfold k; omega)
+    have z := cc (f + k + identBytesBudget) (by unfold k; omega)
+    have t := cd (f + k) (by unfold k; omega)
+    have shorter := cd (f + k + identShortBudget) (by unfold k; omega)
+    unfold identZerosBudget at x y
+    unfold identBytesBudget at z
+    rw [← Nat.add_assoc]
+    simp only [«$block_ident_ord_17$fuel», «$block_ident_ord_20$fuel», «$block_ident_ord_21$fuel»,
+      «$block_ident_ord_22$fuel», «$block_ident_ord_23$fuel», «$block_ident_ord_24$fuel»,
+      «$block_ident_ord_25$fuel», «$block_ident_ord_19$fuel»,
+      x, y, z, Bind.bind, Option.bind]
+    by_cases lenEq : (len != sameOrder) = true <;> by_cases oEq : (o != sameOrder) = true <;>
+      simp only [result, len, sameOrder, lenEq, oEq] at t shorter ⊢ <;>
+      first | exact t | exact shorter
+end
+
+section
+
+
+abbrev identNumericCost : Nat := 4
+abbrev identTextCost : Nat := 5
+abbrev identCompareBudget : Nat := 2
+
+theorem numeric_segment (ae be pa pb : UInt64) (done : Bool) (ea eb : UInt64)
+    (build : Bool) (l : L) (next : NextSegment ae be ea build l) :
+    ∃ v, Both (fun f => openi18 (compareBytes f) (openi16 (identifierLoop f))
+      ae be pa pb done ea eb build l)
+      (fun f => «$block_ident_ord_18$fuel» f ae be pa pb done ea eb build l) v := by
+  obtain ⟨o, bytes⟩ := compare_bytes l pa (ea - pa) pb (eb - pb)
+  let len := ord (ea - pa) (eb - pb)
+  obtain ⟨v, tail⟩ := identifier_tail ae be pb done ea eb build l next (if len != sameOrder then len else o)
+  obtain ⟨a, ra, ca⟩ := bytes.bound
+  obtain ⟨b, rb, cb⟩ := tail.bound
+  let k := a + b
+  refine ⟨v, ⟨k, fun f => ?_⟩, k + identNumericCost, fun f => ?_⟩
+  · have x := ra (f + k) (by unfold k; omega)
+    have y := rb (f + k) (by unfold k; omega)
+    by_cases h : (len != sameOrder) = true <;> simp only [openi18, x, len, sameOrder, h] at y ⊢ <;> exact y
+  · have x := ca (f + k + identCompareBudget) (by unfold k; omega)
+    have y := cb (f + k) (by unfold k; omega)
+    unfold identCompareBudget at x
+    rw [← Nat.add_assoc]
+    simp only [«$block_ident_ord_18$fuel», «$block_ident_ord_26$fuel», «$block_ident_ord_27$fuel»,
+      «$block_ident_ord_28$fuel», «$block_ident_ord_19$fuel»,
+      x, Bind.bind, Option.bind]
+    by_cases h : (len != sameOrder) = true <;> simp only [len, sameOrder, h] at y ⊢ <;> exact y
+
+theorem text_segment (ae be pa pb : UInt64) (done : Bool) (ea eb : UInt64)
+    (da db build : Bool) (l : L) (next : NextSegment ae be ea build l) :
+    ∃ v, Both (fun f => openi15 (compareBytes f) (openi16 (identifierLoop f))
+      ae be pa pb done ea eb da db build l)
+      (fun f => «$block_ident_ord_15$fuel» f ae be pa pb done ea eb da db build l) v := by
+  obtain ⟨o, bytes⟩ := compare_bytes l pa (ea - pa) pb (eb - pb)
+  obtain ⟨v, tail⟩ := identifier_tail ae be pb done ea eb build l next
+    (if da then earlier else if db then later else o)
+  obtain ⟨a, ra, ca⟩ := bytes.bound
+  obtain ⟨b, rb, cb⟩ := tail.bound
+  let k := a + b
+  refine ⟨v, ⟨k, fun f => ?_⟩, k + identTextCost, fun f => ?_⟩
+  · have x := ra (f + k) (by unfold k; omega)
+    have y := rb (f + k) (by unfold k; omega)
+    cases da <;> cases db <;> simp only [openi15, x] <;> exact y
+  · have x := ca (f + k + identCompareBudget) (by unfold k; omega)
+    have y := cb (f + k) (by unfold k; omega)
+    have short := cb (f + k + identShortBudget) (by unfold k; omega)
+    unfold identCompareBudget at x
+    rw [← Nat.add_assoc]
+    cases da <;> cases db <;>
+      simp only [«$block_ident_ord_15$fuel», «$block_ident_ord_29$fuel», «$block_ident_ord_30$fuel»,
+        «$block_ident_ord_31$fuel», «$block_ident_ord_32$fuel», «$block_ident_ord_33$fuel»,
+        «$block_ident_ord_34$fuel»,
+        x, Bind.bind, Option.bind] <;> first | exact y | exact short
+end
+
+section
+
+
+def identifierBranch (f : Nat) :=
+  let tail := openi16 (identifierLoop f)
+  openi13 (openi17 (zeroScanCode f) (compareBytes f) tail)
+    (openi18 (compareBytes f) tail) (openi15 (compareBytes f) tail)
+
+abbrev identBranchCost : Nat := 2
+abbrev identTestCost : Nat := 2
+
+theorem identifier_branch (ae be pa pb : UInt64) (done : Bool) (ea eb : UInt64)
+    (da db build : Bool) (l : L) (next : NextSegment ae be ea build l) (digits : Bool) :
+    ∃ v, Both (fun f => identifierBranch f ae be pa pb done ea eb da db build l digits)
+      (fun f => «$block_ident_ord_13$fuel» f ae be pa pb done ea eb da db build l digits) v := by
+  cases digits
+  · obtain ⟨v, ⟨k, run⟩, j, check⟩ := text_segment ae be pa pb done ea eb da db build l next
+    refine ⟨v, ⟨k, fun f => run f⟩, j + 1, fun f => ?_⟩
+    rw [← Nat.add_assoc]
+    simp only [«$block_ident_ord_13$fuel»]
+    exact check f
+  cases build
+  · obtain ⟨v, ⟨k, run⟩, j, check⟩ := numeric_segment ae be pa pb done ea eb false l next
+    refine ⟨v, ⟨k, fun f => run f⟩, j + identBranchCost, fun f => ?_⟩
+    rw [← Nat.add_assoc]
+    simp only [«$block_ident_ord_13$fuel», «$block_ident_ord_14$fuel»]
+    exact check f
+  · obtain ⟨v, ⟨k, run⟩, j, check⟩ := build_segment ae be pa pb done ea eb true l next
+    refine ⟨v, ⟨k, fun f => run f⟩, j + identBranchCost, fun f => ?_⟩
+    rw [← Nat.add_assoc]
+    simp only [«$block_ident_ord_13$fuel», «$block_ident_ord_14$fuel»]
+    exact check f
+
+theorem identifier_test (ae be pa pb : UInt64) (done : Bool) (ea : UInt64)
+    (build : Bool) (l : L) (next : NextSegment ae be ea build l) :
+    ∃ v, Both (fun f => openi9 (dotScanCode f) (digitScanCode f) (identifierBranch f)
+      ae be pa pb done ea build l)
+      (fun f => «$block_ident_ord_9$fuel» f ae be pa pb done ea build l) v := by
+  obtain ⟨eb, _, boundary⟩ := dotScan_total l pb be
+  obtain ⟨da, _, left⟩ := digitScan_total l pa (ea - pa)
+  obtain ⟨db, _, right⟩ := digitScan_total l pb (eb - pb)
+  obtain ⟨v, branch⟩ := identifier_branch ae be pa pb done ea eb da db build l next (da && db)
+  obtain ⟨a, ra, ca⟩ := boundary.bound
+  obtain ⟨b, rb, cb⟩ := left.bound
+  obtain ⟨c, rc, cc⟩ := right.bound
+  obtain ⟨d, rd, cd⟩ := branch.bound
+  let k := a + b + c + d
+  refine ⟨v, ⟨k, fun f => ?_⟩, k + identTestCost, fun f => ?_⟩
+  · have x := ra (f + k) (by unfold k; omega)
+    have y := rb (f + k) (by unfold k; omega)
+    have z := rc (f + k) (by unfold k; omega)
+    have t := rd (f + k) (by unfold k; omega)
+    simp only [openi9, x, y, z]
+    cases da <;> exact t
+  · have x := ca (f + k + 1) (by unfold k; omega)
+    have y := cb (f + k + 1) (by unfold k; omega)
+    have z := cc (f + k + 1) (by unfold k; omega)
+    have t := cd (f + k) (by unfold k; omega)
+    rw [← Nat.add_assoc]
+    simp only [«$block_ident_ord_9$fuel», «$block_ident_ord_11$fuel», «$block_ident_ord_12$fuel»,
+      x, y, z, Bind.bind, Option.bind]
+    cases da <;> exact t
+end
+
+section
+
+
+abbrev identHeadCost : Nat := 2
+abbrev identEqualCost : Nat := 3
+abbrev identEntryCost : Nat := 4
+
+theorem identifier_loop (ae be pa pb : UInt64) (done build : Bool) (l : L) :
+    IdentifierResult ae be pa pb done build l := by
+  obtain ⟨ea, boundary, first⟩ := dotScan_total l pa ae
+  obtain ⟨a, ra, ca⟩ := first.bound
+  cases done
+  · have next : NextSegment ae be ea build l := by
+      intro lt pos finished
+      exact identifier_loop ae be (inc ea) pos finished build l
+    obtain ⟨v, tail⟩ := identifier_test ae be pa pb false ea build l next
+    obtain ⟨b, rb, cb⟩ := tail.bound
+    let k := a + b
+    refine ⟨v, ⟨k + 1, fun f => ?_⟩, k + identHeadCost, fun f => ?_⟩
+    · have x := ra (f + k) (by unfold k; omega)
+      have y := rb (f + k) (by unfold k; omega)
+      rw [← Nat.add_assoc, identifierLoop]
+      simp only [openi5, x]
+      exact y
+    · have x := ca (f + k + 1) (by unfold k; omega)
+      have y := cb (f + k) (by unfold k; omega)
+      rw [← Nat.add_assoc]
+      simp only [«$block_ident_ord_5$fuel», «$block_ident_ord_8$fuel», x, Bind.bind, Option.bind]
+      exact y
+  · refine ⟨later, ⟨a + 1, fun f => ?_⟩, a + identHeadCost, fun f => ?_⟩
+    · have x := ra (f + a) (by omega)
+      rw [← Nat.add_assoc, identifierLoop]
+      simp only [openi5, x]
+      rfl
+    · have x := ca (f + a + 1) (by omega)
+      rw [← Nat.add_assoc]
+      simp only [«$block_ident_ord_5$fuel», «$block_ident_ord_7$fuel», x, Bind.bind, Option.bind]
+      rfl
+termination_by ae.toNat - pa.toNat
+decreasing_by
+  have pos := boundary.1
+  have limit : ea.toNat < ae.toNat := lt
+  change ae.toNat - (ea + 1).toNat < _
+  rw [successor lt]
+  omega
+
+theorem identifier_total (l : L) (a b : UInt64) (build : Bool) :
+    ∃ v, Both (fun f => identifierCode f l a b build)
+      (fun f => «ident_ord$fuel» f l a b build) v := by
+  cases eq : (a == b)
+  · obtain ⟨v, ⟨k, run⟩, j, check⟩ := identifier_loop (add (soff l a) (slen l a))
+      (add (soff l b) (slen l b)) (soff l a) (soff l b) false build l
+    refine ⟨v, ⟨k, fun f => ?_⟩, j + identEntryCost, fun f => ?_⟩
+    · simp only [identifierCode, openi, eq]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«ident_ord$fuel», «$block_ident_ord_0$fuel», «$block_ident_ord_2$fuel», «$block_ident_ord_3$fuel», eq]
+      exact check f
+  · refine ⟨sameOrder, ⟨0, fun f => ?_⟩, identEqualCost, fun f => ?_⟩
+    · simp only [identifierCode, openi, eq]
+      rfl
+    · simp only [«ident_ord$fuel», «$block_ident_ord_0$fuel», «$block_ident_ord_1$fuel», eq]
+      rfl
+end
+
+section
+
+
+abbrev prereleaseCost : Nat := 8
+
+def prereleaseDecision (l : L) (a b identifiers : UInt64) :=
+  if a == b then sameOrder else if slen l a == 0 then later else if slen l b == 0 then earlier else identifiers
+
+theorem prerelease_order (l : L) (a b : UInt64) :
+    ∃ o, Both (fun f => identifierCode f l a b false)
+        (fun f => «ident_ord$fuel» f l a b false) o ∧
+      Both (fun f => prereleaseCode f l a b) (fun f => «pre_ord$fuel» f l a b)
+        (prereleaseDecision l a b o) := by
+  obtain ⟨o, both⟩ := identifier_total l a b false
+  obtain ⟨⟨k, run⟩, j, check⟩ := both
+  refine ⟨o, ⟨⟨k, run⟩, j, check⟩, ⟨k, fun f => ?_⟩, j + prereleaseCost, fun f => ?_⟩
+  · simp only [prereleaseCode, openp, prereleaseDecision, run f]
+    cases (a == b) <;> cases (slen l a == 0) <;> cases (slen l b == 0) <;> rfl
+  · rw [← Nat.add_assoc]
+    simp only [«pre_ord$fuel», «$block_pre_ord_0$fuel», «$block_pre_ord_1$fuel»,
+      «$block_pre_ord_2$fuel», «$block_pre_ord_3$fuel», «$block_pre_ord_5$fuel»,
+      «$block_pre_ord_6$fuel», «$block_pre_ord_7$fuel», «$block_pre_ord_9$fuel»,
+      «$block_pre_ord_10$fuel», «$block_pre_ord_11$fuel», prereleaseDecision, check f]
+    cases (a == b) <;> cases (slen l a == 0) <;> cases (slen l b == 0) <;> rfl
+end
+
 end Vesper.LoomCorrespondence
