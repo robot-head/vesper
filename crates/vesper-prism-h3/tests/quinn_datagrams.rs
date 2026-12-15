@@ -872,6 +872,175 @@ mod interop {
     }
 
     #[test]
+    fn client_stream_can_ride_behind_finished_or_wait_for_a_larger_datagram() {
+        use vesper_warp::{
+            PacketType,
+            header::{HeaderParser, ParsedPacket},
+        };
+
+        const SMALL: &[u8] = b"authenticated";
+        let mut crypto = rustls::crypto::aws_lc_rs::default_provider();
+        crypto.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::SECP256R1];
+        let retry = server_config_with(Arc::new(crypto), SERVER_CERT, SERVER_KEY, false);
+        for (bbr, config) in [(false, server_config()), (true, retry)] {
+            for data in [SMALL, &[0x3c; MTU]] {
+                let mut link = Link::new(false, Some(config.clone()));
+                let mut client = link.establish(None, bbr, None, None).unwrap();
+                let mut at = link.tick();
+                assert!(!client.ready());
+                assert_eq!(client.open_bidi(), Err(TransportError::NotReady));
+                assert!(client.enable_unconfirmed_writes().unwrap());
+                let id = client.open_bidi().unwrap();
+                let written = client.write(id, data).unwrap();
+                assert!(written > 0);
+                client.finish(id).unwrap();
+                let next = client.open_bidi().unwrap();
+                assert_eq!(client.write(next, SMALL).unwrap(), SMALL.len());
+                client.finish(next).unwrap();
+                assert_eq!(client.read(id, &mut []), Err(TransportError::NotReady));
+
+                let parser = HeaderParser::new(CLIENT.len()).unwrap();
+                let mut coalesced = false;
+                let mut paced = false;
+                for _ in 0..PKT_QUEUE {
+                    let n = client.send(link.now, &mut link.packet).unwrap();
+                    if n == 0 {
+                        if bbr && !paced {
+                            let deadline = client.deadline();
+                            assert!(deadline > link.now && deadline - link.now < RTT_NS);
+                            link.now = deadline;
+                            at = link.base + Duration::from_nanos(link.now);
+                            client.timeout(link.now).unwrap();
+                            paced = true;
+                            continue;
+                        }
+                        break;
+                    }
+                    let d = &link.packet[..n];
+                    let ParsedPacket::Protected(long) = parser.parse(d).unwrap() else {
+                        unreachable!()
+                    };
+                    if long.packet_end < n {
+                        assert_eq!(long.packet_type, PacketType::Handshake);
+                        let ParsedPacket::Protected(short) =
+                            parser.parse(&d[long.packet_end..]).unwrap()
+                        else {
+                            unreachable!()
+                        };
+                        assert_eq!(short.packet_type, PacketType::OneRtt);
+                        assert_eq!(long.packet_end + short.packet_end, n);
+                        coalesced = true;
+                    }
+                    link.transmit(n, at);
+                }
+                assert_eq!(coalesced, data == SMALL);
+                assert!(!client.ready());
+                let conn = &mut link.peer.conn.as_mut().unwrap().1;
+                assert!(!conn.is_handshaking());
+                let mut peer = QuinnTransport { conn, now: at };
+                assert_eq!(peer.accept(), Some(id));
+                let mut buf = [0; MTU];
+                let read = peer.read(id, &mut buf).unwrap();
+                assert_eq!(&buf[..read.len], &data[..written]);
+                assert!(read.fin);
+                assert_eq!(peer.accept(), Some(next));
+                let second = peer.read(next, &mut buf).unwrap();
+                assert_eq!(&buf[..second.len], SMALL);
+                assert!(second.fin);
+                link.peer.drive(at);
+                for mut d in std::mem::take(&mut link.peer.out) {
+                    link.wire.transfer(&mut d, false);
+                    client.receive(&mut d, link.now).unwrap();
+                }
+                assert!(client.ready());
+                assert!(!client.enable_unconfirmed_writes().unwrap());
+                assert_eq!(client.bbr(link.now).is_some(), bbr);
+            }
+        }
+    }
+
+    #[test]
+    fn close_before_confirmation_covers_handshake_and_application_keys() {
+        use quinn_proto::{ConnectionError, TransportErrorCode};
+        use vesper_warp::{
+            PacketType,
+            header::{HeaderParser, ParsedPacket},
+        };
+
+        const FLOW_CONTROL: u64 = 3;
+        const STREAM_FRAME: u64 = 8;
+        for finished in [false, true] {
+            for application in [false, true] {
+                let mut link = Link::new(false, Some(server_config()));
+                let mut client = link.establish(None, false, None, None).unwrap();
+                let at = link.tick();
+                if finished {
+                    for _ in 0..PKT_QUEUE {
+                        let n = client.send(link.now, &mut link.packet).unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        link.transmit(n, at);
+                    }
+                    assert!(!link.peer.conn.as_ref().unwrap().1.is_handshaking());
+                }
+                assert!(!client.ready());
+                if application {
+                    client.close(Code::REQUEST_CANCELLED);
+                } else {
+                    client.transport_close(FLOW_CONTROL, STREAM_FRAME).unwrap();
+                }
+                assert!(client.send(link.now, &mut link.packet[..MTU - 1]).is_err());
+                let len = if finished {
+                    client.send_to(link.now, &mut link.packet).unwrap().len as usize
+                } else {
+                    client.send(link.now, &mut link.packet).unwrap()
+                };
+                assert!(len > 0);
+                let parser = HeaderParser::new(CLIENT.len()).unwrap();
+                let ParsedPacket::Protected(long) = parser.parse(&link.packet[..len]).unwrap()
+                else {
+                    unreachable!()
+                };
+                assert_eq!(long.packet_type, PacketType::Handshake);
+                let ParsedPacket::Protected(short) =
+                    parser.parse(&link.packet[long.packet_end..len]).unwrap()
+                else {
+                    unreachable!()
+                };
+                assert_eq!(short.packet_type, PacketType::OneRtt);
+                assert_eq!(short.packet_end + long.packet_end, len);
+                link.transmit(len, at);
+                assert_eq!(client.send(link.now, &mut link.packet).unwrap(), 0);
+                let peer = &mut link.peer.conn.as_mut().unwrap().1;
+                let reason = std::iter::from_fn(|| peer.poll())
+                    .find_map(|e| {
+                        if let quinn_proto::Event::ConnectionLost { reason } = e {
+                            Some(reason)
+                        } else {
+                            None
+                        }
+                    })
+                    .expect("peer did not receive close");
+                match reason {
+                    ConnectionError::ApplicationClosed(close) if finished && application => {
+                        assert_eq!(close.error_code.into_inner(), Code::REQUEST_CANCELLED.0)
+                    }
+                    ConnectionError::ConnectionClosed(close) => assert_eq!(
+                        close.error_code,
+                        if application {
+                            TransportErrorCode::APPLICATION_ERROR
+                        } else {
+                            TransportErrorCode::FLOW_CONTROL_ERROR
+                        }
+                    ),
+                    _ => panic!("unexpected close {reason:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn vesper_client_reaches_quinn_server_over_udp() {
         exchange(false, Some(server_config()), None, false);
     }
