@@ -854,6 +854,8 @@ use @vesper/run::{RUN_OK};
 
 const WORD_CODE: u64 = 3;
 const ALIASED_WORD_CODE: u64 = 259;
+const EXPRS_PER_INSTALL: u64 = 5;
+const LITS_PER_INSTALL: u64 = 2;
 const INPUT_PRODUCED: u64 = 1;
 const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u32 = 8;
@@ -965,6 +967,9 @@ fn publication(in text: Str, address: u64, next: u64) -> Option[bool] {
     // No stale replay, including zero-length requests that leave the cursor unchanged.
     let count = checked.ast.exprs.len();
     let words = checked.ast.lits.len();
+    if count != nodes +% EXPRS_PER_INSTALL || words != lits +% LITS_PER_INSTALL {
+        return Some(false);
+    }
     if publish_body(inout checked.ast, in kinds, in types, in syntax, in tags, body, in b) {
         return Some(false);
     }
@@ -1028,6 +1033,39 @@ fn sample(
     (!expected || changed) && selected(in a, expected, address, next) && evaluate(source.as_str(), in a)
 }
 
+fn push_handler(inout source: String, in name: Str, in request: Str) {
+    source.push_str("fn ");
+    source.push_str(in name);
+    source.push_str("() -> u64 { handle h: Heap state cursor = 8u64 in { ");
+    source.push_str(in request);
+    source.push_str(" } with { return (x, s) => x +% s, allocate(n, p, k) => if ");
+    source.push_str(in CHECK);
+    source.push_str(" { k(p, p +% n) } else { k(p, p) }, } } ");
+}
+
+// Two accepted bodies separated by a refusal. Replaying the whole module
+// must not append rows for the rewritten bodies or the rejected middle one.
+fn mixed_visits() -> bool {
+    let mut source = String::new();
+    source.push_str("linear effect Heap { fn allocate(size: u64) -> u64; } ");
+    push_handler(inout source, "first", in REQUEST);
+    push_handler(inout source, "refused", "h.allocate(5u64)");
+    push_handler(inout source, "last", in REQUEST);
+    source.push_str("fn check() -> bool { first() == 20 && refused() == 16 && last() == 20 }");
+    let parsed = lower_source(source.as_str());
+    let mut checked = match optimizer_types(source.as_str(), sink parsed.ast) {
+        Some(r) => r,
+        None => return false,
+    };
+    let nodes = checked.ast.exprs.len();
+    let lits = checked.ast.lits.len();
+    let (changed, _) = specialize_tail_arenas(inout checked.ast, in checked.codes);
+    if !changed { return false; }
+    let (again, _) = specialize_tail_arenas(inout checked.ast, in checked.codes);
+    !again && checked.ast.exprs.len() == nodes +% 2 *% EXPRS_PER_INSTALL &&
+        checked.ast.lits.len() == lits +% 2 *% LITS_PER_INSTALL && evaluate(source.as_str(), in checked.ast)
+}
+
 pub fn main() -> u64 {
     if !sample(in INITIAL, in REQUEST, in CHECK, in BUMP, "20", true, 8, 12) { return 1; }
     if !sample(in INITIAL, "h.allocate(0u64)", in CHECK, in BUMP, "16", true, 8, 8) { return 2; }
@@ -1052,6 +1090,7 @@ pub fn main() -> u64 {
     if !sample(in INITIAL, in REQUEST, in CHECK, "k(8u64, p +% n)", "20", false, 8, 8) { return 18; }
     if !sample(in INITIAL, in REQUEST, "p +% n <= 11u64", in BUMP, "16", false, 8, 8) { return 19; }
     if !sample("0u64", "h.allocate(0u64)", "p +% n <= 0u64", in BUMP, "0", true, 0, 0) { return 20; }
+    if !mixed_visits() { return 21; }
     0
 }
 "#;
@@ -1068,7 +1107,7 @@ pub fn main() -> u64 {
     with_large_stack(|| {
         // This guest runs the checker, optimizer and both IR evaluations
         // for each sample. Keep the inner evaluator separately bounded.
-        const SAMPLE_COUNT: u64 = 20;
+        const SAMPLE_COUNT: u64 = 21;
         // Each positive case also parses and checks a fresh AST for the
         // rejection, installation and replay assertions in publication.
         const PUBLICATION_CASES: u64 = 4;
