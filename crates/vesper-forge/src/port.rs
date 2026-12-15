@@ -1451,6 +1451,21 @@ pub(crate) const PARSE_ROW_CALL: u64 = 5;
 pub(crate) const PARSE_ROW_BLOCK: u64 = 6;
 pub(crate) const PARSE_ROW_LET: u64 = 7;
 pub(crate) const PARSE_ROW_EXPR: u64 = 8;
+// The payload of each row, after its tag: the offset of every word and the
+// number of words (a `Ref` is its token count, then that many tokens).
+pub(crate) const PARSE_REF_COUNT: usize = 0;
+pub(crate) const PARSE_REF_TOKENS: usize = 1;
+pub(crate) const PARSE_ATOM_TOKEN: usize = 0;
+pub(crate) const PARSE_ATOM_WORDS: usize = 1;
+pub(crate) const PARSE_LIST_OPEN: usize = 0;
+pub(crate) const PARSE_LIST_CLOSE: usize = 1;
+pub(crate) const PARSE_LIST_COUNT: usize = 2;
+pub(crate) const PARSE_LIST_WORDS: usize = 3;
+pub(crate) const PARSE_BLOCK_OPEN: usize = 0;
+pub(crate) const PARSE_BLOCK_CLOSE: usize = 1;
+pub(crate) const PARSE_BLOCK_COUNT: usize = 2;
+pub(crate) const PARSE_BLOCK_TAIL: usize = 3;
+pub(crate) const PARSE_BLOCK_WORDS: usize = 4;
 
 /// What the Vesper parser answered for one typed Expr token stream.
 pub(crate) struct TypedParsed {
