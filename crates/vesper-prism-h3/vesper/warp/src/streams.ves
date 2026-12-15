@@ -515,7 +515,9 @@ fn ensure(inout t: WarpTransport, id: u64, receiving: bool) -> u64 eff [Fail[War
     if i == t.streams.len() && local {
         let opened = if uni { t.local_uni } else { t.local_bidi };
         if id / STRIDE >= opened {
-            reject(WarpError::StreamBounds);
+            // Peer data for a local stream that has not been opened is
+            // STREAM_STATE_ERROR, independent of the peer stream limit.
+            reject(WarpError::InvalidDirection);
         }
     }
     // A missing older ID has already closed and its slot was recycled.
@@ -636,13 +638,17 @@ fn stop(inout t: WarpTransport, i: u64, code: u64, peer: bool) {
 // management stay with the connection. Discard the transport on error.
 fn frames(
     inout t: WarpTransport,
-    in payload: Slice[u8]
+    in payload: Slice[u8],
+    inout frame_type: u64
 ) eff [Fail[WarpError], Fail[FrameErr], Fail[RecvErr]] {
     let mut at: u64 = 0;
     if payload.try_get(0) == Option::None {
         reject(WarpError::BadStreamFrame);
     }
     while at < payload.len() {
+        // Every supported stream or DATAGRAM tag is one octet. Preserve
+        // the original STREAM flags even if a zero offset was explicit.
+        frame_type = widen_u64(byte(in payload, at));
         match datagram_at(in payload, at, PktType::OneRtt) {
             Option::Some(span) => {
                 let end = span.start +% span.len;
@@ -714,9 +720,6 @@ fn frames(
                 }
             },
             FrameW::MaxStreams { uni, max } => {
-                if max > MAX_STREAMS {
-                    reject(WarpError::StreamBounds);
-                }
                 if max > stream_limit(t.peer, uni) {
                     if uni {
                         t.peer.initial_max_streams_uni = max;
@@ -743,10 +746,19 @@ fn received_err(e: WarpError) -> Result[Unit, WarpError] {
 }
 
 pub fn warp_receive(inout t: WarpTransport, in payload: Slice[u8]) -> Result[Unit, WarpError] {
+    let mut tag: u64 = 0;
+    warp_receive_tagged(inout t, in payload, inout tag)
+}
+
+pub fn warp_receive_tagged(
+    inout t: WarpTransport,
+    in payload: Slice[u8],
+    inout frame_type: u64
+) -> Result[Unit, WarpError] {
     handle Fail[WarpError] in {
         handle Fail[RecvErr] in {
             handle Fail[FrameErr] in {
-                frames(inout t, in payload);
+                frames(inout t, in payload, inout frame_type);
                 received_ok()
             } with {
                 return value => value,

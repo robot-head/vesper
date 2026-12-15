@@ -10,7 +10,9 @@ pub use @vesper/warp-tls::events::ConnectionEvent;
 pub use @vesper/prism-h3-warp::streams::StreamEvent;
 use @vesper/warp-tls::events::notify;
 pub use @vesper/warp-tls::closing::{HandshakeClose, channel_close};
-use @vesper/warp-tls::closing::PROTOCOL_VIOLATION;
+use @vesper/warp-tls::closing::{
+    PROTOCOL_VIOLATION, CRYPTO_FRAME, CRYPTO_BUFFER_EXCEEDED, UNEXPECTED_HANDSHAKE
+};
 pub use @vesper/warp-tls::channel::{
     Channel, Progress, KeyGroup, channel_allow_early, channel_bbr, channel_group, channel_negotiate,
     channel_resume, channel_identity, channel_listen, channel_new, channel_admitted,
@@ -75,8 +77,8 @@ use @vesper/prism-h3-warp::{
 use @vesper/prism-h3-warp::protected::PacketIo;
 use @vesper/prism-h3-warp::streams::{
     WarpTransport, WarpError, authenticated_streams, warp_open, warp_accept, warp_control,
-    warp_read, warp_scheduled, warp_ack, warp_finish_checked, warp_receive, warp_known, warp_reset,
-    warp_stop, warp_priority, warp_stream_event
+    warp_read, warp_scheduled, warp_ack, warp_finish_checked, warp_receive_tagged, warp_known,
+    warp_reset, warp_stop, warp_priority, warp_stream_event
 };
 
 pub const ORIGINAL_PATH: u64 = 0;
@@ -337,12 +339,53 @@ pub fn endpoint_receive_from(
             match err {
                 SpaceError::ClientSentServerFrame { frame_type } =>
                     endpoint_transport_close(inout e, PROTOCOL_VIOLATION, frame_type),
+                SpaceError::SpaceFrame { error } => frame_violation(inout e, error),
+                SpaceError::Header { error: HdrErr::ReservedBitsSet } =>
+                    endpoint_transport_close(inout e, PROTOCOL_VIOLATION, 0),
+                SpaceError::UnexpectedPostHandshake =>
+                    endpoint_transport_close(inout e, UNEXPECTED_HANDSHAKE, CRYPTO_FRAME),
+                SpaceError::PostHandshakeLimit =>
+                    endpoint_transport_close(inout e, CRYPTO_BUFFER_EXCEEDED, CRYPTO_FRAME),
                 _ => {},
             }
             receive_error(err);
         },
         Option::None => {},
     }
+}
+
+// RFC 9000 section 20.1. Decode failures use the tag reported by Warp.
+// Stream validation runs after decoding and records the original wire
+// tag, including the offset and length bits of STREAM frames.
+const FLOW_CONTROL_ERROR: u64 = 0x03;
+const STREAM_LIMIT_ERROR: u64 = 0x04;
+const STREAM_STATE_ERROR: u64 = 0x05;
+const FINAL_SIZE_ERROR: u64 = 0x06;
+const FRAME_ENCODING_ERROR: u64 = 0x07;
+
+fn stream_code(err: WarpError) -> u64 {
+    match err {
+        WarpError::ReceiveLimits(RecvErr::FlowControl) => FLOW_CONTROL_ERROR,
+        WarpError::ReceiveLimits(RecvErr::FinalSize) => FINAL_SIZE_ERROR,
+        WarpError::StreamBounds => STREAM_LIMIT_ERROR,
+        WarpError::InvalidDirection => STREAM_STATE_ERROR,
+        WarpError::DatagramLimit => PROTOCOL_VIOLATION,
+        _ => FRAME_ENCODING_ERROR,
+    }
+}
+
+fn frame_violation(inout e.{io, now_ns, reason}: Endpoint, err: FrameErr) eff [Fail[FrameErr]] {
+    let tag = match err {
+        FrameErr::Truncated { frame_type }
+        | FrameErr::Malformed { frame_type }
+        | FrameErr::OffsetOverflow { frame_type } => frame_type,
+        FrameErr::UnknownType { ty } | FrameErr::NonMinimalType { ty } => ty,
+        FrameErr::NotAllowed { frame_type, .. } =>
+            return endpoint_transport_close(inout e, PROTOCOL_VIOLATION, frame_type),
+        FrameErr::EmptyPayload => return endpoint_transport_close(inout e, PROTOCOL_VIOLATION, 0),
+        FrameErr::Encode => return,
+    };
+    endpoint_transport_close(inout e, FRAME_ENCODING_ERROR, tag);
 }
 
 fn receive_error(err: SpaceError) eff [Fail[SpaceError]] {
@@ -423,9 +466,13 @@ fn receive(
         e.unconfirmed_writes = false;
     }
     let end = opened.header_len +% opened.payload_len;
-    match warp_receive(inout e.streams, in packet[opened.header_len..end]) {
+    let mut tag: u64 = 0;
+    match warp_receive_tagged(inout e.streams, in packet[opened.header_len..end], inout tag) {
         Result::Ok(_) => {},
-        Result::Err(err) => Fail::raise(err),
+        Result::Err(err) => {
+            endpoint_transport_close(inout e, stream_code(err), tag);
+            Fail::raise(err);
+        },
     }
     // Apply peer STREAM, RESET_STREAM and STOP_SENDING before reporting
     // local delivery, even when the same packet carries an ACK.

@@ -62,7 +62,13 @@ const SERVER_TICKET_LIMIT: u64 = 20;
 pub copy enum Rule {
     LateInitial,
     LateHandshake,
-    ConfirmWithAck
+    ConfirmWithAck,
+    FlowViolation,
+    StreamViolation,
+    UnopenedStream,
+    FinalSizeConflict,
+    TruncatedStream,
+    InvalidStreamCount
 }
 
 struct Cycle {
@@ -606,6 +612,116 @@ fn client_frame(
     )
 }
 
+fn violation_case(rule: Rule, inout bytes: ChunkSeq[u8]) -> (u64, u64) {
+    // The fixture grants four streams per direction and 256 bytes per stream.
+    match rule {
+        Rule::FlowViolation => {
+            bytes.extend(in "\x04\x00\x00\x41\x01".as_bytes());
+            (0x03, 0x04)
+        },
+        Rule::StreamViolation => {
+            bytes.extend(in "\x0a\x10\x01x".as_bytes());
+            (0x04, 0x0a)
+        },
+        Rule::UnopenedStream => {
+            bytes.extend(in "\x0a\x01\x01x".as_bytes());
+            (0x05, 0x0a)
+        },
+        Rule::FinalSizeConflict => {
+            bytes.extend(in "\x0b\x00\x01x\x04\x00\x00\x00".as_bytes());
+            (0x06, 0x04)
+        },
+        Rule::TruncatedStream => {
+            bytes.extend(in "\x0a\x00\x01".as_bytes());
+            (0x07, 0x0a)
+        },
+        Rule::InvalidStreamCount => {
+            // MAX_STREAMS_BIDI encoded as the eight-byte varint 2^60 + 1.
+            bytes.push(0x12);
+            bytes.push(0xd0);
+            bytes.extend(in "\x00\x00\x00\x00\x00\x00\x01".as_bytes());
+            (0x07, 0x12)
+        },
+        _ => (0, 0),
+    }
+}
+
+// The peer sends a protected but invalid payload. Verify the code and
+// offending wire tag on both sides, even for a later frame in a packet.
+fn violation(
+    inout a: Node,
+    inout b: Node,
+    inout c: Endpoint,
+    inout s: Endpoint,
+    rule: Rule,
+    now: u64
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[HandshakeError],
+    Fail[RouteError],
+    Fail[WarpError]
+] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let (code, tag) = violation_case(rule, inout bytes);
+    let n = mux_unreliable(
+        inout c.io.path,
+        inout c.keys,
+        in c.io.destination.as_slice(),
+        in bytes.as_slice(),
+        0,
+        now,
+        inout a.buffer.as_slice_mut()
+    );
+    if n == 0 {
+        return false;
+    }
+    let rejected = handle Fail[WarpError] in {
+        handle Fail[SpaceError] in {
+            endpoint_receive(inout s, inout b.tls, inout a.buffer[0..n], now);
+            false
+        } with {
+            return ok => ok,
+            raise(err, _) => match err {
+                SpaceError::SpaceFrame { .. } => true,
+                _ => false,
+            },
+        }
+    } with {
+        return ok => ok,
+        raise(_, _) => true,
+    };
+    if !rejected || s.io.path.life.phase != ConnectionPhase::Closing {
+        return false;
+    }
+    match s.reason {
+        CloseReason::LocalTransport { code: local, frame_type } => {
+            if local != code || frame_type != tag {
+                return false;
+            }
+        },
+        _ => return false,
+    }
+    let closed = endpoint_send(inout s, now, inout b.buffer.as_slice_mut());
+    if closed == 0 {
+        return false;
+    }
+    endpoint_receive(inout c, inout a.tls, inout b.buffer[0..closed], now);
+    match c.reason {
+        CloseReason::PeerTransport { code: peer, frame_type } =>
+            peer == code
+                && frame_type == tag
+                && c.io.path.life.phase == ConnectionPhase::PeerDraining,
+        _ => false,
+    }
+}
+
 fn confirmation(
     inout a: Node,
     inout b: Node,
@@ -986,8 +1102,15 @@ fn run(
             Option::None =>
                 scheduled_attach(inout b.path, inout b.tls, in sp.as_slice(), cfg, link.now),
         };
-        if cycle.rule == Option::Some(Rule::ConfirmWithAck) {
-            link.report.complete = confirmation(inout a, inout b, inout c, inout s, link.now);
+        match cycle.rule {
+            Option::Some(Rule::ConfirmWithAck) => {
+                link.report.complete = confirmation(inout a, inout b, inout c, inout s, link.now);
+            },
+            Option::Some(rule) => {
+                link.report
+                    .complete = violation(inout a, inout b, inout c, inout s, rule, link.now);
+            },
+            Option::None => {},
         }
         let mut got = ChunkSeq::new[u8]();
         let mut accepted = false;
