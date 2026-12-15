@@ -3111,6 +3111,9 @@ pub const FOLD_WRAP_SHR: u64 = 23;
 pub const FOLD_UNKNOWN: u64 = 24;
 const INTEGER_LITERAL_PREFIX: Str = "widen_";
 const CAST_FALLBACK_TARGET: Str = "i64";
+const WRAPPING_CAST_PREFIX: Str = "wrapping_";
+const CHECKED_CAST_PREFIX: Str = "narrow_";
+const SATURATING_CAST_PREFIX: Str = "saturating$";
 
 // A suffix fixes the kind of a parser-generated literal. Source casts
 // use the same operator with the original nonempty operand span.
@@ -5982,6 +5985,36 @@ fn region(inout l: L) -> u32 {
     mk5(inout l, HANDLER_EXPR_KIND, start, end, eff_node, none(), none(), body, clauses)
 }
 
+fn cast_operand(inout l: L, k: u8, lhs: u32) -> u32 {
+    bump(inout l);
+    // `Parser::binary`: an invalid target is skipped when it is a name and
+    // the cast falls back to `i64`.
+    let valid = is_cast_target_word(tword(in l, idx(in l, 0)), k == k_cast_widen());
+    l.buf.clear();
+    if k == k_cast_widen() {
+        l.buf.push_str(in INTEGER_LITERAL_PREFIX);
+    } else if k == k_cast_wrap() {
+        l.buf.push_str(in WRAPPING_CAST_PREFIX);
+    } else if k == k_cast_check() {
+        l.buf.push_str(in CHECKED_CAST_PREFIX);
+    } else {
+        l.buf.push_str(in SATURATING_CAST_PREFIX);
+    }
+    if valid {
+        let target_token = bump(inout l);
+        let target = tok_name(inout l, target_token);
+        push_name(inout l, target);
+    } else {
+        if at(in l, k_lower()) || at(in l, k_upper()) {
+            bump(inout l);
+        }
+        l.buf.push_str(in CAST_FALLBACK_TARGET);
+    }
+    let op = intern_buf(inout l);
+    let start = espan_start(in l, lhs);
+    mk(inout l, EX_UNARY, start, l.last, op, lhs, none())
+}
+
 const BIND_NONE: u8 = 0;
 const BIND_ASSIGNMENT: u8 = 1;
 const BIND_OR: u8 = 2;
@@ -6146,33 +6179,7 @@ fn binary(inout l: L, min: u8) -> u32 {
             break;
         }
         if step.cast {
-            bump(inout l);
-            // `Parser::binary`: an invalid target is skipped when it is a name and
-            // the cast falls back to `i64`.
-            let valid = is_cast_target_word(tword(in l, idx(in l, 0)), k == k_cast_widen());
-            l.buf.clear();
-            if k == k_cast_widen() {
-                l.buf.push_str(in "widen_");
-            } else if k == k_cast_wrap() {
-                l.buf.push_str(in "wrapping_");
-            } else if k == k_cast_check() {
-                l.buf.push_str(in "narrow_");
-            } else {
-                l.buf.push_str(in "saturating$");
-            }
-            if valid {
-                let target_token = bump(inout l);
-                let target = tok_name(inout l, target_token);
-                push_name(inout l, target);
-            } else {
-                if at(in l, k_lower()) || at(in l, k_upper()) {
-                    bump(inout l);
-                }
-                l.buf.push_str(in CAST_FALLBACK_TARGET);
-            }
-            let op = intern_buf(inout l);
-            let start = espan_start(in l, lhs);
-            lhs = mk(inout l, 10, start, l.last, op, lhs, none());
+            lhs = cast_operand(inout l, k, lhs);
             continue;
         }
         let operator_start = cur_start(in l);
@@ -7570,6 +7577,32 @@ test {
             && nested_operator(in "fn f() { x +% y +% z }", in "+%", in "+%", true)
             && nested_operator(in "fn f() { x +% (y +% z) }", in "+%", in "+%", false)
             && !nested_operator(in "fn f() { x +%= y }", in "+%", in "+%", true)
+    }
+
+    fn cast_spelling(in source: Str, in spelling: Str, valid: bool) -> bool {
+        let l = lower_source(in source);
+        if l.p.d.code.is_empty() != valid || l.desync != 0 {
+            return false;
+        }
+        for i in 0..l.ast.exprs.len() {
+            let node = expr_at(in l.ast, n32(i));
+            if node.kind == EX_UNARY {
+                let child = expr_at(in l.ast, node.b);
+                return l.ast.names.symbol_eq(symbol_from_id(node.a), in spelling)
+                    && node.start == child.start
+                    && node.end > child.end
+                    && node.c == none();
+            }
+        }
+        false
+    }
+
+    fn test_cast_operand() -> bool {
+        cast_spelling(in "fn f() { x :> u64 +% y }", in "widen_u64", true)
+            && cast_spelling(in "fn f() { x as% u8 }", in "wrapping_u8", true)
+            && cast_spelling(in "fn f() { x as? i32 }", in "narrow_i32", true)
+            && cast_spelling(in "fn f() { x as| u16 }", in "saturating$u16", true)
+            && cast_spelling(in "fn f() { x as% bad }", in "wrapping_i64", false)
     }
 
     fn test_binary_children() -> bool {

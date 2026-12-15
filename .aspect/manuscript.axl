@@ -174,7 +174,10 @@ _WIRE_FIELDS = [
 ]
 _WIRE_REJECTION = "REC_EXCEEDS"
 _WIRE_GATE_FIELDS = ["REQ_CODE", _OPERATION_COUNT, _OPERATION_BASE]
-_WIRE_GATE_TAGS = ["REQ_OK", "REC_SOURCE", "REC_FAULT", "REC_AUDIT"]
+_WIRE_SOURCE = "REC_SOURCE"
+_WIRE_FAULT = "REC_FAULT"
+_WIRE_AUDIT = "REC_AUDIT"
+_WIRE_GATE_TAGS = ["REQ_OK", _WIRE_SOURCE, _WIRE_FAULT, _WIRE_AUDIT]
 _WIRE_EDGE_TAGS = ["EDGE_CALL", "EDGE_HANDLER", "EDGE_UNRESOLVED"]
 _UNKNOWN_TAG = "REQ_UNKNOWN_CALLEE"
 _MISSING_NODE_TAG = "REQ_MISSING_NODE"
@@ -185,10 +188,8 @@ _USE_OP_TAG = "AUTH_OP_USE"
 _HANDLER_OP_TAG = "AUTH_OP_HANDLER"
 _INDIRECT_OP_TAG = "AUTH_OP_INDIRECT"
 _WIRE_OP_TAGS = [_USE_OP_TAG, _HANDLER_OP_TAG, _INDIRECT_OP_TAG]
-_WIRE_TAGS = [
-    "GRANT_EXACT", "GRANT_ANY_ARGUMENTS", "REC_MISSING_POLICY", "REC_MISSING_CEILING",
-    "REC_STAMP", _WIRE_REJECTION, "DENIAL_MACRO_EMITS",
-]
+_WIRE_STAMP_TAGS = ["REC_MISSING_POLICY", "REC_MISSING_CEILING", "REC_STAMP"]
+_WIRE_TAGS = ["GRANT_EXACT", "GRANT_ANY_ARGUMENTS"] + _WIRE_STAMP_TAGS + [_WIRE_REJECTION, "DENIAL_MACRO_EMITS"]
 _WIRE_MISSING = "GATE_NONE"
 _WIRE_SENTINEL = "u32::MAX as u64"
 _FORGE_LIB = _FORGE_CRATE + "vesper/src/lib.ves"
@@ -276,6 +277,7 @@ _HELPERS = {
         "packages/vesper-egraph/proofs/LookupStorage.lean",
         "packages/vesper-egraph/proofs/LookupEvents.lean",
         "packages/vesper-egraph/proofs/LookupProgress.lean",
+        "packages/vesper-egraph/proofs/LookupBinary.lean",
         "packages/vesper-egraph/proofs/ArenaChecked.lean",
         "packages/vesper-egraph/proofs/ArenaWindow.lean",
         "packages/vesper-egraph/proofs/ArenaBounds.lean",
@@ -1982,8 +1984,116 @@ _LOWER_REGIONS = [
     ("Z", "Y", [("Z3", ""), ("Z2", "Z3"), ("Z1", "Y Z3"), ("Z0", "Z1 Z2"), ("Z", "Z0")]),
 ]
 _LOWER_ENTRIES = {"Y": "sync", "Z": "ast_bump"}
-_ALL_INDEX_REGIONS = _INDEX_REGIONS + _FOLD_REGIONS + _TOKEN_REGIONS + _WORD_REGIONS + _CURSOR_REGIONS + _LOWER_REGIONS
-_ALL_INDEX_ENTRIES = _INDEX_ENTRIES | {"D": _FOLD_ENTRY, "T": _TOKEN_REG, "R": "word_slow", "W": "word_at", "B": "shebang_offset"} | _CURSOR_ENTRIES | _LOWER_ENTRIES
+_BINARY_IMPORTS = [
+    "negate", "lit_at", "postfix", "sugar_operator_at", "wrapping_place_at", "intern_text",
+    "expr", "option_fallback", "wrapping_update", "assignment", "note_inline_reference", "cast_operand",
+]
+_BINARY_RENAMES = {"kind": 3, "bump": 3, "idx": 4, "none": 6}
+_BINARY_ENTRY = "binary"
+_BINARY_TOTAL = [
+    "ast_none", "const$EX_NAME", "const$HI_I128_MIN", "cur_start", "k_bang", "k_suffixed_int",
+    "k_tilde", "mk", "negatable", "tok_name", "tstart",
+] + ["invoke_" + name for name in _BINARY_IMPORTS if name != "note_inline_reference"]
+
+def _binary_import(text, name):
+    parts = text.split("fn " + name + "(")
+    _require(len(parts) == 2, "Missing binary dependency " + name)
+    args, close, rest = parts[1].partition(")")
+    answer, arrow, _ = rest.partition("{")
+    _require(close and arrow and answer.strip() in ["", "-> u32", "-> Lit", "-> bool", "-> (u64, u64)"],
+             "Unexpected binary return type " + name)
+    ty = []
+    actual = []
+    for arg in args.split(","):
+        lhs, colon, row = arg.strip().partition(": ")
+        mode, space, param = lhs.rpartition(" ")
+        _require(colon and param and mode in ["", "in", "inout"] and row in ["u8", "u32", "u64", "bool", "L", "P", "Ast"],
+                 "Unexpected binary parameter in " + name)
+        ty.append(mode + space + row)
+        actual.append(mode + space + param)
+    result = answer.strip() or "-> Unit"
+    signature = "fn(" + ", ".join(ty) + ") " + result
+    wrapper = ("fn invoke_" + name + "(in reader: " + signature + ", " + args + ") " + result +
+               " { reader(" + ", ".join(actual) + ") }")
+    return struct(binding = "in " + name + ": " + signature, wrapper = wrapper)
+
+def _binary_parts(lower, ast, parse, kinds):
+    # Give the loop typed parameters for the operations outside this extraction.
+    # Each forwarding call is a total definition. Check both its type and its
+    # equation, and thread the identical imports through both recursive edges.
+    imports = {}
+    parts = []
+    binary = _checker_piece(lower, "fn binary(", "fn generated_binder(")
+    for key in _BINARY_IMPORTS:
+        module = ast if key == "lit_at" else parse if key in ["sugar_operator_at", "wrapping_place_at"] else lower
+        desc = _binary_import(module, key)
+        imports[key] = desc.binding
+        if key == "note_inline_reference":
+            continue
+        parts.append(desc.wrapper)
+        _require(binary.count(key + "(") == (2 if key == "negate" else 1), "Unexpected binary use of " + key)
+        binary = binary.replace(key + "(", "invoke_" + key + "(in " + key + ", ")
+    binary = _arena_bind(binary, "min: u8) -> u32", "min: u8, " + ", ".join(imports.values()) + ") -> u32")
+    actual = ", ".join(["in " + key for key in _BINARY_IMPORTS])
+    for threshold in ["24", "step.next_min"]:
+        target = "binary(inout l, " + threshold
+        binary = _arena_bind(binary, target + ")", target + ", " + actual + ")")
+    marker = "tok_name(inout l, oi)"
+    _require(binary.count(marker) == 2 and binary.count("mk(") == 5, "Unexpected binary name or node calls")
+    binary = binary.replace(marker, "tok_name(inout l, oi, in intern_text)")
+    lines = []
+    for line in binary.splitlines():
+        if "mk(" in line:
+            begin, close, rest = line.rpartition(")")
+            _require(close and rest in ["", ";"], "Unexpected binary constructor")
+            line = begin + ", in note_inline_reference)" + rest
+        lines.append(line)
+    binary = "\n".join(lines)
+    for name, expected in _BINARY_RENAMES.items():
+        _require(binary.count(name + "(") == expected, "Unexpected binary references to " + name)
+        binary = binary.replace(name + "(", "ast_" + name + "(")
+    token = _cursor_function(lower, "fn tok_name(")
+    make = _cursor_function(lower, "pub fn mk(")
+    parts.extend([
+        _checker_piece(ast, "pub const EX_NAME:", ""),
+        _checker_piece(lower, "const HI_I128_MIN:", ""),
+        _cursor_function(ast, "pub fn none(").replace("none(", "ast_none("),
+        _cursor_function(lower, "fn negatable("),
+        _cursor_function(lower, "fn tstart("),
+        _cursor_function(lower, "pub fn cur_start(").replace("idx(", "ast_idx("),
+        _arena_bind(token, "i: u64)", "i: u64, " + imports["intern_text"] + ")"),
+        _arena_bind(make, "c: u32)", "c: u32, " + imports["note_inline_reference"] + ")"),
+    ])
+    parts.extend([_cursor_function(kinds, "pub fn " + label + "(") for label in ["k_bang", "k_tilde", "k_suffixed_int"]])
+    parts.append(binary)
+    return parts
+
+_BINARY_REGIONS = [
+    ("M", "M M37 Z", [
+        ("M12", "M37"), ("M27", "M12"), ("M25", "M27"), ("M36", "M27"), ("M34", "M36"), ("M35", "M36"),
+        ("M33", "M34 M35"), ("M31", "M33"), ("M32", "M33"), ("M30", "M31 M32"), ("M28", "M30"),
+        ("M29", "M30"), ("M26", "M28 M29"), ("M24", "M25 M26"), ("M22", "M24"), ("M23", "M24"),
+        ("M21", "M22 M23"), ("M19", "M21"), ("M20", "M21"), ("M18", "M19 M20"), ("M16", "M18"),
+        ("M17", "M18"), ("M15", "M16 M17"), ("M13", "M15"), ("M14", "M15"), ("M10", "Z M M13 M14"),
+        ("M11", "M12"), ("M9", "M10 M11"), ("M7", "M9"), ("M8", "M9"), ("M6", "M7 M8"), ("M4", "M6"),
+        ("M5", "M6"), ("M3", "M4 M5"), ("M1", "M3"), ("M2", "M3"), ("M0", "M1 M2"), ("M", "M0"),
+    ]),
+    ("M37", "M37 M55 M56 Z", [
+        ("M38", ""), ("M42", "M38"), ("M46", "M37"), ("M53", "M56"), ("M54", "Z M55"), ("M52", "M53 M54"),
+        ("M50", "M52"), ("M51", "M52"), ("M48", "M50 M51"), ("M47", "M48"), ("M44", "M46 M47"),
+        ("M43", "M44"), ("M41", "M42 M43"), ("M39", "M41"), ("M40", "M41"), ("M37", "M39 M40"),
+    ]),
+    ("M55", "M M37", [
+        ("M67", "M37"), ("M65", "M67"), ("M70", "M67"), ("M68", "M70"), ("M73", "M70"), ("M71", "M73"),
+        ("M72", "M73"), ("M69", "M71 M72"), ("M66", "M68 M69"), ("M64", "M65 M66"), ("M62", "M64"),
+        ("M63", "M M64"), ("M55", "M62 M63"),
+    ]),
+    ("M56", "M55 M56 Z", [
+        ("M57", "M55"), ("M58", "M57"), ("M60", "Z M56"), ("M59", "M60"), ("M56", "M58 M59"),
+    ]),
+]
+_ALL_INDEX_REGIONS = _INDEX_REGIONS + _FOLD_REGIONS + _TOKEN_REGIONS + _WORD_REGIONS + _CURSOR_REGIONS + _LOWER_REGIONS + _BINARY_REGIONS
+_ALL_INDEX_ENTRIES = _INDEX_ENTRIES | {"D": _FOLD_ENTRY, "T": _TOKEN_REG, "R": "word_slow", "W": "word_at", "B": "shebang_offset"} | _CURSOR_ENTRIES | _LOWER_ENTRIES | {"M": _BINARY_ENTRY}
 
 def _lookup_label(key):
     entry = _ALL_INDEX_ENTRIES[key[0]]
@@ -2122,6 +2232,7 @@ def _cursor_parts(ctx, root, front, lex, kinds, lower, util):
     parts.append(_checker_piece(lower, "const BIND_NONE:", "fn binary("))
     parts.extend(_expression_parts(ctx, root, ast, lower))
     parts.extend(_lower_parts(ast, lower, generators, util, lex))
+    parts.extend(_binary_parts(lower, ast, parse, kinds))
     return parts
 
 def _lookup_input(ctx, root, artifacts):
@@ -2174,7 +2285,7 @@ def _lookup_input(ctx, root, artifacts):
     return source
 
 def _lookup_proof_report(report, executable):
-    totals = _FOLD_TOTAL + _TOKEN_TOTAL + _CURSOR_TOTAL + _LOWER_TOTAL + [_LOOKUP_RANGE, "empty_slots"]
+    totals = _FOLD_TOTAL + _TOKEN_TOTAL + _CURSOR_TOTAL + _LOWER_TOTAL + _BINARY_TOTAL + [_LOOKUP_RANGE, "empty_slots"]
     direct = [_ALL_INDEX_ENTRIES[key] for key in ["L", "I", "J", "K", "N", "F", "T", "B", "U", "Z"]]
     return _string_proof_report(report, executable, _LOOKUP_LOOPS, _ALL_INDEX_ENTRIES.values(), totals, direct)
 
@@ -2343,6 +2454,9 @@ def _lookup_module(executable, report):
     for bad in [
         executable.replace("def «" + _LOOKUP_IDS + "»", "def «other»"),
         executable.replace("(«" + _INSERT_ENTRIES["J"] + "» ", "(«other» "),
+        executable.replace("(«" + _lookup_label("M63") + "» ", "(«" + _lookup_label("M62") + "» "),
+        executable.replace("(«" + _lookup_label("M37") + "» ", "(«other» "),
+        executable.replace("(«" + _BINARY_ENTRY + "» ", "(«other» "),
         executable.replace("(«" + _lookup_label("D1") + "» ", "(«other» "),
         executable.replace("(«" + _INSERT_ENTRIES["G"] + "» ", "(«other» "),
         executable.replace("(«" + _lookup_label("G10") + "» ", "(«other» "),
@@ -2367,6 +2481,9 @@ def _lookup_module(executable, report):
         payload.replace("token_index: total", "token_index: partial"),
         payload.replace("binary_step: total", "binary_step: partial"),
         payload.replace("tokens_new: total", "tokens_new: partial"),
+        payload.replace(_BINARY_ENTRY + _ARENA_FUEL, "other"),
+        payload.replace("invoke_postfix: total", "invoke_postfix: partial"),
+        payload.replace("tok_name: total", "tok_name: partial"),
         payload.replace("ast_bump" + _ARENA_FUEL, "other"),
         payload.replace("sync" + _ARENA_FUEL, "other"),
         payload.replace("ast_idx: total", "ast_idx: partial"),
@@ -3627,7 +3744,76 @@ def _forge_layout_tests(host):
         error, _ = catch(_forge_gate_layout, host.replace(old, new))
         _require(error != None, "Accepted changed Forge gate packing " + old)
 
+_CURSOR_WORD = "c.next()"
+_CURSOR_INDEX = "c.index()"
+_CURSOR_WITNESS = "c.take(steps*PATH_STEP_WORDS)"
+_CURSOR_FAULT = "c.take(n)"
+_CURSOR_ARM = "=>"
+_CURSOR_INDENT = "            "
+
+def _forge_cursor(host):
+    # Compare each branch in isolation. Counts, operation indices, origin
+    # indices and authority indices consume words even when tags differ.
+    methods = _checker_piece(host, "impl<'w> Cursor<'w>", "/// `check_authority` on the port")
+    compact = methods.replace(" ", "").replace("\n", "")
+    for body in [
+        "{self.at+=1;self.words[self.at-1]}",
+        "{u(self.next())}",
+        "{self.at+=n;&self.words[self.at-n..self.at]}",
+        "{self.at>=self.words.len()}",
+    ]:
+        _require(compact.count(body) == 1, "Changed Forge cursor method " + body)
+    start = "    let mut c = Cursor { words: &out, at: 0 };"
+    walk = _checker_piece(host, start, "    if !violations.is_empty()")
+    head = start + "\n    while !c.done() {\n        match " + _CURSOR_WORD + " {"
+    _require(walk.startswith(head), "Changed Forge cursor entry")
+    expected = {name: [_CURSOR_INDEX] for name in _WIRE_STAMP_TAGS + [_WIRE_SOURCE]}
+    expected[_WIRE_FAULT] = [_CURSOR_INDEX, _CURSOR_INDEX, _CURSOR_FAULT]
+    expected[_WIRE_REJECTION] = [
+        _CURSOR_INDEX, _CURSOR_INDEX, _CURSOR_INDEX, _CURSOR_INDEX,
+        _CURSOR_WITNESS, _CURSOR_INDEX, _CURSOR_WORD, _CURSOR_INDEX,
+    ]
+    expected[_WIRE_AUDIT] = [_CURSOR_INDEX, _CURSOR_INDEX, _CURSOR_INDEX]
+    branches = {}
+    branch = None
+    for line in walk[len(head):].splitlines():
+        if line.startswith(_CURSOR_INDENT) and _CURSOR_ARM in line:
+            branch = line.strip().partition(_CURSOR_ARM)[0].strip()
+            _require(branch not in branches, "Duplicate Forge cursor arm " + branch)
+            branches[branch] = ""
+        if branch != None:
+            branches[branch] += line.replace(" ", "")
+    fallback = branches.pop("tag", "")
+    _require(fallback.startswith("tag=>unreachable!"), "Missing Forge cursor fallback")
+    _require(sorted(branches.keys()) == sorted(expected.keys()), "Changed Forge cursor tags")
+    for tag, body in branches.items():
+        stream = []
+        for call in body.split("c.")[1:]:
+            # Field reads on a local called rec are independent of the cursor.
+            if any([call.startswith(prefix) for prefix in ["next(", "index(", "take("]]):
+                stream.append("c." + call.partition(")")[0] + ")")
+        _require(stream == expected[tag], "Changed Forge cursor reads for " + tag)
+    for call in [
+        "t.graph.decode(" + _CURSOR_FAULT + ")",
+        "(0..denials).map(|_|",
+        "(0..n).map(|_|t.graph.auths[" + _CURSOR_INDEX + "].clone())",
+    ]:
+        _require(walk.replace(" ", "").replace("\n", "").count(call) == 1, "Changed Forge report loop " + call)
+
+def _forge_cursor_tests(host):
+    _forge_cursor(host)
+    for old, new in [
+        ("self.at += n;", "self.at += 1;"),
+        (_CURSOR_FAULT, "c.take(i)"),
+        ("steps * PATH_STEP_WORDS", "steps"),
+        ("0..denials", "0..steps"),
+        ("let kind = " + _CURSOR_WORD, "let kind = " + _CURSOR_INDEX),
+    ]:
+        error, _ = catch(_forge_cursor, host.replace(old, new))
+        _require(error != None, "Accepted changed Forge cursor " + old)
+
 def _forge_module(report, executable, host):
+    _forge_cursor_tests(host)
     _forge_layout_tests(host)
     _forge_host_tests(host)
     for bad in [
@@ -4348,6 +4534,7 @@ _WAL_MODEL_THEOREMS = ["Vesper.WalSafety.SingleSlot." + name for name in ["crc_c
 _FIELD_MOVES = "Vesper.MetatheoryUnified.FieldMoves."
 _LL_PROOFS = "Vesper.GrammarNonMalleability.LL."
 _GRAMMAR = _LL_PROOFS + "Certificate."
+_GRAMMAR_WIRE = _GRAMMAR + "Wire."
 _GRAMMAR_MODULE = "GrammarCertificate"
 _WORKER = "Vesper.FiberLease.Worker."
 _FISSION = "VesperProofs.Fission."
@@ -4436,6 +4623,17 @@ _SOLVER_DEPS = {
         _ARENA + "solver_outcome", _ARENA + "search_complete", _ARENA + "plan_decoded", _ARENA + "candidate_guard",
         _ARENA + "check_exact",
     ] + _solver_fuel([_PRODUCTION_PROPOSAL, _PRODUCTION_FUSE, _ARENA_SEARCH]),
+    _ARENA + "linked_candidate": [
+        _ARENA + "linkedPlan", _ARENA + "linked_dispatch", _ARENA + "dispatch_exact",
+        _ARENA + "candidate_guard", _ARENA + "check_exact",
+    ],
+    _ARENA + "generated_linked": [
+        _ARENA + "linked_candidate", _ARENA + "proposal_complete",
+    ] + _solver_fuel([_PRODUCTION_PROPOSAL]),
+    _ARENA + "closed_linked": [
+        _ARENA + "closed_sufficient", _ARENA + "nativePlan", _ARENA + "linked_candidate",
+        "allocator_dynamic_arm", "allocator_dynamic_x86",
+    ] + _solver_fuel([_CLOSED_PREFIX + _SPEC_PLANS, _SPEC_CHECKED, _PRODUCTION_PROPOSAL]),
     _ARENA + "traversal_budget": [
         _ARENA + "attempt_sufficient", _ARENA + "attempt_at", _ARENA + "proposal_complete", _ARENA + "bound_next",
         _ARENA + "bound_visit", _ARENA + "attempt_frame", _ARENA + "scan_result", _ARENA + "drive",
@@ -4899,6 +5097,56 @@ _LOOKUP_DEPS = {
         _LOOKUP_EMITTED + "ast_bump" + _ARENA_FUEL, _LOOKUP_EMITTED + _TOKEN_REG + _ARENA_FUEL,
         _LOOKUP_EMITTED + "ast_kind", _LOOKUP_EMITTED + "binary_step", _LOOKUP_EMITTED + "store_expr",
     ],
+    _INTER + "forwarding": [
+        _LOOKUP_EMITTED + "invoke_" + name for name in _BINARY_IMPORTS if name != "note_inline_reference"
+    ],
+    _INTER + "unroll_sync": [_INTER + "unroll", _INTER + "syncLoop", _OPEN_LOOKUP + "Y1"],
+    _INTER + "plain_entry": [
+        _INTER + "forwarding", _INTER + "Unprefixed", _OPEN_LOOKUP + "M",
+        _LOOKUP_EMITTED + _BINARY_ENTRY + _ARENA_FUEL, _LOOKUP_EMITTED + "invoke_postfix",
+    ],
+    _INTER + "iteration_end": [
+        _OPEN_LOOKUP + "M37", _LOOKUP_EMITTED + _lookup_label("M38") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + "binary_step",
+    ],
+    _INTER + "iteration_take": [
+        _OPEN_LOOKUP + "M37", _OPEN_LOOKUP + "M55", _OPEN_LOOKUP + "Z", _INTER + "emitNode",
+        _LOOKUP_EMITTED + "ast_bump" + _ARENA_FUEL, _LOOKUP_EMITTED + "tok_name",
+        _LOOKUP_EMITTED + "mk", _LOOKUP_EMITTED + "store_expr", _LOOKUP_EMITTED + "binary_step",
+        _LOOKUP_EMITTED + "espan_start", _LOOKUP_EMITTED + "espan_end",
+    ] + [_LOOKUP_EMITTED + _lookup_label(key) + _ARENA_FUEL for key in [
+        "M37", "M40", "M43", "M47", "M51", "M54", "M63", "M66", "M69", "M72",
+    ]] + [_LOOKUP_EMITTED + _lookup_label(key) + _ARENA_FUEL + "._f" for key in [
+        # Lean unfolds the other recursive wrappers to their mutual bodies.
+        "M41", "M44", "M48", "M52", "M55", "M64", "M73", "M70", "M67",
+    ]],
+    _INTER + "source_read": [
+        _INTER + "ReadsSource", _INTER + "registerSlice", _INTER + "SourceCall", _INTER + "Registers",
+        _OPEN_LOOKUP + "T", _LOOKUP_EMITTED + _TOKEN_REG + _ARENA_FUEL,
+        _LOOKUP_EMITTED + "tok_name", _LOOKUP_EMITTED + "token_name",
+    ],
+    _INTER + "start_loop": [_INTER + "plain_entry", _INTER + "LoopResult", _INTER + "EntryResult"],
+    _INTER + "primary_unique": [_INTER + "PrimaryOperand", _INTER + "DeterministicOperand"],
+    _INTER + "loop_agrees": [
+        _INTER + "unroll_sync", _INTER + "iteration_end", _INTER + "iteration_take", _INTER + "start_loop",
+        _INTER + "lower_site", _INTER + "enabled_exact", _INTER + "run_sound", _INTER + "emit_frame",
+    ],
+    _INTER + "binary_exact": [
+        _INTER + "BinaryResult", _INTER + "source_read", _INTER + "start_loop", _INTER + "loop_agrees",
+    ],
+    _INTER + "binary_unique": [_INTER + "BinaryResult", _INTER + "settles_unique"],
+    _INTER + "recorded_sound": [_INTER + "RecordedOperand", _INTER + "OperandSound", _INTER + "AtInput"],
+    _ARENA + "binary_trace": [
+        _INTER + "binary_exact", _INTER + "binary_unique", _INTER + "recorded_sound",
+        _INTER + "run_sound", _INTER + "parsed_tree", _ARENA + "lowered_operators",
+        _LOOKUP_EMITTED + _BINARY_ENTRY + _ARENA_FUEL, _OPEN_LOOKUP + "M",
+    ],
+    _ARENA + "binary_total": [
+        _INTER + "binary_exact", _INTER + "binary_unique", _INTER + "primary_unique", _ARENA + "lowering_total",
+        _INTER + "loop_agrees", _INTER + "source_read", _INTER + "iteration_take",
+        _LOOKUP_EMITTED + _BINARY_ENTRY + _ARENA_FUEL, _OPEN_LOOKUP + "M",
+        _LOOKUP_EMITTED + _LOOKUP_IDS + _ARENA_FUEL, _LOOKUP_EMITTED + _TOKEN_REG + _ARENA_FUEL,
+    ],
     _INTER + "visit_exact": [_INTER + "visit", _INTER + "Capacity"],
     _INTER + "visit_covers": [_INTER + "visit_exact"],
     _INTER + "preserve_slots": [],
@@ -5035,6 +5283,29 @@ _DEPENDENCIES = {
         _GRAMMAR + "execute_eq": [_GRAMMAR + "prefix_eq", _GRAMMAR + "execute", _LL_PROOFS + "parseTrace"],
         _GRAMMAR + "checked_execution": [_GRAMMAR + "execute_eq", _GRAMMAR + "checked_parser"],
         _GRAMMAR + "certified_execution": [_GRAMMAR + "checked_execution", _GRAMMAR + "certify", _GRAMMAR + "choose"],
+        _GRAMMAR + "execute_extend": [_GRAMMAR + "execute"],
+        _GRAMMAR + "short_derivation": [_GRAMMAR + "execute_extend", _GRAMMAR + "certified_execution"],
+        _GRAMMAR + "rejection_sound": [_GRAMMAR + "short_derivation", _GRAMMAR + "certified_execution"],
+        _GRAMMAR_WIRE + "symbols_roundtrip": [_GRAMMAR_WIRE + "symbol", _GRAMMAR_WIRE + "encodeSymbol"],
+        _GRAMMAR_WIRE + "indices_roundtrip": [_GRAMMAR_WIRE + "readIndices"],
+        _GRAMMAR_WIRE + "outcome_roundtrip": [_GRAMMAR_WIRE + "indices_roundtrip", _GRAMMAR_WIRE + "outcome", _GRAMMAR_WIRE + "readOutcome"],
+        _GRAMMAR_WIRE + "fields_roundtrip": [
+            _GRAMMAR_WIRE + "decode", _GRAMMAR_WIRE + "fields", _GRAMMAR_WIRE + "symbols_roundtrip", _GRAMMAR_WIRE + "outcome_roundtrip",
+        ],
+        _GRAMMAR_WIRE + "record_exact": [_GRAMMAR_WIRE + "fields_roundtrip", _GRAMMAR_WIRE + "splitFields", _GRAMMAR_WIRE + "encode"],
+        _GRAMMAR_WIRE + "read_iff": [_GRAMMAR_WIRE + "record_exact", _GRAMMAR_WIRE + "readRecord", _GRAMMAR_WIRE + "valid"],
+        _GRAMMAR_WIRE + "rows_iff": [_GRAMMAR_WIRE + "read_iff"],
+        _GRAMMAR_WIRE + "file_exact": [_GRAMMAR_WIRE + "rows_iff", _GRAMMAR_WIRE + "readRecords", _GRAMMAR_WIRE + "render"],
+        _GRAMMAR_WIRE + "same_outcome": [_GRAMMAR_WIRE + "outcome_roundtrip"],
+        _GRAMMAR_WIRE + "put_eq": [_GRAMMAR_WIRE + "put", _GRAMMAR + "choose"],
+        _GRAMMAR_WIRE + "add_choice": [_GRAMMAR_WIRE + "put_eq", _GRAMMAR_WIRE + "add"],
+        _GRAMMAR_WIRE + "add_rows": [_GRAMMAR_WIRE + "add", _GRAMMAR_WIRE + "asRule", _GRAMMAR_WIRE + "asCase"],
+        _GRAMMAR_WIRE + "add_facts": [_GRAMMAR_WIRE + "add", _GRAMMAR_WIRE + "facts"],
+        _GRAMMAR_WIRE + "loaded": [_GRAMMAR_WIRE + "load", _GRAMMAR_WIRE + "add_choice", _GRAMMAR_WIRE + "add_rows", _GRAMMAR_WIRE + "add_facts"],
+        _GRAMMAR_WIRE + "accepted": [
+            _GRAMMAR_WIRE + "file_exact", _GRAMMAR_WIRE + "loaded", _GRAMMAR_WIRE + "validates", _GRAMMAR_WIRE + "replayCase",
+            _GRAMMAR_WIRE + "same_outcome", _GRAMMAR + "decision_iff", _GRAMMAR + "certified_execution",
+        ],
     },
     "GrammarNonMalleability": {
         _LL_PROOFS + "verified_parser": [
@@ -7503,6 +7774,87 @@ _DEPENDENCIES = {
         _FORGE_PROOF + "note_edge": [_FORGE_PROOF + "numberEdges", _FORGE_PROOF + "TextEdge.messages"],
         _FORGE_PROOF + "note_node": [_FORGE_PROOF + "note_edge", _FORGE_PROOF + "numberNodes"],
         _FORGE_PROOF + "packed_notes": [_FORGE_PROOF + "note_node", _FORGE_PROOF + "NotesCover"],
+        _FORGE_PROOF + "advance_record": [_FORGE_PROOF + "word_present", _FORGE_PROOF + "recordHeader"],
+        _FORGE_PROOF + "fault_room": [_FORGE_PROOF + "step_count"],
+        _FORGE_PROOF + "read_pairs": [_FORGE_PROOF + "readPairs"],
+        _FORGE_PROOF + "read_record": [
+            _FORGE_PROOF + "read_pairs",
+            _FORGE_PROOF + "readGateRecord",
+            _FORGE_PROOF + "GateRecord.pack",
+        ],
+        _FORGE_PROOF + "read_positive": [_FORGE_PROOF + "GateRecord.pack"],
+        _FORGE_PROOF + "read_more": [
+            _FORGE_PROOF + "read_record",
+            _FORGE_PROOF + "read_positive",
+            _FORGE_PROOF + "readGate",
+        ],
+        _FORGE_PROOF + "delta_none": [_FORGE_PROOF + "GateDelta"],
+        _FORGE_PROOF + "delta_single": [_FORGE_PROOF + "GateDelta"],
+        _FORGE_PROOF + "delta_then": [_FORGE_PROOF + "GateDelta"],
+        _FORGE_PROOF + "read_delta": [_FORGE_PROOF + "read_positive", _FORGE_PROOF + "read_more"],
+        _FORGE_PROOF + "delta_stamps": [
+            _FORGE_PROOF + "delta_none",
+            _FORGE_PROOF + "delta_single",
+            _FORGE_PROOF + "delta_then",
+        ],
+        _FORGE_PROOF + "fault_size": [_FORGE_PROOF + "fault_room"],
+        _FORGE_PROOF + "delta_fault": [_FORGE_PROOF + "delta_single", _FORGE_PROOF + "fault_size"],
+        _FORGE_PROOF + "offset_witness": [_FORGE_PROOF + "word_present", _FORGE_PROOF + "advance_record"],
+        _FORGE_PROOF + "ordered_witness": [_FORGE_PROOF + "emitted_order", _FORGE_PROOF + "offset_witness"],
+        _FORGE_PROOF + "delta_record": [
+            _FORGE_PROOF + "recorded_path",
+            _FORGE_PROOF + "pair_bound",
+            _FORGE_PROOF + "emitted_rejection",
+            _FORGE_PROOF + "delta_none",
+            _FORGE_PROOF + "delta_single",
+        ],
+        _FORGE_PROOF + "delta_records": [
+            _FORGE_PROOF + "index_next",
+            _FORGE_PROOF + "word_present",
+            _FORGE_PROOF + "delta_then",
+            _FORGE_PROOF + "delta_record",
+        ],
+        _FORGE_PROOF + "delta_origins": [
+            _FORGE_PROOF + "index_next",
+            _FORGE_PROOF + "word_present",
+            _FORGE_PROOF + "delta_none",
+            _FORGE_PROOF + "delta_records",
+        ],
+        _FORGE_PROOF + "delta_check": [
+            _FORGE_PROOF + "emitted_order",
+            _FORGE_PROOF + "order_coverage",
+            _FORGE_PROOF + "emitted_keys",
+            _FORGE_PROOF + "operation_permission",
+            _FORGE_PROOF + "delta_single",
+            _FORGE_PROOF + "delta_then",
+            _FORGE_PROOF + "ordered_witness",
+            _FORGE_PROOF + "delta_origins",
+        ],
+        _FORGE_PROOF + "delta_operations": [
+            _FORGE_PROOF + "operation_branch",
+            _FORGE_PROOF + "row_outcome",
+            _FORGE_PROOF + "delta_none",
+            _FORGE_PROOF + "delta_single",
+            _FORGE_PROOF + "delta_then",
+            _FORGE_PROOF + "delta_fault",
+            _FORGE_PROOF + "delta_check",
+        ],
+        _FORGE_PROOF + "host_report": [
+            _FORGE_PROOF + "gate_directory",
+            _FORGE_PROOF + "gate_segments",
+            _FORGE_PROOF + "packed_operations",
+            _FORGE_PROOF + "packed_expansions",
+            _FORGE_PROOF + "packed_request",
+            _FORGE_PROOF + "host_coverage",
+            _FORGE_PROOF + "host_request",
+            _FORGE_PROOF + "host_gate",
+            _FORGE_PROOF + "delta_then",
+            _FORGE_PROOF + "read_delta",
+            _FORGE_PROOF + "delta_stamps",
+            _FORGE_PROOF + "delta_operations",
+            _FORGE_PROOF + "readGate",
+        ],
+        _FORGE_PROOF + "report_faults": [_FORGE_PROOF + "fault_read", _FORGE_PROOF + "GateRecord.validFor"],
     },
 }
 

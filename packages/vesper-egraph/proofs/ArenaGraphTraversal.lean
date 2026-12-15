@@ -132,3 +132,50 @@ theorem closed_sufficient (a : Ast) (codes : Array UInt64) {capacity : UInt64} {
     exact ⟨rfl, rfl⟩
 
 end Vesper.ArenaCorrespondence
+
+namespace Vesper.ArenaCorrespondence
+open TableEquations
+open _root_.Lookup.Vesper.InternerProof
+
+-- Retain the outer failure channel for malformed returns and machine faults.
+-- The two scope words remain in the caller, outside the four-word leaf ABI.
+def linkedPlan (caller : Caller) (r : ArenaRequest) : Option (Option ArenaBump) :=
+  (callLinked r.cursor r.bytes r.limit r.alignment caller).map fun result =>
+    result.map fun (address, next, work) => ArenaBump.mk r.handler r.token address next work
+
+theorem linked_candidate (caller : Caller) (r : ArenaRequest) :
+    linkedPlan caller r = some (checked_candidate r) := by
+  rw [linkedPlan, linked_dispatch, dispatch_exact, candidate_guard]
+  split
+  · rename_i ok
+    obtain ⟨_, handler, token, _⟩ := (check_exact _ _).mp ok
+    simp only [Option.map_some, ← handler, ← token]
+  · rfl
+
+theorem generated_linked (caller : Caller) (r : ArenaRequest) (depth : Nat)
+    (enough : proposalDepth ≤ depth) :
+    «production_proposal$fuel» (m := Option) depth .Search r = linkedPlan caller r := by
+  obtain ⟨n, rfl⟩ : ∃ n, depth = n + searchDepth + 7 :=
+    ⟨depth - proposalDepth, by unfold proposalDepth at *; omega⟩
+  exact (proposal_complete n r).trans (linked_candidate caller r).symm
+
+def nativePlan (choose : ArenaRequest → Caller) (r : ArenaRequest) : Option ArenaBump :=
+  (linkedPlan (choose r) r).get (by rw [linked_candidate]; rfl)
+
+theorem closed_linked (a : Ast) (codes : Array UInt64) {capacity : UInt64}
+    {initial : Lookup.Vesper.Interner} {history : List String}
+    (start : Initializes capacity initial) (added : Added initial history (lookupTable a.names)) :
+    ∃ need result, ∀ n ≥ need, ∀ choose,
+      «closed_specialize_tail_arenas$fuel» (m := Option) n a codes = some result ∧
+      «specialize_checked$fuel» (m := Option) (n-1) a codes (lookupFrom emptyBase (n-2))
+        (nativePlan choose) = some result := by
+  obtain ⟨need, result, stable⟩ := closed_sufficient a codes start added
+  refine ⟨need, result, ?_⟩
+  intro n enough choose
+  have same : nativePlan choose = checked_candidate := by
+    funext r
+    simp only [nativePlan, linked_candidate, Option.get_some]
+  rw [same]
+  exact stable n enough
+
+end Vesper.ArenaCorrespondence

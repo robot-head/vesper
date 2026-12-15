@@ -1,6 +1,7 @@
 import GrammarNonMalleability
 import Std.Data.HashSet
 import Std.Data.HashMap
+import Std.Data.String.ToNat
 
 /-! Check finite FIRST, FOLLOW and decision rows independently of the
 number or order of fixed-point sweeps. The certificate may overapproximate
@@ -330,3 +331,465 @@ theorem certified_execution [Hashable N] {table : Decisions T N}
 
 end Certificate
 end Vesper.GrammarNonMalleability.LL
+
+namespace Vesper.GrammarNonMalleability.LL.Certificate
+
+variable {T N : Type} [DecidableEq T]
+
+theorem execute_extend (g : Grammar T N) (k : Nat) (pick : Selector T N) (fuel more : Nat)
+    (stack : Array (Symbol T N)) (input : List T) (trace : Array Nat)
+    (done : execute g k pick fuel stack input trace ≠ .error .exhausted) :
+    execute g k pick (fuel + more) stack input trace = execute g k pick fuel stack input trace := by
+  induction fuel generalizing stack input trace with
+  | zero =>
+    rw [execute] at done
+    rw [execute]
+    conv => rhs; rw [execute]
+    cases hstack : stack.back? <;> simp_all
+  | succ n ih =>
+    rw [execute] at done
+    rw [Nat.succ_add, execute]
+    conv => rhs; rw [execute]
+    cases hs : stack.back? with
+    | none => rfl
+    | some sym =>
+      simp only [hs] at done
+      cases sym with
+      | terminal t =>
+        cases input with
+        | nil => rfl
+        | cons a rest =>
+          by_cases hit : t = a
+          · simp only [hit, ↓reduceIte] at done ⊢
+            exact ih _ _ _ done
+          · simp [hit]
+      | ref name =>
+        simp only at done ⊢
+        cases choice : pick name (lookahead k g.eof input) with
+        | none => rfl
+        | some i =>
+          simp only [choice] at done
+          simp only
+          cases rule : (g.rules name)[i]? with
+          | none => rfl
+          | some rhs =>
+            simp only [rule] at done
+            exact ih _ _ _ done
+
+variable [Hashable T] [DecidableEq N] [Hashable N]
+variable {start : N} {eof : T} {rows : List (Row T N)} {k : Nat}
+variable {f h : Facts T N} {table : Decisions T N}
+
+theorem short_derivation (ok : certify start eof rows k f h table)
+    {fuel : Nat} {input : List T} {trace : List Nat}
+    (d : Derives (fromRows start eof rows) [.ref start] input trace)
+    (short : fuel < input.length + trace.length) :
+    execute (fromRows start eof rows) k (choose table) fuel #[.ref start] input #[] = .error .exhausted := by
+  apply Classical.byContradiction
+  intro done
+  let more := input.length + trace.length
+  have result := (certified_execution ok (fuel + more) input trace).mpr ⟨d, by unfold more; omega⟩
+  rw [execute_extend _ _ _ _ _ _ _ _ done] at result
+  exact (Nat.not_le.mpr short) ((certified_execution ok fuel input trace).mp result).2
+
+theorem rejection_sound (ok : certify start eof rows k f h table)
+    {fuel : Nat} {input : List T}
+    (bad : execute (fromRows start eof rows) k (choose table) fuel #[.ref start] input #[] =
+      .error .rejected) : ∀ trace, ¬ Derives (fromRows start eof rows) [.ref start] input trace := by
+  intro trace d
+  by_cases short : fuel < input.length + trace.length
+  · rw [short_derivation ok d short] at bad
+    simp at bad
+  have good := (certified_execution ok fuel input trace).mpr ⟨d, by omega⟩
+  rw [bad] at good
+  contradiction
+
+end Vesper.GrammarNonMalleability.LL.Certificate
+
+/-! Tab-separated Rust grammar certificates. A terminal and a reference
+can share a spelling. Successful empty traces, exhaustion and rejection
+are separate cases. Records retain their order and all row indices. -/
+
+namespace Vesper.GrammarNonMalleability.LL.Certificate.Wire
+
+@[match_pattern] def headerTag : String := "grammar"
+@[match_pattern] def ruleTag : String := "rule"
+@[match_pattern] def firstTag : String := "first"
+@[match_pattern] def followTag : String := "follow"
+@[match_pattern] def pickTag : String := "pick"
+@[match_pattern] def traceTag : String := "trace"
+@[match_pattern] def exhaustedTag : String := "exhausted"
+@[match_pattern] def rejectedTag : String := "rejected"
+def separator : Char := '\t'
+def indexSeparator : Char := ','
+def terminalTag : Char := 't'
+def referenceTag : Char := 'n'
+
+def symbol : String → Option (Symbol String String)
+  | text => match text.toList with
+    | ch :: value =>
+      if ch = terminalTag then some (.terminal (String.ofList value))
+      else if ch = referenceTag then some (.ref (String.ofList value))
+      else none
+    | [] => none
+
+def encodeSymbol : Symbol String String → String
+  | .terminal text => String.ofList (terminalTag :: text.toList)
+  | .ref text => String.ofList (referenceTag :: text.toList)
+
+theorem symbols_roundtrip (xs : List (Symbol String String)) :
+    (xs.map encodeSymbol).mapM symbol = some xs := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih => cases x <;> simp [encodeSymbol, symbol, List.mapM_cons, ih, terminalTag, referenceTag] <;> decide
+
+def outcome : Except TraceError (Array Nat) → String
+  | .error .exhausted => exhaustedTag
+  | .error .rejected => rejectedTag
+  | .ok trace => String.intercalate (String.singleton indexSeparator) (trace.toList.map toString)
+
+def readIndices (s : String) := ((s.split indexSeparator).toList.map (·.copy)).mapM String.toNat?
+
+def readOutcome (s : String) : Option (Except TraceError (Array Nat)) :=
+  if s = "" then some (.ok #[])
+  else match readIndices s with
+  | some indices => some (.ok indices.toArray)
+  | none => match s with
+    | exhaustedTag => some (.error .exhausted)
+    | rejectedTag => some (.error .rejected)
+    | _ => none
+
+theorem indices_roundtrip (xs : List Nat) (nonempty : xs ≠ []) :
+    readIndices (String.intercalate (String.singleton indexSeparator) (xs.map toString)) = some xs := by
+  have good : ∀ s ∈ xs.map toString, indexSeparator ∉ s.toList := by
+    intro s mem comma
+    obtain ⟨i, _, rfl⟩ := List.mem_map.mp mem
+    rw [Nat.toString_eq_repr] at comma
+    have digit := (String.isNat_iff.mp (Nat.isNat_repr i)).2.1 _ comma
+    exact (by decide : ¬(indexSeparator.isDigit = true ∨ indexSeparator = '_')) digit
+  rw [readIndices, String.toList_split_intercalate good, ite_eq_right (by simpa using nonempty)]
+  clear good nonempty
+  induction xs with
+  | nil => rfl
+  | cons x xs ih => simp [List.mapM_cons, ih, Nat.toString_eq_repr]
+
+theorem outcome_roundtrip (x : Except TraceError (Array Nat)) :
+    readOutcome (outcome x) = some x := by
+  cases x with
+  | error e =>
+    cases e <;> unfold readOutcome readIndices <;> rw [String.toList_split_char] <;> cbv
+  | ok xs =>
+    by_cases empty : xs.toList = []
+    · have : xs = #[] := by simpa using congrArg List.toArray empty
+      rw [this]
+      rfl
+    have parsed : readIndices (outcome (.ok xs)) = some xs.toList := indices_roundtrip _ empty
+    have nonempty : outcome (.ok xs) ≠ "" := by
+      intro eq
+      rw [eq, show readIndices "" = none by rw [readIndices, String.toList_split_char]; cbv] at parsed
+      contradiction
+    unfold readOutcome
+    rw [ite_eq_right nonempty, parsed]
+
+inductive Record where
+  | header (depth : Nat) (start eof : String)
+  | rule (name : String) (rhs : List (Symbol String String))
+  | first (name : String) (word : List String)
+  | follow (name : String) (word : List String)
+  | pick (name : String) (index : Nat) (word : List String)
+  | trace (fuel : Nat) (expected : Except TraceError (Array Nat)) (tokens : List String)
+
+def fields : Record → List String
+  | .header depth start eof => [headerTag, toString depth, start, eof]
+  | .rule name rhs => ruleTag :: name :: rhs.map encodeSymbol
+  | .first name word => firstTag :: name :: word
+  | .follow name word => followTag :: name :: word
+  | .pick name index word => pickTag :: name :: toString index :: word
+  | .trace fuel expected tokens => traceTag :: toString fuel :: outcome expected :: tokens
+
+def decode : List String → Option Record
+  | [headerTag, depth, start, eof] => depth.toNat?.map (fun n => .header n start eof)
+  | ruleTag :: name :: cols => (cols.mapM symbol).map (.rule name)
+  | firstTag :: name :: word => some (.first name word)
+  | followTag :: name :: word => some (.follow name word)
+  | pickTag :: name :: index :: word => index.toNat?.map (fun n => .pick name n word)
+  | traceTag :: fuel :: expected :: tokens => do
+    return .trace (← fuel.toNat?) (← readOutcome expected) tokens
+  | _ => none
+
+theorem fields_roundtrip (r : Record) : decode (fields r) = some r := by
+  cases r <;> simp only [fields, decode, symbols_roundtrip, Nat.toString_eq_repr, Nat.toNat?_repr, Option.map_some,
+    outcome_roundtrip, Option.bind_eq_bind, Option.bind_some,
+    headerTag, ruleTag, firstTag, followTag, pickTag, traceTag] <;> rfl
+
+def splitFields (s : String) := (s.split separator).toList.map (·.copy)
+def encode (r : Record) := String.intercalate (String.singleton separator) (fields r)
+
+theorem record_exact (r : Record) (valid : ∀ s ∈ fields r, separator ∉ s.toList) :
+    decode (splitFields (encode r)) = some r := by
+  have nonempty : fields r ≠ [] := by cases r <;> simp [fields]
+  rw [splitFields, encode, String.toList_split_intercalate valid, ite_eq_right nonempty, fields_roundtrip]
+
+def newline : Char := '\n'
+def carriage : Char := '\r'
+
+def valid (r : Record) : Bool :=
+  (fields r).all (fun s => !s.toList.contains separator) &&
+    !(encode r).toList.contains newline && !(encode r).toList.contains carriage
+
+def readRecord (s : String) : Option Record := do
+  let r ← decode (splitFields s)
+  if valid r && encode r == s then some r else none
+
+theorem read_iff (s : String) (r : Record) :
+    readRecord s = some r ↔ valid r ∧ encode r = s := by
+  constructor
+  · unfold readRecord
+    simp only [Option.bind_eq_bind, Option.bind_eq_some_iff]
+    rintro ⟨x, _, ok⟩
+    split at ok
+    · rename_i h
+      obtain rfl := Option.some.inj ok
+      simpa using h
+    · contradiction
+  · rintro ⟨ok, rfl⟩
+    have clean : ∀ s ∈ fields r, separator ∉ s.toList := by
+      unfold valid at ok
+      simpa using (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).1).1
+    simp [readRecord, record_exact r clean, ok]
+
+def render (rs : List Record) :=
+  String.intercalate (String.singleton newline) (rs.map encode ++ [""])
+
+def readRecords (s : String) : Option (List Record) := do
+  let lines := (s.split newline).toList.map (·.copy)
+  let rs ← lines.dropLast.mapM readRecord
+  if render rs == s then some rs else none
+
+theorem rows_iff (rs : List Record) (lines : List String) :
+    lines.mapM readRecord = some rs ↔ (∀ r ∈ rs, valid r) ∧ rs.map encode = lines := by
+  induction lines generalizing rs with
+  | nil =>
+    cases rs <;> simp
+  | cons hd tl ih =>
+    simp only [List.mapM_cons, Option.bind_eq_bind, Option.bind_eq_some_iff, read_iff, ih, Option.pure_def,
+      Option.some.injEq]
+    cases rs <;> simp <;> grind
+
+theorem file_exact (s : String) (rs : List Record) :
+    readRecords s = some rs ↔ (∀ r ∈ rs, valid r) ∧ render rs = s := by
+  constructor
+  · unfold readRecords
+    simp only [Option.bind_eq_bind, Option.bind_eq_some_iff, rows_iff]
+    rintro ⟨x, ⟨ok, _⟩, accepted⟩
+    split at accepted
+    · rename_i h
+      obtain rfl := Option.some.inj accepted
+      exact ⟨ok, beq_iff_eq.mp h⟩
+    · contradiction
+  · rintro ⟨ok, rfl⟩
+    have clean : ∀ s ∈ rs.map encode ++ [""], newline ∉ s.toList := by
+      simp only [List.mem_append, List.mem_map, List.mem_singleton]
+      rintro s (⟨r, mem, rfl⟩ | rfl)
+      · have h := ok r mem
+        unfold valid at h
+        simpa using (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp h).1).2
+      · simp
+    have read := (rows_iff rs (rs.map encode)).mpr ⟨ok, rfl⟩
+    unfold readRecords render
+    rw [String.toList_split_intercalate clean]
+    simp [read]
+
+theorem same_outcome (a b : Except TraceError (Array Nat)) : outcome a = outcome b ↔ a = b := by
+  constructor
+  · intro eq
+    exact Option.some.inj ((outcome_roundtrip a).symm.trans ((congrArg readOutcome eq).trans (outcome_roundtrip b)))
+  · exact congrArg outcome
+
+abbrev Index := Std.HashMap String (Words String)
+abbrev Case := Nat × Except TraceError (Array Nat) × List String
+
+structure Data where
+  rows : Array (Row String String) := #[]
+  first : Index := {}
+  follow : Index := {}
+  decisions : Decisions String String := {}
+  count : Nat := 0
+  cases : Array Case := #[]
+
+def put (table : Decisions String String) (name : String) (word : List String) (i : Nat) :=
+  table.alter name fun previous => some ((previous.getD {}).insert word i)
+
+def add (d : Data) : Record → Option Data
+  | .header .. => none
+  | .rule name rhs => some { d with rows := d.rows.push (name, rhs) }
+  | .first name word => some { d with first := d.first.insert name (word :: d.first.getD name []) }
+  | .follow name word => some { d with follow := d.follow.insert name (word :: d.follow.getD name []) }
+  | .pick name i word =>
+    if (choose d.decisions name word).isSome then none
+    else some { d with decisions := put d.decisions name word i, count := d.count + 1 }
+  | .trace fuel expected tokens => some { d with cases := d.cases.push (fuel, expected, tokens) }
+
+def load : List Record → Data → Option Data
+  | [], d => some d
+  | x :: xs, d => match add d x with
+    | none => none
+    | some next => load xs next
+
+theorem put_eq (table : Decisions String String) (n : String) (w : List String) (i : Nat)
+    (name : String) (word : List String) :
+    choose (put table n w i) name word =
+      if n = name ∧ w = word then some i else choose table name word := by
+  by_cases label : n = name
+  · subst name
+    by_cases key : w = word
+    · subst word
+      simp [choose, put]
+    · cases h : table[n]? <;> simp [choose, put, key, h, Std.HashMap.getElem?_insert]
+  · simp [choose, put, label, Std.HashMap.getElem?_alter]
+
+theorem add_choice {d e : Data} {r : Record} (ok : add d r = some e) (name : String)
+    (word : List String) (i : Nat) :
+    choose e.decisions name word = some i ↔
+      r = .pick name i word ∨ choose d.decisions name word = some i := by
+  cases r with
+  | header => contradiction
+  | pick n j w =>
+    simp only [add] at ok
+    split at ok
+    · contradiction
+    · rename_i free
+      obtain rfl := Option.some.inj ok
+      simp only [put_eq, Record.pick.injEq]
+      split
+      · rename_i same
+        obtain ⟨rfl, rfl⟩ := same
+        simp at free
+        simp [free]
+      · grind
+  | _ =>
+    simp only [add, Option.some.injEq] at ok
+    subst e
+    simp
+
+def asRule : Record → Option (Row String String)
+  | .rule n rhs => some (n, rhs)
+  | _ => none
+
+def asCase : Record → Option Case
+  | .trace fuel expected tokens => some (fuel, expected, tokens)
+  | _ => none
+
+def facts (index : Index) : Facts String String := fun name => index.getD name []
+
+theorem add_rows {d e : Data} {r : Record} (ok : add d r = some e) :
+    e.rows.toList = d.rows.toList ++ (asRule r).toList ∧
+    e.cases.toList = d.cases.toList ++ (asCase r).toList := by
+  cases r <;> simp only [add] at ok
+  all_goals try split at ok
+  all_goals first | contradiction | obtain rfl := Option.some.inj ok; simp [asRule, asCase]
+
+theorem add_facts {d e : Data} {r : Record} (ok : add d r = some e) (n : String)
+    (w : List String) :
+    (w ∈ facts e.first n ↔ r = .first n w ∨ w ∈ facts d.first n) ∧
+    (w ∈ facts e.follow n ↔ r = .follow n w ∨ w ∈ facts d.follow n) := by
+  have inserted (index : Index) (name : String) (word : List String) :
+      w ∈ facts (index.insert name (word :: index.getD name [])) n ↔
+        name = n ∧ word = w ∨ w ∈ facts index n := by
+    by_cases same : name = n
+    · subst name
+      simp [facts, eq_comm]
+    · simp [facts, same, Std.HashMap.getD_eq_getD_getElem?, Std.HashMap.getElem?_insert]
+  cases r <;> simp only [add] at ok
+  all_goals try split at ok
+  all_goals first | contradiction | obtain rfl := Option.some.inj ok; simp [inserted]
+
+theorem loaded {d e : Data} {rs : List Record} (ok : load rs d = some e) :
+    e.rows.toList = d.rows.toList ++ rs.filterMap asRule ∧
+    e.cases.toList = d.cases.toList ++ rs.filterMap asCase ∧
+    ∀ n w,
+      (w ∈ facts e.first n ↔ .first n w ∈ rs ∨ w ∈ facts d.first n) ∧
+      (w ∈ facts e.follow n ↔ .follow n w ∈ rs ∨ w ∈ facts d.follow n) ∧
+      ∀ i, choose e.decisions n w = some i ↔ .pick n i w ∈ rs ∨ choose d.decisions n w = some i := by
+  induction rs generalizing d with
+  | nil =>
+    simp only [load, Option.some.injEq] at ok
+    subst e
+    simp
+  | cons r rs ih =>
+    cases step : add d r with
+    | none => simp [load, step] at ok
+    | some next =>
+      simp only [load, step] at ok
+      obtain ⟨rows, casesEq, table⟩ := ih ok
+      obtain ⟨first, second⟩ := add_rows step
+      refine ⟨?_, ?_, ?_⟩
+      · cases choice : asRule r <;> simp [rows, first, choice]
+      · cases choice : asCase r <;> simp [casesEq, second, choice]
+      intro n w
+      obtain ⟨a, b, c⟩ := table n w
+      obtain ⟨i, j⟩ := add_facts step n w
+      simp only [a, b, i, j, c, add_choice step, List.mem_cons]
+      grind
+
+def replayCase (start eof : String) (k : Nat) (d : Data) (test : Case) : Bool :=
+  let g := fromRows start eof d.rows.toList
+  let result := execute g k (choose d.decisions) test.1 #[.ref start] test.2.2 #[]
+  outcome result == outcome test.2.1
+
+def validates (start eof : String) (k : Nat) (d : Data) : Bool :=
+  certify start eof d.rows.toList k (facts d.first) (facts d.follow) d.decisions &&
+    d.cases.all (replayCase start eof k d)
+
+/-- The same fields parsed by the replay command give the checker its
+rules in production order. Decision entries denote exactly the predicted
+words. The trace property covers every input and budget, including words
+absent from the differential test rows. -/
+theorem accepted {text start eof : String} {k : Nat} {body : List Record} {d : Data}
+    (read : readRecords text = some (.header k start eof :: body))
+    (ok : load body {} = some d) (checked : validates start eof k d) :
+    let g := fromRows start eof (body.filterMap asRule)
+    render (.header k start eof :: body) = text ∧
+    d.rows.toList = body.filterMap asRule ∧
+    (∀ n w,
+      (w ∈ facts d.first n ↔ .first n w ∈ body) ∧
+      (w ∈ facts d.follow n ↔ .follow n w ∈ body) ∧
+      ∀ i, .pick n i w ∈ body ↔ ∃ rhs, (g.rules n)[i]? = some rhs ∧
+        predict k (denotes (facts d.first)) (denotes (facts d.follow)) n rhs w) ∧
+    (∀ fuel expected input, .trace fuel expected input ∈ body →
+      execute g k (choose d.decisions) fuel #[.ref start] input #[] = expected) ∧
+    (∀ fuel input trace,
+      (execute g k (choose d.decisions) fuel #[.ref start] input #[]).toOption = some trace.toArray ↔
+        Derives g [.ref start] input trace ∧ input.length + trace.length ≤ fuel) := by
+  intro g
+  obtain ⟨rows, casesEq, table⟩ := loaded ok
+  change d.rows.toList = [] ++ body.filterMap asRule at rows
+  rw [List.nil_append] at rows
+  obtain ⟨cert, tests⟩ := Bool.and_eq_true_iff.mp checked
+  refine ⟨((file_exact ..).mp read).2, rows, ?_, ?_, ?_⟩
+  · intro n w
+    obtain ⟨a, b, choices⟩ := table n w
+    refine ⟨?_, ?_, ?_⟩
+    · simpa [facts] using a
+    · simpa [facts] using b
+    intro i
+    have choice : choose d.decisions n w = some i ↔ .pick n i w ∈ body := by
+      simpa [choose] using choices i
+    unfold g
+    rw [← rows, ← choice, decision_iff cert]
+  · intro fuel expected input mem
+    have hit : (fuel, expected, input) ∈ d.cases := by
+      rw [← Array.mem_toList_iff, casesEq]
+      exact List.mem_append_right _ (List.mem_filterMap.mpr ⟨_, mem, rfl⟩)
+    obtain ⟨index, lt, eq⟩ := Array.mem_iff_getElem.mp hit
+    have tested := Array.all_eq_true.mp tests index lt
+    rw [eq] at tested
+    have same := beq_iff_eq.mp tested
+    unfold g
+    rw [← rows]
+    exact (same_outcome ..).mp same
+  · unfold g
+    rw [← rows]
+    exact certified_execution cert
+
+end Vesper.GrammarNonMalleability.LL.Certificate.Wire
