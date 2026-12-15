@@ -3,12 +3,17 @@
 use super::tx::{valid_layout, transmit, Backends, QueueKind, NO_HINT, QueueCursor, initial_cursor};
 use super::packed::packed_hint;
 use super::disk::{disk_new, activate, SERIAL};
-use super::nic::{nic_new, nic_activate, nic_reset, pending};
+use super::nic::{
+    nic_new, nic_activate, nic_reset, pending, NetworkOptions, default_network, valid_network,
+    QUEUES_PER_PAIR, network_pair
+};
 use super::socket::{socket_new, socket_activate, socket_reset, socket_pending};
 use @vesper/aether-block::{
     BlkStats, blk_stats, BLK_ID_BYTES, BLK_F_RO, BLK_MAX_QUEUES, BLK_QUEUE_SIZE, BLK_F_MQ
 };
-use @vesper/aether-net::{NetStats, net_stats};
+use @vesper/aether-net::{
+    NetStats, net_stats, net_queue, NET_Q_CTRL, NET_Q_TX, NET_Q_RX, NET_QUEUE_SIZE
+};
 use @vesper/aether-vsock::{VSOCK_F_SEQPACKET, VsockStats, vsock_stats};
 use @vesper/aether-virtqueue::VQ_INDEX_MASK;
 use @vesper/aether-mmio::{
@@ -50,6 +55,7 @@ const MMIO_DATA_BYTES: u64 = 8;
 const NO_CONFIG: u64 = 0;
 const TX: u32 = 1;
 const RX: u32 = 0;
+const NET_KIND_MASK: u64 = 255;
 
 pub struct Devices {
     terminal: Endpoint,
@@ -146,6 +152,7 @@ fn endpoint(
 }
 
 pub copy struct DeviceOptions {
+    pub network: NetworkOptions,
     pub disk_read_only: bool,
     pub disk_id: [u8; 20],
     pub disk_queues: u16
@@ -160,11 +167,17 @@ pub fn disk_id(in name: Slice[u8]) -> [u8; 20] {
 }
 
 pub fn default_devices() -> DeviceOptions {
-    DeviceOptions { disk_id: disk_id(in SERIAL.as_bytes()), disk_read_only: false, disk_queues: 1 }
+    DeviceOptions {
+        network: default_network(),
+        disk_id: disk_id(in SERIAL.as_bytes()),
+        disk_read_only: false,
+        disk_queues: 1
+    }
 }
 
 pub fn valid_devices(options: DeviceOptions, disk_present: bool) -> bool {
-    options.disk_queues > 0
+    valid_network(options.network)
+        && options.disk_queues > 0
         && options.disk_queues <= BLK_MAX_QUEUES
         && (disk_present
             || (!options.disk_read_only
@@ -193,9 +206,15 @@ pub fn devices_new(
     sizes.resize(QUEUES *% QUEUE_BYTES, 0);
     sizes.try_write_u16_le(0, QUEUE_SIZE);
     sizes.try_write_u16_le(QUEUE_BYTES, QUEUE_SIZE);
-    let nic = nic_new();
+    let nic = nic_new(options.network);
     let socket = socket_new();
     let terminal = endpoint(base, capacity, VIRTIO_CONSOLE, 0, in sizes.as_slice());
+    let pairs = widen_u64(options.network.pairs);
+    let network_queues = pairs *% QUEUES_PER_PAIR +% (if pairs > 1 { 1 } else { 0 });
+    sizes.resize(network_queues *% QUEUE_BYTES, 0);
+    for queue in 0..network_queues {
+        sizes.try_write_u16_le(queue *% QUEUE_BYTES, NET_QUEUE_SIZE);
+    }
     let network = endpoint(base, capacity, VIRTIO_NET, nic.offered, in sizes.as_slice());
     let queues = widen_u64(options.disk_queues);
     sizes.resize(queues *% QUEUE_BYTES, 0);
@@ -264,24 +283,33 @@ fn notify(
         } else {
             QueueKind::SocketRx
         }
-    } else if index == TX {
-        QueueKind::NetTx
     } else {
-        QueueKind::NetRx
+        let route = net_queue(in backends.nic.state, wrapping_u16(index));
+        match route & NET_KIND_MASK {
+            NET_Q_TX => QueueKind::NetTx,
+            NET_Q_RX => QueueKind::NetRx,
+            NET_Q_CTRL => QueueKind::NetControl,
+            _ => return false,
+        }
     };
     if !process(inout endpoint, inout backends, index, kind, inout output) {
         return false;
     }
     // A TX kick may unblock buffers the guest posted before transmission.
+    let receive_queue = if kind == QueueKind::NetTx {
+        index -% 1
+    } else {
+        RX
+    };
     if (kind == QueueKind::NetTx || kind == QueueKind::SocketTx)
-        && mmio_run_check(in endpoint.bus, RX) == MMIO_OK
+        && mmio_run_check(in endpoint.bus, receive_queue) == MMIO_OK
     {
         let rx = if kind == QueueKind::NetTx {
             QueueKind::NetRx
         } else {
             QueueKind::SocketRx
         };
-        return process(inout endpoint, inout backends, RX, rx, inout output);
+        return process(inout endpoint, inout backends, receive_queue, rx, inout output);
     }
     true
 }
@@ -293,7 +321,9 @@ fn process(
     kind: QueueKind,
     inout output: ChunkSeq[u8]
 ) -> bool eff [Ffi[KvmHost]] {
-    if kind == QueueKind::NetRx && pending(in backends.nic) == 0 {
+    if kind == QueueKind::NetRx
+        && pending(in backends.nic, network_pair(wrapping_u16(index))) == 0
+    {
         return true;
     }
     if (kind == QueueKind::SocketRx || kind == QueueKind::SocketEvent)
@@ -546,6 +576,7 @@ test {
         let mut image = ChunkSeq::new[u8]();
         image.resize(512, 0);
         let options = DeviceOptions {
+            network: default_network(),
             disk_id: disk_id(in "custom".as_bytes()),
             disk_read_only: true,
             disk_queues: 8

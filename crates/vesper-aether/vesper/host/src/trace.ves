@@ -40,6 +40,7 @@ pub copy enum Fixture {
     Network,
     NetworkHint,
     NetworkMerge,
+    NetworkMulti,
     NetworkMergeShort,
     NetworkMergeBad,
     NetworkTxWritable,
@@ -1199,6 +1200,87 @@ fn network_reply(in h: Driver, step: u32) -> bool eff [Ffi[KvmHost]] {
     }
 }
 
+// The last queue after eight pairs controls activation. A bad pair
+// count receives ERR, then the corrected command enables queue 2/3.
+const NETWORK_MULTI_HALT: u32 = 34;
+const CONTROL_QUEUE: u64 = 16;
+// Keep the injected control ring above the PVH command line.
+const CONTROL_DESC: u64 = 0x30000;
+const CONTROL_AVAIL: u64 = 0x31000;
+const CONTROL_USED: u64 = 0x32000;
+const CONTROL_COMMAND: u64 = 0x33000;
+const CONTROL_RESPONSE: u64 = 0x34000;
+
+fn network_multi(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
+    let ram = h.code;
+    if step == 0 {
+        network_prepare(in h);
+        put(ram, CONTROL_DESC, CONTROL_COMMAND);
+        put(ram, CONTROL_DESC +% 8, 0x0001000100000004);
+        put(ram, CONTROL_DESC +% 16, CONTROL_RESPONSE);
+        put(ram, CONTROL_DESC +% 24, 0x0000000200000004);
+        put(ram, CONTROL_AVAIL, 1 << 16);
+        put(ram, CONTROL_USED, 0);
+        put(ram, CONTROL_COMMAND, 0x00090004);
+        put(ram, CONTROL_RESPONSE, MMIO_POISON);
+    }
+    let data = word(h.area, 40);
+    let ok = match step {
+        1 => data == 0xa5a5a5a500000001,
+        2 => data == 0xa5a5a5a501000002,
+        3 => data == 0xa5a5a5a500010302,
+        4 => data == 0xa5a5a5a523280008,
+        31 =>
+            word(ram, CONTROL_USED) == 1 << 16 && word(ram, CONTROL_RESPONSE) == 0xa5a5a5a501000000,
+        32 =>
+            word(ram, CONTROL_USED) == 2 << 16 && word(ram, CONTROL_RESPONSE) == 0xa5a5a5a500000000,
+        33 => network_reply(in h, PAIR_NOTIFY),
+        NETWORK_MULTI_HALT => network_reply(in h, 25),
+        _ => true,
+    };
+    if !ok {
+        return (-1, EIO);
+    }
+    if step == NETWORK_MULTI_HALT {
+        put(h.area, 8, 5);
+        return (0, 0);
+    }
+    if step <= 10 {
+        let result = pair_access(in h, step, false);
+        if step == 9 {
+            put(h.area, 40, 0x430028);
+        }
+        return result;
+    }
+    if (step >= 12 && step <= 16) || (step >= 18 && step <= 22) {
+        return pair_access(in h, step -% 1, false);
+    }
+    if step == 31 {
+        put(ram, CONTROL_COMMAND, 0x00080004);
+        put(ram, CONTROL_RESPONSE, MMIO_POISON);
+        put(ram, CONTROL_AVAIL, 2 << 16);
+    }
+    let (offset, value): (u64, u64) = match step {
+        11 => (0x30, 2),
+        17 => (0x30, 3),
+        23 => (0x30, CONTROL_QUEUE),
+        24 => (0x38, 4),
+        25 => (0x80, CONTROL_DESC),
+        26 => (0x90, CONTROL_AVAIL),
+        27 => (0xa0, CONTROL_USED),
+        28 => (0x44, 1),
+        29 => (0x70, 15),
+        30 | 31 => (0x50, CONTROL_QUEUE),
+        32 => (0x50, 2),
+        _ => (0x50, 3),
+    };
+    put(h.area, 8, 6);
+    put(h.area, 32, 0xf0002000 +% offset);
+    put(h.area, 40, value);
+    put(h.area, 48, MMIO_WRITE);
+    (0, 0)
+}
+
 fn merge_fixture(fixture: Fixture) -> bool {
     fixture == Fixture::NetworkMerge
         || fixture == Fixture::NetworkMergeShort
@@ -1620,6 +1702,7 @@ fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
             return socket_trace(in h, index -% IO_RUN),
         Fixture::NetworkMerge | Fixture::NetworkMergeShort | Fixture::NetworkMergeBad =>
             return merge_trace(in h, index -% IO_RUN),
+        Fixture::NetworkMulti => return network_multi(in h, index -% IO_RUN),
         Fixture::Network
         | Fixture::NetworkHint
         | Fixture::NetworkTxWritable
@@ -1918,6 +2001,12 @@ pub fn save_devices(inout h.{ok, fixture, devices}: Driver, sink report: DeviceR
                 && report.network.rx_frames == 1
                 && report.network.rx_merged == 1
                 && report.network_bus.chains_completed == 3,
+        Fixture::NetworkMulti =>
+            report.network.tx_frames == 1
+                && report.network.rx_frames == 1
+                && report.network.ctrl_ok == 1
+                && report.network.ctrl_err == 1
+                && report.network_bus.chains_completed == 4,
         Fixture::NetworkHint =>
             report.network.tx_frames == 1
                 && report.network.rx_frames == 1
@@ -1975,6 +2064,7 @@ pub fn complete(in h: Driver, status: i64) -> bool {
         Fixture::ProbeOnly => h.calls == PROBE_CALLS && status == 0,
         Fixture::Guest => h.calls == HALT_RUN +% 1 && status == 0,
         Fixture::Pvh => h.calls == HALT_RUN +% 1 && status == 0,
+        Fixture::NetworkMulti => h.calls == IO_RUN +% NETWORK_MULTI_HALT && status == 0,
         Fixture::NetworkMergeShort => h.calls == IO_RUN +% PAIR_NOTIFY && status == 1,
         Fixture::NetworkMergeBad => h.calls == IO_RUN +% PAIR_NOTIFY +% 1 && status == 1,
         Fixture::NetworkMerge | Fixture::NetworkHint =>

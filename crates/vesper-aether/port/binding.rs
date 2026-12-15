@@ -1462,6 +1462,7 @@ unsafe extern "C" {
     fn vesper_aether_net_ctrl_queue(st: *mut u64) -> i64;
     fn vesper_aether_net_device_features(st: *mut u64) -> i64;
     fn vesper_aether_net_inject(st: *mut u64, pair: i64, len: i64) -> i64;
+    fn vesper_aether_net_pair_pending(st: *mut u64, pair: i64) -> i64;
     fn vesper_aether_net_parse_ctrl(result: *mut u64, readable: *mut u64, features: i64, max_pairs: i64) -> i64;
     fn vesper_aether_net_queue(st: *mut u64, queue: i64) -> i64;
     fn vesper_aether_net_reset(st: *mut u64) -> i64;
@@ -2013,6 +2014,16 @@ pub fn net_inject(st: &mut NetState, pair: u16, len: u64) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_aether_net_inject(st.words.as_mut_ptr(), pair as i64, len as i64) };
     raw != 0
+}
+
+/// Calls `net_pair_pending` of the Vesper library `aether` (`vesper_aether_net_pair_pending`).
+pub fn net_pair_pending(st: &NetState, pair: u16) -> u64 {
+    let mut arg_st = st.words;
+    // SAFETY: `vesper_aether_net_pair_pending` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_net_pair_pending(arg_st.as_mut_ptr(), pair as i64) };
+    raw as u64
 }
 
 /// Calls `net_parse_ctrl` of the Vesper library `aether` (`vesper_aether_net_parse_ctrl`).

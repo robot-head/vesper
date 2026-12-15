@@ -5,7 +5,10 @@ use super::packed::{
     PACKED_EVENT_ALIGN
 };
 use super::disk::{Disk, request};
-use super::nic::{Nic, pending, loopback, receive, first_buffer, nic_new, nic_activate};
+use super::nic::{
+    Nic, pending, loopback, receive, first_buffer, nic_new, nic_activate, default_network, control,
+    network_pair
+};
 use @vesper/aether-net::{NET_RX_SMALL, NET_RX_NO_HEADER, NET_RX_ONE, NET_RX_MORE, NET_F_MRG_RXBUF};
 use super::socket::{Socket, socket_pending, socket_tx, socket_rx, socket_full};
 use @vesper/aether-mmio::{
@@ -58,6 +61,7 @@ pub copy enum QueueKind {
     DiskIo,
     NetTx,
     NetRx,
+    NetControl,
     SocketTx,
     SocketRx,
     SocketEvent
@@ -162,6 +166,7 @@ fn read_chain(
     let head = capture.try_get(Capture::Head).unwrap_or(n);
     let wants_reply = kind == QueueKind::DiskIo
         || kind == QueueKind::NetRx
+        || kind == QueueKind::NetControl
         || kind == QueueKind::SocketRx
         || kind == QueueKind::SocketEvent;
     let indirect = capture.try_get(Capture::Indirect) == Option::Some(TABLE_PRESENT);
@@ -324,6 +329,7 @@ fn publish(base: u64, q: MmioQueue, packed: bool, index: u64, result: Used) eff 
 // An empty completion consumes a malformed or undersized single chain.
 fn frame_end(
     inout nic: Nic,
+    pair: u16,
     in chains: Slice[Chain],
     start: u64,
     inout response: Slice[u8]
@@ -334,6 +340,7 @@ fn frame_end(
     };
     let (plan, need) = first_buffer(
         inout nic,
+        pair,
         first.input == first.input_end,
         first.reply_end -% first.reply
     );
@@ -361,7 +368,7 @@ fn frame_end(
     } else if plan != NET_RX_ONE {
         return Result::Err(());
     }
-    receive(inout nic, count, inout response[first.reply..end]);
+    receive(inout nic, pair, count, inout response[first.reply..end]);
     Result::Ok(Option::Some(end))
 }
 
@@ -398,17 +405,24 @@ fn complete(
     let mut first: u64 = 0;
     let mut entry = Used { id: 0, written: 0 };
     let mut frame_limit: u64 = 0;
+    let pair = network_pair(index);
     for chain in batch.chains.as_slice() {
         let mut written = chain.reply_end -% chain.reply;
         if kind == QueueKind::NetTx {
-            loopback(inout backends.nic, in batch.bytes[chain.input..chain.input_end]);
+            loopback(inout backends.nic, pair, in batch.bytes[chain.input..chain.input_end]);
+        } else if kind == QueueKind::NetControl {
+            // read_chain requires at least one writable byte. The ACK
+            // occupies the last one and the preceding bytes stay zero.
+            let ack = control(inout backends.nic, in batch.bytes[chain.input..chain.input_end]);
+            batch.response.try_set(chain.reply_end -% 1, ack);
         } else if kind == QueueKind::NetRx {
             if chain.reply >= frame_limit {
-                if pending(in backends.nic) == 0 {
+                if pending(in backends.nic, pair) == 0 {
                     break;
                 }
                 match frame_end(
                     inout backends.nic,
+                    pair,
                     in batch.chains.as_slice(),
                     count,
                     inout batch.response.as_slice_mut()
@@ -671,12 +685,12 @@ pub fn transmit(
 
 test {
     fn test_frame_merge_waits_for_three_chains() -> bool {
-        let mut nic = nic_new();
+        let mut nic = nic_new(default_network());
         nic_activate(inout nic, NET_F_MRG_RXBUF);
         let mut packet = ChunkSeq::new[u8]();
         packet.resize(48, 0);
         packet.try_set(47, 123);
-        loopback(inout nic, in packet.as_slice());
+        loopback(inout nic, 0, in packet.as_slice());
         let mut chains = ChunkSeq::new[Chain]();
         let first = Chain {
             input: 0,
@@ -696,20 +710,20 @@ test {
         let mut response = ChunkSeq::new[u8]();
         response.resize(64, 0);
         response.try_set(48, 7);
-        match frame_end(inout nic, in chains.as_slice(), 0, inout response.as_slice_mut()) {
+        match frame_end(inout nic, 0, in chains.as_slice(), 0, inout response.as_slice_mut()) {
             Result::Ok(Option::None) => {},
             _ => return false,
         }
-        if pending(in nic) != 1 || response.try_read_u16_le(10) != Option::Some(0) {
+        if pending(in nic, 0) != 1 || response.try_read_u16_le(10) != Option::Some(0) {
             return false;
         }
         next.reply = 24;
         next.reply_end = 64;
         chains.push(next);
-        match frame_end(inout nic, in chains.as_slice(), 0, inout response.as_slice_mut()) {
+        match frame_end(inout nic, 0, in chains.as_slice(), 0, inout response.as_slice_mut()) {
             Result::Ok(Option::Some(end)) =>
                 end == 48
-                    && pending(in nic) == 0
+                    && pending(in nic, 0) == 0
                     && response.try_read_u16_le(10) == Option::Some(3)
                     && response.try_get(47) == Option::Some(123)
                     && response.try_get(48) == Option::Some(7),
