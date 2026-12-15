@@ -576,6 +576,31 @@ env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2
 aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER
 ```
 
+## Chapter 1 significant-token lookahead (#7802)
+
+**Owner review required for all manuscript and evidence changes.**
+For every token table shorter than `2^32` rows, every position through
+the table end and every 32-bit offset, `lookahead_exact` relates the
+generated index, kind and word readers to a filtered list of raw row
+numbers. It covers arbitrary runs of trivia, an empty list and offsets
+past the end. On a missing row it preserves the implementation's
+unsigned token count minus one, including wraparound on an empty table.
+`argument_decision` proves agreement of the open and fuelized parser
+initializers on the generic-call predicate for all sufficiently large
+fuel. This includes named rows, dynamic and qualified paths, wire types
+and the float-constructor exception. It assumes no scanner classification
+theorem. Correct classification from source bytes, the associated-member
+branch, complete grammar equivalence and recovery remain open.
+
+In a scratch snapshot the optimized and unoptimized Stage 2 CLI 147
+lookup definitions and reports matched, including the combined binary
+and bracket extraction. A changed `generic_call` totality report was
+rejected. Lean 4.35.0 kernel replay of the ten new claims checked
+44 required dependencies and 11,931 declarations with no macro markers.
+Only `propext`, `Classical.choice` and `Quot.sound` occurred. This was
+a focused replay through the parser proof. Reproduce the integrated
+check with `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+
 ## Chapter 1 grammar certificate decoding (#7802)
 
 **Owner review required for all manuscript and evidence changes.**
