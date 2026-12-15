@@ -14,9 +14,13 @@ mod reusable {
     use super::*;
     use vesper_nexus::interpreter::{
         BATCH_ACTIVE, BORROWED, CONFIG, FINISHED, LINK_ERROR, OK, OUT_OF_FUEL, POISONED, PREEMPTED,
-        PluginHost, PluginRequest, RESOURCE, TENANT_BUSY, UNREACHABLE, wasm_admit, wasm_call,
-        wasm_destroy, wasm_dispatch, wasm_host, wasm_instantiate, wasm_instantiate_component,
-        wasm_progress, wasm_register_component, wasm_state,
+        PluginHost, PluginRejection, PluginRequest, REJECT_CONSUME, REJECT_DROP, REJECT_PEEK_RAW,
+        REJECT_UNLEND, RESOURCE, TENANT_BUSY, UNREACHABLE, wasm_admit, wasm_call, wasm_destroy,
+        wasm_dispatch, wasm_host, wasm_instantiate, wasm_instantiate_component, wasm_progress,
+        wasm_register_component, wasm_state, wasm_take_rejections,
+    };
+    use vesper_nexus::table::{
+        TABLE_STATUS_ACTIVE_BORROWS, TABLE_STATUS_INVALID_HANDLE, TABLE_STATUS_UNAUTHORIZED,
     };
     use vesper_nexus::{CompiledComponent, PluginInstance};
 
@@ -310,6 +314,113 @@ mod reusable {
         hosts.destroy(a);
         let b = hosts.instantiate(B, FUEL);
         hosts.destroy(b);
+    }
+
+    #[test]
+    fn rejection_log_matches_host_order_and_survives_instance_teardown() {
+        const PEEK_RAW: &str = "peek-raw";
+        const UNLEND: &str = "unlend";
+        const DROP: &str = "resource.drop";
+        const CONSUME: &str = "consume";
+        let mut hosts = Hosts::new(BLOB_PLUGIN, 8);
+        let mut a = hosts.instantiate(A, FUEL);
+        let mut b = hosts.instantiate(B, FUEL);
+        let raw = hosts.run(&mut a, scenario::LEAK_RAW, 42);
+        let ticket = hosts.run(&mut a, scenario::LEAK_LEND, 0);
+        hosts.run(&mut b, scenario::PEEK_RAW, raw);
+        hosts.run(&mut b, scenario::UNLEND, ticket);
+        hosts.run(&mut a, scenario::PEEK_RAW, u64::MAX);
+        hosts.run(&mut a, scenario::UNLEND, ticket);
+        hosts.run(&mut a, scenario::UNLEND, ticket);
+        hosts.run(&mut a, scenario::DROP_WHILE_LENT, 0);
+        hosts.destroy(a);
+        hosts.run(&mut b, scenario::PEEK_RAW, raw);
+        let mut records = [PluginRejection::vacant(); 8];
+        let observed = wasm_take_rejections(&mut hosts.port, &mut records);
+        let expected = hosts.engine.shared().rejections.clone();
+        assert_eq!(observed as usize, expected.len());
+        assert_eq!(expected.len(), 6);
+        for (record, reference) in records.iter().zip(expected) {
+            let record = record.to_value();
+            assert_eq!(record.tenant, reference.tenant);
+            let op = match reference.operation {
+                PEEK_RAW => REJECT_PEEK_RAW,
+                UNLEND => REJECT_UNLEND,
+                DROP => REJECT_DROP,
+                CONSUME => REJECT_CONSUME,
+                other => panic!("{other}"),
+            };
+            assert_eq!(record.operation, op);
+            match reference.error {
+                WitTableError::InvalidOrStaleHandle(handle) => {
+                    assert_eq!(record.status, TABLE_STATUS_INVALID_HANDLE);
+                    assert_eq!(record.handle, handle.to_bits());
+                }
+                WitTableError::UnauthorizedTenant { actual } => {
+                    assert_eq!(record.status, TABLE_STATUS_UNAUTHORIZED);
+                    assert_eq!(record.tenant, actual);
+                }
+                WitTableError::ResourceHasActiveBorrows {
+                    idx,
+                    active_borrows,
+                } => {
+                    assert_eq!(record.status, TABLE_STATUS_ACTIVE_BORROWS);
+                    assert_eq!(WitHandle::from_bits(record.handle).idx, idx);
+                    assert_eq!(record.active_borrows, active_borrows);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(wasm_take_rejections(&mut hosts.port, &mut records), 0);
+        hosts.run(&mut b, scenario::PEEK_RAW, raw);
+        hosts.run(&mut b, scenario::UNLEND, ticket);
+        assert_eq!(wasm_take_rejections(&mut hosts.port, &mut records[..1]), 2);
+        assert_eq!(records[0].operation, REJECT_PEEK_RAW);
+        assert_eq!(wasm_take_rejections(&mut hosts.port, &mut []), 0);
+        hosts.destroy(b);
+    }
+
+    #[test]
+    fn rejection_log_keeps_a_bounded_prefix_and_counts_overflow() {
+        const CAPACITY: usize = 4096;
+        const ADVANCE: &str = "(local.set $i (i64.add";
+        const REJECT: &str = "(drop (call $peek (local.get $i)))";
+        let text = BLOB_PLUGIN.replace(ADVANCE, &format!("{REJECT} {ADVANCE}"));
+        let mut hosts = Hosts::new(&text, 1);
+        let mut a = hosts.instantiate(A, FUEL);
+        let calls = CAPACITY + 1;
+        hosts.run(&mut a, scenario::SPIN, calls as u64);
+        assert_eq!(hosts.engine.shared().rejections.len(), calls);
+        let mut records = vec![PluginRejection::vacant(); calls];
+        assert_eq!(
+            wasm_take_rejections(&mut hosts.port, &mut records),
+            calls as u64
+        );
+        for (index, entry) in records[..CAPACITY].iter().enumerate() {
+            assert_eq!(entry.operation, REJECT_PEEK_RAW);
+            assert_eq!(entry.handle, index as u64);
+            assert_eq!(entry.status.get(), TABLE_STATUS_INVALID_HANDLE);
+        }
+        assert_eq!(records[CAPACITY], PluginRejection::vacant());
+        hosts.destroy(a);
+    }
+
+    #[test]
+    fn consuming_a_lent_resource_records_the_operation_before_the_trap() {
+        const DROP_CALL: &str = "(call $drop (local.get $h))";
+        const CONSUME_CALL: &str = "(drop (call $consume (local.get $h)))";
+        let text = BLOB_PLUGIN.replace(DROP_CALL, CONSUME_CALL);
+        let mut hosts = Hosts::new(&text, 1);
+        let mut a = hosts.instantiate(A, FUEL);
+        hosts.run(&mut a, scenario::DROP_WHILE_LENT, 0);
+        assert!(a.is_poisoned());
+        assert_eq!(hosts.engine.shared().rejections.len(), 1);
+        let mut records = [PluginRejection::vacant()];
+        assert_eq!(wasm_take_rejections(&mut hosts.port, &mut records), 1);
+        assert_eq!(records[0].operation, REJECT_CONSUME);
+        assert_eq!(records[0].status.get(), TABLE_STATUS_ACTIVE_BORROWS);
+        assert_eq!(records[0].active_borrows.get(), 1);
+        hosts.destroy(a);
     }
 
     #[test]

@@ -74,6 +74,9 @@
 //! `wasm_state` and `wasm_destroy`. Fuel is cumulative. A trap poisons
 //! that instance until destruction. The final state reports reclaimed
 //! resources and lends, and afterward the ID returns `FINISHED`.
+//! `wasm_take_rejections` drains the host's ordered rejection log.
+//! The returned count includes any records beyond the output slice or
+//! the 4,096-entry storage limit. The status uses `table::TABLE_STATUS_*`.
 //!
 //! `wasm_admit` validates an entire batch on the host. While
 //! `wasm_progress` shows work remaining, pass a zero-based scheduler
@@ -114,8 +117,8 @@
 pub use crate::binding::{
     CoreInstance, CoreStore, KvInstance, PluginHost, PluginJob,
     repr::{
-        BatchState, BlobSlot, JournalRun, KvRun, PluginCall, PluginEvent, PluginRequest,
-        PluginState, ScheduleResult, WasmRun,
+        BatchState, BlobSlot, JournalRun, KvRun, PluginCall, PluginEvent, PluginRejection,
+        PluginRequest, PluginState, ScheduleResult, WasmRun,
     },
     wasm_admit, wasm_attach_core, wasm_attach_member, wasm_attach_pair, wasm_call, wasm_call_kv,
     wasm_cancel, wasm_core, wasm_destroy, wasm_dispatch, wasm_host, wasm_import_storage,
@@ -124,8 +127,27 @@ pub use crate::binding::{
     wasm_open_core, wasm_open_kv, wasm_play_journal, wasm_plugin, wasm_poll, wasm_progress,
     wasm_read_global, wasm_read_member, wasm_record_journal, wasm_register_component, wasm_replay,
     wasm_schedule, wasm_share_memory, wasm_share_table, wasm_start_kv, wasm_state,
-    wasm_validate_core, wasm_values,
+    wasm_take_rejections, wasm_validate_core, wasm_values,
 };
+
+/// Blob host operations that can report table rejections.
+pub const REJECT_UNLEND: u64 = 5;
+pub const REJECT_CONSUME: u64 = 6;
+pub const REJECT_PEEK_RAW: u64 = 7;
+pub const REJECT_DROP: u64 = 8;
+
+impl PluginRejection {
+    /// Unused entry for a host-provided rejection buffer.
+    pub fn vacant() -> Self {
+        Self {
+            tenant: 0,
+            operation: 0,
+            handle: 0,
+            status: Default::default(),
+            active_borrows: Default::default(),
+        }
+    }
+}
 
 impl BlobSlot {
     /// Initial state of an unoccupied resource or ticket slot.
