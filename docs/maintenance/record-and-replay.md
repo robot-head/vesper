@@ -112,7 +112,7 @@ from Vesper: a scratch directory, a scrubbed environment, a captured process.
    `tests/cli/byte-string-run/data` was recorded by running each source with `vesper run`
    at the tag; a recording launcher written as a Vesper executable (it is the black box
    in reverse) is the part that is not built yet.
-2. Replay. `src/main.ves` of the package opens a scratch directory (`scratch::open`),
+2. Replay. `src/main.ves` of the package is a program (`main` exits 0 or 1), not a `test` block: a unit test in the Stage 2 test engine gets no environment, file or process host, so `aspect acceptance test-goldens` builds each package under `tests/cli/` with `vesper build` and runs it with `VESPER` set. It opens a scratch directory (`scratch::open`),
    writes the recorded files, `prepare`s `$VESPER` there, `add_arg`s the arguments, `run`s,
    and compares status and the captured streams with the row. `$SCRATCH` paths in the
    output are normalised by `golden::match_output`. The task sets `VESPER`.
