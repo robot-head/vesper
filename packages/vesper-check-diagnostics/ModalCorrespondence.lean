@@ -10,9 +10,11 @@ the table contains exactly those facts justified by finite masked paths.
 The source-level construction below resolves names in the two declaration
 arenas, builds rows from nested types and checks the field diagnostics.
 Its scalar operations, including defaults and conflicts, come from the
-emitted module. The traversal, parser bit layout and signature comparison
-are transcriptions. Decoding packed AST indices, inferring closure facts,
-finding every crossing site and enforcing usage are separate obligations.
+emitted module, as do marker and bound selection, call guards, signature
+selection, parameter offsets and variance. The arena accessors, traversals
+and parser bit layout are transcriptions. Establishing parser invariants,
+inferring closure facts, finding every crossing site and enforcing usage
+are separate obligations.
 -/
 
 namespace Vesper.ModalCorrespondence
@@ -1394,5 +1396,498 @@ theorem module_acceptance (u : Module) :
     exact ⟨bounds, k, limit, accepted⟩
   · rintro ⟨bounds, k, limit, accepted⟩
     exact ⟨k, limit, bounds, accepted⟩
+
+/-! Indexed reads used by modes_4axis, modal_signatures and modal_calls.
+A missing list contributes no words. Pool, type and literal accessors
+include the AST's get_or defaults. first and len are stored in 32 bits. -/
+structure Span where
+  first : UInt32
+  len : UInt32
+
+structure Arena where
+  lists : UInt32 → Option Span
+  pool : Nat → UInt32
+  absent : UInt32
+  kind : UInt32 → UInt8
+  a : UInt32 → UInt32
+  b : UInt32 → UInt32
+  literal : UInt32 → UInt64
+  named : UInt8
+  modes : UInt32
+  ghost : UInt32
+  measure : UInt32
+  ghostDecl : UInt32
+
+def Arena.word (r : Arena) (list : UInt32) (i : UInt64) : UInt32 :=
+  match r.lists list with
+  | none => r.absent
+  | some span => r.pool (span.first.toUInt64 + i).toNat
+
+def Arena.value (r : Arena) (list : UInt32) (i : UInt64) :=
+  r.literal (r.a (r.word list i))
+
+def Arena.wrapper (r : Arena) (t : UInt32) :=
+  if r.kind t != r.named then Wrapper.Plain
+  else type_wrapper (r.a t) r.modes r.ghost r.measure
+
+theorem emitted_wrapper (r : Arena) (t : UInt32) :
+    r.wrapper t = if r.kind t = r.named then
+      (if r.a t = r.modes then .Modes
+       else if r.a t = r.ghost ∨ r.a t = r.measure then .Ghost else .Plain)
+    else .Plain := by
+  by_cases named : r.kind t = r.named <;> by_cases mode : r.a t = r.modes <;>
+    by_cases ghost : r.a t = r.ghost <;> by_cases measure : r.a t = r.measure <;>
+    simp [Arena.wrapper, type_wrapper, Id.run, pure, named, mode, ghost, measure] <;> rfl
+
+-- Finite derivations of the simultaneous base_type and annotation reads.
+-- A cycle without a plain base has no derivation.
+inductive Decode (r : Arena) : UInt32 → UInt32 → UInt64 → Prop where
+  | plain {t} : r.wrapper t = .Plain → Decode r t t 0
+  | mode {t base bits} : r.wrapper t = .Modes →
+      Decode r (r.word (r.b t) 0) base bits →
+      Decode r t base (r.value (r.b t) 1 ||| bits)
+  | ghost {t base bits} : r.wrapper t = .Ghost →
+      Decode r (r.word (r.b t) 0) base bits →
+      Decode r t base (bits ||| layout.erased)
+
+inductive Peels (r : Arena) : UInt32 → UInt32 → List Mark → Prop where
+  | plain {t} : (r.kind t = r.named →
+      r.a t ≠ r.modes ∧ r.a t ≠ r.ghost ∧ r.a t ≠ r.measure) → Peels r t t []
+  | mode {t base marks} : r.kind t = r.named → r.a t = r.modes →
+      Peels r (r.word (r.b t) 0) base marks →
+      Peels r t base (.mode (r.value (r.b t) 1) :: marks)
+  | ghost {t base marks} : r.kind t = r.named → r.a t ≠ r.modes →
+      (r.a t = r.ghost ∨ r.a t = r.measure) →
+      Peels r (r.word (r.b t) 0) base marks → Peels r t base (.ghost :: marks)
+
+theorem wrapper_decode (r : Arena) (t base : UInt32) (bits : UInt64) :
+    Decode r t base bits ↔ ∃ marks, Peels r t base marks ∧ annotations marks = bits := by
+  constructor
+  · intro h
+    induction h with
+    | plain w =>
+      rw [emitted_wrapper] at w
+      exact ⟨[], .plain (by grind), rfl⟩
+    | mode w _ ih =>
+      obtain ⟨marks, p, rfl⟩ := ih
+      rw [emitted_wrapper] at w
+      exact ⟨_, .mode (by grind) (by grind) p, rfl⟩
+    | ghost w _ ih =>
+      obtain ⟨marks, p, rfl⟩ := ih
+      rw [emitted_wrapper] at w
+      exact ⟨_, .ghost (by grind) (by grind)
+        (by grind) p, rfl⟩
+  · rintro ⟨marks, p, rfl⟩
+    induction p with
+    | plain h => exact .plain (by rw [emitted_wrapper]; grind)
+    | mode h m _ ih => exact .mode (by rw [emitted_wrapper]; simp [h, m]) ih
+    | ghost h m g _ ih => exact .ghost (by rw [emitted_wrapper]; simp [h, m, g]) ih
+
+structure BoundNode where
+  owner : UInt32
+  param : UInt32
+  traitRef : UInt32
+
+structure TraitNode where
+  name : UInt32
+  args : UInt32
+
+structure BoundArena extends Arena where
+  bounds : UInt32 → Option BoundNode
+  refs : UInt32 → Option TraitNode
+  spell : UInt32 → String
+
+-- Read an entry of m_bounds. Missing nodes/references and unrelated
+-- traits leave the accumulator unchanged.
+def BoundArena.step (r : BoundArena) (owner param : UInt32) (acc : UInt64) (i : UInt32) :=
+  match r.bounds i with
+  | none => acc
+  | some b =>
+    if bound_matches owner param b.owner b.param then
+      match r.refs b.traitRef with
+      | none => acc
+      | some t =>
+        let value := if t.name == r.modes then r.value t.args 0 else 0
+        acc ||| bound_bits t.name r.modes r.ghostDecl value layout.erased
+    else acc
+
+def BoundArena.entry (r : BoundArena) (i : UInt32) : Option Bound := do
+  let b ← r.bounds i
+  let t ← r.refs b.traitRef
+  let mark := if t.name = r.modes then some (Mark.mode (r.value t.args 0))
+              else if t.name = r.ghostDecl then some Mark.ghost else none
+  return ⟨r.spell b.owner, r.spell b.param, mark⟩
+
+def BoundArena.read (r : BoundArena) (ids : List UInt32) (owner param : UInt32) :=
+  ids.foldl (r.step owner param) 0
+
+def BoundArena.source (r : BoundArena) (ids : List UInt32) (adts : List Aggregate)
+    (aliases : List Alias) : Module := ⟨adts, aliases, ids.filterMap r.entry⟩
+
+private theorem bound_test (owner param x y : UInt32) :
+    bound_matches owner param x y = true ↔ x = owner ∧ y = param := by
+  simp [bound_matches, Id.run, pure]
+  split <;> grind
+
+private theorem bound_value (name modes ghost : UInt32) (value : UInt64) :
+    bound_bits name modes ghost (if name = modes then value else 0) layout.erased =
+      if name = modes then value else if name = ghost then layout.erased else 0 := by
+  simp [bound_bits, Id.run, pure]
+  split <;> simp_all
+
+theorem bound_decode (r : BoundArena)
+    (intern : ∀ x y, r.spell x = r.spell y ↔ x = y)
+    (ids : List UInt32) (adts : List Aggregate) (aliases : List Alias)
+    (owner param : UInt32) :
+    r.read ids owner param =
+      annotations ((r.source ids adts aliases).bound (r.spell owner) (r.spell param)) := by
+  suffices ∀ acc, ids.foldl (r.step owner param) acc =
+      acc ||| annotations ((r.source ids adts aliases).bound (r.spell owner) (r.spell param)) by
+    simpa [BoundArena.read] using this 0
+  induction ids with
+  | nil => simp [BoundArena.source, Module.bound, annotations]
+  | cons i ids ih =>
+    intro acc
+    rw [List.foldl_cons, ih]
+    cases b : r.bounds i with
+    | none => simp [BoundArena.step, BoundArena.source, BoundArena.entry, Module.bound, b]
+    | some row =>
+      cases t : r.refs row.traitRef with
+      | none => simp [BoundArena.step, BoundArena.source, BoundArena.entry, Module.bound, b, t]
+      | some trait =>
+        simp only [BoundArena.step, BoundArena.source, BoundArena.entry, Module.bound,
+          b, t, Option.bind_eq_bind, Option.bind_some, pure, List.filterMap_cons,
+          Bool.and_eq_true, beq_iff_eq, intern, bound_test, bound_value]
+        by_cases ownerMatches : row.owner = owner ∧ row.param = param <;>
+          by_cases mode : trait.name = r.modes <;> simp [ownerMatches, mode, annotations]
+        all_goals try split
+        all_goals try simp only [annotations, UInt64.or_zero]
+        all_goals ac_rfl
+
+def Ty.mentions (name : String) : Ty → Bool
+  | .atom (.named x) _ => x == name
+  | .atom _ _ => false
+  | .apply parent child =>
+    parent.mentions name || (parent.exposes [] && child.mentions name)
+
+private theorem annotations_append (xs ys : List Mark) :
+    annotations (xs ++ ys) = annotations xs ||| annotations ys := by
+  induction xs with
+  | nil => simp [annotations]
+  | cons m xs ih => cases m <;> simp [annotations, ih] <;> ac_rfl
+
+-- Accumulator in modal_types.requirements. Encountering an unconstrained
+-- formal still disables concrete defaults, even though it adds no bits.
+def BoundArena.collect (r : BoundArena) (ids : List UInt32) (owner : UInt32)
+    (t : Ty) (s : UInt64 × Bool) (name : UInt32) : UInt64 × Bool :=
+  if t.mentions (r.spell name) then (s.1 ||| r.read ids owner name, true) else s
+
+def BoundArena.required (r : BoundArena) (ids : List UInt32) (owner : UInt32)
+    (params : List UInt32) (t : Ty) (id : UInt32) (infer : UInt8) (facts : UInt64) :=
+  let s := params.foldl (r.collect ids owner t) (t.annotation, false)
+  if concrete_requirement s.2 id r.absent (r.kind id) infer then
+    s.1 ||| crossing_defaults facts layout
+  else s.1
+
+private theorem select_concrete (generic : Bool) (id absent : UInt32) (kind infer : UInt8) :
+    concrete_requirement generic id absent kind infer = true ↔
+      generic = false ∧ id ≠ absent ∧ kind ≠ infer := by
+  cases generic <;> simp [concrete_requirement, Id.run, pure]
+  split <;> grind
+
+theorem demand_selection (r : BoundArena)
+    (intern : ∀ x y, r.spell x = r.spell y ↔ x = y)
+    (ids : List UInt32) (adts : List Aggregate) (aliases : List Alias)
+    (owner : UInt32) (params : List UInt32) (t : Ty) (id : UInt32) (infer : UInt8)
+    (facts : UInt64) :
+    let u := r.source ids adts aliases
+    let used := params.filter (fun name => t.mentions (r.spell name))
+    r.required ids owner params t id infer facts =
+      if used = [] ∧ id ≠ r.absent ∧ r.kind id ≠ infer then t.annotation ||| defaults facts
+      else t.annotation ||| annotations (used.flatMap (fun name =>
+        u.bound (r.spell owner) (r.spell name))) := by
+  let marks := fun name => (r.source ids adts aliases).bound (r.spell owner) (r.spell name)
+  let matchesTy := fun name => t.mentions (r.spell name)
+  have scan (xs : List UInt32) (bits : UInt64) (seen : Bool) :
+      xs.foldl (r.collect ids owner t) (bits, seen) =
+        (bits ||| annotations ((xs.filter matchesTy).flatMap marks),
+          seen || !(xs.filter matchesTy).isEmpty) := by
+    induction xs generalizing bits seen with
+    | nil => simp [annotations]
+    | cons x xs ih =>
+      simp only [List.foldl_cons, BoundArena.collect, List.filter_cons]
+      by_cases uses : matchesTy x = true
+      · simp only [show t.mentions (r.spell x) = true from uses, uses, ite_true, ih,
+          List.flatMap_cons, annotations_append, List.isEmpty_cons]
+        simp [marks, bound_decode r intern ids adts aliases, UInt64.or_assoc]
+      · simp [matchesTy] at uses
+        simp [matchesTy, uses, ih]
+  dsimp only [BoundArena.required]
+  rw [scan]
+  simp only [select_concrete, Bool.false_or, Bool.not_eq_false', List.isEmpty_iff,
+    emitted_defaults, matchesTy, marks]
+  split
+  · rename_i h
+    rw [h.1]
+    simp [annotations]
+  · rfl
+
+theorem generic_axes (mask : UInt64) (a : Axis) :
+    has (generic_restrictions mask layout) (restriction a) = true ↔
+      has mask (restriction a) = true ∨ (a ≠ .order ∧ has mask (positive a) = false) := by
+  have eq : generic_restrictions mask layout =
+      ((mask &&& axisMask) ||| (if mask &&& layout.portable = 0 then layout.pinned else 0)) |||
+      (if mask &&& layout.uncontended = 0 then layout.contended else 0) := by
+    simp [generic_restrictions, Id.run, pure, restrictions, axisMask, layout]
+    repeat' split
+    all_goals simp_all
+  have zero (b : Bit) : has 0 b = false := by simp [has]
+  have inh (b : Bit) : has (mask &&& axisMask) b = true ↔
+      has mask b = true ∧ has axisMask b = true := by simp [has]
+  rw [eq]
+  have self := (axis_mask_iff (restriction a)).mpr ⟨a, rfl⟩
+  simp only [has_union, inh, self, layout, flag_absent]
+  clear eq inh self
+  cases a <;> split <;> split <;>
+    simp_all +decide [restriction, positive]
+
+-- Preserve the lazy read of the formal type on sink crossings.
+def callRejected (actual required formal : UInt64) (moved exclusive : Bool) :=
+  let order := if moved && (actual &&& layout.lifo != 0) then formal else 0
+  loses_order actual required order moved layout ||
+    call_conflict actual required exclusive layout
+
+private theorem emitted_guards (actual required formal : UInt64) (moved exclusive : Bool) :
+    callRejected actual required formal moved exclusive = true ↔
+      (moved = true ∧ has actual (restriction .order) = true ∧
+       ¬ (has formal (restriction .order) = true ∨ has required (restriction .order) = true)) ∨
+      crossing_conflict actual required layout = true ∨
+      (exclusive = true ∧ has actual (restriction .contention) = true) := by
+  have extra : call_conflict actual required exclusive layout =
+      (crossing_conflict actual required layout || (exclusive && (actual &&& layout.contended != 0))) := by
+    simp [call_conflict, Id.run, pure]
+    repeat' split
+    all_goals simp_all
+  simp only [callRejected, extra]
+  simp [loses_order, Id.run, pure, layout, flag_absent]
+  repeat' split
+  all_goals simp_all [flag_absent, ← Bool.not_eq_true, has_union]
+
+def actualOrigin (ds : Declarations n) (t : Ty) (extra : UInt64) (a : Axis) :=
+  typeOrigin ds [] t (restriction a) ∨ has extra (restriction a) = true
+
+theorem call_origins (ds : Declarations n) {k : Nat} (ok : accepted ds k)
+    (actual formal : Ty) (extra required : UInt64) (moved exclusive : Bool) :
+    callRejected (fieldFacts ds [] (sourceRun ds k) actual ||| extra) required
+      (fieldFacts ds [] (sourceRun ds k) formal) moved exclusive = true ↔
+      (moved = true ∧ actualOrigin ds actual extra .order ∧
+        ¬ (typeOrigin ds [] formal (restriction .order) ∨ has required (restriction .order) = true)) ∨
+      (malformedUsage required = true ∨ ∃ a, has required (positive a) = true ∧
+        (actualOrigin ds actual extra a ∨ has required (restriction a) = true)) ∨
+      (exclusive = true ∧ actualOrigin ds actual extra .contention) := by
+  simp only [emitted_guards, emitted_conflict, conflict_iff, has_union, axis_paths ds ok,
+    actualOrigin]
+
+-- A TYPE_FUNCTION list stores (pass, type) pairs. A declaration or closure
+-- list stores ParamNode references. The first word of a pair is the pass.
+def pairWords : Nat := 2
+
+def Span.count (span : Span) (paired : Bool) :=
+  if paired then span.len.toNat / pairWords else span.len.toNat
+
+def typeOffset (i : Nat) (paired : Bool) :=
+  if paired then i * pairWords + 1 else i
+
+theorem parameter_offset (span : Span) (paired : Bool) (i : Nat)
+    (h : i < span.count paired) :
+    let index := parameter_word (UInt64.ofNat i) paired (UInt64.ofNat pairWords)
+    index.toNat = typeOffset i paired ∧ index.toNat < span.len.toNat ∧
+      (span.first.toUInt64 + index).toNat = span.first.toNat + typeOffset i paired ∧
+      (paired = true → (index - 1).toNat = i * pairWords) := by
+  have len := span.len.toNat_lt
+  have first := span.first.toNat_lt
+  cases paired <;> simp [Span.count, typeOffset, parameter_word, Id.run, pure, pairWords,
+    UInt64.toNat_add, UInt64.toNat_mul, UInt64.toNat_sub] at h ⊢ <;> omega
+
+structure PackedSignature where
+  params : UInt32
+  result : UInt32
+  inferred : UInt64
+  paired : Bool
+
+structure SignatureArena extends Arena where
+  functionType : UInt8
+  closureParams : UInt32 → UInt32
+  closureResult : UInt32 → UInt32
+  fnParams : UInt32 → UInt32
+  fnResult : UInt32 → UInt32
+  paramType : UInt32 → UInt32
+  ty : UInt32 → Ty
+
+structure Callable where
+  closure : UInt32
+  callable : UInt32
+  base : UInt32
+  payload : UInt64
+
+def SignatureArena.selected (r : SignatureArena) (v : Callable) : Option PackedSignature :=
+  match signature_source v.closure v.callable r.absent (r.kind v.base == r.functionType) with
+  | .Closure => some ⟨r.closureParams v.closure, r.closureResult v.closure, v.payload, false⟩
+  | .Declaration => some ⟨r.fnParams v.callable, r.fnResult v.callable, 0, false⟩
+  | .FunctionType => some ⟨r.a v.base, r.b v.base, 0, true⟩
+  | .Missing => none
+
+def SignatureArena.lookup (r : SignatureArena) (v : Callable) : Option PackedSignature :=
+  if v.closure ≠ r.absent then
+    some ⟨r.closureParams v.closure, r.closureResult v.closure, v.payload, false⟩
+  else if v.callable ≠ r.absent then
+    some ⟨r.fnParams v.callable, r.fnResult v.callable, 0, false⟩
+  else if r.kind v.base = r.functionType then some ⟨r.a v.base, r.b v.base, 0, true⟩
+  else none
+
+theorem signature_selection (r : SignatureArena) (v : Callable) :
+    r.selected v = r.lookup v := by
+  by_cases c : v.closure = r.absent <;> by_cases f : v.callable = r.absent <;>
+    by_cases t : r.kind v.base = r.functionType <;>
+    simp [SignatureArena.selected, SignatureArena.lookup, signature_source,
+      Id.run, pure, c, f, t] <;> rfl
+
+def SignatureArena.count (r : SignatureArena) (sig : PackedSignature) :=
+  match r.lists sig.params with
+  | some span => span.count sig.paired
+  | none => 0
+
+def SignatureArena.argument (r : SignatureArena) (sig : PackedSignature) (i : Nat) :=
+  let pos := parameter_word (UInt64.ofNat i) sig.paired (UInt64.ofNat pairWords)
+  let row := r.word sig.params pos
+  r.ty (if sig.paired then row else r.paramType row)
+
+-- Direct mathematical indexing, independent of the emitted arithmetic
+-- and of the wrapping list_at accessor.
+def SignatureArena.parameter (r : SignatureArena) (sig : PackedSignature) (i : Nat) :=
+  let first := ((r.lists sig.params).getD ⟨0, 0⟩).first.toNat
+  if sig.paired then r.ty (r.pool (first + (i * pairWords + 1)))
+  else r.ty (r.paramType (r.pool (first + i)))
+
+theorem parameter_decode (r : SignatureArena) (sig : PackedSignature) (i : Nat)
+    (h : i < r.count sig) : r.argument sig i = r.parameter sig i := by
+  cases e : r.lists sig.params with
+  | none => simp [SignatureArena.count, e] at h
+  | some span =>
+    simp [SignatureArena.count, e] at h
+    have same := (parameter_offset span sig.paired i h).2.2.1
+    simp only [SignatureArena.argument, SignatureArena.parameter, Arena.word, e,
+      Option.getD_some, same]
+    cases sig.paired <;> rfl
+
+-- The arithmetic count used for each signature, including zero arity.
+theorem signature_count (span : Span) (paired : Bool) :
+    (if paired then span.len.toUInt64 / UInt64.ofNat pairWords else span.len.toUInt64).toNat =
+      span.count paired := by
+  cases paired <;> simp [Span.count, pairWords, UInt64.toNat_div]
+
+def SignatureArena.compare (r : SignatureArena) (ds : Declarations n) (g : Table n)
+    (p e : PackedSignature) : Prop :=
+  let facts := fieldFacts ds [] g
+  r.count p = r.count e ∧
+    (r.ty p.result).erased = (r.ty e.result).erased ∧
+    signature_conflict (facts (r.ty p.result) ||| p.inferred)
+      (facts (r.ty e.result) ||| e.inferred) false layout = false ∧
+    ∀ i < r.count e, (r.argument p i).erased = (r.argument e i).erased ∧
+      signature_conflict (facts (r.argument p i)) (facts (r.argument e i)) true layout = false
+
+theorem packed_signature (r : SignatureArena) (ds : Declarations n) {k : Nat}
+    (ok : accepted ds k) (p e : PackedSignature) :
+    r.compare ds (sourceRun ds k) p e ↔
+      r.count p = r.count e ∧
+      (r.ty p.result).erased = (r.ty e.result).erased ∧
+      (∀ a, actualOrigin ds (r.ty p.result) p.inferred a →
+        actualOrigin ds (r.ty e.result) e.inferred a) ∧
+      ∀ i < r.count e, (r.parameter p i).erased = (r.parameter e i).erased ∧
+        ∀ a, typeOrigin ds [] (r.parameter e i) (restriction a) →
+          typeOrigin ds [] (r.parameter p i) (restriction a) := by
+  let ps : TypedSignature (r.count e) :=
+    ⟨r.ty p.result, p.inferred, fun i => r.parameter p i.val⟩
+  let es : TypedSignature (r.count e) :=
+    ⟨r.ty e.result, e.inferred, fun i => r.parameter e i.val⟩
+  have bridge : r.compare ds (sourceRun ds k) p e ↔
+      r.count p = r.count e ∧ contract ds (sourceRun ds k) ps es := by
+    simp only [SignatureArena.compare, contract, ps, es, Fin.forall_iff]
+    apply and_congr_right
+    intro same
+    apply and_congr_right
+    intro _
+    apply and_congr_right
+    intro _
+    apply forall_congr'
+    intro i
+    apply forall_congr'
+    intro hi
+    rw [parameter_decode r e i hi, parameter_decode r p i (same ▸ hi)]
+    rfl
+  rw [bridge, source_signature ds ok]
+  simp only [ps, es, actualOrigin, Fin.forall_iff]
+
+-- The contract check returns early when either signature is missing.
+-- Keep that branch visible. Resolution, including the existence of a
+-- callable at a particular site, must be justified separately.
+theorem selected_signature (r : SignatureArena) (ds : Declarations n) {k : Nat}
+    (ok : accepted ds k) (actual expected : Callable) :
+    (match r.selected expected, r.selected actual with
+     | some e, some p => r.compare ds (sourceRun ds k) p e
+     | _, _ => True) ↔
+    ∀ e p, r.lookup expected = some e → r.lookup actual = some p →
+      r.count p = r.count e ∧
+      (r.ty p.result).erased = (r.ty e.result).erased ∧
+      (∀ a, actualOrigin ds (r.ty p.result) p.inferred a →
+        actualOrigin ds (r.ty e.result) e.inferred a) ∧
+      ∀ i < r.count e, (r.parameter p i).erased = (r.parameter e i).erased ∧
+        ∀ a, typeOrigin ds [] (r.parameter e i) (restriction a) →
+          typeOrigin ds [] (r.parameter p i) (restriction a) := by
+  rw [signature_selection, signature_selection]
+  cases r.lookup expected <;> cases r.lookup actual <;> simp [packed_signature r ds ok]
+
+def Ty.qualifiers : Ty → List Mark
+  | .atom _ marks => marks
+  | .apply p _ => p.qualifiers
+
+private theorem type_annotation (t : Ty) : t.annotation = annotations t.qualifiers := by
+  induction t with
+  | atom => rfl
+  | apply _ _ ih _ => exact ih
+
+-- Combine the packed input reads with the solved graph. The supplied
+-- formal tree must carry the decoded head's qualifiers. No condition is
+-- imposed on which generics occur, the bound masks, or the extra value
+-- facts (e.g. restrictions learned from a closure).
+theorem call_selection (r : BoundArena)
+    (intern : ∀ x y, r.spell x = r.spell y ↔ x = y)
+    (ids : List UInt32) (adts : List Aggregate) (aliases : List Alias)
+    {k : Nat} (ok : (r.source ids adts aliases).accepts k)
+    (owner : UInt32) (params : List UInt32) (actual formal : Ty)
+    (id base : UInt32) (infer : UInt8) (marks : Peels r.toArena id base formal.qualifiers)
+    (extra : UInt64) (moved exclusive : Bool) :
+    let u := r.source ids adts aliases
+    let ds := u.declarations
+    let facts := fieldFacts ds [] (sourceRun ds k)
+    let used := params.filter (fun name => formal.mentions (r.spell name))
+    let need := if used = [] ∧ id ≠ r.absent ∧ r.kind id ≠ infer then
+        formal.annotation ||| defaults (facts formal)
+      else formal.annotation ||| annotations (used.flatMap (fun name =>
+        u.bound (r.spell owner) (r.spell name)))
+    Decode r.toArena id base formal.annotation ∧
+      (callRejected (facts actual ||| extra)
+        (r.required ids owner params formal id infer (facts formal))
+        (facts formal) moved exclusive = true ↔
+       (moved = true ∧ actualOrigin ds actual extra .order ∧
+         ¬ (typeOrigin ds [] formal (restriction .order) ∨ has need (restriction .order) = true)) ∨
+       (malformedUsage need = true ∨ ∃ a, has need (positive a) = true ∧
+         (actualOrigin ds actual extra a ∨ has need (restriction a) = true)) ∨
+       (exclusive = true ∧ actualOrigin ds actual extra .contention)) := by
+  dsimp only
+  constructor
+  · exact (wrapper_decode ..).mpr ⟨_, marks, (type_annotation formal).symm⟩
+  · rw [demand_selection r intern ids adts aliases]
+    exact call_origins _ ok.2 actual formal extra _ moved exclusive
 
 end Vesper.ModalCorrespondence

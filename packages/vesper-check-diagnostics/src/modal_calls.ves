@@ -2,7 +2,6 @@ use @vesper/ast::{
     Ast, EX_NAME, expr_at, list_at, list_len, none, ExprNode, GHOST_ARG_OPERATOR, type_at,
     TYPE_FUNCTION, type_name
 };
-use @vesper/front::parse::{MODE_LIFO_BIT, MODE_CONTENDED_BIT};
 use @vesper/check-data::types::{TyPass};
 use self::gate_diagnostic::{GateReason};
 use self::unknown_types::{param_node, fn_node};
@@ -12,7 +11,8 @@ use self::modes_4axis::{
     CAPSULE, SEAL, OPEN, OWNED, RESTRICTED, UNSEALABLE, symbol, bound, base_type
 };
 use self::modal_state::{Value, Flow, fail, plain, typed};
-use self::modal_types::{mentions, requirements, compatible, conflict};
+use self::modal_types::{mentions, requirements, compatible, modal_bits};
+use self::modal_transfer::{loses_order, call_conflict, parameter_word};
 use self::modal_graph::{facts};
 use self::index_binders::{generic_name};
 use self::modal_signatures::{typed_contract};
@@ -65,17 +65,35 @@ pub fn call(in a: Ast, in g: ChunkSeq[u64], inout s: Flow, e: ExprNode, ghost: b
     } else {
         Option::None
     };
-    for i in 0..wrapping_add(list_len(in a, e.c), receiver) {
+    let paired = sig.kind == TYPE_FUNCTION && id == none() && indirect.closure == none();
+    let params = if paired { sig.a } else { f.params };
+    let words = list_len(in a, params);
+    let count = list_len(in a, e.c) +% receiver;
+    if paired && words != count *% PAIR_WORDS {
+        fail(inout s, GateReason::NotCallable, e);
+        return result;
+    }
+    for i in 0..count {
         let self_arg = i < receiver;
-        let mut arg = argument(in a, list_at(in a, e.c, wrapping_sub(i, receiver)));
-        let mut p = param_node(in a, list_at(in a, f.params, i));
+        let row = if self_arg {
+            none()
+        } else {
+            list_at(in a, e.c, i -% receiver)
+        };
+        let mut arg = argument(in a, row);
         if self_arg {
             arg.expr = target.a;
         }
-        if sig.kind == TYPE_FUNCTION && id == none() && indirect.closure == none() {
-            let pos = wrapping_mul(i, PAIR_WORDS);
-            p.pass = wrapping_u8(list_at(in a, sig.a, pos));
-            p.ty = list_at(in a, sig.a, wrapping_add(pos, 1));
+        let pos = parameter_word(i, paired, PAIR_WORDS);
+        let slot = if pos < words {
+            list_at(in a, params, pos)
+        } else {
+            none()
+        };
+        let mut p = param_node(in a, if paired { none() } else { slot });
+        if paired {
+            p.pass = wrapping_u8(list_at(in a, params, pos -% 1));
+            p.ty = slot;
         }
         let proof = marked(in a, arg.expr, GHOST_ARG_OPERATOR);
         if proof != erased(in a, p.ty) {
@@ -103,15 +121,17 @@ pub fn call(in a: Ast, in g: ChunkSeq[u64], inout s: Flow, e: ExprNode, ghost: b
             fail(inout s, GateReason::GhostIndex, expr_at(in a, arg.expr));
         }
         let required = requirements(in a, in g, f, p.ty);
-        if (v.bits & MODE_LIFO_BIT) != 0
-            && pass == TyPass::Sink
-            && ((facts(in a, in g, p.ty) | required) & MODE_LIFO_BIT) == 0
-        {
+        let layout = modal_bits();
+        let moved = pass == TyPass::Sink;
+        let formal = if moved && (v.bits & layout.lifo) != 0 {
+            facts(in a, in g, p.ty)
+        } else {
+            0
+        };
+        if loses_order(v.bits, required, formal, moved, layout) {
             fail(inout s, GateReason::Lifo, e);
         }
-        if conflict(v.bits, required)
-            || ((v.bits & MODE_CONTENDED_BIT) != 0 && pass == TyPass::Inout)
-        {
+        if call_conflict(v.bits, required, pass == TyPass::Inout, layout) {
             fail(inout s, GateReason::ModeMismatch, expr_at(in a, arg.expr));
         }
         for j in 0..list_len(in a, f.generics) {
