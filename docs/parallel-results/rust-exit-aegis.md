@@ -298,6 +298,29 @@ The manuscript's §33.3 example still spells the egress constructor
 `CiphertextSlice::from_sealed`. That is the language-level API, and it is
 left for the owner's review.
 
+## Part 3b: the gate's admission decision
+
+`vesper/src/gate.ves` (`admit`) decides whether a request frame may reach
+the Vault opener: shorter than the 28-byte Vault header is refused first,
+and a sequence number not strictly above the last authenticated one is a
+replay. `VaultEnclaveGate::run` passes the frame length and the header's
+sequence number (read by Vault's own ported `FrameHeader::parse`) and acts
+on the verdict; the window still advances only after Vault authenticated
+the frame. Divergence checks `gate_len` (a bare header counted as too
+short) and `gate_replay` (the last sequence number admitted again) are
+caught by `header_length_is_the_admission_boundary` and
+`replayed_and_reordered_requests_are_rejected`; every other `vault_gate`,
+`toctou` and `zero_alloc` test passes unchanged, so the gate still
+allocates nothing after warm-up.
+
+What stays Rust, and why: the gate owns Vault `AeadOpener`/`AeadSealer`
+objects backed by `SecretSlot` (locked, non-dumpable pages, Vault lane 3),
+the bounce aperture is a shared-memory simulation with `Drop`-based grant
+accounting, and `linear.rs` is an atomic leak ledger. None of them can be
+expressed in Vesper source until Vault's secret slots, atomics in source
+(#1037) and callbacks (G5) exist there. Moving the rest of part 3b is
+blocked on those, not on this crate.
+
 ## What is left
 
 The crate's remaining Rust, by the part that will move it:
@@ -305,7 +328,7 @@ The crate's remaining Rust, by the part that will move it:
 | Rust | Lines | Part | Needs |
 | --- | --: | --- | --- |
 | `cca.rs`, `corim.rs` rest: public types, ECDSA `verify_sign1`, `ec_public_key_from_pem`, test encoders, adapters | 1,153 | part 4 | SHA-2 and ECDSA behind lane 17's shim |
-| `gate.rs`: the Vault-keyed gate | 251 | part 3b | Vault `SecretSlot`s in Vesper (lane 3), the aperture (#1037), callbacks (G5) |
+| `gate.rs`: the Vault-keyed gate (admission decision already in Vesper) | 251 | part 3b rest | Vault `SecretSlot`s in Vesper (lane 3), the aperture (#1037), callbacks (G5) |
 | `gpa.rs`, `host.rs`, `linear.rs` | 1,012 | part 3 | atomics in source (#1037) for the leak ledger |
 | `intel.rs`, `amd.rs`: collateral, TCB status, CRL floors | 1,655 | part 4 | JSON collateral in Vesper; X.509 and ECDSA behind lane 17's shim |
 | `chain.rs`, `roots.rs`: X.509 paths, PKIX PEM keys, pinned roots | 772 | part 4 | lane 17's shim (vetted crypto, never hand-rolled) |
@@ -321,3 +344,86 @@ PR #1415).
 ## Platforms run
 
 Part 2b locally on Windows x86-64 MSVC (Rust 1.100.0): `cargo test --locked -p vesper-aegis`, `port_differential` (14 suites, 0 differences vs `0f5a9eba809fd81ad7050d7d083a0e729ce009d4`), `DIVERGENT` checks (`cbor`, `cca`, `cose`, `corim`, `corim_cca`), ABBA (`bench-abba.sh flip-gate`, `n=30`, `RUSTFLAGS="-C target-cpu=native"`), `cargo +1.100.0 clippy`, `rustfmt --check`, `vesper fmt --check`, and `tools/bazel/sync_build_files.py --check`.
+
+## Part 4a: signatures and digests through `@vesper/crypto` (#7774)
+
+Every ECDSA verification of a hardware signature and every SHA-2 digest in
+`crates/vesper-aegis/src` is now a call of the `sigs` module of
+`@vesper/aegis`, which calls `@vesper/crypto` (`ecdsa_verify`,
+`rsa_verify`, `hash_into`) and so `vesper-crypto-sys`. The Rust crate no
+longer calls `ring` itself (`ring` is a dev-dependency of the differential
+tests); `ring` and `rustls-webpki` stay linked through the certificate path
+check in `chain.rs`, which part 4b ports. AMD's RSA-PSS/SHA-384 certificate
+signature form (`AmdRsaPssSha384`) verifies through the same door.
+The digests of this crate are byte-identical to ring's (every test and the
+recorded differential digests pass unchanged); `sigs` has a divergence
+check (`VESPER_AEGIS_DIVERGE=sigs`: ECDSA verdicts inverted, caught by the
+`attestation` tests).
+
+## Part 4b: X.509 path validation in Vesper (#7774)
+
+`rustls-webpki` is gone from the runtime dependencies of `vesper-aegis`
+(and `rustls-pki-types`: both are dev-dependencies now, the reference the
+Vesper validator is compared with). The path building, signature checks and
+revocation checks of `chain.rs` are the `pki_*` modules of `@vesper/aegis`:
+
+| Module | Port of |
+|---|---|
+| `pki_der.ves` | webpki `der.rs`, `time.rs`, `error.rs`: strict DER reader, X.509 times, error words and ranks |
+| `pki_cert.ves` | `cert.rs`, `x509.rs`, `trust_anchor.rs`: certificate and trust-anchor parsing (v1 anchors too) |
+| `pki_crl.ves` | `crl/mod.rs`, `crl/types.rs`: CRL parsing, issuing distribution points, revoked entries, `authoritative`, key usage |
+| `pki_path.ves` | `verify_cert.rs`, `signed_data.rs`: depth-first path building as an explicit stack, budgets (100 signatures, 200,000 build calls, 6 sub-CAs), the `CHAIN_ALGS` table, distrusted SPKIs, `verify_path` |
+| `distrusted.ves` | webpki's eight distrusted P-384 issuing-CA keys |
+
+`src/pki.rs` is the adapter: one blob (leaf, intermediates, root, CRLs), a
+word list that says where each is, a work buffer sized by `pki_work_words`,
+and a table that turns the validator's error words back into webpki's
+variant names for `AttestError::CertificateChain`. `chain.rs` keeps its
+public API (`TrustRoot`, `verify_chain`, `verify_chain_with_crls`,
+`verify_issued_by`, `verify_by_certificate`).
+
+| `pki_names.ves` | `subject_name/mod.rs`, `dns_name.rs`, `ip_address.rs`: name constraints (DNS and IP matching, fail-closed directory, URI and other forms, the 250,000-comparison budget) |
+
+Name constraints follow webpki exactly, quirks included: a certificate's
+constraints bind every certificate below it (the anchor's bind the whole
+path), unsupported name forms fail every permitted subtree and match every
+excluded one, and bytes left over after the two subtree lists are reported
+only after the names were checked.
+
+One thing differs from webpki: the `...Context` error payloads (the
+algorithm ids of an unsupported signature algorithm, the EKUs present) are
+not produced; the variant names are.
+
+`vesper-crypto-sys` gains two additive ECDSA codes, `P256_SHA384_ASN1` (5)
+and `P384_SHA256_ASN1` (6), because webpki's `CHAIN_ALGS` accepts those
+curve/digest pairs and the path validator must too.
+
+`tests/chain_differential.rs` runs generated chains (0 to 3 intermediates,
+random curves, basicConstraints, path lengths, EKUs, key usages, validity
+windows, critical unknown extensions, SANs, CRL distribution points) with
+CRLs (issuing distribution points and scopes, reason codes, invalidity
+dates, stale lists), each with 12 seeded mutations (truncation, appended
+byte, bit flips) and under three revocation modes, against the old webpki
+glue: 0 differing verdicts across about 20,000 comparisons per seed set
+(`VESPER_AEGIS_DIFF_SEED`, `VESPER_AEGIS_DIFF_CASES`). It found two layout
+and ordering bugs while the port was written. The vendor samples and every
+earlier aegis test pass unchanged. Divergence checks: `pki_revoked`,
+`pki_expiry`, `pki_time`, `pki_ca`, `pki_nc_permit`, `pki_nc_ip`. The first version of this
+part refused name-constrained chains; Codex review pointed out that breaks
+the 0-diff rule, and the owner chose to port the matching (pinned cases in
+`name_constraints_match_webpki`, the budget in
+`name_constraint_budget_is_enforced`, and the generator now gives CAs
+permitted and excluded DNS, IP, directory and e-mail subtrees and
+certificates DNS, IP, e-mail and URI names; 14 seeds of 1,500 chains
+agree).
+
+Speed (A B B A, 5 epochs, valid 0-3 intermediate chains with CRLs, release,
+4-core cloud box): Vesper 1.48 s against webpki 1.50 s for 1,000 path
+validations, ratio 0.99 (`chain_validation_speed`, run with `--ignored`). After the
+name-constraint port, three more runs gave 1.10, 1.00 and 1.02 against a
+webpki time that itself moved from 1.15 s to 1.50 s between runs on the
+shared box, so the ratio is about 1.0 with that noise.
+Both are dominated by the ECDSA verifications in ring.
+
+Left for `vesper-aegis`: the Vault gate and leak ledger (part 3b).
+
