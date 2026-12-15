@@ -316,7 +316,7 @@ fn fill_wire(inout row: LField, kind: u8, scalar: u8, name: Sp, len: u64) {
 }
 
 fn blank_disc() -> Disc {
-    Disc { negative: false, mag: 0, huge: false }
+    Disc { negative: false, hi: 0, mag: 0 }
 }
 
 fn blank_pend_fn() -> PendFn {
@@ -327,39 +327,55 @@ fn blank_pend_rec() -> PendRec {
     PendRec { key: sp(0, 0), node: blank_node(), first: 0, count: 0 }
 }
 
-// The value of an enum variant: `negative`, a magnitude and whether it
-// overflows 64 bits (`huge`).
+// The value of an enum variant: `negative`, and its magnitude as the 128-bit
+// words `hi` and `mag` (at most `i128::MAX`, as Rust's `i128`).
 copy struct Disc {
     negative: bool,
+    hi: u64,
     mag: u64,
-    huge: bool,
 }
 
 const U64_LIMIT: u64 = 18446744073709551615;
+// The high word of `i128::MAX`.
+const I128_MAX_HIGH: u64 = 9223372036854775807;
 const U32_MAX: u64 = 4294967295;
 const U16_MAX: u64 = 65535;
 const U8_MAX: u64 = 255;
 const BITS_BYTE: u64 = 8;
 const BITS_SHORT: u64 = 16;
 const BITS_INT: u64 = 32;
+const ENUM_OVERFLOW: Str = "enum overflow";
 
-// `value + 1`.
+// Whether `v` is `i128::MAX`, which has no successor.
+fn disc_is_last(v: Disc) -> bool {
+    !v.negative && v.hi == I128_MAX_HIGH && v.mag == U64_LIMIT
+}
+
+// `value + 1`; `v` is not `i128::MAX`.
 fn disc_next(v: Disc) -> Disc {
-    if v.negative && v.mag > 0 {
-        return Disc { negative: v.mag > 1, mag: (v.mag -% 1), huge: v.huge };
+    if v.negative && (v.hi > 0 || v.mag > 0) {
+        let mut hi = v.hi;
+        let mut mag = v.mag;
+        if mag == 0 {
+            hi = (hi -% 1);
+            mag = U64_LIMIT;
+        } else {
+            mag = (mag -% 1);
+        }
+        return Disc { negative: hi > 0 || mag > 0, hi: hi, mag: mag };
     }
-    if v.huge || v.mag == U64_LIMIT {
-        return Disc { negative: false, mag: U64_LIMIT, huge: true };
+    if v.mag == U64_LIMIT {
+        return Disc { negative: false, hi: (v.hi +% 1), mag: 0 };
     }
-    Disc { negative: false, mag: (v.mag +% 1), huge: false }
+    Disc { negative: false, hi: v.hi, mag: (v.mag +% 1) }
 }
 
 // Whether `v` lies in `[0, 2^bits)`.
 fn disc_fits(v: Disc, bits: u64) -> bool {
-    if v.negative && v.mag > 0 {
+    if v.negative && (v.hi > 0 || v.mag > 0) {
         return false;
     }
-    if v.huge {
+    if v.hi > 0 {
         return false;
     }
     v.mag <= bits_max(bits)
@@ -401,7 +417,7 @@ fn rust_enum(
     let mut names: ChunkSeq[Sp] = ChunkSeq::new[Sp]();
     let mut rows: ChunkSeq[LVar] = ChunkSeq::new[LVar]();
     let mut values: ChunkSeq[Disc] = ChunkSeq::new[Disc]();
-    let mut next = Disc { negative: false, mag: 0, huge: false };
+    let mut next = Disc { negative: false, hi: 0, mag: 0 };
     for k in 0..count {
         let var = node_at(in tree, (first +% k));
         if var.kind != VARIANT {
@@ -413,10 +429,13 @@ fn rust_enum(
         if var.ty != var.end_ty {
             let lit = ty_of(inout st, var);
             let n = integer_at(inout st, lit);
-            value = Disc { negative: n.negative && n.mag > 0, mag: n.mag, huge: n.huge };
+            value = Disc { negative: n.negative && (n.hi > 0 || n.lo > 0), hi: n.hi, mag: n.lo };
         }
-        rows.push(LVar { name: id, negative: value.negative, mag: value.mag });
+        rows.push(LVar { name: id, negative: value.negative, hi: value.hi, mag: value.mag });
         values.push(value);
+        if disc_is_last(value) {
+            return syntax(inout st, in ENUM_OVERFLOW);
+        }
         next = disc_next(value);
     }
     let repr_text = ty_of(inout st, d);

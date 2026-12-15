@@ -18,7 +18,7 @@ use self::model::{
 };
 use self::text::{
     BYTE_COMMA, BYTE_DOT, BYTE_LBRACKET, BYTE_LPAREN, BYTE_MINUS, BYTE_RBRACKET, BYTE_LT,
-    BYTE_RPAREN, BYTE_SPACE, Sp, all_ident_bytes, digits_value, eq_str, find_byte, find_seq,
+    BYTE_RPAREN, BYTE_SPACE, Sp, all_ident_bytes, digits_value128, eq_str, find_byte, find_seq,
     is_alnum, is_space, put, put_signed, put_u64, rfind_seq, sp, starts_with_str, trim_range
 };
 use @vesper/tool-kit::{byte_at, same};
@@ -129,6 +129,8 @@ const SIGN_BIT: u64 = 9223372036854775808;
 const I32_MAX: u64 = 2147483647;
 pub const I32_MIN_BITS: u64 = 18446744071562067968;
 const U64_MAX: u64 = 18446744073709551615;
+// `i128::MAX` has this high word at most (2^63 - 1).
+const I128_HIGH_LIMIT: u64 = 9223372036854775808;
 const MAX_SYNTAX_DEPTH_WORDS: u64 = 2;
 
 pub fn node_at(in tree: Declarations, i: u64) -> DeclarationNode {
@@ -233,12 +235,15 @@ pub copy struct Int {
     pub ok: bool,
     pub negative: bool,
     pub mag: u64,
-    // The magnitude does not fit 64 bits.
+    // The magnitude does not fit 64 bits (`mag` saturates then).
     pub huge: bool,
+    // The magnitude as 128-bit words, at most `i128::MAX`.
+    pub hi: u64,
+    pub lo: u64,
 }
 
 fn int_failed() -> Int {
-    Int { ok: false, negative: false, mag: 0, huge: false }
+    Int { ok: false, negative: false, mag: 0, huge: false, hi: 0, lo: 0 }
 }
 
 // `integer`: a Rust integer constant with an optional sign, radix prefix,
@@ -281,33 +286,14 @@ pub fn parse_integer(in text: Slice[u8]) -> Int {
             digits.push(c);
         }
     }
-    let mut v: u64 = 0;
-    if digits_value(in digits.as_slice(), radix, inout v) {
-        return Int { ok: true, negative: negative, mag: v, huge: false };
+    let mut hi: u64 = 0;
+    let mut lo: u64 = 0;
+    if !digits_value128(in digits.as_slice(), radix, inout hi, inout lo) || hi >= I128_HIGH_LIMIT {
+        return int_failed();
     }
-    // Digits only, but too many of them: wider than 64 bits.
-    let mut digits_only = digits.len() > 0;
-    for i in 0..digits.len() {
-        let c = byte_at(in digits.as_slice(), i);
-        if !is_alnum(c) {
-            digits_only = false;
-        }
-    }
-    if digits_only {
-        let mut probe: u64 = 0;
-        // Every digit valid in the radix but the total overflowed.
-        let mut valid = true;
-        for i in 0..digits.len() {
-            let one = digits.as_slice()[i..(i +% 1)];
-            if !digits_value(in one, radix, inout probe) {
-                valid = false;
-            }
-        }
-        if valid {
-            return Int { ok: true, negative: negative, mag: U64_MAX, huge: true };
-        }
-    }
-    int_failed()
+    let huge = hi != 0;
+    let mag = if huge { U64_MAX } else { lo };
+    Int { ok: true, negative: negative, mag: mag, huge: huge, hi: hi, lo: lo }
 }
 
 fn ends_with_text(in s: Slice[u8], in suffix: Str) -> bool {
