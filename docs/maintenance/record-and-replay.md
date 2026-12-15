@@ -92,12 +92,20 @@ every signature and type layout, so it can be generated (see the cost table).
 
 `vesper test` refuses a package whose closure has a `[package] objects` entry (`@vesper-std/hash-sys`
 for BLAKE3, so `@vesper/fmt`): the unit-test engine has no object linker. Its replay is a program
-instead: the same glue, with `pub fn main() -> u64` returning a bit per function that did not
-replay (0 when all did), in `tests/executable/<name>`. `aspect acceptance test-goldens` builds it with
-`vesper build` and runs it; a mutant is caught when it exits non-zero. The calls that need the host
-itself (`blake3`) are left out of the golden. `vesper-fmt` (`tests/executable/fmt`) and
-`vesper-lean-syntax` (`tests/replay/lean-syntax`, a unit-test replay) were retired this way (#7776); a
-crate whose Rust is gone has no `crates/<name>/replay`, so its replay lives under `tests/`.
+instead, in `tests/executable/<name>`: `pub fn main() -> u64` returns a bit per function that did not
+replay (0 when all did). `aspect acceptance test-goldens` builds it with `vesper build` and runs it; a
+mutant is caught when it exits non-zero. Host calls such as `blake3` replay there too
+(`capability_ceiling` lists `Ffi[Blake3]`).
+
+A package's sources and the files it embeds with `include_str` are limited to 1 MiB together, so a
+golden over 1 MiB is split across packages. The glue is a library (`tests/executable/fmt-glue`:
+`rows`, `mismatches`) and each golden file is an executable of ten lines beside it
+(`fmt`, `fmt-large-1` to `fmt-large-4`; the large ones hold the 40 `format` rows whose source is over
+40 KB). Mutants go in the package that exercises them.
+
+`vesper-fmt` (`tests/executable/fmt*`) and `vesper-lean-syntax` (`tests/replay/lean-syntax`, a unit-test
+replay) were retired this way (#7776); a crate whose Rust is gone has no `crates/<name>/replay`, so its
+replay lives under `tests/`.
 
 An owned handle result (`RecoveryFormat`) is not recordable by the flat recorder. For `vesper-fmt` the
 recording at the tag had one row per accessor (`recovery_ok`, `recovery_edits`, ...) written from the
