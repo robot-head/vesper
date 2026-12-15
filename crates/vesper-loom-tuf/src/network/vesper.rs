@@ -393,7 +393,7 @@ fn run_update(
     let mut document = Some(initial);
     let mut last_sample = started;
     let staged_bytes = loop {
-        let prior = (update_ends.len(), stamp.len(), snapshot.len());
+        let mut checkpoint_due = false;
         let mut path = Vec::new();
         let action = binding::tuf_stage_next(
             &mut plan,
@@ -401,6 +401,7 @@ fn run_update(
             target,
             document.as_deref().unwrap_or_default(),
             document.is_none(),
+            &mut checkpoint_due,
             &mut pending,
             &mut path,
             &mut updates,
@@ -414,9 +415,7 @@ fn run_update(
         );
         // The Vesper planner appends a root or fills one of the two signed
         // top-level documents. Sync its authenticated prefix before any GET.
-        if (sink.is_some() || local.is_some())
-            && prior != (update_ends.len(), stamp.len(), snapshot.len())
-        {
+        if (sink.is_some() || local.is_some()) && checkpoint_due {
             let now = SystemTime::now();
             if now < last_sample {
                 return crate::fail("system clock moved backward during verification");
