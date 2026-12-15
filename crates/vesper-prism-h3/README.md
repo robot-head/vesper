@@ -119,6 +119,36 @@ stream. Both paths deliver `SessionDatagram` events. The receive queue
 holds up to 64 datagrams and 256 KiB between driver polls. Excess
 datagrams count toward the session's dropped total.
 
+## Scheduled HTTP/3 in Vesper
+
+Use `@vesper/prism-h3-endpoint::service` to drive the Vesper HTTP and
+WebTransport APIs on a scheduled Warp connection. This path retains
+the channel's recovery, key updates, connection IDs and path selection.
+It needs no Rust transport adapter.
+
+1. Call `scheduled_attach`, then pass the resulting endpoint to
+   `service_new` with the same HTTP configuration as the client or server
+   core. Keep both the service and core for the connection's lifetime.
+2. Run `scheduled_receive_from`, `scheduled_send_to` and the usual
+   deadline handling on `service.endpoint`. The Linux queue helpers
+   accept this same endpoint.
+3. After receiving packets or when the application has work, call
+   `service_begin` with the current time. It returns false until handshake
+   confirmation, on a nested call or after closure. While it is active,
+   use `service.driver` for requests, WebTransport streams and Prism
+   dispatch. Both sides share a single stream table. Wait until the
+   application returns it before polling the transport again.
+4. Finish this turn with `service_client_poll` or `service_server_poll`.
+   The poll processes incoming streams and schedules outgoing frames
+   up to the available packet budget. It restores stream ownership before
+   returning. For a handler failure, `service_pause` restores ownership
+   without polling. Read the events with `warp_events` and start another
+   turn to answer a request. Run the scheduler until idle.
+5. Between turns call `service_datagram` for a WebTransport message.
+   A queued QUIC datagram makes a second offer return `NotReady`. Capsule
+   delivery uses the CONNECT stream and the regular HTTP poll. On teardown
+   call `endpoint_dispose` and release the channel and TLS state.
+
 ## Opt-in transport for existing applications
 
 Enable the Cargo feature `vesper-endpoint` to use
@@ -406,6 +436,10 @@ The HTTP/3 test uses UDP for its handshake and ticket exchanges, then
 tests HTTP and WebTransport application packets over each transport.
 For each mapped packet the test occupies the only free TX slot, checks
 that the stalled packet stays pending and delivers it after completion.
+The scheduled test continues on the connection used for the 64 echoes.
+It rotates the traffic keys, routes a POST larger than the initial
+stream window through Prism and opens a WebTransport session. A truncated
+quarter stream ID checks that the HTTP/3 error reaches the peer.
 A separate pair of raw connections shares one launch reservation and
 uses fresh test keys for 65 STREAM echoes through the same socket path.
 Each direction reserves one queued STREAM per round. The test checks
