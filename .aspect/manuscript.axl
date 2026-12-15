@@ -4008,6 +4008,61 @@ def _resume_part(source, first, last):
     _require(len(parts) == 2 and last in parts[1], "Missing or ambiguous continuation source " + first)
     return (first + parts[1].partition(last)[0]).rstrip()
 
+_SCALAR_PRODUCER = "packages/vesper-codegen-scalar/src/lib.ves"
+_SCALAR_BODY = "packages/vesper-codegen-scalar/src/body.ves"
+_SESSION_NATIVE = "packages/vesper-native-lib/src/session.ves"
+_PRODUCER_TAGS = [
+    "PLAN_ICMP", "PLAN_BINOP", "BIN_IADD", "BIN_ISUB", "BIN_IMUL", "BIN_UDIV", "BIN_UREM", "BIN_SREM",
+    "CC_EQ", "CC_NE", "CC_SLT", "CC_SLE", "CC_SGT", "CC_SGE", "CC_UNSIGNED",
+]
+
+def _producer_wiring(source):
+    arm = _resume_part(source, "fn plan_binary(", "\n    }")
+    _require("""let coerce_words = widen_u64(result_word | (lhs_word << 8) | (rhs_word << 16));""" in arm and
+             arm.endswith("""ops.plan_word(
+            inout self.plan,
+            func_index,
+            block_index,
+            inst_index,
+            op,
+            unsigned,
+            coerce_words
+        );""") and arm.count("ops.plan_word(") == 1,
+             "Changed checked binary plan dispatch")
+    _require("append_record(inout self.plan, func_index, block_index, inst_index, code, a, b);" in
+             _resume_part(source, "fn record(", "\n    }"), "Changed scalar record layout")
+
+def _copy_wiring(body):
+    _require("""if kind == INST_PLANNED {
+            append_planned(in self.plan, planned, inout o);
+        }""" in _resume_part(body, "fn body_inst(", "\n    }"), "Changed plan transfer")
+
+def _producer_text(source, util, body):
+    _copy_wiring(body)
+    error, _ = catch(_copy_wiring, body.replace("in self.plan, planned, inout o", "in self.plan, 0, inout o"))
+    _require(error, "Accepted the wrong scalar record offset")
+    _producer_wiring(source)
+    bad = source.replace("op,\n            unsigned,\n            coerce_words", "op,\n            true,\n            coerce_words")
+    error, _ = catch(_producer_wiring, bad)
+    _require(error, "Ignored comparison signedness")
+    raw = "\n".join([
+        _resume_part(util, "pub fn u64_at(", "\n}") + "\n}",
+        _resume_part(body, "const PLAN_RECORD_WORDS:", "// `IntegerKind::wide`"),
+        _resume_part(util, "pub fn add(", "\n}") + "\n}",
+        _resume_part(source, "const PLAN_ICMP:", "const PLAN_BNOT:"),
+        _resume_part(source, "const BIN_IADD:", "const BIN_BAND:"),
+        _resume_part(source, "const CC_EQ:", "// Integer kinds."),
+        _resume_part(source, "pub copy struct Ops {", "\n}") + "\n}",
+        _resume_part(source, "fn append_record(", "// The decisions of one program."),
+    ])
+    # Keep the planner's numbers separate from the emitter's constants
+    # in the standalone module. Every definition and use must be present.
+    _require("PRODUCER_" not in raw, "Unexpected producer alias")
+    for tag in _PRODUCER_TAGS:
+        _require(raw.count("const " + tag + ":") == 1 and raw.count(tag) >= 2, "Missing scalar tag " + tag)
+        raw = raw.replace(tag, "PRODUCER_" + tag)
+    return raw
+
 # Check the calls surrounding the extracted loops. This is a drift check;
 # the SSA environment and successful builder checks are explicit proof inputs.
 def _resume_wiring(body, handlers, api, builder):
@@ -4267,7 +4322,16 @@ def _resolver_text(ssa, func, types):
         "impl Func {\n" + "\n\n".join(layout) + "\n}",
     ]) + "\n"
 
-def _session_text(control, api, codes, builder, emitter, body):
+def _completion_path(native):
+    entry = _resume_part(native, "pub fn define_session_entry(", "\n}")
+    _require("""session_complete(inout b, ctx, scalar, res_kind, val, violation);
+    seal_all_blocks(inout b);
+    builder_finalize(inout b);""" in entry, "Changed session entry completion")
+
+def _session_text(control, api, codes, builder, emitter, body, native):
+    _completion_path(native)
+    error, _ = catch(_completion_path, native.replace("scalar, res_kind, val, violation", "false, res_kind, val, violation"))
+    _require(error, "Accepted changed return convention")
     methods = [_resume_part(builder, header, "\n    }") + "\n    }" for header in [
         "    pub fn binary_imm(",
         "    pub fn unary(",
@@ -4338,6 +4402,12 @@ def _session_text(control, api, codes, builder, emitter, body):
         _resume_part(body, "fn session_failure(", "\n}") + "\n}",
     ])
     wrappers.append(_resume_part(emitter, "pub fn temp(", "\n}") + "\n}")
+    wrappers.extend([_resume_part(native, "pub const " + name + ":", ";") + ";" for name in [
+        "CTX_RESULT", "EXIT_COMPLETE", "EXIT_ABI_VIOLATION",
+    ]])
+    wrappers.extend([_resume_part(native, header, "\n}") + "\n}" for header in [
+        "pub fn session_exit_v2(", "pub fn session_violation_v2(", "fn session_complete(",
+    ]])
     raw = "\n\n".join(wrappers)
     _require(raw.count("NativeBuilder") == 1 and "SessionBuilder" not in raw, "Changed API builder aliases")
     return "\n\n".join([
@@ -4677,6 +4747,9 @@ _PLAN_TOTAL = [
 ]
 
 _SESSION_ENTRIES = {
+    "Complete": "session_complete",
+    "ExitV": "session_exit_v2",
+    "ViolationV": "session_violation_v2",
     "j": "def_var",
     "k": "temp",
     "c": "Builder::iconst",
@@ -4696,6 +4769,12 @@ _SESSION_ENTRIES = {
 }
 
 _SESSION_REGIONS = [
+    ("ExitV", "e", [("ExitV0", "e"), ("ExitV", "ExitV0")]),
+    ("ViolationV", "v", [("ViolationV0", "v"), ("ViolationV", "ViolationV0")]),
+    ("Complete", "ExitV i ViolationV", [
+        ("Complete3", "ViolationV"), ("Complete1", "ExitV Complete3"), ("Complete2", "i ExitV Complete3"),
+        ("Complete0", "Complete1 Complete2"), ("Complete", "Complete0"),
+    ]),
     ("Failure", "i e", [("Failure0", "i e i"), ("Failure", "Failure0")]),
     ("j", "W", [("j0", "W"), ("j", "j0")]),
     ("k", "j", [("k0", "j"), ("k", "k0")]),
@@ -4745,6 +4824,7 @@ _SESSION_REGIONS = [
 ]
 
 _SESSION_TOTAL = [
+    "const$CTX_RESULT", "const$EXIT_COMPLETE", "const$EXIT_ABI_VIOLATION",
     "const$SESSION_CTX_RESULT",
     "const$SESSION_EXIT_FAILED",
     "Builder::value_type",
@@ -4763,6 +4843,7 @@ _SESSION_TOTAL = [
 ]
 
 _RESUME_ENTRIES = {
+    "Copy": "append_planned",
     "S": "continuation_slot",
     "V": "resume_values",
     "A": "Func::push_args",
@@ -4800,6 +4881,8 @@ def _resume_label(key):
     return name if key == prefix else "$block_" + name + "_" + key[len(prefix):]
 
 _RESUME_REGIONS = [
+    ("Copy1", "Copy1", [("Copy4", "Copy1"), ("Copy2", "Copy4"), ("Copy3", ""), ("Copy1", "Copy2 Copy3")]),
+    ("Copy", "Copy1", [("Copy0", "Copy1"), ("Copy", "Copy0")]),
     ("S1", "S1", [
         ("S17", ""), ("S19", ""), ("S18", "S19"), ("S16", "S17 S18"), ("S14", "S16"), ("S15", "S16"),
         ("S13", "S14 S15"), ("S11", "S13"), ("S12", "S13"), ("S2", "S11 S12"), ("S3", "S2"), ("S7", "S2"),
@@ -4962,7 +5045,11 @@ _RESUME_FUSED.update({
     for tag in ["Alias0", "Alias1", "Alias2", "Alias3", "Fetch0", "Use0"]
 })
 _RESUME_FUSED.update({_resume_label(tag + "0"): _PLAN_ENTRIES[tag] for tag in _PLAN_WRAPPERS})
-_RESUME_TOTAL = _STRING_TOTAL + _SESSION_TOTAL + _RESOLVER_TOTAL + _PLAN_TOTAL + [
+_PRODUCER_TOTAL = ["const$PRODUCER_" + tag for tag in _PRODUCER_TAGS] + [
+    "const$PLAN_RECORD_WORDS", "const$PLAN_REQUEST_START", "const$PLAN_REQUEST_END", "u64_at",
+    "Ops::is_comparison", "Ops::plan_cc", "Ops::word_request", "Ops::plan_word", "add", "append_record",
+]
+_RESUME_TOTAL = _STRING_TOTAL + _SESSION_TOTAL + _RESOLVER_TOTAL + _PLAN_TOTAL + _PRODUCER_TOTAL + [
     "Builder::declare_var", "const$EMPTY_KEY", "const$FIRST_TABLE", "const$HASH_MULTIPLIER", "const$HASH_SHIFT",
     "const$MAX_LOAD_PERCENT", "const$PERCENT", "key", "slot_of", "wrapping_shr_u64",
     "const$CONVERT_LAST", "const$CV_BITCAST", "const$CV_BITCAST_LE", "const$CV_UEXTEND", "is_cv", "is_unary", "ty_i64",
@@ -5008,15 +5095,19 @@ def _resume_equations(executable):
 def _resume_module(report, executable):
     proof = _resume_report(report, executable)
     equations = _resume_equations(executable)
-    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3", "J9", "B8", "B34", "O6", "N13", "I10", "Q19", "K6", "G12", "M12", "U10", "W18", "j0", "k0", "Local0", "Machine2", "Read11", "Use0", "Planned10", "Planned13", "Operand0", "Coerce0", "Packet0"]:
+    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3", "J9", "B8", "B34", "O6", "N13", "I10", "Q19", "K6", "G12", "M12", "U10", "W18", "j0", "k0", "Local0", "Machine2", "Read11", "Use0", "Planned10", "Planned13", "Operand0", "Coerce0", "Packet0", "Copy4"]:
         bad = executable.replace("«" + _resume_label(key) + "»", "«altered»")
         error, _ = catch(_resume_equations, bad)
         _require(error, "Accepted changed continuation blocks")
     for bad in [
         report.replace("«" + _resume_label("S1") + _ARENA_FUEL + "»", "«altered»"),
         report.replace(_RESUME_ENTRIES["D"] + ": fuel", "missing"),
+        report.replace("append_planned: fuel", "append_planned: partial"),
+        report.replace("Ops::plan_word: total", "Ops::plan_word: partial"),
+        report.replace("const$PRODUCER_CC_SLE: total", "const$PRODUCER_CC_SLE: partial"),
         report.replace("planned_packet: fuel", "planned_packet: total"),
         report.replace("session_failure: fuel", "session_failure: total"),
+        report.replace("session_complete: fuel", "session_complete: total"),
         report.replace("operand: fuel", "operand: total"),
         report.replace("const$SCALAR_BIN_UREM: total", "const$SCALAR_BIN_UREM: partial"),
         report.replace("Func::inst_block: total", "Func::inst_block: partial"),
@@ -5042,8 +5133,67 @@ def _resume_module(report, executable):
 
 _RESUME_CONTROL = "StatefulResumeControl.ves"
 _RESUME_CONTROL_RESULT = "42"
+def _producer_probe(source):
+    # Populate the complete production Ops record with distinct symbol
+    # IDs. No field selection or numeric tag is inferred from the result.
+    declaration = _resume_part(source, "pub copy struct Ops {", "\n}")
+    fields = [
+        line.strip().partition(":")[0]
+        for line in declaration.splitlines()
+        if line.strip().endswith(": u32,") and not line.strip().startswith("//")
+    ]
+    initial = ", ".join([name + ": " + str(i + 1) for i, name in enumerate(fields)])
+    cases = [
+        ("plus", "true", 5, 1),
+        ("wrapping_add", "true", 5, 1),
+        ("minus", "true", 5, 2),
+        ("wrapping_sub", "true", 5, 2),
+        ("star", "false", 5, 3),
+        ("wrapping_mul", "false", 5, 3),
+        ("slash", "true", 5, 4),
+        ("slash", "false", 0, 0),
+        ("percent", "true", 5, 5),
+        ("percent", "false", 5, 6),
+        ("eq", "true", 4, 1),
+        ("ne", "true", 4, 2),
+        ("lt", "true", 4, 7),
+        ("le", "true", 4, 8),
+        ("le", "false", 4, 4),
+        ("gt", "false", 4, 5),
+        ("ge", "true", 4, 10),
+        ("tilde", "true", 0, 0),
+    ]
+    tests = [
+        "    if !record_matches(in ops, ops.%s, %s, %d, %d) { return false; }" % entry
+        for entry in cases
+    ]
+    return """
+fn record_matches(in ops: Ops, op: u32, unsigned: bool, code: u64, arg: u64) -> bool {
+    let mut plan = ChunkSeq::new[u64]();
+    plan.push(42);
+    ops.plan_word(inout plan, 17, 21, 31, op, unsigned, 5678);
+    if at64(in plan, 0) != 42 { return false; }
+    if code == 0 { return plan.len() == 1; }
+    let mut payload = ChunkSeq::new[u64]();
+    payload.push(80);
+    append_planned(in plan, 1, inout payload);
+    if payload.len() != 4 || at64(in payload, 0) != 80 || at64(in payload, 1) != code
+        || at64(in payload, 2) != arg || at64(in payload, 3) != 5678 { return false; }
+    plan.len() == 7 && at64(in plan, 1) == 17 && at64(in plan, 2) == 21 &&
+        at64(in plan, 3) == 31 && at64(in plan, 4) == code && at64(in plan, 5) == arg &&
+        at64(in plan, 6) == 5678
+}
+
+fn producer_probe() -> bool {
+    let ops = Ops { """ + initial + """ };
+""" + "\n".join(tests) + """
+    true
+}
+"""
+
 _RESUME_MAIN = """
 fn main() -> u64 {
+    if !producer_probe() { return 114; }
     let mut names = ChunkSeq::new[u64]();
     let mut params = ChunkSeq::new[u64]();
     if continuation_slot(in names, in params, 0, 1) != NONE64 { return 1; }
@@ -5172,6 +5322,27 @@ fn main() -> u64 {
         || failure.raw.f.arg(6, 1) != failure_ctx.id || failure.raw.f.inst(7).imm != wrapping_u64(failed)
         || failure.raw.f.blk(prior_block).last != 8 || failure.raw.f.result(9, 0) != next_zero.id {
         return 115;
+    }
+    let mut success = SessionBuilder { raw: new_builder(sig, in abi.as_slice()), helpers: ChunkSeq::new[Func]() };
+    let trap_block = create_block(inout success);
+    let join_block = create_block(inout success);
+    switch_to_block(inout success, join_block);
+    let pointer = Value { id: success.raw.append_block_param(join_block.id, TyCode::I64) };
+    session_complete(inout success, pointer, true, 0, pointer, trap_block);
+    if !success.raw.ok() || success.raw.position != trap_block.id || success.raw.f.insts.len() != 5
+        || success.raw.f.arg(0, 0) != pointer.id || success.raw.f.inst(1).imm != 0
+        || success.raw.f.blk(join_block.id).last != 2 || success.raw.f.inst(3).imm != wrapping_u64(violation_status)
+        || success.raw.f.blk(trap_block.id).last != 4 { return 116; }
+    let mut record = SessionBuilder { raw: new_builder(sig, in abi.as_slice()), helpers: ChunkSeq::new[Func]() };
+    let failed_block = create_block(inout record);
+    let returned_block = create_block(inout record);
+    switch_to_block(inout record, returned_block);
+    let record_ctx = Value { id: record.raw.append_block_param(returned_block.id, TyCode::I64) };
+    session_complete(inout record, record_ctx, false, float32, missing_value, failed_block);
+    if !record.raw.ok() || record.raw.f.insts.len() != 6 || record.raw.f.inst(0).imm != 0
+        || record.raw.f.arg(1, 0) != record.raw.f.result(0, 0) || record.raw.f.arg(1, 1) != record_ctx.id
+        || record.raw.f.blk(returned_block.id).last != 3 || record.raw.f.blk(failed_block.id).last != 5 {
+        return 117;
     }
     let mut f = new_func(sig, in abi.as_slice());
     let mut first = ChunkSeq::new[u32]();
@@ -5606,6 +5777,7 @@ def _resume_controls(ctx, artifacts, tool, prefix, source, builder, ssa, func):
         _resume_part(func, "pub fn new_func(", "\n\nimpl Func {"),
         _resume_part(ssa, "pub fn new_ssa(", "fn key("),
         _resume_part(builder, "pub fn new_builder(", "fn text("),
+        _producer_probe(source),
         _RESUME_MAIN,
     ])
     ctx.std.fs.write(artifacts + "/" + _RESUME_CONTROL, probe)
@@ -5619,7 +5791,12 @@ def _resume_extraction(ctx, root, artifacts, tool, prefix):
     source = _resume_text(*sources)
     control = ctx.std.fs.read_to_string(root + "/" + _SESSION_CONTROL)
     source += "\n" + _resolver_text(ssa, func, types)
-    source += "\n" + _session_text(control, api, codes, builder, emitter, body)
+    native = ctx.std.fs.read_to_string(root + "/" + _SESSION_NATIVE)
+    source += "\n" + _session_text(control, api, codes, builder, emitter, body, native)
+    planner = ctx.std.fs.read_to_string(root + "/" + _SCALAR_PRODUCER)
+    util = ctx.std.fs.read_to_string(root + "/" + _CHECK_UTIL)
+    table = ctx.std.fs.read_to_string(root + "/" + _SCALAR_BODY)
+    source += "\n" + _producer_text(planner, util, table)
     _resume_controls(ctx, artifacts, tool, prefix, source, builder, ssa, func)
     ctx.std.fs.write(artifacts + "/" + _RESUME_SOURCE, source)
     args = prefix + ["emit", "--emit"]
@@ -8234,10 +8411,16 @@ _RESOLVER_FUEL_DEPS = [
     if name not in _RESUME_FUSED
 ]
 _PLAN_LOOPS = [_resume_label(key) for _, _, blocks in _PLAN_REGIONS for key, _ in blocks]
+_COPY_LOOPS = [_resume_label(tag) for tag in ["Copy", "Copy0", "Copy1", "Copy2", "Copy3", "Copy4"]]
+_COPY_FUEL_DEPS = [
+    _RESUME_EMITTED + name + (_ARENA_FUEL_BODY if name == _resume_label("Copy4") else _ARENA_FUEL)
+    for name in _COPY_LOOPS
+]
 _RESUME_FUEL_DEPS = [
     _RESUME_EMITTED + name + (_ARENA_FUEL_BODY if name in _RESUME_BACK_EDGES else _ARENA_FUEL)
     for name in _RESUME_LOOPS
     if name not in _SESSION_LOOPS and name not in _RESOLVER_LOOPS and name not in _PLAN_LOOPS and
+       name not in _COPY_LOOPS and
        name not in _RESUME_FUSED and name not in _PARAM_LOOPS and
        not any([name in block for block in _GUARD_LOOPS.values()])
 ]
@@ -15168,7 +15351,8 @@ def _bootstrap_evidence(ctx):
                         _RESUME_RULES, _PULSE_ADAPTER]
         if name == _ARENA_MODULE_NAME:
             sources = sources + [DYNAMIC_DRIVER, ARENA_CLIF_SYNTAX, _AST_ROWS, _ARENA_STORAGE, _ARENA_INPUT, _ARENA_MATCH, _ARENA_SPECIALIZE, _INTERNER, _INDEX_ARENA, _LOOKUP_STRINGS, _FOLD_LOWER, _TOKEN_OPTION] + _TOKEN_SOURCES + LOOP_INPUTS + _PARSER_INPUTS + [_BRACKET_WORD_SOURCE]
-            sources = sources + [_ARENA_SOLVER, _ARENA_EXTRACTOR, _SOLVER_SOURCE, _SOLVER_UTIL, _SESSION_CONTROL] + SLICE_SOURCES + _RESUME_SOURCES
+            sources = sources + [_ARENA_SOLVER, _ARENA_EXTRACTOR, _SOLVER_SOURCE, _SOLVER_UTIL, _SESSION_CONTROL,
+                                 _SESSION_NATIVE, _SCALAR_PRODUCER, _SCALAR_BODY, _CHECK_UTIL] + SLICE_SOURCES + _RESUME_SOURCES
         if spec.module == _BRACKET_MODULE:
             sources = sources + _BRACKET_INPUTS
         if spec.module == _LOOM_MODULE:
