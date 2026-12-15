@@ -5,9 +5,11 @@ from the repository root. The task requires the replay marker even when
 the device is unavailable. To run the standalone compiler, use
 `aspect acceptance test-host-packages --stage2 bazel-bin/vesper-cli.wasm`
 with Wasmtime on PATH. Run the pure request and exit-boundary unit tests
-with `vesper test crates/vesper-aether/vesper/kvm`.
+with `vesper test crates/vesper-aether/vesper/host` and
+`vesper test crates/vesper-aether/vesper/kvm`.
 
-The runner follows the two KVM guests in `../../src/linux_host.rs`.
+The runner uses the public [Vesper KVM host](../host/README.md) for
+both guests from `../../src/linux_host.rs`.
 The real-mode program at guest physical address 0x1000 reads the
 read-only byte 0xa5 at 0x2000, writes it to port 0x10 and halts.
 The protected-mode PVH guest runs in a separate VM with 2 MiB of RAM.
@@ -316,10 +318,12 @@ suites passed 17 tests with `--features vesper-port,kvm`. The last two
 hardware cases checked unavailability. The additional loader comparison
 passed against both native and standalone Vesper executables.
 The four KVM tests including both command tests passed on all three
-runner builds. The live queries matched Rust's refusal at open. The
-runner reports a generic failure after guest setup errors. The complete
-Rust error types, concurrent UFFD sessions and seccomp installation
-remain outside its coverage. Rust still owns the library interface.
+runner builds. The live queries matched Rust's refusal at open.
+The CLI returns a generic failure after guest setup errors. Replay
+checks the host library's typed errors, including the operation and
+errno for failed ioctls. Concurrent UFFD sessions and seccomp
+installation remain outside this coverage. The Rust library still uses
+its original Linux entry points.
 
 Release ABBA with the native Stage 2 object measured the shared PVH ELF
 parser at 7.779× Rust (95% median interval 7.747–7.898) and the slot-plan

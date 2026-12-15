@@ -1,3 +1,5 @@
+use super::{GET_SREGS, GET_REGS};
+use super::error::{KvmError, Operation, Refusal};
 use super::pvh::{ENTRY_GPA, RAM_BYTES};
 
 // Ordered x86-64 UAPI fixtures for linux_host::run_port_write_guest.
@@ -87,6 +89,7 @@ pub struct Driver {
     pub pvh: bool,
     pub value: u64,
     pub exits: u32,
+    pub failure: KvmError,
     pub console: bool,
     pub irq: bool,
     injections: u32,
@@ -110,6 +113,7 @@ pub fn driver(fixture: Fixture, code: u64, data: u64, area: u64) -> Driver {
         pvh: false,
         value: GUEST_BYTE,
         exits: 0,
+        failure: KvmError::UnexpectedExit(0),
         console: false,
         irq: match fixture {
             Fixture::IrqNow
@@ -184,7 +188,10 @@ pub fn memory(
     in region: MemoryRegion
 ) -> i32 eff [Ffi[KvmHost]] {
     if live(in h) {
-        let (rc, _) = KvmHost::region(fd, request, in region);
+        let (rc, err) = KvmHost::region(fd, request, in region);
+        if rc != 0 {
+            h.failure = KvmError::Kvm(Operation::SetRegion, err);
+        }
         return rc;
     }
     let _ = KvmHost::copy_region(h.area, in region, REGION_BYTES);
@@ -232,10 +239,11 @@ pub fn memory(
         && slot_ok
         && h.code != h.data;
     record(inout h, ok);
-    match h.fixture {
-        Fixture::RegionRefused => if index == DATA_SLOT { -1 } else { 0 },
-        _ => 0,
+    if h.fixture == Fixture::RegionRefused && index == DATA_SLOT {
+        h.failure = KvmError::Kvm(Operation::SetRegion, EIO);
+        return -1;
     }
+    0
 }
 
 pub fn segments(
@@ -245,7 +253,15 @@ pub fn segments(
     inout regs: Sregs
 ) -> i32 eff [Ffi[KvmHost]] {
     if live(in h) {
-        let (rc, _) = KvmHost::sregs(fd, request, inout regs);
+        let (rc, err) = KvmHost::sregs(fd, request, inout regs);
+        if rc != 0 {
+            let op = if request == GET_SREGS {
+                Operation::GetSegments
+            } else {
+                Operation::SetSegments
+            };
+            h.failure = KvmError::Kvm(op, err);
+        }
         return rc;
     }
     let ok = match event(in h) {
@@ -292,7 +308,11 @@ pub fn segments(
     let valid = ok && h.mapped && fd == TRACE_VCPU && size(request) == SREGS_BYTES;
     let refused = h.fixture == Fixture::PvhBadRegisters && event(in h) == WRITE_SEGMENTS;
     record(inout h, valid);
-    if refused { -1 } else { 0 }
+    if refused {
+        h.failure = KvmError::Kvm(Operation::SetSegments, EIO);
+        return -1;
+    }
+    0
 }
 
 pub fn registers(
@@ -302,7 +322,15 @@ pub fn registers(
     inout regs: Regs
 ) -> i32 eff [Ffi[KvmHost]] {
     if live(in h) {
-        let (rc, _) = KvmHost::regs(fd, request, inout regs);
+        let (rc, err) = KvmHost::regs(fd, request, inout regs);
+        if rc != 0 {
+            let op = if request == GET_REGS {
+                Operation::GetRegisters
+            } else {
+                Operation::SetRegisters
+            };
+            h.failure = KvmError::Kvm(op, err);
+        }
         return rc;
     }
     let index = event(in h);
@@ -333,10 +361,11 @@ pub fn registers(
         // The fixture reuses this page as wire scratch until KVM_SET_REGS.
         put(h.area, 0, WINDOW_POISON);
     }
-    match h.fixture {
-        Fixture::RegisterRefused => if index == WRITE_GENERAL { -1 } else { 0 },
-        _ => 0,
+    if h.fixture == Fixture::RegisterRefused && index == WRITE_GENERAL {
+        h.failure = KvmError::Kvm(Operation::SetRegisters, EIO);
+        return -1;
     }
+    0
 }
 
 // Independent raw UAPI fixture. Each read starts with poison in the
@@ -970,7 +999,10 @@ pub fn inject(
     in value: KvmInterrupt
 ) -> bool eff [Ffi[KvmHost]] {
     if live(in h) {
-        let (rc, _) = KvmHost::interrupt(fd, request, in value);
+        let (rc, err) = KvmHost::interrupt(fd, request, in value);
+        if rc != 0 {
+            h.failure = KvmError::Kvm(Operation::InjectInterrupt, err);
+        }
         return rc == 0;
     }
     // The interrupt ioctl occurs between guest exits. Check it against
@@ -992,7 +1024,11 @@ pub fn inject(
         && size(request) == 4
         && value.irq == vector
         && h.calls == IO_RUN +% step;
-    h.fixture != Fixture::IrqRefused
+    if h.fixture == Fixture::IrqRefused {
+        h.failure = KvmError::Kvm(Operation::InjectInterrupt, EIO);
+        return false;
+    }
+    true
 }
 
 // Encode the little-endian kvm_run union, not a RunIo value. Both paths
@@ -1176,7 +1212,11 @@ pub fn map_run(
     flags: i32
 ) -> u64 eff [Ffi[KvmHost]] {
     if live(in h) {
-        return KvmHost::mmap(0, length, prot, flags, fd, 0);
+        let (address, err) = KvmHost::map_checked(0, length, prot, flags, fd, 0);
+        if address == MAP_FAILED {
+            h.failure = KvmError::Kvm(Operation::MapCpu, err);
+        }
+        return address;
     }
     h.ok = h.ok
         && event(in h) == READ_SEGMENTS
@@ -1187,7 +1227,10 @@ pub fn map_run(
         && prot == 3
         && flags == 1;
     match h.fixture {
-        Fixture::MapRefused => MAP_FAILED,
+        Fixture::MapRefused => {
+            h.failure = KvmError::Kvm(Operation::MapCpu, EIO);
+            MAP_FAILED
+        },
         _ => {
             h.mapped = true;
             h.area
@@ -1216,12 +1259,46 @@ pub fn release(inout h: Driver, fd: i32) eff [Ffi[KvmHost]] {
     }
 }
 
+fn failed_operation(in h: Driver, expected: Operation) -> bool {
+    match h.failure {
+        KvmError::Kvm(op, errno) => op == expected && errno == EIO,
+        _ => false,
+    }
+}
+
+fn expected_failure(in h: Driver) -> bool {
+    match h.fixture {
+        Fixture::MissingReadonly => match h.failure {
+            KvmError::HostUnavailable(Refusal::ReadOnlyMemory(limits)) => !limits.readonly_mem,
+            _ => false,
+        },
+        Fixture::VmRefused => failed_operation(in h, Operation::CreateVm),
+        Fixture::RegionRefused => failed_operation(in h, Operation::SetRegion),
+        Fixture::MapRefused => failed_operation(in h, Operation::MapCpu),
+        Fixture::RegisterRefused => failed_operation(in h, Operation::SetRegisters),
+        Fixture::PvhBadRegisters => failed_operation(in h, Operation::SetSegments),
+        Fixture::IrqRefused => failed_operation(in h, Operation::InjectInterrupt),
+        Fixture::Fault => failed_operation(in h, Operation::RunCpu),
+        Fixture::Exhausted => match h.failure {
+            KvmError::ExitBudget => true,
+            _ => false,
+        },
+        _ => match h.failure {
+            KvmError::UnexpectedExit(reason) => reason != 0,
+            _ => false,
+        },
+    }
+}
+
 pub fn complete(in h: Driver, status: i64) -> bool {
     let expected: u32 = if h.irq && h.fixture != Fixture::IrqCleared {
         1
     } else {
         0
     };
+    if status != 0 && !expected_failure(in h) {
+        return false;
+    }
     if !h.ok || h.vm || h.cpu || h.mapped || h.injections != expected {
         return false;
     }

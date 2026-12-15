@@ -1,0 +1,80 @@
+# Aether Linux KVM host
+
+`@vesper/aether-kvm` runs on Linux x86-64. It uses the `Ffi[KvmHost]`
+capability and the Linux ABI in `kvm-linux.vsys`. Import it from a
+sibling package with this Loom dependency.
+
+```toml
+[dependencies]
+"@vesper/aether-kvm" = { version = "^0.1", path = "../host" }
+```
+
+## Guest lifecycle
+
+`probe_kvm()` returns `Result[KvmHostLimits, KvmError]`. A successful
+probe reports the number of memory slots, read-only memory support and
+the conservative guest physical address width. It creates no VM.
+
+`run_port_write_guest(value: u8)` boots a one-vCPU real-mode guest with
+a read-only data page. `run_pvh_guest()` boots the built-in Xen PVH ELF
+in 2 MiB of guest RAM. Each returns `Result[GuestRun, KvmError]`.
+For example, this function runs the same guest as the Rust port test.
+
+```vesper
+use @vesper/aether-kvm::{GuestRun, KvmError, run_port_write_guest};
+
+pub fn write_byte(value: u8) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
+    run_port_write_guest(value)
+}
+```
+
+Each run checks its memory-slot plan before creating the VM. It closes
+the run mapping, vCPU, VM, guest mappings and KVM descriptor before
+returning. `GuestRun` contains `limits`, `regions`, `exits`, `port` and
+`port_bytes`. The regions describe the plan used for that run. Their
+userspace addresses are historical values and must never be dereferenced.
+The exit count includes interrupted calls and HLT.
+
+`KvmError::HostUnavailable` carries a `Refusal` for an absent device,
+open failure with errno, unsupported API, insufficient slots, missing
+read-only support or unavailable run mapping. Other failures include
+slot-plan errors, operations and their errno, unexpected exit reasons,
+exit-budget exhaustion, loading failures, unavailable snapshot support
+and replay mismatches. See [error.ves](src/error.ves) for the variants.
+
+## Caller-supplied guests
+
+`run_image(options, in elf, in cmdline, in hotset, sink disk)` returns
+the same typed result. Pass a trusted PVH ELF, its command line and
+optional AHS1 hot set as byte slices and the initial disk contents as a
+`ChunkSeq[u8]`. Empty hot set and disk arguments use the default prefetch
+and omit the block device. Set these fields on `BootOptions`.
+
+| Field | Meaning |
+| --- | --- |
+| `capacity` | RAM bytes, aligned to 4 KiB, at most 1 GiB |
+| `shared` | Create a private mapping of a sealed memfd |
+| `irq` | Deliver userspace interrupts for VirtIO devices |
+| `huge` | Require 2 MiB huge pages on a shared direct mapping |
+| `fault_mode` | `Restore::Direct`, `Restore::Minor` or `Restore::Missing` |
+
+Minor and missing fault modes require a shared 4 KiB mapping. The host
+uses a helper process during single-threaded user-mode restore and
+finishes every fault before entering KVM. Use an external timeout for
+guest execution because the exit budget only counts returned calls.
+The disk, network and socket backends are per-run in-memory devices.
+The guest output combines writes to port 0x10 and VirtIO console data.
+
+`dump_image(options, in elf, in cmdline, in hotset)` streams initialized
+RAM to stdout without opening KVM. Its process status is 0 on success,
+77 when the requested memory backend is unavailable and 1 on failure.
+
+## Validation
+
+The [CLI](../kvm/README.md) uses these APIs for real hardware. Its
+`--replay-host` queries call `replay_probe`, `replay_port_write_guest`
+and `replay_pvh_guest` to exercise the same setup, exit handling and
+teardown on deterministic ioctl replies. `smoke()` also checks refusal
+paths, typed errors, device interactions and resource release order.
+Run `vesper test crates/vesper-aether/vesper/host` for the pure tests.
+The Rust library still exposes its original Linux host entry points.

@@ -1,540 +1,12 @@
-// Linux x86-64 KVM ABI. No arguments run the built-in probes.
 use @vesper-std/env::arg_bytes;
 use @vesper-std/fs::{IoError, read_path_limit};
-use @vesper/aether-boot::{
-    PlannedRegion, KvmHostLimits, slot_plan_verify, START_INFO_GPA, KVM_MEM_READONLY
+use @vesper/aether-kvm::{
+    KvmHostLimits, PlannedRegion, KvmError, Refusal, GuestRun, BootOptions, Restore, MIB,
+    MAX_RAM_MIB, MAX_ELF, RAM_BYTES, PAGE, DISK_LIMIT, ENOENT, SKIP, dump_image, run_image,
+    valid_disk, hotset_limit, smoke, report, probe_kvm, run_port_write_guest, run_pvh_guest,
+    replay_probe, replay_port_write_guest, replay_pvh_guest
 };
-use self::pvh::{cpu, load_guest, load_elf, RAM_BYTES, MAGIC_BYTE, INFO_VERSION};
-use self::tx::MAX_TRANSFER;
 use self::reply::{HOST, REPLAY_HOST, Query, Request, encode, request};
-use self::snapshot::{Load, PagePolicy, shared_image, PAGE, RW, SHARED, PRIVATE_ANON};
-use self::uffd::{Restore, restore};
-use self::hotset::{decode_runs, first_page, hotset_limit};
-use self::disk::{DISK_LIMIT, valid_disk};
-use self::device::{EXIT_MMIO, devices_new, mmio_exit, interrupt_lines};
-use self::irq::{Irqs, deliver, EXIT_IRQ_WINDOW_OPEN};
-use self::trace::{
-    Driver, Fixture, driver, ioctl, memory, segments, registers, map_run, unmap_run, release,
-    complete, TRACE_KVM, TRACE_LENGTH, MAP_FAILED, EINTR, GUEST_BYTE
-};
-
-const STDOUT: i32 = 1;
-const PASSED: Str = "Aether KVM_RUN replay passed\n";
-const DEVICE: Str = "/dev/kvm";
-const O_RDWR_CLOEXEC: i32 = 0x80002;
-const API_VERSION: i32 = 12;
-const GET_API_VERSION: u64 = 0xae00;
-const CREATE_VM: u64 = 0xae01;
-const CHECK_EXTENSION: u64 = 0xae03;
-const CAP_NR_MEMSLOTS: u64 = 10;
-const CAP_READONLY_MEM: u64 = 81;
-const GET_VCPU_MMAP_SIZE: u64 = 0xae04;
-const CREATE_VCPU: u64 = 0xae41;
-const SET_USER_MEMORY_REGION: u64 = 0x4020ae46;
-const RUN: u64 = 0xae80;
-const GET_REGS: u64 = 0x8090ae81;
-const SET_REGS: u64 = 0x4090ae82;
-const GET_SREGS: u64 = 0x8138ae83;
-const SET_SREGS: u64 = 0x4138ae84;
-const PHYS_BITS: u8 = 36;
-const PVH_WRITES: u32 = 2;
-const REQUIRED_SLOTS: u32 = 2;
-const KEEP_NON_SELECTOR: u64 = 0xffff0000ffffffff;
-const RESERVED_FLAGS: u64 = 2;
-const CODE_GPA: u64 = 0x1000;
-const DATA_GPA: u64 = 0x2000;
-const EXIT_IO: u32 = 2;
-const EXIT_HLT: u32 = 5;
-const IO_OUT: u8 = 1;
-const IO_PREFIX: u64 = 48;
-const EXIT_BUDGET: u32 = 16;
-const MAX_CONSOLE_EXITS: u32 = 65536;
-const WIDTH_WORD: u8 = 2;
-const WIDTH_DWORD: u8 = 4;
-const PORT: u16 = 0x10;
-// mov al,[0x2000]; out 0x10,al; hlt
-const PROGRAM: u64 = 0xf410e62000a0;
-const PROGRAM_BYTES: u64 = 6;
-const SKIP: i64 = 77;
-
-fn initialize(inout host: Driver, vcpu: i32) -> bool eff [Ffi[KvmHost]] {
-    let mut special = Sregs {
-        cs_base: 0,
-        cs_limit_selector: 0,
-        cs_flags: 0,
-        ds_base: 0,
-        ds_limit_selector: 0,
-        ds_flags: 0,
-        es_base: 0,
-        es_limit_selector: 0,
-        es_flags: 0,
-        fs_base: 0,
-        fs_limit_selector: 0,
-        fs_flags: 0,
-        gs_base: 0,
-        gs_limit_selector: 0,
-        gs_flags: 0,
-        ss_base: 0,
-        ss_limit_selector: 0,
-        ss_flags: 0,
-        tr_base: 0,
-        tr_limit_selector: 0,
-        tr_flags: 0,
-        ldt_base: 0,
-        ldt_limit_selector: 0,
-        ldt_flags: 0,
-        gdt0: 0,
-        gdt1: 0,
-        idt0: 0,
-        idt1: 0,
-        cr0: 0,
-        cr2: 0,
-        cr3: 0,
-        cr4: 0,
-        cr8: 0,
-        efer: 0,
-        apic_base: 0,
-        interrupts0: 0,
-        interrupts1: 0,
-        interrupts2: 0,
-        interrupts3: 0,
-    };
-    let get_s = segments(inout host, vcpu, GET_SREGS, inout special);
-    if get_s != 0 {
-        return false;
-    }
-    if host.pvh {
-        cpu(inout special);
-    } else {
-        special.cs_base = 0;
-        special.ds_base = 0;
-        special.cs_limit_selector = special.cs_limit_selector & KEEP_NON_SELECTOR;
-        special.ds_limit_selector = special.ds_limit_selector & KEEP_NON_SELECTOR;
-    }
-    let set_s = segments(inout host, vcpu, SET_SREGS, inout special);
-    if set_s != 0 {
-        return false;
-    }
-    let mut general = Regs {
-        rax: 0,
-        rbx: 0,
-        rcx: 0,
-        rdx: 0,
-        rsi: 0,
-        rdi: 0,
-        rsp: 0,
-        rbp: 0,
-        r8: 0,
-        r9: 0,
-        r10: 0,
-        r11: 0,
-        r12: 0,
-        r13: 0,
-        r14: 0,
-        r15: 0,
-        rip: 0,
-        rflags: 0,
-    };
-    let get_g = registers(inout host, vcpu, GET_REGS, inout general);
-    if get_g != 0 {
-        return false;
-    }
-    if host.pvh {
-        general.rip = host.entry;
-        general.rbx = START_INFO_GPA;
-    } else {
-        general.rip = CODE_GPA;
-    }
-    general.rflags = RESERVED_FLAGS;
-    let set_g = registers(inout host, vcpu, SET_REGS, inout general);
-    set_g == 0
-}
-
-fn exit_header() -> RunIo {
-    RunIo {
-        input: 0,
-        reason: 0,
-        flags: 0,
-        cr8: 0,
-        apic_base: 0,
-        direction: 0,
-        width: 0,
-        port: 0,
-        count: 0,
-        data_offset: 0,
-    }
-}
-
-fn valid_output(in header: RunIo, length: u64) -> bool {
-    if header.reason != EXIT_IO
-        || header.direction != IO_OUT
-        || (header.width != 1 && header.width != WIDTH_WORD && header.width != WIDTH_DWORD)
-        || header.count == 0
-        || header.data_offset < IO_PREFIX
-        || header.data_offset >= length
-    {
-        return false;
-    }
-    let bytes = widen_u64(header.width) *% widen_u64(header.count);
-    bytes <= length -% header.data_offset
-}
-
-fn run(inout host: Driver, vcpu: i32, area: u64, length: u64) -> bool eff [Ffi[KvmHost]] {
-    if length < IO_PREFIX {
-        return false;
-    }
-    let mut seen: u32 = 0;
-    let expected: u32 = if host.pvh { PVH_WRITES } else { 1 };
-    host.exits = 0;
-    let mut header = exit_header();
-    let mut irqs = Irqs { delivered: 0, window: false };
-    let mut devices = devices_new(host.code, host.ram_bytes, in host.disk.as_slice());
-    let budget = if host.console {
-        MAX_CONSOLE_EXITS
-    } else {
-        EXIT_BUDGET
-    };
-    while host.exits < budget {
-        host.exits = host.exits +% 1;
-        let (rc, err) = ioctl(inout host, vcpu, RUN, 0);
-        if rc < 0 {
-            if err == EINTR {
-                continue;
-            }
-            return false;
-        }
-        let _ = KvmHost::snapshot(inout header, area, IO_PREFIX);
-        if header.reason == EXIT_HLT {
-            return host.console || seen == expected;
-        }
-        if host.console {
-            if header.reason == EXIT_MMIO {
-                if !mmio_exit(inout devices, area, length, inout host.output) {
-                    return false;
-                }
-            } else if header.reason == EXIT_IRQ_WINDOW_OPEN {
-                if !irqs.window {
-                    return false;
-                }
-            } else {
-                if !valid_output(in header, length) || header.port != PORT {
-                    return false;
-                }
-                let size = widen_u64(header.width) *% widen_u64(header.count);
-                let at = host.output.len();
-                if size > MAX_TRANSFER -% at {
-                    return false;
-                }
-                host.output.resize(at +% size, 0);
-                KvmHost::bcopy(area +% header.data_offset, inout host.output[at..at +% size]);
-            }
-            if host.irq
-                && !deliver(
-                    inout host,
-                    inout irqs,
-                    vcpu,
-                    area,
-                    header.flags,
-                    interrupt_lines(in devices)
-                )
-            {
-                return false;
-            }
-            continue;
-        }
-        if !valid_output(in header, length)
-            || header.port != PORT
-            || header.width != 1
-            || header.count != 1
-        {
-            return false;
-        }
-        let mut byte: u64 = 0;
-        let _ = KvmHost::load(inout byte, area +% header.data_offset, 1);
-        let value = if host.pvh {
-            if seen == 0 { MAGIC_BYTE } else { INFO_VERSION }
-        } else {
-            host.value
-        };
-        if byte != value || seen >= expected {
-            return false;
-        }
-        host.output.push(wrapping_u8(byte));
-        seen = seen +% 1;
-    }
-    false
-}
-
-fn plan(pvh: bool, code: u64, data: u64, ram_bytes: u64) -> ChunkSeq[PlannedRegion] {
-    let mut regions = ChunkSeq::new[PlannedRegion]();
-    if pvh {
-        regions.push(PlannedRegion {
-            slot: 0,
-            flags: 0,
-            guest_phys_addr: 0,
-            memory_size: ram_bytes,
-            userspace_addr: code
-        });
-    } else {
-        regions.push(PlannedRegion {
-            slot: 0,
-            flags: 0,
-            guest_phys_addr: CODE_GPA,
-            memory_size: PAGE,
-            userspace_addr: code
-        });
-        regions.push(PlannedRegion {
-            slot: 1,
-            flags: KVM_MEM_READONLY,
-            guest_phys_addr: DATA_GPA,
-            memory_size: PAGE,
-            userspace_addr: data
-        });
-    }
-    regions
-}
-
-fn boot(
-    inout host: Driver,
-    vm: i32,
-    in regions: Slice[PlannedRegion],
-    length: u64
-) -> bool eff [Ffi[KvmHost]] {
-    for slot in regions {
-        let region = MemoryRegion {
-            slot: slot.slot,
-            flags: slot.flags,
-            guest_phys_addr: slot.guest_phys_addr,
-            memory_size: slot.memory_size,
-            userspace_addr: slot.userspace_addr,
-        };
-        if memory(inout host, vm, SET_USER_MEMORY_REGION, in region) != 0 {
-            return false;
-        }
-    }
-    let (vcpu, _) = ioctl(inout host, vm, CREATE_VCPU, 0);
-    if vcpu < 0 {
-        return false;
-    }
-    let area = map_run(inout host, vcpu, length, RW, SHARED);
-    let mut passed = false;
-    if area != MAP_FAILED {
-        passed = initialize(inout host, vcpu) && run(inout host, vcpu, area, length);
-        unmap_run(inout host, area, length);
-    }
-    release(inout host, vcpu);
-    passed
-}
-
-fn probe(inout host: Driver, kvm: i32) -> Option[KvmHostLimits] eff [Ffi[KvmHost]] {
-    let (api, _) = ioctl(inout host, kvm, GET_API_VERSION, 0);
-    let (slots, _) = ioctl(inout host, kvm, CHECK_EXTENSION, CAP_NR_MEMSLOTS);
-    let (ro, _) = ioctl(inout host, kvm, CHECK_EXTENSION, CAP_READONLY_MEM);
-    if api != API_VERSION || slots < 0 || ro < 0 {
-        return Option::None;
-    }
-    Option::Some(KvmHostLimits {
-        max_slots: wrapping_u32(widen_i64(slots)),
-        readonly_mem: ro > 0,
-        guest_phys_bits: PHYS_BITS
-    })
-}
-
-fn launch(
-    inout host: Driver,
-    kvm: i32,
-    limits: KvmHostLimits,
-    in regions: Slice[PlannedRegion]
-) -> i64 eff [Ffi[KvmHost]] {
-    let (length, _) = ioctl(inout host, kvm, GET_VCPU_MMAP_SIZE, 0);
-    let required: u32 = if host.pvh { 1 } else { REQUIRED_SLOTS };
-    if limits.max_slots < required || (!limits.readonly_mem && !host.pvh) || length <= 0 {
-        return SKIP;
-    }
-    match slot_plan_verify(in regions, limits) {
-        Option::Some(_) => return 1,
-        Option::None => (),
-    }
-    let (vm, _) = ioctl(inout host, kvm, CREATE_VM, 0);
-    if vm < 0 {
-        return 1;
-    }
-    let passed = boot(inout host, vm, in regions, wrapping_u64(widen_i64(length)));
-    release(inout host, vm);
-    if passed { 0 } else { 1 }
-}
-
-fn guest(inout host: Driver, kvm: i32, code: u64, data: u64) -> i64 eff [Ffi[KvmHost]] {
-    let limits = match probe(inout host, kvm) {
-        Option::None => return SKIP,
-        Option::Some(limits) => limits,
-    };
-    let regions = plan(host.pvh, code, data, host.ram_bytes);
-    launch(inout host, kvm, limits, in regions.as_slice())
-}
-
-fn replay(fixture: Fixture, code: u64, data: u64, area: u64) -> bool eff [Ffi[KvmHost]] {
-    let mut host = driver(fixture, code, data, area);
-    let status = guest(inout host, TRACE_KVM, code, data);
-    complete(in host, status)
-}
-
-fn replay_pvh(fixture: Fixture, ram: u64, area: u64) -> bool eff [Ffi[KvmHost]] {
-    let mut host = driver(fixture, ram, 0, area);
-    host.pvh = true;
-    host.console = match fixture {
-        Fixture::Pvh
-        | Fixture::PvhBadRegisters
-        | Fixture::PvhReversed
-        | Fixture::PvhExtraByte
-        | Fixture::PvhMissingVersion => false,
-        _ => true,
-    };
-    if fixture == Fixture::Block
-        || fixture == Fixture::BlockMissingStatus
-        || fixture == Fixture::BlockTableWrite
-    {
-        host.disk.resize(1024, 0x5a);
-    }
-    let status = guest(inout host, TRACE_KVM, ram, 0);
-    complete(in host, status)
-}
-
-fn device_fixtures(area: u64) -> bool eff [Ffi[KvmHost]] {
-    let ram = KvmHost::mmap(0, RAM_BYTES, RW, PRIVATE_ANON, -1, 0);
-    if ram == MAP_FAILED {
-        return false;
-    }
-    let passed = load_guest(ram)
-        && replay_pvh(Fixture::Tx, ram, area)
-        && replay_pvh(Fixture::IrqNow, ram, area)
-        && replay_pvh(Fixture::IrqWindow, ram, area)
-        && replay_pvh(Fixture::IrqCleared, ram, area)
-        && replay_pvh(Fixture::IrqRefused, ram, area)
-        && replay_pvh(Fixture::TxLoop, ram, area)
-        && replay_pvh(Fixture::TxAlias, ram, area)
-        && replay_pvh(Fixture::TxOverrun, ram, area)
-        && replay_pvh(Fixture::TxWritable, ram, area)
-        && replay_pvh(Fixture::TxOutside, ram, area)
-        && replay_pvh(Fixture::TxOverlap, ram, area)
-        && replay_pvh(Fixture::Block, ram, area)
-        && replay_pvh(Fixture::BlockAbsent, ram, area)
-        && replay_pvh(Fixture::BlockMissingStatus, ram, area)
-        && replay_pvh(Fixture::BlockTableWrite, ram, area)
-        && replay_pvh(Fixture::Network, ram, area)
-        && replay_pvh(Fixture::NetworkTxWritable, ram, area)
-        && replay_pvh(Fixture::NetworkRxTable, ram, area)
-        && replay_pvh(Fixture::SocketStream, ram, area)
-        && replay_pvh(Fixture::SocketPacket, ram, area)
-        && replay_pvh(Fixture::SocketShortRx, ram, area);
-    let _ = KvmHost::munmap(ram, RAM_BYTES);
-    passed
-}
-
-fn fixtures(code: u64, data: u64, ram: u64) -> bool eff [Ffi[KvmHost]] {
-    let area = KvmHost::mmap(0, TRACE_LENGTH, RW, PRIVATE_ANON, -1, 0);
-    if area == MAP_FAILED {
-        return false;
-    }
-    let passed = replay(Fixture::Guest, code, data, area)
-        && replay(Fixture::MissingReadonly, code, data, area)
-        && replay(Fixture::VmRefused, code, data, area)
-        && replay(Fixture::RegionRefused, code, data, area)
-        && replay(Fixture::MapRefused, code, data, area)
-        && replay(Fixture::RegisterRefused, code, data, area)
-        && replay(Fixture::Fault, code, data, area)
-        && replay(Fixture::TruncatedIo, code, data, area)
-        && replay(Fixture::Overrun, code, data, area)
-        && replay(Fixture::NoWrite, code, data, area)
-        && replay(Fixture::WrongByte, code, data, area)
-        && replay(Fixture::Exhausted, code, data, area)
-        && device_fixtures(area)
-        && replay_pvh(Fixture::Pvh, ram, area)
-        && replay_pvh(Fixture::Mmio, ram, area)
-        && replay_pvh(Fixture::MmioBadWidth, ram, area)
-        && replay_pvh(Fixture::MmioOutside, ram, area)
-        && replay_pvh(Fixture::MmioReadOnly, ram, area)
-        && replay_pvh(Fixture::MmioBadStatus, ram, area)
-        && replay_pvh(Fixture::Console, ram, area)
-        && replay_pvh(Fixture::ConsoleBadWidth, ram, area)
-        && replay_pvh(Fixture::ConsoleWrongPort, ram, area)
-        && replay_pvh(Fixture::PvhMissingVersion, ram, area)
-        && replay_pvh(Fixture::PvhReversed, ram, area)
-        && replay_pvh(Fixture::PvhExtraByte, ram, area)
-        && replay_pvh(Fixture::PvhBadRegisters, ram, area);
-    let _ = KvmHost::munmap(area, TRACE_LENGTH);
-    passed
-}
-
-fn report(in message: Slice[u8]) -> bool eff [Ffi[KvmHost]] {
-    let mut at: u64 = 0;
-    while at < message.len() {
-        let (n, err) = KvmHost::write(STDOUT, in message[at..message.len()]);
-        if n < 0 && err == EINTR {
-            continue;
-        }
-        if n <= 0 || wrapping_u64(n) > message.len() -% at {
-            return false;
-        }
-        at = at +% wrapping_u64(n);
-    }
-    true
-}
-
-fn exercise(code: u64, data: u64, ram: u64) -> i64 eff [Ffi[KvmHost]] {
-    let value = GUEST_BYTE;
-    let program = PROGRAM;
-    let _ = KvmHost::store(code, in program, PROGRAM_BYTES);
-    let _ = KvmHost::store(data, in value, 1);
-    if !load_guest(ram) || !fixtures(code, data, ram) {
-        return 1;
-    }
-    if !report(in PASSED.as_bytes()) {
-        return 1;
-    }
-    let fd = match KvmHost::open(in DEVICE.as_bytes(), O_RDWR_CLOEXEC, 0) {
-        Result::Ok((fd, _)) => fd,
-        Result::Err(_) => return 1,
-    };
-    if fd < 0 {
-        return SKIP;
-    }
-    let mut host = driver(Fixture::Kernel, code, data, 0);
-    let status = guest(inout host, fd, code, data);
-    host.pvh = true;
-    let pvh = guest(inout host, fd, ram, 0);
-    let _ = KvmHost::close(fd);
-    if status == 1 || pvh == 1 {
-        1
-    } else if status == SKIP || pvh == SKIP {
-        SKIP
-    } else {
-        0
-    }
-}
-
-fn smoke() -> i64 eff [Ffi[KvmHost]] {
-    let code = KvmHost::mmap(0, PAGE, RW, PRIVATE_ANON, -1, 0);
-    if code == MAP_FAILED {
-        return 1;
-    }
-    let data = KvmHost::mmap(0, PAGE, RW, PRIVATE_ANON, -1, 0);
-    if data == MAP_FAILED {
-        let _ = KvmHost::munmap(code, PAGE);
-        return 1;
-    }
-    let ram = KvmHost::mmap(0, RAM_BYTES, RW, PRIVATE_ANON, -1, 0);
-    let status: i64 = if ram == MAP_FAILED {
-        1
-    } else {
-        let result = exercise(code, data, ram);
-        let _ = KvmHost::munmap(ram, RAM_BYTES);
-        result
-    };
-    let _ = KvmHost::munmap(data, PAGE);
-    let _ = KvmHost::munmap(code, PAGE);
-    status
-}
 
 const LOAD_FLAG: Str = "--load-pvh";
 const RUN_FLAG: Str = "--pvh";
@@ -555,9 +27,6 @@ const ELF_ARG: u64 = 2;
 const CMDLINE_ARG: u64 = 3;
 const MEMORY_ARG: u64 = 4;
 const DISK_ARG: u64 = 5;
-const MIB: u64 = 1048576;
-const MAX_RAM_MIB: u64 = 1024;
-const MAX_ELF: u64 = 64 * MIB;
 const ZERO: u8 = 48;
 const NINE: u8 = 57;
 const DECIMAL: u64 = 10;
@@ -582,50 +51,6 @@ pub fn decimal(in text: Slice[u8], limit: u64) -> Option[u64] {
 
 fn ram_capacity(in text: Slice[u8]) -> u64 {
     decimal(in text, MAX_RAM_MIB).unwrap_or(0) *% MIB
-}
-
-fn dump_ram(base: u64, length: u64) -> i64 eff [Ffi[KvmHost]] {
-    let mut at: u64 = 0;
-    while at < length {
-        let (n, err) = KvmHost::dump(STDOUT, base +% at, length -% at);
-        if n < 0 && err == EINTR {
-            continue;
-        }
-        if n <= 0 || wrapping_u64(n) > length -% at {
-            return 1;
-        }
-        at = at +% wrapping_u64(n);
-    }
-    0
-}
-
-fn start_pvh(
-    base: u64,
-    capacity: u64,
-    entry: u64,
-    irq: bool,
-    sink disk: ChunkSeq[u8]
-) -> i64 eff [Ffi[KvmHost]] {
-    let fd = match KvmHost::open(in DEVICE.as_bytes(), O_RDWR_CLOEXEC, 0) {
-        Result::Ok((fd, _)) => fd,
-        Result::Err(_) => return 1,
-    };
-    if fd < 0 {
-        return SKIP;
-    }
-    let mut host = driver(Fixture::Kernel, base, 0, 0);
-    host.pvh = true;
-    host.entry = entry;
-    host.ram_bytes = capacity;
-    host.console = true;
-    host.irq = irq;
-    host.disk = disk;
-    let status = guest(inout host, fd, base, 0);
-    let _ = KvmHost::close(fd);
-    if status == 0 && !report(in host.output.as_slice()) {
-        return 1;
-    }
-    status
 }
 
 fn external(
@@ -691,128 +116,70 @@ fn external(
     if elf.len() > MAX_ELF {
         return 1;
     }
-    let (base, entry) = if shared {
-        let runs = if with_hotset {
-            let file = match arg_bytes(HOTSET_PATH) {
-                Option::Some(file) => file,
-                Option::None => return 1,
-            };
-            let pages = capacity / PAGE;
-            let encoded = read_path_limit(in file.as_slice(), hotset_limit(pages) +% 1);
-            match decode_runs(in encoded.as_slice(), pages) {
-                Option::Some(runs) => runs,
-                Option::None => return 1,
-            }
-        } else {
-            first_page()
+    let hotset = if with_hotset {
+        let file = match arg_bytes(HOTSET_PATH) {
+            Option::Some(file) => file,
+            Option::None => return 1,
         };
-        let policy = if faults {
-            PagePolicy::Small
-        } else if huge {
-            PagePolicy::RequireHuge
-        } else {
-            PagePolicy::PreferHuge
-        };
-        let image = shared_image(
-            capacity,
-            in elf.as_slice(),
-            in cmdline.as_slice(),
-            dump && !faults,
-            policy
-        );
-        let loaded = match image {
-            Load::Loaded(address, start) =>
-                restore(fault_mode, address, capacity, start, in runs.as_slice()),
-            _ => image,
-        };
-        match loaded {
-            Load::Loaded(base, entry) => (base, entry),
-            Load::Invalid => return 1,
-            Load::Unavailable => return SKIP,
-        }
-    } else {
-        let address = KvmHost::mmap(0, capacity, RW, PRIVATE_ANON, -1, 0);
-        if address == MAP_FAILED {
+        let encoded = read_path_limit(in file.as_slice(), hotset_limit(capacity / PAGE) +% 1);
+        if encoded.try_get(0) == Option::None {
             return 1;
         }
-        match load_elf(address, capacity, in elf.as_slice(), in cmdline.as_slice()) {
-            Option::None => {
-                let _ = KvmHost::munmap(address, capacity);
-                return 1;
-            },
-            Option::Some(entry) => (address, entry),
-        }
-    };
-    let status = if dump {
-        dump_ram(base, capacity)
+        encoded
     } else {
-        start_pvh(base, capacity, entry, irq, sink disk)
+        ChunkSeq::new[u8]()
     };
-    let _ = KvmHost::munmap(base, capacity);
-    status
+    let options = BootOptions { capacity, shared, irq, huge, fault_mode };
+    if dump {
+        return dump_image(options, in elf.as_slice(), in cmdline.as_slice(), in hotset.as_slice());
+    }
+    match run_image(
+        options,
+        in elf.as_slice(),
+        in cmdline.as_slice(),
+        in hotset.as_slice(),
+        sink disk
+    ) {
+        Result::Ok(run) => if report(in run.port_bytes.as_slice()) {
+            0
+        } else {
+            1
+        },
+        Result::Err(KvmError::HostUnavailable(_)) | Result::Err(KvmError::RestoreUnavailable) =>
+            SKIP,
+        Result::Err(_) => 1,
+    }
 }
 
-fn answer(req: Request, kvm: i32, err: u32, base: u64, area: u64) -> i64 eff [Ffi[KvmHost]] {
-    let mut regions = ChunkSeq::new[PlannedRegion]();
-    let fixture = if req.replay {
-        match req.query {
-            Query::Probe => Fixture::ProbeOnly,
-            Query::PortWrite => Fixture::Guest,
-            Query::PvhBoot => Fixture::Pvh,
-        }
-    } else {
-        Fixture::Kernel
-    };
-    let data = base +% PAGE;
-    let mut host = driver(fixture, base, data, area);
-    let mut limits = KvmHostLimits { max_slots: 0, readonly_mem: false, guest_phys_bits: 0 };
-    let mut status: i64 = SKIP;
-    if kvm >= 0 {
-        match probe(inout host, kvm) {
-            Option::Some(found) => {
-                limits = found;
-                if req.query == Query::Probe {
-                    status = 0;
-                } else {
-                    host.pvh = req.query == Query::PvhBoot;
-                    if host.pvh {
-                        if !load_guest(base) {
-                            return 1;
-                        }
-                    } else {
-                        let program = PROGRAM;
-                        let value = req.value;
-                        let _ = KvmHost::store(base, in program, PROGRAM_BYTES);
-                        let _ = KvmHost::store(data, in value, 1);
-                        host.value = value;
-                    }
-                    regions = plan(host.pvh, base, data, host.ram_bytes);
-                    status = launch(inout host, kvm, limits, in regions.as_slice());
-                }
-            },
-            Option::None => (),
-        }
-    }
-    if status == 1 || (req.replay && !complete(in host, status)) {
-        return 1;
-    }
-    if status != 0 {
-        regions.truncate(0);
-    }
-    let port = if host.exits == 0 { 0 } else { PORT };
-    let reply = encode(
-        req,
-        limits,
-        err,
-        host.exits,
-        port,
-        in regions.as_slice(),
-        in host.output.as_slice()
-    );
-    if report(in reply.as_slice()) {
-        status
-    } else {
-        1
+fn query(req: Request) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
+    match req.query {
+        Query::Probe => {
+            let result = if req.replay {
+                replay_probe()
+            } else {
+                probe_kvm()
+            };
+            match result {
+                Result::Err(e) => Result::Err(e),
+                Result::Ok(limits) => Result::Ok(GuestRun {
+                    limits,
+                    regions: ChunkSeq::new[PlannedRegion](),
+                    exits: 0,
+                    port: 0,
+                    port_bytes: ChunkSeq::new[u8]()
+                }),
+            }
+        },
+        Query::PortWrite => if req.replay {
+            replay_port_write_guest(wrapping_u8(req.value))
+        } else {
+            run_port_write_guest(wrapping_u8(req.value))
+        },
+        Query::PvhBoot => if req.replay {
+            replay_pvh_guest()
+        } else {
+            run_pvh_guest()
+        },
     }
 }
 
@@ -821,36 +188,40 @@ fn query_host(replay: bool) -> i64 eff [Ffi[StdEnv], Ffi[KvmHost]] {
         Option::None => return 1,
         Option::Some(req) => req,
     };
-    let (fd, err) = if replay {
-        (TRACE_KVM, 0)
-    } else {
-        match KvmHost::open(in DEVICE.as_bytes(), O_RDWR_CLOEXEC, 0) {
-            Result::Ok((fd, errno)) => (fd, if fd < 0 { errno } else { 0 }),
-            Result::Err(_) => return 1,
-        }
+    let (status, reply) = match query(req) {
+        Result::Ok(run) => (
+            0,
+            encode(
+                req,
+                run.limits,
+                0,
+                run.exits,
+                run.port,
+                in run.regions.as_slice(),
+                in run.port_bytes.as_slice()
+            )
+        ),
+        Result::Err(KvmError::HostUnavailable(reason)) => {
+            let none = KvmHostLimits { max_slots: 0, readonly_mem: false, guest_phys_bits: 0 };
+            let (limits, errno) = match reason {
+                Refusal::DeviceAbsent => (none, ENOENT),
+                Refusal::OpenRefused(errno) => (none, errno),
+                Refusal::ApiVersion => (none, 0),
+                Refusal::SlotLimit(limits) => (limits, 0),
+                Refusal::ReadOnlyMemory(limits) => (limits, 0),
+                Refusal::RunMapping(limits) => (limits, 0),
+            };
+            let regions = ChunkSeq::new[PlannedRegion]();
+            let bytes = ChunkSeq::new[u8]();
+            (SKIP, encode(req, limits, errno, 0, 0, in regions.as_slice(), in bytes.as_slice()))
+        },
+        Result::Err(_) => return 1,
     };
-    let status = if req.query == Query::Probe || fd < 0 {
-        answer(req, fd, err, 0, 0)
+    if report(in reply.as_slice()) {
+        status
     } else {
-        let ram = if req.query == Query::PvhBoot {
-            RAM_BYTES
-        } else {
-            PAGE +% PAGE
-        };
-        let length = if replay { ram +% TRACE_LENGTH } else { ram };
-        let base = KvmHost::mmap(0, length, RW, PRIVATE_ANON, -1, 0);
-        if base == MAP_FAILED {
-            1
-        } else {
-            let result = answer(req, fd, err, base, base +% ram);
-            let _ = KvmHost::munmap(base, length);
-            result
-        }
-    };
-    if !replay && fd >= 0 {
-        let _ = KvmHost::close(fd);
+        1
     }
-    status
 }
 
 fn main() -> i64 eff [Ffi[KvmHost], Ffi[StdEnv], Ffi[StdFs]] {
@@ -886,23 +257,5 @@ test {
             && ram_capacity(in "2h".as_bytes()) == 0
             && ram_capacity(in "-1".as_bytes()) == 0
             && ram_capacity(in "".as_bytes()) == 0
-    }
-
-    fn test_exit_buffer_bounds() -> bool {
-        let mut header = exit_header();
-        header.reason = EXIT_IO;
-        header.direction = IO_OUT;
-        header.width = 1;
-        header.count = 1;
-        header.data_offset = PAGE -% 1;
-        if !valid_output(in header, PAGE) {
-            return false;
-        }
-        header.count = 2;
-        if valid_output(in header, PAGE) {
-            return false;
-        }
-        header.data_offset = IO_PREFIX -% 1;
-        !valid_output(in header, PAGE)
     }
 }
