@@ -174,36 +174,3 @@ theorem folded_history {t u : Interner} {prior : List String} {ids : SymbolRows}
   rfl
 
 end Lookup.Vesper.InternerProof
-
-namespace Vesper.ArenaCorrespondence
-open _root_.Lookup.Vesper.InternerProof
-
-/-- When the AST constant folder has run, wrapping addition has an
-identifier even if its spelling never appeared in the earlier history.
-Comparison must have been registered by another call. -/
-theorem folded_operators {capacity : UInt64} {initial t u v : Lookup.Vesper.Interner}
-    {prior later : List String} {ids : SymbolRows}
-    (start : Initializes capacity initial) (first : Added initial prior t)
-    (count : t.hashes.size + foldNames.length < 2^32)
-    (width : t.text.toUTF8.data.size + (foldNames.map fun s => s.toUTF8.data.size).sum + 8 < 2^64)
-    (run : Folded t ids u) (last : Added u later v) :
-    Added initial ((prior ++ foldNames) ++ later) v ∧
-    (OperatorIds (storedNames v) none ↔ "<=" ∉ prior ++ later) ∧
-    ∀ le add, OperatorIds (storedNames v) (some (le, add)) → ids[wrapIndex]? = some add := by
-  have reg : Registered t prior := by simpa using registered_history (initialized_empty start) first
-  obtain ⟨middle, i, entry, present⟩ := folded_history reg count width run
-  have complete := added_append (added_append first middle) last
-  refine ⟨complete, ?_, ?_⟩
-  · rw [missing_registration start complete]
-    simp [fold_members.1, fold_members.2]
-  intro le add found
-  have valid := registered_history reg middle
-  obtain ⟨active, keep, _⟩ := added_exact valid.1 last
-  have ready := active_ready v active
-  have spelling := (operator_lookup_iff _ ready le add).mp
-    ((operator_ids_exact _ ready le add).mp found)
-  have actual := lookup_complete _ _ _ active.consistent (by decide) (keep _ _ present)
-  have eq := Option.some.inj (settles_unique _ (actual emptyBase).1 (spelling.2 emptyBase).1)
-  exact entry.trans (congrArg some (congrArg Lookup.Vesper.Symbol.id eq))
-
-end Vesper.ArenaCorrespondence
