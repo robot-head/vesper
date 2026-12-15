@@ -4014,6 +4014,7 @@ pub fn tuf_authenticate_top_roles(
         in previous.as_slice(),
         in previous_limits.as_slice(),
         in "",
+        VerificationScope::Target,
         inout ignored,
         inout diagnostic,
         inout consistent,
@@ -5192,6 +5193,7 @@ pub fn tuf_stage_diagnose(
         in updates,
         in update_ends,
         in clock,
+        VerificationScope::Prefix,
         inout progress,
         inout diagnostic,
         inout consistent,
@@ -5199,6 +5201,12 @@ pub fn tuf_stage_diagnose(
         inout sb
     );
     accepted && !progress.is_empty()
+}
+
+copy enum VerificationScope {
+    Prefix,
+    Target,
+    TargetWithCheckpoint
 }
 
 fn authenticate_roles(
@@ -5213,6 +5221,7 @@ fn authenticate_roles(
     in updates: Slice[u8],
     in update_ends: Slice[u64],
     in sample: Str,
+    scope: VerificationScope,
     inout progress: ChunkSeq[u8],
     inout diagnostic: ChunkSeq[u8],
     inout consistent: bool,
@@ -5325,7 +5334,7 @@ fn authenticate_roles(
             in versions,
             inout diagnostic
         );
-    if sample.as_bytes().len() > 0 {
+    if scope != VerificationScope::Target {
         progress = encode_progress(
             in bootstrap,
             in repository,
@@ -5343,6 +5352,9 @@ fn authenticate_roles(
             in sb,
             snapshot_ok
         );
+    }
+    // Encoding progress for a completed download must still verify the targets role.
+    if scope == VerificationScope::Prefix {
         if stamp.is_empty() {
             return complete && snapshot.is_empty();
         }
@@ -6231,6 +6243,7 @@ pub fn tuf_authenticated_target(
     in doc_ends: Slice[u64]
 ) -> u64 eff [Ffi[Crypto]] {
     let mut consistent = false;
+    let mut ignored = ChunkSeq::new[u8]();
     authenticated_slot(
         in bootstrap,
         in stamp,
@@ -6246,7 +6259,9 @@ pub fn tuf_authenticated_target(
         in name_ends,
         in docs,
         in doc_ends,
-        inout consistent
+        inout consistent,
+        false,
+        inout ignored
     )
 }
 
@@ -6376,7 +6391,9 @@ fn authenticated_slot(
     in name_ends: Slice[u64],
     in docs: Slice[u8],
     in doc_ends: Slice[u64],
-    inout consistent: bool
+    inout consistent: bool,
+    emit_progress: bool,
+    inout progress: ChunkSeq[u8]
 ) -> u64 eff [Ffi[Crypto]] {
     let file_limit = limits.try_get(BUDGET_FILE).unwrap_or(0);
     if !valid_lookup_limits(in limits, bootstrap.len())
@@ -6398,8 +6415,12 @@ fn authenticated_slot(
     let mut sb = ChunkSeq::new[u8]();
     let mut now = ChunkSeq::with_capacity[u64](INSTANT_WORDS);
     now.resize(INSTANT_WORDS, 0);
-    let mut ignored = ChunkSeq::new[u8]();
     let mut diagnostic = ChunkSeq::new[u8]();
+    let scope = if emit_progress {
+        VerificationScope::TargetWithCheckpoint
+    } else {
+        VerificationScope::Target
+    };
     if !parse_time(in clock.as_bytes(), inout now.as_slice_mut())
         || !authenticate_roles(
             in bootstrap,
@@ -6412,8 +6433,9 @@ fn authenticated_slot(
             in limits,
             in updates,
             in update_ends,
-            in "",
-            inout ignored,
+            in clock,
+            scope,
+            inout progress,
             inout diagnostic,
             inout consistent,
             inout snap,
@@ -6445,6 +6467,7 @@ pub fn tuf_artifact_path(
     target_limit: u64
 ) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
     let mut consistent = false;
+    let mut ignored = ChunkSeq::new[u8]();
     let slot = authenticated_slot(
         in bootstrap,
         in stamp,
@@ -6460,7 +6483,9 @@ pub fn tuf_artifact_path(
         in name_ends,
         in docs,
         in doc_ends,
-        inout consistent
+        inout consistent,
+        false,
+        inout ignored
     );
     let mut path = ChunkSeq::new[u8]();
     if slot == 0 || target_limit == 0 {
@@ -6542,6 +6567,7 @@ pub fn tuf_verified_entry(
     target_limit: u64
 ) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
     let mut digest = ChunkSeq::with_capacity[u8](PIN_SHA256_BYTES);
+    let mut ignored = ChunkSeq::new[u8]();
     verified_payload(
         in bootstrap,
         in stamp,
@@ -6560,15 +6586,17 @@ pub fn tuf_verified_entry(
         in data,
         target_limit,
         false,
+        inout ignored,
         inout digest
     )
 }
 
-// Return only the application fields and the verified digest. No digest
-// escapes a failed verification, including a refused zero-byte artifact.
+// Use the same authenticated roles for the artifact and its checkpoint.
+// No digest or checkpoint escapes a failed verification.
 pub struct VerifiedFields {
     pub custom: ChunkSeq[u8],
-    pub sha256: ChunkSeq[u8]
+    pub sha256: ChunkSeq[u8],
+    pub checkpoint: ChunkSeq[u8]
 }
 
 pub fn tuf_verified_fields(
@@ -6590,6 +6618,7 @@ pub fn tuf_verified_fields(
     target_limit: u64
 ) -> VerifiedFields eff [Ffi[Crypto]] {
     let mut digest = ChunkSeq::with_capacity[u8](PIN_SHA256_BYTES);
+    let mut checkpoint = ChunkSeq::new[u8]();
     let custom = verified_payload(
         in bootstrap,
         in stamp,
@@ -6608,14 +6637,16 @@ pub fn tuf_verified_fields(
         in data,
         target_limit,
         true,
+        inout checkpoint,
         inout digest
     );
     let sha256 = if custom.is_empty() {
+        checkpoint.resize(0, 0);
         ChunkSeq::new[u8]()
     } else {
         digest_text(in digest)
     };
-    VerifiedFields { custom, sha256 }
+    VerifiedFields { custom, sha256, checkpoint }
 }
 
 fn verified_payload(
@@ -6636,12 +6667,14 @@ fn verified_payload(
     in data: Slice[u8],
     target_limit: u64,
     fields_only: bool,
+    inout progress: ChunkSeq[u8],
     inout digest: ChunkSeq[u8]
 ) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
     if target_limit == 0 || data.len() > target_limit {
         return ChunkSeq::new[u8]();
     }
-    let slot = tuf_authenticated_target(
+    let mut consistent = false;
+    let slot = authenticated_slot(
         in bootstrap,
         in stamp,
         in snapshot,
@@ -6655,7 +6688,10 @@ fn verified_payload(
         in names,
         in name_ends,
         in docs,
-        in doc_ends
+        in doc_ends,
+        inout consistent,
+        fields_only,
+        inout progress
     );
     if slot == 0 {
         return ChunkSeq::new[u8]();

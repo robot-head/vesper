@@ -801,6 +801,60 @@ async fn consistent_target_follows_delegation_order_independently_of_snapshot_or
                 format!("{}.{}", expected.sha256, fixture.target_name).as_bytes()
             );
             assert!(path(exact - 1).is_empty());
+            let dir = fixture.dir.path().join("metadata");
+            let stamp = fs::read(dir.join("timestamp.json")).unwrap();
+            let snapshot = fs::read(dir.join("1.snapshot.json")).unwrap();
+            let now = jiff::Timestamp::now().to_string();
+            let repository = fixture.request(None).repository_id;
+            let limits = lookup_limits(&Limits::default());
+            let fields = |data: &[u8], roles: &[u8]| {
+                binding::tuf_verified_fields(
+                    &fixture.bootstrap,
+                    &stamp,
+                    &snapshot,
+                    &now,
+                    &repository,
+                    &[],
+                    &limits,
+                    &[],
+                    &[],
+                    &fixture.target_name,
+                    &names,
+                    &name_ends,
+                    roles,
+                    &doc_ends,
+                    data,
+                    exact,
+                )
+            };
+            let verified = fields(PAYLOAD, &docs);
+            let expected_checkpoint = binding::tuf_update_progress(
+                &fixture.bootstrap,
+                &stamp,
+                &snapshot,
+                &now,
+                &repository,
+                &[],
+                &limits,
+                &[],
+                &[],
+            );
+            assert!(!expected_checkpoint.is_empty());
+            assert_eq!(
+                verified.as_ref().checkpoint().as_slice(),
+                expected_checkpoint
+            );
+            let mut invalid_top = docs.clone();
+            invalid_top[0] = b'!';
+            for refused in [
+                fields(&shadow_payload(), &docs),
+                fields(PAYLOAD, &invalid_top),
+            ] {
+                let view = refused.as_ref();
+                assert!(view.custom().as_slice().is_empty());
+                assert!(view.sha256().as_slice().is_empty());
+                assert!(view.checkpoint().as_slice().is_empty());
+            }
             assert!(accepts(PAYLOAD, exact));
             assert!(!accepts(PAYLOAD, exact - 1));
             assert!(!accepts(&shadow_payload(), exact));

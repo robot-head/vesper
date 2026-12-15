@@ -209,15 +209,15 @@ impl<'a> ReservationRef<'a> {
 /// Owned handle of a Vesper `VerifiedFields` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_loom_tuf_VerifiedFields_drop`.
 pub struct VerifiedFields {
-    words: [u64; 2],
+    words: [u64; 3],
 }
 
 impl VerifiedFields {
     /// # Safety
     /// `words` must hold a `VerifiedFields` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 2];
-        owned.copy_from_slice(&words[..2]);
+        let mut owned = [0u64; 3];
+        owned.copy_from_slice(&words[..3]);
         Self { words: owned }
     }
 
@@ -260,6 +260,10 @@ impl<'a> VerifiedFieldsRef<'a> {
     pub fn sha256(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[1]) }
+    }
+    pub fn checkpoint(&self) -> vesper_port_abi::SeqRef<'a, u8> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[2]) }
     }
 }
 
@@ -386,6 +390,7 @@ unsafe fn encode_reservation(tree: &ReservationTree, w: &mut [u64]) {
 pub struct VerifiedFieldsTree {
     pub custom: Vec<u8>,
     pub sha256: Vec<u8>,
+    pub checkpoint: Vec<u8>,
 }
 
 impl VerifiedFieldsRef<'_> {
@@ -394,6 +399,7 @@ impl VerifiedFieldsRef<'_> {
         VerifiedFieldsTree {
             custom: self.custom().to_vec(),
             sha256: self.sha256().to_vec(),
+            checkpoint: self.checkpoint().to_vec(),
         }
     }
 }
@@ -402,7 +408,7 @@ impl VerifiedFields {
     /// Builds the Vesper value of `tree` once, in this library's allocations
     /// (export ABI v4). Dropping the handle frees them.
     pub fn encode(tree: &VerifiedFieldsTree) -> Self {
-        let mut words = [0u64; 2];
+        let mut words = [0u64; 3];
         // SAFETY: `words` is the value's size, and every allocation the
         // encoder makes belongs to this library and passes to the value.
         unsafe { encode_verified_fields(tree, &mut words) };
@@ -416,10 +422,11 @@ impl VerifiedFields {
 }
 
 /// # Safety
-/// `w` holds 2 zeroed words; the value written there owns what it allocates.
+/// `w` holds 3 zeroed words; the value written there owns what it allocates.
 unsafe fn encode_verified_fields(tree: &VerifiedFieldsTree, w: &mut [u64]) {
     w[0] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.custom) };
     w[1] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.sha256) };
+    w[2] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.checkpoint) };
 }
 
 /// # Safety
@@ -1183,7 +1190,7 @@ pub fn tuf_verified_entry(bootstrap: &[u8], stamp: &[u8], snapshot: &[u8], clock
 
 /// Calls `tuf_verified_fields` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_verified_fields`).
 pub fn tuf_verified_fields(bootstrap: &[u8], stamp: &[u8], snapshot: &[u8], clock: &str, repository: &str, previous: &[u8], limits: &[u64], updates: &[u8], update_ends: &[u64], target: &str, names: &[u8], name_ends: &[u64], docs: &[u8], doc_ends: &[u64], data: &[u8], target_limit: u64) -> VerifiedFields {
-    let mut result = [0u64; 2];
+    let mut result = [0u64; 3];
     // SAFETY: `vesper_loom_tuf_tuf_verified_fields` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
