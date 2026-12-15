@@ -11,6 +11,28 @@ fn parse(source: &str) -> macro_source::MacroSource {
 }
 
 #[test]
+fn resource_grade_display_retains_value_and_span() {
+    for value in [0, 9, 10, u128::from(u64::MAX) + 1, u128::MAX] {
+        let prefix = "fn f() eff [IoReap @<= ";
+        let source = parse(&format!("{prefix}{value}] {{}}"));
+        let grade = &source.functions()[0].header.effects.instances[0].args[0];
+        let start = prefix.len();
+        let end = start + value.to_string().len();
+        let literal = if value > i128::MAX as u128 {
+            "WideInt"
+        } else {
+            "Int"
+        };
+        assert_eq!(
+            grade.to_string(),
+            format!(
+                "$effect_grade_bounded[Expr(Expr {{ kind: Literal({literal}({value})), span: {start}..{end} }})]"
+            )
+        );
+    }
+}
+
+#[test]
 fn out_and_escrow_markers_are_not_parameter_names() {
     let text = format!(
         "{KEEP}fn select(out /* dst */ dst: u64, escrow /* page */ page: Slice[u8]) -> u64 {{ keep!(1) }}"

@@ -8,7 +8,7 @@ theorem header_exact (base : Reader) (b : Array UInt8) :
     Settles (fun k => some (openB (openW (openR (readLoop base k))) b)) (bom b) ∧
     Settles (fun k => «shebang_offset$fuel» k b) (bom b) := by
   obtain ⟨⟨a, actual⟩, ⟨f, fuel⟩⟩ := read_eight base b 0 (by decide)
-  refine ⟨⟨a, ?_⟩, ⟨f+1, ?_⟩⟩
+  refine ⟨⟨a, ?_⟩, ⟨f+6, ?_⟩⟩
   · intro k ge
     have load := Option.some.inj (actual k ge)
     by_cases enough : b.size.toUInt64 ≥ 3
@@ -18,15 +18,16 @@ theorem header_exact (base : Reader) (b : Array UInt8) :
     · simp only [openB, bom, enough, false_and]
       rfl
   · intro k ge
-    obtain ⟨n, rfl⟩ : ∃ n, k = n+1 := ⟨k-1, by omega⟩
-    have load := fuel n (by omega)
+    obtain ⟨n, rfl⟩ : ∃ n, k = n+6 := ⟨k-6, by omega⟩
+    have load := fuel (n+3) (by omega)
     dsimp only at load
+    simp only [«shebang_offset$fuel», «$block_shebang_offset_0$fuel»]
     by_cases enough : b.size.toUInt64 ≥ 3
-    · simp only [«shebang_offset$fuel», load, bom, enough, true_and]
-      by_cases mark : packed b 0 8 &&& 0xffffff = 0xbfbbef
-      · simp [mark]
-      · simp [mark]
-    · simp [«shebang_offset$fuel», enough, bom]
+    · by_cases mark : packed b 0 8 &&& 0xffffff = 0xbfbbef <;>
+        simp [enough, «$block_shebang_offset_1$fuel», load, «$block_shebang_offset_3$fuel»,
+          «$block_shebang_offset_4$fuel», «$block_shebang_offset_5$fuel», «$block_shebang_offset_6$fuel», bom, mark]
+    · simp [enough, «$block_shebang_offset_2$fuel», «$block_shebang_offset_3$fuel»,
+        «$block_shebang_offset_5$fuel», «$block_shebang_offset_6$fuel», bom]
 
 theorem not_header (x : UInt64) (lead : byte_of x 0 = 43 ∨ byte_of x 0 = 60) :
     x &&& 0xffffff ≠ 0xbfbbef ∧ x &&& 0xffff ≠ 0x2123 := by

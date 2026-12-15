@@ -4058,4 +4058,1407 @@ theorem graph_visits (nodes : List NodeRow) (root : DefinitionId)
       ∀ key, key ∈ ids ↔ ReachableId (childStep (graphChildren nodes)) root key :=
   enqueue_closure _ root (graphDomain nodes root room) stop b _ (Nat.lt_succ_self _)
 
+open ForgeHost
+
+-- After k iterations both outside intervals are final. The middle
+-- interval still holds its original contents.
+structure Reversing (original current : Words) (k : Nat) : Prop where
+  size : current.size = original.size
+  atIndex : ∀ i < original.size, current[i]? =
+    original[if i < k ∨ original.size - 1 - i < k then original.size - 1 - i else i]?
+
+def swapEnds (current : Words) (k n : UInt64) : Words :=
+  let j := n - 1 - k
+  (current.setIfInBounds k.toNat (at_c current j)).setIfInBounds j.toNat (at_c current k)
+
+theorem swap_ends {original current : Words} {k n : UInt64}
+    (h : Reversing original current k.toNat) (size : n.toNat = original.size)
+    (room : k.toNat < original.size / 2) :
+    Reversing original (swapEnds current k n) (k.toNat + 1) := by
+  let j := n - 1 - k
+  have right : j.toNat = original.size - 1 - k.toNat := by
+    have base : (n - 1).toNat = original.size - 1 := by
+      rw [UInt64.toNat_sub_of_le _ _ (by rw [UInt64.le_iff_toNat_le, UInt64.toNat_one]; omega),
+        size, UInt64.toNat_one]
+    unfold j
+    rw [UInt64.toNat_sub_of_le _ _ (by rw [UInt64.le_iff_toNat_le]; omega), base]
+  have old := h.size
+  have lo : k.toNat < original.size := by omega
+  have hi : j.toNat < original.size := by omega
+  have leftValue : at_c current k = original[k.toNat] := by
+    apply word_present
+    rw [h.atIndex _ lo, ite_eq_right (by omega), Array.getElem?_eq_getElem lo]
+  have rightValue : at_c current j = original[j.toNat] := by
+    apply word_present
+    rw [h.atIndex _ hi, ite_eq_right (by omega), Array.getElem?_eq_getElem hi]
+  constructor
+  · simp [swapEnds, old]
+  · intro i bound
+    dsimp only [swapEnds]
+    by_cases back : i = j.toNat
+    · subst i
+      rw [Array.getElem?_setIfInBounds_self_of_lt (by simpa [old] using hi), leftValue,
+        ite_eq_left (by omega), show original.size - 1 - j.toNat = k.toNat by omega,
+        Array.getElem?_eq_getElem lo]
+    rw [Array.getElem?_setIfInBounds_ne (Ne.symm back)]
+    by_cases front : i = k.toNat
+    · subst i
+      rw [Array.getElem?_setIfInBounds_self_of_lt (by omega), rightValue,
+        ite_eq_left (by omega), ← right, Array.getElem?_eq_getElem hi]
+    rw [Array.getElem?_setIfInBounds_ne (Ne.symm front), h.atIndex _ bound]
+    split <;> split <;> first | rfl | omega
+
+theorem reversal_done {original current : Words} (h : Reversing original current (original.size / 2)) :
+    current = original.reverse := by
+  apply Array.ext
+  · simp [h.size]
+  · intro i hi hj
+    have bound : i < original.size := by simpa using hj
+    have atIndex := h.atIndex i bound
+    rw [← Option.some.injEq, ← Array.getElem?_eq_getElem hi, ← Array.getElem?_eq_getElem hj,
+      atIndex, Array.getElem?_reverse bound]
+    split
+    · rfl
+    · rw [show original.size - 1 - i = i by omega]
+
+abbrev ReverseResume := UInt64 → UInt64 → UInt64 → Words → Unit × Words
+
+def runReverse (stop : ReverseResume) : Nat → ReverseResume
+  | 0 => stop
+  | k + 1 =>
+    let step := «open_$block_reverse_2» («open_$block_reverse_4» (runReverse stop k))
+    «open_$block_reverse_1» step «open_$block_reverse_3»
+
+abbrev reverseStride : Nat := 3
+abbrev reverseExit : Nat := 2
+
+theorem reverse_loop (stop : ReverseResume) (original : Words) (r : Nat) (i limit n : UInt64)
+    (current : Words) (h : Reversing original current i.toNat)
+    (size : n.toNat = original.size) (midpoint : limit.toNat = original.size / 2)
+    (room : i.toNat + r = limit.toNat) :
+    runReverse stop (r + 1) i limit n current = ((), original.reverse) ∧
+    Sufficient (fun f => «$block_reverse_1$fuel» f i limit n current) ((), original.reverse) := by
+  induction r generalizing i current with
+  | zero =>
+    have last : ¬ i < limit := by rw [UInt64.lt_iff_toNat_lt]; omega
+    rw [show i.toNat = original.size / 2 by omega] at h
+    rw [reversal_done h]
+    constructor
+    · simp only [runReverse, «open_$block_reverse_1», «open_$block_reverse_3», Id.run, pure,
+        last, decide_false, Bool.false_eq_true, ↓reduceIte]
+    · refine ⟨reverseExit, ?_⟩
+      intro f enough
+      rw [← Nat.sub_add_cancel enough]
+      simp only [«$block_reverse_1$fuel», «$block_reverse_3$fuel», last, decide_false,
+        Bool.false_eq_true, ↓reduceIte]
+      rfl
+  | succ r ih =>
+    have more : i < limit := by rw [UInt64.lt_iff_toNat_lt]; omega
+    obtain ⟨next, cost, fuel⟩ := ih (i + 1) (swapEnds current i n)
+      (by rw [index_next more]; exact swap_ends h size (by omega)) (by rw [index_next more]; omega)
+    constructor
+    · rw [runReverse]
+      simp only [«open_$block_reverse_1», «open_$block_reverse_2», «open_$block_reverse_4»,
+        Id.run, pure, more, decide_true, ↓reduceIte]
+      exact next
+    · refine ⟨cost + reverseStride, ?_⟩
+      intro f enough
+      rw [← Nat.sub_add_cancel (show reverseStride ≤ f by omega)]
+      simp only [«$block_reverse_1$fuel», «$block_reverse_2$fuel», «$block_reverse_4$fuel»,
+        more, decide_true, ↓reduceIte]
+      exact fuel _ (by omega)
+
+def reverseWords (stop : ReverseResume) (a : Words) : Unit × Words :=
+  open_reverse («open_$block_reverse_0» (runReverse stop (a.size / 2 + 1))) a
+
+abbrev reverseEntry : Nat := 2
+
+theorem emitted_reverse (stop : ReverseResume) (a : Words) (fits : a.size < 2^64) :
+    reverseWords stop a = ((), a.reverse) ∧
+    Sufficient (fun f => «reverse$fuel» f a) ((), a.reverse) := by
+  have size : a.size.toUInt64.toNat = a.size := Nat.mod_eq_of_lt fits
+  have mid : (a.size.toUInt64 / 2).toNat = a.size / 2 := by rw [UInt64.toNat_div, size]; rfl
+  obtain ⟨next, cost, fuel⟩ := reverse_loop stop a (a.size / 2) 0 (a.size.toUInt64 / 2)
+    a.size.toUInt64 a ⟨rfl, by simp⟩ size mid (by simp [mid])
+  constructor
+  · exact next
+  · refine ⟨cost + reverseEntry, ?_⟩
+    intro f enough
+    rw [← Nat.sub_add_cancel (show reverseEntry ≤ f by omega)]
+    simp only [«reverse$fuel», «$block_reverse_0$fuel»]
+    exact fuel _ (by omega)
+
+inductive Walk (edge : GraphStep) (root : DefinitionId) : DefinitionId → List DefinitionId → Prop where
+  | start : Walk edge root root [root]
+  | step {src dst trail} : Walk edge root src trail → edge src dst → Walk edge root dst (trail ++ [dst])
+
+inductive RecordedPath (ids : List DefinitionId) (parents : List UInt64) :
+    UInt64 → List DefinitionId → Prop where
+  | stop : RecordedPath ids parents GATE_NONE []
+  | visit {i p d rest} :
+      i ≠ GATE_NONE → ids[i.toNat]? = some d → parents[i.toNat]? = some p →
+      RecordedPath ids parents p rest → RecordedPath ids parents i (d :: rest)
+
+theorem keep_path {ids : List DefinitionId} {parents : List UInt64} {i : UInt64}
+    {trail : List DefinitionId} (path : RecordedPath ids parents i trail)
+    (key : DefinitionId) (parent : UInt64) :
+    RecordedPath (ids ++ [key]) (parents ++ [parent]) i trail := by
+  induction path with
+  | stop => exact .stop
+  | visit real idAt parentAt _ ih =>
+    refine .visit real ?_ ?_ ih
+    · rwa [List.getElem?_append_left (List.getElem?_eq_some_iff.mp idAt).choose]
+    · rwa [List.getElem?_append_left (List.getElem?_eq_some_iff.mp parentAt).choose]
+
+theorem discovery_path {edge : GraphStep} {root key : DefinitionId}
+    {ids : List DefinitionId} {parents : List UInt64}
+    (tree : Discovery edge root ids parents) (room : ids.length ≤ GATE_NONE.toNat)
+    {i : UInt64} (found : ids[i.toNat]? = some key) :
+    ∃ trail, Walk edge root key trail ∧ RecordedPath ids parents i trail.reverse ∧
+      trail.length ≤ i.toNat + 1 := by
+  have before := (List.getElem?_eq_some_iff.mp found).choose
+  have real : i ≠ GATE_NONE := by intro eq; subst i; omega
+  induction tree generalizing key i with
+  | start =>
+    simp only [List.length_singleton] at before
+    have zero : i.toNat = 0 := by omega
+    simp [zero] at found
+    subst key
+    exact ⟨[root], .start, .visit real (by simp [zero]) (by simp [zero]) .stop, by simp⟩
+  | @step ids parents parent src dst prev fromId link _ ih =>
+    simp only [List.length_append, List.length_singleton] at room before
+    by_cases old : i.toNat < ids.length
+    · rw [List.getElem?_append_left old] at found
+      obtain ⟨trail, walk, path, len⟩ := ih (by omega) found old real
+      exact ⟨trail, walk, keep_path path dst parent, len⟩
+    · have last : i.toNat = ids.length := by omega
+      have count := (discovery_order prev).2.1
+      have p := (List.getElem?_eq_some_iff.mp fromId).choose
+      obtain ⟨trail, walk, path, len⟩ := ih (by omega) fromId p (by intro eq; subst parent; omega)
+      have atEnd : (parents ++ [parent])[i.toNat]? = some parent := by
+        rw [List.getElem?_append_right (by omega)]
+        simp [last, count]
+      have same : dst = key := by
+        rw [List.getElem?_append_right (by omega)] at found
+        simpa [last] using found
+      subst key
+      refine ⟨trail ++ [dst], .step walk link, ?_, by simp; omega⟩
+      rw [List.reverse_append]
+      exact .visit real found atEnd (keep_path path dst parent)
+
+abbrev PathResume := UInt64 → Words → Words → Words → Words → Words → Unit × Words × Words
+
+structure PathStops where
+  path : PathResume
+  reverse : ReverseResume
+
+def runPath (z : PathStops) : Nat → PathResume
+  | 0 => z.path
+  | r + 1 =>
+    let finish := «open_$block_build_path_3» («open_$block_build_path_2» (reverseWords z.reverse))
+    let visit := «open_$block_build_path_4» («open_$block_build_path_5» (runPath z r))
+    «open_$block_build_path_1» finish visit
+
+abbrev pathStride : Nat := 3
+abbrev pathExit : Nat := 3
+
+def reversePath (pp pi : Words) (trail : List DefinitionId) : Unit × Words × Words :=
+  ((), (pp ++ (trail.map (·.pkg)).toArray).reverse, (pi ++ (trail.map (·.item)).toArray).reverse)
+
+theorem path_loop {b : Bfs} {ids : List DefinitionId} {parents : List UInt64}
+    (columns : QueueColumns b ids parents) (z : PathStops)
+    {i : UInt64} {trail : List DefinitionId} (path : RecordedPath ids parents i trail)
+    (pp pi : Words) (r : Nat) (room : trail.length < r)
+    (pkgSize : pp.size + trail.length < 2^64) (itemSize : pi.size + trail.length < 2^64) :
+    runPath z r i b.par_item b.par_parent b.par_pkg pi pp = reversePath pp pi trail ∧
+    Sufficient (fun f => «$block_build_path_1$fuel» f i b.par_item b.par_parent b.par_pkg pi pp)
+      (reversePath pp pi trail) := by
+  induction path generalizing pp pi r with
+  | stop =>
+    obtain ⟨p, hp⟩ := Nat.exists_eq_succ_of_ne_zero (show r ≠ 0 by omega)
+    obtain ⟨runP, costP, fuelP⟩ := emitted_reverse z.reverse pp (by simpa using pkgSize)
+    obtain ⟨runI, costI, fuelI⟩ := emitted_reverse z.reverse pi (by simpa using itemSize)
+    simp only [reversePath, List.map_nil, Array.append_empty]
+    constructor
+    · rw [hp, runPath]
+      simp only [«open_$block_build_path_1», «open_$block_build_path_3», «open_$block_build_path_2»,
+        Id.run, pure, GATE_NONE, runP, runI]
+      rfl
+    · refine ⟨costP + costI + pathExit, ?_⟩
+      intro f enough
+      let spare := f - pathExit
+      have total : f = spare + pathExit := by unfold spare; omega
+      have pRun := fuelP spare (by unfold spare; omega)
+      have iRun := fuelI spare (by unfold spare; omega)
+      rw [total]
+      simp only [«$block_build_path_1$fuel», «$block_build_path_3$fuel», «$block_build_path_2$fuel»,
+        GATE_NONE, pRun, iRun, Option.bind_eq_bind, Option.bind_some]
+      rfl
+  | @visit i p d rest real idAt parentAt _ ih =>
+    obtain ⟨pops, eq⟩ := Nat.exists_eq_succ_of_ne_zero (show r ≠ 0 by omega)
+    have pkg : at_c b.par_pkg i = d.pkg := by apply word_present; simp [columns.packages, idAt]
+    have item : at_c b.par_item i = d.item := by apply word_present; simp [columns.items, idAt]
+    have parent : at_c b.par_parent i = p := by apply word_present; simp [columns.ancestors, parentAt]
+    simp only [List.length_cons] at room pkgSize itemSize
+    obtain ⟨next, cost, fuel⟩ := ih (pp.push d.pkg) (pi.push d.item) pops
+      (by omega) (by rw [Array.size_push]; omega) (by rw [Array.size_push]; omega)
+    have pathEq : reversePath pp pi (d :: rest) = reversePath (pp.push d.pkg) (pi.push d.item) rest := by
+      simp only [reversePath, List.map_cons, Array.push_eq_append, Array.append_assoc, ← List.toArray_cons]
+    rw [pathEq]
+    constructor
+    · rw [eq, runPath]
+      simp only [«open_$block_build_path_1», «open_$block_build_path_4», «open_$block_build_path_5»,
+        Id.run, pure, beq_iff_eq, pkg, item, parent]
+      split
+      · rename_i same; exact (real same).elim
+      exact next
+    · refine ⟨cost + pathStride, ?_⟩
+      intro f enough
+      rw [← Nat.sub_add_cancel (show pathStride ≤ f by omega)]
+      simp only [«$block_build_path_1$fuel», «$block_build_path_4$fuel», «$block_build_path_5$fuel»,
+        beq_iff_eq, pkg, item, parent]
+      split
+      · rename_i same; exact (real same).elim
+      exact fuel _ (by omega)
+
+def pathWords (z : PathStops) (b : Bfs) (i : UInt64) : Unit × Words × Words :=
+  open_build_path («open_$block_build_path_0» (runPath z (b.par_pkg.size + 1)))
+    b.par_pkg b.par_item b.par_parent i b.pp b.pi
+
+def pathColumns (trail : List DefinitionId) : Unit × Words × Words :=
+  ((), (trail.map (·.pkg)).toArray, (trail.map (·.item)).toArray)
+
+abbrev pathEntry : Nat := 2
+
+theorem emitted_path {edge : GraphStep} {root : DefinitionId} {b : Bfs}
+    {ids : List DefinitionId} {parents : List UInt64} (h : Visited edge root b ids parents)
+    (room : ids.length ≤ GATE_NONE.toNat) (z : PathStops) {key : DefinitionId} {i : UInt64}
+    (found : ids[i.toNat]? = some key) :
+    ∃ trail, Walk edge root key trail ∧ RecordedPath ids parents i trail.reverse ∧
+      trail.length ≤ i.toNat + 1 ∧ pathWords z b i = pathColumns trail ∧
+      Sufficient (fun f => «build_path$fuel» f b.par_pkg b.par_item b.par_parent i b.pp b.pi)
+        (pathColumns trail) := by
+  obtain ⟨trail, walk, path, bound⟩ := discovery_path h.tree room found
+  have size : b.par_pkg.size = ids.length := by simp [h.columns.packages]
+  have length := (List.getElem?_eq_some_iff.mp found).choose
+  have fits := UInt64.toNat_lt GATE_NONE
+  obtain ⟨run, cost, fuel⟩ := path_loop h.columns z path #[] #[] (b.par_pkg.size + 1)
+    (by rw [List.length_reverse]; omega)
+    (by simp only [List.length_reverse, Array.size_empty]; omega)
+    (by simp only [List.length_reverse, Array.size_empty]; omega)
+  have cols : reversePath #[] #[] trail.reverse = pathColumns trail := by
+    simp [reversePath, pathColumns, List.map_reverse]
+  rw [cols] at run fuel
+  refine ⟨trail, walk, path, bound, run, cost + pathEntry, ?_⟩
+  intro f enough
+  rw [← Nat.sub_add_cancel (show pathEntry ≤ f by omega)]
+  simp only [«build_path$fuel», «$block_build_path_0$fuel»]
+  exact fuel _ (by omega)
+
+theorem queue_witnesses (children : Children) (root : DefinitionId)
+    (domain : GraphDomain (childStep children) root) (stop : FindResume) (z : PathStops)
+    (b : Bfs) (rounds : Nat) (enough : domain.keys.length < rounds) :
+    let initial := (runEnqueue stop (bfs_clear b).2 root GATE_NONE).2
+    let result := visitQueue stop children rounds 0 initial
+    ∃ ids parents, Visited (childStep children) root result ids parents ∧
+      ∀ key, ReachableId (childStep children) root key ↔
+        ∃ i trail, ids[UInt64.toNat i]? = some key ∧
+          Walk (childStep children) root key trail ∧
+          RecordedPath ids parents i trail.reverse ∧
+          trail.length ≤ i.toNat + 1 ∧ pathWords z result i = pathColumns trail ∧
+          Sufficient (fun f => «build_path$fuel» f result.par_pkg result.par_item result.par_parent
+            i result.pp result.pi) (pathColumns trail) := by
+  have start := root_visit stop (childStep children) root b
+  obtain ⟨ids, parents, final, allKeys⟩ := visit_closure start domain stop 0
+    (by intro i lt; simp at lt) rounds (by simpa)
+  have room := Nat.le_trans (discovery_bound final.tree domain) domain.room
+  refine ⟨ids, parents, final, ?_⟩
+  intro key
+  rw [← allKeys]
+  constructor
+  · intro member
+    obtain ⟨j, found⟩ := List.mem_iff_getElem?.mp member
+    have fits := UInt64.toNat_lt GATE_NONE
+    have lt := (List.getElem?_eq_some_iff.mp found).choose
+    have index : j.toUInt64.toNat = j := Nat.mod_eq_of_lt (show j < 2^64 by omega)
+    rw [← index] at found
+    obtain ⟨trail, trace⟩ := emitted_path final room z found
+    exact ⟨j.toUInt64, trail, found, trace⟩
+  · rintro ⟨_, _, found, _⟩
+    exact List.mem_of_getElem? found
+
+open ForgeHost
+
+abbrev CopyWitness := UInt64 → UInt64 → Words → Words → Reqs → Unit × Reqs
+abbrev ScanWitness := UInt64 → UInt64 → UInt64 → Words → Words → Reqs → Unit × Reqs
+
+structure WitnessStops where
+  copy : CopyWitness
+  scan : ScanWitness
+
+def copyIntoReqs (stop : CopyWitness) : Nat → CopyWitness
+  | 0 => stop
+  | k + 1 =>
+    let next := «open_$block_add_req_10» («open_$block_add_req_12» (copyIntoReqs stop k))
+    «open_$block_add_req_9» next «open_$block_add_req_11»
+
+def copyColumns (r : Reqs) (path : List DefinitionId) : Reqs :=
+  { r with
+    path_pkg := r.path_pkg ++ (path.map (·.pkg)).toArray
+    path_item := r.path_item ++ (path.map (·.item)).toArray }
+
+abbrev witnessStride : Nat := 3
+abbrev witnessExit : Nat := 2
+
+theorem copy_witness (stop : CopyWitness) (pp pi : Words)
+    (trail : List DefinitionId) (i n : UInt64) (r : Reqs)
+    (left : Segment pp i.toNat (trail.map (·.pkg))) (right : Segment pi i.toNat (trail.map (·.item)))
+    (room : i.toNat + trail.length = n.toNat) :
+    copyIntoReqs stop (trail.length + 1) i n pi pp r = ((), copyColumns r trail) ∧
+    Sufficient (fun f => «$block_add_req_9$fuel» f i n pi pp r) ((), copyColumns r trail) := by
+  induction trail generalizing i r with
+  | nil =>
+    have last : ¬ i < n := by simp [UInt64.lt_iff_toNat_lt, ← room]
+    simp only [copyColumns, List.map_nil, Array.append_empty]
+    constructor
+    · simp only [List.length_nil, copyIntoReqs, «open_$block_add_req_9», «open_$block_add_req_11»,
+        Id.run, pure, last, decide_false, Bool.false_eq_true, ↓reduceIte]
+    · refine ⟨witnessExit, ?_⟩
+      intro f enough
+      rw [← Nat.sub_add_cancel enough]
+      simp only [«$block_add_req_9$fuel», «$block_add_req_11$fuel»,
+        last, decide_false, Bool.false_eq_true, ↓reduceIte]
+      rfl
+  | cons d rest ih =>
+    simp only [List.length_cons] at room
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have pkg : at_c pp i = d.pkg := segment_head left
+    have item : at_c pi i = d.item := segment_head right
+    let updated := { r with path_pkg := r.path_pkg.push d.pkg, path_item := r.path_item.push d.item }
+    obtain ⟨next, cost, fuel⟩ := ih (i + 1) updated (segment_tail left).1
+      (segment_tail right).1 (by rw [index_next more]; omega)
+    have cols : copyColumns r (d :: rest) = copyColumns updated rest := by
+      simp only [copyColumns, updated, List.map_cons, Array.push_eq_append, Array.append_assoc,
+        ← List.toArray_cons]
+    rw [cols]
+    constructor
+    · rw [List.length_cons, copyIntoReqs]
+      simp only [«open_$block_add_req_9», «open_$block_add_req_10», «open_$block_add_req_12»,
+        Id.run, pure, more, decide_true, ↓reduceIte, pkg, item]
+      exact next
+    · refine ⟨cost + witnessStride, ?_⟩
+      intro f enough
+      rw [← Nat.sub_add_cancel (show witnessStride ≤ f by omega)]
+      simp only [«$block_add_req_9$fuel», «$block_add_req_10$fuel», «$block_add_req_12$fuel»,
+        more, decide_true, ↓reduceIte, pkg, item]
+      exact fuel _ (by omega)
+
+def scanWitness (z : WitnessStops) : Nat → ScanWitness
+  | 0 => z.scan
+  | k + 1 =>
+    let next := «open_$block_add_req_6» («open_$block_add_req_8» (scanWitness z k))
+    let check := «open_$block_add_req_2» «open_$block_add_req_4» («open_$block_add_req_5» next)
+    let copy : CopyWitness := fun i n => copyIntoReqs z.copy (n.toNat + 1) i n
+    «open_$block_add_req_1» check («open_$block_add_req_3» copy)
+
+def addWitness (r : Reqs) (auth : UInt64) (trail : List DefinitionId) : Reqs :=
+  copyColumns { r with
+    auth := r.auth.push auth
+    pa := r.pa.push r.path_pkg.size.toUInt64
+    pn := r.pn.push trail.length.toUInt64 } trail
+
+def rememberWitness (r : Reqs) (auth : UInt64) (trail : List DefinitionId) : Reqs :=
+  if auth ∈ r.auth.toList then r else addWitness r auth trail
+
+def runAdd (z : WitnessStops) (r : Reqs) (auth : UInt64) (pp pi : Words) : Unit × Reqs :=
+  open_add_req («open_$block_add_req_0» (scanWitness z (r.auth.size + 1))) r auth pp pi
+
+abbrev scanWitnessStride : Nat := 5
+abbrev scanWitnessExit : Nat := 2
+abbrev scanWitnessFound : Nat := 3
+
+theorem scan_witness (z : WitnessStops) (r : Reqs) (auth : UInt64) (trail : List DefinitionId)
+    (fits : trail.length < 2^64) (keys : List UInt64) (i n : UInt64)
+    (ids : Segment r.auth i.toNat keys) (room : i.toNat + keys.length = n.toNat) :
+    let pp := (trail.map (·.pkg)).toArray
+    let pi := (trail.map (·.item)).toArray
+    let result := if auth ∈ keys then r else addWitness r auth trail
+    scanWitness z (keys.length + 1) i n auth pi pp r = ((), result) ∧
+    Sufficient (fun f => «$block_add_req_1$fuel» f i n auth pi pp r) ((), result) := by
+  induction keys generalizing i with
+  | nil =>
+    have last : ¬ i < n := by simp [UInt64.lt_iff_toNat_lt, ← room]
+    have size : trail.length.toUInt64.toNat = trail.length := Nat.mod_eq_of_lt fits
+    obtain ⟨copy, cost, fuel⟩ := copy_witness z.copy (trail.map (·.pkg)).toArray
+      (trail.map (·.item)).toArray trail 0 trail.length.toUInt64
+      { r with
+        auth := r.auth.push auth
+        pa := r.pa.push r.path_pkg.size.toUInt64
+        pn := r.pn.push trail.length.toUInt64 } ⟨by simpa, [], [], by simp, rfl⟩
+      ⟨by simpa, [], [], by simp, rfl⟩ (by simp [size])
+    simp only [List.not_mem_nil, ↓reduceIte]
+    constructor
+    · rw [List.length_nil, scanWitness]
+      simp only [«open_$block_add_req_1», «open_$block_add_req_3», Id.run, pure, last, decide_false,
+        Bool.false_eq_true, ↓reduceIte, List.size_toArray, List.length_map, size]
+      exact copy
+    · refine ⟨cost + scanWitnessExit, ?_⟩
+      intro f enough
+      rw [← Nat.sub_add_cancel (show scanWitnessExit ≤ f by omega)]
+      simp only [«$block_add_req_1$fuel», «$block_add_req_3$fuel», last, decide_false,
+        Bool.false_eq_true, ↓reduceIte, List.size_toArray, List.length_map]
+      exact fuel _ (by omega)
+  | cons key rest ih =>
+    simp only [List.length_cons] at room
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have read : at_c r.auth i = key := segment_head ids
+    by_cases hit : key = auth
+    · subst auth
+      simp only [List.mem_cons, eq_self, true_or, ↓reduceIte]
+      constructor
+      · rw [List.length_cons, scanWitness]
+        simp only [«open_$block_add_req_1», «open_$block_add_req_2», «open_$block_add_req_4»,
+          Id.run, pure, more, decide_true, ↓reduceIte, read, beq_self_eq_true]
+      · refine ⟨scanWitnessFound, ?_⟩
+        intro f enough
+        rw [← Nat.sub_add_cancel enough]
+        simp only [«$block_add_req_1$fuel», «$block_add_req_2$fuel», «$block_add_req_4$fuel»,
+          more, decide_true, ↓reduceIte, read, beq_self_eq_true]
+        rfl
+    · obtain ⟨next, cost, fuel⟩ := ih (i + 1) (segment_tail ids).1 (by rw [index_next more]; omega)
+      simp only [List.mem_cons, Ne.symm hit, false_or]
+      constructor
+      · rw [List.length_cons, scanWitness]
+        simp only [«open_$block_add_req_1», «open_$block_add_req_2», «open_$block_add_req_5»,
+          «open_$block_add_req_6», «open_$block_add_req_8», Id.run, pure, more, decide_true,
+          ↓reduceIte, read, beq_iff_eq, hit]
+        exact next
+      · refine ⟨cost + scanWitnessStride, ?_⟩
+        intro f enough
+        rw [← Nat.sub_add_cancel (show scanWitnessStride ≤ f by omega)]
+        simp only [«$block_add_req_1$fuel», «$block_add_req_2$fuel», «$block_add_req_5$fuel»,
+          «$block_add_req_6$fuel», «$block_add_req_8$fuel», more, decide_true, ↓reduceIte,
+          read, beq_iff_eq, hit]
+        exact fuel _ (by omega)
+
+abbrev witnessEntry : Nat := 2
+
+theorem emitted_add (z : WitnessStops) (r : Reqs) (auth : UInt64) (trail : List DefinitionId)
+    (fits : trail.length < 2^64) (rows : r.auth.size < 2^64) :
+    let pp := (trail.map (·.pkg)).toArray
+    let pi := (trail.map (·.item)).toArray
+    runAdd z r auth pp pi = ((), rememberWitness r auth trail) ∧
+    Sufficient (fun f => «add_req$fuel» f r auth pp pi) ((), rememberWitness r auth trail) := by
+  obtain ⟨run, cost, fuel⟩ := scan_witness z r auth trail fits r.auth.toList 0 r.auth.size.toUInt64
+    ⟨rows, [], [], by simp, rfl⟩ (by simp; exact (Nat.mod_eq_of_lt rows).symm)
+  rw [Array.length_toList] at run
+  constructor
+  · exact run
+  · refine ⟨cost + witnessEntry, ?_⟩
+    intro f enough
+    rw [← Nat.sub_add_cancel (show witnessEntry ≤ f by omega)]
+    simp only [«add_req$fuel», «$block_add_req_0$fuel»]
+    exact fuel _ (by omega)
+
+theorem witness_size (r : Reqs) (auth : UInt64) (trail : List DefinitionId) :
+    (rememberWitness r auth trail).auth.size ≤ r.auth.size + 1 ∧
+    (rememberWitness r auth trail).path_pkg.size ≤ r.path_pkg.size + trail.length := by
+  unfold rememberWitness
+  split <;> simp [addWitness, copyColumns]
+
+theorem witness_member (r : Reqs) (auth : UInt64) (trail : List DefinitionId) (a : UInt64) :
+    a ∈ (rememberWitness r auth trail).auth.toList ↔ a ∈ r.auth.toList ∨ a = auth := by
+  unfold rememberWitness
+  split
+  · rename_i old
+    exact ⟨Or.inl, fun h => h.elim id (fun eq => eq.symm ▸ old)⟩
+  · simp [addWitness, copyColumns]
+
+def rememberAll (r : Reqs) (trail : List DefinitionId) (auths : List UInt64) : Reqs :=
+  auths.foldl (fun state a => rememberWitness state a trail) r
+
+theorem collected_member (r : Reqs) (trail : List DefinitionId) (auths : List UInt64) (a : UInt64) :
+    a ∈ (rememberAll r trail auths).auth.toList ↔ a ∈ r.auth.toList ∨ a ∈ auths := by
+  induction auths generalizing r with
+  | nil => simp [rememberAll]
+  | cons auth rest ih =>
+    change a ∈ (rememberAll (rememberWitness r auth trail) trail rest).auth.toList ↔ _
+    rw [ih, witness_member, List.mem_cons, or_assoc]
+
+abbrev RuleScan := UInt64 → UInt64 → UInt64 → Words → Words → Words → Reqs → Bool × Reqs
+
+structure RuleStops where
+  find : FindResume
+  witnesses : WitnessStops
+  scan : RuleScan
+
+def collectRule (z : RuleStops) : Nat → RuleScan
+  | 0 => z.scan
+  | k + 1 =>
+    let step := «open_$block_add_rule_6» (runAdd z.witnesses)
+      («open_$block_add_rule_8» (collectRule z k))
+    «open_$block_add_rule_5» step «open_$block_add_rule_7»
+
+abbrev collectStride : Nat := 3
+abbrev collectExit : Nat := 2
+
+theorem collect_rule (z : RuleStops) (g : Words) (trail : List DefinitionId)
+    (fits : trail.length < 2^64) (auths : List UInt64) (i n pos : UInt64) (r : Reqs)
+    (input : Segment g pos.toNat auths) (room : i.toNat + auths.length = n.toNat)
+    (rows : r.auth.size + auths.length < 2^64) :
+    let pp := (trail.map (·.pkg)).toArray
+    let pi := (trail.map (·.item)).toArray
+    collectRule z (auths.length + 1) i n pos g pi pp r = (true, rememberAll r trail auths) ∧
+    Sufficient (fun f => «$block_add_rule_5$fuel» f i n pos g pi pp r)
+      (true, rememberAll r trail auths) := by
+  induction auths generalizing i pos r with
+  | nil =>
+    have last : ¬ i < n := by simp [UInt64.lt_iff_toNat_lt, ← room]
+    constructor
+    · rw [List.length_nil, collectRule]
+      simp only [«open_$block_add_rule_5», «open_$block_add_rule_7», Id.run, pure, last,
+        decide_false, Bool.false_eq_true, ↓reduceIte]
+      rfl
+    · refine ⟨collectExit, ?_⟩
+      intro f enough
+      rw [← Nat.sub_add_cancel enough]
+      simp only [«$block_add_rule_5$fuel», «$block_add_rule_7$fuel», last, decide_false,
+        Bool.false_eq_true, ↓reduceIte]
+      rfl
+  | cons auth rest ih =>
+    simp only [List.length_cons] at room rows
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have read := segment_head input
+    have bound := (witness_size r auth trail).1
+    obtain ⟨add, start, visit⟩ := emitted_add z.witnesses r auth trail fits (by omega)
+    obtain ⟨next, cost, fuel⟩ := ih (i + 1) (pos + 1) (rememberWitness r auth trail)
+      (segment_tail input).1 (by rw [index_next more]; omega) (by omega)
+    constructor
+    · rw [List.length_cons, collectRule]
+      simp only [«open_$block_add_rule_5», «open_$block_add_rule_6», «open_$block_add_rule_8»,
+        Id.run, pure, more, decide_true, ↓reduceIte, read, add]
+      exact next
+    · refine ⟨start + cost + collectStride, ?_⟩
+      intro f enough
+      let spare := f - collectStride
+      have total : f = spare + collectStride := by unfold spare; omega
+      have found := visit (spare + 1) (by unfold spare; omega)
+      rw [total]
+      simp only [«$block_add_rule_5$fuel», «$block_add_rule_6$fuel», «$block_add_rule_8$fuel»,
+        more, decide_true, ↓reduceIte, read, found, Option.bind_eq_bind, Option.bind_some]
+      exact fuel spare (by unfold spare; omega)
+
+def runRule (z : RuleStops) (g : Words) (gi : GraphIdx) (key : DefinitionId)
+    (pp pi : Words) (r : Reqs) : Bool × Reqs :=
+  let search := fun packages items pkg item => findDefinition z.find packages items ⟨pkg, item⟩
+  let scan : RuleScan := fun i n => collectRule z (n.toNat + 1) i n
+  let hit := «open_$block_add_rule_2» («open_$block_add_rule_3» scan)
+  open_add_rule («open_$block_add_rule_0» search «open_$block_add_rule_1» hit)
+    g gi key.pkg key.item pp pi r
+
+abbrev ruleMissCost : Nat := 3
+abbrev ruleAfterLookup : Nat := 2
+abbrev ruleHitCost : Nat := 2 + ruleAfterLookup
+
+theorem omitted_rule (z : RuleStops) (g : Words) (gi : GraphIdx) (key : DefinitionId)
+    (pp pi : Words) (r : Reqs)
+    (missing : findDefinition z.find gi.rule_pkg gi.rule_item key = GATE_NONE) :
+    runRule z g gi key pp pi r = (false, r) ∧
+    Sufficient (fun f => «add_rule$fuel» f g gi key.pkg key.item pp pi r) (false, r) := by
+  obtain ⟨cost, ready⟩ := (emitted_find z.find gi.rule_pkg gi.rule_item key).2
+  constructor
+  · simp only [runRule, open_add_rule, «open_$block_add_rule_0», «open_$block_add_rule_1»,
+      Id.run, pure, missing]
+    rfl
+  · refine ⟨cost + ruleMissCost, ?_⟩
+    intro f enough
+    let spare := f - ruleMissCost
+    have total : f = spare + ruleMissCost := by unfold spare; omega
+    have found := ready (spare + 1) (by unfold spare; omega)
+    rw [missing] at found
+    rw [total]
+    simp only [«add_rule$fuel», «$block_add_rule_0$fuel», «$block_add_rule_1$fuel»,
+      found, Option.bind_eq_bind, Option.bind_some]
+    rfl
+
+def DirectWords (g : Words) (pos : UInt64) (auths : List UInt64) : Prop :=
+  Segment g pos.toNat (auths.length.toUInt64 :: auths)
+
+theorem emitted_rule (z : RuleStops) (g : Words) (gi : GraphIdx) (key : DefinitionId)
+    (trail : List DefinitionId) (r : Reqs) (auths : List UInt64) (j : UInt64)
+    (present : findDefinition z.find gi.rule_pkg gi.rule_item key = j)
+    (valid : j ≠ GATE_NONE) (input : DirectWords g (at_c gi.rule_pos j) auths)
+    (fits : trail.length < 2^64) (rows : r.auth.size + auths.length < 2^64) :
+    let pp := (trail.map (·.pkg)).toArray
+    let pi := (trail.map (·.item)).toArray
+    runRule z g gi key pp pi r = (true, rememberAll r trail auths) ∧
+    Sufficient (fun f => «add_rule$fuel» f g gi key.pkg key.item pp pi r)
+      (true, rememberAll r trail auths) := by
+  obtain ⟨start, ready⟩ := (emitted_find z.find gi.rule_pkg gi.rule_item key).2
+  have read := segment_head input
+  have size : auths.length.toUInt64.toNat = auths.length :=
+    Nat.mod_eq_of_lt (show auths.length < 2^64 by omega)
+  obtain ⟨scan, cost, fuel⟩ := collect_rule z g trail fits auths 0 auths.length.toUInt64
+    (at_c gi.rule_pos j + 1) r (segment_tail input).1 (by simp [size]) rows
+  constructor
+  · simp only [runRule, open_add_rule, «open_$block_add_rule_0», «open_$block_add_rule_2»,
+      «open_$block_add_rule_3», Id.run, pure, present, beq_iff_eq, read, size]
+    split
+    · rename_i same; exact (valid same).elim
+    exact scan
+  · refine ⟨start + cost + ruleHitCost, ?_⟩
+    intro f enough
+    let spare := f - ruleHitCost
+    have total : f = spare + ruleHitCost := by unfold spare; omega
+    have found := ready (spare + ruleAfterLookup) (by unfold spare ruleHitCost ruleAfterLookup at *; omega)
+    rw [present] at found
+    rw [total]
+    simp only [«add_rule$fuel», «$block_add_rule_0$fuel», «$block_add_rule_2$fuel»,
+      «$block_add_rule_3$fuel», found, Option.bind_eq_bind, Option.bind_some, beq_iff_eq, read]
+    split
+    · rename_i same; exact (valid same).elim
+    exact fuel spare (by unfold spare; omega)
+
+theorem rule_body {g : Words} {p : UInt64} {rules : List RuleRow}
+    (h : Segment g p.toNat (rules.flatMap RuleRow.pack)) {row : RuleRow}
+    {j : Nat} (which : rules[j]? = some row) :
+    ∃ pos, (bodyOffsets RuleRow.pack p.toNat rules)[j]? = some pos ∧ DirectWords g pos row.direct := by
+  induction rules generalizing p j with
+  | nil => simp at which
+  | cons first rest ih =>
+    simp only [List.flatMap_cons] at h
+    obtain ⟨front, tail⟩ := segment_split h
+    obtain ⟨_, _, offset, next, _⟩ := direct_offsets front
+    cases j with
+    | zero =>
+      simp at which
+      subst row
+      refine ⟨p + definitionWidth, by simp only [bodyOffsets, List.getElem?_cons_zero, offset], ?_⟩
+      rw [show p + definitionWidth = p + 1 + 1 by rw [UInt64.add_assoc]; rfl]
+      exact (segment_tail (segment_tail front).1).1
+    | succ j =>
+      rw [← next] at tail
+      simp only [bodyOffsets, List.getElem?_cons_succ, ← next]
+      exact ih tail (by simpa using which)
+
+theorem packed_rule_body (nodes : List NodeRow) (rules : List RuleRow)
+    (fits : (packGraph nodes rules).size < 2^64) {j : Nat} (small : j < 2^64)
+    {row : RuleRow} (which : rules[j]? = some row) :
+    DirectWords (packGraph nodes rules) (at_c (graphColumns nodes rules).rule_pos j.toUInt64)
+      row.direct := by
+  let g := packGraph nodes rules
+  have allRows : Segment g graphStart.toNat (nodes.flatMap NodeRow.pack ++ rules.flatMap RuleRow.pack) :=
+    ⟨fits, [nodes.length.toUInt64, rules.length.toUInt64], [], by simp [g, packGraph], rfl⟩
+  have encoded := (segment_split allRows).2
+  let base := graphStart.toNat + (nodes.flatMap NodeRow.pack).length
+  have bound := segment_bound encoded
+  have size : base.toUInt64.toNat = base := Nat.mod_eq_of_lt (show base < 2^64 by unfold base; omega)
+  have atBase : Segment g base.toUInt64.toNat (rules.flatMap RuleRow.pack) := by rwa [size]
+  obtain ⟨pos, read, result⟩ := rule_body atBase which
+  rw [size] at read
+  have addr : at_c (graphColumns nodes rules).rule_pos j.toUInt64 = pos := by
+    apply word_present
+    simp only [graphColumns, withRules, withNodes, emptyIndex, Array.empty_append,
+      show j.toUInt64.toNat = j from Nat.mod_eq_of_lt small, List.getElem?_toArray]
+    exact read
+  rw [addr]
+  exact result
+
+theorem packed_handler (nodes : List NodeRow) (rules : List RuleRow)
+    (fits : (packGraph nodes rules).size < 2^64) (room : rules.length ≤ GATE_NONE.toNat)
+    (z : RuleStops) (key : DefinitionId) (trail : List DefinitionId) (r : Reqs)
+    (short : trail.length < 2^64) (space : ∀ row ∈ rules, r.auth.size + row.direct.length < 2^64) :
+    let g := packGraph nodes rules
+    let gi := graphColumns nodes rules
+    let pp := (trail.map (·.pkg)).toArray
+    let pi := (trail.map (·.item)).toArray
+    let result := runRule z g gi key pp pi r
+    Sufficient (fun f => «add_rule$fuel» f g gi key.pkg key.item pp pi r) result ∧
+    (result = (false, r) ↔ key ∉ rules.map (·.id)) ∧
+    (∀ j, (h : j < rules.length) → rules[j].id = key →
+      (∀ i, (lt : i < j) → rules[i].id ≠ key) →
+      result = (true, rememberAll r trail rules[j].direct) ∧
+      ∀ a, a ∈ result.2.auth.toList ↔ a ∈ r.auth.toList ∨ a ∈ rules[j].direct) := by
+  intro g gi pp pi result
+  let keys := rules.map (·.id)
+  have count : keys.length = rules.length := List.length_map _
+  have defn : DefinitionSearch z.find gi.rule_pkg gi.rule_item keys key := by
+    have search := definition_search z.find keys key (by omega)
+    simp only [gi, graphColumns, withRules, withNodes, emptyIndex, Array.empty_append]
+    simpa only [keys, List.map_map, Function.comp_def] using search
+  have fitsWord := UInt64.toNat_lt GATE_NONE
+  have hit : ∀ j, (h : j < keys.length) → keys[j] = key →
+      (∀ i, (lt : i < j) → keys[i] ≠ key) →
+      let row := rules[j]'(by omega)
+      result = (true, rememberAll r trail row.direct) ∧
+      Sufficient (fun f => «add_rule$fuel» f g gi key.pkg key.item pp pi r) result := by
+    intro j h matchId before row
+    have size : j.toUInt64.toNat = j := Nat.mod_eq_of_lt (show j < 2^64 by omega)
+    have pos : rules[j]? = some row := List.getElem?_eq_getElem (by omega)
+    have valid : j.toUInt64 ≠ GATE_NONE := by
+      rw [Ne, ← UInt64.toNat_inj, size]
+      omega
+    have encoded := packed_rule_body nodes rules fits (by omega) pos
+    obtain ⟨run, ready⟩ := emitted_rule z g gi key trail r row.direct j.toUInt64
+      ((defn.2.2 j h).mpr ⟨matchId, before⟩) valid encoded short (space row (List.mem_of_getElem? pos))
+    have eq : result = (true, rememberAll r trail row.direct) := run
+    exact ⟨eq, by rwa [eq]⟩
+  have settled : Sufficient (fun f => «add_rule$fuel» f g gi key.pkg key.item pp pi r) result ∧
+      (result = (false, r) ↔ key ∉ keys) := by
+    cases matchId : keys.findIdx? (sameDefinition key) with
+    | none =>
+      have missing : key ∉ keys := by
+        intro member
+        have impossible := (List.findIdx?_eq_none_iff.mp matchId) _ member
+        simp [sameDefinition] at impossible
+      obtain ⟨eq, ready⟩ := omitted_rule z g gi key pp pi r (defn.2.1.mpr missing)
+      have unchanged : result = (false, r) := eq
+      exact ⟨by rwa [unchanged], fun _ => missing, fun _ => unchanged⟩
+    | some j =>
+      obtain ⟨h, same, earlier⟩ := List.findIdx?_eq_some_iff_getElem.mp matchId
+      simp only [same_definition] at same earlier
+      obtain ⟨eq, ready⟩ := hit j h same earlier
+      have member : key ∈ keys := same ▸ List.getElem_mem h
+      exact ⟨ready, by simp [eq, member]⟩
+  refine ⟨settled.1, settled.2, ?_⟩
+  intro j h same earlier
+  obtain ⟨eq, _⟩ := hit j (by omega) (by simpa [keys]) (by
+    intro i lt
+    simpa [keys] using earlier i lt)
+  exact ⟨eq, fun a => by rw [eq]; exact collected_member _ _ _ a⟩
+
+structure AuthorityWitness where
+  auth : UInt64
+  trail : List DefinitionId
+
+def startOffsets : Nat → List AuthorityWitness → List UInt64
+  | _, [] => []
+  | p, w :: rest => p.toUInt64 :: startOffsets (p + w.trail.length) rest
+
+def storedColumns (entries : List AuthorityWitness) : Reqs :=
+  let path := entries.flatMap (·.trail)
+  ⟨(entries.map (·.auth)).toArray, (startOffsets 0 entries).toArray,
+    (entries.map (fun w => w.trail.length.toUInt64)).toArray,
+    (path.map (·.pkg)).toArray, (path.map (·.item)).toArray⟩
+
+theorem offsets_append (p : Nat) (entries : List AuthorityWitness) (w : AuthorityWitness) :
+    startOffsets p (entries ++ [w]) =
+      startOffsets p entries ++ [(p + (entries.flatMap (·.trail)).length).toUInt64] := by
+  induction entries generalizing p with
+  | nil => simp [startOffsets]
+  | cons first rest ih =>
+    simp only [List.cons_append, startOffsets, ih, List.flatMap_cons, List.length_append, Nat.add_assoc]
+
+theorem stored_append (entries : List AuthorityWitness) (w : AuthorityWitness) :
+    addWitness (storedColumns entries) w.auth w.trail = storedColumns (entries ++ [w]) := by
+  simp [storedColumns, addWitness, copyColumns, offsets_append, List.flatMap_append]
+
+def keepFirst (entries : List AuthorityWitness) (auth : UInt64) (trail : List DefinitionId) :=
+  if auth ∈ entries.map (·.auth) then entries else entries ++ [AuthorityWitness.mk auth trail]
+
+theorem stored_first (entries : List AuthorityWitness) (auth : UInt64) (trail : List DefinitionId) :
+    rememberWitness (storedColumns entries) auth trail = storedColumns (keepFirst entries auth trail) := by
+  have keys : (storedColumns entries).auth.toList = entries.map (·.auth) := by simp [storedColumns]
+  unfold rememberWitness keepFirst
+  rw [keys]
+  split
+  · rfl
+  · exact stored_append entries ⟨auth, trail⟩
+
+def keepWitnesses (entries : List AuthorityWitness) (auths : List UInt64) (trail : List DefinitionId) :=
+  auths.foldl (fun state auth => keepFirst state auth trail) entries
+
+theorem first_witnesses (entries : List AuthorityWitness) (auths : List UInt64) (trail : List DefinitionId)
+    (unique : (entries.map (·.auth)).Nodup) :
+    let final := keepWitnesses entries auths trail
+    rememberAll (storedColumns entries) trail auths = storedColumns final ∧
+      (final.map (·.auth)).Nodup ∧ entries <+: final ∧
+      ∀ a, a ∈ final.map (·.auth) ↔ a ∈ entries.map (·.auth) ∨ a ∈ auths := by
+  have step : ∀ es a, ((es : List AuthorityWitness).map (·.auth)).Nodup →
+      ((keepFirst es a trail).map (·.auth)).Nodup ∧ es <+: keepFirst es a trail := by
+    intro es a nodup
+    unfold keepFirst
+    split
+    · exact ⟨nodup, by simp⟩
+    · rename_i fresh
+      simp only [List.map_append, List.map_cons, List.map_nil]
+      exact ⟨List.nodup_append.mpr ⟨nodup, by simp, by
+        intro x hx y hy
+        simp at hy
+        exact fun eq => fresh ((eq.trans hy) ▸ hx)⟩, by simp⟩
+  have collected : rememberAll (storedColumns entries) trail auths =
+      storedColumns (keepWitnesses entries auths trail) ∧
+      ((keepWitnesses entries auths trail).map (·.auth)).Nodup ∧ entries <+: keepWitnesses entries auths trail := by
+    induction auths generalizing entries with
+    | nil => exact ⟨rfl, unique, by simp [keepWitnesses]⟩
+    | cons a rest ih =>
+      obtain ⟨uniq, ext⟩ := step entries a unique
+      obtain ⟨eq, keys, prior⟩ := ih (keepFirst entries a trail) uniq
+      refine ⟨?_, keys, ext.trans prior⟩
+      change rememberAll (rememberWitness (storedColumns entries) a trail) trail rest = _
+      rwa [stored_first]
+  refine ⟨collected.1, collected.2.1, collected.2.2, ?_⟩
+  intro a
+  have member := collected_member (storedColumns entries) trail auths a
+  rw [collected.1] at member
+  simpa [storedColumns] using member
+
+theorem handler_witnesses (nodes : List NodeRow) (rules : List RuleRow)
+    (fits : (packGraph nodes rules).size < 2^64) (room : rules.length ≤ GATE_NONE.toNat)
+    (z : RuleStops) (key : DefinitionId) (trail : List DefinitionId) (entries : List AuthorityWitness)
+    (short : trail.length < 2^64) (space : ∀ row ∈ rules, entries.length + row.direct.length < 2^64)
+    (unique : (entries.map (·.auth)).Nodup) (j : Nat) (h : j < rules.length)
+    (selected : rules[j].id = key) (first : ∀ i, (lt : i < j) → rules[i].id ≠ key) :
+    let g := packGraph nodes rules
+    let gi := graphColumns nodes rules
+    let pp := (trail.map (·.pkg)).toArray
+    let pi := (trail.map (·.item)).toArray
+    let final := keepWitnesses entries rules[j].direct trail
+    runRule z g gi key pp pi (storedColumns entries) = (true, storedColumns final) ∧
+      Sufficient (fun f => «add_rule$fuel» f g gi key.pkg key.item pp pi (storedColumns entries))
+        (true, storedColumns final) ∧
+      (final.map (·.auth)).Nodup ∧ entries <+: final ∧
+      ∀ a, a ∈ final.map (·.auth) ↔ a ∈ entries.map (·.auth) ∨ a ∈ rules[j].direct := by
+  obtain ⟨ready, _, legal⟩ := packed_handler nodes rules fits room z key trail
+    (storedColumns entries) short (by simpa [storedColumns])
+  obtain ⟨eq, _⟩ := legal j h selected first
+  obtain ⟨cols, result⟩ := first_witnesses entries rules[j].direct trail unique
+  rw [cols] at eq
+  rw [eq] at ready
+  exact ⟨eq, ready, result⟩
+
+open ForgeHost
+
+def stepWords (trail : List DefinitionId) : List UInt64 :=
+  trail.flatMap (fun d => [d.pkg, d.item])
+
+def pathReport (trail : List DefinitionId) := trail.length.toUInt64 :: stepWords trail
+def witnessReport (entry : AuthorityWitness) := entry.auth :: pathReport entry.trail
+def successReport (entries : List AuthorityWitness) : Words :=
+  (REQ_OK :: entries.length.toUInt64 :: entries.flatMap witnessReport).toArray
+
+theorem step_count (trail : List DefinitionId) :
+    (stepWords trail).length = trail.length * PATH_STEP_WORDS := by
+  induction trail with
+  | nil => simp [stepWords]
+  | cons d rest ih =>
+    rw [show stepWords (d :: rest) = d.pkg :: d.item :: stepWords rest from rfl]
+    simp only [List.length_cons, ih, PATH_STEP_WORDS]
+    omega
+
+theorem step_append (out : Words) (d : DefinitionId) (rest : List DefinitionId) :
+    out ++ (stepWords (d :: rest)).toArray =
+      (out.push d.pkg).push d.item ++ (stepWords rest).toArray := by
+  rw [show stepWords (d :: rest) = d.pkg :: d.item :: stepWords rest from rfl]
+  apply Array.toList_inj.mp
+  simp
+
+abbrev PushResume := UInt64 → UInt64 → Words → Words → Words → Unit × Words
+
+def pushSteps (stop : PushResume) : Nat → PushResume
+  | 0 => stop
+  | k + 1 =>
+    let step := «open_$block_push_path_2» («open_$block_push_path_4» (pushSteps stop k))
+    «open_$block_push_path_1» step «open_$block_push_path_3»
+
+abbrev pushStride : Nat := 3
+abbrev pushExit : Nat := 2
+
+theorem push_loop (stop : PushResume) (pp pi : Words) (trail : List DefinitionId)
+    (i n : UInt64) (out : Words)
+    (left : Segment pp i.toNat (trail.map (·.pkg))) (right : Segment pi i.toNat (trail.map (·.item)))
+    (room : i.toNat + trail.length = n.toNat) :
+    pushSteps stop (trail.length + 1) i n out pi pp = ((), out ++ (stepWords trail).toArray) ∧
+    Sufficient (fun f => «$block_push_path_1$fuel» f i n out pi pp)
+      ((), out ++ (stepWords trail).toArray) := by
+  induction trail generalizing i out with
+  | nil =>
+    have last : ¬ i < n := by simp [UInt64.lt_iff_toNat_lt, ← room]
+    simp only [stepWords, List.flatMap_nil, Array.append_empty]
+    constructor
+    · rw [List.length_nil, pushSteps]
+      simp only [«open_$block_push_path_1», «open_$block_push_path_3», Id.run, pure,
+        last, decide_false, Bool.false_eq_true, ↓reduceIte]
+    · refine ⟨pushExit, ?_⟩
+      intro f enough
+      rw [← Nat.sub_add_cancel enough]
+      simp only [«$block_push_path_1$fuel», «$block_push_path_3$fuel», last, decide_false,
+        Bool.false_eq_true, ↓reduceIte]
+      rfl
+  | cons d rest ih =>
+    simp only [List.length_cons] at room
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have pkg : at_c pp i = d.pkg := segment_head left
+    have item : at_c pi i = d.item := segment_head right
+    obtain ⟨next, cost, fuel⟩ := ih (i + 1) ((out.push d.pkg).push d.item)
+      (segment_tail left).1 (segment_tail right).1 (by rw [index_next more]; omega)
+    rw [step_append]
+    constructor
+    · rw [List.length_cons, pushSteps]
+      simp only [«open_$block_push_path_1», «open_$block_push_path_2», «open_$block_push_path_4»,
+        Id.run, pure, more, decide_true, ↓reduceIte, pkg, item]
+      exact next
+    · refine ⟨cost + pushStride, ?_⟩
+      intro f enough
+      rw [← Nat.sub_add_cancel (show pushStride ≤ f by omega)]
+      simp only [«$block_push_path_1$fuel», «$block_push_path_2$fuel», «$block_push_path_4$fuel»,
+        more, decide_true, ↓reduceIte, pkg, item]
+      exact fuel _ (by omega)
+
+def pushPath (stop : PushResume) (out pp pi : Words) : Unit × Words :=
+  open_push_path («open_$block_push_path_0» (pushSteps stop (pp.size + 1))) out pp pi
+
+abbrev pushEntry : Nat := 2
+
+theorem emitted_push (stop : PushResume) (out : Words) (trail : List DefinitionId)
+    (fits : trail.length < 2^64) :
+    let pp := (trail.map (·.pkg)).toArray
+    let pi := (trail.map (·.item)).toArray
+    pushPath stop out pp pi = ((), out ++ (pathReport trail).toArray) ∧
+    Sufficient (fun f => «push_path$fuel» f out pp pi) ((), out ++ (pathReport trail).toArray) := by
+  have size : trail.length.toUInt64.toNat = trail.length := Nat.mod_eq_of_lt fits
+  obtain ⟨run, cost, fuel⟩ := push_loop stop (trail.map (·.pkg)).toArray
+    (trail.map (·.item)).toArray trail 0 trail.length.toUInt64 (out.push trail.length.toUInt64)
+    ⟨by simpa, [], [], by simp, rfl⟩ ⟨by simpa, [], [], by simp, rfl⟩ (by simp [size])
+  have report : out ++ (pathReport trail).toArray = out.push trail.length.toUInt64 ++
+      (stepWords trail).toArray := by
+    simp only [pathReport, Array.push_eq_append, Array.append_assoc, ← List.toArray_cons]
+  dsimp only
+  rw [report]
+  constructor
+  · unfold pushPath
+    simp only [List.size_toArray, List.length_map, open_push_path, «open_$block_push_path_0»,
+      Id.run, pure]
+    exact run
+  · refine ⟨cost + pushEntry, ?_⟩
+    intro f enough
+    rw [← Nat.sub_add_cancel (show pushEntry ≤ f by omega)]
+    simp only [«push_path$fuel», «$block_push_path_0$fuel», List.size_toArray, List.length_map]
+    exact fuel _ (by omega)
+
+abbrev RowResume := UInt64 → UInt64 → Words → Bfs → Words × Bfs
+abbrev StepResume := UInt64 → UInt64 → UInt64 → UInt64 → Words → UInt64 → Bfs → Words × Bfs
+
+structure ReportStops where
+  rows : RowResume
+  steps : StepResume
+
+def reportSteps (stop : StepResume) (resume : RowResume) : Nat → StepResume
+  | 0 => stop
+  | k + 1 =>
+    let next := «open_$block_requirements_in_47» (reportSteps stop resume k)
+    let done := «open_$block_requirements_in_46» («open_$block_requirements_in_48» resume)
+    «open_$block_requirements_in_44» («open_$block_requirements_in_45» next) done
+
+def reportRows (z : ReportStops) : Nat → RowResume
+  | 0 => z.rows
+  | k + 1 =>
+    let inner : StepResume := fun i n j m =>
+      reportSteps z.steps (reportRows z k) (m.toNat + 1) i n j m
+    «open_$block_requirements_in_41» («open_$block_requirements_in_42» inner) «open_$block_requirements_in_43»
+
+abbrev stepStride : Nat := 3
+abbrev stepExit : Nat := 3
+
+theorem report_steps (stop : StepResume) (resume : RowResume) (trail : List DefinitionId)
+    (i n j m base : UInt64) (b : Bfs) (out g : Words)
+    (left : Segment b.r.path_pkg (base.toNat + j.toNat) (trail.map (·.pkg)))
+    (right : Segment b.r.path_item (base.toNat + j.toNat) (trail.map (·.item)))
+    (room : j.toNat + trail.length = m.toNat) :
+    let final := out ++ (stepWords trail).toArray
+    let result := resume (i + 1) n final b
+    reportSteps stop resume (trail.length + 1) i n j m out base b = result ∧
+    (Sufficient (fun f => «$block_requirements_in_41$fuel» f (i + 1) n final b g) result →
+      Sufficient (fun f => «$block_requirements_in_44$fuel» f i n j m out base b g) result) := by
+  induction trail generalizing j out with
+  | nil =>
+    have last : ¬ j < m := by simp [UInt64.lt_iff_toNat_lt, ← room]
+    simp only [stepWords, List.flatMap_nil, Array.append_empty]
+    constructor
+    · rw [List.length_nil, reportSteps]
+      simp only [«open_$block_requirements_in_44», «open_$block_requirements_in_46»,
+        «open_$block_requirements_in_48», Id.run, pure, last, decide_false, Bool.false_eq_true, ↓reduceIte]
+    · rintro ⟨cost, fuel⟩
+      refine ⟨cost + stepExit, ?_⟩
+      intro f enough
+      rw [← Nat.sub_add_cancel (show stepExit ≤ f by omega)]
+      simp only [«$block_requirements_in_44$fuel», «$block_requirements_in_46$fuel»,
+        «$block_requirements_in_48$fuel», last, decide_false, Bool.false_eq_true, ↓reduceIte]
+      exact fuel _ (by omega)
+  | cons d rest ih =>
+    simp only [List.length_cons] at room
+    have more : j < m := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have bound := segment_bound left
+    have pos : (base + j).toNat = base.toNat + j.toNat := by
+      rw [UInt64.toNat_add, Nat.mod_eq_of_lt (by omega)]
+    rw [← pos] at left right
+    have pkg : at_c b.r.path_pkg (base + j) = d.pkg := segment_head left
+    have item : at_c b.r.path_item (base + j) = d.item := segment_head right
+    have address : (base + j + 1).toNat = base.toNat + (j + 1).toNat := by
+      rw [(segment_tail left).2, pos, index_next more, Nat.add_assoc]
+    obtain ⟨next, fuel⟩ := ih (j + 1) ((out.push d.pkg).push d.item)
+      (address ▸ (segment_tail left).1) (address ▸ (segment_tail right).1)
+      (by rw [index_next more]; omega)
+    simp only [step_append]
+    constructor
+    · rw [List.length_cons, reportSteps]
+      simp only [«open_$block_requirements_in_44», «open_$block_requirements_in_45»,
+        «open_$block_requirements_in_47», Id.run, pure, more, decide_true, ↓reduceIte, pkg, item]
+      exact next
+    · intro ready
+      obtain ⟨cost, run⟩ := fuel ready
+      refine ⟨cost + stepStride, ?_⟩
+      intro f enough
+      rw [← Nat.sub_add_cancel (show stepStride ≤ f by omega)]
+      simp only [«$block_requirements_in_44$fuel», «$block_requirements_in_45$fuel»,
+        «$block_requirements_in_47$fuel», more, decide_true, ↓reduceIte, pkg, item]
+      exact run _ (by omega)
+
+structure ReportColumns (r : Reqs) (i base : Nat) (entries : List AuthorityWitness) : Prop where
+  auth : Segment r.auth i (entries.map (·.auth))
+  starts : Segment r.pa i (startOffsets base entries)
+  lengths : Segment r.pn i (entries.map (fun w => w.trail.length.toUInt64))
+  packages : Segment r.path_pkg base ((entries.flatMap (·.trail)).map (·.pkg))
+  items : Segment r.path_item base ((entries.flatMap (·.trail)).map (·.item))
+
+theorem stored_report (entries : List AuthorityWitness) (rows : entries.length < 2^64)
+    (steps : (entries.flatMap (·.trail)).length < 2^64) :
+    ReportColumns (storedColumns entries) 0 0 entries := by
+  have count : ∀ n, (startOffsets n entries).length = entries.length := by
+    clear rows steps
+    induction entries with
+    | nil => simp [startOffsets]
+    | cons entry rest ih => intro n; simp [startOffsets, ih]
+  constructor <;> exact ⟨by simp only [storedColumns, count, List.size_toArray, List.length_map]; assumption,
+    [], [], by simp [storedColumns], rfl⟩
+
+theorem report_tail {r : Reqs} {i base : Nat} {w : AuthorityWitness} {rest : List AuthorityWitness}
+    (h : ReportColumns r i base (w :: rest)) :
+    ReportColumns r (i + 1) (base + w.trail.length) rest := by
+  have a := h.auth
+  have s := h.starts
+  have n := h.lengths
+  have p := h.packages
+  have t := h.items
+  simp only [List.map_cons, startOffsets] at a s n
+  simp only [List.flatMap_cons, List.map_append] at p t
+  exact ⟨(segment_split (xs := [w.auth]) (ys := rest.map (·.auth)) a).2,
+    (segment_split (xs := [base.toUInt64]) (ys := startOffsets (base + w.trail.length) rest) s).2,
+    (segment_split (xs := [w.trail.length.toUInt64]) (ys := rest.map (fun v => v.trail.length.toUInt64)) n).2,
+    by simpa using (segment_split p).2, by simpa using (segment_split t).2⟩
+
+abbrev reportStride : Nat := 2
+abbrev reportExit : Nat := 2
+
+theorem report_rows (z : ReportStops) (g : Words) (b : Bfs) (entries : List AuthorityWitness)
+    (i n : UInt64) (base : Nat) (out : Words)
+    (input : ReportColumns b.r i.toNat base entries)
+    (room : i.toNat + entries.length = n.toNat) :
+    let result := (out ++ (entries.flatMap witnessReport).toArray, b)
+    reportRows z (entries.length + 1) i n out b = result ∧
+    Sufficient (fun f => «$block_requirements_in_41$fuel» f i n out b g) result := by
+  induction entries generalizing i base out with
+  | nil =>
+    have last : ¬ i < n := by simp [UInt64.lt_iff_toNat_lt, ← room]
+    simp only [List.flatMap_nil, Array.append_empty]
+    constructor
+    · rw [List.length_nil, reportRows]
+      simp only [«open_$block_requirements_in_41», «open_$block_requirements_in_43»,
+        Id.run, pure, last, decide_false, Bool.false_eq_true, ↓reduceIte]
+    · refine ⟨reportExit, ?_⟩
+      intro f enough
+      rw [← Nat.sub_add_cancel enough]
+      simp only [«$block_requirements_in_41$fuel», «$block_requirements_in_43$fuel»,
+        last, decide_false, Bool.false_eq_true, ↓reduceIte]
+      rfl
+  | cons w rest ih =>
+    simp only [List.length_cons] at room
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have auth : at_c b.r.auth i = w.auth := segment_head input.auth
+    have start : at_c b.r.pa i = base.toUInt64 := segment_head input.starts
+    have size : at_c b.r.pn i = w.trail.length.toUInt64 := segment_head input.lengths
+    have p := input.packages
+    have t := input.items
+    simp only [List.flatMap_cons, List.map_append] at p t
+    have bound := segment_bound (segment_split p).1
+    rw [List.length_map] at bound
+    have addr : base.toUInt64.toNat = base := Nat.mod_eq_of_lt (show base < 2^64 by omega)
+    have len : w.trail.length.toUInt64.toNat = w.trail.length :=
+      Nat.mod_eq_of_lt (show w.trail.length < 2^64 by omega)
+    let header := (out.push w.auth).push w.trail.length.toUInt64
+    let written := header ++ (stepWords w.trail).toArray
+    obtain ⟨next, ready⟩ := ih (i + 1) (base + w.trail.length) written
+      (by rw [index_next more]; exact report_tail input) (by rw [index_next more]; omega)
+    obtain ⟨loop, enough⟩ := report_steps z.steps (reportRows z (rest.length + 1)) w.trail i n 0
+      w.trail.length.toUInt64 base.toUInt64 b header g
+      (by simpa [addr] using (segment_split p).1) (by simpa [addr] using (segment_split t).1)
+      (by simp [len])
+    rw [next] at loop enough
+    obtain ⟨cost, fuel⟩ := enough ready
+    have words : out ++ ((w :: rest).flatMap witnessReport).toArray =
+        written ++ (rest.flatMap witnessReport).toArray := by
+      apply Array.toList_inj.mp
+      simp [written, header, witnessReport, pathReport]
+    simp only [words]
+    constructor
+    · rw [List.length_cons, reportRows]
+      simp only [«open_$block_requirements_in_41», «open_$block_requirements_in_42»,
+        Id.run, pure, more, decide_true, ↓reduceIte, auth, start, size, len]
+      exact loop
+    · refine ⟨cost + reportStride, ?_⟩
+      intro f enough
+      rw [← Nat.sub_add_cancel (show reportStride ≤ f by omega)]
+      simp only [«$block_requirements_in_41$fuel», «$block_requirements_in_42$fuel»,
+        more, decide_true, ↓reduceIte, auth, start, size]
+      exact fuel _ (by omega)
+
+def sendSuccess (z : ReportStops) (out : Words) (b : Bfs) : Words × Bfs :=
+  let rows := reportRows z (b.r.auth.size + 1)
+  «open_$block_requirements_in_14» («open_$block_requirements_in_13» rows) out b
+
+abbrev successEntry : Nat := 2
+
+theorem emitted_success (z : ReportStops) (g : Words) (b : Bfs) (entries : List AuthorityWitness)
+    (stored : b.r = storedColumns entries) (rows : entries.length < 2^64)
+    (steps : (entries.flatMap (·.trail)).length < 2^64) :
+    sendSuccess z #[] b = (successReport entries, b) ∧
+    Sufficient (fun f => «$block_requirements_in_14$fuel» f #[] b g) (successReport entries, b) := by
+  have count : b.r.auth.size = entries.length := by simp [stored, storedColumns]
+  obtain ⟨run, cost, fuel⟩ := report_rows z g b entries 0 entries.length.toUInt64 0
+    #[REQ_OK, entries.length.toUInt64] (by rw [stored]; exact stored_report entries rows steps)
+    (by rw [UInt64.toNat_zero, Nat.zero_add]; exact (Nat.mod_eq_of_lt rows).symm)
+  have report : #[REQ_OK, entries.length.toUInt64] ++ (entries.flatMap witnessReport).toArray =
+      successReport entries := by
+    apply Array.toList_inj.mp
+    simp [successReport]
+  rw [report] at run fuel
+  constructor
+  · simp only [sendSuccess, «open_$block_requirements_in_14», «open_$block_requirements_in_13»,
+      Id.run, pure, count]
+    exact run
+  · refine ⟨cost + successEntry, ?_⟩
+    intro f enough
+    rw [← Nat.sub_add_cancel (show successEntry ≤ f by omega)]
+    simp only [«$block_requirements_in_14$fuel», «$block_requirements_in_13$fuel», count]
+    exact fuel _ (by omega)
+
+theorem segment_read {data : Words} {p : Nat} {xs : List UInt64} (h : Segment data p xs)
+    {j : Nat} {w : UInt64} (read : xs[j]? = some w) : data[p + j]? = some w := by
+  obtain ⟨pre, post, eq, len⟩ := h.read
+  have bound := (List.getElem?_eq_some_iff.mp read).choose
+  rw [← Array.getElem?_toList, eq, List.append_assoc, List.getElem?_append_right (by omega),
+    show p + j - pre.length = j by omega, List.getElem?_append_left bound]
+  exact read
+
+theorem packed_witness {reqs : Words} {p : Nat} {w : AuthorityWitness}
+    (h : Segment reqs p (witnessReport w)) :
+    WitnessRecord reqs p.toUInt64 w.auth w.trail.length.toUInt64 (stepWords w.trail) := by
+  have bound := segment_bound h
+  have read := h.read
+  obtain ⟨pre, post, eq, len⟩ := read
+  have size := congrArg List.length eq
+  simp only [Array.length_toList, List.length_append, witnessReport, pathReport, List.length_cons,
+    step_count, PATH_STEP_WORDS] at size bound
+  have pos : p.toUInt64.toNat = p := Nat.mod_eq_of_lt (show p < 2^64 by omega)
+  have steps : w.trail.length.toUInt64.toNat = w.trail.length :=
+    Nat.mod_eq_of_lt (show w.trail.length < 2^64 by omega)
+  refine ⟨h.fits, ?_, ?_, ?_, ?_, ?_⟩
+  · rw [pos, step_count]
+    unfold recordHeader PATH_STEP_WORDS
+    omega
+  · rw [pos, ← Nat.add_zero p]
+    exact segment_read h (j := 0) rfl
+  · rw [pos]
+    exact segment_read h (j := 1) rfl
+  · rw [steps, step_count]
+  · intro j word atStep
+    rw [pos, Nat.add_assoc]
+    apply segment_read h
+    rw [Nat.add_comm]
+    exact atStep
+
+theorem packed_result {reqs : Words} {p : Nat} {entries : List AuthorityWitness}
+    (h : Segment reqs p (entries.flatMap witnessReport)) :
+    PackedRecords reqs p (entries.map (·.auth)) ∧
+    ∀ w ∈ entries, ∃ i, WitnessRecord reqs i w.auth w.trail.length.toUInt64 (stepWords w.trail) := by
+  induction entries generalizing p with
+  | nil => exact ⟨.done p, by simp⟩
+  | cons w rest ih =>
+    simp only [List.flatMap_cons] at h
+    obtain ⟨front, tail⟩ := segment_split h
+    have record := packed_witness front
+    have size := segment_bound front
+    have pos : p.toUInt64.toNat = p := Nat.mod_eq_of_lt (show p < 2^64 by omega)
+    have length := record.length
+    have bound := record.bound
+    rw [pos, length] at bound
+    have advance : p + (witnessReport w).length =
+        p + recordHeader + w.trail.length.toUInt64.toNat * witnessWidth := by
+      simp only [witnessReport, pathReport, List.length_cons, length, PATH_STEP_WORDS, witnessWidth,
+        recordHeader]
+      omega
+    rw [advance] at tail
+    obtain ⟨encoded, all⟩ := ih tail
+    constructor
+    · exact .more (by rw [← pos]; exact record.authority) (by rw [← pos]; exact record.count) bound encoded
+    · intro e member
+      rcases List.mem_cons.mp member with eq | previous
+      · subst e; exact ⟨_, record⟩
+      · exact all e previous
+
+theorem report_size (entries : List AuthorityWitness) :
+    entries.length + (entries.flatMap (·.trail)).length ≤ (entries.flatMap witnessReport).length := by
+  induction entries with
+  | nil => simp
+  | cons w rest ih =>
+    simp only [List.length_cons, List.flatMap_cons, List.length_append, witnessReport, pathReport,
+      step_count, PATH_STEP_WORDS]
+    omega
+
+theorem success_records (z : ReportStops) (g : Words) (b : Bfs) (entries : List AuthorityWitness)
+    (stored : b.r = storedColumns entries) (fits : (successReport entries).size < 2^64) :
+    let result := sendSuccess z #[] b
+    Sufficient (fun f => «$block_requirements_in_14$fuel» f #[] b g) result ∧
+      result = (successReport entries, b) ∧
+      sq result.1 REQ_CODE.toUInt64 = REQ_OK ∧
+      (sq result.1 countField).toNat = (entries.map (·.auth)).length ∧
+      PackedRecords result.1 firstRecord.toNat (entries.map (·.auth)) ∧
+      ∀ w ∈ entries, ∃ i, WitnessRecord result.1 i w.auth w.trail.length.toUInt64 (stepWords w.trail) := by
+  have encoded : Segment (successReport entries) firstRecord.toNat (entries.flatMap witnessReport) :=
+    ⟨fits, [REQ_OK, entries.length.toUInt64], [], by simp [successReport], rfl⟩
+  have bound := segment_bound encoded
+  have size := report_size entries
+  have rows : entries.length < 2^64 := by omega
+  obtain ⟨result, ready⟩ := emitted_success z g b entries stored rows (by omega)
+  dsimp only
+  rw [result]
+  refine ⟨ready, rfl, ?_, ?_, packed_result encoded⟩
+  · apply word_present
+    simp [successReport, REQ_CODE]
+  · have count : sq (successReport entries) countField = entries.length.toUInt64 := by
+      apply word_present
+      simp [successReport, countField]
+    rw [count, List.length_map]
+    exact Nat.mod_eq_of_lt rows
+
+theorem initial_faults (b : Bfs) (g : Words) (key : DefinitionId) :
+    «open_$block_requirements_in_1» #[] b = (#[REQ_UNKNOWN_CALLEE], b) ∧
+    Sufficient (fun f => «$block_requirements_in_1$fuel» f #[] b g) (#[REQ_UNKNOWN_CALLEE], b) ∧
+    «open_$block_requirements_in_8» #[] b key.pkg key.item =
+      (#[REQ_MISSING_HANDLER_RULE, key.pkg, key.item, 0], b) ∧
+    Sufficient (fun f => «$block_requirements_in_8$fuel» f #[] b g key.pkg key.item)
+      (#[REQ_MISSING_HANDLER_RULE, key.pkg, key.item, 0], b) := by
+  refine ⟨rfl, ⟨1, ?_⟩, rfl, ⟨1, ?_⟩⟩ <;> intro f h <;> rw [← Nat.sub_add_cancel h] <;> rfl
+
+def faultHeader (tag : UInt64) (d : DefinitionId) : Words := #[tag, d.pkg, d.item]
+
+def faultWords (header : Words) (trail : List DefinitionId) := header ++ (pathReport trail).toArray
+
+theorem missing_node (stop : PushResume) (b : Bfs) (g : Words) (d : DefinitionId)
+    (trail : List DefinitionId) (fits : trail.length < 2^64)
+    (pkg : b.pp = (trail.map (·.pkg)).toArray) (item : b.pi = (trail.map (·.item)).toArray) :
+    let result := (faultWords (faultHeader REQ_MISSING_NODE d) trail, b)
+    «open_$block_requirements_in_18» (pushPath stop) #[] d.pkg d.item b = result ∧
+    Sufficient (fun f => «$block_requirements_in_18$fuel» f #[] d.pkg d.item b g) result := by
+  obtain ⟨push, cost, fuel⟩ := emitted_push stop (faultHeader REQ_MISSING_NODE d) trail fits
+  rw [← pkg, ← item] at push fuel
+  constructor
+  · simp only [«open_$block_requirements_in_18», Id.run, pure]
+    erw [push]
+    rfl
+  · refine ⟨cost + 1, ?_⟩
+    intro f enough
+    have done := fuel (f - 1) (by omega)
+    dsimp only at done
+    rw [← Nat.sub_add_cancel (show 1 ≤ f by omega)]
+    simp only [«$block_requirements_in_18$fuel», Option.bind_eq_bind]
+    erw [done]
+    rfl
+
+theorem missing_handler (stop : PushResume) (b : Bfs) (g : Words) (d : DefinitionId)
+    (trail : List DefinitionId) (fits : trail.length < 2^64)
+    (pkg : b.pp = (trail.map (·.pkg)).toArray) (item : b.pi = (trail.map (·.item)).toArray) :
+    let result := (faultWords (faultHeader REQ_MISSING_HANDLER_RULE d) trail, b)
+    «open_$block_requirements_in_35» (pushPath stop) #[] d.pkg d.item b = result ∧
+    Sufficient (fun f => «$block_requirements_in_35$fuel» f #[] d.pkg d.item b g) result := by
+  obtain ⟨push, cost, fuel⟩ := emitted_push stop (faultHeader REQ_MISSING_HANDLER_RULE d) trail fits
+  rw [← pkg, ← item] at push fuel
+  constructor
+  · simp only [«open_$block_requirements_in_35», Id.run, pure]
+    erw [push]
+    rfl
+  · refine ⟨cost + 1, ?_⟩
+    intro f enough
+    have done := fuel (f - 1) (by omega)
+    dsimp only at done
+    rw [← Nat.sub_add_cancel (show 1 ≤ f by omega)]
+    simp only [«$block_requirements_in_35$fuel», Option.bind_eq_bind]
+    erw [done]
+    rfl
+
+-- Req::Unresolved in authority.ves. The host uses its final match arm.
+def unresolvedTag : UInt64 := 4
+
+theorem unresolved_edge (stop : PushResume) (b : Bfs) (g : Words) (pos : UInt64) (d : DefinitionId)
+    (trail : List DefinitionId) (fits : trail.length < 2^64)
+    (pkg : b.pp = (trail.map (·.pkg)).toArray) (item : b.pi = (trail.map (·.item)).toArray) :
+    let header := (faultHeader unresolvedTag d).push (at_s g (pos + 1))
+    let result := (faultWords header trail, b)
+    «open_$block_requirements_in_33» (pushPath stop) pos #[] d.pkg d.item b g = result ∧
+    Sufficient (fun f => «$block_requirements_in_33$fuel» f pos #[] d.pkg d.item b g) result := by
+  intro header
+  obtain ⟨push, cost, fuel⟩ := emitted_push stop header trail fits
+  rw [← pkg, ← item] at push fuel
+  constructor
+  · simp only [«open_$block_requirements_in_33», Id.run, pure]
+    erw [push]
+    rfl
+  · refine ⟨cost + 1, ?_⟩
+    intro f enough
+    have done := fuel (f - 1) (by omega)
+    dsimp only at done
+    rw [← Nat.sub_add_cancel (show 1 ≤ f by omega)]
+    simp only [«$block_requirements_in_33$fuel», Option.bind_eq_bind]
+    erw [done]
+    rfl
+
+theorem reported_permission {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow}
+    (tab : ExpansionTable x rows) (z : GateStops) (stop : ReportStops)
+    (g : Words) (b : Bfs) (entries : List AuthorityWitness)
+    (stored : b.r = storedColumns entries) (fits : (successReport entries).size < 2^64)
+    (op row : UInt64) (s : Scratch) (out : Words) (origins : List UInt64)
+    (room : origins.length = (wd x (row + originCount)).toNat)
+    (read : ∀ k id, origins[k]? = some id → x[row.toNat + firstOrigin.toNat + k]? = some id)
+    (valid : ∀ id ∈ origins, ∀ w ∈ entries, Recorded t x rows id w.auth) :
+    let result := sendSuccess stop #[] b
+    let checked := afterCheck z x result.1 op row s out
+    let run := checkRecords z result.1 (wd x (row + originCount)) op out row s x
+    Sufficient (fun f => «$block_requirements_in_14$fuel» f #[] b g) result ∧
+      sq result.1 REQ_CODE.toUInt64 = REQ_OK ∧
+      (∀ a, a ∈ checked.1.sorted.toList ↔ a ∈ entries.map (·.auth)) ∧
+      (run.2.2 = auditOnly out op checked.1.sorted ↔
+        ∀ id ∈ origins, ∀ w ∈ entries, t.permits id w.auth) := by
+  obtain ⟨ready, result, code, count, records, _⟩ := success_records stop g b entries stored fits
+  let input : GateInput t x rows row (sendSuccess stop #[] b).1 :=
+    ⟨origins, entries.map (·.auth), room, read, count, records, by rw [result]; exact fits, by simpa⟩
+  obtain ⟨keys, _, permission⟩ := operation_permission tab z _ op row s out input
+  refine ⟨ready, code, keys, ?_⟩
+  simpa [input] using permission
+
+theorem reported_rejection (stop : ReportStops) (g : Words) (b : Bfs) (entries : List AuthorityWitness)
+    (stored : b.r = storedColumns entries) (fits : (successReport entries).size < 2^64)
+    (w : AuthorityWitness) (member : w ∈ entries) (op origin : UInt64)
+    (x c d o : Words) (exhausted : PolicyResume) (positive : 0 < c.size)
+    (capacity : denialWords * (c.size + 1) < 2^64) :
+    let result := sendSuccess stop #[] b
+    Sufficient (fun f => «$block_requirements_in_14$fuel» f #[] b g) result ∧
+      ∃ pos, let run := runRequirement exhausted x result.1 pos op origin c d o
+             let pairs := denialPairs x w.auth (sq c 0) c.toList
+             «check_requirement$fuel» checkReserve x result.1 pos op origin c d o = some run ∧
+               run.2.2.toList = o.toList ++ hostRejection op origin w.auth w.trail.length.toUInt64
+                 (stepWords w.trail) pairs := by
+  obtain ⟨ready, _, _, _, _, reports⟩ := success_records stop g b entries stored fits
+  obtain ⟨pos, record⟩ := reports w member
+  exact ⟨ready, pos, emitted_rejection record op origin x c d o exhausted positive capacity⟩
+
 end Vesper.ForgeCorrespondence
