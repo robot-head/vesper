@@ -47,3 +47,4 @@ mod test_rng;
 pub mod uring;
 #[cfg(unix)]
 mod wake_pipe;
+mod thread;
