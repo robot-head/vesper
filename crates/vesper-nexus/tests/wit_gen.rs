@@ -152,6 +152,91 @@ fn both_port_outputs_match_for_selected_worlds_and_nested_signatures() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn world_includes_preserve_binding_names_and_order() {
+    let source = r#"
+        package acme:tools@2.0.1;
+        interface trace { note: func(message: string); }
+        interface state { resource cursor; }
+        world combined {
+            include layer with { run as execute, poll as check, }
+            import trace;
+            export version: func() -> u32;
+            include extras;
+        }
+        world layer {
+            include base;
+            import poll: func(value: u32) -> bool;
+        }
+        world base {
+            import trace;
+            import state;
+            use state.{cursor};
+            /// Run one cursor step.
+            export run: func(input: borrow<cursor>) -> option<u64>;
+        }
+        world extras { export reset: func(); }
+    "#;
+    for name in ["base", "layer", "combined", "acme:tools/combined@2.0.1"] {
+        let expected = generate(source, Some(name)).unwrap();
+        compare_port(source, name, &expected);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn world_include_rejects_cycles_unknown_targets_and_collisions() {
+    const WORLD: &str = "w";
+    for body in [
+        "world w { include w; }",
+        "world w { include other; } world other { include w; }",
+        "world w { include unknown; }",
+        "world w { include source; } interface source {}",
+        "world w { include source with { missing as a } } world source { export f: func(); }",
+        "world w { include source; export f: func(); } world source { export f: func(); }",
+        "world w { include source with { f as g } export g: func(); } world source { export f: func(); }",
+    ] {
+        let source = format!("package acme:tools; {body}");
+        assert!(generate(&source, Some(WORLD)).is_err(), "{body}");
+        assert!(wit_vesper(source.as_bytes(), WORLD).is_err(), "{body}");
+        assert!(wit_rust(source.as_bytes(), WORLD).is_err(), "{body}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn world_include_limits_apply_after_expansion() {
+    use std::fmt::Write;
+
+    const SCOPES: usize = 256;
+    const TARGET: &str = "w0";
+    // With a fresh export at each level, 91 worlds expand to 4,186
+    // entries despite the source having fewer than 200 declarations.
+    const EXPANDING: usize = 91;
+    let chain = |count: usize, incremental: bool| {
+        let mut source = String::from("package acme:tools;\n");
+        for i in 0..count {
+            write!(source, "world w{i} {{ ").unwrap();
+            if i + 1 < count {
+                write!(source, "include w{}; ", i + 1).unwrap();
+            }
+            if incremental || i + 1 == count {
+                write!(source, "export step{i}: func(); ").unwrap();
+            }
+            source.push_str("}\n");
+        }
+        source
+    };
+    let full = chain(SCOPES, false);
+    compare_port(&full, TARGET, &generate(&full, Some(TARGET)).unwrap());
+    let large = chain(EXPANDING, true);
+    generate(&large, Some(TARGET)).unwrap();
+    for emit in [wit_vesper, wit_rust] {
+        assert_eq!(emit(large.as_bytes(), TARGET), Err(WIT_TOO_LARGE));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn wit_reader_enforces_its_source_and_depth_limits() {
     let nested = format!(
         "package a:b; world w {{ export f: func(x: {}u8{}); }}",

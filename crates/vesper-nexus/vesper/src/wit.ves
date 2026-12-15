@@ -58,6 +58,7 @@ pub const EXPORT: u8 = 11;
 pub const IMPORT_FUNC: u8 = 12;
 pub const EXPORT_FUNC: u8 = 13;
 pub const ALIAS: u8 = 14;
+const INCLUDE: u8 = 15;
 pub const MAX_OUTPUT: u64 = 8388608;
 pub const NONE: u64 = 0xffffffffffffffff;
 
@@ -301,10 +302,14 @@ pub fn find_scope(in b: Slice[u8], in doc: Document, name: Cursor) -> u64 eff [F
 }
 
 fn add(inout doc.{items}: Document, member: Member) eff [Fail[u64]] {
-    if doc.items.len() >= MAX_ITEMS {
+    append_member(inout doc.items, member);
+}
+
+fn append_member(inout items: ChunkSeq[Member], member: Member) eff [Fail[u64]] {
+    if items.len() >= MAX_ITEMS {
         Fail::raise(TOO_LARGE);
     }
-    doc.items.push(member);
+    items.push(member);
 }
 
 fn operation(in b: Slice[u8], inout doc: Document, inout c: Cursor, m: Member) eff [Fail[u64]] {
@@ -420,12 +425,168 @@ fn member(in b: Slice[u8], inout doc: Document, inout c: Cursor, world: bool) ef
             m.kind = if imported { IMPORT_FUNC } else { EXPORT_FUNC };
             operation(in b, inout doc, inout c, m);
         }
-    } else if named(in b, key, in "flags") || named(in b, key, in "include") {
+    } else if named(in b, key, in "include") {
+        check(world);
+        m.kind = INCLUDE;
+        m.name = ident(in doc, inout c);
+        if !eat(in doc, inout c, SEMI) {
+            check(named(in b, ident(in doc, inout c), in "with"));
+            expect(in doc, inout c, LBRACE);
+            m.body = until(in doc, inout c, RBRACE);
+        }
+        add(inout doc, m);
+    } else if named(in b, key, in "flags") {
         Fail::raise(UNSUPPORTED);
     } else {
         check(!world);
         operation(in b, inout doc, inout c, m);
     }
+}
+
+fn world_id(in b: Slice[u8], in doc: Document, name: Cursor) -> u64 eff [Fail[u64]] {
+    for i in 0..doc.scopes.len() {
+        let s = scope(in doc, i);
+        if s.world && same(in b, name, s.name) {
+            return i;
+        }
+    }
+    Fail::raise(PARSE)
+}
+
+// A world can include declarations from later worlds. Resolve each once,
+// then copy the local members first and the included ones in source order.
+struct Expansion {
+    ranges: ChunkSeq[Cursor],
+    items: ChunkSeq[Member]
+}
+
+fn included(in expansion: Expansion, index: u64) -> Member eff [Fail[u64]] {
+    match expansion.items.try_get(index) {
+        Option::Some(m) => m,
+        Option::None => Fail::raise(PARSE),
+    }
+}
+
+copy struct Rename {
+    original: Cursor,
+    replacement: Cursor,
+    matched: bool
+}
+
+fn merge_world(
+    in b: Slice[u8],
+    in doc: Document,
+    inout expansion: Expansion,
+    start: u64,
+    directive: Member
+) eff [Fail[u64]] {
+    let target = world_id(in b, in doc, directive.name);
+    let range = expansion.ranges.try_get(target).unwrap_or(empty());
+    let mut rules = ChunkSeq::new[Rename]();
+    let mut c = directive.body;
+    while c.pos < c.end {
+        let original = ident(in doc, inout c);
+        check(named(in b, ident(in doc, inout c), in "as"));
+        let replacement = ident(in doc, inout c);
+        if rules.len() >= MAX_ITEMS {
+            return Fail::raise(TOO_LARGE);
+        }
+        rules.push(Rename { original, replacement, matched: false });
+        if c.pos < c.end {
+            expect(in doc, inout c, COMMA);
+        }
+    }
+    for i in range.pos..range.end {
+        let mut m = included(in expansion, i);
+        m.owner = directive.owner;
+        if m.kind == IMPORT_FUNC || m.kind == EXPORT_FUNC {
+            for j in 0..rules.len() {
+                if let Option::Some(rule) = rules.try_get_mut(j) {
+                    if same(in b, m.name, rule.original) {
+                        m.name = rule.replacement;
+                        rule.matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        // Identical named interface IDs merge. A second root function
+        // with the same name and direction would shadow the first one.
+        let mut duplicate = false;
+        if m.kind == IMPORT || m.kind == EXPORT || m.kind == IMPORT_FUNC || m.kind == EXPORT_FUNC {
+            for j in start..expansion.items.len() {
+                let prior = included(in expansion, j);
+                if m.kind == prior.kind && same(in b, m.name, prior.name) {
+                    if m.kind == IMPORT_FUNC || m.kind == EXPORT_FUNC {
+                        return Fail::raise(COLLISION);
+                    }
+                    duplicate = true;
+                    break;
+                }
+            }
+        }
+        if !duplicate {
+            append_member(inout expansion.items, m);
+        }
+    }
+    for rule in rules.as_slice() {
+        check(rule.matched);
+    }
+}
+
+fn expand_scope(
+    in b: Slice[u8],
+    in doc: Document,
+    inout expansion: Expansion,
+    id: u64
+) eff [Fail[u64]] {
+    let state = expansion.ranges.try_get(id).unwrap_or(empty());
+    if state.pos != NONE {
+        return;
+    }
+    // NONE..NONE is unseen. NONE..0 is already on the current path.
+    check(state.end == NONE);
+    expansion.ranges.try_set(id, Cursor { pos: NONE, end: 0 });
+    let members = scope(in doc, id).members;
+    for i in members.pos..members.end {
+        let m = item(in doc, i);
+        if m.kind == INCLUDE {
+            expand_scope(in b, in doc, inout expansion, world_id(in b, in doc, m.name));
+        }
+    }
+    let start = expansion.items.len();
+    for i in members.pos..members.end {
+        let m = item(in doc, i);
+        if m.kind != INCLUDE {
+            append_member(inout expansion.items, m);
+        }
+    }
+    for i in members.pos..members.end {
+        let m = item(in doc, i);
+        if m.kind == INCLUDE {
+            merge_world(in b, in doc, inout expansion, start, m);
+        }
+    }
+    expansion.ranges.try_set(id, Cursor { pos: start, end: expansion.items.len() });
+}
+
+fn expand_worlds(in b: Slice[u8], inout doc: Document) eff [Fail[u64]] {
+    let mut expansion = Expansion {
+        ranges: ChunkSeq::new[Cursor](),
+        items: ChunkSeq::new[Member]()
+    };
+    for i in 0..doc.scopes.len() {
+        expansion.ranges.push(Cursor { pos: NONE, end: NONE });
+    }
+    for i in 0..doc.scopes.len() {
+        expand_scope(in b, in doc, inout expansion, i);
+    }
+    for i in 0..doc.scopes.len() {
+        let mut s = scope(in doc, i);
+        s.members = expansion.ranges.try_get(i).unwrap_or(empty());
+        doc.scopes.try_set(i, s);
+    }
+    swap(inout doc.items, inout expansion.items);
 }
 
 fn version_part(in b: Slice[u8], in doc: Document, inout c: Cursor) -> Cursor eff [Fail[u64]] {
@@ -528,6 +689,12 @@ pub fn parse(in b: Slice[u8], in world: Str) -> Document eff [Fail[u64]] {
     }
     if doc.selected == NONE {
         return Fail::raise(WORLD);
+    }
+    for i in 0..doc.items.len() {
+        if item(in doc, i).kind == INCLUDE {
+            expand_worlds(in b, inout doc);
+            break;
+        }
     }
     doc
 }
