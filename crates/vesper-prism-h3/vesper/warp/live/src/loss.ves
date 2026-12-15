@@ -4,20 +4,25 @@
 // when there is nothing on the wire, including during long PTO backoffs.
 use self::{
     LinkError, parameters, CLIENT_ID, SERVER_ID, ORIGINAL_ID, HOST, ALPN, MTU, HISTORY,
-    STREAM_SLOTS, RETIRE_NS, NOW_SECS
+    STREAM_SLOTS, RETIRE_NS, NOW_SECS, ISSUE_MS, RESUME_MS, LIFETIME_SECS
 };
 use @vesper/crypto::{CryptoError, zeros};
-use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr, Parsed, PktType, header_parse};
 use @vesper/warp-bbr::splitmix_next;
 use @vesper/warp-crypto::{Cipher, WcErr};
 use @vesper/warp-tls::{
     QuicTls, BufferError, HandshakeError, ServerSignature, server_chain_new, server_chain_add,
-    quic_tls_client, quic_tls_close
+    quic_tls_client, quic_tls_close, quic_tls_resume_client, preferences_new, preferences_cipher,
+    preferences_protocol
 };
 use @vesper/warp-tls::channel::{
     Channel, Progress, ChannelError, channel_new, channel_listen, channel_receive, channel_accept,
-    channel_verify, channel_dispose, channel_send, channel_timeout, channel_deadline
+    channel_verify, channel_dispose, channel_send, channel_timeout, channel_deadline,
+    channel_allow_early, channel_admitted, channel_resume
 };
+use @vesper/warp-tls::admission::{admit_initial, admit_retry, admit_parameters};
+use @vesper/warp-tls::address::AddressError;
+use @vesper/warp-tls::resumption::{Ticket, TicketError};
 use @vesper/warp-tls::ids::RouteError;
 use @vesper/warp-tls::recovery::RecoveryError;
 use @vesper/warp-tls::space::SpaceError;
@@ -30,7 +35,9 @@ use @vesper/prism-h3-warp::streams::WarpError;
 use @vesper/prism-h3-endpoint::{
     Endpoint, EndpointConfig, scheduled_attach, scheduled_receive, scheduled_send,
     scheduled_deadline, scheduled_timeout, endpoint_ready, endpoint_open, endpoint_accept,
-    endpoint_write, endpoint_read, endpoint_finish, endpoint_dispose
+    endpoint_write, endpoint_read, endpoint_finish, endpoint_dispose, endpoint_issue_early_ticket,
+    endpoint_take_ticket, endpoint_ticket_ready, EarlyTransport, early_start, early_send,
+    early_receive, early_open, early_write, scheduled_attach_early
 };
 
 const RTT_NS: u64 = 20000000;
@@ -39,7 +46,28 @@ const MAX_TURNS: u64 = 5000;
 const MILLION: u64 = 1000000;
 const BODY_SEED: u64 = 0xfeed;
 
+const LIFECYCLE_TURNS: u64 = 3000;
+const RESUME_SEED: u64 = 100;
+const RETRY_KEY: Str = "0123456789abcdef0123456789abcdef";
+const RETRY_ID: Str = "validate";
+const CLIENT_IP: Str = "\x7f\x00\x00\x01";
+const CLIENT_PORT: u16 = 5555;
+const TOKEN_LIFETIME: u64 = 60000000000;
+const SERVER_TICKET_LIMIT: u64 = 20;
+
+struct Cycle {
+    lifecycle: bool,
+    resume: bool,
+    retry: bool,
+    client: Option[Ticket],
+    server: Option[Ticket]
+}
+
 pub copy struct LossReport {
+    resumed: bool,
+    early_sent: bool,
+    retries: u64,
+    coalesced: u64,
     sent: u64,
     dropped: u64,
     delayed: u64,
@@ -54,6 +82,7 @@ struct Link {
     loss_ppm: u64,
     reorder_ppm: u64,
     victim: u64,
+    combine: bool,
     report: LossReport
 }
 
@@ -65,6 +94,8 @@ struct Batch {
 struct Node {
     tls: QuicTls,
     path: Channel,
+    flight: ChunkSeq[u8],
+    early: Option[EarlyTransport],
     buffer: ChunkSeq[u8],
     ready: Batch,
     late: Batch
@@ -94,7 +125,15 @@ fn node(
         RTT_NS,
         HISTORY
     );
-    Node { tls: state, path, buffer: zeros(MTU), ready: batch(), late: batch() }
+    Node {
+        tls: state,
+        path,
+        flight: zeros(MTU),
+        early: Option::None,
+        buffer: zeros(MTU),
+        ready: batch(),
+        late: batch()
+    }
 }
 
 fn queue(inout a: Node, inout link: Link, n: u64) {
@@ -145,19 +184,136 @@ fn send_crypto(
     if channel_deadline(in a.path) <= link.now {
         let _ = channel_timeout(inout a.path, link.now);
     }
+    // Combine adjacent long-header packets only when both fit the MTU.
+    // Retain the logical packet boundaries for reordering across turns.
+    let mut pending: u64 = 0;
     for _ in 0..HISTORY {
         let n = channel_send(inout a.path, in a.tls, link.now, inout a.buffer.as_slice_mut());
         if n == 0 {
             break;
         }
-        queue(inout a, inout link, n);
+        if !link.combine {
+            queue(inout a, inout link, n);
+            continue;
+        }
+        if pending +% n > MTU {
+            swap(inout a.buffer, inout a.flight);
+            queue(inout a, inout link, pending);
+            swap(inout a.buffer, inout a.flight);
+            pending = 0;
+        }
+        if pending != 0 {
+            link.report.coalesced = link.report.coalesced +% 1;
+        }
+        let _ = a.flight.try_copy_from(pending, in a.buffer[0..n]);
+        pending = pending +% n;
     }
+    if pending != 0 {
+        swap(inout a.buffer, inout a.flight);
+        queue(inout a, inout link, pending);
+        swap(inout a.buffer, inout a.flight);
+    }
+}
+
+// A datagram before address validation can only create server state
+// after the client echoes the Retry token. Loss of the response causes
+// a fresh Retry on the next copy of the original Initial.
+fn admitted(
+    inout b: Node,
+    inout link: Link,
+    in packet: Slice[u8],
+    inout sp: ChunkSeq[u8]
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[BufferError],
+    Fail[RecoveryError],
+    Fail[ChannelError],
+    Fail[HdrErr],
+    Fail[AddressError],
+    Fail[TransportParameterError]
+] {
+    let h = match header_parse(in packet, 0) {
+        Parsed::Protected { h } => h,
+        _ => return false,
+    };
+    if b.path.admitted {
+        let start = h.dcid.start;
+        return !packet[start..start +% h.dcid.len].eq(in ORIGINAL_ID.as_bytes());
+    }
+    if h.packet_type != PktType::Initial {
+        return false;
+    }
+    let grant = admit_initial(
+        in RETRY_KEY.as_bytes(),
+        in CLIENT_IP.as_bytes(),
+        CLIENT_PORT,
+        in packet,
+        link.now,
+        TOKEN_LIFETIME,
+        TOKEN_LIFETIME
+    );
+    if !grant.validated {
+        let n = admit_retry(
+            in grant,
+            in RETRY_KEY.as_bytes(),
+            in CLIENT_IP.as_bytes(),
+            CLIENT_PORT,
+            in RETRY_ID.as_bytes(),
+            link.now,
+            inout b.buffer.as_slice_mut()
+        );
+        queue(inout b, inout link, n);
+        return false;
+    }
+    channel_dispose(inout b.path);
+    b.path = channel_admitted(in b.tls, in grant, in SERVER_ID.as_bytes(), MTU, RTT_NS, HISTORY);
+    sp = admit_parameters(in grant, in SERVER_ID.as_bytes(), in sp.as_slice());
+    link.report.retries = link.report.retries +% 1;
+    true
+}
+
+fn resume(
+    inout b: Node,
+    inout cycle: Cycle,
+    in sp: Slice[u8]
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[SpaceError],
+    Fail[WireError],
+    Fail[TransportParameterError],
+    Fail[HandshakeError],
+    Fail[RecoveryError],
+    Fail[ChannelError],
+    Fail[TicketError],
+    Fail[WarpError],
+    Fail[LinkError]
+] {
+    let mut ticket = match replace(inout cycle.server, Option::None) {
+        Option::Some(v) => v,
+        Option::None => return Fail::raise(LinkError::MissingFlight),
+    };
+    let mut prefs = preferences_new();
+    let _ = preferences_cipher(inout prefs, Cipher::Aes128Gcm);
+    let _ = preferences_protocol(inout prefs, in ALPN.as_bytes());
+    channel_allow_early(inout b.path);
+    if !channel_resume(inout b.path, inout b.tls, inout ticket, in prefs, in sp, RESUME_MS)
+        || !b.tls.session.accepted
+    {
+        Fail::raise(LinkError::MissingFlight);
+    }
+    b.early = Option::Some(early_start(inout b.path, in b.tls, in sp, STREAM_SLOTS));
 }
 
 fn receive_crypto(
     inout a: Node,
     inout b: Node,
-    now: u64
+    inout link: Link,
+    inout sp: ChunkSeq[u8],
+    inout cycle: Cycle
 ) eff [
     Ffi[Crypto],
     Fail[CryptoError],
@@ -172,6 +328,10 @@ fn receive_crypto(
     Fail[RecvErr],
     Fail[BufferError],
     Fail[ChannelError],
+    Fail[TicketError],
+    Fail[AddressError],
+    Fail[TransportParameterError],
+    Fail[WarpError],
     Fail[LinkError]
 ] {
     let mut at: u64 = 0;
@@ -180,9 +340,33 @@ fn receive_crypto(
             Option::Some(n) => n,
             Option::None => break,
         };
-        let n = channel_receive(inout b.path, inout b.tls, inout a.ready.wire[at..end], now);
+        if b.tls.server
+            && cycle.retry
+            && !admitted(inout b, inout link, in a.ready.wire[at..end], inout sp)
+        {
+            at = end;
+            continue;
+        }
+        let n = channel_receive(inout b.path, inout b.tls, inout a.ready.wire[at..end], link.now);
+        if cycle.resume && b.path.progress == Progress::AcceptClient {
+            resume(inout b, inout cycle, in sp.as_slice());
+        }
         if at +% n != end {
-            Fail::raise(LinkError::InvalidPacket);
+            let mut early = match replace(inout b.early, Option::None) {
+                Option::Some(v) => v,
+                Option::None => return Fail::raise(LinkError::InvalidPacket),
+            };
+            let used = early_receive(
+                inout early,
+                in b.path,
+                inout b.tls,
+                inout a.ready.wire[at +% n..end],
+                link.now
+            );
+            if at +% n +% used != end {
+                Fail::raise(LinkError::InvalidPacket);
+            }
+            b.early = Option::Some(early);
         }
         at = end;
     }
@@ -321,6 +505,117 @@ pub fn lossy(
     Fail[WarpError],
     Fail[TransportParameterError],
     Fail[TransportError],
+    Fail[TicketError],
+    Fail[AddressError],
+    Fail[LinkError]
+] {
+    let mut cycle = Cycle {
+        lifecycle: false,
+        resume: false,
+        retry: false,
+        client: Option::None,
+        server: Option::None
+    };
+    run(seed, loss_ppm, reorder_ppm, victim, size, in certificate, in key, in root, inout cycle)
+}
+
+// Use the same peer ticket caches and loss settings on both connections.
+// A successful report means that both transfers completed byte-for-byte.
+pub fn lossy_lifecycle(
+    seed: u64,
+    loss_ppm: u64,
+    reorder_ppm: u64,
+    retry: bool,
+    size: u64,
+    in certificate: Slice[u8],
+    in key: Slice[u8],
+    in root: Slice[u8]
+) -> LossReport eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportParameterError],
+    Fail[TransportError],
+    Fail[TicketError],
+    Fail[AddressError],
+    Fail[LinkError]
+] {
+    let mut cycle = Cycle {
+        lifecycle: true,
+        resume: false,
+        retry,
+        client: Option::None,
+        server: Option::None
+    };
+    let a = run(seed, loss_ppm, reorder_ppm, 0, size, in certificate, in key, in root, inout cycle);
+    if !a.complete {
+        return a;
+    }
+    cycle.resume = true;
+    let mut b = run(
+        seed +% RESUME_SEED,
+        loss_ppm,
+        reorder_ppm,
+        0,
+        size,
+        in certificate,
+        in key,
+        in root,
+        inout cycle
+    );
+    b.sent = b.sent +% a.sent;
+    b.dropped = b.dropped +% a.dropped;
+    b.delayed = b.delayed +% a.delayed;
+    b.retries = b.retries +% a.retries;
+    b.coalesced = b.coalesced +% a.coalesced;
+    b.handshake_drops = b.handshake_drops +% a.handshake_drops;
+    b
+}
+
+fn run(
+    seed: u64,
+    loss_ppm: u64,
+    reorder_ppm: u64,
+    victim: u64,
+    size: u64,
+    in certificate: Slice[u8],
+    in key: Slice[u8],
+    in root: Slice[u8],
+    inout cycle: Cycle
+) -> LossReport eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportParameterError],
+    Fail[TransportError],
+    Fail[TicketError],
+    Fail[AddressError],
     Fail[LinkError]
 ] {
     let mut link = Link {
@@ -329,7 +624,12 @@ pub fn lossy(
         loss_ppm,
         reorder_ppm,
         victim,
+        combine: cycle.lifecycle,
         report: LossReport {
+            resumed: false,
+            early_sent: false,
+            retries: 0,
+            coalesced: 0,
             sent: 0,
             dropped: 0,
             delayed: 0,
@@ -339,19 +639,70 @@ pub fn lossy(
         }
     };
     let cp = parameters(false, in CLIENT_ID.as_bytes(), in ORIGINAL_ID.as_bytes());
-    let sp = parameters(true, in SERVER_ID.as_bytes(), in ORIGINAL_ID.as_bytes());
+    let mut sp = parameters(true, in SERVER_ID.as_bytes(), in ORIGINAL_ID.as_bytes());
+    let turns = if cycle.lifecycle {
+        LIFECYCLE_TURNS
+    } else {
+        MAX_TURNS
+    };
+    let mut rng = seed ^ BODY_SEED;
+    let up = body(inout rng, size);
+    let down = body(inout rng, size);
+    let mut sent: u64 = 0;
+    let mut id: u64 = 0;
     let mut hello = ChunkSeq::new[u8]();
-    let mut a = node(
-        sink quic_tls_client(in HOST.as_bytes(), in ALPN.as_bytes(), in cp.as_slice(), inout hello),
-        in CLIENT_ID
-    );
+    let state = match replace(inout cycle.client, Option::None) {
+        Option::Some(value) => {
+            let mut ticket = value;
+            quic_tls_resume_client(
+                inout ticket,
+                in HOST.as_bytes(),
+                in ALPN.as_bytes(),
+                in cp.as_slice(),
+                RESUME_MS,
+                true,
+                inout hello
+            )
+        },
+        Option::None =>
+            quic_tls_client(in HOST.as_bytes(), in ALPN.as_bytes(), in cp.as_slice(), inout hello),
+    };
+    let mut a = node(sink state, in CLIENT_ID);
+    if cycle.resume {
+        let mut early = early_start(inout a.path, in a.tls, in cp.as_slice(), STREAM_SLOTS);
+        id = early_open(inout early, false);
+        sent = early_write(inout early, id, in up.as_slice());
+        if sent == 0 || sent >= size {
+            Fail::raise(LinkError::ShortWrite);
+        }
+        a.early = Option::Some(early);
+    }
     let mut b = node(sink channel_listen(Cipher::Aes128Gcm), in SERVER_ID);
     let mut chain = server_chain_new();
     if !server_chain_add(inout chain, in certificate) {
         Fail::raise(LinkError::InvalidPacket);
     }
-    for _ in 0..MAX_TURNS {
+    for _ in 0..turns {
         send_crypto(inout a, inout link);
+        if cycle.resume && !link.report.early_sent {
+            let mut sender = match replace(inout a.early, Option::None) {
+                Option::Some(v) => v,
+                Option::None => return Fail::raise(LinkError::MissingFlight),
+            };
+            let n = early_send(
+                inout sender,
+                in a.path,
+                inout a.tls,
+                link.now,
+                inout a.buffer.as_slice_mut()
+            );
+            if n == 0 {
+                Fail::raise(LinkError::ShortWrite);
+            }
+            queue(inout a, inout link, n);
+            a.early = Option::Some(sender);
+            link.report.early_sent = true;
+        }
         send_crypto(inout b, inout link);
         tick(
             inout link,
@@ -359,8 +710,8 @@ pub fn lossy(
             in b,
             min64(channel_deadline(in a.path), channel_deadline(in b.path))
         );
-        receive_crypto(inout a, inout b, link.now);
-        receive_crypto(inout b, inout a, link.now);
+        receive_crypto(inout a, inout b, inout link, inout sp, inout cycle);
+        receive_crypto(inout b, inout a, inout link, inout sp, inout cycle);
         if b.path.progress == Progress::AcceptClient {
             channel_accept(
                 inout b.path,
@@ -388,21 +739,56 @@ pub fn lossy(
             retire_window_ns: RETIRE_NS,
             key_id: 1
         };
-        let mut c = scheduled_attach(in a.path, inout a.tls, in cp.as_slice(), cfg, link.now);
-        let mut s = scheduled_attach(in b.path, inout b.tls, in sp.as_slice(), cfg, link.now);
-        let mut rng = seed ^ BODY_SEED;
-        let up = body(inout rng, size);
-        let down = body(inout rng, size);
-        let mut sent: u64 = 0;
+        let mut c = match replace(inout a.early, Option::None) {
+            Option::Some(v) => {
+                let mut sender = v;
+                link.report.resumed = a.tls.session.resumed && a.tls.session.accepted;
+                scheduled_attach_early(
+                    inout a.path,
+                    inout a.tls,
+                    inout sender,
+                    in cp.as_slice(),
+                    cfg,
+                    link.now
+                )
+            },
+            Option::None =>
+                scheduled_attach(in a.path, inout a.tls, in cp.as_slice(), cfg, link.now),
+        };
+        let mut s = match replace(inout b.early, Option::None) {
+            Option::Some(v) => {
+                let mut receiver = v;
+                scheduled_attach_early(
+                    inout b.path,
+                    inout b.tls,
+                    inout receiver,
+                    in sp.as_slice(),
+                    cfg,
+                    link.now
+                )
+            },
+            Option::None =>
+                scheduled_attach(in b.path, inout b.tls, in sp.as_slice(), cfg, link.now),
+        };
         let mut got = ChunkSeq::new[u8]();
-        let mut id: u64 = 0;
         let mut accepted = false;
         let mut uploaded = false;
-        for _ in 0..MAX_TURNS {
+        for _ in 0..turns {
             if !link.report.confirmed && endpoint_ready(in c) {
                 link.report.confirmed = true;
                 link.report.handshake_drops = link.report.dropped;
-                id = endpoint_open(inout c, false);
+                if !cycle.resume {
+                    id = endpoint_open(inout c, false);
+                    if cycle.lifecycle {
+                        let ticket = endpoint_issue_early_ticket(
+                            inout s,
+                            in b.tls,
+                            ISSUE_MS,
+                            LIFETIME_SECS
+                        );
+                        cycle.server = Option::Some(ticket);
+                    }
+                }
             }
             if link.report.confirmed && (!endpoint_ready(in c) || !endpoint_ready(in s)) {
                 break;
@@ -453,6 +839,25 @@ pub fn lossy(
             );
             receive(inout a, inout b, inout s, link.now);
             receive(inout b, inout a, inout c, link.now);
+        }
+        if cycle.lifecycle && !cycle.resume && link.report.complete {
+            for _ in 0..SERVER_TICKET_LIMIT {
+                if endpoint_ticket_ready(in c) {
+                    break;
+                }
+                send(inout a, inout c, inout link);
+                send(inout b, inout s, inout link);
+                tick(
+                    inout link,
+                    in a,
+                    in b,
+                    min64(scheduled_deadline(in a.path, in c), scheduled_deadline(in b.path, in s))
+                );
+                receive(inout a, inout b, inout s, link.now);
+                receive(inout b, inout a, inout c, link.now);
+            }
+            let ticket = endpoint_take_ticket(inout c, in a.tls, ISSUE_MS);
+            cycle.client = Option::Some(ticket);
         }
         endpoint_dispose(inout c);
         endpoint_dispose(inout s);
