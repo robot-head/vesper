@@ -265,7 +265,18 @@ cargo +1.100.0 test -p vesper-aether --features vesper-port,uffd --lib uffd::
 VESPER_REQUIRE_UFFD=1 cargo +1.100.0 test -p vesper-aether --features vesper-port,uffd --test uffd --test shared_memfd
 ```
 
-They compare the live result or refusal against the Rust host, exercise
+The ignored `abba_uffd_resolution` test measures userfaultfd resolution
+only. Each timed window populates 256 anonymous pages with alternating
+4 KiB COPY and ZEROPAGE requests, then retries each page with the opposite
+action to exercise EEXIST and WAKE. Registration, cancellation, checking
+all page bytes and teardown occur outside the timed windows. This runs
+without a guest or a fault-serving thread.
+
+```
+VESPER_REQUIRE_UFFD=1 cargo +1.100.0 test --release -p vesper-aether --features vesper-port,uffd --lib abba_uffd_resolution -- --ignored --nocapture
+```
+
+The ABI tests compare the live result or refusal against the Rust host, exercise
 all 256 port values and the PVH boot through deterministic replay, check
 short-buffer rejection and verify unused output capacity is untouched.
 The separate CLI tests also work with the Rust host selected and compare
