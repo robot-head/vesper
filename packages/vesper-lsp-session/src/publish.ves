@@ -12,7 +12,7 @@
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-diagnostics::{CheckedFields};
 use @vesper/check-lower-input::{checked_all};
-use @vesper/editor-guard::{ast_trip, editor_limits, lexical_trip};
+use @vesper/editor-guard::{GuardLimits, ast_trip, editor_limits, hard_limits, lexical_trip};
 use @vesper/lsp-publish::{checked_params, publish_params};
 use @vesper-std/hash::blake3::{blake3, digest_hex};
 use self::budget::{Verdict, diagnostics_verdict};
@@ -66,6 +66,46 @@ const BYTE_BITS: u32 = 8;
 // both with a factor of two or more. The session declines a larger one
 // rather than guess.
 pub const DOCUMENT_BOUND_BYTES: u64 = 4096;
+
+// The diagnostic count and byte budgets a snapshot's diagnostics must fit.
+pub struct DiagBudget {
+    count: u64,
+    bytes: u64
+}
+
+pub fn editor_budget() -> DiagBudget {
+    DiagBudget { count: MAX_DIAGNOSTICS, bytes: MAX_DIAGNOSTIC_BYTES }
+}
+
+pub fn lens_budget() -> DiagBudget {
+    DiagBudget { count: LENS_MAX_DIAGNOSTICS, bytes: LENS_MAX_DIAGNOSTIC_BYTES }
+}
+
+// Lens's profile (`LensConfig::default().limits`) over the editor's.
+const LENS_TYPE_NODES: u64 = 16384;
+// Lens's metadata budget over the editor's (524,288).
+const LENS_BOUND_FACTOR: u64 = 4;
+
+// Lens raises the node, depth and metadata budgets (to the guard's hard
+// maxima) but keeps the editor's identifier and printed type limits.
+pub fn lens_limits() -> GuardLimits {
+    let editor = editor_limits();
+    let hard = hard_limits();
+    GuardLimits {
+        ast_nodes: hard.ast_nodes,
+        type_nodes: LENS_TYPE_NODES,
+        depth: hard.depth,
+        identifier_bytes: editor.identifier_bytes,
+        printed_type_bytes: editor.printed_type_bytes,
+        metadata_bytes: hard.metadata_bytes
+    }
+}
+
+// The largest buffer whose metadata provably stays under Lens's budget: the
+// editor's bound (`DOCUMENT_BOUND_BYTES`) scaled by the budgets' ratio.
+pub fn lens_bound_bytes() -> u64 {
+    wrapping_mul(DOCUMENT_BOUND_BYTES, LENS_BOUND_FACTOR)
+}
 
 // Publication flags of the client's `publishDiagnostics` capabilities.
 pub enum Publication: _ {
@@ -307,18 +347,49 @@ pub enum Standing: _ {
 // their count). The guards and budgets are the ones `publish_diagnostics`
 // applies, so a document that publishes is one this knows.
 pub fn analyze(in text: Str, inout count: u64, inout fields: ChunkSeq[u8]) -> u64 {
-    if text.as_bytes().len() > DOCUMENT_BOUND_BYTES {
+    analyze_under(
+        in text,
+        editor_limits(),
+        editor_budget(),
+        DOCUMENT_BOUND_BYTES,
+        inout count,
+        inout fields
+    )
+}
+
+// `analyze` for a view Lens builds: under Lens's own guards and diagnostic
+// budgets, for a buffer up to `lens_bound_bytes()`.
+pub fn analyze_lens(in text: Str, inout count: u64, inout fields: ChunkSeq[u8]) -> u64 {
+    analyze_under(
+        in text,
+        lens_limits(),
+        lens_budget(),
+        lens_bound_bytes(),
+        inout count,
+        inout fields
+    )
+}
+
+fn analyze_under(
+    in text: Str,
+    limits: GuardLimits,
+    budget: DiagBudget,
+    bound: u64,
+    inout count: u64,
+    inout fields: ChunkSeq[u8]
+) -> u64 {
+    if text.as_bytes().len() > bound {
         return Standing::StUnknown;
     }
     let bytes = text.as_bytes();
-    let guard = lexical_trip(in text, editor_limits());
+    let guard = lexical_trip(in text, limits);
     if guard != 0 {
         return Standing::StUnknown;
     }
     if parse_failed(in text) {
         return Standing::StUnknown;
     }
-    let ast_guard = ast_trip(in text, editor_limits());
+    let ast_guard = ast_trip(in text, limits);
     if ast_guard != 0 {
         return Standing::StUnknown;
     }
@@ -328,8 +399,14 @@ pub fn analyze(in text: Str, inout count: u64, inout fields: ChunkSeq[u8]) -> u6
             if n == 0 {
                 return Standing::StChecked;
             }
-            let budget = budget_input(in bytes, n, in f.as_slice());
-            if diagnostics_verdict(in budget.as_slice()) != Verdict::Within {
+            let input = budget_input_limited(
+                in bytes,
+                n,
+                in f.as_slice(),
+                budget.count,
+                budget.bytes
+            );
+            if diagnostics_verdict(in input.as_slice()) != Verdict::Within {
                 return Standing::StUnknown;
             }
             count = n;
