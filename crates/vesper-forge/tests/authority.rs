@@ -305,6 +305,60 @@ fn a_graph_fault_does_not_skip_later_operations_or_reuse_their_state() {
 }
 
 #[test]
+fn gate_cursor_crosses_a_rejection_source_fault_audit_and_another_rejection() {
+    let mut h = host();
+    let tokens = expand_in_app(&mut h, "", &["connect()"], |x| {
+        Quotation::new()
+            .text("let first =")
+            .token(claimed("@util/misc::sneaky", SNEAKY))
+            .text("(); let second =")
+            .splice(x.splices[0])
+            .text("; let third =")
+            .token(claimed("@util/misc::ghost", GHOST))
+            .text("(); let pure = hash_into(1);")
+            .token(claimed("@std/ffi::call_b", FFI_CALL_B))
+            .text("()")
+    })
+    .unwrap();
+    let fragment = h.resolve(tokens).unwrap();
+    let mut g = AuthorityGraph::new("cursor");
+    for node in [
+        AuthorityNode::new(SNEAKY).calls(CYCLE_A),
+        AuthorityNode::new(CYCLE_A).direct(net()),
+        AuthorityNode::new(GHOST).edge(GraphEdge::Unresolved {
+            note: "middle".into(),
+        }),
+        AuthorityNode::new(HASH_INTO),
+        AuthorityNode::new(FFI_CALL_B).direct(ffi(LIB_B)),
+    ] {
+        g.add_node(node).unwrap();
+    }
+    let rejected = check_authority(h.session(), fragment, &g, &policies(vec![])).unwrap_err();
+    assert_eq!(rejected.violations.len(), 3);
+    assert!(
+        rejected
+            .violations
+            .iter()
+            .any(|v| matches!(v, Violation::Graph {
+        fault: GraphFault::Unresolved { at: GHOST, note, path }, ..
+    } if note == "middle" && path == &[GHOST]))
+    );
+    for (key, steps) in [
+        (net(), vec![SNEAKY, CYCLE_A]),
+        (ffi(LIB_B), vec![FFI_CALL_B]),
+    ] {
+        assert!(
+            rejected
+                .violations
+                .iter()
+                .any(|v| matches!(v, Violation::Exceeds {
+            requirement, witness, denied_by, ..
+        } if *requirement == key && *witness == steps && denied_by.len() == 1))
+        );
+    }
+}
+
+#[test]
 fn undeclared_policies_fail_closed() {
     let mut h = host();
     let p = PolicySet::new().ceiling(ceiling(APP, vec![exact(net())]));

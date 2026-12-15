@@ -2,6 +2,37 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 binary parser equations (#7802)
+
+**Owner review requested** for the added matrix rows and records.
+The Chapter 1 command below lifts the external parser calls to typed
+parameters. With the cast arm factored into its own function, optimized
+and unoptimized CLI extraction gave identical Lean and report output.
+Focused replay of the 12 additional theorems checked 10,925 declarations
+and 90 required links, with only the standard axioms. The executable
+equations and the fuel companion agree on unprefixed core expressions
+under the stated cursor, primary parsing and storage hypotheses. The
+proof does not discharge those hypotheses for arbitrary source input.
+
+## Chapter 1 linked proposals and integrated drafts (#7802)
+
+**Owner review requested** for the traversal, grammar and gate evidence,
+review tracker and validation notes. Use the Chapter 1 invocation below.
+Focused replay of `linked_candidate`, `generated_linked` and
+`closed_linked` checked 11,827 constants. The dependencies include both
+linked code lists, the generated proposal, the closed driver and the
+higher-order traversal. Only the three standard axioms occurred. This
+establishes substitution in the emitted equations. The compiler binary
+and the general implementation of effect lowering remain outside that
+result.
+
+The earlier draft check on the export and parser snapshot passed with
+1,466 matrix theorems in 65 modules, 43 Lean listings, 375 bookmarks,
+776 links and no layout errors. The later 336-page draft passed Typst
+and `qpdf --check`. Its full audit is separate. The two ELF readers
+agreed on the five AArch64 exports in the object and linked package,
+and the linked driver ran under QEMU after integration of `f4f34a0ad`.
+
 ## Chapter 1 parser progress and byte addresses (#7802)
 
 **Owner review requested** for the Chapter 1 text, evidence matrix,
@@ -545,6 +576,39 @@ env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2
 aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER
 ```
 
+## Chapter 1 grammar certificate decoding (#7802)
+
+**Owner review required for all manuscript and evidence changes.**
+`Wire.file_exact` proves that the reader accepts exactly canonical
+encodings of records with valid fields. This includes the final line
+ending, tagged terminal and nonterminal symbols, decimal indices and the
+difference between empty success, exhaustion and rejection. `Wire.loaded`
+proves preservation of rule and trace order, fact membership and the
+decision at every name and lookahead pair. `Wire.accepted` connects
+the received text to the prediction theorem and the execution theorem
+for every input and budget. `short_derivation` and `rejection_sound`
+distinguish an insufficient budget from a definitive rejection.
+
+Both commands below passed in a scratch snapshot using Lean 4.35.0.
+The fresh Rust export had 220,928 records and the same SHA-256 as the
+prediction certificate below. Lean checked all 701 rules, 74,312 decisions
+and 170 recorded outcomes. Kernel replay checked 676 declarations for
+34 claims with 88 required dependencies, no macro markers and only
+`propext`, `Classical.choice` and `Quot.sound`.
+
+The checker rejects missing
+final line endings, carriage returns, noncanonical integers, unknown
+symbol tags, malformed traces and repeated decisions. Existing negative
+checks for missing facts, changed alternatives and additional keys remain
+in place. This covers the received certificate. A general proof that the
+Rust implementation exports its entire state faithfully, a proof of its
+execution and correspondence to production parsing remain open.
+
+```text
+aspect manuscript test
+aspect manuscript grammar-evidence -- LEAN
+```
+
 ## Chapter 1 prediction certificates (#7802)
 
 **Owner review requested for all manuscript changes**, including §2.2,
@@ -693,6 +757,16 @@ aspect manuscript test
 aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
 ```
+
+## Chapter 1 Forge gate report cursor (#7802)
+
+**Owner review requested** for the gate cursor description, evidence matrix, gap 22 and this record.
+
+Use the definition search commands below. Aspect checked the Rust cursor methods, per-branch read order for all seven tags and both variable-length loops. Changes to cursor advancement, fault length, witness width, denial count or denial tag reads failed the checks. The combined extraction matched the fault decoder run. Lean 4.35.0 compiled the full proof and three kernel replay requests checked all 341 Forge theorems and declared dependencies. Only `propext`, `Classical.choice` and `Quot.sound` occurred.
+
+`host_report` derives a full sequence of records for the emitted gate and proves that decoding its output succeeds and preserves every word. The proof covers variable-length rejection paths, denials, audits and graph faults under the gate table and permission assumptions above. `report_faults` identifies the nested faults. The structural cursor checks do not prove Rust semantics. Resolving restored indices to the host metadata and collecting the records into public results are separate obligations.
+
+All 36 authority tests passed on the queue build. A mixed report with two different denial paths, a source operation, an unresolved edge and an empty audit preserved the two rejected authorities and the intervening fault. Rust formatting and the Clippy driver passed.
 
 ## Chapter 1 Forge graph fault decoding (#7802)
 
