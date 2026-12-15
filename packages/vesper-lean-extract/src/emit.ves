@@ -31,11 +31,11 @@ use self::build::{
 use self::ty::{emit_ty, primitive, spells, ty_check};
 use self::fn_input::{Fns, Sig, SigParam};
 use self::cfg::{
-    ArrayOp, array_op, ARG_WORDS, EFFECT_SEPARATOR, Fun, NONE32, NONE64, arg_at, arm_bindings,
-    block_has, block_params, fun, liveness, checked_arithmetic_overflow, checked_narrowing,
-    checked_zero_divisor, row_aborts, call_bindings, call_capability, matching_effect,
-    instruction_failure, row_operation, conversion_opcode, is_replace, machine_integer, pattern_end,
-    reachable_blocks, set_next, takes
+    ArrayOp, array_op, ARG_PATH, ARG_ROOT, ARG_WORDS, EFFECT_SEPARATOR, Fun, NONE32, NONE64, arg_at,
+    arm_bindings, block_has, block_params, fun, liveness, checked_arithmetic_overflow,
+    checked_narrowing, checked_zero_divisor, row_aborts, call_bindings, call_capability,
+    matching_effect, instruction_failure, row_operation, conversion_opcode, is_replace,
+    machine_integer, pattern_end, reachable_blocks, set_next, takes
 };
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 use self::build::T;
@@ -1502,6 +1502,34 @@ fn integer_conversion_instruction(
     builder.paste(in statements);
 }
 
+fn write_operand(
+    inout builder: B,
+    inout types: Types,
+    in env: X,
+    in emitter: S,
+    receiver: u64,
+    new_value: T
+) {
+    let root = env.program.op(add(receiver, ARG_ROOT));
+    if root == 0 || env.program.op(receiver) != TyPass::Inout {
+        builder.fail(in "mutable array operand requires an inout place");
+        return;
+    }
+    let path = ir_path(in env.program, env.program.op(add(receiver, ARG_PATH)));
+    let mark = builder.at();
+    builder.put(new_value);
+    let updated = builder.cut(mark);
+    let_update(
+        inout builder,
+        inout types,
+        in env,
+        in emitter.func,
+        n32(wrapping_sub(root, 1)),
+        in path,
+        in updated
+    );
+}
+
 // Build the right hand side using SSA operands, then update the receiver's
 // original place. A failed checked copy leaves the destination unchanged.
 fn array_instruction(
@@ -1590,7 +1618,9 @@ fn array_instruction(
             let padding = gapp2(inout builder, in "Array", in "replicate", count, c);
             update = Option::Some(gapp2(inout builder, in "Array", in "append", prefix, padding));
         },
-        ArrayOp::ArrayStringReserve => {},
+        // Capacity does not change the sequence of values.
+        ArrayOp::ArrayReserve => {},
+        ArrayOp::ArraySwap => update = Option::Some(b),
         ArrayOp::ArrayStringTryByte => {
             let utf8 = gapp1(inout builder, in "String", in "toUTF8", a);
             let bytes = gapp1(inout builder, in "ByteArray", in "data", utf8);
@@ -1658,25 +1688,13 @@ fn array_instruction(
     let_dest_end(inout builder, in types, in env, inst);
     let mut count: u64 = 1;
     if let Option::Some(new_value) = update {
-        let receiver = arg_at(args, 0);
-        let root = env.program.op(add(receiver, 2));
-        if root == 0 || env.program.op(receiver) != TyPass::Inout {
-            builder.fail(in "mutable array operand requires an inout place");
-            return 0;
+        write_operand(inout builder, inout types, in env, in emitter, arg_at(args, 0), new_value);
+        if op == ArrayOp::ArraySwap {
+            // Both operands are pre-update SSA values. Rebuilding the
+            // second path must retain the first update on a shared root.
+            write_operand(inout builder, inout types, in env, in emitter, arg_at(args, 1), a);
+            count = inc(count);
         }
-        let path = ir_path(in env.program, env.program.op(add(receiver, 3)));
-        let mark = builder.at();
-        builder.put(new_value);
-        let updated = builder.cut(mark);
-        let_update(
-            inout builder,
-            inout types,
-            in env,
-            in emitter.func,
-            n32(wrapping_sub(root, 1)),
-            in path,
-            in updated
-        );
         count = inc(count);
     }
     let statements = builder.cut(start);
@@ -1775,12 +1793,12 @@ fn instruction(
             return 0;
         }
         let target = arg_at(args, 0);
-        let root = env.program.op(add(target, 2));
+        let root = env.program.op(add(target, ARG_ROOT));
         if root == 0 {
             builder.fail(in "replace requires a place");
             return 0;
         }
-        let path = ir_path(in env.program, env.program.op(add(target, 3)));
+        let path = ir_path(in env.program, env.program.op(add(target, ARG_PATH)));
         let mark = builder.slice_len();
         value(inout builder, env.program.op(inc(arg_at(args, 1))));
         let new = builder.cut(mark);
@@ -2196,13 +2214,13 @@ fn indirect(inout builder: B, inout types: Types, in env: X, in emitter: S, inst
     for k in 0..arg_count {
         let at = arg_at(args, k);
         if env.program.op(at) == TyPass::Inout {
-            let root = env.program.op(add(at, 2));
+            let root = env.program.op(add(at, ARG_ROOT));
             if root == 0 {
                 builder.fail(in "mutable indirect argument requires place");
                 return count;
             }
             let root_sym = n32(wrapping_sub(root, 1));
-            let path = ir_path(in env.program, env.program.op(add(at, 3)));
+            let path = ir_path(in env.program, env.program.op(add(at, ARG_PATH)));
             let state_mark = builder.slice_len();
             let state_name = state_sym(inout builder, w(inst.dest), state_index);
             builder.sref(state_name);
@@ -2378,7 +2396,7 @@ fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: In
         if k < sig.param_count && widen_u64(env.fns.param(sig, k).pass) == TyPass::Inout {
             let param = env.fns.param(sig, k);
             let at = arg_at(args, k);
-            let root = env.program.op(add(at, 2));
+            let root = env.program.op(add(at, ARG_ROOT));
             if root == 0 {
                 builder.fail(in "mutable Lean argument requires a place");
                 return count;
@@ -2401,7 +2419,7 @@ fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: In
                 let state_mark = builder.slice_len();
                 project_ref(inout builder, in types, state_name, in sub, param.ty);
                 let new = builder.cut(state_mark);
-                let mut full = ir_path(in env.program, env.program.op(add(at, 3)));
+                let mut full = ir_path(in env.program, env.program.op(add(at, ARG_PATH)));
                 for j in 0..sub.len() {
                     full.push(u32_at(in sub, j));
                 }
@@ -2625,12 +2643,12 @@ fn tiled(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: I
             at = arg_at(args, k);
         }
     }
-    if at == NONE64 || env.program.op(add(at, 2)) == 0 {
+    if at == NONE64 || env.program.op(add(at, ARG_ROOT)) == 0 {
         builder.fail(in "mutable TiledSeq argument requires a place");
         return 0;
     }
-    let root_sym = n32(wrapping_sub(env.program.op(add(at, 2)), 1));
-    let path = ir_path(in env.program, env.program.op(add(at, 3)));
+    let root_sym = n32(wrapping_sub(env.program.op(add(at, ARG_ROOT)), 1));
+    let path = ir_path(in env.program, env.program.op(add(at, ARG_PATH)));
     let_update(inout builder, inout types, in env, in emitter.func, root_sym, in path, in term);
     let_dest(inout builder, in types, in env, inst);
     unit_tuple(inout builder);
