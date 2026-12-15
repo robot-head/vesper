@@ -3,9 +3,10 @@
 //! The entry and internal functions accept integer and floating-point
 //! arguments and results encoded as raw bits. For reference types zero
 //! denotes null. Nonzero externrefs are opaque host identifiers. A
-//! non-null funcref result is the function index plus one. Array
-//! references are opaque to the host. Only null arrayrefs and funcrefs
-//! may enter through host arguments.
+//! non-null funcref result is the function index plus one. Struct and
+//! array references are opaque. An i31 result carries `I31_MARKER` and
+//! the low 31 payload bits. Only externrefs can enter as non-null
+//! references through host arguments.
 //! Use `wasm_core` for zero or one result. Use `wasm_values` with an exact
 //! result slice for any arity. On success, the slice receives the results
 //! in declaration order and `value` reports the number written. A trap
@@ -162,3 +163,6 @@ pub const BAD_CONVERSION: u64 = 24;
 pub const TABLE_BOUNDS: u64 = 25;
 pub const NULL_ELEMENT: u64 = 26;
 pub const BAD_SIGNATURE: u64 = 27;
+pub const BAD_CAST: u64 = 28;
+/// Bit set on immediate i31 values, including zero.
+pub const I31_MARKER: u64 = 1 << 31;

@@ -3,14 +3,14 @@
 // branches whose matching end is only known later in the pass.
 use self::binary::{
     Cursor, read, index, leb, require, INVALID, I32, EMPTY, scalar, reference, FUNCREF, LINK_ERROR,
-    ARRAYREF, EXTERNREF
+    ARRAYREF, EXTERNREF, EQREF, I31REF, ANYREF
 };
 use self::module::{
     Module, Function, function_at, type_at, cont_type, CONT_REF, NULLABLE_CONT, ref_kind, non_null,
     REF, NULLABLE_REF_TYPE, BOTTOM_REF, YIELD_PAIR, TYPE_INDEX_BITS, CONT_TYPE, table_at,
     value_type, MAX_MODULE_LOCALS, NO_START, ARRAY_TYPE, STRUCT_TYPE, type_map, TYPED_FUNC,
     NON_NULL_TYPED, TYPE_INDEX_MASK, function_heap_type, subtype, function_ref, MAX_FUNCTIONS,
-    MAX_GLOBALS, FunctionLibrary, Tag
+    MAX_GLOBALS, FunctionLibrary, Tag, FIELD_PARTS, indexed_heap, field_type, unpacked
 };
 use self::host::{parameter, parameters, result_type};
 use self::float::{conversion, convert_from, convert_to, saturating_opcode};
@@ -23,7 +23,9 @@ use self::ops::{
     VECTOR_BYTES, LOG2_VECTOR, REF_NULL, REF_IS_NULL, TABLE_GET, TABLE_SET, TABLE_GROW, TABLE_SIZE,
     TABLE_FILL, TABLE_COPY, SELECT_TYPED, TABLE_INIT, ELEM_DROP, REF_EQ, GC_PREFIX, ARRAY_LEN,
     RETURN_CALL, RETURN_CALL_INDIRECT, CALL_REF, RETURN_CALL_REF, REF_AS_NON_NULL, BR_ON_NULL,
-    BR_ON_NON_NULL, TRY_TABLE, THROW
+    BR_ON_NON_NULL, TRY_TABLE, THROW, REF_I31, I31_GET_S, I31_GET_U, REF_TEST, REF_TEST_NULL,
+    REF_CAST, REF_CAST_NULL, STRUCT_NEW, STRUCT_NEW_DEFAULT, STRUCT_GET, STRUCT_SET,
+    ARRAY_NEW_DEFAULT
 };
 
 const UNKNOWN: u8 = 0;
@@ -75,6 +77,9 @@ pub fn append_callbacks(
     inout program: Program
 ) eff [Fail[u64]] {
     let first = owner.functions.len();
+    if guest.seed.objects.len() > 0 {
+        return Fail::raise(LINK_ERROR);
+    }
     let base = owner.locals.len();
     let offset = program.code.len();
     let mut code = validate_bodies(in bytes, in guest, aliases.len());
@@ -385,6 +390,7 @@ pub fn link_program(
     in aliases: Slice[u64]
 ) -> Program eff [Fail[u64]] {
     if provider.imports.len() > 0
+        || provider.seed.objects.len() > 0
         || provider.imported_memory
         || (provider.memory && !module.shared_memory)
         || provider.start != NO_START
@@ -826,14 +832,76 @@ fn validate_function(
         } else if op == REF_NULL {
             let kind = function_heap_type(in bytes, inout c, in module.types.as_slice());
             state.values.push(kind);
-        } else if op == REF_EQ || op == GC_PREFIX {
-            if op == GC_PREFIX {
-                require(index(in bytes, inout c) == ARRAY_LEN);
-            } else {
-                let _ = take(inout state.values, scope, ARRAYREF);
-            }
-            let _ = take(inout state.values, scope, ARRAYREF);
+        } else if op == REF_EQ {
+            let _ = take(inout state.values, scope, EQREF);
+            let _ = take(inout state.values, scope, EQREF);
             state.values.push(I32);
+        } else if op == GC_PREFIX {
+            let sub = index(in bytes, inout c);
+            inst.arg = sub;
+            if sub == REF_I31 {
+                let _ = take(inout state.values, scope, I32);
+                state.values.push(non_null(I31REF));
+            } else if sub == STRUCT_NEW || sub == STRUCT_NEW_DEFAULT {
+                let sig = type_at(in module.types.as_slice(), index(in bytes, inout c));
+                require(sig.result == STRUCT_TYPE);
+                inst.carry = sig.arity / FIELD_PARTS;
+                for i in 0..inst.carry {
+                    let field = inst.carry -% 1 -% i;
+                    let kind = field_type(sig, field, in module.type_values.as_slice(), false);
+                    if sub == STRUCT_NEW {
+                        let _ = take(inout state.values, scope, unpacked(kind));
+                    } else {
+                        require(!ref_kind(kind) || non_null(kind) != kind);
+                    }
+                }
+                state.values.push(non_null(indexed_heap(sig)));
+            } else if sub >= STRUCT_GET && sub <= STRUCT_SET {
+                let sig = type_at(in module.types.as_slice(), index(in bytes, inout c));
+                inst.height = index(in bytes, inout c);
+                let kind = field_type(
+                    sig,
+                    inst.height,
+                    in module.type_values.as_slice(),
+                    sub == STRUCT_SET
+                );
+                inst.end = widen_u64(kind);
+                if sub == STRUCT_SET {
+                    let _ = take(inout state.values, scope, unpacked(kind));
+                }
+                let _ = take(inout state.values, scope, indexed_heap(sig));
+                if sub != STRUCT_SET {
+                    require((sub == STRUCT_GET) == (unpacked(kind) == kind));
+                    state.values.push(unpacked(kind));
+                }
+            } else if sub == ARRAY_NEW_DEFAULT {
+                let sig = type_at(in module.types.as_slice(), index(in bytes, inout c));
+                require(sig.result == ARRAY_TYPE);
+                let _ = take(inout state.values, scope, I32);
+                state.values.push(non_null(ARRAYREF));
+            } else if sub == I31_GET_S || sub == I31_GET_U {
+                let _ = take(inout state.values, scope, I31REF);
+                state.values.push(I32);
+            } else if sub >= REF_TEST && sub <= REF_CAST_NULL {
+                let heap = function_heap_type(in bytes, inout c, in module.types.as_slice());
+                require(heap == I31REF);
+                let _ = take(inout state.values, scope, ANYREF);
+                if sub == REF_TEST || sub == REF_TEST_NULL {
+                    state.values.push(I32);
+                } else {
+                    state.values.push(
+                        if sub == REF_CAST {
+                            non_null(heap)
+                        } else {
+                            heap
+                        }
+                    );
+                }
+            } else {
+                require(sub == ARRAY_LEN);
+                let _ = take(inout state.values, scope, ARRAYREF);
+                state.values.push(I32);
+            }
         } else if op == REF_IS_NULL || op == REF_AS_NON_NULL {
             let kind = take(inout state.values, scope, UNKNOWN);
             let refined = refine(kind);

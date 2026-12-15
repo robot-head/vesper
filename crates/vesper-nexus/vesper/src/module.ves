@@ -5,12 +5,14 @@ use self::{PAGE_BYTES, UNTOUCHED_ELEMENT};
 use self::binary::{
     Cursor, I32, EMPTY, CUSTOM, CORE, INVALID, LINK_ERROR, MAX_IMPORTS, read, index, span, header,
     require, named, custom, read_name, leb, WORD_BITS, BOUNDS, scalar, reference, FUNCREF, ARRAYREF,
-    EXTERNREF, ANYREF, EXNREF, NULLREF, NULLFUNCREF, NULLEXTERNREF, NULLEXNREF
+    EXTERNREF, ANYREF, EXNREF, NULLREF, NULLFUNCREF, NULLEXTERNREF, NULLEXNREF, EQREF, I31REF
 };
 use self::host::{parameter, parameters, result_type, SHARED_MEMORY};
+use self::heap::{Heap, empty_heap, allocate};
 use self::ops::{
     CONST32, END, constant, constant_type, REF_NULL, REF_FUNC, GC_PREFIX, ARRAY_NEW_DEFAULT,
-    GLOBAL_GET, ADD32, MUL32, ADD64, MUL64, binary_type, binary
+    GLOBAL_GET, ADD32, MUL32, ADD64, MUL64, binary_type, binary, REF_I31, i31_ref, STRUCT_NEW,
+    STRUCT_NEW_DEFAULT, F64_CONST
 };
 
 const TYPES: u8 = 1;
@@ -49,10 +51,14 @@ const MUTABLE: u8 = 1;
 const FUNCTION: u8 = 96;
 const RECURSIVE_GROUP: u8 = 0x4e;
 const STRUCT: u8 = 0x5f;
-const FIELD_PARTS: u64 = 2;
+pub const FIELD_PARTS: u64 = 2;
+pub const PACKED8: u8 = 0x78;
+pub const PACKED16: u8 = 0x77;
+const SUB_FINAL: u8 = 0x4f;
+const SUB_OPEN: u8 = 0x50;
 const CONTINUATION: u8 = 0x5d;
 const ARRAY: u8 = 0x5e;
-const MAX_ARRAY_LENGTH: u64 = 65536;
+pub const MAX_ARRAY_LENGTH: u64 = 65536;
 pub const REF: u8 = 0x64;
 pub const NULLABLE_REF_TYPE: u8 = 0x63;
 const DECLARATIVE: u64 = 3;
@@ -107,6 +113,8 @@ pub copy struct Link {
 
 pub copy struct Signature {
     canonical: u64,
+    parent: u64,
+    sealed: bool,
     group: Cursor,
     base: u64,
     params: u64,
@@ -191,6 +199,78 @@ fn scalar_initializer(
     Fail::raise(INVALID)
 }
 
+pub fn field_type(
+    sig: Signature,
+    field: u64,
+    in values: Slice[u8],
+    write: bool
+) -> u8 eff [Fail[u64]] {
+    require(sig.result == STRUCT_TYPE && field < sig.arity / FIELD_PARTS);
+    let pos = sig.params -% sig.base +% field *% FIELD_PARTS;
+    require(!write || values.try_get(pos +% 1).unwrap_or(0) == MUTABLE);
+    values.try_get(pos).unwrap_or(EMPTY)
+}
+
+pub fn unpacked(kind: u8) -> u8 {
+    if kind == PACKED8 || kind == PACKED16 {
+        I32
+    } else {
+        kind
+    }
+}
+
+fn read_allocation(
+    in bytes: Slice[u8],
+    inout c: Cursor,
+    first: u8,
+    kind: u8,
+    in types: Slice[Signature],
+    in values: Slice[u8],
+    inout seed: Heap
+) -> u64 eff [Fail[u64]] {
+    let identity = wrapping_shl_u64(c.pos, wrapping_u32(WORD_BITS));
+    let mut args = ChunkSeq::new[u64]();
+    let mut kinds = ChunkSeq::new[u8]();
+    let mut op = first;
+    while op >= CONST32 && op <= F64_CONST {
+        require(args.len() < MAX_LOCALS);
+        kinds.push(constant_type(op));
+        args.push(constant(in bytes, inout c, op));
+        op = read(in bytes, inout c);
+    }
+    require(op == GC_PREFIX);
+    let sub = index(in bytes, inout c);
+    if sub == REF_I31 || sub == ARRAY_NEW_DEFAULT {
+        require(args.len() == 1 && kinds.try_get(0).unwrap_or(EMPTY) == I32);
+        let n = args.try_get(0).unwrap_or(0);
+        if sub == REF_I31 {
+            require(subtype(non_null(I31REF), kind));
+            return i31_ref(n);
+        }
+        // The initializer offset identifies the allocation across
+        // repeated table.init calls. The low word stores array.len.
+        require(subtype(non_null(ARRAYREF), kind) && n <= MAX_ARRAY_LENGTH);
+        require(type_at(in types, index(in bytes, inout c)).result == ARRAY_TYPE);
+        return identity | n;
+    }
+    require(sub == STRUCT_NEW || sub == STRUCT_NEW_DEFAULT);
+    let sig = type_at(in types, index(in bytes, inout c));
+    require(sig.result == STRUCT_TYPE && subtype(non_null(indexed_heap(sig)), kind));
+    let count = sig.arity / FIELD_PARTS;
+    require(args.len() == (if sub == STRUCT_NEW { count } else { 0 }));
+    let item = allocate(inout seed, STRUCT_TYPE, count);
+    for i in 0..count {
+        let t = field_type(sig, i, in values, false);
+        if sub == STRUCT_NEW {
+            require(kinds.try_get(i).unwrap_or(EMPTY) == unpacked(t));
+            seed.cells.try_set(item.base +% i, args.try_get(i).unwrap_or(0));
+        } else {
+            require(!ref_kind(t) || non_null(t) != t);
+        }
+    }
+    item.token
+}
+
 fn read_reference(
     in bytes: Slice[u8],
     inout c: Cursor,
@@ -200,7 +280,9 @@ fn read_reference(
     in declarations: Slice[Signature],
     in globals: Slice[Global],
     imports: u64,
-    inout declared: ChunkSeq[bool]
+    inout declared: ChunkSeq[bool],
+    in values: Slice[u8],
+    inout seed: Heap
 ) -> u64 eff [Fail[u64]] {
     let op = if expressions {
         read(in bytes, inout c)
@@ -208,23 +290,19 @@ fn read_reference(
         REF_FUNC
     };
     let value = if op == GLOBAL_GET {
-        immutable(in globals, index(in bytes, inout c), kind)
+        let slot = index(in bytes, inout c);
+        if bytes.try_get(c.pos).unwrap_or(END) == GC_PREFIX {
+            let _ = read(in bytes, inout c);
+            require(index(in bytes, inout c) == REF_I31 && subtype(non_null(I31REF), kind));
+            i31_ref(immutable(in globals, slot, I32))
+        } else {
+            immutable(in globals, slot, kind)
+        }
     } else if op == REF_NULL {
         require(subtype(function_heap_type(in bytes, inout c, in types), kind));
         0
-    } else if op == CONST32 {
-        // Default arrays in element expressions have no observable payload
-        // in this profile. Their initializer offset identifies the allocation
-        // across repeated table.init calls. The low word stores array.len.
-        require(kind == ARRAYREF);
-        let identity = wrapping_shl_u64(c.pos, wrapping_u32(WORD_BITS));
-        let n = leb(in bytes, inout c, WORD_BITS, true);
-        require(n <= MAX_ARRAY_LENGTH);
-        require(
-            read(in bytes, inout c) == GC_PREFIX && index(in bytes, inout c) == ARRAY_NEW_DEFAULT
-        );
-        require(type_at(in types, index(in bytes, inout c)).result == ARRAY_TYPE);
-        identity | n
+    } else if op == GC_PREFIX || (op >= CONST32 && op <= F64_CONST) {
+        read_allocation(in bytes, inout c, op, kind, in types, in values, inout seed)
     } else {
         require(op == REF_FUNC);
         let slot = index(in bytes, inout c);
@@ -305,6 +383,7 @@ pub fn no_exports() -> StorageExports {
 }
 
 pub struct Module {
+    seed: Heap,
     types: ChunkSeq[Signature],
     type_base: u64,
     type_values: ChunkSeq[u8],
@@ -365,8 +444,10 @@ pub fn subtype(t: u8, expected: u8) -> bool {
         || (a == NULLFUNCREF && (b == FUNCREF || b >= TYPED_FUNC))
         || (a == NULLEXTERNREF && b == EXTERNREF)
         || (a == NULLEXNREF && b == EXNREF)
-        || (a == NULLREF && (b == ARRAYREF || b == ANYREF || struct_ref(b)))
-        || ((a == ARRAYREF || struct_ref(a)) && b == ANYREF)
+        || (a == NULLREF
+            && (b == ARRAYREF || b == ANYREF || b == EQREF || b == I31REF || struct_ref(b)))
+        || ((a == ARRAYREF || a == I31REF || struct_ref(a)) && (b == ANYREF || b == EQREF))
+        || (a == EQREF && b == ANYREF)
 }
 
 fn struct_ref(kind: u8) -> bool {
@@ -406,7 +487,7 @@ pub fn function_ref(sig: Signature) -> u8 {
     }
 }
 
-fn indexed_heap(t: Signature) -> u8 eff [Fail[u64]] {
+pub fn indexed_heap(t: Signature) -> u8 eff [Fail[u64]] {
     if t.result == STRUCT_TYPE {
         require(t.canonical <= widen_u64(STRUCT_INDEX_MASK));
         return STRUCT_REF | ABSTRACT_NULLABLE | wrapping_u8(t.canonical);
@@ -475,7 +556,12 @@ fn tuple(
         values.push(EMPTY);
     }
     for i in 0..count {
-        values.push(value_type(in bytes, inout c, in types));
+        let storage = bytes.try_get(c.pos).unwrap_or(EMPTY);
+        if fields && (storage == PACKED8 || storage == PACKED16) {
+            values.push(read(in bytes, inout c));
+        } else {
+            values.push(value_type(in bytes, inout c, in types));
+        }
         if fields {
             let flag = read(in bytes, inout c);
             require(flag <= MUTABLE);
@@ -492,7 +578,21 @@ fn signature(
     inout values: ChunkSeq[u8]
 ) -> Signature eff [Fail[u64]] {
     let mut sig = initial;
-    let form = read(in bytes, inout c);
+    let mut form = read(in bytes, inout c);
+    if form == SUB_FINAL || form == SUB_OPEN {
+        sig.sealed = form == SUB_FINAL;
+        let count = index(in bytes, inout c);
+        require(count <= 1);
+        if count == 1 {
+            let parent = index(in bytes, inout c);
+            require(parent < sig.canonical);
+            let base = type_at(in types, parent);
+            require(!base.sealed);
+            sig.parent = base.canonical;
+        }
+        form = read(in bytes, inout c);
+        require(form == FUNCTION || form == STRUCT);
+    }
     if form == CONTINUATION || form == ARRAY {
         require(sig.group.end == sig.group.pos +% 1);
         if form == CONTINUATION {
@@ -500,7 +600,12 @@ fn signature(
             require(target.arity == 0 && target.result == I32);
             sig.result = CONT_TYPE;
         } else {
-            let _ = valtype(in bytes, inout c);
+            let storage = bytes.try_get(c.pos).unwrap_or(EMPTY);
+            if storage == PACKED8 || storage == PACKED16 {
+                let _ = read(in bytes, inout c);
+            } else {
+                let _ = valtype(in bytes, inout c);
+            }
             require(read(in bytes, inout c) <= MUTABLE);
             sig.result = ARRAY_TYPE;
         }
@@ -512,8 +617,6 @@ fn signature(
     sig.params = c.pos;
     tuple(in bytes, inout c, in types, arity, sig.base, form == STRUCT, inout values);
     if form == STRUCT {
-        // Struct shape participates in group identity. Allocation and
-        // field instructions are outside this execution profile.
         sig.result = STRUCT_TYPE;
         sig.arity = arity *% FIELD_PARTS;
         return sig;
@@ -599,11 +702,23 @@ fn matching_group(
         let results = x.returns.end -% x.returns.pos;
         if !comparable(x)
             || !comparable(y)
+            || x.sealed != y.sealed
+            || (x.parent == NO_START) != (y.parent == NO_START)
             || (x.result == STRUCT_TYPE) != (y.result == STRUCT_TYPE)
             || x.arity != y.arity
             || results != y.returns.end -% y.returns.pos
         {
             return false;
+        }
+        if x.parent != NO_START {
+            let expected = if x.parent >= a.pos {
+                b.pos +% (x.parent -% a.pos)
+            } else {
+                mapped.try_get(x.parent).unwrap_or(x.parent)
+            };
+            if expected != y.parent {
+                return false;
+            }
         }
         for p in 0..x.arity +% results {
             let t = left.try_get(value_position(x, p)).unwrap_or(EMPTY);
@@ -705,6 +820,8 @@ fn read_group(
     for i in group.pos..group.end {
         types.push(Signature {
             canonical: i,
+            parent: NO_START,
+            sealed: true,
             group,
             base,
             params: 0,
@@ -761,6 +878,24 @@ fn read_group(
             if results == 1 {
                 sig.result = values.try_get(sig.returns.pos -% base).unwrap_or(EMPTY);
             }
+        }
+        if sig.parent != NO_START {
+            // Exact function tuples and invariant struct prefixes. A
+            // subtype may add fields after the inherited prefix.
+            let parent = type_at(in types.as_slice(), sig.parent);
+            require(parent.result == sig.result);
+            require(
+                parent.arity == sig.arity || (sig.result == STRUCT_TYPE && parent.arity < sig.arity)
+            );
+            let results = sig.returns.end -% sig.returns.pos;
+            require(results == parent.returns.end -% parent.returns.pos);
+            for p in 0..parent.arity +% results {
+                require(
+                    values.try_get(value_position(parent, p))
+                        == values.try_get(value_position(sig, p))
+                );
+            }
+            sig.parent = parent.canonical;
         }
         types.try_set(i, sig);
     }
@@ -1139,6 +1274,7 @@ pub fn read_linked(
     let mut images = ChunkSeq::new[Image]();
     let mut tag_exports = ChunkSeq::new[Link]();
     let mut declared = ChunkSeq::new[bool]();
+    let mut seed = empty_heap();
     let mut imports = ChunkSeq::new[u64]();
     let mut tables = ChunkSeq::new[Table]();
     let mut elements = ChunkSeq::new[u64]();
@@ -1490,7 +1626,9 @@ pub fn read_linked(
                         in declarations.as_slice(),
                         in globals.as_slice(),
                         imports.len(),
-                        inout declared
+                        inout declared,
+                        in type_values.as_slice(),
+                        inout seed
                     );
                     if !checking && value != 0 {
                         for j in 0..t.size {
@@ -1522,7 +1660,9 @@ pub fn read_linked(
                         in declarations.as_slice(),
                         in globals.as_slice(),
                         imports.len(),
-                        inout declared
+                        inout declared,
+                        in type_values.as_slice(),
+                        inout seed
                     )
                 } else {
                     scalar_initializer(in bytes, inout section, kind, in globals.as_slice())
@@ -1640,7 +1780,9 @@ pub fn read_linked(
                         in declarations.as_slice(),
                         in globals.as_slice(),
                         imports.len(),
-                        inout declared
+                        inout declared,
+                        in type_values.as_slice(),
+                        inout seed
                     );
                     if active && !checking && !element_trap {
                         elements.try_set(destination.pos +% j, value);
@@ -1720,6 +1862,7 @@ pub fn read_linked(
         return Fail::raise(LINK_ERROR);
     }
     Module {
+        seed,
         types,
         type_base,
         type_values,
