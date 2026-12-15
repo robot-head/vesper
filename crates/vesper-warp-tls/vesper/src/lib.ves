@@ -81,7 +81,7 @@ use self::wire::{
     ED25519, RANDOM_LEN, WireError, certificate_chain, certificate_verify, client_hello_for,
     server_extensions, finished, message_len, parse_chain, parse_certificate_verify,
     parse_client_hello_for, parse_server_extensions_for, parse_finished, parse_selection,
-    server_selection, ClientHello
+    server_selection_for, ClientHello
 };
 
 pub copy enum BufferError {
@@ -593,6 +593,9 @@ pub fn quic_tls_server_hello(
     in msg: Slice[u8]
 ) eff [Ffi[Crypto], Fail[CryptoError], Fail[WireError], Fail[HandshakeError]] {
     begin_flight(inout tls, Phase::AwaitServerHello, msg.len());
+    if tls.session.second_hello != 0 {
+        Fail::raise(HandshakeError::WrongPhase);
+    }
     let mut selected = false;
     if tls.alpn.try_get(0) == Option::None {
         tls.cipher = self::wire::selected_cipher(in msg, in tls.transcript.as_slice());
@@ -747,7 +750,7 @@ fn authenticate_server(
     let ext = next_message(in flight, inout at);
     let mut early = false;
     if tls.alpn.try_get(0) == Option::None {
-        let mut hello_at: u64 = 0;
+        let mut hello_at = tls.session.second_hello;
         let hello = next_message(in tls.transcript.as_slice(), inout hello_at);
         tls.alpn = self::wire::selected_protocol(in ext.as_slice(), in hello.as_slice());
     }
@@ -787,7 +790,7 @@ fn authenticate_server(
         let cv = parse_certificate_verify(in signed.as_slice());
         let mut key = ChunkSeq::new[u8]();
         if verify_chain {
-            let mut first: u64 = 0;
+            let mut first = tls.session.second_hello;
             let initial = next_message(in tls.transcript.as_slice(), inout first);
             let hello = parse_client_hello_for(
                 tls.cipher,
@@ -1118,10 +1121,18 @@ fn answer_client(
     tls.session.supports_tickets = peer.psk_dhe;
     tls.session.name.extend(in peer.name.as_slice());
     tls.session.server_params.extend(in params);
-    let share = public_share(in tls.scalar.as_slice());
+    let mut share = ChunkSeq::new[u8]();
+    let mut shared = self::exchange::server_secret(
+        peer.group,
+        in tls.scalar.as_slice(),
+        in peer.share.as_slice(),
+        inout share
+    );
+    erase(inout tls.scalar);
     let nonce = fresh(RANDOM_LEN);
-    let response = server_selection(
+    let response = server_selection_for(
         cipher,
+        peer.group,
         in nonce.as_slice(),
         in share.as_slice(),
         in peer.session_id.as_slice(),
@@ -1129,13 +1140,13 @@ fn answer_client(
     );
     tls.transcript.extend(in hello);
     tls.transcript.extend(in response.as_slice());
-    tls.hs = install_handshake(
-        inout tls.session,
+    tls.hs = self::schedule::handshake_shared(
         cipher,
-        inout tls.scalar,
+        inout shared,
         in tls.transcript.as_slice(),
-        in peer.share.as_slice()
+        in tls.session.psk.as_slice()
     );
+    erase(inout tls.session.psk);
     tls.peer_params.extend(in peer.params.as_slice());
     let mut pending = ChunkSeq::new[u8]();
     let ext = server_extensions(in alpn, in params, tls.session.accepted);

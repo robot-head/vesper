@@ -2,6 +2,7 @@
 // that are safe to replay. 0-RTT and 1-RTT share packet numbers, but
 // rejected 0-RTT consumes neither flow nor congestion credit (RFC 9001 §4.6).
 use self::{BufferError, HandshakeError, Phase, QuicTls, quic_tls_open_early};
+use self::wire::{HELLO_RANDOM_AT, RANDOM_LEN};
 use self::congestion::{MAX_DATAGRAM, MIN_DATAGRAM, NewReno, can_send, new_reno, sent};
 use self::packet::{LONG_PREFIX, PN_MAX_WIDTH, long_packet};
 use self::params::{TransportParameterError, params_decode};
@@ -30,7 +31,7 @@ copy struct EarlySent {
 
 pub struct EarlyStream {
     tx: Sender,
-    hello: ChunkSeq[u8],
+    random: ChunkSeq[u8],
     flights: ChunkSeq[EarlySent],
     scratch: ChunkSeq[u8],
     cc: NewReno,
@@ -67,6 +68,7 @@ pub fn quic_tls_begin_early(
     if tls.server
         || tls.phase != Phase::AwaitServerHello
         || tls.opened_stream
+        || tls.transcript.len() < HELLO_RANDOM_AT +% RANDOM_LEN
         || !tls.session.offered
         || tls.session.early_tx.next_pn != 0
     {
@@ -88,12 +90,13 @@ pub fn quic_tls_begin_early(
         old.initial_max_stream_data_bidi_remote,
         old.initial_max_data
     );
-    let mut hello = ChunkSeq::new[u8]();
-    hello.extend(in tls.transcript.as_slice());
+    let mut random = ChunkSeq::new[u8]();
+    let at = HELLO_RANDOM_AT;
+    random.extend(in tls.transcript[at..at +% RANDOM_LEN]);
     tls.opened_stream = true;
     EarlyStream {
         tx,
-        hello,
+        random,
         flights: ChunkSeq::with_capacity[EarlySent](history),
         scratch: zeros(mtu),
         cc: new_reno(mtu),
@@ -112,19 +115,20 @@ pub fn early_stream_offer(inout stream: EarlyStream, in data: Slice[u8], fin: bo
     sender_offer(inout stream.tx, in data, fin)
 }
 
-// Bind the flight to this ClientHello, including its random and key share.
-// The transcript is extended after ServerHello and erased at teardown.
+// A retry replaces the first ClientHello with message_hash, but the
+// client random survives unchanged in the second ClientHello (RFC 8446 §4.1.2).
 fn belongs(in stream: EarlyStream, in tls: QuicTls) -> bool {
+    let start = tls.session.second_hello +% HELLO_RANDOM_AT;
     if stream.committed
         || tls.server
         || !tls.opened_stream
         || stream.flights.len() != tls.session.early_tx.next_pn
-        || stream.hello.len() > tls.transcript.len()
+        || start +% RANDOM_LEN > tls.transcript.len()
     {
         return false;
     }
-    for i in 0..stream.hello.len() {
-        if stream.hello.try_get(i) != tls.transcript.try_get(i) {
+    for i in 0..RANDOM_LEN {
+        if stream.random.try_get(i) != tls.transcript.try_get(start +% i) {
             return false;
         }
     }

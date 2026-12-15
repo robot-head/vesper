@@ -836,6 +836,16 @@ LOOM_CRATES = {
             vsys = ["warp_keys.vsys"],
         ),
         struct(
+            name = "retry_package",
+            directory = "vesper/retry",
+            deps = [
+                "//crates/vesper-warp-crypto:port_package",
+                "//crates/vesper-warp-tls:port_package",
+                "//crates/vesper-warp-tls:udp_package",
+                "//packages/vesper-crypto:package",
+            ],
+        ),
+        struct(
             name = "udp_package",
             directory = "vesper/udp",
             deps = ["//crates/vesper-warp-umem:codec_package"],
