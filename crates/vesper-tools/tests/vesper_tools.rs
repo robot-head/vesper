@@ -8724,7 +8724,207 @@ const PUBLISH_CASES: &[Case] = &[
     ),
 ];
 
+const MIGRATE_HEADER: &[u8] = b"#include <stdint.h>\n#include <stddef.h>\n\ntypedef struct Pair { uint32_t a; uint32_t b; } Pair;\nenum Mode { MODE_A = 1, MODE_B = 2 };\nint32_t sum(const int32_t *values, size_t count);\nuint32_t pair_total(const Pair *p);\nvoid fill(uint8_t *buf, size_t len);\n";
+const MIGRATE_ARTIFACT: &[u8] = b"migrate artifact bytes\n";
+const MIGRATE_OUTPUTS: &[&str] = &["out/lib.ves", "out/lib.migrate.txt", "out/lib.vsys"];
+const MIGRATE_FILES: &[(&str, &[u8])] =
+    &[("in/lib.h", MIGRATE_HEADER), ("lib.a", MIGRATE_ARTIFACT)];
+
+const MIGRATE_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&[]),
+    args(&["--source"]),
+    args(&["--source", "x.h"]),
+    args(&["-o", "out"]),
+    args(&["--bogus"]),
+    args(&["--source", "x.h", "-o", "out", "--target", "riscv64"]),
+    args(&["--source", "x.h", "-o", "out", "--link", "weird"]),
+    args(&["--source", "missing.h", "-o", "out"]),
+    with_files(
+        &["--source", "in/lib.txt", "-o", "out"],
+        &[("in/lib.txt", b"x")],
+        &[],
+    ),
+    with_files(
+        &["--source", "in/lib.h", "-o", "out"],
+        MIGRATE_FILES,
+        MIGRATE_OUTPUTS,
+    ),
+    with_files(
+        &["--source", "in/lib.h", "-o", "out", "--artifact", "lib.a"],
+        MIGRATE_FILES,
+        MIGRATE_OUTPUTS,
+    ),
+    with_files(
+        &[
+            "--source",
+            "in/lib.h",
+            "-o",
+            "out",
+            "--artifact",
+            "lib.a",
+            "--library",
+            "Custom",
+            "--link",
+            "dynamic",
+            "--link-name",
+            "custom",
+            "--pkg-config",
+            "custom >= 1",
+            "--target",
+            "aarch64-apple-darwin",
+        ],
+        MIGRATE_FILES,
+        MIGRATE_OUTPUTS,
+    ),
+    with_files(
+        &[
+            "--source",
+            "in/lib.h",
+            "-o",
+            "out",
+            "--artifact",
+            "absent.a",
+        ],
+        MIGRATE_FILES,
+        MIGRATE_OUTPUTS,
+    ),
+    with_files(
+        &[
+            "--source",
+            "in/lib.h",
+            "-o",
+            "out",
+            "--artifact",
+            "lib.a",
+            "--link-name",
+            "-lt --evil",
+        ],
+        MIGRATE_FILES,
+        MIGRATE_OUTPUTS,
+    ),
+    with_files(
+        &[
+            "--source",
+            "in/lib.h",
+            "-o",
+            "out",
+            "--artifact",
+            "lib.a",
+            "--pkg-config",
+            "lib ^1.2.3",
+        ],
+        MIGRATE_FILES,
+        MIGRATE_OUTPUTS,
+    ),
+    with_files(
+        &[
+            "--source",
+            "in/lib.h",
+            "-o",
+            "out",
+            "--artifact",
+            "lib.a",
+            "--pkg-config",
+            "lib ~1.2",
+        ],
+        MIGRATE_FILES,
+        MIGRATE_OUTPUTS,
+    ),
+    with_files(
+        &[
+            "--source",
+            "in/lib.h",
+            "-o",
+            "out",
+            "--artifact",
+            "lib.a",
+            "--pkg-config",
+            "lib =1.2.99999999999",
+        ],
+        MIGRATE_FILES,
+        MIGRATE_OUTPUTS,
+    ),
+    with_files(
+        &[
+            "--source",
+            "in/bad name.h",
+            "-o",
+            "out",
+            "--artifact",
+            "lib.a",
+        ],
+        &[
+            ("in/bad name.h", MIGRATE_HEADER),
+            ("lib.a", MIGRATE_ARTIFACT),
+        ],
+        MIGRATE_OUTPUTS,
+    ),
+    with_files(
+        &[
+            "--source",
+            "in/lib.h",
+            "-o",
+            "out",
+            "--artifact",
+            "lib.a",
+            "--library",
+            "Two Words",
+        ],
+        MIGRATE_FILES,
+        MIGRATE_OUTPUTS,
+    ),
+];
+
+/// One case per C header under `tests/fixtures/migrate/`, each lifted with an
+/// artifact so the report, the declarations and the `.vsys` are all compared.
+fn migrate_generated() -> Vec<Case> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/migrate");
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n.ends_with(".h"))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    let mut cases = vec![];
+    for name in names {
+        let header: &'static [u8] =
+            Box::leak(fs::read(dir.join(&name)).unwrap().into_boxed_slice());
+        let stem = name.trim_end_matches(".h").to_string();
+        let input: &'static str = Box::leak(format!("in/{name}").into_boxed_str());
+        let outputs: &'static [&'static str] = Box::leak(Box::new([
+            &*Box::leak(format!("out/{stem}.ves").into_boxed_str()),
+            &*Box::leak(format!("out/{stem}.migrate.txt").into_boxed_str()),
+            &*Box::leak(format!("out/{stem}.vsys").into_boxed_str()),
+        ]));
+        let files: &'static [(&'static str, &'static [u8])] =
+            Box::leak(Box::new([(input, header), ("lib.a", MIGRATE_ARTIFACT)]));
+        let args: &'static [&'static str] = Box::leak(Box::new([
+            "--source",
+            input,
+            "-o",
+            "out",
+            "--artifact",
+            "lib.a",
+        ]));
+        cases.push(with_files(args, files, outputs));
+    }
+    cases
+}
+
 const TOOLS: &[Tool] = &[
+    Tool {
+        name: "migrate",
+        rust: None,
+        package: "vesper-tool-migrate",
+        cases: MIGRATE_CASES,
+        generated: migrate_generated,
+    },
     Tool {
         name: "publish",
         rust: None,
