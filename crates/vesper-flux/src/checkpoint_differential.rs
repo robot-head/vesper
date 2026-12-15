@@ -391,6 +391,77 @@ fn mutate(rng: &mut Rng, blob: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "manual ABBA timing in an optimized build"]
+fn spine_fold_abba() {
+    use std::{hint::black_box, time::Instant};
+    const EPOCHS: usize = 9;
+    const CASES: u64 = 128;
+    const REPEATS: usize = 256;
+    let mut rng = Rng(0);
+    let cases: Vec<_> = (0..CASES)
+        .map(|seed| {
+            let e = executor(seed, true);
+            (spines(&mut rng, &e), e, limits(&mut rng, 600))
+        })
+        .collect();
+    let mut sizes = Vec::new();
+    let mut run = |candidate: bool| {
+        let start = Instant::now();
+        for _ in 0..REPEATS {
+            for (sp, e, l) in black_box(&cases) {
+                black_box(if candidate {
+                    super::durable::fold_vesper(sp, e, *l, &mut sizes)
+                } else {
+                    super::durable::fold_reference(sp, e, *l)
+                });
+            }
+        }
+        start.elapsed().as_nanos()
+    };
+    run(false);
+    run(true);
+    let mut ratios = [0.0; EPOCHS];
+    for ratio in &mut ratios {
+        let a = run(false);
+        let b = run(true);
+        let b2 = run(true);
+        let a2 = run(false);
+        *ratio = (b + b2) as f64 / (a + a2) as f64;
+    }
+    ratios.sort_by(f64::total_cmp);
+    eprintln!(
+        "Fold selection Vesper/Rust median {:.3}, {ratios:?}",
+        ratios[EPOCHS / 2]
+    );
+}
+
+#[test]
+fn durable_spine_boundaries() {
+    use crate::port::binding::{dur_fold_node, dur_merge_tail};
+    let levels = super::durable::MAX_SPINE_LEVELS as u64;
+    assert!(dur_merge_tail(levels, 10, 5));
+    assert!(!dur_merge_tail(levels, 11, 5));
+    assert!(dur_merge_tail(levels + 1, 11, 5));
+    assert!(dur_merge_tail(levels, u64::MAX, u64::MAX));
+
+    // Two nodes with equal excess. The second has a larger batch.
+    let sizes = [2, 4, 2, 3, 3, 1, 4, 2, 5, 1];
+    assert_eq!(dur_fold_node(&sizes, 5, 12, 18), 0);
+    assert_eq!(dur_fold_node(&sizes, 5, 11, 18), 1);
+    assert_eq!(dur_fold_node(&sizes, 5, 12, 17), 1);
+    assert_eq!(dur_fold_node(&sizes, 4, 12, 18), 2);
+    assert_eq!(dur_fold_node(&sizes, 2, 12, 18), 1);
+    assert_eq!(dur_fold_node(&[1, 0, 1, 5], 2, 2, 2), 0);
+    assert_eq!(
+        dur_fold_node(&[u64::MAX, 1, 2, 1, 1], 2, 2, u64::MAX - 1),
+        1
+    );
+    for truncated in [&sizes[..2], &sizes[..4], &sizes[..9]] {
+        assert_eq!(dur_fold_node(truncated, 1, 1, 1), 0);
+    }
+}
+
+#[test]
 fn durable_codecs_match_the_rust_codecs() {
     use super::durable::{BatchRef, blob_id, decode_batch, decode_manifest, encode_manifest};
     use crate::Budget;
@@ -416,6 +487,22 @@ fn durable_codecs_match_the_rust_codecs() {
         // Manifests: encode under seeded limits and budgets, then decode
         // seeded mutations of the valid one.
         let sp = spines(&mut rng, &e);
+        let mut sizes = Vec::new();
+        for spine in &sp {
+            if let [.., older, newer] = spine.as_slice() {
+                assert_eq!(
+                    crate::port::binding::dur_merge_tail(
+                        spine.len() as u64,
+                        older.rows as u64,
+                        newer.rows as u64,
+                    ),
+                    spine.len() > super::durable::MAX_SPINE_LEVELS
+                        || older.rows
+                            <= newer.rows.saturating_mul(super::durable::COMPACTION_RATIO),
+                    "merge seed {seed}"
+                );
+            }
+        }
         let parent = (rng.below(2) == 0).then(|| blob_id(std::array::from_fn(|i| i as u8)));
         let mut valid = None;
         for round in 0..3 {
@@ -430,6 +517,11 @@ fn durable_codecs_match_the_rust_codecs() {
                 1 << 20
             };
             let (mut a, mut b) = (Budget { remaining: work }, Budget { remaining: work });
+            assert_eq!(
+                super::durable::fold_vesper(&sp, &e, l, &mut sizes),
+                super::durable::fold_reference(&sp, &e, l),
+                "fold seed {seed} round {round}"
+            );
             let port = encode_manifest(&e, &fingerprint, &sp, parent.as_ref(), l, &mut a);
             let refr =
                 reference::encode_manifest(&e, &fingerprint, &sp, parent.as_ref(), l, &mut b);
