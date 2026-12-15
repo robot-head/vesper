@@ -397,6 +397,38 @@ fn both_missing_declarations_are_reported_even_for_a_pure_expansion() {
 }
 
 #[test]
+fn literal_without_operations_still_checks_every_expansion_declaration() {
+    let mut h = host();
+    let tokens = expand_in_app(&mut h, "", &[], |_| Quotation::new().text("1")).unwrap();
+    let literal = h.resolve(tokens).unwrap();
+    let check = |p: &PolicySet| check_authority(h.session(), literal.clone(), &graph(), p);
+    let accepted = check(&policies(vec![])).unwrap();
+    assert!(accepted.audit.operations.is_empty());
+    let [stamp] = &accepted.audit.policies[..] else {
+        panic!("expected one declaration stamp");
+    };
+    let policy = Violation::MissingMacroPolicy {
+        expansion: stamp.expansion,
+        macro_def: DERIVE_MACRO,
+    };
+    let caller = Violation::MissingCeiling { package: APP };
+    let ceiling_only = PolicySet::new().ceiling(ceiling(APP, vec![]));
+    let policy_only = PolicySet::new().macro_policy(emits(DERIVE_MACRO, vec![]));
+    assert_eq!(
+        check(&ceiling_only).unwrap_err().violations,
+        std::slice::from_ref(&policy)
+    );
+    assert_eq!(
+        check(&policy_only).unwrap_err().violations,
+        std::slice::from_ref(&caller)
+    );
+    assert_eq!(
+        check(&PolicySet::new()).unwrap_err().violations,
+        [policy, caller]
+    );
+}
+
+#[test]
 fn spliced_caller_syntax_keeps_caller_origin() {
     // The caller's own `connect()` passes through the macro unchanged; it is
     // the caller's authority, not generated code.
