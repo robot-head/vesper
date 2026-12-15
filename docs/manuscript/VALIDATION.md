@@ -2,6 +2,34 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 native chapter replay and trampoline checks (#7802)
+
+**Owner review requested** for all manuscript changes. At `5b6196f2a`
+the full `aspect manuscript chapter-one` command with the five inputs
+below and `VESPER_AUDIT_REPORT` set to a fresh file passed in 39m02s.
+It reported 2,246 cited theorems. The 25 native report groups contained
+zero proof aliases and only `propext`, `Classical.choice` and `Quot.sound`.
+This run predates the merge of `9675c950a`, the new extractor operations,
+and the first-frame proofs. It does not certify the final tree.
+
+- `aspect ci tests logos-sweep` and `aspect acceptance test-fiber-images -- HOST_LIFECYCLE LIFECYCLE`
+  with `VESPER_FIBER_ARTIFACTS` set to the target directory passed on
+  the two Linux lifecycle images. The linked switch and start bytes
+  matched the runtime archives and assembled source on both architectures.
+  The hidden start and return symbols have local binding with LLD and
+  global binding with GNU ld in these images. Both return markers point
+  at the trap immediately following the call.
+- The x86-64 round-trip command below passed. Cross-compile with
+  `cargo +1.100.0 rustc --locked -p vesper-fiber-abi --target aarch64-unknown-linux-gnu --test round_trip --message-format=json -- -C link-arg=--sysroot=SYSROOT`
+  using the AArch64 GCC linker. Run the reported executable with
+  `qemu-aarch64 -L SYSROOT/usr/aarch64-linux-gnu EXECUTABLE --test-threads=1`.
+  Both targets passed 17 tests. The first cross-link omitted the explicit
+  sysroot and failed to resolve the target math libraries.
+- With the rebuilt CLI at `b7d5538eb` and Lean 4.35.0 configured,
+  `cargo +1.100.0 test --locked -p vesper-cli-tests --test verify_extract_cli -- lean_rotations_use_the_full_bit_pattern_and_modular_count --exact`
+  passed. This covers both optimization modes, large and negative counts,
+  signed operands, wrapping shifts and rejection of unsupported types.
+
 ## Chapter 1 Linux first switch (#7802)
 
 **Owner review requested** for the matrix and tracker. The first-frame

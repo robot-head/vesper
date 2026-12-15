@@ -306,3 +306,122 @@ theorem launch (s : CPU) (top : UInt64) (a : Args) (h : Placement s top) :
   all_goals grind
 
 end VesperProofs.FirstFrame.Arm
+
+namespace VesperProofs.FirstFrame.SysV
+open FiberSwitchX86
+
+-- Decode the supported MOVs in order. CALL pushes the next PC onto
+-- the stack. The inaccessible fall-through must be UD2.
+def moveContext : List UInt8 := [0x4c,0x89,0xe7]
+def moveArg : List UInt8 := [0x48,0x89,0xc6]
+def callEntry : List UInt8 := [0xff,0xd3]
+def invalid : List UInt8 := [0x0f,0x0b]
+def returnOffset := moveContext.length + moveArg.length + callEntry.length
+
+structure Invocation where
+  target : UInt64
+  context : UInt64
+  argument : UInt64
+  sp : Nat
+  memory : Memory
+
+def invoke (code : List UInt8) (s : Machine) : Option Invocation := do
+  guard (code.take moveContext.length == moveContext)
+  let rdi := s.saved.r12
+  let rest := code.drop moveContext.length
+  guard (rest.take moveArg.length == moveArg)
+  let rsi := s.rax
+  guard (rest.drop moveArg.length == callEntry ++ invalid)
+  let sp := s.rsp - wordBytes
+  let mem := put s.mem sp (splitWord (s.rip + UInt64.ofNat returnOffset))
+  return ⟨s.saved.rbx,rdi,rsi,sp,mem⟩
+
+theorem no_call (s : Machine) : invoke (moveContext ++ moveArg ++ invalid) s = none := rfl
+
+theorem enter (p : Platform) (s : Machine) (base top : Nat) (a : Args)
+    (h : Placement p s base top a)
+    (write : ∀ k, top - bytes ≤ k → k < top → p.writable k)
+    (entry : p.executable a.entry)
+    (fits : a.start.toNat + start_x86_code.length ≤ addressLimit) :
+    ∃ slots other out call, decode initial_stack_words = some (slots,other) ∧
+      execute switch_x86_code (install s top a slots) = some out ∧
+      invoke start_x86_code out = some call ∧
+      call.target = a.entry ∧ p.executable call.target ∧
+      call.context = a.context ∧ call.argument = s.rdx ∧
+      call.sp + wordBytes = out.rsp ∧ (call.sp + wordBytes) % stackAlign = 0 ∧
+      (∀ k, call.sp ≤ k → k < out.rsp → p.writable k) ∧
+      (call.memory call.sp).word.toNat = a.start.toNat + returnOffset ∧
+      ∀ k, k ≠ call.sp → call.memory k = out.mem k := by
+  obtain ⟨slots,other,out,layoutEq,ran,pc,sp,aligned,main,ctx,arg,_,_⟩ := launch p s base top a h
+  have room := h.room
+  rw [size_eq] at room
+  have enough : wordBytes ≤ frameBytes := by decide
+  have roomPush : wordBytes ≤ out.rsp := by omega
+  let next := out.rsp - wordBytes
+  let ret := out.rip + UInt64.ofNat returnOffset
+  let mem := put out.mem next (splitWord ret)
+  refine ⟨slots,other,out,⟨out.saved.rbx,out.saved.r12,out.rax,next,mem⟩,
+    layoutEq,ran,rfl,main,main.symm ▸ entry,ctx,arg, Nat.sub_add_cancel roomPush,?_,?_,?_,?_⟩
+  · exact (congrArg (· % stackAlign) (Nat.sub_add_cancel roomPush)).trans aligned
+  · intro k lo hi
+    change out.rsp - wordBytes ≤ k at lo
+    apply write
+    · rw [size_eq]
+      omega
+    · omega
+  · change (put out.mem next (splitWord ret) next).word.toNat = _
+    rw [put, ite_eq_left rfl, word_roundtrip]
+    have short : returnOffset < start_x86_code.length := by decide
+    have representable : (UInt64.ofNat returnOffset).toNat = returnOffset := by decide
+    unfold ret
+    rw [pc, UInt64.toNat_add, representable, Nat.mod_eq_of_lt]
+    change a.start.toNat + returnOffset < addressLimit
+    omega
+  · intro k ne
+    exact ite_eq_right ne
+
+end VesperProofs.FirstFrame.SysV
+
+namespace VesperProofs.FirstFrame.Arm
+open FiberSwitch
+
+def moveArg : UInt32 := 0xaa0003e1
+def moveContext : UInt32 := 0xaa1403e0
+def branchLink : UInt32 := 0xd63f0260
+def breakpoint : UInt32 := 0xd4200000
+def instructionBytes : Nat := 4
+def beforeReturn := [moveArg, moveContext, branchLink]
+def returnOffset := beforeReturn.length * instructionBytes
+
+def invoke (code : List UInt32) (s : CPU) : Option CPU := do
+  let [first,second,third,trap] := code | none
+  guard (first == moveArg)
+  let args := put s.x 1 (s.x 0)
+  guard (second == moveContext)
+  let ctx := put args 0 (args 20)
+  guard (third == branchLink && trap == breakpoint)
+  return {s with pc := ctx 19, x := put ctx 30 (s.pc + UInt64.ofNat returnOffset)}
+
+theorem swapped_moves (s : CPU) :
+    invoke [moveContext,moveArg,branchLink,breakpoint] s = none := rfl
+
+theorem enter (s : CPU) (top : UInt64) (a : Args) (h : Placement s top)
+    (fits : a.start.toNat + start_code.length * instructionBytes ≤ UInt64.size) :
+    ∃ other slots out call, decode initial_stack_words = some (other,slots) ∧
+      execute switch_code (install s top a slots) = some out ∧
+      invoke start_code out = some call ∧ call.pc = a.entry ∧
+      call.x 0 = a.context ∧ call.x 1 = s.x 2 ∧
+      call.sp = top ∧ call.sp.toNat % stackAlign = 0 ∧
+      (call.x 30).toNat = a.start.toNat + returnOffset ∧ call.mem = out.mem := by
+  obtain ⟨other,slots,out,layoutEq,ran,pc,sp,aligned,main,ctx,arg,_⟩ := launch s top a h
+  let regs := put (put (put out.x 1 (out.x 0)) 0 (out.x 20)) 30 (out.pc + UInt64.ofNat returnOffset)
+  refine ⟨other,slots,out,{out with pc := out.x 19, x := regs},
+    layoutEq,ran,rfl,main,ctx,arg,sp,aligned,?_,rfl⟩
+  change (out.pc + UInt64.ofNat returnOffset).toNat = _
+  have short : returnOffset < start_code.length * instructionBytes := by decide
+  have representable : (UInt64.ofNat returnOffset).toNat = returnOffset := by decide
+  rw [pc, UInt64.toNat_add, representable, Nat.mod_eq_of_lt]
+  change a.start.toNat + returnOffset < UInt64.size
+  omega
+
+end VesperProofs.FirstFrame.Arm
