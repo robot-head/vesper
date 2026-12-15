@@ -848,6 +848,69 @@ fn recorder_preserves_epoch_positions_and_sealed_bytes() {
 }
 
 #[test]
+#[ignore = "release ABBA timing"]
+fn abba_record_effect() {
+    use crate::port::vesper as v;
+    use crate::{FlightRecorder, RecorderConfig};
+    const PAYLOAD: [u8; 64] = [7; 64];
+    const EVENTS: u64 = 256;
+    const FIBER: u64 = 1;
+    const EFFECT: u16 = 1;
+    const OP: u16 = 0;
+    let config = RecorderConfig {
+        ring_bytes: 4096,
+        max_records: 32,
+        max_payload: PAYLOAD.len(),
+        snapshot_slots: 0,
+        snapshot_image_bytes: 0,
+    };
+    let mut reference = FlightRecorder::new(config).unwrap();
+    let mut native = native_recorder(config);
+    let mut baseline_time = 0;
+    let mut candidate_time = 0;
+    let mut baseline = || {
+        let mut position = 0;
+        for _ in 0..EVENTS {
+            baseline_time += 1;
+            position = reference
+                .record_effect(FIBER, baseline_time, EFFECT, OP, black_box(&PAYLOAD))
+                .unwrap();
+        }
+        position
+    };
+    let mut candidate = || {
+        let mut position = 0;
+        for _ in 0..EVENTS {
+            candidate_time += 1;
+            position = v::chrono_record_effect(
+                &mut native,
+                FIBER,
+                candidate_time,
+                EFFECT,
+                OP,
+                black_box(&PAYLOAD),
+            )
+            .unwrap();
+        }
+        position
+    };
+    assert_eq!(baseline(), candidate());
+    report(
+        "record_effect",
+        RunConfig {
+            epochs: 30,
+            warmup_epochs: 2,
+            operations_per_window: 8,
+            max_total_calls: 100_000,
+            max_elapsed_nanos: 600_000_000_000,
+            layout_seed: 1,
+        },
+        baseline,
+        candidate,
+    );
+}
+
+#[test]
 fn checkpoint_codec_matches_layout_and_exact_failures() {
     use checkpoint::{ActivationCheckpoint, CheckpointLimits, vesper};
     const CASES: usize = 1024;
