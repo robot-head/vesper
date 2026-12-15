@@ -9,7 +9,7 @@ use self::binary::{
 use self::module::{
     same, IMPORTS, TYPES, GLOBALS, FUNCTIONS, EXPORTS, START, CODE, FUNCTION, FUNCTION_IMPORT,
     MEMORY_IMPORT, MAX_TYPES, CONTINUATION, NULLABLE_REF_TYPE, REF, TAGS, ELEMENTS, DECLARATIVE,
-    EXCEPTION_TAG, FUNCTION_ELEMENT
+    EXCEPTION_TAG, FUNCTION_ELEMENT, MEMORY as MEMORY_SECTION, DATA, ACTIVE, MAX_SEGMENTS
 };
 use self::validate::{ON_LABEL};
 use self::ops::{
@@ -25,11 +25,11 @@ use self::wit::{
 };
 
 pub const UNSUPPORTED_WAT: u64 = 35;
-const MAX_DEPTH: u64 = 64;
+pub const MAX_DEPTH: u64 = 64;
 const MAX_BINDINGS: u64 = 256;
 pub const QUOTE: u8 = 34;
 const ESCAPE: u8 = 92;
-const NAME: u8 = 36;
+pub const NAME: u8 = 36;
 const LOWER_F: u8 = 102;
 const UPPER_F: u8 = 70;
 const HEX_MARKER: u8 = 120;
@@ -62,6 +62,7 @@ pub const WAT_RESULT: Str = "result";
 pub const WAT_CLOSE: Str = ")";
 const WAT_THEN: Str = "then";
 const WAT_ELSE: Str = "else";
+const WAT_DATA: Str = "data";
 pub const WAT_MEMORY: Str = "memory";
 const WAT_MUT: Str = "mut";
 const WAT_WRAP: Str = "i32.wrap_i64";
@@ -118,6 +119,38 @@ pub fn skip(in b: Slice[u8], inout c: Cursor) eff [Fail[u64]] {
     }
 }
 
+fn hex_digit(x: u8) -> u64 eff [Fail[u64]] {
+    if x >= ZERO && x <= NINE {
+        widen_u64(x -% ZERO)
+    } else if x >= LOWER_A && x <= LOWER_F {
+        RADIX +% widen_u64(x -% LOWER_A)
+    } else if x >= UPPER_A && x <= UPPER_F {
+        RADIX +% widen_u64(x -% UPPER_A)
+    } else {
+        Fail::raise(INVALID)
+    }
+}
+
+// Hexadecimal escapes in WAT data may represent arbitrary bytes. Resolve
+// them after validating the source as UTF-8, before encoding the byte count.
+fn quoted_byte(in b: Slice[u8], inout pos: u64) -> u8 eff [Fail[u64]] {
+    let ch = at(in b, pos);
+    require(ch >= SPACE);
+    pos = pos +% 1;
+    if ch != ESCAPE {
+        return ch;
+    }
+    let first = at(in b, pos);
+    pos = pos +% 1;
+    if first == QUOTE || first == ESCAPE {
+        return first;
+    }
+    let hi = hex_digit(first);
+    let lo = hex_digit(at(in b, pos));
+    pos = pos +% 1;
+    wrapping_u8(hi *% HEX +% lo)
+}
+
 pub fn take(in b: Slice[u8], inout c: Cursor) -> Cursor eff [Fail[u64]] {
     let pos = c.pos;
     require(pos < c.end);
@@ -125,12 +158,7 @@ pub fn take(in b: Slice[u8], inout c: Cursor) -> Cursor eff [Fail[u64]] {
     c.pos = c.pos +% 1;
     if x == QUOTE {
         while at(in b, c.pos) != QUOTE {
-            let ch = at(in b, c.pos);
-            require(ch >= SPACE);
-            if ch == ESCAPE {
-                return Fail::raise(UNSUPPORTED_WAT);
-            }
-            c.pos = c.pos +% 1;
+            let _ = quoted_byte(in b, inout c.pos);
         }
         c.pos = c.pos +% 1;
     } else if x != LPAREN && x != RPAREN {
@@ -201,15 +229,7 @@ fn number(in b: Slice[u8], range: Cursor, bits: u64, signed: bool) -> u64 eff [F
             digit = false;
             continue;
         }
-        let d = if x >= ZERO && x <= NINE {
-            widen_u64(x -% ZERO)
-        } else if x >= LOWER_A && x <= LOWER_F {
-            RADIX +% widen_u64(x -% LOWER_A)
-        } else if x >= UPPER_A && x <= UPPER_F {
-            RADIX +% widen_u64(x -% UPPER_A)
-        } else {
-            return Fail::raise(INVALID);
-        };
+        let d = hex_digit(x);
         require(d < radix && value <= (limit -% d) / radix);
         value = value *% radix +% d;
         digit = true;
@@ -853,6 +873,10 @@ struct Sections {
     imports: ChunkSeq[u8],
     imported: u64,
     memory_imported: bool,
+    memory: ChunkSeq[u8],
+    memory_count: u64,
+    data: ChunkSeq[u8],
+    data_count: u64,
     init: ChunkSeq[u8],
     function_types: ChunkSeq[u8],
     functions: u64,
@@ -913,9 +937,13 @@ fn declarations_segment(
 pub fn string(in b: Slice[u8], inout c: Cursor, inout dst: ChunkSeq[u8]) eff [Fail[u64]] {
     require(at(in b, c.pos) == QUOTE);
     let value = take(in b, inout c);
-    let start = value.pos +% 1;
+    let mut pos = value.pos +% 1;
     let end = value.end -% 1;
-    sized(inout dst, in b[start..end]);
+    let mut decoded = ChunkSeq::new[u8]();
+    while pos < end {
+        decoded.push(quoted_byte(in b, inout pos));
+    }
+    sized(inout dst, in decoded.as_slice());
 }
 
 fn import_field(
@@ -936,6 +964,8 @@ fn import_field(
     } else if head(in b, inout c, in WAT_MEMORY) {
         require(!s.memory_imported);
         s.memory_imported = true;
+        let _ = identifier(in b, inout c);
+        s.imports.push(MEMORY_IMPORT);
         memory_limits(in b, inout c, inout s.imports);
     } else {
         Fail::raise(UNSUPPORTED_WAT);
@@ -944,15 +974,48 @@ fn import_field(
 }
 
 fn memory_limits(in b: Slice[u8], inout c: Cursor, inout dst: ChunkSeq[u8]) eff [Fail[u64]] {
-    let _ = identifier(in b, inout c);
     let min = number(in b, take(in b, inout c), WORD_BITS, false);
-    dst.push(MEMORY_IMPORT);
     let maximum = at(in b, c.pos) != RPAREN;
     dst.push(if maximum { 1 } else { 0 });
     leb(inout dst, min, false);
     if maximum {
         leb(inout dst, number(in b, take(in b, inout c), WORD_BITS, false), false);
     }
+}
+
+fn defined_memory(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout s.{memory, memory_count, memory_imported, exports, exported}: Sections
+) eff [Fail[u64]] {
+    require(!s.memory_imported && s.memory_count == 0);
+    s.memory_count = 1;
+    let _ = identifier(in b, inout c);
+    while head(in b, inout c, in WAT_EXPORT) {
+        string(in b, inout c, inout s.exports);
+        s.exports.push(MEMORY_IMPORT);
+        leb(inout s.exports, 0, false);
+        s.exported = s.exported +% 1;
+        expect(in b, inout c, in WAT_CLOSE);
+    }
+    memory_limits(in b, inout c, inout s.memory)
+}
+
+fn data_field(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout s.{data, data_count}: Sections
+) eff [Fail[u64]] {
+    require(s.data_count < MAX_SEGMENTS);
+    require(head(in b, inout c, in WAT_I32_CONST));
+    let offset = number(in b, take(in b, inout c), WORD_BITS, true);
+    expect(in b, inout c, in WAT_CLOSE);
+    leb(inout s.data, ACTIVE, false);
+    s.data.push(CONST32);
+    leb(inout s.data, offset, true);
+    s.data.push(END);
+    string(in b, inout c, inout s.data);
+    s.data_count = s.data_count +% 1;
 }
 
 fn global(in b: Slice[u8], inout c: Cursor, inout init: ChunkSeq[u8]) eff [Fail[u64]] {
@@ -1090,6 +1153,10 @@ pub fn module_body(in b: Slice[u8], inout c: Cursor, ring: bool) -> ChunkSeq[u8]
         imports: ChunkSeq::new[u8](),
         imported: 0,
         memory_imported: false,
+        memory: ChunkSeq::new[u8](),
+        memory_count: 0,
+        data: ChunkSeq::new[u8](),
+        data_count: 0,
         init: ChunkSeq::new[u8](),
         function_types: ChunkSeq::new[u8](),
         functions: 0,
@@ -1115,7 +1182,13 @@ pub fn module_body(in b: Slice[u8], inout c: Cursor, ring: bool) -> ChunkSeq[u8]
             require(!defined);
             import_field(in b, inout c, in space, inout s);
         } else if named(in b, field, in WAT_MEMORY) {
-            return Fail::raise(LINK_ERROR);
+            if ring {
+                return Fail::raise(LINK_ERROR);
+            }
+            defined = true;
+            defined_memory(in b, inout c, inout s);
+        } else if !ring && named(in b, field, in WAT_DATA) {
+            data_field(in b, inout c, inout s);
         } else if named(in b, field, in WAT_GLOBAL) {
             defined = true;
             global(in b, inout c, inout s.init);
@@ -1156,6 +1229,7 @@ pub fn module_body(in b: Slice[u8], inout c: Cursor, ring: bool) -> ChunkSeq[u8]
         section(inout dst, IMPORTS, count, in s.imports.as_slice());
     }
     section(inout dst, FUNCTIONS, s.functions, in s.function_types.as_slice());
+    section(inout dst, MEMORY_SECTION, s.memory_count, in s.memory.as_slice());
     section(inout dst, TAGS, space.tags.len(), in s.tags.as_slice());
     section(inout dst, GLOBALS, space.globals.len(), in s.init.as_slice());
     section(inout dst, EXPORTS, s.exported, in s.exports.as_slice());
@@ -1167,6 +1241,7 @@ pub fn module_body(in b: Slice[u8], inout c: Cursor, ring: bool) -> ChunkSeq[u8]
     }
     section(inout dst, ELEMENTS, s.segments, in s.entries.as_slice());
     section(inout dst, CODE, s.functions, in s.code.as_slice());
+    section(inout dst, DATA, s.data_count, in s.data.as_slice());
     require(dst.len() <= MAX_BINARY);
     dst
 }

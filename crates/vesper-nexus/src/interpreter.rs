@@ -127,7 +127,8 @@
 //! `PluginCall::deadline` to disable the epoch limit.
 //! It returns the event count. A short trace buffer yields `BOUNDS`.
 //!
-//! `wasm_kv` takes the plugin-kv binary component, either `run` or
+//! The plugin-kv and handles worlds accept binary or UTF-8 component text.
+//! `wasm_kv` takes the plugin-kv component, either `run` or
 //! `set-level`, a single argument, call fuel, the host's low and high
 //! floor results, and a buffer for UTF-8 messages. Each call instantiates
 //! a fresh one-page memory. A successful call can return a WIT error
