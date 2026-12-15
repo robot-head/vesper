@@ -1223,6 +1223,68 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn nested_slice_loans_respect_call_boundaries_and_shared_reads() {
+    const STEM: &str = "nested-loan-conflict";
+    const CALL: &str = "CALL";
+    const SOURCE: &str = r#"
+fn get(in item: ChunkSeq[u64]) -> u64 {
+    item.try_get(0).unwrap_or(0)
+}
+fn add(inout a: ChunkSeq[u64], n: u64) -> u64 {
+    let _ = a.try_set(0, n +% 2);
+    a.try_get(0).unwrap_or(0)
+}
+fn patch(inout a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> u64 {
+    let _ = a.try_set(0, 40);
+    a.try_get(0).unwrap_or(0) +% b.try_get(0).unwrap_or(0)
+}
+fn pair(in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> u64 {
+    get(in a) +% get(in b) +% 38
+}
+fn run() -> u64 eff [Fail[RuntimeError]] {
+    let mut s = ChunkSeq::new[ChunkSeq[u64]]();
+    let mut xs = ChunkSeq::new[u64]();
+    xs.push(40);
+    s.push(sink xs);
+    let mut ys = ChunkSeq::new[u64]();
+    ys.push(2);
+    s.push(sink ys);
+    CALL
+}
+pub fn main() -> u64 {
+    handle Fail[RuntimeError] in { run() } with {
+        return value => value,
+        raise(err, _) => 0,
+    }
+}
+"#;
+    with_large_stack(|| {
+        let reversed = SOURCE.replace(
+            "inout a: ChunkSeq[u64], in b: ChunkSeq[u64]",
+            "in b: ChunkSeq[u64], inout a: ChunkSeq[u64]",
+        );
+        for src in [
+            SOURCE.replace(CALL, "patch(inout s[1], in s[1])"),
+            SOURCE.replace(CALL, "add(inout s[1], patch(inout s[0], in s[0]))"),
+            SOURCE.replace(CALL, "add(inout s[0], patch(inout s[0], in s[1]))"),
+            reversed.replace(CALL, "patch(in s[1], inout s[1])"),
+        ] {
+            let error = build(STEM, &manifest(STEM, &[], &[]), &src).unwrap_err();
+            assert!(error.contains(LOAN_CONFLICT), "{src}: {error}");
+        }
+        for src in [
+            SOURCE.replace(CALL, "patch(inout s[0], in s[1])"),
+            SOURCE.replace(CALL, "pair(in s[1], in s[1])"),
+            SOURCE.replace(CALL, "add(inout s[0], get(in s[0]))"),
+            reversed.replace(CALL, "patch(in s[1], inout s[0])"),
+        ] {
+            let component = build_std(STEM, &[], &src);
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK, "{src}");
+        }
+    });
+}
+
+#[test]
 fn dynamic_slice_order_stays_in_the_proving_branch() {
     const SOURCE: &str = r#"
 fn fill(inout low: Slice[u64], inout high: Slice[u64]) {

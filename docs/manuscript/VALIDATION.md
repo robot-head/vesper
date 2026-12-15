@@ -2,6 +2,84 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 argument conflict scan and audit storage (#7802)
+
+**Owner review requested** for the Typst evidence rows, gap tracker and
+this validation record.
+
+At `87e3d3b89` the full chapter audit passed with 686 theorems, and the
+bootstrap check passed with 540. Both executed the linked allocator
+on native x86-64 and QEMU AArch64. The commands below use the same
+environment as the preceding Stage 2 checks.
+
+The focused loan audit replayed 75 claims over 1,269 declarations with
+only `propext`, `Quot.sound` and `Classical.choice`. Changing the exclusive
+access test from disjunction to conjunction invalidated
+`emitted_loan_conflict`. The scanner finds the first conflict among
+the loans registered for a call. The proof still needs the supplied
+access paths, slot bounds, layouts and trace coverage.
+
+The CLI can now publish the private audit snapshot's module bytes
+through the v1 certificate store. An isolated Wasm probe exercised
+first publication, repeat lookup and rejection of missing or changed
+objects and changed derivations. This checks the store in isolation.
+Native compilation and repeated end-to-end kernel verification with
+`--olean-store` remain pending after a build received SIGKILL.
+
+```text
+env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- tail_arena stage2_modal dynamic_slice_order_stays_in_the_proving_branch nested_slice_loans chapter_one_wal_exits_preserve_ownership nested_projections_through_an_inferred_callback scoped_slice_access_preserves_sibling_and_frame_bytes --test-threads 2
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
+aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
+```
+
+All 16 guest tests passed. Seven CLI extraction controls passed with
+the initial composed CLI (`35d7218372de74708ee6e63a9354f86fe3efcd8b64e9afc550f38215b30c1b05`).
+The same seven passed after switching certificate emptiness checks
+to `is_empty` and rebuilding the CLI
+(`ef1fbf98d8300502a07d0fc1195ff1e8dc1a59bbd51e8adeb7afa39aa36d405b`).
+Formatting, Clippy, package sync, automation policy and manuscript tests
+passed. All 76 Stage 2 lint invocations returned success, including 71
+partial reports with 1,731 warnings in total. The seven newly covered
+files had the same warning counts before and after the changes. The
+bootstrap check for `6d7f056d5` also passed with 567 theorems.
+
+## Chapter 1 interner text and operator checks (#7802)
+
+**Owner review requested** for both interner rows in the Typst evidence
+matrix, the gap 10 tracker and this record.
+
+A scratch Stage 2 compiler exposed `String.as_bytes()` to Lean as the
+UTF-8 data array of the checked receiver. The read-only conversion
+requires a resolved built-in method on an owned string and no arguments.
+A same-named user method kept its own body. Wrong arity, `String.len()`
+and `String.clear()` remained rejected. Isolated Lean checks covered
+arbitrary byte indices and storage lengths, including a multibyte
+character, empty input, the end boundary and the maximal 64-bit index.
+
+The optimized and unoptimized `lean` outputs matched, as did both
+`lean-report` outputs. The report and block controls passed. Lean 4.35.0
+compiled the combined extraction with the prior dynamic allocator
+symbols. The six new claims passed direct kernel replay over 5,482
+declarations using only `propext`, `Classical.choice` and `Quot.sound`.
+Changing the selector's emitted text operand to the empty string broke
+`interner_request_exact`. The analogous installation mutation reached
+Lean's heartbeat limit, so it gives no semantic counterexample.
+
+The updated checked-source specialization probe returned 0 under
+Wasmtime. `aspect manuscript test` passed, and the Typst metadata
+query returned all six new claims. To repeat the durable controls with
+the rebuilt CLI and compiler, run the following and the integrated
+`aspect manuscript chapter-one` command below.
+
+```text
+env VESPER_CLI_WASM=CLI.wasm WASMTIME_BIN=WASMTIME cargo +1.100.0 test -p vesper-cli-tests --test verify_extract_cli string_bytes_only_converts_the_resolved_read_only_method -- --exact
+cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io tail_arena_checked_source_specialization_preserves_both_observables -- --exact
+```
+
+The proofs require actual offsets whose UTF-8 slices decode to the
+operators whenever selection succeeds. They do not show that interning
+or hash lookup finds every valid operator, or establish inferred types.
+
 ## Chapter 1 loan registration and module scan (#7802)
 
 **Owner review requested** for these changes and the Typst evidence rows.
