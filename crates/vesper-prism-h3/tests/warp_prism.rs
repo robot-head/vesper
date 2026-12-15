@@ -932,6 +932,9 @@ fn vesper_endpoint_lossy_service_and_close_match_warp() {
     let mut expected = legacy.responses(&service, REQUESTS, POLLS);
     expected.sort_by_key(|r| r.stream_id);
     let mut net = endpoint::Pair::new(Cipher::Aes128Gcm);
+    const UPDATE_EVERY: u64 = 16;
+    net.client.set_key_update_interval(UPDATE_EVERY);
+    net.server.set_key_update_interval(UPDATE_EVERY);
     let mut client = ClientConnection::new(H3Config::default());
     let mut server = ServerConnection::new(H3Config::default());
     let mut sent = false;
@@ -969,6 +972,9 @@ fn vesper_endpoint_lossy_service_and_close_match_warp() {
         }
     }
     assert!(loss > 0);
+    for ep in [&net.client, &net.server] {
+        assert!(ep.send_generation() > 1 && ep.recv_generation() > 1);
+    }
     assert_eq!(received.len(), expected.len());
     assert!(server.error().is_none() && client.error().is_none());
     received.sort_by_key(|r| r.stream_id);
@@ -1083,4 +1089,65 @@ fn vesper_endpoint_bbr_arms_the_next_datagram_deadline() {
         net.step();
     }
     assert_eq!(net.client.bbr(net.now).unwrap().inflight, 0);
+}
+
+#[cfg(feature = "vesper-endpoint")]
+#[test]
+fn vesper_endpoint_retires_the_previous_receive_key_on_time() {
+    use vesper_prism_h3::endpoint::{
+        Cipher, ScheduledTransport,
+        binding::ScheduledReceiveError::vesper__warp_2crypto__WcErr as Crypto,
+        binding::vesper__warp_2crypto__WcErr::KeyRetired,
+    };
+    const SETTLE_STEPS: u64 = 50;
+    let mut net = endpoint::Pair::new(Cipher::ChaCha20Poly1305);
+    net.client.send_datagram(b"prime").unwrap();
+    for _ in 0..SETTLE_STEPS {
+        net.step();
+    }
+    assert_eq!(
+        net.server.recv_datagram().as_deref(),
+        Some(b"prime".as_slice())
+    );
+    assert!(net.client.key_update_permitted());
+    let now = net.now;
+    let packet = |client: &mut ScheduledTransport, data: &[u8]| {
+        client.send_datagram(data).unwrap();
+        let mut packet = [0; endpoint::MTU];
+        let n = client.send(now, &mut packet).unwrap();
+        assert_ne!(n, 0);
+        packet[..n].to_vec()
+    };
+    let mut early = packet(&mut net.client, b"within");
+    let mut late = packet(&mut net.client, b"outside");
+    net.client.initiate_key_update().unwrap();
+    assert!(!net.client.key_update_permitted());
+    assert!(net.client.initiate_key_update().is_err());
+    let mut next = packet(&mut net.client, b"current");
+    net.server.receive(&mut next, now).unwrap();
+    assert_eq!(net.server.recv_generation(), 1);
+    assert_eq!(net.server.send_generation(), 1);
+    net.server.receive(&mut early, now).unwrap();
+    assert_eq!(
+        net.server.recv_datagram().as_deref(),
+        Some(b"current".as_slice())
+    );
+    assert_eq!(
+        net.server.recv_datagram().as_deref(),
+        Some(b"within".as_slice())
+    );
+    for _ in 0..SETTLE_STEPS {
+        net.step();
+    }
+    let retire = now + endpoint::wire::config().retire_window_ns;
+    assert_eq!(net.server.deadline(), retire);
+    net.server.timeout(retire).unwrap();
+    assert!(net.server.deadline() > retire);
+    assert!(matches!(
+        net.server.receive(&mut late, retire),
+        Err(Crypto(KeyRetired))
+    ));
+    assert!(net.server.recv_datagram().is_none());
+    assert_eq!(net.client.recv_generation(), 1);
+    assert!(net.client.key_update_permitted());
 }

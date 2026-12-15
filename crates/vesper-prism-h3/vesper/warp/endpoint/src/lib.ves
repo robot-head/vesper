@@ -42,7 +42,7 @@ use @vesper/warp-tls::wire::WireError;
 use @vesper/warp-tls::receive::ReceiveError;
 use @vesper/warp-tls::BufferError;
 use @vesper/warp::RecvErr;
-use @vesper/warp-tls::update::{OneRtt, close};
+use @vesper/warp-tls::update::{OneRtt, close, initiate, permitted, retire};
 use @vesper/warp-tls::params::{TransportParameterError, params_decode};
 use @vesper/warp-tls::delivery::BbrStats;
 use @vesper/warp-tls::recovery::{RecoveryError, recovery_stats, recovery_inherit};
@@ -87,6 +87,8 @@ pub copy enum CloseReason {
     StatelessReset
 }
 
+// Match Warp's default packet budget for each 1-RTT send key.
+const KEY_UPDATE_INTERVAL: u64 = 4194304;
 const NS_PER_MS: u64 = 1000000;
 
 pub copy struct EndpointConfig {
@@ -105,6 +107,7 @@ pub struct Endpoint {
     route: Route,
     io: PacketIo,
     keys: OneRtt,
+    update_interval: u64,
     streams: WarpTransport,
     now_ns: u64,
     datagram: ChunkSeq[u8],
@@ -171,6 +174,7 @@ pub fn endpoint_attach(
     let route = initial_route(in state, in local, ORIGINAL_PATH);
     let keys = quic_tls_one_rtt(inout state, config.key_id, config.retire_window_ns);
     Endpoint {
+        update_interval: KEY_UPDATE_INTERVAL,
         token_issued: false,
         reason: CloseReason::Active,
         confirmed: state.phase == Phase::Confirmed,
@@ -194,6 +198,27 @@ pub fn endpoint_ready(in e: Endpoint) -> bool {
     e.confirmed
         && e.streams.closed == Option::None
         && e.io.path.life.phase == ConnectionPhase::Connected
+}
+
+pub fn endpoint_set_key_interval(inout e.{update_interval}: Endpoint, packets: u64) {
+    e.update_interval = packets;
+}
+
+pub fn endpoint_generation(in e: Endpoint, receive: bool) -> u64 {
+    if receive {
+        e.keys.state.recv_generation
+    } else {
+        e.keys.sealer.generation
+    }
+}
+
+pub fn endpoint_update_allowed(in e: Endpoint) -> bool {
+    permitted(in e.keys, endpoint_ready(in e))
+}
+
+pub fn endpoint_update_keys(inout e: Endpoint) eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr]] {
+    let ready = endpoint_ready(in e);
+    initiate(inout e.keys, ready);
 }
 
 pub fn endpoint_receive(
@@ -345,11 +370,20 @@ pub fn endpoint_bbr(in e: Endpoint, now_ns: u64) -> Option[BbrStats] {
 }
 
 pub fn endpoint_deadline(in e: Endpoint) -> u64 {
-    min64(packet_deadline(in e.io), route_deadline(in e.route, in e.io.path))
+    let next = min64(packet_deadline(in e.io), route_deadline(in e.route, in e.io.path));
+    if e.keys.state.has_previous && e.io.path.life.phase == ConnectionPhase::Connected {
+        min64(next, e.keys.state.previous_deadline)
+    } else {
+        next
+    }
 }
 
-pub fn endpoint_timeout(inout e: Endpoint, now_ns: u64) -> TimeoutOut eff [Fail[RecoveryError]] {
+pub fn endpoint_timeout(
+    inout e: Endpoint,
+    now_ns: u64
+) -> TimeoutOut eff [Ffi[Crypto], Fail[RecoveryError]] {
     e.now_ns = now_ns;
+    retire(inout e.keys, now_ns);
     packet_timeout(inout e.io, inout e.keys, now_ns)
 }
 
@@ -397,6 +431,11 @@ pub fn endpoint_send_to(
     Fail[RouteError]
 ] {
     e.now_ns = now_ns;
+    // A peer-initiated update also resets the sealer's per-key count.
+    // The current generation must have been acknowledged before rotating.
+    if e.keys.sealer.issued_this_key >= e.update_interval && endpoint_update_allowed(in e) {
+        endpoint_update_keys(inout e);
+    }
     if e.confirmed {
         let probe = route_poll(inout e.route, inout e.io.path, inout e.keys, now_ns, inout dst);
         e.io.destination = route_destination(in e.route);
@@ -858,7 +897,7 @@ pub fn scheduled_timeout(
     inout c: Channel,
     inout e: Endpoint,
     now_ns: u64
-) -> TimeoutOut eff [Fail[RecoveryError]] {
+) -> TimeoutOut eff [Ffi[Crypto], Fail[RecoveryError]] {
     if e.io.path.life.phase == ConnectionPhase::Connected
         && channel_deadline(in c) < endpoint_deadline(in e)
     {

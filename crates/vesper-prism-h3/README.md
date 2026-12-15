@@ -157,6 +157,15 @@ the window, flight, rate, RTT and next departure. After a zero-length
 send, include `deadline` in the poll timeout to wake for queued traffic.
 The default remains NewReno.
 
+The endpoint starts a 1-RTT key update after 2²² packets under one
+send key, once the handshake is confirmed and a packet under the current
+key has been acknowledged. Use `set_key_update_interval` to change the
+packet count. For an explicit update, check `key_update_permitted` and
+call `initiate_key_update`. Both local and peer updates reset the count.
+The endpoint reports `send_generation` and `recv_generation`. It accepts
+reordered packets under the previous receive key for `retire_window_ns`
+and includes key retirement in `deadline()`.
+
 Each stream may stage up to one packet of application bytes. A blocked
 write returns zero so the application can drain and retry. Priorities
 apply to staged bytes, including changes made after writing. Within

@@ -338,6 +338,28 @@ impl<S> VesperTransport<S> {
         binding::endpoint_phase(&self.state)
     }
 
+    /// Set the number of packets to protect with each send key before
+    /// requesting an update, subject to confirmation and acknowledgment.
+    pub fn set_key_update_interval(&mut self, packets: u64) {
+        binding::endpoint_set_key_interval(&mut self.state, packets)
+    }
+
+    pub fn key_update_permitted(&self) -> bool {
+        binding::endpoint_update_allowed(&self.state)
+    }
+
+    pub fn initiate_key_update(&mut self) -> Result<(), binding::EndpointUpdateKeysError> {
+        binding::endpoint_update_keys(&mut self.state)
+    }
+
+    pub fn send_generation(&self) -> u64 {
+        binding::endpoint_generation(&self.state, false)
+    }
+
+    pub fn recv_generation(&self) -> u64 {
+        binding::endpoint_generation(&self.state, true)
+    }
+
     /// The active application's BBRv3 model and launch schedule, when enabled.
     pub fn bbr(&self, now_ns: u64) -> Option<BbrStats> {
         binding::endpoint_bbr(&self.state, now_ns).into()
