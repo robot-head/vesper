@@ -8,6 +8,8 @@ use self::flat::{
     read, follow, scalar, target, vector
 };
 use self::schema::{Column, Layout, Type, empty, dictionary, schema};
+use self::plan::otap_schema;
+use self::columns::{Dictionaries, dictionaries, assemble};
 use @vesper/beacon-arrow::ipc::{message, write_framed, framed_len, write_eos};
 use @vesper/beacon-arrow::ipc_read::{
     parse_ipc_message_prefix, check_buffer_desc, check_field_node, compressed_buf_len
@@ -21,12 +23,12 @@ const PREFIX: u64 = 8;
 const ALIGNMENT: u64 = 8;
 const V5: u64 = 4;
 const SCHEMA: u64 = 1;
-const DICTIONARY: u64 = 2;
-const RECORD: u64 = 3;
+pub const DICTIONARY: u64 = 2;
+pub const RECORD: u64 = 3;
 const EOS: u64 = 2;
 const ZSTD: u64 = 1;
-const MAX_BODY: u64 = 67108864;
-const MAX_ROWS: u64 = 1048576;
+pub const MAX_BODY: u64 = 67108864;
+pub const MAX_ROWS: u64 = 1048576;
 const MAX_BUFFERS: u64 = 192;
 const INITIAL_CAPACITY: u64 = 256;
 const BITS: u64 = 8;
@@ -47,6 +49,27 @@ pub struct Stream {
     ranges: ChunkSeq[u64],
     values: ChunkSeq[u8],
     wire: ChunkSeq[u8]
+}
+
+// Start with an OTAP payload type and ID policy, without a peer schema.
+// Reuse the receive path to validate and install the generated layout.
+pub fn stream_schema(inout s: Stream, payload: u64, plain: bool) -> bool {
+    if s.started || s.failed || s.ended {
+        return false;
+    }
+    let mut fb = fb_new(INITIAL_CAPACITY);
+    if !otap_schema(inout fb, payload, plain) {
+        return false;
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    let ok = handle Fail[Error] in {
+        emit(in fb, in "".as_bytes(), inout bytes);
+        true
+    } with {
+        return x => x,
+        raise(_e, _k) => false,
+    };
+    ok && stream_next(inout s, in bytes.as_slice()) == bytes.len()
 }
 
 pub fn stream_new() -> Stream {
@@ -109,7 +132,7 @@ fn range(in pairs: Slice[u64], index: u64) -> Range eff [Fail[Error]] {
     Range { start: pairs.try_get(at).unwrap_or(0), len: pairs.try_get(at +% 1).unwrap_or(0) }
 }
 
-fn bitmap(rows: u64) -> u64 {
+pub fn bitmap(rows: u64) -> u64 {
     (rows +% (BITS -% 1)) / BITS
 }
 
@@ -434,7 +457,63 @@ fn encode(
     emit(in fb, in body.as_slice(), inout s.wire);
 }
 
-// Begin the writer by feeding the shared schema once to stream_next.
+// A writer owns one payload kind. A dictionary rollover starts a new
+// schema ID. Never send a failed batch or reuse a failed writer.
+pub struct Writer {
+    payload: u64,
+    plain: bool,
+    compressed: bool,
+    cap: u64,
+    generation: u64,
+    failed: bool,
+    stream: Stream,
+    dictionaries: Dictionaries,
+    wire: ChunkSeq[u8]
+}
+
+pub fn writer_new(payload: u64, plain: bool, compressed: bool, cap: u64) -> Writer {
+    Writer {
+        payload,
+        plain,
+        compressed,
+        cap,
+        generation: 0,
+        failed: false,
+        stream: stream_new(),
+        dictionaries: dictionaries(),
+        wire: ChunkSeq::new[u8]()
+    }
+}
+
+// One byte length per scalar or list in column-major order, -1 for
+// null. Fixed-width numbers and list elements are little-endian, IDs
+// are raw bytes. Struct parents take no entries. The first write emits
+// the schema and initial dictionaries and later writes emit only deltas.
+pub fn writer_batch(
+    inout w: Writer,
+    rows: u64,
+    in lengths: Slice[i64],
+    in bytes: Slice[u8]
+) -> bool {
+    if w.failed {
+        return false;
+    }
+    w.wire.clear();
+    let ok = handle Fail[Error] in {
+        assemble(inout w, rows, in lengths, in bytes);
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    w.failed = !ok;
+    if !ok {
+        w.wire.clear();
+    }
+    ok
+}
+
+// Begin the writer with stream_schema or feed a peer schema to stream_next.
 // Each node is a (length, null_count) pair. Each range names a buffer
 // in the caller's unpadded column data by (offset, length).
 pub fn stream_encode(
