@@ -119,6 +119,13 @@ const WIDE_INDEX: u8 = 4;
 const RING_MODULE: Str = "nexus";
 const RING_MEMORY: Str = "ring";
 
+// A core instantiation argument exposes only the exports of the
+// instance passed under that name. Each range indexes the flat link list.
+pub copy struct Scope {
+    name: Cursor,
+    exports: Cursor
+}
+
 pub copy struct Link {
     name: Cursor,
     kind: u64
@@ -1180,6 +1187,24 @@ fn find(in bytes: Slice[u8], in links: Slice[Link], field: Cursor) -> u64 eff [F
     Fail::raise(LINK_ERROR)
 }
 
+fn scoped(
+    in bytes: Slice[u8],
+    in links: Slice[Link],
+    in scopes: Slice[Scope],
+    module: Cursor,
+    field: Cursor
+) -> u64 eff [Fail[u64]] {
+    for i in 0..scopes.len() {
+        if let Option::Some(scope) = scopes.try_get(i) {
+            if same(in bytes, scope.name, module) {
+                let r = scope.exports;
+                return find(in bytes, in links[r.pos..r.end], field);
+            }
+        }
+    }
+    Fail::raise(LINK_ERROR)
+}
+
 fn resolve(
     in bytes: Slice[u8],
     module: Cursor,
@@ -1344,6 +1369,18 @@ pub fn read_module(
     namespace: Cursor,
     in links: Slice[Link]
 ) -> Module eff [Fail[u64]] {
+    let scopes = ChunkSeq::new[Scope]();
+    read_scoped(in bytes, range, memory_size, namespace, in links, in scopes.as_slice())
+}
+
+pub fn read_scoped(
+    in bytes: Slice[u8],
+    range: Cursor,
+    memory_size: u64,
+    namespace: Cursor,
+    in links: Slice[Link],
+    in scopes: Slice[Scope]
+) -> Module eff [Fail[u64]] {
     let empty = ChunkSeq::new[Function]();
     let globals = ChunkSeq::new[Global]();
     let types = ChunkSeq::new[Signature]();
@@ -1356,6 +1393,7 @@ pub fn read_module(
         memory_size,
         namespace,
         in links,
+        in scopes,
         in empty.as_slice(),
         in storage,
         in globals.as_slice(),
@@ -1498,6 +1536,7 @@ pub fn read_linked(
     memory_size: u64,
     namespace: Cursor,
     in links: Slice[Link],
+    in scopes: Slice[Scope],
     in provider: Slice[Function],
     in storage: StorageExports,
     in provider_globals: Slice[Global],
@@ -1606,7 +1645,10 @@ pub fn read_linked(
                         functions.push(Function { signature: t, base: 0, count: 0, body: empty });
                         continue;
                     }
-                    if !storage.attaching && !same(in bytes, module, namespace) {
+                    if scopes.len() < 1
+                        && !storage.attaching
+                        && !same(in bytes, module, namespace)
+                    {
                         if let Option::Some(extra) = secondary {
                             if !same(in bytes, module, extra.namespace) {
                                 return Fail::raise(LINK_ERROR);
@@ -1626,15 +1668,11 @@ pub fn read_linked(
                         }
                         return Fail::raise(LINK_ERROR);
                     }
-                    let symbol = resolve(
-                        in bytes,
-                        module,
-                        namespace,
-                        field,
-                        kind,
-                        in links,
-                        in storage
-                    );
+                    let symbol = if scopes.len() > 0 {
+                        scoped(in bytes, in links, in scopes, module, field)
+                    } else {
+                        resolve(in bytes, module, namespace, field, kind, in links, in storage)
+                    };
                     if provider.len() > 0 {
                         functions.push(import_function(
                             in provider,
@@ -1789,6 +1827,10 @@ pub fn read_linked(
                         true
                     } else if provider.len() > 0 {
                         false
+                    } else if scopes.len() > 0 {
+                        shared_memory = scoped(in bytes, in links, in scopes, module, field)
+                            == SHARED_MEMORY;
+                        shared_memory
                     } else if shared_memory {
                         find(in bytes, in links, field) == SHARED_MEMORY
                     } else {
