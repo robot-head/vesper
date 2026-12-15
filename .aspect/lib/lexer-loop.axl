@@ -8,8 +8,50 @@ _PUSH = "push_scanned"
 _MUTATORS = ["intern", "intern_new", "slot_insert", "slots_grow"]
 _SYMBOL_FIELDS = ["slots", "slot_shift", "sym_start", "sym_end", "sym_hash"]
 _MUTABLE = "Inout"
-_PURE_OPS = ["Constant", "Tuple", "Binary", "Unary", "Index", "Data"]
-_SEQ_WRITES = ["Push", "TrySet", "Clear", "Resize", "Extend"]
+
+_OP_CONSTANT = "Constant"
+_OP_TUPLE = "Tuple"
+_OP_BINARY = "Binary"
+_OP_UNARY = "Unary"
+_OP_INDEX = "Index"
+_OP_DATA = "Data"
+_OP_UNIT = "Unit"
+_OP_LOOP = "Loop"
+_OP_CALL = "Call"
+_OP_EXIT = "Exit"
+_OP_BIND = "Bind"
+_OP_READ = "Read"
+_OP_WRITE = "Write"
+_OP_SEQ = "Seq"
+
+_TERM_JUMP = "Jump"
+_TERM_BRANCH = "Branch"
+_TERM_RETURN = "Return"
+
+_SEQ_PUSH = "Push"
+_SEQ_TRY_SET = "TrySet"
+_SEQ_CLEAR = "Clear"
+_SEQ_RESIZE = "Resize"
+_SEQ_EXTEND = "Extend"
+_SEQ_LEN = "Len"
+_SEQ_NEW = "New"
+_SEQ_WITH_CAPACITY = "WithCapacity"
+_SEQ_AS_SLICE = "AsSlice"
+_SEQ_SLICE_LEN = "SliceLen"
+
+_LITERAL_INT = "Int"
+_LITERAL_BOOL = "Bool"
+_LITERAL_STRING = "String"
+
+_EFFECT_BIND = "bind"
+_EFFECT_SET = "set"
+
+_BUILTIN_STR = "Str"
+_BUILTIN_AS_BYTES = "AsBytes"
+
+_NULLARY_OPS = [_OP_UNIT, _OP_LOOP]
+_PURE_OPS = [_OP_CONSTANT, _OP_TUPLE, _OP_BINARY, _OP_UNARY, _OP_INDEX, _OP_DATA]
+_SEQ_WRITES = [_SEQ_PUSH, _SEQ_TRY_SET, _SEQ_CLEAR, _SEQ_RESIZE, _SEQ_EXTEND]
 _ENTRY = 0
 _END = -1
 _WORD_BYTES = "8"
@@ -25,7 +67,7 @@ def _check(ok, message):
 def _operation(item):
     op = item["op"]
     if type(op) == "string":
-        _check(op in ["Unit", "Loop"], op)
+        _check(op in _NULLARY_OPS, op)
         return op, None
     _check(len(op) == 1, str(op))
     return op.items()[0]
@@ -35,15 +77,15 @@ def _place(p):
 
 def _targets(block):
     term = block["terminator"]
-    if "Jump" in term:
-        return [term["Jump"]["block"]]
-    if "Branch" in term:
-        return [term["Branch"]["yes"], term["Branch"]["no"]]
-    _check("Return" in term, str(term))
+    if _TERM_JUMP in term:
+        return [term[_TERM_JUMP]["block"]]
+    if _TERM_BRANCH in term:
+        return [term[_TERM_BRANCH]["yes"], term[_TERM_BRANCH]["no"]]
+    _check(_TERM_RETURN in term, str(term))
     return []
 
 def _calls(blocks, name):
-    pcs = [pc for pc, block in enumerate(blocks) for item in block["instructions"] if _operation(item)[0] == "Call" and item["op"]["Call"]["callee"] == name]
+    pcs = [pc for pc, block in enumerate(blocks) for item in block["instructions"] if _operation(item)[0] == _OP_CALL and item["op"][_OP_CALL]["callee"] == name]
     _check(len(pcs) == 1, name)
     return pcs[0]
 
@@ -53,20 +95,20 @@ def _effects(functions, block):
     reads = {}
     for item in block["instructions"]:
         op, a = _operation(item)
-        if op in _PURE_OPS + ["Loop", "Unit", "Exit"]:
+        if op in _PURE_OPS + _NULLARY_OPS + [_OP_EXIT]:
             continue
-        if op == "Bind":
+        if op == _OP_BIND:
             pattern = a["pattern"]
-            for part in pattern["kind"].get("Tuple", [pattern]):
-                writes.append(("bind", part["kind"]["Bind"]))
-        elif op == "Read":
+            for part in pattern["kind"].get(_OP_TUPLE, [pattern]):
+                writes.append((_EFFECT_BIND, part["kind"][_OP_BIND]))
+        elif op == _OP_READ:
             _check(not a["projections"], str(a))
             reads[item["dest"]] = (_place(a), a["pass"])
-        elif op == "Write":
-            writes.append(("set", a["place"]))
-        elif op in ["Call", "Seq"]:
+        elif op == _OP_WRITE:
+            writes.append((_EFFECT_SET, a["place"]))
+        elif op in [_OP_CALL, _OP_SEQ]:
             args = a["args"]
-            if op == "Call":
+            if op == _OP_CALL:
                 name = a["callee"]
                 params = functions[name]["params"]
                 _check(not functions[name]["external_captures"] and not functions[name]["effects"]["instances"], name)
@@ -74,7 +116,7 @@ def _effects(functions, block):
                 _check([p["pass"] for p in params] == [p["pass"] for p in args], name)
             else:
                 name = a["op"]
-                _check(name in _SEQ_WRITES + ["Len", "New", "WithCapacity", "AsSlice", "SliceLen", {"Str": "AsBytes"}], str(name))
+                _check(name in _SEQ_WRITES + [_SEQ_LEN, _SEQ_NEW, _SEQ_WITH_CAPACITY, _SEQ_AS_SLICE, _SEQ_SLICE_LEN, {_BUILTIN_STR: _BUILTIN_AS_BYTES}], str(name))
                 _check((name in _SEQ_WRITES) == any([p["pass"] == _MUTABLE for p in args]), str(name))
             for index, arg in enumerate(args):
                 if arg["pass"] == _MUTABLE:
@@ -96,7 +138,7 @@ def _intern_frame(functions):
                     _check(op in _MUTATORS, op)
                 elif place.startswith("t."):
                     field = place[2:]
-                    _check(op in _SEQ_WRITES + ["set"] and field in _SYMBOL_FIELDS, place)
+                    _check(op in _SEQ_WRITES + [_EFFECT_SET] and field in _SYMBOL_FIELDS, place)
                     touched[field] = True
                 else:
                     _check(place.startswith("$slot"), place)
@@ -116,21 +158,21 @@ def _predecessors(blocks, end, cut):
 def _regions(functions):
     fn = functions[_IR_LOOP]
     blocks = fn["blocks"]
-    head = [pc for pc, block in enumerate(blocks) if any([i["op"] == "Loop" for i in block["instructions"]])][0]
+    head = [pc for pc, block in enumerate(blocks) if any([i["op"] == _OP_LOOP for i in block["instructions"]])][0]
     finish = _calls(blocks, "k_eof")
     join = _calls(blocks, "profile_kind")
     commit = _calls(blocks, _PUSH)
     punct = _calls(blocks, _PUNCTUATION)
-    write = [pc for pc, block in enumerate(blocks) if any([_operation(i)[0] == "Write" and _operation(i)[1]["place"].endswith("_at") for i in block["instructions"]])]
+    write = [pc for pc, block in enumerate(blocks) if any([_operation(i)[0] == _OP_WRITE and _operation(i)[1]["place"].endswith("_at") for i in block["instructions"]])]
     _check(len(write) == 1, "cursor advance")
     roots = {}
     for key in ["t", "n", "at", "w", "shebang_start", "kind"]:
         found = [v for v in fn["locals"] if v.partition("_")[2] == key]
         _check(len(found) == 1, key)
         roots[key] = found[0]
-    scanned, end = blocks[join]["instructions"][0]["op"]["Bind"]["pattern"]["kind"]["Tuple"]
-    roots["scanned"] = scanned["kind"]["Bind"]
-    roots["end"] = end["kind"]["Bind"]
+    scanned, end = blocks[join]["instructions"][0]["op"][_OP_BIND]["pattern"]["kind"][_OP_TUPLE]
+    roots["scanned"] = scanned["kind"][_OP_BIND]
+    roots["end"] = end["kind"][_OP_BIND]
     return struct(
         blocks = blocks, effects = [_effects(functions, b) for b in blocks],
         head = head, finish = finish, join = join, commit = commit, write = write[0],
@@ -160,11 +202,11 @@ def _subgraph(cfg, entry, sink, named):
         for op, place in cfg.effects[pc]:
             if place == cfg.slots["t"] and named and op == "intern":
                 continue
-            if place == cfg.slots["t"] + ".sym" and named and op == "Push":
+            if place == cfg.slots["t"] + ".sym" and named and op == _SEQ_PUSH:
                 _check(not pushed, "duplicate symbol")
                 pushed = True
             else:
-                _check(op in ["bind", "set"] and place.startswith("$slot") and place not in cfg.slots.values(), place)
+                _check(op in [_EFFECT_BIND, _EFFECT_SET] and place.startswith("$slot") and place not in cfg.slots.values(), place)
         targets = _targets(cfg.blocks[pc])
         _check(targets, "return inside scanner")
         paths.extend([(dest, pushed) for dest in targets])
@@ -192,54 +234,54 @@ def _call(cfg, slots, name, args):
     return "()"
 
 def _sequence(cfg, slots, op, args):
-    if op == "SliceLen":
+    if op == _SEQ_SLICE_LEN:
         _check(args == ["b"], op)
         return "b.size.toUInt64"
-    if op == "Len":
+    if op == _SEQ_LEN:
         _check(len(args) == 1 and args[0] in ["diag", "t.kind"], op)
         return "diagnostics" if args[0] == "diag" else "t.kind.size.toUInt64"
-    if op == "Push":
+    if op == _SEQ_PUSH:
         key = cfg.slots["t"]
         _check(args == [slots[key] + ".sym", "0"], op)
         slots[key] = "(tagNone " + slots[key] + " true)"
-    elif op == "TrySet":
+    elif op == _SEQ_TRY_SET:
         slots["limitedOnly"] = True
     else:
-        _check(op in ["New", "AsSlice", {"Str": "AsBytes"}], str(op))
+        _check(op in [_SEQ_NEW, _SEQ_AS_SLICE, {_BUILTIN_STR: _BUILTIN_AS_BYTES}], str(op))
     return "()"
 
 def _instruction(cfg, slots, values, item):
     op, a = _operation(item)
-    if op == "Read":
+    if op == _OP_READ:
         if _place(a) == "d.code":
             return "diag"
         return slots[a["root"]] + "".join(["." + field for field in a["path"]])
-    if op == "Constant":
-        if "Int" in a:
-            return str(a["Int"])
-        if "Bool" in a:
-            return "true" if a["Bool"] else "false"
-        _check("String" in a, "constant")
+    if op == _OP_CONSTANT:
+        if _LITERAL_INT in a:
+            return str(a[_LITERAL_INT])
+        if _LITERAL_BOOL in a:
+            return "true" if a[_LITERAL_BOOL] else "false"
+        _check(_LITERAL_STRING in a, "constant")
         return "()"
-    if op == "Binary":
+    if op == _OP_BINARY:
         sym, left, right = a
         _check(sym in ["==", ">=", "wrapping_sub"], sym)
         return "(" + values[left] + " " + ("-" if sym == "wrapping_sub" else sym) + " " + values[right] + ")"
-    if op == "Bind":
+    if op == _OP_BIND:
         kind = a["pattern"]["kind"]
-        if "Tuple" in kind:
-            first, second = kind["Tuple"]
-            slots[first["kind"]["Bind"]] = values[a["value"]] + ".1"
-            slots[second["kind"]["Bind"]] = values[a["value"]] + ".2"
+        if _OP_TUPLE in kind:
+            first, second = kind[_OP_TUPLE]
+            slots[first["kind"][_OP_BIND]] = values[a["value"]] + ".1"
+            slots[second["kind"][_OP_BIND]] = values[a["value"]] + ".2"
         else:
-            slots[kind["Bind"]] = values[a["value"]]
+            slots[kind[_OP_BIND]] = values[a["value"]]
             return values[a["value"]]
-    elif op in ["Call", "Seq"]:
+    elif op in [_OP_CALL, _OP_SEQ]:
         args = [values[arg["value"]] for arg in a["args"]]
-        if op == "Call":
+        if op == _OP_CALL:
             return _call(cfg, slots, a["callee"], args)
         return _sequence(cfg, slots, a["op"], args)
-    elif op == "Write":
+    elif op == _OP_WRITE:
         _check(a["op"] == "=", "writeback")
         place = a["place"]
         if place == cfg.slots["t"] + ".limited":
@@ -250,7 +292,7 @@ def _instruction(cfg, slots, values, item):
         else:
             _check(place == cfg.slots["t"] + ".limit_kind", place)
     else:
-        _check(op in ["Loop", "Unit"], op)
+        _check(op in [_OP_LOOP, _OP_UNIT], op)
     return "()"
 
 def _compile(cfg, phase):
@@ -302,24 +344,24 @@ def _compile(cfg, phase):
         _check(len(block["params"]) == len(incoming), "arity")
         protected = cfg.slots.values()
         for op, place in cfg.effects[pc]:
-            if op == "bind" and place in protected:
+            if op == _EFFECT_BIND and place in protected:
                 _check(place in [cfg.slots[s] for s in allowed[phase]], place)
-            if op == "set":
+            if op == _EFFECT_SET:
                 _check(phase == _WRITE, place)
             if op in ["push_token", _PUSH]:
                 _check(place == t and phase in [_WRITE, _FINISH], place)
         values = dict(zip(block["params"], incoming))
         for item in block["instructions"]:
             op, payload = _operation(item)
-            if op == "Call" and payload["callee"] == _PUNCTUATION:
+            if op == _OP_CALL and payload["callee"] == _PUNCTUATION:
                 slots["punct"] = True
             values[item["dest"]] = _instruction(cfg, slots, values, item)
         term = block["terminator"]
-        if "Jump" in term:
-            jump = term["Jump"]
+        if _TERM_JUMP in term:
+            jump = term[_TERM_JUMP]
             work.append((jump["block"], slots, [values[i] for i in jump["args"]]))
-        elif "Branch" in term:
-            branch = term["Branch"]
+        elif _TERM_BRANCH in term:
+            branch = term[_TERM_BRANCH]
             pieces.append("(if " + values[branch["condition"]] + " then ")
             work.append((_END, {}, ")"))
             for key in ["no", "yes"]:
@@ -335,8 +377,8 @@ def _compile(cfg, phase):
                     args = ["()"]
                 work.append((dest, successor, args))
         else:
-            _check(phase == _FINISH and "Return" in term and not slots.get("limitedOnly") and not slots.get("limited"), "result")
-            pieces.append(values[term["Return"]])
+            _check(phase == _FINISH and _TERM_RETURN in term and not slots.get("limitedOnly") and not slots.get("limited"), "result")
+            pieces.append(values[term[_TERM_RETURN]])
     fail("Cyclic or changed projected loop body")
 
 def lexer_ir(functions):
@@ -362,16 +404,16 @@ def _control(functions, expected, row, key, changed, reject):
 
 def _controls(functions, program):
     cfg = _regions(functions)
-    scan_block = [i["op"]["Constant"] for i in cfg.blocks[cfg.scan_block]["instructions"] if _operation(i) == ("Constant", {"Int": int(_WORD_BYTES)})]
+    scan_block = [i["op"][_OP_CONSTANT] for i in cfg.blocks[cfg.scan_block]["instructions"] if _operation(i) == (_OP_CONSTANT, {_LITERAL_INT: int(_WORD_BYTES)})]
     _check(len(scan_block) == 1, "read width")
-    _control(functions, program, scan_block[0], "Int", int(_WORD_BYTES) - 1, True)
-    tag = [i["op"]["Write"] for block in functions["slots_grow"]["blocks"] for i in block["instructions"] if _operation(i)[0] == "Write" and i["op"]["Write"]["place"] == "t.slot_shift"]
+    _control(functions, program, scan_block[0], _LITERAL_INT, int(_WORD_BYTES) - 1, True)
+    tag = [i["op"][_OP_WRITE] for block in functions["slots_grow"]["blocks"] for i in block["instructions"] if _operation(i)[0] == _OP_WRITE and i["op"][_OP_WRITE]["place"] == "t.slot_shift"]
     _check(len(tag) == 1, "growth write")
     _control(functions, program, tag[0], "place", "t.kind", True)
-    cursor = [i["op"]["Write"] for i in cfg.blocks[cfg.write]["instructions"] if _operation(i)[0] == "Write"]
+    cursor = [i["op"][_OP_WRITE] for i in cfg.blocks[cfg.write]["instructions"] if _operation(i)[0] == _OP_WRITE]
     _control(functions, program, cursor[0], "place", cfg.slots["t"] + ".limited", True)
     for pc in [cfg.head, cfg.join, cfg.commit]:
-        branch = cfg.blocks[pc]["terminator"]["Branch"]
+        branch = cfg.blocks[pc]["terminator"][_TERM_BRANCH]
         _control(functions, program, branch, "yes", branch["no"], False)
 
 LOOP_REPORTS = ["LexerLoop.ir", "LexerLoop-control.ir"]

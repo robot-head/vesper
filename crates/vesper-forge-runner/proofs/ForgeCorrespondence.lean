@@ -5461,4 +5461,629 @@ theorem reported_rejection (stop : ReportStops) (g : Words) (b : Bfs) (entries :
   obtain ⟨pos, record⟩ := reports w member
   exact ⟨ready, pos, emitted_rejection record op origin x c d o exhausted positive capacity⟩
 
+open ForgeHost
+
+abbrev QueueResume := Words → UInt64 → Bfs → Words → GraphIdx → Words × Bfs
+abbrev NodeScan := UInt64 → UInt64 → UInt64 → Words → UInt64 → UInt64 →
+  UInt64 → UInt64 → Bfs → Words → GraphIdx → Words × Bfs
+
+structure WalkStops where
+  rules : RuleStops
+  paths : PathStops
+  reports : ReportStops
+  push : PushResume
+  edges : NodeScan
+  direct : NodeScan
+  queue : QueueResume
+
+def visitChild (z : WalkStops) (b : Bfs) (pkg item parent : UInt64) :=
+  runEnqueue z.rules.find b ⟨pkg, item⟩ parent
+
+def visitRule (z : WalkStops) (g : Words) (gi : GraphIdx) (pkg item : UInt64) :=
+  runRule z.rules g gi ⟨pkg, item⟩
+
+def scanEdges (z : WalkStops) (resume : QueueResume) : Nat → NodeScan
+  | 0 => z.edges
+  | k + 1 =>
+    let next := «open_$block_requirements_in_40» (scanEdges z resume k)
+    let put := «open_$block_requirements_in_31» (visitChild z) next
+    let join := «open_$block_requirements_in_34» put
+    let found := «open_$block_requirements_in_36» («open_$block_requirements_in_37» join)
+    let missing := «open_$block_requirements_in_35» (pushPath z.push)
+    let rule := «open_$block_requirements_in_32» (visitRule z) missing found
+    let unknown := «open_$block_requirements_in_33» (pushPath z.push)
+    let other := «open_$block_requirements_in_30» rule unknown
+    let check := «open_$block_requirements_in_27» («open_$block_requirements_in_29» put) other
+    «open_$block_requirements_in_26» check («open_$block_requirements_in_28» resume)
+
+def scanDirect (z : WalkStops) (resume : QueueResume) : Nat → NodeScan
+  | 0 => z.direct
+  | k + 1 =>
+    let next := «open_$block_requirements_in_25» (scanDirect z resume k)
+    let add := «open_$block_requirements_in_23» (runAdd z.rules.witnesses) next
+    let edges : NodeScan := fun i n => scanEdges z resume (n.toNat + 1) i n
+    «open_$block_requirements_in_22» add («open_$block_requirements_in_24» edges)
+
+def readVisit (z : WalkStops) (packages items parents : Words) (i : UInt64) (pp pi : Words) :=
+  open_build_path («open_$block_build_path_0» (runPath z.paths (packages.size + 1)))
+    packages items parents i pp pi
+
+def findVisit (z : WalkStops) (packages items : Words) (pkg item : UInt64) :=
+  findDefinition z.rules.find packages items ⟨pkg, item⟩
+
+def nodeHit (z : WalkStops) (resume : QueueResume) :=
+  let direct : NodeScan := fun i n => scanDirect z resume (n.toNat + 1) i n
+  «open_$block_requirements_in_19» («open_$block_requirements_in_20» direct)
+
+def scanQueue (z : WalkStops) : Nat → QueueResume
+  | 0 => z.queue
+  | k + 1 =>
+    let missing := «open_$block_requirements_in_18» (pushPath z.push)
+    let step := «open_$block_requirements_in_16» (readVisit z) (findVisit z) missing
+      (nodeHit z (scanQueue z k))
+    «open_$block_requirements_in_12» (sendSuccess z.reports) («open_$block_requirements_in_15» step)
+
+def lookupGraph (z : WalkStops) (rounds : Nat) : GraphLookup :=
+  let start := «open_$block_requirements_in_7» (scanQueue z rounds)
+  let seed := «open_$block_requirements_in_10» (visitChild z) start
+  let fault := «open_$block_requirements_in_8»
+  let rule := «open_$block_requirements_in_6» (visitRule z) fault («open_$block_requirements_in_9» seed)
+  let call := «open_$block_requirements_in_5» (visitChild z) start
+  let pick := «open_$block_requirements_in_3» call rule
+  let clear := «open_$block_requirements_in_2» pick
+  open_requirements_in («open_$block_requirements_in_0» «open_$block_requirements_in_1» clear)
+
+def graphRequirements (z : WalkStops) (idx : IndexStops) (rounds : Nat) :=
+  open_requirements («open_$block_requirements_0» (indexed idx) (lookupGraph z rounds))
+
+abbrev directStride : Nat := 3
+abbrev directExit : Nat := 2
+
+theorem direct_loop (z : WalkStops) (resume : QueueResume) (g : Words) (gi : GraphIdx)
+    (i n pos head parent : UInt64) (src : DefinitionId) (b : Bfs)
+    (trail : List DefinitionId) (auths : List UInt64)
+    (left : b.pp = (trail.map (·.pkg)).toArray) (right : b.pi = (trail.map (·.item)).toArray)
+    (packed : Segment g pos.toNat auths) (room : i.toNat + auths.length = n.toNat)
+    (fits : trail.length < 2^64) (space : b.r.auth.size + auths.length < 2^64) :
+    let next := pos + auths.length.toUInt64
+    let count := at_s g next
+    let resultB := { b with r := rememberAll b.r trail auths }
+    let result := scanEdges z resume (count.toNat + 1) 0 count (next + 1) #[]
+      head parent src.pkg src.item resultB g gi
+    scanDirect z resume (auths.length + 1) i n pos #[] head parent src.pkg src.item b g gi = result ∧
+    (Sufficient (fun f => «$block_requirements_in_26$fuel» f 0 count (next + 1) #[]
+       head parent src.pkg src.item resultB g gi) result →
+     Sufficient (fun f => «$block_requirements_in_22$fuel» f i n pos #[]
+       head parent src.pkg src.item b g gi) result) := by
+  induction auths generalizing i pos b with
+  | nil =>
+    have last : ¬ i < n := by simp [UInt64.lt_iff_toNat_lt, ← room]
+    simp only [List.length_nil, show (0 : Nat).toUInt64 = 0 from rfl, UInt64.add_zero, rememberAll, List.foldl_nil]
+    constructor
+    · rw [scanDirect]
+      simp only [«open_$block_requirements_in_22», «open_$block_requirements_in_24»,
+        Id.run, pure, last, decide_false, Bool.false_eq_true, ↓reduceIte]
+    · rintro ⟨cost, fuel⟩
+      refine ⟨cost + directExit, ?_⟩
+      intro f enough
+      rw [← Nat.sub_add_cancel (show directExit ≤ f by omega)]
+      simp only [«$block_requirements_in_22$fuel», «$block_requirements_in_24$fuel», last,
+        decide_false, Bool.false_eq_true, ↓reduceIte]
+      exact fuel _ (by omega)
+  | cons auth rest ih =>
+    simp only [List.length_cons] at room space
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have read := segment_head packed
+    have bound := (witness_size b.r auth trail).1
+    obtain ⟨add, start, visit⟩ := emitted_add z.rules.witnesses b.r auth trail fits (by omega)
+    rw [← left, ← right] at add visit
+    let updated := { b with r := rememberWitness b.r auth trail }
+    have space' : updated.r.auth.size + rest.length < 2^64 := by unfold updated; dsimp; omega
+    obtain ⟨next, ready⟩ := ih (i + 1) (pos + 1) updated left right
+      (segment_tail packed).1 (by rw [index_next more]; omega) space'
+    have endPos : pos + (auth :: rest).length.toUInt64 = pos + 1 + rest.length.toUInt64 := by
+      rw [List.length_cons, Nat.add_comm, Nat.toUInt64_eq, UInt64.ofNat_add, UInt64.add_assoc]
+      rfl
+    simp only [endPos]
+    constructor
+    · rw [List.length_cons, scanDirect]
+      simp only [«open_$block_requirements_in_22», «open_$block_requirements_in_23»,
+        «open_$block_requirements_in_25», Id.run, pure, more, decide_true, ↓reduceIte, read, add]
+      exact next
+    · intro finished
+      obtain ⟨cost, fuel⟩ := ready finished
+      refine ⟨start + cost + directStride, ?_⟩
+      intro f enough
+      let spare := f - directStride
+      have total : f = spare + directStride := by unfold spare; omega
+      have found := visit (spare + 1) (by unfold spare; omega)
+      rw [total]
+      simp only [«$block_requirements_in_22$fuel», «$block_requirements_in_23$fuel»,
+        «$block_requirements_in_25$fuel», more, decide_true, ↓reduceIte, read, found,
+        Option.bind_eq_bind, Option.bind_some]
+      exact fuel spare (by unfold spare; omega)
+
+def EdgeRun (z : WalkStops) (resume : QueueResume) (g : Words) (gi : GraphIdx)
+    (r : Nat) (i n pos head parent : UInt64) (src : DefinitionId) (b : Bfs) (result : Words × Bfs) : Prop :=
+  scanEdges z resume (r + 1) i n pos #[] head parent src.pkg src.item b g gi = result ∧
+  Sufficient (fun f => «$block_requirements_in_26$fuel» f i n pos #[] head parent src.pkg src.item b g gi)
+    result
+
+theorem read_offset {g : Words} {pos : UInt64} {xs : List UInt64} (h : Segment g pos.toNat xs)
+    (i : UInt64) {v : UInt64} (present : xs[i.toNat]? = some v) : at_s g (pos + i) = v := by
+  have size := segment_bound h
+  have lt := (List.getElem?_eq_some_iff.mp present).choose
+  apply word_present
+  rw [UInt64.toNat_add, Nat.mod_eq_of_lt (by omega)]
+  exact segment_read h present
+
+abbrev endEdgeCost : Nat := 2
+
+theorem edge_done (z : WalkStops) (resume : QueueResume) (g : Words) (gi : GraphIdx)
+    (i n pos head parent : UInt64) (src : DefinitionId) (b : Bfs) (result : Words × Bfs)
+    (last : ¬ i < n)
+    (run : resume #[] head b g gi = result)
+    (ready : Sufficient (fun f => «$block_requirements_in_12$fuel» f #[] head b g gi) result) :
+    EdgeRun z resume g gi 0 i n pos head parent src b result := by
+  constructor
+  · rw [scanEdges]
+    simp only [«open_$block_requirements_in_26», «open_$block_requirements_in_28», Id.run, pure,
+      last, decide_false, Bool.false_eq_true, ↓reduceIte]
+    exact run
+  · obtain ⟨cost, fuel⟩ := ready
+    refine ⟨cost + endEdgeCost, ?_⟩
+    intro f enough
+    rw [← Nat.sub_add_cancel (show endEdgeCost ≤ f by omega)]
+    simp only [«$block_requirements_in_26$fuel», «$block_requirements_in_28$fuel», last,
+      decide_false, Bool.false_eq_true, ↓reduceIte]
+    exact fuel _ (by omega)
+
+abbrev enqueueEdgeCost : Nat := 2
+
+def enqueueEdge (z : WalkStops) (resume : QueueResume) (r : Nat) :=
+  «open_$block_requirements_in_31» (visitChild z)
+    («open_$block_requirements_in_40» (scanEdges z resume (r + 1)))
+
+theorem enqueue_edge (z : WalkStops) (resume : QueueResume) (g : Words) (gi : GraphIdx)
+    (r : Nat) (i n pos head parent : UInt64) (src target : DefinitionId)
+    (b : Bfs) (result : Words × Bfs)
+    (tail : EdgeRun z resume g gi r (i + 1) n pos head parent src
+      (runEnqueue z.rules.find b target parent).2 result) :
+    enqueueEdge z resume r i n pos target.pkg #[] target.item head parent src.pkg src.item b g gi = result ∧
+    Sufficient (fun f => «$block_requirements_in_31$fuel» f i n pos target.pkg #[] target.item
+      head parent src.pkg src.item b g gi) result := by
+  obtain ⟨run, cost, fuel⟩ := tail
+  obtain ⟨start, visit⟩ := (emitted_enqueue z.rules.find b target parent).2
+  constructor
+  · simp only [enqueueEdge, «open_$block_requirements_in_31», «open_$block_requirements_in_40»,
+      Id.run, pure]
+    exact run
+  · refine ⟨start + cost + enqueueEdgeCost, ?_⟩
+    intro f enough
+    let spare := f - enqueueEdgeCost
+    have total : f = spare + enqueueEdgeCost := by unfold spare; omega
+    have ready := visit (spare + 1) (by unfold spare; omega)
+    rw [total]
+    simp only [«$block_requirements_in_31$fuel», «$block_requirements_in_40$fuel», ready,
+      Option.bind_eq_bind, Option.bind_some]
+    exact fuel spare (by unfold spare; omega)
+
+abbrev callEdgeCost : Nat := 3
+def edgePkg : UInt64 := 1
+def edgeItem : UInt64 := 2
+def handlerPkg : UInt64 := 3
+def handlerItem : UInt64 := 4
+
+theorem call_edge (z : WalkStops) (resume : QueueResume) (g : Words) (gi : GraphIdx)
+    (r : Nat) (i n pos head parent : UInt64) (src target : DefinitionId)
+    (b : Bfs) (result : Words × Bfs) (more : i < n)
+    (input : Segment g pos.toNat (GraphEdge.call target).pack)
+    (tail : EdgeRun z resume g gi r (i + 1) n (pos + callWidth) head parent src
+      (runEnqueue z.rules.find b target parent).2 result) :
+    EdgeRun z resume g gi (r + 1) i n pos head parent src b result := by
+  have tag := segment_head input
+  have pkg := read_offset input edgePkg (v := target.pkg) rfl
+  have item := read_offset input edgeItem (v := target.item) rfl
+  obtain ⟨run, cost, ready⟩ := enqueue_edge z resume g gi r i n (pos + callWidth) head parent
+    src target b result tail
+  unfold edgePkg at pkg
+  unfold edgeItem at item
+  constructor
+  · rw [scanEdges]
+    simp only [«open_$block_requirements_in_26», «open_$block_requirements_in_27»,
+      «open_$block_requirements_in_29», Id.run, pure, more, decide_true, ↓reduceIte, tag,
+      EDGE_CALL, beq_self_eq_true, pkg, item]
+    exact run
+  · refine ⟨cost + callEdgeCost, ?_⟩
+    intro f enough
+    rw [← Nat.sub_add_cancel (show callEdgeCost ≤ f by omega)]
+    simp only [«$block_requirements_in_26$fuel», «$block_requirements_in_27$fuel»,
+      «$block_requirements_in_29$fuel», more, decide_true, ↓reduceIte, tag, EDGE_CALL, beq_self_eq_true,
+      pkg, item]
+    exact ready _ (by omega)
+
+abbrev dispatchOtherCost : Nat := 3
+
+theorem unknown_edge (z : WalkStops) (resume : QueueResume) (g : Words) (gi : GraphIdx)
+    (r : Nat) (i n pos head parent : UInt64) (src : DefinitionId)
+    (b : Bfs) (note : UInt64) (more : i < n)
+    (input : Segment g pos.toNat (GraphEdge.unresolved note).pack)
+    (trail : List DefinitionId) (fits : trail.length < 2^64)
+    (pkg : b.pp = (trail.map (·.pkg)).toArray) (item : b.pi = (trail.map (·.item)).toArray) :
+    EdgeRun z resume g gi (r + 1) i n pos head parent src b
+      (faultWords ((faultHeader unresolvedTag src).push note) trail, b) := by
+  have tag := segment_head input
+  have read := read_offset input 1 (v := note) rfl
+  obtain ⟨run, cost, ready⟩ := unresolved_edge z.push b g pos src trail fits pkg item
+  rw [read] at run ready
+  constructor
+  · rw [scanEdges]
+    simp only [«open_$block_requirements_in_26», «open_$block_requirements_in_27»,
+      «open_$block_requirements_in_30», Id.run, pure, more, decide_true, ↓reduceIte, tag,
+      EDGE_UNRESOLVED, beq_iff_eq]
+    exact run
+  · refine ⟨cost + dispatchOtherCost, ?_⟩
+    intro f enough
+    rw [← Nat.sub_add_cancel (show dispatchOtherCost ≤ f by omega)]
+    simp only [«$block_requirements_in_26$fuel», «$block_requirements_in_27$fuel»,
+      «$block_requirements_in_30$fuel», more, decide_true, ↓reduceIte, tag, EDGE_UNRESOLVED,
+      beq_iff_eq]
+    exact ready _ (by omega)
+
+def onHandler (z : WalkStops) (resume : QueueResume) (r : Nat) :=
+  let join := «open_$block_requirements_in_34» (enqueueEdge z resume r)
+  let found := «open_$block_requirements_in_36» («open_$block_requirements_in_37» join)
+  let missing := «open_$block_requirements_in_35» (pushPath z.push)
+  «open_$block_requirements_in_32» (visitRule z) missing found
+
+theorem handler_edge (z : WalkStops) (resume : QueueResume) (g : Words) (gi : GraphIdx)
+    (r : Nat) (i n pos head parent : UInt64) (src eff target : DefinitionId)
+    (b : Bfs) (result : Words × Bfs) (more : i < n)
+    (input : Segment g pos.toNat (GraphEdge.handler eff target).pack)
+    (run : onHandler z resume r i n pos #[] head parent src.pkg src.item b g gi = result)
+    (fuel : Sufficient (fun f => «$block_requirements_in_32$fuel» f i n pos #[]
+      head parent src.pkg src.item b g gi) result) :
+    EdgeRun z resume g gi (r + 1) i n pos head parent src b result := by
+  have tag := segment_head input
+  constructor
+  · rw [scanEdges]
+    simp only [«open_$block_requirements_in_26», «open_$block_requirements_in_27»,
+      «open_$block_requirements_in_30», Id.run, pure, more, decide_true, ↓reduceIte, tag,
+      EDGE_HANDLER, beq_iff_eq]
+    exact run
+  · obtain ⟨cost, ready⟩ := fuel
+    refine ⟨cost + dispatchOtherCost, ?_⟩
+    intro f enough
+    rw [← Nat.sub_add_cancel (show dispatchOtherCost ≤ f by omega)]
+    simp only [«$block_requirements_in_26$fuel», «$block_requirements_in_27$fuel»,
+      «$block_requirements_in_30$fuel», more, decide_true, ↓reduceIte, tag, EDGE_HANDLER,
+      beq_iff_eq]
+    exact ready _ (by omega)
+
+def RuleRun (z : WalkStops) (g : Words) (gi : GraphIdx) (eff : DefinitionId)
+    (b : Bfs) (ok : Bool) (r : Reqs) : Prop :=
+  runRule z.rules g gi eff b.pp b.pi b.r = (ok, r) ∧
+    Sufficient (fun f => «add_rule$fuel» f g gi eff.pkg eff.item b.pp b.pi b.r) (ok, r)
+
+theorem handler_fault (z : WalkStops) (resume : QueueResume) (g : Words) (gi : GraphIdx)
+    (r : Nat) (i n pos head parent : UInt64) (src eff target : DefinitionId)
+    (b : Bfs) (more : i < n)
+    (input : Segment g pos.toNat (GraphEdge.handler eff target).pack)
+    (trail : List DefinitionId) (fits : trail.length < 2^64)
+    (pkg : b.pp = (trail.map (·.pkg)).toArray) (item : b.pi = (trail.map (·.item)).toArray)
+    (rule : RuleRun z g gi eff b false b.r) :
+    EdgeRun z resume g gi (r + 1) i n pos head parent src b
+      (faultWords (faultHeader REQ_MISSING_HANDLER_RULE eff) trail, b) := by
+  have ep := read_offset input edgePkg (v := eff.pkg) rfl
+  have ei := read_offset input edgeItem (v := eff.item) rfl
+  unfold edgePkg at ep
+  unfold edgeItem at ei
+  obtain ⟨check, start, call⟩ := rule
+  obtain ⟨miss, cost, fault⟩ := missing_handler z.push b g eff trail fits pkg item
+  apply handler_edge z resume g gi r i n pos head parent src eff target b _ more input
+  · simp only [onHandler, «open_$block_requirements_in_32», Id.run, pure, ep, ei, visitRule, check,
+      Bool.not_false, ↓reduceIte]
+    exact miss
+  · refine ⟨start + cost + 1, ?_⟩
+    intro f enough
+    have ready := call (f - 1) (by omega)
+    rw [← Nat.sub_add_cancel (show 1 ≤ f by omega)]
+    simp only [«$block_requirements_in_32$fuel», ep, ei, ready, Option.bind_eq_bind, Option.bind_some,
+      Bool.not_false, ↓reduceIte]
+    exact fault (f - 1) (by omega)
+
+abbrev handlerJoin : Nat := 3
+abbrev handlerCost : Nat := handlerJoin + 1
+
+theorem handler_found (z : WalkStops) (resume : QueueResume) (g : Words) (gi : GraphIdx)
+    (r : Nat) (i n pos head parent : UInt64) (src eff target : DefinitionId)
+    (b : Bfs) (records : Reqs) (result : Words × Bfs) (more : i < n)
+    (input : Segment g pos.toNat (GraphEdge.handler eff target).pack)
+    (rule : RuleRun z g gi eff b true records)
+    (tail : EdgeRun z resume g gi r (i + 1) n (pos + handlerWidth) head parent src
+      (runEnqueue z.rules.find { b with r := records } target parent).2 result) :
+    EdgeRun z resume g gi (r + 1) i n pos head parent src b result := by
+  have ep := read_offset input edgePkg (v := eff.pkg) rfl
+  have ei := read_offset input edgeItem (v := eff.item) rfl
+  have tp := read_offset input handlerPkg (v := target.pkg) rfl
+  have ti := read_offset input handlerItem (v := target.item) rfl
+  unfold edgePkg at ep
+  unfold edgeItem at ei
+  unfold handlerPkg at tp
+  unfold handlerItem at ti
+  obtain ⟨check, start, call⟩ := rule
+  obtain ⟨run, cost, ready⟩ := enqueue_edge z resume g gi r i n (pos + handlerWidth)
+    head parent src target { b with r := records } result tail
+  apply handler_edge z resume g gi r i n pos head parent src eff target b _ more input
+  · simp only [onHandler, «open_$block_requirements_in_32», «open_$block_requirements_in_36»,
+      «open_$block_requirements_in_37», «open_$block_requirements_in_34», Id.run, pure,
+      ep, ei, tp, ti, visitRule, check, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    exact run
+  · refine ⟨start + cost + handlerCost, ?_⟩
+    intro f enough
+    let spare := f - handlerCost
+    have total : f = spare + handlerCost := by unfold spare; omega
+    have called := call (spare + handlerJoin) (by unfold spare; omega)
+    rw [total]
+    simp only [«$block_requirements_in_32$fuel», «$block_requirements_in_36$fuel»,
+      «$block_requirements_in_37$fuel», «$block_requirements_in_34$fuel», ep, ei, tp, ti,
+      called, Option.bind_eq_bind, Option.bind_some, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    exact ready spare (by unfold spare; omega)
+
+def QueueRun (z : WalkStops) (rounds : Nat) (g : Words) (gi : GraphIdx)
+    (head : UInt64) (b : Bfs) (result : Words × Bfs) : Prop :=
+  scanQueue z rounds #[] head b g gi = result ∧
+    Sufficient (fun f => «$block_requirements_in_12$fuel» f #[] head b g gi) result
+
+theorem queue_exit (z : WalkStops) (rounds : Nat) (g : Words) (gi : GraphIdx)
+    (head : UInt64) (b : Bfs) (entries : List AuthorityWitness)
+    (last : head ≥ b.q.size.toUInt64) (stored : b.r = storedColumns entries)
+    (fits : (successReport entries).size < 2^64) :
+    QueueRun z (rounds + 1) g gi head b (successReport entries, b) := by
+  obtain ⟨ready, run, _⟩ := success_records z.reports g b entries stored fits
+  rw [run] at ready
+  constructor
+  · rw [scanQueue]
+    simp only [«open_$block_requirements_in_12», Id.run, pure, last, decide_true, ↓reduceIte]
+    exact run
+  · obtain ⟨cost, fuel⟩ := ready
+    refine ⟨cost + 1, ?_⟩
+    intro f enough
+    rw [← Nat.sub_add_cancel (show 1 ≤ f by omega)]
+    simp only [«$block_requirements_in_12$fuel», last, decide_true, ↓reduceIte]
+    exact fuel _ (by omega)
+
+def NodeRun (z : WalkStops) (resume : QueueResume) (g : Words) (gi : GraphIdx)
+    (head parent j : UInt64) (src : DefinitionId) (b : Bfs) (result : Words × Bfs) : Prop :=
+  nodeHit z resume j #[] head parent src.pkg src.item b g gi = result ∧
+    Sufficient (fun f => «$block_requirements_in_19$fuel» f j #[] head parent src.pkg src.item b g gi) result
+
+abbrev nodeReadCost : Nat := 2
+
+theorem node_direct (z : WalkStops) (resume : QueueResume) (g : Words) (gi : GraphIdx)
+    (head parent j : UInt64) (src : DefinitionId) (b : Bfs) (result : Words × Bfs)
+    (trail : List DefinitionId) (auths : List UInt64)
+    (left : b.pp = (trail.map (·.pkg)).toArray) (right : b.pi = (trail.map (·.item)).toArray)
+    (fits : trail.length < 2^64) (space : b.r.auth.size + auths.length < 2^64)
+    (input : DirectWords g (at_c gi.node_pos j) auths) :
+    let pos := at_c gi.node_pos j + 1 + auths.length.toUInt64
+    EdgeRun z resume g gi (at_s g pos).toNat 0 (at_s g pos) (pos + 1) head parent src
+      { b with r := rememberAll b.r trail auths } result →
+    NodeRun z resume g gi head parent j src b result := by
+  intro pos edges
+  have size : auths.length.toUInt64.toNat = auths.length :=
+    Nat.mod_eq_of_lt (show auths.length < 2^64 by omega)
+  have read := segment_head input
+  obtain ⟨run, ready⟩ := direct_loop z resume g gi 0 auths.length.toUInt64
+    (at_c gi.node_pos j + 1) head parent src b trail auths left right
+    (segment_tail input).1 (by simp [size]) fits space
+  rw [edges.1] at run ready
+  constructor
+  · simp only [nodeHit, «open_$block_requirements_in_19», «open_$block_requirements_in_20»,
+      Id.run, pure, read, size]
+    exact run
+  · obtain ⟨cost, fuel⟩ := ready edges.2
+    refine ⟨cost + nodeReadCost, ?_⟩
+    intro f enough
+    rw [← Nat.sub_add_cancel (show nodeReadCost ≤ f by omega)]
+    simp only [«$block_requirements_in_19$fuel», «$block_requirements_in_20$fuel», read]
+    exact fuel _ (by omega)
+
+def withTrail (b : Bfs) (trail : List DefinitionId) : Bfs :=
+  { b with pp := (trail.map (·.pkg)).toArray, pi := (trail.map (·.item)).toArray }
+
+def PathReady (z : WalkStops) (b : Bfs) (i : UInt64) (trail : List DefinitionId) : Prop :=
+  readVisit z b.par_pkg b.par_item b.par_parent i b.pp b.pi = pathColumns trail ∧
+  Sufficient (fun f => «build_path$fuel» f b.par_pkg b.par_item b.par_parent i b.pp b.pi)
+    (pathColumns trail)
+
+abbrev visitCost : Nat := 3
+
+theorem queue_visit (z : WalkStops) (rounds : Nat) (g : Words) (gi : GraphIdx)
+    (head : UInt64) (b : Bfs) (result : Words × Bfs) (src : DefinitionId) (trail : List DefinitionId)
+    (live : head < b.q.size.toUInt64) (qi : at_c b.q head = head)
+    (pkg : at_c b.par_pkg head = src.pkg) (item : at_c b.par_item head = src.item)
+    (path : PathReady z b head trail) (j : UInt64)
+    (lookup : findDefinition z.rules.find gi.node_pkg gi.node_item src = j)
+    (miss : j = GATE_NONE →
+      «open_$block_requirements_in_18» (pushPath z.push) #[] src.pkg src.item (withTrail b trail) = result ∧
+      Sufficient (fun f => «$block_requirements_in_18$fuel» f #[] src.pkg src.item (withTrail b trail) g) result)
+    (hit : j ≠ GATE_NONE → NodeRun z (scanQueue z rounds) g gi (head + 1) head j src
+      (withTrail b trail) result) :
+    QueueRun z (rounds + 1) g gi head b result := by
+  have more : ¬ head ≥ b.q.size.toUInt64 := by
+    rw [UInt64.lt_iff_toNat_lt] at live
+    rw [GE.ge, UInt64.le_iff_toNat_le]
+    omega
+  obtain ⟨run, pathCost, copy⟩ := path
+  obtain ⟨findCost, search⟩ := (emitted_find z.rules.find gi.node_pkg gi.node_item src).2
+  rw [lookup] at search
+  have found : findVisit z gi.node_pkg gi.node_item src.pkg src.item = j := lookup
+  constructor
+  · rw [scanQueue]
+    simp only [«open_$block_requirements_in_12», «open_$block_requirements_in_15»,
+      «open_$block_requirements_in_16», Id.run, pure, more, decide_false, Bool.false_eq_true, ↓reduceIte,
+      qi, pkg, item, run, found, beq_iff_eq]
+    split
+    · rename_i h; exact (miss h).1
+    · rename_i h; exact (hit h).1
+  · by_cases absent : j = GATE_NONE
+    · obtain ⟨cost, fuel⟩ := (miss absent).2
+      refine ⟨pathCost + findCost + cost + visitCost, ?_⟩
+      intro f enough
+      let spare := f - visitCost
+      have total : f = spare + visitCost := by unfold spare; omega
+      have copied := copy spare (by unfold spare; omega)
+      have selected := search spare (by unfold spare; omega)
+      rw [total]
+      simp only [«$block_requirements_in_12$fuel», «$block_requirements_in_15$fuel»,
+        «$block_requirements_in_16$fuel», more, decide_false, Bool.false_eq_true, ↓reduceIte, qi,
+        pkg, item, copied, selected, Option.bind_eq_bind, Option.bind_some, beq_iff_eq]
+      split
+      · exact fuel spare (by unfold spare; omega)
+      · rename_i different; exact (different absent).elim
+    · obtain ⟨cost, fuel⟩ := (hit absent).2
+      refine ⟨pathCost + findCost + cost + visitCost, ?_⟩
+      intro f enough
+      let spare := f - visitCost
+      have total : f = spare + visitCost := by unfold spare; omega
+      have copied := copy spare (by unfold spare; omega)
+      have selected := search spare (by unfold spare; omega)
+      rw [total]
+      simp only [«$block_requirements_in_12$fuel», «$block_requirements_in_15$fuel»,
+        «$block_requirements_in_16$fuel», more, decide_false, Bool.false_eq_true, ↓reduceIte, qi,
+        pkg, item, copied, selected, Option.bind_eq_bind, Option.bind_some, beq_iff_eq]
+      split
+      · rename_i same; exact (absent same).elim
+      · exact fuel spare (by unfold spare; omega)
+
+def LookupRun (z : WalkStops) (rounds : Nat) (g : Words) (gi : GraphIdx) (b : Bfs)
+    (kind a i c d : UInt64) (result : Words × Bfs) : Prop :=
+  lookupGraph z rounds g gi b kind a i c d = result ∧
+  Sufficient (fun f => «requirements_in$fuel» f g gi b kind a i c d) result
+
+def queueRoot (z : WalkStops) (b : Bfs) (src : DefinitionId) : Bfs :=
+  (runEnqueue z.rules.find b src GATE_NONE).2
+
+abbrev indirectEntry : Nat := 2
+
+theorem lookup_indirect (z : WalkStops) (rounds : Nat) (g : Words) (gi : GraphIdx)
+    (b : Bfs) (a i c d : UInt64) :
+    LookupRun z rounds g gi b AUTH_OP_INDIRECT a i c d (#[REQ_UNKNOWN_CALLEE], b) := by
+  obtain ⟨run, ⟨cost, ready⟩, _⟩ := initial_faults b g ⟨a, i⟩
+  constructor
+  · simp only [lookupGraph, open_requirements_in, «open_$block_requirements_in_0», Id.run, pure,
+      AUTH_OP_INDIRECT, beq_self_eq_true, ↓reduceIte]
+    exact run
+  · refine ⟨cost + indirectEntry, ?_⟩
+    intro f enough
+    rw [← Nat.sub_add_cancel (show indirectEntry ≤ f by omega)]
+    simp only [«requirements_in$fuel», «$block_requirements_in_0$fuel», AUTH_OP_INDIRECT,
+      beq_self_eq_true, ↓reduceIte]
+    exact ready _ (by omega)
+
+abbrev useEntry : Nat := 6
+
+theorem lookup_use (z : WalkStops) (rounds : Nat) (g : Words) (gi : GraphIdx)
+    (b : Bfs) (src : DefinitionId) (c d : UInt64) (result : Words × Bfs)
+    (next : QueueRun z rounds g gi 0 (queueRoot z (bfs_clear b).2 src) result) :
+    LookupRun z rounds g gi b AUTH_OP_USE src.pkg src.item c d result := by
+  obtain ⟨run, cost, fuel⟩ := next
+  obtain ⟨start, ready⟩ := (emitted_enqueue z.rules.find (bfs_clear b).2 src GATE_NONE).2
+  constructor
+  · simp only [lookupGraph, open_requirements_in, «open_$block_requirements_in_0»,
+      «open_$block_requirements_in_2», «open_$block_requirements_in_3», «open_$block_requirements_in_5»,
+      «open_$block_requirements_in_7», Id.run, pure, AUTH_OP_USE, beq_iff_eq,
+      ↓reduceIte]
+    exact run
+  · refine ⟨start + cost + useEntry, ?_⟩
+    intro f enough
+    let spare := f - useEntry
+    have total : f = spare + useEntry := by unfold spare; omega
+    have put := ready (spare + 1) (by unfold spare; omega)
+    dsimp only at put
+    rw [total]
+    simp only [«requirements_in$fuel», «$block_requirements_in_0$fuel», «$block_requirements_in_2$fuel»,
+      «$block_requirements_in_3$fuel», «$block_requirements_in_5$fuel», «$block_requirements_in_7$fuel»,
+      AUTH_OP_USE, beq_iff_eq, ↓reduceIte]
+    erw [put]
+    simp only [Option.bind_eq_bind, Option.bind_some]
+    exact fuel spare (by unfold spare; omega)
+
+abbrev rootRuleEntry : Nat := 5
+
+theorem lookup_missing (z : WalkStops) (rounds : Nat) (g : Words) (gi : GraphIdx) (b : Bfs)
+    (eff src : DefinitionId) (rule : RuleRun z g gi eff (bfs_clear b).2 false (bfs_clear b).2.r) :
+    LookupRun z rounds g gi b AUTH_OP_HANDLER eff.pkg eff.item src.pkg src.item
+      (#[REQ_MISSING_HANDLER_RULE, eff.pkg, eff.item, 0], (bfs_clear b).2) := by
+  obtain ⟨run, start, ready⟩ := rule
+  obtain ⟨_, _, missing, cost, fuel⟩ := initial_faults (bfs_clear b).2 g eff
+  constructor
+  · simp only [lookupGraph, open_requirements_in, «open_$block_requirements_in_0»,
+      «open_$block_requirements_in_2», «open_$block_requirements_in_3», «open_$block_requirements_in_6»,
+      Id.run, pure, AUTH_OP_HANDLER, beq_iff_eq, ↓reduceIte, visitRule, run, Bool.not_false]
+    exact missing
+  · refine ⟨start + cost + rootRuleEntry, ?_⟩
+    intro f enough
+    let spare := f - rootRuleEntry
+    have total : f = spare + rootRuleEntry := by unfold spare; omega
+    have call := ready spare (by unfold spare; omega)
+    rw [total]
+    simp only [«requirements_in$fuel», «$block_requirements_in_0$fuel», «$block_requirements_in_2$fuel»,
+      «$block_requirements_in_3$fuel», «$block_requirements_in_6$fuel», AUTH_OP_HANDLER, beq_iff_eq,
+      ↓reduceIte, call,
+      Option.bind_eq_bind, Option.bind_some, Bool.not_false]
+    exact fuel spare (by unfold spare; omega)
+
+abbrev rootAfterRule : Nat := 3
+abbrev handlerEntry : Nat := rootRuleEntry + rootAfterRule
+
+theorem lookup_handler (z : WalkStops) (rounds : Nat) (g : Words) (gi : GraphIdx) (b : Bfs)
+    (eff src : DefinitionId) (r : Reqs) (result : Words × Bfs)
+    (rule : RuleRun z g gi eff (bfs_clear b).2 true r)
+    (next : QueueRun z rounds g gi 0 (queueRoot z { (bfs_clear b).2 with r := r } src) result) :
+    LookupRun z rounds g gi b AUTH_OP_HANDLER eff.pkg eff.item src.pkg src.item result := by
+  obtain ⟨check, start, ready⟩ := rule
+  obtain ⟨run, cost, fuel⟩ := next
+  obtain ⟨init, seed⟩ := (emitted_enqueue z.rules.find { (bfs_clear b).2 with r := r } src GATE_NONE).2
+  constructor
+  · simp only [lookupGraph, open_requirements_in, «open_$block_requirements_in_0»,
+      «open_$block_requirements_in_2», «open_$block_requirements_in_3», «open_$block_requirements_in_6»,
+      «open_$block_requirements_in_9», «open_$block_requirements_in_10», «open_$block_requirements_in_7»,
+      Id.run, pure, AUTH_OP_HANDLER, beq_iff_eq, ↓reduceIte, visitRule, check, Bool.not_true, Bool.false_eq_true]
+    exact run
+  · refine ⟨start + init + cost + handlerEntry, ?_⟩
+    intro f enough
+    let spare := f - handlerEntry
+    have total : f = spare + handlerEntry := by unfold spare; omega
+    have call := ready (spare + rootAfterRule) (by unfold spare; omega)
+    have put := seed (spare + 1) (by unfold spare; omega)
+    dsimp only at put
+    rw [total]
+    simp only [«requirements_in$fuel», «$block_requirements_in_0$fuel», «$block_requirements_in_2$fuel»,
+      «$block_requirements_in_3$fuel», «$block_requirements_in_6$fuel», «$block_requirements_in_9$fuel»,
+      «$block_requirements_in_10$fuel», «$block_requirements_in_7$fuel», AUTH_OP_HANDLER, beq_iff_eq,
+      ↓reduceIte, call,
+      Option.bind_eq_bind, Option.bind_some, Bool.not_true, Bool.false_eq_true]
+    erw [put]
+    simp only [Option.bind_some]
+    exact fuel spare (by unfold spare; omega)
+
+theorem emitted_requirements (z : WalkStops) (idx : IndexStops) (rounds : Nat) (g : Words)
+    (kind a i c d : UInt64) (result : Words × Bfs)
+    (run : LookupRun z rounds g (indexed idx g) bfs_new kind a i c d result) :
+    graphRequirements z idx rounds g kind a i c d = result.1 ∧
+    Sufficient (fun f => «requirements$fuel» f g kind a i c d) result.1 := by
+  obtain ⟨eq, cost, ready⟩ := run
+  obtain ⟨start, init⟩ := (emitted_index idx g).2
+  constructor
+  · simp only [graphRequirements, open_requirements, «open_$block_requirements_0», Id.run, pure, eq]
+  · refine ⟨start + cost + 1, ?_⟩
+    intro f enough
+    have built := init (f - 1) (by omega)
+    have lookup := ready (f - 1) (by omega)
+    rw [← Nat.sub_add_cancel (show 1 ≤ f by omega)]
+    simp only [«requirements$fuel», built, lookup, Option.bind_eq_bind, Option.bind_some]
+    rfl
+
 end Vesper.ForgeCorrespondence

@@ -790,6 +790,50 @@ fn generated_call_of_spliced_caller_global_is_attributed_to_the_macro() {
 }
 
 #[test]
+fn the_first_fault_stops_the_queue_after_direct_and_handler_requirements() {
+    let operation = OperationKind::Use { def: SNEAKY };
+    let mut g = AuthorityGraph::new("queue-fault");
+    g.add_node(
+        AuthorityNode::new(SNEAKY)
+            .direct(net())
+            .calls(GHOST)
+            .edge(GraphEdge::Handler {
+                effect: NET_EFFECT,
+                handler: TCP_HANDLER,
+            })
+            .edge(GraphEdge::Unresolved {
+                note: "last edge".into(),
+            }),
+    )
+    .unwrap();
+    // The queued missing node is not visited until all root edges are read.
+    assert_eq!(
+        g.requirements(&operation),
+        Err(GraphFault::MissingHandlerRule {
+            effect: NET_EFFECT,
+            path: vec![SNEAKY],
+        })
+    );
+    g.add_handler_rule(HandlerRule {
+        effect: NET_EFFECT,
+        requires: [ffi(LIB_A)].into(),
+    })
+    .unwrap();
+    assert_eq!(
+        g.requirements(&operation),
+        Err(GraphFault::Unresolved {
+            at: SNEAKY,
+            note: "last edge".into(),
+            path: vec![SNEAKY],
+        })
+    );
+    assert_eq!(
+        g.requirements(&OperationKind::IndirectCall),
+        Err(GraphFault::UnknownCallee)
+    );
+}
+
+#[test]
 fn graph_faults_report_the_exact_variant_note_and_path() {
     let mut g = AuthorityGraph::new("faults");
     g.add_node(AuthorityNode::new(APP_PRINT).edge(GraphEdge::Unresolved {

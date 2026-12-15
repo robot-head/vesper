@@ -2,6 +2,46 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 export, parser and traversal checks (#7802)
+
+**Owner review requested** for §§1 and 12, the matrix and this evidence.
+The ABI comparator now shares its actual offset loop and branch checks
+with the Chapter 1 replay. The standalone extraction combines the body of
+`packages/vesper-semver/src/abi.ves` with `util.ves`'s `sw`. With the
+`c5dce75c1` CLI, optimized and unoptimized reports agreed. Four changed
+block names and three altered reports were refused. Focused replay checked
+11 roots, including the agreement of the opened and fuelled decisions on
+all representable lengths and transport for accepted clients. Only
+`propext`, `Classical.choice` and `Quot.sound` were used. This check
+assumes faithful export identities. It does not establish binary coverage.
+Reproduce through the Chapter 1 command below with the new matrix.
+
+The Stage 2 guest ran the ABI module's test cases, including empty
+offsets, absent fields, zero alignment and the payload boundary. The
+shipped CLI's `test` command declined to run them. The 25 earlier
+guest cases passed at `c5dce75c1`. The first merged bootstrap attempt
+ended with exit 137 under memory pressure. No success is inferred from
+this attempt.
+
+The parser extraction checks the actual trivia loop, ordinal lookup
+and binary operator decision. Focused kernel replay accepted 16 roots
+and 66 required dependencies over 8,837 constants with the same permitted
+axioms. Grouping probes passed under Stage 2 and the native compiler.
+Recursive AST construction is still open. Naming the lexer operations
+preserved the projection of both scanner IR reports and all six controls.
+
+The next commands cover the guest and the relocated SemVer Bazel inputs.
+The reverse dependency query included both the Stage 2 guest and the
+port harness. The 30 Forge authority tests and 13 targeted CLI tests
+passed. Formatting covered 97 Vesper files. Stage 2 lint returned 91
+partial reports and 2,556 diagnostics. The AST and parser lost four
+and one findings respectively with none added by code and function.
+
+```text
+env WASMTIME_BIN=WASMTIME cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- stage2_semver_export_compatibility --exact --nocapture
+bazel query 'rdeps(//crates/vesper-stage2-gate:all + //crates/vesper-port-harness:all, //packages/vesper-semver:files)'
+```
+
 ## Chapter 1 integration with d1ee94dd6 (#7802)
 
 **Owner review requested** for the SemVer package reference and this record.
@@ -126,6 +166,34 @@ CLI after parsing the corrected header.
 bazel build //:cli_wasm //:vesper-port-builder.wasm
 env VESPER_PORT_COMPILER=NATIVE VESPER_PORT_BUILDER=BUILDER.wasm VESPER_PORT_WASMTIME=WASMTIME VESPER_STAGE2_SERIAL=1 cargo +1.100.0 test --locked -p vesper-forge --test authority
 WASMTIME run --dir .::. CLI.wasm forge lean tests/fixtures/lean_extract/escrow_views.ves
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
+```
+
+## Chapter 1 closed optimizer imports (#7802)
+
+**Owner review required for the manuscript and evidence matrix.** The
+closed optimizer receives only an AST and encoded type rows. The proof
+compares every generated hash, spelling and probe block at arbitrary
+fuel using the two nominal interner types, then transfers symbol and
+operator lookup. `closed_run` gives the actual entry equation, including
+exhaustion. `closed_history` recovers the ordered attempts, decoded
+graph plans and linked allocator conclusion without supplying a lookup
+or search callback. It requires an insertion history and representable sizes. The
+proof works at every fuel depth because increasing the lookup budget
+preserves completed results, including misses. Search termination and
+whole-compiler executable equivalence remain open.
+
+Stage 2 optimized and unoptimized extraction and report checks passed
+in scratch. Lean 4.35.0 compiled the combined module with the generated
+string-view IR and corrected header proof. Kernel replay checked 10,790
+declarations for 12 claims and 190 required dependencies with no macro
+markers and only `propext`, `Classical.choice` and `Quot.sound`. The
+audit requires both emitted range readers directly because Lean reduces
+the range transfer equation by definitional equality. `aspect manuscript
+test` passed. Repeat the full replay on the integrated scanner changes.
+
+```text
+aspect manuscript test
 aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 ```
 
@@ -504,6 +572,16 @@ aspect manuscript test
 aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
 ```
+
+## Chapter 1 Forge graph walk branches (#7802)
+
+**Owner review requested** for graph traversal, the evidence matrix, gap 22 and this record.
+
+Use the definition search commands below. Aspect now checks every executable successor in the extraction, including the wrapper and all `requirements_in` blocks. It checks the entry argument order and rejects changed insertion and handler branches. Isolated optimized and unoptimized extraction and reports matched. Two Stage 2 builds produced the same combined Lean source (SHA-256 `542f6f1b3512f74558613ab1ecd50280e8396f83432d45afbd9e953c3035acaf`). Lean 4.35.0 kernel replay checked 217 Forge theorems in two requests with only `propext`, `Classical.choice` and `Quot.sound`. The declared dependencies passed.
+
+The local step proofs cover packed direct inputs, calls, handlers, unresolved edges, queue visits and exhaustion. Entry proofs cover indirect, use and handler operations. `emitted_requirements` connects the wrapper to the graph index and the enclosed lookup. These implications still require valid intermediate states and matching results for the invoked branches. A proof deriving them for the entire traversal from the input graph remains necessary.
+
+The queue build passed all 30 authority tests, including the order of faults across a queued missing node, a handler rule and a later unresolved edge. Rust formatting and the Clippy driver passed.
 
 ## Chapter 1 Forge graph report writers (#7802)
 

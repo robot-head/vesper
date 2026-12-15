@@ -9446,6 +9446,30 @@ pub fn main() -> u64 { call(42) }
 }
 
 #[test]
+fn stage2_semver_export_compatibility() {
+    const STEM: &str = "semver-export-check";
+    const ABI: &str = "packages/vesper-semver/src/abi.ves";
+    const IMPORTS: &str = "use @vesper/semver::abi::{Layout, export_compatible};";
+    const MAIN: &str = r#"
+pub fn main() -> u64 {
+    if test_export_compatibility() && test_export_boundaries() { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let abi = std::fs::read_to_string(repo().join(ABI)).unwrap();
+        let (_, tests) = abi.split_once("\ntest {").expect("ABI tests");
+        let cases = tests
+            .trim_end()
+            .strip_suffix('}')
+            .expect("closed ABI tests");
+        let source = format!("{IMPORTS}\n{cases}\n{MAIN}");
+        let package = manifest(STEM, &[], &["semver"]);
+        let component = build(STEM, &package, &source).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
 fn stage2_editor_guard_counts_effect_grade_terms() {
     const STEM: &str = "editor-grade-terms";
     const PROBE: &str = r#"
