@@ -83,6 +83,14 @@ unanswered request. Inspect `batch.report` after draining, then poll the
 server to transmit the queued replies. For streaming or WebTransport
 applications use the event API directly.
 
+Both the Vesper service and the Rust handler bridge use the same Vesper
+header rules. The request bridge omits the original host field after
+converting authority. The response bridge lowercases ASCII field names
+and skips connection-specific fields and the supplied content length.
+The HTTP/3 layer computes the body length. The bridge tests exercise
+all 108,160 ASCII case combinations of the six filtered names and check
+that similarly named fields, repeated values and their order survive.
+
 After polling, call `warp_events` on the role's connection and iterate
 `next_event` until `EventKind::NoEvent`. The batch owns its HTTP and
 session bytes, so subsequent polls leave the prior batch intact. Use
