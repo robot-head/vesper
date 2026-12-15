@@ -81,7 +81,7 @@ ioctl replay with the same helper and live user-mode faults. It returns
 0 on success, 77 for unavailable restore support or 1 on failure.
 Use an external timeout for guest execution because the exit budget
 only counts returned calls.
-The disk, network and socket backends are per-run in-memory devices.
+By default the disk, network and socket backends run in memory.
 The guest output combines writes to port 0x10 and VirtIO console data.
 
 Use `run_configured_image(options, devices, demand, in elf, in cmdline,
@@ -105,8 +105,32 @@ The default is 02:00:00:00:00:01, 1500 and one pair. Each pair has
 its own RX backlog. With multiple pairs the driver can negotiate
 `CTRL_VQ` and `MQ`, then send a control command to enable additional
 pairs. Shrinking the count discards queued frames on disabled pairs.
-A TX kick services only the associated RX queue. The host loops frames
-back within the same pair and never opens a host network interface.
+A TX kick services only the associated RX queue. The default
+`NetworkBackend::Loopback` loops frames back within that pair.
+
+To exchange Ethernet frames with a local peer, set the backend before
+calling `run_configured_image`. For example, a single queue pair can use
+one end of a connected Linux `AF_UNIX`, `SOCK_DGRAM` socket pair.
+
+```vesper
+let mut devices = default_devices();
+devices.network.backend = NetworkBackend::LocalFrames([fd, -1, -1, -1, -1, -1, -1, -1]);
+```
+
+The first `pairs` entries identify the sockets in queue order. The host
+checks that each is connected and rejects repeated descriptor numbers,
+streams and nonlocal peers before loading the guest. The caller owns
+the descriptors, must keep them open and must reserve them for the
+host until the run returns. Each datagram carries one Ethernet frame
+without the VirtIO header. No interface or listener is created.
+
+The host polls active, ready receive queues before interrupt delivery
+at each console, MMIO or interrupt-window exit. A datagram cannot wake
+a running vCPU. Each poll reads at most 256 datagrams per pair and
+stops at a full backlog. The host discards truncated and undersized
+packets. A nonblocking send failure increments `network_delivery_errors`.
+A permanent socket failure takes the network device offline for the
+rest of the run and raises a configuration-change interrupt.
 
 Set `devices.vsock` to a `SocketOptions` value to select the guest CID
 and local echo listeners. The default CID is 3 and valid CIDs run from 3
@@ -126,6 +150,7 @@ following values after guest RAM has been released.
 | `disk` | Final working image including writes since the last FLUSH |
 | `flushed` | Contents at the last FLUSH, or the original image before the first FLUSH |
 | `block`, `network`, `vsock` | Device counters from the shared VirtIO models |
+| `network_delivery_errors` | Accepted transmissions that failed to reach the local socket |
 | `console_bus`, `block_bus`, `network_bus`, `vsock_bus` | MMIO notifications, captured and completed chains, interrupt and feature counters |
 
 Both images are empty when no disk was attached. The block backend
@@ -520,7 +545,7 @@ fixture, which runs before the live probe.
 | Probe, guest execution and shutdown | `kvm`, `boot`, replay setup and teardown failures | Live port, PVH, IRQ and demand-paged guest tests require access to KVM. |
 | MMIO and split and packed virtqueues | `mmio_port`, `virtqueue`, `virtio_packed`, `ring_reset`, `devices`, `device_features`, replay | Guest-driven checks on KVM remain. The Vesper runner bounds each notification to 1 MiB. |
 | Block | `block_port`, `device_features`, `boot`, replay queue 7 in both ring formats, read-only error and missing MQ negotiation | Validate the disk probe and per-queue completions with a real guest driver. |
-| Network | `net_port`, `device_features`, replay loopback, split-frame retry, invalid mergeable chains and multiqueue control | Live guest-driver coverage remains. Loopback provides no external frame source, link-change callback or TX consumer. |
+| Network | `net_port`, `device_features`, replay loopback, split-frame retry, invalid mergeable chains, multiqueue control and real local datagrams in both directions | Live guest-driver coverage remains. The host polls local frames at vCPU exits. |
 | Vsock and VM generation | `vsock_port`, `vmgenid_port`, replay stream and packet traffic with default and custom CIDs and ports | The runner uses an in-memory peer. Host-initiated connections and live transport reset have no guest-run callback. VM generation updates are tested separately from KVM boot. |
 | Snapshot, fork and restore | `fork`, `fork_wire_port`, `snapshot`, `hotset`, `hotset_store`, `shared_memfd`, `huge_memfd`, `uffd`, host unit tests | Rust owns the CAS and fork orchestration and shared atomic byte access. Hardware limits for restore are listed above. |
 | Sandbox and proof checks | `seccomp`, `lean_model` | The filter model and proof checks run separately from the Rust VMM thread's filter installation. |

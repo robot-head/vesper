@@ -4,6 +4,8 @@
 use vesper_aether::host::*;
 use vesper_aether::slot_plan::KVM_MEM_READONLY;
 
+const PORT_SLOTS: u32 = 2;
+
 #[test]
 fn kvm_guest_writes_port_or_reports_unavailable() {
     match probe_kvm() {
@@ -31,7 +33,7 @@ fn kvm_guest_writes_port_or_reports_unavailable() {
             let run = run_port_write_guest(0x2a).expect("guest run");
             assert_eq!(run.port, 0x10);
             assert_eq!(run.value, 0x2a);
-            assert_eq!(run.plan.regions().len(), 2);
+            assert_eq!(run.plan.regions().len(), PORT_SLOTS as usize);
             assert_eq!(run.plan.regions()[1].flags, KVM_MEM_READONLY);
             eprintln!("KVM guest ran: {run:?}");
         }
@@ -72,6 +74,7 @@ mod runner {
     const PROBE: &str = "probe";
     const PORT: &str = "port";
     const PVH: &str = "pvh";
+    const REPLAY_PASSED: &[u8] = b"Aether KVM_RUN replay passed\n";
     const EXIT_BUDGET: u32 = 16;
     const EXIT_OFFSET: usize = 16;
     const SKIP: i32 = 77;
@@ -83,12 +86,12 @@ mod runner {
         guest_phys_bits: 0,
     };
 
-    fn invoke(mode: &str, args: &[&str]) -> Output {
+    fn runner() -> Command {
         Command::new(std::env::var_os("VESPER_AETHER_KVM").expect("missing Vesper KVM runner"))
-            .arg(mode)
-            .args(args)
-            .output()
-            .unwrap()
+    }
+
+    fn invoke(mode: &str, args: &[&str]) -> Output {
+        runner().arg(mode).args(args).output().unwrap()
     }
 
     struct Expected<'a> {
@@ -233,7 +236,19 @@ mod runner {
         const VALUE: u8 = 42;
         let value = VALUE.to_string();
         let port_args = [PORT, &value];
-        let limits = match probe_kvm() {
+        // The full ioctl replay, including the AF_UNIX frame exchanges,
+        // must complete even on a host that refuses the live guests.
+        let probe = probe_kvm();
+        let smoke = runner().output().unwrap();
+        assert_eq!(smoke.stdout, REPLAY_PASSED);
+        let both_guests = probe
+            .as_ref()
+            .is_ok_and(|limits| limits.readonly_mem && limits.max_slots >= PORT_SLOTS);
+        assert_eq!(
+            smoke.status.code(),
+            Some(if both_guests { 0 } else { SKIP })
+        );
+        let limits = match probe {
             Ok(limits) => limits,
             Err(reason) => {
                 assert!(

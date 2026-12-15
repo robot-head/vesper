@@ -38,6 +38,8 @@ pub copy enum Fixture {
     BlockMissingStatus,
     BlockTableWrite,
     Network,
+    NetworkLocal,
+    NetworkClosed,
     NetworkHint,
     NetworkMerge,
     NetworkMulti,
@@ -1139,6 +1141,9 @@ fn packed_block_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] 
 // A split TX chain loops back to a larger scatter/gather RX chain.
 // Poison after the payload checks that only the used length is copied.
 const PAIR_NOTIFY: u32 = 24;
+const NETWORK_LOCAL_HALT: u32 = PAIR_NOTIFY +% 1;
+const CHECK_CARRIER: u32 = NETWORK_LOCAL_HALT +% 1;
+const NETWORK_CLOSED_HALT: u32 = CHECK_CARRIER +% 1;
 const PAIR_HALT: u32 = 30;
 const NETWORK_RETRY_HALT: u32 = 26;
 
@@ -1353,6 +1358,46 @@ fn merge_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
 }
 
 fn network_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
+    if h.fixture == Fixture::NetworkClosed {
+        if step == NETWORK_LOCAL_HALT {
+            return pair_access(in h, 2, false);
+        }
+        if step == CHECK_CARRIER {
+            if word(h.area, 40) != 0xa5a5a5a500000100 {
+                return (-1, EIO);
+            }
+            return pair_access(in h, 28, false);
+        }
+        if step == NETWORK_CLOSED_HALT {
+            if word(h.area, 40) != 0xa5a5a5a500000003 {
+                return (-1, EIO);
+            }
+            put(h.area, 8, 5);
+            return (0, 0);
+        }
+    }
+    if h.fixture == Fixture::NetworkLocal {
+        if step == PAIR_NOTIFY {
+            if word(h.code, 0x15000) != 1 << 16
+                || word(h.code, 0x15004) != 32 << 32
+                || word(h.code, 0x19000) != 0
+                || word(h.code, 0x19008) != 0x3333333300010000
+                || word(h.code, 0x1a000) != 0x3333333333333333
+                || word(h.code, 0x1a008) != 0x3333333333333333
+                || word(h.code, 0x1a010) != MMIO_POISON
+            {
+                return (-1, EIO);
+            }
+            return pair_access(in h, step, false);
+        }
+        if step == NETWORK_LOCAL_HALT {
+            if word(h.code, 0x18000) != 1 << 16 || word(h.code, 0x18004) != 0 {
+                return (-1, EIO);
+            }
+            put(h.area, 8, 5);
+            return (0, 0);
+        }
+    }
     // The first receive notification announces zero chains even though
     // one is posted. TX must respect that bound until another RX kick.
     if h.fixture == Fixture::NetworkHint {
@@ -1752,6 +1797,8 @@ fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
         Fixture::NetworkMulti => return network_multi(in h, index -% IO_RUN),
         Fixture::Network
         | Fixture::NetworkHint
+        | Fixture::NetworkLocal
+        | Fixture::NetworkClosed
         | Fixture::NetworkTxWritable
         | Fixture::NetworkRxTable => return network_trace(in h, index -% IO_RUN),
         Fixture::Block
@@ -2079,6 +2126,17 @@ pub fn save_devices(inout h.{ok, fixture, devices}: Driver, sink report: DeviceR
                 && report.block_bus.chains_completed == widen_u64(BLOCK_HALT -% BLOCK_NOTIFY)
                 && report.disk.try_read_u64_le(SECOND_SECTOR) == Option::Some(UNFLUSHED_WORD)
                 && report.flushed.try_read_u64_le(SECOND_SECTOR) == Option::Some(FLUSHED_WORD),
+        Fixture::NetworkClosed =>
+            report.network.tx_frames == 1
+                && report.network.rx_frames == 0
+                && report.network_delivery_errors == 1
+                && report.network_bus.chains_completed == 1,
+        Fixture::NetworkLocal =>
+            report.network.tx_frames == 1
+                && report.network.rx_frames == 1
+                && report.network.rx_dropped_backlog == 2
+                && report.network_delivery_errors == 0
+                && report.network_bus.chains_completed == 2,
         Fixture::NetworkMerge =>
             report.network.tx_frames == 1
                 && report.network.rx_frames == 1
@@ -2149,6 +2207,8 @@ pub fn complete(in h: Driver, status: i64) -> bool {
         Fixture::ProbeOnly => h.calls == PROBE_CALLS && status == 0,
         Fixture::Guest => h.calls == HALT_RUN +% 1 && status == 0,
         Fixture::Pvh => h.calls == HALT_RUN +% 1 && status == 0,
+        Fixture::NetworkClosed => h.calls == IO_RUN +% NETWORK_CLOSED_HALT && status == 0,
+        Fixture::NetworkLocal => h.calls == IO_RUN +% NETWORK_LOCAL_HALT && status == 0,
         Fixture::NetworkMulti => h.calls == IO_RUN +% NETWORK_MULTI_HALT && status == 0,
         Fixture::NetworkMergeShort => h.calls == IO_RUN +% PAIR_NOTIFY && status == 1,
         Fixture::NetworkMergeBad => h.calls == IO_RUN +% PAIR_NOTIFY +% 1 && status == 1,
