@@ -348,12 +348,15 @@ fn run_update(
         .transpose()?
         .unwrap_or_default();
     let mut diagnostic = Vec::new();
-    let initial = binding::tuf_resume_diagnose(
+    let mut wire = Vec::new();
+    let initial = binding::tuf_resume_plan(
         bootstrap,
         &clock_text(started)?,
         repository_id,
         &previous,
         &budget,
+        local.is_some(),
+        &mut wire,
         &mut diagnostic,
     );
     if initial.is_empty() {
@@ -363,24 +366,13 @@ fn run_update(
         return crate::fail("invalid trusted root or checkpoint");
     }
     if let Some(local) = local {
-        let wire = binding::tuf_update_progress(
-            bootstrap,
-            &[],
-            &[],
-            &clock_text(started)?,
-            repository_id,
-            &previous,
-            &budget,
-            &[],
-            &[],
-        );
         let initial_state = crate::Checkpoint::from_json(&wire, limits)?;
         if let Some(store) = sink {
             store.commit(&initial_state)?;
         }
-        *progress = Some(initial_state.clone());
-        local.stage(&initial_state, &wire)?;
+        local.stage(progress.insert(initial_state), &wire)?;
     }
+    drop(wire);
     let mut pending = Vec::new();
     let mut updates = Vec::new();
     let mut update_ends = Vec::new();

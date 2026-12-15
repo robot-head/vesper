@@ -23,10 +23,12 @@ The opt-in path bypasses the Tough repository loader. It returns
 progress to the caller and does not persist it.
 
 On Unix, `updater::start_update_direct(store, request)` runs this local
-verifier on an admitted worker thread. It saves the authenticated starting
-checkpoint before staging and syncs each new verified prefix before the
-next planned read. Dropping the handle leaves the worker holding the lock
-until it finishes. A failed commit prevents delivery of the target bytes.
+verifier on an admitted worker thread. Vesper decodes and verifies the prior
+state once, then returns the trusted root and the corresponding starting
+checkpoint together. The worker saves it before staging and syncs each
+new verified prefix before the next planned read. If the handle is dropped,
+the worker retains the lock until it finishes. A failed commit prevents
+delivery of the target bytes.
 The worker uses Vesper for checkpoint time parsing and requires no Tokio
 runtime. The default `start_update` still uses Tough.
 
