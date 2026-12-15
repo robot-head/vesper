@@ -10308,3 +10308,383 @@ theorem operation_result (session : UInt64) (version : String)
       history resolved notes cover errors ids⟩
 
 end Vesper.ForgeCorrespondence
+
+namespace Vesper.ForgeCorrespondence
+open TableEquations
+open ForgeHost
+
+def binderSteps (stop : OriginResumeLoop) : Nat → OriginResumeLoop
+  | 0 => stop
+  | k + 1 =>
+    let step := «open_$block_push_binder_2» («open_$block_push_binder_4» (binderSteps stop k))
+    «open_$block_push_binder_1» step «open_$block_push_binder_3»
+
+def appendResolver (r : R) (scopes : List UInt64) :=
+  ((), {r with out := r.out ++ scopes.toArray})
+
+theorem binder_loop (stop : OriginResumeLoop) (scopes : List UInt64)
+    (i n start : UInt64) (r : R)
+    (read : Segment r.sp (start + i).toNat scopes) (room : i.toNat + scopes.length = n.toNat) :
+    binderSteps stop (scopes.length + 1) i n start r = appendResolver r scopes ∧
+    Sufficient (fun f => «$block_push_binder_1$fuel» f i n start r) (appendResolver r scopes) := by
+  induction scopes generalizing i r with
+  | nil =>
+    have last : ¬ i < n := by simp [UInt64.lt_iff_toNat_lt, ← room]
+    simp only [appendResolver, Array.append_empty]
+    constructor
+    · rw [List.length_nil, binderSteps]
+      simp only [«open_$block_push_binder_1», «open_$block_push_binder_3», Id.run, pure,
+        last, decide_false, Bool.false_eq_true, ↓reduceIte]
+    · refine ⟨pushExit, ?_⟩
+      intro f enough
+      rw [← Nat.sub_add_cancel enough]
+      simp only [«$block_push_binder_1$fuel», «$block_push_binder_3$fuel», last, decide_false,
+        Bool.false_eq_true, ↓reduceIte]
+      rfl
+  | cons x rest ih =>
+    simp only [List.length_cons] at room
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have value : sq r.sp (start + i) = x := segment_head read
+    let updated := {r with out := r.out.push x}
+    obtain ⟨next, cost, fuel⟩ := ih (i + 1) updated
+      (by rw [← UInt64.add_assoc]; exact (segment_tail read).1) (by rw [index_next more]; omega)
+    have result : appendResolver r (x :: rest) = appendResolver updated rest := by
+      simp only [appendResolver, updated, Array.push_eq_append, ← List.toArray_cons, Array.append_assoc]
+    rw [result]
+    constructor
+    · rw [List.length_cons, binderSteps]
+      simp only [«open_$block_push_binder_1», «open_$block_push_binder_2», «open_$block_push_binder_4»,
+        Id.run, pure, more, decide_true, ↓reduceIte, value]
+      exact next
+    · refine ⟨cost + pushStride, ?_⟩
+      intro f enough
+      rw [← Nat.sub_add_cancel (show pushStride ≤ f by omega)]
+      simp only [«$block_push_binder_1$fuel», «$block_push_binder_2$fuel», «$block_push_binder_4$fuel»,
+        more, decide_true, ↓reduceIte, value]
+      exact fuel _ (by omega)
+
+structure BinderRow where
+  binder : UInt64
+  token : UInt64
+  scopes : List UInt64
+
+def BinderRow.words (row : BinderRow) :=
+  REC_BINDER :: row.binder :: row.token :: row.scopes.length.toUInt64 :: row.scopes
+
+def pushBinder (stop : OriginResumeLoop) (r : R) (binder token first n : UInt64) :=
+  open_push_binder («open_$block_push_binder_0» (binderSteps stop (n.toNat + 1))) r binder token first n
+
+theorem emitted_binder (stop : OriginResumeLoop) (r : R) (row : BinderRow)
+    (first : UInt64) (scopes : Segment r.sp first.toNat row.scopes) :
+    let n := row.scopes.length.toUInt64
+    let out := appendResolver r row.words
+    pushBinder stop r row.binder row.token first n = out ∧
+      Sufficient (fun f => «push_binder$fuel» f r row.binder row.token first n) out := by
+  have bound := segment_bound scopes
+  have size : row.scopes.length.toUInt64.toNat = row.scopes.length := Nat.mod_eq_of_lt (by omega)
+  let head := (((r.out.push REC_BINDER).push row.binder).push row.token).push row.scopes.length.toUInt64
+  let initial := {r with out := head}
+  obtain ⟨run, cost, fuel⟩ := binder_loop stop row.scopes 0 row.scopes.length.toUInt64 first initial
+    (by simpa using scopes) (by simp [size])
+  have report : appendResolver r row.words = appendResolver initial row.scopes := by
+    have append : r.out ++ row.words.toArray = head ++ row.scopes.toArray := by
+      apply Array.toList_inj.mp
+      simp [head, BinderRow.words]
+    simp only [appendResolver, initial, append]
+  dsimp only
+  rw [report]
+  constructor
+  · unfold pushBinder
+    rw [size]
+    exact run
+  · refine ⟨cost + pushEntry, ?_⟩
+    intro f enough
+    rw [← Nat.sub_add_cancel (show pushEntry ≤ f by omega)]
+    simp only [«push_binder$fuel», «$block_push_binder_0$fuel»]
+    exact fuel _ (by omega)
+
+structure ReferenceRow where
+  token : UInt64
+  symbol : UInt64
+  resolution : Res
+  pre : UInt64
+
+def ReferenceRow.words (row : ReferenceRow) :=
+  [REC_REFERENCE, row.token, row.symbol, row.resolution.tag, row.resolution.a, row.resolution.b, row.pre]
+
+theorem emitted_reference (r : R) (row : ReferenceRow) :
+    push_reference r row.token row.symbol row.resolution row.pre = appendResolver r row.words := by
+  simp only [push_reference, «$block_push_reference_0», Id.run, pure, appendResolver]
+  have append : r.out ++ row.words.toArray =
+      ((((((r.out.push REC_REFERENCE).push row.token).push row.symbol).push row.resolution.tag).push
+        row.resolution.a).push row.resolution.b).push row.pre := by
+    apply Array.toList_inj.mp
+    simp [ReferenceRow.words]
+  rw [append]
+  rfl
+
+variable {π : Type}
+
+inductive ResolverWrite (π : Type) where
+  | binder (state : R) (first : UInt64) (row : BinderRow)
+  | reference (state : R) (row : ReferenceRow)
+  | operation (step : OperationStep π)
+
+def ResolverWrite.before : ResolverWrite π → R
+  | .binder state _ _ | .reference state _ => state
+  | .operation step => step.state
+
+def ResolverWrite.words : ResolverWrite π → List UInt64
+  | .binder _ _ row => row.words
+  | .reference _ row => row.words
+  | .operation step => step.row.words
+
+def ResolverWrite.op : ResolverWrite π → Option (OperationStep π)
+  | .operation step => some step
+  | _ => none
+
+def ResolverWrite.Valid (order : KeyOrder (TokenOrigin π)) (table : List (TokenOrigin π)) :
+    ResolverWrite π → Prop
+  | .binder r first row => Segment r.sp first.toNat row.scopes ∧
+      row.scopes.length < 2^System.Platform.numBits
+  | .reference _ _ => True
+  | .operation step => step.Valid order table
+
+def ResolverWrite.run (stop : OriginResumeLoop) : ResolverWrite π → Unit × R
+  | .binder state first row =>
+    pushBinder stop state row.binder row.token first row.scopes.length.toUInt64
+  | .reference state row => push_reference state row.token row.symbol row.resolution row.pre
+  | .operation step => step.push stop
+
+def ResolverWrite.Converges (writer : ResolverWrite π) (result : Unit × R) : Prop :=
+  match writer with
+  | .binder state first row =>
+    Sufficient (fun f => «push_binder$fuel» f state row.binder row.token first row.scopes.length.toUInt64) result
+  | .reference state row => push_reference state row.token row.symbol row.resolution row.pre = result
+  | .operation step =>
+    let row := step.row
+    Sufficient (fun f => «push_op$fuel» f step.state row.kind row.a row.b row.c row.d row.token step.start) result
+
+theorem writer_output {order : KeyOrder (TokenOrigin π)} {table : List (TokenOrigin π)}
+    {writer : ResolverWrite π} (valid : writer.Valid order table) (stop : OriginResumeLoop) :
+    writer.Converges (writer.run stop) ∧
+      (writer.run stop).2.out.toList = writer.before.out.toList ++ writer.words := by
+  cases writer with
+  | binder state first row =>
+    obtain ⟨run, bound⟩ := emitted_binder stop state row first valid.1
+    rw [ResolverWrite.run, run]
+    exact ⟨bound, by simp [appendResolver, ResolverWrite.before, ResolverWrite.words]⟩
+  | reference state row =>
+    refine ⟨rfl, ?_⟩
+    rw [ResolverWrite.run, emitted_reference]
+    simp [appendResolver, ResolverWrite.before, ResolverWrite.words]
+  | operation step =>
+    obtain ⟨before, atStart, pool⟩ := valid.pool
+    obtain ⟨run, bound⟩ := emitted_operation stop _ step.row _ before atStart pool valid.fits
+    rw [ResolverWrite.run, OperationStep.push, run]
+    exact ⟨bound, by simp [originResult, ResolverWrite.before, ResolverWrite.words]⟩
+
+abbrev ResolverItem := HostOperation ExpansionId × Nat
+
+def projected (step : OperationStep π) : ResolverItem :=
+  (step.operation, step.row.token.toUSize.toNat)
+
+def readResolver (order : KeyOrder (TokenOrigin π)) (tokens : List (TokenOrigin π)) :
+    Nat → List UInt64 → Option (List ResolverItem)
+  | _, [] => some []
+  | 0, _ :: _ => none
+  | fuel + 1, tag :: rest => do
+    let words := tag :: rest
+    if tag = REC_BINDER then
+      let n ← words[BINDER_WORDS - 1]?
+      readResolver order tokens fuel (words.drop (BINDER_WORDS + n.toUSize.toNat))
+    else if tag = REC_REFERENCE then
+      readResolver order tokens fuel (words.drop REFERENCE_WORDS)
+    else
+      let (op, token, after) ← readOperation order tokens words
+      return (op, token) :: (← readResolver order tokens fuel after)
+
+theorem header_width (capacity : UInt64) : (header capacity).size = OUT_WORDS := by
+  rfl
+
+theorem binder_cursor {order : KeyOrder (TokenOrigin π)} {tokens : List (TokenOrigin π)}
+    (fuel : Nat) (row : BinderRow) (tail : List UInt64)
+    (fits : row.scopes.length < 2^64) (small : row.scopes.length < 2^System.Platform.numBits) :
+    readResolver order tokens (fuel + 1) (row.words ++ tail) = readResolver order tokens fuel tail := by
+  have count : (row.words ++ tail)[BINDER_WORDS - 1]? = some row.scopes.length.toUInt64 := by rfl
+  have drop : (row.words ++ tail).drop BINDER_WORDS = row.scopes ++ tail := by rfl
+  have size : row.scopes.length.toUInt64.toUSize.toNat = row.scopes.length := by
+    rw [UInt64.toNat_toUSize, show row.scopes.length.toUInt64.toNat = row.scopes.length from
+      Nat.mod_eq_of_lt fits, Nat.mod_eq_of_lt small]
+  simp only [BinderRow.words, List.cons_append] at count drop ⊢
+  rw [readResolver]
+  simp only [↓reduceIte, count, Option.bind_eq_bind, Option.bind_some, size, ← List.drop_drop, drop, List.drop_left]
+
+theorem reference_cursor {order : KeyOrder (TokenOrigin π)} {tokens : List (TokenOrigin π)}
+    (fuel : Nat) (row : ReferenceRow) (tail : List UInt64) :
+    readResolver order tokens (fuel + 1) (row.words ++ tail) = readResolver order tokens fuel tail := by
+  rfl
+
+theorem skip_operation {order : KeyOrder (TokenOrigin π)} {tokens table : List (TokenOrigin π)}
+    (indexed : OrderedKeys order tokens table) (fuel : Nat) (step : OperationStep π)
+    (valid : step.Valid order table) (tail : List UInt64) :
+    readResolver order tokens (fuel + 1) (step.row.words ++ tail) =
+      (readResolver order tokens fuel tail).map (projected step :: ·) := by
+  have slice : OriginSlice order tokens step.row.indices step.operation :=
+    ⟨table, step.values, step.origins, indexed, valid.lookup, valid.sorted, rfl⟩
+  have fits : step.row.indices.length < 2^64 := by
+    obtain ⟨_, _, pool⟩ := valid.pool
+    have size := valid.fits
+    rw [← Array.length_toList, pool, List.length_append] at size
+    omega
+  have read := read_operation slice rfl fits valid.host tail
+  simp only [ResolverRow.words, List.cons_append] at read ⊢
+  rw [readResolver]
+  simp only [show operationTag ≠ REC_BINDER by decide, show operationTag ≠ REC_REFERENCE by decide,
+    ↓reduceIte, read, Option.bind_eq_bind, Option.bind_some]
+  cases readResolver order tokens fuel tail <;> rfl
+
+variable {α β μ φ : Type}
+
+-- Updates to the remaining resolver fields are unrestricted between writes.
+-- Only the unbroken output buffer and the local writer contracts matter.
+inductive ResolverWrites (order : KeyOrder (TokenOrigin π)) (table : List (TokenOrigin π))
+    (stop : OriginResumeLoop) : Words → List (ResolverWrite π) → Words → Prop where
+  | done {out} : ResolverWrites order table stop out [] out
+  | next {writer : ResolverWrite π} {rest out} (valid : writer.Valid order table)
+      (later : ResolverWrites order table stop (writer.run stop).2.out rest out) :
+      ResolverWrites order table stop writer.before.out (writer :: rest) out
+
+theorem writes_layout {order : KeyOrder (TokenOrigin π)} {table : List (TokenOrigin π)}
+    {stop : OriginResumeLoop} {initial out : Words} {writers : List (ResolverWrite π)}
+    (trace : ResolverWrites order table stop initial writers out) :
+    out.toList = initial.toList ++ writers.flatMap ResolverWrite.words ∧
+      ∀ w ∈ writers, w.Valid order table ∧ w.Converges (w.run stop) := by
+  induction trace with
+  | done => simp
+  | next valid _ ih =>
+    obtain ⟨enough, layout⟩ := writer_output valid stop
+    refine ⟨by simp [ih.1, layout], ?_⟩
+    intro w member
+    rcases List.mem_cons.mp member with rfl | later
+    · exact ⟨valid, enough⟩
+    · exact ih.2 _ later
+
+theorem resolver_cursor {order : KeyOrder (TokenOrigin π)} {tokens table : List (TokenOrigin π)}
+    (indexed : OrderedKeys order tokens table) (writers : List (ResolverWrite π))
+    (valid : ∀ w ∈ writers, w.Valid order table) (fuel : Nat) (room : writers.length ≤ fuel) :
+    readResolver order tokens fuel (writers.flatMap ResolverWrite.words) =
+      some ((writers.filterMap ResolverWrite.op).map projected) := by
+  induction writers generalizing fuel with
+  | nil => cases fuel <;> rfl
+  | cons w rest ih =>
+    cases fuel with
+    | zero => simp at room
+    | succ fuel =>
+      have tail := ih (fun w h => valid w (by simp [h])) fuel (by simpa using room)
+      have head := valid w (by simp)
+      rw [List.flatMap_cons, List.filterMap_cons]
+      cases w with
+      | binder state first row =>
+        have bound := segment_bound head.1
+        rw [ResolverWrite.words, binder_cursor _ _ _ (by omega) head.2]
+        exact tail
+      | reference state row =>
+        rw [ResolverWrite.words, reference_cursor]
+        exact tail
+      | operation step =>
+        rw [ResolverWrite.words, skip_operation indexed _ step head, tail]
+        rfl
+
+def resolveOperations (order : KeyOrder (TokenOrigin π)) (tokens : List (TokenOrigin π)) (report : Words) :=
+  readResolver order tokens report.size (report.toList.drop OUT_WORDS)
+
+theorem stream_cursor {order : KeyOrder (TokenOrigin π)} {tokens table : List (TokenOrigin π)}
+    (indexed : OrderedKeys order tokens table) {capacity : UInt64} {stop : OriginResumeLoop}
+    {writers : List (ResolverWrite π)} {out : Words} (trace : ResolverWrites order table stop (header capacity) writers out)
+    (report : Words) (layout : report.toList.drop OUT_WORDS = out.toList.drop OUT_WORDS) :
+    resolveOperations order tokens report = some ((writers.filterMap ResolverWrite.op).map projected) ∧
+      ∀ w ∈ writers, w.Valid order table ∧ w.Converges (w.run stop) := by
+  obtain ⟨written, valid⟩ := writes_layout trace
+  have drop : report.toList.drop OUT_WORDS = writers.flatMap ResolverWrite.words := by
+    rw [layout, written, ← header_width capacity, ← Array.length_toList, List.drop_left]
+  have bound : ∀ ws : List (ResolverWrite π), ws.length ≤ (ws.flatMap ResolverWrite.words).length := by
+    intro ws
+    induction ws with
+    | nil => simp
+    | cons w rest ih =>
+      have pos : 0 < w.words.length := by
+        cases w <;> simp [ResolverWrite.words, BinderRow.words, ReferenceRow.words, ResolverRow.words]
+      rw [List.length_cons, List.flatMap_cons, List.length_append]
+      omega
+  have enough := bound writers
+  rw [← drop, List.length_drop, show report.toList.length = report.size by simp] at enough
+  rw [resolveOperations, drop]
+  exact ⟨resolver_cursor indexed writers (fun w h => (valid w h).1) _ (by omega), valid⟩
+
+inductive HeaderUpdates : Words → Words → Prop where
+  | start {out} : HeaderUpdates out out
+  | write {initial out i v} : HeaderUpdates initial out → i < OUT_WORDS →
+      HeaderUpdates initial (out.setIfInBounds i v)
+
+theorem header_updates {initial out : Words} (updates : HeaderUpdates initial out) :
+    out.toList.drop OUT_WORDS = initial.toList.drop OUT_WORDS := by
+  induction updates with
+  | start => rfl
+  | write prior bound ih =>
+    rw [← ih]
+    apply List.ext_getElem?
+    intro k
+    rw [List.getElem?_drop, List.getElem?_drop, Array.getElem?_toList, Array.getElem?_toList,
+      Array.getElem?_setIfInBounds_ne (by omega)]
+
+variable {h : HostGate α β ExpansionId μ π}
+
+theorem stream_result (session : UInt64) (version : String)
+    (fragment : φ) (g : HostGraph α) (limits : HostLimits g)
+    (same : h.numbering.auths = g.auths) (fits : h.rows.words.size < 2^64)
+    (z : GateStops) (idx : IndexStops) (stops : WalkStops) (n : Nat)
+    (capacity : GraphCapacity (g.layout limits) n)
+    {limit next : UInt32} {prior : List ExpansionId} (history : CreationLog session limit h.expansion next prior)
+    (tokens table : List (TokenOrigin π)) (order : KeyOrder (TokenOrigin π))
+    (indexed : OrderedKeys order tokens table) (known : tokens.filterMap TokenOrigin.generated ⊆ prior)
+    {keys : List ExpansionId} (walk : Visits h.expansion (tokens.filterMap TokenOrigin.generated) [] keys)
+    (numbered : ∀ e, e ∈ keys ↔ e ∈ h.ids.keys)
+    (macroVersion : μ → UInt64) (callerVersion : π → UInt64)
+    {capacityHint : UInt64} {stop : OriginResumeLoop} {writers : List (ResolverWrite π)} {raw report : Words}
+    (trace : ResolverWrites order table stop (header capacityHint) writers raw)
+    (updates : HeaderUpdates raw report)
+    (decoded : (resolveOperations order tokens report).map (List.map Prod.fst) = some h.operations)
+    (notes : List String) (cover : NotesCover (g.layout limits) notes)
+    (errors : KeyOrder (HostViolation α ExpansionId μ π)) (ids : KeyOrder ExpansionId) :
+    let steps := writers.filterMap ResolverWrite.op
+    resolveOperations order tokens report = some (steps.map projected) ∧
+    (∀ writer ∈ writers, writer.Converges (writer.run stop)) ∧
+    ∃ ops : h.operations = steps.map OperationStep.operation,
+    let registry := operationMetadata h steps ops macroVersion callerVersion
+    let l := g.layout limits
+    let graph := searchCalls l stops n
+    let out := runGate z graph l.words h.rows.words
+    Sufficient (fun f => «fg_gate$fuel» f l.words h.rows.words) out ∧
+      ∃ events result, resolveGate registry notes out = some events ∧
+        (decodeGate registry notes errors ids out).map (finishGate session version fragment) = some result ∧
+        ResultCorrect registry session version fragment errors ids events result := by
+  obtain ⟨read, valid⟩ := stream_cursor indexed trace report (header_updates updates)
+  let steps := writers.filterMap ResolverWrite.op
+  have ops : h.operations = steps.map OperationStep.operation := by
+    rw [read, Option.map_some, List.map_map] at decoded
+    exact (Option.some.inj decoded).symm
+  have stepsOk : ∀ step ∈ steps, step.Valid order table := by
+    intro step member
+    obtain ⟨w, seen, same⟩ := List.mem_filterMap.mp member
+    cases w with
+    | binder | reference => contradiction
+    | operation x =>
+      obtain rfl := Option.some.inj same
+      exact (valid _ seen).1
+  refine ⟨read, fun w seen => (valid w seen).2, ops, ?_⟩
+  exact (operation_result session version fragment g limits same fits z idx stops n capacity
+    history tokens table order indexed known walk numbered steps stepsOk ops macroVersion callerVersion
+    stop notes cover errors ids).2
+
+end Vesper.ForgeCorrespondence

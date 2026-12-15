@@ -964,6 +964,25 @@ aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
 ```
 
+## Chapter 1 Forge resolver mixed record streams (#7802)
+
+**Owner review requested** for the three resolver writers, evidence matrix, gap 22 and this record.
+
+The two new writer functions contain the former binder and reference output statements verbatim. Substitution at their call sites recovered the original source byte for byte. `stream_result` derives the operation cursor positions across arbitrary interleavings from the emitted header, valid writer inputs, uninterrupted output and updates confined to header indices. The gate result retains the earlier collection, graph and session contracts. The proof still needs the resolver to select and supply the right records, correct token indices and successful unrelated host field lookups.
+
+Optimized and unoptimized extraction matched. Lean 4.35.0 compiled the extracted and proof modules. Four kernel replay requests checked all 406 Forge theorems and registered dependencies. Only `propext`, `Classical.choice` and `Quot.sound` occurred. Aspect rejected redirected binder control flow and changed binder and reference cursor strides.
+
+The six linked Rust 1.100.0 test suites passed 91 tests on both objects. The new test covers increasing binder scope counts and correct rejection positions after interleaved references. An isolated comparison over seeds 0 through 1999 in `tests/corpus` produced byte-identical resolver results, next scope and symbol probes, and authority gate decisions for the same inputs. It compared `world!` and `gate_world!` outputs before and after factoring, using `case(seed)` and `gate_spec(seed)`. Vesper formatting and Rust formatting passed. Stage 2 lint was identical to baseline with zero diagnostics and partial compiler graph analysis. The Clippy driver passed on the changed test target. Native and standalone Stage 2 builds of the factored source produced the same x86-64 object (SHA-256 `b91c265b1d21281dcf7bbed1cac85c80a66f54d2144d21caec5c83c27fd2cbc2`). The 39 exports and generated Rust bindings matched the original build.
+
+Use the two Forge library build commands below, then run these checks. The full chapter command also performs publication checks, which the isolated replay does not cover.
+
+```
+vesper fmt --check crates/vesper-forge/vesper/src/resolve.ves
+wasmtime run --dir . CLI.wasm lint crates/vesper-forge/vesper/src/resolve.ves --json
+cargo +1.100.0 test --locked -p vesper-forge --test authority --test fragment --test hygiene --test typed_function_parameters --test typed_quote --test typed_tuple
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER
+```
+
 ## Chapter 1 Forge resolver operation records (#7802)
 
 **Owner review requested** for the origin pool description, evidence matrix, gap 22 and this record.

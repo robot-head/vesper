@@ -1068,6 +1068,46 @@ fn handler_construction_without_rule_fails_closed() {
 }
 
 #[test]
+fn resolver_cursor_crosses_growing_binder_scopes_and_references_between_calls() {
+    let mut h = host();
+    let tokens = expand_in_app(&mut h, "", &[], |_| {
+        Quotation::new()
+            .text("let first = 1; let second = first; let third = hash_into(second); phone_home()")
+    })
+    .unwrap();
+    let fragment = h.resolve(tokens).unwrap();
+    let [first, second, third] = &fragment.binders[..] else {
+        panic!("expected three binders");
+    };
+    assert!(first.scopes.len() < second.scopes.len());
+    assert!(second.scopes.len() < third.scopes.len());
+    let [x, hash, y, net_call] = &fragment.references[..] else {
+        panic!("expected four references");
+    };
+    assert_eq!(x.resolution, Resolution::Local(first.id));
+    assert_eq!(y.resolution, Resolution::Local(second.id));
+    assert_eq!(hash.resolution, Resolution::Global(HASH_INTO));
+    assert_eq!(net_call.resolution, Resolution::Global(PHONE_HOME));
+    let accepted = check_authority(
+        h.session(),
+        fragment.clone(),
+        &graph(),
+        &policies(vec![exact(net())]),
+    )
+    .unwrap();
+    let [pure, effectful] = &accepted.audit.operations[..] else {
+        panic!("expected two calls");
+    };
+    assert!(pure.requirements.is_empty());
+    assert_eq!(effectful.requirements, [net()]);
+    let expected = effectful.token;
+    let denied = check_authority(h.session(), fragment, &graph(), &policies(vec![])).unwrap_err();
+    assert!(
+        matches!(&denied.violations[..], [Violation::Exceeds { token, .. }] if *token == expected)
+    );
+}
+
+#[test]
 fn resolver_orders_repeated_origins_and_clears_the_pool_before_the_next_call() {
     let mut h = host();
     let site = InvocationSite::Source(APP);
