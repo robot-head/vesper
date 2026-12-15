@@ -79,6 +79,15 @@ bazel test --config=stage2-ports //crates/vesper-flux:native_kafka_interop --tes
 
 The last command requires Linux, a local JVM and `VESPER_KAFKA_HOME` pointing to Apache Kafka 4.3.2. It provisions a temporary KRaft broker on loopback. Under PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512 over TLS, the test waits for an elected leader, drops its bootstrap connection and reconnects to the advertised endpoint. Each run checks the four compression codecs, finds both coordinators, joins and syncs a group, heartbeats, initializes a transactional producer, registers partitions, retries identical batches and adds the group's offsets. It aborts one transaction and commits the next. Stable OffsetFetch and Fetch responses check the atomic visibility of offsets and records, including advancement past control batches.
 
+The second live test starts two brokers with one KRaft controller. It
+creates two partitions with different leaders. `partition_endpoint`
+fetches missing metadata and returns the node, host and port for each
+partition. A cached lookup leaves the correlation ID unchanged. The test
+uses SCRAM-SHA-256 over TLS to produce, fetch and query offsets on each
+leader, then sends a ListOffsets request to the wrong broker. Vesper
+invalidates the routes on NOT_LEADER_OR_FOLLOWER and rediscovers the
+remote endpoint. This tests routing with both brokers online.
+
 The Vesper channel refreshes the coordinator before joining a group or
 initializing a transactional producer. If the broker changes, the caller
 must reconnect. Discovery and retries share a deadline. The channel
@@ -110,7 +119,7 @@ checkpoint and the corresponding topic and partition for each binding.
 
 ## Qualification still required
 
-The 13 client tests and single live test are candidate checks. The 11 production Kafka tests cover additional application behavior. The following groups identify the remaining comparisons before switching the Rust driver.
+The 13 client tests and two live tests are candidate checks. The 11 production Kafka tests cover additional application behavior. The following groups identify the remaining comparisons before switching the Rust driver.
 
 | Production tests in `tests/kafka.rs` | Remaining comparison |
 | --- | --- |

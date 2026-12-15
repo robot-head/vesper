@@ -1418,6 +1418,50 @@ pub fn channel_wait_leaders(
     }
 }
 
+// Use the cached partition route while it is valid. I/O and metadata errors
+// invalidate it through client_retry, so the next call discovers a new leader.
+pub fn channel_partition_endpoint(
+    inout channel: Channel,
+    inout routes: Client,
+    in cid: Slice[u8],
+    in topic: Slice[u8],
+    partition: i64,
+    max_response: u64,
+    retry_ms: u64,
+    inout host: ChunkSeq[u8],
+    inout port: i64
+) -> i64 eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
+    host.clear();
+    port = 0;
+    if partition < 0 || partition > wrapping_i64(I32_MAX) {
+        Fail::raise(ChannelError::InvalidEndpoint);
+    }
+    let mut leader = client_leader(in routes, in topic, partition);
+    if leader == Option::None {
+        channel_wait_leaders(
+            inout channel,
+            inout routes,
+            in cid,
+            in topic,
+            1,
+            max_response,
+            retry_ms
+        );
+        leader = client_leader(in routes, in topic, partition);
+    }
+    let node = match leader {
+        Option::Some(id) => id,
+        Option::None => Fail::raise(ChannelError::InvalidEndpoint),
+    };
+    port = handle Fail[KwErr] in {
+        client_endpoint(in routes, node, inout host)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    };
+    node
+}
+
 fn broker_retry(
     inout routes: Client,
     error: KwErr,
