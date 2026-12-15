@@ -13604,4 +13604,413 @@ theorem visit_dependencies (features : ExpansionInputs b p m) (ok : RefreshInput
     exact sent
 end
 
+section
+
+
+section
+
+def depSpan (b : L) (m : Man) (i : UInt64) := featureDeps (featureAt b m i)
+
+def leftMarked (b : L) (m : Man) (i j d : UInt64) :=
+  sbool b.marks d = true ∧
+  ¬(∃ k, k < i ∧ member b (depSpan b m k) d) ∧ ¬seen b (depSpan b m i) j d
+
+variable {b : L} {m : Man} {i j : UInt64} {mask : Array Bool}
+
+theorem left_initial (b : L) (m : Man) : Represents b b.marks (leftMarked b m 0 0) :=
+  ⟨rfl, by simp [leftMarked, seen]⟩
+
+theorem left_clear (span : ValidSpan b (depSpan b m i)) (lt : j < (depSpan b m i).count)
+    (rep : Represents b mask (leftMarked b m i j)) :
+    Represents b (write b (depSpan b m i) mask j false) (leftMarked b m i (j + 1)) := by
+  refine ⟨(set_size _ _ _).trans rep.1, fun d => ?_⟩
+  rw [write, set_read _ _ _ _ (span_bit span lt rep.1)]
+  by_cases eq : id_at b (add (depSpan b m i).start j) = d
+  · simp [eq, leftMarked, span_next span lt]
+  · rw [ite_eq_right eq, rep.2]
+    simp [leftMarked, span_next span lt, eq]
+
+theorem left_feature (lt : i < m.feat_n)
+    (rep : Represents b mask (leftMarked b m i (depSpan b m i).count)) :
+    Represents b mask (leftMarked b m (i + 1) 0) := by
+  refine ⟨rep.1, fun d => ?_⟩
+  rw [rep.2]
+  simp only [leftMarked, exists_step lt (fun k => member b (depSpan b m k) d)]
+  simp [member, seen, not_or]
+
+structure Cleanup (b : L) (m : Man) (original : Array Bool) : Prop where
+  spans : ∀ i, i < m.feat_n → ValidSpan b (depSpan b m i)
+  marks : ∀ d, sbool b.marks d = true → ∃ i, i < m.feat_n ∧ member b (depSpan b m i) d
+  size : b.marks.size = original.size
+  limit : original.size ≤ UInt64.size
+  off : ∀ d, sbool original d = false
+
+theorem left_restored {original : Array Bool} (ready : Cleanup b m original)
+    (rep : Represents b mask (leftMarked b m m.feat_n 0)) : mask = original := by
+  apply Array.ext (rep.1.trans ready.size)
+  intro k km kb
+  have index : k.toUInt64.toNat = k :=
+    Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le kb ready.limit)
+  have off := ready.off k.toUInt64
+  have now := rep.2 k.toUInt64
+  have off' : sbool mask k.toUInt64 = false := Bool.eq_false_iff.mpr
+    (fun h => ((now.mp h).2.1 (ready.marks _ (now.mp h).1)).elim)
+  rw [bit_read, index, Array.getElem?_eq_getElem kb] at off
+  rw [bit_read, index, Array.getElem?_eq_getElem km] at off'
+  exact off'.trans off.symm
+
+end
+
+end
+
+section
+
+
+section
+
+abbrev NativeCode := Nat → UInt64 → UInt64 → L → UInt64 → Unit × L
+abbrev ClearOuter := UInt64 → UInt64 → Man → UInt64 → UInt64 → L → UInt64 → Unit × L
+abbrev ClearInner := UInt64 → UInt64 → UInt64 → UInt64 → Man → UInt64 → UInt64 → Feat → L →
+  UInt64 → Unit × L
+
+def clearCode (next : NativeCode) : Nat → ClearOuter × ClearInner
+  | 0 => (fun _ _ _ _ _ _ _ => default, fun _ _ _ _ _ _ _ _ _ _ => default)
+  | f + 1 =>
+    let previous := clearCode next f
+    (openvisit5 previous.2 (next f), openvisit8 previous.2 previous.1)
+
+def OuterRun (next : NativeCode) (p start : UInt64) (m : Man) (i : UInt64) (l out : L) :=
+  Both (fun f => (clearCode next f).1 i m.feat_n m m.name start l p)
+    (fun f => «$block_visit_5$fuel» f i m.feat_n m m.name start l p) ((), out)
+
+def InnerRun (next : NativeCode) (p start : UInt64) (m : Man) (i j : UInt64) (ft : Feat) (l out : L) :=
+  Both (fun f => (clearCode next f).2 i m.feat_n j ft.deps_n m m.name start ft l p)
+    (fun f => «$block_visit_8$fuel» f i m.feat_n j ft.deps_n m m.name start ft l p) ((), out)
+
+abbrev clearInnerCost : Nat := 3
+abbrev clearOuterCost : Nat := 2
+
+theorem clear_inner {b : L} {m : Man} {i : UInt64}
+    (next : NativeCode) (p start : UInt64) (lt : i < m.feat_n)
+    (valid : ValidSpan b (depSpan b m i)) (j : UInt64) (le : j.toNat ≤ (depSpan b m i).count.toNat)
+    (mask : Array Bool) (rep : Represents b mask (leftMarked b m i j)) :
+    ∃ restored, Represents b restored (leftMarked b m (i + 1) 0) ∧
+      ∀ out, OuterRun next p start m (i + 1) { b with marks := restored } out →
+        InnerRun next p start m i j (featureAt b m i) { b with marks := mask } out := by
+  by_cases more : j < (depSpan b m i).count
+  · have before : j.toNat < (depSpan b m i).count.toNat := more
+    have step := successor more
+    obtain ⟨restored, ready, proceed⟩ := clear_inner next p start lt valid (j + 1)
+      (by omega) _ (left_clear valid more rep)
+    refine ⟨restored, ready, fun out rest => ?_⟩
+    obtain ⟨⟨k, run⟩, h, check⟩ := proceed out rest
+    change j < (featureAt b m i).deps_n at more
+    refine ⟨⟨k + 1, fun f => ?_⟩, h + clearInnerCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, clearCode]
+      simp only [openvisit8, decide_eq_true more]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_visit_8$fuel», «$block_visit_9$fuel», «$block_visit_11$fuel»,
+        decide_eq_true more]
+      exact check f
+  · have eq := UInt64.toNat_inj.mp (Nat.le_antisymm le (Nat.le_of_not_lt more))
+    subst j
+    refine ⟨mask, left_feature lt rep, fun out rest => ?_⟩
+    obtain ⟨⟨k, run⟩, h, check⟩ := rest
+    refine ⟨⟨k + 1, fun f => ?_⟩, h + clearInnerCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, clearCode]
+      simp only [openvisit8, depSpan, featureDeps, UInt64.lt_irrefl, decide_false, Bool.false_eq_true, ↓reduceIte]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_visit_8$fuel», «$block_visit_10$fuel», «$block_visit_12$fuel»,
+        depSpan, featureDeps, UInt64.lt_irrefl, decide_false, Bool.false_eq_true, ↓reduceIte]
+      exact check f
+termination_by (depSpan b m i).count.toNat - j.toNat
+decreasing_by omega
+
+end
+
+end
+
+section
+
+
+section
+
+def NativeRun (next : NativeCode) (p name start : UInt64) (l out : L) :=
+  Both (fun f => next f name start l p)
+    (fun f => «$block_visit_7$fuel» f name start l p) ((), out)
+
+variable {b l v w : L} {m : Man} {p : UInt64} {original : Array Bool}
+
+theorem clear_outer (next : NativeCode) (p start : UInt64)
+    (ready : Cleanup b m original) (i : UInt64) (le : i.toNat ≤ m.feat_n.toNat)
+    (mask : Array Bool) (rep : Represents b mask (leftMarked b m i 0))
+    (out : L) (rest : NativeRun next p m.name start { b with marks := original } out) :
+    OuterRun next p start m i { b with marks := mask } out := by
+  by_cases lt : i < m.feat_n
+  · have before : i.toNat < m.feat_n.toNat := lt
+    have step := successor lt
+    obtain ⟨restored, after, proceed⟩ := clear_inner next p start lt (ready.spans i lt) 0
+      (Nat.zero_le _) mask rep
+    obtain ⟨⟨k, run⟩, h, check⟩ := proceed out
+      (clear_outer next p start ready (i + 1) (by omega) restored after out rest)
+    refine ⟨⟨k + 1, fun f => ?_⟩, h + clearOuterCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, clearCode]
+      simp only [openvisit5, decide_eq_true lt]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_visit_5$fuel», «$block_visit_6$fuel», decide_eq_true lt]
+      exact check f
+  · have eq := UInt64.toNat_inj.mp (Nat.le_antisymm le (Nat.le_of_not_lt lt))
+    subst i
+    rw [left_restored ready rep]
+    obtain ⟨⟨k, run⟩, h, check⟩ := rest
+    refine ⟨⟨k + 1, fun f => ?_⟩, h + 1, fun f => ?_⟩
+    · rw [← Nat.add_assoc, clearCode]
+      simp only [openvisit5, decide_eq_false lt]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_visit_5$fuel», decide_eq_false lt]
+      exact check f
+termination_by m.feat_n.toNat - i.toNat
+decreasing_by omega
+
+theorem cleanup_ready (start : VisitStart b p m true l) (inputs : EffectInputs b p m)
+    (empty : Scratch b) (effects : Effects l p m m.feat_n v) (steps : DependencySteps m 0 v w) :
+    Cleanup w m b.marks := by
+  obtain ⟨u, closure, result⟩ := start.stages
+  rcases result with ⟨impossible, _⟩ | ⟨_, _, saved⟩
+  · contradiction
+  have frame := congrArg (fun x : L => { x with
+    pool := u.pool, diags := u.diags, frow := u.frow, work := u.work }) closure.frame
+  change u = { visitReached b p with pool := u.pool, diags := u.diags, frow := u.frow, work := u.work } at frame
+  have fields := saved.frame
+  rw [frame] at fields
+  have len : v.marks.size = b.marks.size := by
+    rw [effects.deps.1, fields]
+    rfl
+  rw [(dispatch_indices steps).1.fixed, effects.frame, fields]
+  refine ⟨?_, ?_, len, empty.limit, empty.empty⟩
+  · intro i lt
+    have span := inputs.deps i lt
+    refine ⟨span.extent, span.limit, ?_⟩
+    intro d mem
+    change d.toNat < v.marks.size
+    rw [len]
+    exact span.targets d mem
+  · intro d on
+    have hit := (effects.deps.2 d).mp on
+    rw [fields] at hit
+    rcases hit with set | ⟨i, lt, _, dep⟩
+    · exact False.elim (Bool.noConfusion ((empty.empty d).symm.trans set))
+    · exact ⟨i, lt, dep⟩
+
+end
+
+end
+
+section
+
+
+section
+
+def visitCode (next : NativeCode) (f : Nat) :=
+  openvisit (visitStart f) (effectsCode f) (scanCode f) (clearCode next f).1
+
+def VisitRun (next : NativeCode) (p : UInt64) (b out : L) :=
+  Both (fun f => visitCode next f b p) (fun f => «visit$fuel» f b p) ((), out)
+
+def HeadRun (b : L) (p : UInt64) (m : Man) (changed : Bool) (v : L) :=
+  Both (fun f => visitStart f b p (mul p b.nf) (mul p b.nc) m)
+    (fun f => «prepare_visit$fuel» f b p (mul p b.nf) (mul p b.nc) m) (changed, v)
+
+abbrev cacheReturnCost : Nat := 3
+abbrev visitPrefixCost : Nat := 4
+abbrev refreshCallDistance : Nat := 2
+
+variable {b v l w out : L} {p : UInt64} {m : Man} {next : NativeCode}
+
+theorem visit_cached (selected : Selected b p m) (head : HeadRun b p m false v) :
+    VisitRun next p b v := by
+  have manifest : man b (sw b.psel p) = m := manifest_read rfl selected
+  obtain ⟨⟨k, run⟩, h, check⟩ := head
+  refine ⟨⟨k, fun f => ?_⟩, h + cacheReturnCost, fun f => ?_⟩
+  · have x := run f
+    simp only [visitCode, openvisit, manifest, x]
+    rfl
+  · rw [← Nat.add_assoc]
+    have x := check (f + 1)
+    rw [Nat.add_right_comm] at x
+    simp only [«visit$fuel», «$block_visit_0$fuel», «$block_visit_1$fuel», manifest,
+      x, Bind.bind, Option.bind]
+    rfl
+
+theorem visit_changed (selected : Selected b p m) (head : HeadRun b p m true v)
+    (effects : Both (fun f => effectsCode f v (mul p b.nf) (mul p b.nc) m)
+      (fun f => «select_effects$fuel» f v (mul p b.nf) (mul p b.nc) m) ((), l))
+    (dispatch : Both (fun f => scanCode f l m.name m)
+      (fun f => «select_dependencies$fuel» f l m.name m) ((), w))
+    (cleanup : Cleanup w m b.marks)
+    (native : NativeRun next p m.name l.ea.size.toUInt64 { w with marks := b.marks } out) :
+    VisitRun next p b out := by
+  have manifest : man b (sw b.psel p) = m := manifest_read rfl selected
+  obtain ⟨a, ra, ca⟩ := Both.bound head
+  obtain ⟨c, rc, cc⟩ := effects.bound
+  obtain ⟨d, rd, cd⟩ := dispatch.bound
+  have restored : OuterRun next p l.ea.size.toUInt64 m 0 w out :=
+    clear_outer next p _ cleanup 0 (Nat.zero_le _) _ (left_initial _ _) out native
+  obtain ⟨e, re, ce⟩ := Both.bound restored
+  let k := a + c + d + e
+  refine ⟨⟨k, fun f => ?_⟩, k + visitPrefixCost, fun f => ?_⟩
+  · have x := ra (f + k) (by unfold k; omega)
+    have y := rc (f + k) (by unfold k; omega)
+    have z := rd (f + k) (by unfold k; omega)
+    simp only [visitCode, openvisit, manifest, x, y, z]
+    exact re (f + k) (by unfold k; omega)
+  · have x := ca (f + k + refreshCallDistance) (by unfold k; omega)
+    have y := cc (f + k) (by unfold k; omega)
+    have z := cd (f + k) (by unfold k; omega)
+    rw [← Nat.add_assoc]
+    simp only [«visit$fuel», «$block_visit_0$fuel», «$block_visit_2$fuel», «$block_visit_3$fuel»,
+      manifest, x, y, z, Bind.bind, Option.bind]
+    exact ce (f + k) (by unfold k; omega)
+
+end
+
+end
+
+section
+
+
+section
+
+structure VisitInputs (b : L) (p : UInt64) (m : Man) : Prop where
+  features : ExpansionInputs b p m
+  rows : RefreshInputs b p m
+  reach : b.reach.size = b.np.toNat
+  selected : Selected b p m
+  names : ∀ i, i < m.feat_n → featureId b (featureAt b m i).name
+  inputs : EffectInputs b p m
+  empty : Scratch b
+  ready : DependenciesReady b m
+
+structure VisitDispatch (b : L) (p : UInt64) (m : Man) (v l w : L) : Prop where
+  effects : Effects v p m m.feat_n l
+  row : ∀ j, j < b.nc → (rowBit w.rrow b.nc p j = true ↔ featureRequirements b p m (sw b.clist j))
+  enabled : ∀ d, dependencyEnabled l d ↔ namedDependency b p m d
+  steps : DependencySteps m 0 l w
+  indices : w.ea.toList = l.ea.toList ++ liveIndices l m 0
+  queue : QueueExtension l w (wakeFrom l m 0)
+
+theorem visit_prefix {b : L} {p : UInt64} {m : Man} (ok : VisitInputs b p m) :
+    (∃ v, VisitStart b p m false v ∧ ∀ next, VisitRun next p b v) ∨
+    (∃ v l w, VisitStart b p m true v ∧ VisitDispatch b p m v l w ∧
+      ∀ next out, NativeRun next p m.name l.ea.size.toUInt64 { w with marks := b.marks } out →
+        VisitRun next p b out) := by
+  obtain ⟨changed, v, start, head, rest⟩ := visit_dependencies ok.features ok.rows ok.reach
+    ok.selected ok.names ok.inputs ok.empty ok.ready
+  have manifest : man b (sw b.psel p) = m := manifest_read rfl ok.selected
+  rw [manifest] at head rest
+  cases changed with
+  | false => exact .inl ⟨v, start, fun _ => visit_cached ok.selected head⟩
+  | true =>
+    obtain ⟨l, w, effects, row, enabled, steps, indices, queue, ran, sent⟩ := rest rfl
+    have ready := cleanup_ready start ok.inputs ok.empty effects steps
+    exact .inr ⟨v, l, w, start, ⟨effects, row, enabled, steps, indices, queue⟩,
+      fun _ _ native => visit_changed ok.selected head ran sent ready native⟩
+
+end
+
+end
+
+section
+
+
+section
+
+structure NodeSpace (l : L) : Prop where
+  flags : l.hasn.size = l.np.toNat
+  layout : l.nfirst.size = l.np.toNat * nodeStride.toNat
+  fits : l.np.toNat * nodeStride.toNat < UInt64.size
+
+theorem initialized_nodes {l : L} (space : rowSpace l) : NodeSpace (initialized l l.np) := by
+  refine ⟨Array.size_replicate, ?_, space.2.2⟩
+  change (Array.replicate (l.np * nodeStride).toNat (0 : UInt64)).size = _
+  rw [Array.size_replicate, UInt64.toNat_mul]
+  exact Nat.mod_eq_of_lt space.2.2
+
+def spanCell (p j : UInt64) := add (mul p nodeStride) j
+
+theorem first_cell (p : UInt64) : spanCell p 0 = mul p nodeStride := by
+  change mul p nodeStride + 0 = _
+  exact UInt64.add_zero _
+
+theorem write_cell {l : L} (space : NodeSpace l) {s : Words} (size : s.size = l.nfirst.size)
+    {p q i j : UInt64} (lp : p < l.np) (lq : q < l.np) (li : i < nodeStride) (lj : j < nodeStride)
+    (x : UInt64) :
+    sw (setw s (spanCell p i) x).2 (spanCell q j) =
+      if p = q ∧ i = j then x else sw s (spanCell q j) := by
+  have inside : (spanCell p i).toNat < s.size := by
+    rw [size, space.layout, spanCell, (cell_exact space.fits lp li).1]
+    exact (cell_exact space.fits lp li).2
+  rw [setw_read _ _ _ _ inside]
+  have unique : spanCell p i = spanCell q j ↔ p = q ∧ i = j := by
+    exact ⟨cell_unique space.fits lp lq li lj, fun ⟨same, col⟩ => by rw [same, col]⟩
+  simp only [unique]
+
+structure NodeSpans where
+  edgeAt : UInt64
+  edges : UInt64
+  systemAt : UInt64
+  systems : UInt64
+
+def NodeSpans.value (s : NodeSpans) (j : UInt64) :=
+  if spanNativeCount = j then s.systems else
+  if spanNativeAt = j then s.systemAt else
+  if 1 = j then s.edges else s.edgeAt
+
+def saveSpans (l : L) (p : UInt64) (s : NodeSpans) :=
+  let first := (setw l.nfirst (spanCell p 0) s.edgeAt).2
+  let second := (setw first (spanCell p 1) s.edges).2
+  let third := (setw second (spanCell p spanNativeAt) s.systemAt).2
+  let fourth := (setw third (spanCell p spanNativeCount) s.systems).2
+  { l with hasn := (setb l.hasn p true).2, nfirst := fourth }
+
+theorem saved_nodes {l : L} (space : NodeSpace l) {p : UInt64} (lp : p < l.np) (s : NodeSpans) :
+    NodeSpace (saveSpans l p s) ∧
+    ∀ q, q < l.np →
+      sbool (saveSpans l p s).hasn q = (if p = q then true else sbool l.hasn q) ∧
+      ∀ j, j < nodeStride →
+        sw (saveSpans l p s).nfirst (spanCell q j) =
+          if p = q then s.value j else sw l.nfirst (spanCell q j) := by
+  refine ⟨⟨(set_size _ _ _).trans space.flags, ?_, space.fits⟩, fun q lq => ⟨?_, ?_⟩⟩
+  · simp only [saveSpans, setw_size, space.layout]
+  · exact set_read _ _ _ _ (by rw [space.flags]; exact lp)
+  · intro j lj
+    simp only [saveSpans]
+    rw [write_cell space (by simp only [setw_size]) lp lq (by decide) lj,
+      write_cell space (by simp only [setw_size]) lp lq (by decide) lj,
+      write_cell space (by simp only [setw_size]) lp lq (by decide) lj,
+      write_cell space rfl lp lq (by decide) lj]
+    by_cases eq : p = q
+    · have last : j = 0 ∨ j = 1 ∨ j = spanNativeAt ∨ j = spanNativeCount := by
+        change j.toNat < 4 at lj
+        have two : spanNativeAt.toNat = 2 := rfl
+        have three : spanNativeCount.toNat = 3 := rfl
+        simp only [← UInt64.toNat_inj, UInt64.toNat_zero, UInt64.toNat_one, two, three]
+        omega
+      rcases last with rfl | rfl | rfl | rfl <;> simp [eq, NodeSpans.value, spanNativeAt, spanNativeCount]
+    · simp [eq]
+
+theorem visit_save (l : L) (p : UInt64) (s : NodeSpans) :
+    Both (fun _ => openvisit32 s.edges s.systemAt s.systems s.edgeAt l p)
+      (fun f => «$block_visit_32$fuel» f s.edges s.systemAt s.systems s.edgeAt l p)
+      ((), saveSpans l p s) := by
+  refine ⟨⟨0, fun _ => ?_⟩, 1, fun _ => ?_⟩ <;> simp only [saveSpans, first_cell] <;> rfl
+
+end
+
+end
+
 end Vesper.LoomCorrespondence
