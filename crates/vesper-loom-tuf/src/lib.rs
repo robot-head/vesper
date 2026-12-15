@@ -2791,6 +2791,51 @@ mod tests {
         format!("{ts:.precision$}")
     }
 
+    fn parse_time(text: &str) -> Option<jiff::Timestamp> {
+        let mut instant = [0; 2];
+        if !binding::tuf_parse_time(text.as_bytes(), &mut instant) {
+            return None;
+        }
+        let [seconds, nanos] = instant;
+        jiff::Timestamp::new(seconds as i64, i32::try_from(nanos).ok()?).ok()
+    }
+
+    #[test]
+    fn rfc3339_matches_jiff_across_gregorian_cycle_and_offsets() {
+        for year in 1800..=2200 {
+            for day in ["01-01", "02-28", "02-29", "03-01", "12-31"] {
+                for time in [
+                    "T00:00:00Z",
+                    "t00:00:00.000000001z",
+                    " 12:34:56.789-08:30",
+                    "T23:59:59.123456+05:45",
+                    "T23:59:60.9Z",
+                ] {
+                    let text = format!("{year}-{day}{time}");
+                    assert_eq!(parse_time(&text), text.parse().ok(), "{text}");
+                }
+            }
+        }
+        for text in [
+            "0000-01-01T00:00:00Z",
+            "9999-12-31T23:59:59Z",
+            "1969-12-31T23:59:59.999999999Z",
+            "2024-01-00T00:00:00Z",
+            "2024-13-01T00:00:00Z",
+            "2024-04-31T00:00:00Z",
+            "2024-01-01T24:00:00Z",
+            "2024-01-01T12:60:00Z",
+            "2024-01-01T00:00:61Z",
+            "2024-01-01T00:00:00+01:60",
+            "2024-01-01T00:00:00.Z",
+            "2024-01-01T00:00:00.1234567890Z",
+            "2024-01-01T00:00:00",
+            "2024-01-01T00:00:00Zjunk",
+        ] {
+            assert_eq!(parse_time(text), text.parse().ok(), "{text}");
+        }
+    }
+
     #[test]
     fn vesper_expires_text_matches_reference() {
         for s in [
