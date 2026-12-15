@@ -695,24 +695,26 @@ fn decode(rows: &[u64]) -> Result<Node, TypedError> {
         at += 1;
         match tag {
             PARSE_ROW_REF => {
-                let count = word(at)?;
+                let count = word(at + PARSE_REF_COUNT)?;
                 let tokens = (0..count)
-                    .map(|i| word(at + 1 + i))
+                    .map(|i| word(at + PARSE_REF_TOKENS + i))
                     .collect::<Result<_, _>>()?;
-                at += 1 + count;
+                at += PARSE_REF_TOKENS + count;
                 nodes.push(Node::Ref(tokens));
             }
             PARSE_ROW_LIT => {
-                nodes.push(Node::Lit(word(at)?));
-                at += 1;
+                nodes.push(Node::Lit(word(at + PARSE_ATOM_TOKEN)?));
+                at += PARSE_ATOM_WORDS;
             }
             PARSE_ROW_SLOT => {
-                nodes.push(Node::Slot(word(at)? as u32));
-                at += 1;
+                nodes.push(Node::Slot(word(at + PARSE_ATOM_TOKEN)? as u32));
+                at += PARSE_ATOM_WORDS;
             }
             PARSE_ROW_TUPLE => {
-                let (open, close, count) = (word(at)?, word(at + 1)?, word(at + 2)?);
-                at += 3;
+                let open = word(at + PARSE_LIST_OPEN)?;
+                let close = word(at + PARSE_LIST_CLOSE)?;
+                let count = word(at + PARSE_LIST_COUNT)?;
+                at += PARSE_LIST_WORDS;
                 let values = nodes.split_off(
                     nodes
                         .len()
@@ -726,8 +728,10 @@ fn decode(rows: &[u64]) -> Result<Node, TypedError> {
                 });
             }
             PARSE_ROW_CALL => {
-                let (open, close, count) = (word(at)?, word(at + 1)?, word(at + 2)?);
-                at += 3;
+                let open = word(at + PARSE_LIST_OPEN)?;
+                let close = word(at + PARSE_LIST_CLOSE)?;
+                let count = word(at + PARSE_LIST_COUNT)?;
+                at += PARSE_LIST_WORDS;
                 let args = nodes.split_off(
                     nodes
                         .len()
@@ -743,8 +747,8 @@ fn decode(rows: &[u64]) -> Result<Node, TypedError> {
                 });
             }
             PARSE_ROW_LET => {
-                let binder = word(at)?;
-                at += 1;
+                let binder = word(at + PARSE_ATOM_TOKEN)?;
+                at += PARSE_ATOM_WORDS;
                 statements.push(Stmt::Let {
                     binder,
                     value: pop(&mut nodes)?,
@@ -752,9 +756,11 @@ fn decode(rows: &[u64]) -> Result<Node, TypedError> {
             }
             PARSE_ROW_EXPR => statements.push(Stmt::Expr(pop(&mut nodes)?)),
             PARSE_ROW_BLOCK => {
-                let (open, close, count, has_tail) =
-                    (word(at)?, word(at + 1)?, word(at + 2)?, word(at + 3)?);
-                at += 4;
+                let open = word(at + PARSE_BLOCK_OPEN)?;
+                let close = word(at + PARSE_BLOCK_CLOSE)?;
+                let count = word(at + PARSE_BLOCK_COUNT)?;
+                let has_tail = word(at + PARSE_BLOCK_TAIL)?;
+                at += PARSE_BLOCK_WORDS;
                 let tail = if has_tail == 0 {
                     None
                 } else {
