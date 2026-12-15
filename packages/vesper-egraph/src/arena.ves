@@ -117,6 +117,99 @@ pub copy struct ArenaCall {
     amount: u32
 }
 
+// Read the enclosing state binder and labelled effect before inspecting
+// the operation. A missing index must not stand for the first AST node.
+pub copy struct ArenaEffect {
+    name: u32,
+    label: u32,
+    args: u32
+}
+
+pub fn arena_handler(
+    in node: fn(u32) -> ArenaNode,
+    in pattern_kind: fn(u32) -> u8,
+    in instance: fn(u32) -> Option[ArenaEffect],
+    in length: fn(u32) -> u64,
+    handle_kind: u8,
+    bind_kind: u8,
+    absent: u32,
+    id: u32
+) -> Option[ArenaEffect] {
+    let h = node(id);
+    if h.kind != handle_kind || h.b == absent || pattern_kind(h.b) != bind_kind {
+        return None;
+    }
+    match instance(h.a) {
+        Some(e) => if e.name != absent && e.label != absent && length(e.args) == 0 {
+            Some(e)
+        } else {
+            None
+        },
+        None => None,
+    }
+}
+
+pub copy struct ArenaDecl {
+    name: u32,
+    linear: bool,
+    generics: u32,
+    ops: u32
+}
+
+pub copy struct ArenaOp {
+    name: u32,
+    generics: u32,
+    params: u32,
+    result: u32
+}
+
+pub fn arena_signature(
+    in length: fn(u32) -> u64,
+    in entry: fn(u32, u64) -> u32,
+    in operation: fn(u32) -> Option[ArenaOp],
+    in parameter: fn(u32) -> Option[u32],
+    in is_word: fn(u32) -> bool,
+    in decl: ArenaDecl,
+    name: u32
+) -> bool {
+    if !decl.linear || length(decl.generics) != 0 || length(decl.ops) != 1 {
+        return false;
+    }
+    match operation(entry(decl.ops, 0)) {
+        None => false,
+        Some(op) =>
+            op.name == name
+                && length(op.generics) == 0
+                && length(op.params) == 1
+                && is_word(op.result)
+                && match parameter(entry(op.params, 0))
+        {
+            Some(ty) => is_word(ty),
+            None => false,
+        },
+    }
+}
+
+// Some(false) means no declaration so far. A second match or an
+// incompatible declaration invalidates the scan permanently.
+pub fn arena_declaration(
+    in signature: fn(ArenaDecl) -> bool,
+    effect: u32,
+    found: bool,
+    decl: Option[ArenaDecl]
+) -> Option[bool] {
+    match decl {
+        None => None,
+        Some(d) => if d.name != effect {
+            Some(found)
+        } else if !found && signature(d) {
+            Some(true)
+        } else {
+            None
+        },
+    }
+}
+
 const RETURN_AND_OPERATION: u64 = 2;
 
 // The caller has recognized a handler and a state binder. Select the
@@ -365,6 +458,135 @@ pub fn check_arena_install(
         && check_arena_bump(in request, in bump)
         && address == bump.address
         && state == bump.next
+}
+
+const TRIPLE_BYTES: u64 = 3;
+const TRIPLE_LAST: u64 = 2;
+const WIDEN_PREFIX_BYTES: u64 = 6;
+const U64_MARKER_BYTES: u64 = 9;
+
+// The spelled bytes of a parser-produced u64 suffix are "widen_u64".
+// Compare in place without constructing a string or trusting a hash.
+fn arena_triple(in text: Slice[u8], start: u64, a: u8, b: u8, c: u8) -> bool {
+    text.try_get(start).unwrap_or(0) == a
+        && text.try_get(start +% 1).unwrap_or(0) == b
+        && text.try_get(start +% TRIPLE_LAST).unwrap_or(0) == c
+}
+
+fn arena_span(
+    in offsets: ChunkSeq[u64],
+    in text: Slice[u8],
+    count: u64,
+    id: u32,
+    size: u64
+) -> (u64, bool) {
+    let i = widen_u64(id);
+    let start = offsets.try_get(i).unwrap_or(0);
+    let end = offsets.try_get(i +% 1).unwrap_or(0);
+    let valid = i < count
+        && i +% 1 < offsets.len()
+        && start <= end
+        && end <= text.len()
+        && end -% start == size;
+    (start, valid)
+}
+
+const OPERATOR_BYTES: u64 = 2;
+
+fn arena_pair(
+    in offsets: ChunkSeq[u64],
+    in text: Slice[u8],
+    count: u64,
+    id: u32,
+    first: u8,
+    second: u8
+) -> bool {
+    let (start, valid) = arena_span(in offsets, in text, count, id, OPERATOR_BYTES);
+    valid
+        && text.try_get(start).unwrap_or(0) == first
+        && text.try_get(start +% 1).unwrap_or(0) == second
+}
+
+// Verify the actual name bytes as well as the interned identities. A
+// coincidentally matching symbol index is insufficient for the rewrite.
+pub fn arena_operators(
+    in offsets: ChunkSeq[u64],
+    in text: Slice[u8],
+    count: u64,
+    le: u32,
+    add: u32
+) -> bool {
+    arena_pair(in offsets, in text, count, le, b'<', b'=')
+        && arena_pair(in offsets, in text, count, add, b'+', b'%')
+}
+
+pub fn arena_u64_name(in offsets: ChunkSeq[u64], in text: Slice[u8], count: u64, id: u32) -> bool {
+    let (start, valid) = arena_span(in offsets, in text, count, id, TRIPLE_BYTES);
+    valid && arena_triple(in text, start, b'u', b'6', b'4')
+}
+
+pub fn arena_suffix(
+    in node: fn(u32) -> ArenaNode,
+    in offsets: ChunkSeq[u64],
+    in text: Slice[u8],
+    count: u64,
+    id: u32,
+    unary_kind: u8,
+    literal_kind: u8
+) -> bool {
+    let suffix = node(id);
+    let operand = node(suffix.b);
+    let (start, valid) = arena_span(in offsets, in text, count, suffix.a, U64_MARKER_BYTES);
+    suffix.kind == unary_kind
+        && operand.kind == literal_kind
+        && operand.start == operand.end
+        && valid
+        && arena_triple(in text, start, b'w', b'i', b'd')
+        && arena_triple(in text, start +% TRIPLE_BYTES, b'e', b'n', b'_')
+        && arena_triple(in text, start +% WIDEN_PREFIX_BYTES, b'u', b'6', b'4')
+}
+
+pub fn arena_row[T: mod copy](
+    in entries: ChunkSeq[T],
+    in project: fn(T) -> ArenaNode,
+    id: u32
+) -> ArenaNode {
+    match entries.try_get(widen_u64(id)) {
+        Some(e) => project(e),
+        None => ArenaNode { kind: 0, a: 0, b: 0, c: 0, d: 0, e: 0, start: 0, end: 0 },
+    }
+}
+
+pub fn arena_value[T: mod copy](
+    in entries: ChunkSeq[T],
+    in project: fn(T) -> ArenaLiteral,
+    id: u32
+) -> ArenaLiteral {
+    match entries.try_get(widen_u64(id)) {
+        Some(lit) => project(lit),
+        None => ArenaLiteral { kind: 0, neg: false, bits: 0, hi: 0 },
+    }
+}
+
+// The operand must be the zero-width literal produced for a suffixed
+// integer, never a source-level conversion of an ordinary expression.
+pub fn arena_checked_word(
+    in node: fn(u32) -> ArenaNode,
+    in literal: fn(u32) -> ArenaLiteral,
+    in type_at_span: fn(u32, u32) -> u8,
+    in syntax: ArenaSyntax,
+    in offsets: ChunkSeq[u64],
+    in text: Slice[u8],
+    count: u64,
+    id: u32,
+    unary_kind: u8,
+    literal_kind: u8
+) -> Option[u64] {
+    if !arena_suffix(in node, in offsets, in text, count, id, unary_kind, literal_kind) {
+        return None;
+    }
+    let (bits, valid) = arena_word(in node, in literal, in type_at_span, in syntax, id);
+    if valid { Some(bits) } else { None }
 }
 
 // The operation runs at the supplied cursor. Even on rejection the linear
