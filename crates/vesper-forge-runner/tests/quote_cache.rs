@@ -105,6 +105,66 @@ fn expand(
     .unwrap()
 }
 #[test]
+fn quotation_bindings_and_runtime_caps_limit_cached_and_fresh_runs() {
+    use vesper_forge_runner::{RequestError, RunnerError, RunnerLimits, quote_runner};
+
+    let dir = tempfile::tempdir().unwrap();
+    let runner = runner(dir.path());
+    let base = request("capture");
+    let binding = ComponentBinding::new(DERIVE_MACRO, &base).unwrap();
+    let input_dir = tempfile::tempdir().unwrap();
+    let req = base.with_input(input_dir.path(), "/input");
+    let text = "fn main(){let x=1;keep!(x)}";
+    let accepted = expand(&runner, &req, &mut host(1), text, false, false);
+    assert!(accepted.accepted().is_some());
+    let mut current = host(2);
+    let mut budget = TypedBudget::new(TypedLimits::default()).unwrap();
+    let source = current.import_expr_source(APP, text, &mut budget).unwrap();
+    let arg = span(text, "x)").start;
+    let input = current
+        .expr_input(&source, arg..arg + 1, &mut budget)
+        .unwrap();
+    let result = quote_session::expand_fragment(
+        &runner,
+        &mut current,
+        QuoteCall {
+            binding: &binding,
+            request: &req,
+            site: InvocationSite::Source(APP),
+            source: &source,
+            body: span(text, "{let x=1;keep!(x)}"),
+            invocation: span(text, "keep!(x)"),
+            inputs: vec![input],
+            limits: q::Limits::default(),
+        },
+        &graph(false),
+        &policies(false),
+        &mut budget,
+        ExecOptions::default(),
+    );
+    assert!(matches!(
+        result,
+        Err(quote_session::Error::Runner(quote_runner::Error::Legacy(
+            RunnerError::Request(RequestError::Mount { .. })
+        )))
+    ));
+    let prepared = runner
+        .prepare(&req, &invocation(&req), q::Limits::default())
+        .unwrap();
+    let tight = runner.with_runtime_caps(RunnerLimits {
+        max_fuel: req.limits.fuel - 1,
+        ..RunnerLimits::default()
+    });
+    assert!(matches!(
+        tight.execute(&prepared, ExecOptions::default()),
+        Err(quote_runner::Error::Legacy(RunnerError::Request(
+            RequestError::LimitAboveCap { field: "fuel", .. }
+        )))
+    ));
+    assert_eq!(tight.engine().executions(), 1);
+}
+
+#[test]
 fn actual_raw_miss_hit_rebinds_current_caller_locals_and_source() {
     let dir = tempfile::tempdir().unwrap();
     let runner = runner(dir.path());
