@@ -413,6 +413,35 @@ pub fn main() -> u64 {
                 "{stem}"
             );
         }
+
+        // A scalar sibling with a linear floor remains owed after the
+        // resource fields move, even when both branches agree.
+        let floored = PROGRAM.replace("tag: u64", "tag: u64 @@ linear");
+        for (stem, body) in [
+            ("lost-floor-parent", "unpack(sink bag.pair) +% bag.tag"),
+            (
+                "lost-floor-leaves",
+                "redeem(sink bag.pair.left) +% redeem(sink bag.pair.right)",
+            ),
+            (
+                "lost-floor-join",
+                "if bag.tag == 1 { unpack(sink bag.pair) } else { unpack(sink bag.pair) }",
+            ),
+            (
+                "floor-two-orders",
+                "if bag.tag == 1 { redeem(sink bag.pair.left) +% redeem(sink bag.pair.right) } else { redeem(sink bag.pair.right) +% redeem(sink bag.pair.left) }",
+            ),
+        ] {
+            let source = floored.replace("BODY", body);
+            let error = build(stem, &manifest(stem, &[], &[]), &source).unwrap_err();
+            assert!(error.contains("E0302"), "{stem}: {error}");
+        }
+        let opened = floored.replace(
+            "BODY",
+            "let Bag { pair, tag } = bag; unpack(sink pair) +% tag",
+        );
+        let component = build_std("consume-floor", &[], &opened);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
     });
 }
 
