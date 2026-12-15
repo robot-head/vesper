@@ -272,7 +272,7 @@ adequacy, not volume.
 - Recordable exports (759 of 1,264 in R9/R10, 1,606 of 2,516 in the tree): record, trim,
   generate, run, write mutants. About a lane-day per large crate, a few hours per small one.
 - Recordable now also: functions that return an owned handle by value (semver `compare`
-  and `release`, pilot: `crates/vesper-semver/replay`, 126 rows, 4 mutants, 12 seconds).
+  and `release`, pilot: the semver replay, `tests/goldens/semver` in the semver deletion PR, 126 rows, 4 mutants, 12 seconds).
 - Not recordable (the rest of the 505 in R9/R10): owned handles passed back into later
   calls (`alloc`'s `Book`, `silicon`, `chorus`, `quarry`: the `new`, the calls that take
   it, the accessors the tests read, as a session the replay rebuilds), `repr::` mirror
