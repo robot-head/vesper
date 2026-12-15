@@ -330,6 +330,57 @@ copy struct SearchInterval {
 // Even UInt64.max rows need at most one comparison per index bit.
 const SPAN_WIDTH_BITS: u64 = 64;
 
+// Checker tables store start, end and type code or AST type as word triples.
+pub const CHECKED_ROW_WORDS: u64 = 3;
+pub const ROW_END: u64 = 1;
+pub const ROW_PAYLOAD: u64 = 2;
+
+fn ordered_row(row: TypeRow, previous: Option[TypeRow], i: u64) -> bool {
+    if i == 0 {
+        true
+    } else {
+        match previous {
+            Some(prev) =>
+                prev.start < row.start
+                    || (prev.start == row.start
+                        && (prev.end < row.end || (prev.end == row.end && prev.code == row.code))),
+            None => false,
+        }
+    }
+}
+
+// Keep decoding all rows for the existing optimizer. A failure sticks for
+// the rest of this table and prevents specialization of any arena handler.
+pub fn append_type_row(
+    inout rows: ChunkSeq[TypeRow],
+    in codes: ChunkSeq[u64],
+    valid: bool
+) -> bool {
+    let i = rows.len();
+    let at = i *% CHECKED_ROW_WORDS;
+    let start = codes.try_get(at).unwrap_or(0);
+    let end = codes.try_get(at +% ROW_END).unwrap_or(0);
+    let code = codes.try_get(at +% ROW_PAYLOAD).unwrap_or(0);
+    let row = TypeRow {
+        start: wrapping_u32(start),
+        end: wrapping_u32(end),
+        code: wrapping_u8(code)
+    };
+    let ok = valid
+        && i < codes.len() / CHECKED_ROW_WORDS
+        && start <= end
+        && widen_u64(row.start) == start
+        && widen_u64(row.end) == end
+        && widen_u64(row.code) == code
+        && ordered_row(row, rows.try_get(i -% 1), i);
+    rows.push(row);
+    ok
+}
+
+pub fn type_rows_ready(in rows: ChunkSeq[TypeRow], in codes: ChunkSeq[u64], valid: bool) -> bool {
+    valid && rows.len() == codes.len() / CHECKED_ROW_WORDS && codes.len() % CHECKED_ROW_WORDS == 0
+}
+
 fn search_step(
     in get: fn(in ChunkSeq[TypeRow], u64) -> Option[TypeRow],
     in rows: ChunkSeq[TypeRow],
