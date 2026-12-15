@@ -8109,6 +8109,48 @@ fn stage2_checks_ghost_obligations_before_erasure() {
                 GHOST,
             ),
             (
+                "ghost-shadow-closure",
+                "fn rec() -> u64 { rec() }",
+                "let wrapping_add = || rec(); let @0 x = wrapping_add(); 42",
+                GHOST,
+            ),
+            (
+                "ghost-shadow-intrinsic-param",
+                "fn rec() -> u64 { rec() } fn invoke(wrapping_add: copy fn() -> u64) -> u64 { wrapping_add() }",
+                "let @0 x = invoke(rec); 42",
+                GHOST,
+            ),
+            (
+                "ghost-shadow-helper-param",
+                "fn rec() -> u64 { rec() } fn helper() -> u64 { 7 } fn invoke(helper: copy fn() -> u64) -> u64 { helper() }",
+                "let @0 x = invoke(rec); 42",
+                GHOST,
+            ),
+            (
+                "ghost-shadow-helper-alias",
+                "fn rec() -> u64 { rec() } fn helper() -> u64 { 7 } fn invoke() -> u64 { let helper = rec; helper() }",
+                "let @0 x = invoke(); 42",
+                GHOST,
+            ),
+            (
+                "ghost-mutual-recursion",
+                "fn a() -> u64 { b() } fn b() -> u64 { a() }",
+                "let @0 x = a(); 42",
+                GHOST,
+            ),
+            (
+                "ghost-mutable-alias",
+                "fn helper() -> u64 { 7 } fn invoke() -> u64 { let mut f = helper; f() }",
+                "let @0 x = invoke(); 42",
+                GHOST,
+            ),
+            (
+                "ghost-shadow-intrinsic-alias",
+                "fn helper() -> u64 { 7 } fn rec() -> u64 { rec() } fn invoke() -> u64 { let wrapping_add = rec; wrapping_add() }",
+                "let @0 x = invoke(); 42",
+                GHOST,
+            ),
+            (
                 "ghost-linear-loss",
                 "@0 linear struct T { n: u64 }",
                 "let @0 t = T { n: 42 }; 42",
@@ -8133,6 +8175,11 @@ fn stage2_ghost_evidence_leaves_identical_executable_bytes() {
         assert_eq!(run(&erased, &Ctx::default()).unwrap(), PROBE_OK);
         for source in [
             "pub fn main() -> u64 { let ghost x: u64 = 999; 42 }",
+            "pub fn main() -> u64 { let @0 x = invoke(); 42 } fn invoke() -> u64 { wrapping_add(ok(),ok()) } fn ok() -> u64 { 7 }",
+            "fn helper() -> u64 { 7 } pub fn main() -> u64 { let @0 f = helper; let @0 g = f; let @0 x = g(); 42 }",
+            "fn helper() -> u64 { 7 } fn invoke() -> u64 { let f = helper; let g = f; g() } pub fn main() -> u64 { let @0 x = invoke(); 42 }",
+            "fn helper() -> u64 { 7 } fn invoke() -> u64 { let rec = helper; rec() } fn rec() -> u64 { rec() } pub fn main() -> u64 { let @0 x = invoke(); 42 }",
+            "pub fn main() -> u64 { let @0 x = wrapping_add(40u64, 2u64); 42 }",
             "pub fn main() -> u64 { let @0 x: u64 = 18446744073709551615 +% 1; 42 }",
             "fn f(x: u64) -> @0 u64 { x } pub fn main() -> u64 { let @0 x = f(0); 42 }",
             "@0 linear struct T { n: u64 } pub fn main() -> u64 { let @0 t = T { n: 41 }; let @0 T { n } = t; 42 }",
