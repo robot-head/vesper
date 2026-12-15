@@ -2,6 +2,42 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 review after integrating 9a863e79a (#7802)
+
+**Owner review requested** for this record and all earlier manuscript
+edits. No additional gap is marked closed. The published PDF and its
+receipts have not been replaced.
+
+Before this integration, the native compiler rebuilt from `45188d132`
+passed all 48 selected CLI tests. The native and Wasm compilers agreed on
+the object hashes, executable hashes and exit codes of all 32 WAL cases.
+The two-worker rerun of `compiler_packages` passed 12 of 12. Front-end
+comparison matched 23,547 answers and declined 548. The native and
+standalone draft checks agreed on the 306-page owner draft, 206 code
+blocks and 289 matrix theorems in 56 modules. The repository-wide Lean
+audit accepted 313 requested modules. The separate Logos run checked
+6,122,904 declarations counting repeated imports, with zero declines
+and 472 unsafe or partial declarations skipped by the exporter.
+
+After integrating `9a863e79a`, the following results supersede the older
+bootstrap hashes. The commands below use the same absolute paths as the
+previous run. The chapter run used the rebuilt Wasm CLI and the native
+proof auditor from `45188d132`.
+
+| Check | Result |
+| --- | --- |
+| Bootstrap | B, C and the Bazel compiler matched at 27,535,841 bytes, SHA-256 `4da5e022e3dc4cfba71ec72aa869399becc6e4d7278537d11d133e78670d4a30`. The supplied and recomposed CLI matched at `390854f0552d59ba1b847fc654a49c6905cfaa3504f98eb858827498f40046f9`. The audit checked 84 theorems. |
+| Chapter | All 216 named theorems passed. Dependency replay reached 5,738 distinct theorems in 37 modules, with no proof aliases and only `propext`, `Classical.choice` and `Quot.sound`. |
+| Executables | The new Wasm CLI passed the linked allocator audit and all 32 WAL cases. The host passed 586 tests plus the nested probe and both separate timings. The AArch64 ABI run passed 97 results including its child. A Linux guest passed all 13 lifecycle tests including cancellation through both drivers. The website passed 18 checks with the rebuilt tour module. |
+| Package inventory | The new benchmark driver imports `BenchImage`, which Wasm rejects. The native suite now builds and runs both the benchmark and migration commands, checks help and rejects invalid options. All three benchmark tests and both Stage 2 support and inventory tests passed. |
+| AArch64 cross-build | The rebuilt CLI now passes the former `encode_pass` failure, then declines the labeled control flow of `scalar::encode_block_pass` at check 12. This blocks the separate codegen test binary. The ABI and guest runs do not cover it. See [the related frame allocation change](https://github.com/robot-head/vesper/pull/7884). |
+
+```text
+env VESPER=VESPER VESPER_PORT_BUILDER=PORT.wasm VESPER_PORT_WASMTIME=WASMTIME VESPER_STAGE2_SERIAL=1 cargo +1.100.0 test --locked -p vesper-cli-tests --test bench_kernel_cli --test converted_capability_effects --test source_contracts_cli --no-fail-fast -- --test-threads 3
+env WASMTIME_BIN=WASMTIME cargo +1.100.0 test --locked -p vesper-stage2-gate --test compiler_packages -- --test-threads 2
+WASMTIME run --dir . --dir D CLI.wasm build --lib --target aarch64-unknown-linux-gnu --lib-name hybrid_native_backend packages/vesper-native-backend -o D/arm.o --interface D/arm.json --rust-binding D/arm.rs --target-features neon
+```
+
 ## Chapter 1 review after integrating a873b3da0 (#7802)
 
 **Owner review requested** for the changes to §§1.3 and 2.2, the lease
