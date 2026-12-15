@@ -758,6 +758,14 @@ aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
 ```
 
+## Chapter 1 Forge gate with incomplete declarations (#7802)
+
+**Owner review requested** for the gate report description, evidence matrix, gap 22 and this record.
+
+`dispatch_ready` and `gate_ready` separate traversal from the positive permission theorem. `host_report`, `host_events` and `decoded_gate` now need source-rooted ancestry for each generated origin but no longer require present declarations. Each emitted denial has a present, in-range grant reference. The earlier equivalence with typed permissions still assumes declared policies and ceilings.
+
+Use the definition search commands below. The generated source matched the metadata run. The linked queue build passed all 38 authority tests, Rust formatting and the Clippy driver. With an absent outer policy and caller ceiling, `absent_outer_and_caller_declarations_preserve_a_transitive_inner_denial` checked both missing declarations and the inner denial. Supplying all three grants accepted the transitive operation. Lean 4.35.0 compiled the full module and three kernel replay requests checked all 363 Forge theorems, their registered dependencies and the axiom policy. Only `propext`, `Classical.choice` and `Quot.sound` occurred.
+
 ## Chapter 1 Forge gate metadata and collections (#7802)
 
 **Owner review requested** for the gate metadata description, evidence matrix, gap 22 and this record.

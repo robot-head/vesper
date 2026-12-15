@@ -497,6 +497,51 @@ fn nested_expansions_are_bounded_by_every_enclosing_policy() {
 }
 
 #[test]
+fn absent_outer_and_caller_declarations_preserve_a_transitive_inner_denial() {
+    let mut h = host();
+    let outer = h
+        .begin_expansion(NET_MACRO, InvocationSite::Source(APP), vec![])
+        .unwrap();
+    h.finish_quotation(outer.id, &Quotation::new().text("1"))
+        .unwrap();
+    let inner = h
+        .begin_expansion(DERIVE_MACRO, InvocationSite::Expansion(outer.id), vec![])
+        .unwrap();
+    let tokens = h
+        .finish_quotation(inner.id, &call_claimed("@util/misc::sneaky", SNEAKY))
+        .unwrap();
+    let fragment = h.resolve(tokens).unwrap();
+    let inner_policy = emits(DERIVE_MACRO, vec![]);
+    let version = inner_policy.version;
+    let partial = PolicySet::new().macro_policy(inner_policy);
+    let rejected = check_authority(h.session(), fragment.clone(), &graph(), &partial).unwrap_err();
+    assert_eq!(rejected.violations.len(), 3);
+    assert_eq!(
+        &rejected.violations[1..],
+        &[
+            Violation::MissingMacroPolicy {
+                expansion: outer.id,
+                macro_def: NET_MACRO
+            },
+            Violation::MissingCeiling { package: APP },
+        ]
+    );
+    assert_eq!(
+        exceeded(&rejected),
+        [(
+            net(),
+            vec![Denial::MacroEmits {
+                macro_def: DERIVE_MACRO,
+                version,
+            }]
+        )]
+    );
+    let complete = policies(vec![exact(net())]).macro_policy(emits(NET_MACRO, vec![exact(net())]));
+    let ok = check_authority(h.session(), fragment, &graph(), &complete).unwrap();
+    assert_eq!(ok.audit.operations[0].requirements, [net()]);
+}
+
+#[test]
 fn repeated_caller_deduplicates_missing_ceiling_but_keeps_distinct_policy_stamps() {
     let mut h = host();
     let outer = h
