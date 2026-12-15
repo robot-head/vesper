@@ -113,6 +113,18 @@ theorem infix_read (skip : Skipping) (next : Infix93) (n : Nat)
     (n+branchCost+branchCost) cp min custom stop prec lhs r p k opt
   exact ⟨a.1.trans (b.1.trans c.1), a.2.trans (b.2.trans c.2)⟩
 
+/-- Even a malformed cursor has a finite trivia walk and a determined bump result. -/
+theorem bump_ready (skip : Skipping) (p : P) :
+  ∃ cursor : P, ToOperator cursor.pos p cursor ∧ cursor.t = p.t ∧ cursor.ntok = p.ntok ∧
+    (cursor.pos ≥ p.ntok ∨ trivia_kind (token_kind cursor.t cursor.pos) = false) ∧
+    Settles (fun n => some (openU (openV (skipLoop skip n)) p)) (cursor.pos, afterBump cursor) ∧
+    Settles (fun n => «bump$fuel» n p) (cursor.pos, afterBump cursor) := by
+  obtain ⟨q, path, same, count, _, _, ends, actual, ⟨f, run⟩⟩ := trivia_walk skip p
+  refine ⟨q, path, same, count, ends, bump_after skip p q actual ?_⟩
+  refine ⟨f+drainEntry, fun n ge => ?_⟩
+  obtain ⟨j, rfl⟩ : ∃ j, n = j+drainEntry := ⟨n-drainEntry, by omega⟩
+  exact run j (by omega)
+
 theorem infix_read_total (skip : Skipping) (custom stop : UInt64)
     (lhs : Ex) (r : InfixInputs) (p : P) (k : UInt8) :
   let place := checkedPlace p r lhs custom k
@@ -130,12 +142,7 @@ theorem infix_read_total (skip : Skipping) (custom stop : UInt64)
       «$block_parse_binary_inner_93$fuel» n opt prec place.1 cp lhs custom k
         r.recursive r.consume r.error r.expr r.report min u r.op r.place right := by
   intro place
-  obtain ⟨q, path, same, count, _, _, ends, actual, ⟨f, run⟩⟩ := trivia_walk skip place.2
-  have fuel : Settles (fun n => «trivia$fuel» n place.2) ((), q) := by
-    refine ⟨f+drainEntry, fun n ge => ?_⟩
-    obtain ⟨j, rfl⟩ : ∃ j, n = j+drainEntry := ⟨n-drainEntry, by omega⟩
-    exact run j (by omega)
-  obtain ⟨⟨a, left⟩, ⟨b, right⟩⟩ := bump_after skip place.2 q actual fuel
+  obtain ⟨q, path, same, count, ends, ⟨a, left⟩, ⟨b, right⟩⟩ := bump_ready skip place.2
   refine ⟨q, max a b, path, same, count, ends,?_⟩
   intro n enough next cp min prec opt
   exact infix_read skip next n cp min custom stop prec lhs r p (afterBump q) k opt q.pos
