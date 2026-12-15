@@ -75,6 +75,13 @@ pub copy enum Fixture {
     PvhReversed,
     PvhBadRegisters,
     PvhExtraByte,
+    KvmApiRefused,
+    ExtensionErrors,
+    SmallSlotLimit,
+    InvalidRunMapping,
+    CpuRefused,
+    SegmentsReadRefused,
+    GeneralReadRefused,
     MissingReadonly,
     VmRefused,
     RegionRefused,
@@ -342,9 +349,13 @@ pub fn segments(
         _ => false,
     };
     let valid = ok && h.mapped && fd == TRACE_VCPU && size(request) == SREGS_BYTES;
-    let refused = h.fixture == Fixture::PvhBadRegisters && event(in h) == WRITE_SEGMENTS;
+    let index = event(in h);
     record(inout h, valid);
-    if refused {
+    if h.fixture == Fixture::SegmentsReadRefused && index == READ_SEGMENTS {
+        h.failure = KvmError::Kvm(Operation::GetSegments, EIO);
+        return -1;
+    }
+    if h.fixture == Fixture::PvhBadRegisters && index == WRITE_SEGMENTS {
         h.failure = KvmError::Kvm(Operation::SetSegments, EIO);
         return -1;
     }
@@ -396,6 +407,10 @@ pub fn registers(
     if index == WRITE_GENERAL {
         // The fixture reuses this page as wire scratch until KVM_SET_REGS.
         put(h.area, 0, WINDOW_POISON);
+    }
+    if h.fixture == Fixture::GeneralReadRefused && index == READ_GENERAL {
+        h.failure = KvmError::Kvm(Operation::GetRegisters, EIO);
+        return -1;
     }
     if h.fixture == Fixture::RegisterRefused && index == WRITE_GENERAL {
         h.failure = KvmError::Kvm(Operation::SetRegisters, EIO);
@@ -1880,14 +1895,27 @@ pub fn ioctl(
     let ok = expected(in h, fd, request, argument);
     record(inout h, ok);
     match index {
-        0 => (12, 0),
-        1 => (32, 0),
+        0 => if h.fixture == Fixture::KvmApiRefused {
+            (-1, EIO)
+        } else {
+            (12, 0)
+        },
+        1 => match h.fixture {
+            Fixture::ExtensionErrors => (-1, EIO),
+            Fixture::SmallSlotLimit => (1, 0),
+            _ => (32, 0),
+        },
         2 => match h.fixture {
+            Fixture::ExtensionErrors => (-1, EIO),
             Fixture::MissingReadonly => (0, 0),
             Fixture::Pvh => (0, 0),
             _ => (1, 0),
         },
-        3 => (wrapping_i32(wrapping_i64(TRACE_LENGTH)), 0),
+        3 => if h.fixture == Fixture::InvalidRunMapping {
+            (-1, EIO)
+        } else {
+            (wrapping_i32(wrapping_i64(TRACE_LENGTH)), 0)
+        },
         4 => match h.fixture {
             Fixture::VmRefused => (-1, EIO),
             _ => {
@@ -1896,6 +1924,9 @@ pub fn ioctl(
             },
         },
         CREATE_CPU => {
+            if h.fixture == Fixture::CpuRefused {
+                return (-1, EIO);
+            }
             h.cpu = true;
             (TRACE_VCPU, 0)
         },
@@ -1978,6 +2009,26 @@ fn failed_operation(in h: Driver, expected: Operation) -> bool {
 
 fn expected_failure(in h: Driver) -> bool {
     match h.fixture {
+        Fixture::KvmApiRefused => match h.failure {
+            KvmError::HostUnavailable(Refusal::ApiVersion) => true,
+            _ => false,
+        },
+        Fixture::ExtensionErrors => match h.failure {
+            KvmError::HostUnavailable(Refusal::ReadOnlyMemory(limits)) =>
+                !limits.readonly_mem && limits.max_slots == 32,
+            _ => false,
+        },
+        Fixture::SmallSlotLimit => match h.failure {
+            KvmError::HostUnavailable(Refusal::SlotLimit(limits)) => limits.max_slots == 1,
+            _ => false,
+        },
+        Fixture::InvalidRunMapping => match h.failure {
+            KvmError::HostUnavailable(Refusal::RunMapping(limits)) => limits.readonly_mem,
+            _ => false,
+        },
+        Fixture::CpuRefused => failed_operation(in h, Operation::CreateCpu),
+        Fixture::SegmentsReadRefused => failed_operation(in h, Operation::GetSegments),
+        Fixture::GeneralReadRefused => failed_operation(in h, Operation::GetRegisters),
         Fixture::MissingReadonly => match h.failure {
             KvmError::HostUnavailable(Refusal::ReadOnlyMemory(limits)) => !limits.readonly_mem,
             _ => false,
@@ -2183,7 +2234,14 @@ pub fn complete(in h: Driver, status: i64) -> bool {
         Fixture::PvhReversed => h.calls == IO_RUN && status == 1,
         Fixture::PvhBadRegisters => h.calls == WRITE_SEGMENTS && status == 1,
         Fixture::PvhExtraByte => h.calls == HALT_RUN +% 1 && status == 1,
-        Fixture::MissingReadonly => h.calls == 4 && status == 77,
+        Fixture::KvmApiRefused => h.calls == 1 && status == 77,
+        Fixture::MissingReadonly
+        | Fixture::ExtensionErrors
+        | Fixture::SmallSlotLimit
+        | Fixture::InvalidRunMapping => h.calls == PROBE_CALLS +% 1 && status == 77,
+        Fixture::CpuRefused => h.calls == CREATE_CPU +% 1 && status == 1,
+        Fixture::SegmentsReadRefused => h.calls == READ_SEGMENTS +% 1 && status == 1,
+        Fixture::GeneralReadRefused => h.calls == READ_GENERAL +% 1 && status == 1,
         Fixture::VmRefused => h.calls == 5 && status == 1,
         Fixture::RegionRefused => h.calls == DATA_SLOT +% 1 && status == 1,
         Fixture::MapRefused => h.calls == CREATE_CPU +% 1 && status == 1,

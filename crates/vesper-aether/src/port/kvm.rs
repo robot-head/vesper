@@ -183,6 +183,37 @@ mod tests {
     use crate::slot_plan::KVM_MEM_READONLY;
 
     #[test]
+    fn extension_errors_use_the_kvm_ioctls_fallback() {
+        use kvm_ioctls::{Cap, Kvm};
+
+        const API: i32 = kvm_bindings::KVM_API_VERSION as i32;
+        // /dev/null accepts an ordinary open but does not implement
+        // KVM_CHECK_EXTENSION. Pass those same failures to both decoders.
+        let file = Kvm::new_with_path(c"/dev/null").unwrap();
+        let slots = file.check_extension_int(Cap::NrMemslots);
+        let ro = file.check_extension_int(Cap::ReadonlyMem);
+        assert!(slots < 0 && ro < 0);
+        assert!(binding::host_capabilities(file.get_api_version(), slots, ro).is_none());
+        let expected = (
+            file.get_nr_memslots(),
+            file.check_extension(Cap::ReadonlyMem),
+        );
+        for (slot_result, ro_result) in [(slots, ro), (0, ro), (slots, 0), (0, 0)] {
+            let reported = binding::host_capabilities(API, slot_result, ro_result).unwrap();
+            assert_eq!(
+                (reported.max_slots as usize, reported.readonly_mem),
+                expected
+            );
+        }
+        let partial = binding::host_capabilities(API, slots, 1).unwrap();
+        assert_eq!(partial.max_slots as usize, expected.0);
+        assert!(partial.readonly_mem);
+        let partial = binding::host_capabilities(API, 17, ro).unwrap();
+        assert_eq!(partial.max_slots, 17);
+        assert_eq!(partial.readonly_mem, expected.1);
+    }
+
+    #[test]
     fn replay_returns_verified_plans_and_guest_bytes() {
         assert_eq!(
             binding::host_probe(true).map(limits),

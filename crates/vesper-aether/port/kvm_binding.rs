@@ -953,6 +953,7 @@ const _: () = assert!(<HostRegion as Abi>::WORDS == 5);
 const _: () = assert!(<HostReport as Abi>::WORDS == 7);
 const _: () = assert!(<Option<u32> as Abi>::WORDS == 2);
 const _: () = assert!(<Option<u64> as Abi>::WORDS == 2);
+const _: () = assert!(<Option<vesper__aether_2boot__KvmHostLimits> as Abi>::WORDS == 4);
 const _: () = assert!(<Result<(), u32> as Abi>::WORDS == 2);
 const _: () = assert!(<Result<(bool, bool), u32> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<(i32, bool), vesper__aether_2kvm__snapshot__SnapshotError> as Abi>::WORDS == 3);
@@ -995,6 +996,7 @@ unsafe extern "C" {
     fn vesper_aether_kvm_seq_free(seq: i64) -> i64;
     fn vesper_aether_kvm_live_allocations() -> i64;
     fn vesper_aether_kvm_host_cancel_faults(fd: i64, base: i64, capacity: i64) -> i64;
+    fn vesper_aether_kvm_host_capabilities(result: *mut u64, api: i64, slots: i64, readonly: i64) -> i64;
     fn vesper_aether_kvm_host_fault_target(result: *mut u64, base: i64, capacity: i64, granule: i64, address: i64, served: i64, budget: i64) -> i64;
     fn vesper_aether_kvm_host_frame_number(result: *mut u64, address: i64) -> i64;
     fn vesper_aether_kvm_host_free_huge_pages(result: *mut u64) -> i64;
@@ -1045,6 +1047,16 @@ pub fn host_cancel_faults(fd: i32, base: u64, capacity: u64) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_aether_kvm_host_cancel_faults(fd as i64, base as i64, capacity as i64) };
     raw != 0
+}
+
+/// Calls `host_capabilities` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_capabilities`).
+pub fn host_capabilities(api: i32, slots: i32, readonly: i32) -> Option<vesper__aether_2boot__KvmHostLimits> {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_aether_kvm_host_capabilities` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_kvm_host_capabilities(result.as_mut_ptr(), api as i64, slots as i64, readonly as i64) };
+    <Option<vesper__aether_2boot__KvmHostLimits> as Abi>::get(&result[0..])
 }
 
 /// Calls `host_fault_target` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_fault_target`).

@@ -351,7 +351,7 @@ directly.
 
 ## Replay
 
-Before opening the device, the binary runs 77 deterministic traces
+Before opening the device, the binary runs 84 deterministic traces
 through the same setup, register initialization, exit loop and cleanup as
 the live path. The fixtures model the Linux x86-64 UAPI with synthetic
 file descriptors. They use real anonymous mappings and never send
@@ -366,8 +366,10 @@ and 144-byte general registers at offsets from `linux/kvm.h` and
 `asm/kvm.h`. The exit fixture writes raw bytes into the mapping so
 the normal reader must decode the 48-byte header and follow data_offset.
 
-The eleven failures cover missing read-only support, VM, memory,
-mapping and register setup failures, a fatal run error, an offset
+The refusal and failure traces cover API and extension errors,
+missing read-only support, too few slots, an invalid run mapping size,
+VM creation, memory registration, vCPU creation, mapping and both
+register reads and writes. They also cover a fatal run error, an offset
 outside the mapping, a count crossing the boundary, halt before output,
 wrong output and interrupt budget exhaustion. Each must stop at its
 expected request with the expected status.

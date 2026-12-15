@@ -14,6 +14,13 @@ use `Ffi[StdFs]`. Import it from a sibling package with this Loom dependency.
 `probe_kvm()` returns `Result[KvmHostLimits, KvmError]`. A successful
 probe reports the number of memory slots, read-only memory support and
 the conservative guest physical address width. It creates no VM.
+An unsupported API version stops the probe before extension queries.
+The Vesper `capabilities` decoder matches `kvm-ioctls` for nonpositive
+extension results, including ioctl errors. A nonpositive slot count
+uses the 32-slot legacy limit. Read-only support requires a positive
+result, so the protected data guest still refuses to run without it.
+The ABI test issues extension queries against `/dev/null` to compare
+the actual negative results through both decoders without creating a VM.
 
 `run_port_write_guest(value: u8)` boots a one-vCPU real-mode guest with
 a read-only data page. `run_pvh_guest()` boots the built-in Xen PVH ELF
