@@ -1,5 +1,17 @@
 # Manuscript publication checks
 
+## Chapter 1 stored failure code (#7802)
+
+**Owner review requested** for the Typst matrix and review records.
+The focused session replay from
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE`
+checked 90 theorem roots with the required dependencies. The native
+auditor replayed 5,088 constants, using only `propext`, `Classical.choice`
+and `Quot.sound`. The final-table theorem covers every unsigned instance
+index. It describes wrapping at the maximum index without assuming that
+a real package can contain that many instances. The executable control
+for two consecutive failures and the integrated chapter run are pending.
+
 ## Chapter 1 failure dependency check (#7802)
 
 **Owner review requested** for this record. The initial native audit
