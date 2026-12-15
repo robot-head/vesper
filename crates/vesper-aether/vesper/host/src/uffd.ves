@@ -13,6 +13,7 @@ use super::record::{
 use super::userfaultfd::{UffdError, ready_uffd, MINOR_SHMEM, EINVAL, ENOSYS};
 
 const REGISTER: u64 = 0xc020aa00;
+const UNREGISTER: u64 = 0x8010aa01;
 const WAKE: u64 = 0x8010aa02;
 const CONTINUE: u64 = 0xc020aa07;
 const ZERO_PAGE: u64 = 0xc020aa04;
@@ -80,23 +81,33 @@ fn failure(err: u32) -> Option[bool] {
     }
 }
 
-fn register(fd: i32, region: Region) -> Option[bool] eff [Ffi[KvmHost]] {
-    let minor = region.mode == Restore::Minor;
+// Successful registration alone does not imply the range can service
+// the required faults. Return the available operations separately.
+pub fn uffd_register(
+    fd: i32,
+    start: u64,
+    length: u64,
+    minor: bool
+) -> Result[bool, u32] eff [Ffi[KvmHost]] {
     let mode = if minor {
         REGISTER_MINOR
     } else {
         REGISTER_MISSING
     };
     let required = WAKE_OP | (if minor { CONTINUE_OP } else { COPY_ZERO_OPS });
-    let mut range = UffdRegister { start: region.base, length: region.capacity, mode, ioctls: 0 };
+    let mut range = UffdRegister { start, length, mode, ioctls: 0 };
     let (status, error) = KvmHost::watch(fd, REGISTER, inout range);
     if status != 0 {
-        return failure(error);
+        return Result::Err(error);
     }
-    if (range.ioctls & required) == required {
-        Option::Some(true)
-    } else {
-        Option::None
+    Result::Ok((range.ioctls & required) == required)
+}
+
+fn register(fd: i32, region: Region) -> Option[bool] eff [Ffi[KvmHost]] {
+    match uffd_register(fd, region.base, region.capacity, region.mode == Restore::Minor) {
+        Result::Ok(true) => Option::Some(true),
+        Result::Ok(false) => Option::None,
+        Result::Err(error) => failure(error),
     }
 }
 
@@ -110,19 +121,64 @@ copy enum Resolution {
     Failed
 }
 
-fn resolve_result(rc: i32, err: u32, mapped: i64, length: u64) -> Resolution {
+pub copy enum UffdAction {
+    CopyFrom(u64),
+    ZeroPage,
+    ContinueRange,
+    WakeRange,
+    Unregister
+}
+
+fn progress(rc: i32, err: u32, mapped: i64, length: u64) -> Result[bool, u32] {
     if rc == 0 {
-        if mapped == wrapping_i64(length) {
-            Resolution::Mapped
+        Result::Ok(mapped == wrapping_i64(length))
+    } else {
+        Result::Err(err)
+    }
+}
+
+// The caller owns the registration. CopyFrom borrows a readable source
+// of exactly length bytes for this synchronous call. The kernel never
+// retains the source pointer. WAKE and UNREGISTER consume only the
+// start/length prefix and report no byte count.
+pub fn uffd_range(
+    fd: i32,
+    start: u64,
+    length: u64,
+    action: UffdAction
+) -> Result[bool, u32] eff [Ffi[KvmHost]] {
+    let request = match action {
+        UffdAction::CopyFrom(src) => {
+            let mut copy = UffdCopy { dst: start, src, length, mode: 0, copied: 0 };
+            let (rc, err) = KvmHost::resolve_copy(fd, COPY, inout copy);
+            return progress(rc, err, copy.copied, length);
+        },
+        UffdAction::ZeroPage => ZERO_PAGE,
+        UffdAction::ContinueRange => CONTINUE,
+        UffdAction::WakeRange => WAKE,
+        UffdAction::Unregister => UNREGISTER,
+    };
+    let mut range = UffdRange { start, length, mode: 0, mapped: 0 };
+    let (rc, err) = KvmHost::resolve_range(fd, request, inout range);
+    let expected = if request == WAKE || request == UNREGISTER {
+        0
+    } else {
+        length
+    };
+    progress(rc, err, range.mapped, expected)
+}
+
+fn resolve_result(result: Result[bool, u32]) -> Resolution {
+    match result {
+        Result::Ok(true) => Resolution::Mapped,
+        Result::Ok(false) => Resolution::Failed,
+        Result::Err(err) => if err == EEXIST {
+            Resolution::Present
+        } else if err == EAGAIN {
+            Resolution::RetryPages
         } else {
             Resolution::Failed
-        }
-    } else if err == EEXIST {
-        Resolution::Present
-    } else if err == EAGAIN {
-        Resolution::RetryPages
-    } else {
-        Resolution::Failed
+        },
     }
 }
 
@@ -142,17 +198,14 @@ fn resolve(
     {
         return Resolution::Failed;
     }
-    let dst = region.base +% offset;
-    let src = region.source +% offset;
-    if region.mode == Restore::Missing && !zero_page {
-        let mut copy = UffdCopy { dst, src, length, mode: 0, copied: 0 };
-        let (rc, err) = KvmHost::resolve_copy(fd, COPY, inout copy);
-        return resolve_result(rc, err, copy.copied, length);
-    }
-    let request = if zero_page { ZERO_PAGE } else { CONTINUE };
-    let mut range = UffdRange { start: dst, length, mode: 0, mapped: 0 };
-    let (rc, err) = KvmHost::resolve_range(fd, request, inout range);
-    resolve_result(rc, err, range.mapped, length)
+    let action = if zero_page {
+        UffdAction::ZeroPage
+    } else if region.mode == Restore::Missing {
+        UffdAction::CopyFrom(region.source +% offset)
+    } else {
+        UffdAction::ContinueRange
+    };
+    resolve_result(uffd_range(fd, region.base +% offset, length, action))
 }
 
 fn resolve_fault(
@@ -165,20 +218,11 @@ fn resolve_fault(
         && KvmHost::memcmp(region.source +% offset, in zeros) == 0;
     match resolve(fd, region, offset, PAGE, zero_page) {
         Resolution::Mapped => Option::Some(if zero_page { ZEROED } else { 0 }),
-        Resolution::Present => {
-            // WAKE takes only the start and length prefix of the range.
-            let mut range = UffdRange {
-                start: region.base +% offset,
-                length: PAGE,
-                mode: 0,
-                mapped: 0
-            };
-            let (rc, _) = KvmHost::resolve_range(fd, WAKE, inout range);
-            if rc == 0 {
-                Option::Some(RACED)
-            } else {
-                Option::None
-            }
+        Resolution::Present =>
+            match uffd_range(fd, region.base +% offset, PAGE, UffdAction::WakeRange)
+        {
+            Result::Ok(true) => Option::Some(RACED),
+            _ => Option::None,
         },
         _ => Option::None,
     }
@@ -558,11 +602,12 @@ pub fn restore(
 test {
     fn test_batch_resolution_requires_exact_progress() -> bool {
         let bytes = PAGE +% PAGE;
-        resolve_result(0, EEXIST, wrapping_i64(bytes), bytes) == Resolution::Mapped
-            && resolve_result(0, 0, wrapping_i64(PAGE), bytes) == Resolution::Failed
-            && resolve_result(-1, EEXIST, 0, bytes) == Resolution::Present
-            && resolve_result(-1, EAGAIN, wrapping_i64(PAGE), bytes) == Resolution::RetryPages
-            && resolve_result(-1, EINVAL, 0, bytes) == Resolution::Failed
+        resolve_result(progress(0, EEXIST, wrapping_i64(bytes), bytes)) == Resolution::Mapped
+            && resolve_result(progress(0, 0, wrapping_i64(PAGE), bytes)) == Resolution::Failed
+            && resolve_result(progress(-1, EEXIST, 0, bytes)) == Resolution::Present
+            && resolve_result(progress(-1, EAGAIN, wrapping_i64(PAGE), bytes))
+                == Resolution::RetryPages
+            && resolve_result(progress(-1, EINVAL, 0, bytes)) == Resolution::Failed
     }
 
     fn test_fault_mode_order_and_mapping_bounds() -> bool {

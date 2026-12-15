@@ -4,6 +4,7 @@
 use super::host_binding as binding;
 use crate::host::{UffdProbe, UffdRoute, Unavailable};
 use binding::{
+    vesper__aether_2kvm__uffd__UffdAction as Action,
     vesper__aether_2kvm__userfaultfd__UffdError as Error,
     vesper__aether_2kvm__userfaultfd__UffdRoute as Route,
 };
@@ -67,4 +68,43 @@ pub(super) fn open_ready(features: u64) -> Result<(RawFd, UffdRoute), Unavailabl
 /// Free 2 MiB pages in the host pool, if reported by Linux.
 pub fn free_huge_pages() -> Option<u64> {
     binding::host_free_huge_pages()
+}
+
+pub(super) fn register_range(fd: RawFd, start: u64, len: u64, minor: bool) -> Result<bool, i32> {
+    binding::host_uffd_register(fd, start, len, minor).map_err(|errno| errno as i32)
+}
+
+fn range(fd: RawFd, start: u64, len: u64, action: Action) -> Result<(), i32> {
+    match binding::host_uffd_range(fd, start, len, action) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(libc::EIO), // A short successful mapping cannot resolve the fault.
+        Err(errno) => Err(errno as i32),
+    }
+}
+
+pub(super) fn copy_range(fd: RawFd, start: u64, bytes: &[u8]) -> Result<(), i32> {
+    // UFFDIO_COPY reads synchronously. Keep the source borrowed across
+    // the call and derive its pointer and length from the same slice.
+    range(
+        fd,
+        start,
+        bytes.len() as u64,
+        Action::CopyFrom(bytes.as_ptr() as u64),
+    )
+}
+
+pub(super) fn zero_page(fd: RawFd, start: u64) -> Result<(), i32> {
+    range(fd, start, crate::PAGE_BYTES as u64, Action::ZeroPage)
+}
+
+pub(super) fn continue_range(fd: RawFd, start: u64, len: u64) -> Result<(), i32> {
+    range(fd, start, len, Action::ContinueRange)
+}
+
+pub(super) fn wake_range(fd: RawFd, start: u64, len: u64) -> Result<(), i32> {
+    range(fd, start, len, Action::WakeRange)
+}
+
+pub(super) fn unregister_range(fd: RawFd, start: u64, len: u64) -> Result<(), i32> {
+    range(fd, start, len, Action::Unregister)
 }
