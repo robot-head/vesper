@@ -153,9 +153,9 @@ namespace Vesper.ArenaCorrespondence
 section GraphBuild
 graph_recursion_budget
 
--- Leave each symbolic hash as-is. Probe and insertion are proved for
+-- Leave symbolic words and hashes as-is. Probe and insertion are proved for
 -- arbitrary hash values, including complete collisions.
-attribute [local cbv_opaque] GraphKey.hash
+attribute [local cbv_opaque] GraphKey.hash graphWord
 
 def emptyArenaGraph : EGraph :=
   { (default : EGraph) with op_arity := solverArity, slot_mask := memoMask, clean := true }
@@ -165,9 +165,22 @@ theorem arena_new (n : Nat) :
       some (withMemoSlots emptyArenaGraph (Array.replicate memoSize 0)) := by
   cbv
 
+-- Compute each symbolic prefix once. The subtype records the equality
+-- checked by the kernel, so later reductions reuse that proof.
+local macro "evaluate_graph " e:term : tactic => `(tactic| (
+  have h := Eq.refl $e
+  conv at h => rhs; cbv
+  exact ⟨_, h⟩))
+
 def keyCapability (r : ArenaRequest) : GraphKey := ⟨PlanOpcode.capability, graphWord r.handler, 0, 0⟩
 
 def graphCapability (r : ArenaRequest) := addedGraph emptyArenaGraph (keyCapability r) 0 #[]
+
+noncomputable def evaluatedCapability (r : ArenaRequest) : { g : EGraph // graphCapability r = g } := by
+  evaluate_graph (graphCapability r)
+
+@[local cbv_eval] theorem eval_capability (r : ArenaRequest) :
+    graphCapability r = (evaluatedCapability r).val := (evaluatedCapability r).property
 
 theorem ready_capability (r : ArenaRequest) (slots : Array UInt32) :
     AddReady (withMemoSlots emptyArenaGraph slots) (keyCapability r) 0 (graphCapability r) := by
@@ -179,6 +192,12 @@ def keyState (r : ArenaRequest) : GraphKey :=
 def graphState (r : ArenaRequest) :=
   addedGraph (graphCapability r) (keyState r) 1 #[]
 
+noncomputable def evaluatedState (r : ArenaRequest) : { g : EGraph // graphState r = g } := by
+  evaluate_graph (graphState r)
+
+@[local cbv_eval] theorem eval_state (r : ArenaRequest) :
+    graphState r = (evaluatedState r).val := (evaluatedState r).property
+
 theorem ready_state (r : ArenaRequest) (slots : Array UInt32) :
     AddReady (withMemoSlots (graphCapability r) slots) (keyState r) 1 (graphState r) := by
   constructor <;> intros <;> cbv
@@ -188,6 +207,12 @@ def keyCursor (r : ArenaRequest) : GraphKey :=
 
 def graphCursor (r : ArenaRequest) :=
   addedGraph (graphState r) (keyCursor r) 1 #[]
+
+noncomputable def evaluatedCursor (r : ArenaRequest) : { g : EGraph // graphCursor r = g } := by
+  evaluate_graph (graphCursor r)
+
+@[local cbv_eval] theorem eval_cursor (r : ArenaRequest) :
+    graphCursor r = (evaluatedCursor r).val := (evaluatedCursor r).property
 
 theorem ready_cursor (r : ArenaRequest) (slots : Array UInt32) :
     AddReady (withMemoSlots (graphState r) slots) (keyCursor r) 1 (graphCursor r) := by
@@ -199,6 +224,12 @@ def keyLimit (r : ArenaRequest) : GraphKey :=
 def graphLimit (r : ArenaRequest) :=
   addedGraph (graphCursor r) (keyLimit r) 1 #[]
 
+noncomputable def evaluatedLimit (r : ArenaRequest) : { g : EGraph // graphLimit r = g } := by
+  evaluate_graph (graphLimit r)
+
+@[local cbv_eval] theorem eval_limit (r : ArenaRequest) :
+    graphLimit r = (evaluatedLimit r).val := (evaluatedLimit r).property
+
 theorem ready_limit (r : ArenaRequest) (slots : Array UInt32) :
     AddReady (withMemoSlots (graphCursor r) slots) (keyLimit r) 1 (graphLimit r) := by
   constructor <;> intros <;> cbv
@@ -208,6 +239,12 @@ def keyPerform (r : ArenaRequest) : GraphKey :=
 
 def graphPerform (r : ArenaRequest) :=
   addedGraph (graphLimit r) (keyPerform r) 1 #[]
+
+noncomputable def evaluatedPerform (r : ArenaRequest) : { g : EGraph // graphPerform r = g } := by
+  evaluate_graph (graphPerform r)
+
+@[local cbv_eval] theorem eval_perform (r : ArenaRequest) :
+    graphPerform r = (evaluatedPerform r).val := (evaluatedPerform r).property
 
 theorem ready_perform (r : ArenaRequest) (slots : Array UInt32) :
     AddReady (withMemoSlots (graphLimit r) slots) (keyPerform r) 1 (graphPerform r) := by
@@ -219,6 +256,12 @@ def keyResume (r : ArenaRequest) : GraphKey :=
 def graphResume (r : ArenaRequest) :=
   addedGraph (graphPerform r) (keyResume r) 1 #[]
 
+noncomputable def evaluatedResume (r : ArenaRequest) : { g : EGraph // graphResume r = g } := by
+  evaluate_graph (graphResume r)
+
+@[local cbv_eval] theorem eval_resume (r : ArenaRequest) :
+    graphResume r = (evaluatedResume r).val := (evaluatedResume r).property
+
 theorem ready_resume (r : ArenaRequest) (slots : Array UInt32) :
     AddReady (withMemoSlots (graphPerform r) slots) (keyResume r) 1 (graphResume r) := by
   constructor <;> intros <;> cbv
@@ -228,6 +271,12 @@ def keyWork (b : ArenaBump) : GraphKey :=
 
 def graphWork (r : ArenaRequest) (b : ArenaBump) :=
   addedGraph (graphResume r) (keyWork b) 0 #[]
+
+noncomputable def evaluatedWork (r : ArenaRequest) (b : ArenaBump) : { g : EGraph // graphWork r b = g } := by
+  evaluate_graph (graphWork r b)
+
+@[local cbv_eval] theorem eval_work (r : ArenaRequest) (b : ArenaBump) :
+    graphWork r b = (evaluatedWork r b).val := (evaluatedWork r b).property
 
 theorem ready_work (r : ArenaRequest) (b : ArenaBump) (slots : Array UInt32) :
     AddReady (withMemoSlots (graphResume r) slots) (keyWork b) 0 (graphWork r b) := by
@@ -239,6 +288,12 @@ def keyAddress (b : ArenaBump) : GraphKey :=
 def graphAddress (r : ArenaRequest) (b : ArenaBump) :=
   addedGraph (graphWork r b) (keyAddress b) 1 #[]
 
+noncomputable def evaluatedAddress (r : ArenaRequest) (b : ArenaBump) : { g : EGraph // graphAddress r b = g } := by
+  evaluate_graph (graphAddress r b)
+
+@[local cbv_eval] theorem eval_address (r : ArenaRequest) (b : ArenaBump) :
+    graphAddress r b = (evaluatedAddress r b).val := (evaluatedAddress r b).property
+
 theorem ready_address (r : ArenaRequest) (b : ArenaBump) (slots : Array UInt32) :
     AddReady (withMemoSlots (graphWork r b) slots) (keyAddress b) 1 (graphAddress r b) := by
   constructor <;> intros <;> cbv
@@ -248,6 +303,12 @@ def keyBump (b : ArenaBump) : GraphKey :=
 
 def graphBump (r : ArenaRequest) (b : ArenaBump) :=
   addedGraph (graphAddress r b) (keyBump b) 2 #[]
+
+noncomputable def evaluatedBump (r : ArenaRequest) (b : ArenaBump) : { g : EGraph // graphBump r b = g } := by
+  evaluate_graph (graphBump r b)
+
+@[local cbv_eval] theorem eval_bump (r : ArenaRequest) (b : ArenaBump) :
+    graphBump r b = (evaluatedBump r b).val := (evaluatedBump r b).property
 
 theorem ready_bump (r : ArenaRequest) (b : ArenaBump) (slots : Array UInt32) :
     AddReady (withMemoSlots (graphAddress r b) slots) (keyBump b) 2 (graphBump r b) := by

@@ -34,7 +34,8 @@ theorem process_step {g prev : EGraph} {k : GraphKey} {arity : UInt8} (n : Nat)
 
 section GraphReplay
 graph_recursion_budget
-attribute [local cbv_opaque] GraphKey.hash
+attribute [local cbv_opaque] GraphKey.hash graphWord
+attribute [local cbv_eval] eval_bump
 
 section ReplayAndExtract
 graph_reduction_budget
