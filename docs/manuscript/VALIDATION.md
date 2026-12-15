@@ -2,6 +2,54 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 tree reads and linear ownership (#7802)
+
+**Owner review requested** for the Chapter 1 edits and Appendix A.1
+evidence rows. The reader follows the guard and update operands
+from the operation clause using supplied AST accessors. This leaves
+the accessors, outer handler traversal, symbol and literal lookup,
+and general lowering to verify.
+
+With Lean 4.35.0 the local kernel replay of `reader_exact`,
+`installed_tree`, `sites_exact` and `installed_clause` accepted
+1,033 constants. All four use only `propext`,
+`Classical.choice` and `Quot.sound`. To reproduce from the repository
+root, set `LEAN_PATH` to an empty absolute directory, add the shipped
+compiler to `PATH`, then run these commands in order.
+
+```text
+vesper emit packages/vesper-egraph/src/arena.ves --emit lean -o "$LEAN_PATH/ArenaExtracted.lean"
+lean -R "$LEAN_PATH" -o "$LEAN_PATH/ArenaExtracted.olean" "$LEAN_PATH/ArenaExtracted.lean"
+lean -R lean -o "$LEAN_PATH/EffectPlaces.olean" lean/EffectPlaces.lean
+lean -R lean -o "$LEAN_PATH/HandlerGrades.olean" lean/HandlerGrades.lean
+lean -R packages/vesper-egraph/proofs -o "$LEAN_PATH/ArenaCorrespondence.olean" packages/vesper-egraph/proofs/ArenaCorrespondence.lean
+vesper proof-audit ArenaCorrespondence --root "$LEAN_PATH" --lean "$LEAN_BIN" --timeout 120 --allow-axiom propext --allow-axiom Classical.choice --allow-axiom Quot.sound --theorem Vesper.ArenaCorrespondence.reader_exact --theorem Vesper.ArenaCorrespondence.installed_tree --theorem Vesper.ArenaCorrespondence.sites_exact --theorem Vesper.ArenaCorrespondence.installed_clause
+```
+
+`LEAN_BIN` is the absolute path to the toolchain's Lean binary.
+
+```text
+cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io tail_arena -- --test-threads 2
+cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- caught_failures linear_field closure_creation_transfers_linear_ownership_once result_propagation_stops_at_the_matching_handler fail_effect_calls_preserve_the_enclosing_obligations
+```
+
+Both arena tests passed. The source test compares the checked IR
+before and after optimization for 20 programs. The first expanded
+run exhausted the former 15-case fuel allowance. The rerun budgets
+65 million units per case and retains the separate evaluator limit.
+The six ownership tests passed in the combined run, including seven
+caught-failure cases. Reversing the failure-state comparison in a
+scratch extraction broke `exit_exact`.
+
+The local Lean kernel audits replayed 7,276 declarations for the
+linear transfers and 1,401 for the modal checks, using only the three
+axioms above. Replay these with `aspect manuscript chapter-one` as
+described below. The whole-use proof covers finite traces for a single
+binding. The projected proof needs resolved paths. Modal signature
+selection assumes supplied callable metadata, and wrapper decoding
+uses a finite chain with unambiguous names. Neither establishes that
+the parser and resolver supply those inputs for every program.
+
 ## Chapter 1 review after integrating 9a863e79a (#7802)
 
 **Owner review requested** for this record and all earlier manuscript
