@@ -362,4 +362,37 @@ theorem joined_serializable (run : Walk written env facts)
   · simpa [values] using left
   · simpa [values] using right
 
+/-- Resolved endpoints are binding indices, with a potentially different
+chain of comparisons on every incoming path. -/
+def CheckedOrder (slots : Nat) (incoming : List (List Edge)) (lo hi : Nat) : Prop :=
+  ∃ i j : Slot, i.toNat = lo ∧ j.toNat = hi ∧ lo < slots ∧ hi < slots ∧
+    ∀ branch ∈ incoming, ordered slots branch i j = some true
+
+theorem checked_common {incoming : List (List Edge)}
+    (limits : ∀ branch ∈ incoming, Bounded slots branch)
+    {lo hi : Nat} (checked : CheckedOrder slots incoming lo hi) :
+    Common (incoming.map graph) lo hi := by
+  obtain ⟨i, j, rfl, rfl, bound, _, yes⟩ := checked
+  intro branch member
+  obtain ⟨edges, mem, rfl⟩ := List.mem_map.mp member
+  exact accepted_path (limits _ mem) bound (yes _ mem)
+
+/-- The interface to the Wasm layout proof in ElementCorrespondence.
+Read-only siblings may overlap. A writer requires an accepted ordering
+in one of the two directions for each pair of intervals. -/
+theorem sibling_acceptance {ι : Type} {sections : ι → Workers.Section → Prop}
+    (run : Walk written env facts) (incoming : List (List Edge)) (taken : facts ∈ incoming)
+    (limits : ∀ branch ∈ incoming, Bounded slots branch)
+    (checks : ∀ i j, i ≠ j → ∀ l, sections i l → ∀ r, sections j r →
+      CheckedOrder slots incoming l.hi r.lo ∨ CheckedOrder slots incoming r.hi l.lo ∨
+        (l.mutable = false ∧ r.mutable = false)) :
+    (∃ branch ∈ incoming.map graph, Holds branch (values env)) ∧
+    Workers.Accepted (incoming.map graph) sections := by
+  refine ⟨⟨graph facts, List.mem_map.mpr ⟨_, taken, rfl⟩, walk_holds run⟩, ?_⟩
+  intro i j diff l left r right
+  rcases checks i j diff l left r right with forward | reverse | readers
+  · exact .inl (checked_common limits forward)
+  · exact .inr (.inl (checked_common limits reverse))
+  · exact .inr (.inr readers)
+
 end Vesper.CutCorrespondence

@@ -41,6 +41,11 @@ use self::tables::{
     alloc_code, alloc_code_profiled, profile_table, stage2_heap_mark, stage2_heap_reset
 };
 use self::seq_runtime::{check_sequence_capacity};
+pub use self::element_code::{OP_I64_ADD};
+use self::element_code::{
+    OP_I32_WRAP_I64, OP_I64_CONST, OP_I64_LOAD, OP_I64_LOAD8_U, OP_I64_SHL, OP_I64_STORE,
+    OP_I64_STORE8, element_stride, emit_element_address, emit_element_memory
+};
 
 const VT_I32: u8 = 127;
 const VT_I64: u8 = 126;
@@ -66,26 +71,21 @@ const OP_LOCAL_TEE: u8 = 34;
 const OP_GLOBAL_GET: u8 = 35;
 const OP_GLOBAL_SET: u8 = 36;
 const OP_I32_LOAD: u8 = 40;
-const OP_I64_LOAD: u8 = 41;
 const OP_F32_LOAD: u8 = 42;
 const OP_F64_LOAD: u8 = 43;
 const OP_I32_LOAD8_U: u8 = 45;
 const OP_I32_LOAD16_U: u8 = 47;
-const OP_I64_LOAD8_U: u8 = 49;
 const OP_I64_LOAD16_U: u8 = 51;
 const OP_I64_LOAD32_U: u8 = 53;
 const OP_I32_STORE: u8 = 54;
-const OP_I64_STORE: u8 = 55;
 const OP_F64_STORE: u8 = 57;
 const OP_I32_STORE8: u8 = 58;
 const OP_I32_STORE16: u8 = 59;
-const OP_I64_STORE8: u8 = 60;
 const OP_I64_STORE16: u8 = 61;
 const OP_I64_STORE32: u8 = 62;
 const OP_MEMORY_SIZE: u8 = 63;
 const OP_MEMORY_GROW: u8 = 64;
 const OP_I32_CONST: u8 = 65;
-const OP_I64_CONST: u8 = 66;
 const OP_F64_CONST: u8 = 68;
 const OP_I32_EQZ: u8 = 69;
 const OP_I32_LT_U: u8 = 73;
@@ -111,7 +111,6 @@ const OP_I32_MUL: u8 = 108;
 const OP_I32_AND: u8 = 113;
 const OP_I32_OR: u8 = 114;
 const OP_I64_CLZ: u8 = 121;
-pub const OP_I64_ADD: u8 = 124;
 pub const OP_I64_SUB: u8 = 125;
 pub const OP_I64_MUL: u8 = 126;
 const OP_I64_DIV_S: u8 = 127;
@@ -121,13 +120,11 @@ const OP_I64_REM_U: u8 = 130;
 pub const OP_I64_AND: u8 = 131;
 const OP_I64_OR: u8 = 132;
 const OP_I64_XOR: u8 = 133;
-const OP_I64_SHL: u8 = 134;
 const OP_I64_SHR_S: u8 = 135;
 const OP_I64_SHR_U: u8 = 136;
 const OP_I64_ROTL: u8 = 137;
 const OP_I64_ROTR: u8 = 138;
 const OP_F64_NEG: u8 = 154;
-const OP_I32_WRAP_I64: u8 = 167;
 const OP_I64_EXTEND_I32_S: u8 = 172;
 const OP_I64_EXTEND_I32_U: u8 = 173;
 const OP_I64_REINTERPRET_F64: u8 = 189;
@@ -6560,18 +6557,14 @@ impl L {
         let node = self.ctx.types.node(resolved);
         let syms = self.ctx.syms;
         if node.name == syms.string || node.name == syms.str_ {
-            return 1;
+            return element_stride(true);
         }
         if node.n == 0 {
             Fail::raise(werr(K_INVALID, 0, 230));
         }
         let elem_ty = self.ctx.types.arg(resolved, 0);
         let shape = self.ctx.shape(elem_ty);
-        if shape.kind == SH_SCALAR && shape.scalar == SC_U8 {
-            1
-        } else {
-            8
-        }
+        element_stride(shape.kind == SH_SCALAR && shape.scalar == SC_U8)
     }
 
     // The words of Seq argument `arg_index` at `ops[q0]`: its ops index.
@@ -6635,26 +6628,20 @@ impl L {
         view
     }
 
-    // Push the i32 address `a + i * stride`.
+    // Push the heap address `a + i * stride`.
     fn elem_addr(inout self, a: u32, i: u32, stride: u64) {
         self.cur_fn.code.get(a);
         self.cur_fn.code.get(i);
-        if stride == 8 {
-            self.cur_fn.code.i64_const(3);
-            self.cur_fn.code.op(OP_I64_SHL);
-        }
-        self.cur_fn.code.op(OP_I64_ADD);
-        self.cur_fn.code.addr();
+        let wide = self.cur_fn.code.is_wide();
+        let count = emit_element_address(inout self.cur_fn.code.bytes, wide, stride);
+        self.cur_fn.code.count = self.cur_fn.code.count +% count;
     }
 
     fn elem_load(inout self, base: u32, i: u32, stride: u64) -> u32 {
         let elem = self.local();
         self.elem_addr(base, i, stride);
-        if stride == 1 {
-            self.cur_fn.code.mem(OP_I64_LOAD8_U, 0, 0);
-        } else {
-            self.cur_fn.code.load(0);
-        }
+        emit_element_memory(inout self.cur_fn.code.bytes, stride, false);
+        self.cur_fn.code.count = inc(self.cur_fn.code.count);
         self.cur_fn.code.set(elem);
         elem
     }
@@ -6662,11 +6649,8 @@ impl L {
     fn elem_store(inout self, base: u32, i: u32, stride: u64, value: u32) {
         self.elem_addr(base, i, stride);
         self.cur_fn.code.get(value);
-        if stride == 1 {
-            self.cur_fn.code.mem(OP_I64_STORE8, 0, 0);
-        } else {
-            self.cur_fn.code.store(0);
-        }
+        emit_element_memory(inout self.cur_fn.code.bytes, stride, true);
+        self.cur_fn.code.count = inc(self.cur_fn.code.count);
     }
 
     // Store v into each element of [lo, hi). The caller checks the bounds.
