@@ -375,6 +375,8 @@ impl Pair {
         let mut client =
             ScheduledTransport::from_channel(client, left, &local, &config, initial).unwrap();
         assert_eq!(client.open_bidi(), Err(TransportError::NotReady));
+        assert!(!client.key_update_permitted());
+        assert!(client.initiate_key_update().is_err());
         // Lose every packet containing the first client Finished. The
         // application already owns the channel and its active loss timer.
         let mut packet = [0; MTU];

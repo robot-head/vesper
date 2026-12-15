@@ -742,6 +742,7 @@ mod interop {
         let mut sent = None;
         let mut lost = false;
         let mut dropped_flight = false;
+        let mut updated = false;
         for i in 0..POLLS {
             let at = link.tick();
             if transport.deadline() <= link.now {
@@ -750,6 +751,17 @@ mod interop {
             let conn = &mut link.peer.conn.as_mut().unwrap().1;
             assert!(!conn.is_closed(), "Quinn closed early");
             let established = !conn.is_handshaking();
+            if !updated && established && transport.key_update_permitted() {
+                if server {
+                    conn.force_key_update();
+                    conn.ping();
+                } else {
+                    transport.initiate_key_update().unwrap();
+                    assert!(!transport.key_update_permitted());
+                    assert!(transport.initiate_key_update().is_err());
+                }
+                updated = true;
+            }
             let mut quinn = QuinnTransport { conn, now: at };
             let done = if server {
                 if transport.ready() {
@@ -763,7 +775,9 @@ mod interop {
                 transport.ready() && request(&mut client, &mut transport, &mut sent)
             };
             if done {
-                assert!(dropped_flight && lost);
+                assert!(dropped_flight && lost && updated);
+                assert_eq!(transport.send_generation(), 1);
+                assert_eq!(transport.recv_generation(), 1);
                 assert_eq!(transport.bbr(link.now).is_some(), retry);
                 if retry {
                     assert!(transport.bbr(link.now).unwrap().delivered > 0);
