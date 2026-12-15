@@ -539,6 +539,7 @@ impl ForkClone {
             None => Err(ForkError::OutOfRange),
         }
     }
+    #[cfg(any(test, not(feature = "vesper-port")))]
     fn page_mut(&mut self, index: usize) -> Result<&mut Page, ForkError> {
         let base = match self.image.pages.get(index) {
             Some(p) => p,
@@ -549,6 +550,7 @@ impl ForkClone {
             None => Box::new([0; PAGE_BYTES]),
         }))
     }
+    #[cfg(any(test, not(feature = "vesper-port")))]
     fn check_span(&self, offset: usize, len: usize) -> Result<(), ForkError> {
         let end = offset.checked_add(len).ok_or(ForkError::OutOfRange)?;
         let total = self
@@ -562,6 +564,49 @@ impl ForkClone {
     }
     /// Copy-on-write store; the whole span is checked before any page copies.
     pub fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), ForkError> {
+        #[cfg(feature = "vesper-port")]
+        {
+            let (mut index, mut within) = self.span(offset, bytes.len())?;
+            let mut done = 0;
+            while done < bytes.len() {
+                use std::collections::btree_map::Entry;
+                let (base, page): (&[u8], &mut Page) = match self.private.entry(index) {
+                    Entry::Occupied(entry) => (&[], entry.into_mut()),
+                    Entry::Vacant(entry) => {
+                        let frozen = self.image.pages.get(index).ok_or(ForkError::OutOfRange)?;
+                        let base = frozen.as_deref().map_or(&[][..], |p| p.as_slice());
+                        (base, entry.insert(Box::new([0; PAGE_BYTES])))
+                    }
+                };
+                let copied = crate::binding::fork_write_page(base, within, &bytes[done..], page);
+                if copied == 0 {
+                    return Err(ForkError::OutOfRange);
+                }
+                done += copied as usize;
+                index += 1;
+                within = 0;
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        self.rust_write(offset, bytes)
+    }
+
+    #[cfg(feature = "vesper-port")]
+    fn span(&self, offset: usize, length: usize) -> Result<(usize, u64), ForkError> {
+        crate::binding::fork_span(
+            self.page_count() as u64,
+            PAGE_BYTES as u64,
+            offset as u64,
+            length as u64,
+            usize::MAX as u64,
+        )
+        .map(|(index, within)| (index as usize, within))
+        .ok_or(ForkError::OutOfRange)
+    }
+
+    #[cfg(any(test, not(feature = "vesper-port")))]
+    fn rust_write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), ForkError> {
         self.check_span(offset, bytes.len())?;
         let mut done = 0;
         while done < bytes.len() {
@@ -574,6 +619,27 @@ impl ForkClone {
         Ok(())
     }
     pub fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), ForkError> {
+        #[cfg(feature = "vesper-port")]
+        {
+            let (mut index, mut within) = self.span(offset, out.len())?;
+            let mut done = 0;
+            while done < out.len() {
+                let copied =
+                    crate::binding::fork_read_page(self.page(index)?, within, &mut out[done..]);
+                if copied == 0 {
+                    return Err(ForkError::OutOfRange);
+                }
+                done += copied as usize;
+                index += 1;
+                within = 0;
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        self.rust_read(offset, out)
+    }
+    #[cfg(any(test, not(feature = "vesper-port")))]
+    fn rust_read(&self, offset: usize, out: &mut [u8]) -> Result<(), ForkError> {
         self.check_span(offset, out.len())?;
         let mut done = 0;
         while done < out.len() {
@@ -896,5 +962,131 @@ mod tests {
         assert_eq!(&last[NONCE_COUNTER_OFFSET..], &u32::MAX.to_le_bytes());
         assert_eq!(s.next_nonce(), Err(ForkError::NonceExhausted));
         s.retire();
+    }
+}
+
+#[cfg(all(test, feature = "vesper-port"))]
+mod overlay_tests {
+    use super::*;
+
+    // Separate clones of one frozen image, alternating data and zero pages.
+    fn clones(pages: usize) -> (ForkClone, ForkClone) {
+        let generation = VmGenId { lo: 1, hi: 0 };
+        let image = Arc::new(ImageInner {
+            pages: (0..pages)
+                .map(|n| (n % 2 == 0).then(|| Arc::new([n as u8 + 1; PAGE_BYTES])))
+                .collect(),
+            genid: VmGenIdLocation { page: 0, offset: 0 },
+            host_tsc_khz: 0,
+            virtio_mmio_count: 0,
+            snapshot_generation: generation,
+        });
+        let new = || ForkClone {
+            image: Arc::clone(&image),
+            private: BTreeMap::new(),
+            epoch: 2,
+            generation: VmGenId { lo: 2, hi: 0 },
+            reseeded: false,
+        };
+        (new(), new())
+    }
+
+    #[test]
+    fn checked_segments_reject_malformed_ranges_and_never_touch_output() {
+        use crate::binding::{fork_read_page, fork_span, fork_write_page};
+        let max = u64::MAX;
+        let size = PAGE_BYTES as u64;
+        for cap in [u64::from(u32::MAX), max] {
+            for pages in [0, 1, cap / size, cap / size + 1, max] {
+                for offset in [0, 1, size - 1, size, cap - 1, cap, max] {
+                    for length in [0, 1, size - 1, size, cap, max] {
+                        let rust = pages
+                            .checked_mul(size)
+                            .filter(|&total| total <= cap)
+                            .and_then(|total| {
+                                offset.checked_add(length).filter(|&end| end <= total)
+                            })
+                            .map(|_| (offset / size, offset % size));
+                        assert_eq!(fork_span(pages, size, offset, length, cap), rust);
+                    }
+                }
+            }
+        }
+        assert_eq!(fork_span(0, 0, 0, 0, max), None);
+        let initial = [42; PAGE_BYTES];
+        let mut output = initial;
+        assert_eq!(fork_write_page(&[1], 0, &[2], &mut output), 0);
+        assert_eq!(fork_write_page(&[1; PAGE_BYTES], 0, &[], &mut output), 0);
+        assert_eq!(fork_write_page(&[], size, &[2], &mut output), 0);
+        assert_eq!(fork_read_page(&initial, max, &mut output), 0);
+        assert_eq!(output, initial);
+    }
+
+    #[test]
+    fn partial_and_repeated_writes_match_the_original_overlay() {
+        const PAGES: usize = 5;
+        let total = PAGES * PAGE_BYTES;
+        let values = [
+            0,
+            1,
+            PAGE_BYTES - 1,
+            PAGE_BYTES,
+            PAGE_BYTES + 1,
+            2 * PAGE_BYTES - 1,
+            total - 1,
+            total,
+            total + 1,
+        ];
+        let mut data: Vec<_> = (0..=total).map(|i| (i ^ (i >> 8)) as u8).collect();
+        for offset in values.into_iter().chain([usize::MAX]) {
+            for length in values {
+                let (mut rust, mut port) = clones(PAGES);
+                for start in [offset, offset.saturating_sub(1), offset] {
+                    data.reverse();
+                    let expected = rust.rust_write(start, &data[..length]);
+                    let actual = port.write(start, &data[..length]);
+                    assert_eq!(expected, actual);
+                    assert_eq!(rust.private, port.private);
+                    let mut expected = vec![0x55; length];
+                    let mut actual = expected.clone();
+                    assert_eq!(
+                        rust.rust_read(start, &mut expected),
+                        port.read(start, &mut actual)
+                    );
+                    assert_eq!(expected, actual);
+                    let mut all = vec![0; total];
+                    port.read(0, &mut all).unwrap();
+                    for (i, page) in all.as_chunks::<PAGE_BYTES>().0.iter().enumerate() {
+                        assert_eq!(page, rust.page(i).unwrap());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark, run in release with --ignored --nocapture"]
+    fn abba_fork_overlay() {
+        use std::hint::black_box;
+        const PAGES: usize = 16;
+        let (mut rust, mut port) = clones(PAGES);
+        let bytes = vec![0x5a; PAGES * PAGE_BYTES - 2];
+        let mut left = vec![0; bytes.len()];
+        let mut right = left.clone();
+        let mut baseline = || {
+            rust.private.clear();
+            rust.rust_write(1, black_box(&bytes)).unwrap();
+            rust.rust_read(1, &mut left).unwrap();
+            u64::from(black_box(&left)[0])
+        };
+        let mut candidate = || {
+            port.private.clear();
+            port.write(1, black_box(&bytes)).unwrap();
+            port.read(1, &mut right).unwrap();
+            u64::from(black_box(&right)[0])
+        };
+        assert_eq!(baseline(), candidate());
+        crate::port_abba::gate("fork_overlay", baseline, candidate);
+        assert_eq!(left, right);
     }
 }
