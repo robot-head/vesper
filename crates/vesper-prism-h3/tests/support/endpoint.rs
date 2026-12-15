@@ -74,12 +74,6 @@ pub struct Pair {
     pub(super) now: u64,
 }
 
-const ADDRESS_KEY: &[u8] = &[0x63; 32];
-const CLIENT_IP: &[u8] = &[127, 0, 0, 1];
-const RETRY_ID: &[u8] = b"retry";
-const RETRY_NS: u64 = 500 * MS;
-const NEW_NS: u64 = 60_000 * MS;
-
 fn admit(
     wire: &Wire,
     left: &mut tls::Channel,
