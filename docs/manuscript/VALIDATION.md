@@ -606,6 +606,42 @@ with only `propext` and `Quot.sound`. This verifies the generated
 exchange loops for arbitrary inputs and rounds. It leaves the enclosing
 Loom sorting and diagnostic coverage proof open.
 
+## Chapter 1 Loom diagnostic sorting and snapshot finish (#7802)
+
+**Owner review required** for the Typst changes. The extraction now includes
+the shared sort implementation, byte comparison, diagnostic ordering, the
+entire sort and deduplication procedure and the call to commit. It checks
+the omitted blocks for other sort kinds. The new Lean proofs quantify over
+arbitrary implementations of the unused branches. They prove that the index
+output is a permutation and that the committed suffix has exactly the same
+set of codes. Diagnostic ordering and the complete message text remain open.
+
+Use the worklist verification commands below with the Stage 2 Wasm CLI
+(SHA-256 `076718cbd2ec36ef87cddc398d52f41e1e1fd2957f794856686d627de50b9f27`).
+Optimized and unoptimized Lean and reports agreed. The generated module
+SHA-256 was `a3ce2eb6f2825acb17c562190d7dd8a3c897bc1aa708e657219a701ffe4ffbdf`.
+Lean compiled without warnings. Three sequential requests covered all
+252 roots. Each replayed 4,477 constants, with only `propext`, `Classical.choice`
+and `Quot.sound`. All required dependencies were present. Package checking
+and formatting passed. Stage 2 lint reported no findings with partial graph
+coverage. The standalone probe ran 17 lifted test bodies, and printed 0
+with `wasmtime run -W max-memory-size=9663676416 --dir . CLI.wasm run packages/vesper-loom-calculus`.
+The probe includes `test_sorted_snapshot`, which checks an odd-length suffix with duplicate
+diagnostics, distinct messages, a preserved prefix and a second empty
+range.
+
+`checked_finish` requires the earlier `Declarations` and node capacity
+conditions, a valid diagnostic start, a representable post-check length
+and room for the scratch indices. The index buffers hold `u64` values.
+`allocated_index_fits` derives the bound for the merge arithmetic from
+either the native payload limit in
+`crates/vesper-native-link/src/sequence_storage.rs` or the packed Wasm
+capacity limit in `packages/vesper-wasm-backend/src/seq_runtime.ves`.
+Successful allocation remains a premise. The proof covers the emitted
+Lean blocks and fuel companion, leaving actual native lowering, initial
+packing, feature selection, foreign authority classification and release
+coverage open.
+
 ## Chapter 1 Loom snapshot commit (#7802)
 
 **Owner review requested** for §11.2, the matrix, tracker and this record.
@@ -3495,7 +3531,7 @@ are filters for the Cargo commands below.
 | 20 | Fiber and driver state | `callee_saved_registers_survive_interleaved_switches`, `kernel_cancellation_during_io_on_every_host_driver` |
 | 21 | Prediction tables | `bracket_predictions_agree_with_the_parser`, `prediction_replay_rejects_missing_closure_facts` |
 | 22 | Macro limits | `quotation_bindings_and_runtime_caps_limit_cached_and_fresh_runs`, `a_nested_component_cannot_widen_an_ancestor_mount_grant` |
-| 23 | Loom and export transport | `LoomCorrespondence.checked_snapshot`, `test_snapshot_ranges`, `test_final_reports`, `test_index_order_and_reuse`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
+| 23 | Loom and export transport | `LoomCorrespondence.checked_finish`, `test_snapshot_ranges`, `test_sorted_snapshot`, `test_final_reports`, `test_index_order_and_reuse`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
 | 24 | Compiler correspondence | The fixed point, export image checks, negative controls and chapter dependency replay are described below. |
 | 25 | WAL executable | The first and final compiler generations reproduced the same program. Its entry passed all seven cases. |
 | 26 | Unwind diagnostic | `chapter_one_wal_exits_preserve_ownership`, `result_propagation_stops_at_the_matching_handler` |
