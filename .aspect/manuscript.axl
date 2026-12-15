@@ -227,6 +227,7 @@ _HELPERS = {
         "packages/vesper-egraph/proofs/LookupBuild.lean",
         "packages/vesper-egraph/proofs/LookupHistory.lean",
         "packages/vesper-egraph/proofs/LookupFold.lean",
+        "packages/vesper-egraph/proofs/LookupToken.lean",
         "packages/vesper-egraph/proofs/ArenaChecked.lean",
         "packages/vesper-egraph/proofs/ArenaWindow.lean",
         "packages/vesper-egraph/proofs/ArenaBounds.lean",
@@ -1601,8 +1602,19 @@ _FOLD_REGIONS = [
         ("D", "D0"),
     ]),
 ]
-_ALL_INDEX_REGIONS = _INDEX_REGIONS + _FOLD_REGIONS
-_ALL_INDEX_ENTRIES = _INDEX_ENTRIES | {"D": _FOLD_ENTRY}
+_TOKEN_OPTION = "packages/vesper-preludes/preludes/option.ves"
+_TOKEN_REG = "register_text"
+_TOKEN_INPUT = "token_name"
+_TOKEN_BASE = "packages/vesper-front/src/"
+_TOKEN_SOURCES = [_TOKEN_BASE + source + ".ves" for source in ["lib", "util", "kinds", "lex"]]
+_TOKEN_TOTAL = [
+    "Option::is_none", "Option::is_some", "Option::or", "Option::unwrap_or",
+    _TOKEN_INPUT, "inc", "w32", "u32_at", "narrow", "w", "k_le", "k_wrap_add", "k_wrap_add_eq",
+    "k_eof", "push_token", "token_start", "token_count", "token_kind", "token_end", "token_sym", "token_word",
+]
+_TOKEN_REGIONS = [("T", "J", [("T0", "J"), ("T", "T0")])]
+_ALL_INDEX_REGIONS = _INDEX_REGIONS + _FOLD_REGIONS + _TOKEN_REGIONS
+_ALL_INDEX_ENTRIES = _INDEX_ENTRIES | {"D": _FOLD_ENTRY, "T": _TOKEN_REG}
 
 def _lookup_label(key):
     entry = _ALL_INDEX_ENTRIES[key[0]]
@@ -1612,6 +1624,9 @@ _LOOKUP_LOOPS = sorted({_lookup_label(key): True for _, _, blocks in _ALL_INDEX_
 
 def _lookup_input(ctx, root, artifacts):
     lower = ctx.std.fs.read_to_string(root + "/" + _FOLD_LOWER)
+    front, util, kinds, lex = [ctx.std.fs.read_to_string(root + "/" + src) for src in _TOKEN_SOURCES]
+    at = _checker_piece(util, "pub fn u32_at(", "pub fn u64_at(")
+    _require(at == _checker_piece(lower, "pub fn u32_at(", "fn u8_at("), "AST and lexer u32_at readers differ")
     intern = ctx.std.fs.read_to_string(root + "/" + _INTERNER)
     tail = ctx.std.fs.read_to_string(root + "/" + _ARENA_SPECIALIZE)
     marker = "pub fn " + _LOOKUP_IDS + "("
@@ -1629,6 +1644,18 @@ def _lookup_input(ctx, root, artifacts):
         _checker_piece(intern, "impl Symbol {", "pub struct Interner"),
         _checker_piece(lower, "pub fn " + _FOLD_ENTRY + "(", "const INTEGER_LITERAL_PREFIX"),
         _checker_piece(lower, "pub fn " + _FOLD_SPELLING + "(", "pub fn fold_boolean_op("),
+        _checker_piece(front, "pub struct Tokens", "// Diagnostics, in order."),
+        _checker_piece(util, "pub fn inc(", "pub fn add("),
+        _checker_piece(util, "pub fn narrow(", "pub fn byte("),
+        at,
+        _checker_piece(util, "pub fn w32(", "// Appends the decimal digits"),
+        _checker_piece(lower, "pub fn w(", "pub fn u32_at("),
+        _checker_piece(kinds, "pub fn k_le(", "pub fn k_gt("),
+        _checker_piece(kinds, "pub fn k_eof(", "pub fn k_dollar("),
+        _checker_piece(kinds, "pub fn k_wrap_add(", "pub fn k_wrap_sub("),
+        _checker_piece(kinds, "pub fn k_wrap_add_eq(", "pub fn k_wrap_sub_eq("),
+        _checker_piece(lex, "fn push_token(", "// The hash of the identifier"),
+        _checker_piece(lower, "copy enum TokenName", "fn intern_text("),
     ]
     source = "OperatorLookup.ves"
     ctx.std.fs.write(artifacts + "/" + source, "\n".join(parts))
@@ -1645,14 +1672,19 @@ def _lookup_proof_report(report, executable):
     _require(found and omitted.splitlines() == ["Vesper." + name for name in _LOOKUP_LOOPS], "Unexpected lookup omissions")
     totality, found, contracts = rest.partition(_REPORT_CONTRACTS)
     _require(found and not contracts.strip(), "Unexpected lookup obligations")
-    expected = [name + ": fuel" for name in _ALL_INDEX_ENTRIES.values() + _STRING_LOOPS]
-    expected += [name + ": total" for name in _STRING_TOTAL + _FOLD_TOTAL + [_LOOKUP_RANGE, "empty_slots"]]
-    _require(totality.splitlines() == sorted(expected), "Unexpected lookup totality")
+    # The reporter sorts by name before appending the classification.
+    # In particular w precedes w32 even though ':' sorts after '3'.
+    expected = {name: "fuel" for name in _ALL_INDEX_ENTRIES.values() + _STRING_LOOPS}
+    totals = _STRING_TOTAL + _FOLD_TOTAL + _TOKEN_TOTAL + [_LOOKUP_RANGE, "empty_slots"]
+    _require(not any([name in expected for name in totals]), "Ambiguous lookup totality")
+    expected.update({name: "total" for name in totals})
+    labels = [name + ": " + expected[name] for name in sorted(expected.keys())]
+    _require(totality.splitlines() == labels, "Unexpected lookup totality")
     original = _arena_definitions(code)
     audited = _arena_definitions(proof)
     _require(all([name in original for name in _LOOKUP_LOOPS]), "Missing executable lookup block")
     _require(audited == {k: v for k, v in original.items() if k not in _LOOKUP_LOOPS}, "Changed lookup proof definitions")
-    direct = [_INDEX_ENTRIES[key] for key in ["L", "I", "J", "K", "N", "F"]] + [_OWNED_COUNT]
+    direct = [_ALL_INDEX_ENTRIES[key] for key in ["L", "I", "J", "K", "N", "F", "T"]] + [_OWNED_COUNT]
     loops = [name for name in _LOOKUP_LOOPS if not any([name.startswith("$block_" + fn + "_") for fn in direct])]
     _require(all([name + _ARENA_FUEL in audited for name in loops]), "Missing lookup companion")
     return proof
@@ -1719,6 +1751,8 @@ def _lookup_module(executable, report):
     for bad in [
         payload.replace(_LOOKUP_VIEW + ": fuel", _LOOKUP_VIEW + ": partial"),
         payload.replace(_LOOKUP_IDS + _ARENA_FUEL, "other"),
+        payload.replace(_TOKEN_REG + _ARENA_FUEL, "other"),
+        payload.replace(_TOKEN_INPUT + ": total", _TOKEN_INPUT + ": partial"),
         payload.replace(_FOLD_ENTRY + _ARENA_FUEL, "other"),
         payload.replace(_FOLD_SPELLING + ": total", _FOLD_SPELLING + ": partial"),
         payload.replace(_INSERT_ENTRIES["J"] + _ARENA_FUEL, "other"),
@@ -2063,11 +2097,52 @@ def _order_arguments(name):
         return loop + [word, word] + arrays
     return loop + loop + [word, word, word] + arrays
 
-_FORGE_SUCCESSORS = _GRANT_SUCCESSORS | _CHAIN_SUCCESSORS | _REQ_SUCCESSORS | _STAMP_SUCCESSORS | _ORDER_SUCCESSORS
-_FORGE_ENTRIES = [_CHAIN, _REQUIREMENT, _PERMITTED, _RECORD_ORDER, _STAMPS]
+_DISPATCH = "dispatch_requirements"
+_DISPATCH_BLOCK = "$block_" + _DISPATCH + "_"
+_DISPATCH_INIT = _DISPATCH_BLOCK + "0"
+_DISPATCH_TEST = _DISPATCH_BLOCK + "1"
+_DISPATCH_CHAIN = _DISPATCH_BLOCK + "2"
+_DISPATCH_DONE = _DISPATCH_BLOCK + "3"
+_DISPATCH_RECORD = _DISPATCH_BLOCK + "4"
+_DISPATCH_CHECK = _DISPATCH_BLOCK + "5"
+_DISPATCH_NEXT = _DISPATCH_BLOCK + "6"
+_DISPATCH_ADVANCE = _DISPATCH_BLOCK + "7"
+_DISPATCH_OUTER = _DISPATCH_BLOCK + "8"
+_DISPATCH_SUCCESSORS = {
+    _DISPATCH: [_DISPATCH_INIT],
+    _DISPATCH_INIT: [_DISPATCH_TEST],
+    _DISPATCH_TEST: [_DISPATCH_CHAIN, _DISPATCH_DONE],
+    _DISPATCH_CHAIN: [_CHAIN, _DISPATCH_RECORD],
+    _DISPATCH_DONE: [],
+    _DISPATCH_RECORD: [_DISPATCH_CHECK, _DISPATCH_NEXT],
+    _DISPATCH_CHECK: [_REQUIREMENT, _DISPATCH_ADVANCE],
+    _DISPATCH_NEXT: [_DISPATCH_OUTER],
+    _DISPATCH_ADVANCE: [_DISPATCH_RECORD],
+    _DISPATCH_OUTER: [_DISPATCH_TEST],
+}
+
+def _dispatch_arguments(name):
+    word = _TABLE_WORD
+    words = _TABLE_WORDS_TYPE
+    state = [words, words, word, words, words, words, word, words]
+    if name == _DISPATCH:
+        return [words, words, words, word, word, word, words, words, words]
+    if name == _DISPATCH_INIT:
+        return [words, words, word, word, words, words, words, word, words]
+    if name == _DISPATCH_DONE:
+        return [words, words, words]
+    if name in [_DISPATCH_TEST, _DISPATCH_CHAIN, _DISPATCH_NEXT, _DISPATCH_OUTER]:
+        return [word, word] + state
+    return [word, word, word, word, word] + state
+
+_FORGE_SUCCESSORS = _GRANT_SUCCESSORS | _CHAIN_SUCCESSORS | _REQ_SUCCESSORS | _STAMP_SUCCESSORS | _ORDER_SUCCESSORS | _DISPATCH_SUCCESSORS
+_FORGE_ENTRIES = [_CHAIN, _REQUIREMENT, _DISPATCH, _PERMITTED, _RECORD_ORDER, _STAMPS]
 _CHAIN_RESULT = "(" + _LOAN_UNIT + " × " + _TABLE_WORDS_TYPE + ")"
 
 def _forge_signature(name):
+    if name in _DISPATCH_SUCCESSORS:
+        words = _TABLE_WORDS_TYPE
+        return _dispatch_arguments(name), "(" + " × ".join([_LOAN_UNIT, words, words, words]) + ")"
     if name in _ORDER_SUCCESSORS:
         return _order_arguments(name), _CHAIN_RESULT
     if name in _STAMP_SUCCESSORS:
@@ -2087,7 +2162,7 @@ def _forge_signature(name):
 
 def _open_forge_blocks(executable):
     simple = [_GRANT_INIT, _CHAIN_INIT, _CHAIN_DONE, _CHAIN_EXIT, _STAMP_INIT, _STAMP_DONE] + _REQ_SIMPLE
-    simple += [_ORDER_INIT, _ORDER_DONE]
+    simple += [_ORDER_INIT, _ORDER_DONE, _DISPATCH_INIT, _DISPATCH_DONE]
     return _open_blocks(executable, _FORGE_SUCCESSORS, simple, _FORGE_ENTRIES, _forge_signature)
 
 def _forge_module(report, executable):
@@ -2098,12 +2173,23 @@ def _forge_module(report, executable):
         executable.replace("(«" + _REQ_CHECK + "» ", "(«" + _REQ_MISSING + "» "),
         executable.replace("(«" + _STAMP_PUSH + "» ", "(«" + _STAMP_SKIP + "» "),
         executable.replace("(«" + _ORDER_PUSH + "» ", "(«" + _ORDER_MISS + "» "),
+        executable.replace("(«" + _DISPATCH_CHECK + "» ", "(«" + _DISPATCH_NEXT + "» "),
         executable.replace(") : " + _TABLE_BOOL + " := ", ") : " + _TABLE_WORD + " := "),
     ]:
         error, _ = catch(_open_forge_blocks, bad)
         _require(error != None, "Accepted changed Forge traversal")
     proof = _proof_report(report, executable, sorted(_FORGE_SUCCESSORS.keys()), [name + ": fuel" for name in _FORGE_ENTRIES])
     return "\n".join([proof, _open_forge_blocks(executable)])
+
+def _forge_dispatch_calls(operation):
+    # Bind the extracted functions to the production call sites. A changed
+    # binding must be reflected in the correspondence proof before publication.
+    count = "let n = wd(in x, row +% OpRow::Expansions);"
+    order = _RECORD_ORDER + "(in reqs, in s.sorted, inout s.order);"
+    dispatch = _DISPATCH + "(in x, in reqs, in s.order, op, row, n, inout s.chain, inout s.denials, inout r#out);"
+    source = operation.replace(" ", "").replace("\n", "")
+    _require(source.count(count.replace(" ", "")) == 1, "Unexpected Forge expansion count")
+    _require(source.count((order + dispatch).replace(" ", "")) == 1, "Unexpected Forge dispatch arguments")
 
 def _forge_input(ctx, root, artifacts, source):
     limits = ctx.std.fs.read_to_string(root + "/" + source)
@@ -2112,6 +2198,10 @@ def _forge_input(ctx, root, artifacts, source):
     growth = _checker_piece(policy, "pub fn policy_growth(", "pub fn policy_validate_limits(")
     util = ctx.std.fs.read_to_string(root + "/" + _FORGE_UTIL)
     gate = ctx.std.fs.read_to_string(root + "/" + _FORGE_GATE)
+    operation = _checker_piece(gate, "fn operation(", "// The gate over the graph table")
+    _forge_dispatch_calls(operation)
+    error, _ = catch(_forge_dispatch_calls, operation.replace("in s.order,", "in s.sorted,"))
+    _require(error != None, "Accepted a changed Forge dispatch call")
     authority = ctx.std.fs.read_to_string(root + "/" + _FORGE_AUTHORITY)
     lib = ctx.std.fs.read_to_string(root + "/" + _FORGE_LIB)
     alias = _BEGIN_EXPANSION + "_impl"
@@ -2140,10 +2230,12 @@ def _forge_input(ctx, root, artifacts, source):
         _checker_piece(gate, "enum Record:", "// The words of a grant"),
         _checker_piece(gate, "const DENIAL_WORDS:", "// The offset of the requirement"),
         _checker_piece(gate, "fn " + _REQUIREMENT + "(", "// Reports the policies"),
-        _checker_piece(gate, "fn " + _STAMPS + "(", "// The scratch sequences"),
+        _checker_piece(gate, "fn " + _STAMPS + "(", "// Checks the ordered requirements"),
+        _checker_piece(gate, "fn " + _DISPATCH + "(", "// The scratch sequences"),
         _checker_piece(authority, "pub enum ReqOut:", "// The words of a call edge"),
         _checker_piece(gate, "fn " + _NEXT_RECORD + "(", "// Word `field` of expansion"),
         _checker_piece(gate, "fn " + _RECORD_ORDER + "(", "// Checks requirement record"),
+        _checker_piece(gate, "enum OpRow:", "pub enum Grant:"),
     ]
     name = "ForgeChecks.ves"
     ctx.std.fs.write(artifacts + "/" + name, limits + "\n".join([part.strip() for part in pieces]) + "\n")
@@ -2741,6 +2833,8 @@ _AUDIT = "tools/proof-audit/Audit.lean"
 _WAL_MODEL_THEOREMS = ["Vesper.WalSafety.SingleSlot." + name for name in ["crc_correspondence", "append_contract"]]
 _FIELD_MOVES = "Vesper.MetatheoryUnified.FieldMoves."
 _LL_PROOFS = "Vesper.GrammarNonMalleability.LL."
+_GRAMMAR = _LL_PROOFS + "Certificate."
+_GRAMMAR_MODULE = "GrammarCertificate"
 _WORKER = "Vesper.FiberLease.Worker."
 _FISSION = "VesperProofs.Fission."
 _UPDATE = "Vesper.UpdateCorrespondence."
@@ -2882,6 +2976,38 @@ _LOOKUP_DEPS = {
         _INTER + "folded_history", _INTER + "added_append", _INTER + "fold_members",
         _ARENA + "missing_registration", _ARENA + "operator_ids_exact", _ARENA + "operator_lookup_iff",
     ],
+    _INTER + "at_exact": [_LOOKUP_EMITTED + "u32_at", _LOOKUP_EMITTED + "w32", _LOOKUP_EMITTED + "w"],
+    _INTER + "wide_exact": [_LOOKUP_EMITTED + "w"],
+    _INTER + "token_dispatch": [
+        _INTER + "at_exact", _INTER + "wide_exact", _LOOKUP_EMITTED + _TOKEN_INPUT,
+        _LOOKUP_EMITTED + "token_sym", _LOOKUP_EMITTED + "token_start", _LOOKUP_EMITTED + "token_end",
+    ],
+    _INTER + "range_exact": [_INTER + "token_dispatch", _INTER + "at_exact", _LOOKUP_EMITTED + "inc"],
+    _INTER + "pushed_span": [
+        _INTER + "range_exact", _LOOKUP_EMITTED + "token_count", _LOOKUP_EMITTED + "push_token",
+        _LOOKUP_EMITTED + "token_kind", _LOOKUP_EMITTED + "narrow",
+    ],
+    _INTER + "slice_exact": [_INTER + "SliceText", _INTER + "text_append"],
+    _INTER + "register_text_exact": [
+        _INTER + "Intern", _OPEN_LOOKUP + "T", _LOOKUP_EMITTED + _TOKEN_REG + _ARENA_FUEL,
+        _LOOKUP_EMITTED + "Symbol::id", _LOOKUP_EMITTED + _INSERT_ENTRIES["J"] + _ARENA_FUEL,
+    ],
+    _INTER + "mapped_skip": [_INTER + "SourceCall", _INTER + "token_dispatch"],
+    _INTER + "source_boundaries": [_INTER + "SourceCall", _INTER + "SliceText"],
+    _INTER + "source_call": [
+        _INTER + "range_exact", _INTER + "slice_exact", _INTER + "register_text_exact",
+        _INTER + "registered_step", _INTER + "intern_exact",
+    ],
+    _INTER + "call_history": [
+        _INTER + "slice_exact", _INTER + "register_text_exact", _INTER + "intern_exact", _INTER + "settles_unique",
+    ],
+    _ARENA + "token_lookup": [
+        _INTER + "call_history", _INTER + "added_append", _INTER + "lookup_complete",
+        _INTER + "registered_history", _INTER + "registered_rank",
+    ],
+    _ARENA + "token_and_fold": [
+        _ARENA + "token_lookup", _ARENA + "folded_operators", _INTER + "folded_history", _ARENA + "paired_lookup",
+    ],
     _INTER + "visit_exact": [_INTER + "visit", _INTER + "Capacity"],
     _INTER + "visit_covers": [_INTER + "visit_exact"],
     _INTER + "preserve_slots": [],
@@ -2971,6 +3097,24 @@ _DEPENDENCIES = {
             "worker_policy": ["decoded", "ready_iff", "release_once", "exit_history", "pending_cleanup", "poll_history"],
             "drain_complete": ["decoded", "ledger", "release_once", "no_early_release"],
         }.items()
+    },
+    _GRAMMAR_MODULE: {
+        _GRAMMAR + "concat_iff": [_GRAMMAR + "concat", _LL_PROOFS + "concatSets"],
+        _GRAMMAR + "body_iff": [_GRAMMAR + "concat_iff", _GRAMMAR + "body", _LL_PROOFS + "firstSeq"],
+        _GRAMMAR + "included": [_GRAMMAR + "includes"],
+        _GRAMMAR + "predictions_iff": [_GRAMMAR + "concat_iff", _GRAMMAR + "body_iff", _LL_PROOFS + "predict"],
+        _GRAMMAR + "occurrence_checked": [_GRAMMAR + "predictions_iff", _GRAMMAR + "included", _GRAMMAR + "occurrences"],
+        _GRAMMAR + "rule_checked": [_GRAMMAR + "check", _GRAMMAR + "validRule", _LL_PROOFS + "fromRows"],
+        _GRAMMAR + "closed": [_GRAMMAR + "rule_checked", _GRAMMAR + "occurrence_checked", _GRAMMAR + "body_iff", _LL_PROOFS + "Closed"],
+        _GRAMMAR + "selected": [_GRAMMAR + "rule_checked", _GRAMMAR + "predictions_iff"],
+        _GRAMMAR + "disjoint": [_GRAMMAR + "selected", _LL_PROOFS + "NoConflicts"],
+        _GRAMMAR + "complete": [_GRAMMAR + "selected", _LL_PROOFS + "CompleteTable"],
+        _GRAMMAR + "checked_parser": [_GRAMMAR + "closed", _GRAMMAR + "complete", _GRAMMAR + "disjoint", _LL_PROOFS + "parse_exact"],
+        _GRAMMAR + "decision_iff": [_GRAMMAR + "selected", _GRAMMAR + "choose", _GRAMMAR + "exactKeys", _GRAMMAR + "certify"],
+        _GRAMMAR + "prefix_eq": [_GRAMMAR + "lookahead"],
+        _GRAMMAR + "execute_eq": [_GRAMMAR + "prefix_eq", _GRAMMAR + "execute", _LL_PROOFS + "parseTrace"],
+        _GRAMMAR + "checked_execution": [_GRAMMAR + "execute_eq", _GRAMMAR + "checked_parser"],
+        _GRAMMAR + "certified_execution": [_GRAMMAR + "checked_execution", _GRAMMAR + "certify", _GRAMMAR + "choose"],
     },
     "GrammarNonMalleability": {
         _LL_PROOFS + "verified_parser": [
@@ -4663,6 +4807,32 @@ _DEPENDENCIES = {
             _FORGE_PROOF + "selected_authorities",
             _FORGE_PROOF + "packed_offsets",
         ],
+        _FORGE_PROOF + "denial_fuel": ["Vesper." + _REQ_COPY + _ARENA_FUEL, _FORGE_PROOF + "copyDenials"],
+        _FORGE_PROOF + "denial_complete": [_FORGE_PROOF + "denial_fuel"],
+        _FORGE_PROOF + "witness_fuel": ["Vesper." + _REQ_PATH + _ARENA_FUEL, _FORGE_PROOF + "denial_complete"],
+        _FORGE_PROOF + "witness_complete": [_FORGE_PROOF + "witness_fuel"],
+        _FORGE_PROOF + "decision_fuel": [_FORGE_PROOF + "witness_complete", _FORGE_PROOF + "decisionReport"],
+        _FORGE_PROOF + "policy_fuel": [
+            _FORGE_PROOF + "decision_fuel",
+            _FORGE_PROOF + "executable_step",
+            _FORGE_PROOF + "policy_step",
+            _FORGE_PROOF + "root_step",
+        ],
+        _FORGE_PROOF + "requirement_fuel": [_FORGE_PROOF + "policy_fuel", "Vesper." + _REQUIREMENT + _ARENA_FUEL],
+        _FORGE_PROOF + "marks_then": [_FORGE_PROOF + "Marks"],
+        _FORGE_PROOF + "decision_grows": [_FORGE_PROOF + "finish_witness_state"],
+        _FORGE_PROOF + "policy_grows": [_FORGE_PROOF + "decision_grows", _FORGE_PROOF + "executable_step"],
+        _FORGE_PROOF + "marks_record": [_FORGE_PROOF + "policy_grows", _FORGE_PROOF + "unchanged_output"],
+        _FORGE_PROOF + "all_records": [_FORGE_PROOF + "marks_then", _FORGE_PROOF + "marks_record"],
+        _FORGE_PROOF + "all_origins": [_FORGE_PROOF + "all_records", _FORGE_PROOF + "word_present"],
+        _FORGE_PROOF + "records_fuel": [_FORGE_PROOF + "requirement_fuel", "Vesper." + _DISPATCH_RECORD + _ARENA_FUEL],
+        _FORGE_PROOF + "origins_fuel": [_FORGE_PROOF + "records_fuel", _FORGE_PROOF + "emitted_chain"],
+        _FORGE_PROOF + "dispatch_authorities": [
+            _FORGE_PROOF + "origins_fuel",
+            _FORGE_PROOF + "all_origins",
+            _FORGE_PROOF + "order_coverage",
+            "Vesper." + _DISPATCH + _ARENA_FUEL,
+        ] + ["Vesper.TableEquations.open_" + name for name in _DISPATCH_SUCCESSORS],
     },
 }
 
@@ -4709,6 +4879,42 @@ arena_evidence = task(
     kind = "arena-evidence", group = ["manuscript"],
     summary = "Audit the original and optimized allocate_once extractions against both linked Linux symbols",
     implementation = _arena_evidence, args = {"tool_args": args.trailing_var_args(description = _ARENA_USAGE)},
+)
+
+_GRAMMAR_INPUTS = ["LEAN"]
+_GRAMMAR_USAGE = "aspect manuscript grammar-evidence -- " + " ".join(_GRAMMAR_INPUTS)
+_GRAMMAR_EXPORT = "VESPER_GRAMMAR_CERTIFICATE"
+_GRAMMAR_TEST = "ll2_grammar::tests::certificate_covers_every_decision_and_trace_boundary"
+_GRAMMAR_TOOLCHAIN = "+1.100.0"
+
+def _grammar_evidence(ctx):
+    if len(ctx.args.tool_args) != len(_GRAMMAR_INPUTS):
+        ctx.std.process.exit(2, _GRAMMAR_USAGE)
+    root = ctx.std.env.aspect_root_dir()
+    lean = root_path(ctx.std.env.current_dir(), ctx.args.tool_args[0])
+    work = scratch_dir(ctx, "grammar-evidence-")
+    data = work + "/grammar.tsv"
+    check(ctx, "cargo", [
+        _GRAMMAR_TOOLCHAIN, "test", "--locked", "-p", "vesper-syntax", "--lib", "--", _GRAMMAR_TEST, "--exact",
+    ], root, {_GRAMMAR_EXPORT: data})
+    _require(ctx.std.fs.exists(data), "Missing exported grammar certificate")
+    digest = _file_hash(ctx, data)
+    modules = lean_modules(ctx, root + "/lean")
+    env = {"LEAN_PATH": work}
+    for name in lean_order(modules, [_GRAMMAR_MODULE]):
+        check(ctx, lean, ["-o", work + "/" + name + ".olean"] + lean_source_args(modules[name]), root, env)
+    ctx.std.fs.copy(root + "/" + _AUDIT, work + "/Audit.lean")
+    prefix = capture(ctx, lean, ["--print-prefix"], work).strip()
+    axioms = _kernel_replay(ctx, work, lean, prefix, _GRAMMAR_MODULE, _DEPENDENCIES[_GRAMMAR_MODULE].keys())
+    check(ctx, lean, ["--run", root + "/lean/GrammarReplay.lean", data], root, env)
+    _require(_file_hash(ctx, data) == digest, "Grammar certificate changed during replay")
+    ctx.std.io.stdout.write(json.encode({"grammar_sha256": digest, "axioms": axioms}) + "\n")
+    return 0
+
+grammar_evidence = task(
+    kind = "grammar-evidence", group = ["manuscript"],
+    summary = "Replay the Rust grammar tables and parser traces with a kernel-audited Lean checker",
+    implementation = _grammar_evidence, args = {"tool_args": args.trailing_var_args(description = _GRAMMAR_USAGE)},
 )
 
 _MANUSCRIPT_TOOLS = ["WASMTIME", "CLI.wasm", "LEAN", "TYPST"]
@@ -4898,7 +5104,7 @@ def _bootstrap_evidence(ctx):
             sources += [FISSION_DRIVER, FISSION_VIEWS, "lean/FiberLease.lean", "crates/vesper-fiber-abi/src/escrow/policy.rs",
                         "crates/vesper-fiber-abi/src/cleanup.rs", "crates/vesper-fiber-abi/src/escrow/finish.rs"]
         if name == _ARENA_MODULE_NAME:
-            sources = sources + [DYNAMIC_DRIVER, _AST_ROWS, _ARENA_STORAGE, _ARENA_INPUT, _ARENA_MATCH, _ARENA_SPECIALIZE, _INTERNER, _INDEX_ARENA, _LOOKUP_STRINGS, _FOLD_LOWER]
+            sources = sources + [DYNAMIC_DRIVER, _AST_ROWS, _ARENA_STORAGE, _ARENA_INPUT, _ARENA_MATCH, _ARENA_SPECIALIZE, _INTERNER, _INDEX_ARENA, _LOOKUP_STRINGS, _FOLD_LOWER, _TOKEN_OPTION] + _TOKEN_SOURCES
             sources = sources + [_ARENA_SOLVER, _ARENA_EXTRACTOR]
         if spec.module == _LOAN_MODULE:
             sources = sources + [_PLACE_AST, _PLACE_CODES, "packages/vesper-stage2/src/linear.ves"]

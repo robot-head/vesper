@@ -2071,6 +2071,109 @@ mod tests {
         }
     }
 
+    /// Export actual analyzed facts, replayed decisions and stack outcomes
+    /// as data for the independent Lean checker. The ordinary Rust test
+    /// always checks the selected production references and trace boundaries.
+    #[test]
+    fn certificate_covers_every_decision_and_trace_boundary() {
+        use std::fmt::Write;
+
+        const OUTPUT: &str = "VESPER_GRAMMAR_CERTIFICATE";
+        const HEADER: &str = "grammar";
+        const RULE: &str = "rule";
+        const TERMINAL: &str = "t";
+        const REFERENCE: &str = "n";
+        const FIRST: &str = "first";
+        const FOLLOW: &str = "follow";
+        const PICK: &str = "pick";
+        const TRACE: &str = "trace";
+        const EXHAUSTED: &str = "exhausted";
+        const REJECTED: &str = "rejected";
+        const SEPARATOR: &str = "\t";
+        const NESTED: &[&str] = &["test", "{", "test", "{", "}", "}"];
+        const TRACE_BUDGET: usize = 16;
+
+        let grammar = normative_ll2_grammar();
+        let table = grammar.checked_predictions().unwrap();
+        let (report, first, follow) = grammar.analyze(|_, _, _| {});
+        assert!(report.is_valid_ll2());
+        let mut data = format!(
+            "{HEADER}\t{LOOKAHEAD_K}\t{}\t{EOF_TERMINAL}\n",
+            grammar.start
+        );
+        let mut rules = BTreeMap::new();
+        for production in &grammar.productions {
+            let name = production.lhs;
+            assert!(!name.contains(['\t', '\n', '\r']));
+            rules.entry(name).or_insert_with(Vec::new).push(production);
+            write!(data, "{RULE}\t{name}").unwrap();
+            for symbol in &production.rhs {
+                let (tag, text) = match symbol {
+                    Symbol::Terminal(text) => (TERMINAL, text),
+                    Symbol::NonTerminal(text) => (REFERENCE, text),
+                };
+                assert!(!text.contains(['\t', '\n', '\r']));
+                write!(data, "\t{tag}{text}").unwrap();
+            }
+            data.push('\n');
+        }
+        for (tag, facts) in [(FIRST, first), (FOLLOW, follow)] {
+            for (name, words) in facts {
+                for word in words {
+                    write!(data, "{tag}\t{name}").unwrap();
+                    for token in word.0 {
+                        write!(data, "\t{token}").unwrap();
+                    }
+                    data.push('\n');
+                }
+            }
+        }
+        for (&name, row) in &table.rows {
+            for (key, decision) in row {
+                let i = decision.index;
+                assert!(std::ptr::eq(rules[name][i], decision.production));
+                write!(data, "{PICK}\t{name}\t{i}").unwrap();
+                for token in &key.0 {
+                    write!(data, "\t{token}").unwrap();
+                }
+                data.push('\n');
+            }
+        }
+        let complete = table.parse_trace(NESTED, TRACE_BUDGET).unwrap();
+        let cost = NESTED.len() + complete.len();
+        assert_eq!(table.parse_trace(NESTED, cost), Ok(complete));
+        assert_eq!(
+            table.parse_trace(NESTED, cost - 1),
+            Err(TraceError::Exhausted)
+        );
+        let inputs = (0..=NESTED.len()).map(|end| &NESTED[..end]).chain([
+            &[EOF_TERMINAL][..],
+            &["test", "{", "}", "}"],
+            &["test", "{", ")", "}"],
+        ]);
+        for input in inputs {
+            for fuel in 0..=TRACE_BUDGET {
+                let expected = match table.parse_trace(input, fuel) {
+                    Ok(trace) => trace
+                        .iter()
+                        .map(usize::to_string)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    Err(TraceError::Exhausted) => EXHAUSTED.into(),
+                    Err(TraceError::Rejected) => REJECTED.into(),
+                };
+                write!(data, "{TRACE}\t{fuel}\t{expected}").unwrap();
+                if !input.is_empty() {
+                    write!(data, "\t{}", input.join(SEPARATOR)).unwrap();
+                }
+                data.push('\n');
+            }
+        }
+        if let Some(path) = std::env::var_os(OUTPUT) {
+            std::fs::write(path, data).unwrap();
+        }
+    }
+
     #[test]
     fn prediction_replay_rejects_missing_closure_facts() {
         let grammar = Grammar {
