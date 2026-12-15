@@ -48,45 +48,35 @@ fn with_base(src: &str, base: &str) -> String {
 fn tail_arena_reads_only_parser_generated_word_literals() {
     const PROBE: &str = r#"
 use @vesper/ast::{
-    Ast, ExprNode, Lit, EX_LITERAL, EX_UNARY, EX_CALL, EX_FIELD, EX_BLOCK, LIT_INT, expr_at, fn_node_at, item_at, none
+    ExprNode, Lit, EX_LITERAL, EX_UNARY, EX_CALL, EX_FIELD, EX_BLOCK, LIT_INT, expr_at, fn_node_at, item_at, none
 };
 use @vesper/ast::lower::{lower_source, fold_integer_suffix_kind};
 use @vesper/egraph::arena::{
-    ArenaNode, ArenaLiteral, ArenaSyntax, arena_suffix, arena_value, arena_row, arena_checked_word, arena_u64_name
+    ArenaSyntax, arena_suffix, arena_checked_word, arena_u64_name
 };
+
+use @vesper/optimize::arena_storage::{node_at, value_at};
 
 const U64_CODE: u8 = 3;
 const MAX_WORD: u64 = 18446744073709551615;
 
-fn arena_literal(in a: Ast, id: u32) -> ArenaLiteral {
-    arena_value[Lit](
-        in a.lits.items,
-        in |lit| ArenaLiteral { kind: lit.kind, neg: lit.neg, bits: lit.bits, hi: lit.hi },
-        id
-    )
-}
-
-fn arena_node(in a: Ast, id: u32) -> ArenaNode {
-    arena_row[ExprNode](
-        in a.exprs.items,
-        in |e| ArenaNode {
-            kind: e.kind,
-            a: e.a,
-            b: e.b,
-            c: e.c,
-            d: e.d,
-            e: e.e,
-            start: e.start,
-            end: e.end
-        },
-        id
-    )
+fn projections() -> bool {
+    let mut nodes = ChunkSeq::new[ExprNode]();
+    nodes.push(ExprNode { kind: 1, start: 2, end: 3, a: 4, b: 5, c: 6, d: 7, e: 8 });
+    let mut values = ChunkSeq::new[Lit]();
+    values.push(Lit { kind: 9, neg: true, bits: MAX_WORD, hi: 10 });
+    let n = node_at(in nodes, 0);
+    let v = value_at(in values, 0);
+    n.kind == 1 && n.start == 2 && n.end == 3 && n.a == 4 && n.b == 5
+        && n.c == 6 && n.d == 7 && n.e == 8
+        && v.kind == 9 && v.neg && v.bits == MAX_WORD && v.hi == 10
+        && node_at(in nodes, 1).kind == 0 && value_at(in values, 1).bits == 0
 }
 
 fn test_value(in source: Str, expected: bool, bits: u64) -> bool {
     let parsed = lower_source(in source);
     let a = parsed.ast;
-    if arena_node(in a, none()).kind != 0 || arena_literal(in a, none()).kind != 0 {
+    if node_at(in a.exprs.items, none()).kind != 0 || value_at(in a.lits.items, none()).kind != 0 {
         return false;
     }
     if arena_u64_name(in a.names.starts, in a.names.text.as_bytes(), a.names.len(), none()) {
@@ -95,7 +85,7 @@ fn test_value(in source: Str, expected: bool, bits: u64) -> bool {
     let f = fn_node_at(in a, item_at(in a, 0).node);
     let id = expr_at(in a, f.body).b;
     let suffix = arena_suffix(
-        in |i| arena_node(in a, i), in a.names.starts,
+        in |i| node_at(in a.exprs.items, i), in a.names.starts,
         in a.names.text.as_bytes(), a.names.len(), id, EX_UNARY, EX_LITERAL
     );
     let parsed_suffix = match fold_integer_suffix_kind(in a, id) {
@@ -107,8 +97,8 @@ fn test_value(in source: Str, expected: bool, bits: u64) -> bool {
         word_type: U64_CODE, integer_kind: LIT_INT
     };
     let read = arena_checked_word(
-        in |i| arena_node(in a, i),
-        in |i| arena_literal(in a, i),
+        in |i| node_at(in a.exprs.items, i),
+        in |i| value_at(in a.lits.items, i),
         in |lo, hi| U64_CODE,
         in tags,
         in a.names.starts, in a.names.text.as_bytes(), a.names.len(), id, EX_UNARY, EX_LITERAL
@@ -129,12 +119,61 @@ pub fn main() -> u64 {
     if !test_value("fn f() -> u64 { 42u32 }", false, 0) { return 6; }
     if !test_value("fn f() -> u64 { -42i64 }", false, 0) { return 7; }
     if !test_value("fn f() -> u64 { 0x2Au64 }", true, 42) { return 8; }
+    if !projections() { return 9; }
     0
 }
 "#;
     with_large_stack(|| {
         let stem = "tail-arena-word";
-        let component = build(stem, &manifest(stem, &[], &["ast", "egraph"]), PROBE).unwrap();
+        let component = build(
+            stem,
+            &manifest(stem, &[], &["ast", "egraph", "optimize"]),
+            PROBE,
+        )
+        .unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), 0);
+    });
+}
+
+#[test]
+fn tail_arena_span_lookup_preserves_duplicate_selection_and_boundaries() {
+    const PROBE: &str = r#"
+use @vesper/optimize::input::{TypeRow, type_code};
+use @vesper/egraph::arena::{SpanKey, span_code};
+
+pub fn main() -> u64 {
+    let mut rows = ChunkSeq::new[TypeRow]();
+    if type_code(in rows, 1, 3) != 0 { return 1; }
+    rows.push(TypeRow { start: 1, end: 2, code: 2 });
+    rows.push(TypeRow { start: 1, end: 3, code: 3 });
+    rows.push(TypeRow { start: 1, end: 3, code: 4 });
+    rows.push(TypeRow { start: 4, end: 5, code: 5 });
+    // The old binary search reads the upper middle of this even-sized
+    // interval first. Conflicting duplicates expose a change in that rule.
+    if type_code(in rows, 1, 2) != 2 || type_code(in rows, 1, 3) != 4
+        || type_code(in rows, 4, 5) != 5 || type_code(in rows, 1, 4) != 0
+        || type_code(in rows, 0, 1) != 0 || type_code(in rows, 5, 6) != 0
+    { return 2; }
+    let max: u64 = 18446744073709551615;
+    let last = span_code(
+        in |i| Some(SpanKey { start: if i == max -% 1 { 1 } else { 0 }, end: 1, code: 42 }),
+        max, 1, 1
+    );
+    let first = span_code(
+        in |i| Some(SpanKey { start: if i == 0 { 0 } else { 1 }, end: 1, code: 42 }),
+        max, 0, 1
+    );
+    if last != 42 || first != 42 { return 3; }
+    let hole = span_code(in |i| if i == 1 { None } else {
+        Some(SpanKey { start: 0, end: 1, code: 42 })
+    }, 2, 0, 1);
+    if hole != 0 { return 4; }
+    0
+}
+"#;
+    with_large_stack(|| {
+        let stem = "tail-arena-spans";
+        let component = build(stem, &manifest(stem, &[], &["egraph", "optimize"]), PROBE).unwrap();
         assert_eq!(run(&component, &Ctx::default()).unwrap(), 0);
     });
 }
@@ -8365,10 +8404,50 @@ pub fn main() -> u64 { 42 }
     });
 }
 
+const MODE_MISMATCH: &str = "E1596";
+
+#[test]
+fn stage2_modal_lexical_and_signature_crossings() {
+    const STEM: &str = "modal-signatures";
+    const LOCAL: &str = r#"
+fn useit(n: u64 @ pinned) -> u64 { 1 }
+fn narrow(n: u64 @ portable) -> u64 { 0 }
+fn broad(n: u64 @ pinned) -> u64 { 42 }
+fn call(x: u64 @ pinned) -> u64 {
+    let useit = narrow;
+    { let useit = broad; useit(x) }
+}
+pub fn main() -> u64 { call(1) }
+"#;
+    const BROAD: &str = r#"
+fn accept(n: u64, m: u64 @ pinned) -> u64 { 42 }
+fn get() -> copy fn(u64, u64) -> u64 { accept }
+pub fn main() -> u64 { let f = get(); f(1, 2) }
+"#;
+    with_large_stack(|| {
+        for src in [LOCAL, BROAD] {
+            let component = build_std(STEM, &[], src);
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        }
+        for src in [
+            LOCAL.replace(
+                "{ let useit = broad; useit(x) }",
+                "{ let useit = broad; }; useit(x)",
+            ),
+            BROAD
+                .replace("m: u64 @ pinned", "m: u64")
+                .replace("fn(u64, u64)", "fn(u64, u64 @ pinned)"),
+            BROAD.replace("-> u64 { 42 }", "-> u64 @ pinned { 42 }"),
+        ] {
+            let error = build(STEM, &manifest(STEM, &[], &[]), &src).unwrap_err();
+            assert!(error.contains(MODE_MISMATCH), "{src}: {error}");
+        }
+    });
+}
+
 #[test]
 fn stage2_modal_package_crossings_follow_free_functions() {
     const STEM: &str = "modal-package-calls";
-    const MISMATCH: &str = "E1596";
     const CALL: &str = r#"
 fn call(in x: u64 @ pinned) -> u64 { useit(in x) }
 pub fn main() -> u64 { let n = 1; call(in n) }
@@ -8391,7 +8470,7 @@ impl Pair { fn useit(in n: u64 @ pinned) -> u64 { 1 } }
                 .replace("portable", "uncontended"),
         ] {
             let error = build(STEM, &manifest(STEM, &[], &[]), &src).unwrap_err();
-            assert!(error.contains(MISMATCH), "{src}: {error}");
+            assert!(error.contains(MODE_MISMATCH), "{src}: {error}");
         }
         let unrelated = METHOD.replace("pinned", "portable");
         let src = format!("{unrelated}\n{PINNED}\n{CALL}");
@@ -8405,7 +8484,7 @@ impl Pair { fn useit(in n: u64 @ pinned) -> u64 { 1 } }
         let library = dir.join("wrap/src/library.ves");
         std::fs::write(&library, PORTABLE).unwrap();
         let error = build_dir(&dir).unwrap_err();
-        assert!(error.contains(MISMATCH), "{error}");
+        assert!(error.contains(MODE_MISMATCH), "{error}");
         std::fs::write(library, PINNED).unwrap();
         let component = build_dir(&dir).unwrap();
         std::fs::remove_dir_all(dir).unwrap();

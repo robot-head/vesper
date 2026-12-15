@@ -1367,6 +1367,10 @@ fn combined_contracts_check_both_witnesses_and_reject_a_missing_write() {
     }
 }
 
+const CALLBACK_CAPTURE: &str = "ownership-capture";
+const SCAN_MEASURE: &str = "termination_by «remaining».toNat";
+const PARTIAL_SCAN: &str = "partial def «scan»";
+
 fn emit_callback_lean(source: &str) -> Output {
     const COMPOSED_CLI: &str = "VESPER_CLI_WASM";
     const WASMTIME: &str = "WASMTIME_BIN";
@@ -1398,7 +1402,6 @@ fn forward(in k: fn(u64) -> u64) -> u64 { run(in |x| read(in k, x)) }
 pub fn main() -> u64 { forward(in |x| x +% 2) }
 "#;
     const FORWARD: &str = "read(in k, x)";
-    const CAPTURE: &str = "ownership-capture";
     const FORWARD_DEF: &str = "def «forward»";
 
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
@@ -1436,7 +1439,92 @@ pub fn main() -> u64 { forward(in |x| x +% 2) }
         let output = emit_callback_lean(&mutant);
         let diagnostic = String::from_utf8_lossy(&output.stderr);
         assert!(
-            !output.status.success() && diagnostic.contains(CAPTURE),
+            !output.status.success() && diagnostic.contains(CALLBACK_CAPTURE),
+            "{mutant}: {diagnostic}"
+        );
+    }
+}
+
+#[test]
+fn measured_record_scan_checks_fields_modes_and_captures() {
+    const SCAN: &str = r#"
+pub copy struct Window { lower: u64, upper: u64, result: u8 }
+pub fn scan(in step: fn(Window) -> Option[Window], remaining: u64, window: Window) -> Window {
+    if remaining == 0 {
+        window
+    } else {
+        match step(window) {
+            Option::Some(next) => scan(in step, remaining -% 1, next),
+            Option::None => window,
+        }
+    }
+}
+"#;
+    const ARRAY_ESCAPE: &str = r#"
+pub fn read(in rows: ChunkSeq[u8]) -> Window {
+    scan(in |w| Some(Window { lower: w.lower, upper: w.upper, result: rows }), 1,
+        Window { lower: 0, upper: 0, result: rows })
+}
+"#;
+    const MUTATE: &str = r#"
+pub fn mutate() -> Window {
+    let mut value = 0u8;
+    scan(in |w| { value = 1; Some(w) }, 1, Window { lower: 0, upper: 0, result: value })
+}
+"#;
+    const SHARED: &str = "ownership-shared";
+    const MUTATION: &str = "E0410";
+
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let baseline = emit_callback_lean(SCAN);
+    let emitted = String::from_utf8_lossy(&baseline.stdout);
+    assert!(
+        baseline.status.success()
+            && emitted.contains(SCAN_MEASURE)
+            && !emitted.contains(PARTIAL_SCAN)
+    );
+
+    for mutant in [
+        SCAN.replace("result: u8", "result: copy fn(u64) -> u8"),
+        SCAN.replace(
+            "copy struct Window { lower: u64, upper: u64, result: u8 }",
+            "copy enum Window { Hit(u8), Miss }",
+        ),
+        SCAN.replace("remaining -% 1", "remaining -% 2"),
+        SCAN.replace("-% 1, next", "-% 1, window"),
+        SCAN.replace(
+            "in step: fn",
+            "in replacement: fn(Window) -> Option[Window], in step: fn",
+        )
+        .replace("scan(in step,", "scan(in step, in replacement,"),
+        SCAN.replace("Option[Window],", "Option[Window] eff [Fail[u64]],")
+            .replace("-> Window {", "-> Window eff [Fail[u64]] {"),
+    ] {
+        assert_ne!(mutant, SCAN);
+        let output = emit_callback_lean(&mutant);
+        let lean = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && !lean.contains(SCAN_MEASURE) && lean.contains(PARTIAL_SCAN),
+            "{mutant}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    for (mutant, reason) in [
+        (
+            SCAN.replace("result: u8", "result: ChunkSeq[u8]") + ARRAY_ESCAPE,
+            CALLBACK_CAPTURE,
+        ),
+        (SCAN.to_owned() + MUTATE, MUTATION),
+        (
+            SCAN.replace("fn(Window)", "fn(inout Window)")
+                .replace("step(window)", "step(inout window)"),
+            SHARED,
+        ),
+    ] {
+        let output = emit_callback_lean(&mutant);
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && diagnostic.contains(reason),
             "{mutant}: {diagnostic}"
         );
     }
@@ -1457,8 +1545,6 @@ fn scan(in step: fn(u64, u64) -> Option[u64], i: u64, remaining: u64, state: u64
 }
 "#;
     const STEP: &str = "remaining -% 1";
-    const MEASURE: &str = "termination_by «remaining».toNat";
-    const PARTIAL: &str = "partial def «scan»";
     const COMPANION: &str = "«scan$fuel»";
 
     fn emit(source: &str) -> String {
@@ -1477,9 +1563,9 @@ fn scan(in step: fn(u64, u64) -> Option[u64], i: u64, remaining: u64, state: u64
         SCAN.replace(STEP, "wrapping_sub(remaining, 1)"),
     ] {
         let lean = emit(&source);
-        assert!(lean.contains(MEASURE), "{source}");
+        assert!(lean.contains(SCAN_MEASURE), "{source}");
         assert!(
-            !lean.contains(PARTIAL) && !lean.contains(COMPANION),
+            !lean.contains(PARTIAL_SCAN) && !lean.contains(COMPANION),
             "{source}"
         );
     }
@@ -1499,9 +1585,9 @@ fn scan(in step: fn(u64, u64) -> Option[u64], i: u64, remaining: u64, state: u64
     ] {
         assert_ne!(mutant, SCAN);
         let lean = emit(&mutant);
-        assert!(!lean.contains(MEASURE), "{mutant}");
+        assert!(!lean.contains(SCAN_MEASURE), "{mutant}");
         assert!(
-            lean.contains(PARTIAL) && lean.contains(COMPANION),
+            lean.contains(PARTIAL_SCAN) && lean.contains(COMPANION),
             "{mutant}"
         );
     }
