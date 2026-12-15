@@ -2192,15 +2192,15 @@ impl<'a> vesper__nexus__machine__ArenaRef<'a> {
 /// Owned handle of a Vesper `vesper__nexus__machine__Continuation` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_nexus_vesper__nexus__machine__Continuation_drop`.
 pub struct vesper__nexus__machine__Continuation {
-    words: [u64; 10],
+    words: [u64; 11],
 }
 
 impl vesper__nexus__machine__Continuation {
     /// # Safety
     /// `words` must hold a `vesper__nexus__machine__Continuation` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 10];
-        owned.copy_from_slice(&words[..10]);
+        let mut owned = [0u64; 11];
+        owned.copy_from_slice(&words[..11]);
         Self { words: owned }
     }
 
@@ -2244,9 +2244,13 @@ impl<'a> vesper__nexus__machine__ContinuationRef<'a> {
         let w: &'a [u64] = self.words;
         vesper__nexus__machine__FiberRef { words: &w[1..9] }
     }
+    pub fn skipped(&self) -> vesper_port_abi::OpaqueSeq<'a> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::OpaqueSeq::from_handle(w[9]) }
+    }
     pub fn started(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[9..])
+        <bool as Abi>::get(&w[10..])
     }
 }
 
@@ -2314,15 +2318,15 @@ impl<'a> vesper__nexus__machine__FiberRef<'a> {
 /// Owned handle of a Vesper `vesper__nexus__machine__Handler` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_nexus_vesper__nexus__machine__Handler_drop`.
 pub struct vesper__nexus__machine__Handler {
-    words: [u64; 16],
+    words: [u64; 10],
 }
 
 impl vesper__nexus__machine__Handler {
     /// # Safety
     /// `words` must hold a `vesper__nexus__machine__Handler` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 16];
-        owned.copy_from_slice(&words[..16]);
+        let mut owned = [0u64; 10];
+        owned.copy_from_slice(&words[..10]);
         Self { words: owned }
     }
 
@@ -2358,13 +2362,17 @@ pub struct vesper__nexus__machine__HandlerRef<'a> {
 }
 
 impl<'a> vesper__nexus__machine__HandlerRef<'a> {
-    pub fn resume(&self) -> vesper__nexus__validate__Instruction {
+    pub fn first(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <vesper__nexus__validate__Instruction as Abi>::get(&w[0..])
+        <u64 as Abi>::get(&w[0..])
+    }
+    pub fn end(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[1..])
     }
     pub fn fiber(&self) -> vesper__nexus__machine__FiberRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__nexus__machine__FiberRef { words: &w[8..16] }
+        vesper__nexus__machine__FiberRef { words: &w[2..10] }
     }
 }
 
