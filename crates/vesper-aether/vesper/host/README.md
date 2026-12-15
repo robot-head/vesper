@@ -271,7 +271,8 @@ on retry. Rust owns clone lifetimes, the snapshot page overlay and
 root-key derivation.
 
 [Snapshot metadata](../snapshot/README.md) validation, lookup and page
-address calculations also use Vesper under `vesper-port`.
+address calculations also use Vesper under `vesper-port`, as do manifest
+encoding and canonical hot-set entry parsing.
 
 Run the ABI tests with a configured port compiler.
 
@@ -332,6 +333,7 @@ Rust 1.100.0 throughout.
 | Clone entropy mixing | 20.61 | 19.18–29.05 |
 | Fork epochs and nonces | 10.92 | 10.15–11.37 |
 | Snapshot map validation and lookup table construction | 2.61 | 2.55–2.64 |
+| Snapshot manifest encoding | 8.58 | 8.20–8.80 |
 | PVH parse | 8.442 | 8.233–8.564 |
 | Slot plan | 11.316 | 10.492–11.588 |
 | Guest memory lookup | 5.42 | 5.10–6.06 |
@@ -357,11 +359,11 @@ taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features 
 ```
 
 Use the userfaultfd command above, follow the [entropy workload](../entropy/README.md)
-and [snapshot workload](../snapshot/README.md), then run the remaining workloads with
+and [snapshot workloads](../snapshot/README.md), then run the remaining workloads with
 the same port compiler and CPU affinity.
 
 ```
-taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib --test abba_pvh --test abba_slot_plan -- --ignored --nocapture --test-threads=1 --skip abba_uffd_resolution --skip abba_entropy_mix --skip abba_fork_counters --skip abba_snapshot_map
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib --test abba_pvh --test abba_slot_plan -- --ignored --nocapture --test-threads=1 --skip abba_uffd_resolution --skip abba_entropy_mix --skip abba_fork_counters --skip abba_snapshot_map --skip abba_snapshot_manifest
 ```
 
 ## Port coverage and remaining work

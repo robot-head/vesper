@@ -364,7 +364,181 @@ pub fn snapshot_locate(
     Option::None
 }
 
+// Canonical AMF1 records. Slots are already validated. VM IDs and host
+// addresses never appear in the manifest so the bundle survives relocation.
+const MANIFEST_MAGIC: Str = "AMF1";
+const MANIFEST_DOMAIN: Str = "artifact";
+const MANIFEST_KIND: Str = "blob";
+const MANIFEST_PRIVATE: u8 = 0;
+const MANIFEST_SHARED: u8 = 1;
+const MANIFEST_ZERO: u8 = 0;
+const MANIFEST_READONLY: u8 = 1;
+const MANIFEST_COW: u8 = 2;
+const MANIFEST_U32_BYTES: u64 = 4;
+const MANIFEST_U64_BYTES: u64 = 8;
+const MANIFEST_U32_MAX: u64 = 0xffffffff;
+// A tagged CAS mapping has two length-prefixed strings, a digest,
+// the whole object length and the page offset. Keep chunks bounded.
+const MANIFEST_MAX_PAGE_BYTES: u64 = 63;
+const MANIFEST_MAX_SLOT_BYTES: u64 = 87;
+
+fn manifest_u32(inout bytes: ChunkSeq[u8], value: u32) {
+    let start = bytes.len();
+    bytes.resize(start +% MANIFEST_U32_BYTES, 0);
+    let _ = bytes.try_write_u32_le(start, value);
+}
+
+fn manifest_u64(inout bytes: ChunkSeq[u8], value: u64) {
+    let start = bytes.len();
+    bytes.resize(start +% MANIFEST_U64_BYTES, 0);
+    let _ = bytes.try_write_u64_le(start, value);
+}
+
+fn manifest_label(inout bytes: ChunkSeq[u8], in label: Slice[u8]) {
+    bytes.push(wrapping_u8(label.len()));
+    bytes.extend(in label);
+}
+
+fn manifest_object(inout bytes: ChunkSeq[u8], blob: SnapshotBlob) {
+    manifest_label(inout bytes, in MANIFEST_DOMAIN.as_bytes());
+    manifest_label(inout bytes, in MANIFEST_KIND.as_bytes());
+    manifest_u64(inout bytes, blob.digest0);
+    manifest_u64(inout bytes, blob.digest1);
+    manifest_u64(inout bytes, blob.digest2);
+    manifest_u64(inout bytes, blob.digest3);
+    manifest_u64(inout bytes, blob.length);
+    manifest_u64(inout bytes, blob.offset);
+}
+
+fn manifest_commit(in bytes: ChunkSeq[u8], inout output: Slice[u8]) -> Option[u64] {
+    if output.try_copy_from(0, in bytes.as_slice()) {
+        Option::Some(bytes.len())
+    } else {
+        Option::None
+    }
+}
+
+pub fn snapshot_manifest_header(count: u32, inout output: Slice[u8]) -> Option[u64] {
+    if count == 0 {
+        return Option::None;
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in MANIFEST_MAGIC.as_bytes());
+    manifest_u32(inout bytes, count);
+    manifest_commit(in bytes, inout output)
+}
+
+pub fn snapshot_manifest_slot(slot: SnapshotSlot, inout output: Slice[u8]) -> Option[u64] {
+    if slot.pages > MANIFEST_U32_MAX || slot.pages == 0 {
+        return Option::None;
+    }
+    let mut bytes = ChunkSeq::with_capacity[u8](MANIFEST_MAX_SLOT_BYTES);
+    manifest_u32(inout bytes, slot.slot_id);
+    manifest_u64(inout bytes, slot.guest);
+    manifest_u64(inout bytes, slot.length);
+    match slot.shared {
+        Option::None => bytes.push(MANIFEST_PRIVATE),
+        Option::Some(blob) => {
+            if !blob.artifact_blob {
+                return Option::None;
+            }
+            bytes.push(MANIFEST_SHARED);
+            manifest_object(inout bytes, blob);
+        },
+    }
+    manifest_u32(inout bytes, wrapping_u32(slot.pages));
+    manifest_commit(in bytes, inout output)
+}
+
+pub fn snapshot_manifest_capacity(room: u64) -> u64 {
+    room / MANIFEST_MAX_PAGE_BYTES
+}
+
+pub fn snapshot_manifest_pages(
+    in pages: Slice[SnapshotPage],
+    inout output: Slice[u8]
+) -> Option[u64] {
+    if pages.len() > snapshot_manifest_capacity(output.len()) {
+        return Option::None;
+    }
+    let mut bytes = ChunkSeq::with_capacity[u8](pages.len() *% MANIFEST_MAX_PAGE_BYTES);
+    for page in pages {
+        match page {
+            SnapshotPage::Zero => bytes.push(MANIFEST_ZERO),
+            SnapshotPage::PrivateCow(blob) => {
+                if !blob.artifact_blob {
+                    return Option::None;
+                }
+                bytes.push(MANIFEST_COW);
+                manifest_object(inout bytes, blob);
+            },
+            SnapshotPage::ReadOnly(blob) => {
+                if !blob.artifact_blob {
+                    return Option::None;
+                }
+                bytes.push(MANIFEST_READONLY);
+                manifest_object(inout bytes, blob);
+            },
+        }
+    }
+    manifest_commit(in bytes, inout output)
+}
+
+const HOTSET_ENTRY_PREFIX: Str = "hotset-";
+const HOTSET_ZERO_DIGIT: u8 = 48;
+const HOTSET_LAST_DIGIT: u8 = 57;
+const HOTSET_RADIX: u64 = 10;
+const HOTSET_MAX_DIGITS: u64 = 10;
+
+// Accept canonical decimal slot IDs only. Even the longest accepted
+// decimal string fits the u64 accumulator before the final u32 check.
+pub fn snapshot_hotset_entry(in name: Slice[u8]) -> Option[u32] {
+    snapshot_entry_index(in name, in HOTSET_ENTRY_PREFIX.as_bytes())
+}
+
+fn snapshot_entry_index(in name: Slice[u8], in head: Slice[u8]) -> Option[u32] {
+    let prefix = head.len();
+    if name.len() <= prefix || name.len() > prefix +% HOTSET_MAX_DIGITS {
+        return Option::None;
+    }
+    for i in 0..prefix {
+        if name.try_get(i) != head.try_get(i) {
+            return Option::None;
+        }
+    }
+    if name.len() > prefix +% 1 && name.try_get(prefix) == Option::Some(HOTSET_ZERO_DIGIT) {
+        return Option::None;
+    }
+    let mut value: u64 = 0;
+    for i in prefix..name.len() {
+        let byte = name.try_get(i).unwrap_or(0);
+        if byte < HOTSET_ZERO_DIGIT || byte > HOTSET_LAST_DIGIT {
+            return Option::None;
+        }
+        value = value *% HOTSET_RADIX +% (widen_u64(byte) -% widen_u64(HOTSET_ZERO_DIGIT));
+    }
+    if value > MANIFEST_U32_MAX {
+        Option::None
+    } else {
+        Option::Some(wrapping_u32(value))
+    }
+}
+
 test {
+    fn test_canonical_hotset_entry() -> bool {
+        snapshot_hotset_entry(in "hotset-0".as_bytes()) == Option::Some(0)
+            && snapshot_hotset_entry(in "hotset-4294967295".as_bytes()) == Option::Some(4294967295)
+            && snapshot_hotset_entry(in "hotset-4294967296".as_bytes()) == Option::None
+            && snapshot_hotset_entry(in "hotset-01".as_bytes()) == Option::None
+    }
+
+    fn test_short_manifest_buffer_unchanged() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(MANIFEST_U32_BYTES, 0xaa);
+        snapshot_manifest_header(1, inout bytes.as_slice_mut()) == Option::None
+            && bytes.try_get(0) == Option::Some(0xaa)
+    }
+
     fn test_snapshot_rejects_overflow_and_exclusive_end() -> bool {
         let max_page_start: u64 = 0xfffffffffffff000;
         match snapshot_end(max_page_start, SNAPSHOT_PAGE_BYTES) {

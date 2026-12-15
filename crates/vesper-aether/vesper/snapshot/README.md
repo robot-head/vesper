@@ -35,6 +35,20 @@ Use `snapshot_gpa` to convert a page index to an address within a
 validated slot. It rejects the exclusive end and reports multiplication
 and addition overflow. `snapshot_end` checks standalone ranges.
 
+## Portable hot-set manifests
+
+After validating the map, emit one `snapshot_manifest_header` followed
+by a `snapshot_manifest_slot` and one or more `snapshot_manifest_pages`
+batches for each slot. Append the returned byte count from each call
+to the output. A refusal leaves the caller's buffer unchanged. Use
+`snapshot_manifest_capacity` to size page batches for the available
+output space. The canonical AMF1 format includes every page identity,
+slot ID, guest interval and permission. It omits the VM ID and host
+address, allowing a restore at a different location.
+
+`snapshot_hotset_entry` accepts only the canonical `hotset-` prefix
+followed by a decimal `u32` slot ID with no leading zeros.
+
 ## Rust adapter and tests
 
 The Cargo `vesper-port` adapter converts metadata in batches of up to
@@ -46,12 +60,14 @@ CAS file access. The reference implementation remains the default.
 vesper test crates/vesper-aether/vesper/snapshot
 cargo +1.100.0 test --locked -p vesper-aether --features vesper-port --lib snapshot_port::
 cargo +1.100.0 test --locked -p vesper-aether --features vesper-port --test snapshot --test hotset_store
-bazel test --config=stage2-ports //crates/vesper-aether:port_snapshot_test
+bazel test --config=stage2-ports //crates/vesper-aether:port_snapshot_test //crates/vesper-aether:port_hotset_store_test
 ```
 
-The ABBA workload validates and materializes 64 VM slots of 64 pages
-each, all sharing one immutable host span.
+The map ABBA workload validates and materializes 64 VM slots of 64 pages
+each, all sharing one immutable host span. The manifest workload encodes
+one 1,024-page private slot and one 1,024-page shared slot, with the
+validation pass outside the timed windows.
 
 ```
-taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_snapshot_map -- --ignored --nocapture --test-threads=1
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_snapshot_ -- --ignored --nocapture --test-threads=1
 ```
