@@ -119,3 +119,31 @@ fn scheduled_handshake_and_streams_tolerate_loss_and_reordering() {
         assert!(r.dropped > 0 && r.delayed > 0);
     }
 }
+
+#[test]
+fn retry_and_resumed_streams_survive_the_lifecycle_sweep() {
+    const LOSS_REORDER_PPM: [(u64, u64); 3] =
+        [(50_000, 50_000), (150_000, 100_000), (250_000, 200_000)];
+    const BODY: u64 = 8_000;
+    const SEEDS: u64 = 12;
+    const BOTH_CONNECTIONS: u64 = 2;
+    let mut coalesced = 0;
+    for seed in 0..SEEDS {
+        let (loss, reorder) = LOSS_REORDER_PPM[seed as usize % LOSS_REORDER_PPM.len()];
+        let retry = seed.is_multiple_of(2);
+        let report = h3_live::lossy_lifecycle(seed, loss, reorder, retry, BODY, CERT, KEY, ROOT)
+            .unwrap_or_else(|e| panic!("lifecycle seed {seed}: {e:?}"));
+        assert!(
+            report.confirmed && report.complete,
+            "lifecycle seed {seed}: {report:?}"
+        );
+        assert!(
+            report.resumed && report.early_sent,
+            "early seed {seed}: {report:?}"
+        );
+        assert_eq!(report.retries, if retry { BOTH_CONNECTIONS } else { 0 });
+        assert!(report.dropped > 0 && report.delayed > 0);
+        coalesced += report.coalesced;
+    }
+    assert!(coalesced > 0);
+}

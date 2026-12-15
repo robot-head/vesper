@@ -272,6 +272,14 @@ checks every byte and FIN on a bidirectional stream. The 256-byte stream
 window forces credit updates. Seed 130 exercises a lost credit grant when
 an earlier grant is still unacknowledged.
 
+The same harness drives Warp's 12 lifecycle seeds with 5–25% loss and
+5–20% reordering. Each seed establishes a connection, obtains a ticket,
+then resumes and sends the first stream frame with 0-RTT. Even seeds
+require Retry on both handshakes. Each connection transfers 8,000 bytes
+in each direction, with matching bytes and FIN required within 3,000
+turns per phase. Adjacent long-header packets share a datagram when
+both fit the MTU.
+
 ### Resumption
 
 For resumption, keep the server's `issue_ticket` result in a cache keyed
