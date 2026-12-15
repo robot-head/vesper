@@ -321,6 +321,29 @@ expressed in Vesper source until Vault's secret slots, atomics in source
 (#1037) and callbacks (G5) exist there. Moving the rest of part 3b is
 blocked on those, not on this crate.
 
+## Part 3b: the aperture's decisions
+
+`vesper/src/host.ves` also decides the bounce aperture's bookkeeping, and
+`src/host.rs` acts on the verdicts: the grant table (`grant_slot`,
+`release_slot`, `slot_granted`: one byte per slot, a second grant or a slot
+out of range is refused), the host-reported length and byte-count bound
+(`len_within`), the private region's allocation arithmetic (`region_alloc`),
+whether a sealed frame fits a slot (`flush_fits`) and whether a grant came
+from this aperture (`grant_is_ours`). Divergence checks `aperture_grant`,
+`aperture_len`, `aperture_region`, `aperture_flush` and `aperture_issuer` are
+each caught by one named test (`bounce_grants_are_linear_and_audited`,
+`length_and_byte_count_validators`,
+`private_region_hands_out_exactly_its_capacity`,
+`reply_flush_must_fit_the_slot_exactly`); every other host, gate, toctou and
+zero_alloc test passes unchanged.
+
+Still Rust, and why: the shared cells (atomic bytes a hypervisor thread
+writes while the gate copies them), the `Drop`-based grant obligations and
+the leak ledger's atomic counters. Vesper reaches foreign memory only
+through atomic views of a `.vsys` mapping (`tests/ffi/foreign_atomics`), so
+moving them is the next slice: an aperture mapping behind the shim, and the
+ledger as `Atomic[u64]` cells.
+
 Re-checked 2026-12-15: two of the three blockers were stale. `Atomic[T]` is
 in source (#1037 closed; the pulse and ebpf ports use it), and "G5" is the
 JIT library loader, not a callback feature. The gate's `evaluate` callback
@@ -340,23 +363,26 @@ the two crossings.
 
 ## What is left
 
-The crate's remaining Rust, by the part that will move it:
+Every decision, parser and policy is in Vesper. The census row is `gone`: the
+Rust that remains is boundary glue, listed here with the reason each piece
+stays. Audit of 2026-12-15 (#7774).
 
-| Rust | Lines | Part | Needs |
+| Rust | Lines | What it is | Why it stays |
 | --- | --: | --- | --- |
-| `cca.rs`, `corim.rs` rest: public types, ECDSA `verify_sign1`, `ec_public_key_from_pem`, test encoders, adapters | 1,153 | part 4 | SHA-2 and ECDSA behind lane 17's shim |
-| `gate.rs`: the Vault-keyed gate (admission decision already in Vesper) | 251 | part 3b rest | Vault `SecretSlot`s in Vesper (lane 3), the aperture (#1037), callbacks (G5) |
-| `gpa.rs`, `host.rs`, `linear.rs` | 1,012 | part 3 | atomics in source (#1037) for the leak ledger |
-| `intel.rs`, `amd.rs`: collateral, TCB status, CRL floors | 1,655 | part 4 | JSON collateral in Vesper; X.509 and ECDSA behind lane 17's shim |
-| `chain.rs`, `roots.rs`: X.509 paths, PKIX PEM keys, pinned roots | 772 | part 4 | lane 17's shim (vetted crypto, never hand-rolled) |
-| `claims.rs` rest: claim extraction, register replay (SHA-384) | 258 | parts 2-4 | SHA-2 behind lane 17's shim |
-| `snp.rs`, `tdx.rs`, `sgx.rs`: struct definitions, encoders, end-to-end verifiers | 1,400 | parts 2-4 | the verifiers call the crypto above; the structs stay while dependents are Rust |
-| `policy.rs` rest, `time.rs`: RA-TLS check (SPKI channel binding, SHA-384) and forwarding | 227 | part 4 | lane 17's shim |
-| `port.rs`, `error.rs`, `lib.rs`: adapter, error types | 2,053 | last | dependents in Vesper (`vesper-tools` tee, the root CLI test) |
+| `port.rs`, `error.rs`, `lib.rs`, `pki.rs` | 2,435 | public types, error enums, verdict-to-error adapters, capacity-retry marshalling | the crate's Rust API; dependents are Rust (`vesper-tools` tee, the root CLI test) |
+| `intel.rs`, `amd.rs`, `sgx.rs`, `snp.rs`, `tdx.rs`, `cca.rs`, `corim.rs`, `claims.rs`, `chain.rs`, `roots.rs`, `policy.rs`, `time.rs` | 7,694 | public structs, call-by-call marshalling into the Vesper parsers and policies, byte encoders (`signed_bytes`, `encode`, `to_cbor`, `build_sign1`) that only tests call, and the `verify_*` sequencing | Vesper cannot call back into Rust (#7069), so the orchestration would add Rust if moved; the encoders have no caller outside tests |
+| `gate.rs` | 261 | gate sequencing around the Vault-owned slot (admission decision is `gate.ves::admit`) | the slot and its AEAD key are Rust-owned objects behind the crypto shim |
+| `host.rs`, `gpa.rs`, `linear.rs` | 1,106 | shared atomic cells a hypervisor thread writes, `Drop`-based grant obligations, the leak ledger's atomic counters | pulse convention: Rust keeps atomics, threads and `Drop` shells; Vesper decides (`host.ves`, `gpa.ves`) |
 
-The census row (`scripts/rust-census.py` STATUS) moves to `partial` with
-the parsers and policy flipped once the census script is on `main` (plan
-PR #1415).
+The decisions that used to sit in these files moved in the last slices:
+the gate admission decision, the aperture's grant table, length bounds,
+region allocation and flush fit, and the TCB preconditions (collateral
+FMSPC and PCE-ID match, TDX module identity and major version). Locked
+secret pages live in `vesper-crypto-sys`.
+
+Not done, and not planned: Vault's key lifecycle in Vesper over `Pages`, and
+splitting `VaultEnclaveGate::run` into two crossings. Both are error routing
+around Rust-owned objects and would add marshalling, not remove Rust.
 
 ## Platforms run
 

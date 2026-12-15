@@ -1,6 +1,6 @@
 //! A compiler-emitted library loaded through `@vesper/bench-kernel` (#7074),
 //! run as a standalone executable: all three scalar return ABIs, the run-count
-//! limit and the ABBA windows of `@vesper/tool-bench`.
+//! limit and the ABBA windows of `@vesper/tool-bench-kit`.
 //!
 //! This is `tests/bench_kernel_port.rs` against the compiler under test
 //! (#7542). That test linked the Rust compiler and ran the driver on its JIT
@@ -25,7 +25,7 @@ pub fn empty() -> i64 { 0 }
 /// quoted path of the shared image.
 const DRIVER: &str = r##"
 use @vesper/bench-time::{measure, Measurement};
-use @vesper/tool-bench::{Config, Failure, Arm};
+use @vesper/tool-bench-kit::{Config, Failure, Arm};
 use @vesper/bench-kernel::{MAX_RUNS, KernelError, Scalar, ReturnKind, WordKind, Width, load_linked, invoke, run_count, unload};
 
 fn check(in name: Str, kind: ReturnKind, expected: Result[Scalar, KernelError]) -> bool eff [Ffi[BenchImage]] {
@@ -91,7 +91,7 @@ pub fn check_kernels() -> u64 eff [Ffi[BenchImage]] {
     }
 }
 
-fn experiment(kind: ReturnKind, epochs: usize) -> bool eff [Ffi[BenchImage], Ffi[StdProcess]] {
+fn experiment(kind: ReturnKind, epochs: usize) -> bool eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[PerfSys]] {
     let mut baseline = match load_linked(
         in IMAGE_PATH.as_bytes(),
         in "vesper_demo_integer".as_bytes(),
@@ -178,7 +178,7 @@ fn experiment(kind: ReturnKind, epochs: usize) -> bool eff [Ffi[BenchImage], Ffi
     }
 }
 
-pub fn check_windows() -> u64 eff [Ffi[BenchImage], Ffi[StdProcess]] {
+pub fn check_windows() -> u64 eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[PerfSys]] {
     let kind = ReturnKind::Word(WordKind::Unsigned(Width::Bits8));
     if !experiment(kind, 2) {
         return 1;
@@ -192,7 +192,7 @@ pub fn check_windows() -> u64 eff [Ffi[BenchImage], Ffi[StdProcess]] {
     0
 }
 
-pub fn main() -> u64 eff [Ffi[BenchImage], Ffi[StdProcess]] {
+pub fn main() -> u64 eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[PerfSys]] {
     let kernels = check_kernels();
     if kernels != 0 {
         return kernels;
@@ -245,7 +245,7 @@ fn compiled_scalar_entries_load_through_the_bench_kernel() {
 
     let kernel = root.join("packages/vesper-bench-kernel");
     let timing = kernel.join("timing");
-    let runner = root.join("packages/vesper-tool-bench");
+    let runner = root.join("packages/vesper-tool-bench-kit");
     fs::write(
         dir.join("Loom.toml"),
         format!(
@@ -256,7 +256,7 @@ edition = "2026"
 
 [dependencies]
 "@vesper/bench-time" = {{ version = "^0.1", path = {timing:?} }}
-"@vesper/tool-bench" = {{ version = "^0.1", path = {runner:?} }}
+"@vesper/tool-bench-kit" = {{ version = "^0.1", path = {runner:?} }}
 "@vesper/bench-kernel" = {{ version = "^0.1", path = {kernel:?} }}
 "#
         ),
