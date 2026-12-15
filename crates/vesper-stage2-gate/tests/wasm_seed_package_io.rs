@@ -9922,17 +9922,17 @@ fn stage2_parser_restores_depth_across_expression_entries() {
     const STEM: &str = "expression-depth";
     const PROBE: &str = r#"
 use @vesper/front::parse::{hard_depth, parse_tokens, parse_surface_tokens};
-use @vesper/front::diag::{diags_new};
+use @vesper/front::diag::{diags_new, limit_message, limit_message_observed};
 use @vesper/front::lex::{lex, max_diagnostics};
 use @vesper/front::util::{byte, u8_at, w32};
 
 const LIMIT_CODE: u8 = 3;
+const DEPTH_KIND: u64 = 3;
 
 fn bounded(in src: Slice[u8], surface: bool) -> bool {
     let mut reached = false;
     let diagnostic_cap = max_diagnostics();
     let probe_depths: u64 = 32;
-    let depth_kind: u64 = 3;
     for depth in 0..probe_depths {
         let mut d = diags_new();
         let t = lex(in src, inout d);
@@ -9945,7 +9945,7 @@ fn bounded(in src: Slice[u8], surface: bool) -> bool {
             return false;
         }
         if p.halted {
-            if reached || p.halt_kind != depth_kind || p.d.code.len() != 1
+            if reached || p.halt_kind != DEPTH_KIND || p.d.code.len() != 1
                 || u8_at(in p.d.code, 0) != LIMIT_CODE {
                 return false;
             }
@@ -9959,9 +9959,41 @@ fn bounded(in src: Slice[u8], surface: bool) -> bool {
     reached
 }
 
+fn message_bytes(in actual: ChunkSeq[u8], in expected: Str) -> bool {
+    let bytes = expected.as_bytes();
+    if actual.len() != bytes.len() { return false; }
+    for i in 0..bytes.len() {
+        if u8_at(in actual, i) != byte(in bytes, i) { return false; }
+    }
+    true
+}
+
+fn limit_messages() -> bool {
+    let mut m = ChunkSeq::new[u8]();
+    let max: u64 = 18446744073709551615;
+    let source_bytes: u64 = 0;
+    let tokens: u64 = 1;
+    let configuration: u64 = 4;
+    limit_message_observed(inout m, source_bytes, 9, 10, 0);
+    if !message_bytes(in m, in "SourceBytes limit 9; observed 10; retained 0 bytes") { return false; }
+    m.clear();
+    limit_message_observed(inout m, tokens, max, 101, 99);
+    if !message_bytes(in m, in "Tokens limit 18446744073709551615; observed 101; retained 99 bytes") {
+        return false;
+    }
+    m.clear();
+    limit_message(inout m, DEPTH_KIND, max, 1);
+    if !message_bytes(in m, in "Depth limit 18446744073709551615; observed 0; retained 1 bytes") {
+        return false;
+    }
+    m.clear();
+    m.extend(in "prefix: ".as_bytes());
+    limit_message_observed(inout m, configuration, 10, 11, 100);
+    message_bytes(in m, in "prefix: Configuration limit 10; observed 11; retained 100 bytes")
+}
+
 fn cast_error(cap: u64) -> bool {
     let src = "fn f() { x as% /*é*/ Bad }".as_bytes();
-    let message = "expected a numeric cast target type".as_bytes();
     let cast_start: u64 = 22;
     let cast_end: u64 = 25;
     let syntax_code: u8 = 2;
@@ -9975,16 +10007,11 @@ fn cast_error(cap: u64) -> bool {
     }
     if cap == 0 {
         return p.halted && p.halt_kind == diag_kind && u8_at(in p.d.code, 0) == LIMIT_CODE
-            && w32(in p.d.end, 0) == cast_start;
+            && w32(in p.d.end, 0) == cast_start
+            && message_bytes(in p.d.text, in "Diagnostics limit 0; observed 1; retained 27 bytes");
     }
-    if p.halted || u8_at(in p.d.code, 0) != syntax_code
-        || w32(in p.d.end, 0) != cast_end || p.d.text.len() != message.len() {
-        return false;
-    }
-    for i in 0..message.len() {
-        if u8_at(in p.d.text, i) != byte(in message, i) { return false; }
-    }
-    true
+    !p.halted && u8_at(in p.d.code, 0) == syntax_code && w32(in p.d.end, 0) == cast_end
+        && message_bytes(in p.d.text, in "expected a numeric cast target type")
 }
 
 pub fn main() -> u64 {
@@ -9992,7 +10019,7 @@ pub fn main() -> u64 {
     let nested = "fn f() { match value { Some(x) => outer[Box[T]](x), None => 0 } }".as_bytes();
     let mixed = "fn f() { x[?i] = y :> u64 +% z as% u8; p.count +%= a ?? b ?? c }".as_bytes();
     let unary = "fn f() { !x == !y; -1 +% -x +% ~y +% *z }".as_bytes();
-    if cast_error(0) && cast_error(1) && cast_error(max_diagnostics())
+    if limit_messages() && cast_error(0) && cast_error(1) && cast_error(max_diagnostics())
         && bounded(in unary, false) && bounded(in unary, true)
         && bounded(in mixed, false) && bounded(in mixed, true)
         && bounded(in op, false) && bounded(in op, true)

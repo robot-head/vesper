@@ -306,6 +306,7 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/LookupTermination.lean",
         "packages/vesper-egraph/proofs/LookupPrefix.lean",
         "packages/vesper-egraph/proofs/LookupError.lean",
+        "packages/vesper-egraph/proofs/LookupLimit.lean",
         "packages/vesper-egraph/proofs/LookupProgress.lean",
         "packages/vesper-egraph/proofs/LookupBinary.lean",
         "packages/vesper-egraph/proofs/LookupClause.lean",
@@ -2635,6 +2636,33 @@ _LEX_PREFLIGHT = "lex_preflight"
 _LEX_BOUNDED = "bounded_tokens"
 _LEX_CALLBACK = "lex_tokens"
 _MESSAGE_CALLBACK = "limit_message_observed"
+
+_DECIMAL_ENTRY = "push_decimal"
+_MESSAGE_ENTRY = "print_" + _MESSAGE_CALLBACK
+_MESSAGE_ENTRIES = {"Decimal": _DECIMAL_ENTRY, "Message": _MESSAGE_ENTRY}
+_MESSAGE_REGIONS = [
+    ("Decimal", "Decimal", [
+        ("Decimal3", ""), ("Decimal2", "Decimal3"), ("Decimal1", "Decimal Decimal3"),
+        ("Decimal0", "Decimal1 Decimal2"), ("Decimal", "Decimal0"),
+    ]),
+    ("Message", "Decimal", [
+        ("Message3", "Decimal Decimal Decimal"), ("Message1", "Message3"), ("Message6", "Message3"),
+        ("Message4", "Message6"), ("Message9", "Message6"), ("Message7", "Message9"),
+        ("Message12", "Message9"), ("Message10", "Message12"), ("Message11", "Message12"),
+        ("Message8", "Message10 Message11"), ("Message5", "Message7 Message8"),
+        ("Message2", "Message4 Message5"), ("Message0", "Message1 Message2"), ("Message", "Message0"),
+    ]),
+]
+
+def _limit_message_parts(diag, util):
+    # Name the implementation separately from the imported callback. Avoid
+    # shadowing the fuel companion's monad parameter with buffer name m.
+    body = _cursor_function(diag, "pub fn " + _MESSAGE_CALLBACK + "(")
+    body = _arena_bind(body, _MESSAGE_CALLBACK + "(", _MESSAGE_ENTRY + "(")
+    body = _arena_bind(body, "inout m:", "inout buffer:")
+    body = body.replace("inout m,", "inout buffer,").replace("m.extend(", "buffer.extend(")
+    return [_cursor_function(util, "pub fn " + _DECIMAL_ENTRY + "("), body]
+
 _LEX_RAW = ["lex", "lex_raw"]
 _LEX_LIMITED = ["lex_with_limits", "lex_spec_with_limits", "lex_sugar_with_limits", "lex_sugar_raw_with_limits", _LEX_BOUNDED]
 _LEX_CONSTANTS = ["max_diagnostics", "hard_source_bytes", "hard_diagnostics"]
@@ -2760,8 +2788,8 @@ _BINARY_REGIONS = [
         ("M57", "M55"), ("M58", "M57"), ("M60", "Z M56"), ("M59", "M60"), ("M56", "M58 M59"),
     ]),
 ]
-_ALL_INDEX_REGIONS = _INDEX_REGIONS + _FOLD_REGIONS + _TOKEN_REGIONS + _WORD_REGIONS + _CURSOR_REGIONS + _LOWER_REGIONS + _BINARY_REGIONS
-_ALL_INDEX_ENTRIES = _INDEX_ENTRIES | {"D": _FOLD_ENTRY, "T": _TOKEN_REG, "R": "word_slow", "W": "word_at", "B": "shebang_offset"} | _CURSOR_ENTRIES | _LOWER_ENTRIES | {"M": _BINARY_ENTRY}
+_ALL_INDEX_REGIONS = _INDEX_REGIONS + _FOLD_REGIONS + _TOKEN_REGIONS + _WORD_REGIONS + _CURSOR_REGIONS + _LOWER_REGIONS + _BINARY_REGIONS + _MESSAGE_REGIONS
+_ALL_INDEX_ENTRIES = _INDEX_ENTRIES | {"D": _FOLD_ENTRY, "T": _TOKEN_REG, "R": "word_slow", "W": "word_at", "B": "shebang_offset"} | _CURSOR_ENTRIES | _LOWER_ENTRIES | {"M": _BINARY_ENTRY} | _MESSAGE_ENTRIES
 
 def _lookup_label(key):
     name = key.rstrip(_DIGITS)
@@ -3005,6 +3033,7 @@ def _cursor_parts(ctx, root, front, lex, kinds, lower, util):
     ])
     parts.extend(_lex_entries(lex, diag))
     parts.extend(_depth_parts(front, parse, diag))
+    parts.extend(_limit_message_parts(diag, util))
     parts.extend(_infix_parts(parse, words, diag))
     for before, after in [
         ("lex_tokens(in b,", "lex_tokens(in b[1..],"),
@@ -3068,12 +3097,15 @@ def _lookup_input(ctx, root, artifacts):
 
 def _lookup_proof_report(report, executable):
     totals = _FOLD_TOTAL + _TOKEN_TOTAL + _LEX_TOTAL + _BRACKET_TOTAL + _CURSOR_TOTAL + _LOWER_TOTAL + _BINARY_TOTAL + [_LOOKUP_RANGE, "empty_slots"]
-    direct = [_ALL_INDEX_ENTRIES[key] for key in ["L", "I", "J", "K", "N", "F", "T", "B", "U", "Z", "E", "c", "e", "a", "b", "h"] + _CALL_FORWARD.keys() + ["ErrOpen", "Error"]]
+    # The decimal recursion and formatter have whole-function fuel definitions.
+    direct_keys = ["L", "I", "J", "K", "N", "F", "T", "B", "U", "Z", "E", "c", "e", "a", "b", "h"]
+    direct_keys += _CALL_FORWARD.keys() + ["ErrOpen", "Error"] + _MESSAGE_ENTRIES.keys()
+    direct = [_ALL_INDEX_ENTRIES[key] for key in direct_keys]
     return _string_proof_report(report, executable, _LOOKUP_LOOPS, _ALL_INDEX_ENTRIES.values(), totals, direct)
 
 def _string_proof_report(report, executable, omitted_names, entries, totals, direct):
-    # Straight-line callers of loops have one whole-function companion.
-    # Recursive loops have companions for all their constituent blocks.
+    # Structured control flow may have one whole-function companion.
+    # Explicit loop CFGs have companions for all their constituent blocks.
     code, found, rest = report.partition(_REPORT_PROOF)
     _require(found and code == executable, "Executable differs from report")
     proof, found, rest = rest.partition(_REPORT_OMITTED)
@@ -3759,6 +3791,8 @@ def _lookup_module(executable, report):
         payload.replace(_PARSER_INFIX + _ARENA_FUEL, "other"),
         executable.replace("(«" + _lookup_label("Diag5") + "» ", "(«other» "),
         payload.replace(_DIAG_ENTRIES["Error"] + _ARENA_FUEL, "other"),
+        executable.replace("(«" + _lookup_label("Decimal1") + "» ", "(«other» "),
+        payload.replace(_MESSAGE_ENTRY + _ARENA_FUEL, "other"),
         payload.replace(_CALL_ENTRIES["w"] + _ARENA_FUEL, "other"),
         payload.replace(_CALL_ENTRIES["y"] + _ARENA_FUEL, "other"),
         payload.replace("invoke_" + _LEX_CALLBACK + ": total", "invoke_" + _LEX_CALLBACK + ": partial"),
@@ -9490,6 +9524,47 @@ _LOOKUP_DEPS = {
         _INTER + "binary_inner_total", _INTER + "error_handler", _INTER + "error_bound", _INTER + "error_room",
         _INTER + "ErrorHandler", _INTER + "CoreBinaryResult", _INTER + "CoreBinaryRuns",
         _LOOKUP_EMITTED + _lookup_label("z") + _ARENA_FUEL,
+    ],
+    _INTER + "decimal_step": [_INTER + "digit", _INTER + "radix", _INTER + "asciiZero"],
+    _INTER + "decimal_bound": [_INTER + "decimalBudget", _INTER + "radix"],
+    _INTER + "decimal_exact": [
+        _INTER + "decimal_step", _INTER + "decimalLoop", _OPEN_LOOKUP + "Decimal",
+        _LOOKUP_EMITTED + _lookup_label("Decimal") + _ARENA_FUEL, _INTER + "decimal", _INTER + "digit",
+    ],
+    _INTER + "decimal_ready": [
+        _INTER + "decimal_bound", _INTER + "decimal_exact", _INTER + "decimalBudget", _INTER + "decimalLoop",
+        _LOOKUP_EMITTED + _lookup_label("Decimal") + _ARENA_FUEL,
+    ],
+    _INTER + "render_exact": [
+        _INTER + "decimal_ready", _INTER + "renderedLimit", _INTER + "limitName", _OPEN_LOOKUP + "Message",
+        _LOOKUP_EMITTED + _lookup_label("Message") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("Decimal") + _ARENA_FUEL, _INTER + "decimalLoop",
+    ],
+    _INTER + "render_handler": [
+        _INTER + "render_exact", _INTER + "LimitRenderer", _INTER + "limitHandler", _INTER + "decimalBudget",
+    ],
+    _INTER + "parser_limit": [
+        _INTER + "parserMessage", _LOOKUP_EMITTED + "limit_message", _INTER + "limitHandler",
+        _INTER + "renderedLimit",
+    ],
+    _INTER + "lexer_limit": [
+        _INTER + "emitted_preflight", _LOOKUP_EMITTED + "lex_preflight", _INTER + "firstFailure",
+        _INTER + "limitHandler", _INTER + "renderedLimit",
+    ],
+    _INTER + "digit_code": [_INTER + "digit", _INTER + "radix", _INTER + "asciiZero"],
+    _INTER + "decimal_read": [
+        _INTER + "digit_code", _INTER + "readDigit", _INTER + "decimal", _INTER + "radix", _INTER + "asciiZero",
+    ],
+    _INTER + "emitted_diagnostic": [
+        _INTER + "parser_limit", _INTER + "drain_frame", _INTER + "Exhausted", _INTER + "RetainedDiagnostics",
+        _LOOKUP_EMITTED + "diag_push", _LOOKUP_EMITTED + "parse_cur_start", _INTER + "limitHandler",
+        _INTER + "renderedLimit",
+    ],
+    _INTER + "binary_diagnostics": [
+        _INTER + "binary_with_errors", _INTER + "render_handler", _INTER + "LimitRenderer", _INTER + "ErrorHandler",
+        _INTER + "CoreBinaryResult", _INTER + "CoreBinaryRuns", _LOOKUP_EMITTED + _lookup_label("z") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("Message") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("Decimal") + _ARENA_FUEL,
     ],
     _INTER + "bracket_stream": [
         _INTER + "significant_index", _INTER + "to_operator", _INTER + "trace_index", _INTER + "trace_bump",
