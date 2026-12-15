@@ -145,4 +145,87 @@ theorem stage_checked (nodes : Array ExprNode) (values : Array Lit) (h : ArenaNo
       rw [fresh_node _ _ _ 3 (by omega) (by rfl)]
       exact ⟨callTyped, rfl, rfl, rfl, rfl⟩
 
+theorem stage_tail (nodes : Array ExprNode) (values : Array Lit) (h : ArenaNode)
+    (tag : UInt8) (b : ArenaBump) (absent : UInt32) (n : nodes.size + 5 ≤ absent.toNat) :
+    let block := node_at nodes h.d
+    let ((_, body), es, _) := stage nodes values h tag b
+    let finalBlock := node_at es body
+    finalBlock = {block with b := indexWord (nodes.size + 3)} ∧ finalBlock.b ≠ absent := by
+  have lim := absent.toNat_lt
+  rw [stage_exact]
+  dsimp only
+  rw [staged_exact]
+  dsimp only
+  rw [fresh_node _ _ _ 4 (by omega) (by rfl)]
+  refine ⟨rfl, ?_⟩
+  dsimp only
+  intro eq
+  have bad := indexWord_exact (nodes.size + 3) (by omega)
+  rw [eq] at bad
+  omega
+
+theorem commit_ready (nodes : Array ExprNode) (h : ArenaNode)
+    (id state body : UInt32) (r : ArenaRequest) (b : ArenaBump)
+    (present : id.toNat < nodes.size)
+    (handler : r.handler = id.toUInt64) (token : r.token = h.b.toUInt64)
+    (byte : r.alignment = 1) (ok : check_arena_bump r b = true) :
+    (commit nodes h id state body r b b.address b.next).1 = true := by
+  have accepted := (install_exact r b b.address b.next).mpr
+    ⟨byte, (check_exact r b).mp ok, rfl, rfl⟩
+  change (arena_commit nodes expression h id state body r b b.address b.next).1 = true
+  rw [commit_exact, ite_eq_left ⟨handler, token, accepted, present⟩]
+
+open HandlerGrades in
+theorem typed_install (nodes : Array ExprNode) (values : Array Lit)
+    (len : LengthAt) (entry argument : EntryAt) (ty : TypeAt) (tags : ArenaSyntax)
+    (offsets : Array UInt64) (text : Array UInt8) (count : UInt64)
+    (id : UInt32) (unary litTag : UInt8) (cursor limit bytes : UInt64) (b : ArenaBump)
+    (k : Nat → Program)
+    (n : nodes.size + 5 ≤ tags.absent.toNat) (l : values.size + 2 ≤ tags.absent.toNat)
+    (present : id.toNat < nodes.size)
+    (call : (arena_call (node_at nodes) len entry argument ty tags id).2 = true)
+    (read : arena_checked_word (node_at nodes) (value_at values) ty tags offsets text count
+      (node_at nodes id).c unary litTag = some cursor) :
+    let selected := (arena_call (node_at nodes) len entry argument ty tags id).1
+    let r := arena_request id selected cursor limit bytes
+    let h := node_at nodes id
+    let ((state, body), es, vs) := stage nodes values h tags.integer_kind b
+    let word := fun i => arena_checked_word (node_at es) (value_at vs) ty tags
+      offsets text count i unary litTag
+    let block := node_at es body
+    let result := commit es h id state body r b b.address b.next
+    let handler := arena r.limit.toNat
+    check_arena_bump r b = true →
+      block.kind = tags.block_kind ∧ len block.a = 0 ∧ block.d = tags.absent ∧
+      block.b ≠ tags.absent ∧ word block.b = some b.address ∧ word state = some b.next ∧
+      result.1 = true ∧ node_at result.2 id = {h with c := state, d := body} ∧
+      (∀ j, j ≠ id → node_at result.2 j = node_at es j) ∧
+      viaPrelude handler (dispatch r k) (finish handler) r.cursor.toNat =
+        charge r.bytes.toNat (viaPrelude handler (k b.address.toNat) (finish handler) b.next.toNat) := by
+  dsimp only
+  intro ok
+  obtain ⟨shape, selected⟩ := (call_exact ..).mp call
+  obtain ⟨_, blockKind, empty, noTail, _, _, _, _, _, _, callTy, _⟩ := shape
+  have lim := tags.absent.toNat_lt
+  have words := stage_checked nodes values (node_at nodes id) b ty tags offsets text count
+    unary litTag cursor (by omega) (by omega) read callTy
+  have tail := stage_tail nodes values (node_at nodes id) tags.integer_kind b tags.absent n
+  have grows (h : ArenaNode) :
+      nodes.size ≤ (stage nodes values h tags.integer_kind b).2.1.size := by
+    rw [stage_exact]
+    rw [staged_exact]
+    simp
+  refine ⟨?_, ?_, ?_, tail.2, words.2, words.1, ?_⟩
+  · exact (congrArg ArenaNode.kind tail.1).trans blockKind
+  · exact (congrArg (fun x : ArenaNode => len x.a) tail.1).trans empty
+  · exact (congrArg ArenaNode.d tail.1).trans noTail
+  · have ready := commit_ready (stage nodes values (node_at nodes id) tags.integer_kind b).2.1
+      (node_at nodes id) id
+      (stage nodes values (node_at nodes id) tags.integer_kind b).1.1
+      (stage nodes values (node_at nodes id) tags.integer_kind b).1.2 _ b
+      (Nat.lt_of_lt_of_le present (grows (node_at nodes id))) (by rw [request_exact])
+      (by rw [request_exact, selected]; rfl) (by rw [request_exact]) ok
+    have changed := commit_typed _ _ _ _ _ _ _ _ _ ready
+    exact ⟨ready, changed.1, changed.2.1, installed_work _ _ _ _ changed.2.2 k⟩
+
 end Vesper.ArenaCorrespondence

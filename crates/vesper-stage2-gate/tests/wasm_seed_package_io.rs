@@ -138,8 +138,7 @@ pub fn main() -> u64 {
 #[test]
 fn tail_arena_span_lookup_preserves_duplicate_selection_and_boundaries() {
     const PROBE: &str = r#"
-use @vesper/optimize::input::{TypeRow, type_code};
-use @vesper/egraph::arena::{SpanKey, span_code};
+use @vesper/optimize::input::{TypeRow, type_code, span_code};
 
 pub fn main() -> u64 {
     let mut rows = ChunkSeq::new[TypeRow]();
@@ -156,24 +155,24 @@ pub fn main() -> u64 {
     { return 2; }
     let max: u64 = 18446744073709551615;
     let last = span_code(
-        in |i| Some(SpanKey { start: if i == max -% 1 { 1 } else { 0 }, end: 1, code: 42 }),
-        max, 1, 1
+        in |in _rows, i| Some(TypeRow { start: if i == max -% 1 { 1 } else { 0 }, end: 1, code: 42 }),
+        in rows, max, 1, 1
     );
     let first = span_code(
-        in |i| Some(SpanKey { start: if i == 0 { 0 } else { 1 }, end: 1, code: 42 }),
-        max, 0, 1
+        in |in _rows, i| Some(TypeRow { start: if i == 0 { 0 } else { 1 }, end: 1, code: 42 }),
+        in rows, max, 0, 1
     );
     if last != 42 || first != 42 { return 3; }
-    let hole = span_code(in |i| if i == 1 { None } else {
-        Some(SpanKey { start: 0, end: 1, code: 42 })
-    }, 2, 0, 1);
+    let hole = span_code(in |in _rows, i| if i == 1 { None } else {
+        Some(TypeRow { start: 0, end: 1, code: 42 })
+    }, in rows, 2, 0, 1);
     if hole != 0 { return 4; }
     0
 }
 "#;
     with_large_stack(|| {
         let stem = "tail-arena-spans";
-        let component = build(stem, &manifest(stem, &[], &["egraph", "optimize"]), PROBE).unwrap();
+        let component = build(stem, &manifest(stem, &[], &["optimize"]), PROBE).unwrap();
         assert_eq!(run(&component, &Ctx::default()).unwrap(), 0);
     });
 }
@@ -183,6 +182,7 @@ fn tail_arena_witness_checks_the_extracted_bump() {
     const PROBE: &str = r#"
 use @vesper/egraph::arena::{
     ArenaRequest, ArenaBump, ArenaPattern, ArenaNode, ArenaLiteral, ArenaSyntax, BYTE_ALIGNMENT,
+    CAPABILITY, STATE, WORK, ADDRESS, BUMP, decode_arena,
     arena_space, arena_stage, arena_rollback, arena_commit,
     ArenaList, ArenaArgument, ArenaBinder, arena_length, arena_entry, arena_argument, arena_binding,
     ArenaEffect, ArenaDecl, ArenaOp, arena_operators, arena_handler, arena_signature, arena_declaration,
@@ -223,6 +223,76 @@ fn resolution(decl: ArenaDecl, seen: bool, operation: u32, input: u32, result: u
         Some(next) => next,
         None => false,
     }
+}
+
+fn decoded(
+    in r: ArenaRequest, in ops: ChunkSeq[u32], in data: ChunkSeq[i64],
+    in lhs: ChunkSeq[u32], in rhs: ChunkSeq[u32]
+) -> bool {
+    match decode_arena(in r, in ops, in data, in lhs, in rhs) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn plan_probe() -> bool {
+    let mut ops = ChunkSeq::new[u32]();
+    let mut data = ChunkSeq::new[i64]();
+    let mut lhs = ChunkSeq::new[u32]();
+    let mut rhs = ChunkSeq::new[u32]();
+    let r = ArenaRequest {
+        handler: 0, token: 9223372036854775808, cursor: 5, limit: 11, alignment: 4, bytes: 3
+    };
+    if decoded(in r, in ops, in data, in lhs, in rhs) { return false; }
+    // Actual extractor postorder. High-bit tokens use signed storage.
+    ops.push(WORK);
+    ops.push(ADDRESS);
+    ops.push(CAPABILITY);
+    ops.push(STATE);
+    ops.push(BUMP);
+    data.push(6);
+    data.push(8);
+    data.push(0);
+    data.push(wrapping_i64(r.token));
+    data.push(11);
+    lhs.push(0);
+    lhs.push(0);
+    lhs.push(0);
+    lhs.push(2);
+    lhs.push(3);
+    rhs.push(0);
+    rhs.push(0);
+    rhs.push(0);
+    rhs.push(0);
+    rhs.push(1);
+    match decode_arena(in r, in ops, in data, in lhs, in rhs) {
+        Some(b) => {
+            if b.token != r.token || b.address != 8 || b.next != 11 || b.work != 6 {
+                return false;
+            }
+        },
+        None => return false,
+    }
+    for i in 0..ops.len() {
+        let old = ops.try_get(i).unwrap_or(0);
+        ops.try_set(i, 99);
+        if decoded(in r, in ops, in data, in lhs, in rhs) { return false; }
+        ops.try_set(i, old);
+        let word = data.try_get(i).unwrap_or(0);
+        data.try_set(i, 1);
+        if decoded(in r, in ops, in data, in lhs, in rhs) { return false; }
+        data.try_set(i, word);
+    }
+    // An invalid index must never synthesize a zero-valued capability.
+    lhs.try_set(3, 4294967295);
+    if decoded(in r, in ops, in data, in lhs, in rhs) { return false; }
+    lhs.try_set(3, 2);
+    rhs.try_set(4, 4);
+    if decoded(in r, in ops, in data, in lhs, in rhs) { return false; }
+    rhs.try_set(4, 1);
+    if !decoded(in r, in ops, in data, in lhs, in rhs) { return false; }
+    rhs.truncate(4);
+    !decoded(in r, in ops, in data, in lhs, in rhs)
 }
 
 fn update_probe() -> bool {
@@ -477,7 +547,7 @@ fn case(cursor: u64, limit: u64, alignment: u64, bytes: u64, accept: bool, addre
 
 pub fn main() -> u64 {
     let last: u64 = 18446744073709551615;
-    if bindings() && handler_probe() && operator_probe() && list_probe() && scan_probe() && update_probe()
+    if bindings() && handler_probe() && operator_probe() && list_probe() && scan_probe() && update_probe() && plan_probe()
         && word_probe(false, 0, 3, 1)
         && !word_probe(true, 0, 3, 1)
         && !word_probe(false, 1, 3, 1)
@@ -8405,6 +8475,65 @@ pub fn main() -> u64 { 42 }
 }
 
 const MODE_MISMATCH: &str = "E1596";
+
+#[test]
+fn stage2_modal_generic_results_preserve_all_sources() {
+    const STEM: &str = "modal-generic-result";
+    const FIRST: &str = r#"
+fn choose[T: mod copy](x: T, y: T) -> T { x }
+fn permit(n: u64 @ portable) -> u64 { n }
+fn call(x: u64 @ pinned) -> u64 { permit(choose[u64](x, 1)) }
+pub fn main() -> u64 { call(42) }
+"#;
+    const UNRELATED: &str = r#"
+fn choose[T: mod copy, U: mod copy](x: T, y: U) -> U { y }
+fn permit(n: u64 @ portable) -> u64 { n }
+fn call(x: u64 @ pinned) -> u64 { permit(choose[u64, u64](x, 42)) }
+pub fn main() -> u64 { call(1) }
+"#;
+    const COMMON: &str = r#"
+fn choose[T: mod copy](x: T, y: T) -> T { x }
+fn permit(n: u64 @ portable) -> u64 { n }
+fn broad(n: u64 @ pinned) -> u64 { 0 }
+fn call(x: u64 @ pinned) -> u64 {
+    let f = choose[copy fn(u64) -> u64](permit, broad);
+    f(42)
+}
+pub fn main() -> u64 { call(42) }
+"#;
+    with_large_stack(|| {
+        let plain = FIRST.replace("@ pinned", "@ portable");
+        let nominal = format!("copy + pinned struct T {{ n: u64 }}\n{plain}");
+        let bounded = nominal.replace("T: mod copy", "T: mod copy + portable");
+        let lifo = format!("linear + lifo struct T {{ id: u64 }}\n{plain}");
+        let inferred = COMMON.replace("[copy fn(u64) -> u64]", "");
+        let alias = format!(
+            "type Callback = copy fn(u64) -> u64;\n{}",
+            COMMON.replace("[copy fn(u64) -> u64]", "[Callback]")
+        );
+        for src in [
+            FIRST.to_owned(),
+            FIRST.replace("{ x }", "{ y }").replace("(x, 1)", "(1, x)"),
+            FIRST
+                .replace("pinned", "contended")
+                .replace("portable", "uncontended"),
+            plain.replace("-> T { x }", "-> T @ pinned { x }"),
+            plain.replace("choose[u64]", "choose[u64 @ pinned]"),
+            COMMON.replace("f(42)", "f(x)"),
+            inferred.replace("f(42)", "f(x)"),
+            COMMON.replace("fn(u64)", "fn(u64 @ pinned)"),
+        ] {
+            let error = build(STEM, &manifest(STEM, &[], &[]), &src).unwrap_err();
+            assert!(error.contains(MODE_MISMATCH), "{src}: {error}");
+        }
+        for src in [
+            UNRELATED, &plain, COMMON, &inferred, &alias, &nominal, &bounded, &lifo,
+        ] {
+            let component = build_std(STEM, &[], src);
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK, "{src}");
+        }
+    });
+}
 
 #[test]
 fn stage2_modal_lexical_and_signature_crossings() {

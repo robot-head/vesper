@@ -20,6 +20,78 @@ pub copy struct ArenaBump {
     work: u64
 }
 
+// The extractor stores children before parents. Check both edges of
+// the root and both unary edges before trusting any data, even when
+// a missing row's zero fallback would match the capability.
+pub const CAPABILITY: u32 = 0;
+pub const STATE: u32 = 1;
+pub const WORK: u32 = 6;
+pub const ADDRESS: u32 = 7;
+pub const BUMP: u32 = 8;
+
+pub copy struct ArenaTerm {
+    op: u32,
+    value: u64,
+    left: u64,
+    right: u64
+}
+
+fn arena_term(
+    in ops: ChunkSeq[u32],
+    in data: ChunkSeq[i64],
+    in left: ChunkSeq[u32],
+    in right: ChunkSeq[u32],
+    i: u64
+) -> ArenaTerm {
+    ArenaTerm {
+        op: ops.try_get(i).unwrap_or(0),
+        value: wrapping_u64(data.try_get(i).unwrap_or(0)),
+        left: widen_u64(left.try_get(i).unwrap_or(0)),
+        right: widen_u64(right.try_get(i).unwrap_or(0))
+    }
+}
+
+pub fn decode_arena(
+    in request: ArenaRequest,
+    in ops: ChunkSeq[u32],
+    in data: ChunkSeq[i64],
+    in left: ChunkSeq[u32],
+    in right: ChunkSeq[u32]
+) -> Option[ArenaBump] {
+    let n = ops.len();
+    if n == 0 || data.len() != n || left.len() != n || right.len() != n {
+        return None;
+    }
+    let root = n -% 1;
+    let result = arena_term(in ops, in data, in left, in right, root);
+    if result.op != BUMP || result.left >= root || result.right >= root {
+        return None;
+    }
+    let input = arena_term(in ops, in data, in left, in right, result.left);
+    let address = arena_term(in ops, in data, in left, in right, result.right);
+    if input.op != STATE
+        || address.op != ADDRESS
+        || input.left >= result.left
+        || address.left >= result.right
+    {
+        return None;
+    }
+    let handler = arena_term(in ops, in data, in left, in right, input.left);
+    let cost = arena_term(in ops, in data, in left, in right, address.left);
+    let bump = ArenaBump {
+        handler: handler.value,
+        token: input.value,
+        address: address.value,
+        next: result.value,
+        work: cost.value
+    };
+    if handler.op == CAPABILITY && cost.op == WORK && check_arena_bump(in request, in bump) {
+        Some(bump)
+    } else {
+        None
+    }
+}
+
 // Resolved symbols of the handler, call and clause, before any equality
 // tests. The AST reader checks the node shapes and supplies the interned
 // operator names separately from the actual operators at the three sites.
@@ -831,80 +903,6 @@ pub fn arena_checked_word(
     }
     let (bits, valid) = arena_word(in node, in literal, in type_at_span, in syntax, id);
     if valid { Some(bits) } else { None }
-}
-
-pub copy struct SpanKey {
-    start: u32,
-    end: u32,
-    code: u8
-}
-
-// The active half-open interval shrinks by at least half on every miss.
-// A hit records its code and closes the interval. A missing midpoint
-// terminates immediately, retaining the initial zero result.
-pub copy struct SearchInterval {
-    lower: u64,
-    upper: u64,
-    result: u8
-}
-
-// Even UInt64.max rows need at most one comparison per index bit.
-const SPAN_WIDTH_BITS: u64 = 64;
-
-fn search_step(
-    in get: fn(u64) -> Option[SpanKey],
-    start: u32,
-    end: u32,
-    window: SearchInterval
-) -> Option[SearchInterval] {
-    let lo = window.lower;
-    let hi = window.upper;
-    if lo >= hi {
-        Option::None
-    } else {
-        let mid = lo +% ((hi -% lo) >> 1);
-        match get(mid) {
-            Option::Some(row) => if row.start == start && row.end == end {
-                Some(SearchInterval { lower: mid, upper: mid, result: row.code })
-            } else if row.start < start || (row.start == start && row.end < end) {
-                Some(SearchInterval { lower: mid +% 1, upper: hi, result: 0 })
-            } else {
-                Some(SearchInterval { lower: lo, upper: mid, result: 0 })
-            },
-            Option::None => Option::None,
-        }
-    }
-}
-
-fn span_search(
-    in step: fn(SearchInterval) -> Option[SearchInterval],
-    remaining: u64,
-    window: SearchInterval
-) -> SearchInterval {
-    if remaining == 0 {
-        window
-    } else {
-        match step(window) {
-            Option::Some(next) => span_search(in step, remaining -% 1, next),
-            Option::None => window,
-        }
-    }
-}
-
-pub fn span_code(in get: fn(u64) -> Option[SpanKey], count: u64, start: u32, end: u32) -> u8 {
-    let initial = SearchInterval { lower: 0, upper: count, result: 0 };
-    span_search(in |w| search_step(in get, start, end, w), SPAN_WIDTH_BITS, initial).result
-}
-
-pub fn span_entry[T: mod copy](
-    in rows: ChunkSeq[T],
-    in project: fn(T) -> SpanKey,
-    i: u64
-) -> Option[SpanKey] {
-    match rows.try_get(i) {
-        Some(row) => Some(project(row)),
-        None => None,
-    }
 }
 
 // The operation runs at the supplied cursor. Even on rejection the linear
