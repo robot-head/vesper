@@ -356,32 +356,60 @@ fn has_ignis_magic(in data: Slice[u8]) -> bool {
     byte_at(in data, 7) == MAGIC_7
 }
 
-// Verify IGNIS01 bundle framing: magic + target_count * (1 reflection + entry_count code blobs) + no trailing bytes.
+pub copy struct BlobRange {
+    pub status: u64,
+    pub start: u64,
+    pub end: u64,
+}
+
+pub fn bundle_header(in data: Slice[u8]) -> u64 {
+    if has_ignis_magic(in data) {
+        MAGIC_LEN
+    } else {
+        0
+    }
+}
+
+// Decode one length prefix at a time. Reflection and entry errors must
+// surface before any error in a subsequent blob.
+pub fn bundle_blob(in data: Slice[u8], pos: u64) -> BlobRange {
+    let truncated = BlobRange { status: FRAME_TRUNCATED, start: 0, end: 0 };
+    if pos > data.len() || data.len() -% pos < WORD_BYTES {
+        return truncated;
+    }
+    let len = read_u32_le(in data, pos);
+    if len == 0 {
+        return BlobRange { status: FRAME_EMPTY, start: 0, end: 0 };
+    }
+    let start = pos +% WORD_BYTES;
+    if len > data.len() -% start {
+        return truncated;
+    }
+    BlobRange { status: FRAME_OK, start, end: start +% len }
+}
+
 pub fn check_bundle_framing(in data: Slice[u8], target_count: u64, entry_count: u64) -> u64 {
-    if !has_ignis_magic(in data) {
+    let mut pos = bundle_header(in data);
+    if pos == 0 {
         return FRAME_BAD_MAGIC;
     }
-    let total: u64 = data.len();
-    let mut pos: u64 = MAGIC_LEN;
-    let blobs_per_target: u64 = wrapping_add(1, entry_count);
-    let total_blobs: u64 = wrapping_mul(target_count, blobs_per_target);
-    let mut i: u64 = 0;
-    while i < total_blobs {
-        if wrapping_add(pos, WORD_BYTES) > total {
-            return FRAME_TRUNCATED;
+    let mut target: u64 = 0;
+    while target < target_count {
+        let mut entry: u64 = 0;
+        loop {
+            let part = bundle_blob(in data, pos);
+            if part.status != FRAME_OK {
+                return part.status;
+            }
+            pos = part.end;
+            if entry == entry_count {
+                break;
+            }
+            entry = entry +% 1;
         }
-        let len: u64 = read_u32_le(in data, pos);
-        pos = wrapping_add(pos, WORD_BYTES);
-        if len == 0 {
-            return FRAME_EMPTY;
-        }
-        if wrapping_add(pos, len) > total {
-            return FRAME_TRUNCATED;
-        }
-        pos = wrapping_add(pos, len);
-        i = wrapping_add(i, 1);
+        target = target +% 1;
     }
-    if pos != total {
+    if pos != data.len() {
         return FRAME_TRAILING;
     }
     FRAME_OK

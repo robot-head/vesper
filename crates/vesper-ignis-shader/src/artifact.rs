@@ -3,6 +3,7 @@ use serde_json::Value;
 #[cfg(any(test, not(vesper_port)))]
 use spirv::{ExecutionModel, Op};
 
+#[cfg(any(test, not(vesper_port)))]
 const MAGIC: &[u8] = b"IGNIS01\0";
 #[cfg(any(test, not(vesper_port)))]
 const VERSION_1_6: u32 = 0x0001_0600;
@@ -120,6 +121,10 @@ fn check_spirv(bytes: &[u8], entry: &str) -> Result<&'static str, Error> {
     found.ok_or(Error::Artifact("missing SPIR-V entry"))
 }
 
+#[cfg(vesper_port)]
+use crate::port::blob;
+
+#[cfg(not(vesper_port))]
 fn blob<'a>(data: &mut &'a [u8]) -> Result<&'a [u8], Error> {
     let error = || Error::Artifact("truncated Slang artifact");
     let (size, rest) = data.split_first_chunk().ok_or_else(error)?;
@@ -146,7 +151,8 @@ impl Bundle {
             Targets::Portable => &[Target::Spirv, Target::Hlsl, Target::Metal],
         };
         #[cfg(vesper_port)]
-        crate::port::check_bundle_framing(data, targets.len(), entries.len())?;
+        let mut data = crate::port::bundle_body(data)?;
+        #[cfg(not(vesper_port))]
         let mut data = data
             .strip_prefix(MAGIC)
             .ok_or(Error::Artifact("unknown Slang protocol"))?;
@@ -316,6 +322,43 @@ mod tests {
     }
 
     #[test]
+    fn blob_lengths_preserve_payload_and_cursor_on_error() {
+        for available in 0..=64 {
+            let payload: Vec<_> = (0..available).map(|i| (i * 37) as u8).collect();
+            for length in (0u32..=65).chain([u32::MAX]) {
+                let mut bytes = length.to_le_bytes().to_vec();
+                bytes.extend_from_slice(&payload);
+                let mut cursor = bytes.as_slice();
+                let result = blob(&mut cursor);
+                if length == 0 {
+                    assert!(matches!(
+                        result,
+                        Err(Error::Artifact("empty Slang artifact"))
+                    ));
+                } else if length as usize > available {
+                    assert!(matches!(
+                        result,
+                        Err(Error::Artifact("truncated Slang artifact"))
+                    ));
+                } else {
+                    assert_eq!(result.unwrap(), &payload[..length as usize]);
+                    assert_eq!(cursor, &payload[length as usize..]);
+                    continue;
+                }
+                assert_eq!(cursor, bytes);
+            }
+        }
+        for length in 0..size_of::<u32>() {
+            let mut cursor = &u32::MAX.to_le_bytes()[..length];
+            assert!(matches!(
+                blob(&mut cursor),
+                Err(Error::Artifact("truncated Slang artifact"))
+            ));
+            assert_eq!(cursor.len(), length);
+        }
+    }
+
+    #[test]
     fn malformed_blobs_are_rejected_without_a_guest() {
         let decode = |input: &[u8]| {
             Bundle::decode(
@@ -331,6 +374,14 @@ mod tests {
         let mut bad = MAGIC.to_vec();
         bad.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode(&bad).is_err());
+        // A malformed reflection precedes the missing code blob.
+        let mut malformed = MAGIC.to_vec();
+        malformed.extend_from_slice(&1u32.to_le_bytes());
+        malformed.push(b'{');
+        assert!(matches!(
+            decode(&malformed),
+            Err(Error::Artifact("invalid Slang reflection"))
+        ));
         let mut data = vec![spirv::MAGIC_NUMBER, VERSION_1_6, 0, 1, 0];
         for bad_instruction in [0, 1 << OPCODE_BITS, u32::MAX] {
             data.push(bad_instruction);
