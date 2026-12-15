@@ -336,15 +336,63 @@ def executeSave (wide : Bool) (locals : LocalValues) (code : List UInt8) :
   let (true, target, tail) ← decodeLocal next | none
   some (fun i => if i = target then value else locals i, tail)
 
-/-- Compose the emitters used by elem_addr and the following addr_value
-and set calls. Selection of this sequence and slot resolution in the
-enclosing instruction dispatcher are separate obligations. -/
+noncomputable def elementAddress (c : Code) (base index : UInt32) (stride : UInt64) :=
+  «open_Code::element_addr»
+    («open_$block_Code::element_addr_0» (fun state => localCode state false)) c base index stride
+
 noncomputable def saveAddress (c : Code) (base index target : UInt32) (byte : Bool) : Code :=
-  let ptr := (localCode c false base).2
-  let idx := (localCode ptr false index).2
-  let (count, bytes) := emit_element_address idx.bytes («Code::is_wide» idx) (element_stride byte)
-  let widened := («Code::addr_value» {idx with bytes := bytes, count := idx.count + count}).2
-  (localCode widened true target).2
+  («open_Code::save_element_addr»
+    («open_$block_Code::save_element_addr_0» elementAddress (fun state => localCode state true))
+    c base index (element_stride byte) target).2
+
+theorem save_sequence (c : Code) (base index target : UInt32) (byte : Bool) :
+    saveAddress c base index target byte =
+      let ptr := (localCode c false base).2
+      let idx := (localCode ptr false index).2
+      let (count, bytes) := emit_element_address idx.bytes («Code::is_wide» idx) (element_stride byte)
+      let widened := («Code::addr_value» {idx with bytes := bytes, count := idx.count + count}).2
+      (localCode widened true target).2 := by
+  rfl
+
+-- Two CFG blocks for a local, then the immediate encoder and the
+-- longest legal unsigned LEB128 encoding of a local number.
+def localBudget : Nat := 3 + (3 * maxLocalDigits + 4)
+
+private theorem local_ready (c : Code) (save : Bool) (i : UInt32) (n : Nat)
+    (enough : localBudget ≤ n) :
+    localFuel n c save i = some (localCode c save i) := by
+  obtain ⟨exactBytes, _⟩ := leb_exact (c.bytes.push (localOperand save)) i.toUInt64
+  have bound := exactBytes.2 (maxLocalDigits - 1) (by
+    have := i.toNat_lt
+    simp [lebRadix, lebPayloadBits, maxLocalDigits]
+    omega)
+  unfold localBudget maxLocalDigits at enough
+  unfold maxLocalDigits at bound
+  rw [show n = n - 3 + 3 by omega]
+  apply local_fuel
+  unfold lebCost
+  split <;> omega
+
+theorem element_fuel (c : Code) (base index : UInt32) (stride : UInt64) (n : Nat)
+    (enough : localBudget ≤ n) :
+    «Code::element_addr$fuel» (n+1) c base index stride =
+      some (elementAddress c base index stride) := by
+  have p := local_ready c false base n enough
+  have i := local_ready (localCode c false base).2 false index n enough
+  simp only [localFuel, Bool.false_eq_true, ↓reduceIte] at p i
+  simp only [«Code::element_addr$fuel», p, Option.bind_eq_bind, Option.bind_some, i]
+  rfl
+
+theorem save_fuel (c : Code) (base index target : UInt32) (byte : Bool) (n : Nat)
+    (enough : localBudget ≤ n) :
+    «Code::save_element_addr$fuel» (n+2) c base index (element_stride byte) target =
+      some ((), saveAddress c base index target byte) := by
+  let addr := (elementAddress c base index (element_stride byte)).2
+  have store := local_ready («Code::addr_value» addr).2 true target (n+1) (by omega)
+  simp only [localFuel, addr, ↓reduceIte] at store
+  simp only [«Code::save_element_addr$fuel», element_fuel c base index _ n enough,
+    Option.bind_eq_bind, Option.bind_some, store]
+  rfl
 
 def extension (wide : Bool) : List UInt8 := if wide then [] else [i64ExtendI32U]
 
@@ -391,7 +439,8 @@ theorem save_emission (c : Code) (base index target : UInt32) (byte : Bool) :
     exact (address_emission idx.bytes idx.wide byte).1
   have wide : before.wide = c.wide := same
   refine ⟨p ++ i ++ addressCode c.wide byte ++ extension c.wide ++ s, ?_, ?_⟩
-  · change (localCode widened true target).2.bytes.toList = _
+  · rw [save_sequence]
+    change (localCode widened true target).2.bytes.toList = _
     rw [dstBytes, show widened.bytes.toList = _ from extension_exact before,
       arithmetic, wide]
     change idx.bytes.toList = _ at idxBytes

@@ -2,6 +2,49 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 checked optimizer entry (#7802)
+
+**Owner review requested** for the evidence matrix and progress records.
+
+At `3ed21a0fb` the chapter and bootstrap checks passed with 850 and 704
+claims. The new optimizer entry checks the raw table and returns its rows
+to the rest of the optimizer. A failed validation leaves the AST unchanged.
+A successful visit uses a complete table with sorted spans. Lookup and
+proposal are still arguments to the extracted function.
+
+Lean 4.35.0 replayed the six new entry claims in isolation over 7,473
+declarations. All required dependencies were present, with no macro
+markers and only `propext`, `Classical.choice` and `Quot.sound`.
+The guest test adds a trailing word to a complete table from the checker
+and checks the unchanged handler and the returned row count. All 21 guest
+tests passed. The composed CLI SHA-256 was
+`9f21c10d2b7b65e086674c8af12db5074ebcbad04d9186f67b8f992f499cd9f0`.
+Formatting passed on 82 Vesper files. Stage 2 lint reported 2,059 inherited
+diagnostics including 76 partial reports. Handwritten Rust passed rustfmt,
+and Clippy passed with warnings denied. Rustfmt also reported differences
+on the generated binding outside `src/`. As documented in
+`docs/maintenance/porting-a-crate.md`, the build checks this file against
+the generator. The sandbox Cargo run passed 25 tests with four existing
+benchmark ignores. The checked-in and generated bindings matched byte for
+byte. Automation policy and the Bazel package query passed.
+
+```text
+env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- tail_arena_checked_source_specialization_preserves_both_observables
+aspect manuscript test
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
+aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
+```
+
+## Chapter 1 aggregate resource accounting (#7802)
+
+**Owner review requested** for the Forge discussion, evidence matrix, gap 22 and this record.
+
+The Wasmtime limiter uses the same extracted Vesper decision for memory and table growth. In an isolated x86-64 Linux build, the native and composed Stage 2 compilers produced identical objects (SHA-256 `78a435a2176b8a785e828bc8d1a1f8df1bc58fe325e96e1452432eb227d58f3e`). The Rust test binary linked against that object passed 25 unit tests including 2,401 checked-arithmetic comparisons, aggregate overflow, declared maxima and rollback. Four existing benchmark tests were ignored. Stage 2 lint reported the existing L0204 allocation advisory in `transport_check_tokens`.
+
+The optimized and unoptimized Forge extractions matched. Lean 4.35.0 replayed 331 constants with no macro markers. The audit confirmed the dependencies of `emitted_growth` on `Vesper.policy_growth` and of `emitted_limits` on `Vesper.request_limits` and `Vesper.AnvilIntegrationSafety.resourceLimits`. The only axioms in the two reports were `propext`, `Quot.sound` and `Classical.choice`. This checks the decisions given the supplied sizes. Coverage of host callbacks, all component imports and downstream effects remains open.
+
+Reproduce the host suite with `cargo +1.100.0 test --locked -p vesper-loom-sandbox --lib`. The Forge extraction and audit run in `aspect manuscript verify`.
+
 ## Chapter 1 operator selection and evidence rows (#7802)
 
 **Owner review requested** for the matrix, tracker and validation changes.
@@ -226,6 +269,20 @@ with the read opcode broke `local_matches` and `local_fuel`.
 `saved_access` establishes the saved local contents for the composed
 instructions. General dispatcher selection and the lifetime of the
 saved local remain open.
+
+**Owner review required for the encoder methods.** The direct and
+optional indexed reads now share `Code::save_element_addr`. Extracting
+this method and `Code::element_addr` checks the order of the local
+reads and conversion in the actual encoder. The standalone Stage 2
+CLI produced identical optimized and unoptimized Lean output and
+reports. All registered dependencies passed. Lean 4.35 replayed 80
+claims over 1,248 declarations with no macro markers and only
+`propext`, `Classical.choice` and `Quot.sound`. This still assumes
+the correct choice of operation, operands and resolved slot.
+The 12 probes across the two memory widths preserved the previous
+Wasm or diagnostics byte for byte. The three independent and snapshot
+cases returned 42, handled bounds failures returned zero and both alias
+violations produced E0301. Reversing the local reads broke `save_sequence`.
 
 ```text
 env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- nested_slice_loans_write_back_current_element_fields

@@ -146,6 +146,9 @@ _ARENA_REPORT = "ArenaExtracted.report"
 _CHECK_REPORT = "CheckedRows.report"
 _LOAN_REPORT = "CutExtracted.report"
 _LOAN_MODULE = "CutExtracted"
+_FORGE_MODULE = "ForgeExtracted"
+_SANDBOX = "crates/vesper-loom-sandbox/"
+_SANDBOX_POLICY = _SANDBOX + "vesper/src/lib.ves"
 _ELEMENT_MODULE = "ElementExtracted"
 _ELEMENT_REPORT = _ELEMENT_MODULE + ".report"
 _WASM_LOWER = "packages/vesper-wasm-backend/src/lower.ves"
@@ -213,6 +216,7 @@ _HELPERS = {
         "packages/vesper-egraph/proofs/ArenaPublish.lean",
         "packages/vesper-egraph/proofs/ArenaModule.lean",
         "packages/vesper-egraph/proofs/ArenaSpecialize.lean",
+        "packages/vesper-egraph/proofs/ArenaEntry.lean",
     ],
 }
 _GENERATED = {
@@ -248,7 +252,7 @@ _GENERATED = {
         proof = "packages/vesper-check-diagnostics/ModalCorrespondence.lean",
     ),
     "ForgeCorrespondence": struct(
-        source = "crates/vesper-forge-runner/vesper/src/limits.ves", module = "ForgeExtracted",
+        source = "crates/vesper-forge-runner/vesper/src/limits.ves", module = _FORGE_MODULE,
         proof = "crates/vesper-forge-runner/proofs/ForgeCorrespondence.lean",
     ),
 }
@@ -550,7 +554,24 @@ _SPEC_SUCCESSORS = {
     _SPEC_TAGS: [_SPEC_RUN],
 }
 _SPEC_IDS = "(_root_.«Option» (" + _BODY_INDEX + " × " + _BODY_INDEX + "))"
-_ARENA_ENTRIES = [_ARENA_TABLE, _ARENA_BODIES, _PASS, _SPECIALIZE]
+_SPEC_CHECKED = "specialize_checked"
+_SPEC_CHECK_INIT, _SPEC_EFFECTS, _SPEC_INVALID, _SPEC_GUARD, _SPEC_APPLY, _SPEC_UNCHANGED, _SPEC_RESULT = [
+    "$block_" + _SPEC_CHECKED + "_" + str(i) for i in range(7)
+]
+_SPEC_CHECK_BLOCKS = {
+    _SPEC_CHECK_INIT: [_ARENA_TABLE, _SPEC_EFFECTS, _SPEC_INVALID],
+    _SPEC_EFFECTS: [_SPEC_GUARD],
+    _SPEC_INVALID: [_SPEC_GUARD],
+    _SPEC_GUARD: [_SPEC_APPLY, _SPEC_UNCHANGED],
+    _SPEC_APPLY: [_SPECIALIZE, _SPEC_RESULT],
+    _SPEC_UNCHANGED: [_SPEC_RESULT],
+    _SPEC_RESULT: [],
+}
+_SPEC_CHECK_SUCCESSORS = {_SPEC_CHECKED: [_SPEC_CHECK_INIT]} | _SPEC_CHECK_BLOCKS
+_SPEC_FUSED = {block: _SPEC_CHECKED for block in _SPEC_CHECK_BLOCKS}
+_SPEC_LOOKUP = "(«Interner» → " + _SPEC_IDS + ")"
+_SPEC_OUTPUT = "(" + _TABLE_ANSWER + " × " + _PASS_AST + ")"
+_ARENA_ENTRIES = [_ARENA_TABLE, _ARENA_BODIES, _PASS, _SPEC_CHECKED, _SPECIALIZE]
 _ARENA_TOTALITY = [name + ": fuel" for name in _ARENA_ENTRIES]
 
 def _body_params(name):
@@ -577,12 +598,12 @@ def _table_params(name):
             types = [_TABLE_WORD, _TABLE_WORD] + types
     return types
 
-_ARENA_SUCCESSORS = _TABLE_SUCCESSORS | _BODY_SUCCESSORS | _PASS_SUCCESSORS | _SPEC_SUCCESSORS
+_ARENA_SUCCESSORS = _TABLE_SUCCESSORS | _BODY_SUCCESSORS | _PASS_SUCCESSORS | _SPEC_SUCCESSORS | _SPEC_CHECK_SUCCESSORS
 _ARENA_LOOPS = sorted(_ARENA_SUCCESSORS.keys())
 _ARENA_SIMPLE_BLOCKS = [
     _TABLE_INIT, _TABLE_EXIT, _BODY_INIT, _BODY_HIT, _BODY_EXIT, _PASS_INIT, _PASS_RETURN, _PASS_STOP,
     _SPEC_INIT, _SPEC_SKIP, _SPEC_TAGS, _SPEC_RUN,
-]
+] + _SPEC_CHECK_BLOCKS.keys()
 
 _BLOCK_ABBREV = "abbrev «$block_"
 
@@ -630,21 +651,36 @@ def _open_blocks(executable, successors, simple, entries, signature):
         direct = [target for target in successors[name] if target not in entries]
         _require(body.count("«$block_") == len(direct), "Unexpected edge count for " + name)
         for target in successors:
-            expected = 1 if target in successors[name] else 0
+            expected = len([edge for edge in successors[name] if edge == target])
             _require(body.count("«" + target + "»") == expected, "Unexpected arena CFG successor in " + name)
         signatures[name] = " → ".join(types + [output])
         equations[name] = equation
     _require(sorted(equations.keys()) == sorted(successors.keys()), "Incomplete executable CFG")
     lines = ["namespace Vesper.TableEquations"]
     for name, edges in successors.items():
-        binders = "".join([" («" + edge + "» : " + signatures[edge] + ")" for edge in edges])
+        # Two local reads in the address block share a single continuation.
+        # Count both calls above and introduce one binder per distinct callee.
+        binders = "".join([
+            " («" + edge + "» : " + signatures[edge] + ")"
+            for i, edge in enumerate(edges) if edge not in edges[:i]
+        ])
         # The publication blocks depend on the proof module's noncomputable
         # AST operations. Only the emitted right-hand side is opened here.
-        modifier = "noncomputable " if name in _PASS_SUCCESSORS or name in _SPEC_SUCCESSORS else ""
+        uses_ast = name in _PASS_SUCCESSORS or name in _SPEC_SUCCESSORS or name in _SPEC_CHECK_SUCCESSORS
+        modifier = "noncomputable " if uses_ast else ""
         lines.append(modifier + "def «open_" + name + "»" + binders + equations[name])
     return "\n".join(lines + ["end Vesper.TableEquations", ""])
 
 def _arena_signature(name):
+    if name in [_SPEC_CHECKED, _SPEC_CHECK_INIT]:
+        return [_PASS_AST, _TABLE_WORDS_TYPE, _SPEC_LOOKUP, _PASS_PROPOSE], _SPEC_OUTPUT
+    if name in _SPEC_CHECK_BLOCKS:
+        args = [_TABLE_ROWS_TYPE, _PASS_AST]
+        if name not in [_SPEC_UNCHANGED, _SPEC_RESULT]:
+            args.extend([_SPEC_LOOKUP, _PASS_PROPOSE])
+        if name in [_SPEC_GUARD, _SPEC_RESULT]:
+            args.append(_TABLE_BOOL)
+        return args, _SPEC_OUTPUT
     if name == _SPECIALIZE:
         return [_PASS_AST, _TABLE_ROWS_TYPE, _SPEC_IDS, _PASS_PROPOSE], _PASS_ANSWER
     if name == _SPEC_INIT:
@@ -779,6 +815,8 @@ def _arena_block_controls(executable):
         expected.replace("» : " + _BODY_EFFECTS, "» : " + _BODY_ITEMS),
         expected.replace("def «" + _PASS_LATCH + "»", "def «other»"),
         expected.replace("def «" + _SPEC_SKIP + "»", "def «other»"),
+        expected.replace("(«" + _SPECIALIZE + "» ", "(«other» "),
+        expected.replace("(«" + _ARENA_TABLE + "» ", "(«other» "),
         expected.replace("(«" + _PASS + "» ", "(«other» "),
         expected.replace("(«" + _PASS_COMMIT + "» ", "(«" + _PASS_SKIP + "» "),
         expected.replace("(«" + _ARENA_BODIES + "» ", "(«other» "),
@@ -824,7 +862,7 @@ def _proof_report(report, executable, names, expected_totality, fused = {}):
     return proof
 
 def _arena_proof_report(report, executable):
-    return _proof_report(report, executable, _ARENA_LOOPS, _ARENA_TOTALITY)
+    return _proof_report(report, executable, _ARENA_LOOPS, _ARENA_TOTALITY, _SPEC_FUSED)
 
 def _loan_proof_report(report, executable):
     return _proof_report(report, executable, _LOAN_LOOPS, _LOAN_TOTALITY)
@@ -873,8 +911,15 @@ _LEB_GET_BLOCK, _LEB_SET_BLOCK, _LEB_OP_BLOCK = ["$block_" + name + "_0" for nam
 _LEB_INIT, _LEB_SMALL, _LEB_BIG, _LEB_START, _LEB_STEP, _LEB_DONE, _LEB_LAST, _LEB_NEXT, _LEB_PUSH = [
     "$block_" + _LEB + "_" + str(i) for i in [0, 1, 2, 3, 5, 6, 7, 8, 9]
 ]
-_LEB_ENTRIES = [_LEB_GET, _LEB_OP, _LEB_SET, _LEB]
+_LEB_ADDR = "Code::element_addr"
+_LEB_SAVE = "Code::save_element_addr"
+_LEB_ADDR_BLOCK, _LEB_SAVE_BLOCK = ["$block_" + name + "_0" for name in [_LEB_ADDR, _LEB_SAVE]]
+_LEB_ENTRIES = [_LEB_GET, _LEB_OP, _LEB_SET, _LEB, _LEB_ADDR, _LEB_SAVE]
 _LEB_SUCCESSORS = {
+    _LEB_ADDR: [_LEB_ADDR_BLOCK],
+    _LEB_SAVE: [_LEB_SAVE_BLOCK],
+    _LEB_ADDR_BLOCK: [_LEB_GET, _LEB_GET],
+    _LEB_SAVE_BLOCK: [_LEB_ADDR, _LEB_SET],
     _LEB_GET: [_LEB_GET_BLOCK],
     _LEB_SET: [_LEB_SET_BLOCK],
     _LEB_GET_BLOCK: [_LEB_OP],
@@ -900,6 +945,12 @@ _LEB_RESULT = "(" + _LOAN_UNIT + " × " + _LEB_BUFFER + ")"
 _LEB_CODE_RESULT = "(" + _LOAN_UNIT + " × " + _LEB_CODE + ")"
 
 def _leb_signature(name):
+    if name in [_LEB_ADDR, _LEB_SAVE]:
+        args = [_LEB_CODE, _BODY_INDEX, _BODY_INDEX, _TABLE_WORD]
+        return args + ([_BODY_INDEX] if name == _LEB_SAVE else []), _LEB_CODE_RESULT
+    if name in [_LEB_ADDR_BLOCK, _LEB_SAVE_BLOCK]:
+        args = [_BODY_INDEX, _BODY_INDEX, _LEB_CODE, _TABLE_WORD]
+        return args + ([_BODY_INDEX] if name == _LEB_SAVE_BLOCK else []), _LEB_CODE_RESULT
     if name in [_LEB_GET, _LEB_SET]:
         return [_LEB_CODE, _BODY_INDEX], _LEB_CODE_RESULT
     if name in [_LEB_GET_BLOCK, _LEB_SET_BLOCK]:
@@ -922,9 +973,9 @@ def _open_leb_blocks(executable):
     simple = [name for name in _LEB_SUCCESSORS if name not in _LEB_PARTIAL]
     return _open_blocks(executable, _LEB_SUCCESSORS, simple, _LEB_ENTRIES, _leb_signature)
 
-# The structured companion for Code::op_u combines the entry and
-# its single block. immediate_exact checks both executable equations.
-_LEB_FUSED = {_LEB_OP_BLOCK: _LEB_OP}
+# Each structured companion below combines the entry and its only
+# block. The Lean proofs compare both executable equations to it.
+_LEB_FUSED = {_LEB_OP_BLOCK: _LEB_OP, _LEB_ADDR_BLOCK: _LEB_ADDR, _LEB_SAVE_BLOCK: _LEB_SAVE}
 _ELEMENT_LOOPS = sorted(_WRITE_LOOPS + _LEB_SUCCESSORS.keys())
 _ELEMENT_TOTALITY = [name + ": fuel" for name in sorted(_LEB_ENTRIES + [_WRITE])]
 _LEB_CONTROL = [name for name in _LEB_SUCCESSORS if name == _LEB or name.startswith("$block_" + _LEB + "_")]
@@ -935,6 +986,7 @@ def _leb_block_controls(executable):
         executable.replace("def «" + _LEB_STEP + "»", "def «other»"),
         executable.replace("(«" + _LEB_PUSH + "» ", "(«" + _LEB_LAST + "» "),
         executable.replace("(«" + _LEB_OP + "» ", "(«" + _LEB + "» "),
+        executable.replace("(«" + _LEB_GET + "» ", "(«" + _LEB_SET + "» ", 1),
         executable.replace(") : " + _LEB_CODE_RESULT + " := ", ") : " + _LEB_RESULT + " := "),
     ]:
         error, _ = catch(_open_leb_blocks, bad)
@@ -1416,6 +1468,15 @@ def _checker_extraction(ctx, root, artifacts, tool, prefix):
     _require(proof.startswith(header), "Unexpected checker import")
     return "\n".join(["namespace Checked", proof[len(header):], equations, "end Checked", ""])
 
+def _forge_input(ctx, root, artifacts, source):
+    limits = ctx.std.fs.read_to_string(root + "/" + source)
+    policy = ctx.std.fs.read_to_string(root + "/" + _SANDBOX_POLICY)
+    maximum = _checker_piece(policy, "const U64_MAX:", "// ASCII byte constants")
+    growth = _checker_piece(policy, "pub fn policy_growth(", "pub fn policy_validate_limits(")
+    name = "ForgeChecks.ves"
+    ctx.std.fs.write(artifacts + "/" + name, limits + maximum.strip() + "\n" + growth.strip() + "\n")
+    return name
+
 def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
     if spec.source == FISSION_SOURCE:
         return fission_exports(ctx, root, vesper, artifacts, wasmtime)
@@ -1436,11 +1497,16 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
     elif source == _ARENA_SOURCE:
         source = _arena_input(ctx, root, artifacts)
         directory = artifacts
+    elif spec.module == _FORGE_MODULE:
+        source = _forge_input(ctx, root, artifacts, source)
+        directory = artifacts
     argv = (["run", "--dir", ".", vesper] if wasmtime else []) + ["emit", "--emit", "lean", source]
     generated = capture(ctx, tool, argv, directory)
-    if spec.module in [_LOAN_MODULE, _ELEMENT_MODULE]:
+    if spec.module in [_LOAN_MODULE, _ELEMENT_MODULE, _FORGE_MODULE]:
         original = capture(ctx, tool, argv + ["--no-opt"], directory)
         _require(original == generated, "Extraction changed after optimization for " + source)
+        if spec.module == _FORGE_MODULE:
+            return generated
         report_args = (["run", "--dir", ".", vesper] if wasmtime else []) + ["emit", "--emit", "lean-report", source]
         report = capture(ctx, tool, report_args, directory)
         unoptimized = capture(ctx, tool, report_args + ["--no-opt"], directory)
@@ -1847,7 +1913,7 @@ def _report_checks(names, totality, project, nullary = [], fused = {}):
         _require(error != None, "Accepted altered extraction report")
 
 def _report_controls():
-    _report_checks(_ARENA_LOOPS, _ARENA_TOTALITY, _arena_proof_report)
+    _report_checks(_ARENA_LOOPS, _ARENA_TOTALITY, _arena_proof_report, fused = _SPEC_FUSED)
     _report_checks(_CHECK_LOOPS, _CHECK_TOTALITY, _checker_proof_report, [_BOUNDS_REVERSED, _BOUNDS_UNDERFLOW])
     _report_checks(_LOAN_LOOPS, _LOAN_TOTALITY, _loan_proof_report)
     _report_checks(_ELEMENT_LOOPS, _ELEMENT_TOTALITY, _write_proof_report, fused = _LEB_FUSED)
@@ -2432,6 +2498,18 @@ _DEPENDENCIES = {
             _ARENA + "syntax_ids", _ARENA + "tag_ids",
         ] + ["Vesper." + block + _ARENA_FUEL for block in _SPEC_SUCCESSORS],
         _ARENA + "specialization_execution": [_ARENA + "module_linked", _ARENA + "specialize_fuel"],
+        _ARENA + "entry_equation": [_ARENA + "checkedEntry"] + [
+            "Vesper.TableEquations.open_" + block for block in _SPEC_CHECK_SUCCESSORS
+        ],
+        _ARENA + "entry_fuel": [
+            "Vesper." + name + _ARENA_FUEL for name in [_SPEC_CHECKED, _ARENA_TABLE, _SPECIALIZE]
+        ],
+        _ARENA + "entry_rejected": [_ARENA + "entry_fuel"],
+        _ARENA + "entry_changed": [_ARENA + "entry_fuel", _ARENA + "checked_rows_iff"],
+        _ARENA + "entry_agrees": [_ARENA + "entry_equation", _ARENA + "entry_fuel"],
+        _ARENA + "entry_linked": [
+            _ARENA + "entry_changed", _ARENA + "specialize_fuel", _ARENA + "specialization_execution",
+        ],
         _ARENA + "operator_selection": [
             _ARENA + "operator_ids_total", _ARENA + "operator_ids_missing",
             _ARENA + "selected_operator_ids", _ARENA + "specialize_fuel",
@@ -3117,7 +3195,13 @@ _DEPENDENCIES = {
         ],
         _ELEMENT + "extension_exact": [_ELEMENT + "address_value"],
         _ELEMENT + "decoded_address_prefix": [_ELEMENT + "address_emission", _ELEMENT + "decodeSavedAddress"],
+        _ELEMENT + "save_sequence": [
+            "Vesper.TableEquations.open_" + name for name in [_LEB_ADDR, _LEB_ADDR_BLOCK, _LEB_SAVE, _LEB_SAVE_BLOCK]
+        ] + [_ELEMENT + "localCode", "Vesper.Code::addr_value", "Vesper.emit_element_address"],
+        _ELEMENT + "element_fuel": [_ELEMENT + "local_fuel", "Vesper.Code::element_addr$fuel"],
+        _ELEMENT + "save_fuel": [_ELEMENT + "element_fuel", "Vesper.Code::save_element_addr$fuel"],
         _ELEMENT + "save_emission": [
+            _ELEMENT + "save_sequence",
             _ELEMENT + "decoded_address_prefix", _ELEMENT + "extension_exact", _ELEMENT + "local_exact",
             "Vesper.Code::is_wide", _ELEMENT + "executeSave",
         ],
@@ -3591,9 +3675,12 @@ _DEPENDENCIES = {
             _MODAL + "row_convergence", "Vesper.crossing_conflict",
         ],
     },
-    "ForgeCorrespondence": {"Vesper.ForgeCorrespondence.emitted_limits": [
-        "Vesper.request_limits", "Vesper.AnvilIntegrationSafety.resourceLimits",
-    ]},
+    "ForgeCorrespondence": {
+        "Vesper.ForgeCorrespondence.emitted_limits": [
+            "Vesper.request_limits", "Vesper.AnvilIntegrationSafety.resourceLimits",
+        ],
+        "Vesper.ForgeCorrespondence.emitted_growth": ["Vesper.policy_growth"],
+    },
 }
 
 def _file_hash(ctx, path):
@@ -3829,6 +3916,8 @@ def _bootstrap_evidence(ctx):
             sources = sources + [_PLACE_AST, _PLACE_CODES, "packages/vesper-stage2/src/linear.ves"]
         if spec.module == _ELEMENT_MODULE:
             sources = sources + [_CHECK_UTIL, _WASM_LOWER, _WASM_ENC]
+        if spec.module == _FORGE_MODULE:
+            sources = sources + [_SANDBOX_POLICY, _SANDBOX + "src/host.rs", _SANDBOX + "port/binding.rs"]
         if name == "ModalCorrespondence":
             sources = sources + [_AST_ROWS, _MODAL_STATE, _MODAL_ROWS, _ESCROW_VIEWS]
         for path in sources:

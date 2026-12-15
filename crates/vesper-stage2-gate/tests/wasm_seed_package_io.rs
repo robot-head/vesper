@@ -800,7 +800,8 @@ use @vesper/optimize::{optimize_checked};
 use @vesper/optimize::input::{checked_type_rows};
 use @vesper/optimize::arena_match::{interner_request, publish_body, rewrite_module};
 use @vesper/optimize::tail_arena::{
-    arena_syntax, arena_tags, arena_operator_ids, match_kinds, specialize_operators
+    arena_syntax, arena_tags, arena_operator_ids, match_kinds, specialize_operators,
+    specialize_tail_arenas
 };
 use @vesper/egraph::tail_arena::{fuse_tail_arena};
 use @vesper/optimize::input::{CHECKED_ROW_WORDS, ROW_PAYLOAD};
@@ -887,6 +888,12 @@ fn publication(in text: Str, address: u64, next: u64) -> Option[bool] {
     let lits = checked.ast.lits.len();
     let (le, add) = arena_operator_ids(in checked.ast.names)?;
     if le != tags.le || add != tags.add || le == add { return Some(false); }
+    // A valid prefix followed by an incomplete row must leave both the
+    // original body and the complete rows available to later passes.
+    checked.codes.push(0);
+    let (changed, prefix) = specialize_tail_arenas(inout checked.ast, in checked.codes);
+    if changed || prefix.len() != types.len() ||
+        !selected(in checked.ast, false, address, address) { return Some(false); }
     // A missing or swapped pair must never authorize this valid proposal.
     if specialize_operators(inout checked.ast, in types, None, in |_request| Some(b)) {
         return Some(false);
