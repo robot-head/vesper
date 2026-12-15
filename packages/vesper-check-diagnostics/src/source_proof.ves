@@ -24,7 +24,7 @@ use @vesper-std/arena::{idx_from_raw};
 use @vesper/sundance::terms::{
     Context, Term, Op, KIND_BOOL, KIND_UNSIGNED, KIND_SIGNED, DEFAULT_INPUT_BITS, PROVED, REFUTED,
     context, truth, boolean, constant, fresh, term, logical_not, bit_not, negate, binary, ite,
-    holds, lit_and, lit_or, assume_under, prove_under
+    holds, lit_and, lit_or, assume_under, prove_under, from_literal
 };
 use @vesper/sundance::word_proof::{opposite};
 use self::source_contracts::{Decision, named, base, before, after, storage};
@@ -149,7 +149,13 @@ copy struct Application {
     reach: u64
 }
 
+copy struct ArithmeticProof {
+    id: u32,
+    total: bool
+}
+
 struct Prover {
+    arithmetic: ChunkSeq[ArithmeticProof],
     calls: ChunkSeq[Application],
     call_args: ChunkSeq[Val],
     ctx: Context,
@@ -706,7 +712,7 @@ fn comparison(op: Op) -> bool {
 
 // The term for `a op b`, with the definedness of checked arithmetic added to
 // the facts on the current path. `guard` is the reach literal.
-fn apply(inout p: Prover, op: Op, l: Val, r: Val, guard: u64) -> Val {
+fn apply(inout p: Prover, op: Op, l: Val, r: Val, guard: u64, id: u32) -> Val {
     if l.kind != r.kind || l.width != r.width {
         return unknown();
     }
@@ -722,6 +728,13 @@ fn apply(inout p: Prover, op: Op, l: Val, r: Val, guard: u64) -> Val {
         Option::Some(t) => t,
         Option::None => return unknown(),
     };
+    // Prove definedness BEFORE adding it to the continuing path. A proof
+    // of the postcondition alone cannot discharge an overflow effect.
+    if id != none() && (op == Op::TermAdd || op == Op::TermSub || op == Op::TermMul) {
+        let goal = from_literal(in p.ctx, result.defined, truth(in p.ctx));
+        let total = prove_qualifier(inout p, guard, in goal).unwrap_or(false);
+        p.arithmetic.push(ArithmeticProof { id, total });
+    }
     if !assume_defined(inout p, guard, result.defined) {
         return unknown();
     }
@@ -828,7 +841,7 @@ fn step(
         return unary_value(in a, inout p, inout fr, in entry, e, want, next);
     }
     if e.kind == EX_BINARY {
-        return binary_value(in a, inout p, inout fr, in entry, e, want, next);
+        return binary_value(in a, inout p, inout fr, in entry, id, want, next);
     }
     if e.kind == EX_CALL {
         return call_value(in a, inout p, inout fr, in entry, e, want, next);
@@ -1118,10 +1131,11 @@ fn binary_value(
     inout p: Prover,
     inout fr: Frame,
     in entry: ChunkSeq[Local],
-    e: ExprNode,
+    id: u32,
     want: Shape,
     depth: u64
 ) -> Val {
+    let e = expr_at(in a, id);
     let op = match op_of(in a, e.a) {
         Option::Some(v) => v,
         Option::None => return unknown(),
@@ -1157,7 +1171,7 @@ fn binary_value(
     };
     left = fit(inout p, left, width);
     right = fit(inout p, right, width);
-    apply(inout p, op, left, right, fr.reach)
+    apply(inout p, op, left, right, fr.reach, id)
 }
 
 // `a && b` evaluates `b` only where `a` holds, so the facts `b` brings
@@ -1276,7 +1290,7 @@ fn assign_value(
             Option::Some(v) => v,
             Option::None => return unknown(),
         };
-        value = apply(inout p, op, current, value, fr.reach);
+        value = apply(inout p, op, current, value, fr.reach, none());
         if !same_shape(shape_of(value), s) {
             return unknown();
         }
@@ -2438,7 +2452,7 @@ fn builtin_call(
     };
     left = fit(inout p, left, width);
     right = fit(inout p, right, width);
-    apply(inout p, op, left, right, fr.reach)
+    apply(inout p, op, left, right, fr.reach, none())
 }
 
 pub fn refined_type(in a: Ast, ty: u32) -> bool {
@@ -2502,7 +2516,7 @@ fn relevant(in a: Ast, f: FnNode) -> bool {
     false
 }
 
-fn verify_function(in a: Ast, f: FnNode) -> Decision {
+fn verify_function(in a: Ast, f: FnNode, inout proofs: ChunkSeq[ArithmeticProof]) -> Decision {
     let unsupported = Decision::ContractUnsupported;
     if f.body == none() || list_len(in a, f.generics) != 0 || !effect_free(in a, f) {
         return unsupported;
@@ -2527,6 +2541,7 @@ fn verify_function(in a: Ast, f: FnNode) -> Decision {
         return unsupported;
     }
     let mut p = Prover {
+        arithmetic: ChunkSeq::new[ArithmeticProof](),
         calls: ChunkSeq::new[Application](),
         call_args: ChunkSeq::new[Val](),
         ctx: ctx,
@@ -2621,6 +2636,7 @@ fn verify_function(in a: Ast, f: FnNode) -> Decision {
             return unsupported;
         }
     }
+    proofs.extend(in p.arithmetic.as_slice());
     Decision::ContractVerified
 }
 
@@ -2631,9 +2647,59 @@ fn encode_ok(in a: Ast, inout p: Prover, in pred: Pred, v: Val, in entry: ChunkS
     }
 }
 
-// Every function Rust would verify is proved symbolically, or the answer is
-// `ContractUnsupported` and the enumerating verifier gets its turn.
+// Only the scratch AST for ordinary effect checking loses the overflow
+// edge. The original expression stays checked. A loop can revisit an
+// operation under successively weaker invariants. Any failed or unknown
+// query keeps its original effect, independent of the order of visits.
+pub fn prove_and_project(in a: Ast, inout erased: Ast) -> Decision {
+    let mut proofs = ChunkSeq::new[ArithmeticProof]();
+    match prove_with_arithmetic(in a, inout proofs) {
+        Decision::ContractVerified => {},
+        other => return other,
+    }
+    if let Option::None = proofs.try_get(0) {
+        return Decision::ContractVerified;
+    }
+    let mut total = ChunkSeq::new[bool]();
+    for i in 0..a.exprs.len() {
+        total.push(true);
+    }
+    for i in 0..proofs.len() {
+        if let Option::Some(proof) = proofs.try_get(i) {
+            if !proof.total {
+                let _ = total.try_set(wrapping_u64(proof.id), false);
+            }
+        }
+    }
+    for i in 0..proofs.len() {
+        if let Option::Some(proof) = proofs.try_get(i) {
+            if !total.try_get(wrapping_u64(proof.id)).unwrap_or(false) {
+                continue;
+            }
+            let mut e = expr_at(in a, proof.id);
+            if named(in a, e.a, in ADD) {
+                e.a = erased.names.intern(in WRAP_PLUS).id();
+            } else if named(in a, e.a, in SUB) {
+                e.a = erased.names.intern(in WRAP_MINUS).id();
+            } else if named(in a, e.a, in MUL) {
+                e.a = erased.names.intern(in WRAP_TIMES).id();
+            } else {
+                continue;
+            }
+            erased.exprs.set(idx_from_raw[ExprNode](proof.id), e);
+        }
+    }
+    Decision::ContractVerified
+}
+
+// Every relevant function must be proved symbolically. On
+// ContractUnsupported the enumerating verifier gets its turn.
 pub fn prove_module(in a: Ast) -> Decision {
+    let mut proofs = ChunkSeq::new[ArithmeticProof]();
+    prove_with_arithmetic(in a, inout proofs)
+}
+
+fn prove_with_arithmetic(in a: Ast, inout proofs: ChunkSeq[ArithmeticProof]) -> Decision {
     // Destinations keep their own bookkeeping in the enumerating verifier,
     // and so do functions that are used as values: only a direct call is
     // checked against a contract.
@@ -2653,7 +2719,7 @@ pub fn prove_module(in a: Ast) -> Decision {
         if !relevant(in a, f) {
             continue;
         }
-        match verify_function(in a, f) {
+        match verify_function(in a, f, inout proofs) {
             Decision::ContractVerified => {
                 stepped = wrapping_add(stepped, 1);
             },
@@ -2731,6 +2797,31 @@ fn incomplete_alias(in a: Ast) -> bool {
                     return true;
                 }
                 continue;
+            }
+            // Resolution here is by name. Do not erase a predicate under a
+            // shadowing type parameter or an ambiguous declaration.
+            if refined_type(in a, alias.ty) {
+                for j in 0..a.generics.len() {
+                    if let Option::Some(g) = a.generics.at(j) {
+                        if g.name == alias.name {
+                            return true;
+                        }
+                    }
+                }
+                for j in 0..a.adts.len() {
+                    if let Option::Some(adt) = a.adts.at(j) {
+                        if adt.name == alias.name {
+                            return true;
+                        }
+                    }
+                }
+                for j in 0..a.type_aliases.len() {
+                    if let Option::Some(other) = a.type_aliases.at(j) {
+                        if j != i && other.name == alias.name {
+                            return true;
+                        }
+                    }
+                }
             }
             let end = type_at(in a, resolve(in a, alias.ty));
             if end.kind == TYPE_NAMED {
