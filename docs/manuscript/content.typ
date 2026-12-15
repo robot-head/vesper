@@ -1725,6 +1725,8 @@ When a handler rule is missing, the collector returns failure without changing i
 
 On success Forge writes the authority count and then the records in collection order. Each record contains the authority, its path length and the package and item for each step. The gate reads these records to check permissions and include the witness in any rejection. A graph fault instead carries the information for its particular case, including the note index on an unresolved edge.
 
+Forge numbers unresolved notes in node and edge order, including notes in unreachable definitions. An unresolved edge's index selects its own text even when a different path faults first. For the graph routines a failure carries an indirect-call marker, the identity of a missing node or rule, or a note from the selected definition. In each case the fault decoder consumes the whole report. The gate appends those same words after the operation index and report length.
+
 Each queue iteration looks up the next definition and reads its direct requirements before its edges. A call queues its target. A handler edge applies the construction rule before queuing its handler. Thus a fault on the current definition can stop traversal before Forge visits an earlier edge's target.
 
 On a packed graph, a use succeeds exactly when every reachable definition is present, all its edges are resolved and each handler edge has a rule. A handler operation also requires its initial rule. An indirect call fails. Success reports each required authority once, collecting the initial rule, the direct requirements of reachable definitions and the rules of their handler edges. A cycle contributes no extra copies. An unreachable fault cannot invalidate a use.
@@ -14638,7 +14640,7 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [#_evidence("ForgeCorrespondence", "progress_advance", "progress_exit", "walk_complete", "cleared_storage", "walk_start", "walk_outcome")],
   [Under the index and capacity bounds, induction over the queue gives the complete reachable set of requirements or a fault from a reachable definition.],
   [#_evidence("ForgeCorrespondence", "lookup_complete", "emitted_graph", "row_outcome", "graph_gate")],
-  [The emitted graph routines and gate agree with their fuelled versions for sufficiently large fuel. The gate trace uses the resulting records for operations with encoded origins and applicable grants.]
+  [The emitted graph routines and gate agree with their fuelled versions for sufficiently large fuel. The gate trace uses the resulting records for operations with encoded origins and applicable grants.],
   [#_evidence("ForgeCorrespondence", "search_hit", "search_absent", "search_exact", "search_position", "interned_keys", "interned_effect", "interned_grants")],
   [Under the collection contracts, indices distinguish all known keys from each other and from absence. Exact and effect grants preserve their typed meaning.],
   [#_evidence("ForgeCorrespondence", "selected_map", "packed_step", "packed_valid", "host_direct", "host_rule", "packed_direct", "packed_complete", "packed_needs")],
@@ -14646,7 +14648,7 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [#_evidence("ForgeCorrespondence", "decode_steps", "decode_trail", "decode_rows", "decode_success", "decoded_numbering")],
   [The success decoder consumes every word once and yields the authority and converted path for each stored record.],
   [#_evidence("ForgeCorrespondence", "host_known", "decoded_exact", "host_success", "host_use", "host_handler")],
-  [For uses and handlers under the collection, encoding and capacity assumptions, the emitted graph routines succeed exactly for complete inputs. Successful insertions have distinct keys and cover exactly the typed requirements.]
+  [For uses and handlers under the collection, encoding and capacity assumptions, the emitted graph routines succeed exactly for complete inputs. Successful insertions have distinct keys and cover exactly the typed requirements.],
   [#_evidence("ForgeCorrespondence", "run_count", "run_position", "run_table", "segment_end", "gate_segments", "gate_field", "packed_operations", "fixed_rows", "packed_expansions")],
   [The packed gate contains the expected expansion columns and every operation offset points to its own payload, including after variable-length rows.],
   [#_evidence("ForgeCorrespondence", "grant_encoding", "packed_directory", "packed_location", "packed_references", "packed_operation", "packed_request", "packed_gate")],
@@ -14656,7 +14658,11 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [#_evidence("ForgeCorrespondence", "origin_policy", "origin_caller", "origin_references", "host_coverage", "needed_key", "request_spec", "host_request", "host_gate")],
   [Under the collection, capacity and declaration assumptions, the host rows supply a gate trace and agreement with the fuelled export.],
   [#_evidence("ForgeCorrespondence", "typed_permission", "typed_operation", "host_dispatch")],
-  [For a successful generated operation the gate writes only the audit exactly when the typed callers and macro chains permit all collected keys.]
+  [For a successful generated operation the gate writes only the audit exactly when the typed callers and macro chains permit all collected keys.],
+  [#_evidence("ForgeCorrespondence", "note_edge", "note_node", "packed_notes")],
+  [Numbering unresolved edges across successive definitions assigns a valid index into the notes, with the corresponding text at that position.],
+  [#_evidence("ForgeCorrespondence", "fault_trail", "fault_read", "emitted_fault", "gate_fault")],
+  [An invalid lookup produces a complete, decodable graph fault under the note directory and graph bounds. A generated operation appends the fault unchanged to the gate report.],
   [#_evidence("ExportCorrespondence", "identity_exact", "layout_exact", "read_at", "opened", "fueled", "scan", "matches_all", "offsets")],
   [For slice lengths representable by the target word, the opened loop and its fuelled companion agree. They accept exactly equal offset arrays with every offset at most the payload size.],
   [#_evidence("ExportCorrespondence", "offsets_injective", "comparison", "checked_client")],

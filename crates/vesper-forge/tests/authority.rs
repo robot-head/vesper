@@ -978,6 +978,48 @@ fn graph_faults_report_the_exact_variant_note_and_path() {
 }
 
 #[test]
+fn unresolved_note_numbers_follow_packed_nodes_even_when_inserted_late() {
+    let mut g = AuthorityGraph::new("note-directory");
+    let last = d(PackageId(u32::MAX), u32::MAX);
+    let root = OperationKind::Use { def: SNEAKY };
+    let message = "遅延\0dispatch";
+    g.add_node(AuthorityNode::new(last).edge(GraphEdge::Unresolved {
+        note: message.into(),
+    }))
+    .unwrap();
+    g.add_node(AuthorityNode::new(SNEAKY).calls(last)).unwrap();
+    let expected = GraphFault::Unresolved {
+        at: last,
+        note: message.into(),
+        path: vec![SNEAKY, last],
+    };
+    assert_eq!(g.requirements(&root), Err(expected.clone()));
+
+    // Inserting a lower key shifts the note index even though neither
+    // reachable node nor the requested operation has changed.
+    g.add_node(
+        AuthorityNode::new(APP_PRINT)
+            .edge(GraphEdge::Unresolved {
+                note: String::new(),
+            })
+            .calls(last)
+            .edge(GraphEdge::Unresolved {
+                note: "later".into(),
+            }),
+    )
+    .unwrap();
+    assert_eq!(g.requirements(&root), Err(expected));
+    assert_eq!(
+        g.requirements(&OperationKind::Use { def: APP_PRINT }),
+        Err(GraphFault::Unresolved {
+            at: APP_PRINT,
+            note: String::new(),
+            path: vec![APP_PRINT],
+        })
+    );
+}
+
+#[test]
 fn handler_rules_keep_prior_witnesses_and_record_only_new_authorities() {
     let mut g = AuthorityGraph::new("handler-witness");
     let root = OperationKind::Use { def: SNEAKY };

@@ -6378,6 +6378,22 @@ theorem update_target (state : LiveState layout root domain b ids parents entrie
   exact ⟨same.1, same.2.1, more, previous,
     ⟨seen, by rw [same.2.2]; exact state.stored⟩, ext, cover⟩
 
+-- Keep the exact fault shape alongside failure. For an unresolved
+-- edge the note comes from the selected definition, so its host lookup
+-- is justified by the note directory for that graph.
+inductive GraphFailure (l : GraphLayout) : Words → Prop where
+  | indirect : GraphFailure l #[REQ_UNKNOWN_CALLEE]
+  | missingNode (src : DefinitionId) (trail : List DefinitionId)
+      (absent : src ∉ l.nodes.map (·.id)) (bound : trail.length ≤ GATE_NONE.toNat) :
+      GraphFailure l (faultWords (faultHeader REQ_MISSING_NODE src) trail)
+  | missingRule (eff : DefinitionId) (trail : List DefinitionId)
+      (absent : eff ∉ l.rules.map RuleRow.id) (bound : trail.length ≤ GATE_NONE.toNat) :
+      GraphFailure l (faultWords (faultHeader REQ_MISSING_HANDLER_RULE eff) trail)
+  | unresolved (src : DefinitionId) (note : UInt64) (trail : List DefinitionId)
+      (edge : ∃ node, PickNode l.nodes src node ∧ GraphEdge.unresolved note ∈ node.edges)
+      (bound : trail.length ≤ GATE_NONE.toNat) :
+      GraphFailure l (faultWords ((faultHeader unresolvedTag src).push note) trail)
+
 def BadReport (result : Words × Bfs) := sq result.1 REQ_CODE.toUInt64 ≠ REQ_OK
 
 def EdgesValid (rules : List RuleRow) (edges : List GraphEdge) : Prop :=
@@ -6480,8 +6496,9 @@ theorem process_edges (state : LiveState layout root domain b ids parents entrie
     (es : List GraphEdge) (i n pos : UInt64) (room : i.toNat + es.length = n.toNat)
     (packed : Segment layout.words pos.toNat (es.flatMap GraphEdge.pack))
     (links : ∀ d ∈ es.filterMap graphTarget, follows layout.nodes src d)
+    (rows : ∀ e ∈ es, ∃ node, PickNode layout.nodes src node ∧ e ∈ node.edges)
     (claim : Words × Bfs → Prop)
-    (bad : ∀ e ∈ es, ¬edgeValid layout.rules e → ∀ result, BadReport result → claim result)
+    (bad : ∀ e ∈ es, ¬edgeValid layout.rules e → ∀ result, BadReport result → GraphFailure layout result.1 → claim result)
     (done : AfterEdges layout root domain z rounds head claim ids entries es) :
     ∃ result, EdgeRun z (scanQueue z rounds) layout.words layout.index es.length
       i n pos head parent src b result ∧ claim result := by
@@ -6499,12 +6516,15 @@ theorem process_edges (state : LiveState layout root domain b ids parents entrie
     obtain ⟨front, tail⟩ := segment_split packed
     have bound := segment_bound front
     have short : trail.length < 2^64 := Nat.lt_of_le_of_lt (Nat.le_trans len domain.room) (UInt64.toNat_lt _)
+    have fromRow := rows e (by simp)
+    have remaining := fun e' h => rows e' (List.mem_cons_of_mem _ h)
     have badTail := fun e' h => bad e' (List.mem_cons_of_mem _ h)
     have invalid := bad e (by simp)
     cases e with
     | unresolved note =>
       exact ⟨_, unknown_edge z _ _ _ rest.length i n pos head parent src b note more front
-        trail short left right, invalid (fun h => h) _ (unresolved_bad src note trail b)⟩
+        trail short left right, invalid (fun h => h) _ (unresolved_bad src note trail b)
+          (.unresolved src note trail fromRow (Nat.le_trans len domain.room))⟩
     | call target =>
       have next : (pos + callWidth).toNat = pos.toNat + (GraphEdge.call target).pack.length := by
         rw [UInt64.toNat_add, show callWidth.toNat = (GraphEdge.call target).pack.length from rfl,
@@ -6514,13 +6534,14 @@ theorem process_edges (state : LiveState layout root domain b ids parents entrie
       obtain ⟨pkg, item, _, _, updated, ext, cover⟩ := update_target state z.rules.find parent idAt link
       obtain ⟨result, run, good⟩ := ih updated (prefix_keeps ext idAt) (pkg.trans left)
         (item.trans right) _ _ nextRoom tail (fun d h => links d (by simp [graphTarget, h]))
-        badTail (call_tail done ext cover)
+        remaining badTail (call_tail done ext cover)
       exact ⟨result, call_edge z _ _ _ rest.length i n pos head parent src target b result more front run, good⟩
     | handler eff target =>
       rcases select_row layout.rules RuleRow.id eff with missing | ⟨rule, picked⟩
       · exact ⟨_, handler_fault z _ _ _ rest.length i n pos head parent src eff target b more front
           trail short left right (rule_missing z b layout missing), invalid (handler_absent missing target) _
-            (fault_bad REQ_MISSING_HANDLER_RULE (by decide) eff trail b)⟩
+            (fault_bad REQ_MISSING_HANDLER_RULE (by decide) eff trail b)
+            (.missingRule eff trail missing (Nat.le_trans len domain.room))⟩
       have next : (pos + handlerWidth).toNat = pos.toNat + (GraphEdge.handler eff target).pack.length := by
         rw [UInt64.toNat_add, show handlerWidth.toNat = (GraphEdge.handler eff target).pack.length from rfl,
           Nat.mod_eq_of_lt bound]
@@ -6532,7 +6553,7 @@ theorem process_edges (state : LiveState layout root domain b ids parents entrie
       obtain ⟨pkg, item, _, _, updated, ext, cover⟩ := update_target records z.rules.find parent idAt link
       obtain ⟨result, run, good⟩ := ih updated (prefix_keeps ext idAt) (pkg.trans left)
         (item.trans right) _ _ nextRoom tail (fun d h => links d (by simp [graphTarget, h]))
-        badTail (handler_tail done picked ext cover added)
+        remaining badTail (handler_tail done picked ext cover added)
       exact ⟨result, handler_found z _ _ _ rest.length i n pos head parent src eff target b _ result
         more front (rule_selected z b state.stored trail len left right picked) run, good⟩
 
@@ -6559,7 +6580,7 @@ theorem process_node (state : LiveState layout root domain b ids parents entries
     (len : trail.length ≤ domain.keys.length)
     (left : b.pp = (trail.map (·.pkg)).toArray) (right : b.pi = (trail.map (·.item)).toArray)
     {node : NodeRow} (picked : PickNode layout.nodes src node) (claim : Words × Bfs → Prop)
-    (bad : ¬nodeValid layout.nodes layout.rules src → ∀ result, BadReport result → claim result)
+    (bad : ¬nodeValid layout.nodes layout.rules src → ∀ result, BadReport result → GraphFailure layout result.1 → claim result)
     (done : AfterNode layout root domain z rounds head claim ids entries src) :
     ∃ j result, findDefinition z.rules.find layout.index.node_pkg layout.index.node_item src = j ∧
       j ≠ GATE_NONE ∧ NodeRun z (scanQueue z rounds) layout.words layout.index head parent j src b result ∧
@@ -6585,7 +6606,7 @@ theorem process_node (state : LiveState layout root domain b ids parents entries
       rw [targets, follows, selected_iff picked]
     · intro a
       rw [keys, added, nodeNeeds, selected_iff picked, or_assoc]
-  have invalid : ∀ e ∈ node.edges, ¬edgeValid layout.rules e → ∀ result, BadReport result → claim result := by
+  have invalid : ∀ e ∈ node.edges, ¬edgeValid layout.rules e → ∀ result, BadReport result → GraphFailure layout result.1 → claim result := by
     intro e member invalid
     apply bad
     intro valid
@@ -6593,7 +6614,7 @@ theorem process_node (state : LiveState layout root domain b ids parents entries
     exact invalid (valid e member)
   obtain ⟨result, run, good⟩ := process_edges records z rounds head parent src idAt trail len
     left right node.edges 0 node.edges.length.toUInt64 _ (by simp [fits]) packed
-    (fun _ h => ⟨node, picked, h⟩) claim invalid tail
+    (fun _ h => ⟨node, picked, h⟩) (fun _ h => ⟨node, picked, h⟩) claim invalid tail
   refine ⟨j, result, found, hit, node_direct z _ _ _ head parent j src b result trail node.direct
     left right short space direct ?_, good⟩
   rw [count, fits]
@@ -6607,7 +6628,7 @@ def Required (l : GraphLayout) (root : DefinitionId) (seeds : List UInt64) (a : 
 
 def SearchOutcome (l : GraphLayout) (root : DefinitionId) (seeds : List UInt64)
     (result : Words × Bfs) : Prop :=
-  (¬Complete l root ∧ BadReport result) ∨
+  (¬Complete l root ∧ BadReport result ∧ GraphFailure l result.1) ∨
   (Complete l root ∧ ∃ entries, result.1 = successReport entries ∧ result.2.r = storedColumns entries ∧
     (successReport entries).size < 2^64 ∧ (subjectKeys entries).Nodup ∧
     ∀ a, a ∈ subjectKeys entries ↔ Required l root seeds a)
@@ -6715,11 +6736,11 @@ theorem walk_complete (z : WalkStops) (rounds : Nat)
       obtain ⟨trail, _, _, short, path, ready⟩ := emitted_path state.visited room z.paths idAt
       have pathReady : PathReady z b head trail := ⟨path, ready⟩
       have len : trail.length ≤ domain.keys.length := by omega
-      have bad : ¬nodeValid layout.nodes layout.rules src → ∀ result, BadReport result →
+      have bad : ¬nodeValid layout.nodes layout.rules src → ∀ result, BadReport result → GraphFailure layout result.1 →
           SearchOutcome layout root seeds result := by
-        intro invalid result fault
+        intro invalid result fault details
         exact .inl ⟨fun complete => invalid (complete src
-          (discovery_sound state.visited.tree src (List.mem_iff_getElem?.mpr ⟨_, idAt⟩))), fault⟩
+          (discovery_sound state.visited.tree src (List.mem_iff_getElem?.mpr ⟨_, idAt⟩))), fault, details⟩
       rcases select_row layout.nodes (·.id) src with missing | ⟨node, picked⟩
       · have fits : trail.length < 2^64 := Nat.lt_of_le_of_lt (Nat.le_trans len domain.room) (UInt64.toNat_lt _)
         have fault := missing_node z.push (withTrail b trail) layout.words src trail fits rfl rfl
@@ -6728,7 +6749,8 @@ theorem walk_complete (z : WalkStops) (rounds : Nat)
           exact missing (selected_member selected).2
         exact ⟨_, queue_visit z rounds _ _ head b _ src trail live qi pkg item pathReady _
           (node_missing z layout src missing) (fun _ => fault) (fun ne => False.elim (ne rfl)),
-          bad invalid _ (fault_bad REQ_MISSING_NODE (by decide) src trail _)⟩
+          bad invalid _ (fault_bad REQ_MISSING_NODE (by decide) src trail _)
+          (.missingNode src trail missing (Nat.le_trans len domain.room))⟩
       have done : AfterNode layout root domain z rounds (head + 1)
           (SearchOutcome layout root seeds) ids entries src := by
         intro post more previous final updated valid ext cover added
@@ -6777,8 +6799,8 @@ inductive OperationSpec (l : GraphLayout) (rounds : Nat) :
       OperationSpec l rounds AUTH_OP_HANDLER eff.pkg eff.item src.pkg src.item
         (Complete l src) (Required l src rule.direct)
 
-def LookupOutcome (valid : Prop) (needs : UInt64 → Prop) (reqs : Words) : Prop :=
-  (sq reqs REQ_CODE.toUInt64 = REQ_OK ↔ valid) ∧
+def LookupOutcome (l : GraphLayout) (valid : Prop) (needs : UInt64 → Prop) (reqs : Words) : Prop :=
+  (sq reqs REQ_CODE.toUInt64 = REQ_OK ↔ valid) ∧ (¬valid → GraphFailure l reqs) ∧
   (valid → ∃ entries, reqs = successReport entries ∧ reqs.size < 2^64 ∧
     (sq reqs countField).toNat = (subjectKeys entries).length ∧
     PackedRecords reqs firstRecord.toNat (subjectKeys entries) ∧
@@ -6786,31 +6808,32 @@ def LookupOutcome (valid : Prop) (needs : UInt64 → Prop) (reqs : Words) : Prop
 
 theorem walk_outcome (z : ReportStops) {result : Words × Bfs}
     (outcome : SearchOutcome layout root seeds result) :
-    LookupOutcome (Complete layout root) (Required layout root seeds) result.1 := by
-  rcases outcome with ⟨invalid, bad⟩ | ⟨valid, entries, eq, stored, fits, unique, keys⟩
-  · exact ⟨iff_of_false bad invalid, fun h => False.elim (invalid h)⟩
+    LookupOutcome layout (Complete layout root) (Required layout root seeds) result.1 := by
+  rcases outcome with ⟨invalid, bad, details⟩ | ⟨valid, entries, eq, stored, fits, unique, keys⟩
+  · exact ⟨iff_of_false bad invalid, fun _ => details, fun h => False.elim (invalid h)⟩
   obtain ⟨_, success, ok, count, encoded, _⟩ := success_records z layout.words result.2 entries stored fits
   rw [success] at ok count encoded
   rw [eq]
-  exact ⟨iff_of_true ok valid, fun _ => ⟨entries, rfl, fits, count, encoded, unique, keys⟩⟩
+  exact ⟨iff_of_true ok valid, fun invalid => False.elim (invalid valid),
+    fun _ => ⟨entries, rfl, fits, count, encoded, unique, keys⟩⟩
 
 variable {rounds : Nat} {kind a i c d : UInt64} {valid : Prop} {needs : UInt64 → Prop}
 
 theorem lookup_complete (z : WalkStops) (b : Bfs)
     (op : OperationSpec layout rounds kind a i c d valid needs) :
     ∃ result, LookupRun z rounds layout.words layout.index b kind a i c d result ∧
-      LookupOutcome valid needs result.1 := by
+      LookupOutcome layout valid needs result.1 := by
   cases op with
   | indirect a i c d =>
     exact ⟨_, lookup_indirect z rounds _ _ b a i c d, iff_of_false
-      (by decide : sq #[REQ_UNKNOWN_CALLEE] REQ_CODE.toUInt64 ≠ REQ_OK) id,
+      (by decide : sq #[REQ_UNKNOWN_CALLEE] REQ_CODE.toUInt64 ≠ REQ_OK) id, fun _ => .indirect,
       fun h => False.elim h⟩
   | missing eff src absent =>
     have code : sq #[REQ_MISSING_HANDLER_RULE, eff.pkg, eff.item, 0] REQ_CODE.toUInt64 =
         REQ_MISSING_HANDLER_RULE := word_present (by simp [REQ_CODE])
     have bad := fun h => (by decide : REQ_MISSING_HANDLER_RULE ≠ REQ_OK) (code.symm.trans h)
     exact ⟨_, lookup_missing z rounds _ _ b eff src (rule_missing z _ layout absent),
-      iff_of_false bad id, fun h => False.elim h⟩
+      iff_of_false bad id, fun _ => .missingRule eff [] absent (by simp), fun h => False.elim h⟩
   | use src c d space enough =>
     obtain ⟨result, run, outcome⟩ := walk_start (seeds := []) z rounds _ (empty_queue b)
       (cleared_storage b space) (by simp [subjectKeys]) enough
@@ -6830,7 +6853,7 @@ theorem emitted_graph (z : WalkStops) (idx : IndexStops)
     (op : OperationSpec layout rounds kind a i c d valid needs) :
     let reqs := graphRequirements z idx rounds layout.words kind a i c d
     Sufficient (fun f => «requirements$fuel» f layout.words kind a i c d) reqs ∧
-      LookupOutcome valid needs reqs := by
+      LookupOutcome layout valid needs reqs := by
   obtain ⟨result, run, outcome⟩ := lookup_complete z bfs_new op
   have index : indexed idx layout.words = layout.index :=
     packed_index idx layout.nodes layout.rules layout.fits
@@ -6852,7 +6875,7 @@ theorem row_outcome (z : WalkStops) (s : Scratch) {x : Words} {row : UInt64}
     (op : RowSpec layout rounds x row valid needs) :
     let graph := searchCalls layout z rounds
     LookupReady graph layout.words x row s ∧
-      LookupOutcome valid needs (graphAnswer graph layout.words layout.index x row s).1 := by
+      LookupOutcome layout valid needs (graphAnswer graph layout.words layout.index x row s).1 := by
   obtain ⟨result, ⟨answer, ready⟩, outcome⟩ := lookup_complete z s.bfs op
   rw [← answer] at ready outcome
   exact ⟨ready, outcome⟩
@@ -6881,7 +6904,7 @@ theorem graph_gate {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow} 
     exact (row_outcome stops s op).1
   · intro row member generated s
     obtain ⟨_, _, op, origins⟩ := inputs row member generated
-    obtain ⟨ok, records⟩ := (row_outcome stops s op).2
+    obtain ⟨ok, _, records⟩ := (row_outcome stops s op).2
     intro reqs success
     have valid := ok.mp success
     obtain ⟨input⟩ := origins valid
@@ -7356,10 +7379,10 @@ def HostAnswer (h : HostGraph α) (ok : Prop) (needs : α → Prop) (out : Words
 
 theorem host_success (h : HostGraph α) (limits : HostLimits h) (root : DefinitionId)
     (seeds : List α) (known : seeds ⊆ h.auths.keys) (out : Words)
-    (outcome : LookupOutcome (Complete (h.layout limits) root)
+    (outcome : LookupOutcome (h.layout limits) (Complete (h.layout limits) root)
       (Required (h.layout limits) root (seeds.map h.auths.index)) out) :
     HostAnswer h (h.complete root) (h.needs root seeds) out := by
-  obtain ⟨ok, success⟩ := outcome
+  obtain ⟨ok, _, success⟩ := outcome
   rw [packed_complete] at ok success
   refine ⟨ok, ?_⟩
   intro valid
@@ -8064,7 +8087,7 @@ theorem host_dispatch (h : HostGate α β ε μ π) (fits : h.rows.words.size < 
   have spec : RowSpec l n x row ok wanted := by
     rw [RowSpec, kind, a, b, c, d]
     exact request
-  obtain ⟨_, status, compute⟩ := row_outcome stops s spec
+  obtain ⟨_, status, _, compute⟩ := row_outcome stops s spec
   obtain ⟨entries, _, room, count, encoding, _, coverage⟩ := compute (status.mp success)
   have known : ∀ key ∈ subjectKeys entries, ∃ a, h.numbering.auths.keys[key.toNat]? = some a := by
     intro key member
@@ -8078,5 +8101,201 @@ theorem host_dispatch (h : HostGate α β ε μ π) (fits : h.rows.words.size < 
     exact allow e member key ((keys key).mp seen)
   · intro allow e member key seen
     exact allow e member key ((keys key).mpr seen)
+
+inductive HostFault where
+  | indirect
+  | absent (src : HostPosition) (trail : List HostPosition)
+  | handler (eff : HostPosition) (trail : List HostPosition)
+  | unresolved (src : HostPosition) (note : String) (trail : List HostPosition)
+
+def readFault (notes : List String) (out : Words) : Option (HostFault × Nat) := do
+  let tag ← out[REQ_CODE]?
+  if tag = REQ_OK then return ← none
+  if tag = REQ_UNKNOWN_CALLEE then return (.indirect, REQ_CODE + 1)
+  let pkg ← out[FAULT_PACKAGE]?
+  let item ← out[FAULT_ITEM]?
+  let d := (pkg.toUInt32, item.toUInt32)
+  if tag = REQ_MISSING_NODE then
+    let (trail, next) ← readTrail out FAULT_PATH
+    return (.absent d trail, next)
+  if tag = REQ_MISSING_HANDLER_RULE then
+    let (trail, next) ← readTrail out FAULT_PATH
+    return (.handler d trail, next)
+  let index ← out[UNRESOLVED_NOTE]?
+  let note ← notes[index.toNat]?
+  let (trail, next) ← readTrail out UNRESOLVED_PATH
+  return (.unresolved d note trail, next)
+
+def NotesCover (l : GraphLayout) (notes : List String) :=
+  ∀ node ∈ l.nodes, ∀ note, GraphEdge.unresolved note ∈ node.edges → note.toNat < notes.length
+
+inductive FaultSource (l : GraphLayout) (notes : List String) : HostFault → Prop where
+  | indirect : FaultSource l notes .indirect
+  | absent (src : DefinitionId) (trail : List DefinitionId) (missing : src ∉ l.nodes.map (·.id)) :
+      FaultSource l notes (.absent (hostDef src) (trail.map hostDef))
+  | handler (eff : DefinitionId) (trail : List DefinitionId) (missing : eff ∉ l.rules.map RuleRow.id) :
+      FaultSource l notes (.handler (hostDef eff) (trail.map hostDef))
+  | unresolved (src : DefinitionId) (note : UInt64) (trail : List DefinitionId) (message : String)
+      (edge : ∃ node, PickNode l.nodes src node ∧ GraphEdge.unresolved note ∈ node.edges)
+      (text : notes[note.toNat]? = some message) :
+      FaultSource l notes (.unresolved (hostDef src) message (trail.map hostDef))
+
+theorem fault_trail (header : Words) (trail : List DefinitionId)
+    (width : header.size ≤ UNRESOLVED_PATH) (bound : trail.length ≤ GATE_NONE.toNat) :
+    readTrail (faultWords header trail) header.size =
+      some (trail.map hostDef, (faultWords header trail).size) := by
+  have size : (faultWords header trail).size = header.size + (pathReport trail).length := by
+    simp [faultWords]
+  have fits : (faultWords header trail).size < 2^64 := by
+    rw [size, pathReport, List.length_cons, step_count]
+    have sentinel : GATE_NONE.toNat = UInt32.size - 1 := by decide
+    rw [sentinel] at bound
+    unfold PATH_STEP_WORDS UNRESOLVED_PATH UInt32.size at *
+    omega
+  rw [size]
+  exact decode_trail trail ⟨fits, header.toList, [], by simp [faultWords], by simp⟩
+
+theorem fault_read {l : GraphLayout} {notes : List String} (cover : NotesCover l notes)
+    {out : Words} (failure : GraphFailure l out) :
+    ∃ fault, readFault notes out = some (fault, out.size) ∧ FaultSource l notes fault := by
+  cases failure with
+  | indirect =>
+    exact ⟨_, by simp [readFault, REQ_CODE, REQ_UNKNOWN_CALLEE, REQ_OK], .indirect⟩
+  | missingNode src trail absent bound =>
+    have read := fault_trail (faultHeader REQ_MISSING_NODE src) trail (by simp [faultHeader, UNRESOLVED_PATH]) bound
+    refine ⟨_, ?_, .absent src trail absent⟩
+    simp [readFault, faultWords, faultHeader, REQ_CODE, FAULT_PATH, FAULT_PACKAGE, FAULT_ITEM,
+      REQ_MISSING_NODE, REQ_UNKNOWN_CALLEE, REQ_OK, hostDef] at read ⊢
+    rw [read]
+    rfl
+  | missingRule eff trail absent bound =>
+    have read := fault_trail (faultHeader REQ_MISSING_HANDLER_RULE eff) trail (by simp [faultHeader, UNRESOLVED_PATH]) bound
+    refine ⟨_, ?_, .handler eff trail absent⟩
+    simp [readFault, faultWords, faultHeader, REQ_CODE, FAULT_PATH, FAULT_PACKAGE, FAULT_ITEM,
+      REQ_MISSING_NODE, REQ_MISSING_HANDLER_RULE, REQ_UNKNOWN_CALLEE, REQ_OK, hostDef] at read ⊢
+    rw [read]
+    rfl
+  | unresolved src note trail edge bound =>
+    obtain ⟨node, chosen, member⟩ := edge
+    have valid := cover node (selected_member chosen).1 note member
+    have read := fault_trail ((faultHeader unresolvedTag src).push note) trail
+      (by simp [faultHeader, UNRESOLVED_PATH]) bound
+    refine ⟨_, ?_, .unresolved src note trail _ ⟨node, chosen, member⟩ (List.getElem?_eq_getElem valid)⟩
+    simp [readFault, faultWords, faultHeader, REQ_CODE, FAULT_PACKAGE, FAULT_ITEM,
+      UNRESOLVED_PATH, UNRESOLVED_NOTE, unresolvedTag, REQ_MISSING_NODE, REQ_MISSING_HANDLER_RULE,
+      REQ_UNKNOWN_CALLEE, REQ_OK, hostDef, valid] at read ⊢
+    rw [read]
+    rfl
+
+theorem emitted_fault {l : GraphLayout} {notes : List String} (cover : NotesCover l notes)
+    (z : WalkStops) (idx : IndexStops) {n : Nat} {kind a i c d : UInt64}
+    {ok : Prop} {wanted : UInt64 → Prop} (op : OperationSpec l n kind a i c d ok wanted)
+    (invalid : ¬ok) :
+    let out := graphRequirements z idx n l.words kind a i c d
+    Sufficient (fun f => «requirements$fuel» f l.words kind a i c d) out ∧
+      ∃ fault, readFault notes out = some (fault, out.size) ∧ FaultSource l notes fault := by
+  obtain ⟨ready, _, bad, _⟩ := emitted_graph z idx op
+  exact ⟨ready, fault_read cover (bad invalid)⟩
+
+theorem gate_fault {l : GraphLayout} {notes : List String} (cover : NotesCover l notes)
+    (z : GateStops) (stops : WalkStops) {n : Nat} {x : Words} {row : UInt64}
+    (op : UInt64) (s : Scratch) (o : Words)
+    {ok : Prop} {wanted : UInt64 → Prop} (spec : RowSpec l n x row ok wanted)
+    (generated : wd x (row + originCount) ≠ 0) (invalid : ¬ok) :
+    let graph := searchCalls l stops n
+    let answer := graphAnswer graph l.words l.index x row s
+    let report := answer.1
+    runOperation z graph l.words l.index x op row s o =
+      ((), {s with bfs := answer.2}, (((o.push REC_FAULT).push op).push report.size.toUInt64) ++ report) ∧
+      ∃ fault, readFault notes report = some (fault, report.size) ∧ FaultSource l notes fault := by
+  obtain ⟨_, status, bad, _⟩ := row_outcome stops s spec
+  refine ⟨?_, fault_read cover (bad invalid)⟩
+  rw [operation_branch, ite_eq_right generated]
+  exact ite_eq_right (fun good => invalid (status.mp good))
+
+-- A note is numbered when encountered, across nodes as well as edges.
+-- Authority numbering and definition coordinates are independent of
+-- the note counter.
+inductive TextEdge where
+  | call (dst : DefinitionId)
+  | handler (eff dst : DefinitionId)
+  | unresolved (text : String)
+
+def TextEdge.messages : TextEdge → List String
+  | .unresolved text => [text]
+  | _ => []
+
+def numberEdges : Nat → List TextEdge → List GraphEdge
+  | _, [] => []
+  | p, .call dst :: rest => .call dst :: numberEdges p rest
+  | p, .handler eff dst :: rest => .handler eff dst :: numberEdges p rest
+  | p, .unresolved _ :: rest => .unresolved p.toUInt64 :: numberEdges (p + 1) rest
+
+structure TextNode (α : Type) extends HostRule α where
+  edges : List TextEdge
+
+def TextNode.messages (n : TextNode α) := n.edges.flatMap TextEdge.messages
+
+def numberNodes : Nat → List (TextNode α) → List (HostNode α)
+  | _, [] => []
+  | p, n :: rest =>
+    ⟨n.toHostRule, numberEdges p n.edges⟩ :: numberNodes (p + n.messages.length) rest
+
+theorem note_edge (before after : List String) (edges : List TextEdge)
+    (room : (before ++ edges.flatMap TextEdge.messages ++ after).length < 2^64)
+    {note : UInt64} (seen : GraphEdge.unresolved note ∈ numberEdges before.length edges) :
+    ∃ message, TextEdge.unresolved message ∈ edges ∧
+      (before ++ edges.flatMap TextEdge.messages ++ after)[note.toNat]? = some message := by
+  induction edges generalizing before with
+  | nil => simp [numberEdges] at seen
+  | cons first rest ih =>
+    cases first with
+    | call dst =>
+      simp [numberEdges] at seen
+      obtain ⟨message, member, read⟩ := ih before room seen
+      exact ⟨message, List.mem_cons_of_mem _ member, read⟩
+    | handler eff dst =>
+      simp [numberEdges] at seen
+      obtain ⟨message, member, read⟩ := ih before room seen
+      exact ⟨message, List.mem_cons_of_mem _ member, read⟩
+    | unresolved msg =>
+      simp only [numberEdges, List.mem_cons, GraphEdge.unresolved.injEq] at seen
+      have same : before ++ (TextEdge.unresolved msg :: rest).flatMap TextEdge.messages ++ after =
+          (before ++ [msg]) ++ rest.flatMap TextEdge.messages ++ after := by
+        simp [TextEdge.messages]
+      rw [same] at room ⊢
+      rcases seen with rfl | later
+      · have bound : before.length < 2^64 := by simp at room; omega
+        have cast : before.length.toUInt64.toNat = before.length := Nat.mod_eq_of_lt bound
+        exact ⟨msg, by simp, by simp [cast]⟩
+      · obtain ⟨message, member, read⟩ := ih (before ++ [msg]) room (by simpa using later)
+        exact ⟨message, List.mem_cons_of_mem _ member, read⟩
+
+theorem note_node (before : List String) (nodes : List (TextNode α))
+    (room : (before ++ nodes.flatMap TextNode.messages).length < 2^64)
+    {row : HostNode α} (atRow : row ∈ numberNodes before.length nodes)
+    {note : UInt64} (seen : GraphEdge.unresolved note ∈ row.edges) :
+    ∃ src ∈ nodes, src.toHostRule = row.toHostRule ∧
+      ∃ message, TextEdge.unresolved message ∈ src.edges ∧
+        (before ++ nodes.flatMap TextNode.messages)[note.toNat]? = some message := by
+  induction nodes generalizing before with
+  | nil => simp [numberNodes] at atRow
+  | cons first rest ih =>
+    rw [List.flatMap_cons, ← List.append_assoc] at room ⊢
+    rw [numberNodes, List.mem_cons] at atRow
+    rcases atRow with rfl | later
+    · exact ⟨first, by simp, rfl, note_edge before (rest.flatMap TextNode.messages) first.edges room seen⟩
+    · obtain ⟨src, member, witness⟩ := ih (before ++ first.messages) room (by simpa using later)
+      exact ⟨src, List.mem_cons_of_mem _ member, witness⟩
+
+theorem packed_notes (h : HostGraph α) (limits : HostLimits h) (nodes : List (TextNode α))
+    (numbered : h.nodes = numberNodes 0 nodes)
+    (room : (nodes.flatMap TextNode.messages).length < 2^64) :
+    NotesCover (h.layout limits) (nodes.flatMap TextNode.messages) := by
+  intro node atRow note seen
+  obtain ⟨row, member, rfl⟩ := List.mem_map.mp atRow
+  rw [numbered] at member
+  obtain ⟨_, _, _, _, _, read⟩ := note_node [] nodes room member (note := note) seen
+  exact (List.getElem?_eq_some_iff.mp read).choose
 
 end Vesper.ForgeCorrespondence
