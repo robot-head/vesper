@@ -29,6 +29,8 @@ use @vesper/flux-wire::kafka_api::{
 const DISCOVERY_VERSION: i64 = 0;
 const METADATA_VERSION: i64 = 8;
 const COORDINATOR_VERSION: i64 = 2;
+const GROUP_COORDINATOR: i64 = 0;
+const TRANSACTION_COORDINATOR: i64 = 1;
 const OFFSET_FETCH_VERSION: i64 = 7;
 const VERSION_WORDS: u64 = 3;
 const VERSION_MAX: u64 = 2;
@@ -852,6 +854,246 @@ pub fn channel_end_transaction(
     } with {
         return value => value,
         raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
+
+// Only use the combined path when both coordinators share the connection.
+// A retry repeats just the current operation. A transport error can mean the
+// broker committed the request already, so it goes back to the caller.
+copy enum OffsetPhase {
+    RegisterGroup,
+    CommitGroup,
+    FinishProducer
+}
+
+pub fn channel_finish_offsets(
+    inout channel: Channel,
+    inout routes: Client,
+    inout producer: Producer,
+    in member: Member,
+    in data: Slice[u8],
+    in lengths: Slice[u64],
+    in numbers: Slice[i64],
+    commit: bool,
+    in cid: Slice[u8],
+    max_response: u64,
+    retry_ms: u64
+) eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
+    let mut phase = OffsetPhase::RegisterGroup;
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        let result: Result[(), ChannelError] = handle Fail[ChannelError] in {
+            match phase {
+                OffsetPhase::RegisterGroup => channel_register_offsets(
+                    inout channel,
+                    inout producer,
+                    in member.group.as_slice(),
+                    in cid,
+                    max_response
+                ),
+                OffsetPhase::CommitGroup => channel_commit_offsets(
+                    inout channel,
+                    inout producer,
+                    in member,
+                    in data,
+                    in lengths,
+                    in numbers,
+                    in cid,
+                    max_response
+                ),
+                OffsetPhase::FinishProducer => channel_end_transaction(
+                    inout channel,
+                    inout producer,
+                    commit,
+                    in cid,
+                    max_response
+                )
+            }
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error)
+        };
+        match result {
+            Result::Ok(_) => {
+                delay = 0;
+                phase = match phase {
+                    OffsetPhase::RegisterGroup => OffsetPhase::CommitGroup,
+                    OffsetPhase::CommitGroup => OffsetPhase::FinishProducer,
+                    OffsetPhase::FinishProducer => return ()
+                };
+            },
+            Result::Err(failure) => {
+                delay = retry_failure(inout routes, failure, start, retry_ms, delay);
+            }
+        }
+    }
+}
+
+fn remaining_ms(start: u64, budget: u64) -> u64 eff [Ffi[FluxTcp], Fail[ChannelError]] {
+    let elapsed = now_ms() -% start;
+    if elapsed >= budget {
+        Fail::raise(ChannelError::ChannelTransport { error: SocketError::SocketTimeout });
+    }
+    budget -% elapsed
+}
+
+// Refresh the route on each attempt. The owner must reconnect if the
+// coordinator moved. Never replay an ambiguous transport failure.
+fn check_coordinator(
+    inout channel: Channel,
+    inout routes: Client,
+    in cid: Slice[u8],
+    in key: Slice[u8],
+    kind: i64,
+    node: i64,
+    max_response: u64,
+    budget: u64
+) eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
+    let found = channel_coordinator(
+        inout channel,
+        inout routes,
+        in cid,
+        in key,
+        kind,
+        max_response,
+        budget
+    );
+    if found != node {
+        Fail::raise(ChannelError::DiscoveryRequired);
+    }
+}
+
+fn retry_failure(
+    inout routes: Client,
+    failure: ChannelError,
+    start: u64,
+    budget: u64,
+    delay: u64
+) -> u64 eff [Ffi[FluxTcp], Fail[ChannelError]] {
+    match failure {
+        ChannelError::ChannelWire { error } =>
+            broker_retry(inout routes, error, start, budget, delay),
+        _ => Fail::raise(failure)
+    }
+}
+
+pub fn channel_join_group(
+    inout channel: Channel,
+    inout routes: Client,
+    inout member: Member,
+    node: i64,
+    in cid: Slice[u8],
+    max_response: u64,
+    retry_ms: u64
+) eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        check_coordinator(
+            inout channel,
+            inout routes,
+            in cid,
+            in member.group.as_slice(),
+            GROUP_COORDINATOR,
+            node,
+            max_response,
+            remaining_ms(start, retry_ms)
+        );
+
+        let result: Result[(), ChannelError] = handle Fail[ChannelError] in {
+            channel_join(
+                inout channel,
+                inout member,
+                in cid,
+                max_response,
+                remaining_ms(start, retry_ms)
+            )
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error)
+        };
+        match result {
+            Result::Ok(value) => return value,
+            Result::Err(failure) => {
+                delay = retry_failure(inout routes, failure, start, retry_ms, delay);
+            }
+        }
+    }
+}
+
+pub fn channel_init_transaction(
+    inout channel: Channel,
+    inout routes: Client,
+    in txn: Slice[u8],
+    timeout_ms: i64,
+    node: i64,
+    in cid: Slice[u8],
+    max_response: u64,
+    retry_ms: u64
+) -> Producer eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        check_coordinator(
+            inout channel,
+            inout routes,
+            in cid,
+            in txn,
+            TRANSACTION_COORDINATOR,
+            node,
+            max_response,
+            remaining_ms(start, retry_ms)
+        );
+        require_time(start, retry_ms);
+        let result: Result[Producer, ChannelError] = handle Fail[ChannelError] in {
+            channel_init_producer(inout channel, true, in txn, timeout_ms, in cid, max_response)
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error)
+        };
+        match result {
+            Result::Ok(value) => return value,
+            Result::Err(failure) => {
+                delay = retry_failure(inout routes, failure, start, retry_ms, delay);
+            }
+        }
+    }
+}
+
+pub fn channel_add_partition(
+    inout channel: Channel,
+    inout routes: Client,
+    inout producer: Producer,
+    in topic: Slice[u8],
+    partition: i64,
+    in cid: Slice[u8],
+    max_response: u64,
+    retry_ms: u64
+) eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    loop {
+        require_time(start, retry_ms);
+        let result: Result[(), ChannelError] = handle Fail[ChannelError] in {
+            channel_register_partition(
+                inout channel,
+                inout producer,
+                in topic,
+                partition,
+                in cid,
+                max_response
+            )
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error)
+        };
+        match result {
+            Result::Ok(value) => return value,
+            Result::Err(failure) => {
+                delay = retry_failure(inout routes, failure, start, retry_ms, delay);
+            }
+        }
     }
 }
 
