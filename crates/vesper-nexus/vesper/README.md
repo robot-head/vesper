@@ -70,9 +70,11 @@ The four-seed differential in `tests/pulse.rs` checks byte equality against the 
 
 Use `wasm_open_kv` and `wasm_call_kv` to retain guest memory, tables and globals across calls. The first call runs startup unless you use `wasm_start_kv` to run it separately. Each invocation has an independent fuel and log budget. Invalid host arguments leave the guest callable. A guest trap or invalid canonical result poisons the instance. A WIT error still allows further calls.
 
-The differential checks the three fault variants, call fuel, UTF-8 and malformed component graphs. A stateful variant runs a start function, updates a mutable global and changes its log message in memory on each call. Wasmtime separately charges four fuel units during instantiation of this KV fixture. The startup comparison subtracts the cost of the same fixture without the start function.
+The KV host supports `get`, `put`, `span` and `rename` in addition to `floor`. The default host has no entries and denies writes. Set `wasm_kv_capacity` before startup to allow up to 4,096 entries per guest. At capacity, overwriting a key succeeds and inserting a new one returns `quota`. Keys are numeric. As in the Rust fixture, `rename` validates both UTF-8 names and returns false, and `span` returns its two bounds.
 
-These are opt-in execution paths. The KV linker admits the fixture's interface subset, one-page memory provider and instance layout. The other store operations, general stack switching, the full SimPulse journal with timer and I/O events, and production scheduling still use the Rust host.
+The differential checks records, tuples, the three fault variants, call fuel, UTF-8 and malformed component graphs. The two engines run the same read-only and writable store calls, including full stores, and check traps for invalid levels and result pointers. A stateful variant runs a start function, updates a mutable global and changes its log message in memory on each call. Wasmtime separately charges four fuel units during instantiation of this KV fixture. The startup comparison subtracts the cost of the same fixture without the start function.
+
+These are opt-in execution paths. The KV linker admits the fixture's interface subset, one-page memory provider and instance layout. Cursor bindings are generated but their runtime operations are outside this profile. General stack switching, the full SimPulse journal with timer and I/O events, and production scheduling still use the Rust host.
 
 ## Stream filters
 

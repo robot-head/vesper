@@ -122,8 +122,10 @@
 //! in `value`. Guest traps use the separate `status` field.
 //! `wasm_open_kv` validates a reusable guest. `wasm_start_kv` runs the
 //! optional start function once, or `wasm_call_kv` starts the instance
-//! on first use. Each call has its own fuel and message budget. Guest
-//! traps and invalid lifted results poison the instance.
+//! on first use. Before startup, `wasm_kv_capacity` can enable a private
+//! key-value store of up to 4,096 entries. Zero keeps the default read-only
+//! store. Each call has its own fuel and message budget. Guest traps and
+//! invalid lifted results poison the instance.
 pub use crate::binding::{
     CoreInstance, CoreStore, FilterRing, KvInstance, PluginHost, PluginJob,
     repr::{
@@ -134,11 +136,12 @@ pub use crate::binding::{
     wasm_attach_pair, wasm_call, wasm_call_kv, wasm_cancel, wasm_core, wasm_destroy, wasm_dispatch,
     wasm_filter_metrics, wasm_filter_ring, wasm_host, wasm_import_storage, wasm_install_elements,
     wasm_instantiate, wasm_instantiate_component, wasm_invoke, wasm_invoke_member,
-    wasm_invoke_shared, wasm_job, wasm_kv, wasm_lease_slot, wasm_link_core, wasm_link_libraries,
-    wasm_open_core, wasm_open_kv, wasm_play_journal, wasm_plugin, wasm_poll, wasm_progress,
-    wasm_read_global, wasm_read_member, wasm_record_journal, wasm_register_component,
-    wasm_release_slot, wasm_replay, wasm_schedule, wasm_share_memory, wasm_share_table,
-    wasm_start_kv, wasm_state, wasm_take_rejections, wasm_validate_core, wasm_values,
+    wasm_invoke_shared, wasm_job, wasm_kv, wasm_kv_capacity, wasm_lease_slot, wasm_link_core,
+    wasm_link_libraries, wasm_open_core, wasm_open_kv, wasm_play_journal, wasm_plugin, wasm_poll,
+    wasm_progress, wasm_read_global, wasm_read_member, wasm_record_journal,
+    wasm_register_component, wasm_release_slot, wasm_replay, wasm_schedule, wasm_share_memory,
+    wasm_share_table, wasm_start_kv, wasm_state, wasm_take_rejections, wasm_validate_core,
+    wasm_values,
 };
 
 /// Blob host operations that can report table rejections.

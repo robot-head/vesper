@@ -633,8 +633,73 @@ const KV_GUEST: &str = r#"
 )
 "#;
 
+#[cfg(not(target_arch = "wasm32"))]
+fn kv_store_component() -> String {
+    let source = KV_GUEST
+        .replace(
+            r#"(export "floor" (func (param "l" $l) (result $l)))"#,
+            r#"(export "floor" (func (param "l" $l) (result $l)))
+    (export "fault" (type $err (eq $fault)))
+    (type $record (record (field "key" u64) (field "value" u64) (field "level" $l) (field "type" u32)))
+    (export "entry" (type $entry (eq $record)))
+    (export "get" (func (param "key" u64) (result (result $entry (error $err)))))
+    (export "put" (func (param "e" $entry) (result (result (error $err)))))
+    (export "span" (func (param "lo" u64) (param "hi" u64) (result (tuple u64 u64))))
+    (export "rename" (func (param "old" string) (param "new" string) (result bool)))"#,
+        )
+        .replace(
+            "(core module $m\n",
+            r#"(core func $get (canon lower (func $store "get") (memory $memory)))
+  (core func $put (canon lower (func $store "put") (memory $memory)))
+  (core func $span (canon lower (func $store "span") (memory $memory)))
+  (core func $rename (canon lower (func $store "rename") (memory $memory)))
+  (core module $m
+    (import "h" "get" (func $get (param i64 i32)))
+    (import "h" "put" (func $put (param i64 i64 i32 i32 i32)))
+    (import "h" "span" (func $span (param i64 i64 i32)))
+    (import "h" "rename" (func $rename (param i32 i32 i32 i32) (result i32)))
+"#,
+        )
+        .replace(
+            r#"(export "log" (func $log))"#,
+            r#"(export "log" (func $log))
+    (export "get" (func $get)) (export "put" (func $put))
+    (export "span" (func $span)) (export "rename" (func $rename))"#,
+        );
+    let (prefix, rest) = source
+        .split_once("(if (i64.eqz (local.get $seed))")
+        .unwrap();
+    let (_, suffix) = rest.split_once("(core instance $i").unwrap();
+    format!(
+        r#"{prefix}(call $get (local.get $seed) (i32.const 0))
+      (call $put (local.get $seed) (i64.const 9) (i32.const 1) (i32.const 5) (i32.const 32))
+      (call $span (local.get $seed) (i64.const -1) (i32.const 72))
+      (if (call $rename (i32.const 64) (i32.const 2) (i32.const 65) (i32.const 1))
+        (then unreachable))
+      (if (i64.eq (local.get $seed) (i64.const -1))
+        (then
+          (i32.store8 (i32.const 0) (i32.const 0))
+          (i64.store (i32.const 8) (i64.add (i64.load (i32.const 72)) (i64.load (i32.const 80))))
+          (return (i32.const 0))))
+      ;; Return a put error for key zero or exhausted capacity.
+      (if (i32.load8_u (i32.const 32)) (then
+        (if (i32.or (i64.eqz (local.get $seed)) (i32.eq (i32.load8_u (i32.const 40)) (i32.const 2)))
+          (then (return (i32.const 32))))))
+      ;; Return a get error directly. Otherwise verify all fields of the entry.
+      (if (i32.load8_u (i32.const 0)) (then (return (i32.const 0))))
+      (if (i64.ne (i64.load (i32.const 8)) (local.get $seed)) (then unreachable))
+      (if (i32.ne (i32.load8_u (i32.const 24)) (i32.const 1)) (then unreachable))
+      (if (i32.ne (i32.load (i32.const 28)) (i32.const 5)) (then unreachable))
+      (i64.store (i32.const 8) (i64.load (i32.const 16)))
+      (i32.const 0)))
+  (core instance $i{suffix}"#
+    )
+}
+
 #[derive(Default)]
 struct KvHost {
+    capacity: u32,
+    entries: std::collections::BTreeMap<u64, kv_bindings::types::Entry>,
     logged: Vec<String>,
     floors: u32,
 }
@@ -665,13 +730,25 @@ impl kv_bindings::store::Host for KvHost {
         &mut self,
         key: u64,
     ) -> wasmtime::Result<Result<kv_bindings::types::Entry, kv_bindings::types::Fault>> {
-        Ok(Err(kv_bindings::types::Fault::Missing(key)))
+        Ok(self
+            .entries
+            .get(&key)
+            .copied()
+            .ok_or(kv_bindings::types::Fault::Missing(key)))
     }
     fn put(
         &mut self,
-        _: kv_bindings::types::Entry,
+        entry: kv_bindings::types::Entry,
     ) -> wasmtime::Result<Result<(), kv_bindings::types::Fault>> {
-        Ok(Err(kv_bindings::types::Fault::Denied))
+        use kv_bindings::types::Fault;
+        if self.capacity == 0 {
+            return Ok(Err(Fault::Denied));
+        }
+        if self.entries.len() == self.capacity as usize && !self.entries.contains_key(&entry.key) {
+            return Ok(Err(Fault::Quota(self.capacity)));
+        }
+        self.entries.insert(entry.key, entry);
+        Ok(Ok(()))
     }
     fn span(&mut self, lo: u64, hi: u64) -> wasmtime::Result<(u64, u64)> {
         Ok((lo, hi))
@@ -770,6 +847,121 @@ fn generated_kv_bindings_round_trip_enums_variants_and_strings() {
         assert_eq!(logged, store.data().logged);
         assert_eq!(floors, u64::from(store.data().floors));
         assert_eq!(consumed, KV_BUDGET - store.get_fuel().unwrap());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn kv_store_record_tuple_and_string_imports_match_wasmtime() {
+    use kv_bindings::types::Fault;
+    use vesper_nexus::interpreter::{OK, wasm_call_kv, wasm_kv_capacity, wasm_open_kv};
+    const MISSING: u64 = 0;
+    const DENIED: u64 = 1;
+    const QUOTA: u64 = 2;
+    let source = kv_store_component();
+    let bytes = wat::parse_str(&source).unwrap();
+    for capacity in [0, 1, 2] {
+        let (mut store, exports) = kv_instance(&source);
+        store.data_mut().capacity = capacity;
+        let mut guest = wasm_open_kv(&bytes).unwrap();
+        assert!(wasm_kv_capacity(&mut guest, u64::MAX).is_err());
+        wasm_kv_capacity(&mut guest, capacity.into()).unwrap();
+        let mut messages = [0; 2];
+        for key in [1, 1, 0, 2, 0, u64::MAX, 1] {
+            store.set_fuel(KV_BUDGET).unwrap();
+            let (expected,) = exports.run.call(&mut store, (key,)).unwrap();
+            let actual = wasm_call_kv(&mut guest, "run", &[key], KV_BUDGET, 0, 0, &mut messages);
+            assert_eq!(actual.status, OK, "{actual:?}");
+            assert_eq!(actual.consumed, KV_BUDGET - store.get_fuel().unwrap());
+            assert_eq!(&messages, b"kv");
+            let result = if actual.failed.get() {
+                Err(match actual.fault {
+                    MISSING => Fault::Missing(actual.value),
+                    DENIED => Fault::Denied,
+                    QUOTA => Fault::Quota(actual.value.try_into().unwrap()),
+                    other => panic!("unexpected fault {other}"),
+                })
+            } else {
+                Ok(actual.value)
+            };
+            assert_eq!(result, expected, "key {key}, capacity {capacity}");
+            assert!(wasm_kv_capacity(&mut guest, 0).is_err());
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn kv_store_imports_check_signatures_and_result_memory() {
+    use vesper_nexus::interpreter::{BOUNDS, INVALID, POISONED, wasm_call_kv, wasm_open_kv};
+    let source = kv_store_component();
+    for (from, to) in [
+        ("(field \"value\" u64)", "(field \"value\" u32)"),
+        ("(field \"level\" $l)", "(field \"level\" u32)"),
+        ("(param i64 i64 i32 i32 i32)", "(param i64 i32 i64 i32 i32)"),
+        ("(tuple u64 u64)", "(tuple u64 u32)"),
+        (
+            "(func $store \"span\") (memory $memory)",
+            "(func $store \"span\")",
+        ),
+        ("(func $store \"get\")", "(func $store \"put\")"),
+        ("(param \"new\" string)", "(param \"new\" bool)"),
+    ] {
+        let bytes = wat::parse_str(source.replace(from, to)).unwrap();
+        assert!(wasm_open_kv(&bytes).is_err(), "{from}");
+    }
+    let bad_utf8 = source.replace(
+        "(data (i32.const 64)",
+        r#"(data (i32.const 99) "\ff") (data (i32.const 64)"#,
+    );
+    for (text, code) in [
+        (
+            source.replace(
+                "$get (local.get $seed) (i32.const 0)",
+                "$get (local.get $seed) (i32.const 1)",
+            ),
+            BOUNDS,
+        ),
+        (
+            source.replace(
+                "(i32.const 5) (i32.const 32)",
+                "(i32.const 5) (i32.const 65520)",
+            ),
+            BOUNDS,
+        ),
+        (
+            source.replace(
+                "(i64.const -1) (i32.const 72)",
+                "(i64.const -1) (i32.const 65528)",
+            ),
+            BOUNDS,
+        ),
+        (
+            source.replace("(i32.const 1) (i32.const 5)", "(i32.const 2) (i32.const 5)"),
+            INVALID,
+        ),
+        (
+            source.replace(
+                "(i32.const 65) (i32.const 1)",
+                "(i32.const 65536) (i32.const 1)",
+            ),
+            BOUNDS,
+        ),
+        (
+            bad_utf8.replace(
+                "(i32.const 65) (i32.const 1)",
+                "(i32.const 99) (i32.const 1)",
+            ),
+            INVALID,
+        ),
+    ] {
+        let (mut store, exports) = kv_instance(&text);
+        let mut guest = wasm_open_kv(&wat::parse_str(&text).unwrap()).unwrap();
+        for expected in [code, POISONED] {
+            assert!(exports.run.call(&mut store, (1,)).is_err());
+            let actual = wasm_call_kv(&mut guest, "run", &[1], KV_BUDGET, 0, 0, &mut [0; 2]);
+            assert_eq!(actual.status, expected);
+        }
     }
 }
 

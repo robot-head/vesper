@@ -1,5 +1,5 @@
-// Host signatures and canonical lowering for the string and enum imports.
-use self::binary::{EMPTY, I32, BOUNDS, INVALID, LINK_ERROR};
+// Host signatures and canonical lowering for plugin-kv.
+use self::binary::{EMPTY, I32, I64, BOUNDS, INVALID, LINK_ERROR};
 use self::blob::{
     parameter as blob_parameter, result_type as blob_result, Handles, handles, Audit, audit
 };
@@ -7,32 +7,86 @@ use self::blob::{
 pub const FLOOR: u64 = 10;
 pub const LOG: u64 = 11;
 pub const SHARED_MEMORY: u64 = 12;
+pub const KV_GET: u64 = 13;
+pub const KV_PUT: u64 = 14;
+pub const KV_SPAN: u64 = 15;
+pub const KV_RENAME: u64 = 16;
 pub const LEVELS: u64 = 2;
 const STRING_WORDS: u64 = 2;
+pub const PAIR: u64 = 2;
+pub const ENTRY_FIELDS: u64 = 4;
+pub const MAX_KV_ENTRIES: u64 = 4096;
+pub const RESULT_SIZE: u64 = 24;
+pub const RESULT_PAYLOAD: u64 = 8;
+pub const FAULT_PAYLOAD: u64 = 16;
+pub const DENIED: u8 = 1;
+pub const QUOTA: u8 = 2;
+pub const ERR: u8 = 1;
+const MISSING: u8 = 0;
+const SUCCESS: u8 = 0;
+const WORD_BYTES: u64 = 8;
+const SPAN_SIZE: u64 = WORD_BYTES *% PAIR;
+const ENTRY_RESULT_SIZE: u64 = 32;
+const VALUE_OFFSET: u64 = 8;
+const LEVEL_OFFSET: u64 = 16;
+const TYPE_OFFSET: u64 = 20;
 
 pub fn parameters(symbol: u64) -> u64 {
-    if symbol == LOG { STRING_WORDS } else { 1 }
+    if symbol == LOG {
+        STRING_WORDS
+    } else if symbol == KV_GET {
+        PAIR
+    } else if symbol == KV_PUT {
+        ENTRY_FIELDS +% 1
+    } else if symbol == KV_SPAN {
+        PAIR +% 1
+    } else if symbol == KV_RENAME {
+        PAIR *% STRING_WORDS
+    } else {
+        1
+    }
 }
 
-pub fn parameter(symbol: u64) -> u8 {
-    if symbol == LOG || symbol == FLOOR {
+pub fn parameter(symbol: u64, pos: u64) -> u8 {
+    if symbol == LOG || symbol == FLOOR || symbol == KV_RENAME {
         I32
+    } else if symbol == KV_GET {
+        if pos == 0 { I64 } else { I32 }
+    } else if symbol == KV_PUT || symbol == KV_SPAN {
+        if pos < PAIR { I64 } else { I32 }
     } else {
         blob_parameter(symbol)
     }
 }
 
 pub fn result_type(symbol: u64) -> u8 {
-    if symbol == LOG {
+    if symbol == LOG || symbol == KV_GET || symbol == KV_PUT || symbol == KV_SPAN {
         EMPTY
-    } else if symbol == FLOOR {
+    } else if symbol == FLOOR || symbol == KV_RENAME {
         I32
     } else {
         blob_result(symbol)
     }
 }
 
+pub copy struct Entry {
+    key: u64,
+    value: u64,
+    level: u8,
+    tag: u32
+}
+
+pub struct KvData {
+    capacity: u64,
+    entries: ChunkSeq[Entry]
+}
+
+pub fn kv_data() -> KvData {
+    KvData { capacity: 0, entries: ChunkSeq::new[Entry]() }
+}
+
 pub struct Store {
+    data: KvData,
     audit: Audit,
     local: Handles,
     low: u64,
@@ -45,6 +99,7 @@ pub struct Store {
 
 pub fn store(low: u64, high: u64, limit: u64) -> Store {
     Store {
+        data: kv_data(),
         audit: audit(false),
         low,
         high,
@@ -53,6 +108,88 @@ pub fn store(low: u64, high: u64, limit: u64) -> Store {
         limit,
         messages: ChunkSeq::new[u8](),
         local: handles(false)
+    }
+}
+
+fn check_result(in mem: Slice[u8], ptr: u64, size: u64) eff [Fail[u64]] {
+    if ptr % WORD_BYTES != 0 || ptr +% size > mem.len() {
+        Fail::raise(BOUNDS);
+    }
+}
+
+fn find_entry(in data: KvData, key: u64) -> u64 {
+    for i in 0..data.entries.len() {
+        if let Option::Some(e) = data.entries.try_get(i) {
+            if e.key == key {
+                return i;
+            }
+        }
+    }
+    data.entries.len()
+}
+
+pub fn kv_get(in data: KvData, key: u64, inout mem: Slice[u8], ptr: u64) eff [Fail[u64]] {
+    check_result(in mem, ptr, ENTRY_RESULT_SIZE);
+    let base = ptr +% RESULT_PAYLOAD;
+    let index = find_entry(in data, key);
+    if let Option::Some(e) = data.entries.try_get(index) {
+        mem.try_set(ptr, SUCCESS);
+        mem.try_write_u64_le(base, e.key);
+        mem.try_write_u64_le(base +% VALUE_OFFSET, e.value);
+        mem.try_set(base +% LEVEL_OFFSET, e.level);
+        mem.try_write_u32_le(base +% TYPE_OFFSET, e.tag);
+    } else {
+        mem.try_set(ptr, ERR);
+        mem.try_set(base, MISSING);
+        mem.try_write_u64_le(ptr +% FAULT_PAYLOAD, key);
+    }
+}
+
+pub fn kv_put(
+    inout data: KvData,
+    key: u64,
+    value: u64,
+    level: u64,
+    tag: u64,
+    inout mem: Slice[u8],
+    ptr: u64
+) eff [Fail[u64]] {
+    check_result(in mem, ptr, RESULT_SIZE);
+    if level >= LEVELS {
+        Fail::raise(INVALID);
+    }
+    let index = find_entry(in data, key);
+    if data.capacity == 0 {
+        mem.try_set(ptr, ERR);
+        mem.try_set(ptr +% RESULT_PAYLOAD, DENIED);
+    } else if index == data.capacity {
+        mem.try_set(ptr, ERR);
+        mem.try_set(ptr +% RESULT_PAYLOAD, QUOTA);
+        mem.try_write_u32_le(ptr +% FAULT_PAYLOAD, wrapping_u32(data.capacity));
+    } else {
+        let e = Entry { key, value, level: wrapping_u8(level), tag: wrapping_u32(tag) };
+        if index == data.entries.len() {
+            data.entries.push(e);
+        } else {
+            data.entries.try_set(index, e);
+        }
+        mem.try_set(ptr, SUCCESS);
+    }
+}
+
+pub fn kv_span(lo: u64, hi: u64, inout mem: Slice[u8], ptr: u64) eff [Fail[u64]] {
+    check_result(in mem, ptr, SPAN_SIZE);
+    mem.try_write_u64_le(ptr, lo);
+    mem.try_write_u64_le(ptr +% WORD_BYTES, hi);
+}
+
+pub fn check_string(in mem: Slice[u8], ptr: u64, len: u64) eff [Fail[u64]] {
+    let end = ptr +% len;
+    if end > mem.len() {
+        Fail::raise(BOUNDS);
+    }
+    if let Option::None = String::from_utf8(in mem[ptr..end]) {
+        Fail::raise(INVALID);
     }
 }
 
@@ -69,15 +206,10 @@ pub fn floor(inout host.{floors, low, high}: Store, level: u64) -> u64 eff [Fail
 }
 
 pub fn log(inout host: Store, in mem: Slice[u8], ptr: u64, len: u64) eff [Fail[u64]] {
-    let end = ptr +% len;
-    if end > mem.len() || len > host.limit -% host.messages.len() {
+    if len > host.limit -% host.messages.len() {
         Fail::raise(BOUNDS);
     }
-    match String::from_utf8(in mem[ptr..end]) {
-        Option::Some(_) => {
-            host.messages.extend(in mem[ptr..end]);
-            host.logs = host.logs +% 1;
-        },
-        Option::None => Fail::raise(INVALID),
-    }
+    check_string(in mem, ptr, len);
+    host.messages.extend(in mem[ptr..ptr +% len]);
+    host.logs = host.logs +% 1;
 }
