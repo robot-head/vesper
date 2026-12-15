@@ -200,6 +200,97 @@ mod reusable {
         assert_eq!(wasm_register_component(&mut hosts.port, &bytes), Ok(1));
     }
 
+    const CLEANUP: &str = r#"(component
+        (core module $m
+            (global $last (mut i64) (i64.const 0))
+            (func (export "step") (param i32 i64) (result i64)
+                (i64.add (local.get 1) (global.get $last)))
+            (func $bump (param i64)
+                (global.set $last (i64.add (local.get 0) (i64.const 1))))
+            (func (export "after") (param i64) (local $n i32)
+                (local.set $n (i32.const 64))
+                (loop
+                    (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+                    (br_if 0 (local.get $n)))
+                (call $bump (local.get 0))))
+        (core instance $i (instantiate $m))
+        (func (export "run") (param "scenario" u32) (param "arg" u64) (result s64)
+            (canon lift (core func $i "step") (post-return (core func $i "after")))))"#;
+
+    #[test]
+    fn post_return_preserves_the_lifted_result_across_preemption() {
+        const QUANTUM: u64 = 10;
+        let mut hosts = Hosts::new(CLEANUP, 1);
+        let mut guest = hosts.instantiate(A, FUEL);
+        assert_eq!(hosts.run(&mut guest, scenario::HAPPY, 3), 3);
+        let request = PluginRequest {
+            id: guest.instance_id(),
+            scenario: u64::from(scenario::HAPPY),
+            arg: 5,
+            quantum: QUANTUM,
+            deadline: u64::MAX,
+        };
+        wasm_admit(&mut hosts.port, &[request]).unwrap();
+        let value = hosts
+            .engine
+            .call_run(&mut guest, scenario::HAPPY, 5)
+            .unwrap();
+        assert_eq!(value, 9);
+        loop {
+            let event = wasm_dispatch(&mut hosts.port, 0).unwrap();
+            if event.status == PREEMPTED {
+                continue;
+            }
+            assert_eq!(event.status, OK);
+            assert!(event.slice > 1);
+            assert_eq!(event.value, value as u64);
+            break;
+        }
+        hosts.check(&guest);
+        assert_eq!(hosts.run(&mut guest, scenario::HAPPY, 2), 12);
+        hosts.destroy(guest);
+    }
+
+    #[test]
+    fn cleanup_spends_the_call_budget_and_traps_poison_the_guest() {
+        const SHORT_BUDGET: u64 = 50;
+        for (budget, body, status) in [
+            (SHORT_BUDGET, "(call $bump (local.get 0))", OUT_OF_FUEL),
+            (FUEL, "unreachable", UNREACHABLE),
+        ] {
+            let text = CLEANUP.replace("(call $bump (local.get 0))", body);
+            let mut hosts = Hosts::new(&text, 1);
+            let mut guest = hosts.instantiate(A, budget);
+            let id = guest.instance_id();
+            assert!(
+                hosts
+                    .engine
+                    .call_run(&mut guest, scenario::HAPPY, 5)
+                    .is_err()
+            );
+            let failure = wasm_call(&mut hosts.port, id, scenario::HAPPY, 5);
+            assert_eq!(failure.status, status);
+            hosts.check(&guest);
+            hosts.run(&mut guest, scenario::HAPPY, 5);
+            hosts.destroy(guest);
+        }
+    }
+
+    #[test]
+    fn malformed_post_return_is_rejected_before_admission() {
+        const OPTION: &str = r#"(post-return (core func $i "after"))"#;
+        let engine = NexusEngine::new(NexusConfig::default()).unwrap();
+        for replacement in [
+            format!("{OPTION} {OPTION}"),
+            r#"(post-return (core func $i "step"))"#.to_owned(),
+            r#"(post-return (core func $i "missing"))"#.to_owned(),
+        ] {
+            let bytes = wat::parse_str(CLEANUP.replace(OPTION, &replacement)).unwrap();
+            assert!(engine.compile(&bytes).is_err());
+            assert!(wasm_host(&bytes, 1).is_err());
+        }
+    }
+
     const MULTI_EXPORT: &str = r#"(component
         (core module $m
             (global $sum (mut i64) (i64.const 0))
