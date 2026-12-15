@@ -728,6 +728,35 @@ with only `propext` and `Quot.sound`. This verifies the generated
 exchange loops for arbitrary inputs and rounds. It leaves the enclosing
 Loom sorting and diagnostic coverage proof open.
 
+## Chapter 1 Loom dense numbering (#7802)
+
+**Owner review required** for the Typst changes. Extraction now includes
+`dense` and checks both assignments in `solve` before row initialization.
+Controls reject removal of either assignment. `dense_indices` proves
+termination for the executable and fuel blocks for either Boolean mode.
+Given a mark array and destination map of length `k` and an empty
+destination list, the result is the ascending list of marked IDs.
+The map at each such ID contains its position. The other map and list
+are preserved and every mark is clear.
+
+`numbered_features` derives the `FeatureSpan` lookup and row conditions
+after initialization for any valid interval of marked targets, live
+package and representable feature matrix. `numbered_caps` establishes
+the scratch invariant immediately after the capability pass. The source
+of the marks, initial selection tables and complete feature traversal
+still require proof.
+
+The worklist commands below with the same Stage 2 CLI produced
+identical optimized and unoptimized extraction with module SHA-256
+`f5e179402958f76cadff23591883f1aa24280d470b4ced5839cc86bc208c6d77`.
+Lean compiled without warnings and registered replay verified 301
+roots with the required dependencies and only `propext`,
+`Classical.choice` and `Quot.sound`. Formatting and package checking
+passed. Lint found no diagnostics with partial graph coverage. The
+standalone probe returned 0 across 23 lifted test bodies. The new
+case exercises repeated marks, gaps, both endpoints, an empty pass,
+inverse lookups and preservation of the other index.
+
 ## Chapter 1 Loom root requests and manifest defaults (#7802)
 
 **Owner review required** for the Typst changes. The repeated feature
@@ -3912,7 +3941,7 @@ are filters for the Cargo commands below.
 | 20 | Fiber and driver state | `callee_saved_registers_survive_interleaved_switches`, `kernel_cancellation_during_io_on_every_host_driver` |
 | 21 | Prediction tables | `bracket_predictions_agree_with_the_parser`, `prediction_replay_rejects_missing_closure_facts` |
 | 22 | Macro limits | `quotation_bindings_and_runtime_caps_limit_cached_and_fresh_runs`, `a_nested_component_cannot_widen_an_ancestor_mount_grant` |
-| 23 | Loom and export transport | `LoomCorrespondence.checked_complete`, `initial_rows`, `root_request`, `default_request`, `test_request_features`, `test_initialize_rows`, `checked_foreign`, `foreign_exact`, `test_foreign_head`, `test_foreign_warning`, `test_complete_snapshot`, `test_snapshot_ranges`, `test_sorted_snapshot`, `test_final_reports`, `test_index_order_and_reuse`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
+| 23 | Loom and export transport | `LoomCorrespondence.checked_complete`, `initial_rows`, `dense_indices`, `numbered_features`, `test_dense_indices`, `root_request`, `default_request`, `test_request_features`, `test_initialize_rows`, `checked_foreign`, `foreign_exact`, `test_foreign_head`, `test_foreign_warning`, `test_complete_snapshot`, `test_snapshot_ranges`, `test_sorted_snapshot`, `test_final_reports`, `test_index_order_and_reuse`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
 | 24 | Compiler correspondence | The fixed point, export image checks, negative controls and chapter dependency replay are described below. |
 | 25 | WAL executable | The first and final compiler generations reproduced the same program. Its entry passed all seven cases. |
 | 26 | Unwind diagnostic | `chapter_one_wal_exits_preserve_ownership`, `result_propagation_stops_at_the_matching_handler` |
