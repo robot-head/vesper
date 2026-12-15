@@ -359,7 +359,7 @@ pub struct DecodedBatch {
 struct RxStream {
     ty: ArrowPayloadType,
     reader: IpcReader,
-    bytes: usize,
+    remaining: u64,
 }
 
 pub struct OtapDecoder {
@@ -555,16 +555,16 @@ impl OtapDecoder {
                 RxStream {
                     ty,
                     reader: IpcReader::default(),
-                    bytes: 0,
+                    remaining: self.limits.max_stream_bytes as u64,
                 },
             );
         }
         let stream = self.streams.get_mut(schema_id).expect("present");
-        stream.bytes = stream
-            .bytes
-            .checked_add(bytes.len())
-            .filter(|b| *b <= self.limits.max_stream_bytes)
-            .ok_or(DecodeError::StreamTooLarge)?;
+        if crate::binding::otap_charge_budget(&mut stream.remaining, bytes.len() as u64)
+            != DOMAIN_OK
+        {
+            return Err(DecodeError::StreamTooLarge);
+        }
         let max_rows = self.limits.max_rows;
         let max_decompressed = self.limits.max_decompressed_bytes;
         let reader = &mut stream.reader;
@@ -575,11 +575,11 @@ impl OtapDecoder {
             .map_err(|_| DecodeError::DecoderPanic)??;
         // Decompressed bytes count toward the lifetime limit too: dictionary
         // deltas keep them, so compression cannot bypass the growth bound.
-        stream.bytes = stream
-            .bytes
-            .checked_add(decompressed)
-            .filter(|b| *b <= self.limits.max_stream_bytes)
-            .ok_or(DecodeError::StreamTooLarge)?;
+        if crate::binding::otap_charge_budget(&mut stream.remaining, decompressed as u64)
+            != DOMAIN_OK
+        {
+            return Err(DecodeError::StreamTooLarge);
+        }
         if batches.len() > 1 {
             return Err(DecodeError::RecordBatchCount(batches.len()));
         }
@@ -726,12 +726,37 @@ fn fixed(c: Option<C<'_>>, n: usize, width: usize) -> Result<Vec<Option<Vec<u8>>
         _ => Err(DecodeError::ColumnType(c.name)),
     }
 }
-fn take_str(budget: &Cell<usize>, s: &str) -> Result<String, DecodeError> {
+fn charge_copy(budget: &Cell<usize>, cost: usize) -> Result<(), DecodeError> {
     let mut left = budget.get() as u64;
-    if crate::binding::otap_charge_budget(&mut left, s.len() as u64) != DOMAIN_OK {
+    if crate::binding::otap_charge_budget(&mut left, cost as u64) != DOMAIN_OK {
         return Err(DecodeError::DecodedTooLarge);
     }
     budget.set(left as usize);
+    Ok(())
+}
+
+#[test]
+fn copy_charges_match_checked_subtraction() {
+    for limit in [0, 1, 255, usize::MAX] {
+        for cost in [0, 1, 254, 255, 256, usize::MAX] {
+            let budget = Cell::new(limit);
+            let result = charge_copy(&budget, cost);
+            match limit.checked_sub(cost) {
+                Some(left) => {
+                    result.unwrap();
+                    assert_eq!(budget.get(), left);
+                }
+                None => {
+                    assert!(matches!(result, Err(DecodeError::DecodedTooLarge)));
+                    assert_eq!(budget.get(), limit);
+                }
+            }
+        }
+    }
+}
+
+fn take_str(budget: &Cell<usize>, s: &str) -> Result<String, DecodeError> {
+    charge_copy(budget, s.len())?;
     Ok(s.to_owned())
 }
 /// Strings from plain `Utf8` or `Dictionary<u8|u16|u32, Utf8>` columns,
@@ -793,11 +818,7 @@ fn binaries(
         .iter()
         .map(|v| {
             v.map(|v| {
-                let left = budget
-                    .get()
-                    .checked_sub(v.len())
-                    .ok_or(DecodeError::DecodedTooLarge)?;
-                budget.set(left);
+                charge_copy(budget, v.len())?;
                 Ok(v.to_vec())
             })
             .transpose()
@@ -1088,11 +1109,7 @@ impl<T: Clone + Weight> ByParent<T> {
                 .iter()
                 .try_fold(0usize, |acc, item| acc.checked_add(item.weight()))
                 .ok_or(DecodeError::DecodedTooLarge)?;
-            let left = budget
-                .get()
-                .checked_sub(cost)
-                .ok_or(DecodeError::DecodedTooLarge)?;
-            budget.set(left);
+            charge_copy(budget, cost)?;
         }
         Ok(group.clone())
     }

@@ -102,7 +102,13 @@ not a general untrusted Arrow validator or a Grammar ([manuscript §30](../../do
 
 ## Vesper OTAP candidates
 
-Three additional Loom packages run alongside the Rust OTAP implementation.
+The receiver uses Vesper to track the main signal and related records in a
+single pass. It checks the final signal after reading the IPC records so
+record errors take precedence. Vesper charges each stream for incoming
+bytes and expanded compressed buffers. Decoded strings, binary cells and
+repeated groups share a separate per-batch copy budget.
+
+Additional Loom packages run alongside the Rust OTAP implementation.
 Rust still plans columns, manages schemas and dictionaries, and supplies the
 production client and server. The following tests exercise the candidates
 directly through their generated native bindings.
