@@ -208,7 +208,8 @@ def freshInst (f : Func) := n32 f.insts.size.toUInt64
 def SingleRow (b : Builder) (d : InstData) (f : Func) (i : UInt32) : Prop :=
   let row := «Func::inst» f i
   row.cat = d.cat ∧ row.op = d.op ∧ row.ty = d.ty ∧ row.block = b.position ∧
-    row.a0 = d.a0 ∧ row.an = d.an ∧ row.r0 = n32 b.f.results.size.toUInt64 ∧ row.rn = 1
+    row.a0 = d.a0 ∧ row.an = d.an ∧ row.r0 = n32 b.f.results.size.toUInt64 ∧ row.rn = 1 ∧
+    row.flags = d.flags
 
 structure Allocated (b : Builder) (d : InstData) (ty : UInt32) (out : UInt32 × Builder) : Prop where
   id : out.1 = freshInst b.f
@@ -272,7 +273,7 @@ theorem allocated_one (b : Builder) (d : InstData) (ty : UInt32)
 theorem result_reads (b : Builder) (d : InstData) (ty : UInt32) (out : UInt32 × Builder)
     (paid : Allocated b d ty out) (room : b.f.results.size < 2^32) :
     oneAnswer out = (answerId b.f,out.2) := by
-  obtain ⟨_,_,_,_,_,_,start,len⟩ := paid.data
+  obtain ⟨_,_,_,_,_,_,start,len,_⟩ := paid.data
   have offset : (w (n32 b.f.results.size.toUInt64) + w 0).toNat = b.f.results.size := by
     rw [show w 0 = 0 by rfl,UInt64.add_zero,widen,narrow _ room]
   have valid := beq_eq_false_iff_ne.mpr paid.present

@@ -130,9 +130,9 @@ structure Preserved (s t : MachineState) : Prop where
   kept : Extends s.b t.b
   old : ∀ {id v}, SSAWord s id v → SSAWord t id v
 
-theorem previous_value {s t : MachineState} {op : WordOp} {x y : UInt32} {v : UInt64}
+theorem previous_value {s t : MachineState} {d : InstData} {ty : UInt32} {x y : UInt32} {v : UInt64}
     {id : UInt32} (room : Room s.b 2)
-    (saved : Generated s.b (binData s.b op.source x) #[x,y] («Builder::ty_of» s.b x) (id,t.b))
+    (saved : Generated s.b d #[x,y] ty (id,t.b))
     (env : t.env = fun k => if k = id then v else s.env k) :
     Preserved s t := by
   refine ⟨saved.preserves,?_⟩
@@ -143,7 +143,7 @@ theorem previous_value {s t : MachineState} {op : WordOp} {x y : UInt32} {v : UI
     rw [fresh]
     exact narrow _ (Nat.lt_trans room.vals invalid.toNat_lt)
   have before : k ≠ id := by intro same; rw [same] at bounds; omega
-  have values : t.b.f.vals = s.b.f.vals.push ⟨resultKind,t.b.last,0,«Builder::ty_of» s.b x⟩ := saved.values
+  have values : t.b.f.vals = s.b.f.vals.push ⟨resultKind,t.b.last,0,ty⟩ := saved.values
   refine ⟨⟨live.valid.1,by rw [values,Array.size_push]; omega⟩,?_,?_⟩
   · have kept : «Func::val» t.b.f k = «Func::val» s.b.f k := by
       simp only [«Func::val»,«$block_Func::val_0»,widen,values,Array.getElem?_push_lt bounds,
@@ -153,9 +153,9 @@ theorem previous_value {s t : MachineState} {op : WordOp} {x y : UInt32} {v : UI
     exact same.trans live.ty
   · simp only [env,ite_eq_right before,live.read]
 
-theorem available_next {s t : MachineState} {n : Nat} {op : WordOp} {x y id : UInt32}
+theorem available_next {s t : MachineState} {n : Nat} {d : InstData} {ty : UInt32} {x y id : UInt32}
     (room : Available s (n+1))
-    (saved : Generated s.b (binData s.b op.source x) #[x,y] («Builder::ty_of» s.b x) (id,t.b)) :
+    (saved : Generated s.b d #[x,y] ty (id,t.b)) :
     Available t n := by
   have a : t.b.f.vals.size = s.b.f.vals.size+1 := by
     have eq := saved.values
@@ -184,8 +184,10 @@ theorem word_step (seeds : ArithmeticSeeds) (op : WordOp)
     unfold out
     simp only [updateWord,reads,Option.bind_eq_bind,Option.bind_some]
     rfl
-  refine ⟨t,out.1,⟨q,?_⟩,available_next (op := op) (x := x) (y := y) (id := out.1) room saved,
-    previous_value (op := op) (x := x) (y := y) (id := out.1) (v := v) (available_step room) saved rfl,
+  refine ⟨t,out.1,⟨q,?_⟩,available_next (d := binData s.b op.source x) (ty := «Builder::ty_of» s.b x)
+      (x := x) (y := y) (id := out.1) room saved,
+    previous_value (d := binData s.b op.source x) (ty := «Builder::ty_of» s.b x)
+      (x := x) (y := y) (id := out.1) (v := v) (available_step room) saved rfl,
     ⟨saved.valid,saved.kind.trans left.ty,?_⟩⟩
   · intro k h
     obtain ⟨step,evidence⟩ := run k h
