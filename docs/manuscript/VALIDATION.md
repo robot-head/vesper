@@ -2725,6 +2725,21 @@ trivia, contextual names, calls, indexing, malformed paths and both
 empty intervals. Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering stage2_parser_restores_depth_across_expression_entries`.
 
+## Chapter 1 cast correspondence across a full token table (#7802)
+
+Owner review required. Gaps 10 and 21 remain open. The lexer with the
+emitted identifier recognizer now supplies both the cast and target
+reads, their writes, and the target's successful suffix. The indexed
+parser retains its lookup through the trivia run and bump. This requires
+a successful run, in-range rows separated by trivia, the parser index
+and the interner invariant at the actual target prefix. Other recognizers,
+the full interner and recursive parser still need correspondence proofs.
+
+Reproduce with `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+Focused Lean 4.35.0 kernel replay checked 15,714 declarations for 12 claims
+and 71 required dependencies. The only axioms were `propext`,
+`Classical.choice` and `Quot.sound`, with no macro markers.
+
 ## Chapter 1 indexed cast target context (#7802)
 
 Owner review required. Gaps 10 and 21 remain open. The generated index
