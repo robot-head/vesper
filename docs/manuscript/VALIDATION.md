@@ -2,6 +2,39 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 source selection, lexical calls and unwind rows (#7802)
+
+**Owner review requested** for the new matrix, §1 and tracker entries.
+The Chapter 1 command below passed 373 citations at `b4e35f9ca`,
+including 2,105 declarations in the combined allocator proof, using CLI
+SHA-256 `6bec3bf3a0103b607c6fa3e46ea6a03ebe74f7e84e950071a1728d91fafbb736`.
+This predates the additional source, ghost and unwind checks.
+
+```text
+cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- stage2_ghost stage2_checks_ghost --test-threads=2
+cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io tail_arena -- --test-threads=2
+cargo +1.100.0 test --locked -p vesper-fiber-abi --test unwind
+cargo +1.100.0 test --locked -p vesper-fiber-abi --test unwind --target aarch64-unknown-linux-gnu
+```
+
+Three ghost tests passed, including seven new rejection cases and
+five executable comparisons. The 21 new roots replayed 401 declarations
+in isolation. The walk over lexical records models the checker. Totality
+of the full source language and backend preservation remain open.
+
+All three arena tests passed. The parser probe agreed with the original folder on eight inputs,
+including the maximum word, overflow, other suffixes and an ordinary
+conversion. The matcher rejects missing declaration rows, duplicates,
+wrong operation types and malformed operator spans. The separate word
+audit replayed 13 roots over 1,789 declarations.
+
+All four unwind tests passed on Linux x86-64 and under AArch64
+QEMU with the cross linker and sysroot. The nested test covers two
+optimization settings, stale replies and relocation. Seven unwind
+roots replayed over 1,313 declarations. The proof assumes the decoded
+register and spill locations. All three isolated proof audits used
+only the three standard axioms.
+
 ## Chapter 1 linked requests and empty slices (#7802)
 
 **Owner review requested** for the Chapter 1 additions, matrix and tracker.
