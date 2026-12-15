@@ -897,6 +897,35 @@ dependencies and 13,392 declarations with no macro markers and only
 `aspect manuscript test` and the integrated gate
 `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
 
+## Chapter 1 editor reset and contextual names (#7802)
+
+**Owner review required for all manuscript and evidence changes.**
+The extraction includes the production `editor_reset`, both scope
+restoration loops, the initializer for diagnostics and the complete
+`item_names` traversal. `restore_exact` preserves the prefix at any
+mark for representable trails. `item_names_exact` handles every
+significant row, both test settings, brace nesting, the four control
+words and the existing-binding check. `editor_parser` connects the
+reset to the new table and raw lookahead for any cursor through the
+bound, less than `2^32` tokens and a 32-bit offset. It proves an empty
+event stream, fresh diagnostics and cleared halt state. Parsing the
+next item and its recovery decisions remains open.
+
+In a scratch snapshot CLI 153 produced identical optimized and
+unoptimized definitions and reports. Controls rejected changed
+scope and insertion edges and missing fuel companions. CLI 170
+reproduced the same report. Lean 4.35.0 focused kernel replay checked
+32 claims, 174 required dependencies and 14,116 declarations with
+no macro markers and only `propext`, `Classical.choice` and `Quot.sound`.
+Reproduce with `aspect manuscript test` and the integrated gate
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+
+Rust 1.100.0 formatting and direct `rustc --test -Dwarnings` compilation
+passed. `stage2_editor_reset_reindexes_and_restores_scopes` passed on a
+stale parser, duplicate declarations, a skipped test, and an empty
+replacement. Reproduce with
+`cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io stage2_editor_reset_reindexes_and_restores_scopes -- --exact`.
+
 ## Chapter 1 grammar certificate decoding (#7802)
 
 **Owner review required for all manuscript and evidence changes.**
