@@ -2761,6 +2761,8 @@ _LOOM_ENTRIES = {
     "I": "index_edges",
     "F": "fill_word",
     "R": _INDEX,
+    "N": "check_node",
+    "E": "check_edge",
 }
 
 def _loom_label(key):
@@ -2770,6 +2772,8 @@ def _loom_label(key):
 # Cut each loop exactly at its back edge. The worklist, parent and
 # capability loops form a single strongly connected component.
 _LOOM_REGIONS = [
+    ("N", "C", [("N1", ""), ("N3", "C"), ("N2", "N3"), ("N0", "N1 N2"), ("N", "N0")]),
+    ("E", "C", [("E1", ""), ("E3", "C"), ("E2", "E3"), ("E0", "E1 E2"), ("E", "E0")]),
     ("F", "F1", [("F0", "F1"), ("F", "F0")]),
     ("F1", "F1", [("F4", "F1"), ("F2", "F4"), ("F3", ""), ("F1", "F2 F3")]),
     ("I", "I1", [("I0", "I1"), ("I", "I0")]),
@@ -2811,6 +2815,9 @@ _LOOM_REGIONS = [
 ]
 _LOOM_LOOPS = sorted({_loom_label(k): True for _, _, blocks in _LOOM_REGIONS for k, _ in blocks}.keys())
 
+_LOOM_MANIFEST = "let m = man(in l, sw(in l.psel, p));"
+_LOOM_DEPENDENCY = "let d = dep(in l, sw(in l.ea, e));"
+
 def _loom_rows(solve):
     # Read each function intact. The call order is checked separately.
     start = "fn " + _PROPAGATE + "(inout l: L) {"
@@ -2818,9 +2825,13 @@ def _loom_rows(solve):
     calls = "    " + _INDEX + "(inout l);\n    " + _PROPAGATE + "(inout l);\n    final_checks(inout l);"
     _require(solve.count(calls) == 1, "Changed Loom propagation order")
     _require("use self::anvil_test_table::{missing_capability};" in solve, "Changed Loom predicate import")
-    for args in ["base, m.ceil_at, m.ceil_n", "tb, d.eff_at, d.eff_n"]:
+    for key, selector, args in [
+        ("N", _LOOM_MANIFEST, "base, m.ceil_at, m.ceil_n"),
+        ("E", _LOOM_DEPENDENCY, "tb, d.eff_at, d.eff_n"),
+    ]:
+        body = _checker_piece(solve, "fn " + _LOOM_ENTRIES[key] + "(", "}")
         call = _COLLECT_EXCESS + "(inout l, " + args + ");"
-        _require(solve.count(call) == 1, "Changed Loom mask call " + args)
+        _require(body.count(selector) == 1 and body.count(call) == 1, "Changed Loom mask call " + args)
     return proc
 
 def _loom_input(ctx, root, artifacts, source):
@@ -2831,14 +2842,19 @@ def _loom_input(ctx, root, artifacts, source):
     # Project the state to the fields used below. Any further field
     # access in the suffix will fail compilation of the extracted unit.
     fields = [
-        "ids", "deps", "np", "nc", "clist", "pof", "rrow", "hasn", "queued",
+        "ids", "mans", "deps", "np", "nc", "clist", "pof", "psel", "rrow", "hasn", "queued",
         "nfirst", "mk", "queue", "work", "pcount", "pstart", "plist", "ea",
     ]
     header = "pub struct L {"
     decl = _checker_piece(lib, header, "}")
     members = [line for line in decl.splitlines() if line.strip().partition(":")[0] in fields]
     _require([line.strip().partition(":")[0] for line in members] == fields, "Changed Loom worklist fields")
+    # Keep all reads, early returns and the actual mask calls. Cut
+    # immediately before constructing the diagnostic for that report.
+    node = _checker_piece(solve, "fn " + _LOOM_ENTRIES["N"] + "(", "        let so = mark(in l);")
+    edge = _checker_piece(solve, "fn " + _LOOM_ENTRIES["E"] + "(", "            let dso = soff(in l, d.name);")
     pieces = [
+        _checker_piece(lib, "pub copy struct Man {", "pub copy struct Feat {"),
         _checker_piece(lib, "pub copy struct Dep {", "pub copy struct Root {"),
         header + "\n" + "\n".join(members) + "\n}",
         _checker_piece(util, "pub fn inc(", "pub fn min("),
@@ -2854,8 +2870,13 @@ def _loom_input(ctx, root, artifacts, source):
         _checker_piece(solve, "fn setw(", "fn fill_bool("),
         _checker_piece(solve, "fn fill_word(", "// \"<version>"),
         _checker_piece(solve, "fn edge_target(", "// Propagate required"),
+        _checker_piece(util, "pub fn man(", "pub fn feat("),
+        node + "\n    }\n}",
+        edge + "\n        }\n    }\n}",
     ]
     for bad in [
+        solve.replace(_LOOM_MANIFEST, "let m = man(in l, 0);"),
+        solve.replace(_LOOM_DEPENDENCY, "let d = dep(in l, 0);"),
         solve.replace(_INDEX + "(inout l);", ""),
         solve.replace("propagate(inout l);", ""),
         solve.replace("d.eff_at, d.eff_n", "d.name, d.eff_n"),
@@ -2884,7 +2905,7 @@ def _loom_module(report, executable):
     for entry, _, _ in _LOOM_REGIONS:
         err, _ = catch(_loom_equations, executable.replace("«" + _loom_label(entry) + "»", "«other»"))
         _require(err, "Accepted a changed Loom block " + entry)
-    err, _ = catch(_proof_report, report.replace(expected[0], _COLLECT_EXCESS + ": total"), executable, _LOOM_LOOPS, expected)
+    err, _ = catch(_proof_report, report.replace(_COLLECT_EXCESS + ": fuel", _COLLECT_EXCESS + ": total"), executable, _LOOM_LOOPS, expected)
     _require(err, "Accepted a changed Loom totality report")
     return proof + "\n" + equations
 
@@ -7954,6 +7975,59 @@ _DEPENDENCIES = {
             _LOOM + "scratch_index",
             _LOOM + "span_index",
             _LOOM + "Runs.unique",
+        ],
+        _LOOM + "inactive_node": ["Vesper.LoomBlocks.openN", "Vesper.check_node$fuel"],
+        _LOOM + "inactive_edge": ["Vesper.LoomBlocks.openE", "Vesper.check_edge$fuel"],
+        _LOOM + "node_call": ["Vesper.LoomBlocks.openN", "Vesper.check_node$fuel", "Vesper.man"],
+        _LOOM + "edge_call": [
+            "Vesper.LoomBlocks.openE",
+            "Vesper.check_edge$fuel",
+            "Vesper.dep",
+            "Vesper.edge_target",
+        ],
+        _LOOM + "NodeRun.unique": [_LOOM + "NodeRun"],
+        _LOOM + "EdgeRun.unique": [_LOOM + "EdgeRun"],
+        _LOOM + "declaration_input": [_LOOM + "Declarations", _LOOM + "declarationGraph"],
+        _LOOM + "view_eq": [_LOOM + "Ranges", _LOOM + "fixed"],
+        _LOOM + "manifest_read": ["Vesper.man", _LOOM + "word_read"],
+        _LOOM + "live_name": [_LOOM + "active", "Vesper.none"],
+        _LOOM + "selected_dependency": [_LOOM + "slot_read", _LOOM + "resolve_child", _LOOM + "live_name"],
+        _LOOM + "live_link": [
+            _LOOM + "active_child",
+            _LOOM + "span_fields",
+            _LOOM + "slot_read",
+            _LOOM + "resolve_child",
+        ],
+        _LOOM + "view_span": [_LOOM + "ValidSpan", _LOOM + "dataView"],
+        _LOOM + "view_scratch": [_LOOM + "Scratch", _LOOM + "dataView"],
+        _LOOM + "view_active": [_LOOM + "active", _LOOM + "dataView"],
+        _LOOM + "view_accept": [_LOOM + "view_span", _LOOM + "view_scratch", _LOOM + "mask_exact"],
+        _LOOM + "selected_ceiling": [
+            _LOOM + "emitted_mask",
+            _LOOM + "node_call",
+            _LOOM + "NodeRun.unique",
+            _LOOM + "manifest_read",
+            _LOOM + "view_accept",
+        ],
+        _LOOM + "selected_budget": [
+            _LOOM + "emitted_mask",
+            _LOOM + "edge_call",
+            _LOOM + "EdgeRun.unique",
+            _LOOM + "selected_dependency",
+            _LOOM + "view_accept",
+        ],
+        _LOOM + "decisions_iff": [
+            "Vesper.ReleaseContract.ceiling_exact",
+            _LOOM + "selected_ceiling",
+            _LOOM + "selected_budget",
+            _LOOM + "live_link",
+        ],
+        _LOOM + "table_decision": [
+            _LOOM + "declaration_input",
+            _LOOM + "forward_input",
+            _LOOM + "emitted_closure",
+            _LOOM + "view_eq",
+            _LOOM + "decisions_iff",
         ],
     },
     "ExportCorrespondence": {
