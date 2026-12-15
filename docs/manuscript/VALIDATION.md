@@ -2379,6 +2379,35 @@ trivia, contextual names, calls, indexing, malformed paths and both
 empty intervals. Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering stage2_parser_restores_depth_across_expression_entries`.
 
+## Chapter 1 cast scanner and grammar choices (#7802)
+
+Owner review required. Gaps 10 and 21 remain open. The emitted scanner
+recognizes `as%`, `as?` and `as|` in three bytes. The new proof connects the
+source spelling to the stored token and indexed parser kind. For every
+target code the emitted test accepts precisely the image of the checked
+grammar choices. For every packed word it accepts exactly an encoded
+integer target. The checked grammar step covers every continuation and
+stack at positive fuel, including invalid second terminals. These results
+do not prove that every target code in an actual parser run comes from
+the corresponding source spelling or that complete traces agree.
+
+- `aspect manuscript grammar-evidence -- LEAN` passed with Lean 4.35.0.
+  The Rust export contained 701 rules, 74,312 decisions and 170 traces.
+  SHA-256 was `5f99341e0e066c2b58ce6e15413abf31dab18ed493c6321ad042cd9743ad0306`.
+  The checker rejected a missing integer target and an extra float target.
+- Reproduce the integrated checks with
+  `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+  Focused optimized and unoptimized scanner projections agreed, including
+  the width and branch controls. Kernel replay checked 14,713 declarations
+  for 18 scanner, classifier and parser claims with 107 required dependencies,
+  no macro markers and only `propext`, `Classical.choice` and `Quot.sound`.
+  The certificate imports the same standard library as the generated parser
+  to avoid regenerating a standard byte-array equation in the joint closure.
+- Reproduce with `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering`
+  with Stage 2 and Wasmtime configured. The focused test target passed for
+  chained conversions, trivia, missing and invalid targets and separated
+  operator bytes. Rust formatting and compilation with warnings denied passed.
+
 ## Chapter 1 shebang recognition (#7802)
 
 Owner review required. Gaps 10 and 21 remain open. The scanner projection

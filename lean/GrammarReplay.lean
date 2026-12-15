@@ -37,6 +37,15 @@ def replay (path : System.FilePath) : IO Unit := do
   let decisions := data.decisions
   let pick := choose decisions
   let g := fromRows start eof rules
+  unless k == Casts.width && Casts.checks g decisions do
+    throw (IO.userError "cast decision family disagrees with scanner and parser")
+  let castRow := decisions.getD Casts.tail {}
+  let wrap := Casts.spelling .wrap
+  let absent := castRow.erase [wrap, "u8"]
+  let float := castRow.insert [wrap, "f64"] (Casts.index .wrap)
+  if Casts.checks g (decisions.insert Casts.tail absent) ||
+      Casts.checks g (decisions.insert Casts.tail float) then
+    throw (IO.userError "accepted an altered cast decision")
   -- Independent negative checks for missing facts and wrong decision indices.
   if check start eof rules k (fun _ => []) h pick ||
       check start eof rules k f (fun _ => []) pick ||
