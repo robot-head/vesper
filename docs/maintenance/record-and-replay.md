@@ -51,7 +51,13 @@ the Vesper object. The recorder is a patch to the tag, `tools/goldens/rust-recor
 reports its arguments and result. It handles the flat export ABI: scalars and `Abi`
 values, `&str`, `&[u8]`, `&[T]`, `&T`, `&mut T` and `&mut [T]` (recorded before the call,
 and again after the result as the call left it), and `()`, scalar, `Abi`, `String` and
-`Vec<T>` results, alone or under `Result`.
+`Vec<T>` results, alone or under `Result`. An owned handle result (a struct of
+`words: [u64; N]` such as semver's `Q` and `R`) is read out through its borrowed view
+(`QRef`) and recorded as the tokens of the Vesper struct's `pub` fields, in declaration
+order: a scalar as `n`, a `ChunkSeq[u64]` as `w` words, a `ChunkSeq[u8]` as `s` bytes.
+The other fields are scratch state and are not recorded. The generator reads the same
+`pub` fields and writes `put_<handle>` to match; a handle with any other public field
+type is skipped with its reason in the header.
 
 ```sh
 git worktree add ../tag rust-compiler-final && cd ../tag
@@ -236,11 +242,13 @@ adequacy, not volume.
 
 - Recordable exports (759 of 1,264 in R9/R10, 1,606 of 2,516 in the tree): record, trim,
   generate, run, write mutants. About a lane-day per large crate, a few hours per small one.
-- Not recordable (505 in R9/R10): owned handles (`alloc`'s `Book`, `silicon`, `chorus`,
-  `quarry`), `repr::` mirror structs (`beacon`, `aura`), callbacks. The recorder has to
-  log a handle as a session (the `new`, the calls that take it, the accessors the tests
-  read) and the replay has to rebuild it; that is a design of its own, and the largest
-  part of what is left.
+- Recordable now also: functions that return an owned handle by value (semver `compare`
+  and `release`, pilot: `crates/vesper-semver/replay`, 126 rows, 4 mutants, 12 seconds).
+- Not recordable (the rest of the 505 in R9/R10): owned handles passed back into later
+  calls (`alloc`'s `Book`, `silicon`, `chorus`, `quarry`: the `new`, the calls that take
+  it, the accessors the tests read, as a session the replay rebuilds), `repr::` mirror
+  structs (`beacon`, `aura`), callbacks. A handle that is only ever a result does not
+  need a session; the others do, and that is the largest part of what is left.
 
 What a golden does not cover: assertions about the Rust wrapper types themselves
 (budgets surfaced as Rust errors, `Debug` text, `Send` bounds), which die with the Rust
@@ -249,8 +257,8 @@ returned, so they pin behaviour rather than prove it.
 
 ## Not built yet
 
-- A recorder and replay for owned handles, `repr::` mirrors and callbacks (505 of 1,264
-  exports in R9/R10): a session per handle.
+- A recorder and replay for owned handles passed into later calls, `repr::` mirrors and
+  callbacks (what is left of the 505 of 1,264 exports in R9/R10): a session per handle.
 - `Option[T]`, `i32`, arrays and `inout` struct values in the glue generator.
 - A per-function row cap in the recorder (kinetic's raw recording is 856 MB before `trim`).
 - Recording the cli tests against the shipped Stage 2 compiler, and dropping the rows
