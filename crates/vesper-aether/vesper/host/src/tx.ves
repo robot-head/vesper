@@ -3,9 +3,10 @@
 use super::disk::{Disk, request};
 use super::nic::{Nic, pending, loopback, receive};
 use super::socket::{Socket, socket_pending, socket_tx, socket_rx, socket_full};
-use @vesper/aether-mmio::MmioQueue;
+use @vesper/aether-mmio::{MmioQueue, MMIO_F_EVENT_IDX, MMIO_F_INDIRECT_DESC, MMIO_F_IN_ORDER};
 use @vesper/aether-virtqueue::{
-    vq_split_walk, VQ_HEADER, VQ_BUFFER_WORDS, VQ_DESCRIPTOR_BYTES, VQ_INDEX_MASK
+    vq_split_walk, VqFault, VQ_FLAG_INDIRECT, VQ_LOW_SHIFT, VQ_TAIL_OFFSET, VQ_LENGTH_MASK,
+    VQ_HEADER, VQ_BUFFER_WORDS, VQ_DESCRIPTOR_BYTES, VQ_INDEX_MASK
 };
 
 pub const MAX_TRANSFER: u64 = 1048576;
@@ -24,6 +25,7 @@ const WALK_CHAIN: u64 = 2;
 pub const NO_HINT: u64 = 0;
 const WALK_HINT_BOUND: u64 = 1;
 const DIRECT_ONLY: u64 = 0;
+const TABLE_PRESENT: u64 = 1;
 const REGION_WORDS: u64 = 3;
 
 // Split NOTIFICATION_DATA encodes next_idx + 1 for the walk. Preserve
@@ -55,6 +57,7 @@ pub copy enum QueueKind {
 
 enum Capture: _ {
     Head = 0,
+    Indirect = 1,
     Buffers = 2,
     Writable = 4,
     Indices = 6,
@@ -109,7 +112,13 @@ copy struct Scatter {
     end: u64,
 }
 
+copy struct Table {
+    gpa: u64,
+    bytes: u64,
+}
+
 struct Batch {
+    tables: ChunkSeq[Table],
     bytes: ChunkSeq[u8],
     response: ChunkSeq[u8],
     chains: ChunkSeq[Chain],
@@ -134,7 +143,21 @@ fn read_chain(
         || kind == QueueKind::NetRx
         || kind == QueueKind::SocketRx
         || kind == QueueKind::SocketEvent;
-    if head >= n || count == 0 || count > n || count != buffers || (writable > 0) != wants_reply {
+    let indirect = capture.try_get(Capture::Indirect) == Option::Some(TABLE_PRESENT);
+    if head >= n
+        || buffers == 0
+        || buffers > n
+        || count == 0
+        || count > n
+        || (
+            if indirect {
+                count != 1
+            } else {
+                count != buffers
+            }
+        )
+        || (writable > 0) != wants_reply
+    {
         return false;
     }
     busy.try_set(head, 1);
@@ -149,6 +172,8 @@ fn read_chain(
             return false;
         }
         busy.try_set(n +% index, 1);
+    }
+    for i in 0..buffers {
         let row = VQ_HEADER +% i *% VQ_BUFFER_WORDS;
         let gpa = capture.try_get(row).unwrap_or(capacity);
         let size = capture.try_get(row +% 1).unwrap_or(0);
@@ -162,10 +187,7 @@ fn read_chain(
         }
         if capture.try_get(row +% BUFFER_DIRECTION) == Option::Some(1) {
             // A device response must not overwrite a ring table.
-            if !separate(gpa, size, q.desc, n *% VQ_DESCRIPTOR_BYTES)
-                || !separate(gpa, size, q.driver, available_bytes(n))
-                || !separate(gpa, size, q.device, used_bytes(n))
-            {
+            if !outside_ring(q, gpa, size) {
                 return false;
             }
             let start = reply_end;
@@ -192,12 +214,80 @@ fn read_chain(
     true
 }
 
+fn valid_table(q: MmioQueue, capacity: u64, gpa: u64, bytes: u64) -> bool {
+    bytes != 0
+        && bytes % VQ_DESCRIPTOR_BYTES == 0
+        && bytes <= widen_u64(q.num) *% VQ_DESCRIPTOR_BYTES
+        && gpa < capacity
+        && bytes <= capacity -% gpa
+        && outside_ring(q, gpa, bytes)
+}
+
+// The direct pass locates the active head. Only a negotiated indirect
+// chain is retried. Copy its table after the ring snapshot and adjust
+// only this local head. Buffer addresses stay in the full guest GPA
+// space. No guest-controlled table pointer indexes the local snapshot.
+fn snapshot_table(
+    base: u64,
+    capacity: u64,
+    q: MmioQueue,
+    head: u64,
+    inout mem: ChunkSeq[u8],
+    inout tables: ChunkSeq[Table]
+) -> bool eff [Ffi[KvmHost]] {
+    let n = widen_u64(q.num);
+    if head >= n {
+        return false;
+    }
+    let offset = head *% VQ_DESCRIPTOR_BYTES;
+    let gpa = mem.try_read_u64_le(offset).unwrap_or(capacity);
+    let tail = mem.try_read_u64_le(offset +% VQ_TAIL_OFFSET).unwrap_or(0);
+    let bytes = tail & VQ_LENGTH_MASK;
+    if (wrapping_shr_u64(tail, VQ_LOW_SHIFT) & VQ_FLAG_INDIRECT) == 0
+        || !valid_table(q, capacity, gpa, bytes)
+    {
+        return false;
+    }
+    let at = n *% VQ_DESCRIPTOR_BYTES +% available_bytes(n);
+    mem.resize(at +% bytes, 0);
+    KvmHost::bcopy(base +% gpa, inout mem[at..at +% bytes]);
+    mem.try_write_u64_le(offset, at);
+    tables.push(Table { gpa, bytes });
+    true
+}
+
+// Validate every response against every captured indirect table before
+// processing the first request, even if the table belonged to a later chain.
+fn disjoint_tables(in batch: Batch) -> bool {
+    for table in batch.tables.as_slice() {
+        for write in batch.writes.as_slice() {
+            if !separate(table.gpa, table.bytes, write.gpa, write.end -% write.start) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn outside_ring(q: MmioQueue, gpa: u64, bytes: u64) -> bool {
+    let n = widen_u64(q.num);
+    separate(gpa, bytes, q.desc, n *% VQ_DESCRIPTOR_BYTES)
+        && separate(gpa, bytes, q.driver, available_bytes(n))
+        && separate(gpa, bytes, q.device, used_bytes(n))
+}
+
+fn publish(used: u64, n: u64, index: u64, entry: u64) eff [Ffi[KvmHost]] {
+    let slot = index & (n -% 1);
+    let _ = KvmHost::store(used +% RING_HEADER +% slot *% USED_STRIDE, in entry, USED_STRIDE);
+}
+
 // No requests are processed until all descriptors and response ranges
 // have been checked. Store the used index after publishing every result.
 fn complete(
     base: u64,
     q: MmioQueue,
     cursor: u64,
+    in_order: bool,
     inout batch: Batch,
     inout output: ChunkSeq[u8],
     inout backends: Backends,
@@ -218,6 +308,8 @@ fn complete(
     }
     let used = base +% q.device;
     let mut count: u64 = 0;
+    let mut first: u64 = 0;
+    let mut entry: u64 = 0;
     for chain in batch.chains.as_slice() {
         let mut written = chain.reply_end -% chain.reply;
         if kind == QueueKind::NetTx {
@@ -264,10 +356,17 @@ fn complete(
             let end = if span.end < limit { span.end } else { limit };
             let _ = KvmHost::copy_bytes(base +% span.gpa, in batch.response[span.start..end]);
         }
-        let slot = (cursor +% count) & (widen_u64(q.num) -% 1);
-        let entry = chain.head | wrapping_shl_u64(written, USED_LENGTH_SHIFT);
-        let _ = KvmHost::store(used +% RING_HEADER +% slot *% USED_STRIDE, in entry, USED_STRIDE);
+        // IN_ORDER writes just the last id/length at the first slot
+        // of each batch. A partial reply closes its batch immediately.
+        entry = chain.head | wrapping_shl_u64(written, USED_LENGTH_SHIFT);
         count = count +% 1;
+        if !in_order || written != chain.reply_end -% chain.reply {
+            publish(used, widen_u64(q.num), cursor +% first, entry);
+            first = count;
+        }
+    }
+    if first < count {
+        publish(used, widen_u64(q.num), cursor +% first, entry);
     }
     let next = (cursor +% count) & VQ_INDEX_MASK;
     let _ = KvmHost::store(used +% RING_INDEX, in next, AVAIL_STRIDE);
@@ -294,7 +393,7 @@ pub fn transmit(
     capacity: u64,
     q: MmioQueue,
     position: SplitCursor,
-    event_idx: bool,
+    features: u64,
     inout output: ChunkSeq[u8],
     inout backends: Backends,
     kind: QueueKind
@@ -303,10 +402,8 @@ pub fn transmit(
     if !valid_layout(q, capacity) {
         return Option::None;
     }
-    // Only the descriptor and available tables are read by the direct
-    // walk. Pack those into one bounded snapshot with local offsets. The
-    // walker checks payload GPAs against the full RAM region. Indirect
-    // tables are disabled, so no payload address indexes the snapshot.
+    // Pack the ring tables into one local snapshot. The walk checks
+    // payload GPAs against the full RAM region.
     let n = widen_u64(q.num);
     let driver = n *% VQ_DESCRIPTOR_BYTES;
     let end = driver +% available_bytes(n);
@@ -321,6 +418,7 @@ pub fn transmit(
     let mut capture = ChunkSeq::new[u64]();
     capture.resize(VQ_HEADER +% n *% VQ_BUFFER_WORDS +% n, 0);
     let mut batch = Batch {
+        tables: ChunkSeq::new[Table](),
         bytes: ChunkSeq::new[u8](),
         response: ChunkSeq::new[u8](),
         chains: ChunkSeq::new[Chain](),
@@ -332,25 +430,42 @@ pub fn transmit(
         MAX_TRANSFER -% output.len()
     };
     for i in 0..n {
-        let result = vq_split_walk(
-            in mem.as_slice(),
-            in regions.as_slice(),
-            in busy.as_slice(),
-            0,
-            driver,
-            n,
-            (cursor +% i) & VQ_INDEX_MASK,
-            position.hint,
-            DIRECT_ONLY,
-            n,
-            remaining -% batch.bytes.len() -% batch.response.len(),
-            n,
-            inout capture.as_slice_mut()
-        );
-        let walked = match result {
-            Result::Ok(value) => value,
-            Result::Err(_) => return Option::None,
-        };
+        let mut indirect = DIRECT_ONLY;
+        let mut walked = WALK_EMPTY;
+        loop {
+            let result = vq_split_walk(
+                in mem.as_slice(),
+                in regions.as_slice(),
+                in busy.as_slice(),
+                0,
+                driver,
+                n,
+                (cursor +% i) & VQ_INDEX_MASK,
+                position.hint,
+                indirect,
+                n,
+                remaining -% batch.bytes.len() -% batch.response.len(),
+                n +% indirect,
+                inout capture.as_slice_mut()
+            );
+            match result {
+                Result::Ok(value) => {
+                    walked = value;
+                    break;
+                },
+                Result::Err(VqFault::IndirectNotNegotiated) => {
+                    let head = capture.try_get(Capture::Head).unwrap_or(n);
+                    if indirect != DIRECT_ONLY
+                        || (features & MMIO_F_INDIRECT_DESC) == 0
+                        || !snapshot_table(base, capacity, q, head, inout mem, inout batch.tables)
+                    {
+                        return Option::None;
+                    }
+                    indirect = TABLE_PRESENT;
+                },
+                Result::Err(_) => return Option::None,
+            }
+        }
         if walked == WALK_EMPTY || walked == WALK_HINT_BOUND {
             break;
         }
@@ -368,15 +483,19 @@ pub fn transmit(
             return Option::None;
         }
     }
+    if !disjoint_tables(in batch) {
+        return Option::None;
+    }
+    let in_order = (features & MMIO_F_IN_ORDER) != 0;
     let count = if batch.chains.try_get(0) == Option::None {
         0
     } else {
-        match complete(base, q, cursor, inout batch, inout output, inout backends, kind) {
+        match complete(base, q, cursor, in_order, inout batch, inout output, inout backends, kind) {
             Option::Some(count) => count,
             Option::None => return Option::None,
         }
     };
-    if event_idx {
+    if (features & MMIO_F_EVENT_IDX) != 0 {
         let event = mem.try_read_u16_le(end -% EVENT_BYTES).unwrap_or(0);
         let next = (cursor +% count) & VQ_INDEX_MASK;
         let at = base +% q.device +% used_bytes(n) -% EVENT_BYTES;
@@ -387,6 +506,19 @@ pub fn transmit(
 }
 
 test {
+    fn test_indirect_table_requires_complete_entries_outside_the_ring() -> bool {
+        let q = MmioQueue { max: 128, num: 4, ready: true, desc: 0, driver: 64, device: 80 };
+        valid_table(q, 192, 128, 64)
+            && !valid_table(q, 192, 128, 0)
+            && !valid_table(q, 192, 128, 15)
+            && !valid_table(q, 208, 128, 80)
+            && !valid_table(q, 191, 128, 64)
+            && !valid_table(q, 192, 0xffffffffffffffff, 16)
+            && !valid_table(q, 192, 32, 16)
+            && !valid_table(q, 192, 64, 16)
+            && !valid_table(q, 192, 117, 16)
+    }
+
     fn test_event_idx_handles_wrap_and_empty_batches() -> bool {
         !need_event(0, 1, 0)
             && need_event(0, 1, 1)

@@ -222,20 +222,28 @@ delegates register reads and writes to `@vesper/aether-mmio` and places
 read data in the mapping before resuming the vCPU. The transport offers
 VERSION_1 and two split queues of up to 128 entries. Queue 1 transmits
 console data to the same bounded output used by port 0x10. The host
-validates the ring areas and walks each direct descriptor chain with
+validates the ring areas and walks direct and indirect descriptor chains with
 `@vesper/aether-virtqueue`. It publishes used entries and then the used
 index only after validating the entire notification. A malformed
 notification produces no partial output. Posted receive buffers on queue
 0 remain pending because the host has no console input. Guests poll used
 indices and interrupt status in the default `--pvh` mode.
 
-All four transports offer split-ring `EVENT_IDX`, `NOTIFICATION_DATA`
-and `RING_RESET`. A negotiated notification announces its queue in the
+All four transports offer split-ring `EVENT_IDX`, `NOTIFICATION_DATA`,
+`RING_RESET`, `INDIRECT_DESC` and `IN_ORDER`. A negotiated notification announces its queue in the
 low half and the next available index in the high half. A transmit kick
 servicing a blocked receive queue retains the last receive bound. With
 event indices enabled, the device writes `avail_event` and uses the
 driver's `used_event` threshold across 16-bit index wrap. Resetting one
 queue clears its layout and cursor while keeping the device active.
+
+The stopped vCPU keeps an indirect table stable as the host copies it
+into a bounded snapshot. An indirect descriptor occupies one ring slot
+and references at most one queue's worth of entries. The entire batch
+is rejected if any response aliases any table. With `IN_ORDER`, the
+last completed buffer's id and length go into the first used slot of
+its batch. The used index still advances by the number completed.
+A partial response ends its batch immediately.
 
 ## Interrupt delivery
 
@@ -298,7 +306,7 @@ directly.
 
 ## Replay
 
-Before opening the device, the binary runs 54 deterministic traces
+Before opening the device, the binary runs 61 deterministic traces
 through the same setup, register initialization, exit loop and cleanup as
 the live path. The fixtures model the Linux x86-64 UAPI with synthetic
 file descriptors. They use real anonymous mappings and never send
@@ -343,6 +351,10 @@ index overrun, a writable transmit buffer, a buffer beyond guest RAM and
 overlapping queue areas. Three additional traces negotiate the ring
 features together, reset and reuse a queue, and reject queue reset or
 notification data when the corresponding feature was declined.
+Five indirect console traces cover two tables with batched publication,
+an unnegotiated table, a nested descriptor, a cycle and a table extending
+beyond RAM. The network trace checks separate used entries for short
+responses under `IN_ORDER`.
 
 Four block traces exercise capacity and block-size reads, a sector
 read, a write followed by a scattered readback, flush, out-of-range
@@ -351,7 +363,9 @@ A final write after FLUSH checks that the working image returned to the
 library caller differs from the flushed copy. Replay checks per-device
 counters for block, console, network and vsock traffic.
 The negative cases reject access without an image, a missing status buffer and
-a destination overlapping queue memory.
+a destination overlapping queue memory. Two more traces repeat the block
+round trip through indirect tables and reject an earlier response that
+would overwrite a later request's table.
 
 A separate network trace checks that a transmit kick cannot consume
 a posted receive chain beyond its advertised bound. The next receive
@@ -408,7 +422,7 @@ Exit 0 requires both live guests to pass. Exit 77 means that opening
 failed trace, allocation, output or live run. A successful replay alone
 gives no evidence that the host permits virtualization.
 
-All three builds passed the 54 traces on an unprivileged Linux
+All three builds passed the 61 traces on an unprivileged Linux
 x86-64 host and returned 77 on the live probe. The Rust probe reported
 permission denied opening `/dev/kvm` (errno 13). No permissions were
-changed. The seventeen pure unit tests passed in the evaluator.
+changed. The eighteen pure unit tests passed in the evaluator.

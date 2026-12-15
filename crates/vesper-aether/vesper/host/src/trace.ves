@@ -14,9 +14,16 @@ pub copy enum Fixture {
     Console,
     Tx,
     TxEvents,
+    TxIndirect,
+    TxNested,
+    TxTableLoop,
+    TxTableOutside,
+    TxIndirectUnnegotiated,
     TxResetUnnegotiated,
     TxHintUnnegotiated,
     Block,
+    BlockIndirect,
+    BlockTableAlias,
     BlockAbsent,
     BlockMissingStatus,
     BlockTableWrite,
@@ -419,7 +426,7 @@ fn mmio_reply(in h: Driver, step: u32) -> bool eff [Ffi[KvmHost]] {
     match step {
         1 => data == 0xa5a5a5a574726976,
         2 => data == 0xa5a5a5a500000003,
-        4 => data == 0xa5a5a5a500000141,
+        4 => data == 0xa5a5a5a500000149,
         10 => data == 0xa5a5a5a50000000b,
         12 => data == 0xa5a5a5a50000000f,
         13 => data == 0xa5a5a5a500000080,
@@ -602,7 +609,7 @@ fn event_reply(in h: Driver, step: u32) -> bool eff [Ffi[KvmHost]] {
     let used = word(h.code, 0x5000);
     let event = word(h.code, 0x5024);
     match step {
-        1 => data == 0xa5a5a5a520000000,
+        1 => data == 0xa5a5a5a530000000,
         15 => used == 0 && event == EVENT_POISON,
         16 | 18 => used == 1 << 16 && event == EVENT_POISON +% 1,
         17 | 23 | 24 => data == 0xa5a5a5a500000000,
@@ -658,6 +665,68 @@ fn event_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
     put(h.area, 32, 0xf0000000 +% offset);
     put(h.area, 40, data);
     put(h.area, 48, access);
+    (0, 0)
+}
+
+// Two independent indirect tables, each with two buffers. A full
+// IN_ORDER batch publishes only the last id in the first used slot.
+const INDIRECT_NOTIFY: u32 = 14;
+const INDIRECT_HALT: u32 = 15;
+
+fn indirect_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
+    let ram = h.code;
+    if step < INDIRECT_NOTIFY {
+        let result = event_trace(in h, step);
+        if step == 3 {
+            put(
+                h.area,
+                40,
+                if h.fixture == Fixture::TxIndirectUnnegotiated {
+                    0
+                } else {
+                    0x10000000
+                }
+            );
+        } else if step == 5 {
+            put(h.area, 40, 9);
+        }
+        return result;
+    }
+    if step == INDIRECT_HALT {
+        if word(ram, 0x5000) != 0x100020000
+            || word(ram, 0x500c) != MMIO_POISON
+            || word(ram, 0x3000) != 0xe000
+            || word(ram, 0x3010) != 0xe100
+        {
+            return (-1, EIO);
+        }
+        put(h.area, 8, 5);
+        return (0, 0);
+    }
+    put(ram, 0x3000, 0xe000);
+    put(ram, 0x3008, 0x0000000400000020);
+    put(ram, 0x3010, 0xe100);
+    put(ram, 0x3018, 0x0000000400000020);
+    put(ram, 0x4000, 0x0001000000020000);
+    put(ram, 0x500c, MMIO_POISON);
+    put(ram, 0xe000, 0x9000);
+    put(ram, 0xe008, 0x0001000100000002);
+    put(ram, 0xe010, 0x9002);
+    put(ram, 0xe018, 1);
+    put(ram, 0xe100, 0x9003);
+    put(ram, 0xe108, 0x0001000100000001);
+    put(ram, 0xe110, 0x9004);
+    put(ram, 0xe118, 1);
+    match h.fixture {
+        Fixture::TxNested => put(ram, 0xe118, 0x0000000400000010),
+        Fixture::TxTableLoop => put(ram, 0xe118, 0x0000000100000001),
+        Fixture::TxTableOutside => put(ram, 0x3010, 0x1ffff0),
+        _ => (),
+    }
+    put(h.area, 8, 6);
+    put(h.area, 32, 0xf0000050);
+    put(h.area, 40, 1);
+    put(h.area, 48, MMIO_WRITE);
     (0, 0)
 }
 
@@ -749,6 +818,26 @@ fn disk_chain(in h: Driver, step: u32) eff [Ffi[KvmHost]] {
     put(ram, 0x4000, count << 16);
     put(ram, 0x4008, 0);
     match h.fixture {
+        Fixture::BlockIndirect => {
+            for i in 0..8 {
+                let offset = i *% WORD_BYTES;
+                put(ram, 0xe000 +% offset, word(ram, 0x3000 +% offset));
+            }
+            put(ram, 0x3000, 0xe000);
+            put(ram, 0x3008, 0x0000000400000040);
+        },
+        Fixture::BlockTableAlias => {
+            // The first read's output would clobber the next indirect table.
+            put(ram, 0x3030, 0xa000);
+            put(ram, 0x3038, 0x0000000400000030);
+            put(ram, 0x4000, 0x0003000000020000);
+            put(ram, 0xa000, 0x9000);
+            put(ram, 0xa008, 0x0001000100000010);
+            put(ram, 0xa010, 0xc000);
+            put(ram, 0xa018, 0x0002000300000200);
+            put(ram, 0xa020, 0xd000);
+            put(ram, 0xa028, 0x0000000200000001);
+        },
         Fixture::BlockMissingStatus => put(ram, 0x3008, 16),
         Fixture::BlockTableWrite => put(ram, 0x3010, 0x3000),
         _ => (),
@@ -778,7 +867,14 @@ fn disk_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
         5 => (0x24, MMIO_WRITE, 1),
         6 => (0x20, MMIO_WRITE, 1),
         7 => (0x24, MMIO_WRITE, 0),
-        8 => (0x20, MMIO_WRITE, 0x240),
+        8 => (
+            0x20,
+            MMIO_WRITE,
+            match h.fixture {
+                Fixture::BlockIndirect | Fixture::BlockTableAlias => 0x10000240,
+                _ => 0x240,
+            }
+        ),
         9 => (0x70, MMIO_WRITE, 11),
         10 => (0x38, MMIO_WRITE, 4),
         11 => (0x80, MMIO_WRITE, 0x3000),
@@ -930,10 +1026,10 @@ fn pair_access(in h: Driver, step: u32, socket: bool) -> (i32, u32) eff [Ffi[Kvm
         7 => (
             0x20,
             MMIO_WRITE,
-            if h.fixture == Fixture::NetworkHint {
-                0x41
-            } else {
-                1
+            match h.fixture {
+                Fixture::NetworkHint => 0x41,
+                Fixture::Network => 9,
+                _ => 1,
             }
         ),
         8 => (0x24, MMIO_WRITE, 0),
@@ -1086,7 +1182,7 @@ fn socket_reply(in h: Driver, step: u32, packet: bool) -> bool eff [Ffi[KvmHost]
         1 => data == 0xa5a5a5a500000013,
         2 => data == 0xa5a5a5a500000003,
         3 => data == 0xa5a5a5a500000000,
-        4 => data == 0xa5a5a5a520000002,
+        4 => data == 0xa5a5a5a530000002,
         24 => word(ram, 0x15000) == 0 && word(ram, 0x19000) == MMIO_POISON,
         25 =>
             word(ram, 0x15000) == 1 << 16
@@ -1236,11 +1332,18 @@ fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
         | Fixture::NetworkTxWritable
         | Fixture::NetworkRxTable => return network_trace(in h, index -% IO_RUN),
         Fixture::Block
+        | Fixture::BlockIndirect
+        | Fixture::BlockTableAlias
         | Fixture::BlockAbsent
         | Fixture::BlockMissingStatus
         | Fixture::BlockTableWrite => return disk_trace(in h, index -% IO_RUN),
         Fixture::IrqNow | Fixture::IrqWindow | Fixture::IrqCleared | Fixture::IrqRefused =>
             return irq_trace(in h, index -% IO_RUN),
+        Fixture::TxIndirect
+        | Fixture::TxNested
+        | Fixture::TxTableLoop
+        | Fixture::TxTableOutside
+        | Fixture::TxIndirectUnnegotiated => return indirect_trace(in h, index -% IO_RUN),
         Fixture::TxEvents => return event_trace(in h, index -% IO_RUN),
         Fixture::Tx
         | Fixture::TxResetUnnegotiated
@@ -1483,7 +1586,7 @@ fn expected_failure(in h: Driver) -> bool {
 // the only FLUSH, so the two snapshots must differ at that sector.
 pub fn save_devices(inout h.{ok, fixture, devices}: Driver, sink report: DeviceReport) {
     let valid = match h.fixture {
-        Fixture::Block =>
+        Fixture::Block | Fixture::BlockIndirect =>
             report.block.reads == 2
                 && report.block.writes == 2
                 && report.block.flushes == 1
@@ -1505,6 +1608,7 @@ pub fn save_devices(inout h.{ok, fixture, devices}: Driver, sink report: DeviceR
                 && report.network_bus.chains_completed == 6,
         Fixture::SocketPacket => report.vsock.messages_rx == 1 && report.vsock.messages_tx == 1,
         Fixture::SocketStream => report.vsock_bus.chains_completed == 8,
+        Fixture::TxIndirect => report.console_bus.chains_completed == 2,
         Fixture::Tx => report.console_bus.chains_completed == 3,
         Fixture::TxEvents =>
             report.console_bus.chains_completed == 3
@@ -1541,6 +1645,8 @@ pub fn complete(in h: Driver, status: i64) -> bool {
             h.calls == IO_RUN +% PAIR_NOTIFY && status == 1,
         Fixture::Block =>
             h.calls == IO_RUN +% BLOCK_HALT && status == 0 && h.output.try_get(0) == Option::None,
+        Fixture::BlockIndirect => h.calls == IO_RUN +% BLOCK_HALT && status == 0,
+        Fixture::BlockTableAlias => h.calls == IO_RUN +% BLOCK_NOTIFY && status == 1,
         Fixture::BlockAbsent => h.calls == IO_RUN && status == 1,
         Fixture::BlockMissingStatus | Fixture::BlockTableWrite =>
             h.calls == IO_RUN +% BLOCK_NOTIFY && status == 1,
@@ -1553,6 +1659,17 @@ pub fn complete(in h: Driver, status: i64) -> bool {
             h.calls == IO_RUN +% TX_HALT
                 && status == 0
                 && h.output.as_slice().eq(in "abcdec".as_bytes()),
+        Fixture::TxIndirect =>
+            h.calls == IO_RUN +% INDIRECT_HALT
+                && status == 0
+                && h.output.as_slice().eq(in "abcde".as_bytes()),
+        Fixture::TxNested
+        | Fixture::TxTableLoop
+        | Fixture::TxTableOutside
+        | Fixture::TxIndirectUnnegotiated =>
+            h.calls == IO_RUN +% INDIRECT_NOTIFY
+                && status == 1
+                && h.output.try_get(0) == Option::None,
         Fixture::TxEvents =>
             h.calls == IO_RUN +% EVENT_HALT
                 && status == 0
