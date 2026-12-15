@@ -1709,7 +1709,7 @@ An operation may have more than one expansion origin. For instance, one expansio
 
 For each requirement presented to `check_requirement`, the extracted code leaves the output buffer unchanged exactly when the caller ceiling and every macro policy on the chain permit that authority. A denial adds a report even if the previous requirement left scratch data behind. The proof assumes a complete encoded path within the expansion count and present grant tables. The host must supply those tables and present all requirements.
 
-A rejection identifies the operation, the origin within that operation and the authority. The witness follows as a step count and a sequence of package and item pairs. The denial count then precedes the policy and ceiling references, in order from the innermost macro to the caller. The proof checks the emitted words against the Rust host's declared tags and field offsets. Decoding the full gate rejection and linking it to the host's expansion records still need verification.
+A rejection identifies the operation, the origin within that operation and the authority. The witness follows as a step count and a sequence of package and item pairs. The denial count then precedes the policy and ceiling references, in order from the innermost macro to the caller. The proof checks the emitted words against the Rust host's declared tags and field offsets.
 
 The host numbers the distinct authorities in node and rule requirements, then numbers their distinct effects. An exact grant identifies one authority, including its typed arguments. A grant for any arguments identifies an effect. A grant for an absent key uses the absence marker. This cannot equal the index of a known key when the table stays below the marker.
 
@@ -1741,7 +1741,9 @@ For a finite chain of expansions ending at source, following the parent relation
 
 For uses and handler constructions the graph proof also relates each successful record to the original authority. The decoder reads exactly the output length. Its insertions have distinct keys and preserve the recorded path with package and item converted to the host's 32-bit fields. This correspondence assumes distinct keys, correct library searches, the graph's packed edge and definition numbers, and counts and positions representable on the host. Source checks cover the Rust calls and cursor reads. Rust collection implementations and the native calling convention remain outside the proof.
 
-The gate report has no separators. A declaration or source record occupies two words. A graph fault or audit carries a count before its payload. A rejection uses both a step count and a denial count. Under the same gate assumptions, reading these records in sequence reaches the end of the emitted report and writing the decoded records back reproduces every word. This establishes the record boundaries. Resolving the indices to host metadata and assembling the final sets and maps are separate obligations.
+The gate report has no separators. A declaration or source record occupies two words. A graph fault or audit carries a count before its payload. A rejection uses both a step count and a denial count. Under the same gate assumptions, reading these records in sequence reaches the end of the emitted report and writing the decoded records back reproduces every word.
+
+The host resolves each rejection against the original operation, its expansion origins and the authority and grant tables. A graph fault supplies one violation for each expansion origin. The host returns the distinct violations in key order if any occur. Otherwise it returns one stamp per expansion in key order and keeps the original order of the audits and source operations. The proof assumes the registry versions, one token position per operation, valid note numbering and the host key orders. It establishes these results for the decoded records. Checking that compiled Rust implements the source operations remains separate.
 
 The component host accounts for all linear memories in a store together and keeps a separate total for table elements. When one allocation grows, the host replaces its previous charge. The extracted `policy_growth` check rejects a sum that would wrap around, even when the configured limit is the largest machine word. This proof assumes that the host supplies the actual sizes and accounts for each allocation.
 
@@ -14695,6 +14697,12 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [Each iteration appends complete records, including any number of consecutive rejections before the audit.],
   [#_evidence("ForgeCorrespondence", "host_report", "report_faults")],
   [The entire emitted gate report round-trips under the host gate assumptions. Each embedded fault decodes to a graph fault given the note directory.],
+  [#_evidence("ForgeCorrespondence", "index_real", "report_indices", "denial_index", "denials_indexed", "spec_key", "indexed_operations")],
+  [The cursor proof tracks operation, expansion, grant and authority indices through the emitted report. Every access is within the corresponding table.],
+  [#_evidence("ForgeCorrespondence", "resolve_path", "resolve_list", "resolve_denial", "resolve_record", "host_events")],
+  [With token positions, versions and note numbering supplied, the host decoder resolves every field in each emitted record.],
+  [#_evidence("ForgeCorrespondence", "last_values", "collection_keys", "collection_set", "collected_events", "decoded_gate")],
+  [The result contains exactly the distinct violations in key order or, in their absence, the final policy stamps in key order and the two ordered audit lists.],
   [#_evidence("ExportCorrespondence", "identity_exact", "layout_exact", "read_at", "opened", "fueled", "scan", "matches_all", "offsets")],
   [For slice lengths representable by the target word, the opened loop and its fuelled companion agree. They accept exactly equal offset arrays with every offset at most the payload size.],
   [#_evidence("ExportCorrespondence", "offsets_injective", "comparison", "checked_client")],

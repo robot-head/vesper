@@ -8435,26 +8435,124 @@ theorem read_more {l : GraphLayout} {records : List GateRecord}
         rw [layout, List.cons_append] at first
         simp [readGate, first, next]
 
-def GateDelta (l : GraphLayout) (before after : Words) : Prop :=
-  ∃ records : List GateRecord, (∀ record ∈ records, record.validFor l) ∧
+def DenialIndex (r : GateRows) (pair : UInt64 × UInt64) : Prop :=
+  if pair.1 = DENIAL_MACRO_EMITS then pair.2.toNat < r.policies.length
+  else pair.2.toNat < r.ceilings.length
+
+def GateRecord.indexedBy (r : GateRows) : GateRecord → Prop
+  | .missingPolicy i | .missingCeiling i | .stamp i => i.toNat < r.expansions.length
+  | .source i | .fault i _ => i.toNat < r.ops.length
+  | .audit i keys => i.toNat < r.ops.length ∧ ∀ key ∈ keys, key.toNat < r.effects.length
+  | .exceeds i j key _ _ pairs =>
+    (∃ op, r.ops[i.toNat]? = some op ∧ j.toNat < op.origins.length) ∧
+    key.toNat < r.effects.length ∧ ∀ pair ∈ pairs, DenialIndex r pair
+
+structure ReportIndices (l : GraphLayout) (r : GateRows) (rows : Array ExpansionRow) : Prop where
+  authority : ∀ key ∈ l.auths, key.toNat < r.effects.length
+  expansions : rows.size = r.expansions.length
+  grants : ∀ (i : Nat) row, rows[i]? = some row → ∀ d : Directory, d.field.read row ≠ absentRow →
+    (d.field.read row).toNat < (r.grants d).length
+
+theorem index_real (t : Dictionary α) (key : α) (present : t.index key ≠ absentRow) :
+    (t.index key).toNat < t.keys.length := by
+  have member : key ∈ t.keys := by
+    apply Classical.byContradiction
+    exact fun h => present ((search_absent t key).mpr h)
+  exact (List.getElem?_eq_some_iff.mp (search_hit t key member).2).choose
+
+theorem report_indices (h : HostGate α β ε μ π) (g : HostGraph α) (limits : HostLimits g)
+    (same : h.numbering.auths = g.auths) :
+    ReportIndices (g.layout limits) h.rows h.rows.expansions.toArray := by
+  constructor
+  · intro key seen
+    obtain ⟨_, read⟩ := host_coverage g limits key seen
+    simpa [HostGate.rows, Numbering.authEffects, same] using
+      (List.getElem?_eq_some_iff.mp read).choose
+  · exact List.size_toArray
+  · intro i row seen d present
+    rw [List.getElem?_toArray] at seen
+    obtain ⟨e, _, rfl⟩ := List.mem_map.mp (List.mem_iff_getElem?.mpr ⟨_, seen⟩)
+    cases d with
+    | macroPolicy =>
+      change _ < (h.macros.keys.map h.packPolicy).length
+      rw [List.length_map]
+      exact index_real h.macros (h.expansion e).macroDef present
+    | callerCeiling =>
+      change _ < (h.ceilings.keys.map h.packCaller).length
+      rw [List.length_map]
+      exact index_real h.ceilings (h.expansion e).caller present
+
+theorem denial_index {x : Words} {rows : Array ExpansionRow} {l : GraphLayout} {r : GateRows}
+    (tab : ExpansionTable x rows) (indices : ReportIndices l r rows)
+    {id key effect : UInt64} {d : Directory} {entries : Grants}
+    (recorded : Located x rows id key effect d entries) :
+    ∀ pair ∈ deniedPair x d id key, DenialIndex r pair := by
+  obtain ⟨row, _, _, _, read, valid, _⟩ := recorded
+  have limit := indices.grants _ row read d valid
+  intro pair seen
+  unfold deniedPair at seen
+  split at seen
+  · simp at seen
+  · obtain rfl := List.mem_singleton.mp seen
+    rw [expansion_field tab read]
+    cases d <;> exact limit
+
+theorem denials_indexed {x : Words} {rows : Array ExpansionRow} {l : GraphLayout} {r : GateRows}
+    {t : AuthorityTable} (tab : ExpansionTable x rows) (indices : ReportIndices l r rows)
+    {id key : UInt64} (valid : Recorded t x rows id key) :
+    ∀ pair ∈ denialPairs x key id (id :: t.parents id), DenialIndex r pair := by
+  intro pair seen
+  rcases List.mem_append.mp seen with policies | caller
+  · obtain ⟨p, member, entry⟩ := List.mem_flatMap.mp policies
+    exact denial_index tab indices (valid.macros p member) pair entry
+  · exact denial_index tab indices valid.caller pair caller
+
+theorem spec_key {l : GraphLayout} {n : Nat} {kind a i c d : UInt64} {ok : Prop} {wanted : UInt64 → Prop}
+    (spec : OperationSpec l n kind a i c d ok wanted) : ∀ key, wanted key → key ∈ l.auths := by
+  cases spec with
+  | indirect | missing => exact fun _ => False.elim
+  | use => exact fun _ => needed_key (by simp)
+  | handler _ _ rule picked => exact fun _ => needed_key (l.handler rule (selected_member picked).1)
+
+def IndexedOperations (h : GateRows) (x : Words) (i : UInt64) (ops : List UInt64) :=
+  ∀ k p, ops[k]? = some p → ∃ op, h.ops[i.toNat + k]? = some op ∧
+    (wd x (p + originCount)).toNat = op.origins.length
+
+theorem indexed_operations {h : GateRows} (parts : GateSegments h) :
+    IndexedOperations h h.words 0 h.addresses ∧ h.ops.length < 2^64 := by
+  obtain ⟨dir, get⟩ := run_table OperationPayload.pack h.ops h.operationBase parts.operations
+  have bound := segment_bound dir
+  rw [run_count] at bound
+  refine ⟨?_, by omega⟩
+  intro k p found
+  have pos := (List.getElem?_eq_some_iff.mp found).choose
+  rw [GateRows.addresses, run_count] at pos
+  obtain ⟨start, offset, _, payload⟩ := get k _ (List.getElem?_eq_getElem pos)
+  rw [GateRows.addresses, offset] at found
+  cases found
+  obtain ⟨_, _, _, _, _, count, room, _⟩ := packed_operation payload
+  exact ⟨h.ops[k], by simp [pos], by rw [count]; exact Nat.mod_eq_of_lt room⟩
+
+def GateDelta (l : GraphLayout) (h : GateRows) (before after : Words) : Prop :=
+  ∃ records : List GateRecord, (∀ record ∈ records, record.validFor l ∧ record.indexedBy h) ∧
     after.toList = before.toList ++ records.flatMap GateRecord.pack
 
-theorem delta_none (l : GraphLayout) (o : Words) : GateDelta l o o :=
+theorem delta_none (l : GraphLayout) (h : GateRows) (o : Words) : GateDelta l h o o :=
   ⟨[], by simp, by simp⟩
 
-theorem delta_single {l : GraphLayout} {o out : Words} (r : GateRecord) (valid : r.validFor l)
-    (append : out.toList = o.toList ++ r.pack) : GateDelta l o out :=
-  ⟨[r], by simpa using valid, by simpa using append⟩
+theorem delta_single {l : GraphLayout} {h : GateRows} {o out : Words} (r : GateRecord) (valid : r.validFor l) (indexed : r.indexedBy h)
+    (append : out.toList = o.toList ++ r.pack) : GateDelta l h o out :=
+  ⟨[r], by simpa using And.intro valid indexed, by simpa using append⟩
 
-theorem delta_then {l : GraphLayout} {a b c : Words}
-    (first : GateDelta l a b) (next : GateDelta l b c) : GateDelta l a c := by
+theorem delta_then {l : GraphLayout} {h : GateRows} {a b c : Words}
+    (first : GateDelta l h a b) (next : GateDelta l h b c) : GateDelta l h a c := by
   obtain ⟨xs, well, first⟩ := first
   obtain ⟨ys, fine, next⟩ := next
   exact ⟨xs ++ ys, fun r h => (List.mem_append.mp h).elim (well r) (fine r), by simp [first, next]⟩
 
-theorem read_delta {l : GraphLayout} {out : Words} (delta : GateDelta l #[] out) :
+theorem read_delta {l : GraphLayout} {h : GateRows} {out : Words} (delta : GateDelta l h #[] out) :
     ∃ records, readGate out.size out.toList = some records ∧ out.toList = records.flatMap GateRecord.pack ∧
-      ∀ record ∈ records, record.validFor l := by
+      ∀ record ∈ records, record.validFor l ∧ record.indexedBy h := by
   obtain ⟨records, valid, emitted⟩ := delta
   simp at emitted
   have bound : ∀ rs : List GateRecord, rs.length ≤ (rs.flatMap GateRecord.pack).length := by
@@ -8467,26 +8565,30 @@ theorem read_delta {l : GraphLayout} {out : Words} (delta : GateDelta l #[] out)
       omega
   refine ⟨records, ?_, emitted, valid⟩
   rw [emitted]
-  apply read_more valid
+  apply read_more (l := l) (fun r member => (valid r member).1)
   simpa [← emitted] using bound records
 
-theorem delta_stamps (l : GraphLayout) (rows : List ExpansionRow) (i : UInt64) (o : Words) :
-    GateDelta l o (stampRows rows i o) := by
+theorem delta_stamps (l : GraphLayout) (h : GateRows) (rows : List ExpansionRow) (i : UInt64) (o : Words)
+    (capacity : h.expansions.length ≤ GATE_NONE.toNat) (room : i.toNat + rows.length ≤ h.expansions.length) :
+    GateDelta l h o (stampRows rows i o) := by
   induction rows generalizing i o with
-  | nil => exact delta_none _ _
+  | nil => exact delta_none _ _ _
   | cons row rest ih =>
+    rw [List.length_cons] at room
+    have present : i.toNat < h.expansions.length := by omega
+    have live : i < GATE_NONE := by rw [UInt64.lt_iff_toNat_lt]; omega
     rw [stampRows]
-    refine delta_then ?_ (ih _ _)
+    refine delta_then ?_ (ih _ _ (by rw [index_next live]; omega))
     rw [stampRow]
     split
     · split
       · refine delta_then (b := (o.push missingPolicyTag).push i) ?_ ?_
-        · exact delta_single (.missingPolicy i) trivial (by simp [GateRecord.pack, missingPolicyTag, REC_MISSING_POLICY])
-        · exact delta_single (.missingCeiling i) trivial (by simp [GateRecord.pack, missingCeilingTag, REC_MISSING_CEILING])
-      · exact delta_single (.missingPolicy i) trivial (by simp [GateRecord.pack, missingPolicyTag, REC_MISSING_POLICY])
+        · exact delta_single (.missingPolicy i) trivial present (by simp [GateRecord.pack, missingPolicyTag, REC_MISSING_POLICY])
+        · exact delta_single (.missingCeiling i) trivial present (by simp [GateRecord.pack, missingCeilingTag, REC_MISSING_CEILING])
+      · exact delta_single (.missingPolicy i) trivial present (by simp [GateRecord.pack, missingPolicyTag, REC_MISSING_POLICY])
     · split
-      · exact delta_single (.missingCeiling i) trivial (by simp [GateRecord.pack, missingCeilingTag, REC_MISSING_CEILING])
-      · exact delta_single (.stamp i) trivial (by simp [GateRecord.pack, stampTag, REC_STAMP])
+      · exact delta_single (.missingCeiling i) trivial present (by simp [GateRecord.pack, missingCeilingTag, REC_MISSING_CEILING])
+      · exact delta_single (.stamp i) trivial present (by simp [GateRecord.pack, stampTag, REC_STAMP])
 
 theorem fault_size {l : GraphLayout} {out : Words} (failure : GraphFailure l out) :
     out.size < 2^64 := by
@@ -8495,11 +8597,12 @@ theorem fault_size {l : GraphLayout} {out : Words} (failure : GraphFailure l out
   | missingNode _ _ _ room | missingRule _ _ _ room | unresolved _ _ _ _ room =>
     exact fault_room _ _ (by simp [UNRESOLVED_PATH, faultHeader]) room
 
-theorem delta_fault (o : Words) (i : UInt64) {l : GraphLayout} {out : Words}
-    (failure : GraphFailure l out) :
-    GateDelta l o ((((o.push REC_FAULT).push i).push out.size.toUInt64) ++ out) := by
+theorem delta_fault (o : Words) (i : UInt64) {l : GraphLayout} {h : GateRows} {out : Words}
+    (failure : GraphFailure l out) (indexed : i.toNat < h.ops.length) :
+    GateDelta l h o ((((o.push REC_FAULT).push i).push out.size.toUInt64) ++ out) := by
   apply delta_single (.fault i out.toList)
   · exact ⟨by simpa using fault_size failure, by simpa⟩
+  · exact indexed
   · simp [GateRecord.pack]
 
 def HasWitness (reqs : Words) (p : UInt64) : Prop :=
@@ -8542,11 +8645,14 @@ theorem ordered_witness {reqs : Words} {keys : List UInt64}
   exact offset_witness encoded fits p (List.mem_of_find?_eq_some found)
 
 theorem delta_record {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow}
-    (l : GraphLayout) (tab : ExpansionTable x rows) (capacity : rows.size ≤ GATE_NONE.toNat)
+    (l : GraphLayout) {h : GateRows} (tab : ExpansionTable x rows) (capacity : rows.size ≤ GATE_NONE.toNat)
+    (indices : ReportIndices l h rows)
     (id pos op origin : UInt64) (scratch d o reqs : Words) (policy : PolicyResume)
+    (originAt : ∃ p, h.ops[op.toNat]? = some p ∧ origin.toNat < p.origins.length)
+    (keyAt : (sq reqs pos).toNat < h.effects.length)
     (valid : Recorded t x rows id (sq reqs pos)) (witness : HasWitness reqs pos) :
     let c := (ancestorChain x id scratch).2
-    GateDelta l o (runRequirement policy x reqs pos op origin c d o).2.2 := by
+    GateDelta l h o (runRequirement policy x reqs pos op origin c d o).2.2 := by
   let c := (ancestorChain x id scratch).2
   have path := recorded_path tab valid.links valid.room scratch
   have size : c.size = (id :: t.parents id).length := by rw [← path]; simp [c]
@@ -8564,30 +8670,38 @@ theorem delta_record {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow
   · have same : (runRequirement policy x reqs pos op origin c d o).2.2 = o := by
       apply Array.toList_inj.mp
       rw [printed, hostRejection, ite_eq_left clean, List.append_nil]
-    change GateDelta l o (runRequirement policy x reqs pos op origin c d o).2.2
+    change GateDelta l h o (runRequirement policy x reqs pos op origin c d o).2.2
     rw [same]
-    exact delta_none _ _
+    exact delta_none _ _ _
   · have bounded : pairs.length < 2^64 := by
       have limit : pairs.length ≤ c.toList.length + 1 := pair_bound _ _ _ _
       change pairs.length ≤ c.size + 1 at limit
       unfold denialWords at fits
       omega
+    have denied : ∀ pair ∈ pairs, DenialIndex h pair := by
+      have root : sq c 0 = id := word_present (by rw [← Array.getElem?_toList, path]; rfl)
+      unfold pairs
+      rw [root, path]
+      exact denials_indexed tab indices valid
     exact delta_single (.exceeds op origin (sq reqs pos) steps trail pairs)
-      ⟨record.length, bounded, clean⟩ (by rw [printed, hostRejection, ite_eq_right clean]; rfl)
+      ⟨record.length, bounded, clean⟩ ⟨originAt, keyAt, denied⟩ (by rw [printed, hostRejection, ite_eq_right clean]; rfl)
 
 theorem delta_records {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow}
-    (l : GraphLayout) (tab : ExpansionTable x rows) (capacity : rows.size ≤ GATE_NONE.toNat)
+    (l : GraphLayout) {h : GateRows} (tab : ExpansionTable x rows) (capacity : rows.size ≤ GATE_NONE.toNat)
+    (indices : ReportIndices l h rows)
     (stop : RecordResume) (policy : PolicyResume)
     (resume : OriginResume) (id i j limit n op row : UInt64)
     (scratch d order o reqs : Words) (positions : List UInt64)
     (room : i.toNat + positions.length = limit.toNat)
     (read : ∀ k p, positions[k]? = some p → order[i.toNat + k]? = some p)
+    (originAt : ∃ p, h.ops[op.toNat]? = some p ∧ j.toNat < p.origins.length)
+    (keyAt : ∀ p ∈ positions, (sq reqs p).toNat < h.effects.length)
     (valid : ∀ p ∈ positions, Recorded t x rows id (sq reqs p))
     (witness : ∀ p ∈ positions, HasWitness reqs p)
-    (next : ∀ c d out, GateDelta l out (resume (j + 1) n c d op order out reqs row x).2.2.2) :
+    (next : ∀ c d out, GateDelta l h out (resume (j + 1) n c d op order out reqs row x).2.2.2) :
     let c := (ancestorChain x id scratch).2
     let run := runRecords stop policy resume (positions.length + 1)
-    GateDelta l o (run i j limit n j c d op order o reqs row x).2.2.2 := by
+    GateDelta l h o (run i j limit n j c d op order o reqs row x).2.2.2 := by
   induction positions generalizing i d o with
   | nil =>
     have done : ¬ i < limit := by simp [UInt64.lt_iff_toNat_lt, ← room]
@@ -8599,13 +8713,15 @@ theorem delta_records {t : AuthorityTable} {x : Words} {rows : Array ExpansionRo
     simp only [List.length_cons] at room ⊢
     have more : i < limit := by rw [UInt64.lt_iff_toNat_lt]; omega
     have head : sq order i = p := word_present (by simpa using read 0 p (by simp))
-    have check := delta_record l tab capacity id p op j scratch d o reqs policy (valid p (by simp))
+    have check := delta_record l tab capacity indices id p op j scratch d o reqs policy originAt
+      (keyAt p (by simp)) (valid p (by simp))
       (witness p (by simp))
     let result := runRequirement policy x reqs p op j (ancestorChain x id scratch).2 d o
     have tail := ih (i + 1) result.2.1 result.2.2 (by rw [index_next more]; omega) (by
         intro k v h
         rw [index_next more, show i.toNat + 1 + k = i.toNat + (k + 1) by omega]
-        exact read (k + 1) v (by simpa)) (fun q h => valid q (by simp [h]))
+        exact read (k + 1) v (by simpa)) (fun q h => keyAt q (by simp [h]))
+        (fun q h => valid q (by simp [h]))
         (fun q h => witness q (by simp [h]))
     rw [runRecords]
     simp only [«open_$block_dispatch_requirements_4», «open_$block_dispatch_requirements_5»,
@@ -8613,21 +8729,24 @@ theorem delta_records {t : AuthorityTable} {x : Words} {rows : Array ExpansionRo
     exact delta_then check tail
 
 theorem delta_origins {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow}
-    (l : GraphLayout) (tab : ExpansionTable x rows) (capacity : rows.size ≤ GATE_NONE.toNat)
+    (l : GraphLayout) {h : GateRows} (tab : ExpansionTable x rows) (capacity : rows.size ≤ GATE_NONE.toNat)
+    (indices : ReportIndices l h rows)
     (done : OriginResume) (stop : RecordResume)
     (policy : PolicyResume) (j n op row : UInt64) (c d order o reqs : Words)
+    (originAt : ∃ p, h.ops[op.toNat]? = some p ∧ n.toNat = p.origins.length)
+    (keyAt : ∀ p ∈ order.toList, (sq reqs p).toNat < h.effects.length)
     (fits : order.size < 2^64) (origins : List UInt64) (room : j.toNat + origins.length = n.toNat)
     (read : ∀ k id, origins[k]? = some id → x[row.toNat + firstOrigin.toNat + (j.toNat + k)]? = some id)
     (witness : ∀ p ∈ order.toList, HasWitness reqs p)
     (valid : ∀ id ∈ origins, ∀ p ∈ order.toList, Recorded t x rows id (sq reqs p)) :
     let run := runOrigins done stop policy (origins.length + 1)
-    GateDelta l o (run j n c d op order o reqs row x).2.2.2 := by
+    GateDelta l h o (run j n c d op order o reqs row x).2.2.2 := by
   induction origins generalizing j c d o with
   | nil =>
     have ended : ¬ j < n := by simp [UInt64.lt_iff_toNat_lt, ← room]
     simp only [List.length_nil, runOrigins, «open_$block_dispatch_requirements_1»,
       «open_$block_dispatch_requirements_3», Id.run, pure, ended, decide_false, Bool.false_eq_true, ↓reduceIte]
-    exact delta_none _ _
+    exact delta_none _ _ _
   | cons id rest ih =>
     simp only [List.length_cons] at room ⊢
     have more : j < n := by rw [UInt64.lt_iff_toNat_lt]; omega
@@ -8638,9 +8757,11 @@ theorem delta_origins {t : AuthorityTable} {x : Words} {rows : Array ExpansionRo
       have length := tab.fits
       apply word_present
       rwa [UInt64.toNat_add, UInt64.toNat_add, Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
-    have next := delta_records l tab capacity stop policy (runOrigins done stop policy (rest.length + 1))
+    have next := delta_records l tab capacity indices stop policy (runOrigins done stop policy (rest.length + 1))
       id 0 j order.size.toUInt64 n op row c d order o reqs order.toList
-      (by simp [Nat.toUInt64_eq, Nat.mod_eq_of_lt fits]) (by simp) (valid id (by simp)) witness (by
+      (by simp [Nat.toUInt64_eq, Nat.mod_eq_of_lt fits]) (by simp) (by
+        obtain ⟨p, member, len⟩ := originAt
+        exact ⟨p, member, by omega⟩) keyAt (valid id (by simp)) witness (by
         intro c' d' out
         exact ih (j + 1) c' d' out (by rw [index_next more]; omega) (by
           intro k v h
@@ -8654,10 +8775,13 @@ theorem delta_origins {t : AuthorityTable} {x : Words} {rows : Array ExpansionRo
 
 
 theorem delta_check {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow}
-    (l : GraphLayout) (tab : ExpansionTable x rows) (capacity : rows.size ≤ GATE_NONE.toNat)
+    (l : GraphLayout) {h : GateRows} (tab : ExpansionTable x rows) (capacity : rows.size ≤ GATE_NONE.toNat)
+    (indices : ReportIndices l h rows)
     (z : GateStops) (reqs : Words) (op row : UInt64)
-    (s : Scratch) (o : Words) (input : GateInput t x rows row reqs) :
-    GateDelta l o (checkRecords z reqs (wd x (row + originCount)) op o row s x).2.2 := by
+    (s : Scratch) (o : Words) (input : GateInput t x rows row reqs)
+    (originAt : ∃ p, h.ops[op.toNat]? = some p ∧ (wd x (row + originCount)).toNat = p.origins.length)
+    (keyAt : ∀ key ∈ input.keys, key.toNat < h.effects.length) :
+    GateDelta l h o (checkRecords z reqs (wd x (row + originCount)) op o row s x).2.2 := by
   let sorted := (collectKeys z.shift z.insert z.keys reqs s.sorted).2
   let order := (ordered z.search z.order reqs sorted s.order).2
   have fits : sorted.size < 2^64 :=
@@ -8670,9 +8794,14 @@ theorem delta_check {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow}
     have key := order_coverage z.search z.order reqs sorted s.order input.keys
       input.count input.encoded input.size fits (sq reqs p)
     exact input.valid id member _ (key.mp (List.mem_map_of_mem seen)).2
+  have orderedKeys : ∀ p ∈ order.toList, (sq reqs p).toNat < h.effects.length := by
+    intro p seen
+    have key := order_coverage z.search z.order reqs sorted s.order input.keys
+      input.count input.encoded input.size fits (sq reqs p)
+    exact keyAt _ (key.mp (List.mem_map_of_mem seen)).2
   have witness := ordered_witness input.count input.encoded input.size z.search z.order sorted s.order fits
-  have trace := delta_origins l tab capacity z.origins z.records z.policy 0 (wd x (row + originCount)) op row
-    s.ancestors s.denials order o reqs small input.origins (by simp [input.room])
+  have trace := delta_origins l tab capacity indices z.origins z.records z.policy 0 (wd x (row + originCount)) op row
+    s.ancestors s.denials order o reqs originAt orderedKeys small input.origins (by simp [input.room])
     (by simpa using input.read) witness valid
   rw [input.room] at trace
   rw [(operation_permission tab z reqs op row s o input).2.1]
@@ -8681,6 +8810,11 @@ theorem delta_check {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow}
   · exact trace
   · apply delta_single (.audit op sorted.toList)
     · exact (by simpa using fits : sorted.toList.length < 2^64)
+    · obtain ⟨_, atRow, _⟩ := originAt
+      refine ⟨(List.getElem?_eq_some_iff.mp atRow).choose, ?_⟩
+      intro key member
+      exact keyAt key ((emitted_keys z.shift z.insert z.keys reqs s.sorted input.keys input.count
+        input.encoded input.size).2.2 key |>.mp member)
     · change (auditOnly result.2 op sorted).toList = _
       simp [auditOnly, auditHeader, GateRecord.pack]
 
@@ -8690,19 +8824,31 @@ def InputRows (l : GraphLayout) (n : Nat) (t : AuthorityTable) (rows : Array Exp
     ∃ ok wanted, RowSpec l n x row ok wanted ∧ (ok → Nonempty (RowOrigins t x rows row wanted))
 
 theorem delta_operations {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow}
-    (l : GraphLayout) (tab : ExpansionTable x rows) (capacity : rows.size ≤ GATE_NONE.toNat)
+    (l : GraphLayout) {h : GateRows} (tab : ExpansionTable x rows) (capacity : rows.size ≤ GATE_NONE.toNat)
+    (indices : ReportIndices l h rows)
     (z : GateStops) (stops : WalkStops) (n : Nat) (ops : List UInt64)
-    (i : UInt64) (s : Scratch) (o : Words) (inputs : InputRows l n t rows x ops) :
-    GateDelta l o (walkOperations z (searchCalls l stops n) l.words x ops i s o) := by
+    (i : UInt64) (s : Scratch) (o : Words) (inputs : InputRows l n t rows x ops)
+    (positions : IndexedOperations h x i ops) (size : h.ops.length < 2^64) :
+    GateDelta l h o (walkOperations z (searchCalls l stops n) l.words x ops i s o) := by
   induction ops generalizing i s o with
-  | nil => exact delta_none _ _
+  | nil => exact delta_none _ _ _
   | cons row rest ih =>
     have tail : InputRows l n t rows x rest := fun p member => inputs p (by simp [member])
+    have originAt : ∃ op, h.ops[i.toNat]? = some op ∧
+        (wd x (row + originCount)).toNat = op.origins.length := by simpa using positions 0 row rfl
+    obtain ⟨op, atRow, len⟩ := originAt
+    have pos := (List.getElem?_eq_some_iff.mp atRow).choose
+    have live : (i + 1).toNat = i.toNat + 1 := by
+      rw [UInt64.toNat_add, UInt64.toNat_one, Nat.mod_eq_of_lt (by omega)]
+    have later : IndexedOperations h x (i + 1) rest := by
+      intro k p member
+      rw [live, show i.toNat + 1 + k = i.toNat + (k + 1) by omega]
+      exact positions (k + 1) p member
     rw [walkOperations, operation_branch]
     by_cases source : wd x (row + originCount) = 0
     · rw [ite_eq_left source]
-      refine delta_then ?_ (ih _ _ _ tail)
-      exact delta_single (.source i) trivial (by simp [GateRecord.pack])
+      refine delta_then ?_ (ih _ _ _ tail later)
+      exact delta_single (.source i) trivial pos (by simp [GateRecord.pack])
     rw [ite_eq_right source]
     obtain ⟨ok, wanted, spec, origins⟩ := inputs row (by simp) source
     obtain ⟨_, status, failed, records⟩ := row_outcome stops s spec
@@ -8717,12 +8863,13 @@ theorem delta_operations {t : AuthorityTable} {x : Words} {rows : Array Expansio
           fun id member key seen => origin.valid id member key ((keys key).mp seen)⟩
       unfold operationAnswer
       rw [ite_eq_left success]
-      exact delta_then (delta_check l tab capacity z answer.1 i row {s with bfs := answer.2} o input)
-        (ih _ _ _ tail)
+      exact delta_then (delta_check l tab capacity indices z answer.1 i row {s with bfs := answer.2} o input
+        ⟨op, atRow, len⟩ (fun key seen => indices.authority key (spec_key spec key ((keys key).mp seen))))
+        (ih _ _ _ tail later)
     · unfold operationAnswer
       have failure : sq answer.1 REQ_CODE.toUInt64 ≠ REQ_OK := fun clean => valid (status.mp clean)
       rw [ite_eq_right failure]
-      exact delta_then (delta_fault o i (failed valid)) (ih _ _ _ tail)
+      exact delta_then (delta_fault o i (failed valid) pos) (ih _ _ _ tail later)
 
 theorem host_report (h : HostGate α β ε μ π) (g : HostGraph α) (limits : HostLimits g)
     (same : h.numbering.auths = g.auths) (fits : h.rows.words.size < 2^64)
@@ -8734,7 +8881,7 @@ theorem host_report (h : HostGate α β ε μ π) (g : HostGraph α) (limits : H
     let out := runGate z graph l.words h.rows.words
     Sufficient (fun f => «fg_gate$fuel» f l.words h.rows.words) out ∧
       ∃ records, readGate out.size out.toList = some records ∧
-        out.toList = records.flatMap GateRecord.pack ∧ ∀ record ∈ records, record.validFor l := by
+        out.toList = records.flatMap GateRecord.pack ∧ ∀ record ∈ records, record.validFor l ∧ record.indexedBy h.rows := by
   let l := g.layout limits
   have parts := gate_segments h.rows fits
   obtain ⟨table, read⟩ := packed_operations parts
@@ -8749,8 +8896,11 @@ theorem host_report (h : HostGate α β ε μ π) (g : HostGraph α) (limits : H
       operation (valid _ present)) generated
   refine ⟨(host_gate h g limits same fits z idx stops n capacity valid).1, read_delta ?_⟩
   rw [gate_directory tab table]
-  exact delta_then (delta_stamps _ _ _ _)
-    (delta_operations l tab bound z stops n _ _ _ _ inputs)
+  obtain ⟨addresses, total⟩ := indexed_operations parts
+  rw [List.toList_toArray]
+  have limit : h.rows.expansions.length ≤ GATE_NONE.toNat := by simpa using bound
+  exact delta_then (delta_stamps _ _ _ _ _ limit (by simp))
+    (delta_operations l tab bound (report_indices h g limits same) z stops n _ _ _ _ inputs addresses total)
 
 theorem report_faults {l : GraphLayout} {notes : List String} (cover : NotesCover l notes)
     {records : List GateRecord} (valid : ∀ record ∈ records, record.validFor l)
@@ -8758,5 +8908,364 @@ theorem report_faults {l : GraphLayout} {notes : List String} (cover : NotesCove
     ∃ fault, readFault notes payload.toArray = some (fault, payload.length) ∧
       FaultSource l notes fault := by
   simpa using fault_read cover (valid _ seen).2
+
+end Vesper.ForgeCorrespondence
+
+namespace Vesper.ForgeCorrespondence
+open TableEquations
+open ForgeHost
+
+-- The fragment supplies a token position for every operation. Registry
+-- versions are the projections of the entries in dictionary order.
+structure Metadata (h : HostGate α β ε μ π) where
+  tokens : List Nat
+  aligned : tokens.length = h.operations.length
+  macroVersion : μ → UInt64
+  callerVersion : π → UInt64
+
+inductive HostDenial (μ π : Type) where
+  | macroPolicy (macroDef : μ) (version : UInt64)
+  | callerCeiling (caller : π) (version : UInt64)
+
+inductive HostViolation (α ε μ π : Type) where
+  | missingPolicy (e : ε) (macroDef : μ)
+  | missingCeiling (caller : π)
+  | graph (token : Nat) (e : ε) (kind : HostKind) (fault : HostFault)
+  | exceeds (token : Nat) (e : ε) (kind : HostKind) (a : α)
+      (trail : List HostPosition) (denied : List (HostDenial μ π))
+
+structure HostStamp (ε μ π : Type) where
+  expansion : ε
+  macroDef : μ
+  macroVersion : UInt64
+  caller : π
+  callerVersion : UInt64
+
+structure HostAudit (α ε : Type) where
+  token : Nat
+  kind : HostKind
+  origins : List ε
+  requirements : List α
+
+inductive HostEvent (α ε μ π : Type) where
+  | violations (errors : List (HostViolation α ε μ π))
+  | stamp (record : HostStamp ε μ π)
+  | operation (audit : HostAudit α ε)
+  | source (kind : HostKind)
+
+variable {α β ε μ π : Type} {h : HostGate α β ε μ π}
+
+def resolveDenial (registry : Metadata h) (pair : UInt64 × UInt64) : Option (HostDenial μ π) := do
+  if pair.1 = DENIAL_MACRO_EMITS then
+    let key ← h.macros.keys[pair.2.toNat]?
+    return .macroPolicy key (registry.macroVersion key)
+  let key ← h.ceilings.keys[pair.2.toNat]?
+  return .callerCeiling key (registry.callerVersion key)
+
+def resolvePath : List UInt64 → Option (List HostPosition)
+  | [] => some []
+  | pkg :: item :: rest => do
+    let tail ← resolvePath rest
+    pure ((pkg.toUInt32, item.toUInt32) :: tail)
+  | [_] => none
+
+def resolveRecord (registry : Metadata h) (notes : List String) :
+    GateRecord → Option (HostEvent α ε μ π)
+  | .missingPolicy id => do
+    let e ← h.ids.keys[id.toNat]?
+    pure (.violations [.missingPolicy e (h.expansion e).macroDef])
+  | .missingCeiling id => do
+    let e ← h.ids.keys[id.toNat]?
+    pure (.violations [.missingCeiling (h.expansion e).caller])
+  | .stamp id => do
+    let e ← h.ids.keys[id.toNat]?
+    let r := h.expansion e
+    pure (.stamp ⟨e, r.macroDef, registry.macroVersion r.macroDef, r.caller, registry.callerVersion r.caller⟩)
+  | .source i => do
+    let op ← h.operations[i.toNat]?
+    pure (.source op.kind)
+  | .fault i payload => do
+    let op ← h.operations[i.toNat]?
+    let token ← registry.tokens[i.toNat]?
+    let (fault, _) ← readFault notes payload.toArray
+    pure (.violations (op.generated.map (fun e => .graph token e op.kind fault)))
+  | .exceeds i j key _ trail pairs => do
+    let op ← h.operations[i.toNat]?
+    let token ← registry.tokens[i.toNat]?
+    let e ← op.generated[j.toNat]?
+    let auth ← h.numbering.auths.keys[key.toNat]?
+    let steps ← resolvePath trail
+    let denied ← pairs.mapM (resolveDenial registry)
+    pure (.violations [.exceeds token e op.kind auth steps denied])
+  | .audit i keys => do
+    let op ← h.operations[i.toNat]?
+    let token ← registry.tokens[i.toNat]?
+    let requirements ← keys.mapM (fun key => h.numbering.auths.keys[key.toNat]?)
+    pure (.operation ⟨token, op.kind, op.generated, requirements⟩)
+
+theorem resolve_path (words : List UInt64) (count : Nat)
+    (length : words.length = count * PATH_STEP_WORDS) : ∃ path, resolvePath words = some path := by
+  induction count generalizing words with
+  | zero =>
+    simp at length
+    exact ⟨[], by rw [length]; rfl⟩
+  | succ n ih =>
+    unfold PATH_STEP_WORDS at length
+    cases words with
+    | nil => simp at length
+    | cons pkg rest =>
+      cases rest with
+      | nil => simp at length; omega
+      | cons item rest =>
+        obtain ⟨tail, read⟩ := ih rest (by
+          simp only [List.length_cons] at length
+          unfold PATH_STEP_WORDS
+          omega)
+        simp [resolvePath, read]
+
+theorem resolve_list {σ τ : Type} (xs : List σ) (f : σ → Option τ)
+    (all : ∀ x ∈ xs, ∃ y, f x = some y) : ∃ ys, xs.mapM f = some ys := by
+  induction xs with
+  | nil => exact ⟨[], rfl⟩
+  | cons x rest ih =>
+    obtain ⟨y, first⟩ := all x (by simp)
+    obtain ⟨ys, tail⟩ := ih (fun z member => all z (by simp [member]))
+    exact ⟨y :: ys, by simp [List.mapM_cons, first, tail]⟩
+
+theorem resolve_denial (registry : Metadata h) {pair : UInt64 × UInt64}
+    (valid : DenialIndex h.rows pair) : ∃ d, resolveDenial registry pair = some d := by
+  unfold DenialIndex at valid
+  split at valid
+  · rename_i eq
+    have known : pair.2.toNat < h.macros.keys.length := by simpa [HostGate.rows] using valid
+    simp [resolveDenial, eq, known]
+  · rename_i ne
+    have known : pair.2.toNat < h.ceilings.keys.length := by simpa [HostGate.rows] using valid
+    simp [resolveDenial, ne, known]
+
+theorem resolve_record (registry : Metadata h) {l : GraphLayout} {notes : List String}
+    (cover : NotesCover l notes) {r : GateRecord}
+    (valid : r.validFor l) (indexed : r.indexedBy h.rows) :
+    ∃ event, resolveRecord registry notes r = some event := by
+  have expansion : ∀ i : UInt64, i.toNat < h.rows.expansions.length → i.toNat < h.ids.keys.length := by
+    simp [HostGate.rows]
+  have operation : ∀ i : UInt64, i.toNat < h.rows.ops.length →
+      i.toNat < h.operations.length ∧ i.toNat < registry.tokens.length := by
+    simp [HostGate.rows, registry.aligned]
+  have key : ∀ i : UInt64, i.toNat < h.rows.effects.length → i.toNat < h.numbering.auths.keys.length := by
+    simp [HostGate.rows, Numbering.authEffects]
+  cases r with
+  | missingPolicy i | missingCeiling i | stamp i =>
+    simp [resolveRecord, expansion i indexed]
+  | source i => simp [resolveRecord, (operation i indexed).1]
+  | fault i payload =>
+    obtain ⟨_, read, _⟩ := fault_read cover valid.2
+    obtain ⟨op, token⟩ := operation i indexed
+    simp [resolveRecord, op, token, read]
+  | audit i keys =>
+    obtain ⟨op, token⟩ := operation i indexed.1
+    obtain ⟨_, read⟩ := resolve_list keys (fun a => h.numbering.auths.keys[a.toNat]?)
+      (fun a member => ⟨_, List.getElem?_eq_getElem (key a (indexed.2 a member))⟩)
+    simp [resolveRecord, op, token, read]
+  | exceeds i j a steps trail pairs =>
+    obtain ⟨⟨payload, atRow, pos⟩, atKey, denied⟩ := indexed
+    obtain ⟨op, token⟩ := operation i (List.getElem?_eq_some_iff.mp atRow).choose
+    have same : (h.operations[i.toNat]).payload h.ids = payload := by
+      simpa [HostGate.rows, op] using atRow
+    rw [← same, projected_origins, List.length_map] at pos
+    obtain ⟨_, path⟩ := resolve_path trail steps.toNat valid.1
+    obtain ⟨_, read⟩ := resolve_list pairs (resolveDenial registry)
+      (fun pair member => resolve_denial registry (denied pair member))
+    simp [resolveRecord, op, token, pos, key a atKey, path, read]
+
+def resolveGate (registry : Metadata h) (notes : List String) (out : Words) := do
+  let records ← readGate out.size out.toList
+  records.mapM (resolveRecord registry notes)
+
+theorem host_events (registry : Metadata h) (g : HostGraph α) (limits : HostLimits g)
+    (same : h.numbering.auths = g.auths) (fits : h.rows.words.size < 2^64)
+    (z : GateStops) (idx : IndexStops) (stops : WalkStops) (n : Nat)
+    (capacity : GraphCapacity (g.layout limits) n)
+    (valid : ∀ op ∈ h.operations, ∀ e ∈ op.generated, ValidOrigin h e)
+    (notes : List String) (cover : NotesCover (g.layout limits) notes) :
+    let l := g.layout limits
+    let graph := searchCalls l stops n
+    let out := runGate z graph l.words h.rows.words
+    Sufficient (fun f => «fg_gate$fuel» f l.words h.rows.words) out ∧
+      ∃ records events, readGate out.size out.toList = some records ∧
+        out.toList = records.flatMap GateRecord.pack ∧
+        records.mapM (resolveRecord registry notes) = some events ∧
+        resolveGate registry notes out = some events := by
+  obtain ⟨ready, records, read, packed, well⟩ := host_report h g limits same fits z idx stops n capacity valid
+  obtain ⟨events, resolved⟩ := resolve_list records (resolveRecord registry notes)
+    (fun record member => resolve_record registry cover (well record member).1 (well record member).2)
+  exact ⟨ready, records, events, read, packed, resolved, by simp [resolveGate, read, resolved]⟩
+-- The public collections expose increasing key order. Repeated insertions
+-- at one key leave the last value. A set is the identity-key case.
+structure KeyOrder (κ : Type) where
+  eq : DecidableEq κ
+  le : κ → κ → Bool
+  trans : ∀ a b c, le a b → le b c → le a c
+  total : ∀ a b, le a b || le b a
+  antisymm : ∀ a b, le a b → le b a → a = b
+
+variable {κ σ : Type}
+
+def lastValues (order : KeyOrder κ) (key : σ → κ) : List σ → List σ
+  | [] => []
+  | x :: xs =>
+    let _ := order.eq
+    if key x ∈ xs.map key then lastValues order key xs else x :: lastValues order key xs
+
+def inOrder (order : KeyOrder κ) (key : σ → κ) (xs : List σ) :=
+  (lastValues order key xs).mergeSort fun a b => order.le (key a) (key b)
+
+def FinalValue (key : σ → κ) (xs : List σ) (x : σ) :=
+  ∃ before after, xs = before ++ x :: after ∧ key x ∉ after.map key
+
+theorem last_values (order : KeyOrder κ) (key : σ → κ) (xs : List σ) (x : σ) :
+    x ∈ lastValues order key xs ↔ FinalValue key xs x := by
+  induction xs with
+  | nil => simp [lastValues, FinalValue]
+  | cons first rest ih =>
+    have splitLast : FinalValue key (first :: rest) x ↔
+        (x = first ∧ key first ∉ rest.map key) ∨ FinalValue key rest x := by
+      constructor
+      · rintro ⟨before, after, eq, fresh⟩
+        cases before with
+        | nil =>
+          simp at eq
+          obtain ⟨rfl, rfl⟩ := eq
+          exact .inl ⟨rfl, fresh⟩
+        | cons head tail =>
+          simp at eq
+          exact .inr ⟨tail, after, eq.2, fresh⟩
+      · rintro (⟨rfl, fresh⟩ | ⟨before, after, eq, fresh⟩)
+        · exact ⟨[], rest, rfl, fresh⟩
+        · exact ⟨first :: before, after, by simp [eq], fresh⟩
+    rw [splitLast, lastValues]
+    split <;> simp [*]
+
+theorem collection_keys (order : KeyOrder κ) (key : σ → κ) (xs : List σ) :
+    ((inOrder order key xs).map key).Nodup ∧
+      (inOrder order key xs).Pairwise (fun a b => order.le (key a) (key b) = true) ∧
+      ∀ x, x ∈ inOrder order key xs ↔ FinalValue key xs x := by
+  have unique : ((lastValues order key xs).map key).Nodup := by
+    induction xs with
+    | nil => simp [lastValues]
+    | cons first rest ih =>
+      rw [lastValues]
+      split
+      · exact ih
+      · rename_i fresh
+        rw [List.map_cons, List.nodup_cons]
+        refine ⟨?_, ih⟩
+        intro duplicate
+        obtain ⟨x, member, same⟩ := List.mem_map.mp duplicate
+        obtain ⟨before, after, eq, _⟩ := (last_values order key rest x).mp member
+        exact fresh (List.mem_map.mpr ⟨x, by simp [eq], same⟩)
+  exact ⟨((List.mergeSort_perm _ _).map key).nodup_iff.mpr unique,
+    List.pairwise_mergeSort (fun a b c => order.trans (key a) (key b) (key c))
+      (fun a b => order.total (key a) (key b)) _,
+    fun x => List.mem_mergeSort.trans (last_values order key xs x)⟩
+
+theorem collection_set (order : KeyOrder κ) (xs : List κ) (x : κ) :
+    x ∈ inOrder order id xs ↔ x ∈ xs := by
+  unfold inOrder
+  rw [List.mem_mergeSort]
+  induction xs with
+  | nil => simp [lastValues]
+  | cons first rest ih =>
+    rw [lastValues]
+    split
+    · rename_i seen
+      simp at seen
+      rw [ih, List.mem_cons]
+      exact ⟨Or.inr, fun h => h.elim (fun eq => eq.symm ▸ seen) id⟩
+    · simp [ih]
+
+def HostEvent.errors : HostEvent α ε μ π → List (HostViolation α ε μ π)
+  | .violations xs => xs
+  | _ => []
+
+def HostEvent.policy : HostEvent α ε μ π → Option (HostStamp ε μ π)
+  | .stamp s => some s
+  | _ => none
+
+def HostEvent.audit : HostEvent α ε μ π → Option (HostAudit α ε)
+  | .operation a => some a
+  | _ => none
+
+def HostEvent.sourceOp : HostEvent α ε μ π → Option HostKind
+  | .source kind => some kind
+  | _ => none
+
+inductive GateDecision (α ε μ π : Type) where
+  | rejected (errors : List (HostViolation α ε μ π))
+  | accepted (policies : List (HostStamp ε μ π)) (audits : List (HostAudit α ε)) (source : List HostKind)
+
+def collectEvents (errors : KeyOrder (HostViolation α ε μ π)) (ids : KeyOrder ε)
+    (events : List (HostEvent α ε μ π)) : GateDecision α ε μ π :=
+  let violations := inOrder errors id (events.flatMap HostEvent.errors)
+  if violations.isEmpty then
+    .accepted (inOrder ids HostStamp.expansion (events.filterMap HostEvent.policy))
+      (events.filterMap HostEvent.audit) (events.filterMap HostEvent.sourceOp)
+  else .rejected violations
+
+def DecisionCorrect (errors : KeyOrder (HostViolation α ε μ π)) (ids : KeyOrder ε)
+    (events : List (HostEvent α ε μ π)) : GateDecision α ε μ π → Prop
+  | .rejected violations => violations ≠ [] ∧ violations.Nodup ∧
+      violations.Pairwise (fun a b => errors.le a b = true) ∧
+      ∀ v, v ∈ violations ↔ ∃ event ∈ events, v ∈ event.errors
+  | .accepted policies audits source =>
+      (∀ event ∈ events, event.errors = []) ∧
+      (policies.map HostStamp.expansion).Nodup ∧
+      policies.Pairwise (fun a b => ids.le a.expansion b.expansion = true) ∧
+      (∀ stamp, stamp ∈ policies ↔ FinalValue HostStamp.expansion
+        (events.filterMap HostEvent.policy) stamp) ∧
+      audits = events.filterMap HostEvent.audit ∧ source = events.filterMap HostEvent.sourceOp
+
+theorem collected_events (errors : KeyOrder (HostViolation α ε μ π)) (ids : KeyOrder ε)
+    (events : List (HostEvent α ε μ π)) :
+    DecisionCorrect errors ids events (collectEvents errors ids events) := by
+  let raw := events.flatMap HostEvent.errors
+  obtain ⟨unique, ordered, _⟩ := collection_keys errors id raw
+  simp only [collectEvents]
+  split
+  · rename_i empty
+    obtain ⟨distinct, sorted, latest⟩ := collection_keys ids HostStamp.expansion
+      (events.filterMap HostEvent.policy)
+    refine ⟨?_, distinct, sorted, latest, rfl, rfl⟩
+    intro event member
+    apply List.eq_nil_iff_forall_not_mem.mpr
+    intro v seen
+    have included := (collection_set errors raw v).mpr (List.mem_flatMap.mpr ⟨event, member, seen⟩)
+    have absent : inOrder errors id raw = [] := List.isEmpty_iff.mp empty
+    rw [absent] at included
+    simp at included
+  · rename_i nonempty
+    exact ⟨fun eq => nonempty (List.isEmpty_iff.mpr eq), by simpa using unique, ordered,
+      fun v => (collection_set errors raw v).trans List.mem_flatMap⟩
+
+def decodeGate (registry : Metadata h) (notes : List String) (errors : KeyOrder (HostViolation α ε μ π))
+    (ids : KeyOrder ε) (out : Words) :=
+  (resolveGate registry notes out).map (collectEvents errors ids)
+
+theorem decoded_gate (registry : Metadata h) (g : HostGraph α) (limits : HostLimits g)
+    (same : h.numbering.auths = g.auths) (fits : h.rows.words.size < 2^64)
+    (z : GateStops) (idx : IndexStops) (stops : WalkStops) (n : Nat)
+    (capacity : GraphCapacity (g.layout limits) n)
+    (valid : ∀ op ∈ h.operations, ∀ e ∈ op.generated, ValidOrigin h e)
+    (notes : List String) (cover : NotesCover (g.layout limits) notes)
+    (errors : KeyOrder (HostViolation α ε μ π)) (ids : KeyOrder ε) :
+    let l := g.layout limits
+    let graph := searchCalls l stops n
+    let out := runGate z graph l.words h.rows.words
+    Sufficient (fun f => «fg_gate$fuel» f l.words h.rows.words) out ∧
+      ∃ events decision, resolveGate registry notes out = some events ∧
+        decodeGate registry notes errors ids out = some decision ∧ DecisionCorrect errors ids events decision := by
+  obtain ⟨ready, _, events, _, _, _, resolved⟩ :=
+    host_events registry g limits same fits z idx stops n capacity valid notes cover
+  exact ⟨ready, events, _, resolved, by rw [decodeGate, resolved]; rfl, collected_events errors ids events⟩
 
 end Vesper.ForgeCorrespondence

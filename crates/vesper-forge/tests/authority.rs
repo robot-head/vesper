@@ -497,6 +497,45 @@ fn nested_expansions_are_bounded_by_every_enclosing_policy() {
 }
 
 #[test]
+fn repeated_caller_deduplicates_missing_ceiling_but_keeps_distinct_policy_stamps() {
+    let mut h = host();
+    let outer = h
+        .begin_expansion(NET_MACRO, InvocationSite::Source(APP), vec![])
+        .unwrap();
+    h.finish_quotation(outer.id, &Quotation::new().text("1"))
+        .unwrap();
+    let inner = h
+        .begin_expansion(DERIVE_MACRO, InvocationSite::Expansion(outer.id), vec![])
+        .unwrap();
+    let tokens = h
+        .finish_quotation(inner.id, &Quotation::new().text("hash_into(1)"))
+        .unwrap();
+    let fragment = h.resolve(tokens).unwrap();
+    let mut outer_policy = emits(NET_MACRO, vec![]);
+    outer_policy.version = u64::MAX;
+    let policies = PolicySet::new()
+        .macro_policy(emits(DERIVE_MACRO, vec![]))
+        .macro_policy(outer_policy);
+    let denied = check_authority(h.session(), fragment.clone(), &graph(), &policies).unwrap_err();
+    assert_eq!(
+        denied.violations,
+        [Violation::MissingCeiling { package: APP }]
+    );
+
+    let policies = policies.ceiling(ceiling(APP, vec![]));
+    let accepted = check_authority(h.session(), fragment, &graph(), &policies).unwrap();
+    let stamps = accepted.audit.policies;
+    assert_eq!(stamps.len(), 2);
+    assert_eq!(stamps[0].expansion, outer.id);
+    assert_eq!(stamps[0].macro_def, NET_MACRO);
+    assert_eq!(stamps[0].macro_policy_version, u64::MAX);
+    assert_eq!(stamps[1].expansion, inner.id);
+    assert_eq!(stamps[1].macro_def, DERIVE_MACRO);
+    assert_eq!(stamps[1].macro_policy_version, 3);
+    assert_eq!(accepted.audit.operations[0].expansions, [inner.id]);
+}
+
+#[test]
 fn packed_grants_distinguish_the_middle_macro_from_the_root_ceiling() {
     let mut h = host();
     let mut site = InvocationSite::Source(APP);
