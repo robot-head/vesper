@@ -4,6 +4,7 @@
 pub(crate) use crate::devices::net::NetStats;
 pub(crate) use crate::devices::vsock::{VsockHeader, VsockStats};
 pub(crate) use crate::fork::{VmGenId, VmGenIdWire};
+pub(crate) use crate::pvh::{BootCpuState, LoadSegment as ImageSegment, SegmentState};
 pub(crate) use crate::slot_plan::{KvmHostLimits, PlannedRegion};
 
 /// Rejected VM generation publication.
@@ -135,8 +136,7 @@ impl From<SlotError> for crate::slot_plan::PlanError {
     }
 }
 
-/// `PvhError` as the Vesper parser returns it (indices as u64, no
-/// `Memory`: parsing never touches guest memory).
+/// PVH parser and loader errors. Segment indices cross the ABI as u64.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PvhFault {
     Truncated,
@@ -155,12 +155,18 @@ pub(crate) enum PvhFault {
     DuplicatePvhNote,
     EntryAbove4G,
     EntryNotExecutable { entry: u32 },
+    CmdlineTooLong,
+    CmdlineNul,
+    TooManyMemmapEntries,
+    BootDataOutsideRam,
+    Memory { gpa: u64, len: u64 },
 }
 
 impl From<PvhFault> for crate::pvh::PvhError {
     fn from(e: PvhFault) -> Self {
         use crate::pvh::PvhError as P;
-        // Indices are below MAX_PHDRS (64).
+        // The parser bounds indices by MAX_PHDRS. The loader also accepts
+        // segments from a caller-provided Vec.
         let ix = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
         match e {
             PvhFault::Truncated => P::Truncated,
@@ -179,6 +185,13 @@ impl From<PvhFault> for crate::pvh::PvhError {
             PvhFault::DuplicatePvhNote => P::DuplicatePvhNote,
             PvhFault::EntryAbove4G => P::EntryAbove4G,
             PvhFault::EntryNotExecutable { entry } => P::EntryNotExecutable { entry },
+            PvhFault::CmdlineTooLong => P::CmdlineTooLong,
+            PvhFault::CmdlineNul => P::CmdlineNul,
+            PvhFault::TooManyMemmapEntries => P::TooManyMemmapEntries,
+            PvhFault::BootDataOutsideRam => P::BootDataOutsideRam,
+            PvhFault::Memory { gpa, len } => {
+                P::Memory(crate::guest_mem::MemError::OutOfBounds { gpa, len })
+            }
         }
     }
 }

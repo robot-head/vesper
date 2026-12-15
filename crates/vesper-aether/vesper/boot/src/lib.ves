@@ -575,14 +575,13 @@ const XEN_NOTE_NAME_BYTES: u64 = 4;
 
 // Mirror the three entries of BOOT_AREAS in src/pvh.rs.
 pub const BOOT_GDT_GPA: u64 = 0x500;
-const BOOT_GDT_BYTES: u64 = 32;
+pub const BOOT_GDT_BYTES: u64 = 32;
 pub const START_INFO_GPA: u64 = 0x6000;
 const START_INFO_AND_MEMMAP_BYTES: u64 = 0x2000;
 pub const CMDLINE_GPA: u64 = 0x20000;
-const CMDLINE_MAX_BYTES: u64 = 4096;
+pub const CMDLINE_MAX_BYTES: u64 = 4096;
 
-// `PvhError` without `Memory` (parsing never touches guest memory), with
-// indices as u64.
+// Errors from PVH validation and guest initialization.
 pub copy enum PvhFault {
     Truncated,
     BadMagic,
@@ -612,6 +611,14 @@ pub copy enum PvhFault {
     EntryAbove4G,
     EntryNotExecutable {
         entry: u32
+    },
+    CmdlineTooLong,
+    CmdlineNul,
+    TooManyMemmapEntries,
+    BootDataOutsideRam,
+    Memory {
+        gpa: u64,
+        len: u64
     }
 }
 
@@ -659,21 +666,34 @@ fn over_boot_data(paddr: u64, len: u64) -> bool {
         || spans_overlap(paddr, len, CMDLINE_GPA, CMDLINE_MAX_BYTES)
 }
 
-// `GuestMemory::contains`: `ram` is `(gpa, len)` pairs.
-fn ram_contains(in ram: Slice[u64], gpa: u64, len: u64) -> bool {
+pub const RAM_PAIR_WORDS: u64 = 2;
+
+// GuestMemory stores the contents of each (gpa, length) pair consecutively.
+// A single access must fit one region, even when two regions touch.
+fn ram_offset(in ram: Slice[u64], gpa: u64, len: u64) -> Option[u64] {
     if add_overflows(gpa, len) {
-        return false;
+        return Option::None;
     }
     let end = gpa +% len;
-    let pairs = ram.len() / 2;
+    let pairs = ram.len() / RAM_PAIR_WORDS;
+    let mut offset: u64 = 0;
     for i in 0..pairs {
-        let r0 = ram.try_get(i +% i).unwrap_or(0);
-        let rl = ram.try_get(i +% i +% 1).unwrap_or(0);
-        if r0 <= gpa && end <= r0 +% rl {
-            return true;
+        let at = i *% RAM_PAIR_WORDS;
+        let r0 = ram.try_get(at).unwrap_or(0);
+        let rl = ram.try_get(at +% 1).unwrap_or(0);
+        if add_overflows(r0, rl) || add_overflows(offset, rl) {
+            return Option::None;
         }
+        if r0 <= gpa && end <= r0 +% rl {
+            return Option::Some(offset +% (gpa -% r0));
+        }
+        offset = offset +% rl;
     }
-    false
+    Option::None
+}
+
+fn ram_contains(in ram: Slice[u64], gpa: u64, len: u64) -> bool {
+    ram_offset(in ram, gpa, len) != Option::None
 }
 
 fn align4(n: u64) -> Option[u64] {
@@ -905,4 +925,271 @@ pub fn pvh_parse(
         }
     }
     Result::Err(PvhFault::EntryNotExecutable { entry: entry32 })
+}
+
+// The portable loader and the KVM mapping write the same bootstrap records.
+const START_MAGIC: u32 = 0x336ec578;
+pub const INFO_VERSION: u64 = 1;
+pub const MEMMAP_GPA: u64 = 0x7000;
+pub const INFO_BYTES: u64 = 56;
+pub const MAP_BYTES: u64 = 24;
+const MAX_MEMMAP_ENTRIES: u64 = 128;
+const MEMMAP_RAM: u32 = 1;
+const CODE_GDT: u64 = 0x00cf9b000000ffff;
+const DATA_GDT: u64 = 0x00cf93000000ffff;
+const TSS_GDT: u64 = 0x00008b0000000067;
+pub const CR0_PE_ET: u64 = 0x11;
+pub const RESERVED_FLAGS: u64 = 2;
+pub const CODE_LIMIT_SELECTOR: u64 = 0x010b0008ffffffff;
+pub const DATA_LIMIT_SELECTOR: u64 = 0x01030010ffffffff;
+pub const TSS_LIMIT_SELECTOR: u64 = 0x010b001800000067;
+pub const FLAT_SEGMENT_FLAGS: u64 = 0x0000000100010100;
+
+enum Info: _ {
+    Magic = 0,
+    Version = 4,
+    Cmdline = 24,
+    Map = 40,
+    Count = 48
+}
+
+enum MemoryMap: _ {
+    Address = 0,
+    Size = 8,
+    Kind = 16
+}
+
+enum Gdt: _ {
+    Null = 0,
+    Code = 8,
+    Data = 16,
+    Task = 24
+}
+
+fn boot_range(capacity: u64, at: u64, len: u64) -> bool {
+    at <= capacity && len <= capacity -% at
+}
+
+// Offsets refer to the supplied buffer. The physical pointers in the
+// records remain guest addresses, including for discontiguous RAM.
+pub fn pvh_records(
+    in ram: Slice[u64],
+    gdt: u64,
+    info: u64,
+    map: u64,
+    inout bytes: Slice[u8]
+) -> bool {
+    let count = ram.len() / RAM_PAIR_WORDS;
+    if count == 0
+        || count > MAX_MEMMAP_ENTRIES
+        || ram.len() % RAM_PAIR_WORDS != 0
+        || !boot_range(bytes.len(), gdt, BOOT_GDT_BYTES)
+        || !boot_range(bytes.len(), info, INFO_BYTES)
+        || !boot_range(bytes.len(), map, count *% MAP_BYTES)
+    {
+        return false;
+    }
+    bytes.try_write_u64_le(gdt +% Gdt::Null, 0);
+    bytes.try_write_u64_le(gdt +% Gdt::Code, CODE_GDT);
+    bytes.try_write_u64_le(gdt +% Gdt::Data, DATA_GDT);
+    bytes.try_write_u64_le(gdt +% Gdt::Task, TSS_GDT);
+    bytes.try_fill(info, info +% INFO_BYTES, 0);
+    bytes.try_write_u32_le(info +% Info::Magic, START_MAGIC);
+    bytes.try_write_u32_le(info +% Info::Version, wrapping_u32(INFO_VERSION));
+    bytes.try_write_u64_le(info +% Info::Cmdline, CMDLINE_GPA);
+    bytes.try_write_u64_le(info +% Info::Map, MEMMAP_GPA);
+    bytes.try_write_u32_le(info +% Info::Count, wrapping_u32(count));
+    for i in 0..count {
+        let pair = i *% RAM_PAIR_WORDS;
+        let dst = map +% i *% MAP_BYTES;
+        bytes.try_write_u64_le(dst +% MemoryMap::Address, ram.try_get(pair).unwrap_or(0));
+        bytes.try_write_u64_le(dst +% MemoryMap::Size, ram.try_get(pair +% 1).unwrap_or(0));
+        // The reserved word following the 32-bit RAM kind must be zero.
+        bytes.try_write_u64_le(dst +% MemoryMap::Kind, widen_u64(MEMMAP_RAM));
+    }
+    true
+}
+
+pub copy struct ImageSegment {
+    pub paddr: u64,
+    pub file_offset: u64,
+    pub file_bytes: u64,
+    pub mem_bytes: u64,
+    pub executable: bool,
+}
+
+pub copy struct SegmentState {
+    pub base: u64,
+    pub limit: u32,
+    pub selector: u16,
+    pub kind: u8,
+    pub present: bool,
+    pub dpl: u8,
+    pub db: bool,
+    pub s: bool,
+    pub l: bool,
+    pub g: bool,
+}
+
+pub copy struct BootCpuState {
+    pub rip: u64,
+    pub rbx: u64,
+    pub rflags: u64,
+    pub cr0: u64,
+    pub cr4: u64,
+    pub efer: u64,
+    pub gdt_base: u64,
+    pub gdt_limit: u16,
+    pub cs: SegmentState,
+    pub data: SegmentState,
+    pub tr: SegmentState,
+}
+
+// kvm_segment packs the limit, selector, type and present bit into one
+// word. The three PVH descriptors use base zero and privilege level zero.
+const SELECTOR_SHIFT: u32 = 32;
+const KIND_SHIFT: u32 = 48;
+const PRESENT_SHIFT: u32 = 56;
+
+fn boot_segment(packed: u64, flat: bool) -> SegmentState {
+    SegmentState {
+        base: 0,
+        limit: wrapping_u32(packed),
+        selector: wrapping_u16(packed >> SELECTOR_SHIFT),
+        kind: wrapping_u8(packed >> KIND_SHIFT),
+        present: packed >> PRESENT_SHIFT != 0,
+        dpl: 0,
+        db: flat,
+        s: flat,
+        l: false,
+        g: flat
+    }
+}
+
+fn boot_cpu(entry: u32) -> BootCpuState {
+    BootCpuState {
+        rip: widen_u64(entry),
+        rbx: START_INFO_GPA,
+        rflags: RESERVED_FLAGS,
+        cr0: CR0_PE_ET,
+        cr4: 0,
+        efer: 0,
+        gdt_base: BOOT_GDT_GPA,
+        gdt_limit: wrapping_u16(BOOT_GDT_BYTES -% 1),
+        cs: boot_segment(CODE_LIMIT_SELECTOR, true),
+        data: boot_segment(DATA_LIMIT_SELECTOR, true),
+        tr: boot_segment(TSS_LIMIT_SELECTOR, false)
+    }
+}
+
+fn load_segment(
+    in ram: Slice[u64],
+    in elf: Slice[u8],
+    index: u64,
+    segment: ImageSegment,
+    inout bytes: Slice[u8]
+) -> Result[(), PvhFault] {
+    let start = segment.file_offset;
+    let gpa = segment.paddr;
+    let len = segment.file_bytes;
+    if !boot_range(elf.len(), start, len) {
+        return Result::Err(PvhFault::SegmentFileRange { index });
+    }
+    if len > segment.mem_bytes {
+        return Result::Err(PvhFault::SegmentOverflow { index });
+    }
+    let file = match ram_offset(in ram, gpa, len) {
+        Option::None => return Result::Err(PvhFault::Memory { gpa, len }),
+        Option::Some(file) => file,
+    };
+    if !bytes.try_copy_from(file, in elf[start..start +% len]) {
+        return Result::Err(PvhFault::Memory { gpa, len });
+    }
+    let bss = gpa +% len;
+    let zeroes = segment.mem_bytes -% len;
+    let dst = match ram_offset(in ram, bss, zeroes) {
+        Option::None => return Result::Err(PvhFault::Memory { gpa: bss, len: zeroes }),
+        Option::Some(dst) => dst,
+    };
+    if !boot_range(bytes.len(), dst, zeroes) || !bytes.try_fill(dst, dst +% zeroes, 0) {
+        return Result::Err(PvhFault::Memory { gpa: bss, len: zeroes });
+    }
+    Result::Ok(())
+}
+
+pub fn pvh_cmdline(in cmdline: Slice[u8]) -> Result[(), PvhFault] {
+    if cmdline.len() >= CMDLINE_MAX_BYTES {
+        return Result::Err(PvhFault::CmdlineTooLong);
+    }
+    for c in cmdline {
+        if c == 0 {
+            return Result::Err(PvhFault::CmdlineNul);
+        }
+    }
+    Result::Ok(())
+}
+
+// Initialize a parsed PVH image in reusable RAM. File data and BSS are
+// separate accesses, just as in the GuestMemory API.
+pub fn pvh_load(
+    entry: u32,
+    in segments: Slice[ImageSegment],
+    in elf: Slice[u8],
+    in cmdline: Slice[u8],
+    in ram: Slice[u64],
+    inout bytes: Slice[u8]
+) -> Result[BootCpuState, PvhFault] {
+    match pvh_cmdline(in cmdline) {
+        Result::Err(error) => return Result::Err(error),
+        Result::Ok(_) => (),
+    }
+    if ram.len() / RAM_PAIR_WORDS > MAX_MEMMAP_ENTRIES {
+        return Result::Err(PvhFault::TooManyMemmapEntries);
+    }
+    let gdt = match ram_offset(in ram, BOOT_GDT_GPA, BOOT_GDT_BYTES) {
+        Option::None => return Result::Err(PvhFault::BootDataOutsideRam),
+        Option::Some(gdt) => gdt,
+    };
+    let info = match ram_offset(in ram, START_INFO_GPA, START_INFO_AND_MEMMAP_BYTES) {
+        Option::None => return Result::Err(PvhFault::BootDataOutsideRam),
+        Option::Some(info) => info,
+    };
+    let line = match ram_offset(in ram, CMDLINE_GPA, CMDLINE_MAX_BYTES) {
+        Option::None => return Result::Err(PvhFault::BootDataOutsideRam),
+        Option::Some(line) => line,
+    };
+    if !boot_range(bytes.len(), gdt, BOOT_GDT_BYTES)
+        || !boot_range(bytes.len(), info, START_INFO_AND_MEMMAP_BYTES)
+        || !boot_range(bytes.len(), line, CMDLINE_MAX_BYTES)
+        || ram.len() % RAM_PAIR_WORDS != 0
+    {
+        return Result::Err(PvhFault::BootDataOutsideRam);
+    }
+    let mut index: u64 = 0;
+    for segment in segments {
+        match load_segment(in ram, in elf, index, segment, inout bytes) {
+            Result::Err(error) => return Result::Err(error),
+            Result::Ok(_) => (),
+        }
+        index = index +% 1;
+    }
+    let map = info +% (MEMMAP_GPA -% START_INFO_GPA);
+    if !pvh_records(in ram, gdt, info, map, inout bytes) {
+        return Result::Err(PvhFault::BootDataOutsideRam);
+    }
+    bytes.try_copy_from(line, in cmdline);
+    bytes.try_set(line +% cmdline.len(), 0);
+    Result::Ok(boot_cpu(entry))
+}
+
+test {
+    fn test_boot_records_do_not_write_truncated_map() -> bool {
+        let mut ram = ChunkSeq::new[u64]();
+        ram.push(0);
+        ram.push(2097152);
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(111, 7);
+        !pvh_records(in ram.as_slice(), 0, 32, 88, inout bytes.as_slice_mut())
+            && bytes.try_get(0) == Option::Some(7)
+    }
 }

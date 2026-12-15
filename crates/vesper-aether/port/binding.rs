@@ -29,6 +29,26 @@ impl Abi for crate::port_types::BlkStats {
     }
 }
 
+impl Abi for crate::port_types::BootCpuState {
+    const WORDS: usize = 38;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.rip, &mut out[0..]);
+        Abi::put(&self.rbx, &mut out[1..]);
+        Abi::put(&self.rflags, &mut out[2..]);
+        Abi::put(&self.cr0, &mut out[3..]);
+        Abi::put(&self.cr4, &mut out[4..]);
+        Abi::put(&self.efer, &mut out[5..]);
+        Abi::put(&self.gdt_base, &mut out[6..]);
+        Abi::put(&self.gdt_limit, &mut out[7..]);
+        Abi::put(&self.cs, &mut out[8..]);
+        Abi::put(&self.data, &mut out[18..]);
+        Abi::put(&self.tr, &mut out[28..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        crate::port_types::BootCpuState { rip: Abi::get(&words[0..]), rbx: Abi::get(&words[1..]), rflags: Abi::get(&words[2..]), cr0: Abi::get(&words[3..]), cr4: Abi::get(&words[4..]), efer: Abi::get(&words[5..]), gdt_base: Abi::get(&words[6..]), gdt_limit: Abi::get(&words[7..]), cs: Abi::get(&words[8..]), data: Abi::get(&words[18..]), tr: Abi::get(&words[28..]) }
+    }
+}
+
 impl Abi for crate::port_types::BundleFault {
     const WORDS: usize = 2;
     fn put(&self, out: &mut [u64]) {
@@ -132,6 +152,20 @@ impl Abi for crate::port_types::HotFault {
             6 => crate::port_types::HotFault::NotCanonical,
             tag => panic!("invalid HotFault tag {tag} from Vesper"),
         }
+    }
+}
+
+impl Abi for crate::port_types::ImageSegment {
+    const WORDS: usize = 5;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.paddr, &mut out[0..]);
+        Abi::put(&self.file_offset, &mut out[1..]);
+        Abi::put(&self.file_bytes, &mut out[2..]);
+        Abi::put(&self.mem_bytes, &mut out[3..]);
+        Abi::put(&self.executable, &mut out[4..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        crate::port_types::ImageSegment { paddr: Abi::get(&words[0..]), file_offset: Abi::get(&words[1..]), file_bytes: Abi::get(&words[2..]), mem_bytes: Abi::get(&words[3..]), executable: Abi::get(&words[4..]) }
     }
 }
 
@@ -365,6 +399,23 @@ impl Abi for crate::port_types::PvhFault {
                 out[0] = 15;
                 Abi::put(f0, &mut out[1..]);
             }
+            crate::port_types::PvhFault::CmdlineTooLong => {
+                out[0] = 16;
+            }
+            crate::port_types::PvhFault::CmdlineNul => {
+                out[0] = 17;
+            }
+            crate::port_types::PvhFault::TooManyMemmapEntries => {
+                out[0] = 18;
+            }
+            crate::port_types::PvhFault::BootDataOutsideRam => {
+                out[0] = 19;
+            }
+            crate::port_types::PvhFault::Memory { gpa: f0, len: f1 } => {
+                out[0] = 20;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
         }
     }
     fn get(words: &[u64]) -> Self {
@@ -385,6 +436,11 @@ impl Abi for crate::port_types::PvhFault {
             13 => crate::port_types::PvhFault::DuplicatePvhNote,
             14 => crate::port_types::PvhFault::EntryAbove4G,
             15 => crate::port_types::PvhFault::EntryNotExecutable { entry: Abi::get(&words[1..]) },
+            16 => crate::port_types::PvhFault::CmdlineTooLong,
+            17 => crate::port_types::PvhFault::CmdlineNul,
+            18 => crate::port_types::PvhFault::TooManyMemmapEntries,
+            19 => crate::port_types::PvhFault::BootDataOutsideRam,
+            20 => crate::port_types::PvhFault::Memory { gpa: Abi::get(&words[1..]), len: Abi::get(&words[2..]) },
             tag => panic!("invalid PvhFault tag {tag} from Vesper"),
         }
     }
@@ -432,6 +488,25 @@ impl Abi for crate::port_types::SeccompFault {
             6 => crate::port_types::SeccompFault::FellOff,
             tag => panic!("invalid SeccompFault tag {tag} from Vesper"),
         }
+    }
+}
+
+impl Abi for crate::port_types::SegmentState {
+    const WORDS: usize = 10;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.base, &mut out[0..]);
+        Abi::put(&self.limit, &mut out[1..]);
+        Abi::put(&self.selector, &mut out[2..]);
+        Abi::put(&self.kind, &mut out[3..]);
+        Abi::put(&self.present, &mut out[4..]);
+        Abi::put(&self.dpl, &mut out[5..]);
+        Abi::put(&self.db, &mut out[6..]);
+        Abi::put(&self.s, &mut out[7..]);
+        Abi::put(&self.l, &mut out[8..]);
+        Abi::put(&self.g, &mut out[9..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        crate::port_types::SegmentState { base: Abi::get(&words[0..]), limit: Abi::get(&words[1..]), selector: Abi::get(&words[2..]), kind: Abi::get(&words[3..]), present: Abi::get(&words[4..]), dpl: Abi::get(&words[5..]), db: Abi::get(&words[6..]), s: Abi::get(&words[7..]), l: Abi::get(&words[8..]), g: Abi::get(&words[9..]) }
     }
 }
 
@@ -1256,11 +1331,13 @@ const _: () = assert!(<Option<u32> as Abi>::WORDS == 2);
 const _: () = assert!(<Option<u64> as Abi>::WORDS == 2);
 const _: () = assert!(<Result<(), crate::port_types::ForkFault> as Abi>::WORDS == 2);
 const _: () = assert!(<Result<(), crate::port_types::MemFault> as Abi>::WORDS == 4);
+const _: () = assert!(<Result<(), crate::port_types::PvhFault> as Abi>::WORDS == 4);
 const _: () = assert!(<Result<(), crate::port_types::SeccompFault> as Abi>::WORDS == 4);
 const _: () = assert!(<Result<(), crate::port_types::VmGenIdFault> as Abi>::WORDS == 2);
 const _: () = assert!(<Result<(u32, u64), crate::port_types::BundleFault> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<(u32, u64), crate::port_types::PvhFault> as Abi>::WORDS == 4);
 const _: () = assert!(<Result<(u64, bool), crate::port_types::HotFault> as Abi>::WORDS == 3);
+const _: () = assert!(<Result<crate::port_types::BootCpuState, crate::port_types::PvhFault> as Abi>::WORDS == 39);
 const _: () = assert!(<Result<u32, crate::port_types::SeccompFault> as Abi>::WORDS == 4);
 const _: () = assert!(<Result<u64, crate::port_types::HotFault> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<u64, crate::port_types::MemFault> as Abi>::WORDS == 4);
@@ -1270,9 +1347,11 @@ const _: () = assert!(<Result<u64, crate::port_types::SnapshotFault> as Abi>::WO
 const _: () = assert!(<Result<u64, crate::port_types::VqFault> as Abi>::WORDS == 2);
 const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<crate::port_types::BlkStats as Abi>::WORDS == 15);
+const _: () = assert!(<crate::port_types::BootCpuState as Abi>::WORDS == 38);
 const _: () = assert!(<crate::port_types::BundleFault as Abi>::WORDS == 2);
 const _: () = assert!(<crate::port_types::ForkFault as Abi>::WORDS == 1);
 const _: () = assert!(<crate::port_types::HotFault as Abi>::WORDS == 2);
+const _: () = assert!(<crate::port_types::ImageSegment as Abi>::WORDS == 5);
 const _: () = assert!(<crate::port_types::KvmHostLimits as Abi>::WORDS == 3);
 const _: () = assert!(<crate::port_types::MemFault as Abi>::WORDS == 3);
 const _: () = assert!(<crate::port_types::MmioQueue as Abi>::WORDS == 6);
@@ -1282,6 +1361,7 @@ const _: () = assert!(<crate::port_types::PackedFault as Abi>::WORDS == 1);
 const _: () = assert!(<crate::port_types::PlannedRegion as Abi>::WORDS == 5);
 const _: () = assert!(<crate::port_types::PvhFault as Abi>::WORDS == 3);
 const _: () = assert!(<crate::port_types::SeccompFault as Abi>::WORDS == 3);
+const _: () = assert!(<crate::port_types::SegmentState as Abi>::WORDS == 10);
 const _: () = assert!(<crate::port_types::SlotError as Abi>::WORDS == 5);
 const _: () = assert!(<crate::port_types::SnapshotBlob as Abi>::WORDS == 7);
 const _: () = assert!(<crate::port_types::SnapshotFault as Abi>::WORDS == 1);
@@ -1369,7 +1449,10 @@ unsafe extern "C" {
     fn vesper_aether_net_tx(st: *mut u64, readable: *mut u64, queued: i64) -> i64;
     fn vesper_aether_net_validate_tx(readable: *mut u64, max_frame: i64, link_up: i64) -> i64;
     fn vesper_aether_packed_capture(result: *mut u64, ring: *mut u64, regions: *mut u64, size: i64, free: i64, index: i64, wrap: i64, max_desc: i64, max_bytes: i64, max_work: i64, out: *mut u64) -> i64;
+    fn vesper_aether_pvh_cmdline(result: *mut u64, cmdline: *mut u64) -> i64;
+    fn vesper_aether_pvh_load(result: *mut u64, entry: i64, segments: *mut u64, elf: *mut u64, cmdline: *mut u64, ram: *mut u64, bytes: *mut u64) -> i64;
     fn vesper_aether_pvh_parse(result: *mut u64, elf: *mut u64, ram: *mut u64, out: *mut u64) -> i64;
+    fn vesper_aether_pvh_records(ram: *mut u64, gdt: i64, info: i64, map: i64, bytes: *mut u64) -> i64;
     fn vesper_aether_seccomp_compile(result: *mut u64, audit_arch: i64, ioctl_nr: i64, default_ret: i64, nrs_in: *mut u64, reqs_in: *mut u64, out: *mut u64) -> i64;
     fn vesper_aether_seccomp_evaluate(result: *mut u64, program: *mut u64, nr: i64, arch: i64, ip_lo: i64, ip_hi: i64, args: *mut u64) -> i64;
     fn vesper_aether_seccomp_validate(result: *mut u64, program: *mut u64) -> i64;
@@ -2025,6 +2108,26 @@ pub fn packed_capture(ring: &[u8], regions: &[u64], size: u64, free: u64, index:
     <Result<u64, crate::port_types::PackedFault> as Abi>::get(&result[0..])
 }
 
+/// Calls `pvh_cmdline` of the Vesper library `aether` (`vesper_aether_pvh_cmdline`).
+pub fn pvh_cmdline(cmdline: &[u8]) -> Result<(), crate::port_types::PvhFault> {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_aether_pvh_cmdline` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(cmdline, |view_cmdline| unsafe { vesper_aether_pvh_cmdline(result.as_mut_ptr(), view_cmdline) });
+    <Result<(), crate::port_types::PvhFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `pvh_load` of the Vesper library `aether` (`vesper_aether_pvh_load`).
+pub fn pvh_load(entry: u32, segments: &[crate::port_types::ImageSegment], elf: &[u8], cmdline: &[u8], ram: &[u64], bytes: &mut [u8]) -> Result<crate::port_types::BootCpuState, crate::port_types::PvhFault> {
+    let mut result = [0u64; 39];
+    // SAFETY: `vesper_aether_pvh_load` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(segments, |view_segments| vesper_port_abi::with_slice(elf, |view_elf| vesper_port_abi::with_slice(cmdline, |view_cmdline| vesper_port_abi::with_slice(ram, |view_ram| vesper_port_abi::with_slice_mut(bytes, |view_bytes| unsafe { vesper_aether_pvh_load(result.as_mut_ptr(), entry as i64, view_segments, view_elf, view_cmdline, view_ram, view_bytes) })))));
+    <Result<crate::port_types::BootCpuState, crate::port_types::PvhFault> as Abi>::get(&result[0..])
+}
+
 /// Calls `pvh_parse` of the Vesper library `aether` (`vesper_aether_pvh_parse`).
 pub fn pvh_parse(elf: &[u8], ram: &[u64], out: &mut [u64]) -> Result<(u32, u64), crate::port_types::PvhFault> {
     let mut result = [0u64; 4];
@@ -2033,6 +2136,15 @@ pub fn pvh_parse(elf: &[u8], ram: &[u64], out: &mut [u64]) -> Result<(u32, u64),
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(elf, |view_elf| vesper_port_abi::with_slice(ram, |view_ram| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_aether_pvh_parse(result.as_mut_ptr(), view_elf, view_ram, view_out) })));
     <Result<(u32, u64), crate::port_types::PvhFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `pvh_records` of the Vesper library `aether` (`vesper_aether_pvh_records`).
+pub fn pvh_records(ram: &[u64], gdt: u64, info: u64, map: u64, bytes: &mut [u8]) -> bool {
+    // SAFETY: `vesper_aether_pvh_records` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(ram, |view_ram| vesper_port_abi::with_slice_mut(bytes, |view_bytes| unsafe { vesper_aether_pvh_records(view_ram, gdt as i64, info as i64, map as i64, view_bytes) }));
+    raw != 0
 }
 
 /// Calls `seccomp_compile` of the Vesper library `aether` (`vesper_aether_seccomp_compile`).

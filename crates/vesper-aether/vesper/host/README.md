@@ -268,6 +268,13 @@ session guard calls `notify_stop` when dropped, including on unwind.
 That function writes a single event counter and retries on EINTR.
 With only `uffd`, Cargo uses the Rust implementation.
 
+Under `vesper-port`, `load_pvh` initializes reusable guest RAM from a
+parsed ELF, clears segment BSS and returns the initial vCPU registers.
+The KVM host and portable loader share command-line validation, the GDT,
+Xen start info and memory map encoding. The portable loader also handles
+noncontiguous layouts. Both loaders reject a caller-supplied segment with
+more file bytes than memory bytes before writing that segment.
+
 `GuestMemory` with `vesper-port` resolves each whole guest access before
 copying or clearing any bytes. Reads, writes and zero fills cannot cross
 regions, even if adjacent. The VM generation device lends the resolved
@@ -369,6 +376,7 @@ Rust 1.100.0 throughout.
 | Record and encode a hot set | 0.51 | 0.45–0.53 |
 | Read one page from a verified 64 KiB artifact | 0.99 | 0.98–1.00 |
 | PVH parse | 8.442 | 8.233–8.564 |
+| PVH load into reusable RAM | 1.66 | 1.64–1.69 |
 | Slot plan | 11.316 | 10.492–11.588 |
 | Guest memory lookup | 5.42 | 5.10–6.06 |
 | Guest memory transfers | 2.30 | 2.22–2.32 |
@@ -394,6 +402,13 @@ first and last bytes. It starts each iteration without private pages.
 
 ```
 taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_fork_ -- --ignored --nocapture --test-threads=1
+```
+
+The PVH workload loads a parsed image 64 times into the same five RAM
+regions. Each load copies 4 KiB of code and clears 4 KiB of BSS.
+
+```
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_load_pvh -- --ignored --nocapture --test-threads=1
 ```
 
 The transfer workload writes, reads and clears 256 KiB of guest memory
@@ -425,7 +440,7 @@ and [verified artifact reads](../artifact/README.md). Run the remaining
 workloads with the same port compiler and CPU affinity.
 
 ```
-taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib --test abba_pvh --test abba_slot_plan -- --ignored --nocapture --test-threads=1 --skip abba_uffd_resolution --skip abba_entropy_mix --skip abba_fork_ --skip abba_snapshot_map --skip abba_snapshot_manifest --skip abba_artifact_page --skip abba_bundle_children --skip abba_recording --skip abba_copy_batch --skip abba_guest_transfer --skip abba_vmgenid_publish
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib --test abba_pvh --test abba_slot_plan -- --ignored --nocapture --test-threads=1 --skip abba_uffd_resolution --skip abba_entropy_mix --skip abba_fork_ --skip abba_snapshot_map --skip abba_snapshot_manifest --skip abba_artifact_page --skip abba_bundle_children --skip abba_recording --skip abba_copy_batch --skip abba_guest_transfer --skip abba_vmgenid_publish --skip abba_load_pvh
 ```
 
 ## Port coverage and remaining work
