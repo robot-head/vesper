@@ -2591,10 +2591,26 @@ async fn unicode_target_names_are_rejected_explicitly_and_supported_ascii_names_
 #[cfg(unix)]
 #[test]
 fn owned_updater_persists_failure_floors_rejects_replay_and_commits_success() {
-    use vesper_loom_tuf::{
-        state::CheckpointStore,
-        updater::{UpdateRequest, start_update},
-    };
+    exercise_owned_update(vesper_loom_tuf::updater::start_update);
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_owned_update_persists_failure_floors_rejects_replay_and_commits_success() {
+    exercise_owned_update(vesper_loom_tuf::updater::start_update_direct);
+}
+
+#[cfg(unix)]
+fn exercise_owned_update(
+    start_update: fn(
+        vesper_loom_tuf::state::CheckpointStore,
+        vesper_loom_tuf::updater::UpdateRequest,
+    ) -> Result<
+        vesper_loom_tuf::updater::UpdateHandle,
+        vesper_loom_tuf::updater::StartError,
+    >,
+) {
+    use vesper_loom_tuf::{state::CheckpointStore, updater::UpdateRequest};
     fn request(fixture: &Fixture) -> UpdateRequest {
         let local = fixture.request(None);
         UpdateRequest {

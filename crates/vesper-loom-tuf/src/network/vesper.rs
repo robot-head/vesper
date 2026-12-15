@@ -263,6 +263,13 @@ impl LocalStage<'_> {
 /// Opt-in blocking verification against a private snapshot of both local trees.
 /// Retain the authenticated prefix even when later metadata or artifact reads fail.
 pub fn verify_local(request: &crate::LocalRequest) -> VerificationAttempt {
+    verify_local_with_sink(request, None)
+}
+
+pub(crate) fn verify_local_with_sink(
+    request: &crate::LocalRequest,
+    sink: Option<&dyn crate::ProgressSink>,
+) -> VerificationAttempt {
     // Only report progress after the supplied checkpoint has been authenticated.
     let mut checkpoint = None;
     let result = (|| {
@@ -284,9 +291,16 @@ pub fn verify_local(request: &crate::LocalRequest) -> VerificationAttempt {
                 limits: &request.limits,
             },
             &mut checkpoint,
-            None,
+            sink,
             Some(&stage),
-            |source, path, limit| stage.read(source, path, limit),
+            |source, path, limit| {
+                #[cfg(test)]
+                if let Some(store) = sink {
+                    let file = stage.directory.path().join(path);
+                    store.observe_fetch(&url::Url::from_file_path(file).unwrap());
+                }
+                stage.read(source, path, limit)
+            },
         )
     })();
     VerificationAttempt { checkpoint, result }
@@ -361,6 +375,9 @@ fn run_update(
             &[],
         );
         let initial_state = crate::Checkpoint::from_json(&wire, limits)?;
+        if let Some(store) = sink {
+            store.commit(&initial_state)?;
+        }
         *progress = Some(initial_state.clone());
         local.stage(&initial_state, &wire)?;
     }
