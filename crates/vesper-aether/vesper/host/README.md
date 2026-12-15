@@ -205,7 +205,11 @@ server thread. It waits for the helper’s pipe to close or the server’s
 eventfd to become readable. Both paths handle pending faults before
 stopping. `read_fault` checks the 32-byte Linux message, distinguishes
 retryable reads and rejects unexpected events or a mismatched fault
-mode. The Rust adapter owns the page source and serving thread. The
+mode. `fault_target` checks the serving budget before accepting an
+address, rejects addresses outside the registered mapping, and returns
+both the 4 KiB source index and the aligned 4 KiB or 2 MiB destination.
+
+The Rust adapter owns the page source and serving thread. The
 Vesper host creates the nonblocking eventfd with `new_stop`. The Rust
 session guard calls `notify_stop` when dropped, including on unwind.
 That function writes a single event counter and retries on EINTR.

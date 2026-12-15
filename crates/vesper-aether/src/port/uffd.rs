@@ -4,6 +4,7 @@
 use super::host_binding as binding;
 use crate::host::{UffdError, UffdProbe, UffdRoute, Unavailable};
 use binding::{
+    vesper__aether_2kvm__events__FaultError as FaultError,
     vesper__aether_2kvm__events__FaultEvent as Event,
     vesper__aether_2kvm__snapshot__SnapshotError as SnapshotError,
     vesper__aether_2kvm__uffd__UffdAction as Action,
@@ -220,4 +221,28 @@ pub(super) fn new_stop() -> Result<RawFd, UffdError> {
 
 pub(super) fn notify_stop(fd: RawFd) -> bool {
     binding::host_stop_notify(fd)
+}
+
+pub(super) fn fault_target(
+    base: usize,
+    len: usize,
+    granule: usize,
+    address: u64,
+    served: u64,
+    budget: u64,
+) -> Result<(usize, u64), UffdError> {
+    binding::host_fault_target(
+        base as u64,
+        len as u64,
+        granule as u64,
+        address,
+        served,
+        budget,
+    )
+    .map(|(index, dst)| (index as usize, dst))
+    .map_err(|error| match error {
+        FaultError::BadGranule => UffdError::InvalidRegion,
+        FaultError::BudgetExhausted => UffdError::FaultBudget,
+        FaultError::OutsideRegion => UffdError::FaultOutsideRegion { address },
+    })
 }

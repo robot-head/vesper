@@ -833,6 +833,55 @@ mod uffd {
         assert!(!notify_stop(-1));
     }
 
+    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    use super::uffd_port::fault_target;
+    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    use rust_fault_target as fault_target;
+
+    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    fn rust_fault_target(
+        base: usize,
+        len: usize,
+        granule: usize,
+        address: u64,
+        served: u64,
+        budget: u64,
+    ) -> Result<(usize, u64), UffdError> {
+        if served >= budget {
+            return Err(UffdError::FaultBudget);
+        }
+        let offset = address
+            .checked_sub(base as u64)
+            .filter(|o| *o < len as u64)
+            .ok_or(UffdError::FaultOutsideRegion { address })?;
+        let index = (offset / PAGE_BYTES as u64) as usize;
+        let dst = (base + index * PAGE_BYTES) / granule * granule;
+        Ok((index, dst as u64))
+    }
+
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[test]
+    fn fault_bounds_and_exhausted_budgets_match_for_both_granules() {
+        let base = HUGE_PAGE_BYTES;
+        let len = 2 * HUGE_PAGE_BYTES;
+        for granule in [PAGE_BYTES, HUGE_PAGE_BYTES] {
+            for offset in [
+                base - 1,
+                base,
+                base + PAGE_BYTES,
+                base + len - 1,
+                base + len,
+            ] {
+                for (served, budget) in [(0, 0), (0, 1), (1, 1), (1, 2)] {
+                    assert_eq!(
+                        fault_target(base, len, granule, offset as u64, served, budget),
+                        rust_fault_target(base, len, granule, offset as u64, served, budget),
+                    );
+                }
+            }
+        }
+    }
+
     /// One registered mapping plus its userfaultfd.
     #[derive(Debug)]
     struct Registered {
@@ -1017,18 +1066,17 @@ mod uffd {
                 let Some(address) = read_fault(fd, self.minor)? else {
                     return Ok(());
                 };
+                let (index, dst) = fault_target(
+                    self.base,
+                    self.len,
+                    self.granule,
+                    address,
+                    stats.faults,
+                    budget,
+                )?;
                 stats.faults += 1;
-                if stats.faults > budget {
-                    return Err(UffdError::FaultBudget);
-                }
-                let offset = address
-                    .checked_sub(self.base as u64)
-                    .filter(|o| *o < self.len as u64)
-                    .ok_or(UffdError::FaultOutsideRegion { address })?;
-                let index = (offset / PAGE_BYTES as u64) as usize;
                 order.push(index);
                 let granule = self.granule as u64;
-                let dst = self.page_address(index) / granule * granule;
                 match resolver.resolve(fd, index, dst, stats)? {
                     Ok(()) => {}
                     Err(e) if e == libc::EEXIST => {
