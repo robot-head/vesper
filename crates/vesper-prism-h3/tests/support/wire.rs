@@ -46,7 +46,7 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 pub const RTT_NS: u64 = 10 * MS;
 
 pub struct Wire {
-    a: UdpSocket,
+    pub(super) a: UdpSocket,
     b: UdpSocket,
 }
 

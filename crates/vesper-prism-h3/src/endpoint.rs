@@ -283,6 +283,23 @@ impl<S> VesperTransport<S> {
         binding::endpoint_reset_matches(&self.state, datagram)
     }
 
+    /// Issue a reliable NEW_TOKEN for this server's confirmed peer.
+    /// Returns false when backpressured or already issued.
+    pub fn issue_token(
+        &mut self,
+        key: &[u8],
+        ip: &[u8],
+        port: u16,
+        now_ns: u64,
+    ) -> Result<bool, binding::EndpointIssueTokenError> {
+        binding::endpoint_issue_token(&mut self.state, key, ip, port, now_ns)
+    }
+
+    /// Save the newest token under this connection's authenticated server name.
+    pub fn take_token(&mut self) -> Vec<u8> {
+        binding::endpoint_take_token(&mut self.state)
+    }
+
     pub fn ticket_ready(&self) -> bool {
         binding::endpoint_ticket_ready(&self.state)
     }

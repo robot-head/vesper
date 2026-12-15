@@ -4,8 +4,8 @@
 // keys, recovery and flow control together until endpoint_dispose.
 pub use @vesper/warp-tls::channel::{
     Channel, Progress, channel_negotiate, channel_resume, channel_identity, channel_listen,
-    channel_new, channel_accept, channel_verify, channel_send, channel_receive, channel_timeout,
-    channel_deadline, channel_dispose, channel_confirm
+    channel_new, channel_admitted, channel_use_token, channel_accept, channel_verify, channel_send,
+    channel_receive, channel_timeout, channel_deadline, channel_dispose, channel_confirm
 };
 pub use @vesper/warp-tls::{
     QuicTls, ServerSignature, Preferences, preferences_new, preferences_protocol,
@@ -18,6 +18,9 @@ use @vesper/warp-tls::{
     ConnectionPhase, HandshakeError, Phase, quic_tls_one_rtt, mux_capacity, mux_send, mux_connected,
     mux_close, mux_offer, mux_datagram, mux_handshake_done
 };
+pub use @vesper/warp-tls::admission::{Admission, admit_initial, admit_retry, admit_parameters};
+pub use @vesper/warp-tls::address::{reset_secret, stateless_reset};
+use @vesper/warp-tls::address::{AddressError, address_token, new_token_frame};
 pub use @vesper/warp-tls::listener::{
     Listener, ListenerSlot, ListenerError, Dispatch, DispatchAction, listener_new,
     listener_register, listener_live, listener_release, listener_dispatch
@@ -75,6 +78,7 @@ pub copy struct EndpointConfig {
 
 pub struct Endpoint {
     confirmed: bool,
+    token_issued: bool,
     route: Route,
     io: PacketIo,
     keys: OneRtt,
@@ -143,6 +147,7 @@ pub fn endpoint_attach(
     let route = initial_route(in state, in local, ORIGINAL_PATH);
     let keys = quic_tls_one_rtt(inout state, config.key_id, config.retire_window_ns);
     Endpoint {
+        token_issued: false,
         confirmed: state.phase == Phase::Confirmed,
         streams,
         route,
@@ -732,6 +737,36 @@ pub fn endpoint_take_ticket(
     now_ms: u64
 ) -> Ticket eff [Ffi[Crypto], Fail[CryptoError], Fail[WireError], Fail[TicketError]] {
     mux_take_ticket(inout e.io.path, in tls, now_ms)
+}
+
+// NEW_TOKEN uses the reliable mux queue, independently of TLS tickets.
+pub fn endpoint_issue_token(
+    inout e: Endpoint,
+    in key: Slice[u8],
+    in ip: Slice[u8],
+    port: u16,
+    now_ns: u64
+) -> bool eff [Ffi[Crypto], Fail[CryptoError], Fail[AddressError], Fail[FrameErr]] {
+    if !endpoint_ready(in e)
+        || !e.route.server
+        || e.token_issued
+        || mux_capacity(in e.io.path) == 0
+    {
+        return false;
+    }
+    let token = address_token(in key, in ip, port, false, in "".as_bytes(), now_ns);
+    let n = new_token_frame(in token.as_slice(), inout e.io.frames.as_slice_mut());
+    e.token_issued = mux_offer(inout e.io.path, in e.io.frames[0..n]);
+    e.token_issued
+}
+
+pub fn endpoint_take_token(inout e: Endpoint) -> ChunkSeq[u8] {
+    let mut token = ChunkSeq::new[u8]();
+    if endpoint_ready(in e) && !e.route.server {
+        token.extend(in e.route.saved_token.as_slice());
+        e.route.saved_token.clear();
+    }
+    token
 }
 
 pub fn endpoint_issue_ticket(

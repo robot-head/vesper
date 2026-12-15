@@ -2,6 +2,7 @@
 //! schedules the protected flights. This fixture drops three first sends.
 #[path = "wire.rs"]
 mod wire;
+use std::sync::Arc;
 use vesper_prism_h3::{
     endpoint::{Cipher, ScheduledTransport, SessionTicket, binding as tls},
     transport::{Transport, TransportError},
@@ -56,10 +57,76 @@ fn flight(
 }
 
 pub struct Pair {
-    wire: Wire,
+    wire: Arc<Wire>,
     pub client: ScheduledTransport,
     pub server: ScheduledTransport,
     now: u64,
+}
+
+const ADDRESS_KEY: &[u8] = &[0x63; 32];
+const CLIENT_IP: &[u8] = &[127, 0, 0, 1];
+const RETRY_ID: &[u8] = b"retry";
+const RETRY_NS: u64 = 500 * MS;
+const NEW_NS: u64 = 60_000 * MS;
+
+fn admit(
+    wire: &Wire,
+    left: &mut tls::Channel,
+    client: &mut tls::QuicTls,
+    server: &mut tls::QuicTls,
+    now: u64,
+    cached: bool,
+) -> (tls::Channel, Vec<u8>) {
+    let port = wire.a.local_addr().unwrap().port();
+    let wrong = port ^ 1;
+    let mut packet = [0; MTU];
+    let mut reply = [0; MTU];
+    let mut receive = |left: &mut tls::Channel, client: &tls::QuicTls| {
+        let n = tls::channel_send(left, client, now, &mut packet).unwrap() as usize;
+        assert_eq!(n, MTU);
+        wire.transfer(&mut packet[..n], true);
+        packet
+    };
+    let mut first = receive(left, client);
+    let check = |bytes: &[u8], port, ns| {
+        tls::admit_initial(ADDRESS_KEY, CLIENT_IP, port, bytes, ns, RETRY_NS, NEW_NS)
+    };
+    assert!(check(&first[..MTU - 1], port, now).is_err());
+    let mut a = check(&first, port, now).unwrap();
+    assert_eq!(a.as_ref().validated(), cached);
+    assert!(!a.as_ref().retried());
+    if cached {
+        assert!(!check(&first, wrong, now).unwrap().as_ref().validated());
+        assert!(
+            !check(&first, port, now + NEW_NS + 1)
+                .unwrap()
+                .as_ref()
+                .validated()
+        );
+    } else {
+        let n = tls::admit_retry(&a, ADDRESS_KEY, CLIENT_IP, port, RETRY_ID, now, &mut reply)
+            .unwrap() as usize;
+        wire.transfer(&mut reply[..n], false);
+        assert_eq!(
+            tls::channel_receive(left, client, &mut reply[..n], now).unwrap(),
+            n as u64
+        );
+        first = receive(left, client);
+        assert!(check(&first, wrong, now).is_err());
+        assert!(check(&first, port, now + RETRY_NS + 1).is_err());
+        a = check(&first, port, now).unwrap();
+        assert!(a.as_ref().retried());
+        assert_eq!(a.as_ref().destination().to_vec(), RETRY_ID);
+    }
+    assert!(a.as_ref().validated());
+    assert_eq!(a.as_ref().original().to_vec(), ORIGINAL);
+    assert!(tls::admit_retry(&a, ADDRESS_KEY, CLIENT_IP, port, RETRY_ID, now, &mut reply).is_err());
+    let mut right = tls::channel_admitted(server, &a, SERVER, MTU as u64, RTT_NS, HISTORY).unwrap();
+    assert!(right.as_ref().validated());
+    let remote = tls::admit_parameters(&a, SERVER, &params(SERVER, true)).unwrap();
+    tls::channel_receive(&mut right, server, &mut first, now).unwrap();
+    flight(wire, left, client, &mut right, server, now);
+    (right, remote)
 }
 
 const ISSUED_MS: u64 = 1_000;
@@ -70,7 +137,7 @@ const EXPIRY_MS: u64 = ISSUED_MS + LIFETIME_SECONDS * MS_PER_SECOND;
 
 impl Pair {
     pub fn new(cipher: Cipher) -> Self {
-        Self::handshake(cipher, None, false)
+        Self::handshake(cipher, None, false, Arc::new(Wire::new()), &[], MS)
     }
 
     pub fn reconnect(&mut self, cipher: Cipher, expired: bool) -> Self {
@@ -90,16 +157,62 @@ impl Pair {
         let client = self.client.take_ticket(ISSUED_MS).unwrap();
         assert_eq!(client.identity(), server.identity());
         assert!(!self.client.ticket_ready());
-        Self::handshake(cipher, Some((client, server)), expired)
+        let mut token = vec![];
+        if !expired {
+            self.step();
+            let port = self.wire.a.local_addr().unwrap().port();
+            assert!(
+                self.server
+                    .issue_token(ADDRESS_KEY, CLIENT_IP, port, self.now)
+                    .unwrap()
+            );
+            assert!(
+                !self
+                    .server
+                    .issue_token(ADDRESS_KEY, CLIENT_IP, port, self.now)
+                    .unwrap()
+            );
+            // The reliable queue must recover a lost NEW_TOKEN packet.
+            let mut sent = 0;
+            for _ in 0..PKT_QUEUE {
+                if self.server.send(self.now, &mut [0; MTU]).unwrap() == 0 {
+                    break;
+                }
+                sent += 1;
+            }
+            assert!(sent > 0);
+            for _ in 0..PKT_QUEUE {
+                let deadline = self.server.deadline().min(self.client.deadline());
+                assert_ne!(deadline, u64::MAX);
+                self.now = self.now.max(deadline);
+                self.step();
+                token = self.client.take_token();
+                if !token.is_empty() {
+                    break;
+                }
+            }
+            assert!(!token.is_empty());
+            assert!(self.client.take_token().is_empty());
+        }
+        Self::handshake(
+            cipher,
+            Some((client, server)),
+            expired,
+            Arc::clone(&self.wire),
+            &token,
+            self.now + MS,
+        )
     }
 
     fn handshake(
         cipher: Cipher,
         mut tickets: Option<(SessionTicket, SessionTicket)>,
         expired: bool,
+        wire: Arc<Wire>,
+        token: &[u8],
+        start: u64,
     ) -> Self {
         let local = params(CLIENT, false);
-        let remote = params(SERVER, true);
         let mut prefs = tls::preferences_new();
         let fallback = if cipher == Cipher::Aes128Gcm {
             Cipher::ChaCha20Poly1305
@@ -123,15 +236,22 @@ impl Pair {
         };
         let mut chain = tls::server_chain_new();
         assert!(tls::server_chain_add(&mut chain, SERVER_CERT).unwrap());
-        let wire = Wire::new();
         let mut server = tls::channel_listen(fallback);
         let mut left =
             tls::channel_new(&client, ORIGINAL, CLIENT, MTU as u64, RTT_NS, HISTORY).unwrap();
-        let mut right =
-            tls::channel_new(&server, ORIGINAL, SERVER, MTU as u64, RTT_NS, HISTORY).unwrap();
-
-        let retry = drop_flight(&mut left, &client, MS);
-        flight(&wire, &mut left, &client, &mut right, &mut server, retry);
+        if !token.is_empty() {
+            tls::channel_use_token(&mut left, token).unwrap();
+        }
+        let retry = drop_flight(&mut left, &client, start);
+        assert!(tls::channel_use_token(&mut left, token).is_err());
+        let (mut right, remote) = admit(
+            &wire,
+            &mut left,
+            &mut client,
+            &mut server,
+            retry,
+            !token.is_empty(),
+        );
         assert_eq!(right.as_ref().progress(), tls::Progress::AcceptClient);
         if let Some((_, ticket)) = &mut tickets {
             assert_eq!(tls::channel_identity(&right).unwrap(), ticket.identity());
@@ -251,7 +371,7 @@ impl Pair {
         assert_eq!(drop_probe.path, NEXT_PATH);
         assert_eq!(drop_probe.len, MTU as u64);
         assert_eq!(self.client.current_path(), LOCAL_PATH);
-        let alternate = Wire::new();
+        let alternate = Arc::new(Wire::new());
         let mut retried = false;
         for _ in 0..PKT_QUEUE {
             self.now = self.client.deadline().min(self.server.deadline());
