@@ -346,6 +346,34 @@ fn all_metric_types_packed_vectors_and_exemplars_match_prost() {
 }
 
 #[test]
+fn nested_length_prefixes_grow_only_within_the_output_budget() {
+    const PARTIAL_SUCCESS: u64 = 1;
+    const ERROR_MESSAGE: u64 = 2;
+    // The inner string tag and length put the enclosing message exactly
+    // before and after the 128-byte and 16,384-byte varint boundaries.
+    for len in [125, 126, 16_380, 16_381] {
+        let message = "x".repeat(len);
+        let expected = ExportLogsServiceResponse {
+            partial_success: Some(ExportLogsPartialSuccess {
+                error_message: message.clone(),
+                ..Default::default()
+            }),
+        }
+        .encode_to_vec();
+        let encode = |limit| {
+            let mut tree = Otlp::new(Signal::Response, limit, MAX_FIELDS);
+            let child = tree.child(ROOT, PARTIAL_SUCCESS).unwrap();
+            tree.bytes(child, ERROR_MESSAGE, message.as_bytes())
+                .unwrap();
+            tree.write()
+        };
+        let exact = expected.len() as u64;
+        assert_eq!(encode(exact).unwrap(), expected);
+        assert_eq!(encode(exact - 1).err(), Some(Error::TooLarge));
+    }
+}
+
+#[test]
 fn partial_success_merge_unknown_groups_and_resource_limits() {
     let response = ExportLogsServiceResponse {
         partial_success: Some(ExportLogsPartialSuccess {

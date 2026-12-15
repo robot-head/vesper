@@ -157,6 +157,34 @@ fn omit(n: Node) -> bool {
 
 pub fn encode(in m: Otlp, parent: u64) -> ChunkSeq[u8] eff [Fail[Error]] {
     let mut bytes = ChunkSeq::new[u8]();
+    append_message(in m, parent, inout bytes);
+    bytes
+}
+
+// Reserve the shortest length prefix. Larger payloads need one overlapping
+// move, while small fields stay in place. Never retain a slice across growth.
+fn start_payload(inout bytes: ChunkSeq[u8], limit: u64) -> u64 eff [Fail[Error]] {
+    let prefix = bytes.len();
+    room(1, prefix, limit);
+    bytes.push(0);
+    prefix
+}
+
+fn end_payload(inout bytes: ChunkSeq[u8], prefix: u64, limit: u64) eff [Fail[Error]] {
+    let start = prefix +% 1;
+    let end = bytes.len();
+    let size = end -% start;
+    let extra = varint_len(size) -% 1;
+    if extra != 0 {
+        room(extra, end, limit);
+        bytes.resize(end +% extra, 0);
+        expect(bytes.as_slice_mut().try_copy_within(start, end, start +% extra));
+    }
+    let mut pos = prefix;
+    put_varint(inout bytes.as_slice_mut(), inout pos, size);
+}
+
+fn append_message(in m: Otlp, parent: u64, inout bytes: ChunkSeq[u8]) eff [Fail[Error]] {
     let mut at = node(in m, parent).first;
     let limit = m.byte_limit;
     while at != NONE {
@@ -167,24 +195,25 @@ pub fn encode(in m: Otlp, parent: u64) -> ChunkSeq[u8] eff [Fail[Error]] {
             continue;
         }
         if n.rule == Rule::Packed {
-            let mut packed = ChunkSeq::new[u8]();
-            put_number(inout packed, n, limit);
+            varint(inout bytes, key(n.tag, WIRE_LEN), limit);
+            let prefix = start_payload(inout bytes, limit);
+            put_number(inout bytes, n, limit);
             while at != NONE {
                 let next = node(in m, at);
                 if next.tag != n.tag {
                     break;
                 }
-                put_number(inout packed, next, limit);
+                put_number(inout bytes, next, limit);
                 at = next.next;
             }
-            varint(inout bytes, key(n.tag, WIRE_LEN), limit);
-            blob(inout bytes, in packed.as_slice(), limit);
+            end_payload(inout bytes, prefix, limit);
         } else {
             let wire = wire_type(n.kind);
             varint(inout bytes, key(n.tag, wire), limit);
             if message(n.kind) {
-                let nested = encode(in m, current);
-                blob(inout bytes, in nested.as_slice(), limit);
+                let prefix = start_payload(inout bytes, limit);
+                append_message(in m, current, inout bytes);
+                end_payload(inout bytes, prefix, limit);
             } else if wire == WIRE_LEN {
                 blob(inout bytes, in m.arena[n.start..n.start +% n.len], limit);
             } else {
@@ -192,5 +221,4 @@ pub fn encode(in m: Otlp, parent: u64) -> ChunkSeq[u8] eff [Fail[Error]] {
             }
         }
     }
-    bytes
 }
