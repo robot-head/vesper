@@ -308,6 +308,7 @@ _HELPERS = {
         "packages/vesper-egraph/proofs/ArenaBound.lean",
         "packages/vesper-egraph/proofs/ArenaClosed.lean",
         "packages/vesper-egraph/proofs/LookupPreservation.lean",
+        "packages/vesper-egraph/proofs/ArenaResumption.lean",
         "packages/vesper-egraph/proofs/ArenaGraphMemo.lean",
         "packages/vesper-egraph/proofs/ArenaGraphBuild.lean",
         "packages/vesper-egraph/proofs/ArenaGraphReplay.lean",
@@ -2700,6 +2701,238 @@ def _lookup_module(executable, report):
         proof[len(header):], equations, "end Lookup", "",
     ])
 
+_RESUME_SOURCES = [
+    "packages/vesper-codegen-scalar/emit/src/body.ves",
+    "packages/vesper-codegen-scalar/src/handlers.ves",
+    "packages/vesper-cranelift-native/src/api.ves",
+    "packages/vesper-cranelift-native/src/builder.ves",
+    "packages/vesper-cranelift-native/src/func.ves",
+]
+_RESUME_SOURCE = "StatefulResume.ves"
+_RESUME_REPORT = "StatefulResume.lean-report"
+
+def _resume_part(source, first, last):
+    parts = source.split(first)
+    _require(len(parts) == 2 and last in parts[1], "Missing or ambiguous continuation source " + first)
+    return (first + parts[1].partition(last)[0]).rstrip()
+
+# Check the calls surrounding the extracted loops. This is a drift check;
+# the SSA environment and successful builder checks are explicit proof inputs.
+def _resume_wiring(body, handlers, api, builder):
+    _require("""extra.push(self.bound_cont);
+        extra.push(
+            if self.resume_is_tail(in h, f, self.site_inst) {
+                1
+            } else {
+                0
+            }
+        );
+        extra.push(result_lane);""" in _resume_part(handlers, "fn body_resume(", "\n    }"),
+             "Changed resumption metadata")
+    perform = _resume_part(body, "fn perform_effect(", "\n    }")
+    _require("""let resumed = append_block_param(inout b, entry, lane_type(lane));
+        if stateful {
+            let _ = append_block_param(inout b, entry, ty_i64());
+        }""" in perform and """self.cont_name.push(cont_name);
+            self.cont_entry.push(entry.id);
+            self.cont_depth.push(depth);
+            self.cont_params.push(if stateful { 2 } else { 1 });""" in perform and
+             """let next = block_param(inout b, entry, 1);
+            def_var(inout b, state, next);""" in perform, "Changed continuation frame")
+    _require("""let name = w.next();
+        let tail = w.next() != 0;
+        let lane = w.next();
+        let at = continuation_slot(in self.cont_name, in self.cont_params, name, ops.len());
+        if at == NONE64 {
+            return bad;
+        }
+        let entry = Block { id: at32(in self.cont_entry, at) };
+        let depth = at64(in self.cont_depth, at);
+        // The callee is the first operand, the arguments follow.
+        let mut values: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        resume_values(in self.values, in ops, inout values);
+        if tail {
+            ins_jump(inout b, entry, in values.as_slice());""" in _resume_part(body, "fn resume(", "\n    }"),
+             "Changed tail jump")
+    _require("b.raw.jump(blk.id, in args);" in _resume_part(api, "pub fn ins_jump(", "\n}") and
+             """let mut r = row(Cat::Jump, 0, 0);
+        r.d0 = self.f.push_dest(b, in args);
+        r.dn = 1;""" in _resume_part(builder, "pub fn jump(", "\n    }"),
+             "Changed native jump destination")
+
+def _resume_text(body, handlers, api, builder, func):
+    _resume_wiring(body, handlers, api, builder)
+    for before, after in [
+        ("let tail = w.next() != 0;", "let tail = false;"),
+        ("if stateful { 2 } else { 1 }", "if stateful { 1 } else { 2 }"),
+        ("entry, lane_type(lane)", "entry, ty_i64()"),
+        ("let next = block_param(inout b, entry, 1);", "let next = block_param(inout b, entry, 0);"),
+        ("resume_values(in self.values, in ops, inout values);", "values.push(0);"),
+    ]:
+        error, _ = catch(_resume_wiring, body.replace(before, after), handlers, api, builder)
+        _require(error, "Missed altered continuation metadata or operand order")
+    return "\n\n".join([
+        _resume_part(func, "pub const NONE:", "// Where"),
+        _resume_part(func, "pub copy struct ValueData", "fn no_block("),
+        _resume_part(api, "pub fn invalid(", "pub fn is_invalid("),
+        _resume_part(body, "const NONE64:", "\n"),
+        _resume_part(body, "struct Words {", "// `INST_WIDE_BINARY`"),
+        _resume_part(body, "fn at32(", "// The words of `s`"),
+        "impl Func {\n    " + _resume_part(func, "pub fn dest(", "    pub fn sig_data(") +
+        "\n\n    " + _resume_part(func, "pub fn push_args(", "    // Destination `k`") + "\n}",
+    ]) + "\n"
+
+_RESUME_ENTRIES = {
+    "S": "continuation_slot",
+    "V": "resume_values",
+    "A": "Func::push_args",
+    "D": "Func::push_dest",
+}
+
+def _resume_label(key):
+    name = _RESUME_ENTRIES[key[0]]
+    return name if len(key) == 1 else "$block_" + name + "_" + key[1:]
+
+_RESUME_REGIONS = [
+    ("S1", "S1", [
+        ("S17", ""), ("S19", ""), ("S18", "S19"), ("S16", "S17 S18"), ("S14", "S16"), ("S15", "S16"),
+        ("S13", "S14 S15"), ("S11", "S13"), ("S12", "S13"), ("S2", "S11 S12"), ("S3", "S2"), ("S7", "S2"),
+        ("S9", "S1"), ("S8", "S9"), ("S5", "S7 S8"), ("S4", "S5"), ("S1", "S3 S4"),
+    ]),
+    ("S", "S1", [
+        ("S0", "S1"), ("S", "S0"),
+    ]),
+    ("V1", "V1", [
+        ("V4", "V1"), ("V2", "V4"), ("V3", ""), ("V1", "V2 V3"),
+    ]),
+    ("V", "V1", [
+        ("V0", "V1"), ("V", "V0"),
+    ]),
+    ("A1", "A1", [
+        ("A4", "A1"), ("A2", "A4"), ("A3", ""), ("A1", "A2 A3"),
+    ]),
+    ("A", "A1", [
+        ("A0", "A1"), ("A", "A0"),
+    ]),
+    ("D", "A", [
+        ("D0", "A"), ("D", "D0"),
+    ]),
+]
+
+_RESUME_LOOPS = sorted([_resume_label(key) for _, _, blocks in _RESUME_REGIONS for key, _ in blocks])
+_RESUME_FUSED = {_resume_label("D0"): _RESUME_ENTRIES["D"]}
+_RESUME_TOTAL = [
+    "Func::dest", "Option::is_none", "Option::is_some", "Option::or", "Option::unwrap_or", "Words::arg", "Words::next",
+    "at32", "at64", "const$NONE", "const$NONE64", "invalid", "n32", "u32_at", "w",
+]
+
+def _resume_report(report, executable):
+    wanted = sorted([name + ": fuel" for name in _RESUME_ENTRIES.values()])
+    proof = _proof_report(report, executable, _RESUME_LOOPS, wanted, _RESUME_FUSED)
+    totals = report.partition(_REPORT_TOTALITY)[2].partition(_REPORT_CONTRACTS)[0]
+    _require(sorted(totals.splitlines()) == sorted(wanted + [name + ": total" for name in _RESUME_TOTAL]),
+             "Unexpected continuation definitions")
+    return proof
+
+def _resume_equations(executable):
+    return _open_string_blocks(executable, _RESUME_LOOPS, _RESUME_REGIONS, _resume_label, "Vesper.ResumeEquations")
+
+def _resume_module(report, executable):
+    proof = _resume_report(report, executable)
+    equations = _resume_equations(executable)
+    for key in ["S1", "V1", "A1", "D0"]:
+        bad = executable.replace("«" + _resume_label(key) + "»", "«altered»")
+        error, _ = catch(_resume_equations, bad)
+        _require(error, "Accepted changed continuation blocks")
+    for bad in [
+        report.replace("«" + _resume_label("S1") + _ARENA_FUEL + "»", "«altered»"),
+        report.replace(_RESUME_ENTRIES["D"] + ": fuel", "missing"),
+        report.replace("Words::next: total", "Words::next: partial"),
+    ]:
+        error, _ = catch(_resume_report, bad, executable)
+        _require(error, "Accepted changed continuation report")
+    header = "import «Std»\n"
+    _require(proof.startswith(header), "Unexpected continuation import")
+    return "\n".join(["namespace Resumption", proof[len(header):], equations, "end Resumption", ""])
+
+_RESUME_CONTROL = "StatefulResumeControl.ves"
+_RESUME_CONTROL_RESULT = "42"
+_RESUME_MAIN = """
+fn main() -> u64 {
+    let mut names = ChunkSeq::new[u64]();
+    let mut params = ChunkSeq::new[u64]();
+    if continuation_slot(in names, in params, 0, 1) != NONE64 { return 1; }
+    names.push(0);
+    params.push(2);
+    if continuation_slot(in names, in params, 0, 3) != 0 { return 2; }
+    names.push(0);
+    params.push(1);
+    names.push(9);
+    params.push(2);
+    if continuation_slot(in names, in params, 0, 3) != NONE64 { return 3; }
+    if continuation_slot(in names, in params, 0, 2) != 1 { return 4; }
+    if continuation_slot(in names, in params, 9, 3) != 2 { return 5; }
+    if continuation_slot(in names, in params, 9, 0) != NONE64 { return 6; }
+    if continuation_slot(in names, in params, 8, 3) != NONE64 { return 7; }
+    let mut values = ChunkSeq::new[u32]();
+    values.push(81);
+    values.push(41);
+    values.push(23);
+    let mut ops = ChunkSeq::new[u64]();
+    let mut args = ChunkSeq::new[u32]();
+    args.push(3);
+    resume_values(in values, in ops, inout args);
+    ops.push(1);
+    resume_values(in values, in ops, inout args);
+    if args.len() != 1 { return 8; }
+    ops.push(2);
+    ops.push(0);
+    ops.push(2);
+    ops.push(NONE64);
+    resume_values(in values, in ops, inout args);
+    if args.len() != 5 || at32(in args, 0) != 3 { return 9; }
+    if at32(in args, 1) != 23 || at32(in args, 2) != 81 { return 10; }
+    if at32(in args, 3) != 23 || at32(in args, 4) != invalid() { return 11; }
+    let abi = ChunkSeq::new[AbiParam]();
+    let sig = SigData { cc: 0, p0: 0, pn: 0, r0: 0, rn: 0 };
+    let mut f = new_func(sig, in abi.as_slice());
+    let mut first = ChunkSeq::new[u32]();
+    first.push(7);
+    if f.push_dest(3, in first.as_slice()) != 0 { return 12; }
+    let mut stateful = ChunkSeq::new[u32]();
+    stateful.push(at32(in args, 1));
+    stateful.push(at32(in args, 2));
+    if f.push_dest(8, in stateful.as_slice()) != 1 { return 13; }
+    let jump = f.dest(1);
+    if jump.block != 8 || jump.a0 != 1 || jump.an != 2 { return 14; }
+    if u32_at(in f.args, 1) != 23 || u32_at(in f.args, 2) != 81 { return 15; }
+    if f.dest(0).block != 3 || u32_at(in f.args, 0) != 7 { return 16; }
+    42
+}
+"""
+
+def _resume_controls(ctx, artifacts, tool, prefix, source, func):
+    ctor = _resume_part(func, "pub fn new_func(", "\n\nimpl Func {")
+    ctx.std.fs.write(artifacts + "/" + _RESUME_CONTROL, source + "\n" + ctor + _RESUME_MAIN)
+    for flags in [[], ["--no-opt"]]:
+        answer = capture(ctx, tool, prefix + ["run", _RESUME_CONTROL] + flags, artifacts).strip()
+        _require(answer == _RESUME_CONTROL_RESULT, "Continuation regression failed at check " + answer)
+
+def _resume_extraction(ctx, root, artifacts, tool, prefix):
+    sources = [ctx.std.fs.read_to_string(root + "/" + src) for src in _RESUME_SOURCES]
+    source = _resume_text(*sources)
+    _resume_controls(ctx, artifacts, tool, prefix, source, sources[-1])
+    ctx.std.fs.write(artifacts + "/" + _RESUME_SOURCE, source)
+    args = prefix + ["emit", "--emit"]
+    executable = capture(ctx, tool, args + ["lean", _RESUME_SOURCE], artifacts)
+    original = capture(ctx, tool, args + ["lean", _RESUME_SOURCE, "--no-opt"], artifacts)
+    _require(executable == original, "Continuation emission changed after optimization")
+    report = capture(ctx, tool, args + ["lean-report", _RESUME_SOURCE], artifacts)
+    unoptimized = capture(ctx, tool, args + ["lean-report", _RESUME_SOURCE, "--no-opt"], artifacts)
+    _require(report == unoptimized, "Continuation reports differ after optimization")
+    ctx.std.fs.write(artifacts + "/" + _RESUME_REPORT, report)
+    return _resume_module(report, executable)
+
 def _lookup_extraction(ctx, root, artifacts, tool, prefix):
     source = _lookup_input(ctx, root, artifacts)
     args = prefix + ["emit", "--emit"]
@@ -4419,7 +4652,8 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
         dynamic = dynamic_arena_exports(ctx, root, vesper, artifacts, source, wasmtime)
         checker = _checker_extraction(ctx, root, artifacts, tool, ["run", "--dir", ".", vesper] if wasmtime else [])
         lookup = _lookup_extraction(ctx, root, artifacts, tool, ["run", "--dir", ".", vesper] if wasmtime else [])
-        return "\n".join([generated, dynamic, equations, checker, lookup])
+        resume = _resume_extraction(ctx, root, artifacts, tool, ["run", "--dir", ".", vesper] if wasmtime else [])
+        return "\n".join([generated, dynamic, equations, checker, lookup, resume])
     return generated
 
 def _compile_sources(ctx, root, audits, lean, vesper, wasmtime = None):
@@ -5104,6 +5338,66 @@ _SOLVER_DEPS = {
         _ARENA + "operators_budget", _ARENA + "proposal_complete", _ARENA + "ids_transfer",
         _ARENA + "entry_fuel",
     ] + _solver_fuel([_CLOSED_PREFIX + _SPEC_PLANS, _ARENA_TABLE, _ARENA_SEARCH]),
+}
+
+_RESUME_EMITTED = "Resumption.Vesper."
+_TRANSFER = _RESUME_EMITTED + "Transfer."
+_RESUME_OPEN = _RESUME_EMITTED + "ResumeEquations.open"
+
+# Lean's mutual recursion compiler uses the underlying functions of the
+# back edges, so require the corresponding emitted kernel declarations.
+_RESUME_BACK_EDGES = [_resume_label(key) for key in ["S5", "S9", "V4", "A4"]]
+_RESUME_FUEL_DEPS = [
+    _RESUME_EMITTED + name + _ARENA_FUEL + ("._f" if name in _RESUME_BACK_EDGES else "")
+    for name in _RESUME_LOOPS
+    if name not in _RESUME_FUSED
+]
+_RESUME_DEPS = {
+    _TRANSFER + "access": [_RESUME_EMITTED + "at32", _RESUME_EMITTED + "at64"],
+    _TRANSFER + "no_slot": [_RESUME_OPEN + "S1", _TRANSFER + "absent"],
+    _TRANSFER + "skip_slot": [_RESUME_OPEN + "S1", _RESUME_EMITTED + "at64"],
+    _TRANSFER + "found_slot": [_RESUME_OPEN + "S1", _TRANSFER + "access", _TRANSFER + "checkArity"],
+    _TRANSFER + "slot_loop": [
+        _TRANSFER + "no_slot", _TRANSFER + "skip_slot", _TRANSFER + "found_slot", _TRANSFER + "resolve",
+    ],
+    _TRANSFER + "resolve_exact": [
+        _TRANSFER + "slot_loop", _RESUME_OPEN + "S", _RESUME_EMITTED + "continuation_slot" + _ARENA_FUEL,
+    ],
+    _TRANSFER + "latest_slot": [_TRANSFER + "Latest", _TRANSFER + "checkArity", _TRANSFER + "resolve"],
+    _TRANSFER + "active_slot": [_TRANSFER + "latest_slot", _TRANSFER + "resolve_exact"],
+    _TRANSFER + "unbound": [_TRANSFER + "resolve_exact", _TRANSFER + "absent"],
+    _TRANSFER + "operands_loop": [_RESUME_OPEN + "V1", _TRANSFER + "reads", _TRANSFER + "access"],
+    _TRANSFER + "operand_order": [
+        _TRANSFER + "operands_loop", _RESUME_OPEN + "V", _RESUME_EMITTED + "resume_values" + _ARENA_FUEL,
+    ],
+    _TRANSFER + "args_loop": [_RESUME_OPEN + "A1", _RESUME_EMITTED + "Option::unwrap_or"],
+    _TRANSFER + "pack_exact": [
+        _TRANSFER + "args_loop", _RESUME_OPEN + "A", _RESUME_EMITTED + "Func::push_args" + _ARENA_FUEL,
+    ],
+    _TRANSFER + "dest_exact": [
+        _TRANSFER + "pack_exact", _RESUME_OPEN + "D", _RESUME_EMITTED + "Func::push_dest" + _ARENA_FUEL,
+    ],
+    _TRANSFER + "narrow": [_RESUME_EMITTED + "n32"],
+    _TRANSFER + "header_exact": [_RESUME_EMITTED + "Words::next", _RESUME_EMITTED + "Words::arg"],
+    _TRANSFER + "bind_state": [_TRANSFER + "active_slot", _TRANSFER + "header_exact", _RESUME_EMITTED + "at32"],
+    _TRANSFER + "state_transfer": [
+        _TRANSFER + "bind_state", _TRANSFER + "operand_order", _TRANSFER + "dest_exact",
+        _TRANSFER + "forward", _TRANSFER + "lower", _TRANSFER + "report",
+    ] + _RESUME_FUEL_DEPS,
+    _TRANSFER + "widen": [_RESUME_EMITTED + "w"],
+    _TRANSFER + "observe_exact": [
+        _TRANSFER + "widen", _TRANSFER + "narrow", _RESUME_EMITTED + "Func::dest", _RESUME_EMITTED + "u32_at",
+    ],
+    _TRANSFER + "transfer_exact": [_TRANSFER + "state_transfer", _TRANSFER + "observe_exact"],
+    _TRANSFER + "mismatched_shadow": [_TRANSFER + "active_slot", _TRANSFER + "Latest"],
+    _ARENA + "resume_linked": [
+        _TRANSFER + "state_transfer", _TRANSFER + "observe_exact", _ARENA + "ResumeSite",
+        _ARENA + "returned", _ARENA + "dispatch_exact", _ARENA + "check_exact", _ARENA + "linked_dispatch",
+    ],
+    _ARENA + "routed_linked": [
+        _ARENA + "routed", _ARENA + "loweredAt", _ARENA + "reportedAt", _ARENA + "resume_linked", _ARENA + "linkedRun",
+    ],
+    _ARENA + "routed_total": [_ARENA + "routed_linked", _ARENA + "linked_total", _ARENA + "FirstRefusal", _ARENA + "Selected"],
 }
 
 _LOOKUP_DEPS = {
@@ -6039,7 +6333,7 @@ _DEPENDENCIES = {
         "Vesper.WalSafety.SingleSlot.emitted_handler": ["Vesper.append_or_fail", "Vesper.append_batch", "Vesper.WalSafety.SingleSlot.append"],
         "Vesper.WalSafety.SingleSlot.emitted_examples": ["Vesper.main", "Vesper.exercise", "Vesper.append_or_fail"],
     },
-    _ARENA_MODULE_NAME: _LOOKUP_DEPS | _SOLVER_DEPS | {
+    _ARENA_MODULE_NAME: _RESUME_DEPS | _LOOKUP_DEPS | _SOLVER_DEPS | {
         _ARENA + "length_exact": ["Vesper.arena_length", _ARENA + "index_widen"],
         _ARENA + "entry_exact": ["Vesper.arena_entry", _ARENA + "index_widen", _ARENA + "listRead"],
         _ARENA + "adjacent_rejected": [_ARENA + "length_exact", _ARENA + "entry_exact"],
@@ -8788,7 +9082,7 @@ def _standalone_audit(ctx, root, audits, lean, cli, wasmtime, native = None):
         _native_audit(ctx, root, work, modules, audits, lean, native)
         audit_artifacts(ctx, lean, work, audits.keys())
     hashes = {spec.module: _file_hash(ctx, work + "/" + spec.module + ".lean") for spec in _GENERATED.values()}
-    for report in [_ARENA_REPORT, _LOAN_REPORT, _MODAL_REPORT, _CHECK_REPORT, _ELEMENT_REPORT, _LOOKUP_REPORT, _FORGE_REPORT, _EXPORT_REPORT] + LOOP_REPORTS:
+    for report in [_ARENA_REPORT, _LOAN_REPORT, _MODAL_REPORT, _CHECK_REPORT, _ELEMENT_REPORT, _LOOKUP_REPORT, _RESUME_REPORT, _FORGE_REPORT, _EXPORT_REPORT] + LOOP_REPORTS:
         hashes[report] = _file_hash(ctx, work + "/" + report)
     return {
         "theorems": len(axioms), "axioms": axioms, "extraction_sha256": hashes,
@@ -8962,7 +9256,7 @@ def _bootstrap_evidence(ctx):
                         _RESUME_RULES, _PULSE_ADAPTER]
         if name == _ARENA_MODULE_NAME:
             sources = sources + [DYNAMIC_DRIVER, _AST_ROWS, _ARENA_STORAGE, _ARENA_INPUT, _ARENA_MATCH, _ARENA_SPECIALIZE, _INTERNER, _INDEX_ARENA, _LOOKUP_STRINGS, _FOLD_LOWER, _TOKEN_OPTION] + _TOKEN_SOURCES + LOOP_INPUTS + _PARSER_INPUTS + [_BRACKET_WORD_SOURCE]
-            sources = sources + [_ARENA_SOLVER, _ARENA_EXTRACTOR, _SOLVER_SOURCE, _SOLVER_UTIL] + SLICE_SOURCES
+            sources = sources + [_ARENA_SOLVER, _ARENA_EXTRACTOR, _SOLVER_SOURCE, _SOLVER_UTIL] + SLICE_SOURCES + _RESUME_SOURCES
         if spec.module == _BRACKET_MODULE:
             sources = sources + _BRACKET_INPUTS
         if spec.module == _EXPORT_MODULE:
@@ -8994,7 +9288,7 @@ def _bootstrap_evidence(ctx):
         ctx.std.fs.write(path, supplied)
         extracted[spec.module] = _file_hash(ctx, path)
         hashes[spec.module + ".lean"] = extracted[spec.module]
-    for report in [_ARENA_REPORT, _LOAN_REPORT, _MODAL_REPORT, _CHECK_REPORT, _ELEMENT_REPORT, _LOOKUP_REPORT, _FORGE_REPORT, _EXPORT_REPORT] + LOOP_REPORTS:
+    for report in [_ARENA_REPORT, _LOAN_REPORT, _MODAL_REPORT, _CHECK_REPORT, _ELEMENT_REPORT, _LOOKUP_REPORT, _RESUME_REPORT, _FORGE_REPORT, _EXPORT_REPORT] + LOOP_REPORTS:
         extracted[report] = _file_hash(ctx, chain + "/" + report)
         hashes[report] = extracted[report]
     _check_inputs(replay["extraction_sha256"], extracted)

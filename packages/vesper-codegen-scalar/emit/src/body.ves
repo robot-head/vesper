@@ -1424,6 +1424,40 @@ fn at64(in s: ChunkSeq[u64], i: u64) -> u64 {
     s.try_get(i).unwrap_or(0)
 }
 
+// A shadowing continuation with the wrong arity is a refusal, even if
+// an outer binding of that name would have accepted the arguments.
+fn continuation_slot(
+    in names: ChunkSeq[u64],
+    in params: ChunkSeq[u64],
+    name: u64,
+    operands: u64
+) -> u64 {
+    let mut at = NONE64;
+    let mut k = names.len();
+    loop {
+        if k == 0 {
+            break;
+        }
+        k = k -% 1;
+        if at64(in names, k) == name {
+            at = k;
+            break;
+        }
+    }
+    if at == NONE64 || operands == 0 || at64(in params, at) != (operands -% 1) {
+        return NONE64;
+    }
+    at
+}
+
+// Skip the indirect callee. Preserve the order of the result and the
+// new state when supplying arguments to the continuation block.
+fn resume_values(in values: ChunkSeq[u32], in ops: ChunkSeq[u64], inout args: ChunkSeq[u32]) {
+    for j in 1..ops.len() {
+        args.push(at32(in values, at64(in ops, j)));
+    }
+}
+
 // The words of `s` from `from` on.
 fn tail_u64(in s: ChunkSeq[u64], from: u64) -> ChunkSeq[u64] {
     let mut tail: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -10740,31 +10774,15 @@ impl Body {
         let name = w.next();
         let tail = w.next() != 0;
         let lane = w.next();
-        let mut at = NONE64;
-        let mut k = self.cont_name.len();
-        loop {
-            if k == 0 {
-                break;
-            }
-            k = wrapping_sub(k, 1);
-            if at64(in self.cont_name, k) == name {
-                at = k;
-                break;
-            }
-        }
-        if at == NONE64
-            || ops.len() == 0
-            || at64(in self.cont_params, at) != wrapping_sub(ops.len(), 1)
-        {
+        let at = continuation_slot(in self.cont_name, in self.cont_params, name, ops.len());
+        if at == NONE64 {
             return bad;
         }
         let entry = Block { id: at32(in self.cont_entry, at) };
         let depth = at64(in self.cont_depth, at);
         // The callee is the first operand, the arguments follow.
         let mut values: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        for j in 1..ops.len() {
-            values.push(self.value(at64(in ops, j)).id);
-        }
+        resume_values(in self.values, in ops, inout values);
         if tail {
             ins_jump(inout b, entry, in values.as_slice());
             let unreachable = create_block(inout b);
