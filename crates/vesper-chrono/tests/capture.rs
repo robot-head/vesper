@@ -88,11 +88,65 @@ fn fake_sysfs_tree_is_probed() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(vesper_perf)]
+#[test]
+fn capture_command_matches_discovery_and_ring_error_order() {
+    use vesper_chrono::capture::capture_command_vesper;
+
+    let root = std::env::temp_dir().join(format!("chrono-capture-order-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let dir = root.join("intel_pt");
+    std::fs::create_dir(&dir).unwrap();
+    for kind in [None, Some("bad"), Some("9")] {
+        if let Some(value) = kind {
+            std::fs::write(dir.join("type"), value).unwrap();
+        }
+        for pages in [0, 3, 7, usize::MAX] {
+            for (data_pages, aux_pages) in [(pages, 1), (1, pages)] {
+                let config = CaptureConfig {
+                    data_pages,
+                    aux_pages,
+                    user_only: true,
+                };
+                let expected = capture_command(&root, "/bin/true", &[], config).unwrap_err();
+                assert_eq!(
+                    capture_command_vesper(&root, "/bin/true", &[], config),
+                    Err(expected)
+                );
+            }
+        }
+    }
+    // Reach perf_event_open without assuming that this host has a trace PMU.
+    // The synthetic event type cannot select a real device.
+    std::fs::write(dir.join("type"), u32::MAX.to_string()).unwrap();
+    let config = CaptureConfig::default();
+    let expected = capture_command(&root, "/bin/true", &[], config).unwrap_err();
+    assert!(!matches!(expected, CaptureError::InvalidConfig(_)));
+    eprintln!("synthetic event capture error {expected:?}");
+    assert_eq!(
+        capture_command_vesper(&root, "/bin/true", &[], config),
+        Err(expected)
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Records what this host offers. Where no trace PMU exists (the
 /// development host and CI runners), capture must report unavailable.
 #[test]
 fn capture_reports_unavailable_without_a_trace_pmu() {
     let root = std::path::Path::new(SYSFS_PMU_ROOT);
+    #[cfg(vesper_perf)]
+    {
+        let config = CaptureConfig::default();
+        let summary = |trace: vesper_chrono::capture::CapturedTrace| (trace.pmu, trace.exit_code);
+        let actual = vesper_chrono::capture::capture_command_vesper(root, "/bin/true", &[], config)
+            .map(summary);
+        eprintln!("Vesper discovery and capture result {actual:?}");
+        assert_eq!(
+            actual,
+            capture_command(root, "/bin/true", &[], config).map(summary)
+        );
+    }
     match probe(root) {
         Err(CaptureError::Unavailable { reason }) => {
             eprintln!("hardware trace capture unavailable: {reason}");

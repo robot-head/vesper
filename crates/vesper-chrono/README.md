@@ -167,6 +167,11 @@ available trace device and combine its timestamp and branch format masks.
 The host reads the requested files and translates errors to `CaptureError`.
 The discovery test compares 117 cases with `capture::probe`, including
 both SPE names, invalid type values and every subset of format files.
+On supported Linux targets, `capture_command_vesper` connects this discovery
+path to Vesper page-count validation and the perf session. The host still
+launches and waits for the child. The capture tests compare error precedence
+on 24 malformed configurations, then use a synthetic device type to reach
+the kernel even on machines without a trace PMU.
 
 The opt-in `ring::vesper` module exposes the generated recorder bindings.
 Use `new_recorder`, append with `record_effect`, and inspect `status` for
