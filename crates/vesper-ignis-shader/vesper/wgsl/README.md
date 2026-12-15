@@ -25,9 +25,12 @@ It calls `wgsl_positive_viewport`, which negates vertex position Y for the
 positive-height viewport used by the ash host. `wgsl_compile_entry` leaves
 Y unchanged for the standalone renderer’s negative-height viewport. Neither
 entry calls naga.
-The default `compile_wgsl` and the checked scene compilation path still use
-naga. The feature selects the Vesper compiler in the lavapipe, depth and
-barrier integration tests. Set `VESPER_IGNIS_VULKAN_REQUIRE=1` and
+The default `compile_wgsl` still uses naga. The feature selects Vesper for
+all six compute scene kernels and the lavapipe, depth and barrier integration
+tests. Scene pipelines use SPIR-V 1.3 even on devices supporting 1.6. Before
+pipeline creation, the host compares reflection from the emitted module with
+the Vesper scene planner’s expected workgroup size, descriptor access and
+record layout, including unused fields. Set `VESPER_IGNIS_VULKAN_REQUIRE=1` and
 `VESPER_IGNIS_VULKAN_VALIDATION=required` to require a device and validation.
 
 The differential compares workgroup dimensions, storage binding count and

@@ -120,6 +120,16 @@ pub fn compile_wgsl_vesper(
     stage: Stage,
     entry_point: &str,
 ) -> Result<CompiledShader, ShaderError> {
+    compile_vesper_checked(source, stage, entry_point, None)
+}
+
+#[cfg(feature = "vesper-wgsl")]
+pub(crate) fn compile_vesper_checked(
+    source: &str,
+    stage: Stage,
+    entry_point: &str,
+    expected_layout: Option<&[u8]>,
+) -> Result<CompiledShader, ShaderError> {
     const VERTEX: u32 = 0;
     const FRAGMENT: u32 = 4;
     const COMPUTE: u32 = 5;
@@ -150,6 +160,9 @@ pub fn compile_wgsl_vesper(
             "unsupported or invalid WGSL at byte {}",
             view.error_offset()
         )));
+    }
+    if expected_layout.is_some_and(|layout| layout != view.layout().as_slice()) {
+        return Err(ShaderError::Validate("scene wire layout mismatch".into()));
     }
     let (words, remainder) = binary.as_slice().as_chunks::<{ size_of::<u32>() }>();
     if !remainder.is_empty() {
