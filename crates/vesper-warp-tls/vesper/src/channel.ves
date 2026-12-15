@@ -16,6 +16,8 @@ use self::flights::complete;
 use self::params::{TransportParameterError, MAX_CID_LEN, MIN_UDP_PAYLOAD, params_check_peer};
 use self::receive::{ReceiveError, Receiver};
 use self::recovery::RecoveryError;
+use self::retry::{RetryKey, RetryError, begin, finish, abandon, save, restore};
+use self::wire::is_retry;
 use self::resumption::{Ticket, TicketError, session_new};
 use self::schedule::{HandshakeKeys, TrafficKeys, discard_traffic};
 use self::space::{ReceiveSpace, SpaceError};
@@ -24,6 +26,7 @@ use @vesper/crypto::CryptoError;
 use @vesper/warp::{AckErr, FrameErr, HdrErr, PktType, Parsed, RecvErr, TimeoutOut, header_parse};
 use @vesper/warp-crypto::{Cipher, WcErr};
 
+const NS_PER_MS: u64 = 1000000;
 const AMPLIFICATION: u64 = 3;
 const NEVER: u64 = 18446744073709551615;
 
@@ -39,7 +42,9 @@ pub copy enum Progress {
     AcceptClient,
     VerifyServer,
     AttachApplication,
-    ChannelDone
+    ChannelDone,
+    RetryRequested,
+    RetryReady
 }
 
 struct Inbox {
@@ -54,6 +59,10 @@ pub struct Channel {
     source: ChunkSeq[u8],
     peer: ChunkSeq[u8],
     token: ChunkSeq[u8],
+    sent_ns: u64,
+    retry_offset: u64,
+    held_group: u64,
+    held_kem: ChunkSeq[u8],
     secrets: TrafficKeys,
     initial: Inbox,
     handshake: Inbox,
@@ -220,6 +229,10 @@ fn channel_init(
         source: copy_id(in source),
         peer: copy_id(in original),
         token: ChunkSeq::new[u8](),
+        sent_ns: NEVER,
+        retry_offset: 0,
+        held_group: 0,
+        held_kem: ChunkSeq::new[u8](),
         secrets: initial_keys(in original),
         initial: inbox(PktType::Initial, tls.server),
         handshake: inbox(PktType::Handshake, tls.server),
@@ -501,6 +514,7 @@ pub fn channel_confirm(
 
 pub fn channel_dispose(inout c: Channel) eff [Ffi[Crypto]] {
     discard_traffic(inout c.secrets);
+    self::resumption::erase(inout c.held_kem);
     c.progress = Progress::ChannelDone;
 }
 
@@ -572,13 +586,20 @@ fn packet(
                 c.credit = c.credit +% amount;
             }
         }
-        if !complete(in c.initial.frames.crypto.as_slice(), !tls.server, true, false)
+        let start = c.retry_offset;
+        let end = c.initial.frames.crypto.len();
+        if !complete(in c.initial.frames.crypto[start..end], !tls.server, true, false)
             || c.installed
         {
             return;
         }
         if tls.server {
             c.progress = Progress::AcceptClient;
+        } else if is_retry(in c.initial.frames.crypto[start..end]) {
+            require(start == 0, ChannelError::ChannelPhase);
+            c.progress = Progress::RetryRequested;
+        } else if start > 0 {
+            c.progress = Progress::RetryReady;
         } else {
             quic_tls_server_hello(inout tls, in c.initial.frames.crypto.as_slice());
             install(inout c, in tls);
@@ -653,7 +674,12 @@ pub fn channel_receive(
     Fail[HdrErr],
     Fail[ChannelError]
 ] {
-    require(c.path.server == tls.server, ChannelError::ChannelPhase);
+    require(
+        c.path.server == tls.server
+            && c.progress != Progress::RetryRequested
+            && c.progress != Progress::RetryReady,
+        ChannelError::ChannelPhase
+    );
     let mut at: u64 = 0;
     while at < datagram.len() {
         let h = match header_parse(in datagram[at..datagram.len()], c.source.len()) {
@@ -697,6 +723,112 @@ pub fn channel_receive(
             now_ns
         );
         at = end;
+        if c.progress == Progress::RetryRequested || c.progress == Progress::RetryReady {
+            break;
+        }
+    }
+    at
+}
+
+fn queue_retry(inout path: CryptoPath, in bytes: Slice[u8]) -> bool {
+    handle Fail[RecoveryError] in {
+        crypto_path_offer(inout path, PktType::Initial, in bytes) == bytes.len()
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+// Native Vesper applications can keep the returned linear key across
+// polls. If the operation is cancelled, consume it with retry::abandon.
+pub fn channel_begin_retry(
+    inout c: Channel,
+    inout tls: QuicTls,
+    now_ns: u64
+) -> RetryKey eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WireError],
+    Fail[RetryError],
+    Fail[ChannelError]
+] {
+    require(
+        c.progress == Progress::RetryRequested && now_ns >= c.sent_ns && c.sent_ns != NEVER,
+        ChannelError::ChannelPhase
+    );
+    let elapsed_ms = (now_ns -% c.sent_ns) / NS_PER_MS;
+    let mut second = ChunkSeq::new[u8]();
+    let pending = begin(inout tls, in c.initial.frames.crypto.as_slice(), elapsed_ms, inout second);
+    if !queue_retry(inout c.path, in second.as_slice()) {
+        abandon(sink pending);
+        return Fail::raise(ChannelError::ChannelQueue);
+    }
+    c.retry_offset = c.initial.frames.crypto.len();
+    c.progress = Progress::PollHandshake;
+    pending
+}
+
+pub fn channel_finish_retry(
+    inout c: Channel,
+    inout tls: QuicTls,
+    sink pending: RetryKey
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[SpaceError],
+    Fail[ChannelError]
+] {
+    if c.progress != Progress::RetryReady {
+        abandon(sink pending);
+        return Fail::raise(ChannelError::ChannelPhase);
+    }
+    let end = c.initial.frames.crypto.len();
+    finish(inout tls, sink pending, in c.initial.frames.crypto[c.retry_offset..end]);
+    install(inout c, in tls);
+    c.progress = Progress::PollHandshake;
+}
+
+// The host lends the same initially empty slot for the entire client
+// handshake. Process a coalesced Handshake after installing its keys.
+pub fn channel_receive_client(
+    inout c: Channel,
+    inout tls: QuicTls,
+    in slot: EcdhSlot,
+    inout datagram: Slice[u8],
+    now_ns: u64
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[ReceiveError],
+    Fail[FrameErr],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[HdrErr],
+    Fail[RetryError],
+    Fail[ChannelError]
+] {
+    require(!tls.server, ChannelError::ChannelPhase);
+    let mut at: u64 = 0;
+    while at < datagram.len() {
+        let n = channel_receive(inout c, inout tls, inout datagram[at..datagram.len()], now_ns);
+        at = at +% n;
+        if c.progress == Progress::RetryRequested {
+            let pending = channel_begin_retry(inout c, inout tls, now_ns);
+            c.held_group = save(sink pending, in slot, inout c.held_kem);
+        } else if c.progress == Progress::RetryReady {
+            let pending = restore(c.held_group, in slot, inout c.held_kem);
+            c.held_group = 0;
+            channel_finish_retry(inout c, inout tls, sink pending);
+        } else {
+            break;
+        }
     }
     at
 }
@@ -841,6 +973,9 @@ pub fn channel_send(
         return 0;
     }
     let n = transmit(inout c, in tls, now_ns, inout dst);
+    if !tls.server && n > 0 && c.sent_ns == NEVER {
+        c.sent_ns = now_ns;
+    }
     if !c.validated {
         c.credit = c.credit -% n;
     }

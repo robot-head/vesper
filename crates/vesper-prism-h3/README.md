@@ -112,7 +112,11 @@ trait results and erases the keys on drop.
    client with `quic_tls_client_with_cipher` and the server with
    `channel_listen`. Use ALPN `h3`. For each peer, call `channel_new`
    with the chosen Initial destination ID and the local source ID.
-2. Exchange protected datagrams with `channel_send` and `channel_receive`.
+2. Exchange protected datagrams with `channel_send`, using `channel_receive`
+   on the server. Create one `endpoint::ClientHandshake::default()` per
+   connection and use its `receive` on the client to handle TLS
+   HelloRetryRequest and QUIC Retry. Keep it through `VerifyServer` and
+   drop it on cancellation.
    Service `channel_timeout` at `channel_deadline`. At `AcceptClient` call
    `channel_accept` with the certificate chain and signing key, or
    `channel_negotiate` to select the server's first supported cipher and
@@ -126,6 +130,13 @@ trait results and erases the keys on drop.
 4. Drain `send` into an MTU-sized buffer until it returns zero. Service
    `timeout` at `deadline()` and drain again. Keep draining after an
    application close to deliver CONNECTION_CLOSE.
+
+The client helper only lends storage for a non-exportable P-256 or P-384
+key between calls. Export ABI v4 permits a borrowed extern handle but
+cannot export a struct that owns it. Vesper processes the retry, updates
+the binder and transcript, and schedules the second ClientHello.
+The Quinn test requests P-256, P-384 and X25519MLKEM768 in fresh and
+resumed handshakes, dropping the first packet of the second ClientHello.
 
 For server address validation, call `binding::admit_initial` on the
 first complete UDP datagram. Supply a dedicated 32-byte random key,

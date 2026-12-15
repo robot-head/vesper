@@ -9,12 +9,49 @@ use self::wire::{
 use self::schedule::{binder, digest_algorithm, handshake_shared};
 use self::exchange::{ClientKey, client_key, client_secret, release};
 use self::resumption::erase;
-use @vesper/crypto::{CryptoError, hash};
+use @vesper/crypto::{CryptoError, hash, ecdh_put, ecdh_take};
 use @vesper/warp-crypto::cipher_secret_len;
 
 pub linear struct RetryKey {
     group: u64,
     key: ClientKey
+}
+
+// Export ABI v4 can only lend an opaque .vsys value for one call.
+// A native caller retains RetryKey directly. A host-driven scheduler
+// lends a slot for the NIST key while Vesper retains the other fields.
+pub fn save(
+    sink pending: RetryKey,
+    in slot: EcdhSlot,
+    inout saved: ChunkSeq[u8]
+) -> u64 eff [Ffi[Crypto], Fail[CryptoError]] {
+    let RetryKey { group, key } = pending;
+    let ClientKey { group: _, private, decapsulation } = key;
+    saved = decapsulation;
+    match private {
+        Option::Some(k) => ecdh_put(in slot, sink k),
+        Option::None => (),
+    }
+    group
+}
+
+pub fn restore(
+    group: u64,
+    in slot: EcdhSlot,
+    inout saved: ChunkSeq[u8]
+) -> RetryKey eff [Ffi[Crypto], Fail[RetryError]] {
+    let private = if group == self::wire::SECP256R1 || group == self::wire::SECP384R1 {
+        match ecdh_take(in slot) {
+            Option::Some(k) => Option::Some(k),
+            Option::None => return Fail::raise(RetryError::RetryState),
+        }
+    } else {
+        Option::None[Ecdh]()
+    };
+    let mut decapsulation = ChunkSeq::new[u8]();
+    decapsulation.extend(in saved.as_slice());
+    erase(inout saved);
+    RetryKey { group, key: ClientKey { group, private, decapsulation } }
 }
 
 fn build(

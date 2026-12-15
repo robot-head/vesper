@@ -88,8 +88,20 @@ address. Use `admit_parameters` to set the original and retry IDs in
 the encoded server parameter template. The client can use a cached
 NEW_TOKEN with `channel_use_token` before its first send.
 
-The scheduler expects a usable first key share. Use the separate retry
-API for TLS HelloRetryRequest and the low-level CRYPTO path for 0-RTT.
+If the server sends TLS HelloRetryRequest, `channel_receive` stops at
+`RetryRequested`. Call `channel_begin_retry` to queue the second
+ClientHello. Hold its linear key while servicing the normal timer and
+packet loop. Consume the key at `RetryReady` with `channel_finish_retry`
+or on abandonment with `retry::abandon`. Feed any coalesced suffix
+through `channel_receive` after installing the new keys.
+
+Hosts using export ABI v4 can instead drive the client with
+`channel_receive_client`. Lend one empty `EcdhSlot` for this handshake
+and call `ecdh_clear` on teardown. The host stores only the opaque
+NIST private key across calls because the ABI cannot export a linear
+extern field inside a key owner. The remaining retry state belongs to
+the Vesper channel. The server still needs a usable first key share.
+Use the low-level CRYPTO path for 0-RTT.
 
 ## QUIC v1 transport
 
