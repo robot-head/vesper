@@ -1058,6 +1058,63 @@ impl<'a> BlkStateRef<'a> {
     }
 }
 
+/// Owned handle of a Vesper `GuestLayout` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_aether_GuestLayout_drop`.
+pub struct GuestLayout {
+    words: [u64; 2],
+}
+
+impl GuestLayout {
+    /// # Safety
+    /// `words` must hold a `GuestLayout` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 2];
+        owned.copy_from_slice(&words[..2]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> GuestLayoutRef<'_> {
+        GuestLayoutRef { words: &self.words }
+    }
+}
+
+impl Drop for GuestLayout {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_aether_GuestLayout_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for GuestLayout {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("GuestLayout { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for GuestLayout {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for GuestLayout {}
+
+/// A borrowed view of a Vesper `GuestLayout` value, read in place.
+#[derive(Clone, Copy)]
+pub struct GuestLayoutRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> GuestLayoutRef<'a> {
+    pub fn table(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[0]) }
+    }
+    pub fn pairs(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[1]) }
+    }
+}
+
 /// Owned handle of a Vesper `MmioState` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_aether_MmioState_drop`.
 pub struct MmioState {
@@ -1240,6 +1297,71 @@ impl<'a> NetStateRef<'a> {
     }
 }
 
+/// Owned handle of a Vesper `VmGenIdState` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_aether_VmGenIdState_drop`.
+pub struct VmGenIdState {
+    words: [u64; 6],
+}
+
+impl VmGenIdState {
+    /// # Safety
+    /// `words` must hold a `VmGenIdState` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 6];
+        owned.copy_from_slice(&words[..6]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> VmGenIdStateRef<'_> {
+        VmGenIdStateRef { words: &self.words }
+    }
+}
+
+impl Drop for VmGenIdState {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_aether_VmGenIdState_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for VmGenIdState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("VmGenIdState { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for VmGenIdState {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for VmGenIdState {}
+
+/// A borrowed view of a Vesper `VmGenIdState` value, read in place.
+#[derive(Clone, Copy)]
+pub struct VmGenIdStateRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> VmGenIdStateRef<'a> {
+    pub fn history(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[0]) }
+    }
+    pub fn current(&self) -> Option<(u64, u64)> {
+        let w: &'a [u64] = self.words;
+        <Option<(u64, u64)> as Abi>::get(&w[1..])
+    }
+    pub fn pending(&self) -> bool {
+        let w: &'a [u64] = self.words;
+        <bool as Abi>::get(&w[4..])
+    }
+    pub fn notifications(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[5..])
+    }
+}
+
 /// Owned handle of a Vesper `VsockState` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_aether_VsockState_drop`.
 pub struct VsockState {
@@ -1412,8 +1534,10 @@ unsafe extern "C" {
     fn vesper_aether_seq_free(seq: i64) -> i64;
     fn vesper_aether_live_allocations() -> i64;
     fn vesper_aether_BlkState_drop(value: *mut u64) -> i64;
+    fn vesper_aether_GuestLayout_drop(value: *mut u64) -> i64;
     fn vesper_aether_MmioState_drop(value: *mut u64) -> i64;
     fn vesper_aether_NetState_drop(value: *mut u64) -> i64;
+    fn vesper_aether_VmGenIdState_drop(value: *mut u64) -> i64;
     fn vesper_aether_VsockState_drop(value: *mut u64) -> i64;
     fn vesper_aether_blk_activate(st: *mut u64, features: i64) -> i64;
     fn vesper_aether_blk_config_space(disk_bytes: i64, read_only: i64, queues: i64, out: *mut u64) -> i64;
@@ -1433,9 +1557,12 @@ unsafe extern "C" {
     fn vesper_aether_fork_validate_layout(result: *mut u64, pages: i64, page: i64, offset: i64, page_bytes: i64, max_pages: i64) -> i64;
     fn vesper_aether_fork_validate_ticket(result: *mut u64, epoch: i64, generation: *mut u64, clone_epoch: i64, clone_id: *mut u64, reseeded: i64) -> i64;
     fn vesper_aether_fork_write_page(base: *mut u64, within: i64, input: *mut u64, page: *mut u64) -> i64;
+    fn vesper_aether_guest_mem_build(result: *mut u64, layout: *mut u64, result: *mut u64) -> i64;
+    fn vesper_aether_guest_mem_empty(result: *mut u64) -> i64;
     fn vesper_aether_guest_mem_locate(result: *mut u64, table: *mut u64, gpa: i64, len: i64) -> i64;
     fn vesper_aether_guest_mem_plan(result: *mut u64, layout: *mut u64, out_table: *mut u64) -> i64;
     fn vesper_aether_guest_mem_read(result: *mut u64, table: *mut u64, gpa: i64, memory: *mut u64, bytes: *mut u64) -> i64;
+    fn vesper_aether_guest_mem_read_le(result: *mut u64, table: *mut u64, gpa: i64, len: i64, memory: *mut u64) -> i64;
     fn vesper_aether_guest_mem_write(result: *mut u64, table: *mut u64, gpa: i64, bytes: *mut u64, memory: *mut u64) -> i64;
     fn vesper_aether_guest_mem_zero(result: *mut u64, table: *mut u64, gpa: i64, len: i64, memory: *mut u64) -> i64;
     fn vesper_aether_hotset_decode(result: *mut u64, bytes: *mut u64, expected: i64, pages: *mut u64) -> i64;
@@ -1505,8 +1632,15 @@ unsafe extern "C" {
     fn vesper_aether_snapshot_pages(result: *mut u64, slot: *mut u64, first: i64, pages: *mut u64, max_bytes: i64) -> i64;
     fn vesper_aether_snapshot_same_object(a: *mut u64, b: *mut u64) -> i64;
     fn vesper_aether_snapshot_slot(result: *mut u64, slot: *mut u64, limits: *mut u64, total: i64) -> i64;
+    fn vesper_aether_vmgenid_at(result: *mut u64, st: *mut u64, index: i64) -> i64;
+    fn vesper_aether_vmgenid_current(result: *mut u64, st: *mut u64) -> i64;
     fn vesper_aether_vmgenid_encode(lo: i64, hi: i64, out: *mut u64) -> i64;
+    fn vesper_aether_vmgenid_new(result: *mut u64) -> i64;
+    fn vesper_aether_vmgenid_notifications(st: *mut u64) -> i64;
+    fn vesper_aether_vmgenid_pending(st: *mut u64) -> i64;
     fn vesper_aether_vmgenid_publish(result: *mut u64, lo: i64, hi: i64, seen: i64, notify: i64, guest: *mut u64, pending: *mut u64, notifications: *mut u64) -> i64;
+    fn vesper_aether_vmgenid_take(st: *mut u64) -> i64;
+    fn vesper_aether_vmgenid_update(result: *mut u64, st: *mut u64, lo: i64, hi: i64, notify: i64, guest: *mut u64) -> i64;
     fn vesper_aether_vmgenid_valid_addr(gpa: i64) -> i64;
     fn vesper_aether_vq_packed_walk(result: *mut u64, mem: *mut u64, regions: *mut u64, busy: *mut u64, desc: i64, size: i64, index: i64, wrap: i64, occupied: i64, hint: i64, indirect_ok: i64, max_desc: i64, max_bytes: i64, max_work: i64, out: *mut u64) -> i64;
     fn vesper_aether_vq_split_walk(result: *mut u64, mem: *mut u64, regions: *mut u64, busy: *mut u64, desc: i64, driver: i64, size: i64, last_avail: i64, hint: i64, indirect_ok: i64, max_desc: i64, max_bytes: i64, max_work: i64, out: *mut u64) -> i64;
@@ -1732,6 +1866,26 @@ pub fn fork_write_page(base: &[u8], within: u64, input: &[u8], page: &mut [u8]) 
     raw as u64
 }
 
+/// Calls `guest_mem_build` of the Vesper library `aether` (`vesper_aether_guest_mem_build`).
+pub fn guest_mem_build(layout: &[u64], result: &mut GuestLayout) -> Result<u64, crate::port_types::MemFault> {
+    let mut result_ = [0u64; 4];
+    // SAFETY: `vesper_aether_guest_mem_build` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(layout, |view_layout| unsafe { vesper_aether_guest_mem_build(result_.as_mut_ptr(), view_layout, result.words.as_mut_ptr()) });
+    <Result<u64, crate::port_types::MemFault> as Abi>::get(&result_[0..])
+}
+
+/// Calls `guest_mem_empty` of the Vesper library `aether` (`vesper_aether_guest_mem_empty`).
+pub fn guest_mem_empty() -> GuestLayout {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_aether_guest_mem_empty` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_guest_mem_empty(result.as_mut_ptr()) };
+    unsafe { GuestLayout::from_words(&result[0..]) }
+}
+
 /// Calls `guest_mem_locate` of the Vesper library `aether` (`vesper_aether_guest_mem_locate`).
 pub fn guest_mem_locate(table: &[u64], gpa: u64, len: u64) -> Result<u64, crate::port_types::MemFault> {
     let mut result = [0u64; 4];
@@ -1760,6 +1914,16 @@ pub fn guest_mem_read(table: &[u64], gpa: u64, memory: &[u8], bytes: &mut [u8]) 
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(table, |view_table| vesper_port_abi::with_slice(memory, |view_memory| vesper_port_abi::with_slice_mut(bytes, |view_bytes| unsafe { vesper_aether_guest_mem_read(result.as_mut_ptr(), view_table, gpa as i64, view_memory, view_bytes) })));
     <Result<(), crate::port_types::MemFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `guest_mem_read_le` of the Vesper library `aether` (`vesper_aether_guest_mem_read_le`).
+pub fn guest_mem_read_le(table: &[u64], gpa: u64, len: u64, memory: &[u8]) -> Result<u64, crate::port_types::MemFault> {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_aether_guest_mem_read_le` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(table, |view_table| vesper_port_abi::with_slice(memory, |view_memory| unsafe { vesper_aether_guest_mem_read_le(result.as_mut_ptr(), view_table, gpa as i64, len as i64, view_memory) }));
+    <Result<u64, crate::port_types::MemFault> as Abi>::get(&result[0..])
 }
 
 /// Calls `guest_mem_write` of the Vesper library `aether` (`vesper_aether_guest_mem_write`).
@@ -2455,6 +2619,28 @@ pub fn snapshot_slot(slot: crate::port_types::SnapshotSlot, limits: crate::port_
     <Result<u64, crate::port_types::SnapshotFault> as Abi>::get(&result[0..])
 }
 
+/// Calls `vmgenid_at` of the Vesper library `aether` (`vesper_aether_vmgenid_at`).
+pub fn vmgenid_at(st: &VmGenIdState, index: u64) -> Option<(u64, u64)> {
+    let mut result = [0u64; 3];
+    let mut arg_st = st.words;
+    // SAFETY: `vesper_aether_vmgenid_at` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_vmgenid_at(result.as_mut_ptr(), arg_st.as_mut_ptr(), index as i64) };
+    <Option<(u64, u64)> as Abi>::get(&result[0..])
+}
+
+/// Calls `vmgenid_current` of the Vesper library `aether` (`vesper_aether_vmgenid_current`).
+pub fn vmgenid_current(st: &VmGenIdState) -> Option<(u64, u64)> {
+    let mut result = [0u64; 3];
+    let mut arg_st = st.words;
+    // SAFETY: `vesper_aether_vmgenid_current` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_vmgenid_current(result.as_mut_ptr(), arg_st.as_mut_ptr()) };
+    <Option<(u64, u64)> as Abi>::get(&result[0..])
+}
+
 /// Calls `vmgenid_encode` of the Vesper library `aether` (`vesper_aether_vmgenid_encode`).
 pub fn vmgenid_encode(lo: u64, hi: u64, out: &mut [u8]) -> u64 {
     // SAFETY: `vesper_aether_vmgenid_encode` has exactly this signature in the export ABI; every
@@ -2462,6 +2648,36 @@ pub fn vmgenid_encode(lo: u64, hi: u64, out: &mut [u8]) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_aether_vmgenid_encode(lo as i64, hi as i64, view_out) });
     raw as u64
+}
+
+/// Calls `vmgenid_new` of the Vesper library `aether` (`vesper_aether_vmgenid_new`).
+pub fn vmgenid_new() -> VmGenIdState {
+    let mut result = [0u64; 6];
+    // SAFETY: `vesper_aether_vmgenid_new` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_vmgenid_new(result.as_mut_ptr()) };
+    unsafe { VmGenIdState::from_words(&result[0..]) }
+}
+
+/// Calls `vmgenid_notifications` of the Vesper library `aether` (`vesper_aether_vmgenid_notifications`).
+pub fn vmgenid_notifications(st: &VmGenIdState) -> u64 {
+    let mut arg_st = st.words;
+    // SAFETY: `vesper_aether_vmgenid_notifications` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_vmgenid_notifications(arg_st.as_mut_ptr()) };
+    raw as u64
+}
+
+/// Calls `vmgenid_pending` of the Vesper library `aether` (`vesper_aether_vmgenid_pending`).
+pub fn vmgenid_pending(st: &VmGenIdState) -> bool {
+    let mut arg_st = st.words;
+    // SAFETY: `vesper_aether_vmgenid_pending` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_vmgenid_pending(arg_st.as_mut_ptr()) };
+    raw != 0
 }
 
 /// Calls `vmgenid_publish` of the Vesper library `aether` (`vesper_aether_vmgenid_publish`).
@@ -2477,6 +2693,25 @@ pub fn vmgenid_publish(lo: u64, hi: u64, seen: bool, notify: bool, guest: &mut [
     let raw = vesper_port_abi::with_slice_mut(guest, |view_guest| unsafe { vesper_aether_vmgenid_publish(result.as_mut_ptr(), lo as i64, hi as i64, seen as i64, notify as i64, view_guest, arg_pending.as_mut_ptr(), arg_notifications.as_mut_ptr()) });
     *pending = <bool as Abi>::get(&arg_pending);
     *notifications = <u64 as Abi>::get(&arg_notifications);
+    <Result<(), crate::port_types::VmGenIdFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `vmgenid_take` of the Vesper library `aether` (`vesper_aether_vmgenid_take`).
+pub fn vmgenid_take(st: &mut VmGenIdState) -> bool {
+    // SAFETY: `vesper_aether_vmgenid_take` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_vmgenid_take(st.words.as_mut_ptr()) };
+    raw != 0
+}
+
+/// Calls `vmgenid_update` of the Vesper library `aether` (`vesper_aether_vmgenid_update`).
+pub fn vmgenid_update(st: &mut VmGenIdState, lo: u64, hi: u64, notify: bool, guest: &mut [u8]) -> Result<(), crate::port_types::VmGenIdFault> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_aether_vmgenid_update` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(guest, |view_guest| unsafe { vesper_aether_vmgenid_update(result.as_mut_ptr(), st.words.as_mut_ptr(), lo as i64, hi as i64, notify as i64, view_guest) });
     <Result<(), crate::port_types::VmGenIdFault> as Abi>::get(&result[0..])
 }
 
