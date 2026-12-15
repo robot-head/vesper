@@ -2216,6 +2216,7 @@ mod tests {
         use crate::parser::parse;
         const BRACKET: &str = "BracketPostfixTail";
         const INDEX: &str = "PostfixIndex";
+        const PRIMITIVE: &str = "PrimType";
         const UPPER: &str = "UpperIdent";
         const DYN: &str = "dyn";
         const LOWER: &str = "LowerIdent";
@@ -2234,8 +2235,21 @@ mod tests {
             ("@16", t("@")),
             ("@(k + 1)", t("@")),
             ("io: Log | k", n("LabeledRowArg")),
-            ("u8", n("PrimType")),
-            ("u64, eff k", n("PrimType")),
+            ("u8", n(PRIMITIVE)),
+            ("u16le", n(PRIMITIVE)),
+            ("u32le", n(PRIMITIVE)),
+            ("u64le", n(PRIMITIVE)),
+            ("u16be", n(PRIMITIVE)),
+            ("u32be", n(PRIMITIVE)),
+            ("u64be", n(PRIMITIVE)),
+            ("u8be", n(INDEX)),
+            ("f32", n(PRIMITIVE)),
+            ("f64", n(PRIMITIVE)),
+            ("f32::from_bits(1)", n(INDEX)),
+            ("f64 /* bits */ ::from_bits(2)", n(INDEX)),
+            ("dyn self::Trait", n("DynType")),
+            ("dyn m::Trait", n("DynType")),
+            ("u64, eff k", n(PRIMITIVE)),
             ("T", t(UPPER)),
             ("Box[T]", t(UPPER)),
             ("[u8; 4]", n("BracketType")),
@@ -2254,18 +2268,27 @@ mod tests {
             tokens
                 .find(|token| token.kind == TokenKind::LBracket)
                 .unwrap();
-            let pair: Vec<_> = tokens.take(LOOKAHEAD_K).collect();
+            let look: Vec<_> = tokens.take(LOOKAHEAD_K + 1).collect();
+            let pair = &look[..LOOKAHEAD_K];
             let mut names = Vec::new();
             for (i, token) in pair.iter().enumerate() {
                 let spelling = &source[token.span.start..token.span.end];
                 let class = match token.kind {
                     TokenKind::Upper => UPPER,
                     TokenKind::Lower
-                        if spelling == DYN && i == 0 && pair[1].kind == TokenKind::Upper =>
+                        if spelling == DYN
+                            && i == 0
+                            && (pair[1].kind == TokenKind::Upper
+                                || (matches!(
+                                    pair[1].kind,
+                                    TokenKind::Lower | TokenKind::SelfKw
+                                ) && look
+                                    .get(LOOKAHEAD_K)
+                                    .is_some_and(|token| token.kind == TokenKind::ColonColon))) =>
                     {
                         DYN
                     }
-                    TokenKind::Lower if vesper_core::numeric::is_scalar_name(spelling) => spelling,
+                    TokenKind::Lower if crate::parser::argument_type_name(spelling) => spelling,
                     TokenKind::Lower => LOWER,
                     TokenKind::Int => INTEGER,
                     TokenKind::Eff
@@ -2300,6 +2323,9 @@ mod tests {
             let ExprKind::Call { callee, types, .. } = &call.kind else {
                 panic!("{source}")
             };
+            if expected == n(PRIMITIVE) {
+                assert_eq!(types[0].name(), names[0], "{source}");
+            }
             let indexed = expected == n(INDEX);
             assert_eq!(
                 matches!(callee.kind, ExprKind::Index(..)),

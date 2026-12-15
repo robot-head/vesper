@@ -74,14 +74,23 @@ theorem emitted_loan_position (rows : Array Ex) (id : Slot) (range : Bool)
       unknownKind, elementKind, emitted_literal_index, Id.run, pure]
   grind
 
-theorem emitted_read_link (resolve : Slot → LoanStep) (link : PlaceLink) (absent : Slot) :
-    read_link resolve link absent =
+def resolvedSteps (links : Array PlaceLink) (resolve : Slot → LoanStep) (absent : Slot) :=
+  links.map fun link => if link.field then loan_field (symbol link.operand) absent else resolve link.operand
+
+theorem missing_position (positions : Array LoanStep) (link : PlaceLink)
+    (i absent : Slot) (indexed : link.field = false) (missing : positions[i.toNat]? = none) :
+    read_link positions link i absent = ⟨unknownKind, 0, 0, absent, absent⟩ := by
+  simp [read_link, indexed, missing, unknownKind, Id.run, pure]
+
+theorem emitted_read_link (links : Array PlaceLink) (resolve : Slot → LoanStep)
+    (link : PlaceLink) (i absent : Slot) (row : links[i.toNat]? = some link) :
+    read_link (resolvedSteps links resolve absent) link i absent =
       if link.field then ⟨fieldKind, (symbol link.operand).toUInt64, 0, absent, absent⟩
       else resolve link.operand := by
   have narrow (x : Slot) : UInt32.ofInt ↑x.toNat = x.toUInt32 := by
     simp [UInt32.ofInt, ← UInt32.toNat_inj]
     omega
-  simp [read_link, narrow, symbol, emitted_loan_field, Id.run, pure]
+  cases h : link.field <;> simp [read_link, resolvedSteps, row, h, narrow, symbol, emitted_loan_field, Id.run, pure]
 
 /-- Links are collected outermost first, with a budget of one visit per
 expression. Exhaustion includes a cycle and cannot produce a binding. -/
@@ -158,9 +167,9 @@ theorem apply_loop (links : Array PlaceLink) (resolve : Slot → LoanStep) (abse
     (xs : List PlaceLink) (tail : List PlaceLink) (path : Array LoanStep)
     (seq : links.toList = xs.reverse ++ tail)
     (i : Slot) (size : i.toNat = xs.length) (fuel : Nat) :
-    «$block_apply_chain_1$fuel» (m := m) fuel i absent links path resolve =
+    «$block_apply_chain_1$fuel» (m := m) fuel i absent links path (resolvedSteps links resolve absent) =
       if chainBlocks * xs.length + chainExit ≤ fuel then
-        pure ((), (xs.map (fun link => read_link resolve link absent)).foldl pushStep path)
+        pure ((), (xs.map (fun link => if link.field then loan_field (symbol link.operand) absent else resolve link.operand)).foldl pushStep path)
       else VesperDiverge.diverge := by
   induction xs generalizing i path tail fuel with
   | nil =>
@@ -178,6 +187,8 @@ theorem apply_loop (links : Array PlaceLink) (resolve : Slot → LoanStep) (abse
     have row : links[(i - 1).toNat]? = some x := by
       rw [← Array.getElem?_toList, dec, seq', List.getElem?_append_right (by simp)]
       simp
+    have read := emitted_read_link links resolve x (i-1) absent row
+    rw [← emitted_loan_field] at read
     match fuel with
     | 0 | 1 | 2 | 3 | 4 =>
       simp [chainBlocks, chainExit, row, pos, «$block_apply_chain_1$fuel»,
@@ -186,14 +197,14 @@ theorem apply_loop (links : Array PlaceLink) (resolve : Slot → LoanStep) (abse
     | f + 5 =>
       simp [chainBlocks, chainExit, row, pos, «$block_apply_chain_1$fuel»,
         «$block_apply_chain_3$fuel», «$block_apply_chain_7$fuel», «$block_apply_chain_6$fuel»,
-        «$block_apply_chain_5$fuel», ih _ _ seq' (i-1) dec, pushStep]
-      split <;> split <;> first | omega | rfl
+        «$block_apply_chain_5$fuel», ih _ _ seq' (i-1) dec, pushStep, read]
+      split <;> split <;> first | omega | rfl | (split <;> first | omega | rfl)
 
 theorem emitted_apply_chain (xs : List PlaceLink) (resolve : Slot → LoanStep) (absent : Slot)
     (fits : xs.length < 2^64) (fuel : Nat) :
-    «apply_chain$fuel» (m := m) fuel xs.toArray resolve absent #[] =
+    «apply_chain$fuel» (m := m) fuel xs.toArray (resolvedSteps xs.toArray resolve absent) absent #[] =
       if chainFuel xs.length ≤ fuel then
-        pure ((), pathRows (xs.reverse.map (fun link => read_link resolve link absent)))
+        pure ((), pathRows (xs.reverse.map (fun link => if link.field then loan_field (symbol link.operand) absent else resolve link.operand)))
       else VesperDiverge.diverge := by
   have len : xs.length.toUInt64.toNat = xs.reverse.length := by simp [Nat.mod_eq_of_lt fits]
   have loop := apply_loop (m := m) xs.toArray resolve absent xs.reverse [] #[] (by simp) _ len
@@ -261,16 +272,19 @@ def indexPosition (rows : Array Ex) (isRange : UInt32 → Bool)
     else position rows id false absent absent absent
   | none => unknownPosition absent
 
+def resolvedIndex (rows : Array Ex) (isRange : UInt32 → Bool) (bound : Slot → Slot)
+    (id absent : Slot) :=
+  match rows[id.toNat]? with
+  | some row => index_link rows (isRange (symbol row.a)) (bound row.b) (bound row.c) id absent
+  | none => index_link rows false absent absent id absent
+
 theorem emitted_index_link (rows : Array Ex) (isRange : UInt32 → Bool)
     (bound : Slot → Slot) (id absent : Slot) :
-    index_link rows isRange bound id absent = indexPosition rows isRange bound id absent := by
-  have narrow (x : Slot) : UInt32.ofInt ↑x.toNat = x.toUInt32 := by
-    simp [UInt32.ofInt, ← UInt32.toNat_inj]
-    omega
+    resolvedIndex rows isRange bound id absent = indexPosition rows isRange bound id absent := by
   cases h : rows[id.toNat]? with
-  | none => simp [index_link, indexPosition, emitted_loan_position, position, h, Id.run, pure]
+  | none => simp [resolvedIndex, index_link, indexPosition, emitted_loan_position, position, h, Id.run, pure]
   | some row =>
-    simp [index_link, indexPosition, emitted_loan_position, h, binaryTag, narrow, symbol, Id.run, pure]
+    simp [resolvedIndex, index_link, indexPosition, emitted_loan_position, h, binaryTag, symbol, Id.run, pure]
     grind
 
 def projectionOf (rows : Array Ex) (isRange : UInt32 → Bool) (bound : Slot → Slot)
@@ -285,8 +299,8 @@ def sourceSteps (rows : Array Ex) (isRange : UInt32 → Bool) (bound : Slot → 
 noncomputable def buildPath (rows : Array Ex) (isRange : UInt32 → Bool) (bound : Slot → Slot)
     (id absent : Slot) (fuel : Nat) : Option (UInt32 × Array LoanStep) := do
   let (root, links) ← «loan_chain$fuel» fuel rows id absent #[]
-  let resolve := fun arg => index_link rows isRange bound arg absent
-  let (_, path) ← «apply_chain$fuel» fuel links resolve absent #[]
+  let resolve := fun arg => resolvedIndex rows isRange bound arg absent
+  let (_, path) ← «apply_chain$fuel» fuel links (resolvedSteps links resolve absent) absent #[]
   pure (root, path)
 
 theorem collect_size (rows : Array Ex) (absent : Slot) (n : Nat) (id : Slot) :
@@ -311,7 +325,7 @@ theorem source_result (rows : Array Ex) (isRange : UInt32 → Bool) (bound : Slo
   split
   · rename_i enough
     simp [emitted_apply_chain _ _ _ length, enough, sourceSteps,
-      emitted_read_link, emitted_index_link]
+      emitted_loan_field, emitted_index_link]
     rfl
   · rfl
 

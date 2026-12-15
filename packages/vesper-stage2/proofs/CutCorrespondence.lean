@@ -267,7 +267,9 @@ def reach (slots : Nat) (edges : List Edge) (x y : Slot) : Bool :=
   ordered slots edges x y == some true
 
 def retain (slots : Nat) (yes no prior : List Edge) (pair : Edge) :=
-  if new_order (reach slots prior) (reach slots yes) (reach slots no) pair.1 pair.2 then
+  let known := reach slots prior pair.1 pair.2
+  let left := !known && reach slots yes pair.1 pair.2
+  if new_order known left (left && reach slots no pair.1 pair.2) then
     prior ++ [pair]
   else prior
 

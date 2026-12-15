@@ -43,6 +43,54 @@ were arena specialization, place construction, argument conflict
 checking, cut joins, path overlap and index resolution. The native
 compiler and dependent executable checks remain outstanding.
 
+## Chapter 1 projection lookup and branch joins (#7802)
+
+**Owner review required for all manuscript changes.** Chapter replay
+on the predecessor to `dccebfdbf` passed 1,056 theorems. The next
+Stage 2 revision replaces captures of the checker in branch joins,
+index resolution and place construction with explicit inputs. Replay
+of the extracted cut operations passed 104 theorems over 2,006
+declarations, all registered dependencies and only `propext`,
+`Classical.choice` and `Quot.sound`. The proof covers the missing
+position fallback as well as paths built from resolved steps. Correct
+symbol and bound resolution in the enclosing parser is still assumed.
+
+```text
+aspect manuscript test
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
+env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- dynamic_slice_order_stays_in_the_proving_branch nested_slice_loans
+```
+
+The mixed shared and exclusive slice regression at `89728332e`
+failed in CI because rejection moved to linearity. Reproduction on
+the rebuilt Stage 2 guest gave E0301 on the shared slice. The updated
+test requires the precise span and checks the accepted object is
+unchanged. Native object qualification is pending.
+
+## Chapter 1 contextual bracket dispatch (#7802)
+
+**Owner review requested for all manuscript changes.** The Rust and
+self-hosted parsers now distinguish the six endian primitive names from
+ordinary index names and accept a float constructor in an index.
+The earlier behavior treated the wire names as index operands and
+`f32::from_bits` and `f64::from_bits` as type arguments.
+
+The isolated Rust syntax unit suite passed 47 tests, including 35
+bracket forms. A Stage 2 Wasm guest exercising those forms returned
+42. The extracted decision and contextual-word module agreed byte for
+byte with optimization disabled and with the total Lean proof module.
+Lean 4.35.0 replayed ten theorems over 404 declarations with no macro
+markers and only `propext`, `Classical.choice` and `Quot.sound`.
+This checks the decision on supplied codes and the wire spelling
+recognizer. It leaves source tokenization, trivia filtering, member
+lookahead and recovery correspondence open.
+
+```text
+cargo +1.100.0 test --locked -p vesper-syntax --lib
+env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- stage2_bracket_predictions_match_lowering --exact
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER
+```
+
 ## Chapter 1 prediction certificates (#7802)
 
 **Owner review requested for all manuscript changes**, including §2.2,
@@ -191,6 +239,16 @@ aspect manuscript test
 aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
 ```
+
+## Chapter 1 Forge key collection (#7802)
+
+**Owner review requested** for key collection, the evidence matrix, gap 22 and this record.
+
+The extracted `collect_keys` and `set_insert` functions cover the backward scan and shift, duplicate detection, and clearing scratch from the preceding operation. `collected_dispatch` composes the emitted collection, ordering and dispatch without a key completeness assumption. It proves membership for the permission decision. Ordering and uniqueness of the audit list, construction of the graph response and host encoding remain separate obligations.
+
+Isolated Aspect extraction compared optimized and unoptimized code and reports, rejected a changed insertion branch and checked the dependencies. Two Stage 2 builds emitted identical Forge Lean source (SHA-256 `7f221ca471d20c564e4f9463c024b32a2fad135e5047bf6e88a0ede0eaf0aca3`). Lean 4.35.0 kernel replay checked 1,929 constants across 85 Forge theorems with no macro markers and only `propext`, `Classical.choice` and `Quot.sound`.
+
+Use the dispatch and reporting commands below. The native compiler and Wasm CLI emitted identical x86-64 objects (SHA-256 `3faaca5735daa0af40be9f1ba7b20b4b42c6c4abb9b9b3ddfb1a698fa70182e5`). The generated binding matched. All 21 authority tests passed against the native object, including three successive operations with distinct and empty key lists. Rust formatting, the Clippy driver and Vesper formatting passed. Stage 2 lint reported zero diagnostics with partial analysis.
 
 ## Chapter 1 Forge requirement dispatch (#7802)
 

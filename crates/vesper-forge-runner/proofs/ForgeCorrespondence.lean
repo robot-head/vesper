@@ -1914,4 +1914,271 @@ theorem dispatch_authorities {t : AuthorityTable} {x : Words} {rows : Array Expa
   · intro accepted id present p hp
     exact accepted id present _ ((coverage _).mp (List.mem_map.mpr ⟨p, hp, rfl⟩))
 
+-- Moving a key into the one vacant slot changes the slot's index
+-- but preserves all keys outside it.
+def outside (s : Words) (slot : Nat) (a : UInt64) : Prop :=
+  ∃ j, slot ≠ j ∧ s[j]? = some a
+
+theorem fill_slot (s : Words) (i : Nat) (v a : UInt64) (room : i < s.size) :
+    a ∈ s.setIfInBounds i v ↔ a = v ∨ outside s i a := by
+  rw [Array.mem_iff_getElem?]
+  constructor
+  · rintro ⟨j, h⟩
+    by_cases same : i = j
+    · subst j
+      exact Or.inl (by simpa [room, eq_comm] using h)
+    · exact Or.inr ⟨j, same, by rwa [Array.getElem?_setIfInBounds_ne same] at h⟩
+  · rintro (rfl | ⟨j, ne, h⟩)
+    · exact ⟨i, by simp [room]⟩
+    · exact ⟨j, by rwa [Array.getElem?_setIfInBounds_ne ne]⟩
+
+theorem move_slot (s : Words) (i j : Nat) (v a : UInt64) (room : i < s.size)
+    (ne : i ≠ j) (read : s[j]? = some v) :
+    outside (s.setIfInBounds i v) j a ↔ outside s i a := by
+  constructor
+  · rintro ⟨k, different, present⟩
+    by_cases old : i = k
+    · subst k
+      exact ⟨j, ne, by simpa [Array.getElem?_setIfInBounds, room, read] using present⟩
+    · exact ⟨k, old, by rwa [Array.getElem?_setIfInBounds_ne old] at present⟩
+  · rintro ⟨k, different, present⟩
+    by_cases old : j = k
+    · subst k
+      exact ⟨i, Ne.symm ne, by simpa [Array.getElem?_setIfInBounds, room, read] using present⟩
+    · exact ⟨k, old, by rwa [Array.getElem?_setIfInBounds_ne different]⟩
+
+theorem push_slot (s : Words) (v a : UInt64) : outside (s.push v) s.size a ↔ a ∈ s := by
+  rw [Array.mem_iff_getElem?]
+  constructor
+  · rintro ⟨j, ne, present⟩
+    exact ⟨j, by simpa [Array.getElem?_push, Ne.symm ne] using present⟩
+  · rintro ⟨j, present⟩
+    have room := (Array.getElem?_eq_some_iff.mp present).choose
+    exact ⟨j, by omega, by simpa [Array.getElem?_push, Nat.ne_of_lt room] using present⟩
+
+theorem previous_key {s : Words} {k : UInt64} (positive : 0 < k.toNat)
+    (room : k.toNat ≤ s.size) :
+    (k - 1).toNat + 1 = k.toNat ∧ s[(k - 1).toNat]? = some (sq s (k - 1)) := by
+  have prior : (k - 1).toNat + 1 = k.toNat := by
+    rw [UInt64.toNat_sub_of_le _ _ (by rw [UInt64.le_iff_toNat_le, UInt64.toNat_one]; omega),
+      UInt64.toNat_one]
+    omega
+  have present := Array.getElem?_eq_getElem (xs := s) (i := (k - 1).toNat) (by omega)
+  exact ⟨prior, by rw [present]; exact congrArg some (word_present present).symm⟩
+
+abbrev ShiftResume := UInt64 → UInt64 → Words → UInt64 → Unit × Words
+abbrev shiftStride : Nat := 3
+
+def shiftRun (stop : ShiftResume) : Nat → ShiftResume
+  | 0 => stop
+  | r + 1 =>
+    let write := «open_$block_set_insert_17» «open_$block_set_insert_16»
+    let move := «open_$block_set_insert_18» («open_$block_set_insert_19» (shiftRun stop r))
+    «open_$block_set_insert_15» write move
+
+theorem shift_keys (stop : ShiftResume) (r f : Nat) (k i : UInt64) (s : Words) (v : UInt64)
+    (room : k.toNat < s.size) (target : i.toNat ≤ k.toNat) (enough : k.toNat < r) :
+    let run := shiftRun stop r k i s v
+    «$block_set_insert_15$fuel» (f + shiftStride * r) k i s v = some run ∧
+    run.2.size = s.size ∧ ∀ a, a ∈ run.2 ↔ a = v ∨ outside s k.toNat a := by
+  induction r generalizing s k with
+  | zero => omega
+  | succ r ih =>
+    rw [Nat.mul_succ, ← Nat.add_assoc, shiftRun]
+    simp only [«open_$block_set_insert_15», «open_$block_set_insert_17», «open_$block_set_insert_16»,
+      «open_$block_set_insert_18», «open_$block_set_insert_19», Id.run, pure,
+      «$block_set_insert_15$fuel», «$block_set_insert_17$fuel», «$block_set_insert_16$fuel»,
+      «$block_set_insert_18$fuel», «$block_set_insert_19$fuel», decide_eq_true_eq]
+    split
+    · rename_i done
+      have same : k = i := UInt64.toNat_inj.mp (by rw [UInt64.le_iff_toNat_le] at done; omega)
+      subst i
+      exact ⟨rfl, Array.size_setIfInBounds, fun a => fill_slot s _ v a room⟩
+    · rename_i more
+      rw [UInt64.le_iff_toNat_le] at more
+      obtain ⟨prior, read⟩ := previous_key (k := k) (s := s) (by omega) (by omega)
+      have step := ih (k - 1) (s.setIfInBounds k.toNat (sq s (k - 1)))
+        (by rw [Array.size_setIfInBounds]; omega) (by omega) (by omega)
+      simpa only [Array.size_setIfInBounds, move_slot s _ _ _ _ room (by omega) read] using step
+
+def Inserted (s : Words) (v : UInt64) (result : Unit × Words) : Prop :=
+  result.2.size ≤ s.size + 1 ∧ ∀ a, a ∈ result.2 ↔ a = v ∨ a ∈ s
+
+theorem insert_shift (stop : ShiftResume) (f : Nat) (n i : UInt64) (s : Words) (v : UInt64)
+    (size : n.toNat = s.size) (target : i.toNat ≤ n.toNat)
+    (enough : shiftStride * (n.toNat + 1) ≤ f) :
+    let run := shiftRun stop (n.toNat + 1) n i (s.push v) v
+    «$block_set_insert_15$fuel» f n i (s.push v) v = some run ∧ Inserted s v run := by
+  rw [← Nat.sub_add_cancel enough]
+  have step := shift_keys stop (n.toNat + 1) (f - shiftStride * (n.toNat + 1)) n i (s.push v) v
+    (by simp [size]) target (by omega)
+  refine ⟨step.1, by rw [step.2.1]; simp, ?_⟩
+  intro a
+  rw [step.2.2, size, push_slot]
+
+abbrev InsertResume := UInt64 → UInt64 → UInt64 → Words → UInt64 → Unit × Words
+abbrev insertStride : Nat := 7
+
+def insertRun (stop : ShiftResume) (done : InsertResume) : Nat → InsertResume
+  | 0 => done
+  | k + 1 => fun n =>
+    let push := «open_$block_set_insert_2» (shiftRun stop (n.toNat + 1))
+    let next := «open_$block_set_insert_12» («open_$block_set_insert_13» (insertRun stop done k))
+    let compare := «open_$block_set_insert_8»
+      («open_$block_set_insert_9» («open_$block_set_insert_11» push) next)
+    let read := «open_$block_set_insert_4»
+      («open_$block_set_insert_5» «open_$block_set_insert_7» compare)
+    «open_$block_set_insert_1» («open_$block_set_insert_3» push) read n
+
+theorem insert_keys (stop : ShiftResume) (done : InsertResume) (f r : Nat)
+    (n i : UInt64) (s : Words) (v : UInt64) (size : n.toNat = s.size)
+    (target : i.toNat ≤ n.toNat) (enough : i.toNat < r) (reserve : shiftStride * (n.toNat + 1) ≤ f) :
+    let run := insertRun stop done r n i 0 s v
+    «$block_set_insert_1$fuel» (f + insertStride * r) n i 0 s v = some run ∧ Inserted s v run := by
+  induction r generalizing i with
+  | zero => omega
+  | succ r ih =>
+    rw [Nat.mul_succ, ← Nat.add_assoc, insertRun]
+    simp only [«open_$block_set_insert_1», «open_$block_set_insert_3», «open_$block_set_insert_2»,
+      «open_$block_set_insert_4», «open_$block_set_insert_5», «open_$block_set_insert_7»,
+      «open_$block_set_insert_8», «open_$block_set_insert_9», «open_$block_set_insert_11»,
+      «open_$block_set_insert_12», «open_$block_set_insert_13», Id.run, pure,
+      «$block_set_insert_1$fuel», «$block_set_insert_3$fuel», «$block_set_insert_2$fuel»,
+      «$block_set_insert_4$fuel», «$block_set_insert_5$fuel», «$block_set_insert_7$fuel»,
+      «$block_set_insert_8$fuel», «$block_set_insert_9$fuel», «$block_set_insert_11$fuel»,
+      «$block_set_insert_12$fuel», «$block_set_insert_13$fuel», decide_eq_true_eq, beq_iff_eq]
+    split
+    · apply insert_shift stop _ _ _ _ _ size target
+      omega
+    · rename_i more
+      rw [UInt64.le_iff_toNat_le, UInt64.toNat_zero] at more
+      obtain ⟨prior, read⟩ := previous_key (k := i) (s := s) (by omega) (by omega)
+      split
+      · rename_i existing
+        have mem : v ∈ s := Array.mem_iff_getElem?.mpr ⟨_, by rwa [existing] at read⟩
+        refine ⟨rfl, by simp, ?_⟩
+        intro a
+        exact ⟨Or.inr, by rintro (rfl | h) <;> assumption⟩
+      · split
+        · apply insert_shift stop _ _ _ _ _ size target
+          omega
+        · exact ih (i - 1) (by omega) (by omega)
+
+def insertOnce (stop : ShiftResume) (done : InsertResume) (s : Words) (base v : UInt64) :=
+  open_set_insert («open_$block_set_insert_0» (insertRun stop done (s.size + 1))) s base v
+
+abbrev insertEntry : Nat := 2
+def insertReserve := shiftStride * 2^64 + insertStride * 2^64 + insertEntry
+
+theorem emitted_insert (stop : ShiftResume) (done : InsertResume) (f : Nat) (s : Words)
+    (v : UInt64) (fits : s.size < 2^64) (enough : insertReserve ≤ f) :
+    «set_insert$fuel» f s 0 v = some (insertOnce stop done s 0 v) ∧
+      Inserted s v (insertOnce stop done s 0 v) := by
+  have size : s.size.toUInt64.toNat = s.size := by
+    simpa [Nat.toUInt64_eq] using Nat.mod_eq_of_lt fits
+  let spare := f - (insertStride * (s.size + 1) + insertEntry)
+  unfold insertReserve insertStride shiftStride at enough
+  have cost : f = spare + insertStride * (s.size + 1) + insertEntry := by
+    unfold spare insertStride
+    omega
+  rw [cost]
+  exact insert_keys stop done spare (s.size + 1) s.size.toUInt64 s.size.toUInt64 s v
+    size (Nat.le_refl _) (by omega) (by unfold shiftStride spare insertStride; omega)
+
+abbrev KeyResume := UInt64 → UInt64 → UInt64 → Words → Words → Unit × Words
+abbrev keyStride : Nat := 3
+abbrev keyExit : Nat := 2
+
+def keyRun (stop : ShiftResume) (done : InsertResume) (endKeys : KeyResume) : Nat → KeyResume
+  | 0 => endKeys
+  | r + 1 =>
+    let next := «open_$block_collect_keys_4» (keyRun stop done endKeys r)
+    let read := «open_$block_collect_keys_2» (insertOnce stop done) next
+    «open_$block_collect_keys_1» read «open_$block_collect_keys_3»
+
+theorem key_loop (stop : ShiftResume) (done : InsertResume) (endKeys : KeyResume)
+    (f r : Nat) (i n pos : UInt64) (reqs s : Words)
+    (room : i.toNat + r = n.toNat) (fits : s.size + r < 2^64) (enough : insertReserve ≤ f) :
+    let run := keyRun stop done endKeys (r + 1) i n pos reqs s
+    «$block_collect_keys_1$fuel» (f + keyExit + keyStride * r) i n pos reqs s = some run ∧
+    run.2.size ≤ s.size + r ∧
+    ∀ a, a ∈ run.2 ↔ a ∈ s ∨ a ∈ (offsets reqs pos r).map (sq reqs) := by
+  induction r generalizing i pos s with
+  | zero =>
+    have last : ¬ i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    simp only [keyRun, «open_$block_collect_keys_1», «open_$block_collect_keys_3»,
+      «$block_collect_keys_1$fuel», «$block_collect_keys_3$fuel», Id.run, pure,
+      Nat.add_zero, last, decide_false, Bool.false_eq_true, ↓reduceIte]
+    simp [offsets]
+  | succ r ih =>
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have inserted := emitted_insert stop done (f + keyExit + keyStride * r + 1) s (sq reqs pos)
+      (by omega) (by omega)
+    have bound := inserted.2.1
+    have tail := ih (i + 1) (next_record reqs pos) (insertOnce stop done s 0 (sq reqs pos)).2
+      (by rw [index_next more]; omega) (by omega)
+    rw [Nat.mul_succ, ← Nat.add_assoc, keyRun]
+    simp only [«open_$block_collect_keys_1», «open_$block_collect_keys_2», «open_$block_collect_keys_4»,
+      «$block_collect_keys_1$fuel», «$block_collect_keys_2$fuel», «$block_collect_keys_4$fuel»,
+      Id.run, pure, more, decide_true, ↓reduceIte, UInt64.add_zero, inserted.1,
+      Option.bind_eq_bind, Option.bind_some]
+    refine ⟨tail.1, Nat.le_trans tail.2.1 (by omega), ?_⟩
+    intro a
+    rw [tail.2.2, inserted.2.2]
+    simp only [offsets, List.map_cons, List.mem_cons]
+    simp only [or_assoc, or_comm]
+
+abbrev keyEntry : Nat := 2
+def keyFuel (reqs : Words) :=
+  insertReserve + keyExit + keyStride * (sq reqs countField).toNat + keyEntry
+
+def collectKeys (stop : ShiftResume) (done : InsertResume) (endKeys : KeyResume)
+    (reqs s : Words) :=
+  open_collect_keys («open_$block_collect_keys_0»
+    (keyRun stop done endKeys ((sq reqs countField).toNat + 1))) reqs s
+
+theorem emitted_keys (stop : ShiftResume) (done : InsertResume) (endKeys : KeyResume)
+    (reqs s : Words) (keys : List UInt64) (count : (sq reqs countField).toNat = keys.length)
+    (encoded : PackedRecords reqs firstRecord.toNat keys) (size : reqs.size < 2^64) :
+    let run := collectKeys stop done endKeys reqs s
+    «collect_keys$fuel» (keyFuel reqs) reqs s = some run ∧
+      run.2.size < 2^64 ∧ ∀ a, a ∈ run.2.toList ↔ a ∈ keys := by
+  let n := sq reqs countField
+  have fits := UInt64.toNat_lt n
+  have loop := key_loop stop done endKeys insertReserve n.toNat 0 n firstRecord reqs #[]
+    (by simp) (by simpa) (Nat.le_refl _)
+  refine ⟨loop.1, Nat.lt_of_le_of_lt loop.2.1 (by simpa), ?_⟩
+  have packed := packed_offsets encoded size
+  rw [show firstRecord.toNat.toUInt64 = firstRecord from rfl, ← count] at packed
+  intro a
+  change a ∈ (keyRun stop done endKeys (n.toNat + 1) 0 n firstRecord reqs #[]).2.toList ↔ _
+  simpa [n, packed] using loop.2.2 a
+
+-- Compose the three emitted calls made after a successful graph lookup.
+-- No external ordering or completeness assumption about the keys remains.
+theorem collected_dispatch {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow}
+    (tab : ExpansionTable x rows) (done : OriginResume) (stop : RecordResume)
+    (policy : PolicyResume) (search : SearchResume) (sort : OrderResume)
+    (shift : ShiftResume) (insert : InsertResume) (endKeys : KeyResume)
+    (n op row : UInt64) (c d s scratch o reqs : Words)
+    (origins keys : List UInt64) (room : origins.length = n.toNat)
+    (read : ∀ k id, origins[k]? = some id → x[row.toNat + firstOrigin.toNat + k]? = some id)
+    (count : (sq reqs countField).toNat = keys.length)
+    (encoded : PackedRecords reqs firstRecord.toNat keys) (size : reqs.size < 2^64)
+    (valid : ∀ id ∈ origins, ∀ a ∈ keys, Recorded t x rows id a) :
+    let sorted := collectKeys shift insert endKeys reqs s
+    let order := ordered search sort reqs sorted.2 scratch
+    let run := dispatch done stop policy x reqs order.2 op row n c d o
+    «collect_keys$fuel» (keyFuel reqs) reqs s = some sorted ∧
+    «record_order$fuel» (orderFuel reqs sorted.2) reqs sorted.2 scratch = some order ∧
+    «dispatch_requirements$fuel» (dispatchFuel x order.2 n) x reqs order.2 op row n c d o = some run ∧
+    (run.2.2.2 = o ↔ ∀ id ∈ origins, ∀ a ∈ keys, t.permits id a) := by
+  let sorted := (collectKeys shift insert endKeys reqs s).2
+  have gathered := emitted_keys shift insert endKeys reqs s keys count encoded size
+  have order := (emitted_order search sort 0 reqs sorted scratch gathered.2.1).1
+  rw [Nat.zero_add] at order
+  exact ⟨gathered.1, order, dispatch_authorities tab done stop policy search sort
+    n op row c d sorted scratch o reqs gathered.2.1 origins keys room read count encoded size
+    (fun a h => (gathered.2.2 a).mpr h) valid⟩
+
 end Vesper.ForgeCorrespondence
