@@ -12,6 +12,7 @@ test {
     };
     use self::error::{Error, SHAPE_MIX_LENGTHS, SHAPE_SOURCE_LENGTHS};
     use self::fused_dsp::{FusedDsp, dsp_fuse};
+    use self::schedule::Schedule;
 
     // The xorshift generator of tests/common/mod.rs.
     struct Rng {
@@ -345,6 +346,22 @@ test {
         if report.passes_before != 10 || report.passes_after != 4 {
             return false;
         }
+        // Linear-scan buffer reuse already keeps the unfused chain at a few
+        // buffers; fusion removes scheduled passes, and never adds buffers.
+        let before = match g.schedule(root) {
+            Result::Ok(s) => s,
+            Result::Err(_) => return false
+        };
+        let after = match f.schedule() {
+            Result::Ok(s) => s,
+            Result::Err(_) => return false
+        };
+        if after.buffer_count > before.buffer_count
+            || before.op_count != 12
+            || after.op_count != 6
+        {
+            return false;
+        }
         let mut env = dsp_env_new();
         env.source("kick".as_bytes(), block(inout rng, 256));
         env.source("snare".as_bytes(), block(inout rng, 256));
@@ -371,19 +388,19 @@ test {
         };
         let mut env = dsp_env_new();
         let missing = match fused_error(in f, in env) {
-            Option::Some(Error::Missing(_)) => true,
+            Option::Some(Error::NoSource(_)) => true,
             _ => false
         };
         env.source("in".as_bytes(), block_of(4, 0.0, 0.0));
         env.source("other".as_bytes(), block_of(5, 0.0, 0.0));
-        let lengths = fused_error(in f, in env) == Option::Some(Error::Shape(SHAPE_MIX_LENGTHS));
+        let lengths = fused_error(in f, in env) == Option::Some(Error::BadShape(SHAPE_MIX_LENGTHS));
         let mut ragged = block_of(4, 0.0, 0.0);
         ragged.right.pop();
         env.source("other".as_bytes(), sink ragged);
         let channels = fused_error(in f, in env)
-            == Option::Some(Error::Shape(SHAPE_SOURCE_LENGTHS));
+            == Option::Some(Error::BadShape(SHAPE_SOURCE_LENGTHS));
         env.source("other".as_bytes(), block_of(4, from_bits_f32(2143289344), 0.0));
-        let non_finite = fused_error(in f, in env) == Option::Some(Error::NonFinite);
+        let non_finite = fused_error(in f, in env) == Option::Some(Error::NotFinite);
         missing && lengths && channels && non_finite
     }
 
@@ -447,7 +464,7 @@ test {
         let mut b = a.clone_with_owner(2);
         let x = sig(a.gain(2.0, s));
         match dsp_fuse(in b, x) {
-            Result::Err(Error::InvalidNode) => true,
+            Result::Err(Error::BadNode) => true,
             _ => false
         }
     }
