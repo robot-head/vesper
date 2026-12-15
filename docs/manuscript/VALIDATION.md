@@ -1,5 +1,9 @@
 # Manuscript publication checks
 
+## Chapter 1 response decoding (#7802)
+
+**Owner review requested** for the response matrix and evidence. The CLI431 extraction with `ArenaDecode.lean` passed session replay of 198 roots, including 19 new theorems with required dependencies. The emitted response decoder retains the signal and evidence through guard checks. It produces valid SSA identifiers for the kind, value and base. Memory validity and runtime delivery require further work. Repeat with `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`. At `45dbd04e9` with CLI380 (`ce3bdf77ea65d3c756654474a8d0e3f5c5eea5d9d3c6e7a63af417ed4c7231d1`), the full chapter command passed in 68m28s with 31 reports, 60,789 entries, 28,041 distinct names, zero aliases and only `propext`, `Classical.choice` and `Quot.sound`. `aspect manuscript bootstrap-evidence -- WASMTIME CLI LEAN WAL CORE WAC` passed in 45m39s with CLI414 (`e04ad95188ae2a1203477c4ea744e9d23068147cb32ba269971f08c7d8e21779`) on the park-preparation snapshot. These full runs predate the response proof.
+
 ## Chapter 1 instruction headers (#7802)
 
 **Owner review requested** for the matrix and evidence. The CLI431 operand controls and optimized/unoptimized parity passed. The focused `ArenaHeader.lean` replay audited 15 roots, 69 dependencies and 22,043 declarations with no markers and only `propext`, `Classical.choice` and `Quot.sound`. This covers arbitrary header bits and surrounding words, the cursor, source location clamping and both outcomes of the planned offset selection. The default emitter library build alone does not force all nested bodies. A scratch export of `body::emit_body_words` forced 1,716 functions including `Body::inst`, `operand_values`, `resolve_operands` and `read_inst_header`. The planner emitted 1,149. Repeat the integrated extraction, controls and replay with `aspect manuscript chapter-one` below. Type, layout and result publication obligations remain.
