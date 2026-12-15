@@ -1516,7 +1516,9 @@ pub fn identity(in source: Named) -> u64 {
     let lean = String::from_utf8(other.stdout).unwrap();
     assert!(lean.contains(METHOD) && !lean.contains(CONVERSION));
     for source in [
-        "pub fn size(in text: String) -> u64 { text.len() }",
+        "pub fn unchecked(in text: String) -> u8 eff [Fail[RuntimeError]] { text.byte_at(0) }",
+        "pub fn size(in text: String) -> u64 { text.len(4) }",
+        "pub fn change(in text: Str) { text.push_str(in \"x\"); }",
         "pub fn first(in text: String) -> u64 { text.as_bytes(9).len() }",
         "pub fn change(inout text: String) { text.clear(); }",
     ] {
@@ -1621,6 +1623,157 @@ end Vesper
 }
 
 #[test]
+fn lean_models_utf8_and_sequence_mutation() {
+    const SOURCE: &str = r#"pub fn resize(inout xs: ChunkSeq[u32], goal: u64, value: u32) {
+    xs.resize(goal, value);
+}
+
+pub fn size(in text: String) -> u64 { text.len() }
+
+pub fn insert(inout text: String, in tail: Str, point: u32) -> (bool, u64) {
+    text.reserve(tail.len());
+    text.push_str(in tail);
+    let valid = text.push_char(point);
+    (valid, text.len())
+}
+
+pub fn byte(in source: Str, at: u64) -> Option[u8] {
+    source.try_byte_at(at)
+}
+
+pub struct Pair { left: String, right: String }
+pub fn update_pair(inout t: Pair) { t.left.push_str(in t.right); }
+
+pub fn chain(in text: String, lo: u64, hi: u64) -> u64 {
+    let mut n: u64 = 0;
+    for _ in 0..1 {
+        let bytes = text.as_bytes();
+        let span = bytes[lo..hi];
+        n = span.len();
+    }
+    n
+}
+"#;
+    const CHECKS: &str = r#"
+namespace Vesper
+
+example : «chain$fuel» 20 "é" 1 2 = some 1 := by decide
+example : resize #[1, 2] 1 9 = ((), #[1]) := by decide
+example : resize #[1, 2] 2 9 = ((), #[1, 2]) := by decide
+example : resize #[1, 2] 4 9 = ((), #[1, 2, 9, 9]) := by decide
+example : size "é" = 2 := by decide
+example : insert "x" "é" 0x1F680 = ((true, 7), "xé🚀") := by decide
+example : insert "x" "é" 0xD800 = ((false, 3), "xé") := by decide
+example : insert "x" "é" 0x110000 = ((false, 3), "xé") := by decide
+example : byte "é" 1 = some 0xA9 := by decide
+example : byte "é" 2 = none := by decide
+example : insert "x" "é" 0xFFFFFFFF = ((false, 3), "xé") := by decide
+example : (update_pair ⟨"x", "é"⟩).2.left = "xé" := by decide
+example : (update_pair ⟨"x", "é"⟩).2.right = "é" := by decide
+
+def decodeFuel : Nat := 60
+
+def decode (bytes : Array UInt8) : Option (Option String) :=
+  «String::from_utf8$fuel» decodeFuel bytes
+
+example : decode #[0xC3, 0xA9] = some (some "é") := by decide
+example : decode #[0xC3] = some none := by decide
+example : decode #[0xC0, 0xAF] = some none := by decide
+example : decode #[0xED, 0xA0, 0x80] = some none := by decide
+example : decode #[0xF4, 0x90, 0x80, 0x80] = some none := by decide
+
+end Vesper
+"#;
+    const SHADOW: &str = r#"pub copy struct Impl { n: u32 }
+impl Impl {
+    pub fn len(in self) -> u32 { self.n }
+    pub fn try_byte_at(in self, at: u64) -> u32 { self.n }
+    pub fn push_str(in self, x: u64) -> u32 { self.n }
+    pub fn push_char(in self, x: u32) -> u32 { self.n }
+    pub fn resize(in self, x: u64, y: u32) -> u32 { self.n }
+    pub fn reserve(in self, n: u64) -> u32 { self.n }
+}
+pub fn all(in v: Impl) -> (u32, u32, u32, u32, u32, u32) {
+    (v.len(), v.try_byte_at(0), v.push_str(0), v.push_char(0), v.resize(0, 0), v.reserve(0))
+}
+"#;
+    const METHODS: &[&str] = &[
+        "len",
+        "try_byte_at",
+        "push_str",
+        "push_char",
+        "resize",
+        "reserve",
+    ];
+    const BYTE_COUNT: &str = "_root_.«String».«utf8ByteSize»";
+    const VALID: &str = "_root_.«Nat».«isValidChar»";
+    const FILL: &str = "_root_.«Array».«replicate»";
+
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let result = emit_callback_lean(SOURCE);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let module = String::from_utf8(result.stdout).unwrap();
+    for op in [BYTE_COUNT, VALID, FILL] {
+        assert!(module.contains(op), "{op}");
+    }
+    if let Some(lean) = lean() {
+        let fixture = Fixture::new(SOURCE.as_bytes());
+        let path = fixture.root.join("Mutation.lean");
+        fs::write(&path, module + CHECKS).unwrap();
+        let checked = run(Command::new(lean).arg(path));
+        assert!(
+            checked.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&checked.stdout),
+            String::from_utf8_lossy(&checked.stderr),
+        );
+    }
+    let result = emit_callback_lean(SHADOW);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let module = String::from_utf8(result.stdout).unwrap();
+    for method in METHODS {
+        assert!(module.contains(&format!("def «Impl::{method}»")));
+    }
+    for op in [BYTE_COUNT, VALID, FILL] {
+        assert!(!module.contains(op), "{op}");
+    }
+    for source in [
+        r#"pub fn chain(in text: String, lo: u64, hi: u64) -> u64 {
+    let mut n: u64 = 0;
+    for _ in 0..1 {
+        let view = text[lo..hi];
+        n = view.len();
+    }
+    n
+}"#,
+        r#"pub fn size(in s: Str) -> u64 { s.len() }
+pub fn chain(in text: String, lo: u64, hi: u64) -> u64 {
+    let mut n: u64 = 0;
+    for _ in 0..1 {
+        n = size(in text[lo..hi]);
+    }
+    n
+}"#,
+        r#"pub fn append(inout text: String) -> u64 { let old = text.as_bytes(); text.push_str(in "more"); old.len() }"#,
+        r#"pub fn change(inout t: String, in x: Str) { t.push_str(in x); }
+pub fn test(inout t: String) { change(inout t, in t); }"#,
+        r#"pub fn change(inout xs: ChunkSeq[u32]) -> u64 { let parts = xs.as_slice(); xs.resize(0, 0); parts.len() }"#,
+    ] {
+        let rejected = emit_callback_lean(source);
+        assert!(!rejected.status.success(), "{source}");
+        assert!(rejected.stdout.is_empty(), "{source}");
+    }
+}
+
+#[test]
 fn lean_report_exposes_the_checked_loop_companion_and_rejects_omitted_obligations() {
     const REPORT: &str = "lean-report";
     const LOOP: &str = r#"const LIMIT: u64 = 258;
@@ -1683,10 +1836,18 @@ fn keep(x:bool)->bool ensures result==x {x}"#;
     let (totality, contracts) = rest.split_once(CONTRACTS_SECTION).unwrap();
     assert!(totality.lines().any(|row| row == LOOP_STATUS));
     assert!(contracts.trim().is_empty());
+    let length = emit_lean_format("pub fn size(s: Str) -> u64 { s.len() }", REPORT);
+    assert!(length.status.success());
+    let report = String::from_utf8(length.stdout).unwrap();
+    let (code, rest) = report.split_once(PROOF_SECTION).unwrap();
+    let (proof, _) = rest.split_once(OMITTED_SECTION).unwrap();
+    for module in [code, proof] {
+        assert!(module.contains("_root_.«String».«utf8ByteSize»"));
+    }
     for source in [
         PROOF,
         "pub fn bad() -> u64 { true }",
-        "pub fn bad(s: Str) -> u64 { s.len() }",
+        "pub fn bad(s: Str, lo: u64, hi: u64) -> u64 { s[lo..hi].len() }",
     ] {
         let output = emit_lean_format(source, REPORT);
         assert!(!output.status.success(), "{source}");

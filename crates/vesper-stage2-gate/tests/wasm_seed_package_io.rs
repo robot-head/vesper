@@ -1540,6 +1540,7 @@ pub fn main() -> u64 {
 #[test]
 fn nested_slice_loans_write_back_current_element_fields() {
     const STEM: &str = "nested-loan-writeback";
+    const UNCHANGED: u64 = 16;
     const DIRECT: &str = "patch(inout s[1].inner.left, inout s[1].inner.right)";
     const SOURCE: &str = r#"
 copy struct Pair { left: u64, right: u64 }
@@ -1562,8 +1563,14 @@ fn run() -> u64 eff [Fail[RuntimeError]] {
     if s[0].inner.left != 13 || s[0].inner.right != 14 || s[0].tag != 15 {
         return 2;
     }
-    if s[1].inner.left != 40 || s[1].inner.right != 2 || s[1].tag != 11 {
+    if s[1].tag != 11 {
         return 3;
+    }
+    if s[1].inner.left == 7 && s[1].inner.right == 9 {
+        return s[1].inner.left +% s[1].inner.right;
+    }
+    if s[1].inner.left != 40 || s[1].inner.right != 2 {
+        return 5;
     }
     s[1].inner.left +% s[1].inner.right
 }
@@ -1580,6 +1587,18 @@ pub fn main() -> u64 {
         // must preserve its sibling, the other element and the old copy.
         for (call, expected) in [
             (DIRECT, PROBE_OK),
+            (
+                "match s.try_get_mut(1) { Some(item) => patch(inout item.inner.left, inout item.inner.right), None => return 4, }",
+                PROBE_OK,
+            ),
+            (
+                "match s.try_get_mut(2) { Some(_) => return 4, None => {}, }",
+                UNCHANGED,
+            ),
+            (
+                "match s.try_get(1) { Some(item) => patch(inout item.inner.left, inout item.inner.right), None => return 4, }",
+                UNCHANGED,
+            ),
             (
                 "patch(inout s[0..2][1].inner.left, inout s[1].inner.right)",
                 PROBE_OK,
@@ -1605,6 +1624,7 @@ pub fn main() -> u64 {
             }
         }
         for alias in [
+            "match s.try_get_mut(1) { Some(item) => patch(inout item.inner.left, inout item.inner.left), None => return 4, }",
             "patch(inout s[1].inner.left, inout s[1].inner.left)",
             "patch(inout s[1..2][0..1][0].inner.left, inout s[1].inner.left)",
         ] {

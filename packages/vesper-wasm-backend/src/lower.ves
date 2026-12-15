@@ -273,6 +273,92 @@ copy struct NameSlot {
     cell: bool,
 }
 
+const SEQ_ARGUMENTS: u64 = 2;
+// Offsets from the value operand of Bind to the constructor arity and
+// its first subpattern. PATTERN_BIND_SYM is relative to that subpattern.
+const BIND_FIELDS: u64 = 6;
+const BIND_PATTERN: u64 = 8;
+
+fn argument_at(args_at: u64, arg_index: u64) -> u64 {
+    add(add(args_at, SEQ_ARGUMENTS), wrapping_mul(arg_index, CALL_ARG_WORDS))
+}
+
+fn direct_read(op: u64) -> bool {
+    op == SQ_GET || op == SQ_SLICE_GET || op == SQ_STR_BYTE_AT
+}
+
+fn optional_read(op: u64) -> bool {
+    op == SQ_TRY_GET || op == SQ_STR_TRY_BYTE_AT
+}
+
+fn view_read(op: u64, in ops: ChunkSeq[u64], args_at: u64) -> bool {
+    op == SQ_TRY_GET && u64_at(in ops, argument_at(args_at, 0)) == widen_u64(TyPass::Inout)
+}
+
+// The direct read and the successful inout try_get arm share this path.
+fn save_read(
+    inout code: Code,
+    inout entries: ChunkSeq[u64],
+    dest: u64,
+    base: u32,
+    index: u32,
+    stride: u64,
+    address: u32
+) {
+    code.save_element_addr(base, index, stride, address);
+    set64(inout entries, wrapping_u32(dest), encode_element(address, stride));
+}
+
+fn element_pattern(
+    in ops: ChunkSeq[u64],
+    operands: u64,
+    in entries: ChunkSeq[u64]
+) -> Option[(u32, u64)] {
+    let name_offset = add(BIND_PATTERN, PATTERN_BIND_SYM);
+    if operands >= ops.len() || ops.len() -% operands <= name_offset {
+        return None;
+    }
+    let vid = u64_at(in ops, operands);
+    let entry = u64_at(in entries, vid);
+    if entry != 0
+        && u64_at(in ops, inc(operands)) == Pat::Constructor
+        && u64_at(in ops, add(operands, BIND_FIELDS)) == 1
+        && u64_at(in ops, add(operands, BIND_PATTERN)) == Pat::Bind
+    {
+        return Some((n32(u64_at(in ops, add(operands, name_offset))), entry));
+    }
+    None
+}
+
+fn slot_of(in names: ChunkSeq[NameSlot], name: u32) -> u64 {
+    for i in 0..names.len() {
+        match names.try_get(i) {
+            Option::Some(s) => {
+                if s.name == name {
+                    return i;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    NONE64
+}
+
+fn bind_read(
+    inout table: ChunkSeq[u64],
+    in names: ChunkSeq[NameSlot],
+    in entries: ChunkSeq[u64],
+    in ops: ChunkSeq[u64],
+    operands: u64
+) {
+    if let Some((name, entry)) = element_pattern(in ops, operands, in entries) {
+        let slot = slot_of(in names, name);
+        if slot != NONE64 {
+            set64(inout table, wrapping_u32(slot), entry);
+        }
+    }
+}
+
 const CALL_SLOT_WORDS: u64 = 5;
 const FORWARD_SLOT: u64 = 0;
 const REUSE_SLOT: u64 = 1;
@@ -1998,17 +2084,7 @@ impl L {
     }
 
     fn slot_index(in self, name: u32) -> u64 {
-        for i in 0..self.cur_fn.names.len() {
-            match self.cur_fn.names.try_get(i) {
-                Option::Some(s) => {
-                    if s.name == name {
-                        return i;
-                    }
-                },
-                Option::None => {},
-            }
-        }
-        NONE64
+        slot_of(in self.cur_fn.names, name)
     }
 
     fn name_slot(in self, name: u32) -> NameSlot eff [Fail[WErr]] {
@@ -3843,22 +3919,13 @@ impl L {
             self.cur_fn.binding = dest_val;
             self.cur_fn.next_box = 0;
             self.bind(inc(operands), val, val_ty);
-            let elem_entry = if vid < self.cur_fn.elems.len() {
-                u64_at(in self.cur_fn.elems, vid)
-            } else {
-                0
-            };
-            if elem_entry != 0
-                && self.ctx.ir.word(inc(operands)) == Pat::Constructor
-                && self.ctx.ir.word(add(operands, 6)) == 1
-                && self.ctx.ir.word(add(operands, 8)) == Pat::Bind
-            {
-                let bind_name = n32(self.ctx.ir.word(add(operands, 11)));
-                let slot_pos = self.slot_index(bind_name);
-                if slot_pos != NONE64 {
-                    set64(inout self.cur_fn.elem_names, wrapping_u32(slot_pos), elem_entry);
-                }
-            }
+            bind_read(
+                inout self.cur_fn.elem_names,
+                in self.cur_fn.names,
+                in self.cur_fn.elems,
+                in self.ctx.ir.program.ops,
+                operands
+            );
             let dest = self.dest(dest_val);
             self.cur_fn.code.i64_const(0);
             self.cur_fn.code.set(dest);
@@ -6403,13 +6470,13 @@ impl L {
             return 5;
         }
         if self.ctx.names.spells(label, in "Get".as_bytes()) {
-            return 6;
+            return wrapping_u8(SQ_GET);
         }
         if self.ctx.names.spells(label, in "Set".as_bytes()) {
             return 7;
         }
         if self.ctx.names.spells(label, in "TryGet".as_bytes()) {
-            return 8;
+            return wrapping_u8(SQ_TRY_GET);
         }
         if self.ctx.names.spells(label, in "Last".as_bytes()) {
             return 9;
@@ -6445,7 +6512,7 @@ impl L {
             return 18;
         }
         if self.ctx.names.spells(label, in "SliceGet".as_bytes()) {
-            return 19;
+            return wrapping_u8(SQ_SLICE_GET);
         }
         if self.ctx.names.spells(label, in "SliceSet".as_bytes()) {
             return 20;
@@ -6469,10 +6536,10 @@ impl L {
             return 25;
         }
         if self.ctx.names.spells(label, in "Str(ByteAt)".as_bytes()) {
-            return 26;
+            return wrapping_u8(SQ_STR_BYTE_AT);
         }
         if self.ctx.names.spells(label, in "Str(TryByteAt)".as_bytes()) {
-            return 27;
+            return wrapping_u8(SQ_STR_TRY_BYTE_AT);
         }
         if self.ctx.names.spells(label, in "Str(AsStr)".as_bytes()) {
             return 28;
@@ -6568,7 +6635,7 @@ impl L {
 
     // The words of Seq argument `arg_index` at `ops[q0]`: its ops index.
     fn seq_arg(in self, args_at: u64, arg_index: u64) -> u64 {
-        add(add(args_at, 2), wrapping_mul(arg_index, 4))
+        argument_at(args_at, arg_index)
     }
 
     fn seq_val(in self, args_at: u64, arg_index: u64) -> u32 eff [Fail[WErr]] {
@@ -6986,14 +7053,21 @@ impl L {
             }
             self.option_into(dest, ty, val);
             self.cur_fn.code.op(OP_END);
-        } else if seq_op == SQ_GET || seq_op == SQ_SLICE_GET || seq_op == SQ_STR_BYTE_AT {
+        } else if direct_read(seq_op) {
             let index = self.seq_val(args_at, 1);
             self.check_index(index, n);
             let val = self.elem_load(base, index, stride);
             // An element view (`swap(inout s[i], ..)`) writes here.
             let addr = self.local();
-            self.cur_fn.code.save_element_addr(base, index, stride, addr);
-            set64(inout self.cur_fn.elems, wrapping_u32(dest_val), encode_element(addr, stride));
+            save_read(
+                inout self.cur_fn.code,
+                inout self.cur_fn.elems,
+                dest_val,
+                base,
+                index,
+                stride,
+                addr
+            );
             self.set_value(dest_val, val);
         } else if seq_op == SQ_SET || seq_op == SQ_SLICE_SET {
             let index = self.seq_val(args_at, 1);
@@ -7001,19 +7075,21 @@ impl L {
             self.check_index(index, n);
             self.elem_store(base, index, stride, val);
             self.unit_into(dest_val);
-        } else if seq_op == SQ_TRY_GET || seq_op == SQ_STR_TRY_BYTE_AT {
+        } else if optional_read(seq_op) {
             let index = self.seq_val(args_at, 1);
             let dest = self.dest(dest_val);
-            let view = seq_op == SQ_TRY_GET
-                && self.ctx.ir.word(self.seq_arg(args_at, 0)) == widen_u64(TyPass::Inout);
+            let view = view_read(seq_op, in self.ctx.ir.program.ops, args_at);
             let addr = if view { self.local() } else { 0 };
             self.index_guard(index, n, true);
             if view {
-                self.cur_fn.code.save_element_addr(base, index, stride, addr);
-                set64(
+                save_read(
+                    inout self.cur_fn.code,
                     inout self.cur_fn.elems,
-                    wrapping_u32(dest_val),
-                    encode_element(addr, stride)
+                    dest_val,
+                    base,
+                    index,
+                    stride,
+                    addr
                 );
             }
             let val = self.elem_load(base, index, stride);

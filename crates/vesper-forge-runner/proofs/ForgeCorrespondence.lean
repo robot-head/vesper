@@ -312,4 +312,228 @@ theorem packed_grants (enc : GrantEncoding x base a effect grants) (spare : Nat)
       simpa [Nat.toUInt64_eq] using Nat.mod_eq_of_lt (show i < 2^64 by omega)
     exact ⟨i.toUInt64, cast.symm ▸ lt, (encoded_match enc _ g (by rw [cast]; exact row)).mpr ok⟩
 
+-- Link fields of the host's expansion table and its missing-row sentinel.
+def chainCount : UInt64 := 6
+def parentField : UInt64 := 2
+def absentRow : UInt64 := 4294967295
+abbrev ChainResume := UInt64 → UInt64 → Words → Words → Unit × Words
+
+def chainBlock (resume : ChainResume) : ChainResume :=
+  let stop := «open_$block_chain_6» «open_$block_chain_2»
+  let advance := «open_$block_chain_7» («open_$block_chain_8» resume)
+  let branch := «open_$block_chain_5» stop advance
+  «open_$block_chain_1» («open_$block_chain_3» branch) («open_$block_chain_4» branch)
+
+-- Both the stop and advance paths traverse five blocks.
+abbrev chainStride : Nat := 5
+def halt (n e : UInt64) (c : Words) : Bool :=
+  e == absentRow || decide (n ≤ c.size.toUInt64)
+
+theorem chain_step (resume : ChainResume) (f : Nat) (n e : UInt64) (c x : Words) :
+    chainBlock resume n e c x =
+      (if halt n e c then ((), c) else resume n (expansion x e parentField) (c.push e) x) ∧
+    «$block_chain_1$fuel» (f + chainStride) n e c x =
+      (if halt n e c then some ((), c)
+       else «$block_chain_1$fuel» f n (expansion x e parentField) (c.push e) x) := by
+  by_cases endOfPath : e = absentRow <;> by_cases exhausted : n ≤ c.size.toUInt64 <;>
+    simp only [chainBlock, halt, «open_$block_chain_1», «open_$block_chain_2»,
+      «open_$block_chain_3», «open_$block_chain_4», «open_$block_chain_5», «open_$block_chain_6»,
+      «open_$block_chain_7», «open_$block_chain_8», Id.run, pure, «$block_chain_1$fuel»,
+      «$block_chain_2$fuel», «$block_chain_3$fuel», «$block_chain_4$fuel», «$block_chain_5$fuel»,
+      «$block_chain_6$fuel», «$block_chain_7$fuel», «$block_chain_8$fuel», parentField] <;>
+    simp_all [absentRow]
+
+def chainRun : Nat → ChainResume
+  | 0 => fun _ _ c _ => ((), c)
+  | k + 1 => chainBlock (chainRun k)
+
+def ancestors (x : Words) : Nat → UInt64 → List UInt64
+  | 0, _ => []
+  | k + 1, e =>
+    if e = absentRow then [] else e :: ancestors x k (expansion x e parentField)
+
+theorem chain_loop (rounds spare : Nat) (n e : UInt64) (c x : Words)
+    (room : c.size + rounds = n.toNat) :
+    chainRun rounds n e c x = ((), c ++ (ancestors x rounds e).toArray) ∧
+    «$block_chain_1$fuel» (spare + chainStride * (rounds + 1)) n e c x =
+      some (chainRun rounds n e c x) := by
+  induction rounds generalizing e c with
+  | zero =>
+    have full : n ≤ c.size.toUInt64 := by
+      rw [UInt64.le_iff_toNat_le, Nat.toUInt64_eq, UInt64.toNat_ofNat',
+        Nat.mod_eq_of_lt (by have := UInt64.toNat_lt n; omega)]
+      omega
+    rw [Nat.mul_one, (chain_step (chainRun 0) spare n e c x).2]
+    simp [chainRun, ancestors, halt, full]
+  | succ k ih =>
+    have remaining : ¬ n ≤ c.size.toUInt64 := by
+      rw [UInt64.le_iff_toNat_le, Nat.toUInt64_eq, UInt64.toNat_ofNat',
+        Nat.mod_eq_of_lt (by have := UInt64.toNat_lt n; omega)]
+      omega
+    rw [Nat.mul_succ, ← Nat.add_assoc, chainRun]
+    obtain ⟨unroll, emitted⟩ := chain_step (chainRun k) (spare + chainStride * (k + 1)) n e c x
+    rw [unroll, emitted]
+    by_cases stop : e = absentRow
+    · simp [halt, stop, ancestors]
+    · have next := ih (expansion x e parentField) (c.push e) (by simp; omega)
+      simp [halt, stop, remaining, ancestors, next.1, next.2]
+
+def ancestorChain (x : Words) (e : UInt64) (scratch : Words) : Unit × Words :=
+  open_chain («open_$block_chain_0» (chainRun (wd x chainCount).toNat)) x e scratch
+
+abbrev chainEntryCost : Nat := 2
+
+def ancestorFuel (x : Words) : Nat :=
+  chainStride * ((wd x chainCount).toNat + 1) + chainEntryCost
+
+theorem emitted_chain (spare : Nat) (x : Words) (e : UInt64) (scratch : Words) :
+    «chain$fuel» (spare + ancestorFuel x) x e scratch = some (ancestorChain x e scratch) ∧
+    (ancestorChain x e scratch).2.toList = ancestors x (wd x chainCount).toNat e := by
+  obtain ⟨run, fuel⟩ := chain_loop (wd x chainCount).toNat spare (wd x chainCount) e #[] x (by simp)
+  constructor
+  · unfold ancestorFuel
+    rw [← Nat.add_assoc]
+    exact fuel
+  · change (chainRun (wd x chainCount).toNat (wd x chainCount) e #[] x).2.toList = _
+    simp [run]
+
+-- The expansion table contains a count, an offset and three words per
+-- expansion. The layout is stated independently of the emitted arithmetic.
+def chainBase : UInt64 := 7
+def policyField : UInt64 := 0
+def ceilingField : UInt64 := 1
+abbrev rowWidth : Nat := 3
+
+structure ExpansionRow where
+  policy : UInt64
+  ceiling : UInt64
+  parent : UInt64
+
+inductive Column where
+  | policy
+  | ceiling
+  | parent
+
+def Column.offset : Column → UInt64
+  | .policy => policyField
+  | .ceiling => ceilingField
+  | .parent => parentField
+
+def Column.read : Column → ExpansionRow → UInt64
+  | .policy => ExpansionRow.policy
+  | .ceiling => ExpansionRow.ceiling
+  | .parent => ExpansionRow.parent
+
+structure ExpansionTable (data : Words) (rows : Array ExpansionRow) : Prop where
+  fits : data.size ≤ 2 ^ 64
+  count : data[chainCount.toNat]? = some rows.size.toUInt64
+  table : ∃ start : UInt64, data[chainBase.toNat]? = some start ∧
+    start.toNat + rows.size * rowWidth ≤ data.size ∧
+    ∀ i row, rows[i]? = some row → ∀ field : Column,
+      data[start.toNat + i * rowWidth + field.offset.toNat]? = some (field.read row)
+
+variable {rows : Array ExpansionRow} {id : UInt64} {row : ExpansionRow}
+
+theorem expansion_size (tab : ExpansionTable x rows) : (wd x chainCount).toNat = rows.size := by
+  obtain ⟨start, _, last, _⟩ := tab.table
+  have fits := tab.fits
+  unfold rowWidth at last
+  rw [word_present tab.count]
+  simpa [Nat.toUInt64_eq] using Nat.mod_eq_of_lt (show rows.size < 2^64 by omega)
+
+theorem expansion_field (tab : ExpansionTable x rows) (present : rows[id.toNat]? = some row)
+    (field : Column) : expansion x id field.offset = field.read row := by
+  obtain ⟨start, head, last, read⟩ := tab.table
+  have within := (Array.getElem?_eq_some_iff.mp present).choose
+  have fits := tab.fits
+  have fieldBound : field.offset.toNat < rowWidth := by cases field <;> decide
+  unfold rowWidth at last fieldBound
+  change wd x (wd x chainBase + id * 3 + field.offset) = _
+  rw [word_present head]
+  apply word_present
+  rw [UInt64.toNat_add, UInt64.toNat_add, UInt64.toNat_mul, show (3:UInt64).toNat = 3 from rfl,
+      Nat.mod_eq_of_lt (show id.toNat * 3 < 2^64 by omega),
+      Nat.mod_eq_of_lt (show start.toNat + id.toNat * 3 < 2^64 by omega),
+      Nat.mod_eq_of_lt (by omega)]
+  exact read _ _ present field
+
+inductive ParentPath (rows : Array ExpansionRow) : UInt64 → List UInt64 → Prop where
+  | stop : ParentPath rows absentRow []
+  | link {id row tail} (real : id ≠ absentRow) (record : rows[id.toNat]? = some row)
+      (rest : ParentPath rows row.parent tail) : ParentPath rows id (id :: tail)
+
+theorem recorded_path (tab : ExpansionTable x rows) {path : List UInt64}
+    (links : ParentPath rows id path) (room : path.length ≤ rows.size) (scratch : Words) :
+    (ancestorChain x id scratch).2.toList = path := by
+  rw [(emitted_chain 0 x id scratch).2, expansion_size tab]
+  generalize rows.size = count at room ⊢
+  induction links generalizing count with
+  | stop => cases count <;> simp [ancestors]
+  | link real record rest ih =>
+    cases count with
+    | zero => simp at room
+    | succ n =>
+      have next := expansion_field tab record .parent
+      simp only [Column.offset, Column.read] at next
+      rw [ancestors, ite_eq_right real, next, ih n (by simpa using room)]
+
+-- The two directories are separate. An expansion indexes one row in
+-- each, and the row contains the offset of the corresponding grant run.
+inductive Directory where
+  | macroPolicy
+  | callerCeiling
+
+def Directory.field : Directory → Column
+  | .macroPolicy => .policy
+  | .callerCeiling => .ceiling
+
+def Directory.header : Directory → UInt64
+  | .macroPolicy => 3
+  | .callerCeiling => 5
+
+abbrev Grants := Array (UInt64 × UInt64)
+
+def selectedRun (x : Words) (d : Directory) (id : UInt64) : UInt64 :=
+  Vesper.grants x d.header (expansion x id d.field.offset)
+
+def Located (x : Words) (rows : Array ExpansionRow) (id a effect : UInt64)
+    (d : Directory) (entries : Grants) : Prop :=
+  ∃ row start base, id ≠ absentRow ∧ rows[id.toNat]? = some row ∧ d.field.read row ≠ absentRow ∧
+    x[d.header.toNat]? = some (start : UInt64) ∧
+    x[start.toNat + (d.field.read row).toNat]? = some base ∧
+    GrantEncoding x base a effect entries
+
+theorem selected_table (tab : ExpansionTable x rows) {d : Directory} {entries : Grants}
+    (located : Located x rows id a effect d entries) :
+    GrantEncoding x (selectedRun x d id) a effect entries := by
+  obtain ⟨r, start, base, _, record, _, header, offset, enc⟩ := located
+  unfold selectedRun
+  rw [expansion_field tab record d.field]
+  change GrantEncoding x (wd x (wd x d.header + d.field.read r)) a effect entries
+  rw [word_present header]
+  have fits := tab.fits
+  have lt := (Array.getElem?_eq_some_iff.mp offset).choose
+  have address : (start + d.field.read r).toNat = start.toNat + (d.field.read r).toNat := by
+    rw [UInt64.toNat_add, Nat.mod_eq_of_lt (by omega)]
+  rw [← address] at offset
+  rw [word_present offset]
+  exact enc
+
+def matchesAuthority (entries : Grants) (a effect : UInt64) : Prop :=
+  (exactGrant, a) ∈ entries ∨ (anyArguments, effect) ∈ entries
+
+theorem chain_grants (tab : ExpansionTable x rows) {path : List UInt64}
+    (links : ParentPath rows id path) (room : path.length ≤ rows.size)
+    (scratch : Words) (spare : Nat) (policies : UInt64 → Grants) (ceiling : Grants)
+    (macroRuns : ∀ p ∈ path, Located x rows p a effect .macroPolicy (policies p))
+    (callerRun : Located x rows id a effect .callerCeiling ceiling) :
+    let check := fun base => «permitted$fuel» (spare + grantFuel x base) x base a = some true
+    ((∀ p ∈ (ancestorChain x id scratch).2.toList, check (selectedRun x .macroPolicy p)) ∧
+      check (selectedRun x .callerCeiling id)) ↔
+    ((∀ p ∈ path, matchesAuthority (policies p) a effect) ∧ matchesAuthority ceiling a effect) := by
+  dsimp only
+  rw [recorded_path tab links room, packed_grants (selected_table tab callerRun)]
+  exact and_congr (forall_congr' fun p => forall_congr' fun member =>
+    packed_grants (selected_table tab (macroRuns p member)) spare) Iff.rfl
+
 end Vesper.ForgeCorrespondence

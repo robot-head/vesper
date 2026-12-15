@@ -2,6 +2,39 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 mutable interner and UTF-8 extraction (#7802)
+
+**Owner review requested** for the string extraction description, evidence
+matrix, review status and validation entries.
+
+The optimizer proposals at `be8b1d71a` passed the 21 guest tests and
+nine CLI controls. The cache suite passed ten tests, the typed suites
+passed 28 and the authority suite passed 15. The draft rendered to 321
+pages and passed QPDF. The second native compiler build was still
+running after the older one exited on SIGKILL during object generation.
+
+The mutable lookup checks use the production initializer, insertion
+and growth bodies. The 34 new claims replayed in isolation over 6,943
+declarations. All dependencies were present, without macro markers and
+with only `propext`, `Classical.choice` and `Quot.sound`. Ten altered
+control-flow or report cases were rejected. The histories are bounded
+by representable identifiers and byte offsets. This proof assumes
+successful allocation and does not establish parser provenance.
+
+A separate insertion trace included collisions, repeated names, the empty
+string, multibyte UTF-8, overlapping prefixes, growth and the final
+operator lookup. Stage 2 Wasm, the emitted executable Lean and the
+500-fuel companion returned 12770997732759272746. The scalar-boundary
+and resize probes returned 17051505540345259097 and 5650440230.
+The extractor declines string slicing in a loop where a byte-array
+slice would omit the UTF-8 boundary check.
+
+```text
+cargo +1.100.0 test --locked -p vesper-cli-tests --test verify_extract_cli -- lean_models_utf8_and_sequence_mutation string_bytes_only_converts_the_resolved_read_only_method
+cargo +1.100.0 test --locked -p vesper-stage2-gate --test cli_front -- cli_front_answers_as_recorded --exact
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
+```
+
 ## Chapter 1 optimizer proposals (#7802)
 
 **Owner review requested** for the evidence matrix, tracker and validation record.
@@ -60,6 +93,14 @@ aspect manuscript test
 aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
 ```
+
+## Chapter 1 Forge parent traversal (#7802)
+
+**Owner review requested** for the expansion table, evidence matrix, gap 15 and this record.
+
+The isolated Aspect extraction checked the optimized and unoptimized code and reports, including the parent loop and both directory lookups. It rejected a changed parent edge. The two Stage 2 builds emitted identical Lean (SHA-256 `efb5b79a5041ac7e5d244b666be4f4af417f93b2e150b20cf2ff76533a3cec4d`). Kernel replay checked 831 constants across 23 theorems, without macro markers and with only `propext`, `Classical.choice` and `Quot.sound`. All 16 authority integration tests passed against the compiled Forge object, including a three-level quotation that distinguishes a middle macro denial from a caller denial.
+
+Use the grant scan commands below. `chain_grants` assumes the host encodes complete paths and present grant tables. It composes the extracted checks. It does not prove graph completeness, execution of every check by the enclosing routine or construction of the host tables.
 
 ## Chapter 1 Forge grant scan (#7802)
 
@@ -325,6 +366,23 @@ The 12 probes across the two memory widths preserved the previous
 Wasm or diagnostics byte for byte. The three independent and snapshot
 cases returned 42, handled bounds failures returned zero and both alias
 violations produced E0301. Reversing the local reads broke `save_sequence`.
+
+**Owner review required for the dispatch and binding evidence.** The
+standalone Stage 2 CLI produced identical optimized and unoptimized
+output and reports for the combined decoder, slot search, recorder,
+binder and encoder. The changed control-flow checks and all registered
+dependencies passed. Lean 4.35 replayed 98 claims over 1,687 declarations
+with no macro markers and only `propext`, `Classical.choice` and
+`Quot.sound`. The proof starts with a decoded operation for the
+selection tests. It composes the actual recorder and binder on a
+complete unary binding with a matching name. Proving the enclosing
+call sites, operand provenance and stability of storage is still open.
+Standalone probes at both memory widths returned 42 for a mutable
+match, 16 for a missing element or a copied payload, and E0301 for a
+repeated field loan. The command below runs those cases in the guest
+suite. The checker accepts disjoint fields of one sequence in a call
+despite the broader refusal in “Disjoint element borrows”. This remains
+an owner-review question for gap 2.
 
 ```text
 env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- nested_slice_loans_write_back_current_element_fields
