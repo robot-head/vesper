@@ -123,7 +123,12 @@ trait results and erases the keys on drop.
    ALPN from its preferences. A server requesting a new key share
    returns to `AcceptClient` when the second ClientHello arrives. Repeat
    the ticket lookup and negotiation then. At `VerifyServer` call
-   `channel_verify` with a trusted root and Unix time.
+   `channel_verify` with a trusted root and Unix time in seconds. For
+   multiple roots or revocation checks, use `channel_verify_with_store`
+   with a store created by `binding::trust_store_new(require_crls)`.
+   Load trusted DER via `trust_store_anchor` and `trust_store_crl`, checking
+   each result. With revocation enabled every non-root certificate needs
+   one current signed issuer CRL. Discard the handshake on failure.
 3. At `AttachApplication` on the client or `ChannelDone` on the server, call
    `ScheduledTransport::from_channel` with the TLS state, channel, exact
    local parameter bytes, `EndpointConfig` and monotonic time in nanoseconds.
@@ -245,6 +250,8 @@ and ask the server cache for `binding::channel_identity`. Pass the matching
 ticket to `resume_server`. On a cache miss or a false return, use normal
 certificate negotiation. Treat an error as terminal. The scheduler
 disables early data. Each successful resume consumes the stored ticket.
+Resumed sessions use the original authentication, so discard cached
+tickets on changes to roots, CRLs or server verification policy.
 
 Applications already managing the handshake packet transport can use
 `VesperTransport::attach` directly. The tests in `tests/support/endpoint.rs`
