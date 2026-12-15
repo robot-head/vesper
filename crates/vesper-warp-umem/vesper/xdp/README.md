@@ -4,8 +4,23 @@
 `xdp_open` with an interface name and queue number. A successful
 linear `Socket` owns the fd, UMEM and four mappings. The driver attempts
 zero-copy first and records the selected mode in `zero_copy`. It uses
-64 aligned 4096-byte frames. The caller supplies an XDP redirect program
-and registers the fd in its socket map.
+64 aligned 4096-byte frames by default. The caller supplies an XDP
+redirect program and registers the fd in its socket map.
+
+For a different geometry, pass a `UmemConfig` to
+`xdp_open_configured(in interface, queue, config)` or
+`xdp_replay_configured(config)`. Start with `xdp_defaults()` and check
+`xdp_valid(config)` before opening. The shared UMEM validator bounds
+each ring to a power of two and requires the fill ring to cover every
+frame. The frame count itself can be any value from 1 through 1,048,576.
+The mapped transport supports 2048- and 4096-byte aligned chunks.
+TX starts at the configured headroom. RX replay reserves another 256
+bytes for Linux XDP headroom. Live registration and binding remain
+subject to kernel resource limits and the device's capabilities.
+
+The socket builds a free stack and a state table at setup. Reserving
+and recycling a frame take constant time. Counting frames, looking up a
+lease and retiring an owner scan the table.
 
 - Reserve receive frames with `xdp_fill`. Leave some free for transmission.
 - Pass a local address to `xdp_read`. It fills the peer address and datagram
@@ -26,7 +41,7 @@ and registers the fd in its socket map.
   frame awaiting completion. The `held` count covers completed frames
   still awaiting retirement. The `rx` count includes the fill ring and
   unread RX descriptors. Check that `free + rx + tx + held` equals
-  `ENTRIES`. The separate `leased` count spans both `tx` and `held`.
+  `config.frame_count`. The separate `leased` count spans both `tx` and `held`.
 - Remove the redirect entry and consume the socket with `xdp_close`.
 
 Each address is six MAC octets, two network-order UDP port octets and
@@ -65,7 +80,10 @@ The executable first encodes an AF_XDP descriptor into a page, copies
 the bytes into an anonymous mapping, publishes the producer counter and
 reads it back before checking both descriptor words. It also rejects an
 overrun and replays address and datagram queue operations against anonymous
-mappings. Run `vesper test crates/vesper-warp-umem/vesper/xdp/codec` for
+mappings. A configured pair exercises frames across the 64-frame boundary,
+unequal chunk sizes and headroom, independent TX, completion and RX
+backpressure, automatic refill and both lease release orders.
+Run `vesper test crates/vesper-warp-umem/vesper/xdp/codec` for
 ring alignment, counter wrap, descriptor and datagram tests.
 
 The device probe uses loopback queue 0. It registers UMEM, maps the RX,
@@ -73,7 +91,7 @@ TX, fill and completion rings and attempts zero-copy binding with copy
 fallback. It attaches no XDP program and transmits no packets.
 
 In the unprivileged Linux test both compilers printed
-`AF_XDP descriptor replay passed`, then returned 77 because the socket
-was unavailable. Both codec tests passed in the evaluator. Exit 0
+`AF_XDP descriptor replay passed`, then returned 77. The live
+`socket(AF_XDP, ...)` call returned `EPERM` in each run. Exit 0
 requires a successful live bind, and 1 reports a replay or setup error.
 The replay cannot establish live queue behavior or throughput.
