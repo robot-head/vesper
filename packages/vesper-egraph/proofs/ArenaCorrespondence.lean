@@ -506,6 +506,36 @@ theorem installed_request {α : Type} (node : NodeAt) (len : LengthAt)
   exact ⟨callOk, tail, (word_exact ..).mp initial, (word_exact ..).mp capacity,
     (word_exact ..).mp payload, result⟩
 
+-- The source linear operation is extracted with its handler, including
+-- the exhaustion continuation. No assumptions about fitting or alignment.
+theorem dispatch_exact (r : ArenaRequest) :
+    let b := arena_candidate r
+    dispatch_arena r.cursor r.bytes r.limit r.alignment =
+      if check_arena_bump r b then some (b.address, b.next, b.work) else none := by
+  dsimp only
+  simp only [checks]
+  by_cases ha : r.alignment = 0
+  · simp [ha, dispatch_arena, Id.run, pure, bind]
+  have cancel (x y : UInt64) : x + y - x = y := by
+    rw [UInt64.add_comm, UInt64.add_sub_cancel]
+  by_cases hz : r.cursor % r.alignment = 0 <;>
+    simp [ha, hz, dispatch_arena, arena_candidate, Id.run, pure, bind,
+      UInt64.add_assoc, and_assoc] <;> split <;> simp_all
+
+theorem dispatched_bump (r : ArenaRequest) (b : ArenaBump)
+    (ok : check_arena_bump r b = true) :
+    dispatch_arena r.cursor r.bytes r.limit r.alignment = some (b.address, b.next, b.work) ∧
+      b.address.toNat % r.alignment.toNat = 0 ∧
+      b.work.toNat = b.next.toNat - r.cursor.toNat := by
+  obtain ⟨ha, _, _, addr, next, cost, _, _, _⟩ := (checks r b).mp ok
+  have valid := (check_exact r b).mp ok
+  have accepted : check_arena_bump r (arena_candidate r) = true :=
+    (candidate_exact r).mpr ⟨ha, by
+      obtain ⟨_, _, _, had, hn, _, bound⟩ := valid
+      rwa [← had, ← hn]⟩
+  refine ⟨?_, (aligned r b ok).1, valid.2.2.2.2.2.1⟩
+  simp only [dispatch_exact, accepted, ite_true, addr, next, cost]
+
 -- A finite schedule may branch on every address returned so far. Its leaves
 -- can be arbitrary programs, including aborts and further handled requests.
 -- Only the selected path needs to fit. Compute the layout in Nat independently
@@ -657,6 +687,47 @@ def dispatchAll (cursor : Nat) : Schedule Program → Program
     .request (gap + a.bytes.toNat) fun old =>
       let address := old + gap
       dispatchAll (address + a.bytes.toNat) (next address)
+
+-- Fold the emitted handler over address-dependent calls. A failed
+-- operation leaves the cursor untouched and contributes no work.
+def runDynamic (s : Scope) (cursor : UInt64) : Schedule Program → Result
+  | .done body =>
+    viaPrelude (arena s.limit.toNat) body (finish (arena s.limit.toNat)) cursor.toNat
+  | .alloc a next =>
+    match dispatch_arena cursor a.bytes s.limit a.alignment with
+    | none => ⟨(.value s.limit.toNat, cursor.toNat), 0⟩
+    | some (address, state, work) =>
+      charge work.toNat (runDynamic s state (next address.toNat))
+
+theorem dynamic_sequence (s : Scope) (cursor : UInt64) (jobs : Schedule Program)
+    (positive : along (fun _ a => a.alignment ≠ 0) cursor.toNat jobs) :
+    runDynamic s cursor jobs =
+      viaPrelude (arena s.limit.toNat) (dispatchAll cursor.toNat jobs)
+        (finish (arena s.limit.toNat)) cursor.toNat := by
+  induction jobs generalizing cursor with
+  | done => rfl
+  | alloc a next ih =>
+    rw [along] at positive
+    obtain ⟨ha, more⟩ := positive
+    let r := s.request cursor a
+    let b := arena_candidate r
+    let k := fun address => dispatchAll (address + a.bytes.toNat) (next address)
+    have emitted := dispatch_exact r
+    change dispatch_arena cursor a.bytes s.limit a.alignment =
+      (if check_arena_bump r b then some (b.address, b.next, b.work) else none) at emitted
+    rw [runDynamic, emitted, dispatchAll]
+    cases ok : check_arena_bump r b with
+    | false =>
+      rw [emitted_cps]
+      exact (rejected_exhaustion r ha ok k).symm
+    | true =>
+      obtain ⟨had, hn, _⟩ := step_layout ok
+      rw [← had, ← hn] at more
+      have fold := ih b.address.toNat b.next more
+      have step := prelude_fusion r b ok k
+      dsimp only [k, r, Scope.request] at step
+      rw [← hn, ← fold] at step
+      exact step.symm
 
 theorem sequence_fusion {s : Scope} {cursor last : UInt64} {jobs : Schedule Program}
     {bs : List ArenaBump} {body : Program} (selected : Selected s cursor jobs bs last body) :
