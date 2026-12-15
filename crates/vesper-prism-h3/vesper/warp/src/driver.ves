@@ -11,8 +11,8 @@ use @vesper/prism-h3::{
     encoder_core_new, huff_new
 };
 use @vesper/prism-h3::core::{
-    FLUSH_STATUS_RESET, core_accept_uni, core_fail, core_flush_begin, core_flush_step,
-    core_open_local_push, core_uni_bytes, core_uni_closed
+    FLUSH_STATUS_RESET, FLUSH_STATUS_CLOSED, FLUSH_STATUS_UNKNOWN, core_accept_uni, core_fail,
+    core_flush_begin, core_flush_step, core_open_local_push, core_uni_bytes, core_uni_closed
 };
 use @vesper/prism-h3::client::{
     client_accept_bidi_finish, client_accept_bidi_need_sniff, client_can_read_stream,
@@ -27,7 +27,7 @@ use @vesper/prism-h3::server::{
 use @vesper/prism-h3::control::uni_contains;
 use @vesper/prism-h3::session::{
     wt_can_open, wt_can_write, wt_finish_prepare, wt_on_read_fin, wt_on_write_reset, wt_read_pre,
-    wt_register_opened, on_quic_datagram
+    wt_register_opened, wt_reset, wt_stop_sending, wt_session_of, on_quic_datagram
 };
 use @vesper/prism-h3::int::word;
 
@@ -398,6 +398,9 @@ pub fn warp_wt_write(
         let _ = wt_on_write_reset(inout c.sess, in c.pool, id, w.code);
         return Result::Err(SessionError::StreamReset(w.code));
     }
+    if w.status == FLUSH_STATUS_CLOSED || w.status == FLUSH_STATUS_UNKNOWN {
+        return Result::Err(SessionError::Connection);
+    }
     Result::Ok(WtTransfer { bytes: w.len, wire: w.used, fin: false })
 }
 
@@ -436,4 +439,40 @@ pub fn warp_wt_read(
             }
         },
     }
+}
+
+// Keep the session table, queued stream header and transport in sync.
+// The core translates the WebTransport application code into a QUIC code.
+pub fn warp_wt_reset(
+    inout d: Driver,
+    inout c: ConnCore,
+    id: u64,
+    code: u32
+) -> Result[Unit, SessionError] {
+    match wt_reset(inout c.sess, inout c.pool, inout c.r#out, inout c.cmd, id, code) {
+        Result::Err(e) => Result::Err(e),
+        Result::Ok(_) => {
+            commands(inout d.io, inout c);
+            Result::Ok(())
+        },
+    }
+}
+
+pub fn warp_wt_stop_sending(
+    inout d: Driver,
+    inout c: ConnCore,
+    id: u64,
+    code: u32
+) -> Result[Unit, SessionError] {
+    match wt_stop_sending(inout c.sess, inout c.pool, inout c.cmd, id, code) {
+        Result::Err(e) => Result::Err(e),
+        Result::Ok(_) => {
+            commands(inout d.io, inout c);
+            Result::Ok(())
+        },
+    }
+}
+
+pub fn warp_wt_session_of(in c: ConnCore, id: u64) -> Option[u64] {
+    wt_session_of(in c.sess, id)
 }

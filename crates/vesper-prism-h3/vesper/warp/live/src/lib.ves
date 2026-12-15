@@ -5,7 +5,10 @@ pub use self::scheduled::{open_replay, close_replay, scheduled};
 use self::service::echo;
 use @vesper/prism-router::RouteFault;
 use @vesper-test/prism-warp-peer::fixture::{params, config};
-use @vesper/prism-h3::{ClientCore, ServerCore, client_core_new, server_core_new};
+use @vesper/prism-h3::{
+    ClientCore, ServerCore, SessionError, client_core_new, server_core_new,
+    client_core_close_session, h3_code_webtransport
+};
 use @vesper/prism-h3-warp::driver::Driver;
 use @vesper/prism-h3-warp::streams::WarpError;
 use @vesper/prism-h3-warp::events::EventKind;
@@ -13,7 +16,9 @@ use @vesper/prism-h3-warp::protected::PacketIo;
 use @vesper/prism-h3-warp::{
     driver_attach_params, packet_io_pending, packet_confirm, packet_timeout, packet_io_new,
     packet_idle, packet_client_poll, packet_server_poll, packet_receive, packet_datagram,
-    warp_request, warp_accept_session, warp_events, headers_new, event_bytes, next_event
+    warp_request, warp_accept_session, warp_events, headers_new, event_bytes, next_event,
+    packet_wt_write, warp_wt_open, warp_wt_read, warp_wt_reset, warp_wt_stop_sending,
+    warp_wt_session_of
 };
 use @vesper/warp-udp::{
     BoundSocket, UdpPeer, udp_bind, udp_close, udp_descriptor, udp_peer, udp_send_to,
@@ -356,7 +361,107 @@ fn flush(
     Fail::raise(LinkError::PollLimit);
 }
 
+// Exercise each half of a bidirectional WebTransport stream and check
+// the two distinct application codes on the protected return path.
+const STOP_CODE: u32 = 29;
+const RESET_CODE: u32 = 30;
+const STREAM_BYTES: Str = "webtransport";
+
+fn stream_signals(
+    inout a: Endpoint,
+    inout c: ClientCore,
+    inout b: Endpoint,
+    inout s: ServerCore,
+    inout clock: u64,
+    sid: u64
+) -> bool eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[LinkError]
+] {
+    let id = match warp_wt_open(inout a.driver, inout c.conn, sid, true) {
+        Result::Ok(stream) => stream,
+        Result::Err(_) => return false,
+    };
+    flush(inout a, inout c, inout b, inout s, inout clock);
+    if packet_wt_write(inout a.io, inout a.driver, inout c.conn, id, in STREAM_BYTES.as_bytes())
+        != Result::Ok(STREAM_BYTES.len())
+    {
+        return false;
+    }
+    flush(inout a, inout c, inout b, inout s, inout clock);
+    let mut events = warp_events(inout s.conn);
+    loop {
+        let event = next_event(inout events);
+        if event.kind == EventKind::NoEvent {
+            return false;
+        }
+        if event.kind == EventKind::SessionStream {
+            if !event.bidi || event.stream_id != id || event.id != sid {
+                return false;
+            }
+            break;
+        }
+    }
+    if warp_wt_session_of(in s.conn, id) != Option::Some(sid) {
+        return false;
+    }
+    let mut data = zeros(MTU);
+    match warp_wt_read(inout b.driver, inout s.conn, id, inout data.as_slice_mut()) {
+        Result::Ok(read) => {
+            if read.fin || !data[0..read.bytes].eq(in STREAM_BYTES.as_bytes()) {
+                return false;
+            }
+        },
+        Result::Err(_) => return false,
+    }
+    if warp_wt_stop_sending(inout b.driver, inout s.conn, id, STOP_CODE) != Result::Ok(())
+        || warp_wt_session_of(in s.conn, id) != Option::Some(sid)
+        || warp_wt_reset(inout b.driver, inout s.conn, id, RESET_CODE) != Result::Ok(())
+        || warp_wt_session_of(in s.conn, id) != Option::None
+        || warp_wt_reset(inout b.driver, inout s.conn, id, RESET_CODE)
+            != Result::Err(SessionError::UnknownStream)
+    {
+        return false;
+    }
+    flush(inout a, inout c, inout b, inout s, inout clock);
+    match warp_wt_read(inout a.driver, inout c.conn, id, inout data.as_slice_mut()) {
+        Result::Err(SessionError::StreamReset(code)) => {
+            if code != h3_code_webtransport(RESET_CODE) {
+                return false;
+            }
+        },
+        _ => return false,
+    }
+    match packet_wt_write(
+        inout a.io,
+        inout a.driver,
+        inout c.conn,
+        id,
+        in STREAM_BYTES.as_bytes()
+    ) {
+        Result::Err(SessionError::StreamReset(code)) =>
+            code == h3_code_webtransport(STOP_CODE)
+                && warp_wt_session_of(in c.conn, id) == Option::None,
+        _ => false,
+    }
+}
+
+const DATAGRAM_PROFILES: u64 = 2;
+const CAPSULE_PROFILE: u64 = 1;
+const SESSION_CODE: u32 = 173;
+const SESSION_REASON: Str = "finished";
+
 fn application(
+    capsule: bool,
     inout a: Endpoint,
     inout b: Endpoint,
     inout clock: u64,
@@ -377,7 +482,11 @@ fn application(
     Fail[RouteFault]
 ] {
     let mut c = client_core_new(config());
-    let mut s = server_core_new(config());
+    // Without the server H3_DATAGRAM setting the payload must travel
+    // on the CONNECT stream as a capsule.
+    let mut cfg = config();
+    cfg.settings.h3_datagram = !capsule;
+    let mut s = server_core_new(cfg);
     flush(inout a, inout c, inout b, inout s, inout clock);
     let headers = headers_new();
     let id = match warp_request(
@@ -456,10 +565,12 @@ fn application(
         Result::Ok(n) => n,
         Result::Err(_) => return false,
     };
-    if count == 0 {
+    if (count == 0) != capsule {
         return false;
     }
-    send(a.fd, inout b, clock, inout wire[0..count]);
+    if count != 0 {
+        send(a.fd, inout b, clock, inout wire[0..count]);
+    }
     flush(inout a, inout c, inout b, inout s, inout clock);
     let mut events = warp_events(inout s.conn);
     loop {
@@ -469,7 +580,37 @@ fn application(
         }
         if event.kind == EventKind::SessionDatagram {
             let payload = event_bytes(in events, event.body);
-            return event.id == sid && payload.as_slice().eq(in datagram);
+            if event.id != sid || !payload.as_slice().eq(in datagram) {
+                return false;
+            }
+            break;
+        }
+    }
+    if !stream_signals(inout a, inout c, inout b, inout s, inout clock, sid) {
+        return false;
+    }
+    let mut invalid = ChunkSeq::new[u8]();
+    invalid.push(0xff);
+    if client_core_close_session(inout c, sid, SESSION_CODE, in invalid.as_slice())
+        != Result::Err(SessionError::BadReason)
+        || client_core_close_session(inout c, sid, SESSION_CODE, in SESSION_REASON.as_bytes())
+            != Result::Ok(())
+    {
+        return false;
+    }
+    flush(inout a, inout c, inout b, inout s, inout clock);
+    let mut closed = warp_events(inout s.conn);
+    loop {
+        let event = next_event(inout closed);
+        if event.kind == EventKind::NoEvent {
+            return false;
+        }
+        if event.kind == EventKind::SessionClosed {
+            let reason = event_bytes(in closed, event.body);
+            return event.id == sid
+                && event.code == widen_u64(SESSION_CODE)
+                && event.reset == Option::None
+                && reason.as_slice().eq(in SESSION_REASON.as_bytes());
         }
     }
 }
@@ -480,6 +621,7 @@ fn roundtrip(
     in original: Str,
     inout tickets: Cache,
     resumed: bool,
+    capsule: bool,
     client_fd: i32,
     server_fd: i32,
     in certificate: Slice[u8],
@@ -715,7 +857,7 @@ fn roundtrip(
         return false;
     }
     let mut left = Endpoint { registration: a.registration, fd: client_fd, keys, io, driver };
-    let ok = application(inout left, inout right, inout clock, in body, in datagram);
+    let ok = application(capsule, inout left, inout right, inout clock, in body, in datagram);
     if !resumed && ok {
         tickets
             .server = Option::Some(mux_issue_ticket(
@@ -796,27 +938,16 @@ pub fn live(
 ] {
     let client_fd = udp_descriptor(in client_socket);
     let server_fd = udp_descriptor(in server_socket);
-    let mut tickets = Cache { client: Option::None, server: Option::None };
-    roundtrip(
-        in CLIENT_ID,
-        in SERVER_ID,
-        in ORIGINAL_ID,
-        inout tickets,
-        false,
-        client_fd,
-        server_fd,
-        in certificate,
-        in key,
-        in root,
-        in body,
-        in datagram
-    )
-        && roundtrip(
-            in RESUMED_CLIENT_ID,
-            in RESUMED_SERVER_ID,
-            in RESUMED_ORIGINAL_ID,
+    for profile in 0..DATAGRAM_PROFILES {
+        let capsule = profile == CAPSULE_PROFILE;
+        let mut tickets = Cache { client: Option::None, server: Option::None };
+        if !roundtrip(
+            in CLIENT_ID,
+            in SERVER_ID,
+            in ORIGINAL_ID,
             inout tickets,
-            true,
+            false,
+            capsule,
             client_fd,
             server_fd,
             in certificate,
@@ -825,4 +956,24 @@ pub fn live(
             in body,
             in datagram
         )
+            || !roundtrip(
+                in RESUMED_CLIENT_ID,
+                in RESUMED_SERVER_ID,
+                in RESUMED_ORIGINAL_ID,
+                inout tickets,
+                true,
+                capsule,
+                client_fd,
+                server_fd,
+                in certificate,
+                in key,
+                in root,
+                in body,
+                in datagram
+            )
+        {
+            return false;
+        }
+    }
+    true
 }
