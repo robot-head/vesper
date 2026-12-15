@@ -22,13 +22,14 @@ use @vesper/flux-client::{
 };
 use @vesper/flux-wire::kafka_api::{
     req_fetch, req_init_producer, resp_code, req_find_coordinator, req_metadata, API_VERSIONS,
-    I32_MAX, P_CORRELATION, client_flexible_response, r32, req_api_versions, resp_api_versions,
-    resp_header, r16
+    req_offset_fetch, resp_offset_fetch, I32_MAX, P_CORRELATION, client_flexible_response, r32,
+    req_api_versions, resp_api_versions, resp_header, r16
 };
 
 const DISCOVERY_VERSION: i64 = 0;
 const METADATA_VERSION: i64 = 8;
 const COORDINATOR_VERSION: i64 = 2;
+const OFFSET_FETCH_VERSION: i64 = 7;
 const VERSION_WORDS: u64 = 3;
 const VERSION_MAX: u64 = 2;
 const READ_CHUNK: u64 = 4096;
@@ -1007,6 +1008,68 @@ pub fn channel_wait_leaders(
     }
 }
 
+fn broker_retry(
+    inout routes: Client,
+    error: KwErr,
+    start: u64,
+    budget: u64,
+    previous: u64
+) -> u64 eff [Ffi[FluxTcp], Fail[ChannelError]] {
+    let code = match error {
+        KwErr::BrokerCode { code, at: _, len: _ } => code,
+        _ => Fail::raise(ChannelError::ChannelWire { error })
+    };
+    let delay = client_retry(inout routes, false, code, now_ms() -% start >= budget, previous);
+    if delay == 0 {
+        Fail::raise(ChannelError::ChannelWire { error });
+    }
+    retry_pause(start, budget, delay);
+    delay
+}
+
+// OffsetFetch metadata spans refer to the successful reply. Do not expose
+// a transient error frame or stale offsets from an earlier attempt.
+pub fn channel_offset_fetch(
+    inout channel: Channel,
+    inout routes: Client,
+    in cid: Slice[u8],
+    in group: Slice[u8],
+    in topic: Slice[u8],
+    in partitions: Slice[i64],
+    max_response: u64,
+    retry_ms: u64,
+    inout response: ChunkSeq[u8]
+) -> ChunkSeq[i64] eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
+    let start = now_ms();
+    let mut delay: u64 = 0;
+    response.resize(0, 0);
+    loop {
+        let result: Result[ChunkSeq[i64], KwErr] = handle Fail[KwErr] in {
+            let request = req_offset_fetch(
+                OFFSET_FETCH_VERSION,
+                channel_next_id(in channel),
+                in cid,
+                in group,
+                in topic,
+                in partitions
+            );
+            let reply = channel_request(inout channel, in request.as_slice(), max_response);
+            let offsets = resp_offset_fetch(in reply.as_slice());
+            response = reply;
+            offsets
+        } with {
+            return value => Result::Ok(value),
+            raise(error, _) => Result::Err(error)
+        };
+        match result {
+            Result::Ok(offsets) => return offsets,
+            Result::Err(error) => {
+                delay = broker_retry(inout routes, error, start, retry_ms, delay);
+            }
+        }
+    }
+}
+
 pub fn channel_coordinator(
     inout channel: Channel,
     inout routes: Client,
@@ -1038,19 +1101,9 @@ pub fn channel_coordinator(
                 return node;
             },
             Result::Err(error) => {
-                match error {
-                    KwErr::BrokerCode { code, at: _, len: _ } => {
-                        let expired = now_ms() -% start >= retry_ms;
-                        delay = client_retry(inout routes, false, code, expired, delay);
-                        if delay == 0 {
-                            Fail::raise(ChannelError::ChannelWire { error });
-                        }
-                    },
-                    _ => Fail::raise(ChannelError::ChannelWire { error }),
-                }
+                delay = broker_retry(inout routes, error, start, retry_ms, delay);
             },
         }
-        retry_pause(start, retry_ms, delay);
     }
 }
 

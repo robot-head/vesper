@@ -166,6 +166,12 @@ fn connect(
 
 #[test]
 fn coordinator_retry_obeys_budget_and_publishes_only_success() {
+    const OFFSET_FETCH: i16 = 9;
+    const OFFSET_VERSION: i16 = 7;
+    const UNSTABLE: i16 = 88;
+    const PARTITION: i32 = 3;
+    const OFFSET: i64 = 91;
+    const METADATA: &[u8] = b"stable";
     const FIND_COORDINATOR: i16 = 10;
     const VERSION: i16 = 2;
     const LOADING: i16 = 14;
@@ -213,6 +219,47 @@ fn coordinator_retry_obeys_budget_and_publishes_only_success() {
             io.write_all(&reply).unwrap();
             io.flush().unwrap();
         }
+        for (id, code) in [(5_i32, UNSTABLE), (6, UNSTABLE), (7, 0)] {
+            let mut len = [0; PREFIX];
+            io.read_exact(&mut len).unwrap();
+            actual.resize(u32::from_be_bytes(len) as usize, 0);
+            io.read_exact(&mut actual).unwrap();
+            let mut expected = OFFSET_FETCH.to_be_bytes().to_vec();
+            expected.extend(OFFSET_VERSION.to_be_bytes());
+            expected.extend(id.to_be_bytes());
+            expected.extend((REPLAY_CLIENT.len() as i16).to_be_bytes());
+            expected.extend(REPLAY_CLIENT);
+            expected.push(0); // header tags
+            expected.push((KEY.len() + 1) as u8);
+            expected.extend(KEY);
+            expected.push(2); // compact array of one topic
+            expected.push((KEY.len() + 1) as u8);
+            expected.extend(KEY);
+            expected.push(2); // one partition
+            expected.extend(PARTITION.to_be_bytes());
+            expected.extend([0, 1, 0]); // tags, require stable offsets, tags
+            assert_eq!(actual, expected);
+
+            let mut reply = id.to_be_bytes().to_vec();
+            reply.push(0);
+            reply.extend(0_i32.to_be_bytes());
+            reply.push(2);
+            reply.push((KEY.len() + 1) as u8);
+            reply.extend(KEY);
+            reply.push(2);
+            reply.extend(PARTITION.to_be_bytes());
+            reply.extend(OFFSET.to_be_bytes());
+            reply.extend((-1_i32).to_be_bytes());
+            reply.push((METADATA.len() + 1) as u8);
+            reply.extend(METADATA);
+            reply.extend(code.to_be_bytes());
+            reply.extend([0, 0]); // partition and topic tags
+            reply.extend(0_i16.to_be_bytes());
+            reply.push(0);
+            io.write_all(&(reply.len() as i32).to_be_bytes()).unwrap();
+            io.write_all(&reply).unwrap();
+            io.flush().unwrap();
+        }
     });
     let mut session = connect(&endpoints, &peer.der, &peer.public).unwrap();
     let mut routes = channel::routes_new();
@@ -236,6 +283,34 @@ fn coordinator_retry_obeys_budget_and_publishes_only_success() {
     .unwrap();
     assert_eq!(found, i64::from(NODE));
     assert_eq!(channel::routes_candidates(&routes), [found]);
+    let mut response = vec![1, 2, 3];
+    assert!(matches!(
+        session.offset_fetch(&mut routes, REPLAY_CLIENT, KEY, KEY, &[PARTITION.into()], MAX_REPLY, 0, &mut response),
+        Err(ChannelError::ChannelWire {
+            error: channel::vesper__flux_2wire__KwErr::BrokerCode { code, .. }
+        }) if code == i64::from(UNSTABLE)
+    ));
+    assert!(response.is_empty());
+    let offsets = session
+        .offset_fetch(
+            &mut routes,
+            REPLAY_CLIENT,
+            KEY,
+            KEY,
+            &[PARTITION.into()],
+            MAX_REPLY,
+            TIMEOUT_MS as u64,
+            &mut response,
+        )
+        .unwrap();
+    let [partition, offset, start, len] = offsets.as_slice() else {
+        panic!("expected one offset")
+    };
+    assert_eq!((*partition, *offset), (PARTITION.into(), OFFSET));
+    assert_eq!(
+        &response[*start as usize..(*start + *len) as usize],
+        METADATA
+    );
     session.close();
     worker.join().unwrap();
 }

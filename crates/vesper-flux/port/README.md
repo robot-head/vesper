@@ -62,7 +62,10 @@ The last command requires Linux, a local JVM and `VESPER_KAFKA_HOME` pointing to
 The Vesper channel handles JoinGroup challenges, SyncGroup, heartbeat and
 leave on the coordinator connection. It also initializes the producer,
 registers partitions and offsets, sends prepared batches, commits group
-offsets and completes transactions. Keep the prepared bytes when retrying
+offsets and completes transactions. OffsetFetch uses the same bounded
+broker retry policy as coordinator discovery. The channel returns metadata
+spans into the successful response and clears stale bytes on failure.
+Keep the prepared bytes when retrying
 delivery so the partition sequence stays unchanged. The Rust test host
 chooses the coordinator connection, sequences the operations, supplies
 record timestamps and retries transient broker errors. The test kills the broker

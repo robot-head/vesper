@@ -28,7 +28,7 @@ const METADATA_VERSION: i64 = 8;
 const TRANSACTION_TIMEOUT_MS: i64 = 30_000;
 const TRANSACTION_COORDINATOR: i64 = 1;
 const GROUP_COORDINATOR: i64 = 0;
-const OFFSET_FETCH_VERSION: i64 = 7;
+
 const GROUP_SESSION_MS: i64 = 30_000;
 const GROUP_REBALANCE_MS: i64 = 30_000;
 const DISCOVERY_ID: i64 = 1;
@@ -490,40 +490,25 @@ impl Connection {
                     .end_transaction(&mut producer, commit, CLIENT_ID, MAX_FRAME as u64)
             });
             assert!(!producer.as_ref().active());
-            let deadline = Instant::now() + START_TIMEOUT;
-            loop {
-                let reply = self.call(|corr| {
-                    wire::kw_req_offset_fetch(
-                        OFFSET_FETCH_VERSION,
-                        corr,
-                        CLIENT_ID,
-                        topic,
-                        topic,
-                        &[PARTITION],
-                    )
-                });
-                match wire::kw_resp_offset_fetch(&reply) {
-                    Ok(offsets) if commit => {
-                        assert_eq!(&offsets[..2], &[PARTITION, first + 1]);
-                        break;
-                    }
-                    Ok(offsets) => {
-                        assert!(offsets.is_empty());
-                        break;
-                    }
-                    Err(wire::KwErr::Code { code, .. }) => {
-                        let delay = channel::routes_retry(
-                            routes,
-                            false,
-                            code,
-                            Instant::now() >= deadline,
-                            0,
-                        );
-                        assert!(delay > 0, "OffsetFetch code {code}");
-                        std::thread::sleep(Duration::from_millis(delay));
-                    }
-                    Err(error) => panic!("OffsetFetch {error:?}"),
-                }
+            let mut reply = Vec::new();
+            let offsets = self
+                .channel
+                .offset_fetch(
+                    routes,
+                    CLIENT_ID,
+                    topic,
+                    topic,
+                    &[PARTITION],
+                    MAX_FRAME as u64,
+                    START_TIMEOUT.as_millis() as u64,
+                    &mut reply,
+                )
+                .unwrap();
+            assert_eq!(offsets, wire::kw_resp_offset_fetch(&reply).unwrap());
+            if commit {
+                assert_eq!(&offsets[..2], &[PARTITION, first + 1]);
+            } else {
+                assert!(offsets.is_empty());
             }
         }
         self.channel
