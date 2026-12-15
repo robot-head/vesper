@@ -16,7 +16,9 @@ use @vesper/warp-tls::channel::{
     Channel, Progress, ChannelError, channel_new, channel_listen, channel_receive, channel_accept,
     channel_verify, channel_dispose
 };
-use @vesper/warp-tls::{RawPath, Responder, raw_new, raw_offer, raw_open};
+use @vesper/warp-tls::{
+    RawPath, Responder, raw_new, raw_offer, raw_open, raw_send, raw_timeout, raw_deadline
+};
 use @vesper/warp-tls::update::{OneRtt, install, close};
 use @vesper/warp-tls::ids::RouteError;
 use @vesper/warp-tls::recovery::RecoveryError;
@@ -31,19 +33,22 @@ use @vesper/prism-h3-endpoint::{
     endpoint_queue, endpoint_take, endpoint_dispose
 };
 use @vesper/prism-h3-linux::{
-    Pending, pending_new, prepare_handshake, prepare_packet, prepare_raw, flush_udp, flush_xdp,
-    poll_udp, poll_xdp
+    Pending, pending_new, prepare_handshake, prepare_packet, prepare_raw, prepare_raw_leased,
+    retire_raw, flush_udp, flush_xdp, poll_udp, poll_xdp
 };
 use @vesper/warp-udp::{DatagramError, BoundSocket, udp_descriptor, udp_local, udp_same_peer};
 use @vesper/warp-xdp::{
-    Socket, ENTRIES, xdp_fill, xdp_counts, xdp_complete, xdp_close, xdp_send, xdp_replay_socket
+    Socket, ENTRIES, xdp_fill, xdp_counts, xdp_complete, xdp_close, xdp_send, xdp_replay_socket,
+    xdp_retire_owner
 };
-use @vesper/warp-xdp::queue::replay_forward;
+use @vesper/warp-xdp::queue::{replay_forward, replay_leases};
 
 const CLIENT_V4: Str = "CLIENT\x11\x51\x7f\x00\x00\x01";
 const SERVER_V4: Str = "SERVER\x01\x7b\x7f\x00\x00\x01";
 const CLIENT_V6: Str = "CLIENT\x11\x51\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01";
 const SERVER_V6: Str = "SERVER\x01\x7b\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01";
+const RAW_CLIENT: u64 = 1;
+const RAW_SERVER: u64 = 2;
 const RAW_DATA: Str = "raw";
 const BACKLOG: Str = "busy";
 const CLOCK_START: u64 = 1;
@@ -258,13 +263,18 @@ fn drain(
 }
 
 struct Raw {
+    owner: u64,
     path: RawPath,
     keys: OneRtt
 }
 
 fn cleaned(in socket: Socket) -> bool {
     let frames = xdp_counts(in socket);
-    frames.free == 1 && frames.rx +% 1 == widen_u64(ENTRIES) && frames.tx == 0
+    frames.free == 1
+        && frames.rx +% 1 == widen_u64(ENTRIES)
+        && frames.tx == 0
+        && frames.held == 0
+        && frames.leased == 0
 }
 
 fn raw_transfer(
@@ -293,15 +303,21 @@ fn raw_transfer(
     Fail[DatagramError],
     Fail[LinkError]
 ] {
-    let first = prepare_raw(
-        inout a.pending,
-        inout from.path,
-        inout from.keys,
-        in dcid,
-        ORIGINAL_PATH,
-        now
-    );
+    let first = if a.replay {
+        prepare_raw_leased(
+            inout a.pending,
+            inout from.path,
+            inout from.keys,
+            in dcid,
+            from.owner,
+            ORIGINAL_PATH,
+            now
+        )
+    } else {
+        prepare_raw(inout a.pending, inout from.path, inout from.keys, in dcid, ORIGINAL_PATH, now)
+    };
     verified(first.len > 0);
+    let leased = a.pending.lease != Option::None;
     let pn = from.path.path.next_pn;
     let next = prepare_raw(
         inout a.pending,
@@ -318,11 +334,118 @@ fn raw_transfer(
         verified(
             submitted.tx == 1 && submitted.free == 0 && submitted.rx +% 1 == widen_u64(ENTRIES)
         );
-        verified(xdp_complete(inout tx) && !xdp_complete(inout tx));
-        verified(cleaned(in tx) && cleaned(in rx));
+        verified(submitted.leased == if leased { 1 } else { 0 });
+        verified(xdp_retire_owner(inout tx, to.owner) == 0);
+        // Complete client sends before ACK. For the server wait until
+        // the client has sent the ACK, exercising both release orders.
+        if from.owner == RAW_CLIENT {
+            verified(xdp_complete(inout tx) && !xdp_complete(inout tx));
+            if leased {
+                let held = xdp_counts(in tx);
+                verified(held.free == 0 && held.tx == 0 && held.held == 1 && held.leased == 1);
+                verified(
+                    !xdp_send(
+                        inout tx,
+                        in a.address.as_slice(),
+                        in b.address.as_slice(),
+                        in BACKLOG.as_bytes()
+                    )
+                );
+            } else {
+                verified(cleaned(in tx));
+            }
+        }
     }
     now = now +% STEP_NS;
     let _ = raw_open(inout to.path, inout to.keys, inout b.buffer[0..n], in dcid, now);
+    if a.replay {
+        let before = xdp_counts(in rx);
+        let retired = retire_raw(inout b.pending, in to.path, inout rx, to.owner);
+        verified(retired == before.leased);
+        verified(retire_raw(inout b.pending, in to.path, inout rx, to.owner) == 0);
+        if before.tx != 0 {
+            let returning = xdp_counts(in rx);
+            verified(returning.tx == 1 && returning.leased == 0 && returning.free == 0);
+            verified(xdp_complete(inout rx) && !xdp_complete(inout rx));
+        }
+        verified(cleaned(in rx));
+    }
+}
+
+// Drop the outbound data before it reaches recovery at the receiver.
+// Use a separate transmit buffer for the PTO probe so the original
+// completed frame stays parked while the path proves that packet lost.
+fn raw_loss(
+    inout sender: Raw,
+    inout receiver: Raw,
+    inout tx: Socket,
+    inout rx: Socket,
+    inout pending: Pending,
+    in local: Slice[u8],
+    in remote: Slice[u8],
+    inout wire: Slice[u8],
+    now_ns: u64
+) eff [
+    Ffi[Crypto],
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[LinkError]
+] {
+    verified(raw_offer(inout sender.path, 0, 0, false, in RAW_DATA.as_bytes()));
+    let first = prepare_raw_leased(
+        inout pending,
+        inout sender.path,
+        inout sender.keys,
+        in SERVER_ID.as_bytes(),
+        sender.owner,
+        ORIGINAL_PATH,
+        now_ns
+    );
+    verified(
+        first.len > 0 && flush_xdp(inout pending, ORIGINAL_PATH, inout tx, in local, in remote)
+    );
+    verified(replay_forward(in tx, in rx) && xdp_complete(inout tx));
+    let mut peer = zeros(remote.len());
+    verified(poll_xdp(inout rx, in remote, inout peer.as_slice_mut(), inout wire) == first.len);
+    verified(xdp_counts(in tx).held == 1);
+
+    let at = raw_deadline(in sender.path);
+    let timeout = raw_timeout(inout sender.path, inout sender.keys, at);
+    verified(timeout.packets != 0);
+    verified(retire_raw(inout pending, in sender.path, inout tx, sender.owner) == 0);
+    let n = raw_send(inout sender.path, inout sender.keys, in SERVER_ID.as_bytes(), at, inout wire);
+    let _ = raw_open(
+        inout receiver.path,
+        inout receiver.keys,
+        inout wire[0..n],
+        in SERVER_ID.as_bytes(),
+        at +% 1
+    );
+    let ack = raw_send(
+        inout receiver.path,
+        inout receiver.keys,
+        in CLIENT_ID.as_bytes(),
+        at +% 1,
+        inout wire
+    );
+    let _ = raw_open(
+        inout sender.path,
+        inout sender.keys,
+        inout wire[0..ack],
+        in CLIENT_ID.as_bytes(),
+        at +% STEP_NS
+    );
+    verified(sender.path.report.lost == 1);
+    verified(retire_raw(inout pending, in sender.path, inout tx, sender.owner) == 1);
+    verified(cleaned(in tx) && cleaned(in rx));
 }
 
 // Run a separate pair of established raw connections, with independent
@@ -352,6 +475,7 @@ fn raw_exchange(
     Fail[LinkError]
 ] {
     if a.replay {
+        verified(replay_leases());
         while xdp_complete(inout left) {}
         while xdp_complete(inout right) {}
         verified(cleaned(in left) && cleaned(in right));
@@ -361,6 +485,7 @@ fn raw_exchange(
     random(inout up.as_slice_mut());
     random(inout down.as_slice_mut());
     let mut sender = Raw {
+        owner: RAW_CLIENT,
         path: raw_new(
             Responder::Discard,
             MTU,
@@ -376,6 +501,7 @@ fn raw_exchange(
         keys: install(in up.as_slice(), in down.as_slice(), 1, RETIRE_NS)
     };
     let mut receiver = Raw {
+        owner: RAW_SERVER,
         path: raw_new(
             Responder::Echo,
             MTU,
@@ -432,10 +558,23 @@ fn raw_exchange(
             inout now
         );
     }
-    close(inout sender.keys);
-    close(inout receiver.keys);
     let sent = sender.path.report;
     let received = receiver.path.report;
+    if a.replay {
+        raw_loss(
+            inout sender,
+            inout receiver,
+            inout left,
+            inout right,
+            inout a.pending,
+            in a.address.as_slice(),
+            in b.address.as_slice(),
+            inout b.buffer.as_slice_mut(),
+            now
+        );
+    }
+    close(inout sender.keys);
+    close(inout receiver.keys);
     sent.parked == rounds
         && sent.acked == rounds
         && sent.ack_only == rounds

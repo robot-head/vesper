@@ -1,6 +1,9 @@
 // SPSC ring operations on a borrowed mmap. The socket owner decides
 // which UMEM chunks are free, and when a driver wakeup is required.
-use self::{Socket, REPLAY_FD, XdpRing, FRAME_SIZE, ENTRIES, ACQUIRE, RELEASE};
+use self::{
+    Lease, xdp_fill, xdp_submit, xdp_complete, xdp_counts, xdp_retire, xdp_retire_owner,
+    xdp_replay_socket, xdp_close, Socket, REPLAY_FD, XdpRing, FRAME_SIZE, ENTRIES, ACQUIRE, RELEASE
+};
 use @vesper/warp-xdp-codec::{
     ADDRESS_STRIDE, DESCRIPTOR_BYTES, LENGTH_OFFSET, ring_bytes, xdp_slot, xdp_transmit, xdp_receive
 };
@@ -302,4 +305,93 @@ pub fn replay_queue(in ring: XdpRing, in memory: XdpRing) -> bool eff [Ffi[XdpSy
         && equal(in peer.as_slice(), in TEST_LOCAL.as_bytes())
         && equal(in dst.as_slice(), in TEST_BODY.as_bytes())
         && completion(in ring, layout) == NONE
+}
+
+// Two connection incarnations use the same packet numbers. Keep TX
+// and recovery interests independent when a slot is reused.
+const FIRST_OWNER: u64 = 1;
+const SECOND_OWNER: u64 = 2;
+const NEW_OWNER: u64 = 3;
+const OWNERS: u64 = 2;
+
+fn enqueue(inout socket: Socket, owner: u64, pn: u64) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
+    xdp_submit(
+        inout socket,
+        in TEST_LOCAL.as_bytes(),
+        in TEST_REMOTE.as_bytes(),
+        in TEST_BODY.as_bytes(),
+        Option::Some(Lease { owner, pn })
+    )
+}
+
+fn exercise_leases(
+    inout source: Socket,
+    inout target: Socket
+) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
+    let capacity = widen_u64(ENTRIES);
+    let slots = capacity / OWNERS;
+    for i in 0..slots {
+        if !xdp_fill(inout target)
+            || !enqueue(inout source, FIRST_OWNER, i)
+            || enqueue(inout source, FIRST_OWNER, i)
+        {
+            return false;
+        }
+    }
+    for i in 0..slots {
+        if !enqueue(inout source, SECOND_OWNER, i) {
+            return false;
+        }
+    }
+    let full = xdp_counts(in source);
+    if full.free != 0
+        || full.tx != capacity
+        || full.leased != capacity
+        || enqueue(inout source, NEW_OWNER, 0)
+    {
+        return false;
+    }
+    for _ in 0..slots {
+        if !replay_forward(in source, in target) || !xdp_complete(inout source) {
+            return false;
+        }
+    }
+    let waiting = xdp_counts(in source);
+    let stale = Lease { owner: FIRST_OWNER, pn: 0 };
+    if waiting.held != slots
+        || waiting.tx != slots
+        || waiting.free != 0
+        || xdp_retire_owner(inout source, FIRST_OWNER) != slots
+        || xdp_retire_owner(inout source, FIRST_OWNER) != 0
+        || !enqueue(inout source, NEW_OWNER, 0)
+        || xdp_retire(inout source, stale)
+        || xdp_retire_owner(inout source, SECOND_OWNER) != slots
+    {
+        return false;
+    }
+    let remaining = xdp_counts(in source);
+    remaining.tx == slots +% 1
+        && remaining.free == slots -% 1
+        && remaining.held == 0
+        && remaining.leased == 1
+        && !xdp_complete(inout source)
+}
+
+pub fn replay_leases() -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
+    let mut source = match xdp_replay_socket() {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    let mut target = match xdp_replay_socket() {
+        Option::Some(s) => s,
+        Option::None => {
+            xdp_close(sink source);
+            return false;
+        },
+    };
+    let ok = exercise_leases(inout source, inout target);
+    // Exercise teardown with a mixture of held and outstanding frames.
+    xdp_close(sink source);
+    xdp_close(sink target);
+    ok
 }
