@@ -3089,6 +3089,28 @@ pub const START: i8 = 0 - 4;",
             42
         );
 
+        let imported = r#"
+use @vesper-test/vsys-handles::{Ty};
+use @vesper-test/vsys-handles::codes::{TyCode};
+fn main() -> u64 {
+    let ty = Ty { code: 5 };
+    if ty.code == TyCode::I128 && ty.code == @vesper-test/vsys-handles::codes::TyCode::I128 {
+        42
+    } else { 0 }
+}"#;
+        let (manifest, _) = support::packages::compiler_package_probe(
+            "imported-value-enum",
+            "@vesper-test/vsys-handles",
+            "tests/fixtures/vsys_handles",
+            "",
+        );
+        write_probe(&package, &manifest, imported);
+        let component = build_compiler_package_probe(&compiler, &dir).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
         use std::fmt::Write;
         let mut chain = String::new();
         let length = 1024;
