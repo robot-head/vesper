@@ -2,6 +2,18 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 direct resume jumps (#7802)
+
+**Owner review requested** for the matrix and review records. Item 10
+remains partial. The direct-site group in `aspect manuscript chapter-one`
+was replayed separately on the emitted SSA definitions with and without
+optimization. The focused check passed 48 controls, including predecessor
+lookup and count. The 19 added roots passed 62 dependency checks and
+kernel replay of 16,832 declarations with only `propext`, `Quot.sound`
+and `Classical.choice`. Allocation establishes the parameter pair and
+the jump establishes the single predecessor. The direct-site theorem
+uses a semantic reply handoff and allows no intervening instructions.
+
 ## Chapter 1 ready queue and dispatch (#7802)
 
 **Owner review requested** for the Typst evidence and both review records.
