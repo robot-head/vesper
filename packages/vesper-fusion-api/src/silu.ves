@@ -1,0 +1,74 @@
+// SiLU for the tensor graph: `v * sigmoid(v)` in the operation order of
+// `vesper_tensor::ops::silu`, `v * (1 / (1 + exp(-v)))`.
+//
+// `@vesper/tensor` takes `exp` from the platform libm through a foreign
+// library, which this package (capability ceiling `Fail`) cannot link, so the
+// exponential here is computed in Vesper: `exp(x) = 2^k * p(r)` with
+// `k = round(x / ln 2)`, `r = x - k ln 2` carried in two parts and `p` the
+// degree-7 Taylor polynomial on `|r| <= ln(2) / 2`. It is within 2 ulp of
+// the correctly rounded value (tests check a grid against binary64). The
+// fused and unfused evaluators both call it, so they agree bit for bit; the
+// bits can differ from the Rust crate's libm-backed `silu` in the last place.
+
+// `1 / ln 2`, and `ln 2` split into a short high part and a low part so that
+// `k * LN2_HI` is exact for the `k` that matter.
+const LOG2_E: f32 = 1.4426950216293335;
+const LN2_HI: f32 = 0.693359375;
+const LN2_LO: f32 = -0.00021219444;
+// Beyond these arguments the f32 result overflows to +Inf or is zero.
+const EXP_OVERFLOW: f32 = 88.72284;
+const EXP_UNDERFLOW: f32 = -103.97208;
+// The bits of +Inf, and the exponent bias and field position of an f32.
+const INFINITY_BITS: u32 = 2139095040;
+const EXPONENT_BIAS: i32 = 127;
+const EXPONENT_MIN: i32 = -126;
+const EXPONENT_UNIT: u32 = 8388608;
+
+// Taylor coefficients 1/n! of `exp`, highest first (n = 7 down to 2).
+const C7: f32 = 0.0001984127011383;
+const C6: f32 = 0.0013888889225200;
+const C5: f32 = 0.0083333337679505;
+const C4: f32 = 0.0416666679084301;
+const C3: f32 = 0.1666666716337204;
+const C2: f32 = 0.5;
+
+// `2^k` for `EXPONENT_MIN <= k <= EXPONENT_BIAS`.
+fn pow2(k: i32) -> f32 {
+    from_bits_f32(wrapping_mul(wrapping_u32(wrapping_add(k, EXPONENT_BIAS)), EXPONENT_UNIT))
+}
+
+pub fn expf(x: f32) -> f32 {
+    if !(x == x) {
+        return x;
+    }
+    if x > EXP_OVERFLOW {
+        return from_bits_f32(INFINITY_BITS);
+    }
+    if x < EXP_UNDERFLOW {
+        return 0.0;
+    }
+    let kf = round(x * LOG2_E);
+    let k = saturating_i32(kf);
+    let r = (x - kf * LN2_HI) - kf * LN2_LO;
+    let mut p: f32 = C7;
+    p = p * r + C6;
+    p = p * r + C5;
+    p = p * r + C4;
+    p = p * r + C3;
+    p = p * r + C2;
+    p = p * r + 1.0;
+    p = p * r + 1.0;
+    // 2^k may leave the normal range: apply it in two steps.
+    let first = if k > EXPONENT_BIAS {
+        EXPONENT_BIAS
+    } else if k < EXPONENT_MIN {
+        EXPONENT_MIN
+    } else {
+        k
+    };
+    p * pow2(first) * pow2(wrapping_sub(k, first))
+}
+
+pub fn silu(v: f32) -> f32 {
+    v * (1.0 / (1.0 + expf(-v)))
+}
