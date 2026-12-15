@@ -310,4 +310,167 @@ theorem typed_operand_source {codes : Array UInt64} {rows : Array TypeRow} {ok :
   exact ⟨operator, operand, first, second, third, op, expr, width, spelling,
     (row_raw_iff pref len ..).mp typed⟩
 
+/-- Execute exactly the given number of append operations, in source order. -/
+def appended (codes : Array UInt64) : Nat → Bool → Array TypeRow → Bool × Array TypeRow
+  | 0, valid, rows => (valid, rows)
+  | steps + 1, valid, rows =>
+      let next := append_type_row rows codes valid
+      appended codes steps next.1 next.2
+
+def finished (codes : Array UInt64) (s : Bool × Array TypeRow) : Bool × Array TypeRow :=
+  (type_rows_ready s.2 codes s.1, s.2)
+
+/-- For each complete triple the emitted CFG visits the test, body and
+increment blocks. Two final blocks test the bound and return the table. -/
+theorem table_loop_exact (m : Type → Type) [Monad m] [VesperDiverge m]
+    (codes : Array UInt64) (n : Nat) (i bound : UInt64) (remaining : i.toNat + n = bound.toNat)
+    (valid : Bool) (rows : Array TypeRow) (fuel : Nat) :
+    «$block_checked_type_rows_1$fuel» (m := m) fuel i bound rows valid codes =
+      if 3 * n + 2 ≤ fuel then pure (finished codes (appended codes n valid rows))
+      else VesperDiverge.diverge := by
+  induction n generalizing i valid rows fuel with
+  | zero =>
+    have eq : i = bound := by simpa [UInt64.toNat_inj] using remaining
+    subst i
+    match fuel with
+    | 0 => rfl
+    | 1 => simp [«$block_checked_type_rows_1$fuel», «$block_checked_type_rows_3$fuel»]
+    | f + 2 => simp [«$block_checked_type_rows_1$fuel», «$block_checked_type_rows_3$fuel»,
+        finished, appended]
+  | succ n ih =>
+    have lt : i < bound := by rw [UInt64.lt_iff_toNat_lt]; omega
+    match fuel with
+    | 0 => simp [«$block_checked_type_rows_1$fuel»]
+    | 1 => simp [«$block_checked_type_rows_1$fuel», «$block_checked_type_rows_2$fuel», lt]
+    | 2 =>
+      simp only [«$block_checked_type_rows_1$fuel», «$block_checked_type_rows_2$fuel»,
+        «$block_checked_type_rows_4$fuel», lt, decide_true, ↓reduceIte]
+      rw [ite_eq_right (by omega)]
+    | f + 3 =>
+      have next : (i + 1).toNat + n = bound.toNat := by
+        have upper := bound.toNat_lt
+        rw [UInt64.toNat_add, Nat.mod_eq_of_lt]
+        all_goals simp; omega
+      have check : 3 * (n + 1) + 2 ≤ f + 3 ↔ 3 * n + 2 ≤ f := by omega
+      simp only [«$block_checked_type_rows_1$fuel», «$block_checked_type_rows_2$fuel»,
+        «$block_checked_type_rows_4$fuel», lt, decide_true, ↓reduceIte, check, appended]
+      exact ih _ next _ _ _
+
+def rowCount (codes : Array UInt64) := (codes.size.toUInt64 / 3).toNat
+
+/-- The public function consumes one entry and one initialization block.
+The bound holds for every fuel value including zero and the last short run. -/
+theorem checked_type_rows_exact (m : Type → Type) [Monad m] [VesperDiverge m]
+    (codes : Array UInt64) (fuel : Nat) :
+    «checked_type_rows$fuel» (m := m) fuel codes =
+      if 3 * rowCount codes + 4 ≤ fuel
+      then pure (finished codes (appended codes (rowCount codes) true #[]))
+      else VesperDiverge.diverge := by
+  match fuel with
+  | 0 | 1 => simp [«checked_type_rows$fuel», «$block_checked_type_rows_0$fuel»]
+  | f + 2 =>
+    have eq : 3 * rowCount codes + 4 ≤ f + 2 ↔ 3 * rowCount codes + 2 ≤ f := by omega
+    simp only [eq]
+    exact table_loop_exact m codes (rowCount codes) 0 (codes.size.toUInt64 / 3)
+      (by simp [rowCount]) true #[] f
+
+private theorem append_last (codes : Array UInt64) (n : Nat) (valid : Bool) (rows : Array TypeRow) :
+    let s := appended codes n valid rows
+    appended codes (n + 1) valid rows = append_type_row s.2 codes s.1 := by
+  induction n generalizing valid rows with
+  | zero => rfl
+  | succ n ih =>
+    rw [appended]
+    exact ih _ _
+
+theorem table_build_exact (codes : Array UInt64) (valid : Bool) (rows : Array TypeRow) :
+    TableBuild codes valid rows ↔ appended codes rows.size true #[] = (valid, rows) := by
+  constructor
+  · intro build
+    induction build with
+    | begin => rfl
+    | next prior ih =>
+      have step (rs : Array TypeRow) (ok : Bool) :
+          (append_type_row rs codes ok).2.size = rs.size + 1 := by
+        rw [append_type_exact]
+        exact Array.size_push _
+      rw [step, append_last]
+      rw [ih]
+  · suffices ∀ n, appended codes n true #[] = (valid, rows) → TableBuild codes valid rows by
+      exact this _
+    intro n
+    induction n generalizing valid rows with
+    | zero =>
+      intro eq
+      simp [appended] at eq
+      rw [eq.1, eq.2]
+      exact .begin
+    | succ n ih =>
+      rw [append_last]
+      intro eq
+      have next := TableBuild.next (ih _ _ rfl)
+      rw [eq] at next
+      exact next
+
+theorem appended_size (codes : Array UInt64) (n : Nat) :
+    (appended codes n true #[]).2.size = n := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    rw [append_last]
+    rw [append_type_exact]
+    simpa using ih
+
+theorem counted_rows (codes : Array UInt64) (size : codes.size < 2^64) :
+    rowCount codes = codes.size / 3 := by
+  simp [rowCount, UInt64.toNat_div, Nat.mod_eq_of_lt size]
+
+/-- Every terminating traversal produces precisely one row per complete
+triple, even for a truncated, unsorted or out-of-range table. -/
+theorem checked_rows_count (codes : Array UInt64) (size : codes.size < 2^64) (fuel : Nat)
+    (accepted : Bool) (rows : Array TypeRow)
+    (run : «checked_type_rows$fuel» (m := Option) fuel codes = some (accepted, rows)) :
+    rows.size = codes.size / 3 := by
+  rw [checked_type_rows_exact] at run
+  split at run
+  · obtain ⟨_, eq⟩ := Prod.mk.inj (Option.some.inj run)
+    rw [← eq, appended_size, counted_rows codes size]
+  · contradiction
+
+/-- Finite coverage including the exact failure threshold. There is no
+assumed loop invariant, transition trace or readiness premise. -/
+theorem checked_rows_iff (codes : Array UInt64) (size : codes.size < 2^64)
+    (fuel : Nat) (rows : Array TypeRow) :
+    «checked_type_rows$fuel» (m := Option) fuel codes = some (true, rows) ↔
+    codes.size + 4 ≤ fuel ∧ Prefix codes rows ∧ codes.size = rows.size * 3 := by
+  rw [checked_type_rows_exact, counted_rows codes size]
+  constructor
+  · intro run
+    split at run
+    · rename_i enough
+      let s := appended codes (codes.size / 3) true #[]
+      have eq : finished codes s = (true, rows) := Option.some.inj run
+      have count : s.2.size = codes.size / 3 := appended_size codes _
+      have build : TableBuild codes s.1 s.2 :=
+        (table_build_exact ..).mpr (by rw [count])
+      obtain ⟨ready, out⟩ := Prod.mk.inj eq
+      obtain ⟨pref, len⟩ := complete_table size build ready
+      rw [← out]
+      exact ⟨by omega, pref, len⟩
+    · contradiction
+  · rintro ⟨enough, pref, len⟩
+    have count : codes.size / 3 = rows.size := by omega
+    obtain ⟨ok, build, ready⟩ := (table_ready_iff size).mpr ⟨pref, len⟩
+    rw [ite_eq_left (by omega), count, (table_build_exact ..).mp build]
+    simp [finished, ready]
+
+theorem checked_lookup_iff (codes : Array UInt64) (size : codes.size < 2^64)
+    (fuel : Nat) (rows : Array TypeRow)
+    (run : «checked_type_rows$fuel» (m := Option) fuel codes = some (true, rows))
+    (s e : UInt32) (v : UInt8) (tag : v ≠ 0) :
+    type_code rows s e = v ↔ RawSpan codes s e v := by
+  obtain ⟨ok, build, ready⟩ :=
+    (table_ready_iff size).mpr ((checked_rows_iff codes size fuel rows).mp run).2
+  exact type_code_source size build ready s e v tag
+
 end Vesper.ArenaCorrespondence

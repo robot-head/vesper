@@ -2,6 +2,69 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 published reads, nested views and type-table loop (#7802)
+
+**Owner review requested** for §1 and the evidence and status records.
+The Bazel build produced CLI SHA-256
+`9b69267323db13778aa545cb66dff064230696cadae890bbdb4357dbe8f5d39d`.
+Use the environment described below, with the same linked cleanup setup.
+
+```text
+env TMPDIR=D WASMTIME_BIN=WASMTIME bazel build //:cli_wasm //:vesper-port-builder.wasm
+env TMPDIR=D WASMTIME_BIN=WASMTIME cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- tail_arena stage2_modal dynamic_slice_order_stays_in_the_proving_branch nested_slice_loans_use_the_parent_coordinates chapter_one_wal_exits_preserve_ownership nested_projections_through_an_inferred_callback scoped_slice_access_preserves_sibling_and_frame_bytes --test-threads=2
+env TMPDIR=D WASMTIME_BIN=WASMTIME VESPER_CLI_WASM=CLI.wasm VESPER=VESPER cargo +1.100.0 test -j 2 --locked -p vesper-cli-tests --test verify_extract_cli -- measured_callback_scan measured_record_scan measured_table_scan lent_callback_forwarding lean_report_exposes --test-threads=1
+aspect manuscript test
+aspect ci check-automation-policy -- --base origin/main
+bazel query @vesper_cargo//:packages.bzl
+```
+
+All 14 guest cases and five extraction tests passed. The controls cover
+overlapping subviews, a disjoint sibling, charged work changed after
+selection, and refusal to omit ghost obligations from a loop report.
+The isolated kernel replays covered 47 cut and projection claims
+(992 declarations) and nine selector and publication claims
+(4,119 declarations). The latter include final address and cursor
+reads through the updated root, for arbitrary accepted candidates.
+They assume the supplied declaration and table callbacks and a
+representable expression count. They do not prove general lowering.
+
+The integrated chapter command caught a missing table separator.
+The corrected replay is running. The optimized and unoptimized
+`emit --emit lean-report ArenaStorage.ves` outputs for the combined
+extraction matched (SHA-256
+`c5617f814a6a3f2fb4631a3004a2623439967db4827ba1b033de58297978c06b`).
+The command emits an extraction report without claiming kernel
+verification. The audit checks the executable against `emit --emit lean`,
+verifies the omission list and the retained definitions, and replays
+the total fuel companions. Relating those companions to every
+executable loop step remains a separate proof obligation. The full
+report hash was added to the bootstrap comparison after this run began.
+
+Formatting, Clippy, automation policy, manuscript tests and Bazel
+package synchronization passed. Stage 2 lint exited successfully on all
+68 files with 63 partial reports and 1,608 warnings. The four newly
+included files accounted for 13 warnings, all present before these edits.
+
+## Chapter 1 escrow sources across branches (#7802)
+
+**Owner review requested** for the evidence matrix, tracker and validation.
+
+The previous checker accepted reads through a view returned by a block,
+`if` or `match`, even when one branch exposed an escrowed page. The
+checker now collects source places before lexical bindings leave scope.
+The isolated Lean 4.35 replay accepted 588 constants for the nine escrow
+theorems and their supporting lookup code with only `propext`,
+`Classical.choice` and `Quot.sound`. Completeness of the collected rows
+and whole-program correspondence remain open under gap 13.
+
+The Stage 2 CLI in scratch passed the 15 cases in `_fission_views`.
+Reproduce with `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+The five successful cases returned 42 and produced AArch64 objects,
+including adjacent intervals and branches borrowing separate storage.
+The ten rejection cases produced E0301 on both `check` and object
+emission and left no object. They include overlapping intervals, nested
+blocks and branches where only one arm aliases escrowed storage.
+
 ## Chapter 1 branch joins and allocator selection (#7802)
 
 **Owner review requested** for Chapter 1 text, matrix, tracker and validation.
@@ -98,8 +161,24 @@ and sixteen modal occurrence theorems. The installation replay checked
 3,400 declarations. The table proof assumes a finite sequence of
 extracted append steps. The occurrence proof assumes recursive dispatch
 and resolved inputs. The chapter command below first caught a missing
-matrix separator. The corrected run is in progress. No additional
-gap is marked closed.
+matrix separator. At `710a686d5` the corrected command passed all 576
+citations, Lean and native replay, and the complete artifact scan in
+20m 28s. The only reported axioms were `propext`, `Classical.choice`
+and `Quot.sound`. No additional gap is marked closed.
+
+The bootstrap command below ran from a clean index export of
+`710a686d5`. It finished in 13m 57s. B and C matched byte for byte
+(SHA-256 `63a03277d80944773ab05663dc0d126ea6a4af0879845d33d020cb11b62cff16`).
+C reproduced the CLI core. The recomposed CLI agreed on all generated
+Lean inputs and replayed 430 citations. A and C reproduced the WAL core
+(`ce955486246b57ebbfacabecaff338827141de034379239013217fd45af87a35`).
+It returned zero and the five WAL claims replayed. This comparison
+does not establish general compiler refinement.
+
+```text
+WASMTIME run --dir .::. --dir D::/out --env VESPER_STAGE2_CORE=1 bazel-bin/stage2_compiler_stage2b.wasm examples/wal /out/wal.wasm
+env RUSTUP_TOOLCHAIN=1.100.0 VESPER_FIBER_ARTIFACTS=TARGET WAL_ARM_SYSROOT=SYSROOT CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=LINKER QEMU_AARCH64=QEMU TMPDIR=D aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN D/wal.wasm bazel-bin/cli_wasm_core.wasm WAC
+```
 
 ## Chapter 1 plan decoder and repeated generic arguments (#7802)
 
