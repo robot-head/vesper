@@ -943,6 +943,14 @@ aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
 ```
 
+## Chapter 1 Forge resolver operation records (#7802)
+
+**Owner review requested** for the origin pool description, evidence matrix, gap 22 and this record.
+
+`emitted_operation` proves the emitted and fuelled `push_op` loops agree on every resolver state with a representable pool and valid start. Extraction keeps the resolver state and renames its record enum to avoid a name collision with the gate. `operation_cursor` checks each record at its boundary with an arbitrary following suffix. `operation_result` supplies the token positions and generated origins for the gate. The result assumes the resolver states and operations correspond, counts fit the host, origin lookups succeed and collection order and membership obey their contracts. Selecting operations, producing valid indices and reaching each record boundary in the full resolver remain open.
+
+Use the definition search commands below. Regeneration matched with and without optimization. Aspect rejected a changed loop edge, origin table construction, origin selection and cursor offset. All 42 linked authority tests passed. `resolver_orders_repeated_origins_and_clears_the_pool_before_the_next_call` covers repeated origins encountered in reverse identifier order, a subsequent operation and denial only on the first. Rust formatting and the Clippy driver passed. Lean 4.35.0 compiled the extracted and proof modules. Four kernel replay requests checked all 393 Forge theorems and registered dependencies. Only `propext`, `Classical.choice` and `Quot.sound` occurred.
+
 ## Chapter 1 Forge creation and resolved ancestry (#7802)
 
 **Owner review requested** for expansion provenance, evidence matrix, gap 22 and this record.
