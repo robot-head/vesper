@@ -248,6 +248,82 @@ theorem selected_clause {Answer : Type} (r : ArenaRequest) (b : ArenaBump)
   rw [ite_eq_left fits, address, next]
   exact ⟨rfl, UInt64.toNat_inj.mp (by omega)⟩
 
+-- Symbol identities are read from the typed AST before rewriting. The
+-- pattern check is the production matcher on these symbols. Each binder
+-- has its own role, even when a surrounding scope uses the same names.
+def Matches (p : ArenaPattern) : Prop :=
+  p.label = p.receiver ∧ p.operation = p.clause ∧
+  p.amount ≠ p.position ∧ p.amount ≠ p.continuation ∧ p.position ≠ p.continuation ∧
+  p.le ≠ p.add ∧ p.comparison = p.le ∧ p.guard_op = p.add ∧
+  p.guard_left = p.position ∧ p.guard_right = p.amount ∧
+  p.callee = p.continuation ∧ p.answer = p.position ∧
+  p.update_op = p.add ∧ p.update_left = p.position ∧ p.update_right = p.amount
+
+theorem pattern_exact (p : ArenaPattern) :
+    check_arena_pattern p = true ↔ Matches p := by
+  simp [Matches, check_arena_pattern, Id.run, pure]
+  grind
+
+theorem install_exact (r : ArenaRequest) (b : ArenaBump) (address state : UInt64) :
+    check_arena_install r b address state = true ↔
+      r.alignment = 1 ∧ Valid r b ∧ address = b.address ∧ state = b.next := by
+  rw [← check_exact]
+  simp [check_arena_install, Id.run, pure]
+  grind
+
+-- The reader has established the expression shapes. Interpret the recorded
+-- sites through their own symbols, allowing arbitrary values for free
+-- names and arbitrary behavior for a different clause or operator.
+def readName (p : ArenaPattern) (r : ArenaRequest) (env : UInt32 → UInt64)
+    (name : UInt32) : UInt64 :=
+  if name = p.amount then r.bytes else if name = p.position then r.cursor else env name
+
+def sourceClause {α : Type} (p : ArenaPattern) (r : ArenaRequest)
+    (env : UInt32 → UInt64) (resume : UInt64 → UInt64 → α) (exhausted other : α) : α :=
+  let read := readName p r env
+  if p.receiver = p.label ∧ p.operation = p.clause ∧
+      p.comparison = p.le ∧ p.guard_op = p.add then
+    if read p.guard_left + read p.guard_right ≤ r.limit then
+      if p.callee = p.continuation ∧ p.update_op = p.add then
+        resume (read p.answer) (read p.update_left + read p.update_right)
+      else other
+    else exhausted
+  else other
+
+theorem matched_source {α : Type} (p : ArenaPattern) (r : ArenaRequest)
+    (matchOk : check_arena_pattern p = true)
+    (env : UInt32 → UInt64) (resume : UInt64 → UInt64 → α) (exhausted other : α) :
+    sourceClause p r env resume exhausted other =
+      (if r.cursor + r.bytes ≤ r.limit then resume r.cursor (r.cursor + r.bytes)
+       else exhausted) := by
+  obtain ⟨label, op, distinct, _, _, _, cmp, guardOp, gl, gr, call, ans, updateOp, ul, ur⟩ :=
+    (pattern_exact p).mp matchOk
+  simp [sourceClause, readName, label, op, cmp, guardOp, gl, gr, call, ans,
+    updateOp, ul, ur, Ne.symm distinct]
+
+-- Quantify over both words read back from the new AST nodes. A check on
+-- the e-graph candidate alone would leave either replacement unconstrained.
+theorem installed_source {α : Type} (p : ArenaPattern) (r : ArenaRequest) (b : ArenaBump)
+    (address state : UInt64) (matchOk : check_arena_pattern p = true)
+    (installed : check_arena_install r b address state = true)
+    (env : UInt32 → UInt64) (resume : UInt64 → UInt64 → α) (exhausted other : α) :
+    sourceClause p r env resume exhausted other = resume address state ∧
+      b.work = r.bytes ∧ b.handler = r.handler ∧ b.token = r.token := by
+  obtain ⟨one, valid, rfl, rfl⟩ := (install_exact r b address state).mp installed
+  rw [matched_source p r matchOk]
+  have clause := selected_clause r b one ((check_exact r b).mpr valid) resume exhausted
+  exact ⟨clause.1, clause.2, valid.2.1, valid.2.2.1⟩
+
+theorem installed_work (r : ArenaRequest) (b : ArenaBump) (address state : UInt64)
+    (installed : check_arena_install r b address state = true) (k : Nat → Program) :
+    let h := arena r.limit.toNat
+    viaPrelude h (dispatch r k) (finish h) r.cursor.toNat =
+      charge r.bytes.toNat (viaPrelude h (k address.toNat) (finish h) state.toNat) := by
+  obtain ⟨one, valid, rfl, rfl⟩ := (install_exact r b address state).mp installed
+  have ok := (check_exact r b).mpr valid
+  have work := (selected_clause r b one ok (fun _ _ => ()) ()).2
+  simpa only [work] using prelude_fusion r b ok k
+
 -- A finite schedule may branch on every address returned so far. Its leaves
 -- can be arbitrary programs, including aborts and further handled requests.
 -- Only the selected path needs to fit. Compute the layout in Nat independently

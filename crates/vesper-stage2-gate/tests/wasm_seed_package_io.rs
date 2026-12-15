@@ -44,8 +44,47 @@ fn with_base(src: &str, base: &str) -> String {
 #[test]
 fn tail_arena_witness_checks_the_extracted_bump() {
     const PROBE: &str = r#"
-use @vesper/egraph::arena::{ArenaRequest, ArenaBump, check_arena_bump};
+use @vesper/egraph::arena::{
+    ArenaRequest, ArenaBump, ArenaPattern, BYTE_ALIGNMENT,
+    check_arena_bump, check_arena_install, check_arena_pattern
+};
 use @vesper/egraph::tail_arena::{fuse_tail_arena};
+
+fn bindings() -> bool {
+    let base = ArenaPattern {
+        label: 1, receiver: 1, operation: 2, clause: 2,
+        amount: 3, position: 4, continuation: 5, le: 6, add: 7,
+        comparison: 6, guard_op: 7, guard_left: 4, guard_right: 3,
+        callee: 5, answer: 4, update_op: 7, update_left: 4, update_right: 3
+    };
+    if !check_arena_pattern(in base) { return false; }
+    let mut m = base;
+    m.receiver = 2;
+    if check_arena_pattern(in m) { return false; }
+    m = base;
+    m.operation = 1;
+    if check_arena_pattern(in m) { return false; }
+    m = base;
+    m.amount = 4;
+    m.guard_right = 4;
+    m.update_right = 4;
+    if check_arena_pattern(in m) { return false; }
+    m = base;
+    m.continuation = 4;
+    m.callee = 4;
+    if check_arena_pattern(in m) { return false; }
+    m = base;
+    m.continuation = 3;
+    m.callee = 3;
+    if check_arena_pattern(in m) { return false; }
+    m = base;
+    m.callee = 4;
+    if check_arena_pattern(in m) { return false; }
+    m = base;
+    m.comparison = 7;
+    m.le = 7;
+    !check_arena_pattern(in m)
+}
 
 fn case(cursor: u64, limit: u64, alignment: u64, bytes: u64, accept: bool, address: u64, next: u64) -> bool {
     let request = ArenaRequest { handler: 7, token: 9, cursor, limit, alignment, bytes };
@@ -66,7 +105,12 @@ fn case(cursor: u64, limit: u64, alignment: u64, bytes: u64, accept: bool, addre
             let mischarged = check_arena_bump(in request, in changed);
             changed = bump;
             changed.next = bump.next -% 1;
+            let installed = check_arena_install(in request, in bump, address, next);
             accept && bump.address == address && bump.next == next
+                && installed == (alignment == BYTE_ALIGNMENT)
+                && !check_arena_install(in request, in bump, address +% 1, next)
+                && !check_arena_install(in request, in bump, address, next +% 1)
+                && !check_arena_install(in request, in changed, address, changed.next)
                 && !mischarged && bump.work == next -% cursor
                 && check_arena_bump(in request, in bump)
                 && !wrong_handler && !stale && !shifted && !check_arena_bump(in request, in changed)
@@ -76,7 +120,8 @@ fn case(cursor: u64, limit: u64, alignment: u64, bytes: u64, accept: bool, addre
 
 pub fn main() -> u64 {
     let last: u64 = 18446744073709551615;
-    if case(5, 11, 4, 3, true, 8, 11)
+    if bindings() && case(5, 11, 4, 3, true, 8, 11)
+        && case(8, 12, 1, 4, true, 8, 12)
         && case(6, 12, 3, 6, true, 6, 12)
         && case(last, last, 1, 0, true, last, last)
         && case(0, last, last, last, true, 0, last)
@@ -214,6 +259,13 @@ pub fn main() -> u64 {
         "15", false, 8, 8) { return 8; }
     if !sample(in INITIAL, "let n = 4u64; h.allocate(n)", in CHECK, in BUMP,
         "20", false, 8, 8) { return 9; }
+    if !sample(in INITIAL, in REQUEST, "p -% n <= 12u64", in BUMP, "20", false, 8, 8) { return 10; }
+    if !sample(in INITIAL, in REQUEST, "n +% p <= 12u64", in BUMP, "20", false, 8, 8) { return 11; }
+    if !sample(in INITIAL, in REQUEST, "p +% p <= 12u64", in BUMP, "16", false, 8, 8) { return 12; }
+    if !sample(in INITIAL, in REQUEST, in CHECK, "k(p, p -% n)", "12", false, 8, 8) { return 13; }
+    if !sample(in INITIAL, in REQUEST, in CHECK, "k(p, n +% n)", "16", false, 8, 8) { return 14; }
+    if !sample("18446744073709551615u64", "h.allocate(0u64)", "p +% n <= 18446744073709551615u64",
+        in BUMP, "18446744073709551614u64", true, 18446744073709551615, 18446744073709551615) { return 15; }
     0
 }
 "#;
@@ -7797,5 +7849,112 @@ pub fn value(@0 x: u64, y: u64) -> u64 { y }
             assert!(error.contains(code), "{source}: {error}");
         }
         std::fs::remove_dir_all(dir).unwrap();
+    });
+}
+
+#[test]
+fn stage2_modal_graph_transfer_uses_source_declarations() {
+    const PROBE: &str = r#"
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-diagnostics::modal_graph::{graph_of};
+use @vesper/check-diagnostics::modal_types::{defaults, conflict};
+use @vesper/check-diagnostics::modes_4axis::{EXTERNAL, OWNED};
+use @vesper/check-diagnostics::gate_diagnostic::{GateDiagnostic, gate_code};
+use @vesper/front::parse::{
+    MODE_PINNED_BIT, MODE_CONTENDED_BIT, MODE_COPY_BIT, MODE_LINEAR_BIT, MODE_UNORDERED_BIT
+};
+const FIELD_ERROR: Str = "E0105";
+
+fn rejected(in src: Str) -> bool {
+    let a = lower_source(in src).ast;
+    let mut err: Option[GateDiagnostic] = None;
+    let _ = graph_of(in a, inout err);
+    match err {
+        Some(d) => gate_code(d.reason) == FIELD_ERROR,
+        _ => false,
+    }
+}
+
+fn bits(in src: Str, i: u64, expected: u64) -> bool {
+    let a = lower_source(in src).ast;
+    let mut err: Option[GateDiagnostic] = None;
+    let g = graph_of(in a, inout err);
+    match err {
+        Some(_) => false,
+        None => g.try_get(i).unwrap_or(0) == expected && i < g.len(),
+    }
+}
+
+pub fn main() -> u64 {
+    if !bits("copy + pinned struct Leaf {}", 0, MODE_PINNED_BIT | EXTERNAL) {
+        return 1;
+    }
+    if !bits("copy + pinned struct Leaf { n: u64 }", 0, MODE_PINNED_BIT) {
+        return 2;
+    }
+    if !bits(
+        "copy + pinned struct G { n: u64 } copy + contended struct H { n: u64 } copy enum Both { Empty, A(G), B(H) }",
+        2,
+        MODE_PINNED_BIT | MODE_CONTENDED_BIT
+    ) {
+        return 3;
+    }
+    if !bits(
+        "copy + pinned struct G { n: u64 } type A = B; type B = G; copy struct W { item: A }",
+        1,
+        MODE_PINNED_BIT | EXTERNAL
+    ) {
+        return 4;
+    }
+    if !bits(
+        "copy + pinned struct G { n: u64 } type A[G] = Option[G]; copy struct W { item: A[u64] }",
+        1,
+        EXTERNAL
+    ) {
+        return 5;
+    }
+    if !bits("copy + pinned struct G { n: u64 } copy struct W { item: Capsule[G] }", 1, OWNED) {
+        return 6;
+    }
+    if !rejected(
+        "copy + pinned struct G { n: u64 } copy struct Catch { item: Option[G @ portable] }"
+    ) {
+        return 7;
+    }
+    if !rejected(
+        "linear + lifo struct G { n: u64 } type A = B; type B = G; linear struct W { item: A }"
+    ) {
+        return 8;
+    }
+    if !rejected(
+        "copy + contended struct G { n: u64 } type A = B; type B = G; copy + uncontended struct W { item: A }"
+    ) {
+        return 9;
+    }
+    if conflict(MODE_PINNED_BIT, defaults(MODE_PINNED_BIT))
+        || !conflict(MODE_CONTENDED_BIT, defaults(MODE_PINNED_BIT))
+    {
+        return 10;
+    }
+    if defaults(MODE_PINNED_BIT | MODE_CONTENDED_BIT) != MODE_UNORDERED_BIT {
+        return 11;
+    }
+    if !bits("type A = B; type B = A;", 0, EXTERNAL) {
+        return 12;
+    }
+    if !bits("copy struct W { item: RegionRef[u64] }", 0, EXTERNAL | MODE_PINNED_BIT) {
+        return 13;
+    }
+    if !conflict(0, MODE_COPY_BIT | MODE_LINEAR_BIT) {
+        return 14;
+    }
+    0
+}
+"#;
+    with_large_stack(|| {
+        let stem = "modal-graph-transfer";
+        let packages = ["ast", "check-diagnostics", "front"];
+        let component = build(stem, &manifest(stem, &[], &packages), PROBE).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), 0);
     });
 }
