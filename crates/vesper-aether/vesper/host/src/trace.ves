@@ -33,6 +33,10 @@ pub copy enum Fixture {
     TxOutside,
     TxOverlap,
     Mmio,
+    Config,
+    ConfigWidth,
+    ConfigOverrun,
+    ConfigWrite,
     MmioBadWidth,
     MmioOutside,
     MmioReadOnly,
@@ -430,6 +434,51 @@ fn mmio_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
         put(h.area, 40, data);
         put(h.area, 48, access);
     }
+    (0, 0)
+}
+
+// Configuration space is byte addressed. Verify the preceding read
+// before delivering another exit, including the untouched poison bytes.
+const CONFIG_STEPS: u32 = 5;
+
+fn config_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
+    let value = word(h.area, 40);
+    let correct = match step {
+        0 => true,
+        1 => value == 0xa5a5a5a5ffffff01,
+        2 => value == 0xa5a5a5a5ffff05dc,
+        3 => value == 0xa5a5a5a501010000,
+        4 => value == 3,
+        _ => value == 2,
+    };
+    if !correct {
+        return (-1, EIO);
+    }
+    if step == CONFIG_STEPS {
+        put(h.area, 8, 5);
+        return (0, 0);
+    }
+    let (address, access): (u64, u64) = match h.fixture {
+        Fixture::ConfigWidth => (0xf0002100, 3),
+        Fixture::ConfigOverrun => (0xf000210b, 2),
+        Fixture::ConfigWrite => (0xf0002100, 0x100000001),
+        _ => match step {
+            0 =>
+                (0xf0002105, 1), // MAC, last byte
+            1 =>
+                (0xf000210a, 2), // MTU, through last config byte
+            2 =>
+                (0xf0002103, MMIO_READ), // unaligned MAC and link state
+            3 =>
+                (0xf0003100, WORD_BYTES), // guest CID
+            _ =>
+                (0xf0001100, WORD_BYTES), // capacity in sectors
+        },
+    };
+    put(h.area, 8, 6);
+    put(h.area, 32, address);
+    put(h.area, 40, MMIO_POISON);
+    put(h.area, 48, access);
     (0, 0)
 }
 
@@ -1064,6 +1113,8 @@ fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
         | Fixture::TxWritable
         | Fixture::TxOutside
         | Fixture::TxOverlap => return tx_trace(in h, index -% IO_RUN),
+        Fixture::Config | Fixture::ConfigWidth | Fixture::ConfigOverrun | Fixture::ConfigWrite =>
+            return config_trace(in h, index -% IO_RUN),
         Fixture::Mmio
         | Fixture::MmioBadWidth
         | Fixture::MmioOutside
@@ -1332,6 +1383,9 @@ pub fn complete(in h: Driver, status: i64) -> bool {
         | Fixture::TxOutside =>
             h.calls == IO_RUN +% TX_NOTIFY && status == 1 && h.output.try_get(0) == Option::None,
         Fixture::TxOverlap => h.calls == IO_RUN +% TX_READY && status == 1,
+        Fixture::Config => h.calls == IO_RUN +% CONFIG_STEPS && status == 0,
+        Fixture::ConfigWidth | Fixture::ConfigOverrun | Fixture::ConfigWrite =>
+            h.calls == IO_RUN && status == 1,
         Fixture::Mmio => h.calls == IO_RUN +% MMIO_STEPS && status == 0,
         Fixture::MmioBadWidth
         | Fixture::MmioOutside
