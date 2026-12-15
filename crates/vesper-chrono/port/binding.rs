@@ -69,6 +69,155 @@ impl Abi for JournalHeader {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ProbeDevice {
+    IntelPt,
+    CoreSight,
+    ArmSpeZero,
+    ArmSpe,
+}
+
+impl Abi for ProbeDevice {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            ProbeDevice::IntelPt => {
+                out[0] = 0;
+            }
+            ProbeDevice::CoreSight => {
+                out[0] = 1;
+            }
+            ProbeDevice::ArmSpeZero => {
+                out[0] = 2;
+            }
+            ProbeDevice::ArmSpe => {
+                out[0] = 3;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => ProbeDevice::IntelPt,
+            1 => ProbeDevice::CoreSight,
+            2 => ProbeDevice::ArmSpeZero,
+            3 => ProbeDevice::ArmSpe,
+            tag => panic!("invalid ProbeDevice tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ProbeField {
+    EventType,
+    TscFormat,
+    TimestampFormat,
+    Branch,
+    TsEnable,
+}
+
+impl Abi for ProbeField {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            ProbeField::EventType => {
+                out[0] = 0;
+            }
+            ProbeField::TscFormat => {
+                out[0] = 1;
+            }
+            ProbeField::TimestampFormat => {
+                out[0] = 2;
+            }
+            ProbeField::Branch => {
+                out[0] = 3;
+            }
+            ProbeField::TsEnable => {
+                out[0] = 4;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => ProbeField::EventType,
+            1 => ProbeField::TscFormat,
+            2 => ProbeField::TimestampFormat,
+            3 => ProbeField::Branch,
+            4 => ProbeField::TsEnable,
+            tag => panic!("invalid ProbeField tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProbeState { pub device: ProbeDevice, pub field: ProbeField, pub event_type: u32, pub config: u64 }
+
+impl Abi for ProbeState {
+    const WORDS: usize = 4;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.device, &mut out[0..]);
+        Abi::put(&self.field, &mut out[1..]);
+        Abi::put(&self.event_type, &mut out[2..]);
+        Abi::put(&self.config, &mut out[3..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        ProbeState { device: Abi::get(&words[0..]), field: Abi::get(&words[1..]), event_type: Abi::get(&words[2..]), config: Abi::get(&words[3..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ProbeStep {
+    Read(ProbeState),
+    Found(ProbeState),
+    Absent,
+    EmptyType,
+    InvalidType,
+    OverflowType,
+    InvalidFormat,
+}
+
+impl Abi for ProbeStep {
+    const WORDS: usize = 5;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            ProbeStep::Read(f0) => {
+                out[0] = 0;
+                Abi::put(f0, &mut out[1..]);
+            }
+            ProbeStep::Found(f0) => {
+                out[0] = 1;
+                Abi::put(f0, &mut out[1..]);
+            }
+            ProbeStep::Absent => {
+                out[0] = 2;
+            }
+            ProbeStep::EmptyType => {
+                out[0] = 3;
+            }
+            ProbeStep::InvalidType => {
+                out[0] = 4;
+            }
+            ProbeStep::OverflowType => {
+                out[0] = 5;
+            }
+            ProbeStep::InvalidFormat => {
+                out[0] = 6;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => ProbeStep::Read(Abi::get(&words[1..])),
+            1 => ProbeStep::Found(Abi::get(&words[1..])),
+            2 => ProbeStep::Absent,
+            3 => ProbeStep::EmptyType,
+            4 => ProbeStep::InvalidType,
+            5 => ProbeStep::OverflowType,
+            6 => ProbeStep::InvalidFormat,
+            tag => panic!("invalid ProbeStep tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RestoreFault {
     Diverged { index: u64, expected: vesper__chrono__checkpoint__ParkPoint, found: vesper__chrono__checkpoint__ParkPoint },
     FrameSize { expected: u64, found: u64 },
@@ -1178,6 +1327,10 @@ const _: () = assert!(<Option<RestoreFault> as Abi>::WORDS == 13);
 const _: () = assert!(<Option<vesper__chrono__ete_1flow__A64Flow> as Abi>::WORDS == 4);
 const _: () = assert!(<Option<vesper__chrono__ete__EteError> as Abi>::WORDS == 5);
 const _: () = assert!(<Option<vesper__chrono__ipt__PtError> as Abi>::WORDS == 5);
+const _: () = assert!(<ProbeDevice as Abi>::WORDS == 1);
+const _: () = assert!(<ProbeField as Abi>::WORDS == 1);
+const _: () = assert!(<ProbeState as Abi>::WORDS == 4);
+const _: () = assert!(<ProbeStep as Abi>::WORDS == 5);
 const _: () = assert!(<RestoreFault as Abi>::WORDS == 12);
 const _: () = assert!(<Result<CheckpointHeader, vesper__chrono__checkpoint__CheckpointFault> as Abi>::WORDS == 11);
 const _: () = assert!(<Result<FlowSummary, vesper__chrono__ete_1flow__EteFlowError> as Abi>::WORDS == 5);
@@ -1221,6 +1374,8 @@ unsafe extern "C" {
     fn vesper_chrono_chrono_code_image_locate(existing: *mut u64, ip: i64) -> i64;
     fn vesper_chrono_chrono_decode_ete(result: *mut u64, bytes: *mut u64, resync: i64, width: *mut u64, decoded: *mut u64) -> i64;
     fn vesper_chrono_chrono_decode_pt(result: *mut u64, bytes: *mut u64, resync: i64, decoded: *mut u64) -> i64;
+    fn vesper_chrono_chrono_probe_next(result: *mut u64, state: *mut u64, present: i64, text: *mut u64) -> i64;
+    fn vesper_chrono_chrono_probe_start(result: *mut u64) -> i64;
     fn vesper_chrono_chrono_reconstruct_ete(result: *mut u64, elements: *mut u64, layout: *mut u64, bytes: *mut u64, max_instructions: i64, max_call_depth: i64, branches: *mut u64) -> i64;
     fn vesper_chrono_chrono_reconstruct_pt(result: *mut u64, packets: *mut u64, layout: *mut u64, bytes: *mut u64, max_instructions: i64, max_call_depth: i64, branches: *mut u64) -> i64;
     fn vesper_chrono_chrono_stack_displacement(result: *mut u64, original: *mut u64, rebuilt: *mut u64, fixed: i64) -> i64;
@@ -1326,6 +1481,28 @@ pub fn chrono_decode_pt(bytes: &[u8], resync: bool, decoded: &mut Vec<vesper__ch
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_seq_mut(RUNTIME, decoded, |seq_decoded| unsafe { vesper_chrono_chrono_decode_pt(result.as_mut_ptr(), view_bytes, resync as i64, seq_decoded) }));
     <Option<vesper__chrono__ipt__PtError> as Abi>::get(&result[0..])
+}
+
+/// Calls `chrono_probe_next` of the Vesper library `chrono` (`vesper_chrono_chrono_probe_next`).
+pub fn chrono_probe_next(state: ProbeState, present: bool, text: &[u8]) -> ProbeStep {
+    let mut result = [0u64; 5];
+    let mut arg_state = [0u64; <ProbeState as Abi>::WORDS];
+    Abi::put(&state, &mut arg_state);
+    // SAFETY: `vesper_chrono_chrono_probe_next` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(text, |view_text| unsafe { vesper_chrono_chrono_probe_next(result.as_mut_ptr(), arg_state.as_mut_ptr(), present as i64, view_text) });
+    <ProbeStep as Abi>::get(&result[0..])
+}
+
+/// Calls `chrono_probe_start` of the Vesper library `chrono` (`vesper_chrono_chrono_probe_start`).
+pub fn chrono_probe_start() -> ProbeState {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_chrono_chrono_probe_start` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_chrono_chrono_probe_start(result.as_mut_ptr()) };
+    <ProbeState as Abi>::get(&result[0..])
 }
 
 /// Calls `chrono_reconstruct_ete` of the Vesper library `chrono` (`vesper_chrono_chrono_reconstruct_ete`).
