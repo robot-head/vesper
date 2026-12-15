@@ -1,5 +1,30 @@
 # Manuscript publication checks
 
+## Chapter 1 emitted exit paths and parser proof partition (#7802)
+
+**Owner review requested** for the matrix, tracker and validation record.
+
+The continuation stage of `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE`
+used CLI SHA-256 `08ba0c1091fda76bf2136829a698071c73e81f0460b5c4faccfcb616f74dda83`.
+Focused dependency checks and native replay passed for 44 roots and
+4,575 constants, with only `Classical.choice`, `propext` and
+`Quot.sound`. The executable and fuel proofs cover both floating
+conversions, the unchanged input path, and both block choices.
+They concern builder output under the premises in row 12.
+
+The seven restructured parser and optimizer modules passed native
+and independent Lean replay on the focused extraction, 909 claims in
+ten requests per auditor. The largest import closure measured 106.01 MiB
+under the existing 128 MiB cap. The first integrated run failed when
+the new graph helper shadowed the source assembler. At `96c1f2813`
+the two have distinct names, and `aspect manuscript test` passed with a
+regression exercising both. Full integrated replay is still required.
+
+The CLI suites described below passed 34 extraction and nine native
+export tests with the sequence-pop fixture. The selected Stage 2
+suite again passed 52 tests (88 filtered out) before the subsequent
+branch-snapshot changes.
+
 ## Chapter 1 emitted temporary lookups (#7802)
 
 **Owner review requested** for the Typst matrix and both records.
