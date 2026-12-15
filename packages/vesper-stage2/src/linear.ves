@@ -37,7 +37,7 @@ use @vesper/check-data::world::{
     Bounds, World, bounds_new, constructor, mode_of, has_linear_region_payload
 };
 use @vesper/place-ir::codes::{Lit, Pat};
-use @vesper/place-ir-lower::ast::{Ast, Cl, Ex, FnR, Hd};
+use @vesper/place-ir-lower::ast::{Ast, Cl, Ef, Ex, FnR, Hd};
 use @vesper/place-ir-lower::ops::{
     STREAM_DRAIN, STREAM_NEXT, generator_cursor, is_seq_type, linear_generator_cursor, owned_stream,
     resolve_seq_call, stream_item, stream_method, stream_target
@@ -47,7 +47,7 @@ use @vesper/place-ir-lower::lower::{
 };
 use @vesper/check-regions-seqs::regions::{watermark_label};
 use self::facts::{children};
-use self::ffi::{name_before};
+use self::ffi::{EFFECT_PREFIX, name_before};
 use self::handler_facts::{region_block};
 use self::handler_rows::{is_capability_effect};
 use self::region_flow::{builtin_region};
@@ -107,6 +107,8 @@ const HALF_WORD_BITS: u32 = 32;
 const HALF_WORD_MASK: u64 = 4294967295;
 // A call argument whose pass is not known (beyond `TyPass`).
 const PASS_UNRESOLVED: u8 = 255;
+// The world encodes explicit field qualifiers as TyMode plus one.
+const FIELD_MODALITY_LINEAR: u8 = 3;
 // Deeper types are not searched for handles.
 const MAX_TYPE_DEPTH: u64 = 64;
 // The vcl rows: words split at spaces, `Option[..]` results, `Unit`.
@@ -614,7 +616,11 @@ fn move_field(
         i = i -% 1;
         let field = c.world.field(add(w(variant.fa), i));
         let part = substitute(inout c.types, field.ty, in vars);
-        if mode_of(inout c.types, in c.names, in c.world, part, in lc.bounds) != TyMode::Linear {
+        // A projection consumes only the selected place. Sibling floors
+        // still constrain the aggregate until it is destructured.
+        if field.modality != FIELD_MODALITY_LINEAR
+            && mode_of(inout c.types, in c.names, in c.world, part, in lc.bounds) != TyMode::Linear
+        {
             continue;
         }
         let mut child = field_state(in lc, state, field.name);
@@ -3682,6 +3688,37 @@ fn resumptive_function(
     )
 }
 
+// Native .vsys declarations are installed as linear, closed effects by
+// add_foreign_decls. The internal prefix cannot occur in source names.
+fn linear_import(in names: Names, decl: Ef) -> bool {
+    decl.linear && decl.generic_count == 0
+        && names.has_prefix(decl.name, in EFFECT_PREFIX.as_bytes())
+}
+
+// A helper may perform synchronous imports in its declared row. Resolve
+// the operation too, so that a user effect or an opaque call cannot get
+// this classification by sharing an operation name.
+fn resumptive_import(inout c: Ctx, in a: Ast, row: u32, name: u32, arity: u64) -> bool {
+    if row == NONE32 || row == c.types.empty_row {
+        return false;
+    }
+    let (decl, op) = match find_eop(in a, inout c.names, name) {
+        Option::Some(pair) => pair,
+        Option::None => return false,
+    };
+    if !linear_import(in c.names, decl) || op.param_count != arity {
+        return false;
+    }
+    let effects = c.types.row(row);
+    for i in 0..w(effects.n) {
+        let effect = c.types.effect_at(add(w(effects.a), i));
+        if effect.name == decl.name && effect.label == 0 && effect.n == 0 {
+            return true;
+        }
+    }
+    false
+}
+
 // Marker capabilities constrain code generation and have no operations
 // to perform. The body and every named callee still need verification.
 fn resumptive_signature(in c: Ctx, in a: Ast, owner: FnR) -> bool {
@@ -3715,7 +3752,9 @@ fn resumptive_signature(in c: Ctx, in a: Ast, owner: FnR) -> bool {
         if decl != NONE64 {
             // An effect declared without operations is a marker: a call under it
             // performs nothing, so it cannot abandon a continuation.
-            if a.effect_decl(decl).op_count == 0 {
+            if a.effect_decl(decl).op_count == 0
+                || (effect.n == 0 && linear_import(in c.names, a.effect_decl(decl)))
+            {
                 continue;
             }
             return false;
@@ -3850,6 +3889,7 @@ fn resumptive_expression(
                     return false;
                 }
             } else if !is_constructor(in c, name)
+                && !resumptive_import(inout c, in a, ambient_row, name, e.n)
                 && !direct_generator_failure(in c, in a, e, name, caught_failure)
                 && !direct_generator_resumption(inout c, in a, name, handled_row)
             {
@@ -4810,8 +4850,7 @@ fn check_linear_handlers(
 // mode_of still decides the actual usage for each instantiated binding.
 fn include_linear_containers(in c: Ctx, inout handles: ChunkSeq[u32]) {
     // An explicit field floor can be the program's only source of
-    // linearity. The world encodes a field qualifier as mode plus one.
-    let linear_field = TyMode::Linear +% 1;
+    // linearity.
     loop {
         let previous = handles.len();
         for i in 0..c.world.adts.len() {
@@ -4824,7 +4863,7 @@ fn include_linear_containers(in c: Ctx, inout handles: ChunkSeq[u32]) {
                 let variant = c.world.variant(add(w(adt.va), vi));
                 for fi in 0..w(variant.fc) {
                     let field = c.world.field(add(w(variant.fa), fi));
-                    if field.modality == linear_field
+                    if field.modality == FIELD_MODALITY_LINEAR
                         || (field.ty != NONE32
                             && mentions_handle(in c.types, in handles, field.ty, 0))
                     {
@@ -5312,6 +5351,43 @@ test {
             && !callback_contract(true, false, false)
             && !callback_contract(false, true, false)
             && !callback_contract(false, false, true)
+    }
+
+    fn test_resumptive_import_requires_the_declared_linear_operation() -> bool {
+        let mut c = ctx_new();
+        let mut a = ast_empty();
+        let library = c.names.intern(in "Ffi$Image".as_bytes());
+        let foreign = c.names.intern(in "Ffi$Image::read".as_bytes());
+        let missing = c.names.intern(in "Ffi$Image::write".as_bytes());
+        let mut decl = a.effect_decl(NONE64);
+        decl.name = library;
+        decl.linear = true;
+        decl.op_count = 1;
+        let mut op = a.eop(NONE64);
+        op.name = c.names.intern(in "read".as_bytes());
+        op.param_count = 1;
+        a.eops.push(op);
+        a.effs.push(decl);
+        set_by_symbol(inout a.eff_by_name, library, 1);
+        let mut effects = ChunkSeq::new[EffNode]();
+        effects.push(EffNode { label: 0, name: library, a: 0, n: 0 });
+        let row = c.types.mk_row(in effects, in ChunkSeq::new[u32](), 0);
+        let empty = c.types.empty_row;
+        if !resumptive_import(inout c, in a, row, foreign, 1)
+            || resumptive_import(inout c, in a, empty, foreign, 1)
+            || resumptive_import(inout c, in a, row, foreign, 0)
+            || resumptive_import(inout c, in a, row, missing, 1)
+        {
+            return false;
+        }
+        decl.linear = false;
+        a.effs.try_set(0, decl);
+        if resumptive_import(inout c, in a, row, foreign, 1) {
+            return false;
+        }
+        decl.linear = true;
+        decl.name = c.names.intern(in "Image".as_bytes());
+        !linear_import(in c.names, decl)
     }
 
     fn test_linear_region_needs_a_checked_operation() -> bool {
