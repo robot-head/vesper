@@ -2,6 +2,31 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 native worker replay (#7802)
+
+**Owner review requested** for the dispatch matrix and review records.
+With the earlier string conversion, native replay of the ready queue and
+the Fission group in `aspect manuscript chapter-one` exceeded the kernel
+memory budget. `FiberLease.lean` now loads the original Rust files via
+`include_str` and emits their UTF-8 bytes as Lean list literals. This
+changes the representation of the input only. The kernel still checks
+tokenization, each decoder and the production policies. A cut import
+and an appended return are both rejected.
+
+With Lean 4.35.0 and the unchanged 8 GiB limit, focused replay of the
+14 registered worker roots checked all 54 required dependencies and
+1,165 constants without markers. Using the isolated module roots and
+theorem lists from `aspect manuscript chapter-one`, run
+`vesper proof-audit MODULE --root ARTIFACTS --lean LEAN --timeout 300 --allow-axiom propext --allow-axiom Classical.choice --allow-axiom Quot.sound --json`
+with one `--theorem` per claim. `QueueCorrespondence` passed 46 claims
+and 1,916 constants. `Fission` passed five and 1,486 respectively on the
+earlier linked extraction. Only the three permitted axioms were used.
+These focused checks do not close items 12 or 20.
+
+At `71b0358a2`, `aspect manuscript bootstrap-evidence` passed in 27m17s.
+The separate full chapter audit on that snapshot failed at Fission as
+described above. The later whole-chapter run is tracked separately.
+
 ## Chapter 1 dynamic arena arithmetic (#7802)
 
 **Owner review requested** for the matrix and review records. The
