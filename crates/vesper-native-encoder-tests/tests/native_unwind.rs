@@ -258,9 +258,11 @@ fn frame_tape(size: u64) -> Vec<u64> {
     tape
 }
 
+/// `sub rsp, imm32`: the opcode bytes before the frame's allocation.
+const SUB_RSP: [u8; 3] = [0x48, 0x81, 0xec];
+
 fn probed_allocation(code: &[u8], pages: u64) -> (usize, u32) {
     const STORE_RAX_BELOW_RSP: [u8; 4] = [0x48, 0x89, 0x84, 0x24];
-    const SUB_RSP: [u8; 3] = [0x48, 0x81, 0xec];
     let mut rest = code;
     for page in 1..=pages {
         rest = rest.strip_prefix(&STORE_RAX_BELOW_RSP).unwrap();
@@ -280,7 +282,6 @@ const UNROLLED_PROBE_LIMIT: u64 = 8;
 /// The allocation of a frame probed by a loop: the immediate of the `sub rsp`
 /// that follows the loop.
 fn looped_allocation(code: &[u8]) -> u32 {
-    const SUB_RSP: [u8; 3] = [0x48, 0x81, 0xec];
     let at = code
         .windows(SUB_RSP.len())
         .position(|w| w == SUB_RSP)
