@@ -134,8 +134,9 @@ theorem ordinary_scan (table : UInt8 → UInt64) (b : Array UInt8) (p : UInt64)
   simp only [route, first, second, third, cast, quote, shebangIR, atStart]
   rfl
 
-theorem target_start (b : Array UInt8) (p stop : UInt64) (target : String)
-    (span : NameSpan b p stop target) (member : target ∈ Casts.targets) : ordinaryAt b p := by
+theorem target_lead (target : String) (member : target ∈ Casts.targets) :
+    0 < target.toUTF8.data.size ∧ ∀ b (p : UInt64),
+      NextByte b p.toNat = target.toUTF8.data[0]?.getD 0 → ordinaryAt b p := by
   have all : Casts.targets.all (fun t =>
     let first := t.toUTF8.data[0]?.getD 0
     decide (0 < t.toUTF8.data.size) && lowerByte first.toNat && first != asciiByte &&
@@ -143,11 +144,18 @@ theorem target_start (b : Array UInt8) (p stop : UInt64) (target : String)
   have hit := List.all_eq_true.mp all _ member
   simp only [Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne] at hit
   obtain ⟨⟨⟨⟨live, letter⟩, byte⟩, raw⟩, other⟩ := hit
-  have start := span.2 0 live
-  rw [Nat.add_zero] at start
+  refine ⟨live, ?_⟩
+  intro b p start
+  unfold NextByte at start
   simp only [ordinaryAt, NextByte, castAt, start, literalPrefix, castBytes, letter, other,
     false_and, ite_false, beq_eq_false_iff_ne.mpr byte, beq_eq_false_iff_ne.mpr raw]
   exact ⟨trivial, by intro h; contradiction, trivial⟩
+
+theorem target_start (b : Array UInt8) (p stop : UInt64) (target : String)
+    (span : NameSpan b p stop target) (member : target ∈ Casts.targets) : ordinaryAt b p := by
+  obtain ⟨live, lead⟩ := target_lead _ member
+  apply lead
+  rw [NextByte, ← Nat.add_zero p.toNat, span.2 0 live]
 
 theorem identifier_observed (table : UInt8 → UInt64) (r : LexerRun) (base : Reader)
     (p : UInt64) (v : UInt8 × UInt64) (fits : r.src.size < 2^32) (hit : ordinaryAt r.src p) :

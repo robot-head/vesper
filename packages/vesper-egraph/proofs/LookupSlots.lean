@@ -563,37 +563,29 @@ def SlotSuccessor (t u : Tokens) (bits : Nat) : Prop :=
 def withGrowth (r : SymbolCalls) (base : MoveBase) (n k : Nat) : SymbolCalls :=
   { r with grow := slotGrow base n k }
 
-theorem symbol_stable (r : SymbolCalls) (base : MoveBase) (t : Tokens) (bits : Nat)
-    (b : Array UInt8) (p stop w : UInt64)
-    (ready : SlotReady t bits) (small : bits+1 < 63) (fits : (freshID t).toNat < 2^32)
-    (n k fuel : Nat) (hn : slotBudget bits ≤ n) (hk : 2^bits < k)
-    (enough : t.slots.size/slotWords ≤ fuel) :
-    SlotSuccessor t (symbolIntern (withGrowth r base n k) (fuel+1) t b p stop k_lower w).2 bits := by
-  let calls := withGrowth r base n k
-  let h := symbolHash calls b p stop w
+theorem symbol_preserves (r : SymbolCalls) (t : Tokens) (bits : Nat)
+    (b : Array UInt8) (p stop w : UInt64) (kind : UInt8)
+    (ready : SlotReady t bits) (fuel : Nat) (enough : t.slots.size/slotWords ≤ fuel)
+    (post : Tokens → Prop) (reuse : post t)
+    (fresh : ∀ h pos, post (openFresh (openLower r.cmp) r.grow t b p stop kind w h (slotOffset pos)).2) :
+    post (symbolIntern r (fuel+1) t b p stop kind w).2 := by
+  let h := symbolHash r b p stop w
   let key := tag_key h (stop-p)
   let mask := slotMask t
   let home := slotHome t h
   let result := fun m pos =>
-    (symbolProbe calls m h key mask pos (stop-p) b stop k_lower p t w).2
+    (symbolProbe r m h key mask pos (stop-p) b stop kind p t w).2
   have step (m : Nat) (pos : UInt64)
-      (again : slotTag t pos ≠ 0 → SlotSuccessor t (result m ((pos+1) &&& mask)) bits) :
-      SlotSuccessor t (result (m+1) pos) bits := by
-    have split := symbol_step calls m t b p stop h w key mask pos (stop-p) k_lower
+      (again : slotTag t pos ≠ 0 → post (result m ((pos+1) &&& mask))) :
+      post (result (m+1) pos) := by
+    have split := symbol_step r m t b p stop h w key mask pos (stop-p) kind
     unfold result
     by_cases empty : slotTag t pos = 0
-    · obtain ⟨u, post, room, starts, write, _⟩ := fresh_stable r.cmp t bits b p stop h pos w ready small fits
-      rw [split.1 empty]
-      change SlotSuccessor t
-        (openFresh (openLower r.cmp) (slotGrow base n k) t b p stop k_lower w h (slotOffset pos)).2 bits
-      rw [write base n k hn hk]
-      change SlotSuccessor t u bits
-      have size := congrArg Array.size starts
-      rw [Array.size_push] at size
-      exact ⟨post, room, by omega, by omega⟩
-    by_cases hit : SlotMatch calls t b key pos p (stop-p) w
+    · rw [split.1 empty]
+      exact fresh h pos
+    by_cases hit : SlotMatch r t b key pos p (stop-p) w
     · rw [split.2.1 empty hit]
-      exact ⟨Or.inl ready, ready_room _ _ ready, Nat.le_refl _, Nat.le_succ _⟩
+      exact reuse
     rw [split.2.2 empty hit]
     exact again empty
   rw [symbol_probe]
@@ -601,7 +593,7 @@ theorem symbol_stable (r : SymbolCalls) (base : MoveBase) (t : Tokens) (bits : N
   intro _
   obtain ⟨last, inside, free⟩ := symbol_free t (ready_room t bits ready) (home+1)
   suffices walk : ∀ i m, i ≤ last → last < i+m →
-      SlotSuccessor t (result m (visit mask (home+1) i)) bits from
+      post (result m (visit mask (home+1) i)) from
     walk 0 fuel (by omega) (by unfold slotWords at enough; omega)
   intro i m
   induction m generalizing i with
@@ -615,6 +607,25 @@ theorem symbol_stable (r : SymbolCalls) (base : MoveBase) (t : Tokens) (bits : N
       subst i
       exact occupied free
     exact ih (i+1) (by omega) (by omega)
+
+theorem symbol_stable (r : SymbolCalls) (base : MoveBase) (t : Tokens) (bits : Nat)
+    (b : Array UInt8) (p stop w : UInt64)
+    (ready : SlotReady t bits) (small : bits+1 < 63) (fits : (freshID t).toNat < 2^32)
+    (n k fuel : Nat) (hn : slotBudget bits ≤ n) (hk : 2^bits < k)
+    (enough : t.slots.size/slotWords ≤ fuel) :
+    SlotSuccessor t (symbolIntern (withGrowth r base n k) (fuel+1) t b p stop k_lower w).2 bits := by
+  apply symbol_preserves _ t bits b p stop w k_lower ready fuel enough
+    (fun u => SlotSuccessor t u bits)
+  · exact ⟨Or.inl ready, ready_room _ _ ready, Nat.le_refl _, Nat.le_succ _⟩
+  intro h pos
+  obtain ⟨u, post, room, starts, write, _⟩ := fresh_stable r.cmp t bits b p stop h pos w ready small fits
+  change SlotSuccessor t
+    (openFresh (openLower r.cmp) (slotGrow base n k) t b p stop k_lower w h (slotOffset pos)).2 bits
+  rw [write base n k hn hk]
+  change SlotSuccessor t u bits
+  have size := congrArg Array.size starts
+  rw [Array.size_push] at size
+  exact ⟨post, room, by omega, by omega⟩
 
 def fragmentThreshold : UInt64 := 1024
 def fragmentBits : Nat := 5
