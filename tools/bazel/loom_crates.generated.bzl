@@ -112,6 +112,7 @@ LOOM_CRATES = {
             directory = "vesper/grpc",
             deps = [
                 "//crates/vesper-beacon-arrow:port_package",
+                "//crates/vesper-flux:compression_package",
                 "//crates/vesper-prism:hpack_package",
                 "//crates/vesper-prism:http2_package",
             ],
@@ -123,6 +124,11 @@ LOOM_CRATES = {
                 "//crates/vesper-beacon-arrow:port_package",
                 "//crates/vesper-flux:compression_package",
             ],
+        ),
+        struct(
+            name = "otlp_package",
+            directory = "vesper/otlp",
+            deps = ["//crates/vesper-beacon-arrow:port_package"],
         ),
         struct(
             name = "values_package",
@@ -143,10 +149,12 @@ LOOM_CRATES = {
         struct(
             name = "events_port_package",
             directory = "port/events_port",
+            deps = ["//packages/vesper-std/unicode:package"],
         ),
         struct(
             name = "port_package",
             directory = "vesper",
+            deps = ["//crates/vesper-bench-pmu:events_port_package"],
             vsys = [
                 "perf-linux.vsys",
                 "perf-macos.vsys",
@@ -160,12 +168,38 @@ LOOM_CRATES = {
         struct(
             name = "kpc_package",
             directory = "vesper/kpc",
+            deps = [
+                "//crates/vesper-bench-pmu:events_port_package",
+                "//crates/vesper-bench-pmu:provider_package",
+            ],
+        ),
+        struct(
+            name = "provider_package",
+            directory = "vesper/kpc/provider",
+            deps = ["//crates/vesper-bench-pmu:events_port_package"],
             vsys = ["kpc.vsys"],
         ),
         struct(
             name = "rdpmc_package",
             directory = "vesper/rdpmc",
             deps = [
+                "//crates/vesper-bench-pmu:counter_package",
+                "//crates/vesper-bench-pmu:events_port_package",
+            ],
+        ),
+        struct(
+            name = "arm_package",
+            directory = "vesper/rdpmc/arm",
+            deps = [
+                "//crates/vesper-bench-pmu:counter_package",
+                "//crates/vesper-bench-pmu:events_port_package",
+            ],
+        ),
+        struct(
+            name = "counter_package",
+            directory = "vesper/rdpmc/counter",
+            deps = [
+                "//crates/vesper-bench-pmu:events_port_package",
                 "//crates/vesper-bench-pmu:port_package",
                 "//packages/vesper-std/cpu:package",
             ],
@@ -251,6 +285,8 @@ LOOM_CRATES = {
             deps = [
                 "//crates/vesper-flux:compression_package",
                 "//crates/vesper-flux:ingestion-kernel_package",
+                "//crates/vesper-flux:records_package",
+                "//crates/vesper-flux:wire_package",
                 "//packages/vesper-std/hash/sys:package",
                 "//packages/vesper-std/hash:package",
             ],
@@ -259,16 +295,30 @@ LOOM_CRATES = {
             name = "auth_package",
             directory = "vesper/auth",
             deps = [
-                "//crates/vesper-flux:port_package",
                 "//crates/vesper-flux:sasl_package",
+                "//crates/vesper-flux:wire_package",
             ],
         ),
         struct(
             name = "channel_package",
             directory = "vesper/channel",
             deps = [
+                "//crates/vesper-flux:auth_package",
+                "//crates/vesper-flux:client_package",
                 "//crates/vesper-flux:pulse_package",
                 "//crates/vesper-flux:tls_package",
+                "//crates/vesper-flux:wire_package",
+            ],
+            vsys = ["tcp-linux.vsys"],
+        ),
+        struct(
+            name = "client_package",
+            directory = "vesper/client",
+            deps = [
+                "//crates/vesper-flux:compression_package",
+                "//crates/vesper-flux:records_package",
+                "//crates/vesper-flux:wire_package",
+                "//packages/vesper-std/hash:package",
             ],
         ),
         struct(
@@ -284,6 +334,14 @@ LOOM_CRATES = {
             name = "pulse_package",
             directory = "vesper/pulse",
             deps = ["//crates/vesper-pulse/vesper:package"],
+        ),
+        struct(
+            name = "records_package",
+            directory = "vesper/records",
+            deps = [
+                "//crates/vesper-flux:wire_package",
+                "//packages/vesper-std/hash:package",
+            ],
         ),
         struct(
             name = "sasl_package",
@@ -326,6 +384,10 @@ LOOM_CRATES = {
                 "//crates/vesper-warp-tls:port_package",
                 "//packages/vesper-crypto:package",
             ],
+        ),
+        struct(
+            name = "wire_package",
+            directory = "vesper/wire",
         ),
     ],
     "crates/vesper-forge-runner": [
@@ -377,10 +439,15 @@ LOOM_CRATES = {
             name = "wgsl_package",
             directory = "vesper/wgsl",
             deps = [
+                "//crates/vesper-ignis-shader:core_package",
                 "//packages/vesper-std/env:package",
-                "//packages/vesper-std/fmt:package",
                 "//packages/vesper-std/fs:package",
             ],
+        ),
+        struct(
+            name = "core_package",
+            directory = "vesper/wgsl/core",
+            deps = ["//packages/vesper-std/fmt:package"],
         ),
     ],
     "crates/vesper-ignis-vulkan": [
