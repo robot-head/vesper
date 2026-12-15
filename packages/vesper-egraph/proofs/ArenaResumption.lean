@@ -194,7 +194,7 @@ theorem unbound (base : Slots) (names params : U) (key count : UInt64)
 def reads (values : I) (op : UInt64) := values[op.toNat]?.getD 4294967295
 
 theorem operands_loop (base : Operands) (values : I) (ops : U) (count : UInt64)
-    (i : UInt64) (out : I) (rest : List UInt64)
+    (i : UInt64) (out : I) (rest : _root_.List UInt64)
     (len : i.toNat + rest.length = count.toNat)
     (contents : ∀ j (h : j < rest.length), ops[i.toNat+j]? = some rest[j]) :
     Stable (fun n => operands base n i count out ops values)
@@ -233,7 +233,7 @@ theorem operands_loop (base : Operands) (values : I) (ops : U) (count : UInt64)
     exact ⟨(run (m+2) (by omega)).1,(run m (by omega)).2⟩
 
 theorem operand_order (base : Operands) (values : I) (callee : UInt64) (out : I)
-    (ids : List UInt64) (small : ids.length + 1 < 2^64) :
+    (ids : _root_.List UInt64) (small : ids.length + 1 < 2^64) :
     Stable (fun n => openV (operands base n) values (callee :: ids).toArray out)
       (fun n => «resume_values$fuel» n values (callee :: ids).toArray out)
       ((), out ++ (ids.map (reads values)).toArray) := by
@@ -249,7 +249,7 @@ theorem operand_order (base : Operands) (values : I) (callee : UInt64) (out : I)
   exact ⟨(run (m+2) (by omega)).1,(run m (by omega)).2⟩
 
 theorem args_loop (base : Args) (a0 : UInt32) (vals : I) (count : UInt64)
-    (i : UInt64) (f : Func) (rest : List UInt32)
+    (i : UInt64) (f : Func) (rest : _root_.List UInt32)
     (len : i.toNat + rest.length = count.toNat)
     (contents : ∀ j (h : j < rest.length), vals[i.toNat+j]? = some rest[j]) :
     Stable (fun n => args base n i count a0 f vals)
