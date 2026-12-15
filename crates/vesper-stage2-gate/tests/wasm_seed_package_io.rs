@@ -758,6 +758,10 @@ use @vesper/ast::{
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-lower-input::{optimizer_types};
 use @vesper/optimize::{optimize_checked};
+use @vesper/optimize::input::{checked_type_rows};
+use @vesper/optimize::arena_match::{interner_request, publish_body};
+use @vesper/optimize::tail_arena::{arena_syntax, arena_tags, match_kinds};
+use @vesper/egraph::tail_arena::{fuse_tail_arena};
 use @vesper/optimize::input::{CHECKED_ROW_WORDS, ROW_PAYLOAD};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-lower-input::{run_lower_input_words_of};
@@ -825,6 +829,46 @@ fn selected(in a: Ast, expected: bool, address: u64, next: u64) -> bool {
     body.kind == EX_UNARY && lit_at(in a, expr_at(in a, body.b).a).bits == address
 }
 
+fn publication(in text: Str, address: u64, next: u64) -> Option[bool] {
+    let parsed = lower_source(in text);
+    let mut checked = optimizer_types(in text, sink parsed.ast)?;
+    let (valid, types) = checked_type_rows(in checked.codes);
+    if !valid { return Some(false); }
+    let item = item_at(in checked.ast, ALLOCATOR_ITEM);
+    let body = fn_node_at(in checked.ast, item.node).body;
+    let id = expr_at(in checked.ast, body).b;
+    let syntax = arena_syntax();
+    let kinds = match_kinds(in syntax);
+    let tags = arena_tags(in checked.ast)?;
+    let r = interner_request(in checked.ast, in kinds, in types, in syntax, in tags, id)?;
+    let b = fuse_tail_arena(in r)?;
+    let nodes = checked.ast.exprs.len();
+    let lits = checked.ast.lits.len();
+    let mut bad = b;
+    bad.work = b.work +% 1;
+    if publish_body(inout checked.ast, in kinds, in types, in syntax, in tags, body, in bad) {
+        return Some(false);
+    }
+    bad = b;
+    bad.handler = b.handler +% 1;
+    if publish_body(inout checked.ast, in kinds, in types, in syntax, in tags, body, in bad) {
+        return Some(false);
+    }
+    if nodes != checked.ast.exprs.len() || lits != checked.ast.lits.len() ||
+        !selected(in checked.ast, false, address, address) { return Some(false); }
+    if !publish_body(inout checked.ast, in kinds, in types, in syntax, in tags, body, in b) {
+        return Some(false);
+    }
+    // No stale replay, including zero-length requests that leave the cursor unchanged.
+    let count = checked.ast.exprs.len();
+    let words = checked.ast.lits.len();
+    if publish_body(inout checked.ast, in kinds, in types, in syntax, in tags, body, in b) {
+        return Some(false);
+    }
+    Some(count == checked.ast.exprs.len() && words == checked.ast.lits.len() &&
+        selected(in checked.ast, true, address, next))
+}
+
 fn sample(
     in state: Str, in call: Str, in guard: Str, in success: Str, in result: Str,
     expected: bool, address: u64, next: u64
@@ -843,6 +887,7 @@ fn sample(
     source.push_str(in result);
     source.push_str(" }");
     if expected {
+        if !publication(source.as_str(), address, next).unwrap_or(false) { return false; }
         // An untyped parse has the same spelling but supplies no operand evidence.
         let parsed = lower_source(source.as_str());
         let absent = ChunkSeq::new[u64]();
@@ -907,6 +952,7 @@ pub fn main() -> u64 {
 "#;
     const PACKAGES: &[&str] = &[
         "optimize",
+        "egraph",
         "ast",
         "check-lower-input",
         "check-data",
@@ -918,8 +964,11 @@ pub fn main() -> u64 {
         // This guest runs the checker, optimizer and both IR evaluations
         // for each sample. Keep the inner evaluator separately bounded.
         const SAMPLE_COUNT: u64 = 20;
+        // Each positive case also parses and checks a fresh AST for the
+        // rejection, installation and replay assertions in publication.
+        const PUBLICATION_CASES: u64 = 4;
         const FUEL_PER_SAMPLE: u64 = 65_000_000;
-        const CHECKED_PIPELINE_FUEL: u64 = SAMPLE_COUNT * FUEL_PER_SAMPLE;
+        const CHECKED_PIPELINE_FUEL: u64 = (SAMPLE_COUNT + PUBLICATION_CASES) * FUEL_PER_SAMPLE;
         let stem = "tail-arena-checked-source";
         let component = build(stem, &manifest(stem, &[], PACKAGES), PROBE).unwrap();
         let ctx = Ctx {
@@ -1277,6 +1326,70 @@ pub fn main() -> u64 {
             SOURCE.replace(CALL, "pair(in s[1], in s[1])"),
             SOURCE.replace(CALL, "add(inout s[0], get(in s[0]))"),
             reversed.replace(CALL, "patch(in s[1], inout s[0])"),
+        ] {
+            let component = build_std(STEM, &[], &src);
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK, "{src}");
+        }
+    });
+}
+
+#[test]
+fn nested_slice_loans_keep_field_and_element_order() {
+    const STEM: &str = "nested-loan-source";
+    const RECORD: &str = r#"
+copy struct Pair { left: u64, right: u64 }
+copy struct Bundle { p: Pair, q: Pair }
+fn patch(inout a: u64, inout b: u64) -> u64 {
+    a = 40;
+    b = 2;
+    a +% b
+}
+fn run() -> u64 eff [Fail[RuntimeError]] {
+    let mut s = Bundle { p: Pair { left: 0, right: 0 }, q: Pair { left: 0, right: 0 } };
+    patch(inout s.p.left, inout s.p.right)
+}
+pub fn main() -> u64 {
+    handle Fail[RuntimeError] in { run() } with {
+        return value => value,
+        raise(err, _) => 0,
+    }
+}
+"#;
+    const INDEXED: &str = r#"
+struct Bundle { values: ChunkSeq[u64] }
+fn patch(inout a: u64, inout b: u64) -> u64 {
+    a = 40;
+    b = 2;
+    a +% b
+}
+fn run() -> u64 eff [Fail[RuntimeError]] {
+    let mut xs = ChunkSeq::new[u64]();
+    xs.push(0);
+    xs.push(0);
+    let mut s = Bundle { values: xs };
+    patch(inout s.values[0..2][1], inout s.values[0])
+}
+pub fn main() -> u64 {
+    handle Fail[RuntimeError] in { run() } with {
+        return value => value,
+        raise(err, _) => 0,
+    }
+}
+"#;
+    with_large_stack(|| {
+        for src in [
+            RECORD.replace("s.p.right", "s.p.left"),
+            INDEXED.replace("s.values[0]", "s.values[1]"),
+            INDEXED.replace("s.values[0..2][1]", "s.values[0]"),
+        ] {
+            let error = build(STEM, &manifest(STEM, &[], &[]), &src).unwrap_err();
+            assert!(error.contains(LOAN_CONFLICT), "{src}: {error}");
+        }
+        for src in [
+            RECORD.to_owned(),
+            RECORD.replace("s.p.right", "s.q.left"),
+            INDEXED.to_owned(),
+            INDEXED.replace("s.values[0..2][1]", "s.values[1]"),
         ] {
             let component = build_std(STEM, &[], &src);
             assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK, "{src}");

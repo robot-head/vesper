@@ -1,3 +1,6 @@
+use @vesper/place-ir::codes::{Lit};
+use @vesper/place-ir-lower::ast::{Ex, X_BINARY, X_FIELD, X_INDEX, X_LITERAL, X_NAME};
+
 // Extract these decisions with vesper emit --emit lean for
 // proofs/CutCorrespondence.lean.
 pub enum CutRelation: u8 {
@@ -176,6 +179,111 @@ pub fn compose_projection(view: LoanStep, step: LoanStep) -> Option[LoanStep] {
     }
 }
 
+// The AST stores the base in a and the field symbol or index expression
+// in b. Only a name supplies a root binding. An unavailable or non-place
+// expression terminates the path with an absent root.
+pub copy struct PlaceLink {
+    parent: u64,
+    operand: u64,
+    root: u32,
+    field: bool
+}
+
+pub fn place_link(in rows: ChunkSeq[Ex], id: u64, absent: u64) -> PlaceLink {
+    if let Some(row) = rows.try_get(id) {
+        if row.kind == X_FIELD || row.kind == X_INDEX {
+            return PlaceLink {
+                parent: row.a,
+                operand: row.b,
+                root: wrapping_u32(absent),
+                field: row.kind == X_FIELD
+            };
+        }
+        if row.kind == X_NAME {
+            return PlaceLink {
+                parent: absent,
+                operand: absent,
+                root: wrapping_u32(row.a),
+                field: false
+            };
+        }
+    }
+    PlaceLink { parent: absent, operand: absent, root: wrapping_u32(absent), field: false }
+}
+
+pub fn loan_field(symbol: u32, absent: u64) -> LoanStep {
+    LoanStep {
+        kind: LoanStepKind::Field,
+        start: widen_u64(symbol),
+        end: 0,
+        start_name: absent,
+        end_name: absent
+    }
+}
+
+fn literal_index(in rows: ChunkSeq[Ex], id: u64, absent: u64) -> u64 {
+    match rows.try_get(id) {
+        Some(value) => if value.kind == X_LITERAL && value.a == Lit::Int && value.c == 0 {
+            value.b
+        } else {
+            absent
+        },
+        None => absent,
+    }
+}
+
+pub fn loan_position(
+    in rows: ChunkSeq[Ex],
+    id: u64,
+    range: bool,
+    start_name: u64,
+    end_name: u64,
+    absent: u64
+) -> LoanStep {
+    if let Some(value) = rows.try_get(id) {
+        if value.kind == X_BINARY && range {
+            let start = literal_index(in rows, value.b, absent);
+            let end = literal_index(in rows, value.c, absent);
+            if start < end && end != absent {
+                return LoanStep {
+                    kind: LoanStepKind::Interval,
+                    start: start,
+                    end: end,
+                    start_name: absent,
+                    end_name: absent
+                };
+            }
+            if start_name != absent || end_name != absent {
+                return LoanStep {
+                    kind: LoanStepKind::NamedInterval,
+                    start: start,
+                    end: end,
+                    start_name: start_name,
+                    end_name: end_name
+                };
+            }
+        } else {
+            let index = literal_index(in rows, id, absent);
+            if index != absent {
+                return LoanStep {
+                    kind: LoanStepKind::Element,
+                    start: index,
+                    end: index +% 1,
+                    start_name: absent,
+                    end_name: absent
+                };
+            }
+        }
+    }
+    LoanStep {
+        kind: LoanStepKind::UnknownIndex,
+        start: 0,
+        end: 0,
+        start_name: absent,
+        end_name: absent
+    }
+}
+
 // Stop at the first decisive projection. A shorter equal path aliases
 // the longer one. A missing or wrapped row cannot justify separation.
 pub copy struct LoanCursor {
@@ -320,4 +428,66 @@ pub fn first_conflict(
     } else {
         None
     }
+}
+
+// Walk towards the base and apply projections in the opposite order.
+// A finite tree has at most one visit per expression. Bound traversal
+// even if malformed links form a cycle.
+pub fn loan_chain(
+    in rows: ChunkSeq[Ex],
+    id: u64,
+    absent: u64,
+    inout links: ChunkSeq[PlaceLink]
+) -> u32 {
+    let mut cur = id;
+    let mut budget = rows.len();
+    while budget > 0 {
+        let link = place_link(in rows, cur, absent);
+        if link.parent == absent {
+            return link.root;
+        }
+        links.push(link);
+        cur = link.parent;
+        budget = budget -% 1;
+    }
+    wrapping_u32(absent)
+}
+
+fn read_link(in position: fn(u64) -> LoanStep, link: PlaceLink, absent: u64) -> LoanStep {
+    if link.field {
+        loan_field(wrapping_u32(link.operand), absent)
+    } else {
+        position(link.operand)
+    }
+}
+
+pub fn apply_chain(
+    in links: ChunkSeq[PlaceLink],
+    in position: fn(u64) -> LoanStep,
+    absent: u64,
+    inout path: ChunkSeq[LoanStep]
+) {
+    let mut i = links.len();
+    while i > 0 {
+        i = i -% 1;
+        if let Some(link) = links.try_get(i) {
+            let step = read_link(in position, link, absent);
+            push_projection(inout path, step);
+        }
+    }
+}
+
+pub fn index_link(
+    in rows: ChunkSeq[Ex],
+    in is_range: fn(u32) -> bool,
+    in bound: fn(u64) -> u64,
+    id: u64,
+    absent: u64
+) -> LoanStep {
+    if let Some(value) = rows.try_get(id) {
+        if value.kind == X_BINARY && is_range(wrapping_u32(value.a)) {
+            return loan_position(in rows, id, true, bound(value.b), bound(value.c), absent);
+        }
+    }
+    loan_position(in rows, id, false, absent, absent, absent)
 }

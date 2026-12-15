@@ -2,6 +2,43 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 publication and projection loops (#7802)
+
+**Owner review requested** for the Typst evidence matrix, tracker and
+this record. The full chapter check passed at `6d7f056d5` with 713
+theorems.
+
+In isolated kernel replay the seven arena publication claims passed
+over 5,520 declarations. The 98 loan claims passed over 1,947. Both
+used only `propext`, `Classical.choice` and `Quot.sound`. Replacing the
+parent with the operand in the executable loan traversal broke
+`collect_step_fuel`. The source path theorem accounts for every fuel
+budget and connects field and index links to a named expression.
+It assumes the supplied expression table, range decisions and bounds.
+
+The checked-source probe invokes the real optimizer on 20 inputs. Its
+four positive cases now each run a separate checked publication,
+including malformed charge, wrong handler, successful installation
+and stale replay. The expanded test exhausted the old 20-run allowance
+after 1,300,000,000 fuel. With the same 65,000,000 allowance per run
+and four additional runs, the standalone Wasm probe returned zero.
+
+```text
+env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- tail_arena_checked_source_specialization_preserves_both_observables nested_slice_loans_keep_field_and_element_order --test-threads 1
+aspect manuscript test
+```
+
+The composed CLI (`f6ccfad1fb73a04838a8e3ea638fa57ffef90511d27eb2d5a832a46669634e82`)
+passed seven extraction controls. Formatting, Clippy, automation policy,
+Bazel sync and manuscript tests passed. The 76 lint reports included
+71 partial reports with the same 1,731 warnings. The first full chapter
+run stopped at the exact import comparison after formatting wrapped an
+import. The expected import now includes that line break.
+The other 16 guest tests passed in the first run. The focused rerun of
+the expanded publication probe passed with the corrected case count.
+An independent indexed-field writeback probe returned 2 instead of 42
+on both memory widths. Its lowering and copy semantics remain open.
+
 ## Chapter 1 argument conflict scan and audit storage (#7802)
 
 **Owner review requested** for the Typst evidence rows, gap tracker and
