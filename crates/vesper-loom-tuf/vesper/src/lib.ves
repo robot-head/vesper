@@ -2979,23 +2979,34 @@ fn kd_classify(in c: ChunkSeq[u8], inout public: ChunkSeq[u8]) -> u64 {
 // name in `count`. `serde` refuses a repeated field of a typed struct, where
 // the canonical form keeps one.
 fn kd_raw_member(in src: ChunkSeq[u8], obj: u64, in name: Str, inout count: u64) -> u64 {
+    raw_member_policy(in src, obj, in name, false, inout count)
+}
+
+fn raw_member_policy(
+    in src: ChunkSeq[u8],
+    obj: u64,
+    in name: Str,
+    last: bool,
+    inout count: u64
+) -> u64 {
     count = 0;
     if at_u8(in src, obj) != BYTE_LBRACE {
         return KD_NONE;
     }
+    let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut first = KD_NONE;
     let mut i = canon_skip_ws(in src, (obj +% 1));
     if at_u8(in src, i) == BYTE_RBRACE {
         return KD_NONE;
     }
     loop {
-        let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        key.truncate(0);
         let mut err: u64 = CANON_OK;
         let key_end = canon_decode_string(in src, i, inout key, inout err);
         let value = canon_skip_ws(in src, (canon_skip_ws(in src, key_end) +% 1));
         if kd_lit_eq(in key, 0, key.len(), in name) {
             count = count +% 1;
-            if first == KD_NONE {
+            if last || first == KD_NONE {
                 first = value;
             }
         }
@@ -3895,6 +3906,202 @@ fn checkpoint_role(in encoded: Slice[u8]) -> ChunkSeq[u8] {
         }
     }
     name
+}
+
+// The local snapshot is immutable and has passed JSON and graph preflight.
+// Count the widest possible checkpoint before accepting any remote root.
+// Keep only the union of role names, never a second copy of the repository.
+pub struct Reservation {
+    wire_bytes: u64,
+    current_root: u64,
+    roots: u64,
+    role_limit: u64,
+    scratch: ChunkSeq[u8],
+    names: ChunkSeq[u8],
+    ends: ChunkSeq[u64]
+}
+
+const WIDEST_CLOCK: Str = "9999-12-31T23:59:59.999999999Z";
+const ROOT_FILE_SUFFIX: Str = ".root.json";
+const ROOT_ARRAY_DELIMITERS: u64 = 2;
+const NAME_QUOTES_AND_COLON: u64 = 3;
+
+fn floor_padding(value: u64) -> u64 {
+    let mut rest = value;
+    let mut padding = U64_DECIMAL_DIGITS_MAX -% 1;
+    while rest >= DECIMAL_BASE {
+        rest = rest / DECIMAL_BASE;
+        padding = padding -% 1;
+    }
+    padding
+}
+
+pub fn tuf_reservation_start(
+    in wire: Slice[u8],
+    current_root: u64,
+    max_roots: u64,
+    max_roles: u64
+) -> Reservation {
+    let mut state = Reservation {
+        wire_bytes: 0,
+        current_root,
+        roots: 0,
+        role_limit: max_roles,
+        scratch: ChunkSeq::new[u8](),
+        names: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64]()
+    };
+    if max_roles > MAX_ROLES_LIMIT || max_roots > MAX_ROOT_UPDATES_LIMIT {
+        return state;
+    }
+    let mut header = ChunkSeq::new[u64]();
+    let mut roots = ChunkSeq::new[u8]();
+    let mut lengths = ChunkSeq::new[u64]();
+    let mut spans = ChunkSeq::new[u64]();
+    let mut versions = ChunkSeq::new[u64]();
+    header.resize(CK_OUT_LEN, 0);
+    roots.resize(wire.len(), 0);
+    lengths.resize(max_roots, 0);
+    spans.resize(max_roles *% ROLE_SPAN_WORDS, 0);
+    versions.resize(max_roles, 0);
+    if parse_checkpoint_json_impl(
+        in wire,
+        true,
+        inout header.as_slice_mut(),
+        inout roots.as_slice_mut(),
+        inout lengths.as_slice_mut(),
+        inout spans.as_slice_mut(),
+        inout versions.as_slice_mut()
+    )
+        != CK_ERR_OK
+    {
+        return state;
+    }
+    state.roots = at_u64(in header, CK_OUT_ROOT_COUNT);
+    let clock_len = at_u64(in header, CK_OUT_VER_AT_END) -% at_u64(in header, CK_OUT_VER_AT_START);
+    state.wire_bytes = wire.len()
+        -% clock_len
+        +% WIDEST_CLOCK.len()
+        +% floor_padding(at_u64(in header, CK_OUT_TS_VER))
+        +% floor_padding(at_u64(in header, CK_OUT_SNAP_VER));
+    for i in 0..at_u64(in header, CK_OUT_ROLE_COUNT) {
+        let pos = i *% ROLE_SPAN_WORDS;
+        let start = at_u64(in spans, pos);
+        let end = at_u64(in spans, pos +% 1);
+        let name = checkpoint_role(in wire[start..end]);
+        state.names.extend(in name.as_slice());
+        state.ends.push(state.names.len());
+        state.wire_bytes = state.wire_bytes +% floor_padding(at_u64(in versions, i));
+    }
+    state
+}
+
+fn reserve_name(
+    inout state.{names, ends, role_limit, wire_bytes}: Reservation,
+    in name: ChunkSeq[u8]
+) -> bool {
+    let mut start: u64 = 0;
+    for i in 0.. state.ends.len() {
+        let end = at_u64(in state.ends, i);
+        if slices_equal(in state.names[start..end], in name.as_slice()) {
+            return true;
+        }
+        start = end;
+    }
+    if state.ends.len() >= state.role_limit {
+        return false;
+    }
+    if state.ends.len() > 0 {
+        state.wire_bytes = state.wire_bytes +% 1;
+    }
+    state.wire_bytes = state.wire_bytes
+        +% NAME_QUOTES_AND_COLON
+        +% name.len()
+        +% U64_DECIMAL_DIGITS_MAX;
+    for i in 0..name.len() {
+        let b = at_u8(in name, i);
+        if b == BYTE_QUOTE || b == BYTE_BACKSLASH {
+            state.wire_bytes = state.wire_bytes +% 1;
+        }
+    }
+    state.names.extend(in name.as_slice());
+    state.ends.push(state.names.len());
+    true
+}
+
+fn prospective_root(in file: ChunkSeq[u8], current: u64) -> bool {
+    let suffix = ROOT_FILE_SUFFIX.len();
+    if file.len() <= suffix {
+        return false;
+    }
+    let stop = file.len() -% suffix;
+    if !kd_lit_eq(in file, stop, file.len(), in ROOT_FILE_SUFFIX) {
+        return false;
+    }
+    // Match u64 filename parsing, including an optional plus and zero padding.
+    let mut start: u64 = 0;
+    if at_u8(in file, start) == BYTE_PLUS {
+        start = start +% 1;
+    }
+    while start < stop && at_u8(in file, start) == BYTE_ZERO {
+        start = start +% 1;
+    }
+    let mut version: u64 = 0;
+    rt_nonzero_u64(in file, start, stop, inout version) && version > current
+}
+
+pub fn tuf_reservation_add(
+    inout state: Reservation,
+    in file: ChunkSeq[u8],
+    in doc: ChunkSeq[u8]
+) -> bool {
+    if prospective_root(in file, state.current_root) {
+        state.roots = state.roots +% 1;
+        // The leading comma plus two brackets and the comma-separated bytes.
+        state.wire_bytes = state.wire_bytes +% ROOT_ARRAY_DELIMITERS;
+        if doc.is_empty() {
+            state.wire_bytes = state.wire_bytes +% 1;
+        }
+        for i in 0..doc.len() {
+            let digits = U64_DECIMAL_DIGITS_MAX -% floor_padding(widen_u64(at_u8(in doc, i)));
+            state.wire_bytes = state.wire_bytes +% 1 +% digits;
+        }
+    }
+    let mut count: u64 = 0;
+    let signed = raw_member_policy(
+        in doc,
+        canon_skip_ws(in doc, 0),
+        in "signed",
+        true,
+        inout count
+    );
+    let kind = raw_member_policy(in doc, signed, in "_type", true, inout count);
+    state.scratch.truncate(0);
+    if !mt_string(in doc, kind, inout state.scratch)
+        || !kd_lit_eq(in state.scratch, 0, state.scratch.len(), in SNAPSHOT_ROLE_NAME)
+    {
+        return true;
+    }
+    let meta = raw_member_policy(in doc, signed, in "meta", true, inout count);
+    if at_u8(in doc, meta) != BYTE_LBRACE {
+        return true;
+    }
+    let mut at = canon_skip_ws(in doc, meta +% 1);
+    while at_u8(in doc, at) == BYTE_QUOTE {
+        state.scratch.truncate(0);
+        let mut status = CANON_OK;
+        let end = canon_decode_string(in doc, at, inout state.scratch, inout status);
+        if status != CANON_OK || !reserve_name(inout state, in state.scratch) {
+            return false;
+        }
+        let value = canon_skip_ws(in doc, canon_skip_ws(in doc, end) +% 1);
+        at = canon_skip_ws(in doc, kd_skip_value(in doc, value));
+        if at_u8(in doc, at) != BYTE_COMMA {
+            break;
+        }
+        at = canon_skip_ws(in doc, at +% 1);
+    }
+    true
 }
 
 // Restore a canonical checkpoint emitted by the updater. The store must
