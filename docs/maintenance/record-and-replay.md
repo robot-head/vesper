@@ -100,9 +100,10 @@ by hand afterwards). It reads the library's `pub` structs, enums and functions f
 
 ```sh
 cd ../tag && cargo build -p vesper-port-harness --bin vesper-glue
-# keep at most 40 rows per function, spread over the recording (a golden is read whole by
-# include_str, which stops at 1 MiB, and a replay costs 10 to 100 ms a call):
-target/debug/vesper-glue trim /tmp/bench.raw.calls /tmp/bench/bench.calls 40   # [max row bytes]
+# keep at most 12 rows per function, spread over the recording, plus the 2 with the smallest
+# arguments (the edge cases a mutant flips; a golden is read whole by include_str, which stops
+# at 1 MiB, and a replay costs 10 to 100 ms a call, so rows are CI minutes):
+target/debug/vesper-glue trim /tmp/bench.raw.calls /tmp/bench/bench.calls 12   # [max row bytes]
 target/debug/vesper-glue crates/vesper-bench /tmp/bench/bench.calls ../vesper/crates/vesper-bench/replay
 mkdir ../vesper/crates/vesper-bench/replay/data && cp /tmp/bench/bench.calls $_
 ```
@@ -120,8 +121,8 @@ Measured:
 | Crate | Exports | Replayed | Rows | Result | Mutants |
 |---|--:|--:|--:|---|---|
 | `vesper-span` | 10 | 8 | 1,555 | 8 of 8 pass | 3 of 3 caught |
-| `vesper-bench` | 40 | 38 | 1,364 (of 56,563) | 38 of 38 pass, 3.6 min | 2 of 2 caught |
-| `vesper-kinetic` | 76 | 46 | 1,404 (of 5.2 million) | 46 of 46 pass, 5.6 min | 1 of 1 caught |
+| `vesper-bench` | 40 | 38 | 499 (of 56,563) | 38 of 38 pass, 1.4 min | 2 of 2 caught |
+| `vesper-kinetic` | 76 | 46 | 495 (of 5.2 million) | 46 of 46 pass, 2.5 min | 1 of 1 caught |
 
 `vesper-bench` has `i64`, slices of structs and struct-payload enums; `vesper-kinetic` has
 floats and `&mut [T]` buffers. The glue type-checked on the first run for each. Functions not
@@ -209,8 +210,11 @@ recorder does and its types are scalars, `Str`, slices, and structs and enums of
 Sizing (measured on span, bench and kinetic): one record run per crate (minutes, plus a
 `trim`), one `vesper-glue` run (seconds), and 1 to 3 mutants written by hand; the replay
 glue is generated (span 590 lines, bench 2,600, kinetic about 2,000). Time goes to
-`vesper test` (bench 3.6 minutes, kinetic 5.6 minutes in the evaluator at 40 rows per
-function) and to the exports the generator skips.
+`vesper test` (bench 1.4 minutes, kinetic 2.5 minutes in the evaluator at 12 rows per
+function; `aspect acceptance test-goldens` reruns only the tests a mutant must fail, with
+`--filter`, about 5 seconds each) and to the exports the generator skips. A replay is CI
+time: keep the rows per function low and rely on the smallest-input rows and mutants for
+adequacy, not volume.
 
 - Recordable exports (759 of 1,264 in R9/R10, 1,606 of 2,516 in the tree): record, trim,
   generate, run, write mutants. About a lane-day per large crate, a few hours per small one.
