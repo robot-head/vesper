@@ -298,6 +298,7 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/ArenaParameters.lean",
         "packages/vesper-egraph/proofs/ArenaBuilder.lean",
         "packages/vesper-egraph/proofs/ArenaJump.lean",
+        "packages/vesper-egraph/proofs/ArenaInsertion.lean",
     ],
     "ArenaGraphProofs": [
         "packages/vesper-egraph/proofs/ArenaGraphMemo.lean",
@@ -3320,6 +3321,39 @@ fn main() -> u64 {
     rejected.position = src;
     rejected.jump(dest, in check.as_slice());
     if rejected.ok() || rejected.f.insts.len() != 0 || rejected.f.dests.len() != 0 { return 39; }
+    // The build step refuses both an absent position and a filled block.
+    let empty_args = ChunkSeq::new[u32]();
+    let mut nowhere = new_builder(sig, in abi.as_slice());
+    let edge = nowhere.create_block();
+    nowhere.jump(edge, in empty_args.as_slice());
+    if nowhere.ok() || nowhere.f.insts.len() != 0 || nowhere.ssa.pred_pool.len() != 0 { return 40; }
+    let mut several = new_builder(sig, in abi.as_slice());
+    let left = several.create_block();
+    let right = several.create_block();
+    let alpha = several.create_block();
+    let beta = several.create_block();
+    let gamma = several.create_block();
+    several.position = alpha;
+    several.srcloc = 517;
+    several.jump(left, in empty_args.as_slice());
+    if !several.ok() || several.f.inst(several.last).srcloc != 517 { return 41; }
+    several.position = beta;
+    several.jump(right, in empty_args.as_slice());
+    several.position = gamma;
+    several.jump(left, in empty_args.as_slice());
+    // A non-contiguous predecessor list must be relocated before appending.
+    if !several.ok() || several.f.insts.len() != 3 || several.ssa.pred_pool.len() != 4 { return 43; }
+    match several.ssa.preds.try_get(w(left)) {
+        Some(ids) => {
+            if ids.l0 != 2 || ids.ln != 2 { return 44; }
+        },
+        None => return 45,
+    }
+    if u32_at(in several.ssa.pred_pool, 2) != 0 || u32_at(in several.ssa.pred_pool, 3) != 2 {
+        return 46;
+    }
+    several.jump(right, in empty_args.as_slice());
+    if several.ok() || several.f.insts.len() != 3 || several.ssa.pred_pool.len() != 4 { return 47; }
     42
 }
 """
@@ -5887,6 +5921,79 @@ def _guard_deps(key, recursive):
     return [_RESUME_EMITTED + name + _ARENA_FUEL + ("._f" if name in back else "") for name in _GUARD_LOOPS[key]]
 
 _RESUME_DEPS = {
+    _TRANSFER + "mark_fields": [_TRANSFER + "mark", _TRANSFER + "extraStatus"],
+    _TRANSFER + "mark_done": [_RESUME_OPEN + "F1", _TRANSFER + "mark", _TRANSFER + "widen"],
+    _TRANSFER + "mark_more": [_RESUME_OPEN + "F1", _TRANSFER + "extraStatus"],
+    _TRANSFER + "status_loop": [_TRANSFER + "mark_done", _TRANSFER + "mark_more", _TRANSFER + "updateAt"],
+    _TRANSFER + "set_status": [
+        _TRANSFER + "status_loop", _RESUME_OPEN + "F", _TRANSFER + "markAt",
+    ] + _guard_deps("F", ["F4", "F5"]),
+    _TRANSFER + "mark_set": [_TRANSFER + "mark", _TRANSFER + "extraStatus"],
+    _TRANSFER + "marked_size": [_TRANSFER + "markAt", _TRANSFER + "mark_fields"],
+    _TRANSFER + "ensure_layout": [
+        _TRANSFER + "set_status", _RESUME_OPEN + "H", _TRANSFER + "ensure",
+        _RESUME_EMITTED + "Func::append_block", _RESUME_EMITTED + "Builder::is_filled",
+    ] + _guard_deps("H", []),
+    _TRANSFER + "move_done": [_RESUME_OPEN + "L7", _TRANSFER + "appended"],
+    _TRANSFER + "move_more": [_RESUME_OPEN + "L7", _TRANSFER + "copyPred", _RESUME_EMITTED + "u32_at"],
+    _TRANSFER + "move_preds": [_TRANSFER + "copyPreds", _TRANSFER + "move_done", _TRANSFER + "move_more"],
+    _TRANSFER + "list_exact": [
+        _TRANSFER + "move_preds", _RESUME_OPEN + "L", _TRANSFER + "addPred",
+    ] + _guard_deps("L", ["L8", "L10"]),
+    _TRANSFER + "declaration_loop": [_TRANSFER + "declared", _TRANSFER + "declare_step", _TRANSFER + "expand"],
+    _TRANSFER + "predecessor": [
+        _TRANSFER + "declaration_loop", _TRANSFER + "list_exact", _RESUME_OPEN + "C", _TRANSFER + "register",
+        _RESUME_EMITTED + "Ssa::declare_block_predecessor" + _ARENA_FUEL,
+    ],
+    _TRANSFER + "no_results": [
+        _RESUME_OPEN + "R", _RESUME_OPEN + "R1", _RESUME_EMITTED + "Func::put_inst", _TRANSFER + "noResults",
+    ] + _guard_deps("R", ["R2", "R4"]),
+    _TRANSFER + "build_run": [
+        _RESUME_OPEN + "B", _TRANSFER + "actualBuild", _TRANSFER + "no_results", _TRANSFER + "emitJump",
+        _RESUME_EMITTED + "Func::make_inst", _RESUME_EMITTED + "Func::append_inst", _RESUME_EMITTED + "Func::set_srcloc",
+        _RESUME_EMITTED + "is_terminator",
+    ],
+    _TRANSFER + "build_fuel": [
+        _TRANSFER + "no_results", _TRANSFER + "emitJump", _TRANSFER + "recorded", _RESUME_EMITTED + "Func::dest",
+    ] + _guard_deps("B", ["B21", "B23", "B24", "B25", "B26", "B27", "B28", "B29", "B30", "B31", "B32", "B33"]),
+    _TRANSFER + "build_jump": [
+        _TRANSFER + "ensure_layout", _TRANSFER + "predecessor", _TRANSFER + "set_status", _TRANSFER + "marked_size",
+        _TRANSFER + "build_run", _TRANSFER + "build_fuel",
+    ],
+    _TRANSFER + "Kept.self": [_TRANSFER + "Kept"],
+    _TRANSFER + "Kept.trans": [_TRANSFER + "Kept"],
+    _TRANSFER + "kept_write": [_TRANSFER + "Kept", _RESUME_EMITTED + "Func::put_blk", _TRANSFER + "widen"],
+    _TRANSFER + "linked_block": [
+        _TRANSFER + "kept_write", _TRANSFER + "Kept.trans", _TRANSFER + "Kept.self",
+        _RESUME_EMITTED + "Func::append_block",
+    ],
+    _TRANSFER + "ensured": [_TRANSFER + "linked_block", _TRANSFER + "mark_fields", _TRANSFER + "ensure"],
+    _TRANSFER + "put_inst_reads": [_RESUME_EMITTED + "Func::put_inst", _RESUME_EMITTED + "Func::inst", _TRANSFER + "widen"],
+    _TRANSFER + "put_blk_reads": [_RESUME_EMITTED + "Func::put_blk", _RESUME_EMITTED + "Func::blk", _TRANSFER + "widen"],
+    _TRANSFER + "append_write": [_TRANSFER + "put_inst_reads", _TRANSFER + "put_blk_reads", _TRANSFER + "kept_write"],
+    _TRANSFER + "append_read": [_TRANSFER + "append_write", _RESUME_EMITTED + "Func::append_inst"],
+    _TRANSFER + "placed": [
+        _TRANSFER + "append_read", _TRANSFER + "narrow", _TRANSFER + "put_inst_reads",
+        _TRANSFER + "layOut", _RESUME_EMITTED + "Func::set_srcloc",
+    ],
+    _TRANSFER + "kept_param": [_TRANSFER + "Kept", _RESUME_EMITTED + "Func::param"],
+    _TRANSFER + "kept_enter": [_TRANSFER + "kept_param", _TRANSFER + "enter", _RESUME_EMITTED + "Func::dest"],
+    _TRANSFER + "inserted_jump": [
+        _TRANSFER + "placed", _TRANSFER + "ensured", _TRANSFER + "mark_set", _TRANSFER + "Stored",
+    ],
+    _TRANSFER + "stored_operands": [_TRANSFER + "kept_enter", _TRANSFER + "jumpOperands", _TRANSFER + "placedRow"],
+    _TRANSFER + "build_denied": [
+        _TRANSFER + "actualBuild", _RESUME_EMITTED + "Builder::fail", _RESUME_EMITTED + "Builder::build" + _ARENA_FUEL,
+        _RESUME_EMITTED + "Builder::is_filled", _RESUME_OPEN + "H", _RESUME_OPEN + "B",
+    ],
+    _ARENA + "insertion_link": [
+        _TRANSFER + "inserted_jump", _TRANSFER + "stored_operands", _TRANSFER + "build_jump",
+        _ARENA + "submitted_link", _ARENA + "insertAt", _ARENA + "insertReport", _ARENA + "fromRow",
+    ],
+    _ARENA + "insertions_total": [
+        _ARENA + "submissions_total", _ARENA + "insertion_link", _ARENA + "routed_agree",
+        _ARENA + "fromCode", _ARENA + "fromEvidence",
+    ],
     _TRANSFER + "forward_jump": [
         _TRANSFER + "all_checked", _TRANSFER + "arguments_iff", _TRANSFER + "dest_exact",
         _TRANSFER + "no_error", _TRANSFER + "accepted_block", _TRANSFER + "instruction",
