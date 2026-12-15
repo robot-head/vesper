@@ -2,19 +2,22 @@ namespace Lookup.Vesper.InternerProof
 
 /- Read the actual packed punctuation records. The table is a 256-entry
 product and the emitted dynamic read projects one entry per branch. -/
-set_option maxRecDepth 4096 in
+section PackedPunctuation
+local macro "punctuation_recursion_budget" : command => `(set_option maxRecDepth 4096)
+punctuation_recursion_budget
+
 theorem read_plus : byte_info 43 = 1096042755591 := by rfl
 
-set_option maxRecDepth 4096 in
 theorem read_le : byte_info 60 = 87120160832775 := by rfl
 
-set_option maxRecDepth 4096 in
 theorem read_mask (x : UInt64) : byte_info x = byte_info (x &&& 255) := by
   unfold byte_info
   dsimp only
   have mask : ((x &&& 255) &&& 255) = (x &&& 255) := by
     rw [UInt64.and_assoc, UInt64.and_self]
   rw [mask]
+
+end PackedPunctuation
 
 theorem field_exact (w : UInt64) (i : UInt32) (small : i.toNat < 64) :
     (field w i).toNat = w.toNat / 2^i.toNat % 256 := by
