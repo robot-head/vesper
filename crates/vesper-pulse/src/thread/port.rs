@@ -6,6 +6,12 @@
 //! the entry point runs it, so no Rust code is on the stack below it but the
 //! entry point itself. A scope joins every thread it started before it
 //! returns, which is what lets a thread borrow from its caller's stack.
+//!
+//! Known difference from `std`: the name is the OS thread name (`comm`, what
+//! debuggers and `top` show), but Rust cannot adopt a name on a thread it did
+//! not start, so `std::thread::current().name()` and the panic hook's
+//! "thread '...' panicked" line say `<unnamed>` for these threads. Nothing in
+//! the crate reads the Rust name; `ThreadId` works as usual.
 #![allow(unsafe_code)]
 use crate::port::epoll as port;
 use std::{
