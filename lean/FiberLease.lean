@@ -1,4 +1,5 @@
 import Std
+import Lean.Elab.BuiltinTerm
 
 /- A single worker-local stack lease. The driver owns it while a read
    is outstanding. A request identity includes its park generation.
@@ -217,7 +218,17 @@ namespace Vesper.FiberLease.Worker
 Read all three bodies, rejecting unsupported syntax, including extra code
 after a return. The interpreted fragment operates on booleans, unsigned
 comparisons, checked subtraction, and optional terminal results. -/
-def source : String := include_str "../crates/vesper-fiber-abi/src/escrow/policy.rs"
+
+-- Reify only the input bytes. Decoding a long string literal inside the
+-- kernel exceeds the native auditor's memory budget. All tokenization,
+-- parsing and evaluation still run in the kernel.
+open Lean Elab in
+local elab "rust_bytes " path:str : term => do
+  let .lit (.strVal text) ← Term.elabTerm (← `(include_str $path)) none
+    | throwError "expected a Rust source literal"
+  Meta.mkListLit (mkConst ``UInt8) (text.toUTF8.data.toList.map toExpr)
+
+def source : List UInt8 := rust_bytes "../crates/vesper-fiber-abi/src/escrow/policy.rs"
 
 inductive Test where
   | current | admitted | vacant | finished | uncancelled | empty
@@ -246,15 +257,15 @@ structure Policy where
 
 -- The grammar consists entirely of ASCII tokens. Scan the original bytes
 -- so kernel replay need not decode the whole file through String.toList.
-def tokens (src : String) : List String :=
-  let chars := src.toUTF8.data.toList.map fun byte => Char.ofNat byte.toNat
+def tokens (src : List UInt8) : List String :=
+  let chars := src.map fun byte => Char.ofNat byte.toNat
   (chars.splitOnP Char.isWhitespace).filterMap
     fun word => if word.isEmpty then none else some (String.ofList word)
 
 def conjunction (words : List String) : Option (List Test) :=
   (words.splitOn "&&").mapM parseTest
 
-noncomputable def parse (src : String) : Option Policy := do
+noncomputable def parse (src : List UInt8) : Option Policy := do
   let [[], terminal, claim, poll] := (tokens src).splitOn "pub(super)" | none
   let [["fn", "remaining_after(", "current:", "u64,", "issued:", "u64,", "index:", "usize,",
        "count:", "usize,", "occupied:", "bool,", "remaining:", "usize,", ")", "->",
@@ -733,8 +744,8 @@ theorem suffix_hidden (p : Policy) (production : parse source = some p)
 /- The two method bodies run in both scheduler adapters. Interpret only
 the lease and cancellation effects. A matching state has an admitted task
 with a live escrow lease and a worker, as required by record_exit. -/
-def taskSource : String := include_str "../crates/vesper-fiber-abi/src/cleanup.rs"
-def finishSource : String := include_str "../crates/vesper-fiber-abi/src/escrow/finish.rs"
+def taskSource : List UInt8 := rust_bytes "../crates/vesper-fiber-abi/src/cleanup.rs"
+def finishSource : List UInt8 := rust_bytes "../crates/vesper-fiber-abi/src/escrow/finish.rs"
 
 structure Cleanup where
   either : Bool
@@ -753,7 +764,7 @@ def transfer : String → Option Action
   | "shard.detach(lease);" => some .detach
   | _ => none
 
-noncomputable def parseTask (task : String) : Option (Bool × Bool × Bool) := do
+noncomputable def parseTask (task : List UInt8) : Option (Bool × Bool × Bool) := do
   let [imports, cancel, test, install, record, bound, lease, forward, fields] :=
     (tokens task).splitOn "{" | none
   guard <| imports == ["use", "super::{CancelPoint,", "Exit,", "NativeTask,", "TaskRecord};", "impl", "NativeTask"]
@@ -775,7 +786,7 @@ noncomputable def parseTask (task : String) : Option (Bool × Bool × Bool) := d
   return (← polarity "||" "&&" join, ← polarity "self.cancel.is_none()" "self.cancel.is_some()" first,
           ← polarity "self.cancel.is_some());" "self.cancel.is_none());" sent)
 
-noncomputable def parseFinish (finish : String) : Option (Bool × Action × Action) := do
+noncomputable def parseFinish (finish : List UInt8) : Option (Bool × Action × Action) := do
   let [worker, signature, decision, accept, reject] :=
     (tokens finish).splitOn "{" | none
   guard <| worker == ["use", "super::{NativeLease,", "SharedWorker,", "policy};", "impl", "SharedWorker"]
@@ -793,7 +804,7 @@ noncomputable def parseFinish (finish : String) : Option (Bool × Action × Acti
   guard <| reject == [no, "}", "}", "}"]
   return (← polarity "==" "!=" cmp, ← transfer yes, ← transfer no)
 
-noncomputable def parseCleanup (task finish : String) : Option Cleanup := do
+noncomputable def parseCleanup (task finish : List UInt8) : Option Cleanup := do
   let (either, first, sent) ← parseTask task
   let (equal, yes, no) ← parseFinish finish
   return ⟨either, first, sent, equal, yes, no⟩
@@ -839,9 +850,9 @@ def pointTag : String → Option CancelPoint
   | "CancelPoint::DuringIo," => some .duringIo
   | _ => none
 
-def dispatchSource : String := include_str "../crates/vesper-fiber-abi/src/resume.rs"
+def dispatchSource : List UInt8 := rust_bytes "../crates/vesper-fiber-abi/src/resume.rs"
 
-noncomputable def parseDispatch (src : String) : Option Dispatch := do
+noncomputable def parseDispatch (src : List UInt8) : Option Dispatch := do
   let [imports, signature, beginning, unwrap, fresh, parked] := (tokens src).splitOn "{" | none
   guard <| imports == ["use", "super::{CancelPoint,", "Event,", "NativeTask,", "OP_READ,",
       "OP_YIELD,", "State};", "impl", "NativeTask"]
@@ -870,6 +881,13 @@ def dispatch : Dispatch :=
   ⟨false, true, true, .yieldOp, true, .readOp, .beforeStart, .afterYield, .duringIo⟩
 
 theorem dispatch_decoded : parseDispatch dispatchSource = some dispatch := by decide +kernel
+
+-- Neither a truncated import nor a statement appended after the
+-- validated body can be admitted by the production decoder.
+theorem dispatch_strict :
+    parseDispatch dispatchSource.tail = none ∧
+    parseDispatch (dispatchSource ++ "return;".toUTF8.data.toList) = none := by
+  decide +kernel
 
 structure Attempt where
   requested : Bool
