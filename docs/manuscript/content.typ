@@ -214,7 +214,7 @@ The following contracts distinguish language requirements from the evidence curr
   kind: table,
 )
 
-For example, `lean/RewriteWitness.lean` requires totality to simplify checked multiplication by zero. In `lean/HandlerGrades.lean`, `fuse_arena` proves that a tail-resuming handler for byte allocations can use direct cursor updates when the initial cursor plus the grade fits the arena. The grade covers every possible returned offset. The proof preserves the result or abort, final cursor and charged work. Without the bound, an exhausted arena can skip a continuation that the fused code would run. Applying this result to emitted code still requires evidence about alignment, machine-width arithmetic and the chosen handler.
+For example, `lean/RewriteWitness.lean` requires totality to simplify checked multiplication by zero. In `lean/HandlerGrades.lean`, `fuse_arena` proves that a tail-resuming handler for byte allocations can use direct cursor updates when the initial cursor plus the grade fits the arena. The grade covers every possible returned offset. The proof preserves the result or abort, final cursor and charged work. Without the bound, an exhausted arena can skip a continuation that the fused code would run. For a statically known request, `vesper-egraph` checks the selected handler and state token, rounds the absolute cursor up to the requested alignment and charges both padding and payload. It checks the operands again after extraction. `ArenaCorrespondence.emitted_fusion` relates the extracted Vesper check to the tail handler for any continuation. For a closed function with a single labelled allocation, `vesper-optimize` can replace the call and initial state with the address and next cursor. It requires explicit `u64` literals, byte alignment and a clause that tests `p +% n <= limit` and tail-resumes with `k(p, p +% n)`. It retains the return clause. `selected_clause` proves the guard and both arguments for any accepted byte bump. A proof that the matcher selects only these semantics and that lowering preserves the result and charge remains open.
 
 === 1.4 Canonical Walkthrough: Linear Transactions and Disjoint Projections
 <ch-1-4>
@@ -292,7 +292,7 @@ The six invariants below motivate the grammar. The conflict check in §2.2 cover
 === 2.2 Surface Grammar and LL(2) Checks
 <ch-2-2>
 
-`crates/vesper-syntax/src/ll2_grammar.rs` checks the encoded productions for undefined, unreachable and unproductive nonterminals and overlapping two-token prediction sets. It computes each set to a fixed point. The printed grammar below uses shorthand. The check does not establish equivalence to that shorthand or to either production parser. For bracket suffixes the Rust tests compare predictions against lexer tokens and parsed calls, including `eff` used as a variable.
+`crates/vesper-syntax/src/ll2_grammar.rs` checks the encoded productions for undefined, unreachable and unproductive nonterminals and overlapping two-token prediction sets. It computes each set to a fixed point. The printed grammar below uses shorthand. The check does not establish equivalence to that shorthand or to either production parser. For bracket suffixes, the first token of an operand can determine whether the parser reads a type or an index. For example, `f[T](x)` instantiates a generic, while `f[(T)](x)` calls the value indexed by the parenthesized expression. The tests compare predictions with parsed calls, including `eff` and `dyn` used as variables. Resolving a qualified `dyn` path can inspect a third token. The two-token result for the encoded grammar alone does not justify this contextual classification.
 
 ```text
 (* ==================== 1. MODULES & TOP-LEVEL DECLARATIONS ============== *)
@@ -827,7 +827,7 @@ Hardware interrupt masks (`linear + lifo struct IrqGuard`, #link(<ch-24>)[Chapte
 === 3.4 Quantitative `@0` Ghost Linearity and Erasure Non-Interference
 <ch-3-4>
 
-*Relevance requirements:* Runtime control flow and runtime values cannot observe ghost data. Erased computations must terminate without runtime effects; ghost linear obligations remain checked before erasure. `lean/GhostErasure.lean` proves these properties for an annotated extension of the Appendix A operational fragment, including closed ghost resource computations; it does not establish a production compiler erasure pass or the full surface calculus. The current compiler AST has no ghost-binding representation.
+*Relevance requirements.* Runtime control flow and runtime values cannot observe ghost data. Erased computations must terminate without runtime effects. The checker must discharge ghost linear obligations before erasure. `lean/GhostErasure.lean` proves these properties for an annotated extension of the Appendix A operational fragment, including closed ghost resource computations; it does not establish a production compiler erasure pass or the full surface calculus. The AST represents ghost bindings explicitly. Stage 2 checks the resolved package with its proof terms before projecting runtime code. This check rejects, for example, a branch on a ghost value. A proof that all compiled traces agree with erasure remains open.
 
 Refinement type indices (`Slice[u8, @len]`) and zero-sized Iris-style capability witnesses (`ghost linear struct DmaSlotPerm[@slot: u32]`) share quantitative presence $rho = 0$. A ghost context may observe runtime values through read-only logical views without consuming their owned permissions; existing `@0 linear` obligations keep their usage restrictions, and `@1` runtime control flow (`if`, `match`, pointer arithmetic, I/O) can *never* inspect a `@0` binding.
 
@@ -936,7 +936,7 @@ The call contract records each parameter's pre-type and normal-return post-type,
 
 The abortive rule depends only on $upright("res")(epsilon)$, never on an effect's name: `Fail` and `Cancel` behave alike, and an open row variable is treated as abortable. Roll-back (copy-in/copy-out) is rejected: it cannot snapshot `affine`, `linear` or `pinned` places and it copies on every call. A caller that wants roll-back for a `copy` place writes it out (`let mut s = x; f(inout s)?; x = s`). A sibling argument that aborts before $f$ is entered (`f(inout x, g()?)`) has written nothing, and `E0410` still protects a `linear` `sink` sibling.
 
-_Current implementation:_ the production checker has no `~>` typestate transitions, `out` parameters, or parameter refinements yet, so every `inout` is stationary and `E0402` keeps only the moved-out-hole condition for `inout` places. Handler clauses capture snapshots taken when the handler is entered, so their facts stay valid; after an abortable handler, the code that follows joins the normal and the abort edges, so the checker drops path facts (integer values, non-zero facts) about every place the handled body wrote. The evaluator, the Cranelift backend and the Lean extraction (#link(<ch-8-2>)[§9.2]) all keep writes.
+The source checker supports scalar refinements and selected `inout` transitions, including updates of disjoint fields and fixed array elements. A proved normal postcondition does not establish stationarity on an abort edge. Checking every transition and `out` initialization through arbitrary handlers remains open. The `E0402` check for moved-out holes still applies. Handler clauses capture snapshots taken when the handler is entered, so their facts stay valid; after an abortable handler, the code that follows joins the normal and the abort edges, so the checker drops path facts (integer values, non-zero facts) about every place the handled body wrote. The evaluator, the Cranelift backend and the Lean extraction (#link(<ch-8-2>)[§9.2]) all keep writes.
 
 #_infer(
   "[T-CallProj]",
@@ -988,6 +988,8 @@ The intended Bitwuzla verification boundary is quantifier-free bit-vectors with 
 Invariant inference must be separate from individual validity queries: a finite, explicitly bounded qualifier set may generate candidate predicates, but unrestricted Horn inference is not a decidable admission rule. Query encoding and inference need deterministic work limits. Timeout, unknown, unsupported logic, or exhausted limits must reject verification rather than prove an obligation. No uniform sub-2-millisecond bound follows from decidability. The standalone interval helper evaluates only its bounded arithmetic syntax; it does not implement this solver pipeline.
 
 The source checker uses Sundance for scalar word queries. It assigns a fresh result to each direct call. For a function whose body contains only scalar input parameters, literals and supported binary operations, it also records a consistency condition. If two calls to that function both execute and all corresponding inputs agree, their results must agree. This rule leaves different functions independent. It excludes calls through mutable parameters and bodies without a checked expression. `lean/GroundCalls.lean` proves that the pairwise conditions on a finite list of calls are equivalent to the existence of a function matching every reached call. The proof starts with the interpreted argument tuples. Translating source expressions into those tuples remains a separate obligation.
+
+For checked addition, subtraction and multiplication, the source checker asks whether the operation can overflow before it assumes success on the continuing path. A postcondition that holds only after a successful operation cannot discharge the failure effect. When every visit to an expression proves it safe, the ordinary effect check can use its wrapping counterpart on a scratch copy. `lean/WordOverflow.lean` proves that the overflow tests imply exact arithmetic for arbitrary bit-vector widths. Connecting the solver wires to those words remains a separate obligation.
 
 Quantified protocol theorems belong in checked Lean proofs. The integer heap model in `lean/StrongUpdate.lean` establishes its stated snapshot properties, not equivalence to machine bit-vectors or an implemented SMT pipeline. Three rules specify the intended refinement boundary:
 
@@ -4918,7 +4920,7 @@ fn replicate_and_commit(
 
 ==== Source Atomics (`Atomic[T]`, `MemoryOrder`)
 <ch-14-4-atomics>
-For ordinary memory, a worker's write must be disjoint from all sibling reads and writes. `ScopedMemory.serializable` proves that every interleaving of two finite byte traces gives the same final memory and per-worker read results as serial execution when the traces have independent accesses. `ScopedMemory.covered` derives independence from checked half-open intervals covering every access. Showing that the compiler preserves this coverage through layout, lowering and scheduling remains open. Shared counters, flags, latches and ring indices require synchronization. The design permits updates through shared `in` borrows only for `Atomic[T]`.
+For ordinary memory, a worker's write must be disjoint from all sibling reads and writes. `ScopedMemory.serializable` proves that every interleaving of two finite byte traces gives the same final memory and per-worker read results as serial execution when the traces have independent accesses. `ScopedMemory.covered` derives independence from checked half-open intervals covering every access. `ScopedMemory.Workers.reschedule` permits any number of workers. Each worker chooses its next byte operation from private state, which may include earlier load results. For a checked execution on bounded slices, every permutation preserving the number of steps per worker is also checked and reaches the same state. Showing that the compiler preserves this coverage through layout, lowering and scheduling remains open. Shared counters, flags, latches and ring indices require synchronization. The design permits updates through shared `in` borrows only for `Atomic[T]`.
 
 - *Cell kinds:* `T` is `bool` or an integer kind (`u8`, `u16`, `u32`, `u64`, `usize`, `i8`, `i16`, `i32`, `i64`); any other `T` is rejected at the first operation (`E0821`). `Atomic::new(v)` allocates the cell like `ChunkSeq::new` and `into_inner(sink self)` consumes it and returns its contents.
 - *Mode:* `Atomic[T]` is `affine`, never `copy`, so a cell has one owner, which frees it. Workers share it only through `in` borrows (`in counter` in a spawned body, or an `in` parameter), and every operation takes the cell by `in`. Its contents are private to the operations (`E0822`): no other read, projection or constructor reaches the stored value.
@@ -13977,9 +13979,9 @@ The matrix below describes local properties of the listed models, not proofs of 
 
 The first column identifies each proof by its module under `lean/`. *A.2* refers to `MetatheoryAppendix.lean`, *A.3* to `VesperUnifiedTypeTheory.lean`, *U* to `MetatheoryUnified.lean`, and *O* to its extension `MetatheoryOpen.lean`. Only U and O concern the unified runtime.
 
-#let _matrix-citations(mark, module, ns, ..names) = {
+#let _matrix-citations(mark, module, ns, chapter: none, ..names) = {
   let proofs = names.pos()
-  metadata((module: module, theorems: proofs.map(name => ns + "." + name)))
+  metadata((module: module, theorems: proofs.map(name => ns + "." + name), chapter: chapter))
   let label = text(fill: _accent, weight: "bold", mark)
   let citations = proofs.map(name => text(
     font: "DejaVu Sans Mono", size: 7.5pt, hyphenate: false,
@@ -14030,13 +14032,13 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
     [#_core("call_proj_axm_exclusivity", "semver_narrowing_preserves_disjoint") #_unified("Exchange.frame_snapshot", "Output.initialize_disjoint_outputs")],
     [#link(<ch-4-3>)[4.3], #link(<ch-11-1>)[12.1]],
     [Exclusive projections stay disjoint under narrowing. A typed exchange preserves loans under the overlap premise. Initializing disjoint moved outputs preserves initialized loan observations and accounts for incoming owners.],
-    [#_unified("FrameSlice.checked_borrow_read", "FrameSlice.checked_sink_arguments", "FrameSlice.checked_output")],
+    [#_unified("FrameSlice.checked_borrow_read", "FrameSlice.checked_sink_arguments", "FrameSlice.checked_output", chapter: 1)],
     [#link(<ch-4-3>)[4.3], #link(<ch-4-4>)[4.4]],
     [Under the frame and ownership bounds, a borrowed copy read through an older frame takes one tick. Disjoint `sink` moves conserve owners. An `out` write initializes a moved projection with the incoming value.],
-    [#_core("pcg_join_preserves_linear_agreement", "vesper_total_linear_exhaustion") #_unified("unified_total_linear_exhaustion", "unified_linear_exhaustion_from_store")],
+    [#_core("pcg_join_preserves_linear_agreement", "vesper_total_linear_exhaustion", chapter: 1) #_unified("unified_total_linear_exhaustion", "unified_linear_exhaustion_from_store", chapter: 1)],
     [#link(<ch-5-5>)[5.5], #link(<ch-7-5>)[8.5]],
     [Successful joins of nonpoisoned inputs agree on live linear bindings. For a copy result with no exposed user effects, runs ending in a value or abort release initial and new linear owners exactly once and empty the guard stack (*Theorem 2*).],
-    [#_open("prefix_balance", "terminal_per_kind", "unified_exhaustion", "returned_owners", "clocked_return")],
+    [#_open("prefix_balance", "terminal_per_kind", "unified_exhaustion", "returned_owners", "clocked_return", chapter: 1)],
     [#link(<ch-3-3>)[3.3], #link(<ch-5-5>)[5.5]],
     [With a fresh counter, each prefix balances ticks, owners and guards. At any effect row, a typed run ending in abort or a discardable value consumes each linear handle and resumes each linear continuation once. A returned value owns exactly the unreleased linear obligations.],
     [#_modal("modevec_le_trans", "capsule_seal_produces_portable_uncontended")],
@@ -14075,33 +14077,54 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
 #let _evidence(module, ..names) = [
   #text(weight: "bold", size: 8pt, module)
   #linebreak()
-  #_matrix-citations("", module, "Vesper." + module, ..names.pos())
+  #_matrix-citations("", module, "Vesper." + module, chapter: 1, ..names.pos())
 ]
 
 #table(
   columns: (46%, 54%),
   align: (left, left),
+  inset: 7pt,
   table.header([*Module and theorem*], [*Scope of the result*]),
   [#_evidence("WalSafety", "SingleSlot.crc_correspondence", "SingleSlot.append_contract")],
   [One slot closes on success or definite failure. CRC and counter checks precede publication. Crash recovery is outside the model.],
+  [#_matrix-citations("", "WalCorrespondence", "Vesper.WalSafety.SingleSlot", "emitted_append", "emitted_handler", "emitted_examples", chapter: 1)],
+  [The extracted transaction and its failure handler agree with the slot model. The extracted entry passes its cases.],
   [#_evidence("MetatheoryUnified", "join_le_iff", "aggregate_le_iff", "inherited_restrictions", "ordered_dependency_rejected")],
   [Variant joins bound the field modes. Restrictions propagate along finite paths in a stable graph.],
+  [#_evidence("ModalCorrespondence", "emitted_merge", "converges", "exact_restrictions", "stable_solution", "solution_paths", "crossing_paths", "crossing_chain", "conflict_paths", "default_crossing", "signature_paths", "row_sweep", "row_convergence")],
+  [With the extracted bit update, repeated sweeps reach exactly the restrictions justified by paths in the supplied graph. Crossing checks include conflict masks and higher-order variance. Constructing the graph and masks remains a separate obligation.],
   [#_evidence("GroundCalls", "congruence", "extend", "reduction_exact")],
   [A finite set of reachable calls admits a total interpretation exactly when equal inputs agree for each symbol.],
-  [#_evidence("StrongUpdate", "Graph.update_iff", "Graph.allocate", "Graph.redirect_valid", "Graph.incoming_required")],
-  [Graph updates check incoming dependencies as well as the outgoing edges of the replacement.],
-  [#_evidence("HandlerEvidence", "depth_in_bounds", "lexical_load", "untouched", "spill_round_trip", "unwound_rejected")],
-  [Lexical loads resolve in the slot model. A protected spill survives, and a removed frame cannot be read.],
-  [#_evidence("HandlerGrades", "fuse_arena", "unguarded_fusion_changes_result")],
-  [Fusion needs both a grade and enough arena space. A counterexample explains why its premises matter.],
-  [#_evidence("AnvilIntegrationSafety", "permits_iff", "transitive_confinement", "empty_grant_blocks_emission")],
-  [Finite expansion chains stay within the caller’s grant under the modeled delegation checks.],
-  [#_evidence("ReleaseContract", "least_closed", "ceiling_exact", "upgrade_chain", "client_transport", "distinct_brand_rejected")],
-  [Closed capability rows account for all finite paths. A compatible export preserves client predicates over identity and cost.],
-  [#_evidence("ScopedMemory", "separate_bytes", "diamond", "covered", "commute", "serializable", "path_order", "joined_order", "split_access")],
-  [Ordering shared cuts separates half-open slices. Two covered workers with independent accesses see the same reads and final memory under every interleaving.],
-  [#_evidence("FiberLease", "stable_lease", "publication_safe", "cancellation_preserves_publication", "reading_requires_completion", "no_resume_after_exit", "stale_completion", "repeated_completion", "barrier_exact", "barrier_ready")],
-  [A lease persists through suspension. Cancelled runs preserve publication. The barrier counts matching terminal tickets once.],
+  [#_matrix-citations("", "GroundCalls", "Vesper.LoopQualifiers", "infer_terminates", "greatest_inductive_subset", "trace_sound", "infinite_trace", "exit_sound", "encoded_trace_sound", "encoded_greatest", chapter: 1)],
+  [A sound partial solver preserves retained loop qualifiers. Total exact queries find the greatest inductive subset of the candidates. The encoding theorems require coverage and, for maximality, precision.],
+  [#_evidence("WordOverflow", "unsigned_add", "unsigned_sub", "signed_add", "signed_sub", "unsigned_product", "signed_product", "unsigned_quotient")],
+  [The unsigned order, signed sign-bit, widened product and quotient tests justify exact arithmetic on the interpreted words.],
+  [#_evidence("TypedPlaceRefinements", "value_lenses_disjoint", "swap_refinement_and_ownership")],
+  [Exchanging valid disjoint fields preserves the refinement and the multiplicities of owned identities.],
+  [#_evidence("StrongUpdate", "Graph.update_iff", "Graph.allocate", "Graph.redirect_valid", "Graph.incoming_required", "Graph.alias_rejected", "Graph.call_result", "Graph.call_valid_iff")],
+  [Simultaneous updates check incoming dependencies and exclude conflicting permissions at resolved addresses.],
+  [#_evidence("HandlerEvidence", "depth_in_bounds", "lexical_load", "untouched", "spill_round_trip", "unwound_rejected", "checked_slot", "load_bounds")],
+  [Entry checks cover mode, depth and effect. The modeled slot displacement fits the ABI and a signed 64-bit immediate. Spills require disjoint writes.],
+  [#_evidence("HandlerGrades", "evaluator_matches_cps", "fuse_arena", "unguarded_fusion_changes_result")],
+  [Evaluation agrees with continuation passing for finite clauses. Arena fusion needs both a grade and enough space.],
+  [#_evidence("OperationalGhostBridge", "erasure_trace_equivalence")],
+  [Checked ghost annotations preserve the traces of the polymorphic machine.],
+  [#_evidence("ArenaCorrespondence", "emitted_instance", "emitted_lift", "emitted_cps", "emitted_evaluator", "prelude_fusion")],
+  [The extracted continuation monad agrees with the model. Lifting respects sequencing in a lawful base monad. The graded evaluator and arena rewrite agree with the generated prelude on the stated program language.],
+  [#_evidence("ArenaCorrespondence", "check_exact", "candidate_exact", "aligned", "emitted_fusion", "selected_clause", "rejected_exhaustion")],
+  [The extracted checker validates handler, token, aligned address, cursor and charge. A candidate with nonzero alignment passes exactly when it fits. An accepted byte bump preserves the guarded clause. The modeled arena aborts on exhaustion.],
+  [#_evidence("AnvilIntegrationSafety", "permits_iff", "transitive_confinement", "empty_grant_blocks_emission", "mount_chain_exact", "resource_limits_exact", "admitted_usage_bounded")],
+  [Finite expansion chains stay within the modeled grant. Mount agreement and numerical limits assume faithful host enforcement.],
+  [#_evidence("ForgeCorrespondence", "emitted_limits")],
+  [The extracted Forge limit check accepts precisely the allowed seven pairs of bounds and required nonzero inputs.],
+  [#_evidence("ReleaseContract", "least_closed", "ceiling_exact", "upgrade_chain", "client_transport", "distinct_brand_rejected", "table_exact", "table_transport", "ordered_extension", "layout_bounds")],
+  [Closed capability rows account for all finite paths. A compatible export preserves client predicates over identity and cost. Checked field layouts stay within their payload and follow the declared order.],
+  [#_evidence("ScopedMemory", "separate_bytes", "diamond", "covered", "commute", "serializable", "path_order", "joined_order", "split_access", "common_order", "address_exact", "byte_covered", "machine_serializable", "unbounded_alias")],
+  [Common inequalities survive joins. In bounded address space, accesses to ordered slices serialize if every byte lies in its slice and the layout fits. Wraparound can invalidate separation.],
+  [#_evidence("ScopedMemory", "Workers.projection", "Workers.untouched", "Workers.schedule_independent", "Workers.joined_separation", "Workers.checked_execution", "Workers.machine_schedules", "Workers.reschedule")],
+  [With checked grants and bounds, every permutation of a valid worker schedule reaches the same private states and memory, including when later requests depend on earlier reads.],
+  [#_evidence("FiberLease", "stable_lease", "publication_safe", "cancellation_preserves_publication", "reading_requires_completion", "no_resume_after_exit", "stale_completion", "repeated_completion", "barrier_exact", "barrier_ready", "complete_at", "batch_barrier")],
+  [A lease persists through suspension. Cancelled runs preserve publication. The slot counter reaches zero exactly when each admitted index has a terminal result for this generation.],
 )
 
 === A.2 Core Substructural Calculus and PCG Disjointness (`lean/MetatheoryAppendix.lean`)
