@@ -368,6 +368,7 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/ArenaPacket.lean",
         "packages/vesper-egraph/proofs/ArenaProducer.lean",
         "packages/vesper-egraph/proofs/ArenaRecords.lean",
+        "packages/vesper-egraph/proofs/ArenaOperands.lean",
     ],
     _SESSION_PROOFS: [
         "packages/vesper-egraph/proofs/ArenaSession.lean",
@@ -4271,6 +4272,48 @@ def _copy_wiring(body):
             append_planned(in self.plan, planned, inout o);
         }""" in _resume_part(body, "fn body_inst(", "\n    }"), "Changed plan transfer")
 
+def _operand_wiring(table, body):
+    _require("""if !h.binary_operands(in self.program, i, inout ops) {
+            return false;
+        }""" in _resume_part(table, "fn body_binary(", "\n    }") and
+             """append_operands(in ops, inout o);
+        if kind == INST_PLANNED {
+            append_planned(in self.plan, planned, inout o);""" in _resume_part(table, "fn body_inst(", "\n    }"),
+             "Changed binary operand selection or serialization")
+    inst = _resume_part(body, "fn inst(inout self, inout b:", "\n    }")
+    _require("""let location = w.next();
+        let (n, ops) = operand_words(inout w);""" in inst and
+             """if (kind_word & NO_READ) == 0 {
+            self.read_operands(inout b, in ops);
+        }
+        self.operand_receivers(in ops);""" in inst,
+             "Changed operand decoding or refresh")
+
+def _operand_text(table, body, api, ir):
+    _operand_wiring(table, body)
+    error, _ = catch(_operand_wiring, table.replace("append_operands(in ops, inout o);", ""), body)
+    _require(error, "Accepted missing operand words")
+    error, _ = catch(_operand_wiring, table, body.replace("self.operand_receivers(in ops);", ""))
+    _require(error, "Accepted missing receiver refresh")
+    methods = [
+        _resume_part(body, "    fn " + method + "(", "\n    }") + "\n    }"
+        for method in ["entry_read", "value", "tag_record", "read", "read_operands", "operand_receivers"]
+    ]
+    return "\n".join([
+        "impl Program {",
+        _resume_part(ir, "    pub fn op(in self,", "    pub fn tag(in self,"),
+        "}",
+        _resume_part(table, "pub struct Header {", "impl Gen {"),
+        _resume_part(body, "fn operand_words(", "fn planned_packet("),
+        _resume_part(api, "pub copy struct FuncRef {", "pub copy struct SigRef {"),
+        _resume_part(body, "pub copy struct SessionEmit {", "pub fn session_emit_none("),
+        _resume_part(body, "pub struct Body {", "impl Body {"),
+        _resume_part(body, "fn var_at(", "fn lane_type("),
+        "impl Body {",
+        "\n".join(methods).replace("inout b: Builder", "inout b: SessionBuilder"),
+        "}",
+    ])
+
 def _record_wiring(body):
     _require("""let first = self.program.block(f.b0).i0;
         let record = plan_records(
@@ -5143,6 +5186,55 @@ _SESSION_TOTAL = [
     "wrapping_shl_u64",
 ]
 
+_OPERAND_ENTRIES = {
+    "Recv": "Body::operand_receivers",
+    "Refresh": "Body::read_operands",
+    "Reg": "Body::read",
+    "Tags": "Body::tag_record",
+    "WriteOps": "append_operands",
+    "ReadOps": "operand_words",
+}
+
+_OPERAND_REGIONS = [
+    ("Recv1", "Recv1", [
+        ("Recv3", ""), ("Recv7", "Recv1"), ("Recv6", "Recv7"), ("Recv4", "Recv6"), ("Recv5", "Recv6"),
+        ("Recv2", "Recv4 Recv5"), ("Recv1", "Recv2 Recv3"),
+    ]),
+    ("Recv", "Recv1", [("Recv0", "Recv1"), ("Recv", "Recv0")]),
+    ("Tags1", "Tags1", [
+        ("Tags3", ""), ("Tags7", ""), ("Tags9", "Tags1"), ("Tags8", "Tags9"),
+        ("Tags5", "Tags7 Tags8"), ("Tags4", "Tags5"), ("Tags1", "Tags3 Tags4"),
+    ]),
+    ("Tags", "Tags1", [("Tags0", "Tags1"), ("Tags", "Tags0")]),
+    ("Reg", "Use Tags", [
+        ("Reg6", ""), ("Reg4", "Reg6"), ("Reg5", "Reg6"), ("Reg3", "Reg4 Reg5"),
+        ("Reg1", "Tags Reg3"), ("Reg2", "Reg3"), ("Reg0", "Use Tags Reg1 Reg2"), ("Reg", "Reg0"),
+    ]),
+    ("Refresh4", "Refresh4 Reg", [
+        ("Refresh3", ""), ("Refresh6", "Refresh3"), ("Refresh7", "Refresh4"),
+        ("Refresh5", "Reg Refresh7"), ("Refresh4", "Refresh5 Refresh6"),
+    ]),
+    ("Refresh8", "Refresh8 Reg", [
+        ("Refresh3", ""), ("Refresh10", "Refresh3"), ("Refresh11", "Refresh8"),
+        ("Refresh9", "Reg Refresh11"), ("Refresh8", "Refresh9 Refresh10"),
+    ]),
+    ("Refresh", "Refresh4 Refresh8", [
+        ("Refresh1", "Refresh4"), ("Refresh2", "Refresh8"), ("Refresh0", "Refresh1 Refresh2"), ("Refresh", "Refresh0"),
+    ]),
+]
+_OPERAND_REGIONS.extend([
+    (op + "1", op + "1", [(op + "4", op + "1"), (op + "2", op + "4"), (op + "3", ""), (op + "1", op + "2 " + op + "3")])
+    for op in ["WriteOps", "ReadOps"]
+])
+_OPERAND_REGIONS.extend([
+    (op, op + "1", [(op + "0", op + "1"), (op, op + "0")])
+    for op in ["WriteOps", "ReadOps"]
+])
+_OPERAND_TOTAL = [
+    "Body::entry_read", "Body::value", "var_at", "Header::binary_operands", "Header::push_operand",
+    "Header::value_index", "Program::op", "const$BINARY_RHS",
+]
+
 _RESUME_ENTRIES = {
     "Records": "plan_records",
     "Copy": "append_planned",
@@ -5176,6 +5268,7 @@ _RESUME_ENTRIES = {
 _RESUME_ENTRIES.update(_SESSION_ENTRIES)
 _RESUME_ENTRIES.update(_RESOLVER_ENTRIES)
 _RESUME_ENTRIES.update(_PLAN_ENTRIES)
+_RESUME_ENTRIES.update(_OPERAND_ENTRIES)
 
 def _resume_label(key):
     prefix = key.rstrip(_DIGITS)
@@ -5337,6 +5430,7 @@ _RESUME_REGIONS = [
 _RESUME_REGIONS.extend(_SESSION_REGIONS)
 _RESUME_REGIONS.extend(_RESOLVER_REGIONS)
 _RESUME_REGIONS.extend(_PLAN_REGIONS)
+_RESUME_REGIONS.extend(_OPERAND_REGIONS)
 _RESUME_LOOPS = sorted({_resume_label(key): True for _, _, blocks in _RESUME_REGIONS for key, _ in blocks})
 _RESUME_FUSED = {
     _resume_label("D0"): _RESUME_ENTRIES["D"],
@@ -5351,13 +5445,14 @@ _RESUME_FUSED.update({
     _resume_label(tag): _RESOLVER_ENTRIES[tag.rstrip(_DIGITS)]
     for tag in ["Alias0", "Alias1", "Alias2", "Alias3", "Fetch0", "Use0"]
 })
+_RESUME_FUSED.update({_resume_label("Reg" + str(i)): _OPERAND_ENTRIES["Reg"] for i in range(7)})
 _RESUME_FUSED.update({_resume_label(tag + "0"): _PLAN_ENTRIES[tag] for tag in _PLAN_WRAPPERS})
 _PRODUCER_TOTAL = ["const$PRODUCER_" + tag for tag in _PRODUCER_TAGS] + [
     "const$PLAN_INST_INDEX", "inc", "at", "grow", "set", "plan_offset", "program_new", "Program::block",
     "const$PLAN_RECORD_WORDS", "const$PLAN_REQUEST_START", "const$PLAN_REQUEST_END", "u64_at",
     "Ops::is_comparison", "Ops::plan_cc", "Ops::word_request", "Ops::plan_word", "add", "append_record",
 ]
-_RESUME_TOTAL = _STRING_TOTAL + _SESSION_TOTAL + _RESOLVER_TOTAL + _PLAN_TOTAL + _PRODUCER_TOTAL + [
+_RESUME_TOTAL = _STRING_TOTAL + _SESSION_TOTAL + _RESOLVER_TOTAL + _PLAN_TOTAL + _PRODUCER_TOTAL + _OPERAND_TOTAL + [
     "Builder::declare_var", "const$EMPTY_KEY", "const$FIRST_TABLE", "const$HASH_MULTIPLIER", "const$HASH_SHIFT",
     "const$MAX_LOAD_PERCENT", "const$PERCENT", "key", "slot_of", "wrapping_shr_u64",
     "const$CONVERT_LAST", "const$CV_BITCAST", "const$CV_BITCAST_LE", "const$CV_UEXTEND", "is_cv", "is_unary", "ty_i64",
@@ -5403,13 +5498,15 @@ def _resume_equations(executable):
 def _resume_module(report, executable):
     proof = _resume_report(report, executable)
     equations = _resume_equations(executable)
-    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3", "J9", "B8", "B34", "O6", "N13", "I10", "Q19", "K6", "G12", "M12", "U10", "W18", "j0", "k0", "Local0", "Machine2", "Read11", "Use0", "Planned10", "Planned13", "Operand0", "Coerce0", "Packet0", "Copy4", "Records5", "Load13", "Prep0", "Prep1", "DataV0"]:
+    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3", "J9", "B8", "B34", "O6", "N13", "I10", "Q19", "K6", "G12", "M12", "U10", "W18", "j0", "k0", "Local0", "Machine2", "Read11", "Use0", "Planned10", "Planned13", "Operand0", "Coerce0", "Packet0", "Copy4", "Records5", "Reg0", "Tags5", "Refresh9", "Recv4", "ReadOps2", "WriteOps2", "Load13", "Prep0", "Prep1", "DataV0"]:
         bad = executable.replace("«" + _resume_label(key) + "»", "«altered»")
         error, _ = catch(_resume_equations, bad)
         _require(error, "Accepted changed continuation blocks")
     for bad in [
         report.replace("«" + _resume_label("S1") + _ARENA_FUEL + "»", "«altered»"),
         report.replace(_RESUME_ENTRIES["D"] + ": fuel", "missing"),
+        report.replace("Body::read_operands: fuel", "Body::read_operands: total"),
+        report.replace("Header::binary_operands: total", "Header::binary_operands: partial"),
         report.replace("plan_records: fuel", "plan_records: total"),
         report.replace("Program::block: total", "Program::block: partial"),
         report.replace("append_planned: fuel", "append_planned: partial"),
@@ -5446,6 +5543,88 @@ def _resume_module(report, executable):
 
 _RESUME_CONTROL = "StatefulResumeControl.ves"
 _RESUME_CONTROL_RESULT = "42"
+def _operand_fixture(source, name):
+    fields = []
+    for line in _resume_part(source, "pub struct " + name + " {", "\n}").splitlines()[1:]:
+        raw = line.strip()
+        if not raw or raw.startswith("//"):
+            continue
+        field, colon, ty = raw.removesuffix(",").partition(": ")
+        _require(colon and field and ty, "Unexpected operand fixture field")
+        if ty.startswith("ChunkSeq["):
+            initial = "ChunkSeq::new" + ty[len("ChunkSeq"):] + "()"
+        elif ty == "bool":
+            initial = "false"
+        elif ty in ["u32", "u64"]:
+            initial = "0"
+        elif ty == "Value":
+            initial = "Value { id: invalid() }"
+        elif ty == "SessionEmit":
+            initial = "session_emit_none()"
+        else:
+            fail("Unexpected operand field type " + ty)
+        fields.append(field + ": " + initial)
+    return name + " { " + ", ".join(fields) + " }"
+
+def _operand_probe(source, body):
+    return _resume_part(body, "pub fn session_emit_none(", "\n}") + "\n}\n" + """
+fn operand_probe(inout b: SessionBuilder, x: Value, y: Value) -> bool {
+    let mut h = """ + _operand_fixture(source, "Header") + """;
+    let mut state = """ + _operand_fixture(source, "Body") + """;
+    let mut p = program_new();
+    p.ops.push(91);
+    p.ops.push(55);
+    p.ops.push(2);
+    p.ops.push(1);
+    h.index.push(0);
+    h.index.push(2);
+    h.index.push(1);
+    let i = InstRow {
+        dest: 0, ty: 0, s0: 0, s1: 0, has_token: 0, tin: 0, tout: 0, fallible: 0, op: 0, a: 1, n: 3
+    };
+    let mut ops = ChunkSeq::new[u64]();
+    if !h.binary_operands(in p, i, inout ops) || ops.len() != 2 { return false; }
+    let mut words = ChunkSeq::new[u64]();
+    words.push(81);
+    append_operands(in ops, inout words);
+    words.push(widen_u64(PLAN_BINOP));
+    words.push(SCALAR_BIN_ISUB);
+    words.push(0);
+    let mut reader = Words { args: words, at: 1 };
+    let (n, indices) = operand_words(inout reader);
+    if n != 2 || reader.at != 4 || at64(in indices, 0) != 0 || at64(in indices, 1) != 1 {
+        return false;
+    }
+    let a = temp(inout b, x);
+    let c = temp(inout b, y);
+    state.registers.push(a.id);
+    state.registers.push(c.id);
+    state.values.push(invalid());
+    state.values.push(invalid());
+    state.read_operands(inout b, in indices);
+    state.operand_receivers(in indices);
+    let left = state.value(0);
+    let right = state.value(1);
+    let r = planned_packet(inout b, inout reader, false, left, right);
+    if left.id != x.id || right.id != y.id || is_invalid(r) || reader.at != 7 { return false; }
+    let row = b.raw.f.value_inst(r.id);
+    if b.raw.f.arg(row, 0) != x.id || b.raw.f.arg(row, 1) != y.id { return false; }
+    state.entry_reads.push(y.id);
+    state.operand_receivers(in indices);
+    if state.value(0).id != y.id || state.value(1).id != y.id { return false; }
+    state.refresh_all = true;
+    state.read_operands(inout b, in indices);
+    if state.value(0).id != x.id { return false; }
+    let ok = h.index.try_set(2, 0);
+    let mut refused = ChunkSeq::new[u64]();
+    if h.binary_operands(in p, i, inout refused) || refused.len() != 1 { return false; }
+    let fixed = h.index.try_set(2, 1);
+    let missing = h.index.try_set(1, 0);
+    let mut partial = ChunkSeq::new[u64]();
+    !h.binary_operands(in p, i, inout partial) && partial.len() == 2 && b.raw.ok()
+}
+"""
+
 def _producer_probe(source):
     # Populate the complete production Ops record with distinct symbol
     # IDs. No field selection or numeric tag is inferred from the result.
@@ -6116,6 +6295,7 @@ fn main() -> u64 {
     if missing.id != invalid() || reader.at != 10 || !fixture.raw.ok() {
         return 113;
     }
+    if !operand_probe(inout fixture, lhs, rhs) { return 123; }
     let f = fixture.raw.f;
     if f.inst(f.value_inst(total.id)).op != Bin::Iadd || f.inst(f.value_inst(diff.id)).op != Bin::Isub {
         return 107;
@@ -6135,12 +6315,13 @@ fn main() -> u64 {
 }
 """
 
-def _resume_controls(ctx, artifacts, tool, prefix, source, builder, ssa, func):
+def _resume_controls(ctx, artifacts, tool, prefix, source, builder, ssa, func, body):
     probe = "\n".join([
         source,
         _resume_part(func, "pub fn new_func(", "\n\nimpl Func {"),
         _resume_part(ssa, "pub fn new_ssa(", "fn key("),
         _resume_part(builder, "pub fn new_builder(", "fn text("),
+        _operand_probe(source, body),
         _producer_probe(source),
         _RESUME_MAIN,
     ])
@@ -6164,7 +6345,8 @@ def _resume_extraction(ctx, root, artifacts, tool, prefix):
     tags = ctx.std.fs.read_to_string(root + "/" + _PLACE_CODES)
     source += "\n" + _record_text(table, util, ir, tags)
     source += "\n" + _producer_text(planner, util, table)
-    _resume_controls(ctx, artifacts, tool, prefix, source, builder, ssa, func)
+    source += "\n" + _operand_text(table, body, api, ir)
+    _resume_controls(ctx, artifacts, tool, prefix, source, builder, ssa, func, body)
     ctx.std.fs.write(artifacts + "/" + _RESUME_SOURCE, source)
     args = prefix + ["emit", "--emit"]
     executable = capture(ctx, tool, args + ["lean", _RESUME_SOURCE], artifacts)
@@ -8783,6 +8965,7 @@ _RESOLVER_FUEL_DEPS = [
     if name not in _RESUME_FUSED
 ]
 _PLAN_LOOPS = [_resume_label(key) for _, _, blocks in _PLAN_REGIONS for key, _ in blocks]
+_OPERAND_LOOPS = sorted({_resume_label(key): True for _, _, blocks in _OPERAND_REGIONS for key, _ in blocks})
 _RECORD_LOOPS = [_resume_label(tag) for tag in ["Records", "Records0", "Records1", "Records2", "Records3", "Records4", "Records5"]]
 _RECORD_FUEL_DEPS = [
     _RESUME_EMITTED + name + (_ARENA_FUEL_BODY if name in [_resume_label("Records4"), _resume_label("Records5")] else _ARENA_FUEL)
@@ -8797,7 +8980,7 @@ _RESUME_FUEL_DEPS = [
     _RESUME_EMITTED + name + (_ARENA_FUEL_BODY if name in _RESUME_BACK_EDGES else _ARENA_FUEL)
     for name in _RESUME_LOOPS
     if name not in _SESSION_LOOPS and name not in _RESOLVER_LOOPS and name not in _PLAN_LOOPS and
-       name not in _COPY_LOOPS and name not in _RECORD_LOOPS and
+       name not in _COPY_LOOPS and name not in _RECORD_LOOPS and name not in _OPERAND_LOOPS and
        name not in _RESUME_FUSED and name not in _PARAM_LOOPS and
        not any([name in block for block in _GUARD_LOOPS.values()])
 ]
@@ -8805,6 +8988,19 @@ _PARAM_FUEL_DEPS = [
     _RESUME_EMITTED + name + (_ARENA_FUEL_BODY if name in [_resume_label("P8"), _resume_label("P10")] else _ARENA_FUEL)
     for name in _PARAM_LOOPS
 ]
+def _operand_deps(group, recursive, leaders):
+    labels = sorted({
+        key: True
+        for _, _, blocks in _OPERAND_REGIONS
+        for key, _ in blocks
+        if key.rstrip(_DIGITS) == group
+    })
+    back = [group + str(i) for i in recursive]
+    return [
+        _RESUME_EMITTED + _resume_label(key) + (_ARENA_FUEL_BODY if key in back else _ARENA_FUEL)
+        for key in labels
+    ] + [_RESUME_EMITTED + _resume_label(group + str(i)) + _ARENA_FUEL_BODY for i in leaders]
+
 def _guard_deps(key, recursive):
     back = [_resume_label(tag) for tag in recursive]
     return [_RESUME_EMITTED + name + (_ARENA_FUEL_BODY if name in back else _ARENA_FUEL) for name in _GUARD_LOOPS[key]]
@@ -9272,6 +9468,102 @@ _RESUME_DEPS = {
     ],
     _PLAN_EMISSION + "indexed_guard": [
         _PLAN_EMISSION + "indexed_dispatch", _PLAN_EMISSION + "producer_guard", _PLAN_EMISSION + "emit_guard",
+    ],
+    _PLAN_EMISSION + "operand_index": [
+        _PLAN_EMISSION + "table_read", _PLAN_EMISSION + "operandIndex", _RESUME_EMITTED + "Header::value_index",
+        _RESUME_EMITTED + "Program::op", _RESUME_EMITTED + "u64_at",
+    ],
+    _PLAN_EMISSION + "operand_pair": [
+        _PLAN_EMISSION + "operand_index", _RESUME_EMITTED + "Header::binary_operands",
+        _RESUME_EMITTED + "Header::push_operand", _RESUME_EMITTED + "inc", _RESUME_EMITTED + "add",
+    ],
+    _PLAN_EMISSION + "operand_write": [
+        _PLAN_EMISSION + "writeSteps", _RESUME_OPEN + "WriteOps", _RESUME_OPEN + "WriteOps1",
+    ] + _operand_deps("WriteOps", [2, 4], [1]),
+    _PLAN_EMISSION + "operand_decode": [
+        _PLAN_EMISSION + "decodeSteps", _TRANSFER + "header", _RESUME_EMITTED + "Words::next",
+        _RESUME_OPEN + "ReadOps", _RESUME_OPEN + "ReadOps1",
+    ] + _operand_deps("ReadOps", [2, 4], [1]),
+    _PLAN_EMISSION + "operand_roundtrip": [
+        _PLAN_EMISSION + "operand_write", _PLAN_EMISSION + "operand_decode", _TRANSFER + "header_exact",
+        _PLAN_EMISSION + "cursor_after",
+    ],
+    _PLAN_EMISSION + "tag_scan": [
+        _PLAN_EMISSION + "tagSteps", _PLAN_EMISSION + "latestTag", _RESUME_OPEN + "Tags1", _RESUME_EMITTED + "at64",
+    ],
+    _PLAN_EMISSION + "tag_latest": [
+        _PLAN_EMISSION + "tag_scan", _PLAN_EMISSION + "recorded", _PLAN_EMISSION + "tagAt", _RESUME_OPEN + "Tags",
+    ] + _operand_deps("Tags", [5, 9], [1, 4, 8]),
+    _PLAN_EMISSION + "read_local": [
+        _PLAN_EMISSION + "readAt", _PLAN_EMISSION + "tag_latest", _TEMPORARY + "use_local",
+        _PLAN_EMISSION + "withRead", _PLAN_EMISSION + "carryTag", _RESUME_OPEN + "Reg", _RESUME_EMITTED + "at32",
+        _RESUME_EMITTED + "var_at",
+    ] + [_RESUME_EMITTED + _OPERAND_ENTRIES["Reg"] + _ARENA_FUEL],
+    _PLAN_EMISSION + "tags_finite": [
+        _PLAN_EMISSION + "withRead", _PLAN_EMISSION + "carryTag",
+    ],
+    _PLAN_EMISSION + "walk_step": [
+        _PLAN_EMISSION + "walkAt", _PLAN_EMISSION + "walkFuel", _PLAN_EMISSION + "sourceIndex",
+        _PLAN_EMISSION + "readAt", _RESUME_OPEN + "Refresh4", _RESUME_OPEN + "Refresh8", _RESUME_EMITTED + "at64",
+    ],
+    _PLAN_EMISSION + "walk_exact": [
+        _PLAN_EMISSION + "walk_step", _PLAN_EMISSION + "read_local", _PLAN_EMISSION + "tags_finite",
+        _TEMPORARY + "still_local", _PLAN_EMISSION + "walk",
+    ],
+    _PLAN_EMISSION + "refresh_exact": [
+        _PLAN_EMISSION + "walk_exact", _RESUME_OPEN + "Refresh", _PLAN_EMISSION + "visitCount",
+        _PLAN_EMISSION + "refreshAt", _PLAN_EMISSION + "refreshed",
+    ] + _operand_deps("Refresh", [7, 11], [4, 8, 5, 9]),
+    _PLAN_EMISSION + "walk_table": [
+        _PLAN_EMISSION + "withRead", _PLAN_EMISSION + "walk",
+    ],
+    _PLAN_EMISSION + "walk_value": [
+        _PLAN_EMISSION + "withRead", _PLAN_EMISSION + "walk",
+    ],
+    _PLAN_EMISSION + "refreshed_value": [
+        _PLAN_EMISSION + "walk_value", _PLAN_EMISSION + "sourceIndex", _PLAN_EMISSION + "refreshed",
+    ],
+    _PLAN_EMISSION + "receiver_loop": [
+        _PLAN_EMISSION + "recvSteps", _PLAN_EMISSION + "receiveOne", _PLAN_EMISSION + "receivers",
+        _RESUME_OPEN + "Recv1", _RESUME_EMITTED + "Body::entry_read", _RESUME_EMITTED + "is_invalid",
+    ],
+    _PLAN_EMISSION + "receiver_exact": [
+        _PLAN_EMISSION + "receiver_loop", _RESUME_OPEN + "Recv",
+    ] + _operand_deps("Recv", [6, 7], [1, 2, 4, 5]),
+    _PLAN_EMISSION + "entry_exact": [
+        _RESUME_EMITTED + "Body::entry_read", _RESUME_EMITTED + "$block_Body::entry_read_0",
+    ],
+    _PLAN_EMISSION + "override_step": [
+        _PLAN_EMISSION + "receiveOne", _PLAN_EMISSION + "replaceEntry",
+    ],
+    _PLAN_EMISSION + "override_pair": [
+        _PLAN_EMISSION + "override_step", _RESUME_EMITTED + "Body::value", _TRANSFER + "access",
+    ],
+    _PLAN_EMISSION + "refreshed_operand": [
+        _PLAN_EMISSION + "override_pair", _PLAN_EMISSION + "refreshed_value", _PLAN_EMISSION + "walk_table",
+        _PLAN_EMISSION + "entry_exact", _PLAN_EMISSION + "finalBody",
+    ],
+    _PLAN_EMISSION + "pair_at_row": [
+        _PLAN_EMISSION + "operand_pair", _PLAN_EMISSION + "rowSymbol", _PLAN_EMISSION + "RowInputs.row",
+        _PLAN_EMISSION + "RowInputs.left", _PLAN_EMISSION + "RowInputs.right", _RESUME_EMITTED + "n32",
+    ],
+    _PLAN_EMISSION + "stream_exact": [
+        _PLAN_EMISSION + "pair_at_row", _PLAN_EMISSION + "selected_index", _PLAN_EMISSION + "streamAt",
+        _PLAN_EMISSION + "streamFuel", _PLAN_EMISSION + "operand_write", _PLAN_EMISSION + "operand_decode",
+        _TRANSFER + "header_exact", _PLAN_EMISSION + "cursor_after",
+    ],
+    _PLAN_EMISSION + "staged_dispatch": [
+        _PLAN_EMISSION + "stagedAt", _PLAN_EMISSION + "stagedFuel", _PLAN_EMISSION + "stream_exact",
+        _PLAN_EMISSION + "refresh_exact", _PLAN_EMISSION + "receiver_exact", _PLAN_EMISSION + "refreshed_operand",
+        _RESUME_EMITTED + "Body::value",
+    ],
+    _PLAN_EMISSION + "staged_word": [
+        _PLAN_EMISSION + "staged_dispatch", _PLAN_EMISSION + "producer_word", _PLAN_EMISSION + "transfer_word",
+        _PLAN_EMISSION + "packet_word",
+    ],
+    _PLAN_EMISSION + "staged_guard": [
+        _PLAN_EMISSION + "staged_dispatch", _PLAN_EMISSION + "producer_guard", _PLAN_EMISSION + "transfer_guard",
+        _PLAN_EMISSION + "packet_guard",
     ],
     _PLAN_EMISSION + "zero_modulus": [_PLAN_EMISSION + "planned_word", _TRANSFER + "WordOp.value"],
     _TEMPORARY + "local_hit": [

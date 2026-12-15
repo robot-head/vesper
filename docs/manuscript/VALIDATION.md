@@ -1,5 +1,9 @@
 # Manuscript publication checks
 
+## Chapter 1 scalar operand transport (#7802)
+
+**Owner review requested** for the matrix and evidence changes. The emitted operand replay through `OpEnds.olean` and `lean --run Audit.lean` checked 26 roots, 21,762 constants and 170/170 requested dependencies. Kernel replay passed with no markers and only `propext`, `Classical.choice` and `Quot.sound`. The CLI356 optimized and unoptimized controls returned 42, covering receiver overrides, refresh-all, packet subtraction, unknown operands at both sites and malformed cases. Both native builds passed (1,147 and 187 functions). Reproduce the integrated checks with `aspect manuscript chapter-one` using the tool arguments below. Arbitrary-length read-all and read-listed paths assume local SSA for visited slots, unchanged source location, ordinary reads, typed effective values and positional and capacity bounds. Gap 10 remains partial.
+
 ## Chapter 1 bootstrap and standalone regression runs (#7802)
 
 **Owner review requested** for this intermediate validation record. These runs
