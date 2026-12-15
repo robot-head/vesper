@@ -1,7 +1,10 @@
 //! Chapter 6 split frame ABI. Only the worker owns the free list and
 //! completion ring. The allocation made during admission never moves.
+// The production guards and updates are parsed by lean/FiberLease.lean.
+mod policy;
+
 use std::{
-    cell::{Cell, UnsafeCell},
+    cell::{Cell, RefCell, UnsafeCell},
     collections::VecDeque,
     rc::Rc,
     task::Poll,
@@ -199,15 +202,21 @@ impl ReapToken {
     /// Each ticket needs its own terminal CQE. An old, repeated or
     /// out-of-range index cannot advance the current generation's barrier.
     pub fn complete_at(&self, index: usize, result: u64) -> bool {
-        if self.slot.generation.get() != self.generation || index >= self.operations {
+        let Some(terminal) = self.slot.terminal.get(index) else {
             return false;
-        }
-        let terminal = &self.slot.terminal[index];
-        if terminal.get().is_some() {
+        };
+        let Some(remaining) = policy::remaining_after(
+            self.slot.generation.get(),
+            self.generation,
+            index,
+            self.operations,
+            terminal.get().is_some(),
+            self.slot.remaining.get(),
+        ) else {
             return false;
-        }
+        };
         terminal.set(Some(result));
-        self.slot.remaining.set(self.slot.remaining.get() - 1);
+        self.slot.remaining.set(remaining);
         true
     }
 }
@@ -222,13 +231,10 @@ struct ReapStatus {
 
 // Only an unsubmitted reservation may hand its payload to a preparation
 // callback. The callback consumes that capability before issuing the token.
-pub(crate) struct ReservedLease(Box<EscrowCell<ReapStatus>>);
+struct ReservedLease(Box<EscrowCell<ReapStatus>>);
 
 impl ReservedLease {
-    pub(crate) fn prepare(
-        self,
-        prepare: impl FnOnce(&mut [u8]) -> usize,
-    ) -> (NativeLease, ReapToken) {
+    fn prepare(self, prepare: impl FnOnce(&mut [u8]) -> usize) -> (NativeLease, ReapToken) {
         let mut cell = self.0;
         let operations = prepare(cell.payload());
         let slot = Rc::clone(&cell.state.slot);
@@ -248,11 +254,6 @@ impl ReservedLease {
         };
         (NativeLease(cell), token)
     }
-}
-
-pub(crate) struct PolledReap {
-    entry: ReapEntry<ReapStatus>,
-    result: Poll<()>,
 }
 
 /// Only the worker can transfer a live lease to its ring. Device-owned
@@ -297,11 +298,6 @@ impl PulseWorkerShard {
         Some(Self { pool, max_tickets })
     }
 
-    /// Reject an oversized cut before preparing or submitting any work.
-    pub(crate) fn accepts_tickets(&self, tickets: usize) -> bool {
-        tickets <= self.max_tickets
-    }
-
     pub fn acquire(
         &mut self,
         step: ReapStep,
@@ -325,7 +321,7 @@ impl PulseWorkerShard {
         Some(self.reserve(step)?.prepare(prepare))
     }
 
-    pub(crate) fn reserve(&mut self, step: ReapStep) -> Option<ReservedLease> {
+    fn reserve(&mut self, step: ReapStep) -> Option<ReservedLease> {
         let mut cell = self.pool.acquire()?;
         let slot = &cell.state.slot;
         let Some(generation) = slot.generation.get().checked_add(1) else {
@@ -340,7 +336,7 @@ impl PulseWorkerShard {
     /// A normal claim consumes the matching completion evidence. On a
     /// premature claim the caller keeps the lease and can still detach it.
     pub fn claim(&mut self, lease: NativeLease) -> Result<(), NativeLease> {
-        if lease.0.state.slot.remaining.get() != 0 {
+        if !policy::can_claim(true, false, lease.0.state.slot.remaining.get()) {
             return Err(lease);
         }
         self.pool.claim(lease.0);
@@ -349,10 +345,11 @@ impl PulseWorkerShard {
 
     pub fn detach(&mut self, lease: NativeLease) {
         self.pool.detach(lease.0, |cell| {
-            if cell.state.slot.remaining.get() != 0 {
+            let slot = &cell.state.slot;
+            let Some(result) = policy::poll_argument(slot.remaining.get(), slot.terminal[0].get())
+            else {
                 return Poll::Pending;
-            }
-            let result = cell.state.slot.terminal[0].get().unwrap_or_default();
+            };
             (cell.state.step)(cell.payload(), result)
         });
     }
@@ -362,23 +359,69 @@ impl PulseWorkerShard {
     }
 
     pub fn poll_one(&mut self) -> Option<Poll<()>> {
-        let poll = self.take_reap()?;
-        Some(self.finish_reap(poll()))
+        self.pool.poll_one()
+    }
+}
+
+/// Worker-local handle shared by the seed and standalone scheduler adapters.
+/// No mutable borrow crosses an application callback. Neither a reserved
+/// cell nor a partially polled queue entry can escape to the adapter.
+#[derive(Clone)]
+pub struct SharedWorker(Rc<RefCell<PulseWorkerShard>>);
+
+impl SharedWorker {
+    pub fn new(shard: PulseWorkerShard) -> Self {
+        Self(Rc::new(RefCell::new(shard)))
     }
 
-    // Transfer one queued lease to the poller. The callback owns only that
-    // entry, allowing other tasks to detach on this shard while it runs.
-    pub(crate) fn take_reap(&mut self) -> Option<impl FnOnce() -> PolledReap + use<>> {
-        let mut entry = self.pool.reap_ring.pop_front()?;
-        Some(move || {
-            let result = (entry.step)(&mut entry.cell);
-            PolledReap { entry, result }
-        })
+    /// Reject oversize batches before calling `prepare` or reserving a cell.
+    pub fn prepare_batch(
+        &self,
+        tickets: usize,
+        step: ReapStep,
+        prepare: impl FnOnce(&mut [u8]),
+    ) -> Option<(NativeLease, ReapToken)> {
+        let reserved = {
+            let mut shard = self.0.borrow_mut();
+            if tickets > shard.max_tickets {
+                return None;
+            }
+            shard.reserve(step)?
+        };
+        Some(reserved.prepare(|payload| {
+            prepare(payload);
+            tickets
+        }))
     }
 
-    pub(crate) fn finish_reap(&mut self, polled: PolledReap) -> Poll<()> {
-        self.pool.finish_poll(polled.entry, polled.result);
-        polled.result
+    /// A return with outstanding tickets still owes compensation. Failure,
+    /// cancellation and owner loss always transfer the lease to the ring.
+    pub fn finish(&self, lease: NativeLease, status: u64, cancelled: bool) {
+        let mut shard = self.0.borrow_mut();
+        if policy::can_claim(
+            status == crate::abi::exit::COMPLETE,
+            cancelled,
+            lease.0.state.slot.remaining.get(),
+        ) {
+            shard.pool.claim(lease.0);
+        } else {
+            shard.detach(lease);
+        }
+    }
+
+    pub fn detach(&self, lease: NativeLease) {
+        self.0.borrow_mut().detach(lease);
+    }
+
+    pub fn pending(&self) -> usize {
+        self.0.borrow().pending()
+    }
+
+    pub fn poll_one(&self) -> Option<Poll<()>> {
+        let mut entry = self.0.borrow_mut().pool.reap_ring.pop_front()?;
+        let result = (entry.step)(&mut entry.cell);
+        self.0.borrow_mut().pool.finish_poll(entry, result);
+        Some(result)
     }
 }
 

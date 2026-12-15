@@ -40,7 +40,7 @@
 //! be recovered with [`NativeRuntime::take_retained`].
 use crate::abi::exit;
 use crate::abi::{OP_READ, OP_YIELD, WORD_BYTES};
-use crate::escrow::{NativeLease, PulseWorkerShard, ReapStep, ReapToken};
+use crate::escrow::{NativeLease, PulseWorkerShard, ReapStep, ReapToken, SharedWorker};
 use crate::fiber::{Exit, Fiber, Outcome, Parked, Resumption};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -122,7 +122,7 @@ pub struct RetainedTask {
 
 #[derive(Default)]
 struct ScopeState {
-    shard: Option<PulseWorkerShard>,
+    shard: Option<SharedWorker>,
     cancelled: bool,
     live: BTreeSet<u64>,
     records: Vec<TaskRecord>,
@@ -167,7 +167,7 @@ impl Drop for NativeTask {
             scope.live.remove(&id);
             scope.dropped.push(id);
             if let Some(lease) = self.escrow.take() {
-                scope.shard.as_mut().expect("admitted worker").detach(lease);
+                scope.shard.as_ref().expect("admitted worker").detach(lease);
             }
         }
         // The fiber's own Drop then runs its best-effort fallback.
@@ -237,13 +237,8 @@ impl NativeTask {
         if let Some(scope) = &self.scope {
             let mut scope = scope.borrow_mut();
             if let Some(lease) = self.escrow.take() {
-                let shard = scope.shard.as_mut().expect("admitted worker");
-                if self.cancel.is_some() || e.status != exit::COMPLETE {
-                    shard.detach(lease);
-                } else if let Err(lease) = shard.claim(lease) {
-                    // A return with outstanding I/O still owes compensation.
-                    shard.detach(lease);
-                }
+                let shard = scope.shard.as_ref().expect("admitted worker");
+                shard.finish(lease, e.status, self.cancel.is_some());
             }
             scope.live.remove(&e.fiber_id);
             scope.records.push(TaskRecord {
@@ -661,7 +656,7 @@ impl<D: Driver<NativeTask>> NativeRuntime<D> {
     /// Install a pre-admitted worker before scheduling any fissioned task.
     pub fn with_escrow(driver: D, shard: PulseWorkerShard) -> Self {
         let runtime = Self::new(driver);
-        runtime.scope.borrow_mut().shard = Some(shard);
+        runtime.scope.borrow_mut().shard = Some(SharedWorker::new(shard));
         runtime
     }
 
@@ -688,19 +683,11 @@ impl<D: Driver<NativeTask>> NativeRuntime<D> {
         prepare: impl FnOnce(&mut Fiber, &mut [u8]),
     ) -> Option<(u64, ReapToken)> {
         let (fiber, _) = owner.as_mut()?;
-        let reserved = self
-            .scope
-            .borrow_mut()
-            .shard
-            .as_mut()
-            .filter(|shard| shard.accepts_tickets(tickets))?
-            .reserve(step)?;
         // Preparation may drop or resume another retained task. It needs
         // the scope available to transfer that task's lease to its ring.
-        let (lease, token) = reserved.prepare(|payload| {
-            prepare(fiber, payload);
-            tickets
-        });
+        let shard = self.scope.borrow().shard.clone()?;
+        let (lease, token) =
+            shard.prepare_batch(tickets, step, |payload| prepare(fiber, payload))?;
         let (fiber, file) = owner.take()?;
         let mut task = NativeTask::scoped(fiber, file, &self.scope);
         task.escrow = Some(lease);
@@ -714,7 +701,7 @@ impl<D: Driver<NativeTask>> NativeRuntime<D> {
             .borrow()
             .shard
             .as_ref()
-            .map_or(0, PulseWorkerShard::pending)
+            .map_or(0, SharedWorker::pending)
     }
     pub fn scheduler(&mut self) -> &mut Scheduler<NativeTask, D> {
         &mut self.scheduler
@@ -722,27 +709,20 @@ impl<D: Driver<NativeTask>> NativeRuntime<D> {
     pub fn driver(&mut self) -> &mut D {
         self.scheduler.driver()
     }
-    /// Run one scheduler tick and collect its results.
+    /// Run one scheduler tick and collect its results. A failed driver
+    /// cancellation must be retried before resuming a task. Its cancellation
+    /// edge can submit cleanup I/O that a later `cancel_all` would also hit.
     pub fn tick(&mut self, wait: bool) -> io::Result<bool> {
+        if !self.driver_cancelled && self.is_cancelled() {
+            self.cancel()?;
+        }
         let ran = self.scheduler.tick(wait && self.pending_reapers() == 0);
         self.collect();
-        let poll = self
-            .scope
-            .borrow_mut()
-            .shard
-            .as_mut()
-            .and_then(PulseWorkerShard::take_reap);
-        let reaped = poll.is_some_and(|poll| {
-            // Like prepare, the cleanup callback can release another task.
-            let polled = poll();
-            self.scope
-                .borrow_mut()
-                .shard
-                .as_mut()
-                .expect("admitted worker")
-                .finish_reap(polled)
-                .is_ready()
-        });
+        // Like prepare, the cleanup callback can release another task.
+        let shard = self.scope.borrow().shard.clone();
+        let reaped = shard
+            .and_then(|worker| worker.poll_one())
+            .is_some_and(|poll| poll.is_ready());
         ran.map(|ran| ran || reaped)
     }
     fn collect(&mut self) {

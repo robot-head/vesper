@@ -34,9 +34,8 @@ fn dev_null() -> File {
 /// original request stays owned here for `delay` more polls.
 #[derive(Default)]
 struct DelayedDriver {
-    pending: VecDeque<(usize, Request<NativeTask>)>,
+    pending: VecDeque<(usize, Request<NativeTask>, bool)>,
     delay: usize,
-    cancelled: bool,
     acks: usize,
     cancel_calls: usize,
     fail_cancel: usize,
@@ -69,7 +68,7 @@ impl Driver<NativeTask> for DelayedDriver {
             assert!(matches!(step, Step::Failed(ref m) if m.contains("owner retained")));
             return Ok(());
         }
-        self.pending.push_back((self.delay, request));
+        self.pending.push_back((self.delay, request, false));
         Ok(())
     }
     fn poll(&mut self, _: bool) -> Result<Vec<Finished<NativeTask>>, PollError<NativeTask>> {
@@ -82,12 +81,12 @@ impl Driver<NativeTask> for DelayedDriver {
         }
         let mut done = vec![];
         let mut keep = VecDeque::new();
-        while let Some((delay, mut request)) = self.pending.pop_front() {
+        while let Some((delay, mut request, cancelled)) = self.pending.pop_front() {
             if delay > 0 {
-                keep.push_back((delay - 1, request));
+                keep.push_back((delay - 1, request, cancelled));
                 continue;
             }
-            let result = if self.cancelled {
+            let result = if cancelled {
                 Err(vesper_pulse::driver::cancelled_error())
             } else {
                 let n = self.payload.len().min(request.buffer.len());
@@ -112,7 +111,9 @@ impl Driver<NativeTask> for DelayedDriver {
         // Acknowledge the cancellation command for every in-flight request;
         // release nothing.
         self.acks += self.pending.len();
-        self.cancelled = true;
+        for (_, _, cancelled) in &mut self.pending {
+            *cancelled = true;
+        }
         Ok(())
     }
 }
@@ -298,6 +299,88 @@ fn a_failed_driver_cancel_is_retried_then_never_repeated() {
 }
 
 #[test]
+fn retry_after_failed_cancel_cannot_target_a_new_cleanup_read() {
+    use vesper_fiber_abi::abi::{
+        EFFECT_ASYNC, FiberContext, OP_READ, OP_YIELD, ParkRequest, ResumeKind,
+    };
+    use vesper_fiber_abi::evidence::Installation;
+    use vesper_fiber_abi::fiber::vesper_fiber_park;
+
+    unsafe extern "C" fn cleanup_read(ctx: *mut FiberContext, _: u64) -> u64 {
+        // SAFETY: The running entry owns the installed async slot. The read
+        // targets the first byte of the frame, with no borrow across a park.
+        unsafe {
+            let evidence = (*(*(*ctx).evidence).slots).identity;
+            (*ctx).park = ParkRequest {
+                evidence,
+                op: OP_YIELD,
+                ..Default::default()
+            };
+            let signal = vesper_fiber_park(ctx);
+            if signal.is_null() || (*signal).kind != ResumeKind::Cancelled as u32 {
+                return exit::ABI_VIOLATION;
+            }
+            (*ctx).park = ParkRequest {
+                evidence,
+                op: OP_READ,
+                arg0: 1,
+                ..Default::default()
+            };
+            let signal = vesper_fiber_park(ctx);
+            if signal.is_null() || (*signal).kind != ResumeKind::Value as u32 {
+                return exit::FAILED;
+            }
+            (*ctx).result = (*signal).value;
+            exit::CANCELLED
+        }
+    }
+
+    let mut registry = EvidenceRegistry::new();
+    let evidence = Rc::new(
+        EvidenceVector::install(&mut registry, &[Installation::parking(EFFECT_ASYNC)]).unwrap(),
+    );
+    for fail_cancel in [1, 2] {
+        // SAFETY: The entry is static, uses one parking slot, and needs one byte.
+        let fiber = unsafe {
+            vesper_fiber_abi::Fiber::new(
+                cleanup_read,
+                0,
+                evidence.clone(),
+                Rc::new(()),
+                vesper_fiber_abi::FiberConfig {
+                    data_bytes: 1,
+                    ..Default::default()
+                },
+            )
+        }
+        .unwrap();
+        let mut rt = NativeRuntime::new(DelayedDriver {
+            fail_cancel,
+            payload: vec![42],
+            ..Default::default()
+        });
+        let id = rt.spawn(fiber, Some(dev_null()));
+        rt.tick(false).unwrap();
+        rt.cancel().unwrap_err();
+        for _ in 1..fail_cancel {
+            rt.tick(false).unwrap_err();
+            assert_eq!(rt.live(), [id]);
+            assert_eq!(rt.driver().pending(), 0);
+        }
+        rt.tick(false).unwrap();
+        assert_eq!(rt.driver().pending(), 1);
+        rt.cancel().unwrap();
+        let drained = rt.drain(4, false).unwrap();
+        assert_eq!(drained.driver.cancel_calls, fail_cancel + 1);
+        assert_eq!(drained.driver.acks, 0);
+        assert_eq!(drained.driver.released, 1);
+        assert_eq!(drained.records[0].cancelled, Some(CancelPoint::AfterYield));
+        assert_eq!(drained.records[0].status, exit::CANCELLED);
+        assert_eq!(drained.records[0].result, 1);
+    }
+}
+
+#[test]
 fn clean_shutdown_of_an_idle_runtime_and_spawn_after_cancel() {
     let (jit, evidence, clock) = setup();
     let mut rt = NativeRuntime::new(DelayedDriver::default());
@@ -420,7 +503,7 @@ fn yield_cannot_complete_a_read_even_during_cancellation() {
             .unwrap();
         rt.tick(false).unwrap();
         rt.tick(false).unwrap();
-        let (_, mut request) = rt.driver().pending.pop_front().expect("outstanding read");
+        let (_, mut request, _) = rt.driver().pending.pop_front().expect("outstanding read");
         let token = request.continuation.parked_mut().unwrap().token();
         let step = request.continuation.resume(event);
         assert!(matches!(step, Step::Failed(ref m) if m.contains("owner retained")));
