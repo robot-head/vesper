@@ -180,6 +180,14 @@ LOOM_CRATES = {
             ],
         ),
         struct(
+            name = "arm_package",
+            directory = "vesper/rdpmc/arm",
+            deps = [
+                "//crates/vesper-bench-pmu:counter_package",
+                "//crates/vesper-bench-pmu:events_port_package",
+            ],
+        ),
+        struct(
             name = "counter_package",
             directory = "vesper/rdpmc/counter",
             deps = [

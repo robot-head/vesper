@@ -1,4 +1,4 @@
-# Linux x86-64 RDPMC smoke test
+# Linux user-space performance counters
 
 Use `aspect acceptance test-host-packages --compiler /path/to/vesper`,
 or `aspect acceptance test-host-packages --stage2 bazel-bin/vesper-cli.wasm`
@@ -13,7 +13,19 @@ positive deltas, a positive monotonic interval and matching enabled and
 running times for both events. A failed final read consumes the token.
 The two counters are sampled separately. Each has its own sequence lock.
 
-The probe opens a perf group through `@vesper/bench-pmu`. It samples
+For pinned events enabled at creation use `start_x86` with the same
+window calls, or `start_arm` with `arm_before_window` and
+`arm_after_window` on Linux AArch64. Release these sessions with
+`close`. They do not request group readback. Both paths use the host
+page size and allow up to 1,024 attempts per sample. The Arm probe in
+`arm/` requests long counters and user access. It accepts event indices
+1 through 31 and uses the cycle register for index 32. The evaluator
+compared indices 0 through 34 against the existing page reader.
+Standalone Stage 2 emitted an AArch64 object with PMCCNTR_EL0 and
+PMSELR_EL0/PMXEVCNTR_EL0 accesses and instruction barriers. Live Arm
+counter access still requires a Linux AArch64 host with PMU access.
+
+The x86-64 probe opens a perf group through `@vesper/bench-pmu`. It samples
 the mapped seqlock with acquire loads, copies the 56-byte metadata
 prefix, checks user-counter access, index and width, then verifies the
 sequence before and after RDPMC. A changed or odd sequence causes a
