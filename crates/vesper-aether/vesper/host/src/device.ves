@@ -4,13 +4,16 @@ use super::tx::{valid_layout, transmit, Backends, QueueKind};
 use super::disk::{disk_new, activate};
 use super::nic::{nic_new, nic_activate, nic_reset, pending};
 use super::socket::{socket_new, socket_activate, socket_reset, socket_pending};
-use @vesper/aether-vsock::VSOCK_F_SEQPACKET;
+use @vesper/aether-block::{BlkStats, blk_stats};
+use @vesper/aether-net::{NetStats, net_stats};
+use @vesper/aether-vsock::{VSOCK_F_SEQPACKET, VsockStats, vsock_stats};
 use @vesper/aether-virtqueue::VQ_INDEX_MASK;
 use @vesper/aether-mmio::{
-    MmioState, mmio_state_new, mmio_read, mmio_write, MMIO_WINDOW_BYTES, MMIO_VIRTIO_F_VERSION_1,
-    MMIO_KIND_MASK, MMIO_PAYLOAD_SHIFT, MMIO_OK, MMIO_DO_RESET, MMIO_DO_ACTIVATE, MMIO_DO_READY_OFF,
-    MMIO_DO_READY_ON, MMIO_DO_NOTIFY, mmio_queue, mmio_queue_set_ready, mmio_run_check,
-    mmio_run_done, mmio_negotiated, mmio_interrupt_status, MMIO_DO_CONFIG, MMIO_CONFIG
+    MmioState, MmioStats, mmio_stats, mmio_state_new, mmio_read, mmio_write, MMIO_WINDOW_BYTES,
+    MMIO_VIRTIO_F_VERSION_1, MMIO_KIND_MASK, MMIO_PAYLOAD_SHIFT, MMIO_OK, MMIO_DO_RESET,
+    MMIO_DO_ACTIVATE, MMIO_DO_READY_OFF, MMIO_DO_READY_ON, MMIO_DO_NOTIFY, mmio_queue,
+    mmio_queue_set_ready, mmio_run_check, mmio_run_done, mmio_negotiated, mmio_interrupt_status,
+    MMIO_DO_CONFIG, MMIO_CONFIG
 };
 
 pub const EXIT_MMIO: u32 = 6;
@@ -40,6 +43,35 @@ pub struct Devices {
     network: Endpoint,
     vsock: Endpoint,
     backends: Backends,
+}
+
+// Everything that outlives an orderly guest halt. Neither the queue
+// addresses nor any pointers into guest RAM leave the run loop.
+pub struct DeviceReport {
+    pub disk: ChunkSeq[u8],
+    pub flushed: ChunkSeq[u8],
+    pub block: BlkStats,
+    pub network: NetStats,
+    pub vsock: VsockStats,
+    pub console_bus: MmioStats,
+    pub block_bus: MmioStats,
+    pub network_bus: MmioStats,
+    pub vsock_bus: MmioStats,
+}
+
+pub fn finish_devices(sink devices: Devices) -> DeviceReport {
+    let block = blk_stats(in devices.backends.disk.state);
+    DeviceReport {
+        block,
+        network: net_stats(in devices.backends.nic.state),
+        vsock: vsock_stats(in devices.backends.socket.state),
+        console_bus: mmio_stats(in devices.terminal.bus),
+        block_bus: mmio_stats(in devices.storage.bus),
+        network_bus: mmio_stats(in devices.network.bus),
+        vsock_bus: mmio_stats(in devices.vsock.bus),
+        disk: devices.backends.disk.data,
+        flushed: devices.backends.disk.durable,
+    }
 }
 
 // Bit i routes to interrupt vector BASE_VECTOR + i.
@@ -99,12 +131,12 @@ fn endpoint(
     }
 }
 
-pub fn devices_new(base: u64, capacity: u64, in image: Slice[u8]) -> Devices {
+pub fn devices_new(base: u64, capacity: u64, sink image: ChunkSeq[u8]) -> Devices {
     let mut sizes = ChunkSeq::new[u8]();
     sizes.resize(QUEUES *% QUEUE_BYTES, 0);
     sizes.try_write_u16_le(0, QUEUE_SIZE);
     sizes.try_write_u16_le(QUEUE_BYTES, QUEUE_SIZE);
-    let disk = disk_new(in image);
+    let disk = disk_new(sink image);
     let nic = nic_new();
     let socket = socket_new();
     let terminal = endpoint(base, capacity, VIRTIO_CONSOLE, 0, in sizes.as_slice());

@@ -14,11 +14,16 @@ use self::record::empty_record;
 pub use self::hotset::hotset_limit;
 use self::hotset::{decode_runs, first_page};
 pub use self::disk::{DISK_LIMIT, valid_disk};
-use self::device::{EXIT_MMIO, devices_new, mmio_exit, interrupt_lines};
+pub use self::device::DeviceReport;
+pub use @vesper/aether-block::BlkStats;
+pub use @vesper/aether-net::NetStats;
+pub use @vesper/aether-vsock::VsockStats;
+pub use @vesper/aether-mmio::MmioStats;
+use self::device::{EXIT_MMIO, devices_new, mmio_exit, interrupt_lines, finish_devices};
 use self::irq::{Irqs, deliver, EXIT_IRQ_WINDOW_OPEN};
 use self::trace::{
     Driver, Fixture, driver, ioctl, memory, segments, registers, map_run, unmap_run, release,
-    complete, TRACE_KVM, TRACE_LENGTH, MAP_FAILED, EINTR, GUEST_BYTE
+    complete, save_devices, TRACE_KVM, TRACE_LENGTH, MAP_FAILED, EINTR, GUEST_BYTE
 };
 
 const STDOUT: i32 = 1;
@@ -191,12 +196,15 @@ fn run(inout host: Driver, vcpu: i32, area: u64, length: u64) -> bool eff [Ffi[K
     host.exits = 0;
     let mut header = exit_header();
     let mut irqs = Irqs { delivered: 0, window: false };
-    let mut devices = devices_new(host.code, host.ram_bytes, in host.disk.as_slice());
+    let mut image = ChunkSeq::new[u8]();
+    swap(inout host.disk, inout image);
+    let mut devices = devices_new(host.code, host.ram_bytes, sink image);
     let budget = if host.console {
         MAX_CONSOLE_EXITS
     } else {
         EXIT_BUDGET
     };
+    let mut halted = false;
     while host.exits < budget {
         host.exits = host.exits +% 1;
         let (rc, err) = ioctl(inout host, vcpu, RUN, 0);
@@ -210,7 +218,11 @@ fn run(inout host: Driver, vcpu: i32, area: u64, length: u64) -> bool eff [Ffi[K
         let _ = KvmHost::snapshot(inout header, area, IO_PREFIX);
         host.failure = KvmError::UnexpectedExit(header.reason);
         if header.reason == EXIT_HLT {
-            return host.console || seen == expected;
+            if !host.console {
+                return seen == expected;
+            }
+            halted = true;
+            break;
         }
         if host.console {
             if header.reason == EXIT_MMIO {
@@ -266,6 +278,10 @@ fn run(inout host: Driver, vcpu: i32, area: u64, length: u64) -> bool eff [Ffi[K
         }
         host.output.push(wrapping_u8(byte));
         seen = seen +% 1;
+    }
+    if halted {
+        save_devices(inout host, sink finish_devices(sink devices));
+        return true;
     }
     host.failure = KvmError::ExitBudget;
     false
@@ -867,7 +883,14 @@ fn verified_run(
     if status != 0 {
         return Result::Err(host.failure);
     }
-    Result::Ok(GuestRun { limits, regions, exits: host.exits, port: PORT, port_bytes: host.output })
+    Result::Ok(GuestRun {
+        limits,
+        regions,
+        exits: host.exits,
+        port: PORT,
+        port_bytes: host.output,
+        devices: host.devices
+    })
 }
 
 fn execute(replayed: bool, pvh: bool, value: u8) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
@@ -900,7 +923,8 @@ pub struct GuestRun {
     pub regions: ChunkSeq[PlannedRegion],
     pub exits: u32,
     pub port: u16,
-    pub port_bytes: ChunkSeq[u8]
+    pub port_bytes: ChunkSeq[u8],
+    pub devices: Option[DeviceReport]
 }
 
 pub fn probe_kvm() -> Result[KvmHostLimits, KvmError] eff [Ffi[KvmHost]] {
