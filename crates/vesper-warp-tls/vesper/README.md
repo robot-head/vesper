@@ -257,6 +257,11 @@ keys together until `launch_release`. The queue reserves space across all
 connections. Each path holds its own payloads and the listener maintains
 one pending wake per owner.
 
+With prepared keys use `launch::launch_open_prepared` for incoming
+packets and `launch::launch_send_prepared` for departures. Both use the
+same reservations, owner checks and timers as the ordinary queue.
+Hold one `Prepared` value for each registered connection.
+
 * Submit application data through `launch_offer` or `launch_reply`. A
   false result leaves the packet number and queue untouched. Use
   `launch_dispatch` to identify the owner of an incoming datagram, then

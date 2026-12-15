@@ -13,7 +13,9 @@ use @vesper/warp-tls::{
 use @vesper/warp-tls::closing::expired;
 use @vesper/warp-tls::mux::Mux;
 use @vesper/warp-tls::listener::ListenerError;
-use @vesper/warp-tls::update::OneRtt;
+use @vesper/warp-tls::update::{OneRtt, Prepared};
+use @vesper/warp-tls::launch::launch_send_prepared;
+use @vesper/warp-tls::raw::raw_send_prepared;
 use @vesper/warp-tls::channel::{Channel, ChannelError, Progress, channel_send};
 use @vesper/warp-tls::ids::RouteError;
 use @vesper/warp-tls::recovery::{RecoveryError, EVENT_ACKED, EVENT_LOST};
@@ -130,6 +132,38 @@ pub fn prepare_raw(
     pending.packet
 }
 
+pub fn prepare_raw_cached(
+    inout pending: Pending,
+    inout raw: RawPath,
+    inout keys: Prepared,
+    in dcid: Slice[u8],
+    owner: Option[u64],
+    path: u64,
+    now_ns: u64
+) -> Routed eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError]
+] {
+    if retry(inout pending, inout raw.path, now_ns) {
+        return pending.packet;
+    }
+    let pn = raw.path.next_pn;
+    let parked = raw.report.parked;
+    let len = raw_send_prepared(
+        inout raw,
+        inout keys,
+        in dcid,
+        now_ns,
+        inout pending.wire.as_slice_mut()
+    );
+    hold_packet(inout pending, in raw, Option::None, owner, path, pn, parked, len)
+}
+
 // Use one owner per raw connection incarnation for the lifetime of the
 // socket. ACK-only packets and close frames need no recovery lease.
 pub fn prepare_raw_leased(
@@ -181,15 +215,7 @@ pub fn prepare_launch(
     Fail[RecoveryError],
     Fail[ListenerError]
 ] {
-    if raw.owner != Option::Some(slot) {
-        Fail::raise(ListenerError::ExpiredSlot);
-    }
-    if pending.packet.len != 0
-        && (pending.slot != Option::Some(slot) || pending.packet.path != path)
-    {
-        Fail::raise(ListenerError::ListenerConflict);
-    }
-    if retry(inout pending, inout raw.path, now_ns) {
+    if pending_launch(inout pending, slot, inout raw, path, now_ns) {
         return pending.packet;
     }
     let pn = raw.path.next_pn;
@@ -203,8 +229,76 @@ pub fn prepare_launch(
         now_ns,
         inout pending.wire.as_slice_mut()
     );
+    hold_packet(inout pending, in raw, Option::Some(slot), owner, path, pn, parked, len)
+}
+
+pub fn prepare_launch_cached(
+    inout pending: Pending,
+    inout q: LaunchQueue,
+    slot: ListenerSlot,
+    inout raw: RawPath,
+    inout keys: Prepared,
+    in dcid: Slice[u8],
+    owner: Option[u64],
+    path: u64,
+    now_ns: u64
+) -> Routed eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[ListenerError]
+] {
+    if pending_launch(inout pending, slot, inout raw, path, now_ns) {
+        return pending.packet;
+    }
+    let pn = raw.path.next_pn;
+    let parked = raw.report.parked;
+    let len = launch_send_prepared(
+        inout q,
+        slot,
+        inout raw,
+        inout keys,
+        in dcid,
+        now_ns,
+        inout pending.wire.as_slice_mut()
+    );
+    hold_packet(inout pending, in raw, Option::Some(slot), owner, path, pn, parked, len)
+}
+
+fn pending_launch(
+    inout pending: Pending,
+    slot: ListenerSlot,
+    inout raw: RawPath,
+    path: u64,
+    now_ns: u64
+) -> bool eff [Fail[ListenerError]] {
+    if raw.owner != Option::Some(slot) {
+        Fail::raise(ListenerError::ExpiredSlot);
+    }
+    if pending.packet.len != 0
+        && (pending.slot != Option::Some(slot) || pending.packet.path != path)
+    {
+        Fail::raise(ListenerError::ListenerConflict);
+    }
+    retry(inout pending, inout raw.path, now_ns)
+}
+
+fn hold_packet(
+    inout pending.{slot, packet, lease}: Pending,
+    in raw: RawPath,
+    slot: Option[ListenerSlot],
+    owner: Option[u64],
+    path: u64,
+    pn: u64,
+    parked: u64,
+    len: u64
+) -> Routed {
     if len > 0 {
-        pending.slot = Option::Some(slot);
+        pending.slot = slot;
         pending.packet = Routed { path, len };
         pending.lease = if raw.report.parked != parked {
             match owner {
