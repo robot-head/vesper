@@ -2435,4 +2435,319 @@ theorem indexed_ceiling (input : ForwardInput g b) (ready : Scratch b) (s : Span
 
 end
 
+section
+
+-- Selection ends at the diagnostic boundary. Keep the full projected
+-- state so callers can distinguish a skipped scan from an empty report.
+def collector (f : Nat) (v : L) (base start count : UInt64) :=
+  execute f (.compare v base start count)
+
+def NodeRun (v : L) (p : UInt64) (out : L) : Prop :=
+  (∃ k, ∀ f, openN (collector (f + k)) v p = ((), out)) ∧
+  ∃ k, ∀ f, «check_node$fuel» (f + k) v p = some ((), out)
+
+def EdgeRun (v : L) (name e : UInt64) (out : L) : Prop :=
+  (∃ k, ∀ f, openE (collector (f + k)) v name e = ((), out)) ∧
+  ∃ k, ∀ f, «check_edge$fuel» (f + k) v name e = some ((), out)
+
+def ceilingSpan (m : Man) : Span := ⟨m.ceil_at, m.ceil_n⟩
+def budgetSpan (d : Dep) : Span := ⟨d.eff_at, d.eff_n⟩
+
+abbrev skipMaskCost : Nat := 3
+abbrev callMaskCost : Nat := 4
+
+variable {b v out : L} {p q e : UInt64} {m : Man} {d : Dep}
+
+theorem inactive_node (skip : sbool v.hasn p = false) : NodeRun v p v := by
+  refine ⟨⟨0, fun _ => ?_⟩, skipMaskCost, fun f => ?_⟩
+  · simp only [openN, skip]
+    rfl
+  · simp only [«check_node$fuel», «$block_check_node_0$fuel», «$block_check_node_1$fuel», skip]
+    rfl
+
+theorem inactive_edge (name : UInt64) (skip : edge_target v e = Vesper.none) :
+    EdgeRun v name e v := by
+  refine ⟨⟨0, fun _ => ?_⟩, skipMaskCost, fun f => ?_⟩
+  · simp only [openE, skip, beq_self_eq_true]
+    rfl
+  · simp only [«check_edge$fuel», «$block_check_edge_0$fuel», «$block_check_edge_1$fuel»,
+      skip, beq_self_eq_true]
+    rfl
+
+theorem node_call (ap : active v p) (read : man v (sw v.psel p) = m)
+    (run : Runs (.compare v (mul p v.nc) m.ceil_at m.ceil_n) out) :
+    NodeRun v p out := by
+  obtain ⟨a, code⟩ := run.code
+  obtain ⟨b, proof⟩ := run.proof
+  refine ⟨⟨a, fun f => ?_⟩, b + callMaskCost, fun f => ?_⟩
+  · simp only [openN, ap.2, read, collector, code]
+    rfl
+  · simp only [fuel] at proof
+    rw [← Nat.add_assoc]
+    simp only [«check_node$fuel», «$block_check_node_0$fuel», «$block_check_node_2$fuel»,
+      «$block_check_node_3$fuel», ap.2, read, proof]
+    rfl
+
+theorem edge_call (name : UInt64) (target : edge_target v e = q) (live : q ≠ Vesper.none)
+    (read : dep v (sw v.ea e) = d)
+    (run : Runs (.compare v (mul q v.nc) d.eff_at d.eff_n) out) :
+    EdgeRun v name e out := by
+  obtain ⟨a, code⟩ := run.code
+  obtain ⟨b, proof⟩ := run.proof
+  refine ⟨⟨a, fun f => ?_⟩, b + callMaskCost, fun f => ?_⟩
+  · simp only [openE, target, beq_eq_false_iff_ne.mpr live, read, collector, code]
+    rfl
+  · simp only [fuel] at proof
+    rw [← Nat.add_assoc]
+    simp only [«check_edge$fuel», «$block_check_edge_0$fuel», «$block_check_edge_2$fuel»,
+      «$block_check_edge_3$fuel», target, beq_eq_false_iff_ne.mpr live, read, proof]
+    rfl
+
+theorem NodeRun.unique {u : L} (first : NodeRun v p u) (second : NodeRun v p out) : u = out := by
+  obtain ⟨i, run⟩ := first.1
+  obtain ⟨j, other⟩ := second.1
+  have lhs := run j
+  rw [Nat.add_comm] at lhs
+  exact congrArg Prod.snd (lhs.symm.trans (other i))
+
+theorem EdgeRun.unique {name : UInt64} {u : L} (first : EdgeRun v name e u)
+    (second : EdgeRun v name e out) : u = out := by
+  obtain ⟨i, run⟩ := first.1
+  obtain ⟨j, other⟩ := second.1
+  have lhs := run j
+  rw [Nat.add_comm] at lhs
+  exact congrArg Prod.snd (lhs.symm.trans (other i))
+
+end
+
+section
+
+-- Resolution of a name may be missing, or may select a package that
+-- is not active. Only live occurrences carry a budget obligation.
+def Selected (b : L) (p : UInt64) (m : Man) : Prop :=
+  ∃ i : UInt64, b.psel[p.toNat]? = some i ∧ b.mans[i.toNat]? = some m
+
+def Link (b : L) (p q j : UInt64) (d : Dep) : Prop :=
+  active b p ∧ active b q ∧ j < degree b p ∧ Slot b p j d ∧ b.pof[d.name.toNat]? = some q
+
+def declarationGraph (b : L) : Network where
+  edge := outgoing b
+  direct := row b b
+  ceiling := fun p c => ∀ m, Selected b p m → member b (ceilingSpan m) (sw b.clist c)
+  budget := fun p q c => ∀ j d, Link b p q j d → member b (budgetSpan d) (sw b.clist c)
+
+structure Declarations (b : L) : Prop where
+  table : Table b
+  capacity : budget b < UInt64.size
+  rows : b.rrow.size = b.np.toNat * b.nc.toNat
+  flags : b.queued.size = b.np.toNat
+  clear : ∀ p, active b p → sbool b.queued p = false
+  scratch : Scratch b
+  packages : ∀ p, active b p → ∃ m, Selected b p m
+  ceilings : ∀ p m, active b p → Selected b p m → ValidSpan b (ceilingSpan m)
+  budgets : ∀ p q j d, Link b p q j d → ValidSpan b (budgetSpan d)
+
+def dataView (b : L) := fixed (forward b)
+
+variable {b v l : L} {p q j : UInt64} {m : Man} {d : Dep}
+
+theorem declaration_input (ok : Declarations b) : ForwardInput (declarationGraph b) b :=
+  ⟨ok.table, ok.capacity, ok.rows, ok.flags, ok.clear, fun _ _ => Iff.rfl, fun _ _ => Iff.rfl⟩
+
+theorem view_eq (layout : Ranges b l) (frame : fixed v = fixed l) :
+    dataView v = dataView b := by
+  change forward (fixed v) = fixed (forward b)
+  rw [frame]
+  exact congrArg fixed layout.source
+
+theorem manifest_read (view : dataView v = dataView b) (selected : Selected b p m) :
+    man v (sw v.psel p) = m := by
+  change man (dataView v) (sw (dataView v).psel p) = m
+  rw [view]
+  obtain ⟨i, read, selected⟩ := selected
+  change man b (sw b.psel p) = m
+  rw [word_read, read]
+  change man b i = m
+  simp [man, selected]
+
+theorem live_name (aq : active b q) : q ≠ Vesper.none := by
+  intro eq
+  have less := UInt64.lt_iff_toNat_lt.mp aq.1
+  rw [eq] at less
+  have top : Vesper.none.toNat + 1 = UInt64.size := rfl
+  have bound := UInt64.toNat_lt b.np
+  unfold UInt64.size at top
+  omega
+
+def addressOf (b : L) (p j : UInt64) := add (beginEdge b p) j
+
+theorem selected_dependency (table : Table b) (view : dataView v = dataView b)
+    (link : Link b p q j d) :
+    dep v (sw v.ea (addressOf v p j)) = d ∧ edge_target v (addressOf v p j) = q := by
+  change dep (dataView v) (sw (dataView v).ea (addressOf (dataView v) p j)) = d ∧
+    edge_target (dataView v) (addressOf (dataView v) p j) = q
+  rw [view]
+  change dep b (sw b.ea (addressOf b p j)) = d ∧ edge_target b (addressOf b p j) = q
+  have record := slot_read table link.1 link.2.2.2.1
+  have name : sw b.pof d.name = q := by rw [word_read, link.2.2.2.2]; rfl
+  refine ⟨record, ?_⟩
+  rw [resolve_child, addressOf, record, name]
+  simp [live_name link.2.1, link.2.1.2]
+
+theorem live_link (table : Table b) (view : dataView v = dataView b)
+    (ap : active b p) (lt : j < edgeCount v p)
+    (hit : edge_target v (addressOf v p j) ≠ Vesper.none) :
+    ∃ q d, Link b p q j d := by
+  change j < edgeCount (dataView v) p at lt
+  change edge_target (dataView v) (addressOf (dataView v) p j) ≠ Vesper.none at hit
+  rw [view] at lt hit
+  change j < edgeCount b p at lt
+  change child b p j ≠ Vesper.none at hit
+  have aq := active_child (p := p) (j := j) table.flags rfl hit
+  rw [(span_fields table ap).2] at lt
+  obtain ⟨d, slot, bound⟩ := table.links p j ap lt
+  refine ⟨_, d, ap, aq, lt, slot, ?_⟩
+  rw [child, resolve_child, slot_read table ap slot] at hit ⊢
+  split
+  · rw [word_read, Array.getElem?_eq_getElem bound]
+    rfl
+  · rename_i fail
+    rw [ite_eq_right fail] at hit
+    contradiction
+
+end
+
+section
+
+variable {b v : L} {p q j : UInt64} {m : Man} {d : Dep}
+
+theorem view_span (view : dataView v = dataView b) {x : Span}
+    (valid : ValidSpan b x) : ValidSpan v x := by
+  have marks := congrArg L.marks view
+  have ids := congrArg L.ids view
+  change v.marks = b.marks at marks
+  change v.ids = b.ids at ids
+  constructor
+  · rw [ids]; exact valid.extent
+  · rw [ids]; exact valid.limit
+  · simp only [member, seen, ids, marks]
+    exact valid.targets
+
+theorem view_scratch (view : dataView v = dataView b) (ready : Scratch b) : Scratch v := by
+  have marks := congrArg L.marks view
+  have columns := congrArg L.clist view
+  have nc := congrArg L.nc view
+  change v.marks = b.marks at marks
+  change v.clist = b.clist at columns
+  change v.nc = b.nc at nc
+  constructor
+  · rw [marks]; exact ready.empty
+  · rw [marks]; exact ready.limit
+  · rw [columns, nc]; exact ready.columns
+
+theorem view_active (view : dataView v = dataView b) : active v p ↔ active b p := by
+  change active (dataView v) p ↔ active (dataView b) p
+  rw [view]
+
+theorem view_accept (view : dataView v = dataView b) (ready : Scratch b)
+    {x : Span} (valid : ValidSpan b x) (ap : active b p) :
+    accepted v (mul p v.nc) x ↔ ∀ c, row b v p c → member b x (sw b.clist c) := by
+  have width := congrArg L.nc view
+  have ids := congrArg L.ids view
+  have columns := congrArg L.clist view
+  change v.nc = b.nc at width
+  change v.ids = b.ids at ids
+  change v.clist = b.clist at columns
+  rw [mask_exact (view_span view valid) (view_scratch view ready)]
+  simp only [width, columns, member, seen, ids]
+  exact ⟨fun h c bit => h c bit.2.1 bit.2.2, fun h c lt bit => h c ⟨ap, lt, bit⟩⟩
+
+theorem selected_ceiling (ok : Declarations b) (view : dataView v = dataView b)
+    (ap : active b p) (selected : Selected b p m) :
+    NodeRun v p { v with work := #[] } ↔
+      ∀ c, row b v p c → member b (ceilingSpan m) (sw b.clist c) := by
+  have valid := ok.ceilings _ _ ap selected
+  have scan := emitted_mask (view_span view valid) (view_scratch view ok.scratch) (mul p v.nc)
+  have present := (view_active view).mpr ap
+  have read := manifest_read view selected
+  rw [← view_accept view ok.scratch valid ap]
+  constructor
+  · intro success
+    have same := (node_call present read scan).unique success
+    rwa [same] at scan
+  · exact node_call present read
+
+theorem selected_budget (ok : Declarations b) (view : dataView v = dataView b)
+    (link : Link b p q j d) (name : UInt64) :
+    EdgeRun v name (addressOf v p j) { v with work := #[] } ↔
+      ∀ c, row b v q c → member b (budgetSpan d) (sw b.clist c) := by
+  have valid := ok.budgets _ _ _ _ link
+  have scan := emitted_mask (view_span view valid) (view_scratch view ok.scratch) (mul q v.nc)
+  obtain ⟨read, target⟩ := selected_dependency ok.table view link
+  rw [← view_accept view ok.scratch valid link.2.1]
+  constructor
+  · intro success
+    have same := (edge_call name target (live_name link.2.1) read scan).unique success
+    rwa [same] at scan
+  · exact edge_call name target (live_name link.2.1) read
+
+-- Quantify over the actual slots, not just distinct package pairs.
+-- Different declarations for the same endpoints must all accept.
+def Decisions (v : L) : Prop :=
+  ∀ p, active v p →
+    NodeRun v p { v with work := #[] } ∧
+    ∀ j, j < edgeCount v p → edge_target v (addressOf v p j) ≠ Vesper.none →
+      EdgeRun v (man v (sw v.psel p)).name (addressOf v p j) { v with work := #[] }
+
+theorem decisions_iff (ok : Declarations b) (view : dataView v = dataView b)
+    (rows : ∀ p c, row b v p c ↔ Uses (declarationGraph b) p c) :
+    Decisions v ↔ ∃ solution, Checked (declarationGraph b) solution := by
+  rw [ceiling_exact]
+  constructor
+  · intro all
+    constructor
+    · intro p c used m selected
+      have bit := (rows p c).mpr used
+      have pass := (all p ((view_active view).mpr bit.1)).1
+      exact (selected_ceiling ok view bit.1 selected).mp pass c bit
+    · intro p q c _ used j d link
+      obtain ⟨_, target⟩ := selected_dependency ok.table view link
+      have lt : j < edgeCount v p := by
+        change j < edgeCount (dataView v) p
+        rw [view]
+        change j < edgeCount b p
+        rw [(span_fields ok.table link.1).2]
+        exact link.2.2.1
+      have found : edge_target v (addressOf v p j) ≠ Vesper.none := by
+        rw [target]
+        exact live_name link.2.1
+      have pass := (all p ((view_active view).mpr link.1)).2 j lt found
+      exact (selected_budget ok view link _).mp pass c ((rows q c).mpr used)
+  · rintro ⟨nodes, edges⟩ p present
+    have ap := (view_active view).mp present
+    obtain ⟨m, selected⟩ := ok.packages p ap
+    constructor
+    · exact (selected_ceiling ok view ap selected).mpr
+        (fun c bit => nodes p c ((rows p c).mp bit) m selected)
+    · intro j lt found
+      obtain ⟨q, d, link⟩ := live_link ok.table view ap lt found
+      have edge : outgoing b p q := ⟨ap, link.2.1, j, d, link.2.2⟩
+      exact (selected_budget ok view link _).mpr
+        (fun c bit => edges p q c edge ((rows q c).mp bit) j d link)
+
+theorem table_decision (ok : Declarations b) :
+    ∃ l v, IndexRuns (.build b) l ∧ Runs (.entry l) v ∧
+      (∀ p c, row b v p c ↔ Uses (declarationGraph b) p c) ∧
+      (Decisions v ↔ ∃ solution, Checked (declarationGraph b) solution) := by
+  obtain ⟨l, index, layout, valid⟩ := forward_input (declaration_input ok)
+  obtain ⟨v, run, frame, _, rows⟩ := emitted_closure valid
+  have exactRows : ∀ p c, row b v p c ↔ Uses (declarationGraph b) p c := by
+    intro p c
+    change row (forward b) v p c ↔ _
+    rw [← layout.source]
+    exact rows p c
+  exact ⟨l, v, index, run, exactRows, decisions_iff ok (view_eq layout frame) exactRows⟩
+
+end
+
 end Vesper.LoomCorrespondence
