@@ -8,19 +8,54 @@ use self::unknown_types::{param_node, fn_node};
 use self::modal_flow::{visit};
 use self::ghost::{PAIR_WORDS, marked, erased, argument};
 use self::modes_4axis::{
-    CAPSULE, SEAL, OPEN, OWNED, RESTRICTED, UNSEALABLE, symbol, bound, base_type
+    CAPSULE, SEAL, OPEN, OWNED, RESTRICTED, UNSEALABLE, symbol, bound, base_type, annotation
 };
-use self::modal_state::{Value, Flow, fail, plain, typed, find_local, ProofCall};
-use self::modal_types::{mentions, requirements, compatible, modal_bits};
+use self::modal_state::{Value, Flow, fail, plain, scoped_type, scoped_facts, find_local, ProofCall};
+use self::modal_types::{mentions, requirements, compatible, modal_bits, conflict};
 use self::modal_transfer::{loses_order, call_conflict, parameter_word};
-use self::modal_graph::{facts};
 use self::index_binders::{generic_name};
-use self::modal_signatures::{typed_contract};
+use self::modal_signatures::{contract, typed_contract, signature_error};
+use self::modal_rows::{generic_result, generic_signature};
 use self::modal_storage::{allocation};
 use self::modal_builtins::{destination, operand};
 use self::modal_resolve::{resolve, check_arguments};
 use self::ghost_purity::{intrinsic};
 use self::ghost_transfer::{proof_target, proof_argument};
+
+// Follow closed aliases only. A type parameter is not an alias lookup,
+// and the number of aliases bounds every cycle-free chain.
+fn signature_type(in a: Ast, ty: u32, generics: u32) -> u32 {
+    let mut id = base_type(in a, ty);
+    let head = type_name(in a, id);
+    if head == none() {
+        return id;
+    }
+    for i in 0..list_len(in a, generics) {
+        if head == generic_name(in a, generics, i) {
+            return id;
+        }
+    }
+    for i in 0..a.type_aliases.len() {
+        let name = type_name(in a, id);
+        if name == none() {
+            break;
+        }
+        let mut found = false;
+        for j in 0..a.type_aliases.len() {
+            if let Option::Some(alias) = a.type_aliases.at(j) {
+                if name == alias.name && list_len(in a, alias.params) == 0 {
+                    id = base_type(in a, alias.ty);
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if !found {
+            break;
+        }
+    }
+    id
+}
 
 pub fn call(
     in a: Ast,
@@ -71,7 +106,7 @@ pub fn call(
     let mut result = if f.result == none() {
         allocation(in a, in g, name, e)
     } else {
-        typed(in a, in g, f.result)
+        scoped_type(in a, in g, f.result, f.generics)
     };
     result.bits = result.bits | (bound(in a, f.name, result.name) & RESTRICTED);
     if indirect.closure != none() {
@@ -90,6 +125,7 @@ pub fn call(
         fail(inout s, GateReason::NotCallable, e);
         return result;
     }
+    let mut selected = false;
     for i in 0..count {
         let self_arg = i < receiver;
         let row = if self_arg {
@@ -141,7 +177,7 @@ pub fn call(
         let layout = modal_bits();
         let moved = pass == TyPass::Sink;
         let formal = if moved && (v.bits & layout.lifo) != 0 {
-            facts(in a, in g, p.ty)
+            scoped_facts(in a, in g, p.ty, f.generics)
         } else {
             0
         };
@@ -153,12 +189,46 @@ pub fn call(
         }
         for j in 0..list_len(in a, f.generics) {
             let generic = generic_name(in a, f.generics, j);
-            if mentions(in a, p.ty, generic) && mentions(in a, f.result, generic) {
-                if type_name(in a, base_type(in a, f.result)) == generic {
-                    result = v;
+            let input = mentions(in a, p.ty, generic);
+            let output = input && mentions(in a, f.result, generic);
+            let direct = output
+                && type_name(in a, base_type(in a, f.result)) == generic
+                && type_name(in a, base_type(in a, p.ty)) == generic;
+            let mut source = v;
+            let mut expected = none();
+            if direct && j < list_len(in a, e.b) {
+                let supplied = list_at(in a, e.b, j);
+                if conflict(v.bits, annotation(in a, supplied)) {
+                    fail(inout s, GateReason::ModeMismatch, expr_at(in a, arg.expr));
                 }
-                result.bits = result.bits | (v.bits & RESTRICTED);
+                let caller = fn_node(in a, s.owner);
+                let supplied_bits = scoped_facts(in a, in g, supplied, caller.generics);
+                source.bits = source.bits | (supplied_bits & RESTRICTED);
+                expected = signature_type(in a, supplied, caller.generics);
             }
+            let signature = expected != none() && type_at(in a, expected).kind == TYPE_FUNCTION;
+            let mut retain = false;
+            if signature {
+                typed_contract(in a, in g, inout s, expected, v, expr_at(in a, arg.expr));
+            } else if direct && selected {
+                // If there is no explicit signature, use a candidate
+                // that accepts all earlier alternatives by variance.
+                if let Option::Some(_) = signature_error(in a, in g, v, result) {
+                    contract(in a, in g, inout s, result, v, expr_at(in a, arg.expr));
+                    retain = true;
+                }
+            }
+            let (next, picked) = generic_result(
+                result,
+                source,
+                input,
+                output,
+                direct,
+                selected,
+                layout
+            );
+            result = generic_signature(result, next, retain, signature, expected, none());
+            selected = picked;
         }
     }
     result
