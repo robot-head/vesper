@@ -9813,6 +9813,62 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_parser_restores_depth_across_expression_entries() {
+    const STEM: &str = "expression-depth";
+    const PROBE: &str = r#"
+use @vesper/front::parse::{parse_tokens, parse_surface_tokens};
+use @vesper/front::diag::{diags_new};
+use @vesper/front::lex::{lex, max_diagnostics};
+use @vesper/front::util::{u8_at};
+
+fn bounded(in src: Slice[u8], surface: bool) -> bool {
+    let mut reached = false;
+    let diagnostic_cap = max_diagnostics();
+    let probe_depths: u64 = 32;
+    let depth_kind: u64 = 3;
+    let limit_code: u8 = 3;
+    for depth in 0..probe_depths {
+        let mut d = diags_new();
+        let t = lex(in src, inout d);
+        let p = if surface {
+            parse_surface_tokens(in src, sink t, sink d, diagnostic_cap, depth, false)
+        } else {
+            parse_tokens(in src, sink t, sink d, diagnostic_cap, depth)
+        };
+        if p.depth != 0 || p.no_struct || p.pos +% 1 != p.ntok {
+            return false;
+        }
+        if p.halted {
+            if reached || p.halt_kind != depth_kind || p.d.code.len() != 1
+                || u8_at(in p.d.code, 0) != limit_code {
+                return false;
+            }
+        } else {
+            if depth == 0 || p.d.code.len() != 0 {
+                return false;
+            }
+            reached = true;
+        }
+    }
+    reached
+}
+
+pub fn main() -> u64 {
+    let op = "fn f() { if x <= y { a[0] +% g[T](x) } else { (y +% x) } }".as_bytes();
+    let nested = "fn f() { match value { Some(x) => outer[Box[T]](x), None => 0 } }".as_bytes();
+    if bounded(in op, false) && bounded(in op, true)
+        && bounded(in nested, false) && bounded(in nested, true)
+    { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let package = manifest(STEM, &[], &["front"]);
+        let component = build(STEM, &package, PROBE).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
 fn stage2_recovery_events_stop_before_eof() {
     const STEM: &str = "recovery-events";
     const PROBE: &str = r#"

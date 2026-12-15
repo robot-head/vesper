@@ -1335,6 +1335,37 @@ exhaustion with and without existing diagnostics, preservation of the
 earlier label and deletion of two stale labels. Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io stage2_recovery_events_stop_before_eof -- --exact`.
 
+## Chapter 1 parser entry, return and header state (#7802)
+
+**Owner review required for all manuscript and evidence changes.**
+The extraction now includes `expr`, `primary`, `postfix`, `binary_operand`,
+`binary`, `dexpr`, `restricted`, `type_args` and `pattern` from the front
+end. Their own inner parser bodies are typed imports. The control flow
+around them, including exhaustion and the height check, uses the emitted
+definitions. The argument list includes the precedence threshold and
+pipeline flag. `wrapper_total` characterizes every return, including
+refused entry and a halt inside the imported operation. `wrapper_depth`,
+`unit_total` and `header_total` show restoration of the original depth
+and applicable header flag for arbitrary inner results. `wrapper_order`
+transports ordered events when the invoked body preserves their order,
+the token table and its count. Proving those conditions for every inner
+operation and completing the grammar correspondence remain open.
+
+CLI 170 produced matching optimized and unoptimized equations and
+reports. Controls reject altered edges and missing fuel companions.
+Lean 4.35.0 focused kernel replay checked 16 claims, 83 required
+dependencies and 15,160 declarations with zero macro markers and only
+`propext`, `Classical.choice` and `Quot.sound`. Reproduce with
+`aspect manuscript test` and the integrated gate
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+
+The new standalone Stage 2 test passed both core and surface parsing of
+operator expressions with indexing and generic calls and a match with
+nested type arguments. It exercises every depth budget from 0 through
+31, checking restoration, complete consumption and the transition from a
+single depth-limit diagnostic to success. Reproduce with
+`cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io stage2_parser_restores_depth_across_expression_entries -- --exact`.
+
 ## Chapter 1 grammar certificate decoding (#7802)
 
 **Owner review required for all manuscript and evidence changes.**
