@@ -51,6 +51,8 @@ fn compare_updates(
                     | "invalid checkpoint time"
                     | "invalid checkpoint root chain"
                     | "checkpoint root exceeds limit"
+                    | "signed target length exceeds limit"
+                    | "target length differs from signed length"
             ) {
                 assert_eq!(actual.to_string(), expected.to_string());
             }
@@ -814,6 +816,30 @@ async fn artifact_path_follows_the_rotated_root_naming_rule() {
             .targets_dir
             .join(String::from_utf8(filename).unwrap());
         assert_eq!(fs::read(file).unwrap(), verified.bytes);
+    }
+}
+
+#[tokio::test]
+async fn signed_length_limit_precedes_consistent_target_download() {
+    let fixture = Fixture::new(Spec {
+        consistent: true,
+        length_delta: 1,
+        ..Spec::default()
+    })
+    .await;
+    let request = || {
+        let mut request = fixture.request(None);
+        request.limits.target_bytes = PAYLOAD.len() as u64;
+        request
+    };
+    for attempt in [
+        compare_attempt(request()).await,
+        network_attempt(&fixture, true, request()).await,
+    ] {
+        assert_eq!(
+            attempt.result.unwrap_err().to_string(),
+            "signed target length exceeds limit"
+        );
     }
 }
 

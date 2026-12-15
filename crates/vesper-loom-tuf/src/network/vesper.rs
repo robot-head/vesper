@@ -495,6 +495,32 @@ fn run_update(
         });
     }
     *progress = Some(checkpoint_at(&sample)?);
+    let refusal = |at: &str, data: Option<&[u8]>, fallback: &str| {
+        let reason = binding::tuf_target_diagnostic(
+            bootstrap,
+            &stamp,
+            &snapshot,
+            at,
+            repository_id,
+            &previous,
+            &budget,
+            &updates,
+            &update_ends,
+            target,
+            &names,
+            &name_ends,
+            &docs,
+            &doc_ends,
+            data.unwrap_or_default(),
+            data.is_some(),
+            limits.target_bytes,
+        );
+        if reason.is_empty() {
+            TufError(fallback.to_owned())
+        } else {
+            TufError(String::from_utf8_lossy(&reason).into_owned())
+        }
+    };
     let bytes = if let Some(bytes) = staged_bytes {
         bytes
     } else {
@@ -518,7 +544,7 @@ fn run_update(
             limits.target_bytes,
         );
         if path.is_empty() {
-            return crate::fail("TUF target authorization failed");
+            return Err(refusal(&sample, None, "TUF target authorization failed"));
         }
         let response = get(Source::Target, &path, plan.target_limit);
         if local.is_none() && !matches!(response, Ok(Some(_))) {
@@ -550,7 +576,11 @@ fn run_update(
         plan.target_limit,
     );
     if entry.is_empty() {
-        return crate::fail("TUF artifact verification failed");
+        return Err(refusal(
+            &verified_at,
+            Some(&bytes),
+            "TUF artifact verification failed",
+        ));
     }
     // Adapt the authorized opaque extension to the public Rust API.
     #[derive(serde::Deserialize)]
