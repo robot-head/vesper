@@ -59,3 +59,25 @@ fn handshake_rejects_a_leaf_in_place_of_the_issuing_ca() {
         ))
     ));
 }
+
+#[test]
+fn scheduled_channels_exchange_datagrams_over_udp_and_mapped_queues() {
+    for ip in [
+        Ipv4Addr::LOCALHOST.octets().as_slice(),
+        Ipv6Addr::LOCALHOST.octets().as_slice(),
+    ] {
+        for replay in [false, true] {
+            let a = h3_live::bind_loopback(ip).unwrap();
+            let b = h3_live::bind_loopback(ip).unwrap();
+            let mut left = h3_live::open_replay().unwrap();
+            let mut right = h3_live::open_replay().unwrap();
+            let outcome =
+                h3_live::scheduled(&a, &b, &mut left, &mut right, replay, CERT, KEY, ROOT);
+            h3_live::close_replay(right);
+            h3_live::close_replay(left);
+            h3_live::close_loopback(b);
+            h3_live::close_loopback(a);
+            assert!(matches!(outcome, Ok(true)), "{ip:?} {replay} {outcome:?}");
+        }
+    }
+}

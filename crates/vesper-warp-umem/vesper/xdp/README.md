@@ -29,6 +29,15 @@ the ring is unavailable. Release the local counter only after calling
 `xdp_transmit` or `xdp_receive`. Both accept aligned chunks of 2048 or
 4096 bytes.
 
+For a deterministic fixture, create two `xdp_replay_socket` instances.
+Each owns anonymous mappings and follows the normal fill, transmit,
+receive and completion paths. `queue::replay_forward` moves one frame
+from the first TX queue into a buffer on the second fill queue and
+publishes a completion and an RX descriptor. It rejects live sockets.
+Use this operation in place of the driver wake. Close both instances
+with `xdp_close`. The Prism H3 `:live_differential` target exercises this
+path alongside real Linux UDP with IPv4 and IPv6.
+
 ## Smoke test
 
 Run `aspect acceptance test-host-packages --compiler /path/to/vesper` on

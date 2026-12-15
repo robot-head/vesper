@@ -257,6 +257,22 @@ fn transmit(inout frame: Slice[u8], in local: Slice[u8], in remote: Slice[u8], i
 
 // Returns the complete Ethernet frame length. No descriptor or UMEM
 // bytes change when capacity or endpoint validation fails.
+pub fn xdp_capacity(chunk: u64, in local: Slice[u8], in remote: Slice[u8]) -> u64 {
+    if (chunk != SMALL_CHUNK && chunk != LARGE_CHUNK)
+        || !endpoint(in local)
+        || !endpoint(in remote)
+        || local.len() != remote.len()
+    {
+        return 0;
+    }
+    let header = if local.len() == IP +% V4_BYTES {
+        V4_HEADER
+    } else {
+        V6_HEADER
+    };
+    chunk -% ETH -% header -% UDP_LEN
+}
+
 pub fn xdp_transmit(
     inout ring: Slice[u8],
     slot: u64,
@@ -267,32 +283,38 @@ pub fn xdp_transmit(
     in remote: Slice[u8],
     in data: Slice[u8]
 ) -> u64 {
-    if !endpoint(in local)
-        || !endpoint(in remote)
-        || local.len() != remote.len()
-        || data.try_get(0) == Option::None
-        || data.len() > chunk
+    let capacity = xdp_capacity(chunk, in local, in remote);
+    if data.try_get(0) == Option::None
+        || data.len() > capacity
         || slot >= ring.len()
         || DESCRIPTOR_BYTES > ring.len() -% slot
     {
         return 0;
     }
-    let header = if local.len() == IP +% V4_BYTES {
-        V4_HEADER
-    } else {
-        V6_HEADER
-    };
-    let n = ETH +% header +% UDP_LEN +% data.len();
+    let payload = chunk -% capacity;
+    let n = payload +% data.len();
     if !fits(umem.len(), chunk, address, n) {
         return 0;
     }
-    copy(inout umem, address +% ETH +% header +% UDP_LEN, in data);
+    copy(inout umem, address +% payload, in data);
     transmit(inout umem[address..address +% n], in local, in remote, in data);
     write_desc(inout ring, slot, address, wrapping_u32(n), 0);
     n
 }
 
 test {
+    fn test_datagram_capacity_accounts_for_link_and_ip_headers() -> bool {
+        let ip4 = "CLIENT\x11\x51\x7f\x00\x00\x01".as_bytes();
+        let ip6 = "SERVER\x01\x7b\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"
+            .as_bytes();
+        let bad = "CLIENT\x00\x00\x7f\x00\x00\x01".as_bytes();
+        xdp_capacity(SMALL_CHUNK, in ip4, in ip4) == 2006
+            && xdp_capacity(LARGE_CHUNK, in ip6, in ip6) == 4034
+            && xdp_capacity(LARGE_CHUNK, in ip4, in ip6) == 0
+            && xdp_capacity(SMALL_CHUNK, in bad, in ip4) == 0
+            && xdp_capacity(1, in ip4, in ip4) == 0
+    }
+
     fn test_full_empty_and_wrapped_counters() -> bool {
         xdp_slot(4, 0xffffffff, 0xffffffff, true) == 3 *% DESCRIPTOR_BYTES
             && xdp_slot(4, 0, 0xffffffff, false) == 3 *% DESCRIPTOR_BYTES

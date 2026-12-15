@@ -27,7 +27,9 @@ const U32_BYTES: u32 = 4;
 const REG_BYTES: u32 = 32;
 const OFFSETS_BYTES: u32 = 128;
 pub const FRAME_SIZE: u32 = 4096;
+// One bit per frame in each of the RX and TX ownership masks.
 pub const ENTRIES: u32 = 64;
+pub const REPLAY_FD: i32 = -1;
 const REPLAY_CHUNKS: u64 = 2;
 const READ_WRITE: i32 = 3;
 const PRIVATE_ANON: i32 = 0x22;
@@ -147,10 +149,6 @@ fn configure_umem(fd: i32, address: u64, length: u64) -> Option[Offsets] eff [Ff
     }
 }
 
-const FREE: u8 = 0;
-const IN_RX: u8 = 1;
-const IN_TX: u8 = 2;
-
 pub linear struct Socket {
     fd: i32,
     memory: XdpRing,
@@ -162,7 +160,8 @@ pub linear struct Socket {
     tx_layout: Layout,
     fill_layout: Layout,
     completion_layout: Layout,
-    owners: ChunkSeq[u8],
+    rx_mask: u64,
+    tx_mask: u64,
     zero_copy: bool
 }
 
@@ -177,6 +176,17 @@ fn mapped(
     layout: Layout,
     stride: u64
 ) -> Option[XdpRing] eff [Ffi[XdpSys], Ffi[Atomic]] {
+    if fd == REPLAY_FD {
+        let bytes = ring_bytes(
+            layout.slots,
+            stride,
+            ENTRIES,
+            layout.head,
+            layout.tail,
+            layout.flags
+        );
+        return map(REPLAY_FD, 0, bytes, PRIVATE_ANON);
+    }
     ring(fd, offset, layout.slots, stride, layout.head, layout.tail, layout.flags)
 }
 
@@ -245,8 +255,8 @@ fn activate(
             return Option::None;
         },
     };
-    let zero_copy = bind_queue(fd, index, queue, ZERO_COPY);
-    if !zero_copy && !bind_queue(fd, index, queue, COPY) {
+    let zero_copy = fd != REPLAY_FD && bind_queue(fd, index, queue, ZERO_COPY);
+    if fd != REPLAY_FD && !zero_copy && !bind_queue(fd, index, queue, COPY) {
         unmap(sink completion_ring);
         unmap(sink fill_ring);
         unmap(sink tx);
@@ -254,8 +264,6 @@ fn activate(
         unmap(sink memory);
         return Option::None;
     }
-    let mut owners = ChunkSeq::new[u8]();
-    owners.resize(widen_u64(ENTRIES), FREE);
     Option::Some(Socket {
         fd,
         memory,
@@ -267,9 +275,40 @@ fn activate(
         tx_layout,
         fill_layout,
         completion_layout,
-        owners,
+        rx_mask: 0,
+        tx_mask: 0,
         zero_copy
     })
+}
+
+// Anonymous UMEM with the same four queues and frame ownership as a live
+// socket. Only queue::replay_forward can play the kernel side.
+pub fn xdp_replay_socket() -> Option[Socket] eff [Ffi[XdpSys], Ffi[Atomic]] {
+    let len = widen_u64(ENTRIES) *% widen_u64(FRAME_SIZE);
+    let memory = match map(REPLAY_FD, 0, len, PRIVATE_ANON) {
+        Option::Some(m) => m,
+        Option::None => return Option::None,
+    };
+    let layout = self::queue::replay_layout();
+    let offsets = Offsets {
+        rx_producer: layout.head,
+        rx_consumer: layout.tail,
+        rx_desc: layout.slots,
+        rx_flags: layout.flags,
+        tx_producer: layout.head,
+        tx_consumer: layout.tail,
+        tx_desc: layout.slots,
+        tx_flags: layout.flags,
+        fill_producer: layout.head,
+        fill_consumer: layout.tail,
+        fill_desc: layout.slots,
+        fill_flags: layout.flags,
+        completion_producer: layout.head,
+        completion_consumer: layout.tail,
+        completion_desc: layout.slots,
+        completion_flags: layout.flags,
+    };
+    activate(REPLAY_FD, 0, 0, sink memory, in offsets)
 }
 
 pub fn xdp_open(
@@ -325,10 +364,13 @@ pub fn xdp_close(sink socket: Socket) eff [Ffi[XdpSys]] {
         tx_layout,
         fill_layout,
         completion_layout,
-        owners,
+        rx_mask,
+        tx_mask,
         zero_copy
     } = socket;
-    let _ = XdpSys::close(fd);
+    if fd != REPLAY_FD {
+        let _ = XdpSys::close(fd);
+    }
     unmap(sink completion_ring);
     unmap(sink fill_ring);
     unmap(sink tx);
@@ -336,13 +378,14 @@ pub fn xdp_close(sink socket: Socket) eff [Ffi[XdpSys]] {
     unmap(sink memory);
 }
 
-fn mark(inout owners: ChunkSeq[u8], i: u64, owner: u8) {
-    owners.try_set(i, owner);
+fn frame_bit(index: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(index))
 }
 
 fn free(in socket: Socket) -> u64 {
-    for i in 0..socket.owners.len() {
-        if socket.owners.try_get(i) == Option::Some(FREE) {
+    let busy = socket.rx_mask | socket.tx_mask;
+    for i in 0..widen_u64(ENTRIES) {
+        if (busy & frame_bit(i)) == 0 {
             return i;
         }
     }
@@ -362,7 +405,7 @@ pub fn xdp_fill(inout socket: Socket) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
     {
         return false;
     }
-    mark(inout socket.owners, i, IN_RX);
+    socket.rx_mask = socket.rx_mask | frame_bit(i);
     true
 }
 
@@ -386,7 +429,7 @@ pub fn xdp_send(
     {
         return false;
     }
-    mark(inout socket.owners, i, IN_TX);
+    socket.tx_mask = socket.tx_mask | frame_bit(i);
     true
 }
 
@@ -395,27 +438,27 @@ pub fn xdp_wake(in socket: Socket) -> bool eff [Ffi[XdpSys]] {
     n >= 0
 }
 
-fn recycle(inout socket.{owners}: Socket, address: u64, owner: u8) -> bool {
-    if address >= socket.owners.len() *% widen_u64(FRAME_SIZE) {
-        return false;
-    }
+fn recycle(inout mask: u64, address: u64) -> bool {
     let size = widen_u64(FRAME_SIZE);
     if size == 0 {
         return false;
     }
-    let i = address / size;
-    if socket.owners.try_get(i) != Option::Some(owner) {
+    if address >= widen_u64(ENTRIES) *% size {
         return false;
     }
-    mark(inout socket.owners, i, FREE);
+    let bit = frame_bit(address / size);
+    if (mask & bit) == 0 {
+        return false;
+    }
+    mask = mask ^ bit;
     true
 }
 
 pub fn xdp_complete(
-    inout socket.{owners, completion_ring, completion_layout}: Socket
+    inout socket.{tx_mask, completion_ring, completion_layout}: Socket
 ) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
     let address = completion(in socket.completion_ring, socket.completion_layout);
-    recycle(inout socket, address, IN_TX)
+    recycle(inout socket.tx_mask, address)
 }
 
 pub fn xdp_read(
@@ -432,7 +475,7 @@ pub fn xdp_read(
         inout remote,
         inout dst
     );
-    if !recycle(inout socket, address, IN_RX) {
+    if !recycle(inout socket.rx_mask, address) {
         return 0;
     }
     let _ = xdp_fill(inout socket);
