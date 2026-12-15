@@ -88,7 +88,7 @@ fn admit(
     now: u64,
     cached: bool,
     bbr: bool,
-) -> (tls::Channel, Vec<u8>) {
+) -> (tls::Channel, tls::Admission) {
     let port = wire.a.local_addr().unwrap().port();
     let wrong = port ^ 1;
     let mut packet = [0; MTU];
@@ -142,7 +142,6 @@ fn admit(
     if bbr {
         tls::channel_bbr(&mut right, MAX_PACING_LEAD_NS, now).unwrap();
     }
-    let remote = tls::admit_parameters(&a, SERVER, &params(SERVER, true)).unwrap();
     if cached {
         tls::channel_group(&mut right, tls::KeyGroup::Secp256r1).unwrap();
     }
@@ -152,7 +151,7 @@ fn admit(
     tls::channel_receive(&mut right, server, &mut duplicate, now).unwrap();
     assert_eq!(right.as_ref().credit(), credit);
     flight(wire, left, client, &mut right, server, None, now);
-    (right, remote)
+    (right, a)
 }
 
 const ISSUED_MS: u64 = 1_000;
@@ -163,7 +162,11 @@ const EXPIRY_MS: u64 = ISSUED_MS + LIFETIME_SECONDS * MS_PER_SECOND;
 
 impl Pair {
     pub fn new(cipher: Cipher) -> Self {
-        Self::handshake(cipher, None, false, Arc::new(Wire::new()), &[], MS)
+        Self::with_server_params(cipher, &params(SERVER, true))
+    }
+
+    pub fn with_server_params(cipher: Cipher, remote: &[u8]) -> Self {
+        Self::handshake(cipher, None, false, Arc::new(Wire::new()), &[], MS, remote)
     }
 
     pub fn reconnect(&mut self, cipher: Cipher, expired: bool) -> Self {
@@ -227,6 +230,7 @@ impl Pair {
             Arc::clone(&self.wire),
             &token,
             self.now + MS,
+            &params(SERVER, true),
         )
     }
 
@@ -237,6 +241,7 @@ impl Pair {
         wire: Arc<Wire>,
         token: &[u8],
         start: u64,
+        template: &[u8],
     ) -> Self {
         let local = params(CLIENT, false);
         let mut prefs = tls::preferences_new();
@@ -275,7 +280,7 @@ impl Pair {
         }
         let retry = drop_flight(&mut left, &client, start);
         assert!(tls::channel_use_token(&mut left, token).is_err());
-        let (mut right, remote) = admit(
+        let (mut right, admission) = admit(
             &wire,
             &mut left,
             &mut client,
@@ -284,6 +289,7 @@ impl Pair {
             !token.is_empty(),
             bbr,
         );
+        let remote = tls::admit_parameters(&admission, SERVER, template).unwrap();
         let mut pending = ClientHandshake::default();
         let mut initial = retry + MS;
         if let Some((_, ticket)) = &mut tickets

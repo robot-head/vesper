@@ -1413,3 +1413,185 @@ mod zero_rtt {
         assert_eq!(&bytes[..read.len], body);
     }
 }
+
+#[cfg(feature = "vesper-endpoint")]
+mod preferred {
+    use super::endpoint::{Pair, wire::*};
+    use std::{
+        net::{Ipv4Addr, Ipv6Addr},
+        sync::Arc,
+    };
+    use vesper_prism_h3::{
+        endpoint::{Cipher, binding as tls},
+        transport::Transport,
+    };
+
+    const ORIGINAL_PATH: u64 = 0;
+    const PREFERRED_PATH: u64 = 1;
+    const PREFERRED_TOKEN: &[u8] = &[0x74; 16];
+    const PREFERRED_CID: &[u8] = b"server02";
+    const V6_PORT: u16 = 8443;
+    const PROBES: usize = 3;
+    const MAX_RETRY_WAIT: u64 = 1_000 * MS;
+    const SLOTS: u64 = 2;
+    const ALIASES: u64 = 3;
+
+    #[test]
+    fn preferred_address_requires_a_usable_socket_and_fresh_id() {
+        let template = params(SERVER, true);
+        let v4 = Ipv4Addr::LOCALHOST.octets();
+        let params = |ip: &[u8], port: u16, id: &[u8], token: &[u8]| {
+            tls::params_with_preferred(&template, ip, port, &[], 0, id, token)
+        };
+        assert!(params(&v4, 443, PREFERRED_CID, PREFERRED_TOKEN).is_ok());
+        assert!(params(&[], 0, PREFERRED_CID, PREFERRED_TOKEN).is_err());
+        assert!(params(&v4, 0, PREFERRED_CID, PREFERRED_TOKEN).is_err());
+        assert!(params(&[0; 4], 443, PREFERRED_CID, PREFERRED_TOKEN).is_err());
+        assert!(params(&v4, 443, SERVER, PREFERRED_TOKEN).is_err());
+        assert!(params(&v4, 443, b"short", PREFERRED_TOKEN).is_err());
+        assert!(params(&v4, 443, PREFERRED_CID, b"short").is_err());
+    }
+
+    fn setup(migration: bool) -> (Pair, Wire) {
+        let wire = Wire::new();
+        let socket = wire.a.peer_addr().unwrap();
+        let params = tls::params_with_preferred(
+            &params_with_migration(SERVER, true, migration),
+            &Ipv4Addr::LOCALHOST.octets(),
+            socket.port(),
+            &Ipv6Addr::LOCALHOST.octets(),
+            V6_PORT,
+            PREFERRED_CID,
+            PREFERRED_TOKEN,
+        )
+        .unwrap();
+        let mut net = Pair::with_server_params(Cipher::Aes128Gcm, &params);
+        assert_eq!(net.client.preferred_address(false), Some(socket));
+        assert_eq!(
+            net.client.preferred_address(true),
+            Some((Ipv6Addr::LOCALHOST, V6_PORT).into())
+        );
+        let mut reset = vec![0x41; MTU];
+        reset.extend(PREFERRED_TOKEN);
+        assert!(net.client.matches_reset(&reset));
+        // The transport parameter consumes one of the two available IDs.
+        assert!(net.server.issue_id(b"server03", &[0x53; 16]).is_err());
+        net.server
+            .bind_preferred_path(PREFERRED_PATH, false, net.now)
+            .unwrap();
+        net.step();
+        (net, wire)
+    }
+
+    fn transfer(net: &mut Pair) {
+        let id = net.client.open_bidi().unwrap();
+        let msg = b"after path validation";
+        assert_eq!(net.client.write(id, msg).unwrap(), msg.len());
+        net.client.finish(id).unwrap();
+        net.step();
+        assert_eq!(net.server.accept(), Some(id));
+        let mut data = [0; MTU];
+        let read = net.server.read(id, &mut data).unwrap();
+        assert_eq!(&data[..read.len], msg);
+        assert!(read.fin);
+    }
+
+    #[test]
+    fn both_peers_validate_the_preferred_address_even_if_migration_is_disabled() {
+        for migration in [false, true] {
+            let (mut net, preferred) = setup(migration);
+            let mut listener = tls::listener_new(SLOTS, ALIASES, SERVER.len() as u64).unwrap();
+            let owner = tls::listener_register(&mut listener, SERVER, ORIGINAL).unwrap();
+            net.server.sync_listener(&mut listener, &owner).unwrap();
+            net.client
+                .bind_preferred_path(PREFERRED_PATH, false, net.now)
+                .unwrap();
+            let mut client_first = false;
+            for _ in 0..PKT_QUEUE {
+                net.now += MS;
+                for to_server in [true, false] {
+                    let (from, to) = if to_server {
+                        (&mut net.client, &mut net.server)
+                    } else {
+                        (&mut net.server, &mut net.client)
+                    };
+                    for _ in 0..PKT_QUEUE {
+                        let mut packet = [0; MTU];
+                        let sent = from.send_to(net.now, &mut packet).unwrap();
+                        if sent.len == 0 {
+                            break;
+                        }
+                        let bytes = &mut packet[..sent.len as usize];
+                        match sent.path {
+                            ORIGINAL_PATH => net.wire.transfer(bytes, to_server),
+                            PREFERRED_PATH => preferred.transfer(bytes, to_server),
+                            _ => unreachable!(),
+                        }
+                        if to_server {
+                            let delivery = tls::listener_dispatch(&listener, bytes).unwrap();
+                            assert_eq!(delivery.owner, owner);
+                            assert_eq!(delivery.action.get(), tls::DispatchAction::DeliverPacket);
+                        }
+                        to.receive_from(bytes, sent.path, false, net.now).unwrap();
+                        if to_server {
+                            to.sync_listener(&mut listener, &owner).unwrap();
+                        }
+                    }
+                }
+                if net.client.current_path() == PREFERRED_PATH {
+                    if net.server.current_path() == PREFERRED_PATH {
+                        break;
+                    }
+                    client_first = true;
+                }
+            }
+            assert!(client_first);
+            assert_eq!(net.client.current_path(), PREFERRED_PATH);
+            assert_eq!(net.client.destination_sequence(), 1);
+            assert_eq!(net.server.current_path(), PREFERRED_PATH);
+            net.wire = Arc::new(preferred);
+            transfer(&mut net);
+            assert_eq!(net.server.issue_id(b"server03", &[0x53; 16]).unwrap(), 2);
+        }
+    }
+
+    #[test]
+    fn ignored_or_unreachable_preferred_socket_keeps_the_original_path() {
+        for follow in [false, true] {
+            let (mut net, _alternate) = setup(false);
+            if follow {
+                net.client
+                    .bind_preferred_path(PREFERRED_PATH, false, net.now)
+                    .unwrap();
+            }
+            let mut probes = 0;
+            for _ in 0..PKT_QUEUE {
+                let mut packet = [0; MTU];
+                for _ in 0..PKT_QUEUE {
+                    let sent = net.client.send_to(net.now, &mut packet).unwrap();
+                    if sent.len == 0 {
+                        break;
+                    }
+                    if sent.path == PREFERRED_PATH {
+                        probes += 1;
+                    } else {
+                        let data = &mut packet[..sent.len as usize];
+                        net.wire.transfer(data, true);
+                        net.server.receive(data, net.now).unwrap();
+                    }
+                }
+                let deadline = net.client.deadline();
+                if deadline > net.now + MAX_RETRY_WAIT {
+                    break;
+                }
+                net.now = deadline;
+                net.client.timeout(net.now).unwrap();
+            }
+            assert_eq!(probes, if follow { PROBES } else { 0 });
+            assert_eq!(net.client.destination_sequence(), 0);
+            assert_eq!(net.client.current_path(), ORIGINAL_PATH);
+            assert_eq!(net.server.current_path(), ORIGINAL_PATH);
+            transfer(&mut net);
+        }
+    }
+}
