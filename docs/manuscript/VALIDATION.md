@@ -2,6 +2,32 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 native optimizer replay (#7802)
+
+**Owner review requested** for the Chapter 1 evidence and status changes.
+The earlier optimizer extraction from `f0ce9db65` with the proof rewrites
+through `7d25a3af9` took 129,473,136 bytes including imported artifacts.
+The native `vesper proof-audit` command with `--timeout 300`, Lean 4.35.0
+and the three standard axiom allowances accepted five batches of 128
+distinct roots each. Each replay checked 15,355 constants. This result
+covers the earlier inventory only. The Chapter 1 task now builds separate
+parser, resume and graph modules importing the common proof module.
+Each request still includes its full local import closure. Run
+`aspect manuscript test` to check theorem ownership and missing, duplicate
+and empty inventories. Those controls passed. Full replay on the expanded
+inventory is pending.
+
+`cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- tail_arena_checked_source_specialization_preserves_both_observables --exact`
+passed in 296.70 seconds, including mixed decisions and repeat traversal.
+On `d67a4f6e3`, `cargo +1.100.0 test --locked -p vesper-stage2-gate --test fixed_point stage2_native_objects -- --exact --nocapture`
+passed with 164/164 objects per target on Linux x86-64 and AArch64,
+macOS x86-64 and AArch64, and Windows x86-64. This checks emission.
+The draft at `34065a67b` compiled to 341 pages and passed `qpdf --check`.
+Format checks passed on 103 Vesper files. Stage 2 lint reported 96
+partial results and 2,964 diagnostics. The parser file fell from 64 to
+60 diagnostics. Handwritten Rust formatting, targeted Clippy, automation
+policy and Bazel package synchronization passed.
+
 ## Chapter 1 traversal accounting and bootstrap replay (#7802)
 
 **Owner review requested** for the Chapter 1 evidence and tracker changes.
