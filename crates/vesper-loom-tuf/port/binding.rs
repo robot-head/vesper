@@ -518,6 +518,7 @@ unsafe extern "C" {
     fn vesper_loom_tuf_tuf_hex_digest(bytes: *mut u64, dst: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_http_feed(decoder: *mut u64, scratch: *mut u64, chunk: *mut u64, limit: i64, body: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_http_get(path: *mut u64, host: *mut u64, port: i64) -> i64;
+    fn vesper_loom_tuf_tuf_http_path(base: *mut u64, relative: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_local_depth(graph: *mut u64, depth: i64, limit: i64) -> i64;
     fn vesper_loom_tuf_tuf_local_edges(graph: *mut u64, stem: i64, doc: i64, limit: i64) -> i64;
     fn vesper_loom_tuf_tuf_local_graph(result: *mut u64) -> i64;
@@ -531,6 +532,7 @@ unsafe extern "C" {
     fn vesper_loom_tuf_tuf_percent_decode_role(encoded: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_percent_encode_role(name: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_preflight_roles(limits: *mut u64, names: *mut u64, name_ends: *mut u64, docs: *mut u64, doc_ends: *mut u64) -> i64;
+    fn vesper_loom_tuf_tuf_relative_path(path: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_reservation_add(state: *mut u64, file: i64, doc: i64) -> i64;
     fn vesper_loom_tuf_tuf_reservation_start(result: *mut u64, wire: *mut u64, current_root: i64, max_roots: i64, max_roles: i64) -> i64;
     fn vesper_loom_tuf_tuf_resolve_target(target: *mut u64, names: *mut u64, name_ends: *mut u64, docs: *mut u64, doc_ends: *mut u64) -> i64;
@@ -756,6 +758,15 @@ pub fn tuf_http_get(path: &str, host: &str, port: u64) -> Vec<u8> {
     unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
 }
 
+/// Calls `tuf_http_path` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_http_path`).
+pub fn tuf_http_path(base: &str, relative: &str) -> Vec<u8> {
+    // SAFETY: `vesper_loom_tuf_tuf_http_path` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(base, |view_base| vesper_port_abi::with_str(relative, |view_relative| unsafe { vesper_loom_tuf_tuf_http_path(view_base, view_relative) }));
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
 /// Calls `tuf_local_depth` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_local_depth`).
 pub fn tuf_local_depth(graph: &mut LocalGraph, depth: u64, limit: u64) -> u64 {
     // SAFETY: `vesper_loom_tuf_tuf_local_depth` has exactly this signature in the export ABI; every
@@ -871,6 +882,15 @@ pub fn tuf_preflight_roles(limits: &[u64], names: &[u8], name_ends: &[u64], docs
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(limits, |view_limits| vesper_port_abi::with_slice(names, |view_names| vesper_port_abi::with_slice(name_ends, |view_name_ends| vesper_port_abi::with_slice(docs, |view_docs| vesper_port_abi::with_slice(doc_ends, |view_doc_ends| unsafe { vesper_loom_tuf_tuf_preflight_roles(view_limits, view_names, view_name_ends, view_docs, view_doc_ends) })))));
+    raw as u64
+}
+
+/// Calls `tuf_relative_path` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_relative_path`).
+pub fn tuf_relative_path(path: &str) -> u64 {
+    // SAFETY: `vesper_loom_tuf_tuf_relative_path` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(path, |view_path| unsafe { vesper_loom_tuf_tuf_relative_path(view_path) });
     raw as u64
 }
 

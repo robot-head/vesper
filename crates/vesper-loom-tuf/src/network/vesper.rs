@@ -6,7 +6,7 @@
 
 use super::{
     MAX_HEADER_BYTES, NetworkRequest, READ_CHUNK_BYTES, StagedRepository, connect,
-    validate_base_url, validate_relative_path, verify_staged,
+    validate_base_url, verify_staged,
 };
 use crate::{TufError, VerificationAttempt, binding};
 use std::{
@@ -693,15 +693,29 @@ fn write_staged_file(root: &Path, relative: &str, bytes: &[u8]) -> Result<(), Tu
         .map_err(|e| TufError(format!("write staged file: {e}")))
 }
 
-// Treat each metadata-provided name as path segments on the configured
-// origin. A colon, percent sign or query delimiter is part of the name.
+fn validate_relative_path(path: &str) -> Result<(), TufError> {
+    const RELATIVE_OK: u64 = 0;
+    const RELATIVE_SEGMENT: u64 = 2;
+    match binding::tuf_relative_path(path) {
+        RELATIVE_OK => Ok(()),
+        RELATIVE_SEGMENT => crate::fail(format!("invalid path segment in TUF path: {path}")),
+        _ => crate::fail(format!("invalid relative TUF path: {path}")),
+    }
+}
+
+// Keep the configured origin and require the URL adapter to preserve
+// the complete serialized path supplied by Vesper.
 fn join_url(base: &Url, relative: &str) -> Result<Url, TufError> {
-    validate_relative_path(relative)?;
+    let path = binding::tuf_http_path(base.path(), relative);
+    if path.is_empty() {
+        validate_relative_path(relative)?;
+        return crate::fail("invalid repository URL");
+    }
     let mut url = base.clone();
-    url.path_segments_mut()
-        .map_err(|_| TufError("invalid repository URL".into()))?
-        .pop_if_empty()
-        .extend(relative.split('/'));
+    url.set_path(std::str::from_utf8(&path).map_err(|e| TufError(e.to_string()))?);
+    if url.path().as_bytes() != path {
+        return crate::fail("invalid repository URL");
+    }
     Ok(url)
 }
 
@@ -1046,6 +1060,39 @@ mod tests {
         let overlong = "X".repeat(MAX_HEADER_BYTES);
         assert!(read_response(overlong.as_bytes(), 1).is_err());
         assert!(binding::tuf_http_get("/ok\r\nX-Test: injected", "localhost", 80).is_empty());
+    }
+
+    #[test]
+    fn relative_path_and_http_encoding_match_literal_url_segments() {
+        let repository = Url::parse("http://example.test/metadata/").unwrap();
+        assert!(join_url(&repository, "roles/.\t./file").is_err());
+        for name in [
+            "", "/", "/a", "a/", ".", "..", "a/.", "a/../b", "a//b", "a//b\\c", "a\\b",
+        ] {
+            assert_eq!(
+                validate_relative_path(name).unwrap_err().to_string(),
+                crate::network::validate_relative_path(name)
+                    .unwrap_err()
+                    .to_string()
+            );
+            assert!(binding::tuf_http_path("/", name).is_empty());
+        }
+        let names = (0..=127u8)
+            .filter(|&b| !matches!(b, b'/' | b'\\'))
+            .map(|b| format!("roles/a{}z.json", char::from(b)))
+            .chain(["roles/é雪🌐", "%2e%2e/%2f", "a:b?q#x"].map(String::from));
+        for name in names {
+            for prefix in ["/", "/dir", "/dir/", "/dir//", "/already%20encoded"] {
+                let base = Url::parse(&format!("http://example.test:8080{prefix}")).unwrap();
+                let mut expected = base.clone();
+                expected
+                    .path_segments_mut()
+                    .unwrap()
+                    .pop_if_empty()
+                    .extend(name.split('/'));
+                assert_eq!(join_url(&base, &name).unwrap(), expected, "{name:?}");
+            }
+        }
     }
 
     #[test]
