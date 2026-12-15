@@ -127,6 +127,93 @@ pub struct Grammar {
     pub productions: Vec<Production>,
 }
 
+type Words = BTreeSet<Lookahead>;
+type Prefixes = BTreeMap<&'static str, Words>;
+
+/// A prediction table checked against every production of its grammar.
+#[derive(Debug)]
+pub struct Predictions<'a>(BTreeMap<&'static str, BTreeMap<Lookahead, &'a Production>>);
+
+impl<'a> Predictions<'a> {
+    /// Select by grammar token classes, including EOF on a short final prefix.
+    pub fn select(&self, lhs: &str, prefix: &[&str]) -> Option<&'a Production> {
+        self.0.get(lhs)?.get(prefix).copied()
+    }
+}
+
+impl<'token> std::borrow::Borrow<[&'token str]> for Lookahead {
+    fn borrow(&self) -> &[&'token str] {
+        &self.0
+    }
+}
+
+// Replay from the right. In contrast to the production analyzer's forward
+// fold, each occurrence sees the entire suffix, including the caller's
+// context. A complete prefix needs no further symbols.
+fn prepend(prefixes: &Words, suffixes: &Words) -> Words {
+    let mut result = Words::new();
+    for prefix in prefixes {
+        match prefix.0.len() {
+            0 => result.extend(suffixes.iter().cloned()),
+            LOOKAHEAD_K => {
+                result.insert(prefix.clone());
+            }
+            _ => {
+                for suffix in suffixes {
+                    let tokens = prefix.0.iter().chain(&suffix.0).take(LOOKAHEAD_K);
+                    result.insert(Lookahead(tokens.copied().collect()));
+                }
+            }
+        }
+    }
+    result
+}
+
+fn replay<'a>(
+    grammar: &'a Grammar,
+    first: &Prefixes,
+    follow: &Prefixes,
+) -> Option<Predictions<'a>> {
+    if !follow
+        .get(grammar.start)?
+        .contains(&Lookahead::single(EOF_TERMINAL))
+    {
+        return None;
+    }
+    let mut rows = Predictions(BTreeMap::new());
+    for prod in &grammar.productions {
+        let mut body = Words::from([Lookahead::epsilon()]);
+        let mut context = follow.get(prod.lhs)?.clone();
+        for symbol in prod.rhs.iter().rev() {
+            let terminal;
+            let prefixes = match symbol {
+                Symbol::Terminal(token) => {
+                    terminal = Words::from([Lookahead::single(token)]);
+                    &terminal
+                }
+                Symbol::NonTerminal(name) => {
+                    if !context.is_subset(follow.get(name)?) {
+                        return None;
+                    }
+                    first.get(name)?
+                }
+            };
+            body = prepend(prefixes, &body);
+            context = prepend(prefixes, &context);
+        }
+        if context.is_empty() || !body.is_subset(first.get(prod.lhs)?) {
+            return None;
+        }
+        let row = rows.0.entry(prod.lhs).or_default();
+        for key in context {
+            if row.insert(key, prod).is_some() {
+                return None;
+            }
+        }
+    }
+    Some(rows)
+}
+
 impl Grammar {
     /// Returns all nonterminals defined on the left-hand side of at least one production.
     pub fn nonterminals(&self) -> BTreeSet<&'static str> {
@@ -135,13 +222,31 @@ impl Grammar {
 
     /// Verifies that the grammar is well-formed and unambiguously LL(2).
     pub fn verify_ll2(&self) -> Ll2Report {
-        self.analyze(|_, _| {})
+        self.analyze(|_, _| {}).0
+    }
+
+    /// Recheck FIRST and FOLLOW closure and each alternative's exact
+    /// prediction set before making parser decisions available to clients.
+    pub fn checked_predictions(&self) -> Option<Predictions<'_>> {
+        let mut forward = Predictions(BTreeMap::new());
+        let (report, first, follow) = self.analyze(|production, set| {
+            let row = forward.0.entry(production.lhs).or_default();
+            row.extend(set.iter().cloned().map(|word| (word, production)));
+        });
+        if !report.is_valid_ll2() {
+            return None;
+        }
+        let replayed = replay(self, &first, &follow)?;
+        (forward.0 == replayed.0).then_some(replayed)
     }
 
     // Expose the actual prediction sets to the parser correspondence tests.
     // All four fixed points only add elements to finite sets of grammar names
     // or bounded terminal sequences. Stopping early can hide a conflict.
-    fn analyze(&self, mut predict: impl FnMut(&Production, &BTreeSet<Lookahead>)) -> Ll2Report {
+    fn analyze<'a>(
+        &'a self,
+        mut predict: impl FnMut(&'a Production, &Words),
+    ) -> (Ll2Report, Prefixes, Prefixes) {
         let defined = self.nonterminals();
 
         // 1. Check undefined nonterminals.
@@ -294,14 +399,15 @@ impl Grammar {
             }
         }
 
-        Ll2Report {
+        let report = Ll2Report {
             nonterminal_count: defined.len(),
             production_count: self.productions.len(),
             undefined_nonterminals: undefined.into_iter().collect(),
             unreachable_nonterminals: unreachable,
             unproductive_nonterminals: unproductive,
             conflicts,
-        }
+        };
+        (report, first, follow)
     }
 }
 
@@ -1823,6 +1929,71 @@ mod tests {
     }
 
     #[test]
+    fn nullable_predictions_include_the_callers_suffix_and_eof() {
+        let grammar = Grammar {
+            start: "S",
+            productions: vec![
+                p("S", vec![n("Nested"), n("Tail")]),
+                p("Nested", vec![n("Prefix")]),
+                p("Prefix", vec![]),
+                p("Prefix", vec![t("a")]),
+                p("Tail", vec![]),
+                p("Tail", vec![t("b")]),
+            ],
+        };
+        let choices = grammar.checked_predictions().unwrap();
+        for prefix in [&[EOF_TERMINAL][..], &["b", EOF_TERMINAL]] {
+            assert!(choices.select("Prefix", prefix).unwrap().rhs.is_empty());
+        }
+        for prefix in [["a", "b"], ["a", EOF_TERMINAL]] {
+            assert_eq!(choices.select("Prefix", &prefix).unwrap().rhs, [t("a")]);
+        }
+        assert!(choices.select("Prefix", &["b"]).is_none());
+        assert!(
+            choices
+                .select("Prefix", &["a", "b", EOF_TERMINAL])
+                .is_none()
+        );
+        assert!(choices.select("Prefix", &[]).is_none());
+        assert!(choices.select("Missing", &[EOF_TERMINAL]).is_none());
+    }
+
+    #[test]
+    fn prediction_replay_rejects_missing_closure_facts() {
+        let grammar = Grammar {
+            start: "S",
+            productions: vec![p("S", vec![n("A"), t("b"), t("c")]), p("A", vec![t("a")])],
+        };
+        let (_, first, follow) = grammar.analyze(|_, _| {});
+        let table = replay(&grammar, &first, &follow).unwrap();
+        assert!(table.select("A", &["a", "b"]).is_some());
+        let mut missing = first.clone();
+        missing.get_mut("S").unwrap().clear();
+        assert!(replay(&grammar, &missing, &follow).is_none());
+        for name in ["A", "S"] {
+            let mut missing = follow.clone();
+            missing.get_mut(name).unwrap().clear();
+            assert!(replay(&grammar, &first, &missing).is_none());
+        }
+    }
+
+    #[test]
+    fn nullable_and_nonempty_alternatives_can_conflict_at_the_call_site() {
+        let grammar = Grammar {
+            start: "S",
+            productions: vec![
+                p("S", vec![n("A"), t("x"), t("x")]),
+                p("A", vec![]),
+                p("A", vec![t("x")]),
+            ],
+        };
+        let (report, first, follow) = grammar.analyze(|_, _| {});
+        assert_eq!(report.conflicts[0].overlap, [Lookahead(vec!["x", "x"])]);
+        assert!(replay(&grammar, &first, &follow).is_none());
+        assert!(grammar.checked_predictions().is_none());
+    }
+
+    #[test]
     fn bracket_predictions_agree_with_the_parser() {
         use crate::ast::{ExprKind, Item, Statement};
         use crate::lexer::{TokenKind, lex};
@@ -1835,19 +2006,7 @@ mod tests {
         const INTEGER: &str = "IntLit";
         const EFFECT: &str = "eff";
         let grammar = normative_ll2_grammar();
-        let mut choices = BTreeMap::new();
-        let report = grammar.analyze(|production, set| {
-            if production.lhs == BRACKET {
-                for pair in set {
-                    assert!(
-                        choices
-                            .insert(pair.clone(), production.rhs[0].clone())
-                            .is_none()
-                    );
-                }
-            }
-        });
-        assert!(report.is_valid_ll2());
+        let predictions = grammar.checked_predictions().expect("invalid LL(2) table");
         for (operand, expected) in [
             ("k", n(INDEX)),
             ("eff", n(INDEX)),
@@ -1903,10 +2062,9 @@ mod tests {
                 };
                 names.push(class);
             }
-            let selected = choices
-                .iter()
-                .find(|(key, _)| key.0 == names)
-                .map(|(_, value)| value);
+            let selected = predictions
+                .select(BRACKET, &names)
+                .and_then(|prod| prod.rhs.first());
             assert_eq!(selected, Some(&expected), "{source}");
             let parsed = parse(&source);
             assert!(
@@ -1947,6 +2105,7 @@ mod tests {
         };
         let report = ambiguous.verify_ll2();
         assert!(!report.is_valid_ll2());
+        assert!(ambiguous.checked_predictions().is_none());
         assert_eq!(report.conflicts.len(), 1);
         assert_eq!(report.conflicts[0].nonterminal, "S");
     }
