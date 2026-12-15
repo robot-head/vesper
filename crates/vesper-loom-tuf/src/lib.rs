@@ -1357,8 +1357,16 @@ pub(crate) async fn verify_target_attempt_with_sink(
     request: LocalRequest,
     sink: Option<Arc<dyn ProgressSink>>,
 ) -> VerificationAttempt {
+    verify_staged_target(request, sink, None).await
+}
+
+async fn verify_staged_target(
+    request: LocalRequest,
+    sink: Option<Arc<dyn ProgressSink>>,
+    deferred: Option<network::vesper::ConsistentTarget>,
+) -> VerificationAttempt {
     let mut checkpoint = None;
-    let mut result = verify_target_inner(request, &mut checkpoint, sink.clone()).await;
+    let mut result = verify_target_inner(request, &mut checkpoint, sink.clone(), deferred).await;
     if let Some(message) = sink.as_ref().and_then(|sink| sink.failure()) {
         result = Err(TufError(format!("durable fetch gate: {message}")));
     }
@@ -1372,6 +1380,7 @@ async fn verify_target_inner(
     request: LocalRequest,
     progress: &mut Option<Checkpoint>,
     sink: Option<Arc<dyn ProgressSink>>,
+    deferred: Option<network::vesper::ConsistentTarget>,
 ) -> Result<VerifiedUpdate, TufError> {
     let LocalRequest {
         repository_id,
@@ -1443,7 +1452,9 @@ async fn verify_target_inner(
     let targets = staging.path().join(STAGING_TARGETS_DIR);
     let mut files = 0;
     snapshot_tree(&metadata_dir, &metadata, &limits, true, &mut files)?;
-    snapshot_tree(&targets_dir, &targets, &limits, false, &mut files)?;
+    if deferred.is_none() {
+        snapshot_tree(&targets_dir, &targets, &limits, false, &mut files)?;
+    }
     preflight_metadata(&metadata, &limits)?;
     reserve_checkpoint_budget(
         &metadata,
@@ -1555,6 +1566,15 @@ async fn verify_target_inner(
         .map_err(|e| TufError(format!("target authorization: {e}")))?;
     if target.length > limits.target_bytes {
         return fail("signed target length exceeds limit");
+    }
+    if let Some(fetch) = deferred {
+        // Use the same authorized entry as read_target. Preserve the network
+        // client's staging-failure checkpoint and the normal snapshot limits.
+        if let Err(error) = fetch.stage(&targets_dir, &target_name, target.hashes.sha256.as_ref()) {
+            *progress = previous;
+            return Err(error);
+        }
+        snapshot_tree(&targets_dir, &targets, &limits, false, &mut files)?;
     }
     let stream = repo.read_target(&name).await;
     take_shared_progress(&shared_progress, progress)?;

@@ -3,9 +3,8 @@
 // releasing bytes. A missing next root is the sole optional fetch.
 use self::{
     FetchPlan, BYTE_ZERO, BYTE_DOT, DEC_BASE, POW10_19, HEX_PAIR_STRIDE, META_HEAD_WORDS,
-    META_ENTRY_WORDS, META_OK, TGT_HEAD_WORDS, TGT_ENTRY_WORDS, TGT_OK, ROOT_OK, ROOT_NUM_VERSION,
-    ROOT_NUM_CONSISTENT, ROOT_NUM_HEAD_WORDS, tuf_parse_root, tuf_parse_meta_role,
-    tuf_parse_targets, tuf_hex_digest, tuf_percent_encode_role, tuf_valid_name
+    META_ENTRY_WORDS, META_OK, ROOT_OK, ROOT_NUM_VERSION, ROOT_NUM_CONSISTENT, ROOT_NUM_HEAD_WORDS,
+    tuf_parse_root, tuf_parse_meta_role, tuf_hex_digest, tuf_percent_encode_role, tuf_valid_name
 };
 
 pub const START: u64 = 0;
@@ -20,13 +19,13 @@ const REQUEST_TARGET: u64 = 2;
 const INVALID: u64 = 3;
 const EXHAUSTED: u64 = 4;
 const REQUIRED: u64 = 5;
+const RESOLVE_TARGET: u64 = 6;
 
 const EXPIRES_LEN: u64 = 1;
 const PAYLOAD_LEN: u64 = 2;
 const ENTRY_COUNT: u64 = 3;
 const META_VERSION: u64 = 1;
 const META_HASH_LEN: u64 = 4;
-const TARGET_HASH_LEN: u64 = 2;
 const SHA256_BYTES: u64 = 32;
 const NAME_END: u8 = 0;
 const ROOT_FILE: Str = "root.json";
@@ -174,32 +173,18 @@ fn metadata(
     START
 }
 
-fn target_hash(
-    in doc: ChunkSeq[u8],
-    in target: Str,
-    inout digest: ChunkSeq[u8]
-) -> bool eff [Ffi[Crypto]] {
-    let mut data = fields(TGT_HEAD_WORDS +% TGT_ENTRY_WORDS, doc.len());
-    if tuf_parse_targets(in doc, inout data.nums, inout data.blob) != TGT_OK {
-        return false;
+// Only the verifier's authorized target supplies the digest. Snapshot
+// metadata order carries no information about delegation precedence.
+pub fn consistent_target(in target: Str, in digest: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    if digest.len() != SHA256_BYTES || !tuf_valid_name(in target) {
+        return path;
     }
-    let mut at = word(in data.nums.as_slice(), EXPIRES_LEN)
-        +% word(in data.nums.as_slice(), PAYLOAD_LEN);
-    for i in 0..word(in data.nums.as_slice(), ENTRY_COUNT) {
-        let slot = TGT_HEAD_WORDS +% i *% TGT_ENTRY_WORDS;
-        let end = at +% word(in data.nums.as_slice(), slot);
-        let size = word(in data.nums.as_slice(), slot +% TARGET_HASH_LEN);
-        if same(in data.blob[at..end], in target) {
-            if size != SHA256_BYTES {
-                return false;
-            }
-            digest.resize(size *% HEX_PAIR_STRIDE, 0);
-            tuf_hex_digest(in data.blob[end..end +% size], inout digest.as_slice_mut());
-            return true;
-        }
-        at = end +% size;
-    }
-    true
+    path.resize(SHA256_BYTES *% HEX_PAIR_STRIDE, 0);
+    tuf_hex_digest(in digest, inout path.as_slice_mut());
+    path.push(BYTE_DOT);
+    path.extend(in target.as_bytes());
+    path
 }
 
 pub fn fetch_next(
@@ -208,7 +193,6 @@ pub fn fetch_next(
     in document: ChunkSeq[u8],
     missing: bool,
     inout pending: ChunkSeq[u8],
-    inout digest: ChunkSeq[u8],
     inout path: ChunkSeq[u8]
 ) -> u64 eff [Ffi[Crypto]] {
     if plan.phase >= ARTIFACT || !tuf_valid_name(in target) {
@@ -250,8 +234,6 @@ pub fn fetch_next(
         if result != START {
             return result;
         }
-    } else if plan.consistent && !target_hash(in document, in target, inout digest) {
-        return INVALID;
     }
     if plan.cursor < pending.len() {
         let first = plan.cursor;
@@ -267,15 +249,11 @@ pub fn fetch_next(
         plan.cursor = plan.cursor +% 1;
         return REQUEST_METADATA;
     }
-    if plan.consistent {
-        if digest.len() != SHA256_BYTES *% HEX_PAIR_STRIDE {
-            return REQUIRED;
-        }
-        path.extend(in digest.as_slice());
-        path.push(BYTE_DOT);
-    }
-    path.extend(in target.as_bytes());
     plan.phase = ARTIFACT;
     plan.max_bytes = plan.target_limit;
+    if plan.consistent {
+        return RESOLVE_TARGET;
+    }
+    path.extend(in target.as_bytes());
     REQUEST_TARGET
 }

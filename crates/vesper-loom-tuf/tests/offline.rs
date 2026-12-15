@@ -35,6 +35,7 @@ struct Spec {
     expired: Option<&'static str>,
     length_delta: u64,
     wrong_scope: bool,
+    shadow_role: Option<&'static str>,
     snapshot_length_delta: u64,
     targets_length_delta: u64,
     delegated_length_delta: u64,
@@ -141,10 +142,36 @@ impl Fixture {
         let delegated = signed(json!({"_type":"targets","spec_version":"1.0.0","version":spec.versions.delegated,"expires":expiry(&spec,"delegated"),
             "targets":{target_name:target}}), &[&delegated_key]).await;
         let id = key_id(&delegated_key);
+        let mut roles = vec![
+            json!({"name":"packages","keyids":[id],"threshold":1,"terminating":true,
+            "paths":[if spec.wrong_scope { "other/*" } else {"pkg/*"}]}),
+        ];
+        let mut entries = json!({"packages.json":metadata_pin(&delegated,spec.versions.delegated,spec.delegated_length_delta)});
+        if let Some(role) = spec.shadow_role {
+            // This valid but lower-priority role advertises a different artifact.
+            let mut shadow = target.clone();
+            shadow["hashes"]["sha256"] = json!(digest(b"shadow"));
+            let version = spec.versions.delegated;
+            let bytes = signed(
+                json!({"_type":"targets","spec_version":"1.0.0","version":version,
+                "expires":expiry(&spec,"delegated"),"targets":{target_name:shadow}}),
+                &[&delegated_key],
+            )
+            .await;
+            roles.push(json!({"name":role,"keyids":[id],"threshold":1,"terminating":false,"paths":["pkg/*"]}));
+            entries[format!("{role}.json")] = meta(&bytes, version);
+            fs::write(
+                dir.path().join(format!("metadata/{version}.{role}.json")),
+                bytes,
+            )
+            .unwrap();
+        }
         let targets = signed(json!({"_type":"targets","spec_version":"1.0.0","version":spec.versions.targets,"expires":expiry(&spec,"targets"),
-            "targets":{},"delegations":{"keys":{id.clone():delegated_key.tuf_key()},"roles":[{"name":"packages","keyids":[id],"threshold":1,"terminating":true,"paths":[if spec.wrong_scope { "other/*" } else {"pkg/*"}]}]}}), &[active]).await;
+            "targets":{},"delegations":{"keys":{id.clone():delegated_key.tuf_key()},"roles":roles}}), &[active]).await;
+        entries["targets.json"] =
+            metadata_pin(&targets, spec.versions.targets, spec.targets_length_delta);
         let snapshot = signed(json!({"_type":"snapshot","spec_version":"1.0.0","version":spec.versions.snapshot,"expires":expiry(&spec,"snapshot"),
-            "meta":{"targets.json":metadata_pin(&targets,spec.versions.targets,spec.targets_length_delta),"packages.json":metadata_pin(&delegated,spec.versions.delegated,spec.delegated_length_delta)}}), &[active]).await;
+            "meta":entries}), &[active]).await;
         let timestamp = signed(json!({"_type":"timestamp","spec_version":"1.0.0","version":spec.versions.timestamp,"expires":expiry(&spec,"timestamp"),
             "meta":{"snapshot.json":metadata_pin(&snapshot,spec.versions.snapshot,spec.snapshot_length_delta)}}), &[active]).await;
         for (name, version, bytes) in [
@@ -357,6 +384,50 @@ async fn network_plan_bounds_local_root_remote_metadata_and_artifact_independent
         assert_eq!(attempt.result.unwrap_err().to_string(), expected);
         assert!(attempt.checkpoint.is_none());
     }
+}
+
+#[tokio::test]
+async fn consistent_target_follows_delegation_order_independently_of_snapshot_order() {
+    // Sort the lower-priority role on either side of packages.json.
+    for role in ["archive", "zipped"] {
+        let fixture = Fixture::new(Spec {
+            consistent: true,
+            shadow_role: Some(role),
+            ..Spec::default()
+        })
+        .await;
+        let expected = verify_target(fixture.request(None)).await.unwrap();
+        let actual = network_attempt(&fixture, true, fixture.request(None))
+            .await
+            .result
+            .unwrap();
+        assert_eq!(actual.bytes, expected.bytes);
+        assert_eq!(actual.sha256, expected.sha256);
+    }
+}
+
+#[tokio::test]
+async fn deferred_consistent_target_keeps_download_limit_and_previous_checkpoint() {
+    let fixture = Fixture::new(Spec {
+        consistent: true,
+        ..Spec::default()
+    })
+    .await;
+    let previous = verify_target(fixture.request(None))
+        .await
+        .unwrap()
+        .checkpoint;
+    let mut local = fixture.request(Some(previous.clone()));
+    local.limits.targets_total_bytes = PAYLOAD.len() as u64 - 1;
+    let attempt = network_attempt(&fixture, true, local).await;
+    assert_eq!(
+        attempt.result.unwrap_err().to_string(),
+        "HTTP response exceeds limit"
+    );
+    assert_eq!(
+        attempt.checkpoint.unwrap().to_json().unwrap(),
+        previous.to_json().unwrap()
+    );
 }
 
 #[tokio::test]

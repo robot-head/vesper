@@ -177,10 +177,11 @@ unsafe extern "C" {
     fn vesper_loom_tuf_tuf_check_graph_depth(adj_words: i64, max_depth: i64, budget_in: i64) -> i64;
     fn vesper_loom_tuf_tuf_check_root_chain_bounds(roots_len: i64, max_root_updates: i64, head_matches_bootstrap: i64, tail_lens: *mut u64, max_metadata_file_bytes: i64) -> i64;
     fn vesper_loom_tuf_tuf_check_targets_expiry(nodes: *mut u64, max_depth: i64, max_roles: i64) -> i64;
+    fn vesper_loom_tuf_tuf_consistent_target(target: *mut u64, digest: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_decode_key(key_json: i64, public: *mut u64, keyid: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_encode_checkpoint_json(schema_version: i64, timestamp_version: i64, snapshot_version: i64, repo_id: *mut u64, bootstrap_sha256: *mut u64, verified_at: *mut u64, checksum: *mut u64, roots_flat: *mut u64, root_lens: *mut u64, role_names_flat: *mut u64, role_name_lens: *mut u64, role_versions: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_expires_precision(nanos_abs: i64) -> i64;
-    fn vesper_loom_tuf_tuf_fetch_next(plan: *mut u64, target: *mut u64, document: i64, missing: i64, pending: *mut u64, digest: *mut u64, path: *mut u64) -> i64;
+    fn vesper_loom_tuf_tuf_fetch_next(plan: *mut u64, target: *mut u64, document: i64, missing: i64, pending: *mut u64, path: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_fetch_start(result: *mut u64, initial_root_bytes: i64, metadata_file_bytes: i64, metadata_total_bytes: i64, target_bytes: i64, targets_total_bytes: i64, files: i64, roles: i64, root_updates: i64) -> i64;
     fn vesper_loom_tuf_tuf_hex_digest(bytes: *mut u64, dst: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_http_feed(decoder: *mut u64, scratch: *mut u64, chunk: *mut u64, limit: i64, body: *mut u64) -> i64;
@@ -269,6 +270,15 @@ pub fn tuf_check_targets_expiry(nodes: &[u64], max_depth: u64, max_roles: u64) -
     raw as u64
 }
 
+/// Calls `tuf_consistent_target` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_consistent_target`).
+pub fn tuf_consistent_target(target: &str, digest: &[u8]) -> Vec<u8> {
+    // SAFETY: `vesper_loom_tuf_tuf_consistent_target` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(target, |view_target| vesper_port_abi::with_slice(digest, |view_digest| unsafe { vesper_loom_tuf_tuf_consistent_target(view_target, view_digest) }));
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
 /// Calls `tuf_decode_key` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_decode_key`).
 pub fn tuf_decode_key(key_json: &[u8], public: &mut Vec<u8>, keyid: &mut Vec<u8>) -> u64 {
     // SAFETY: `vesper_loom_tuf_tuf_decode_key` has exactly this signature in the export ABI; every
@@ -297,11 +307,11 @@ pub fn tuf_expires_precision(nanos_abs: u64) -> u64 {
 }
 
 /// Calls `tuf_fetch_next` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_fetch_next`).
-pub fn tuf_fetch_next(plan: &mut repr::FetchPlan, target: &str, document: &[u8], missing: bool, pending: &mut Vec<u8>, digest: &mut Vec<u8>, path: &mut Vec<u8>) -> u64 {
+pub fn tuf_fetch_next(plan: &mut repr::FetchPlan, target: &str, document: &[u8], missing: bool, pending: &mut Vec<u8>, path: &mut Vec<u8>) -> u64 {
     // SAFETY: `vesper_loom_tuf_tuf_fetch_next` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
-    let raw = vesper_port_abi::with_str(target, |view_target| vesper_port_abi::with_seq(document, |seq_document| vesper_port_abi::with_seq_mut(RUNTIME, pending, |seq_pending| vesper_port_abi::with_seq_mut(RUNTIME, digest, |seq_digest| vesper_port_abi::with_seq_mut(RUNTIME, path, |seq_path| unsafe { vesper_loom_tuf_tuf_fetch_next((plan as *mut repr::FetchPlan).cast::<u64>(), view_target, seq_document as i64, missing as i64, seq_pending, seq_digest, seq_path) })))));
+    let raw = vesper_port_abi::with_str(target, |view_target| vesper_port_abi::with_seq(document, |seq_document| vesper_port_abi::with_seq_mut(RUNTIME, pending, |seq_pending| vesper_port_abi::with_seq_mut(RUNTIME, path, |seq_path| unsafe { vesper_loom_tuf_tuf_fetch_next((plan as *mut repr::FetchPlan).cast::<u64>(), view_target, seq_document as i64, missing as i64, seq_pending, seq_path) }))));
     raw as u64
 }
 
