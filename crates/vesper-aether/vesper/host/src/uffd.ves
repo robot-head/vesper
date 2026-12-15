@@ -5,6 +5,7 @@
 use super::snapshot::{Load, PAGE, RW, PRIVATE_ANON};
 use super::trace::{EINTR, MAP_FAILED};
 use super::hotset::RUN_WORDS;
+use super::workers::{WORKERS, concurrent_touch};
 use super::record::{
     UffdStats, FaultRecord, WORD_BYTES, ZEROED, RACED, expected, allocate, collect, account
 };
@@ -41,7 +42,8 @@ const EOPNOTSUPP: u32 = 95;
 pub copy enum Session {
     Populate,
     Record,
-    RepeatPrefetch
+    RepeatPrefetch,
+    Concurrent
 }
 
 pub copy enum Restore {
@@ -229,7 +231,8 @@ fn serve(
     in zeros: Slice[u8],
     in runs: Slice[u64],
     in order: Slice[u64],
-    log: u64
+    log: u64,
+    concurrent: bool
 ) -> bool eff [Ffi[KvmHost]] {
     let recording = log != MAP_FAILED;
     let limit = if recording {
@@ -238,6 +241,7 @@ fn serve(
         region.capacity / PAGE
     };
     let mut index: u64 = 0;
+    let mut events: u64 = 0;
     let mut next: u64 = 0;
     while index < limit {
         if !recording && runs.try_get(next) == Option::Some(index) {
@@ -245,7 +249,7 @@ fn serve(
             next = next +% RUN_WORDS;
             continue;
         }
-        let offset = if recording {
+        let expected_offset = if recording {
             order.try_get(index).unwrap_or(0) *% PAGE
         } else {
             index *% PAGE
@@ -263,6 +267,11 @@ fn serve(
         if n < 0 && (error == EINTR || error == EAGAIN) {
             continue;
         }
+        let offset = if concurrent {
+            (fault.address -% region.base) & ~(PAGE -% 1)
+        } else {
+            expected_offset
+        };
         if n != wrapping_i64(MESSAGE_BYTES)
             || !valid_fault(region, fault.event, fault.flags, fault.address, offset)
         {
@@ -275,7 +284,14 @@ fn serve(
         if recording {
             let page = (fault.address -% region.base) / PAGE;
             let event = (page +% 1) | flags;
-            let _ = KvmHost::store(log +% index *% WORD_BYTES, in event, WORD_BYTES);
+            if concurrent && events >= limit *% WORKERS {
+                return false;
+            }
+            let _ = KvmHost::store(log +% events *% WORD_BYTES, in event, WORD_BYTES);
+            events = events +% 1;
+            if concurrent && flags == RACED {
+                continue;
+            }
         }
         index = index +% 1;
     }
@@ -304,6 +320,7 @@ fn populate(
     inout record: FaultRecord
 ) -> Option[bool] eff [Ffi[KvmHost]] {
     let recording = session != Session::Populate;
+    let concurrent = session == Session::Concurrent;
     let order = if recording {
         match expected(region.capacity, in runs, in touches) {
             Option::Some(order) => order,
@@ -337,12 +354,20 @@ fn populate(
     {
         let _ = KvmHost::close(fd);
         if recording && count != Option::None {
+            if concurrent {
+                return Option::Some(concurrent_touch(region.base, in touches));
+            }
             visit(region.base, in touches);
         }
         return Option::Some(count != Option::None);
     }
+    let slots = if concurrent {
+        order.len() *% WORKERS
+    } else {
+        order.len()
+    };
     let log = if recording {
-        allocate(order.len())
+        allocate(slots)
     } else {
         MAP_FAILED
     };
@@ -350,13 +375,20 @@ fn populate(
         let _ = KvmHost::close(fd);
         return Option::Some(false);
     }
-    let served = touch(fd, region, in runs, in touches, in order.as_slice(), log);
+    let served = touch(fd, region, in runs, in touches, in order.as_slice(), log, concurrent);
     if !recording {
         return Option::Some(served);
     }
     let ok = served
-        && collect(log, in order.as_slice(), region.mode == Restore::Minor, inout record);
-    let _ = KvmHost::munmap(log, order.len() *% WORD_BYTES);
+        && collect(
+            log,
+            in order.as_slice(),
+            region.mode == Restore::Minor,
+            slots,
+            region.capacity / PAGE,
+            inout record
+        );
+    let _ = KvmHost::munmap(log, slots *% WORD_BYTES);
     Option::Some(ok)
 }
 
@@ -373,19 +405,24 @@ fn touch(
     in runs: Slice[u64],
     in touches: Slice[u64],
     in order: Slice[u64],
-    log: u64
+    log: u64,
+    concurrent: bool
 ) -> bool eff [Ffi[KvmHost]] {
     let mut zeros = ChunkSeq::new[u8]();
     zeros.resize(PAGE, 0);
     let pid = KvmHost::fork();
     if pid == 0 {
-        let ok = serve(fd, region, in zeros.as_slice(), in runs, in order, log);
+        let ok = serve(fd, region, in zeros.as_slice(), in runs, in order, log, concurrent);
         KvmHost::exit_child(if ok { 0 } else { 1 });
         return false;
     }
     let _ = KvmHost::close(fd);
     if pid < 0 {
         return false;
+    }
+    if concurrent {
+        let ok = concurrent_touch(region.base, in touches);
+        return reap(pid) && ok;
     }
     if log != MAP_FAILED {
         visit(region.base, in touches);

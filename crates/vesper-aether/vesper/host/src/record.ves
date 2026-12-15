@@ -4,6 +4,8 @@ use super::snapshot::{PAGE, RW};
 use super::hotset::RUN_WORDS;
 use super::trace::MAP_FAILED;
 
+const PENDING: u8 = 1;
+const CONSUMED: u8 = 2;
 const SHARED_ANON: i32 = 0x21;
 pub const WORD_BYTES: u64 = 8;
 pub const ZEROED: u64 = 1 << 63;
@@ -89,20 +91,45 @@ pub fn collect(
     base: u64,
     in expected_order: Slice[u64],
     minor: bool,
+    slots: u64,
+    pages: u64,
     inout record: FaultRecord
 ) -> bool eff [Ffi[KvmHost]] {
+    // A page may be reported on more than one worker before resolution.
+    // The first event must resolve it, and every repeat must be a race.
+    let concurrent = slots > expected_order.len();
+    let mut wanted = ChunkSeq::new[u8]();
+    if concurrent {
+        wanted.resize(pages, 0);
+        for page in expected_order {
+            wanted.try_set(page, PENDING);
+        }
+    }
     let mut i: u64 = 0;
-    record.order.resize(expected_order.len(), 0);
-    for page in expected_order {
+    let mut resolved: u64 = 0;
+    record.order.resize(slots, 0);
+    while i < slots {
         let mut event: u64 = 0;
         let _ = KvmHost::load(inout event, base +% i *% WORD_BYTES, WORD_BYTES);
-        // Page numbers are stored one-based to reject untouched words.
+        if event == 0 {
+            break;
+        }
         let index = (event & ~(ZEROED | RACED)) -% 1;
-        if index != page {
+        let race = (event & RACED) != 0;
+        if concurrent {
+            let required: u8 = if race { CONSUMED } else { PENDING };
+            if wanted.try_get(index) != Option::Some(required) {
+                return false;
+            }
+            wanted.try_set(index, CONSUMED);
+            if !race {
+                resolved = resolved +% 1;
+            }
+        } else if expected_order.try_get(i) != Option::Some(index) {
             return false;
         }
         record.order.try_set(i, index);
-        if (event & RACED) != 0 {
+        if race {
             record.served.raced = record.served.raced +% 1;
         } else if minor {
             record.served.continued = record.served.continued +% 1;
@@ -113,6 +140,10 @@ pub fn collect(
         }
         i = i +% 1;
     }
+    if (concurrent && resolved != expected_order.len()) || (!concurrent && i != slots) {
+        return false;
+    }
+    record.order.truncate(i);
     record.served.faults = i;
     true
 }
