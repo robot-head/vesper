@@ -1,5 +1,5 @@
-// Linux loopback integration. The host lends two connected file descriptors
-// and the test certificate. TLS, packet I/O, H3 and WebTransport run here.
+// Linux loopback integration. Vesper owns the sockets, TLS, packet I/O,
+// H3 and WebTransport. The fixture supplies certificate and request bytes.
 use self::service::echo;
 use @vesper/prism-router::RouteFault;
 use @vesper-test/prism-warp-peer::fixture::{params, config};
@@ -13,7 +13,14 @@ use @vesper/prism-h3-warp::{
     packet_idle, packet_client_poll, packet_server_poll, packet_receive, packet_datagram,
     warp_request, warp_accept_session, warp_events, headers_new, event_bytes, next_event
 };
-use @vesper/warp-udp::{udp_send, udp_receive, DatagramError};
+use @vesper/warp-udp::{
+    BoundSocket, UdpPeer, udp_bind, udp_close, udp_descriptor, udp_peer, udp_send_to,
+    udp_receive_from, udp_local, udp_same_peer, DatagramError
+};
+use @vesper/warp-tls::listener::{Listener, ListenerError};
+use @vesper/warp-tls::{
+    ListenerSlot, DispatchAction, listener_dispatch, listener_new, listener_register
+};
 use @vesper/warp::{PktType, AckErr, FrameErr, HdrErr, RecvErr};
 use @vesper/crypto::{CryptoError, zeros};
 use @vesper/warp-crypto::{Cipher, WcErr};
@@ -105,7 +112,29 @@ struct Cache {
     server: Option[Ticket]
 }
 
+const CAPACITY: u64 = 1;
+const ALIASES: u64 = 2;
+
+struct Registration {
+    address: UdpPeer,
+    peer: UdpPeer,
+    listener: Listener,
+    slot: ListenerSlot
+}
+
+fn register(
+    address: UdpPeer,
+    peer: UdpPeer,
+    in local: Slice[u8],
+    in original: Slice[u8]
+) -> Registration eff [Fail[ListenerError]] {
+    let mut listener = listener_new(CAPACITY, ALIASES, local.len());
+    let slot = listener_register(inout listener, in local, in original);
+    Registration { address, peer, listener, slot }
+}
+
 struct Socket {
+    registration: Registration,
     resumed: bool,
     fd: i32,
     path: CryptoPath
@@ -114,10 +143,23 @@ struct Socket {
 fn transfer(
     tx: i32,
     rx: i32,
+    in registration: Registration,
     inout wire: Slice[u8]
-) eff [Ffi[WarpUdp], Fail[DatagramError], Fail[LinkError]] {
-    if udp_send(tx, in wire) != wire.len() || udp_receive(rx, inout wire) != wire.len() {
+) eff [Ffi[WarpUdp], Fail[DatagramError], Fail[HdrErr], Fail[LinkError]] {
+    if udp_send_to(tx, registration.address, in wire) != wire.len() {
         Fail::raise(LinkError::ShortWrite);
+    }
+    let from = udp_receive_from(rx, inout wire);
+    if from.size != wire.len() || !udp_same_peer(registration.peer, from.peer) {
+        Fail::raise(LinkError::InvalidPacket);
+    }
+    let route = listener_dispatch(in registration.listener, in wire);
+    if route.action != DispatchAction::DeliverPacket
+        || route.packet_len != wire.len()
+        || route.owner.index != registration.slot.index
+        || route.owner.epoch != registration.slot.epoch
+    {
+        Fail::raise(LinkError::InvalidPacket);
     }
 }
 
@@ -169,7 +211,7 @@ fn flight(
         if count == 0 {
             Fail::raise(LinkError::MissingFlight);
         }
-        transfer(sender.fd, peer.fd, inout wire[0..count]);
+        transfer(sender.fd, peer.fd, in peer.registration, inout wire[0..count]);
         let _ = crypto_path_receive(
             inout peer.path,
             inout numbers,
@@ -189,6 +231,7 @@ fn flight(
 }
 
 struct Endpoint {
+    registration: Registration,
     fd: i32,
     keys: OneRtt,
     io: PacketIo,
@@ -197,6 +240,7 @@ struct Endpoint {
 
 fn attach_server(
     fd: i32,
+    sink registration: Registration,
     inout tls: QuicTls,
     in local: Slice[u8],
     in source: Slice[u8],
@@ -229,7 +273,7 @@ fn attach_server(
         Fail::raise(LinkError::InvalidPacket);
     }
     let keys = quic_tls_one_rtt(inout tls, 1, RETIRE_NS);
-    Endpoint { fd, keys, io, driver }
+    Endpoint { fd, registration, keys, io, driver }
 }
 
 fn send(
@@ -245,9 +289,10 @@ fn send(
     Fail[SpaceError],
     Fail[RecoveryError],
     Fail[DatagramError],
+    Fail[HdrErr],
     Fail[LinkError]
 ] {
-    transfer(fd, peer.fd, inout wire);
+    transfer(fd, peer.fd, in peer.registration, inout wire);
     if packet_receive(inout peer.io, inout peer.keys, inout peer.driver, inout wire, now)
         != Result::Ok(())
     {
@@ -460,15 +505,30 @@ fn roundtrip(
     Fail[BufferError],
     Fail[WarpError],
     Fail[TicketError],
+    Fail[ListenerError],
     Fail[RouteFault]
 ] {
     let mut clock: u64 = 0;
+    let client_address = udp_local(client_fd);
+    let server_address = udp_local(server_fd);
     let mut a = Socket {
+        registration: register(
+            client_address,
+            server_address,
+            in client_id.as_bytes(),
+            in "".as_bytes()
+        ),
         fd: client_fd,
         resumed,
         path: crypto_path_new(MTU, INITIAL_RTT_NS, HISTORY, false)
     };
     let mut b = Socket {
+        registration: register(
+            server_address,
+            client_address,
+            in server_id.as_bytes(),
+            in original.as_bytes()
+        ),
         fd: server_fd,
         resumed,
         path: crypto_path_new(MTU, INITIAL_RTT_NS, HISTORY, true)
@@ -590,6 +650,7 @@ fn roundtrip(
     quic_tls_client_finished(inout server, in cf.as_slice());
     let mut right = attach_server(
         server_fd,
+        sink b.registration,
         inout server,
         in sparams.as_slice(),
         in server_id.as_bytes(),
@@ -625,7 +686,7 @@ fn roundtrip(
     }
     // Lose the first HANDSHAKE_DONE on the receive side. The sender must
     // retransmit it on PTO, then retain that path for HTTP and WebTransport.
-    transfer(server_fd, client_fd, inout wire[0..n]);
+    transfer(server_fd, client_fd, in a.registration, inout wire[0..n]);
     clock = right.io.path.recovery.state.timer_deadline_ns;
     let timeout = packet_timeout(inout right.io, inout right.keys, clock);
     if timeout.packets == 0 {
@@ -642,7 +703,7 @@ fn roundtrip(
     if retry == 0 {
         return false;
     }
-    transfer(server_fd, client_fd, inout wire[0..retry]);
+    transfer(server_fd, client_fd, in a.registration, inout wire[0..retry]);
     let _ = packet_confirm(inout io, inout keys, inout client, inout wire[0..retry], clock);
     if client.phase != Phase::Confirmed {
         return false;
@@ -651,7 +712,7 @@ fn roundtrip(
     if client.session.resumed != resumed || server.session.resumed != resumed {
         return false;
     }
-    let mut left = Endpoint { fd: client_fd, keys, io, driver };
+    let mut left = Endpoint { registration: a.registration, fd: client_fd, keys, io, driver };
     let ok = application(inout left, inout right, inout clock, in body, in datagram);
     if !resumed && ok {
         tickets
@@ -692,9 +753,17 @@ fn roundtrip(
     ok
 }
 
+pub fn bind_loopback(in ip: Slice[u8]) -> BoundSocket eff [Ffi[WarpUdp], Fail[DatagramError]] {
+    udp_bind(udp_peer(in ip, 0, 0), true)
+}
+
+pub fn close_loopback(sink socket: BoundSocket) eff [Ffi[WarpUdp]] {
+    udp_close(sink socket);
+}
+
 pub fn live(
-    client_fd: i32,
-    server_fd: i32,
+    in client_socket: BoundSocket,
+    in server_socket: BoundSocket,
     in certificate: Slice[u8],
     in key: Slice[u8],
     in root: Slice[u8],
@@ -720,8 +789,11 @@ pub fn live(
     Fail[BufferError],
     Fail[WarpError],
     Fail[TicketError],
+    Fail[ListenerError],
     Fail[RouteFault]
 ] {
+    let client_fd = udp_descriptor(in client_socket);
+    let server_fd = udp_descriptor(in server_socket);
     let mut tickets = Cache { client: Option::None, server: Option::None };
     roundtrip(
         in CLIENT_ID,
