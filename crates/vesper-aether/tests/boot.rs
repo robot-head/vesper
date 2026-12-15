@@ -642,12 +642,12 @@ fn vesper_pvh_matches_guest_memory() {
 
     // Read DeviceID and the first byte of device configuration.
     // These are the MAC prefix, the guest CID and the disk's sector count.
+    const MOV_EAX: u8 = 0xa1;
+    const OUT_AL: [u8; 2] = [0xe6, 0x10];
+    const HALT: u8 = 0xf4;
     let probe = |base: u32| {
         const DEVICE_ID: u32 = 8;
         const CONFIG: u32 = 0x100;
-        const MOV_EAX: u8 = 0xa1;
-        const OUT_AL: [u8; 2] = [0xe6, 0x10];
-        const HALT: u8 = 0xf4;
         let mut code = Vec::new();
         for offset in [DEVICE_ID, CONFIG] {
             code.push(MOV_EAX);
@@ -664,21 +664,55 @@ fn vesper_pvh_matches_guest_memory() {
     check_live(invoke(RUN, &probe(SOCKET_GPA), "", "2"), &[19, 3]);
     let image = dir.path().join("disk.img");
     fs::write(&file, probe(DISK_GPA)).unwrap();
-    let with_disk = || {
+    let with_disk = |options: &[&str]| {
         Command::new(&runner)
             .arg(RUN)
             .arg(&file)
             .args(["", "2"])
             .arg(&image)
+            .args(options)
             .output()
             .unwrap()
     };
     fs::write(&image, [0x5a; 511]).unwrap();
-    let invalid = with_disk();
+    let invalid = with_disk(&[]);
     assert_eq!(invalid.status.code(), Some(1));
     assert!(invalid.stdout.is_empty());
     const IMAGE: [u8; 1536] = [0x5a; 1536];
     fs::write(&image, IMAGE).unwrap();
-    check_live(with_disk(), &[2, 3]);
+    check_live(with_disk(&[]), &[2, 3]);
+    const READ_ONLY: &str = "--disk-read-only";
+    const QUEUES: &str = "--disk-queues";
+    let malformed: &[&[&str]] = &[
+        &[READ_ONLY, READ_ONLY],
+        &[QUEUES],
+        &[QUEUES, "0"],
+        &[QUEUES, "9"],
+        &[QUEUES, "1", QUEUES, "2"],
+        &[QUEUES, "1x"],
+        &[READ_ONLY, "unknown"],
+    ];
+    for options in malformed {
+        let invalid = with_disk(options);
+        assert_eq!(invalid.status.code(), Some(1), "{options:?}");
+        assert!(invalid.stdout.is_empty());
+    }
+
+    // Read the queue count as a halfword and the low features byte
+    // directly from the device. BLK_SIZE is always set.
+    const NUM_QUEUES: u32 = DISK_GPA + 0x122;
+    const FEATURES: u32 = DISK_GPA + 0x10;
+    const MOV_AX: [u8; 2] = [0x66, 0xa1];
+    let mut code = Vec::from(MOV_AX);
+    code.extend(NUM_QUEUES.to_le_bytes());
+    code.extend(OUT_AL);
+    code.push(MOV_EAX);
+    code.extend(FEATURES.to_le_bytes());
+    code.extend(OUT_AL);
+    code.push(HALT);
+    fs::write(&file, build_test_pvh_elf(ENTRY, &code)).unwrap();
+    check_live(with_disk(&[READ_ONLY, QUEUES, "8"]), &[8, 0x60]);
+    check_live(with_disk(&[QUEUES, "2", READ_ONLY]), &[2, 0x60]);
+    check_live(with_disk(&[QUEUES, "1"]), &[1, 0x40]);
     assert_eq!(fs::read(&image).unwrap(), IMAGE);
 }

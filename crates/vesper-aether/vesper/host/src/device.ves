@@ -2,10 +2,12 @@
 // The vCPU is stopped until the next KVM_RUN, when KVM consumes read data.
 use super::tx::{valid_layout, transmit, Backends, QueueKind, NO_HINT, QueueCursor, initial_cursor};
 use super::packed::packed_hint;
-use super::disk::{disk_new, activate};
+use super::disk::{disk_new, activate, SERIAL};
 use super::nic::{nic_new, nic_activate, nic_reset, pending};
 use super::socket::{socket_new, socket_activate, socket_reset, socket_pending};
-use @vesper/aether-block::{BlkStats, blk_stats};
+use @vesper/aether-block::{
+    BlkStats, blk_stats, BLK_ID_BYTES, BLK_F_RO, BLK_MAX_QUEUES, BLK_QUEUE_SIZE, BLK_F_MQ
+};
 use @vesper/aether-net::{NetStats, net_stats};
 use @vesper/aether-vsock::{VSOCK_F_SEQPACKET, VsockStats, vsock_stats};
 use @vesper/aether-virtqueue::VQ_INDEX_MASK;
@@ -143,17 +145,64 @@ fn endpoint(
     }
 }
 
-pub fn devices_new(base: u64, capacity: u64, sink image: ChunkSeq[u8]) -> Devices {
-    let mut sizes = ChunkSeq::new[u8]();
+pub copy struct DeviceOptions {
+    pub disk_read_only: bool,
+    pub disk_id: [u8; 20],
+    pub disk_queues: u16
+}
+
+pub fn disk_id(in name: Slice[u8]) -> [u8; 20] {
+    let mut bytes: [u8; 20] = [0; 20];
+    for i in 0..BLK_ID_BYTES {
+        bytes[i] = name.try_get(i).unwrap_or(0);
+    }
+    bytes
+}
+
+pub fn default_devices() -> DeviceOptions {
+    DeviceOptions { disk_id: disk_id(in SERIAL.as_bytes()), disk_read_only: false, disk_queues: 1 }
+}
+
+pub fn valid_devices(options: DeviceOptions, disk_present: bool) -> bool {
+    options.disk_queues > 0
+        && options.disk_queues <= BLK_MAX_QUEUES
+        && (disk_present
+            || (!options.disk_read_only
+                && options.disk_queues == 1
+                && options.disk_id == disk_id(in SERIAL.as_bytes())))
+}
+
+pub fn devices_new(
+    base: u64,
+    capacity: u64,
+    options: DeviceOptions,
+    sink image: ChunkSeq[u8]
+) -> Devices {
+    // Each constructor copies its input, so a single staging buffer
+    // suffices for the serial number and all queue-size arrays.
+    let mut sizes = ChunkSeq::with_capacity[u8](BLK_ID_BYTES);
+    for i in 0..BLK_ID_BYTES {
+        sizes.push(options.disk_id[i]);
+    }
+    let disk = disk_new(
+        sink image,
+        options.disk_read_only,
+        options.disk_queues,
+        in sizes.as_slice()
+    );
     sizes.resize(QUEUES *% QUEUE_BYTES, 0);
     sizes.try_write_u16_le(0, QUEUE_SIZE);
     sizes.try_write_u16_le(QUEUE_BYTES, QUEUE_SIZE);
-    let disk = disk_new(sink image);
     let nic = nic_new();
     let socket = socket_new();
     let terminal = endpoint(base, capacity, VIRTIO_CONSOLE, 0, in sizes.as_slice());
-    let storage = endpoint(base, capacity, VIRTIO_BLOCK, disk.offered, in sizes[0..QUEUE_BYTES]);
     let network = endpoint(base, capacity, VIRTIO_NET, nic.offered, in sizes.as_slice());
+    let queues = widen_u64(options.disk_queues);
+    sizes.resize(queues *% QUEUE_BYTES, 0);
+    for queue in 0..queues {
+        sizes.try_write_u16_le(queue *% QUEUE_BYTES, BLK_QUEUE_SIZE);
+    }
+    let storage = endpoint(base, capacity, VIRTIO_BLOCK, disk.offered, in sizes.as_slice());
     sizes.resize((widen_u64(EVENT_QUEUE) +% 1) *% QUEUE_BYTES, 0);
     sizes.try_write_u16_le(0, SOCKET_RING_SIZE);
     sizes.try_write_u16_le(QUEUE_BYTES, SOCKET_RING_SIZE);
@@ -255,10 +304,14 @@ fn process(
     let queue = mmio_queue(in endpoint.bus, index);
     let mut cursor = endpoint.cursors.try_get(widen_u64(index)).unwrap_or(initial_cursor());
     let features = mmio_negotiated(in endpoint.bus);
+    if kind == QueueKind::DiskIo && index != 0 && (features & BLK_F_MQ) == 0 {
+        return false;
+    }
     match transmit(
         endpoint.base,
         endpoint.capacity,
         queue,
+        wrapping_u16(index),
         cursor,
         features,
         inout output,
@@ -460,6 +513,52 @@ fn access(
 }
 
 test {
+    fn test_disk_id_padding_and_truncation() -> bool {
+        let short = disk_id(in "id".as_bytes());
+        let full = disk_id(in "01234567890123456789".as_bytes());
+        let long = disk_id(in "01234567890123456789many more".as_bytes());
+        short[0] == 105 && short[1] == 100 && short[2] == 0 && short[19] == 0 && full == long
+    }
+
+    fn test_disk_options_validate_mount_and_queue_count() -> bool {
+        let mut options = default_devices();
+        if !valid_devices(options, false) || !valid_devices(options, true) {
+            return false;
+        }
+        options.disk_queues = 0;
+        if valid_devices(options, true) {
+            return false;
+        }
+        options.disk_queues = BLK_MAX_QUEUES +% 1;
+        if valid_devices(options, true) {
+            return false;
+        }
+        options.disk_queues = BLK_MAX_QUEUES;
+        if valid_devices(options, false) || !valid_devices(options, true) {
+            return false;
+        }
+        options.disk_queues = 1;
+        options.disk_read_only = true;
+        !valid_devices(options, false) && valid_devices(options, true)
+    }
+
+    fn test_disk_read_only_and_multiple_queues() -> bool {
+        let mut image = ChunkSeq::new[u8]();
+        image.resize(512, 0);
+        let options = DeviceOptions {
+            disk_id: disk_id(in "custom".as_bytes()),
+            disk_read_only: true,
+            disk_queues: 8
+        };
+        let devices = devices_new(0, 0, options, sink image);
+        let features = BLK_F_RO | BLK_F_MQ;
+        (devices.backends.disk.offered & features) == features
+            && devices.backends.disk.config.try_read_u16_le(34) == Option::Some(8)
+            && mmio_queue(in devices.storage.bus, 0).max == 256
+            && mmio_queue(in devices.storage.bus, 7).max == 256
+            && mmio_queue(in devices.storage.bus, 8).max == 0
+    }
+
     fn test_mmio_checks_entire_access_and_direction() -> bool {
         valid_mmio(CONSOLE_GPA, CONSOLE_GPA, WORD_BYTES, 0)
             && valid_mmio(CONSOLE_GPA, CONSOLE_GPA +% MMIO_CONFIG -% WORD_BYTES, WORD_BYTES, 1)

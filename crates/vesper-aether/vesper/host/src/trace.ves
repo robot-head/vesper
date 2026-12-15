@@ -1,5 +1,5 @@
 use super::{GET_SREGS, GET_REGS};
-use super::device::DeviceReport;
+use super::device::{DeviceReport, DeviceOptions, default_devices};
 use super::error::{KvmError, Operation, Refusal};
 use super::pvh::{ENTRY_GPA, RAM_BYTES};
 
@@ -28,6 +28,10 @@ pub copy enum Fixture {
     TxResetUnnegotiated,
     TxHintUnnegotiated,
     Block,
+    BlockMulti,
+    PackedBlockMulti,
+    BlockReadOnly,
+    BlockMissingMq,
     BlockIndirect,
     BlockTableAlias,
     BlockAbsent,
@@ -119,6 +123,7 @@ pub struct Driver {
     pub ram_bytes: u64,
     pub output: ChunkSeq[u8],
     pub disk: ChunkSeq[u8],
+    pub options: DeviceOptions,
     pub devices: Option[DeviceReport],
     fixture: Fixture,
     pub code: u64,
@@ -153,6 +158,7 @@ pub fn driver(fixture: Fixture, code: u64, data: u64, area: u64) -> Driver {
         ram_bytes: RAM_BYTES,
         output: ChunkSeq::new[u8](),
         disk: ChunkSeq::new[u8](),
+        options: default_devices(),
         devices: Option::None,
         fixture,
         code,
@@ -849,6 +855,25 @@ fn packed_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
 // across two buffers. Carry the available index past one ring wrap.
 const BLOCK_NOTIFY: u32 = 16;
 const BLOCK_HALT: u32 = 24;
+const READ_ONLY_HALT: u32 = 18;
+const MMIO_READ_HALF: u64 = 2;
+pub const DISK_QUEUE_COUNT: u16 = 8;
+const LAST_DISK_QUEUE: u64 = 7;
+
+pub fn multi_disk(fixture: Fixture) -> bool {
+    fixture == Fixture::BlockMulti
+        || fixture == Fixture::PackedBlockMulti
+        || fixture == Fixture::BlockMissingMq
+}
+
+fn disk_queue(fixture: Fixture) -> u64 {
+    if multi_disk(fixture) {
+        LAST_DISK_QUEUE
+    } else {
+        0
+    }
+}
+
 const UNFLUSHED_WRITE: u32 = 23;
 const SECOND_SECTOR: u64 = 512;
 const FLUSHED_WORD: u64 = 0x1122334455667788;
@@ -858,8 +883,17 @@ fn disk_reply(in h: Driver, step: u32) -> bool eff [Ffi[KvmHost]] {
     if step <= BLOCK_NOTIFY {
         let data = word(h.area, 40);
         return match step {
-            1 | 2 => data == 0xa5a5a5a500000002,
-            3 => data == 0xa5a5a5a500000200,
+            1 => data == 0xa5a5a5a500000002,
+            2 => if multi_disk(h.fixture) {
+                data == 0xa5a5a5a5ffff0008
+            } else {
+                data == 0xa5a5a5a500000002
+            },
+            3 => if multi_disk(h.fixture) {
+                data == LAST_DISK_QUEUE
+            } else {
+                data == 0xa5a5a5a500000200
+            },
             _ => true,
         };
     }
@@ -873,7 +907,15 @@ fn disk_reply(in h: Driver, step: u32) -> bool eff [Ffi[KvmHost]] {
     let used = word(h.code, 0x5004 +% slot *% 8);
     match step {
         17 => status == 0 && used == 513 << 32 && word(h.code, 0xa000) == 0x5a5a5a5a5a5a5a5a,
-        18 | 20 | BLOCK_HALT => status == 0 && used == 1 << 32,
+        READ_ONLY_HALT => {
+            let expected: u64 = if h.fixture == Fixture::BlockReadOnly {
+                1
+            } else {
+                0
+            };
+            status == expected && used == 1 << 32
+        },
+        20 | BLOCK_HALT => status == 0 && used == 1 << 32,
         19 =>
             status == 0
                 && used == 513 << 32
@@ -881,7 +923,14 @@ fn disk_reply(in h: Driver, step: u32) -> bool eff [Ffi[KvmHost]] {
                 && word(h.code, 0xc0f8) == 0x8877665544332211,
         21 => status == 1 && used == 513 << 32 && word(h.code, 0xa000) == 0,
         22 => status == 2 && used == 1 << 32,
-        23 => status == 0 && used == 21 << 32 && word(h.code, 0xa000) == 0x5220726568746541,
+        23 => {
+            let expected: u64 = if multi_disk(h.fixture) {
+                0x3730302d6b736964
+            } else {
+                0x5220726568746541
+            };
+            status == 0 && used == 21 << 32 && word(h.code, 0xa000) == expected
+        },
         _ => false,
     }
 }
@@ -963,7 +1012,7 @@ fn disk_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
     if !disk_reply(in h, step) {
         return (-1, EIO);
     }
-    if step == BLOCK_HALT {
+    if step == BLOCK_HALT || (step == READ_ONLY_HALT && h.fixture == Fixture::BlockReadOnly) {
         put(h.area, 8, 5);
         return (0, 0);
     }
@@ -975,8 +1024,16 @@ fn disk_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
     }
     let (offset, access, data): (u64, u64, u64) = match step {
         0 => (8, MMIO_READ, MMIO_POISON),
-        1 => (0x100, MMIO_READ, MMIO_POISON),
-        2 => (0x114, MMIO_READ, MMIO_POISON),
+        1 => if multi_disk(h.fixture) {
+            (0x122, MMIO_READ_HALF, MMIO_POISON)
+        } else {
+            (0x100, MMIO_READ, MMIO_POISON)
+        },
+        2 => if multi_disk(h.fixture) {
+            (0x30, MMIO_WRITE, LAST_DISK_QUEUE)
+        } else {
+            (0x114, MMIO_READ, MMIO_POISON)
+        },
         3 => (0x70, MMIO_WRITE, 1),
         4 => (0x70, MMIO_WRITE, 3),
         5 => (0x24, MMIO_WRITE, 1),
@@ -986,7 +1043,11 @@ fn disk_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
             0x20,
             MMIO_WRITE,
             match h.fixture {
-                Fixture::BlockIndirect | Fixture::BlockTableAlias => 0x10000240,
+                Fixture::BlockIndirect | Fixture::BlockTableAlias | Fixture::PackedBlock =>
+                    0x10000240,
+                Fixture::BlockMulti => 0x1240,
+                Fixture::PackedBlockMulti => 0x10001240,
+                Fixture::BlockReadOnly => 0x260,
                 _ => 0x240,
             }
         ),
@@ -997,7 +1058,7 @@ fn disk_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
         13 => (0xa0, MMIO_WRITE, 0x5000),
         14 => (0x44, MMIO_WRITE, 1),
         15 => (0x70, MMIO_WRITE, 15),
-        _ => (0x50, MMIO_WRITE, 0),
+        _ => (0x50, MMIO_WRITE, disk_queue(h.fixture)),
     };
     put(h.area, 8, 6);
     put(h.area, 32, 0xf0001000 +% offset);
@@ -1015,8 +1076,6 @@ fn packed_block_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] 
         let result = disk_trace(in h, step);
         if step == 6 {
             put(h.area, 40, 5);
-        } else if step == 8 {
-            put(h.area, 40, 0x10000240);
         }
         return result;
     }
@@ -1051,7 +1110,7 @@ fn packed_block_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] 
     put(ram, 0xe028, 0x0002000000000001);
     put(h.area, 8, 6);
     put(h.area, 32, 0xf0001050);
-    put(h.area, 40, 0);
+    put(h.area, 40, disk_queue(h.fixture));
     put(h.area, 48, MMIO_WRITE);
     (0, 0)
 }
@@ -1497,6 +1556,9 @@ fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
         | Fixture::NetworkTxWritable
         | Fixture::NetworkRxTable => return network_trace(in h, index -% IO_RUN),
         Fixture::Block
+        | Fixture::BlockMulti
+        | Fixture::BlockMissingMq
+        | Fixture::BlockReadOnly
         | Fixture::BlockIndirect
         | Fixture::BlockTableAlias
         | Fixture::BlockAbsent
@@ -1514,7 +1576,8 @@ fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
         | Fixture::PackedDuplicate
         | Fixture::PackedMisaligned
         | Fixture::PackedIncomplete => return packed_trace(in h, index -% IO_RUN),
-        Fixture::PackedBlock => return packed_block_trace(in h, index -% IO_RUN),
+        Fixture::PackedBlock | Fixture::PackedBlockMulti =>
+            return packed_block_trace(in h, index -% IO_RUN),
         Fixture::TxEvents => return event_trace(in h, index -% IO_RUN),
         Fixture::Tx
         | Fixture::TxResetUnnegotiated
@@ -1757,9 +1820,24 @@ fn expected_failure(in h: Driver) -> bool {
 // the only FLUSH, so the two snapshots must differ at that sector.
 pub fn save_devices(inout h.{ok, fixture, devices}: Driver, sink report: DeviceReport) {
     let valid = match h.fixture {
-        Fixture::Block | Fixture::BlockIndirect =>
+        Fixture::BlockReadOnly =>
+            report.block.reads == 1
+                && report.block.writes == 0
+                && report.block.io_errors == 1
+                && report.block.q0 == 2
+                && report.disk.try_read_u64_le(SECOND_SECTOR) == Option::Some(0x5a5a5a5a5a5a5a5a)
+                && report.flushed.try_read_u64_le(SECOND_SECTOR)
+                    == Option::Some(0x5a5a5a5a5a5a5a5a),
+        Fixture::Block | Fixture::BlockIndirect | Fixture::BlockMulti =>
             report.block.reads == 2
                 && report.block.writes == 2
+                && (
+                    if multi_disk(h.fixture) {
+                        report.block.q0 == 0 && report.block.q7 == 8
+                    } else {
+                        report.block.q0 == 8 && report.block.q7 == 0
+                    }
+                )
                 && report.block.flushes == 1
                 && report.block.io_errors == 1
                 && report.block.unsupported == 1
@@ -1783,7 +1861,16 @@ pub fn save_devices(inout h.{ok, fixture, devices}: Driver, sink report: DeviceR
             report.console_bus.chains_completed == 5
                 && report.console_bus.interrupts == 1
                 && report.console_bus.interrupts_suppressed == 2,
-        Fixture::PackedBlock => report.block_bus.chains_completed == 1 && report.block.reads == 1,
+        Fixture::PackedBlock | Fixture::PackedBlockMulti =>
+            report.block_bus.chains_completed == 1
+                && report.block.reads == 1
+                && (
+                    if multi_disk(h.fixture) {
+                        report.block.q0 == 0 && report.block.q7 == 1
+                    } else {
+                        report.block.q0 == 1 && report.block.q7 == 0
+                    }
+                ),
         Fixture::TxIndirect => report.console_bus.chains_completed == 2,
         Fixture::Tx => report.console_bus.chains_completed == 3,
         Fixture::TxEvents =>
@@ -1821,9 +1908,13 @@ pub fn complete(in h: Driver, status: i64) -> bool {
             h.calls == IO_RUN +% PAIR_NOTIFY && status == 1,
         Fixture::Block =>
             h.calls == IO_RUN +% BLOCK_HALT && status == 0 && h.output.try_get(0) == Option::None,
-        Fixture::BlockIndirect => h.calls == IO_RUN +% BLOCK_HALT && status == 0,
-        Fixture::BlockTableAlias => h.calls == IO_RUN +% BLOCK_NOTIFY && status == 1,
-        Fixture::PackedBlock => h.calls == IO_RUN +% PACKED_BLOCK_HALT && status == 0,
+        Fixture::BlockReadOnly => h.calls == IO_RUN +% READ_ONLY_HALT && status == 0,
+        Fixture::BlockIndirect | Fixture::BlockMulti =>
+            h.calls == IO_RUN +% BLOCK_HALT && status == 0,
+        Fixture::BlockTableAlias | Fixture::BlockMissingMq =>
+            h.calls == IO_RUN +% BLOCK_NOTIFY && status == 1,
+        Fixture::PackedBlock | Fixture::PackedBlockMulti =>
+            h.calls == IO_RUN +% PACKED_BLOCK_HALT && status == 0,
         Fixture::PackedTx =>
             h.calls == IO_RUN +% PACKED_HALT
                 && status == 0
