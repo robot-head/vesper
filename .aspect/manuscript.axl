@@ -2914,6 +2914,9 @@ _LOOM_ENTRIES = {
     "R": _INDEX,
     "N": "check_node",
     "E": "check_edge",
+    "U": "commit_node",
+    "V": "commit_rest",
+    "J": "commit",
     "P": "put",
     "G": "put_range",
     "D": "put_id",
@@ -2933,6 +2936,33 @@ def _loom_label(key):
 # Cut each loop exactly at its back edge. The worklist, parent and
 # capability loops form a single strongly connected component.
 _LOOM_REGIONS = [
+    ("U", "U5", [("U1", ""), ("U3", "U5"), ("U2", "U3"), ("U0", "U1 U2"), ("U", "U0")]),
+    ("U5", "U5 U12", [
+        ("U11", "U5"), ("U10", "U11"), ("U8", "U10"), ("U9", "U10"),
+        ("U6", "U8 U9"), ("U7", "U12"), ("U5", "U6 U7"),
+    ]),
+    ("U12", "U12 U19", [
+        ("U18", "U12"), ("U17", "U18"), ("U15", "U17"), ("U16", "U17"),
+        ("U13", "U15 U16"), ("U14", "U19"), ("U12", "U13 U14"),
+    ]),
+    ("U19", "U19 U23", [("U22", "U19"), ("U20", "U22"), ("U21", "U23"), ("U19", "U20 U21")]),
+    ("U23", "U23", [("U26", "U23"), ("U24", "U26"), ("U25", ""), ("U23", "U24 U25")]),
+    ("V", "V1", [("V0", "V1"), ("V", "V0")]),
+    ("V1", "V1 V8", [
+        ("V7", "V1"), ("V6", "V7"), ("V4", "V6"), ("V5", "V6"),
+        ("V2", "V4 V5"), ("V3", "V8"), ("V1", "V2 V3"),
+    ]),
+    ("V8", "V8 V15", [
+        ("V14", "V8"), ("V13", "V14"), ("V11", "V13"), ("V12", "V13"),
+        ("V9", "V11 V12"), ("V10", "V15"), ("V8", "V9 V10"),
+    ]),
+    ("V15", "V15", [
+        ("V24", "V15"), ("V23", "V24"), ("V21", "V23"), ("V22", "V23"),
+        ("V20", "V21 V22"), ("V18", "V20"), ("V19", "V20"), ("V16", "V18 V19"),
+        ("V17", ""), ("V15", "V16 V17"),
+    ]),
+    ("J", "J1", [("J0", "J1"), ("J", "J0")]),
+    ("J1", "U V J1", [("J4", "J1"), ("J2", "U J4"), ("J3", "V"), ("J1", "J2 J3")]),
     ("G", "G1", [("G0", "G1"), ("G", "G0")]),
     ("G1", "G1", [("G4", "G1"), ("G2", "G4"), ("G3", ""), ("G1", "G2 G3")]),
     ("D", "G", [("D0", "G"), ("D", "D0")]),
@@ -3018,12 +3048,18 @@ _LOOM_LOOPS = sorted({_loom_label(k): True for _, _, blocks in _LOOM_REGIONS for
 _LOOM_MANIFEST = "let m = man(in l, sw(in l.psel, p));"
 _LOOM_DEPENDENCY = "let d = dep(in l, sw(in l.ea, e));"
 
+_COMMIT_CALL = _LOOM_ENTRIES["J"] + "(inout l, diag_at, diag_n);"
+
 def _loom_rows(solve):
     # Read each function intact. The call order is checked separately.
     start = "fn " + _PROPAGATE + "(inout l: L) {"
     proc = _checker_piece(solve, start, "// Ceilings,")
     calls = "    " + _INDEX + "(inout l);\n    " + _PROPAGATE + "(inout l);\n    final_checks(inout l);"
+    calls += "\n    finish_snapshot(inout l, diag_at);"
     _require(solve.count(calls) == 1, "Changed Loom propagation order")
+    finish = _checker_piece(solve, "fn finish_snapshot(", "}")
+    _require("    let diag_n = sort_diags(inout l, diag_at);\n    " + _COMMIT_CALL in finish,
+             "Changed Loom snapshot dispatch")
     _require("use self::anvil_test_table::{missing_capability};" in solve, "Changed Loom predicate import")
     for key, selector, args in [
         ("N", _LOOM_MANIFEST, "base, m.ceil_at, m.ceil_n"),
@@ -3043,8 +3079,9 @@ def _loom_input(ctx, root, artifacts, source):
     # Project the state to the fields used below. Any further field
     # access in the suffix will fail compilation of the extracted unit.
     fields = [
-        "pub pool", "roff", "rlen", "ids", "mans", "deps", "diags", "np", "nc", "clist", "pof", "psel",
-        "rrow", "hasn", "queued", "nfirst", "mk", "queue", "work", "pcount", "pstart", "plist", "ea",
+        "pub pool", "k", "roff", "rlen", "ids", "mans", "deps", "diags", "snaps", "gn", "gids", "ge", "gs", "gl",
+        "np", "nc", "nf", "clist", "flist", "pof", "sysof", "pname", "psel", "nrow", "rrow", "reach", "hasn",
+        "queued", "nfirst", "mk", "rootf", "usedsys", "queue", "work", "pcount", "pstart", "plist", "ea", "eb",
     ]
     header = "pub struct L {"
     decl = _checker_piece(lib, header, "}")
@@ -3065,6 +3102,9 @@ def _loom_input(ctx, root, artifacts, source):
     run_node = _LOOM_ENTRIES["T"] + "("
     run_edge = _LOOM_ENTRIES["A"] + "("
     pieces = [
+        _checker_piece(lib, "pub copy struct GNode {", "pub copy struct Change {"),
+        _checker_piece(solve, "const NODE_NATIVE_AT:", "fn setb("),
+        _checker_piece(solve, "fn " + _LOOM_ENTRIES["J"] + "(", "test {"),
         _checker_piece(lib, "pub copy struct Diag {", "}") + "\n}",
         _checker_piece(util, "pub enum Code:", "}") + "\n}",
         _checker_piece(util, "pub enum Ascii:", "}") + "\n}",
@@ -3100,6 +3140,7 @@ def _loom_input(ctx, root, artifacts, source):
     for bad in [
         solve.replace(_LOOM_MANIFEST, "let m = man(in l, 0);"),
         solve.replace(_LOOM_DEPENDENCY, "let d = dep(in l, 0);"),
+        solve.replace(_COMMIT_CALL, "commit(inout l, diag_at, 0);"),
         solve.replace("final_checks(inout l);", ""),
         solve.replace(_INDEX + "(inout l);", ""),
         solve.replace("propagate(inout l);", ""),
@@ -3124,7 +3165,8 @@ def _loom_equations(executable):
 
 def _loom_module(report, executable):
     totals = [
-        "add", "const$NODE_SPAN_WORDS", "dep", "edge_target", "emit_at", "gb", "id_at", "inc",
+        "add", "const$NATIVE_EDGE_WORDS", "const$NODE_NATIVE_AT", "const$NODE_NATIVE_COUNT",
+        "const$NODE_SPAN_WORDS", "dep", "edge_target", "emit_at", "gb", "id_at", "inc",
         "man", "mark", "missing_capability", "mul", "none", "sbool", "setb", "setw", "since",
         "slen", "soff", "sw",
     ]
@@ -8585,6 +8627,83 @@ _DEPENDENCIES = {
             _LOOM + "emitted_closure",
             _LOOM + "all_reports",
             _LOOM + "decisions_iff",
+            "Vesper.ReleaseContract.ceiling_exact",
+        ],
+        _LOOM + "native_copy": [
+            "Vesper.LoomBlocks.openU23",
+            "Vesper.$block_commit_node_23$fuel",
+            _LOOM + "pushNative",
+            _LOOM + "appendNode",
+            _LOOM + "storeMany",
+        ],
+        _LOOM + "dependency_copy": [
+            "Vesper.LoomBlocks.openU19",
+            "Vesper.$block_commit_node_19$fuel",
+            _LOOM + "native_copy",
+        ],
+        _LOOM + "addIds_cons": [_LOOM + "addIds"],
+        _LOOM + "feature_copy": [
+            "Vesper.LoomBlocks.openU12",
+            "Vesper.$block_commit_node_12$fuel",
+            _LOOM + "dependency_copy",
+            _LOOM + "addIds_cons",
+        ],
+        _LOOM + "required_copy": [
+            "Vesper.LoomBlocks.openU5",
+            "Vesper.$block_commit_node_5$fuel",
+            _LOOM + "feature_copy",
+            _LOOM + "addIds_cons",
+        ],
+        _LOOM + "store_node": ["Vesper.LoomBlocks.openU", "Vesper.commit_node$fuel", _LOOM + "required_copy"],
+        _LOOM + "save_systems": ["Vesper.LoomBlocks.openV15", "Vesper.$block_commit_rest_15$fuel", _LOOM + "saved"],
+        _LOOM + "save_unused": [
+            "Vesper.LoomBlocks.openV8",
+            "Vesper.$block_commit_rest_8$fuel",
+            _LOOM + "save_systems",
+        ],
+        _LOOM + "save_root": [
+            "Vesper.LoomBlocks.openV1",
+            "Vesper.$block_commit_rest_1$fuel",
+            _LOOM + "save_unused",
+        ],
+        _LOOM + "save_rest": ["Vesper.LoomBlocks.openV", "Vesper.commit_rest$fuel", _LOOM + "save_root"],
+        _LOOM + "save_nodes": [
+            "Vesper.LoomBlocks.openJ1",
+            "Vesper.$block_commit_1$fuel",
+            _LOOM + "store_node",
+            _LOOM + "save_rest",
+        ],
+        _LOOM + "save_snapshot": ["Vesper.LoomBlocks.openJ", "Vesper.commit$fuel", _LOOM + "save_nodes"],
+        _LOOM + "kept_step": [_LOOM + "kept"],
+        _LOOM + "kept_member": [_LOOM + "kept"],
+        _LOOM + "picked_range": [_LOOM + "kept_step", _LOOM + "picked"],
+        _LOOM + "picked_length": [_LOOM + "picked"],
+        _LOOM + "selected_nodes": [_LOOM + "selectedNodes", _LOOM + "kept_member"],
+        _LOOM + "required_member": [_LOOM + "picked_range", _LOOM + "kept_member", _LOOM + "requirements"],
+        _LOOM + "word_gap": [],
+        _LOOM + "store_frame": [_LOOM + "withoutEdges", _LOOM + "storeMany"],
+        _LOOM + "edge_frame": [_LOOM + "store_frame", _LOOM + "appendNode"],
+        _LOOM + "supplies_append": [_LOOM + "supplies"],
+        _LOOM + "active_store": [
+            _LOOM + "edge_frame",
+            _LOOM + "picked_length",
+            _LOOM + "word_gap",
+            _LOOM + "supplies",
+        ],
+        _LOOM + "many_store": [_LOOM + "active_store", _LOOM + "kept_step", _LOOM + "supplies_append"],
+        _LOOM + "saved_count": [_LOOM + "active_store"],
+        _LOOM + "committed_rows": [
+            _LOOM + "save_snapshot",
+            _LOOM + "saved_count",
+            _LOOM + "many_store",
+            _LOOM + "word_gap",
+        ],
+        _LOOM + "read_stored": [_LOOM + "storedIds", _LOOM + "supplies"],
+        _LOOM + "snapshot_exact": [_LOOM + "read_stored", _LOOM + "selected_nodes", _LOOM + "required_member"],
+        _LOOM + "checked_snapshot": [
+            _LOOM + "checked_reports",
+            _LOOM + "committed_rows",
+            _LOOM + "snapshot_exact",
             "Vesper.ReleaseContract.ceiling_exact",
         ],
     },

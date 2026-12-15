@@ -3679,6 +3679,7 @@ theorem checked_reports (ok : Declarations b) :
     ∃ l v out added, IndexRuns (.build b) l ∧ Runs (.entry l) v ∧
       Both (fun f => runChecks f v) (fun f => «final_checks$fuel» f v) ((), out) ∧
       (∀ p c, row b out p c ↔ Uses (declarationGraph b) p c) ∧
+      stable (dataView out) = stable (dataView b) ∧
       out.diags.toList = b.diags.toList ++ added ∧
       (noEscalation added ↔ ∃ solution, Checked (declarationGraph b) solution) := by
   obtain ⟨l, index, layout, valid⟩ := forward_input (declaration_input ok)
@@ -3693,12 +3694,830 @@ theorem checked_reports (ok : Declarations b) :
   obtain ⟨added, diag, result⟩ := state.result
   have same : v.diags = b.diags := congrArg (a₁ := dataView v) (a₂ := dataView b) L.diags view
   rw [same] at diag
-  refine ⟨l, v, out, added, index, run, final, ?_, diag,
+  refine ⟨l, v, out, added, index, run, final, ?_, ?_, diag,
     result.trans (decisions_iff ok view exactRows)⟩
-  intro p c
-  change row b (stable out) p c ↔ _
-  rw [state.frame]
-  exact exactRows p c
+  · intro p c
+    change row b (stable out) p c ↔ _
+    rw [state.frame]
+    exact exactRows p c
+  · rw [← view]
+    exact congrArg dataView state.frame
+
+end
+
+section
+
+
+def nativeLoop : Nat → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 →
+    UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → L → UInt64 → Unit × L
+  | 0 => fun _ _ _ _ _ _ _ _ _ _ _ _ _ => default
+  | f + 1 => openU23 (nativeLoop f)
+
+def dependencyLoop : Nat → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 →
+    UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → L → UInt64 → Unit × L
+  | 0 => fun _ _ _ _ _ _ _ _ _ _ _ _ _ => default
+  | f + 1 => openU19 (dependencyLoop f) (nativeLoop f)
+
+def featureLoop : Nat → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → L → UInt64 → Unit × L
+  | 0 => fun _ _ _ _ _ _ _ _ => default
+  | f + 1 => openU12 (featureLoop f) (dependencyLoop f)
+
+def requiredLoop : Nat → UInt64 → UInt64 → UInt64 → UInt64 → L → UInt64 → Unit × L
+  | 0 => fun _ _ _ _ _ _ => default
+  | f + 1 => openU5 (requiredLoop f) (featureLoop f)
+
+def storeNode (f : Nat) := openU (requiredLoop f)
+
+abbrev nativeStride : UInt64 := 3
+abbrev nativeReq : UInt64 := 2
+abbrev spanNativeAt : UInt64 := 2
+abbrev spanNativeCount : UInt64 := 3
+abbrev copyEdgeCost : Nat := 3
+abbrev finishBlockCost : Nat := 2
+abbrev copyIdCost : Nat := 5
+
+def pushNative (l : L) (start i : UInt64) : L :=
+  let index := add start (mul i nativeStride)
+  let name := sw l.eb index
+  { l with
+    usedsys := (setb l.usedsys name true).2
+    gs := l.gs.push ⟨name, sw l.eb (inc index), sw l.eb (add index nativeReq)⟩ }
+
+def pushDependency (l : L) (start i : UInt64) : L :=
+  { l with ge := l.ge.push (sw l.ea (add start i)) }
+
+def appendNode (l : L) (p ra rn fa fn ea en sa sn : UInt64) : L :=
+  { l with gn := l.gn.push ⟨sw l.pname p, sw l.psel p, ra, rn, fa, fn, ea, en, sa, sn⟩ }
+
+def storeMany (action : L → UInt64 → L) (l : L) (i : UInt64) : Nat → L
+  | 0 => l
+  | n + 1 => storeMany action (action l i) (i + 1) n
+
+theorem native_copy (l : L) (i n fn en start sn ea sa ra rn fa p : UInt64)
+    (remaining : Nat) (fit : i.toNat + remaining = n.toNat) :
+    Both (fun f => nativeLoop f i n fn en start sn ea sa ra rn fa l p)
+      (fun f => «$block_commit_node_23$fuel» f i n fn en start sn ea sa ra rn fa l p)
+      ((), appendNode (storeMany (fun v => pushNative v start) l i remaining) p ra rn fa fn ea en sa sn) := by
+  induction remaining generalizing i l with
+  | zero =>
+    have eq := UInt64.toNat_inj.mp fit
+    subst i
+    refine ⟨⟨1, fun f => ?_⟩, finishBlockCost, fun f => ?_⟩
+    · rw [nativeLoop]
+      simp only [openU23, decide_eq_false (UInt64.lt_irrefl n)]
+      rfl
+    · simp only [«$block_commit_node_23$fuel», «$block_commit_node_25$fuel»,
+        decide_eq_false (UInt64.lt_irrefl n)]
+      rfl
+  | succ left ih =>
+    have lt : i < n := UInt64.lt_iff_toNat_lt.mpr (by omega)
+    obtain ⟨⟨k, run⟩, j, check⟩ := ih (pushNative l start i) (i + 1) (by rw [successor lt]; omega)
+    refine ⟨⟨k + 1, fun f => ?_⟩, j + copyEdgeCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, nativeLoop]
+      simp only [openU23, decide_eq_true lt]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_commit_node_23$fuel», «$block_commit_node_24$fuel»,
+        «$block_commit_node_26$fuel», decide_eq_true lt]
+      exact check f
+
+def copySystems (l : L) (p ra rn fa fn ea en start sn : UInt64) :=
+  let systems := storeMany (fun v => pushNative v start) l 0 sn.toNat
+  appendNode systems p ra rn fa fn ea en l.gs.size.toUInt64 sn
+
+theorem dependency_copy (l : L) (i n fn start en sys sn ea ra rn fa p : UInt64)
+    (remaining : Nat) (fit : i.toNat + remaining = n.toNat) :
+    Both (fun f => dependencyLoop f i n fn start en sys sn ea ra rn fa l p)
+      (fun f => «$block_commit_node_19$fuel» f i n fn start en sys sn ea ra rn fa l p)
+      ((), copySystems (storeMany (fun v => pushDependency v start) l i remaining)
+        p ra rn fa fn ea en sys sn) := by
+  induction remaining generalizing i l with
+  | zero =>
+    have eq := UInt64.toNat_inj.mp fit
+    subst i
+    obtain ⟨⟨k, run⟩, j, check⟩ :=
+      native_copy l 0 sn fn en sys sn ea l.gs.size.toUInt64 ra rn fa p sn.toNat (by simp)
+    refine ⟨⟨k + 1, fun f => ?_⟩, j + finishBlockCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, dependencyLoop]
+      simp only [openU19, decide_eq_false (UInt64.lt_irrefl n)]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_commit_node_19$fuel», «$block_commit_node_21$fuel»,
+        decide_eq_false (UInt64.lt_irrefl n)]
+      exact check f
+  | succ left ih =>
+    have lt : i < n := UInt64.lt_iff_toNat_lt.mpr (by omega)
+    obtain ⟨⟨k, run⟩, j, check⟩ := ih (pushDependency l start i) (i + 1) (by rw [successor lt]; omega)
+    refine ⟨⟨k + 1, fun f => ?_⟩, j + copyEdgeCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, dependencyLoop]
+      simp only [openU19, decide_eq_true lt]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_commit_node_19$fuel», «$block_commit_node_20$fuel»,
+        «$block_commit_node_22$fuel», decide_eq_true lt]
+      exact check f
+
+def copyEdges (l : L) (p ra rn fa : UInt64) :=
+  let atSys := sw l.nfirst (add (mul p nodeStride) spanNativeAt)
+  let systems := sw l.nfirst (add (mul p nodeStride) spanNativeCount)
+  let n := edgeCount l p
+  let edges := storeMany (fun v => pushDependency v (beginEdge l p)) l 0 n.toNat
+  copySystems edges p ra rn fa (l.gids.size.toUInt64 - fa) l.ge.size.toUInt64 n atSys systems
+
+-- Collect the set columns in encounter order, including repeated IDs.
+def picked (bits : Array Bool) (names : Words) (base i : UInt64) : Nat → List UInt64
+  | 0 => []
+  | n + 1 =>
+    let tail := picked bits names base (i + 1) n
+    if sbool bits (add base i) then sw names i :: tail else tail
+
+def addIds (l : L) (xs : List UInt64) : L :=
+  { l with gids := l.gids ++ xs.toArray }
+
+theorem addIds_cons (l : L) (x : UInt64) (xs : List UInt64) :
+    addIds l (x :: xs) = addIds { l with gids := l.gids.push x } xs := by
+  unfold addIds
+  simp [← Array.append_singleton, Array.append_assoc]
+
+end
+
+section
+
+
+theorem feature_copy (l : L) (i n ra rn fa base p : UInt64)
+    (remaining : Nat) (fit : i.toNat + remaining = n.toNat) :
+    Both (fun f => featureLoop f i n ra rn fa base l p)
+      (fun f => «$block_commit_node_12$fuel» f i n ra rn fa base l p)
+      ((), copyEdges (addIds l (picked l.nrow l.flist base i remaining)) p ra rn fa) := by
+  induction remaining generalizing i l with
+  | zero =>
+    have eq := UInt64.toNat_inj.mp fit
+    subst i
+    obtain ⟨⟨k, run⟩, j, check⟩ :=
+      dependency_copy l 0 (edgeCount l p) (l.gids.size.toUInt64 - fa) (beginEdge l p)
+        (edgeCount l p) (sw l.nfirst (add (mul p nodeStride) spanNativeAt))
+        (sw l.nfirst (add (mul p nodeStride) spanNativeCount)) l.ge.size.toUInt64 ra rn fa p
+        (edgeCount l p).toNat (by simp)
+    refine ⟨⟨k + 1, fun f => ?_⟩, j + finishBlockCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, featureLoop]
+      simp only [openU12, decide_eq_false (UInt64.lt_irrefl n), picked, addIds,
+       Array.append_empty]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_commit_node_12$fuel», «$block_commit_node_14$fuel»,
+        decide_eq_false (UInt64.lt_irrefl n), picked, addIds, Array.append_empty]
+      exact check f
+  | succ left ih =>
+    have lt : i < n := UInt64.lt_iff_toNat_lt.mpr (by omega)
+    let next := if sbool l.nrow (add base i) then { l with gids := l.gids.push (sw l.flist i) } else l
+    obtain ⟨⟨k, run⟩, j, check⟩ := ih next (i + 1) (by rw [successor lt]; omega)
+    refine ⟨⟨k + 1, fun f => ?_⟩, j + copyIdCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, featureLoop, picked]
+      cases bit : sbool l.nrow (add base i) <;>
+        simp only [openU12, decide_eq_true lt, next, bit, ↓reduceIte, Bool.false_eq_true,
+          addIds_cons] at run ⊢ <;> exact run f
+    · rw [← Nat.add_assoc, picked]
+      cases bit : sbool l.nrow (add base i) <;>
+        simp only [«$block_commit_node_12$fuel», «$block_commit_node_13$fuel»,
+          «$block_commit_node_15$fuel», «$block_commit_node_16$fuel»,
+          «$block_commit_node_17$fuel», «$block_commit_node_18$fuel»,
+          decide_eq_true lt, next, bit, ↓reduceIte, Bool.false_eq_true,
+          addIds_cons] at check ⊢ <;> exact check f
+
+def features (l : L) (p : UInt64) :=
+  picked l.nrow l.flist (mul p l.nf) 0 l.nf.toNat
+
+def copyFeatures (l : L) (p ra : UInt64) :=
+  copyEdges (addIds l (features l p)) p ra (l.gids.size.toUInt64 - ra) l.gids.size.toUInt64
+
+theorem required_copy (l : L) (i n base ra p : UInt64)
+    (remaining : Nat) (fit : i.toNat + remaining = n.toNat) :
+    Both (fun f => requiredLoop f i n base ra l p)
+      (fun f => «$block_commit_node_5$fuel» f i n base ra l p)
+      ((), copyFeatures (addIds l (picked l.rrow l.clist base i remaining)) p ra) := by
+  induction remaining generalizing i l with
+  | zero =>
+    have eq := UInt64.toNat_inj.mp fit
+    subst i
+    obtain ⟨⟨k, run⟩, j, check⟩ :=
+      feature_copy l 0 l.nf ra (l.gids.size.toUInt64 - ra) l.gids.size.toUInt64
+        (mul p l.nf) p l.nf.toNat (by simp)
+    refine ⟨⟨k + 1, fun f => ?_⟩, j + finishBlockCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, requiredLoop]
+      simp only [openU5, decide_eq_false (UInt64.lt_irrefl n), picked, addIds,
+       Array.append_empty]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_commit_node_5$fuel», «$block_commit_node_7$fuel»,
+        decide_eq_false (UInt64.lt_irrefl n), picked, addIds, Array.append_empty]
+      exact check f
+  | succ left ih =>
+    have lt : i < n := UInt64.lt_iff_toNat_lt.mpr (by omega)
+    let next := if sbool l.rrow (add base i) then { l with gids := l.gids.push (sw l.clist i) } else l
+    obtain ⟨⟨k, run⟩, j, check⟩ := ih next (i + 1) (by rw [successor lt]; omega)
+    refine ⟨⟨k + 1, fun f => ?_⟩, j + copyIdCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, requiredLoop, picked]
+      cases bit : sbool l.rrow (add base i) <;>
+        simp only [openU5, decide_eq_true lt, next, bit, ↓reduceIte, Bool.false_eq_true,
+          addIds_cons] at run ⊢ <;> exact run f
+    · rw [← Nat.add_assoc, picked]
+      cases bit : sbool l.rrow (add base i) <;>
+        simp only [«$block_commit_node_5$fuel», «$block_commit_node_6$fuel»,
+          «$block_commit_node_8$fuel», «$block_commit_node_9$fuel»,
+          «$block_commit_node_10$fuel», «$block_commit_node_11$fuel»,
+          decide_eq_true lt, next, bit, ↓reduceIte, Bool.false_eq_true,
+          addIds_cons] at check ⊢ <;> exact check f
+
+def requirements (l : L) (p : UInt64) :=
+  picked l.rrow l.clist (mul p l.nc) 0 l.nc.toNat
+
+def snapshotNode (l : L) (p : UInt64) :=
+  if sbool l.hasn p then copyFeatures (addIds l (requirements l p)) p l.gids.size.toUInt64
+  else l
+
+abbrev commitNodeCost : Nat := 4
+abbrev skipNodeCost : Nat := 3
+
+theorem store_node (l : L) (p : UInt64) :
+    Both (fun f => storeNode f l p) (fun f => «commit_node$fuel» f l p) ((), snapshotNode l p) := by
+  cases bit : sbool l.hasn p
+  · refine ⟨⟨0, fun f => ?_⟩, skipNodeCost, fun f => ?_⟩
+    · simp only [storeNode, openU, snapshotNode, bit]
+      rfl
+    · simp only [«commit_node$fuel», «$block_commit_node_0$fuel», «$block_commit_node_1$fuel»,
+        snapshotNode, bit]
+      rfl
+  · obtain ⟨⟨k, run⟩, j, check⟩ :=
+      required_copy l 0 l.nc (mul p l.nc) l.gids.size.toUInt64 p l.nc.toNat (by simp)
+    refine ⟨⟨k, fun f => ?_⟩, j + commitNodeCost, fun f => ?_⟩
+    · simp only [storeNode, openU, snapshotNode, bit]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«commit_node$fuel», «$block_commit_node_0$fuel», «$block_commit_node_2$fuel»,
+        «$block_commit_node_3$fuel», snapshotNode, bit]
+      exact check f
+
+end
+
+section
+
+
+def systemLoop : Nat → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 →
+    UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → L → UInt64 → Unit × L
+  | 0 => fun _ _ _ _ _ _ _ _ _ _ _ _ _ => default
+  | f + 1 => openV15 (systemLoop f)
+
+def unusedLoop : Nat → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 →
+    UInt64 → UInt64 → UInt64 → L → UInt64 → Unit × L
+  | 0 => fun _ _ _ _ _ _ _ _ _ _ _ => default
+  | f + 1 => openV8 (unusedLoop f) (systemLoop f)
+
+def rootLoop : Nat → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 →
+    L → UInt64 → Unit × L
+  | 0 => fun _ _ _ _ _ _ _ _ _ => default
+  | f + 1 => openV1 (rootLoop f) (unusedLoop f)
+
+def storeRest (f : Nat) := openV (rootLoop f)
+
+def commitLoop : Nat → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → L → Unit × L
+  | 0 => fun _ _ _ _ _ _ => default
+  | f + 1 => openJ1 (storeNode f) (storeRest f) (commitLoop f)
+
+def runCommit (f : Nat) := openJ (commitLoop f)
+
+def saved (l out : L) (na nn da dn : UInt64) : Prop :=
+  ∃ gl ra rn ua un sa sn,
+    out = { l with gl, snaps := l.snaps.push ⟨na, nn, ra, rn, ua, un, sa, sn, da, dn, dn == 0⟩ }
+
+abbrev systemCost : Nat := 7
+abbrev flagCost : Nat := 5
+abbrev commitEntryCost : Nat := 2
+
+theorem save_systems (l : L) (i n ra rn ua nn un sa sn da dn na : UInt64)
+    (left : Nat) (fit : i.toNat + left = n.toNat) :
+    ∃ out, saved l out na nn da dn ∧
+      Both (fun f => systemLoop f i n ra rn ua nn un sa sn da dn l na)
+        (fun f => «$block_commit_rest_15$fuel» f i n ra rn ua nn un sa sn da dn l na) ((), out) := by
+  induction left generalizing i l sn with
+  | zero =>
+    have eq := UInt64.toNat_inj.mp fit
+    subst i
+    refine ⟨_, ⟨l.gl, ra, rn, ua, un, sa, sn, rfl⟩, ⟨1, fun f => ?_⟩, finishBlockCost, fun f => ?_⟩
+    · rw [systemLoop]
+      simp only [openV15, decide_eq_false (UInt64.lt_irrefl n)]
+      rfl
+    · simp only [«$block_commit_rest_15$fuel», «$block_commit_rest_17$fuel»,
+        decide_eq_false (UInt64.lt_irrefl n)]
+      rfl
+  | succ left ih =>
+    have lt : i < n := UInt64.lt_iff_toNat_lt.mpr (by omega)
+    let used := (sw l.sysof i != Vesper.none) && sbool l.usedsys i
+    let names := if used then (l.gl.push i).push (sw l.sysof i) else l.gl
+    let count := if used then inc sn else sn
+    obtain ⟨out, done, ⟨k, run⟩, j, check⟩ :=
+      ih { l with gl := names } (i + 1) count (by rw [successor lt]; omega)
+    refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, j + systemCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, systemLoop]
+      cases present : (sw l.sysof i != Vesper.none) <;> cases bit : sbool l.usedsys i <;>
+        simp only [openV15, decide_eq_true lt, names, count, used, present, bit] at run ⊢ <;>
+        exact run f
+    · rw [← Nat.add_assoc]
+      cases present : (sw l.sysof i != Vesper.none) <;> cases bit : sbool l.usedsys i <;>
+        simp only [«$block_commit_rest_15$fuel», «$block_commit_rest_16$fuel»,
+          «$block_commit_rest_18$fuel», «$block_commit_rest_19$fuel», «$block_commit_rest_20$fuel»,
+          «$block_commit_rest_21$fuel», «$block_commit_rest_22$fuel», «$block_commit_rest_23$fuel»,
+          «$block_commit_rest_24$fuel», decide_eq_true lt, names, count, used, present, bit] at check ⊢ <;>
+        exact check f
+
+theorem save_unused (l : L) (i n ra limit rn ua nn da dn na : UInt64)
+    (left : Nat) (fit : i.toNat + left = n.toNat) :
+    ∃ out, saved l out na nn da dn ∧
+      Both (fun f => unusedLoop f i n ra limit rn ua nn da dn l na)
+        (fun f => «$block_commit_rest_8$fuel» f i n ra limit rn ua nn da dn l na) ((), out) := by
+  induction left generalizing i l with
+  | zero =>
+    have eq := UInt64.toNat_inj.mp fit
+    subst i
+    obtain ⟨out, done, ⟨k, run⟩, j, check⟩ :=
+      save_systems l 0 limit ra rn ua nn (l.gl.size.toUInt64 - ua) l.gl.size.toUInt64 0
+        da dn na limit.toNat (by simp)
+    refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, j + finishBlockCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, unusedLoop]
+      simp only [openV8, decide_eq_false (UInt64.lt_irrefl n)]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_commit_rest_8$fuel», «$block_commit_rest_10$fuel»,
+        decide_eq_false (UInt64.lt_irrefl n)]
+      exact check f
+  | succ left ih =>
+    have lt : i < n := UInt64.lt_iff_toNat_lt.mpr (by omega)
+    let names := if !sbool l.reach i then l.gl.push (sw l.pname i) else l.gl
+    obtain ⟨out, done, ⟨k, run⟩, j, check⟩ :=
+      ih { l with gl := names } (i + 1) (by rw [successor lt]; omega)
+    refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, j + flagCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, unusedLoop]
+      cases bit : sbool l.reach i <;>
+        simp only [openV8, decide_eq_true lt, names, bit] at run ⊢ <;> exact run f
+    · rw [← Nat.add_assoc]
+      cases bit : sbool l.reach i <;>
+        simp only [«$block_commit_rest_8$fuel», «$block_commit_rest_9$fuel»,
+          «$block_commit_rest_11$fuel», «$block_commit_rest_12$fuel»,
+          «$block_commit_rest_13$fuel», «$block_commit_rest_14$fuel»,
+          decide_eq_true lt, names, bit] at check ⊢ <;> exact check f
+
+theorem save_root (l : L) (i n ra limit nn da dn na : UInt64)
+    (left : Nat) (fit : i.toNat + left = n.toNat) :
+    ∃ out, saved l out na nn da dn ∧
+      Both (fun f => rootLoop f i n ra limit nn da dn l na)
+        (fun f => «$block_commit_rest_1$fuel» f i n ra limit nn da dn l na) ((), out) := by
+  induction left generalizing i l with
+  | zero =>
+    have eq := UInt64.toNat_inj.mp fit
+    subst i
+    obtain ⟨out, done, ⟨k, run⟩, j, check⟩ :=
+      save_unused l 0 l.np ra limit (l.gl.size.toUInt64 - ra) l.gl.size.toUInt64 nn
+        da dn na l.np.toNat (by simp)
+    refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, j + finishBlockCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, rootLoop]
+      simp only [openV1, decide_eq_false (UInt64.lt_irrefl n)]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_commit_rest_1$fuel», «$block_commit_rest_3$fuel»,
+        decide_eq_false (UInt64.lt_irrefl n)]
+      exact check f
+  | succ left ih =>
+    have lt : i < n := UInt64.lt_iff_toNat_lt.mpr (by omega)
+    let names := if sbool l.rootf i then l.gl.push i else l.gl
+    obtain ⟨out, done, ⟨k, run⟩, j, check⟩ :=
+      ih { l with gl := names } (i + 1) (by rw [successor lt]; omega)
+    refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, j + flagCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, rootLoop]
+      cases bit : sbool l.rootf i <;>
+        simp only [openV1, decide_eq_true lt, names, bit] at run ⊢ <;> exact run f
+    · rw [← Nat.add_assoc]
+      cases bit : sbool l.rootf i <;>
+        simp only [«$block_commit_rest_1$fuel», «$block_commit_rest_2$fuel»,
+          «$block_commit_rest_4$fuel», «$block_commit_rest_5$fuel»,
+          «$block_commit_rest_6$fuel», «$block_commit_rest_7$fuel»,
+          decide_eq_true lt, names, bit] at check ⊢ <;> exact check f
+
+theorem save_rest (l : L) (da dn na : UInt64) :
+    ∃ out, saved l out na (l.gn.size.toUInt64 - na) da dn ∧
+      Both (fun f => storeRest f l da dn na)
+        (fun f => «commit_rest$fuel» f l da dn na) ((), out) := by
+  obtain ⟨out, done, run, j, check⟩ :=
+    save_root l 0 l.k l.gl.size.toUInt64 l.k (l.gn.size.toUInt64 - na) da dn na l.k.toNat (by simp)
+  refine ⟨out, done, run, j + commitEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  simp only [«commit_rest$fuel», «$block_commit_rest_0$fuel»]
+  exact check f
+
+end
+
+section
+
+
+def savedRun (l out : L) (na da dn : UInt64) :=
+  saved l out na (l.gn.size.toUInt64 - na) da dn
+
+theorem save_nodes (l : L) (n i na da dn : UInt64) (left : Nat)
+    (fit : i.toNat + left = n.toNat) :
+    ∃ out, savedRun (storeMany snapshotNode l i left) out na da dn ∧
+      Both (fun f => commitLoop f n i na da dn l)
+        (fun f => «$block_commit_1$fuel» f n i na da dn l) ((), out) := by
+  induction left generalizing i l with
+  | zero =>
+    have eq := UInt64.toNat_inj.mp fit
+    subst i
+    obtain ⟨out, done, ⟨k, run⟩, j, check⟩ := save_rest l da dn na
+    refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, j + finishBlockCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, commitLoop]
+      simp only [openJ1, decide_eq_false (UInt64.lt_irrefl n), run]
+      rfl
+    · rw [← Nat.add_assoc]
+      simp only [«$block_commit_1$fuel», «$block_commit_3$fuel»,
+        decide_eq_false (UInt64.lt_irrefl n), check]
+      rfl
+  | succ left ih =>
+    have lt : i < n := UInt64.lt_iff_toNat_lt.mpr (by omega)
+    obtain ⟨out, done, tail⟩ := ih (snapshotNode l i) (i + 1) (by rw [successor lt]; omega)
+    obtain ⟨x, rx, cx⟩ := (store_node l i).bound
+    obtain ⟨y, ry, cy⟩ := tail.bound
+    let k := x + y
+    refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + loopBodyCost, fun f => ?_⟩
+    · have r := rx (f + k) (by unfold k; omega)
+      rw [← Nat.add_assoc, commitLoop]
+      simp only [openJ1, decide_eq_true lt, r]
+      exact ry (f + k) (by unfold k; omega)
+    · have r := cx (f + k + 1) (by unfold k; omega)
+      rw [← Nat.add_assoc]
+      simp only [«$block_commit_1$fuel», «$block_commit_2$fuel», «$block_commit_4$fuel»,
+        decide_eq_true lt, r, Bind.bind, Option.bind]
+      exact cy (f + k) (by unfold k; omega)
+
+theorem save_snapshot (l : L) (da dn : UInt64) :
+    ∃ out, savedRun (storeMany snapshotNode l 0 l.np.toNat) out l.gn.size.toUInt64 da dn ∧
+      Both (fun f => runCommit f l da dn) (fun f => «commit$fuel» f l da dn) ((), out) := by
+  obtain ⟨out, done, run, j, check⟩ := save_nodes l l.np 0 l.gn.size.toUInt64 da dn l.np.toNat (by simp)
+  refine ⟨out, done, run, j + commitEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  simp only [«commit$fuel», «$block_commit_0$fuel»]
+  exact check f
+
+end
+
+section
+
+
+-- Lists of columns and packages in the order used by their source loops.
+def kept (present : UInt64 → Bool) (i n : Nat) :=
+  (((List.range' i n).map Nat.toUInt64).filter present)
+
+theorem kept_step (present : UInt64 → Bool) (i n : Nat) :
+    kept present i (n + 1) =
+      if present i.toUInt64 then i.toUInt64 :: kept present (i + 1) n else kept present (i + 1) n := by
+  simp [kept, List.range'_succ, List.filter_cons]
+
+theorem kept_member (present : UInt64 → Bool) (n c : UInt64) :
+    c ∈ kept present 0 n.toNat ↔ c < n ∧ present c = true := by
+  simp only [kept, List.mem_filter, List.mem_map, List.mem_range', Nat.one_mul, Nat.zero_add]
+  constructor
+  · rintro ⟨⟨i, ⟨j, lt, rfl⟩, rfl⟩, yes⟩
+    have eq : i.toUInt64.toNat = i :=
+      Nat.mod_eq_of_lt (Nat.lt_trans lt (UInt64.toNat_lt n))
+    exact ⟨UInt64.lt_iff_toNat_lt.mpr (by rwa [eq]), yes⟩
+  · exact fun h => ⟨⟨c.toNat, ⟨c.toNat, h.1, rfl⟩, by simp⟩, h.2⟩
+
+theorem picked_range (bits : Array Bool) (names : Words) (base i : UInt64)
+    (n : Nat) (fit : i.toNat + n < UInt64.size) :
+    picked bits names base i n =
+      (kept (fun c => sbool bits (add base c)) i.toNat n).map (sw names) := by
+  induction n generalizing i with
+  | zero => simp [picked, kept]
+  | succ n ih =>
+    have step : (i + 1).toNat = i.toNat + 1 := by
+      rw [UInt64.toNat_add]
+      exact Nat.mod_eq_of_lt (show i.toNat + 1 < UInt64.size by omega)
+    rw [picked, kept_step, ih (i + 1) (by rw [step]; omega), step]
+    have eq : i.toNat.toUInt64 = i := by simp
+    simp only [eq]
+    split <;> rfl
+
+theorem picked_length (bits : Array Bool) (names : Words) (base i : UInt64) (n : Nat) :
+    (picked bits names base i n).length ≤ n := by
+  induction n generalizing i with
+  | zero => simp [picked]
+  | succ n ih =>
+    rw [picked]
+    specialize ih (i + 1)
+    split
+    · rw [List.length_cons]; omega
+    · omega
+
+def selectedNodes (l : L) := kept (sbool l.hasn) 0 l.np.toNat
+
+theorem selected_nodes (l : L) (p : UInt64) : p ∈ selectedNodes l ↔ active l p :=
+  kept_member _ _ _
+
+theorem required_member (l : L) {p : UInt64} (ap : active l p) (id : UInt64) :
+    id ∈ requirements l p ↔ ∃ c, row l l p c ∧ sw l.clist c = id := by
+  unfold requirements
+  rw [picked_range _ _ _ _ _ (by simpa using UInt64.toNat_lt l.nc), List.mem_map]
+  simp only [UInt64.reduceToNat, kept_member, row, addr, ap, true_and]
+
+theorem word_gap (i n : Nat) (fits : i + n < UInt64.size) :
+    i.toUInt64.toNat = i ∧ ((i + n).toUInt64 - i.toUInt64).toNat = n := by
+  have low : i.toUInt64.toNat = i := Nat.mod_eq_of_lt (show i < UInt64.size by omega)
+  have high : (i + n).toUInt64.toNat = i + n := Nat.mod_eq_of_lt fits
+  have le : i.toUInt64 ≤ (i + n).toUInt64 :=
+    UInt64.le_iff_toNat_le.mpr (by rw [low, high]; omega)
+  rw [UInt64.toNat_sub_of_le _ _ le, low, high]
+  simp
+
+end
+
+section
+
+
+def withoutEdges (l : L) := { l with ge := #[], gs := #[], usedsys := #[] }
+
+def graphView (l : L) :=
+  { withoutEdges l with gn := #[], gids := #[], gl := #[], diags := #[] }
+
+theorem store_frame (action : L → UInt64 → L)
+    (preserves : ∀ l i, withoutEdges (action l i) = withoutEdges l)
+    (l : L) (i : UInt64) (n : Nat) :
+    withoutEdges (storeMany action l i n) = withoutEdges l := by
+  induction n generalizing l i with
+  | zero => rfl
+  | succ n ih => rw [storeMany, ih, preserves]
+
+theorem edge_frame (l : L) (p ra rn fa : UInt64) :
+    ∃ d, graphView (copyEdges l p ra rn fa) = graphView l ∧
+      (copyEdges l p ra rn fa).gn = l.gn.push d ∧
+      (copyEdges l p ra rn fa).gids = l.gids ∧
+      d.name = sw l.pname p ∧ d.man = sw l.psel p ∧ d.req_at = ra ∧ d.req_n = rn := by
+  let atSys := sw l.nfirst (add (mul p nodeStride) spanNativeAt)
+  let systems := sw l.nfirst (add (mul p nodeStride) spanNativeCount)
+  let edges := storeMany (fun v => pushDependency v (beginEdge l p)) l 0 (edgeCount l p).toNat
+  let both := storeMany (fun v => pushNative v atSys) edges 0 systems.toNat
+  have eq : withoutEdges both = withoutEdges l := by
+    unfold both edges
+    rw [store_frame (fun v => pushNative v atSys) (fun _ _ => rfl),
+      store_frame (fun v => pushDependency v (beginEdge l p)) (fun _ _ => rfl)]
+  let d : GNode := ⟨sw both.pname p, sw both.psel p, ra, rn, fa, l.gids.size.toUInt64 - fa,
+    l.ge.size.toUInt64, edgeCount l p, edges.gs.size.toUInt64, systems⟩
+  refine ⟨d, ?_, ?_, ?_, ?_, ?_, rfl, rfl⟩
+  · change graphView (withoutEdges both) = graphView (withoutEdges l)
+    rw [eq]
+  · change (withoutEdges both).gn.push d = (withoutEdges l).gn.push d
+    rw [eq]
+  · change (withoutEdges both).gids = (withoutEdges l).gids
+    rw [eq]
+  · change sw (withoutEdges both).pname p = sw (withoutEdges l).pname p
+    rw [eq]
+  · change sw (withoutEdges both).psel p = sw (withoutEdges l).psel p
+    rw [eq]
+
+def supplies (l : L) (ids : List UInt64) (pair : UInt64 × GNode) : Prop :=
+  let p := pair.1
+  let d := pair.2
+  d.name = sw l.pname p ∧ d.man = sw l.psel p ∧
+  ∃ before after, ids = before ++ requirements l p ++ after ∧
+    d.req_at.toNat = before.length ∧ d.req_n.toNat = (requirements l p).length
+
+theorem supplies_append {l : L} {ids : List UInt64} {pair : UInt64 × GNode}
+    (stored : supplies l ids pair) (tail : List UInt64) : supplies l (ids ++ tail) pair := by
+  obtain ⟨name, man, before, after, eq, start, count⟩ := stored
+  exact ⟨name, man, before, after ++ tail, by rw [eq, List.append_assoc], start, count⟩
+
+def widths (l : L) := l.nc.toNat + l.nf.toNat
+
+theorem active_store (l : L) (p : UInt64) (live : sbool l.hasn p = true)
+    (fits : l.gids.size + widths l < UInt64.size) :
+    ∃ d, graphView (snapshotNode l p) = graphView l ∧
+      (snapshotNode l p).gn = l.gn.push d ∧
+      (snapshotNode l p).gids.toList = l.gids.toList ++ requirements l p ++ features l p ∧
+      (snapshotNode l p).gids.size ≤ l.gids.size + widths l ∧
+      supplies l (snapshotNode l p).gids.toList (p, d) := by
+  let r := addIds l (requirements l p)
+  let v := addIds r (features l p)
+  have eq : snapshotNode l p =
+      copyEdges v p l.gids.size.toUInt64 (r.gids.size.toUInt64 - l.gids.size.toUInt64)
+        r.gids.size.toUInt64 := by
+    simp only [snapshotNode, live, ↓reduceIte]
+    rfl
+  rw [eq]
+  obtain ⟨d, frame, gn, gids, name, man, start, count⟩ :=
+    edge_frame v p l.gids.size.toUInt64 (r.gids.size.toUInt64 - l.gids.size.toUInt64) r.gids.size.toUInt64
+  have small : (requirements l p).length ≤ l.nc.toNat := picked_length _ _ _ _ _
+  have few : (features l p).length ≤ l.nf.toNat := picked_length _ _ _ _ _
+  have list : v.gids.toList = l.gids.toList ++ requirements l p ++ features l p := by
+    simp [v, r, addIds]
+  have size : r.gids.size = l.gids.size + (requirements l p).length := by simp [r, addIds]
+  unfold widths at fits
+  obtain ⟨low, high⟩ := word_gap l.gids.size (requirements l p).length (by omega)
+  rw [gids]
+  refine ⟨d, frame, gn, list, ?_, name, man, l.gids.toList, features l p, list, ?_, ?_⟩
+  · simp only [v, r, addIds, widths, Array.size_append, List.size_toArray]
+    omega
+  · simpa only [start, Array.length_toList] using low
+  · rw [count, size]
+    exact high
+
+end
+
+section
+
+
+def storesRows (l out : L) (i n : Nat) : Prop :=
+  ∃ pairs : List (UInt64 × GNode), ∃ tail,
+    out.gids.toList = l.gids.toList ++ tail ∧
+    out.gn.toList = l.gn.toList ++ pairs.map Prod.snd ∧
+    pairs.map Prod.fst = kept (sbool l.hasn) i n ∧
+    ∀ pair ∈ pairs, supplies l out.gids.toList pair
+
+theorem many_store (l : L) (i : UInt64) (n : Nat)
+    (fit : i.toNat + n < UInt64.size)
+    (space : l.gids.size + n * widths l < UInt64.size) :
+    storesRows l (storeMany snapshotNode l i n) i.toNat n := by
+  induction n generalizing i l with
+  | zero => exact ⟨[], [], by simp [storeMany, kept]⟩
+  | succ n ih =>
+    have step : (i + 1).toNat = i.toNat + 1 := by
+      rw [UInt64.toNat_add]
+      exact Nat.mod_eq_of_lt (show i.toNat + 1 < UInt64.size by omega)
+    have fits : (i + 1).toNat + n < UInt64.size := by rw [step]; omega
+    have cast : i.toNat.toUInt64 = i := by simp
+    rw [Nat.succ_mul] at space
+    rw [storeMany]
+    cases live : sbool l.hasn i
+    · have skip : snapshotNode l i = l := by rw [snapshotNode, live]; rfl
+      rw [skip]
+      obtain ⟨pairs, tail, ids, nodes, ps, valid⟩ := ih l (i + 1) fits (by omega)
+      refine ⟨pairs, tail, ids, nodes, ?_, valid⟩
+      rw [kept_step, cast, live, ps, step]
+      rfl
+    · let v := snapshotNode l i
+      obtain ⟨d, view, node, ids, small, supplied⟩ := active_store l i live (by omega)
+      have width : widths v = widths l := by
+        change widths (graphView v) = widths (graphView l)
+        rw [show graphView v = _ from view]
+      have room : v.gids.size + n * widths v < UInt64.size := by
+        rw [width]
+        unfold v
+        omega
+      obtain ⟨pairs, tail, rest, nodes, ps, valid⟩ := ih v (i + 1) fits room
+      change graphView v = graphView l at view
+      change v.gn = _ at node
+      change v.gids.toList = _ at ids
+      refine ⟨(i, d) :: pairs, requirements l i ++ features l i ++ tail, ?_, ?_, ?_, ?_⟩
+      · rw [rest, ids]
+        simp [List.append_assoc]
+      · rw [nodes, node]
+        simp [List.append_assoc]
+      · have same : v.hasn = l.hasn := congrArg (a₁ := graphView v) (a₂ := graphView l) L.hasn view
+        rw [List.map_cons, ps, kept_step, cast, live, step, same]
+        rfl
+      · intro pair mem
+        rcases List.mem_cons.mp mem with eq | prior
+        · subst pair
+          rw [rest]
+          exact supplies_append supplied tail
+        · change supplies (graphView l) _ _
+          rw [← view]
+          exact valid pair prior
+
+def roomForNodes (l : L) :=
+  l.gids.size + l.np.toNat * widths l < UInt64.size ∧
+  l.gn.size + l.np.toNat < UInt64.size
+
+def snapshotRows (l out : L) (da dn : UInt64) : Prop :=
+  ∃ s, out.snaps = l.snaps.push s ∧ s.node_at.toNat = l.gn.size ∧
+    s.node_n.toNat = (selectedNodes l).length ∧ s.diag_at = da ∧ s.diag_n = dn ∧
+    (s.graph = true ↔ dn = 0) ∧ storesRows l out 0 l.np.toNat
+
+theorem saved_count (l : L) (i : UInt64) (n : Nat)
+    (space : l.gids.size + n * widths l < UInt64.size) :
+    (storeMany snapshotNode l i n).snaps = l.snaps := by
+  induction n generalizing l i with
+  | zero => rfl
+  | succ n ih =>
+    rw [storeMany]
+    rw [Nat.succ_mul] at space
+    cases live : sbool l.hasn i
+    · have skip : snapshotNode l i = l := by rw [snapshotNode, live]; rfl
+      rw [skip]
+      exact ih l _ (by omega)
+    · obtain ⟨d, view, _, _, small, _⟩ := active_store l i live (by omega)
+      have width : widths (snapshotNode l i) = widths l := by
+        change widths (graphView (snapshotNode l i)) = widths (graphView l)
+        rw [view]
+      rw [ih (snapshotNode l i) _ (by rw [width]; omega)]
+      change (graphView (snapshotNode l i)).snaps = (graphView l).snaps
+      rw [view]
+
+theorem committed_rows (l : L) (space : roomForNodes l) (da dn : UInt64) :
+    ∃ out, snapshotRows l out da dn ∧
+      Both (fun f => runCommit f l da dn) (fun f => «commit$fuel» f l da dn) ((), out) := by
+  obtain ⟨out, saved, both⟩ := save_snapshot l da dn
+  obtain ⟨pairs, tail, ids, nodes, ps, valid⟩ :=
+    many_store l 0 l.np.toNat (by simpa using UInt64.toNat_lt l.np) space.1
+  let all := storeMany snapshotNode l 0 l.np.toNat
+  have len : pairs.length = (selectedNodes l).length := by
+    simpa [selectedNodes] using congrArg List.length ps
+  have eq : all.gn.size = l.gn.size + (selectedNodes l).length := by
+    simpa [all, len] using congrArg List.length nodes
+  have small : (selectedNodes l).length ≤ l.np.toNat := by
+    unfold selectedNodes kept
+    exact Nat.le_trans (List.length_filter_le _ _) (by simp)
+  have fits := space.2
+  obtain ⟨low, high⟩ := word_gap l.gn.size (selectedNodes l).length (by omega)
+  obtain ⟨gl, ra, rn, ua, un, sa, sn, rfl⟩ := saved
+  let snap : Snap :=
+    ⟨l.gn.size.toUInt64, all.gn.size.toUInt64 - l.gn.size.toUInt64, ra, rn, ua, un, sa, sn,
+      da, dn, dn == 0⟩
+  refine ⟨_, ?_, both⟩
+  refine ⟨snap, ?_, low, ?_, rfl, rfl, beq_iff_eq, pairs, tail, ids, nodes, ps, valid⟩
+  · exact congrArg (fun ss => ss.push snap) (saved_count l 0 l.np.toNat space.1)
+  · change (all.gn.size.toUInt64 - l.gn.size.toUInt64).toNat = _
+    rwa [eq]
+
+end
+
+section
+
+
+def storedIds (out : L) (d : GNode) :=
+  (out.gids.toList.drop d.req_at.toNat).take d.req_n.toNat
+
+theorem read_stored {l out : L} {p : UInt64} {d : GNode}
+    (record : supplies l out.gids.toList (p, d)) :
+    storedIds out d = requirements l p := by
+  obtain ⟨_, _, before, after, eq, start, count⟩ := record
+  change out.gids.toList = before ++ requirements l p ++ after at eq
+  change d.req_at.toNat = before.length at start
+  change d.req_n.toNat = (requirements l p).length at count
+  rw [storedIds, start, count, eq, List.append_assoc]
+  simp
+
+def exactSnapshot (b out : L) : Prop :=
+  ∃ pairs : List (UInt64 × GNode),
+    out.gn.toList = b.gn.toList ++ pairs.map Prod.snd ∧
+    pairs.map Prod.fst = selectedNodes b ∧
+    ∀ p d, (p, d) ∈ pairs →
+      d.name = sw b.pname p ∧ d.man = sw b.psel p ∧
+      ∀ id, id ∈ storedIds out d ↔ ∃ c, Uses (declarationGraph b) p c ∧ sw b.clist c = id
+
+theorem snapshot_exact {b l out : L} {da dn : UInt64}
+    (view : stable (dataView l) = stable (dataView b))
+    (rows : ∀ p c, row b l p c ↔ Uses (declarationGraph b) p c)
+    (copied : snapshotRows l out da dn) : exactSnapshot b out := by
+  obtain ⟨_, _, _, _, _, _, _, pairs, _, _, nodes, ps, valid⟩ := copied
+  have same : l.gn = b.gn := by
+    change (stable (dataView l)).gn = (stable (dataView b)).gn
+    rw [view]
+  rw [same] at nodes
+  have selected : pairs.map Prod.fst = selectedNodes l := ps
+  refine ⟨pairs, nodes, ?_, ?_⟩
+  · change _ = selectedNodes (stable (dataView b))
+    rw [← view]; exact selected
+  · intro p d mem
+    have live : p ∈ selectedNodes l := by
+      rw [← selected]
+      exact List.mem_map.mpr ⟨(p, d), mem, rfl⟩
+    have stored := valid (p, d) mem
+    refine ⟨?_, ?_, ?_⟩
+    · change d.name = sw (stable (dataView b)).pname p
+      rw [← view]; exact stored.1
+    · change d.man = sw (stable (dataView b)).psel p
+      rw [← view]; exact stored.2.1
+    · intro id
+      rw [read_stored stored, required_member l ((selected_nodes l p).mp live)]
+      simp only [← rows]
+      change (∃ c, row (stable (dataView l)) l p c ∧ sw (stable (dataView l)).clist c = id) ↔
+        ∃ c, row (stable (dataView b)) l p c ∧ sw (stable (dataView b)).clist c = id
+      rw [view]
+
+-- Sorting and deduplication intervene before commit. Expose that boundary
+-- explicitly by quantifying over the diagnostic array and range presented to it.
+theorem checked_snapshot {b : L} (ok : Declarations b) (space : roomForNodes b) :
+    ∃ l v result added, IndexRuns (.build b) l ∧ Runs (.entry l) v ∧
+      Both (fun f => runChecks f v) (fun f => «final_checks$fuel» f v) ((), result) ∧
+      result.diags.toList = b.diags.toList ++ added ∧
+      (noEscalation added ↔ ∃ solution, Checked (declarationGraph b) solution) ∧
+      ∀ diags da dn, ∃ out, snapshotRows { result with diags } out da dn ∧ exactSnapshot b out ∧
+        Both (fun f => runCommit f { result with diags } da dn)
+          (fun f => «commit$fuel» f { result with diags } da dn) ((), out) := by
+  obtain ⟨l, v, result, added, index, run, final, rows, view, diag, decision⟩ := checked_reports ok
+  refine ⟨l, v, result, added, index, run, final, diag, decision, ?_⟩
+  intro diags da dn
+  have room : roomForNodes { result with diags } := by
+    change roomForNodes (stable (dataView result))
+    rw [view]
+    exact space
+  obtain ⟨out, copied, both⟩ := committed_rows _ room da dn
+  exact ⟨out, copied, snapshot_exact view rows copied, both⟩
 
 end
 
