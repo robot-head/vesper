@@ -1098,4 +1098,358 @@ theorem unchanged_output {x : Words} {rows : Array ExpansionRow} {id effect : UI
   · intro clean
     exact congrArg (fun r : Report => r.2.2) clean
 
+-- A declaration stamp is emitted only when both directories have entries.
+-- Otherwise each absent declaration produces its own record for the row.
+def missingPolicyTag : UInt64 := 1
+def missingCeilingTag : UInt64 := 2
+def stampTag : UInt64 := 3
+
+def stampRow (i p c : UInt64) (out : Words) : Words :=
+  if p = absentRow then
+    let report := (out.push missingPolicyTag).push i
+    if c = absentRow then (report.push missingCeilingTag).push i else report
+  else if c = absentRow then (out.push missingCeilingTag).push i
+  else (out.push stampTag).push i
+
+abbrev StampResume := UInt64 → UInt64 → Words → Words → Unit × Words
+
+def stampBlock (resume : StampResume) : StampResume :=
+  let next := «open_$block_stamps_15» («open_$block_stamps_16» resume)
+  let stamp := «open_$block_stamps_12» («open_$block_stamps_13» next) («open_$block_stamps_14» next)
+  let present := «open_$block_stamps_9» («open_$block_stamps_10» stamp) («open_$block_stamps_11» stamp)
+  let ceiling := «open_$block_stamps_6» («open_$block_stamps_7» present) («open_$block_stamps_8» present)
+  let policy := «open_$block_stamps_2» («open_$block_stamps_4» ceiling) («open_$block_stamps_5» ceiling)
+  «open_$block_stamps_1» policy «open_$block_stamps_3»
+
+-- Every combination of present and absent entries takes eleven blocks.
+abbrev stampStride : Nat := 11
+abbrev stampExit : Nat := 2
+abbrev stampEntry : Nat := 2
+
+theorem stamp_step (resume : StampResume) (f : Nat) (i n : UInt64) (out x : Words)
+    (more : i < n) :
+    let report := stampRow i (expansion x i policyField) (expansion x i ceilingField) out
+    stampBlock resume i n out x = resume (i + 1) n report x ∧
+    «$block_stamps_1$fuel» (m := Option) (f + stampStride) i n out x =
+      «$block_stamps_1$fuel» f (i + 1) n report x := by
+  by_cases p : expansion x i policyField = absentRow <;>
+    by_cases c : expansion x i ceilingField = absentRow <;>
+    simp only [stampBlock, stampRow, «open_$block_stamps_1»,
+      «open_$block_stamps_2»,
+      «open_$block_stamps_3»,
+      «open_$block_stamps_4»,
+      «open_$block_stamps_5»,
+      «open_$block_stamps_6»,
+      «open_$block_stamps_7»,
+      «open_$block_stamps_8»,
+      «open_$block_stamps_9»,
+      «open_$block_stamps_10»,
+      «open_$block_stamps_11»,
+      «open_$block_stamps_12»,
+      «open_$block_stamps_13»,
+      «open_$block_stamps_14»,
+      «open_$block_stamps_15»,
+      «open_$block_stamps_16»,
+      «$block_stamps_1$fuel»,
+      «$block_stamps_2$fuel»,
+      «$block_stamps_3$fuel»,
+      «$block_stamps_4$fuel»,
+      «$block_stamps_5$fuel»,
+      «$block_stamps_6$fuel»,
+      «$block_stamps_7$fuel»,
+      «$block_stamps_8$fuel»,
+      «$block_stamps_9$fuel»,
+      «$block_stamps_10$fuel»,
+      «$block_stamps_11$fuel»,
+      «$block_stamps_12$fuel»,
+      «$block_stamps_13$fuel»,
+      «$block_stamps_14$fuel»,
+      «$block_stamps_15$fuel»,
+      «$block_stamps_16$fuel»,
+      Id.run, pure, policyField, ceilingField, missingPolicyTag, missingCeilingTag, stampTag] <;>
+    simp_all [absentRow, policyField, ceilingField]
+
+def stampRun (exhausted : StampResume) : Nat → StampResume
+  | 0 => exhausted
+  | k + 1 => stampBlock (stampRun exhausted k)
+
+def stampRows : List ExpansionRow → UInt64 → Words → Words
+  | [], _, out => out
+  | row :: rest, i, out => stampRows rest (i + 1) (stampRow i row.policy row.ceiling out)
+
+theorem stamp_loop {x : Words} {rows : Array ExpansionRow} (tab : ExpansionTable x rows)
+    (exhausted : StampResume) (spare : Nat) (i n : UInt64) (out : Words)
+    (suffix : List ExpansionRow) (room : i.toNat + suffix.length = n.toNat)
+    (read : ∀ j row, suffix[j]? = some row → rows[i.toNat + j]? = some row) :
+    stampRun exhausted (suffix.length + 1) i n out x = ((), stampRows suffix i out) ∧
+    «$block_stamps_1$fuel» (spare + stampExit + stampStride * suffix.length) i n out x =
+      some ((), stampRows suffix i out) := by
+  induction suffix generalizing i out with
+  | nil =>
+    have done : ¬ i < n := by
+      simp only [List.length_nil, Nat.add_zero] at room
+      simp [UInt64.lt_iff_toNat_lt, room]
+    simp only [List.length_nil, stampRun, stampBlock, «open_$block_stamps_1»,
+      «open_$block_stamps_3», Id.run, pure, stampRows, Nat.mul_zero, Nat.add_zero,
+      «$block_stamps_1$fuel», «$block_stamps_3$fuel»]
+    simp [done]
+  | cons row rest ih =>
+    simp only [List.length_cons] at room ⊢
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have head : rows[i.toNat]? = some row := by simpa using read 0 row (by simp)
+    have tail := ih (i + 1) (stampRow i row.policy row.ceiling out)
+      (by rw [index_next more]; omega) (by
+        intro j r h
+        rw [index_next more, show i.toNat + 1 + j = i.toNat + (j + 1) by omega]
+        exact read (j + 1) r (by simpa))
+    have step := stamp_step (stampRun exhausted (rest.length + 1))
+      (spare + stampExit + stampStride * rest.length) i n out x more
+    simp only [← show Column.policy.offset = policyField from rfl,
+      ← show Column.ceiling.offset = ceilingField from rfl,
+      expansion_field tab head, Column.read] at step
+    rw [stampRun, Nat.mul_succ, ← Nat.add_assoc, step.1, step.2]
+    exact tail
+
+def runStamps (exhausted : StampResume) (x out : Words) : Unit × Words :=
+  open_stamps («open_$block_stamps_0» (stampRun exhausted ((wd x chainCount).toNat + 1))) x out
+
+def stampFuel (x : Words) : Nat :=
+  stampExit + stampStride * (wd x chainCount).toNat + stampEntry
+
+theorem emitted_stamps {x : Words} {rows : Array ExpansionRow} (tab : ExpansionTable x rows)
+    (exhausted : StampResume) (spare : Nat) (out : Words) :
+    runStamps exhausted x out = ((), stampRows rows.toList 0 out) ∧
+    «stamps$fuel» (spare + stampFuel x) x out = some ((), stampRows rows.toList 0 out) := by
+  have trace := stamp_loop tab exhausted spare 0 (wd x chainCount) out rows.toList
+    (by simp [expansion_size tab]) (by simp)
+  rw [Array.length_toList, ← expansion_size tab] at trace
+  unfold stampFuel
+  rw [← Nat.add_assoc, ← Nat.add_assoc]
+  exact trace
+
+-- Traverse records in their packed order. Each witness has two words per
+-- step. The independent layout theorem below rules out wrapped offsets.
+def countField : UInt64 := 1
+def firstRecord : UInt64 := 2
+
+def offsets (reqs : Words) : UInt64 → Nat → List UInt64
+  | _, 0 => []
+  | pos, k + 1 => pos :: offsets reqs (next_record reqs pos) k
+
+def lookupRecord (reqs : Words) (pos : UInt64) (k : Nat) (a : UInt64) : Option UInt64 :=
+  (offsets reqs pos k).find? fun p => sq reqs p == a
+
+def addOffset (o : Words) : Option UInt64 → Words
+  | none => o
+  | some pos => o.push pos
+
+abbrev OrderResume := UInt64 → UInt64 → UInt64 → Words → Words → Words → Unit × Words
+abbrev SearchResume := UInt64 → UInt64 → UInt64 → UInt64 → OrderResume
+
+def searchBlock (resume : OrderResume) (again : SearchResume) : SearchResume :=
+  let done := «open_$block_record_order_6» («open_$block_record_order_12» resume)
+  let more := «open_$block_record_order_8» («open_$block_record_order_9»
+    («open_$block_record_order_11» again))
+  let check := «open_$block_record_order_5» («open_$block_record_order_7» done) more
+  «open_$block_record_order_4» check done
+
+def searchRun (exhausted : SearchResume) (resume : OrderResume) : Nat → SearchResume
+  | 0 => exhausted
+  | k + 1 => searchBlock resume (searchRun exhausted resume k)
+
+abbrev searchStride : Nat := 5
+abbrev searchExit : Nat := 3
+
+theorem search_records (exhausted : SearchResume) (resume : OrderResume) (spare : Nat)
+    (i n j limit a pos count : UInt64) (o reqs sorted : Words)
+    (k : Nat) (room : j.toNat + k = limit.toNat) :
+    let out := addOffset o (lookupRecord reqs pos k a)
+    searchRun exhausted resume (k + 1) i n j limit a pos count o reqs sorted =
+        resume (i + 1) n count out reqs sorted ∧
+    ∃ left, spare ≤ left ∧
+      «$block_record_order_4$fuel» (m := Option) (spare + searchExit + searchStride * k)
+        i n j limit a pos count o reqs sorted =
+      «$block_record_order_1$fuel» left (i + 1) n count out reqs sorted := by
+  induction k generalizing j pos with
+  | zero =>
+    have done : ¬ j < limit := by simp [UInt64.lt_iff_toNat_lt, ← room]
+    refine ⟨?_, spare, Nat.le_refl _, ?_⟩ <;>
+      simp only [searchRun, searchBlock, «open_$block_record_order_4», «open_$block_record_order_6»,
+        «open_$block_record_order_12», Id.run, pure, «$block_record_order_4$fuel», «$block_record_order_6$fuel», «$block_record_order_12$fuel»] <;>
+      simp [done, lookupRecord, offsets, addOffset]
+  | succ k ih =>
+    have more : j < limit := by rw [UInt64.lt_iff_toNat_lt]; omega
+    rw [Nat.mul_succ, ← Nat.add_assoc]
+    by_cases hit : sq reqs pos = a
+    · refine ⟨?_, spare + searchExit + searchStride * k, by omega, ?_⟩ <;>
+        simp only [searchRun, searchBlock, «open_$block_record_order_4», «open_$block_record_order_5»,
+          «open_$block_record_order_6», «open_$block_record_order_7», «open_$block_record_order_12»,
+          Id.run, pure, «$block_record_order_4$fuel», «$block_record_order_5$fuel»,
+          «$block_record_order_6$fuel», «$block_record_order_7$fuel», «$block_record_order_12$fuel»] <;>
+        simp [more, hit, lookupRecord, offsets, addOffset]
+    · obtain ⟨step, left, bound, fuel⟩ := ih (j + 1) (next_record reqs pos)
+        (by rw [index_next more]; omega)
+      refine ⟨?_, left, bound, ?_⟩
+      · rw [searchRun]
+        simp only [searchBlock, «open_$block_record_order_4», «open_$block_record_order_5»,
+          «open_$block_record_order_8», «open_$block_record_order_9», «open_$block_record_order_11»,
+          Id.run, pure]
+        simpa [more, hit, lookupRecord, offsets] using step
+      · simp only [«$block_record_order_4$fuel», «$block_record_order_5$fuel»,
+          «$block_record_order_8$fuel», «$block_record_order_9$fuel», «$block_record_order_11$fuel»]
+        simpa [more, hit, lookupRecord, offsets] using fuel
+
+def orderBlock (stop : SearchResume) (resume : OrderResume) : OrderResume :=
+  fun i n count =>
+    let find := searchRun stop resume (count.toNat + 1)
+    «open_$block_record_order_1» («open_$block_record_order_2» find)
+      «open_$block_record_order_3» i n count
+
+def orderRun (stop : SearchResume) (exhausted : OrderResume) : Nat → OrderResume
+  | 0 => exhausted
+  | k + 1 => orderBlock stop (orderRun stop exhausted k)
+
+abbrev orderExit : Nat := 2
+abbrev orderStart : Nat := 2
+def orderStride (count : UInt64) := searchExit + searchStride * count.toNat + orderStart
+
+theorem order_loop (stop : SearchResume) (exhausted : OrderResume) (spare : Nat)
+    (i n count : UInt64) (o reqs sorted : Words) (keys : List UInt64)
+    (room : i.toNat + keys.length = n.toNat)
+    (read : ∀ j a, keys[j]? = some a → sorted[i.toNat + j]? = some a) :
+    let out := o ++ (keys.filterMap (lookupRecord reqs firstRecord count.toNat)).toArray
+    orderRun stop exhausted (keys.length + 1) i n count o reqs sorted = ((), out) ∧
+    «$block_record_order_1$fuel» (spare + orderExit + orderStride count * keys.length)
+      i n count o reqs sorted = some ((), out) := by
+  induction keys generalizing i o spare with
+  | nil =>
+    have done : ¬ i < n := by simp [UInt64.lt_iff_toNat_lt, ← room]
+    simp only [List.length_nil, orderRun, orderBlock, «open_$block_record_order_1»,
+      «open_$block_record_order_3», Id.run, pure, Nat.mul_zero, Nat.add_zero,
+      «$block_record_order_1$fuel», «$block_record_order_3$fuel»]
+    simp [done]
+  | cons a rest ih =>
+    simp only [List.length_cons] at room ⊢
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have head : sq sorted i = a := word_present (by simpa using read 0 a (by simp))
+    let fuel := spare + orderExit + orderStride count * rest.length
+    obtain ⟨step, left, bound, emitted⟩ := search_records stop (orderRun stop exhausted (rest.length + 1))
+      fuel i n 0 count a firstRecord count o reqs sorted count.toNat (by simp)
+    obtain ⟨extra, extraEq⟩ := Nat.exists_eq_add_of_le bound
+    have next := ih (spare + extra) (i + 1)
+      (addOffset o (lookupRecord reqs firstRecord count.toNat a))
+      (by rw [index_next more]; omega) (by
+        intro j v h
+        rw [index_next more, show i.toNat + 1 + j = i.toNat + (j + 1) by omega]
+        exact read (j + 1) v (by simpa))
+    have leftEq : spare + extra + orderExit + orderStride count * rest.length = left := by
+      unfold fuel at extraEq
+      omega
+    rw [leftEq] at next
+    have cost : spare + orderExit + orderStride count * (rest.length + 1) =
+        fuel + searchExit + searchStride * count.toNat + orderStart := by
+      rw [Nat.mul_succ, ← Nat.add_assoc]
+      simp [fuel, orderStride, Nat.add_assoc]
+    rw [cost, orderRun]
+    simp only [orderBlock, «open_$block_record_order_1», «open_$block_record_order_2», Id.run, pure,
+      «$block_record_order_1$fuel», «$block_record_order_2$fuel», more, decide_true, ite_true, head]
+    rw [show (2 : UInt64) = firstRecord from rfl, step, emitted, next.1, next.2]
+    cases h : lookupRecord reqs firstRecord count.toNat a <;>
+      simp [h, addOffset]
+
+abbrev orderEntry : Nat := 2
+
+def ordered (stop : SearchResume) (exhausted : OrderResume) (reqs sorted scratch : Words) :
+    Unit × Words :=
+  open_record_order («open_$block_record_order_0» (orderRun stop exhausted (sorted.size + 1)))
+    reqs sorted scratch
+
+def orderFuel (reqs sorted : Words) : Nat :=
+  orderExit + orderStride (sq reqs countField) * sorted.size + orderEntry
+
+theorem emitted_order (stop : SearchResume) (exhausted : OrderResume) (spare : Nat)
+    (reqs sorted scratch : Words) (fits : sorted.size < 2^64) :
+    «record_order$fuel» (spare + orderFuel reqs sorted) reqs sorted scratch =
+      some (ordered stop exhausted reqs sorted scratch) ∧
+    (ordered stop exhausted reqs sorted scratch).2.toList =
+      sorted.toList.filterMap (lookupRecord reqs firstRecord (sq reqs countField).toNat) := by
+  have trace := order_loop stop exhausted spare 0 sorted.size.toUInt64 (sq reqs countField) #[]
+    reqs sorted sorted.toList (by simp [Nat.toUInt64_eq, Nat.mod_eq_of_lt fits]) (by simp)
+  rw [Array.length_toList] at trace
+  unfold orderFuel
+  rw [← Nat.add_assoc, ← Nat.add_assoc]
+  change «$block_record_order_1$fuel» _ 0 sorted.size.toUInt64 (sq reqs countField) #[] reqs sorted =
+    some (orderRun stop exhausted (sorted.size + 1) 0 sorted.size.toUInt64
+      (sq reqs countField) #[] reqs sorted) ∧ _
+  rw [trace.2, trace.1]
+  change _ ∧ (orderRun stop exhausted (sorted.size + 1) 0 sorted.size.toUInt64
+      (sq reqs countField) #[] reqs sorted).2.toList = _
+  simp [trace.1]
+
+
+theorem selected_authorities (reqs : Words) (pos : UInt64) (k : Nat) (keys : List UInt64)
+    (a : UInt64) :
+    a ∈ (keys.filterMap (lookupRecord reqs pos k)).map (sq reqs) ↔
+      a ∈ keys ∧ a ∈ (offsets reqs pos k).map (sq reqs) := by
+  constructor
+  · intro recorded
+    obtain ⟨p, included, rfl⟩ := List.mem_map.mp recorded
+    obtain ⟨b, key, found⟩ := List.mem_filterMap.mp included
+    have same : sq reqs p = b := beq_iff_eq.mp (List.find?_some (p := fun v => sq reqs v == b) found)
+    exact ⟨same.symm ▸ key, List.mem_map.mpr ⟨p, List.mem_of_find?_eq_some found, rfl⟩⟩
+  · rintro ⟨key, existsPos⟩
+    obtain ⟨p, included, eq⟩ := List.mem_map.mp existsPos
+    cases found : lookupRecord reqs pos k a with
+    | none => exact False.elim (List.find?_eq_none.mp found p included (beq_iff_eq.mpr eq))
+    | some q =>
+      exact List.mem_map.mpr ⟨q, List.mem_filterMap.mpr ⟨a, key, found⟩,
+        beq_iff_eq.mp (List.find?_some (p := fun v => sq reqs v == a) found)⟩
+
+abbrev recordHeader : Nat := 2
+abbrev witnessWidth : Nat := 2
+
+inductive PackedRecords (reqs : Words) : Nat → List UInt64 → Prop where
+  | done (endPos : Nat) : PackedRecords reqs endPos []
+  | more {pos : Nat} {a steps : UInt64} {rest : List UInt64}
+      (authority : reqs[pos]? = some a) (length : reqs[pos + 1]? = some steps)
+      (fits : pos + recordHeader + steps.toNat * witnessWidth ≤ reqs.size)
+      (tail : PackedRecords reqs (pos + recordHeader + steps.toNat * witnessWidth) rest) :
+      PackedRecords reqs pos (a :: rest)
+
+theorem packed_offsets {reqs : Words} {pos : Nat} {keys : List UInt64}
+    (encoded : PackedRecords reqs pos keys) (fits : reqs.size < 2^64) :
+    (offsets reqs pos.toUInt64 keys.length).map (sq reqs) = keys := by
+  induction encoded with
+  | done => simp [offsets]
+  | @more pos a steps rest head length bound _ ih =>
+    unfold recordHeader witnessWidth at bound
+    have cast : pos.toUInt64.toNat = pos := by
+      simp [Nat.toUInt64_eq, Nat.mod_eq_of_lt (show pos < 2^64 by omega)]
+    have step : sq reqs (pos.toUInt64 + 1) = steps := by
+      apply word_present
+      rwa [UInt64.toNat_add, UInt64.toNat_one, cast, Nat.mod_eq_of_lt (by omega)]
+    have next : next_record reqs pos.toUInt64 =
+        (pos + recordHeader + steps.toNat * witnessWidth).toUInt64 := by
+      change pos.toUInt64 + 2 + sq reqs (pos.toUInt64 + 1) * 2 = _
+      rw [step]
+      apply UInt64.toNat_inj.mp
+      rw [UInt64.toNat_add, UInt64.toNat_add, UInt64.toNat_mul, cast]
+      simp only [recordHeader, witnessWidth, Nat.toUInt64_eq, UInt64.toNat_ofNat',
+        show (2 : UInt64).toNat = 2 from rfl]
+      omega
+    have read : sq reqs pos.toUInt64 = a := word_present (by rwa [cast])
+    simp only [List.length_cons, offsets, List.map_cons, read, next, ih]
+
+theorem order_coverage (stop : SearchResume) (exhausted : OrderResume) (reqs sorted scratch : Words)
+    (keys : List UInt64) (count : (sq reqs countField).toNat = keys.length)
+    (encoded : PackedRecords reqs firstRecord.toNat keys) (fits : reqs.size < 2^64)
+    (room : sorted.size < 2^64) (a : UInt64) :
+    a ∈ (ordered stop exhausted reqs sorted scratch).2.toList.map (sq reqs) ↔
+      a ∈ sorted.toList ∧ a ∈ keys := by
+  rw [(emitted_order stop exhausted 0 reqs sorted scratch room).2, count, selected_authorities]
+  exact and_congr_right fun _ => by
+    have packed := packed_offsets encoded fits
+    rw [show firstRecord.toNat.toUInt64 = firstRecord from rfl] at packed
+    rw [packed]
+
 end Vesper.ForgeCorrespondence

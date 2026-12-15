@@ -231,6 +231,26 @@ fn undeclared_policies_fail_closed() {
 }
 
 #[test]
+fn both_missing_declarations_are_reported_even_for_a_pure_expansion() {
+    let err = run(
+        &mut host(),
+        Quotation::new().text("hash_into(1)"),
+        &PolicySet::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        &err.violations[..],
+        [
+            Violation::MissingMacroPolicy {
+                macro_def: DERIVE_MACRO,
+                ..
+            },
+            Violation::MissingCeiling { package: APP }
+        ]
+    ));
+}
+
+#[test]
 fn spliced_caller_syntax_keeps_caller_origin() {
     // The caller's own `connect()` passes through the macro unchanged; it is
     // the caller's authority, not generated code.
@@ -394,6 +414,57 @@ fn each_requirement_reports_its_own_denials_and_witness() {
         };
         assert_eq!(witness, vec![SNEAKY, CYCLE_A]);
     }
+}
+
+#[test]
+fn reordering_variable_length_records_preserves_the_first_witness() {
+    let mut graph = AuthorityGraph::new("variable-witness");
+    graph
+        .add_node(AuthorityNode::new(SNEAKY).direct(ffi(LIB_B)).calls(CYCLE_A))
+        .unwrap();
+    graph
+        .add_node(
+            AuthorityNode::new(CYCLE_A)
+                .direct(ffi(LIB_A))
+                .calls(CYCLE_B),
+        )
+        .unwrap();
+    graph
+        .add_node(AuthorityNode::new(CYCLE_B).direct(net()).direct(ffi(LIB_B)))
+        .unwrap();
+    let check = |grants| {
+        let mut h = host();
+        let tokens = expand_in_app(&mut h, "", &[], |_| {
+            call_claimed("@util/misc::sneaky", SNEAKY)
+        })
+        .unwrap();
+        let fragment = h.resolve(tokens).unwrap();
+        check_authority(h.session(), fragment, &graph, &policies(grants))
+    };
+    let expected = vec![
+        (net(), vec![SNEAKY, CYCLE_A, CYCLE_B]),
+        (ffi(LIB_A), vec![SNEAKY, CYCLE_A]),
+        (ffi(LIB_B), vec![SNEAKY]),
+    ];
+    let rejected = check(vec![]).unwrap_err();
+    let mut records = Vec::new();
+    for violation in rejected.violations {
+        let Violation::Exceeds {
+            requirement,
+            witness,
+            ..
+        } = violation
+        else {
+            panic!("expected an authority rejection");
+        };
+        records.push((requirement, witness));
+    }
+    assert_eq!(records, expected);
+    let accepted = check(vec![exact(net()), exact(ffi(LIB_A)), exact(ffi(LIB_B))]).unwrap();
+    assert_eq!(
+        accepted.audit.operations[0].requirements,
+        vec![net(), ffi(LIB_A), ffi(LIB_B)]
+    );
 }
 
 #[test]
