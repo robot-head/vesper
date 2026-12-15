@@ -899,6 +899,9 @@ const RETURN: &str = "assert_return";
 const TRAP: &str = "assert_trap";
 const EXHAUSTION: &str = "assert_exhaustion";
 const INVOKE: &str = "invoke";
+const CALL: &str = "(invoke ";
+const GET: &str = "(get ";
+const UNREACHABLE_CODE: &str = "\"unreachable\"";
 
 struct Literals {
     engine: Engine,
@@ -1236,15 +1239,32 @@ impl<'a> ScriptModule<'a> {
         const CALL_STACK: &str = "\"call stack exhausted\"";
         const ACCESS: &str = "\"out of bounds memory access\"";
         const INVALID_INTEGER: &str = "\"invalid conversion to integer\"";
-        const UNREACHABLE_CODE: &str = "\"unreachable\"";
         const UNDEFINED_ELEMENT: &str = "\"undefined element\"";
         const TABLE_ACCESS: &str = "\"out of bounds table access\"";
         const UNINITIALIZED_ELEMENT: &str = "\"uninitialized element\"";
         const UNINITIALIZED_AT_TWO: &str = "\"uninitialized element 2\"";
         const TYPE_MISMATCH: &str = "\"indirect call type mismatch\"";
         const SCRIPT_BUDGET: u64 = 1_000_000;
-        const CALL: &str = "(invoke ";
         let line = rest.trim();
+        if let Some(query) = line.strip_prefix(GET) {
+            assert_eq!(kind, RETURN);
+            let (name, tail) = invocation_name(query.trim_start());
+            let expected = tail
+                .trim_start()
+                .strip_prefix(')')
+                .unwrap()
+                .trim()
+                .strip_suffix(')')
+                .unwrap();
+            let global = self
+                .oracle
+                .get_global(&mut self.store, name.as_ref())
+                .unwrap();
+            let output = global.get(&mut self.store);
+            let actual = wasm_read_global(&self.instance, name.as_ref()).unwrap();
+            check_value(literals, &self.store, expected.trim(), output, actual, line);
+            return;
+        }
         let text = if kind == INVOKE {
             line
         } else {
@@ -1487,6 +1507,25 @@ fn passive_elements_drop_per_instance_and_validate_before_writes() {
 }
 
 #[test]
+fn exported_globals_preserve_completed_writes_when_calls_trap() {
+    let bytes = wat::parse_str(
+        r#"(module
+        (global $g (export "count") (mut i64) (i64.const -7))
+        (export "alias" (global $g))
+        (func (export "run") i64.const 99 global.set $g unreachable))"#,
+    )
+    .unwrap();
+    let mut first = wasm_open_core(&bytes, &mut [], BUDGET).unwrap();
+    let second = wasm_open_core(&bytes, &mut [], BUDGET).unwrap();
+    assert_eq!(wasm_read_global(&first, "count"), Ok((-7i64) as u64));
+    assert_eq!(wasm_read_global(&first, RUN), Err(LINK_ERROR));
+    let result = wasm_invoke(&mut first, RUN, &[], &mut [], BUDGET, &mut []);
+    assert_eq!(result.status, UNREACHABLE);
+    assert_eq!(wasm_read_global(&first, "alias"), Ok(99));
+    assert_eq!(wasm_read_global(&second, "alias"), Ok((-7i64) as u64));
+}
+
+#[test]
 fn validation_needs_no_provider_memory_image_or_startup() {
     let engine = engine();
     for (text, status) in [
@@ -1592,6 +1631,31 @@ fn linked_guest_functions_have_private_indices_and_structural_import_types() {
             "{text}"
         );
     }
+    let addresses = wat::parse_str(
+        r#"(module
+           (func $value (export "value") (result i32) i32.const 39)
+           (func (export "address") (result funcref) ref.func $value))"#,
+    )
+    .unwrap();
+    let mut module = ScriptModule::linked(
+        &literals.engine,
+        r#"module
+          (import "math" "address" (func $address (result funcref)))
+          (table 1 funcref)
+          (func (export "run") (result i32)
+            i32.const 0 call $address table.set
+            i32.const 0 call_indirect (result i32))
+          (func (export "wrong") (result funcref)
+            i32.const 0 call_indirect (result funcref)))"#,
+        false,
+        Some((NAME, &addresses)),
+    );
+    module.action(&mut literals, RETURN, r#"(invoke "run") (i32.const 39))"#);
+    module.action(
+        &mut literals,
+        TRAP,
+        r#"(invoke "wrong") "indirect call type mismatch")"#,
+    );
     let stateful = wat::parse_str("(module (memory 1))").unwrap();
     let empty = wat::parse_str("(module)").unwrap();
     assert_eq!(
@@ -1642,8 +1706,12 @@ fn default_array_initializers_retain_identity_and_length() {
 #[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
 fn upstream_scalar_actions() {
     use std::{env, fs, path::PathBuf};
-    // Script, modules, invocations (including traps), invalid, malformed.
-    const FILES: [(&str, usize, usize, usize, usize); 74] = [
+    // Script, modules, actions (including traps), invalid, malformed.
+    const FILES: [(&str, usize, usize, usize, usize); 78] = [
+        ("ref_func.wast", 3, 10, 4, 0),
+        ("type.wast", 1, 0, 0, 2),
+        ("start.wast", 5, 11, 3, 1),
+        ("exports.wast", 56, 9, 32, 1),
         ("names.wast", 5, 485, 0, 0),
         ("func_ptrs.wast", 3, 26, 7, 0),
         ("inline-module.wast", 1, 0, 0, 0),
@@ -1728,11 +1796,15 @@ fn upstream_scalar_actions() {
     const SPECTEST: &str = "spectest";
     const MODULE: &str = "module";
     const REGISTER: &str = "register";
+    const START_TRAP: &str = "(module ";
     const INVALID_MODULE: &str = "assert_invalid";
     let root = PathBuf::from(env::var_os("VESPER_WASM_SPEC_CORE").unwrap());
     // Both interpreters link the same stateless print sink. The scripts
     // exercise the call and its signature without asserting on stdout.
-    let sink = wat::parse_str(r#"(module (func (export "print_i32") (param i32)))"#).unwrap();
+    let sink = wat::parse_str(
+        r#"(module (func (export "print")) (func (export "print_i32") (param i32)))"#,
+    )
+    .unwrap();
     let mut literals = Literals {
         engine: engine(),
         floats: HashMap::new(),
@@ -1743,6 +1815,7 @@ fn upstream_scalar_actions() {
             source = format!("(module {source})");
         }
         let mut current = None;
+        let mut instances = HashMap::new();
         let mut provider: Option<(&str, Vec<u8>)> = None;
         let mut counts = (0, 0, 0, 0);
         for text in directives(&source) {
@@ -1786,12 +1859,16 @@ fn upstream_scalar_actions() {
                             .as_ref()
                             .map(|(name, bytes)| (*name, bytes.as_slice()))
                     };
-                    current = Some(ScriptModule::linked(
-                        &literals.engine,
-                        text,
-                        isolate,
-                        library,
-                    ));
+                    let name = if rest.starts_with('$') {
+                        rest.split([' ', '\n', '\t', '\r', ')']).next().unwrap()
+                    } else {
+                        ""
+                    };
+                    current = Some(name);
+                    instances.insert(
+                        name,
+                        ScriptModule::linked(&literals.engine, text, isolate, library),
+                    );
                     counts.0 += 1;
                 }
                 REGISTER => {
@@ -1802,7 +1879,7 @@ fn upstream_scalar_actions() {
                         .strip_suffix("\")")
                         .unwrap();
                     assert!(provider.is_none());
-                    provider = Some((name, current.as_ref().unwrap().bytes.clone()));
+                    provider = Some((name, instances[current.unwrap()].bytes.clone()));
                 }
                 INVALID_MODULE | MALFORMED => {
                     rejection(&literals.engine, kind, rest);
@@ -1812,11 +1889,47 @@ fn upstream_scalar_actions() {
                         counts.3 += 1;
                     }
                 }
-                RETURN | TRAP | EXHAUSTION | INVOKE => {
-                    current
-                        .as_mut()
+                TRAP if rest.starts_with(START_TRAP) => {
+                    let module = rest
+                        .strip_suffix(')')
                         .unwrap()
-                        .action(&mut literals, kind, rest.trim());
+                        .trim_end()
+                        .strip_suffix(UNREACHABLE_CODE)
+                        .unwrap();
+                    let bytes = wat::parse_str(module).unwrap();
+                    let oracle = Module::new(&literals.engine, &bytes).unwrap();
+                    let mut store = Store::new(&literals.engine, ());
+                    store.set_fuel(BUDGET).unwrap();
+                    let err = Instance::new(&mut store, &oracle, &[]).unwrap_err();
+                    assert_eq!(
+                        err.downcast_ref::<Trap>(),
+                        Some(&Trap::UnreachableCodeReached)
+                    );
+                    assert_eq!(
+                        wasm_open_core(&bytes, &mut [], BUDGET).err(),
+                        Some(UNREACHABLE)
+                    );
+                    counts.1 += 1;
+                }
+                RETURN | TRAP | EXHAUSTION | INVOKE => {
+                    let op = [CALL, GET]
+                        .into_iter()
+                        .find(|op| rest.starts_with(op))
+                        .unwrap_or("");
+                    let body = rest[op.len()..].trim_start();
+                    let (target, action) = if body.starts_with('$') {
+                        let (id, words) = body.split_once(char::is_whitespace).unwrap();
+                        (
+                            id,
+                            std::borrow::Cow::Owned(format!("{op}{}", words.trim_start())),
+                        )
+                    } else {
+                        (current.unwrap(), std::borrow::Cow::Borrowed(rest))
+                    };
+                    instances
+                        .get_mut(target)
+                        .unwrap()
+                        .action(&mut literals, kind, &action);
                     counts.1 += 1;
                 }
                 _ => panic!("unexpected directive {file} {kind}"),

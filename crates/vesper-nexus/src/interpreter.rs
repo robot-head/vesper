@@ -28,6 +28,8 @@
 //! preserves writes to memory, globals and tables and allows further
 //! calls. Indirect calls distinguish out-of-bounds table indices, null
 //! elements and mismatched signatures.
+//! `wasm_read_global` reads an exported global as raw bits, including
+//! before the first call or after a trap. Missing exports yield `LINK_ERROR`.
 //!
 //! `wasm_link_core` additionally resolves the importing module's functions
 //! against one named, stateless Wasm library. Both modules are validated
@@ -85,8 +87,8 @@ pub use crate::binding::{
     },
     wasm_admit, wasm_call, wasm_cancel, wasm_core, wasm_destroy, wasm_dispatch, wasm_host,
     wasm_instantiate, wasm_invoke, wasm_job, wasm_kv, wasm_link_core, wasm_open_core,
-    wasm_play_journal, wasm_plugin, wasm_poll, wasm_progress, wasm_record_journal, wasm_replay,
-    wasm_schedule, wasm_state, wasm_validate_core, wasm_values,
+    wasm_play_journal, wasm_plugin, wasm_poll, wasm_progress, wasm_read_global,
+    wasm_record_journal, wasm_replay, wasm_schedule, wasm_state, wasm_validate_core, wasm_values,
 };
 
 impl BlobSlot {
