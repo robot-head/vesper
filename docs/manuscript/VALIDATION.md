@@ -2,6 +2,68 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 branch joins and allocator selection (#7802)
+
+**Owner review requested** for Chapter 1 text, matrix, tracker and validation.
+
+The rebuilt CLI had SHA-256
+`2c97ffc4bcb58577b9b403a78f9dc882e0c592f13aa7e903a2379afe630b3daf`.
+Use the environment and tool paths below.
+
+```text
+env TMPDIR=D WASMTIME_BIN=WASMTIME bazel build //:cli_wasm //:vesper-port-builder.wasm
+env TMPDIR=D WASMTIME_BIN=WASMTIME cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- tail_arena stage2_modal dynamic_slice_order_stays_in_the_proving_branch --test-threads=2
+aspect manuscript test
+aspect ci check-automation-policy -- --base origin/main
+bazel query @vesper_cargo//:packages.bzl
+```
+
+All ten guest tests passed. The order tests include different paths to
+a common conclusion, a fact known on only one branch, changes of binding
+and skipped operands. The arena controls cover out-of-range module indices,
+different item kinds, parameters, generics and visible effects.
+The isolated audits checked 31 branch theorems over 633 declarations
+and 14 AST access theorems over 4,009 declarations. Both used only
+`propext`, `Classical.choice` and `Quot.sound`. The branch proofs require
+resolved slots and complete write information. In particular the
+nested slice example with an offset in a child coordinate system remains
+open. The AST results cover the individual reads and body selection.
+Composition with the enclosing traversal is still required.
+
+Rust formatting, Clippy with warnings denied, the manuscript unit tests,
+automation policy and Bazel sync passed. Stage 2 formatting and its check passed
+on 64 files. Lint exited successfully with partial analysis on 60 files
+and 1,595 warnings, including the 28 described below. The integrated
+chapter replay was started with the linked cleanup setup. It remains
+pending at this checkpoint.
+
+## Chapter 1 escrow receivers and shared views (#7802)
+
+**Owner review requested** for the evidence matrix and both progress records.
+Gap 13 remains open. The prior compiler allowed a method to access
+`page[0..1]` during escrow, including through an earlier `page.as_slice()`
+binding. The read returned the live value and changed the example result
+from 42 to 49. The checker now walks the receiver and keeps lexical view
+sources until their blocks end.
+
+- Build `//:cli_wasm`, then run
+  `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+  The `fission_exports` check uses `tests/fixtures/lean_extract/escrow_views.ves`.
+  With the Stage 2 CLI built in scratch, the post-claim, separate-page and
+  shadowing cases each returned 42 and emitted AArch64 objects. Direct
+  reads, writes, view reads before and after suspension, and submission
+  through a borrowed view each gave E0301 on both `check` and object
+  emission and produced no object.
+- The isolated Lean 4.35 audit replayed 549 constants for the six extracted
+  escrow theorems and their supporting lookup code. It used only
+  `propext`, `Classical.choice` and `Quot.sound`. The proof assumes complete
+  view rows and the supplied overlap predicate. Deriving these from every
+  accepted AST, including aliases through aggregates and calls, remains open.
+- Stage 2 `lint <file> --json` reported partial coverage. The 28 existing
+  `fission.ves` warnings matched the baseline by rule, function, message
+  and source fragment. Other touched files had no diagnostics. The escrow
+  example received syntax-only analysis.
+
 ## Chapter 1 installation, raw type rows and modal occurrences (#7802)
 
 **Owner review requested** for all Chapter 1 text, matrix, tracker and validation changes.
@@ -69,8 +131,8 @@ inventory and replays bounded batches with the same schema, dependency
 and axiom checks. Tests cover both sides of one and two full batches
 and reject missing or duplicate names. At `58e356c55` all 539 citations
 passed the Lean and native replay steps with the linked batch cleanup
-setup below. The separate scan of declarations reachable from all
-artifact roots was still in progress at this checkpoint.
+setup below. The scan of declarations reachable from all artifact
+roots also passed. The combined run took 18m 42s.
 No additional gaps are marked closed.
 
 ```text
