@@ -166,5 +166,6 @@ pub const TABLE_BOUNDS: u64 = 25;
 pub const NULL_ELEMENT: u64 = 26;
 pub const BAD_SIGNATURE: u64 = 27;
 pub const BAD_CAST: u64 = 28;
+pub const ARRAY_BOUNDS: u64 = 29;
 /// Bit set on immediate i31 values, including zero.
 pub const I31_MARKER: u64 = 1 << 31;
