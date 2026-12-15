@@ -1058,8 +1058,10 @@ unsafe extern "C" {
     fn vesper_flux_cp_validate_offsets(first_lsns: *mut u64, nexts: *mut u64, ticks: i64, max_records: i64, fail: *mut u64) -> i64;
     fn vesper_flux_dur_batch(fingerprint: *mut u64, node: i64, width: i64, lo: i64, hi: i64, count: i64, cells: *mut u64, limit: i64, fail: *mut u64) -> i64;
     fn vesper_flux_dur_batch_read(blob: *mut u64, fingerprint: *mut u64, node: i64, width: i64, lo: i64, hi: i64, rows: i64, budget: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_flux_dur_fold_node(sizes: *mut u64, batch_limit: i64, row_limit: i64, cell_limit: i64) -> i64;
     fn vesper_flux_dur_head(body: *mut u64, expected: *mut u64, max_sources: i64, budget: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_dur_manifest(fingerprint: *mut u64, ticks: i64, source: *mut u64, widths: *mut u64, counts: *mut u64, spines: *mut u64, parent: *mut u64, limit: i64, budget: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_flux_dur_merge_tail(levels: i64, older: i64, newer: i64) -> i64;
     fn vesper_flux_dur_nodes(body: *mut u64, cursor: i64, widths: *mut u64, ticks: i64, max_rows: i64, max_nodes: i64, max_total_rows: i64, max_total_cells: i64, k0: i64, k1: i64, budget: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_frontier_acquire(gens: *mut u64, holds: *mut u64, live: *mut u64, capacity: i64, watermark: *mut u64, timestamp: i64, fail: *mut u64) -> i64;
     fn vesper_flux_frontier_advance(gens: *mut u64, holds: *mut u64, live: i64, watermark: *mut u64, slot: i64, generation: i64, timestamp: i64, next: i64, fail: *mut u64) -> i64;
@@ -1480,6 +1482,15 @@ pub fn dur_batch_read(blob: &[u8], fingerprint: &[u8], node: u64, width: u64, lo
     }
 }
 
+/// Calls `dur_fold_node` of the Vesper library `flux` (`vesper_flux_dur_fold_node`).
+pub fn dur_fold_node(sizes: &[u64], batch_limit: u64, row_limit: u64, cell_limit: u64) -> u64 {
+    // SAFETY: `vesper_flux_dur_fold_node` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(sizes, |view_sizes| unsafe { vesper_flux_dur_fold_node(view_sizes, batch_limit as i64, row_limit as i64, cell_limit as i64) });
+    raw as u64
+}
+
 /// Calls `dur_head` of the Vesper library `flux` (`vesper_flux_dur_head`).
 pub fn dur_head(body: &[u8], expected: &[u8], max_sources: u64, budget: &mut u64) -> Result<Vec<u64>, CpErr> {
     let mut arg_budget = [0u64; <u64 as Abi>::WORDS];
@@ -1512,6 +1523,15 @@ pub fn dur_manifest(fingerprint: &[u8], ticks: u64, source: &[u64], widths: &[u6
         1 => Err(<CpErr as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_flux_dur_manifest"),
     }
+}
+
+/// Calls `dur_merge_tail` of the Vesper library `flux` (`vesper_flux_dur_merge_tail`).
+pub fn dur_merge_tail(levels: u64, older: u64, newer: u64) -> bool {
+    // SAFETY: `vesper_flux_dur_merge_tail` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_flux_dur_merge_tail(levels as i64, older as i64, newer as i64) };
+    raw != 0
 }
 
 /// Calls `dur_nodes` of the Vesper library `flux` (`vesper_flux_dur_nodes`).
