@@ -42,6 +42,60 @@ fn with_base(src: &str, base: &str) -> String {
 }
 
 #[test]
+fn tail_arena_witness_checks_the_extracted_bump() {
+    const PROBE: &str = r#"
+use @vesper/egraph::arena::{ArenaRequest, ArenaBump, check_arena_bump};
+use @vesper/egraph::tail_arena::{fuse_tail_arena};
+
+fn case(cursor: u64, limit: u64, alignment: u64, bytes: u64, accept: bool, address: u64, next: u64) -> bool {
+    let request = ArenaRequest { handler: 7, token: 9, cursor, limit, alignment, bytes };
+    match fuse_tail_arena(in request) {
+        None => !accept,
+        Some(bump) => {
+            let mut changed = bump;
+            changed.handler = 8;
+            let wrong_handler = check_arena_bump(in request, in changed);
+            changed = bump;
+            changed.token = 8;
+            let stale = check_arena_bump(in request, in changed);
+            changed = bump;
+            changed.address = bump.address +% 1;
+            let shifted = check_arena_bump(in request, in changed);
+            changed = bump;
+            changed.work = bump.work +% 1;
+            let mischarged = check_arena_bump(in request, in changed);
+            changed = bump;
+            changed.next = bump.next -% 1;
+            accept && bump.address == address && bump.next == next
+                && !mischarged && bump.work == next -% cursor
+                && check_arena_bump(in request, in bump)
+                && !wrong_handler && !stale && !shifted && !check_arena_bump(in request, in changed)
+        },
+    }
+}
+
+pub fn main() -> u64 {
+    let last: u64 = 18446744073709551615;
+    if case(5, 11, 4, 3, true, 8, 11)
+        && case(6, 12, 3, 6, true, 6, 12)
+        && case(last, last, 1, 0, true, last, last)
+        && case(0, last, last, last, true, 0, last)
+        && case(1, last, last, 2, false, 0, 0)
+        && case(5, 10, 4, 3, false, 0, 0)
+        && case(1, 8, 0, 1, false, 0, 0)
+        && case(last, last, 2, 0, false, 0, 0)
+        && case(last, last, 1, 1, false, 0, 0)
+    { 0 } else { 1 }
+}
+"#;
+    with_large_stack(|| {
+        let stem = "tail-arena";
+        let component = build(stem, &manifest(stem, &[], &["egraph"]), PROBE).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), 0);
+    });
+}
+
+#[test]
 fn chapter_one_wal_exits_preserve_ownership() {
     with_large_stack(|| {
         let examples = repo().join("examples");
