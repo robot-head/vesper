@@ -17,7 +17,11 @@ _RUNTIME = ["add", "clamp", "nested"]
 _GPU = "crates/vesper-gpu-compute"
 _IGNIS = "crates/vesper-ignis-vulkan"
 _PRESENT = _IGNIS + "/vesper/present"
-_PRESENT_PASS = "Vulkan compute, swapchain and X11 readback matched all 4096 pixels"
+_PRESENT_PASS = [
+    "Vulkan compute, swapchain and X11 readback matched all 4096 pixels",
+    "Vertex and fragment pipeline matched 4096 triangle pixels and X11",
+    "Depth and stencil pipeline matched 4096 colors, depths, stencil values and X11",
+]
 _SCENE = ["reduce", "motion", "depth", "visibility", "cull", "lighting"]
 _LANES = 16
 _BLOCK = 8
@@ -30,7 +34,11 @@ _VULKAN = "vulkan1.1"
 _RUNTIME_VULKAN = "vulkan1.2"
 _LAYER = "VK_LAYER_KHRONOS_validation"
 _LAYER_INSERT = 'Insert instance layer "' + _LAYER + '"'
-_VALIDATION_ERRORS = ["VUID-", "Validation Error", "ERROR / SPEC"]
+_VALIDATION_ERRORS = ["VUID-", "Validation Error", "ERROR / SPEC", "SYNC-HAZARD"]
+_REPLAY_PASS = "PASS two reusable scene slots,"
+_RING_PASS = "PASS all 8 ring sizes,"
+_STREAM_PASS = ["PASS Pulse --scene-stream,", "PASS Pulse --scene-epoll,"]
+_SCENE_PRESENT_PASS = "PASS X11 scene replay,"
 _VALIDATOR = "spirv-val"
 _INVALID_EXIT = 1
 _DIAGNOSTIC = "invalid or unsupported WGSL near "
@@ -318,15 +326,102 @@ def _present(ctx):
     ctx.std.io.stdout.write("PASS generated WSI bindings match wsi.vsys\n")
     cli = _frontend(ctx, root, work, compiler)
     source = ctx.std.fs.read_to_string(root + "/" + _PRESENT + "/triangle.wgsl")
-    shader = _compile(ctx, root, work, cli, source, "triangle")
+    shader = _compile(ctx, root, work, cli, source, "compute_triangle")
     check(ctx, validator, ["--target-env", _VULKAN, shader], root)
+    graphics = []
+    for entry in ["triangle", "depth"]:
+        source = ctx.std.fs.read_to_string(root + "/" + _IGNIS + "/shaders/" + entry + ".wgsl")
+        module = _compile(ctx, root, work, cli, source, entry, layout = _GRAPHICS)
+        check(ctx, validator, ["--target-env", _VULKAN, module], root)
+        graphics.append(module)
     binary = work + "/present"
     build_package(ctx, root, work, compiler, "present", _PRESENT, binary, ["-lvulkan", "-lX11", "-ldl"])
     golden = _IGNIS + "/tests/goldens/present_triangle.pam"
-    output = _vulkan(ctx, root, work, root_path(cwd, ctx.args.driver), ["xvfb-run", "-a", binary, shader, golden], _PRESENT_SECONDS, "Vulkan presentation")
-    if output.strip() != _PRESENT_PASS:
-        fail("Missing successful comparison against " + golden)
+    depth = _IGNIS + "/tests/goldens/depth_stencil.pam"
+    command = ["xvfb-run", "-a", binary, shader, golden] + graphics + [depth]
+    output = _vulkan(ctx, root, work, root_path(cwd, ctx.args.driver), command, _PRESENT_SECONDS, "Vulkan presentation")
+    if output.strip() != "\n".join(_PRESENT_PASS):
+        fail("Missing successful comparison against the triangle or depth/stencil golden")
     return 0
+
+def _scene_test(ctx):
+    if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
+        fail("The standalone scene check needs Linux x86-64")
+    if not ctx.args.driver:
+        fail("Provide --driver with an ICD manifest")
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "vesper-scene-")
+    compiler = package_compiler(ctx, root, work)
+    validator = _validator(ctx)
+    cli = _frontend(ctx, root, work, compiler)
+    layouts = _layouts()
+    for entry in _SCENE + ["fill", "invert"]:
+        if entry in _SCENE:
+            source = _scene(ctx, root, entry)
+            name = "scene_" + entry
+        else:
+            source = ctx.std.fs.read_to_string(root + "/" + _IGNIS + "/shaders/" + entry + ".wgsl")
+            name = entry
+        module = _compile(ctx, root, work, cli, source, name, layout = layouts[name])
+        check(ctx, validator, ["--target-env", _VULKAN, module], root)
+    build_package(ctx, root, work, compiler, "present", _PRESENT, work + "/present", ["-lvulkan", "-lX11", "-ldl"])
+    env = [
+        "VK_LAYER_VALIDATE_SYNC=1",
+        "VESPER_IGNIS_SCENE=" + work,
+        "VESPER_IGNIS_VULKAN_REQUIRE=1",
+        "CARGO_PROFILE_TEST_DEBUG=0",
+    ]
+    cargo = ["cargo", "+1.100.0", "test", "--offline", "-p", "vesper-ignis-vulkan", "--test"]
+    driver = root_path(ctx.std.env.current_dir(), ctx.args.driver)
+    command = env + ["xvfb-run", "-a"] + cargo + [
+        "scene",
+        "--", "--exact", "vesper_scene_matches_ash", "--ignored", "--nocapture",
+    ]
+    output = _vulkan(ctx, root, work, driver, command, _DISPATCH_SECONDS, "Vulkan scene")
+    for marker in ["test vesper_scene_matches_ash ... ok", _REPLAY_PASS, _RING_PASS, _SCENE_PRESENT_PASS] + _STREAM_PASS:
+        if marker not in output:
+            fail("Missing scene oracle comparison: " + marker)
+    require_dma = ctx.std.env.var("VESPER_IGNIS_VULKAN_REQUIRE_DMA_BUF")
+    if require_dma or ctx.std.env.var("VESPER_IGNIS_VULKAN_CHECK_EXPORTS"):
+        if "PASS opaque memory FD," not in output:
+            fail("Missing Vulkan external image comparison")
+        if "PASS DMA-BUF export," not in output and (require_dma or "PASS DMA-BUF refusal matched ash" not in output):
+            fail("Missing Vulkan DMA-BUF comparison")
+    if ctx.std.env.var("VESPER_IGNIS_VULKAN_REQUIRE_SYNC_FD"):
+        if "PASS native SYNC_FD notifications," not in output:
+            fail("Missing Vesper native SYNC_FD notification comparison")
+        sync_checks = _vulkan(ctx, root, work, driver, env + cargo + ["syncfd", "--", "--nocapture"], _DISPATCH_SECONDS, "Vulkan sync fd")
+        if "test native_sync_fds_are_polled_from_pulse ... ok" not in sync_checks:
+            fail("Missing ash native SYNC_FD check")
+    if ctx.args.wayland_display:
+        wayland = env + [
+            "env", "-u", "WAYLAND_SOCKET",
+            "VESPER_IGNIS_VULKAN_REQUIRE_WAYLAND=1",
+            "GDK_BACKEND=wayland",
+            "WAYLAND_DISPLAY=" + ctx.args.wayland_display,
+        ] + cargo + [
+            "wayland",
+            "--", "--exact", "gtk_wayland_viewport", "--nocapture",
+        ]
+        result = _vulkan(ctx, root, work, driver, wayland, _DISPATCH_SECONDS, "Vulkan Wayland")
+        if "test gtk_wayland_viewport ... ok" not in result or "PASS GTK Wayland viewport," not in result:
+            fail("Missing Wayland scene oracle comparison")
+    return 0
+
+scene = task(
+    kind = "test-vulkan-scene",
+    group = ["acceptance"],
+    summary = "Compare all six scene kernels, sampled images, visibility and depth against ash",
+    implementation = _scene_test,
+    args = {
+        "compiler": args.string(description = "Path to the native vesper compiler"),
+        "stage2": args.string(description = "Path to the standalone CLI Wasm built by //:cli_wasm"),
+        "wasmtime": args.string(description = "Path to wasmtime for --stage2 (default: PATH)"),
+        "validator": args.string(description = "Path to spirv-val (default: PATH)"),
+        "driver": args.string(description = "Path to a Vulkan ICD JSON"),
+        "wayland_display": args.string(description = "Optional Wayland socket for the GTK 4 presentation test"),
+    },
+)
 
 wgsl = task(
     kind = "test-wgsl",
@@ -345,7 +440,7 @@ wgsl = task(
 presentation = task(
     kind = "test-vulkan-present",
     group = ["acceptance"],
-    summary = "Regenerate Vulkan WSI bindings and compare an Xvfb swapchain image with the golden",
+    summary = "Regenerate Vulkan WSI bindings and check compute, graphics and depth/stencil on Xvfb",
     implementation = _present,
     args = {
         "compiler": args.string(description = "Path to the native vesper compiler"),
