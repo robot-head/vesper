@@ -9892,6 +9892,9 @@ pub fn main() -> u64 {
         && infix_acceptance(in "fn f() { x ?? y ?? z }", true)
         && infix_acceptance(in "fn f() { x !? y ?? z }", true)
         && infix_acceptance(in "fn f() { x ?? }", false)
+        && infix_acceptance(in "fn f() { x as% Bad +% y }", false)
+        && infix_acceptance(in "fn f() { x as% }", false)
+        && infix_acceptance(in "fn f() { x :> u64 as% u8 +% y }", true)
         && test_binary_grouping() && test_cast_operand()
         && test_binary_children()
         && nested_operator(in "fn f() { x +% y * z }", in "+%", in "*", false)
@@ -9955,7 +9958,9 @@ fn bounded(in src: Slice[u8], surface: bool) -> bool {
 pub fn main() -> u64 {
     let op = "fn f() { if x <= y { a[0] +% g[T](x) } else { (y +% x) } }".as_bytes();
     let nested = "fn f() { match value { Some(x) => outer[Box[T]](x), None => 0 } }".as_bytes();
-    if bounded(in op, false) && bounded(in op, true)
+    let mixed = "fn f() { x[?i] = y :> u64 +% z as% u8; p.count +%= a ?? b ?? c }".as_bytes();
+    if bounded(in mixed, false) && bounded(in mixed, true)
+        && bounded(in op, false) && bounded(in op, true)
         && bounded(in nested, false) && bounded(in nested, true)
     { 42 } else { 0 }
 }

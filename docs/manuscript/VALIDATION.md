@@ -1692,6 +1692,42 @@ chains and malformed operands. Reproduce with
 CLI 237 formatting was unchanged. Lint reported zero denied findings
 and the same 60 warnings by rule, function and message as the baseline.
 
+## Chapter 1 infix assembly, cast recovery and loop termination (#7802)
+
+**Owner review required for all manuscript and evidence changes.**
+`infix_assemble` and `result_fields` follow the generated ordinary,
+wrapping and checked-write branches, including spans, purity and exact
+word arithmetic. `marker_frame` and `surface_assemble` check both
+surface markers at a valid event checkpoint. `cast_total` follows
+the generated cast test, trivia, invalid-target recovery and height
+recording. `core_step` composes one complete iteration, including both
+back edges, for arbitrary callback results and every core parser
+entering the loop at a shared byte-sized precedence floor.
+
+`loop_total` proves termination and a unique result from the loop head.
+The open continuations and fuel-indexed blocks agree for all sufficiently
+large budgets, independent of checkpoint and of the final open
+continuation. The proof uses a decreasing rank based on the remaining
+32-bit height space, assigning zero to a halted parser. It requires a
+core parser with three height levels of headroom above its depth cap,
+and preservation of those two properties by the imported recursive
+expression bodies and error handler. It assumes no cursor progress
+from those imports. Establishing the premises for the complete grammar,
+including the prefix, primary and postfix paths, remains open.
+
+Using the equations regenerated with CLI 248, focused Lean 4.35.0 replay
+checked 32 new claims and the refactored `infix_read_total`, 146 required
+dependencies and 16,346 declarations. There were zero macro markers and
+only `propext`, `Classical.choice` and `Quot.sound`. Reproduce with
+`aspect manuscript test` and
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+
+Both standalone Stage 2 probes passed, including invalid cast targets
+before an operator or closing brace and a mixed expression with checked
+writes, chained casts, wrapping updates and option fallback. The depth
+probe checks budgets 0 through 31 in both profiles. Reproduce with
+`cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering stage2_parser_restores_depth_across_expression_entries`.
+
 ## Chapter 1 grammar certificate decoding (#7802)
 
 **Owner review required for all manuscript and evidence changes.**
