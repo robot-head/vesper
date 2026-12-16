@@ -349,3 +349,34 @@ fn main() -> u64 {
         4,
     );
 }
+
+/// A literal lent through a function value writes an enclosing `inout`
+/// parameter, and a `for` iterable's write is not the loop binding's.
+#[test]
+fn writes_an_inout_parameter_through_an_alias() {
+    runs(
+        r#"fn apply(f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
+fn update(inout s: u64) -> u64 { let a = apply; a(|x: u64| { s = x; x }) }
+fn main() -> u64 {
+    let mut s = 0;
+    let r = update(inout s);
+    wrapping_add(r, s)
+}
+"#,
+        5,
+    );
+}
+
+#[test]
+fn for_iterable_write_is_to_the_outer_name() {
+    runs(
+        r#"fn apply(f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
+fn main() -> u64 {
+    let mut t = 7;
+    apply(|x: u64| { let mut n = 0; for t in 0..(wrapping_add(x, { t = x; 0 })) { n = t; }; n });
+    t
+}
+"#,
+        2,
+    );
+}
