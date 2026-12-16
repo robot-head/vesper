@@ -1063,6 +1063,14 @@ mod port_differential {
             "linear extern mapping M[u8]; fn make() -> ForeignVal[M]; fn release(sink m: M); wire struct A { x: u8 }",
             "A",
         ));
+        // Whitespace classes: Rust's `is_ascii_whitespace` has no vertical tab or NUL.
+        for separator in ["\u{b}", "\u{c}", "\u{0}", "\u{a0}"] {
+            sources.push(with_wires("wire struct A { x: u8 }", "A").replacen(
+                "sys library",
+                &format!("sys{separator}library"),
+                1,
+            ));
+        }
         // Shared nested structs: each level holds two of the one below, so the
         // expansion outgrows the layout budget while every struct is small.
         for levels in [14, 15, 16, 17] {
