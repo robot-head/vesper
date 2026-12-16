@@ -330,3 +330,22 @@ fn main() -> u64 {
         assert!(!out.status.success(), "the checker accepted:\n{source}");
     }
 }
+
+/// A literal lent through a function value writes the caller's name, and a
+/// write in a `let` initializer is to the outer binding it shadows afterwards.
+#[test]
+fn writes_through_an_alias_and_a_shadowing_initializer() {
+    runs(
+        r#"fn apply(f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
+fn main() -> u64 {
+    let mut s = 0;
+    let a = apply;
+    a(|x: u64| { s = x; x });
+    let mut t = 5;
+    apply(|x: u64| { let t = { t = x; x }; t });
+    wrapping_add(s, t)
+}
+"#,
+        4,
+    );
+}
