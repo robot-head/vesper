@@ -1,6 +1,11 @@
-//! The host side of `vesper:run/foreign@0.1.0` ([`wit/run-foreign/run-foreign.wit`]): the
-//! one function through which a `wasm32-wasip2` Vesper component calls the
-//! native libraries a package's `.vsys` files import (#8174, part of #7767).
+//! The host side of `vesper:run/foreign@0.1.0` ([`wit/run-foreign/run-foreign.wit`]):
+//! how a `wasm32-wasip2` Vesper component calls the native libraries a
+//! package's `.vsys` files import (#8174, part of #7767). The interface has two
+//! functions: `exchange` sends one request frame and answers the byte length
+//! of the reply it leaves pending, and `next` reads the pending reply eight
+//! bytes at a time ([`ForeignHost::exchange_pending`], [`ForeignHost::next`]).
+//! Both are scalar-valued, so a component lowers them without returning a
+//! list.
 //!
 //! A WASI guest has its own linear memory, so no native pointer is valid on
 //! both sides. The guest therefore never sees an address: it sends *frames*
@@ -24,7 +29,8 @@
 //! * [`OP_OPEN`]: `name: bytes`, `count: u32`, `dir: bytes` * count. A link
 //!   name the process already links resolves in the process; any other is
 //!   `dlopen`ed from each search directory, then the system path. Reply:
-//!   `library: u32`. On failure, [`STATUS_NOT_FOUND`] and what each attempt
+//!   `library: u32`, `path: bytes` (the file `dlopen`ed, empty for a library
+//!   the process links). On failure, [`STATUS_NOT_FOUND`] and what each attempt
 //!   said.
 //! * [`OP_BIND`]: `library: u32`, `check: u8`, `symbol: bytes`. Reply:
 //!   `symbol: u32`. With `check`, two names that resolve to different
@@ -50,6 +56,8 @@ use std::ptr;
 pub const INTERFACE: &str = "vesper:run/foreign@0.1.0";
 /// The interface's one function.
 pub const EXCHANGE: &str = "exchange";
+/// The interface's other function.
+pub const NEXT: &str = "next";
 /// The protocol revision [`OP_HELLO`] reports.
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -164,11 +172,13 @@ impl Drop for CBuffer {
 /// The native libraries one component has opened.
 pub struct ForeignHost {
     allowed: bool,
-    libraries: Vec<(String, usize)>,
+    libraries: Vec<(String, usize, String)>,
     symbols: Vec<usize>,
     bound: Vec<(Vec<u8>, usize)>,
     issued: HashSet<u64>,
     last_reply: Vec<u8>,
+    pending: Vec<u8>,
+    cursor: usize,
     aside: Option<c_int>,
 }
 
@@ -241,8 +251,29 @@ impl ForeignHost {
             bound: Vec::new(),
             issued: HashSet::new(),
             last_reply: Vec::new(),
+            pending: Vec::new(),
+            cursor: 0,
             aside: None,
         }
+    }
+
+    /// Answers one request frame and leaves the reply pending: its length.
+    pub fn exchange_pending(&mut self, request: &[u8]) -> u32 {
+        self.pending = self.exchange(request);
+        self.cursor = 0;
+        self.pending.len() as u32
+    }
+
+    /// The next eight bytes of the pending reply, little-endian, zero padded
+    /// past its end.
+    pub fn next_word(&mut self) -> u64 {
+        let mut word = [0u8; 8];
+        let end = (self.cursor + word.len()).min(self.pending.len());
+        if self.cursor < end {
+            word[..end - self.cursor].copy_from_slice(&self.pending[self.cursor..end]);
+        }
+        self.cursor = end.max(self.cursor);
+        u64::from_le_bytes(word)
     }
 
     /// Answers one request frame.
@@ -304,30 +335,37 @@ impl ForeignHost {
         if !reader.finished() {
             return None;
         }
-        let handle = if PROCESS_LIBRARIES.contains(&name) {
-            libc::RTLD_DEFAULT as usize
-        } else if let Some((_, handle)) = self.libraries.iter().find(|(known, _)| known == name) {
-            *handle
+        if let Some(index) = self
+            .libraries
+            .iter()
+            .position(|(known, _, _)| known == name)
+        {
+            return Some(self.opened(index));
+        }
+        let (handle, path) = if PROCESS_LIBRARIES.contains(&name) {
+            (libc::RTLD_DEFAULT as usize, String::new())
         } else {
             match open_library(name, &dirs) {
-                Ok(handle) => handle,
+                Ok(opened) => opened,
                 Err(tried) => return Some(failure(STATUS_NOT_FOUND, &tried)),
             }
         };
-        if !self.libraries.iter().any(|(known, _)| known == name) {
-            self.libraries.push((name.to_owned(), handle));
-        }
-        let index = self.libraries.iter().position(|(known, _)| known == name)?;
+        self.libraries.push((name.to_owned(), handle, path));
+        Some(self.opened(self.libraries.len() - 1))
+    }
+
+    fn opened(&self, index: usize) -> Vec<u8> {
         let mut out = success();
         out.extend_from_slice(&(index as u32).to_le_bytes());
-        Some(out)
+        put_bytes(&mut out, self.libraries[index].2.as_bytes());
+        out
     }
 
     fn bind(&mut self, reader: &mut Reader) -> Option<Vec<u8>> {
         let library = reader.u32()? as usize;
         let check = reader.u8()? != 0;
         let symbol = reader.bytes(MAX_NAME_BYTES)?;
-        let Some(&(_, handle)) = self.libraries.get(library) else {
+        let Some(&(_, handle, _)) = self.libraries.get(library) else {
             return Some(failure(
                 STATUS_UNKNOWN_HANDLE,
                 "run: unknown foreign library",
@@ -475,9 +513,8 @@ impl ForeignHost {
         for index in written {
             out.extend_from_slice(&(index as u32).to_le_bytes());
             // SAFETY: the buffer holds `data.len()` bytes.
-            let bytes = unsafe {
-                std::slice::from_raw_parts(buffers[index].address, specs[index].1.len())
-            };
+            let bytes =
+                unsafe { std::slice::from_raw_parts(buffers[index].address, specs[index].1.len()) };
             put_bytes(&mut out, bytes);
         }
         match result {
@@ -535,7 +572,7 @@ impl Drop for ForeignHost {
 
 /// `dlopen`s `lib<name>` from each directory, then from the system's path:
 /// the handle, or what each attempt said.
-fn open_library(name: &str, dirs: &[&str]) -> Result<usize, String> {
+fn open_library(name: &str, dirs: &[&str]) -> Result<(usize, String), String> {
     let file = format!("{LIBRARY_PREFIX}{name}{LIBRARY_SUFFIX}");
     let mut candidates: Vec<String> = dirs.iter().map(|dir| format!("{dir}/{file}")).collect();
     candidates.push(file);
@@ -547,7 +584,7 @@ fn open_library(name: &str, dirs: &[&str]) -> Result<usize, String> {
         // SAFETY: `path` is NUL-terminated.
         let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
         if !handle.is_null() {
-            return Ok(handle as usize);
+            return Ok((handle as usize, candidate));
         }
         // SAFETY: `dlerror` returns this thread's message or null.
         let reason = unsafe {
@@ -594,7 +631,7 @@ fn string_pointers(base: u64, data: &[u8]) -> Option<Vec<u8>> {
 /// # Safety
 /// `address` is null, misaligned, or the start of a terminated array.
 unsafe fn wide_string(address: u64) -> Option<Vec<u8>> {
-    if address == 0 || address % UTF16_UNIT_BYTES as u64 != 0 {
+    if address == 0 || !address.is_multiple_of(UTF16_UNIT_BYTES as u64) {
         return None;
     }
     let mut text = Vec::new();
@@ -726,6 +763,21 @@ mod tests {
         }
         frame.push(result);
         frame
+    }
+
+    #[test]
+    fn a_reply_is_read_eight_bytes_at_a_time() {
+        let mut host = ForeignHost::new(false);
+        let length = host.exchange_pending(&request(OP_HELLO));
+        assert_eq!(length, 9);
+        let mut bytes = Vec::new();
+        for _ in 0..2 {
+            bytes.extend_from_slice(&host.next_word().to_le_bytes());
+        }
+        assert_eq!(&bytes[..4], &STATUS_OK.to_le_bytes());
+        assert_eq!(&bytes[4..8], &PROTOCOL_VERSION.to_le_bytes());
+        assert_eq!(bytes[8], 0);
+        assert_eq!(host.next_word(), 0);
     }
 
     #[test]
@@ -880,7 +932,10 @@ mod tests {
         let reply = host.exchange(&frame);
         assert_eq!(status(&reply), STATUS_NOT_FOUND);
         let tried = message(&reply);
-        assert!(tried.starts_with("/nonexistent-dir/libvesper_no_such_library"), "{tried}");
+        assert!(
+            tried.starts_with("/nonexistent-dir/libvesper_no_such_library"),
+            "{tried}"
+        );
         assert!(tried.contains("; libvesper_no_such_library"), "{tried}");
     }
 

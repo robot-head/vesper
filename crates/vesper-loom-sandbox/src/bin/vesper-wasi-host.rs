@@ -7,16 +7,16 @@
 //! (wit/run-foreign/run-foreign.wit) on top of WASI 0.2. The interface is a denial unless
 //! the command line says `--allow-native-libraries`.
 use std::{env, ffi::OsString, path::PathBuf, process};
-use vesper_loom_sandbox::foreign::{EXCHANGE, ForeignHost, INTERFACE};
+use vesper_loom_sandbox::foreign::{EXCHANGE, ForeignHost, INTERFACE, NEXT};
 use wasmtime::{
     Config, Engine, Store,
     component::{Component, Linker, ResourceTable},
 };
-use wasmtime_wasi::{FsPerms, I32Exit, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wasi::p2::bindings::sync::Command;
+use wasmtime_wasi::{FsPerms, I32Exit, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 const VERSION: &str = concat!("vesper-wasi-host ", env!("CARGO_PKG_VERSION"));
-const USAGE: &str = "usage: vesper-wasi-host run [--dir HOST::GUEST]... [--env KEY=VALUE]... [--argv0 NAME] [--allow-precompiled] [--allow-native-libraries] COMPONENT [ARGUMENT]...\n       vesper-wasi-host compile COMPONENT -o OUTPUT\n       vesper-wasi-host --version";
+const USAGE: &str = "usage: vesper-wasi-host run [--dir HOST::GUEST]... [--env KEY=VALUE]... [--argv0 NAME] [--allow-precompiled] [--allow-native-libraries] [--stub-receipt-kernel] COMPONENT [ARGUMENT]...\n       vesper-wasi-host compile COMPONENT -o OUTPUT\n       vesper-wasi-host --version";
 /// Separates a directory's host path from its guest path.
 const DIR_SEPARATOR: &str = "::";
 /// What `wasmtime` exits with after a trap on Unix (128 + SIGABRT).
@@ -24,6 +24,8 @@ const TRAP_EXIT: i32 = 134;
 /// What it exits with for any other failure.
 const FAILURE_EXIT: i32 = 1;
 const USAGE_EXIT: i32 = 2;
+/// The receipt kernel interface `--stub-receipt-kernel` answers.
+const RECEIPT_INTERFACE: &str = "vesper:certificate/kernel@0.1.0";
 
 struct Host {
     ctx: WasiCtx,
@@ -96,6 +98,7 @@ fn run_component(mut args: impl Iterator<Item = OsString>) -> Result<i32, String
     wasi.inherit_stdin().inherit_stdout().inherit_stderr();
     let mut precompiled = false;
     let mut allowed = false;
+    let mut stub_kernel = false;
     let mut argv0 = None;
     let component = loop {
         let arg = args.next().ok_or(USAGE)?;
@@ -115,6 +118,9 @@ fn run_component(mut args: impl Iterator<Item = OsString>) -> Result<i32, String
             "--argv0" => argv0 = Some(utf8(args.next().ok_or("--argv0 requires a value")?)?),
             "--allow-precompiled" => precompiled = true,
             "--allow-native-libraries" => allowed = true,
+            // A CLI built without its plugged receipt checker still imports
+            // the kernel; this stub rejects every receipt.
+            "--stub-receipt-kernel" => stub_kernel = true,
             other if other.starts_with('-') => return Err(format!("unknown option {other}")),
             _ => break PathBuf::from(arg),
         }
@@ -135,17 +141,38 @@ fn run_component(mut args: impl Iterator<Item = OsString>) -> Result<i32, String
     .map_err(|error| format!("{error:#}"))?;
     let mut linker = Linker::<Host>::new(&engine);
     wasmtime_wasi::p2::add_to_linker_sync(&mut linker).map_err(|error| format!("{error:#}"))?;
-    linker
+    let mut foreign = linker
         .instance(INTERFACE)
-        .and_then(|mut instance| {
-            instance.func_wrap(
-                EXCHANGE,
-                |mut store: wasmtime::StoreContextMut<'_, Host>, (request,): (Vec<u8>,)| {
-                    Ok((store.data_mut().foreign.exchange(&request),))
-                },
-            )
-        })
         .map_err(|error| format!("{error:#}"))?;
+    foreign
+        .func_wrap(
+            EXCHANGE,
+            |mut store: wasmtime::StoreContextMut<'_, Host>, (request,): (Vec<u8>,)| {
+                Ok((store.data_mut().foreign.exchange_pending(&request),))
+            },
+        )
+        .map_err(|error| format!("{error:#}"))?;
+    foreign
+        .func_wrap(
+            NEXT,
+            |mut store: wasmtime::StoreContextMut<'_, Host>, (): ()| {
+                Ok((store.data_mut().foreign.next_word(),))
+            },
+        )
+        .map_err(|error| format!("{error:#}"))?;
+    if stub_kernel {
+        linker
+            .instance(RECEIPT_INTERFACE)
+            .and_then(|mut instance| {
+                instance.func_wrap(
+                    "check",
+                    |_: wasmtime::StoreContextMut<'_, Host>, _: (Vec<u8>, Vec<u8>, Vec<u8>)| {
+                        Ok((false,))
+                    },
+                )
+            })
+            .map_err(|error| format!("{error:#}"))?;
+    }
     let mut store = Store::new(
         &engine,
         Host {
