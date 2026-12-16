@@ -172,3 +172,15 @@ fn a_refined_ghost_binding_still_owes_its_predicate() {
     );
     assert!(!vesper("check", &source).status.success());
 }
+
+#[test]
+fn a_refined_local_inside_a_ghost_block_still_owes_its_predicate() {
+    let source = format!(
+        "{STAGE}fn main() -> u64 {{
+    ghost {{ let x: {{ v: u64 | v <= 32 }} = 33; }};
+    0
+}}
+"
+    );
+    assert!(!vesper("check", &source).status.success());
+}
