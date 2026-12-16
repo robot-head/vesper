@@ -216,3 +216,20 @@ fn main() -> bool {
 ";
     assert!(!vesper("check", source).status.success());
 }
+
+#[test]
+fn a_ghost_return_cannot_skip_the_runtime_writes_of_its_function() {
+    let source = "struct Stats { n: u64 }
+fn stage(inout stats: Stats) -> ghost u64 {
+    ghost { return 0; };
+    stats.n = 7;
+    0
+}
+fn main() -> u64 {
+    let mut s = Stats { n: 1 };
+    stage(inout s);
+    s.n
+}
+";
+    assert!(!vesper("check", source).status.success());
+}
