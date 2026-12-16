@@ -315,6 +315,7 @@ fn local_destinations_beside_contract_calls() {
     // The destination holds whatever `fill` wrote, which the contract of
     // `bump` does not admit.
     reject(&DESTINATION.replace("bump(3)", "bump(s)"));
+}
 
 const NON_ZERO: &str = "fn pick(x: u64) -> Option[{ v: u64 | v != 0 }] {
         if x == 0 { return None; }
