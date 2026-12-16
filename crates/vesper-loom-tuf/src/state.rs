@@ -231,16 +231,64 @@ impl CheckpointStore {
                 }
             })
             .unwrap_or_else(|| Err(error("temporary file collision limit exceeded")))?;
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(error)?;
-        fs::rename(&temporary.0, self.directory.join(STATE)).map_err(error)?;
-        File::open(&self.directory)
-            .and_then(|f| f.sync_all())
-            .map_err(error)?;
+        let destination = self.directory.join(STATE);
+        if cfg!(feature = "vesper-checkpoint-store") {
+            publish_vesper(&file, bytes, &temporary.0, &destination, &self.directory)?;
+        } else {
+            publish_rust(
+                &mut file,
+                bytes,
+                &temporary.0,
+                &destination,
+                &self.directory,
+            )?;
+        }
         self.fresh = false;
         self.usable = true;
         Ok(())
+    }
+}
+
+fn publish_rust(
+    file: &mut File,
+    bytes: &[u8],
+    staging: &Path,
+    destination: &Path,
+    directory: &Path,
+) -> Result<(), TufError> {
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(error)?;
+    fs::rename(staging, destination).map_err(error)?;
+    File::open(directory)
+        .and_then(|f| f.sync_all())
+        .map_err(error)
+}
+
+fn publish_vesper(
+    file: &File,
+    bytes: &[u8],
+    staging: &Path,
+    destination: &Path,
+    directory: &Path,
+) -> Result<(), TufError> {
+    use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
+    // @vesper-std/fs packs the OS error number into the upper half.
+    const ERRNO_SHIFT: u32 = u32::BITS;
+    const WRITE_ZERO: u64 = 10;
+    let word = crate::binding::tuf_publish_checkpoint(
+        file.as_raw_fd(),
+        bytes,
+        staging.as_os_str().as_bytes(),
+        destination.as_os_str().as_bytes(),
+        directory.as_os_str().as_bytes(),
+    );
+    match word {
+        0 => Ok(()),
+        WRITE_ZERO => Err(error("failed to write whole buffer")),
+        _ => Err(error(std::io::Error::from_raw_os_error(
+            (word >> ERRNO_SHIFT) as i32,
+        ))),
     }
 }
 
@@ -322,6 +370,120 @@ mod tests {
         let link = parent.path().join("link");
         symlink(&path, &link).unwrap();
         assert!(CheckpointStore::open(link).is_err());
+    }
+
+    fn publication_case(
+        vesper: bool,
+        failure: Option<&str>,
+        data: &[u8],
+    ) -> (Result<(), String>, Vec<u8>, bool) {
+        use std::os::unix::ffi::OsStrExt;
+        let parent = tempfile::tempdir().unwrap();
+        let directory = parent
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"store-\xff"));
+        fs::create_dir(&directory).unwrap();
+        let staging = directory.join("new");
+        let destination = directory.join(STATE);
+        fs::write(&destination, b"previous").unwrap();
+        let mut file = open_private(&staging, true).unwrap();
+        let mut peer = None;
+        if failure == Some("write") {
+            file = File::open(&staging).unwrap();
+        } else if failure == Some("sync") {
+            // The socket accepts a write but cannot sync to storage.
+            let (sender, receiver) = std::os::unix::net::UnixStream::pair().unwrap();
+            peer = Some(receiver);
+            file = File::from(std::os::fd::OwnedFd::from(sender));
+        }
+        let source = if failure == Some("rename") {
+            directory.join("missing")
+        } else {
+            staging.clone()
+        };
+        let sync = if failure == Some("directory") {
+            directory.join("missing")
+        } else {
+            directory
+        };
+        let result = if vesper {
+            publish_vesper(&file, data, &source, &destination, &sync)
+        } else {
+            publish_rust(&mut file, data, &source, &destination, &sync)
+        };
+        if let Some(mut reader) = peer {
+            drop(file);
+            let mut written = Vec::new();
+            reader.read_to_end(&mut written).unwrap();
+            assert_eq!(written, data);
+        }
+        (
+            result.map_err(|e| e.to_string()),
+            fs::read(destination).unwrap(),
+            staging.exists(),
+        )
+    }
+
+    #[test]
+    fn publication_matches_files_and_errors_at_each_boundary() {
+        for size in [0, 1, 4096, 65537] {
+            let bytes = vec![0xa5; size];
+            let actual = publication_case(true, None, &bytes);
+            assert_eq!(actual, publication_case(false, None, &bytes));
+            assert_eq!(actual, (Ok(()), bytes, false));
+        }
+        for stage in ["write", "sync", "rename", "directory"] {
+            let actual = publication_case(true, Some(stage), b"new");
+            assert_eq!(
+                actual,
+                publication_case(false, Some(stage), b"new"),
+                "{stage}"
+            );
+            assert!(actual.0.is_err());
+            assert_eq!(actual.2, stage != "directory");
+            assert_eq!(
+                actual.1,
+                if stage == "directory" {
+                    b"new".as_slice()
+                } else {
+                    b"previous"
+                }
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "filesystem timing"]
+    fn abba_checkpoint_publication() {
+        const EPOCHS: usize = 15;
+        const CHECKPOINT_BYTES: usize = 4096;
+        let parent = tempfile::tempdir().unwrap();
+        let directory = parent.path();
+        let staging = directory.join("staging");
+        let destination = directory.join(STATE);
+        let data = vec![0xab; CHECKPOINT_BYTES];
+        let measure = |vesper| {
+            let mut file = open_private(&staging, true).unwrap();
+            let started = std::time::Instant::now();
+            if vesper {
+                publish_vesper(&file, &data, &staging, &destination, directory).unwrap();
+            } else {
+                publish_rust(&mut file, &data, &staging, &destination, directory).unwrap();
+            }
+            let elapsed = started.elapsed().as_secs_f64();
+            assert_eq!(fs::read(&destination).unwrap(), data);
+            elapsed
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a, b, c, d) = (measure(true), measure(false), measure(false), measure(true));
+            ratios.push((a + d) / (b + c));
+        }
+        ratios.sort_by(f64::total_cmp);
+        eprintln!(
+            "checkpoint publication Vesper/Rust {:.3}x",
+            ratios[EPOCHS / 2]
+        );
     }
 
     #[test]
