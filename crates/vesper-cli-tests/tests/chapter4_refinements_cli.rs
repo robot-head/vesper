@@ -632,6 +632,9 @@ fn only_functions_that_can_write_a_refined_field_are_stepped() {
         "fn w(inout o: Option[NonZeroU64]) {
             match inout o { Some(NonZeroU64 { value: v }) => { v = 0; }, None => {} }
         }",
+        "fn w(inout o: Option[NonZeroU64]) {
+            match inout o { Some(n) => { match inout n.value { v => { v = 0; } } }, None => {} }
+        }",
     ] {
         declines(&format!(
             "{NONZERO} {UNMODELLED} {writer} fn main() -> u64 {{ 1 }}"
