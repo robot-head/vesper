@@ -185,3 +185,38 @@ fn subset_aliases_check_like_inline_subsets() {
     accept(bump);
     reject(&bump.replace("x = x +% 1;", "x = 1;"));
 }
+
+#[test]
+fn where_predicates_keep_their_parameter_names_under_a_subset_binder() {
+    // The first parameter's binder is also the second parameter's name: the
+    // predicate must still constrain the parameter, not the binder.
+    let source = |call: &str| {
+        format!(
+            "fn f(x: {{ y: u8 | y < 10 }}, y: u8) -> u8 where y < 5 {{ x }}
+            fn main() -> u8 {{ {call} }}"
+        )
+    };
+    accept(&source("f(1, 3)"));
+    reject(&source("f(1, 100)"));
+}
+
+#[test]
+fn where_predicates_extend_refined_aliases_without_changing_them() {
+    let source = |call: &str| {
+        format!(
+            "type Small = {{ v: u8 | v < 10 }};
+            fn f(x: Small) -> u8 where x > 0 {{ x }}
+            fn g(y: Small) -> u8 {{ y }}
+            fn main() -> u8 {{ {call} }}"
+        )
+    };
+    accept(&source("f(1)"));
+    reject(&source("f(0)"));
+    // The alias itself still admits zero.
+    accept(&source("g(0)"));
+}
+
+#[test]
+fn suffixed_range_bounds_are_not_silently_retyped() {
+    reject("fn f(x: u8 is 1u16..=9u16) -> u8 { x } fn main() -> u8 { f(3) }");
+}

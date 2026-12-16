@@ -26,6 +26,7 @@ use @vesper/ast::generators::{INFERRED_TYPE};
 use @vesper/check-data::types::{TyPass};
 use @vesper/check-data::util::{n32};
 use @vesper-std/arena::{idx_from_raw};
+use self::source_proof::{resolve};
 
 // The binder of the predicate a range or `where` clause introduces.
 const RANGE_BINDER: Str = "$range";
@@ -38,6 +39,8 @@ const AT_LEAST_OPERATOR: Str = ">=";
 const AT_MOST_OPERATOR: Str = "<=";
 // A subset refinement's arguments: base type, binder, predicate.
 const SUBSET_ARGS: u64 = 3;
+const BINDER_ARG: u64 = 1;
+const PREDICATE_ARG: u64 = 2;
 // A literal pattern (`PatNode::kind`).
 const PAT_LITERAL: u8 = 3;
 
@@ -174,7 +177,9 @@ fn limit_literal(in w: Ast, name: u32) -> Option[Lit] {
 // primitive limit path.
 fn bound_expression(inout w: Ast, bound: PatNode) -> Option[u32] {
     if bound.kind == PAT_LITERAL {
-        if lit_at(in w, bound.a).kind != LIT_INT {
+        // A suffixed bound (`1u16`) names a type of its own that the subset's
+        // predicate would drop, so only a bare literal is rewritten.
+        if lit_at(in w, bound.a).kind != LIT_INT || bound.b != none() {
             return Option::None;
         }
         return Option::Some(expression(
@@ -262,21 +267,18 @@ fn where_predicate(in w: Ast, bound: BoundNode) -> Option[u32] {
     Option::Some(node.a)
 }
 
-// The first parameter a `where` predicate can attach to: one passed by value
-// or `inout`, whose precondition type is a node of its own.
-fn host_parameter(in w: Ast, f: FnNode) -> Option[ParamNode] {
+// Whether some parameter of `f` carries `name`.
+fn names_parameter(in w: Ast, f: FnNode, name: u32) -> bool {
     for i in 0..list_len(in w, f.params) {
         if let Option::Some(pm) = w.params
             .get(idx_from_raw[ParamNode](list_at(in w, f.params, i)))
         {
-            if (pm.pass == TyPass::In || pm.pass == TyPass::Inout)
-                && type_at(in w, pm.ty).kind != INFERRED_TYPE
-            {
-                return Option::Some(pm);
+            if pm.name == name {
+                return true;
             }
         }
     }
-    Option::None
+    false
 }
 
 // The type a parameter's precondition reads: the `before` of `before ~> after`.
@@ -289,20 +291,62 @@ fn precondition_type(in w: Ast, ty: u32) -> u32 {
     }
 }
 
-// Conjoins `predicate` to the precondition of `host`.
+// The first parameter a `where` predicate can attach to: one passed by value
+// or `inout`, whose precondition type is a node of its own. A precondition
+// that is already a subset hosts the predicate under its own binder, so a
+// binder that spells another parameter would capture that name: such a
+// parameter is skipped.
+fn host_parameter(in w: Ast, f: FnNode) -> Option[ParamNode] {
+    for i in 0..list_len(in w, f.params) {
+        if let Option::Some(pm) = w.params
+            .get(idx_from_raw[ParamNode](list_at(in w, f.params, i)))
+        {
+            if (pm.pass == TyPass::In || pm.pass == TyPass::Inout)
+                && type_at(in w, pm.ty).kind != INFERRED_TYPE
+            {
+                let resolved = resolve(in w, precondition_type(in w, pm.ty));
+                if is_subset(in w, resolved) {
+                    let binder = type_name(
+                        in w,
+                        list_at(in w, type_at(in w, resolved).b, BINDER_ARG)
+                    );
+                    if names_parameter(in w, f, binder) {
+                        continue;
+                    }
+                }
+                return Option::Some(pm);
+            }
+        }
+    }
+    Option::None
+}
+
+// Conjoins `predicate` to the precondition of `host`. The node of the
+// precondition is rewritten in place: a refined alias is copied first, so the
+// alias and its other uses keep their own predicate.
 fn attach(inout w: Ast, host: ParamNode, predicate: u32, start: u32, end: u32) {
     let target = precondition_type(in w, host.ty);
-    if is_subset(in w, target) {
-        let args = type_at(in w, target).b;
-        let existing = type_at(in w, list_at(in w, args, 2));
+    let resolved = resolve(in w, target);
+    if is_subset(in w, resolved) {
+        let args = type_at(in w, resolved).b;
+        let existing = type_at(in w, list_at(in w, args, PREDICATE_ARG));
         let conjoined = binary(inout w, in AND_OPERATOR, start, end, existing.a, predicate);
         let wrapped = type_node(inout w, TYPE_PART_I_EXPR, conjoined, 0);
-        let first = match w.lists.get(idx_from_raw[ListRef](args)) {
-            Option::Some(r) => widen_u64(r.first),
-            Option::None => return,
-        };
-        w.pool.try_set(first +% 2, wrapped);
+        let fresh = list_of_three(
+            inout w,
+            list_at(in w, args, 0),
+            list_at(in w, args, BINDER_ARG),
+            wrapped
+        );
+        let name = w.names.intern(in SUBSET_REFINEMENT_TYPE_NAME).id();
+        w.types.set(
+            idx_from_raw[TypeNode](target),
+            TypeNode { kind: TYPE_NAMED, a: name, b: fresh, c: 0, d: 0 }
+        );
         return;
+    }
+    if resolved != target {
+        w.types.set(idx_from_raw[TypeNode](target), type_at(in w, resolved));
     }
     let wrapped = type_node(inout w, TYPE_PART_I_EXPR, predicate, 0);
     let binder = w.names.intern(in WHERE_BINDER).id();
