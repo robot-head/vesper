@@ -345,7 +345,7 @@ a package that depends on `@vesper-std/core` carries the declaration too.
 
 ### Values behind the boundary (#8148)
 
-Three more values give the boundary something to reach through.
+More values give the boundary something to reach through.
 
 - `Result[T, E]` of two scalars is a three-element product: whether it is `Ok`,
   the `Ok` payload, the `Err` payload. The side not held keeps a placeholder
@@ -371,8 +371,16 @@ Three more values give the boundary something to reach through.
   box. That program is undecided, and the box is unpacked freely once a
   boundary has contended the cell.
 
-Not covered: enums other than `Option` and `Result`, pointer fields, linear
-payloads, a payload type that carries a refinement and `into_inner`.
+- A user enum with two variants, each a unit or holding one unrefined scalar,
+  is a product of its tag and one slot for each variant that has a payload.
+  The variant not held keeps a placeholder a written type settles to a fresh
+  value. `Variant(e)` and a unit variant build one, and a `match` with one arm
+  for each variant runs the arm whose tag holds, binding the payload. A third
+  variant, a generic enum, a named-field variant and an enum payload that is
+  itself an enum are not modelled and the program is undecided.
+
+Not covered: pointer fields, linear payloads, a payload type that carries a
+refinement and `into_inner`.
 
 ## Self-hosted diagnostics
 
