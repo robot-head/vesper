@@ -251,3 +251,82 @@ fn main() -> u64 {
         "E0313",
     );
 }
+
+/// A write that precedes a same-spelled local is still a write to the
+/// caller's name: only the local's own scope is excluded.
+#[test]
+fn write_before_a_shadowing_local_still_writes() {
+    runs(
+        r#"fn apply(f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
+fn main() -> u64 {
+    let mut s = 0;
+    apply(|x: u64| { s = x; let s = 0; wrapping_add(s, x) });
+    s
+}
+"#,
+        2,
+    );
+}
+
+/// An `inout` parameter is written by a closure lent to a method.
+#[test]
+fn writes_an_inout_parameter_from_a_method_callback() {
+    runs(
+        r#"struct Tab { vals: ChunkSeq[u64] }
+impl Tab {
+    pub fn each(in self, f: fn(in u64) -> u64) -> u64 {
+        let mut acc = 0;
+        for i in 0..self.vals.len() {
+            match self.vals.try_get(i) {
+                Option::Some(v) => { acc = wrapping_add(acc, f(in v)); },
+                Option::None => {},
+            }
+        }
+        acc
+    }
+}
+fn sum(in t: Tab, inout total: u64) -> u64 {
+    t.each(|in v: u64| { total = wrapping_add(total, v); v })
+}
+fn main() -> u64 {
+    let mut t = Tab { vals: ChunkSeq::new[u64]() };
+    t.vals.push(3);
+    t.vals.push(4);
+    let mut total = 0;
+    let r = sum(t, inout total);
+    wrapping_add(r, total)
+}
+"#,
+        14,
+    );
+}
+
+/// A closure that writes a name cannot be lent next to another argument
+/// that borrows the same name.
+#[test]
+fn writer_beside_a_shared_argument_is_not_certified() {
+    for source in [
+        r#"struct S { n: u64 }
+fn use_both(f: fn(u64) -> u64, in s: S) -> u64 { wrapping_add(f(1), s.n) }
+fn main() -> u64 {
+    let mut s = S { n: 0 };
+    use_both(|x: u64| { s.n = x; x }, in s)
+}
+"#,
+        r#"struct S { v: ChunkSeq[u64] }
+fn use_both(f: fn(u64) -> u64, in s: S) -> u64 { wrapping_add(f(1), s.v.len()) }
+fn main() -> u64 {
+    let mut s = S { v: ChunkSeq::new[u64]() };
+    use_both(|x: u64| { s.v.push(x); x }, in s)
+}
+"#,
+    ] {
+        let temp = Temp::new(source);
+        let out = support::vesper()
+            .arg("check")
+            .arg(temp.source())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "the checker accepted:\n{source}");
+    }
+}
