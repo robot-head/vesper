@@ -2119,6 +2119,8 @@ pub struct Body {
     tmc_cursor: u32,
     tmc_header: u32,
     tmc_params: ChunkSeq[u32],
+    // The local of each parameter: the loop redefines its home slot too.
+    tmc_locals: ChunkSeq[u64],
     tmc_args: ChunkSeq[u32],
     tmc_hole: u32,
     tmc_done: bool,
@@ -9522,13 +9524,15 @@ impl Body {
         if self.tmc_header == invalid()
             || self.tmc_hole == invalid()
             || self.tmc_args.len() != self.tmc_params.len()
+            || self.tmc_locals.len() != self.tmc_params.len()
         {
             return false;
         }
         def_var(inout b, Var { id: self.tmc_cursor }, Value { id: self.tmc_hole });
         for k in 0..self.tmc_params.len() {
-            let var = Var { id: at32(in self.tmc_params, k) };
-            def_var(inout b, var, Value { id: at32(in self.tmc_args, k) });
+            // On the unoptimized path a parameter is read from its home
+            // slot, so the slot is stored as well as the variable.
+            self.def_local(inout b, at64(in self.tmc_locals, k), Value { id: at32(in self.tmc_args, k) });
         }
         let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
         ins_jump(inout b, Block { id: self.tmc_header }, in none.as_slice());
@@ -11703,6 +11707,7 @@ fn emit_body_words_why_divs_session(
         tmc_cursor: invalid(),
         tmc_header: invalid(),
         tmc_params: ChunkSeq::new[u32](),
+        tmc_locals: ChunkSeq::new[u64](),
         tmc_args: ChunkSeq::new[u32](),
         tmc_hole: invalid(),
         tmc_done: false,
@@ -11815,7 +11820,21 @@ fn emit_body_words_why_divs_session(
         def_var(inout b, cursor, Value { id: sret });
         s.tmc_cursor = cursor.id;
         for p in 0..np {
-            s.tmc_params.push(wrapping_u32(w.arg(wrapping_add(wrapping_add(ARG_PARAMS, 1), p))));
+            let var = wrapping_u32(w.arg(wrapping_add(wrapping_add(ARG_PARAMS, 1), p)));
+            s.tmc_params.push(var);
+            // The parameter's local: the one whose variable is the parameter.
+            let mut local = s.locals.len();
+            for k in 0..s.locals.len() {
+                if var_at(in s.locals, k).id == var {
+                    local = k;
+                    break;
+                }
+            }
+            if local == s.locals.len() {
+                why = DECLINE_TMC;
+                return DECLINED;
+            }
+            s.tmc_locals.push(local);
         }
     }
     if !s.graph_rest(inout b, inout m, inout w, nb) {
