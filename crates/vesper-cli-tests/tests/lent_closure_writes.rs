@@ -380,3 +380,18 @@ fn main() -> u64 {
         2,
     );
 }
+
+/// `a.set(i, v)` of a captured fixed array is a write to the array.
+#[test]
+fn writes_a_fixed_array_with_set() {
+    runs(
+        r#"fn apply(f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
+fn main() -> u64 {
+    let mut a: [u64; 2] = [0, 0];
+    apply(|x: u64| { a.set(0, x); x });
+    a[0]
+}
+"#,
+        2,
+    );
+}
