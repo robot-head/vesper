@@ -91,6 +91,12 @@ fn reject(source: &str) {
     );
 }
 
+/// The program is not accepted: rejected, or outside what the walk follows.
+fn not_accepted(source: &str) {
+    let (ok, _) = Source::new(source).codes();
+    assert!(!ok, "{source}");
+}
+
 /// The checker answers neither way: the shape is outside the walk.
 fn declines(source: &str) {
     let out = support::vesper()
@@ -301,4 +307,75 @@ fn explicit_arguments_may_be_sums() {
     at_two(inout s);",
     ));
     reject(&program("    bump[@7, @(0 + 1)](inout s);"));
+}
+
+const JOINS: &str = "struct Stats[@slot: u32, @n: u32] { pkts: u64 }
+fn bump[@slot: u32, @n: u32](inout s: Stats[@slot, @n] ~> Stats[@slot, @(n + 1)]) {
+    s.pkts = s.pkts +% 1;
+}
+fn keep[@slot: u32, @n: u32](inout s: Stats[@slot, @n]) { s.pkts = s.pkts +% 100; }
+fn at_one(inout s: Stats[@7, @1]) { s.pkts = s.pkts +% 10; }
+fn at_two(inout s: Stats[@7, @2]) { s.pkts = s.pkts +% 10; }
+";
+
+fn joined(body: &str) -> String {
+    format!(
+        "{JOINS}fn main() -> u64 {{\n    let mut s: Stats[@7, @0] = Stats {{ pkts: 0 }};\n    let c: u64 = 1;\n{body}\n    s.pkts\n}}\n"
+    )
+}
+
+#[test]
+fn branches_and_loops_join_when_the_states_agree() {
+    // Both arms advance once.
+    let both = joined(
+        "    if c == 1 {
+        bump(inout s);
+    } else {
+        bump(inout s);
+    }
+    at_one(inout s);",
+    );
+    accept(&both);
+    runs_to(&both, "11");
+    // A branch that leaves the state alone.
+    accept(&joined(
+        "    bump(inout s);
+    if c == 1 {
+        keep(inout s);
+    }
+    at_one(inout s);",
+    ));
+    // A loop body that ends where it began.
+    accept(&joined(
+        "    for i in 0..3 {
+        keep(inout s);
+    }
+    bump(inout s);
+    at_one(inout s);",
+    ));
+}
+
+#[test]
+fn a_join_of_different_states_is_not_accepted() {
+    // Only one arm advances, so the state after is unknown.
+    not_accepted(&joined(
+        "    if c == 1 {
+        bump(inout s);
+    }
+    at_one(inout s);",
+    ));
+    not_accepted(&joined(
+        "    if c == 1 {
+        bump(inout s);
+    } else {
+        bump(inout s);
+    }
+    at_two(inout s);",
+    ));
+    // Each pass of the loop would find a different state.
+    not_accepted(&joined(
+        "    for i in 0..3 {
+        bump(inout s);
+    }",
+    ));
 }

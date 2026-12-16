@@ -24,9 +24,10 @@
 // becomes the literal `@0` and each `~>` parameter keeps its pre type, so the
 // ordinary index and mode gates see consistent plain types.
 use @vesper/ast::{
-    Ast, ExprNode, FnNode, TypeNode, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_LITERAL, EX_NAME,
-    EX_TUPLE, EX_UNARY, GHOST_INDEX_EXPR_NAME, LIT_INT, STRONG_UPDATE_TYPE_NAME, TYPE_NAMED,
-    ast_clone_in_heap, expr_at, list_at, list_len, lit_at, none, pat_at, stmt_at, type_at, type_name
+    Ast, ExprNode, FnNode, TypeNode, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_LITERAL,
+    EX_NAME, EX_TUPLE, EX_UNARY, GHOST_INDEX_EXPR_NAME, LIT_INT, STRONG_UPDATE_TYPE_NAME,
+    TYPE_NAMED, ast_clone_in_heap, expr_at, list_at, list_len, lit_at, none, pat_at, stmt_at,
+    type_at, type_name
 };
 use @vesper/check-data::util::{n32, u64_at};
 use @vesper-std/arena::{idx_from_raw};
@@ -59,6 +60,12 @@ const PASS_INOUT: u8 = 1;
 
 // Expression, statement and pattern kinds the AST numbers but does not export.
 const EX_ASSIGN_KIND: u8 = 12;
+const EX_FOR_KIND: u8 = 18;
+// Expressions that leave a loop body or the function early.
+const EX_TRY_KIND: u8 = 9;
+const EX_BREAK_KIND: u8 = 20;
+const EX_RETURN_KIND: u8 = 21;
+const EX_CONTINUE_KIND: u8 = 22;
 const STMT_LET: u8 = 1;
 const PAT_WILD: u8 = 1;
 const PAT_BIND: u8 = 2;
@@ -643,7 +650,102 @@ fn visit(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, id: u32) {
     } else if e.kind == EX_ASSIGN_KIND {
         visit(in a, in states, inout w, e.b);
         visit(in a, in states, inout w, e.c);
+    } else if e.kind == EX_IF {
+        branches(in a, in states, inout w, e);
+    } else if e.kind == EX_FOR_KIND {
+        repeat(in a, in states, inout w, e);
     }
+}
+
+// The followed locals' states, as where their terms start.
+fn snapshot(in w: Walk) -> ChunkSeq[u64] {
+    let mut copy = ChunkSeq::new[u64]();
+    for i in 0..w.firsts.len() {
+        copy.push(u64_at(in w.firsts, i));
+    }
+    copy
+}
+
+// Whether the first `n` locals are in the same state under the two snapshots.
+fn same_states(in w: Walk, in x: ChunkSeq[u64], in y: ChunkSeq[u64], n: u64) -> bool {
+    if x.len() < n || y.len() < n {
+        return false;
+    }
+    for slot in 0..n {
+        let mut p = u64_at(in x, slot);
+        let mut q = u64_at(in y, slot);
+        for _ in 0..u64_at(in w.counts, slot) {
+            let mut enc = ChunkSeq::new[u64]();
+            for m in 0..term_len(in w.pool, q) {
+                enc.push(u64_at(in w.pool, wrapping_add(q, m)));
+            }
+            if !term_equal(in w.pool, p, in enc) {
+                return false;
+            }
+            p = wrapping_add(p, term_len(in w.pool, p));
+            q = wrapping_add(q, term_len(in w.pool, q));
+        }
+    }
+    true
+}
+
+// `if`: each arm starts from the state before it, and both must end in the
+// same state (an absent `else` ends in the state before).
+fn branches(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, e: ExprNode) {
+    visit(in a, in states, inout w, e.a);
+    let before = snapshot(in w);
+    let n = before.len();
+    visit(in a, in states, inout w, e.b);
+    let then_end = snapshot(in w);
+    w.firsts = before;
+    visit(in a, in states, inout w, e.c);
+    let else_end = snapshot(in w);
+    if w.status != STATUS_OK {
+        return;
+    }
+    if !same_states(in w, in then_end, in else_end, n) {
+        unsupported(inout w);
+        return;
+    }
+    w.firsts = then_end;
+}
+
+// `for`: the body may run any number of times, so it must end in the state it
+// started in, and nothing may leave it early.
+fn repeat(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, e: ExprNode) {
+    if tracked_pattern(in a, in w, e.a) || leaves_early(in a, e.c) {
+        unsupported(inout w);
+        return;
+    }
+    visit(in a, in states, inout w, e.b);
+    let before = snapshot(in w);
+    let n = before.len();
+    visit(in a, in states, inout w, e.c);
+    if w.status != STATUS_OK {
+        return;
+    }
+    let after = snapshot(in w);
+    if !same_states(in w, in before, in after, n) {
+        unsupported(inout w);
+    }
+}
+
+// Whether a `?`, `break`, `continue` or `return` sits inside the expression.
+fn leaves_early(in a: Ast, id: u32) -> bool {
+    let body = expr_at(in a, id);
+    for i in 0..a.exprs.len() {
+        let x = expr_at(in a, n32(i));
+        if x.start >= body.start
+            && x.end <= body.end
+            && (x.kind == EX_TRY_KIND
+                || x.kind == EX_BREAK_KIND
+                || x.kind == EX_RETURN_KIND
+                || x.kind == EX_CONTINUE_KIND)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn block(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, e: ExprNode) {
