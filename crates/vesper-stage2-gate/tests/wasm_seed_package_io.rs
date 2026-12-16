@@ -846,7 +846,7 @@ use @vesper/optimize::tail_arena::{
 use @vesper/egraph::tail_arena::{fuse_tail_arena};
 use @vesper/optimize::input::{CHECKED_ROW_WORDS, ROW_PAYLOAD};
 use @vesper/check-data::input::{Reader, read_ctx};
-use @vesper/check-lower-input::{run_lower_input_words_of};
+use @vesper/check-lower-input::{run_lowering_of};
 use @vesper/place-ir-lower::ast::{read_ast};
 use @vesper/place-ir-lower::lower::{l_new, lower_all};
 use @vesper/run-input::{run_checked};
@@ -864,7 +864,7 @@ const ENTRY: Str = "check";
 const TRUE: Str = "true";
 
 fn evaluate(in text: Str, in a: Ast) -> bool {
-    let words = run_lower_input_words_of(in text, in a);
+    let words = run_lowering_of(in text, in a).words;
     if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
         return false;
     }
