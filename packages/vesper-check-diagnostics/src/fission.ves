@@ -17,7 +17,10 @@ use @vesper-std/arena::{idx_from_raw};
 use self::gate_diagnostic::{GateDiagnostic, GateReason, gate_message, reject_gate};
 use self::pact_ast::{clone_expr, cloner_new};
 use @vesper/ast::lower::{push_decimal};
-use self::resource_grades::{ESCROW_MEM, IO_REAP, ceiling, quarantine_rows, symbol};
+use self::resource_grades::{
+    ESCROW_MEM, REAPER_GRADES, ceiling, quarantine_name, quarantine_rows, reaper_grade, reaps,
+    symbol
+};
 
 const REAPER: Str = "$reap$";
 const RESUME: Str = "resume";
@@ -190,8 +193,8 @@ fn declaration(in a: Ast, f: FnNode, inout p: Proof) {
             }
             for j in 1..list_len(in a, f.params) {
                 let q = param(in a, f.params, j);
-                if q.pass == TyPass::Escrow && ceiling(in a, f.effects, in IO_REAP) == 0 {
-                    fail(inout p, at, GateReason::MissingIoReap);
+                if q.pass == TyPass::Escrow && !reaps(in a, f.effects) {
+                    fail(inout p, at, GateReason::MissingReapGrade);
                 }
                 if q.pass == TyPass::Out
                     || q.pass == TyPass::Sink
@@ -208,10 +211,7 @@ fn declaration(in a: Ast, f: FnNode, inout p: Proof) {
                     if let Option::Some(e) = a.effect_nodes
                         .at(widen_u64(list_at(in a, row.instances, j)))
                     {
-                        if !name_is(in a, e.name, in ESCROW_MEM)
-                            && !name_is(in a, e.name, in IO_REAP)
-                            && !linear_effect(in a, e.name)
-                        {
+                        if !quarantine_name(in a, e.name) && !linear_effect(in a, e.name) {
                             fail(inout p, at, GateReason::AbortableReap);
                         }
                     }
@@ -335,12 +335,8 @@ pub fn fission_message(in a: Ast, reason: GateReason) -> String {
             text.push_str(in name_text(in a, ticket).as_str());
             text.push_str(in "'");
         },
-        GateReason::QuarantinePeak(mem, used, declared) => {
-            if mem {
-                text.push_str(in ESCROW_MEM);
-            } else {
-                text.push_str(in IO_REAP);
-            }
+        GateReason::QuarantinePeak(grade, used, declared) => {
+            text.push_str(in name_text(in a, grade).as_str());
             text.push_str(in " requires ");
             push_decimal(inout text, used);
             text.push_str(in ", exceeding the declared bound ");
@@ -502,26 +498,42 @@ fn add_grade(inout p: Proof, at: ExprNode, left: u64, right: u64) -> u64 {
 
 // Only obligations simultaneously live at this cut add. Checking each
 // peak independently implements join (max) at control-flow merges.
-fn charge(in a: Ast, inout p: Proof, at: ExprNode, f: FnNode, floor: u64, bytes: u64, io: u64) {
-    let mut mem = bytes;
-    let mut ops = io;
+// `row` is the effect row of the call that opens the cut, if any: its
+// own quarantine grades count beside the live tickets' reapers.
+fn charge(in a: Ast, inout p: Proof, at: ExprNode, f: FnNode, floor: u64, row: u32) {
+    let mut mem = ceiling(in a, row, in ESCROW_MEM);
     for i in floor..p.live.len() {
         if let Option::Some(t) = p.live.try_get(i) {
             if t.active {
                 mem = add_grade(inout p, at, mem, t.bytes);
                 if let Option::Some(r) = function(in a, reaper(in a, t.owner)) {
                     mem = add_grade(inout p, at, mem, ceiling(in a, r.effects, in ESCROW_MEM));
-                    ops = add_grade(inout p, at, ops, ceiling(in a, r.effects, in IO_REAP));
                 }
             }
         }
     }
     let memory = ceiling(in a, f.effects, in ESCROW_MEM);
-    let operations = ceiling(in a, f.effects, in IO_REAP);
     if mem > memory {
-        fail(inout p, at, GateReason::QuarantinePeak(true, mem, memory));
-    } else if ops > operations {
-        fail(inout p, at, GateReason::QuarantinePeak(false, ops, operations));
+        fail(inout p, at, GateReason::QuarantinePeak(symbol(in a, in ESCROW_MEM), mem, memory));
+        return;
+    }
+    for g in 0..REAPER_GRADES {
+        let grade = reaper_grade(g);
+        let mut ops = ceiling(in a, row, in grade);
+        for i in floor..p.live.len() {
+            if let Option::Some(t) = p.live.try_get(i) {
+                if t.active {
+                    if let Option::Some(r) = function(in a, reaper(in a, t.owner)) {
+                        ops = add_grade(inout p, at, ops, ceiling(in a, r.effects, in grade));
+                    }
+                }
+            }
+        }
+        let operations = ceiling(in a, f.effects, in grade);
+        if ops > operations {
+            fail(inout p, at, GateReason::QuarantinePeak(symbol(in a, in grade), ops, operations));
+            return;
+        }
     }
 }
 
@@ -565,10 +577,8 @@ fn call(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
     if let Option::Some(g) = function(in a, name) {
         params = g.params;
         owner = type_name(in a, g.result);
-        let mem = ceiling(in a, g.effects, in ESCROW_MEM);
-        let io = ceiling(in a, g.effects, in IO_REAP);
-        if mem != 0 || io != 0 {
-            charge(in a, inout p, x, f, 0, mem, io);
+        if ceiling(in a, g.effects, in ESCROW_MEM) != 0 || reaps(in a, g.effects) {
+            charge(in a, inout p, x, f, 0, g.effects);
         }
     } else {
         walk(in a, inout p, f, x.a, none());
@@ -1532,7 +1542,7 @@ fn sole_callee(in a: Ast, tail: u32, effect: u32) -> Option[u32] {
             let e = a.effect_nodes.at(widen_u64(list_at(in a, row.instances, j)))?;
             if e.name == effect && list_len(in a, e.args) == 0 {
                 forwards = true;
-            } else if !name_is(in a, e.name, in ESCROW_MEM) && !name_is(in a, e.name, in IO_REAP) {
+            } else if !quarantine_name(in a, e.name) {
                 return Option::None;
             }
         }
@@ -1778,7 +1788,7 @@ fn lower_segment(
                 return;
             }
             walk(in a, inout p, f, x.a, none());
-            charge(in a, inout p, x, f, floor, 0, 0);
+            charge(in a, inout p, x, f, floor, none());
             walk(in a, inout p, f, op.body, none());
             let cut = Cut {
                 floor,
@@ -1839,7 +1849,7 @@ fn lower_segment(
                     let state = fresh(inout p, EX_NAME, initial.a, none(), none());
                     before.push(let_stmt(inout p, list_at(in a, op.pats, n), none(), state));
                 }
-                charge(in a, inout p, x, f, floor, 0, 0);
+                charge(in a, inout p, x, f, floor, none());
                 walk(in a, inout p, f, op.body, none());
                 let mut cut = Cut {
                     floor,
@@ -2044,7 +2054,7 @@ fn discharge(in a: Ast, inout p: Proof) {
             for j in 0..list_len(in a, row.instances) {
                 let id = list_at(in a, row.instances, j);
                 if let Option::Some(e) = a.effect_nodes.at(widen_u64(id)) {
-                    if name_is(in a, e.name, in ESCROW_MEM) || name_is(in a, e.name, in IO_REAP) {
+                    if quarantine_name(in a, e.name) {
                         let grade = list_at(in a, e.args, 0);
                         if type_name(in a, grade) == symbol(in a, in BOUNDED_EFFECT_GRADE_NAME) {
                             p.ast.types.set(
