@@ -21,7 +21,7 @@ use @vesper/check-data::types::{RESULT_NAME, TyPass};
 use @vesper/check-data::util::{n32, u32_at};
 use @vesper-std/arena::{idx_from_raw};
 use self::gate_diagnostic::{GateDiagnostic, GateReason, gate_message, reject_gate};
-use self::pact_ast::{clone_expr, cloner_new};
+use self::pact_ast::{clone_expr, cloner_new, function_node_named};
 use @vesper/ast::lower::{push_decimal};
 use self::resource_grades::{
     ESCROW_MEM, REAPER_GRADES, ceiling, quarantine_name, quarantine_rows, reaper_grade, reaps,
@@ -123,6 +123,115 @@ fn function(in a: Ast, name: u32) -> Option[FnNode] {
         }
     }
     Option::None
+}
+
+// A top-level function, or an inherent method spelled `Type::method`.
+fn named(in a: Ast, name: u32) -> Option[FnNode] {
+    if let Option::Some(g) = function(in a, name) {
+        return Option::Some(g);
+    }
+    let node = function_node_named(in a, name);
+    if node == none() {
+        return Option::None;
+    }
+    a.fns.at(widen_u64(node))
+}
+
+// Method `name` of the inherent impl on `head`. With no known head, the
+// one method of that name in any impl; a name two impls share is unknown.
+fn method(in a: Ast, head: u32, name: u32) -> Option[FnNode] {
+    let mut found = none();
+    for i in 0..a.impls.len() {
+        if let Option::Some(imp) = a.impls.at(i) {
+            if head != none() && type_name(in a, imp.ty) != head {
+                continue;
+            }
+            for j in 0..list_len(in a, imp.methods) {
+                let node = list_at(in a, imp.methods, j);
+                if let Option::Some(g) = a.fns.at(widen_u64(node)) {
+                    if g.name != name {
+                        continue;
+                    }
+                    if found != none() {
+                        return Option::None;
+                    }
+                    found = node;
+                }
+            }
+        }
+    }
+    if found == none() {
+        return Option::None;
+    }
+    a.fns.at(widen_u64(found))
+}
+
+// The type of a method receiver named in `f`: a live ticket's owner, or a
+// parameter's declared type. `none()` for any other receiver.
+fn receiver_type(in a: Ast, in p: Proof, f: FnNode, receiver: u32) -> u32 {
+    let x = expr_at(in a, receiver);
+    if x.kind != EX_NAME {
+        return none();
+    }
+    let mut i = p.live.len();
+    while i > 0 {
+        i = i -% 1;
+        if let Option::Some(t) = p.live.try_get(i) {
+            if t.name == x.a {
+                return t.owner;
+            }
+        }
+    }
+    for j in 0..list_len(in a, f.params) {
+        let q = param(in a, f.params, j);
+        if q.name == x.a {
+            return type_name(in a, q.ty);
+        }
+    }
+    none()
+}
+
+// The function a call runs, and whether its first parameter is the
+// receiver of a method call `receiver.method(..)`.
+fn callee_of(in a: Ast, in p: Proof, f: FnNode, x: ExprNode) -> Option[(FnNode, bool)] {
+    let callee = expr_at(in a, x.a);
+    if callee.kind == EX_NAME {
+        return Option::Some((named(in a, callee.a)?, false));
+    }
+    if callee.kind != EX_FIELD {
+        return Option::None;
+    }
+    let head = receiver_type(in a, in p, f, callee.a);
+    let g = if head == none() {
+        method(in a, none(), callee.b)?
+    } else {
+        method(in a, head, callee.b)?
+    };
+    // A method call needs a receiver parameter; an associated function
+    // reached through a field is some other call.
+    if list_len(in a, g.params) == 0
+        || !name_is(in a, param(in a, g.params, 0).name, in SELF_NAME)
+    {
+        return Option::None;
+    }
+    Option::Some((g, true))
+}
+
+// The call's arguments in parameter order: a method call's receiver comes
+// first, passed as its `self` parameter is.
+fn call_args(in a: Ast, x: ExprNode, g: Option[FnNode], receiver: bool) -> ChunkSeq[ArgNode] {
+    let mut args = ChunkSeq::new[ArgNode]();
+    if receiver {
+        if let Option::Some(h) = g {
+            let callee = expr_at(in a, x.a);
+            let pass = param(in a, h.params, 0).pass;
+            args.push(ArgNode { pass, explicit: false, expr: callee.a, projections: 0 });
+        }
+    }
+    for i in 0..list_len(in a, x.c) {
+        args.push(arg(in a, x.c, i));
+    }
+    args
 }
 
 fn reaper(in a: Ast, owner: u32) -> u32 {
@@ -497,8 +606,14 @@ fn loan_matches(in a: Ast, call: u32, index: u64, ty: u32) -> bool {
     let x = expr_at(in a, call);
     if x.kind == EX_CALL {
         let callee = expr_at(in a, x.a);
-        if let Option::Some(f) = function(in a, callee.a) {
-            let i = escrow_index(in a, call, index);
+        // A method's escrow parameters follow its receiver.
+        let (target, offset) = if callee.kind == EX_FIELD {
+            (method(in a, none(), callee.b), 1)
+        } else {
+            (named(in a, callee.a), 0)
+        };
+        if let Option::Some(f) = target {
+            let i = escrow_index(in a, call, index) +% offset;
             if i < list_len(in a, f.params) {
                 return same_loan_type(in a, param(in a, f.params, i).ty, ty);
             }
@@ -682,22 +797,31 @@ fn call(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
     }
     let mut params = 0;
     let mut owner = none();
-    if let Option::Some(g) = function(in a, name) {
+    let resolved = callee_of(in a, in p, f, x);
+    let mut receiver = false;
+    let mut target = Option::None;
+    if let Option::Some((g, method_call)) = resolved {
         params = g.params;
         owner = type_name(in a, g.result);
+        receiver = method_call;
+        target = Option::Some(g);
         if ceiling(in a, g.effects, in ESCROW_MEM) != 0 || reaps(in a, g.effects) {
             charge(in a, inout p, x, f, 0, g.effects, 1, false);
         }
     } else {
         walk(in a, inout p, f, x.a, none());
     }
+    let args = call_args(in a, x, target, receiver);
     let mut claim = p.live.len();
     let mut claim_expr = none();
     let mut bytes: u64 = 0;
     let mut count: u64 = 0;
     let mut forwarded = false;
-    for i in 0..list_len(in a, x.c) {
-        let b = arg(in a, x.c, i);
+    for i in 0..args.len() {
+        let b = match args.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
         let value = expr_at(in a, b.expr);
         let mut expected = TyPass::In;
         let mut ty = none();
@@ -725,11 +849,12 @@ fn call(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
                 fail(inout p, value, GateReason::EscrowCustody);
             }
             for j in 0..i {
-                let prev = arg(in a, x.c, j);
-                if prev.pass == TyPass::Escrow
-                    && (prefix(in a, prev.expr, b.expr) || prefix(in a, b.expr, prev.expr))
-                {
-                    fail(inout p, value, GateReason::EscrowCustody);
+                if let Option::Some(prev) = args.try_get(j) {
+                    if prev.pass == TyPass::Escrow
+                        && (prefix(in a, prev.expr, b.expr) || prefix(in a, b.expr, prev.expr))
+                    {
+                        fail(inout p, value, GateReason::EscrowCustody);
+                    }
                 }
             }
             bytes = add_grade(inout p, x, bytes, loan_bytes(in a, value, ty));
@@ -1305,7 +1430,7 @@ fn choices(in a: Ast, inout p: Proof, cut: Cut, id: u32) -> u64 {
         let mut jobs = ChunkSeq::new[u32]();
         let mut i = p.live.len();
         while i > cut.floor {
-            i = wrapping_sub(i, 1);
+            i = i -% 1;
             if let Option::Some(t) = p.live.try_get(i) {
                 if t.active {
                     let stmt = rollback(in a, inout p, x, t);
@@ -1383,8 +1508,8 @@ fn choices(in a: Ast, inout p: Proof, cut: Cut, id: u32) -> u64 {
         } else {
             result
         };
-        statements.push(let_stmt(inout p, list_at(in a, cut.ret.pats, 0), none(), returned));
-        block(inout p, id, in statements, cut.ret.body);
+        let tail = returned_tail(in a, inout p, cut.ret, inout statements, returned);
+        block(inout p, id, in statements, tail);
     } else {
         fail(inout p, x, GateReason::FissionChoice);
     }
@@ -1498,6 +1623,14 @@ fn try_pattern(inout p: Proof, x: ExprNode, in constructor: Str, pat: u32) -> u3
         .raw()
 }
 
+// Whether `h` handles `Fail`, where a `?` in its body may raise to it.
+fn handles_fail(in a: Ast, h: ExprNode) -> bool {
+    if let Option::Some(e) = a.effect_nodes.at(widen_u64(h.a)) {
+        return name_is(in a, e.name, in FAIL_EFFECT);
+    }
+    false
+}
+
 fn catches_raise(in a: Ast, h: ExprNode, op: ClauseNode) -> bool {
     if let Option::Some(e) = a.effect_nodes.at(widen_u64(h.a)) {
         let mut selected = String::new();
@@ -1526,9 +1659,9 @@ fn try_match(in a: Ast, inout p: Proof, cut: Cut, op: ClauseNode, stmt: StmtNode
     } else {
         cut.body.b
     };
-    success.push(let_stmt(inout p, list_at(in a, cut.ret.pats, 0), none(), value));
+    let tail = returned_tail(in a, inout p, cut.ret, inout success, value);
     let stmts = words(inout p, in success);
-    let normal = fresh(inout p, EX_BLOCK, stmts, cut.ret.body, none());
+    let normal = fresh(inout p, EX_BLOCK, stmts, tail, none());
     let mut arms = ChunkSeq::new[u32]();
     arms.push(try_pattern(inout p, x, in RESULT_OK, stmt.pat));
     arms.push(normal);
@@ -1541,7 +1674,7 @@ fn try_match(in a: Ast, inout p: Proof, cut: Cut, op: ClauseNode, stmt: StmtNode
 fn binder_before(in a: Ast, body: ExprNode, end: u64, name: u32) -> u32 {
     let mut i = end;
     while i != 0 {
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         let s = statement(in a, body, i);
         let pat = pat_at(in a, s.pat);
         if s.kind == LET && pat.kind == BIND && pat.a == name {
@@ -1792,10 +1925,10 @@ fn check_normal_exit(in a: Ast, inout p: Proof, cut: Cut, op: ClauseNode, h: Exp
         let fields = words(inout p, in pair);
         result = fresh(inout p, EX_TUPLE, fields, none(), none());
     }
-    statements.push(let_stmt(inout p, list_at(in a, cut.ret.pats, 0), none(), result));
+    let tail = returned_tail(in a, inout p, cut.ret, inout statements, result);
     let normal = p.ast.exprs.alloc(cut.body).raw();
     if cut.suffix == none() {
-        block(inout p, normal, in statements, cut.ret.body);
+        block(inout p, normal, in statements, tail);
     } else {
         statements.truncate(1);
         if cut.suffix_state != none() {
@@ -1938,6 +2071,36 @@ fn lower_segment(
             p.live.truncate(floor);
             return;
         }
+        // [T-Let-Fission] inside a lowered handler body: a `?` that the
+        // handler does not catch returns `Err` from `f` past it, so it reaps
+        // the live tickets as `early_reap` does. The statements after it are
+        // lowered into its `Ok` arm, so a later operation still cuts there.
+        // A body with no later cut stays a handler, where `?` is left alone.
+        if x.kind == EX_TRY && !handles_fail(in a, h) && p.live.len() > floor {
+            let resumed = start != 0;
+            if resumed || later_operation(in a, h, op, body, index +% 1) {
+                visit_stmt(in a, inout p, f, stmt);
+                let mut reaped = ChunkSeq::new[Ticket]();
+                if reaps_on_err(in a, in p, f, stmt, inout reaped) {
+                    let (split, normal) = split_try(in a, inout p, f, body, index, in reaped);
+                    block(inout p, id, in before, split);
+                    lower_segment(
+                        in a,
+                        inout p,
+                        f,
+                        normal,
+                        h,
+                        body,
+                        floor,
+                        index +% 1,
+                        state_pattern
+                    );
+                    return;
+                }
+                before.push(list_at(in a, body.a, index));
+                continue;
+            }
+        }
         if x.kind == EX_CALL
             && callee.kind == EX_NAME
             && (stmt.kind == LET || stmt.kind == STMT_EXPR)
@@ -1992,7 +2155,7 @@ fn lower_segment(
                 // original node IDs for the current suspension.
                 let next = wrapping_add(index, 1);
                 let mut exits = ChunkSeq::new[Ticket]();
-                if later_operation(in a, h, op, body, next) {
+                if later_operation(in a, h, op, body, next) || later_try(in a, body, next) {
                     let saved = snapshot(in p);
                     let segment = p.ast.exprs.alloc(body).raw();
                     // A resumed segment receives the replacement state
@@ -2053,7 +2216,58 @@ fn lower_segment(
         before.push(list_at(in a, body.a, index));
     }
     walk(in a, inout p, f, body.b, none());
+    if start != 0 {
+        // A resumed segment with no later cut ends the handled body: its
+        // value goes through the return clause, as an unsplit suffix does.
+        p.next = body.end;
+        let mut result = body.b;
+        if result == none() {
+            result = fresh(inout p, EX_TUPLE, 0, none(), none());
+        }
+        if stateful {
+            let state = fresh(inout p, EX_NAME, pat_at(in p.ast, state_pattern).a, none(), none());
+            let mut pair = ChunkSeq::new[u32]();
+            pair.push(result);
+            pair.push(state);
+            let fields = words(inout p, in pair);
+            result = fresh(inout p, EX_TUPLE, fields, none(), none());
+        }
+        let tail = returned_tail(in a, inout p, ret, inout before, result);
+        block(inout p, id, in before, tail);
+    }
     p.live.truncate(floor);
+}
+
+// Whether a statement of `body` from `start` on is a `?`, which a resumed
+// segment may split to reap the tickets live there.
+// The tail that passes `value` through the return clause `ret`: `value`
+// itself for an identity clause, which keeps the type the body's context
+// gives it, or the clause body after a `let` that binds its pattern.
+fn returned_tail(
+    in a: Ast,
+    inout p: Proof,
+    ret: ClauseNode,
+    inout statements: ChunkSeq[u32],
+    value: u32
+) -> u32 {
+    let pattern = list_at(in a, ret.pats, 0);
+    let binder = pat_at(in a, pattern);
+    let body = expr_at(in a, ret.body);
+    if binder.kind == BIND && body.kind == EX_NAME && body.a == binder.a {
+        return value;
+    }
+    statements.push(let_stmt(inout p, pattern, none(), value));
+    ret.body
+}
+
+fn later_try(in a: Ast, body: ExprNode, start: u64) -> bool {
+    for i in start..list_len(in a, body.a) {
+        let stmt = statement(in a, body, i);
+        if expr_at(in a, stmt.value).kind == EX_TRY {
+            return true;
+        }
+    }
+    false
 }
 
 fn snapshot(in p: Proof) -> ChunkSeq[Ticket] {
@@ -2169,13 +2383,39 @@ fn early_reap(
 ) -> u32 {
     let stmt = statement(in a, body, i);
     let x = expr_at(in a, stmt.value);
-    if x.kind != EX_TRY || (stmt.kind != LET && stmt.kind != STMT_EXPR) {
-        return none();
-    }
-    if !returns_err(in a, f) || enclosed(in a, x) {
+    if enclosed(in a, x) {
         return none();
     }
     let mut reaped = ChunkSeq::new[Ticket]();
+    if !reaps_on_err(in a, in p, f, stmt, inout reaped) {
+        return none();
+    }
+    let (split, normal) = split_try(in a, inout p, f, body, i, in reaped);
+    let mut kept = ChunkSeq::new[u32]();
+    for j in from..i {
+        kept.push(list_at(in a, body.a, j));
+    }
+    block(inout p, target, in kept, split);
+    normal
+}
+
+// Whether `stmt`, `let p = e?;` or `e?;`, returns `Err` from `f` with live
+// linear values that all have a reaper and are still whole there. Collects
+// them, oldest first, in `reaped`.
+fn reaps_on_err(
+    in a: Ast,
+    in p: Proof,
+    f: FnNode,
+    stmt: StmtNode,
+    inout reaped: ChunkSeq[Ticket]
+) -> bool {
+    let x = expr_at(in a, stmt.value);
+    if x.kind != EX_TRY || (stmt.kind != LET && stmt.kind != STMT_EXPR) {
+        return false;
+    }
+    if !returns_err(in a, f) {
+        return false;
+    }
     let mut any = false;
     let live = snapshot(in p);
     for k in 0..live.len() {
@@ -2184,15 +2424,28 @@ fn early_reap(
                 continue;
             }
             if reaper(in a, t.owner) == none() || !untouched(in a, t, widen_u64(x.start)) {
-                return none();
+                return false;
             }
             reaped.push(t);
             any = true;
         }
     }
-    if !any {
-        return none();
-    }
+    any
+}
+
+// Splits statement `i` of `body` as `early_reap` describes. Answers the
+// `match` that replaces it and the `Ok` block that holds the statements
+// after it, which a caller may lower further.
+fn split_try(
+    in a: Ast,
+    inout p: Proof,
+    f: FnNode,
+    body: ExprNode,
+    i: u64,
+    in reaped: ChunkSeq[Ticket]
+) -> (u32, u32) {
+    let stmt = statement(in a, body, i);
+    let x = expr_at(in a, stmt.value);
     // The error arm runs every live reaper, so their grades count here.
     charge(in a, inout p, x, f, 0, none(), 1, false);
     p.next = x.start +% 1;
@@ -2285,12 +2538,7 @@ fn early_reap(
     arms.push(failure);
     let cases = words(inout p, in arms);
     let split = fresh(inout p, EX_MATCH, x.a, cases, none());
-    let mut kept = ChunkSeq::new[u32]();
-    for j in from..i {
-        kept.push(list_at(in a, body.a, j));
-    }
-    block(inout p, target, in kept, split);
-    normal
+    (split, normal)
 }
 
 fn walk(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
