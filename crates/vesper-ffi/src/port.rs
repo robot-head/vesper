@@ -127,6 +127,8 @@ const ERR_AT_FIELD: usize = 5;
 const ERR_AT_DETAIL: usize = 7;
 const ERR_AT_CYCLE_COUNT: usize = 10;
 const ERR_AT_CYCLE: usize = 11;
+/// Words per cycle entry: name start and name length.
+const ERR_CYCLE_WORDS: usize = 2;
 
 const TY_INTEGER: u64 = 0;
 const TY_BYTE_ARRAY: u64 = 1;
@@ -262,7 +264,7 @@ fn layout_error(words: &[u64], names: &[u8]) -> LayoutError {
             let count = word(words, ERR_AT_CYCLE_COUNT) as usize;
             let cycle = (0..count)
                 .map(|i| {
-                    let at = ERR_AT_CYCLE + 2 * i;
+                    let at = ERR_AT_CYCLE + ERR_CYCLE_WORDS * i;
                     text(names, word(words, at), word(words, at + 1))
                 })
                 .collect();
