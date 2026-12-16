@@ -426,3 +426,31 @@ fn main() -> u64 {
         2,
     );
 }
+
+/// A writer shares the caller's cells by number, which a resumed
+/// continuation moves: a program with a handler is not certified for one.
+#[test]
+fn writer_in_a_program_with_handlers_is_not_certified() {
+    let source = r#"copy struct Refusal { code: i64 }
+fn refuse(code: i64) -> i64 eff [Fail[Refusal]] {
+    if code > 5 { Fail::raise(Refusal { code }); }
+    code
+}
+fn apply(f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
+fn main() -> i64 {
+    let mut t = 0;
+    apply(|x: u64| { t = x; x });
+    handle Fail[Refusal] in { refuse(30) } with { return result => result, raise(error, _) => 41 }
+}
+"#;
+    let temp = Temp::new(source);
+    let out = support::vesper()
+        .arg("run")
+        .arg(temp.source())
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != "41",
+        "declining is the only safe answer here"
+    );
+}
