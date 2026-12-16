@@ -91,6 +91,25 @@ impl Abi for HandleRun {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HostExit { pub status: u64, pub slices: u64, pub cancelled: u64, pub instances: u64, pub poisoned: u64, pub resources: u64, pub lends: u64 }
+
+impl Abi for HostExit {
+    const WORDS: usize = 7;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.status, &mut out[0..]);
+        Abi::put(&self.slices, &mut out[1..]);
+        Abi::put(&self.cancelled, &mut out[2..]);
+        Abi::put(&self.instances, &mut out[3..]);
+        Abi::put(&self.poisoned, &mut out[4..]);
+        Abi::put(&self.resources, &mut out[5..]);
+        Abi::put(&self.lends, &mut out[6..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        HostExit { status: Abi::get(&words[0..]), slices: Abi::get(&words[1..]), cancelled: Abi::get(&words[2..]), instances: Abi::get(&words[3..]), poisoned: Abi::get(&words[4..]), resources: Abi::get(&words[5..]), lends: Abi::get(&words[6..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JournalInspection { pub count: u64, pub faults: u64, pub unconsumed: u64, pub steps: u64, pub complete: bool }
 
 impl Abi for JournalInspection {
@@ -123,10 +142,10 @@ impl Abi for JournalRun {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct JournalStep { pub kind: u64, pub code: u64, pub job: u64, pub tenant: u64, pub task: u64, pub round: u64, pub index: u64, pub expected: bool, pub expected_kind: u64, pub expected_task: u64, pub expected_at_ns: u64, pub expected_round: u64 }
+pub struct JournalStep { pub kind: u64, pub code: u64, pub job: u64, pub tenant: u64, pub task: u64, pub round: u64, pub index: u64, pub expected: bool, pub expected_kind: u64, pub expected_task: u64, pub expected_at_ns: u64, pub expected_round: u64, pub expected_completion: u64, pub expected_result_kind: u64, pub expected_result_value: u64 }
 
 impl Abi for JournalStep {
-    const WORDS: usize = 12;
+    const WORDS: usize = 15;
     fn put(&self, out: &mut [u64]) {
         Abi::put(&self.kind, &mut out[0..]);
         Abi::put(&self.code, &mut out[1..]);
@@ -140,9 +159,12 @@ impl Abi for JournalStep {
         Abi::put(&self.expected_task, &mut out[9..]);
         Abi::put(&self.expected_at_ns, &mut out[10..]);
         Abi::put(&self.expected_round, &mut out[11..]);
+        Abi::put(&self.expected_completion, &mut out[12..]);
+        Abi::put(&self.expected_result_kind, &mut out[13..]);
+        Abi::put(&self.expected_result_value, &mut out[14..]);
     }
     fn get(words: &[u64]) -> Self {
-        JournalStep { kind: Abi::get(&words[0..]), code: Abi::get(&words[1..]), job: Abi::get(&words[2..]), tenant: Abi::get(&words[3..]), task: Abi::get(&words[4..]), round: Abi::get(&words[5..]), index: Abi::get(&words[6..]), expected: Abi::get(&words[7..]), expected_kind: Abi::get(&words[8..]), expected_task: Abi::get(&words[9..]), expected_at_ns: Abi::get(&words[10..]), expected_round: Abi::get(&words[11..]) }
+        JournalStep { kind: Abi::get(&words[0..]), code: Abi::get(&words[1..]), job: Abi::get(&words[2..]), tenant: Abi::get(&words[3..]), task: Abi::get(&words[4..]), round: Abi::get(&words[5..]), index: Abi::get(&words[6..]), expected: Abi::get(&words[7..]), expected_kind: Abi::get(&words[8..]), expected_task: Abi::get(&words[9..]), expected_at_ns: Abi::get(&words[10..]), expected_round: Abi::get(&words[11..]), expected_completion: Abi::get(&words[12..]), expected_result_kind: Abi::get(&words[13..]), expected_result_value: Abi::get(&words[14..]) }
     }
 }
 
@@ -218,6 +240,23 @@ impl Abi for PluginExit {
     }
     fn get(words: &[u64]) -> Self {
         PluginExit { status: Abi::get(&words[0..]), value: Abi::get(&words[1..]), slices: Abi::get(&words[2..]), consumed: Abi::get(&words[3..]), poisoned: Abi::get(&words[4..]), resources: Abi::get(&words[5..]), lends: Abi::get(&words[6..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PluginGrant { pub ring_offset: u32, pub byte_len: u32, pub schema_id: u32, pub tenant_flags: u32, pub record_timestamp_ns: u64 }
+
+impl Abi for PluginGrant {
+    const WORDS: usize = 5;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.ring_offset, &mut out[0..]);
+        Abi::put(&self.byte_len, &mut out[1..]);
+        Abi::put(&self.schema_id, &mut out[2..]);
+        Abi::put(&self.tenant_flags, &mut out[3..]);
+        Abi::put(&self.record_timestamp_ns, &mut out[4..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        PluginGrant { ring_offset: Abi::get(&words[0..]), byte_len: Abi::get(&words[1..]), schema_id: Abi::get(&words[2..]), tenant_flags: Abi::get(&words[3..]), record_timestamp_ns: Abi::get(&words[4..]) }
     }
 }
 
@@ -3305,6 +3344,19 @@ pub mod repr {
         pub live: u64,
     }
 
+    /// Mirror of the Vesper copy struct `HostExit` (7 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct HostExit {
+        pub status: u64,
+        pub slices: u64,
+        pub cancelled: u64,
+        pub instances: u64,
+        pub poisoned: u64,
+        pub resources: u64,
+        pub lends: u64,
+    }
+
     /// Mirror of the Vesper copy struct `JournalInspection` (5 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3325,7 +3377,7 @@ pub mod repr {
         pub unconsumed: u64,
     }
 
-    /// Mirror of the Vesper copy struct `JournalStep` (12 words).
+    /// Mirror of the Vesper copy struct `JournalStep` (15 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct JournalStep {
@@ -3341,6 +3393,9 @@ pub mod repr {
         pub expected_task: u64,
         pub expected_at_ns: u64,
         pub expected_round: u64,
+        pub expected_completion: u64,
+        pub expected_result_kind: u64,
+        pub expected_result_value: u64,
     }
 
     /// Mirror of the Vesper copy struct `KvRun` (8 words).
@@ -3392,6 +3447,17 @@ pub mod repr {
         pub poisoned: vesper_port_abi::Word<bool>,
         pub resources: u64,
         pub lends: u64,
+    }
+
+    /// Mirror of the Vesper copy struct `PluginGrant` (5 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct PluginGrant {
+        pub ring_offset: vesper_port_abi::Word<u32>,
+        pub byte_len: vesper_port_abi::Word<u32>,
+        pub schema_id: vesper_port_abi::Word<u32>,
+        pub tenant_flags: vesper_port_abi::Word<u32>,
+        pub record_timestamp_ns: u64,
     }
 
     /// Mirror of the Vesper copy struct `PluginRejection` (5 words).
@@ -3863,6 +3929,39 @@ impl repr::HandleRun {
     }
 }
 
+// The mirror of `HostExit` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::HostExit>() == 7 * 8);
+    assert!(core::mem::align_of::<repr::HostExit>() == 8);
+    assert!(core::mem::offset_of!(repr::HostExit, status) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::HostExit, slices) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::HostExit, cancelled) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::HostExit, instances) == 3 * 8);
+    assert!(core::mem::offset_of!(repr::HostExit, poisoned) == 4 * 8);
+    assert!(core::mem::offset_of!(repr::HostExit, resources) == 5 * 8);
+    assert!(core::mem::offset_of!(repr::HostExit, lends) == 6 * 8);
+};
+
+// SAFETY: `repr::HostExit` is `#[repr(C)]`, 7 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::HostExit {
+    const WORDS: usize = 7;
+}
+
+impl repr::HostExit {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &HostExit) -> Self {
+        let mut words = [0u64; 7];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> HostExit {
+        <HostExit as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
 // The mirror of `JournalInspection` has exactly the Vesper layout.
 const _: () = {
     assert!(core::mem::size_of::<repr::JournalInspection>() == 5 * 8);
@@ -3925,7 +4024,7 @@ impl repr::JournalRun {
 
 // The mirror of `JournalStep` has exactly the Vesper layout.
 const _: () = {
-    assert!(core::mem::size_of::<repr::JournalStep>() == 12 * 8);
+    assert!(core::mem::size_of::<repr::JournalStep>() == 15 * 8);
     assert!(core::mem::align_of::<repr::JournalStep>() == 8);
     assert!(core::mem::offset_of!(repr::JournalStep, kind) == 0 * 8);
     assert!(core::mem::offset_of!(repr::JournalStep, code) == 1 * 8);
@@ -3939,18 +4038,21 @@ const _: () = {
     assert!(core::mem::offset_of!(repr::JournalStep, expected_task) == 9 * 8);
     assert!(core::mem::offset_of!(repr::JournalStep, expected_at_ns) == 10 * 8);
     assert!(core::mem::offset_of!(repr::JournalStep, expected_round) == 11 * 8);
+    assert!(core::mem::offset_of!(repr::JournalStep, expected_completion) == 12 * 8);
+    assert!(core::mem::offset_of!(repr::JournalStep, expected_result_kind) == 13 * 8);
+    assert!(core::mem::offset_of!(repr::JournalStep, expected_result_value) == 14 * 8);
 };
 
-// SAFETY: `repr::JournalStep` is `#[repr(C)]`, 12 words, eight-byte aligned
+// SAFETY: `repr::JournalStep` is `#[repr(C)]`, 15 words, eight-byte aligned
 // (asserted above), and every field is a word cell or a mirror.
 unsafe impl vesper_port_abi::Mirror for repr::JournalStep {
-    const WORDS: usize = 12;
+    const WORDS: usize = 15;
 }
 
 impl repr::JournalStep {
     /// The mirror of a Rust value.
     pub fn from_value(value: &JournalStep) -> Self {
-        let mut words = [0u64; 12];
+        let mut words = [0u64; 15];
         Abi::put(value, &mut words);
         vesper_port_abi::mirror_from_words(&words)
     }
@@ -4089,6 +4191,37 @@ impl repr::PluginExit {
     /// The Rust value of the mirror.
     pub fn to_value(&self) -> PluginExit {
         <PluginExit as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
+// The mirror of `PluginGrant` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::PluginGrant>() == 5 * 8);
+    assert!(core::mem::align_of::<repr::PluginGrant>() == 8);
+    assert!(core::mem::offset_of!(repr::PluginGrant, ring_offset) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::PluginGrant, byte_len) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::PluginGrant, schema_id) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::PluginGrant, tenant_flags) == 3 * 8);
+    assert!(core::mem::offset_of!(repr::PluginGrant, record_timestamp_ns) == 4 * 8);
+};
+
+// SAFETY: `repr::PluginGrant` is `#[repr(C)]`, 5 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::PluginGrant {
+    const WORDS: usize = 5;
+}
+
+impl repr::PluginGrant {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &PluginGrant) -> Self {
+        let mut words = [0u64; 5];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> PluginGrant {
+        <PluginGrant as Abi>::get(vesper_port_abi::mirror_words(self))
     }
 }
 
@@ -5030,13 +5163,15 @@ const _: () = assert!(<BlobSlot as Abi>::WORDS == 6);
 const _: () = assert!(<FilterMetrics as Abi>::WORDS == 5);
 const _: () = assert!(<FuelChargeResult as Abi>::WORDS == 4);
 const _: () = assert!(<HandleRun as Abi>::WORDS == 6);
+const _: () = assert!(<HostExit as Abi>::WORDS == 7);
 const _: () = assert!(<JournalInspection as Abi>::WORDS == 5);
 const _: () = assert!(<JournalRun as Abi>::WORDS == 3);
-const _: () = assert!(<JournalStep as Abi>::WORDS == 12);
+const _: () = assert!(<JournalStep as Abi>::WORDS == 15);
 const _: () = assert!(<KvRun as Abi>::WORDS == 8);
 const _: () = assert!(<PluginCall as Abi>::WORDS == 6);
 const _: () = assert!(<PluginEvent as Abi>::WORDS == 6);
 const _: () = assert!(<PluginExit as Abi>::WORDS == 7);
+const _: () = assert!(<PluginGrant as Abi>::WORDS == 5);
 const _: () = assert!(<PluginRejection as Abi>::WORDS == 5);
 const _: () = assert!(<PluginRequest as Abi>::WORDS == 5);
 const _: () = assert!(<PluginState as Abi>::WORDS == 7);
@@ -5130,6 +5265,7 @@ unsafe extern "C" {
     fn vesper_nexus_wasm_core_text(text: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_destroy(result: *mut u64, h: *mut u64, id: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_dispatch(result: *mut u64, h: *mut u64, job: i64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wasm_drain(result: *mut u64, h: *mut u64) -> i64;
     fn vesper_nexus_wasm_filter_metrics(result: *mut u64, h: *mut u64, tenant: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_filter_ring(result: *mut u64, issuer: i64, slots: i64, slot_bytes: i64, shared: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_filter_text(text: *mut u64, fail: *mut u64) -> i64;
@@ -5155,13 +5291,16 @@ unsafe extern "C" {
     fn vesper_nexus_wasm_plugin(result: *mut u64, bytes: *mut u64, args: *mut u64, budget: i64, tenant: i64, slots: *mut u64, tickets: *mut u64) -> i64;
     fn vesper_nexus_wasm_poll(result: *mut u64, job: *mut u64, slots: *mut u64, tickets: *mut u64) -> i64;
     fn vesper_nexus_wasm_progress(result: *mut u64, h: *mut u64) -> i64;
+    fn vesper_nexus_wasm_publish_grant(result: *mut u64, h: *mut u64, tenant: i64, lease: *mut u64, mem: *mut u64, length: i64, schema: i64, flags: i64, timestamp: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_read_global(instance: *mut u64, export: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wasm_read_grant(result: *mut u64, h: *mut u64, tenant: i64, lease: *mut u64, mem: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_read_member(instance: *mut u64, member: i64, export: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_record_journal(h: *mut u64, seed: i64, trace: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_register_component(h: *mut u64, bytes: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_release_slot(h: *mut u64, tenant: i64, lease: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_replay(h: *mut u64, choices: *mut u64, events: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_run_isolated(result: *mut u64, bytes: *mut u64, capacity: i64, job: *mut u64, max_slices: i64) -> i64;
+    fn vesper_nexus_wasm_run_scoped(result: *mut u64, bytes: *mut u64, capacity: i64, calls: *mut u64, trace: *mut u64) -> i64;
     fn vesper_nexus_wasm_schedule(result: *mut u64, bytes: *mut u64, calls: *mut u64, slots: i64, seeded: i64, seed: i64, trace: *mut u64) -> i64;
     fn vesper_nexus_wasm_share_memory(result: *mut u64, owner: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_share_table(result: *mut u64, owner: *mut u64, fail: *mut u64) -> i64;
@@ -5171,6 +5310,7 @@ unsafe extern "C" {
     fn vesper_nexus_wasm_tenant_add(h: *mut u64, tenant: i64, slots: i64, slot_bytes: i64, bytes: *mut u64, budget: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_tenant_apply(result: *mut u64, h: *mut u64, tenant: i64, lease: *mut u64, length: i64, schema: i64, timestamp: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_tenant_free(h: *mut u64, tenant: i64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wasm_tenant_grant(result: *mut u64, h: *mut u64, tenant: i64, lease: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_tenant_id(h: *mut u64, index: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_tenant_lease(result: *mut u64, h: *mut u64, tenant: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_tenant_metrics(result: *mut u64, h: *mut u64, tenant: i64, fail: *mut u64) -> i64;
@@ -5182,6 +5322,7 @@ unsafe extern "C" {
     fn vesper_nexus_wasm_validate_core(bytes: *mut u64) -> i64;
     fn vesper_nexus_wasm_values(result: *mut u64, bytes: *mut u64, export: *mut u64, args: *mut u64, mem: *mut u64, budget: i64, results: *mut u64) -> i64;
     fn vesper_nexus_wit_bindings(result: *mut u64, source: *mut u64, world: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wit_missing_export(source: *mut u64, world: *mut u64, guest: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wit_rust(source: *mut u64, world: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wit_table(result: *mut u64, issuer: i64, capacity: i64, max_generation: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wit_table_begin(t: *mut u64, tenant: i64, token: *mut u64, fail: *mut u64) -> i64;
@@ -5458,6 +5599,16 @@ pub fn wasm_dispatch(h: &mut PluginHost, job: u64) -> Result<repr::PluginEvent, 
         1 => Err(<u64 as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_nexus_wasm_dispatch"),
     }
+}
+
+/// Calls `wasm_drain` of the Vesper library `nexus` (`vesper_nexus_wasm_drain`).
+pub fn wasm_drain(h: &mut PluginHost) -> repr::HostExit {
+    let mut result = [0u64; 7];
+    // SAFETY: `vesper_nexus_wasm_drain` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_wasm_drain(result.as_mut_ptr(), h.words.as_mut_ptr()) };
+    vesper_port_abi::mirror_from_words::<repr::HostExit>(&result[0..])
 }
 
 /// Calls `wasm_filter_metrics` of the Vesper library `nexus` (`vesper_nexus_wasm_filter_metrics`).
@@ -5795,6 +5946,21 @@ pub fn wasm_progress(h: &PluginHost) -> repr::BatchState {
     vesper_port_abi::mirror_from_words::<repr::BatchState>(&result[0..])
 }
 
+/// Calls `wasm_publish_grant` of the Vesper library `nexus` (`vesper_nexus_wasm_publish_grant`).
+pub fn wasm_publish_grant(h: &FilterRing, tenant: u64, lease: &repr::RingLease, mem: &mut [u8], length: u32, schema: u32, flags: u32, timestamp: u64) -> Result<repr::PluginGrant, u64> {
+    let mut result = [0u64; 5];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wasm_publish_grant` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(mem, |view_mem| unsafe { vesper_nexus_wasm_publish_grant(result.as_mut_ptr(), h.words.as_ptr().cast_mut(), tenant as i64, (lease as *const repr::RingLease).cast_mut().cast::<u64>(), view_mem, length as i64, schema as i64, flags as i64, timestamp as i64, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(vesper_port_abi::mirror_from_words::<repr::PluginGrant>(&result[0..])),
+        1 => Err(<u64 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wasm_publish_grant"),
+    }
+}
+
 /// Calls `wasm_read_global` of the Vesper library `nexus` (`vesper_nexus_wasm_read_global`).
 pub fn wasm_read_global(instance: &CoreInstance, export: &str) -> Result<u64, u64> {
     let mut fail = [0u64; 2];
@@ -5806,6 +5972,21 @@ pub fn wasm_read_global(instance: &CoreInstance, export: &str) -> Result<u64, u6
         0 => Ok(raw as u64),
         1 => Err(<u64 as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_nexus_wasm_read_global"),
+    }
+}
+
+/// Calls `wasm_read_grant` of the Vesper library `nexus` (`vesper_nexus_wasm_read_grant`).
+pub fn wasm_read_grant(h: &FilterRing, tenant: u64, lease: &repr::RingLease, mem: &[u8]) -> Result<repr::PluginGrant, u64> {
+    let mut result = [0u64; 5];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wasm_read_grant` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(mem, |view_mem| unsafe { vesper_nexus_wasm_read_grant(result.as_mut_ptr(), h.words.as_ptr().cast_mut(), tenant as i64, (lease as *const repr::RingLease).cast_mut().cast::<u64>(), view_mem, fail.as_mut_ptr()) });
+    match fail[0] {
+        0 => Ok(vesper_port_abi::mirror_from_words::<repr::PluginGrant>(&result[0..])),
+        1 => Err(<u64 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wasm_read_grant"),
     }
 }
 
@@ -5887,6 +6068,16 @@ pub fn wasm_run_isolated(bytes: &[u8], capacity: u64, job: &repr::PluginCall, ma
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_nexus_wasm_run_isolated(result.as_mut_ptr(), view_bytes, capacity as i64, (job as *const repr::PluginCall).cast_mut().cast::<u64>(), max_slices as i64) });
     vesper_port_abi::mirror_from_words::<repr::PluginExit>(&result[0..])
+}
+
+/// Calls `wasm_run_scoped` of the Vesper library `nexus` (`vesper_nexus_wasm_run_scoped`).
+pub fn wasm_run_scoped(bytes: &[u8], capacity: u64, calls: &[repr::PluginCall], trace: &mut [repr::PluginEvent]) -> repr::HostExit {
+    let mut result = [0u64; 7];
+    // SAFETY: `vesper_nexus_wasm_run_scoped` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_mirror_slice(calls, |view_calls| vesper_port_abi::with_mirror_slice_mut(trace, |view_trace| unsafe { vesper_nexus_wasm_run_scoped(result.as_mut_ptr(), view_bytes, capacity as i64, view_calls, view_trace) })));
+    vesper_port_abi::mirror_from_words::<repr::HostExit>(&result[0..])
 }
 
 /// Calls `wasm_schedule` of the Vesper library `nexus` (`vesper_nexus_wasm_schedule`).
@@ -6003,6 +6194,21 @@ pub fn wasm_tenant_free(h: &TenantRings, tenant: u64) -> Result<u64, u64> {
         0 => Ok(raw as u64),
         1 => Err(<u64 as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_nexus_wasm_tenant_free"),
+    }
+}
+
+/// Calls `wasm_tenant_grant` of the Vesper library `nexus` (`vesper_nexus_wasm_tenant_grant`).
+pub fn wasm_tenant_grant(h: &TenantRings, tenant: u64, lease: &repr::RingLease) -> Result<repr::PluginGrant, u64> {
+    let mut result = [0u64; 5];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wasm_tenant_grant` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_nexus_wasm_tenant_grant(result.as_mut_ptr(), h.words.as_ptr().cast_mut(), tenant as i64, (lease as *const repr::RingLease).cast_mut().cast::<u64>(), fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(vesper_port_abi::mirror_from_words::<repr::PluginGrant>(&result[0..])),
+        1 => Err(<u64 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wasm_tenant_grant"),
     }
 }
 
@@ -6147,6 +6353,20 @@ pub fn wit_bindings(source: &[u8], world: &str) -> Result<GeneratedWit, u64> {
         0 => Ok(unsafe { GeneratedWit::from_words(&result[0..]) }),
         1 => Err(<u64 as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_nexus_wit_bindings"),
+    }
+}
+
+/// Calls `wit_missing_export` of the Vesper library `nexus` (`vesper_nexus_wit_missing_export`).
+pub fn wit_missing_export(source: &[u8], world: &str, guest: &[u8]) -> Result<Vec<u8>, u64> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wit_missing_export` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(source, |view_source| vesper_port_abi::with_str(world, |view_world| vesper_port_abi::with_slice(guest, |view_guest| unsafe { vesper_nexus_wit_missing_export(view_source, view_world, view_guest, fail.as_mut_ptr()) })));
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }),
+        1 => Err(<u64 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wit_missing_export"),
     }
 }
 
