@@ -3,7 +3,8 @@ use @vesper/ast::{
     StmtNode, VariantNode, ast_clone_in_heap, PARAM_INDEX_SELECTOR_NAME, OUT_RECEIVER_MARKER,
     EX_UNARY, TYPE_FUNCTION, FUNCTION_PARAM_WORDS, expr_at, list_at, list_len, none, type_at,
     type_name, pat_at, GenericNode, EX_LITERAL, EX_BINARY, lit_at, LIT_INT, EffectsNode, EffectNode,
-    FnNode, ClauseNode, PAT_CONSTRUCTOR, TYPE_TUPLE, TYPE_PART_I_EXPR, TYPE_NAMED
+    FnNode, ClauseNode, PAT_CONSTRUCTOR, TYPE_TUPLE, TYPE_PART_I_EXPR, TYPE_NAMED, TYPE_INFER,
+    PARAM_INDEX_RANGE_NAME
 };
 use @vesper/check-collect::{name_text};
 use @vesper/check-data::types::{TyPass};
@@ -242,6 +243,133 @@ fn fixed_extent(in a: Ast, ty: u32) -> u64 {
         return NO_EXTENT;
     }
     count
+}
+
+// A parameter selector `out x[..2]: [T; n]` is the marker type applied to the
+// array type and the selector. The callee keeps the array's layout and index
+// space but owes only the selected elements.
+const SELECTOR_ARGUMENTS: u64 = 2;
+const SELECTOR_ARRAY_INDEX: u64 = 0;
+const SELECTOR_INDEX: u64 = 1;
+const RANGE_ARGUMENTS: u64 = 2;
+const RANGE_START_INDEX: u64 = 0;
+const RANGE_END_INDEX: u64 = 1;
+
+fn selector_type(in a: Ast, ty: u32) -> bool {
+    let id = type_name(in a, ty);
+    id != none() && named(in a, id, PARAM_INDEX_SELECTOR_NAME)
+}
+
+// The value of a literal `@N`-style part, or `NO_EXTENT`.
+fn part_literal(in a: Ast, ty: u32) -> u64 {
+    let part = type_at(in a, ty);
+    if part.kind != TYPE_PART_I_EXPR {
+        return NO_EXTENT;
+    }
+    let e = expr_at(in a, part.a);
+    if e.kind != EX_LITERAL {
+        return NO_EXTENT;
+    }
+    let lit = lit_at(in a, e.a);
+    if lit.kind == LIT_INT && !lit.neg && lit.hi == 0 {
+        return lit.bits;
+    }
+    NO_EXTENT
+}
+
+fn array_len(in a: Ast, ty: u32) -> u64 {
+    let shape = type_at(in a, ty);
+    if shape.kind == TYPE_TUPLE {
+        return list_len(in a, shape.a);
+    }
+    fixed_extent(in a, ty)
+}
+
+// One bound of an interval selector: an omitted one uses `default`.
+fn selector_bound(in a: Ast, ty: u32, default: u64) -> u64 {
+    if type_at(in a, ty).kind == TYPE_INFER {
+        return default;
+    }
+    part_literal(in a, ty)
+}
+
+// The distinct in-bounds indices a selector names, in the order spelled.
+// False when the selector is not a constant interval or index list.
+fn select_indices(in a: Ast, ty: u32, inout picked: ChunkSeq[u64]) -> bool {
+    let args = type_at(in a, ty).b;
+    if list_len(in a, args) != SELECTOR_ARGUMENTS {
+        return false;
+    }
+    let len = array_len(in a, list_at(in a, args, SELECTOR_ARRAY_INDEX));
+    if len == NO_EXTENT || len > MAX_FIXED_EXTENT {
+        return false;
+    }
+    let selector = list_at(in a, args, SELECTOR_INDEX);
+    let shape = type_at(in a, selector);
+    if shape.kind == TYPE_NAMED && named(in a, shape.a, PARAM_INDEX_RANGE_NAME) {
+        if list_len(in a, shape.b) != RANGE_ARGUMENTS {
+            return false;
+        }
+        let low = selector_bound(in a, list_at(in a, shape.b, RANGE_START_INDEX), 0);
+        let high = selector_bound(in a, list_at(in a, shape.b, RANGE_END_INDEX), len);
+        if low == NO_EXTENT || high == NO_EXTENT || low >= high || high > len {
+            return false;
+        }
+        for k in low..high {
+            picked.push(k);
+        }
+        return true;
+    }
+    if shape.kind != TYPE_TUPLE || list_len(in a, shape.a) == 0 {
+        return false;
+    }
+    for item in 0..list_len(in a, shape.a) {
+        let index = part_literal(in a, list_at(in a, shape.a, item));
+        if index == NO_EXTENT || index >= len {
+            return false;
+        }
+        let mut at: u64 = 0;
+        while at < picked.len() {
+            if picked.try_get(at) == Option::Some(index) {
+                return false;
+            }
+            at = wrapping_add(at, 1);
+        }
+        picked.push(index);
+    }
+    true
+}
+
+// The indices an `out` argument of `callee` at `slot` initializes, when that
+// parameter has a selector. `Some(false)` is an ordinary destination and
+// `None` a selector this pass cannot read.
+fn call_selection(
+    in a: Ast,
+    callee: ExprNode,
+    slot: u64,
+    inout picked: ChunkSeq[u64]
+) -> Option[bool] {
+    if callee.kind != EX_NAME || local_callable(in a, callee) {
+        return Option::Some(false);
+    }
+    for i in 0..a.fns.len() {
+        let f = a.fns.at(i)?;
+        if f.name != callee.a {
+            continue;
+        }
+        if slot >= list_len(in a, f.params) {
+            return Option::Some(false);
+        }
+        let p = a.params.get(idx_from_raw[ParamNode](list_at(in a, f.params, slot)))?;
+        if !selector_type(in a, p.ty) {
+            return Option::Some(false);
+        }
+        if !select_indices(in a, p.ty, inout picked) {
+            return Option::None;
+        }
+        return Option::Some(true);
+    }
+    Option::Some(false)
 }
 
 struct Layout {
@@ -484,6 +612,9 @@ struct Writes {
     breaks: ChunkSeq[Flow],
     break_bits: ChunkSeq[u8],
     steps: u64,
+    // The indices of the array argument a call with a selector initializes.
+    // Empty for an ordinary destination.
+    selection: ChunkSeq[u64],
 }
 
 fn initialize(in a: Ast, in tree: Layout, expr: u32, inout writes: Writes) -> Option[u64] {
@@ -783,6 +914,28 @@ fn access_leaves(
         return Option::Some(0);
     }
     let mut written: u64 = 0;
+    if writes.selection.len() != 0 {
+        // Only the selected elements of the array, counted from the window.
+        let floor = if windowed { low } else { 0 };
+        let width = if windowed {
+            wrapping_sub(high, low)
+        } else {
+            element_count(in tree, node)
+        };
+        let mut picked = ChunkSeq::new[u64]();
+        picked.extend(in writes.selection.as_slice());
+        for index in picked {
+            if index >= width {
+                writes.invalid = expr;
+                return Option::None;
+            }
+            let position = wrapping_add(floor, index);
+            let child = find_child(in tree, node, wrapping_add(ELEMENT_BASE, n32(position)))?;
+            written = wrapping_add(written, claim_leaves(in tree, child, inout writes, expr)?);
+        }
+        writes.approved.push(root);
+        return Option::Some(written);
+    }
     if windowed {
         for position in low..high {
             let child = match find_child(in tree, node, wrapping_add(ELEMENT_BASE, n32(position))) {
@@ -799,6 +952,8 @@ fn access_leaves(
 }
 
 const LEAF_MAYBE: u8 = 2;
+// A leaf outside a parameter selector: complete on entry and off limits.
+const LEAF_FOREIGN: u8 = 3;
 
 // Marks every leaf on which two paths disagree as written on only some of them.
 fn maybe_leaves(inout joined: ChunkSeq[u8], in other: ChunkSeq[u8]) {
@@ -820,7 +975,8 @@ fn initialized_count(in bits: ChunkSeq[u8]) -> u64 {
     let mut count: u64 = 0;
     let mut i: u64 = 0;
     while i < bits.len() {
-        if leaf_at(in bits, i) == 1 {
+        let bit = leaf_at(in bits, i);
+        if bit == 1 || bit == LEAF_FOREIGN {
             count = wrapping_add(count, 1);
         }
         i = wrapping_add(i, 1);
@@ -1002,7 +1158,8 @@ fn owns_linear(in tree: Layout, in writes: Writes) -> bool {
         let mut full = true;
         for leaf in first..last {
             // A leaf written on only some paths may still hold the value.
-            if writes.initialized.try_get(leaf) == Option::Some(0) {
+            let bit = writes.initialized.try_get(leaf);
+            if bit == Option::Some(0) || bit == Option::Some(LEAF_FOREIGN) {
                 full = false;
                 break;
             }
@@ -1449,7 +1606,14 @@ fn walk(
                         continue;
                     }
                 }
+                let mut picked = ChunkSeq::new[u64]();
+                let selects = call_selection(in a, callee, i, inout picked)?;
+                if selects && tree.slice {
+                    return Option::None;
+                }
+                writes.selection = picked;
                 let n = initialize(in a, in tree, arg.expr, inout writes)?;
+                writes.selection.clear();
                 if n != 0 && result.pending != none() {
                     return Option::None;
                 }
@@ -1541,7 +1705,8 @@ fn writes_new(full: u64) -> Writes {
         counters: ChunkSeq::new[u64](),
         breaks: ChunkSeq::new[Flow](),
         break_bits: ChunkSeq::new[u8](),
-        steps: 0
+        steps: 0,
+        selection: ChunkSeq::new[u64]()
     }
 }
 
@@ -1717,14 +1882,16 @@ fn proven_destination(in a: Ast, id: u32, in proven: ChunkSeq[u32]) -> bool {
 pub struct DestinationFormals {
     names: ChunkSeq[String],
     slots: ChunkSeq[u64],
-    needs_storage: ChunkSeq[bool]
+    needs_storage: ChunkSeq[bool],
+    selects: ChunkSeq[bool]
 }
 
 pub fn destination_formals() -> DestinationFormals {
     DestinationFormals {
         names: ChunkSeq::new[String](),
         slots: ChunkSeq::new[u64](),
-        needs_storage: ChunkSeq::new[bool]()
+        needs_storage: ChunkSeq::new[bool](),
+        selects: ChunkSeq::new[bool]()
     }
 }
 
@@ -1738,6 +1905,7 @@ pub fn collect_destinations(in a: Ast, inout formals: DestinationFormals) {
                         formals.names.push(name_text(in a, f.name));
                         formals.slots.push(k);
                         formals.needs_storage.push(!slice_type(in a, p.ty));
+                        formals.selects.push(selector_type(in a, p.ty));
                     }
                 }
             }
@@ -1935,6 +2103,10 @@ fn calls_match(
             if names.try_get(k) != Option::Some(target.a) || local_callable(in a, target) {
                 continue;
             }
+            // A selector narrows the claim by the callee's own indices.
+            if formals.selects.try_get(k) == Option::Some(true) && !named_function(in a, target.a) {
+                return false;
+            }
             let slot = formals.slots.try_get(k).unwrap_or(list_len(in a, call.c));
             if remaining == 0 || slot >= list_len(in a, call.c) {
                 return false;
@@ -2018,6 +2190,32 @@ pub fn destination_conflict(in a: Ast) -> Option[u32] {
     Option::None
 }
 
+// Marks every element outside `picked` as complete and off limits, and
+// returns how many leaves that is.
+fn foreign_leaves(in tree: Layout, in picked: ChunkSeq[u64], inout writes: Writes) -> u64 {
+    let mut foreign: u64 = 0;
+    for k in 0..element_count(in tree, 0) {
+        let mut chosen = false;
+        for index in picked {
+            if index == k {
+                chosen = true;
+            }
+        }
+        if chosen {
+            continue;
+        }
+        if let Option::Some(child) = find_child(in tree, 0, wrapping_add(ELEMENT_BASE, n32(k))) {
+            let first = tree.first.try_get(child).unwrap_or(0);
+            let limit = tree.limit.try_get(child).unwrap_or(0);
+            for leaf in first..limit {
+                writes.initialized.try_set(leaf, LEAF_FOREIGN);
+                foreign = wrapping_add(foreign, 1);
+            }
+        }
+    }
+    foreign
+}
+
 pub fn destinations(in a: Ast) -> Destinations {
     let mut formals = destination_formals();
     collect_destinations(in a, inout formals);
@@ -2026,15 +2224,9 @@ pub fn destinations(in a: Ast) -> Destinations {
 
 pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> Destinations {
     let mut count: u64 = 0;
-    let selector = a.names.lookup(in PARAM_INDEX_SELECTOR_NAME);
     for i in 0..a.params.len() {
         if let Option::Some(p) = a.params.at(i) {
             if p.pass == TyPass::Out {
-                if let Option::Some(marker) = selector {
-                    if type_name(in a, p.ty) == marker.id() {
-                        return Destinations::OutUnsupported;
-                    }
-                }
                 count = wrapping_add(count, 1);
             }
         }
@@ -2093,12 +2285,25 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
                         return Destinations::OutUnsupported;
                     }
                     let mut tree = empty_layout();
-                    let full = match layout(in a, p.name, p.ty, none(), 0, inout tree) {
+                    let mut picked = ChunkSeq::new[u64]();
+                    let selects = selector_type(in a, p.ty);
+                    let spelled = if selects {
+                        if !select_indices(in a, p.ty, inout picked) {
+                            return Destinations::OutUnsupported;
+                        }
+                        list_at(in a, type_at(in a, p.ty).b, SELECTOR_ARRAY_INDEX)
+                    } else {
+                        p.ty
+                    };
+                    let full = match layout(in a, p.name, spelled, none(), 0, inout tree) {
                         Option::Some(n) => n,
                         Option::None => return Destinations::OutUnsupported,
                     };
                     let mut writes = writes_new(full);
-                    let entry = Flow { pending: none(), upper: none(), written: 0, live: true };
+                    let mut entry = Flow { pending: none(), upper: none(), written: 0, live: true };
+                    if selects {
+                        entry.written = foreign_leaves(in tree, in picked, inout writes);
+                    }
                     let body = expr_at(in a, f.body);
                     tree.params = f.params;
                     tree.start = body.start;
@@ -2170,6 +2375,11 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
             if p.pass == TyPass::Out {
                 let mut param = p;
                 param.pass = TyPass::Inout;
+                if selector_type(in a, p.ty) {
+                    // The callee keeps the whole array; the selector only
+                    // narrowed what it owes.
+                    param.ty = list_at(in a, type_at(in a, p.ty).b, SELECTOR_ARRAY_INDEX);
+                }
                 lowered.params.set(idx_from_raw[ParamNode](n32(i)), param);
             }
         }
