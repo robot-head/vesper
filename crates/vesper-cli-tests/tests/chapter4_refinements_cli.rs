@@ -273,3 +273,37 @@ fn refined_closure_parameters_are_never_erased_unchecked() {
     .codes();
     assert!(!ok);
 }
+
+#[test]
+fn pointer_sized_integers_are_refinable() {
+    let source = |call: &str| {
+        format!(
+            "fn f(n: {{ v: usize | v > 0 && v <= 64 }}) -> usize {{ n }}
+            fn main() -> usize {{ {call} }}"
+        )
+    };
+    accept(&source("f(8)"));
+    reject(&source("f(0)"));
+}
+
+#[test]
+fn named_constants_may_appear_in_predicates() {
+    let source = |call: &str| {
+        format!(
+            "const MAX_LEN: u64 = 4096;
+            fn f(n: {{ v: u64 | v <= MAX_LEN }}) -> u64 {{ n }}
+            fn main() -> u64 {{ {call} }}"
+        )
+    };
+    accept(&source("f(100)"));
+    reject(&source("f(5000)"));
+    let ranged = |call: &str| {
+        format!(
+            "const LIMIT: usize = 64;
+            fn f(n: usize is 1..=LIMIT) -> usize where n <= LIMIT {{ n }}
+            fn main() -> usize {{ {call} }}"
+        )
+    };
+    accept(&ranged("f(8)"));
+    reject(&ranged("f(65)"));
+}

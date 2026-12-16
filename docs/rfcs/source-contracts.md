@@ -172,6 +172,11 @@ ones above. `refine_surface.ves` runs on a clone before the refinement gate:
   strong update through it (`inout x: Small ~> { v: u8 | v == x +% 1 }`) is
   proved. Aliases of unrefined types still decline with `type-validity`.
 
+- Predicates may name `usize` and `isize` (modelled at 64 bits, the width of
+  every natively built target today) and module constants with an integer
+  value (`const MAX_LEN: u64 = 4096;`), including as range bounds
+  (`n: usize is 1..=MAX_LEN`).
+
 `ensures` is not rewritten: `@vesper/verify-source` reads `requires` and
 `ensures` from the signature, proves them (the result is `result`, the entry
 value `old(x)`) and erases them before the checker runs. Type-level index
