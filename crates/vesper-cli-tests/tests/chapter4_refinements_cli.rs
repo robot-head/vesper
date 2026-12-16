@@ -220,3 +220,17 @@ fn where_predicates_extend_refined_aliases_without_changing_them() {
 fn suffixed_range_bounds_are_not_silently_retyped() {
     reject("fn f(x: u8 is 1u16..=9u16) -> u8 { x } fn main() -> u8 { f(3) }");
 }
+
+#[test]
+fn refined_alias_fields_are_never_erased_unchecked() {
+    // `main` has no refined signature, but it builds a struct whose field has
+    // a refined alias type: the checker must not accept the unchecked `100`.
+    let (ok, _) = Source::new(
+        "type Small = { v: u8 | v < 10 };
+        copy struct S { value: Small }
+        fn keep(x: Small) -> u8 { x }
+        fn main() -> u8 { let s = S { value: 100 }; s.value }",
+    )
+    .codes();
+    assert!(!ok);
+}
