@@ -20,9 +20,10 @@
 // engine is this small graph so that a general solver can take its place
 // behind `disjoint_intervals` (#8146).
 
-use @vesper/check-core-typing::exprs::{Ck, Ex, ex_site, fn_index};
-use @vesper/check-data::util::{u32_at, u64_at};
-use @vesper/check-core-typing::methods::{is_method};
+use @vesper/check-core-typing::exprs::{Ck, Ex, Stmt, ex_site, fn_index};
+use @vesper/check-data::util::{u32_at, u64_at, u8_at};
+use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice};
+use self::linear::{ex_type};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -31,6 +32,11 @@ const NONE64: u64 = 18446744073709551615;
 const E_INT: u8 = 1;
 const E_NAME: u8 = 5;
 const E_CALL: u8 = 9;
+const E_BLOCK: u8 = 8;
+const E_FIELD: u8 = 10;
+const E_RETURN: u8 = 15;
+const E_BREAK: u8 = 20;
+const E_CONTINUE: u8 = 21;
 const E_UNARY: u8 = 11;
 const E_BINARY: u8 = 12;
 const E_IF: u8 = 13;
@@ -67,6 +73,14 @@ const BOUND_COUNT: u64 = 4;
 const WRAP_ARGUMENTS: u32 = 2;
 const WRAPPING_ADD: Str = "wrapping_add";
 const WRAPPING_SUB: Str = "wrapping_sub";
+const LEN_METHOD: Str = "len";
+// How a node of the graph was named: a name, the length of the sequence a name
+// binds, or a pure expression that no linear term covers.
+const ATOM_NAME: u8 = 0;
+const ATOM_LEN: u8 = 1;
+const ATOM_OPAQUE: u8 = 2;
+// The statements an early exit may sit in, and how deep a diverging block nests.
+const MAX_EXIT_DEPTH: u64 = 3;
 
 // A linear term: `node` is 0 for a constant, else a variable's node;
 // `off` is the constant, biased.
@@ -80,6 +94,9 @@ copy struct Lin {
 struct Graph {
     syms: ChunkSeq[u32],
     sites: ChunkSeq[u64],
+    kinds: ChunkSeq[u8],
+    // The expression of an opaque node (`NONE32` for the others).
+    shapes: ChunkSeq[u32],
     // Edge `y -> x` of weight `w` stands for `x - y <= w` (biased).
     from: ChunkSeq[u64],
     to: ChunkSeq[u64],
@@ -114,6 +131,8 @@ fn graph_new() -> Graph {
     Graph {
         syms: ChunkSeq::new[u32](),
         sites: ChunkSeq::new[u64](),
+        kinds: ChunkSeq::new[u8](),
+        shapes: ChunkSeq::new[u32](),
         from: ChunkSeq::new[u64](),
         to: ChunkSeq::new[u64](),
         weight: ChunkSeq::new[u64](),
@@ -123,11 +142,18 @@ fn graph_new() -> Graph {
     }
 }
 
-// The node of the name `sym` bound at `site`, added on first use
-// (`NONE64` past `MAX_VARS`).
-fn var_node(inout g: Graph, sym: u32, site: u64) -> u64 {
+// The node of the atom `kind` of `sym` bound at `site` (or of the opaque
+// expression `shape`), added on first use (`NONE64` past `MAX_VARS`).
+fn atom_node(inout g: Graph, in ck: Ck, kind: u8, sym: u32, site: u64, shape: u32) -> u64 {
     for i in 0..g.syms.len() {
-        if u32_at(in g.syms, i) == sym && u64_at(in g.sites, i) == site {
+        if u8_at(in g.kinds, i) != kind {
+            continue;
+        }
+        if kind == ATOM_OPAQUE {
+            if same_shape(in ck, u32_at(in g.shapes, i), shape, 0) {
+                return wrapping_add(i, 1);
+            }
+        } else if u32_at(in g.syms, i) == sym && u64_at(in g.sites, i) == site {
             return wrapping_add(i, 1);
         }
     }
@@ -136,7 +162,41 @@ fn var_node(inout g: Graph, sym: u32, site: u64) -> u64 {
     }
     g.syms.push(sym);
     g.sites.push(site);
+    g.kinds.push(kind);
+    g.shapes.push(shape);
     g.syms.len()
+}
+
+// Whether the pure expressions `a` and `b` are spelled alike over the same
+// bindings, so they hold one value.
+fn same_shape(in ck: Ck, a: u32, b: u32, depth: u64) -> bool {
+    if depth > MAX_DEPTH || widen_u64(a) >= ck.exs.len() || widen_u64(b) >= ck.exs.len() {
+        return false;
+    }
+    let x = ck.ex(a);
+    let y = ck.ex(b);
+    if x.kind != y.kind {
+        return false;
+    }
+    let next = wrapping_add(depth, 1);
+    if x.kind == E_INT {
+        return x.neg == y.neg && x.mag == y.mag && x.hi == y.hi;
+    }
+    if x.kind == E_NAME {
+        let site = ex_site(in ck, a);
+        return x.x == y.x && x.y == y.y && site != NONE64 && site == ex_site(in ck, b);
+    }
+    if x.kind == E_BINARY {
+        return x.y == y.y && same_shape(in ck, x.x, y.x, next) && same_shape(in ck, x.z, y.z, next);
+    }
+    if x.kind == E_FIELD {
+        return x.y == y.y && same_shape(in ck, x.x, y.x, next);
+    }
+    if x.kind == E_CALL {
+        // `s.len()` of one binding.
+        return x.n == 0 && y.n == 0 && same_shape(in ck, x.x, y.x, next);
+    }
+    false
 }
 
 // How a name's binding reads: not provably immutable, an opaque immutable
@@ -186,12 +246,111 @@ fn names_intrinsic(in ck: Ck, callee: Ex, want: Str) -> bool {
         && is_method(in ck, callee.x, want)
 }
 
+// Whether `e` is pure over immutable bindings: it holds one value wherever it
+// is read (`live`: where the call's arguments are, so a sequence's length may
+// appear).
+fn pure(in ck: Ck, e: u32, live: bool, depth: u64) -> bool {
+    if depth > MAX_DEPTH || widen_u64(e) >= ck.exs.len() {
+        return false;
+    }
+    let ex = ck.ex(e);
+    let next = wrapping_add(depth, 1);
+    if ex.kind == E_INT {
+        return ex.hi == 0;
+    }
+    if ex.kind == E_NAME {
+        let site = ex_site(in ck, e);
+        if ex.y != 0 || site == NONE64 {
+            return false;
+        }
+        let (kind, _) = binding_of(in ck, ex.x, site);
+        return kind != BIND_NONE;
+    }
+    if ex.kind == E_BINARY {
+        return pure(in ck, ex.x, live, next) && pure(in ck, ex.z, live, next);
+    }
+    if ex.kind == E_FIELD {
+        return pure(in ck, ex.x, live, next);
+    }
+    ex.kind == E_CALL && live && ex.n == 0 && length_receiver(in ck, ex) != NONE32
+}
+
+// The receiver of the call `ex` when it is `s.len()` of a sequence or slice
+// binding (`NONE32` otherwise).
+fn length_receiver(in ck: Ck, ex: Ex) -> u32 {
+    let callee = ck.ex(ex.x);
+    if callee.kind != E_FIELD || !is_method(in ck, callee.y, LEN_METHOD) {
+        return NONE32;
+    }
+    let base = ck.ex(callee.x);
+    if base.kind != E_NAME || base.y != 0 || ex_site(in ck, callee.x) == NONE64 {
+        return NONE32;
+    }
+    let ty = ex_type(in ck, callee.x);
+    if ty == NONE32 || !is_seq_or_slice(in ck, ty) {
+        return NONE32;
+    }
+    callee.x
+}
+
+// The node of the pure expression `e` that no linear term covers.
+fn opaque(inout g: Graph, in ck: Ck, e: u32, live: bool) -> Lin {
+    if !pure(in ck, e, live, 0) {
+        return bad();
+    }
+    // A length inside it is read at the call.
+    let node = atom_node(inout g, in ck, ATOM_OPAQUE, NONE32, NONE64, e);
+    if node == NONE64 {
+        return bad();
+    }
+    mark_lengths(inout g, in ck, e, 0);
+    Lin { ok: true, node: node, off: BIAS }
+}
+
+// Records every `s.len()` call inside `e` as consumed by a term.
+fn mark_lengths(inout g: Graph, in ck: Ck, e: u32, depth: u64) {
+    if depth > MAX_DEPTH || widen_u64(e) >= ck.exs.len() {
+        return;
+    }
+    let ex = ck.ex(e);
+    let next = wrapping_add(depth, 1);
+    if ex.kind == E_CALL {
+        g.calls.push(e);
+    } else if ex.kind == E_BINARY {
+        mark_lengths(inout g, in ck, ex.x, next);
+        mark_lengths(inout g, in ck, ex.z, next);
+    } else if ex.kind == E_FIELD {
+        mark_lengths(inout g, in ck, ex.x, next);
+    }
+}
+
+// The term for `s.len()`, read at the call.
+fn length(inout g: Graph, in ck: Ck, e: u32) -> Lin {
+    let receiver = length_receiver(in ck, ck.ex(e));
+    if receiver == NONE32 {
+        return bad();
+    }
+    let node = atom_node(
+        inout g,
+        in ck,
+        ATOM_LEN,
+        ck.ex(receiver).x,
+        ex_site(in ck, receiver),
+        NONE32
+    );
+    if node == NONE64 {
+        return bad();
+    }
+    g.calls.push(e);
+    Lin { ok: true, node: node, off: BIAS }
+}
+
 // The linear term of the expression `e`. `top`: `e` is a whole bound (or a
 // definition reached from one), where `wrapping_add` and `wrapping_sub` may
 // stand: a wrapped bound that is not a valid view bound fails its view before
 // the call lends anything. A checked `+` or `-` that overflowed has already
 // failed.
-fn parse(inout g: Graph, in ck: Ck, e: u32, depth: u64, top: bool) -> Lin {
+fn parse(inout g: Graph, in ck: Ck, e: u32, depth: u64, top: bool, live: bool) -> Lin {
     if depth > MAX_DEPTH || widen_u64(e) >= ck.exs.len() {
         return bad();
     }
@@ -215,22 +374,23 @@ fn parse(inout g: Graph, in ck: Ck, e: u32, depth: u64, top: bool) -> Lin {
             return bad();
         }
         if kind == BIND_LET {
-            let inner = parse(inout g, in ck, value, wrapping_add(depth, 1), top);
+            // The value was read where the `let` is, not at the call.
+            let inner = parse(inout g, in ck, value, wrapping_add(depth, 1), top, false);
             if inner.ok {
                 return inner;
             }
         }
-        let node = var_node(inout g, ex.x, site);
+        let node = atom_node(inout g, in ck, ATOM_NAME, ex.x, site, NONE32);
         if node == NONE64 {
             return bad();
         }
         return Lin { ok: true, node: node, off: BIAS };
     }
     if ex.kind == E_BINARY && (ex.y == B_ADD || ex.y == B_SUB) {
-        let l = parse(inout g, in ck, ex.x, wrapping_add(depth, 1), false);
-        let r = parse(inout g, in ck, ex.z, wrapping_add(depth, 1), false);
+        let l = parse(inout g, in ck, ex.x, wrapping_add(depth, 1), false, live);
+        let r = parse(inout g, in ck, ex.z, wrapping_add(depth, 1), false, live);
         if !l.ok || !r.ok {
-            return bad();
+            return opaque(inout g, in ck, e, live);
         }
         if r.node == 0 {
             return shifted(l, r.off, ex.y == B_SUB);
@@ -238,7 +398,13 @@ fn parse(inout g: Graph, in ck: Ck, e: u32, depth: u64, top: bool) -> Lin {
         if l.node == 0 && ex.y == B_ADD {
             return shifted(r, l.off, false);
         }
-        return bad();
+        return opaque(inout g, in ck, e, live);
+    }
+    if ex.kind == E_BINARY || ex.kind == E_FIELD {
+        return opaque(inout g, in ck, e, live);
+    }
+    if ex.kind == E_CALL && ex.n == 0 && live {
+        return length(inout g, in ck, e);
     }
     if ex.kind == E_CALL && top && ex.n == WRAP_ARGUMENTS {
         let callee = ck.ex(ex.x);
@@ -254,8 +420,8 @@ fn parse(inout g: Graph, in ck: Ck, e: u32, depth: u64, top: bool) -> Lin {
             Option::Some(a) => a,
             Option::None => return bad(),
         };
-        let l = parse(inout g, in ck, first.expr, wrapping_add(depth, 1), false);
-        let r = parse(inout g, in ck, second.expr, wrapping_add(depth, 1), false);
+        let l = parse(inout g, in ck, first.expr, wrapping_add(depth, 1), false, live);
+        let r = parse(inout g, in ck, second.expr, wrapping_add(depth, 1), false, live);
         if !l.ok || !r.ok || r.node != 0 || l.node == 0 {
             return bad();
         }
@@ -325,8 +491,8 @@ fn add_condition(inout g: Graph, in ck: Ck, e: u32, truth: bool, depth: u64) {
     if op < B_EQ || op > B_GE || op == B_NE {
         return;
     }
-    let l = parse(inout g, in ck, ex.x, wrapping_add(depth, 1), false);
-    let r = parse(inout g, in ck, ex.z, wrapping_add(depth, 1), false);
+    let l = parse(inout g, in ck, ex.x, wrapping_add(depth, 1), false, false);
+    let r = parse(inout g, in ck, ex.z, wrapping_add(depth, 1), false, false);
     if !l.ok || !r.ok {
         return;
     }
@@ -362,7 +528,59 @@ fn collect(inout g: Graph, in ck: Ck, call: Ex) {
                 add_condition(inout g, in ck, ex.x, false, 0);
             }
         }
+        if ex.kind == E_BLOCK {
+            early_exits(inout g, in ck, ex, call);
+        }
         k = ck.next_enclosing(wrapping_add(k, 1), call.start, call.end);
+    }
+}
+
+fn stmt_at(in ck: Ck, i: u64) -> Stmt {
+    match ck.stmts.try_get(i) {
+        Option::Some(s) => s,
+        Option::None => Stmt { is_let: false, mutable: false, pat: 0, ty: 0, value: NONE32 },
+    }
+}
+
+// Whether `e` leaves its block: `return`, `break` or `continue`, or a block
+// that ends in one.
+fn exits(in ck: Ck, e: u32, depth: u64) -> bool {
+    if depth > MAX_EXIT_DEPTH || widen_u64(e) >= ck.exs.len() {
+        return false;
+    }
+    let ex = ck.ex(e);
+    if ex.kind == E_RETURN || ex.kind == E_BREAK || ex.kind == E_CONTINUE {
+        return true;
+    }
+    if ex.kind != E_BLOCK {
+        return false;
+    }
+    if ex.x != NONE32 {
+        return exits(in ck, ex.x, wrapping_add(depth, 1));
+    }
+    if ex.n == 0 {
+        return false;
+    }
+    let last = stmt_at(in ck, wrapping_add(widen_u64(ex.a), wrapping_sub(widen_u64(ex.n), 1)));
+    !last.is_let && last.value != NONE32 && exits(in ck, last.value, wrapping_add(depth, 1))
+}
+
+// The statements of `block` before the call that are `if c { exit }`: the
+// call runs only when `c` is false.
+fn early_exits(inout g: Graph, in ck: Ck, block: Ex, call: Ex) {
+    for i in 0..widen_u64(block.n) {
+        let stmt = stmt_at(in ck, wrapping_add(widen_u64(block.a), i));
+        if stmt.is_let || stmt.value == NONE32 || widen_u64(stmt.value) >= ck.exs.len() {
+            continue;
+        }
+        let guard = ck.ex(stmt.value);
+        if guard.kind == E_IF
+            && guard.end <= call.start
+            && guard.z == NONE32
+            && exits(in ck, guard.y, 0)
+        {
+            add_condition(inout g, in ck, guard.x, false, 0);
+        }
     }
 }
 
@@ -456,7 +674,7 @@ pub fn disjoint_intervals(in ck: Ck, call: Ex, a_lo: u32, a_hi: u32, b_lo: u32, 
     let mut terms: ChunkSeq[Lin] = ChunkSeq::new[Lin]();
     for i in 0..BOUND_COUNT {
         let before = g.guard_nodes.len();
-        let t = parse(inout g, in ck, ids[i], 0, true);
+        let t = parse(inout g, in ck, ids[i], 0, true, true);
         if !t.ok {
             return false;
         }
