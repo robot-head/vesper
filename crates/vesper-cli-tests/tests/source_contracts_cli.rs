@@ -168,3 +168,35 @@ fn array_strong_updates_preserve_siblings_and_snapshots() {
     reject(&ARRAY.replace("xs[1] = 7;", "xs[0] = 7;"));
     reject(&ARRAY.replace("== 7", "== 8"));
 }
+
+const NON_ZERO: &str = "fn pick(x: u64) -> Option[{ v: u64 | v != 0 }] {
+        if x == 0 { return None; }
+        Some(x)
+    }
+    fn main() -> u64 { match pick(7) { Some(n) => n, None => 0 } }";
+
+#[test]
+fn refined_scalars_inside_option() {
+    accept(NON_ZERO);
+    // Some(0) is reachable once the guard no longer excludes zero.
+    reject(&NON_ZERO.replace("x == 0", "x == 1"));
+    reject("fn pick() -> Option[{ v: u64 | v != 0 }] { Some(0) } fn main() -> u64 { 0 }");
+    reject("fn pick(x: u64) -> Option[{ v: u64 | v != 0 }] { Some(x) } fn main() -> u64 { 0 }");
+    accept("fn pick() -> Option[{ v: u64 | v != 0 }] { None } fn main() -> u64 { 0 }");
+    // A present payload carries its predicate into the arm that binds it.
+    let get = "fn get(o: Option[{ v: u64 | v != 0 }]) -> { n: u64 | n != 0 } {
+        match o { Some(n) => n, None => 1 }
+    }";
+    accept(&format!("{get} fn main() -> u64 {{ get(Some(3)) }}"));
+    accept(&format!("{get} fn main() -> u64 {{ get(None) }}"));
+    reject(&format!("{get} fn main() -> u64 {{ get(Some(0)) }}"));
+    reject(&get.replace("None => 1", "None => 0"));
+}
+
+#[test]
+fn refined_option_programs_run() {
+    let source = Source::new(NON_ZERO);
+    let out = support::vesper().arg("run").arg(&source.path).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "7");
+}
