@@ -79,6 +79,10 @@ copy struct Ticket {
     name: u32,
     owner: u32,
     call: u32,
+    // The parameters of the function the call resolved to, or `none()`,
+    // and whether its first parameter is the receiver of a method call.
+    params: u32,
+    receiver: bool,
     bytes: u64,
     active: bool,
     moved: u32
@@ -137,13 +141,13 @@ fn named(in a: Ast, name: u32) -> Option[FnNode] {
     a.fns.at(widen_u64(node))
 }
 
-// Method `name` of the inherent impl on `head`. With no known head, the
-// one method of that name in any impl; a name two impls share is unknown.
+// Method `name` of the inherent impl on `head`; a name two of its impls
+// share is unknown.
 fn method(in a: Ast, head: u32, name: u32) -> Option[FnNode] {
     let mut found = none();
     for i in 0..a.impls.len() {
         if let Option::Some(imp) = a.impls.at(i) {
-            if head != none() && type_name(in a, imp.ty) != head {
+            if type_name(in a, imp.ty) != head {
                 continue;
             }
             for j in 0..list_len(in a, imp.methods) {
@@ -649,24 +653,18 @@ fn same_loan_type(in a: Ast, left: u32, right: u32) -> bool {
     true
 }
 
-fn loan_matches(in a: Ast, call: u32, index: u64, ty: u32) -> bool {
-    let x = expr_at(in a, call);
-    if x.kind == EX_CALL {
-        let callee = expr_at(in a, x.a);
-        // A method's escrow parameters follow its receiver.
-        let (target, offset) = if callee.kind == EX_FIELD {
-            (method(in a, none(), callee.b), 1)
-        } else {
-            (named(in a, callee.a), 0)
-        };
-        if let Option::Some(f) = target {
-            let i = escrow_index(in a, call, index) +% offset;
-            if i < list_len(in a, f.params) {
-                return same_loan_type(in a, param(in a, f.params, i).ty, ty);
-            }
-        }
+// Whether loan `index` of the call that made `t` has type `ty` in the
+// function the call resolved to when the ticket was made.
+fn loan_matches(in a: Ast, t: Ticket, index: u64, ty: u32) -> bool {
+    if t.params == none() || expr_at(in a, t.call).kind != EX_CALL {
+        return false;
     }
-    false
+    // A method's escrow parameters follow its receiver.
+    let mut i = escrow_index(in a, t.call, index);
+    if t.receiver {
+        i = i +% 1;
+    }
+    i < list_len(in a, t.params) && same_loan_type(in a, param(in a, t.params, i).ty, ty)
 }
 
 fn add_grade(inout p: Proof, at: ExprNode, left: u64, right: u64) -> u64 {
@@ -804,7 +802,16 @@ fn escrow_pool(in a: Ast, inout p: Proof, f: FnNode, x: ExprNode) {
     fail(inout p, x, GateReason::PoolUnknown);
 }
 
-fn bind_ticket(in a: Ast, inout p: Proof, id: u32, binding: u32, owner: u32, bytes: u64) {
+fn bind_ticket(
+    in a: Ast,
+    inout p: Proof,
+    id: u32,
+    binding: u32,
+    owner: u32,
+    bytes: u64,
+    params: u32,
+    receiver: bool
+) {
     if binding == none() || !linear_struct(in a, owner) {
         if bytes != 0 {
             fail(inout p, expr_at(in a, id), GateReason::EscrowCustody);
@@ -818,7 +825,16 @@ fn bind_ticket(in a: Ast, inout p: Proof, id: u32, binding: u32, owner: u32, byt
             }
         }
     }
-    p.live.push(Ticket { name: binding, owner, call: id, bytes, active: true, moved: none() });
+    p.live.push(Ticket {
+        name: binding,
+        owner,
+        call: id,
+        params,
+        receiver,
+        bytes,
+        active: true,
+        moved: none()
+    });
 }
 
 fn parameter_pass(in a: Ast, f: FnNode, name: u32) -> u8 {
@@ -980,7 +996,8 @@ fn call(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
                 fail(inout p, x, GateReason::EscrowCustody);
             }
         }
-        bind_ticket(in a, inout p, id, binding, owner, bytes);
+        let callee = if target.is_some() { params } else { none() };
+        bind_ticket(in a, inout p, id, binding, owner, bytes, callee, receiver);
     }
 }
 
@@ -1767,7 +1784,7 @@ fn check_slice(in a: Ast, inout p: Proof, h: ExprNode, cut: Cut, at: ExprNode) {
                     let q = param(in a, r.params, j);
                     let name = if q.pass == TyPass::Escrow {
                         let place = escrow_at(in a, t.call, loan);
-                        if !loan_matches(in a, t.call, loan, q.ty) {
+                        if !loan_matches(in a, t, loan, q.ty) {
                             valid = false;
                         }
                         loan = wrapping_add(loan, 1);
@@ -2664,7 +2681,7 @@ fn walk(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
                 walk(in a, inout p, f, list_at(in a, x.b, i), none());
                 i = wrapping_add(i, PAIR);
             }
-            bind_ticket(in a, inout p, id, binding, x.a, 0);
+            bind_ticket(in a, inout p, id, binding, x.a, 0, none(), false);
         },
         EX_MATCH => {
             walk(in a, inout p, f, x.a, none());
