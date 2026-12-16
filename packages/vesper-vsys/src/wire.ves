@@ -1,6 +1,8 @@
 // Wire struct layout compiler (`vesper_ffi::Registry::compile`).
 use self::lexer::{VsysError, err_duplicate, err_limit, err_type, fail_vsys};
 
+const MAX_WIRE_DEPTH: u64 = 128;
+const MAX_WIRE_FIELDS: u64 = 65536;
 const MAX_WIRE_STRUCT_BYTES: u64 = 1048576;
 
 pub fn wt_int() -> u8 {
@@ -95,11 +97,16 @@ fn visit_struct(
     inout defs: ChunkSeq[WireStructDef],
     in fields: Slice[WireField],
     in arena: Slice[u8],
-    inout visiting: ChunkSeq[u64],
+    inout visiting: [u64; MAX_WIRE_DEPTH],
+    depth: u64,
     inout budget: u64
 ) -> (u64, u64) eff [Fail[VsysError]] {
     for i in 0..visiting.len() {
-        let seen = visiting.try_get(i).unwrap_or(0);
+        if i == depth {
+            visiting[i] = def_index;
+            break;
+        }
+        let seen = visiting[i];
         if seen == def_index {
             let def = match defs.try_get(def_index) {
                 Option::Some(w) => w,
@@ -108,7 +115,7 @@ fn visit_struct(
             return fail_vsys(err_type(), def.span_start, def.span_end, 100);
         }
     }
-    if visiting.len() >= 128 {
+    if depth >= visiting.len() {
         let def = match defs.try_get(def_index) {
             Option::Some(w) => w,
             Option::None => return (0, 1),
@@ -122,12 +129,11 @@ fn visit_struct(
     if def.alignment != 0 {
         return (def.size, def.alignment);
     }
-    visiting.push(def_index);
     let mut size: u64 = 0;
     let mut alignment: u64 = 1;
     let max_u64: u64 = 18446744073709551615;
     for field_pos in 0..def.field_count {
-        let field_index = wrapping_add(def.field_start, field_pos);
+        let field_index = def.field_start +% field_pos;
         let field = match fields.try_get(field_index) {
             Option::Some(x) => x,
             Option::None => continue,
@@ -135,12 +141,12 @@ fn visit_struct(
         if budget == 0 {
             return fail_vsys(err_limit(), field.span_start, field.span_end, 102);
         }
-        budget = wrapping_sub(budget, 1);
+        budget = budget -% 1;
         if field.name_start == field.name_end {
             return fail_vsys(err_type(), field.span_start, field.span_end, 103);
         }
         for prev_pos in 0..field_pos {
-            let prev_field = match fields.try_get(wrapping_add(def.field_start, prev_pos)) {
+            let prev_field = match fields.try_get(def.field_start +% prev_pos) {
                 Option::Some(x) => x,
                 Option::None => continue,
             };
@@ -183,36 +189,36 @@ fn visit_struct(
                 in fields,
                 in arena,
                 inout visiting,
+                depth +% 1,
                 inout budget
             );
             field_size = sub_size;
             field_align = sub_align;
         }
-        if (size & wrapping_sub(field_align, 1)) != 0 {
+        if (size & (field_align -% 1)) != 0 {
             return fail_vsys(err_type(), field.span_start, field.span_end, 106);
         }
-        if size > wrapping_sub(max_u64, field_size) {
+        if size > (max_u64 -% field_size) {
             return fail_vsys(err_type(), field.span_start, field.span_end, 107);
         }
-        size = wrapping_add(size, field_size);
+        size = size +% field_size;
         if field_align > alignment {
             alignment = field_align;
         }
     }
-    if (size & wrapping_sub(alignment, 1)) != 0 {
+    if (size & (alignment -% 1)) != 0 {
         return fail_vsys(err_type(), def.span_start, def.span_end, 108);
     }
     if size > MAX_WIRE_STRUCT_BYTES {
         return fail_vsys(err_limit(), def.span_start, def.span_end, 110);
     }
-    let _ = visiting.pop();
     let updated = WireStructDef {
         name_start: def.name_start,
         name_end: def.name_end,
         field_start: def.field_start,
         field_count: def.field_count,
-        size: size,
-        alignment: alignment,
+        size,
+        alignment,
         span_start: def.span_start,
         span_end: def.span_end,
     };
@@ -225,9 +231,9 @@ pub fn compile_all(
     in fields: Slice[WireField],
     in arena: Slice[u8]
 ) eff [Fail[VsysError]] {
-    let mut visiting: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut budget: u64 = 65536;
+    let mut visiting: [u64; MAX_WIRE_DEPTH] = [0; 128];
+    let mut budget = MAX_WIRE_FIELDS;
     for i in 0..defs.len() {
-        let _ = visit_struct(i, inout defs, in fields, in arena, inout visiting, inout budget);
+        let _ = visit_struct(i, inout defs, in fields, in arena, inout visiting, 0, inout budget);
     }
 }
