@@ -82,7 +82,7 @@ fn programs_the_model_does_not_cover_stay_undecided() {
             path.display()
         );
     }
-    assert_eq!(seen, 3, "fixtures lost or added");
+    assert_eq!(seen, 5, "fixtures lost or added");
 }
 
 /// Package sources, relative to the repository root. `Pulse::scope` comes from
