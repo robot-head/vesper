@@ -13,15 +13,19 @@
   (core module $denied
     (memory (export "memory") 1)
     (global $served (mut i32) (i32.const 0))
+    ;; The wire protocol of crates/vesper-loom-sandbox/src/foreign.rs.
+    (global $reply-bytes i32 (i32.const 9))
+    (global $hello-first-word i64 (i64.const 0x100000000))
+    (global $no-more-words i64 (i64.const 0))
     (func (export "exchange") (param i32 i32) (result i32)
       (global.set $served (i32.const 0))
-      (i32.const 9))
+      (global.get $reply-bytes))
     (func (export "next") (result i64)
       (if (result i64) (global.get $served)
-        (then (i64.const 0))
+        (then (global.get $no-more-words))
         (else
           (global.set $served (i32.const 1))
-          (i64.const 0x100000000))))
+          (global.get $hello-first-word))))
     (func (export "realloc") (param i32 i32 i32 i32) (result i32)
       (i32.const 0)))
   (core instance $d (instantiate $denied))
