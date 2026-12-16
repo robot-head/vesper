@@ -1049,6 +1049,11 @@ mod port_differential {
             }
             with_wires(&wires, "W0")
         };
+        // Two ownership errors at once: the drop import is refused first.
+        sources.push(with_wires(
+            "linear extern type A; affine extern type Z drop missing; wire struct B { x: u8 }",
+            "B",
+        ));
         // A reserved-looking name Rust does not reserve, and a mapping returned plainly.
         sources.push(with_wires(
             "const CWStr: u32 = 1; wire struct A { x: u8 }",
