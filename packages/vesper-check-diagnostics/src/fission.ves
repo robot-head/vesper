@@ -54,6 +54,7 @@ const FUNCTION_ITEM: u8 = 2;
 const CELL_NAME: Str = "$pulse_cell";
 const CAPTURE_NAME: Str = "$pulse_capture";
 const RESUME_STATE: Str = "$resume_state";
+const TAIL_RESULT: Str = "$tail_result";
 const WORD_TYPE: Str = "u64";
 const HALF_BYTES: u64 = 2;
 const WORD_BYTES: u64 = 4;
@@ -2146,6 +2147,110 @@ fn elaborate_mode(in a: Ast, after: u64, check_only: bool, native: bool) -> Fiss
     if !grades && !relevant(in a) {
         return Fission::FissionOrdinary;
     }
+    if tail_suspension(in a) {
+        let mut source = String::new();
+        let anchored = anchor_tails(in a, inout source);
+        return elaborate_ast(in anchored, after, check_only, native);
+    }
+    elaborate_ast(in a, after, check_only, native)
+}
+
+// The handled operation a projecting handler suspends at its body's tail,
+// where no statement exists to cut the continuation at.
+fn tail_operation(in a: Ast, h: ExprNode) -> bool {
+    if h.kind != EX_HANDLE || list_len(in a, h.e) != PAIR {
+        return false;
+    }
+    let body = expr_at(in a, h.d);
+    if body.kind != EX_BLOCK || body.b == none() {
+        return false;
+    }
+    let op = clause(in a, h.e, 1);
+    let tail = expr_at(in a, body.b);
+    let callee = expr_at(in a, tail.a);
+    if tail.kind != EX_CALL || callee.kind != EX_NAME || !projects(in a, op) {
+        return false;
+    }
+    if let Option::Some(_) = operation(in a, h.a, op.name, callee.a) {
+        return true;
+    }
+    false
+}
+
+fn tail_suspension(in a: Ast) -> bool {
+    for i in 0..a.exprs.len() {
+        if tail_operation(in a, expr_at(in a, n32(i))) {
+            return true;
+        }
+    }
+    false
+}
+
+// Name a tail suspension's result, `{ s; op() }` to `{ s; let r = op(); r }`,
+// so the segment lowering cuts at a statement like any other suspension.
+fn anchor_tails(in a: Ast, inout scratch: String) -> Ast {
+    let mut t = ast_clone_in_heap(in a, inout scratch);
+    for i in 0..a.exprs.len() {
+        let h = expr_at(in a, n32(i));
+        if !tail_operation(in a, h) {
+            continue;
+        }
+        let body = expr_at(in a, h.d);
+        let tail = expr_at(in a, body.b);
+        let mut text = String::new();
+        text.push_str(in TAIL_RESULT);
+        push_decimal(inout text, i);
+        let name = t.names.intern(in text.as_str()).id();
+        let pat = t.pats
+            .alloc(PatNode {
+                kind: BIND,
+                start: tail.start,
+                end: tail.end,
+                a: name,
+                b: none(),
+                c: none()
+            })
+            .raw();
+        let stmt = t.stmts
+            .alloc(StmtNode { kind: LET, pat, ty: none(), value: body.b, mutable: false })
+            .raw();
+        let count = list_len(in a, body.a);
+        let first = n32(t.pool.len());
+        for j in 0..count {
+            t.pool.push(list_at(in a, body.a, j));
+        }
+        t.pool.push(stmt);
+        let list = t.lists.alloc(ListRef { first, len: n32(count) +% 1 }).raw();
+        let result = t.exprs
+            .alloc(ExprNode {
+                kind: EX_NAME,
+                start: tail.end,
+                end: tail.end +% 1,
+                a: name,
+                b: none(),
+                c: none(),
+                d: none(),
+                e: none()
+            })
+            .raw();
+        t.exprs.set(
+            idx_from_raw[ExprNode](h.d),
+            ExprNode {
+                kind: EX_BLOCK,
+                start: body.start,
+                end: body.end,
+                a: list,
+                b: result,
+                c: none(),
+                d: none(),
+                e: none()
+            }
+        );
+    }
+    t
+}
+
+fn elaborate_ast(in a: Ast, after: u64, check_only: bool, native: bool) -> Fission {
     let mut scratch = String::new();
     let mut p = Proof {
         ast: ast_clone_in_heap(in a, inout scratch),
