@@ -307,3 +307,36 @@ fn named_constants_may_appear_in_predicates() {
     accept(&ranged("f(8)"));
     reject(&ranged("f(65)"));
 }
+
+#[test]
+fn where_may_follow_a_binder_named_like_its_own_parameter() {
+    accept(
+        "fn f(x: { x: u8 | x > 0 }) -> u8 where x < 10 { x }
+        fn main() -> u8 { f(1) }",
+    );
+    reject(
+        "fn f(x: { x: u8 | x > 0 }) -> u8 where x < 10 { x }
+        fn main() -> u8 { f(10) }",
+    );
+}
+
+#[test]
+fn generic_parameters_that_spell_an_alias_are_never_expanded() {
+    let (ok, _) = Source::new(
+        "type T = u8;
+        fn keep(x: { v: u8 | v < 10 }) -> u8 { x }
+        fn id[T: copy](x: T) -> T { x }
+        fn main() -> u8 { id[bool](1u8) }",
+    )
+    .codes();
+    assert!(!ok);
+}
+
+#[test]
+fn suffixed_literals_in_predicates_must_match_the_refined_type() {
+    let (ok, _) =
+        Source::new("fn f(n: { v: usize | v == 1u64 }) -> usize { n } fn main() -> usize { f(1) }")
+            .codes();
+    assert!(!ok);
+    accept("fn f(n: { v: usize | v == 1usize }) -> usize { n } fn main() -> usize { f(1) }");
+}
