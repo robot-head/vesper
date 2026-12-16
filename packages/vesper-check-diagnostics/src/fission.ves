@@ -8,7 +8,7 @@ use @vesper/ast::{
     ast_clone_in_heap, expr_at, list_at, list_len, none, pat_at, type_name
 };
 use @vesper/check-collect::{name_is, name_text};
-use @vesper/ast::{EX_LITERAL, LIT_INT, LIT_BOOL, Lit, lit_at, type_at};
+use @vesper/ast::{EX_LITERAL, LIT_INT, LIT_BOOL, TYPE_INFER, Lit, lit_at, type_at};
 use @vesper/check-data::names::{HANDLER_SELECTION, PULSE_WORKER, PULSE_POST, PULSE_RESUME};
 use @vesper/check-data::names::{
     PULSE_ESCROW_POOL, POOL_BYTES_ARG, POOL_FIBERS_ARG, POOL_WORKER_ARG
@@ -44,6 +44,7 @@ const RESULT_OK: Str = "Result::Ok";
 const RESULT_ERR: Str = "Result::Err";
 // The payload an early return that reaps binds, then returns.
 const REAPED_ERROR: Str = "$reaped_error";
+const REAPED_VALUE: Str = "$reaped_value";
 const EX_STRUCT: u8 = 4;
 const EX_INDEX: u8 = 8;
 const EX_TRY: u8 = 9;
@@ -2192,15 +2193,54 @@ fn early_reap(
     if !any {
         return none();
     }
+    // The error arm runs every live reaper, so their grades count here.
+    charge(in a, inout p, x, f, 0, none(), 1, false);
     p.next = x.start +% 1;
+    let mut ok_pat = stmt.pat;
+    let mut rebind = none();
+    // A `let mut` or an annotated `let` keeps its own statement: the `Ok`
+    // arm binds a temporary and rebinds it as written around the rest.
+    let annotated = stmt.ty != none() && type_at(in a, stmt.ty).kind != TYPE_INFER;
+    if stmt.kind == LET && (stmt.mutable || annotated) {
+        let value = fresh_name(inout p, in REAPED_VALUE, widen_u64(x.start));
+        ok_pat = p.ast
+            .pats
+            .alloc(PatNode {
+                kind: BIND,
+                start: x.start,
+                end: x.end,
+                a: value,
+                b: none(),
+                c: none()
+            })
+            .raw();
+        let read = fresh(inout p, EX_NAME, value, none(), none());
+        rebind = p.ast
+            .stmts
+            .alloc(StmtNode {
+                kind: LET,
+                pat: stmt.pat,
+                ty: stmt.ty,
+                value: read,
+                mutable: stmt.mutable
+            })
+            .raw();
+    }
     let mut rest = ChunkSeq::new[u32]();
     let next = i +% 1;
     for j in next..list_len(in a, body.a) {
         rest.push(list_at(in a, body.a, j));
     }
     let rest_list = words(inout p, in rest);
+    // A later reaping `?` rewrites `normal`, so the rebinding stays outside it.
     let normal = fresh(inout p, EX_BLOCK, rest_list, body.b, none());
-    let mut ok_pat = stmt.pat;
+    let mut ok_arm = normal;
+    if rebind != none() {
+        let mut bound = ChunkSeq::new[u32]();
+        bound.push(rebind);
+        let bound_list = words(inout p, in bound);
+        ok_arm = fresh(inout p, EX_BLOCK, bound_list, normal, none());
+    }
     if stmt.kind == STMT_EXPR {
         ok_pat = p.ast
             .pats
@@ -2240,7 +2280,7 @@ fn early_reap(
     let failure = fresh(inout p, EX_BLOCK, reap_list, exit, none());
     let mut arms = ChunkSeq::new[u32]();
     arms.push(try_pattern(inout p, x, in RESULT_OK, ok_pat));
-    arms.push(normal);
+    arms.push(ok_arm);
     arms.push(try_pattern(inout p, x, in RESULT_ERR, error_pat));
     arms.push(failure);
     let cases = words(inout p, in arms);

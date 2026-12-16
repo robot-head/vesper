@@ -1,6 +1,7 @@
 """Exercise standalone continuation workers with real Linux io_uring."""
 
 load("./lib/process.axl", "capture", "check", "command", "exit_code", "scratch_dir")
+load("./lib/strict-json.axl", "decode_object")
 
 _CLI = "bazel-bin/vesper-cli.wasm"
 _SUITE = "tests/vesper/continuation_fission"
@@ -21,6 +22,14 @@ _LEAN_SPLIT = "«$block_step_0»"
 _LEAN_OK_ARM = "«Except».«ok»"
 _LEAN_ERROR_ARM = "«Except».«error»"
 _LEAN_REAP = "«$reap$Tx» "
+# A Stack ceiling beside a quarantine grade, with an attached postcondition.
+_STACK_CONTRACT = "tests/fixtures/continuation_fission/stack_contract_with_quarantine_grades.ves"
+_STACK_CONTRACT_REFUTED = "tests/fixtures/continuation_fission/stack_contract_refuted.ves"
+_VERIFY_SCHEMA = "vesper.native-verification/1"
+_VERIFY_HOLDS = ["verified", "uncertified"]
+_VERIFY_REFUTED = "refuted"
+_POSTCONDITION = "E0701"
+_POSTCONDITION_TEXT = "ensures result == 8"
 
 def _build_argv(work, source, component):
     return [
@@ -62,6 +71,26 @@ def _check_lean(ctx, root, wasmtime):
     if not reaped:
         fail("%s: the Lean model's .error arm does not run the reaper" % _EARLY_RETURN)
 
+def _verify(ctx, root, wasmtime, source):
+    result = command(ctx, wasmtime, [
+        "run", "--dir", ".::.", "--env", "VESPER_BUILD_UI=simple", "--argv0", "vesper", _CLI,
+        "verify", source, "--json",
+    ], root).stdout("piped").stderr("piped").spawn().wait_with_output()
+    report = decode_object(result.stdout)
+    if report.get("schema") != _VERIFY_SCHEMA:
+        ctx.std.io.stderr.write(result.stderr)
+        fail("%s: the verifier returned no report" % source)
+    return report
+
+def _check_stack_contract(ctx, root, wasmtime):
+    held = _verify(ctx, root, wasmtime, _STACK_CONTRACT)
+    if held.get("status") not in _VERIFY_HOLDS:
+        fail("%s: expected %s, got %s" % (_STACK_CONTRACT, " or ".join(_VERIFY_HOLDS), held.get("status")))
+    refuted = _verify(ctx, root, wasmtime, _STACK_CONTRACT_REFUTED)
+    start = ctx.std.fs.read_to_string(root + "/" + _STACK_CONTRACT_REFUTED).find(_POSTCONDITION_TEXT)
+    if refuted.get("status") != _VERIFY_REFUTED or refuted.get("code") != _POSTCONDITION or refuted.get("start") != start:
+        fail("%s: expected %s at the postcondition, got %s" % (_STACK_CONTRACT_REFUTED, _POSTCONDITION, refuted))
+
 def _run(ctx):
     if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
         fail("Continuation hardware tests require Linux x86-64")
@@ -75,6 +104,7 @@ def _run(ctx):
     check(ctx, "bazel", ["build", "//:cli_wasm", "--remote_download_toplevel"], root)
     _check_components(ctx, root, wasmtime)
     _check_lean(ctx, root, wasmtime)
+    _check_stack_contract(ctx, root, wasmtime)
     check(ctx, wasmtime, [
         "run", "--dir", ".::.", "--env", "VESPER_BUILD_UI=simple", "--argv0", "vesper", _CLI,
         "test", _SUITE, "--engines", "all", "--no-cache",
