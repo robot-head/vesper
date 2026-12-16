@@ -61,6 +61,10 @@ use self::recursive_summary::{
 pub const NONE32: u32 = 4294967295;
 pub const NONE64: u64 = 18446744073709551615;
 const LOW32: u64 = 4294967295;
+
+// A packed parameter range (`callee_params`): the first parameter's index above
+// this many bits, the parameter count in the low `LOW32`.
+const PARAM_RANGE_START_SHIFT: u64 = 32;
 const AS_SLICE_LABEL: Str = "AsSlice";
 const AS_SLICE_METHOD: Str = "as_slice";
 // The hidden `let $for{n}_seq = iterable` Rust binds before a `for`; its slot sorts among the
@@ -1645,7 +1649,7 @@ fn element_receiver_pass(inout l: L, ex: Ex, callee: Ex) -> u8 {
     if qualified != NONE32 && is_fn(in l, qualified) {
         let range = callee_params(inout l, qualified);
         if (range & LOW32) != 0 {
-            return l.ast.param(wrapping_shr_u64(range, 32)).pass;
+            return l.ast.param(wrapping_shr_u64(range, PARAM_RANGE_START_SHIFT)).pass;
         }
     }
     TyPass::In
@@ -3447,7 +3451,17 @@ fn indirect(inout l: L, ex: Ex, callee: Ex) -> u32 {
         } else {
             wrapping_u8(l.ast.x(pair_at))
         };
-        let arg = argument(inout l, l.ast.x(inc(pair_at)), pass, 0, 0);
+        let value = l.ast.x(inc(pair_at));
+        if i < mode_count
+            && pass == TyPass::In
+            && lent_function_type(in l, l.ctx.types.arg(callee_ty, i))
+        {
+            let literal = l.ast.ex(value);
+            if literal.kind == X_CLOSURE {
+                l.free_names.lent_literals.push(literal.s0);
+            }
+        }
+        let arg = argument(inout l, value, pass, 0, 0);
         args.push(arg);
     }
     let ops_start = l.operands.len();
@@ -4726,7 +4740,7 @@ fn call_written_roots(inout l: L, ex: Ex, inout r#out: ChunkSeq[u32]) {
         return;
     }
     let range = callee_params(inout l, name);
-    let param_start = wrapping_shr_u64(range, 32);
+    let param_start = wrapping_shr_u64(range, PARAM_RANGE_START_SHIFT);
     let param_count = range & LOW32;
     let mut i: u64 = 0;
     if receiver != NONE64 {
@@ -4762,10 +4776,14 @@ fn shadowed_at(in l: L, in nodes: ChunkSeq[u64], name: u32, at: u64) -> bool {
                 let item_at = add(node.a, wrapping_mul(j, BLOCK_STATEMENT_WORDS));
                 if l.ast.x(item_at) == BLOCK_LET {
                     let pattern_id = l.ast.x(add(item_at, BLOCK_STATEMENT_PATTERN_OFFSET));
-                    if l.ast.pt(pattern_id).s0 <= at
-                        && at < node.s1
-                        && pattern_binds(in l, pattern_id, name)
-                    {
+                    // The binding is in scope after its initializer.
+                    let value_id = l.ast.x(add(item_at, BLOCK_STATEMENT_VALUE_OFFSET));
+                    let scope_start = if value_id == NONE64 {
+                        l.ast.pt(pattern_id).s0
+                    } else {
+                        l.ast.ex(value_id).s1
+                    };
+                    if scope_start <= at && at < node.s1 && pattern_binds(in l, pattern_id, name) {
                         return true;
                     }
                 }
