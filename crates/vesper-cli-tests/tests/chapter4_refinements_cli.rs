@@ -362,3 +362,16 @@ fn where_on_an_inout_parameter_is_a_precondition_only() {
 fn where_may_state_a_literal_of_another_parameters_type() {
     accept("fn f(a: u8, b: u16) -> u8 where b == 1u16 { a } fn main() -> u8 { f(0, 1) }");
 }
+
+#[test]
+fn range_bases_may_be_plain_aliases() {
+    let source = |call: &str| {
+        format!(
+            "type Byte = u8;
+            fn f(x: Byte is 1..=9) -> u8 {{ x }}
+            fn main() -> u8 {{ {call} }}"
+        )
+    };
+    accept(&source("f(3)"));
+    reject(&source("f(30)"));
+}
