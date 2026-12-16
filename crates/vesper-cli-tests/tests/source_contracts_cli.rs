@@ -73,6 +73,12 @@ fn accept(source: &str) {
     assert!(ok && codes.is_empty(), "{source}\n{codes:?}");
 }
 
+/// The source is refused for any reason: a failed proof, or a form the checker declines.
+fn refuse(source: &str) {
+    let (ok, _) = Source::new(source).codes();
+    assert!(!ok, "accepted {source}");
+}
+
 fn reject(source: &str) {
     let (ok, codes) = Source::new(source).codes();
     assert!(
@@ -250,6 +256,23 @@ fn loops_with_other_steps_ranges_and_nesting() {
     reject(&nested.replace("r <= 9", "r <= 8"));
 }
 
+#[test]
+fn loop_writes_between_locals_that_start_equal_are_seen() {
+    // `a` takes `b`'s value, so it is written even though both start at 0.
+    let shared = "fn f(n: { n: u8 | n <= 3 }) -> { r: u8 | r == 0 } {
+            let mut a: u8 = 0;
+            let mut b: u8 = a;
+            for i in 0..n {
+                a = b;
+                b = b +% 1;
+            }
+            a
+        }
+        fn main() -> u8 { f(2) }";
+    reject(shared);
+    decline(&shared.replace("n <= 3", "n <= 100"));
+}
+
 const INDEXED: &str = "fn need(v: { v: u64 | v < 4 }) -> { r: u64 | r < 4 } { v }
     fn walk(c: { c: u64 | c <= 4 }) -> u64 {
         let mut a: u64 = 0;
@@ -292,4 +315,106 @@ fn local_destinations_beside_contract_calls() {
     // The destination holds whatever `fill` wrote, which the contract of
     // `bump` does not admit.
     reject(&DESTINATION.replace("bump(3)", "bump(s)"));
+
+const NON_ZERO: &str = "fn pick(x: u64) -> Option[{ v: u64 | v != 0 }] {
+        if x == 0 { return None; }
+        Some(x)
+    }
+    fn main() -> u64 { match pick(7) { Some(n) => n, None => 0 } }";
+
+#[test]
+fn refined_scalars_inside_option() {
+    accept(NON_ZERO);
+    // Some(0) is reachable once the guard no longer excludes zero.
+    reject(&NON_ZERO.replace("x == 0", "x == 1"));
+    reject("fn pick() -> Option[{ v: u64 | v != 0 }] { Some(0) } fn main() -> u64 { 0 }");
+    reject("fn pick(x: u64) -> Option[{ v: u64 | v != 0 }] { Some(x) } fn main() -> u64 { 0 }");
+    accept("fn pick() -> Option[{ v: u64 | v != 0 }] { None } fn main() -> u64 { 0 }");
+    // A present payload carries its predicate into the arm that binds it.
+    let get = "fn get(o: Option[{ v: u64 | v != 0 }]) -> { n: u64 | n != 0 } {
+        match o { Some(n) => n, None => 1 }
+    }";
+    accept(&format!("{get} fn main() -> u64 {{ get(Some(3)) }}"));
+    accept(&format!("{get} fn main() -> u64 {{ get(None) }}"));
+    reject(&format!("{get} fn main() -> u64 {{ get(Some(0)) }}"));
+    reject(&get.replace("None => 1", "None => 0"));
+    // `None` holds no payload, whatever the payload's type.
+    accept("fn pick() -> Option[{ v: bool | v }] { None } fn main() -> u64 { 0 }");
+    // Branches that hold only literals settle against the declared result.
+    let branches = "fn pick(b: bool) -> Option[{ v: u64 | v != 0 }] {
+        if b { Some(1) } else { None }
+    } fn main() -> u64 { 0 }";
+    accept(branches);
+    reject(&branches.replace("Some(1)", "Some(0)"));
+    // An option's predicate may name a parameter after it.
+    accept(
+        "fn get(o: Option[{ v: u8 | v == x }], x: u8) -> u8 {
+            match o { Some(n) => n, None => x }
+        } fn main() -> u64 { 0 }",
+    );
+    // A payload alias that names itself is declined, not followed forever.
+    refuse(
+        "type Loop = Option[Loop]; fn f(x: Loop) -> { v: u8 | v == 1 } { 1 } fn main() -> u64 { 0 }",
+    );
+}
+
+#[test]
+fn a_refinement_the_proof_does_not_cover_is_not_erased() {
+    // Nor does a generic alias's option payload, whose uses are not resolved.
+    refuse(
+        "type Wrapped[T] = Option[{ v: T | v != 0 }];
+        fn proof() -> { v: u8 | v == 1 } { 1 }
+        fn main() -> u64 { let x: Wrapped[u8] = Some(0); 0 }",
+    );
+    // The struct field's predicate is not proved, so `proof` verifying must not drop it.
+    refuse(
+        "struct S { n: { v: u8 | v != 0 } }
+        fn proof() -> { v: u8 | v == 1 } { 1 }
+        fn main() -> u8 { let s = S { n: 0 }; s.n }",
+    );
+}
+
+#[test]
+fn refined_option_programs_run() {
+    let source = Source::new(NON_ZERO);
+    let out = support::vesper()
+        .arg("run")
+        .arg(&source.path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "7");
+}
+
+/// What `vesper run` prints for `source`, and whether it succeeded.
+fn run(source: &str) -> (bool, String) {
+    let source = Source::new(source);
+    let out = support::vesper()
+        .arg("run")
+        .arg(&source.path)
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+    )
+}
+
+/// The result `vesper run` prints for a contract program that holds.
+const STATE_RESULT: &str = "9";
+const ARRAY_RESULT: &str = "11";
+
+#[test]
+fn programs_with_contracts_run_once_the_proof_holds() {
+    // The solver's proof erases the contracts, so the evaluator runs the
+    // underlying program (#8150).
+    assert_eq!(run(STATE), (true, STATE_RESULT.to_owned()));
+    assert_eq!(run(ARRAY), (true, ARRAY_RESULT.to_owned()));
+    // A program the proof rejects never runs.
+    let (ok, stdout) = run(&ARRAY.replace("== 7", "== 8"));
+    assert!(!ok && stdout.is_empty(), "{stdout}");
 }

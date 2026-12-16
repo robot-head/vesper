@@ -17,13 +17,17 @@ reader. It validates the complete document before returning the version,
 consistent snapshot flag and expiry text. Reading these fields alone
 does not authenticate the root.
 
-With `vesper-root-time`, the public root reader and version queries first
-parse expiry in Vesper. They support four-digit extended and basic dates,
+With `vesper-root-time`, public root, timestamp, snapshot and targets readers
+and root version queries first parse expiry in Vesper. They support basic and
+extended dates with four-digit or signed six-digit years,
 hour-only or minute-precision times, optional seconds with up to nine
-fractional digits, and compact or colon-separated offsets. Signed repository
+fractional digits, and compact or colon-separated offsets. Public offsets
+accept seconds and round their fractional part to the nearest second,
+with ties away from zero and a maximum magnitude of 25:59:59. Signed repository
 checks retain the stricter RFC 3339 grammar. The default reader still uses
-Jiff. The opt-in path retains Jiff for the public timestamp type, unsupported
-extensions such as bracketed annotations, and the original error messages.
+Jiff. Vesper validates optional bracketed time zones and key-value annotations.
+The explicit offset determines the instant. Jiff supplies the public timestamp
+type, fallback parsing and the original error messages.
 
 When a target path needs authorization, Vesper returns the signed metadata
 checkpoint and path from one verification pass. A rejected path can still
@@ -196,6 +200,17 @@ Requested target names support **ASCII letters/digits plus `._~+@-`, with `/` as
 The OS wall clock and its integrity remain trust assumptions. Tough's accepted metadata encodings and canonicalization rules also apply; fixtures use whole-second RFC3339 expiries for portable signature round trips. A detected backward clock fails verification, but a falsified host clock is not a trusted time service.
 
 ## Unix checkpoint store
+
+Enable `vesper-checkpoint-store` to read and publish checkpoints through
+`@vesper-std/fs`. Reads borrow the checked file descriptor and consume at
+most one byte beyond the checkpoint limit. During recovery, Vesper recognizes
+staging names with decimal process and counter fields. The host checks each
+entry before removing it. Vesper writes the private staging file, syncs its contents,
+renames it over the previous checkpoint and syncs the directory. The Unix
+host retains the exclusive lock, checks ownership and permissions, opens
+the private file and removes any staging file left by an error. A failure
+after rename can leave the new checkpoint visible. Reopen the store before
+continuing after any publication failure. Rust remains the default.
 
 `state::CheckpointStore` provides explicit `create` and `open`, bounded
 `load_checkpoint`, and `commit_checkpoint`. Keep its exclusive OS-lock guard
