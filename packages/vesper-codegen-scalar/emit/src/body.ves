@@ -280,6 +280,8 @@ const CAPTURE_LENT: u64 = 2305843009213693952;
 // index and the variable of the address the caller's local is stored through
 // (or `invalid`).
 const CLOSURE_HOME_WORDS: u64 = 3;
+const CLOSURE_HOME_INDEX: u64 = 1;
+const CLOSURE_HOME_ADDRESS: u64 = 2;
 // `dispatch_trap`'s code at the end of `invoke_tag`'s chain.
 const INDIRECT_TRAP: u32 = 3;
 // The mark a plan puts on a call slot in its builtin list when the slot is an
@@ -7981,29 +7983,27 @@ impl Body {
             let mut outer_slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
             swap(inout outer_names, inout self.snames);
             swap(inout outer_slots, inout self.sslots);
-            // The variable each lent capture's name is bound to (0 for the
-            // others): its final value is written back after the graph.
-            let mut lent_vars: ChunkSeq[u64] = ChunkSeq::new[u64]();
             for k in 0..captured {
                 let name = at64(in names, k);
                 if (name & CAPTURE_LENT) != 0 {
                     // The record's own variable is the caller's: only the
-                    // creation the callee's tag names may be used.
+                    // creation the callee's tag names may be used. The
+                    // graph's name shares that variable and its slot address,
+                    // so a write reaches the caller at once, even when the
+                    // graph then leaves by a failure.
                     if !exact && self.closure_made_before(site, record) {
                         return false;
                     }
-                    let var = Var {
-                        id: wrapping_u32(at64(
-                            in self.closures,
-                            wrapping_add(wrapping_add(record, CLOSURE_RECORD_HEAD), k)
-                        ))
-                    };
-                    let word = use_var(inout b, var);
-                    self.bind_param(inout b, name & ~CAPTURE_LENT, word);
-                    lent_vars.push(widen_u64(at32(in self.svar, wrapping_sub(self.svar.len(), 1))));
+                    let var = wrapping_u32(at64(
+                        in self.closures,
+                        wrapping_add(wrapping_add(record, CLOSURE_RECORD_HEAD), k)
+                    ));
+                    let slot = self.new_slot(var, 0, self.closure_home(record, k), false);
+                    let _ = self.sbound.try_set(slot, 1);
+                    self.snames.push(name & ~CAPTURE_LENT);
+                    self.sslots.push(slot);
                     continue;
                 }
-                lent_vars.push(0);
                 let word = self.closure_capture(inout b, site, record, k, exact);
                 self.bind_param(inout b, name, word);
                 let kept = at64(
@@ -8026,15 +8026,6 @@ impl Body {
                 self.bind_param(inout b, at64(in names, wrapping_add(captured, k)), arg);
             }
             let result = self.nested(inout b, inout m, inout w);
-            if !is_invalid(result) {
-                for k in 0..captured {
-                    let bound = at64(in lent_vars, k);
-                    if (at64(in names, k) & CAPTURE_LENT) != 0 {
-                        let written = use_var(inout b, Var { id: wrapping_u32(bound) });
-                        self.write_back_lent(inout b, record, k, written);
-                    }
-                }
-            }
             swap(inout outer_names, inout self.snames);
             swap(inout outer_slots, inout self.sslots);
             if is_invalid(result) {
@@ -9819,30 +9810,21 @@ impl Body {
         }
     }
 
-    // A lent closure's write to its `k`-th capture, the caller's variable
-    // kept by `record`: the new value defined there and stored through the
-    // local's slot address when it has one.
-    fn write_back_lent(inout self, inout b: Builder, record: u64, k: u64, v: Value) {
-        let var = Var {
-            id: wrapping_u32(at64(
-                in self.closures,
-                wrapping_add(wrapping_add(record, CLOSURE_RECORD_HEAD), k)
-            ))
-        };
-        def_var(inout b, var, v);
+    // The variable of the slot address the caller's local behind lent capture
+    // `k` of `record` is stored through, or `invalid` when it has none.
+    fn closure_home(in self, record: u64, k: u64) -> u32 {
         let mut at: u64 = 0;
         loop {
             if at >= self.closure_homes.len() {
-                break;
+                return invalid();
             }
             if at64(in self.closure_homes, at) == record
-                && at64(in self.closure_homes, wrapping_add(at, 1)) == k
+                && at64(in self.closure_homes, wrapping_add(at, CLOSURE_HOME_INDEX)) == k
             {
-                let address = wrapping_u32(at64(in self.closure_homes, wrapping_add(at, 2)));
-                if address != invalid() {
-                    let pointer = use_var(inout b, Var { id: address });
-                    ins_store(inout b, PLAIN, v, pointer, 0);
-                }
+                return wrapping_u32(at64(
+                    in self.closure_homes,
+                    wrapping_add(at, CLOSURE_HOME_ADDRESS)
+                ));
             }
             at = wrapping_add(at, CLOSURE_HOME_WORDS);
         }
