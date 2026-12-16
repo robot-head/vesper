@@ -62,7 +62,13 @@ pub struct Session {
     pending: Option[u64],
     proof: Proof,
     ready: bool,
-    accepts_clause: bool
+    accepts_clause: bool,
+    // The circuit inputs that occur in some clause, highest variable first.
+    // Decisions go to the first unassigned one: word bits are least
+    // significant first, so this decides comparator and adder cones from the
+    // top bit down, where propagation does the most work. Empty means the
+    // plain clause scan.
+    input_order: ChunkSeq[u64]
 }
 
 pub fn begin(
@@ -123,7 +129,8 @@ fn begin_bounded(
         pending: pending,
         proof: proof,
         ready: true,
-        accepts_clause: false
+        accepts_clause: false,
+        input_order: ChunkSeq::new[u64]()
     })
 }
 
@@ -227,10 +234,52 @@ pub fn search_seeded(
     budget: u64,
     seed: u64
 ) -> Result {
+    search_inputs_first(in input, in input_offsets, variables, budget, seed, 0, false)
+}
+
+fn occurring_inputs(in literals: ChunkSeq[u64], inputs: u64, ascending: bool) -> ChunkSeq[u64] {
+    let mut seen = ChunkSeq::new[bool]();
+    seen.resize(wrapping_add(inputs, 1), false);
+    for i in 0..literals.len() {
+        let variable = at(in literals, i) / LITERAL_RADIX;
+        if variable != 0 && variable <= inputs {
+            let _ = seen.try_set(variable, true);
+        }
+    }
+    let mut order = ChunkSeq::new[u64]();
+    for step in 0..inputs {
+        let variable = if ascending {
+            wrapping_add(step, 1)
+        } else {
+            wrapping_sub(inputs, step)
+        };
+        if seen.try_get(variable).unwrap_or(false) {
+            order.push(variable);
+        }
+    }
+    order
+}
+
+// `search_seeded` for a circuit CNF whose first `inputs` variables are the
+// circuit's inputs: decisions go to those, last variable first (most
+// significant bits first, good for comparators) or first variable first
+// (least significant bits first, good for adders).
+pub fn search_inputs_first(
+    in input: ChunkSeq[u64],
+    in input_offsets: ChunkSeq[u64],
+    variables: u64,
+    budget: u64,
+    seed: u64,
+    inputs: u64,
+    ascending: bool
+) -> Result {
     let mut session = match begin(in input, in input_offsets, variables) {
         Option::Some(value) => value,
         Option::None => return empty(INVALID),
     };
+    if inputs <= variables {
+        session.input_order = occurring_inputs(in session.literals, inputs, ascending);
+    }
     solve_seeded(inout session, budget, seed)
 }
 
@@ -423,7 +472,18 @@ fn solve_seeded(inout session: Session, budget: u64, seed: u64) -> Result {
             continue;
         }
         let mut chosen: u64 = 0;
-        let count = wrapping_sub(session.offsets.len(), 1);
+        for i in 0..session.input_order.len() {
+            let variable = at(in session.input_order, i);
+            if value(in session.trail, variable) == Option::None {
+                chosen = variable;
+                break;
+            }
+        }
+        let count = if chosen == 0 {
+            wrapping_sub(session.offsets.len(), 1)
+        } else {
+            0
+        };
         for offset in 0..count {
             let clause = if (seed / LITERAL_RADIX) % LITERAL_RADIX == 0 {
                 offset
@@ -472,10 +532,11 @@ fn solve_seeded(inout session: Session, budget: u64, seed: u64) -> Result {
         if remaining == 0 {
             return empty(UNKNOWN);
         }
+        let polarity = seed % LITERAL_RADIX;
         remaining = wrapping_sub(remaining, 1);
         if !decide(
             inout session.trail,
-            wrapping_add(wrapping_mul(chosen, LITERAL_RADIX), seed % LITERAL_RADIX)
+            wrapping_add(wrapping_mul(chosen, LITERAL_RADIX), polarity)
         ) {
             return empty(UNKNOWN);
         }
