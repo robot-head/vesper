@@ -1,5 +1,13 @@
 # Manuscript publication checks
 
+## Chapter 1 production park request (#7802)
+
+**Owner review requested** for the matrix and status edits. The projection now includes the actual `Body::park_request` called by `emit_session_park` and checks the return pair, branch arguments and staging call order. The CLI from `41bc68240` passed both optimized and `--no-opt` runs for the direct, scalar, empty copy, mixed word and byte, and missing local paths. Both emitted the same Lean and report. SHA-256 of the generated continuation module with its Std import was `6c7e218b891fc95f9cc0ccc5019c0e881413c0c8ec192fa6cdc756d3165a911c`.
+
+The focused Lean 4.35.0 build compiled the generated module, transfer, resolver and session dependencies. Native `vesper proof-audit` replayed 8,571 declarations for 13 new roots with only `propext`, `Classical.choice` and `Quot.sound`. The kernel dependency check and manuscript controls passed in 28.1s. Reproduce in the integrated suite with `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`. The proof assumes valid input capacity, import and violation target and a live pre-preparation local in the buffered case. It covers the builder and returned source pointer through emission. It does not prove memory effects after native execution or the scheduler handoff.
+
+The standalone Stage 2 gate on the earlier CLI builder from `41bc68240` passed all 140 tests with no ignored cases in 835.27s. Repeat with `cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- --test-threads=1 --nocapture` using the recorded native compiler and the composed builder.
+
 ## Chapter 1 nested graph extraction and earlier chapter replay (#7802)
 
 **Owner review requested** for the evidence. The scalar extractor checks the production graph call and count forwarding and rejects a discarded count. The CLI from `41bc68240` passed optimized and unoptimized controls for the initial jump, predecessor and block order, cursor advance and missing count. The new emitted equations compiled. These checks do not prove general graph preservation.

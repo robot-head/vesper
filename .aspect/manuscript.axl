@@ -411,6 +411,7 @@ _ARENA_PROOFS = {
     ],
     _BUFFERED_PROOFS: [
         "packages/vesper-egraph/proofs/ArenaBufferedCall.lean",
+        "packages/vesper-egraph/proofs/ArenaParkRequest.lean",
     ],
     "ArenaClifProofs": [
         "packages/vesper-egraph/proofs/ArenaClif.lean",
@@ -4736,6 +4737,7 @@ def _operand_text(table, body, api, ir):
         for method in [
             "entry_read", "value", "tag_record", "read", "read_operands", "operand_receivers",
             "resolve_operands", "operand_values", "publish_result", "graph_blocks", "declare_registers", "copy_buf_bytes",
+            "park_request",
         ]
     ]
     return "\n".join([
@@ -5093,12 +5095,23 @@ def _completion_path(native):
     seal_all_blocks(inout b);
     builder_finalize(inout b);""" in entry, "Changed session entry completion")
 
-# The unbuffered composition in ArenaPreparedCall uses the identity from
-# preparation, the same builder, and zero arguments. Pin the intervening
-# staging branch too, so a new effect cannot silently enter either path.
+# Bind the extracted request to the operation that consumes both results.
 def _park_call_path(body):
     entry = _resume_part(body, "    fn emit_session_park(", "\n    }")
-    calls = _resume_part(entry, "let prep = session_park_prep_v2(", "let park_join =")
+    _require(_resume_part(entry, "let r#out = self.storage(", "let park_join =") == """let r#out = self.storage(inout b, in m, result_size);
+        let (em, buf_ptr) = self.park_request(
+            inout b,
+            ptr,
+            depth,
+            op_tag,
+            has_buffer,
+            buf_len,
+            staging_offset,
+            buf_local,
+            buf_is_scalar
+        );""", "Changed park request arguments")
+    request = _resume_part(body, "    fn park_request(", "\n    }")
+    calls = _resume_part(request, "let prep = session_park_prep_v2(", "(em, buf_ptr)")
     _require(calls == """let prep = session_park_prep_v2(
             inout b,
             ptr,
@@ -5139,6 +5152,8 @@ def _park_call_path(body):
 
 def _session_text(control, api, codes, builder, emitter, body, native):
     _park_call_path(body)
+    error, _ = catch(_park_call_path, body.replace("            buf_is_scalar\n        );", "            false\n        );"))
+    _require(error, "Accepted a discarded scalar flag")
     _completion_path(native)
     error, _ = catch(_completion_path, native.replace("scalar, res_kind, val, violation", "false, res_kind, val, violation"))
     _require(error, "Accepted changed return convention")
@@ -5585,6 +5600,7 @@ _PLAN_TOTAL = [
 ]
 
 _SESSION_ENTRIES = {
+    "ParkRequest": "Body::park_request",
     "CopyBytes": "Body::copy_buf_bytes",
     "Invoke": "Builder::call_with",
     "Call": "Builder::call",
@@ -5625,6 +5641,15 @@ _SESSION_ENTRIES = {
 }
 
 _SESSION_REGIONS = [
+    ("ParkRequest", "PrepV Use s CopyBytes ParkV", [
+        ("ParkRequest12", "ParkV"), ("ParkRequest10", "ParkRequest12"), ("ParkRequest11", "ParkRequest12"),
+        ("ParkRequest9", "ParkRequest10 ParkRequest11"), ("ParkRequest7", "ParkRequest9"),
+        ("ParkRequest8", "ParkRequest9"), ("ParkRequest3", "ParkRequest7 ParkRequest8"),
+        ("ParkRequest6", "ParkRequest3"), ("ParkRequest4", "Use s ParkRequest6"),
+        ("ParkRequest5", "Use CopyBytes ParkRequest6"), ("ParkRequest1", "ParkRequest4 ParkRequest5"),
+        ("ParkRequest2", "ParkRequest3"), ("ParkRequest0", "PrepV ParkRequest1 ParkRequest2"),
+        ("ParkRequest", "ParkRequest0"),
+    ]),
     ("CopyBytes7", "InsLoad s CopyBytes7", [
         ("CopyBytes8", ""), ("CopyBytes9", "CopyBytes8"),
         ("CopyBytes11", "InsLoad s CopyBytes7"), ("CopyBytes10", "CopyBytes11"),
@@ -6193,7 +6218,7 @@ def _resume_equations(executable):
 def _resume_module(report, executable):
     proof = _resume_report(report, executable)
     equations = _resume_equations(executable)
-    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3", "J9", "B8", "B34", "O6", "N13", "I10", "Q19", "K6", "G12", "M12", "U10", "W18", "j0", "k0", "Local0", "Machine2", "Read11", "Use0", "Planned10", "Planned13", "Operand0", "Coerce0", "Packet0", "Copy4", "Records5", "Reg0", "NewFunc2", "NewFunc6", "NewSsa2", "NewBuilder0", "GraphBlocks2", "GraphBlocks0", "InsJump0", "Registers2", "Zeroed0", "ZeroOf8", "WideConst0", "Field5", "Placed0", "Listed2", "BodyCoerce3", "Publish6", "Publish8", "ResolveOps1", "Tags5", "Refresh9", "Recv4", "ReadOps2", "WriteOps2", "Load13", "Prep0", "Prep1", "DataV0", "CopyBytes5", "CopyBytes11"]:
+    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3", "J9", "B8", "B34", "O6", "N13", "I10", "Q19", "K6", "G12", "M12", "U10", "W18", "j0", "k0", "Local0", "Machine2", "Read11", "Use0", "Planned10", "Planned13", "Operand0", "Coerce0", "Packet0", "Copy4", "Records5", "Reg0", "NewFunc2", "NewFunc6", "NewSsa2", "NewBuilder0", "GraphBlocks2", "GraphBlocks0", "InsJump0", "Registers2", "Zeroed0", "ZeroOf8", "WideConst0", "Field5", "Placed0", "Listed2", "BodyCoerce3", "Publish6", "Publish8", "ResolveOps1", "Tags5", "Refresh9", "Recv4", "ReadOps2", "WriteOps2", "Load13", "Prep0", "Prep1", "DataV0", "CopyBytes5", "CopyBytes11", "ParkRequest4", "ParkRequest5", "ParkRequest12"]:
         bad = executable.replace("«" + _resume_label(key) + "»", "«altered»")
         error, _ = catch(_resume_equations, bad)
         _require(error, "Accepted changed continuation blocks")
@@ -6216,7 +6241,8 @@ def _resume_module(report, executable):
         report.replace("const$PRODUCER_CC_SLE: total", "const$PRODUCER_CC_SLE: partial"),
         report.replace("planned_packet: fuel", "planned_packet: total"),
         report.replace("emit_session_park_prep: fuel", "emit_session_park_prep: total"),
-        report.replace("Body::copy_buf_bytes: fuel", "Body::copy_buf_bytes: total"),
+        report.replace(_SESSION_ENTRIES["CopyBytes"] + ": fuel", _SESSION_ENTRIES["CopyBytes"] + ": total"),
+        report.replace(_SESSION_ENTRIES["ParkRequest"] + ": fuel", _SESSION_ENTRIES["ParkRequest"] + ": total"),
         report.replace("session_data_addr_v2: fuel", "session_data_addr_v2: total"),
         report.replace("const$SLOT_SIZE: total", "const$SLOT_SIZE: partial"),
         report.replace("session_failure: fuel", "session_failure: total"),
@@ -6271,7 +6297,45 @@ def _operand_fixture(source, name):
 
 def _operand_probe(source, body):
     return _resume_part(body, "pub fn session_emit_none(", "\n}") + "\n}\n" + """
+fn park_probe(buffer: bool, scalar: bool, len: u64, local: u64, issue: u32) -> bool {
+    let sig = SigData { cc: 0, p0: 0, pn: 0, r0: 0, rn: 0 };
+    let abi = ChunkSeq::new[AbiParam]();
+    let mut b = SessionBuilder { raw: new_builder(sig, in abi.as_slice()), helpers: ChunkSeq::new[Func]() };
+    let block = create_block(inout b);
+    let bad = create_block(inout b);
+    switch_to_block(inout b, block);
+    let ctx = Value { id: b.raw.append_block_param(block.id, TyCode::I64) };
+    let x = Value { id: b.raw.append_block_param(block.id, TyCode::I64) };
+    b.raw.f.abi.push(AbiParam { ty: TyCode::I64, ext: 0 });
+    b.raw.f.sigs.push(SigData { cc: 0, p0: 0, pn: 1, r0: 0, rn: 1 });
+    b.raw.f.ext_funcs.push(ExtFunc { kind: NameKind::User, ns: 0, index: 0, sig: 0, colocated: false });
+    let mut body = """ + _operand_fixture(source, "Body") + """;
+    body.session = SessionEmit {
+        active: true, ctx: ctx, park_fn: FuncRef { id: 0 }, violation: bad, join: block, failure_offset: 0
+    };
+    body.locals.push(temp(inout b, x).id);
+    let (answer, source) = body.park_request(inout b, ty_i64(), 2, 19, buffer, len, 31, local, scalar);
+    if buffer && local != 0 { return !b.raw.ok(); }
+    if !b.raw.ok() || answer.has_staged != buffer || b.raw.f.inst(2).imm != 64
+        || b.raw.f.arg(issue +% 2, 0) != b.raw.f.result(3, 0)
+        || b.raw.f.inst(issue +% 3).imm != 19 || b.raw.f.inst(issue +% 9).cat != Cat::Call
+        || b.raw.f.arg(issue +% 9, 0) != ctx.id || b.raw.f.dest(1).block != bad.id { return false; }
+    if !buffer {
+        return is_invalid(source) && b.raw.f.inst(issue).imm == 0 && b.raw.f.inst(issue +% 1).imm == 0;
+    }
+    if b.raw.f.inst(issue).imm != len || b.raw.f.inst(issue +% 1).imm != 31 { return false; }
+    let dst = b.raw.f.result(7, 0);
+    if scalar {
+        return is_invalid(source) && b.raw.f.inst(8).cat == Cat::Store
+            && b.raw.f.arg(8, 0) == x.id && b.raw.f.arg(8, 1) == dst;
+    }
+    source.id == x.id && (len == 0 || (b.raw.f.arg(8, 0) == x.id && b.raw.f.arg(9, 1) == dst))
+}
+
 fn operand_probe(inout b: SessionBuilder, x: Value, y: Value) -> bool {
+    if !park_probe(false, true, 9, 1, 6) || !park_probe(true, true, 8, 0, 9)
+        || !park_probe(true, false, 0, 0, 8) || !park_probe(true, false, 9, 0, 12)
+        || !park_probe(true, false, 8, 1, 0) { return false; }
     let mut h = """ + _operand_fixture(source, "Header") + """;
     let mut state = """ + _operand_fixture(source, "Body") + """;
     let mut p = program_new();
@@ -10341,6 +10405,52 @@ _RESUME_DEPS = {
     _SESSION + "buffered_ready": [
         _SESSION + "local_stage", _SESSION + "staged_request", _SESSION + "PreparedCall", _SESSION + "emitPark",
         _SESSION + "parkFuel", _SESSION + "fromPreparation", _RESUME_EMITTED + "use_var" + _ARENA_FUEL,
+    ],
+    _SESSION + "LocalInput.unary": [
+        _TRANSFER + "typed_one", _SESSION + "single_headroom", _TEMPORARY + "ensured_types", _SESSION + "LocalInput",
+        _SESSION + "unaryResult",
+    ],
+    _SESSION + "LocalInput.load": [_SESSION + "LocalInput.unary", _SESSION + "loaded", _SESSION + "loadRow"],
+    _SESSION + "LocalInput.plus": [_SESSION + "LocalInput.unary", _SESSION + "added", _SESSION + "plusRow"],
+    _SESSION + "prepare_local": [
+        _SESSION + "LocalInput.load", _SESSION + "LocalInput.plus", _SESSION + "prepare", _SESSION + "address",
+        _SESSION + "displacement",
+    ],
+    _SESSION + "prepared_binding": [
+        _SESSION + "prepare_local", _SESSION + "prepared_call", _SESSION + "park_exact",
+        _RESUME_EMITTED + _SESSION_ENTRIES["PrepV"] + _ARENA_FUEL,
+    ],
+    _SESSION + "request_steps": [
+        _RESUME_OPEN + "ParkRequest", _SESSION + "withSource", _SESSION + "sourceAt", _SESSION + "asSigned",
+    ],
+    _SESSION + "no_buffer_steps": [_RESUME_OPEN + "ParkRequest", _SESSION + "withSource", _SESSION + "asSigned"],
+    _SESSION + "buffered_path": [
+        _SESSION + "requestFuelAt", _RESUME_EMITTED + _SESSION_ENTRIES["ParkRequest"] + _ARENA_FUEL,
+        _RESUME_EMITTED + _SESSION_ENTRIES["PrepV"] + _ARENA_FUEL, _RESUME_EMITTED + "use_var" + _ARENA_FUEL,
+        _RESUME_EMITTED + "ins_store" + _ARENA_FUEL, _RESUME_EMITTED + _SESSION_ENTRIES["CopyBytes"] + _ARENA_FUEL,
+        _RESUME_EMITTED + _SESSION_ENTRIES["ParkV"] + _ARENA_FUEL, _SESSION + "stageFuel", _SESSION + "parkFuel",
+        _SESSION + "sourceAt",
+    ],
+    _SESSION + "direct_path": [
+        _SESSION + "requestFuelAt", _RESUME_EMITTED + _SESSION_ENTRIES["ParkRequest"] + _ARENA_FUEL,
+        _RESUME_EMITTED + _SESSION_ENTRIES["PrepV"] + _ARENA_FUEL, _RESUME_EMITTED + _SESSION_ENTRIES["ParkV"] + _ARENA_FUEL,
+        _SESSION + "parkFuel",
+    ],
+    _SESSION + "request_calls": [
+        _SESSION + "request_steps", _SESSION + "requestAt", _SESSION + "stageBuffer", _SESSION + "fromPreparation",
+        _SESSION + "emitPark", _RESUME_OPEN + "ParkRequest",
+    ],
+    _SESSION + "direct_calls": [
+        _SESSION + "no_buffer_steps", _SESSION + "requestAt", _SESSION + "directPark", _RESUME_OPEN + "ParkRequest",
+    ],
+    _SESSION + "direct_emission": [
+        _SESSION + "direct_calls", _SESSION + "direct_path", _SESSION + "prepared_call", _SESSION + "park_ready",
+        _RESUME_EMITTED + _SESSION_ENTRIES["ParkRequest"] + _ARENA_FUEL, _RESUME_OPEN + "ParkRequest",
+    ],
+    _SESSION + "buffered_emission": [
+        _SESSION + "request_calls", _SESSION + "buffered_path", _SESSION + "prepared_binding",
+        _SESSION + "local_stage", _TEMPORARY + "use_local", _SESSION + "staged_request",
+        _RESUME_EMITTED + _SESSION_ENTRIES["ParkRequest"] + _ARENA_FUEL, _RESUME_OPEN + "ParkRequest",
     ],
     _SESSION + "park_calls": [
         _SESSION + "emitPark", _SESSION + "route", _SESSION + "decodeSignal", _SESSION + "issue",
