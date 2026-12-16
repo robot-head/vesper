@@ -749,6 +749,7 @@ unsafe extern "C" {
     fn vesper_loom_tuf_tuf_percent_decode_role(encoded: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_percent_encode_role(name: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_preflight_roles(limits: *mut u64, names: *mut u64, name_ends: *mut u64, docs: *mut u64, doc_ends: *mut u64) -> i64;
+    fn vesper_loom_tuf_tuf_publish_checkpoint(fd: i64, data: *mut u64, staging: *mut u64, destination: *mut u64, directory: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_relative_path(path: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_reservation_add(state: *mut u64, file: i64, doc: i64) -> i64;
     fn vesper_loom_tuf_tuf_reservation_start(result: *mut u64, wire: *mut u64, current_root: i64, max_roots: i64, max_roles: i64) -> i64;
@@ -1130,6 +1131,15 @@ pub fn tuf_preflight_roles(limits: &[u64], names: &[u8], name_ends: &[u64], docs
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(limits, |view_limits| vesper_port_abi::with_slice(names, |view_names| vesper_port_abi::with_slice(name_ends, |view_name_ends| vesper_port_abi::with_slice(docs, |view_docs| vesper_port_abi::with_slice(doc_ends, |view_doc_ends| unsafe { vesper_loom_tuf_tuf_preflight_roles(view_limits, view_names, view_name_ends, view_docs, view_doc_ends) })))));
+    raw as u64
+}
+
+/// Calls `tuf_publish_checkpoint` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_publish_checkpoint`).
+pub fn tuf_publish_checkpoint(fd: i32, data: &[u8], staging: &[u8], destination: &[u8], directory: &[u8]) -> u64 {
+    // SAFETY: `vesper_loom_tuf_tuf_publish_checkpoint` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(data, |view_data| vesper_port_abi::with_slice(staging, |view_staging| vesper_port_abi::with_slice(destination, |view_destination| vesper_port_abi::with_slice(directory, |view_directory| unsafe { vesper_loom_tuf_tuf_publish_checkpoint(fd as i64, view_data, view_staging, view_destination, view_directory) }))));
     raw as u64
 }
 
