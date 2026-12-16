@@ -27,16 +27,29 @@ fn kernels() -> Vec<(&'static str, &'static str, &'static [u8])> {
 fn committed_spirv_is_the_compiled_wgsl() {
     let bless = std::env::var("VESPER_SPIRV_BLESS").is_ok_and(|v| v == "1");
     let mut stale = Vec::new();
-    for (entry, source, committed) in kernels() {
+    for (entry, source, selected) in kernels() {
+        let path = format!(
+            "{}/src/shaders/spirv/{entry}.spv",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        #[cfg(feature = "vesper-wgsl")]
+        let reference = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        #[cfg(feature = "vesper-wgsl")]
+        let committed = {
+            let candidate = format!(
+                "{}/src/shaders/spirv/vesper/{entry}.spv",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            assert_eq!(selected, std::fs::read(candidate).unwrap(), "{entry}");
+            reference.as_slice()
+        };
+        #[cfg(not(feature = "vesper-wgsl"))]
+        let committed = selected;
         let compiled = wgsl::compile_wgsl(source, entry).unwrap_or_else(|e| panic!("{entry}: {e}"));
         assert_eq!(compiled.spirv[0], SPIRV_MAGIC, "{entry}");
         let bytes = wgsl::bytes(&compiled.spirv);
         if bytes != committed {
             if bless {
-                let path = format!(
-                    "{}/src/shaders/spirv/{entry}.spv",
-                    env!("CARGO_MANIFEST_DIR")
-                );
                 std::fs::write(&path, &bytes).unwrap_or_else(|e| panic!("{path}: {e}"));
             }
             stale.push(entry);
@@ -107,16 +120,7 @@ fn workgroup_arrays_carry_no_explicit_layout() {
     }
 }
 
-const ADD: &str = "
-struct P { n: u32, add: u32 }
-var<immediate> p: P;
-@group(0) @binding(0) var<storage, read> src: array<u32>;
-@group(0) @binding(1) var<storage, read_write> dst: array<u32>;
-@compute @workgroup_size(64)
-fn add(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x < p.n { dst[id.x] = src[id.x] + p.add; }
-}
-";
+const ADD: &str = include_str!("support/add.wgsl");
 
 #[test]
 fn the_reader_refuses_what_the_runtime_does_not_bind() {

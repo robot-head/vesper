@@ -1,0 +1,1416 @@
+// Resource-world WIT reader for Nexus. Spans refer to the original
+// source; signature and aggregate bodies are ranges in the token table.
+use self::binary::{Cursor, MAX_BINARY, named};
+use self::module::{same};
+use self::wit_check::{validate as validate_package};
+
+pub const TOO_LARGE: u64 = 1;
+pub const PARSE: u64 = 2;
+pub const WORLD: u64 = 3;
+pub const UNSUPPORTED: u64 = 4;
+pub const COLLISION: u64 = 5;
+pub const MAX_ITEMS: u64 = 4096;
+const MAX_TOKENS: u64 = 131072;
+const MAX_IDENT: u64 = 256;
+const MAX_SCOPES: u64 = 256;
+pub const IDENT: u8 = 1;
+pub const NUMBER: u8 = 2;
+pub const KEYWORD: u8 = 3;
+const RESERVED: Str = "use type func u8 u16 u32 u64 s8 s16 s32 s64 f32 f64 char resource own borrow record flags variant enum bool string option result future stream error-context list map as from static interface tuple world import export package constructor include with async";
+const END: u8 = 0;
+pub const SPACE: u8 = 32;
+pub const LF: u8 = 10;
+pub const CR: u8 = 13;
+pub const TAB: u8 = 9;
+pub const PERCENT: u8 = 37;
+pub const LPAREN: u8 = 40;
+pub const RPAREN: u8 = 41;
+const STAR: u8 = 42;
+pub const PLUS: u8 = 43;
+pub const COMMENT_PAIR: u64 = 2;
+pub const COMMA: u8 = 44;
+pub const DASH: u8 = 45;
+const DOT: u8 = 46;
+pub const SLASH: u8 = 47;
+pub const ZERO: u8 = 48;
+pub const RADIX: u64 = 10;
+pub const NINE: u8 = 57;
+pub const COLON: u8 = 58;
+pub const SEMI: u8 = 59;
+const EQUAL: u8 = 61;
+pub const OPEN: u8 = 60;
+pub const CLOSE: u8 = 62;
+const AT: u8 = 64;
+pub const UPPER_A: u8 = 65;
+pub const UPPER_Z: u8 = 90;
+pub const UNDERSCORE: u8 = 95;
+pub const LOWER_A: u8 = 97;
+pub const LOWER_Z: u8 = 122;
+const LBRACE: u8 = 123;
+const RBRACE: u8 = 125;
+pub const RESOURCE: u8 = 1;
+pub const RECORD: u8 = 2;
+pub const ENUM: u8 = 3;
+pub const VARIANT: u8 = 4;
+pub const USE: u8 = 5;
+pub const FUNCTION: u8 = 6;
+pub const CONSTRUCTOR: u8 = 7;
+pub const METHOD: u8 = 8;
+pub const STATIC: u8 = 9;
+pub const IMPORT: u8 = 10;
+pub const EXPORT: u8 = 11;
+pub const IMPORT_FUNC: u8 = 12;
+pub const EXPORT_FUNC: u8 = 13;
+pub const ALIAS: u8 = 14;
+const INCLUDE: u8 = 15;
+pub const DEPENDENCY: u8 = 16;
+pub const NORMAL: u8 = 0;
+pub const GETTER: u8 = 1;
+pub const SETTER: u8 = 2;
+pub const INLINE: u8 = 3;
+pub const FLAGS: u8 = 4;
+const ASYNC: u8 = 5;
+pub const INLINE_EXPORT: u8 = 6;
+const GET_WORD: Str = "get";
+const SET_WORD: Str = "set";
+pub const MAX_OUTPUT: u64 = 8388608;
+pub const NONE: u64 = 0xffffffffffffffff;
+
+pub copy struct Token {
+    kind: u8,
+    text: Cursor,
+    docs: Cursor
+}
+
+pub copy struct Member {
+    owner: u64,
+    // A package during parsing, then the resolved interface or world.
+    target: u64,
+    kind: u8,
+    extension: u8,
+    name: Cursor,
+    prefix: Cursor,
+    docs: Cursor,
+    body: Cursor
+}
+
+pub copy struct Scope {
+    package: u64,
+    name: Cursor,
+    docs: Cursor,
+    world: bool,
+    members: Cursor
+}
+
+pub copy struct Version {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Cursor,
+    build: Cursor
+}
+
+pub struct Document {
+    packages: ChunkSeq[PackageName],
+    current: u64,
+    tokens: ChunkSeq[Token],
+    items: ChunkSeq[Member],
+    scopes: ChunkSeq[Scope],
+    selected: u64
+}
+
+pub fn empty() -> Cursor {
+    Cursor { pos: 0, end: 0 }
+}
+
+pub fn check(ok: bool) eff [Fail[u64]] {
+    if !ok {
+        Fail::raise(PARSE);
+    }
+}
+
+pub fn letter(x: u8) -> bool {
+    (x >= LOWER_A && x <= LOWER_Z) || (x >= UPPER_A && x <= UPPER_Z)
+}
+
+pub fn digit(x: u8) -> bool {
+    x >= ZERO && x <= NINE
+}
+
+// Scan a single comment so the renderer can reproduce the common
+// indentation of a group of WIT doc lines, including block comments.
+pub fn comment(in b: Slice[u8], inout pos: u64) -> Cursor eff [Fail[u64]] {
+    while pos < b.len() {
+        let a = b.try_get(pos).unwrap_or(END);
+        let next = b.try_get(pos +% 1).unwrap_or(END);
+        if a == SPACE || a == LF || a == TAB || a == CR {
+            pos = pos +% 1;
+            continue;
+        }
+        if a == SLASH && next == SLASH {
+            while b.try_get(pos).unwrap_or(END) == SLASH {
+                pos = pos +% 1;
+            }
+            let start = pos;
+            while pos < b.len() && b.try_get(pos).unwrap_or(END) != LF {
+                pos = pos +% 1;
+            }
+            return Cursor { pos: start, end: pos };
+        }
+        if a == SLASH && next == STAR {
+            let start = pos;
+            let mut depth: u64 = 1;
+            pos = pos +% COMMENT_PAIR;
+            let doc = b.try_get(pos).unwrap_or(END) == STAR;
+            while depth > 0 {
+                check(pos < b.len());
+                let x = b.try_get(pos).unwrap_or(END);
+                pos = pos +% 1;
+                let y = b.try_get(pos).unwrap_or(END);
+                if x == STAR && y == SLASH {
+                    pos = pos +% 1;
+                    depth = depth -% 1;
+                } else if x == SLASH && y == STAR {
+                    pos = pos +% 1;
+                    depth = depth +% 1;
+                }
+            }
+            if doc {
+                return Cursor { pos: start +% COMMENT_PAIR +% 1, end: pos -% COMMENT_PAIR };
+            }
+            return Cursor { pos: start +% 1, end: pos };
+        }
+        break;
+    }
+    empty()
+}
+
+fn trivia(in b: Slice[u8], inout pos: u64) -> Cursor eff [Fail[u64]] {
+    let start = pos;
+    loop {
+        let line = comment(in b, inout pos);
+        if line.end == 0 {
+            break;
+        }
+    }
+    Cursor { pos: start, end: pos }
+}
+
+pub fn contains(in choices: Str, in word: Slice[u8]) -> bool {
+    let b = choices.as_bytes();
+    let mut start: u64 = 0;
+    for i in 0..(b.len() +% 1) {
+        if b.try_get(i).unwrap_or(SPACE) == SPACE {
+            if i -% start == word.len() {
+                let mut equal = true;
+                for j in 0..word.len() {
+                    if b.try_get(start +% j) != word.try_get(j) {
+                        equal = false;
+                        break;
+                    }
+                }
+                if equal {
+                    return true;
+                }
+            }
+            start = i +% 1;
+        }
+    }
+    false
+}
+
+fn lex(in b: Slice[u8]) -> ChunkSeq[Token] eff [Fail[u64]] {
+    if b.len() > MAX_BINARY {
+        return Fail::raise(TOO_LARGE);
+    }
+    match String::from_utf8(in b) {
+        Option::Some(_) => (),
+        Option::None => return Fail::raise(PARSE),
+    }
+    let mut tokens = ChunkSeq::new[Token]();
+    let mut pos: u64 = 0;
+    while pos < b.len() {
+        let docs = trivia(in b, inout pos);
+        if pos == b.len() {
+            break;
+        }
+        let mut start = pos;
+        let first = b.try_get(pos).unwrap_or(END);
+        let mut kind = first;
+        if first == PERCENT || letter(first) {
+            if first == PERCENT {
+                pos = pos +% 1;
+                start = pos;
+            }
+            kind = IDENT;
+            loop {
+                let head = b.try_get(pos).unwrap_or(END);
+                check(letter(head));
+                let upper = head <= UPPER_Z;
+                pos = pos +% 1;
+                while pos < b.len() {
+                    let x = b.try_get(pos).unwrap_or(END);
+                    if !letter(x) && !digit(x) {
+                        break;
+                    }
+                    check(digit(x) || upper == (x <= UPPER_Z));
+                    pos = pos +% 1;
+                }
+                if b.try_get(pos).unwrap_or(END) != DASH
+                    || b.try_get(pos +% 1).unwrap_or(END) == CLOSE
+                {
+                    break;
+                }
+                pos = pos +% 1;
+            }
+            if first != PERCENT && contains(in RESERVED, in b[start..pos]) {
+                kind = KEYWORD;
+            }
+        } else if digit(first) {
+            kind = NUMBER;
+            while digit(b.try_get(pos).unwrap_or(END)) {
+                pos = pos +% 1;
+            }
+        } else if first == PLUS
+            || (first == DASH
+                && pos > 0
+                && digit(b.try_get(pos -% 1).unwrap_or(END))
+                && b.try_get(pos +% 1).unwrap_or(END) != CLOSE)
+        {
+            // Version suffixes allow names such as rc-1 or Build42
+            // which are not valid WIT identifiers.
+            pos = pos +% 1;
+            while pos < b.len() {
+                let x = b.try_get(pos).unwrap_or(END);
+                if !digit(x) && !letter(x) && x != DASH && x != DOT {
+                    break;
+                }
+                pos = pos +% 1;
+            }
+            // In a qualified use the last dot can introduce the list
+            // of imported names instead of another version identifier.
+            if b.try_get(pos -% 1).unwrap_or(END) == DOT {
+                pos = pos -% 1;
+            }
+        } else {
+            check(first != END && first != IDENT && first != NUMBER && first != KEYWORD);
+            pos = pos +% 1;
+        }
+        if tokens.len() >= MAX_TOKENS {
+            return Fail::raise(TOO_LARGE);
+        }
+        tokens.push(Token { kind, text: Cursor { pos: start, end: pos }, docs });
+    }
+    tokens
+}
+
+pub fn token(in doc: Document, c: Cursor) -> Token eff [Fail[u64]] {
+    check(c.pos < c.end);
+    match doc.tokens.try_get(c.pos) {
+        Option::Some(t) => t,
+        Option::None => Fail::raise(PARSE),
+    }
+}
+
+pub fn eat(in doc: Document, inout c: Cursor, kind: u8) -> bool {
+    if c.pos < c.end {
+        if let Option::Some(t) = doc.tokens.try_get(c.pos) {
+            if t.kind == kind {
+                c.pos = c.pos +% 1;
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn expect(in doc: Document, inout c: Cursor, kind: u8) eff [Fail[u64]] {
+    check(eat(in doc, inout c, kind));
+}
+
+pub fn ident(in doc: Document, inout c: Cursor) -> Cursor eff [Fail[u64]] {
+    let t = token(in doc, c);
+    expect(in doc, inout c, IDENT);
+    t.text
+}
+
+fn keyword(in doc: Document, inout c: Cursor) -> Cursor eff [Fail[u64]] {
+    let t = token(in doc, c);
+    expect(in doc, inout c, KEYWORD);
+    t.text
+}
+
+pub fn type_name(in doc: Document, inout c: Cursor) -> Cursor eff [Fail[u64]] {
+    let t = token(in doc, c);
+    if eat(in doc, inout c, KEYWORD) {
+        return t.text;
+    }
+    ident(in doc, inout c)
+}
+
+fn until(in doc: Document, inout c: Cursor, kind: u8) -> Cursor eff [Fail[u64]] {
+    let pos = c.pos;
+    loop {
+        if eat(in doc, inout c, kind) {
+            break;
+        }
+        let t = token(in doc, c);
+        check(t.kind != LBRACE && t.kind != RBRACE && t.kind != SEMI);
+        c.pos = c.pos +% 1;
+    }
+    Cursor { pos, end: c.pos -% 1 }
+}
+
+pub fn item(in doc: Document, n: u64) -> Member eff [Fail[u64]] {
+    match doc.items.try_get(n) {
+        Option::Some(m) => m,
+        Option::None => Fail::raise(PARSE),
+    }
+}
+
+pub fn scope(in doc: Document, n: u64) -> Scope eff [Fail[u64]] {
+    match doc.scopes.try_get(n) {
+        Option::Some(s) => s,
+        Option::None => Fail::raise(PARSE),
+    }
+}
+
+// The root is a semicolon-terminated package. Nested package blocks
+// can precede or follow their users in the same source. Intern package
+// names at first use and resolve declarations after parsing the file.
+const ROOT_PACKAGE: u64 = 0;
+
+copy struct PackageName {
+    ns: Cursor,
+    name: Cursor,
+    version: Cursor,
+    release: Version,
+    declared: bool
+}
+
+copy struct Path {
+    package: u64,
+    name: Cursor
+}
+
+copy struct Alias {
+    owner: u64,
+    name: Cursor,
+    path: Path
+}
+
+fn package_id(
+    in b: Slice[u8],
+    inout doc: Document,
+    inout c: Cursor,
+    ns: Cursor,
+    name: Cursor,
+    declaration: bool
+) -> u64 eff [Fail[u64]] {
+    let mut v = PackageName {
+        ns,
+        name,
+        version: empty(),
+        release: Version { major: 0, minor: 0, patch: 0, pre: empty(), build: empty() },
+        declared: declaration
+    };
+    if eat(in doc, inout c, AT) {
+        let start = token(in doc, c).text.pos;
+        let release = version(in b, in doc, inout c);
+        v.release = release;
+        v.version = Cursor { pos: start, end: release.build.end };
+    }
+    for i in 0..doc.packages.len() {
+        if let Option::Some(old) = doc.packages.try_get(i) {
+            if same(in b, old.ns, ns)
+                && same(in b, old.name, name)
+                && same(in b, old.version, v.version)
+            {
+                if declaration {
+                    check(!old.declared);
+                    doc.packages.try_set(i, v);
+                }
+                return i;
+            }
+        }
+    }
+    if doc.packages.len() >= MAX_SCOPES {
+        return Fail::raise(TOO_LARGE);
+    }
+    let id = doc.packages.len();
+    doc.packages.push(v);
+    id
+}
+
+fn package_header(in b: Slice[u8], inout doc: Document, inout c: Cursor) -> u64 eff [Fail[u64]] {
+    let ns = ident(in doc, inout c);
+    expect(in doc, inout c, COLON);
+    let pkg = ident(in doc, inout c);
+    package_id(in b, inout doc, inout c, ns, pkg, true)
+}
+
+fn use_path(in b: Slice[u8], inout doc: Document, inout c: Cursor) -> Path eff [Fail[u64]] {
+    let ns = ident(in doc, inout c);
+    let mut after = c;
+    // A getter or setter uses an ordinary identifier followed by '('.
+    // A package name in this position must instead be followed by '/'.
+    if !eat(in doc, inout after, COLON) || token(in doc, after).kind != IDENT {
+        return Path { package: doc.current, name: ns };
+    }
+    let mut rest = after;
+    rest.pos = rest.pos +% 1;
+    if token(in doc, rest).kind == LPAREN {
+        return Path { package: doc.current, name: ns };
+    }
+    c = after;
+    let pkg = ident(in doc, inout c);
+    expect(in doc, inout c, SLASH);
+    let name = ident(in doc, inout c);
+    let id = package_id(in b, inout doc, inout c, ns, pkg, false);
+    check(id != doc.current);
+    Path { package: id, name }
+}
+
+fn package_name(in doc: Document, id: u64) -> PackageName eff [Fail[u64]] {
+    match doc.packages.try_get(id) {
+        Option::Some(p) => p,
+        Option::None => Fail::raise(PARSE),
+    }
+}
+
+fn scope_id(in b: Slice[u8], in doc: Document, path: Path) -> u64 eff [Fail[u64]] {
+    for i in 0..doc.scopes.len() {
+        let s = scope(in doc, i);
+        if s.package == path.package && same(in b, path.name, s.name) {
+            return i;
+        }
+    }
+    Fail::raise(PARSE)
+}
+
+fn add(inout doc.{items}: Document, member: Member) eff [Fail[u64]] {
+    append_member(inout doc.items, member);
+}
+
+fn append_member(inout items: ChunkSeq[Member], member: Member) eff [Fail[u64]] {
+    if items.len() >= MAX_ITEMS {
+        Fail::raise(TOO_LARGE);
+    }
+    items.push(member);
+}
+
+fn operation_name(in b: Slice[u8], in doc: Document, inout c: Cursor) -> Cursor eff [Fail[u64]] {
+    let head = token(in doc, c);
+    if head.kind == IDENT
+        && (named(in b, head.text, in GET_WORD) || named(in b, head.text, in SET_WORD))
+    {
+        return ident(in doc, inout c);
+    }
+    keyword(in doc, inout c)
+}
+
+fn operation(in b: Slice[u8], inout doc: Document, inout c: Cursor, m: Member) eff [Fail[u64]] {
+    let mut op = m;
+    if op.kind != CONSTRUCTOR {
+        expect(in doc, inout c, COLON);
+        let mut key = operation_name(in b, in doc, inout c);
+        if op.kind == METHOD && named(in b, key, in "static") {
+            op.kind = STATIC;
+            key = operation_name(in b, in doc, inout c);
+        }
+        if named(in b, key, in "interface") {
+            check(op.kind == IMPORT_FUNC || op.kind == EXPORT_FUNC);
+            expect(in doc, inout c, LBRACE);
+            let start = doc.items.len();
+            loop {
+                if eat(in doc, inout c, RBRACE) {
+                    break;
+                }
+                let docs = token(in doc, c).docs;
+                let _ = attributes(in b, in doc, inout c);
+                member(in b, inout doc, inout c, false, docs);
+            }
+            // Retain the interface's dependencies without bringing its
+            // private names into the surrounding world.
+            let mut retained = start;
+            for i in start..doc.items.len() {
+                let mut used = item(in doc, i);
+                if used.kind == USE || used.kind == DEPENDENCY {
+                    if op.kind == EXPORT_FUNC && used.kind == USE {
+                        used.extension = INLINE_EXPORT;
+                    }
+                    used.kind = DEPENDENCY;
+                    doc.items.try_set(retained, used);
+                    retained = retained +% 1;
+                }
+            }
+            discard(inout doc, retained);
+            op.extension = INLINE;
+            return add(inout doc, op);
+        }
+        if named(in b, key, in "async") {
+            op.extension = ASYNC;
+            key = keyword(in doc, inout c);
+        }
+        if named(in b, key, in GET_WORD) {
+            op.extension = GETTER;
+        } else if named(in b, key, in SET_WORD) {
+            op.extension = SETTER;
+        } else {
+            check(named(in b, key, in "func"));
+        }
+    }
+    op.body = until(in doc, inout c, SEMI);
+    add(inout doc, op);
+}
+
+fn resource(in b: Slice[u8], inout doc: Document, inout c: Cursor, m: Member) eff [Fail[u64]] {
+    add(inout doc, m);
+    if eat(in doc, inout c, SEMI) {
+        return;
+    }
+    expect(in doc, inout c, LBRACE);
+    loop {
+        if eat(in doc, inout c, RBRACE) {
+            break;
+        }
+        let docs = token(in doc, c).docs;
+        let keep = attributes(in b, in doc, inout c);
+        let first = token(in doc, c);
+        let name = first.text;
+        let kind = if eat(in doc, inout c, KEYWORD) {
+            check(named(in b, name, in "constructor"));
+            CONSTRUCTOR
+        } else {
+            expect(in doc, inout c, IDENT);
+            METHOD
+        };
+        let start = doc.items.len();
+        operation(
+            in b,
+            inout doc,
+            inout c,
+            Member {
+                owner: m.owner,
+                target: NONE,
+                kind,
+                extension: NORMAL,
+                name,
+                prefix: m.name,
+                docs,
+                body: empty()
+            }
+        );
+        if !keep {
+            discard(inout doc, start);
+        }
+    }
+}
+
+fn member(
+    in b: Slice[u8],
+    inout doc: Document,
+    inout c: Cursor,
+    world: bool,
+    docs: Cursor
+) eff [Fail[u64]] {
+    let first = token(in doc, c);
+    let key = first.text;
+    let mut m = Member {
+        owner: doc.scopes.len(),
+        target: NONE,
+        kind: FUNCTION,
+        extension: NORMAL,
+        name: key,
+        prefix: empty(),
+        docs,
+        body: empty()
+    };
+    if eat(in doc, inout c, IDENT) {
+        check(!world);
+        return operation(in b, inout doc, inout c, m);
+    }
+    expect(in doc, inout c, KEYWORD);
+    if named(in b, key, in "use") {
+        m.kind = USE;
+        let path = use_path(in b, inout doc, inout c);
+        m.prefix = path.name;
+        m.target = path.package;
+        expect(in doc, inout c, DOT);
+        expect(in doc, inout c, LBRACE);
+        if token(in doc, c).kind == RBRACE {
+            m.kind = DEPENDENCY;
+            add(inout doc, m);
+        }
+        loop {
+            if eat(in doc, inout c, RBRACE) {
+                break;
+            }
+            m.name = ident(in doc, inout c);
+            m.body = m.name;
+            if token(in doc, c).kind == KEYWORD {
+                check(named(in b, keyword(in doc, inout c), in "as"));
+                m.name = ident(in doc, inout c);
+            }
+            add(inout doc, m);
+            if !eat(in doc, inout c, COMMA) {
+                expect(in doc, inout c, RBRACE);
+                break;
+            }
+        }
+        expect(in doc, inout c, SEMI);
+    } else if named(in b, key, in "type") {
+        m.kind = ALIAS;
+        m.name = ident(in doc, inout c);
+        expect(in doc, inout c, EQUAL);
+        m.body = until(in doc, inout c, SEMI);
+        add(inout doc, m);
+    } else if named(in b, key, in "resource") {
+        m.kind = RESOURCE;
+        m.name = ident(in doc, inout c);
+        resource(in b, inout doc, inout c, m);
+    } else if named(in b, key, in "record")
+        || named(in b, key, in "enum")
+        || named(in b, key, in "variant")
+    {
+        m.kind = if named(in b, key, in "record") {
+            RECORD
+        } else if named(in b, key, in "enum") {
+            ENUM
+        } else {
+            VARIANT
+        };
+        m.name = ident(in doc, inout c);
+        expect(in doc, inout c, LBRACE);
+        m.body = until(in doc, inout c, RBRACE);
+        add(inout doc, m);
+    } else if named(in b, key, in "import") || named(in b, key, in "export") {
+        check(world);
+        let imported = named(in b, key, in "import");
+        let path = use_path(in b, inout doc, inout c);
+        m.name = path.name;
+        m.target = path.package;
+        if eat(in doc, inout c, SEMI) {
+            m.kind = if imported { IMPORT } else { EXPORT };
+            add(inout doc, m);
+        } else {
+            m.kind = if imported { IMPORT_FUNC } else { EXPORT_FUNC };
+            operation(in b, inout doc, inout c, m);
+        }
+    } else if named(in b, key, in "include") {
+        check(world);
+        m.kind = INCLUDE;
+        let path = use_path(in b, inout doc, inout c);
+        m.name = path.name;
+        m.target = path.package;
+        if !eat(in doc, inout c, SEMI) {
+            check(named(in b, keyword(in doc, inout c), in "with"));
+            expect(in doc, inout c, LBRACE);
+            m.body = until(in doc, inout c, RBRACE);
+        }
+        add(inout doc, m);
+    } else if named(in b, key, in "flags") {
+        m.kind = ALIAS;
+        m.extension = FLAGS;
+        m.name = ident(in doc, inout c);
+        expect(in doc, inout c, LBRACE);
+        m.body = until(in doc, inout c, RBRACE);
+        add(inout doc, m);
+    } else {
+        Fail::raise(PARSE);
+    }
+}
+
+// World resource operations are implicit imports. Explicit functions
+// come first even when they refer to a resource declared above them.
+fn finish_world(inout doc: Document, start: u64) eff [Fail[u64]] {
+    let mut methods = ChunkSeq::new[Member]();
+    let mut pos = start;
+    for i in start..doc.items.len() {
+        let m = item(in doc, i);
+        if m.kind >= CONSTRUCTOR && m.kind <= STATIC {
+            methods.push(m);
+            continue;
+        }
+        if i != pos {
+            doc.items.try_set(pos, m);
+        }
+        pos = pos +% 1;
+    }
+    for method in methods.as_slice() {
+        doc.items.try_set(pos, method);
+        pos = pos +% 1;
+    }
+}
+
+// A world can include declarations from later worlds. Resolve each once,
+// then copy the local members first and the included ones in source order.
+struct Expansion {
+    ranges: ChunkSeq[Cursor],
+    items: ChunkSeq[Member]
+}
+
+fn included(in expansion: Expansion, index: u64) -> Member eff [Fail[u64]] {
+    match expansion.items.try_get(index) {
+        Option::Some(m) => m,
+        Option::None => Fail::raise(PARSE),
+    }
+}
+
+copy struct Rename {
+    original: Cursor,
+    replacement: Cursor,
+    is_type: bool
+}
+
+fn rename(in b: Slice[u8], in rules: Slice[Rename], name: Cursor, is_type: bool) -> Cursor {
+    for rule in rules {
+        if rule.is_type == is_type && same(in b, name, rule.original) {
+            return rule.replacement;
+        }
+    }
+    name
+}
+
+// Renames, dependency ordering and export traversal must agree about
+// which identifiers name a type. Field, case and parameter labels are
+// local even when their spellings match a type.
+pub fn type_reference(
+    in doc: Document,
+    kind: u8,
+    t: Token,
+    after: Cursor,
+    inout depth: u64
+) -> bool eff [Fail[u64]] {
+    if t.kind == LPAREN {
+        depth = depth +% 1;
+    } else if t.kind == RPAREN {
+        check(depth > 0);
+        depth = depth -% 1;
+    }
+    t.kind == IDENT
+        && kind != ENUM
+        && (kind != VARIANT || depth > 0)
+        && (after.pos == after.end || token(in doc, after).kind != COLON)
+}
+
+// A parent's signature tokens can be shared by several includes. Copy
+// only bodies that actually change.
+fn rename_body(
+    in b: Slice[u8],
+    inout doc: Document,
+    m: Member,
+    in rules: Slice[Rename]
+) -> Cursor eff [Fail[u64]] {
+    if m.kind == USE || m.kind == DEPENDENCY || m.kind == ENUM || m.extension == FLAGS {
+        return m.body;
+    }
+    let mut c = m.body;
+    let start = doc.tokens.len();
+    let mut depth: u64 = 0;
+    while c.pos < c.end {
+        let mut t = token(in doc, c);
+        let index = c.pos;
+        c.pos = c.pos +% 1;
+        if type_reference(in doc, m.kind, t, c, inout depth) {
+            let name = rename(in b, in rules, t.text, true);
+            if name.pos != t.text.pos {
+                if start == doc.tokens.len() {
+                    if start +% (m.body.end -% m.body.pos) > MAX_TOKENS {
+                        return Fail::raise(TOO_LARGE);
+                    }
+                    for i in m.body.pos..index {
+                        let prior = token(in doc, Cursor { pos: i, end: index });
+                        doc.tokens.push(prior);
+                    }
+                }
+                t.text = name;
+                doc.tokens.push(t);
+                continue;
+            }
+        }
+        if doc.tokens.len() > start {
+            doc.tokens.push(t);
+        }
+    }
+    if start == doc.tokens.len() {
+        m.body
+    } else {
+        Cursor { pos: start, end: doc.tokens.len() }
+    }
+}
+
+fn merge_world(
+    in b: Slice[u8],
+    inout doc: Document,
+    inout expansion: Expansion,
+    start: u64,
+    directive: Member
+) eff [Fail[u64]] {
+    let target = directive.target;
+    let range = expansion.ranges.try_get(target).unwrap_or(empty());
+    let mut rules = ChunkSeq::new[Rename]();
+    let mut changed_types = false;
+    let mut c = directive.body;
+    while c.pos < c.end {
+        let original = ident(in doc, inout c);
+        check(named(in b, keyword(in doc, inout c), in "as"));
+        let replacement = ident(in doc, inout c);
+        if rules.len() >= MAX_ITEMS {
+            return Fail::raise(TOO_LARGE);
+        }
+        let mut found = false;
+        for i in range.pos..range.end {
+            let m = included(in expansion, i);
+            let is_type = m.kind <= USE || m.kind == ALIAS;
+            if (is_type || m.kind == IMPORT_FUNC || m.kind == EXPORT_FUNC)
+                && same(in b, m.name, original)
+            {
+                rules.push(Rename { original, replacement, is_type });
+                changed_types = changed_types || is_type;
+                found = true;
+                break;
+            }
+        }
+        check(found);
+        if c.pos < c.end {
+            expect(in doc, inout c, COMMA);
+        }
+    }
+    for i in range.pos..range.end {
+        let mut m = included(in expansion, i);
+        m.owner = directive.owner;
+        if m.kind == IMPORT_FUNC || m.kind == EXPORT_FUNC {
+            m.name = rename(in b, in rules.as_slice(), m.name, false);
+        }
+        if changed_types {
+            if m.kind <= USE || m.kind == ALIAS {
+                m.name = rename(in b, in rules.as_slice(), m.name, true);
+            }
+            if m.kind == METHOD || m.kind == STATIC || m.kind == CONSTRUCTOR {
+                m.prefix = rename(in b, in rules.as_slice(), m.prefix, true);
+            }
+            m.body = rename_body(in b, inout doc, m, in rules.as_slice());
+        }
+        // Merge identical interfaces. Validate function names after expansion.
+        let mut duplicate = false;
+        if m.kind == IMPORT || m.kind == EXPORT {
+            for j in start..expansion.items.len() {
+                let prior = included(in expansion, j);
+                if m.kind == prior.kind && m.target == prior.target {
+                    duplicate = true;
+                    break;
+                }
+            }
+        }
+        if !duplicate {
+            append_member(inout expansion.items, m);
+        }
+    }
+}
+
+fn expand_scope(
+    in b: Slice[u8],
+    inout doc: Document,
+    inout expansion: Expansion,
+    id: u64
+) eff [Fail[u64]] {
+    let state = expansion.ranges.try_get(id).unwrap_or(empty());
+    if state.pos != NONE {
+        return;
+    }
+    // NONE..NONE is unseen. NONE..0 is already on the current path.
+    check(state.end == NONE);
+    expansion.ranges.try_set(id, Cursor { pos: NONE, end: 0 });
+    let members = scope(in doc, id).members;
+    for i in members.pos..members.end {
+        let m = item(in doc, i);
+        if m.kind == INCLUDE {
+            let target = m.target;
+            expand_scope(in b, inout doc, inout expansion, target);
+        }
+    }
+    let start = expansion.items.len();
+    for i in members.pos..members.end {
+        let m = item(in doc, i);
+        if m.kind != INCLUDE {
+            append_member(inout expansion.items, m);
+        }
+    }
+    for i in members.pos..members.end {
+        let m = item(in doc, i);
+        if m.kind == INCLUDE {
+            merge_world(in b, inout doc, inout expansion, start, m);
+        }
+    }
+    expansion.ranges.try_set(id, Cursor { pos: start, end: expansion.items.len() });
+}
+
+fn expand_worlds(in b: Slice[u8], inout doc: Document) eff [Fail[u64]] {
+    let mut expansion = Expansion {
+        ranges: ChunkSeq::new[Cursor](),
+        items: ChunkSeq::new[Member]()
+    };
+    for i in 0..doc.scopes.len() {
+        expansion.ranges.push(Cursor { pos: NONE, end: NONE });
+    }
+    for i in 0..doc.scopes.len() {
+        expand_scope(in b, inout doc, inout expansion, i);
+    }
+    for i in 0..doc.scopes.len() {
+        let mut s = scope(in doc, i);
+        s.members = expansion.ranges.try_get(i).unwrap_or(empty());
+        doc.scopes.try_set(i, s);
+    }
+    swap(inout doc.items, inout expansion.items);
+}
+
+fn version_part(in b: Slice[u8], in doc: Document, inout c: Cursor) -> u64 eff [Fail[u64]] {
+    let part = token(in doc, c).text;
+    expect(in doc, inout c, NUMBER);
+    check(part.end == part.pos +% 1 || b.try_get(part.pos).unwrap_or(ZERO) != ZERO);
+    let mut value: u64 = 0;
+    for i in part.pos..part.end {
+        let d = widen_u64(b.try_get(i).unwrap_or(ZERO) -% ZERO);
+        check(value <= (NONE -% d) / RADIX);
+        value = value *% RADIX +% d;
+    }
+    value
+}
+
+fn next_identifier(in b: Slice[u8], inout c: Cursor) -> Cursor {
+    let pos = c.pos;
+    while c.pos < c.end && b.try_get(c.pos).unwrap_or(END) != DOT {
+        c.pos = c.pos +% 1;
+    }
+    let end = c.pos;
+    if c.pos < c.end {
+        c.pos = c.pos +% 1;
+    }
+    Cursor { pos, end }
+}
+
+fn numeric(in b: Slice[u8], id: Cursor) -> bool {
+    for i in id.pos..id.end {
+        if !digit(b.try_get(i).unwrap_or(END)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn suffix(
+    in b: Slice[u8],
+    in doc: Document,
+    inout c: Cursor,
+    marker: u8,
+    start: u64
+) -> Cursor eff [Fail[u64]] {
+    if c.pos == c.end || token(in doc, c).kind != marker {
+        return Cursor { pos: start, end: start };
+    }
+    let t = token(in doc, c);
+    c.pos = c.pos +% 1;
+    check(t.text.pos == start && t.text.end > start +% 1);
+    let result = Cursor { pos: start +% 1, end: t.text.end };
+    check(b.try_get(result.end -% 1).unwrap_or(END) != DOT);
+    let mut remaining = result;
+    while remaining.pos < remaining.end {
+        let id = next_identifier(in b, inout remaining);
+        check(id.pos < id.end && !contains(in RESERVED, in b[id.pos..id.end]));
+        if marker == DASH && numeric(in b, id) && id.end > id.pos +% 1 {
+            check(b.try_get(id.pos).unwrap_or(END) != ZERO);
+        }
+    }
+    result
+}
+
+fn version(in b: Slice[u8], in doc: Document, inout c: Cursor) -> Version eff [Fail[u64]] {
+    let start = token(in doc, c).text.pos;
+    let major = version_part(in b, in doc, inout c);
+    expect(in doc, inout c, DOT);
+    let minor = version_part(in b, in doc, inout c);
+    expect(in doc, inout c, DOT);
+    let end = token(in doc, c).text.end;
+    let patch = version_part(in b, in doc, inout c);
+    // The WIT parser passes the exact span through semver. Whitespace
+    // or comments within the version would change that spelling.
+    for i in start..end {
+        let x = b.try_get(i).unwrap_or(END);
+        check(digit(x) || x == DOT);
+    }
+    let pre = suffix(in b, in doc, inout c, DASH, end);
+    let build = suffix(in b, in doc, inout c, PLUS, pre.end);
+    Version { major, minor, patch, pre, build }
+}
+
+fn significant(in b: Slice[u8], id: Cursor) -> Cursor {
+    let mut start = id.pos;
+    while start < id.end && b.try_get(start).unwrap_or(END) == ZERO {
+        start = start +% 1;
+    }
+    Cursor { pos: start, end: id.end }
+}
+
+// Numeric components can exceed u64. Compare significant lengths
+// before digits, then use the original length to break build ties.
+fn identifier_before(in b: Slice[u8], a: Cursor, d: Cursor) -> bool {
+    let mut x = a;
+    let mut y = d;
+    let number = numeric(in b, x);
+    if number != numeric(in b, y) {
+        return number;
+    }
+    if number {
+        x = significant(in b, x);
+        y = significant(in b, y);
+        if x.end -% x.pos != y.end -% y.pos {
+            return x.end -% x.pos < y.end -% y.pos;
+        }
+    }
+    while x.pos < x.end && y.pos < y.end {
+        let left = b.try_get(x.pos).unwrap_or(END);
+        let right = b.try_get(y.pos).unwrap_or(END);
+        if left != right {
+            return left < right;
+        }
+        x.pos = x.pos +% 1;
+        y.pos = y.pos +% 1;
+    }
+    a.end -% a.pos < d.end -% d.pos
+}
+
+fn before(in b: Slice[u8], a: Cursor, d: Cursor) -> bool {
+    let mut x = a;
+    let mut y = d;
+    while x.pos < x.end && y.pos < y.end {
+        let left = next_identifier(in b, inout x);
+        let right = next_identifier(in b, inout y);
+        if !same(in b, left, right) {
+            return identifier_before(in b, left, right);
+        }
+    }
+    x.pos == x.end && y.pos < y.end
+}
+
+fn released(in b: Slice[u8], since: Version, current: Version) -> bool {
+    if since.major != current.major {
+        return since.major < current.major;
+    }
+    if since.minor != current.minor {
+        return since.minor < current.minor;
+    }
+    if since.patch != current.patch {
+        return since.patch < current.patch;
+    }
+    if !same(in b, since.pre, current.pre) {
+        if since.pre.pos == since.pre.end || current.pre.pos == current.pre.end {
+            return current.pre.pos == current.pre.end;
+        }
+        return before(in b, since.pre, current.pre);
+    }
+    ! before(in b, current.build, since.build)
+}
+
+// The host generator uses the resolver's default empty feature set.
+// Parse gated declarations normally but omit them from the selected API.
+fn attributes(in b: Slice[u8], in doc: Document, inout c: Cursor) -> bool eff [Fail[u64]] {
+    let mut stable = false;
+    let mut gated = false;
+    let mut deprecated = false;
+    while eat(in doc, inout c, AT) {
+        let name = ident(in doc, inout c);
+        expect(in doc, inout c, LPAREN);
+        let key = ident(in doc, inout c);
+        expect(in doc, inout c, EQUAL);
+        if named(in b, name, in "unstable") {
+            check(!gated && !stable && named(in b, key, in "feature"));
+            let _ = ident(in doc, inout c);
+            gated = true;
+        } else {
+            check(named(in b, key, in "version"));
+            let v = version(in b, in doc, inout c);
+            if named(in b, name, in "since") {
+                let pkg = package_name(in doc, doc.current);
+                check(!stable && !gated && pkg.version.end > 0 && released(in b, v, pkg.release));
+                stable = true;
+            } else {
+                check(!deprecated && named(in b, name, in "deprecated"));
+                deprecated = true;
+            }
+        }
+        expect(in doc, inout c, RPAREN);
+    }
+    check(!deprecated || stable || gated);
+    !gated
+}
+
+fn discard(inout doc.{items}: Document, start: u64) {
+    while doc.items.len() > start {
+        let _ = doc.items.pop();
+    }
+}
+
+fn write_name(in b: Slice[u8], p: PackageName, name: Cursor, inout dst: ChunkSeq[u8]) {
+    dst.extend(in b[p.ns.pos..p.ns.end]);
+    dst.push(COLON);
+    dst.extend(in b[p.name.pos..p.name.end]);
+    dst.push(SLASH);
+    dst.extend(in b[name.pos..name.end]);
+    if p.version.pos < p.version.end {
+        dst.push(AT);
+        dst.extend(in b[p.version.pos..p.version.end]);
+    }
+}
+
+pub fn full_name(in b: Slice[u8], in doc: Document, s: Scope, inout dst: ChunkSeq[u8]) {
+    if let Option::Some(p) = doc.packages.try_get(s.package) {
+        write_name(in b, p, s.name, inout dst);
+    }
+}
+
+fn matches(in b: Slice[u8], in doc: Document, s: Scope, in world: Str) -> bool eff [Fail[u64]] {
+    let end = world.as_bytes().len();
+    if end < 1 || named(in b, s.name, in world) {
+        return s.package == ROOT_PACKAGE;
+    }
+    let p = package_name(in doc, s.package);
+    let mut key = ChunkSeq::new[u8]();
+    write_name(in b, p, s.name, inout key);
+    let range = Cursor { pos: 0, end };
+    if end == key.len() {
+        return named(in key.as_slice(), range, in world);
+    }
+    // A versionless selector prefers the exact unversioned package.
+    // Otherwise only a unique matching version is unambiguous.
+    if p.version.pos == p.version.end
+        || key.len() != end +% 1 +% p.version.end -% p.version.pos
+        || !named(in key.as_slice(), range, in world)
+    {
+        return false;
+    }
+    for i in 0..doc.packages.len() {
+        let other = package_name(in doc, i);
+        if i != s.package && same(in b, p.ns, other.ns) && same(in b, p.name, other.name) {
+            return false;
+        }
+    }
+    true
+}
+
+copy struct Edge {
+    source: u64,
+    target: u64
+}
+
+const UNSEEN: u8 = 0;
+const VISITING: u8 = 1;
+const RESOLVED: u8 = 2;
+
+fn visit_dependency(id: u64, in edges: Slice[Edge], inout states: ChunkSeq[u8]) eff [Fail[u64]] {
+    let state = states.try_get(id).unwrap_or(VISITING);
+    check(state != VISITING);
+    if state == RESOLVED {
+        return;
+    }
+    states.try_set(id, VISITING);
+    for edge in edges {
+        if edge.source == id {
+            visit_dependency(edge.target, in edges, inout states);
+        }
+    }
+    states.try_set(id, RESOLVED);
+}
+
+// Resolve names once before world expansion so copied members retain
+// the original interface identity even if two packages use the same name.
+fn resolve_uses(in b: Slice[u8], inout doc: Document, in aliases: Slice[Alias]) eff [Fail[u64]] {
+    let mut edges = ChunkSeq::new[Edge]();
+    let mut dependencies = ChunkSeq::new[Edge]();
+    for a in aliases {
+        for i in 0..doc.scopes.len() {
+            let s = scope(in doc, i);
+            check(s.package != a.owner || !same(in b, a.name, s.name));
+        }
+        let id = scope_id(in b, in doc, a.path);
+        if a.owner != a.path.package {
+            // A qualified file-level use names an interface. A
+            // dependency world is selected by its full include path.
+            check(!scope(in doc, id).world);
+            edges.push(Edge { source: a.owner, target: a.path.package });
+        }
+    }
+    for i in 0..doc.items.len() {
+        let mut m = item(in doc, i);
+        let uses = m.kind == USE || m.kind == DEPENDENCY;
+        if !uses && m.kind != IMPORT && m.kind != EXPORT && m.kind != INCLUDE {
+            continue;
+        }
+        let source = scope(in doc, m.owner).package;
+        let name = if uses { m.prefix } else { m.name };
+        let mut path = Path { package: m.target, name };
+        if path.package == source {
+            for a in aliases {
+                if source == a.owner && same(in b, a.name, name) {
+                    path = a.path;
+                    break;
+                }
+            }
+        }
+        if source != path.package {
+            edges.push(Edge { source, target: path.package });
+        }
+        m.target = scope_id(in b, in doc, path);
+        let s = scope(in doc, m.target);
+        check(s.world == (m.kind == INCLUDE));
+        if uses {
+            dependencies.push(Edge { source: m.owner, target: m.target });
+            m.prefix = s.name;
+        } else {
+            m.name = s.name;
+        }
+        doc.items.try_set(i, m);
+    }
+    let mut states = ChunkSeq::new[u8]();
+    for i in 0..doc.packages.len() {
+        check(package_name(in doc, i).declared);
+        states.push(UNSEEN);
+    }
+    for i in 0..doc.packages.len() {
+        visit_dependency(i, in edges.as_slice(), inout states);
+    }
+    let mut visited = ChunkSeq::new[u8]();
+    for i in 0..doc.scopes.len() {
+        visited.push(UNSEEN);
+    }
+    for i in 0..doc.scopes.len() {
+        visit_dependency(i, in dependencies.as_slice(), inout visited);
+    }
+}
+
+pub fn parse(in b: Slice[u8], in world: Str) -> Document eff [Fail[u64]] {
+    let mut doc = Document {
+        packages: ChunkSeq::new[PackageName](),
+        current: ROOT_PACKAGE,
+        tokens: lex(in b),
+        items: ChunkSeq::new[Member](),
+        scopes: ChunkSeq::new[Scope](),
+        selected: NONE
+    };
+    let mut c = Cursor { pos: 0, end: doc.tokens.len() };
+    check(named(in b, keyword(in doc, inout c), in "package"));
+    let _ = package_header(in b, inout doc, inout c);
+    expect(in doc, inout c, SEMI);
+    let mut aliases = ChunkSeq::new[Alias]();
+    while c.pos < c.end {
+        if doc.current != ROOT_PACKAGE && eat(in doc, inout c, RBRACE) {
+            doc.current = ROOT_PACKAGE;
+            continue;
+        }
+        if doc.scopes.len() +% aliases.len() >= MAX_SCOPES {
+            return Fail::raise(TOO_LARGE);
+        }
+        let key = token(in doc, c);
+        let enabled = attributes(in b, in doc, inout c);
+        let tag = keyword(in doc, inout c);
+        if named(in b, tag, in "package") {
+            check(doc.current == ROOT_PACKAGE && key.kind != AT);
+            let id = package_header(in b, inout doc, inout c);
+            doc.current = id;
+            expect(in doc, inout c, LBRACE);
+            continue;
+        }
+        if named(in b, tag, in "use") {
+            check(key.kind != AT);
+            let path = use_path(in b, inout doc, inout c);
+            let mut name = path.name;
+            if !eat(in doc, inout c, SEMI) {
+                check(named(in b, keyword(in doc, inout c), in "as"));
+                name = ident(in doc, inout c);
+                expect(in doc, inout c, SEMI);
+            }
+            for alias in aliases.as_slice() {
+                check(alias.owner != doc.current || !same(in b, name, alias.name));
+            }
+            aliases.push(Alias { owner: doc.current, name, path });
+            continue;
+        }
+        let is_world = named(in b, tag, in "world");
+        check(is_world || named(in b, tag, in "interface"));
+        let name = ident(in doc, inout c);
+        for i in 0..doc.scopes.len() {
+            let s = scope(in doc, i);
+            check(s.package != doc.current || !same(in b, s.name, name));
+        }
+        expect(in doc, inout c, LBRACE);
+        let pos = doc.items.len();
+        loop {
+            if eat(in doc, inout c, RBRACE) {
+                break;
+            }
+            let docs = token(in doc, c).docs;
+            let keep = attributes(in b, in doc, inout c);
+            let start = doc.items.len();
+            member(in b, inout doc, inout c, is_world, docs);
+            if !keep {
+                // World type ids must be remapped before their stability
+                // annotations can be checked, even when gated out.
+                if is_world && enabled && doc.items.len() > start {
+                    let kind = item(in doc, start).kind;
+                    check(kind > USE && kind != ALIAS);
+                }
+                if doc.items.len() > start && item(in doc, start).kind == RESOURCE {
+                    check(doc.items.len() == start +% 1);
+                }
+                discard(inout doc, start);
+            }
+        }
+        if !enabled {
+            for i in pos..doc.items.len() {
+                let kind = item(in doc, i).kind;
+                check(kind > VARIANT && kind != ALIAS);
+            }
+            discard(inout doc, pos);
+            continue;
+        }
+        if is_world {
+            finish_world(inout doc, pos);
+        }
+        doc.scopes.push(Scope {
+            package: doc.current,
+            name,
+            docs: key.docs,
+            world: is_world,
+            members: Cursor { pos, end: doc.items.len() }
+        });
+    }
+    check(doc.current == ROOT_PACKAGE);
+    for t in doc.tokens.as_slice() {
+        if t.kind == IDENT && t.text.end -% t.text.pos > MAX_IDENT {
+            return Fail::raise(TOO_LARGE);
+        }
+    }
+    resolve_uses(in b, inout doc, in aliases.as_slice());
+    for i in 0..doc.items.len() {
+        if item(in doc, i).kind == INCLUDE {
+            expand_worlds(in b, inout doc);
+            break;
+        }
+    }
+    let mut ambiguous = false;
+    for i in 0..doc.scopes.len() {
+        let s = scope(in doc, i);
+        if s.world && matches(in b, in doc, s, in world) {
+            ambiguous = ambiguous || doc.selected != NONE;
+            doc.selected = i;
+        }
+    }
+    if ambiguous {
+        doc.selected = NONE;
+    }
+    validate_package(in b, in doc);
+    if doc.selected == NONE {
+        return Fail::raise(WORLD);
+    }
+    doc
+}

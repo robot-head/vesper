@@ -82,7 +82,7 @@ pub struct NetStats {
     pub ctrl_err: u64,
 }
 
-/// The virtio-net device. The Vesper port (`vesper/src/net.ves`) owns the
+/// The virtio-net device. The Vesper port (`vesper/net/src/lib.ves`) owns the
 /// configuration, features, the multiqueue pairs, the control queue,
 /// transmit validation, the receive plan, the backlog counts and the stats;
 /// this side keeps the frame bytes and the queue loops.
@@ -106,7 +106,7 @@ const QUEUE_KIND_CTRL: u8 = 0;
 const QUEUE_KIND_TX: u8 = 1;
 const QUEUE_KIND_RX: u8 = 2;
 /// Bytes of a MAC address (the start of the configuration space).
-const MAC_BYTES: usize = 6;
+pub(crate) const MAC_BYTES: usize = 6;
 /// The MTU range a device accepts.
 const MIN_MTU: u16 = 68;
 const MAX_MTU: u16 = 9000;
@@ -176,6 +176,10 @@ impl NetDevice {
         }
         self.rx_backlog[usize::from(pair)].push_back(frame.to_vec());
         true
+    }
+    /// Frames waiting on a zero-based receive pair, or zero for an absent pair.
+    pub fn rx_backlog_on(&self, pair: u16) -> usize {
+        crate::binding::net_pair_pending(&self.state, pair) as usize
     }
     /// Frames waiting for receive buffers, over all pairs.
     pub fn rx_backlog(&self) -> usize {

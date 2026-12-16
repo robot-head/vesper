@@ -296,6 +296,7 @@ fn cdc_error(e: CdcErr) -> Error {
         CdcErr::GroupOffsetMeta => Error::Kafka("group offset metadata"),
         CdcErr::RecordLength => Error::Cdc("record length"),
         CdcErr::OutputProgress => Error::Kafka("output progress"),
+        CdcErr::OutputCircuit => Error::Kafka("output topic belongs to another circuit"),
     }
 }
 
@@ -681,7 +682,7 @@ pub(crate) fn circuit_plan(
     .map_err(circuit_error)
 }
 
-fn sink_error(e: SinkErr) -> Error {
+pub(crate) fn sink_error(e: SinkErr) -> Error {
     match e {
         SinkErr::AnotherCircuit => Error::Checkpoint("sink belongs to another circuit"),
         SinkErr::OffsetRegression => Error::Checkpoint("sink offset regression"),
@@ -690,6 +691,12 @@ fn sink_error(e: SinkErr) -> Error {
         SinkErr::Epoch => Error::Storage("sink epoch"),
         SinkErr::Output => Error::Storage("sink output"),
         SinkErr::RowBytes => Error::Limit("sink row bytes"),
+        SinkErr::UnknownRecord => Error::Storage("sink record tag"),
+        SinkErr::DuplicateRecord => Error::Storage("sink has two commit records"),
+        SinkErr::DuplicateEpoch => Error::Storage("sink epoch named twice"),
+        SinkErr::MissingRecord => Error::Storage("sink outputs without a record"),
+        SinkErr::FutureOutput => Error::Storage("sink output after its record"),
+        SinkErr::WidthMismatch => Error::Storage("sink output width"),
         SinkErr::Overflow => Error::Overflow,
     }
 }
@@ -877,18 +884,83 @@ pub(crate) fn kf_cdc_value(header: crate::CdcHeader, row: &[i64]) -> Vec<u8> {
     )
 }
 
+#[cfg(any(test, feature = "vesper-kafka-batches"))]
+pub(crate) struct OutputPlan<'a> {
+    set: &'a ZSet,
+    parts: usize,
+    words: Vec<u64>,
+}
+
+#[cfg(any(test, feature = "vesper-kafka-batches"))]
+impl<'a> OutputPlan<'a> {
+    pub(crate) fn new(
+        set: &'a ZSet,
+        key: usize,
+        parts: usize,
+        batch_limit: usize,
+    ) -> Result<Self, Error> {
+        let words =
+            binding::kf_output_plan(&set.cells, w(set.width), w(key), w(parts), w(batch_limit))
+                .map_err(cdc_error)?;
+        Ok(Self { set, parts, words })
+    }
+
+    pub(crate) fn partition(&self, p: usize) -> impl Iterator<Item = (&[i64], i64, bool)> {
+        const BATCH_END: u64 = 1;
+        const ROW_SHIFT: u32 = 1;
+        let (ends, entries) = self.words.split_at(self.parts);
+        let start = if p == 0 { 0 } else { ends[p - 1] as usize };
+        entries[start..ends[p] as usize].iter().map(|entry| {
+            let width = self.set.width;
+            let at = (entry >> ROW_SHIFT) as usize * (width + 1);
+            let row = &self.set.cells[at..=at + width];
+            (&row[..width], row[width], entry & BATCH_END != 0)
+        })
+    }
+}
+
+#[cfg(any(test, not(feature = "vesper-kafka-batches")))]
 pub(crate) fn kf_splitmix64(key: i64) -> u64 {
     binding::kf_splitmix64(key)
 }
 
+#[cfg(any(test, not(feature = "vesper-kafka-progress")))]
 pub(crate) fn kf_hex(b: &[u8]) -> String {
     String::from_utf8(binding::kf_hex(b)).expect("hex is ASCII")
+}
+
+#[cfg(any(test, feature = "vesper-kafka-progress"))]
+pub(crate) fn kf_recover_progress(
+    partitions: usize,
+    tag: &[u8],
+    got: &std::collections::BTreeMap<i32, (i64, String)>,
+) -> Result<(Option<u64>, Vec<u64>), Error> {
+    let mut ids = Vec::with_capacity(got.len());
+    let mut offsets = Vec::with_capacity(got.len());
+    let mut ends = Vec::with_capacity(got.len());
+    let mut metadata = Vec::new();
+    for (&id, (offset, field)) in got {
+        ids.push(i64::from(id));
+        offsets.push(*offset);
+        metadata.extend_from_slice(field.as_bytes());
+        ends.push(w(metadata.len()));
+    }
+    let mut lsns =
+        binding::kf_recover_progress(w(partitions), tag, &ids, &offsets, &ends, &metadata)
+            .map_err(cdc_error)?;
+    let epoch = if lsns.len() > partitions {
+        lsns.pop()
+    } else {
+        None
+    };
+    Ok((epoch, lsns))
 }
 
 pub(crate) fn kf_progress_metadata(epoch: u64, tag: &[u8]) -> String {
     String::from_utf8(binding::kf_progress_metadata(epoch, tag)).expect("progress is ASCII")
 }
 
+#[cfg(any(test, not(feature = "vesper-kafka-progress")))]
 pub(crate) fn kf_parse_progress(
     meta: &str,
     expected_tag_hex_len: usize,

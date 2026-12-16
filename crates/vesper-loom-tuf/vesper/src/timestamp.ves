@@ -3,7 +3,7 @@
 // timezone or locale participates in signature verification.
 use self::{
     BYTE_SPACE, BYTE_ZERO, BYTE_NINE, BYTE_DASH, BYTE_DOT, BYTE_COLON, BYTE_UPPER_Z, BYTE_LOWER_Z,
-    BYTE_LOWER_T, BYTE_PLUS, CASE_DIFF, EXP_NANO_DIGITS
+    BYTE_LOWER_T, BYTE_PLUS, BYTE_COMMA, CASE_DIFF, EXP_NANO_DIGITS, tuf_expires_precision
 };
 
 const YEAR_END: u64 = 4;
@@ -35,9 +35,126 @@ const UNIX_YEAR: u64 = 1970;
 const HOURS_PER_DAY: u64 = 24;
 const MINUTES_PER_HOUR: u64 = 60;
 const SECONDS_PER_MINUTE: u64 = 60;
-const SECONDS_WORD: u64 = 0;
-const NANOS_WORD: u64 = 1;
-const INSTANT_WORDS: u64 = 2;
+pub const SECONDS_WORD: u64 = 0;
+pub const NANOS_WORD: u64 = 1;
+pub const INSTANT_WORDS: u64 = 2;
+
+// The signature-only entry points omit the clock. Repository verification
+// supplies a parsed clock and rejects equality at nanosecond precision.
+pub fn unexpired(in raw: Slice[u8], in now: ChunkSeq[u64]) -> bool {
+    if now.try_get(0) == Option::None {
+        return true;
+    }
+    let mut expiry = ChunkSeq::with_capacity[u64](INSTANT_WORDS);
+    expiry.resize(INSTANT_WORDS, 0);
+    if !parse_time(in raw, inout expiry.as_slice_mut()) {
+        return false;
+    }
+    let seconds = wrapping_i64(expiry.try_get(SECONDS_WORD).unwrap_or(0));
+    let current = wrapping_i64(now.try_get(SECONDS_WORD).unwrap_or(0));
+    seconds > current
+        || (seconds == current
+            && expiry.try_get(NANOS_WORD).unwrap_or(0) > now.try_get(NANOS_WORD).unwrap_or(0))
+}
+
+const SECONDS_PER_HOUR: u64 = MINUTES_PER_HOUR * SECONDS_PER_MINUTE;
+const SECONDS_PER_DAY: u64 = HOURS_PER_DAY * SECONDS_PER_HOUR;
+const YEAR_LIMIT: u64 = 10000;
+// Jiff reserves room for the largest zone offset at the end of year 9999.
+const MAX_UNIX_SECOND: i64 = 253402207200;
+const FRACTION_DELIMITERS: u64 = 2;
+const TWO_DIGITS: u64 = 2;
+const BISECT: u64 = 2;
+
+fn padded(inout dst: ChunkSeq[u8], value: u64, width: u64) {
+    let mut n = value;
+    let end = dst.len() +% width;
+    dst.resize(end, BYTE_ZERO);
+    for i in 0..width {
+        let _ = dst.try_set(end -% 1 -% i, BYTE_ZERO +% wrapping_u8(n % DECIMAL));
+        n = n / DECIMAL;
+    }
+}
+
+// Reconstruct the UTC date rather than copying the input date across
+// midnight. Tough signs a UTC timestamp with 0, 3, 6 or 9 fraction digits.
+pub fn canonical_time(in raw: Slice[u8]) -> ChunkSeq[u8] {
+    let mut instant = ChunkSeq::with_capacity[u64](INSTANT_WORDS);
+    instant.resize(INSTANT_WORDS, 0);
+    if !parse_time(in raw, inout instant.as_slice_mut()) {
+        return ChunkSeq::new[u8]();
+    }
+    render_time(
+        instant.try_get(SECONDS_WORD).unwrap_or(0),
+        instant.try_get(NANOS_WORD).unwrap_or(0),
+        false
+    )
+}
+
+const NANOS_PER_SECOND: u64 = 1000000000;
+
+// A host clock sample is an unsigned duration on either side of the epoch.
+// Checkpoint times use the shortest fraction, unlike metadata expirations.
+pub fn clock_time(before: bool, seconds: u64, nanos: u64) -> ChunkSeq[u8] {
+    if seconds > wrapping_u64(MAX_UNIX_SECOND) || nanos >= NANOS_PER_SECOND {
+        return ChunkSeq::new[u8]();
+    }
+    if before && nanos != 0 {
+        return render_time(0 -% seconds -% 1, NANOS_PER_SECOND -% nanos, true);
+    }
+    render_time(if before { 0 -% seconds } else { seconds }, nanos, true)
+}
+
+fn render_time(epoch: u64, nanos: u64, shortest: bool) -> ChunkSeq[u8] {
+    let mut result = ChunkSeq::with_capacity[u8](
+        TIME_END +% EXP_NANO_DIGITS +% FRACTION_DELIMITERS
+    );
+    let seconds = epoch +% days_before(UNIX_YEAR) *% SECONDS_PER_DAY;
+    let days = seconds / SECONDS_PER_DAY;
+    if days >= days_before(YEAR_LIMIT) {
+        return result;
+    }
+    let mut year: u64 = 0;
+    let mut upper = YEAR_LIMIT;
+    while year +% 1 < upper {
+        let middle = (year +% upper) / BISECT;
+        if days_before(middle) <= days {
+            year = middle;
+        } else {
+            upper = middle;
+        }
+    }
+    let mut day = days -% days_before(year);
+    let mut month: u64 = 1;
+    while day >= month_days(year, month) {
+        day = day -% month_days(year, month);
+        month = month +% 1;
+    }
+    padded(inout result, year, YEAR_END);
+    result.push(BYTE_DASH);
+    padded(inout result, month, TWO_DIGITS);
+    result.push(BYTE_DASH);
+    padded(inout result, day +% 1, TWO_DIGITS);
+    result.push(BYTE_LOWER_T -% CASE_DIFF);
+    padded(inout result, seconds / SECONDS_PER_HOUR % HOURS_PER_DAY, TWO_DIGITS);
+    result.push(BYTE_COLON);
+    padded(inout result, seconds / SECONDS_PER_MINUTE % MINUTES_PER_HOUR, TWO_DIGITS);
+    result.push(BYTE_COLON);
+    padded(inout result, seconds % SECONDS_PER_MINUTE, TWO_DIGITS);
+    let precision = tuf_expires_precision(nanos);
+    if precision > 0 {
+        result.push(BYTE_DOT);
+        padded(inout result, nanos, EXP_NANO_DIGITS);
+        result.truncate(TIME_END +% 1 +% precision);
+        if shortest {
+            while result.try_get(result.len() -% 1).unwrap_or(0) == BYTE_ZERO {
+                result.truncate(result.len() -% 1);
+            }
+        }
+    }
+    result.push(BYTE_UPPER_Z);
+    result
+}
 
 fn byte(in raw: Slice[u8], pos: u64) -> u8 {
     raw.try_get(pos).unwrap_or(0)
@@ -73,31 +190,70 @@ fn month_days(year: u64, month: u64) -> u64 {
     }
 }
 
+// Only the public root reader accepts Temporal basic dates, abbreviated
+// times and compact offsets. Signed repository checks require RFC 3339.
+const MAX_TIME_LEN: u64 = TIME_END + 1 + EXP_NANO_DIGITS + OFFSET_LEN;
+const BASIC_MONTH_AT: u64 = YEAR_END;
+const BASIC_DAY_AT: u64 = BASIC_MONTH_AT + TWO_DIGITS;
+const BASIC_DATE_END: u64 = BASIC_DAY_AT + TWO_DIGITS;
+
+fn starts_number(in raw: Slice[u8], at: u64) -> bool {
+    let b = byte(in raw, at);
+    b >= BYTE_ZERO && b <= BYTE_NINE
+}
+
+pub fn root_time(in raw: Slice[u8], inout instant: Slice[u64]) -> bool {
+    read_time(in raw, inout instant, true)
+}
+
 pub fn parse_time(in raw: Slice[u8], inout instant: Slice[u64]) -> bool {
+    read_time(in raw, inout instant, false)
+}
+
+fn read_time(in raw: Slice[u8], inout instant: Slice[u64], public_root: bool) -> bool {
     let end = raw.len();
-    if instant.len() != INSTANT_WORDS
-        || end <= TIME_END
-        || end > TIME_END +% 1 +% EXP_NANO_DIGITS +% OFFSET_LEN
-    {
+    if instant.len() != INSTANT_WORDS || end > MAX_TIME_LEN {
         return false;
     }
-    let separator = byte(in raw, DATE_END);
-    if byte(in raw, YEAR_END) != BYTE_DASH
-        || byte(in raw, DAY_AT -% 1) != BYTE_DASH
+    let basic = public_root && byte(in raw, YEAR_END) != BYTE_DASH;
+    let split = if basic { BASIC_DATE_END } else { DATE_END };
+    let separator = byte(in raw, split);
+    if (!basic && (byte(in raw, YEAR_END) != BYTE_DASH || byte(in raw, DAY_AT -% 1) != BYTE_DASH))
         || (separator != BYTE_SPACE
             && separator != BYTE_LOWER_T
             && separator != BYTE_LOWER_T -% CASE_DIFF)
-        || byte(in raw, MINUTE_AT -% 1) != BYTE_COLON
-        || byte(in raw, SECOND_AT -% 1) != BYTE_COLON
     {
         return false;
     }
     let year = digits(in raw, 0, YEAR_END);
-    let month = digits(in raw, MONTH_AT, DAY_AT -% 1);
-    let day = digits(in raw, DAY_AT, DATE_END);
-    let hour = digits(in raw, HOUR_AT, MINUTE_AT -% 1);
-    let minute = digits(in raw, MINUTE_AT, SECOND_AT -% 1);
-    let second = digits(in raw, SECOND_AT, TIME_END);
+    let month_at = if basic { BASIC_MONTH_AT } else { MONTH_AT };
+    let month = digits(in raw, month_at, month_at +% TWO_DIGITS);
+    let day = digits(in raw, split -% TWO_DIGITS, split);
+    let hour_at = split +% 1;
+    let mut pos = hour_at +% TWO_DIGITS;
+    let hour = digits(in raw, hour_at, pos);
+    let colon = byte(in raw, pos) == BYTE_COLON;
+    let mut minute: u64 = 0;
+    let mut second: u64 = 0;
+    let mut has_seconds = false;
+    if colon || (public_root && starts_number(in raw, pos)) {
+        if colon {
+            pos = pos +% 1;
+        }
+        minute = digits(in raw, pos, pos +% TWO_DIGITS);
+        pos = pos +% TWO_DIGITS;
+        if (colon && byte(in raw, pos) == BYTE_COLON) || (!colon && starts_number(in raw, pos)) {
+            if colon {
+                pos = pos +% 1;
+            }
+            second = digits(in raw, pos, pos +% TWO_DIGITS);
+            pos = pos +% TWO_DIGITS;
+            has_seconds = true;
+        }
+    }
+    if !public_root && !has_seconds {
+        return false;
+    }
     if year == INVALID_DIGITS
         || month == 0
         || month > MONTHS
@@ -109,9 +265,10 @@ pub fn parse_time(in raw: Slice[u8], inout instant: Slice[u64]) -> bool {
     {
         return false;
     }
-    let mut pos = TIME_END;
     let mut nanos: u64 = 0;
-    if byte(in raw, pos) == BYTE_DOT {
+    if has_seconds
+        && (byte(in raw, pos) == BYTE_DOT || (public_root && byte(in raw, pos) == BYTE_COMMA))
+    {
         pos = pos +% 1;
         let start = pos;
         loop {
@@ -141,14 +298,18 @@ pub fn parse_time(in raw: Slice[u8], inout instant: Slice[u64]) -> bool {
         }
     } else {
         let middle = pos +% OFFSET_SEPARATOR;
-        if (zone != BYTE_PLUS && zone != BYTE_DASH)
-            || end -% pos != OFFSET_LEN
-            || byte(in raw, middle) != BYTE_COLON
-        {
+        if zone != BYTE_PLUS && zone != BYTE_DASH {
             return false;
         }
         let hours = digits(in raw, pos +% 1, middle);
-        let minutes = digits(in raw, middle +% 1, end);
+        let mut minutes: u64 = 0;
+        if end == middle +% 1 +% TWO_DIGITS && byte(in raw, middle) == BYTE_COLON {
+            minutes = digits(in raw, middle +% 1, end);
+        } else if public_root && end == middle +% TWO_DIGITS {
+            minutes = digits(in raw, middle, end);
+        } else if !public_root || end != middle {
+            return false;
+        }
         if hours >= HOURS_PER_DAY || minutes >= MINUTES_PER_HOUR {
             return false;
         }
@@ -169,7 +330,11 @@ pub fn parse_time(in raw: Slice[u8], inout instant: Slice[u64]) -> bool {
     } else {
         second
     };
-    instant.try_set(SECONDS_WORD, minutes *% SECONDS_PER_MINUTE +% sec);
+    let seconds = minutes *% SECONDS_PER_MINUTE +% sec;
+    if wrapping_i64(seconds) > MAX_UNIX_SECOND {
+        return false;
+    }
+    instant.try_set(SECONDS_WORD, seconds);
     instant.try_set(NANOS_WORD, nanos);
     true
 }

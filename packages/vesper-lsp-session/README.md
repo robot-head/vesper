@@ -49,3 +49,17 @@ its diagnostics kept, the partial world `check::check` leaves, and the Lens
 request layer runs over it as a `semantic_error_partial` view. A document the
 typing skips or leaves a type unknown in (an unknown method, say) is
 declined. Syntax-damaged buffers (parse recovery regions) are still declined.
+
+Independent-function diagnostics (scoped.ves, #7864 slice 3): a document that
+fails to parse publishes `parse_error` with the syntax diagnostics followed by
+the semantic diagnostics of every function that parsed intact, and the
+`recovery` metadata names `analyzed_functions` and the `unavailable` spans
+(`damaged_function`, `invalid_context`, ...), as `src/tooling/recovery.rs` of
+the Rust compiler did. The recovery gate (@vesper/lsp-features) decides whether
+the damage is isolated; each intact function is then checked against the
+validated context items (types, enums, effects). Large documents are answered
+too: the recovery parser's work allowance is counted exactly (a document that
+exhausts it gets Rust's `complete_item_parse_unavailable`), while the budgets
+Rust measures over serialized values are bounded from above by tokens and bytes,
+so a document that could reach them is declined. The poison notices and `lens`
+metadata (slice 4) are not answered yet.

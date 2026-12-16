@@ -16,10 +16,12 @@ use @vesper/ffi-rewrite::{
     decline_name
 };
 use @vesper/driver::cli::{cli_help};
+use @vesper/vsys::{library_name, parse_library};
+use @vesper/vsys::lexer::{VsysError};
 use @vesper-std/env::{var_bytes};
 use @vesper-std/fmt::{fmt, write_u64};
 use @vesper-std/fs::{IoError, canonicalize_path, write_stderr, write_stdout};
-use @vesper/check-diagnostics::{CheckedFields};
+use @vesper/check-diagnostics::{CheckedFields, option_try_module};
 use @vesper/check-diagnostics::out_dest::{Destinations, destinations};
 use @vesper/check-diagnostics::callbacks::{callback_source};
 use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
@@ -2426,13 +2428,36 @@ pub fn lint_foreign_sources(in sessions: Slice[HostSession]) -> Option[ChunkSeq[
     Option::Some(ChunkSeq::new[ChunkSeq[u8]]())
 }
 
+// Direct exports can mirror a manifest library for standalone builds.
+// Pair identical bodies one-for-one after target and ABI substitution.
+// Different declarations and duplicates within one source still reach Bridge.
+fn take_mirror(
+    in body: Slice[u8],
+    in imports: Slice[ChunkSeq[u8]],
+    inout paired: Slice[bool]
+) -> bool {
+    let mut i: u64 = 0;
+    for candidate in imports {
+        if !paired.try_get(i).unwrap_or(true) && candidate.as_slice().eq(in body) {
+            return paired.try_set(i, true);
+        }
+        i = wrapping_add(i, 1);
+    }
+    false
+}
+
 fn session_vsys_sources(in s: HostSession) -> Option[ChunkSeq[ChunkSeq[u8]]] {
     let imports = graph_vsys_sources(in s.graph.as_slice(), s.vsys_target)?;
     if s.inline_vsys.len() == 0 {
         return Option::Some(imports);
     }
     let mut texts = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut paired = ChunkSeq::with_capacity[bool](imports.len());
+    paired.resize(imports.len(), false);
     for body in s.inline_vsys.as_slice() {
+        if take_mirror(in body.as_slice(), in imports.as_slice(), inout paired.as_slice_mut()) {
+            continue;
+        }
         let mut text = ChunkSeq::new[u8]();
         text.extend(in body.as_slice());
         texts.push(sink text);
@@ -2445,6 +2470,89 @@ fn session_vsys_sources(in s: HostSession) -> Option[ChunkSeq[ChunkSeq[u8]]] {
     Option::Some(texts)
 }
 
+// The handler word of a `Direct` library in the evaluator's library table
+// (`ffi_lowering::H_DIRECT`): `check` and `test` load them all that way.
+const LIBRARY_HANDLER_DIRECT: u64 = 0;
+const WORD_SHIFT_STEP: u32 = 8;
+const WORD_SHIFT_END: u32 = 64;
+
+// A descriptor's canonical bytes and whether it links statically.
+struct EncodedLibrary {
+    bytes: ChunkSeq[u8],
+    statically: bool
+}
+
+fn encoded_library(in text: Slice[u8]) -> Option[EncodedLibrary] {
+    handle Fail[VsysError] in {
+        let mut names: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+        let mut statically = false;
+        let bytes = parse_library(in text, inout names, inout statically);
+        Option::Some(EncodedLibrary { bytes: bytes, statically: statically })
+    } with {
+        return v => v,
+        raise(_e, _k) => Option::None,
+    }
+}
+
+// `bytes` as a length word and its bytes packed little-endian into words.
+fn push_text_words(inout words: ChunkSeq[u64], in bytes: ChunkSeq[u8]) {
+    words.push(bytes.len());
+    let mut word: u64 = 0;
+    let mut shift: u32 = 0;
+    for byte in bytes.as_slice() {
+        word = word | wrapping_shl_u64(widen_u64(byte), shift);
+        shift = wrapping_add(shift, WORD_SHIFT_STEP);
+        if shift == WORD_SHIFT_END {
+            words.push(word);
+            word = 0;
+            shift = 0;
+        }
+    }
+    if shift != 0 {
+        words.push(word);
+    }
+}
+
+// One `.vsys` library of the evaluator's table: its name (`Ffi$<name>` is
+// its effect) and its row, the handler then the descriptor's canonical bytes
+// as `jit_imports` writes them.
+pub struct VsysLibrary {
+    name: ChunkSeq[u8],
+    words: ChunkSeq[u64],
+    // Linked statically: its objects come from a package, which only
+    // `vesper build` links, so the evaluator's host must not stand in.
+    statically: bool
+}
+
+// The name `sys library <name> (` declares in `text`, or none.
+fn library_name_of(in text: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    handle Fail[VsysError] in {
+        Option::Some(library_name(in text))
+    } with {
+        return v => v,
+        raise(_e, _k) => Option::None,
+    }
+}
+
+// The `.vsys` libraries of the session's package and its dependencies, for
+// the evaluator's host. None when the package has none or one does not parse.
+pub fn dh_vsys_libraries(in s: HostSession) -> Option[ChunkSeq[VsysLibrary]] {
+    let texts = session_vsys_sources(in s)?;
+    if texts.len() == 0 {
+        return Option::None;
+    }
+    let mut libraries = ChunkSeq::new[VsysLibrary]();
+    for text in texts.as_slice() {
+        let name = library_name_of(in text.as_slice())?;
+        let encoded = encoded_library(in text.as_slice())?;
+        let mut words = ChunkSeq::new[u64]();
+        words.push(LIBRARY_HANDLER_DIRECT);
+        push_text_words(inout words, in encoded.bytes);
+        libraries.push(VsysLibrary { name: name, words: words, statically: encoded.statically });
+    }
+    Option::Some(libraries)
+}
+
 fn vsys_ast_for(in s: HostSession, inout retry: bool) -> Option[Ast] {
     let texts = match session_vsys_sources(in s) {
         Option::Some(t) => t,
@@ -2454,7 +2562,7 @@ fn vsys_ast_for(in s: HostSession, inout retry: bool) -> Option[Ast] {
         return Option::None;
     }
     let mut scratch = String::new();
-    let copy = match s.merged.try_get(0) {
+    let mut copy = match s.merged.try_get(0) {
         Option::Some(merged) => ast_clone_in_heap(in merged, inout scratch),
         Option::None => return Option::None,
     };
@@ -2463,6 +2571,11 @@ fn vsys_ast_for(in s: HostSession, inout retry: bool) -> Option[Ast] {
         Option::Some(t) => t,
         Option::None => return Option::None,
     };
+    // An early-returning `?` is a match and return for the Bridge's typing
+    // probe, as the ordinary checker rewrites it before it types.
+    if let Option::Some(rewritten) = option_try_module(in source.as_str(), in copy) {
+        copy = rewritten;
+    }
     match bridge_lower(in texts, in source.as_str(), sink copy) {
         BridgeLowered::BridgeModule(a) => Option::Some(a),
         BridgeLowered::BridgeDeclined(reason) => {
@@ -2934,6 +3047,26 @@ test {
         }
         let root = compiler_root_source(in graph.as_slice());
         count == 2 && overrides && at == table.len() && root.as_slice().eq(in "module".as_bytes())
+    }
+
+    fn test_bridge_mirrors_match_once_and_keep_conflicting_declarations() -> bool {
+        let mut imports = ChunkSeq::new[ChunkSeq[u8]]();
+        let mut body = ChunkSeq::new[u8]();
+        body.extend(in "direct".as_bytes());
+        imports.push(sink body);
+        let mut paired = ChunkSeq::new[bool]();
+        paired.push(false);
+        !take_mirror(in "different".as_bytes(), in imports.as_slice(), inout paired.as_slice_mut())
+            && take_mirror(
+                in "direct".as_bytes(),
+                in imports.as_slice(),
+                inout paired.as_slice_mut()
+            )
+            && !take_mirror(
+                in "direct".as_bytes(),
+                in imports.as_slice(),
+                inout paired.as_slice_mut()
+            )
     }
 
     fn test_bridge_source_uses_selected_target_only() -> bool {

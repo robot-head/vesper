@@ -2,6 +2,73 @@
 
 `vesper-loom-tuf` verifies a target from a local repository or a bounded HTTP/1.1 snapshot. Vesper implements the fetch plan, HTTP framing, RFC 3339 parsing, OLPC canonicalization and role verification. The local verifier still uses `tough` 0.24.0 for repository authorization, and the host supplies TCP, the clock and private file storage.
 
+## Direct verification in Vesper
+
+`network::vesper::verify_direct(&request)` is a blocking, opt-in updater.
+It verifies the retained root chain, authenticated version floors, metadata
+pins, signatures and expiry in Vesper. Delegation order, path constraints
+and terminating roles select one entry for both the consistent snapshot
+filename and the final artifact check. The host supplies TCP and system
+clock samples. Vesper formats the samples and checks the signed timestamps.
+Rust adapts the authenticated custom metadata to the public API.
+
+The fetch planner and checkpoint version queries share a Vesper root
+reader. It validates the complete document before returning the version,
+consistent snapshot flag and expiry text. Reading these fields alone
+does not authenticate the root.
+
+With `vesper-root-time`, the public root reader and version queries first
+parse expiry in Vesper. They support four-digit extended and basic dates,
+hour-only or minute-precision times, optional seconds with up to nine
+fractional digits, and compact or colon-separated offsets. Signed repository
+checks retain the stricter RFC 3339 grammar. The default reader still uses
+Jiff. The opt-in path retains Jiff for the public timestamp type, unsupported
+extensions such as bracketed annotations, and the original error messages.
+
+When a target path needs authorization, Vesper returns the signed metadata
+checkpoint and path from one verification pass. A rejected path can still
+carry a valid prefix. The host retains the independent checkpoint operation
+for early refusals and already staged bytes. Final verification samples the
+clock again after download and checks the actual artifact.
+
+The verifier checks every listed target name, including unrequested
+siblings. Each name needs a reachable role whose delegation chain admits
+the path or its hash prefix. More than one role can list the same name.
+For downloads, the resolver applies delegation order and terminating
+roles to choose the entry and its digest before constructing the URL.
+
+`network::vesper::verify_local(&request)` accepts a borrowed `LocalRequest`.
+It uses the same Vesper update plan against a private copy of the local
+metadata and target directories. The host snapshots both trees. Vesper
+checks JSON syntax, Unicode, numeric range and collection sizes for all
+metadata, including unrelated files. It builds the delegation graph, retaining both numeric role
+names and version-stripped aliases for cycle checks. It reserves checkpoint
+space for prospective roots and the union of role names across snapshots.
+The opt-in path bypasses the Tough repository loader. It returns
+progress to the caller and does not persist it.
+
+On Unix, `updater::start_update_direct(store, request)` runs this local
+verifier on an admitted worker thread. Vesper decodes and verifies the prior
+state once, then returns the trusted root and the corresponding starting
+checkpoint together. The worker saves it before staging and syncs each
+new verified prefix before the next planned read. If the handle is dropped,
+the worker retains the lock until it finishes. A failed commit prevents
+delivery of the target bytes.
+The worker uses Vesper for checkpoint time parsing and requires no Tokio
+runtime. The default `start_update` still uses Tough.
+
+Persist the returned checkpoint even when the result is an error. On Unix,
+`updater::update_network_direct` uses a locked store and syncs authenticated
+root, timestamp and snapshot progress before the next request. A storage
+failure stops the update. Authenticated rollbacks identify the timestamp
+or pinned snapshot floor, or name the missing or downgraded role. Invalid
+signatures do not produce rollback diagnostics. Other verification errors
+can be less specific than the default Tough loader. The direct API still
+fetches all listed target roles. The offline comparisons check rejection
+reasons and authenticated progress together. For staged transport errors
+they compare the logical filename and verification details independently
+of the temporary directory used by each loader.
+
 ## Network snapshots
 
 The existing client and Jiff time parsing remain the defaults. The opt-in `network::vesper::verify_network_target` starts at the retained root or the bootstrap root. It requests the next numbered root until a 404 or the configured rotation limit, then timestamp, snapshot, target roles and the requested artifact. For consistent snapshots the client stages versioned metadata first. The verifier resolves the target through the signed delegation tree, then Vesper uses the selected SHA-256 to prefix the artifact name. The client accepts HTTP URLs without credentials, query strings or fragments. It does not follow redirects. It bounds header size and line count and decodes Content-Length, chunked and close-delimited bodies incrementally.

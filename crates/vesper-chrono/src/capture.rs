@@ -39,12 +39,23 @@ pub enum TracePmu {
     ArmSpe,
 }
 
+const INTEL_PT: &str = "intel_pt";
+const CORESIGHT: &str = "cs_etm";
+const ARM_SPE_ZERO: &str = "arm_spe_0";
+const ARM_SPE: &str = "arm_spe";
+const TYPE_FILE: &str = "type";
+const FORMAT_DIR: &str = "format";
+const TSC: &str = "tsc";
+const TIMESTAMP: &str = "timestamp";
+const BRANCH: &str = "branch";
+const TS_ENABLE: &str = "ts_enable";
+
 impl TracePmu {
     pub fn sysfs_names(self) -> &'static [&'static str] {
         match self {
-            Self::IntelPt => &["intel_pt"],
-            Self::CoreSight => &["cs_etm"],
-            Self::ArmSpe => &["arm_spe_0", "arm_spe"],
+            Self::IntelPt => &[INTEL_PT],
+            Self::CoreSight => &[CORESIGHT],
+            Self::ArmSpe => &[ARM_SPE_ZERO, ARM_SPE],
         }
     }
 }
@@ -138,7 +149,7 @@ pub fn probe(root: &Path) -> Result<PmuProbe, CaptureError> {
     for pmu in [TracePmu::IntelPt, TracePmu::CoreSight, TracePmu::ArmSpe] {
         for name in pmu.sysfs_names() {
             let dir = root.join(name);
-            let type_path = dir.join("type");
+            let type_path = dir.join(TYPE_FILE);
             let Some(text) = read_trim(&type_path) else {
                 continue;
             };
@@ -149,8 +160,8 @@ pub fn probe(root: &Path) -> Result<PmuProbe, CaptureError> {
             let mut config = 0u64;
             // Timestamps (`tsc` on PT, `timestamp` on ETM) and branch
             // tracing (`branch`, PT's default but explicit when listed).
-            for field in ["tsc", "timestamp", "branch", "ts_enable"] {
-                let path = dir.join("format").join(field);
+            for field in [TSC, TIMESTAMP, BRANCH, TS_ENABLE] {
+                let path = dir.join(FORMAT_DIR).join(field);
                 if let Some(text) = read_trim(&path) {
                     config |= parse_format(&text).ok_or_else(|| CaptureError::BadSysfs {
                         path: path.clone(),
@@ -166,6 +177,58 @@ pub fn probe(root: &Path) -> Result<PmuProbe, CaptureError> {
             });
         }
     }
+    no_pmu(root)
+}
+
+/// Opt-in sysfs discovery. The host supplies trimmed file contents and
+/// translates the selected device and errors to the existing public API.
+#[cfg(vesper_port)]
+pub fn probe_vesper(root: &Path) -> Result<PmuProbe, CaptureError> {
+    use crate::port::vesper::{
+        ProbeDevice, ProbeField, ProbeStep, chrono_probe_next, chrono_probe_start,
+    };
+    let mut state = chrono_probe_start();
+    loop {
+        let (pmu, name) = match state.device {
+            ProbeDevice::IntelPt => (TracePmu::IntelPt, INTEL_PT),
+            ProbeDevice::CoreSight => (TracePmu::CoreSight, CORESIGHT),
+            ProbeDevice::ArmSpeZero => (TracePmu::ArmSpe, ARM_SPE_ZERO),
+            ProbeDevice::ArmSpe => (TracePmu::ArmSpe, ARM_SPE),
+        };
+        let dir = root.join(name);
+        let path = match state.field {
+            ProbeField::EventType => dir.join(TYPE_FILE),
+            ProbeField::TscFormat => dir.join(FORMAT_DIR).join(TSC),
+            ProbeField::TimestampFormat => dir.join(FORMAT_DIR).join(TIMESTAMP),
+            ProbeField::Branch => dir.join(FORMAT_DIR).join(BRANCH),
+            ProbeField::TsEnable => dir.join(FORMAT_DIR).join(TS_ENABLE),
+        };
+        let input = read_trim(&path);
+        let text = input.as_deref().unwrap_or_default();
+        let detail = match chrono_probe_next(state, input.is_some(), text.as_bytes()) {
+            ProbeStep::Read(next) => {
+                state = next;
+                continue;
+            }
+            ProbeStep::Absent => return no_pmu(root),
+            ProbeStep::Found(found) => {
+                return Ok(PmuProbe {
+                    pmu,
+                    dir,
+                    event_type: found.event_type,
+                    config: found.config,
+                });
+            }
+            ProbeStep::EmptyType => "cannot parse integer from empty string".into(),
+            ProbeStep::InvalidType => "invalid digit found in string".into(),
+            ProbeStep::OverflowType => "number too large to fit in target type".into(),
+            ProbeStep::InvalidFormat => format!("unsupported format {text:?}"),
+        };
+        return Err(CaptureError::BadSysfs { path, detail });
+    }
+}
+
+fn no_pmu(root: &Path) -> Result<PmuProbe, CaptureError> {
     let paranoid = read_trim(Path::new("/proc/sys/kernel/perf_event_paranoid"))
         .map(|p| format!(", perf_event_paranoid = {p}"))
         .unwrap_or_default();
@@ -209,6 +272,25 @@ pub struct CapturedTrace {
     pub exit_code: Option<i32>,
 }
 
+const BAD_RING_SIZE: CaptureError = CaptureError::InvalidConfig("ring sizes must be powers of two");
+
+/// Trace a child using Vesper for device selection, ring validation and
+/// perf capture. Discovery errors take precedence over invalid page counts.
+#[cfg(vesper_perf)]
+pub fn capture_command_vesper(
+    root: &Path,
+    program: &str,
+    args: &[&str],
+    config: CaptureConfig,
+) -> Result<CapturedTrace, CaptureError> {
+    let probe = probe_vesper(root)?;
+    if !crate::port::vesper::chrono_capture_pages(config.data_pages as u64, config.aux_pages as u64)
+    {
+        return Err(BAD_RING_SIZE);
+    }
+    linux_vesper::capture(&probe, program, args, config)
+}
+
 /// Trace `program args...` from its `exec` to its exit.
 pub fn capture_command(
     root: &Path,
@@ -218,9 +300,7 @@ pub fn capture_command(
 ) -> Result<CapturedTrace, CaptureError> {
     let probe = probe(root)?;
     if !config.data_pages.is_power_of_two() || !config.aux_pages.is_power_of_two() {
-        return Err(CaptureError::InvalidConfig(
-            "ring sizes must be powers of two",
-        ));
+        return Err(BAD_RING_SIZE);
     }
     #[cfg(vesper_perf)]
     {
@@ -602,88 +682,69 @@ pub(crate) mod linux {
 
 /// The capture over the Vesper edge (`vesper-perf/<arch>/src/lib.ves`): the
 /// system call, the two mmaps, the ring header and the ring drains are
-/// Vesper code over direct C library imports; the child process, the wait
-/// loop and the error values stay here.
+/// Vesper code over direct C library imports. The host owns the child,
+/// result allocation and error conversion.
 #[cfg(vesper_perf)]
 pub(crate) mod linux_vesper {
-    use super::linux::{DRAIN_PAUSE, open_error, release_child, spawn_child};
+    use super::linux::{open_error, release_child, spawn_child};
     use super::{CaptureConfig, CaptureError, CapturedTrace, PmuProbe};
     use crate::port::perf;
 
-    /// Bytes of AUX data copied per call into Vesper.
-    const COPY_CHUNK_BYTES: usize = 64 * 1024;
-    /// `perf_aux_plan` words: head, first unread position, lapped flag.
-    const PLAN_WORDS: usize = 3;
-    const PLAN_HEAD: usize = 0;
-    const PLAN_AT: usize = 1;
-    const PLAN_LAPPED: usize = 2;
-    /// A `-errno` result: every value in `-4095..0`.
-    fn failed(result: i64) -> Option<i32> {
-        (result < 0).then(|| (-result) as i32)
-    }
+    struct Capture(perf::repr::Capture);
 
-    struct Fd(u64);
-    impl Drop for Fd {
+    impl Drop for Capture {
         fn drop(&mut self) {
-            perf::perf_close(self.0);
+            perf::perf_end(&self.0);
         }
     }
 
-    struct Mapping {
-        address: u64,
-        len: u64,
-    }
-    impl Drop for Mapping {
-        fn drop(&mut self) {
-            perf::perf_unmap(self.address, self.len);
-        }
-    }
-
-    fn map(fd: &Fd, len: u64, offset: u64, call: &'static str) -> Result<Mapping, CaptureError> {
-        let address = perf::perf_map(fd.0, len, offset);
-        match failed(address) {
-            Some(errno) => Err(CaptureError::Os { call, errno }),
-            None => Ok(Mapping {
-                address: address as u64,
-                len,
-            }),
-        }
-    }
-
-    /// The two rings of an open event.
+    /// The result allocation belongs to the host. Vesper chooses the exact
+    /// extent and consumes both rings in one call, even across the wrap.
+    #[derive(Default)]
     pub(crate) struct Rings {
-        pub(crate) base: u64,
-        pub(crate) aux: u64,
-        pub(crate) aux_size: u64,
-        pub(crate) data_offset: u64,
-        pub(crate) data_size: u64,
         pub(crate) bytes: Vec<u8>,
         pub(crate) truncated: bool,
-        /// Scratch for `perf_aux_copy`, kept between drains.
-        pub(crate) chunk: Vec<u8>,
     }
 
     impl Rings {
-        /// Copy new AUX bytes and consume data-ring records.
-        pub(crate) fn drain(&mut self) {
-            let mut plan = [0u64; PLAN_WORDS];
-            perf::perf_aux_plan(self.base, self.aux_size, &mut plan);
-            self.truncated |= plan[PLAN_LAPPED] != 0;
-            let head = plan[PLAN_HEAD];
-            let mut at = plan[PLAN_AT];
-            self.chunk.resize(COPY_CHUNK_BYTES, 0);
-            while at < head {
-                let copied =
-                    perf::perf_aux_copy(self.aux, self.aux_size, at, head, &mut self.chunk);
-                if copied == 0 {
-                    break;
+        #[cfg(test)]
+        pub(crate) fn drain(&mut self, map: &perf::repr::RingMap) {
+            self.consume(map, &perf::perf_snapshot(map));
+        }
+
+        pub(crate) fn consume(
+            &mut self,
+            map: &perf::repr::RingMap,
+            snapshot: &perf::repr::AuxWindow,
+        ) {
+            let end = self.bytes.len();
+            self.bytes.resize(end + snapshot.count as usize, 0);
+            self.truncated |= perf::perf_drain(map, snapshot, &mut self.bytes[end..])
+                .expect("destination sized to AUX snapshot");
+        }
+
+        pub(crate) fn collect(
+            &mut self,
+            session: &perf::repr::Capture,
+            child: &mut std::process::Child,
+        ) -> Result<std::process::ExitStatus, CaptureError> {
+            loop {
+                let (window, final_drain) = match perf::perf_next(session, child.id()) {
+                    perf::CapturePoll::More(window) => (window, false),
+                    perf::CapturePoll::Final(window) => (window, true),
+                    perf::CapturePoll::WaitError(error) => {
+                        return Err(CaptureError::Child {
+                            detail: std::io::Error::from_raw_os_error((-error) as i32).to_string(),
+                        });
+                    }
+                };
+                self.consume(&session.rings, &perf::repr::AuxWindow::from_value(&window));
+                if final_drain {
+                    return child.wait().map_err(|error| CaptureError::Child {
+                        detail: error.to_string(),
+                    });
                 }
-                self.bytes.extend_from_slice(&self.chunk[..copied as usize]);
-                at += copied;
             }
-            perf::perf_aux_commit(self.base, head);
-            self.truncated |=
-                perf::perf_data_scan(self.base, self.data_offset, self.data_size) != 0;
         }
     }
 
@@ -707,56 +768,41 @@ pub(crate) mod linux_vesper {
         child: &mut std::process::Child,
         config: CaptureConfig,
     ) -> Result<CapturedTrace, CaptureError> {
-        let opened = perf::perf_open(
+        let capture = match perf::perf_start(
             u64::from(probe.event_type),
             probe.config,
             u64::from(config.user_only),
             u64::from(child.id()),
-        );
-        if let Some(errno) = failed(opened) {
-            return Err(open_error(errno));
-        }
-        let fd = Fd(opened as u64);
-        let page = perf::perf_page_size();
-        let base_len = (1 + config.data_pages as u64) * page;
-        let aux_len = config.aux_pages as u64 * page;
-        let base = map(&fd, base_len, 0, "mmap(perf data)")?;
-        perf::perf_set_aux(base.address, base_len, aux_len);
-        let aux = map(&fd, aux_len, base_len, "mmap(perf aux)")?;
-
-        // Release the child into `exec`, which enables the event.
-        release_child(child)?;
-        let mut ring = Rings {
-            base: base.address,
-            aux: aux.address,
-            aux_size: aux_len,
-            data_offset: page,
-            data_size: config.data_pages as u64 * page,
-            bytes: Vec::new(),
-            truncated: false,
-            chunk: Vec::new(),
-        };
-        let status = loop {
-            ring.drain();
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => std::thread::sleep(DRAIN_PAUSE),
-                Err(e) => {
-                    return Err(CaptureError::Child {
-                        detail: e.to_string(),
-                    });
-                }
+            config.data_pages as u64,
+            config.aux_pages as u64,
+        ) {
+            perf::CaptureStart::Ready(session) => {
+                Capture(perf::repr::Capture::from_value(&session))
+            }
+            perf::CaptureStart::OpenFailed(error) => return Err(open_error((-error) as i32)),
+            perf::CaptureStart::BadGeometry => {
+                return Err(CaptureError::InvalidConfig("invalid perf ring layout"));
+            }
+            perf::CaptureStart::DataFailed(error) => {
+                return Err(CaptureError::Os {
+                    call: "mmap(perf data)",
+                    errno: (-error) as i32,
+                });
+            }
+            perf::CaptureStart::AuxFailed(error) => {
+                return Err(CaptureError::Os {
+                    call: "mmap(perf aux)",
+                    errno: (-error) as i32,
+                });
             }
         };
-        perf::perf_disable(fd.0);
-        ring.drain();
-        let (bytes, wrapped) = (std::mem::take(&mut ring.bytes), ring.truncated);
-        drop(aux);
-        drop(base);
+        release_child(child)?;
+        let mut ring = Rings::default();
+        let status = ring.collect(&capture.0, child)?;
         Ok(CapturedTrace {
             pmu: probe.pmu,
-            aux: bytes,
-            wrapped,
+            aux: ring.bytes,
+            wrapped: ring.truncated,
             exit_code: status.code(),
         })
     }
@@ -765,6 +811,52 @@ pub(crate) mod linux_vesper {
 #[cfg(test)]
 mod capture_port_tests {
     use super::*;
+
+    #[cfg(vesper_perf)]
+    #[test]
+    fn live_capture_agrees_with_the_rust_host() {
+        const REQUIRE_CAPTURE: &str = "VESPER_CHRONO_REQUIRE_CAPTURE";
+        const PROGRAM: &str = "/bin/true";
+        let required = std::env::var_os(REQUIRE_CAPTURE).is_some();
+        let root = Path::new(SYSFS_PMU_ROOT);
+        let config = CaptureConfig::default();
+        let reference = probe(root).and_then(|found| linux::capture(&found, PROGRAM, &[], config));
+        let observed = capture_command_vesper(root, PROGRAM, &[], config);
+        match (reference, observed) {
+            (Ok(expected), Ok(actual)) => {
+                assert_eq!(actual.pmu, expected.pmu);
+                assert_eq!(actual.exit_code, expected.exit_code);
+                assert_eq!(actual.exit_code, Some(0));
+                eprintln!(
+                    "captured {:?} AUX bytes, Rust {} and Vesper {}",
+                    actual.pmu,
+                    expected.aux.len(),
+                    actual.aux.len()
+                );
+                if required {
+                    assert!(!expected.aux.is_empty() && !actual.aux.is_empty());
+                }
+                if actual.pmu == TracePmu::IntelPt {
+                    // Different executions need not follow identical paths.
+                    // Compare both decoders on each actual AUX stream.
+                    for bytes in [&expected.aux, &actual.aux] {
+                        let packets =
+                            crate::ipt::PtDecoder::sync(bytes).and_then(Iterator::collect);
+                        assert_eq!(crate::trace::decode_packets(bytes, true), packets);
+                    }
+                }
+            }
+            (Err(expected), Err(actual)) => {
+                assert_eq!(actual, expected);
+                assert!(
+                    !required,
+                    "{REQUIRE_CAPTURE} set but acquisition failed: {actual}"
+                );
+                eprintln!("hardware trace acquisition unavailable: {actual}");
+            }
+            (rust, vesper) => panic!("capture disagreed: Rust {rust:?}, Vesper {vesper:?}"),
+        }
+    }
 
     #[test]
     fn capture_parse_format_matches_rust() {

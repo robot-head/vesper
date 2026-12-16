@@ -23,11 +23,32 @@
 // node its key, kind, property count, subscription count and child count,
 // five words per property (code, value tag, payload, text start, text
 // length), two per subscription (event, handler) and the child keys.
+use self::image::{
+    IMAGE_BYTES_PER_PIXEL, Image, ImageFault, image_height, image_new, image_pixels, image_width
+};
+pub use self::atspi::{
+    ATSPI_STATE_EDITABLE, ATSPI_STATE_ENABLED, ATSPI_STATE_FOCUSABLE, ATSPI_STATE_FOCUSED,
+    ATSPI_STATE_SENSITIVE, ATSPI_STATE_SHOWING, ATSPI_STATE_VISIBLE, AtspiClient, AtspiFault,
+    AtspiTree, atspi_application, atspi_audit, atspi_close, atspi_connect, atspi_count, atspi_find,
+    atspi_has, atspi_len, atspi_parent, atspi_text_blank
+};
+pub use self::dispatch::{
+    DispatchFault, DispatchStats, Dispatcher, Inbox, dispatch_channel, dispatcher_clone,
+    dispatcher_drop, dispatcher_from_word, dispatcher_is_open, dispatcher_send, dispatcher_word,
+    inbox_close, inbox_closed, inbox_dispatcher, inbox_drop, inbox_len, inbox_poll_batch,
+    inbox_stats, inbox_try_recv
+};
+pub use self::image::{
+    IMAGE_BYTES_PER_PIXEL, IMAGE_MAX_SIDE, Image, ImageCompare, ImageDiff, ImageFault, Tolerance,
+    diff_allowed, diff_differing, diff_max_channel_delta, diff_pixels, div_u64, image_channel,
+    image_compare, image_height, image_new, image_pixels, image_width, tolerance_exact
+};
 use @vesper/aura::{
-    BackendFault, Op, Prepared, Reconciler, Recorder, ViewFault, limits_valid, prepared_fault,
-    prepared_header, prepared_ops, reconciler_adopt, reconciler_commit_check, reconciler_new,
-    reconciler_prepare, reconciler_reserve, reconciler_widget, recorder_apply, recorder_dispatch,
-    recorder_new
+    BackendFault, CloseRequest, Op, Prepared, Reconciler, Recorder, ViewFault, limits_valid,
+    prepared_fault, prepared_header, prepared_ops, reconciler_adopt, reconciler_commit_check,
+    reconciler_new, reconciler_close_check, reconciler_close_state, reconciler_mark_closed,
+    reconciler_prepare, reconciler_reopen, reconciler_request_close, reconciler_reserve,
+    reconciler_widget, recorder_apply, recorder_dispatch, recorder_new
 };
 
 // Codes shared with @vesper/aura (crates/vesper-aura/vesper/src/codes.ves).
@@ -89,6 +110,54 @@ const PROP_LEN: u64 = 4;
 // SetRoot's `a` word when a root is present.
 const ROOT_PRESENT: u64 = 1;
 
+// Stylesheets: the largest one `load_css` takes, GTK_STYLE_PROVIDER_PRIORITY_USER,
+// and where the parse error handler reads: a GtkCssLocation (five size_t words)
+// holds the line at word two and the character in the line at word four; a
+// GError holds its message pointer after the domain and code.
+pub const MAX_CSS_BYTES: u64 = 65536;
+const CSS_PRIORITY_USER: u32 = 800;
+const CSS_LOCATION_LINES: u64 = 16;
+const CSS_LOCATION_LINE_CHARS: u64 = 32;
+const GERROR_MESSAGE: u64 = 8;
+const CSS_ERROR_SEPARATOR: Str = ": ";
+const CSS_POSITION_SEPARATOR: Str = ":";
+
+// Virtual lists. Most rows one may have: the model holds one small string per
+// row; row widgets exist only for the visible rows.
+pub const MAX_VIRTUAL_ROWS: u64 = 1000000;
+// Rows added to the model per splice.
+const LIST_CHUNK: u64 = 4096;
+const WORD_BYTES: u64 = 8;
+// `GdkMemoryFormat` R8G8B8A8: unpremultiplied RGBA, one byte per channel.
+const GDK_FORMAT_R8G8B8A8: i32 = 5;
+const BITS_PER_BYTE: u64 = 8;
+// A `graphene_rect_t`, and the shift of a float's bits into the high half of a word.
+const VIEWPORT_BYTES: u64 = 16;
+const BITS_PER_WORD_HALF: u32 = 32;
+const BYTE_MASK: u64 = 255;
+// A list's handler data: two words, the queue GTK's handlers push onto and the
+// count of row widgets made.
+const LIST_BLOCK_WORDS: u64 = 2;
+const BLOCK_QUEUE: u64 = 0;
+const BLOCK_SETUPS: u64 = 8;
+// An unbind is queued as its list item plus this tag (items are 8-aligned); a
+// bind is the item, then its row plus one.
+const UNBIND_TAG: u64 = 1;
+const POLICY_AUTOMATIC: i32 = 1;
+const POLICY_NEVER: i32 = 2;
+const LIST_SCROLL_NONE: u32 = 0;
+const LIST_WIDGET_NAME: Str = "aura-virtual-list";
+// A row label is start aligned.
+const START_XALIGN: f32 = 0.0;
+const DECIMAL_BASE: u64 = 10;
+const MAX_POWER_OF_TEN: u64 = 1000000000000000000;
+const DIGIT_ZERO: u8 = 48;
+// No spec / not found.
+const NOT_FOUND: u64 = 18446744073709551615;
+// `settle`: the most rounds it waits for frames, and the pause between them.
+const SETTLE_ROUNDS: u64 = 400;
+const SETTLE_PAUSE_MICROS: u64 = 5000;
+
 // GTK constants.
 const NULL: u64 = 0;
 const ORIENTATION_VERTICAL: i32 = 1;
@@ -107,14 +176,23 @@ const DRAIN_ROUNDS: u64 = 1000;
 
 // Object data keys and signal names.
 const WEAK_CELL_BYTES: u64 = 8;
-const SYMBOL_PUSH: Str = "g_async_queue_push";
-// dlsym's RTLD_DEFAULT pseudo-handle: search every loaded object.
-const RTLD_DEFAULT: u64 = 0;
 // G_CONNECT_SWAPPED: call the handler as handler(user_data, instance).
 const CONNECT_SWAPPED: i32 = 2;
+// G_CONNECT_DEFAULT: call the handler as handler(instance, user_data).
+const CONNECT_DEFAULT: i32 = 0;
+const SIGNAL_SETUP: Str = "setup";
+const SIGNAL_BIND: Str = "bind";
+const SIGNAL_UNBIND: Str = "unbind";
+const SIGNAL_PARSING_ERROR: Str = "parsing-error";
 const SIGNAL_CLICKED: Str = "clicked";
 const SIGNAL_CHANGED: Str = "changed";
 const SIGNAL_ENTER: Str = "enter";
+const SIGNAL_CLOSE_REQUEST: Str = "close-request";
+// A close-request handler returns TRUE to keep the window open.
+const CLOSE_HANDLED: i32 = 1;
+// resolve_close's checks (Reconciler.close_check): 0 fine, 1 another session.
+const CLOSE_CHECK_OK: u64 = 0;
+const CLOSE_CHECK_FOREIGN: u64 = 1;
 pub const FOCUS_CONTROLLER_NAME: Str = "aura-focus";
 
 // The GTK type name of each Aura kind.
@@ -138,12 +216,40 @@ pub copy enum UiFault {
     Unsupported,
     // GTK could not be initialized (no display).
     NoDisplay,
+    // Every close decision number was used.
+    CloseExhausted,
+    // A stylesheet had parse errors (see `css_errors`); nothing was loaded.
+    CssRejected,
     // A decoration does not fit the node it names (a layout on a
     // non-container) or is out of range.
     StyleMismatch,
     // GTK disagreed with the shadow at this patch; now poisoned.
     Desynchronized(u64),
     Poisoned
+}
+
+// A pending close: the session that asked and its decision number. Pass it
+// to `resolve_close`; a decision from another session is refused.
+pub copy struct CloseDecision {
+    session: u64,
+    id: u64
+}
+
+// A virtual list row the host should supply text for.
+pub copy struct RowRequest {
+    key: u64,
+    row: u64
+}
+
+// The recycling counters of a virtual list: rows in the model, row widgets GTK
+// made, rows bound now, binds in all, and the highest row bound plus one (zero
+// before any).
+pub copy struct ListStats {
+    rows: u64,
+    row_widgets: u64,
+    bound: u64,
+    binds: u64,
+    max_bound: u64
 }
 
 // One routed user gesture: the live subscription, its handler, and the
@@ -211,7 +317,44 @@ pub linear struct Gtk {
     applied_len: ChunkSeq[u64],
     applied_text: ChunkSeq[u8],
     // The text of the event `next_event` returned last.
-    event_text_bytes: ChunkSeq[u8]
+    event_text_bytes: ChunkSeq[u8],
+    // The window asked to close since `take_close` last looked.
+    close_requested: bool,
+    // Close requests that arrived while a decision was pending or after the close.
+    close_coalesced: u64,
+    // Virtual lists, one entry per key given to `set_virtual_list`: the key,
+    // the rows wanted, and the attached list (serial of its container, the
+    // scrolled window, list view, model, handler block and queue, the rows the
+    // model has, total binds and the highest row bound plus one).
+    sp_key: ChunkSeq[u64],
+    sp_rows: ChunkSeq[u64],
+    sp_serial: ChunkSeq[u64],
+    sp_scrolled: ChunkSeq[u64],
+    sp_list: ChunkSeq[u64],
+    sp_model: ChunkSeq[u64],
+    sp_block: ChunkSeq[u64],
+    sp_queue: ChunkSeq[u64],
+    sp_have: ChunkSeq[u64],
+    sp_binds: ChunkSeq[u64],
+    sp_max: ChunkSeq[u64],
+    // Weak cells of the scrolled windows and list views ever made, and the
+    // blocks and queues of lists that went away (freed at close).
+    isl_weak: ChunkSeq[u64],
+    dead_block: ChunkSeq[u64],
+    dead_queue: ChunkSeq[u64],
+    // Rows GTK has bound: spec, list item (0 for a free entry) and row.
+    bnd_spec: ChunkSeq[u64],
+    bnd_item: ChunkSeq[u64],
+    bnd_row: ChunkSeq[u64],
+    // Row texts the host has not supplied yet: spec and row, read from req_head.
+    req_spec: ChunkSeq[u64],
+    req_row: ChunkSeq[u64],
+    req_head: u64,
+    // The stylesheets `load_css` added, and why the last one was refused:
+    // `line:column: message` texts separated by NUL.
+    css_providers: ChunkSeq[u64],
+    css_errors: ChunkSeq[u8],
+    css_error_count: u64
 }
 
 // What `close` reports: GTK widgets this backend created, and how many were
@@ -253,21 +396,39 @@ fn bytes_eq(in a: Slice[u8], in b: Slice[u8]) -> bool {
 
 // ---- opening and closing ----------------------------------------------------
 
+// GTK calls this when the window is asked to close: queue the window (the
+// queue is the data word) and return TRUE so the window stays.
+fn close_request(window: u64, queue: u64) -> i32 eff [Ffi[AuraGlib]] {
+    AuraGlib::g_async_queue_push(queue, window);
+    CLOSE_HANDLED
+}
+
 // A backend for `session` bounded by the eight @vesper/aura limit words.
 // Initializes GTK on this thread.
 pub fn open(
     session: u64,
     in limits: Slice[u64]
-) -> Result[Gtk, UiFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraLibc]] {
+) -> Result[Gtk, UiFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
     if !limits_valid(in limits) {
         return Result::Err(UiFault::BadLimits);
     }
     if AuraGtk::gtk_init_check() == 0 {
         return Result::Err(UiFault::NoDisplay);
     }
+    let window = AuraGtk::gtk_window_new();
+    let queue = AuraGlib::g_async_queue_new();
+    // The close button queues the window and keeps it open; `take_close` decides.
+    let _ = AuraGobject::connect_close(
+        window,
+        in SIGNAL_CLOSE_REQUEST.as_bytes(),
+        close_request,
+        queue,
+        NULL,
+        CONNECT_DEFAULT
+    );
     Result::Ok(Gtk {
-        window: AuraGtk::gtk_window_new(),
-        queue: AuraGlib::g_async_queue_new(),
+        window: window,
+        queue: queue,
         sig_clicked: intern(in SIGNAL_CLICKED.as_bytes()),
         sig_changed: intern(in SIGNAL_CHANGED.as_bytes()),
         sig_enter: intern(in SIGNAL_ENTER.as_bytes()),
@@ -303,7 +464,32 @@ pub fn open(
         applied_start: ChunkSeq::new[u64](),
         applied_len: ChunkSeq::new[u64](),
         applied_text: ChunkSeq::new[u8](),
-        event_text_bytes: ChunkSeq::new[u8]()
+        event_text_bytes: ChunkSeq::new[u8](),
+        close_requested: false,
+        close_coalesced: 0,
+        sp_key: ChunkSeq::new[u64](),
+        sp_rows: ChunkSeq::new[u64](),
+        sp_serial: ChunkSeq::new[u64](),
+        sp_scrolled: ChunkSeq::new[u64](),
+        sp_list: ChunkSeq::new[u64](),
+        sp_model: ChunkSeq::new[u64](),
+        sp_block: ChunkSeq::new[u64](),
+        sp_queue: ChunkSeq::new[u64](),
+        sp_have: ChunkSeq::new[u64](),
+        sp_binds: ChunkSeq::new[u64](),
+        sp_max: ChunkSeq::new[u64](),
+        isl_weak: ChunkSeq::new[u64](),
+        dead_block: ChunkSeq::new[u64](),
+        dead_queue: ChunkSeq::new[u64](),
+        bnd_spec: ChunkSeq::new[u64](),
+        bnd_item: ChunkSeq::new[u64](),
+        bnd_row: ChunkSeq::new[u64](),
+        req_spec: ChunkSeq::new[u64](),
+        req_row: ChunkSeq::new[u64](),
+        req_head: 0,
+        css_providers: ChunkSeq::new[u64](),
+        css_errors: ChunkSeq::new[u8](),
+        css_error_count: 0
     })
 }
 
@@ -350,9 +536,35 @@ pub fn close(
         applied_start,
         applied_len,
         applied_text,
-        event_text_bytes
+        event_text_bytes,
+        close_requested,
+        close_coalesced,
+        sp_key,
+        sp_rows,
+        sp_serial,
+        sp_scrolled,
+        sp_list,
+        sp_model,
+        sp_block,
+        sp_queue,
+        sp_have,
+        sp_binds,
+        sp_max,
+        isl_weak,
+        dead_block,
+        dead_queue,
+        bnd_spec,
+        bnd_item,
+        bnd_row,
+        req_spec,
+        req_row,
+        req_head,
+        css_providers,
+        css_errors,
+        css_error_count
     } = ui;
     AuraGtk::gtk_window_set_child(window, NULL);
+    drop_providers(window, in css_providers.as_slice());
     // Release the reference this backend holds on every widget it created and
     // did not destroy (each is owned by `widget` through g_object_ref_sink).
     for i in 0..widget.len() {
@@ -363,7 +575,34 @@ pub fn close(
     }
     AuraGtk::gtk_window_destroy(window);
     AuraGlib::g_async_queue_unref(queue);
-    let alive = count_alive(in weak_cell.as_slice());
+    // The windows' lists are gone: release what GTK handed them, then their
+    // queues and blocks.
+    for b in 0..bnd_item.len() {
+        let item = word(in bnd_item.as_slice(), b);
+        if item != NULL {
+            AuraGobject::g_object_unref(item);
+        }
+    }
+    for s in 0..sp_queue.len() {
+        free_list_queue(word(in sp_queue.as_slice(), s), word(in sp_block.as_slice(), s));
+    }
+    for d in 0..dead_queue.len() {
+        free_list_queue(word(in dead_queue.as_slice(), d), word(in dead_block.as_slice(), d));
+    }
+    let alive = wrapping_add(
+        count_alive(in weak_cell.as_slice()),
+        count_alive(in isl_weak.as_slice())
+    );
+    for i in 0..isl_weak.len() {
+        let cell = word(in isl_weak.as_slice(), i);
+        if cell != NULL {
+            let w = AuraGlib::g_atomic_pointer_get(cell);
+            if w != NULL {
+                AuraGobject::g_object_remove_weak_pointer(w, cell);
+            }
+            AuraLibc::free(cell);
+        }
+    }
     // A widget that outlived the window must not write into a freed cell.
     for i in 0..weak_cell.len() {
         let cell = word(in weak_cell.as_slice(), i);
@@ -398,6 +637,12 @@ fn intern(in name: Slice[u8]) -> u64 eff [Ffi[AuraGlib]] {
     }
 }
 
+// Press the window's close button: GTK emits close-request, which queues
+// the request for `take_close` and keeps the window.
+pub fn press_close(in ui: Gtk) eff [Ffi[AuraGtk]] {
+    AuraGtk::gtk_window_close(ui.window);
+}
+
 // Put the window on screen.
 pub fn present(in ui: Gtk) eff [Ffi[AuraGtk]] {
     AuraGtk::gtk_window_present(ui.window);
@@ -418,7 +663,7 @@ pub fn pump(inout ui: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
 
 // How many GTK widgets this backend created are alive right now.
 pub fn live_widgets(in ui: Gtk) -> u64 eff [Ffi[AuraGlib]] {
-    count_alive(in ui.weak_cell.as_slice())
+    wrapping_add(count_alive(in ui.weak_cell.as_slice()), count_alive(in ui.isl_weak.as_slice()))
 }
 
 // ---- trees ------------------------------------------------------------------
@@ -720,17 +965,14 @@ fn set_property(
     false
 }
 
-// g_signal_connect_data for `object`: the handler id, or 0 when it did not connect.
+// GTK calls this swapped handler: push the emitting object onto the queue.
+fn push_emitted(queue: u64, object: u64) eff [Ffi[AuraGlib]] {
+    AuraGlib::g_async_queue_push(queue, object);
+}
+
+// g_signal_connect_data for `object`: the handler id.
 fn connect_data(object: u64, signal: u64, queue: u64) -> u64 eff [Ffi[AuraGobject]] {
-    // Swapped, the handler is g_async_queue_push(queue, emitting object).
-    let push = match AuraGobject::lookup_symbol(RTLD_DEFAULT, in SYMBOL_PUSH.as_bytes()) {
-        Result::Ok(p) => p,
-        Result::Err(_) => 0,
-    };
-    if push == NULL {
-        return 0;
-    }
-    AuraGobject::g_signal_connect_data(object, signal, push, queue, NULL, CONNECT_SWAPPED)
+    AuraGobject::g_signal_connect_data(object, signal, push_emitted, queue, NULL, CONNECT_SWAPPED)
 }
 
 fn name_controller(controller: u64) eff [Ffi[AuraGtk]] {
@@ -869,6 +1111,11 @@ fn replay(
         if w == NULL || AuraGtk::gtk_widget_get_parent(w) != NULL {
             return false;
         }
+        // A list in this container goes with it.
+        let hosted = spec_in(in ui, o.a);
+        if hosted != NOT_FOUND {
+            detach_list(inout ui, hosted);
+        }
         put(inout ui.widget, o.a, NULL);
         // Dropping the last reference finalizes the GTK widget.
         AuraGobject::g_object_unref(w);
@@ -982,7 +1229,7 @@ pub fn render(
     has_tree: bool,
     in words: Slice[u64],
     in text: Slice[u8]
-) -> Result[u64, UiFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]] {
+) -> Result[u64, UiFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
     if ui.poisoned {
         return Result::Err(UiFault::Poisoned);
     }
@@ -1010,7 +1257,10 @@ pub fn render(
     if !supported(in ops.as_slice(), in words, in offsets, in text) {
         return Result::Err(UiFault::Unsupported);
     }
-    if has_tree && !decorations_fit(in ui, in words, in offsets) {
+    if has_tree
+        && (!decorations_fit(in ui, in words, in offsets)
+            || !lists_fit(in ui, in words, in offsets))
+    {
         return Result::Err(UiFault::StyleMismatch);
     }
     let mut patch: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](wrapping_mul(
@@ -1034,6 +1284,7 @@ pub fn render(
     }
     reconciler_adopt(inout ui.core, in p);
     redecorate(inout ui);
+    sync_lists(inout ui);
     Result::Ok(next)
 }
 
@@ -1055,6 +1306,10 @@ fn collect(inout ui: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
         if object == NULL {
             return;
         }
+        if object == ui.window {
+            ui.close_requested = true;
+            continue;
+        }
         // GTK queued the emitting object: find the live subscription on it.
         let subscription = subscription_of(in ui, object);
         if subscription == NULL {
@@ -1071,6 +1326,772 @@ fn collect(inout ui: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
         ui.pend_start.push(start);
         ui.pend_len.push(wrapping_sub(ui.pend_text.len(), start));
     }
+}
+
+// The window's close request, if one arrived: a decision to hand to
+// `resolve_close` (None for none, or for one coalesced into a pending close).
+pub fn take_close(
+    inout ui: Gtk
+) -> Result[Option[CloseDecision], UiFault] eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
+    collect(inout ui);
+    if !ui.close_requested {
+        return Result::Ok(Option::None);
+    }
+    ui.close_requested = false;
+    match reconciler_request_close(inout ui.core) {
+        CloseRequest::Granted(id) => {
+            Result::Ok(Option::Some(CloseDecision { session: ui.session, id: id }))
+        },
+        CloseRequest::AlreadyPending => {
+            ui.close_coalesced = wrapping_add(ui.close_coalesced, 1);
+            Result::Ok(Option::None)
+        },
+        CloseRequest::Closed => {
+            ui.close_coalesced = wrapping_add(ui.close_coalesced, 1);
+            Result::Ok(Option::None)
+        },
+        CloseRequest::Exhausted => Result::Err(UiFault::CloseExhausted),
+    }
+}
+
+// Close requests that were coalesced into a pending decision or arrived after
+// the close.
+pub fn close_coalesced(in ui: Gtk) -> u64 {
+    ui.close_coalesced
+}
+
+// 0 open, 1 close pending, 2 closed.
+pub fn close_state(in ui: Gtk) -> u64 {
+    reconciler_close_state(in ui.core)
+}
+
+// Settle the decision `take_close` gave: a veto keeps the tree and reopens
+// the window; allow unmounts the tree and marks the session closed.
+pub fn resolve_close(
+    inout ui: Gtk,
+    decision: CloseDecision,
+    allow: bool
+) -> Result[Unit, UiFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+    if ui.poisoned {
+        return Result::Err(UiFault::Poisoned);
+    }
+    let check = reconciler_close_check(in ui.core, decision.session, decision.id);
+    if check == CLOSE_CHECK_FOREIGN {
+        return Result::Err(UiFault::ForeignPlan);
+    }
+    if check != CLOSE_CHECK_OK {
+        return Result::Err(UiFault::StalePlan);
+    }
+    if !allow {
+        reconciler_reopen(inout ui.core);
+        return Result::Ok(());
+    }
+    let no_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let no_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match render(inout ui, false, in no_words.as_slice(), in no_text.as_slice()) {
+        Result::Ok(_) => (),
+        Result::Err(fault) => return Result::Err(fault),
+    }
+    reconciler_mark_closed(inout ui.core);
+    Result::Ok(())
+}
+
+// ---- stylesheets ------------------------------------------------------------
+
+// GTK calls this for each parse error while a stylesheet loads. The section and
+// error are only valid now, so queue what they say: the line, the column and a
+// copy of the message.
+fn css_error(
+    provider: u64,
+    section: u64,
+    error: u64,
+    queue: u64
+) eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraLibc]] {
+    let start = AuraGtk::gtk_css_section_get_start_location(section);
+    let line = AuraGlib::g_atomic_pointer_get(wrapping_add(start, CSS_LOCATION_LINES));
+    let column = AuraGlib::g_atomic_pointer_get(wrapping_add(start, CSS_LOCATION_LINE_CHARS));
+    let message = AuraLibc::strdup(AuraGlib::g_atomic_pointer_get(wrapping_add(
+        error,
+        GERROR_MESSAGE
+    )));
+    // One-based, as the Rust backend reports them (and never NULL).
+    AuraGlib::g_async_queue_push(queue, wrapping_add(line, 1));
+    AuraGlib::g_async_queue_push(queue, wrapping_add(column, 1));
+    AuraGlib::g_async_queue_push(queue, message);
+}
+
+// `n` in decimal, appended to `buf`.
+fn push_decimal(inout buf: ChunkSeq[u8], n: u64) {
+    let mut rest = n;
+    let mut ten: u64 = 1;
+    while ten < MAX_POWER_OF_TEN && rest >= wrapping_mul(ten, DECIMAL_BASE) {
+        ten = wrapping_mul(ten, DECIMAL_BASE);
+    }
+    loop {
+        let mut digit: u8 = 0;
+        while rest >= ten {
+            rest = wrapping_sub(rest, ten);
+            digit = wrapping_add(digit, 1);
+        }
+        buf.push(wrapping_add(DIGIT_ZERO, digit));
+        if ten == 1 {
+            return;
+        }
+        // The next lower power of ten.
+        let mut lower: u64 = 1;
+        while wrapping_mul(lower, DECIMAL_BASE) < ten {
+            lower = wrapping_mul(lower, DECIMAL_BASE);
+        }
+        ten = lower;
+    }
+}
+
+// Load `css` for the window's display at user priority. Any parse error
+// rejects the whole stylesheet: nothing stays loaded, and `css_errors` says why.
+pub fn load_css(
+    inout ui: Gtk,
+    in css: Slice[u8]
+) -> Result[Unit, UiFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+    ui.css_errors.clear();
+    ui.css_error_count = 0;
+    if css.len() > MAX_CSS_BYTES {
+        return Result::Err(UiFault::Unsupported);
+    }
+    let provider = AuraGtk::gtk_css_provider_new();
+    let queue = AuraGlib::g_async_queue_new();
+    let id = AuraGobject::connect_css(
+        provider,
+        intern(in SIGNAL_PARSING_ERROR.as_bytes()),
+        css_error,
+        queue,
+        NULL,
+        CONNECT_DEFAULT
+    );
+    let loaded = match AuraGtk::gtk_css_provider_load_from_string(provider, in css) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    AuraGobject::g_signal_handler_disconnect(provider, id);
+    loop {
+        let line = AuraGlib::g_async_queue_try_pop(queue);
+        if line == NULL {
+            break;
+        }
+        let column = AuraGlib::g_async_queue_try_pop(queue);
+        let message = AuraGlib::g_async_queue_try_pop(queue);
+        // The handler queued the one-based line and column.
+        push_decimal(inout ui.css_errors, line);
+        ui.css_errors.extend(in CSS_POSITION_SEPARATOR.as_bytes());
+        push_decimal(inout ui.css_errors, column);
+        ui.css_errors.extend(in CSS_ERROR_SEPARATOR.as_bytes());
+        if let Result::Ok(Option::Some(text)) = AuraLibc::text_at(message, in "".as_bytes()) {
+            ui.css_errors.extend(in text.as_slice());
+        }
+        ui.css_errors.push(0);
+        ui.css_error_count = wrapping_add(ui.css_error_count, 1);
+        AuraLibc::free(message);
+    }
+    AuraGlib::g_async_queue_unref(queue);
+    if !loaded {
+        AuraGobject::g_object_unref(provider);
+        return Result::Err(UiFault::Unsupported);
+    }
+    if ui.css_error_count != 0 {
+        AuraGobject::g_object_unref(provider);
+        return Result::Err(UiFault::CssRejected);
+    }
+    AuraGtk::gtk_style_context_add_provider_for_display(
+        AuraGtk::gtk_widget_get_display(ui.window),
+        provider,
+        CSS_PRIORITY_USER
+    );
+    ui.css_providers.push(provider);
+    Result::Ok(())
+}
+
+// Why the last `load_css` was refused: each error as `line:column: message`
+// followed by a NUL, appended to `texts`; returns how many.
+pub fn css_errors(in ui: Gtk, inout texts: ChunkSeq[u8]) -> u64 {
+    texts.extend(in ui.css_errors.as_slice());
+    ui.css_error_count
+}
+
+// Remove every stylesheet `load_css` added.
+pub fn clear_css(inout ui: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
+    drop_providers(ui.window, in ui.css_providers.as_slice());
+    ui.css_providers.clear();
+}
+
+fn drop_providers(window: u64, in providers: Slice[u64]) eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
+    if providers.len() == 0 {
+        return;
+    }
+    let display = AuraGtk::gtk_widget_get_display(window);
+    for i in 0..providers.len() {
+        let provider = word(in providers, i);
+        AuraGtk::gtk_style_context_remove_provider_for_display(display, provider);
+        AuraGobject::g_object_unref(provider);
+    }
+}
+
+// ---- virtual lists ----------------------------------------------------------
+//
+// A key can host a virtual list: a `GtkListView` over a model of blank rows
+// inside the (empty) container, so GTK makes row widgets only for the visible
+// rows and recycles them. GTK calls `list_setup`, `list_bind` and `list_unbind`
+// from its list item factory. Those handlers reach Vesper state only through
+// foreign calls, so they queue what GTK did: a bind queues the list item and its
+// row, an unbind the item with a tag. The backend turns the queue into row
+// requests, and the host answers each with `supply_row` (rows are fetched lazily,
+// as the Rust host's row callback is).
+
+// A row widget was made: a start-aligned label.
+fn list_setup(factory: u64, item: u64, block: u64) eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
+    let label = match AuraGtk::gtk_label_new(in "".as_bytes()) {
+        Result::Ok(w) => w,
+        Result::Err(_) => NULL,
+    };
+    AuraGtk::gtk_label_set_xalign(label, START_XALIGN);
+    AuraGtk::gtk_list_item_set_child(item, label);
+    let setups = wrapping_add(block, BLOCK_SETUPS);
+    AuraGlib::g_atomic_pointer_set(setups, wrapping_add(AuraGlib::g_atomic_pointer_get(setups), 1));
+}
+
+// A row was bound to a widget: queue the item (kept alive) and its row plus one.
+fn list_bind(
+    factory: u64,
+    item: u64,
+    block: u64
+) eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]] {
+    let queue = AuraGlib::g_atomic_pointer_get(wrapping_add(block, BLOCK_QUEUE));
+    let _ = AuraGobject::g_object_ref(item);
+    AuraGlib::g_async_queue_push(queue, item);
+    let row = widen_u64(AuraGtk::gtk_list_item_get_position(item));
+    AuraGlib::g_async_queue_push(queue, wrapping_add(row, 1));
+}
+
+// A row widget was released: queue its item with the unbind tag.
+fn list_unbind(factory: u64, item: u64, block: u64) eff [Ffi[AuraGlib]] {
+    let queue = AuraGlib::g_atomic_pointer_get(wrapping_add(block, BLOCK_QUEUE));
+    AuraGlib::g_async_queue_push(queue, wrapping_add(item, UNBIND_TAG));
+}
+
+// The spec of `key`, or NOT_FOUND.
+fn spec_of(in ui: Gtk, key: u64) -> u64 {
+    let keys = ui.sp_key.as_slice();
+    for s in 0..keys.len() {
+        if word(in keys, s) == key {
+            return s;
+        }
+    }
+    NOT_FOUND
+}
+
+// The spec whose list lives in container `serial`, or NOT_FOUND.
+fn spec_in(in ui: Gtk, serial: u64) -> u64 {
+    let serials = ui.sp_serial.as_slice();
+    for s in 0..serials.len() {
+        if word(in serials, s) == serial && serial != 0 {
+            return s;
+        }
+    }
+    NOT_FOUND
+}
+
+// The bound entry of `row` in spec `s`, or NOT_FOUND.
+fn bound_at(in ui: Gtk, s: u64, row: u64) -> u64 {
+    let items = ui.bnd_item.as_slice();
+    for b in 0..items.len() {
+        if word(in items, b) != NULL
+            && word(in ui.bnd_spec.as_slice(), b) == s
+            && word(in ui.bnd_row.as_slice(), b) == row
+        {
+            return b;
+        }
+    }
+    NOT_FOUND
+}
+
+// Add or remove blank rows so the model holds `want`; it holds `have`.
+fn set_model_rows(
+    model: u64,
+    have: u64,
+    want: u64
+) eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraLibc]] {
+    if want < have {
+        AuraGtk::gtk_string_list_splice(
+            model,
+            wrapping_u32(want),
+            wrapping_u32(wrapping_sub(have, want)),
+            NULL
+        );
+        return;
+    }
+    let blank = intern(in "".as_bytes());
+    // A NULL-terminated array of pointers to the blank string.
+    let chunk = AuraLibc::calloc(wrapping_add(LIST_CHUNK, 1), WORD_BYTES);
+    for i in 0..LIST_CHUNK {
+        AuraGlib::g_atomic_pointer_set(wrapping_add(chunk, wrapping_mul(i, WORD_BYTES)), blank);
+    }
+    let mut n = have;
+    while n < want {
+        let left = wrapping_sub(want, n);
+        let take = if left < LIST_CHUNK { left } else { LIST_CHUNK };
+        let end = wrapping_add(chunk, wrapping_mul(take, WORD_BYTES));
+        AuraGlib::g_atomic_pointer_set(end, NULL);
+        AuraGtk::gtk_string_list_splice(model, wrapping_u32(n), 0, chunk);
+        AuraGlib::g_atomic_pointer_set(end, blank);
+        n = wrapping_add(n, take);
+    }
+    AuraLibc::free(chunk);
+}
+
+// Make a weak cell for a widget this backend does not own, so a count can tell
+// when it is gone.
+fn watch(inout ui: Gtk, w: u64) eff [Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+    let cell = AuraLibc::calloc(1, WEAK_CELL_BYTES);
+    AuraGlib::g_atomic_pointer_set(cell, w);
+    AuraGobject::g_object_add_weak_pointer(w, cell);
+    ui.isl_weak.push(cell);
+    ui.created = wrapping_add(ui.created, 1);
+}
+
+// Attach spec `s`'s list to the empty container `box_widget`.
+fn attach_list(
+    inout ui: Gtk,
+    s: u64,
+    serial: u64,
+    box_widget: u64
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+    if AuraGtk::gtk_widget_get_first_child(box_widget) != NULL {
+        return false;
+    }
+    let queue = AuraGlib::g_async_queue_new();
+    let block = AuraLibc::calloc(LIST_BLOCK_WORDS, WORD_BYTES);
+    AuraGlib::g_atomic_pointer_set(wrapping_add(block, BLOCK_QUEUE), queue);
+    let factory = AuraGtk::gtk_signal_list_item_factory_new();
+    let _ = AuraGobject::connect_list(
+        factory,
+        intern(in SIGNAL_SETUP.as_bytes()),
+        list_setup,
+        block,
+        NULL,
+        CONNECT_DEFAULT
+    );
+    let _ = AuraGobject::connect_list(
+        factory,
+        intern(in SIGNAL_BIND.as_bytes()),
+        list_bind,
+        block,
+        NULL,
+        CONNECT_DEFAULT
+    );
+    let _ = AuraGobject::connect_list(
+        factory,
+        intern(in SIGNAL_UNBIND.as_bytes()),
+        list_unbind,
+        block,
+        NULL,
+        CONNECT_DEFAULT
+    );
+    let rows = word(in ui.sp_rows.as_slice(), s);
+    let model = AuraGtk::gtk_string_list_new(NULL);
+    set_model_rows(model, 0, rows);
+    let selection = AuraGtk::gtk_no_selection_new(model);
+    let list = AuraGtk::gtk_list_view_new(selection, factory);
+    let scrolled = AuraGtk::gtk_scrolled_window_new();
+    let _ = AuraGtk::gtk_widget_set_name(scrolled, in LIST_WIDGET_NAME.as_bytes());
+    AuraGtk::gtk_scrolled_window_set_policy(scrolled, POLICY_NEVER, POLICY_AUTOMATIC);
+    AuraGtk::gtk_widget_set_vexpand(scrolled, GBOOLEAN_TRUE);
+    AuraGtk::gtk_widget_set_hexpand(scrolled, GBOOLEAN_TRUE);
+    AuraGtk::gtk_scrolled_window_set_child(scrolled, list);
+    AuraGtk::gtk_box_append(box_widget, scrolled);
+    watch(inout ui, scrolled);
+    watch(inout ui, list);
+    put(inout ui.sp_serial, s, serial);
+    put(inout ui.sp_scrolled, s, scrolled);
+    put(inout ui.sp_list, s, list);
+    put(inout ui.sp_model, s, model);
+    put(inout ui.sp_block, s, block);
+    put(inout ui.sp_queue, s, queue);
+    put(inout ui.sp_have, s, rows);
+    put(inout ui.sp_binds, s, 0);
+    put(inout ui.sp_max, s, 0);
+    true
+}
+
+// Take what GTK queued for spec `s`: binds become bound entries and row
+// requests, unbinds release their entry.
+fn service_list(inout ui: Gtk, s: u64) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
+    let queue = word(in ui.sp_queue.as_slice(), s);
+    if queue == NULL {
+        return;
+    }
+    loop {
+        let v = AuraGlib::g_async_queue_try_pop(queue);
+        if v == NULL {
+            return;
+        }
+        if (v & UNBIND_TAG) != 0 {
+            let item = wrapping_sub(v, UNBIND_TAG);
+            for b in 0..ui.bnd_item.len() {
+                if word(in ui.bnd_item.as_slice(), b) == item
+                    && word(in ui.bnd_spec.as_slice(), b) == s
+                {
+                    put(inout ui.bnd_item, b, NULL);
+                    AuraGobject::g_object_unref(item);
+                    break;
+                }
+            }
+            continue;
+        }
+        // A bind: the item, then its row plus one.
+        let row = wrapping_sub(AuraGlib::g_async_queue_try_pop(queue), 1);
+        let mut at = NOT_FOUND;
+        for b in 0..ui.bnd_item.len() {
+            if word(in ui.bnd_item.as_slice(), b) == NULL {
+                at = b;
+                break;
+            }
+        }
+        if at == NOT_FOUND {
+            at = ui.bnd_item.len();
+            ui.bnd_spec.push(s);
+            ui.bnd_item.push(v);
+            ui.bnd_row.push(row);
+        } else {
+            put(inout ui.bnd_spec, at, s);
+            put(inout ui.bnd_item, at, v);
+            put(inout ui.bnd_row, at, row);
+        }
+        put(inout ui.sp_binds, s, wrapping_add(word(in ui.sp_binds.as_slice(), s), 1));
+        if wrapping_add(row, 1) > word(in ui.sp_max.as_slice(), s) {
+            put(inout ui.sp_max, s, wrapping_add(row, 1));
+        }
+        ui.req_spec.push(s);
+        ui.req_row.push(row);
+    }
+}
+
+fn service_lists(inout ui: Gtk) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
+    for s in 0..ui.sp_key.len() {
+        service_list(inout ui, s);
+    }
+}
+
+// Ask the host again for every row GTK shows in spec `s`.
+fn refresh_list(inout ui: Gtk, s: u64) {
+    for b in 0..ui.bnd_item.len() {
+        if word(in ui.bnd_item.as_slice(), b) != NULL && word(in ui.bnd_spec.as_slice(), b) == s {
+            ui.req_spec.push(s);
+            ui.req_row.push(word(in ui.bnd_row.as_slice(), b));
+        }
+    }
+}
+
+// The container of spec `s`'s list is going (or gone): release its entries and
+// keep its queue and block, which GTK's handlers may still reach, until close.
+fn detach_list(inout ui: Gtk, s: u64) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
+    service_list(inout ui, s);
+    for b in 0..ui.bnd_item.len() {
+        let item = word(in ui.bnd_item.as_slice(), b);
+        if item != NULL && word(in ui.bnd_spec.as_slice(), b) == s {
+            put(inout ui.bnd_item, b, NULL);
+            AuraGobject::g_object_unref(item);
+        }
+    }
+    ui.dead_queue.push(word(in ui.sp_queue.as_slice(), s));
+    ui.dead_block.push(word(in ui.sp_block.as_slice(), s));
+    put(inout ui.sp_serial, s, 0);
+    put(inout ui.sp_scrolled, s, NULL);
+    put(inout ui.sp_list, s, NULL);
+    put(inout ui.sp_model, s, NULL);
+    put(inout ui.sp_block, s, NULL);
+    put(inout ui.sp_queue, s, NULL);
+    put(inout ui.sp_have, s, 0);
+}
+
+// Free a queue and its handler block, releasing the items still queued.
+fn free_list_queue(queue: u64, block: u64) eff [Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+    if queue == NULL {
+        return;
+    }
+    loop {
+        let v = AuraGlib::g_async_queue_try_pop(queue);
+        if v == NULL {
+            break;
+        }
+        if (v & UNBIND_TAG) == 0 {
+            // A bind that was never serviced: release the item, skip its row.
+            AuraGobject::g_object_unref(v);
+            let _ = AuraGlib::g_async_queue_try_pop(queue);
+        }
+    }
+    AuraGlib::g_async_queue_unref(queue);
+    AuraLibc::free(block);
+}
+
+// Attach, move or detach every list so it matches the mounted tree.
+fn sync_lists(inout ui: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+    for s in 0..ui.sp_key.len() {
+        let serial = match reconciler_widget(in ui.core, word(in ui.sp_key.as_slice(), s)) {
+            Option::Some(w) => w,
+            Option::None => 0,
+        };
+        let had = word(in ui.sp_serial.as_slice(), s);
+        if had != 0 && had != serial {
+            detach_list(inout ui, s);
+        }
+        if word(in ui.sp_serial.as_slice(), s) == 0 && serial != 0 {
+            let w = word(in ui.widget.as_slice(), serial);
+            if w != NULL && word(in ui.kind.as_slice(), serial) == KIND_CONTAINER {
+                let _ = attach_list(inout ui, s, serial, w);
+            }
+        }
+        if word(in ui.sp_serial.as_slice(), s) != 0 {
+            let want = word(in ui.sp_rows.as_slice(), s);
+            let have = word(in ui.sp_have.as_slice(), s);
+            if want != have {
+                set_model_rows(word(in ui.sp_model.as_slice(), s), have, want);
+                put(inout ui.sp_have, s, want);
+            }
+        }
+    }
+}
+
+// Every listed key in the tree is an empty container.
+fn lists_fit(in ui: Gtk, in words: Slice[u64], in offsets: ChunkSeq[u64]) -> bool {
+    for s in 0..ui.sp_key.len() {
+        let key = word(in ui.sp_key.as_slice(), s);
+        for node in 0..offsets.len() {
+            let at = word(in offsets.as_slice(), node);
+            if word(in words, wrapping_add(at, NODE_KEY)) == key
+                && (word(in words, wrapping_add(at, NODE_KIND)) != KIND_CONTAINER
+                    || word(in words, wrapping_add(at, NODE_KIDS)) != 0)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Host `rows` rows in the container `key` (or change the row count of its
+// list). Rows are fetched with `next_row_request` and `supply_row`; calling this
+// again asks for the rows on show again. A key that is mounted must be an empty
+// container.
+pub fn set_virtual_list(
+    inout ui: Gtk,
+    key: u64,
+    rows: u64
+) -> Result[Unit, UiFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+    if rows > MAX_VIRTUAL_ROWS {
+        return Result::Err(UiFault::Unsupported);
+    }
+    let mut s = spec_of(in ui, key);
+    if let Option::Some(serial) = reconciler_widget(in ui.core, key) {
+        if word(in ui.kind.as_slice(), serial) != KIND_CONTAINER {
+            return Result::Err(UiFault::StyleMismatch);
+        }
+        let hosted = s != NOT_FOUND && word(in ui.sp_serial.as_slice(), s) == serial;
+        if !hosted
+            && AuraGtk::gtk_widget_get_first_child(word(in ui.widget.as_slice(), serial)) != NULL
+        {
+            return Result::Err(UiFault::StyleMismatch);
+        }
+    }
+    if s == NOT_FOUND {
+        s = ui.sp_key.len();
+        ui.sp_key.push(key);
+        ui.sp_rows.push(rows);
+        ui.sp_serial.push(0);
+        ui.sp_scrolled.push(NULL);
+        ui.sp_list.push(NULL);
+        ui.sp_model.push(NULL);
+        ui.sp_block.push(NULL);
+        ui.sp_queue.push(NULL);
+        ui.sp_have.push(0);
+        ui.sp_binds.push(0);
+        ui.sp_max.push(0);
+    } else {
+        put(inout ui.sp_rows, s, rows);
+    }
+    sync_lists(inout ui);
+    service_list(inout ui, s);
+    refresh_list(inout ui, s);
+    Result::Ok(())
+}
+
+// The next row GTK shows that has no text yet: pass the answer to
+// `supply_row`. None when every shown row was asked for.
+pub fn next_row_request(inout ui: Gtk) -> Option[RowRequest] eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
+    service_lists(inout ui);
+    loop {
+        if ui.req_head >= ui.req_spec.len() {
+            ui.req_spec.clear();
+            ui.req_row.clear();
+            ui.req_head = 0;
+            return Option::None;
+        }
+        let at = ui.req_head;
+        ui.req_head = wrapping_add(at, 1);
+        let s = word(in ui.req_spec.as_slice(), at);
+        let row = word(in ui.req_row.as_slice(), at);
+        // A row that scrolled away before the host was asked needs no text.
+        if bound_at(in ui, s, row) != NOT_FOUND {
+            return Option::Some(RowRequest { key: word(in ui.sp_key.as_slice(), s), row: row });
+        }
+    }
+}
+
+// Show `text` as row `row` of the list at `key`, in every widget GTK has bound
+// to it. False when no widget shows the row (it scrolled away) or the text has a
+// NUL.
+pub fn supply_row(
+    inout ui: Gtk,
+    key: u64,
+    row: u64,
+    in text: Slice[u8]
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]] {
+    // GTK may have recycled the row's widget since it was asked for: take what
+    // it queued before looking for the widget that shows the row.
+    service_lists(inout ui);
+    let s = spec_of(in ui, key);
+    if s == NOT_FOUND {
+        return false;
+    }
+    let mut shown = false;
+    for b in 0..ui.bnd_item.len() {
+        let item = word(in ui.bnd_item.as_slice(), b);
+        if item != NULL
+            && word(in ui.bnd_spec.as_slice(), b) == s
+            && word(in ui.bnd_row.as_slice(), b) == row
+        {
+            if set_label(AuraGtk::gtk_list_item_get_child(item), in text) {
+                shown = true;
+            }
+        }
+    }
+    shown
+}
+
+// The recycling counters of the list at `key`, after servicing the pending bind and unbind events.
+pub fn list_stats(
+    inout ui: Gtk,
+    key: u64
+) -> Option[ListStats] eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
+    service_lists(inout ui);
+    let s = spec_of(in ui, key);
+    if s == NOT_FOUND || word(in ui.sp_serial.as_slice(), s) == 0 {
+        return Option::None;
+    }
+    let mut bound: u64 = 0;
+    for b in 0..ui.bnd_item.len() {
+        if word(in ui.bnd_item.as_slice(), b) != NULL && word(in ui.bnd_spec.as_slice(), b) == s {
+            bound = wrapping_add(bound, 1);
+        }
+    }
+    let block = word(in ui.sp_block.as_slice(), s);
+    Option::Some(ListStats {
+        rows: word(in ui.sp_have.as_slice(), s),
+        row_widgets: AuraGlib::g_atomic_pointer_get(wrapping_add(block, BLOCK_SETUPS)),
+        bound: bound,
+        binds: word(in ui.sp_binds.as_slice(), s),
+        max_bound: word(in ui.sp_max.as_slice(), s)
+    })
+}
+
+// Scroll the list at `key` so `row` shows.
+pub fn scroll_virtual_list(
+    in ui: Gtk,
+    key: u64,
+    row: u64
+) -> Result[Unit, UiFault] eff [Ffi[AuraGtk]] {
+    let s = spec_of(in ui, key);
+    if s == NOT_FOUND || word(in ui.sp_serial.as_slice(), s) == 0 {
+        return Result::Err(UiFault::StyleMismatch);
+    }
+    if row >= word(in ui.sp_have.as_slice(), s) {
+        return Result::Err(UiFault::Unsupported);
+    }
+    AuraGtk::gtk_list_view_scroll_to(
+        word(in ui.sp_list.as_slice(), s),
+        wrapping_u32(row),
+        LIST_SCROLL_NONE,
+        NULL
+    );
+    Result::Ok(())
+}
+
+// The texts of the row labels GTK shows in the list at `key`, in tree order,
+// each followed by a NUL, appended to `texts`; returns how many.
+pub fn visible_rows(
+    in ui: Gtk,
+    key: u64,
+    inout texts: ChunkSeq[u8]
+) -> u64 eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
+    let s = spec_of(in ui, key);
+    if s == NOT_FOUND || word(in ui.sp_serial.as_slice(), s) == 0 {
+        return 0;
+    }
+    let top = word(in ui.sp_list.as_slice(), s);
+    let mut count: u64 = 0;
+    let mut at = top;
+    loop {
+        let label = type_is(at, TYPE_LABEL);
+        if label {
+            if AuraGtk::gtk_widget_get_mapped(at) != 0 {
+                if let Option::Some(t) = AuraGtk::gtk_label_get_text(at) {
+                    texts.extend(in t.as_slice());
+                    texts.push(0);
+                    count = wrapping_add(count, 1);
+                }
+            }
+        }
+        // The next widget in tree order: a child, else a sibling, else a
+        // relative's sibling.
+        let mut next = NULL;
+        if !label {
+            next = AuraGtk::gtk_widget_get_first_child(at);
+        }
+        let mut up = at;
+        while next == NULL && up != top {
+            next = AuraGtk::gtk_widget_get_next_sibling(up);
+            if next == NULL {
+                up = AuraGtk::gtk_widget_get_parent(up);
+            }
+        }
+        if next == NULL {
+            return count;
+        }
+        at = next;
+    }
+}
+
+// Let GTK lay out, draw and bind: run the main loop, asking for redraws, until
+// the window is mapped and `frames` frames were drawn (or it gives up). True when
+// it got them.
+pub fn settle(inout ui: Gtk, frames: u64) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
+    AuraGtk::gtk_window_present(ui.window);
+    let mut first: i64 = -1;
+    for _ in 0..SETTLE_ROUNDS {
+        AuraGtk::gtk_widget_queue_draw(ui.window);
+        pump(inout ui);
+        let clock = AuraGtk::gtk_widget_get_frame_clock(ui.window);
+        if clock != NULL {
+            let now = AuraGtk::gdk_frame_clock_get_frame_counter(clock);
+            if first < 0 {
+                first = now;
+            }
+            if AuraGtk::gtk_widget_get_mapped(ui.window) != 0
+                && wrapping_sub(now, first) >= wrapping_i64(frames)
+            {
+                return true;
+            }
+        }
+        AuraGlib::g_usleep(SETTLE_PAUSE_MICROS);
+    }
+    false
 }
 
 // Drop the pending signals of a subscription that was disconnected.
@@ -1635,6 +2656,14 @@ fn relayout(w: u64, in ui: Gtk, d: u64) eff [Ffi[AuraGtk]] {
 
 // ---- audit ------------------------------------------------------------------
 
+// `w` is an instance of the GTK type named `want`.
+fn type_is(w: u64, want: Str) -> bool eff [Ffi[AuraGobject]] {
+    match AuraGobject::g_type_name_from_instance(w) {
+        Option::Some(name) => bytes_eq(in name.as_slice(), in want.as_bytes()),
+        Option::None => false,
+    }
+}
+
 fn type_matches(w: u64, kind: u64) -> bool eff [Ffi[AuraGobject]] {
     let want = if kind == KIND_CONTAINER {
         TYPE_BOX
@@ -1761,7 +2790,15 @@ pub fn audit(
             child = AuraGtk::gtk_widget_get_next_sibling(child);
         }
         if child != NULL && kind == KIND_CONTAINER {
-            return false;
+            // Only a hosted list may add a child: its scrolled window.
+            let hosted = spec_in(in ui, serial);
+            if hosted == NOT_FOUND
+                || child != word(in ui.sp_scrolled.as_slice(), hosted)
+                || AuraGtk::gtk_widget_get_next_sibling(child) != NULL
+                || word(in ui.sp_have.as_slice(), hosted) != word(in ui.sp_rows.as_slice(), hosted)
+            {
+                return false;
+            }
         }
     }
     decorations_audit(in ui)
@@ -1897,4 +2934,206 @@ fn audit_texts(
         "".as_bytes()
     };
     text_is(AuraGtk::gtk_editable_get_text(w), in vwant)
+}
+
+// ---- screenshots ------------------------------------------------------------
+
+// Push bytes `from..to` of the little-endian word `w`.
+fn push_word_bytes(inout dst: ChunkSeq[u8], w: u64, from: u64, to: u64) {
+    for i in from..to {
+        let shift = wrapping_u32(wrapping_mul(i, BITS_PER_BYTE));
+        dst.push(wrapping_u8(wrapping_shr_u64(w, shift) & BYTE_MASK));
+    }
+}
+
+// Copy the `size` bytes at `src` (GDK's download buffer) into `dst`. The bytes
+// go through a zero-padded block of whole words, so no read goes past the buffer.
+fn copy_c_bytes(src: u64, size: u64, inout dst: ChunkSeq[u8]) eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
+    let mut words: u64 = 0;
+    while wrapping_mul(words, WORD_BYTES) < size {
+        words = wrapping_add(words, 1);
+    }
+    let block = AuraLibc::calloc(wrapping_add(words, 1), WORD_BYTES);
+    if block == NULL {
+        return;
+    }
+    let _ = AuraLibc::memcpy(block, src, size);
+    let mut at: u64 = 0;
+    while wrapping_add(at, WORD_BYTES) <= size {
+        let w = AuraGlib::g_atomic_pointer_get(wrapping_add(block, at));
+        push_word_bytes(inout dst, w, 0, WORD_BYTES);
+        at = wrapping_add(at, WORD_BYTES);
+    }
+    let rest = wrapping_sub(size, at);
+    if rest > 0 {
+        let w = AuraGlib::g_atomic_pointer_get(wrapping_add(block, at));
+        push_word_bytes(inout dst, w, 0, rest);
+    }
+    AuraLibc::free(block);
+}
+
+fn side(n: i32) -> u64 {
+    wrapping_u64(widen_i64(n))
+}
+
+// Download a texture as unpremultiplied RGBA8.
+fn download(
+    texture: u64
+) -> Result[Image, ImageFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraLibc]] {
+    let width = AuraGtk::gdk_texture_get_width(texture);
+    let height = AuraGtk::gdk_texture_get_height(texture);
+    if width <= 0 || height <= 0 {
+        return Result::Err(ImageFault::BadSize);
+    }
+    let w = side(width);
+    let h = side(height);
+    let downloader = AuraGtk::gdk_texture_downloader_new(texture);
+    AuraGtk::gdk_texture_downloader_set_format(downloader, GDK_FORMAT_R8G8B8A8);
+    let mut stride: u64 = 0;
+    let bytes = AuraGtk::gdk_texture_downloader_download_bytes(downloader, inout stride);
+    AuraGtk::gdk_texture_downloader_free(downloader);
+    if bytes == NULL {
+        return Result::Err(ImageFault::Download);
+    }
+    let mut size: u64 = 0;
+    let data = AuraGlib::g_bytes_get_data(bytes, inout size);
+    let row = wrapping_mul(w, IMAGE_BYTES_PER_PIXEL);
+    let needed = wrapping_add(wrapping_mul(stride, wrapping_sub(h, 1)), row);
+    if stride < row || size < needed {
+        AuraGlib::g_bytes_unref(bytes);
+        return Result::Err(ImageFault::Download);
+    }
+    let mut raw: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    copy_c_bytes(data, size, inout raw);
+    AuraGlib::g_bytes_unref(bytes);
+    let mut pixels: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let whole = raw.as_slice();
+    for y in 0..h {
+        let start = wrapping_mul(y, stride);
+        for i in 0..row {
+            match whole.try_get(wrapping_add(start, i)) {
+                Option::Some(v) => pixels.push(v),
+                Option::None => pixels.push(0),
+            }
+        }
+    }
+    image_new(w, h, in pixels.as_slice())
+}
+
+// Render the mounted root widget at its allocated size through the window's own
+// GSK renderer and download it as unpremultiplied RGBA8.
+pub fn screenshot(
+    in ui: Gtk
+) -> Result[Image, ImageFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+    let root = AuraGtk::gtk_window_get_child(ui.window);
+    if root == NULL {
+        return Result::Err(ImageFault::NoRoot);
+    }
+    if AuraGtk::gtk_widget_get_mapped(root) == GBOOLEAN_FALSE {
+        return Result::Err(ImageFault::NotMapped);
+    }
+    let width = AuraGtk::gtk_widget_get_width(root);
+    let height = AuraGtk::gtk_widget_get_height(root);
+    if width <= 0 || height <= 0 {
+        return Result::Err(ImageFault::NoAllocation);
+    }
+    let paintable = AuraGtk::gtk_widget_paintable_new(root);
+    let snapshot = AuraGtk::gtk_snapshot_new();
+    AuraGtk::gdk_paintable_snapshot(paintable, snapshot, widen_f64(width), widen_f64(height));
+    let node = AuraGtk::gtk_snapshot_free_to_node(snapshot);
+    AuraGobject::g_object_unref(paintable);
+    if node == NULL {
+        return Result::Err(ImageFault::NoRender);
+    }
+    let native = AuraGtk::gtk_widget_get_native(root);
+    let renderer = if native == NULL {
+        NULL
+    } else {
+        AuraGtk::gtk_native_get_renderer(native)
+    };
+    if renderer == NULL {
+        AuraGtk::gsk_render_node_unref(node);
+        return Result::Err(ImageFault::NoRender);
+    }
+    // The viewport is the root's allocation, so transparent margins stay: a
+    // `graphene_rect_t` is four floats, x and y (zero) then width and height.
+    let viewport = AuraLibc::calloc(1, VIEWPORT_BYTES);
+    let extent = wrapping_shl_u64(widen_u64(to_bits_f32(widen_f32(height))), BITS_PER_WORD_HALF)
+        | widen_u64(to_bits_f32(widen_f32(width)));
+    AuraGlib::g_atomic_pointer_set(wrapping_add(viewport, WORD_BYTES), extent);
+    let texture = AuraGtk::gsk_renderer_render_texture(renderer, node, viewport);
+    AuraLibc::free(viewport);
+    AuraGtk::gsk_render_node_unref(node);
+    if texture == NULL {
+        return Result::Err(ImageFault::NoRender);
+    }
+    let image = download(texture);
+    AuraGobject::g_object_unref(texture);
+    image
+}
+
+// Encode `image` as a PNG file through GDK.
+pub fn save_png(
+    in image: Image,
+    in path: Slice[u8]
+) -> Result[Unit, ImageFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]] {
+    let w = image_width(in image);
+    let h = image_height(in image);
+    let pixels = image_pixels(in image);
+    let bytes = AuraGlib::g_bytes_new(in pixels);
+    let texture = AuraGtk::gdk_memory_texture_new(
+        wrapping_i32(w),
+        wrapping_i32(h),
+        GDK_FORMAT_R8G8B8A8,
+        bytes,
+        wrapping_mul(w, IMAGE_BYTES_PER_PIXEL)
+    );
+    AuraGlib::g_bytes_unref(bytes);
+    if texture == NULL {
+        return Result::Err(ImageFault::Codec);
+    }
+    let saved = match AuraGtk::gdk_texture_save_to_png(texture, in path) {
+        Result::Ok(ok) => ok != GBOOLEAN_FALSE,
+        Result::Err(_) => false,
+    };
+    AuraGobject::g_object_unref(texture);
+    if saved {
+        Result::Ok(())
+    } else {
+        Result::Err(ImageFault::Codec)
+    }
+}
+
+// Release the `GError` a call left in `error`, if it did.
+fn free_error(error: u64) eff [Ffi[AuraGlib]] {
+    if error != NULL {
+        AuraGlib::g_error_free(error);
+    }
+}
+
+// Decode a PNG file through GDK.
+pub fn load_png(
+    in path: Slice[u8]
+) -> Result[Image, ImageFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+    let mut error: u64 = 0;
+    let texture = match AuraGtk::gdk_texture_new_from_filename(in path, inout error) {
+        Result::Ok(t) => t,
+        Result::Err(_) => NULL,
+    };
+    free_error(error);
+    if texture == NULL {
+        return Result::Err(ImageFault::Codec);
+    }
+    let image = download(texture);
+    AuraGobject::g_object_unref(texture);
+    image
+}
+
+// The program name AT-SPI registers the application under. Set it before the
+// first `open`: GTK reads it when it initializes.
+pub fn set_program_name(in name: Slice[u8]) -> bool eff [Ffi[AuraGlib]] {
+    match AuraGlib::g_set_prgname(in name) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
 }

@@ -170,25 +170,29 @@ fn bad(what: &'static str) -> Unavailable {
 }
 
 #[cfg(vesper_port)]
-pub fn parse_format(text: &str) -> Result<FormatSpec, Unavailable> {
-    const PACKED_HI_SHIFT: u64 = 8;
-    const PACKED_MASK: u64 = 0xff;
+fn format_error(code: u32) -> Unavailable {
     const ERR_FORMAT_WORD: u32 = 2;
     const ERR_FORMAT_BIT: u32 = 3;
     const ERR_FORMAT_RANGE: u32 = 4;
     const ERR_FORMAT_RANGES: u32 = 5;
+    bad(match code {
+        ERR_FORMAT_WORD => "sysfs format word",
+        ERR_FORMAT_BIT => "sysfs format bit",
+        ERR_FORMAT_RANGE => "sysfs format range",
+        ERR_FORMAT_RANGES => "sysfs format ranges",
+        _ => "sysfs format",
+    })
+}
+
+#[cfg(vesper_port)]
+pub fn parse_format(text: &str) -> Result<FormatSpec, Unavailable> {
+    const PACKED_HI_SHIFT: u64 = 8;
+    const PACKED_MASK: u64 = 0xff;
 
     let mut raw = [0u64; MAX_FORMAT_RANGES];
     let r = crate::binding::pmu_parse_format(text.as_bytes(), &mut raw);
     if !r.ok.get() {
-        let msg = match r.err_code.get() {
-            ERR_FORMAT_WORD => "sysfs format word",
-            ERR_FORMAT_BIT => "sysfs format bit",
-            ERR_FORMAT_RANGE => "sysfs format range",
-            ERR_FORMAT_RANGES => "sysfs format ranges",
-            _ => "sysfs format",
-        };
-        return Err(bad(msg));
+        return Err(format_error(r.err_code.get()));
     }
     let count = r.count as usize;
     let ranges = raw[..count]
@@ -363,6 +367,125 @@ pub fn resolve_event(
         UnavailableReason::EventNotExposed,
         event.name(),
     ))
+}
+
+#[cfg(all(vesper_port, test))]
+fn encoded_words(
+    text: &str,
+    formats: &BTreeMap<String, FormatSpec>,
+) -> Result<(u64, u64), Unavailable> {
+    let mut names = Vec::new();
+    let mut name_ends = Vec::new();
+    let mut words = Vec::new();
+    let mut ends = Vec::new();
+    let mut lows = Vec::new();
+    let mut highs = Vec::new();
+    for (name, spec) in formats {
+        names.extend_from_slice(name.as_bytes());
+        name_ends.push(names.len() as u64);
+        words.push(spec.word);
+        for &(lo, hi) in &spec.ranges {
+            lows.push(lo);
+            highs.push(hi);
+        }
+        ends.push(lows.len() as u64);
+    }
+    let result = crate::binding::pmu_encode_event(
+        text.as_bytes(),
+        &names,
+        &name_ends,
+        &words,
+        &ends,
+        &lows,
+        &highs,
+        false,
+    );
+    event_words(result)
+}
+
+#[cfg(vesper_port)]
+fn event_words(result: crate::binding::repr::EventWords) -> Result<(u64, u64), Unavailable> {
+    const INVALID_TEXT: u32 = 1;
+    const INVALID_VALUE: u32 = 2;
+    const UNKNOWN_TERM: u32 = 3;
+    const EXCESS_BITS: u32 = 4;
+    let actual = match result.status.get() {
+        0 => Ok((result.config, result.config1)),
+        INVALID_TEXT => Err(bad("sysfs event")),
+        INVALID_VALUE => Err(bad("sysfs event value")),
+        UNKNOWN_TERM => Err(bad("sysfs event term")),
+        EXCESS_BITS => Err(bad("sysfs event value exceeds format")),
+        code => panic!("unknown status {code}"),
+    };
+
+    #[cfg(test)]
+    if actual.is_err() {
+        assert_eq!((result.config, result.config1), (0, 0));
+    }
+    actual
+}
+
+/// Opt-in counterpart of `resolve_event`. Only the requested sysfs files
+/// are read. Vesper orders the requests and encodes the selected event.
+#[cfg(vesper_port)]
+pub fn resolve_event_vesper(
+    event: HardwareEvent,
+    devices: &[&dyn PmuDevice],
+) -> Result<EventEncoding, Unavailable> {
+    use crate::binding::{pmu_alias_request, pmu_parse_event};
+    const ALIAS_BYTES: usize = "stall_slot_backend".len();
+    if let Some((event_type, config)) = event.generic() {
+        return Ok(EventEncoding {
+            event,
+            event_type,
+            config,
+            config1: 0,
+            source: GENERIC_SOURCE.into(),
+        });
+    }
+    let id = pmu_parse_event(event.name().as_bytes()).ok_or_else(|| bad("event name"))?;
+    let mut alias = [0; ALIAS_BYTES];
+    let mut ordinal = 0;
+    loop {
+        let request = pmu_alias_request(id, devices.len() as u64, ordinal, &mut alias);
+        if request.length == 0 {
+            return Err(Unavailable::new(
+                UnavailableReason::EventNotExposed,
+                event.name(),
+            ));
+        }
+        let device = devices
+            .get(request.device as usize)
+            .ok_or_else(|| bad("sysfs pmu index"))?;
+        let name = alias
+            .get(..request.length as usize)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .ok_or_else(|| bad("sysfs event alias"))?;
+        let Some(text) = device.event(name) else {
+            ordinal += 1;
+            continue;
+        };
+        let event_type = device.type_id().ok_or_else(|| bad("sysfs pmu type"))?;
+        let mut table = crate::binding::pmu_table_new();
+        for term in device.format_terms().into_iter().take(MAX_FORMAT_TERMS) {
+            if let Some(spec) = device.format(&term) {
+                let status =
+                    crate::binding::pmu_table_add(&mut table, term.as_bytes(), spec.as_bytes());
+                if status != 0 {
+                    return Err(format_error(status));
+                }
+            }
+        }
+        let (config, config1) =
+            event_words(crate::binding::pmu_table_encode(&table, text.as_bytes()))?;
+        return Ok(EventEncoding {
+            event,
+            event_type,
+            config,
+            config1,
+            source: format!("sysfs:{}/{name}", device.name()),
+        });
+    }
 }
 
 /// The host's core PMU devices under `/sys/bus/event_source/devices`.
@@ -576,6 +699,228 @@ mod tests {
         assert_eq!(HardwareEvent::parse("cycles"), None);
     }
 
+    #[cfg(vesper_port)]
+    #[test]
+    fn event_discovery_matches_rust() {
+        use crate::binding::{pmu_alias, pmu_core_device, pmu_parse_event};
+        const SENTINEL: u8 = 0xa5;
+        for (index, event) in HardwareEvent::ALL.into_iter().enumerate() {
+            let id = u32::try_from(index).unwrap();
+            let name = event.name().as_bytes();
+            assert_eq!(pmu_parse_event(name), Some(id));
+            for end in 0..name.len() {
+                assert_eq!(pmu_parse_event(&name[..end]), None);
+            }
+            for pos in 0..name.len() {
+                let mut invalid = name.to_vec();
+                invalid[pos] = 0;
+                assert_eq!(pmu_parse_event(&invalid), None);
+            }
+            let aliases = event.sysfs_aliases();
+            for (slot, alias) in aliases.iter().enumerate() {
+                for capacity in 0..=alias.len() + 1 {
+                    let mut bytes = vec![SENTINEL; capacity];
+                    let len = pmu_alias(id, slot as u32, &mut bytes);
+                    assert_eq!(len, alias.len() as u64);
+                    let mut expected = vec![SENTINEL; capacity];
+                    if capacity >= alias.len() {
+                        expected[..alias.len()].copy_from_slice(alias.as_bytes());
+                    }
+                    assert_eq!(bytes, expected);
+                }
+            }
+            assert_eq!(pmu_alias(id, aliases.len() as u32, &mut []), 0);
+        }
+        assert_eq!(pmu_alias(u32::MAX, 0, &mut []), 0);
+        for device in [
+            "",
+            "cpu",
+            "cpu_core",
+            "cpu_atom",
+            "uncore",
+            "armv8_pmuv3",
+            "armv8_pmuv3_0",
+            "armv8_pmuv",
+            "CPU",
+            "cpu\0",
+        ] {
+            assert_eq!(pmu_core_device(device.as_bytes()), is_core_pmu(device));
+        }
+        if let Ok(entries) = std::fs::read_dir(EVENT_SOURCE_DEVICES) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    assert_eq!(
+                        pmu_core_device(name.as_bytes()),
+                        is_core_pmu(name),
+                        "{name}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    fn ordered_device_resolution_matches_rust() {
+        let fixtures = [
+            INTEL,
+            ARM,
+            Fixture {
+                events: &[],
+                ..INTEL
+            },
+            Fixture {
+                type_id: None,
+                ..ARM
+            },
+            Fixture {
+                formats: &[("event", "unknown:0")],
+                ..ARM
+            },
+            Fixture {
+                events: &[("slots", "unknown=1"), ("stall_slot", "event=1")],
+                ..INTEL
+            },
+            Fixture {
+                events: &[("sve_inst_spec", "event=0x42,long")],
+                ..ARM
+            },
+            Fixture {
+                events: &[("slots", "event=256")],
+                ..INTEL
+            },
+            Fixture {
+                events: &[("slots", "event=+"), ("ase_spec", "")],
+                ..INTEL
+            },
+        ];
+        let host = host_core_pmus();
+        let devices: Vec<&dyn PmuDevice> = host.iter().map(|d| d as &dyn PmuDevice).collect();
+        for event in HardwareEvent::ALL {
+            let check = |input: &[&dyn PmuDevice]| {
+                assert_eq!(
+                    resolve_event_vesper(event, input),
+                    resolve_event(event, input),
+                    "{event:?}"
+                );
+            };
+            check(&[]);
+            check(&devices);
+            for first in &fixtures {
+                check(&[first]);
+                for second in &fixtures {
+                    check(&[first, second]);
+                }
+            }
+        }
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    fn table_replaces_duplicate_rows_only_after_successful_parse() {
+        use crate::binding::{pmu_table_add, pmu_table_encode, pmu_table_new};
+        let mut table = pmu_table_new();
+        assert_eq!(pmu_table_add(&mut table, b"event", b"config:1-4"), 0);
+        assert_eq!(pmu_table_add(&mut table, b"edge", b"config:5"), 0);
+        for invalid in [
+            "",
+            "word:1",
+            "config:x",
+            "config:64",
+            "config:0,1,2,3,4,5,6,7,8",
+        ] {
+            let error = pmu_table_add(&mut table, b"event", invalid.as_bytes());
+            assert_ne!(error, 0);
+            assert_eq!(format_error(error), parse_format(invalid).unwrap_err());
+            assert_eq!(
+                event_words(pmu_table_encode(&table, b"event=7,edge")),
+                Ok((46, 0))
+            );
+        }
+        assert_eq!(pmu_table_add(&mut table, b"event", b"config1:0,3-4"), 0);
+        assert_eq!(
+            event_words(pmu_table_encode(&table, b"event=7,edge")),
+            Ok((32, 25))
+        );
+        assert!(event_words(pmu_table_encode(&table, b"event=8")).is_err());
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    fn sysfs_event_words_match_rust() {
+        let rows = [
+            ("event", "config:0-7"),
+            ("umask", "config:8-15"),
+            ("edge", "config:18"),
+            ("split", "config1:1-2,10-12,63"),
+            ("full", "config1:0-63"),
+        ];
+        let mut table = crate::binding::pmu_table_new();
+        for (name, spec) in rows {
+            assert_eq!(
+                crate::binding::pmu_table_add(&mut table, name.as_bytes(), spec.as_bytes()),
+                0
+            );
+        }
+        let formats: BTreeMap<_, _> = rows
+            .into_iter()
+            .map(|(name, spec)| (name.to_owned(), parse_format_rust(spec).unwrap()))
+            .collect();
+        let check = |text: &str| {
+            assert_eq!(
+                event_words(crate::binding::pmu_table_encode(&table, text.as_bytes())),
+                encode_sysfs_event(text, &formats),
+                "{text:?}"
+            );
+            assert_eq!(
+                encoded_words(text, &formats),
+                encode_sysfs_event(text, &formats),
+                "{text:?}"
+            );
+        };
+        for text in [
+            "",
+            " ",
+            "edge",
+            "edge,edge",
+            "event=0x00,umask=0x81",
+            "event=1,event=2",
+            "event=0x+f",
+            "event=0Xff",
+            "edge=0,",
+            ",edge",
+            "edge=2",
+            "event=+",
+            "event=0x",
+            "event=-1",
+            "event=1=2",
+            "missing",
+            "unknown=bad",
+            "edge,unknown",
+            "edge,split=64",
+            "full=18446744073709551615",
+            "full=18446744073709551616",
+            "full=0xffffffffffffffff",
+            "full=0x10000000000000000",
+            "\u{2003}event\u{85}=\u{a0}+12\u{3000},\tedge\r\n",
+        ] {
+            check(text);
+        }
+        for size in [
+            MAX_SYSFS_EVENT_LEN - 1,
+            MAX_SYSFS_EVENT_LEN,
+            MAX_SYSFS_EVENT_LEN + 1,
+        ] {
+            let prefix = "event=";
+            check(&format!("{prefix}{}", "0".repeat(size - prefix.len())));
+        }
+        const TWICE_BYTE_RANGE: usize = 2 * (u8::MAX as usize + 1);
+        for value in 0..=TWICE_BYTE_RANGE {
+            check(&format!("event={value},umask=0x{value:X},edge"));
+            check(&format!("split=0x{value:x}"));
+        }
+    }
+
     #[test]
     fn events_port_matches_rust() {
         for event in HardwareEvent::ALL {
@@ -611,6 +956,46 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    #[ignore = "manual release timing for the opt-in resolver"]
+    fn abba_sysfs_resolution() {
+        use std::hint::black_box;
+        const ROUNDS: usize = 9;
+        const LOOKUPS: usize = 4096;
+        type Resolver = fn(HardwareEvent, &[&dyn PmuDevice]) -> Result<EventEncoding, Unavailable>;
+        let cases: [(HardwareEvent, &dyn PmuDevice); 3] = [
+            (HardwareEvent::TmaSlots, &INTEL),
+            (HardwareEvent::TmaBackendBoundSlots, &ARM),
+            (HardwareEvent::SimdOperations, &ARM),
+        ];
+        for (event, device) in cases {
+            let devices = [device];
+            let expected = resolve_event(event, &devices).unwrap();
+            assert_eq!(resolve_event_vesper(event, &devices).unwrap(), expected);
+            let time = |resolve: Resolver| {
+                let start = std::time::Instant::now();
+                for _ in 0..LOOKUPS {
+                    black_box(resolve(black_box(event), black_box(&devices)).unwrap());
+                }
+                start.elapsed().as_secs_f64()
+            };
+            let mut ratios = [0.0; ROUNDS];
+            for ratio in &mut ratios {
+                let a = time(resolve_event);
+                let b = time(resolve_event_vesper);
+                let b2 = time(resolve_event_vesper);
+                let a2 = time(resolve_event);
+                *ratio = (b + b2) / (a + a2);
+            }
+            ratios.sort_by(f64::total_cmp);
+            eprintln!(
+                "{event:?} Vesper/default median {:.3}x {ratios:?}",
+                ratios[ROUNDS / 2]
+            );
         }
     }
 

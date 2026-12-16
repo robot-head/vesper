@@ -55,7 +55,7 @@ use @vesper/ast::{
 };
 use @vesper/check-collect::{
     Collected, checked_collected, checked_collected_of, has_generator, lexical_regions_only,
-    name_text, region_active, typing_declined_why
+    name_text, region_active, typing_declined_why, TYPING_CONFORMANCE
 };
 use @vesper/check-core-typing::exprs::{Ck, check_exprs_from, ck_new, free_typing_garbage, op_index};
 use @vesper/ast::{StmtNode};
@@ -120,9 +120,11 @@ use self::atomics::{
     atomics_as_written, atomics_cell, atomics_mutant_count, atomics_section, ir_section, preludes
 };
 use self::consts::{const_diagnostics, member_rows};
+use self::editor_budget::{TypeWork, editor_type_work};
 use self::editor_lens::{editor_hover_rows, editor_lens_words, to_bytes};
 use self::editor_proof::{editor_proof_words};
 pub use self::editor_proof::{EditorProof, FOREIGN_START};
+pub use self::editor_budget::{TypeWork};
 pub use self::editor_lens::{EditorLens, HoverRows, editor_lens_empty};
 use self::effects::{calls_words, effects_section};
 use self::fip::{fip_as_written, fip_mutant_count, fip_section};
@@ -941,6 +943,14 @@ pub fn editor_hover_of(in source: Str, in a: Ast, inout code: u64) -> Option[Edi
     Option::Some(EditorHover { lens: lens, ctx: t.ck.ctx, rows: rows })
 }
 
+// The type nodes the editor profile's metadata gate counts over the module
+// `a` (parsed from `source`) by world table (editor_budget.ves), or None
+// with the decline code in `code` as `editor_facts_of`.
+pub fn editor_type_work_of(in source: Str, in a: Ast, inout code: u64) -> Option[TypeWork] {
+    let t = typed_of(in source, in a, inout code)?;
+    Option::Some(editor_type_work(in t.ck))
+}
+
 // `checked.expression_types.get(&(start, end))`.
 pub fn editor_type_at(in f: EditorFacts, start: u64, end: u64) -> u32 {
     let at = find_span(in f.ctx.world.expr_types, start, end);
@@ -1324,7 +1334,7 @@ fn typed_from_in(
     ck.verification_region_returns = verification_regions;
     ck.check_rewind_moves = true;
     check_exprs_from(inout reader, in bytes, inout ck, base);
-    ck = free_typing_garbage(base, sink ck);
+    let mut ck = free_typing_garbage(base, sink ck);
     if !checked_rewinds(inout ck) {
         code = DECLINED_TYPING;
         return Option::None;
@@ -3641,8 +3651,13 @@ pub fn expression_type_rows_why(
     // Resolve bounded declarations with Pact's source-position-preserving
     // first pass. Only query argument types here. The rewritten module
     // still goes through the full frontend, including instance checking.
-    let mut t = if a.m_bounds.len() > 0 {
-        why = typing_declined_why(in source, in a);
+    let detail = typing_declined_why(in source, in a);
+    let mut t = if detail == TYPING_CONFORMANCE {
+        why = detail;
+        let (first, text) = @vesper/check-diagnostics::bridge_conformance_probe(in source, in a)?;
+        bridge_typing(in text.as_str(), in first, true, inout why)?
+    } else if a.m_bounds.len() > 0 {
+        why = detail;
         let first = pact_pass1_ast(in source, in a, NO_BUILTINS)?;
         bridge_typing(in source, in first, true, inout why)?
     } else {

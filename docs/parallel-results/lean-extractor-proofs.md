@@ -94,36 +94,47 @@ also traces a directly stored Copy parameter through a generator frame.
 
 ## From extracted functions to native instructions
 
-`extracted_word_operations_refine_aarch64_exports` compiles the production
-`inc` and `saturating_add_u64` declarations and three mutable-state exports.
-The [scalar decoder](../../tests/fixtures/lean_extract/aarch64.proofs.lean)
+The Logos sweep (`.aspect/logos-sweep.axl`, `_extract_aarch64_exports`)
+compiles the production `inc` and `saturating_add_u64` declarations and
+three mutable-state exports as an AArch64 library with the shipped
+`vesper build --lib`, reads the five exported instruction lists from the
+object (`.aspect/lib/elf-exports.axl`) and emits them as `def <name>_code`
+beside the extracted model. The
+[scalar decoder](../../tests/fixtures/lean_extract/aarch64.proofs.lean)
 checks the result for arbitrary input words, scratch registers and carry.
 The [memory decoder](../../tests/fixtures/lean_extract/state_exports.proofs.lean)
 models a single valid aligned word exclusively borrowed at the incoming X0.
 For `replace`, `add_if` and `guarded`, the observable pair is the return
 register and the final word. The decoder checks the base on every access.
 The guarded source call is inlined. Lean refutes a changed addition, a
-lost store and a reversed guard.
+lost store and a reversed guard. The decoders match the instruction
+selection of the current Stage 2 backend: a change in the emitted words
+fails the replay until the decoder is updated to the new selection.
 
-With `ld.lld` on PATH the test links an executable ELF with no unresolved
-imports, drops unused runtime sections, rejects dynamic relocations and
-checks the five exported instruction lists against the object. Without LLD
-these five checks use the relocatable object only. The separate
-`linked_recursive_call_restores_the_stack_and_refines_advance` test requires
-LLD because the object contains an unresolved CALL26 relocation.
+With `ld.lld` beside `lean` the sweep links an executable ELF with no
+unresolved imports, drops unused runtime sections and requires the same
+five instruction lists in it as in the object. Without LLD the lists are read
+from the relocatable object only. The reader rejects any export whose code
+carries a relocation. The sweep (`_extract_advance_native`) also builds the
+recursive `advance` of `decreases.ves` as an AArch64 library. Its object
+carries an unresolved CALL26 relocation, so this proof requires LLD and reads
+its code from the linked image only.
 The [call semantics](../../tests/fixtures/lean_extract/advance_native.proofs.lean)
-fetch from the linked symbol by relative PC and model BL, return, branches,
-paired push/pop and frame setup. For all `n`, accumulators, caller frames,
-frame pointers, return addresses and initial Z flags, the model reaches
-the incoming return address after `7 + 10 * n.toNat` steps with X0 equal to
-the extracted `advance n acc`. FP, LR and the caller's frame list are
-restored. Replacing BL with a forward branch fails the specification for
+fetch from the linked symbol by relative PC and model the frame
+allocation, the saved link register, BL, return and the branches. A frame
+is one slot holding the caller's X30. For all `n`, accumulators, caller
+frames, return addresses and initial Z flags, the model reaches the incoming
+return address after `8 + 10 * n.toNat` steps with X0 equal to the
+extracted `advance n acc`. LR and the caller's frame list are restored.
+Replacing BL with a forward branch fails the specification for
 `advance 1 41`. The proof assumes enough aligned, disjoint stack space.
 It makes no claim that real machines can allocate a frame for each possible
-64-bit counter value.
+64-bit counter value. Like the export decoders, it follows the current
+instruction selection, so a codegen change that alters those words fails the
+replay until the opcode tables are updated.
 
-For this same symbol the [IR encoder](../../tests/common/lean_advance.rs)
-reads `ir::lower_world` for the checked declaration. It serializes the
+For this same symbol the IR encoder (`.aspect/lib/place-ir-blocks.axl`)
+reads `vesper emit --emit ir` for the checked declaration. It serializes the
 actual register IDs, source parameters, constants, binary operations,
 branch targets, jump arguments, return and self-call. Other instructions,
 fallible operations and different calling conventions are refused.

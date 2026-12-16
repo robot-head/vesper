@@ -1935,6 +1935,27 @@ fn parse_root_matches_tough() {
         let (doc, normalized) = root_case(&mut rng, &key_docs);
         let expected = reference_root(&doc);
         let got = port_root(&doc);
+        let header = binding::tuf_root_header(&doc);
+        let view = header.as_ref();
+        let projected = if view.version() == 0 {
+            assert!(view.expires().as_slice().is_empty());
+            assert!(!view.consistent());
+            None
+        } else {
+            std::str::from_utf8(view.expires().as_slice())
+                .ok()
+                .and_then(|text| text.parse::<jiff::Timestamp>().ok())
+                .map(|expiry| (view.version(), view.consistent(), expiry))
+        };
+        assert_eq!(
+            projected,
+            got.as_ref().map(|((version, consistent, expires, ..), _)| (
+                *version,
+                *consistent,
+                *expires
+            )),
+            "root header case {case}"
+        );
         let same = match (&expected, &got) {
             (None, None) => true,
             (Some((a, pa)), Some((b, pb))) => {
@@ -2278,6 +2299,11 @@ fn root_chain_step_matches_tough() {
             vesper_loom_tuf::verify_root_update(&cur, new_doc.as_bytes()).ok()
         })()
         .is_some();
+        assert_eq!(
+            binding::tuf_root_step(cur_doc.as_bytes(), new_doc.as_bytes()),
+            expected,
+            "Vesper root rotation, case {case}"
+        );
         // Signature arrays parse alike.
         let reference_sigs: Option<Vec<(Vec<u8>, Vec<u8>)>> = {
             #[derive(serde::Deserialize)]
@@ -2321,6 +2347,20 @@ const ABBA_CHAIN_OPS: usize = 2;
 #[test]
 #[ignore = "ABBA flip-gate benchmark; run through aspect ci flip-gate"]
 fn abba_root_chain_step() {
+    measure_root_step("root_chain_step", |current, next| {
+        vesper_loom_tuf::verify_trusted_root(current)
+            .and_then(|root| vesper_loom_tuf::verify_root_update(&root, next))
+            .is_ok()
+    });
+}
+
+#[test]
+#[ignore = "ABBA comparison for the all-Vesper rotation candidate"]
+fn abba_vesper_root_step() {
+    measure_root_step("vesper_root_step", binding::tuf_root_step);
+}
+
+fn measure_root_step(label: &str, verify: impl Fn(&[u8], &[u8]) -> bool) {
     use tough::schema::{Root, Signed};
     let pool = sign_keys();
     let all = [0usize, 1, 3, 4];
@@ -2351,12 +2391,10 @@ fn abba_root_chain_step() {
     };
     let run_vesper = || {
         for _ in 0..ABBA_CHAIN_OPS {
-            let ok = (|| {
-                let cur =
-                    vesper_loom_tuf::verify_trusted_root(black_box(cur_doc.as_bytes())).ok()?;
-                vesper_loom_tuf::verify_root_update(&cur, black_box(new_doc.as_bytes())).ok()
-            })();
-            assert!(black_box(ok).is_some());
+            assert!(black_box(verify(
+                black_box(cur_doc.as_bytes()),
+                black_box(new_doc.as_bytes())
+            )));
         }
     };
     for _ in 0..ABBA_WARMUP_EPOCHS {
@@ -2381,7 +2419,7 @@ fn abba_root_chain_step() {
         let a2 = t3.elapsed().as_nanos().max(1);
         pairs.push(format!("{}:{}", a1 + a2, b1 + b2));
     }
-    println!("flip-gate pairs root_chain_step {}", pairs.join(" "));
+    println!("flip-gate pairs {label} {}", pairs.join(" "));
 }
 
 // ---------------------------------------------------------------------------

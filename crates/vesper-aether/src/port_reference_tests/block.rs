@@ -1,4 +1,4 @@
-//! The Vesper virtio-blk device (`vesper/src/block.ves`) against the Rust
+//! The Vesper virtio-blk device (`vesper/block/src/lib.ves`) against the Rust
 //! reference device (`src/devices/block/reference.rs`), both behind the
 //! real MMIO transport and split/packed rings driven by `tests/common`'s
 //! driver: a randomized differential over every request type (valid and
@@ -70,6 +70,21 @@ macro_rules! dev_impl {
 }
 dev_impl!(BlockDevice);
 dev_impl!(ReferenceBlockDevice);
+
+#[test]
+fn pvh_block_guest_matches_rust_device() {
+    let disk = vec![0x5a; 2 * SECTOR_BYTES as usize];
+    let (expected, reference) = crate::test_driver::block_guest(
+        ReferenceBlockDevice::new(disk.clone(), false, "pvh").unwrap(),
+    );
+    let (actual, port) =
+        crate::test_driver::block_guest(BlockDevice::new(disk, false, "pvh").unwrap());
+    assert_eq!(expected, [0, 1, 0x5a, 0, 2, 0, 3, 0, 4, 0x44]);
+    assert_eq!(actual, expected);
+    assert_eq!(port.device().disk(), reference.device().disk());
+    assert_eq!(port.device().durable(), reference.device().durable());
+    assert_eq!(port.device().stats(), reference.device().stats());
+}
 
 fn hash(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| {

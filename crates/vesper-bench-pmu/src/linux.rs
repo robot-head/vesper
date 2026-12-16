@@ -130,8 +130,8 @@ pub(crate) fn identity() -> (libc::pid_t, libc::pid_t) {
         )
     }
 }
-fn open_event(config: u64, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable> {
-    let attr = Attr {
+fn open_event_attr(config: u64, leader: Option<RawFd>) -> Attr {
+    Attr {
         size: mem::size_of::<Attr>() as u32,
         config,
         read_format: READ_FORMAT,
@@ -143,7 +143,11 @@ fn open_event(config: u64, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable
                 0
             },
         ..Attr::default()
-    };
+    }
+}
+
+fn open_event(config: u64, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable> {
+    let attr = open_event_attr(config, leader);
     // SAFETY: attr is the fully initialized v0 ABI, alive for syscall; pid0,
     // cpu-1 select current task on any CPU; supplied group FD is owned/alive.
     let fd = unsafe {
@@ -435,8 +439,8 @@ impl Drop for PerfGroup {
 // Extended events (§41.1): L1D/LLC/branch/ref-cycles/SIMD/TMA where exposed.
 // ---------------------------------------------------------------------------
 
-fn open_encoded(encoding: &EventEncoding, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable> {
-    let attr = Attr {
+fn open_encoded_attr(encoding: &EventEncoding, leader: Option<RawFd>) -> Attr {
+    Attr {
         event_type: encoding.event_type,
         size: mem::size_of::<Attr>() as u32,
         config: encoding.config,
@@ -450,7 +454,11 @@ fn open_encoded(encoding: &EventEncoding, leader: Option<RawFd>) -> Result<Owned
         // bp_addr is the config1 union member in perf_event_attr v0.
         bp_addr: encoding.config1,
         ..Attr::default()
-    };
+    }
+}
+
+fn open_encoded(encoding: &EventEncoding, leader: Option<RawFd>) -> Result<OwnedFd, Unavailable> {
+    let attr = open_encoded_attr(encoding, leader);
     // SAFETY: as open_event: initialized v0 attr alive for the call, current
     // task on any CPU, owned live leader FD, PERF_FLAG_FD_CLOEXEC.
     let fd = unsafe {
@@ -779,6 +787,117 @@ impl Drop for PerfEventSet {
 #[cfg(test)]
 mod extended_tests {
     use super::*;
+    const OK: u32 = 0;
+    const LENGTH: u32 = 1;
+    const METADATA: u32 = 2;
+    const UNKNOWN_ID: u32 = 3;
+    const DUPLICATE_ID: u32 = 4;
+    const SIZE: u32 = 5;
+    const NOT_SCHEDULED: u32 = 6;
+    const REGRESSION: u32 = 7;
+
+    fn compare_read(bytes: &[u8], ids: &[u64]) {
+        let mut values = vec![u64::MAX; ids.len()];
+        let header = binding::pmu_decode_group(bytes, ids, &mut values).to_value();
+        match decode_group(bytes, ids) {
+            Ok(read) => {
+                assert_eq!(header.status, OK);
+                assert_eq!(
+                    (header.enabled, header.running),
+                    (read.enabled, read.running)
+                );
+                assert_eq!(values, read.values);
+            }
+            Err(error) => {
+                let status = match error.operation {
+                    "extended group read length" => LENGTH,
+                    "extended group metadata" => METADATA,
+                    "extended group event IDs" => UNKNOWN_ID,
+                    "duplicate extended event ID" => DUPLICATE_ID,
+                    other => panic!("unexpected error {other}"),
+                };
+                assert_eq!(header.status, status);
+                assert_eq!(values, vec![u64::MAX; ids.len()]);
+            }
+        }
+    }
+
+    #[test]
+    fn vesper_extended_reads_cover_orders_truncation_and_bit_flips() {
+        compare_read(&[], &[]);
+        for n in 1..=MAX_GROUP_EVENTS {
+            let ids: Vec<_> = (1..=n as u64).collect();
+            for offset in 0..n {
+                let mut raw = vec![n as u64, u64::MAX, u64::MAX];
+                for i in 0..n {
+                    let id = ids[(i + offset) % n];
+                    raw.extend([u64::MAX - id, id]);
+                }
+                let mut bytes = words(&raw);
+                for len in 0..=bytes.len() {
+                    compare_read(&bytes[..len], &ids);
+                }
+                for i in 0..bytes.len() {
+                    for bit in 0..u8::BITS {
+                        bytes[i] ^= 1 << bit;
+                        compare_read(&bytes, &ids);
+                        bytes[i] ^= 1 << bit;
+                    }
+                }
+                bytes.push(0);
+                compare_read(&bytes, &ids);
+            }
+        }
+    }
+
+    #[test]
+    fn vesper_extended_deltas_preserve_error_precedence_and_zero_counts() {
+        let edges = [0, 1, u64::MAX];
+        let mut groups = Vec::new();
+        for enabled in edges {
+            for running in edges {
+                for count in edges {
+                    for values in [vec![count], vec![count, u64::MAX - count]] {
+                        groups.push(GroupCounts {
+                            enabled,
+                            running,
+                            values,
+                        });
+                    }
+                }
+            }
+        }
+        for a in &groups {
+            for b in &groups {
+                let mut values = vec![u64::MAX; a.values.len()];
+                let status = binding::pmu_group_delta(
+                    a.enabled,
+                    a.running,
+                    &a.values,
+                    b.enabled,
+                    b.running,
+                    &b.values,
+                    &mut values,
+                );
+                match group_delta(a, b) {
+                    Ok(expected) => {
+                        assert_eq!(status, OK);
+                        assert_eq!(values, expected);
+                    }
+                    Err(error) => {
+                        let expected = match error.reason {
+                            UnavailableReason::CounterRegression => REGRESSION,
+                            UnavailableReason::NotFullyScheduled => NOT_SCHEDULED,
+                            UnavailableReason::InvalidMetadata => SIZE,
+                            other => panic!("unexpected error {other:?}"),
+                        };
+                        assert_eq!(status, expected);
+                        assert_eq!(values, vec![u64::MAX; a.values.len()]);
+                    }
+                }
+            }
+        }
+    }
     fn words(w: &[u64]) -> Vec<u8> {
         w.iter().flat_map(|x| x.to_le_bytes()).collect()
     }
@@ -1054,6 +1173,71 @@ mod tests {
         assert_eq!(mem::offset_of!(Attr, flags), 40);
         assert_eq!(mem::offset_of!(Attr, bp_addr), 56);
         assert_eq!(READ_FORMAT, 15);
+    }
+
+    #[cfg(vesper_port)]
+    #[test]
+    fn vesper_attributes_match_all_linux_providers() {
+        use crate::binding::{
+            pmu_event_attr, pmu_group_attr, pmu_rdpmc_attr, repr::PerfAttributes,
+        };
+
+        fn compare(actual: PerfAttributes, expected: Attr) {
+            // The export ABI widens u32 fields to words. Pack them back to
+            // v0 widths before comparing to the syscall's native record.
+            let bytes = [
+                actual.event_type.get().to_le_bytes().as_slice(),
+                &actual.size.get().to_le_bytes(),
+                &actual.config.to_le_bytes(),
+                &actual.sample_period.to_le_bytes(),
+                &actual.sample_type.to_le_bytes(),
+                &actual.read_format.to_le_bytes(),
+                &actual.flags.to_le_bytes(),
+                &actual.wakeup_events.get().to_le_bytes(),
+                &actual.bp_type.get().to_le_bytes(),
+                &actual.bp_addr.to_le_bytes(),
+            ]
+            .concat();
+            // SAFETY: Attr is repr(C), fully initialized and padding-free.
+            // The size assertion equals the sum of the ten integer widths.
+            const _: () = assert!(
+                mem::size_of::<Attr>() == 4 * mem::size_of::<u32>() + 6 * mem::size_of::<u64>()
+            );
+            let native = unsafe {
+                std::slice::from_raw_parts(
+                    std::ptr::from_ref(&expected).cast::<u8>(),
+                    mem::size_of::<Attr>(),
+                )
+            };
+            assert_eq!(bytes, native);
+        }
+
+        for leader in [None, Some(0), Some(17)] {
+            let first = leader.is_none();
+            for config in [0, 1, 1 << 63, u64::MAX] {
+                compare(
+                    pmu_group_attr(config, first),
+                    open_event_attr(config, leader),
+                );
+                let direct = crate::rdpmc::rdpmc_attr(config, leader);
+                compare(pmu_rdpmc_attr(config, direct.bp_addr, first), direct);
+                for event_type in [0, 4, u32::MAX] {
+                    for config1 in [0, 3, 1 << 63, u64::MAX] {
+                        let event = EventEncoding {
+                            event: HardwareEvent::RefCycles,
+                            event_type,
+                            config,
+                            config1,
+                            source: "fixture".into(),
+                        };
+                        compare(
+                            pmu_event_attr(event_type, config, config1, first),
+                            open_encoded_attr(&event, leader),
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
