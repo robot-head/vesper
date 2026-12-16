@@ -26,8 +26,8 @@
 use @vesper/ast::{
     Ast, ExprNode, FnNode, TypeNode, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_LITERAL,
     EX_NAME, EX_TUPLE, EX_UNARY, GHOST_INDEX_EXPR_NAME, LIT_INT, STRONG_UPDATE_TYPE_NAME,
-    TYPE_NAMED, ast_clone_in_heap, expr_at, list_at, list_len, lit_at, none, pat_at, stmt_at,
-    type_at, type_name
+    TYPE_NAMED, TYPE_TUPLE, ast_clone_in_heap, expr_at, list_at, list_len, lit_at, none, pat_at,
+    stmt_at, type_at, type_name
 };
 use @vesper/check-data::util::{n32, u64_at};
 use @vesper-std/arena::{idx_from_raw};
@@ -38,6 +38,7 @@ use self::modal_resolve::{function_named};
 use self::ghost::{argument};
 use self::unknown_types::{fn_node, param_node};
 use self::index_check::{valid_type};
+use self::index_terms::{valid_index};
 use self::pact_ast::{list_new};
 use self::refine_surface::{refine_surface};
 
@@ -306,11 +307,15 @@ fn encode(in a: Ast, ty: u32, in sub: Sub, inout dest: ChunkSeq[u64]) -> bool {
     true
 }
 
-// `sub` for a call that writes its generic arguments.
-fn explicit_sub(in a: Ast, generics: u32, args: u32) -> Option[Sub] {
+// `sub` for a call that writes its generic arguments. Only index binders (of
+// `owner`) get a term: the argument of an ordinary type generic stays as it is.
+fn explicit_sub(in a: Ast, owner: u32, generics: u32, args: u32) -> Option[Sub] {
     let mut sub = empty_sub();
     for i in 0..list_len(in a, generics) {
         let name = widen_u64(generic_name(in a, generics, i));
+        if index_type(in a, owner, n32(name)) == none() {
+            continue;
+        }
         sub.all.push(name);
         let first = sub.pool.len();
         let none_yet = empty_sub();
@@ -331,6 +336,56 @@ fn only_index_binders(in a: Ast, f: FnNode) -> bool {
         }
     }
     true
+}
+
+// Whether the type mentions one of `names`, or is a form this does not read.
+fn type_uses(in a: Ast, ty: u32, in names: ChunkSeq[u64]) -> bool {
+    let t = type_at(in a, ty);
+    if t.kind == TYPE_TUPLE {
+        for i in 0..list_len(in a, t.a) {
+            if type_uses(in a, list_at(in a, t.a, i), in names) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if t.kind != TYPE_NAMED {
+        return true;
+    }
+    if contains(in names, widen_u64(t.a)) {
+        return true;
+    }
+    for i in 0..list_len(in a, t.b) {
+        if type_uses(in a, list_at(in a, t.b, i), in names) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether an index binder of `f` appears in a parameter or the result that is
+// not a followed stateful type.
+fn binder_used_elsewhere(in a: Ast, in states: ChunkSeq[u64], f: FnNode) -> bool {
+    let mut binders = ChunkSeq::new[u64]();
+    for i in 0..list_len(in a, f.generics) {
+        let name = generic_name(in a, f.generics, i);
+        if index_type(in a, f.name, name) != none() {
+            binders.push(widen_u64(name));
+        }
+    }
+    if binders.len() == 0 {
+        return false;
+    }
+    for i in 0..list_len(in a, f.params) {
+        let p = param_node(in a, list_at(in a, f.params, i));
+        if contains(in states, widen_u64(type_name(in a, pre_of(in a, p.ty)))) {
+            continue;
+        }
+        if type_uses(in a, p.ty, in binders) {
+            return true;
+        }
+    }
+    f.result != none() && type_uses(in a, f.result, in binders)
 }
 
 // Where `sub` binds `name`, or its length.
@@ -522,7 +577,18 @@ fn call(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, id_expr: u32, e: Exp
     let mut sub = empty_sub();
     if list_len(in a, f.generics) != 0 {
         if list_len(in a, e.b) == list_len(in a, f.generics) {
-            match explicit_sub(in a, f.generics, e.b) {
+            // Every written index must be well formed for its binder, in the
+            // caller's scope (the gates' own rule), before it is erased.
+            for i in 0..list_len(in a, f.generics) {
+                let binder = index_type(in a, f.name, generic_name(in a, f.generics, i));
+                if binder != none()
+                    && !valid_index(in a, w.owner, list_at(in a, e.b, i), type_name(in a, binder))
+                {
+                    unsupported(inout w);
+                    return;
+                }
+            }
+            match explicit_sub(in a, f.name, f.generics, e.b) {
                 Option::Some(written) => sub = written,
                 Option::None => {
                     unsupported(inout w);
@@ -535,6 +601,12 @@ fn call(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, id_expr: u32, e: Exp
                 return;
             }
         } else {
+            unsupported(inout w);
+            return;
+        }
+        // A binder used by a type the walk does not follow would be changed
+        // by the erasure without that type being checked: not followed.
+        if binder_used_elsewhere(in a, in states, f) {
             unsupported(inout w);
             return;
         }
@@ -713,7 +785,9 @@ fn branches(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, e: ExprNode) {
 // `for`: the body may run any number of times, so it must end in the state it
 // started in, and nothing may leave it early.
 fn repeat(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, e: ExprNode) {
-    if tracked_pattern(in a, in w, e.a) || leaves_early(in a, e.c) {
+    if tracked_pattern(in a, in w, e.a)
+        || (mentions_followed(in a, in w, e.c) && leaves_early(in a, e.c))
+    {
         unsupported(inout w);
         return;
     }
@@ -728,6 +802,18 @@ fn repeat(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, e: ExprNode) {
     if !same_states(in w, in before, in after, n) {
         unsupported(inout w);
     }
+}
+
+// Whether the expression mentions a followed local.
+fn mentions_followed(in a: Ast, in w: Walk, id: u32) -> bool {
+    let body = expr_at(in a, id);
+    for i in 0..a.exprs.len() {
+        let x = expr_at(in a, n32(i));
+        if x.kind == EX_NAME && x.start >= body.start && x.end <= body.end && tracked(in w, x.a) {
+            return true;
+        }
+    }
+    false
 }
 
 // Whether a `?`, `break`, `continue` or `return` sits inside the expression.
