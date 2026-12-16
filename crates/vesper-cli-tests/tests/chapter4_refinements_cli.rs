@@ -549,9 +549,11 @@ fn options_of_the_reserved_type_are_proved() {
 }
 
 #[test]
-fn struct_literals_are_proved_inside_a_package() {
+fn reserved_nonzero_programs_run_inside_a_package() {
     // A package's merged module once rewrote every struct literal's third
     // slot, which the prover reads as a struct update, so it declined them.
+    // The optimizer's rewrite of `==` is then checked again after erasure,
+    // when the declaration has lost its predicate.
     let dir = std::env::temp_dir().join(format!(
         "vesper-reserved-package-{}-{}",
         std::process::id(),
@@ -567,17 +569,34 @@ fn struct_literals_are_proved_inside_a_package() {
                 if x == 0 {{ return None; }}
                 Some(NonZeroU64 {{ value: x }})
             }}
-            fn main() -> u64 {{ match make(5) {{ Some(n) => n.value, None => 0 }} }}"
+            fn main() -> u64 {{
+                let a = make(4);
+                let b = make(4);
+                let c = make(0);
+                let mut t: u64 = 0;
+                if a == b {{ t = t +% 1; }}
+                if a == c {{ t = t +% 10; }}
+                if c == make(0) {{ t = t +% 100; }}
+                if let Some(n) = make(6) {{ t = t +% n.value; }}
+                t
+            }}"
         ),
     )
     .unwrap();
-    let out = support::vesper().arg("check").arg(&dir).output().unwrap();
+    let checked = support::vesper().arg("check").arg(&dir).output().unwrap();
+    let ran = support::vesper().arg("run").arg(&dir).output().unwrap();
     let _ = fs::remove_dir_all(&dir);
     assert!(
-        out.status.success(),
+        checked.status.success(),
         "{}",
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&checked.stderr)
     );
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "107");
 }
 
 /// Code the prover does not model: it must not block a module that only
