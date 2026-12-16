@@ -5223,6 +5223,127 @@ theorem dispatch (other : OtherOrders) (l : L) (a b : UInt64) :
       Bind.bind, Option.bind]
     rfl
 
+abbrev nativeEdgesKind : UInt64 := 6
+abbrev nativeOrderCost : Nat := 17
+
+def nativeOrder (x y : SEdge) :=
+  if ord x.name y.name != sameOrder then ord x.name y.name else ord x.text y.text
+
+theorem native_dispatch (other : OtherOrders) (l : L) (a b : UInt64) :
+    Both (fun f => runBefore other f l nativeEdgesKind a b)
+      (fun f => «before$fuel» f l nativeEdgesKind a b)
+      (nativeOrder (sedge l.se a) (sedge l.se b) == earlier) := by
+  refine ⟨⟨0, fun f => ?_⟩, nativeOrderCost, fun f => ?_⟩
+  · simp only [runBefore, openc, openo, nativeOrder, sameOrder, nativeEdgesKind]
+    by_cases names : (ord (sedge l.se a).name (sedge l.se b).name != sameOrder) = true
+    · unfold sameOrder at names
+      simp only [ite_eq_left names]
+      rfl
+    · unfold sameOrder at names
+      simp only [ite_eq_right names]
+      rfl
+  · simp only [«before$fuel», «order_of$fuel», «$block_order_of_0$fuel», «$block_order_of_2$fuel»,
+      «$block_order_of_5$fuel», «$block_order_of_16$fuel», «$block_order_of_23$fuel»,
+      «$block_order_of_26$fuel», «$block_order_of_29$fuel», «$block_order_of_47$fuel»,
+      «$block_order_of_48$fuel», «$block_order_of_49$fuel», «$block_order_of_30$fuel»,
+      «$block_order_of_27$fuel», «$block_order_of_24$fuel», «$block_order_of_17$fuel»,
+      «$block_order_of_6$fuel», «$block_order_of_3$fuel», Bind.bind, Option.bind, nativeOrder,
+      sameOrder, nativeEdgesKind]
+    by_cases names : (ord (sedge l.se a).name (sedge l.se b).name != sameOrder) = true
+    · unfold sameOrder at names
+      simp only [ite_eq_left names]
+      rfl
+    · unfold sameOrder at names
+      simp only [ite_eq_right names]
+      rfl
+
+inductive SortLane where
+  | diagnostics
+  | native
+
+def SortLane.kind : SortLane → UInt64
+  | .diagnostics => diagnosticsKind
+  | .native => nativeEdgesKind
+
+
+def nativeLe (x y : SEdge) : Prop :=
+  x.name.toNat < y.name.toNat ∨ x.name = y.name ∧ x.text.toNat ≤ y.text.toNat
+
+def SortLane.order : SortLane → Array Diag → Array SEdge → UInt64 → UInt64 → Prop
+  | .diagnostics, diags, _, a, b => (diag diags a).code.toNat ≤ (diag diags b).code.toNat
+  | .native, _, se, a, b => nativeLe (sedge se a) (sedge se b)
+
+def SortLane.rel (lane : SortLane) (l : L) := lane.order l.diags l.se
+
+theorem SortLane.trans (lane : SortLane) (l : L) (a b c : UInt64)
+    (ab : lane.rel l a b) (bc : lane.rel l b c) : lane.rel l a c := by
+  cases lane with
+  | diagnostics => exact Nat.le_trans ab bc
+  | native =>
+    simp only [SortLane.rel, SortLane.order, nativeLe, ← UInt64.toNat_inj] at *
+    omega
+
+theorem ord_lt {a b : UInt64} (lt : a.toNat < b.toNat) : ord a b = earlier := by
+  have h : a < b := lt
+  simp [ord, h, earlier]
+
+theorem ord_gt {a b : UInt64} (gt : b.toNat < a.toNat) : ord a b = later := by
+  have h : a > b := gt
+  have n : ¬a < b := Nat.not_lt_of_ge (Nat.le_of_lt gt)
+  simp [ord, h, n, later]
+
+theorem native_ordered (x y : SEdge) :
+    if nativeOrder x y == earlier then nativeLe x y else nativeLe y x := by
+  rcases Nat.lt_trichotomy x.name.toNat y.name.toNat with lt | eq | gt
+  · simp [nativeOrder, ord_lt lt, earlier, sameOrder]
+    exact .inl lt
+  · have name := UInt64.toNat_inj.mp eq
+    have same : ord x.name y.name = sameOrder := by simp [name, ord, sameOrder]
+    rcases Nat.lt_trichotomy x.text.toNat y.text.toNat with lt | eq | gt
+    · simp [nativeOrder, same, ord_lt lt]
+      exact .inr ⟨name, Nat.le_of_lt lt⟩
+    · split
+      · exact .inr ⟨name, Nat.le_of_eq eq⟩
+      · exact .inr ⟨name.symm, Nat.le_of_eq eq.symm⟩
+    · simp [nativeOrder, same, ord_gt gt, earlier, later]
+      exact .inr ⟨name.symm, Nat.le_of_lt gt⟩
+  · simp [nativeOrder, ord_gt gt, earlier, sameOrder, later]
+    exact .inl gt
+
+theorem diagnostics_ordered (o : OtherOrders) (l : L) (a b : UInt64) (f : Nat) :
+    if runBefore o f l diagnosticsKind a b then SortLane.diagnostics.rel l a b
+    else SortLane.diagnostics.rel l b a := by
+  rcases Nat.lt_trichotomy (diag l.diags a).code.toNat (diag l.diags b).code.toNat with lt | eq | gt
+  · have yes : runBefore o f l diagnosticsKind a b = true := by
+      change (compareDiags f l l.diags a b == earlier) = true
+      simp only [compareDiags, opend, ord_lt lt]
+      rfl
+    rw [ite_eq_left yes]
+    exact Nat.le_of_lt lt
+  · split
+    · exact Nat.le_of_eq eq
+    · exact Nat.le_of_eq eq.symm
+  · have no : runBefore o f l diagnosticsKind a b = false := by
+      change (compareDiags f l l.diags a b == earlier) = false
+      simp only [compareDiags, opend, ord_gt gt]
+      rfl
+    simp only [no, Bool.false_eq_true, ↓reduceIte]
+    exact Nat.le_of_lt gt
+
+theorem sort_dispatch (lane : SortLane) (other : OtherOrders) (l : L) (a b : UInt64) :
+    ∃ v, Both (fun f => runBefore other f l lane.kind a b)
+      (fun f => «before$fuel» f l lane.kind a b) v ∧
+      if v then lane.rel l a b else lane.rel l b a := by
+  cases lane with
+  | diagnostics =>
+    obtain ⟨v, run⟩ := dispatch other l a b
+    refine ⟨v, run, ?_⟩
+    obtain ⟨k, exec⟩ := run.1
+    have ok := diagnostics_ordered other l a b (0 + k)
+    rw [exec 0] at ok
+    exact ok
+  | native => exact ⟨_, native_dispatch other l a b, native_ordered _ _⟩
+
 end
 
 section
@@ -5246,13 +5367,13 @@ end
 abbrev SortedRun (p : L → Prop) (run : Nat → Unit × L) (check : Nat → Option (Unit × L)) :=
   ∃ out, p out ∧ Both run check ((), out)
 
-def segment (p : L → Prop) (o : OtherOrders) (n w i : UInt64) (l : L) :=
-  SortedRun p (fun f => segmentLoop o f n w i diagnosticsKind l)
-    (fun f => «$block_sort_11$fuel» f n w i diagnosticsKind l)
+def segment (lane : SortLane) (p : L → Prop) (o : OtherOrders) (n w i : UInt64) (l : L) :=
+  SortedRun p (fun f => segmentLoop o f n w i lane.kind l)
+    (fun f => «$block_sort_11$fuel» f n w i lane.kind l)
 
-def merged (p : L → Prop) (o : OtherOrders) (n w m h a b : UInt64) (l : L) :=
-  SortedRun p (fun f => mergeLoop o f n w m h a b diagnosticsKind l)
-    (fun f => «$block_sort_17$fuel» f n w m h a b diagnosticsKind l)
+def merged (lane : SortLane) (p : L → Prop) (o : OtherOrders) (n w m h a b : UInt64) (l : L) :=
+  SortedRun p (fun f => mergeLoop o f n w m h a b lane.kind l)
+    (fun f => «$block_sort_17$fuel» f n w m h a b lane.kind l)
 
 def portion (s : Words) (a b : UInt64) := (s.toList.take b.toNat).drop a.toNat
 
@@ -5293,6 +5414,33 @@ theorem emit_right (l : L) (m h a b : UInt64) (lt : b < h) (fit : h.toNat ≤ l.
     List.append_assoc, List.singleton_append]
   exact List.Perm.append_left _ List.perm_middle.symm
 
+
+def SortedMerge (lane : SortLane) (l : L) (m h a b : UInt64) (t : Words) : Prop :=
+  ∃ tail, t.toList = l.tmp.toList ++ tail ∧
+    tail.Perm (portion l.idx a m ++ portion l.idx b h) ∧ tail.Pairwise (lane.rel l)
+
+theorem sorted_emit (lane : SortLane) (l : L) (i : UInt64) {tail left right : List UInt64}
+    (perm : tail.Perm (left ++ right))
+    (first : ∀ x, x ∈ left ++ right → lane.rel l (sw l.idx i) x)
+    (sorted : tail.Pairwise (lane.rel l)) :
+    (sw l.idx i :: tail).Pairwise (lane.rel l) := by
+  exact List.pairwise_cons.mpr ⟨fun x mem => first x (perm.mem_iff.mp mem), sorted⟩
+
+theorem first_of_two (lane : SortLane) (l : L) {x : UInt64} {xs ys : List UInt64}
+    (left : (x :: xs).Pairwise (lane.rel l)) (right : ys.Pairwise (lane.rel l))
+    (before : ∀ y zs, ys = y :: zs → lane.rel l x y) :
+    ∀ z, z ∈ xs ++ ys → lane.rel l x z := by
+  intro z mem
+  rcases List.mem_append.mp mem with a | b
+  · exact (List.pairwise_cons.mp left).1 _ a
+  cases ys with
+  | nil => contradiction
+  | cons y zs =>
+    have le := before y zs rfl
+    rcases List.mem_cons.mp b with rfl | tail
+    · exact le
+    · exact lane.trans l _ _ _ le ((List.pairwise_cons.mp right).1 _ tail)
+
 end
 
 section
@@ -5303,15 +5451,15 @@ abbrev afterCompare : Nat := 4
 abbrev drainCost : Nat := 5
 abbrev mergedCost : Nat := 4
 
-theorem merge_compared (p : L → Prop) (o : OtherOrders) (n w m h a b : UInt64) (l : L)
+theorem merge_compared (lane : SortLane) (p : L → Prop) (o : OtherOrders) (n w m h a b : UInt64) (l : L)
     (lt : a < m) (rt : b < h)
-    (left : merged p o n w m h (inc a) b (emitIndex l a))
-    (right : merged p o n w m h a (inc b) (emitIndex l b)) :
-    merged p o n w m h a b l := by
-  obtain ⟨takeB, hw⟩ := dispatch o l (sw l.idx b) (sw l.idx a)
+    (left : lane.rel l (sw l.idx a) (sw l.idx b) → merged lane p o n w m h (inc a) b (emitIndex l a))
+    (right : lane.rel l (sw l.idx b) (sw l.idx a) → merged lane p o n w m h a (inc b) (emitIndex l b)) :
+    merged lane p o n w m h a b l := by
+  obtain ⟨takeB, hw, order⟩ := sort_dispatch lane o l (sw l.idx b) (sw l.idx a)
   obtain ⟨x, rx, cx⟩ := hw.bound
   cases takeB
-  · obtain ⟨out, post, done⟩ := left
+  · obtain ⟨out, post, done⟩ := left order
     obtain ⟨y, ry, cy⟩ := done.bound
     let k := x + y
     refine ⟨out, post, ⟨k + 1, fun f => ?_⟩, k + mergeCost, fun f => ?_⟩
@@ -5325,7 +5473,7 @@ theorem merge_compared (p : L → Prop) (o : OtherOrders) (n w m h a b : UInt64)
         «$block_sort_26$fuel», «$block_sort_27$fuel», «$block_sort_24$fuel», «$block_sort_21$fuel»,
         decide_eq_true lt, decide_eq_true rt, r, Bind.bind, Option.bind]
       exact cy (f + k) (by unfold k; omega)
-  · obtain ⟨out, post, done⟩ := right
+  · obtain ⟨out, post, done⟩ := right order
     obtain ⟨y, ry, cy⟩ := done.bound
     let k := x + y
     refine ⟨out, post, ⟨k + 1, fun f => ?_⟩, k + mergeCost, fun f => ?_⟩
@@ -5340,20 +5488,58 @@ theorem merge_compared (p : L → Prop) (o : OtherOrders) (n w m h a b : UInt64)
         decide_eq_true lt, decide_eq_true rt, r, Bind.bind, Option.bind]
       exact cy (f + k) (by unfold k; omega)
 
-theorem merge_loop (p : L → Prop) (o : OtherOrders) (n w m h a b : UInt64) (l : L)
+
+theorem merge_loop (lane : SortLane) (p : L → Prop) (o : OtherOrders) (n w m h a b : UInt64) (l : L)
     (mf : m.toNat ≤ l.idx.size) (hf : h.toNat ≤ l.idx.size)
-    (next : ∀ t : Words, t.toList.Perm (mergeContents l m h a b) →
-      segment p o n w h { l with tmp := t }) :
-    merged p o n w m h a b l := by
+    (al : (portion l.idx a m).Pairwise (lane.rel l))
+    (bl : (portion l.idx b h).Pairwise (lane.rel l))
+    (next : ∀ t : Words, t.toList.Perm (mergeContents l m h a b) → SortedMerge lane l m h a b t →
+      segment lane p o n w h { l with tmp := t }) :
+    merged lane p o n w m h a b l := by
+  have left (lt : a < m) (le : b < h → lane.rel l (sw l.idx a) (sw l.idx b)) :
+      merged lane p o n w m h (inc a) b (emitIndex l a) := by
+    rw [portion_next _ _ _ lt mf] at al
+    have first := first_of_two lane l al bl (by
+      intro y zs eq
+      by_cases rt : b < h
+      · rw [portion_next _ _ _ rt hf] at eq
+        rw [← (List.cons.inj eq).1]
+        exact le rt
+      · rw [portion_empty _ _ _ rt] at eq
+        contradiction)
+    refine merge_loop lane p o n w m h (inc a) b (emitIndex l a) mf hf
+      (List.pairwise_cons.mp al).2 bl (fun t perm sorted => ?_)
+    rw [emit_left l m h a b lt mf] at perm
+    refine next t perm ?_
+    obtain ⟨tail, eq, order, pair⟩ := sorted
+    refine ⟨sw l.idx a :: tail, ?_, ?_, sorted_emit lane l a order first pair⟩
+    · simpa only [emitIndex, Array.toList_push, List.append_assoc, List.singleton_append] using eq
+    · rw [portion_next _ _ _ lt mf, List.cons_append]
+      exact List.Perm.cons _ order
+  have right (rt : b < h) (le : a < m → lane.rel l (sw l.idx b) (sw l.idx a)) :
+      merged lane p o n w m h a (inc b) (emitIndex l b) := by
+    rw [portion_next _ _ _ rt hf] at bl
+    have first := first_of_two lane l bl al (by
+      intro y zs eq
+      by_cases lt : a < m
+      · rw [portion_next _ _ _ lt mf] at eq
+        rw [← (List.cons.inj eq).1]
+        exact le lt
+      · rw [portion_empty _ _ _ lt] at eq
+        contradiction)
+    refine merge_loop lane p o n w m h a (inc b) (emitIndex l b) mf hf al
+      (List.pairwise_cons.mp bl).2 (fun t perm sorted => ?_)
+    refine next t (perm.trans (emit_right l m h a b rt hf)) ?_
+    obtain ⟨tail, eq, order, pair⟩ := sorted
+    refine ⟨sw l.idx b :: tail, ?_, ?_, sorted_emit lane l b (order.trans List.perm_append_comm) first pair⟩
+    · simpa only [emitIndex, Array.toList_push, List.append_assoc, List.singleton_append] using eq
+    · rw [portion_next _ _ _ rt hf]
+      exact (List.Perm.cons _ order).trans List.perm_middle.symm
   by_cases lt : a < m
-  · have left := merge_loop p o n w m h (inc a) b (emitIndex l a) mf hf (by
-      rw [emit_left l m h a b lt mf]
-      exact next)
-    by_cases rt : b < h
-    · exact merge_compared p o n w m h a b l lt rt left
-        (merge_loop p o n w m h a (inc b) (emitIndex l b) mf hf fun t perm =>
-          next t (perm.trans (emit_right l m h a b rt hf)))
-    obtain ⟨out, post, ⟨k, run⟩, j, check⟩ := left
+  · by_cases rt : b < h
+    · exact merge_compared lane p o n w m h a b l lt rt
+        (fun le => left lt fun _ => le) (fun le => right rt fun _ => le)
+    obtain ⟨out, post, ⟨k, run⟩, j, check⟩ := left lt (fun h => False.elim (rt h))
     refine ⟨out, post, ⟨k + 1, fun f => ?_⟩, j + drainCost, fun f => ?_⟩
     · rw [← Nat.add_assoc, mergeLoop]
       simp only [opens17, decide_eq_true lt, decide_eq_false rt]
@@ -5364,8 +5550,7 @@ theorem merge_loop (p : L → Prop) (o : OtherOrders) (n w m h a b : UInt64) (l 
       exact check f
   by_cases rt : b < h
   · obtain ⟨out, post, ⟨k, run⟩, j, check⟩ :=
-      merge_loop p o n w m h a (inc b) (emitIndex l b) mf hf fun t perm =>
-        next t (perm.trans (emit_right l m h a b rt hf))
+      right rt (fun h => False.elim (lt h))
     refine ⟨out, post, ⟨k + 1, fun f => ?_⟩, j + drainCost, fun f => ?_⟩
     · rw [← Nat.add_assoc, mergeLoop]
       simp only [opens17, decide_eq_false lt, decide_eq_true rt]
@@ -5376,6 +5561,9 @@ theorem merge_loop (p : L → Prop) (o : OtherOrders) (n w m h a b : UInt64) (l 
       exact check f
   obtain ⟨out, post, ⟨k, run⟩, j, check⟩ := next l.tmp (by
     simp only [mergeContents, portion_empty l.idx a m lt, portion_empty l.idx b h rt, List.append_nil]
+    exact .refl _) (by
+    refine ⟨[], by simp, ?_, by simp⟩
+    simp only [portion_empty l.idx a m lt, portion_empty l.idx b h rt, List.append_nil]
     exact .refl _)
   refine ⟨out, post, ⟨k + 1, fun f => ?_⟩, j + mergedCost, fun f => ?_⟩
   · rw [← Nat.add_assoc, mergeLoop]
@@ -5395,6 +5583,78 @@ decreasing_by
     | have step : (inc b).toNat = b.toNat + 1 := successor rt
       have : b.toNat < h.toNat := rt
       omega
+
+end
+
+section
+
+
+def Chunks (r : UInt64 → UInt64 → Prop) (w : Nat) (xs : List UInt64) : Prop :=
+  ∀ k : Nat, ((xs.drop (k * w)).take w).Pairwise r
+
+theorem single_chunks (r : UInt64 → UInt64 → Prop) (xs : List UInt64) : Chunks r 1 xs := by
+  intro k
+  rw [List.take_one]
+  cases (xs.drop (k * 1)).head? <;> simp
+
+theorem chunks_tail {r : UInt64 → UInt64 → Prop} {w : Nat} {xs : List UInt64}
+    (blocks : Chunks r w xs) : Chunks r w (xs.drop w) := by
+  intro k
+  rw [List.drop_drop, Nat.add_comm, ← Nat.succ_mul]
+  exact blocks (k + 1)
+
+theorem chunks_cons {r : UInt64 → UInt64 → Prop} {w : Nat} {xs ys : List UInt64}
+    (sorted : xs.Pairwise r) (blocks : Chunks r w ys)
+    (size : xs.length = w ∨ xs.length ≤ w ∧ ys = []) : Chunks r w (xs ++ ys) := by
+  intro k
+  rcases size with full | ⟨partialSize, rfl⟩
+  · cases k with
+    | zero =>
+      rw [Nat.zero_mul, List.drop_zero, List.take_left' full]
+      exact sorted
+    | succ k =>
+      rw [Nat.succ_mul, Nat.add_comm, ← List.drop_drop, List.drop_left' full]
+      exact blocks k
+  · rw [List.append_nil]
+    cases k with
+    | zero =>
+      rw [Nat.zero_mul, List.drop_zero, List.take_of_length_le partialSize]
+      exact sorted
+    | succ k =>
+      rw [Nat.succ_mul, List.drop_eq_nil_of_le (by omega)]
+      simp
+
+theorem clipped_drop (xs : List UInt64) (n : Nat) :
+    xs.drop (Min.min n xs.length) = xs.drop n := by
+  by_cases small : n ≤ xs.length
+  · rw [Nat.min_eq_left small]
+  · have le : xs.length ≤ n := by omega
+    rw [Nat.min_eq_right le, List.drop_eq_nil_of_le le, List.drop_length]
+
+theorem clipped_portion (s : Words) (a b : UInt64) (w : Nat)
+    (size : b.toNat = Min.min (a.toNat + w) s.size) :
+    portion s a b = (s.toList.drop a.toNat).take w := by
+  rw [portion, List.take_drop, size]
+  by_cases small : a.toNat + w ≤ s.size
+  · rw [Nat.min_eq_left small]
+  · rw [Nat.min_eq_right (by omega), List.take_of_length_le (by simp),
+      List.take_of_length_le (by rw [Array.length_toList]; omega)]
+
+theorem double_chunks {r : UInt64 → UInt64 → Prop} {w : Nat} {s : Words} {i m h : UInt64}
+    (mid : m.toNat = Min.min (i.toNat + w) s.size)
+    (high : h.toNat = Min.min (i.toNat + w * 2) s.size)
+    (blocks : Chunks r w (s.toList.drop i.toNat)) :
+    (portion s i m).Pairwise r ∧ (portion s m h).Pairwise r ∧
+    Chunks r w (s.toList.drop h.toNat) := by
+  have hi : h.toNat = Min.min (m.toNat + w) s.size := by omega
+  have midDrop : s.toList.drop m.toNat = (s.toList.drop i.toNat).drop w := by
+    rw [List.drop_drop, mid, ← Array.length_toList, clipped_drop]
+  have highDrop : s.toList.drop h.toNat = (s.toList.drop m.toNat).drop w := by
+    rw [List.drop_drop, hi, ← Array.length_toList, clipped_drop]
+  rw [clipped_portion _ _ _ _ mid, clipped_portion _ _ _ _ hi, highDrop, midDrop]
+  refine ⟨?_, ?_, chunks_tail (chunks_tail blocks)⟩
+  · simpa using blocks 0
+  · simpa using chunks_tail blocks 0
 
 end
 
@@ -5438,24 +5698,31 @@ theorem endpoint_exact (n i w : UInt64) (fit : indexFits n.toNat) (lt : i.toNat 
     change n.toNat = _
     exact (Nat.min_eq_right (by omega)).symm
 
-def passed (p : L → Prop) (o : OtherOrders) (n w : UInt64) (l : L) :=
-  SortedRun p (fun f => passLoop o f n w diagnosticsKind l)
-    (fun f => «$block_sort_5$fuel» f n w diagnosticsKind l)
+def passed (lane : SortLane) (p : L → Prop) (o : OtherOrders) (n w : UInt64) (l : L) :=
+  SortedRun p (fun f => passLoop o f n w lane.kind l)
+    (fun f => «$block_sort_5$fuel» f n w lane.kind l)
 
 abbrev segmentCost : Nat := 3
 
-theorem segment_loop (p : L → Prop) (o : OtherOrders) (n w i : UInt64) (l : L)
+theorem segment_loop (lane : SortLane) (p : L → Prop) (o : OtherOrders) (n w i : UInt64) (l : L)
     (fit : indexFits n.toNat) (pos : 0 < w.toNat) (small : w.toNat < n.toNat)
     (len : n.toNat = l.idx.size) (built : l.tmp.toList.Perm (l.idx.toList.take i.toNat))
-    (next : ∀ t : Words, t.toList.Perm l.idx.toList →
-      passed p o n (nextWidth w) { l with idx := t, tmp := l.idx }) :
-    segment p o n w i l := by
+    (remaining : Chunks (lane.rel l) w.toNat (l.idx.toList.drop i.toNat))
+    (prefixSorted : ∀ ys : List UInt64, ys.length = n.toNat - i.toNat →
+      Chunks (lane.rel l) (nextWidth w).toNat ys →
+      Chunks (lane.rel l) (nextWidth w).toNat (l.tmp.toList ++ ys))
+    (next : ∀ t : Words, t.toList.Perm l.idx.toList → Chunks (lane.rel l) (nextWidth w).toNat t.toList →
+      passed lane p o n (nextWidth w) { l with idx := t, tmp := l.idx }) :
+    segment lane p o n w i l := by
   by_cases done : i ≥ n
   · have enough : l.idx.toList.length ≤ i.toNat := by
       rw [Array.length_toList, ← len]
       exact done
     rw [List.take_of_length_le enough] at built
-    obtain ⟨out, post, ⟨k, run⟩, j, check⟩ := next l.tmp built
+    have ordered : Chunks (lane.rel l) (nextWidth w).toNat l.tmp.toList := by
+      have le : n.toNat ≤ i.toNat := done
+      simpa using prefixSorted [] (by simp [Nat.sub_eq_zero_of_le le]) (by intro k; simp)
+    obtain ⟨out, post, ⟨k, run⟩, j, check⟩ := next l.tmp built ordered
     refine ⟨out, post, ⟨k + 1, fun f => ?_⟩, j + segmentCost, fun f => ?_⟩
     · rw [← Nat.add_assoc, segmentLoop]
       simp only [opens11, decide_eq_true done]
@@ -5472,18 +5739,32 @@ theorem segment_loop (p : L → Prop) (o : OtherOrders) (n w i : UInt64) (l : L)
   have high : h.toNat = Min.min (i.toNat + (nextWidth w).toNat) n.toNat :=
     endpoint_exact n i (nextWidth w) fit lt (by omega)
   have advance : i.toNat < h.toNat := by omega
-  have finish : ∀ t : Words, t.toList.Perm (mergeContents l m h i m) →
-      segment p o n w h { l with tmp := t } := by
-    intro t perm
+  obtain ⟨left, right, tail⟩ := double_chunks (m := m) (h := h)
+    (by rw [← len]; exact mid) (by rw [← len, ← dbl]; exact high) remaining
+  have finish : ∀ t : Words, t.toList.Perm (mergeContents l m h i m) → SortedMerge lane l m h i m t →
+      segment lane p o n w h { l with tmp := t } := by
+    intro t perm sorted
     have complete : t.toList.Perm (l.idx.toList.take h.toNat) := by
       unfold mergeContents at perm
       have q := perm.trans (built.append_right _)
       rw [← List.append_assoc, portion_complete l.idx i m (by omega),
         portion_complete l.idx m h (by omega)] at q
       exact q
-    exact segment_loop p o n w h { l with tmp := t } fit pos small len complete next
+    refine segment_loop lane p o n w h { l with tmp := t } fit pos small len complete tail ?_ next
+    intro ys size blocks
+    obtain ⟨chunk, eq, _, pair⟩ := sorted
+    have produced := complete.length_eq
+    have prev := built.length_eq
+    simp only [eq, List.length_append, List.length_take, Array.length_toList, ← len] at produced
+    simp only [List.length_take, Array.length_toList, ← len] at prev
+    change Chunks (lane.rel l) (nextWidth w).toNat (t.toList ++ ys)
+    rw [eq, List.append_assoc]
+    refine prefixSorted (chunk ++ ys) (by rw [List.length_append]; omega) (chunks_cons pair blocks ?_)
+    by_cases full : chunk.length = (nextWidth w).toNat
+    · exact .inl full
+    · exact .inr ⟨by omega, List.eq_nil_of_length_eq_zero (by omega)⟩
   obtain ⟨out, post, ⟨k, run⟩, j, check⟩ :=
-    merge_loop p o n w m h i m l (by omega) (by omega) finish
+    merge_loop lane p o n w m h i m l (by omega) (by omega) left right finish
   refine ⟨out, post, ⟨k + 1, fun f => ?_⟩, j + segmentCost, fun f => ?_⟩
   · rw [← Nat.add_assoc, segmentLoop]
     simp only [opens11, decide_eq_false done]
@@ -5523,11 +5804,15 @@ def reordered (l out : L) :=
 abbrev passCost : Nat := 3
 abbrev sortCost : Nat := 4
 
-theorem pass_loop (p : L → Prop) (o : OtherOrders) (n w : UInt64) (l : L)
+theorem pass_loop (lane : SortLane) (p : L → Prop) (o : OtherOrders) (n w : UInt64) (l : L)
     (fit : indexFits n.toNat) (pos : 0 < w.toNat) (len : n.toNat = l.idx.size)
-    (post : ∀ out, reordered l out → p out) : passed p o n w l := by
+    (blocks : Chunks (lane.rel l) w.toNat l.idx.toList)
+    (post : ∀ out, reordered l out → out.idx.toList.Pairwise (lane.rel l) → p out) : passed lane p o n w l := by
   by_cases done : w ≥ n
-  · refine ⟨l, post l ⟨rfl, .refl _⟩, ⟨1, fun f => ?_⟩, passCost, fun f => ?_⟩
+  · have whole := blocks 0
+    have fitWidth : l.idx.toList.length ≤ w.toNat := by rw [Array.length_toList, ← len]; exact done
+    rw [Nat.zero_mul, List.drop_zero, List.take_of_length_le fitWidth] at whole
+    refine ⟨l, post l ⟨rfl, .refl _⟩ whole, ⟨1, fun f => ?_⟩, passCost, fun f => ?_⟩
     · rw [passLoop]
       simp only [opens5, decide_eq_true done]
       rfl
@@ -5535,14 +5820,15 @@ theorem pass_loop (p : L → Prop) (o : OtherOrders) (n w : UInt64) (l : L)
       rfl
   have lt : w.toNat < n.toNat := Nat.lt_of_not_le done
   have dbl := width_exact w n fit lt
-  have next : ∀ t : Words, t.toList.Perm l.idx.toList →
-      passed p o n (nextWidth w) { l with idx := t, tmp := l.idx } := by
-    intro t perm
+  have next : ∀ t : Words, t.toList.Perm l.idx.toList → Chunks (lane.rel l) (nextWidth w).toNat t.toList →
+      passed lane p o n (nextWidth w) { l with idx := t, tmp := l.idx } := by
+    intro t perm ordered
     have size : n.toNat = t.size := by simpa [len] using perm.length_eq.symm
-    exact pass_loop p o n (nextWidth w) { l with idx := t, tmp := l.idx } fit (by omega)
-      size fun out q => post out ⟨q.1, q.2.trans perm⟩
+    exact pass_loop lane p o n (nextWidth w) { l with idx := t, tmp := l.idx } fit (by omega)
+      size ordered fun out q sorted => post out ⟨q.1, q.2.trans perm⟩ sorted
   obtain ⟨out, good, ⟨k, run⟩, j, check⟩ :=
-    segment_loop p o n w 0 { l with tmp := #[] } fit pos lt len (by simp) next
+    segment_loop lane p o n w 0 { l with tmp := #[] } fit pos lt len (by simp)
+      (by simpa [SortLane.rel] using blocks) (fun _ _ sorted => by simpa using sorted) next
   refine ⟨out, good, ⟨k + 1, fun f => ?_⟩, j + passCost, fun f => ?_⟩
   · rw [← Nat.add_assoc, passLoop]
     simp only [opens5, decide_eq_false done]
@@ -5555,21 +5841,30 @@ decreasing_by exact Nat.sub_lt_sub_left lt (show w.toNat < (nextWidth w).toNat b
 
 def runSort (o : OtherOrders) (f : Nat) := opens o.strings (passLoop o f)
 
-theorem sort_indices (o : OtherOrders) (l : L) (fit : indexFits l.idx.size) :
-    SortedRun (reordered l) (fun f => runSort o f l diagnosticsKind)
-      (fun f => «sort$fuel» f l diagnosticsKind) := by
+theorem sort_lane (lane : SortLane) (o : OtherOrders) (l : L) (fit : indexFits l.idx.size) :
+    SortedRun (fun out => reordered l out ∧ out.idx.toList.Pairwise (lane.rel l)) (fun f => runSort o f l lane.kind)
+      (fun f => «sort$fuel» f l lane.kind) := by
   have len : l.idx.size.toUInt64.toNat = l.idx.size := by
     change l.idx.size % UInt64.size = _
     rw [Nat.mod_eq_of_lt]
     unfold indexFits wordBytes at fit
     have : 0 < UInt64.size := by decide
     omega
-  obtain ⟨out, post, ⟨k, run⟩, j, check⟩ := pass_loop (reordered l) o l.idx.size.toUInt64 1 l
-    (by rwa [len]) (by decide) len fun _ => id
-  refine ⟨out, post, ⟨k, fun f => run f⟩, j + sortCost, fun f => ?_⟩
+  obtain ⟨out, post, ⟨k, run⟩, j, check⟩ := pass_loop lane
+    (fun out => reordered l out ∧ out.idx.toList.Pairwise (lane.rel l)) o l.idx.size.toUInt64 1 l
+    (by rwa [len]) (by decide) len (single_chunks _ _) fun _ perm sorted => ⟨perm, sorted⟩
+  refine ⟨out, post, ⟨k, fun f => ?_⟩, j + sortCost, fun f => ?_⟩
+  · cases lane <;> exact run f
   rw [← Nat.add_assoc]
   simp only [«sort$fuel», «$block_sort_0$fuel», «$block_sort_2$fuel», «$block_sort_3$fuel»]
-  exact check f
+  cases lane <;> exact check f
+
+
+theorem sort_indices (o : OtherOrders) (l : L) (fit : indexFits l.idx.size) :
+    SortedRun (reordered l) (fun f => runSort o f l diagnosticsKind)
+      (fun f => «sort$fuel» f l diagnosticsKind) := by
+  obtain ⟨out, result, run⟩ := sort_lane .diagnostics o l fit
+  exact ⟨out, result.1, run⟩
 
 end
 
