@@ -10,15 +10,19 @@
 // `declined`, and the caller falls back to the enumerating verifier.
 use @vesper/ast::{
     Ast, ExprNode, FnNode, ParamNode, StmtNode, ArgNode, EffectsNode, AdtNode, VariantNode, PatNode,
-    FieldNode, EX_BLOCK, EX_CALL, EX_IF, EX_LITERAL, EX_NAME, EX_BINARY, EX_UNARY, EX_FIELD,
-    LIT_BOOL, LIT_INT, TYPE_PART_I_EXPR, TYPE_TUPLE, TYPE_NAMED, expr_at, list_at, list_len, lit_at,
-    none, pat_at, type_at, type_name
+    FieldNode, ItemNode, EX_BLOCK, EX_CALL, EX_IF, EX_LITERAL, EX_NAME, EX_BINARY, EX_UNARY,
+    EX_FIELD, LIT_BOOL, LIT_INT, TYPE_PART_I_EXPR, TYPE_TUPLE, TYPE_NAMED, expr_at, list_at,
+    list_len, lit_at, none, pat_at, type_at, type_name
 };
 use @vesper/ast::generators::{
     EX_ASSIGN, EX_RETURN, EX_INDEX, EX_STRUCT, INFERRED_TYPE, PAT_BIND, PAT_TUPLE, PAT_WILD,
     STMT_LET, EX_CLOSURE, EX_TRY
 };
 use @vesper/ast::{EX_TUPLE};
+use @vesper/check-collect::{word32};
+use @vesper/check-collect::codes::{I_FN};
+use @vesper/check-data::names::{PULSE_SCOPE};
+use self::pact_ast::{NO_BUILTINS};
 use @vesper/ast::lower::{fold_integer_suffix_kind};
 use @vesper/check-data::types::{TyPass};
 use @vesper-std/arena::{idx_from_raw};
@@ -117,7 +121,6 @@ const CELL_ARGS: u64 = 1;
 const ATOMIC_TYPE: Str = "Atomic";
 const ATOMIC_NEW: Str = "Atomic::new";
 const PARALLEL_FOR: Str = "parallel_for";
-const PULSE_SCOPE: Str = "Pulse::scope";
 const SCOPE_ARGS: u64 = 2;
 const PARALLEL_FOR_ARGS: u64 = 3;
 const PARALLEL_FOR_DATA: u64 = 0;
@@ -198,6 +201,10 @@ struct Prover {
     result_ty: u32,
     result_pred: Pred,
     posts: ChunkSeq[Post],
+    // Which functions are the injected builtins (flagged by node index): the
+    // prelude's `parallel_for` has a model, a program's own is an ordinary
+    // function whatever its name and generics.
+    builtins: ChunkSeq[bool],
     start: u32,
     end: u32
 }
@@ -2126,12 +2133,18 @@ fn call_value(
         return unknown();
     }
     let count = list_len(in a, e.c);
+    // A binding of the same name is what the call reaches, not the function.
+    if lookup(in fr.locals, callee.a) != fr.locals.len() {
+        return unknown();
+    }
     let mut target: Option[FnNode] = Option::None;
+    let mut at = 0u64;
     let mut matches = 0u64;
     for i in 0..a.fns.len() {
         if let Option::Some(f) = a.fns.at(i) {
             if f.name == callee.a {
                 target = Option::Some(f);
+                at = i;
                 matches = wrapping_add(matches, 1);
             }
         }
@@ -2143,6 +2156,8 @@ fn call_value(
     let f = match target {
         Option::Some(v) => v,
         Option::None => {
+            // The worker prelude is parsed apart from the program, so a
+            // `parallel_for` that no function of the module declares is it.
             if named(in a, callee.a, in PARALLEL_FOR) {
                 return worker_call(in a, inout p, inout fr, in entry, e, depth);
             }
@@ -2152,8 +2167,9 @@ fn call_value(
             return builtin_call(in a, inout p, inout fr, in entry, e, callee, want, depth);
         },
     };
-    // The prelude's generic `parallel_for`; a program's own is an ordinary call.
-    if list_len(in a, f.generics) != 0 && named(in a, callee.a, in PARALLEL_FOR) {
+    // The prelude's `parallel_for` has a model. A program's own function of
+    // that name, generic or not, is an ordinary call.
+    if builtin_fn(in p, at) && named(in a, callee.a, in PARALLEL_FOR) {
         return worker_call(in a, inout p, inout fr, in entry, e, depth);
     }
     if list_len(in a, f.generics) != 0
@@ -2267,10 +2283,19 @@ fn call_value(
         }
         let index = lookup(in fr.locals, root);
         if let Option::Some(holder) = fr.locals.try_get(index) {
-            if has_cell(in p, holder.val, 0) {
-                let renewed = contend(inout p, holder.val, 0);
-                let stored = Local { name: holder.name, val: renewed };
-                if renewed.kind == V_UNKNOWN || !fr.locals.try_set(index, stored) {
+            // Only the passed subplace is reachable from the callee.
+            let reached = project(in p, holder.val, in steps);
+            if reached.kind == V_UNKNOWN {
+                return unknown();
+            }
+            if has_cell(in p, reached, 0) {
+                let renewed = contend(inout p, reached, 0);
+                let whole = update(inout p, holder.val, in steps, 0, renewed);
+                let stored = Local { name: holder.name, val: whole };
+                if renewed.kind == V_UNKNOWN
+                    || whole.kind == V_UNKNOWN
+                    || !fr.locals.try_set(index, stored)
+                {
                     return unknown();
                 }
             }
@@ -2875,7 +2900,7 @@ fn relevant(in a: Ast, f: FnNode) -> bool {
     false
 }
 
-fn verify_function(in a: Ast, f: FnNode) -> Decision {
+fn verify_function(in a: Ast, f: FnNode, builtin_from: u64, user_end: u64) -> Decision {
     let unsupported = Decision::ContractUnsupported;
     if f.body == none() || list_len(in a, f.generics) != 0 || !effect_free(in a, f) {
         return unsupported;
@@ -2913,6 +2938,7 @@ fn verify_function(in a: Ast, f: FnNode) -> Decision {
         result_ty: f.result,
         result_pred: no_pred,
         posts: ChunkSeq::new[Post](),
+        builtins: builtin_flags(in a, builtin_from, user_end),
         start: f.start,
         end: f.end
     };
@@ -3022,9 +3048,40 @@ fn encode_ok(in a: Ast, inout p: Prover, in pred: Pred, v: Val, in entry: ChunkS
     }
 }
 
+// The functions the checker injected, flagged by node index: those among the
+// module's builtin items (`builtin_from` is the first one's item index, or
+// NO_BUILTINS) and those whose span lies past the program's own text, as a
+// prelude parsed apart from it is placed. A program's own function is never
+// one of them, whatever its name and generics.
+fn builtin_flags(in a: Ast, builtin_from: u64, user_end: u64) -> ChunkSeq[bool] {
+    let mut flags = ChunkSeq::new[bool]();
+    for i in 0..a.fns.len() {
+        let injected = match a.fns.at(i) {
+            Option::Some(f) => widen_u64(f.start) >= user_end,
+            Option::None => false,
+        };
+        flags.push(injected);
+    }
+    if builtin_from == NO_BUILTINS {
+        return flags;
+    }
+    for i in builtin_from..a.m_items.len() {
+        let id = word32(in a.m_items, i);
+        let it = a.items.get_or(idx_from_raw[ItemNode](id), ItemNode { kind: 0, node: none() });
+        if it.kind == I_FN {
+            let _ = flags.try_set(widen_u64(it.node), true);
+        }
+    }
+    flags
+}
+
+fn builtin_fn(in p: Prover, index: u64) -> bool {
+    p.builtins.try_get(index).unwrap_or(false)
+}
+
 // Every function Rust would verify is proved symbolically, or the answer is
 // `ContractUnsupported` and the enumerating verifier gets its turn.
-pub fn prove_module(in a: Ast) -> Decision {
+pub fn prove_module(in a: Ast, builtin_from: u64, user_end: u64) -> Decision {
     // Destinations keep their own bookkeeping in the enumerating verifier,
     // and so do functions that are used as values: only a direct call is
     // checked against a contract.
@@ -3044,7 +3101,7 @@ pub fn prove_module(in a: Ast) -> Decision {
         if !relevant(in a, f) {
             continue;
         }
-        match verify_function(in a, f) {
+        match verify_function(in a, f, builtin_from, user_end) {
             Decision::ContractVerified => {
                 stepped = wrapping_add(stepped, 1);
             },
