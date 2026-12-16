@@ -10991,22 +10991,30 @@ abbrev appendSysExitCost : Nat := 2
 abbrev appendSysEntryCost : Nat := 2
 
 def SystemPrefix (b : L) (initial : Array SEdge) (pos i : UInt64) (es : Array SEdge) :=
-  ∀ e, e ∈ es.toList ↔ e ∈ initial.toList ∨ systemRange b pos i e
+  es.size ≤ initial.size + i.toNat ∧ ∀ e, e ∈ es.toList ↔ e ∈ initial.toList ∨ systemRange b pos i e
 
 variable {b : L} {initial es : Array SEdge} {pos i n : UInt64}
 
 theorem system_skip (current : SystemPrefix b initial pos i es) (lt : i < n)
     (invalid : ¬((sys b (add pos i)).ok = true ∧ acceptedSystemName b (sys b (add pos i)).name)) :
     SystemPrefix b initial pos (i + 1) es := by
+  refine ⟨?_, ?_⟩
+  · have size := current.1
+    rw [successor lt]
+    omega
   intro e
-  rw [system_range_step lt, current e]
+  rw [system_range_step lt, current.2 e]
   simp only [systemItem, ← and_assoc, invalid, false_and, or_false]
 
 theorem system_push (current : SystemPrefix b initial pos i es) (lt : i < n)
     (ok : (sys b (add pos i)).ok = true) (valid : acceptedSystemName b (sys b (add pos i)).name) :
     SystemPrefix b initial pos (i + 1) (es.push (nativeRequest b (sys b (add pos i)))) := by
+  refine ⟨?_, ?_⟩
+  · have size := current.1
+    rw [Array.size_push, successor lt]
+    omega
   intro e
-  rw [system_range_step lt, Array.toList_push, List.mem_append, current e, List.mem_singleton]
+  rw [system_range_step lt, Array.toList_push, List.mem_append, current.2 e, List.mem_singleton]
   simp only [systemItem, ok, valid, true_and, or_assoc, eq_comm]
 
 theorem system_read (b : L) (marks bits : Array Bool) (es : Array SEdge) (j : UInt64) :
@@ -11128,6 +11136,13 @@ structure EffectInputs (b : L) (p : UInt64) (m : Man) : Prop where
   deps : ∀ i, i < m.feat_n → ValidSpan b (featureDeps (featureAt b m i))
   caps : ∀ i, i < m.feat_n → CapabilitySpan b p (featInterval true (featureAt b m i))
 
+def systemBudget (b : L) (m : Man) (i : UInt64) :=
+  ((List.range' 0 i.toNat).map (fun j => (featureAt b m j.toUInt64).sys_n.toNat)).sum
+
+theorem system_budget_next {i : UInt64} (b : L) (m : Man) (lt : i < m.feat_n) :
+    systemBudget b m (i + 1) = systemBudget b m i + (featureAt b m i).sys_n.toNat := by
+  simp [systemBudget, successor lt, List.range'_1_concat]
+
 structure Effects (b : L) (p : UInt64) (m : Man) (i : UInt64) (v : L) : Prop where
   frame : v = { b with rrow := v.rrow, marks := v.marks, se := v.se }
   size : v.rrow.size = b.rrow.size
@@ -11136,16 +11151,17 @@ structure Effects (b : L) (p : UInt64) (m : Man) (i : UInt64) (v : L) : Prop whe
     (rowBit v.rrow b.nc q j = true ↔ rowBit b.rrow b.nc q j = true ∨
       p = q ∧ chosenBy b p m (requestsCap b) i (sw b.clist j))
   systems : ∀ e, e ∈ v.se.toList ↔ chosenBy b p m (requestsSystem b) i e
+  budget : v.se.size ≤ systemBudget b m i
 
 variable {b v : L} {p i : UInt64} {m : Man}
 
 theorem effects_empty (b : L) (p : UInt64) (m : Man) :
     Effects b p m 0 { b with se := #[] } :=
-  ⟨rfl, rfl, ⟨rfl, by simp [chosenBy]⟩, by simp [chosenBy], by simp [chosenBy]⟩
+  ⟨rfl, rfl, ⟨rfl, by simp [chosenBy]⟩, by simp [chosenBy], by simp [chosenBy], Nat.zero_le _⟩
 
 theorem effects_skip (current : Effects b p m i v) (lt : i < m.feat_n)
     (off : ¬activeFeature b p (featureAt b m i)) : Effects b p m (i + 1) v := by
-  refine ⟨current.frame, current.size, ⟨current.deps.1, ?_⟩, ?_, ?_⟩
+  refine ⟨current.frame, current.size, ⟨current.deps.1, ?_⟩, ?_, ?_, ?_⟩
   · intro d
     simp only [chosen_next b p m _ lt, off, false_and, or_false]
     exact current.deps.2 d
@@ -11156,6 +11172,8 @@ theorem effects_skip (current : Effects b p m i v) (lt : i < m.feat_n)
     simp only [chosen_next b p m _ lt, off, false_and, or_false]
     exact current.systems e
 
+  · rw [system_budget_next b m lt]
+    exact Nat.le_trans current.budget (Nat.le_add_right _ _)
 end
 
 section
@@ -11197,7 +11215,7 @@ theorem effects_add (ok : EffectInputs b p m)
   obtain ⟨out, capResult, capRun⟩ := require_row ready
   obtain ⟨native, systemResult, systemRun⟩ :=
     system_append b marked out es f.sys_at f.sys_n
-  refine ⟨marked, out, native, ⟨rfl, capResult.size.trans current.size, ⟨depResult.1, ?_⟩, ?_, ?_⟩,
+  refine ⟨marked, out, native, ⟨rfl, capResult.size.trans current.size, ⟨depResult.1, ?_⟩, ?_, ?_, ?_⟩,
     depRun, capRun, systemRun⟩
   · intro d
     simp only [chosen_next b p m _ lt, on, true_and, ← or_assoc]
@@ -11212,13 +11230,15 @@ theorem effects_add (ok : EffectInputs b p m)
     simp only [chosen_next b p m _ lt, on, true_and, and_or_left, ← or_assoc]
     exact h
   · intro e
-    have h := systemResult e
+    have h := systemResult.2 e
     have recd := current.systems e
     change e ∈ es.toList ↔ _ at recd
     rw [recd] at h
     simp only [chosen_next b p m _ lt, on, true_and]
     exact h
 
+  · rw [system_budget_next b m lt]
+    exact Nat.le_trans systemResult.1 (Nat.add_le_add_right current.budget _)
 end
 
 section
@@ -14303,6 +14323,1022 @@ theorem visit_save (l : L) (p : UInt64) (s : NodeSpans) :
       (fun f => «$block_visit_32$fuel» f s.edges s.systemAt s.systems s.edgeAt l p)
       ((), saveSpans l p s) := by
   refine ⟨⟨0, fun _ => ?_⟩, 1, fun _ => ?_⟩ <;> simp only [saveSpans, first_cell] <;> rfl
+
+end
+
+end
+
+section
+
+
+section
+
+abbrev DistinctCode :=
+  Nat → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → L → UInt64 → Unit × L
+
+def sortNative (o : OtherOrders) (next : DistinctCode) (f : Nat) := openvisit15 (runSort o f) (next f)
+
+def nativeIndexLoop (o : OtherOrders) (next : DistinctCode) :
+    Nat → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → L → UInt64 → Unit × L
+  | 0 => fun _ _ _ _ _ _ _ => default
+  | f + 1 => openvisit13 (nativeIndexLoop o next f) (sortNative o next f)
+
+def nativeCode (o : OtherOrders) (next : DistinctCode) (f : Nat) := openvisit7 (nativeIndexLoop o next f)
+
+def DistinctRun (next : DistinctCode) (p name start edges : UInt64) (l out : L) :=
+  Both (fun f => next f 0 l.idx.size.toUInt64 edges l.eb.size.toUInt64 0 Vesper.none name start l p)
+    (fun f => «$block_visit_17$fuel» f 0 l.idx.size.toUInt64 edges l.eb.size.toUInt64 0 Vesper.none
+      name start l p) ((), out)
+
+def NativeIndexRun (o : OtherOrders) (next : DistinctCode) (p name start edges i n : UInt64)
+    (l out : L) :=
+  Both (fun f => nativeIndexLoop o next f i n edges name start l p)
+    (fun f => «$block_visit_13$fuel» f i n edges name start l p) ((), out)
+
+structure NativeSorted (l v : L) : Prop where
+  frame : scratchView v = scratchView l
+  indices : v.idx.toList.Perm (positions 0 l.se.size.toUInt64)
+  size : v.idx.size = l.se.size
+  order : v.idx.toList.Pairwise (fun i j => nativeLe (sedge l.se i) (sedge l.se j))
+
+variable {l : L}
+
+abbrev nativeBuildCost : Nat := 3
+abbrev nativeCallCost : Nat := 2
+
+theorem build_native_indices (o : OtherOrders) (p name start edges : UInt64)
+    (i n : UInt64) (l : L) (le : i.toNat ≤ n.toNat)
+    (len : n.toNat = l.se.size) (built : l.idx.toList = positions 0 i) (fit : indexFits l.se.size) :
+    ∃ v, NativeSorted l v ∧ ∀ next out, DistinctRun next p name start edges v out →
+      NativeIndexRun o next p name start edges i n l out := by
+  by_cases lt : i < n
+  · have before : i.toNat < n.toNat := lt
+    have step := successor lt
+    let more := { l with idx := l.idx.push i }
+    have pushed : more.idx.toList = positions 0 (i + 1) := by
+      simp [more, built, positions, step, List.range'_1_concat]
+    obtain ⟨v, result, run⟩ := build_native_indices o p name start edges (i + 1) n more
+      (by omega) len pushed fit
+    refine ⟨v, ⟨result.frame, result.indices, result.size, result.order⟩, fun next out rest => ?_⟩
+    obtain ⟨⟨a, ra⟩, b, cb⟩ := run next out rest
+    refine ⟨⟨a + 1, fun f => ?_⟩, b + nativeBuildCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, nativeIndexLoop]
+      simp only [openvisit13, decide_eq_true lt]
+      exact ra f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_visit_13$fuel», «$block_visit_14$fuel», «$block_visit_16$fuel»,
+        decide_eq_true lt]
+      exact cb f
+  · have stop := UInt64.toNat_inj.mp (Nat.le_antisymm le (Nat.le_of_not_lt lt))
+    subst i
+    have size : l.idx.size = l.se.size := by
+      simpa [positions, len] using congrArg List.length built
+    obtain ⟨v, ⟨⟨frame, perm⟩, sorted⟩, run⟩ := sort_lane .native o l (by rwa [size])
+    have count : l.se.size.toUInt64 = n := by rw [← len]; simp
+    refine ⟨v, ⟨frame, by rwa [count, ← built], ?_, sorted⟩, fun next out rest => ?_⟩
+    · simpa [size] using perm.length_eq
+    obtain ⟨a, ra, ca⟩ := run.bound
+    obtain ⟨b, rb, cb⟩ := Both.bound rest
+    let k := a + b
+    refine ⟨⟨k + 1, fun f => ?_⟩, k + nativeCallCost, fun f => ?_⟩
+    · have x := ra (f + k) (by unfold k; omega)
+      rw [← Nat.add_assoc, nativeIndexLoop]
+      simp only [SortLane.kind, nativeEdgesKind] at x
+      simp only [openvisit13, sortNative, openvisit15, decide_eq_false lt, x]
+      exact rb (f + k) (by unfold k; omega)
+    · have x := ca (f + k) (by unfold k; omega)
+      rw [← Nat.add_assoc]
+      simp only [SortLane.kind, nativeEdgesKind] at x
+      simp only [«$block_visit_13$fuel», «$block_visit_15$fuel», decide_eq_false lt,
+        x, Bind.bind, Option.bind]
+      exact cb (f + k) (by unfold k; omega)
+termination_by n.toNat - i.toNat
+decreasing_by omega
+
+end
+
+end
+
+section
+
+
+section
+
+def nativeList (l : L) := l.idx.toList.map (sedge l.se)
+
+theorem sedge_read (s : Array SEdge) (i : UInt64) (lt : i.toNat < s.size) :
+    sedge s i = s[i.toNat] := by
+  simp [sedge, Array.getElem?_eq_getElem lt]
+
+theorem native_positions (s : Array SEdge) (len : s.size < UInt64.size) :
+    (positions 0 s.size.toUInt64).map (sedge s) = s.toList := by
+  have bound : s.size.toUInt64.toNat = s.size := Nat.mod_eq_of_lt len
+  apply List.ext_getElem (by simp [positions, bound])
+  intro j _ h
+  rw [Array.length_toList] at h
+  have exactJ : j.toUInt64.toNat = j := Nat.mod_eq_of_lt (Nat.lt_trans h len)
+  simp only [positions, List.getElem_map, List.getElem_range', Nat.one_mul, UInt64.toNat_zero, Nat.zero_add]
+  rw [sedge_read _ _ (by rwa [exactJ])]
+  simp only [exactJ, Array.getElem_toList]
+
+theorem native_contents {l v : L} (ordered : NativeSorted l v) (len : l.se.size < UInt64.size) :
+    (nativeList v).Perm l.se.toList ∧ (nativeList v).Pairwise nativeLe := by
+  have same := congrArg L.se ordered.frame
+  change v.se = l.se at same
+  rw [nativeList, same]
+  refine ⟨?_, List.pairwise_map.mpr ordered.order⟩
+  have perm := ordered.indices.map (sedge l.se)
+  rw [native_positions l.se len] at perm
+  exact perm
+
+theorem visit_native_order (o : OtherOrders) (l : L) (p name start : UInt64)
+    (fit : indexFits l.se.size) :
+    ∃ v, NativeSorted l v ∧ (nativeList v).Perm l.se.toList ∧ (nativeList v).Pairwise nativeLe ∧
+      ∀ next out, DistinctRun next p name start (l.ea.size.toUInt64 - start) v out →
+        NativeRun (nativeCode o next) p name start l out := by
+  have limit : l.se.size < UInt64.size := by
+    unfold indexFits wordBytes at fit
+    have : 0 < UInt64.size := by decide
+    omega
+  have len : l.se.size.toUInt64.toNat = l.se.size := Nat.mod_eq_of_lt limit
+  obtain ⟨v, result, run⟩ := build_native_indices o p name start (l.ea.size.toUInt64 - start)
+    0 l.se.size.toUInt64 { l with idx := #[] } (Nat.zero_le _) len (by simp [positions]) fit
+  have ordered : NativeSorted l v := ⟨result.frame, result.indices, result.size, result.order⟩
+  obtain ⟨perm, pair⟩ := native_contents ordered limit
+  refine ⟨v, ordered, perm, pair, fun next out rest => ?_⟩
+  obtain ⟨⟨k, exec⟩, j, check⟩ := run next out rest
+  refine ⟨⟨k, fun f => exec f⟩, j + 1, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  exact check f
+
+end
+
+end
+
+section
+
+
+section
+
+def nativeKey (e : SEdge) := (e.name, e.text)
+
+def repeatsNative (prior : Option SEdge) (e : SEdge) : Bool :=
+  match prior with
+  | .none => false
+  | .some prev => prev.name == e.name && prev.text == e.text
+
+def distinctNative (prior : Option SEdge) : List SEdge → List SEdge
+  | [] => []
+  | e :: es =>
+    if repeatsNative prior e then distinctNative prior es
+    else e :: distinctNative (some e) es
+
+theorem native_sublist (prior : Option SEdge) (es : List SEdge) :
+    (distinctNative prior es).Sublist es := by
+  induction es generalizing prior with
+  | nil => exact .slnil
+  | cons x xs ih =>
+    rw [distinctNative]
+    split
+    · exact .cons x (ih _)
+    · exact .cons_cons x (ih _)
+
+theorem native_keys (prior : Option SEdge) (es : List SEdge) (key : UInt64 × UInt64) :
+    (prior.map nativeKey = some key ∨ key ∈ (distinctNative prior es).map nativeKey) ↔
+      prior.map nativeKey = some key ∨ key ∈ es.map nativeKey := by
+  induction es generalizing prior with
+  | nil => rfl
+  | cons x xs ih =>
+    rw [distinctNative, List.map_cons, List.mem_cons]
+    split
+    · rename_i dup
+      rw [ih]
+      have same : prior.map nativeKey = some (nativeKey x) := by
+        cases prior with
+        | none => contradiction
+        | some prev =>
+          simp [repeatsNative] at dup
+          simp [nativeKey, dup.1, dup.2]
+      rw [same]
+      simp [eq_comm]
+    · have tail := ih (some x)
+      simp only [Option.map_some, Option.some.injEq] at tail
+      rw [List.map_cons, List.mem_cons, eq_comm (a := key), tail]
+
+end
+
+end
+
+section
+
+
+section
+
+theorem passed_native_key {x y z : SEdge} (xy : nativeLe x y) (neq : nativeKey x ≠ nativeKey y)
+    (yz : nativeLe y z) : nativeKey x ≠ nativeKey z := by
+  simp only [nativeLe, nativeKey, ne_eq, Prod.mk.injEq, ← UInt64.toNat_inj] at *
+  omega
+
+theorem native_unique (prior : Option SEdge) (es : List SEdge) (sorted : es.Pairwise nativeLe)
+    (lower : ∀ x, prior = some x → ∀ y, y ∈ es → nativeLe x y) :
+    ((distinctNative prior es).map nativeKey).Nodup ∧
+    ∀ x, prior = some x → nativeKey x ∉ (distinctNative prior es).map nativeKey := by
+  induction es generalizing prior with
+  | nil => simp [distinctNative]
+  | cons y ys ih =>
+    obtain ⟨first, tail⟩ := List.pairwise_cons.mp sorted
+    rw [distinctNative]
+    split
+    · exact ih prior tail (fun x eq z hz => lower x eq z (List.mem_cons_of_mem _ hz))
+    · rename_i fresh
+      have next := ih (some y) tail (by
+        intro x eq
+        cases eq
+        exact first)
+      rw [List.map_cons, List.nodup_cons]
+      refine ⟨⟨next.2 y rfl, next.1⟩, fun x eq => ?_⟩
+      subst prior
+      have ne : nativeKey x ≠ nativeKey y := by
+        simpa [repeatsNative, nativeKey] using fresh
+      intro hit
+      rcases List.mem_cons.mp hit with bad | member
+      · exact ne bad
+      obtain ⟨z, retained, same⟩ := List.mem_map.mp member
+      have after := first z ((native_sublist _ _).subset retained)
+      exact passed_native_key (lower _ rfl _ (List.mem_cons_self ..)) ne after same.symm
+
+end
+
+end
+
+section
+
+
+section
+
+abbrev NativeCheckCode :=
+  Nat → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → L → UInt64 → Unit × L
+
+def distinctLoop (next : NativeCheckCode) : DistinctCode
+  | 0 => fun _ _ _ _ _ _ _ _ _ _ => default
+  | f + 1 => openvisit17 (distinctLoop next f) (next f)
+
+def NativeCheckRun (next : NativeCheckCode) (p name start edges base count : UInt64) (l out : L) :=
+  Both (fun f => next f 0 count edges base count name start l p)
+    (fun f => «$block_visit_30$fuel» f 0 count edges base count name start l p) ((), out)
+
+def DistinctLoopRun (next : NativeCheckCode) (p name start edges base i n count last : UInt64) (l out : L) :=
+  Both (fun f => distinctLoop next f i n edges base count last name start l p)
+    (fun f => «$block_visit_17$fuel» f i n edges base count last name start l p) ((), out)
+
+def previousEdge (l : L) (last : UInt64) : Option SEdge :=
+  if last = Vesper.none then .none else some (sedge l.se last)
+
+def indexedEdge (l : L) (i : UInt64) := sedge l.se (sw l.idx i)
+
+def appendNative (l : L) (e : SEdge) :=
+  { l with eb := ((l.eb.push e.name).push e.text).push e.req }
+
+def nativeWords (es : List SEdge) :=
+  es.flatMap (fun e => [e.name, e.text, e.req])
+
+abbrev distinctLastCost : Nat := 9
+abbrev distinctFirstCost : Nat := 7
+abbrev distinctStopCost : Nat := 2
+
+variable {next : NativeCheckCode} {p name start edges base i n count last : UInt64} {l out : L}
+
+theorem distinct_skip (lt : i < n) (dup : repeatsNative (previousEdge l last) (indexedEdge l i) = true)
+    (rest : DistinctLoopRun next p name start edges base (i + 1) n count last l out) :
+    DistinctLoopRun next p name start edges base i n count last l out := by
+  have existsLast : last ≠ Vesper.none := by
+    intro missing
+    simp [previousEdge, missing, repeatsNative] at dup
+  simp [previousEdge, existsLast, repeatsNative, indexedEdge] at dup
+  have present : (last != Vesper.none) = true := by simp [existsLast]
+  obtain ⟨⟨k, run⟩, j, check⟩ := rest
+  refine ⟨⟨k + 1, fun f => ?_⟩, j + distinctLastCost, fun f => ?_⟩
+  · rw [← Nat.add_assoc, distinctLoop]
+    simp only [openvisit17, decide_eq_true lt, present, dup.1, dup.2, beq_self_eq_true]
+    exact run f
+  · rw [← Nat.add_assoc]
+    simp only [«$block_visit_17$fuel», «$block_visit_18$fuel», «$block_visit_20$fuel»,
+      «$block_visit_23$fuel», «$block_visit_25$fuel», «$block_visit_22$fuel», «$block_visit_27$fuel»,
+      «$block_visit_28$fuel», «$block_visit_29$fuel», decide_eq_true lt, present, dup.1, dup.2, beq_self_eq_true]
+    exact check f
+
+theorem distinct_take (lt : i < n) (fresh : ¬repeatsNative (previousEdge l last) (indexedEdge l i) = true)
+    (rest : DistinctLoopRun next p name start edges base (i + 1) n (inc count) (sw l.idx i)
+      (appendNative l (indexedEdge l i)) out) :
+    DistinctLoopRun next p name start edges base i n count last l out := by
+  obtain ⟨⟨k, run⟩, j, check⟩ := rest
+  by_cases missing : last = Vesper.none
+  · subst last
+    refine ⟨⟨k + 1, fun f => ?_⟩, j + distinctFirstCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, distinctLoop]
+      simp only [openvisit17, decide_eq_true lt]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_visit_17$fuel», «$block_visit_18$fuel», «$block_visit_21$fuel»,
+        «$block_visit_22$fuel», «$block_visit_26$fuel», «$block_visit_28$fuel», «$block_visit_29$fuel»,
+        decide_eq_true lt]
+      exact check f
+  have present : (last != Vesper.none) = true := by simp [missing]
+  simp [previousEdge, missing, repeatsNative, indexedEdge] at fresh
+  by_cases same : (sedge l.se last).name = (sedge l.se (sw l.idx i)).name
+  · have diff : ((sedge l.se last).text == (sedge l.se (sw l.idx i)).text) = false := by
+      simp [fresh same]
+    refine ⟨⟨k + 1, fun f => ?_⟩, j + distinctLastCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, distinctLoop]
+      simp only [openvisit17, decide_eq_true lt, present, same, beq_self_eq_true, diff]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_visit_17$fuel», «$block_visit_18$fuel», «$block_visit_20$fuel»,
+        «$block_visit_23$fuel», «$block_visit_25$fuel», «$block_visit_22$fuel», «$block_visit_26$fuel»,
+        «$block_visit_28$fuel», «$block_visit_29$fuel», decide_eq_true lt, present, same, beq_self_eq_true, diff]
+      exact check f
+  · have diff : ((sedge l.se last).name == (sedge l.se (sw l.idx i)).name) = false := by simp [same]
+    refine ⟨⟨k + 1, fun f => ?_⟩, j + distinctLastCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, distinctLoop]
+      simp only [openvisit17, decide_eq_true lt, present, diff]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_visit_17$fuel», «$block_visit_18$fuel», «$block_visit_20$fuel»,
+        «$block_visit_24$fuel», «$block_visit_25$fuel», «$block_visit_22$fuel», «$block_visit_26$fuel»,
+        «$block_visit_28$fuel», «$block_visit_29$fuel», decide_eq_true lt, present, diff]
+      exact check f
+
+end
+
+end
+
+section
+
+
+section
+
+def remainingNative (l : L) (i : UInt64) := (l.idx.toList.drop i.toNat).map (sedge l.se)
+def selectedNative (l : L) (i last : UInt64) := distinctNative (previousEdge l last) (remainingNative l i)
+
+def NativeIndices (l : L) (n : UInt64) :=
+  n.toNat = l.idx.size ∧ ∀ i, i < n → sw l.idx i ≠ Vesper.none
+
+theorem valid_native_indices {l v : L} (ordered : NativeSorted l v) (limit : l.se.size < UInt64.size) :
+    NativeIndices v v.idx.size.toUInt64 := by
+  have len : v.idx.size < UInt64.size := by rwa [ordered.size]
+  have exactLen : v.idx.size.toUInt64.toNat = v.idx.size := Nat.mod_eq_of_lt len
+  refine ⟨exactLen, fun i lt => ?_⟩
+  have inside : i.toNat < v.idx.size := by rw [← exactLen]; exact lt
+  have member : sw v.idx i ∈ v.idx.toList := by
+    rw [word_read, Array.getElem?_eq_getElem inside]
+    exact List.getElem_mem (l := v.idx.toList) (n := i.toNat) (by simp [inside])
+  have hit := ordered.indices.mem_iff.mp member
+  simp [positions, show l.se.size.toUInt64.toNat = l.se.size from Nat.mod_eq_of_lt limit] at hit
+  obtain ⟨j, inBounds, eq⟩ := hit
+  intro absent
+  have top : Vesper.none.toNat + 1 = UInt64.size := rfl
+  have bound : j.toUInt64.toNat = j := Nat.mod_eq_of_lt (Nat.lt_trans inBounds limit)
+  change j.toUInt64 = sw v.idx i at eq
+  rw [eq, absent] at bound
+  omega
+
+theorem remaining_native_step {l : L} {i n : UInt64} (valid : NativeIndices l n) (lt : i < n) :
+    remainingNative l i = indexedEdge l i :: remainingNative l (i + 1) := by
+  have fit : i.toNat < l.idx.size := by rw [← valid.1]; exact lt
+  rw [remainingNative, remainingNative, successor lt,
+    List.drop_eq_getElem_cons (by simp [fit]), List.map_cons, indexedEdge, word_read,
+    Array.getElem?_eq_getElem fit]
+  rfl
+
+theorem selected_take {l : L} {i n last : UInt64} (valid : NativeIndices l n) (lt : i < n)
+    (fresh : ¬repeatsNative (previousEdge l last) (indexedEdge l i) = true) :
+    selectedNative l i last = indexedEdge l i ::
+      selectedNative (appendNative l (indexedEdge l i)) (i + 1) (sw l.idx i) := by
+  rw [selectedNative, remaining_native_step valid lt, distinctNative, ite_eq_right fresh, selectedNative,
+    previousEdge, ite_eq_right (valid.2 i lt)]
+  rfl
+
+theorem selected_skip {l : L} {i n last : UInt64} (valid : NativeIndices l n) (lt : i < n)
+    (dup : repeatsNative (previousEdge l last) (indexedEdge l i) = true) :
+    selectedNative l i last = selectedNative l (i + 1) last := by
+  rw [selectedNative, remaining_native_step valid lt, distinctNative, ite_eq_left dup]
+  rfl
+
+end
+
+end
+
+section
+
+
+section
+
+structure NativeAppend (l : L) (count : UInt64) (selected : List SEdge) (v : L) (total : UInt64) : Prop where
+  frame : v = { l with eb := v.eb }
+  words : v.eb.toList = l.eb.toList ++ nativeWords selected
+  size : total.toNat = count.toNat + selected.length
+
+theorem distinct_loop (p name start edges base i n count last : UInt64) (l : L)
+    (valid : NativeIndices l n) (le : i.toNat ≤ n.toNat) (kept : count.toNat ≤ i.toNat) :
+    ∃ v total, NativeAppend l count (selectedNative l i last) v total ∧
+      ∀ next out, NativeCheckRun next p name start edges base total v out →
+        DistinctLoopRun next p name start edges base i n count last l out := by
+  by_cases lt : i < n
+  · have before : i.toNat < n.toNat := lt
+    have step := successor lt
+    by_cases dup : repeatsNative (previousEdge l last) (indexedEdge l i) = true
+    · obtain ⟨v, total, app, run⟩ := distinct_loop p name start edges base (i + 1) n count last l
+        valid (by omega) (by omega)
+      rw [selected_skip valid lt dup]
+      exact ⟨v, total, app, fun next out rest => distinct_skip lt dup (run next out rest)⟩
+    · have incCount : (inc count).toNat = count.toNat + 1 :=
+        successor (show count < n from Nat.lt_of_le_of_lt kept before)
+      obtain ⟨v, total, app, run⟩ := distinct_loop p name start edges base (i + 1) n (inc count)
+        (sw l.idx i) (appendNative l (indexedEdge l i)) valid (by omega) (by omega)
+      rw [selected_take valid lt dup]
+      refine ⟨v, total, ⟨app.frame, ?_, ?_⟩, fun next out rest => distinct_take lt dup (run next out rest)⟩
+      · rw [app.words]
+        simp [appendNative, nativeWords]
+      · rw [app.size, incCount, List.length_cons]
+        omega
+  · have stop := UInt64.toNat_inj.mp (Nat.le_antisymm le (Nat.le_of_not_lt lt))
+    subst i
+    have empty : selectedNative l n last = [] := by
+      rw [selectedNative, remainingNative, valid.1, List.drop_eq_nil_of_le (by simp)]
+      rfl
+    rw [empty]
+    refine ⟨l, count, ⟨rfl, by simp [nativeWords], rfl⟩, fun next out rest => ?_⟩
+    obtain ⟨⟨k, run⟩, j, check⟩ := rest
+    refine ⟨⟨k + 1, fun f => ?_⟩, j + distinctStopCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, distinctLoop]
+      simp only [openvisit17, decide_eq_false lt]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_visit_17$fuel», «$block_visit_19$fuel», decide_eq_false lt]
+      exact check f
+termination_by n.toNat - i.toNat
+decreasing_by all_goals omega
+
+end
+
+end
+
+section
+
+
+section
+
+structure NativeEdges (l : L) (es : List SEdge) : Prop where
+  input : ∀ e, e ∈ es → e ∈ l.se.toList
+  keys : ∀ key, key ∈ es.map nativeKey ↔ key ∈ l.se.toList.map nativeKey
+  unique : (es.map nativeKey).Nodup
+  sorted : es.Pairwise nativeLe
+
+theorem selected_native {l v : L} (perm : (nativeList v).Perm l.se.toList)
+    (sorted : (nativeList v).Pairwise nativeLe) :
+    NativeEdges l (selectedNative v 0 Vesper.none) := by
+  have eq : selectedNative v 0 Vesper.none = distinctNative .none (nativeList v) := by
+    simp [selectedNative, remainingNative, previousEdge, nativeList]
+  rw [eq]
+  have sub := native_sublist .none (nativeList v)
+  refine ⟨fun e mem => perm.mem_iff.mp (sub.subset mem), fun key => ?_,
+    (native_unique .none _ sorted (by simp)).1, sorted.sublist sub⟩
+  rw [← (perm.map nativeKey).mem_iff]
+  simpa using native_keys .none (nativeList v) key
+
+theorem visit_native_edges (o : OtherOrders) (l : L) (p name start : UInt64)
+    (allocated : allocatedIndices l.se.size) :
+    ∃ v es w total, NativeSorted l v ∧ NativeEdges l es ∧ NativeAppend v 0 es w total ∧
+      ∀ next out, NativeCheckRun next p name start (l.ea.size.toUInt64 - start)
+        v.eb.size.toUInt64 total w out →
+        NativeRun (nativeCode o (distinctLoop next)) p name start l out := by
+  have fit := allocated_index_fits _ allocated
+  have limit : l.se.size < UInt64.size := by
+    unfold indexFits wordBytes at fit
+    have : 0 < UInt64.size := by decide
+    omega
+  obtain ⟨v, ordered, perm, sorted, run⟩ := visit_native_order o l p name start fit
+  obtain ⟨w, total, app, proceed⟩ := distinct_loop p name start (l.ea.size.toUInt64 - start)
+    v.eb.size.toUInt64 0 v.idx.size.toUInt64 0 Vesper.none v
+    (valid_native_indices ordered limit) (Nat.zero_le _) (Nat.zero_le _)
+  exact ⟨v, _, w, total, ordered, selected_native perm sorted, app,
+    fun next out rest => run (distinctLoop next) out (proceed next out rest)⟩
+
+end
+
+end
+
+section
+
+
+section
+
+def systemEdgeAt (l : L) (base i : UInt64) : SEdge :=
+  let index := add base (mul i nativeStride)
+  ⟨sw l.eb index, sw l.eb (inc index), sw l.eb (add index nativeReq)⟩
+
+structure PackedNative (l : L) (base i count : UInt64) (es : List SEdge) : Prop where
+  remaining : i.toNat + es.length = count.toNat
+  words : ∃ prefixWords : List UInt64, prefixWords.length = base.toNat + i.toNat * nativeStride.toNat ∧
+    l.eb.toList = prefixWords ++ nativeWords es
+  room : l.eb.size < UInt64.size
+
+variable {l v : L} {base i count : UInt64} {e : SEdge} {es : List SEdge}
+
+theorem native_words_len (xs : List SEdge) :
+    (nativeWords xs).length = xs.length * nativeStride.toNat := by
+  induction xs with
+  | nil => rfl
+  | cons e es ih =>
+    have width : nativeStride.toNat = 3 := rfl
+    simp only [nativeWords, List.flatMap_cons, List.length_append, List.length_cons,
+      List.length_nil, width] at *
+    omega
+
+theorem packed_native_start (app : NativeAppend l 0 es v count)
+    (space : l.eb.size + es.length * nativeStride.toNat < UInt64.size) :
+    PackedNative v l.eb.size.toUInt64 0 count es := by
+  unfold UInt64.size at space
+  have bound : l.eb.size.toUInt64.toNat = l.eb.size := Nat.mod_eq_of_lt (by omega)
+  have size := congrArg List.length app.words
+  simp only [Array.length_toList, List.length_append, native_words_len] at size
+  refine ⟨app.size.symm, ⟨l.eb.toList, ?_, app.words⟩, by rw [size]; exact space⟩
+  simp [bound]
+
+theorem packed_native_next (packed : PackedNative l base i count (e :: es)) (same : v.eb = l.eb) :
+    PackedNative v base (i + 1) count es := by
+  obtain ⟨left, ⟨words, len, eq⟩, fit⟩ := packed
+  rw [List.length_cons] at left
+  have lt : i.toNat < count.toNat := by omega
+  have step := successor (show i < count from lt)
+  refine ⟨by omega, ⟨words ++ [e.name, e.text, e.req], ?_, ?_⟩, by rwa [same]⟩
+  · have width : nativeStride.toNat = 3 := rfl
+    simp [len, step, width]
+    omega
+  · rw [same, eq]
+    simp [nativeWords]
+
+theorem packed_native_read (packed : PackedNative l base i count (e :: es)) :
+    systemEdgeAt l base i = e := by
+  obtain ⟨_, ⟨words, len, eq⟩, fit⟩ := packed
+  unfold UInt64.size at fit
+  have size := congrArg List.length eq
+  have width : nativeStride.toNat = 3 := rfl
+  simp only [Array.length_toList, List.length_append, native_words_len, List.length_cons, width] at size
+  have product : (mul i nativeStride).toNat = i.toNat * nativeStride.toNat := by
+    change (i * nativeStride).toNat = _
+    rw [UInt64.toNat_mul]
+    exact Nat.mod_eq_of_lt (by omega)
+  let atWord := add base (mul i nativeStride)
+  have pos : atWord.toNat = words.length := by
+    change (base + mul i nativeStride).toNat = _
+    rw [UInt64.toNat_add, product, len]
+    exact Nat.mod_eq_of_lt (by omega)
+  have second : (inc atWord).toNat = words.length + 1 := by
+    change (atWord + 1).toNat = _
+    rw [UInt64.toNat_add, pos, UInt64.toNat_one]
+    exact Nat.mod_eq_of_lt (by omega)
+  have third : (add atWord nativeReq).toNat = words.length + 2 := by
+    change (atWord + nativeReq).toNat = _
+    rw [UInt64.toNat_add, pos, show nativeReq.toNat = 2 from rfl]
+    exact Nat.mod_eq_of_lt (by omega)
+  have read (x : UInt64) : sw l.eb x = l.eb.toList[x.toNat]?.getD 0 := by
+    rw [word_read, Array.getElem?_toList]
+  change SEdge.mk (sw l.eb atWord) (sw l.eb (inc atWord)) (sw l.eb (add atWord nativeReq)) = e
+  rw [read, read, read, pos, second, third, eq]
+  simp [nativeWords]
+
+end
+
+end
+
+section
+
+
+section
+
+abbrev missingSystem : UInt64 := 11
+abbrev missingSystemText := "active feature requires a native package selection"
+abbrev nativeVersionPrefix := "native version "
+
+def systemVersion (l : L) (e : SEdge) := sw l.sysof e.name
+def systemAccepts (l : L) (e : SEdge) :=
+  satisfiesFrom l (req l e.req) (ver l (systemVersion l e)) 0
+
+def absentSystem (l : L) (name : UInt64) (e : SEdge) (pool : Array UInt8) :=
+  let report := diagnostic missingSystem name (soff l e.name) (slen l e.name) (mark l)
+    (since { l with pool } (mark l))
+  { l with pool, diags := l.diags.push report }
+
+theorem missing_system_report (l : L) (name : UInt64) (e : SEdge) :
+    ∃ pool : Array UInt8, pool.toList = l.pool.toList ++ missingSystemText.toUTF8.data.toList ∧
+      Both (fun f => emitIdentity f l missingSystem name e.name missingSystemText)
+        (fun f => «emit_id$fuel» f l missingSystem name e.name missingSystemText)
+        ((), absentSystem l name e pool) := by
+  obtain ⟨pool, _, both⟩ := write_text l missingSystemText
+  have bytes := append_literal_bytes l missingSystemText pool both (by decide)
+  obtain ⟨⟨k, run⟩, j, check⟩ := both
+  refine ⟨pool, bytes, ⟨k, fun f => ?_⟩, j + 1, fun f => ?_⟩
+  · simp only [emitIdentity, openidentity, run]
+    rfl
+  · rw [← Nat.add_assoc]
+    simp only [«emit_id$fuel», Bind.bind, Option.bind, check]
+    rfl
+
+inductive SystemCheck (l : L) (name : UInt64) (e : SEdge) : L → Prop where
+  | absent (missing : systemVersion l e = Vesper.none) (pool : Array UInt8)
+      (bytes : pool.toList = l.pool.toList ++ missingSystemText.toUTF8.data.toList) :
+      SystemCheck l name e (absentSystem l name e pool)
+  | accepted (present : systemVersion l e ≠ Vesper.none) (ok : systemAccepts l e) :
+      SystemCheck l name e l
+  | mismatch (present : systemVersion l e ≠ Vesper.none) (bad : ¬ systemAccepts l e)
+      (pool : Array UInt8)
+      (bytes : MismatchInput l nativeVersionPrefix (systemVersion l e) e.text →
+        pool.toList = l.pool.toList ++ mismatchBytes l nativeVersionPrefix (systemVersion l e) e.text) :
+      SystemCheck l name e (mismatchOutput l name e.name pool)
+
+inductive SystemChecks (name : UInt64) : List SEdge → L → L → Prop where
+  | done (l : L) : SystemChecks name [] l l
+  | more {l v w : L} {e : SEdge} {es : List SEdge}
+      (head : SystemCheck l name e v) (tail : SystemChecks name es v w) :
+      SystemChecks name (e :: es) l w
+
+theorem system_frame {l v : L} {name : UInt64} {e : SEdge} (check : SystemCheck l name e v) :
+    v = { l with pool := v.pool, diags := v.diags } := by
+  cases check <;> rfl
+
+theorem systems_frame {l v : L} {name : UInt64} {es : List SEdge} (checks : SystemChecks name es l v) :
+    v = { l with pool := v.pool, diags := v.diags } := by
+  induction checks with
+  | done => rfl
+  | more head _ ih =>
+    rw [system_frame head] at ih
+    exact ih
+
+def nativeReportLoop : NativeCheckCode
+  | 0 => fun _ _ _ _ _ _ _ _ _ => default
+  | f + 1 => openvisit30 (requirementCode f) (emitMismatch f) (emitIdentity f) (nativeReportLoop f) openvisit32
+
+def SystemRun (p name start edges base count i : UInt64) (l out : L) :=
+  Both (fun f => nativeReportLoop f i count edges base count name start l p)
+    (fun f => «$block_visit_30$fuel» f i count edges base count name start l p) ((), out)
+
+end
+
+end
+
+section
+
+
+section
+
+abbrev absentSystemCost : Nat := 5
+abbrev absentSystemBudget : Nat := 2
+abbrev presentSystemCost : Nat := 7
+abbrev systemMatchBudget : Nat := 4
+abbrev systemReportBudget : Nat := 3
+
+theorem check_system (p name start edges base count i : UInt64) (l : L) (lt : i < count) :
+    ∃ v, SystemCheck l name (systemEdgeAt l base i) v ∧ ∀ out,
+      SystemRun p name start edges base count (i + 1) v out →
+        SystemRun p name start edges base count i l out := by
+  let e := systemEdgeAt l base i
+  cases hit : (systemVersion l e != Vesper.none)
+  · have missing : systemVersion l e = Vesper.none := by simpa using hit
+    obtain ⟨pool, bytes, report⟩ := missing_system_report l name e
+    refine ⟨_, .absent missing pool bytes, fun out rest => ?_⟩
+    obtain ⟨a, ra, ca⟩ := report.bound
+    obtain ⟨b, rb, cb⟩ := Both.bound rest
+    let k := a + b
+    simp only [systemVersion, e, systemEdgeAt, nativeStride] at hit
+    refine ⟨⟨k + 1, fun f => ?_⟩, k + absentSystemCost, fun f => ?_⟩
+    · have x := ra (f + k) (by unfold k; omega)
+      simp only [missingSystem, missingSystemText, e, systemEdgeAt, nativeStride] at x
+      rw [← Nat.add_assoc, nativeReportLoop]
+      simp only [openvisit30, decide_eq_true lt, hit, x]
+      exact rb (f + k) (by unfold k; omega)
+    · have x := ca (f + k + absentSystemBudget) (by unfold k; omega)
+      simp only [missingSystem, missingSystemText, e, systemEdgeAt, nativeStride, absentSystemBudget] at x
+      rw [← Nat.add_assoc]
+      simp only [«$block_visit_30$fuel», «$block_visit_31$fuel», «$block_visit_34$fuel»,
+        «$block_visit_35$fuel», «$block_visit_39$fuel», decide_eq_true lt, hit, x, Bind.bind, Option.bind]
+      exact cb (f + k) (by unfold k; omega)
+  · have present : systemVersion l e ≠ Vesper.none := by simpa using hit
+    obtain ⟨pass, decision, test⟩ := requirement_match l e.req (systemVersion l e)
+    obtain ⟨a, ra, ca⟩ := test.bound
+    simp only [systemVersion, e, systemEdgeAt, nativeStride] at hit
+    cases pass
+    · obtain ⟨pool, bytes, report⟩ := mismatch_report l name e.name nativeVersionPrefix (systemVersion l e) e.text
+      have bad : ¬systemAccepts l e := fun h => Bool.noConfusion (decision.mpr h)
+      refine ⟨_, .mismatch present bad pool (fun ok => (bytes ok).1), fun out rest => ?_⟩
+      obtain ⟨b, rb, cb⟩ := report.bound
+      obtain ⟨c, rc, cc⟩ := Both.bound rest
+      let k := a + b + c
+      refine ⟨⟨k + 1, fun f => ?_⟩, k + presentSystemCost, fun f => ?_⟩
+      · have x := ra (f + k) (by unfold k; omega)
+        have y := rb (f + k) (by unfold k; omega)
+        simp only [systemVersion, e, systemEdgeAt, nativeStride, nativeReq, nativeVersionPrefix] at x y
+        rw [← Nat.add_assoc, nativeReportLoop]
+        simp only [openvisit30, decide_eq_true lt, hit, x, y]
+        exact rc (f + k) (by unfold k; omega)
+      · have x := ca (f + k + systemMatchBudget) (by unfold k; omega)
+        have y := cb (f + k + systemReportBudget) (by unfold k; omega)
+        simp only [systemVersion, e, systemEdgeAt, nativeStride, nativeReq, nativeVersionPrefix,
+          systemMatchBudget, systemReportBudget] at x y
+        rw [← Nat.add_assoc]
+        simp only [«$block_visit_30$fuel», «$block_visit_31$fuel», «$block_visit_33$fuel»,
+          «$block_visit_36$fuel», «$block_visit_38$fuel», «$block_visit_35$fuel», «$block_visit_39$fuel»,
+          decide_eq_true lt, hit, x, y, Bind.bind, Option.bind]
+        exact cc (f + k) (by unfold k; omega)
+    · refine ⟨l, .accepted present (decision.mp rfl), fun out rest => ?_⟩
+      obtain ⟨b, rb, cb⟩ := Both.bound rest
+      let k := a + b
+      refine ⟨⟨k + 1, fun f => ?_⟩, k + presentSystemCost, fun f => ?_⟩
+      · have x := ra (f + k) (by unfold k; omega)
+        simp only [systemVersion, e, systemEdgeAt, nativeStride, nativeReq] at x
+        rw [← Nat.add_assoc, nativeReportLoop]
+        simp only [openvisit30, decide_eq_true lt, hit, x]
+        exact rb (f + k) (by unfold k; omega)
+      · have x := ca (f + k + systemMatchBudget) (by unfold k; omega)
+        simp only [systemVersion, e, systemEdgeAt, nativeStride, nativeReq, systemMatchBudget] at x
+        rw [← Nat.add_assoc]
+        simp only [«$block_visit_30$fuel», «$block_visit_31$fuel», «$block_visit_33$fuel»,
+          «$block_visit_37$fuel», «$block_visit_38$fuel», «$block_visit_35$fuel», «$block_visit_39$fuel»,
+          decide_eq_true lt, hit, x, Bind.bind, Option.bind]
+        exact cb (f + k) (by unfold k; omega)
+
+end
+
+end
+
+section
+
+
+section
+
+theorem check_systems (p name start edges base count : UInt64) {i : UInt64} {l : L} {es : List SEdge}
+    (packed : PackedNative l base i count es) :
+    ∃ v, SystemChecks name es l v ∧
+      SystemRun p name start edges base count i l (saveSpans v p ⟨start, edges, base, count⟩) := by
+  induction es generalizing i l with
+  | nil =>
+    have endAt : i = count := UInt64.toNat_inj.mp packed.remaining
+    subst i
+    have stop : ¬count < count := Nat.lt_irrefl _
+    obtain ⟨⟨k, run⟩, j, check⟩ := visit_save l p ⟨start, edges, base, count⟩
+    refine ⟨l, .done _, ⟨k + 1, fun f => ?_⟩, j + 1, fun f => ?_⟩
+    · rw [← Nat.add_assoc, nativeReportLoop]
+      simp only [openvisit30, decide_eq_false stop]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_visit_30$fuel», decide_eq_false stop]
+      exact check f
+  | cons e es ih =>
+    have left := packed.remaining
+    rw [List.length_cons] at left
+    have lt : i.toNat < count.toNat := by omega
+    obtain ⟨v, step, run⟩ := check_system p name start edges base count i l lt
+    rw [packed_native_read packed] at step
+    have same : v.eb = l.eb := by rw [system_frame step]
+    obtain ⟨w, checks, done⟩ := ih (packed_native_next packed same)
+    exact ⟨w, .more step checks, run _ done⟩
+
+def nativeVisit (o : OtherOrders) := nativeCode o (distinctLoop nativeReportLoop)
+
+def NativeSpace (l : L) :=
+  allocatedIndices l.se.size ∧ l.eb.size + l.se.size * nativeStride.toNat < UInt64.size
+
+structure NativeVisit (l : L) (p name start : UInt64) (out : L) : Prop where
+  steps : ∃ v es w total t, NativeSorted l v ∧ NativeEdges l es ∧ NativeAppend v 0 es w total ∧
+    SystemChecks name es w t ∧ out = saveSpans t p ⟨start, l.ea.size.toUInt64 - start, l.eb.size.toUInt64, total⟩
+
+theorem visit_systems (o : OtherOrders) (l : L) (p name start : UInt64) (room : NativeSpace l) :
+    ∃ out, NativeVisit l p name start out ∧ NativeRun (nativeVisit o) p name start l out := by
+  obtain ⟨v, es, w, total, ordered, edges, app, run⟩ := visit_native_edges o l p name start room.1
+  have same := congrArg L.eb ordered.frame
+  change v.eb = l.eb at same
+  have le : es.length ≤ l.se.size := by
+    have subset : es.map nativeKey ⊆ l.se.toList.map nativeKey :=
+      fun {_} mem => (edges.keys _).mp mem
+    have len := edges.unique.length_le_of_subset subset
+    simpa using len
+  have bound : v.eb.size + es.length * nativeStride.toNat < UInt64.size := by
+    rw [same]
+    exact Nat.lt_of_le_of_lt (Nat.add_le_add_left (Nat.mul_le_mul_right _ le) _) room.2
+  obtain ⟨t, checks, done⟩ := check_systems p name start (l.ea.size.toUInt64 - start) _ _
+    (packed_native_start app bound)
+  refine ⟨_, ⟨⟨v, es, w, total, t, ordered, edges, app, checks, ?_⟩⟩, run _ _ done⟩
+  rw [same]
+
+end
+
+end
+
+section
+
+
+section
+
+structure VisitSpace (b : L) (m : Man) : Prop where
+  nodes : NodeSpace b
+  edges : b.ea.size + m.dep_n.toNat < UInt64.size
+  indices : allocatedIndices (systemBudget b m m.feat_n)
+  native : b.eb.size + systemBudget b m m.feat_n * nativeStride.toNat < UInt64.size
+
+theorem live_bound (l : L) (m : Man) (i : UInt64) :
+    (liveIndices l m i).length ≤ m.dep_n.toNat - i.toNat := by
+  by_cases lt : i < m.dep_n
+  · have before : i.toNat < m.dep_n.toNat := lt
+    have step := successor lt
+    have tail := live_bound l m (i + 1)
+    rw [liveIndices.eq_def, ite_eq_left lt]
+    dsimp only
+    split
+    · rw [List.length_cons]
+      omega
+    · omega
+  · rw [liveIndices.eq_def, ite_eq_right lt]
+    exact Nat.zero_le _
+termination_by m.dep_n.toNat - i.toNat
+decreasing_by omega
+
+variable {b v l w : L} {m : Man} {p : UInt64}
+
+theorem started_frame (start : VisitStart b p m true v) :
+    v = { visitReached b p with
+      pool := v.pool, diags := v.diags, frow := v.frow, work := v.work,
+      nrow := v.nrow, rrow := v.rrow } := by
+  obtain ⟨u, closure, result⟩ := start.stages
+  rcases result with ⟨impossible, _⟩ | ⟨_, _, saved⟩
+  · contradiction
+  have frame := congrArg (fun x : L => { x with
+    pool := u.pool, diags := u.diags, frow := u.frow, work := u.work }) closure.frame
+  change u = { visitReached b p with pool := u.pool, diags := u.diags, frow := u.frow, work := u.work } at frame
+  rw [saved.frame, frame]
+
+def clearedVisit (b w : L) := { w with marks := b.marks }
+
+theorem visit_space (space : VisitSpace b m) (start : VisitStart b p m true v)
+    (sent : VisitDispatch b p m v l w) : NativeSpace (clearedVisit b w) := by
+  have bound := sent.effects.budget
+  rw [started_frame start] at bound
+  change l.se.size ≤ systemBudget b m m.feat_n at bound
+  rw [(dispatch_indices sent.steps).1.fixed, sent.effects.frame, started_frame start]
+  obtain ⟨capacity, room, limit⟩ := space.indices
+  refine ⟨⟨capacity, Nat.le_trans bound room, limit⟩, ?_⟩
+  exact Nat.lt_of_le_of_lt (Nat.add_le_add_left (Nat.mul_le_mul_right _ bound) _) space.native
+
+theorem edge_length (space : VisitSpace b m) (start : VisitStart b p m true v)
+    (sent : VisitDispatch b p m v l w) :
+    l.ea = b.ea ∧ w.ea.size < UInt64.size ∧
+    (w.ea.size.toUInt64 - l.ea.size.toUInt64).toNat = (liveIndices l m 0).length := by
+  have beginEdgeEq : l.ea = b.ea := by rw [sent.effects.frame, started_frame start]; rfl
+  have len := congrArg List.length sent.indices
+  simp only [Array.length_toList, List.length_append] at len
+  have limit := space.edges
+  rw [← beginEdgeEq] at limit
+  have bound := live_bound l m 0
+  have fit : w.ea.size < UInt64.size := by omega
+  refine ⟨beginEdgeEq, fit, ?_⟩
+  have pre : l.ea.size.toUInt64.toNat = l.ea.size := Nat.mod_eq_of_lt (show l.ea.size < UInt64.size by omega)
+  have post : w.ea.size.toUInt64.toNat = w.ea.size := Nat.mod_eq_of_lt fit
+  rw [UInt64.toNat_sub_of_le _ _ (show l.ea.size.toUInt64 ≤ w.ea.size.toUInt64 from
+    UInt64.le_iff_toNat_le.mpr (by omega)), pre, post]
+  omega
+
+end
+
+end
+
+section
+
+
+section
+
+structure VisitRows (b : L) (p : UInt64) (l : L) (m : Man) (es : List SEdge) (out : L) : Prop where
+  flags : ∀ q, q < b.np → sbool out.hasn q = (if p = q then true else sbool b.hasn q)
+  earlier : ∀ q j, q < b.np → p ≠ q → j < nodeStride →
+    sw out.nfirst (spanCell q j) = sw b.nfirst (spanCell q j)
+  dependencies : out.ea.toList = b.ea.toList ++ liveIndices l m 0
+  position : (beginEdge out p).toNat = b.ea.size
+  length : (edgeCount out p).toNat = (liveIndices l m 0).length
+  systems : out.eb.toList = b.eb.toList ++ nativeWords es
+  systemAt : (sw out.nfirst (spanCell p spanNativeAt)).toNat = b.eb.size
+  systemCount : (sw out.nfirst (spanCell p spanNativeCount)).toNat = es.length
+
+variable {b v l w out : L} {m : Man} {p : UInt64}
+
+theorem installed_visit (space : VisitSpace b m) (lp : p < b.np) (start : VisitStart b p m true v)
+    (sent : VisitDispatch b p m v l w)
+    (finished : NativeVisit (clearedVisit b w) p m.name l.ea.size.toUInt64 out) :
+    ∃ es, NativeEdges (clearedVisit b w) es ∧ VisitRows b p l m es out ∧
+      NodeSpace out ∧ out.marks = b.marks ∧ out.rrow = w.rrow ∧ out.frow = w.frow ∧
+      out.queue = w.queue ∧ out.reach = v.reach ∧ out.nrow = v.nrow := by
+  obtain ⟨u, es, x, total, t, ordered, edges, app, checks, save⟩ := finished.steps
+  have states := congrArg (fun z : L => { z with idx := u.idx, tmp := u.tmp }) ordered.frame
+  change u = { clearedVisit b w with idx := u.idx, tmp := u.tmp } at states
+  have final := systems_frame checks
+  rw [app.frame, states] at final
+  have earlier := (dispatch_indices sent.steps).1.fixed
+  have data := earlier
+  rw [sent.effects.frame, started_frame start] at data
+  have nodes : NodeSpace t := by
+    rw [final, data]
+    exact ⟨space.nodes.flags, space.nodes.layout, space.nodes.fits⟩
+  have np : t.np = b.np := by rw [final, data]; rfl
+  let spans : NodeSpans := ⟨l.ea.size.toUInt64, w.ea.size.toUInt64 - l.ea.size.toUInt64,
+    w.eb.size.toUInt64, total⟩
+  obtain ⟨ready, cell⟩ := saved_nodes nodes (p := p) (by rwa [np]) spans
+  obtain ⟨ea, _, count⟩ := edge_length space start sent
+  have eb : w.eb = b.eb := by rw [data]; rfl
+  have words : t.eb.toList = b.eb.toList ++ nativeWords es := by
+    rw [systems_frame checks, app.words]
+    have base : u.eb = b.eb := by rw [states, data]; rfl
+    rw [base]
+  have flags : t.hasn = b.hasn := by rw [final, data]; rfl
+  have prev : t.nfirst = b.nfirst := by rw [final, data]; rfl
+  have mark : t.marks = b.marks := by rw [final]; rfl
+  have rq : t.reach = v.reach ∧ t.nrow = v.nrow := by
+    rw [final, earlier, sent.effects.frame]
+    exact ⟨rfl, rfl⟩
+  change out = saveSpans t p spans at save
+  rw [save]
+  refine ⟨es, edges, ?_, ready, mark, ?_, ?_, ?_, rq⟩
+  · have values := (cell p (by rwa [np])).2
+    have value (j : UInt64) (lj : j < nodeStride) :
+        sw (saveSpans t p spans).nfirst (spanCell p j) = spans.value j := by
+      rw [values j lj, ite_eq_left rfl]
+    refine ⟨fun q lq => ?_, fun q j lq ne lj => ?_, ?_, ?_, ?_, words, ?_, ?_⟩
+    · rw [(cell q (by rwa [np])).1, flags]
+    · rw [(cell q (by rwa [np])).2 j lj, ite_eq_right ne, prev]
+    · have fixed : t.ea = w.ea := by rw [final]; rfl
+      change t.ea.toList = _
+      rw [fixed, sent.indices, ea]
+    · rw [beginEdge, ← first_cell, value _ (by decide)]
+      change l.ea.size.toUInt64.toNat = _
+      rw [ea]
+      exact Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.le_add_right _ _) space.edges)
+    · change (sw (saveSpans t p spans).nfirst (spanCell p 1)).toNat = _
+      rw [value _ (by decide)]
+      exact count
+    · rw [value _ (by decide)]
+      change w.eb.size.toUInt64.toNat = _
+      rw [eb]
+      exact Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.le_add_right _ _) space.native)
+    · rw [value _ (by decide)]
+      change total.toNat = _
+      simpa using app.size
+  · rw [final]
+    rfl
+  · rw [final]
+    rfl
+  · rw [final]
+    rfl
+
+end
+
+end
+
+section
+
+
+section
+
+variable {b v l w : L} {m : Man} {p : UInt64} {es : List SEdge}
+
+def nativeKeysFor (v : L) (p : UInt64) (m : Man) (es : List SEdge) :=
+  ∀ key, key ∈ es.map nativeKey ↔
+    ∃ e, chosenBy v p m (requestsSystem v) m.feat_n e ∧ nativeKey e = key
+
+theorem native_keys_for (sent : VisitDispatch b p m v l w)
+    (edges : NativeEdges (clearedVisit b w) es) : nativeKeysFor v p m es := by
+  intro key
+  rw [edges.keys, List.mem_map]
+  have same : (clearedVisit b w).se = l.se := by rw [(dispatch_indices sent.steps).1.fixed]; rfl
+  rw [same]
+  simp only [sent.effects.systems]
+
+inductive VisitResult (b : L) (p : UInt64) (m : Man) : L → Prop where
+  | cached {v : L} (start : VisitStart b p m false v) : VisitResult b p m v
+  | refreshed {v l w out : L} {es : List SEdge}
+      (start : VisitStart b p m true v) (sent : VisitDispatch b p m v l w)
+      (systems : NativeVisit (clearedVisit b w) p m.name l.ea.size.toUInt64 out)
+      (edges : NativeEdges (clearedVisit b w) es) (keys : nativeKeysFor v p m es)
+      (rows : VisitRows b p l m es out) (nodes : NodeSpace out) (scratch : out.marks = b.marks)
+      (caps : out.rrow = w.rrow) (features : out.frow = w.frow) (queue : out.queue = w.queue)
+      (reach : out.reach = v.reach) (saved : out.nrow = v.nrow) : VisitResult b p m out
+
+theorem visit_complete (o : OtherOrders) (inputs : VisitInputs b p m) (room : VisitSpace b m) :
+    ∃ out, VisitResult b p m out ∧
+      Both (fun f => visitCode (nativeVisit o) f b p) (fun f => «visit$fuel» f b p) ((), out) := by
+  rcases visit_prefix inputs with ⟨v, start, run⟩ | ⟨v, l, w, start, sent, run⟩
+  · exact ⟨v, .cached start, run _⟩
+  · obtain ⟨out, checked, done⟩ := visit_systems o (clearedVisit b w) p m.name l.ea.size.toUInt64
+      (visit_space room start sent)
+    obtain ⟨es, edges, rows, nodes, scratch, caps, feat, queue, reach, saved⟩ :=
+      installed_visit room inputs.features.defaults.inside start sent checked
+    exact ⟨out, .refreshed start sent checked edges (native_keys_for sent edges) rows nodes scratch
+      caps feat queue reach saved, run _ out done⟩
 
 end
 
