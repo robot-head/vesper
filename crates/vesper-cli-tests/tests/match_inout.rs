@@ -295,3 +295,27 @@ fn main() -> u64 { match inout E::Lit(1) { E::Lit(v) => { v = 2; v }, E::Pair(a,
         assert!(!out.status.success(), "the checker accepted:\n{source}");
     }
 }
+
+/// A loop runs the same binding again and again: each pass writes through
+/// the scrutinee and the bindings do not pile up.
+#[test]
+fn a_loop_rebinds_the_same_names() {
+    runs(
+        r#"enum E { A(u64), B(u64) }
+fn bump(inout e: E) -> u64 {
+    let mut n = 0;
+    let mut i = 0;
+    while i < 5 {
+        match inout e { E::A(x) => { x = wrapping_add(x, 1); n = wrapping_add(n, x); }, E::B(y) => { y = 0; } };
+        i = wrapping_add(i, 1);
+    }
+    n
+}
+fn main() -> u64 {
+    let mut e = E::A(0);
+    bump(inout e)
+}
+"#,
+        15,
+    );
+}
