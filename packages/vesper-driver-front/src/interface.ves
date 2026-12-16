@@ -25,6 +25,10 @@ const T_TUPLE: u64 = 1;
 const T_FUNCTION: u64 = 2;
 const T_ROW: u64 = 3;
 
+// Builtin meters export under `std/core`, like `Fail`.
+const BUILTIN_PACKAGE: Str = "std/core";
+const EFFECT_PATH: Str = "::effect::";
+
 const E_ADT: u64 = 0;
 const E_EFFECT: u64 = 1;
 const E_TRAIT: u64 = 2;
@@ -180,14 +184,28 @@ fn mode_name(m: u64) -> Str {
     }
 }
 
+// The stream's pass numbers (`TyPass`): 0 in, 1 inout, 2 sink, 4 escrow.
+const PASS_IN: u64 = 0;
+const PASS_INOUT: u64 = 1;
+const PASS_ESCROW: u64 = 4;
+
 fn pass_name(p: u64) -> Str {
-    if p == 0 {
+    if p == PASS_IN {
         "in"
-    } else if p == 1 {
+    } else if p == PASS_INOUT {
         "inout"
+    } else if p == PASS_ESCROW {
+        "escrow"
     } else {
         "sink"
     }
+}
+
+// A builtin meter (`Stack`, `Fuel`, `EscrowMem`, `IoReap`, ...) declares no
+// effect: its one argument, starting at `p` (their count), is its grade.
+fn is_meter(in b: Slice[u8], p: u64) -> bool {
+    let (true_args, grade_kind, _, _) = inspect_effect_grade(in b, p);
+    true_args == 0 && grade_kind != GRADE_NONE
 }
 
 fn resumption_name(linear: bool) -> Str {
@@ -889,7 +907,7 @@ fn effects_error(in b: Slice[u8], in x: X, p: u64, gp: u64) -> Str {
         let (s, l) = text(in b, inout q);
         let e = eff_find(in b, in x, s, l);
         let (builtin_ok, builtin_arity) = builtin_effect_spec(in b, s, l);
-        if e == NONE && !builtin_ok {
+        if e == NONE && !builtin_ok && !is_meter(in b, q) {
             return "unresolved effect declaration";
         }
         let (true_args, grade_kind, _, _) = inspect_effect_grade(in b, q);
@@ -937,6 +955,7 @@ fn effects(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64) {
         num(in b, inout p);
         let (s, l) = text(in b, inout p);
         let e = eff_find(in b, in x, s, l);
+        // A meter never aborts the computation it measures.
         let is_linear = if e != NONE {
             word(in x.eff_linear, e)
         } else {
@@ -953,7 +972,13 @@ fn effects(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64) {
         // The identity: the effect and the compact JSON of the true arguments.
         let start = pool.len();
         ids.push(start);
-        put_id(inout pool, in b, in x, "effect", s, l);
+        if e == NONE {
+            pool.extend(in BUILTIN_PACKAGE.as_bytes());
+            pool.extend(in EFFECT_PATH.as_bytes());
+            pool.extend(in b[s..s +% l]);
+        } else {
+            put_id(inout pool, in b, in x, "effect", s, l);
+        }
         ids.push(pool.len());
         pool.push(58);
         let mut c = writer(false);
