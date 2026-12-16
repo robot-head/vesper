@@ -518,3 +518,19 @@ fn predicates_no_proof_reads_in_a_field_are_declined() {
         fn main() -> u8 { 0 }",
     );
 }
+
+#[test]
+fn literal_pattern_refinements_pin_one_value() {
+    let source = |param: &str, call: &str| {
+        format!("fn f(x: {param}) -> u8 {{ 1 }} fn main() -> u8 {{ f({call}) }}")
+    };
+    accept(&source("u8 is 5", "5"));
+    reject(&source("u8 is 5", "6"));
+    accept(&source("i8 is -3", "-3"));
+    reject(&source("i8 is -3", "3"));
+    accept(
+        "type Byte = u8;
+        fn f(x: Byte is 5) -> u8 is 5..=5 { x }
+        fn main() -> u8 { f(5) }",
+    );
+}
