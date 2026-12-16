@@ -1,5 +1,13 @@
 # Manuscript publication checks
 
+## Chapter 1 graph entry and request checks (#7802)
+
+**Owner review requested** for the status, validation and evidence matrix edits. Focused kernel replay of `ArenaGraphBlocks` checked 25 new roots and 120 required dependencies across 23,486 declarations, with the three standard axioms and no markers. It covers a missing or zero count as well as positive bounded counts, the initial jump, predecessor and fresh block metadata and register capacity. The separate graph homes extraction passed optimized and unoptimized controls for field records, mixed placement paths, overflow and truncation. Repeat via `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`.
+
+At the park request change (`7137edabc`), `vesper build --lib --lib-name vesper_native_lib --target x86_64-unknown-linux-gnu packages/vesper-native-lib -o /tmp/park.o` built 36 exports and 26,699,048 object bytes. `nm /tmp/park.o` included both `Body__emit_session_park` and `Body__park_request`. This establishes that the build includes the method. Runtime behavior still needs separate verification.
+
+At `c48878c35`, `vesper fmt` and `vesper fmt --check` passed for the two changed Vesper files. Stage 2 `vesper lint FILE --json` returned partial coverage, 303 diagnostics in `body.ves` (none in `park_request` or `graph_homes`) and zero in `solve.ves`. No new suppressions. The manuscript test, Logos fixtures, automation policy against `origin/main`, scoped Clippy, handwritten Rust formatting, Bazel package query, Typst and qpdf checks passed. The 378-page draft is pending final publication checks.
+
 ## Chapter 1 production park request (#7802)
 
 **Owner review requested** for the matrix and status edits. The projection now includes the actual `Body::park_request` called by `emit_session_park` and checks the return pair, branch arguments and staging call order. The CLI from `41bc68240` passed both optimized and `--no-opt` runs for the direct, scalar, empty copy, mixed word and byte, and missing local paths. Both emitted the same Lean and report. SHA-256 of the generated continuation module with its Std import was `6c7e218b891fc95f9cc0ccc5019c0e881413c0c8ec192fa6cdc756d3165a911c`.
