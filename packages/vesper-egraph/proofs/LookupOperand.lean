@@ -130,6 +130,7 @@ theorem infix_read_total (skip : Skipping) (custom stop : UInt64)
   let place := checkedPlace p r lhs custom k
   ∃ q bound, ToOperator q.pos place.2 q ∧ q.t = place.2.t ∧ q.ntok = place.2.ntok ∧
     (q.pos ≥ place.2.ntok ∨ trivia_kind (token_kind q.t q.pos) = false) ∧
+    Settles (fun n => «bump$fuel» n place.2) (q.pos,afterBump q) ∧
     ∀ n ≥ bound, ∀ (next : Infix93) (cp min prec : UInt64) (opt : Bool),
     let u := if custom != 0 then (r.consume place.2 stop).2 else afterBump q
     let right := assignRight custom prec
@@ -143,7 +144,7 @@ theorem infix_read_total (skip : Skipping) (custom stop : UInt64)
         r.recursive r.consume r.error r.expr r.report min u r.op r.place right := by
   intro place
   obtain ⟨q, path, same, count, ends, ⟨a, left⟩, ⟨b, right⟩⟩ := bump_ready skip place.2
-  refine ⟨q, max a b, path, same, count, ends,?_⟩
+  refine ⟨q, max a b, path, same, count, ends, ⟨b, right⟩,?_⟩
   intro n enough next cp min prec opt
   exact infix_read skip next n cp min custom stop prec lhs r p (afterBump q) k opt q.pos
     (Option.some.inj (left n (by omega))) (right _ (by omega))
@@ -375,6 +376,7 @@ theorem core_operand (labels : LabelPass) (skip : Skipping)
   ∃ (cursor : P) (rhs : Ex) (q : P) (budget : Nat),
     ToOperator cursor.pos place.2 cursor ∧ cursor.t = place.2.t ∧ cursor.ntok = place.2.ntok ∧
     (cursor.pos ≥ place.2.ntok ∨ trivia_kind (token_kind cursor.t cursor.pos) = false) ∧
+    Settles (fun n => «bump$fuel» n place.2) (cursor.pos,afterBump cursor) ∧
     WrapperResult (afterBump cursor) (rhsEntry r step) r.report (rhs, q) ∧
     q.depth = (afterBump cursor).depth ∧
     ∀ n ≥ budget, ∀ (next : Infix96) (cp min : UInt64),
@@ -389,12 +391,12 @@ theorem core_operand (labels : LabelPass) (skip : Skipping)
         r.recursive r.consume r.error r.expr r.report min q r.op r.place rhs := by
   intro step place prec
   let right := assignRight 0 prec
-  obtain ⟨cursor, a, path, same, count, ends, read⟩ := infix_read_total skip 0 0 lhs r p k
+  obtain ⟨cursor, a, path, same, count, ends, bump, read⟩ := infix_read_total skip 0 0 lhs r p k
   obtain ⟨rhs, q, b, result, depth, operand⟩ :=
     infix_operand_total labels skip 0 prec r (afterBump cursor) (optionFlag k) right
   obtain ⟨_, opt, _, direction, _⟩ := binary_core k floor
   rw [← rhs_entry k floor r]
-  refine ⟨cursor, rhs, q, max a b, path, same, count, ends, result, depth,?_⟩
+  refine ⟨cursor, rhs, q, max a b, path, same, count, ends, bump, result, depth,?_⟩
   intro n enough next cp min
   unfold step
   rw [direction, opt]
@@ -423,6 +425,7 @@ theorem core_iteration (labels : LabelPass) (skip : Skipping)
     let place := checkedPlace enter r lhs 0 k
     Exhausted p depthKind p.max_depth r.report halted ∧
     ToOperator cursor.pos place.2 cursor ∧ cursor.t = place.2.t ∧
+    Settles (fun n => «bump$fuel» n place.2) (cursor.pos,afterBump cursor) ∧
     WrapperResult (afterBump cursor) (rhsEntry r step) r.report (rhs, q) ∧
     q.depth = (afterBump cursor).depth ∧
     ∀ n ≥ budget, ∀ (cast : Infix63) (next : Infix96) (cp : UInt64),
@@ -446,11 +449,11 @@ theorem core_iteration (labels : LabelPass) (skip : Skipping)
   intro k step min
   obtain ⟨halted, a, full, action⟩ := infix_gate_exact labels skip r p
   let enter := (enteredDepth p halted).2
-  obtain ⟨cursor, rhs, q, b, path, same, _, _, result, depth, ordinary⟩ :=
+  obtain ⟨cursor, rhs, q, b, path, same, _, _, bump, result, depth, ordinary⟩ :=
     core_operand labels skip lhs r enter k floor
   refine ⟨halted, cursor, rhs, q, max a b,?_⟩
   dsimp only
-  refine ⟨full, path, same, result, depth,?_⟩
+  refine ⟨full, path, same, bump, result, depth,?_⟩
   intro n enough cast next cp
   let rest := n+operandCost step.right_expr+readCost
   let gate := gateIndex rest step.cast

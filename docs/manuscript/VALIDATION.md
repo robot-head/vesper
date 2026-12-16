@@ -2861,6 +2861,23 @@ trivia, contextual names, calls, indexing, malformed paths and both
 empty intervals. Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering stage2_parser_restores_depth_across_expression_entries`.
 
+## Chapter 1 recursive binary fixed point (#7802)
+
+Owner review required. Gaps 10 and 21 remain open. Unary and ordinary
+operand paths retain their generated bump results. Every live recursive
+binary call begins at a strictly greater depth and uses a byte precedence
+floor. Under the core and height bounds, all sequences of unfoldings agree
+on the output after enough layers. The resulting fixed point supplies the
+same recursive function to the generated inner parser, operand wrapper
+and repeated cast proof. Expression and postfix bodies still need their
+frame proofs. Surface parsing and general executable correspondence are
+also open.
+
+Reproduce with `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+Focused Lean 4.35.0 kernel replay checked 16,328 declarations for 33 new
+and nine affected claims with 176 required dependencies. The only axioms were
+`propext`, `Classical.choice` and `Quot.sound`, with no macro markers.
+
 ## Chapter 1 parser index through repeated binary calls (#7802)
 
 Owner review required. Gaps 10 and 21 remain open. The cast path now

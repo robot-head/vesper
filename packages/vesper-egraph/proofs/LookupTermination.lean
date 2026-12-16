@@ -132,7 +132,7 @@ theorem combine_grows {p : P} {lhs : Ex} {r : InfixInputs} {k : UInt8}
     (calls : PreservesRoom r) (room : CoreRoom p)
     (low : lhs.h.toNat + checkedHeight.toNat + 1 < UInt32.size)
     (path : OrdinaryPath p lhs r k step out) : HeightGrows lhs out := by
-  obtain ⟨cursor, rhs, q, halted, path, _, result, _, halt, rfl⟩ := path
+  obtain ⟨cursor, rhs, q, halted, path, _, _, result, _, halt, rfl⟩ := path
   have place : CoreRoom (checkedPlace p r lhs 0 k).2 := by
     unfold checkedPlace
     split

@@ -128,6 +128,7 @@ def initialParser (labels : LabelPass) (skip : Skipping) (n : Nat) (next : Infix
 
 def UnaryPath (p : P) (r : InfixInputs) (lhs : Ex) (q : P) : Prop :=
   ∃ (cursor : P) (value : Ex), ToOperator cursor.pos p cursor ∧ cursor.t = p.t ∧
+    Settles (fun n => «bump$fuel» n p) (cursor.pos,afterBump cursor) ∧
     WrapperResult (afterBump cursor) (.binary unaryPower false r.recursive) r.report (value, q) ∧
     lhs = unaryValue p q (kind p) value
 
@@ -176,7 +177,7 @@ theorem prefix_exact (labels : LabelPass) (skip : Skipping) (p : P) (pipe : Bool
       binary_entry labels skip (afterBump cursor) unaryPower r.recursive r.report
     refine ⟨unaryValue p q k v, q, max (max a b) (max c d),?_,?_⟩
     · simp only [FirstOperand, flag,↓reduceIte]
-      exact ⟨cursor, v, walk, same, result, rfl⟩
+      exact ⟨cursor, v, walk, same, ⟨b, bump⟩, result, rfl⟩
     intro n enough next min
     have path := prefix_unary labels skip n next cp min cursor.pos r p (afterBump cursor) q k v
       (Option.some.inj (read n (by omega))) (bump _ (by omega))
@@ -196,7 +197,7 @@ theorem prefix_room {p q : P} {pipe : Bool} {r : InfixInputs} {post : InnerPostf
     (room : CoreRoom p) (path : FirstOperand p pipe r post lhs q) : CoreRoom q := by
   unfold FirstOperand at path
   split at path
-  · obtain ⟨cursor, v, walk, _, result, _⟩ := path
+  · obtain ⟨cursor, v, walk, _, _, result, _⟩ := path
     have ready := room_skip walk room
     exact room_wrapper (key := .binary unaryPower false r.recursive) ready
       (calls.binary (bodyState (afterBump cursor)) unaryPower false ready) result
