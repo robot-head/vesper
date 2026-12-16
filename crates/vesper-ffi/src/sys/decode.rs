@@ -887,12 +887,16 @@ mod port_differential {
     /// was accepted.
     fn compare_with(text: &str, limits: Limits, differences: &mut u64, report: &str) -> bool {
         let reference = parse(text, limits);
+        let ours = port::parse_canonical(text, limits);
+        // The refined-scalar syntax is the one place Vesper accepts more than Rust: skip a
+        // source only when Rust refuses at refined syntax AND Vesper accepts the source (under the
+        // default limits): it is a genuine refined-scalar library, not malformed input.
         if let Err(reference) = &reference
             && refined_extension(text, reference)
+            && port::parse_canonical(text, Limits::default()).is_ok()
         {
             return false;
         }
-        let ours = port::parse_canonical(text, limits);
         match (reference, ours) {
             (Ok(reference), Ok(bytes)) => {
                 match library(&bytes) {
@@ -1063,6 +1067,15 @@ mod port_differential {
             "linear extern mapping M[u8]; fn make() -> ForeignVal[M]; fn release(sink m: M); wire struct A { x: u8 }",
             "A",
         ));
+        // Predicate punctuation and a refined brace outside any valid refined scalar.
+        for text in [
+            "sys ! library",
+            "sys library L ( & )",
+            "sys library L (target = \"x\") { fn f(a: u8 | u8) -> ForeignVal[Unit]; }",
+            "sys library L (target = \"x\") { fn f() -> ForeignVal[{i64]; }",
+        ] {
+            sources.push(text.to_string());
+        }
         // Whitespace classes: Rust's `is_ascii_whitespace` has no vertical tab or NUL.
         for separator in ["\u{b}", "\u{c}", "\u{0}", "\u{a0}"] {
             sources.push(with_wires("wire struct A { x: u8 }", "A").replacen(
