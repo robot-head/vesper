@@ -1,0 +1,242 @@
+//! `match inout e` (§4.3, Chapter 4 slice F, #8147).
+//!
+//! A plain `match` on an `inout` value binds its parts `in`; written
+//! `match inout e`, the arms' bindings are places inside `e`, so a write to a
+//! binding reaches `e`, also through a `Box` pattern. The scrutinee must be a
+//! mutable place. Native and Wasm builds decline `match inout` until their
+//! backends carry the bound places.
+
+mod support;
+use std::{
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// A scratch directory holding one program.
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new(source: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "vesper-match-inout-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("main.ves"), source).unwrap();
+        Self(dir)
+    }
+
+    fn source(&self) -> PathBuf {
+        self.0.join("main.ves")
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `vesper check` accepts `source` and `vesper run` prints `expected`.
+fn runs(source: &str, expected: u64) {
+    let temp = Temp::new(source);
+    let checked = support::vesper()
+        .arg("check")
+        .arg(temp.source())
+        .output()
+        .unwrap();
+    assert!(
+        checked.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&checked.stdout),
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let out = support::vesper()
+        .arg("run")
+        .arg(temp.source())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        expected.to_string(),
+        "evaluator"
+    );
+}
+
+/// `vesper check` rejects `source` with `code`.
+fn rejects(source: &str, code: &str) {
+    let temp = Temp::new(source);
+    let out = support::vesper()
+        .arg("check")
+        .arg(temp.source())
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "the checker accepted:\n{source}");
+    let diagnostics: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        diagnostics
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|d| d["code"] == code),
+        "expected {code} for:\n{source}\ngot {diagnostics}"
+    );
+}
+
+/// `vesper check` accepts `source` without running it.
+fn checks(source: &str) {
+    let temp = Temp::new(source);
+    let checked = support::vesper()
+        .arg("check")
+        .arg(temp.source())
+        .output()
+        .unwrap();
+    assert!(
+        checked.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&checked.stdout),
+        String::from_utf8_lossy(&checked.stderr)
+    );
+}
+
+/// The writes of an arm reach the matched value, whichever variant matched.
+#[test]
+fn writes_enum_payloads_through_the_scrutinee() {
+    runs(
+        r#"enum E { Lit(u64), Pair(u64, u64) }
+fn bump(inout x: u64) { x = wrapping_add(x, 1); }
+fn go(inout e: E) -> u64 {
+    match inout e {
+        E::Lit(v) => { bump(inout v); v },
+        E::Pair(a, b) => { bump(inout a); wrapping_add(a, b) }
+    }
+}
+fn main() -> u64 {
+    let mut e = E::Lit(4);
+    let r = go(inout e);
+    let mut p = E::Pair(10, 20);
+    let q = go(inout p);
+    let first = match e { E::Lit(v) => v, E::Pair(a, b) => a };
+    let second = match p { E::Lit(v) => v, E::Pair(a, b) => wrapping_add(a, b) };
+    wrapping_add(wrapping_add(r, q), wrapping_add(first, second))
+}
+"#,
+        72,
+    );
+}
+
+/// A `return` inside the arm keeps the writes made before it.
+#[test]
+fn early_return_keeps_the_writes() {
+    runs(
+        r#"enum E { Lit(u64), Pair(u64, u64) }
+fn go(inout e: E) -> u64 {
+    match inout e {
+        E::Lit(v) => { v = wrapping_add(v, 1); return v; },
+        E::Pair(a, b) => { a = 9; a }
+    }
+}
+fn main() -> u64 {
+    let mut e = E::Lit(1);
+    let r = go(inout e);
+    match e { E::Lit(v) => wrapping_add(r, v), E::Pair(a, b) => a }
+}
+"#,
+        4,
+    );
+}
+
+/// The bindings reach through `Box`: a recursive call lends the boxed
+/// payload `inout`.
+#[test]
+fn bindings_reach_through_box() {
+    checks(
+        r#"enum Expr {
+    Lit(u64),
+    Neg(Box[Expr])
+}
+fn bump(inout e: Expr) -> u64 {
+    match inout e {
+        Expr::Neg(Box(inner)) => bump(inout inner),
+        Expr::Lit(v) => { v = wrapping_add(v, 1); v }
+    }
+}
+fn main() -> u64 { 0 }
+"#,
+    );
+}
+
+/// Without `inout` the bindings of an `inout` scrutinee stay shared.
+#[test]
+fn plain_match_bindings_stay_shared() {
+    let temp = Temp::new(
+        r#"enum E { Lit(u64), Pair(u64, u64) }
+fn bump(inout x: u64) { x = wrapping_add(x, 1); }
+fn go(inout e: E) -> u64 {
+    match e {
+        E::Lit(v) => { bump(inout v); v },
+        E::Pair(a, b) => a
+    }
+}
+fn main() -> u64 { 0 }
+"#,
+    );
+    let out = support::vesper()
+        .arg("check")
+        .arg(temp.source())
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "the checker accepted a shared write");
+}
+
+/// `match inout` of an `in` parameter cannot write.
+#[test]
+fn an_in_parameter_cannot_be_matched_inout() {
+    let temp = Temp::new(
+        r#"enum E { Lit(u64), Pair(u64, u64) }
+fn go(in e: E) -> u64 {
+    match inout e {
+        E::Lit(v) => { v = 1; v },
+        E::Pair(a, b) => a
+    }
+}
+fn main() -> u64 { go(E::Lit(1)) }
+"#,
+    );
+    let out = support::vesper()
+        .arg("check")
+        .arg(temp.source())
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "the checker accepted a write to `in`"
+    );
+}
+
+/// The scrutinee must be a mutable place.
+#[test]
+fn an_immutable_binding_cannot_be_matched_inout() {
+    rejects(
+        r#"enum E { Lit(u64), Pair(u64, u64) }
+fn main() -> u64 {
+    let e = E::Lit(1);
+    match inout e {
+        E::Lit(v) => { v = 1; v },
+        E::Pair(a, b) => a
+    }
+}
+"#,
+        "E0313",
+    );
+}
