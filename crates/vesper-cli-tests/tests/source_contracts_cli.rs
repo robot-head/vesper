@@ -273,6 +273,27 @@ fn loop_writes_between_locals_that_start_equal_are_seen() {
     decline(&shared.replace("n <= 3", "n <= 100"));
 }
 
+#[test]
+fn an_exhausted_range_stays_empty_when_unrolled() {
+    // With `start == 255` the loop is empty; skipped steps must not wrap the
+    // index back to 0, where `need` would not hold.
+    let reached = "fn need(v: { v: u8 | v >= 200 }) -> { r: u8 | r >= 200 } { v }
+        fn f(start: { v: u8 | v >= 253 }) -> u8 {
+            let mut a: u8 = 255;
+            for i in start..255 {
+                a = need(i);
+            }
+            a
+        }
+        fn main() -> u8 { f(254) }";
+    accept(reached);
+    reject(
+        &reached
+            .replace("v >= 253", "v >= 240")
+            .replace("{ v: u8 | v >= 200 }", "{ v: u8 | v >= 250 }"),
+    );
+}
+
 const INDEXED: &str = "fn need(v: { v: u64 | v < 4 }) -> { r: u64 | r < 4 } { v }
     fn walk(c: { c: u64 | c <= 4 }) -> u64 {
         let mut a: u64 = 0;
