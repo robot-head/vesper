@@ -730,14 +730,21 @@ fn vesper_root_time(text: &str) -> Option<jiff::Timestamp> {
     jiff::Timestamp::new(seconds as i64, i32::try_from(nanos).ok()?).ok()
 }
 
-fn parse_root_expiry(text: &str) -> Result<jiff::Timestamp, TufError> {
+fn parse_public_expiry(text: &str) -> Result<jiff::Timestamp, jiff::Error> {
     #[cfg(feature = "vesper-root-time")]
     if let Some(instant) = vesper_root_time(text) {
         return Ok(instant);
     }
-    // Preserve the public diagnostic and Temporal extensions such as annotations.
+    // Fall back to Jiff for timestamp forms the Vesper reader does not recognize.
     text.parse()
-        .map_err(|e| TufError(format!("invalid root expiry: {e}")))
+}
+
+fn parse_role_expiry(text: &str) -> Result<jiff::Timestamp, TufError> {
+    parse_public_expiry(text).map_err(|e| TufError(format!("invalid expiry: {e}")))
+}
+
+fn parse_root_expiry(text: &str) -> Result<jiff::Timestamp, TufError> {
+    parse_public_expiry(text).map_err(|e| TufError(format!("invalid root expiry: {e}")))
 }
 
 fn parse_root_version(doc: &[u8]) -> Result<u64, TufError> {
@@ -1033,9 +1040,7 @@ pub fn parse_meta_role(doc: &[u8]) -> Result<ParsedMetaRole, TufError> {
     let (payload, rest) = blob.split_at(payload_len);
     let (expires, mut rest) = rest.split_at(expires_len);
     let raw_expires = std::str::from_utf8(expires).map_err(|_| bad())?;
-    let expires: jiff::Timestamp = raw_expires
-        .parse()
-        .map_err(|e| TufError(format!("invalid expiry: {e}")))?;
+    let expires = parse_role_expiry(raw_expires)?;
     let payload = normalize_expires(payload.to_vec(), raw_expires, expires);
     let mut files = Vec::with_capacity(count);
     for entry in nums[META_HEAD_WORDS..].chunks(META_ENTRY_WORDS) {
@@ -1222,9 +1227,7 @@ pub fn parse_targets_document(doc: &[u8]) -> Result<ParsedTargets, TufError> {
     let payload = take(&mut rest, payload_len)?;
     let raw_expires_bytes = take(&mut rest, expires_len)?;
     let raw_expires = std::str::from_utf8(&raw_expires_bytes).map_err(|_| bad())?;
-    let expires: jiff::Timestamp = raw_expires
-        .parse()
-        .map_err(|e| TufError(format!("invalid expiry: {e}")))?;
+    let expires = parse_role_expiry(raw_expires)?;
     let payload = normalize_expires(payload, raw_expires, expires);
 
     let mut targets = Vec::with_capacity(target_count);
@@ -2882,6 +2885,46 @@ mod tests {
     }
 
     #[test]
+    fn public_roles_preserve_expiry_payload_and_diagnostics() {
+        for role in ["timestamp", "snapshot", "targets"] {
+            for raw in [
+                "2030-01-02T03:04:05Z",
+                "20000229T1230+0530",
+                "1969-12-31T23:59:59.123456789-08:30",
+                "2024-02-29T12Z[UTC]",
+                "2024-02-29T12:00:00+00:00:01",
+                "2023-02-29T00:00:00Z",
+                "not-a-time",
+            ] {
+                let mut signed = serde_json::json!({
+                    "_type":role, "spec_version":"1.0.0", "version":1, "expires":raw
+                });
+                signed[if role == "targets" { "targets" } else { "meta" }] = serde_json::json!({});
+                let doc = serde_json::to_vec(&serde_json::json!({"signed":signed,"signatures":[]}))
+                    .unwrap();
+                let result = if role == "targets" {
+                    parse_targets_document(&doc).map(|t| (t.expires, t.payload))
+                } else {
+                    parse_meta_role(&doc).map(|t| (t.expires, t.payload))
+                };
+                match raw.parse::<jiff::Timestamp>() {
+                    Ok(ts) => {
+                        let canonical =
+                            canonical_json(&serde_json::to_vec(&signed).unwrap()).unwrap();
+                        let expected = normalize_expires_reference(canonical, raw, ts);
+                        assert_eq!(result.unwrap(), (ts, expected), "{role} {raw}");
+                    }
+                    Err(err) => assert_eq!(
+                        result.unwrap_err().0,
+                        format!("invalid expiry: {err}"),
+                        "{role} {raw}"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn vesper_normalize_expires_matches_reference() {
         let ts: jiff::Timestamp = "2030-01-02T03:04:05.123000000Z".parse().unwrap();
         let cases = [
@@ -3040,6 +3083,10 @@ mod tests {
             "1969-12-31T23:59:59.123456789-08:30",
             "20000229T1230+0530",
             "2024-02-29T12Z",
+            "2024-02-29T12:00:00+01:02:03.5",
+            "19691231T235959-000001,499999999",
+            "-000004-02-29T12Z",
+            "2024-02-29T12Z[Europe/Paris][u-ca=iso8601]",
         ];
         for text in inputs {
             assert_eq!(vesper_root_time(text).unwrap(), text.parse().unwrap());
@@ -3066,6 +3113,94 @@ mod tests {
             "tuf::public_root_time Vesper/Jiff {:.3}x",
             ratios[SAMPLES / 2]
         );
+    }
+
+    #[test]
+    fn public_root_subminute_offsets_match_jiff() {
+        for date in [
+            "1969-12-31T23:59:59.999999999",
+            "20240229T12",
+            "9999-12-31T00:00:00",
+        ] {
+            for sign in ["+", "-"] {
+                for offset in [
+                    "23:59:59", "235959", "2400", "24:00", "25", "25:59", "25:59:59", "255959",
+                    "26", "26:00:00", "00:00:00", "000000", "01:02:03", "010203", "01:60:00",
+                    "01:02:60", "0102:03", "01:0203", "01020", "01:02:",
+                ] {
+                    for fraction in [
+                        "",
+                        ".0",
+                        ".499999999",
+                        ".5",
+                        ",5",
+                        ".999999999",
+                        ".",
+                        ".1234567890",
+                        ".0x",
+                    ] {
+                        let text = format!("{date}{sign}{offset}{fraction}");
+                        assert_eq!(
+                            vesper_root_time(&text),
+                            text.parse::<jiff::Timestamp>().ok(),
+                            "{text}"
+                        );
+                        assert!(parse_time(&text).is_none(), "{text}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn public_root_time_extended_years_and_annotations_match_jiff() {
+        for year in [
+            "0000", "2024", "-000000", "+000000", "-000001", "-000004", "+009999", "-009999",
+            "-010000", "+010000", "+02024", "-0000001",
+        ] {
+            for date in [
+                "-01-02T01:59:59Z",
+                "-01-02T02:00:00Z",
+                "-02-29T12:00:00Z",
+                "0229T12Z",
+                "1231T235959-05",
+            ] {
+                for suffix in [
+                    "",
+                    "[UTC]",
+                    "[!America/New_York]",
+                    "[Etc/GMT+1][u-ca=iso8601]",
+                    "[+25]",
+                    "[-2359]",
+                    "[+25:59]",
+                    "[+26]",
+                    "[+00:00:01]",
+                    "[x-v=foo-bar][y=1]",
+                    "[!x=1]",
+                    "[X=1]",
+                    "[x=a--b]",
+                    "[x=]",
+                    "[UTC][UTC]",
+                    "[x=1][UTC]",
+                    "[a//b]",
+                    "[1a]",
+                    "[]",
+                    "[UTC",
+                    "[UTC]x",
+                    "[A\nB]",
+                ] {
+                    let text = format!("{year}{date}{suffix}");
+                    assert_eq!(
+                        vesper_root_time(&text),
+                        text.parse::<jiff::Timestamp>().ok(),
+                        "{text}"
+                    );
+                    if year.starts_with(['+', '-']) || !suffix.is_empty() {
+                        assert!(parse_time(&text).is_none(), "{text}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
