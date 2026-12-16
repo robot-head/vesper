@@ -216,3 +216,53 @@ fn shapes_the_walk_does_not_follow_decline() {
     bump[@7, @0](inout s);",
     ));
 }
+
+#[test]
+fn several_locals_may_be_passed_in_any_order() {
+    accept(
+        "struct Stats[@slot: u32, @n: u32] { pkts: u64 }
+fn pair(inout a: Stats[@7, @1], inout b: Stats[@7, @0]) { a.pkts = b.pkts; }
+fn main() -> u64 {
+    let mut s: Stats[@7, @0] = Stats { pkts: 0 };
+    let mut t: Stats[@7, @1] = Stats { pkts: 0 };
+    pair(inout t, inout s);
+    s.pkts
+}
+",
+    );
+}
+
+#[test]
+fn indices_are_validated_before_they_are_erased() {
+    // 300 does not fit the `u8` binder.
+    reject(
+        "struct S[@n: u8] { value: u64 }
+fn f(inout s: S[@300] ~> S[@301]) {}
+fn main() -> u64 { 0 }
+",
+    );
+}
+
+#[test]
+fn a_strong_update_needs_an_exclusive_parameter() {
+    declines(
+        "struct S[@n: u32] { value: u64 }
+fn f[@n: u32](in s: S[@n] ~> S[@(n + 1)]) {}
+fn main() -> u64 {
+    let mut s: S[@0] = S { value: 0 };
+    f[@0](in s);
+    0
+}
+",
+    );
+}
+
+#[test]
+fn types_with_ordinary_generics_are_not_followed() {
+    declines(
+        "struct C[T, @n: u32] { value: T }
+fn f[T, @n: u32](inout c: C[T, @n] ~> C[T, @(n + 1)]) {}
+fn main() -> u64 { 0 }
+",
+    );
+}
