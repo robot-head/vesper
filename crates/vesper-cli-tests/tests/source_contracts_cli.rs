@@ -73,6 +73,12 @@ fn accept(source: &str) {
     assert!(ok && codes.is_empty(), "{source}\n{codes:?}");
 }
 
+/// The source is refused for any reason: a failed proof, or a form the checker declines.
+fn refuse(source: &str) {
+    let (ok, _) = Source::new(source).codes();
+    assert!(!ok, "accepted {source}");
+}
+
 fn reject(source: &str) {
     let (ok, codes) = Source::new(source).codes();
     assert!(
@@ -191,12 +197,48 @@ fn refined_scalars_inside_option() {
     accept(&format!("{get} fn main() -> u64 {{ get(None) }}"));
     reject(&format!("{get} fn main() -> u64 {{ get(Some(0)) }}"));
     reject(&get.replace("None => 1", "None => 0"));
+    // `None` holds no payload, whatever the payload's type.
+    accept("fn pick() -> Option[{ v: bool | v }] { None } fn main() -> u64 { 0 }");
+    // Branches that hold only literals settle against the declared result.
+    let branches = "fn pick(b: bool) -> Option[{ v: u64 | v != 0 }] {
+        if b { Some(1) } else { None }
+    } fn main() -> u64 { 0 }";
+    accept(branches);
+    reject(&branches.replace("Some(1)", "Some(0)"));
+    // An option's predicate may name a parameter after it.
+    accept(
+        "fn get(o: Option[{ v: u8 | v == x }], x: u8) -> u8 {
+            match o { Some(n) => n, None => x }
+        } fn main() -> u64 { 0 }",
+    );
+    // A payload alias that names itself is declined, not followed forever.
+    refuse(
+        "type Loop = Option[Loop]; fn f(x: Loop) -> { v: u8 | v == 1 } { 1 } fn main() -> u64 { 0 }",
+    );
+}
+
+#[test]
+fn a_refinement_the_proof_does_not_cover_is_not_erased() {
+    // The struct field's predicate is not proved, so `proof` verifying must not drop it.
+    refuse(
+        "struct S { n: { v: u8 | v != 0 } }
+        fn proof() -> { v: u8 | v == 1 } { 1 }
+        fn main() -> u8 { let s = S { n: 0 }; s.n }",
+    );
 }
 
 #[test]
 fn refined_option_programs_run() {
     let source = Source::new(NON_ZERO);
-    let out = support::vesper().arg("run").arg(&source.path).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = support::vesper()
+        .arg("run")
+        .arg(&source.path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "7");
 }
