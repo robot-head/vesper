@@ -36,6 +36,7 @@ use self::modes_4axis::{symbol};
 use self::modal_resolve::{function_named};
 use self::ghost::{argument};
 use self::unknown_types::{fn_node, param_node};
+use self::index_check::{valid_type};
 use self::pact_ast::{list_new};
 use self::refine_surface::{refine_surface};
 
@@ -53,6 +54,8 @@ const STRONG_UPDATE_ARGS: u64 = 2;
 const TERM_HEADER: u64 = 2;
 // A touched argument is recorded as its local's slot and its position.
 const PAIR_WORDS: u64 = 2;
+// `inout` as a parameter's or an argument's pass number.
+const PASS_INOUT: u8 = 1;
 
 // Expression, statement and pattern kinds the AST numbers but does not export.
 const EX_ASSIGN_KIND: u8 = 12;
@@ -96,11 +99,25 @@ struct Walk {
     accounted: ChunkSeq[u64],
     // Type nodes of a stateful type the walk placed (parameters, lets).
     placed: u64,
+    owner: FnNode,
     fn_start: u32,
     fn_end: u32,
     status: u8,
     start: u64,
     end: u64
+}
+
+// Whether `slot` is already among the slots of `touched`, which alternates
+// slots and argument positions.
+fn slot_touched(in touched: ChunkSeq[u64], slot: u64) -> bool {
+    let mut k: u64 = 0;
+    while k < touched.len() {
+        if u64_at(in touched, k) == slot {
+            return true;
+        }
+        k = wrapping_add(k, PAIR_WORDS);
+    }
+    false
 }
 
 fn contains(in seq: ChunkSeq[u64], x: u64) -> bool {
@@ -161,6 +178,18 @@ fn is_indexed_adt(in a: Ast, name: u32) -> bool {
         }
     }
     false
+}
+
+// Whether every generic of `name` is an index binder. An ordinary type
+// argument would be erased with the indices, so such a type is not followed.
+fn only_index_generics(in a: Ast, name: u32) -> bool {
+    let generics = adt_generics(in a, name);
+    for i in 0..list_len(in a, generics) {
+        if index_type(in a, name, generic_name(in a, generics, i)) == none() {
+            return false;
+        }
+    }
+    true
 }
 
 // ---------------------------------------------------------------- terms
@@ -297,6 +326,12 @@ fn tracked(in w: Walk, name: u32) -> bool {
 
 // Starts following `name` at the state `ty` writes (its index arguments).
 fn follow(in a: Ast, inout w: Walk, name: u32, ty: u32) {
+    // The indices are erased below, so each must first be well formed: a
+    // declared scalar of its binder, in scope (the gates' own rule).
+    if !valid_type(in a, w.owner, ty) {
+        unsupported(inout w);
+        return;
+    }
     let t = type_at(in a, ty);
     let first = w.pool.len();
     let mut enc = ChunkSeq::new[u64]();
@@ -355,7 +390,7 @@ fn call(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, e: ExprNode) {
         let arg = argument(in a, list_at(in a, e.c, i));
         let x = expr_at(in a, arg.expr);
         if x.kind == EX_NAME && tracked(in w, x.a) {
-            if !known || contains(in touched, find(in w, x.a)) {
+            if !known || slot_touched(in touched, find(in w, x.a)) {
                 unsupported(inout w);
                 return;
             }
@@ -385,6 +420,11 @@ fn call(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, e: ExprNode) {
         let p = param_node(in a, list_at(in a, f.params, position));
         let pre = type_at(in a, pre_of(in a, p.ty));
         let counts = u64_at(in w.counts, slot);
+        // A strong update needs an exclusive parameter and argument.
+        if is_update(in a, p.ty) && (p.pass != PASS_INOUT || arg.pass != PASS_INOUT) {
+            unsupported(inout w);
+            return;
+        }
         if pre.kind != TYPE_NAMED
             || widen_u64(pre.a) != u64_at(in w.adts, slot)
             || list_len(in a, pre.b) != counts
@@ -561,6 +601,9 @@ fn stateful(in a: Ast) -> Option[ChunkSeq[u64]] {
             {
                 return Option::None;
             }
+            if !only_index_generics(in a, pre.a) {
+                return Option::None;
+            }
             if !contains(in states, widen_u64(pre.a)) {
                 states.push(widen_u64(pre.a));
             }
@@ -581,6 +624,7 @@ fn walk_fn(in a: Ast, in states: ChunkSeq[u64], f: FnNode, inout placed: u64) ->
         ever: ChunkSeq::new[u64](),
         accounted: ChunkSeq::new[u64](),
         placed: 0,
+        owner: f,
         fn_start: f.start,
         fn_end: f.end,
         status: STATUS_OK,
@@ -594,6 +638,9 @@ fn walk_fn(in a: Ast, in states: ChunkSeq[u64], f: FnNode, inout placed: u64) ->
             follow(in a, inout w, p.name, pre);
             if is_update(in a, p.ty) {
                 w.placed = wrapping_add(w.placed, 1);
+                if p.pass != PASS_INOUT || !valid_type(in a, f, post_of(in a, p.ty)) {
+                    unsupported(inout w);
+                }
             }
         }
     }
