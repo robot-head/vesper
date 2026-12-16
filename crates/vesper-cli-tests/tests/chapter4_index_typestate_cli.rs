@@ -613,3 +613,31 @@ fn a_body_that_may_return_early_is_not_followed() {
         "two()",
     ));
 }
+
+#[test]
+fn a_state_preserving_update_is_no_transition() {
+    // `settle` keeps the state, so `step`'s own primitive `n + 1` stands.
+    let source = with_transition(
+        "fn settle[@slot: u32, @n: u32](inout self: Stats[@slot, @n] ~> Stats[@slot, @n]) {}
+    fn step[@slot: u32, @n: u32](inout self: Stats[@slot, @n] ~> Stats[@slot, @(n + 1)]) {
+        self.settle();
+        self.pkts = self.pkts +% 1;
+    }",
+        "step()",
+    );
+    accept(&source);
+    runs_to(&source, "1");
+}
+
+#[test]
+fn a_return_inside_a_closure_does_not_leave_the_function() {
+    let source = with_transition(
+        "fn two[@slot: u32, @n: u32](inout self: Stats[@slot, @n] ~> Stats[@slot, @(n + 2)]) {
+        let f = || -> u64 { return 1; };
+        self.record();
+        self.record();
+    }",
+        "two()",
+    );
+    accept(&source);
+}
