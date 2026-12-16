@@ -10,9 +10,9 @@
 // `declined`, and the caller falls back to the enumerating verifier.
 use @vesper/ast::{
     Ast, ExprNode, FnNode, ParamNode, StmtNode, ArgNode, EffectsNode, AdtNode, VariantNode,
-    FieldNode, EX_BLOCK, EX_CALL, EX_IF, EX_LITERAL, EX_NAME, EX_BINARY, EX_UNARY, EX_FIELD,
-    LIT_BOOL, LIT_INT, TYPE_PART_I_EXPR, TYPE_TUPLE, TYPE_NAMED, expr_at, list_at, list_len, lit_at,
-    none, pat_at, type_at, type_name, OUT_STORAGE
+    FieldNode, PatNode, EX_BLOCK, EX_CALL, EX_IF, EX_LITERAL, EX_NAME, EX_BINARY, EX_UNARY,
+    EX_FIELD, LIT_BOOL, LIT_INT, TYPE_PART_I_EXPR, TYPE_TUPLE, TYPE_NAMED, expr_at, list_at,
+    list_len, lit_at, none, pat_at, type_at, type_name, OUT_STORAGE
 };
 use @vesper/ast::generators::{
     EX_ASSIGN, EX_RETURN, EX_INDEX, EX_STRUCT, EX_FOR, EX_RANGE, INFERRED_TYPE, PAT_BIND, STMT_LET
@@ -24,7 +24,7 @@ use @vesper-std/arena::{idx_from_raw};
 use @vesper/sundance::terms::{
     Context, Term, Op, KIND_BOOL, KIND_UNSIGNED, KIND_SIGNED, DEFAULT_INPUT_BITS, PROVED, REFUTED,
     context, truth, boolean, constant, fresh, term, logical_not, bit_not, negate, binary, ite,
-    holds, lit_and, lit_or, assume_under, prove_under_within, MAX_QUERY_GATES
+    holds, lit_and, lit_or, assume_under, prove_under_within, from_literal, MAX_QUERY_GATES
 };
 use @vesper/sundance::word_proof::{opposite};
 use self::source_contracts::{Decision, named, base, before, after};
@@ -105,12 +105,23 @@ const MAX_STORE: u64 = 65536;
 const NEGATIVE: u64 = 1;
 // A loop makes a fresh state for every inference round, so the prover's
 // solver context has room for many more input bits than a straight-line body.
-const PROVER_INPUT_BITS: u64 = 4096;
+const PROVER_INPUT_BITS: u64 = 8192;
 // The solver's default budget leaves relational queries over two free words
 // undecided (`i < n` implies `i + 1 <= n`); this is the pipeline's default.
-const PROVER_PROOF_BUDGET: u64 = 131072;
-const LOOP_MAX_WRITTEN: u64 = 6;
-const LOOP_MAX_QUALIFIERS: u64 = 128;
+const PROVER_PROOF_BUDGET: u64 = 524288;
+const LOOP_MAX_WRITTEN: u64 = 8;
+const LOOP_MAX_QUALIFIERS: u64 = 256;
+// Locals related to each other pairwise only while that stays a small set.
+const LOOP_PAIRWISE_MAX: u64 = 4;
+// Distinct steps tried for a local that grows by a constant per iteration.
+const LOOP_MAX_STEPS: u64 = 4;
+// Larger literals are not taken as steps.
+const LOOP_MAX_STEP: u64 = 65536;
+// A loop that provably runs at most this many times is executed one
+// iteration at a time, which is exact. The total caps the iterations one
+// function may unroll, nested loops included.
+const LOOP_UNROLL_MAX: u64 = 16;
+const LOOP_UNROLL_TOTAL: u64 = 256;
 // The state a loop invariant speaks about: the written locals, the next
 // iteration index, the range bounds and the locals' values at entry.
 const LOOP_FIXED_VARS: u64 = 3;
@@ -167,6 +178,8 @@ struct Prover {
     // Set once a loop has been summarised by its invariant: that state holds
     // more than the real executions, so a counterexample may be spurious.
     approximate: bool,
+    // Loop iterations executed one by one so far.
+    unrolled: u64,
     // A parameter with a postcondition has been written, so an abort now
     // leaves the caller a state that postcondition must cover.
     dirty: bool,
@@ -1951,7 +1964,9 @@ struct LoopSite {
     shape: Shape,
     var: u32,
     body: u32,
-    outer: u64
+    outer: u64,
+    // Constant steps a local may take per iteration; the first is one.
+    steps: ChunkSeq[u64]
 }
 
 fn same_val(x: Val, y: Val) -> bool {
@@ -1983,8 +1998,35 @@ fn assume_fact(inout p: Prover, reach: u64, v: Val) -> bool {
 
 // The solver's view of the loop state: the written locals, the next index,
 // the range bounds, then the locals' values at entry.
+// `entry + step * (index - lo)` for the written local `j`: where a local that
+// grows by `step` per iteration stands at `index`.
+fn stepped_term(
+    inout p: Prover,
+    in site: LoopSite,
+    j: u64,
+    step: u64,
+    index: Term,
+    lo: Term
+) -> Option[Term] {
+    let was = term_of(in p, site.entry_vals.try_get(j).unwrap_or(unknown()))?;
+    if was.kind != KIND_UNSIGNED && was.kind != KIND_SIGNED {
+        return Option::Some(was);
+    }
+    let width = was.bits.len();
+    if width < 64 && wrapping_shr_u64(step, wrapping_u32(width)) != 0 {
+        return Option::Some(was);
+    }
+    let factor = constant(in p.ctx, was.kind, width, step)?;
+    let walked = binary(inout p.ctx, Op::TermSub, in index, in lo)?;
+    let scaled = binary(inout p.ctx, Op::TermMul, in factor, in walked)?;
+    binary(inout p.ctx, Op::TermAdd, in was, in scaled)
+}
+
+// The solver's view of the loop state: the written locals, the next index,
+// the range bounds, the locals' values at entry, then for each local and
+// step where the local would stand after that many iterations.
 fn loop_state(
-    in p: Prover,
+    inout p: Prover,
     in ws: ChunkSeq[Val],
     k: Val,
     in site: LoopSite
@@ -1994,12 +2036,21 @@ fn loop_state(
         let t = term_of(in p, ws.try_get(i).unwrap_or(unknown()))?;
         @vesper/sundance::refine::list_push(inout list, in t);
     }
-    @vesper/sundance::refine::list_push(inout list, in term_of(in p, k)?);
-    @vesper/sundance::refine::list_push(inout list, in term_of(in p, site.lo)?);
+    let index = term_of(in p, k)?;
+    let low = term_of(in p, site.lo)?;
+    @vesper/sundance::refine::list_push(inout list, in index);
+    @vesper/sundance::refine::list_push(inout list, in low);
     @vesper/sundance::refine::list_push(inout list, in term_of(in p, site.hi)?);
     for i in 0..site.entry_vals.len() {
         let t = term_of(in p, site.entry_vals.try_get(i).unwrap_or(unknown()))?;
         @vesper/sundance::refine::list_push(inout list, in t);
+    }
+    for j in 0..site.slots.len() {
+        for si in 0..site.steps.len() {
+            let step = site.steps.try_get(si).unwrap_or(1);
+            let t = stepped_term(inout p, in site, j, step, in index, in low)?;
+            @vesper/sundance::refine::list_push(inout list, in t);
+        }
     }
     Option::Some(list)
 }
@@ -2008,76 +2059,72 @@ fn loop_state(
 // next index, the bounds, its entry value and the other written locals.
 fn loop_candidates(
     n: u64,
+    steps: u64,
     in limits: @vesper/sundance::refine::Limits
 ) -> @vesper/sundance::refine::Candidates {
     let mut c = @vesper/sundance::refine::candidates();
     let index = n;
     let low = wrapping_add(n, 1);
     let high = wrapping_add(n, 2);
+    let derived = wrapping_add(wrapping_mul(n, 2), LOOP_FIXED_VARS);
     for j in 0..n {
         let entry_j = wrapping_add(wrapping_add(n, LOOP_FIXED_VARS), j);
-        @vesper/sundance::refine::add_shape(
-            inout c,
-            @vesper/sundance::refine::SHAPE_LE_VAR,
-            j,
-            index,
-            in limits
-        );
-        @vesper/sundance::refine::add_shape(
-            inout c,
-            @vesper/sundance::refine::SHAPE_LE_VAR,
-            index,
-            j,
-            in limits
-        );
-        @vesper/sundance::refine::add_shape(
-            inout c,
-            @vesper/sundance::refine::SHAPE_EQ_VAR,
-            j,
-            index,
-            in limits
-        );
-        @vesper/sundance::refine::add_shape(
-            inout c,
-            @vesper/sundance::refine::SHAPE_LE_VAR,
-            j,
-            high,
-            in limits
-        );
-        @vesper/sundance::refine::add_shape(
-            inout c,
-            @vesper/sundance::refine::SHAPE_LE_VAR,
-            low,
-            j,
-            in limits
-        );
-        @vesper/sundance::refine::add_shape(
-            inout c,
-            @vesper/sundance::refine::SHAPE_LE_VAR,
-            entry_j,
-            j,
-            in limits
-        );
-        @vesper/sundance::refine::add_shape(
-            inout c,
-            @vesper/sundance::refine::SHAPE_LE_VAR,
-            j,
-            entry_j,
-            in limits
-        );
-        for m in 0..n {
-            if m != j {
-                @vesper/sundance::refine::add_shape(
-                    inout c,
-                    @vesper/sundance::refine::SHAPE_LE_VAR,
-                    j,
-                    m,
-                    in limits
-                );
+        let le = @vesper/sundance::refine::SHAPE_LE_VAR;
+        let eq = @vesper/sundance::refine::SHAPE_EQ_VAR;
+        @vesper/sundance::refine::add_shape(inout c, le, j, index, in limits);
+        @vesper/sundance::refine::add_shape(inout c, le, index, j, in limits);
+        @vesper/sundance::refine::add_shape(inout c, eq, j, index, in limits);
+        @vesper/sundance::refine::add_shape(inout c, le, j, high, in limits);
+        @vesper/sundance::refine::add_shape(inout c, le, low, j, in limits);
+        @vesper/sundance::refine::add_shape(inout c, le, entry_j, j, in limits);
+        @vesper/sundance::refine::add_shape(inout c, le, j, entry_j, in limits);
+        for si in 0..steps {
+            let walked = wrapping_add(derived, wrapping_add(wrapping_mul(j, steps), si));
+            @vesper/sundance::refine::add_shape(inout c, eq, j, walked, in limits);
+            @vesper/sundance::refine::add_shape(inout c, le, j, walked, in limits);
+        }
+        if n <= LOOP_PAIRWISE_MAX {
+            for m in 0..n {
+                if m != j {
+                    @vesper/sundance::refine::add_shape(inout c, le, j, m, in limits);
+                }
             }
         }
     }
     c
+}
+
+// The integer literals of a loop body that a local may step by, one first.
+fn loop_steps(in a: Ast, body: u32) -> ChunkSeq[u64] {
+    let mut steps = ChunkSeq::new[u64]();
+    steps.push(1);
+    let span = expr_at(in a, body);
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, wrapping_u32(i));
+        if e.kind != EX_LITERAL || e.start < span.start || e.end > span.end {
+            continue;
+        }
+        let lit = lit_at(in a, e.a);
+        if lit.kind != LIT_INT
+            || lit.neg
+            || lit.hi != 0
+            || lit.bits == 0
+            || lit.bits > LOOP_MAX_STEP
+            || steps.len() >= LOOP_MAX_STEPS
+        {
+            continue;
+        }
+        let mut seen = false;
+        for j in 0..steps.len() {
+            if steps.try_get(j) == Option::Some(lit.bits) {
+                seen = true;
+            }
+        }
+        if !seen {
+            steps.push(lit.bits);
+        }
+    }
+    steps
 }
 
 // A fresh value for each local the loop writes, in the frame.
@@ -2110,6 +2157,13 @@ fn written_now(in fr: Frame, in site: LoopSite) -> ChunkSeq[Val] {
 // A written local that equals the loop index is that term itself: no fresh
 // word for the solver to relate, so equalities stay trivial to prove. Whether
 // a local equals the index is the alive state of its equality candidate.
+fn stepped_val(inout p: Prover, in site: LoopSite, j: u64, step: u64, index: Val) -> Option[Val] {
+    let at_index = term_of(in p, index)?;
+    let low = term_of(in p, site.lo)?;
+    let t = stepped_term(inout p, in site, j, step, in at_index, in low)?;
+    Option::Some(intern(inout p, in t))
+}
+
 fn bind_index_equalities(
     inout p: Prover,
     inout fr: Frame,
@@ -2120,25 +2174,49 @@ fn bind_index_equalities(
     in ws: ChunkSeq[Val]
 ) -> ChunkSeq[Val] {
     let mut bound = ChunkSeq::new[Val]();
-    for i in 0..site.slots.len() {
+    let n = site.slots.len();
+    let steps = site.steps.len();
+    let derived = wrapping_add(wrapping_mul(n, 2), LOOP_FIXED_VARS);
+    for i in 0..n {
         let current = ws.try_get(i).unwrap_or(unknown());
+        let mut value = current;
         let equal = @vesper/sundance::refine::alive_shape(
             in inf,
             in cands,
             @vesper/sundance::refine::SHAPE_EQ_VAR,
             i,
-            site.slots.len()
+            n
         );
         if equal && same_shape(shape_of(index), shape_of(current)) {
+            value = index;
+        } else {
+            for si in 0..steps {
+                let walked = wrapping_add(derived, wrapping_add(wrapping_mul(i, steps), si));
+                if @vesper/sundance::refine::alive_shape(
+                    in inf,
+                    in cands,
+                    @vesper/sundance::refine::SHAPE_EQ_VAR,
+                    i,
+                    walked
+                ) {
+                    let step = site.steps.try_get(si).unwrap_or(1);
+                    if let Option::Some(made) = stepped_val(inout p, in site, i, step, index) {
+                        if same_shape(shape_of(made), shape_of(current)) {
+                            value = made;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !same_val(value, current) {
             let slot = site.slots.try_get(i).unwrap_or(0);
             let _ = fr.locals.try_set(
                 slot,
-                Local { name: site.names.try_get(i).unwrap_or(none()), val: index }
+                Local { name: site.names.try_get(i).unwrap_or(none()), val: value }
             );
-            bound.push(index);
-        } else {
-            bound.push(current);
         }
+        bound.push(value);
     }
     bound
 }
@@ -2168,7 +2246,7 @@ fn start_iteration(
         p.declined = true;
         return unknown();
     }
-    let pre = match loop_state(in p, in ws, k, in site) {
+    let pre = match loop_state(inout p, in ws, k, in site) {
         Option::Some(v) => v,
         Option::None => {
             p.declined = true;
@@ -2238,7 +2316,7 @@ fn inference_round(
     };
     let next = apply(inout p, Op::TermAdd, k, one, site.outer);
     let ws = written_now(in fr, in site);
-    let post = match loop_state(in p, in ws, next, in site) {
+    let post = match loop_state(inout p, in ws, next, in site) {
         Option::Some(v) => v,
         Option::None => {
             p.declined = true;
@@ -2257,6 +2335,113 @@ fn inference_round(
     );
     let _ = round_dbg;
     !p.declined
+}
+
+// The fewest iterations `for i in lo..hi` can be shown to have on every path
+// that reaches it: the range is empty or `hi - lo` is at most that many.
+fn trip_bound(inout p: Prover, lo: Val, hi: Val, s: Shape, reach: u64) -> Option[u64] {
+    let low = term_of(in p, lo)?;
+    let high = term_of(in p, hi)?;
+    let empty = binary(inout p.ctx, Op::TermLe, in high, in low)?;
+    let empty_wire = holds(inout p.ctx, in empty)?;
+    let diff = binary(inout p.ctx, Op::TermSub, in high, in low)?;
+    // No small bound means no unrolling, found by the largest one first.
+    let mut n = LOOP_UNROLL_MAX;
+    let mut best: Option[u64] = Option::None;
+    loop {
+        let limit = constant(in p.ctx, s.kind, s.width, n)?;
+        let within = binary(inout p.ctx, Op::TermLe, in diff, in limit)?;
+        let within_wire = holds(inout p.ctx, in within)?;
+        let claim = lit_or(inout p.ctx, empty_wire, within_wire)?;
+        let goal = from_literal(in p.ctx, claim, truth(in p.ctx));
+        let verdict = prove_under_within(
+            inout p.ctx,
+            reach,
+            in goal,
+            MAX_QUERY_GATES,
+            PROVER_PROOF_BUDGET
+        );
+        if verdict != PROVED {
+            return best;
+        }
+        best = Option::Some(n);
+        if n == 0 {
+            return best;
+        }
+        n = wrapping_sub(n, 1);
+    }
+}
+
+// `for i in lo..hi` with at most `n` iterations: each is the body under the
+// guard `index < hi`, merged like the arm of an `if` with nothing else.
+fn unrolled_for(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    pat: PatNode,
+    lo: Val,
+    hi: Val,
+    s: Shape,
+    n: u64,
+    depth: u64
+) -> Val {
+    let one = match constant(in p.ctx, s.kind, s.width, 1) {
+        Option::Some(t) => intern(inout p, in t),
+        Option::None => return unknown(),
+    };
+    let mut index = lo;
+    for _t in 0..n {
+        let below = apply(inout p, Op::TermLt, index, hi, fr.reach);
+        let guard = match term_of(in p, below) {
+            Option::Some(t) => t.bits.try_get(0).unwrap_or(p.ctx.falsity),
+            Option::None => return unknown(),
+        };
+        let outer = fr.reach;
+        let saved = fr.locals.len();
+        let before = copy_locals(in fr.locals);
+        fr.reach = match lit_and(inout p.ctx, outer, guard) {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        };
+        fr.locals.push(Local { name: pat.a, val: index });
+        let _ = evaluate(in a, inout p, inout fr, in entry, e.c, unknown_shape(), depth);
+        fr.locals.truncate(saved);
+        let reach_body = fr.reach;
+        let after = copy_locals(in fr.locals);
+        restore(inout fr.locals, in before);
+        fr.reach = match lit_and(inout p.ctx, outer, opposite(guard)) {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        };
+        if p.declined || p.failure.is_some() {
+            return unknown();
+        }
+        fr.reach = match lit_or(inout p.ctx, reach_body, fr.reach) {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        };
+        if fr.locals.len() != after.len() {
+            return unknown();
+        }
+        for i in 0..after.len() {
+            let ran = after.try_get(i).unwrap_or(Local { name: none(), val: unknown() });
+            let skipped = fr.locals.try_get(i).unwrap_or(ran);
+            if !same_val(ran.val, skipped.val) {
+                let merged = merge_val(inout p, guard, ran.val, skipped.val);
+                if merged.kind == V_UNKNOWN {
+                    return unknown();
+                }
+                let _ = fr.locals.try_set(i, Local { name: ran.name, val: merged });
+            }
+        }
+        index = apply(inout p, Op::TermAdd, index, one, reach_body);
+        if index.kind == V_UNKNOWN {
+            return unknown();
+        }
+    }
+    unit()
 }
 
 // `for i in lo..hi { body }`. The body may write locals of the enclosing
@@ -2296,6 +2481,15 @@ fn for_value(
     hi = fit(inout p, hi, s);
     if !same_shape(shape_of(lo), s) || !same_shape(shape_of(hi), s) {
         return unknown();
+    }
+    // A loop with a small provable trip count is executed, not summarised.
+    if p.unrolled < LOOP_UNROLL_TOTAL {
+        if let Option::Some(n) = trip_bound(inout p, lo, hi, s, fr.reach) {
+            if wrapping_add(p.unrolled, n) <= LOOP_UNROLL_TOTAL {
+                p.unrolled = wrapping_add(p.unrolled, n);
+                return unrolled_for(in a, inout p, inout fr, in entry, e, pat, lo, hi, s, n, depth);
+            }
+        }
     }
     let outer = fr.reach;
     let saved = fr.locals.len();
@@ -2352,15 +2546,16 @@ fn for_value(
         shape: s,
         var: pat.a,
         body: e.c,
-        outer: outer
+        outer: outer,
+        steps: loop_steps(in a, e.c)
     };
     let mut limits = @vesper/sundance::refine::default_limits();
     limits.max_qualifiers = LOOP_MAX_QUALIFIERS;
-    let cands = loop_candidates(site.slots.len(), in limits);
+    let cands = loop_candidates(site.slots.len(), site.steps.len(), in limits);
     let mut inf = @vesper/sundance::refine::inference(in cands, in limits);
     // The invariant has to hold when the loop is entered, at index `lo`.
     let none_functions = @vesper/sundance::refine::functions();
-    let start = match loop_state(in p, in site.entry_vals, lo, in site) {
+    let start = match loop_state(inout p, in site.entry_vals, lo, in site) {
         Option::Some(v) => v,
         Option::None => {
             p.quiet = was_quiet;
@@ -2444,7 +2639,7 @@ fn for_value(
         exit_index,
         in havoc
     );
-    let end = match loop_state(in p, in exits, exit_index, in site) {
+    let end = match loop_state(inout p, in exits, exit_index, in site) {
         Option::Some(v) => v,
         Option::None => {
             p.declined = true;
@@ -2810,6 +3005,7 @@ fn verify_function(in a: Ast, f: FnNode) -> Decision {
         declined: false,
         quiet: false,
         approximate: false,
+        unrolled: 0,
         dirty: false,
         failure: Option::None,
         result: result_shape,

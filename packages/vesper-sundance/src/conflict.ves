@@ -73,6 +73,36 @@ fn assignment(in trail: Trail, lit: u64) -> Option[u64] {
     Option::None
 }
 
+// The trail index of each variable's assignment, plus one; zero when unassigned.
+fn trail_positions(in trail: Trail) -> ChunkSeq[u64] {
+    let mut positions = ChunkSeq::new[u64]();
+    for i in 0..len(in trail) {
+        let variable = literal(in trail, i).unwrap_or(0) / LITERAL_RADIX;
+        if variable >= positions.len() {
+            positions.resize(wrapping_add(variable, 1), 0);
+        }
+        let _ = positions.try_set(variable, wrapping_add(i, 1));
+    }
+    positions
+}
+
+// `assignment` through the position table: the index of the assignment that
+// falsifies this literal. Unassigned or true literals are rejected.
+fn position_of(in trail: Trail, in positions: ChunkSeq[u64], lit: u64) -> Option[u64] {
+    let actual = match value(in trail, lit / LITERAL_RADIX) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if actual == (lit % LITERAL_RADIX == 0) {
+        return Option::None;
+    }
+    let at_index = at(in positions, lit / LITERAL_RADIX);
+    if at_index == 0 {
+        return Option::None;
+    }
+    Option::Some(wrapping_sub(at_index, 1))
+}
+
 // Discover a deterministic RUP hint chain, checking it in the certificate
 // kernel before returning. Each scan spends budget even if it makes no step.
 pub fn rup_hints(
@@ -151,10 +181,14 @@ pub fn analyze(
         return Option::None;
     }
     let mut remaining = budget;
+    let positions = trail_positions(in trail);
+    // The reasons of the literals resolved away, with their trail positions.
+    let mut used_at = ChunkSeq::new[u64]();
+    let mut used_reason = ChunkSeq::new[u64]();
     let mut clause = ChunkSeq::new[u64]();
     for i in at(in offsets, conflict)..at(in offsets, wrapping_add(conflict, 1)) {
         let lit = at(in literals, i);
-        if assignment(in trail, lit) == Option::None {
+        if position_of(in trail, in positions, lit) == Option::None {
             return Option::None;
         }
         if !contains(in clause, lit) {
@@ -166,7 +200,7 @@ pub fn analyze(
         let mut latest = len(in trail);
         let mut backtrack: u64 = 0;
         for i in 0..clause.len() {
-            let index = match assignment(in trail, at(in clause, i)) {
+            let index = match position_of(in trail, in positions, at(in clause, i)) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
             };
@@ -181,10 +215,25 @@ pub fn analyze(
             }
         }
         if current == 1 {
-            let hints = match rup_hints(in literals, in offsets, in clause, inout remaining) {
-                Option::Some(v) => v,
-                Option::None => return Option::None,
-            };
+            // Propagating the negated clause replays the resolution: each
+            // resolved literal's reason becomes unit in trail order, and the
+            // conflict clause is falsified last.
+            // The hint chain costs one unit per clause it names.
+            let cost = wrapping_add(used_reason.len(), 1);
+            if remaining < cost {
+                return Option::None;
+            }
+            remaining = wrapping_sub(remaining, cost);
+            let mut hints = ChunkSeq::new[u64]();
+            let mut k = used_reason.len();
+            while k != 0 {
+                k = wrapping_sub(k, 1);
+                hints.push(at(in used_reason, k));
+            }
+            hints.push(conflict);
+            if !check_rup(in literals, in offsets, in clause, in hints) {
+                return Option::None;
+            }
             return Option::Some(Learned { clause: clause, hints: hints, backtrack: backtrack });
         }
         if current == 0 || remaining == 0 {
@@ -199,6 +248,8 @@ pub fn analyze(
         if source >= wrapping_sub(offsets.len(), 1) {
             return Option::None;
         }
+        used_at.push(latest);
+        used_reason.push(source);
         let mut next = ChunkSeq::new[u64]();
         for i in 0..clause.len() {
             let lit = at(in clause, i);
@@ -212,7 +263,7 @@ pub fn analyze(
             if lit == assigned {
                 pivot_found = true;
             } else {
-                let earlier = match assignment(in trail, lit) {
+                let earlier = match position_of(in trail, in positions, lit) {
                     Option::Some(v) => v,
                     Option::None => return Option::None,
                 };

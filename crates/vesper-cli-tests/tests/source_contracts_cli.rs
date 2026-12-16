@@ -204,13 +204,50 @@ fn counting_loops_prove_from_an_inferred_invariant() {
         }
         fn main() -> u64 { tally(7) }",
     );
-    // A claim the loop does not support is never accepted, whatever the
-    // invariant: the state after a loop holds more than the real executions,
-    // so a counterexample there is not reported either.
-    decline(&COUNTING.replace("r <= 4", "r <= 3"));
-    decline(&COUNTING.replace("c <= 4", "c <= 5"));
-    decline(&COUNTING.replace("a +% 1", "a +% 2"));
+    // Loops with a small trip count run exactly, so a claim they do not
+    // support gets a real counterexample.
+    reject(&COUNTING.replace("r <= 4", "r <= 3"));
+    reject(&COUNTING.replace("c <= 4", "c <= 5"));
+    reject(&COUNTING.replace("a +% 1", "a +% 2"));
+    // Without a bound on the count the loop cannot be summarised.
     decline(&COUNTING.replace("{ c: u64 | c <= 4 }", "u64"));
+}
+
+#[test]
+fn loops_with_other_steps_ranges_and_nesting() {
+    accept(
+        "fn g(c: { c: u64 | c <= 4 }) -> { r: u64 | r <= 400 } {
+            let mut a: u64 = 0;
+            for i in 0..c {
+                a = a +% 100;
+            }
+            a
+        }
+        fn main() -> u64 { g(4) }",
+    );
+    accept(
+        "fn f(c: { c: u64 | c <= 4 }) -> { r: u64 | r <= 4 } {
+            let mut a: u64 = 0;
+            for i in 2..c {
+                a = a +% 2;
+            }
+            a
+        }
+        fn main() -> u64 { f(4) }",
+    );
+    let nested =
+        "fn nested(n: { n: u64 | n <= 3 }, m: { m: u64 | m <= 3 }) -> { r: u64 | r <= 9 } {
+            let mut a: u64 = 0;
+            for i in 0..n {
+                for j in 0..m {
+                    a = a +% 1;
+                }
+            }
+            a
+        }
+        fn main() -> u64 { nested(3, 3) }";
+    accept(nested);
+    reject(&nested.replace("r <= 9", "r <= 8"));
 }
 
 const INDEXED: &str = "fn need(v: { v: u64 | v < 4 }) -> { r: u64 | r < 4 } { v }
@@ -227,7 +264,7 @@ const INDEXED: &str = "fn need(v: { v: u64 | v < 4 }) -> { r: u64 | r < 4 } { v 
 fn loop_bodies_keep_their_own_obligations() {
     // The index stays below a bound of four, so the precondition holds.
     accept(INDEXED);
-    decline(&INDEXED.replace("c <= 4", "c <= 5"));
+    reject(&INDEXED.replace("c <= 4", "c <= 5"));
     accept(
         "fn bump(x: { v: u64 | v <= 100 }) -> { r: u64 | r == x + 1 } { x +% 1 }
         fn climb(c: { c: u64 | c <= 4 }) -> { r: u64 | r <= 4 } {
