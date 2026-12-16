@@ -133,7 +133,7 @@ const OPTION_KIDS: u64 = 2;
 const RESULT_NAME: Str = "Result";
 const OK_NAME: Str = "Ok";
 const ERR_NAME: Str = "Err";
-const RESULT_ARGS: u64 = 2;
+pub const RESULT_ARGS: u64 = 2;
 const RESULT_KIDS: u64 = 3;
 // `Some(e)`, `Ok(e)` and `Err(e)` each take one argument.
 const VARIANT_CONSTRUCTOR_ARGS: u64 = 1;
@@ -406,8 +406,6 @@ fn type_shape_at(in a: Ast, ty: u32, depth: u64) -> Shape {
         let ok = result_arg(in a, plain, RESULT_OK_ARG);
         let err = result_arg(in a, plain, RESULT_ERR_ARG);
         if depth < PRODUCT_DEPTH
-            && !refined_type(in a, ok)
-            && !refined_type(in a, err)
             && typed(type_shape_at(in a, ok, depth +% 1))
             && typed(type_shape_at(in a, err, depth +% 1))
         {
@@ -829,7 +827,7 @@ fn enum_slot(info: EnumInfo, first: bool) -> u64 {
 }
 
 // The `index`th type argument of a `Result[T, E]`, none for any other type.
-fn result_arg(in a: Ast, ty: u32, index: u64) -> u32 {
+pub fn result_arg(in a: Ast, ty: u32, index: u64) -> u32 {
     let plain = base(in a, resolve(in a, ty));
     let node = type_at(in a, plain);
     if node.kind == TYPE_NAMED
@@ -857,10 +855,15 @@ fn result_pack(inout p: Prover, tag: Val, ok: Val, err: Val) -> Val {
     make_product(inout p, in kids, in labels)
 }
 
-// An `Option` whose payload carries a predicate the proof must keep.
+// An `Option` or `Result` whose payload carries a predicate the proof must keep.
 fn refined_option(in a: Ast, ty: u32) -> bool {
     let payload = option_payload(in a, ty);
-    payload != none() && refined_type(in a, payload)
+    if payload != none() {
+        return refined_type(in a, payload);
+    }
+    result_type(in a, ty)
+        && (refined_type(in a, result_arg(in a, ty, RESULT_OK_ARG))
+            || refined_type(in a, result_arg(in a, ty, RESULT_ERR_ARG)))
 }
 
 fn option_pack(inout p: Prover, tag: Val, item: Val) -> Val {
@@ -3106,6 +3109,50 @@ fn assume_pred(
     true
 }
 
+// The predicate of each side of a `Result`, proved on the paths where that side is held.
+fn check_result(
+    in a: Ast,
+    inout p: Prover,
+    reach: u64,
+    v: Val,
+    written: u32,
+    in old: ChunkSeq[Local],
+    start: u32,
+    end: u32
+) -> bool {
+    if v.kind != V_PRODUCT || v.width != RESULT_KIDS {
+        p.declined = true;
+        return false;
+    }
+    let wire = match option_wire(in p, v) {
+        Option::Some(w) => w,
+        Option::None => {
+            p.declined = true;
+            return false;
+        },
+    };
+    for side in 0..RESULT_ARGS {
+        let ok_side = side == RESULT_OK_ARG;
+        let pred = pred_of(in a, result_arg(in a, written, side));
+        if pred.state == PRED_NONE {
+            continue;
+        }
+        let held = if ok_side { wire } else { opposite(wire) };
+        let present = match lit_and(inout p.ctx, reach, held) {
+            Option::Some(r) => r,
+            Option::None => {
+                p.declined = true;
+                return false;
+            },
+        };
+        let slot = if ok_side { RESULT_OK } else { RESULT_ERR };
+        if !check(in a, inout p, present, in pred, kid(in p, v, slot), in old, start, end) {
+            return false;
+        }
+    }
+    true
+}
+
 // The payload's predicate, proved on the paths where the option holds a value.
 fn check_option(
     in a: Ast,
@@ -3117,6 +3164,9 @@ fn check_option(
     start: u32,
     end: u32
 ) -> bool {
+    if result_type(in a, written) {
+        return check_result(in a, inout p, reach, v, written, in old, start, end);
+    }
     let payload = option_payload(in a, written);
     if payload == none() {
         return true;
@@ -3207,6 +3257,48 @@ fn assume_fields(in a: Ast, inout p: Prover, reach: u64, v: Val, written: u32, d
     true
 }
 
+// The same predicates as facts about a `Result` that came from outside.
+fn assume_result(
+    in a: Ast,
+    inout p: Prover,
+    reach: u64,
+    v: Val,
+    written: u32,
+    in old: ChunkSeq[Local]
+) -> bool {
+    if v.kind != V_PRODUCT || v.width != RESULT_KIDS {
+        p.declined = true;
+        return false;
+    }
+    let wire = match option_wire(in p, v) {
+        Option::Some(w) => w,
+        Option::None => {
+            p.declined = true;
+            return false;
+        },
+    };
+    for side in 0..RESULT_ARGS {
+        let ok_side = side == RESULT_OK_ARG;
+        let pred = pred_of(in a, result_arg(in a, written, side));
+        if pred.state == PRED_NONE {
+            continue;
+        }
+        let held = if ok_side { wire } else { opposite(wire) };
+        let present = match lit_and(inout p.ctx, reach, held) {
+            Option::Some(r) => r,
+            Option::None => {
+                p.declined = true;
+                return false;
+            },
+        };
+        let slot = if ok_side { RESULT_OK } else { RESULT_ERR };
+        if !assume_pred(in a, inout p, present, in pred, kid(in p, v, slot), in old) {
+            return false;
+        }
+    }
+    true
+}
+
 // The same predicate as a fact about an option that came from outside.
 fn assume_option(
     in a: Ast,
@@ -3216,6 +3308,9 @@ fn assume_option(
     written: u32,
     in old: ChunkSeq[Local]
 ) -> bool {
+    if result_type(in a, written) {
+        return assume_result(in a, inout p, reach, v, written, in old);
+    }
     if !assume_fields(in a, inout p, reach, v, written, 0) {
         return false;
     }
@@ -5331,7 +5426,7 @@ fn mark_placed(inout placed: ChunkSeq[bool], node: u32) {
     let _ = placed.try_set(widen_u64(node), true);
 }
 
-// A type a proof reads: the type itself and, for an `Option`, its payload,
+// A type a proof reads: the type itself and, for an `Option` or `Result`, its payloads,
 // whose predicate the pair of tag and payload keeps (`option_pack`). Only a
 // parameter, a result and a `let` are read that way: an alias declaration (its
 // uses can be struct fields) and a strong update's `before` and `after` types
@@ -5349,6 +5444,13 @@ fn mark_read(in a: Ast, inout placed: ChunkSeq[bool], node: u32) {
         && list_len(in a, plain.b) == 1
     {
         mark_placed(inout placed, list_at(in a, plain.b, 0));
+    }
+    if plain.kind == TYPE_NAMED
+        && named(in a, plain.a, in RESULT_NAME)
+        && list_len(in a, plain.b) == RESULT_ARGS
+    {
+        mark_placed(inout placed, list_at(in a, plain.b, RESULT_OK_ARG));
+        mark_placed(inout placed, list_at(in a, plain.b, RESULT_ERR_ARG));
     }
 }
 
