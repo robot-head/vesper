@@ -2936,6 +2936,20 @@ trivia, contextual names, calls, indexing, malformed paths and both
 empty intervals. Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering stage2_parser_restores_depth_across_expression_entries`.
 
+## Chapter 1 binary and expression mutual recursion (#7802)
+
+Owner review required. Gaps 10 and 21 remain open. The generated default
+binary call and the assignment expression call now refer to each other.
+For core inputs with height headroom and byte precedence floors, the
+binary unfoldings stabilize and the common fixed point determines both
+results independently of loop seeds. Remaining assumptions include the
+postfix body and preservation by the other expression variants.
+
+Reproduce with `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+Focused Lean 4.35.0 kernel replay checked 16,771 declarations for 11 new
+and 11 affected claims with 113 required dependencies. The only axioms
+were `propext`, `Classical.choice` and `Quot.sound`, with no macro markers.
+
 ## Chapter 1 generated expression dispatch (#7802)
 
 Owner review required. Gaps 10 and 21 remain open. The expression body
