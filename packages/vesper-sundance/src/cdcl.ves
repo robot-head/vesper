@@ -68,7 +68,10 @@ pub struct Session {
     // significant first, so this decides comparator and adder cones from the
     // top bit down, where propagation does the most work. Empty means the
     // plain clause scan.
-    input_order: ChunkSeq[u64]
+    input_order: ChunkSeq[u64],
+    // Whether the search checks its own proof; a caller that checks it
+    // again anyway skips this.
+    verify_proof: bool
 }
 
 pub fn begin(
@@ -130,7 +133,8 @@ fn begin_bounded(
         proof: proof,
         ready: true,
         accepts_clause: false,
-        input_order: ChunkSeq::new[u64]()
+        input_order: ChunkSeq::new[u64](),
+        verify_proof: true
     })
 }
 
@@ -181,39 +185,91 @@ fn append_assumption(inout session: Session, in clause: ChunkSeq[u64], more: boo
     true
 }
 
-fn replay(in session: Session) -> Option[Proof] {
+// The proof the search found, cut down to the learned clauses its final
+// step actually rests on, then checked by the kernel when `verify` asks.
+// Steps only cite earlier clauses, so one backward pass finds the used ones.
+fn replay(in session: Session, verify: bool) -> Option[Proof] {
     let count = wrapping_sub(session.assumption_offsets.len(), 1);
-    let mut hints = ChunkSeq::new[u64]();
-    for i in 0..session.proof.hints.len() {
-        let index = at(in session.proof.hints, i);
-        let ordinal = match session.ordinals.try_get(index) {
-            Option::Some(value) => value,
-            Option::None => return Option::None,
-        };
-        hints.push(
-            if session.derived.try_get(index).unwrap_or(false) {
-                wrapping_add(count, ordinal)
-            } else {
-                ordinal
-            }
-        );
+    let steps = wrapping_sub(session.proof.offsets.len(), 1);
+    let mut used = ChunkSeq::new[bool]();
+    used.resize(steps, false);
+    let mut mapped = ChunkSeq::new[u64]();
+    mapped.resize(steps, 0);
+    let mut kept: u64 = 0;
+    if steps != 0 {
+        let _ = used.try_set(wrapping_sub(steps, 1), true);
     }
-    if !check_refutation(
-        in session.assumptions,
-        in session.assumption_offsets,
-        in session.proof.literals,
-        in session.proof.offsets,
-        in hints,
-        in session.proof.hint_offsets
-    ) {
+    let mut step = steps;
+    while step != 0 {
+        step = wrapping_sub(step, 1);
+        if used.try_get(step).unwrap_or(false) {
+            for i in at(in session.proof.hint_offsets, step)..at(
+                in session.proof.hint_offsets,
+                wrapping_add(step, 1)
+            ) {
+                let index = at(in session.proof.hints, i);
+                if session.derived.try_get(index).unwrap_or(false) {
+                    let ordinal = session.ordinals.try_get(index).unwrap_or(steps);
+                    if ordinal >= step {
+                        return Option::None;
+                    }
+                    let _ = used.try_set(ordinal, true);
+                }
+            }
+        }
+    }
+    let mut trimmed = Proof {
+        literals: ChunkSeq::new[u64](),
+        offsets: ChunkSeq::new[u64](),
+        hints: ChunkSeq::new[u64](),
+        hint_offsets: ChunkSeq::new[u64]()
+    };
+    trimmed.offsets.push(0);
+    trimmed.hint_offsets.push(0);
+    for step in 0..steps {
+        if used.try_get(step).unwrap_or(false) {
+            let _ = mapped.try_set(step, kept);
+            kept = wrapping_add(kept, 1);
+            for j in at(in session.proof.offsets, step)..at(
+                in session.proof.offsets,
+                wrapping_add(step, 1)
+            ) {
+                trimmed.literals.push(at(in session.proof.literals, j));
+            }
+            trimmed.offsets.push(trimmed.literals.len());
+            for i in at(in session.proof.hint_offsets, step)..at(
+                in session.proof.hint_offsets,
+                wrapping_add(step, 1)
+            ) {
+                let index = at(in session.proof.hints, i);
+                let ordinal = match session.ordinals.try_get(index) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None,
+                };
+                trimmed.hints.push(
+                    if session.derived.try_get(index).unwrap_or(false) {
+                        wrapping_add(count, mapped.try_get(ordinal).unwrap_or(0))
+                    } else {
+                        ordinal
+                    }
+                );
+            }
+            trimmed.hint_offsets.push(trimmed.hints.len());
+        }
+    }
+    if verify
+        && !check_refutation(
+            in session.assumptions,
+            in session.assumption_offsets,
+            in trimmed.literals,
+            in trimmed.offsets,
+            in trimmed.hints,
+            in trimmed.hint_offsets
+        )
+    {
         return Option::None;
     }
-    Option::Some(Proof {
-        literals: copy(in session.proof.literals),
-        offsets: copy(in session.proof.offsets),
-        hints: hints,
-        hint_offsets: copy(in session.proof.hint_offsets)
-    })
+    Option::Some(trimmed)
 }
 
 pub fn search(
@@ -234,7 +290,7 @@ pub fn search_seeded(
     budget: u64,
     seed: u64
 ) -> Result {
-    search_inputs_first(in input, in input_offsets, variables, budget, seed, 0, false)
+    search_inputs_first(in input, in input_offsets, variables, budget, seed, 0, false, true)
 }
 
 fn occurring_inputs(in literals: ChunkSeq[u64], inputs: u64, ascending: bool) -> ChunkSeq[u64] {
@@ -271,12 +327,14 @@ pub fn search_inputs_first(
     budget: u64,
     seed: u64,
     inputs: u64,
-    ascending: bool
+    ascending: bool,
+    verify: bool
 ) -> Result {
     let mut session = match begin(in input, in input_offsets, variables) {
         Option::Some(value) => value,
         Option::None => return empty(INVALID),
     };
+    session.verify_proof = verify;
     if inputs <= variables {
         session.input_order = occurring_inputs(in session.literals, inputs, ascending);
     }
@@ -316,7 +374,7 @@ pub fn root_refutation(
     let mut remaining = budget;
     let hints = root_hints(in session, conflict, in empty_clause, inout remaining)?;
     add_step(inout session.proof, in empty_clause, in hints);
-    replay(in session)
+    replay(in session, session.verify_proof)
 }
 
 // Derive each root assignment as a unit clause from its reason and the units
@@ -346,7 +404,7 @@ fn unit_refutation(inout session: Session, conflict: u64) -> Option[Proof] {
     hints.push(conflict);
     let empty_clause = ChunkSeq::new[u64]();
     add_step(inout session.proof, in empty_clause, in hints);
-    replay(in session)
+    replay(in session, session.verify_proof)
 }
 
 // The unit clause of each literal in the clause other than `kept`, which must
@@ -425,7 +483,7 @@ fn solve_seeded(inout session: Session, budget: u64, seed: u64) -> Result {
                     Option::None => return empty(UNKNOWN),
                 };
                 add_step(inout session.proof, in final_clause, in hints);
-                let checked = replay(in session);
+                let checked = replay(in session, session.verify_proof);
                 match checked {
                     Option::Some(p) =>
                         return Result {

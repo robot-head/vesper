@@ -182,39 +182,52 @@ pub fn analyze(
     }
     let mut remaining = budget;
     let positions = trail_positions(in trail);
-    // The reasons of the literals resolved away, with their trail positions.
-    let mut used_at = ChunkSeq::new[u64]();
+    // The literals of the clause so far, as a table over literals; `list`
+    // keeps their order and may hold ones resolved away since.
+    let mut present = ChunkSeq::new[bool]();
+    present
+        .resize(wrapping_add(wrapping_mul(positions.len(), LITERAL_RADIX), LITERAL_RADIX), false);
+    let mut list = ChunkSeq::new[u64]();
+    // How many of them were assigned at the current decision level.
+    let mut current: u64 = 0;
+    let top = level(in trail);
+    // The reasons of the literals resolved away, in resolution order.
     let mut used_reason = ChunkSeq::new[u64]();
-    let mut clause = ChunkSeq::new[u64]();
     for i in at(in offsets, conflict)..at(in offsets, wrapping_add(conflict, 1)) {
         let lit = at(in literals, i);
-        if position_of(in trail, in positions, lit) == Option::None {
-            return Option::None;
-        }
-        if !contains(in clause, lit) {
-            clause.push(lit);
-        }
-    }
-    loop {
-        let mut current: u64 = 0;
-        let mut latest = len(in trail);
-        let mut backtrack: u64 = 0;
-        for i in 0..clause.len() {
-            let index = match position_of(in trail, in positions, at(in clause, i)) {
-                Option::Some(v) => v,
-                Option::None => return Option::None,
-            };
-            let assigned_level = assignment_level(in trail, index).unwrap_or(0);
-            if assigned_level == level(in trail) {
+        let index = match position_of(in trail, in positions, lit) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if !present.try_get(lit).unwrap_or(true) {
+            let _ = present.try_set(lit, true);
+            list.push(lit);
+            if assignment_level(in trail, index).unwrap_or(0) == top {
                 current = wrapping_add(current, 1);
-                if latest == len(in trail) || index > latest {
-                    latest = index;
-                }
-            } else if assigned_level > backtrack {
-                backtrack = assigned_level;
             }
         }
+    }
+    // Walks the trail backwards: the latest current-level assignment whose
+    // falsified literal is still in the clause is resolved next.
+    let mut cursor = len(in trail);
+    loop {
         if current == 1 {
+            let mut clause = ChunkSeq::new[u64]();
+            let mut backtrack: u64 = 0;
+            for i in 0..list.len() {
+                let lit = at(in list, i);
+                if present.try_get(lit).unwrap_or(false) {
+                    clause.push(lit);
+                    let index = match position_of(in trail, in positions, lit) {
+                        Option::Some(v) => v,
+                        Option::None => return Option::None,
+                    };
+                    let assigned_level = assignment_level(in trail, index).unwrap_or(0);
+                    if assigned_level != top && assigned_level > backtrack {
+                        backtrack = assigned_level;
+                    }
+                }
+            }
             // Propagating the negated clause replays the resolution: each
             // resolved literal's reason becomes unit in trail order, and the
             // conflict clause is falsified last.
@@ -223,7 +236,6 @@ pub fn analyze(
             if remaining < cost {
                 return Option::None;
             }
-            remaining = wrapping_sub(remaining, cost);
             let mut hints = ChunkSeq::new[u64]();
             let mut k = used_reason.len();
             while k != 0 {
@@ -240,6 +252,22 @@ pub fn analyze(
             return Option::None;
         }
         remaining = wrapping_sub(remaining, 1);
+        let mut latest = cursor;
+        let mut found = false;
+        while latest != 0 {
+            latest = wrapping_sub(latest, 1);
+            let candidate = literal(in trail, latest).unwrap_or(0);
+            if present.try_get(negate(candidate)).unwrap_or(false)
+                && assignment_level(in trail, latest).unwrap_or(0) == top
+            {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Option::None;
+        }
+        cursor = latest;
         let assigned = literal(in trail, latest).unwrap_or(0);
         let source = match reason(in trail, latest) {
             Option::Some(v) => v,
@@ -248,15 +276,9 @@ pub fn analyze(
         if source >= wrapping_sub(offsets.len(), 1) {
             return Option::None;
         }
-        used_at.push(latest);
         used_reason.push(source);
-        let mut next = ChunkSeq::new[u64]();
-        for i in 0..clause.len() {
-            let lit = at(in clause, i);
-            if lit != negate(assigned) {
-                next.push(lit);
-            }
-        }
+        let _ = present.try_set(negate(assigned), false);
+        current = wrapping_sub(current, 1);
         let mut pivot_found = false;
         for i in at(in offsets, source)..at(in offsets, wrapping_add(source, 1)) {
             let lit = at(in literals, i);
@@ -267,18 +289,21 @@ pub fn analyze(
                     Option::Some(v) => v,
                     Option::None => return Option::None,
                 };
-                if earlier >= latest || contains(in next, negate(lit)) {
+                if earlier >= latest || present.try_get(negate(lit)).unwrap_or(false) {
                     return Option::None;
                 }
-                if !contains(in next, lit) {
-                    next.push(lit);
+                if !present.try_get(lit).unwrap_or(true) {
+                    let _ = present.try_set(lit, true);
+                    list.push(lit);
+                    if assignment_level(in trail, earlier).unwrap_or(0) == top {
+                        current = wrapping_add(current, 1);
+                    }
                 }
             }
         }
         if !pivot_found {
             return Option::None;
         }
-        clause = next;
     }
 }
 
