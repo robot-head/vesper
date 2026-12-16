@@ -147,3 +147,16 @@ fn a_linear_receipt_cannot_be_dropped() {
     );
     assert!(!vesper("check", &source).status.success());
 }
+
+#[test]
+fn a_ghost_statement_still_owes_the_contracts_of_the_calls_in_it() {
+    let source = format!(
+        "{STAGE}fn budget(count: {{ c: u64 | c <= 32 }}) -> u64 {{ count }}
+fn main() -> u64 {{
+    let ghost x = budget(33);
+    0
+}}
+"
+    );
+    assert!(!vesper("check", &source).status.success());
+}
