@@ -45,7 +45,7 @@ use @vesper/codegen-seq::{
 use @vesper/check-data::types::{
     TyKind, Vars, bind_type_parameters, debug_type, default_type, display, substitute, vars_new
 };
-use @vesper/check-layout::{L_ENUM, L_PRODUCT, layout_of};
+use @vesper/check-layout::{L_ENUM, L_NICHE, L_PRODUCT, layout_of};
 use @vesper/codegen-aggregates::{AT_ENTRY, contains_box, short_name, type_needs_drop};
 use @vesper/codegen-calls::instances::{contains_function};
 use @vesper/place-ir::{FnRow, InstRow, Program};
@@ -997,6 +997,11 @@ pub const PNODE_PINNED: u64 = 7;
 pub const PNODE_BORROWED_BOX: u64 = 8;
 // A discarded fresh owning tuple, followed by its full drop tree.
 pub const PNODE_DROP: u64 = 9;
+// An enum packed into its payload's niche (`L_NICHE`, #8153): whether the
+// variant has its payload (1 for `Some`, 0 for `None`), then the field count
+// and the fields as `PNODE_FIELDS` has them. The condition reads the one
+// word: `Some` is nonzero, `None` is zero.
+pub const PNODE_NICHE: u64 = 10;
 
 // Sub-operations of `INST_WIDE_UNARY`.
 const WUN_BNOT: u64 = 1;
@@ -1483,7 +1488,9 @@ impl Gen {
     // LANE_PRODUCT for a struct or tuple whose fields are all scalars
     // (`Layout::of` a product with no aggregate field), else 0.
     fn body_product_layout_ok(inout self, l: u32) -> bool {
-        if l != NONE32 && self.layouts.node(l).kind == L_ENUM {
+        if l != NONE32
+            && (self.layouts.node(l).kind == L_ENUM || self.layouts.node(l).kind == L_NICHE)
+        {
             return self.body_enum_layout_ok(l);
         }
         if l == NONE32 || self.layouts.node(l).kind != L_PRODUCT {
@@ -1596,7 +1603,7 @@ impl Gen {
         let mut tag = NO_TAG;
         let mut field_base = widen_u64(node.a);
         let mut field_count = widen_u64(node.n);
-        if node.kind == L_ENUM {
+        if node.kind == L_ENUM || node.kind == L_NICHE {
             let variant = if data {
                 self.body_variant(l, n32(self.program.op(i.a)))
             } else {
@@ -1607,7 +1614,9 @@ impl Gen {
                 return false;
             }
             let v = self.layouts.lvariant(add(widen_u64(node.a), variant));
-            tag = variant;
+            // A niche enum stores no tag: `Some` is its payload word and
+            // `None` is the zeroed word, so both build as products.
+            tag = if node.kind == L_NICHE { NO_TAG } else { variant };
             field_base = widen_u64(v.fa);
             field_count = widen_u64(v.fc);
         }
@@ -4298,7 +4307,7 @@ impl Gen {
         let node = self.layouts.node(l);
         let mut field_base = widen_u64(node.a);
         let mut field_count = widen_u64(node.n);
-        if node.kind == L_ENUM {
+        if node.kind == L_ENUM || node.kind == L_NICHE {
             // An enum constructor (#2654): its variant's fields, tested
             // against its tag first when it is an arm's condition.
             let variant = if tuple {
@@ -4315,6 +4324,9 @@ impl Gen {
             field_count = widen_u64(v.fc);
             if bind {
                 o.push(PNODE_FIELDS);
+            } else if node.kind == L_NICHE {
+                o.push(PNODE_NICHE);
+                o.push(if v.fc == 0 { 0 } else { 1 });
             } else {
                 o.push(PNODE_TAG);
                 o.push(variant);
