@@ -99,6 +99,7 @@ fn run_component(mut args: impl Iterator<Item = OsString>) -> Result<i32, String
     let mut precompiled = false;
     let mut allowed = false;
     let mut stub_kernel = false;
+    let mut mappings = Vec::new();
     let mut argv0 = None;
     let component = loop {
         let arg = args.next().ok_or(USAGE)?;
@@ -109,6 +110,7 @@ fn run_component(mut args: impl Iterator<Item = OsString>) -> Result<i32, String
                 let (host, guest) = value.split_once(DIR_SEPARATOR).unwrap_or((&value, &value));
                 wasi.preopened_dir(host, guest, FsPerms::ReadWrite)
                     .map_err(|error| format!("{host}: {error}"))?;
+                mappings.push((guest.to_owned(), host.to_owned()));
             }
             "--env" => {
                 let value = utf8(args.next().ok_or("--env requires a value")?)?;
@@ -178,7 +180,7 @@ fn run_component(mut args: impl Iterator<Item = OsString>) -> Result<i32, String
         Host {
             ctx: wasi.build(),
             table: ResourceTable::new(),
-            foreign: ForeignHost::new(allowed),
+            foreign: ForeignHost::with_mappings(allowed, mappings),
         },
     );
     let result = Command::instantiate(&mut store, &loaded, &linker)
