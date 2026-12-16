@@ -193,7 +193,14 @@ fn main() -> u64 {
             ),
         ] {
             let error = build(&compiler, &dir, label, source).unwrap_err();
-            assert!(error.contains("E0211"), "{label}: {error}");
+            // A `copy` field of a linear type is refused where it is
+            // declared (E0105) before the pattern's rest is checked.
+            let expected = if label == "concealed-linear-field" {
+                "E0105"
+            } else {
+                "E0211"
+            };
+            assert!(error.contains(expected), "{label}: {error}");
         }
     });
 }
