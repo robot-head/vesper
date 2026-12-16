@@ -1001,7 +1001,8 @@ fn owns_linear(in tree: Layout, in writes: Writes) -> bool {
         let last = tree.limit.try_get(node).unwrap_or(0);
         let mut full = true;
         for leaf in first..last {
-            if writes.initialized.try_get(leaf) != Option::Some(1) {
+            // A leaf written on only some paths may still hold the value.
+            if writes.initialized.try_get(leaf) == Option::Some(0) {
                 full = false;
                 break;
             }
@@ -1090,6 +1091,18 @@ fn call_exit(in a: Ast, callee: ExprNode) -> Exit {
         }
     }
     Exit { abortable: false, never: false }
+}
+
+// Whether the function around `e` can raise `Fail`, so that a `?` unwinds.
+fn raises_fail(in a: Ast, e: ExprNode) -> bool {
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            if f.body != none() && f.start <= e.start && e.end <= f.end {
+                return abortable(in a, f.effects);
+            }
+        }
+    }
+    false
 }
 
 // Whether the destination's name occurs inside expression `id`.
@@ -1322,11 +1335,21 @@ fn walk(
         return Option::Some(result);
     }
     if e.kind == TRY {
-        // `?` may unwind past the destination: a linear part already written
-        // would be abandoned. Other parts are dropped with the frame.
         result = walk(in a, in tree, e.a, result, inout writes, next)?;
-        if result.live && owns_linear(in tree, in writes) {
-            writes.unwind = id;
+        if !result.live {
+            return Option::Some(result);
+        }
+        if raises_fail(in a, e) {
+            // `?` may unwind past the destination: a linear part already
+            // written would be abandoned. Other parts are dropped with the
+            // frame.
+            if owns_linear(in tree, in writes) {
+                writes.unwind = id;
+                return Option::None;
+            }
+        } else if result.written != tree.leaves {
+            // Without a `Fail` row the failing path is an ordinary return.
+            writes.incomplete = id;
             return Option::None;
         }
         return Option::Some(result);
