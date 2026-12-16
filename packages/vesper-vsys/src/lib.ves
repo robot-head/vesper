@@ -242,6 +242,7 @@ copy struct FunDef {
 // Token cursor.
 
 struct P {
+    excluded: ChunkSeq[u64],
     toks: ChunkSeq[Tok],
     arena: ChunkSeq[u8],
     at: u64,
@@ -636,8 +637,9 @@ fn parse_refined_val_type(inout parser: P) -> ValTy eff [Fail[VsysError]] {
     } else if bits != BITS_PER_WORD {
         high = wrapping_shl_u64(1, wrapping_u32(bits)) -% 1;
     }
-    let mut ops: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut keys: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut count: u64 = 0;
+    let mut empty = false;
+    parser.excluded.clear();
     loop {
         let name = cur(in parser);
         if name.kind != tok_word()
@@ -651,27 +653,10 @@ fn parse_refined_val_type(inout parser: P) -> ValTy eff [Fail[VsysError]] {
         let _ = bump(inout parser);
         let op = parse_comparison(inout parser);
         let key = parse_bound_key(inout parser, signed);
-        if ops.len() >= MAX_COMPARISONS {
+        if count >= MAX_COMPARISONS {
             return err_at(in parser, err_limit(), CODE_REFINED_TOO_MANY);
         }
-        ops.push(op);
-        keys.push(key);
-        if cur(in parser).kind != tok_punct()
-            || cur(in parser).text_start != widen_u64(PUNCT_AMPERSAND)
-        {
-            break;
-        }
-        let first = bump(inout parser);
-        if !eat_adjacent(inout parser, PUNCT_AMPERSAND, first.span_end) {
-            return err_at(in parser, err_syntax(), CODE_REFINED_OPERATOR);
-        }
-    }
-    expect_punct(inout parser, PUNCT_RBRACE);
-    // Tighten the interval by every comparison but `!=`.
-    let mut empty = false;
-    for i in 0..ops.len() {
-        let op = ops.try_get(i).unwrap_or(0);
-        let key = keys.try_get(i).unwrap_or(0);
+        count = count +% 1;
         if op == CMP_EQ {
             if key > low {
                 low = key;
@@ -695,20 +680,30 @@ fn parse_refined_val_type(inout parser: P) -> ValTy eff [Fail[VsysError]] {
             } else if key +% 1 > low {
                 low = key +% 1;
             }
-        } else if op == CMP_GE {
-            if key > low {
-                low = key;
-            }
+        } else if op == CMP_GE && key > low {
+            low = key;
+        } else if op == CMP_NE {
+            parser.excluded.push(key);
+        }
+        if cur(in parser).kind != tok_punct()
+            || cur(in parser).text_start != widen_u64(PUNCT_AMPERSAND)
+        {
+            break;
+        }
+        let first = bump(inout parser);
+        if !eat_adjacent(inout parser, PUNCT_AMPERSAND, first.span_end) {
+            return err_at(in parser, err_syntax(), CODE_REFINED_OPERATOR);
         }
     }
+    expect_punct(inout parser, PUNCT_RBRACE);
     // A `!=` trims an end of the interval; the rounds let `v != 1 && v != 0` settle whichever
     // order they come in.
-    for _ in 0..ops.len() {
-        for i in 0..ops.len() {
-            if ops.try_get(i).unwrap_or(0) != CMP_NE || low > high {
+    for _ in 0..parser.excluded.len() {
+        for i in 0..parser.excluded.len() {
+            if low > high {
                 continue;
             }
-            let key = keys.try_get(i).unwrap_or(0);
+            let key = parser.excluded.try_get(i).unwrap_or(0);
             if key == low && key == high {
                 empty = true;
             } else if key == low {
@@ -721,9 +716,9 @@ fn parse_refined_val_type(inout parser: P) -> ValTy eff [Fail[VsysError]] {
     if empty || low > high {
         return err_at(in parser, err_unsupported(), CODE_REFINED_EMPTY);
     }
-    for i in 0..ops.len() {
-        let key = keys.try_get(i).unwrap_or(0);
-        if ops.try_get(i).unwrap_or(0) == CMP_NE && key > low && key < high {
+    for i in 0..parser.excluded.len() {
+        let key = parser.excluded.try_get(i).unwrap_or(0);
+        if key > low && key < high {
             return err_at(in parser, err_unsupported(), CODE_REFINED_HOLE);
         }
     }
@@ -1751,7 +1746,7 @@ struct LibraryInfo {
 copy enum LibraryOutput {
     WireLayout,
     TypeNames,
-    CanonicalBytes
+    CanonicalLibraryBytes
 }
 
 fn empty_library_info() -> LibraryInfo {
@@ -1795,6 +1790,7 @@ fn parse_library_impl(
 ) -> ChunkSeq[u8] eff [Fail[VsysError]] {
     let lexed = lex(in source);
     let mut parser = P {
+        excluded: ChunkSeq::new[u64](),
         toks: lexed.toks,
         arena: lexed.arena,
         at: 0,
@@ -2984,6 +2980,7 @@ fn parse_library_impl(
 pub fn library_name(in source: Slice[u8]) -> ChunkSeq[u8] eff [Fail[VsysError]] {
     let lexed = lex(in source);
     let mut parser = P {
+        excluded: ChunkSeq::new[u64](),
         toks: lexed.toks,
         arena: lexed.arena,
         at: 0,
@@ -2998,7 +2995,7 @@ pub fn library_name(in source: Slice[u8]) -> ChunkSeq[u8] eff [Fail[VsysError]] 
 
 pub fn parse_and_encode(in source: Slice[u8]) -> ChunkSeq[u8] eff [Fail[VsysError]] {
     let mut info = empty_library_info();
-    parse_library_impl(in source, LibraryOutput::CanonicalBytes, inout info)
+    parse_library_impl(in source, LibraryOutput::CanonicalLibraryBytes, inout info)
 }
 
 fn pack_bytes(in bytes: Slice[u8]) -> ChunkSeq[u64] {
