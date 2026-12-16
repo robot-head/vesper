@@ -3677,24 +3677,85 @@ impl L {
             && self.ctx.ir.word(add(read.a, READ_PASS_AT)) == widen_u64(TyPass::Inout)
     }
 
-    // `bind` of the pattern at `at` against the value `val` (type `ty`) that
-    // sits at `base + offset`, each name a place there: its slot is a cell at
-    // that address, so reads load and writes store into the scrutinee.
-    fn bind_places(
-        inout self,
-        at: u64,
-        base: u32,
-        offset: u64,
-        val: u32,
-        ty: u32,
-        top: bool
-    ) eff [Fail[WErr]] {
+    // `bind` of a `match inout`: the scrutinee `val` (type `ty`, read from the
+    // place `vid` was) is detached with copy-on-write, as a field write would,
+    // and the pattern's names become cells inside the copy, so a write through
+    // one reaches the scrutinee and no other holder of the old block.
+    fn bind_writable(inout self, at: u64, val: u32, ty: u32, vid: u64) eff [Fail[WErr]] {
+        let kind = self.ctx.ir.word(at);
+        if kind != Pat::Tuple && kind != Pat::Constructor {
+            // The whole scrutinee bound to a name has no cell of its own.
+            Fail::raise(werr(K_NOT_PORTED, 0, WRITABLE_MATCH_SITE));
+        }
+        let row = self.ctx.ir.place_definition(self.cur_fn.info, vid);
+        let read = self.ctx.ir.program.inst(w(wrapping_sub(row, 1)));
+        let root = n32(self.ctx.ir.word(read.a));
+        let segs = self.path_names(self.ctx.ir.word(inc(read.a)));
+        let detached = self.detach_pattern(at, val, ty);
+        self.bind_places(at, detached, ty);
+        self.write_place(root, in segs, detached);
+    }
+
+    // A private copy of the block `val` that the tuple or constructor pattern
+    // at `at` destructures: its variant's slots, the tag first for an enum.
+    fn detach_pattern(inout self, at: u64, val: u32, ty: u32) -> u32 eff [Fail[WErr]] {
+        let slots = if self.ctx.ir.word(at) == Pat::Tuple {
+            let tuple_ty = self.ctx.default_ty(ty);
+            if self.ctx.types.kind(tuple_ty) != TyKind::Tuple {
+                Fail::raise(werr(K_INVALID, 0, 172));
+            }
+            self.ctx.arity(tuple_ty)
+        } else {
+            let name = n32(self.ctx.ir.word(add(at, PATTERN_HEADER_WORDS)));
+            let (index, is_enum, shape) = self.ctx.variant_of(ty, name);
+            add(self.ctx.field_count(shape, index), if is_enum { 1 } else { 0 })
+        };
+        self.shallow_aggregate_copy(val, slots)
+    }
+
+    // The names of the pattern at `at` as cells at their slots of `val`, a
+    // private copy (`detach_pattern`); nested tuples and constructors are
+    // detached and stored back into it first.
+    fn bind_places(inout self, at: u64, val: u32, ty: u32) eff [Fail[WErr]] {
+        let kind = self.ctx.ir.word(at);
+        if kind == Pat::Tuple {
+            let tuple_ty = self.ctx.default_ty(ty);
+            let n = self.ctx.ir.word(add(at, PATTERN_HEADER_WORDS));
+            let n_elems = self.ctx.arity(tuple_ty);
+            let mut pat_at = add(at, inc(PATTERN_HEADER_WORDS));
+            for i in 0..n {
+                if i >= n_elems {
+                    break;
+                }
+                let elem_ty = self.ctx.tuple_elem(tuple_ty, i);
+                self.bind_slot(pat_at, val, wrapping_mul(ABI_SLOT_BYTES, i), elem_ty);
+                pat_at = pattern_end(in self.ctx.ir.program.ops, pat_at, 0);
+            }
+        } else if kind == Pat::Constructor {
+            let name = n32(self.ctx.ir.word(add(at, PATTERN_HEADER_WORDS)));
+            let (index, is_enum, shape) = self.ctx.variant_of(ty, name);
+            let n = self.ctx.ir.word(add(at, CONSTRUCTOR_FIELD_COUNT));
+            let mut pat_at = add(at, inc(CONSTRUCTOR_FIELD_COUNT));
+            for k in 0..n {
+                let fname = n32(self.ctx.ir.word(pat_at));
+                let field_idx = self.ctx.field_index(shape, index, fname);
+                if field_idx == NONE64 {
+                    Fail::raise(werr(K_INVALID, 0, 173));
+                }
+                let slot = add(field_idx, if is_enum { 1 } else { 0 });
+                let (field_name, elem_ty) = self.ctx.variant_field(shape, index, field_idx);
+                self.bind_slot(inc(pat_at), val, wrapping_mul(ABI_SLOT_BYTES, slot), elem_ty);
+                pat_at = pattern_end(in self.ctx.ir.program.ops, inc(pat_at), 0);
+            }
+        }
+    }
+
+    // The sub-pattern at `at` against the slot at byte `offset` of the private
+    // block `val`: a name is a cell at that address, a nested tuple or
+    // constructor is detached into the slot and bound the same way.
+    fn bind_slot(inout self, at: u64, val: u32, offset: u64, ty: u32) eff [Fail[WErr]] {
         let kind = self.ctx.ir.word(at);
         if kind == Pat::Bind {
-            if top {
-                // The whole scrutinee bound to a name has no cell of its own.
-                Fail::raise(werr(K_NOT_PORTED, 0, WRITABLE_MATCH_SITE));
-            }
             let bind_name = n32(self.ctx.ir.word(add(at, PATTERN_BIND_SYM)));
             let slot_pos = self.slot_index(bind_name);
             if slot_pos == NONE64 {
@@ -3702,52 +3763,21 @@ impl L {
             }
             set64(inout self.cur_fn.elem_names, wrapping_u32(slot_pos), 0);
             let address = if offset == 0 {
-                base
+                val
             } else {
                 let step = self.const_local(offset);
-                self.add_locals(base, step)
+                self.add_locals(val, step)
             };
             let ok = self.cur_fn
                 .names
                 .try_set(slot_pos, NameSlot { name: bind_name, local: address, cell: true });
-        } else if kind == Pat::Tuple {
-            let tuple_ty = self.ctx.default_ty(ty);
-            if self.ctx.types.kind(tuple_ty) != TyKind::Tuple {
-                Fail::raise(werr(K_INVALID, 0, 172));
-            }
-            let n = self.ctx.ir.word(add(at, 3));
-            let n_elems = self.ctx.arity(tuple_ty);
-            let mut pat_at = add(at, 4);
-            for i in 0..n {
-                if i >= n_elems {
-                    break;
-                }
-                let elem = self.local();
-                self.load(val, wrapping_mul(8, i));
-                self.cur_fn.code.set(elem);
-                let elem_ty = self.ctx.tuple_elem(tuple_ty, i);
-                self.bind_places(pat_at, val, wrapping_mul(8, i), elem, elem_ty, false);
-                pat_at = pattern_end(in self.ctx.ir.program.ops, pat_at, 0);
-            }
-        } else if kind == Pat::Constructor {
-            let name = n32(self.ctx.ir.word(add(at, 3)));
-            let (index, is_enum, shape) = self.ctx.variant_of(ty, name);
-            let n = self.ctx.ir.word(add(at, 5));
-            let mut pat_at = add(at, 6);
-            for k in 0..n {
-                let fname = n32(self.ctx.ir.word(pat_at));
-                let field_idx = self.ctx.field_index(shape, index, fname);
-                if field_idx == NONE64 {
-                    Fail::raise(werr(K_INVALID, 0, 173));
-                }
-                let field_offset = wrapping_mul(8, add(field_idx, if is_enum { 1 } else { 0 }));
-                let elem = self.local();
-                self.load(val, field_offset);
-                self.cur_fn.code.set(elem);
-                let (field_name, elem_ty) = self.ctx.variant_field(shape, index, field_idx);
-                self.bind_places(inc(pat_at), val, field_offset, elem, elem_ty, false);
-                pat_at = pattern_end(in self.ctx.ir.program.ops, inc(pat_at), 0);
-            }
+        } else if kind == Pat::Tuple || kind == Pat::Constructor {
+            let elem = self.local();
+            self.load(val, offset);
+            self.cur_fn.code.set(elem);
+            let nested = self.detach_pattern(at, elem, ty);
+            self.store(val, offset, nested);
+            self.bind_places(at, nested, ty);
         }
     }
 
@@ -3948,7 +3978,7 @@ impl L {
             self.cur_fn.next_box = 0;
             if self.binds_inout_read(vid) {
                 // `match inout e`: the names are places inside the scrutinee.
-                self.bind_places(inc(operands), val, 0, val, val_ty, true);
+                self.bind_writable(inc(operands), val, val_ty, vid);
             } else {
                 self.bind(inc(operands), val, val_ty);
             }
