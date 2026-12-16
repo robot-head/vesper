@@ -334,6 +334,7 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/LookupRetained.lean",
         "packages/vesper-egraph/proofs/LookupCongruence.lean",
         "packages/vesper-egraph/proofs/LookupRecursive.lean",
+        "packages/vesper-egraph/proofs/LookupExprDispatch.lean",
     ],
     _INFIX_PROOFS: [
         "packages/vesper-egraph/proofs/LookupDepth.lean",
@@ -2372,6 +2373,42 @@ def _parse_call_parts(parse, message):
         parts.append(head + ", " + reader.binding + ", " + message.binding + close + body)
     return parts
 
+_PARSER_BUMP = "bump"
+_EXPR_BRANCHES = [
+    "handle_starts", "handle_expr", "scoped_model_starts", "scoped_item_name", "block", "region",
+    "match_expr", "if_expr", "loop_expr", "core_while", "while_expr", "for_header", "for_expr",
+    "jump_expr", "at_yield", "yield_expr", "closure", "at_sugar_phrase", "sugar_phrase",
+    _PARSER_BUMP, _PARSER_BINARY,
+]
+_EXPR_TOKENS = ["k_if", "k_match", "k_l_paren", "k_return", "k_semi", "k_r_paren", "k_comma"]
+_EXPR_WORDS = ["w_region", "w_while"]
+_EXPR_VALUES = ["jump_end", "x_continue"]
+_EXPR_DISPATCH = "parse_" + _PARSE_INNERS[_PARSER_EXPR]
+_EXPR_FALLBACK = _PARSER_BINARY + "(inout p, 0)"
+_EXPR_DISPATCH_TOTAL = _EXPR_TOKENS + _EXPR_WORDS + _EXPR_VALUES + [_EXPR_DISPATCH] + [
+    "invoke_" + name for name in _EXPR_BRANCHES
+]
+
+def _expr_dispatch_parts(parse, words, kinds):
+    parts = [_cursor_function(kinds, "pub fn " + name + "(") for name in _EXPR_TOKENS]
+    parts.extend([_cursor_function(words, "pub fn " + name + "(") for name in _EXPR_WORDS])
+    parts.extend([_cursor_function(parse, "fn " + name + "(") for name in _EXPR_VALUES])
+    declaration = "fn " + _PARSE_INNERS[_PARSER_EXPR] + "(inout p: P"
+    body = _cursor_function(parse, declaration)
+    _require(_EXPR_FALLBACK in body, "Missing initial binary floor")
+    bindings = []
+    for name in _EXPR_BRANCHES:
+        reader = _function_import(parse, name)
+        parts.append(reader.wrapper)
+        bindings.append(reader.binding)
+        call = " " + name + "("
+        _require(call in body, "Missing expression branch " + name)
+        body = body.replace(call, " invoke_" + name + "(in " + name + ", ")
+    body = _arena_bind(body, declaration, "fn " + _EXPR_DISPATCH + "(inout p: P, " + ", ".join(bindings))
+    body = body.replace("cur_start(", "parse_cur_start(")
+    parts.append(_arena_bind(body, " ex(", " parse_ex("))
+    return parts
+
 _PARSER_INFIX = "parse_binary_inner"
 _INFIX_X = ["x_int", "x_unary", "x_binary", "x_assign", "x_match", "x_checked_index", "hmax", "at"]
 _INFIX_TOTAL = _INFIX_X + [
@@ -2516,7 +2553,7 @@ _CURSOR_TOTAL = [
     "const$OPTION_PRECEDENCE", "const$PRECEDENCE_SCALE", "lower_precedence", "precedence_bits", "token_index",
     "const$PARAM_OK", "const$PRECEDENCE", "idx", "k_block_comment", "k_bom", "k_shebang", "kind", "precedence",
     "tk", "trivia_kind", "wrapping_update_kind",
-] + _BIND_KINDS + _EXPR_TOTAL + _EDITOR_TOTAL + _DEPTH_TOTAL + _INFIX_TOTAL + _WRAP_PLACE_TOKENS + ["contextual_name"]
+] + _BIND_KINDS + _EXPR_TOTAL + _EDITOR_TOTAL + _DEPTH_TOTAL + _INFIX_TOTAL + _EXPR_DISPATCH_TOTAL + _WRAP_PLACE_TOKENS + ["contextual_name"]
 _CALL_ENTRIES = {key: "parse_" + name for key, name in (_EXPR_WRAPPERS | _UNIT_WRAPPERS | _CALL_FORWARD).items()}
 _CALL_REGIONS = [
     (key, "n p" if key in _EXPR_WRAPPERS else "n", [
@@ -2693,7 +2730,7 @@ _CURSOR_ENTRIES = {"Place": _WRAP_PLACE_IMPL} | _DIAG_ENTRIES | _CALL_ENTRIES | 
     "z": _PARSER_INFIX,
     "l": "diag_push_limit", "j": "exhaust", "n": "enter", "p": "record",
     "g": "ranged_tokens", "a": "editor_parser", "b": "ranged_parser", "h": "ranged_reset",
-    "Q": "index_tokens", "A": "parse_tokens_new", "V": "trivia", "U": "bump", "X": "bracket_member_at",
+    "Q": "index_tokens", "A": "parse_tokens_new", "V": "trivia", "U": _PARSER_BUMP, "X": "bracket_member_at",
     "E": "bracket_call", "r": "start_node_at", "d": "drain_events", "s": "rows_restore", "v": "vals_restore",
     "i": "item_names", "c": "contextual_item_names", "e": "editor_reset",
 }
@@ -2740,7 +2777,8 @@ def _function_import(text, name):
     _require(len(parts) == 2, "Missing imported function " + name)
     args, close, rest = parts[1].partition(")")
     answer, arrow, _ = rest.partition("{")
-    _require(close and arrow and answer.strip() in ["", "-> u32", "-> Lit", "-> bool", "-> (u64, u64)", "-> Tokens", "-> Ex"],
+    results = ["-> u64"] if name == _PARSER_BUMP else ["", "-> u32", "-> Lit", "-> bool", "-> (u64, u64)", "-> Tokens", "-> Ex"]
+    _require(close and arrow and answer.strip() in results,
              "Unexpected imported return type " + name)
     ty = []
     actual = []
@@ -3243,6 +3281,9 @@ def _cursor_parts(ctx, root, front, lex, kinds, lower, util):
     parts.extend(_depth_parts(front, parse, diag))
     parts.extend(_limit_message_parts(diag, util))
     parts.extend(_infix_parts(parse, words, diag))
+    parts.extend(_expr_dispatch_parts(parse, words, kinds))
+    error, _ = catch(_expr_dispatch_parts, parse.replace(_EXPR_FALLBACK, _PARSER_BINARY + "(inout p, 1)"), words, kinds)
+    _require(error != None, "Accepted changed expression precedence floor")
     parts.extend([
         _cursor_function(util, "pub fn u64_at("),
         _cursor_function(words, "fn is("),
@@ -14007,6 +14048,59 @@ _LOOKUP_DEPS = {
     ],
     _INTER + "recursive_loop_cast": [
         _INTER + "recursive_binary", _INTER + "imported_frame", _INTER + "loop_cast", _INTER + "Implements",
+    ],
+    _INTER + "expr_tail": [
+        _INTER + "exprTail", _INTER + "finishedExpr", _LOOKUP_EMITTED + "invoke_binary",
+        _LOOKUP_EMITTED + "invoke_closure", _LOOKUP_EMITTED + "invoke_yield_expr",
+        _LOOKUP_EMITTED + "$block_" + _EXPR_DISPATCH + "_62",
+    ],
+    _INTER + "expr_jump": [
+        _INTER + "exprJump", _INTER + "expr_tail", _LOOKUP_EMITTED + "invoke_jump_expr",
+        _LOOKUP_EMITTED + "invoke_bump", _LOOKUP_EMITTED + "jump_end", _LOOKUP_EMITTED + "$block_" + _EXPR_DISPATCH + "_47",
+    ],
+    _INTER + "expr_cycle": [
+        _INTER + "exprCycle", _INTER + "expr_jump", _LOOKUP_EMITTED + "invoke_for_expr",
+        _LOOKUP_EMITTED + "invoke_while_expr", _LOOKUP_EMITTED + "invoke_loop_expr",
+        _LOOKUP_EMITTED + "$block_" + _EXPR_DISPATCH + "_29",
+    ],
+    _INTER + "expr_region": [
+        _INTER + "exprRegion", _INTER + "expr_cycle", _LOOKUP_EMITTED + "invoke_region",
+        _LOOKUP_EMITTED + "invoke_match_expr", _LOOKUP_EMITTED + "invoke_if_expr",
+        _LOOKUP_EMITTED + "$block_" + _EXPR_DISPATCH + "_11",
+    ],
+    _INTER + "expr_first": [
+        _INTER + "exprFirst", _INTER + "expr_region", _LOOKUP_EMITTED + "invoke_handle_expr",
+        _LOOKUP_EMITTED + "invoke_block", _LOOKUP_EMITTED + "invoke_scoped_item_name",
+        _LOOKUP_EMITTED + "$block_" + _EXPR_DISPATCH + "_3",
+    ],
+    _INTER + "expression_dispatch": [
+        _INTER + "emitExpr", _INTER + "openedExpr", _INTER + "finishedExpr", _INTER + "expr_first",
+        _LOOKUP_EMITTED + _EXPR_DISPATCH, _LOOKUP_EMITTED + "start_node", _LOOKUP_EMITTED + "finish_node",
+        _LOOKUP_EMITTED + "tword",
+    ],
+    _INTER + "frame_chain": [_INTER + "ExprFrame", _INTER + "SavedIndex"],
+    _INTER + "frame_fields": [_INTER + "ExprFrame", _INTER + "SavedIndex", _INTER + "CoreRoom"],
+    _INTER + "tail_frame": [_INTER + "DispatchFrames", _INTER + "exprTail"],
+    _INTER + "jump_frame": [_INTER + "DispatchFrames", _INTER + "exprJump", _INTER + "tail_frame"],
+    _INTER + "region_frame": [
+        _INTER + "DispatchFrames", _INTER + "exprRegion", _INTER + "exprCycle", _INTER + "jump_frame",
+    ],
+    _INTER + "first_frame": [
+        _INTER + "frame_fields", _INTER + "region_frame", _INTER + "frame_chain", _INTER + "exprFirst",
+    ],
+    _INTER + "dispatch_frame": [
+        _INTER + "expression_dispatch", _INTER + "frame_chain", _INTER + "first_frame", _INTER + "frame_fields",
+    ],
+    _INTER + "dispatch_links": [
+        _INTER + "DispatchLinks", _INTER + "attachExpr", _INTER + "bump_ready", _INTER + "binary_entry",
+        _LOOKUP_EMITTED + "bump" + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("y") + _ARENA_FUEL,
+    ],
+    _INTER + "linked_frames": [
+        _INTER + "DispatchLinks", _INTER + "bump_ready", _INTER + "settles_unique", _INTER + "room_skip",
+        _INTER + "saved_bump", _INTER + "room_wrapper", _INTER + "saved_wrap",
+    ],
+    _INTER + "linked_expression": [
+        _INTER + "dispatch_links", _INTER + "dispatch_frame", _INTER + "linked_frames", _INTER + "VariantFrames",
     ],
     _INTER + "cast_factor": [
         _INTER + "castIR", _INTER + "shebangIR", _INTER + "castBytes", _INTER + "castChoice",
