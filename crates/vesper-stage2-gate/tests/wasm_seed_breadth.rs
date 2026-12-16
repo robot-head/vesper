@@ -613,7 +613,9 @@ fn place_ir_package_builds_and_runs() {
     // Even the empty program encodes the checker's interned names. In
     // addition to the former 75 words, each of RegionRef, RegionSlice
     // and SlotArena adds a length and two words of bytes, NodeId two words.
-    const EMPTY_PLACE_IR_WORDS: &str = "86";
+    // The names the element-group rewrite and `xs.swap(i, j)` intern add
+    // five more words (#8183).
+    const EMPTY_PLACE_IR_WORDS: &str = "91";
     with_large_stack(|| {
         check_package(
             "place-ir",
