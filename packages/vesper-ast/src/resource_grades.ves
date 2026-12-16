@@ -86,6 +86,12 @@ fn seq(inout p: Proof, meter: Grade, x: Cost, y: Cost) -> Option[Cost] {
     }
 }
 
+// An exact countdown needs its recursive call on every step path, so under an
+// exact meter the call may not sit in an arm that only some executions take.
+fn conditional_edge(meter: Grade, before: u64, after: u64) -> bool {
+    meter.exact && after != before
+}
+
 fn branch(inout p: Proof, meter: Grade, x: Cost, y: Cost) -> Option[Cost] {
     if meter.exact && !same_cost(in p, x, y) {
         Option::None
@@ -371,13 +377,15 @@ fn callee_region_label(in a: Ast, f: FnNode, type_args: u32, target_label: u32) 
         return target_label;
     };
     let mut supplied = ChunkSeq::new[u32]();
+    let mut any_supplied = false;
     for i in 0..list_len(in a, type_args) {
         let label = region_type_argument(in a, list_at(in a, type_args, i));
         if label != none() {
             supplied.push(label);
+            any_supplied = true;
         }
     }
-    if supplied.is_empty() {
+    if !any_supplied {
         return target_label;
     }
     let mut formal_index: u64 = 0;
@@ -600,14 +608,18 @@ fn instantiate_summary(
     let mut summary = cost_function(in a, inout p, f, g, depth)?;
     for j in 0..list_len(in a, row.instances) {
         let effect = a.effect_nodes.at(w(list_at(in a, row.instances, j)))?;
+        let same_label = effect.label == g.label;
         let same_target = effect.name == g.effect
-            && (effect.label == g.label || (builtin_region(in a, g.effect) && g.label == none()));
+            && (same_label || (builtin_region(in a, g.effect) && g.label == none()));
         if same_target {
             if let Option::Some(t) = annotation(in a, effect) {
                 if g.exact && spells(in a, t.a, in BOUNDED_EFFECT_GRADE_NAME) {
                     return Option::None;
                 }
-                if !spells(in a, t.a, in EXACT_EFFECT_GRADE_NAME) {
+                // An unlabeled Region meter matches every labeled region, and each
+                // label's ceiling covers only its own region, so keep the inferred
+                // total rather than letting one label's ceiling replace it.
+                if same_label && !spells(in a, t.a, in EXACT_EFFECT_GRADE_NAME) {
                     summary = ceiling(in a, inout p, f.params, t)?;
                 }
             }
@@ -843,6 +855,7 @@ fn handle_cost(in a: Ast, inout p: Proof, frame: Scope, e: ExprNode, next: u64) 
                 p.bindings.truncate(mark);
                 return Option::None;
             }
+            let clause_edges = p.edges;
             let k = pat_at(in a, list_at(in a, clause.pats, len -% 1));
             arm.resume = if k.kind == PAT_BIND { k.a } else { none() };
             let local = match cost(in a, inout p, arm, clause.body, next) {
@@ -852,6 +865,10 @@ fn handle_cost(in a: Ast, inout p: Proof, frame: Scope, e: ExprNode, next: u64) 
                     return Option::None;
                 },
             };
+            if conditional_edge(scope.meter, clause_edges, p.edges) {
+                p.bindings.truncate(mark);
+                return Option::None;
+            }
             overhead = if i == 1 {
                 local
             } else {
@@ -935,8 +952,12 @@ fn cost(in a: Ast, inout p: Proof, scope: Scope, id: u32, depth: u64) -> Option[
     }
     if e.kind == EX_IF {
         let test = cost(in a, inout p, scope, e.a, next)?;
+        let before = p.edges;
         let yes = cost(in a, inout p, scope, e.b, next)?;
         let no = cost(in a, inout p, scope, e.c, next)?;
+        if conditional_edge(g, before, p.edges) {
+            return Option::None;
+        }
         let arms = branch(inout p, g, yes, no)?;
         return seq(inout p, g, test, arms);
     }
@@ -944,6 +965,7 @@ fn cost(in a: Ast, inout p: Proof, scope: Scope, id: u32, depth: u64) -> Option[
         let mut amount = constant(0);
         for i in 0..(list_len(in a, e.b) / PAIR_WORDS) {
             let value = list_at(in a, e.b, inc(i *% PAIR_WORDS));
+            let arm_edges = p.edges;
             let mark = p.bindings.len();
             if e.kind == EX_MATCH
                 && !bind(in a, inout p, scope, list_at(in a, e.b, i *% PAIR_WORDS))
@@ -960,6 +982,9 @@ fn cost(in a: Ast, inout p: Proof, scope: Scope, id: u32, depth: u64) -> Option[
             };
             p.bindings.truncate(mark);
             if e.kind == EX_MATCH {
+                if conditional_edge(g, arm_edges, p.edges) {
+                    return Option::None;
+                }
                 amount = if i == 0 {
                     part
                 } else {
@@ -1068,11 +1093,15 @@ fn cost(in a: Ast, inout p: Proof, scope: Scope, id: u32, depth: u64) -> Option[
     }
     if e.kind == EX_BINARY || e.kind == EX_ASSIGN {
         let x = cost(in a, inout p, scope, e.b, next)?;
+        let rhs_edges = p.edges;
         let mut y = cost(in a, inout p, scope, e.c, next)?;
         if e.kind == EX_ASSIGN && spells(in a, e.a, in PLAIN_ASSIGN) {
             return seq(inout p, g, x, y);
         }
         if spells(in a, e.a, in AND_OP) || spells(in a, e.a, in OR_OP) {
+            if conditional_edge(g, rhs_edges, p.edges) {
+                return Option::None;
+            }
             y = branch(inout p, g, constant(0), y)?;
         }
         let both = seq(inout p, g, x, y)?;
