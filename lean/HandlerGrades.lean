@@ -267,7 +267,59 @@ theorem linear_handler_budget_sound (budget : Budget program baseWork operations
           simp only [runLinear, action, Nat.add_mul, Nat.one_mul]
           omega
 
+-- A tail-resuming arena handler returns the old cursor. At exhaustion
+-- its stop clause leaves the cursor unchanged and skips the continuation.
+def arena (capacity : Nat) : Handler :=
+  ⟨fun bytes cursor =>
+    if cursor + bytes ≤ capacity then .resume cursor (cursor + bytes) bytes 0
+    else .stop capacity cursor 0, fun _ _ => 0⟩
+
+-- A grade must cover every possible returned offset. No alignment or
+-- address conversion is implicit in the byte charge.
+inductive FitsGrade : Program → Nat → Prop where
+  | ret (v) : FitsGrade (.ret v) 0
+  | abort : FitsGrade .abort 0
+  | spend : FitsGrade next g → FitsGrade (.spend work next) g
+  | request : (∀ offset, FitsGrade (next offset) g) →
+      FitsGrade (.request bytes next) (bytes + g)
+
+-- A direct cursor update without dispatch, a bounds test or a
+-- post-resumption frame. Explicit work remains observable on abort.
+def fused : Program → Nat → Result
+  | .ret v, cursor => ⟨(.value v, cursor), 0⟩
+  | .abort, cursor => ⟨(.aborted, cursor), 0⟩
+  | .spend work next, cursor => charge work (fused next cursor)
+  | .request bytes next, cursor => charge bytes (fused (next cursor) (cursor + bytes))
+
+theorem fuse_arena (grade : FitsGrade program g) (room : cursor + g ≤ capacity) :
+    extract (arena capacity) program (finish (arena capacity)) cursor = fused program cursor := by
+  rw [← evaluator_matches_cps]
+  induction grade generalizing cursor with
+  | ret => rfl
+  | abort => rfl
+  | spend _ ih => rw [run, fused, ih room]
+  | @request next g bytes _ ih =>
+    have fits : cursor + bytes ≤ capacity := by omega
+    have rest : cursor + bytes + g ≤ capacity := by omega
+    have action : (arena capacity).operation bytes cursor =
+        .resume cursor (cursor + bytes) bytes 0 := by simp [arena, fits]
+    simp only [run, action, fused, ih cursor rest]
+    cases h : fused (next cursor) (cursor + bytes) with
+    | mk pair work =>
+      rcases pair with ⟨outcome, state⟩
+      cases outcome <;> simp [resumed, charge]
+
+theorem unguarded_fusion_changes_result :
+    run (arena 0) (.request 1 (fun _ => .abort)) 0 ≠
+      fused (.request 1 (fun _ => .abort)) 0 := by
+  intro eq
+  have impossible := congrArg (fun r : Result => r.value.1) eq
+  contradiction
+
 end Vesper.HandlerGrades
+
+#print axioms Vesper.HandlerGrades.fuse_arena
+#print axioms Vesper.HandlerGrades.unguarded_fusion_changes_result
 
 #print axioms Vesper.HandlerGrades.evaluator_matches_cps
 #print axioms Vesper.HandlerGrades.resumed_work_bound

@@ -9,7 +9,10 @@ use self::linear::{WRAPPING_ADD, WRAPPING_SUB, WRAPPING_MUL};
 use self::modes_4axis::{symbol};
 use self::unknown_types::{fn_node, param_node};
 use self::ghost::{erased, marked};
-use self::modal_resolve::{function_named};
+use self::modal_rows::{function_row};
+use self::modal_state::{ProofCall};
+use self::ghost_transfer::{ProofTarget, proof_header, proof_step};
+use self::gate_diagnostic::{GateDiagnostic, GateReason, reject_gate};
 
 pub fn intrinsic(in a: Ast, name: u32) -> bool {
     name != none()
@@ -20,13 +23,10 @@ pub fn intrinsic(in a: Ast, name: u32) -> bool {
 
 pub fn pure_signature(in a: Ast, id: u32) -> bool {
     let f = fn_node(in a, id);
-    if f.body == none() {
-        return false;
-    }
     if let Option::Some(row) = a.effects.at(widen_u64(f.effects)) {
-        return row.tail == none() && list_len(in a, row.instances) == 0;
+        return proof_header(f.body, none(), row.tail, list_len(in a, row.instances));
     }
-    true
+    proof_header(f.body, none(), none(), 0)
 }
 
 // A function whose result is erased but whose body is runtime code: it writes
@@ -65,28 +65,102 @@ pub fn runtime_ghost_call(in a: Ast, value: u32) -> bool {
     if target.kind != EX_NAME {
         return false;
     }
-    let f = function_named(in a, target.a);
+    let f = function_row(in a.m_items, in a.items.items, in a.fns.items, target.a, none());
     f != none() && ghost_result_of_runtime(in a, f)
 }
 
-// Only total, acyclic calls can disappear. Check transitively, including
-// helpers whose signature happens to have an empty effect row.
-pub fn total(
+copy struct Visit {
+    active: bool,
+    checked: bool
+}
+
+// Record every call during the regular lexical traversal. Waiting until
+// every body has been visited lets a proof call a later declaration.
+pub fn check_proof_calls(
     in a: Ast,
-    id: u32,
-    inout active: ChunkSeq[u32],
+    in calls: ChunkSeq[ProofCall],
+    inout error: Option[GateDiagnostic],
     inout ops: ChunkSeq[ExprNode]
 ) -> bool {
-    for i in 0..active.len() {
-        if active.try_get(i) == Option::Some(id) {
-            return false;
+    let mut roots = false;
+    for i in 0..calls.len() {
+        if let Option::Some(c) = calls.try_get(i) {
+            roots = roots || c.erased;
         }
     }
-    if !pure_signature(in a, id) {
+    if !roots {
         return false;
     }
+    let mut sites = ChunkSeq::new[bool]();
+    for _ in 0..a.exprs.len() {
+        sites.push(false);
+    }
+    let mut state = ChunkSeq::new[Visit]();
+    for _ in 0..a.fns.len() {
+        state.push(Visit { active: false, checked: false });
+    }
+    for i in 0..calls.len() {
+        if let Option::Some(c) = calls.try_get(i) {
+            let _ = sites.try_set(widen_u64(c.site), true);
+        }
+    }
+    for i in 0..calls.len() {
+        if let Option::Some(c) = calls.try_get(i) {
+            if c.erased && !total(in a, c, in calls, in sites, inout state, inout ops) {
+                let e = expr_at(in a, c.site);
+                reject_gate(
+                    inout error,
+                    GateReason::GhostEffect,
+                    widen_u64(e.start),
+                    widen_u64(e.end)
+                );
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn total(
+    in a: Ast,
+    call: ProofCall,
+    in calls: ChunkSeq[ProofCall],
+    in sites: ChunkSeq[bool],
+    inout state: ChunkSeq[Visit],
+    inout ops: ChunkSeq[ExprNode]
+) -> bool {
+    match call.kind {
+        ProofTarget::CheckedIntrinsic => return true,
+        ProofTarget::UnprovedCall => return false,
+        ProofTarget::CheckedCallee => {},
+    }
+    let id = call.target;
+    let index = widen_u64(id);
+    let visit = match state.try_get(index) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if visit.checked {
+        return true;
+    }
+    if !proof_step(visit.active, pure_signature(in a, id)) {
+        return false;
+    }
+    let entered = state.try_set(index, Visit { active: true, checked: false });
+    if !entered {
+        return false;
+    }
+    // Follow every lexical edge, including calls with generated spans.
+    for i in 0..calls.len() {
+        if let Option::Some(child) = calls.try_get(i) {
+            if child.owner == id
+                && !total(in a, child, in calls, in sites, inout state, inout ops)
+            {
+                return false;
+            }
+        }
+    }
     let f = fn_node(in a, id);
-    active.push(id);
     for i in 0..a.exprs.len() {
         let x = expr_at(in a, n32(i));
         if x.start < f.start || x.end > f.end {
@@ -104,21 +178,95 @@ pub fn total(
         if x.kind == EX_BINARY || x.kind == EX_UNARY {
             ops.push(x);
         }
-        if x.kind == EX_CALL {
-            let target = expr_at(in a, x.a);
-            if target.kind == EX_NAME
-                && intrinsic(in a, target.a)
-                && function_named(in a, target.a) == none()
-            {
-                continue;
-            }
-            if target.kind != EX_NAME
-                || !total(in a, function_named(in a, target.a), inout active, inout ops)
-            {
-                return false;
-            }
+        // A call skipped by lexical resolution supplies no evidence.
+        if x.kind == EX_CALL && sites.try_get(i) != Option::Some(true) {
+            return false;
         }
     }
-    active.pop();
-    true
+    state.try_set(index, Visit { active: false, checked: true })
+}
+
+test {
+    use @vesper/ast::lower::{lower_source};
+    use self::modal_check::{check_modal};
+
+    fn ghost_outcome(in src: Str, accepted: bool) -> bool {
+        let a = lower_source(in src).ast;
+        let mut err: Option[GateDiagnostic] = Option::None;
+        let mut ops = ChunkSeq::new[ExprNode]();
+        let rejected = check_modal(in a, inout err, inout ops);
+        match err {
+            Option::Some(d) => !accepted && rejected && d.reason == GateReason::GhostEffect,
+            Option::None => accepted && !rejected,
+        }
+    }
+
+    fn test_unshadowed_wrapping() -> bool {
+        ghost_outcome(in "pub fn main() -> u64 { let @0 x = wrapping_add(40u64, 2u64); 42 }", true)
+            && ghost_outcome(
+                in "fn rec() -> u64 { rec() } pub fn main() -> u64 { let wrapping_add = || rec(); let @0 x = wrapping_add(); 42 }",
+                false
+            )
+            && ghost_outcome(
+                in "fn rec() -> u64 { rec() } fn invoke(wrapping_add: copy fn() -> u64) -> u64 { wrapping_add() } pub fn main() -> u64 { let @0 x = invoke(rec); 42 }",
+                false
+            )
+            && ghost_outcome(
+                in "fn helper() -> u64 { 7 } fn rec() -> u64 { rec() } fn invoke() -> u64 { let wrapping_add = rec; wrapping_add() } pub fn main() -> u64 { let @0 x = invoke(); 42 }",
+                false
+            )
+    }
+
+    fn test_lexical_targets() -> bool {
+        ghost_outcome(
+            in "fn rec() -> u64 { rec() } fn helper() -> u64 { 7 } fn invoke(helper: copy fn() -> u64) -> u64 { helper() } pub fn main() -> u64 { let @0 x = invoke(rec); 42 }",
+            false
+        )
+            && ghost_outcome(
+                in "fn rec() -> u64 { rec() } fn helper() -> u64 { 7 } fn invoke() -> u64 { let helper = rec; helper() } pub fn main() -> u64 { let @0 x = invoke(); 42 }",
+                false
+            )
+            && ghost_outcome(
+                in "fn rec() -> u64 { rec() } fn invoke(f: copy fn() -> u64) -> u64 { f() } pub fn main() -> u64 { let @0 x = invoke(rec); 42 }",
+                false
+            )
+            && ghost_outcome(
+                in "fn helper() -> u64 { 7 } fn invoke() -> u64 { let rec = helper; rec() } fn rec() -> u64 { rec() } pub fn main() -> u64 { let @0 x = invoke(); 42 }",
+                true
+            )
+    }
+
+    fn test_acyclic_calls() -> bool {
+        ghost_outcome(
+            in "fn helper() -> u64 { 7 } fn invoke() -> u64 { helper() } pub fn main() -> u64 { let @0 x = invoke(); 42 }",
+            true
+        )
+            && ghost_outcome(
+                in "pub fn main() -> u64 { let @0 x = invoke(); 42 } fn invoke() -> u64 { wrapping_add(ok(),ok()) } fn ok() -> u64 { 7 }",
+                true
+            )
+            && ghost_outcome(
+                in "fn a() -> u64 { b() } fn b() -> u64 { a() } pub fn main() -> u64 { let @0 x = a(); 42 }",
+                false
+            )
+    }
+
+    fn test_alias_provenance() -> bool {
+        ghost_outcome(
+            in "fn helper() -> u64 { 7 } pub fn main() -> u64 { let f = helper; let g = f; let @0 x = g(); 42 }",
+            true
+        )
+            && ghost_outcome(
+                in "fn helper() -> u64 { 7 } fn invoke() -> u64 { let mut f = helper; f() } pub fn main() -> u64 { let @0 x = invoke(); 42 }",
+                false
+            )
+    }
+
+    fn test_runtime_recursion() -> bool {
+        ghost_outcome(
+            in "fn rec() -> u64 { rec() } pub fn main() -> u64 { let @0 x = rec(); 42 }",
+            false
+        )
+            && ghost_outcome(in "fn rec() -> u64 { rec() } pub fn main() -> u64 { rec() }", true)
+    }
 }
