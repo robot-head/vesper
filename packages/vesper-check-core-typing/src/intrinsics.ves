@@ -5,8 +5,8 @@
 use @vesper/check-data::util::{add, u32_at, w};
 use @vesper/check-data::types::{default_type, TyKind};
 use self::exprs::{
-    Ck, Ex, actual_arg, expect_type, expr, expr_expected, integer_named, lookup, mark_mutable_place,
-    named, note_place_marker, place_of, record
+    Ck, Ex, actual_arg, array_element_place, expect_type, expr, expr_expected, integer_named,
+    lookup, mark_mutable_place, named, note_place_marker, place_of, record
 };
 use self::ints::{fits, lit_max};
 use self::methods::{is_seq_or_slice, is_str, peek_type};
@@ -283,6 +283,7 @@ pub fn place_primitive(inout ck: Ck, ex: Ex, swap: bool) -> u32 {
     let mut first_root = NONE32;
     let mut first_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut first_index = NONE32;
+    let mut first_array = false;
     for i in 0..w(ex.n) {
         let arg = actual_arg(in ck, ex, i);
         let arg_ex = ck.ex(arg.expr);
@@ -324,17 +325,23 @@ pub fn place_primitive(inout ck: Ck, ex: Ex, swap: bool) -> u32 {
             let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
             let mut root = NONE32;
             let mut t = hole;
+            let mut array_base = false;
             if element {
-                // An element `xs[i]` of a sequence place is lent in place.
+                // An element `xs[i]` of a sequence place is lent in place; an
+                // element of a fixed array place is lent as a path of it.
                 let base_ty = peek_type(inout ck, arg_ex.x);
                 root = place_of(in ck, arg_ex.x, inout path);
-                if ck.skip
-                    || root == NONE32
-                    || lookup(in ck, root) == NONE32
-                    || !is_seq_or_slice(in ck, base_ty)
-                {
+                if ck.skip || root == NONE32 || lookup(in ck, root) == NONE32 {
                     ck.skip = true;
                     return hole;
+                }
+                if !is_seq_or_slice(in ck, base_ty) {
+                    array_base = array_element_place(inout ck, arg.expr, base_ty);
+                    // Two elements of one array may be one element: declined.
+                    if !array_base || (i != 0 && first_array && first_root == root) {
+                        ck.skip = true;
+                        return hole;
+                    }
                 }
                 ck.lent_element = arg_ex.start;
                 t = expr(inout ck, arg.expr);
@@ -342,7 +349,9 @@ pub fn place_primitive(inout ck: Ck, ex: Ex, swap: bool) -> u32 {
                 if ck.skip {
                     return hole;
                 }
-                mark_mutable_place(inout ck, arg.expr, lookup(in ck, root));
+                if !array_base {
+                    mark_mutable_place(inout ck, arg.expr, lookup(in ck, root));
+                }
             } else {
                 root = place_of(in ck, arg.expr, inout path);
                 if root == NONE32 {
@@ -372,6 +381,7 @@ pub fn place_primitive(inout ck: Ck, ex: Ex, swap: bool) -> u32 {
                     first_root = root;
                     first_path = path;
                     first_index = if element { arg_ex.z } else { NONE32 };
+                    first_array = array_base;
                 } else {
                     expect_type(inout ck, first, t, arg_ex.start, arg_ex.end);
                     let interchangeable = compatible(in ck.ctx.types, known, first, t)
