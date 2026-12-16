@@ -1715,6 +1715,9 @@ fn step(
     if e.kind == EX_TUPLE {
         return tuple_value(in a, inout p, inout fr, in entry, e, next);
     }
+    if e.kind == EX_TRY {
+        return try_value(in a, inout p, inout fr, in entry, e, next);
+    }
     unknown()
 }
 
@@ -3414,6 +3417,68 @@ fn return_value(
     }
     fr.reach = p.ctx.falsity;
     Val { kind: V_NEVER, width: 0, at: 0 }
+}
+
+// `operand?` in a function that returns a `Result` or an `Option`. The path where the
+// operand fails returns from the function: the failure is checked against the function's
+// postconditions under that path's reach, and the rest of the body continues under the
+// reach where the operand holds a value, with that value as the result.
+fn try_value(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    depth: u64
+) -> Val {
+    let into_result = result_type(in a, p.result_ty);
+    if !into_result && option_payload(in a, p.result_ty) == none() {
+        return unknown();
+    }
+    let item = evaluate(in a, inout p, inout fr, in entry, e.a, shape(V_LITERAL, 0), depth);
+    let kids = if into_result {
+        RESULT_KIDS
+    } else {
+        OPTION_KIDS
+    };
+    if p.declined || item.kind != V_PRODUCT || item.width != kids {
+        return unknown();
+    }
+    let wire = match option_wire(in p, item) {
+        Option::Some(w) => w,
+        Option::None => return unknown(),
+    };
+    let held = match lit_and(inout p.ctx, fr.reach, wire) {
+        Option::Some(r) => r,
+        Option::None => return unknown(),
+    };
+    let failed = match lit_and(inout p.ctx, fr.reach, opposite(wire)) {
+        Option::Some(r) => r,
+        Option::None => return unknown(),
+    };
+    let tag = match term_of_bool(inout p, false) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    let absent = Val { kind: V_LITERAL, width: ABSENT_PAYLOAD, at: 0 };
+    let failure = if into_result {
+        result_pack(inout p, tag, absent, kid(in p, item, RESULT_ERR))
+    } else {
+        option_pack(inout p, tag, absent)
+    };
+    let returned = settle(in a, inout p, failure, p.result_ty, 0);
+    if p.declined || returned.kind == V_UNKNOWN {
+        return unknown();
+    }
+    let outer = fr.reach;
+    fr.reach = failed;
+    let proved = exit_check(in a, inout p, in fr, in entry, returned, e.start, e.end);
+    fr.reach = outer;
+    if !proved {
+        return unknown();
+    }
+    fr.reach = held;
+    kid(in p, item, if into_result { RESULT_OK } else { SOME_SLOT })
 }
 
 // A statement that calls `compare_exchange` and drops its `Result`: an

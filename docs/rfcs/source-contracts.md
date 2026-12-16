@@ -356,6 +356,12 @@ More values give the boundary something to reach through.
   where the side is built and returned, and assumed for a value from outside,
   under the side's tag (the `Ok` predicate where the value is `Ok`, the `Err`
   predicate where it is not). Such a `Result` may not be `inout`.
+- `e?` on a `Result` or an `Option`, in a function that returns one, splits the
+  path on the tag. Where the operand fails, the function returns the failure
+  (`Err` with the operand's `Err` payload, or `None`), which owes the function's
+  postconditions and the predicate of its own `Err` payload under that path's
+  reach. Where it holds a value, the body continues with that payload, which
+  keeps the predicate its producer proved.
 - The `Result` of `compare_exchange` is a `Result[T, T]` whose tag is the
   exchange's hit and whose two payloads both hold the content the cell had
   before the call. On an exclusive cell the hit is decided by the content and
