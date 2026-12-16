@@ -143,7 +143,11 @@ const RESULT_OK_ARG: u64 = 0;
 const RESULT_ERR_ARG: u64 = 1;
 // A user-declared enum is a tagged product too, laid out by `EnumInfo`. The prover keeps at
 // most this many variants and fields apart.
+const ENUM_MIN_VARIANTS: u64 = 2;
 const ENUM_MAX_VARIANTS: u64 = 8;
+// Nested enums revalidate their fields at every level, so the nesting is capped to keep
+// the work to ENUM_MAX_FIELDS to this power.
+const ENUM_MAX_DEPTH: u64 = 3;
 const ENUM_MAX_FIELDS: u64 = 16;
 // The variant of an arm that names none: `_`.
 const WILD_ARM: u64 = MAX_STORE;
@@ -857,7 +861,7 @@ fn enum_field_ok(in a: Ast, adt: AdtNode, info: EnumInfo, ty: u32, depth: u64) -
 // generics, and every field a tracked value.
 fn enum_valid(in a: Ast, adt: AdtNode, info: EnumInfo, depth: u64) -> bool {
     let count = list_len(in a, adt.variants);
-    if depth >= PRODUCT_DEPTH || count < 2 || count > ENUM_MAX_VARIANTS {
+    if depth >= ENUM_MAX_DEPTH || count < ENUM_MIN_VARIANTS || count > ENUM_MAX_VARIANTS {
         return false;
     }
     for g in 0..list_len(in a, adt.generics) {
@@ -1123,12 +1127,26 @@ fn enum_bind(
             }
             item = fresh_typed(in a, inout p, held, 0);
         }
-        if !typed(shape_of(item)) && item.kind != V_PRODUCT {
+        if (!typed(shape_of(item)) && item.kind != V_PRODUCT) || has_exclusive_cell(in p, item, 0) {
             return false;
         }
         fr.locals.push(Local { name: child.a, val: item });
     }
     true
+}
+
+// Whether an arm's body is the `if guard { body }` that lowering makes of `pattern if guard`:
+// its fallback is a unit with an empty span.
+fn guarded_arm(in a: Ast, body: u32) -> bool {
+    if body == none() {
+        return false;
+    }
+    let e = expr_at(in a, body);
+    if e.kind != EX_IF || e.c == none() {
+        return false;
+    }
+    let fallback = expr_at(in a, e.c);
+    fallback.kind == EX_TUPLE && fallback.start == fallback.end
 }
 
 // `match` over a modelled enum: each arm names a variant (once) or is the last `_`. The arm of
@@ -1158,6 +1176,11 @@ fn enum_match(
         let body = list_at(in a, e.b, i *% MATCH_ARM_WORDS +% 1);
         let pat = pat_at(in a, pat_id);
         if wild {
+            return unknown();
+        }
+        // A guard that fails falls through to the later arms, which the lowered body
+        // (an `if` with an empty fallback) does not say.
+        if guarded_arm(in a, body) {
             return unknown();
         }
         if pat.kind == PAT_WILD {
@@ -2604,13 +2627,16 @@ fn settle_like(inout p: Prover, v: Val, model: Val) -> Val {
         }
         return unknown();
     }
-    if v.kind != V_PRODUCT || v.width != model.width {
+    // A product the new value does not hold: any value of the model's shape stands in.
+    let absent = v.kind == V_LITERAL && v.width == ABSENT_PAYLOAD;
+    if !absent && (v.kind != V_PRODUCT || v.width != model.width) {
         return unknown();
     }
     let mut kids = ChunkSeq::new[Val]();
     let mut labels = ChunkSeq::new[u32]();
-    for i in 0..v.width {
-        let item = settle_like(inout p, kid(in p, v, i), kid(in p, model, i));
+    for i in 0..model.width {
+        let part = if absent { v } else { kid(in p, v, i) };
+        let item = settle_like(inout p, part, kid(in p, model, i));
         if item.kind == V_UNKNOWN {
             return unknown();
         }
