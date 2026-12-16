@@ -28,7 +28,7 @@ const FIXTURE_ROOT: &str = "tests/reject";
 const FAMILIES: &[(&str, usize)] = &[
     ("bounded_generics", 18),
     ("continuation_fission", 39),
-    ("contend_strip", 10),
+    ("contend_strip", 13),
     ("dyn_box", 12),
     ("dyn_effects", 3),
     ("dyn_fn", 13),
