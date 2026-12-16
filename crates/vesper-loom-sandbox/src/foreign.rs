@@ -284,12 +284,19 @@ impl ForeignHost {
         if self.mappings.is_empty() {
             return Some(guest.to_owned());
         }
-        let relative = !guest.starts_with('/');
         let mut best: Option<(usize, &str, &str)> = None;
+        if !guest.starts_with('/') {
+            // A relative path resolves against the `.` preopen, else the
+            // first one, as the guest's own filesystem resolver does.
+            let (_, host) = self
+                .mappings
+                .iter()
+                .find(|(prefix, _)| prefix == GUEST_CWD)
+                .unwrap_or(&self.mappings[0]);
+            return Some(format!("{}/{}", host.trim_end_matches('/'), guest));
+        }
         for (prefix, host) in &self.mappings {
-            let rest = if relative && prefix == GUEST_CWD {
-                Some(guest)
-            } else if guest == prefix {
+            let rest = if guest == prefix {
                 Some("")
             } else {
                 guest.strip_prefix(prefix.as_str()).and_then(|rest| {
@@ -973,6 +980,12 @@ mod tests {
         assert_eq!(host_path("/projectile"), None);
         assert_eq!(host_path("/etc"), None);
         assert_eq!(host_path("tests/lib").as_deref(), Some("/work/tests/lib"));
+        let only =
+            ForeignHost::with_mappings(true, vec![("/project".into(), "/srv/project".into())]);
+        assert_eq!(
+            only.host_directory("lib").as_deref(),
+            Some("/srv/project/lib")
+        );
         let shared = ForeignHost::new(true);
         assert_eq!(shared.host_directory("/etc").as_deref(), Some("/etc"));
     }
