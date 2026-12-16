@@ -139,16 +139,20 @@ impl CheckpointStore {
                 }
                 let entry = entry.map_err(error)?;
                 let name = entry.file_name();
-                let temporary = name
-                    .to_str()
-                    .and_then(|n| n.strip_prefix(TEMPORARY_PREFIX))
-                    .and_then(|n| n.split_once(TEMPORARY_SEPARATOR))
-                    .is_some_and(|(pid, counter)| {
-                        !pid.is_empty()
-                            && !counter.is_empty()
-                            && pid.bytes().all(|b| b.is_ascii_digit())
-                            && counter.bytes().all(|b| b.is_ascii_digit())
-                    });
+                let temporary = if cfg!(feature = "vesper-checkpoint-store") {
+                    use std::os::unix::ffi::OsStrExt;
+                    crate::binding::tuf_staging_name(name.as_bytes(), TEMPORARY_PREFIX)
+                } else {
+                    name.to_str()
+                        .and_then(|n| n.strip_prefix(TEMPORARY_PREFIX))
+                        .and_then(|n| n.split_once(TEMPORARY_SEPARATOR))
+                        .is_some_and(|(pid, counter)| {
+                            !pid.is_empty()
+                                && !counter.is_empty()
+                                && pid.bytes().all(|b| b.is_ascii_digit())
+                                && counter.bytes().all(|b| b.is_ascii_digit())
+                        })
+                };
                 if temporary {
                     // Only a dead prior writer can leave staging files while we hold the lock.
                     // Never follow a link or remove a directory through the cleanup path.
@@ -198,6 +202,9 @@ impl CheckpointStore {
             return Ok(None);
         }
         let file = open_private(&self.directory.join(STATE), false)?;
+        if cfg!(feature = "vesper-checkpoint-store") {
+            return read_vesper(&file, limit).map(Some);
+        }
         let mut bytes = Vec::new();
         file.take((limit as u64).saturating_add(1))
             .read_to_end(&mut bytes)
@@ -273,9 +280,6 @@ fn publish_vesper(
     directory: &Path,
 ) -> Result<(), TufError> {
     use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
-    // @vesper-std/fs packs the OS error number into the upper half.
-    const ERRNO_SHIFT: u32 = u32::BITS;
-    const WRITE_ZERO: u64 = 10;
     let word = crate::binding::tuf_publish_checkpoint(
         file.as_raw_fd(),
         bytes,
@@ -283,6 +287,29 @@ fn publish_vesper(
         destination.as_os_str().as_bytes(),
         directory.as_os_str().as_bytes(),
     );
+    check_io(word)
+}
+
+fn read_vesper(file: &File, limit: usize) -> Result<Vec<u8>, TufError> {
+    use std::os::fd::AsRawFd;
+    let mut bytes = Vec::new();
+    let mut exceeded = false;
+    check_io(crate::binding::tuf_read_checkpoint(
+        file.as_raw_fd(),
+        limit as u64,
+        &mut bytes,
+        &mut exceeded,
+    ))?;
+    if exceeded {
+        return Err(error("checkpoint exceeds limit"));
+    }
+    Ok(bytes)
+}
+
+fn check_io(word: u64) -> Result<(), TufError> {
+    // @vesper-std/fs packs the OS error number into the upper half.
+    const ERRNO_SHIFT: u32 = u32::BITS;
+    const WRITE_ZERO: u64 = 10;
     match word {
         0 => Ok(()),
         WRITE_ZERO => Err(error("failed to write whole buffer")),
@@ -370,6 +397,78 @@ mod tests {
         let link = parent.path().join("link");
         symlink(&path, &link).unwrap();
         assert!(CheckpointStore::open(link).is_err());
+    }
+
+    #[test]
+    fn bounded_checkpoint_reads_match_take_and_report_io_errors() {
+        use std::io::Seek;
+        let mut file = tempfile::tempfile().unwrap();
+        for size in [0, 1, 8191, 8192, 8193, 65537] {
+            let data = vec![0x5a; size];
+            file.set_len(0).unwrap();
+            file.rewind().unwrap();
+            file.write_all(&data).unwrap();
+            for limit in [0, size.saturating_sub(1), size, size + 1, usize::MAX] {
+                file.rewind().unwrap();
+                let result = read_vesper(&file, limit);
+                assert_eq!(
+                    file.stream_position().unwrap() as usize,
+                    size.min(limit.saturating_add(1))
+                );
+                if size <= limit {
+                    assert_eq!(result.unwrap(), data);
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        error("checkpoint exceeds limit").to_string()
+                    );
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut directory = File::open(dir.path()).unwrap();
+        let expected = directory.read(&mut [0; 1]).unwrap_err();
+        assert_eq!(
+            read_vesper(&directory, 1).unwrap_err().to_string(),
+            error(expected).to_string()
+        );
+    }
+
+    #[test]
+    fn cleanup_recognizes_only_decimal_staging_names() {
+        for suffix in [
+            "1-0",
+            "00-20",
+            "999999999999999999999999-0",
+            "1",
+            "-",
+            "0-",
+            "-2",
+            "0-1-2",
+            "a-1",
+            "1-2.tmp",
+            "１-２",
+        ] {
+            let name = format!("{TEMPORARY_PREFIX}{suffix}");
+            let expected = suffix.split_once('-').is_some_and(|(a, b)| {
+                !a.is_empty()
+                    && !b.is_empty()
+                    && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())
+            });
+            assert_eq!(
+                crate::binding::tuf_staging_name(name.as_bytes(), TEMPORARY_PREFIX),
+                expected,
+                "{suffix}"
+            );
+        }
+        for name in [
+            b"checkpoint.json".as_slice(),
+            b".checkpoint-tmp-1-\xff",
+            b".checkpoint-tmp-1-0\0",
+            b"tmp-1-0",
+        ] {
+            assert!(!crate::binding::tuf_staging_name(name, TEMPORARY_PREFIX));
+        }
     }
 
     fn publication_case(
