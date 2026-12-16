@@ -1,6 +1,12 @@
 import Std
 import Lean.Elab.BuiltinTerm
 
+/- Core-only substitutes for the two Mathlib tactics the machine-model proofs use:
+   `split_ifs` splits every `if` in the goal; `set x := e` introduces a local
+   definition `x := e` that `simp [x]` can unfold. -/
+macro "split_ifs" : tactic => `(tactic| repeat' split)
+macro "set " x:ident " := " e:term : tactic => `(tactic| let $x := $e)
+
 /- A single worker-local stack lease. The driver owns it while a read
    is outstanding. A request identity includes its park generation.
    A cancellation acknowledgement is distinct from a physical completion.
@@ -1143,3 +1149,630 @@ theorem validated_history (tags : Operation → UInt32) (history : List (Arrival
   simp [ns]
 
 end Vesper.FiberLease.Worker
+
+section M3CByteHelpers
+
+open Lean Elab in
+local elab "rust_bytes_between " path:str start:str stop:str : term => do
+  let .lit (.strVal text) ← Term.elabTerm (← `(include_str $path)) none
+    | throwError "expected a Rust source literal"
+  let startStr := start.getString
+  let stopStr := stop.getString
+  let parts := text.splitOn startStr
+  unless parts.length == 2 do
+    throwError s!"start marker must appear uniquely in {path.getString}: {startStr}"
+  let rest := parts[1]!
+  let stopParts := rest.splitOn stopStr
+  unless stopParts.length ≥ 2 do
+    throwError s!"stop marker not found after start in {path.getString}: {stopStr}"
+  let slice := startStr ++ stopParts[0]! ++ stopStr
+  Meta.mkListLit (mkConst ``UInt8) (slice.toUTF8.data.toList.map toExpr)
+
+private def splitTokens (src : List UInt8) : List String :=
+  let chars := src.map fun byte => Char.ofNat byte.toNat
+  (chars.splitOnP Char.isWhitespace).filterMap
+    fun word => if word.isEmpty then none else some (String.ofList word)
+
+private def containsSublist [BEq α] (haystack needle : List α) : Bool :=
+  match needle with
+  | [] => true
+  | _ =>
+    let rec go : List α → Bool
+      | [] => false
+      | x :: xs =>
+        if (x :: xs).take needle.length == needle then true else go xs
+    go haystack
+
+namespace Vesper.FiberLease.IocpGuard
+
+/-! Portable IOCP stale-completion guard decoded directly from
+    `crates/vesper-pulse/src/iocp_guard.rs`. -/
+
+def iocpGuardSource : List UInt8 :=
+  rust_bytes_between "../crates/vesper-pulse/src/iocp_guard.rs"
+    "pub(crate) const KEY_KERNEL" "#[cfg(test)]"
+
+structure GuardSpec where
+  keyKernel : Nat
+  postedShift : Nat
+  maxRequestIdBits : Nat
+  checksSlotId : Bool
+  checksMaxId : Bool
+  checksKernelKey : Bool
+  checksPostedKey : Bool
+  deriving DecidableEq
+
+def parseIocpGuard (src : List UInt8) : Option GuardSpec := do
+  let toks := splitTokens src
+  let keyKernel ←
+    if containsSublist toks ["pub(crate)", "const", "KEY_KERNEL:", "usize", "=", "1;"] then
+      some 1
+    else if containsSublist toks ["pub(crate)", "const", "KEY_KERNEL:", "usize", "=", "0;"] then
+      some 0
+    else none
+  let postedShift ←
+    if containsSublist toks ["pub(crate)", "const", "KEY_POSTED_SHIFT:", "u32", "=", "1;"] then
+      some 1
+    else if containsSublist toks ["pub(crate)", "const", "KEY_POSTED_SHIFT:", "u32", "=", "0;"] then
+      some 0
+    else none
+  let maxRequestIdBits ←
+    if containsSublist toks ["pub(crate)", "const", "MAX_REQUEST_ID:", "u64", "=", "(1u64", "<<", "63)", "-", "1;"] then
+      some 63
+    else none
+  guard (containsSublist toks ["pub(crate)", "fn", "posted_key(id:", "u64)", "->", "usize", "{", "(id", "as", "usize)", "<<", "KEY_POSTED_SHIFT", "}"])
+  let checksSlotId := containsSublist toks ["slot_id", "!=", "expected_id"]
+  let checksMaxId := containsSublist toks ["expected_id", ">", "MAX_REQUEST_ID"]
+  let checksKernelKey := containsSublist toks ["if", "expects_kernel", "{", "key", "==", "KEY_KERNEL", "}"]
+  let checksPostedKey := containsSublist toks ["else", "{", "key", "==", "posted_key(expected_id)", "}"]
+  return ⟨keyKernel, postedShift, maxRequestIdBits, checksSlotId, checksMaxId, checksKernelKey, checksPostedKey⟩
+
+def expectedGuard : GuardSpec :=
+  ⟨1, 1, 63, true, true, true, true⟩
+
+theorem iocp_guard_decoded : parseIocpGuard iocpGuardSource = some expectedGuard := by
+  decide +kernel
+
+-- Mutation control: changing KEY_POSTED_SHIFT from 1 to 0 changes the decoded spec.
+def mutatedShiftSource : List UInt8 :=
+  ("pub(crate) const KEY_KERNEL: usize = 1; pub(crate) const KEY_POSTED_SHIFT: u32 = 0; " ++
+   "pub(crate) const MAX_REQUEST_ID: u64 = (1u64 << 63) - 1; " ++
+   "pub(crate) fn posted_key(id: u64) -> usize { (id as usize) << KEY_POSTED_SHIFT } " ++
+   "if slot_id != expected_id || expected_id > MAX_REQUEST_ID { return false; } " ++
+   "if expects_kernel { key == KEY_KERNEL } else { key == posted_key(expected_id) }").toUTF8.data.toList
+
+theorem iocp_guard_mutation_rejected :
+    parseIocpGuard mutatedShiftSource ≠ some expectedGuard := by
+  decide +kernel
+
+def keyKernel : Nat := expectedGuard.keyKernel
+
+def maxRequestId : Nat := 2 ^ expectedGuard.maxRequestIdBits - 1
+
+def postedKey (id : UInt64) : Nat := id.toNat <<< expectedGuard.postedShift
+
+def packetMatches (g : GuardSpec) (key : Nat) (expectsKernel : Bool)
+    (expectedId slotId : UInt64) : Bool :=
+  let slotOk := !g.checksSlotId || (slotId == expectedId)
+  let boundOk := !g.checksMaxId || (expectedId.toNat ≤ 2 ^ g.maxRequestIdBits - 1)
+  let keyOk :=
+    if expectsKernel then
+      !g.checksKernelKey || (key == g.keyKernel)
+    else
+      !g.checksPostedKey || (key == (expectedId.toNat <<< g.postedShift))
+  slotOk && boundOk && keyOk
+
+theorem iocp_key_kind_disjoint (id : UInt64) : postedKey id ≠ keyKernel := by
+  simp only [postedKey, keyKernel, expectedGuard, Nat.shiftLeft_eq, Nat.pow_one]
+  omega
+
+theorem iocp_posted_key_injective (a b : UInt64)
+    (ha : a.toNat ≤ maxRequestId) (hb : b.toNat ≤ maxRequestId) :
+    postedKey a = postedKey b → a = b := by
+  intro h
+  simp only [postedKey, expectedGuard, Nat.shiftLeft_eq, Nat.pow_one] at h
+  have hNat : a.toNat = b.toNat := by omega
+  exact UInt64.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hNat)
+
+theorem iocp_valid_packet_iff (key : Nat) (expectsKernel : Bool)
+    (expectedId slotId : UInt64) :
+    packetMatches expectedGuard key expectsKernel expectedId slotId = true ↔
+      slotId = expectedId ∧ expectedId.toNat ≤ maxRequestId ∧
+        (if expectsKernel then key = keyKernel else key = postedKey expectedId) := by
+  cases expectsKernel <;>
+    simp [packetMatches, expectedGuard, keyKernel, maxRequestId, postedKey, and_assoc] <;> intro _ _ <;> exact decide_eq_true_iff
+
+structure LiveSlot where
+  ovAddr : Nat
+  id : UInt64
+  slotId : UInt64
+  expectsKernel : Bool
+  deriving DecidableEq
+
+def processPacket (g : GuardSpec) (table : List LiveSlot) (ovAddr key : Nat) :
+    Option (UInt64 × List LiveSlot) :=
+  match table.find? (fun s => s.ovAddr == ovAddr) with
+  | none => none
+  | some entry =>
+    if packetMatches g key entry.expectsKernel entry.id entry.slotId then
+      some (entry.id, table.filter (fun s => s.ovAddr != ovAddr))
+    else
+      none
+
+theorem iocp_stale_completion_rejected (oldId newId : UInt64) (expectsKernel : Bool)
+    (hNe : oldId ≠ newId) (hOld : oldId.toNat ≤ maxRequestId) (hNew : newId.toNat ≤ maxRequestId) :
+    packetMatches expectedGuard (postedKey oldId) expectsKernel newId newId = false := by
+  cases hEq : packetMatches expectedGuard (postedKey oldId) expectsKernel newId newId
+  · rfl
+  · exfalso
+    have hTrue := hEq
+    rw [iocp_valid_packet_iff] at hTrue
+    obtain ⟨_, _, hKey⟩ := hTrue
+    cases expectsKernel
+    · simp only [Bool.false_eq_true, ↓reduceIte] at hKey
+      exact hNe (iocp_posted_key_injective oldId newId hOld hNew hKey)
+    · simp only [↓reduceIte] at hKey
+      exact iocp_key_kind_disjoint oldId hKey
+
+theorem iocp_reused_slot_preserves_live_entry (table : List LiveSlot)
+    (ovAddr : Nat) (oldId newId : UInt64) (expectsKernel : Bool)
+    (hEntry : table.find? (fun s => s.ovAddr == ovAddr) =
+      some ⟨ovAddr, newId, newId, expectsKernel⟩)
+    (hNe : oldId ≠ newId) (hOld : oldId.toNat ≤ maxRequestId) (hNew : newId.toNat ≤ maxRequestId) :
+    processPacket expectedGuard table ovAddr (postedKey oldId) = none := by
+  simp [processPacket, hEntry, iocp_stale_completion_rejected oldId newId expectsKernel hNe hOld hNew]
+
+end Vesper.FiberLease.IocpGuard
+
+
+namespace Vesper.FiberLease.SchedulerBridge
+
+/-! Scheduler arrival and ownership-preservation bridge decoded directly from
+    `crates/vesper-pulse/src/scheduler.rs`. -/
+
+def schedulerSource : List UInt8 :=
+  rust_bytes_between "../crates/vesper-pulse/src/scheduler.rs"
+    "pub fn spawn(&mut self, continuation: C)" "Ok(true)\n    }"
+
+structure SchedulerSpec where
+  spawnCallsQueue : Bool
+  cancelCancelsReadyAndDriver : Bool
+  enqueuePushesIo : Bool
+  pollErrorEnqueuesCompleted : Bool
+  yieldReenqueues : Bool
+  submitErrReenqueuesIo : Bool
+  completeRecords : Bool
+  failedRecords : Bool
+  deriving DecidableEq
+
+def parseScheduler (src : List UInt8) : Option SchedulerSpec := do
+  let t := splitTokens src
+  let spawnCallsQueue :=
+    containsSublist t ["pub", "fn", "spawn(&mut", "self,", "continuation:", "C)", "{", "self.queues.spawn(continuation);", "}"]
+  let cancelCancelsReadyAndDriver :=
+    containsSublist t ["self.queues.cancel_ready();", "self.driver.cancel_all()"]
+  let enqueuePushesIo :=
+    containsSublist t ["self.queues.io(", "request.continuation,", "IoEvent", "{", "file:", "request.file,", "buffer:", "request.buffer,", "result:", "event.result,", "},", ");"]
+  let pollErrorEnqueuesCompleted :=
+    containsSublist t ["Ok(events)", "=>", "self.enqueue(events),"] &&
+    containsSublist t ["Err(e)", "=>", "{", "self.enqueue(e.completed);", "return", "Err(e.error);", "}"]
+  let yieldReenqueues :=
+    containsSublist t ["Step::Yield(next)", "=>", "self.queues.yielded(next),"]
+  let submitErrReenqueuesIo :=
+    containsSublist t ["if", "let", "Err((error,", "request))", "=", "self.driver.submit(request)", "{", "self.enqueue(vec![Finished", "{", "request,", "result:", "Err(error),", "}]);", "}"]
+  let completeRecords :=
+    containsSublist t ["Step::Complete(value)", "=>", "self.queues.push_completed(value),"]
+  let failedRecords :=
+    containsSublist t ["Step::Failed(error)", "=>", "self.queues.push_failure(error),"]
+  return ⟨spawnCallsQueue, cancelCancelsReadyAndDriver, enqueuePushesIo,
+          pollErrorEnqueuesCompleted, yieldReenqueues, submitErrReenqueuesIo,
+          completeRecords, failedRecords⟩
+
+def expectedScheduler : SchedulerSpec :=
+  ⟨true, true, true, true, true, true, true, true⟩
+
+theorem scheduler_decoded : parseScheduler schedulerSource = some expectedScheduler := by
+  decide +kernel
+
+theorem scheduler_mutation_rejected :
+    parseScheduler ("pub fn spawn(&mut self, continuation: C) {}".toUTF8.data.toList) ≠
+      some expectedScheduler := by
+  decide +kernel
+
+structure TaskOwner where
+  fiberId : Nat
+  scopeId : Nat
+  pendingOp : Option UInt32
+  deriving DecidableEq
+
+inductive SchedEvent where
+  | start
+  | yielded
+  | io (fileId bufId : Nat) (ok : Bool)
+  deriving DecidableEq
+
+structure IoReq where
+  task : TaskOwner
+  fileId : Nat
+  bufId : Nat
+  deriving DecidableEq
+
+structure FinishedIo where
+  req : IoReq
+  ok : Bool
+  deriving DecidableEq
+
+inductive StepOut where
+  | complete (fiberId : Nat)
+  | failed (fiberId : Nat)
+  | yield (next : TaskOwner)
+  | io (req : IoReq)
+  deriving DecidableEq
+
+structure SchedState where
+  ready : List (TaskOwner × SchedEvent)
+  inFlight : List IoReq
+  completed : List Nat
+  failures : List Nat
+  deriving DecidableEq
+
+def enqueueFinished (ready : List (TaskOwner × SchedEvent)) (done : List FinishedIo) :
+    List (TaskOwner × SchedEvent) :=
+  ready ++ done.map fun f => (f.req.task, .io f.req.fileId f.req.bufId f.ok)
+
+def schedTick (st : SchedState) (pollOk : Bool) (harvested : List FinishedIo)
+    (resumeFn : TaskOwner → SchedEvent → StepOut) (submitOk : Bool) : SchedState :=
+  let ready1 := enqueueFinished st.ready harvested
+  if !pollOk then
+    { st with ready := ready1 }
+  else
+    match ready1 with
+    | [] => { st with ready := [] }
+    | (task, ev) :: rest =>
+      match resumeFn task ev with
+      | .complete out => { st with ready := rest, completed := st.completed ++ [out] }
+      | .failed err => { st with ready := rest, failures := st.failures ++ [err] }
+      | .yield next => { st with ready := rest ++ [(next, .yielded)] }
+      | .io req =>
+        if submitOk then
+          { st with ready := rest, inFlight := st.inFlight ++ [req] }
+        else
+          { st with ready := enqueueFinished rest [⟨req, false⟩] }
+
+def InStep (tags : FiberLease.Worker.Operation → UInt32) (item : TaskOwner × SchedEvent) : Prop :=
+  match item.2 with
+  | .start => item.1.pendingOp = none
+  | .yielded => item.1.pendingOp = some (tags .yieldOp)
+  | .io _ _ _ => item.1.pendingOp = some (tags .readOp)
+
+def StepRespectsOp (tags : FiberLease.Worker.Operation → UInt32)
+    (resumeFn : TaskOwner → SchedEvent → StepOut) : Prop :=
+  ∀ task ev,
+    match resumeFn task ev with
+    | .yield next => next.fiberId = task.fiberId ∧ next.scopeId = task.scopeId ∧
+        next.pendingOp = some (tags .yieldOp)
+    | .io req => req.task.fiberId = task.fiberId ∧ req.task.scopeId = task.scopeId ∧
+        req.task.pendingOp = some (tags .readOp)
+    | .complete _ | .failed _ => True
+
+def toWake : SchedEvent → FiberLease.Worker.Wake (Nat × Nat × Bool)
+  | .start => .start
+  | .yielded => .yielded
+  | .io f b ok => .io (f, b, ok)
+
+theorem scheduler_tick_preserves_owners (st : SchedState) (pollOk : Bool)
+    (harvested : List FinishedIo) (resumeFn : TaskOwner → SchedEvent → StepOut) (submitOk : Bool) :
+    let st' := schedTick st pollOk harvested resumeFn submitOk
+    (pollOk = false →
+      st'.ready = enqueueFinished st.ready harvested ∧ st'.inFlight = st.inFlight) ∧
+    (pollOk = true →
+      ∀ task ev rest, enqueueFinished st.ready harvested = (task, ev) :: rest →
+        match resumeFn task ev with
+        | .yield next => st'.ready = rest ++ [(next, .yielded)] ∧ st'.inFlight = st.inFlight
+        | .io req =>
+          (submitOk = true → st'.ready = rest ∧ st'.inFlight = st.inFlight ++ [req]) ∧
+          (submitOk = false → st'.ready = rest ++ [(req.task, .io req.fileId req.bufId false)] ∧
+            st'.inFlight = st.inFlight)
+        | .complete out => st'.ready = rest ∧ st'.completed = st.completed ++ [out]
+        | .failed err => st'.ready = rest ∧ st'.failures = st.failures ++ [err]) := by
+  refine ⟨?_, ?_⟩
+  · intro hFalse
+    simp [schedTick, hFalse]
+  · intro hTrue task ev rest hHead
+    simp only [schedTick, hTrue, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hHead]
+    cases hStep : resumeFn task ev with
+    | complete out => simp
+    | failed err => simp
+    | yield next => simp
+    | io req =>
+      cases submitOk <;> simp [enqueueFinished]
+
+theorem scheduler_arrival_supplies_pending_scope_owner
+    (tags : FiberLease.Worker.Operation → UInt32)
+    (st : SchedState) (pollOk : Bool) (harvested : List FinishedIo)
+    (resumeFn : TaskOwner → SchedEvent → StepOut) (submitOk : Bool)
+    (hReady : ∀ x ∈ st.ready, InStep tags x)
+    (hHarv : ∀ f ∈ harvested, f.req.task.pendingOp = some (tags .readOp))
+    (hStep : StepRespectsOp tags resumeFn) :
+    let st' := schedTick st pollOk harvested resumeFn submitOk
+    (∀ x ∈ st'.ready, InStep tags x) ∧
+    (∀ x ∈ st'.ready, ∃ point, FiberLease.Worker.Expected tags x.1.pendingOp (toWake x.2) point) := by
+  have hEnq : ∀ x ∈ enqueueFinished st.ready harvested, InStep tags x := by
+    intro x hx
+    simp only [enqueueFinished, List.mem_append, List.mem_map] at hx
+    rcases hx with hx | ⟨f, hf, rfl⟩
+    · exact hReady x hx
+    · exact hHarv f hf
+  have hPres : ∀ x ∈ (schedTick st pollOk harvested resumeFn submitOk).ready, InStep tags x := by
+    intro x hx
+    unfold schedTick at hx
+    cases pollOk
+    · simp only [Bool.not_false, ↓reduceIte] at hx
+      exact hEnq x hx
+    · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hx
+      cases hList : enqueueFinished st.ready harvested with
+      | nil => simp [hList] at hx
+      | cons head tail =>
+        obtain ⟨task, ev⟩ := head
+        rw [hList] at hx
+        have hTail : ∀ y ∈ tail, InStep tags y := fun y hy => hEnq y (by rw [hList]; exact List.mem_cons_of_mem _ hy)
+        dsimp only at hx
+        have hRes := hStep task ev
+        cases hR : resumeFn task ev <;> rw [hR] at hx hRes
+        · exact hTail x hx
+        · exact hTail x hx
+        · simp only [List.mem_append, List.mem_singleton] at hx
+          rcases hx with hx | rfl
+          · exact hTail x hx
+          · exact hRes.2.2
+        · rename_i req
+          cases submitOk
+          · simp only [Bool.false_eq_true, ↓reduceIte, enqueueFinished, List.map,
+                       List.mem_append, List.mem_singleton] at hx
+            rcases hx with hx | rfl
+            · exact hTail x hx
+            · exact hRes.2.2
+          · simp only [↓reduceIte] at hx
+            exact hTail x hx
+  refine ⟨hPres, ?_⟩
+  intro x hx
+  have hIn := hPres x hx
+  cases hEv : x.2 with
+  | start =>
+    rw [InStep, hEv] at hIn
+    exact ⟨.beforeStart, hIn, rfl⟩
+  | yielded =>
+    rw [InStep, hEv] at hIn
+    exact ⟨.afterYield, hIn, rfl⟩
+  | io f b ok =>
+    rw [InStep, hEv] at hIn
+    exact ⟨.duringIo, hIn, ⟨(f, b, ok), rfl⟩⟩
+
+end Vesper.FiberLease.SchedulerBridge
+
+namespace Vesper.FiberLease.EscrowRuntime
+
+/-! Escrow pool cell disjointness (`escrow.rs`) and runtime cancellation /
+    drain completeness (`pulse.rs`). -/
+
+def escrowPoolSource : List UInt8 :=
+  rust_bytes_between "../crates/vesper-fiber-abi/src/escrow.rs"
+    "fn try_admit(" "self.reap_ring.push_back(entry);\n        }\n    }"
+
+def nativeRuntimeSource : List UInt8 :=
+  rust_bytes_between "../crates/vesper-fiber-abi/src/pulse.rs"
+    "pub fn take_retained(&mut self)" "Ok(Drained {"
+
+structure EscrowPoolSpec where
+  rejectsZeroOrOverLimit : Bool
+  computesCacheStride : Bool
+  computesLineCount : Bool
+  computesFirstLine : Bool
+  checksOwnerOnClaim : Bool
+  checksOwnerOnDetach : Bool
+  rotatesPendingInFinishPoll : Bool
+  deriving DecidableEq
+
+def parseEscrowPool (src : List UInt8) : Option EscrowPoolSpec := do
+  let t := splitTokens src
+  let rejectsZeroOrOverLimit :=
+    containsSublist t ["if", "bytes", "==", "0", "||", "fibers", "==", "0", "||", "bytes.checked_mul(fibers)?", ">", "limit"]
+  let computesCacheStride :=
+    containsSublist t ["let", "stride", "=", "bytes.checked_next_multiple_of(CACHE_LINE_BYTES)?;"]
+  let computesLineCount :=
+    containsSublist t ["let", "line_count", "=", "stride.checked_mul(fibers)?", "/", "CACHE_LINE_BYTES;"]
+  let computesFirstLine :=
+    containsSublist t ["first_line:", "index", "*", "(stride", "/", "CACHE_LINE_BYTES),"]
+  let checksOwnerOnClaim :=
+    containsSublist t ["pub", "fn", "claim(&mut", "self,", "cell:", "Box<EscrowCell<T>>)", "{", "assert!(Rc::ptr_eq(&cell.owner,", "&self.owner));"]
+  let checksOwnerOnDetach :=
+    containsSublist t ["pub", "fn", "detach(&mut", "self,", "cell:", "Box<EscrowCell<T>>,", "step:", "fn(&mut", "EscrowCell<T>)", "->", "Poll<()>)", "{", "assert!(Rc::ptr_eq(&cell.owner,", "&self.owner));"]
+  let rotatesPendingInFinishPoll :=
+    containsSublist t ["if", "result.is_ready()", "{", "self.free.push(entry.cell);", "}", "else", "{", "self.reap_ring.push_back(entry);", "}"]
+  return ⟨rejectsZeroOrOverLimit, computesCacheStride, computesLineCount,
+          computesFirstLine, checksOwnerOnClaim, checksOwnerOnDetach,
+          rotatesPendingInFinishPoll⟩
+
+def expectedEscrowPool : EscrowPoolSpec :=
+  ⟨true, true, true, true, true, true, true⟩
+
+theorem escrow_pool_decoded : parseEscrowPool escrowPoolSource = some expectedEscrowPool := by
+  decide +kernel
+
+theorem escrow_pool_mutation_rejected :
+    parseEscrowPool ("fn try_admit() { let stride = bytes; }".toUTF8.data.toList) ≠
+      some expectedEscrowPool := by
+  decide +kernel
+
+structure NativeRuntimeSpec where
+  reattachesEscrowOnTakeRetained : Bool
+  cancelSetsScopeCancelled : Bool
+  cancelGuardsDriverCancelOnce : Bool
+  drainLoopsUntilIdleAndReapersZero : Bool
+  drainRejectsDropped : Bool
+  drainRejectsRetained : Bool
+  drainRejectsLive : Bool
+  deriving DecidableEq
+
+def parseNativeRuntime (src : List UInt8) : Option NativeRuntimeSpec := do
+  let t := splitTokens src
+  let reattachesEscrowOnTakeRetained :=
+    containsSublist t ["if", "entry.task.escrow.is_some()", "{", "scope.live.insert(entry.task.fiber_id());", "entry.task.scope", "=", "Some(Rc::clone(&self.scope));", "}"]
+  let cancelSetsScopeCancelled :=
+    containsSublist t ["self.scope.borrow_mut().cancelled", "=", "true;"]
+  let cancelGuardsDriverCancelOnce :=
+    containsSublist t ["if", "!self.driver_cancelled", "{", "self.scheduler.cancel_all()?;", "self.driver_cancelled", "=", "true;", "}"]
+  let drainLoopsUntilIdleAndReapersZero :=
+    containsSublist t ["while", "!self.scheduler.is_idle()", "||", "self.pending_reapers()", "!=", "0"]
+  let drainRejectsDropped :=
+    containsSublist t ["if", "!dropped.is_empty()", "{", "return", "Err(self.incomplete(Incomplete::Lost", "{", "fiber_ids:", "dropped", "}));", "}"]
+  let drainRejectsRetained :=
+    containsSublist t ["if", "!retained.is_empty()", "{", "return", "Err(self.incomplete(Incomplete::Retained", "{", "fiber_ids:", "retained,", "}));", "}"]
+  let drainRejectsLive :=
+    containsSublist t ["if", "!live.is_empty()", "{", "return", "Err(self.incomplete(Incomplete::Stalled", "{", "pending:", "live", "}));", "}"]
+  return ⟨reattachesEscrowOnTakeRetained, cancelSetsScopeCancelled,
+          cancelGuardsDriverCancelOnce, drainLoopsUntilIdleAndReapersZero,
+          drainRejectsDropped, drainRejectsRetained, drainRejectsLive⟩
+
+def expectedNativeRuntime : NativeRuntimeSpec :=
+  ⟨true, true, true, true, true, true, true⟩
+
+theorem native_runtime_decoded :
+    parseNativeRuntime nativeRuntimeSource = some expectedNativeRuntime := by
+  decide +kernel
+
+theorem native_runtime_mutation_rejected :
+    parseNativeRuntime ("pub fn cancel(&mut self) { self.scheduler.cancel_all()?; }".toUTF8.data.toList) ≠
+      some expectedNativeRuntime := by
+  decide +kernel
+
+def cacheLineBytes : Nat := 64
+
+def cellStride (bytes : Nat) : Nat :=
+  ((bytes + cacheLineBytes - 1) / cacheLineBytes) * cacheLineBytes
+
+def cellFirstLine (bytes index : Nat) : Nat :=
+  index * (cellStride bytes / cacheLineBytes)
+
+def slabLineCount (bytes fibers : Nat) : Nat :=
+  (cellStride bytes * fibers) / cacheLineBytes
+
+theorem escrow_cells_disjoint (bytes fibers : Nat) (hBytes : 0 < bytes) :
+    let stride := cellStride bytes
+    cacheLineBytes ∣ stride ∧
+    bytes ≤ stride ∧
+    (∀ i, i < fibers →
+      cellFirstLine bytes i * cacheLineBytes + bytes ≤ slabLineCount bytes fibers * cacheLineBytes) ∧
+    (∀ i j, i < fibers → j < fibers → i ≠ j →
+      cellFirstLine bytes i * cacheLineBytes + bytes ≤ cellFirstLine bytes j * cacheLineBytes ∨
+      cellFirstLine bytes j * cacheLineBytes + bytes ≤ cellFirstLine bytes i * cacheLineBytes) := by
+  have hMod : (bytes + cacheLineBytes - 1) % cacheLineBytes < cacheLineBytes :=
+    Nat.mod_lt _ (by decide)
+  have hDiv : (bytes + cacheLineBytes - 1) / cacheLineBytes * cacheLineBytes +
+      (bytes + cacheLineBytes - 1) % cacheLineBytes = bytes + cacheLineBytes - 1 := by
+    have hc := Nat.mul_comm cacheLineBytes ((bytes + cacheLineBytes - 1) / cacheLineBytes)
+    have := Nat.div_add_mod (bytes + cacheLineBytes - 1) cacheLineBytes
+    omega
+  have hGe : bytes ≤ cellStride bytes := by
+    unfold cellStride cacheLineBytes at *; omega
+  have hDvd : cacheLineBytes ∣ cellStride bytes := by
+    unfold cellStride; exact Nat.dvd_mul_left cacheLineBytes _
+  have hStrideDiv : cellStride bytes / cacheLineBytes * cacheLineBytes = cellStride bytes :=
+    Nat.div_mul_cancel hDvd
+  have hFirstByte : ∀ k, cellFirstLine bytes k * cacheLineBytes = k * cellStride bytes := by
+    intro k
+    unfold cellFirstLine
+    rw [Nat.mul_assoc, hStrideDiv]
+  have hSlabDvd : cacheLineBytes ∣ cellStride bytes * fibers := Nat.dvd_mul_right_of_dvd hDvd fibers
+  have hSlabByte : slabLineCount bytes fibers * cacheLineBytes = cellStride bytes * fibers := by
+    unfold slabLineCount
+    exact Nat.div_mul_cancel hSlabDvd
+  refine ⟨hDvd, hGe, ?_, ?_⟩
+  · intro i hi
+    rw [hFirstByte i, hSlabByte]
+    have hStep : (i + 1) * cellStride bytes ≤ fibers * cellStride bytes :=
+      Nat.mul_le_mul_right _ hi
+    rw [Nat.add_mul, Nat.one_mul] at hStep
+    rw [Nat.mul_comm (cellStride bytes) fibers]
+    omega
+  · intro i j _ _ hNe
+    rw [hFirstByte i, hFirstByte j]
+    rcases Nat.lt_or_gt_of_ne hNe with hLt | hGt
+    · left
+      have hStep : (i + 1) * cellStride bytes ≤ j * cellStride bytes :=
+        Nat.mul_le_mul_right _ hLt
+      rw [Nat.add_mul, Nat.one_mul] at hStep
+      omega
+    · right
+      have hStep : (j + 1) * cellStride bytes ≤ i * cellStride bytes :=
+        Nat.mul_le_mul_right _ hGt
+      rw [Nat.add_mul, Nat.one_mul] at hStep
+      omega
+
+structure CancelState where
+  scopeCancelled : Bool
+  driverCancelled : Bool
+  driverCancels : Nat
+  deriving DecidableEq
+
+def runtimeCancelStep (s : CancelState) (driverOk : Bool) : CancelState × Bool :=
+  let s1 := { s with scopeCancelled := true }
+  if !s1.driverCancelled then
+    if driverOk then
+      ({ s1 with driverCancelled := true, driverCancels := s1.driverCancels + 1 }, true)
+    else
+      (s1, false)
+  else
+    (s1, true)
+
+def runtimeCancelN (n : Nat) (s : CancelState) : CancelState :=
+  match n with
+  | 0 => s
+  | k + 1 => runtimeCancelN k (runtimeCancelStep s true).1
+
+theorem runtime_cancel_idempotent (s : CancelState) (n : Nat) (hn : 0 < n) :
+    let out := runtimeCancelN n s
+    out.scopeCancelled = true ∧
+    out.driverCancelled = true ∧
+    out.driverCancels = s.driverCancels + (if s.driverCancelled then 0 else 1) := by
+  have hAfter : ∀ k (t : CancelState), t.scopeCancelled = true → t.driverCancelled = true →
+      runtimeCancelN k t = t := by
+    intro k
+    induction k with
+    | zero => intro t _ _; rfl
+    | succ k ih =>
+      intro t hSc hDr
+      simp only [runtimeCancelN, runtimeCancelStep, hDr, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+      have hEq : ({ scopeCancelled := true, driverCancelled := true, driverCancels := t.driverCancels } : CancelState) = t := by
+        cases t; simp at hSc hDr; simp [hSc, hDr]
+      rw [hEq]
+      exact ih t hSc hDr
+  cases n with
+  | zero => omega
+  | succ k =>
+    simp only [runtimeCancelN, runtimeCancelStep]
+    cases hDr : s.driverCancelled
+    · simp only [Bool.not_false, ↓reduceIte]
+      rw [hAfter k _ rfl rfl]
+      simp
+    · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+      rw [hAfter k { scopeCancelled := true, driverCancelled := true, driverCancels := s.driverCancels } rfl rfl]
+      simp
+
+structure DrainSnapshot where
+  schedulerIdle : Bool
+  pendingReapers : Nat
+  dropped : List Nat
+  retained : List Nat
+  live : List Nat
+  deriving DecidableEq
+
+def drainAccepts (snap : DrainSnapshot) : Bool :=
+  snap.schedulerIdle && (snap.pendingReapers == 0) &&
+    snap.dropped.isEmpty && snap.retained.isEmpty && snap.live.isEmpty
+
+end Vesper.FiberLease.EscrowRuntime
+
+end M3CByteHelpers
+
+
