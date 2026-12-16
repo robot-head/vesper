@@ -12,10 +12,11 @@ use @vesper/ast::{
     Ast, ExprNode, FnNode, ParamNode, StmtNode, ArgNode, EffectsNode, AdtNode, VariantNode,
     FieldNode, PatNode, EX_BLOCK, EX_CALL, EX_IF, EX_LITERAL, EX_NAME, EX_BINARY, EX_UNARY,
     EX_FIELD, LIT_BOOL, LIT_INT, TYPE_PART_I_EXPR, TYPE_TUPLE, TYPE_NAMED, expr_at, list_at,
-    list_len, lit_at, none, pat_at, type_at, type_name, OUT_STORAGE
+    list_len, lit_at, none, pat_at, type_at, type_name, OUT_STORAGE, PAT_CONSTRUCTOR
 };
 use @vesper/ast::generators::{
-    EX_ASSIGN, EX_RETURN, EX_INDEX, EX_STRUCT, EX_FOR, EX_RANGE, INFERRED_TYPE, PAT_BIND, STMT_LET
+    EX_ASSIGN, EX_RETURN, EX_INDEX, EX_STRUCT, EX_MATCH, EX_FOR, EX_RANGE, INFERRED_TYPE, PAT_BIND,
+    PAT_WILD, STMT_LET
 };
 use @vesper/ast::{EX_TUPLE};
 use @vesper/ast::lower::{fold_integer_suffix_kind};
@@ -68,6 +69,10 @@ const WRAP_MINUS_ASSIGN: Str = "-%=";
 const WRAP_TIMES_ASSIGN: Str = "*%=";
 const BOOL_NAME: Str = "bool";
 const U8_NAME: Str = "u8";
+// Pointer-sized integers are modelled at 64 bits, the width of every target
+// that Stage 2 builds natively today.
+const USIZE_NAME: Str = "usize";
+const ISIZE_NAME: Str = "isize";
 const U16_NAME: Str = "u16";
 const U32_NAME: Str = "u32";
 const U64_NAME: Str = "u64";
@@ -125,6 +130,20 @@ const LOOP_UNROLL_TOTAL: u64 = 256;
 // The state a loop invariant speaks about: the written locals, the next
 // iteration index, the range bounds and the locals' values at entry.
 const LOOP_FIXED_VARS: u64 = 3;
+// `Option[T]` of a scalar is a two-element product: whether it holds a value,
+// then the value (a placeholder while it holds none).
+// The width of the placeholder payload of `None`: unlike a written literal, it fits any type.
+const ABSENT_PAYLOAD: u64 = 2;
+const OPTION_NAME: Str = "Option";
+const SOME_NAME: Str = "Some";
+const NONE_NAME: Str = "None";
+const OPTION_KIDS: u64 = 2;
+const OPTION_TAG: u64 = 0;
+const OPTION_PAYLOAD: u64 = 1;
+const SOME_PATTERN_WORDS: u64 = 2;
+const SOME_PATTERN_CHILD: u64 = 1;
+const MATCH_ARMS: u64 = 2;
+const MATCH_ARM_WORDS: u64 = 2;
 
 copy struct Shape {
     kind: u64,
@@ -267,7 +286,7 @@ fn spelled_shape(in a: Ast, sym: u32) -> Shape {
     if named(in a, sym, in U32_NAME) {
         return integer(KIND_UNSIGNED, SINGLE_BITS);
     }
-    if named(in a, sym, in U64_NAME) {
+    if named(in a, sym, in U64_NAME) || named(in a, sym, in USIZE_NAME) {
         return integer(KIND_UNSIGNED, DOUBLE_BITS);
     }
     if named(in a, sym, in I8_NAME) {
@@ -279,7 +298,7 @@ fn spelled_shape(in a: Ast, sym: u32) -> Shape {
     if named(in a, sym, in I32_NAME) {
         return integer(KIND_SIGNED, SINGLE_BITS);
     }
-    if named(in a, sym, in I64_NAME) {
+    if named(in a, sym, in I64_NAME) || named(in a, sym, in ISIZE_NAME) {
         return integer(KIND_SIGNED, DOUBLE_BITS);
     }
     unknown_shape()
@@ -287,7 +306,20 @@ fn spelled_shape(in a: Ast, sym: u32) -> Shape {
 
 // The machine type of a source type after its refinement wrapper.
 fn type_shape(in a: Ast, ty: u32) -> Shape {
+    type_shape_at(in a, ty, 0)
+}
+
+// `type_shape` with the depth of the options around `ty`: an alias that names itself as an
+// option's payload is not a type the proof models.
+fn type_shape_at(in a: Ast, ty: u32, depth: u64) -> Shape {
     let plain = base(in a, resolve(in a, ty));
+    let payload = option_payload(in a, plain);
+    if payload != none() {
+        if depth < PRODUCT_DEPTH && typed(type_shape_at(in a, payload, depth +% 1)) {
+            return shape(V_PRODUCT, 0);
+        }
+        return unknown_shape();
+    }
     if type_at(in a, plain).kind == TYPE_TUPLE || product_struct(in a, plain) {
         let mut budget = MAX_STORE;
         if product_type(in a, plain, 0, inout budget) {
@@ -477,6 +509,44 @@ fn same_storage_at(in a: Ast, x: u32, y: u32, depth: u64) -> bool {
 fn unit_type(in a: Ast, ty: u32) -> bool {
     let node = type_at(in a, ty);
     node.kind == TYPE_TUPLE && list_len(in a, node.a) == 0
+}
+
+// The payload type of an `Option[T]` type, none for any other type.
+pub fn option_payload(in a: Ast, ty: u32) -> u32 {
+    let plain = base(in a, resolve(in a, ty));
+    let node = type_at(in a, plain);
+    if node.kind == TYPE_NAMED
+        && named(in a, node.a, in OPTION_NAME)
+        && list_len(in a, node.b) == 1
+    {
+        return list_at(in a, node.b, 0);
+    }
+    none()
+}
+
+// An `Option` whose payload carries a predicate the proof must keep.
+fn refined_option(in a: Ast, ty: u32) -> bool {
+    let payload = option_payload(in a, ty);
+    payload != none() && refined_type(in a, payload)
+}
+
+fn option_pack(inout p: Prover, tag: Val, item: Val) -> Val {
+    let mut kids = ChunkSeq::new[Val]();
+    let mut labels = ChunkSeq::new[u32]();
+    kids.push(tag);
+    kids.push(item);
+    labels.push(none());
+    labels.push(none());
+    make_product(inout p, in kids, in labels)
+}
+
+// The wire that is true when the option holds a value.
+fn option_wire(in p: Prover, v: Val) -> Option[u64] {
+    if v.kind != V_PRODUCT || v.width != OPTION_KIDS {
+        return Option::None;
+    }
+    let tag = term_of(in p, kid(in p, v, OPTION_TAG))?;
+    tag.bits.try_get(0)
 }
 
 fn pred_of(in a: Ast, written: u32) -> Pred {
@@ -798,6 +868,170 @@ fn evaluate(
     v
 }
 
+// `None`: no value, with a placeholder payload that settles to the type's width.
+fn absent_value(in a: Ast, inout p: Prover, e: ExprNode) -> Val {
+    if !named(in a, e.a, in NONE_NAME) {
+        return unknown();
+    }
+    let tag = match term_of_bool(inout p, false) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    option_pack(inout p, tag, Val { kind: V_LITERAL, width: ABSENT_PAYLOAD, at: 0 })
+}
+
+// `Some(e)`: a value, whose type the context settles.
+fn present_value(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    depth: u64
+) -> Val {
+    if list_len(in a, e.c) != 1 {
+        return unknown();
+    }
+    let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, 0))) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    if arg.pass != TyPass::In {
+        return unknown();
+    }
+    let item = evaluate(in a, inout p, inout fr, in entry, arg.expr, shape(V_LITERAL, 0), depth);
+    if p.declined || (!typed(shape_of(item)) && item.kind != V_LITERAL) {
+        return unknown();
+    }
+    let tag = match term_of_bool(inout p, true) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    option_pack(inout p, tag, item)
+}
+
+// `match` over an option with a `Some(name)` arm and a `None` arm, in either
+// order. The arm that binds the payload runs where the option holds one.
+fn match_value(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    want: Shape,
+    depth: u64
+) -> Val {
+    if list_len(in a, e.b) != MATCH_ARMS *% MATCH_ARM_WORDS {
+        return unknown();
+    }
+    let mut some_body = none();
+    let mut none_body = none();
+    let mut bound = none();
+    for i in 0..MATCH_ARMS {
+        let at = i *% MATCH_ARM_WORDS;
+        let pat = pat_at(in a, list_at(in a, e.b, at));
+        let body = list_at(in a, e.b, at +% 1);
+        if pat.kind != PAT_CONSTRUCTOR {
+            return unknown();
+        }
+        if named(in a, pat.a, in SOME_NAME)
+            && list_len(in a, pat.b) == SOME_PATTERN_WORDS
+            && some_body == none()
+        {
+            let child = pat_at(in a, list_at(in a, pat.b, SOME_PATTERN_CHILD));
+            if child.kind == PAT_BIND {
+                bound = child.a;
+            } else if child.kind != PAT_WILD {
+                return unknown();
+            }
+            some_body = body;
+        } else if named(in a, pat.a, in NONE_NAME)
+            && list_len(in a, pat.b) == 0
+            && none_body == none()
+        {
+            none_body = body;
+        } else {
+            return unknown();
+        }
+    }
+    if some_body == none() || none_body == none() {
+        return unknown();
+    }
+    let scrutinee = evaluate(in a, inout p, inout fr, in entry, e.a, unknown_shape(), depth);
+    if p.declined {
+        return unknown();
+    }
+    let wire = match option_wire(in p, scrutinee) {
+        Option::Some(w) => w,
+        Option::None => return unknown(),
+    };
+    let item = kid(in p, scrutinee, OPTION_PAYLOAD);
+    if !typed(shape_of(item)) {
+        return unknown();
+    }
+    let outer = fr.reach;
+    let before_locals = copy_locals(in fr.locals);
+    fr.reach = match lit_and(inout p.ctx, outer, wire) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    if bound != none() {
+        fr.locals.push(Local { name: bound, val: item });
+    }
+    let yes = evaluate(in a, inout p, inout fr, in entry, some_body, want, depth);
+    fr.locals.truncate(before_locals.len());
+    let reach_yes = fr.reach;
+    let locals_yes = copy_locals(in fr.locals);
+    restore(inout fr.locals, in before_locals);
+    fr.reach = match lit_and(inout p.ctx, outer, opposite(wire)) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    let no = evaluate(in a, inout p, inout fr, in entry, none_body, want, depth);
+    let reach_no = fr.reach;
+    if p.declined {
+        return unknown();
+    }
+    fr.reach = match lit_or(inout p.ctx, reach_yes, reach_no) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    if fr.locals.len() != locals_yes.len() {
+        return unknown();
+    }
+    for i in 0..locals_yes.len() {
+        let left = locals_yes.try_get(i).unwrap_or(Local { name: none(), val: unknown() });
+        let right = fr.locals.try_get(i).unwrap_or(left);
+        if left.val.at != right.val.at
+            || left.val.kind != right.val.kind
+            || left.val.width != right.val.width
+        {
+            let merged = merge_val(inout p, wire, left.val, right.val);
+            if merged.kind == V_UNKNOWN {
+                return unknown();
+            }
+            let _ = fr.locals.try_set(i, Local { name: left.name, val: merged });
+        }
+    }
+    if yes.kind == V_NEVER {
+        return no;
+    }
+    if no.kind == V_NEVER {
+        return yes;
+    }
+    if yes.kind == V_UNIT && no.kind == V_UNIT {
+        return unit();
+    }
+    let s = if typed(shape_of(yes)) {
+        shape_of(yes)
+    } else {
+        shape_of(no)
+    };
+    let a_val = fit(inout p, yes, s);
+    let b_val = fit(inout p, no, s);
+    merge_val(inout p, wire, a_val, b_val)
+}
+
 fn step(
     in a: Ast,
     inout p: Prover,
@@ -842,8 +1076,11 @@ fn step(
         let index = lookup(in fr.locals, e.a);
         return match fr.locals.try_get(index) {
             Option::Some(l) => l.val,
-            Option::None => unknown(),
+            Option::None => absent_value(in a, inout p, e),
         };
+    }
+    if e.kind == EX_MATCH {
+        return match_value(in a, inout p, inout fr, in entry, e, want, next);
     }
     if e.kind == EX_UNARY {
         return unary_value(in a, inout p, inout fr, in entry, e, want, next);
@@ -995,6 +1232,28 @@ fn tuple_value(
 fn settle(in a: Ast, inout p: Prover, v: Val, written: u32, depth: u64) -> Val {
     let ty = base(in a, resolve(in a, written));
     let s = type_shape(in a, ty);
+    let payload = option_payload(in a, ty);
+    if payload != none() {
+        if s.kind != V_PRODUCT
+            || v.kind != V_PRODUCT
+            || v.width != OPTION_KIDS
+            || depth >= PRODUCT_DEPTH
+        {
+            return unknown();
+        }
+        let held = kid(in p, v, OPTION_PAYLOAD);
+        // `None` holds no payload: any value of the payload's type stands in.
+        let item = if held.kind == V_LITERAL && held.width == ABSENT_PAYLOAD {
+            fresh_val(inout p, type_shape(in a, payload))
+        } else {
+            settle(in a, inout p, held, payload, depth +% 1)
+        };
+        let tag = kid(in p, v, OPTION_TAG);
+        if item.kind == V_UNKNOWN || shape_of(tag).kind != KIND_BOOL {
+            return unknown();
+        }
+        return option_pack(inout p, tag, item);
+    }
     if typed(s) {
         let fitted = fit(inout p, v, s);
         if same_shape(shape_of(fitted), s) {
@@ -1494,6 +1753,18 @@ fn update(inout p: Prover, v: Val, in steps: ChunkSeq[Step], at: u64, new: Val) 
 fn fresh_typed(in a: Ast, inout p: Prover, written: u32, depth: u64) -> Val {
     let ty = base(in a, resolve(in a, written));
     let s = type_shape(in a, ty);
+    let payload = option_payload(in a, ty);
+    if payload != none() {
+        if s.kind != V_PRODUCT || depth >= PRODUCT_DEPTH {
+            return unknown();
+        }
+        let tag = fresh_val(inout p, shape(KIND_BOOL, 1));
+        let item = fresh_typed(in a, inout p, payload, depth +% 1);
+        if tag.kind == V_UNKNOWN || item.kind == V_UNKNOWN {
+            return unknown();
+        }
+        return option_pack(inout p, tag, item);
+    }
     if typed(s) {
         return fresh_val(inout p, s);
     }
@@ -1555,6 +1826,22 @@ fn merge_val(inout p: Prover, guard: u64, yes: Val, no: Val) -> Val {
         return yes;
     }
     if yes.kind != V_PRODUCT || no.kind != V_PRODUCT {
+        // The payload of `None` is whatever the other arm holds.
+        if yes.kind == V_LITERAL && yes.width == ABSENT_PAYLOAD {
+            return no;
+        }
+        if no.kind == V_LITERAL && no.width == ABSENT_PAYLOAD {
+            return yes;
+        }
+        // A literal still waiting for its width takes the other arm's.
+        if yes.kind == V_LITERAL && typed(shape_of(no)) {
+            let fitted = fit(inout p, yes, shape_of(no));
+            return choose(inout p, guard, fitted, no);
+        }
+        if no.kind == V_LITERAL && typed(shape_of(yes)) {
+            let fitted = fit(inout p, no, shape_of(yes));
+            return choose(inout p, guard, yes, fitted);
+        }
         return choose(inout p, guard, yes, no);
     }
     if yes.width != no.width {
@@ -1622,6 +1909,47 @@ fn place_shape(
     unknown_shape()
 }
 
+// The value of a module constant with an integer value, which a predicate may
+// name like a literal. A typed constant's use is lowered to a call of its
+// `const$NAME` function, so the constant is found by that function's name.
+fn constant_term(in a: Ast, inout p: Prover, e: ExprNode, want: Shape) -> Option[Term] {
+    let callee = expr_at(in a, e.a);
+    if callee.kind != EX_NAME || list_len(in a, e.c) != 0 {
+        return Option::None;
+    }
+    for i in 0..a.constants.len() {
+        let c = a.constants.try_get(i)?;
+        let getter = a.fns.get(idx_from_raw[FnNode](c.function))?;
+        if getter.name != callee.a {
+            continue;
+        }
+        if c.literal == none() || lit_at(in a, c.literal).kind != LIT_INT {
+            return Option::None;
+        }
+        let value = ExprNode {
+            kind: EX_LITERAL,
+            start: e.start,
+            end: e.end,
+            a: c.literal,
+            b: none(),
+            c: none(),
+            d: none(),
+            e: none()
+        };
+        let declared = type_shape(in a, c.ty);
+        let s = if typed(declared) { declared } else { want };
+        let v = fit(inout p, literal_value(in a, value), s);
+        return term_of(in p, v);
+    }
+    Option::None
+}
+
+// Whether `sym` is `usize` or `isize`, which model as 64-bit words but are
+// distinct types from `u64` and `i64`.
+fn pointer_sized(in a: Ast, sym: u32) -> bool {
+    named(in a, sym, in USIZE_NAME) || named(in a, sym, in ISIZE_NAME)
+}
+
 // A predicate over the binder and the entry values, as a term whose
 // definedness covers every checked operation in it.
 fn encode(
@@ -1644,6 +1972,14 @@ fn encode(
         if s.kind != KIND_UNSIGNED && s.kind != KIND_SIGNED {
             return Option::None;
         }
+        // A suffix names a type of its own: `1u64` does not bound a `usize`
+        // even though both model as 64-bit words.
+        if pred.ty != none()
+            && type_name(in a, pred.ty) != suffix
+            && (pointer_sized(in a, suffix) || pointer_sized(in a, type_name(in a, pred.ty)))
+        {
+            return Option::None;
+        }
         let inner = expr_at(in a, e.b);
         if inner.kind != EX_LITERAL {
             return Option::None;
@@ -1658,6 +1994,9 @@ fn encode(
         }
         let v = fit(inout p, literal_value(in a, e), want);
         return term_of(in p, v);
+    }
+    if e.kind == EX_CALL {
+        return constant_term(in a, inout p, e, want);
     }
     if e.kind == EX_NAME || e.kind == EX_FIELD || e.kind == EX_INDEX {
         return term_of(in p, place_value(in a, in p, in pred, value, in old, id));
@@ -1804,6 +2143,76 @@ fn assume_pred(
     true
 }
 
+// The payload's predicate, proved on the paths where the option holds a value.
+fn check_option(
+    in a: Ast,
+    inout p: Prover,
+    reach: u64,
+    v: Val,
+    written: u32,
+    in old: ChunkSeq[Local],
+    start: u32,
+    end: u32
+) -> bool {
+    let payload = option_payload(in a, written);
+    if payload == none() {
+        return true;
+    }
+    let pred = pred_of(in a, payload);
+    if pred.state == PRED_NONE {
+        return true;
+    }
+    let wire = match option_wire(in p, v) {
+        Option::Some(w) => w,
+        Option::None => {
+            p.declined = true;
+            return false;
+        },
+    };
+    let present = match lit_and(inout p.ctx, reach, wire) {
+        Option::Some(r) => r,
+        Option::None => {
+            p.declined = true;
+            return false;
+        },
+    };
+    check(in a, inout p, present, in pred, kid(in p, v, OPTION_PAYLOAD), in old, start, end)
+}
+
+// The same predicate as a fact about an option that came from outside.
+fn assume_option(
+    in a: Ast,
+    inout p: Prover,
+    reach: u64,
+    v: Val,
+    written: u32,
+    in old: ChunkSeq[Local]
+) -> bool {
+    let payload = option_payload(in a, written);
+    if payload == none() {
+        return true;
+    }
+    let pred = pred_of(in a, payload);
+    if pred.state == PRED_NONE {
+        return true;
+    }
+    let wire = match option_wire(in p, v) {
+        Option::Some(w) => w,
+        Option::None => {
+            p.declined = true;
+            return false;
+        },
+    };
+    let present = match lit_and(inout p.ctx, reach, wire) {
+        Option::Some(r) => r,
+        Option::None => {
+            p.declined = true;
+            return false;
+        },
+    };
+    assume_pred(in a, inout p, present, in pred, kid(in p, v, OPTION_PAYLOAD), in old)
+}
+
 fn exit_check(
     in a: Ast,
     inout p: Prover,
@@ -1813,6 +2222,11 @@ fn exit_check(
     start: u32,
     end: u32
 ) -> bool {
+    if refined_option(in a, p.result_ty)
+        && !check_option(in a, inout p, fr.reach, result, p.result_ty, in entry, start, end)
+    {
+        return false;
+    }
     for i in 0..p.posts.len() {
         let post = match p.posts.try_get(i) {
             Option::Some(v) => v,
@@ -1868,7 +2282,8 @@ fn return_value(
 
 // What a `let` without a value holds in place of an initializer.
 fn destination_marker(in a: Ast, e: ExprNode) -> bool {
-    named(in a, e.a, in OUT_STORAGE)
+    // Only these kinds keep a symbol in `a`; a call's `a` is its callee.
+    (e.kind == EX_UNARY || e.kind == EX_NAME) && named(in a, e.a, in OUT_STORAGE)
 }
 
 fn block_value(
@@ -1942,6 +2357,23 @@ fn block_value(
         if pred.state == PRED_OK {
             let site = expr_at(in a, stmt.value);
             if !check(in a, inout p, fr.reach, in pred, value, in entry, site.start, site.end) {
+                return unknown();
+            }
+        }
+        if !inferred && refined_option(in a, stmt.ty) {
+            let site = expr_at(in a, stmt.value);
+            if stmt.mutable
+                || !check_option(
+                    in a,
+                    inout p,
+                    fr.reach,
+                    value,
+                    stmt.ty,
+                    in entry,
+                    site.start,
+                    site.end
+                )
+            {
                 return unknown();
             }
         }
@@ -2506,6 +2938,19 @@ fn for_value(
         p.quiet = was_quiet;
         return unknown();
     }
+    // Start every scalar local from its own fresh value, so an assignment
+    // between locals that happen to share a value still shows as a write.
+    let mut starts = ChunkSeq::new[Local]();
+    for i in 0..saved {
+        let l = fr.locals.try_get(i).unwrap_or(Local { name: none(), val: unknown() });
+        let v = fresh_val(inout p, shape_of(l.val));
+        if v.kind == V_UNKNOWN {
+            starts.push(l);
+        } else {
+            starts.push(Local { name: l.name, val: v });
+        }
+    }
+    restore(inout fr.locals, in starts);
     fr.locals.push(Local { name: pat.a, val: probe_k });
     let _ = evaluate(in a, inout p, inout fr, in entry, e.c, unknown_shape(), depth);
     fr.locals.truncate(saved);
@@ -2515,7 +2960,8 @@ fn for_value(
     for i in 0..saved {
         let now = fr.locals.try_get(i).unwrap_or(Local { name: none(), val: unknown() });
         let was = before.try_get(i).unwrap_or(now);
-        if !same_val(now.val, was.val) {
+        let start = starts.try_get(i).unwrap_or(now);
+        if !same_val(now.val, start.val) {
             slots.push(i);
             names.push(was.name);
             entry_vals.push(was.val);
@@ -2727,8 +3173,12 @@ fn call_modelled(
     }
     let f = match target {
         Option::Some(v) => v,
-        Option::None =>
-            return builtin_call(in a, inout p, inout fr, in entry, e, callee, want, depth),
+        Option::None => {
+            if named(in a, callee.a, in SOME_NAME) {
+                return present_value(in a, inout p, inout fr, in entry, e, depth);
+            }
+            return builtin_call(in a, inout p, inout fr, in entry, e, callee, want, depth);
+        },
     };
     if list_len(in a, f.generics) != 0
         || !effect_free(in a, f)
@@ -2751,6 +3201,7 @@ fn call_modelled(
         if !supported(s)
             || pm.pass != arg.pass
             || (pm.pass != TyPass::In && pm.pass != TyPass::Inout && pm.pass != TyPass::Out)
+            || (pm.pass == TyPass::Inout && refined_option(in a, pm.ty))
         {
             return unknown();
         }
@@ -2794,6 +3245,19 @@ fn call_modelled(
             if !check(in a, inout p, fr.reach, in pre, value, in old, e.start, e.end) {
                 return unknown();
             }
+        }
+        let held = old.try_get(i).unwrap_or(Local { name: none(), val: unknown() }).val;
+        if !check_option(
+            in a,
+            inout p,
+            fr.reach,
+            held,
+            before(in a, pm.ty),
+            in old,
+            e.start,
+            e.end
+        ) {
+            return unknown();
         }
     }
     for i in 0..count {
@@ -2851,6 +3315,9 @@ fn call_modelled(
     if result_pred.state == PRED_OK
         && !assume_pred(in a, inout p, fr.reach, in result_pred, result, in old)
     {
+        return unknown();
+    }
+    if !assume_option(in a, inout p, fr.reach, result, f.result, in old) {
         return unknown();
     }
     result
@@ -2916,14 +3383,17 @@ pub fn refined_type(in a: Ast, ty: u32) -> bool {
 }
 
 fn refined_signature(in a: Ast, f: FnNode) -> bool {
-    if refined_type(in a, f.result) {
+    if refined_type(in a, f.result) || refined_option(in a, f.result) {
         return true;
     }
     for i in 0..list_len(in a, f.params) {
         if let Option::Some(pm) = a.params
             .get(idx_from_raw[ParamNode](list_at(in a, f.params, i)))
         {
-            if refined_type(in a, pm.ty) || before(in a, pm.ty) != pm.ty {
+            if refined_type(in a, pm.ty)
+                || refined_option(in a, pm.ty)
+                || before(in a, pm.ty) != pm.ty
+            {
                 return true;
             }
         }
@@ -2935,10 +3405,25 @@ fn within(f: FnNode, start: u32, end: u32) -> bool {
     start >= f.start && end <= f.end
 }
 
+// Whether any struct field or enum payload of the module has a predicate.
+fn module_refines_fields(in a: Ast) -> bool {
+    for i in 0..a.fields.len() {
+        if let Option::Some(f) = a.fields.at(i) {
+            if refined_type(in a, f.ty) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // Rust verifies a function that has a contract of its own, calls one, or
 // binds a refined local. The others are not stepped at all.
 fn relevant(in a: Ast, f: FnNode) -> bool {
-    if refined_signature(in a, f) {
+    // Erasure drops a refined field's predicate everywhere, so every function
+    // that could build or change one is stepped (and declines what the prover
+    // cannot model, such as enum payloads).
+    if refined_signature(in a, f) || module_refines_fields(in a) {
         return true;
     }
     for i in 0..a.exprs.len() {
@@ -2960,7 +3445,9 @@ fn relevant(in a: Ast, f: FnNode) -> bool {
     }
     for i in 0..a.stmts.len() {
         if let Option::Some(stmt) = a.stmts.get(idx_from_raw[StmtNode](wrapping_u32(i))) {
-            if stmt.kind == STMT_LET && refined_type(in a, stmt.ty) {
+            if stmt.kind == STMT_LET
+                && (refined_type(in a, stmt.ty) || refined_option(in a, stmt.ty))
+            {
                 let site = expr_at(in a, stmt.value);
                 if within(f, site.start, site.end) {
                     return true;
@@ -3023,7 +3510,10 @@ fn verify_function(in a: Ast, f: FnNode) -> Decision {
             Option::None => return unsupported,
         };
         let s = type_shape(in a, before(in a, pm.ty));
-        if !supported(s) || (pm.pass != TyPass::In && pm.pass != TyPass::Inout) {
+        if !supported(s)
+            || (pm.pass != TyPass::In && pm.pass != TyPass::Inout)
+            || (pm.pass == TyPass::Inout && refined_option(in a, pm.ty))
+        {
             return unsupported;
         }
         let v = fresh_typed(in a, inout p, before(in a, pm.ty), 0);
@@ -3044,6 +3534,11 @@ fn verify_function(in a: Ast, f: FnNode) -> Decision {
             return unsupported;
         }
         let v = entry.try_get(i).unwrap_or(Local { name: none(), val: unknown() }).val;
+        // An option's predicate may name a later parameter, so it is assumed once every
+        // parameter is in `entry`.
+        if !assume_option(in a, inout p, fr.reach, v, before(in a, pm.ty), in entry) {
+            return unsupported;
+        }
         if pre.state == PRED_OK && !assume_pred(in a, inout p, fr.reach, in pre, v, in entry) {
             return unsupported;
         }
@@ -3078,7 +3573,8 @@ fn verify_function(in a: Ast, f: FnNode) -> Decision {
     if p.declined || value.kind == V_UNKNOWN {
         return unsupported;
     }
-    if value.kind != V_NEVER {
+    // A body that ends in `return` has already checked its exit.
+    if value.kind != V_NEVER && fr.reach != p.ctx.falsity {
         let fitted = if result_shape.kind == V_PRODUCT {
             settle(in a, inout p, value, f.result, 0)
         } else {
@@ -3099,6 +3595,68 @@ fn encode_ok(in a: Ast, inout p: Prover, in pred: Pred, v: Val, in entry: ChunkS
         Option::Some(_) => true,
         Option::None => false,
     }
+}
+
+fn mark_placed(inout placed: ChunkSeq[bool], node: u32) {
+    let _ = placed.try_set(widen_u64(node), true);
+}
+
+// Whether every refined type of the module sits where a proof reads it: a
+// parameter, a result, a `let` annotation or an alias declaration. Erasure
+// drops every predicate, so one anywhere else (a tuple element, a generic
+// argument, a field the prover does not model) would pass unchecked.
+pub fn refinements_placed(in a: Ast) -> bool {
+    let mut placed = ChunkSeq::new[bool]();
+    for _ in 0..a.types.len() {
+        placed.push(false);
+    }
+    for i in 0..a.type_aliases.len() {
+        if let Option::Some(alias) = a.type_aliases.at(i) {
+            // A generic parameter that spells an alias would be expanded as
+            // the alias: no scope is consulted.
+            for j in 0..a.generics.len() {
+                if let Option::Some(g) = a.generics.at(j) {
+                    if g.name == alias.name {
+                        return false;
+                    }
+                }
+            }
+            mark_placed(inout placed, alias.ty);
+        }
+    }
+    // Only the parameters of declared functions are proved: a closure's
+    // parameters share the arena but no proof reads them.
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            for j in 0..list_len(in a, f.params) {
+                if let Option::Some(pm) = a.params
+                    .get(idx_from_raw[ParamNode](list_at(in a, f.params, j)))
+                {
+                    mark_placed(inout placed, pm.ty);
+                    mark_placed(inout placed, before(in a, pm.ty));
+                    mark_placed(inout placed, after(in a, pm.ty));
+                }
+            }
+        }
+    }
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            mark_placed(inout placed, f.result);
+        }
+    }
+    for i in 0..a.stmts.len() {
+        if let Option::Some(stmt) = a.stmts.at(i) {
+            if stmt.kind == STMT_LET {
+                mark_placed(inout placed, stmt.ty);
+            }
+        }
+    }
+    for i in 0..a.types.len() {
+        if refined_type(in a, wrapping_u32(i)) && !placed.try_get(i).unwrap_or(false) {
+            return false;
+        }
+    }
+    true
 }
 
 // Every function Rust would verify is proved symbolically, or the answer is
@@ -3197,7 +3755,9 @@ fn incomplete_alias(in a: Ast) -> bool {
     for i in 0..a.type_aliases.len() {
         if let Option::Some(alias) = a.type_aliases.at(i) {
             if list_len(in a, alias.params) != 0 {
-                if base(in a, alias.ty) != alias.ty {
+                // A generic alias is never resolved at its uses, so a predicate inside it,
+                // on the alias or on an option payload, would go unproved.
+                if base(in a, alias.ty) != alias.ty || refined_option(in a, alias.ty) {
                     return true;
                 }
                 continue;
