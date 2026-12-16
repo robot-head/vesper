@@ -633,6 +633,59 @@ fn lent_inout_capture(
         && !borrowed_param(inout ck, in user, in spans, ck.ex(literal).start, name, false, true)
 }
 
+// Whether the lent closure literal `literal` writes the binding `name`
+// (an assignment target, or an `inout` argument or receiver, rooted at it).
+fn lent_closure_writes(inout ck: Ck, literal: u32, name: u32) -> bool {
+    let closure = ck.ex(literal);
+    for i in 0..ck.exs.len() {
+        let id = wrapping_u32(i);
+        let e = ck.ex(id);
+        if e.start < closure.start || e.end > closure.end {
+            continue;
+        }
+        if (e.kind == E_ASSIGN || e.kind == E_ARRAY_WRITE) && place_root(in ck, e.x) == name {
+            return true;
+        }
+        if (e.kind == E_NAME || e.kind == E_FIELD)
+            && place_root(in ck, id) == name
+            && access_pass(inout ck, id) == P_INOUT
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether another lent closure literal of the same call captures a name that
+// `literal` or that other literal writes.
+fn lent_closures_overlap(inout ck: Ck, literal: u32) -> bool {
+    let call_id = lent_literal_call(in ck, literal);
+    if call_id == NONE32 {
+        return false;
+    }
+    let call = ck.ex(call_id);
+    for k in 0..widen_u64(call.n) {
+        let other = arg_at(in ck, wrapping_add(widen_u64(call.a), k)).expr;
+        if other == literal || ck.ex_kind(other) != E_CLOSURE {
+            continue;
+        }
+        let a = ck.ex(literal);
+        let b = ck.ex(other);
+        for x in 0..widen_u64(a.n) {
+            let name = u32_at(in ck.closure_free, wrapping_add(widen_u64(a.b), x));
+            for y in 0..widen_u64(b.n) {
+                if u32_at(in ck.closure_free, wrapping_add(widen_u64(b.b), y)) == name
+                    && (lent_closure_writes(inout ck, literal, name)
+                        || lent_closure_writes(inout ck, other, name))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 // The call whose callee is the expression `e`, or NONE32.
 fn call_of_callee(in ck: Ck, e: u32) -> u32 {
     ck.callee_calls.try_get(widen_u64(e)).unwrap_or(NONE32)
@@ -4541,6 +4594,11 @@ pub fn maybe_ownership_error(
         } else if ex.kind == E_INDEX {
             mark(inout borrowed, ex.x);
         } else if ex.kind == E_CLOSURE {
+            // Two lent literals of one call that share a name one of them
+            // writes would hold an exclusive and another loan together.
+            if lent_closures_overlap(inout ck, wrapping_u32(i)) {
+                return OWNERSHIP_CALL;
+            }
             // E0310: a captured borrowed parameter.
             for k in 0..widen_u64(ex.n) {
                 let name = u32_at(in ck.closure_free, wrapping_add(widen_u64(ex.b), k));

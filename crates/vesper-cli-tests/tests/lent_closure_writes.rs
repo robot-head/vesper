@@ -202,6 +202,38 @@ fn main() -> u64 {
     );
 }
 
+/// A closure writes its capture through a function value's `inout` parameter.
+#[test]
+fn writes_through_a_function_value() {
+    runs(
+        r#"struct S { n: u64 }
+fn bump(inout s: S, d: u64) -> u64 { s.n = wrapping_add(s.n, d); s.n }
+fn apply(f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
+fn main() -> u64 {
+    let mut s = S { n: 0 };
+    let t = bump;
+    let r = apply(|x: u64| t(inout s, x));
+    wrapping_add(r, s.n)
+}
+"#,
+        7,
+    );
+}
+
+/// Writing a local that shadows a captured name does not write the capture.
+#[test]
+fn shadowing_local_is_not_a_write() {
+    runs(
+        r#"fn apply(f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
+fn main() -> u64 {
+    let s = 10;
+    apply(|x: u64| { let r = s; let mut s = 0; s = x; wrapping_add(r, s) })
+}
+"#,
+        23,
+    );
+}
+
 /// A name the closure writes must be a mutable binding.
 #[test]
 fn immutable_binding_is_still_rejected() {

@@ -28,7 +28,7 @@ use @vesper/check-data::names::{GENERATOR_LOCAL_SLOT_PREFIX, GENERATOR_STATE_FIE
 use @vesper/check-data::types::{
     FAIL_NAME, RESULT_OK_CTOR, RESULT_ERROR_CTOR, TyKind, TyMode, TyPass, Types, substitute
 };
-use @vesper/check-data::util::{add, copy_seq, inc, n32, push_decimal, u32_at, w};
+use @vesper/check-data::util::{add, copy_seq, inc, n32, push_decimal, u32_at, u64_at, w};
 use @vesper/check-data::world::{
     Bounds, World, bounds_new, constructor, mode_of, has_linear_region_payload
 };
@@ -39,7 +39,7 @@ use @vesper/place-ir-lower::ops::{
     resolve_seq_call, stream_item, stream_method, stream_target
 };
 use @vesper/place-ir-lower::lower::{
-    FreeNames, closure_free_names, expression_free_names, free_names_new
+    FreeNames, closure_free_names, expression_free_names, expression_nodes, free_names_new, min_u64
 };
 use @vesper/check-regions-seqs::regions::{watermark_label};
 use self::facts::{children};
@@ -3816,17 +3816,90 @@ fn walk_lent_closure(in c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8, ty: 
         return false;
     }
     let root = ChunkSeq::new[LoanStep]();
+    let written = lent_written_names(in c, in a, closure);
     for i in 0..names.len() {
         let name = u32_at(in names, i);
         let index = find(in lc, name);
         if index != NONE64 {
+            // A name the body writes is borrowed `inout` for the call (§4.2).
+            let exclusive = name_in(in written, name);
             check_scoped_loan_root(inout lc, name, closure);
             use_name(inout lc, name, false, closure);
-            check_argument_path(inout lc, index, in root, closure, false);
-            add_argument_loan(inout lc, index, in root, false);
+            check_argument_path(inout lc, index, in root, closure, exclusive);
+            add_argument_loan(inout lc, index, in root, exclusive);
         }
     }
     true
+}
+
+fn name_in(in names: ChunkSeq[u32], name: u32) -> bool {
+    for i in 0..names.len() {
+        if u32_at(in names, i) == name {
+            return true;
+        }
+    }
+    false
+}
+
+// The root name of a place expression (`s`, `s.f`, `s[i].f`), or NONE32.
+fn lent_written_root(in a: Ast, id: u64) -> u32 {
+    let mut at = id;
+    loop {
+        if at == NONE64 {
+            return NONE32;
+        }
+        let e = a.ex(at);
+        if e.kind == X_NAME {
+            return n32(e.a);
+        }
+        if e.kind != X_FIELD && e.kind != X_INDEX {
+            return NONE32;
+        }
+        at = e.a;
+    }
+}
+
+// The names a lent closure literal writes in its body: assignment targets
+// and arguments of a declared function's `inout` parameters (the lowering's
+// `closure_written_names` also resolves receivers and function values).
+fn lent_written_names(in c: Ctx, in a: Ast, closure: Ex) -> ChunkSeq[u32] {
+    let mut written = ChunkSeq::new[u32]();
+    let nodes = match expression_nodes(in a, closure.c) {
+        Option::Some(found) => found,
+        Option::None => return written,
+    };
+    for i in 0..nodes.len() {
+        let node = a.ex(u64_at(in nodes, i));
+        if node.kind == X_ASSIGN {
+            let root = lent_written_root(in a, node.b);
+            if root != NONE32 {
+                written.push(root);
+            }
+        } else if node.kind == X_CALL {
+            let callee = a.ex(node.a);
+            if callee.kind != X_NAME {
+                continue;
+            }
+            let range = callee_params(in c, in a, n32(callee.a));
+            if range == NONE64 {
+                continue;
+            }
+            let param_start = wrapping_shr_u64(range, HALF_WORD_BITS);
+            let param_count = range & HALF_WORD_MASK;
+            for j in 0..min_u64(node.n, param_count) {
+                if a.param(add(param_start, j)).pass == TyPass::Inout {
+                    let root = lent_written_root(
+                        in a,
+                        a.x(inc(add(node.b, wrapping_mul(j, PAIR_WORDS))))
+                    );
+                    if root != NONE32 {
+                        written.push(root);
+                    }
+                }
+            }
+        }
+    }
+    written
 }
 
 fn walk_parameter(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, param: u64) {
