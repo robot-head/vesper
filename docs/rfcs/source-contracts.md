@@ -218,12 +218,70 @@ ones above. `refine_surface.ves` runs on a clone before the refinement gate:
   every natively built target today) and module constants with an integer
   value (`const MAX_LEN: u64 = 4096;`), including as range bounds
   (`n: usize is 1..=MAX_LEN`).
+- A struct field may carry a predicate (`struct Cell { a: u8 is 1..=9, b: u8 }`
+  or `{ v: u8 | v < 10 }`). The predicate is the struct's invariant: a struct
+  literal proves it for each field, and a parameter, `inout` argument or call
+  result of the struct type assumes it. Assigning to a field (`c.a = n`, also
+  through a path such as `w.p.hi = n`) proves the new value against the
+  field's predicate. The prover tracks no declared type for a place, so the
+  field is found by its name: a name that several structs share, one of them
+  with a predicate, declines. A field passed as an `inout` or `out` argument
+  (`step(inout c.a)`) is proved the same way: the value the callee hands back
+  satisfies the callee's own postcondition, and that must imply the field's
+  predicate.
+- An integer literal pattern (`x: u8 is 5`, `i8 is -3`) is the predicate
+  `v == 5`. Boolean, constructor and or-patterns stay unsupported.
 
 `ensures` is not rewritten: `@vesper/verify-source` reads `requires` and
 `ensures` from the signature, proves them (the result is `result`, the entry
-value `old(x)`) and erases them before the checker runs. Type-level index
-strong updates (`Stats[@slot, @n] ~> Stats[@slot, @(n + 1)]`) and
-non-literal pattern refinements are not implemented.
+value `old(x)`) and erases them before the checker runs. Non-literal pattern
+refinements are not implemented.
+
+## Index typestate
+
+A struct with index generics (`struct Stats[@slot: u32, @n: u32]`) can appear
+on both sides of a strong update:
+`inout s: Stats[@slot, @n] ~> Stats[@slot, @(n + 1)]`. `index_typestate.ves`
+follows the index state of each local of such a type, one linear term per
+index (`7`, `n + 1`):
+
+- a parameter starts in its declared (pre) state, a `let` in the state its
+  annotation writes (`let mut s: Stats[@7, @0] = ..`);
+- a call to a function of the module passes the local whole. Its generic
+  arguments are written (`bump[@7, @0](inout s)`; each a sum of numbers and
+  names, such as `@(n + 1)`) or, when every generic of the callee is an index
+  binder, read off the states: a binder that stands alone in a pre type takes
+  the term of that index (`bump(inout s)`), and one that stays unbound
+  declines. The parameter's pre state, with the arguments substituted, must
+  equal the local's state, or the argument is E1597; a `~>` parameter then
+  replaces the state by its post state;
+- terms are sums of names and constants, compared as bags (`n + 1` equals
+  `1 + n`).
+
+The callee's body is trusted to perform the transition: an index is ghost, and
+the manuscript does not say how it relates to runtime fields, so nothing ties
+`@n` to `pkts`. Straight-line code is followed, plus `if` (both arms must end
+in the same state, an absent `else` ends in the state before) and `for` (the
+body must end in the state it began in and may not `break`, `continue`, `?` or
+`return`). A mention of the local anywhere the walk does not account for (a
+`match`, a `while` or `loop`, a closure, a bare use, a
+return), a stateful type written anywhere but a
+parameter or a `let` annotation, or an argument that is not a term the walk can
+add, leaves the module undecided and it declines as it did before. Once the
+walk accepts, every index argument of those types becomes `@0`, each `~>`
+becomes its pre type and each such call's generic arguments become `@0`
+(written or not), so the ordinary index and mode gates, `run`, `emit` and
+`build` see plain types.
+
+Methods are followed too. A method of an `impl` without generics of its own
+may declare index binders and `~>` on `self`; `s.record()` on a followed local
+checks the receiver against the method's pre state like any argument and moves
+it to the post state, with the binders read off the state or written out
+(`s.record[@7, @0]()`). The checker's own index lookups do not handle binders
+on methods (they are owned by `Type::method`, which the gates do not look up),
+so erasure removes a followed type's method binders and their bounds together
+with the indices, as it does for the types. A method call on a receiver the
+walk does not follow may not write index arguments of such a method.
 
 ## Sharing boundaries and atomic cells (#8148)
 
@@ -266,12 +324,55 @@ A call is modelled only for the function it resolves to. The worker model
 applies to the prelude's `parallel_for` and to no function the program
 declares, whatever its name and generics. A local binding of the callee's
 name shadows a function. A `compare_exchange` whose `Result` is dropped (an
-expression statement or `let _ = ..;`) is stepped; a used `Result` is not a
-value this pass models yet, and the program declines.
+expression statement or `let _ = ..;`) is stepped without building the value;
+a used `Result` is the value described under "Values behind the boundary". An
+annotated `let _: T = ..;` is a binding like any other: a refined `Result`
+type has a predicate over a whole value, which the pass does not model, so it
+declines.
 
-Not covered: payloads reached through `Box`, enums and pointer fields, linear
-payloads, and `into_inner`. The proof pass has no enum, `match` or `Box`
-values to hang them on.
+Two rules keep a call honest about the cells it lends. Every argument runs
+before any precondition is checked, so a lent place is read again after the
+last argument: a later argument may have written the cell. A worker's
+precondition is checked only where the worker's index is below the count, so
+a body that needs `j < 10` accepts `parallel_for(in data, 10, body)`, rejects
+a count of 20, and is not checked at all for a count of zero.
+
+A package reaches the prover as a merged module, so the prover reads the
+merged encoding: the `..base` slot of a struct literal is `none()` when
+absent and a field expression's receiver pass is 0 when the source spelled
+none. `Pulse::scope` is matched by name before any function lookup, because
+a package that depends on `@vesper-std/core` carries the declaration too.
+
+### Values behind the boundary (#8148)
+
+Three more values give the boundary something to reach through.
+
+- `Result[T, E]` of two scalars is a three-element product: whether it is `Ok`,
+  the `Ok` payload, the `Err` payload. The side not held keeps a placeholder
+  that a written type settles to a fresh value, as `None` does for `Option`.
+  `Ok(e)` and `Err(e)` build one, and a `match` with one arm for each variant
+  runs the `Ok` arm where the tag holds and the `Err` arm where it does not;
+  each arm binds its payload. A payload with a refinement is not modelled, so
+  such a type declines.
+- The `Result` of `compare_exchange` is a `Result[T, T]` whose tag is the
+  exchange's hit and whose two payloads both hold the content the cell had
+  before the call. On an exclusive cell the hit is decided by the content and
+  the expected value, so an exchange that is certain to hit leaves the `Err`
+  arm unreachable. On a contended cell the tag and the content are fresh
+  values.
+- `Box[T]` is a one-element product with its own label, built by `Box::new(e)`
+  and read by `match b { Box(x) => .. }`, which binds the payload. A box is a
+  heap block, so `contend` reaches the cells behind it exactly as it reaches a
+  cell in a field: a call that receives the box contends the payload. Assigning
+  a box rebuilds the product, and every earlier snapshot keeps the old payload,
+  which is the strong update of the payload at the owner's place. Unpacking a
+  box whose payload holds a cell that no worker can reach yet is not modelled:
+  the name would bind a copy, and a store through the copy would not reach the
+  box. That program is undecided, and the box is unpacked freely once a
+  boundary has contended the cell.
+
+Not covered: enums other than `Option` and `Result`, pointer fields, linear
+payloads, a payload type that carries a refinement and `into_inner`.
 
 ## Self-hosted diagnostics
 

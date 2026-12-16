@@ -184,44 +184,73 @@ fn pass_name(p: u64) -> Str {
     }
 }
 
-// The grade types a builtin meter's single argument names (@vesper/ast).
+// The grade types an effect's last argument names (@vesper/ast).
 const BOUNDED_GRADE: Str = "$effect_grade_bounded";
 const EQUALITY_GRADE: Str = "$effect_grade_equality";
 const EXACT_GRADE: Str = "$effect_grade_exact";
 const GRADE_UPPER_BOUND: Str = "upper_bound";
 const GRADE_EXACT: Str = "exact";
+// The builtin effect that takes a type argument before its grade (`Emit[T] @ n`).
+const EMIT_EFFECT: Str = "Emit";
+// The builtin effects whose grade may stay symbolic (a const generic region
+// size or time budget): they export no ceiling.
+const REGION_EFFECT: Str = "Region";
+const CONST_TIME_EFFECT: Str = "ConstTime";
+const FUEL_EFFECT: Str = "Fuel";
+const STACK_EFFECT: Str = "Stack";
 
-// A builtin meter (`Stack`, `Fuel`, `EscrowMem`, `IoReap`, ...) declares no
-// effect: its one argument is its grade. The collector spells a literal
-// grade value as a named type of its decimal digits.
+// An effect's grade, if its last argument is one. A builtin meter (`Stack`,
+// `Fuel`, `EscrowMem`, `IoReap`, ...) declares no effect, and `Emit[T]` takes
+// its item type first. The collector spells a literal grade value as a named
+// type of its decimal digits.
 copy struct Meter {
     graded: bool,
     exact: bool,
+    // `@ exact`: inferred, so no bound to publish.
+    inferred: bool,
     has_ceiling: bool,
-    ceiling: u64
+    ceiling: u64,
+    // The effect's own arguments, before its grade.
+    args: u64
 }
 
-// The meter whose arguments start at `p` (their count), if they are one grade.
+// The meter of the effect whose arguments start at `p` (their count).
 fn meter(in b: Slice[u8], p: u64) -> Meter {
-    let none_meter = Meter { graded: false, exact: false, has_ceiling: false, ceiling: 0 };
     let mut q = p;
-    if num(in b, inout q) != 1 || num(in b, inout q) != T_NAMED {
-        return none_meter;
+    let total = num(in b, inout q);
+    let mut m = Meter {
+        graded: false,
+        exact: false,
+        inferred: false,
+        has_ceiling: false,
+        ceiling: 0,
+        args: total
+    };
+    if total == 0 {
+        return m;
     }
-    let (s, l) = text(in b, inout q);
-    let bounded = is_name(in b, s, l, BOUNDED_GRADE);
-    if !bounded && !is_name(in b, s, l, EQUALITY_GRADE) && !is_name(in b, s, l, EXACT_GRADE) {
-        return none_meter;
+    let own = total -% 1;
+    for _ in 0..own {
+        skip_ty(in b, inout q);
     }
-    if num(in b, inout q) != 1 {
-        return none_meter;
-    }
-    let mut m = Meter { graded: true, exact: !bounded, has_ceiling: false, ceiling: 0 };
     if num(in b, inout q) != T_NAMED {
         return m;
     }
+    let (s, l) = text(in b, inout q);
+    let bounded = is_name(in b, s, l, BOUNDED_GRADE);
+    let inferred = is_name(in b, s, l, EXACT_GRADE);
+    if !bounded && !inferred && !is_name(in b, s, l, EQUALITY_GRADE) {
+        return m;
+    }
+    m.graded = true;
+    m.exact = !bounded;
+    m.inferred = inferred;
+    m.args = own;
+    if num(in b, inout q) != 1 || num(in b, inout q) != T_NAMED {
+        return m;
+    }
     let (ds, dl) = text(in b, inout q);
-    if dl == 0 {
+    if dl == 0 || num(in b, inout q) != 0 {
         return m;
     }
     let mut v: u64 = 0;
@@ -235,6 +264,25 @@ fn meter(in b: Slice[u8], p: u64) -> Meter {
     m.has_ceiling = true;
     m.ceiling = v;
     m
+}
+
+// Whether an undeclared effect named `s..s+l` is a builtin that may also
+// appear without a grade (`eff [ConstTime]`).
+fn builtin_effect(in b: Slice[u8], s: u64, l: u64) -> bool {
+    is_name(in b, s, l, FUEL_EFFECT)
+        || is_name(in b, s, l, STACK_EFFECT)
+        || is_name(in b, s, l, REGION_EFFECT)
+        || is_name(in b, s, l, CONST_TIME_EFFECT)
+        || is_name(in b, s, l, EMIT_EFFECT)
+}
+
+// The arguments an undeclared builtin effect takes before its grade.
+fn builtin_arity(in b: Slice[u8], s: u64, l: u64) -> u64 {
+    if is_name(in b, s, l, EMIT_EFFECT) {
+        1
+    } else {
+        0
+    }
 }
 
 fn resumption_name(linear: bool) -> Str {
@@ -251,7 +299,9 @@ fn put_id(inout r#out: ChunkSeq[u8], in b: Slice[u8], in x: X, in kind: Str, s: 
             || is_name(in b, s, l, "Result")
             || is_name(in b, s, l, "RuntimeError")
             || is_name(in b, s, l, "ArithOverflow")))
-        || (effect && is_name(in b, s, l, "Fail"));
+        || (effect
+            && (is_name(in b, s, l, "Fail")
+                || (eff_find(in b, in x, s, l) == NONE && builtin_effect(in b, s, l))));
     if builtin {
         r#out.extend(in "std/core".as_bytes());
     } else {
@@ -849,20 +899,29 @@ fn effects_error(in b: Slice[u8], in x: X, p: u64, gp: u64) -> Str {
         }
         let (s, l) = text(in b, inout q);
         let e = eff_find(in b, in x, s, l);
-        if e == NONE {
-            if !meter(in b, q).graded {
-                return "unresolved effect declaration";
-            }
-            let args = num(in b, inout q);
-            for _ in 0..args {
-                skip_ty(in b, inout q);
-            }
-            continue;
+        let m = meter(in b, q);
+        if e == NONE && !m.graded && !builtin_effect(in b, s, l) {
+            return "unresolved effect declaration";
         }
-        let args = num(in b, inout q);
-        if word(in x.eff_generics, e) != args {
+        if m.inferred {
+            return "inferred exact effect grade requires an explicit interface bound";
+        }
+        // A resource grade that is not a literal (`Fuel @ <= 1 + 1`, a const
+        // generic) has no ceiling to publish, and a missing ceiling reads as
+        // unbounded, so the change would go unseen (#8194).
+        let symbolic = is_name(in b, s, l, REGION_EFFECT) || is_name(in b, s, l, CONST_TIME_EFFECT);
+        if e == NONE && m.graded && !m.has_ceiling && !symbolic {
+            return "resource grades require a constant value";
+        }
+        let expected = if e == NONE {
+            builtin_arity(in b, s, l)
+        } else {
+            word(in x.eff_generics, e)
+        };
+        if expected != m.args {
             return "effect argument arity mismatch";
         }
+        let args = num(in b, inout q);
         for _ in 0..args {
             skip_ty(in b, inout q);
         }
@@ -886,21 +945,15 @@ fn effects(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64) {
     let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut args_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut linear: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut meters: ChunkSeq[Meter] = ChunkSeq::new[Meter]();
     let n = num(in b, inout p);
     for _ in 0..n {
         num(in b, inout p);
         let (s, l) = text(in b, inout p);
         let e = eff_find(in b, in x, s, l);
-        let m = if e == NONE {
-            meter(in b, p)
-        } else {
-            Meter { graded: false, exact: false, has_ceiling: false, ceiling: 0 }
-        };
-        meters.push(m);
-        // A meter never aborts the computation it measures.
+        let m = meter(in b, p);
+        // A builtin never aborts the computation it measures.
         linear.push(
-            if m.graded {
+            if e == NONE {
                 1
             } else {
                 word(in x.eff_linear, e)
@@ -908,10 +961,10 @@ fn effects(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64) {
         );
         args_at.push(p);
         let args = num(in b, inout p);
-        // The identity: the effect and the compact JSON of the arguments.
+        // The identity: the effect and the compact JSON of its own arguments.
         let start = pool.len();
         ids.push(start);
-        if m.graded {
+        if e == NONE {
             pool.extend(in BUILTIN_PACKAGE.as_bytes());
             pool.extend(in EFFECT_PATH.as_bytes());
             pool.extend(in b[s..s +% l]);
@@ -922,13 +975,12 @@ fn effects(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64) {
         pool.push(58);
         let mut c = writer(false);
         begin_array(inout c);
-        for _ in 0..args {
-            if m.graded {
-                skip_ty(in b, inout p);
-            } else {
-                elem(inout c);
-                ty(inout c, in b, in x, inout p, gp);
-            }
+        for _ in 0..m.args {
+            elem(inout c);
+            ty(inout c, in b, in x, inout p, gp);
+        }
+        for _ in m.args..args {
+            skip_ty(in b, inout p);
         }
         end_array(inout c);
         pool.extend(in c.r#out.as_slice());
@@ -954,16 +1006,12 @@ fn effects(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64) {
         bytes_value(inout j, in pool.as_slice(), id_start, wrapping_sub(id_end, id_start));
         key(inout j, "arguments");
         begin_array(inout j);
-        let m = meters
-            .try_get(i)
-            .unwrap_or(Meter { graded: false, exact: false, has_ceiling: false, ceiling: 0 });
+        let m = meter(in b, word(in args_at, i));
         let mut q = word(in args_at, i);
-        let args = num(in b, inout q);
-        if !m.graded {
-            for _ in 0..args {
-                elem(inout j);
-                ty(inout j, in b, in x, inout q, gp);
-            }
+        num(in b, inout q);
+        for _ in 0..m.args {
+            elem(inout j);
+            ty(inout j, in b, in x, inout q, gp);
         }
         end_array(inout j);
         member(inout j, "resumption", resumption_name(word(in linear, i) == 1));
@@ -1617,4 +1665,118 @@ fn interface_render(
     end_object(inout j);
     end_object(inout j);
     j.r#out
+}
+
+test {
+    // LEB128: seven value bits per byte, the high bit marking more to come.
+    const LEB128_RADIX: u64 = 128;
+    const LEB128_CONTINUATION: u8 = 128;
+
+    fn put_num(inout s: ChunkSeq[u8], v: u64) {
+        let mut rest = v;
+        loop {
+            let low = wrapping_u8(rest % LEB128_RADIX);
+            rest = rest / LEB128_RADIX;
+            if rest == 0 {
+                s.push(low);
+                return;
+            }
+            s.push(wrapping_add(low, LEB128_CONTINUATION));
+        }
+    }
+
+    fn put_txt(inout s: ChunkSeq[u8], in t: Str) {
+        put_num(inout s, t.len());
+        s.extend(in t.as_bytes());
+    }
+
+    fn contains_subslice(in hay: Slice[u8], in needle: Slice[u8]) -> bool {
+        if needle.len() > hay.len() {
+            return false;
+        }
+        let stop = wrapping_add(wrapping_sub(hay.len(), needle.len()), 1);
+        for i in 0..stop {
+            if cmp_bytes(in hay, i, needle.len(), in needle, 0, needle.len()) == 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn test_graded_and_ungraded_capability_interface_export() -> bool {
+        let mut s = ChunkSeq::new[u8]();
+        put_txt(inout s, in "demo");
+        // 0 adts, 1 effect (`Ask`, 0 generics, affine)
+        put_num(inout s, 0);
+        put_num(inout s, 1);
+        put_txt(inout s, in "Ask");
+        put_num(inout s, 0);
+        put_num(inout s, 0);
+        // effect body: Ask, affine, 0 generics, 0 ops
+        put_txt(inout s, in "Ask");
+        put_num(inout s, 0);
+        put_num(inout s, 0);
+        put_num(inout s, 0);
+        // 0 traits, 0 conformances, 1 function `work`
+        put_num(inout s, 0);
+        put_num(inout s, 0);
+        put_num(inout s, 1);
+        put_txt(inout s, in "work");
+        put_num(inout s, 0);
+        put_num(inout s, 0);
+        put_num(inout s, 0);
+        // result: u64
+        put_num(inout s, T_NAMED);
+        put_txt(inout s, in "u64");
+        put_num(inout s, 0);
+        // 3 effects: ungraded Ask, Fuel @ <= 6, ConstTime @ == 12
+        put_num(inout s, 3);
+        put_num(inout s, 0);
+        put_txt(inout s, in "Ask");
+        put_num(inout s, 0);
+        put_num(inout s, 0);
+        put_txt(inout s, in "Fuel");
+        put_num(inout s, 1);
+        put_num(inout s, T_NAMED);
+        put_txt(inout s, in "$effect_grade_bounded");
+        put_num(inout s, 1);
+        put_num(inout s, T_NAMED);
+        put_txt(inout s, in "6");
+        put_num(inout s, 0);
+        put_num(inout s, 0);
+        put_txt(inout s, in "ConstTime");
+        put_num(inout s, 1);
+        put_num(inout s, T_NAMED);
+        put_txt(inout s, in "$effect_grade_equality");
+        put_num(inout s, 1);
+        put_num(inout s, T_NAMED);
+        put_txt(inout s, in "12");
+        put_num(inout s, 0);
+        // no tail
+        put_num(inout s, 0);
+        put_txt(inout s, in "");
+        let rendered = interface_json(in s.as_slice());
+        contains_subslice(
+            in rendered.as_slice(),
+            in "\"effect\": \"std/core::effect::Fuel\"".as_bytes()
+        )
+            && contains_subslice(in rendered.as_slice(), in "\"ceiling\": 6".as_bytes())
+            && contains_subslice(
+                in rendered.as_slice(),
+                in "\"grade_relation\": \"upper_bound\"".as_bytes()
+            )
+            && contains_subslice(
+                in rendered.as_slice(),
+                in "\"effect\": \"std/core::effect::ConstTime\"".as_bytes()
+            )
+            && contains_subslice(in rendered.as_slice(), in "\"ceiling\": 12".as_bytes())
+            && contains_subslice(
+                in rendered.as_slice(),
+                in "\"grade_relation\": \"exact\"".as_bytes()
+            )
+            && contains_subslice(
+                in rendered.as_slice(),
+                in "\"effect\": \"demo::effect::Ask\"".as_bytes()
+            )
+    }
 }

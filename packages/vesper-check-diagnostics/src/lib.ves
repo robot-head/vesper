@@ -41,7 +41,7 @@
 use @vesper/ast::{
     FnNode, Ast, ArgNode, ExprNode, ItemNode, ParamNode, PatNode, StmtNode, TraitNode, UseNode,
     EX_BINARY, EX_BLOCK, EX_FIELD, EX_LITERAL, EX_UNARY, PAT_RANGE, ast_clone_in_heap, ast_new,
-    expr_at, list_at, list_len, none, SUBSET_REFINEMENT_TYPE_NAME
+    expr_at, list_at, list_len, none, SUBSET_REFINEMENT_TYPE_NAME, symbol_eq
 };
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
 use @vesper/ast::region_calls::{
@@ -49,8 +49,8 @@ use @vesper/ast::region_calls::{
     region_source_shift
 };
 use @vesper/ast::try_option::{
-    FACT_ELEMENT, FACT_INTERVAL, FACT_RECEIVER, desugar_element_paths, desugar_option_tries,
-    desugar_view_args, functions_end, push_element_fact
+    FACT_ELEMENT, FACT_INTERVAL, FACT_RECEIVER, FACT_SEQ_RECEIVER, desugar_element_paths,
+    desugar_option_tries, desugar_view_args, functions_end, is_distinct_name, push_element_fact
 };
 use @vesper/check-collect::{
     collected_of, name_is, name_text, plain_conformance_module, telemetrable_injected,
@@ -95,7 +95,8 @@ use @vesper-std/arena::{idx_from_raw};
 use self::adt_bounds::{maybe_exceeds_bounds};
 use self::atomics::{atomics_sound};
 use @vesper/ast::contracts::{
-    elaborate as elaborate_contracts, has_contracts, problem_code, problem_message
+    elaborate as elaborate_contracts, ensure_emit_effect, has_contracts, needs_emit_effect,
+    problem_code, problem_message
 };
 use self::gate_diagnostic::{
     GateDiagnostic, GateReason, gate_code, gate_message, needs_contract_check, OUT_CODE,
@@ -108,7 +109,9 @@ use self::modes_4axis::{has_modal, has_ghost, needs_capsule};
 use self::modal_check::{check_modal};
 use self::out_dest::{Destinations, STORAGE_REQUIRED, check_out_dest, destinations};
 use self::refinements::{check_refinements};
+use self::source_proof::{nonzero_reserved_ok};
 use self::refine_surface::{refine_surface};
+use self::index_typestate::{typestate, Typestate, surface_and_typestate};
 use self::type_alias::{ALIAS_ERROR_CODE, ALIAS_RELATED, AliasExpansion, expand_type_aliases};
 use self::fission::{Fission, elaborate, fission_message};
 use self::bounds::{FunctionBoundFailure, function_bound_failures, has_local_pact_declarations};
@@ -395,6 +398,9 @@ const REASON_UNKNOWN_TYPE: Str = "type-validity";
 // A type alias Rust rejects (E0221: a cycle, a wrong argument count, a name
 // two declarations share) or that `expand_type_aliases` does not model.
 const REASON_TYPE_ALIAS: Str = "type-alias";
+// A `NonZeroU64` declared in a shape other than the one the packed
+// `Option[NonZeroU64]` layout is sound for (#8153).
+const REASON_RESERVED_TYPE: Str = "reserved-type";
 const REASON_FROZEN: Str = "frozen-binding";
 const REASON_ATOMICS: Str = "atomics";
 const REASON_STR_SLICE: Str = "str-slice";
@@ -1327,6 +1333,23 @@ fn has_try(in a: Ast) -> bool {
 // Whether the module writes a source contract, `{ v: T | predicate }`, which
 // the passes after the checker do not read.
 pub fn has_source_contracts(in a: Ast) -> bool {
+    // `where` predicates and `is` ranges become subset refinements first; a
+    // module whose contracts are already erased spells none of them.
+    match refine_surface(in a) {
+        Option::Some(rewritten) => spells_contract(in rewritten) || typestated(in rewritten),
+        Option::None => spells_contract(in a) || typestated(in a),
+    }
+}
+
+// Whether the module writes an index typestate that is still to be erased.
+fn typestated(in a: Ast) -> bool {
+    match typestate(in a) {
+        Typestate::TypestateErased(_) => true,
+        _ => false,
+    }
+}
+
+fn spells_contract(in a: Ast) -> bool {
     match a.names.lookup(in SUBSET_REFINEMENT_TYPE_NAME) {
         Option::Some(_) => {},
         Option::None => return false,
@@ -1339,6 +1362,13 @@ pub fn has_source_contracts(in a: Ast) -> bool {
 // for lowering: the checker has already accepted it, so each contract is a
 // proof that no runtime check repeats. None when a contract does not verify.
 pub fn contract_free_module(in a: Ast) -> Option[Ast] {
+    match surface_and_typestate(in a) {
+        Option::Some(rewritten) => verified_without_contracts(in rewritten),
+        Option::None => verified_without_contracts(in a),
+    }
+}
+
+fn verified_without_contracts(in a: Ast) -> Option[Ast] {
     let mut scratch = String::new();
     let mut erased = ast_clone_in_heap(in a, inout scratch);
     match verify_whole_module(in a, inout erased) {
@@ -1408,6 +1438,28 @@ pub fn view_args_lowering_module(in source: Str, in a: Ast) -> Option[Ast] {
     }
     let after = option_try_after(in a, in ck);
     desugar_view_args(in a, in ck.view_sites, after)
+}
+
+// The module Rust lowers in place of `a`, where a call borrows two elements of
+// one sequence or swaps two (`element_paths::distinct_groups`, `seq_swap`): the
+// indices bound to a distinct group and checked before the call, spans from the
+// first one past the module. None when no call needs that, or when the rewrite
+// cannot be taken.
+pub fn element_group_lowering_module(in source: Str, in a: Ast) -> Option[Ast] {
+    if !calls_borrow_elements(in a) {
+        return Option::None;
+    }
+    let words = checked_typing_input_words_of(in source, in a);
+    if u64_at(in words, 0) != STREAM_BUILT {
+        return Option::None;
+    }
+    let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
+    let answers = ChunkSeq::new[u64]();
+    let texts = ChunkSeq::new[u8]();
+    let (typed, _) = typed_run(in bytes, in answers, in texts, true);
+    let mut ck = typed;
+    let after = option_try_after(in a, in ck);
+    element_path_module(in a, inout ck, after)
 }
 
 // The first span past every function and typed expression of `a`, where the
@@ -1649,7 +1701,9 @@ const MAX_CALL_ELEMENTS: u64 = 1;
 // rewrite, when a chain's base is unsettled, or when one call borrows two
 // elements.
 fn element_path_module(in a: Ast, inout ck: Ck, after: u64) -> Option[Ast] {
-    if !rewrites_element_paths(in ck) || element_chain_unsettled(in ck) {
+    if (!rewrites_element_paths(in ck) && !calls_borrow_elements(in a))
+        || element_chain_unsettled(in ck)
+    {
         return Option::None;
     }
     let mut facts = ChunkSeq::new[u64]();
@@ -1689,6 +1743,15 @@ fn element_path_module(in a: Ast, inout ck: Ck, after: u64) -> Option[Ast] {
             let callee = ck.ex(ex.x);
             if callee.kind == E_FIELD {
                 let ty = ex_type(in ck, callee.x);
+                if ty != NONE32 && is_seq_or_slice(in ck, ty) && name_place(in ck, callee.x) {
+                    push_element_fact(
+                        inout facts,
+                        FACT_SEQ_RECEIVER,
+                        widen_u64(ex.start),
+                        widen_u64(ex.end),
+                        NO_FACT_VALUE
+                    );
+                }
                 if ty != NONE32 {
                     let mut pass = builtin_receiver_pass(in ck, ty, callee.y, ex.n);
                     if pass == NO_RECEIVER_PASS {
@@ -4366,19 +4429,25 @@ fn checked_core(
             AliasExpansion::AliasUnmodeled => reason_text(in REASON_TYPE_ALIAS),
         };
     }
-    if has_contracts(in a) {
+    let inject_emit = standalone && needs_emit_effect(in a);
+    if has_contracts(in a) || inject_emit {
         let mut scratch = String::new();
         let mut prepared = ast_clone_in_heap(in a, inout scratch);
-        if let Option::Some(problem) = elaborate_contracts(inout prepared) {
-            let diagnostic = new_diag(
-                inout d,
-                in problem_code(problem.reason).as_bytes(),
-                in problem_message(problem.reason).as_bytes(),
-                widen_u64(problem.start),
-                widen_u64(problem.end)
-            );
-            d.rows.push(diagnostic);
-            return ChunkSeq::new[u8]();
+        if inject_emit {
+            ensure_emit_effect(inout prepared);
+        }
+        if has_contracts(in prepared) {
+            if let Option::Some(problem) = elaborate_contracts(inout prepared) {
+                let diagnostic = new_diag(
+                    inout d,
+                    in problem_code(problem.reason).as_bytes(),
+                    in problem_message(problem.reason).as_bytes(),
+                    widen_u64(problem.start),
+                    widen_u64(problem.end)
+                );
+                d.rows.push(diagnostic);
+                return ChunkSeq::new[u8]();
+            }
         }
         return checked_prepared(
             in source,
@@ -4429,8 +4498,37 @@ fn checked_expanded(
 ) -> ChunkSeq[u8] {
     match refine_surface(in a) {
         Option::Some(rewritten) =>
-            checked_gated(in source, in rewritten, standalone, builtin_from, scan_len, inout d),
-        Option::None => checked_gated(in source, in a, standalone, builtin_from, scan_len, inout d),
+            checked_indexed(in source, in rewritten, standalone, builtin_from, scan_len, inout d),
+        Option::None =>
+            checked_indexed(in source, in a, standalone, builtin_from, scan_len, inout d),
+    }
+}
+
+// Index typestate (`T[@a] ~> T[@(a + 1)]`) is followed once, here, and erased
+// for the gates: a call that finds a local in the wrong state is E1597.
+fn checked_indexed(
+    in source: Str,
+    in a: Ast,
+    standalone: bool,
+    builtin_from: u64,
+    scan_len: u64,
+    inout d: Diags
+) -> ChunkSeq[u8] {
+    match typestate(in a) {
+        Typestate::TypestateErased(erased) =>
+            checked_gated(in source, in erased, standalone, builtin_from, scan_len, inout d),
+        Typestate::TypestateViolation(start, end) => {
+            let row = new_diag(
+                inout d,
+                in gate_code(GateReason::GhostIndex).as_bytes(),
+                in gate_message(GateReason::GhostIndex).as_bytes(),
+                start,
+                end
+            );
+            d.rows.push(row);
+            ChunkSeq::new[u8]()
+        },
+        _ => checked_gated(in source, in a, standalone, builtin_from, scan_len, inout d),
     }
 }
 
@@ -4442,6 +4540,9 @@ fn checked_gated(
     scan_len: u64,
     inout d: Diags
 ) -> ChunkSeq[u8] {
+    if !nonzero_reserved_ok(in a) {
+        return reason_text(in REASON_RESERVED_TYPE);
+    }
     let mut gate: Option[GateDiagnostic] = Option::None;
     match destinations(in a) {
         Destinations::OutChecked(lowered) => {
@@ -5668,11 +5769,70 @@ fn has_element_chain(in a: Ast) -> bool {
                 {
                     return true;
                 }
+                if node.kind == AST_EX_CALL && call_borrows_elements(in a, node) {
+                    return true;
+                }
             },
             Option::None => {},
         }
     }
     false
+}
+
+// The most operands `xs.swap(i, j)` takes, and the fewest element borrows of
+// one call that `distinct_groups` rewrites.
+const SEQUENCE_SWAP_OPERANDS: u64 = 2;
+const MIN_ELEMENT_BORROWS: u64 = 2;
+const SWAP_METHOD_NAME: Str = "swap";
+
+// Whether some call of `a` may be rewritten by `distinct_groups` or `seq_swap`.
+fn calls_borrow_elements(in a: Ast) -> bool {
+    for i in 0..a.exprs.len() {
+        if let Option::Some(node) = a.exprs.at(i) {
+            if node.kind == AST_EX_CALL && call_borrows_elements(in a, node) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether the call `node` may be what `distinct_groups` or `seq_swap`
+// rewrites: `xs.swap(i, j)`, or at least two element arguments one of which
+// is not `in`, with an index that is no literal and no group's name.
+fn call_borrows_elements(in a: Ast, node: ExprNode) -> bool {
+    let callee = expr_at(in a, node.a);
+    let total = list_len(in a, node.c);
+    if callee.kind == AST_EX_FIELD
+        && total == SEQUENCE_SWAP_OPERANDS
+        && symbol_eq(in a, callee.b, in SWAP_METHOD_NAME)
+    {
+        return true;
+    }
+    let mut borrows: u64 = 0;
+    let mut writes = false;
+    let mut dynamic = false;
+    let mut grouped = false;
+    for i in 0..total {
+        let arg_id = list_at(in a, node.c, i);
+        if let Option::Some(arg) = a.args.get(idx_from_raw[ArgNode](arg_id)) {
+            let e = expr_at(in a, arg.expr);
+            if arg.explicit && e.kind == AST_EX_INDEX {
+                let index = expr_at(in a, e.b);
+                borrows = wrapping_add(borrows, 1);
+                if arg.pass != PASS_IN {
+                    writes = true;
+                }
+                if index.kind != EX_LITERAL {
+                    dynamic = true;
+                }
+                if index.kind == AST_EX_NAME && is_distinct_name(in a, index.a) {
+                    grouped = true;
+                }
+            }
+        }
+    }
+    borrows >= MIN_ELEMENT_BORROWS && writes && dynamic && !grouped
 }
 
 // The module Rust checks in place of `a` where its first typing run answers no
