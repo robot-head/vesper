@@ -68,7 +68,9 @@ struct Expander {
     // whether the sweep over types no signature or body reached is running
     // (where no generic scope is known).
     collide: ChunkSeq[u8],
-    fallback: bool
+    fallback: bool,
+    // The unfolded node count of each type node (0 until measured), capped.
+    size: ChunkSeq[u64]
 }
 
 // An E0221 row: its message, its span, and the alias declaration it points at.
@@ -237,7 +239,7 @@ fn expand(inout a: Ast, inout x: Expander, t: u32, in bound: ChunkSeq[u32], dept
         reject_text(inout a, inout x, TOO_DEEP);
         return;
     }
-    if !charge(inout x) {
+    if x.top != NO_TOP && !charge(inout x) {
         reject_text(inout a, inout x, TOO_MANY_NODES);
         return;
     }
@@ -315,8 +317,68 @@ fn apply_alias(inout a: Ast, inout x: Expander, t: u32, node: TypeNode, k: u64, 
     if x.failed {
         return;
     }
+    // Rust visits every node of the instantiated body once per use, so a
+    // chain of aliases that doubles at each step is charged its unfolded
+    // size, not the few nodes the shared tree holds.
+    let size = unfolded_size(in a, inout x, target, 0);
+    if size > x.work {
+        reject_text(inout a, inout x, TOO_MANY_NODES);
+        return;
+    }
+    x.work = x.work -% size;
+    let _ = x.size.try_set(widen_u64(t), 0);
     let body = type_at(in a, target);
     let _ = a.types.set(idx_from_raw[TypeNode](t), body);
+}
+
+// The number of nodes of type `t` with its shared subtrees counted at every
+// path to them, capped just above the node limit.
+fn unfolded_size(in a: Ast, inout x: Expander, t: u32, depth: u64) -> u64 {
+    let cap = MAX_WORK +% 1;
+    while x.size.len() <= widen_u64(t) {
+        x.size.push(0);
+    }
+    let known = x.size.try_get(widen_u64(t)).unwrap_or(0);
+    if known != 0 {
+        return known;
+    }
+    if depth >= MAX_DEPTH {
+        return cap;
+    }
+    let next = depth +% 1;
+    let node = type_at(in a, t);
+    let mut total: u64 = 1;
+    if node.kind == TYPE_NAMED {
+        for i in 0..list_len(in a, node.b) {
+            total = min_u64(
+                cap,
+                total +% unfolded_size(in a, inout x, list_at(in a, node.b, i), next)
+            );
+        }
+    } else if node.kind == TYPE_TUPLE {
+        for i in 0..list_len(in a, node.a) {
+            total = min_u64(
+                cap,
+                total +% unfolded_size(in a, inout x, list_at(in a, node.a, i), next)
+            );
+        }
+    } else if node.kind == TYPE_FUNCTION {
+        let params = list_len(in a, node.a) / FUNCTION_PARAM_WORDS;
+        for i in 0..params {
+            let word = i *% FUNCTION_PARAM_WORDS +% FUNCTION_PARAM_TYPE;
+            total = min_u64(
+                cap,
+                total +% unfolded_size(in a, inout x, list_at(in a, node.a, word), next)
+            );
+        }
+        total = min_u64(cap, total +% unfolded_size(in a, inout x, node.b, next));
+    }
+    let _ = x.size.try_set(widen_u64(t), total);
+    total
+}
+
+fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
 }
 
 // Type `t` with each parameter of `names` replaced by the same-index type of
@@ -785,6 +847,7 @@ fn skipped_name(i: u64) -> Str {
 }
 
 const BF16_NAME: Str = "Bf16";
+const SELF_TYPE: Str = "Self";
 const GHOST_PREFIX: u8 = 36;
 
 fn skipped_spelling(in a: Ast, name: u32) -> bool {
@@ -817,7 +880,9 @@ fn builtin_arity(in a: Ast, name: u32) -> u64 {
 }
 
 fn argument_arity(in a: Ast, in x: Expander, name: u32, in bound: ChunkSeq[u32]) -> u64 {
-    if bound_has(in bound, name) {
+    // `Self` is bound by every trait, conformance and impl (Rust adds it to
+    // the scope of the first two).
+    if bound_has(in bound, name) || name_text(in a, name).as_str() == SELF_TYPE {
         return 0;
     }
     let slot = alias_of(in x, name);
@@ -921,7 +986,8 @@ pub fn expand_type_aliases(in a: Ast) -> AliasExpansion {
         site_start: 0,
         site_end: 0,
         collide: ChunkSeq::new[u8](),
-        fallback: false
+        fallback: false,
+        size: ChunkSeq::new[u64]()
     };
     for _ in 0..a.names.len() {
         x.collide.push(0);

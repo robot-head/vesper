@@ -442,6 +442,55 @@ fn main() -> B { widen(1) }",
 }
 
 #[test]
+fn an_alias_of_self_and_a_bound_argument_use_their_owner_scope() {
+    accepted_source(
+        "type Id[T] = T;
+trait Example { fn compare(in self, in other: Id[Self]) -> bool; }
+fn main() -> u64 { 0 }",
+    );
+    accepted_source(
+        "type Id[X] = X;
+trait Convert[A] { fn conv(in self) -> u64; }
+fn f[T: Convert[Id[T]]](in x: T) -> u64 { 0 }
+fn main() -> u64 { 0 }",
+    );
+}
+
+#[test]
+fn aliases_that_double_at_every_step_hit_the_node_limit() {
+    // 2^40 nodes unfolded from forty small declarations: Rust's limit row,
+    // not a hang in a later pass.
+    let mut source = String::from("type D0 = u64;\n");
+    for step in 1..=40 {
+        source.push_str(&format!("type D{step} = (D{}, D{});\n", step - 1, step - 1));
+    }
+    source.push_str("fn f(in x: D40) -> u64 { 0 }\nfn main() -> u64 { 0 }");
+    let rows = rejected_source(&source, &[ALIAS_ERROR]);
+    assert_eq!(
+        rows[0]["message"],
+        "expanded type aliases exceed the node limit"
+    );
+}
+
+#[test]
+fn an_alias_names_the_storage_of_an_out_destination() {
+    let scratch = Scratch::new();
+    let path = scratch.write(
+        "main.ves",
+        "type Word = u64;
+fn init(out x: Word) { x = 1; }
+fn main() -> Word { let mut x: Word; init(out x); x }",
+    );
+    let out = support::vesper().arg("run").arg(&path).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1");
+}
+
+#[test]
 fn an_alias_program_runs() {
     let scratch = Scratch::new();
     let path = scratch.write(

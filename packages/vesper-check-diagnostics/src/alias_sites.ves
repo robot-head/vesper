@@ -14,9 +14,10 @@ use @vesper/ast::generators::{
     EX_RETURN, EX_STRUCT, EX_TRY
 };
 use @vesper/ast::{arg_at, effect_node_at, effects_at, expr_at, fn_node_at, param_at, stmt_at};
-use @vesper/ast::{adt_at, field_at, variant_at};
+use @vesper/ast::{TYPE_NAMED, adt_at, field_at, type_at, variant_at};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper/check-data::util::{n32, u32_at};
+use @vesper/check-collect::{name_text};
 
 // What a site's root names.
 pub const SITE_TYPE: u8 = 0;
@@ -318,6 +319,70 @@ fn walk_item(inout s: Sites, in a: Ast, kind: u8, node: u32) {
     }
 }
 
+// The generic parameters a trait bound's owner declares (Rust's
+// `generic_scopes`): a function `f`, a method `Type::m` (the impl's then the
+// method's) or a type `Type`. The last declaration of the name wins.
+fn owner_scope(in a: Ast, owner: u32) -> ChunkSeq[u32] {
+    let mut names = ChunkSeq::new[u32]();
+    if owner == none() {
+        return names;
+    }
+    let text = name_text(in a, owner);
+    for i in 0..a.m_items.len() {
+        let item = item_at(in a, widen_u64(a.m_items.try_get(i).unwrap_or(none())));
+        let mut found = ChunkSeq::new[u32]();
+        let mut hit = false;
+        if item.kind == ITEM_FUNCTION {
+            let f = fn_node_at(in a, item.node);
+            if f.name != none() && name_text(in a, f.name).as_str() == text.as_str() {
+                push_generics(in a, f.generics, inout found);
+                hit = true;
+            }
+        } else if item.kind == ITEM_ADT {
+            let adt = adt_at(in a, item.node);
+            if adt.name != none() && name_text(in a, adt.name).as_str() == text.as_str() {
+                push_generics(in a, adt.generics, inout found);
+                hit = true;
+            }
+        } else if item.kind == ITEM_IMPL {
+            if let Option::Some(block) = a.impls.at(widen_u64(item.node)) {
+                let ty = type_at(in a, block.ty);
+                for m in 0..list_len(in a, block.methods) {
+                    let f = fn_node_at(in a, list_at(in a, block.methods, m));
+                    if ty.kind == TYPE_NAMED && ty.a != none() && f.name != none() {
+                        let mut full = ChunkSeq::new[u8]();
+                        full.extend(in name_text(in a, ty.a).as_str().as_bytes());
+                        full.extend(in "::".as_bytes());
+                        full.extend(in name_text(in a, f.name).as_str().as_bytes());
+                        if same_text(in full, text.as_str().as_bytes()) {
+                            found = ChunkSeq::new[u32]();
+                            push_generics(in a, block.generics, inout found);
+                            push_generics(in a, f.generics, inout found);
+                            hit = true;
+                        }
+                    }
+                }
+            }
+        }
+        if hit {
+            names = found;
+        }
+    }
+    names
+}
+
+fn same_text(in left: ChunkSeq[u8], in right: Slice[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    for i in 0..left.len() {
+        if left.try_get(i) != right.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
 // Every type site of `a`, in Rust's order, then the trait bounds' arguments.
 pub fn collect_sites(in a: Ast) -> Sites {
     let mut s = sites_new();
@@ -325,13 +390,13 @@ pub fn collect_sites(in a: Ast) -> Sites {
         let item = item_at(in a, widen_u64(a.m_items.try_get(i).unwrap_or(none())));
         walk_item(inout s, in a, item.kind, item.node);
     }
-    let empty = ChunkSeq::new[u32]();
-    open_scope(inout s, in empty);
     for i in 0..a.m_bounds.len() {
         if let Option::Some(bound) = a.bounds
             .at(widen_u64(a.m_bounds.try_get(i).unwrap_or(none())))
         {
             if let Option::Some(r) = a.trait_refs.at(widen_u64(bound.trait_ref)) {
+                let names = owner_scope(in a, bound.owner);
+                open_scope(inout s, in names);
                 add_types(inout s, in a, r.args, r.start, r.end);
             }
         }
