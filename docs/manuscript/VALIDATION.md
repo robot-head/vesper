@@ -1,5 +1,15 @@
 # Manuscript publication checks
 
+## Chapter 1 nonlocal reads and graph locals (#7802)
+
+**Owner review requested** for the matrix and records. The new `ArenaRemote` proofs open the emitted search and cache loops at their back edges. For a miss on a fresh single-predecessor path ending at a live binding, `use_remote` connects both loops to the public API and the generated fuel equations. It requires a declared variable, writable builder, idle resolver and room for cache writes and growth. The proof checks the nearest definition and excludes missing and already stamped predecessors. Deriving these hypotheses from the generated park control flow and resolving block parameters are still open.
+
+Lean 4.35.0 and native `vesper proof-audit` replayed 6,908 declarations for 21 roots. The first dependency check expected the simplifier to retain the proof of the sentinel literal equality. Inspection of the kernel terms identified the generated `invalid` constant instead. The manifest now checks that constant and the recursive worker bodies for search and cache insertion. All 105 required dependencies passed and the only axioms were `propext`, `Classical.choice` and `Quot.sound`. The focused replay and manuscript controls passed in 26.9s. Reproduce the integrated check with `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`.
+
+The graph binding audit checked 12 roots and 95 dependencies over 24,351 declarations. The optimized and unoptimized graph controls cover register and wide spill choices, aliasing, product drops and shadowing. Both forms of the new continuation extraction matched with the CLI from `c48878c35`. With its port builder, `cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- --test-threads=1 --nocapture` passed all 140 tests with none ignored in 827.87s.
+
+Before push, `vesper fmt` and `vesper fmt --check` passed. Stage 2 lint returned partial coverage with 302 diagnostics in `body.ves` (none in `graph_locals` or `spill`) and zero in `solve.ves`. The automation policy, Bazel package query, scoped Clippy, handwritten Rust formatting, Logos fixtures, manuscript test, Typst and qpdf passed. The 382-page draft is pending publication verification.
+
 ## Chapter 1 park return and byte-buffer copyback (#7802)
 
 **Owner review requested** for the matrix, status and validation changes. With the import, input binding, target and capacity hypotheses in `buffer_copyback`, Lean checks the opened request, join allocation and reverse copy against their generated fuel equations. The proof tracks the original buffer, staging and returned value identifiers and the requested remaining capacity. The caller check rejects swapped copy operands and replacing the fresh join with the returned join. Scalar writeback, execution and scheduler handoff remain open.
