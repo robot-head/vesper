@@ -5,6 +5,10 @@
 //! Calls must still cross an appropriately authorized, unsafe foreign boundary.
 mod assume;
 mod clayout;
+// The decoder serves the Vesper parser (`@vesper/vsys`), which is checked
+// against the Rust parser by the differential tests until it is the default.
+#[cfg(test)]
+mod decode;
 mod foreign;
 mod parser;
 pub use parser::CALLEE;
