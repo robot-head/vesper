@@ -184,3 +184,20 @@ fn a_refined_local_inside_a_ghost_block_still_owes_its_predicate() {
     );
     assert!(!vesper("check", &source).status.success());
 }
+
+#[test]
+fn a_refined_ghost_binding_of_a_runtime_call_is_not_proved_away() {
+    let source = "ghost struct Mark {}
+struct Stats { n: u64 }
+fn stage(inout stats: Stats) -> ghost Mark {
+    stats.n = wrapping_add(stats.n, 1);
+    ghost Mark {}
+}
+fn main() -> u64 {
+    let mut s = Stats { n: 1 };
+    let ghost m: { v: Mark | true } = stage(inout s);
+    s.n
+}
+";
+    assert!(!vesper("check", source).status.success());
+}
