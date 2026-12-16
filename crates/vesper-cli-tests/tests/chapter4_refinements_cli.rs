@@ -477,7 +477,7 @@ fn field_refinements_are_proved_where_a_struct_is_built() {
     ));
     accept(&format!(
         "{CELL} fn mk(n: u8) -> Cell where n > 0, n < 10 {{ Cell {{ a: n, b: 0 }} }}
-        fn main() -> u8 {{ mk(4).b }}"
+        fn main() -> u8 {{ let c = mk(4); c.b }}"
     ));
 }
 
