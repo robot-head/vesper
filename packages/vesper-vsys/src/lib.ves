@@ -3,7 +3,8 @@
 use self::lexer::{
     Lexed, Tok, VsysError, VsysLimits, default_limits, err_duplicate, err_limit, err_link,
     err_syntax, err_target, err_type, err_unsupported, fail_vsys, fail_vsys_with, is_c_identifier,
-    lex_with, tok_arrow, tok_ellipsis, tok_eof, tok_num, tok_punct, tok_text, tok_word, PUNCT_PIPE,
+    is_predicate_punct, lex_with, tok_arrow, tok_ellipsis, tok_eof, tok_num, tok_punct, tok_text,
+    tok_word, PUNCT_PIPE,
     PUNCT_BANG, PUNCT_LESS, PUNCT_GREATER, PUNCT_AMPERSAND, SCALAR_I16, SCALAR_I32, SCALAR_I64,
     SCALAR_I8, SCALAR_U16, SCALAR_U32, SCALAR_U64, SCALAR_U8, SCALAR_USIZE
 };
@@ -12,7 +13,8 @@ use self::wire::{
     wt_pad, wt_struct
 };
 use self::messages::{
-    E_ARTIFACT, E_ARTIFACT_DIGEST, E_BYTE_ARRAY_LENGTH, E_CALLBACK_CSTR, E_CALLBACK_CWSTR,
+    E_UNSUPPORTED_TOKEN, E_ARTIFACT, E_ARTIFACT_DIGEST, E_BYTE_ARRAY_LENGTH, E_CALLBACK_CSTR,
+    E_CALLBACK_CWSTR,
     E_CALLBACK_HANDLE_ACCESS, E_CALLBACK_SLICE, E_CALLBACK_TAKES_FUNCTION, E_CALLBACK_VARIADIC,
     E_CALLEE_NAME, E_CAPTURING_POINTER, E_CFG_ARCH, E_CFG_DUPLICATE, E_CFG_KEY, E_CFG_OS,
     E_CONSTANT_COLLIDES, E_CONSTANT_DECLARATION_BUDGET, E_CONSTANT_DECLARATION_DUPLICATE,
@@ -2322,7 +2324,96 @@ pub fn parse_library_with(
     inout statically: bool
 ) -> ChunkSeq[u8] eff [Fail[VsysError]] {
     let mut wires = empty_wire_declarations();
-    parse_library_impl(in source, in limits, inout names, inout statically, false, inout wires)
+    handle Fail[VsysError] in {
+        parse_library_impl(in source, in limits, inout names, inout statically, false, inout wires)
+    } with {
+        return v => v,
+        raise(err, _) => refuse_refined(in source, limits, err)
+    }
+}
+
+// Rust's lexer refuses the punctuation of a refinement predicate (`|`, `!`, `<`, `>`, `&`)
+// wherever it stands, before anything is parsed, and its parser refuses the `{` that opens a
+// refined scalar (`ForeignVal[{ v: u64 | .. }]`) where it wants a type name. This parser reads
+// both only inside a refined scalar, so a source it refuses is refused as Rust does when it
+// holds one: an unsupported token at the first predicate punctuation, else (when the refusal
+// comes at or after the `{`) an expected identifier at the first refined `{`.
+fn refuse_refined(
+    in source: Slice[u8],
+    limits: VsysLimits,
+    err: VsysError
+) -> ChunkSeq[u8] eff [Fail[VsysError]] {
+    if err.code == E_UNSUPPORTED_TOKEN {
+        return fail_vsys_with(
+            err.kind, err.start, err.end, err.code, err.a0, err.a1, err.b0, err.b1, err.c0, err.c1
+        );
+    }
+    let (punct_start, punct_end, brace_start, brace_end) = refined_spans(in source, limits);
+    if punct_start != punct_end {
+        return fail_vsys(err_unsupported(), punct_start, punct_end, E_UNSUPPORTED_TOKEN);
+    }
+    if brace_start != brace_end && err.start >= brace_start {
+        return fail_vsys(err_syntax(), brace_start, brace_end, E_EXPECT_IDENTIFIER);
+    }
+    fail_vsys_with(
+        err.kind, err.start, err.end, err.code, err.a0, err.a1, err.b0, err.b1, err.c0, err.c1
+    )
+}
+
+const MAX_PUNCT_BYTE: u64 = 255;
+const PUNCT_OPEN_BRACE: u8 = 123;
+const PUNCT_OPEN_BRACKET: u8 = 91;
+
+fn cur_at(in toks: ChunkSeq[Tok], index: u64) -> Tok {
+    match toks.try_get(index) {
+        Option::Some(tok) => tok,
+        Option::None => Tok {
+            kind: tok_eof(),
+            text_start: 0,
+            text_end: 0,
+            num: 0,
+            span_start: 0,
+            span_end: 0,
+        },
+    }
+}
+
+// The spans of the first predicate punctuation token of `source` and of the first `{` that
+// follows a `[`; each is empty when absent, and both are when the source does not lex.
+fn refined_spans(in source: Slice[u8], limits: VsysLimits) -> (u64, u64, u64, u64) {
+    handle Fail[VsysError] in {
+        let lexed = lex_with(in source, limits);
+        let count = lexed.toks.len();
+        let mut punct_start: u64 = 0;
+        let mut punct_end: u64 = 0;
+        let mut brace_start: u64 = 0;
+        let mut brace_end: u64 = 0;
+        let mut after_bracket = false;
+        let mut index: u64 = 0;
+        loop {
+            if index >= count {
+                break;
+            }
+            let tok = cur_at(in lexed.toks, index);
+            let is_punct = tok.kind == tok_punct() && tok.text_start <= MAX_PUNCT_BYTE;
+            if is_punct && punct_start == punct_end
+                && is_predicate_punct(wrapping_u8(tok.text_start)) {
+                punct_start = tok.span_start;
+                punct_end = tok.span_end;
+            }
+            if is_punct && after_bracket && brace_start == brace_end
+                && tok.text_start == widen_u64(PUNCT_OPEN_BRACE) {
+                brace_start = tok.span_start;
+                brace_end = tok.span_end;
+            }
+            after_bracket = is_punct && tok.text_start == widen_u64(PUNCT_OPEN_BRACKET);
+            index = wrapping_add(index, 1);
+        }
+        (punct_start, punct_end, brace_start, brace_end)
+    } with {
+        return v => v,
+        raise(_lexer, _) => (0, 0, 0, 0)
+    }
 }
 
 fn parse_library_impl(
