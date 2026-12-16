@@ -106,6 +106,11 @@ struct Graph {
     // The operands of each `wrapping_add` a term used, as nodes and offsets.
     guard_nodes: ChunkSeq[u64],
     guard_offs: ChunkSeq[u64],
+    // The pairs of terms a fact says differ (`a != b`).
+    ne_left_nodes: ChunkSeq[u64],
+    ne_left_offs: ChunkSeq[u64],
+    ne_right_nodes: ChunkSeq[u64],
+    ne_right_offs: ChunkSeq[u64],
 }
 
 fn bad() -> Lin {
@@ -138,7 +143,11 @@ fn graph_new() -> Graph {
         weight: ChunkSeq::new[u64](),
         calls: ChunkSeq::new[u32](),
         guard_nodes: ChunkSeq::new[u64](),
-        guard_offs: ChunkSeq::new[u64]()
+        guard_offs: ChunkSeq::new[u64](),
+        ne_left_nodes: ChunkSeq::new[u64](),
+        ne_left_offs: ChunkSeq::new[u64](),
+        ne_right_nodes: ChunkSeq::new[u64](),
+        ne_right_offs: ChunkSeq::new[u64]()
     }
 }
 
@@ -488,7 +497,7 @@ fn add_condition(inout g: Graph, in ck: Ck, e: u32, truth: bool, depth: u64) {
         return;
     }
     let op = if truth { ex.y } else { negated(ex.y) };
-    if op < B_EQ || op > B_GE || op == B_NE {
+    if op < B_EQ || op > B_GE {
         return;
     }
     let l = parse(inout g, in ck, ex.x, wrapping_add(depth, 1), false, false);
@@ -497,7 +506,14 @@ fn add_condition(inout g: Graph, in ck: Ck, e: u32, truth: bool, depth: u64) {
         return;
     }
     let below = wrapping_sub(BIAS, 1);
-    if op == B_LT {
+    if op == B_NE {
+        if g.ne_left_nodes.len() < MAX_EDGES {
+            g.ne_left_nodes.push(l.node);
+            g.ne_left_offs.push(l.off);
+            g.ne_right_nodes.push(r.node);
+            g.ne_right_offs.push(r.off);
+        }
+    } else if op == B_LT {
         le_edge(inout g, l, r, below);
     } else if op == B_LE {
         le_edge(inout g, l, r, BIAS);
@@ -664,6 +680,33 @@ fn foreign_call(in g: Graph, in ck: Ck, call: Ex) -> bool {
     false
 }
 
+// A `wrapping_add` term is its sum only if its operand cannot be near the top
+// of the range: the operand is at most a valid bound (an anchor).
+fn guards_hold(in g: Graph, in anchor_nodes: ChunkSeq[u64], in anchor_offs: ChunkSeq[u64]) -> bool {
+    for i in 0..g.guard_nodes.len() {
+        let operand = Lin {
+            ok: true,
+            node: u64_at(in g.guard_nodes, i),
+            off: u64_at(in g.guard_offs, i)
+        };
+        let mut anchored = false;
+        for j in 0..anchor_nodes.len() {
+            let anchor = Lin {
+                ok: true,
+                node: u64_at(in anchor_nodes, j),
+                off: u64_at(in anchor_offs, j)
+            };
+            if proves_le(in g, operand, anchor) {
+                anchored = true;
+            }
+        }
+        if !anchored {
+            return false;
+        }
+    }
+    true
+}
+
 // Whether the views `[a_lo, a_hi)` and `[b_lo, b_hi)` lent by `call` are
 // disjoint: `a_hi <= b_lo` or `b_hi <= a_lo`, each bound an expression id.
 pub fn disjoint_intervals(in ck: Ck, call: Ex, a_lo: u32, a_hi: u32, b_lo: u32, b_hi: u32) -> bool {
@@ -700,28 +743,60 @@ pub fn disjoint_intervals(in ck: Ck, call: Ex, a_lo: u32, a_hi: u32, b_lo: u32, 
     le_edge(inout g, alo, ahi, BIAS);
     le_edge(inout g, blo, bhi, BIAS);
     collect(inout g, in ck, call);
-    // A `wrapping_add` term is its sum only if its operand cannot be near
-    // the top of the range: the operand is at most a valid bound.
-    for i in 0..g.guard_nodes.len() {
-        let operand = Lin {
-            ok: true,
-            node: u64_at(in g.guard_nodes, i),
-            off: u64_at(in g.guard_offs, i)
-        };
-        let mut anchored = false;
-        for j in 0..anchor_nodes.len() {
-            let anchor = Lin {
-                ok: true,
-                node: u64_at(in anchor_nodes, j),
-                off: u64_at(in anchor_offs, j)
-            };
-            if proves_le(in g, operand, anchor) {
-                anchored = true;
-            }
-        }
-        if !anchored {
-            return false;
-        }
+    if !guards_hold(in g, in anchor_nodes, in anchor_offs) {
+        return false;
     }
     proves_le(in g, ahi, blo) || proves_le(in g, bhi, alo)
+}
+
+// Whether the facts say `a != b`: some `l != r` fact with the same
+// difference `a - b = l - r`, in either order.
+fn known_different(in g: Graph, a: Lin, b: Lin) -> bool {
+    for i in 0..g.ne_left_nodes.len() {
+        let ln = u64_at(in g.ne_left_nodes, i);
+        let lo = u64_at(in g.ne_left_offs, i);
+        let rn = u64_at(in g.ne_right_nodes, i);
+        let ro = u64_at(in g.ne_right_offs, i);
+        if a.node == ln && b.node == rn && wrapping_add(a.off, ro) == wrapping_add(b.off, lo) {
+            return true;
+        }
+        if a.node == rn && b.node == ln && wrapping_add(a.off, lo) == wrapping_add(b.off, ro) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the element indices `a` and `b` of one sequence lent by `call`
+// differ for every value: `a + 1 <= b`, `b + 1 <= a` or a fact `a != b`.
+// Each index is checked against the length before the call lends anything, so
+// a `wrapping_add` index is trusted only when its operand is the other index
+// or a literal's anchor.
+pub fn distinct_indices(in ck: Ck, call: Ex, a: u32, b: u32) -> bool {
+    let mut g = graph_new();
+    let mut anchor_nodes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut anchor_offs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let left = parse(inout g, in ck, a, 0, true, true);
+    if g.guard_nodes.len() == 0 && left.ok {
+        anchor_nodes.push(left.node);
+        anchor_offs.push(left.off);
+    }
+    let kept = g.guard_nodes.len();
+    let right = parse(inout g, in ck, b, 0, true, true);
+    if g.guard_nodes.len() == kept && right.ok {
+        anchor_nodes.push(right.node);
+        anchor_offs.push(right.off);
+    }
+    if !left.ok || !right.ok || foreign_call(in g, in ck, call) {
+        return false;
+    }
+    collect(inout g, in ck, call);
+    if !guards_hold(in g, in anchor_nodes, in anchor_offs) {
+        return false;
+    }
+    let next_left = shifted(left, wrapping_add(BIAS, 1), false);
+    let next_right = shifted(right, wrapping_add(BIAS, 1), false);
+    proves_le(in g, next_left, right)
+        || proves_le(in g, next_right, left)
+        || known_different(in g, left, right)
 }
