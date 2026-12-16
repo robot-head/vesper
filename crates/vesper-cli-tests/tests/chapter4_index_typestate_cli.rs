@@ -266,3 +266,39 @@ fn main() -> u64 { 0 }
 ",
     );
 }
+
+#[test]
+fn generic_index_arguments_are_read_off_the_states() {
+    let inferred = format!(
+        "{PRELUDE}fn twice[@slot: u32, @n: u32](inout s: Stats[@slot, @n] ~> Stats[@slot, @(n + 2)]) {{
+    bump(inout s);
+    bump(inout s);
+}}
+fn at_three(inout s: Stats[@7, @3]) {{ s.pkts = s.pkts +% 10; }}
+fn main() -> u64 {{
+    let mut s: Stats[@7, @0] = Stats {{ pkts: 0 }};
+    twice(inout s);
+    bump(inout s);
+    at_three(inout s);
+    s.pkts
+}}
+"
+    );
+    accept(&inferred);
+    runs_to(&inferred, "13");
+    // One more bump leaves state 4.
+    reject(&inferred.replace(
+        "    at_three(inout s);\n    s.pkts",
+        "    at_three(inout s);\n    bump(inout s);\n    at_three(inout s);\n    s.pkts",
+    ));
+}
+
+#[test]
+fn explicit_arguments_may_be_sums() {
+    accept(&program(
+        "    bump[@7, @(0 + 0)](inout s);
+    bump[@7, @(0 + 1)](inout s);
+    at_two(inout s);",
+    ));
+    reject(&program("    bump[@7, @(0 + 1)](inout s);"));
+}

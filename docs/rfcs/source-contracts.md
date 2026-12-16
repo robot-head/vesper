@@ -240,11 +240,14 @@ index (`7`, `n + 1`):
 
 - a parameter starts in its declared (pre) state, a `let` in the state its
   annotation writes (`let mut s: Stats[@7, @0] = ..`);
-- a call to a function of the module passes the local whole and gives every
-  generic of the callee an explicit argument (`bump[@7, @0](inout s)`, a
-  literal or a binder of the caller). The parameter's pre state, with the
-  arguments substituted, must equal the local's state, or the argument is
-  E1597; a `~>` parameter then replaces the state by its post state;
+- a call to a function of the module passes the local whole. Its generic
+  arguments are written (`bump[@7, @0](inout s)`; each a sum of numbers and
+  names, such as `@(n + 1)`) or, when every generic of the callee is an index
+  binder, read off the states: a binder that stands alone in a pre type takes
+  the term of that index (`bump(inout s)`), and one that stays unbound
+  declines. The parameter's pre state, with the arguments substituted, must
+  equal the local's state, or the argument is E1597; a `~>` parameter then
+  replaces the state by its post state;
 - terms are sums of names and constants, compared as bags (`n + 1` equals
   `1 + n`).
 
@@ -255,9 +258,14 @@ anywhere the walk does not account for (a branch, a loop, a closure, a method
 receiver, a bare use, a return), a stateful type written anywhere but a
 parameter or a `let` annotation, or an argument that is not a term the walk can
 add, leaves the module undecided and it declines as it did before. Once the
-walk accepts, every index argument of those types becomes `@0` and each `~>`
-becomes its pre type, so the ordinary index and mode gates, `run`, `emit` and
+walk accepts, every index argument of those types becomes `@0`, each `~>`
+becomes its pre type and each such call's generic arguments become `@0`
+(written or not), so the ordinary index and mode gates, `run`, `emit` and
 `build` see plain types.
+
+Methods (`s.record()`) are not followed: index generics on a method are not
+supported by the checker at all today, with or without `~>` (the binders are
+owned by `Type::method`, which the gates do not look up).
 
 ## Sharing boundaries and atomic cells (#8148)
 
