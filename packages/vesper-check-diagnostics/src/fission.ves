@@ -244,7 +244,53 @@ fn reaper(in a: Ast, owner: u32) -> u32 {
     let mut s = String::new();
     s.push_str(in REAPER);
     s.push_str(in name_text(in a, owner).as_str());
-    symbol(in a, in s.as_str())
+    let found = symbol(in a, in s.as_str());
+    if found != none() {
+        return found;
+    }
+    module_reaper(in a, owner)
+}
+
+// The reaper of a type declared in a package module: both names carry the
+// module's mangled prefix, so it is found by its receiver instead, as the
+// `$reap$` function whose first parameter has type `owner`.
+fn module_reaper(in a: Ast, owner: u32) -> u32 {
+    for i in 0..a.fns.len() {
+        if let Option::Some(g) = a.fns.at(i) {
+            if list_len(in a, g.params) == 0
+                || type_name(in a, param(in a, g.params, 0).ty) != owner
+            {
+                continue;
+            }
+            if names_reaper(in a, g.name) {
+                return g.name;
+            }
+        }
+    }
+    none()
+}
+
+// Whether the name `sym` contains the reaper marker `$reap$`.
+fn names_reaper(in a: Ast, sym: u32) -> bool {
+    let text = name_text(in a, sym);
+    let name = text.as_bytes();
+    let mark = REAPER.as_bytes();
+    if name.len() < mark.len() {
+        return false;
+    }
+    for start in 0..(name.len() -% mark.len()) +% 1 {
+        let mut same = true;
+        for k in 0..mark.len() {
+            if name.try_get(start +% k) != mark.try_get(k) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
 }
 
 fn linear_struct(in a: Ast, owner: u32) -> bool {
@@ -1793,6 +1839,23 @@ fn handles_fail(in a: Ast, h: ExprNode) -> bool {
     false
 }
 
+// Whether a `?` in the body of `h` performs `Fail` or leaves a closure
+// instead of returning `Err` from the function: `h` handles `Fail`, or it
+// sits inside a closure or another handled block that does.
+fn fail_in_scope(in a: Ast, h: ExprNode) -> bool {
+    if handles_fail(in a, h) {
+        return true;
+    }
+    for i in 0..a.exprs.len() {
+        let x = expr_at(in a, n32(i));
+        let around = x.start <= h.start && h.end <= x.end && (x.start != h.start || x.end != h.end);
+        if around && (x.kind == EX_CLOSURE || (x.kind == EX_HANDLE && handles_fail(in a, x))) {
+            return true;
+        }
+    }
+    false
+}
+
 fn catches_raise(in a: Ast, h: ExprNode, op: ClauseNode) -> bool {
     if let Option::Some(e) = a.effect_nodes.at(widen_u64(h.a)) {
         let mut selected = String::new();
@@ -2349,12 +2412,12 @@ fn lower_segment_with_buffers(
             p.live.truncate(floor);
             return;
         }
-        // [T-Let-Fission] inside a lowered handler body: a `?` that the
-        // handler does not catch returns `Err` from `f` past it, so it reaps
+        // [T-Let-Fission] inside a lowered handler body: a `?` that no
+        // enclosing handler catches returns `Err` from `f` past it, so it reaps
         // the live tickets as `early_reap` does. The statements after it are
         // lowered into its `Ok` arm, so a later operation still cuts there.
         // A body with no later cut stays a handler, where `?` is left alone.
-        if x.kind == EX_TRY && !handles_fail(in a, h) && p.live.len() > floor {
+        if x.kind == EX_TRY && p.live.len() > floor && !fail_in_scope(in a, h) {
             let resumed = start != 0;
             if resumed || later_operation(in a, h, op, body, index +% 1) {
                 visit_stmt(in a, inout p, f, stmt);
