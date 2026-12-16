@@ -107,7 +107,9 @@ fn check_package(file: &str) -> (bool, String) {
             "[package]\nname = \"@probe/contend-strip\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\
              capability_ceiling = [\"Fail\", \"Alloc\"]\n\n[dependencies]\n\
              \"@vesper-std/core\" = {{ version = \"^0.1\", path = \"{}\" }}\n",
-            root.join("packages/vesper-std/core").display()
+            root.join("packages/vesper-std/core")
+                .to_string_lossy()
+                .replace('\\', "/")
         ),
     )
     .unwrap();
