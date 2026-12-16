@@ -201,3 +201,18 @@ fn main() -> u64 {
 ";
     assert!(!vesper("check", source).status.success());
 }
+
+#[test]
+fn a_ghost_result_cannot_be_observed_by_runtime_code() {
+    let source = "struct Stats { n: u64 }
+fn next(inout stats: Stats) -> ghost u64 {
+    stats.n = wrapping_add(stats.n, 1);
+    stats.n
+}
+fn main() -> bool {
+    let mut s = Stats { n: 1 };
+    next(inout s) == next(inout s)
+}
+";
+    assert!(!vesper("check", source).status.success());
+}
