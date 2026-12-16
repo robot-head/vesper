@@ -12,7 +12,7 @@ use std::{fs, path::PathBuf};
 const FIXTURE_DIR: &str = "tests/accept/contend_strip";
 
 /// The number of programs in it. A lost file fails the count.
-const FIXTURE_COUNT: usize = 4;
+const FIXTURE_COUNT: usize = 7;
 
 fn fixtures() -> Vec<PathBuf> {
     let dir = support::repo_root().join(FIXTURE_DIR);
