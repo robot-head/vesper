@@ -648,3 +648,20 @@ fn only_functions_that_can_write_a_refined_field_are_stepped() {
         fn main() -> u64 {{ 1 }}"
     ));
 }
+
+#[test]
+fn the_reserved_check_cannot_be_forged_or_skipped() {
+    // A string literal interns its text into the same table as a name, so the
+    // text of the erasure mark proves nothing.
+    declines(
+        "copy struct NonZeroU64 { value: u64 }
+        fn mark() -> Str { \"$contracts_erased\" }
+        fn main() -> u64 { 1 }",
+    );
+    // A generic struct's literal is stepped (and declined, as the prover does
+    // not model generics) rather than erased unproved.
+    declines(
+        "copy struct Boxed[T: copy] { value: { v: u64 | v != 0 }, other: T }
+        fn main() -> u64 { let b: Boxed[u64] = Boxed { value: 0, other: 1 }; b.other }",
+    );
+}
