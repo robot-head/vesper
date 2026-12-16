@@ -70,7 +70,14 @@ struct Expander {
     collide: ChunkSeq[u8],
     fallback: bool,
     // The unfolded node count of each type node (0 until measured), capped.
-    size: ChunkSeq[u64]
+    size: ChunkSeq[u64],
+    // The arguments an alias use inside the body of alias `orphan_owner[i]`
+    // consumed: the expansion can leave them in the arena unreachable.
+    orphan_root: ChunkSeq[u32],
+    orphan_owner: ChunkSeq[u64],
+    // The alias whose body is being expanded (NO_TOP outside one): `top`
+    // names the span of a fault, which a nested alias's body shares.
+    body: u64
 }
 
 // An E0221 row: its message, its span, and the alias declaration it points at.
@@ -223,7 +230,10 @@ fn resolve_alias(inout a: Ast, inout x: Expander, k: u64, depth: u64) -> u32 {
     if status == ALIAS_NEW {
         let _ = x.state.try_set(k, ALIAS_ACTIVE);
         let bound = param_names(in a, alias);
+        let outer = x.body;
+        x.body = k;
         expand(inout a, inout x, alias.ty, in bound, depth);
+        x.body = outer;
         let _ = x.state.try_set(k, ALIAS_DONE);
     }
     alias.ty
@@ -308,6 +318,10 @@ fn apply_alias(inout a: Ast, inout x: Expander, t: u32, node: TypeNode, k: u64, 
     let mut values = ChunkSeq::new[u32]();
     for i in 0..list_len(in a, node.b) {
         values.push(list_at(in a, node.b, i));
+        if x.body != NO_TOP {
+            x.orphan_root.push(list_at(in a, node.b, i));
+            x.orphan_owner.push(x.body);
+        }
     }
     let target = if names.is_empty() {
         root
@@ -372,8 +386,32 @@ fn unfolded_size(in a: Ast, inout x: Expander, t: u32, depth: u64) -> u64 {
             );
         }
         total = min_u64(cap, total +% unfolded_size(in a, inout x, node.b, next));
+        total = min_u64(cap, total +% effects_size(in a, inout x, node.c, next));
+    } else if node.kind == TYPE_ROW {
+        total = min_u64(cap, total +% effects_size(in a, inout x, node.a, next));
     }
     let _ = x.size.try_set(widen_u64(t), total);
+    total
+}
+
+// The unfolded size of the arguments of the effect instances of `effects`.
+fn effects_size(in a: Ast, inout x: Expander, effects: u32, depth: u64) -> u64 {
+    let cap = MAX_WORK +% 1;
+    let node = a.effects
+        .get_or(idx_from_raw[EffectsNode](effects), EffectsNode { instances: 0, tail: none() });
+    let mut total: u64 = 0;
+    for i in 0..list_len(in a, node.instances) {
+        let effect = a.effect_nodes.get_or(
+            idx_from_raw[EffectNode](list_at(in a, node.instances, i)),
+            EffectNode { label: none(), name: none(), args: 0 }
+        );
+        for j in 0..list_len(in a, effect.args) {
+            total = min_u64(
+                cap,
+                total +% unfolded_size(in a, inout x, list_at(in a, effect.args, j), depth)
+            );
+        }
+    }
     total
 }
 
@@ -987,7 +1025,10 @@ pub fn expand_type_aliases(in a: Ast) -> AliasExpansion {
         site_end: 0,
         collide: ChunkSeq::new[u8](),
         fallback: false,
-        size: ChunkSeq::new[u64]()
+        size: ChunkSeq::new[u64](),
+        orphan_root: ChunkSeq::new[u32](),
+        orphan_owner: ChunkSeq::new[u64](),
+        body: NO_TOP
     };
     for _ in 0..a.names.len() {
         x.collide.push(0);
@@ -1061,6 +1102,14 @@ pub fn expand_type_aliases(in a: Ast) -> AliasExpansion {
         }
         if !names.is_empty() {
             let _ = blank_parameters(inout copy, in names, inout seen, alias.ty, 0);
+            // The arguments of the uses inside this body: the use may have
+            // replaced its node and left them unreachable from `alias.ty`.
+            for i in 0..x.orphan_root.len() {
+                if x.orphan_owner.try_get(i).unwrap_or(NO_TOP) == k {
+                    let root = x.orphan_root.try_get(i).unwrap_or(none());
+                    let _ = blank_parameters(inout copy, in names, inout seen, root, 0);
+                }
+            }
         }
     }
     for i in 0..x.collide.len() {
