@@ -3022,7 +3022,7 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
             walk_parameter(inout c, inout lc, in a, value, add(param_start, i));
         } else if !value_call
             || j >= c.types.arity(value_type)
-            || !walk_lent_closure(in c, inout lc, in a, value, pass, c.types.arg(value_type, j))
+            || !walk_lent_closure(inout c, inout lc, in a, value, pass, c.types.arg(value_type, j))
         {
             walk_arg(inout c, inout lc, in a, value, pass);
             if !lc.dead
@@ -3801,7 +3801,7 @@ fn intrinsic_writes_receiver(inout c: Ctx, in a: Ast, call: Ex, callee: Ex) -> b
 
 // A literal passed directly to an `in` non-copy function parameter borrows
 // its lexical captures for the whole call, including argument evaluation.
-fn walk_lent_closure(in c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8, ty: u32) -> bool {
+fn walk_lent_closure(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8, ty: u32) -> bool {
     let closure = a.ex(id);
     if lc.dead
         || closure.kind != X_CLOSURE
@@ -3816,7 +3816,7 @@ fn walk_lent_closure(in c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8, ty: 
         return false;
     }
     let root = ChunkSeq::new[LoanStep]();
-    let written = lent_written_names(in c, in a, closure);
+    let written = lent_written_names(inout c, in lc, in a, closure);
     for i in 0..names.len() {
         let name = u32_at(in names, i);
         let index = find(in lc, name);
@@ -3859,10 +3859,71 @@ fn lent_written_root(in a: Ast, id: u64) -> u32 {
     }
 }
 
+// The roots call `node` of a lent closure body writes: arguments of declared
+// `inout` parameters, the receiver of an `inout` method or of a mutating
+// sequence builtin, and arguments a function value takes `inout`.
+fn lent_call_written(inout c: Ctx, in lc: Lc, in a: Ast, node: Ex, inout r#out: ChunkSeq[u32]) {
+    let callee = a.ex(node.a);
+    let mut receiver = NONE64;
+    let mut name = NONE32;
+    if callee.kind == X_NAME && find(in lc, n32(callee.a)) == NONE64 {
+        name = n32(callee.a);
+    } else if callee.kind == X_FIELD {
+        name = inherent_function_name(in c, in a, callee);
+        if name != NONE32 {
+            receiver = callee.a;
+        } else if intrinsic_writes_receiver(inout c, in a, node, callee) {
+            push_lent_root(inout r#out, lent_written_root(in a, callee.a));
+        }
+    }
+    let range = if name == NONE32 {
+        NONE64
+    } else {
+        callee_params(in c, in a, name)
+    };
+    if range == NONE64 {
+        let callee_ty = c.world.expr_type(callee.s0, callee.s1);
+        if name == NONE32 && callee_ty != NONE32 && c.types.kind(callee_ty) == TyKind::Fn {
+            for j in 0..min_u64(node.n, c.types.arity(callee_ty)) {
+                if c.types.param_pass(callee_ty, j) == TyPass::Inout {
+                    push_lent_root(inout r#out, lent_call_argument(in a, node, j));
+                }
+            }
+        }
+        return;
+    }
+    let param_start = wrapping_shr_u64(range, HALF_WORD_BITS);
+    let param_count = range & HALF_WORD_MASK;
+    let mut i: u64 = 0;
+    if receiver != NONE64 {
+        if param_count != 0 && a.param(param_start).pass == TyPass::Inout {
+            push_lent_root(inout r#out, lent_written_root(in a, receiver));
+        }
+        i = 1;
+    }
+    for j in 0..node.n {
+        if i < param_count && a.param(add(param_start, i)).pass == TyPass::Inout {
+            push_lent_root(inout r#out, lent_call_argument(in a, node, j));
+        }
+        i = inc(i);
+    }
+}
+
+fn push_lent_root(inout r#out: ChunkSeq[u32], root: u32) {
+    if root != NONE32 {
+        r#out.push(root);
+    }
+}
+
+// The root name of argument `j` of call `node`.
+fn lent_call_argument(in a: Ast, node: Ex, j: u64) -> u32 {
+    lent_written_root(in a, a.x(inc(add(node.b, wrapping_mul(j, PAIR_WORDS)))))
+}
+
 // The names a lent closure literal writes in its body: assignment targets
-// and arguments of a declared function's `inout` parameters (the lowering's
-// `closure_written_names` also resolves receivers and function values).
-fn lent_written_names(in c: Ctx, in a: Ast, closure: Ex) -> ChunkSeq[u32] {
+// and the roots its calls write (`lent_call_written`, the same forms the
+// lowering's `closure_written_names` makes `inout` captures).
+fn lent_written_names(inout c: Ctx, in lc: Lc, in a: Ast, closure: Ex) -> ChunkSeq[u32] {
     let mut written = ChunkSeq::new[u32]();
     let nodes = match expression_nodes(in a, closure.c) {
         Option::Some(found) => found,
@@ -3871,32 +3932,9 @@ fn lent_written_names(in c: Ctx, in a: Ast, closure: Ex) -> ChunkSeq[u32] {
     for i in 0..nodes.len() {
         let node = a.ex(u64_at(in nodes, i));
         if node.kind == X_ASSIGN {
-            let root = lent_written_root(in a, node.b);
-            if root != NONE32 {
-                written.push(root);
-            }
+            push_lent_root(inout written, lent_written_root(in a, node.b));
         } else if node.kind == X_CALL {
-            let callee = a.ex(node.a);
-            if callee.kind != X_NAME {
-                continue;
-            }
-            let range = callee_params(in c, in a, n32(callee.a));
-            if range == NONE64 {
-                continue;
-            }
-            let param_start = wrapping_shr_u64(range, HALF_WORD_BITS);
-            let param_count = range & HALF_WORD_MASK;
-            for j in 0..min_u64(node.n, param_count) {
-                if a.param(add(param_start, j)).pass == TyPass::Inout {
-                    let root = lent_written_root(
-                        in a,
-                        a.x(inc(add(node.b, wrapping_mul(j, PAIR_WORDS))))
-                    );
-                    if root != NONE32 {
-                        written.push(root);
-                    }
-                }
-            }
+            lent_call_written(inout c, in lc, in a, node, inout written);
         }
     }
     written
@@ -3908,7 +3946,7 @@ fn walk_parameter(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, param: u64) {
     }
     let pm = a.param(param);
     if pm.proj_count == 0 {
-        if walk_lent_closure(in c, inout lc, in a, id, pm.pass, pm.ty) {
+        if walk_lent_closure(inout c, inout lc, in a, id, pm.pass, pm.ty) {
             return;
         }
         walk_arg(inout c, inout lc, in a, id, pm.pass);
