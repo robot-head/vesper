@@ -121,6 +121,8 @@ const NEGATIVE: u64 = 1;
 // then the value (a placeholder while it holds none).
 // The width of the placeholder payload of `None`: unlike a written literal, it fits any type.
 const ABSENT_PAYLOAD: u64 = 2;
+// The most field and index steps a place is followed through.
+const PLACE_DEPTH: u64 = 64;
 const OPTION_NAME: Str = "Option";
 const SOME_NAME: Str = "Some";
 const NONE_NAME: Str = "None";
@@ -4116,14 +4118,83 @@ fn module_refines_fields(in a: Ast) -> bool {
     false
 }
 
+// The labels of the struct fields that carry a predicate.
+fn refined_field_labels(in a: Ast) -> ChunkSeq[u32] {
+    let mut labels = ChunkSeq::new[u32]();
+    for i in 0..a.fields.len() {
+        if let Option::Some(f) = a.fields.at(i) {
+            if refined_type(in a, f.ty) {
+                labels.push(f.name);
+            }
+        }
+    }
+    labels
+}
+
+// Whether the place `id` runs through a field of one of `labels`.
+fn place_through(in a: Ast, id: u32, in labels: ChunkSeq[u32]) -> bool {
+    let mut at = id;
+    for _ in 0..PLACE_DEPTH {
+        let e = expr_at(in a, at);
+        if e.kind == EX_FIELD {
+            for i in 0..labels.len() {
+                if labels.try_get(i) == Option::Some(e.b) {
+                    return true;
+                }
+            }
+            at = e.a;
+        } else if e.kind == EX_INDEX {
+            at = e.a;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether `f` could change a refined field of a struct that already exists:
+// it assigns through one, or lends a place through one to a callee or as a
+// method receiver. Building a struct is `EX_STRUCT`, handled by the caller.
+fn writes_refined_field(in a: Ast, f: FnNode) -> bool {
+    let labels = refined_field_labels(in a);
+    if labels.len() == 0 {
+        return false;
+    }
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, wrapping_u32(i));
+        if !within(f, e.start, e.end) {
+            continue;
+        }
+        if e.kind == EX_ASSIGN && place_through(in a, e.b, in labels) {
+            return true;
+        }
+        if e.kind != EX_CALL {
+            continue;
+        }
+        let callee = expr_at(in a, e.a);
+        if callee.kind == EX_FIELD && place_through(in a, callee.a, in labels) {
+            return true;
+        }
+        for j in 0..list_len(in a, e.c) {
+            if let Option::Some(arg) = arg_at(in a, e, j) {
+                if arg.pass != TyPass::In && place_through(in a, arg.expr, in labels) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 // Rust verifies a function that has a contract of its own, calls one, or
 // binds a refined local. The others are not stepped at all.
 fn relevant(in a: Ast, f: FnNode, injected: bool) -> bool {
     // Erasure drops a refined field's predicate everywhere, so every function
     // that could build or change one is stepped (and declines what the prover
-    // cannot model, such as enum payloads). A builtin the checker injected
-    // names no program type, so it builds none.
-    if refined_signature(in a, f) || (!injected && module_refines_fields(in a)) {
+    // cannot model). A function that builds one names its struct literal; one
+    // that changes one writes through the field. A builtin the checker injected
+    // names no program type, so it does neither.
+    if refined_signature(in a, f) || (!injected && writes_refined_field(in a, f)) {
         return true;
     }
     for i in 0..a.exprs.len() {
@@ -4561,7 +4632,8 @@ pub fn prove_module(in a: Ast, builtin_from: u64, user_end: u64) -> Decision {
             other => return other,
         }
     }
-    if stepped == 0 {
+    // A refined field no function builds or writes has nothing to prove.
+    if stepped == 0 && !module_refines_fields(in a) {
         return Decision::ContractUnsupported;
     }
     Decision::ContractVerified

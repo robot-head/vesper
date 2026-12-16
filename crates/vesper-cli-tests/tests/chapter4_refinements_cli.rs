@@ -579,3 +579,38 @@ fn struct_literals_are_proved_inside_a_package() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// Code the prover does not model: it must not block a module that only
+/// declares a refined field.
+const UNMODELLED: &str = "fn busy(s: ChunkSeq[u64]) -> u64 {
+        let mut t: u64 = 0;
+        for i in 0..s.len() { t = t +% s.try_get(i).unwrap_or(0); }
+        t
+    }
+    struct Holder { a: Option[NonZeroU64], k: u64 }";
+
+#[test]
+fn only_functions_that_can_write_a_refined_field_are_stepped() {
+    accept(&format!("{NONZERO} {UNMODELLED} fn main() -> u64 {{ 1 }}"));
+    // A write through the field is declined wherever it hides.
+    for writer in [
+        "fn w(inout n: NonZeroU64) { n.value = 0; }",
+        "fn w(inout n: NonZeroU64) { n.value -%= 1; }",
+        "fn clear(inout x: u64) { x = 0; } fn w(inout n: NonZeroU64) { clear(inout n.value); }",
+        "impl NonZeroU64 { fn w(inout self) { self.value = 0; } }",
+    ] {
+        declines(&format!(
+            "{NONZERO} {UNMODELLED} {writer} fn main() -> u64 {{ 1 }}"
+        ));
+    }
+    // Replacing a whole value is not a write: it was built, and proved, elsewhere.
+    accept(&format!(
+        "{NONZERO} {UNMODELLED}
+        fn mk(x: u64) -> Option[NonZeroU64] {{
+            if x == 0 {{ return None; }}
+            Some(NonZeroU64 {{ value: x }})
+        }}
+        fn put(inout n: Option[NonZeroU64], x: u64) {{ n = mk(x); }}
+        fn main() -> u64 {{ 1 }}"
+    ));
+}
