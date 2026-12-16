@@ -111,6 +111,64 @@ fn library(name: &str, source: &str, declarations: &str, body: &str) -> Option<S
     Some(text)
 }
 
+/// A wildcard consumes no storage of its own. The native temporary
+/// cleanup must still run for ignored call results, including aggregates.
+/// A borrowed read of a named value must stay live until its last use.
+#[test]
+fn ignored_call_results_release_only_owned_temporaries() {
+    let source = r#"
+struct Leaf { bytes: ChunkSeq[u8] }
+
+fn allocate() -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.push(7);
+    bytes
+}
+
+fn build_leaf() -> Leaf { Leaf { bytes: allocate() } }
+
+pub fn drop_sequence() -> u64 {
+    let _ = allocate();
+    1
+}
+
+pub fn drop_product() -> u64 {
+    let _ = build_leaf();
+    2
+}
+
+fn measure(in bytes: ChunkSeq[u8]) -> u64 { bytes.len() }
+
+pub fn borrowed() -> u64 {
+    let bytes = allocate();
+    let _ = measure(in bytes);
+    bytes.len()
+}
+
+pub fn moved() -> u64 {
+    let bytes = allocate();
+    let _ = bytes;
+    1
+}
+"#;
+    let declarations = "uint64_t vesper_ignored_drop_sequence(void);
+        uint64_t vesper_ignored_drop_product(void);
+        uint64_t vesper_ignored_borrowed(void);
+        uint64_t vesper_ignored_moved(void);";
+    let body = r#"
+  int64_t start = live();
+  check(vesper_ignored_drop_sequence() == 1);
+  check(live() == start);
+  check(vesper_ignored_drop_product() == 2);
+  check(live() == start);
+  check(vesper_ignored_borrowed() == 1);
+  check(live() == start);
+  check(vesper_ignored_moved() == 1);
+  check(live() == start);
+"#;
+    library("ignored", source, declarations, body);
+}
+
 /// A nested enum must keep the containing product's drop slot, including
 /// the sibling sequence when the active variant is empty (#7955).
 #[test]
@@ -251,4 +309,32 @@ fn library_counts_and_frees_every_allocation() {
   check(live() == start);
 "#;
     library("handles", HANDLES, declarations, body);
+}
+
+/// Failed UTF-8 decoding releases the reserved output even after a valid
+/// prefix has already filled it (#8092). Valid output stays readable.
+#[test]
+fn utf8_decoder_releases_failed_output() {
+    let source = r#"
+pub fn decode(prefix: u64, last: u8) -> u64 {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(prefix, 65);
+    bytes.push(last);
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(text) => text.len(),
+        Option::None => 0,
+    }
+}
+"#;
+    let declarations = "uint64_t vesper_utf8_decode(uint64_t, uint64_t);";
+    let body = r#"
+  int64_t start = live();
+  check(vesper_utf8_decode(0, 0xff) == 0);
+  check(live() == start);
+  check(vesper_utf8_decode(4096, 0xf0) == 0);
+  check(live() == start);
+  check(vesper_utf8_decode(33, 65) == 34);
+  check(live() == start);
+"#;
+    library("utf8", source, declarations, body);
 }

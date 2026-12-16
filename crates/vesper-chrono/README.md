@@ -76,7 +76,7 @@ epoch for that fiber.
 Restoring a byte image starts a clean epoch. Dirty indices are separate
 from the checkpoint image and journal formats.
 
-On Linux x86-64, `RecordedActivation::start_vesper` and
+On Linux x86-64 and AArch64, `RecordedActivation::start_vesper` and
 `ActivationCheckpoint::restore_image_vesper` opt into the same Vesper
 watch as the tracked arena below. `ActivationCheckpoint::restore_vesper`
 also uses it when rebuilding from the journal. The registration is checked
@@ -91,7 +91,7 @@ are quiescent. If registration is denied or unsupported, stack collection
 returns an I/O error and activation checkpoints still work.
 `TrackedArena::new` uses `mprotect` faults on Linux and macOS and write
 watches on Windows. `TrackedArena::new_async_wp` requests the same
-asynchronous backend on Linux. The port-backed Linux x86-64 crate also
+asynchronous backend on Linux. On x86-64 and AArch64 the port also
 offers `TrackedArena::new_vesper_async_wp(len, shard_len)`. This opt-in
 constructor registers the arena with `@vesper/chrono-watch`. Vesper arms
 the mapping, scans for written pages, rearms it and releases the watch
@@ -99,7 +99,7 @@ before Rust unmaps the region. Rust owns the mapping and immutable page
 snapshots. All three constructors use the same epoch and replay API.
 `arena::probe_write_tracking` exercises the available mechanisms.
 
-To require both asynchronous paths on a Linux x86-64 machine, set
+To require both asynchronous paths on Linux x86-64 or AArch64, set
 `VESPER_REQUIRE_UFFD=1` and run
 `cargo test -p vesper-chrono --release --test tracked_arena vesper_async_watch`.
 The comparison includes stores that restore the original value, multiple
@@ -187,8 +187,8 @@ AUX head and copies directly into the caller's result. The Vesper wait
 loop observes only the named child with `waitid(WNOWAIT)`. On exit,
 it disables the event before the final snapshot. It closes the descriptor
 on setup errors and releases both mappings before closing a successful
-session. Rust owns the session guard, sysfs file reads, child launch,
-reaping and result allocation.
+session. Rust owns the session guard, child launch, reaping and result
+allocation.
 
 The differential suite uses real child processes with generated rings
 and file-backed mappings to cover data-only loss events, wraps, overruns,
@@ -200,7 +200,9 @@ to require nonempty AUX captures from both hosts. For Intel PT the test
 compares both decoders on each execution's bytes.
 
 On the Linux x86-64 validation host, no supported trace PMU was
-present. The kernel denied the synthetic perf event with errno 13.
+present. The kernel denied the synthetic perf event with errno 13
+at the original setting. With `perf_event_paranoid=1`, the synthetic
+event returned errno 2 and both hosts reported the same missing PMUs.
 The required-capture test failed explicitly in that configuration.
 On CPU 6, `capture_differential::abba_drain` measured a Vesper/Rust
 median ratio of 0.895 across 30 release ABBA pairs with the standalone
@@ -210,9 +212,17 @@ child setup, polling and hardware acquisition.
 
 The opt-in `capture::probe_vesper` uses Vesper to choose the first
 available trace device and combine its timestamp and branch format masks.
-The host reads the requested files and translates errors to `CaptureError`.
+On Linux x86-64 and AArch64, the Vesper perf backend reads the type
+and format attributes and, for an absent PMU, the kernel paranoid
+setting. It retries interrupted reads and reads to EOF even for files
+that report zero size. A missing or unreadable attribute differs from
+an empty one. Rust builds the paths, validates UTF-8, trims Unicode
+whitespace and translates errors to `CaptureError`. The portable
+reader remains available on other targets.
 The discovery test compares 117 cases with `capture::probe`, including
 both SPE names, invalid type values and every subset of format files.
+Additional Linux tests cover non-UTF-8 paths, malformed text, short and
+multi-block reads, embedded NULs, read failures and descriptor cleanup.
 On supported Linux targets, `capture_command_vesper` connects this discovery
 path to Vesper page-count validation and the perf session. The capture
 tests compare error precedence on 24 malformed configurations, then use
@@ -223,8 +233,22 @@ The opt-in `ring::vesper` module exposes the generated recorder bindings.
 Use `new_recorder`, append with `record_effect`, and inspect `status` for
 the oldest retained sequence, eviction count and ring occupancy. Export
 requires an explicit redaction policy and key. Writes, obligation hops and
-snapshot markers fill the reserved ring slots directly. Digest calculation
-still uses temporary sequences, so allocation parity remains open.
+snapshot markers fill the reserved ring slots directly. For digest-only
+outcomes each recorder owns preallocated BLAKE3 storage. A successful
+reservation provides a contiguous destination for the digest. The
+hasher resets after each message and clears its final block and words.
+Bundle export and the enumeration of owned events still allocate.
+
+Run `bazel test --config=stage2-ports //crates/vesper-chrono:native_recording_allocation`
+on Linux to count calls to `malloc`, `calloc` and `realloc` from native
+code. The test checks that allocation during recorder construction is
+visible, then requires zero calls while recording. It starts with a
+65,537-byte digest input, followed by 20,000 rounds of six records and
+313 interleaved snapshot markers. The Stage 2 build on Linux x86-64
+made 200,014 allocation calls for these records before the change and
+zero with the preallocated hasher. The ring suite also compares sealed
+bytes against Rust after digest inputs that cross BLAKE3 block and tree
+boundaries and after rejected writes.
 
 The overwrite test compares status and sealed bytes after each of 10,000
 writes. Another 512 steps include snapshots, clock regression, rejection
@@ -244,6 +268,40 @@ capture, eviction and Lamport position lookup in the Vesper recorder.
 frame sizes, the rebuilt park and stack words, then checks relocation.
 The native fiber ABI still owns parking, stack reservation, cancellation
 and resumption. `restore` continues to use the Rust checks.
+
+## Replay from checkpoints
+
+`replay::vesper::ReplaySession::open_bundle` authenticates the recording,
+builds the timeline and indexes obligation chains in Vesper. Pass the
+sealed bytes, the 32-byte bundle key and `replay::vesper::bundle_limits()`
+or narrower limits. Call `close()` when done. The session owns the decoded
+recording and drops it on close.
+
+Use `seek`, `reverse_watch_inout` and `query_linear_lineage_into` to navigate
+the recording. `state_at` restores the nearest usable snapshot and runs the
+caller's `Replayer` callbacks. `state_at_from` can instead start at sequence
+one. `step_back` commits the cursor move only after successful callbacks.
+The native bridge transfers up to 64 events and 64 KiB per batch, or one
+larger record within the configured payload limit. Rust dispatches the
+callbacks in sequence and stops before applying a redacted or digest-only
+event for an effect the caller models.
+
+The SimPulse differential compares both replay strategies at every cursor
+position, including reverse writes, lineage and step-back. The regression
+suite checks history gaps, redaction, malformed images, callback failure,
+payload boundaries and authentication failures. The default Rust
+`ReplaySession` continues to support returning the opened bundle on close
+and querying full ancestry.
+
+On CPU 6, `port_differential::abba_checkpoint_replay` measured a median
+Vesper/Rust time ratio of 28.554 over 30 release ABBA pairs with the
+standalone Stage 2 compiler. The 95% interval was wide at 26.907–80.034.
+Each operation restored 32 snapshots and replayed 64 events of 32 bytes
+after each snapshot. The measurement includes transfer to the Rust
+callbacks and excludes authentication and index construction. Replay
+performance remains open under #4582.
+
+## Write tracking
 
 The [write-watch host](vesper/write-watch/README.md) uses the same Linux
 registration and scan code as the opt-in tracked arena. The shared
