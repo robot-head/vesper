@@ -1,0 +1,495 @@
+// Transparent type aliases (`type Pair[T] = (T, T);`, manuscript Chapter 2).
+// Rust resolved them before checking (`type_aliases::expand` of src/check.rs):
+// every use of an alias name is replaced by the alias's right-hand side, its
+// parameters bound to the use's arguments, and the module is checked with no
+// aliases left. This pass does the same over the AST's type arena, in place on
+// a copy, so every later pass (contracts, fission, typing, post-checks) sees
+// the types as if the right-hand side were written at the use.
+//
+// What it does not do: it reports no row of its own. A module with an alias
+// error (a cycle, a wrong argument count, a name two declarations share, a
+// generic parameter that hides an alias) is declined, as it was before.
+
+use @vesper/ast::{
+    Ast, EffectNode, EffectsNode, FUNCTION_PARAM_WORDS, TYPE_FUNCTION, TYPE_NAMED, TYPE_ROW,
+    TYPE_INFER, TYPE_TUPLE, TypeAliasNode, TypeNode, ast_clone_in_heap, list_at, list_len, none
+};
+use @vesper/check-data::util::{n32, u32_at};
+use @vesper-std/arena::{arena_new, idx_from_raw};
+use self::pact_mono::{list_of};
+
+// Rust's `MAX_DEPTH` and `MAX_EXPANDED_NODES`: the deepest type the pass
+// follows and the most nodes it visits or copies.
+const MAX_DEPTH: u64 = 256;
+const MAX_WORK: u64 = 1048576;
+
+// The state of an alias while its right-hand side is resolved.
+const ALIAS_NEW: u8 = 0;
+const ALIAS_ACTIVE: u8 = 1;
+const ALIAS_DONE: u8 = 2;
+
+// Whether a type node of the arena is expanded already.
+const NODE_PENDING: u8 = 0;
+const NODE_DONE: u8 = 1;
+
+// What the table of an alias name holds when no alias takes the name: the
+// table stores the alias's index plus one.
+const NO_ALIAS: u32 = 0;
+
+struct Expander {
+    // The alias index plus one of each name symbol, or NO_ALIAS.
+    by_name: ChunkSeq[u32],
+    state: ChunkSeq[u8],
+    // Whether each type node that existed before the pass is expanded.
+    done: ChunkSeq[u8],
+    work: u64,
+    failed: bool
+}
+
+fn type_at(in a: Ast, t: u32) -> TypeNode {
+    a.types.get_or(idx_from_raw[TypeNode](t), TypeNode { kind: 0, a: 0, b: 0, c: 0, d: 0 })
+}
+
+fn alias_at(in a: Ast, k: u64) -> TypeAliasNode {
+    a.type_aliases
+        .get_or(
+            idx_from_raw[TypeAliasNode](n32(k)),
+            TypeAliasNode { name: none(), params: 0, ty: none(), start: 0, end: 0 }
+        )
+}
+
+fn alias_of(in x: Expander, name: u32) -> u32 {
+    if widen_u64(name) >= x.by_name.len() {
+        return NO_ALIAS;
+    }
+    u32_at(in x.by_name, widen_u64(name))
+}
+
+fn node_done(in x: Expander, t: u32) -> bool {
+    // A node the pass allocated is built from expanded parts.
+    widen_u64(t) >= x.done.len() || x.done.try_get(widen_u64(t)).unwrap_or(NODE_PENDING) == NODE_DONE
+}
+
+fn mark_done(inout x: Expander, t: u32) {
+    let _ = x.done.try_set(widen_u64(t), NODE_DONE);
+}
+
+fn charge(inout x: Expander) -> bool {
+    if x.work == 0 {
+        x.failed = true;
+        return false;
+    }
+    x.work = wrapping_sub(x.work, 1);
+    true
+}
+
+fn bound_has(in bound: ChunkSeq[u32], name: u32) -> bool {
+    for i in 0..bound.len() {
+        if u32_at(in bound, i) == name {
+            return true;
+        }
+    }
+    false
+}
+
+// The alias parameters of `alias`, as name symbols.
+fn param_names(in a: Ast, alias: TypeAliasNode) -> ChunkSeq[u32] {
+    let mut names = ChunkSeq::new[u32]();
+    for i in 0..list_len(in a, alias.params) {
+        names.push(list_at(in a, alias.params, i));
+    }
+    names
+}
+
+fn expand_effects(inout a: Ast, inout x: Expander, effects: u32, in bound: ChunkSeq[u32], depth: u64) {
+    let node = a.effects.get_or(idx_from_raw[EffectsNode](effects), EffectsNode { instances: 0, tail: none() });
+    for i in 0..list_len(in a, node.instances) {
+        let effect = a.effect_nodes.get_or(
+            idx_from_raw[EffectNode](list_at(in a, node.instances, i)),
+            EffectNode { label: none(), name: none(), args: 0 }
+        );
+        for j in 0..list_len(in a, effect.args) {
+            expand(inout a, inout x, list_at(in a, effect.args, j), in bound, depth);
+        }
+    }
+}
+
+// The right-hand side of alias `k` with its own aliases expanded. A cycle
+// (an alias reached while its own right-hand side is being resolved) fails.
+fn resolve_alias(inout a: Ast, inout x: Expander, k: u64, depth: u64) -> u32 {
+    let alias = alias_at(in a, k);
+    let status = x.state.try_get(k).unwrap_or(ALIAS_NEW);
+    if status == ALIAS_ACTIVE {
+        x.failed = true;
+        return none();
+    }
+    if status == ALIAS_NEW {
+        let _ = x.state.try_set(k, ALIAS_ACTIVE);
+        let bound = param_names(in a, alias);
+        expand(inout a, inout x, alias.ty, in bound, depth);
+        let _ = x.state.try_set(k, ALIAS_DONE);
+    }
+    alias.ty
+}
+
+// Expand every alias use under type node `t`, in place. `bound` are the
+// parameters of the alias being resolved: they hide an alias of that name.
+fn expand(inout a: Ast, inout x: Expander, t: u32, in bound: ChunkSeq[u32], depth: u64) {
+    if x.failed || node_done(in x, t) {
+        return;
+    }
+    if depth >= MAX_DEPTH || !charge(inout x) {
+        x.failed = true;
+        return;
+    }
+    let next = wrapping_add(depth, 1);
+    let node = type_at(in a, t);
+    if node.kind == TYPE_NAMED {
+        for i in 0..list_len(in a, node.b) {
+            expand(inout a, inout x, list_at(in a, node.b, i), in bound, next);
+        }
+        let slot = alias_of(in x, node.a);
+        if slot != NO_ALIAS && !bound_has(in bound, node.a) {
+            apply_alias(inout a, inout x, t, node, wrapping_sub(widen_u64(slot), 1), next);
+        }
+    } else if node.kind == TYPE_TUPLE {
+        for i in 0..list_len(in a, node.a) {
+            expand(inout a, inout x, list_at(in a, node.a, i), in bound, next);
+        }
+    } else if node.kind == TYPE_FUNCTION {
+        let params = list_len(in a, node.a) / FUNCTION_PARAM_WORDS;
+        for i in 0..params {
+            let word = wrapping_add(wrapping_mul(i, FUNCTION_PARAM_WORDS), 1);
+            expand(inout a, inout x, list_at(in a, node.a, word), in bound, next);
+        }
+        expand(inout a, inout x, node.b, in bound, next);
+        expand_effects(inout a, inout x, node.c, in bound, next);
+    } else if node.kind == TYPE_ROW {
+        expand_effects(inout a, inout x, node.a, in bound, next);
+    }
+    mark_done(inout x, t);
+}
+
+// Node `t` (`node`) applies alias `k`, its arguments expanded already: it
+// becomes the alias's right-hand side with the parameters replaced.
+fn apply_alias(inout a: Ast, inout x: Expander, t: u32, node: TypeNode, k: u64, depth: u64) {
+    let alias = alias_at(in a, k);
+    let root = resolve_alias(inout a, inout x, k, depth);
+    if x.failed {
+        return;
+    }
+    let names = param_names(in a, alias);
+    if names.len() != list_len(in a, node.b) {
+        x.failed = true;
+        return;
+    }
+    let mut values = ChunkSeq::new[u32]();
+    for i in 0..list_len(in a, node.b) {
+        values.push(list_at(in a, node.b, i));
+    }
+    let target = if names.len() == 0 {
+        root
+    } else {
+        substitute_type(inout a, inout x, in names, in values, root, 0)
+    };
+    if x.failed {
+        return;
+    }
+    let body = type_at(in a, target);
+    let _ = a.types.set(idx_from_raw[TypeNode](t), body);
+}
+
+// Type `t` with each parameter of `names` replaced by the same-index type of
+// `values`. A subtree with no parameter keeps its nodes.
+fn substitute_type(
+    inout a: Ast,
+    inout x: Expander,
+    in names: ChunkSeq[u32],
+    in values: ChunkSeq[u32],
+    t: u32,
+    depth: u64
+) -> u32 {
+    if depth >= MAX_DEPTH || !charge(inout x) {
+        x.failed = true;
+        return t;
+    }
+    let next = wrapping_add(depth, 1);
+    let node = type_at(in a, t);
+    if node.kind == TYPE_NAMED {
+        if list_len(in a, node.b) == 0 {
+            for i in 0..names.len() {
+                if u32_at(in names, i) == node.a {
+                    return u32_at(in values, i);
+                }
+            }
+            return t;
+        }
+        let list = substitute_list(inout a, inout x, in names, in values, node.b, 1, 0, next);
+        if list == node.b {
+            return t;
+        }
+        return a.types.alloc(TypeNode { kind: node.kind, a: node.a, b: list, c: node.c, d: node.d }).raw();
+    }
+    if node.kind == TYPE_TUPLE {
+        let list = substitute_list(inout a, inout x, in names, in values, node.a, 1, 0, next);
+        if list == node.a {
+            return t;
+        }
+        return a.types.alloc(TypeNode { kind: node.kind, a: list, b: node.b, c: node.c, d: node.d }).raw();
+    }
+    if node.kind == TYPE_FUNCTION {
+        let params = substitute_list(
+            inout a,
+            inout x,
+            in names,
+            in values,
+            node.a,
+            FUNCTION_PARAM_WORDS,
+            1,
+            next
+        );
+        let result = substitute_type(inout a, inout x, in names, in values, node.b, next);
+        let effects = substitute_effects(inout a, inout x, in names, in values, node.c, next);
+        if params == node.a && result == node.b && effects == node.c {
+            return t;
+        }
+        return a.types.alloc(TypeNode { kind: node.kind, a: params, b: result, c: effects, d: node.d }).raw();
+    }
+    if node.kind == TYPE_ROW {
+        let effects = substitute_effects(inout a, inout x, in names, in values, node.a, next);
+        if effects == node.a {
+            return t;
+        }
+        return a.types.alloc(TypeNode { kind: node.kind, a: effects, b: node.b, c: node.c, d: node.d }).raw();
+    }
+    t
+}
+
+// List `list` of `stride`-word entries whose word `offset` is a type,
+// substituted. The same list when nothing changed.
+fn substitute_list(
+    inout a: Ast,
+    inout x: Expander,
+    in names: ChunkSeq[u32],
+    in values: ChunkSeq[u32],
+    list: u32,
+    stride: u64,
+    offset: u64,
+    depth: u64
+) -> u32 {
+    let len = list_len(in a, list);
+    let mut items = ChunkSeq::new[u32]();
+    let mut changed = false;
+    for i in 0..len {
+        let word = list_at(in a, list, i);
+        if wrapping_sub(i, wrapping_mul(i / stride, stride)) == offset {
+            let replaced = substitute_type(inout a, inout x, in names, in values, word, depth);
+            changed = changed || replaced != word;
+            items.push(replaced);
+        } else {
+            items.push(word);
+        }
+    }
+    if !changed {
+        return list;
+    }
+    list_of(inout a, in items)
+}
+
+fn substitute_effects(
+    inout a: Ast,
+    inout x: Expander,
+    in names: ChunkSeq[u32],
+    in values: ChunkSeq[u32],
+    effects: u32,
+    depth: u64
+) -> u32 {
+    let node = a.effects.get_or(idx_from_raw[EffectsNode](effects), EffectsNode { instances: 0, tail: none() });
+    let mut instances = ChunkSeq::new[u32]();
+    let mut changed = false;
+    for i in 0..list_len(in a, node.instances) {
+        let id = list_at(in a, node.instances, i);
+        let effect = a.effect_nodes.get_or(
+            idx_from_raw[EffectNode](id),
+            EffectNode { label: none(), name: none(), args: 0 }
+        );
+        let args = substitute_list(inout a, inout x, in names, in values, effect.args, 1, 0, depth);
+        if args == effect.args {
+            instances.push(id);
+        } else {
+            changed = true;
+            let copy = EffectNode { label: effect.label, name: effect.name, args: args };
+            instances.push(a.effect_nodes.alloc(copy).raw());
+        }
+    }
+    if !changed {
+        return effects;
+    }
+    let list = list_of(inout a, in instances);
+    a.effects.alloc(EffectsNode { instances: list, tail: node.tail }).raw()
+}
+
+// Overwrite with an inferred type each node of the alias body `t` that
+// mentions one of the alias `names` (its parameters). The uses took copies, so
+// nothing reads these nodes, and a parameter left as a named type would read
+// as an unknown type to the type checks over the whole arena. True when `t`
+// mentioned a parameter.
+fn blank_parameters(inout a: Ast, in names: ChunkSeq[u32], t: u32, depth: u64) -> bool {
+    if depth >= MAX_DEPTH {
+        return false;
+    }
+    let next = wrapping_add(depth, 1);
+    let node = type_at(in a, t);
+    let mut mentions = false;
+    if node.kind == TYPE_NAMED {
+        if bound_has(in names, node.a) {
+            mentions = true;
+        }
+        for i in 0..list_len(in a, node.b) {
+            if blank_parameters(inout a, in names, list_at(in a, node.b, i), next) {
+                mentions = true;
+            }
+        }
+    } else if node.kind == TYPE_TUPLE {
+        for i in 0..list_len(in a, node.a) {
+            if blank_parameters(inout a, in names, list_at(in a, node.a, i), next) {
+                mentions = true;
+            }
+        }
+    } else if node.kind == TYPE_FUNCTION {
+        let params = list_len(in a, node.a) / FUNCTION_PARAM_WORDS;
+        for i in 0..params {
+            let word = wrapping_add(wrapping_mul(i, FUNCTION_PARAM_WORDS), 1);
+            if blank_parameters(inout a, in names, list_at(in a, node.a, word), next) {
+                mentions = true;
+            }
+        }
+        if blank_parameters(inout a, in names, node.b, next) {
+            mentions = true;
+        }
+        if blank_effects(inout a, in names, node.c, next) {
+            mentions = true;
+        }
+    } else if node.kind == TYPE_ROW {
+        mentions = blank_effects(inout a, in names, node.a, next);
+    }
+    if mentions {
+        let _ = a.types.set(idx_from_raw[TypeNode](t), TypeNode { kind: TYPE_INFER, a: 0, b: 0, c: 0, d: 0 });
+    }
+    mentions
+}
+
+fn blank_effects(inout a: Ast, in names: ChunkSeq[u32], effects: u32, depth: u64) -> bool {
+    let node = a.effects.get_or(idx_from_raw[EffectsNode](effects), EffectsNode { instances: 0, tail: none() });
+    let mut mentions = false;
+    for i in 0..list_len(in a, node.instances) {
+        let effect = a.effect_nodes.get_or(
+            idx_from_raw[EffectNode](list_at(in a, node.instances, i)),
+            EffectNode { label: none(), name: none(), args: 0 }
+        );
+        for j in 0..list_len(in a, effect.args) {
+            if blank_parameters(inout a, in names, list_at(in a, effect.args, j), depth) {
+                mentions = true;
+            }
+        }
+    }
+    mentions
+}
+
+// Whether the alias declarations are well formed for the pass: no two share
+// a name, none takes the name of an ADT, effect or trait, no parameter is
+// repeated, and no generic parameter hides an alias (the pass does not track
+// which item a type node belongs to).
+fn declarations_valid(in a: Ast, inout x: Expander) -> bool {
+    for k in 0..a.type_aliases.len() {
+        let alias = alias_at(in a, k);
+        if widen_u64(alias.name) >= x.by_name.len() || alias_of(in x, alias.name) != NO_ALIAS {
+            return false;
+        }
+        let _ = x.by_name.try_set(widen_u64(alias.name), n32(wrapping_add(k, 1)));
+        let names = param_names(in a, alias);
+        for i in 0..names.len() {
+            for j in 0..i {
+                if u32_at(in names, i) == u32_at(in names, j) {
+                    return false;
+                }
+            }
+        }
+    }
+    for i in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(i) {
+            if alias_of(in x, adt.name) != NO_ALIAS {
+                return false;
+            }
+        }
+    }
+    for i in 0..a.effect_decls.len() {
+        if let Option::Some(effect) = a.effect_decls.at(i) {
+            if alias_of(in x, effect.name) != NO_ALIAS {
+                return false;
+            }
+        }
+    }
+    for i in 0..a.traits.len() {
+        if let Option::Some(item) = a.traits.at(i) {
+            if alias_of(in x, item.name) != NO_ALIAS {
+                return false;
+            }
+        }
+    }
+    for i in 0..a.generics.len() {
+        if let Option::Some(generic) = a.generics.at(i) {
+            if alias_of(in x, generic.name) != NO_ALIAS {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// The module `a` with every transparent type alias expanded and no alias
+// left, or None when an alias declaration or use is one Rust rejects (E0221)
+// or this pass does not model.
+pub fn expand_type_aliases(in a: Ast) -> Option[Ast] {
+    let mut x = Expander {
+        by_name: ChunkSeq::new[u32](),
+        state: ChunkSeq::new[u8](),
+        done: ChunkSeq::new[u8](),
+        work: MAX_WORK,
+        failed: false
+    };
+    for _ in 0..a.names.len() {
+        x.by_name.push(NO_ALIAS);
+    }
+    for _ in 0..a.type_aliases.len() {
+        x.state.push(ALIAS_NEW);
+    }
+    for _ in 0..a.types.len() {
+        x.done.push(NODE_PENDING);
+    }
+    if !declarations_valid(in a, inout x) {
+        return Option::None;
+    }
+    let mut scratch = String::new();
+    let mut copy = ast_clone_in_heap(in a, inout scratch);
+    // Every alias is resolved, used or not: a cycle is an error either way.
+    for k in 0..copy.type_aliases.len() {
+        let _ = resolve_alias(inout copy, inout x, k, 0);
+    }
+    let none_bound = ChunkSeq::new[u32]();
+    for t in 0..x.done.len() {
+        expand(inout copy, inout x, n32(t), in none_bound, 0);
+    }
+    if x.failed {
+        return Option::None;
+    }
+    for k in 0..copy.type_aliases.len() {
+        let alias = alias_at(in copy, k);
+        let names = param_names(in copy, alias);
+        if names.len() != 0 {
+            let _ = blank_parameters(inout copy, in names, alias.ty, 0);
+        }
+    }
+    copy.type_aliases = arena_new[TypeAliasNode]();
+    Option::Some(copy)
+}
