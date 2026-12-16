@@ -3384,9 +3384,21 @@ fn param_argument(inout l: L, id: u64, param_start: u64, param_count: u64, i: u6
                 return view;
             }
         }
+        if param.pass == TyPass::In && lent_function_type(in l, param.ty) {
+            let literal = l.ast.ex(id);
+            if literal.kind == X_CLOSURE {
+                l.free_names.lent_literals.push(literal.s0);
+            }
+        }
         return argument(inout l, id, param.pass, param.proj_start, param.proj_count);
     }
     argument(inout l, id, TyPass::In, 0, 0)
+}
+
+// Whether a parameter of type `ty` passed `in` is a lent function parameter
+// (§4.2): a function type that is not `copy`.
+fn lent_function_type(in l: L, ty: u32) -> bool {
+    ty != NONE32 && l.ctx.types.kind(ty) == TyKind::Fn && l.ctx.types.node(ty).mode != TyMode::Copy
 }
 
 // A `ChunkSeq` place passed to a shared `Slice` operand is lent as its whole
@@ -4226,6 +4238,10 @@ pub struct FreeNames {
     bound_trail: ChunkSeq[u32],
     saw_foreign: bool,
     collect_nodes: bool,
+    // The start offsets of the closure literals the call being lowered
+    // lends to a function-typed `in` parameter (§4.2): their captures that
+    // the body writes are `inout` (`lent_written_captures`).
+    lent_literals: ChunkSeq[u64],
 }
 
 pub fn free_names_new() -> FreeNames {
@@ -4233,7 +4249,8 @@ pub fn free_names_new() -> FreeNames {
         bound: ChunkSeq::new[u32](),
         bound_trail: ChunkSeq::new[u32](),
         saw_foreign: false,
-        collect_nodes: false
+        collect_nodes: false,
+        lent_literals: ChunkSeq::new[u64]()
     }
 }
 
@@ -4633,6 +4650,134 @@ pub fn closure_free_names(
     (sorted_names(in names, inout raw), !state.saw_foreign)
 }
 
+// The root name of a place expression (`s`, `s.f`, `s[i].f`), or NONE32.
+fn written_root(in l: L, id: u64) -> u32 {
+    let mut at = id;
+    loop {
+        if at == NONE64 {
+            return NONE32;
+        }
+        let ex = l.ast.ex(at);
+        if ex.kind == X_NAME {
+            return n32(ex.a);
+        }
+        if ex.kind != X_FIELD && ex.kind != X_INDEX {
+            return NONE32;
+        }
+        at = ex.a;
+    }
+}
+
+fn push_written(inout r#out: ChunkSeq[u32], name: u32) {
+    if name != NONE32 {
+        r#out.push(name);
+    }
+}
+
+// The roots call `ex` writes: arguments of a parameter passed `inout`, and
+// the receiver of a method whose `self` is `inout`.
+fn call_written_roots(inout l: L, ex: Ex, inout r#out: ChunkSeq[u32]) {
+    let callee = l.ast.ex(ex.a);
+    let local_alias = callee.kind == X_NAME && has_alias(in l, n32(callee.a));
+    let seq_res = resolve_seq_call(inout l.ctx, in l.ast, ex, callee, local_alias);
+    if seq_res.matched {
+        if seq_res.has_receiver && seq_res.receiver_pass == TyPass::Inout {
+            push_written(inout r#out, written_root(in l, callee.a));
+        }
+        for i in 0..ex.n {
+            if seq_arg_pass(seq_res.arg_mode, i) == TyPass::Inout {
+                let arg_id = l.ast.x(add(ex.b, inc(wrapping_mul(i, 2))));
+                push_written(inout r#out, written_root(in l, arg_id));
+            }
+        }
+        return;
+    }
+    let mut name = NONE32;
+    let mut receiver = NONE64;
+    if callee.kind == X_NAME && !local_alias {
+        name = n32(callee.a);
+    } else if callee.kind == X_FIELD {
+        let base = l.ast.ex(callee.a);
+        let base_ty = span_type(in l, base.s0, base.s1);
+        if base_ty != NONE32 {
+            let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            path_text(in l, l.ctx.types.name(base_ty), n32(callee.b), inout text);
+            let qualified = l.ctx.names.lookup(in text.as_slice());
+            if qualified != NONE32 && is_fn(in l, qualified) {
+                name = qualified;
+                receiver = callee.a;
+            }
+        }
+    }
+    if name == NONE32 || !is_fn(in l, name) {
+        return;
+    }
+    let range = callee_params(inout l, name);
+    let param_start = wrapping_shr_u64(range, 32);
+    let param_count = range & LOW32;
+    let mut i: u64 = 0;
+    if receiver != NONE64 {
+        if param_count != 0 && l.ast.param(param_start).pass == TyPass::Inout {
+            push_written(inout r#out, written_root(in l, receiver));
+        }
+        i = 1;
+    }
+    for j in 0..ex.n {
+        if i < param_count && l.ast.param(add(param_start, i)).pass == TyPass::Inout {
+            let arg_id = l.ast.x(add(ex.b, inc(wrapping_mul(j, 2))));
+            push_written(inout r#out, written_root(in l, arg_id));
+        }
+        i = inc(i);
+    }
+}
+
+// The names closure literal `ex` writes through its body: assignment
+// targets and `inout` arguments and receivers (any nested closure included).
+fn closure_written_names(inout l: L, ex: Ex) -> ChunkSeq[u32] {
+    let mut written: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let nodes = match expression_nodes(in l.ast, ex.c) {
+        Option::Some(found) => found,
+        Option::None => return written,
+    };
+    for i in 0..nodes.len() {
+        let node = l.ast.ex(u64_at(in nodes, i));
+        if node.kind == X_ASSIGN {
+            push_written(inout written, written_root(in l, node.b));
+        } else if node.kind == X_CALL {
+            call_written_roots(inout l, node, inout written);
+        }
+    }
+    written
+}
+
+// §4.2: a lent closure borrows each name it uses `in`, except the names its
+// body writes, which it borrows `inout` for the call. Those capture
+// parameters take the `inout` pass.
+fn lent_written_captures(inout l: L, ex: Ex, inout params: ChunkSeq[Pm]) {
+    let mut lent = false;
+    for i in 0..l.free_names.lent_literals.len() {
+        if u64_at(in l.free_names.lent_literals, i) == ex.s0 {
+            lent = true;
+        }
+    }
+    if !lent {
+        return;
+    }
+    let written = closure_written_names(inout l, ex);
+    if written.len() == 0 {
+        return;
+    }
+    for i in 0..params.len() {
+        let mut param = pm_at(in params, i);
+        for j in 0..written.len() {
+            if u32_at(in written, j) == param.name {
+                param.pass = TyPass::Inout;
+            }
+        }
+        let ok = params.try_set(i, param);
+    }
+}
+
 // `prepare_nested` of a closure.
 fn prepare_closure(inout l: L, ex: Ex) {
     let (names, known) = closure_free_names(in l.ast, in l.ctx.names, inout l.free_names, ex);
@@ -4646,6 +4791,7 @@ fn prepare_closure(inout l: L, ex: Ex) {
     }
     let mut params: ChunkSeq[Pm] = ChunkSeq::new[Pm]();
     capture_params(inout l, in names, false, ex.s0, ex.s1, inout params);
+    lent_written_captures(inout l, ex, inout params);
     let arity = l.ctx.types.arity(closure_ty);
     for i in 0..ex.n {
         let mut param = l.ast.param(add(ex.b, i));
