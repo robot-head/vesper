@@ -257,3 +257,19 @@ fn refined_aliases_nested_in_tuples_are_never_erased_unchecked() {
     .codes();
     assert!(!ok);
 }
+
+#[test]
+fn range_limits_of_another_type_are_not_silently_retyped() {
+    reject("fn f(x: u16 is u8::MIN..=u8::MAX) -> u16 { x } fn main() -> u16 { f(100) }");
+}
+
+#[test]
+fn refined_closure_parameters_are_never_erased_unchecked() {
+    let (ok, _) = Source::new(
+        "type Small = { v: u8 | v < 10 };
+        fn keep(x: Small) -> u8 { x }
+        fn main() -> u8 { let f = |x: Small| x; f(100) }",
+    )
+    .codes();
+    assert!(!ok);
+}
