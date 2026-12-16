@@ -3,19 +3,23 @@
 // syntax, non-finite inputs and exhausted fuel must take the decline path.
 // Erasure on the cloned AST is committed only after every body is checked.
 use @vesper/ast::{
-    Ast, ArgNode, ExprNode, FnNode, Lit, ParamNode, StmtNode, TypeNode, EX_BLOCK, EX_CALL, EX_IF,
-    EX_LITERAL, EX_FIELD, EX_NAME, EX_BINARY, EX_UNARY, LIT_BOOL, LIT_INT, OUT_STORAGE,
-    STRONG_UPDATE_TYPE_NAME, SUBSET_REFINEMENT_TYPE_NAME, TYPE_PART_I_EXPR, expr_at, list_at,
-    list_len, lit_at, none, pat_at, type_at, type_name, TYPE_TUPLE, PARAM_INDEX_SELECTOR_NAME,
-    PARAM_INDEX_RANGE_NAME
+    Ast, ArgNode, ast_clone_in_heap, ExprNode, FnNode, Lit, ParamNode, StmtNode, TypeNode, EX_BLOCK,
+    EX_CALL, EX_IF, EX_LITERAL, EX_FIELD, EX_NAME, EX_BINARY, EX_UNARY, LIT_BOOL, LIT_INT,
+    OUT_STORAGE, STRONG_UPDATE_TYPE_NAME, SUBSET_REFINEMENT_TYPE_NAME, TYPE_PART_I_EXPR, expr_at,
+    list_at, list_len, lit_at, none, pat_at, type_at, type_name, TYPE_TUPLE,
+    PARAM_INDEX_SELECTOR_NAME, PARAM_INDEX_RANGE_NAME
 };
 use @vesper/ast::generators::{EX_ASSIGN, EX_INDEX, EX_RETURN, INFERRED_TYPE, PAT_BIND, STMT_LET};
 use @vesper/check-data::types::{TyPass};
 use @vesper/ast::lower::{fold_integer_suffix_kind};
 use @vesper/check-collect::regions::{region_block};
+use self::gate_diagnostic::{GateDiagnostic, needs_contract_check};
+use self::refinements::{check_refinements};
 use @vesper/check-data::names::{REGION_CHECKPOINT, REGION_REWIND, REGION_COMMIT};
 use self::unknown_types::{EX_HANDLE, effect_at};
-use self::source_proof::{prove_module, resolve, refined_type, same_storage};
+use self::source_proof::{
+    prove_module, refinements_placed, resolve, refined_type, same_storage, option_payload
+};
 use @vesper/check-data::util::{n32};
 use @vesper-std/arena::{idx_from_raw};
 
@@ -808,6 +812,11 @@ fn erase_subset(in a: Ast, inout erased: Ast, ty: u32) {
 }
 
 pub fn verify_contracts(in a: Ast, inout erased: Ast) -> Decision {
+    // Erasure below drops every predicate: refuse a module that has one
+    // where no proof reads it.
+    if !refinements_placed(in a) {
+        return Decision::ContractUnsupported;
+    }
     // Symbolic proofs first. They bind to the module only when every
     // function Rust would verify is covered.
     match prove_module(in a) {
@@ -924,6 +933,7 @@ pub fn verify_contracts(in a: Ast, inout erased: Ast) -> Decision {
         f.result = base(in a, f.result);
         erased.fns.set(index, f);
     }
+    expand_aliases(in a, inout erased);
     erase_arguments(in a, inout erased);
     Decision::ContractVerified
 }
@@ -957,6 +967,17 @@ fn unrefined_type(in a: Ast, ty: u32) -> u32 {
     base(in a, resolve(in a, base(in a, ty)))
 }
 
+// A refinement wrapper, and the one an `Option` payload carries: the proof covers both. A
+// refinement anywhere else (a struct field, another generic's argument) stays, so the ordinary
+// check still refuses it.
+fn erase_type(in a: Ast, inout erased: Ast, ty: u32) {
+    erase_subset(in a, inout erased, ty);
+    let payload = option_payload(in a, ty);
+    if payload != none() {
+        erase_subset(in a, inout erased, payload);
+    }
+}
+
 // The signatures of a module whose obligations were all proved symbolically:
 // every parameter and result loses its refinement wrapper.
 pub fn erase_signatures(in a: Ast, inout erased: Ast) -> Decision {
@@ -982,15 +1003,15 @@ pub fn erase_signatures(in a: Ast, inout erased: Ast) -> Decision {
             {
                 return Decision::InvalidTransition(p);
             }
-            erase_subset(in a, inout erased, pre);
+            erase_type(in a, inout erased, pre);
             if pre != p.ty {
-                erase_subset(in a, inout erased, post);
+                erase_type(in a, inout erased, post);
                 erased.types.set(idx_from_raw[TypeNode](p.ty), type_at(in a, base(in a, pre)));
             }
             p.ty = base(in a, pre);
             erased.params.set(slot, p);
         }
-        erase_subset(in a, inout erased, f.result);
+        erase_type(in a, inout erased, f.result);
         f.result = base(in a, f.result);
         erased.fns.set(index, f);
     }
@@ -998,17 +1019,88 @@ pub fn erase_signatures(in a: Ast, inout erased: Ast) -> Decision {
     for i in 0..a.stmts.len() {
         if let Option::Some(stmt) = a.stmts.get(idx_from_raw[StmtNode](n32(i))) {
             if stmt.kind == STMT_LET {
-                erase_subset(in a, inout erased, stmt.ty);
+                erase_type(in a, inout erased, stmt.ty);
             }
         }
     }
-    // An alias keeps no wrapper either, or the type-validity pass would
-    // still see its predicate.
-    for i in 0..a.type_aliases.len() {
-        if let Option::Some(alias) = a.type_aliases.at(i) {
-            erase_subset(in a, inout erased, alias.ty);
-        }
-    }
+    expand_aliases(in a, inout erased);
     erase_arguments(in a, inout erased);
     Decision::ContractVerified
+}
+
+// An alias keeps no wrapper either, or the type-validity pass would still see
+// its predicate, and the checker reads no alias name as a type, so each use of
+// an alias without parameters becomes a copy of the type it stands for.
+fn expand_aliases(in a: Ast, inout erased: Ast) {
+    for i in 0..a.type_aliases.len() {
+        if let Option::Some(alias) = a.type_aliases.at(i) {
+            erase_type(in a, inout erased, alias.ty);
+        }
+    }
+    // The erased copy is read, not the original: a strong update's parameter
+    // node was just overwritten with a copy of its `before` type.
+    for i in 0..erased.types.len() {
+        let node = n32(i);
+        let target = resolve(in erased, node);
+        if target != node {
+            erased.types.set(idx_from_raw[TypeNode](node), type_at(in erased, target));
+        }
+    }
+}
+
+// What `erased_contracts` makes of a module.
+pub enum ErasedContracts {
+    // The module holds no source contract.
+    NoContracts,
+    // The module with every contract erased, each obligation proved.
+    ContractsErased(Ast),
+    // An obligation the verifier cannot discharge.
+    ContractsRefused
+}
+
+// The module `ast` with its source contracts (`{ v: T | phi }` and `~>`)
+// erased to the types and signatures the lowering knows, once the solver has
+// proved every obligation, as the checker's later passes see it (#8150).
+pub fn erased_contracts(in ast: Ast) -> ErasedContracts {
+    let mut gate: Option[GateDiagnostic] = Option::None;
+    if !check_refinements(in ast, inout gate) {
+        return ErasedContracts::NoContracts;
+    }
+    let rejection = match gate {
+        Option::Some(found) => found,
+        Option::None => return ErasedContracts::ContractsRefused,
+    };
+    if !needs_contract_check(in ast, rejection.reason) {
+        return ErasedContracts::ContractsRefused;
+    }
+    let mut scratch = String::new();
+    let mut erased = ast_clone_in_heap(in ast, inout scratch);
+    match verify_contracts(in ast, inout erased) {
+        Decision::ContractVerified => ErasedContracts::ContractsErased(erased),
+        _ => ErasedContracts::ContractsRefused,
+    }
+}
+
+// `erased_contracts` as the module `run`, `emit` and `test` lower: a module
+// without contracts is returned as it is, and one whose obligations the
+// verifier cannot discharge is None.
+pub fn contract_erased(sink ast: Ast) -> Option[Ast] {
+    match erased_contracts(in ast) {
+        ErasedContracts::NoContracts => Option::Some(ast),
+        ErasedContracts::ContractsErased(erased) => Option::Some(erased),
+        ErasedContracts::ContractsRefused => Option::None,
+    }
+}
+
+// `erased_contracts` in place, for a package module on its way to the backend.
+// False when an obligation cannot be discharged.
+pub fn erase_contracts(inout ast: Ast) -> bool {
+    match erased_contracts(in ast) {
+        ErasedContracts::NoContracts => true,
+        ErasedContracts::ContractsErased(erased) => {
+            ast = erased;
+            true
+        },
+        ErasedContracts::ContractsRefused => false,
+    }
 }
