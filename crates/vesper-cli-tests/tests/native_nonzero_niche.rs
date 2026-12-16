@@ -135,6 +135,33 @@ fn main() -> u64 {
 
 const NESTED_RESULT: u64 = 511;
 
+/// The `Option`s a sequence hands out (`try_get`, `pop`), and a sequence of
+/// them.
+const SEQUENCES: &str = r#"
+copy struct NonZeroU64 { value: u64 }
+fn make(x: u64) -> Option[NonZeroU64] { if x == 0 { return None; } Some(NonZeroU64 { value: x }) }
+fn main() -> u64 {
+    let mut seq = ChunkSeq::new[NonZeroU64]();
+    seq.push(NonZeroU64 { value: 11 });
+    seq.push(NonZeroU64 { value: 22 });
+    let mut t: u64 = 0;
+    match seq.try_get(1) { Some(n) => t = t +% n.value, None => t = t +% 1000 }
+    match seq.try_get(9) { Some(n) => t = t +% n.value, None => t = t +% 7 }
+    match seq.pop() { Some(n) => t = t +% n.value, None => t = t +% 500 }
+    match seq.pop() { Some(n) => t = t +% n.value, None => t = t +% 500 }
+    match seq.pop() { Some(n) => t = t +% n.value, None => t = t +% 3 }
+    let mut opts = ChunkSeq::new[Option[NonZeroU64]]();
+    opts.push(make(5));
+    opts.push(make(0));
+    match opts.try_get(0) { Some(o) => match o { Some(n) => t = t +% n.value, None => t = t +% 100 }, None => t = t +% 200 }
+    match opts.try_get(1) { Some(o) => match o { Some(n) => t = t +% n.value, None => t = t +% 100 }, None => t = t +% 200 }
+    match opts.try_get(2) { Some(o) => match o { Some(n) => t = t +% n.value, None => t = t +% 100 }, None => t = t +% 200 }
+    return t;
+}
+"#;
+
+const SEQUENCES_RESULT: u64 = 370;
+
 fn links() -> bool {
     cfg!(unix)
         && Command::new("cc")
@@ -194,4 +221,9 @@ fn an_option_of_a_nonzero_word_compares_and_destructures() {
 #[test]
 fn an_option_of_a_nonzero_word_is_an_enum_payload() {
     agree(NESTED, NESTED_RESULT);
+}
+
+#[test]
+fn an_option_of_a_nonzero_word_comes_out_of_a_sequence() {
+    agree(SEQUENCES, SEQUENCES_RESULT);
 }
