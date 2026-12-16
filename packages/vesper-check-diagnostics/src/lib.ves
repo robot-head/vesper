@@ -67,7 +67,8 @@ use @vesper/check-core-typing::exprs::{
     REGION_CALL_CALLEE, REGION_CALL_COUNT, REGION_CALL_HEADER, answered_diagnostic,
     answered_function, stream_query, check_exprs, check_exprs_from, ck_new, free_typing_garbage,
     ex_site, fn_index, frozen_fact, FROZEN_CAPABILITY_CALLEE, FROZEN_MUTABLE_PLACE,
-    FROZEN_OWNED_CALLEE, FROZEN_UNTYPED_CALLEE, mode, place_of, SpanIndex, first_span, index_spans
+    MATCH_WRITABLE_FLAG, FROZEN_OWNED_CALLEE, FROZEN_UNTYPED_CALLEE, mode, place_of, SpanIndex,
+    first_span, index_spans
 };
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
@@ -100,7 +101,7 @@ use self::gate_diagnostic::{
     GateDiagnostic, GateReason, gate_code, gate_message, needs_contract_check, OUT_CODE,
     REFINEMENT_CODE
 };
-use self::source_contracts::{Decision, verify_contracts};
+use self::source_contracts::{Decision, verify_contracts, verify_whole_module};
 use self::ghost::{project};
 use self::index_check::{check_ghost};
 use self::modes_4axis::{has_modal, has_ghost, needs_capsule};
@@ -108,6 +109,7 @@ use self::modal_check::{check_modal};
 use self::out_dest::{Destinations, STORAGE_REQUIRED, check_out_dest, destinations};
 use self::refinements::{check_refinements};
 use self::refine_surface::{refine_surface};
+use self::type_alias::{ALIAS_ERROR_CODE, ALIAS_RELATED, AliasExpansion, expand_type_aliases};
 use self::fission::{Fission, elaborate, fission_message};
 use self::bounds::{FunctionBoundFailure, function_bound_failures, has_local_pact_declarations};
 use self::builtin_prelude::{
@@ -327,6 +329,7 @@ const REASON_UNWIND_ORDER: Str = "ownership-diagnostic-order";
 const E_NAME: u8 = 5;
 const E_CALL: u8 = 9;
 const E_FIELD: u8 = 10;
+const E_MATCH: u8 = 14;
 const E_ASSIGN: u8 = 16;
 const E_ARRAY_WRITE: u8 = 25;
 const E_INDEX: u8 = 40;
@@ -389,6 +392,9 @@ const REASON_EARLY_TRY: Str = "early-try";
 const REASON_STRUCT_UPDATE: Str = "struct-update";
 const REASON_CLEAN: Str = "post-checks";
 const REASON_UNKNOWN_TYPE: Str = "type-validity";
+// A type alias Rust rejects (E0221: a cycle, a wrong argument count, a name
+// two declarations share) or that `expand_type_aliases` does not model.
+const REASON_TYPE_ALIAS: Str = "type-alias";
 const REASON_FROZEN: Str = "frozen-binding";
 const REASON_ATOMICS: Str = "atomics";
 const REASON_STR_SLICE: Str = "str-slice";
@@ -1351,7 +1357,7 @@ pub fn contract_free_module(in a: Ast) -> Option[Ast] {
 fn verified_without_contracts(in a: Ast) -> Option[Ast] {
     let mut scratch = String::new();
     let mut erased = ast_clone_in_heap(in a, inout scratch);
-    match verify_contracts(in a, inout erased) {
+    match verify_whole_module(in a, inout erased) {
         Decision::ContractVerified => Option::Some(erased),
         _ => Option::None,
     }
@@ -2555,6 +2561,15 @@ fn borrows_frozen(
             }
         }
         if ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE {
+            if possibly_frozen(in ck, in binders, ex.x) {
+                let place = ck.ex(ex.x);
+                match frozen_finding(in ck, in binders, ex.x, place.start, place.end) {
+                    Option::Some(finding) => found.push(finding),
+                    Option::None => return true,
+                }
+            }
+        } else if ex.kind == E_MATCH && ex.y == MATCH_WRITABLE_FLAG {
+            // `match inout e`: the scrutinee is lent `inout` to the arms.
             if possibly_frozen(in ck, in binders, ex.x) {
                 let place = ck.ex(ex.x);
                 match frozen_finding(in ck, in binders, ex.x, place.start, place.end) {
@@ -4338,6 +4353,35 @@ fn checked_core(
     scan_len: u64,
     inout d: Diags
 ) -> ChunkSeq[u8] {
+    // Rust expands transparent aliases before it checks anything else.
+    if a.type_aliases.len() != 0 {
+        return match expand_type_aliases(in a) {
+            AliasExpansion::AliasExpanded(expanded) =>
+                checked_core(in source, in expanded, standalone, builtin_from, scan_len, inout d),
+            AliasExpansion::AliasRejected(rejection) => {
+                let mut row = new_diag(
+                    inout d,
+                    in ALIAS_ERROR_CODE.as_bytes(),
+                    in rejection.message.as_slice(),
+                    rejection.start,
+                    rejection.end
+                );
+                if rejection.related_end != 0 {
+                    let (la, lb) = add_text(inout d, in ALIAS_RELATED.as_bytes());
+                    d.rels.push(Rel {
+                        start: rejection.related_start,
+                        end: rejection.related_end,
+                        a: la,
+                        b: lb
+                    });
+                    row.rel_n = 1;
+                }
+                d.rows.push(row);
+                ChunkSeq::new[u8]()
+            },
+            AliasExpansion::AliasUnmodeled => reason_text(in REASON_TYPE_ALIAS),
+        };
+    }
     if has_contracts(in a) {
         let mut scratch = String::new();
         let mut prepared = ast_clone_in_heap(in a, inout scratch);
@@ -4525,14 +4569,14 @@ fn checked_gated(
             if needs_contract_check(in a, rejection.reason) {
                 let mut scratch = String::new();
                 let mut erased = ast_clone_in_heap(in a, inout scratch);
-                match verify_contracts(in a, inout erased) {
+                match verify_contracts(in a, builtin_from, scan_len, inout erased) {
                     Decision::ContractUnsupported => return reason_text(in REASON_CONTRACTS),
                     // A local output's spelling includes its Place IR slot.
                     // Preserve the decline until the lowering pass can name it.
                     Decision::ReadOutput(_, _) => return reason_text(in REASON_CONTRACTS),
                     Decision::CapturedOutput(_, _, _, _) => return reason_text(in REASON_CONTRACTS),
                     Decision::ContractVerified =>
-                        return checked_core_objects(
+                        return checked_modal(
                             in source,
                             in erased,
                             standalone,
@@ -4608,6 +4652,21 @@ fn checked_gated(
         }
         return ChunkSeq::new[u8]();
     }
+    checked_modal(in source, in a, standalone, builtin_from, scan_len, inout d)
+}
+
+// `a` once its gates are clean: a modal module is checked as its proof and
+// runtime projections, the rest as it stands. A module whose source contracts
+// were erased comes here too, so ghost values and contracts can share a module
+// (#8176).
+fn checked_modal(
+    in source: Str,
+    in a: Ast,
+    standalone: bool,
+    builtin_from: u64,
+    scan_len: u64,
+    inout d: Diags
+) -> ChunkSeq[u8] {
     if has_modal(in a) {
         if has_ghost(in a) || needs_capsule(in a) {
             let proof = project(in a, source.len(), false);
