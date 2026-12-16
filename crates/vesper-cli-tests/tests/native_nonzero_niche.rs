@@ -81,6 +81,9 @@ fn main() -> u64 {
 }
 "#;
 
+/// A process exit status is one byte on every platform that links here.
+const EXIT_STATUS_MASK: u64 = 0xff;
+
 const SUM: u64 = 3330;
 
 /// `==` between packed or unpacked values, and `if let` over one.
@@ -175,7 +178,7 @@ fn agree(program: &str, expected: u64) {
         String::from_utf8_lossy(&built.stderr)
     );
     let native = Command::new(&exe).status().unwrap();
-    assert_eq!(native.code(), Some((expected & 0xff) as i32));
+    assert_eq!(native.code(), Some((expected & EXIT_STATUS_MASK) as i32));
 }
 
 #[test]
