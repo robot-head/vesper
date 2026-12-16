@@ -1049,6 +1049,28 @@ mod port_differential {
             }
             with_wires(&wires, "W0")
         };
+        // A reserved-looking name Rust does not reserve, and a mapping returned plainly.
+        sources.push(with_wires(
+            "const CWStr: u32 = 1; wire struct A { x: u8 }",
+            "A",
+        ));
+        sources.push(with_wires(
+            "linear extern mapping M[u8]; fn make() -> ForeignVal[M]; fn release(sink m: M); wire struct A { x: u8 }",
+            "A",
+        ));
+        // Shared nested structs: each level holds two of the one below, so the
+        // expansion outgrows the layout budget while every struct is small.
+        for levels in [14, 15, 16, 17] {
+            let mut wires = String::new();
+            for level in (1..=levels).rev() {
+                wires.push_str(&format!(
+                    "wire struct W{level} {{ a: W{below}, b: W{below} }} ",
+                    below = level - 1
+                ));
+            }
+            wires.push_str("wire struct W0 { x: u8 }");
+            sources.push(with_wires(&wires, &format!("W{levels}")));
+        }
         for depth in [2, 3, 7, 40, 63] {
             sources.push(chain(depth, true));
             sources.push(chain(depth, false));
