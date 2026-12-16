@@ -18,7 +18,7 @@ use @vesper/sundance::terms::{
     Op, KIND_UNSIGNED, MAX_TERM_WIDTH, PROVED, binary, constant, context, prove
 };
 use @vesper/ast::{ItemNode};
-use @vesper/check-data::types::{RESULT_NAME, TyPass};
+use @vesper/check-data::types::{RESULT_ARITY, RESULT_ERROR_ARG, RESULT_NAME, TyPass};
 use @vesper/check-data::util::{n32, u32_at};
 use @vesper-std/arena::{idx_from_raw};
 use self::gate_diagnostic::{GateDiagnostic, GateReason, gate_message, reject_gate};
@@ -1849,17 +1849,64 @@ fn handles_fail(in a: Ast, h: ExprNode) -> bool {
     false
 }
 
-// Whether a `?` in the body of `h` performs `Fail` or leaves a closure
-// instead of returning `Err` from the function: `h` handles `Fail`, or it
-// sits inside a closure or another handled block that does.
-fn fail_in_scope(in a: Ast, h: ExprNode) -> bool {
-    if handles_fail(in a, h) {
+// The error type of the `Result` that `?` expression `x` unwraps: the
+// declared result of the function its operand calls, or `none()` when the
+// check cannot see it.
+fn try_error(in a: Ast, in p: Proof, f: FnNode, x: ExprNode) -> u32 {
+    let operand = expr_at(in a, x.a);
+    if operand.kind != EX_CALL {
+        return none();
+    }
+    if let Option::Some((g, _)) = callee_of(in a, in p, f, operand) {
+        let ty = type_at(in a, g.result);
+        if ty.kind == TYPE_NAMED
+            && name_is(in a, type_name(in a, g.result), in RESULT_NAME)
+            && list_len(in a, ty.b) == RESULT_ARITY
+        {
+            return list_at(in a, ty.b, RESULT_ERROR_ARG);
+        }
+    }
+    none()
+}
+
+// Whether handler `h` catches the `Fail` that a `?` with error type `error`
+// performs. A `?` performs `Fail` only at its own error type (TryExpr), so a
+// `Fail` handler at a type the check can tell apart from `error` lets it
+// return `Err` instead. A type the check cannot compare counts as caught.
+fn catches_try(in a: Ast, h: ExprNode, error: u32) -> bool {
+    if !handles_fail(in a, h) {
+        return false;
+    }
+    if error == none() {
+        return true;
+    }
+    if let Option::Some(e) = a.effect_nodes.at(widen_u64(h.a)) {
+        if list_len(in a, e.args) != 1 {
+            return true;
+        }
+        let handled = list_at(in a, e.args, 0);
+        let comparable = type_at(in a, handled).kind == TYPE_NAMED
+            && type_at(in a, error).kind == TYPE_NAMED;
+        return !comparable || same_loan_type(in a, handled, error);
+    }
+    true
+}
+
+// Whether `?` expression `x` in the body of `h` performs `Fail` or leaves
+// a closure instead of returning `Err` from the function: `h` handles
+// `Fail` at its error type, or it sits inside a closure or another handled
+// block that does.
+fn fail_in_scope(in a: Ast, in p: Proof, f: FnNode, h: ExprNode, x: ExprNode) -> bool {
+    let error = try_error(in a, in p, f, x);
+    if catches_try(in a, h, error) {
         return true;
     }
     for i in 0..a.exprs.len() {
-        let x = expr_at(in a, n32(i));
-        let around = x.start <= h.start && h.end <= x.end && (x.start != h.start || x.end != h.end);
-        if around && (x.kind == EX_CLOSURE || (x.kind == EX_HANDLE && handles_fail(in a, x))) {
+        let y = expr_at(in a, n32(i));
+        let around = y.start <= h.start && h.end <= y.end && (y.start != h.start || y.end != h.end);
+        if around
+            && (y.kind == EX_CLOSURE || (y.kind == EX_HANDLE && catches_try(in a, y, error)))
+        {
             return true;
         }
     }
@@ -2427,7 +2474,7 @@ fn lower_segment_with_buffers(
         // the live tickets as `early_reap` does. The statements after it are
         // lowered into its `Ok` arm, so a later operation still cuts there.
         // A body with no later cut stays a handler, where `?` is left alone.
-        if x.kind == EX_TRY && p.live.len() > floor && !fail_in_scope(in a, h) {
+        if x.kind == EX_TRY && p.live.len() > floor && !fail_in_scope(in a, in p, f, h, x) {
             let resumed = start != 0;
             if resumed || later_operation(in a, h, op, body, index +% 1) {
                 visit_stmt(in a, inout p, f, stmt);
