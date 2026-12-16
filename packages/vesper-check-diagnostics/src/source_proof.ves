@@ -125,14 +125,19 @@ const PARALLEL_FOR_COUNT: u64 = 1;
 const PARALLEL_FOR_BODY: u64 = 2;
 const WORKER_PARAMS: u64 = 2;
 const CELL_ORDER_ARGS: u64 = 1;
+// `compare_exchange(current, new, success, failure)`.
+const CAS_ARGS: u64 = 4;
+const CAS_ORDERS: u64 = 2;
 const OP_NONE: u64 = 0;
 const OP_LOAD: u64 = 1;
 const OP_STORE: u64 = 2;
 const OP_SWAP: u64 = 3;
 const OP_FETCH: u64 = 4;
+const OP_COMPARE_EXCHANGE: u64 = 5;
 const METHOD_LOAD: Str = "load";
 const METHOD_STORE: Str = "store";
 const METHOD_SWAP: Str = "swap";
+const METHOD_COMPARE_EXCHANGE: Str = "compare_exchange";
 const METHOD_FETCH_ADD: Str = "fetch_add";
 const METHOD_FETCH_SUB: Str = "fetch_sub";
 const METHOD_FETCH_AND: Str = "fetch_and";
@@ -1990,6 +1995,23 @@ fn return_value(
     Val { kind: V_NEVER, width: 0, at: 0 }
 }
 
+// A statement that calls `compare_exchange` and drops its `Result`: an
+// expression statement or `let _ = ..;`.
+fn dropped_exchange(in a: Ast, stmt: StmtNode) -> bool {
+    if stmt.kind == STMT_LET && (stmt.mutable || pat_at(in a, stmt.pat).kind != PAT_WILD) {
+        return false;
+    }
+    if stmt.value == none() {
+        return false;
+    }
+    let site = expr_at(in a, stmt.value);
+    if site.kind != EX_CALL {
+        return false;
+    }
+    let callee = expr_at(in a, site.a);
+    callee.kind == EX_FIELD && cell_op(in a, callee.b) == OP_COMPARE_EXCHANGE
+}
+
 fn block_value(
     in a: Ast,
     inout p: Prover,
@@ -2005,6 +2027,16 @@ fn block_value(
             Option::Some(s) => s,
             Option::None => return unknown(),
         };
+        if dropped_exchange(in a, stmt) {
+            let site = expr_at(in a, stmt.value);
+            let callee = expr_at(in a, site.a);
+            let v = cell_method(in a, inout p, inout fr, in entry, site, callee, true, depth);
+            if v.kind == V_UNKNOWN {
+                p.declined = true;
+                return unknown();
+            }
+            continue;
+        }
         if stmt.kind != STMT_LET {
             let v = evaluate(in a, inout p, inout fr, in entry, stmt.value, unknown_shape(), depth);
             if p.declined {
@@ -2088,7 +2120,7 @@ fn call_value(
 ) -> Val {
     let callee = expr_at(in a, e.a);
     if callee.kind == EX_FIELD {
-        return cell_method(in a, inout p, inout fr, in entry, e, callee, depth);
+        return cell_method(in a, inout p, inout fr, in entry, e, callee, false, depth);
     }
     if callee.kind != EX_NAME {
         return unknown();
@@ -2304,7 +2336,24 @@ fn cell_op(in a: Ast, sym: u32) -> u64 {
     {
         return OP_FETCH;
     }
+    if named(in a, sym, in METHOD_COMPARE_EXCHANGE) {
+        return OP_COMPARE_EXCHANGE;
+    }
     OP_NONE
+}
+
+// The content after `compare_exchange(expected, new)` on an exclusive cell:
+// `new` when the content equals `expected`, the content otherwise.
+fn exchanged(inout p: Prover, reach: u64, content: Val, expected: Val, new: Val) -> Val {
+    let same = apply(inout p, Op::TermEq, content, expected, reach);
+    let test = match term_of(in p, same) {
+        Option::Some(t) => t,
+        Option::None => return unknown(),
+    };
+    match test.bits.try_get(0) {
+        Option::Some(wire) => choose(inout p, wire, new, content),
+        Option::None => unknown(),
+    }
 }
 
 // A method on an `Atomic` cell. While no worker can reach the cell, its
@@ -2320,12 +2369,20 @@ fn cell_method(
     in entry: ChunkSeq[Local],
     e: ExprNode,
     callee: ExprNode,
+    discard: bool,
     depth: u64
 ) -> Val {
     let op = cell_op(in a, callee.b);
+    // The `Result` of `compare_exchange` is not a value this pass models, so
+    // only a call whose result is dropped is stepped.
+    if op == OP_COMPARE_EXCHANGE && !discard {
+        return unknown();
+    }
     let count = list_len(in a, e.c);
     let operands = if op == OP_LOAD {
         CELL_ORDER_ARGS
+    } else if op == OP_COMPARE_EXCHANGE {
+        CAS_ARGS
     } else {
         CELL_ORDER_ARGS +% 1
     };
@@ -2356,8 +2413,41 @@ fn cell_method(
     if expr_at(in a, order.expr).kind != EX_NAME {
         return unknown();
     }
+    if op == OP_COMPARE_EXCHANGE {
+        let success = match a.args
+            .get(idx_from_raw[ArgNode](list_at(in a, e.c, count -% CAS_ORDERS)))
+        {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        };
+        if expr_at(in a, success.expr).kind != EX_NAME {
+            return unknown();
+        }
+    }
     let mut operand = unit();
-    if op != OP_LOAD {
+    // `compare_exchange` also holds its expected value.
+    let mut expected = unit();
+    if op == OP_COMPARE_EXCHANGE {
+        for k in 0..CAS_ORDERS {
+            let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, k))) {
+                Option::Some(v) => v,
+                Option::None => return unknown(),
+            };
+            let value = evaluate(in a, inout p, inout fr, in entry, arg.expr, shape, depth);
+            if p.declined {
+                return unknown();
+            }
+            let fitted = fit(inout p, value, shape);
+            if !same_shape(shape_of(fitted), shape) {
+                return unknown();
+            }
+            if k == 0 {
+                expected = fitted;
+            } else {
+                operand = fitted;
+            }
+        }
+    } else if op != OP_LOAD {
         let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, 0))) {
             Option::Some(v) => v,
             Option::None => return unknown(),
@@ -2395,10 +2485,18 @@ fn cell_method(
         return read;
     }
     if !exclusive {
-        return if op == OP_STORE { unit() } else { read };
+        return if op == OP_STORE {
+            unit()
+        } else if op == OP_COMPARE_EXCHANGE {
+            unit()
+        } else {
+            read
+        };
     }
     let next = if op == OP_FETCH {
         fresh_val(inout p, shape)
+    } else if op == OP_COMPARE_EXCHANGE {
+        exchanged(inout p, fr.reach, content, expected, operand)
     } else {
         operand
     };
@@ -2412,6 +2510,9 @@ fn cell_method(
         return unknown();
     }
     if op == OP_STORE {
+        return unit();
+    }
+    if op == OP_COMPARE_EXCHANGE {
         return unit();
     }
     read
