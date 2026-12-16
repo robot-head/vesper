@@ -567,3 +567,62 @@ impl Other {{
     accept(&source);
     runs_to(&source, "7");
 }
+
+#[test]
+fn match_arms_join_when_their_states_agree() {
+    let both = joined(
+        "    match c {
+        1 => bump(inout s),
+        _ => bump(inout s),
+    }
+    at_one(inout s);",
+    );
+    accept(&both);
+    runs_to(&both, "11");
+    // Arms that leave the state alone, after an earlier advance.
+    let stay = joined(
+        "    bump(inout s);
+    match c {
+        1 => keep(inout s),
+        2 => keep(inout s),
+        _ => {},
+    }
+    at_one(inout s);",
+    );
+    accept(&stay);
+    runs_to(&stay, "111");
+}
+
+#[test]
+fn match_arms_that_disagree_are_not_accepted() {
+    not_accepted(&joined(
+        "    match c {
+        1 => bump(inout s),
+        _ => keep(inout s),
+    }
+    at_one(inout s);",
+    ));
+}
+
+#[test]
+fn a_while_loop_joins_when_its_body_keeps_the_state() {
+    let source = joined(
+        "    bump(inout s);
+    let mut i: u64 = 0;
+    while i < 3 {
+        keep(inout s);
+        i = i +% 1;
+    }
+    at_one(inout s);",
+    );
+    accept(&source);
+    runs_to(&source, "311");
+    // Each pass would find a different state.
+    not_accepted(&joined(
+        "    let mut i: u64 = 0;
+    while i < 3 {
+        bump(inout s);
+        i = i +% 1;
+    }",
+    ));
+}
