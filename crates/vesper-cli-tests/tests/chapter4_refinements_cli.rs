@@ -538,6 +538,18 @@ fn options_of_the_reserved_type_are_proved() {
         }}
         fn main() -> u64 {{ read(make(5)) }}"
     ));
+    // The payload of an option that comes from outside is nonzero where it is held.
+    let need = "fn need(x: { v: u64 | v != 0 }) -> u64 { x }";
+    accept(&format!(
+        "{NONZERO} {need}
+        fn read(o: Option[NonZeroU64]) -> u64 {{ match o {{ Some(n) => need(n.value), None => 0 }} }}
+        fn main() -> u64 {{ 1 }}"
+    ));
+    reject(&format!(
+        "{NONZERO} {need}
+        fn read(o: Option[NonZeroU64]) -> u64 {{ match o {{ Some(n) => 0, None => need(0) }} }}
+        fn main() -> u64 {{ 1 }}"
+    ));
     reject(&format!(
         "{NONZERO}
         fn make(x: u64) -> Option[NonZeroU64] {{ Some(NonZeroU64 {{ value: x }}) }}
@@ -617,6 +629,9 @@ fn only_functions_that_can_write_a_refined_field_are_stepped() {
         "fn w(inout n: NonZeroU64) { n.value -%= 1; }",
         "fn clear(inout x: u64) { x = 0; } fn w(inout n: NonZeroU64) { clear(inout n.value); }",
         "impl NonZeroU64 { fn w(inout self) { self.value = 0; } }",
+        "fn w(inout o: Option[NonZeroU64]) {
+            match inout o { Some(NonZeroU64 { value: v }) => { v = 0; }, None => {} }
+        }",
     ] {
         declines(&format!(
             "{NONZERO} {UNMODELLED} {writer} fn main() -> u64 {{ 1 }}"
