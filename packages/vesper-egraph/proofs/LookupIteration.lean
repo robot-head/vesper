@@ -49,6 +49,7 @@ def OrdinaryPath (p : P) (lhs : Ex) (r : InfixInputs) (k : UInt8) (step : Binary
     let place := checkedPlace p r lhs 0 k
     let value := leftResult lhs rhs step.right_expr step.option_operator place.1 k
     ToOperator cursor.pos place.2 cursor ∧ cursor.t = place.2.t ∧
+    Settles (fun n => «bump$fuel» n place.2) (cursor.pos,afterBump cursor) ∧
     WrapperResult (afterBump cursor) (rhsEntry r step) r.report (rhs, q) ∧
     q.depth = (afterBump cursor).depth ∧
     Exhausted q depthKind q.max_depth r.report halted ∧
@@ -120,7 +121,7 @@ theorem core_step (labels : LabelPass) (skip : Skipping) (base : Shifter)
   let k := kind p
   let step := binary_step k 0 floor
   let min := floor.toUInt64
-  obtain ⟨halted, cursor, rhs, q, a, gate, path, table, result, depth, head⟩ :=
+  obtain ⟨halted, cursor, rhs, q, a, gate, path, table, bump, result, depth, head⟩ :=
     core_iteration labels skip lhs r p floor core
   let enter := (enteredDepth p halted).2
   let place := checkedPlace enter r lhs 0 k
@@ -136,7 +137,7 @@ theorem core_step (labels : LabelPass) (skip : Skipping) (base : Shifter)
   let value := leftResult lhs rhs step.right_expr step.option_operator place.1 k
   let applied := recordedDepth q exhausted value
   have ordinaryPath : OrdinaryPath enter lhs r k step applied :=
-    ⟨cursor, rhs, q, exhausted, path, table, result, depth, done, rfl⟩
+    ⟨cursor, rhs, q, exhausted, path, table, bump, result, depth, done, rfl⟩
   let checked := checkedWrite step.right_expr k lhs
   let action := continueStep LoopAction.done step p halted lhs (.again coerced) (.again applied)
   have positive := (loop_cost step valid checked (operandWork step) (Nat.le_refl _)).1

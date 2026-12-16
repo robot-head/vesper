@@ -88,7 +88,7 @@ theorem saved_first {p q : P} {pipe : Bool} {r : InfixInputs} {post : InnerPostf
     SavedIndex q entry t := by
   unfold FirstOperand at first
   split at first
-  · obtain ⟨cursor, value, walk, _, result, _⟩ := first
+  · obtain ⟨cursor, value, walk, _, _, result, _⟩ := first
     exact saved_wrap (key := .binary unaryPower false r.recursive) (saved_bump walk saved)
       (calls.binary _ _ _) result
   · exact saved_wrap (key := .postfix pipe post) saved (suffixes _ pipe) first
@@ -116,7 +116,7 @@ theorem saved_after_rhs {p : P} {r : InfixInputs} {k : UInt8} {lhs : Ex} {out : 
     {step : BinaryStep} (labels : LabelPass) (skip : Skipping) (calls : IndexCalls entry t r)
     (saved : SavedIndex p entry t) (path : OrdinaryPath p lhs r k step out) :
     SavedIndex out.2 entry t := by
-  obtain ⟨cursor, rhs, q, stopped, walk, _, result, _, halt, rfl⟩ := path
+  obtain ⟨cursor, rhs, q, stopped, walk, _, _, result, _, halt, rfl⟩ := path
   have place : SavedIndex (checkedPlace p r lhs 0 k).2 entry t := by
     unfold checkedPlace
     split
