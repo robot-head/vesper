@@ -473,6 +473,44 @@ fn aliases_that_double_at_every_step_hit_the_node_limit() {
 }
 
 #[test]
+fn an_alias_argument_the_body_drops_leaves_nothing_behind() {
+    accepted_source(
+        "type Ignore[X] = u64;
+type Wrap[T] = Ignore[T];
+fn f(x: Wrap[u8]) -> u64 { x }
+fn main() -> u64 { f(1) }",
+    );
+}
+
+#[test]
+fn a_hidden_alias_name_survives_the_ghost_projection() {
+    accepted_source(
+        "type T = u64;
+fn id[T](sink x: T) -> T { x }
+fn main() -> T { let ghost proof: u64 = 1; 0 }",
+    );
+}
+
+#[test]
+fn effect_arguments_count_toward_the_node_limit() {
+    let mut source =
+        String::from("effect E[A, B] { fn ping(in x: u64) -> u64; }\ntype D0 = u64;\n");
+    for step in 1..=40 {
+        source.push_str(&format!(
+            "type D{step} = fn() -> u64 eff [E[D{}, D{}]];\n",
+            step - 1,
+            step - 1
+        ));
+    }
+    source.push_str("fn f(in x: D40) -> u64 { 0 }\nfn main() -> u64 { 0 }");
+    let rows = rejected_source(&source, &[ALIAS_ERROR]);
+    assert_eq!(
+        rows[0]["message"],
+        "expanded type aliases exceed the node limit"
+    );
+}
+
+#[test]
 fn an_alias_names_the_storage_of_an_out_destination() {
     let scratch = Scratch::new();
     let path = scratch.write(
