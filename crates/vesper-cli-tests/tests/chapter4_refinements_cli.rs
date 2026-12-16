@@ -246,3 +246,14 @@ fn refined_alias_enum_payloads_are_never_erased_unchecked() {
     .codes();
     assert!(!ok);
 }
+
+#[test]
+fn refined_aliases_nested_in_tuples_are_never_erased_unchecked() {
+    let (ok, _) = Source::new(
+        "type Small = { v: u8 | v < 10 };
+        fn keep(x: Small) -> u8 { x }
+        fn main() -> u8 { let t: (Small, u8) = (100, 0); 0 }",
+    )
+    .codes();
+    assert!(!ok);
+}
