@@ -380,6 +380,7 @@ fn a_join_of_different_states_is_not_accepted() {
     ));
 }
 
+<<<<<<< HEAD
 /// The type with its transitions written as methods.
 const METHODS: &str = "struct Stats[@slot: u32, @n: u32] { pkts: u64 }
 impl Stats {
@@ -398,10 +399,40 @@ fn at_two[@slot: u32](inout s: Stats[@slot, @2]) -> u64 { s.pkts }
 fn with_methods(body: &str) -> String {
     format!(
         "{METHODS}fn main() -> u64 {{\n    let mut s: Stats[@7, @0] = Stats {{ pkts: 0 }};\n{body}\n}}\n"
+=======
+/// Calls that other index obligations ride on.
+const OBLIGATIONS: &str = "struct Stats[@slot: u32, @n: u32] { pkts: u64 }
+struct Tag[@t: u32] { x: u64 }
+fn at_one(inout s: Stats[@7, @1]) { s.pkts = s.pkts +% 10; }
+fn pass[T, @n: u32](in x: T, inout s: Stats[@7, @n] ~> Stats[@7, @(n + 1)]) {
+    s.pkts = s.pkts +% 1;
+}
+fn extra[@slot: u32, @n: u32, @e: u8](
+    inout s: Stats[@slot, @n] ~> Stats[@slot, @(n + 1)]
+) {
+    s.pkts = s.pkts +% 1;
+}
+fn tagged[@n: u32](inout s: Stats[@7, @n] ~> Stats[@7, @(n + 1)], in t: Tag[@n]) {
+    s.pkts = s.pkts +% 1;
+}
+fn scan() -> u64 {
+    let mut t: u64 = 0;
+    for i in 0..3 {
+        break;
+    }
+    t
+}
+";
+
+fn obligations(body: &str) -> String {
+    format!(
+        "{OBLIGATIONS}fn main() -> u64 {{\n    let mut s: Stats[@7, @0] = Stats {{ pkts: 0 }};\n{body}\n    s.pkts\n}}\n"
+>>>>>>> claude/chapter4-index-inference
     )
 }
 
 #[test]
+<<<<<<< HEAD
 fn method_calls_advance_the_state_of_the_receiver() {
     let source = with_methods(
         "    s.record();
@@ -445,5 +476,49 @@ fn a_method_call_in_the_wrong_state_is_rejected() {
         "    s.record_twice();
     s.record();
     at_two(inout s)",
+=======
+fn a_loop_elsewhere_does_not_stop_the_walk() {
+    // `scan` leaves its loop early but follows no stateful local.
+    let source = obligations(
+        "    extra[@7, @0, @5](inout s);
+    at_one(inout s);
+    let n = scan();",
+    );
+    accept(&source);
+    runs_to(&source, "11");
+}
+
+#[test]
+fn ordinary_type_arguments_are_left_alone() {
+    let source = obligations(
+        "    pass[u64, @0](5, inout s);
+    at_one(inout s);",
+    );
+    accept(&source);
+    runs_to(&source, "11");
+}
+
+#[test]
+fn written_indices_are_validated_before_they_are_erased() {
+    // `@e: u8` takes no 999.
+    reject(&obligations(
+        "    extra[@7, @0, @999](inout s);
+    at_one(inout s);",
+    ));
+}
+
+#[test]
+fn binders_used_by_other_indexed_types_are_not_erased() {
+    // `Tag[@n]` shares the binder, so the call is not followed.
+    not_accepted(&obligations(
+        "    let t: Tag[@0] = Tag { x: 0 };
+    tagged[@0](inout s, in t);
+    at_one(inout s);",
+    ));
+    not_accepted(&obligations(
+        "    let t: Tag[@7] = Tag { x: 0 };
+    tagged[@0](inout s, in t);
+    at_one(inout s);",
+>>>>>>> claude/chapter4-index-inference
     ));
 }
