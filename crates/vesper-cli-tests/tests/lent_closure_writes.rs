@@ -395,3 +395,18 @@ fn main() -> u64 {
         2,
     );
 }
+
+/// A scalar argument computed before the literal is copied out and keeps no
+/// loan, so the literal may write the name it read.
+#[test]
+fn writer_after_a_copied_scalar_argument_runs() {
+    runs(
+        r#"fn both(a: u64, f: fn(u64) -> u64) -> u64 { wrapping_add(a, f(1)) }
+fn main() -> u64 {
+    let mut s = 5;
+    both(wrapping_add(s, 1), |x: u64| { s = x; x })
+}
+"#,
+        7,
+    );
+}
