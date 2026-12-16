@@ -2034,13 +2034,45 @@ fn forget_place(inout fw: Fw, root: u32) {
     }
 }
 
-// `array_assign` and `array_element_write`: `a[i] op= v` and
-// `a.set(i, v)`, lowered to the array place and the (index, value) pair.
+fn ev_nested_array_target(in ck: Ck, inout fw: Fw, target: u32, outer: Ex) -> u32 {
+    let mut steps: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut cur = target;
+    loop {
+        let cur_ex = ck.ex(cur);
+        if cur_ex.kind == E_FIELD || (cur_ex.kind == E_INDEX && cur_ex.y == 0) {
+            steps.push(cur);
+            cur = cur_ex.x;
+        } else {
+            break;
+        }
+    }
+    let root_ex = ck.ex(cur);
+    if root_ex.kind != E_NAME {
+        return NONE32;
+    }
+    let mut si = steps.len();
+    while si != 0 {
+        si = wrapping_sub(si, 1);
+        let step_ex = ck.ex(u32_at(in steps, si));
+        if step_ex.kind == E_INDEX && step_ex.y == 0 {
+            let base_ty = ty_of(in ck, step_ex.x);
+            let n = array_len(in ck, base_ty);
+            let _i = ev(in ck, inout fw, step_ex.z);
+            if n != 0 && !array_index_total(in ck, in fw, step_ex.z, n) {
+                primitive_failure(inout fw, outer);
+            }
+        }
+    }
+    root_ex.x
+}
+
+// `array_assign` and `array_element_write`: `a[i] op= v`, nested `a[i][j] = v`,
+// and `a.set(i, v)`, lowered to the array place and the (index, value) pair.
 fn ev_array_write(in ck: Ck, inout fw: Fw, e: Ex) {
     let pair = ck.ex(e.z);
     let index = kid(in ck, pair, 0);
     let value = kid(in ck, pair, 1);
-    let root = place_root(in ck, e.x);
+    let root = ev_nested_array_target(in ck, inout fw, e.x, e);
     let base_ty = ty_of(in ck, e.x);
     let n = array_len(in ck, base_ty);
     let _i = ev(in ck, inout fw, index);
@@ -2081,7 +2113,24 @@ fn ev_assign(in ck: Ck, inout fw: Fw, e: Ex) {
     let target = ck.ex(e.x);
     let root = place_root(in ck, e.x);
     if root == NONE32 {
-        let _v = ev(in ck, inout fw, e.z);
+        let nested_root = ev_nested_array_target(in ck, inout fw, e.x, e);
+        let k = kind_of(in ck, e.x);
+        if op == B_SHL || op == B_SHR {
+            ev_shift_amount(in ck, inout fw, e, e.z, k, true);
+        } else {
+            let _v = ev(in ck, inout fw, e.z);
+        }
+        if op != 0 {
+            if k.bits != 0 && may_overflow(op, k) {
+                overflow_failure(inout fw, e);
+            }
+            if k.bits != 0 && (op == B_DIV || op == B_REM) && !nonzero(in ck, in fw, e.z) {
+                primitive_failure(inout fw, e);
+            }
+        }
+        if nested_root != NONE32 {
+            forget_place(inout fw, nested_root);
+        }
         return;
     }
     let path_empty = target.kind == E_NAME;
