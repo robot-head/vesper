@@ -379,3 +379,71 @@ fn a_join_of_different_states_is_not_accepted() {
     }",
     ));
 }
+
+/// The type with its transitions written as methods.
+const METHODS: &str = "struct Stats[@slot: u32, @n: u32] { pkts: u64 }
+impl Stats {
+    fn record[@slot: u32, @n: u32](inout self: Stats[@slot, @n] ~> Stats[@slot, @(n + 1)]) {
+        self.pkts = self.pkts +% 1;
+    }
+    fn record_twice[@slot: u32, @n: u32](inout self: Stats[@slot, @n] ~> Stats[@slot, @(n + 2)]) {
+        self.record();
+        self.record();
+    }
+    fn peek[@slot: u32, @n: u32](in self: Stats[@slot, @n]) -> u64 { self.pkts }
+}
+fn at_two[@slot: u32](inout s: Stats[@slot, @2]) -> u64 { s.pkts }
+";
+
+fn with_methods(body: &str) -> String {
+    format!(
+        "{METHODS}fn main() -> u64 {{\n    let mut s: Stats[@7, @0] = Stats {{ pkts: 0 }};\n{body}\n}}\n"
+    )
+}
+
+#[test]
+fn method_calls_advance_the_state_of_the_receiver() {
+    let source = with_methods(
+        "    s.record();
+    s.record();
+    at_two(inout s)",
+    );
+    accept(&source);
+    runs_to(&source, "2");
+    // Written index arguments are checked against the state, sums included.
+    let written = with_methods(
+        "    s.record[@7, @0]();
+    s.record[@7, @(0 + 1)]();
+    s.peek() +% at_two[@7](inout s)",
+    );
+    accept(&written);
+    runs_to(&written, "4");
+}
+
+#[test]
+fn a_method_may_call_methods_on_its_own_receiver() {
+    let source = with_methods(
+        "    s.record_twice();
+    at_two(inout s)",
+    );
+    accept(&source);
+    runs_to(&source, "2");
+}
+
+#[test]
+fn a_method_call_in_the_wrong_state_is_rejected() {
+    reject(&with_methods(
+        "    s.record();
+    at_two(inout s)",
+    ));
+    reject(&with_methods(
+        "    s.record();
+    s.record[@7, @5]();
+    at_two(inout s)",
+    ));
+    reject(&with_methods(
+        "    s.record_twice();
+    s.record();
+    at_two(inout s)",
+    ));
+}
