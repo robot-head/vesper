@@ -3970,6 +3970,121 @@ pub fn main() -> u64 { let key = Key::make(42); widen_u64(key.read()) }
                 QUOTIENT.replace("@respects ", ""),
                 "E1598",
             ),
+            (
+                "region-grade",
+                r#"
+fn put[r: Region](value: u64) -> RegionBox[r, u64] eff [r: Region @ <= 1] { r.box(value) }
+pub fn main() -> u64 eff [Region @ <= 4] {
+    region r(32) {
+        let first = put[r: Region](20u64);
+        let pair = r.slice(10u64, 12u64);
+        let tail = r.ref(10u64);
+        r.get(first) +% r.get(r.at(pair, 1u64)) +% r.get(tail)
+    }
+}
+"#,
+                r#"
+fn put[r: Region](value: u64) -> RegionBox[r, u64] eff [r: Region @ <= 1] { r.box(value) }
+pub fn main() -> u64 eff [Region @ <= 3] {
+    region r(32) {
+        let first = put[r: Region](20u64);
+        let pair = r.slice(10u64, 12u64);
+        let tail = r.ref(10u64);
+        r.get(first) +% r.get(r.at(pair, 1u64)) +% r.get(tail)
+    }
+}
+"#
+                .to_owned(),
+                "E1594",
+            ),
+            (
+                "const-time-and-exact-countdown",
+                r#"
+fn blend(flag: bool, a: u64, b: u64) -> u64 eff [ConstTime @ == 1] {
+    if flag { a +% 1 } else { b +% 1 }
+}
+fn steps(n: u32) -> u64 eff [Fuel @ == 3 * n + 1] {
+    if n == 0 { 0 } else { steps(n -% 1) +% 1 }
+}
+pub fn main() -> u64 { blend(true, 20, 0) +% steps(21) }
+"#,
+                r#"
+fn blend(flag: bool, a: u64, b: u64) -> u64 eff [ConstTime @ == 1] {
+    if flag { a +% 1 } else { b }
+}
+pub fn main() -> u64 { blend(true, 41, 42) }
+"#
+                .to_owned(),
+                "E1594",
+            ),
+            (
+                "affine-clock-and-fresh-ghost-force",
+                r#"
+affine struct Ticket { value: u64 }
+fn advance(sink t: Ticket) -> Ticket { Ticket { value: t.value +% 1 } }
+fn closed_tick[j: clock](x: u64) -> Later[j, u64] { delay[j](x +% 1) }
+fn run[k: clock](initial: u64) -> u64 {
+    let ghost _checked: u64 = force_tick[k](closed_tick[k](initial));
+    let out = guarded_fix[k](
+        Ticket { value: initial },
+        2,
+        |sink prior: Later[k, Ticket]| advance(force_tick[k](prior)),
+    );
+    out.value
+}
+pub fn main() -> u64 { run[u64](40) }
+"#,
+                r#"
+linear struct Token { value: u64 }
+fn run[k: clock]() -> u64 {
+    let out = guarded_fix[k](
+        Token { value: 42 },
+        1,
+        |sink prior: Later[k, Token]| force_tick[k](prior),
+    );
+    let Token { value } = out;
+    value
+}
+pub fn main() -> u64 { run[u64]() }
+"#
+                .to_owned(),
+                "E1598",
+            ),
+            (
+                "struct-quotient-projection",
+                r#"
+copy struct ListRepr { length: u64, capacity: u64 }
+fn same_len(in a: ListRepr, in b: ListRepr) -> bool { a.length == b.length }
+copy quotient ListView = repr ListRepr modulo same_len {
+    @respects pub fn with_capacity(cap: u64) -> ListView {
+        ListView { repr: ListRepr { length: 40, capacity: cap } }
+    }
+    @respects pub fn len(in self) -> u64 {
+        let current = self.repr.length;
+        current
+    }
+    @respects pub fn push_one(inout self) { self.repr.length = self.repr.length +% 1; }
+    @respects pub fn reserve_double(inout self) { self.repr.capacity = self.repr.capacity *% 2; }
+}
+pub fn main() -> u64 {
+    let mut xs = ListView::with_capacity(8);
+    xs.reserve_double();
+    xs.push_one();
+    xs.push_one();
+    xs.len()
+}
+"#,
+                r#"
+copy struct ListRepr { length: u64, capacity: u64 }
+fn same_len(in a: ListRepr, in b: ListRepr) -> bool { a.length == b.length }
+copy quotient ListView = repr ListRepr modulo same_len {
+    @respects pub fn cap(in self) -> u64 { self.repr.capacity }
+}
+pub fn main() -> u64 { 42 }
+"#
+                .to_owned(),
+                "E1598",
+            ),
         ] {
             let component = build_std(stem, &[], program);
             assert_eq!(
