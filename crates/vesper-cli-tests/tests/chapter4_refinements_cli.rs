@@ -234,3 +234,15 @@ fn refined_alias_fields_are_never_erased_unchecked() {
     .codes();
     assert!(!ok);
 }
+
+#[test]
+fn refined_alias_enum_payloads_are_never_erased_unchecked() {
+    let (ok, _) = Source::new(
+        "type Small = { v: u8 | v < 10 };
+        copy enum E { Value(Small) }
+        fn keep(x: Small) -> u8 { x }
+        fn main() -> u8 { let e = E::Value(100); match e { E::Value(n) => n } }",
+    )
+    .codes();
+    assert!(!ok);
+}
