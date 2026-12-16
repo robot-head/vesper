@@ -131,6 +131,15 @@ const LIBRARY_SUFFIX: &str = ".so";
 const LIBRARY_PREFIX: &str = "lib";
 const SPACE_FOR_TERMINATOR: usize = 1;
 const POINTER_BYTES: usize = std::mem::size_of::<u64>();
+/// The wire widths of the frame fields.
+const U32_BYTES: usize = std::mem::size_of::<u32>();
+const U64_BYTES: usize = std::mem::size_of::<u64>();
+/// A frame starts with its `op: u32`.
+const OPCODE_BYTES: usize = U32_BYTES;
+/// `next` reads the pending reply this many bytes at a time.
+const REPLY_WORD_BYTES: usize = U64_BYTES;
+/// A guest directory the preopens name relative paths against.
+const GUEST_CWD: &str = ".";
 const UTF16_UNIT_BYTES: usize = 2;
 const STDOUT_FD: c_int = 1;
 const STDERR_FD: c_int = 2;
@@ -180,6 +189,9 @@ pub struct ForeignHost {
     pending: Vec<u8>,
     cursor: usize,
     aside: Option<c_int>,
+    /// The guest path and host path of each preopened directory. Empty when
+    /// the guest and the host share one namespace.
+    mappings: Vec<(String, String)>,
 }
 
 struct Reader<'a> {
@@ -200,12 +212,12 @@ impl<'a> Reader<'a> {
     }
 
     fn u32(&mut self) -> Option<u32> {
-        self.take(4)
+        self.take(U32_BYTES)
             .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
     }
 
     fn u64(&mut self) -> Option<u64> {
-        self.take(8)
+        self.take(U64_BYTES)
             .map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap()))
     }
 
@@ -254,7 +266,49 @@ impl ForeignHost {
             pending: Vec::new(),
             cursor: 0,
             aside: None,
+            mappings: Vec::new(),
         }
+    }
+
+    /// A host that serves libraries only when `allowed`, resolving the
+    /// search directories a guest names through its preopened directories
+    /// (`guest`, `host`): a directory outside every preopen is not searched.
+    pub fn with_mappings(allowed: bool, mappings: Vec<(String, String)>) -> ForeignHost {
+        let mut host = ForeignHost::new(allowed);
+        host.mappings = mappings;
+        host
+    }
+
+    /// The host path of a guest search directory, if the guest can see it.
+    fn host_directory(&self, guest: &str) -> Option<String> {
+        if self.mappings.is_empty() {
+            return Some(guest.to_owned());
+        }
+        let relative = !guest.starts_with('/');
+        let mut best: Option<(usize, &str, &str)> = None;
+        for (prefix, host) in &self.mappings {
+            let rest = if relative && prefix == GUEST_CWD {
+                Some(guest)
+            } else if guest == prefix {
+                Some("")
+            } else {
+                guest.strip_prefix(prefix.as_str()).and_then(|rest| {
+                    rest.strip_prefix('/')
+                        .or(prefix.ends_with('/').then_some(rest))
+                })
+            };
+            if let Some(rest) = rest
+                && best.is_none_or(|(length, _, _)| prefix.len() > length)
+            {
+                best = Some((prefix.len(), host, rest));
+            }
+        }
+        let (_, host, rest) = best?;
+        Some(if rest.is_empty() {
+            host.to_owned()
+        } else {
+            format!("{}/{}", host.trim_end_matches('/'), rest)
+        })
     }
 
     /// Answers one request frame and leaves the reply pending: its length.
@@ -267,7 +321,7 @@ impl ForeignHost {
     /// The next eight bytes of the pending reply, little-endian, zero padded
     /// past its end.
     pub fn next_word(&mut self) -> u64 {
-        let mut word = [0u8; 8];
+        let mut word = [0u8; REPLY_WORD_BYTES];
         let end = (self.cursor + word.len()).min(self.pending.len());
         if self.cursor < end {
             word[..end - self.cursor].copy_from_slice(&self.pending[self.cursor..end]);
@@ -279,7 +333,7 @@ impl ForeignHost {
     /// Answers one request frame.
     pub fn exchange(&mut self, request: &[u8]) -> Vec<u8> {
         let reply = self.answer(request);
-        if request.get(..4) != Some(&OP_REPLAY.to_le_bytes()) {
+        if request.get(..OPCODE_BYTES) != Some(&OP_REPLAY.to_le_bytes()) {
             self.last_reply = reply.clone();
         }
         reply
@@ -328,13 +382,18 @@ impl ForeignHost {
         if count > MAX_SEARCH_DIRS {
             return None;
         }
-        let mut dirs = Vec::with_capacity(count);
+        let mut guest_dirs = Vec::with_capacity(count);
         for _ in 0..count {
-            dirs.push(std::str::from_utf8(reader.bytes(MAX_NAME_BYTES)?).ok()?);
+            guest_dirs.push(std::str::from_utf8(reader.bytes(MAX_NAME_BYTES)?).ok()?);
         }
         if !reader.finished() {
             return None;
         }
+        let host_dirs: Vec<String> = guest_dirs
+            .iter()
+            .filter_map(|dir| self.host_directory(dir))
+            .collect();
+        let dirs: Vec<&str> = host_dirs.iter().map(String::as_str).collect();
         if let Some(index) = self
             .libraries
             .iter()
@@ -518,6 +577,8 @@ impl ForeignHost {
             put_bytes(&mut out, bytes);
         }
         match result {
+            // A null string result is `None`: no text follows.
+            RESULT_CSTR | RESULT_CWSTR if raw == 0 => out.push(0),
             RESULT_CSTR => {
                 out.push(1);
                 // SAFETY: the library returned a NUL-terminated string.
@@ -872,6 +933,48 @@ mod tests {
         assert_eq!(reply[20], 1);
         assert_eq!(word(&reply, 21), 2);
         assert_eq!(&reply[25..27], b"/b");
+    }
+
+    #[test]
+    fn a_null_cstr_result_has_no_text() {
+        let mut host = ForeignHost::new(true);
+        let library = open(&mut host, "c");
+        let symbol = bind(&mut host, word(&library, 4), "strchr", false);
+        // strchr("abc", '/') finds nothing and answers NULL.
+        let reply = host.exchange(&call(
+            TARGET_SYMBOL,
+            u64::from(word(&symbol, 4)),
+            &[(0, 0), (u64::from(b'/'), NO_BUFFER)],
+            &[(0, b"abc\0")],
+            RESULT_CSTR,
+        ));
+        assert_eq!(status(&reply), STATUS_OK);
+        assert_eq!(reply[20], 0);
+        assert_eq!(reply.len(), 21);
+    }
+
+    #[test]
+    fn search_directories_go_through_the_preopens() {
+        let host = ForeignHost::with_mappings(
+            true,
+            vec![
+                ("/project".into(), "/srv/project".into()),
+                ("/project/deep".into(), "/mnt/deep".into()),
+                (".".into(), "/work".into()),
+            ],
+        );
+        let host_path = |guest: &str| host.host_directory(guest);
+        assert_eq!(
+            host_path("/project/lib").as_deref(),
+            Some("/srv/project/lib")
+        );
+        assert_eq!(host_path("/project").as_deref(), Some("/srv/project"));
+        assert_eq!(host_path("/project/deep/x").as_deref(), Some("/mnt/deep/x"));
+        assert_eq!(host_path("/projectile"), None);
+        assert_eq!(host_path("/etc"), None);
+        assert_eq!(host_path("tests/lib").as_deref(), Some("/work/tests/lib"));
+        let shared = ForeignHost::new(true);
+        assert_eq!(shared.host_directory("/etc").as_deref(), Some("/etc"));
     }
 
     #[test]
