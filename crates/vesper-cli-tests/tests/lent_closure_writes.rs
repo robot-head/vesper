@@ -410,3 +410,19 @@ fn main() -> u64 {
         7,
     );
 }
+
+/// A mutable element view of a captured sequence writes the sequence.
+#[test]
+fn writes_through_a_mutable_element_view() {
+    runs(
+        r#"fn apply(f: fn(u64) -> u64) -> u64 { wrapping_add(f(1), f(2)) }
+fn main() -> u64 {
+    let mut xs = ChunkSeq::new[u64]();
+    xs.push(0);
+    apply(|x: u64| { match xs.try_get_mut(0) { Option::Some(v) => { v = x; x }, Option::None => 0 } });
+    xs.try_get(0).unwrap_or(99)
+}
+"#,
+        2,
+    );
+}
