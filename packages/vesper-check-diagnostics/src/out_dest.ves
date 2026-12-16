@@ -441,17 +441,46 @@ fn proven_index(in a: Ast, in writes: Writes, id: u32) -> Option[u64] {
 
 // The upper bound of an interval: a proven index, or the `len()` call the
 // parser spells for an omitted bound, which stands for the whole extent.
-fn proven_limit(in a: Ast, inout writes: Writes, id: u32) -> Option[u64] {
+fn proven_limit(in a: Ast, inout writes: Writes, id: u32, base: u32) -> Option[u64] {
     let e = expr_at(in a, id);
     if e.kind == EX_CALL && list_len(in a, e.c) == 0 {
         let method = expr_at(in a, e.a);
         if method.kind == EX_FIELD && named(in a, method.b, LENGTH) {
+            // Only the indexed base's own `len()` is its whole extent.
+            if !same_place(in a, in writes, method.a, base) {
+                return Option::None;
+            }
             // The copy of the base in `base.len()` never reads it.
             writes.approved.push(method.a);
             return Option::Some(OPEN_END);
         }
     }
     proven_index(in a, in writes, id)
+}
+
+// Whether two expressions spell the same place: names, fields and indices
+// that are proven constants.
+fn same_place(in a: Ast, in writes: Writes, left: u32, right: u32) -> bool {
+    let x = expr_at(in a, left);
+    let y = expr_at(in a, right);
+    if x.kind != y.kind {
+        return false;
+    }
+    if x.kind == EX_NAME {
+        return x.a == y.a;
+    }
+    if x.kind == EX_FIELD {
+        return x.b == y.b && same_place(in a, in writes, x.a, y.a);
+    }
+    if x.kind == INDEX {
+        let at = match proven_index(in a, in writes, x.b) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        return proven_index(in a, in writes, y.b) == Option::Some(at)
+            && same_place(in a, in writes, x.a, y.a);
+    }
+    false
 }
 
 // The direct child of `parent` named `name`.
@@ -546,7 +575,7 @@ fn access_leaves(
             let range = expr_at(in a, e.b);
             if range.kind == EX_BINARY && named(in a, range.a, HALF_OPEN) {
                 let low = proven_index(in a, in writes, range.b)?;
-                let high = proven_limit(in a, inout writes, range.c)?;
+                let high = proven_limit(in a, inout writes, range.c, e.a)?;
                 segments.push(SEGMENT_VIEW);
                 segments.push(low);
                 segments.push(high);
