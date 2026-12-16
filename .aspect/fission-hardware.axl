@@ -12,6 +12,15 @@ _POOL_FITS = "tests/escrow_pool/fits"
 _POOL_UNDERSIZED = "tests/escrow_pool/undersized"
 _POOL_REJECTION = "E0406"
 _BUILD_FAILURE = 1
+# A `?` that returns `Err` while a reaped obligation is live: its Lean model
+# splits the `let` into an `.ok` and an `.error` arm, and the error arm runs
+# the reaper before it returns (manuscript §6.6).
+_EARLY_RETURN = _SUITE + "/early_return_reaps.ves"
+_EARLY_RETURN_LEAN = "early_return_reaps.lean"
+_LEAN_SPLIT = "«$block_step_0»"
+_LEAN_OK_ARM = "«Except».«ok»"
+_LEAN_ERROR_ARM = "«Except».«error»"
+_LEAN_REAP = "«$reap$Tx» "
 
 def _build_argv(work, source, component):
     return [
@@ -38,6 +47,21 @@ def _check_components(ctx, root, wasmtime):
     if exit_code(rejected.status) != _BUILD_FAILURE or _POOL_REJECTION not in rejected.stderr + rejected.stdout:
         fail("%s built, but its escrow pool is too small" % _POOL_UNDERSIZED)
 
+def _check_lean(ctx, root, wasmtime):
+    work = scratch_dir(ctx, "vesper-fission-lean-")
+    check(ctx, wasmtime, [
+        "run", "--dir", ".::.", "--dir", work + "::/out",
+        "--env", "VESPER_BUILD_UI=simple", "--argv0", "vesper", _CLI,
+        "emit", "--emit", "lean", _EARLY_RETURN, "-o", "/out/" + _EARLY_RETURN_LEAN,
+    ], root)
+    lines = ctx.std.fs.read_to_string(work + "/" + _EARLY_RETURN_LEAN).split("\n")
+    split = [line for line in lines if line.startswith("@[simp] def " + _LEAN_SPLIT) and _LEAN_OK_ARM in line and _LEAN_ERROR_ARM in line]
+    reaped = [line for line in lines if _LEAN_REAP in line and _LEAN_ERROR_ARM in line]
+    if not split:
+        fail("%s: the Lean model has no .ok and .error arms for the `?`" % _EARLY_RETURN)
+    if not reaped:
+        fail("%s: the Lean model's .error arm does not run the reaper" % _EARLY_RETURN)
+
 def _run(ctx):
     if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
         fail("Continuation hardware tests require Linux x86-64")
@@ -50,6 +74,7 @@ def _run(ctx):
     wasmtime = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
     check(ctx, "bazel", ["build", "//:cli_wasm", "--remote_download_toplevel"], root)
     _check_components(ctx, root, wasmtime)
+    _check_lean(ctx, root, wasmtime)
     check(ctx, wasmtime, [
         "run", "--dir", ".::.", "--env", "VESPER_BUILD_UI=simple", "--argv0", "vesper", _CLI,
         "test", _SUITE, "--engines", "all", "--no-cache",

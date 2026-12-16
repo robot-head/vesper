@@ -2,10 +2,10 @@
 // Elaborate lexical suspension cuts into ordinary typed control flow. Both
 // exits then go through the same linear checker as handwritten code.
 use @vesper/ast::{
-    Ast, ArgNode, ClauseNode, EffectsNode, ExprNode, FnNode, ListRef, ParamNode, PatNode, StmtNode,
-    TypeNode, PAT_CONSTRUCTOR, BOUNDED_EFFECT_GRADE_NAME, EX_NAME, EX_CALL, EX_FIELD, EX_BLOCK,
-    EX_TUPLE, EX_IF, EX_UNARY, EX_BINARY, TYPE_NAMED, TYPE_TUPLE, ast_clone_in_heap, expr_at,
-    list_at, list_len, none, pat_at, type_name
+    Ast, ArgNode, ClauseNode, EffectNode, EffectsNode, ExprNode, FnNode, ListRef, ParamNode,
+    PatNode, StmtNode, TypeNode, PAT_CONSTRUCTOR, BOUNDED_EFFECT_GRADE_NAME, EX_NAME, EX_CALL,
+    EX_FIELD, EX_BLOCK, EX_TUPLE, EX_IF, EX_UNARY, EX_BINARY, TYPE_NAMED, TYPE_TUPLE,
+    ast_clone_in_heap, expr_at, list_at, list_len, none, pat_at, type_name
 };
 use @vesper/check-collect::{name_is, name_text};
 use @vesper/ast::{EX_LITERAL, LIT_INT, LIT_BOOL, Lit, lit_at, type_at};
@@ -17,7 +17,7 @@ use @vesper/sundance::terms::{
     Op, KIND_UNSIGNED, MAX_TERM_WIDTH, PROVED, binary, constant, context, prove
 };
 use @vesper/ast::{ItemNode};
-use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::types::{RESULT_NAME, TyPass};
 use @vesper/check-data::util::{n32, u32_at};
 use @vesper-std/arena::{idx_from_raw};
 use self::gate_diagnostic::{GateDiagnostic, GateReason, gate_message, reject_gate};
@@ -42,6 +42,8 @@ const INTERVAL: Str = "..";
 const SLICE: Str = "Slice";
 const RESULT_OK: Str = "Result::Ok";
 const RESULT_ERR: Str = "Result::Err";
+// The payload an early return that reaps binds, then returns.
+const REAPED_ERROR: Str = "$reaped_error";
 const EX_STRUCT: u8 = 4;
 const EX_INDEX: u8 = 8;
 const EX_TRY: u8 = 9;
@@ -1613,7 +1615,21 @@ fn check_slice(in a: Ast, inout p: Proof, h: ExprNode, cut: Cut, at: ExprNode) {
 // continuation at every hop. Move a closed handler down to the owning
 // frame so its rollback still sees that frame's bindings. Never change
 // a public signature or specialize a function shared by two callers.
-fn sole_callee(in a: Ast, tail: u32, effect: u32) -> Option[u32] {
+// Whether two effect instances name the same effect with the same type
+// arguments (`Fail[u64]` forwards to a handler of `Fail[u64]`).
+fn same_instance(in a: Ast, left: EffectNode, right: EffectNode) -> bool {
+    if left.name != right.name || list_len(in a, left.args) != list_len(in a, right.args) {
+        return false;
+    }
+    for i in 0..list_len(in a, left.args) {
+        if !same_loan_type(in a, list_at(in a, left.args, i), list_at(in a, right.args, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sole_callee(in a: Ast, tail: u32, effect: EffectNode) -> Option[u32] {
     let x = expr_at(in a, tail);
     if x.kind != EX_CALL {
         return Option::None;
@@ -1645,7 +1661,7 @@ fn sole_callee(in a: Ast, tail: u32, effect: u32) -> Option[u32] {
         let mut forwards = false;
         for j in 0..list_len(in a, row.instances) {
             let e = a.effect_nodes.at(widen_u64(list_at(in a, row.instances, j)))?;
-            if e.name == effect && list_len(in a, e.args) == 0 {
+            if same_instance(in a, e, effect) {
                 forwards = true;
             } else if !quarantine_name(in a, e.name) {
                 return Option::None;
@@ -1694,7 +1710,7 @@ fn forwarding(in a: Ast, inout p: Proof, h: ExprNode, id: u32) -> bool {
         let mut chain = ChunkSeq::new[u32]();
         let mut body = outer;
         while chain.len() < a.fns.len() {
-            if let Option::Some(index) = sole_callee(in a, body.b, effect.name) {
+            if let Option::Some(index) = sole_callee(in a, body.b, effect) {
                 chain.push(index);
                 if let Option::Some(worker) = a.fns.at(widen_u64(index)) {
                     body = expr_at(in a, worker.body);
@@ -2061,6 +2077,182 @@ fn agree(inout p: Proof, in branch: ChunkSeq[Ticket], at: ExprNode) {
     }
 }
 
+// Whether `f` returns `Result` and its row cannot hold `Fail`: there `e?`
+// returns `Err` from `f` instead of raising (manuscript `TryExpr`).
+fn returns_err(in a: Ast, f: FnNode) -> bool {
+    if !name_is(in a, type_name(in a, f.result), in RESULT_NAME) {
+        return false;
+    }
+    if let Option::Some(row) = a.effects.at(widen_u64(f.effects)) {
+        if row.tail != none() {
+            return false;
+        }
+        for j in 0..list_len(in a, row.instances) {
+            if let Option::Some(e) = a.effect_nodes.at(widen_u64(list_at(in a, row.instances, j))) {
+                if name_is(in a, e.name, in FAIL_EFFECT) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+// Whether `e` sits in a handled body, where `?` may raise, or in a closure,
+// whose return it would be.
+fn enclosed(in a: Ast, e: ExprNode) -> bool {
+    for i in 0..a.exprs.len() {
+        let x = expr_at(in a, n32(i));
+        if (x.kind == EX_HANDLE || x.kind == EX_CLOSURE) && x.start <= e.start && e.end <= x.end {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the use `id` of a binding keeps it whole: an explicit `in` or
+// `inout` argument, or a field read or write that is not a method call.
+fn lent(in a: Ast, id: u32) -> bool {
+    for i in 0..a.args.len() {
+        if let Option::Some(b) = a.args.at(i) {
+            if b.expr == id {
+                return b.explicit && (b.pass == TyPass::In || b.pass == TyPass::Inout);
+            }
+        }
+    }
+    for i in 0..a.exprs.len() {
+        let x = expr_at(in a, n32(i));
+        if x.kind == EX_FIELD && x.a == id {
+            for j in 0..a.exprs.len() {
+                let y = expr_at(in a, n32(j));
+                if y.kind == EX_CALL && y.a == n32(i) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+    false
+}
+
+// Whether every use of the ticket's binding between its creation and
+// `before` keeps it whole. A move the walk does not follow (a method
+// receiver, a field initializer, a rebinding) keeps the binding out of an
+// early return's reap, which the linear checker then rejects as before.
+fn untouched(in a: Ast, t: Ticket, before: u64) -> bool {
+    let after = widen_u64(expr_at(in a, t.call).end);
+    for i in 0..a.exprs.len() {
+        let x = expr_at(in a, n32(i));
+        let at = widen_u64(x.start);
+        if x.kind == EX_NAME && x.a == t.name && at >= after && at < before && !lent(in a, n32(i)) {
+            return false;
+        }
+    }
+    true
+}
+
+// [T-Let-Fission] for a `?` that returns `Err` from `f`: statement `i` of
+// `body`, `let p = e?;` or `e?;`, with live linear values that all have a
+// reaper, becomes `match e { Result::Ok(p) => { rest }, Result::Err(err) =>
+// { reaps; return Result::Err(err) } }`, reaping the newest first, in the
+// block `target` that holds the statements from `from` on. Answers the new
+// `Ok` block, or none when the statement is left to the linear checker.
+fn early_reap(
+    in a: Ast,
+    inout p: Proof,
+    f: FnNode,
+    body: ExprNode,
+    i: u64,
+    target: u32,
+    from: u64
+) -> u32 {
+    let stmt = statement(in a, body, i);
+    let x = expr_at(in a, stmt.value);
+    if x.kind != EX_TRY || (stmt.kind != LET && stmt.kind != STMT_EXPR) {
+        return none();
+    }
+    if !returns_err(in a, f) || enclosed(in a, x) {
+        return none();
+    }
+    let mut reaped = ChunkSeq::new[Ticket]();
+    let mut any = false;
+    let live = snapshot(in p);
+    for k in 0..live.len() {
+        if let Option::Some(t) = live.try_get(k) {
+            if !t.active {
+                continue;
+            }
+            if reaper(in a, t.owner) == none() || !untouched(in a, t, widen_u64(x.start)) {
+                return none();
+            }
+            reaped.push(t);
+            any = true;
+        }
+    }
+    if !any {
+        return none();
+    }
+    p.next = x.start +% 1;
+    let mut rest = ChunkSeq::new[u32]();
+    let next = i +% 1;
+    for j in next..list_len(in a, body.a) {
+        rest.push(list_at(in a, body.a, j));
+    }
+    let rest_list = words(inout p, in rest);
+    let normal = fresh(inout p, EX_BLOCK, rest_list, body.b, none());
+    let mut ok_pat = stmt.pat;
+    if stmt.kind == STMT_EXPR {
+        ok_pat = p.ast
+            .pats
+            .alloc(PatNode {
+                kind: WILDCARD,
+                start: x.start,
+                end: x.end,
+                a: none(),
+                b: none(),
+                c: none()
+            })
+            .raw();
+    }
+    let error = fresh_name(inout p, in REAPED_ERROR, widen_u64(x.start));
+    let error_pat = p.ast
+        .pats
+        .alloc(PatNode { kind: BIND, start: x.start, end: x.end, a: error, b: none(), c: none() })
+        .raw();
+    let mut reaps = ChunkSeq::new[u32]();
+    let mut k = reaped.len();
+    while k != 0 {
+        k = k -% 1;
+        if let Option::Some(t) = reaped.try_get(k) {
+            reaps.push(rollback(in a, inout p, x, t));
+        }
+    }
+    p.next = x.start +% 1;
+    let err_ctor = p.ast.names.intern(in RESULT_ERR).id();
+    let callee = fresh(inout p, EX_NAME, err_ctor, none(), none());
+    let payload = fresh(inout p, EX_NAME, error, none(), none());
+    let mut args = ChunkSeq::new[u32]();
+    args.push(argument(inout p, TyPass::Sink, payload));
+    let arg_list = words(inout p, in args);
+    let exit_value = fresh(inout p, EX_CALL, callee, 0, arg_list);
+    let exit = fresh(inout p, EX_RETURN, exit_value, none(), none());
+    let reap_list = words(inout p, in reaps);
+    let failure = fresh(inout p, EX_BLOCK, reap_list, exit, none());
+    let mut arms = ChunkSeq::new[u32]();
+    arms.push(try_pattern(inout p, x, in RESULT_OK, ok_pat));
+    arms.push(normal);
+    arms.push(try_pattern(inout p, x, in RESULT_ERR, error_pat));
+    arms.push(failure);
+    let cases = words(inout p, in arms);
+    let split = fresh(inout p, EX_MATCH, x.a, cases, none());
+    let mut kept = ChunkSeq::new[u32]();
+    for j in from..i {
+        kept.push(list_at(in a, body.a, j));
+    }
+    block(inout p, target, in kept, split);
+    normal
+}
+
 fn walk(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
     if id == none() {
         return;
@@ -2089,8 +2281,18 @@ fn walk(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
         },
         EX_BLOCK => {
             let floor = p.live.len();
+            // The block whose statements from `from` on are still the
+            // source's: each reaping `?` moves the rest into its `Ok` arm.
+            let mut target = id;
+            let mut from: u64 = 0;
             for i in 0..list_len(in a, x.a) {
-                visit_stmt(in a, inout p, f, statement(in a, x, i));
+                let stmt = statement(in a, x, i);
+                visit_stmt(in a, inout p, f, stmt);
+                let rest = early_reap(in a, inout p, f, x, i, target, from);
+                if rest != none() {
+                    target = rest;
+                    from = i +% 1;
+                }
             }
             walk(in a, inout p, f, x.b, none());
             p.live.truncate(floor);
