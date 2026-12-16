@@ -402,6 +402,34 @@ theorem rejection_sound (ok : certify start eof rows k f h table)
   rw [bad] at good
   contradiction
 
+theorem execute_trace_unique (ok : certify start eof rows k f h table)
+    {fuel₁ fuel₂ : Nat} {input : List T} {t₁ t₂ : Array Nat}
+    (h₁ : execute (fromRows start eof rows) k (choose table) fuel₁ #[.ref start] input #[] = .ok t₁)
+    (h₂ : execute (fromRows start eof rows) k (choose table) fuel₂ #[.ref start] input #[] = .ok t₂) :
+    t₁ = t₂ := by
+  have c₁ := (certified_execution ok fuel₁ input t₁.toList).mp (by simp [h₁, Except.toOption])
+  have c₂ := (certified_execution ok fuel₂ input t₂.toList).mp (by simp [h₂, Except.toOption])
+  have chk := (Bool.and_eq_true_iff.mp ok).1
+  have eq := trace_unique (closed chk) (disjoint chk) c₁.1 c₂.1
+  simpa using congrArg List.toArray eq
+
+theorem execute_outcome_complete (ok : certify start eof rows k f h table)
+    (fuel : Nat) (input : List T) :
+    (∃ trace, execute (fromRows start eof rows) k (choose table) fuel #[.ref start] input #[] = .ok trace ∧
+      Derives (fromRows start eof rows) [.ref start] input trace.toList ∧
+      input.length + trace.size ≤ fuel) ∨
+    execute (fromRows start eof rows) k (choose table) fuel #[.ref start] input #[] = .error .exhausted ∨
+    (execute (fromRows start eof rows) k (choose table) fuel #[.ref start] input #[] = .error .rejected ∧
+      ∀ trace, ¬ Derives (fromRows start eof rows) [.ref start] input trace) := by
+  cases res : execute (fromRows start eof rows) k (choose table) fuel #[.ref start] input #[] with
+  | ok trace =>
+    have c := (certified_execution ok fuel input trace.toList).mp (by simp [res, Except.toOption])
+    exact Or.inl ⟨trace, rfl, c.1, by simpa using c.2⟩
+  | error e =>
+    cases e with
+    | exhausted => exact Or.inr (Or.inl rfl)
+    | rejected => exact Or.inr (Or.inr ⟨rfl, rejection_sound ok res⟩)
+
 end Vesper.GrammarNonMalleability.LL.Certificate
 
 /-! Tab-separated Rust grammar certificates. A terminal and a reference
@@ -894,3 +922,459 @@ theorem cast_execution (g : Grammar String String) (table : Decisions String Str
   by_cases included : target ∈ targets <;> simp [included, rhs]
 
 end Vesper.GrammarNonMalleability.LL.Certificate.Casts
+
+namespace Vesper.GrammarNonMalleability.LL.Certificate.PassModes
+
+inductive Mode where
+  | inMode
+  | inoutMode
+  | outMode
+  | sinkMode
+  | escrowMode
+  deriving DecidableEq
+
+def modes : List Mode := [.inMode, .inoutMode, .outMode, .sinkMode, .escrowMode]
+def nonterminal : String := "PassMode"
+def sampleFollow : String := "LowerIdent"
+def width : Nat := 2
+
+def spelling : Mode → String
+  | .inMode => "in"
+  | .inoutMode => "inout"
+  | .outMode => "out"
+  | .sinkMode => "sink"
+  | .escrowMode => "escrow"
+
+def index : Mode → Nat
+  | .inMode => 0
+  | .inoutMode => 1
+  | .outMode => 2
+  | .sinkMode => 3
+  | .escrowMode => 4
+
+def spellings : List String := modes.map spelling
+
+def production (m : Mode) : List (Symbol String String) :=
+  [.terminal (spelling m)]
+
+def accepts (table : Decisions String String) (m : Mode) : Bool :=
+  match table[nonterminal]? with
+  | none => false
+  | some row =>
+    row[[spelling m, sampleFollow]]? == some (index m) &&
+    row.toList.all fun (word, i) =>
+      match word with
+      | [head, _] => (head != spelling m || i == index m) && spellings.contains head
+      | _ => false
+
+def checks (g : Grammar String String) (table : Decisions String String) : Bool :=
+  modes.all fun m =>
+    ((g.rules nonterminal)[index m]?).map (List.map Wire.encodeSymbol) ==
+      some ((production m).map Wire.encodeSymbol) && accepts table m
+
+theorem mode_choices (g : Grammar String String) (table : Decisions String String)
+    (ok : checks g table) (m : Mode) (next : String) :
+    (g.rules nonterminal)[index m]? = some (production m) ∧
+    choose table nonterminal [spelling m, sampleFollow] = some (index m) ∧
+    (∀ i, choose table nonterminal [spelling m, next] = some i → i = index m) ∧
+    (∀ head, head ∉ spellings → choose table nonterminal [head, next] = none) := by
+  have listed : m ∈ modes := by cases m <;> simp [modes]
+  obtain ⟨rows, choices⟩ := Bool.and_eq_true_iff.mp (List.all_eq_true.mp ok m listed)
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · cases eq : (g.rules nonterminal)[index m]? with
+    | none => simp [eq] at rows
+    | some body =>
+      have same : body.map Wire.encodeSymbol = (production m).map Wire.encodeSymbol := by
+        simpa [eq] using rows
+      have back := congrArg (fun xs => xs.mapM Wire.symbol) same
+      simpa only [Wire.symbols_roundtrip] using back
+  · cases outer : table[nonterminal]? with
+    | none => simp [accepts, outer] at choices
+    | some row =>
+      simp only [accepts, outer, Bool.and_eq_true] at choices
+      simpa [choose, outer] using choices.1
+  · intro i hit
+    cases outer : table[nonterminal]? with
+    | none => simp [choose, outer] at hit
+    | some row =>
+      simp only [accepts, outer, Bool.and_eq_true] at choices
+      have inner : row[[spelling m, next]]? = some i := by simpa [choose, outer] using hit
+      have mem := List.all_eq_true.mp choices.2 ([spelling m, next], i)
+        (Std.HashMap.mem_toList_iff_getElem?_eq_some.mpr inner)
+      simp at mem
+      exact mem.1
+  · intro head notMode
+    cases outer : table[nonterminal]? with
+    | none => simp [choose, outer]
+    | some row =>
+      simp only [accepts, outer, Bool.and_eq_true] at choices
+      simp only [choose, outer, Option.bind_some, Option.bind_eq_bind]
+      cases inner : row[[head, next]]? with
+      | none => rfl
+      | some i =>
+        have mem := List.all_eq_true.mp choices.2 ([head, next], i)
+          (Std.HashMap.mem_toList_iff_getElem?_eq_some.mpr inner)
+        simp [notMode] at mem
+
+theorem mode_prediction (start eof : String) (rows : List (Row String String))
+    (f h : Facts String String) (table : Decisions String String)
+    (certified : certify start eof rows width f h table)
+    (ok : checks (fromRows start eof rows) table) (m : Mode) (i : Nat) :
+    (∃ rhs, ((fromRows start eof rows).rules nonterminal)[i]? = some rhs ∧
+      predict width (denotes f) (denotes h) nonterminal rhs [spelling m, sampleFollow]) ↔
+    i = index m := by
+  rw [← decision_iff certified, (mode_choices _ table ok m sampleFollow).2.1]
+  simp [eq_comm]
+
+theorem mode_execution (g : Grammar String String) (table : Decisions String String)
+    (ok : checks g table) (m : Mode) (next : String) (rest : List String)
+    (stack : Array (Symbol String String)) (trace : Array Nat) (n : Nat)
+    (pred : choose table nonterminal [spelling m, next] = some (index m)) :
+    let input := spelling m :: next :: rest
+    execute g width (choose table) (n + 1) (stack.push (.ref nonterminal)) input trace =
+      execute g width (choose table) n (stack ++ (production m).reverse.toArray)
+        input (trace.push (index m)) := by
+  intro input
+  have rhs := (mode_choices g table ok m next).1
+  have look : lookahead width g.eof input = [spelling m, next] := by
+    rw [prefix_eq]; rfl
+  rw [execute]
+  simp only [Array.back?_push, Array.pop_push, look, pred, rhs]
+
+end Vesper.GrammarNonMalleability.LL.Certificate.PassModes
+
+namespace Vesper.GrammarNonMalleability.LL.Certificate.Brackets
+
+def nonterminal : String := "BracketPostfixTail"
+def width : Nat := 2
+def checkedIndex : Nat := 0
+def effIndex : Nat := 1
+def atIndex : Nat := 2
+def primIndex : Nat := 3
+def checkedStarters : List String := ["IntLit", "LowerIdent"]
+def argDelims : List String := [",", "]"]
+def wireNames : List String := ["u16le", "u32le", "u64le", "u16be", "u32be", "u64be"]
+def floatNames : List String := ["f32", "f64"]
+
+def checkedProduction : List (Symbol String String) :=
+  [.terminal "?", .ref "Expr", .terminal "]"]
+
+def primProduction : List (Symbol String String) :=
+  [.ref "PrimType", .ref "GenericCallTail"]
+
+def acceptsRow (table : Decisions String String) : Bool :=
+  match table[nonterminal]? with
+  | none => false
+  | some row =>
+    checkedStarters.all (fun next => row[["?", next]]? == some checkedIndex) &&
+    wireNames.all (fun w => argDelims.all fun d => row[[w, d]]? == some primIndex) &&
+    floatNames.all (fun fl => argDelims.all fun d => row[[fl, d]]? == some primIndex) &&
+    row.toList.all fun (word, i) =>
+      match word with
+      | [head, _] =>
+        if head == "?" then i == checkedIndex
+        else !wireNames.contains head || i == primIndex
+      | _ => true
+
+def checks (g : Grammar String String) (table : Decisions String String) : Bool :=
+  ((g.rules nonterminal)[checkedIndex]?).map (List.map Wire.encodeSymbol) ==
+    some (checkedProduction.map Wire.encodeSymbol) &&
+  ((g.rules nonterminal)[primIndex]?).map (List.map Wire.encodeSymbol) ==
+    some (primProduction.map Wire.encodeSymbol) &&
+  acceptsRow table
+
+private theorem rule_eq_of_encoded {g : Grammar String String} {idx : Nat}
+    {expected : List (Symbol String String)}
+    (h : (((g.rules nonterminal)[idx]?).map (List.map Wire.encodeSymbol) ==
+      some (expected.map Wire.encodeSymbol)) = true) :
+    (g.rules nonterminal)[idx]? = some expected := by
+  cases eq : (g.rules nonterminal)[idx]? with
+  | none => simp [eq] at h
+  | some body =>
+    have same : body.map Wire.encodeSymbol = expected.map Wire.encodeSymbol := by
+      simpa [eq] using h
+    have back := congrArg (fun xs => xs.mapM Wire.symbol) same
+    simpa only [Wire.symbols_roundtrip] using back
+
+theorem checked_index_choice (g : Grammar String String) (table : Decisions String String)
+    (ok : checks g table) :
+    (g.rules nonterminal)[checkedIndex]? = some checkedProduction ∧
+    (∀ next, next ∈ checkedStarters → choose table nonterminal ["?", next] = some checkedIndex) ∧
+    (∀ next i, choose table nonterminal ["?", next] = some i → i = checkedIndex) := by
+  simp only [checks, Bool.and_eq_true] at ok
+  refine ⟨rule_eq_of_encoded ok.1.1, ?_, ?_⟩
+  · intro next hmem
+    cases outer : table[nonterminal]? with
+    | none => simp [acceptsRow, outer] at ok
+    | some row =>
+      simp only [acceptsRow, outer, Bool.and_eq_true] at ok
+      simpa [choose, outer] using List.all_eq_true.mp ok.2.1.1.1 next hmem
+  · intro next i hit
+    cases outer : table[nonterminal]? with
+    | none => simp [choose, outer] at hit
+    | some row =>
+      simp only [acceptsRow, outer, Bool.and_eq_true] at ok
+      have inner : row[["?", next]]? = some i := by simpa [choose, outer] using hit
+      have mem := List.all_eq_true.mp ok.2.2 (["?", next], i)
+        (Std.HashMap.mem_toList_iff_getElem?_eq_some.mpr inner)
+      simpa using mem
+
+theorem wire_choices (g : Grammar String String) (table : Decisions String String)
+    (ok : checks g table) :
+    (g.rules nonterminal)[primIndex]? = some primProduction ∧
+    (∀ w, w ∈ wireNames → ∀ d, d ∈ argDelims → choose table nonterminal [w, d] = some primIndex) ∧
+    (∀ w next i, w ∈ wireNames → choose table nonterminal [w, next] = some i → i = primIndex) := by
+  simp only [checks, Bool.and_eq_true] at ok
+  refine ⟨rule_eq_of_encoded ok.1.2, ?_, ?_⟩
+  · intro w hw d hd
+    cases outer : table[nonterminal]? with
+    | none => simp [acceptsRow, outer] at ok
+    | some row =>
+      simp only [acceptsRow, outer, Bool.and_eq_true] at ok
+      have hrow := List.all_eq_true.mp ok.2.1.1.2 w hw
+      simpa [choose, outer] using List.all_eq_true.mp hrow d hd
+  · intro w next i hw hit
+    cases outer : table[nonterminal]? with
+    | none => simp [choose, outer] at hit
+    | some row =>
+      simp only [acceptsRow, outer, Bool.and_eq_true] at ok
+      have inner : row[[w, next]]? = some i := by simpa [choose, outer] using hit
+      have mem := List.all_eq_true.mp ok.2.2 ([w, next], i)
+        (Std.HashMap.mem_toList_iff_getElem?_eq_some.mpr inner)
+      have hne : w ≠ "?" := by
+        intro heq
+        subst heq
+        simp [wireNames] at hw
+      simp [hne, hw] at mem
+      exact mem
+
+theorem float_choices (g : Grammar String String) (table : Decisions String String)
+    (ok : checks g table) :
+    (g.rules nonterminal)[primIndex]? = some primProduction ∧
+    (∀ fl, fl ∈ floatNames → ∀ d, d ∈ argDelims → choose table nonterminal [fl, d] = some primIndex) := by
+  simp only [checks, Bool.and_eq_true] at ok
+  refine ⟨rule_eq_of_encoded ok.1.2, ?_⟩
+  intro fl hfl d hd
+  cases outer : table[nonterminal]? with
+  | none => simp [acceptsRow, outer] at ok
+  | some row =>
+    simp only [acceptsRow, outer, Bool.and_eq_true] at ok
+    have hrow := List.all_eq_true.mp ok.2.1.2 fl hfl
+    simpa [choose, outer] using List.all_eq_true.mp hrow d hd
+
+theorem bracket_execution (g : Grammar String String) (table : Decisions String String)
+    (ok : checks g table) (head next : String) (rest : List String)
+    (stack : Array (Symbol String String)) (trace : Array Nat) (n : Nat) :
+    let input := head :: next :: rest
+    (head = "?" → next ∈ checkedStarters →
+      execute g width (choose table) (n + 1) (stack.push (.ref nonterminal)) input trace =
+        execute g width (choose table) n (stack ++ checkedProduction.reverse.toArray)
+          input (trace.push checkedIndex)) ∧
+    ((head ∈ wireNames ∨ head ∈ floatNames) → next ∈ argDelims →
+      execute g width (choose table) (n + 1) (stack.push (.ref nonterminal)) input trace =
+        execute g width (choose table) n (stack ++ primProduction.reverse.toArray)
+          input (trace.push primIndex)) := by
+  intro input
+  have look : lookahead width g.eof input = [head, next] := by
+    rw [prefix_eq]; rfl
+  constructor
+  · rintro rfl hnext
+    obtain ⟨rhs, picked, _⟩ := checked_index_choice g table ok
+    rw [execute]
+    simp only [Array.back?_push, Array.pop_push, look, picked next hnext, rhs]
+  · intro hhead hdelim
+    have rhs : (g.rules nonterminal)[primIndex]? = some primProduction :=
+      (wire_choices g table ok).1
+    have sel : choose table nonterminal [head, next] = some primIndex := by
+      rcases hhead with hw | hfl
+      · exact (wire_choices g table ok).2.1 head hw next hdelim
+      · exact (float_choices g table ok).2 head hfl next hdelim
+    rw [execute]
+    simp only [Array.back?_push, Array.pop_push, look, sel, rhs]
+
+end Vesper.GrammarNonMalleability.LL.Certificate.Brackets
+
+namespace Vesper.GrammarNonMalleability.LL.Certificate.Contextual
+
+variable {Raw T N : Type} [DecidableEq T] [Hashable T] [DecidableEq N] [Hashable N]
+variable {start : N} {eof : T} {rows : List (Row T N)} {k : Nat}
+variable {f h : Facts T N} {table : Decisions T N}
+
+/-- Deterministic contextual classification: tokens flagged by `isContextual`
+are mapped to their keyword terminal only when the local lookahead predicate
+`keywordPred` holds, and otherwise to the shared identifier terminal `asIdent`. -/
+def classify (isContextual : Raw → Bool) (keywordPred : Raw → List Raw → Bool)
+    (asKeyword : Raw → T) (asIdent : T) (asPlain : Raw → T) : List Raw → List T
+  | [] => []
+  | r :: rest =>
+    (if isContextual r then
+      if keywordPred r rest then asKeyword r else asIdent
+     else asPlain r) ::
+      classify isContextual keywordPred asKeyword asIdent asPlain rest
+
+theorem contextual_unique_trace (ok : certify start eof rows k f h table)
+    (mapRaw : List Raw → List T) {r₁ r₂ : List Raw} {fuel₁ fuel₂ : Nat} {t₁ t₂ : Array Nat}
+    (same : mapRaw r₁ = mapRaw r₂)
+    (h₁ : execute (fromRows start eof rows) k (choose table) fuel₁ #[.ref start] (mapRaw r₁) #[] = .ok t₁)
+    (h₂ : execute (fromRows start eof rows) k (choose table) fuel₂ #[.ref start] (mapRaw r₂) #[] = .ok t₂) :
+    t₁ = t₂ := by
+  rw [same] at h₁
+  exact execute_trace_unique ok h₁ h₂
+
+theorem contextual_disjoint_keywords (ok : certify start eof rows k f h table)
+    (isContextual : Raw → Bool) (keywordPred : Raw → List Raw → Bool)
+    (asKeyword : Raw → T) (asIdent : T) (asPlain : Raw → T)
+    {r₁ r₂ : Raw} {rest : List Raw}
+    (c₁ : isContextual r₁ = true) (c₂ : isContextual r₂ = true)
+    (nk₁ : keywordPred r₁ rest = false) (nk₂ : keywordPred r₂ rest = false) :
+    let mapRaw := classify isContextual keywordPred asKeyword asIdent asPlain
+    mapRaw (r₁ :: rest) = mapRaw (r₂ :: rest) ∧
+    (∀ fuel₁ fuel₂ t₁ t₂,
+      execute (fromRows start eof rows) k (choose table) fuel₁ #[.ref start] (mapRaw (r₁ :: rest)) #[] = .ok t₁ →
+      execute (fromRows start eof rows) k (choose table) fuel₂ #[.ref start] (mapRaw (r₂ :: rest)) #[] = .ok t₂ →
+      t₁ = t₂) ∧
+    ∀ trace, Derives (fromRows start eof rows) [.ref start] (mapRaw (r₁ :: rest)) trace ↔
+      Derives (fromRows start eof rows) [.ref start] (mapRaw (r₂ :: rest)) trace := by
+  intro mapRaw
+  have eq : mapRaw (r₁ :: rest) = mapRaw (r₂ :: rest) := by
+    simp [mapRaw, classify, c₁, c₂, nk₁, nk₂]
+  refine ⟨eq, fun _ _ _ _ h₁ h₂ => contextual_unique_trace ok mapRaw eq h₁ h₂, fun trace => by rw [eq]⟩
+
+end Vesper.GrammarNonMalleability.LL.Certificate.Contextual
+
+namespace Vesper.GrammarNonMalleability.LL.Certificate.Recovery
+
+/-- Panic-mode synchronization: drop tokens until reaching an anchor token or EOF. -/
+def syncTo {T : Type} [DecidableEq T] (anchors : List T) : List T → List T
+  | [] => []
+  | tok :: rest => if tok ∈ anchors then tok :: rest else syncTo anchors rest
+
+theorem syncTo_length_le {T : Type} [DecidableEq T] (anchors : List T) (input : List T) :
+    (syncTo anchors input).length ≤ input.length := by
+  induction input with
+  | nil => simp [syncTo]
+  | cons tok rest ih =>
+    unfold syncTo
+    split
+    · exact Nat.le_refl _
+    · exact Nat.le_trans ih (Nat.le_succ _)
+
+theorem syncTo_head_anchor {T : Type} [DecidableEq T] (anchors : List T)
+    {input : List T} {tok : T} {rest : List T}
+    (h : syncTo anchors input = tok :: rest) : tok ∈ anchors := by
+  induction input with
+  | nil => simp [syncTo] at h
+  | cons head tail ih =>
+    unfold syncTo at h
+    split at h
+    · rename_i mem
+      obtain ⟨rfl, rfl⟩ := List.cons.inj h
+      exact mem
+    · exact ih h
+
+structure Result where
+  outcome : Except TraceError (Array Nat)
+  sites : Nat
+  deriving Repr
+
+def recoverLoop {T N : Type} [DecidableEq T]
+    (g : Grammar T N) (k : Nat) (pick : Selector T N)
+    (anchors : List T) (fuel : Nat) :
+    Nat → List T → Nat → Result
+  | 0, input, sites =>
+    { outcome := execute g k pick fuel #[.ref g.start] input #[], sites := sites }
+  | step + 1, input, sites =>
+    match execute g k pick fuel #[.ref g.start] input #[] with
+    | .ok trace => { outcome := .ok trace, sites := sites }
+    | .error .exhausted => { outcome := .error .exhausted, sites := sites }
+    | .error .rejected =>
+      match input with
+      | [] => { outcome := .error .rejected, sites := sites + 1 }
+      | _ :: rest =>
+        recoverLoop g k pick anchors fuel step (syncTo anchors rest) (sites + 1)
+
+def recoverExecute {T N : Type} [DecidableEq T]
+    (g : Grammar T N) (k : Nat) (pick : Selector T N)
+    (anchors : List T) (fuel : Nat) (input : List T) : Result :=
+  recoverLoop g k pick anchors fuel (input.length + 1) input 0
+
+theorem recovery_preserves_valid {T N : Type} [DecidableEq T] [Hashable T] [DecidableEq N] [Hashable N]
+    {start : N} {eof : T} {rows : List (Row T N)} {k : Nat}
+    {f h : Facts T N} {table : Decisions T N}
+    (ok : certify start eof rows k f h table)
+    (anchors : List T) {fuel : Nat} {input : List T} {trace : List Nat}
+    (d : Derives (fromRows start eof rows) [.ref start] input trace)
+    (bound : input.length + trace.length ≤ fuel) :
+    recoverExecute (fromRows start eof rows) k (choose table) anchors fuel input =
+      { outcome := .ok trace.toArray, sites := 0 } := by
+  have good := (certified_execution ok fuel input trace).mpr ⟨d, bound⟩
+  cases exec : execute (fromRows start eof rows) k (choose table) fuel #[.ref start] input #[] with
+  | error e => simp [exec, Except.toOption] at good
+  | ok out =>
+    have eq : out = trace.toArray := by simpa [exec, Except.toOption] using good
+    subst eq
+    unfold recoverExecute recoverLoop
+    have hstart : (fromRows start eof rows).start = start := rfl
+    rw [hstart, exec]
+
+private theorem recoverLoop_terminates_aux {T N : Type} [DecidableEq T]
+    (g : Grammar T N) (k : Nat) (pick : Selector T N)
+    (anchors : List T) (fuel : Nat) :
+    ∀ (n : Nat) (input : List T) (sites extra : Nat),
+      input.length ≤ n →
+      (recoverLoop g k pick anchors fuel (n + 1) input sites).sites ≤ sites + input.length + 1 ∧
+      recoverLoop g k pick anchors fuel (n + 1 + extra) input sites =
+        recoverLoop g k pick anchors fuel (n + 1) input sites := by
+  intro n
+  induction n with
+  | zero =>
+    intro input sites extra hlen
+    have hempty : input = [] := List.eq_nil_of_length_eq_zero (Nat.le_zero.mp hlen)
+    subst hempty
+    rw [show 0 + 1 + extra = extra + 1 by omega]
+    unfold recoverLoop
+    cases hex : execute g k pick fuel #[.ref g.start] [] #[] with
+    | ok trace => exact ⟨by dsimp; omega, rfl⟩
+    | error e =>
+      cases e with
+      | exhausted => exact ⟨by dsimp; omega, rfl⟩
+      | rejected => exact ⟨by dsimp; omega, rfl⟩
+  | succ m ih =>
+    intro input sites extra hlen
+    rw [show m + 1 + 1 + extra = (m + 1 + extra) + 1 by omega]
+    unfold recoverLoop
+    cases hex : execute g k pick fuel #[.ref g.start] input #[] with
+    | ok trace =>
+      exact ⟨by dsimp; omega, rfl⟩
+    | error e =>
+      cases e with
+      | exhausted =>
+        exact ⟨by dsimp; omega, rfl⟩
+      | rejected =>
+        cases input with
+        | nil =>
+          exact ⟨by dsimp; omega, rfl⟩
+        | cons tok rest =>
+          have hsync : (syncTo anchors rest).length ≤ m := by
+            have h1 := syncTo_length_le anchors rest
+            simp only [List.length_cons] at hlen
+            omega
+          obtain ⟨hbound, hstab⟩ := ih (syncTo anchors rest) (sites + 1) extra hsync
+          refine ⟨?_, hstab⟩
+          have h1 := syncTo_length_le anchors rest
+          simp only [List.length_cons]
+          omega
+
+theorem recovery_terminates {T N : Type} [DecidableEq T]
+    (g : Grammar T N) (k : Nat) (pick : Selector T N)
+    (anchors : List T) (fuel : Nat) (input : List T) :
+    (recoverExecute g k pick anchors fuel input).sites ≤ input.length + 1 ∧
+    ∀ extra, recoverLoop g k pick anchors fuel (input.length + 1 + extra) input 0 =
+      recoverExecute g k pick anchors fuel input := by
+  refine ⟨?_, ?_⟩
+  · have h := (recoverLoop_terminates_aux g k pick anchors fuel input.length input 0 0 (Nat.le_refl _)).1
+    simpa [recoverExecute] using h
+  · intro extra
+    exact (recoverLoop_terminates_aux g k pick anchors fuel input.length input 0 extra (Nat.le_refl _)).2
+
+end Vesper.GrammarNonMalleability.LL.Certificate.Recovery
