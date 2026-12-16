@@ -3,7 +3,7 @@ use @vesper/ast::{
     StmtNode, VariantNode, ast_clone_in_heap, PARAM_INDEX_SELECTOR_NAME, OUT_RECEIVER_MARKER,
     EX_UNARY, TYPE_FUNCTION, FUNCTION_PARAM_WORDS, expr_at, list_at, list_len, none, type_at,
     type_name, pat_at, GenericNode, EX_LITERAL, EX_BINARY, lit_at, LIT_INT, EffectsNode, EffectNode,
-    FnNode, ClauseNode, PAT_CONSTRUCTOR, TYPE_TUPLE
+    FnNode, ClauseNode, PAT_CONSTRUCTOR, TYPE_TUPLE, TYPE_PART_I_EXPR, TYPE_NAMED
 };
 use @vesper/check-collect::{name_text};
 use @vesper/check-data::types::{TyPass};
@@ -185,8 +185,69 @@ fn slice_type(in a: Ast, ty: u32) -> bool {
     true
 }
 
+const NO_EXTENT: u64 = 18446744073709551615;
+const SLICE_ARGUMENTS: u64 = 2;
+const SLICE_EXTENT_INDEX: u64 = 1;
+const MAX_FIXED_EXTENT: u64 = 4096;
+const MAX_EXTENT_DIGITS: u64 = 4;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const DECIMAL_BASE: u64 = 10;
+
+fn none64() -> u64 {
+    NO_EXTENT
+}
+
+// The element count of `Slice[T, @N]` with a literal extent N in 1..=MAX_FIXED_EXTENT.
+// `@N` is a named type argument spelled with the digits, `@(N)` a wrapped expression.
+fn fixed_extent(in a: Ast, ty: u32) -> u64 {
+    if !slice_type(in a, ty) {
+        return NO_EXTENT;
+    }
+    let args = type_at(in a, ty).b;
+    if list_len(in a, args) != SLICE_ARGUMENTS {
+        return NO_EXTENT;
+    }
+    let extent_type = list_at(in a, args, SLICE_EXTENT_INDEX);
+    let extent = type_at(in a, extent_type);
+    let mut count: u64 = NO_EXTENT;
+    if extent.kind == TYPE_NAMED && list_len(in a, extent.b) == 0 {
+        let digits = name_text(in a, extent.a);
+        let bytes = digits.as_bytes();
+        if bytes.len() == 0 || bytes.len() > MAX_EXTENT_DIGITS {
+            return NO_EXTENT;
+        }
+        let mut value: u64 = 0;
+        for i in 0..bytes.len() {
+            let byte = bytes.try_get(i).unwrap_or(0);
+            if byte < ASCII_ZERO || byte > ASCII_NINE {
+                return NO_EXTENT;
+            }
+            value = wrapping_add(
+                wrapping_mul(value, DECIMAL_BASE),
+                widen_u64(wrapping_sub(byte, ASCII_ZERO))
+            );
+        }
+        count = value;
+    } else if extent.kind == TYPE_PART_I_EXPR {
+        let e = expr_at(in a, extent.a);
+        if e.kind == EX_LITERAL {
+            let lit = lit_at(in a, e.a);
+            if lit.kind == LIT_INT && !lit.neg && lit.hi == 0 {
+                count = lit.bits;
+            }
+        }
+    }
+    if count == 0 || count > MAX_FIXED_EXTENT {
+        return NO_EXTENT;
+    }
+    count
+}
+
 struct Layout {
     slice: bool,
+    // A `Slice[T, @N]` with a literal N, laid out as the array of N elements.
+    fixed: bool,
     local: bool,
     params: u32,
     start: u32,
@@ -213,8 +274,11 @@ fn layout(
     if depth > DEPTH_LIMIT || tree.names.len() >= MAX_LAYOUT_NODES {
         return Option::None;
     }
+    // A slice whose extent is a literal is the array of that many elements.
+    let fixed = fixed_extent(in a, ty);
     if depth == 0 {
-        tree.slice = slice_type(in a, ty);
+        tree.slice = slice_type(in a, ty) && fixed == none64();
+        tree.fixed = fixed != none64();
     }
     let id = tree.names.len();
     tree.names.push(name);
@@ -223,6 +287,21 @@ fn layout(
     tree.first.push(start);
     tree.limit.push(start);
     let shape = type_at(in a, ty);
+    if fixed != none64() {
+        let element = list_at(in a, shape.b, 0);
+        for k in 0..fixed {
+            let _ = layout(
+                in a,
+                wrapping_add(ELEMENT_BASE, n32(k)),
+                element,
+                n32(id),
+                wrapping_add(depth, 1),
+                inout tree
+            )?;
+        }
+        tree.limit.try_set(id, tree.leaves);
+        return Option::Some(tree.leaves);
+    }
     if shape.kind == TYPE_TUPLE {
         // An array is the homogeneous tuple of its elements. Each element is
         // a child named by its position.
@@ -1306,7 +1385,7 @@ fn walk(
         // A total fill writes every element, including the empty slice.
         // Only the receiver occurrence is approved. The value operand
         // cannot read any part of the destination.
-        if tree.slice
+        if (tree.slice || tree.fixed)
             && callee.kind == EX_FIELD
             && list_len(in a, e.c) == 1
             && named(in a, callee.b, SLICE_FILL)
@@ -1410,6 +1489,7 @@ fn unexpected(in a: Ast, param: u32, body: ExprNode, in writes: Writes) -> Optio
 fn empty_layout() -> Layout {
     Layout {
         slice: false,
+        fixed: false,
         local: false,
         params: none(),
         start: 0,
