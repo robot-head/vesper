@@ -219,6 +219,12 @@ fn refined_scalars_inside_option() {
 
 #[test]
 fn a_refinement_the_proof_does_not_cover_is_not_erased() {
+    // Nor does a generic alias's option payload, whose uses are not resolved.
+    refuse(
+        "type Wrapped[T] = Option[{ v: T | v != 0 }];
+        fn proof() -> { v: u8 | v == 1 } { 1 }
+        fn main() -> u64 { let x: Wrapped[u8] = Some(0); 0 }",
+    );
     // The struct field's predicate is not proved, so `proof` verifying must not drop it.
     refuse(
         "struct S { n: { v: u8 | v != 0 } }
