@@ -314,9 +314,22 @@ fn congruence(inout ctx: Context, in fs: Functions) -> Option[u64] {
                 continue;
             }
             let f = fs.app_func.try_get(i).unwrap_or(0);
-            let len = fs.app_arg_len.try_get(i).unwrap_or(0);
-            let args_i = copy_range(in fs.arg_wires, fs.app_arg_start.try_get(i).unwrap_or(0), len);
-            let args_j = copy_range(in fs.arg_wires, fs.app_arg_start.try_get(j).unwrap_or(0), len);
+            // Each argument is at most 64 bits wide, the limit of an equality
+            // circuit, so compare them one by one and conjoin the answers.
+            let first = fs.first_arg.try_get(f).unwrap_or(0);
+            let arity = fs.arity.try_get(f).unwrap_or(0);
+            let start_i = fs.app_arg_start.try_get(i).unwrap_or(0);
+            let start_j = fs.app_arg_start.try_get(j).unwrap_or(0);
+            let mut offset: u64 = 0;
+            let mut same_args = truth(in ctx);
+            for k in 0..arity {
+                let arg_width = fs.arg_width.try_get(wrapping_add(first, k)).unwrap_or(0);
+                let arg_i = copy_range(in fs.arg_wires, wrapping_add(start_i, offset), arg_width);
+                let arg_j = copy_range(in fs.arg_wires, wrapping_add(start_j, offset), arg_width);
+                let equal = predicate(inout ctx.g, in arg_i, in arg_j, false)?;
+                same_args = lit_and(inout ctx, same_args, equal)?;
+                offset = wrapping_add(offset, arg_width);
+            }
             let width = fs.result_width.try_get(f).unwrap_or(0);
             let res_i = copy_range(
                 in fs.result_wires,
@@ -328,7 +341,6 @@ fn congruence(inout ctx: Context, in fs: Functions) -> Option[u64] {
                 fs.app_result_start.try_get(j).unwrap_or(0),
                 width
             );
-            let same_args = predicate(inout ctx.g, in args_i, in args_j, false)?;
             let same_result = predicate(inout ctx.g, in res_i, in res_j, false)?;
             let implied = lit_implies(inout ctx, same_args, same_result)?;
             all = lit_and(inout ctx, all, implied)?;
@@ -715,6 +727,71 @@ test {
             Option::None => return false,
         };
         if !assume_literal(inout ctx, same_wire) {
+            return false;
+        }
+        admits(check(inout ctx, in fs, in same_result, in limits))
+    }
+
+    fn assume_equal(inout ctx: Context, in a: Term, in b: Term) -> bool {
+        let same = rel(inout ctx, Op::TermEq, in a, in b);
+        let wire = match holds(inout ctx, in same) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        assume_literal(inout ctx, wire)
+    }
+
+    fn wide_word(inout ctx: Context) -> Term {
+        match fresh(inout ctx, KIND_UNSIGNED, MAX_TERM_WIDTH) {
+            Option::Some(v) => v,
+            Option::None => boolean(in ctx, false),
+        }
+    }
+
+    fn pair(in a: Term, in b: Term) -> TermList {
+        let mut args = term_list();
+        list_push(inout args, in a);
+        list_push(inout args, in b);
+        args
+    }
+
+    // Two 64-bit arguments are 128 bits of equality, wider than one circuit.
+    fn test_wide_signatures_compare_each_argument() -> bool {
+        let limits = default_limits();
+        let mut ctx = match start() {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let mut fs = functions();
+        let x = wide_word(inout ctx);
+        let y = wide_word(inout ctx);
+        let x2 = wide_word(inout ctx);
+        let y2 = wide_word(inout ctx);
+        let f = match declare(inout fs, in pair(in x, in y), KIND_UNSIGNED, WIDTH) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let first = match apply(inout ctx, inout fs, f, in pair(in x, in y), in limits) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let copy = match apply(inout ctx, inout fs, f, in pair(in x2, in y2), in limits) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let same_result = rel(inout ctx, Op::TermEq, in first, in copy);
+        // Unequal arguments: the results may differ.
+        if check(inout ctx, in fs, in same_result, in limits).verdict != INVALID {
+            return false;
+        }
+        // Only one argument matches: still no congruence.
+        if !assume_equal(inout ctx, in x, in x2) {
+            return false;
+        }
+        if check(inout ctx, in fs, in same_result, in limits).verdict != INVALID {
+            return false;
+        }
+        if !assume_equal(inout ctx, in y, in y2) {
             return false;
         }
         admits(check(inout ctx, in fs, in same_result, in limits))
