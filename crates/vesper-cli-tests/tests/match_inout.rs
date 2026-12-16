@@ -267,8 +267,8 @@ fn main() -> u64 {
     );
 }
 
-/// A guard, or a scrutinee that is not a place, is not lowered: the arms
-/// would bind copies.
+/// A guard, a scrutinee that is not a place, or a write of the matched place
+/// under a live binding is not certified.
 #[test]
 fn guards_and_temporaries_are_declined() {
     for source in [
@@ -284,6 +284,15 @@ fn main() -> u64 { let mut e = E::Lit(1); go(inout e) }
 "#,
         r#"enum E { Lit(u64), Pair(u64, u64) }
 fn main() -> u64 { match inout E::Lit(1) { E::Lit(v) => { v = 2; v }, E::Pair(a, b) => a } }
+"#,
+        // A `copy` scrutinee is still borrowed by `match inout`: the binding
+        // points into it, so the whole place is not rewritten under it.
+        r#"copy enum E { A(u64), B }
+fn main() -> u64 {
+    let mut e = E::A(1);
+    match inout e { E::A(v) => { e = E::B; v = 2; }, E::B => {} };
+    0
+}
 "#,
     ] {
         let temp = Temp::new(source);
