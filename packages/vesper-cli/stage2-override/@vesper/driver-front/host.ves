@@ -21,8 +21,12 @@ use @vesper/vsys::lexer::{VsysError};
 use @vesper-std/env::{var_bytes};
 use @vesper-std/fmt::{fmt, write_u64};
 use @vesper-std/fs::{IoError, canonicalize_path, write_stderr, write_stdout};
-use @vesper/check-diagnostics::{CheckedFields, option_try_module};
+use @vesper/check-diagnostics::{
+    CheckedFields, contract_free_module, has_source_contracts, option_try_module
+};
+use @vesper/check-diagnostics::type_alias::{AliasExpansion, expand_type_aliases};
 use @vesper/check-diagnostics::out_dest::{Destinations, destinations};
+use @vesper/check-diagnostics::source_contracts::{contract_erased};
 use @vesper/check-diagnostics::callbacks::{callback_source};
 use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
 use @vesper/check-lower-input::{
@@ -716,9 +720,18 @@ fn session_ast(in s: HostSession, in text: Str) -> Option[Ast] {
     // The optimizer and interpreter must see the same write-only
     // destination lowering that the checker accepted.
     let ast = lower_source(in text).ast;
+    // Destinations name their storage by type: aliases are resolved first.
+    let ast = if ast.type_aliases.len() != 0 {
+        match expand_type_aliases(in ast) {
+            AliasExpansion::AliasExpanded(expanded) => expanded,
+            _ => return Option::None,
+        }
+    } else {
+        ast
+    };
     match destinations(in ast) {
-        Destinations::OutAbsent => Option::Some(ast),
-        Destinations::OutChecked(lowered) => Option::Some(lowered),
+        Destinations::OutAbsent => contract_erased(sink ast),
+        Destinations::OutChecked(lowered) => contract_erased(sink lowered),
         _ => Option::None,
     }
 }
@@ -757,6 +770,24 @@ fn lowering_parse(in s: HostSession, in text: Str, generators: bool) -> Option[(
     let parsed = match session_ast(in s, in text) {
         Option::Some(a) => a,
         Option::None => return Option::None,
+    };
+    // The checker has proved the source contracts; lowering reads plain types.
+    let parsed = if has_source_contracts(in parsed) {
+        match contract_free_module(in parsed) {
+            Option::Some(erased) => erased,
+            Option::None => return Option::None,
+        }
+    } else {
+        parsed
+    };
+    // Lowering reads alias-free types; the checker has already accepted the uses.
+    let parsed = if parsed.type_aliases.len() != 0 {
+        match expand_type_aliases(in parsed) {
+            AliasExpansion::AliasExpanded(expanded) => expanded,
+            _ => return Option::None,
+        }
+    } else {
+        parsed
     };
     if !has_generator(in parsed) {
         return Option::Some((parsed, false));
