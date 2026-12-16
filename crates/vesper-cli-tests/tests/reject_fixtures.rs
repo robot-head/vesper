@@ -31,6 +31,7 @@ const FAMILIES: &[(&str, usize)] = &[
     ("dyn_effects", 3),
     ("dyn_fn", 13),
     ("dyn_trait", 24),
+    ("out_destinations", 6),
     ("source_models", 4),
     ("source_traits", 31),
     ("vector", 37),
