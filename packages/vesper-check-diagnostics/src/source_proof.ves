@@ -105,6 +105,8 @@ const MAX_STORE: u64 = 65536;
 const NEGATIVE: u64 = 1;
 // `Option[T]` of a scalar is a two-element product: whether it holds a value,
 // then the value (a placeholder while it holds none).
+// The width of the placeholder payload of `None`: unlike a written literal, it fits any type.
+const ABSENT_PAYLOAD: u64 = 2;
 const OPTION_NAME: Str = "Option";
 const SOME_NAME: Str = "Some";
 const NONE_NAME: Str = "None";
@@ -269,10 +271,16 @@ fn spelled_shape(in a: Ast, sym: u32) -> Shape {
 
 // The machine type of a source type after its refinement wrapper.
 fn type_shape(in a: Ast, ty: u32) -> Shape {
+    type_shape_at(in a, ty, 0)
+}
+
+// `type_shape` with the depth of the options around `ty`: an alias that names itself as an
+// option's payload is not a type the proof models.
+fn type_shape_at(in a: Ast, ty: u32, depth: u64) -> Shape {
     let plain = base(in a, resolve(in a, ty));
     let payload = option_payload(in a, plain);
     if payload != none() {
-        if typed(type_shape(in a, payload)) {
+        if depth < PRODUCT_DEPTH && typed(type_shape_at(in a, payload, depth +% 1)) {
             return shape(V_PRODUCT, 0);
         }
         return unknown_shape();
@@ -469,7 +477,7 @@ fn unit_type(in a: Ast, ty: u32) -> bool {
 }
 
 // The payload type of an `Option[T]` type, none for any other type.
-fn option_payload(in a: Ast, ty: u32) -> u32 {
+pub fn option_payload(in a: Ast, ty: u32) -> u32 {
     let plain = base(in a, resolve(in a, ty));
     let node = type_at(in a, plain);
     if node.kind == TYPE_NAMED
@@ -834,7 +842,7 @@ fn absent_value(in a: Ast, inout p: Prover, e: ExprNode) -> Val {
         Option::Some(v) => v,
         Option::None => return unknown(),
     };
-    option_pack(inout p, tag, Val { kind: V_LITERAL, width: 0, at: 0 })
+    option_pack(inout p, tag, Val { kind: V_LITERAL, width: ABSENT_PAYLOAD, at: 0 })
 }
 
 // `Some(e)`: a value, whose type the context settles.
@@ -1195,7 +1203,13 @@ fn settle(in a: Ast, inout p: Prover, v: Val, written: u32, depth: u64) -> Val {
         {
             return unknown();
         }
-        let item = settle(in a, inout p, kid(in p, v, OPTION_PAYLOAD), payload, depth +% 1);
+        let held = kid(in p, v, OPTION_PAYLOAD);
+        // `None` holds no payload: any value of the payload's type stands in.
+        let item = if held.kind == V_LITERAL && held.width == ABSENT_PAYLOAD {
+            fresh_val(inout p, type_shape(in a, payload))
+        } else {
+            settle(in a, inout p, held, payload, depth +% 1)
+        };
         let tag = kid(in p, v, OPTION_TAG);
         if item.kind == V_UNKNOWN || shape_of(tag).kind != KIND_BOOL {
             return unknown();
@@ -1774,6 +1788,13 @@ fn merge_val(inout p: Prover, guard: u64, yes: Val, no: Val) -> Val {
         return yes;
     }
     if yes.kind != V_PRODUCT || no.kind != V_PRODUCT {
+        // The payload of `None` is whatever the other arm holds.
+        if yes.kind == V_LITERAL && yes.width == ABSENT_PAYLOAD {
+            return no;
+        }
+        if no.kind == V_LITERAL && no.width == ABSENT_PAYLOAD {
+            return yes;
+        }
         // A literal still waiting for its width takes the other arm's.
         if yes.kind == V_LITERAL && typed(shape_of(no)) {
             let fitted = fit(inout p, yes, shape_of(no));
@@ -2597,9 +2618,6 @@ fn verify_function(in a: Ast, f: FnNode) -> Decision {
         if v.kind == V_UNKNOWN {
             return unsupported;
         }
-        if !assume_option(in a, inout p, fr.reach, v, before(in a, pm.ty), in entry) {
-            return unsupported;
-        }
         entry.push(Local { name: pm.name, val: v });
         fr.locals.push(Local { name: pm.name, val: v });
     }
@@ -2614,6 +2632,11 @@ fn verify_function(in a: Ast, f: FnNode) -> Decision {
             return unsupported;
         }
         let v = entry.try_get(i).unwrap_or(Local { name: none(), val: unknown() }).val;
+        // An option's predicate may name a later parameter, so it is assumed once every
+        // parameter is in `entry`.
+        if !assume_option(in a, inout p, fr.reach, v, before(in a, pm.ty), in entry) {
+            return unsupported;
+        }
         if pre.state == PRED_OK && !assume_pred(in a, inout p, fr.reach, in pre, v, in entry) {
             return unsupported;
         }
