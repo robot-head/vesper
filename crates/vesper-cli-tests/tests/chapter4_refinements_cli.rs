@@ -545,4 +545,14 @@ fn field_names_shared_with_a_refined_field_are_declined_on_assignment() {
         !ok && !codes.iter().any(|code| code == REFINEMENT),
         "{codes:?}"
     );
+    // A predicate on a struct-valued field also covers the fields below it.
+    let source = "struct P { n: u8 }
+        struct S { p: { v: P | v.n < 10 } }
+        fn corrupt(inout s: S) { s.p.n = 100; }
+        fn main() -> u8 { 0 }";
+    let (ok, codes) = Source::new(source).codes();
+    assert!(
+        !ok && !codes.iter().any(|code| code == REFINEMENT),
+        "{codes:?}"
+    );
 }
