@@ -83,6 +83,55 @@ fn main() -> u64 {
 
 const SUM: u64 = 3330;
 
+/// `==` between packed or unpacked values, and `if let` over one.
+const COMPARE: &str = r#"
+copy struct NonZeroU64 { value: u64 }
+
+fn make(x: u64) -> Option[NonZeroU64] {
+    if x == 0 { return None; }
+    Some(NonZeroU64 { value: x })
+}
+
+fn main() -> u64 {
+    let a = make(4);
+    let b = make(4);
+    let c = make(0);
+    let mut t: u64 = 0;
+    if a == b { t = t +% 1; }
+    if a == c { t = t +% 10; }
+    if c == make(0) { t = t +% 100; }
+    if let Some(n) = make(6) { t = t +% n.value; }
+    if let Some(n) = make(0) { t = t +% n.value +% 1000; }
+    return t;
+}
+"#;
+
+const COMPARE_RESULT: u64 = 107;
+
+/// An `Option[NonZeroU64]` as the payload of another enum.
+const NESTED: &str = r#"
+copy struct NonZeroU64 { value: u64 }
+copy enum Shape { A(Option[NonZeroU64]), B(u64) }
+
+fn make(x: u64) -> Option[NonZeroU64] {
+    if x == 0 { return None; }
+    Some(NonZeroU64 { value: x })
+}
+
+fn score(s: Shape) -> u64 {
+    match s {
+        Shape::A(o) => match o { Some(n) => n.value, None => 500 },
+        Shape::B(v) => v,
+    }
+}
+
+fn main() -> u64 {
+    return score(Shape::A(make(8))) +% score(Shape::A(make(0))) +% score(Shape::B(3));
+}
+"#;
+
+const NESTED_RESULT: u64 = 511;
+
 fn links() -> bool {
     cfg!(unix)
         && Command::new("cc")
@@ -91,18 +140,23 @@ fn links() -> bool {
             .is_ok_and(|o| o.status.success())
 }
 
-#[test]
-fn an_option_of_a_nonzero_word_matches_in_the_evaluator_and_natively() {
+/// `program` in the evaluator and, where a C compiler links, as an
+/// executable: the evaluator prints `expected` and `main`'s low byte is the
+/// exit status.
+fn agree(program: &str, expected: u64) {
     let temp = Temp::new();
     fs::write(temp.0.join("Loom.toml"), MANIFEST).unwrap();
-    fs::write(temp.0.join("src/main.ves"), PROGRAM).unwrap();
+    fs::write(temp.0.join("src/main.ves"), program).unwrap();
     let ran = support::vesper().arg("run").arg(&temp.0).output().unwrap();
     assert!(
         ran.status.success(),
         "{}",
         String::from_utf8_lossy(&ran.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), SUM.to_string());
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout).trim(),
+        expected.to_string()
+    );
     if !links() {
         return;
     }
@@ -120,7 +174,21 @@ fn an_option_of_a_nonzero_word_matches_in_the_evaluator_and_natively() {
         String::from_utf8_lossy(&built.stdout),
         String::from_utf8_lossy(&built.stderr)
     );
-    // `main`'s word is the exit status, so only its low byte survives.
     let native = Command::new(&exe).status().unwrap();
-    assert_eq!(native.code(), Some((SUM & 0xff) as i32));
+    assert_eq!(native.code(), Some((expected & 0xff) as i32));
+}
+
+#[test]
+fn an_option_of_a_nonzero_word_matches_in_the_evaluator_and_natively() {
+    agree(PROGRAM, SUM);
+}
+
+#[test]
+fn an_option_of_a_nonzero_word_compares_and_destructures() {
+    agree(COMPARE, COMPARE_RESULT);
+}
+
+#[test]
+fn an_option_of_a_nonzero_word_is_an_enum_payload() {
+    agree(NESTED, NESTED_RESULT);
 }
