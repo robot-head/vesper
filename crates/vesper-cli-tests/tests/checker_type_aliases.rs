@@ -345,6 +345,103 @@ fn main() -> u64 { 1 }",
 }
 
 #[test]
+fn an_alias_used_with_the_wrong_arguments_in_a_body_is_rejected() {
+    let rows = rejected_source(
+        "type Pair[T] = (T, T);
+fn main() -> u64 {
+    let p: Pair = (1, 2);
+    0
+}",
+        &[ALIAS_ERROR],
+    );
+    assert_eq!(
+        rows[0]["message"],
+        "type alias 'Pair' expects 1 type arguments, found 0"
+    );
+}
+
+#[test]
+fn an_alias_application_inside_an_alias_argument_is_validated_first() {
+    let rows = rejected_source(
+        "type Pair[T] = (T, T);
+type Id[T] = T;
+fn f(p: Id[Pair[u64, u64]]) -> u64 { 0 }
+fn main() -> u64 { 1 }",
+        &[ALIAS_ERROR],
+    );
+    assert_eq!(rows[0]["message"], "Pair expects 1 type arguments, found 2");
+}
+
+#[test]
+fn an_unknown_type_in_an_alias_argument_is_rejected() {
+    let rows = rejected_source(
+        "type Pair[T] = (T, T);
+fn f(p: Pair[Nope]) -> u64 { 0 }
+fn main() -> u64 { 1 }",
+        &[ALIAS_ERROR],
+    );
+    assert_eq!(
+        rows[0]["message"],
+        "unknown type 'Nope' in type alias argument"
+    );
+}
+
+#[test]
+fn builtin_and_module_types_are_alias_arguments() {
+    accepted_source(
+        "type Pair[T] = (T, T);
+struct Item { n: u64 }
+fn f(p: Pair[Option[u64]], q: Pair[Item], r: Pair[(u64, bool)]) -> u64 { 0 }
+fn main() -> u64 { 1 }",
+    );
+}
+
+#[test]
+fn a_generic_parameter_hides_an_alias_of_its_name() {
+    // `T` is the parameter inside `id` and `Wrapper`, the alias elsewhere.
+    accepted_source(
+        "type T = u8;
+struct Wrapper[T] { v: T }
+fn id[T](sink x: T) -> T { x }
+fn unwrap[T](sink w: Wrapper[T]) -> T { let Wrapper { v } = w; v }
+fn small(x: T) -> T { x }
+fn main() -> T {
+    let w: Wrapper[T] = Wrapper { v: 3 };
+    small(id(unwrap(sink w)))
+}",
+    );
+    // The alias still applies outside the generic: a literal past `u8`.
+    rejected_source(
+        "type T = u8;
+fn id[T](sink x: T) -> T { x }
+fn main() -> T { 300 }",
+        &[LITERAL_RANGE],
+    );
+}
+
+#[test]
+fn aliases_of_two_modules_keep_their_own_names() {
+    let scratch = Scratch::new();
+    let package = scratch.package(
+        "app",
+        "app",
+        &[],
+        &[
+            (
+                "main.ves",
+                "use self::narrow::{A};
+use self::wide::{B};
+fn widen(x: A) -> B { 7 }
+fn main() -> B { widen(1) }",
+            ),
+            ("narrow.ves", "pub type A = u8;"),
+            ("wide.ves", "pub type B = u64;"),
+        ],
+    );
+    accepted(&package);
+}
+
+#[test]
 fn an_alias_program_runs() {
     let scratch = Scratch::new();
     let path = scratch.write(
