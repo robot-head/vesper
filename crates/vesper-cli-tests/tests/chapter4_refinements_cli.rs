@@ -340,3 +340,25 @@ fn suffixed_literals_in_predicates_must_match_the_refined_type() {
     assert!(!ok);
     accept("fn f(n: { v: usize | v == 1usize }) -> usize { n } fn main() -> usize { f(1) }");
 }
+
+#[test]
+fn where_on_an_inout_parameter_is_a_precondition_only() {
+    // The body may leave the `where` bound: only entry is constrained.
+    let source = |start: u8| {
+        format!(
+            "fn f(inout x: {{ x: u8 | x > 0 }}) where x < 10 {{ x = 20; }}
+            fn main() -> u8 {{ let mut v: u8 = {start}; f(inout v); v }}"
+        )
+    };
+    accept(&source(3));
+    reject(&source(30));
+    accept(
+        "fn reset(inout n: u8) where n < 10 { n = 30; }
+        fn main() -> u8 { let mut x: u8 = 4; reset(inout x); x }",
+    );
+}
+
+#[test]
+fn where_may_state_a_literal_of_another_parameters_type() {
+    accept("fn f(a: u8, b: u16) -> u8 where b == 1u16 { a } fn main() -> u8 { f(0, 1) }");
+}
