@@ -15344,4 +15344,863 @@ end
 
 end
 
+section
+
+
+section
+
+def totalTo (f : Nat → Nat) : Nat → Nat
+  | 0 => 0
+  | n + 1 => totalTo f n + f n
+
+theorem total_mono {f g : Nat → Nat} (n : Nat) (point : ∀ i, i < n → f i ≤ g i) :
+    totalTo f n ≤ totalTo g n := by
+  induction n with
+  | zero => exact Nat.le_refl _
+  | succ n ih =>
+    rw [totalTo, totalTo]
+    exact Nat.add_le_add (ih fun i lt => point i (by omega)) (point n (by omega))
+
+theorem total_strict {f g : Nat → Nat} (n : Nat) (point : ∀ i, i < n → f i ≤ g i)
+    (strict : ∃ i, i < n ∧ f i < g i) : totalTo f n < totalTo g n := by
+  induction n with
+  | zero =>
+    obtain ⟨i, lt, _⟩ := strict
+    omega
+  | succ n ih =>
+    rw [totalTo, totalTo]
+    obtain ⟨i, lt, less⟩ := strict
+    have before : ∀ j, j < n → f j ≤ g j := fun j h => point j (by omega)
+    by_cases same : i = n
+    · subst i
+      have := total_mono n before
+      omega
+    · have := ih before ⟨i, by omega, less⟩
+      have := point n (by omega)
+      omega
+
+def vacancy (v : Bool) : Nat := if v then 0 else 1
+
+theorem vacancy_le {a b : Bool} (keep : a = true → b = true) : vacancy b ≤ vacancy a := by
+  cases a <;> cases b <;> simp [vacancy] at *
+
+def unvisitedFeatures (l : L) (p : UInt64) :=
+  totalTo (fun j => vacancy (rowBit l.nrow l.nf p j.toUInt64)) l.nf.toNat
+
+def packageDeficit (l : L) (p : UInt64) :=
+  vacancy (sbool l.reach p) + unvisitedFeatures l p
+
+def visitDeficit (l : L) := totalTo (fun i => packageDeficit l i.toUInt64) l.np.toNat
+
+structure SavedRows (l : L) : Prop where
+  flags : ∀ p, p < l.np → sbool l.hasn p = sbool l.reach p
+  subset : ∀ p j, p < l.np → j < l.nf →
+    rowBit l.nrow l.nf p j = true → rowBit l.frow l.nf p j = true
+
+structure Advanced (b v : L) : Prop where
+  np : v.np = b.np
+  nf : v.nf = b.nf
+  reach : ∀ p, p < b.np → sbool b.reach p = true → sbool v.reach p = true
+  saved : ∀ p j, p < b.np → j < b.nf →
+    rowBit b.nrow b.nf p j = true → rowBit v.nrow b.nf p j = true
+
+theorem before_index {i : Nat} {n : UInt64} (lt : i < n.toNat) : i.toUInt64 < n := by
+  rw [UInt64.lt_iff_toNat_lt]
+  exact Nat.lt_of_le_of_lt (Nat.mod_le _ _) lt
+
+theorem deficit_mono {b v : L} (changes : Advanced b v) {p : UInt64} (lp : p < b.np) :
+    packageDeficit v p ≤ packageDeficit b p := by
+  rw [packageDeficit, packageDeficit, unvisitedFeatures, unvisitedFeatures, changes.nf]
+  refine Nat.add_le_add (vacancy_le (changes.reach p lp)) (total_mono _ ?_)
+  exact fun j lt => vacancy_le (changes.saved _ _ lp (before_index lt))
+
+def Grew (b v : L) (p : UInt64) :=
+  (sbool b.reach p = false ∧ sbool v.reach p = true) ∨
+    ∃ j, j < b.nf ∧ rowBit b.nrow b.nf p j = false ∧ rowBit v.nrow b.nf p j = true
+
+theorem deficit_strict {b v : L} (changes : Advanced b v) {p : UInt64}
+    (lp : p < b.np) (grew : Grew b v p) : visitDeficit v < visitDeficit b := by
+  rw [visitDeficit, visitDeficit, changes.np]
+  refine total_strict _ (fun i lt => deficit_mono changes (before_index lt)) ⟨p.toNat, lp, ?_⟩
+  simp only [Nat.toUInt64, UInt64.ofNat_toNat, packageDeficit, unvisitedFeatures, changes.nf]
+  have mono (j : Nat) (lt : j < b.nf.toNat) :
+      vacancy (rowBit v.nrow b.nf p j.toUInt64) ≤ vacancy (rowBit b.nrow b.nf p j.toUInt64) :=
+    vacancy_le (changes.saved _ _ lp (before_index lt))
+  rcases grew with ⟨off, on⟩ | ⟨j, lj, off, on⟩
+  · exact Nat.add_lt_add_of_lt_of_le (by simp [off, on, vacancy]) (total_mono _ mono)
+  · refine Nat.add_lt_add_of_le_of_lt (vacancy_le (changes.reach p lp))
+      (total_strict _ mono ⟨j.toNat, lj, ?_⟩)
+    simp [off, on, vacancy]
+
+end
+
+end
+
+section
+
+
+section
+
+def scheduleState (b v : L) :=
+  { b with
+    pool := v.pool, diags := v.diags, frow := v.frow, nrow := v.nrow,
+    rrow := v.rrow, reach := v.reach, hasn := v.hasn, nfirst := v.nfirst, queue := v.queue,
+    work := v.work, idx := v.idx, tmp := v.tmp, se := v.se, ea := v.ea, eb := v.eb }
+
+structure ScheduleFixed (b v : L) : Prop where
+  frame : v = scheduleState b v
+  frow : v.frow.size = b.frow.size
+  nrow : v.nrow.size = b.nrow.size
+  rrow : v.rrow.size = b.rrow.size
+  reach : v.reach.size = b.reach.size
+  nodes : NodeSpace v
+
+variable {b v l w out : L} {p : UInt64} {m : Man} {x : Span}
+
+theorem stable_features (fixed : ScheduleFixed b v) (ok : FeatureSpan b p x) :
+    FeatureSpan v p x := by
+  rw [fixed.frame]
+  exact ⟨⟨ok.packed.extent, ok.packed.limit, ok.packed.targets⟩, ok.inside, ok.fits,
+    fixed.frow.trans ok.length, ok.mapped, ok.inverse⟩
+
+theorem stable_caps (fixed : ScheduleFixed b v) (ok : CapabilitySpan b p x) :
+    CapabilitySpan v p x := by
+  rw [fixed.frame]
+  exact ⟨⟨ok.packed.extent, ok.packed.limit, ok.packed.targets⟩, ok.inside, ok.fits,
+    fixed.rrow.trans ok.size, ok.mapped, ok.inverse⟩
+
+theorem stable_inputs (fixed : ScheduleFixed b v) (ok : VisitInputs b p m) : VisitInputs v p m := by
+  have same (i : UInt64) : featureAt v m i = featureAt b m i := by rw [fixed.frame]; rfl
+  refine ⟨⟨⟨ok.features.order.valid, ?_⟩, stable_features fixed ok.features.defaults, ?_⟩,
+    ⟨stable_caps fixed ok.rows.ceiling, ?_, ?_⟩, ?_, ?_, ?_, ⟨?_, ?_⟩, ?_, ?_⟩
+  · intro i j lt lj
+    rw [same, same]
+    exact ok.features.order.sorted _ _ lt lj
+  · intro i lt
+    rw [same]
+    exact stable_features fixed (ok.features.child i lt)
+  · rw [fixed.frame]
+    exact ok.rows.fit
+  · rw [fixed.nrow, fixed.frame]
+    exact ok.rows.size
+  · rw [fixed.reach, fixed.frame]
+    exact ok.reach
+  · rw [fixed.frame]
+    exact ok.selected
+  · intro i lt
+    rw [fixed.frame]
+    exact ok.names i lt
+  · intro i lt
+    rw [fixed.frame]
+    have span := ok.inputs.deps i lt
+    exact ⟨span.extent, span.limit, span.targets⟩
+  · intro i lt
+    rw [same]
+    exact stable_caps fixed (ok.inputs.caps i lt)
+  · rw [fixed.frame]
+    exact ⟨ok.empty.empty, ok.empty.limit, ok.empty.columns⟩
+  · intro i lt found
+    rw [fixed.frame] at found ⊢
+    have span := ok.ready i lt found
+    exact ⟨⟨span.packed.extent, span.packed.limit, span.packed.targets⟩, span.inside, span.fits,
+      fixed.frow.trans span.length, span.mapped, span.inverse⟩
+
+theorem started_sizes (ok : VisitInputs b p m) (start : VisitStart b p m true v) :
+    v.frow.size = b.frow.size ∧ v.nrow.size = b.nrow.size ∧ v.rrow.size = b.rrow.size := by
+  obtain ⟨u, closure, result⟩ := start.stages
+  rcases result with ⟨impossible, _⟩ | ⟨_, _, saved⟩
+  · contradiction
+  have frame := congrArg (fun x : L => { x with
+    pool := u.pool, diags := u.diags, frow := u.frow, work := u.work }) closure.frame
+  change u = { visitReached b p with pool := u.pool, diags := u.diags, frow := u.frow, work := u.work } at frame
+  refine ⟨?_, ?_, ?_⟩
+  · rw [saved.frame]
+    exact closure.size
+  · rw [saved.features.size, frame]
+    exact ok.rows.size.symm
+  · rw [saved.size, frame]
+    rfl
+
+theorem cached_frame (start : VisitStart b p m false v) :
+    FeatureClosure (visitReached b p) p m v ∧
+    v = { visitReached b p with pool := v.pool, diags := v.diags, frow := v.frow, work := v.work } ∧
+    reusable v p (!sbool b.reach p) := by
+  obtain ⟨u, closure, result⟩ := start.stages
+  rcases result with ⟨_, eq, rfl⟩ | ⟨impossible, _⟩
+  · exact ⟨closure, congrArg (fun x : L => { x with
+      pool := v.pool, diags := v.diags, frow := v.frow, work := v.work }) closure.frame, eq⟩
+  · contradiction
+
+end
+
+end
+
+section
+
+
+section
+
+variable {b v l w out : L} {p : UInt64} {m : Man}
+
+theorem native_frame {name start : UInt64} (done : NativeVisit b p name start out) :
+    out = scheduleState b out := by
+  obtain ⟨u, es, x, total, t, ordered, _, app, checks, save⟩ := done.steps
+  have states := congrArg (fun z : L => { z with idx := u.idx, tmp := u.tmp }) ordered.frame
+  change u = { b with idx := u.idx, tmp := u.tmp } at states
+  rw [save, systems_frame checks, app.frame, states]
+  rfl
+
+theorem schedule_fixed (ok : VisitInputs b p m) (nodes : NodeSpace b) (result : VisitResult b p m out) :
+    ScheduleFixed b out := by
+  cases result with
+  | @cached v start =>
+    obtain ⟨closure, frame, _⟩ := cached_frame start
+    refine ⟨?_, closure.size, ?_, ?_, ?_, ?_⟩
+    · rw [frame]
+      rfl
+    · rw [frame]
+      rfl
+    · rw [frame]
+      rfl
+    · rw [frame]
+      exact set_size _ _ _
+    · rw [frame]
+      exact ⟨nodes.flags, nodes.layout, nodes.fits⟩
+  | @refreshed v l w out es start sent systems edges keys rows latest scratch caps features queue reach saved =>
+    obtain ⟨f, n, r⟩ := started_sizes ok start
+    have step := (dispatch_indices sent.steps).1
+    refine ⟨?_, ?_, ?_, ?_, ?_, latest⟩
+    · rw [native_frame systems]
+      unfold scheduleState clearedVisit
+      rw [step.fixed, sent.effects.frame, started_frame start]
+      rfl
+    · rw [features, step.size, sent.effects.frame]
+      exact f
+    · rw [saved]
+      exact n
+    · rw [caps, step.fixed]
+      exact sent.effects.size.trans r
+    · rw [reach, started_frame start]
+      exact set_size _ _ _
+
+theorem start_activated {changed : Bool} (start : VisitStart b p m changed v) :
+    v.reach = (setb b.reach p true).2 := by
+  cases changed
+  · rw [(cached_frame start).2.1]
+    rfl
+  · rw [started_frame start]
+    rfl
+
+theorem start_state {changed : Bool} (start : VisitStart b p m changed v)
+    (ok : VisitInputs b p m) :
+    (∀ q j, q < b.np → j < b.nf → p ≠ q →
+      rowBit v.nrow b.nf q j = rowBit b.nrow b.nf q j ∧
+      rowBit v.frow b.nf q j = rowBit b.frow b.nf q j) ∧
+    (∀ j, j < b.nf → rowBit v.nrow b.nf p j = rowBit v.frow b.nf p j) := by
+  obtain ⟨u, closure, result⟩ := start.stages
+  obtain ⟨valid, nf, _, _⟩ := after_expansion ok.rows closure
+  have stable := congrArg L.nrow closure.frame
+  change u.nrow = b.nrow at stable
+  rcases result with ⟨_, same, rfl⟩ | ⟨_, _, saved⟩
+  · refine ⟨fun q j lq lj ne => ⟨by rw [stable], closure.other q j lq ne lj⟩, fun j lj => ?_⟩
+    have col : j < v.nf := by rwa [nf]
+    rw [← nf]
+    exact (same.2.2 j col).symm
+  · have np := congrArg L.np closure.frame
+    change u.np = b.np at np
+    refine ⟨fun q j lq lj ne => ⟨?_, ?_⟩, fun j lj => ?_⟩
+    · have atCell := saved.features.atCell q j (by rwa [np]) (by rwa [nf])
+      rw [nf, stable, ite_eq_right (by simp [ne])] at atCell
+      exact atCell
+    · rw [saved.frame]
+      exact closure.other q j lq ne lj
+    · have atCell := saved.features.atCell p j valid.ceiling.inside (by rwa [nf])
+      rw [nf, ite_eq_left ⟨rfl, lj⟩] at atCell
+      rw [saved.frame]
+      exact atCell
+
+end
+
+end
+
+section
+
+
+section
+
+variable {b v l w out : L} {p : UInt64} {m : Man} {changed : Bool}
+
+theorem start_update (ok : VisitInputs b p m) (start : VisitStart b p m changed v)
+    (old : SavedRows b) :
+    (∀ q, q < b.np → sbool v.reach q = if p = q then true else sbool b.reach q) ∧
+    (∀ q j, q < b.np → j < b.nf →
+      rowBit b.nrow b.nf q j = true → rowBit v.nrow b.nf q j = true) ∧
+    (∀ q j, q < b.np → j < b.nf →
+      rowBit v.nrow b.nf q j = true → rowBit v.frow b.nf q j = true) := by
+  obtain ⟨other, here⟩ := start_state start ok
+  refine ⟨fun q _ => ?_, fun q j lq lj on => ?_, fun q j lq lj on => ?_⟩
+  · rw [start_activated start]
+    exact set_read _ _ _ _ (by rw [ok.reach]; exact ok.features.defaults.inside)
+  · by_cases same : p = q
+    · subst q
+      exact (start.row j lj).mpr (.request ⟨j, lj, old.subset p j lq lj on, rfl⟩)
+    · rw [(other q j lq lj same).1]
+      exact on
+  · by_cases same : p = q
+    · subst q
+      rw [← here j lj]
+      exact on
+    · rw [(other q j lq lj same).2]
+      rw [(other q j lq lj same).1] at on
+      exact old.subset _ _ lq lj on
+
+theorem changed_grows (ok : VisitInputs b p m) (start : VisitStart b p m true v)
+    (old : SavedRows b) : Grew b v p := by
+  by_cases first : sbool b.reach p = false
+  · exact .inl ⟨first, start.reached⟩
+  have reached : sbool b.reach p = true := by simpa using first
+  have inside := ok.features.defaults.inside
+  have present := (old.flags p inside).trans reached
+  have keep := (start_update ok start old).2.1
+  obtain ⟨u, closure, result⟩ := start.stages
+  obtain ⟨valid, nf, _, _⟩ := after_expansion ok.rows closure
+  rcases result with ⟨impossible, _⟩ | ⟨_, changeRequired, saved⟩
+  · contradiction
+  have flags := congrArg L.hasn closure.frame
+  have stable := congrArg L.nrow closure.frame
+  change u.hasn = b.hasn at flags
+  change u.nrow = b.nrow at stable
+  right
+  apply Classical.byContradiction
+  intro none
+  refine changeRequired ⟨by simp [reached], by rwa [flags], fun j lt => ?_⟩
+  have lj : j < b.nf := by rwa [nf] at lt
+  have atCell := saved.features.atCell p j valid.ceiling.inside lt
+  rw [ite_eq_left ⟨rfl, lt⟩, nf] at atCell
+  rw [stable, nf, ← atCell]
+  cases before : rowBit b.nrow b.nf p j
+  · exact Bool.eq_false_iff.mpr (fun after => none ⟨j, lj, before, after⟩)
+  · exact keep p j inside lj before
+
+theorem dispatch_inflates (start : VisitStart b p m true v) (sent : VisitDispatch b p m v l w)
+    (q j : UInt64) (lq : q < b.np) (lj : j < b.nf) (set : rowBit v.frow b.nf q j = true) :
+    rowBit w.frow b.nf q j = true := by
+  have np : l.np = b.np := by rw [sent.effects.frame, started_frame start]; rfl
+  have nf : l.nf = b.nf := by rw [sent.effects.frame, started_frame start]; rfl
+  rw [← nf, dispatch_rows sent.steps (by rwa [np]) (by rwa [nf])]
+  left
+  rw [nf, sent.effects.frame]
+  exact set
+
+end
+
+end
+
+section
+
+
+section
+
+variable {b v l w out : L} {p i : UInt64} {m : Man}
+
+theorem dispatch_length (steps : DependencySteps m i l w) :
+    w.queue.size ≤ l.queue.size + (m.dep_n.toNat - i.toNat) := by
+  induction steps with
+  | finish => omega
+  | @skip i l out lt off rest ih =>
+    have step := successor lt
+    omega
+  | @take i l v out lt on step rest ih =>
+    have before : i.toNat < m.dep_n.toNat := lt
+    have advance := successor lt
+    have pushed : v.queue.size ≤ l.queue.size + 1 := by
+      cases step with
+      | missing => exact Nat.le_succ _
+      | selected found checked sent =>
+        let d := visitDependency l m i
+        have queue : forwardedQueue l (dependencyTarget l d) (depInterval false d) v.queue := by
+          cases checked <;> exact sent.schedule
+        by_cases yes : scheduled l (dependencyTarget l d) (depInterval false d)
+        · rw [queue.1 yes, Array.size_push]
+          exact Nat.le_refl _
+        · rw [queue.2 yes]
+          omega
+    omega
+
+theorem dispatch_storage {es : List SEdge} (start : VisitStart b p m true v)
+    (sent : VisitDispatch b p m v l w) (edges : NativeEdges (clearedVisit b w) es)
+    (rows : VisitRows b p l m es out) (queue : out.queue = w.queue) :
+    out.queue.size ≤ b.queue.size + m.dep_n.toNat ∧ out.ea.size ≤ b.ea.size + m.dep_n.toNat ∧
+    out.eb.size ≤ b.eb.size + systemBudget b m m.feat_n * nativeStride.toNat ∧
+    ∃ added, out.queue.toList = b.queue.toList ++ added ∧ ∀ q, q ∈ added → q < b.np := by
+  have sameQ : l.queue = b.queue := by rw [sent.effects.frame, started_frame start]; rfl
+  have sameP : l.np = b.np := by rw [sent.effects.frame, started_frame start]; rfl
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · rw [queue, ← sameQ]
+    simpa using dispatch_length sent.steps
+  · have bound := live_bound l m 0
+    have len := congrArg List.length rows.dependencies
+    simp only [Array.length_toList, List.length_append] at len
+    omega
+  · have subset : es.map nativeKey ⊆ (clearedVisit b w).se.toList.map nativeKey :=
+      fun {_} mem => (edges.keys _).mp mem
+    have same : (clearedVisit b w).se = l.se := by rw [(dispatch_indices sent.steps).1.fixed]; rfl
+    have bound : es.length ≤ l.se.size := by
+      simpa [same] using edges.unique.length_le_of_subset subset
+    have budget := sent.effects.budget
+    rw [started_frame start] at budget
+    change l.se.size ≤ systemBudget b m m.feat_n at budget
+    have len := congrArg List.length rows.systems
+    simp only [Array.length_toList, List.length_append, native_words_len] at len
+    rw [len]
+    exact Nat.add_le_add_left (Nat.mul_le_mul_right _ (Nat.le_trans bound budget)) _
+  · obtain ⟨added, eq, valid, _⟩ := sent.queue
+    rw [queue, ← sameP, ← sameQ]
+    exact ⟨added, eq, valid⟩
+
+end
+
+end
+
+section
+
+
+section
+
+structure VisitStep (b v : L) (m : Man) : Prop where
+  fixed : ScheduleFixed b v
+  saved : SavedRows v
+  prefixQueue : ∃ added, v.queue.toList = b.queue.toList ++ added ∧ ∀ q, q ∈ added → q < b.np
+  progress :
+    (visitDeficit v = visitDeficit b ∧ v.queue = b.queue ∧ v.ea = b.ea ∧ v.eb = b.eb) ∨
+    (visitDeficit v < visitDeficit b ∧ v.queue.size ≤ b.queue.size + m.dep_n.toNat ∧
+      v.ea.size ≤ b.ea.size + m.dep_n.toNat ∧
+      v.eb.size ≤ b.eb.size + systemBudget b m m.feat_n * nativeStride.toNat)
+
+variable {b v out : L} {p : UInt64} {m : Man}
+
+theorem cached_step (ok : VisitInputs b p m) (old : SavedRows b) (start : VisitStart b p m false v)
+    (fixed : ScheduleFixed b v) : VisitStep b v m := by
+  obtain ⟨_, frame, reused⟩ := cached_frame start
+  have on : sbool b.reach p = true := by simpa using reused.1
+  have np : v.np = b.np := by rw [frame]; rfl
+  have nf : v.nf = b.nf := by rw [frame]; rfl
+  have flags : v.hasn = b.hasn := by rw [frame]; rfl
+  have nrow : v.nrow = b.nrow := by rw [frame]; rfl
+  have unchanged : v.reach = b.reach := by
+    rw [start_activated start]
+    change b.reach.setIfInBounds p.toNat true = _
+    have inside : p.toNat < b.reach.size := by rw [ok.reach]; exact ok.features.defaults.inside
+    rw [bit_read, Array.getElem?_eq_getElem inside] at on
+    change b.reach[p.toNat] = true at on
+    rw [← on]
+    simp [Array.setIfInBounds, inside]
+  have queue : v.queue = b.queue := by rw [frame]; rfl
+  refine ⟨fixed, ⟨?_, ?_⟩, ⟨[], by simp [queue], by simp⟩, .inl ⟨?_, queue, ?_, ?_⟩⟩
+  · rw [np, flags, unchanged]
+    exact old.flags
+  · rw [np, nf]
+    exact (start_update ok start old).2.2
+  · simp only [visitDeficit, packageDeficit, unvisitedFeatures, np, nf, nrow, unchanged]
+  · rw [frame]
+    rfl
+  · rw [frame]
+    rfl
+
+theorem visit_step (ok : VisitInputs b p m) (nodes : NodeSpace b) (old : SavedRows b)
+    (result : VisitResult b p m out) : VisitStep b out m := by
+  have fixed := schedule_fixed ok nodes result
+  cases result with
+  | cached start => exact cached_step ok old start fixed
+  | @refreshed v l w out es start sent systems edges keys rows latest scratch caps features queue reach saved =>
+    have np : out.np = b.np := by rw [fixed.frame]; rfl
+    have nf : out.nf = b.nf := by rw [fixed.frame]; rfl
+    obtain ⟨sq, sa, sb, added⟩ := dispatch_storage start sent edges rows queue
+    obtain ⟨activate, keep, subset⟩ := start_update ok start old
+    have advances : Advanced b out := by
+      refine ⟨np, nf, fun q lq prior => ?_, ?_⟩
+      · rw [reach, activate q lq, prior]
+        simp
+      · rw [saved]
+        exact keep
+    refine ⟨fixed, ⟨?_, ?_⟩, added, .inr ⟨?_, sq, sa, sb⟩⟩
+    · rw [np, reach]
+      intro q lq
+      rw [rows.flags q lq, activate q lq, old.flags q lq]
+    · rw [np, nf, saved, features]
+      intro q j lq lj on
+      exact dispatch_inflates start sent q j lq lj (subset q j lq lj on)
+    · apply deficit_strict advances ok.features.defaults.inside
+      rw [Grew, reach, saved]
+      exact changed_grows ok start old
+
+end
+
+end
+
+section
+
+
+section
+
+structure ScheduleInputs (l : L) (deps systems : Nat) : Prop where
+  packageAt : ∀ p, p < l.np → ∃ m, VisitInputs l p m ∧ m.dep_n.toNat ≤ deps ∧
+    systemBudget l m m.feat_n ≤ systems ∧ allocatedIndices (systemBudget l m m.feat_n)
+  nodes : NodeSpace l
+  saved : SavedRows l
+  queue : ∀ p, p ∈ l.queue.toList → p < l.np
+  pending : l.queue.size + visitDeficit l * deps < UInt64.size
+  edgeRoom : l.ea.size + visitDeficit l * deps < UInt64.size
+  nativeRoom : l.eb.size + visitDeficit l * (systems * nativeStride.toNat) < UInt64.size
+
+theorem shrink_space {old new fuel next cost : Nat}
+    (bound : old + fuel * cost < UInt64.size) (smaller : next < fuel)
+    (spent : new ≤ old + cost) : new + next * cost < UInt64.size := by
+  have fit := Nat.mul_le_mul_right cost (show next + 1 ≤ fuel from smaller)
+  rw [Nat.succ_mul] at fit
+  omega
+
+variable {l v : L} {deps systems : Nat} {p : UInt64} {m : Man}
+
+theorem next_schedule (ok : ScheduleInputs l deps systems) (step : VisitStep l v m)
+    (d : m.dep_n.toNat ≤ deps) (s : systemBudget l m m.feat_n ≤ systems) :
+    ScheduleInputs v deps systems := by
+  have np : v.np = l.np := by rw [step.fixed.frame]; rfl
+  refine ⟨?_, step.fixed.nodes, step.saved, ?_, ?_, ?_, ?_⟩
+  · intro q lq
+    rw [np] at lq
+    obtain ⟨row, inputs, width, bound, space⟩ := ok.packageAt _ lq
+    have same : systemBudget v row row.feat_n = systemBudget l row row.feat_n := by
+      rw [step.fixed.frame]
+      rfl
+    refine ⟨row, stable_inputs step.fixed inputs, width, ?_, ?_⟩
+    · rwa [same]
+    · rwa [same]
+  · intro q hit
+    obtain ⟨added, eq, valid⟩ := step.prefixQueue
+    rw [eq, List.mem_append] at hit
+    rw [np]
+    exact hit.elim (ok.queue q) (valid q)
+  · rcases step.progress with ⟨same, queue, _⟩ | ⟨less, bound, _⟩
+    · rw [queue, same]
+      exact ok.pending
+    · exact shrink_space ok.pending less (by omega)
+  · rcases step.progress with ⟨same, _, ea, _⟩ | ⟨less, _, bound, _⟩
+    · rw [ea, same]
+      exact ok.edgeRoom
+    · exact shrink_space ok.edgeRoom less (by omega)
+  · rcases step.progress with ⟨same, _, _, eb⟩ | ⟨less, _, _, bound⟩
+    · rw [eb, same]
+      exact ok.nativeRoom
+    · exact shrink_space ok.nativeRoom less
+        (Nat.le_trans bound (Nat.add_le_add_left (Nat.mul_le_mul_right _ s) _))
+
+theorem changed_decreases (ok : VisitInputs l p m) (old : SavedRows l)
+    (start : VisitStart l p m true v) : visitDeficit v < visitDeficit l := by
+  obtain ⟨reach, keep, _⟩ := start_update ok start old
+  have frame := started_frame start
+  refine deficit_strict ⟨?_, ?_, ?_, keep⟩ ok.features.defaults.inside (changed_grows ok start old)
+  · rw [frame]
+    rfl
+  · rw [frame]
+    rfl
+  · intro q lq prior
+    rw [reach q lq, prior]
+    simp
+
+theorem scheduled_visit (o : OtherOrders) (ok : ScheduleInputs l deps systems) (lp : p < l.np) :
+    ∃ m v, VisitInputs l p m ∧ VisitResult l p m v ∧ VisitStep l v m ∧ ScheduleInputs v deps systems ∧
+      VisitRun (nativeVisit o) p l v := by
+  obtain ⟨row, inputs, d, s, capacity⟩ := ok.packageAt p lp
+  have ready : ∃ v, VisitResult l p row v ∧ VisitRun (nativeVisit o) p l v := by
+    by_cases empty : visitDeficit l = 0
+    · rcases visit_prefix inputs with ⟨v, start, run⟩ | ⟨v, _, _, start, _⟩
+      · exact ⟨v, .cached start, run _⟩
+      · have := changed_decreases inputs ok.saved start
+        omega
+    · have limit : 1 ≤ visitDeficit l := by omega
+      have room (cost : Nat) : cost ≤ visitDeficit l * cost := by
+        simpa using Nat.mul_le_mul_right cost limit
+      exact visit_complete o inputs ⟨ok.nodes,
+        Nat.lt_of_le_of_lt (Nat.add_le_add_left (Nat.le_trans d (room deps)) _) ok.edgeRoom, capacity,
+        Nat.lt_of_le_of_lt (Nat.add_le_add_left
+          (Nat.le_trans (Nat.mul_le_mul_right _ s) (room _)) _) ok.nativeRoom⟩
+  obtain ⟨v, result, run⟩ := ready
+  have step := visit_step inputs ok.nodes ok.saved result
+  exact ⟨row, v, inputs, result, step, next_schedule ok step d s, run⟩
+
+end
+
+end
+
+section
+
+
+section
+
+def scheduleLoop (o : OtherOrders) : Nat → UInt64 → L → Unit × L
+  | 0 => fun _ _ => default
+  | f + 1 => openschedule1 (visitCode (nativeVisit o) f) (scheduleLoop o f)
+
+def scheduleCode (o : OtherOrders) (f : Nat) := openschedule (scheduleLoop o f)
+
+inductive QueueVisits : UInt64 → L → L → Prop where
+  | done {i : UInt64} {l : L} (stop : i.toNat = l.queue.size) : QueueVisits i l l
+  | next {i : UInt64} {l v out : L} {m : Man}
+      (lt : i.toNat < l.queue.size) (advance : (inc i).toNat = i.toNat + 1)
+      (inputs : VisitInputs l (sw l.queue i) m) (result : VisitResult l (sw l.queue i) m v)
+      (step : VisitStep l v m) (tail : QueueVisits (inc i) v out) : QueueVisits i l out
+
+abbrev scheduleStopCost : Nat := 3
+abbrev scheduleStepCost : Nat := 3
+abbrev scheduleEntryCost : Nat := 2
+
+variable {l : L} {deps systems : Nat}
+
+theorem queue_read {i : UInt64} (ok : ScheduleInputs l deps systems) (lt : i.toNat < l.queue.size) :
+    sw l.queue i < l.np := by
+  apply ok.queue
+  rw [word_read, Array.getElem?_eq_getElem lt]
+  exact List.getElem_mem (l := l.queue.toList) (n := i.toNat) (by simp [lt])
+
+theorem schedule_loop (o : OtherOrders) (i : UInt64) (l : L)
+    (ok : ScheduleInputs l deps systems) (le : i.toNat ≤ l.queue.size) :
+    ∃ out, QueueVisits i l out ∧ ScheduleInputs out deps systems ∧
+      Both (fun f => scheduleLoop o f i l) (fun f => «$block_run_visits_1$fuel» f i l) ((), out) := by
+  have limit : l.queue.size < UInt64.size := Nat.lt_of_le_of_lt (Nat.le_add_right _ _) ok.pending
+  have len : l.queue.size.toUInt64.toNat = l.queue.size := Nat.mod_eq_of_lt limit
+  by_cases stop : i ≥ l.queue.size.toUInt64
+  · have done : i.toNat = l.queue.size :=
+      Nat.le_antisymm le (by rw [← len]; exact stop)
+    refine ⟨l, .done done, ok, ⟨1, fun f => ?_⟩, scheduleStopCost, fun f => ?_⟩
+    · rw [scheduleLoop]
+      simp only [openschedule1, decide_eq_true stop]
+      rfl
+    · simp only [«$block_run_visits_1$fuel», «$block_run_visits_3$fuel», «$block_run_visits_2$fuel»,
+        decide_eq_true stop]
+      rfl
+  have lt : i.toNat < l.queue.size := by rw [← len]; exact Nat.lt_of_not_le stop
+  have advance : (inc i).toNat = i.toNat + 1 :=
+    successor (show i < l.queue.size.toUInt64 from Nat.lt_of_not_le stop)
+  obtain ⟨m, v, inputs, result, step, ready, run⟩ := scheduled_visit o ok (queue_read ok lt)
+  obtain ⟨added, eq, _⟩ := step.prefixQueue
+  have size := congrArg List.length eq
+  simp only [Array.length_toList, List.length_append] at size
+  obtain ⟨out, tail, final, rest⟩ := schedule_loop o (inc i) v ready (by omega)
+  obtain ⟨a, ra, ca⟩ := Both.bound run
+  obtain ⟨b, rb, cb⟩ := rest.bound
+  let k := a + b
+  refine ⟨out, .next lt advance inputs result step tail, final, ⟨k + 1, fun f => ?_⟩, k + scheduleStepCost, fun f => ?_⟩
+  · have x := ra (f + k) (by unfold k; omega)
+    rw [← Nat.add_assoc, scheduleLoop]
+    simp only [openschedule1, decide_eq_false stop, x]
+    exact rb (f + k) (by unfold k; omega)
+  · have x := ca (f + k) (by unfold k; omega)
+    rw [← Nat.add_assoc]
+    simp only [«$block_run_visits_1$fuel», «$block_run_visits_4$fuel», «$block_run_visits_5$fuel»,
+      decide_eq_false stop, x, Bind.bind, Option.bind]
+    exact cb (f + k) (by unfold k; omega)
+termination_by (visitDeficit l, l.queue.size - i.toNat)
+decreasing_by
+  rcases step.progress with ⟨same, queue, _⟩ | ⟨less, _⟩
+  · rw [same, queue]
+    exact Prod.Lex.right _ (by omega)
+  · exact Prod.Lex.left _ _ less
+
+theorem scheduled_visits (o : OtherOrders) (ok : ScheduleInputs l deps systems) :
+    ∃ out, QueueVisits 0 l out ∧ ScheduleInputs out deps systems ∧
+      Both (fun f => scheduleCode o f l) (fun f => «run_visits$fuel» f l) ((), out) := by
+  obtain ⟨out, trace, final, ⟨k, run⟩, j, check⟩ := schedule_loop o 0 l ok (Nat.zero_le _)
+  refine ⟨out, trace, final, ⟨k, fun f => run f⟩, j + scheduleEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  exact check f
+
+end
+
+end
+
+section
+
+
+section
+
+def FeatureSettled (l : L) (q : UInt64) := sbool l.reach q = true → equalFeatures l q
+def CoveredQueue (l : L) (i : UInt64) :=
+  ∀ q, q < l.np → q ∈ l.queue.toList.drop i.toNat ∨ FeatureSettled l q
+
+variable {b v l w out : L} {p q i : UInt64} {m : Man}
+
+theorem quiet_dispatch (sent : VisitDispatch b p m v l w)
+    (inside : q < l.np) (quiet : ¬wakeFrom l m 0 q) (j : UInt64) (lj : j < l.nf) :
+    rowBit w.frow l.nf q j = rowBit l.frow l.nf q j := by
+  apply Bool.eq_iff_iff.mpr
+  rw [dispatch_rows sent.steps inside lj]
+  refine or_iff_left_of_imp ?_
+  rintro ⟨k, lo, hi, enabled, route, member⟩
+  cases off : rowBit l.frow l.nf q j with
+  | true => rfl
+  | false => exact False.elim (quiet ⟨k, lo, hi, enabled, route, .inr ⟨j, lj, member, off⟩⟩)
+
+theorem queue_head (lt : i.toNat < l.queue.size) (advance : (inc i).toNat = i.toNat + 1) :
+    l.queue.toList.drop i.toNat = sw l.queue i :: l.queue.toList.drop (inc i).toNat := by
+  rw [advance, List.drop_eq_getElem_cons (by simp [lt]), word_read, Array.getElem?_eq_getElem lt]
+  rfl
+
+theorem queue_suffix (lt : i.toNat < l.queue.size) (advance : (inc i).toNat = i.toNat + 1)
+    {added : List UInt64} (app : v.queue.toList = l.queue.toList ++ added) :
+    v.queue.toList.drop (inc i).toNat = l.queue.toList.drop (inc i).toNat ++ added := by
+  rw [app, List.drop_append_of_le_length (by rw [advance, Array.length_toList]; omega)]
+
+theorem start_settles {changed : Bool} (ok : VisitInputs b p m) (start : VisitStart b p m changed v)
+    (lq : q < b.np) (prior : p ≠ q → FeatureSettled b q)
+    (hit : sbool v.reach q = true) (j : UInt64) (lj : j < b.nf) :
+    rowBit v.frow b.nf q j = rowBit v.nrow b.nf q j := by
+  obtain ⟨other, here⟩ := start_state start ok
+  by_cases same : p = q
+  · subst q
+    exact (here j lj).symm
+  · obtain ⟨saved, requested⟩ := other q j lq lj same
+    rw [start_activated start, set_read _ _ _ _ (by rw [ok.reach]; exact ok.features.defaults.inside),
+      ite_eq_right same] at hit
+    rw [saved, requested]
+    exact prior same hit j lj
+
+end
+
+end
+
+section
+
+
+section
+
+variable {b v l w out : L} {p q i : UInt64} {m : Man}
+
+theorem covered_next (lt : i.toNat < b.queue.size) (advance : (inc i).toNat = i.toNat + 1)
+    (inputs : VisitInputs b (sw b.queue i) m)
+    (result : VisitResult b (sw b.queue i) m out) (step : VisitStep b out m)
+    (covered : CoveredQueue b i) : CoveredQueue out (inc i) := by
+  intro q lq
+  by_cases waiting : q ∈ out.queue.toList.drop (inc i).toNat
+  · exact .inl waiting
+  right
+  have np : out.np = b.np := by rw [step.fixed.frame]; rfl
+  have nf : out.nf = b.nf := by rw [step.fixed.frame]; rfl
+  rw [np] at lq
+  have prior : sw b.queue i ≠ q → FeatureSettled b q := by
+    intro other
+    rcases covered q lq with pending | done
+    · rw [queue_head lt advance, List.mem_cons] at pending
+      obtain ⟨added, app, _⟩ := step.prefixQueue
+      rw [queue_suffix lt advance app] at waiting
+      exact False.elim (waiting (List.mem_append_left _ (pending.resolve_left (Ne.symm other))))
+    · exact done
+  intro hit j lj
+  rw [nf] at lj ⊢
+  cases result with
+  | cached start => exact start_settles inputs start lq prior hit j lj
+  | @refreshed v l w out es start sent systems edges keys rows latest scratch caps features queue reach saved =>
+    rw [reach] at hit
+    rw [features, saved]
+    have lqueue : l.queue = b.queue := by rw [sent.effects.frame, started_frame start]; rfl
+    have lnp : l.np = b.np := by rw [sent.effects.frame, started_frame start]; rfl
+    have lnf : l.nf = b.nf := by rw [sent.effects.frame, started_frame start]; rfl
+    have inside : q < l.np := by rwa [lnp]
+    obtain ⟨added, app, _, active⟩ := sent.queue
+    rw [lqueue] at app
+    rw [queue, queue_suffix lt advance app] at waiting
+    have quiet : ¬ wakeFrom l m 0 q :=
+      fun wake => waiting (List.mem_append_right _ ((active q inside).mpr wake))
+    have same := quiet_dispatch sent inside quiet j (by rwa [lnf])
+    rw [lnf] at same
+    rw [same, sent.effects.frame]
+    exact start_settles inputs start lq prior hit j lj
+
+theorem queue_settled (run : QueueVisits i b out) (covered : CoveredQueue b i) :
+    ∀ q, q < out.np → FeatureSettled out q := by
+  induction run with
+  | @done i l stop =>
+    intro q lq
+    rcases covered q lq with waiting | done
+    · rw [List.drop_eq_nil_of_le (by rw [Array.length_toList, stop]; exact Nat.le_refl _)] at waiting
+      contradiction
+    · exact done
+  | next lt advance inputs result step _ ih => exact ih (covered_next lt advance inputs result step covered)
+
+theorem visit_reaches (inputs : VisitInputs b p m) (result : VisitResult b p m out) (q : UInt64) :
+    sbool out.reach q = true ↔ sbool b.reach q = true ∨ q = p := by
+  have frame : out.reach = (setb b.reach p true).2 := by
+    cases result with
+    | cached start => exact start_activated start
+    | refreshed start _ _ _ _ _ _ _ _ _ _ reach _ => exact reach.trans (start_activated start)
+  rw [frame, set_read _ _ _ _ (by rw [inputs.reach]; exact inputs.features.defaults.inside)]
+  by_cases eq : p = q <;> simp [eq, Ne.symm]
+
+end
+
+end
+
+section
+
+
+section
+
+variable {b v out : L} {i : UInt64} {deps systems : Nat}
+
+theorem queue_extension (run : QueueVisits i b out) :
+    ∃ suffix, out.queue.toList = b.queue.toList ++ suffix := by
+  induction run with
+  | done => exact ⟨[], by simp⟩
+  | next _ _ _ _ step _ ih =>
+    obtain ⟨left, prefixEq, _⟩ := step.prefixQueue
+    obtain ⟨right, tailEq⟩ := ih
+    exact ⟨left ++ right, by rw [tailEq, prefixEq, List.append_assoc]⟩
+
+theorem queue_reaches (run : QueueVisits i b out) (q : UInt64) :
+    sbool out.reach q = true ↔ sbool b.reach q = true ∨ q ∈ out.queue.toList.drop i.toNat := by
+  induction run with
+  | @done i l stop =>
+    rw [List.drop_eq_nil_of_le (by rw [Array.length_toList, stop]; exact Nat.le_refl _)]
+    simp
+  | @next i l v out m lt advance inputs result step tail ih =>
+    obtain ⟨suffix, extension⟩ := queue_extension (QueueVisits.next lt advance inputs result step tail)
+    rw [ih, visit_reaches inputs result, queue_suffix lt advance extension, extension,
+      List.drop_append_of_le_length (by rw [Array.length_toList]; omega),
+      queue_head lt advance, List.cons_append, List.mem_cons, or_assoc]
+
+theorem queue_cost (run : QueueVisits i b out) (ok : ScheduleInputs b deps systems) :
+    out.queue.size + visitDeficit out * deps ≤ b.queue.size + visitDeficit b * deps := by
+  induction run with
+  | done => exact Nat.le_refl _
+  | @next i l v out m lt advance inputs result step tail ih =>
+    obtain ⟨row, okRow, d, s, _⟩ := ok.packageAt _ (queue_read ok lt)
+    have first : man l (sw l.psel (sw l.queue i)) = m := manifest_read rfl inputs.selected
+    have second : man l (sw l.psel (sw l.queue i)) = row := manifest_read rfl okRow.selected
+    have same := first.symm.trans second
+    rw [← same] at d s
+    refine Nat.le_trans (ih (next_schedule ok step d s)) ?_
+    rcases step.progress with ⟨eq, queue, _⟩ | ⟨less, len, _⟩
+    · rw [eq, queue]
+      exact Nat.le_refl _
+    · have bound := Nat.mul_le_mul_right deps (show visitDeficit v + 1 ≤ visitDeficit l from less)
+      rw [Nat.succ_mul] at bound
+      omega
+
+theorem schedule_complete (o : OtherOrders) (ok : ScheduleInputs b deps systems)
+    (fresh : ∀ q, sbool b.reach q = false) :
+    ∃ out, QueueVisits 0 b out ∧ ScheduleInputs out deps systems ∧
+      (∀ q, sbool out.reach q = true ↔ q ∈ out.queue.toList) ∧
+      (∀ q, q < out.np → sbool out.reach q = true → equalFeatures out q) ∧
+      out.queue.size ≤ b.queue.size + visitDeficit b * deps ∧
+      Both (fun f => scheduleCode o f b) (fun f => «run_visits$fuel» f b) ((), out) := by
+  obtain ⟨out, trace, ready, ran⟩ := scheduled_visits o ok
+  refine ⟨out, trace, ready, fun q => ?_, queue_settled trace ?_, ?_, ran⟩
+  · simpa [fresh] using queue_reaches trace q
+  · exact fun q _ => .inr (fun hit => False.elim (Bool.noConfusion ((fresh q).symm.trans hit)))
+  · exact Nat.le_trans (Nat.le_add_right _ _) (queue_cost trace ok)
+
+end
+
+end
+
 end Vesper.LoomCorrespondence

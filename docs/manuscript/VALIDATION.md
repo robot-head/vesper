@@ -1177,6 +1177,47 @@ with only `propext` and `Quot.sound`. This verifies the generated
 exchange loops for arbitrary inputs and rounds. It leaves the enclosing
 Loom sorting and diagnostic coverage proof open.
 
+## Chapter 1 Loom package queue (#7802)
+
+**Owner review required** for the Typst changes. The private
+`run_visits` helper now holds the original head and queue loop
+between root handling and `complete_snapshot`. Inlining the helper
+and omitting the new test recovered the previous source byte for
+byte. The extractor checks
+the call sequence. `schedule_complete` proves termination and
+agreement for the generated queue loop and its fuel companion.
+A refresh reduces the number of unreached packages plus the number
+of unset saved feature bits. A cache hit advances the head without
+extending the queue. From an initially clear reach array, final
+queue membership is equivalent to reachability recorded by the
+loop. For each reached package, the final requested and saved rows
+are equal. This covers cycles, repeated entries and an empty queue.
+
+`ScheduleInputs` requires valid package inputs, queue entries and
+saved rows. It budgets the maximum dependencies and system requests
+per refresh against the initial deficit for queue and edge storage.
+The proof derives the queue bound without assuming termination or
+a bound on the number of iterations. Connecting the root traversal,
+proving minimality against the external graph, validating the final
+forward edge table and proving compiled execution remain open.
+
+The worklist commands below with Stage 2 CLI SHA-256
+`5a92b80d6becb47aa901b3fb900297f949afd2c84bc7da0df6a3413f2eec7f13`
+produced matching optimized and unoptimized extraction with SHA-256
+`62ba5957f4904a80a0a6c9b0cea173cc464927e8ffc5f8186bfbaf29f0d09925`.
+Lean compiled without warnings. Registered replay checked 636 roots
+with required dependencies and only `propext`, `Classical.choice`
+and `Quot.sound`. The first dependency check referenced a nested
+fuel wrapper. Inspecting the replay revealed that Lean references
+the mutual recursion worker directly. The dependency list now requires
+that worker and the loop entry. A full replay passed. Formatting and package checking passed. Lint found
+no diagnostics with partial graph coverage using a 3 GiB Wasmtime
+memory limit. The standalone probe returned 0 across 41 lifted test
+bodies. `test_visit_queue` checks the empty loop and a cycle that
+adds a feature to the first package, forces another visit and then
+stabilizes. A second traversal leaves the edge and queue sizes
+unchanged.
+
 ## Chapter 1 Loom complete package visit (#7802)
 
 **Owner review required** for the Typst changes. `visit_complete`
@@ -5244,7 +5285,7 @@ are filters for the Cargo commands below.
 | 20 | Fiber and driver state | `callee_saved_registers_survive_interleaved_switches`, `kernel_cancellation_during_io_on_every_host_driver` |
 | 21 | Prediction tables | `bracket_predictions_agree_with_the_parser`, `prediction_replay_rejects_missing_closure_facts` |
 | 22 | Macro limits | `quotation_bindings_and_runtime_caps_limit_cached_and_fresh_runs`, `a_nested_component_cannot_widen_an_ancestor_mount_grant` |
-| 23 | Loom and export transport | `LoomCorrespondence.checked_complete`, `initial_rows`, `visit_complete`, `test_native_visit`, `sort_lane`, `test_native_order`, `visit_prefix`, `visit_save`, `test_visit_spans`, `visit_dependencies`, `test_dependency_selection`, `mismatch_report`, `test_version_mismatch`, `requirement_match`, `test_requirement_selection`, `test_requirement_operators`, `prerelease_order`, `test_identifier_order`, `transfer_features`, `test_feature_transfer`, `visit_requirements`, `selected_effects`, `test_selected_effects`, `visit_start`, `refresh_rows_exact`, `test_visit_refresh`, `visit_features`, `prepared_expansion`, `test_nested_feature_closure`, `validated_packages`, `manifest_total`, `test_manifest_dependencies`, `cap_total`, `test_manifest_reports`, `ordered_packages`, `test_select_winners`, `package_indices`, `package_selected`, `test_package_indices`, `prepare_indices`, `prepared_root`, `prepared_default`, `test_initialize_universes`, `dense_indices`, `numbered_features`, `test_dense_indices`, `root_request`, `default_request`, `test_request_features`, `test_initialize_rows`, `checked_foreign`, `foreign_exact`, `test_foreign_head`, `test_foreign_warning`, `test_complete_snapshot`, `test_snapshot_ranges`, `test_sorted_snapshot`, `test_final_reports`, `test_index_order_and_reuse`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
+| 23 | Loom and export transport | `LoomCorrespondence.checked_complete`, `initial_rows`, `schedule_complete`, `test_visit_queue`, `visit_complete`, `test_native_visit`, `sort_lane`, `test_native_order`, `visit_prefix`, `visit_save`, `test_visit_spans`, `visit_dependencies`, `test_dependency_selection`, `mismatch_report`, `test_version_mismatch`, `requirement_match`, `test_requirement_selection`, `test_requirement_operators`, `prerelease_order`, `test_identifier_order`, `transfer_features`, `test_feature_transfer`, `visit_requirements`, `selected_effects`, `test_selected_effects`, `visit_start`, `refresh_rows_exact`, `test_visit_refresh`, `visit_features`, `prepared_expansion`, `test_nested_feature_closure`, `validated_packages`, `manifest_total`, `test_manifest_dependencies`, `cap_total`, `test_manifest_reports`, `ordered_packages`, `test_select_winners`, `package_indices`, `package_selected`, `test_package_indices`, `prepare_indices`, `prepared_root`, `prepared_default`, `test_initialize_universes`, `dense_indices`, `numbered_features`, `test_dense_indices`, `root_request`, `default_request`, `test_request_features`, `test_initialize_rows`, `checked_foreign`, `foreign_exact`, `test_foreign_head`, `test_foreign_warning`, `test_complete_snapshot`, `test_snapshot_ranges`, `test_sorted_snapshot`, `test_final_reports`, `test_index_order_and_reuse`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
 | 24 | Compiler correspondence | The fixed point, export image checks, negative controls and chapter dependency replay are described below. |
 | 25 | WAL executable | The first and final compiler generations reproduced the same program. Its entry passed all seven cases. |
 | 26 | Unwind diagnostic | `chapter_one_wal_exits_preserve_ownership`, `result_propagation_stops_at_the_matching_handler` |
