@@ -372,12 +372,12 @@ fn call_selection(
     Option::Some(false)
 }
 
-// Whether the same-module callee's `out` parameter at `slot` is a
-// `Slice[T, @N]` with a literal extent: a forwarded interval of a dynamic
-// slice proves nothing about N.
-fn call_fixed_extent(in a: Ast, callee: ExprNode, slot: u64) -> Option[bool] {
+// The literal extent N of the same-module callee's `out` parameter at `slot`
+// when it is a `Slice[T, @N]`, `NO_EXTENT` otherwise: a forwarded interval
+// proves nothing about N unless the caller's own extent is N.
+fn call_fixed_extent(in a: Ast, callee: ExprNode, slot: u64) -> Option[u64] {
     if callee.kind != EX_NAME || local_callable(in a, callee) {
-        return Option::Some(false);
+        return Option::Some(NO_EXTENT);
     }
     for i in 0..a.fns.len() {
         let f = a.fns.at(i)?;
@@ -385,18 +385,20 @@ fn call_fixed_extent(in a: Ast, callee: ExprNode, slot: u64) -> Option[bool] {
             continue;
         }
         if slot >= list_len(in a, f.params) {
-            return Option::Some(false);
+            return Option::Some(NO_EXTENT);
         }
         let p = a.params.get(idx_from_raw[ParamNode](list_at(in a, f.params, slot)))?;
-        return Option::Some(fixed_extent(in a, p.ty) != none64());
+        return Option::Some(fixed_extent(in a, p.ty));
     }
-    Option::Some(false)
+    Option::Some(NO_EXTENT)
 }
 
 struct Layout {
     slice: bool,
     // A `Slice[T, @N]` with a literal N, laid out as the array of N elements.
     fixed: bool,
+    // The literal N of a fixed layout, `none64()` otherwise.
+    extent: u64,
     local: bool,
     params: u32,
     start: u32,
@@ -428,6 +430,7 @@ fn layout(
     if depth == 0 {
         tree.slice = slice_type(in a, ty) && fixed == none64();
         tree.fixed = fixed != none64();
+        tree.extent = fixed;
     }
     let id = tree.names.len();
     tree.names.push(name);
@@ -1641,9 +1644,17 @@ fn walk(
                 // A selector callee initializes only some elements, and a
                 // fixed-extent one only N: a slice interval cannot be credited
                 // as a whole range.
-                let fixed = call_fixed_extent(in a, callee, i)?;
-                if (selects || fixed) && tree.slice {
+                let extent = call_fixed_extent(in a, callee, i)?;
+                if (selects || extent != NO_EXTENT) && tree.slice {
                     return Option::None;
+                }
+                // A fixed caller passes the whole destination to a callee of
+                // the same extent, or nothing.
+                if extent != NO_EXTENT && tree.fixed {
+                    let root = tree.names.try_get(0).unwrap_or(none());
+                    if place.kind != EX_NAME || place.a != root || extent != tree.extent {
+                        return Option::None;
+                    }
                 }
                 if tree.slice && place.kind == INDEX {
                     let root = expr_at(in a, place.a);
@@ -1718,6 +1729,7 @@ fn empty_layout() -> Layout {
     Layout {
         slice: false,
         fixed: false,
+        extent: NO_EXTENT,
         local: false,
         params: none(),
         start: 0,
