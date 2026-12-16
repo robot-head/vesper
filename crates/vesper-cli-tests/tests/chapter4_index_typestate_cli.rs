@@ -535,3 +535,35 @@ fn method_binders_are_validated_before_they_are_erased() {
         "{source}fn main() -> u64 {{\n    let mut s: Stats[@7, @0] = Stats {{ pkts: 0 }};\n    s.record[@7, @0, @0]();\n    at_one(inout s)\n}}\nfn at_one[@slot: u32](inout s: Stats[@slot, @1]) -> u64 {{ s.pkts }}\n"
     ));
 }
+
+#[test]
+fn an_impl_that_writes_indices_is_not_followed() {
+    // The impl's own indices would be erased unchecked.
+    not_accepted(
+        &METHODS
+            .replace("impl Stats {", "impl Stats[@999999999999, @0] {")
+            .replace(
+                "fn at_two",
+                "fn main() -> u64 { let mut s: Stats[@7, @0] = Stats { pkts: 0 }; s.record(); s.pkts }\nfn at_two",
+            ),
+    );
+}
+
+#[test]
+fn a_same_named_method_of_another_type_does_not_stop_the_walk() {
+    let source = format!(
+        "struct Other {{ x: u64 }}
+impl Other {{
+    fn record[T](in self: Other) -> u64 {{ self.x }}
+}}
+{METHODS}fn main() -> u64 {{
+    let mut s: Stats[@7, @0] = Stats {{ pkts: 0 }};
+    let o = Other {{ x: 5 }};
+    s.record();
+    s.record();
+    o.record[u64]() +% at_two(inout s)
+}}\n"
+    );
+    accept(&source);
+    runs_to(&source, "7");
+}
