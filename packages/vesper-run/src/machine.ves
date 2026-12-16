@@ -3851,6 +3851,15 @@ fn pin_place(inout machine: M, id: u32, cell: u64) {
     }
 }
 
+// Forgets the recorded places: they live from the `Read` of a scrutinee to
+// the `Bind` of the arm, and never across a call or a return.
+fn pin_clear(inout machine: M) {
+    machine.pin_vals.clear();
+    machine.pin_cells.clear();
+    machine.pin_seg_starts.clear();
+    machine.pin_seg_counts.clear();
+}
+
 // The newest recorded place of value `id`, or NONE64.
 fn pin_for(in machine: M, id: u32) -> u64 {
     let mut index = machine.pin_vals.len();
@@ -3886,7 +3895,7 @@ fn bind_pattern_place(inout machine: M, at: u64, pin: u64) {
 
 fn bind_pattern_part(inout machine: M, at: u64, cell: u64) {
     let kind = machine.program.op(at);
-    let body_at = add(at, 3);
+    let body_at = add(at, PATTERN_BODY_AT);
     if kind == widen_u64(Pat::Bind) {
         let seg_start = machine.segs.len();
         for i in 0..machine.pin_path.len() {
@@ -3900,7 +3909,7 @@ fn bind_pattern_part(inout machine: M, at: u64, cell: u64) {
         });
     } else if kind == widen_u64(Pat::Tuple) {
         let n = machine.program.op(body_at);
-        let mut sub_at = inc(body_at);
+        let mut sub_at = add(body_at, TUPLE_FIELDS_AT);
         for i in 0..n {
             let seg = tuple_segment(inout machine, i);
             machine.pin_path.push(seg);
@@ -3909,8 +3918,8 @@ fn bind_pattern_part(inout machine: M, at: u64, cell: u64) {
             sub_at = pat_end(in machine, sub_at);
         }
     } else if kind == widen_u64(Pat::Constructor) {
-        let n = machine.program.op(add(body_at, 2));
-        let mut sub_at = add(body_at, 3);
+        let n = machine.program.op(add(body_at, CONSTRUCTOR_COUNT_AT));
+        let mut sub_at = add(body_at, CONSTRUCTOR_FIELDS_AT);
         for i in 0..n {
             machine.pin_path.push(n32(machine.program.op(sub_at)));
             bind_pattern_part(inout machine, inc(sub_at), cell);
@@ -3957,6 +3966,8 @@ const MODE_LINEAR: u8 = 2;
 const PATTERN_BODY_AT: u64 = 3;
 const CONSTRUCTOR_COUNT_AT: u64 = 2;
 const CONSTRUCTOR_FIELDS_AT: u64 = 3;
+// A tuple pattern's body: its field count, then the field patterns.
+const TUPLE_FIELDS_AT: u64 = 1;
 // A `Read` instruction's operands: the root, the path, then its `Pass`.
 const READ_PASS_AT: u64 = 2;
 const PASS_IN: u64 = 0;
@@ -4796,6 +4807,7 @@ pub fn param(in machine: M, index: u64) -> Pm {
 
 // Ends the current activation with `value` (`Control::Return`).
 fn leave(inout machine: M, value: Val) {
+    pin_clear(inout machine);
     let frame = machine.frame;
     machine.vals.truncate(frame.val_base);
     machine.env.truncate(frame.env_base);
@@ -4831,6 +4843,7 @@ fn exit_to(inout machine: M, owner: u32) {
 
 // Suspends the current activation for a call or `?` (`Frame::IrResume`).
 fn suspend(inout machine: M, dest: u32, ty: u32) {
+    pin_clear(inout machine);
     let mut frame = machine.frame;
     frame.dest = dest;
     frame.ty = ty;
@@ -5512,6 +5525,7 @@ fn step(inout machine: M) {
             let pin = pin_for(in machine, n32(machine.program.op(operand_at)));
             if pin != NONE64 {
                 bind_pattern_place(inout machine, inc(operand_at), pin);
+                pin_clear(inout machine);
             } else {
                 pat_bind(inout machine, inc(operand_at), value);
             }
