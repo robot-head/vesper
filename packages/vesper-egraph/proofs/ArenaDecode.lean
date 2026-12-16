@@ -292,7 +292,7 @@ theorem decode_ready (s : ParkSeeds) (tail : EffectTail) (r : Request)
     (live : InRange signal.1.id signal.2.raw.f.vals.size)
     (ev : InRange r.evidence.id signal.2.raw.f.vals.size)
     (bad : InRange r.violation.id signal.2.raw.f.blocks.size) :
-    ∃ (out : Signal) (q : Nat), Decoded r n out ∧ ∀ k ≥ q,
+    ∃ (out : Signal) (q : Nat), Decoded r n out ∧ Keeps signal.2 out.builder ∧ ∀ k ≥ q,
       decodeSignal (parkOps (withEffects s tail) (k+3)) r signal = out ∧
       decodeFuel k r signal = some out := by
   let a := withEffects s tail
@@ -312,7 +312,8 @@ theorem decode_ready (s : ParkSeeds) (tail : EffectTail) (r : Request)
   obtain ⟨base,p₇,h₇,t₇,b₇,v₇,a₇⟩ := checked_read a value.2 r.ctx signal.1 r.ptr signalBase n
     h₆ (t₆ (t₅ signalLive))
   have active : InRange r.violation.id base.2.raw.f.blocks.size := by rw [b₇,b₆,b₅]; exact b₄
-  refine ⟨⟨kind.1,value.1,base.1,base.2⟩,p₁+p₂+p₃+p₄+p₅+p₆+p₇,⟨h₇,t₇ (t₆ v₅),t₇ v₆,v₇,active⟩,?_⟩
+  refine ⟨⟨kind.1,value.1,base.1,base.2⟩,p₁+p₂+p₃+p₄+p₅+p₆+p₇,⟨h₇,t₇ (t₆ v₅),t₇ v₆,v₇,active⟩,
+    fun {_} h => t₇ (t₆ (t₅ (t₄ (t₃ (t₂ (t₁ h)))))),?_⟩
   intro k hk
   simp only [a] at a₂ a₃ a₅ a₆ a₇
   simp only [decodeSignal,decodeFuel,

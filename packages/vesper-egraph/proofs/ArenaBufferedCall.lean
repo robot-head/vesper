@@ -98,7 +98,7 @@ theorem buffered_ready (s : ParkSeeds) (effects : EffectTail) (tail : ByteLoop)
   let ops := withEffects s effects
   obtain ⟨b,t,q,stage⟩ := local_stage ops tail seed body scalar len p.1.staged r.ctx p.2
     parkSpace res i x h.room addr localName live
-  obtain ⟨out,u,emit⟩ := staged_request s effects r ty _ p b.2 h t
+  obtain ⟨out,_,_,u,emit⟩ := staged_request s effects r ty _ 0 p b.2 h t
   have same : { fromPreparation r p with arg0 := Int64.ofInt (Int.ofNat len.toNat) } =
       fromPreparation r p := by simp only [fromPreparation,buffer,ite_true,size]
   refine ⟨out,q+u,?_⟩
