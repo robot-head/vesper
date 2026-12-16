@@ -70,6 +70,7 @@ const EX_FOR_KIND: u8 = 18;
 // Expressions that leave a loop body or the function early.
 const EX_TRY_KIND: u8 = 9;
 const EX_BREAK_KIND: u8 = 20;
+const EX_CLOSURE_KIND: u8 = 15;
 const EX_RETURN_KIND: u8 = 21;
 const EX_CONTINUE_KIND: u8 = 22;
 const STMT_LET: u8 = 1;
@@ -792,17 +793,30 @@ fn call(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, id_expr: u32, e: Exp
             }
             let first = w.pool.len();
             let mut enc = ChunkSeq::new[u64]();
+            let mut old = u64_at(in w.firsts, slot);
+            let mut moves = false;
             for j in 0..counts {
-                if !encode(in a, list_at(in a, post.b, j), in sub, inout enc) {
+                let mut one = ChunkSeq::new[u64]();
+                if !encode(in a, list_at(in a, post.b, j), in sub, inout one) {
                     unsupported(inout w);
                     return;
+                }
+                if !term_equal(in w.pool, old, in one) {
+                    moves = true;
+                }
+                old = wrapping_add(old, term_len(in w.pool, old));
+                for m in 0..one.len() {
+                    enc.push(u64_at(in one, m));
                 }
             }
             for j in 0..enc.len() {
                 w.pool.push(u64_at(in enc, j));
             }
-            // The local keeps its slot; its state moves to the new terms.
-            w.advanced.push(slot);
+            // The local keeps its slot; its state moves to the new terms. A
+            // state-preserving update is no advance.
+            if moves {
+                w.advanced.push(slot);
+            }
             let mut firsts = ChunkSeq::new[u64]();
             for j in 0..w.firsts.len() {
                 if j == slot {
@@ -1138,6 +1152,25 @@ fn returns_early(in a: Ast, id: u32) -> bool {
         if x.start >= body.start
             && x.end <= body.end
             && (x.kind == EX_TRY_KIND || x.kind == EX_RETURN_KIND)
+            && !inside_closure(in a, id, x.start, x.end)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the span lies in a closure within the body `id`: its `return` and
+// `?` leave the closure, not the function.
+fn inside_closure(in a: Ast, id: u32, start: u32, end: u32) -> bool {
+    let body = expr_at(in a, id);
+    for i in 0..a.exprs.len() {
+        let x = expr_at(in a, n32(i));
+        if x.kind == EX_CLOSURE_KIND
+            && x.start >= body.start
+            && x.end <= body.end
+            && x.start <= start
+            && end <= x.end
         {
             return true;
         }
