@@ -51,7 +51,7 @@ use self::report::{
     escape_error, fail, literal_range, mismatch, reported
 };
 use self::handler_groups::{assign_group};
-use self::handlers::{handle_expr, mark_unknown, rows_differ, write_rows};
+use self::handlers::{handle_expr, mark_unknown, observe_tail, rows_differ, write_rows};
 use self::unhandled::{
     callee_rows_unported, cannot_infer_row, declared_effect_rows, closure_observed, failure_here,
     open_row, resolved, undeclared, unhandled, unhandled_at, unported_argument
@@ -550,6 +550,9 @@ pub copy struct HandlerObs {
     obs_start: u64,
     depth: u64,
     unknown: bool,
+    // The row variable the handled body's calls left open (`union_effects`
+    // keeps the first), or 0.
+    tail: u32,
 }
 
 // One effect instance of a row: its name and type arguments.
@@ -1353,7 +1356,8 @@ fn handler_obs_rows_clone(in rows: ChunkSeq[HandlerObs]) -> ChunkSeq[HandlerObs]
                 copy.push(HandlerObs {
                     obs_start: r.obs_start,
                     depth: r.depth,
-                    unknown: r.unknown
+                    unknown: r.unknown,
+                    tail: r.tail
                 }),
             Option::None => {},
         }
@@ -2622,7 +2626,7 @@ pub fn frozen_fact(in ck: Ck, e: u32) -> u8 {
     ck.frozen_facts.try_get(w(e)).unwrap_or(FROZEN_UNKNOWN)
 }
 
-fn mark_mutable_place(inout ck: Ck, e: u32, bind: u32) {
+pub fn mark_mutable_place(inout ck: Ck, e: u32, bind: u32) {
     if bind != NONE32 && binding(in ck, bind).mutable {
         let set = ck.frozen_facts.try_set(w(e), FROZEN_MUTABLE_PLACE);
     }
@@ -8152,9 +8156,14 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                 ck.skip = true;
                 return hole;
             }
-            // A row variable's instances leave the handler's effects
-            // unknown.
-            mark_unknown(inout ck);
+            // The checked function's own row variable stays open in the
+            // handler's effects (`Checker::apply` observes the tail); any
+            // other row variable's instances leave them unknown.
+            if row.tail == ck.fsig(ck.current).row_tail {
+                observe_tail(inout ck, row.tail);
+            } else {
+                mark_unknown(inout ck);
+            }
         }
         // Outside a closure and a handler the result's latent labels are
         // renamed to the capabilities the effects resolve to
@@ -9289,19 +9298,53 @@ fn array_method_receiver(inout ck: Ck, callee: Ex, method: Str, scalar_only: boo
     true
 }
 
+// The prefix of the names of a distinct group of element indices
+// (`element_paths::DISTINCT_PREFIX`); an underscore ends the group's part.
+const DISTINCT_PREFIX: Str = "$ix";
+
+// The offset of the byte that ends the group part of the index name `name`,
+// or NONE64 when `name` is no distinct group's index.
+fn group_end(in ck: Ck, name: u32) -> u64 {
+    if !name_starts(in ck, name, DISTINCT_PREFIX) {
+        return NONE64;
+    }
+    for i in 0..ck.ctx.names.size(name) {
+        if ck.ctx.names.byte(name, i) == UNDERSCORE {
+            return i;
+        }
+    }
+    NONE64
+}
+
+// Whether `a` and `b` are two different indices of one distinct group
+// (`element_paths::distinct_indices`): the rewrite checked them unequal before
+// the call, and no source can spell their names.
+pub fn same_distinct_group(in ck: Ck, a: u32, b: u32) -> bool {
+    if a == b {
+        return false;
+    }
+    let end = group_end(in ck, a);
+    if end == NONE64 || end != group_end(in ck, b) {
+        return false;
+    }
+    for i in 0..end {
+        if ck.ctx.names.byte(a, i) != ck.ctx.names.byte(b, i) {
+            return false;
+        }
+    }
+    true
+}
+
 // An element `a[k]` of a fixed array place `a` of copy elements, lent
-// `inout` at a literal index `k` (the evaluator lends that element as a
-// path of the array). The place's root binding is marked mutable. A
-// dynamic index, a view `a[lo..hi]` of an array and a path through a
-// nested array stay unported.
-fn array_element_place(inout ck: Ck, arg: u32, base_ty: u32) -> bool {
+// `inout` (§4.3: the index is checked once and the element written back).
+// The evaluator lends a literal index as a path of the array and a
+// dynamic one as a segment found when the call runs. The place's root
+// binding is marked mutable. A view `a[lo..hi]` of an array and a path
+// through a nested array stay unported.
+pub fn array_element_place(inout ck: Ck, arg: u32, base_ty: u32) -> bool {
     let arg_ex = ck.ex(arg);
     let element = array_element(in ck, base_ty);
-    if arg_ex.y != 0
-        || element == NONE32
-        || ck.ex(arg_ex.z).kind != E_INT
-        || mode(inout ck, element) != TyMode::Copy
-    {
+    if arg_ex.y != 0 || element == NONE32 || mode(inout ck, element) != TyMode::Copy {
         return false;
     }
     let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
