@@ -309,6 +309,64 @@ fn main() -> u64 { 1 }",
 }
 
 #[test]
+fn an_alias_used_with_the_wrong_arguments_in_a_signature_is_rejected() {
+    let rows = rejected_source(
+        "type Pair[T] = (T, T);
+fn f(p: Pair) -> u64 { 0 }
+fn main() -> u64 { 1 }",
+        &[ALIAS_ERROR],
+    );
+    assert_eq!(
+        rows[0]["message"],
+        "type alias 'Pair' expects 1 type arguments, found 0"
+    );
+    let rows = rejected_source(
+        "type Pair[T] = (T, T);
+struct Holder { v: Pair[u64, u64] }
+fn main() -> u64 { 1 }",
+        &[ALIAS_ERROR],
+    );
+    assert_eq!(
+        rows[0]["message"],
+        "type alias 'Pair' expects 1 type arguments, found 2"
+    );
+    // The first fault in Rust's order is the one answered: a parameter
+    // before the result.
+    let rows = rejected_source(
+        "type Pair[T] = (T, T);
+fn g(p: Pair[u64, u64]) -> Pair[u64, u64, u64] { p }
+fn main() -> u64 { 1 }",
+        &[ALIAS_ERROR],
+    );
+    assert_eq!(
+        rows[0]["message"],
+        "type alias 'Pair' expects 1 type arguments, found 2"
+    );
+}
+
+#[test]
+fn an_alias_program_runs() {
+    let scratch = Scratch::new();
+    let path = scratch.write(
+        "main.ves",
+        "type Small = u8;
+type Pair[T] = (T, T);
+fn sum(p: Pair[u8]) -> Small {
+    let (a, b) = p;
+    a +% b
+}
+fn main() -> Small { sum((1, 2)) }",
+    );
+    let out = support::vesper().arg("run").arg(&path).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "3");
+}
+
+#[test]
 fn a_public_alias_is_used_across_the_modules_of_a_package() {
     let scratch = Scratch::new();
     let package = scratch.package(
