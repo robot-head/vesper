@@ -491,3 +491,91 @@ fn rewritten_surface_forms_run_beside_struct_literals() {
         "7",
     );
 }
+
+/// The package manifest of a scratch package that holds `main.ves`.
+const PACKAGE_MANIFEST: &str =
+    "[package]\nname = \"@t/reserved\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+
+/// The one declaration of the reserved `NonZeroU64` the packed `Option` layout
+/// is sound for (#8153).
+const NONZERO: &str = "copy struct NonZeroU64 { value: { v: u64 | v != 0 } }";
+
+/// Declined, not rejected: the checker answers no refinement diagnostic.
+fn declines(source: &str) {
+    let (ok, codes) = Source::new(source).codes();
+    assert!(
+        !ok && !codes.iter().any(|code| code == REFINEMENT),
+        "{source}\n{codes:?}"
+    );
+}
+
+#[test]
+fn the_reserved_nonzero_type_has_one_shape() {
+    accept(&format!(
+        "{NONZERO} fn main() -> u64 {{ let n = NonZeroU64 {{ value: 3 }}; n.value }}"
+    ));
+    // Any other shape could hold 0, which a packed `None` also reads as.
+    declines("copy struct NonZeroU64 { value: u64 } fn main() -> u64 { 1 }");
+    declines("copy struct NonZeroU64 { value: { v: u64 | v != 1 } } fn main() -> u64 { 1 }");
+    declines("copy struct NonZeroU64 { value: { v: u64 | v < 9 } } fn main() -> u64 { 1 }");
+    declines("copy struct NonZeroU64 { value: { v: u32 | v != 0 } } fn main() -> u64 { 1 }");
+    declines("enum NonZeroU64 { A, B } fn main() -> u64 { 1 }");
+    declines(
+        "copy struct NonZeroU64 { value: { v: u64 | v != 0 }, extra: u64 } fn main() -> u64 { 1 }",
+    );
+}
+
+#[test]
+fn options_of_the_reserved_type_are_proved() {
+    accept(&format!(
+        "{NONZERO}
+        fn make(x: u64) -> Option[NonZeroU64] {{
+            if x == 0 {{ return None; }}
+            Some(NonZeroU64 {{ value: x }})
+        }}
+        fn read(o: Option[NonZeroU64]) -> u64 {{
+            match o {{ Some(n) => n.value, None => 0 }}
+        }}
+        fn main() -> u64 {{ read(make(5)) }}"
+    ));
+    reject(&format!(
+        "{NONZERO}
+        fn make(x: u64) -> Option[NonZeroU64] {{ Some(NonZeroU64 {{ value: x }}) }}
+        fn main() -> u64 {{ 1 }}"
+    ));
+    reject(&format!(
+        "{NONZERO} fn main() -> u64 {{ let n = NonZeroU64 {{ value: 0 }}; n.value }}"
+    ));
+}
+
+#[test]
+fn struct_literals_are_proved_inside_a_package() {
+    // A package's merged module once rewrote every struct literal's third
+    // slot, which the prover reads as a struct update, so it declined them.
+    let dir = std::env::temp_dir().join(format!(
+        "vesper-reserved-package-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("Loom.toml"), PACKAGE_MANIFEST).unwrap();
+    fs::write(
+        dir.join("src/main.ves"),
+        format!(
+            "{NONZERO}
+            fn make(x: u64) -> Option[NonZeroU64] {{
+                if x == 0 {{ return None; }}
+                Some(NonZeroU64 {{ value: x }})
+            }}
+            fn main() -> u64 {{ match make(5) {{ Some(n) => n.value, None => 0 }} }}"
+        ),
+    )
+    .unwrap();
+    let out = support::vesper().arg("check").arg(&dir).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
