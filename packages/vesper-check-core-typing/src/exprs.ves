@@ -14,7 +14,8 @@
 // here; the clean corpus needs none of them for its expression types.
 
 use @vesper/check-data::util::{
-    add, copy_seq, inc, n32, stage2_heap_mark, stage2_heap_reset, u32_at, u64_at, u8_at, w
+    add, copy_seq, inc, n32, stage2_heap_mark, stage2_heap_reset, u32_at, u64_at, u8_at, w,
+    MATCH_COUNT_MASK, MATCH_INOUT_COUNT_BIT
 };
 use @vesper/check-data::names::{
     OUT_INITIALIZE, OUT_STORAGE, GENERATOR_EXHAUST_METHOD, GENERATOR_SUSPEND_WORD, Names,
@@ -434,7 +435,11 @@ const B_SAT_MUL: u32 = 26;
 // - call: x = callee, y = 1 for an intrinsic, targs[b..b+m], args[a..a+n];
 // - field: x = base, y = field name; unary: x = operand, y = op;
 // - binary: x, z = operands, y = op; if: x = condition, y = then, z = else
-//   or NONE32; match: x = scrutinee, arms[a..a+n].
+//   or NONE32; match: x = scrutinee, arms[a..a+n], y = MATCH_WRITABLE_FLAG when written
+//   `match inout e` (the arms' bindings write through e).
+// `Ex.y` of a match written `match inout e`.
+pub const MATCH_WRITABLE_FLAG: u32 = 1;
+
 pub copy struct Ex {
     kind: u8,
     start: u64,
@@ -2277,7 +2282,11 @@ fn read_expr(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
         }
     } else if kind == E_MATCH {
         ex.x = read_expr(inout reader, in bytes, inout ck);
-        let count = reader.word(in bytes);
+        let count_word = reader.word(in bytes);
+        let count = count_word & MATCH_COUNT_MASK;
+        if (count_word & MATCH_INOUT_COUNT_BIT) != 0 {
+            ex.y = MATCH_WRITABLE_FLAG;
+        }
         let mut match_arms: ChunkSeq[Arm] = ChunkSeq::new[Arm]();
         for i in 0..count {
             let pat = read_xpat(inout reader, in bytes, inout ck);
@@ -9280,6 +9289,30 @@ fn array_method_receiver(inout ck: Ck, callee: Ex, method: Str, scalar_only: boo
     true
 }
 
+// An element `a[k]` of a fixed array place `a` of copy elements, lent
+// `inout` at a literal index `k` (the evaluator lends that element as a
+// path of the array). The place's root binding is marked mutable. A
+// dynamic index, a view `a[lo..hi]` of an array and a path through a
+// nested array stay unported.
+fn array_element_place(inout ck: Ck, arg: u32, base_ty: u32) -> bool {
+    let arg_ex = ck.ex(arg);
+    let element = array_element(in ck, base_ty);
+    if arg_ex.y != 0
+        || element == NONE32
+        || ck.ex(arg_ex.z).kind != E_INT
+        || mode(inout ck, element) != TyMode::Copy
+    {
+        return false;
+    }
+    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let root = place_of(in ck, arg_ex.x, inout path);
+    if root == NONE32 || lookup(in ck, root) == NONE32 {
+        return false;
+    }
+    mark_mutable_place(inout ck, arg, lookup(in ck, root));
+    true
+}
+
 // `Checker::boxed_element_place` for an `inout` lend: an element `s[i]` of
 // a sequence or slice place. A boxed object (§7.3) element is lent only to
 // an object parameter (a vtable stub's receiver `$Self` or a `dyn`
@@ -9984,7 +10017,9 @@ fn apply_args_loaned(
             if !boxed_element_place(inout ck, arg.expr, param) {
                 // A boxed element may lend its object but cannot be replaced.
                 let base_ty = peek_type(inout ck, arg_ex.x);
-                if ck.skip
+                if !ck.skip && array_element_place(inout ck, arg.expr, base_ty) {
+                    place = 0;
+                } else if ck.skip
                     || !is_seq_or_slice(in ck, base_ty)
                     || boxed_object(in ck, seq_elem(in ck, base_ty)) == NONE32
                 {

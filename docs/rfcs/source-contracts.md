@@ -126,6 +126,16 @@ support literal predicate indices such as `t[0]`. Symbolic reads and
 writes in the body use a finite choice among in-bounds elements and
 preserve all other fields on each path.
 
+A refinement may sit under `Option`: `Option[{ v: u64 | v != 0 }]` is proved as
+a pair of whether the option holds a value and its payload. `Some(e)` must
+establish the predicate for `e`, `None` has no obligation, and the arm of a
+`match` that binds `n` in `Some(n)` (the other arm is `None`) sees the
+predicate for `n`. A parameter or result of that type works the same way,
+at calls and at returns. Such an option may not be `inout`, `let mut` or a
+struct field, and the payload must be a scalar. Lowering removes the
+annotation once the checker has accepted the module, so `run` and `emit`
+read `Option[u64]`. Niche packing into one word is separate work (#8153).
+
 An owned box carries its payload in the symbolic heap. For example,
 `inout b: Box[u8] ~> { v: Box[u8] | match v { Box(n) => n == 6 } }`
 checks the replacement payload. A match on `b` in that predicate still
@@ -151,6 +161,117 @@ places. It does not infer loop invariants or reason about arbitrary
 shared heap aliases. Interface and native library exports reject signatures whose
 contracts they cannot preserve. To invoke a function with an input
 contract from a host, use a Vesper entry point that establishes it.
+
+### Solver pipeline (`@vesper/sundance::refine`, #8146)
+
+The Vesper solver answers refinement queries through one interface. A query
+over bit-vector terms and uninterpreted functions (QF_UFBV) ends in `VALID`,
+`INVALID` (a counterexample exists) or `UNKNOWN`, and only `VALID` admits an
+obligation (`admits`). `UNKNOWN` carries its reason: a query past
+`Limits::max_gates`, a search that spent `Limits::proof_budget`, a term outside
+the logic (wrong sort, width or arity), more applications than
+`Limits::max_applications`, or an exhausted inference limit. Every limit is a
+count, so a run is deterministic.
+
+Uninterpreted functions reduce to bit-vectors by Ackermann's construction: an
+application is a fresh result word, applications to identical wires share it,
+and each query adds one congruence implication per pair of applications of a
+function. No quantifier enters the query, so a `VALID` answer still rests on the
+replayed refutation of the underlying certified solver.
+
+Invariant inference is separate from validity queries. A finite candidate set
+(`add_bounds`, `add_relations`, `add_flag`, at most `Limits::max_qualifiers`) is
+filtered by Houdini rounds: `retire_unproved` drops every candidate that is not
+proved at loop entry, and then every candidate not proved after one iteration
+from the survivors, until a round retires nothing. The surviving conjunction is
+inductive because each member was proved, so inference needs no trust, and a
+candidate lost to `UNKNOWN` only weakens the invariant. A truncated candidate
+set or `Limits::max_rounds` exhausted before convergence answers `UNKNOWN`
+instead of a partial invariant. The caller runs the symbolic body once per
+round (`assume_alive` on the pre-state, `retire_unproved` on the post-state), so
+the pipeline does not depend on how the body is evaluated.
+
+The default proof budget is 131,072. The 16,384 of plain `prove` leaves even
+`i < n => i + 1 <= n` over two free `u8` words unknown.
+
+## Surface forms of §4.5 (#8152)
+
+Three spellings from the manuscript reach the proof pass by rewriting, so the
+solver, the call-site obligations and the erasure that follows all stay the
+ones above. `refine_surface.ves` runs on a clone before the refinement gate:
+
+- `T is lo..=hi` becomes `{ v: T | v >= lo && v <= hi }`. A bound is an
+  integer literal, possibly negative, or a primitive limit such as `u64::MAX`
+  or `i8::MIN`. The form is accepted wherever a type is: parameters, results,
+  `let` annotations and `type` aliases (`type Port = u16 is 1..=65535;`).
+- `fn f(a: T, b: U) where P, Q` conjoins `P && Q` to the precondition of the
+  first parameter passed by value or `inout`. A parameter predicate may name
+  every other parameter and a call checks all of them against one snapshot of
+  the arguments, so `where a < b` relates two parameters. A function without a
+  value parameter, or a generic one, keeps the E1599 answer.
+- A refined alias (`type Small = { v: u8 | v < 10 };`) is expanded in the
+  erased copy, so a parameter, result or `let` of that type checks and a
+  strong update through it (`inout x: Small ~> { v: u8 | v == x +% 1 }`) is
+  proved. Aliases of unrefined types still decline with `type-validity`.
+
+- Predicates may name `usize` and `isize` (modelled at 64 bits, the width of
+  every natively built target today) and module constants with an integer
+  value (`const MAX_LEN: u64 = 4096;`), including as range bounds
+  (`n: usize is 1..=MAX_LEN`).
+
+`ensures` is not rewritten: `@vesper/verify-source` reads `requires` and
+`ensures` from the signature, proves them (the result is `result`, the entry
+value `old(x)`) and erases them before the checker runs. Type-level index
+strong updates (`Stats[@slot, @n] ~> Stats[@slot, @(n + 1)]`) and
+non-literal pattern refinements are not implemented.
+
+## Sharing boundaries and atomic cells (#8148)
+
+`[M-ContendStrip]` (manuscript 4.5) says that at a sharing boundary a
+refinement keeps only the consequences that hold under every allowed
+replacement of mutable state. The proof pass models it for `Atomic[T]` of an
+integer or Boolean.
+
+An `Atomic` cell is a one-element product with one of two labels. An
+*exclusive* cell is one no other worker can reach: `Atomic::new(v)` holds `v`,
+`store` replaces the content, `load` reads it, `swap` and `fetch_*` return
+the old content, and `compare_exchange` stores the new value exactly when the
+content equals the expected one. A read-modify-write leaves a fresh value, so
+the model does not depend on the operation's overflow rule. A *contended*
+cell has unknowable content: every `load` answers a fresh value and no store
+teaches anything.
+
+`contend` is `Heap.ForgetMutable`. It replaces the content of every
+exclusive cell reachable from a value with a fresh variable and marks the cell
+contended. Facts established earlier keep naming the old content, so a fact
+survives the boundary exactly when the solver derives it without the cells.
+`immutable == 1 && mutable > 0` keeps `immutable == 1 || mutable > 0`; the
+`mutable > 0` branch alone does not. A candidate the solver cannot derive is
+forgotten, never split syntactically.
+
+The boundaries are:
+
+- `parallel_for(in data, n, body)`: the frame is contended, `body`'s
+  parameter preconditions are checked on the contended view, and the frame is
+  contended again after the call;
+- `Pulse::scope(|| a, || b)` (the standard library's function, matched by its
+  resolved name): both closures run under a contended frame, and the closures
+  may not return early, use `?` or assign;
+- an `in` parameter, whose cells are contended at function entry because the
+  caller may share them;
+- any call that receives a value holding a cell: only the cells reachable from
+  the passed subplace are contended.
+
+A call is modelled only for the function it resolves to. The worker model
+applies to the prelude's `parallel_for` and to no function the program
+declares, whatever its name and generics. A local binding of the callee's
+name shadows a function. A `compare_exchange` whose `Result` is dropped (an
+expression statement or `let _ = ..;`) is stepped; a used `Result` is not a
+value this pass models yet, and the program declines.
+
+Not covered: payloads reached through `Box`, enums and pointer fields, linear
+payloads, and `into_inner`. The proof pass has no enum, `match` or `Box`
+values to hang them on.
 
 ## Self-hosted diagnostics
 
