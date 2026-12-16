@@ -104,9 +104,9 @@ theorem first_depth {p q : P} {pipe : Bool} {r : InfixInputs} {post : InnerPostf
   · exact (wrapper_depth first).1
 
 theorem first_same {p q u : P} {pipe : Bool} {r : InfixInputs} {post : InnerPostfix}
-    {x y : Ex} {a b : InnerBinary} (room : CoreRoom p) (agree : Deeper p a b)
-    (one : FirstOperand p pipe {r with recursive := a} post x q)
-    (two : FirstOperand p pipe {r with recursive := b} post y u) :
+    {x y : Ex} {a b : InnerBinary} {ea eb : InnerExpr} (room : CoreRoom p) (agree : Deeper p a b)
+    (one : FirstOperand p pipe {r with recursive := a, expr := ea} post x q)
+    (two : FirstOperand p pipe {r with recursive := b, expr := eb} post y u) :
     (x,q) = (y,u) := by
   unfold FirstOperand at one two
   split at one
@@ -165,9 +165,9 @@ theorem cast_depth {p : P} {lhs : Ex} {r : InfixInputs} {k : UInt8} {out : Ex ×
   · exact target
 
 theorem cast_same {p : P} {lhs : Ex} {r : InfixInputs} {k : UInt8} {x y : Ex × P}
-    {a b : InnerBinary}
-    (one : CastPath p lhs {r with recursive := a} k x)
-    (two : CastPath p lhs {r with recursive := b} k y) : x = y := by
+    {a b : InnerBinary} {ea eb : InnerExpr}
+    (one : CastPath p lhs {r with recursive := a, expr := ea} k x)
+    (two : CastPath p lhs {r with recursive := b, expr := eb} k y) : x = y := by
   obtain ⟨i, j, q, _, _, _, _, read, next, stop, rfl⟩ := one
   obtain ⟨u, v, z, _, _, _, _, scan, later, halt, rfl⟩ := two
   have same := (Prod.mk.inj (settles_unique _ read scan)).2
@@ -195,19 +195,25 @@ theorem rhs_depth {p : P} {r : InfixInputs} {lhs : Ex} {k : UInt8} {step : Binar
   exact (record_depth _ halt).trans
     (ready.trans ((bump_depth walk).trans (place_depth labels skip handler lhs k)))
 
+def DeeperExpr (p : P) (a b : InnerExpr) :=
+  ∀ u : P, p.depth < u.depth → CoreRoom u → a u = b u
+
+theorem expr_mono {p q : P} {a b : InnerExpr} (agree : DeeperExpr p a b)
+    (increased : p.depth ≤ q.depth) : DeeperExpr q a b := by
+  intro u live
+  exact agree u (UInt64.lt_of_le_of_lt increased live)
+
 theorem rhs_same {p : P} {r : InfixInputs} {lhs : Ex} {k : UInt8} {step : BinaryStep} {x y : Ex × P}
-    {a b : InnerBinary} (labels : LabelPass) (skip : Skipping) (handler : ErrorHandler r.report r.error)
-    (room : CoreRoom p) (agree : Deeper p a b)
-    (one : OrdinaryPath p lhs {r with recursive := a} k step x)
-    (two : OrdinaryPath p lhs {r with recursive := b} k step y) : x = y := by
+    {a b : InnerBinary} {ea eb : InnerExpr}
+    (labels : LabelPass) (skip : Skipping) (handler : ErrorHandler r.report r.error)
+    (room : CoreRoom p) (agree : Deeper p a b) (expr : DeeperExpr p ea eb)
+    (one : OrdinaryPath p lhs {r with recursive := a, expr := ea} k step x)
+    (two : OrdinaryPath p lhs {r with recursive := b, expr := eb} k step y) : x = y := by
   obtain ⟨i, left, u, q, path, _, read, first, _, stop, rfl⟩ := one
   obtain ⟨j, right, v, z, _, _, scan, other, _, halt, rfl⟩ := two
   have same := (Prod.mk.inj (settles_unique _ read scan)).2
   rw [← same] at other
   have equal := wrapper_same first other fun fit => by
-    unfold rhsEntry
-    split
-    · rfl
     have place : CoreRoom (checkedPlace p r lhs 0 k).2 := by
       unfold checkedPlace
       split
@@ -217,10 +223,14 @@ theorem rhs_same {p : P} {r : InfixInputs} {lhs : Ex} {k : UInt8} {step : Binary
           rw [eq]
           exact error_room _ h room
       · exact room
-    refine agree (bodyState (afterBump i)) ?_ (room_skip path place) step.next_min
     have depth := (bump_depth path).trans (place_depth (p := p) labels skip handler lhs k)
-    rw [← depth]
-    exact body_deeper fit
+    have live : p.depth < (bodyState (afterBump i)).depth := by
+      rw [← depth]
+      exact body_deeper fit
+    unfold rhsEntry
+    split
+    · exact expr (bodyState (afterBump i)) live (room_skip path place)
+    · exact agree (bodyState (afterBump i)) live (room_skip path place) step.next_min
   obtain ⟨rfl, rfl⟩ := Prod.mk.inj equal
   rw [halt_unique stop halt]
   rfl
@@ -259,10 +269,11 @@ theorem step_depth {p : P} {lhs : Ex} {r : InfixInputs} {floor : UInt8} {out : E
     exact depth
 
 theorem step_same {p : P} {r : InfixInputs} {lhs : Ex} {floor : UInt8} {x y : LoopAction}
-    {a b : InnerBinary} (labels : LabelPass) (skip : Skipping) (handler : ErrorHandler r.report r.error)
-    (room : CoreRoom p) (agree : Deeper p a b)
-    (one : Iteration p lhs {r with recursive := a} floor x)
-    (two : Iteration p lhs {r with recursive := b} floor y) : x = y := by
+    {a b : InnerBinary} {ea eb : InnerExpr}
+    (labels : LabelPass) (skip : Skipping) (handler : ErrorHandler r.report r.error)
+    (room : CoreRoom p) (agree : Deeper p a b) (expr : DeeperExpr p ea eb)
+    (one : Iteration p lhs {r with recursive := a, expr := ea} floor x)
+    (two : Iteration p lhs {r with recursive := b, expr := eb} floor y) : x = y := by
   obtain ⟨q, c, u, halt, cast, rhs, rfl⟩ := one
   obtain ⟨z, d, v, stop, coerce, next, rfl⟩ := two
   obtain rfl := halt_unique halt stop
@@ -273,30 +284,49 @@ theorem step_same {p : P} {r : InfixInputs} {lhs : Ex} {floor : UInt8} {x y : Lo
     split
     · exact room_halt halt room
     · exact room
-  rw [cast_same cast coerce, rhs_same labels skip handler entered (deeper_mono agree (gate_depth halt)) rhs next]
+  rw [cast_same cast coerce, rhs_same labels skip handler entered (deeper_mono agree (gate_depth halt))
+    (expr_mono expr (gate_depth halt)) rhs next]
 
 theorem trace_same {labels labels' : LabelPass} {skip skip' : Skipping} {base base' : Shifter}
-    {p : P} {r : InfixInputs} {lhs : Ex} {floor : UInt8} {x y : Ex × P} {a b : InnerBinary}
-    (handler : ErrorHandler r.report r.error) (calls : PreservesRoom {r with recursive := a})
-    (room : CoreRoom p) (agree : Deeper p a b)
-    (one : InfixTrace labels skip base {r with recursive := a} floor p lhs x)
-    (two : InfixTrace labels' skip' base' {r with recursive := b} floor p lhs y) : x = y := by
+    {p : P} {r : InfixInputs} {lhs : Ex} {floor : UInt8} {x y : Ex × P} {a b : InnerBinary} {ea eb : InnerExpr}
+    (handler : ErrorHandler r.report r.error) (calls : PreservesRoom {r with recursive := a, expr := ea})
+    (room : CoreRoom p) (agree : Deeper p a b) (expr : DeeperExpr p ea eb)
+    (one : InfixTrace labels skip base {r with recursive := a, expr := ea} floor p lhs x)
+    (two : InfixTrace labels' skip' base' {r with recursive := b, expr := eb} floor p lhs y) : x = y := by
   induction one with
   | done step _ =>
     cases two with
-    | done other _ => exact LoopAction.done.inj (step_same labels skip handler room agree step other)
-    | more other _ _ => cases step_same labels skip handler room agree step other
+    | done other _ => exact LoopAction.done.inj (step_same labels skip handler room agree expr step other)
+    | more other _ _ => cases step_same labels skip handler room agree expr step other
   | more step _ _ ih =>
     cases two with
-    | done other _ => cases step_same labels skip handler room agree step other
+    | done other _ => cases step_same labels skip handler room agree expr step other
     | more other _ rest =>
-      obtain rfl := LoopAction.again.inj (step_same labels skip handler room agree step other)
+      obtain rfl := LoopAction.again.inj (step_same labels skip handler room agree expr step other)
+      have inc := step_depth (r := {r with recursive := a, expr := ea}) labels skip handler step
       exact ih (iteration_progress calls room step).1
-        (deeper_mono agree (step_depth (r := {r with recursive := a}) labels skip handler step)) rest
+        (deeper_mono agree inc) (expr_mono expr inc) rest
 
 /-- All binary callbacks on a live path start at a strictly greater parser
     depth. Every other invocation in the auxiliary paths is immaterial to
     the emitted return value. -/
+theorem binary_pair_same {labels labels' : LabelPass} {skip skip' : Skipping} {base base' : Shifter}
+    {p : P} {r : InfixInputs} {pipe : Bool} {post : InnerPostfix} {floor : UInt8}
+    {x y : Ex × P} {a b : InnerBinary} {ea eb : InnerExpr}
+    (handler : ErrorHandler r.report r.error) (calls : PreservesRoom {r with recursive := a, expr := ea})
+    (room : CoreRoom p) (agree : Deeper p a b) (expr : DeeperExpr p ea eb)
+    (suffixes : PostfixRoom post)
+    (one : CoreBinaryResult labels skip base p floor pipe {r with recursive := a, expr := ea} post x)
+    (two : CoreBinaryResult labels' skip' base' p floor pipe {r with recursive := b, expr := eb} post y) :
+    x = y := by
+  obtain ⟨lhs, q, start, trace⟩ := one
+  obtain ⟨rhs, u, first, path⟩ := two
+  obtain ⟨rfl, rfl⟩ := Prod.mk.inj (first_same room agree start first)
+  exact trace_same handler calls (prefix_room calls suffixes room start)
+    (deeper_mono agree (UInt64.le_of_eq (first_depth start).symm))
+    (expr_mono expr (UInt64.le_of_eq (first_depth start).symm)) trace path
+
+
 theorem binary_same {labels labels' : LabelPass} {skip skip' : Skipping} {base base' : Shifter}
     {p : P} {r : InfixInputs} {pipe : Bool} {post : InnerPostfix} {floor : UInt8}
     {x y : Ex × P} {a b : InnerBinary}
@@ -305,11 +335,8 @@ theorem binary_same {labels labels' : LabelPass} {skip skip' : Skipping} {base b
     (suffixes : PostfixRoom post)
     (one : CoreBinaryResult labels skip base p floor pipe {r with recursive := a} post x)
     (two : CoreBinaryResult labels' skip' base' p floor pipe {r with recursive := b} post y) :
-    x = y := by
-  obtain ⟨lhs, q, start, trace⟩ := one
-  obtain ⟨rhs, u, first, path⟩ := two
-  obtain ⟨rfl, rfl⟩ := Prod.mk.inj (first_same room agree start first)
-  exact trace_same handler calls (prefix_room calls suffixes room start)
-    (deeper_mono agree (UInt64.le_of_eq (first_depth start).symm)) trace path
+    x = y :=
+  binary_pair_same (r := r) (ea := r.expr) (eb := r.expr) handler calls room agree
+    (fun _ _ _ => rfl) suffixes one two
 
 end Lookup.Vesper.InternerProof
