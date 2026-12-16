@@ -952,12 +952,23 @@ fn arms(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, e: ExprNode) {
             unsupported(inout w);
             return;
         }
-        visit(
-            in a,
-            in states,
-            inout w,
-            list_at(in a, e.b, wrapping_add(wrapping_mul(i, PAIR_WORDS), 1))
-        );
+        let mut body = list_at(in a, e.b, wrapping_add(wrapping_mul(i, PAIR_WORDS), 1));
+        // A guarded arm is lowered to `if guard { body } else { () }`, the
+        // empty else standing for falling through to the next arm: the
+        // selected body is what ends the arm, and a guard that touches a
+        // followed local would change the state the later arms start in.
+        let arm = expr_at(in a, body);
+        if arm.kind == EX_IF && arm.c != none() {
+            let fallback = expr_at(in a, arm.c);
+            if fallback.kind == EX_TUPLE && fallback.start == fallback.end {
+                if mentions_followed(in a, in w, arm.a) {
+                    unsupported(inout w);
+                    return;
+                }
+                body = arm.b;
+            }
+        }
+        visit(in a, in states, inout w, body);
         if w.status != STATUS_OK {
             return;
         }
@@ -989,6 +1000,12 @@ fn while_loop(in a: Ast, in states: ChunkSeq[u64], inout w: Walk, e: ExprNode) {
     }
     let before = snapshot(in w);
     let n = before.len();
+    // A `break` in the condition would leave the loop in a state the join
+    // does not see.
+    if mentions_followed(in a, in w, guard.a) && leaves_early(in a, guard.a) {
+        unsupported(inout w);
+        return;
+    }
     visit(in a, in states, inout w, guard.a);
     let at_exit = snapshot(in w);
     if mentions_followed(in a, in w, guard.b) && leaves_early(in a, guard.b) {
