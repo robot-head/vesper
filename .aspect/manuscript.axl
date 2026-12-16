@@ -4717,7 +4717,13 @@ def _graph_block_wiring(body):
     _require("""self.join = join.id;
         let nb = self.graph_blocks(inout b, inout w);
         self.graph_homes(inout w);
-        let nl = w.next();""" in graph and
+        self.graph_locals(inout b, module_pointer_type(in m), inout w, inout local_names);
+        name_pre_views(inout self.pre_views, in local_names);""" in graph and
+             graph.count("self.graph_locals(") == 1 and
+             graph.count("let mut local_names: ChunkSeq[u64] = ChunkSeq::new[u64]();") == 1 and
+             body.count(".spill(") == 2 and
+             "s.spill(inout b, module_pointer_type(in m), k);" in body and
+             "self.spill(inout b, address_type, k);" in body and
              graph.count("self.graph_homes(") == 1 and
              graph.count("swap(inout homes, inout self.homes);") == 2 and
              graph.count("swap(inout fhomes, inout self.fhomes);") == 2 and
@@ -4729,6 +4735,9 @@ def _graph_block_wiring(body):
 
 def _register_text(body, api, types):
     _graph_block_wiring(body)
+    _require(_resume_part(api, "pub fn module_pointer_type(", "\n}") == "pub fn module_pointer_type(in m: Module) -> Ty {\n    ty_i64()", "Changed module pointer type")
+    error, _ = catch(_graph_block_wiring, body.replace("module_pointer_type(in m)", "ty_i32()"))
+    _require(error, "Accepted wrong spill pointer type")
     error, _ = catch(_graph_block_wiring, body.replace("self.graph_homes(inout w);", ""))
     _require(error, "Accepted missing nested graph homes")
     error, _ = catch(_graph_block_wiring, body.replace("self.graph_rest(inout b, inout m, inout w, nb);", "self.graph_rest(inout b, inout m, inout w, 0);"))
@@ -4742,6 +4751,7 @@ def _register_text(body, api, types):
         _resume_part(types, "pub fn double(", "\n}") + "\n}",
         _resume_part(api, "pub fn ty_f32(", "\n}") + "\n}",
         _resume_part(api, "pub fn ty_f64(", "\n}") + "\n}",
+        _resume_part(body, "fn name_pre_views(", "\n}") + "\n}",
         _resume_part(body, "const FULL_REFRESH_VALUES:", ";") + ";",
         _resume_part(body, "const LANE_F32:", ";") + ";",
         _resume_part(body, "const LANE_F64:", ";") + ";",
@@ -4791,13 +4801,18 @@ def _operand_text(table, body, api, ir):
         for method in [
             "entry_read", "value", "tag_record", "read", "read_operands", "operand_receivers",
             "resolve_operands", "operand_values", "publish_result", "graph_blocks", "graph_homes", "declare_registers",
-            "copy_buf_bytes",
+            "copy_buf_bytes", "spill", "lookup", "new_slot", "graph_locals",
             "park_request",
         ]
     ]
     return "\n".join([
         "\n".join([_resume_part(body, "const " + name + ":", ";") + ";"
-                   for name in ["PLAIN", "WORD_BYTES", "NO_READ", "NO_LOCATION", "ABORT_DROP", "INST_PLANNED", "NEVER_CALL", "REPLAYED", "REFRESH_ONLY"]]),
+                   for name in [
+                       "PLAIN", "KIND_MASK", "WIDE_BYTES", "SLOT_ALIGN_SHIFT", "FIELDS_SLOT", "DROP_SLOT",
+                       "NESTED_REGISTER", "LANE_PRODUCT", "PREHEADER_NAMED", "VIEW_PARAM_MASK", "PRE_VIEW_LOCAL",
+                       "PRE_VIEW_READ_COUNT", "PRE_VIEW_STEP_COUNT", "PRE_VIEW_HEADER_WORDS", "WORD_BYTES",
+                       "NO_READ", "NO_LOCATION", "ABORT_DROP", "INST_PLANNED", "NEVER_CALL", "REPLAYED", "REFRESH_ONLY",
+                   ]]),
         _resume_part(table, "pub const LANE_I64:", ";") + ";",
         _resume_part(table, "const MAX_SRCLOC:", "const PLAN_RECORD_WORDS:"),
         "impl Program {",
@@ -5022,6 +5037,7 @@ def _resume_text(emitter, body, handlers, api, codes, machine, operations, types
         _resume_part(builder, "fn is_terminator(", "impl Builder {"),
         _resume_part(ssa, "fn list_push(", "fn no_list("),
         "impl Func {",
+        _resume_part(func, "    pub fn new_slot(", "\n    }") + "\n    }",
         _resume_part(func, "    pub fn inst(", "    pub fn dest("),
         _resume_part(func, "    pub fn is_inserted(", "    pub fn inst_block("),
         _resume_part(func, "    pub fn put_inst(", "    fn put_val("),
@@ -5227,6 +5243,8 @@ def _session_text(control, api, codes, builder, emitter, body, native):
     _require(error, "Accepted changed return convention")
     methods = [_resume_part(builder, header, "\n    }") + "\n    }" for header in [
         "    pub fn seal_block(",
+        "    pub fn stack_slot(",
+        "    pub fn stack_addr(",
         "    fn call_with(",
         "    pub fn call(",
         "    pub fn inst_result(",
@@ -5265,6 +5283,9 @@ def _session_text(control, api, codes, builder, emitter, body, native):
         "pub fn block_of_word(",
         "pub fn create_block(",
         "pub fn ins_jump(",
+        "pub copy struct Slot {",
+        "pub fn create_stack_slot(",
+        "pub fn ins_stack_addr(",
         "pub fn switch_to_block(",
         "pub fn ins_iconst(",
         "pub fn ins_convert(",
@@ -5865,6 +5886,13 @@ _SESSION_TOTAL = [
 ]
 
 _OPERAND_ENTRIES = {
+    "SlotAddr": "Builder::stack_addr",
+    "InsAddr": "ins_stack_addr",
+    "Spill": "Body::spill",
+    "LookupLocal": "Body::lookup",
+    "LocalViews": "name_pre_views",
+    "GraphLocals": "Body::graph_locals",
+
     "GraphHomes": "Body::graph_homes",
     "GraphBlocks": "Body::graph_blocks",
     "InsJump": "ins_jump",
@@ -5894,6 +5922,80 @@ _OPERAND_ENTRIES = {
 }
 
 _OPERAND_REGIONS = [
+    ("SlotAddr", "O", [
+        ("SlotAddr0", "O"), ("SlotAddr", "SlotAddr0"),
+    ]),
+    ("InsAddr", "SlotAddr", [
+        ("InsAddr0", "SlotAddr"), ("InsAddr", "InsAddr0"),
+    ]),
+    ("LookupLocal1", "LookupLocal1", [
+        ("LookupLocal2", ""), ("LookupLocal3", "LookupLocal2"), ("LookupLocal7", ""), ("LookupLocal9", "LookupLocal1"),
+        ("LookupLocal8", "LookupLocal9"), ("LookupLocal5", "LookupLocal7 LookupLocal8"),
+        ("LookupLocal4", "LookupLocal5"), ("LookupLocal1", "LookupLocal3 LookupLocal4"),
+    ]),
+    ("LookupLocal", "LookupLocal1", [
+        ("LookupLocal0", "LookupLocal1"), ("LookupLocal", "LookupLocal0"),
+    ]),
+    ("Spill4", "Spill4 BodyCoerce s j i", [
+        ("Spill5", "BodyCoerce s j"), ("Spill6", "Spill5"), ("Spill8", "i s Spill4"), ("Spill7", "Spill8"),
+        ("Spill4", "Spill6 Spill7"),
+    ]),
+    ("Spill", "Use InsAddr Spill4", [
+        ("Spill3", "InsAddr Spill4"), ("Spill1", "Spill3"), ("Spill2", "Spill3"), ("Spill0", "Use Spill1 Spill2"),
+        ("Spill", "Spill0"),
+    ]),
+    ("LocalViews9", "LocalViews1", [
+        ("LocalViews9", "LocalViews1"),
+    ]),
+    ("LocalViews10", "LocalViews10 LocalViews9", [
+        ("LocalViews12", "LocalViews9"), ("LocalViews13", "LocalViews12"), ("LocalViews17", "LocalViews10"),
+        ("LocalViews15", "LocalViews17"), ("LocalViews14", "LocalViews15"),
+        ("LocalViews11", "LocalViews13 LocalViews14"), ("LocalViews10", "LocalViews11 LocalViews12"),
+    ]),
+    ("LocalViews1", "LocalViews10 LocalViews9", [
+        ("LocalViews2", ""), ("LocalViews3", "LocalViews2"), ("LocalViews8", "LocalViews9"),
+        ("LocalViews7", "LocalViews10"), ("LocalViews5", "LocalViews7 LocalViews8"), ("LocalViews4", "LocalViews5"),
+        ("LocalViews1", "LocalViews3 LocalViews4"),
+    ]),
+    ("LocalViews", "LocalViews1", [
+        ("LocalViews0", "LocalViews1"), ("LocalViews", "LocalViews0"),
+    ]),
+    ("GraphLocals7", "GraphLocals7 GraphLocals6", [
+        ("GraphLocals10", "GraphLocals7"), ("GraphLocals8", "GraphLocals10"), ("GraphLocals9", "GraphLocals6"),
+        ("GraphLocals7", "GraphLocals8 GraphLocals9"),
+    ]),
+    ("GraphLocals37", "GraphLocals1", [
+        ("GraphLocals47", "GraphLocals1"), ("GraphLocals43", "GraphLocals47"), ("GraphLocals46", "GraphLocals43"),
+        ("GraphLocals45", "GraphLocals46"), ("GraphLocals44", "GraphLocals46"), ("GraphLocals42", "GraphLocals43"),
+        ("GraphLocals41", "GraphLocals44 GraphLocals45"), ("GraphLocals40", "GraphLocals41 GraphLocals42"),
+        ("GraphLocals39", "GraphLocals40"), ("GraphLocals38", "GraphLocals40"),
+        ("GraphLocals37", "GraphLocals38 GraphLocals39"),
+    ]),
+    ("GraphLocals13", "Spill GraphLocals37", [
+        ("GraphLocals36", "GraphLocals37"), ("GraphLocals35", "Spill GraphLocals37"),
+        ("GraphLocals34", "GraphLocals35 GraphLocals36"), ("GraphLocals33", "GraphLocals34"),
+        ("GraphLocals32", "GraphLocals34"), ("GraphLocals31", "GraphLocals32 GraphLocals33"),
+        ("GraphLocals30", "GraphLocals31"), ("GraphLocals29", "GraphLocals31"),
+        ("GraphLocals13", "GraphLocals29 GraphLocals30"),
+    ]),
+    ("GraphLocals6", "LookupLocal Zeroed GraphLocals13", [
+        ("GraphLocals28", "GraphLocals13"), ("GraphLocals27", "GraphLocals28"), ("GraphLocals26", "GraphLocals28"),
+        ("GraphLocals25", "GraphLocals26 GraphLocals27"), ("GraphLocals24", "GraphLocals25"),
+        ("GraphLocals23", "GraphLocals25"), ("GraphLocals22", "GraphLocals23 GraphLocals24"),
+        ("GraphLocals21", "GraphLocals22"), ("GraphLocals20", "GraphLocals22"),
+        ("GraphLocals19", "GraphLocals20 GraphLocals21"), ("GraphLocals18", "GraphLocals19"),
+        ("GraphLocals17", "GraphLocals19"), ("GraphLocals16", "GraphLocals13"), ("GraphLocals15", "GraphLocals16"),
+        ("GraphLocals14", "GraphLocals16"), ("GraphLocals12", "GraphLocals17 GraphLocals18"),
+        ("GraphLocals11", "Zeroed GraphLocals14 GraphLocals15"),
+        ("GraphLocals6", "LookupLocal GraphLocals11 GraphLocals12"),
+    ]),
+    ("GraphLocals1", "GraphLocals7 GraphLocals6", [
+        ("GraphLocals3", ""), ("GraphLocals5", "GraphLocals6"), ("GraphLocals4", "GraphLocals7"),
+        ("GraphLocals2", "GraphLocals4 GraphLocals5"), ("GraphLocals1", "GraphLocals2 GraphLocals3"),
+    ]),
+    ("GraphLocals", "GraphLocals1", [
+        ("GraphLocals0", "GraphLocals1"), ("GraphLocals", "GraphLocals0"),
+    ]),
     ("GraphHomes11", "GraphHomes11 GraphHomes8", [
         ("GraphHomes15", "GraphHomes8"), ("GraphHomes13", "GraphHomes15"),
         ("GraphHomes14", "GraphHomes11"), ("GraphHomes12", "GraphHomes14"),
@@ -6023,6 +6125,10 @@ _OPERAND_REGIONS.extend([
     for op in ["WriteOps", "ReadOps"]
 ])
 _OPERAND_TOTAL = [
+    "const$KIND_MASK", "const$WIDE_BYTES", "const$SLOT_ALIGN_SHIFT", "const$FIELDS_SLOT", "const$DROP_SLOT",
+    "const$NESTED_REGISTER", "const$LANE_PRODUCT", "const$PREHEADER_NAMED", "const$VIEW_PARAM_MASK",
+    "const$PRE_VIEW_LOCAL", "const$PRE_VIEW_READ_COUNT", "const$PRE_VIEW_STEP_COUNT", "const$PRE_VIEW_HEADER_WORDS",
+    "Body::new_slot", "Builder::stack_slot", "Func::new_slot", "create_stack_slot",
     "const$FULL_REFRESH_VALUES", "const$LANE_F32", "const$LANE_F64", "const$LANE_I128",
     "double", "lane_type", "ty_f32", "ty_f64",
     "const$FIELD_HOME_WORDS", "word_at", "const$KIND_WIDE_I128", "const$KIND_WIDE_U128", "is_wide_kind", "ty_i128",
@@ -6248,6 +6354,7 @@ _RESUME_FUSED.update({
     for tag in ["Alias0", "Alias1", "Alias2", "Alias3", "Fetch0", "Use0"]
 })
 _RESUME_FUSED.update({_resume_label(tag + "0"): _OPERAND_ENTRIES[tag] for tag in ["InsF32const", "InsIconcat", "WideConst", "Zeroed"]})
+_RESUME_FUSED.update({_resume_label(tag + "0"): _OPERAND_ENTRIES[tag] for tag in ["SlotAddr", "InsAddr"]})
 _RESUME_FUSED[_resume_label("InsJump0")] = _OPERAND_ENTRIES["InsJump"]
 _RESUME_FUSED[_resume_label("Placed0")] = _OPERAND_ENTRIES["Placed"]
 _RESUME_FUSED.update({_resume_label("Reg" + str(i)): _OPERAND_ENTRIES["Reg"] for i in range(7)})
@@ -6303,7 +6410,7 @@ def _resume_equations(executable):
 def _resume_module(report, executable):
     proof = _resume_report(report, executable)
     equations = _resume_equations(executable)
-    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3", "J9", "B8", "B34", "O6", "N13", "I10", "Q19", "K6", "G12", "M12", "U10", "W18", "j0", "k0", "Local0", "Machine2", "Read11", "Use0", "Planned10", "Planned13", "Operand0", "Coerce0", "Packet0", "Copy4", "Records5", "Reg0", "NewFunc2", "NewFunc6", "NewSsa2", "NewBuilder0", "GraphHomes2", "GraphHomes9", "GraphHomes12", "GraphBlocks2", "GraphBlocks0", "InsJump0", "Registers2", "Zeroed0", "ZeroOf8", "WideConst0", "Field5", "Placed0", "Listed2", "BodyCoerce3", "Publish6", "Publish8", "ResolveOps1", "Tags5", "Refresh9", "Recv4", "ReadOps2", "WriteOps2", "Load13", "Prep0", "Prep1", "DataV0", "CopyBytes5", "CopyBytes11", "ParkRequest4", "ParkRequest5", "ParkRequest12"]:
+    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3", "J9", "B8", "B34", "O6", "N13", "I10", "Q19", "K6", "G12", "M12", "U10", "W18", "j0", "k0", "Local0", "Machine2", "Read11", "Use0", "Planned10", "Planned13", "Operand0", "Coerce0", "Packet0", "Copy4", "Records5", "Reg0", "NewFunc2", "NewFunc6", "NewSsa2", "NewBuilder0", "GraphLocals6", "GraphLocals11", "GraphLocals35", "Spill8", "LocalViews10", "LookupLocal5", "GraphHomes2", "GraphHomes9", "GraphHomes12", "GraphBlocks2", "GraphBlocks0", "InsJump0", "Registers2", "Zeroed0", "ZeroOf8", "WideConst0", "Field5", "Placed0", "Listed2", "BodyCoerce3", "Publish6", "Publish8", "ResolveOps1", "Tags5", "Refresh9", "Recv4", "ReadOps2", "WriteOps2", "Load13", "Prep0", "Prep1", "DataV0", "CopyBytes5", "CopyBytes11", "ParkRequest4", "ParkRequest5", "ParkRequest12"]:
         bad = executable.replace("«" + _resume_label(key) + "»", "«altered»")
         error, _ = catch(_resume_equations, bad)
         _require(error, "Accepted changed continuation blocks")
@@ -6311,6 +6418,7 @@ def _resume_module(report, executable):
         report.replace("«" + _resume_label("S1") + _ARENA_FUEL + "»", "«altered»"),
         report.replace(_RESUME_ENTRIES["D"] + ": fuel", "missing"),
         report.replace("new_builder: fuel", "new_builder: total"),
+        report.replace("Body::graph_locals: fuel", "Body::graph_locals: total"),
         report.replace("Body::graph_homes: fuel", "Body::graph_homes: total"),
         report.replace("Body::graph_blocks: fuel", "Body::graph_blocks: total"),
         report.replace("Body::declare_registers: fuel", "Body::declare_registers: total"),
@@ -6610,6 +6718,51 @@ fn operand_probe(inout b: SessionBuilder, x: Value, y: Value) -> bool {
     graph.graph_homes(inout home_stream);
     if graph.homes.len() != 4 || graph.fhomes.len() != 8 || graph.phomes.len() != 8
         || home_stream.at != 22 || graph.blocks.len() != 5 { return false; }
+    // Local aliases share a variable. Wide spills require a full slot.
+    // Product drop slots carry a tree but never allocate another address.
+    graph.optimize = true;
+    let mut local_words = ChunkSeq::new[u64]();
+    local_words.push(4);
+    for _ in 0..2 {
+        local_words.push(10);
+        local_words.push(LANE_I64);
+        local_words.push(NESTED_REGISTER);
+    }
+    local_words.push(20);
+    local_words.push(LANE_I128);
+    local_words.push(KIND_WIDE_I128);
+    local_words.push(30);
+    local_words.push(LANE_PRODUCT);
+    local_words.push(DROP_SLOT | FIELDS_SLOT);
+    local_words.push(96);
+    local_words.push(2);
+    local_words.push(61);
+    local_words.push(62);
+    let mut local_stream = Words { args: local_words, at: 0 };
+    let mut local_names = ChunkSeq::new[u64]();
+    graph.graph_locals(inout blocks, ty_i64(), inout local_stream, inout local_names);
+    if local_stream.at != 17 || local_names.len() != 4 || graph.locals.len() != 4
+        || graph.snames.len() != 3 || at32(in graph.locals, 0) != at32(in graph.locals, 1)
+        || graph.lookup(10) != 0 || graph.lookup(30) != 2 || graph.lookup(42) != NONE64
+        || blocks.raw.f.slots.len() != 1 || at32(in graph.addresses, 2) == invalid()
+        || at32(in graph.addresses, 0) != invalid() || at32(in graph.addresses, 3) != invalid()
+        || graph.field_slots.len() != 5 || at64(in graph.field_slots, 1) != 96
+        || at64(in graph.field_trees, 1) != 62 || !blocks.raw.ok() { return false; }
+    match blocks.raw.f.slots.try_get(0) {
+        Option::Some(slot) => if slot.size != WIDE_BYTES || slot.align_shift != SLOT_ALIGN_SHIFT { return false; },
+        Option::None => return false,
+    };
+    graph.snames.push(10);
+    graph.sslots.push(2);
+    if graph.lookup(10) != 2 { return false; }
+    graph.pre_views.push(PREHEADER_NAMED | 10);
+    for _ in 0..4 { graph.pre_views.push(0); }
+    graph.pre_views.push(PREHEADER_NAMED | 42);
+    for _ in 0..4 { graph.pre_views.push(0); }
+    name_pre_views(inout graph.pre_views, in local_names);
+    if at64(in graph.pre_views, 0) != 0 || at64(in graph.pre_views, PRE_VIEW_HEADER_WORDS) != NONE64 {
+        return false;
+    }
     // Refuse unplaced fields before changing either value table.
     state.fhomes.push(0);
     state.fhomes.push(1);
