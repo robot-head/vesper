@@ -474,7 +474,9 @@ fn respects_in(
                 }
                 let indep = respects_in(in a, ctx, st.value, false, false, in scoped);
                 let rel = indep || respects_in(in a, ctx, st.value, true, false, in scoped);
-                let hidden_ok = rel || respects_in(in a, ctx, st.value, false, true, in scoped);
+                let hidden_ok = rel
+                    || (!writes_projected(in a, ctx, st.value, in scoped)
+                        && respects_in(in a, ctx, st.value, false, true, in scoped));
                 if !hidden_ok {
                     return false;
                 }
@@ -510,6 +512,9 @@ fn respects_in(
                         let Option::Some(is_proj) = projected_field(in a, r, fname) else {
                             return false;
                         };
+                        if !is_proj && writes_projected(in a, ctx, fval, in locals) {
+                            return false;
+                        }
                         if !respects_in(in a, ctx, fval, false, !is_proj, in locals) {
                             return false;
                         }
@@ -582,6 +587,9 @@ fn respects_in(
             && self_representative(in a, expr_at(in a, target.a), in locals)
         {
             if let Option::Some(is_projected) = projected_field(in a, r, target.b) {
+                if !is_projected && writes_projected(in a, ctx, e.c, in locals) {
+                    return false;
+                }
                 return respects_in(in a, ctx, e.c, false, !is_projected, in locals);
             }
         }
@@ -603,6 +611,80 @@ fn respects_in(
         let related = replacement && congruent_op(in a, r, e.a);
         return respects_in(in a, ctx, e.b, related, allow_hidden, in locals)
             && respects_in(in a, ctx, e.c, related, allow_hidden, in locals);
+    }
+    false
+}
+
+// Whether evaluating `id` writes observable state of `self`: the whole
+// representation or a projected field. Code that may read hidden state must not,
+// or a hidden branch could pick which public write happens. Kinds that
+// `respects_in` refuses anyway write nothing here.
+fn writes_projected(in a: Ast, ctx: ProofCtx, id: u32, in locals: ChunkSeq[LocalCert]) -> bool {
+    if id == none() {
+        return false;
+    }
+    let e = expr_at(in a, id);
+    if e.kind == EX_ASSIGN {
+        let target = expr_at(in a, e.b);
+        if target.kind == EX_FIELD
+            && self_representative(in a, expr_at(in a, target.a), in locals)
+        {
+            if let Option::Some(is_projected) = projected_field(in a, ctx.relation, target.b) {
+                return is_projected || writes_projected(in a, ctx, e.c, in locals);
+            }
+        }
+        return true;
+    }
+    if e.kind == EX_BLOCK {
+        for i in 0..list_len(in a, e.a) {
+            let Option::Some(st) = a.stmts.at(w(list_at(in a, e.a, i))) else {
+                return true;
+            };
+            if writes_projected(in a, ctx, st.value, in locals) {
+                return true;
+            }
+        }
+        return writes_projected(in a, ctx, e.b, in locals);
+    }
+    if e.kind == EX_IF {
+        return writes_projected(in a, ctx, e.a, in locals)
+            || writes_projected(in a, ctx, e.b, in locals)
+            || writes_projected(in a, ctx, e.c, in locals);
+    }
+    if e.kind == EX_BINARY {
+        return writes_projected(in a, ctx, e.b, in locals)
+            || writes_projected(in a, ctx, e.c, in locals);
+    }
+    if e.kind == EX_UNARY {
+        return writes_projected(in a, ctx, e.b, in locals);
+    }
+    if e.kind == EX_TUPLE {
+        for i in 0..list_len(in a, e.a) {
+            if writes_projected(in a, ctx, list_at(in a, e.a, i), in locals) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if e.kind == EX_STRUCT {
+        for i in 0..(list_len(in a, e.b) / SINGLE_FIELD_WORDS) {
+            let item = list_at(in a, e.b, inc(i *% SINGLE_FIELD_WORDS));
+            if writes_projected(in a, ctx, item, in locals) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if e.kind == EX_CALL {
+        for i in 0..list_len(in a, e.c) {
+            let Option::Some(arg) = a.args.at(w(list_at(in a, e.c, i))) else {
+                return true;
+            };
+            if writes_projected(in a, ctx, arg.expr, in locals) {
+                return true;
+            }
+        }
+        return false;
     }
     false
 }
