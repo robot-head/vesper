@@ -4943,17 +4943,21 @@ fn collect_args(inout machine: M, args_at: u64) -> u64 {
         machine.arg_passes.push(machine.program.op(arg_at));
         let value = get(inout machine, machine.program.op(inc(arg_at)));
         machine.arg_vals.push(value);
-        machine.arg_roots.push(machine.program.op(add(arg_at, 2)));
-        machine.arg_paths.push(machine.program.op(add(arg_at, 3)));
+        let mut arg_root = machine.program.op(add(arg_at, 2));
+        let mut arg_path = machine.program.op(add(arg_at, 3));
         let mut elem_seg: u32 = 0;
         let mut elem_cell = NONE64;
         if machine.program.op(arg_at) == PASS_INOUT && !machine.failed {
             elem_cell = element_place(
                 inout machine,
                 machine.program.op(inc(arg_at)),
-                inout elem_seg
+                inout elem_seg,
+                inout arg_root,
+                inout arg_path
             );
         }
+        machine.arg_roots.push(arg_root);
+        machine.arg_paths.push(arg_path);
         let mut arg_elem = if elem_cell == NONE64 {
             0
         } else {
@@ -4961,11 +4965,7 @@ fn collect_args(inout machine: M, args_at: u64) -> u64 {
         };
         if elem_cell == DYNAMIC_ELEMENT_CELL {
             // The array element's place is its array's place and the segment.
-            arg_elem = if u64_at(in machine.arg_roots, i) == 0 {
-                0
-            } else {
-                ARG_DYNAMIC_ELEMENT
-            };
+            arg_elem = ARG_DYNAMIC_ELEMENT;
         }
         machine.arg_elems.push(arg_elem);
         machine.arg_elem_segs.push(elem_seg);
@@ -4973,10 +4973,36 @@ fn collect_args(inout machine: M, args_at: u64) -> u64 {
     n
 }
 
+// The instruction in the running function that reads a place into `value_id`,
+// or NONE64.
+fn defining_read(in machine: M, value_id: u64) -> u64 {
+    let fn_row = machine.program.function(machine.frame.func_index);
+    for block_index in 0..fn_row.bc {
+        let block = machine.program.block(add(fn_row.b0, block_index));
+        for inst_index in 0..block.ic {
+            let inst_id = add(block.i0, inst_index);
+            let inst = machine.program.inst(inst_id);
+            if w(inst.dest) == value_id {
+                if inst.op == Op::Read {
+                    return inst_id;
+                }
+                return NONE64;
+            }
+        }
+    }
+    NONE64
+}
+
 // The place an `inout` argument lends when it is the element `s[i]` of a
 // sequence (`element_ref`, §13): a cell holding the sequence, and the element's
 // segment, or NONE64 when the argument's value is no such element.
-fn element_place(inout machine: M, value_id: u64, inout seg: u32) -> u64 {
+fn element_place(
+    inout machine: M,
+    value_id: u64,
+    inout seg: u32,
+    inout root: u64,
+    inout path: u64
+) -> u64 {
     let fn_row = machine.program.function(machine.frame.func_index);
     for block_index in 0..fn_row.bc {
         let block = machine.program.block(add(fn_row.b0, block_index));
@@ -4994,6 +5020,13 @@ fn element_place(inout machine: M, value_id: u64, inout seg: u32) -> u64 {
                 if machine.failed || index.tag > K_I32 {
                     return NONE64;
                 }
+                let read = defining_read(in machine, machine.program.op(inst.a));
+                if read == NONE64 {
+                    return NONE64;
+                }
+                let read_at = machine.program.inst(read).a;
+                root = inc(machine.program.op(read_at));
+                path = machine.program.op(inc(read_at));
                 seg = array_segment(inout machine, index.payload);
                 return DYNAMIC_ELEMENT_CELL;
             }
