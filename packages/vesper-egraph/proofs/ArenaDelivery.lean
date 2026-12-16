@@ -99,7 +99,7 @@ theorem issued_signal (s : ParkSeeds) (r : Request) (b : SessionBuilder) (ty : U
     (abi : ParkSignature b.raw r.ctx r.callee ty) :
     ∃ (out : Binding) (q : Nat), Headroom out.2.raw r.ctx.id n ∧ InRange out.1.id out.2.raw.f.vals.size ∧
       InRange r.evidence.id out.2.raw.f.vals.size ∧ InRange r.violation.id out.2.raw.f.blocks.size ∧
-      ∀ k ≥ q, issue (parkOps s (k+3)) r b = out ∧ issueFuel k r b = some out := by
+      Keeps b out.2 ∧ ∀ k ≥ q, issue (parkOps s (k+3)) r b = out ∧ issueFuel k r b = some out := by
   obtain ⟨last,q,eq,_,_,run⟩ := request_ready s r b ty
     (reduce_capacity ok.capacity (by omega)) ev abi
   have avail := before_space r b n ok
@@ -109,7 +109,7 @@ theorem issued_signal (s : ParkSeeds) (r : Request) (b : SessionBuilder) (ty : U
     single_headroom last.raw r.ctx.id n 1 (callData r.callee) #[r.ctx.id] ty h
       (by decide) (by change 1 ≤ 1; decide)
   refine ⟨bindValue last (oneAnswer (called last r.ctx r.callee ty)),
-    q,ready,valid,keep (kept ev),?_,?_⟩
+    q,ready,valid,keep (kept ev),?_,fun {_} live => keep (kept live),?_⟩
   · rw [← blocks,← count] at bad
     exact bad
   intro k hk
@@ -119,12 +119,12 @@ theorem through_response (s : ParkSeeds) (tail : EffectTail) (r : Request) (b : 
     (ty : UInt32) (n : Nat) (ok : Headroom b.raw r.ctx.id (n+signalSpace+requestSpace))
     (ev : InRange r.evidence.id b.raw.f.vals.size) (bad : InRange r.violation.id b.raw.f.blocks.size)
     (abi : ParkSignature b.raw r.ctx r.callee ty) :
-    ∃ (out : Signal) (q : Nat), Decoded r n out ∧ ∀ k ≥ q,
+    ∃ (out : Signal) (q : Nat), Decoded r n out ∧ Keeps b out.builder ∧ ∀ k ≥ q,
       let c := parkOps (withEffects s tail) (k+3)
       decodeSignal c r (issue c r b) = out ∧ parkFuel (k+3) r b = routeFuel k r out := by
-  obtain ⟨signal,p,h,live,e,t,run⟩ := issued_signal (withEffects s tail) r b ty (n+signalSpace) ok ev bad abi
-  obtain ⟨out,q,valid,agree⟩ := decode_ready s tail r signal n h live e t
-  refine ⟨out,p+q,valid,?_⟩
+  obtain ⟨signal,p,h,live,e,t,first,run⟩ := issued_signal (withEffects s tail) r b ty (n+signalSpace) ok ev bad abi
+  obtain ⟨out,q,valid,last,agree⟩ := decode_ready s tail r signal n h live e t
+  refine ⟨out,p+q,valid,fun {_} z => last (first z),?_⟩
   intro k hk
   simp only [park_path,(run k (by omega)).1,(run k (by omega)).2,Option.bind_eq_bind,
     Option.bind_some,(agree k (by omega)).1,(agree k (by omega)).2]

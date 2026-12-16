@@ -1,5 +1,13 @@
 # Manuscript publication checks
 
+## Chapter 1 park return and byte-buffer copyback (#7802)
+
+**Owner review requested** for the matrix, status and validation changes. With the import, input binding, target and capacity hypotheses in `buffer_copyback`, Lean checks the opened request, join allocation and reverse copy against their generated fuel equations. The proof tracks the original buffer, staging and returned value identifiers and the requested remaining capacity. The caller check rejects swapped copy operands and replacing the fresh join with the returned join. Scalar writeback, execution and scheduler handoff remain open.
+
+The focused Lean 4.35.0 build and native `vesper proof-audit` replayed 8,615 declarations for 13 roots, including `park_returns` and `buffer_copyback`. The required dependency replay and manuscript controls passed in 45.2 seconds. Both audits allowed only `propext`, `Classical.choice` and `Quot.sound`. Repeat the integrated checks with `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`. The graph-home audit at `4161fab85` also passed for 20 roots and 108 required dependencies across 23,822 declarations.
+
+The earlier chapter run at `54277aec8` passed in 57m29s with CLI SHA-256 `5a92b80d6becb47aa901b3fb900297f949afd2c84bc7da0df6a3413f2eec7f13`. Its 3,517 roots produced 31 reports with 70,656 entries (31,978 distinct), zero proof aliases and only the standard three axioms. It predates these changes. At `c48878c35`, Bazel built `//:cli_wasm` and `//:port_builder` including the Stage 2 rebuild. The composed CLI SHA-256 was `f19280aaff61fa84dbb341d0fa99cbf0645065dccecf4ea25b11b17b2a0b7d42`. Native self-hosting remains a separate check.
+
 ## Chapter 1 graph entry and request checks (#7802)
 
 **Owner review requested** for the status, validation and evidence matrix edits. Focused kernel replay of `ArenaGraphBlocks` checked 25 new roots and 120 required dependencies across 23,486 declarations, with the three standard axioms and no markers. It covers a missing or zero count as well as positive bounded counts, the initial jump, predecessor and fresh block metadata and register capacity. The separate graph homes extraction passed optimized and unoptimized controls for field records, mixed placement paths, overflow and truncation. Repeat via `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`.

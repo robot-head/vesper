@@ -229,24 +229,25 @@ theorem direct_emission (l : ParkLoops) (a : ParkInputs) (b : SessionBuilder) (t
   · exact direct_path a b p out j (run (j+beforeCopy) (by omega)).2 (emit j (by omega)).2
 
 theorem buffered_emission (l : ParkLoops) (a : ParkInputs) (b : SessionBuilder)
-    (ty : UInt32) (x : Value)
+    (ty : UInt32) (reserve : Nat) (x : Value)
     (input : LocalInput b a.body.session.ctx
-      (parkSpace + stageCost a.scalar a.len + stageCount true + preparationSlots)
+      (reserve + parkSpace + stageCost a.scalar a.len + stageCount true + preparationSlots)
       (var_at a.body.locals a.index) x)
     (bad : InRange a.body.session.violation.id b.raw.f.blocks.size)
     (abi : ParkSignature b.raw a.body.session.ctx a.body.session.park_fn ty) :
-    ∃ out, Stable (requestAt l a true b) (requestFuelAt a true b) (withSource out (sourceAt a x)) := by
+    ∃ out, Returned (a.request true) reserve out ∧ InRange x.id out.2.raw.f.vals.size ∧
+      Stable (requestAt l a true b) (requestFuelAt a true b) (withSource out (sourceAt a x)) := by
   let r := a.request true
-  let n := parkSpace + stageCost a.scalar a.len
+  let n := reserve + parkSpace + stageCost a.scalar a.len
   let v := var_at a.body.locals a.index
   obtain ⟨p,h,keep,q,run⟩ := prepared_binding l.ops.arithmetic r b a.depth ty n v x input bad abi
   have addr := h.stage
   change InRange p.1.staged.id p.2.raw.f.vals.size at addr
   obtain ⟨t,staged,g,stage⟩ := local_stage l.ops l.bytes l.words a.body a.scalar a.len
-    p.1.staged r.ctx p.2 parkSpace l.resolver a.index x h.room addr keep.binding keep.live
+    p.1.staged r.ctx p.2 (reserve + parkSpace) l.resolver a.index x h.room addr keep.binding keep.live
   obtain ⟨u,read⟩ := use_local l.resolver p.2 v x keep.binding
-  obtain ⟨out,m,emit⟩ := staged_request l.seeds l.effects r ty n p t.2 h staged
-  refine ⟨out,q+g+u+m+bufferedDepth,?_⟩
+  obtain ⟨out,result,kept,m,emit⟩ := staged_request l.seeds l.effects r ty n reserve p t.2 h staged
+  refine ⟨out,result,kept (staged.keeps keep.live),q+g+u+m+bufferedDepth,?_⟩
   intro k hk
   obtain ⟨j,rfl⟩ := Nat.exists_eq_add_of_le' (show bufferedDepth ≤ k by omega)
   constructor
@@ -265,5 +266,51 @@ theorem buffered_emission (l : ParkLoops) (a : ParkInputs) (b : SessionBuilder)
     simp only [load,Option.bind_eq_bind,Option.bind_some] at save
     exact buffered_path a b p (x,afterUse p.2) t out j (run (j+beforePrep) (by omega)).2
       load save (emit j (by omega)).2
+
+def copyBackAt (l : ParkLoops) (a : ParkInputs) (b : SessionBuilder) (k : Nat) :=
+  let req := requestAt l a true b k
+  let join := (parkOps l.ops k).fresh req.2
+  let saved := openCopyBytes (wordAt l.bytes l.words l.ops k) a.body join.2 req.1.1.staged req.1.2 a.len
+  (req.1.1,join.1,saved.2)
+
+noncomputable def copyBackFuel (a : ParkInputs) (b : SessionBuilder) (k : Nat) :
+    Option (SessionParkEmit × Block × SessionBuilder) := do
+  let req ← requestFuelAt a true b k
+  let join ← «create_block$fuel» k req.2
+  let saved ← «Body::copy_buf_bytes$fuel» k a.body join.2 req.1.1.staged req.1.2 a.len
+  return (req.1.1,join.1,saved.2)
+
+abbrev copyBackSpace (len : UInt64) (n : Nat) := n + pairCost * copyPairs len.toNat + 1
+
+theorem buffer_copyback (l : ParkLoops) (a : ParkInputs) (b : SessionBuilder)
+    (ty : UInt32) (n : Nat) (x : Value) (bytes : a.scalar = false)
+    (input : LocalInput b a.body.session.ctx
+      (copyBackSpace a.len n + parkSpace + stageCost a.scalar a.len + stageCount true + preparationSlots)
+      (var_at a.body.locals a.index) x)
+    (bad : InRange a.body.session.violation.id b.raw.f.blocks.size)
+    (abi : ParkSignature b.raw a.body.session.ctx a.body.session.park_fn ty) :
+    ∃ (em : SessionParkEmit) (join : Block) (t : SessionBuilder), Headroom t.raw a.body.session.ctx.id n ∧
+      InRange em.park_val.id t.raw.f.vals.size ∧ InRange x.id t.raw.f.vals.size ∧
+      InRange join.id t.raw.f.blocks.size ∧
+      Stable (copyBackAt l a b) (copyBackFuel a b) (em,join,t) := by
+  obtain ⟨out,h,live,p,run⟩ := buffered_emission l a b ty (copyBackSpace a.len n) x input bad abi
+  have src := h.stage
+  change InRange out.1.staged.id out.2.raw.f.vals.size at src
+  obtain ⟨join,hj,q,new⟩ := add_destination l.ops out.2 a.body.session.ctx.id
+    (n + pairCost * copyPairs a.len.toNat) h.room
+  have keep : Keeps out.2 join.2 := by intro v hv; rw [hj.vals]; exact hv
+  obtain ⟨saved,hs,u,copy⟩ := copy_ready l.ops l.bytes l.words a.body a.body.session.ctx
+    out.1.staged x a.len n join.2 hj.space (keep src) (keep live)
+  refine ⟨out.1,join.1,saved.2,hs.room,hs.keeps (keep h.value),hs.keeps (keep live),?_,p+q+u,?_⟩
+  · rw [hs.blocks,hj.size]
+    have idx := hj.index
+    have limit := h.room.blocks
+    exact ⟨fun eq => by rw [eq] at idx; omega,by omega⟩
+  intro k hk
+  simp only [copyBackAt,copyBackFuel,(run k (by omega)).1,(run k (by omega)).2,
+    withSource,sourceAt,bytes,Bool.false_eq_true,ite_false,(new k (by omega)).1,
+    (new k (by omega)).2,(copy k (by omega)).1,(copy k (by omega)).2,
+    Option.bind_eq_bind,Option.bind_some]
+  exact ⟨trivial,rfl⟩
 
 end Resumption.Vesper.Session

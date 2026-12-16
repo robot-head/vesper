@@ -45,11 +45,13 @@ theorem stage_read (s : ParkSeeds) (b : SessionBuilder) (ctx src : Value) (ty : 
   exact ⟨⟨room,keep⟩,live,run⟩
 
 theorem staged_request (s : ParkSeeds) (tail : EffectTail) (r : Request) (ty : UInt32)
-    (n : Nat) (p : Preparation) (b : SessionBuilder) (h : PreparedCall r ty n p)
-    (staged : Staged p.2 b r.ctx parkSpace) :
-    ∃ out, Stable (fun k => emitPark (parkOps (withEffects s tail) k) (fromPreparation r p) b)
-      (fun k => parkFuel k (fromPreparation r p) b) out :=
-  park_ready s tail (fromPreparation r p) b ty staged.room (staged.keeps h.evidence)
-    (by rw [staged.blocks]; exact h.target) (transfer_signature staged.imports h.signature)
+    (n reserve : Nat) (p : Preparation) (b : SessionBuilder) (h : PreparedCall r ty n p)
+    (staged : Staged p.2 b r.ctx (reserve+parkSpace)) :
+    ∃ out, Returned r reserve out ∧ Keeps b out.2 ∧
+      Stable (fun k => emitPark (parkOps (withEffects s tail) k) (fromPreparation r p) b)
+      (fun k => parkFuel k (fromPreparation r p) b) out := by
+  obtain ⟨out,hout,kept,run⟩ := park_returns s tail (fromPreparation r p) b ty reserve staged.room
+    (staged.keeps h.evidence) (by rw [staged.blocks]; exact h.target) (transfer_signature staged.imports h.signature)
+  exact ⟨out,⟨hout.room,hout.value,hout.base,hout.error,hout.cancel,hout.join,hout.mode,hout.stage⟩,kept,run⟩
 
 end Resumption.Vesper.Session
