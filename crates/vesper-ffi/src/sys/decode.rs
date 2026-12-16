@@ -16,24 +16,20 @@ use super::{
 use crate::{Declaration, Endian, Field, Integer, Registry, WireType};
 use std::sync::Arc;
 
-/// Tags of the sections that follow the direct functions, in stream order.
-const SECTION_CALLBACKS: &str = "callbacks";
-const SECTION_WIRE_STRUCTS: &str = "wire-structs";
-const SECTION_EXTERN_TYPES: &str = "extern-types";
-const SECTION_DROP_IMPORTS: &str = "drop-imports";
-const SECTION_MAPPINGS: &str = "mappings";
-const SECTION_CONSTS: &str = "consts";
-/// Tags that may follow a function's result, in the order they are written.
-const SUFFIX_MAPPING_LENGTH: &str = "mapping/length-from";
-const SUFFIX_ERRNO: &str = "errno/after-call";
-const SUFFIX_VARIADIC: &str = "variadic/from";
-const SUFFIX_LINK_NAME: &str = "link-name";
-/// The data model every descriptor declares.
-const DATA_MODEL: &str = "pointer64-little-endian";
-/// Tags of an optional text and of the two library link modes.
-const OPTION_SOME: &str = "some";
-const LINK_STATIC: &str = "static";
-const LINK_DYNAMIC: &str = "dynamic";
+use super::{
+    CANONICAL_ADDRESS, CANONICAL_BOOL, CANONICAL_BYTES, CANONICAL_CALLBACK_FUNCTION,
+    CANONICAL_CALLBACKS, CANONICAL_CONSTS, CANONICAL_CSTR_LIST, CANONICAL_CSTR_PARAM,
+    CANONICAL_CWSTR_PARAM, CANONICAL_DATA_MODEL, CANONICAL_DROP_IMPORTS, CANONICAL_DYNAMIC,
+    CANONICAL_ENDIAN_BIG, CANONICAL_ENDIAN_LITTLE, CANONICAL_ENDIAN_NATIVE, CANONICAL_ENUM,
+    CANONICAL_ERRNO, CANONICAL_EXTERN_HANDLE, CANONICAL_EXTERN_TYPES, CANONICAL_FLOAT,
+    CANONICAL_HANDLE, CANONICAL_INTEGER, CANONICAL_LINK_NAME, CANONICAL_MAPPING_LENGTH,
+    CANONICAL_MAPPINGS, CANONICAL_NONNULL_HANDLE, CANONICAL_NULLABLE_ADDRESS,
+    CANONICAL_NULLABLE_CSTR, CANONICAL_NULLABLE_CWSTR, CANONICAL_NULLABLE_HANDLE, CANONICAL_PINNED,
+    CANONICAL_POINTER, CANONICAL_RETAIN, CANONICAL_SIGNED, CANONICAL_SLICE, CANONICAL_SLICE_2,
+    CANONICAL_SOME, CANONICAL_STATIC, CANONICAL_STRUCT, CANONICAL_UNIT, CANONICAL_VALUE,
+    CANONICAL_VARIADIC, CANONICAL_WIRE_STRUCTS, CANONICAL_ZERO_PAD,
+};
+
 /// Bytes of a canonical `u16`, `u64` and `i128`-as-`u64` field.
 const U16_BYTES: usize = 2;
 const U64_BYTES: usize = 8;
@@ -98,7 +94,7 @@ impl<'a> Reader<'a> {
         }
     }
     fn optional(&mut self) -> Result<Option<String>, Error> {
-        if self.text()? == OPTION_SOME {
+        if self.text()? == CANONICAL_SOME {
             self.owned().map(Some)
         } else {
             Ok(None)
@@ -172,11 +168,11 @@ struct RawFunction {
 }
 
 fn access(r: &mut Reader) -> Result<Access, Error> {
-    match r.text()? {
-        "in" => Ok(Access::In),
-        "inout" => Ok(Access::Inout),
-        _ => Err(malformed("unknown access")),
-    }
+    let word = r.text()?;
+    [Access::In, Access::Inout]
+        .into_iter()
+        .find(|a| a.keyword() == word)
+        .ok_or_else(|| malformed("unknown access"))
 }
 
 fn nullable(r: &mut Reader) -> Result<bool, Error> {
@@ -197,37 +193,37 @@ fn pointee(r: &mut Reader) -> Result<RawPointee, Error> {
 
 fn value(r: &mut Reader) -> Result<RawValue, Error> {
     Ok(match r.text()? {
-        "unit" => RawValue::Unit,
+        CANONICAL_UNIT => RawValue::Unit,
         super::CANONICAL_SCALAR => RawValue::Scalar(scalar(r.text()?)?),
-        "float" => RawValue::Float(
+        CANONICAL_FLOAT => RawValue::Float(
             super::parser::float(r.text()?).ok_or_else(|| malformed("unknown float"))?,
         ),
-        "bool-u8" => RawValue::Bool,
-        "enum" => RawValue::Enum(r.owned()?),
-        tag @ ("address" | "nullable-address") => RawValue::Address {
-            nullable: tag == "nullable-address",
+        CANONICAL_BOOL => RawValue::Bool,
+        CANONICAL_ENUM => RawValue::Enum(r.owned()?),
+        tag @ (CANONICAL_ADDRESS | CANONICAL_NULLABLE_ADDRESS) => RawValue::Address {
+            nullable: tag == CANONICAL_NULLABLE_ADDRESS,
             pointee: scalar(r.text()?)?,
         },
-        tag @ ("handle" | "nullable-handle") => RawValue::Handle {
-            nullable: tag == "nullable-handle",
+        tag @ (CANONICAL_HANDLE | CANONICAL_NULLABLE_HANDLE) => RawValue::Handle {
+            nullable: tag == CANONICAL_NULLABLE_HANDLE,
             name: r.owned()?,
         },
-        "nonnull-handle" => RawValue::NonNullHandle(r.owned()?),
-        "nullable-cstr-copy" => RawValue::CStr,
-        "nullable-cwstr-copy" => RawValue::CWStr,
+        CANONICAL_NONNULL_HANDLE => RawValue::NonNullHandle(r.owned()?),
+        CANONICAL_NULLABLE_CSTR => RawValue::CStr,
+        CANONICAL_NULLABLE_CWSTR => RawValue::CWStr,
         _ => return Err(malformed("unknown value type")),
     })
 }
 
 fn parameter(r: &mut Reader) -> Result<RawParameter, Error> {
     Ok(match r.text()? {
-        "value" => RawParameter::Value(value(r)?),
-        "nocapture-slice" => RawParameter::Slice {
+        CANONICAL_VALUE => RawParameter::Value(value(r)?),
+        CANONICAL_SLICE => RawParameter::Slice {
             access: access(r)?,
             element: RawPointee::Scalar(scalar(r.text()?)?),
             nullable: false,
         },
-        "nocapture-slice/2" => {
+        CANONICAL_SLICE_2 => {
             let access = access(r)?;
             let nullable = nullable(r)?;
             RawParameter::Slice {
@@ -236,13 +232,12 @@ fn parameter(r: &mut Reader) -> Result<RawParameter, Error> {
                 nullable,
             }
         }
-        "nocapture-pointer" => {
-            let access = match r.text()? {
-                "in" => PointerAccess::In,
-                "out" => PointerAccess::Out,
-                "inout" => PointerAccess::Inout,
-                _ => return Err(malformed("unknown pointer access")),
-            };
+        CANONICAL_POINTER => {
+            let word = r.text()?;
+            let access = [PointerAccess::In, PointerAccess::Out, PointerAccess::Inout]
+                .into_iter()
+                .find(|a| a.keyword() == word)
+                .ok_or_else(|| malformed("unknown pointer access"))?;
             let nullable = nullable(r)?;
             RawParameter::Pointer {
                 pointee: pointee(r)?,
@@ -250,29 +245,28 @@ fn parameter(r: &mut Reader) -> Result<RawParameter, Error> {
                 nullable,
             }
         }
-        "extern-handle" => {
-            let access = match r.text()? {
-                "in" => HandleAccess::In,
-                "inout" => HandleAccess::Inout,
-                "sink" => HandleAccess::Sink,
-                _ => return Err(malformed("unknown handle access")),
-            };
+        CANONICAL_EXTERN_HANDLE => {
+            let word = r.text()?;
+            let access = [HandleAccess::In, HandleAccess::Inout, HandleAccess::Sink]
+                .into_iter()
+                .find(|a| a.keyword() == word)
+                .ok_or_else(|| malformed("unknown handle access"))?;
             RawParameter::Handle {
                 access,
                 name: r.owned()?,
             }
         }
-        "nocapture-cstr" => RawParameter::CStr,
-        "nocapture-cwstr" => RawParameter::CWStr,
-        "nocapture-cstr-list" => RawParameter::CStrList,
-        "callback-function" => {
-            let retain = r.text()? == "retain";
+        CANONICAL_CSTR_PARAM => RawParameter::CStr,
+        CANONICAL_CWSTR_PARAM => RawParameter::CWStr,
+        CANONICAL_CSTR_LIST => RawParameter::CStrList,
+        CANONICAL_CALLBACK_FUNCTION => {
+            let retain = r.text()? == CANONICAL_RETAIN;
             RawParameter::Function {
                 retain,
                 callback: r.owned()?,
             }
         }
-        "pinned-buffer" => {
+        CANONICAL_PINNED => {
             let access = access(r)?;
             RawParameter::Pinned {
                 access,
@@ -291,18 +285,18 @@ fn function(r: &mut Reader, indirect: bool) -> Result<RawFunction, Error> {
         parameters.push((name, parameter(r)?));
     }
     let result = value(r)?;
-    let mapping_length = if r.eat(SUFFIX_MAPPING_LENGTH)? {
+    let mapping_length = if r.eat(CANONICAL_MAPPING_LENGTH)? {
         Some(r.count()?)
     } else {
         None
     };
-    let errno = r.eat(SUFFIX_ERRNO)?;
-    let variadic = if r.eat(SUFFIX_VARIADIC)? {
+    let errno = r.eat(CANONICAL_ERRNO)?;
+    let variadic = if r.eat(CANONICAL_VARIADIC)? {
         Some(r.count()?)
     } else {
         None
     };
-    let link_name = if r.eat(SUFFIX_LINK_NAME)? {
+    let link_name = if r.eat(CANONICAL_LINK_NAME)? {
         Some(r.owned()?)
     } else {
         None
@@ -321,16 +315,16 @@ fn function(r: &mut Reader, indirect: bool) -> Result<RawFunction, Error> {
 
 fn wire_type(r: &mut Reader) -> Result<WireType, Error> {
     Ok(match r.text()? {
-        "integer" => {
-            let signed = r.text()? == "i";
+        CANONICAL_INTEGER => {
+            let signed = r.text()? == CANONICAL_SIGNED;
             let bytes: [u8; U16_BYTES] = r
                 .field()?
                 .try_into()
                 .map_err(|_| malformed("bad integer width"))?;
             let endian = match r.text()? {
-                "native" => Endian::Native,
-                "le" => Endian::Little,
-                "be" => Endian::Big,
+                CANONICAL_ENDIAN_NATIVE => Endian::Native,
+                CANONICAL_ENDIAN_LITTLE => Endian::Little,
+                CANONICAL_ENDIAN_BIG => Endian::Big,
                 _ => return Err(malformed("unknown endianness")),
             };
             WireType::Integer(Integer {
@@ -339,9 +333,9 @@ fn wire_type(r: &mut Reader) -> Result<WireType, Error> {
                 endian,
             })
         }
-        "bytes" => WireType::ByteArray(r.count()?),
-        "zero-pad" => WireType::ZeroPad(r.count()?),
-        "struct" => WireType::Struct(r.owned()?),
+        CANONICAL_BYTES => WireType::ByteArray(r.count()?),
+        CANONICAL_ZERO_PAD => WireType::ZeroPad(r.count()?),
+        CANONICAL_STRUCT => WireType::Struct(r.owned()?),
         _ => return Err(malformed("unknown wire field type")),
     })
 }
@@ -452,12 +446,12 @@ pub(super) fn library(bytes: &[u8]) -> Result<LibraryDescriptor, Error> {
         _ => return Err(malformed("unknown target")),
     };
     let convention: CallingConvention = target.convention();
-    if r.text()? != convention.name() || r.text()? != DATA_MODEL {
+    if r.text()? != convention.name() || r.text()? != CANONICAL_DATA_MODEL {
         return Err(malformed("target model mismatch"));
     }
     let mode = match r.text()? {
-        LINK_STATIC => LinkMode::Static,
-        LINK_DYNAMIC => LinkMode::Dynamic,
+        CANONICAL_STATIC => LinkMode::Static,
+        CANONICAL_DYNAMIC => LinkMode::Dynamic,
         _ => return Err(malformed("unknown link mode")),
     };
     let link_name = r.owned()?;
@@ -489,13 +483,13 @@ pub(super) fn library(bytes: &[u8]) -> Result<LibraryDescriptor, Error> {
     for _ in 0..r.count()? {
         raw_functions.push(function(&mut r, false)?);
     }
-    if r.eat(SECTION_CALLBACKS)? {
+    if r.eat(CANONICAL_CALLBACKS)? {
         for _ in 0..r.count()? {
             raw_functions.push(function(&mut r, true)?);
         }
     }
     let mut declarations = vec![];
-    if r.eat(SECTION_WIRE_STRUCTS)? {
+    if r.eat(CANONICAL_WIRE_STRUCTS)? {
         for _ in 0..r.count()? {
             let name = r.owned()?;
             // The size and alignment are recomputed by the layout compiler.
@@ -526,19 +520,19 @@ pub(super) fn library(bytes: &[u8]) -> Result<LibraryDescriptor, Error> {
     // Plain extern types come as written; each callback type is spelled by its
     // call, so its extern type is made from the callback's name.
     let mut plain: Vec<(String, Linearity)> = vec![];
-    if r.eat(SECTION_EXTERN_TYPES)? {
+    if r.eat(CANONICAL_EXTERN_TYPES)? {
         for _ in 0..r.count()? {
             let name = r.owned()?;
-            let linearity = match r.text()? {
-                "affine" => Linearity::Affine,
-                "linear" => Linearity::Linear,
-                _ => return Err(malformed("unknown linearity")),
-            };
+            let word = r.text()?;
+            let linearity = [Linearity::Affine, Linearity::Linear]
+                .into_iter()
+                .find(|l| l.keyword() == word)
+                .ok_or_else(|| malformed("unknown linearity"))?;
             plain.push((name, linearity));
         }
     }
     let mut drops: Vec<Option<String>> = vec![None; plain.len()];
-    if r.eat(SECTION_DROP_IMPORTS)? {
+    if r.eat(CANONICAL_DROP_IMPORTS)? {
         for slot in &mut drops {
             let symbol = r.owned()?;
             *slot = (!symbol.is_empty()).then_some(symbol);
@@ -563,7 +557,7 @@ pub(super) fn library(bytes: &[u8]) -> Result<LibraryDescriptor, Error> {
         });
     }
     extern_types.sort_by(|a, b| a.name.cmp(&b.name));
-    if r.eat(SECTION_MAPPINGS)? {
+    if r.eat(CANONICAL_MAPPINGS)? {
         for t in &mut extern_types {
             let element = r.text()?;
             t.mapping = if element.is_empty() {
@@ -574,7 +568,7 @@ pub(super) fn library(bytes: &[u8]) -> Result<LibraryDescriptor, Error> {
         }
     }
     let mut consts = vec![];
-    if r.eat(SECTION_CONSTS)? {
+    if r.eat(CANONICAL_CONSTS)? {
         for _ in 0..r.count()? {
             let name = r.owned()?;
             let scalar = scalar(r.text()?)?;
@@ -634,13 +628,16 @@ pub(super) fn library(bytes: &[u8]) -> Result<LibraryDescriptor, Error> {
     })
 }
 
+/// The `.vsys` libraries the differentials run on: the crate's own corpus
+/// (`tests/vsys-corpus`, always present), plus every library in the repository
+/// when the whole checkout is visible.
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::sys::{Limits, parse};
+mod corpus {
+    use super::Target;
     use std::path::{Path, PathBuf};
 
-    const MIN_LIBRARIES_FOUND: usize = 100;
+    /// Libraries the crate's corpus must hold.
+    pub(super) const MIN_CORPUS: usize = 50;
     const TARGETS: [Target; 5] = [
         Target::LinuxX86_64,
         Target::LinuxAarch64,
@@ -648,17 +645,26 @@ mod tests {
         Target::WindowsX86_64,
         Target::LinuxRiscv64,
     ];
+    /// Directories a search never enters.
+    const SKIPPED: [&str; 3] = ["target", ".git", "node_modules"];
+    const CORPUS_DIR: &str = "tests/vsys-corpus";
+    /// The repository root, two levels above the crate.
+    const REPOSITORY: &str = "../..";
+    const REPOSITORY_MARKER: &str = "packages";
 
-    fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
+    fn find(dir: &Path, found: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name();
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
             if path.is_dir() {
-                if name != "target" && name != ".git" && name != "node_modules" {
-                    sources(&path, found);
+                let skipped = path
+                    .file_name()
+                    .is_some_and(|n| SKIPPED.iter().any(|s| n == *s));
+                if !skipped {
+                    find(&path, found);
                 }
             } else if path.extension().is_some_and(|e| e == "vsys") {
                 found.push(path);
@@ -666,46 +672,85 @@ mod tests {
         }
     }
 
-    /// Every `.vsys` library in the repository decodes back to exactly the
+    /// Every library of the corpus, as `(name, source)` with each package
+    /// template's target left open (`@TARGET@`, `@ABI@`).
+    pub(super) fn templates() -> (usize, Vec<(String, String)>) {
+        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut own = vec![];
+        find(&crate_dir.join(CORPUS_DIR), &mut own);
+        let mut all = own.clone();
+        let repository = crate_dir.join(REPOSITORY);
+        if repository.join(REPOSITORY_MARKER).is_dir() {
+            find(&repository, &mut all);
+            // The crate's own copies are already in `all` by path: no repeats.
+            all.dedup();
+        }
+        let libraries = all
+            .iter()
+            .map(|path| {
+                (
+                    path.display().to_string(),
+                    std::fs::read_to_string(path).expect("a readable library"),
+                )
+            })
+            .collect();
+        (own.len(), libraries)
+    }
+
+    /// Each template written out for every target.
+    pub(super) fn libraries() -> (usize, Vec<(String, String)>) {
+        let (own, templates) = templates();
+        let mut out = vec![];
+        for (name, source) in templates {
+            for target in TARGETS {
+                out.push((
+                    name.clone(),
+                    source
+                        .replace("@TARGET@", target.triple())
+                        .replace("@ABI@", target.convention().name()),
+                ));
+            }
+        }
+        (own, out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::corpus::{MIN_CORPUS, libraries};
+    use super::*;
+    use crate::sys::{Limits, parse};
+
+    /// Every `.vsys` library of the corpus decodes back to exactly the
     /// descriptor the Rust parser built from it.
     #[test]
     fn canonical_bytes_decode_to_the_parsed_descriptor() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let mut found = vec![];
-        sources(&root, &mut found);
+        let (own, libraries) = libraries();
         assert!(
-            found.len() > MIN_LIBRARIES_FOUND,
-            "found {} libraries",
-            found.len()
+            own >= MIN_CORPUS,
+            "the crate's corpus holds {own} libraries"
         );
         let (mut decoded, mut differences) = (0u64, 0u64);
-        for path in found {
-            let source = std::fs::read_to_string(&path).unwrap();
-            // Package templates leave the target open: try each target.
-            for target in TARGETS {
-                let text = source
-                    .replace("@TARGET@", target.triple())
-                    .replace("@ABI@", target.convention().name());
-                let Ok(reference) = parse(&text, Limits::default()) else {
-                    continue;
-                };
-                decoded += 1;
-                match library(reference.canonical_bytes()) {
-                    Ok(ours) if ours == reference => {}
-                    Ok(_) => {
-                        differences += 1;
-                        eprintln!("{}: decoded descriptor differs", path.display());
-                    }
-                    Err(error) => {
-                        differences += 1;
-                        eprintln!("{}: {error}", path.display());
-                    }
+        for (name, text) in libraries {
+            let Ok(reference) = parse(&text, Limits::default()) else {
+                continue;
+            };
+            decoded += 1;
+            match library(reference.canonical_bytes()) {
+                Ok(ours) if ours == reference => {}
+                Ok(_) => {
+                    differences += 1;
+                    eprintln!("{name}: decoded descriptor differs");
+                }
+                Err(error) => {
+                    differences += 1;
+                    eprintln!("{name}: {error}");
                 }
             }
         }
         println!("decode differential differences={differences} cases={decoded}");
         assert_eq!(differences, 0);
-        assert!(decoded > MIN_LIBRARIES_FOUND as u64);
+        assert!(decoded >= MIN_CORPUS as u64);
     }
 }
 
@@ -713,45 +758,19 @@ mod tests {
 /// libraries accepted and each decoding to the same descriptor.
 #[cfg(all(test, vesper_port))]
 mod port_differential {
+    use super::corpus::{MIN_CORPUS, libraries};
     use super::*;
     use crate::port;
     use crate::sys::{Limits, parse};
-    use std::path::{Path, PathBuf};
-
-    const TARGETS: [Target; 5] = [
-        Target::LinuxX86_64,
-        Target::LinuxAarch64,
-        Target::DarwinAarch64,
-        Target::WindowsX86_64,
-        Target::LinuxRiscv64,
-    ];
-
-    fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name();
-            if path.is_dir() {
-                if name != "target" && name != ".git" && name != "node_modules" {
-                    sources(&path, found);
-                }
-            } else if path.extension().is_some_and(|e| e == "vsys") {
-                found.push(path);
-            }
-        }
-    }
 
     const LCG_MULTIPLIER: u64 = 6364136223846793005;
     const LCG_INCREMENT: u64 = 1442695040888963407;
     const LCG_SHIFT: u32 = 33;
     const SEED: u64 = 0x5eed;
-    /// Damaged libraries tried on top of the repository's own.
+    /// Damaged libraries tried on top of the corpus.
     const MUTATION_ROUNDS: u32 = 4000;
-    /// Kinds of damage `mutate` applies.
+    /// Kinds of damage `damage` applies.
     const DAMAGE_KINDS: usize = 4;
-    const MIN_LIBRARIES: usize = 100;
     /// Tokens spliced into a library to break it.
     const JUNK: [&str; 10] = [";", ",", "(", ")", "{", "}", "[", "]", "in ", "ForeignVal"];
 
@@ -766,6 +785,24 @@ mod port_differential {
         }
         fn below(&mut self, n: usize) -> usize {
             (self.next() % n as u64) as usize
+        }
+    }
+
+    /// A damaged copy of `text`: cut short, a character deleted or doubled,
+    /// or a stray token spliced in. Every cut falls on a character boundary.
+    fn damage(text: &str, rng: &mut Rng) -> String {
+        let at = text.floor_char_boundary(rng.below(text.len()));
+        let after = at + text[at..].chars().next().map_or(0, char::len_utf8);
+        match rng.below(DAMAGE_KINDS) {
+            0 => text[..at].to_string(),
+            1 => format!("{}{}", &text[..at], &text[after..]),
+            2 => format!("{}{}{}", &text[..at], &text[at..after], &text[at..]),
+            _ => format!(
+                "{}{}{}",
+                &text[..at],
+                JUNK[rng.below(JUNK.len())],
+                &text[at..]
+            ),
         }
     }
 
@@ -803,61 +840,28 @@ mod port_differential {
 
     #[test]
     fn the_vesper_parser_matches_the_rust_parser() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let mut found = vec![];
-        sources(&root, &mut found);
-        let mut originals = vec![];
-        for path in &found {
-            let source = std::fs::read_to_string(path).unwrap();
-            for target in TARGETS {
-                originals.push((
-                    path.display().to_string(),
-                    source
-                        .replace("@TARGET@", target.triple())
-                        .replace("@ABI@", target.convention().name()),
-                ));
-            }
-        }
+        let (own, originals) = libraries();
+        assert!(
+            own >= MIN_CORPUS,
+            "the crate's corpus holds {own} libraries"
+        );
         let (mut cases, mut accepted, mut differences) = (0u64, 0u64, 0u64);
         for (name, text) in &originals {
             cases += 1;
             accepted += u64::from(compare(text, &mut differences, name));
         }
-        // Damaged libraries: truncations, deleted and doubled bytes.
         let mut rng = Rng(SEED);
         let valid: Vec<&String> = originals
             .iter()
             .filter(|(_, t)| parse(t, Limits::default()).is_ok())
             .map(|(_, t)| t)
             .collect();
-        assert!(
-            valid.len() > MIN_LIBRARIES,
-            "{} valid libraries",
-            valid.len()
-        );
+        assert!(valid.len() >= MIN_CORPUS, "{} valid libraries", valid.len());
         for round in 0..MUTATION_ROUNDS {
-            let text = valid[rng.below(valid.len())];
-            let at = rng.below(text.len());
-            let damaged = match rng.below(DAMAGE_KINDS) {
-                0 => text[..text.floor_char_boundary(at)].to_string(),
-                1 => format!("{}{}", &text[..at], &text[at + 1..]),
-                2 => format!("{}{}{}", &text[..at], &text[at..=at], &text[at..]),
-                _ => format!(
-                    "{}{}{}",
-                    &text[..at],
-                    JUNK[rng.below(JUNK.len())],
-                    &text[at..]
-                ),
-            };
-            if !damaged.is_char_boundary(0) {
-                continue;
-            }
+            let damaged = damage(valid[rng.below(valid.len())], &mut rng);
             cases += 1;
-            accepted += u64::from(compare(
-                &damaged,
-                &mut differences,
-                &format!("mutation {round}"),
-            ));
+            let report = format!("mutation {round}");
+            accepted += u64::from(compare(&damaged, &mut differences, &report));
         }
         println!("flip-gate differential differences={differences} cases={cases}");
         println!("accepted {accepted}");
