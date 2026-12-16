@@ -240,3 +240,58 @@ fn main() -> u64 {
         "E0313",
     );
 }
+
+/// The scrutinee is free again once the match ends: a second `match inout`
+/// of the same place sees the first one's writes.
+#[test]
+fn the_place_is_free_after_the_match() {
+    runs(
+        r#"enum E { Lit(u64), Pair(u64, u64) }
+fn go(inout e: E) -> u64 {
+    let r = match inout e {
+        E::Lit(v) => { v = wrapping_add(v, 1); v },
+        E::Pair(a, b) => { a = 9; a }
+    };
+    match inout e {
+        E::Lit(v) => { v = wrapping_add(v, 10); wrapping_add(r, v) },
+        E::Pair(a, b) => a
+    }
+}
+fn main() -> u64 {
+    let mut e = E::Lit(1);
+    let r = go(inout e);
+    match e { E::Lit(v) => wrapping_add(r, v), E::Pair(a, b) => a }
+}
+"#,
+        26,
+    );
+}
+
+/// A guard, or a scrutinee that is not a place, is not lowered: the arms
+/// would bind copies.
+#[test]
+fn guards_and_temporaries_are_declined() {
+    for source in [
+        r#"enum E { Lit(u64), Pair(u64, u64) }
+fn go(inout e: E) -> u64 {
+    match inout e {
+        E::Lit(v) if v > 0 => { v = 5; v },
+        E::Lit(v) => v,
+        E::Pair(a, b) => a
+    }
+}
+fn main() -> u64 { let mut e = E::Lit(1); go(inout e) }
+"#,
+        r#"enum E { Lit(u64), Pair(u64, u64) }
+fn main() -> u64 { match inout E::Lit(1) { E::Lit(v) => { v = 2; v }, E::Pair(a, b) => a } }
+"#,
+    ] {
+        let temp = Temp::new(source);
+        let out = support::vesper()
+            .arg("check")
+            .arg(temp.source())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "the checker accepted:\n{source}");
+    }
+}
