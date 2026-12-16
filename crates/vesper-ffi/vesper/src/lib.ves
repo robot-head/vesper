@@ -445,6 +445,10 @@ const LAYOUT_ROOT_START: u64 = 1;
 const LAYOUT_ROOT_LEN: u64 = 2;
 const LAYOUT_FIRST_DECL: u64 = 3;
 const LAYOUT_DECL_HEADER_WORDS: u64 = 3;
+// Word offsets inside a declaration header: name start, name length, field count.
+const LAYOUT_DECL_NAME_START: u64 = 0;
+const LAYOUT_DECL_NAME_LEN: u64 = 1;
+const LAYOUT_DECL_FIELD_COUNT: u64 = 2;
 const LAYOUT_FIELD_WORDS: u64 = 6;
 const FIELD_NAME_START: u64 = 0;
 const FIELD_NAME_LEN: u64 = 1;
@@ -507,40 +511,28 @@ const LAYOUT_HEADER_NAME_LEN: u64 = 1;
 const LAYOUT_HEADER_SIZE: u64 = 2;
 const LAYOUT_HEADER_ALIGN: u64 = 3;
 
-fn same_range(in names: Slice[u8], a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
-    if a_len != b_len {
-        return false;
-    }
-    for i in 0..a_len {
-        if byte_at(in names, a_start +% i) != byte_at(in names, b_start +% i) {
-            return false;
-        }
-    }
-    true
-}
-
 // The start of each declaration in `meta`.
 fn decl_starts(in meta: Slice[u64]) -> ChunkSeq[u64] {
     let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut at = LAYOUT_FIRST_DECL;
     for _ in 0..u64_at(in meta, LAYOUT_DECL_COUNT) {
         starts.push(at);
-        let fields = u64_at(in meta, at +% 2);
+        let fields = decl_fields(in meta, at);
         at = at +% LAYOUT_DECL_HEADER_WORDS +% fields *% LAYOUT_FIELD_WORDS;
     }
     starts
 }
 
 fn decl_name_start(in meta: Slice[u64], at: u64) -> u64 {
-    u64_at(in meta, at)
+    u64_at(in meta, at +% LAYOUT_DECL_NAME_START)
 }
 
 fn decl_name_len(in meta: Slice[u64], at: u64) -> u64 {
-    u64_at(in meta, at +% 1)
+    u64_at(in meta, at +% LAYOUT_DECL_NAME_LEN)
 }
 
 fn decl_fields(in meta: Slice[u64], at: u64) -> u64 {
-    u64_at(in meta, at +% 2)
+    u64_at(in meta, at +% LAYOUT_DECL_FIELD_COUNT)
 }
 
 // The table index of field `f` of the declaration at `at`.
@@ -548,24 +540,173 @@ fn field_at(at: u64, f: u64) -> u64 {
     at +% LAYOUT_DECL_HEADER_WORDS +% f *% LAYOUT_FIELD_WORDS
 }
 
-// A declaration by name, or NO_DECL.
+// Names are ordered and searched through an index sorted by name, as the Rust
+// reference uses a BTreeMap/BTreeSet, so large registries stay O(n log n).
+const RANGE_WORDS: u64 = 2;
+const RANGE_START: u64 = 0;
+const RANGE_LEN: u64 = 1;
+const ORD_LESS: u64 = 0;
+const ORD_EQUAL: u64 = 1;
+const ORD_GREATER: u64 = 2;
+const HALVES: u64 = 2;
+
+fn compare_ranges(
+    in names: Slice[u8],
+    a_start: u64,
+    a_len: u64,
+    b_start: u64,
+    b_len: u64
+) -> u64 {
+    let shared = if a_len < b_len { a_len } else { b_len };
+    for i in 0..shared {
+        let x = byte_at(in names, a_start +% i);
+        let y = byte_at(in names, b_start +% i);
+        if x < y {
+            return ORD_LESS;
+        }
+        if x > y {
+            return ORD_GREATER;
+        }
+    }
+    if a_len < b_len {
+        ORD_LESS
+    } else if a_len > b_len {
+        ORD_GREATER
+    } else {
+        ORD_EQUAL
+    }
+}
+
+// Compares item `a` with item `b` of a `[start, len]` range table.
+fn compare_items(in names: Slice[u8], in ranges: Slice[u64], a: u64, b: u64) -> u64 {
+    compare_ranges(
+        in names,
+        u64_at(in ranges, a *% RANGE_WORDS +% RANGE_START),
+        u64_at(in ranges, a *% RANGE_WORDS +% RANGE_LEN),
+        u64_at(in ranges, b *% RANGE_WORDS +% RANGE_START),
+        u64_at(in ranges, b *% RANGE_WORDS +% RANGE_LEN),
+    )
+}
+
+fn smaller(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+// Item indices ordered by name, equal names in index order (a stable merge sort).
+fn sort_items(in names: Slice[u8], in ranges: Slice[u64], count: u64) -> ChunkSeq[u64] {
+    let mut cur: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..count {
+        cur.push(i);
+    }
+    let mut width: u64 = 1;
+    loop {
+        if width >= count {
+            break;
+        }
+        let mut next: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut lo: u64 = 0;
+        loop {
+            if lo >= count {
+                break;
+            }
+            let mid = smaller(lo +% width, count);
+            let hi = smaller(mid +% width, count);
+            let mut i = lo;
+            let mut j = mid;
+            loop {
+                if i >= mid && j >= hi {
+                    break;
+                }
+                let left = u64_at(in cur.as_slice(), i);
+                let right = u64_at(in cur.as_slice(), j);
+                let take_left = if j >= hi {
+                    true
+                } else if i >= mid {
+                    false
+                } else {
+                    compare_items(in names, in ranges, left, right) != ORD_GREATER
+                };
+                if take_left {
+                    next.push(left);
+                    i = i +% 1;
+                } else {
+                    next.push(right);
+                    j = j +% 1;
+                }
+            }
+            lo = hi;
+        }
+        cur = next;
+        width = width *% HALVES;
+    }
+    cur
+}
+
+// The smallest item index whose name an earlier item already has, or NO_DECL.
+fn first_duplicate(in names: Slice[u8], in ranges: Slice[u64], in order: Slice[u64]) -> u64 {
+    let mut first = NO_DECL;
+    for k in 1..order.len() {
+        let before = u64_at(in order, k -% 1);
+        let item = u64_at(in order, k);
+        if compare_items(in names, in ranges, before, item) == ORD_EQUAL {
+            first = smaller(first, item);
+        }
+    }
+    first
+}
+
+// The `[start, len]` table of every declaration name, in declaration order.
+fn decl_ranges(in meta: Slice[u64], in starts: Slice[u64]) -> ChunkSeq[u64] {
+    let mut ranges: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for d in 0..starts.len() {
+        let at = u64_at(in starts, d);
+        ranges.push(decl_name_start(in meta, at));
+        ranges.push(decl_name_len(in meta, at));
+    }
+    ranges
+}
+
+// The `[start, len]` table of the field names of the declaration at `at`.
+fn field_ranges(in meta: Slice[u64], at: u64) -> ChunkSeq[u64] {
+    let mut ranges: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for f in 0..decl_fields(in meta, at) {
+        let base = field_at(at, f);
+        ranges.push(u64_at(in meta, base +% FIELD_NAME_START));
+        ranges.push(u64_at(in meta, base +% FIELD_NAME_LEN));
+    }
+    ranges
+}
+
+// A declaration by name (binary search over `order`), or NO_DECL.
 fn find_decl(
     in names: Slice[u8],
-    in meta: Slice[u64],
-    in starts: Slice[u64],
+    in ranges: Slice[u64],
+    in order: Slice[u64],
     start: u64,
     len: u64
 ) -> u64 {
-    for d in 0..starts.len() {
-        let at = u64_at(in starts, d);
-        if same_range(
+    let mut lo: u64 = 0;
+    let mut hi: u64 = order.len();
+    loop {
+        if lo >= hi {
+            break;
+        }
+        let mid = lo +% (hi -% lo) / HALVES;
+        let item = u64_at(in order, mid);
+        let got = compare_ranges(
             in names,
-            decl_name_start(in meta, at),
-            decl_name_len(in meta, at),
             start,
             len,
-        ) {
-            return d;
+            u64_at(in ranges, item *% RANGE_WORDS +% RANGE_START),
+            u64_at(in ranges, item *% RANGE_WORDS +% RANGE_LEN),
+        );
+        if got == ORD_EQUAL {
+            return item;
+        }
+        if got == ORD_LESS {
+            hi = mid;
+        } else {
+            lo = mid +% 1;
         }
     }
     NO_DECL
@@ -603,6 +744,9 @@ fn fail(
 // `Registry::new`'s checks: `[LAYOUT_OK]`, or the first empty or duplicate name.
 pub fn ffi_registry_check(in names: Slice[u8], in meta: Slice[u64]) -> ChunkSeq[u64] {
     let starts = decl_starts(in meta);
+    let ranges = decl_ranges(in meta, in starts.as_slice());
+    let order = sort_items(in names, in ranges.as_slice(), starts.len());
+    let duplicate = first_duplicate(in names, in ranges.as_slice(), in order.as_slice());
     let mut err: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for d in 0..starts.len() {
         let at = u64_at(in starts.as_slice(), d);
@@ -612,29 +756,20 @@ pub fn ffi_registry_check(in names: Slice[u8], in meta: Slice[u64]) -> ChunkSeq[
             let _ = fail(inout err, ERR_EMPTY_NAME, start, len, false, 0, 0, 0, 0, 0);
             return err;
         }
-        for e in 0..d {
-            let before = u64_at(in starts.as_slice(), e);
-            if same_range(
-                in names,
-                decl_name_start(in meta, before),
-                decl_name_len(in meta, before),
+        if d == duplicate {
+            let _ = fail(
+                inout err,
+                ERR_DUPLICATE_DECLARATION,
                 start,
                 len,
-            ) {
-                let _ = fail(
-                    inout err,
-                    ERR_DUPLICATE_DECLARATION,
-                    start,
-                    len,
-                    false,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                );
-                return err;
-            }
+                false,
+                0,
+                0,
+                0,
+                0,
+                0,
+            );
+            return err;
         }
     }
     let mut ok: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -676,6 +811,8 @@ fn visit(
     in names: Slice[u8],
     in meta: Slice[u64],
     in starts: Slice[u64],
+    in ranges: Slice[u64],
+    in order: Slice[u64],
     rec_start: u64,
     rec_len: u64,
     inout visiting: ChunkSeq[u64],
@@ -683,7 +820,7 @@ fn visit(
     inout dst: ChunkSeq[u64],
     inout err: ChunkSeq[u64]
 ) -> bool {
-    let d = find_decl(in names, in meta, in starts, rec_start, rec_len);
+    let d = find_decl(in names, in ranges, in order, rec_start, rec_len);
     if d != NO_DECL {
         for i in 0..visiting.len() {
             if u64_at(in visiting.as_slice(), i) == d {
@@ -732,6 +869,13 @@ fn visit(
     let mut alignment: u64 = 1;
     let name_start = decl_name_start(in meta, at);
     let name_len = decl_name_len(in meta, at);
+    let field_names = field_ranges(in meta, at);
+    let field_order = sort_items(in names, in field_names.as_slice(), field_count);
+    let duplicate_field = first_duplicate(
+        in names,
+        in field_names.as_slice(),
+        in field_order.as_slice(),
+    );
     for f in 0..field_count {
         let base = field_at(at, f);
         let f_start = u64_at(in meta, base +% FIELD_NAME_START);
@@ -765,28 +909,19 @@ fn visit(
                 0,
             );
         }
-        for e in 0..f {
-            let before = field_at(at, e);
-            if same_range(
-                in names,
-                u64_at(in meta, before +% FIELD_NAME_START),
-                u64_at(in meta, before +% FIELD_NAME_LEN),
+        if f == duplicate_field {
+            return fail(
+                inout err,
+                ERR_DUPLICATE_FIELD,
+                name_start,
+                name_len,
+                true,
                 f_start,
-                f_len
-            ) {
-                return fail(
-                    inout err,
-                    ERR_DUPLICATE_FIELD,
-                    name_start,
-                    name_len,
-                    true,
-                    f_start,
-                    f_len,
-                    0,
-                    0,
-                    0,
-                );
-            }
+                f_len,
+                0,
+                0,
+                0,
+            );
         }
         let tag = u64_at(in meta, base +% FIELD_TAG);
         let p0 = u64_at(in meta, base +% FIELD_P0);
@@ -831,6 +966,8 @@ fn visit(
                 in names,
                 in meta,
                 in starts,
+                in ranges,
+                in order,
                 p0,
                 p1,
                 inout visiting,
@@ -970,6 +1107,8 @@ fn set_word(inout words: ChunkSeq[u64], at: u64, value: u64) {
 /// (start, length) pairs...]`.
 pub fn ffi_compile_layout(in names: Slice[u8], in meta: Slice[u64]) -> ChunkSeq[u64] {
     let starts = decl_starts(in meta);
+    let ranges = decl_ranges(in meta, in starts.as_slice());
+    let order = sort_items(in names, in ranges.as_slice(), starts.len());
     let mut visiting: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut budget = LAYOUT_FIELD_BUDGET;
     let mut layout: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -978,6 +1117,8 @@ pub fn ffi_compile_layout(in names: Slice[u8], in meta: Slice[u64]) -> ChunkSeq[
         in names,
         in meta,
         in starts.as_slice(),
+        in ranges.as_slice(),
+        in order.as_slice(),
         u64_at(in meta, LAYOUT_ROOT_START),
         u64_at(in meta, LAYOUT_ROOT_LEN),
         inout visiting,
