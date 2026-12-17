@@ -292,6 +292,76 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_refuses_str_arguments_to_string_parameters() {
+    with_large_stack(|| {
+        let dir = fresh("str-in-string");
+        let compiler = shared_stage_a();
+        // `at_lower` and its helpers have the shape of vesper-front's token
+        // helpers, which a `Str` constant once reached and trapped in.
+        let helpers = r#"
+copy struct P { base: u64 }
+fn same(in src: Slice[u8], in w: Slice[u8]) -> bool {
+    if src.len() != w.len() { return false; }
+    for i in 0..w.len() { if src[i] != w[i] { return false; } }
+    true
+}
+fn tok_is(in p: P, i: u64, in w: String) -> bool {
+    let src = "xtrusted".as_bytes();
+    same(in src[wrapping_add(p.base, i)..src.len()], in w.as_bytes())
+}
+fn at_text(in p: P, n: u64, in w: String) -> bool { tok_is(in p, n, in w) }
+fn at_lower(in p: P, n: u64, in w: String) -> bool { n == 1 && at_text(in p, n, in w) }
+"#;
+        let call = |word: &str| {
+            format!(
+                "pub fn main() -> u64 {{ let p = P {{ base: 0 }}; if at_lower(in p, 1, in {word}) {{ 42 }} else {{ 1 }} }}\n"
+            )
+        };
+        for (label, prefix, word) in [
+            ("literal", "", "\"trusted\""),
+            (
+                "string-result",
+                "fn word() -> String { \"trusted\" }\n",
+                "word()",
+            ),
+        ] {
+            let source = format!("{prefix}{helpers}{}", call(word));
+            let component = build(&compiler, &dir, label, &source).unwrap();
+            assert_eq!(
+                support::run(&component, &support::Ctx::default()).unwrap(),
+                42,
+                "{label}"
+            );
+        }
+        for (label, prefix, word) in [
+            (
+                "str-constant",
+                "pub const WORD: Str = \"trusted\";\n",
+                "WORD",
+            ),
+            ("str-result", "fn word() -> Str { \"trusted\" }\n", "word()"),
+            ("text-view", "", "\"xtrusted\"[1..8]"),
+        ] {
+            let source = format!("{prefix}{helpers}{}", call(word));
+            let error = build(&compiler, &dir, label, &source).unwrap_err();
+            assert!(
+                error.contains("E0200 a Str cannot be passed where a String is expected"),
+                "{label}: {error}"
+            );
+        }
+        let forwarded = format!(
+            "{helpers}fn view(in w: Str) -> bool {{ at_lower(in P {{ base: 0 }}, 1, in w) }}\n\
+             pub fn main() -> u64 {{ if view(in \"trusted\") {{ 42 }} else {{ 1 }} }}\n"
+        );
+        let error = build(&compiler, &dir, "str-parameter", &forwarded).unwrap_err();
+        assert!(
+            error.contains("E0200 a Str cannot be passed where a String is expected"),
+            "str-parameter: {error}"
+        );
+    });
+}
+
+#[test]
 fn stage2_wasm_resolves_scoped_models_and_derives() {
     with_large_stack(|| {
         let dir = fresh("wasm-trait-evidence");
@@ -3384,6 +3454,7 @@ fn stage2_preserves_region_runtime_across_reclamation_and_copy_reads() {
             "repeated",
             "balanced",
             "identity",
+            "subslice",
         ] {
             let component = build(&compiler, &dir, name, &source(name)).unwrap();
             assert_eq!(
@@ -3456,7 +3527,7 @@ fn stage2_preserves_region_runtime_across_reclamation_and_copy_reads() {
                 "region-scalar-reclamation",
                 r#"
 fn shared() -> u64 {
-    region r(40) {
+    region r(48) {
         let a = r.slots(20u64, 0u64);
         r.get(a)
     }
@@ -3464,7 +3535,7 @@ fn shared() -> u64 {
 
 fn main() -> u64 {
     let subtotal = shared();
-    region r(40) {
+    region r(48) {
         let b = r.slice(22u64, 0u64);
         subtotal +% r.get(b)
     }
