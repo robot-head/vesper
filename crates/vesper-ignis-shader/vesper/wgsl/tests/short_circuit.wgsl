@@ -16,7 +16,7 @@ fn digits(a: u32, b: u32, c: u32, d: u32) -> u32 {
 
 @compute @workgroup_size(1)
 fn short_circuit() {
-    let yes = counts[0u] == 0u;
+    let yes: bool = counts[0u] == 0u;
     let no = counts[0u] != 0u;
     let skipped = no && (tick(0u) != 0u);
     let taken = yes || (tick(1u) != 0u);
@@ -26,7 +26,30 @@ fn short_circuit() {
     if taken && (skipped || (tick(2u) != 0u)) {
         counts[3u] += 1u;
     }
+    var round = 0u;
+    loop {
+        let next = round + 1u;
+        if round == 1u {
+            continue;
+        }
+        let increment = next;
+        loop {
+            counts[3u] += increment;
+            break;
+        }
+        continuing {
+            round = next;
+            break if round >= 3u && (tick(3u) != 0u);
+        }
+    }
     for (var i = 0u; i < 2u && (tick(4u) != 0u); i++) {
-        counts[5u] += 1u;
+        var each: u32;
+        var pair: vec2<u32>;
+        var flag: bool;
+        var one: u32 = 1u;
+        each += one;
+        if !flag {
+            counts[5u] += each + pair.x;
+        }
     }
 }

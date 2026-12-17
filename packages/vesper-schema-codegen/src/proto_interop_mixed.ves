@@ -61,15 +61,15 @@ fn matches_wire(item: Field, wire: u64) -> bool {
         return false;
     }
     match item.kind {
-        Kind::Scalar(_) => true,
-        Kind::Text | Kind::Bytes => false,
+        Kind::ProtoScalar(_) => true,
+        Kind::ProtoText | Kind::Bytes => false,
     }
 }
 
 fn expected_wire(kind: Kind) -> u64 {
     match kind {
-        Kind::Scalar(value) => wire_type(value),
-        Kind::Text | Kind::Bytes => LENGTH_WIRE_TYPE,
+        Kind::ProtoScalar(value) => wire_type(value),
+        Kind::ProtoText | Kind::Bytes => LENGTH_WIRE_TYPE,
     }
 }
 
@@ -95,13 +95,13 @@ fn field_slot(in schema: Slice[Field], number: u64) -> Option[u64] {
     let mut low: u64 = 0;
     let mut high = schema.len();
     while low < high {
-        let mid = wrapping_add(low, wrapping_sub(high, low) / BISECTION_DIVISOR);
+        let mid = low +% ((high -% low) / BISECTION_DIVISOR);
         let item = match schema.try_get(mid) {
             Option::Some(value) => value,
             Option::None => return Option::None,
         };
         if item.number < number {
-            low = wrapping_add(mid, 1);
+            low = mid +% 1;
         } else if item.number > number {
             high = mid;
         } else {
@@ -132,7 +132,7 @@ fn read_value(
         Option::None => return Option::None,
     };
     match kind {
-        Kind::Scalar(scalar) => {
+        Kind::ProtoScalar(scalar) => {
             let decoded = if field.wire_type == VARINT_WIRE_TYPE {
                 read_varint(in bytes, key.next)
             } else {
@@ -153,15 +153,15 @@ fn read_value(
                 is_bytes: false,
             })
         },
-        Kind::Text | Kind::Bytes => {
+        Kind::ProtoText | Kind::Bytes => {
             let length = match read_varint(in bytes, key.next) {
                 Option::Some(value) => value,
                 Option::None => return Option::None,
             };
             if length.next > field.end
                 || length.value > max_value_bytes
-                || length.value != wrapping_sub(field.end, length.next)
-                || (kind == Kind::Text && !valid_utf8(in bytes[length.next..field.end]))
+                || length.value != (field.end -% length.next)
+                || (kind == Kind::ProtoText && !valid_utf8(in bytes[length.next..field.end]))
             {
                 return Option::None;
             }
@@ -223,7 +223,7 @@ fn append_packed(
             Option::None => return false,
         };
         values.push(Value {
-            number: number,
+            number,
             scalar: scalar_bits(kind, item.value),
             start: 0,
             end: 0,
@@ -277,7 +277,7 @@ fn decode_fields(
                         Option::None => return Option::None,
                     };
                     match item.kind {
-                        Kind::Scalar(kind) => {
+                        Kind::ProtoScalar(kind) => {
                             if !append_packed(
                                 inout repeated,
                                 in bytes[range.start..range.end],
@@ -311,17 +311,15 @@ fn decode_fields(
                 }
             },
             Option::None => {
-                if wrapping_sub(field.end, field.start)
-                    > wrapping_sub(limits.max_unknown_bytes, unknown.len())
-                {
+                if (field.end -% field.start) > (limits.max_unknown_bytes -% unknown.len()) {
                     return Option::None;
                 }
                 unknown.extend(in bytes[field.start..field.end]);
             },
         }
     }
-    let singular = DecodedMixed { values: values, unknown: unknown };
-    Option::Some(DecodedCollections { singular: singular, repeated: repeated })
+    let singular = DecodedMixed { values, unknown };
+    Option::Some(DecodedCollections { singular, repeated })
 }
 
 fn append_value(
@@ -336,7 +334,7 @@ fn append_value(
         return false;
     }
     match field.kind {
-        Kind::Scalar(kind) => {
+        Kind::ProtoScalar(kind) => {
             if value.is_bytes {
                 return false;
             }
@@ -347,17 +345,17 @@ fn append_value(
                 Option::Some(item) => item,
                 Option::None => return false,
             };
-            if key.len() > remaining || body.len() > wrapping_sub(remaining, key.len()) {
+            if key.len() > remaining || body.len() > (remaining -% key.len()) {
                 return false;
             }
             r#out.extend(in key.as_slice());
             r#out.extend(in body.as_slice());
         },
-        Kind::Text | Kind::Bytes => {
+        Kind::ProtoText | Kind::Bytes => {
             if !value.is_bytes
                 || value.start > value.end
                 || value.end > data.len()
-                || wrapping_sub(value.end, value.start) > max_value_bytes
+                || (value.end -% value.start) > max_value_bytes
             {
                 return false;
             }
@@ -365,7 +363,7 @@ fn append_value(
                 field.number,
                 in data[value.start..value.end],
                 remaining,
-                field.kind == Kind::Text
+                field.kind == Kind::ProtoText
             ) {
                 Option::Some(item) => item,
                 Option::None => return false,
@@ -449,10 +447,10 @@ fn append_repeated_values(
         if !field.repeated {
             return false;
         }
-        let remaining = wrapping_sub(limit, r#out.len());
+        let remaining = limit -% r#out.len();
         if packed.try_get(slot) == Option::Some(true) {
             let kind = match field.kind {
-                Kind::Scalar(value) => value,
+                Kind::ProtoScalar(value) => value,
                 _ => return false
             };
             let mut body = ChunkSeq::new[u8]();
@@ -471,13 +469,13 @@ fn append_repeated_values(
                     Option::Some(value) => value,
                     Option::None => return false
                 };
-                if encoded.len() > wrapping_sub(remaining, body.len())
-                    || encoded.len() > wrapping_sub(limits.max_value_bytes, body.len())
+                if encoded.len() > (remaining -% body.len())
+                    || encoded.len() > (limits.max_value_bytes -% body.len())
                 {
                     return false;
                 }
                 body.extend(in encoded.as_slice());
-                pos = wrapping_add(pos, 1);
+                pos = pos +% 1;
             }
             let segment = match write_field(field.number, in body.as_slice(), remaining, false) {
                 Option::Some(value) => value,
@@ -495,9 +493,9 @@ fn append_repeated_values(
             ) {
                 return false;
             }
-            pos = wrapping_add(pos, 1);
+            pos = pos +% 1;
         }
-        occurrences = wrapping_add(occurrences, 1);
+        occurrences = occurrences +% 1;
     }
     true
 }
@@ -533,7 +531,7 @@ fn encode_fields(
         };
         if packed.try_get(index) == Option::Some(true) {
             match field.kind {
-                Kind::Scalar(_) => if !field.repeated {
+                Kind::ProtoScalar(_) => if !field.repeated {
                     return Option::None;
                 },
                 _ => return Option::None,
@@ -541,7 +539,7 @@ fn encode_fields(
         }
         match values.try_get(index) {
             Option::Some(Option::Some(value)) => {
-                let remaining = wrapping_sub(limit, r#out.len());
+                let remaining = limit -% r#out.len();
                 if field.repeated
                     || count >= limits.max_occurrences
                     || !append_value(
@@ -555,7 +553,7 @@ fn encode_fields(
                 {
                     return Option::None;
                 }
-                count = wrapping_add(count, 1);
+                count = count +% 1;
             },
             Option::Some(Option::None) => {},
             Option::None => return Option::None,
@@ -576,8 +574,8 @@ fn encode_fields(
     let preserved = match scan(
         in unknown,
         in numbers.as_slice(),
-        wrapping_sub(limit, r#out.len()),
-        wrapping_sub(limits.max_occurrences, count),
+        limit -% r#out.len(),
+        limits.max_occurrences -% count,
         limits.max_fields
     ) {
         Option::Some(value) => value,
@@ -595,9 +593,13 @@ fn encode_fields(
 test {
     fn collections_schema() -> ChunkSeq[Field] {
         let mut schema = ChunkSeq::new[Field]();
-        schema.push(Field { number: 1, kind: Kind::Scalar(ScalarKind::S32), repeated: true });
-        schema.push(Field { number: 2, kind: Kind::Scalar(ScalarKind::Fixed32), repeated: true });
-        schema.push(Field { number: 3, kind: Kind::Text, repeated: true });
+        schema.push(Field { number: 1, kind: Kind::ProtoScalar(ScalarKind::S32), repeated: true });
+        schema.push(Field {
+            number: 2,
+            kind: Kind::ProtoScalar(ScalarKind::Fixed32),
+            repeated: true
+        });
+        schema.push(Field { number: 3, kind: Kind::ProtoText, repeated: true });
         schema
     }
 
@@ -687,10 +689,17 @@ test {
 
     fn sample_schema() -> ChunkSeq[Field] {
         let mut schema = ChunkSeq::new[Field]();
-        schema
-            .push(Field { number: 1, kind: Kind::Scalar(ScalarKind::ProtoBool), repeated: false });
-        schema.push(Field { number: 2, kind: Kind::Scalar(ScalarKind::Fixed32), repeated: false });
-        schema.push(Field { number: 3, kind: Kind::Text, repeated: false });
+        schema.push(Field {
+            number: 1,
+            kind: Kind::ProtoScalar(ScalarKind::ProtoBool),
+            repeated: false
+        });
+        schema.push(Field {
+            number: 2,
+            kind: Kind::ProtoScalar(ScalarKind::Fixed32),
+            repeated: false
+        });
+        schema.push(Field { number: 3, kind: Kind::ProtoText, repeated: false });
         schema
     }
 

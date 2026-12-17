@@ -278,6 +278,18 @@ LOOM_CRATES = {
             ],
         ),
         struct(
+            name = "compare_package",
+            directory = "vesper/rdpmc/compare",
+            deps = [
+                "//crates/vesper-bench-pmu:counter_package",
+                "//crates/vesper-bench-pmu:events_port_package",
+            ],
+            vsys = [
+                "reports.vsys",
+                "zlib.vsys",
+            ],
+        ),
+        struct(
             name = "counter_package",
             directory = "vesper/rdpmc/counter",
             deps = [
@@ -302,6 +314,38 @@ LOOM_CRATES = {
             name = "port_package",
             directory = "vesper",
         ),
+        struct(
+            name = "warp_package",
+            directory = "vesper/warp",
+            deps = [
+                "//crates/vesper-aegis:port_package",
+                "//crates/vesper-chorus:port_package",
+                "//crates/vesper-prism-h3:endpoint_package",
+                "//crates/vesper-prism-h3:port_package",
+                "//crates/vesper-prism-h3:warp_package",
+                "//crates/vesper-warp-crypto:port_package",
+                "//crates/vesper-warp-tls:port_package",
+                "//crates/vesper-warp-umem:codec_package",
+                "//crates/vesper-warp-umem:port_package",
+                "//crates/vesper-warp:port_package",
+                "//packages/vesper-crypto:package",
+            ],
+        ),
+        struct(
+            name = "live_package",
+            directory = "vesper/warp/live",
+            deps = [
+                "//crates/vesper-chorus:port_package",
+                "//crates/vesper-chorus:warp_package",
+                "//crates/vesper-prism-h3:endpoint_package",
+                "//crates/vesper-prism-h3:port_package",
+                "//crates/vesper-prism-h3:warp_package",
+                "//crates/vesper-warp-crypto:port_package",
+                "//crates/vesper-warp-tls:port_package",
+                "//crates/vesper-warp:port_package",
+                "//packages/vesper-crypto:package",
+            ],
+        ),
     ],
     "crates/vesper-chrono/vesper": [
         struct(
@@ -325,7 +369,11 @@ LOOM_CRATES = {
         struct(
             name = "watch_package",
             directory = "watch",
-            vsys = ["watch-linux.vsys"],
+            vsys = [
+                "syscall-linux-aarch64.vsys",
+                "syscall-linux-x86_64.vsys",
+                "watch-linux.vsys",
+            ],
         ),
         struct(
             name = "write-watch_package",
@@ -365,7 +413,10 @@ LOOM_CRATES = {
         struct(
             name = "port_package",
             directory = "vesper",
-            deps = ["//packages/vesper-std/hash:package"],
+            deps = [
+                "//packages/vesper-std/hash:package",
+                "//packages/vesper-vsys:package",
+            ],
         ),
     ],
     "crates/vesper-flux": [
@@ -719,6 +770,7 @@ LOOM_CRATES = {
             directory = "vesper",
             deps = [
                 "//packages/vesper-crypto:package",
+                "//packages/vesper-std/fs:package",
                 "//packages/vesper-std/unicode:package",
             ],
         ),
@@ -1063,7 +1115,10 @@ LOOM_CRATES = {
         struct(
             name = "transport_package",
             directory = "vesper/xdp/transport",
-            deps = ["//crates/vesper-warp-umem:codec_package"],
+            deps = [
+                "//crates/vesper-warp-umem:codec_package",
+                "//crates/vesper-warp-umem:port_package",
+            ],
             vsys = [
                 "atomic-linux.vsys",
                 "xdp-linux.vsys",

@@ -9,9 +9,9 @@ const MAX_WIRE_BYTES: u64 = 2147483647;
 const FIELD_NUMBER_SHIFT: u32 = 3;
 
 pub copy enum Kind {
-    Scalar(ScalarKind),
+    ProtoScalar(ScalarKind),
     Bytes,
-    Text,
+    ProtoText,
 }
 
 pub copy struct Field {
@@ -97,7 +97,7 @@ pub fn decode(
             return Option::None;
         }
         match kind {
-            Kind::Scalar(scalar_kind) => {
+            Kind::ProtoScalar(scalar_kind) => {
                 if key.number == previous {
                     return Option::None;
                 }
@@ -111,16 +111,16 @@ pub fn decode(
                     };
                     if length.next > bytes.len()
                         || length.value > MAX_WIRE_BYTES
-                        || length.value > wrapping_sub(bytes.len(), length.next)
+                        || length.value > (bytes.len() -% length.next)
                     {
                         return Option::None;
                     }
-                    let end = wrapping_add(length.next, length.value);
+                    let end = length.next +% length.value;
                     let values = match decode_payload(
                         scalar_kind,
                         in bytes[length.next..end],
                         max_bytes,
-                        wrapping_sub(max_values, output.len())
+                        max_values -% output.len()
                     ) {
                         Option::Some(value) => value,
                         Option::None => return Option::None,
@@ -153,12 +153,12 @@ pub fn decode(
                     pos = item.next;
                 }
             },
-            Kind::Bytes | Kind::Text => {
+            Kind::Bytes | Kind::ProtoText => {
                 if key.wire_type != LENGTH_WIRE_TYPE {
                     return Option::None;
                 }
                 let check_utf8 = match kind {
-                    Kind::Text => true,
+                    Kind::ProtoText => true,
                     _ => false
                 };
                 let range = match read_delimited(in bytes, key.next, max_bytes, check_utf8) {
@@ -211,15 +211,15 @@ pub fn decode_frame(
             values.push(Value {
                 number: value.number,
                 scalar: value.scalar,
-                start: wrapping_add(frame.start, value.start),
-                end: wrapping_add(frame.start, value.end),
+                start: frame.start +% value.start,
+                end: frame.start +% value.end,
                 is_bytes: true
             });
         } else {
             values.push(value);
         }
     }
-    Option::Some(FramedValues { values: values, tail_start: frame.end })
+    Option::Some(FramedValues { values, tail_start: frame.end })
 }
 
 // Bytes and text values refer to ranges in `data`. Numeric repeated values
@@ -266,7 +266,7 @@ pub fn encode(
         }
         let mut frame = ChunkSeq::new[u8]();
         match kind {
-            Kind::Scalar(scalar_kind) => {
+            Kind::ProtoScalar(scalar_kind) => {
                 if item.is_bytes || item.number == previous {
                     return Option::None;
                 }
@@ -287,7 +287,7 @@ pub fn encode(
                             return Option::None;
                         }
                         packed.push(next.scalar);
-                        index = wrapping_add(index, 1);
+                        index = index +% 1;
                     }
                     frame = match encode_field(
                         item.number,
@@ -309,15 +309,15 @@ pub fn encode(
                     };
                     frame.extend(in key.as_slice());
                     frame.extend(in value.as_slice());
-                    index = wrapping_add(index, 1);
+                    index = index +% 1;
                 }
             },
-            Kind::Bytes | Kind::Text => {
+            Kind::Bytes | Kind::ProtoText => {
                 if !item.is_bytes || item.start > item.end || item.end > data.len() {
                     return Option::None;
                 }
                 let check_utf8 = match kind {
-                    Kind::Text => true,
+                    Kind::ProtoText => true,
                     _ => false
                 };
                 frame = match write_field(
@@ -329,10 +329,10 @@ pub fn encode(
                     Option::Some(value) => value,
                     Option::None => return Option::None,
                 };
-                index = wrapping_add(index, 1);
+                index = index +% 1;
             },
         }
-        if output.len() > max_bytes || frame.len() > wrapping_sub(max_bytes, output.len()) {
+        if output.len() > max_bytes || frame.len() > (max_bytes -% output.len()) {
             return Option::None;
         }
         output.extend(in frame.as_slice());
@@ -368,9 +368,7 @@ pub fn encode_frame(
         Option::None => return Option::None,
     };
     let length = write_varint(message.len());
-    if length.len() > max_frame_bytes
-        || message.len() > wrapping_sub(max_frame_bytes, length.len())
-    {
+    if length.len() > max_frame_bytes || message.len() > (max_frame_bytes -% length.len()) {
         return Option::None;
     }
     let mut frame = ChunkSeq::new[u8]();
@@ -382,7 +380,7 @@ pub fn encode_frame(
 test {
     fn test_frame_encoding_round_trip_and_limits() -> bool {
         let mut schema = ChunkSeq::new[Field]();
-        schema.push(Field { number: 1, kind: Kind::Text, repeated: false });
+        schema.push(Field { number: 1, kind: Kind::ProtoText, repeated: false });
         let text = "a";
         let mut values = ChunkSeq::new[Value]();
         values.push(Value { number: 1, scalar: 0, start: 0, end: 1, is_bytes: true });
@@ -444,7 +442,7 @@ test {
 
     fn test_framed_message_preserves_tail_and_absolute_ranges() -> bool {
         let mut schema = ChunkSeq::new[Field]();
-        schema.push(Field { number: 1, kind: Kind::Text, repeated: false });
+        schema.push(Field { number: 1, kind: Kind::ProtoText, repeated: false });
         let mut input = ChunkSeq::new[u8]();
         // A prefix byte, one framed message containing "a", and another frame.
         input.push(99);
@@ -491,7 +489,7 @@ test {
 
     fn test_encode_rejects_invalid_ranges_and_utf8() -> bool {
         let mut schema = ChunkSeq::new[Field]();
-        schema.push(Field { number: 1, kind: Kind::Text, repeated: false });
+        schema.push(Field { number: 1, kind: Kind::ProtoText, repeated: false });
         let mut data = ChunkSeq::new[u8]();
         data.push(255);
         let mut values = ChunkSeq::new[Value]();
@@ -509,8 +507,8 @@ test {
     fn test_mixed_zero_copy_values() -> bool {
         let mut schema = ChunkSeq::new[Field]();
         schema.push(Field { number: 1, kind: Kind::Bytes, repeated: false });
-        schema.push(Field { number: 2, kind: Kind::Text, repeated: true });
-        schema.push(Field { number: 3, kind: Kind::Scalar(ScalarKind::U64), repeated: false });
+        schema.push(Field { number: 2, kind: Kind::ProtoText, repeated: true });
+        schema.push(Field { number: 3, kind: Kind::ProtoScalar(ScalarKind::U64), repeated: false });
         let mut bytes = ChunkSeq::new[u8]();
         bytes.push(10);
         bytes.push(0);
@@ -562,7 +560,7 @@ test {
 
     fn test_invalid_utf8_and_duplicate_singular() -> bool {
         let mut schema = ChunkSeq::new[Field]();
-        schema.push(Field { number: 1, kind: Kind::Text, repeated: false });
+        schema.push(Field { number: 1, kind: Kind::ProtoText, repeated: false });
         let mut bytes = ChunkSeq::new[u8]();
         bytes.push(10);
         bytes.push(1);

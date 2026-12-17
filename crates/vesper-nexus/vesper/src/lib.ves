@@ -4,15 +4,16 @@
 use self::binary::{
     Cursor, CONFIG, LINK_ERROR, BATCH_ACTIVE, MAX_BINARY, named, FUNCREF, EXTERNREF, I32, V128
 };
+use self::ownership::{insert_slot};
 use self::ops::{REF_FUNC};
 use self::casts::{host_word};
 use self::attach::{attach, member_slot};
 use self::component::{link, plugin_memory};
 use self::component_text::{encode as encode_component, binary_input};
-use self::lifecycle::{run as run_isolated};
+use self::lifecycle::{run as run_isolated, run_scoped};
 use self::machine::{
-    execute, arena, drain, check_entry, resume_guest, START_AND_CALL, START_ONLY, CALL_ONLY,
-    Storage, empty_storage, prepare_storage, Tables, empty_tables
+    FuelMode, execute, arena, drain, check_entry, resume_guest, START_AND_CALL, START_ONLY,
+    CALL_ONLY, Storage, empty_storage, prepare_storage, Tables, empty_tables
 };
 use self::images::{initialize};
 use self::module::{
@@ -26,15 +27,16 @@ use self::handles::{call as handles_call, open as handles_open};
 use self::kv::{call as kv_call, open as kv_open};
 use self::host::{KvData, MAX_KV_ENTRIES};
 use self::wit_emit::{generate};
+use self::wit_lookup::{lookup as missing_export};
 use self::wat::{compile as compile_wat};
 use self::wit_rust::{generate_bindings};
 use self::blob::{GEN_SHIFT, INITIAL_GENERATION, raw_id};
-use self::instances::{Runtime, compile, register, instantiate, call, inspect, destroy};
+use self::instances::{Runtime, compile, register, instantiate, call, inspect, destroy, release_all};
 use self::batch::{Queue, queue, admit, step, replay, cancel};
 use self::journal::{record, playback, inspect_replay};
 use self::ring::{
     Filter, Slot, check_registration, filter, lease_slot, verify_slot, apply_filter, metrics,
-    TenantImage, tenant_index, add_private, private_range, UNKNOWN_TENANT
+    TenantImage, tenant_index, add_private, private_range, UNKNOWN_TENANT, publish_grant, read_grant
 };
 
 pub struct PluginHost {
@@ -53,7 +55,7 @@ pub copy struct PluginRejection {
 // Return the full rejection count, even if the host or output slice
 // could only keep a prefix. The next read starts with an empty log.
 pub fn wasm_take_rejections(
-    inout h.{runtime.audit}: PluginHost,
+    inout h.{runtime.audit.count, runtime.audit.entries}: PluginHost,
     inout events: Slice[PluginRejection]
 ) -> u64 {
     let count = h.runtime.audit.count;
@@ -118,7 +120,10 @@ pub copy struct JournalStep {
     expected_kind: u64,
     expected_task: u64,
     expected_at_ns: u64,
-    expected_round: u64
+    expected_round: u64,
+    expected_completion: u64,
+    expected_result_kind: u64,
+    expected_result_value: u64
 }
 
 pub copy struct JournalInspection {
@@ -156,7 +161,10 @@ pub fn wasm_instantiate(inout h: PluginHost, tenant: u64, budget: u64) -> u64 ef
     wasm_instantiate_component(inout h, 0, tenant, budget)
 }
 
-pub fn wasm_register_component(inout h: PluginHost, in bytes: Slice[u8]) -> u64 eff [Fail[u64]] {
+pub fn wasm_register_component(
+    inout h.{runtime, batch.progress.remaining}: PluginHost,
+    in bytes: Slice[u8]
+) -> u64 eff [Fail[u64]] {
     if h.batch.progress.remaining > 0 {
         return Fail::raise(BATCH_ACTIVE);
     }
@@ -164,7 +172,7 @@ pub fn wasm_register_component(inout h: PluginHost, in bytes: Slice[u8]) -> u64 
 }
 
 pub fn wasm_instantiate_component(
-    inout h: PluginHost,
+    inout h.{runtime, batch.progress.remaining}: PluginHost,
     component: u64,
     tenant: u64,
     budget: u64
@@ -175,7 +183,12 @@ pub fn wasm_instantiate_component(
     instantiate(inout h.runtime, component, tenant, budget)
 }
 
-pub fn wasm_call(inout h: PluginHost, id: u64, scenario: u32, arg: u64) -> WasmRun {
+pub fn wasm_call(
+    inout h.{runtime, batch.progress.remaining}: PluginHost,
+    id: u64,
+    scenario: u32,
+    arg: u64
+) -> WasmRun {
     if h.batch.progress.remaining > 0 {
         return WasmRun { status: BATCH_ACTIVE, consumed: 0, value: 0 };
     }
@@ -186,11 +199,41 @@ pub fn wasm_state(in h: PluginHost, id: u64) -> PluginState eff [Fail[u64]] {
     inspect(in h.runtime, id)
 }
 
-pub fn wasm_destroy(inout h: PluginHost, id: u64) -> PluginState eff [Fail[u64]] {
+pub fn wasm_destroy(
+    inout h.{runtime, batch.progress.remaining}: PluginHost,
+    id: u64
+) -> PluginState eff [Fail[u64]] {
     if h.batch.progress.remaining > 0 {
         return Fail::raise(BATCH_ACTIVE);
     }
     destroy(inout h.runtime, id)
+}
+
+// A direct drain runs no additional slices. Scoped batches report their
+// admission status and the length of the written prefix of the trace.
+pub copy struct HostExit {
+    status: u64,
+    slices: u64,
+    cancelled: u64,
+    instances: u64,
+    poisoned: u64,
+    resources: u64,
+    lends: u64
+}
+
+pub fn wasm_drain(inout h: PluginHost) -> HostExit {
+    let cancelled = cancel(inout h.runtime, inout h.batch);
+    h.batch = queue();
+    release_all(inout h.runtime, cancelled)
+}
+
+pub fn wasm_run_scoped(
+    in bytes: Slice[u8],
+    capacity: u64,
+    in calls: Slice[PluginCall],
+    inout trace: Slice[PluginEvent]
+) -> HostExit {
+    run_scoped(in bytes, capacity, in calls, inout trace)
 }
 
 pub fn wasm_admit(inout h: PluginHost, in requests: Slice[PluginRequest]) -> u64 eff [Fail[u64]] {
@@ -205,7 +248,7 @@ pub fn wasm_progress(in h: PluginHost) -> BatchState {
     h.batch.progress
 }
 
-pub fn wasm_cancel(inout h: PluginHost) -> u64 {
+pub fn wasm_cancel(inout h.{batch, runtime.live}: PluginHost) -> u64 {
     cancel(inout h.runtime, inout h.batch)
 }
 
@@ -221,6 +264,14 @@ pub struct GeneratedWit {
     world: ChunkSeq[u8],
     vesper: ChunkSeq[u8],
     rust: ChunkSeq[u8]
+}
+
+pub fn wit_missing_export(
+    in source: Slice[u8],
+    in world: Str,
+    in guest: Slice[u8]
+) -> ChunkSeq[u8] eff [Fail[u64]] {
+    missing_export(in source, in world, in guest)
 }
 
 pub fn wit_bindings(in source: Slice[u8], in world: Str) -> GeneratedWit eff [Fail[u64]] {
@@ -1178,7 +1229,7 @@ fn launch_core(
             inout mem,
             budget,
             inout run.consumed,
-            false,
+            FuelMode::EveryInstruction,
             0,
             inout slots.as_slice_mut(),
             inout tickets.as_slice_mut(),
@@ -1712,6 +1763,36 @@ pub fn wasm_release_slot(
     h.free.len()
 }
 
+pub copy struct PluginGrant {
+    ring_offset: u32,
+    byte_len: u32,
+    schema_id: u32,
+    tenant_flags: u32,
+    record_timestamp_ns: u64
+}
+
+pub fn wasm_publish_grant(
+    in h: FilterRing,
+    tenant: u64,
+    lease: RingLease,
+    inout mem: Slice[u8],
+    length: u32,
+    schema: u32,
+    flags: u32,
+    timestamp: u64
+) -> PluginGrant eff [Fail[u64]] {
+    publish_grant(in h, tenant, lease, inout mem, length, schema, flags, timestamp)
+}
+
+pub fn wasm_read_grant(
+    in h: FilterRing,
+    tenant: u64,
+    lease: RingLease,
+    in mem: Slice[u8]
+) -> PluginGrant eff [Fail[u64]] {
+    read_grant(in h, tenant, lease, in mem)
+}
+
 pub fn wasm_filter_metrics(in h: FilterRing, tenant: u64) -> FilterMetrics eff [Fail[u64]] {
     metrics(in h, tenant)
 }
@@ -1841,6 +1922,18 @@ pub fn wasm_tenant_read(
             bytes.try_set(j, image.memory.try_get(pos +% j).unwrap_or(0));
         }
         return;
+    }
+    Fail::raise(UNKNOWN_TENANT)
+}
+
+pub fn wasm_tenant_grant(
+    in h: TenantRings,
+    tenant: u64,
+    lease: RingLease
+) -> PluginGrant eff [Fail[u64]] {
+    let i = tenant_index(in h.images.as_slice(), tenant);
+    if let Option::Some(image) = h.images.try_get(i) {
+        return read_grant(in image.ring, tenant, lease, in image.memory.as_slice());
     }
     Fail::raise(UNKNOWN_TENANT)
 }
@@ -2091,25 +2184,7 @@ pub fn wit_table_slot(in t: WitTable, index: u64) -> BlobSlot eff [Fail[u32]] {
 }
 
 pub fn wit_table_insert(inout t: WitTable, tenant: u64, value: u64) -> TableToken eff [Fail[u32]] {
-    let index = t.free.pop().unwrap_or(t.slots.len());
-    let mut s = BlobSlot {
-        tenant,
-        value,
-        generation: INITIAL_GENERATION,
-        borrows: 0,
-        live: true,
-        retired: false
-    };
-    if index < t.slots.len() {
-        s.generation = wit_table_slot(in t, index).generation;
-        t.slots.try_set(index, s);
-    } else {
-        if index >= t.capacity {
-            return Fail::raise(TABLE_STATUS_FULL);
-        }
-        t.slots.push(s);
-    }
-    TableToken { issuer: t.issuer, raw: raw_id(index, s.generation) }
+    insert_slot(inout t, tenant, Option::Some(value))
 }
 
 fn resource(in t: WitTable, tenant: u64, token: TableToken) -> BlobSlot eff [Fail[u32]] {
