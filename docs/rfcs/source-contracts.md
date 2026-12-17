@@ -401,7 +401,9 @@ More values give the boundary something to reach through.
   of the payload and the place is frozen while the arm runs (writing it is
   `E0301`, as the manuscript's borrowed matching says), so a store through
   `x` is a store to the box's cell, and the payload `x` ends with becomes the
-  payload of the place at the end of the arm. A box whose owner is not known
+  payload of the place at the end of the arm. Inside that arm the box is not
+  unpacked again and is not passed to a call, since either could write the
+  payload that `x` stands for; those programs are undecided. A box whose owner is not known
   (a name a pattern bound, a place with a computed index) leaves the program
   undecided. A cell that a boundary has contended is unpacked freely.
 
