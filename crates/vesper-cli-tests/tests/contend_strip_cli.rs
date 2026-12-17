@@ -58,7 +58,7 @@ fn facts_that_follow_without_the_cells_survive_a_sharing_boundary() {
 const DECLINE_DIR: &str = "tests/decline/contend_strip";
 
 /// How many programs the decline directory holds.
-const DECLINE_COUNT: usize = 16;
+const DECLINE_COUNT: usize = 17;
 
 /// The reason `vesper check` gives when the contract pass declines.
 const DECLINE_REASON: &str = "source-contracts";
