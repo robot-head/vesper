@@ -288,6 +288,8 @@ struct Prover {
     result_pred: Pred,
     posts: ChunkSeq[Post],
     owned: ChunkSeq[OwnedLocal],
+    // The roots of the boxes a borrowed unpack is running an arm for.
+    unpacking: ChunkSeq[u32],
     // Which functions are the injected builtins (flagged by node index): the
     // prelude's `parallel_for` has a model, a program's own is an ordinary
     // function whatever its name and generics.
@@ -2051,6 +2053,16 @@ fn disown(inout p: Prover, name: u32) {
     p.owned.truncate(kept);
 }
 
+// Whether an arm of a borrowed unpack of the box at `root` is running.
+fn is_unpacking(in p: Prover, root: u32) -> bool {
+    for i in 0..p.unpacking.len() {
+        if p.unpacking.try_get(i) == Option::Some(root) {
+            return true;
+        }
+    }
+    false
+}
+
 // Whether the local at `index` is one a `let` introduced.
 fn let_owned(in p: Prover, name: u32, index: u64) -> bool {
     for i in 0..p.owned.len() {
@@ -2114,6 +2126,11 @@ fn box_match(
         } else {
             let site = unpack_site(in p, in fr, in entry, root);
             if site == UNPACK_BORROWED {
+                // The place is shared with the running arm, whose name holds the payload: a
+                // second unpack of it would read the payload as the first one left it.
+                if is_unpacking(in p, root) {
+                    return unknown();
+                }
                 borrowed_root = root;
             } else if site != UNPACK_MOVED {
                 return unknown();
@@ -2125,7 +2142,12 @@ fn box_match(
         disown(inout p, child.a);
         fr.locals.push(Local { name: child.a, val: item });
     }
+    let running = p.unpacking.len();
+    if borrowed_root != none() {
+        p.unpacking.push(borrowed_root);
+    }
     let body = evaluate(in a, inout p, inout fr, in entry, list_at(in a, e.b, 1), want, depth);
+    p.unpacking.truncate(running);
     let held = fr.locals.try_get(before).unwrap_or(Local { name: none(), val: unknown() });
     fr.locals.truncate(before);
     if p.declined || body.kind == V_NEVER || child.kind != PAT_BIND {
@@ -6303,6 +6325,7 @@ fn verify_function(in a: Ast, f: FnNode, builtin_from: u64, user_end: u64) -> De
         result_pred: no_pred,
         posts: ChunkSeq::new[Post](),
         owned: ChunkSeq::new[OwnedLocal](),
+        unpacking: ChunkSeq::new[u32](),
         builtins: builtin_flags(in a, builtin_from, user_end),
         start: f.start,
         end: f.end
