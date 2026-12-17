@@ -295,7 +295,7 @@ fn main() -> u64 {
 fn stage2_refuses_str_arguments_to_string_parameters() {
     with_large_stack(|| {
         let dir = fresh("str-in-string");
-        let compiler = stage_a(&dir);
+        let compiler = shared_stage_a();
         // `at_lower` and its helpers have the shape of vesper-front's token
         // helpers, which a `Str` constant once reached and trapped in.
         let helpers = r#"
@@ -3454,6 +3454,7 @@ fn stage2_preserves_region_runtime_across_reclamation_and_copy_reads() {
             "repeated",
             "balanced",
             "identity",
+            "subslice",
         ] {
             let component = build(&compiler, &dir, name, &source(name)).unwrap();
             assert_eq!(
@@ -3526,7 +3527,7 @@ fn stage2_preserves_region_runtime_across_reclamation_and_copy_reads() {
                 "region-scalar-reclamation",
                 r#"
 fn shared() -> u64 {
-    region r(40) {
+    region r(48) {
         let a = r.slots(20u64, 0u64);
         r.get(a)
     }
@@ -3534,7 +3535,7 @@ fn shared() -> u64 {
 
 fn main() -> u64 {
     let subtotal = shared();
-    region r(40) {
+    region r(48) {
         let b = r.slice(22u64, 0u64);
         subtotal +% r.get(b)
     }
