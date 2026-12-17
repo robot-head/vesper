@@ -360,6 +360,9 @@ pub struct Tc {
     callable_fault: Option[Ex],
     // A sequence or slice passed where a `Str` is expected.
     text_fault: Option[(Ex, u32)],
+    // A call to a name no function, constructor, effect operation or
+    // builtin declares, and the name.
+    unresolved_call_fault: Option[(Ex, u32)],
     projection_fault: Option[ProjectionFault],
     projection_child: u64,
     sequence_match_subject: u64,
@@ -452,6 +455,7 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         projected_args_remaining: 0,
         callable_fault: Option::None,
         text_fault: Option::None,
+        unresolved_call_fault: Option::None,
         projection_fault: Option::None,
         projection_child: NONE64,
         sequence_match_subject: NONE64,
@@ -2840,6 +2844,42 @@ fn check_sugar_call_access(
 fn note_callable_fault(inout tc.{callable_fault}: Tc, site: Ex) {
     if tc.callable_fault.is_none() {
         tc.callable_fault = Option::Some(site);
+    }
+}
+
+const UNRESOLVED_CALL_FAULT: Str = "E0201 no function, constructor or operation named '";
+// The byte of `::` in a qualified name.
+const PATH_COLON: u8 = b':';
+// The intrinsic families a bare name can name with no declaration: the
+// numeric conversions and the float bit reinterpretations
+// (`intrinsic_class` of ast_lower.ves).
+const TO_BITS_PREFIX: Str = "to_bits_";
+const FROM_BITS_PREFIX: Str = "from_bits_";
+
+fn has_path_separator(in names: Names, sym: u32) -> bool {
+    let n = names.size(sym);
+    for i in 0..n {
+        if names.byte(sym, i) == PATH_COLON {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the bare callee `sym`, which no package function, local,
+// constructor or effect operation declares, also names no intrinsic. A
+// qualified name is left to the static builtin and effect tables.
+fn unresolved_bare_call(in tc: Tc, sym: u32) -> bool {
+    !has_path_separator(in tc.names, sym)
+        && conv_prefix_len(in tc.names, sym) == 0
+        && !tc.names.has_prefix(sym, in TO_BITS_PREFIX.as_bytes())
+        && !tc.names.has_prefix(sym, in FROM_BITS_PREFIX.as_bytes())
+        && math_op(in tc.names, sym) == FloatMath::None
+}
+
+fn note_unresolved_call(inout tc.{unresolved_call_fault}: Tc, site: Ex, callee: u32) {
+    if tc.unresolved_call_fault.is_none() {
+        tc.unresolved_call_fault = Option::Some((site, callee));
     }
 }
 
@@ -7243,7 +7283,12 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             } else {
                                 match find_eop(in a, inout tc.names, cname) {
                                     Option::Some((_, op)) => op.result,
-                                    Option::None => expected,
+                                    Option::None => {
+                                        if local == NONE32 && unresolved_bare_call(in tc, cname) {
+                                            note_unresolved_call(inout tc, e, cname);
+                                        }
+                                        expected
+                                    },
                                 }
                             };
                             return_vector[u32](inout tc.types.work.ids, sink gnames);
@@ -8084,6 +8129,7 @@ fn check_fn_with_literal_typing(
     let passing_mode_fault = tc.passing_mode_fault;
     let callable_fault = tc.callable_fault;
     let text_fault = tc.text_fault;
+    let unresolved_call_fault = tc.unresolved_call_fault;
     let projection_fault = tc.projection_fault;
     // The trait calls the run records, dropped with its spans on a rerun.
     let n_tcalls = (
@@ -8113,6 +8159,7 @@ fn check_fn_with_literal_typing(
         tc.passing_mode_fault = passing_mode_fault;
         tc.callable_fault = callable_fault;
         tc.text_fault = text_fault;
+        tc.unresolved_call_fault = unresolved_call_fault;
         tc.projection_fault = projection_fault;
         check_fn_body(inout tc, in a, f);
         if !settle_lit_hints(inout tc) {
@@ -8135,6 +8182,7 @@ fn check_fn_with_literal_typing(
     tc.passing_mode_fault = passing_mode_fault;
     tc.callable_fault = callable_fault;
     tc.text_fault = text_fault;
+    tc.unresolved_call_fault = unresolved_call_fault;
     tc.projection_fault = projection_fault;
     check_fn_body(inout tc, in a, f);
     tc.lit_hints.clear();
@@ -8189,6 +8237,7 @@ fn dummy_tc(k: Known) -> Tc {
         projected_args_remaining: 0,
         callable_fault: Option::None,
         text_fault: Option::None,
+        unresolved_call_fault: Option::None,
         projection_fault: Option::None,
         projection_child: NONE64,
         sequence_match_subject: NONE64,
@@ -8426,6 +8475,7 @@ fn copy_checked_rows(
         projected_args_remaining: tc_projected_args_remaining,
         callable_fault: tc_callable_fault,
         text_fault: tc_text_fault,
+        unresolved_call_fault: tc_unresolved_call_fault,
         projection_fault: tc_projection_fault,
         projection_child: tc_projection_child,
         sequence_match_subject: tc_sequence_match_subject,
@@ -8549,6 +8599,7 @@ fn copy_checked_rows(
         projected_args_remaining: tc_projected_args_remaining,
         callable_fault: tc_callable_fault,
         text_fault: tc_text_fault,
+        unresolved_call_fault: tc_unresolved_call_fault,
         projection_fault: tc_projection_fault,
         projection_child: tc_projection_child,
         sequence_match_subject: tc_sequence_match_subject,
@@ -8750,6 +8801,7 @@ pub fn typecheck_ast_traits(
             || tc.passing_mode_fault.is_some()
             || tc.callable_fault.is_some()
             || tc.text_fault.is_some()
+            || tc.unresolved_call_fault.is_some()
             || tc.projection_fault.is_some()
         {
             // The diagnostic payload was allocated during this function.
@@ -9001,6 +9053,17 @@ pub fn typecheck_ast_traits(
         context.names.write(tc.cur_fn, inout region_errors);
         region_errors.extend(in ", argument of ".as_bytes());
         context.names.write(callee, inout region_errors);
+        region_errors.push(NEWLINE_BYTE);
+    }
+    if let Option::Some((fault, callee)) = tc.unresolved_call_fault {
+        region_errors.extend(in UNRESOLVED_CALL_FAULT.as_bytes());
+        context.names.write(callee, inout region_errors);
+        region_errors.extend(in "' at ".as_bytes());
+        push_decimal(inout region_errors, fault.s0);
+        region_errors.extend(in "..".as_bytes());
+        push_decimal(inout region_errors, fault.s1);
+        region_errors.extend(in " in function ".as_bytes());
+        context.names.write(tc.cur_fn, inout region_errors);
         region_errors.push(NEWLINE_BYTE);
     }
     if let Option::Some((site, kind)) = tc.passing_mode_fault {
