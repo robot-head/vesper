@@ -256,6 +256,13 @@ copy struct Post {
     pred: Pred
 }
 
+// A local that a `let` introduced, at its place in the frame: the box it holds is owned, so an
+// unpack moves the payload out. A parameter is borrowed, and every other name is unknown.
+copy struct OwnedLocal {
+    name: u32,
+    index: u64
+}
+
 struct Prover {
     ctx: Context,
     wires: ChunkSeq[u64],
@@ -280,6 +287,9 @@ struct Prover {
     result_ty: u32,
     result_pred: Pred,
     posts: ChunkSeq[Post],
+    owned: ChunkSeq[OwnedLocal],
+    // The roots of the boxes a borrowed unpack is running an arm for.
+    unpacking: ChunkSeq[u32],
     // Which functions are the injected builtins (flagged by node index): the
     // prelude's `parallel_for` has a model, a program's own is an ordinary
     // function whatever its name and generics.
@@ -972,21 +982,20 @@ fn enum_settle(in a: Ast, inout p: Prover, v: Val, info: EnumInfo, depth: u64) -
         return unknown();
     }
     let count = list_len(in a, adt.variants);
-    let mut kids = ChunkSeq::new[Val]();
-    let mut labels = ChunkSeq::new[u32]();
+    let mark = p.pending_kids.len();
     for j in 0..count -% 1 {
         let tag = kid(in p, v, j);
         if shape_of(tag).kind != KIND_BOOL {
-            return unknown();
+            return abandon_product(inout p, mark);
         }
-        kids.push(tag);
-        labels.push(none());
+        p.pending_kids.push(tag);
+        p.pending_labels.push(none());
     }
     for k in 0..count {
         for f in 0..enum_arity(in a, adt, k) {
             let field = match enum_field(in a, adt, k, f) {
                 Option::Some(x) => x,
-                Option::None => return unknown(),
+                Option::None => return abandon_product(inout p, mark),
             };
             let held = settle_side(
                 in a,
@@ -996,13 +1005,13 @@ fn enum_settle(in a: Ast, inout p: Prover, v: Val, info: EnumInfo, depth: u64) -
                 depth
             );
             if held.kind == V_UNKNOWN {
-                return unknown();
+                return abandon_product(inout p, mark);
             }
-            kids.push(held);
-            labels.push(none());
+            p.pending_kids.push(held);
+            p.pending_labels.push(none());
         }
     }
-    make_product(inout p, in kids, in labels)
+    make_product(inout p, mark)
 }
 
 // Any value of the enum type: arbitrary selectors and fields.
@@ -1015,31 +1024,30 @@ fn enum_fresh(in a: Ast, inout p: Prover, info: EnumInfo, depth: u64) -> Val {
         return unknown();
     }
     let count = list_len(in a, adt.variants);
-    let mut kids = ChunkSeq::new[Val]();
-    let mut labels = ChunkSeq::new[u32]();
+    let mark = p.pending_kids.len();
     for _ in 0..count -% 1 {
         let tag = fresh_val(inout p, shape(KIND_BOOL, 1));
         if tag.kind == V_UNKNOWN {
-            return unknown();
+            return abandon_product(inout p, mark);
         }
-        kids.push(tag);
-        labels.push(none());
+        p.pending_kids.push(tag);
+        p.pending_labels.push(none());
     }
     for k in 0..count {
         for f in 0..enum_arity(in a, adt, k) {
             let field = match enum_field(in a, adt, k, f) {
                 Option::Some(x) => x,
-                Option::None => return unknown(),
+                Option::None => return abandon_product(inout p, mark),
             };
             let held = fresh_typed(in a, inout p, enum_field_ty(in a, info, field.ty), depth +% 1);
             if held.kind == V_UNKNOWN {
-                return unknown();
+                return abandon_product(inout p, mark);
             }
-            kids.push(held);
-            labels.push(none());
+            p.pending_kids.push(held);
+            p.pending_labels.push(none());
         }
     }
-    make_product(inout p, in kids, in labels)
+    make_product(inout p, mark)
 }
 
 // An arm of a `match` over a modelled enum: the variant its pattern names (WILD_ARM for `_`),
@@ -1139,6 +1147,7 @@ fn enum_bind(
         if (!typed(shape_of(item)) && item.kind != V_PRODUCT) || has_exclusive_cell(in p, item, 0) {
             return false;
         }
+        disown(inout p, child.a);
         fr.locals.push(Local { name: child.a, val: item });
     }
     true
@@ -1371,15 +1380,14 @@ fn result_type(in a: Ast, ty: u32) -> bool {
 }
 
 fn result_pack(inout p: Prover, tag: Val, ok: Val, err: Val) -> Val {
-    let mut kids = ChunkSeq::new[Val]();
-    let mut labels = ChunkSeq::new[u32]();
-    kids.push(tag);
-    kids.push(ok);
-    kids.push(err);
-    labels.push(none());
-    labels.push(none());
-    labels.push(none());
-    make_product(inout p, in kids, in labels)
+    let mark = p.pending_kids.len();
+    p.pending_kids.push(tag);
+    p.pending_kids.push(ok);
+    p.pending_kids.push(err);
+    p.pending_labels.push(none());
+    p.pending_labels.push(none());
+    p.pending_labels.push(none());
+    make_product(inout p, mark)
 }
 
 // An `Option`, `Result` or `Box` whose payload carries a predicate the proof must keep.
@@ -1406,13 +1414,12 @@ fn refined_update(in a: Ast, ty: u32) -> bool {
 }
 
 fn option_pack(inout p: Prover, tag: Val, item: Val) -> Val {
-    let mut kids = ChunkSeq::new[Val]();
-    let mut labels = ChunkSeq::new[u32]();
-    kids.push(tag);
-    kids.push(item);
-    labels.push(none());
-    labels.push(none());
-    make_product(inout p, in kids, in labels)
+    let mark = p.pending_kids.len();
+    p.pending_kids.push(tag);
+    p.pending_kids.push(item);
+    p.pending_labels.push(none());
+    p.pending_labels.push(none());
+    make_product(inout p, mark)
 }
 
 // The wire that is true when the option holds a value.
@@ -1767,33 +1774,32 @@ fn enum_pack(in a: Ast, inout p: Prover, c: Ctor, in items: ChunkSeq[Val]) -> Va
         Option::None => return unknown(),
     };
     let count = list_len(in a, adt.variants);
-    let mut kids = ChunkSeq::new[Val]();
-    let mut labels = ChunkSeq::new[u32]();
+    let mark = p.pending_kids.len();
     for j in 0..count -% 1 {
         let tag = match term_of_bool(inout p, j == c.variant) {
             Option::Some(v) => v,
-            Option::None => return unknown(),
+            Option::None => return abandon_product(inout p, mark),
         };
-        kids.push(tag);
-        labels.push(none());
+        p.pending_kids.push(tag);
+        p.pending_labels.push(none());
     }
     let absent = Val { kind: V_LITERAL, width: ABSENT_PAYLOAD, at: 0 };
     for v in 0..count {
         for f in 0..enum_arity(in a, adt, v) {
-            kids.push(
+            p.pending_kids.push(
                 if v == c.variant {
                     items.try_get(f).unwrap_or(unknown())
                 } else {
                     absent
                 }
             );
-            labels.push(none());
+            p.pending_labels.push(none());
         }
     }
     if enum_arity(in a, adt, c.variant) != items.len() {
-        return unknown();
+        return abandon_product(inout p, mark);
     }
-    make_product(inout p, in kids, in labels)
+    make_product(inout p, mark)
 }
 
 // A unit variant of a modelled enum.
@@ -1996,9 +2002,87 @@ fn present_value(
     option_pack(inout p, tag, item)
 }
 
-// `match b { Box(x) => body }`: the arm binds the heap block's payload. A
-// payload that holds an exclusive cell is not bound: the name would be a
-// copy, and a store through it would never reach the box.
+const UNPACK_MOVED: u64 = 0;
+const UNPACK_BORROWED: u64 = 1;
+const UNPACK_UNKNOWN: u64 = 2;
+
+// The place of the innermost local named `name`, or the frame's length when there is none.
+fn local_at(in fr: Frame, name: u32) -> u64 {
+    let mut at = fr.locals.len();
+    let mut i = at;
+    while i != 0 {
+        i = i -% 1;
+        if let Option::Some(l) = fr.locals.try_get(i) {
+            if l.name == name {
+                at = i;
+                break;
+            }
+        }
+    }
+    at
+}
+
+// How the box a name holds is unpacked: a parameter's box is borrowed, a `let` local's is owned.
+fn unpack_site(in p: Prover, in fr: Frame, in entry: ChunkSeq[Local], name: u32) -> u64 {
+    let at = local_at(in fr, name);
+    if at < entry.len() {
+        return UNPACK_BORROWED;
+    }
+    if let_owned(in p, name, at) {
+        return UNPACK_MOVED;
+    }
+    UNPACK_UNKNOWN
+}
+
+// The name no longer stands for a `let` local: a pattern binds it now.
+fn disown(inout p: Prover, name: u32) {
+    let mut kept = 0u64;
+    for i in 0..p.owned.len() {
+        if let Option::Some(o) = p.owned.try_get(i) {
+            if o.name != name {
+                let _ = p.owned.try_set(kept, o);
+                kept = kept +% 1;
+            }
+        }
+    }
+    p.owned.truncate(kept);
+}
+
+// Whether an arm of a borrowed unpack of the box at `root` is running.
+fn is_unpacking(in p: Prover, root: u32) -> bool {
+    for i in 0..p.unpacking.len() {
+        if p.unpacking.try_get(i) == Option::Some(root) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the place `id` is rooted at a box whose borrowed arm is running.
+fn reaches_unpacking(in a: Ast, in p: Prover, id: u32) -> bool {
+    let mut steps = ChunkSeq::new[Step]();
+    let root = place_root(in a, id, inout steps);
+    root != none() && is_unpacking(in p, root)
+}
+
+// Whether the local at `index` is one a `let` introduced.
+fn let_owned(in p: Prover, name: u32, index: u64) -> bool {
+    for i in 0..p.owned.len() {
+        if let Option::Some(o) = p.owned.try_get(i) {
+            if o.name == name && o.index == index {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// `match b { Box(x) => body }`: the arm binds the heap block's payload. An owned box moves its
+// payload out. A box behind a parameter is borrowed: `x` is an `in` borrow of the payload, the
+// place is frozen while the arm runs (writing it is E0301), and a store through `x` reaches the
+// cell the box holds, so the payload `x` ends with goes back to the place. Any other box that
+// holds an exclusive cell (a name a pattern bound, a place with a computed index) is not unpacked:
+// whose cell the name would be is not known.
 fn box_match(
     in a: Ast,
     inout p: Prover,
@@ -2028,16 +2112,87 @@ fn box_match(
         return unknown();
     }
     let item = kid(in p, scrutinee, 0);
-    if item.kind == V_UNKNOWN || has_exclusive_cell(in p, item, 0) {
+    if item.kind == V_UNKNOWN {
         return unknown();
+    }
+    // A borrowed unpack remembers the place the payload goes back to.
+    let mut borrowed_root = none();
+    let mut borrowed_steps = ChunkSeq::new[Step]();
+    if has_exclusive_cell(in p, item, 0) {
+        let root = place_root(in a, e.a, inout borrowed_steps);
+        if root == none() {
+            // A call's result is a temporary that nothing else owns.
+            if expr_at(in a, e.a).kind != EX_CALL {
+                return unknown();
+            }
+        } else {
+            let site = unpack_site(in p, in fr, in entry, root);
+            if site == UNPACK_BORROWED {
+                // The place is shared with the running arm, whose name holds the payload: a
+                // second unpack of it would read the payload as the first one left it.
+                if is_unpacking(in p, root) {
+                    return unknown();
+                }
+                borrowed_root = root;
+            } else if site != UNPACK_MOVED {
+                return unknown();
+            }
+        }
     }
     let before = fr.locals.len();
     if child.kind == PAT_BIND {
+        disown(inout p, child.a);
         fr.locals.push(Local { name: child.a, val: item });
     }
+    let running = p.unpacking.len();
+    if borrowed_root != none() {
+        p.unpacking.push(borrowed_root);
+    }
     let body = evaluate(in a, inout p, inout fr, in entry, list_at(in a, e.b, 1), want, depth);
+    p.unpacking.truncate(running);
+    let held = fr.locals.try_get(before).unwrap_or(Local { name: none(), val: unknown() });
     fr.locals.truncate(before);
+    if p.declined || body.kind == V_NEVER || child.kind != PAT_BIND {
+        return body;
+    }
+    if borrowed_root != none()
+        && !write_back(inout p, inout fr, borrowed_root, in borrowed_steps, held.val)
+    {
+        return unknown();
+    }
     body
+}
+
+// The payload a borrowed arm ends with goes back into the box at `steps` of the local `root`.
+fn write_back(
+    inout p: Prover,
+    inout fr: Frame,
+    root: u32,
+    in steps: ChunkSeq[Step],
+    payload: Val
+) -> bool {
+    if payload.kind == V_UNKNOWN {
+        return false;
+    }
+    let index = local_at(in fr, root);
+    let local = match fr.locals.try_get(index) {
+        Option::Some(l) => l,
+        Option::None => return false,
+    };
+    // The box is rebuilt around the payload the arm ended with.
+    let rebuilt = cell_of(inout p, payload, BOX_LABEL);
+    if rebuilt.kind == V_UNKNOWN {
+        return false;
+    }
+    let renewed = update(inout p, local.val, in steps, 0, rebuilt);
+    let stored = Local { name: local.name, val: renewed };
+    if renewed.kind == V_UNKNOWN || !fr.locals.try_set(index, stored) {
+        return false;
+    }
+    if post_slot(in p, index) {
+        p.dirty = true;
+    }
+    true
 }
 
 // `Ok(e)` or `Err(e)`: the side not built holds the placeholder.
@@ -2139,7 +2294,7 @@ fn read_arm(in a: Ast, pat_id: u32, body: u32) -> Option[Arm] {
 }
 
 // What an arm's pattern binds: the payload slot.
-fn arm_item(in a: Ast, inout p: Prover, scrutinee: Val, arm: Arm) -> Val {
+fn arm_item(in a: Ast, in p: Prover, scrutinee: Val, arm: Arm) -> Val {
     if arm.bound == none() {
         return unit();
     }
@@ -2212,8 +2367,8 @@ fn match_value(
     if scrutinee.width != yes_arm.kids || scrutinee.width != no_arm.kids {
         return unknown();
     }
-    let item = arm_item(in a, inout p, scrutinee, yes_arm);
-    let failure = arm_item(in a, inout p, scrutinee, no_arm);
+    let item = arm_item(in a, in p, scrutinee, yes_arm);
+    let failure = arm_item(in a, in p, scrutinee, no_arm);
     if (yes_arm.bound != none() && !typed(shape_of(item)) && item.kind != V_PRODUCT)
         || (no_arm.bound != none() && !typed(shape_of(failure)) && failure.kind != V_PRODUCT)
     {
@@ -2228,6 +2383,7 @@ fn match_value(
         Option::None => return unknown(),
     };
     if yes_arm.bound != none() {
+        disown(inout p, yes_arm.bound);
         fr.locals.push(Local { name: yes_arm.bound, val: item });
     }
     let yes = evaluate(in a, inout p, inout fr, in entry, some_body, want, depth);
@@ -2240,6 +2396,7 @@ fn match_value(
         Option::None => return unknown(),
     };
     if no_arm.bound != none() {
+        disown(inout p, no_arm.bound);
         fr.locals.push(Local { name: no_arm.bound, val: failure });
     }
     let no = evaluate(in a, inout p, inout fr, in entry, none_body, want, depth);
@@ -2959,7 +3116,7 @@ fn keeps_field_invariant(
     value: Val,
     e: ExprNode
 ) -> bool {
-    if steps.len() == 0 {
+    if steps.is_empty() {
         return true;
     }
     // A predicate on a field that holds a struct (`{ v: P | v.n < 10 }`)
@@ -3198,11 +3355,10 @@ fn exclusive_cell(in p: Prover, v: Val) -> bool {
 }
 
 fn cell_of(inout p: Prover, content: Val, label: u32) -> Val {
-    let mut kids = ChunkSeq::new[Val]();
-    let mut labels = ChunkSeq::new[u32]();
-    kids.push(content);
-    labels.push(label);
-    make_product(inout p, in kids, in labels)
+    let mark = p.pending_kids.len();
+    p.pending_kids.push(content);
+    p.pending_labels.push(label);
+    make_product(inout p, mark)
 }
 
 // A copy of a product keeps a cell's label: contention is not undone by
@@ -3296,17 +3452,16 @@ fn contend(inout p: Prover, v: Val, depth: u64) -> Val {
         }
         return cell_of(inout p, renewed, CONTENDED_LABEL);
     }
-    let mut kids = ChunkSeq::new[Val]();
-    let mut labels = ChunkSeq::new[u32]();
+    let mark = p.pending_kids.len();
     for i in 0..v.width {
         let item = contend(inout p, kid(in p, v, i), depth +% 1);
         if item.kind == V_UNKNOWN {
-            return unknown();
+            return abandon_product(inout p, mark);
         }
-        kids.push(item);
-        labels.push(p.labels.try_get(v.at +% i).unwrap_or(none()));
+        p.pending_kids.push(item);
+        p.pending_labels.push(p.labels.try_get(v.at +% i).unwrap_or(none()));
     }
-    make_product(inout p, in kids, in labels)
+    make_product(inout p, mark)
 }
 
 // Every local that holds a cell may be shared by workers from here on.
@@ -3499,17 +3654,12 @@ fn place_shape(
 }
 
 // The value of a module constant with an integer value, which a predicate may
-// name like a literal. A typed constant's use is lowered to a call of its
-// `const$NAME` function, so the constant is found by that function's name.
+// name like a literal. A constant's use stays a name, so the constant is found
+// by its own name.
 fn constant_term(in a: Ast, inout p: Prover, e: ExprNode, want: Shape) -> Option[Term] {
-    let callee = expr_at(in a, e.a);
-    if callee.kind != EX_NAME || list_len(in a, e.c) != 0 {
-        return Option::None;
-    }
     for i in 0..a.constants.len() {
         let c = a.constants.try_get(i)?;
-        let getter = a.fns.get(idx_from_raw[FnNode](c.function))?;
-        if getter.name != callee.a {
+        if c.name != e.a {
             continue;
         }
         if c.literal == none() || lit_at(in a, c.literal).kind != LIT_INT {
@@ -3584,8 +3734,10 @@ fn encode(
         let v = fit(inout p, literal_value(in a, e), want);
         return term_of(in p, v);
     }
-    if e.kind == EX_CALL {
-        return constant_term(in a, inout p, e, want);
+    if e.kind == EX_NAME {
+        if let Option::Some(t) = constant_term(in a, inout p, e, want) {
+            return Option::Some(t);
+        }
     }
     if e.kind == EX_NAME || e.kind == EX_FIELD || e.kind == EX_INDEX {
         return term_of(in p, place_value(in a, in p, in pred, value, in old, id));
@@ -4442,6 +4594,8 @@ fn block_value(
                 return unknown();
             }
         }
+        disown(inout p, pat.a);
+        p.owned.push(OwnedLocal { name: pat.a, index: fr.locals.len() });
         fr.locals.push(Local { name: pat.a, val: value });
     }
     // A `ghost ..` tail is the ghost result of a runtime function (#8176): it
@@ -4631,7 +4785,7 @@ fn written_now(in fr: Frame, in site: LoopSite) -> ChunkSeq[Val] {
 // word for the solver to relate, so equalities stay trivial to prove. Whether
 // a local equals the index is the alive state of its equality candidate.
 fn bind_index_equalities(
-    inout p: Prover,
+    in p: Prover,
     inout fr: Frame,
     in site: LoopSite,
     in inf: @vesper/sundance::refine::Inference,
@@ -4678,7 +4832,7 @@ fn start_iteration(
         p.declined = true;
         return unknown();
     }
-    let ws = bind_index_equalities(inout p, inout fr, in site, in inf, in cands, k, in havoc);
+    let ws = bind_index_equalities(in p, inout fr, in site, in inf, in cands, k, in havoc);
     let above = apply(inout p, Op::TermLe, site.lo, k, site.outer);
     let below = apply(inout p, Op::TermLt, k, site.hi, site.outer);
     if p.declined
@@ -4720,6 +4874,7 @@ fn run_iteration(
     depth: u64
 ) -> u64 {
     let saved = fr.locals.len();
+    disown(inout p, site.var);
     fr.locals.push(Local { name: site.var, val: k });
     fr.reach = site.outer;
     let _ = evaluate(in a, inout p, inout fr, in entry, site.body, unknown_shape(), depth);
@@ -4832,6 +4987,7 @@ fn for_value(
         p.quiet = was_quiet;
         return unknown();
     }
+    disown(inout p, pat.a);
     fr.locals.push(Local { name: pat.a, val: probe_k });
     let _ = evaluate(in a, inout p, inout fr, in entry, e.c, unknown_shape(), depth);
     fr.locals.truncate(saved);
@@ -4956,7 +5112,7 @@ fn for_value(
     };
     let exit_index = choose(inout p, wire, hi, lo);
     let exits = bind_index_equalities(
-        inout p,
+        in p,
         inout fr,
         in site,
         in inf,
@@ -5108,6 +5264,12 @@ fn call_modelled(
             Option::Some(v) => v,
             Option::None => return unknown(),
         };
+        // The callee may write the box through this argument while its
+        // payload is bound in the arm, and the write-back would then
+        // overwrite that write with the arm's stale view.
+        if reaches_unpacking(in a, in p, arg.expr) {
+            return unknown();
+        }
         // A ghost parameter has no runtime value to prove anything about.
         if erased(in a, pm.ty) {
             let site = expr_at(in a, arg.expr);
@@ -5650,7 +5812,6 @@ fn scope_call(
         closures.push(arg.expr);
     }
     let mut results = ChunkSeq::new[Val]();
-    let mut labels = ChunkSeq::new[u32]();
     let pending = shape(V_LITERAL, 0);
     for i in 0..SCOPE_ARGS {
         contend_frame(inout p, inout fr);
@@ -5665,13 +5826,18 @@ fn scope_call(
             return unknown();
         }
         results.push(value);
-        labels.push(none());
     }
     contend_frame(inout p, inout fr);
     if p.declined {
         return unknown();
     }
-    make_product(inout p, in results, in labels)
+    // The bodies are evaluated first: each owns the pending suffix while it runs.
+    let mark = p.pending_kids.len();
+    for i in 0..results.len() {
+        p.pending_kids.push(results.try_get(i).unwrap_or(unknown()));
+        p.pending_labels.push(none());
+    }
+    make_product(inout p, mark)
 }
 
 fn arg_at(in a: Ast, e: ExprNode, i: u64) -> Option[ArgNode] {
@@ -5986,7 +6152,7 @@ fn refined_field_labels(in a: Ast) -> ChunkSeq[u32] {
 }
 
 // Whether the place `id` runs through a field of one of `labels`.
-fn place_through(in a: Ast, id: u32, in labels: ChunkSeq[u32]) -> bool {
+fn place_through(in a: Ast, id: u32, in labels: Slice[u32]) -> bool {
     let mut at = id;
     for _ in 0..PLACE_DEPTH {
         let e = expr_at(in a, at);
@@ -6011,7 +6177,7 @@ fn place_through(in a: Ast, id: u32, in labels: ChunkSeq[u32]) -> bool {
 // method receiver. Building a struct is `EX_STRUCT`, handled by the caller.
 fn writes_refined_field(in a: Ast, f: FnNode) -> bool {
     let labels = refined_field_labels(in a);
-    if labels.len() == 0 {
+    if labels.is_empty() {
         return false;
     }
     // A pattern that names the struct can bind a field by `inout`
@@ -6165,6 +6331,8 @@ fn verify_function(in a: Ast, f: FnNode, builtin_from: u64, user_end: u64) -> De
         result_ty: f.result,
         result_pred: no_pred,
         posts: ChunkSeq::new[Post](),
+        owned: ChunkSeq::new[OwnedLocal](),
+        unpacking: ChunkSeq::new[u32](),
         builtins: builtin_flags(in a, builtin_from, user_end),
         start: f.start,
         end: f.end
@@ -6542,7 +6710,7 @@ pub fn prove_module(in a: Ast, builtin_from: u64, user_end: u64) -> Decision {
     // only a direct call is checked against a contract. A local destination
     // and an `out` argument to a plain function are modelled here.
     let injected = builtin_flags(in a, builtin_from, user_end);
-    if unmodelled_destinations(in a, in injected)
+    if unmodelled_destinations(in a, in injected.as_slice())
         || contracted_reference(in a)
         || method_contract(in a)
         || incomplete_alias(in a)
@@ -6572,7 +6740,7 @@ pub fn prove_module(in a: Ast, builtin_from: u64, user_end: u64) -> Decision {
     Decision::ContractVerified
 }
 
-fn unmodelled_destinations(in a: Ast, in injected: ChunkSeq[bool]) -> bool {
+fn unmodelled_destinations(in a: Ast, in injected: Slice[bool]) -> bool {
     for i in 0..a.fns.len() {
         let f = match a.fns.at(i) {
             Option::Some(v) => v,
