@@ -104,6 +104,89 @@ pub fn contains_pattern_rests(in ast: IrAst, in names: Names) -> bool {
     first_pattern_rest(in ast, names.lookup(in PATTERN_REST.as_bytes())) < ast.pts.len()
 }
 
+// An explicit field floor cannot make an intrinsically Linear component
+// disposable. Look through each field's own type, against the actual type
+// arguments, rather than its declared floor.
+fn rest_conceals_linear(
+    in types: Types,
+    in names: Names,
+    in world: World,
+    ty: u32,
+    in bounds: Bounds,
+    depth: u64,
+    inout remaining: u64
+) -> bool {
+    if remaining == 0 || depth == TYPE_DEPTH_LIMIT {
+        return true;
+    }
+    remaining = remaining -% 1;
+    if read_mode(in types, in names, in world, ty, in bounds) == TyMode::Linear {
+        return true;
+    }
+    let node = types.node(ty);
+    let next = depth +% 1;
+    if node.kind == TyKind::Tuple {
+        for i in 0..w(node.n) {
+            if rest_conceals_linear(
+                in types,
+                in names,
+                in world,
+                types.arg(ty, i),
+                in bounds,
+                next,
+                inout remaining
+            ) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if node.kind != TyKind::Named {
+        return false;
+    }
+    let index = world.lookup(node.name);
+    if index == NONE32 {
+        return false;
+    }
+    let adt = world.adt(index);
+    let mut component = bounds_new();
+    for i in 0..w(adt.gn) {
+        if i < w(node.n)
+            && rest_conceals_linear(
+                in types,
+                in names,
+                in world,
+                types.arg(ty, i),
+                in bounds,
+                next,
+                inout remaining
+            )
+        {
+            return true;
+        }
+        let param = world.generic(w(adt.ga) +% i);
+        component.set(param.name, TyMode::Copy);
+    }
+    for i in 0..w(adt.vn) {
+        let variant = world.variant(w(adt.va) +% i);
+        for j in 0..w(variant.fc) {
+            let field = world.field(w(variant.fa) +% j);
+            if rest_conceals_linear(
+                in types,
+                in names,
+                in world,
+                field.ty,
+                in component,
+                next,
+                inout remaining
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // An owned rest may discard Copy or Affine omitted fields, rejecting Linear
 // ones. A borrowed rest leaves all omitted fields with the borrowed value.
 fn expand_pattern_rests(inout lc: LowerCtx) {
@@ -170,8 +253,15 @@ fn expand_pattern_rests(inout lc: LowerCtx) {
             if present.try_get(j).unwrap_or(1) == 0 {
                 let field = lc.world.field(w(variant.fa) +% j);
                 if field.modality == FIELD_MODALITY_LINEAR
-                    || read_mode(in lc.types, in lc.names, in lc.world, field.ty, in bounds)
-                        == TyMode::Linear
+                    || rest_conceals_linear(
+                        in lc.types,
+                        in lc.names,
+                        in lc.world,
+                        field.ty,
+                        in bounds,
+                        0,
+                        inout remaining
+                    )
                 {
                     valid = false;
                     break;
@@ -693,15 +783,7 @@ fn lower_pat(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, pat_id: u32) -> 
         let first = lower_range_bound(inout lc, in ast, mod_idx, p.a);
         let last = lower_range_bound(inout lc, in ast, mod_idx, p.b);
         let idx = lc.ir.pts.len();
-        lc.ir.pts.push(Pt {
-            kind: Pat::Range,
-            s0,
-            s1,
-            a: first,
-            b: last,
-            c: widen_u64(p.c),
-            n: 0
-        });
+        lc.ir.pts.push(Pt { kind: Pat::Range, s0, s1, a: first, b: last, c: widen_u64(p.c), n: 0 });
         return idx;
     }
     // Pat::Constructor (kind 5)
