@@ -190,6 +190,7 @@ Measured:
 | `vesper-serde` | 40 | 35 (4 have no test calling them) | 1,082 (of 1.8 million), 201 in sessions; 413 `number_decode` and 89 `value_write` rows (and 89 `value_size`) are float boundaries | 1 test, 36 s, passes | 8 of 8 caught |
 | `vesper-silicon` | 106 | 92 | 1,371 (of 1.9 million), 877 in sessions | 1 test, 43 s, passes | 8 of 8 caught |
 | `vesper-crucible` | 39 | 36 (3 have no test calling them) | 7,320 (of 3.7 million), nearly all in sessions, kept under the 400M test fuel; the explorer and fuzzer sessions come from `tests/record_depth.rs` | 1 test, 85 s on the tag's compiler, passes | 5 of 5 caught (an unbounded-DPOR mutant no recorded call can see was dropped) |
+| `vesper-alloc` | 25 | 25 | 2,643 session rows (of 17 million), 47 `config_check` rows trimmed to 12 | 1 test, 44 s on the tag's compiler, passes | 5 of 5 caught |
 
 `vesper-bench` has `i64`, slices of structs and struct-payload enums; `vesper-kinetic` has
 floats and `&mut [T]` buffers. The glue type-checked on the first run for each. Functions not
