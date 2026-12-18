@@ -406,6 +406,38 @@ fn push_text(
     add_node(inout d, kind, s, e, width, 1)
 }
 
+// The text of a `// fmt: off` region: `src[s..e]` as it is, with each of its
+// comments a `Doc::Comment` of its own so the proof model still lists them.
+fn push_region(inout d: Doc, in src: Slice[u8], s: u64, e: u64) -> u64 eff [Fail[FmtFail]] {
+    let mut diags = diags_new();
+    let t = lex_with_limits(in src[s..e], inout diags, HARD_SOURCE_BYTES, HARD_TOKENS, 1);
+    if t.rejected || !diags.code.is_empty() {
+        return push_text(inout d, in src, s, e, false);
+    }
+    let mut ids = ChunkSeq::new[u32]();
+    let mut at = s;
+    for i in 0..t.kind.len() {
+        let k = t.kind.try_get(i).unwrap_or(0);
+        if k != K_COMMENT && k != K_BLOCK_COMMENT {
+            continue;
+        }
+        let cs = s +% widen_u64(t.start.try_get(i).unwrap_or(0));
+        let ce = s +% token_end(in t, i);
+        if cs > at {
+            ids.push(wrapping_u32(push_text(inout d, in src, at, cs, false)));
+        }
+        ids.push(wrapping_u32(push_text(inout d, in src, cs, ce, true)));
+        at = ce;
+    }
+    if ids.is_empty() {
+        return push_text(inout d, in src, s, e, false);
+    }
+    if at < e {
+        ids.push(wrapping_u32(push_text(inout d, in src, at, e, false)));
+    }
+    push_concat(inout d, in ids.as_slice())
+}
+
 // A leaf without a source range: `HardLine`, `SoftLineOrSpace`,
 // `SoftLineOrEmpty`, `Text(" ")` or `Text("\n")`.
 fn push_leaf(
@@ -2924,11 +2956,15 @@ fn sequence(
             };
             delimited(in at, inout pos, layout, in line, inout d, in src)
         } else {
-            (
-                push_text(inout d, in src, cs, ce, c == K_COMMENT || c == K_BLOCK_COMMENT),
-                false,
-                false
-            )
+            let node = if c == K_STRING
+                && pos >= 2
+                && is_fmt_marker(in src, in at, pos -% 2, in FMT_OFF)
+            {
+                push_region(inout d, in src, cs, ce)
+            } else {
+                push_text(inout d, in src, cs, ce, c == K_COMMENT || c == K_BLOCK_COMMENT)
+            };
+            (node, false, false)
         };
         if is_block && !soft_block {
             output.push(wrapping_u32(node));
@@ -5758,6 +5794,22 @@ test {
                 in "// fmt: off\nfn   a( )->u64{1}\nfn   b( )->u64{2}\n// fmt: on\nfn c() -> u64 {\n    3\n}\n",
                 in "// fmt: off\nfn   a( )->u64{1}\nfn   b( )->u64{2}\n// fmt: on\nfn c() -> u64 {\n    3\n}\n"
             )
+    }
+
+    // The proof model lists a region's comments like any others.
+    fn test_fmt_off_comments_stay_in_the_proof_model() -> bool {
+        let pl = proof_limits_default();
+        let lim = proof_format_limits();
+        let mut w = Work { used: 0, max: lim.max_work +% pl.max_work };
+        w.used = pl.max_work;
+        let src = "fn f() -> u64 {\n    // fmt: off\n    let m = [1,0, // row one\n             0,1  /* row two */];\n    // fmt: on\n    0\n}\n";
+        let v = handle Fail[FmtFail] in {
+            capture(in src.as_bytes(), in lim, inout w, in pl)
+        } with {
+            return v => v,
+            raise(e, _k) => verified_fail(ProofFail { code: P_FORMATTER, resource: 0, fmt: e }),
+        };
+        v.fail.code == P_NONE && v.model.comments == 4
     }
 
     fn test_ch3_four_axis_struct_decls() -> bool {
