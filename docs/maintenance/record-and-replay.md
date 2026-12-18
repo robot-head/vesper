@@ -189,7 +189,7 @@ Measured:
 | `vesper-kinetic` | 76 | 46 | 495 (of 5.2 million) | 46 of 46 pass, 2.5 min | 1 of 1 caught |
 | `vesper-serde` | 40 | 35 (4 have no test calling them) | 1,082 (of 1.8 million), 201 in sessions; 413 `number_decode` and 89 `value_write` rows (and 89 `value_size`) are float boundaries | 1 test, 36 s, passes | 8 of 8 caught |
 | `vesper-silicon` | 106 | 92 | 1,371 (of 1.9 million), 877 in sessions | 1 test, 43 s, passes | 8 of 8 caught |
-| `vesper-crucible` | 39 | 36 (3 have no test calling them) | 12,650 (of 3.7 million), nearly all in sessions; 4,700 come from `tests/record_depth.rs` | 1 test, about 110 s on the tag's compiler, passes | 6 of 6 caught |
+| `vesper-crucible` | 39 | 36 (3 have no test calling them) | 7,320 (of 3.7 million), nearly all in sessions, kept under the 400M test fuel; the explorer and fuzzer sessions come from `tests/record_depth.rs` | 1 test, 85 s on the tag's compiler, passes | 5 of 5 caught (an unbounded-DPOR mutant no recorded call can see was dropped) |
 
 `vesper-bench` has `i64`, slices of structs and struct-payload enums; `vesper-kinetic` has
 floats and `&mut [T]` buffers. The glue type-checked on the first run for each. Functions not
@@ -361,3 +361,10 @@ returned, so they pin behaviour rather than prove it.
 - The Stage 2 `vesper test` has not run these replays (the box that built them had only
   the tag's compiler): `aspect acceptance test-goldens` in the acceptance job is their
   first Stage 2 run.
+
+## Mutant checks must tell fuel from a mismatch
+
+`vesper test` prints `FAIL ... (execution fuel exhausted)` when a mutant makes the replay slower,
+which looks like a catch. The replay itself must fit the 400M test fuel of `.aspect/goldens.axl`
+with room to spare (the crucible replay at 130 s did not), and a mutant counts as caught only when the
+failure is a mismatch (`assertion failed`), not fuel.
