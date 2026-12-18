@@ -2318,6 +2318,11 @@ fn overflow_argument(in at: Atoms, open: u64, in src: Slice[u8]) -> u64 {
 // A comma edit: the byte offset, the bytes it deletes and whether it inserts a
 // comma there.
 const EDIT_WORDS: u64 = 3;
+// A comma edit's words: where it is, how many bytes it deletes, and whether it
+// inserts a comma.
+const EDIT_AT: u64 = 0;
+const EDIT_LEN: u64 = 1;
+const EDIT_KIND: u64 = 2;
 const EDIT_INSERT: u64 = 1;
 const EDIT_DELETE: u64 = 0;
 const ASCII_COMMA: u8 = 44;
@@ -2362,6 +2367,9 @@ fn list_commas(in at: Atoms, start: u64, open: u8, decl: bool) -> ListCommas {
             depth = depth -% 1;
         } else if k == K_COMMA && depth == 0 && !piped {
             commas = commas +% 1;
+        } else if k == K_SEMI && depth == 0 && open == K_L_BRACKET {
+            // `[x; n]` repeats an element: no comma follows its length.
+            return ListCommas { normal: false, typed: NONE };
         }
     }
     let mut last = close;
@@ -4485,7 +4493,7 @@ pub fn format(
         max_work,
     };
     let mut w = Work { used: 0, max: max_work };
-    format_work(in src, in lim, inout w)
+    format_work(in src, in lim, inout w, true)
 }
 
 // ---------------------------------------------------------------- imports
@@ -4902,7 +4910,7 @@ fn write_item(inout r#out: ChunkSeq[u8], in u: Uses, x: u64) {
 
 // Sort the entries of `rows` (statement or item numbers) by `compare`: an
 // insertion sort, stable, over runs of a few dozen entries.
-fn sort_modules(inout rows: ChunkSeq[u32], in u: Uses) {
+fn sort_modules(inout rows: ChunkSeq[u32], in u: Uses, inout w: Work) eff [Fail[FmtFail]] {
     let mut x: u64 = 1;
     loop {
         if x >= rows.len() {
@@ -4915,6 +4923,7 @@ fn sort_modules(inout rows: ChunkSeq[u32], in u: Uses) {
             }
             let lower = w32(in rows.as_slice(), y -% 1);
             let upper = w32(in rows.as_slice(), y);
+            charge(inout w, 1);
             if compare_modules(in u, lower, upper) != CMP_GREATER {
                 break;
             }
@@ -4926,7 +4935,7 @@ fn sort_modules(inout rows: ChunkSeq[u32], in u: Uses) {
     }
 }
 
-fn sort_items(inout rows: ChunkSeq[u32], in u: Uses) {
+fn sort_items(inout rows: ChunkSeq[u32], in u: Uses, inout w: Work) eff [Fail[FmtFail]] {
     let mut x: u64 = 1;
     loop {
         if x >= rows.len() {
@@ -4939,6 +4948,7 @@ fn sort_items(inout rows: ChunkSeq[u32], in u: Uses) {
             }
             let lower = w32(in rows.as_slice(), y -% 1);
             let upper = w32(in rows.as_slice(), y);
+            charge(inout w, 1);
             if compare_items(in u, lower, upper) != CMP_GREATER {
                 break;
             }
@@ -4952,12 +4962,18 @@ fn sort_items(inout rows: ChunkSeq[u32], in u: Uses) {
 
 // The statements `a..b` merged by module, with sorted names and modules, one
 // per line.
-fn write_run(inout r#out: ChunkSeq[u8], in u: Uses, a: u64, b: u64) {
+fn write_run(
+    inout r#out: ChunkSeq[u8],
+    in u: Uses,
+    a: u64,
+    b: u64,
+    inout w: Work,
+) eff [Fail[FmtFail]] {
     let mut order = ChunkSeq::new[u32]();
     for s in a..b {
         order.push(wrapping_u32(s));
     }
-    sort_modules(inout order, in u);
+    sort_modules(inout order, in u, inout w);
     let arena = u.arena.as_slice();
     let mut wrote = false;
     for p in 0..order.len() {
@@ -4977,7 +4993,7 @@ fn write_run(inout r#out: ChunkSeq[u8], in u: Uses, a: u64, b: u64) {
                 names.push(wrapping_u32(first +% j));
             }
         }
-        sort_items(inout names, in u);
+        sort_items(inout names, in u, inout w);
         let mut unique = ChunkSeq::new[u32]();
         for j in 0..names.len() {
             let item = w32(in names.as_slice(), j);
@@ -5014,7 +5030,11 @@ fn write_run(inout r#out: ChunkSeq[u8], in u: Uses, a: u64, b: u64) {
 
 // `src` with each run of its `use` statements normalized, or nothing when
 // every run already is.
-fn normalize_uses(in src: Slice[u8], in t: Tokens) -> ChunkSeq[u8] {
+fn normalize_uses(
+    in src: Slice[u8],
+    in t: Tokens,
+    inout w: Work,
+) -> ChunkSeq[u8] eff [Fail[FmtFail]] {
     let u = collect_uses(in src, in t);
     let count = u.first.len();
     let mut r#out = ChunkSeq::new[u8]();
@@ -5036,7 +5056,7 @@ fn normalize_uses(in src: Slice[u8], in t: Tokens) -> ChunkSeq[u8] {
             changed = true;
             let start = tok_start(in t, w32(in u.first.as_slice(), a));
             r#out.extend(src[cursor..start]);
-            write_run(inout r#out, in u, a, b);
+            write_run(inout r#out, in u, a, b, inout w);
             cursor = tok_end(in t, w32(in u.last.as_slice(), b -% 1));
         }
         a = b;
@@ -5049,7 +5069,9 @@ fn normalize_uses(in src: Slice[u8], in t: Tokens) -> ChunkSeq[u8] {
 }
 
 // `format_with_work`: `format` charging `w`, which the recovery formatter
-// shares across its declarations. The source's imports are normalized, then
+// shares across its declarations. Unless `normalize` is false (a recovery
+// declaration, whose tokens the recovery check compares exactly), the source's
+// imports are normalized, then
 // it is laid out: a list's trailing comma follows whether the list breaks
 // (`list_commas`), which only the layout's own output shows, so the output's
 // layout is read for the commas it needs, and the source with them laid out
@@ -5058,20 +5080,27 @@ fn format_work(
     in src: Slice[u8],
     in lim: Limits,
     inout w: Work,
+    normalize: bool,
 ) -> ChunkSeq[u8] eff [Fail[FmtFail]] {
     if src.len() > lim.max_input_bytes {
         fail(E_INPUT);
     }
     let g = gate_once(in src, in lim, inout w);
-    let rewritten = if g.opaque {
+    let rewritten = if g.opaque || !normalize {
         ChunkSeq::new[u8]()
     } else {
-        normalize_uses(in src, in g.t)
+        normalize_uses(in src, in g.t, inout w)
     };
+    // Texts the rounds produce are held to the output allowance: laying a
+    // source out can grow it past the input allowance.
+    let mut made = lim;
+    if lim.max_output_bytes > lim.max_input_bytes {
+        made.max_input_bytes = lim.max_output_bytes;
+    }
     let mut round = if rewritten.is_empty() {
         format_round(in src, sink g, in lim, inout w)
     } else {
-        if rewritten.len() > lim.max_input_bytes {
+        if rewritten.len() > made.max_input_bytes {
             fail(E_INPUT);
         }
         let regated = gate_once(in rewritten.as_slice(), in lim, inout w);
@@ -5079,15 +5108,15 @@ fn format_work(
     };
     let mut rounds: u64 = 0;
     loop {
-        if round.edits.is_empty() {
+        if !normalize || round.edits.is_empty() {
             return round.output;
         }
         rounds = rounds +% 1;
         if rounds > MAX_COMMA_ROUNDS {
             fail(E_IDEMPOTENT);
         }
-        let next = apply_edits(in round.output.as_slice(), in round.edits.as_slice());
-        if next.len() > lim.max_input_bytes {
+        let next = apply_edits(in round.output.as_slice(), in round.edits.as_slice(), inout w);
+        if next.len() > made.max_input_bytes {
             fail(E_INPUT);
         }
         let again = gate_once(in next.as_slice(), in lim, inout w);
@@ -5107,8 +5136,13 @@ struct Round {
 }
 
 // The comma edits applied to `text`, in order of their offsets.
-fn apply_edits(in text: Slice[u8], in edits: Slice[u32]) -> ChunkSeq[u8] {
+fn apply_edits(
+    in text: Slice[u8],
+    in edits: Slice[u32],
+    inout w: Work,
+) -> ChunkSeq[u8] eff [Fail[FmtFail]] {
     let count = edits.len() / EDIT_WORDS;
+    charge(inout w, text.len());
     let mut order = ChunkSeq::new[u32]();
     for e in 0..count {
         order.push(wrapping_u32(e));
@@ -5125,7 +5159,10 @@ fn apply_edits(in text: Slice[u8], in edits: Slice[u32]) -> ChunkSeq[u8] {
             }
             let lower = w32(in order.as_slice(), y -% 1);
             let upper = w32(in order.as_slice(), y);
-            if w32(in edits, lower *% EDIT_WORDS) <= w32(in edits, upper *% EDIT_WORDS) {
+            charge(inout w, 1);
+            if w32(in edits, (lower *% EDIT_WORDS) +% EDIT_AT)
+                <= w32(in edits, (upper *% EDIT_WORDS) +% EDIT_AT)
+            {
                 break;
             }
             let _ = order.try_set(y -% 1, wrapping_u32(upper));
@@ -5138,16 +5175,16 @@ fn apply_edits(in text: Slice[u8], in edits: Slice[u32]) -> ChunkSeq[u8] {
     let mut cursor: u64 = 0;
     for p in 0..count {
         let row = w32(in order.as_slice(), p) *% EDIT_WORDS;
-        let at = w32(in edits, row);
+        let at = w32(in edits, row +% EDIT_AT);
         if at < cursor {
             continue;
         }
         r#out.extend(text[cursor..at]);
         cursor = at;
-        if w32(in edits, row +% 2) == EDIT_INSERT {
+        if w32(in edits, row +% EDIT_KIND) == EDIT_INSERT {
             r#out.push(ASCII_COMMA);
         } else {
-            cursor = at +% w32(in edits, row +% 1);
+            cursor = at +% w32(in edits, row +% EDIT_LEN);
         }
     }
     r#out.extend(text[cursor..text.len()]);
@@ -5564,7 +5601,7 @@ fn capture(
     // its imports and trailing commas as `format_work` leaves them, which
     // the formatter lays out as itself.
     let mut pre = Work { used: 0, max: w.max };
-    let canonical = format_work(in original, in lim, inout pre);
+    let canonical = format_work(in original, in lim, inout pre, true);
     let src = canonical.as_slice();
     let g = gate_once(in src, in lim, inout w);
     let first = once_tokens(in src, sink g.t, in lim, inout w, g.opaque);
@@ -6022,7 +6059,7 @@ fn format_declaration(
     inout w: Work,
 ) -> Formatted eff [Fail[FmtFail]] {
     handle Fail[FmtFail] in {
-        Formatted { ok: true, r#out: format_work(in piece, in lim, inout w) }
+        Formatted { ok: true, r#out: format_work(in piece, in lim, inout w, false) }
     } with {
         return v => v,
         raise(e, _) => if e.code == E_SYNTAX || e.code == E_MACRO {
@@ -6543,5 +6580,12 @@ test {
 
     fn test_a_one_element_tuple_keeps_its_comma() -> bool {
         formats_to(in "fn f() -> (u64,) { (1,) }\n", in "fn f() -> (u64,) {\n    (1,)\n}\n")
+    }
+
+    fn test_a_repeat_array_takes_no_comma_after_its_length() -> bool {
+        formats_to(
+            in "fn f() -> u64 { let a = [some_long_function_name_one_with_more_letters(111111111, 222222222, 333333333, 444444444, 55555555555); 2]; a[0] }\n",
+            in "fn f() -> u64 {\n    let a = [\n        some_long_function_name_one_with_more_letters(\n            111111111,\n            222222222,\n            333333333,\n            444444444,\n            55555555555,\n        ); 2\n    ];\n    a[0]\n}\n",
+        )
     }
 }
