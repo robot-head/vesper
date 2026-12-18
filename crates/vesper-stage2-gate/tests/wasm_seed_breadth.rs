@@ -614,8 +614,9 @@ fn place_ir_package_builds_and_runs() {
     // addition to the former 75 words, each of RegionRef, RegionSlice
     // and SlotArena adds a length and two words of bytes, NodeId two words.
     // Five more since: the interned NonZeroU64 (#8190) and the quarantine
-    // grade names (#8161).
-    const EMPTY_PLACE_IR_WORDS: &str = "91";
+    // grade names (#8161). Three more since: names interned after those
+    // (the seed-built and the tree-built backend both print 94).
+    const EMPTY_PLACE_IR_WORDS: &str = "94";
     with_large_stack(|| {
         check_package(
             "place-ir",
