@@ -195,7 +195,7 @@ fn struct_fields(
     if !str_is(in f, field(in f, adt, in MEMBER_MODE), in mode.as_bytes())
         || is_true(in f, field(in f, adt, in MEMBER_IS_ENUM))
         || items(in f, generics) != arity(in t, ty)
-        || items(in f, variants) != 1
+        || items(in f, variants) != STRUCT_VARIANTS
     {
         return false;
     }
@@ -205,7 +205,7 @@ fn struct_fields(
         let generic_from = add_name(inout t, in f, item(in f, generics, g), inout generic_to);
         vars_push(inout vars, generic_from, generic_to, arg(in t, ty, g));
     }
-    let declared = field(in f, item(in f, variants, 0), in MEMBER_FIELDS);
+    let declared = field(in f, item(in f, variants, STRUCT_VARIANT), in MEMBER_FIELDS);
     for n in 0..items(in f, declared) {
         let one = item(in f, declared, n);
         let mut field_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -300,8 +300,15 @@ fn frame_type(
     inout error: ChunkSeq[u8],
 ) -> bool {
     if is_named(in t, ty)
-        && arity(in t, ty) == 1
-        && fields_match(in f, adts, inout t, arg(in t, ty, 0), false, in NO_FIELDS.as_bytes())
+        && arity(in t, ty) == FRAME_TYPE_ARGS
+        && fields_match(
+            in f,
+            adts,
+            inout t,
+            arg(in t, ty, TYPE_ARG_FIRST),
+            false,
+            in NO_FIELDS.as_bytes()
+        )
         && fields_match(in f, adts, inout t, ty, true, in FRAME_FIELDS.as_bytes())
     {
         shown.extend(in type_text(in t, ty).as_slice());
@@ -468,6 +475,29 @@ fn u32_result(in t: Types, result: u64) -> bool {
 // `warp_signature`: check the `xdp_*` binding of operation `op` against the
 // shape and return the source type it fixes for each NIC role in `found`;
 // the error text goes to `error`.
+// How many parameters each operation takes, and where the ones a check reads
+// sit among them.
+const HARVEST_PARAMS: u64 = 0;
+const VIEW_PARAMS: u64 = 1;
+const RECYCLE_PARAMS: u64 = 1;
+const TURN_AROUND_PARAMS: u64 = 2;
+const SUBMIT_PARAMS: u64 = 3;
+const PARK_PARAMS: u64 = 1;
+const SPLIT_PARAMS: u64 = 1;
+const ON_ACK_PARAMS: u64 = 1;
+const WAIT_RX_PARAMS: u64 = 1;
+const PARAM_FIRST: u64 = 0;
+const TURN_AROUND_LENGTH: u64 = 1;
+const SUBMIT_PACKET_NUMBER: u64 = 1;
+const SUBMIT_DEPARTURE: u64 = 2;
+const WAIT_RX_TIMEOUT: u64 = 0;
+// A struct has one variant; a frame has one type argument, its typestate.
+const STRUCT_VARIANTS: u64 = 1;
+const STRUCT_VARIANT: u64 = 0;
+const FRAME_TYPE_ARGS: u64 = 1;
+// The first type argument of a generic type (`Option[T]`, `Result[T, E]`).
+const TYPE_ARG_FIRST: u64 = 0;
+
 pub fn warp_signature(
     in f: Doc,
     adts: u64,
@@ -480,22 +510,29 @@ pub fn warp_signature(
     inout error: ChunkSeq[u8],
 ) -> bool {
     let count = params.len();
-    let first = params.try_get(0).unwrap_or(0);
-    let first_pass = passes.try_get(0).unwrap_or(PASS_IN);
+    let first = params.try_get(PARAM_FIRST).unwrap_or(0);
+    let first_pass = passes.try_get(PARAM_FIRST).unwrap_or(PASS_IN);
     let unit = is_unit(in t, result);
     let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if op == OP_HARVEST && count == 0 {
+    if op == OP_HARVEST && count == HARVEST_PARAMS {
         if !(named_is(in t, result, in TYPE_OPTION) && arity(in t, result) == OPTION_ARGS) {
             put_text(inout error, in "harvest must return Option[<RX frame>]");
             return false;
         }
-        if !frame_type(in f, adts, inout t, arg(in t, result, 0), inout shown, inout error) {
+        if !frame_type(
+            in f,
+            adts,
+            inout t,
+            arg(in t, result, TYPE_ARG_FIRST),
+            inout shown,
+            inout error
+        ) {
             return false;
         }
         fix(inout found, ROLE_RX_FRAME, in shown);
         return true;
     }
-    if op == OP_VIEW && count == 1 {
+    if op == OP_VIEW && count == VIEW_PARAMS {
         if !shape(first_pass == PASS_IN, op, inout error) {
             return false;
         }
@@ -510,7 +547,7 @@ pub fn warp_signature(
         fix(inout found, ROLE_VIEW, in view);
         return true;
     }
-    if op == OP_RECYCLE && count == 1 {
+    if op == OP_RECYCLE && count == RECYCLE_PARAMS {
         if !shape(first_pass == PASS_SINK && unit, op, inout error) {
             return false;
         }
@@ -520,9 +557,10 @@ pub fn warp_signature(
         fix(inout found, ROLE_RX_FRAME, in shown);
         return true;
     }
-    if op == OP_TURN_AROUND && count == 2 {
+    if op == OP_TURN_AROUND && count == TURN_AROUND_PARAMS {
         if !shape(
-            first_pass == PASS_SINK && scalar(in passes, in params, in t, 1, in TYPE_U32),
+            first_pass == PASS_SINK
+                && scalar(in passes, in params, in t, TURN_AROUND_LENGTH, in TYPE_U32),
             op,
             inout error,
         ) {
@@ -539,11 +577,11 @@ pub fn warp_signature(
         fix(inout found, ROLE_TX_FRAME, in tx);
         return true;
     }
-    if op == OP_SUBMIT && count == 3 {
+    if op == OP_SUBMIT && count == SUBMIT_PARAMS {
         if !shape(
             first_pass == PASS_SINK
-                && scalar(in passes, in params, in t, 1, in TYPE_U64)
-                && scalar(in passes, in params, in t, 2, in TYPE_U64),
+                && scalar(in passes, in params, in t, SUBMIT_PACKET_NUMBER, in TYPE_U64)
+                && scalar(in passes, in params, in t, SUBMIT_DEPARTURE, in TYPE_U64),
             op,
             inout error,
         ) {
@@ -568,7 +606,7 @@ pub fn warp_signature(
         fix(inout found, ROLE_LEASE, in lease);
         return true;
     }
-    if op == OP_PARK && count == 1 {
+    if op == OP_PARK && count == PARK_PARAMS {
         if !shape(first_pass == PASS_SINK && unit, op, inout error) {
             return false;
         }
@@ -581,7 +619,7 @@ pub fn warp_signature(
         fix(inout found, ROLE_TX_FRAME, in held);
         return true;
     }
-    if op == OP_SPLIT_SHORT_HEADER && count == 1 {
+    if op == OP_SPLIT_SHORT_HEADER && count == SPLIT_PARAMS {
         if !shape(first_pass == PASS_IN, op, inout error) {
             return false;
         }
@@ -590,7 +628,14 @@ pub fn warp_signature(
             return false;
         }
         let mut header: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        if !header_type(in f, adts, inout t, arg(in t, result, 0), inout header, inout error) {
+        if !header_type(
+            in f,
+            adts,
+            inout t,
+            arg(in t, result, TYPE_ARG_FIRST),
+            inout header,
+            inout error
+        ) {
             return false;
         }
         if !view_type(in f, adts, inout t, first, inout shown, inout error) {
@@ -600,7 +645,7 @@ pub fn warp_signature(
         fix(inout found, ROLE_HEADER, in header);
         return true;
     }
-    if op == OP_ON_ACK && count == 1 {
+    if op == OP_ON_ACK && count == ON_ACK_PARAMS {
         if !shape(first_pass == PASS_IN, op, inout error) {
             return false;
         }
@@ -613,7 +658,7 @@ pub fn warp_signature(
             in f,
             adts,
             inout t,
-            arg(in t, result, 0),
+            arg(in t, result, TYPE_ARG_FIRST),
             inout summary,
             inout error
         ) {
@@ -626,9 +671,9 @@ pub fn warp_signature(
         fix(inout found, ROLE_ACK, in summary);
         return true;
     }
-    if op == OP_WAIT_RX && count == 1 {
+    if op == OP_WAIT_RX && count == WAIT_RX_PARAMS {
         return shape(
-            scalar(in passes, in params, in t, 0, in TYPE_U64)
+            scalar(in passes, in params, in t, WAIT_RX_TIMEOUT, in TYPE_U64)
                 && type_name_is(in t, result, in TYPE_U64),
             op,
             inout error,
