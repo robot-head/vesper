@@ -340,6 +340,19 @@ Lean replay lane takes them.
 A fixture whose files embed absolute paths (the dependency path of a `Loom.toml`, a temporary file name inside a source) cannot replay on another host: the replay restores file contents verbatim and expands `$R` and `$S` only in arguments. Five `vsys_packages` rows had them and were dropped; check a new recording with `grep 2f686f6d652f` (the hex of `/home/`) and `2f746d702f` (`/tmp/`).
 
 
+Part 3 of the command-line tests (#8342) was recorded on the Stage 2 `vesper` built from main
+(`bazel build //:vesper_shipped_stage2`, about two hours on a 15 GB box with a 24 GB swap file; the
+CLI exe step peaks near 11 GB), with the main test sources compiled in the tag worktree and the tool
+exes built by that compiler (`vesper build packages/vesper-tool-<name>`). 1,832 rows from 60 test
+binaries, trimmed to the replay packages `tests/cli/{tools,bench,tool-kits,forge,lint,doc,test-runner,
+package,lsp,capability,sim,misc}` (each under 1 MiB of golden), each replayed clean on that compiler.
+Rows whose output cannot repeat are dropped: a timing field (`render_us`), a working directory the shim
+recorded as the scratch directory though the test ran in the repository, and a pid in a path. The tests of
+`cas_cli`, `highlight_cli` and `attestation_import_cli` are replaced by their rows, and `vesper-chrono`,
+`vesper-ebpf` objects the other tests built in process are now fixtures (`tests/fixtures/chrono_bundles`,
+`tests/fixtures/ebpf_cli`), so `vesper-cli-tests` no longer depends on `vesper-bench`, `vesper-chrono`,
+`vesper-ebpf`, `vesper-ffi`, `vesper-highlight` or `vesper-loom-cas`.
+
 Tests that inspect more than output (files the command wrote, a long-running server, a
 signal) need the interactive half of the black box (`start_piped`, `poll`); they are a
 small share of the 146 files (`lsp_cli`, `anvil_cli`, `*_serve`).
