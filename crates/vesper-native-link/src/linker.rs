@@ -147,21 +147,26 @@ fn decode_hex<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<u
 
 /// Bits in one hex digit.
 const NIBBLE_BITS: u32 = 4;
+/// The distinct values of a byte: the size of the digit table.
+const BYTE_VALUES: usize = u8::MAX as usize + 1;
+const LOWER_HEX_DIGITS: &[u8] = b"0123456789abcdef";
+const UPPER_HEX_DIGITS: &[u8] = b"0123456789ABCDEF";
+/// What the digit table holds for a byte that is no hex digit.
+const NOT_A_DIGIT: u8 = u8::MAX;
 
 /// The value of an ASCII hex digit, from a table the compiler builds once.
 fn hex_digit(digit: u8) -> Option<u8> {
-    const TABLE: [u8; 256] = {
-        const INVALID: u8 = u8::MAX;
-        let mut table = [INVALID; 256];
+    const TABLE: [u8; BYTE_VALUES] = {
+        let mut table = [NOT_A_DIGIT; BYTE_VALUES];
         let mut value = 0;
-        while value < 16 {
-            table[b"0123456789abcdef"[value] as usize] = value as u8;
-            table[b"0123456789ABCDEF"[value] as usize] = value as u8;
+        while value < LOWER_HEX_DIGITS.len() {
+            table[LOWER_HEX_DIGITS[value] as usize] = value as u8;
+            table[UPPER_HEX_DIGITS[value] as usize] = value as u8;
             value += 1;
         }
         table
     };
-    Some(TABLE[digit as usize]).filter(|&value| value != u8::MAX)
+    Some(TABLE[digit as usize]).filter(|&value| value != NOT_A_DIGIT)
 }
 
 enum Symbol {
