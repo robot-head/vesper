@@ -164,6 +164,47 @@ fn scenario_decode_answers_like_serde_json() {
     assert!(cases >= MIN_DECODE_CASES, "{cases}");
 }
 
+/// Version 2 scenarios with what the decode, the header, the counts and
+/// `model::validate` said of each (`null`: the model is valid and the
+/// bindings and tasks are the part this port does not check yet, see the
+/// port notes of #8268). Recorded from serde_json 1.0 and the code of
+/// `scenario::validate` and `model::validate` over the Rust `Scenario` and
+/// `ModelSpec` types for random mutations of a base scenario (a Warp section
+/// excluded: the port declines it): wrong types and unknown fields at every
+/// level, the bounds, unknown and repeated names, endpoints, links,
+/// partitions, failures, crash and restart orders and the instance budget.
+const MODEL_CASES: &str = include_str!("../../../tests/fixtures/sim/model.jsonl");
+
+/// What the command prints for a scenario whose model is valid.
+const MODEL_NOT_PORTED: &str =
+    "vesper-sim: a scenario with a model section is not ported to Vesper yet (#8268)\n";
+
+/// Fewer cases than this means the golden lost its coverage (it holds 208).
+const MIN_MODEL_CASES: usize = 200;
+
+#[test]
+fn model_answers_like_the_rust_session() {
+    let f = Fixture::new();
+    f.write("ok.ves", DECODE_PROGRAM);
+    let mut cases = 0;
+    for line in MODEL_CASES.lines() {
+        let case: serde_json::Value = serde_json::from_str(line).unwrap();
+        let input = case["input"].as_str().unwrap();
+        f.write("scenario.json", input);
+        let expected = match case["expected"].as_str() {
+            Some(message) => format!("vesper-sim: invalid scenario: {message}\n"),
+            None => MODEL_NOT_PORTED.to_string(),
+        };
+        assert_eq!(
+            failed(&f.sim(&["record", "ok.ves", "scenario.json"])),
+            expected,
+            "{input}"
+        );
+        cases += 1;
+    }
+    assert!(cases >= MIN_MODEL_CASES, "{cases}");
+}
+
 /// The program `scenario::validate` checks `VALIDATE_CASES` against.
 const VALIDATE_PROGRAM: &str = include_str!("../../../tests/fixtures/sim/validate.ves");
 
