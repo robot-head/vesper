@@ -164,6 +164,43 @@ test {
 "#,
         "tuple_bytes.ves:11:5: PASS test_pair (ok) [evaluator]\ntuple_bytes.ves:16:5: PASS test_pair_differs (ok) [evaluator]\ntuple_bytes.ves:21:5: PASS test_annotated (ok) [evaluator]\ntuple_bytes.ves:27:5: PASS test_suffixed (ok) [evaluator]\ntuple_bytes.ves:32:5: PASS test_destructured (ok) [evaluator]\ntuple_bytes.ves:38:5: PASS test_left_literal (ok) [evaluator]\ntuple_bytes.ves:43:5: PASS test_wide_tuple (ok) [evaluator]\ntests: 7 passed, 0 failed (0 file error(s))\n",
     ),
+    // A method whose receiver is lent through projections: the checker kept
+    // no type for the receiver, so lowering called a field of it.
+    (
+        "projected_receiver.ves",
+        r#"
+struct Pair {
+    left: u64,
+    right: u64,
+}
+
+impl Pair {
+    fn bump(inout self.{left}) {
+        self.left = self.left +% 1;
+    }
+
+    fn total(in self.{left, right}) -> u64 {
+        self.left +% self.right
+    }
+
+    fn bump_twice(inout self) {
+        self.bump();
+        self.bump();
+    }
+}
+
+test {
+    @test
+    fn test_projected_receiver() -> bool {
+        let mut p = Pair { left: 1, right: 10 };
+        p.bump();
+        p.bump_twice();
+        p.total() == 14
+    }
+}
+"#,
+        "projected_receiver.ves:23:5: PASS test_projected_receiver (ok) [evaluator]\ntests: 1 passed, 0 failed (0 file error(s))\n",
+    ),
 ];
 
 /// A package-free source and its name.
