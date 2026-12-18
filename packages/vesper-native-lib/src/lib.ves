@@ -37,7 +37,8 @@ use @vesper/cranelift-native::api::{
     create_stack_slot,
     declare_var,
     def_var,
-    function_words,
+    function_ready,
+    function_tables,
     function_words_len,
     ins_load,
     ins_stack_addr,
@@ -74,9 +75,9 @@ use @vesper/library-ir::{
     library_walk_selected,
     library_walk_selected_observed,
 };
-use @vesper/native-clif-opt::{STEP_MERGE_TAILS, is_ported, object_pass_steps, run_steps};
-use @vesper/native-cold-outline::outline_script;
-use @vesper/native-vectorize::vectorize_script;
+use @vesper/native-clif-opt::{STEP_MERGE_TAILS, is_ported, object_pass_steps, run_steps_on};
+use @vesper/native-cold-outline::outline_func;
+use @vesper/native-vectorize::vectorize_func;
 use @vesper/native-walk::native_walk_call_words_nested_bytes;
 use @vesper/native-walk::frame::graph_plain;
 use @vesper/place-ir::read_program_sized;
@@ -668,16 +669,14 @@ fn define_deferred(
         // until a library as large as flux ran out of it (#4703).
 
         let pass_from = stage2_heap_mark();
-        let encoded = function_words(inout b, 0, ty_i64().code);
-        let words = keep_pass_input(sink encoded, pass_from);
-        let empty = words.is_empty();
-        let edits = outline_script(in words.as_slice());
-        let script = keep_pass_edits(sink edits, pass_from);
-        helpers = if empty {
-            invalid()
+        if function_ready(inout b) {
+            let mut tables = function_tables(in b, 0, ty_i64().code);
+            let edits = outline_func(inout tables);
+            let script = keep_pass_edits(sink edits, pass_from);
+            helpers = outline_cold(inout b, inout m, in script.as_slice());
         } else {
-            outline_cold(inout b, inout m, in script.as_slice())
-        };
+            helpers = invalid();
+        }
 
         if helpers == invalid() {
             builder_free(sink b);
@@ -817,12 +816,14 @@ fn optimize_function(inout b: Builder, arch: u32, in loops: Atomic[u64]) -> u64 
         // script is applied (as in `define_deferred`, #4703).
 
         let pass_from = stage2_heap_mark();
-        let encoded = function_words(inout b, flags, NO_POINTER_TYPE);
-        let words = keep_pass_input(sink encoded, pass_from);
-        if words.is_empty() {
+        if !function_ready(inout b) {
             return OPTIMIZE_PASS_FAILED;
         }
-        let edits = run_steps(in words.as_slice(), in segment.as_slice());
+        let mut tables = function_tables(in b, flags, NO_POINTER_TYPE);
+        if !function_ready(inout b) {
+            return OPTIMIZE_PASS_FAILED;
+        }
+        let edits = run_steps_on(inout tables, in segment.as_slice(), pass_from);
         let script = keep_pass_edits(sink edits, pass_from);
         let applied = apply_edits(inout b, in script.as_slice());
 
@@ -832,12 +833,14 @@ fn optimize_function(inout b: Builder, arch: u32, in loops: Atomic[u64]) -> u64 
     }
     if arch == arch_x86_64() || arch == arch_aarch64() {
         let pass_from = stage2_heap_mark();
-        let encoded = function_words(inout b, words_simd(), NO_POINTER_TYPE);
-        let words = keep_pass_input(sink encoded, pass_from);
-        if words.is_empty() {
+        if !function_ready(inout b) {
             return OPTIMIZE_PASS_FAILED;
         }
-        let edits = vectorize_script(in words.as_slice());
+        let mut tables = function_tables(in b, words_simd(), NO_POINTER_TYPE);
+        if !function_ready(inout b) {
+            return OPTIMIZE_PASS_FAILED;
+        }
+        let edits = vectorize_func(inout tables);
         let answer = keep_pass_edits(sink edits, pass_from);
         // The answer is the number of loops vectorized, then the script.
         let end = answer.len();
@@ -900,23 +903,6 @@ fn starts_large_plan(in words: ChunkSeq[u64], in main: Slice[u8], entry: u64) ->
     entry != NO_PLAN
         && at != 0
         && plan_word(in words, in main, (entry & PARKED_PLAN) != 0, at -% 1) > WORKER_PLAN_WORDS
-}
-
-// Discard the encoder's temporary tables and old buffer capacities before
-// the optimizer builds its working tables. The finalized builder
-// is read-only while encoding. Only the flat byte buffer must survive.
-fn keep_pass_input(sink words: ChunkSeq[u8], from: u64) -> ChunkSeq[u8] {
-    if from == NO_HEAP_MARK || words.len() <= WORKER_WORDS_BYTES {
-        return words;
-    }
-    let top = stage2_heap_mark();
-    let high = kept_bytes(in words);
-    let size = stage2_heap_mark() -% top;
-    if top < from || size > top -% from {
-        return high;
-    }
-    stage2_heap_reset(from);
-    kept_bytes(in high)
 }
 
 // Only flat edit words escape a pass. The finalized builder precedes the
@@ -1600,9 +1586,8 @@ pub fn object_bytes_with_origin(
 // walk file on from there, `library_facts` and `executable_main` plan the
 // whole program, `library_instance_batch` its generic instances, and
 // `library_object_batched` defines the object from the last walk file.
-pub fn library_walk(
-    in req: Slice[u8]
-) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[CodegenProgress]] {
+pub fn library_walk(in req: Slice[u8]) -> (bool, ChunkSeq[u8], ChunkSeq[u8])
+    eff [Ffi[CodegenProgress]] {
     let (ok, bytes, header) = object_of(
         in req,
         false,
@@ -1667,10 +1652,8 @@ pub fn library_object_batched_with_stats(
 // program being too big for a second copy here), then the tail. Answers
 // whether it built, the head, and the tail's bytes after the program's
 // length (one word); or `false`, an empty value and the error text.
-pub fn library_facts(
-    in req: Slice[u8],
-    in walk: Slice[u8],
-) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[CodegenProgress]] {
+pub fn library_facts(in req: Slice[u8], in walk: Slice[u8]) -> (bool, ChunkSeq[u8], ChunkSeq[u8])
+    eff [Ffi[CodegenProgress]] {
     let (ok, head, closing) = object_of(
         in req,
         false,
@@ -1721,10 +1704,8 @@ pub fn freestanding_object(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[CodegenPr
     r#out
 }
 
-pub fn executable_object_bytes(
-    in req: Slice[u8],
-    split_sections: bool,
-) -> Option[ChunkSeq[u8]] eff [Ffi[CodegenProgress]] {
+pub fn executable_object_bytes(in req: Slice[u8], split_sections: bool) -> Option[ChunkSeq[u8]]
+    eff [Ffi[CodegenProgress]] {
     let (ok, bytes, _) = object_of(
         in req,
         true,
@@ -1745,10 +1726,8 @@ pub fn executable_object_bytes(
 // The CLIF text of an executable request that keeps it (`vesper emit --emit
 // clif`, #4557): `; <instance key>` and the function for each definition
 // (clif_log.ves), or None when the request is refused.
-pub fn executable_clif_text(
-    in req: Slice[u8],
-    split_sections: bool,
-) -> Option[ChunkSeq[u8]] eff [Ffi[CodegenProgress]] {
+pub fn executable_clif_text(in req: Slice[u8], split_sections: bool) -> Option[ChunkSeq[u8]]
+    eff [Ffi[CodegenProgress]] {
     let (ok, _object, clif) = object_of(
         in req,
         true,
@@ -1788,10 +1767,8 @@ pub fn executable_clif_text_or_error(
 
 // The native host collects the finished object by ID instead of reading
 // the entire object into a Vesper sequence.
-fn serialized_object(
-    in req: Slice[u8],
-    executable: bool,
-) -> ChunkSeq[u8] eff [Ffi[CodegenProgress]] {
+fn serialized_object(in req: Slice[u8], executable: bool) -> ChunkSeq[u8]
+    eff [Ffi[CodegenProgress]] {
     let (ok, bytes, clif) = object_of(
         in req,
         executable,
@@ -2082,10 +2059,8 @@ fn malformed_batches() -> ChunkSeq[u8] {
 // answers the main file (`main_file`: that planning's answers), which
 // `executable_object_walked` then takes instead of planning. Each answers
 // `OK` and its file, or `FAILED` and the error.
-pub fn executable_facts(
-    in req: Slice[u8],
-    in walk: Slice[u8],
-) -> ChunkSeq[u8] eff [Ffi[CodegenProgress]] {
+pub fn executable_facts(in req: Slice[u8], in walk: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[CodegenProgress]] {
     let (ok, bytes, _) = object_of(
         in req,
         true,
