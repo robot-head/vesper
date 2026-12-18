@@ -67,6 +67,9 @@ const NODE_TAGGED_LITERAL: u64 = 223;
 const NODE_SURFACE_MACRO_DECL: u64 = 224;
 const NODE_SURFACE_MACRO_CALL: u64 = 225;
 const NODE_SURFACE_MACRO_ARG: u64 = 226;
+// The contract clauses of a signature: `ensures` and a `where` predicate.
+const NODE_ENSURES_CLAUSE: u64 = 243;
+const NODE_WHERE_PREDICATE: u64 = 244;
 
 const K_WHITESPACE: u8 = 0;
 const K_COMMENT: u8 = 1;
@@ -1148,6 +1151,13 @@ const G_EMPTY: u8 = 2;
 const G_OPERATOR: u8 = 3;
 const G_RETURN: u8 = 4;
 const G_HARD: u8 = 5;
+// A break before the clause of a signature (`where`, `ensures`), as weak as a
+// return type's but in the same line, so the clauses move together.
+const G_CLAUSE: u8 = 8;
+// The break level of a return type, the weakest.
+const CLAUSE_BREAK_LEVEL: u8 = 1;
+const CLAUSE_WHERE: Str = "where";
+const CLAUSE_ENSURES: Str = "ensures";
 // Only from the sugar layout: a single space that never breaks.
 const G_SPACE: u8 = 6;
 const G_ARM_BODY: u8 = 7;
@@ -1688,6 +1698,19 @@ fn concat4(inout d: Doc, a: u64, b: u64, c: u64, e: u64) -> u64 eff [Fail[FmtFai
 // `affine` after `.`, `fn` or `let`, or before an infix operator or `?`,
 // spaces as a name; so do `copy (`, `copy [` and `affine (` except after
 // `@` or `@@` (`fn @copy (u64)`).
+// Whether atom `pos` is the `where` or `ensures` that opens a clause of an
+// item's signature.
+fn is_clause_word(in src: Slice[u8], in at: Atoms, pos: u64) -> bool {
+    // A field or a parameter named `ensures` has its type after a colon.
+    if akind(in at, pos) != K_LOWER || akind(in at, pos +% 1) == K_COLON {
+        return false;
+    }
+    let s = w32(in at.start.as_slice(), pos);
+    let e = w32(in at.end.as_slice(), pos);
+    text_is(in src, s, e, in CLAUSE_WHERE.as_bytes())
+        || text_is(in src, s, e, in CLAUSE_ENSURES.as_bytes())
+}
+
 fn word_used_as_name(has_prev: bool, prev: u8, c: u8, next: u8) -> bool {
     let modal = c == K_COPY || c == K_AFFINE;
     (c == K_EFFECT || c == K_HANDLE || modal)
@@ -2569,6 +2592,8 @@ fn sequence(
     // The line holds a parenthesized operand, which breaks inside its
     // parentheses.
     let mut line_grouped = false;
+    // The item's `where` and `ensures` clauses have begun.
+    let mut in_clauses = false;
     let mut previous_ends_operand = false;
     let mut package = false;
     // Inside the head of an `if`, `match`, `for` or `while` at this level,
@@ -2725,6 +2750,8 @@ fn sequence(
             }
         } else if previous_unary || package {
             G_NONE
+        } else if items && ends_operand(prev) && is_clause_word(in src, in at, pos) {
+            G_CLAUSE
         } else if list && has_prev && prev == K_SEMI {
             G_SOFT
         } else if has_prev {
@@ -2798,6 +2825,7 @@ fn sequence(
             concat_group(inout line, inout breaks, inout d, inout output);
             line_grouped = false;
             line_start = indent;
+            in_clauses = false;
             // A multi-line item is followed by one blank line, before the
             // comments that lead the next item.
             // A comment after the item's `}` on its line moves to a line of
@@ -2818,6 +2846,18 @@ fn sequence(
             line.push(wrapping_u32(push_leaf(inout d, D_SOFT_SPACE)));
         } else if (spacing == G_SOFT || spacing == G_SPACE) && (!is_block || soft_block) {
             line.push(wrapping_u32(push_leaf(inout d, D_SPACE)));
+        } else if spacing == G_CLAUSE {
+            // The clauses form one group after the header, so they move to
+            // lines of their own together.
+            if !in_clauses {
+                concat_group(inout line, inout breaks, inout d, inout output);
+                line_grouped = false;
+                line_start = indent;
+                in_clauses = true;
+            }
+            let lead = push_leaf(inout d, D_SOFT_SPACE);
+            breaks.push(LayoutBreak { offset: line.len(), level: CLAUSE_BREAK_LEVEL });
+            line.push(wrapping_u32(lead));
         } else if spacing == G_RETURN {
             concat_group(inout line, inout breaks, inout d, inout output);
             line_grouped = false;
@@ -3040,7 +3080,10 @@ fn layout_parents(in ev: ChunkSeq[u32], n: u64) -> ChunkSeq[u8] {
             let depth = stack.len();
             if depth > 0 {
                 let parent = u32_at(in stack.as_slice(), depth -% 1);
-                let flag = if parent == NODE_EXPR {
+                let flag = if parent == NODE_EXPR
+                    || parent == NODE_ENSURES_CLAUSE
+                    || parent == NODE_WHERE_PREDICATE
+                {
                     ATOM_EXPR
                 } else if parent == NODE_PATTERN {
                     ATOM_EXPR | ATOM_PATTERN
@@ -5608,6 +5651,44 @@ test {
                 in "fn use_perm(@0 p:DmaSlotPerm[0])->u64{let @0 q=p;0}",
                 in "fn use_perm(@0 p: DmaSlotPerm[0]) -> u64 { let @0 q = p; 0 }\n"
             )
+    }
+
+    // `canonical` is the exact output, not another input that formats alike.
+    fn formats_clauses(in messy: Str, in canonical: Str) -> bool {
+        handle Fail[FmtFail] in {
+            let a = format(
+                in messy,
+                TEST_MAX_BYTES,
+                TEST_MAX_BYTES,
+                TEST_MAX_TOKENS,
+                TEST_MAX_NODES,
+                TEST_MAX_DEPTH,
+                TEST_MAX_WORK
+            );
+            let want = canonical.as_bytes();
+            same_text(in a.as_slice(), 0, a.len(), in want, 0, want.len())
+        } with {
+            return ok => ok,
+            raise(_e, _) => false,
+        }
+    }
+
+    fn test_where_and_ensures_move_to_lines_of_their_own_when_the_header_is_long() -> bool {
+        formats_clauses(
+            in "pub fn clamp_to_bound(first_argument: u64, second_argument: u64, third_argument: u64) -> u64 where first_argument < second_argument ensures result >= first_argument && result <= second_argument { first_argument }\n",
+            in "pub fn clamp_to_bound(first_argument: u64, second_argument: u64, third_argument: u64) -> u64\n    where first_argument < second_argument\n    ensures result >= first_argument && result <= second_argument {\n    first_argument\n}\n"
+        )
+            && formats_clauses(
+                in "fn short(x: u64) -> u64 where x > 0 ensures result > x { x }\n",
+                in "fn short(x: u64) -> u64 where x > 0 ensures result > x {\n    x\n}\n"
+            )
+    }
+
+    fn test_a_field_named_ensures_is_not_a_clause() -> bool {
+        formats_clauses(
+            in "struct Contract { requires: u32, ensures: u32 }\n",
+            in "struct Contract {\n    requires: u32,\n    ensures: u32\n}\n"
+        )
     }
 
     fn test_ch3_field_at_at_mode_override() -> bool {
