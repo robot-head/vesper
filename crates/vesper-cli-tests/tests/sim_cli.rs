@@ -67,13 +67,22 @@ fn wrong_arguments_print_the_usage() {
 fn an_unreadable_file_names_the_path_and_the_error() {
     let f = Fixture::new();
     f.write("ok.ves", "fn main() {}\n");
+    // The host's own words for a missing file, as `read_to_string` of the
+    // Rust driver prints them (Unix and Windows differ).
+    let missing = |name: &str| fs::read_to_string(f.0.join(name)).unwrap_err().to_string();
     assert_eq!(
         failed(&f.sim(&["record", "missing.ves", "scenario.json"])),
-        "vesper-sim: cannot read missing.ves: No such file or directory (os error 2)\n"
+        format!(
+            "vesper-sim: cannot read missing.ves: {}\n",
+            missing("missing.ves")
+        )
     );
     assert_eq!(
         failed(&f.sim(&["record", "ok.ves", "missing.json"])),
-        "vesper-sim: cannot read missing.json: No such file or directory (os error 2)\n"
+        format!(
+            "vesper-sim: cannot read missing.json: {}\n",
+            missing("missing.json")
+        )
     );
 }
 
