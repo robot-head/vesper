@@ -250,7 +250,9 @@ fn a_warp_section_is_declined() {
     let f = Fixture::new();
     f.write("model.ves", MODEL_PROGRAM);
     // A valid model scenario given a Warp section, and the same with a
-    // syntax error after it: the port names no error it cannot be sure of.
+    // mistyped limit beside it: the port names no error it cannot be sure
+    // of, since Rust may find one inside the Warp section first. A document
+    // that is not JSON has no Warp section and keeps its syntax error.
     let line = MODEL_WORLD_CASES
         .lines()
         .find(|l| l.ends_with("\"expected\":null}"))
@@ -265,10 +267,17 @@ fn a_warp_section_is_declined() {
         failed(&f.sim(&["record", "model.ves", "scenario.json"])),
         WARP_NOT_PORTED
     );
-    f.write("scenario.json", &format!("{text} {{"));
+    scenario["model"]["limits"]["max_events"] = serde_json::json!("many");
+    f.write("scenario.json", &scenario.to_string());
     assert_eq!(
         failed(&f.sim(&["record", "model.ves", "scenario.json"])),
         WARP_NOT_PORTED
+    );
+    f.write("scenario.json", &format!("{text} {{"));
+    let message = failed(&f.sim(&["record", "model.ves", "scenario.json"]));
+    assert!(
+        message.starts_with("vesper-sim: invalid scenario: trailing characters at line 1 column "),
+        "{message}"
     );
 }
 
