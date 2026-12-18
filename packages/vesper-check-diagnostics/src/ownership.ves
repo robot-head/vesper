@@ -69,6 +69,8 @@ const E_BLOCK: u8 = 8;
 const E_CALL: u8 = 9;
 const E_FIELD: u8 = 10;
 const E_IF: u8 = 13;
+// How many chained method calls an argument may hold for a disjointness proof.
+const CALL_CHAIN_LIMIT: u64 = 8;
 const E_MATCH: u8 = 14;
 const LET_ELSE_ARMS: u32 = 2;
 const E_RETURN: u8 = 15;
@@ -1686,6 +1688,16 @@ fn reads_only_in(inout ck: Ck, in uses: NameUses, root: u32, e: u32, temporary: 
         return field_root(in ck, e) != NONE32
             || reads_only_in(inout ck, in uses, root, ex.x, temporary);
     }
+    // A scalar `if` and its statement-free blocks read what their condition and
+    // branches read.
+    if ex.kind == E_IF && scalar_value(in ck, ex_type(in ck, e)) {
+        return reads_only_in(inout ck, in uses, root, ex.x, temporary)
+            && reads_only_in(inout ck, in uses, root, ex.y, temporary)
+            && (ex.z == NONE32 || reads_only_in(inout ck, in uses, root, ex.z, temporary));
+    }
+    if ex.kind == E_BLOCK && ex.n == 0 && ex.x != NONE32 && scalar_value(in ck, ex_type(in ck, e)) {
+        return reads_only_in(inout ck, in uses, root, ex.x, temporary);
+    }
     if ex.kind != E_CALL {
         return false;
     }
@@ -2125,25 +2137,42 @@ fn disjoint_method_arg(
     if arg.kind != E_CALL {
         return false;
     }
-    let callee = ck.ex(arg.x);
-    if callee.kind != E_FIELD || receiver_pass(inout ck, arg_id, arg, callee) != P_IN {
+    let first = ck.ex(arg.x);
+    if first.kind != E_FIELD || receiver_pass(inout ck, arg_id, arg, first) != P_IN {
         return false;
     }
     let root = place_root(in ck, receiver_id);
     if root == NONE32 {
         return false;
     }
-    for k in 0..widen_u64(arg.n) {
-        let inner = arg_at(in ck, widen_u64(arg.a) +% k);
-        if widen_u64(inner.expr) >= ck.exs.len() {
-            continue;
+    // The chain of method calls (`a.f.alloc(x).raw()`) down to the place its
+    // first receiver names: no call of it may mention the lent binding in an
+    // argument.
+    let mut current = arg;
+    let mut current_id = arg_id;
+    for step in 0..CALL_CHAIN_LIMIT {
+        if current.kind != E_CALL {
+            let place = current;
+            return disjoint_field_arg(inout ck, in uses, receiver_id, place, current_id);
         }
-        let x = ck.ex(inner.expr);
-        if indexed_name_inside(in ck, in uses, root, x.start, x.end) {
+        let callee = ck.ex(current.x);
+        if callee.kind != E_FIELD {
             return false;
         }
+        for k in 0..widen_u64(current.n) {
+            let inner = arg_at(in ck, widen_u64(current.a) +% k);
+            if widen_u64(inner.expr) >= ck.exs.len() {
+                continue;
+            }
+            let x = ck.ex(inner.expr);
+            if indexed_name_inside(in ck, in uses, root, x.start, x.end) {
+                return false;
+            }
+        }
+        current_id = callee.x;
+        current = ck.ex(callee.x);
     }
-    disjoint_field_arg(inout ck, in uses, receiver_id, ck.ex(callee.x), callee.x)
+    false
 }
 
 // Whether typing already reported the source argument at `start..end` as a
