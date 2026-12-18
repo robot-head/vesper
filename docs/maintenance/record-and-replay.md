@@ -277,7 +277,7 @@ answers them). Main's tests are newer than the tag, so the tag's `vesper` cannot
 (`--alloc-stats`, lent places, the nonzero niche): record those against the shipped Stage 2 `vesper`
 with its tools beside it (`bazel build //:shipped_tool_fuzz` and the others; the shipped build
 needs a 24 GB swapfile on a 15 GB box) and add only the rows whose input the tag did not record.
-Result: 112 tests pass on both compilers, 39 only on Stage 2 (written after the tag), 27 only at the tag (the ones main marks `#[ignore]`); 24 pass on neither (the 14 Lean tests below, `ffi_bridge` 5, `ffi_vsys_imports` 1, `verify_extract_cli` 4) and have no rows. The tag's run gave 403 rows, Stage 2's 400, and 552 rows after the union
+Result: 112 tests pass on both compilers, 39 only on Stage 2 (written after the tag), 27 only at the tag (the ones main marks `#[ignore]`); 24 pass on neither (the 14 Lean tests below, `ffi_bridge` 5, `ffi_vsys_imports` 1, `verify_extract_cli` 4) and have no rows. The tag's run gave 403 rows, Stage 2's 400, and 547 rows after the union
 and `vesper-glue trim <in> <out> 100000 400000`, in eight packages under `tests/cli/` (`build`,
 `verify-1` to `verify-5`, `ffi-1`, `ffi-2`): a golden is limited to 1 MiB, and a row holds the
 scratch files and the hex of both streams, so `split` the merged golden at about 880 KB. Replaying
@@ -286,13 +286,16 @@ all eight on Stage 2 takes under 20 seconds.
 An answer the Rust-free `vesper` does not give yet is an expected decline (#7324): the replay
 of the row differs, so the row ends with a fourth result token `d<issue>` (`d7324`). A row
 with the token must still differ: when the compiler starts to answer it, the replay says
-`cli row N matches now` and fails, and the token goes. 186 of the 552 rows are marked
+`cli row N matches now` and fails, and the token goes. 184 of the 547 rows are marked
 (139 of ffi-1: `#6504`, `.vsys` check and run). To mark rows: replay, then append ` d7324` to
 the rows named `cli row N differs` (N counts rows from 0, not lines).
 
 Not recorded: the 13 `lean4lean_*42` files and `resource_model42` (14 tests) run `lean` directly
 and need a Lean toolchain, which the recording box did not have; they stay Rust tests until the
 Lean replay lane takes them.
+
+A fixture whose files embed absolute paths (the dependency path of a `Loom.toml`, a temporary file name inside a source) cannot replay on another host: the replay restores file contents verbatim and expands `$R` and `$S` only in arguments. Five `vsys_packages` rows had them and were dropped; check a new recording with `grep 2f686f6d652f` (the hex of `/home/`) and `2f746d702f` (`/tmp/`).
+
 
 Tests that inspect more than output (files the command wrote, a long-running server, a
 signal) need the interactive half of the black box (`start_piped`, `poll`); they are a
