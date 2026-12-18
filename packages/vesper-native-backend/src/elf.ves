@@ -1,15 +1,39 @@
 use @vesper/codegen-freestanding::codes::{
-    Ehdr, Em, Et, Ident, Page, RelEnt, RelType, RvOpcode, Shdr, Shf, Shn, Sht, Stb, Stt, Stv, SymEnt
+    Ehdr,
+    Em,
+    Et,
+    Ident,
+    Page,
+    RelEnt,
+    RelType,
+    RvOpcode,
+    Shdr,
+    Shf,
+    Shn,
+    Sht,
+    Stb,
+    Stt,
+    Stv,
+    SymEnt,
 };
-use @vesper/codegen-freestanding::obj::{section_header};
+use @vesper/codegen-freestanding::obj::section_header;
 use @vesper/codegen-freestanding::util::{align_up, grow, max64, push16, push32, push64, put64};
-use self::object_bytes::{pad_to, valid_name};
-use self::dwarf::{FUNCTION_LENGTH, FUNCTION_WORDS, frame_section};
-use self::scalar::{
-    GOT_DATA, PLT_CALL, RELATIVE_DATA, WIN64_CALL, WIN64_FUNCTION_ADDRESS, X86_FUNCTION_GOT
-};
 use self::aarch64::{
-    ARM64_CALL, ARM64_FUNCTION_GOT_LOAD, ARM64_FUNCTION_GOT_PAGE, ARM64_GOT_LOAD, ARM64_GOT_PAGE
+    ARM64_CALL,
+    ARM64_FUNCTION_GOT_LOAD,
+    ARM64_FUNCTION_GOT_PAGE,
+    ARM64_GOT_LOAD,
+    ARM64_GOT_PAGE,
+};
+use self::dwarf::{FUNCTION_LENGTH, FUNCTION_WORDS, frame_section};
+use self::object_bytes::{pad_to, valid_name};
+use self::scalar::{
+    GOT_DATA,
+    PLT_CALL,
+    RELATIVE_DATA,
+    WIN64_CALL,
+    WIN64_FUNCTION_ADDRESS,
+    X86_FUNCTION_GOT,
 };
 
 // The words start with the symbol count, followed by a size and alignment
@@ -55,6 +79,13 @@ pub const RELOC_OFFSET: u64 = 1;
 pub const RELOC_SYMBOL: u64 = 2;
 pub const RELOC_KIND: u64 = 3;
 const RELOC_ADDEND: u64 = 4;
+// What the object takes per request word (a symbol is six words for a 24-byte
+// entry, a relocation five for 24), per unwind descriptor word, and the
+// headers and rounding the estimate leaves room for.
+const OUT_BYTES_PER_WORD: u64 = 5;
+const FRAME_BYTES_PER_WORD: u64 = 16;
+const SECTION_HEADER_BYTES: u64 = 64;
+const OUT_SLACK_BYTES: u64 = 4096;
 const ABS64: u64 = 1;
 pub const ABS32: u64 = 10;
 pub const PC32: u64 = 2;
@@ -118,7 +149,7 @@ pub struct TextObject {
 }
 
 pub struct X86TextObject {
-    object: TextObject
+    object: TextObject,
 }
 
 pub fn x86_text_object() -> X86TextObject {
@@ -131,7 +162,7 @@ impl X86TextObject {
         in code: Slice[u8],
         in name: Slice[u8],
         in calls: Slice[u64],
-        exported: bool
+        exported: bool,
     ) -> bool {
         self.object.add_function(in code, in name, in calls, exported)
     }
@@ -144,7 +175,7 @@ impl X86TextObject {
         inout self.{object.names, object.readonly, object.readonly_alignment, object.symbols},
         in data: Slice[u8],
         in name: Slice[u8],
-        alignment: u64
+        alignment: u64,
     ) -> bool {
         self.object.add_readonly_data(in data, in name, alignment)
     }
@@ -162,7 +193,7 @@ pub fn text_object(aarch64: bool) -> TextObject {
         readonly_alignment: 0,
         names: ChunkSeq::new[u8](),
         symbols: ChunkSeq::new[TextSymbol](),
-        relocations: ChunkSeq::new[u64]()
+        relocations: ChunkSeq::new[u64](),
     }
 }
 
@@ -174,7 +205,7 @@ impl TextObject {
         in code: Slice[u8],
         in name: Slice[u8],
         in calls: Slice[u64],
-        exported: bool
+        exported: bool,
     ) -> bool {
         if code.is_empty() || name.is_empty() || calls.len() % CALL_RELOCATION_WORDS != 0 {
             return false;
@@ -217,7 +248,7 @@ impl TextObject {
             offset: base,
             size: code.len(),
             linkage: if exported { EXPORTED } else { LOCAL },
-            section: TEXT
+            section: TEXT,
         });
         self.text.extend(in code);
         self.names.extend(in name);
@@ -235,7 +266,7 @@ impl TextObject {
             offset: 0,
             size: 0,
             linkage: UNDEFINED,
-            section: NO_SECTION
+            section: NO_SECTION,
         });
         self.names.extend(in name);
         true
@@ -247,7 +278,7 @@ impl TextObject {
         inout self.{names, readonly, readonly_alignment, symbols},
         in data: Slice[u8],
         in name: Slice[u8],
-        alignment: u64
+        alignment: u64,
     ) -> bool {
         if data.is_empty()
             || !valid_alignment(alignment)
@@ -267,7 +298,7 @@ impl TextObject {
             offset,
             size: data.len(),
             linkage: LOCAL,
-            section: RODATA
+            section: RODATA,
         });
         self.readonly.extend(in data);
         self.names.extend(in name);
@@ -360,7 +391,7 @@ fn make_symbols(
     payload_size: u64,
     count: u64,
     symbol_start: u64,
-    unwind: bool
+    unwind: bool,
 ) -> Option[Symbols] {
     let mut table = ChunkSeq::new[u8]();
     let mut names = ChunkSeq::new[u8]();
@@ -506,20 +537,33 @@ fn rv_got_pair(in file: ChunkSeq[u8], at: u64) -> bool {
         && base == ((lo >> RV_RS1_SHIFT) & RV_REGISTER_MASK)
 }
 
+// With `picked`, only the relocations whose word offsets `picks` lists, in
+// that order; otherwise every relocation of `words`.
 fn append_relocations(
     inout r#out: ChunkSeq[u8],
     in words: Slice[u64],
+    in picks: Slice[u64],
+    picked: bool,
     in symbols: Symbols,
     source: u64,
     section_count: u64,
     in layout: Layout,
-    machine: u16
+    machine: u16,
 ) -> bool {
     if words.len() % RELOC_WORDS != 0 {
         return false;
     }
-    for index in 0..(words.len() / RELOC_WORDS) {
-        let at = index *% RELOC_WORDS;
+    let relocations = if picked {
+        picks.len()
+    } else {
+        words.len() / RELOC_WORDS
+    };
+    for index in 0..relocations {
+        let at = if picked {
+            word(in picks, index)
+        } else {
+            index *% RELOC_WORDS
+        };
         let from = word(in words, at +% RELOC_SOURCE);
         if from >= section_count {
             return false;
@@ -692,7 +736,7 @@ pub fn write_riscv64gc_linux_elf(in words: Slice[u64], in bytes: Slice[u8]) -> C
         EF_RISCV_FLOAT_ABI_DOUBLE,
         in words[0..0],
         in bytes[0..0],
-        in words[0..0]
+        in words[0..0],
     )
 }
 
@@ -705,7 +749,7 @@ pub fn write_elf_unwind(
     in bytes: Slice[u8],
     aarch64: bool,
     in functions: Slice[u64],
-    in programs: Slice[u8]
+    in programs: Slice[u8],
 ) -> ChunkSeq[u8] {
     write_elf_unwind_sections(
         in words,
@@ -713,7 +757,7 @@ pub fn write_elf_unwind(
         aarch64,
         in functions,
         in programs,
-        in words[0..0]
+        in words[0..0],
     )
 }
 
@@ -727,7 +771,7 @@ pub fn write_elf_unwind_sections(
     aarch64: bool,
     in functions: Slice[u64],
     in programs: Slice[u8],
-    in subsections: Slice[u64]
+    in subsections: Slice[u64],
 ) -> ChunkSeq[u8] {
     let machine: u16 = if aarch64 { Em::Aarch64 } else { EM_X86_64 };
     write_object(in words, in bytes, machine, 0, in functions, in programs, in subsections)
@@ -740,7 +784,7 @@ fn write_object(
     elf_flags: u32,
     in functions: Slice[u64],
     in programs: Slice[u8],
-    in subsections: Slice[u64]
+    in subsections: Slice[u64],
 ) -> ChunkSeq[u8] {
     let aarch64 = machine == Em::Aarch64;
     let unwind = !functions.is_empty();
@@ -782,7 +826,12 @@ fn write_object(
     {
         return ChunkSeq::new[u8]();
     }
-    let mut r#out = ChunkSeq::new[u8]();
+    // The object holds the payload and names once each, then a symbol or
+    // relocation entry for each record the request's words describe.
+    let estimate = ((bytes.len() +% (words.len() *% OUT_BYTES_PER_WORD))
+        +% ((functions.len() *% FRAME_BYTES_PER_WORD) +% programs.len()))
+        +% (OUT_SLACK_BYTES +% (section_count *% SECTION_HEADER_BYTES));
+    let mut r#out = ChunkSeq::with_capacity[u8](estimate);
     header(inout r#out, machine, elf_flags);
     let mut names = ChunkSeq::new[u8]();
     names.push(0);
@@ -806,7 +855,7 @@ fn write_object(
             offset: 0,
             rela_offset: 0,
             rela_size: 0,
-            rela_name: 0
+            rela_name: 0,
         };
         if alignment == 0 {
             if ordinal == TEXT || ordinal >= SECTION_COUNT || size != 0 {
@@ -840,7 +889,7 @@ fn write_object(
         payload,
         count,
         symbol_start,
-        unwind
+        unwind,
     ) {
         Option::Some(symbols) => symbols,
         Option::None => return ChunkSeq::new[u8](),
@@ -869,6 +918,39 @@ fn write_object(
         return ChunkSeq::new[u8]();
     }
     let mut cursor = reloc_start;
+    // Without text subsections the relocations are not ordered by source:
+    // group them by source once, in their order, rather than scanning all of
+    // them for each section.
+    let relocs = words[reloc_start..words.len()];
+    let mut grouped = ChunkSeq::new[u64]();
+    let mut starts = ChunkSeq::new[u64]();
+    if !extended {
+        starts.resize(section_count +% 1, 0);
+        let total = relocs.len() / RELOC_WORDS;
+        for index in 0..total {
+            let from = word(in relocs, (index *% RELOC_WORDS) +% RELOC_SOURCE);
+            if from >= section_count {
+                return ChunkSeq::new[u8]();
+            }
+            let seen = starts.try_get(from +% 1).unwrap_or(0) +% 1;
+            starts[? from +% 1] = seen;
+        }
+        for ordinal in 0..section_count {
+            let upto = starts.try_get(ordinal +% 1).unwrap_or(0)
+                +% starts.try_get(ordinal).unwrap_or(0);
+            starts[? ordinal +% 1] = upto;
+        }
+        let mut next = ChunkSeq::with_capacity[u64](starts.len());
+        next.extend(in starts.as_slice());
+        grouped.resize(total, 0);
+        for index in 0..total {
+            let at = index *% RELOC_WORDS;
+            let from = word(in relocs, at +% RELOC_SOURCE);
+            let place = next.try_get(from).unwrap_or(0);
+            grouped[? place] = at;
+            next[? from] = place +% 1;
+        }
+    }
     for ordinal in 0..section_count {
         let mut layout = sections
             .try_get(ordinal)
@@ -880,7 +962,7 @@ fn write_object(
                 name: 0,
                 rela_offset: 0,
                 rela_size: 0,
-                rela_name: 0
+                rela_name: 0,
             });
         let start = pad(inout r#out, ELF_WORD_ALIGNMENT);
         let first = cursor;
@@ -889,16 +971,34 @@ fn write_object(
                 cursor = cursor +% RELOC_WORDS;
             }
         }
-        let last = if extended { cursor } else { words.len() };
-        if !append_relocations(
-            inout r#out,
-            in words[first..last],
-            in symbols,
-            ordinal,
-            section_count,
-            in layout,
-            machine
-        ) {
+        let appended = if extended {
+            append_relocations(
+                inout r#out,
+                in words[first..cursor],
+                in words[0..0],
+                false,
+                in symbols,
+                ordinal,
+                section_count,
+                in layout,
+                machine,
+            )
+        } else {
+            let low = starts.try_get(ordinal).unwrap_or(0);
+            let high = starts.try_get(ordinal +% 1).unwrap_or(0);
+            append_relocations(
+                inout r#out,
+                in relocs,
+                in grouped[low..high],
+                true,
+                in symbols,
+                ordinal,
+                section_count,
+                in layout,
+                machine,
+            )
+        };
+        if !appended {
             return ChunkSeq::new[u8]();
         }
         if r#out.len() != start {
@@ -1004,7 +1104,7 @@ fn write_object(
                     0,
                     0,
                     layout.alignment,
-                    0
+                    0,
                 );
             },
             Option::None => return ChunkSeq::new[u8](),
@@ -1021,7 +1121,7 @@ fn write_object(
             0,
             0,
             ELF_WORD_ALIGNMENT,
-            0
+            0,
         );
     }
     for ordinal in 0..section_count {
@@ -1038,7 +1138,7 @@ fn write_object(
                         symbol_section,
                         layout.index,
                         ELF_WORD_ALIGNMENT,
-                        RelEnt::RelaBytes
+                        RelEnt::RelaBytes,
                     );
                 }
             },
@@ -1056,7 +1156,7 @@ fn write_object(
             symbol_section,
             frame_index,
             ELF_WORD_ALIGNMENT,
-            RelEnt::RelaBytes
+            RelEnt::RelaBytes,
         );
     }
     section_header(
@@ -1069,7 +1169,7 @@ fn write_object(
         strings_section,
         symbols.first_global,
         ELF_WORD_ALIGNMENT,
-        SymEnt::Bytes
+        SymEnt::Bytes,
     );
     section_header(
         inout r#out,
@@ -1081,7 +1181,7 @@ fn write_object(
         0,
         0,
         1,
-        0
+        0,
     );
     section_header(inout r#out, stack_name, Sht::Progbits, 0, section_names, 0, 0, 0, 1, 0);
     section_header(
@@ -1094,7 +1194,7 @@ fn write_object(
         0,
         0,
         1,
-        0
+        0,
     );
     r#out
 }
