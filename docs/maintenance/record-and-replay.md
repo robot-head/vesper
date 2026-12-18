@@ -270,6 +270,19 @@ library name comes from it), or on which tools are installed (a `vesper-attest` 
 found next to the executable" answer, or Lean missing): the shipped installation has them.
 The shim also records nothing for a scratch directory with a symlink or a read-only file.
 
+Part 3 of the command-line tests (#8342) was recorded on the Stage 2 `vesper` built from main
+(`bazel build //:vesper_shipped_stage2`, about two hours on a 15 GB box with a 24 GB swap file; the
+CLI exe step peaks near 11 GB), with the main test sources compiled in the tag worktree and the tool
+exes built by that compiler (`vesper build packages/vesper-tool-<name>`). 1,832 rows from 60 test
+binaries, trimmed to the replay packages `tests/cli/{tools,bench,tool-kits,forge,lint,doc,test-runner,
+package,lsp,capability,sim,misc}` (each under 1 MiB of golden), each replayed clean on that compiler.
+Rows whose output cannot repeat are dropped: a timing field (`render_us`), a working directory the shim
+recorded as the scratch directory though the test ran in the repository, and a pid in a path. The tests of
+`cas_cli`, `highlight_cli` and `attestation_import_cli` are replaced by their rows, and `vesper-chrono`,
+`vesper-ebpf` objects the other tests built in process are now fixtures (`tests/fixtures/chrono_bundles`,
+`tests/fixtures/ebpf_cli`), so `vesper-cli-tests` no longer depends on `vesper-bench`, `vesper-chrono`,
+`vesper-ebpf`, `vesper-ffi`, `vesper-highlight` or `vesper-loom-cas`.
+
 Tests that inspect more than output (files the command wrote, a long-running server, a
 signal) need the interactive half of the black box (`start_piped`, `poll`); they are a
 small share of the 146 files (`lsp_cli`, `anvil_cli`, `*_serve`).
