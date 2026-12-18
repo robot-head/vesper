@@ -1222,6 +1222,8 @@ const ONE_FIELD: u64 = 1;
 const MAP_KEY_WORDS: u64 = 2;
 // A map entry on the scratch list: key start, key end, value start, value
 // end.
+// A merge pass doubles the length of the sorted runs.
+const MERGE_RUN_FACTOR: u64 = 2;
 const ENTRY_WORDS: u64 = 4;
 const ENTRY_KEY_START: u64 = 0;
 const ENTRY_KEY_END: u64 = 1;
@@ -2106,6 +2108,49 @@ fn entries_order(in st: Slice[u8], in entries: ChunkSeq[u64], x: u64, y: u64) ->
     )
 }
 
+// Where the run of `width` entries starting at `at` ends.
+fn run_end(at: u64, width: u64, count: u64) -> u64 {
+    let end = at +% width;
+    if end < count {
+        return end;
+    }
+    count
+}
+
+// Each run of `width` entry numbers of `from` merged with the next into
+// `into` (cleared first); of equal keys the earlier entry stays first.
+fn merge_pass(
+    in st: Slice[u8],
+    in entries: ChunkSeq[u64],
+    in from: ChunkSeq[u64],
+    inout into: ChunkSeq[u64],
+    count: u64,
+    width: u64,
+) {
+    into.truncate(0);
+    let mut start: u64 = 0;
+    while start < count {
+        let middle = run_end(start, width, count);
+        let end = run_end(middle, width, count);
+        let mut left = start;
+        let mut right = middle;
+        while left < middle || right < end {
+            if left < middle
+                && (right >= end
+                    || entries_order(in st, in entries, qw(in from, left), qw(in from, right))
+                        != KEY_GREATER)
+            {
+                into.push(qw(in from, left));
+                left = left +% 1;
+            } else {
+                into.push(qw(in from, right));
+                right = right +% 1;
+            }
+        }
+        start = end;
+    }
+}
+
 // A `BTreeMap<String, T>` of values of type `ty`: the count, then each
 // entry's key range and the value's words. Entries are in key order; of
 // equal keys the last one stays (`BTreeMap::insert` replaces the value).
@@ -2147,21 +2192,27 @@ fn map_value(inout j: J, in t: Slice[u8], in s: Schema, ty: u64) -> bool {
     }
     eat(inout j);
     leave(inout j);
-    // A stable insertion sort of the entry numbers by key.
+    // A stable bottom-up merge sort of the entry numbers by key: O(n log n)
+    // however many entries an unbounded object holds.
     let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut spare: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for e in 0..count {
         order.push(e);
-        let mut p = e;
-        while p > 0 {
-            let here = qw(in order, p);
-            let before = qw(in order, p -% 1);
-            if entries_order(in j.st.as_slice(), in entries, before, here) != KEY_GREATER {
-                break;
-            }
-            order.try_set(p, before);
-            order.try_set(p -% 1, here);
-            p = p -% 1;
+    }
+    let mut width: u64 = 1;
+    let mut in_spare = false;
+    while width < count {
+        if in_spare {
+            merge_pass(in j.st.as_slice(), in entries, in spare, inout order, count, width);
+        } else {
+            merge_pass(in j.st.as_slice(), in entries, in order, inout spare, count, width);
         }
+        in_spare = !in_spare;
+        width = width *% MERGE_RUN_FACTOR;
+    }
+    if in_spare {
+        order.truncate(0);
+        order.extend(in spare.as_slice());
     }
     let mut kept: u64 = 0;
     let mut out_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
