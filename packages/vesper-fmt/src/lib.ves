@@ -294,6 +294,9 @@ struct Doc {
     // The comma edits (`EDIT_WORDS` words each) that the lists laid out found
     // they need: see `list_commas`.
     edits: ChunkSeq[u32],
+    // How many sugar patterns the lists being laid out are inside: their commas
+    // are tokens the pattern matches, not punctuation.
+    pattern: u64,
     w: Work,
     max_nodes: u64,
     max_output: u64,
@@ -308,6 +311,7 @@ fn doc_new(in lim: Limits, capacity: u64) -> Doc {
         depth: ChunkSeq::with_capacity[u32](capacity),
         kids: ChunkSeq::with_capacity[u32](capacity),
         edits: ChunkSeq::new[u32](),
+        pattern: 0,
         w: Work { used: 0, max: lim.max_work },
         max_nodes: lim.max_doc_nodes,
         max_output: lim.max_output_bytes,
@@ -2326,6 +2330,10 @@ const EDIT_KIND: u64 = 2;
 const EDIT_INSERT: u64 = 1;
 const EDIT_DELETE: u64 = 0;
 const ASCII_COMMA: u8 = 44;
+// How far before a bracket the `fn` of `fn f[T]` is.
+const FN_LOOKBEHIND: u64 = 2;
+// The fewest significant tokens before an import group's `{`: the module and `::`.
+const IMPORT_PREFIX_MIN: u64 = 2;
 
 // What `list_commas` decides about the comma that ends a delimited list.
 copy struct ListCommas {
@@ -2400,6 +2408,25 @@ fn list_commas(in at: Atoms, start: u64, open: u8, decl: bool) -> ListCommas {
     ListCommas { normal: true, typed: if typed { last -% 1 } else { NONE } }
 }
 
+// Whether the bracket at atom `open` begins a sugar pattern's tokens (`rule (..)`,
+// `name!(..)`, `$(..)`): the commas in it are matched literally.
+fn sugar_pattern(in at: Atoms, in src: Slice[u8], open: u64) -> bool {
+    if open == 0 {
+        return false;
+    }
+    let before = open -% 1;
+    let k = akind(in at, before);
+    k == K_BANG
+        || k == K_DOLLAR
+        || k == K_LOWER
+            && text_is(
+                in src,
+                w32(in at.start.as_slice(), before),
+                w32(in at.end.as_slice(), before),
+                in "rule".as_bytes(),
+            )
+}
+
 // Whether the bracket at atom `open` opens an effect row (`eff [A | r]`, whose
 // tail takes no comma after it) or a parameter's index (`x[0, 1]`, whose
 // indices take none): neither is a list a trailing comma may end.
@@ -2410,7 +2437,9 @@ fn effect_or_index_bracket(in at: Atoms, open: u64, in_expr: bool) -> bool {
     }
     // A lowercase name before a bracket outside an expression is a parameter,
     // unless the name is a function's (`fn f[T]`).
-    prev == K_LOWER && !in_expr && !(open >= 2 && akind(in at, open -% 2) == K_FN)
+    prev == K_LOWER
+        && !in_expr
+        && !(open >= FN_LOOKBEHIND && akind(in at, open -% FN_LOOKBEHIND) == K_FN)
 }
 
 // Whether the braces after a name open a struct literal's or pattern's fields
@@ -2578,13 +2607,18 @@ fn delimited(
     // attribute's arguments, an index or slice (`a[i..j]`, which takes no
     // comma) and braces that hold no fields, which keep the comma they were
     // typed with.
+    let enters_pattern = d.pattern == 0 && sugar_pattern(in at, in src, open);
+    if enters_pattern {
+        d.pattern = 1;
+    }
     let commas = if is_block {
         if layout.decl {
             list_commas(in at, inner_start, c, true)
         } else {
             ListCommas { normal: false, typed: NONE }
         }
-    } else if tagged == TAG_HUG
+    } else if d.pattern > 0
+        || tagged == TAG_HUG
         || overflow != NONE
         || grouping
         || attribute_args
@@ -2638,6 +2672,9 @@ fn delimited(
         && (!tuple || has_outer_comma(in at, inner_start, before_close -% 1));
     if !(pos < n && akind(in at, pos) == close) {
         fail(E_CONSERVATION);
+    }
+    if enters_pattern {
+        d.pattern = 0;
     }
     if commas.normal {
         // The source being laid out is a pass's own output when these edits are
@@ -4740,7 +4777,7 @@ fn record_use(
     // precedes the one name.
     let mut separator = NONE;
     if brace != NONE {
-        if close != m -% 1 || brace < 2 || brace == NONE {
+        if close != m -% 1 || brace < IMPORT_PREFIX_MIN || brace == NONE {
             return false;
         }
         separator = brace -% 1;
@@ -4756,6 +4793,15 @@ fn record_use(
         || tok_kind(in t, w32(in sig.as_slice(), separator)) != K_COLON_COLON
     {
         return false;
+    }
+    // A module path is written without spaces (`@a/b::c`); spaced tokens
+    // (`@a/b c::`) are a syntax error that joining them would hide.
+    for j in 1..(separator +% 1) {
+        let before = w32(in sig.as_slice(), j -% 1);
+        let here = w32(in sig.as_slice(), j);
+        if tok_end(in t, before) != tok_start(in t, here) {
+            return false;
+        }
     }
     // The item ranges of `sig`.
     let mut starts = ChunkSeq::new[u32]();
@@ -6632,6 +6678,13 @@ test {
         formats_to(
             in "use model @a/b::Order;\nuse @a/b::x;\n",
             in "use model @a/b::Order;\nuse @a/b::x;\n",
+        )
+    }
+
+    fn test_a_sugar_pattern_keeps_the_commas_it_matches() -> bool {
+        formats_to(
+            in "pub sugar pair: call { rule (pair!($x:expr, $y:expr,)) => { $x +% $y } }\n",
+            in "pub sugar pair: call {\n    rule (\n        pair!(\n            $x:expr,\n            $y:expr,\n        )\n    ) => {\n        $x +% $y\n    }\n}\n",
         )
     }
 }
