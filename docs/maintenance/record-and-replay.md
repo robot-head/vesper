@@ -37,7 +37,7 @@ position s61f09fa680 w0,5 @09b8a1e136e155e7 n9 -> err w4,0
 - `ok` is a return, `err` a raised `Fail`. Calls with the same arguments and result are
   one row.
 - Command-line rows: `<command> <arg>... -> ok <stdout>` for exit status 0, and
-  `-> err n<status> <stdout> <stderr>` otherwise (`result_at` reads token `k`).
+  `-> err n<status> <stdout> <stderr>` otherwise (`result_at` reads token `k`). A row the Rust-free `vesper` does not answer yet ends with `d<issue>`, a fourth result token (below).
 
 The words are the export ABI's, so a recorded value is exactly what the Rust binding
 passed to the Vesper object: `Abi::put` of each argument, the bytes of each `&str`.
@@ -313,6 +313,33 @@ A box with 15 GB cannot build `//:vesper_shipped_stage2` (the exe builder's `inl
 killed at about 14 GB), so these were replayed with `//:cli_wasm` run by Wasmtime as `$VESPER` and
 the replay executable built by the exe builder (`vesper-port-build --stage2-exe`).
 
+Part 2 of the cli tests (build, native, verify, ffi, vsys, wasm; #8344) was recorded this way
+from main's versions of 53 files (205 tests), run at the tag with `--include-ignored` (the recorder
+passes it: main marks the tests the Rust-free `vesper` declines `#[ignore]`, and the tag's Rust
+answers them). Main's tests are newer than the tag, so the tag's `vesper` cannot run some of them
+(`--alloc-stats`, lent places, the nonzero niche): record those against the shipped Stage 2 `vesper`
+with its tools beside it (`bazel build //:shipped_tool_fuzz` and the others; the shipped build
+needs a 24 GB swapfile on a 15 GB box) and add only the rows whose input the tag did not record.
+Result: 112 tests pass on both compilers, 39 only on Stage 2 (written after the tag), 27 only at the tag (the ones main marks `#[ignore]`); 24 pass on neither (the 14 Lean tests below, `ffi_bridge` 5, `ffi_vsys_imports` 1, `verify_extract_cli` 4) and have no rows. The tag's run gave 403 rows, Stage 2's 400, and 547 rows after the union
+and `vesper-glue trim <in> <out> 100000 400000`, in eight packages under `tests/cli/` (`build`,
+`verify-1` to `verify-5`, `ffi-1`, `ffi-2`): a golden is limited to 1 MiB, and a row holds the
+scratch files and the hex of both streams, so `split` the merged golden at about 880 KB. Replaying
+all eight on Stage 2 takes under 20 seconds.
+
+An answer the Rust-free `vesper` does not give yet is an expected decline (#7324): the replay
+of the row differs, so the row ends with a fourth result token `d<issue>` (`d7324`). A row
+with the token must still differ: when the compiler starts to answer it, the replay says
+`cli row N matches now` and fails, and the token goes. 184 of the 547 rows are marked
+(139 of ffi-1: `#6504`, `.vsys` check and run). To mark rows: replay, then append ` d7324` to
+the rows named `cli row N differs` (N counts rows from 0, not lines).
+
+Not recorded: the 13 `lean4lean_*42` files and `resource_model42` (14 tests) run `lean` directly
+and need a Lean toolchain, which the recording box did not have; they stay Rust tests until the
+Lean replay lane takes them.
+
+A fixture whose files embed absolute paths (the dependency path of a `Loom.toml`, a temporary file name inside a source) cannot replay on another host: the replay restores file contents verbatim and expands `$R` and `$S` only in arguments. Five `vsys_packages` rows had them and were dropped; check a new recording with `grep 2f686f6d652f` (the hex of `/home/`) and `2f746d702f` (`/tmp/`).
+
+
 Tests that inspect more than output (files the command wrote, a long-running server, a
 signal) need the interactive half of the black box (`start_piped`, `poll`); they are a
 small share of the 146 files (`lsp_cli`, `anvil_cli`, `*_serve`).
@@ -392,8 +419,7 @@ returned, so they pin behaviour rather than prove it.
 - A recorder and replay for callbacks, `repr::` slices, and calls that join two sessions.
 - Arrays and `Option` arguments in the glue generator.
 - A per-function row cap in the recorder (kinetic's raw recording is 856 MB before `trim`).
-- Recording the cli tests against the shipped Stage 2 compiler, and dropping the rows
-  that do not replay (needs a Stage 2 `vesper`; this box had only the tag's).
+- Recording the rest of the cli tests (parts 1 and 3 of the cli-tests plan: #8343, #8342) against the shipped Stage 2 compiler. Part 2 is done (above).
 - The Stage 2 `vesper test` has not run these replays (the box that built them had only
   the tag's compiler): `aspect acceptance test-goldens` in the acceptance job is their
   first Stage 2 run.
