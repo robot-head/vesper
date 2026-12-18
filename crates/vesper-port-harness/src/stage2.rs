@@ -104,24 +104,29 @@ const BUILT: u64 = 0;
 /// reservation.
 const MEMORY_RESERVATION_OPTION: &str = "memory-reservation";
 /// The address space Wasmtime reserves for each linear memory of the port
-/// and exe builders: the exe builder's 16 GiB memory64 ceiling, above the
-/// port builder's 8 GiB heap. Reserving it commits no RAM. Under Wasmtime's
+/// builder and precompiled tools. Reserving it commits no RAM. Under Wasmtime's
 /// smaller default, a 64-bit heap that grows past its reservation moves:
 /// Wasmtime copies the whole accessible heap into a new mapping, so both are
 /// resident for a moment and the copy commits every page. hybrid_driver's
 /// first port-builder process peaked at 13.2 GB that way, for an 8 GiB heap
 /// (#6459).
 pub const MEMORY_RESERVATION_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// The raw, single-threaded executable builder has a private 35-bit heap.
+const EXE_RESERVATION_BYTES: u64 = 1 << 35;
 
 /// The Wasmtime options that reserve [`MEMORY_RESERVATION_BYTES`] for each
 /// linear memory, on a 64-bit host (none on a 32-bit one, whose address
 /// space cannot hold it). A precompiled component must be compiled with the
 /// same options it runs with: Wasmtime refuses to load it otherwise.
 pub fn memory_reservation_args() -> Vec<String> {
+    reservation_args(MEMORY_RESERVATION_BYTES)
+}
+
+fn reservation_args(bytes: u64) -> Vec<String> {
     if cfg!(target_pointer_width = "64") {
         vec![
             "-O".to_string(),
-            format!("{MEMORY_RESERVATION_OPTION}={MEMORY_RESERVATION_BYTES}"),
+            format!("{MEMORY_RESERVATION_OPTION}={bytes}"),
         ]
     } else {
         Vec::new()
@@ -224,6 +229,14 @@ fn check_serial_version(version: &[u8]) -> Result<(), String> {
 /// Start each raw builder phase on the selected host. An explicit serial
 /// selection must never run another engine, even for an explicit Request.
 pub fn builder_command(runtime: &Path, backend: Backend) -> Result<Command, String> {
+    builder_with_reservation(runtime, backend, MEMORY_RESERVATION_BYTES)
+}
+
+fn builder_with_reservation(
+    runtime: &Path,
+    backend: Backend,
+    bytes: u64,
+) -> Result<Command, String> {
     if let Some(serial) = serial_path(backend) {
         let canonical = |path: &Path| {
             path.canonicalize()
@@ -255,7 +268,7 @@ pub fn builder_command(runtime: &Path, backend: Backend) -> Result<Command, Stri
     }
     // Keep Wasmtime's reservation identical across compilation and execution.
     let mut command = Command::new(runtime);
-    command.arg("run").args(memory_reservation_args());
+    command.arg("run").args(reservation_args(bytes));
     Ok(command)
 }
 
@@ -688,15 +701,15 @@ const EXE_OBJECT_PHASE: &str = "object";
 const EXE_GENERICS_PHASE: &str = "generics";
 const EXE_BATCHED_OBJECT_PHASE: &str = "object-batched";
 const EXE_BATCH_PROTOCOL: &str = "generic-batches-v1";
+// What a `generics` run reports (`BATCHES_MORE` and `BATCHES_DONE` of
+// @vesper/exe-builder).
+const EXE_BATCHES_MORE: &str = "generic-batches-more";
+const EXE_BATCHES_DONE: &str = "generic-batches-done";
 const EXE_INLINE_SUFFIX: &str = ".inline";
 const EXE_WORDS_SUFFIX: &str = ".words";
 const EXE_FACTS_SUFFIX: &str = ".facts";
 const EXE_INSTANCE_CURSOR_SUFFIX: &str = ".instance-cursor";
-const EXE_INSTANCE_BATCH_SUFFIX: &str = ".instance-batch";
 const EXE_INSTANCES_SUFFIX: &str = ".instances";
-const INSTANCE_BATCH_HEADER_WORDS: usize = 6;
-const INSTANCE_BATCH_ROW_WORDS: u64 = 4;
-const INSTANCE_WORD_BYTES: usize = size_of::<u64>();
 
 /// The exe builder's phases after `request`, in order (#2931): each is one
 /// run of the builder that reads the files the phases before it parked
@@ -714,14 +727,13 @@ pub const EXE_PHASES: [&str; 8] = [
 ];
 
 /// The files the phases park beside the object (`<object><suffix>`).
-pub const EXE_PHASE_SUFFIXES: [&str; 8] = [
+pub const EXE_PHASE_SUFFIXES: [&str; 7] = [
     ".walk",
     EXE_INLINE_SUFFIX,
     EXE_WORDS_SUFFIX,
     EXE_FACTS_SUFFIX,
     ".main",
     EXE_INSTANCE_CURSOR_SUFFIX,
-    EXE_INSTANCE_BATCH_SUFFIX,
     EXE_INSTANCES_SUFFIX,
 ];
 
@@ -850,7 +862,8 @@ impl ExeHost {
     ) -> Result<Command, String> {
         match self {
             Self::Wasmtime => {
-                let mut command = builder_command(wasmtime, backend)?;
+                let mut command =
+                    builder_with_reservation(wasmtime, backend, EXE_RESERVATION_BYTES)?;
                 for (key, value) in env {
                     command.arg("--env").arg(format!("{key}={value}"));
                 }
@@ -945,16 +958,6 @@ fn parse_link_plan(text: &str, base: &Path) -> Result<Vec<ExeLinkInput>, String>
             .map_err(|_| format!("link plan object {path} is not under {GUEST_ROOT}"))?;
         Ok(base.join(guest))
     })
-}
-
-/// A link plan `vesper-port-build --stage2-object` wrote: its object paths
-/// are relative to the workspace the package came from, found under
-/// `workspace` here.
-pub fn parse_workspace_link_plan(
-    text: &str,
-    workspace: &Path,
-) -> Result<Vec<ExeLinkInput>, String> {
-    parse_link_plan_with(text, |path| Ok(workspace.join(path)))
 }
 
 fn parse_link_plan_with(
@@ -1065,82 +1068,33 @@ fn exe_sidecar(object: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+// The `generics` phase until it reports the last batch merged into
+// `<object>.instances`: the exe builder reads its own cursor, checks each
+// batch and appends it (@vesper/exe-builder `generics_phase`), so the host
+// only reruns it. The result is the `object-batched` phase's, or the first
+// run that did not park.
 fn run_exe_instance_batches(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
-    use std::fs::{self, File};
-    use std::io::{self, Read, Write};
-
-    let cursor = exe_sidecar(r.object, EXE_INSTANCE_CURSOR_SUFFIX);
-    let batch = exe_sidecar(r.object, EXE_INSTANCE_BATCH_SUFFIX);
-    let instances = exe_sidecar(r.object, EXE_INSTANCES_SUFFIX);
     let package = materialize_exe_package(r)?;
-    let mut merged =
-        File::create(&instances).map_err(|e| format!("{}: {e}", instances.display()))?;
-    let mut first = 0_u64;
-    let mut expected_total = None;
+    // A cursor left by an earlier build would resume the middle of this one.
+    remove_exe_sidecar(r.object, EXE_INSTANCE_CURSOR_SUFFIX);
+    remove_exe_sidecar(r.object, EXE_INSTANCES_SUFFIX);
     loop {
-        fs::write(&cursor, first.to_le_bytes())
-            .map_err(|e| format!("{}: {e}", cursor.display()))?;
-        remove_exe_sidecar(r.object, EXE_INSTANCE_BATCH_SUFFIX);
         let outcome = run_exe_builder_for(r, Some(EXE_GENERICS_PHASE), &package)?;
         if outcome.object != EXE_OBJECT_PARKED {
             return Ok(outcome);
         }
-        let invalid = || {
-            format!(
-                "{}: invalid generic specialization batch at {first}",
-                batch.display()
-            )
-        };
-        let mut source = File::open(&batch).map_err(|e| format!("{}: {e}", batch.display()))?;
-        let mut header = [0; INSTANCE_BATCH_HEADER_WORDS * INSTANCE_WORD_BYTES];
-        source
-            .read_exact(&mut header)
-            .map_err(|e| format!("{}: {e}", batch.display()))?;
-        let mut fields = [0; INSTANCE_BATCH_HEADER_WORDS];
-        for (field, word) in fields
-            .iter_mut()
-            .zip(header.as_chunks::<INSTANCE_WORD_BYTES>().0)
-        {
-            *field = u64::from_le_bytes(*word);
+        match outcome.error.trim() {
+            EXE_BATCHES_MORE => {}
+            EXE_BATCHES_DONE => {
+                return run_exe_builder_for(r, Some(EXE_BATCHED_OBJECT_PHASE), &package);
+            }
+            other => {
+                return Err(format!(
+                    "{}: the generics phase answered {other:?}",
+                    r.object.display()
+                ));
+            }
         }
-        let [total, start, next, plan_words, view_words, nested_words] = fields;
-        if start != first
-            || next < start
-            || next > total
-            || (next == start && next != total)
-            || expected_total.is_some_and(|expected| expected != total)
-        {
-            return Err(invalid());
-        }
-        let remaining = (next - start)
-            .checked_mul(INSTANCE_BATCH_ROW_WORDS)
-            .and_then(|words| words.checked_add(plan_words))
-            .and_then(|words| words.checked_add(view_words))
-            .and_then(|words| words.checked_add(nested_words))
-            .and_then(|words| words.checked_mul(INSTANCE_WORD_BYTES as u64))
-            .ok_or_else(invalid)?;
-        let len = source
-            .metadata()
-            .map_err(|e| format!("{}: {e}", batch.display()))?
-            .len();
-        if len.checked_sub(header.len() as u64) != Some(remaining) {
-            return Err(invalid());
-        }
-        merged
-            .write_all(&header)
-            .map_err(|e| format!("{}: {e}", instances.display()))?;
-        let copied = io::copy(&mut source, &mut merged)
-            .map_err(|e| format!("{}: {e}", instances.display()))?;
-        if copied != remaining {
-            return Err(invalid());
-        }
-        if next == total {
-            drop(merged);
-            remove_exe_sidecar(r.object, EXE_INSTANCE_BATCH_SUFFIX);
-            return run_exe_builder_for(r, Some(EXE_BATCHED_OBJECT_PHASE), &package);
-        }
-        expected_total = Some(total);
-        first = next;
     }
 }
 
@@ -1430,6 +1384,27 @@ mod host_tests {
     }
 
     #[test]
+    fn only_the_raw_executable_builder_reserves_the_larger_heap() {
+        let compiler = builder_command(Path::new("wasmtime"), Backend::Cranelift).unwrap();
+        let exe = ExeHost::Wasmtime
+            .command(
+                Path::new("wasmtime"),
+                Backend::Cranelift,
+                Path::new("/sandbox"),
+                &[],
+                Path::new("exe-builder.wasm"),
+            )
+            .unwrap();
+        let expected = |bytes| {
+            let mut prefix = vec![String::from("run")];
+            prefix.extend(reservation_args(bytes));
+            prefix
+        };
+        assert_eq!(args(&compiler), expected(MEMORY_RESERVATION_BYTES));
+        assert!(args(&exe).starts_with(&expected(EXE_RESERVATION_BYTES)));
+    }
+
+    #[test]
     fn a_runner_needs_a_thread_count_and_the_reference_backend() {
         let runner = || Some(std::ffi::OsString::from(RUNNER));
         assert!(ExeHost::select(runner(), None, Backend::Cranelift).is_err());
@@ -1601,33 +1576,6 @@ mod link_tests {
         assert_eq!(
             parse_link_plan("lib alpha x\n", base).unwrap_err(),
             "malformed link plan line \"lib alpha x\""
-        );
-    }
-
-    #[test]
-    fn workspace_link_plans_name_objects_under_the_workspace() {
-        let workspace = Path::new("/work/vesper");
-        assert_eq!(
-            parse_workspace_link_plan(
-                "lib c d\nlib vesper_cranelift_sys s\nobj packages/vesper-std/hash/sys/c/b3-glue.c\n",
-                workspace
-            )
-            .unwrap(),
-            [
-                ExeLinkInput::Library {
-                    name: "c".to_string(),
-                    statically: false,
-                },
-                ExeLinkInput::Library {
-                    name: "vesper_cranelift_sys".to_string(),
-                    statically: true,
-                },
-                ExeLinkInput::Object(workspace.join("packages/vesper-std/hash/sys/c/b3-glue.c")),
-            ]
-        );
-        assert_eq!(
-            parse_workspace_link_plan("path packages/x.c\n", workspace).unwrap_err(),
-            "malformed link plan line \"path packages/x.c\""
         );
     }
 

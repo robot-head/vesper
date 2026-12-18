@@ -3,8 +3,8 @@
 //! A plain `match` on an `inout` value binds its parts `in`; written
 //! `match inout e`, the arms' bindings are places inside `e`, so a write to a
 //! binding reaches `e`, also through a `Box` pattern. The scrutinee must be a
-//! mutable place. Native and Wasm builds decline `match inout` until their
-//! backends carry the bound places.
+//! mutable place. The Wasm backend binds each name as a cell at its payload
+//! address; native builds decline `match inout` until their backend does.
 
 mod support;
 use std::{
@@ -327,4 +327,76 @@ fn main() -> u64 {
 "#,
         15,
     );
+}
+
+/// An owned mutable local is borrowed by `match inout`, not moved: it is
+/// usable after the match, and a move before or after it is still a move.
+#[test]
+fn an_owned_local_is_borrowed_by_the_match() {
+    runs(
+        r#"affine struct A { v: u64 }
+fn take(sink a: A) -> u64 { a.v }
+fn main() -> u64 {
+    let mut a = A { v: 1 };
+    match inout a { A { v } => { v = wrapping_add(v, 1); } };
+    match inout a { A { v } => { v = wrapping_add(v, 1); } };
+    take(sink a)
+}
+"#,
+        3,
+    );
+    rejects(
+        r#"affine struct A { v: u64 }
+fn take(sink a: A) -> u64 { a.v }
+fn main() -> u64 {
+    let mut a = A { v: 1 };
+    match inout a { A { v } => { v = 2; } };
+    let n = take(sink a);
+    wrapping_add(n, a.v)
+}
+"#,
+        "E0303",
+    );
+}
+
+/// The Wasm backend builds a `match inout`, also through a `Box` pattern
+/// (checked against the evaluator by running the component).
+#[test]
+fn wasm_builds_writable_matches() {
+    for source in [
+        r#"enum E { A(u64), B(u64) }
+fn bump(inout e: E) -> u64 {
+    match inout e { E::A(x) => { x = wrapping_add(x, 1); x }, E::B(y) => { y = 0; y } }
+}
+fn main() -> u64 { let mut e = E::A(4); bump(inout e) }
+"#,
+        r#"enum Expr { Lit(u64), Neg(Box[Expr]) }
+fn bump(inout e: Expr) -> u64 {
+    match inout e {
+        Expr::Neg(Box(inner)) => bump(inout inner),
+        Expr::Lit(v) => { v = wrapping_add(v, 1); v }
+    }
+}
+fn main() -> u64 {
+    let mut e = Expr::Neg(Box::new(Expr::Lit(5)));
+    bump(inout e)
+}
+"#,
+    ] {
+        let temp = Temp::new(source);
+        let out = temp.0.join("out.wasm");
+        let built = support::vesper()
+            .arg("build")
+            .arg(temp.source())
+            .args(["--target", "wasm32-wasip2", "-o"])
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&built.stdout),
+            String::from_utf8_lossy(&built.stderr)
+        );
+    }
 }

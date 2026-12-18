@@ -1,4 +1,5 @@
 use self::coverage::{Plan, emit_definition, start_coverage};
+use @vesper/check-data::util::{take_vector, return_vector};
 use self::verification::{VERIFY_SOURCE, finish_audit, prepare_audit};
 use @vesper/library-ir::{library_walk_selected_observed};
 use @vesper/cli-progress::{report_codegen};
@@ -167,6 +168,7 @@ const REFUSED_OF: Str = " of ";
 const REFUSED_TAIL: Str = " definitions refused";
 // Between the definition and why the planner gave it no plan.
 const WHY_SEPARATOR: Str = ": ";
+const CALLED_FROM: Str = ", called from ";
 // Names the definition whose Cranelift definition failed.
 const DEFINE_FAILED_IN: Str = " in definition ";
 
@@ -336,6 +338,14 @@ fn define_one(
         push_instance_name(inout err, in d, index);
         err.extend(in WHY_SEPARATOR.as_bytes());
         push_why(at64(in plans.why, index), inout err);
+        // Name a direct caller: a definition planned on its own is often
+        // one a caller reached by a call no inlining or instance covered.
+        let caller = first_caller(in calls, index);
+        if caller != NO_PLAN {
+            err.extend(in CALLED_FROM.as_bytes());
+            push_dec(inout err, caller);
+            push_instance_name(inout err, in d, caller);
+        }
         return err;
     }
     let parked = (at & PARKED_PLAN) != 0;
@@ -399,7 +409,7 @@ fn define_one(
     // `load`, #2563); the trailing trace flag, failure record and caller
     // slot are plain.
     let loads_from = at64(in d.loads_at, index);
-    let mut pointers: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut pointers: ChunkSeq[u64] = take_vector[u64](inout m.raw.work.words);
     for k in first..np {
         let v = block_param(inout b, entry, k);
         let at = (loads_from +% (widen_u64(k -% first)));
@@ -454,6 +464,7 @@ fn define_one(
     // Each parameter's address variable, or `NO_VALUE` (#2563).
     args.push(widen_u64((np -% first)));
     args.extend(in pointers.as_slice());
+    return_vector(inout m.raw.work.words, sink pointers);
     // The slice parameters read once at entry (#2653), on the optimize
     // path.
     let view = at64(in plans.view_at, index);
@@ -483,7 +494,7 @@ fn define_one(
     args.extend(in runtime);
     append_plan_words(
         inout args,
-        in plans.words,
+        in plans.words.as_slice(),
         in main,
         parked,
         at,
@@ -588,11 +599,13 @@ fn define_deferred(
         // from being reclaimed, so each definition left them in the heap
         // until a library as large as flux ran out of it (#4703).
 
-        let words = function_words(inout b, 0, ty_i64().code);
         let pass_from = stage2_heap_mark();
+        let encoded = function_words(inout b, 0, ty_i64().code);
+        let words = keep_pass_input(sink encoded, pass_from);
+        let empty = words.is_empty();
         let edits = outline_script(in words.as_slice());
         let script = keep_pass_edits(sink edits, pass_from);
-        helpers = if words.is_empty() {
+        helpers = if empty {
             invalid()
         } else {
             outline_cold(inout b, inout m, in script.as_slice())
@@ -680,7 +693,7 @@ fn define_pending(
 }
 
 // Frees the builders of `pending`.
-fn free_pending(inout pending: ChunkSeq[Builder]) eff [Ffi[CodegenProgress]] {
+fn free_pending(inout pending: ChunkSeq[Builder]) {
     loop {
         match pending.pop() {
             Option::Some(b) => builder_free(sink b),
@@ -705,11 +718,7 @@ fn drained(sink s: ChunkSeq[Builder]) {
 // instruction shapes must describe the function as it is), then
 // `native_vectorize::run` on a target with SIMD. Empty on success, else
 // the error.
-fn optimize_function(
-    inout b: Builder,
-    arch: u32,
-    in loops: Atomic[u64]
-) -> u64 eff [Ffi[CodegenProgress]] {
+fn optimize_function(inout b: Builder, arch: u32, in loops: Atomic[u64]) -> u64 {
     let steps = object_pass_steps();
     let mut k: u64 = 0;
     loop {
@@ -739,26 +748,34 @@ fn optimize_function(
         // The function's words and the pass tables are garbage once the
         // script is applied (as in `define_deferred`, #4703).
 
-        let words = function_words(inout b, flags, NO_POINTER_TYPE);
         let pass_from = stage2_heap_mark();
+        let encoded = function_words(inout b, flags, NO_POINTER_TYPE);
+        let words = keep_pass_input(sink encoded, pass_from);
+        if words.is_empty() {
+            return OPTIMIZE_PASS_FAILED;
+        }
         let edits = run_steps(in words.as_slice(), in segment.as_slice());
         let script = keep_pass_edits(sink edits, pass_from);
-        let applied = !words.is_empty() && apply_edits(inout b, in script.as_slice());
+        let applied = apply_edits(inout b, in script.as_slice());
 
         if !applied {
             return OPTIMIZE_PASS_FAILED;
         }
     }
     if arch == arch_x86_64() || arch == arch_aarch64() {
-        let words = function_words(inout b, words_simd(), NO_POINTER_TYPE);
         let pass_from = stage2_heap_mark();
+        let encoded = function_words(inout b, words_simd(), NO_POINTER_TYPE);
+        let words = keep_pass_input(sink encoded, pass_from);
+        if words.is_empty() {
+            return OPTIMIZE_PASS_FAILED;
+        }
         let edits = vectorize_script(in words.as_slice());
         let answer = keep_pass_edits(sink edits, pass_from);
         // The answer is the number of loops vectorized, then the script.
         let end = answer.len();
         let start = if end == 0 { 0 } else { 1 };
         let vectorized = answer.try_get(0).unwrap_or(0);
-        let applied = !words.is_empty() && apply_edits(inout b, in answer[start..end]);
+        let applied = apply_edits(inout b, in answer[start..end]);
 
         if !applied {
             return OPTIMIZE_PASS_FAILED;
@@ -779,9 +796,8 @@ const OPTIMIZE_BATCH: u64 = 64;
 const WORKER_PLAN_WORDS: u64 = 16384;
 // A function whose CLIF words are longer than this many bytes (8 MiB) is
 // optimized by the thread that emitted it too, whatever its plan's length:
-// `run_steps` (@vesper/native-clif-opt) reserves two compaction holes of 4
-// bytes per byte of words, and the function it reads is about as large. In
-// the shipped CLI's object (#7626) the passes of one with 12.8 MiB of words
+// The decoded function and each pass's working tables can be much larger.
+// In the shipped CLI's object (#7626) the passes of one with 12.8 MiB of words
 // peaked at 299 MiB of heap, past a worker's 256 MiB slab.
 const WORKER_WORDS_BYTES: u64 = 8388608;
 // The words of `optimize_function`'s first segment: its schedule starts
@@ -810,6 +826,8 @@ const OWNED_GROUP: u64 = 16;
 
 // Large plans already end their own batch. Release earlier builders before
 // starting one as well, so their tables are not live during SSA sealing.
+// A large body's SSA construction and pass tables need a fresh group.
+// The big-body flag alone is set only *after* the lowering step.
 fn starts_large_plan(in words: ChunkSeq[u64], in main: Slice[u8], entry: u64) -> bool {
     let at = entry & ~PARKED_PLAN;
     entry != NO_PLAN
@@ -817,8 +835,25 @@ fn starts_large_plan(in words: ChunkSeq[u64], in main: Slice[u8], entry: u64) ->
         && plan_word(in words, in main, (entry & PARKED_PLAN) != 0, at -% 1) > WORKER_PLAN_WORDS
 }
 
-// Only flat edit words escape a pass. The finalized builder and the input
-// snapshot precede the checkpoint, and neither is mutated by the analysis.
+// Discard the encoder's temporary tables and old buffer capacities before
+// the optimizer builds its working tables. The finalized builder
+// is read-only while encoding. Only the flat byte buffer must survive.
+fn keep_pass_input(sink words: ChunkSeq[u8], from: u64) -> ChunkSeq[u8] {
+    if from == NO_HEAP_MARK || words.len() <= WORKER_WORDS_BYTES {
+        return words;
+    }
+    let top = stage2_heap_mark();
+    let high = kept_bytes(in words);
+    let size = stage2_heap_mark() -% top;
+    if top < from || size > top -% from {
+        return high;
+    }
+    stage2_heap_reset(from);
+    kept_bytes(in high)
+}
+
+// Only flat edit words escape a pass. The finalized builder precedes the
+// checkpoint and neither encoding nor analysis mutates it.
 // Keep both copies disjoint even if the answer is larger than the scratch.
 fn keep_pass_edits(sink edits: ChunkSeq[u64], from: u64) -> ChunkSeq[u64] {
     if from == NO_HEAP_MARK {
@@ -903,7 +938,7 @@ fn keep_group(
 // Count each successful parent definition once, after its cold helpers.
 // Batch assembly, non-interactive builds and Wasm never call into the UI.
 impl BuildStats {
-    fn record_definition(inout self) eff [Ffi[CodegenProgress]] {
+    fn record_definition(inout self.{emitted_functions, reporting}) eff [Ffi[CodegenProgress]] {
         self.emitted_functions = self.emitted_functions +% 1;
         if self.reporting {
             report_codegen(self.emitted_functions);
@@ -925,7 +960,7 @@ fn flush_batch(
     inout stats: BuildStats
 ) -> u64 eff [Ffi[CodegenProgress]] {
     let mut pending = ChunkSeq::new[Builder]();
-    let mut pending_at = ChunkSeq::new[u64]();
+    let mut pending_at = take_vector[u64](inout m.raw.work.words);
     batch_big = 0;
     let mut order = ChunkSeq::new[Builder]();
     loop {
@@ -985,6 +1020,7 @@ fn flush_batch(
         inout fs_log,
         inout stats
     );
+    return_vector(inout m.raw.work.words, sink pending_at);
     if message.is_empty() {
         return 0;
     }
@@ -1009,7 +1045,7 @@ fn plan_word(in words: ChunkSeq[u64], in main: Slice[u8], parked: bool, i: u64) 
 
 fn append_plan_words(
     inout dest: ChunkSeq[u64],
-    in words: ChunkSeq[u64],
+    in words: Slice[u64],
     in main: Slice[u8],
     parked: bool,
     start: u64,
@@ -1108,6 +1144,29 @@ test {
     }
 }
 
+// The first definition whose own call words call definition `index`
+// directly, or NO_PLAN.
+fn first_caller(in calls: CallWords, index: u64) -> u64 {
+    for caller in 0..calls.at.len() {
+        let call_at = at64(in calls.at, caller);
+        if call_at == NO_PLAN {
+            continue;
+        }
+        let nc = at64(in calls.words, call_at);
+        for j in 0..call_count(nc) {
+            let c = at64(in calls.words, ((call_at +% 1) +% j));
+            if c != NO_CALLEE
+                && (c & VTABLE_SITE) == 0
+                && (c & DYN_CALL) == 0
+                && (c & CALLEE_INDEX_MASK) == index
+            {
+                return caller;
+            }
+        }
+    }
+    NO_PLAN
+}
+
 // @vesper/native-walk's call words of the walk's program, each instance's
 // handlers' nested calls after its own (`nested`, `Plans::nested`).
 fn call_words_of(in walk: Slice[u8], in nested: Slice[u64], count: u64) -> CallWords {
@@ -1116,7 +1175,7 @@ fn call_words_of(in walk: Slice[u8], in nested: Slice[u64], count: u64) -> CallW
     at.resize(count, NO_PLAN);
     let n = at64(in words, 0);
     if words.is_empty() || n == CALLS_REFUSED {
-        return CallWords { words: words, at: at };
+        return CallWords { words, at };
     }
     let mut k: u64 = 1;
     for _ in 0..n {
@@ -1128,7 +1187,7 @@ fn call_words_of(in walk: Slice[u8], in nested: Slice[u64], count: u64) -> CallW
         let ok = at.try_set(index, (k +% 1));
         k = ((k +% CALL_HEADER_WORDS) +% calls);
     }
-    CallWords { words: words, at: at }
+    CallWords { words, at }
 }
 
 // The body plans of the walk's `program`, with the foreign-call facts
@@ -1216,7 +1275,14 @@ fn plans_of(
         }
         let end = (start +% n);
         if row == HOMES_ENTRY {
-            append_plan_words(inout main_homes, in words, in main, use_main_file, start, end);
+            append_plan_words(
+                inout main_homes,
+                in words.as_slice(),
+                in main,
+                use_main_file,
+                start,
+                end
+            );
             k = end;
             continue;
         }
@@ -1224,7 +1290,14 @@ fn plans_of(
         if row >= NESTED_CALLS_ENTRY {
             nested.push((row -% NESTED_CALLS_ENTRY));
             nested.push(n);
-            append_plan_words(inout nested, in words, in main, use_main_file, start, end);
+            append_plan_words(
+                inout nested,
+                in words.as_slice(),
+                in main,
+                use_main_file,
+                start,
+                end
+            );
             k = end;
             continue;
         }
@@ -1343,17 +1416,7 @@ fn plans_of(
         why.push(reason);
     }
     words.extend(in instance_words.as_slice());
-    Option::Some(Plans {
-        words: words,
-        at: at,
-        graph: graph,
-        home_at: home_at,
-        homes: homes,
-        view_at: view_at,
-        views: views,
-        nested: nested,
-        why: why
-    })
+    Option::Some(Plans { words, at, graph, home_at, homes, view_at, views, nested, why })
 }
 
 // Copies the result homes entry at `at` of `from` (`status, n, n
@@ -2744,9 +2807,9 @@ pub fn compile_entry(
             function: at64(in d.ids, i),
             name_start: name,
             name_end: observed.names.len(),
-            start: start,
+            start,
             end: observed.code.len(),
-            first: first,
+            first,
             last: observed.relocations.len(),
             call_words: measured.call_words,
             frame: measured.frame
@@ -2893,7 +2956,9 @@ pub fn define_into(
         let close_group = step == count
             || batch_big != 0
             || next % OWNED_GROUP == 0
-            || (next < count
+            || (executable
+                && !main.is_empty()
+                && next < count
                 && starts_large_plan(
                     in plans.words,
                     in main,

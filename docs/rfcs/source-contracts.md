@@ -218,12 +218,90 @@ ones above. `refine_surface.ves` runs on a clone before the refinement gate:
   every natively built target today) and module constants with an integer
   value (`const MAX_LEN: u64 = 4096;`), including as range bounds
   (`n: usize is 1..=MAX_LEN`).
+- A struct field may carry a predicate (`struct Cell { a: u8 is 1..=9, b: u8 }`
+  or `{ v: u8 | v < 10 }`). The predicate is the struct's invariant: a struct
+  literal proves it for each field, and a parameter, `inout` argument or call
+  result of the struct type assumes it. Assigning to a field (`c.a = n`, also
+  through a path such as `w.p.hi = n`) proves the new value against the
+  field's predicate. The prover tracks no declared type for a place, so the
+  field is found by its name: a name that several structs share, one of them
+  with a predicate, declines. A field passed as an `inout` or `out` argument
+  (`step(inout c.a)`) is proved the same way: the value the callee hands back
+  satisfies the callee's own postcondition, and that must imply the field's
+  predicate.
+- An integer literal pattern (`x: u8 is 5`, `i8 is -3`) is the predicate
+  `v == 5`. An or-pattern (`u8 is 1 | 3 | 5..=9`) is the disjunction of its
+  alternatives' predicates; each alternative is a literal or a range. In
+  closure parameters `|` still closes the parameter list, so write the
+  refinement on a `let` or a named function there. Boolean, tuple, wildcard
+  and constructor patterns stay unsupported: they need the prover to model
+  discriminants and tuple components.
 
 `ensures` is not rewritten: `@vesper/verify-source` reads `requires` and
 `ensures` from the signature, proves them (the result is `result`, the entry
-value `old(x)`) and erases them before the checker runs. Type-level index
-strong updates (`Stats[@slot, @n] ~> Stats[@slot, @(n + 1)]`) and
-non-literal pattern refinements are not implemented.
+value `old(x)`) and erases them before the checker runs. Pattern refinements over tuples,
+constructors, booleans and `_` are not implemented.
+
+## Index typestate
+
+A struct with index generics (`struct Stats[@slot: u32, @n: u32]`) can appear
+on both sides of a strong update:
+`inout s: Stats[@slot, @n] ~> Stats[@slot, @(n + 1)]`. `index_typestate.ves`
+follows the index state of each local of such a type, one linear term per
+index (`7`, `n + 1`):
+
+- a parameter starts in its declared (pre) state, a `let` in the state its
+  annotation writes (`let mut s: Stats[@7, @0] = ..`);
+- a call to a function of the module passes the local whole. Its generic
+  arguments are written (`bump[@7, @0](inout s)`; each a sum of numbers and
+  names, such as `@(n + 1)`) or, when every generic of the callee is an index
+  binder, read off the states: a binder that stands alone in a pre type takes
+  the term of that index (`bump(inout s)`), and one that stays unbound
+  declines. The parameter's pre state, with the arguments substituted, must
+  equal the local's state, or the argument is E1597; a `~>` parameter then
+  replaces the state by its post state;
+- terms are sums of names and constants, compared as bags (`n + 1` equals
+  `1 + n`).
+
+A callee's body is checked as far as the walk can see it: when its calls move
+an `inout` parameter (`self.record(); self.record();`), the parameter must end
+in its declared post state (its pre state when it has no `~>`), else E1597 at
+the parameter, and a body that may return early (`?`, `return`) is not
+followed. A body that moves nothing is a primitive transition and its signature
+is what states it: an index is ghost, and the manuscript does not say how it
+relates to runtime fields, so nothing ties `@n` to `pkts`. Straight-line code
+is followed, plus `if` and `match` (every arm starts from the state before and
+all must end in the same state; an absent `else` ends in the state before),
+`for` and `while` (the body must end in the state it began in and may not
+`break`, `continue`, `?` or `return`; a `while` ends in the state after its
+condition). A mention of the local anywhere the walk does not account for (a
+`loop` that is not a `while`, a `match` arm that rebinds the local, a closure,
+a bare use, a
+return), a stateful type written anywhere but a
+parameter or a `let` annotation, or an argument that is not a term the walk can
+add, leaves the module undecided and it declines as it did before. Once the
+walk accepts, every index argument of those types becomes `@0`, each `~>`
+becomes its pre type and each such call's generic arguments become `@0`
+(written or not), so the ordinary index and mode gates, `run`, `emit` and
+`build` see plain types.
+
+Methods are followed too. A method of an `impl` without generics of its own
+may declare index binders and `~>` on `self`; `s.record()` on a followed local
+checks the receiver against the method's pre state like any argument and moves
+it to the post state, with the binders read off the state or written out
+(`s.record[@7, @0]()`). The checker's own index lookups do not handle binders
+on methods (they are owned by `Type::method`, which the gates do not look up),
+so erasure removes a followed type's method binders and their bounds together
+with the indices, as it does for the types. A method call on a receiver the
+walk does not follow may not write index arguments of such a method.
+
+Ordinary type arguments may sit beside the indices (`struct Tagged[T, @n:
+u32]`). Only the index positions are state: erasure turns them into `@0` and
+keeps the others, a `~>` update may not change an ordinary argument, and a
+call to a function that has ordinary generics too writes its generics in full
+(the ordinary ones cannot be read off the states); erasure keeps those and
+gives each index binder `@0`. An `impl[T] Tagged[T]` whose generics are all
+ordinary is followed like a plain impl. Index binders on an impl itself are not.
 
 ## Sharing boundaries and atomic cells (#8148)
 
@@ -266,12 +344,100 @@ A call is modelled only for the function it resolves to. The worker model
 applies to the prelude's `parallel_for` and to no function the program
 declares, whatever its name and generics. A local binding of the callee's
 name shadows a function. A `compare_exchange` whose `Result` is dropped (an
-expression statement or `let _ = ..;`) is stepped; a used `Result` is not a
-value this pass models yet, and the program declines.
+expression statement or `let _ = ..;`) is stepped without building the value;
+a used `Result` is the value described under "Values behind the boundary". An
+annotated `let _: T = ..;` is a binding like any other: a refined `Result`
+type has a predicate over a whole value, which the pass does not model, so it
+declines.
 
-Not covered: payloads reached through `Box`, enums and pointer fields, linear
-payloads, and `into_inner`. The proof pass has no enum, `match` or `Box`
-values to hang them on.
+Two rules keep a call honest about the cells it lends. Every argument runs
+before any precondition is checked, so a lent place is read again after the
+last argument: a later argument may have written the cell. A worker's
+precondition is checked only where the worker's index is below the count, so
+a body that needs `j < 10` accepts `parallel_for(in data, 10, body)`, rejects
+a count of 20, and is not checked at all for a count of zero.
+
+A package reaches the prover as a merged module, so the prover reads the
+merged encoding: the `..base` slot of a struct literal is `none()` when
+absent and a field expression's receiver pass is 0 when the source spelled
+none. `Pulse::scope` is matched by name before any function lookup, because
+a package that depends on `@vesper-std/core` carries the declaration too.
+
+### Values behind the boundary (#8148)
+
+More values give the boundary something to reach through.
+
+- `Result[T, E]` of two scalars is a three-element product: whether it is `Ok`,
+  the `Ok` payload, the `Err` payload. The side not held keeps a placeholder
+  that a written type settles to a fresh value, as `None` does for `Option`.
+  `Ok(e)` and `Err(e)` build one, and a `match` with one arm for each variant
+  runs the `Ok` arm where the tag holds and the `Err` arm where it does not;
+  each arm binds its payload. A payload may carry a refinement: it is proved
+  where the side is built and returned, and assumed for a value from outside,
+  under the side's tag (the `Ok` predicate where the value is `Ok`, the `Err`
+  predicate where it is not). Such a `Result` may not be `inout`.
+- `e?` on a `Result` or an `Option`, in a function that returns one, splits the
+  path on the tag. Where the operand fails, the function returns the failure
+  (`Err` with the operand's `Err` payload, or `None`), which owes the function's
+  postconditions and the predicate of its own `Err` payload under that path's
+  reach. Where it holds a value, the body continues with that payload, which
+  keeps the predicate its producer proved.
+- The `Result` of `compare_exchange` is a `Result[T, T]` whose tag is the
+  exchange's hit and whose two payloads both hold the content the cell had
+  before the call. On an exclusive cell the hit is decided by the content and
+  the expected value, so an exchange that is certain to hit leaves the `Err`
+  arm unreachable. On a contended cell the tag and the content are fresh
+  values.
+- `Box[T]` is a one-element product with its own label, built by `Box::new(e)`
+  and read by `match b { Box(x) => .. }`, which binds the payload. A box is a
+  heap block, so `contend` reaches the cells behind it exactly as it reaches a
+  cell in a field: a call that receives the box contends the payload. Assigning
+  a box rebuilds the product, and every earlier snapshot keeps the old payload,
+  which is the strong update of the payload at the owner's place. Unpacking a
+  box whose payload holds a cell that no worker can reach yet depends on who
+  owns the box. A box a `let` introduced is owned, so `Box(x)` moves the
+  payload out: `x` is its only owner and nothing is written back. A box
+  behind a parameter, or a field of one, is borrowed: `x` is an `in` borrow
+  of the payload and the place is frozen while the arm runs (writing it is
+  `E0301`, as the manuscript's borrowed matching says), so a store through
+  `x` is a store to the box's cell, and the payload `x` ends with becomes the
+  payload of the place at the end of the arm. Inside that arm the box is not
+  unpacked again and is not passed to a call, since either could write the
+  payload that `x` stands for; those programs are undecided. A box whose owner is not known
+  (a name a pattern bound, a place with a computed index) leaves the program
+  undecided. A cell that a boundary has contended is unpacked freely.
+
+- A user enum with two to eight variants is a product: one selector for each
+  variant but the last, then one slot for each field of each variant, in
+  order. The value is the first variant whose selector holds, or the last when
+  none does, so every assignment of the selectors is exactly one variant. The
+  variants not held keep placeholders that a written type settles to fresh
+  values. A variant may be a unit, hold several fields, or name its fields;
+  the enum may be generic over types; a field may be a scalar or a value the
+  prover already models as a product (an option, a result, another enum, a
+  struct). `Variant(e, ..)`, `Variant { f: e, .. }` and a unit variant build
+  one. A `match` names each variant once and may end with `_`; the arm of a
+  variant runs where the value holds it and binds its fields, by position or
+  by name, and the places the arms change join by those conditions. A guarded
+  arm (`V if c => ..`) leaves the match undecided, because a failing guard
+  falls through to the later arms; so does a payload that holds a cell the
+  program still owns, since the binding would be a copy. An enum nests in
+  enums to three levels. A field that is a cell or a box, an enum that
+  contains itself, a row generic or more than eight variants or sixteen fields
+  leave the program undecided. Matching an enum `inout` is undecided too.
+- A refinement under one of these values is proved where the value is built
+  and assumed where it comes from outside, exactly as for `Result`. A field
+  of an enum variant may be a scalar with a predicate: the construction owes
+  it, and a value from outside is assumed to satisfy it under that variant's
+  selector alone, so the other variants say nothing about it. The payload of
+  a `Box` may carry a predicate in the same way, and so may a struct field of
+  type `Option`, `Result` or `Box`: a struct literal and an assignment to the
+  field owe the predicate, and a parameter or a call result is assumed to
+  hold it. A struct may hold such a sum as a field.
+
+Not covered: pointer fields, linear payloads, a refined `Option` or `Result`
+as the field of an enum variant, a predicate that an enum reaches only through
+its generic argument, a refined sum under `inout`, and `into_inner`.
 
 ## Self-hosted diagnostics
 

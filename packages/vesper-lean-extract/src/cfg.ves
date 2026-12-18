@@ -62,7 +62,7 @@ pub fn fun(in program: Program, in fns: Fns, func_index: u64) -> Fun {
     let row = program.function(func_index);
     let mut at = row.ha;
     let mut func = Fun {
-        row: row,
+        row,
         sig: fns.find(row.name),
         params: ChunkSeq::new[PRow](),
         result: 0,
@@ -85,13 +85,7 @@ pub fn fun(in program: Program, in fns: Fns, func_index: u64) -> Fun {
         let ty = n32(program.op(at));
         // type, span start and end
         at = add(at, 3);
-        func.params.push(PRow {
-            name: name,
-            pass: pass,
-            proj_start: proj_start,
-            proj_count: proj_count,
-            ty: ty
-        });
+        func.params.push(PRow { name, pass, proj_start, proj_count, ty });
     }
     func.result = n32(program.op(at));
     func.effects = n32(program.op(inc(at)));
@@ -834,9 +828,10 @@ pub fn matching_effect(
     let required = types.row(required_row);
     let req = types.effect_at(add(w(required.a), index));
     let mut args = ChunkSeq::with_capacity[u32](w(req.n));
+    args.resize(w(req.n), 0);
     for i in 0..w(req.n) {
         let declared = u32_at(in types.items, add(w(req.a), i));
-        args.push(substitute(inout types, declared, in vars));
+        args.try_set(i, substitute(inout types, declared, in vars));
     }
     let available = types.row(caller_row);
     for offset in 0..w(available.n) {
@@ -1060,36 +1055,63 @@ pub fn takes(
 // A jump leaves an untargeted block so the lowerer can continue emitting.
 // Its placeholder values are never evaluated and need no Lean definition.
 pub fn reachable_blocks(in program: Program, in func: Fun) -> ChunkSeq[bool] {
-    let mut reached = ChunkSeq::new[bool]();
-    reached.resize(func.row.bc, false);
-    let mut pending = ChunkSeq::new[u64]();
-    pending.push(0);
-    loop {
-        let index = match pending.pop() {
-            Option::Some(index) => index,
-            Option::None => break,
-        };
-        if reached.try_get(index).unwrap_or(true) {
-            continue;
-        }
-        let _ = reached.try_set(index, true);
+    // Mark on enqueue so each block occupies at most one slot, even
+    // when several arms or a back edge lead to it.
+    let count = func.row.bc;
+    let mut reached = ChunkSeq::with_capacity[bool](count);
+    reached.resize(count, false);
+    let mut pending = ChunkSeq::with_capacity[u64](count);
+    pending.resize(count, 0);
+    let mut top: u64 = 0;
+    enqueue(inout reached.as_slice_mut(), inout pending.as_slice_mut(), inout top, 0);
+    while top != 0 {
+        top = top -% 1;
+        let index = u64_at(in pending, top);
         let block = func.block(in program, index);
         if block.term == Term::Jump {
-            pending.push(program.op(block.ta));
+            enqueue(
+                inout reached.as_slice_mut(),
+                inout pending.as_slice_mut(),
+                inout top,
+                program.op(block.ta)
+            );
         } else if block.term == Term::Branch {
-            pending.push(program.op(inc(block.ta)));
-            pending.push(program.op(add(block.ta, 2)));
+            enqueue(
+                inout reached.as_slice_mut(),
+                inout pending.as_slice_mut(),
+                inout top,
+                program.op(inc(block.ta))
+            );
+            enqueue(
+                inout reached.as_slice_mut(),
+                inout pending.as_slice_mut(),
+                inout top,
+                program.op(add(block.ta, 2))
+            );
         } else if block.term == Term::Match {
-            let count = program.op(inc(block.ta));
+            let arms = program.op(inc(block.ta));
             let mut at = add(block.ta, 2);
-            for _arm in 0..count {
+            for _arm in 0..arms {
                 at = pattern_end(in program, at);
-                pending.push(program.op(at));
+                enqueue(
+                    inout reached.as_slice_mut(),
+                    inout pending.as_slice_mut(),
+                    inout top,
+                    program.op(at)
+                );
                 at = inc(at);
             }
         }
     }
     reached
+}
+
+fn enqueue(inout reached: Slice[bool], inout pending: Slice[u64], inout top: u64, index: u64) {
+    if !reached.try_get(index).unwrap_or(true) {
+        reached.try_set(index, true);
+        pending.try_set(top, index);
+        top = inc(top);
+    }
 }
 
 // `arm_bindings`: per block, the index of the pattern of its first
