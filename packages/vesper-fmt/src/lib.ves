@@ -43,6 +43,11 @@ use @vesper/front::lex::{
     lex_with_limits, lex_sugar_with_limits, max_diagnostics, token_end, tokens_new
 };
 use @vesper/front::diag::{diags_new};
+// The line diffs of a source and its canonical text (diff.ves).
+pub use self::diff::{
+    Diff, diff_lines, hunk_count, hunk_new_end, hunk_new_start, hunk_old_end, hunk_old_start,
+    unified_diff
+};
 
 // ---------------------------------------------------------------- kinds
 
@@ -797,6 +802,8 @@ const HARD_SOURCE_BYTES: u64 = 8388608;
 const HARD_TOKENS: u64 = 262144;
 // The parser charge per lexed token (`PARSE_UNITS_PER_TOKEN`).
 const PARSE_UNITS_PER_TOKEN: u64 = 64;
+// Bytes in the words `same_source_bytes` compares at a time.
+const WORD_BYTES: u64 = 8;
 // Expression height the preflight accepts (`MAX_CHAIN`).
 const MAX_CHAIN: u64 = 160;
 // `ChainStep`: how a token changes the height estimate at its level.
@@ -4537,6 +4544,32 @@ pub fn format(
     format_work(in src, in lim, inout w)
 }
 
+// Whether two byte strings are equal, eight bytes at a time.
+fn same_source_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut k: u64 = 0;
+    loop {
+        if (k +% WORD_BYTES) > a.len() {
+            break;
+        }
+        if a.try_read_u64_le(k) != b.try_read_u64_le(k) {
+            return false;
+        }
+        k = k +% WORD_BYTES;
+    }
+    loop {
+        if k >= a.len() {
+            return true;
+        }
+        if a.try_get(k) != b.try_get(k) {
+            return false;
+        }
+        k = k +% 1;
+    }
+}
+
 // `format_with_work`: `format` charging `w`, which the recovery formatter
 // shares across its declarations.
 fn format_work(
@@ -4547,11 +4580,26 @@ fn format_work(
     if src.len() > lim.max_input_bytes {
         fail(E_INPUT);
     }
+    let gate_start = w.used;
     let g = gate_once(in src, in lim, inout w);
+    let gate_work = w.used -% gate_start;
+    let source_tokens = g.t.kind.len();
+    let once_start = w.used;
     let first = once_tokens(in src, sink g.t, in lim, inout w, g.opaque);
+    let once_work = w.used -% once_start;
     let first_nodes = first.nodes;
     let output = first.r#out;
     let opaque = first.opaque;
+    if same_source_bytes(in src, in output.as_slice()) {
+        // Already canonical: the output's tokens are the source's and a
+        // second pass over the output is the first pass again, so
+        // conservation and idempotence hold. Charge what the checks would.
+        gate_charge(src.len(), source_tokens, inout w);
+        gate_charge(src.len(), source_tokens, inout w);
+        charge(inout w, gate_work);
+        charge(inout w, once_work);
+        return output;
+    }
     let ts = gate(in src, in lim, inout w, opaque);
     let to = gate(in output.as_slice(), in lim, inout w, opaque);
     if !same_pieces(in src, in ts, in output.as_slice(), in to) {
