@@ -824,10 +824,10 @@ index 000000000..b72346643
 +}
 diff --git a/crates/vesper-port-harness/src/bin/vesper-glue.rs b/crates/vesper-port-harness/src/bin/vesper-glue.rs
 new file mode 100644
-index 000000000..271660383
+index 000000000..fcbe036b8
 --- /dev/null
 +++ b/crates/vesper-port-harness/src/bin/vesper-glue.rs
-@@ -0,0 +1,1806 @@
+@@ -0,0 +1,1831 @@
 +//! Replay glue generator (used only at the `rust-compiler-final` tag, next to
 +//! the recorder): writes the Vesper package that replays a recorded golden.
 +//!
@@ -862,6 +862,8 @@ index 000000000..271660383
 +const DEFAULT_MAX_ROW_BYTES: usize = 6000;
 +/// Prefix of the rows of a session (see `vesper_port_abi::record::SESSION_MARK`).
 +const SESSION_MARK: char = '~';
++/// Stands in for a session's rows while `merge` collects the longest copy of each.
++const SESSION_PLACEHOLDER: &str = "\u{0}session:";
 +/// The token of a session row that names its function: the first is the session id and step.
 +const SESSION_FUNCTION_TOKEN: usize = 1;
 +/// What a failing row has between its call and its error token, with and without the space after.
@@ -1806,10 +1808,12 @@ index 000000000..271660383
 +    // A session id is a digest of its rows, so the same id in a later input is the same session
 +    // (replaying both would make two handles where the recording had one), and a plain row seen
 +    // before adds nothing.
-+    let mut seen_sessions: BTreeSet<String> = BTreeSet::new();
 +    let mut seen_rows: BTreeSet<String> = BTreeSet::new();
++    // A trimmed copy of a session keeps its id, so inputs may hold different prefixes of one
++    // session: keep the longest, in the place its first copy took.
++    let mut sessions: BTreeMap<String, Vec<String>> = BTreeMap::new();
 +    for (n, input) in inputs.iter().enumerate() {
-+        let mut sessions_here: BTreeSet<String> = BTreeSet::new();
++        let mut here: BTreeMap<String, Vec<String>> = BTreeMap::new();
 +        let mut rows_here: BTreeSet<String> = BTreeSet::new();
 +        for line in fs::read_to_string(input).unwrap().lines() {
 +            if line.starts_with('#') {
@@ -1821,22 +1825,39 @@ index 000000000..271660383
 +            } else if !line.is_empty() {
 +                if line.starts_with(SESSION_MARK) {
 +                    let id = line.split('.').next().unwrap_or("").to_string();
-+                    if seen_sessions.contains(&id) {
-+                        continue;
-+                    }
-+                    sessions_here.insert(id);
++                    here.entry(id).or_default().push(line.to_string());
 +                } else {
 +                    if seen_rows.contains(line) {
 +                        continue;
 +                    }
 +                    rows_here.insert(line.to_string());
++                    rows.push(line.to_string());
 +                }
-+                rows.push(line.to_string());
 +            }
 +        }
-+        seen_sessions.extend(sessions_here);
++        for (id, lines) in here {
++            match sessions.get_mut(&id) {
++                Some(kept) => {
++                    if lines.len() > kept.len() {
++                        *kept = lines;
++                    }
++                }
++                None => {
++                    // The marker row stands where the session first appeared.
++                    rows.push(format!("{SESSION_PLACEHOLDER}{id}"));
++                    sessions.insert(id, lines);
++                }
++            }
++        }
 +        seen_rows.extend(rows_here);
 +    }
++    let rows: Vec<String> = rows
++        .into_iter()
++        .flat_map(|row| match row.strip_prefix(SESSION_PLACEHOLDER) {
++            Some(id) => sessions[id].clone(),
++            None => vec![row],
++        })
++        .collect();
 +    let mut out = String::new();
 +    for line in header.iter().chain(blobs.values()).chain(rows.iter()) {
 +        out.push_str(line);
@@ -2139,10 +2160,10 @@ index 000000000..271660383
 +                        need.size = true;
 +                    }
 +                    pass.push(format!("a{i}"));
-+                    let value = sc.from_word(&format!("word_at(in ow{i}.as_slice(), 1)"));
++                    let value = sc.from_word(&format!("word_at(in ow{i}.as_slice(), OPTION_VALUE_AT)"));
 +                    let _ = write!(
 +                        checks,
-+                        "    let ow{i} = arg_words(in text, in ix, c, at);\n    let mut o{i}: Option[{}] = Option::None;\n    if word_at(in ow{i}.as_slice(), 0) != 0 {{\n        o{i} = Option::Some({value});\n    }}\n",
++                        "    let ow{i} = arg_words(in text, in ix, c, at);\n    let mut o{i}: Option[{}] = Option::None;\n    if word_at(in ow{i}.as_slice(), OPTION_TAG_AT) != OPTION_NONE {{\n        o{i} = Option::Some({value});\n    }}\n",
 +                        sc.text()
 +                    );
 +                    format!("o{i}")
@@ -2537,8 +2558,12 @@ index 000000000..271660383
 +    let _ = writeln!(out, "\nfn golden() -> Str {{\n    include_str(\"data/{data_name}\")\n}}\n");
 +    out.push_str("fn word_at(in w: Slice[u64], i: u64) -> u64 {\n    match w.try_get(i) {\n        Option::Some(v) => v,\n        Option::None => 0,\n    }\n}\n\n");
 +    out.push_str("fn next_word(in w: Slice[u64], inout at: u64) -> u64 {\n    let v = word_at(in w, at);\n    at = wrapping_add(at, 1);\n    v\n}\n\n");
-+    if funcs.iter().any(|f| matches!(f.ret, Ty::Option(_))) {
++    let option_param = funcs.iter().any(|f| f.params.iter().any(|p| matches!(p.ty, Ty::Option(_))));
++    if option_param || funcs.iter().any(|f| matches!(f.ret, Ty::Option(_))) {
 +        out.push_str("// The tags of `Option`.\nconst OPTION_NONE: u64 = 0;\nconst OPTION_SOME: u64 = 1;\n\n");
++    }
++    if option_param {
++        out.push_str("// Where an `Option` argument keeps its tag and its value among the argument's words.\nconst OPTION_TAG_AT: u64 = 0;\nconst OPTION_VALUE_AT: u64 = 1;\n\n");
 +    }
 +    if need.arg_first_plain {
 +        out.push_str("// The position of a plain row's first argument: its name is the row's own first token.\nconst ARG_FIRST_PLAIN: u64 = 0;\n\n");
