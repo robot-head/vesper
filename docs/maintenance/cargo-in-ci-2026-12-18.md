@@ -82,4 +82,36 @@ Not cargo despite the name: `anvil.axl` (`_cargo_debug` is a directory name),
 
 ## Aspect tasks that had never run in CI
 
-RESULTS
+Run on a Linux x86-64 box (4 cores, 15 GB, 24 GB swap, no `cargo` on `PATH`)
+for #8341.
+
+| Task | Result |
+| --- | --- |
+| `ci install-wasmtime`, `ci prepare-runner`, `bootstrap sh7-bazel`, `ci bundle-stage2-cli` | Pass. |
+| `bazel build //:vesper-exe-builder.wasm` | Passes with no Rust toolchain on `PATH` (5 minutes cold). |
+| `ci build-stage2-cli-object` for `packages/vesper-cli`, target `x86_64-unknown-linux-gnu`, with the precompile of #8340 | Passes in 85 minutes (the arm64 object takes 54 minutes in CI). The precompile step works: `vesper-exe-builder.cwasm` is 98 MB and every phase loads it. The second `generics` batch alone takes about an hour. |
+| `ci link-stage2-cli` | Passes (5 s). The linked 208 MB `vesper` runs `--version`. A small package with C objects (`vesper-tool-cas`, BLAKE3) also links and runs. |
+| `acceptance test-goldens` with `VESPER_GOLDEN_BINARY` set to that `vesper` | Runs, and found one stale mutant, fixed here (below). The other failures are the Stage 2 `vesper`, not the task. |
+
+`test-goldens` on 18 replay packages with the linked `vesper`:
+
+- 9 pass with every mutant caught, including `silicon` after the fix.
+- `crates/vesper-silicon/replay` mutant `dma-aarch64-loop-runs-one-line-long`
+  named `wrapping_sub(U64_MAX, line)`, which `dma.ves` has spelled
+  `(U64_MAX -% line)` since #8203, so the task refused it ("`from` must occur
+  exactly once"). `mutants.json` now matches the source and the mutant is caught.
+- 7 packages fail because the Stage 2 `vesper test` answers "`vesper test` is not
+  available in the Rust-free vesper yet" (the engine's `declined` run, #6606):
+  `crates/vesper-kinetic/replay`, `crates/vesper-span/replay` (its `vesper check`
+  also stops with "not yet in the Rust-free vesper (#2922)"),
+  `packages/vesper-fusion-api`, `packages/vesper-serde`, `tests/goldens/fusion`,
+  `tests/goldens/semver` and `tests/goldens/serde`. `vesper check` accepts
+  `packages/vesper-serde` and `tests/goldens/semver`, so the test engine is what
+  declines there.
+- `tests/cli/recorded` fails on its first recorded rows (for example row 2:
+  `define_function: unsupported signature or control flow (declined at check 5)`;
+  row 23: `not yet in the Rust-free vesper (#2922)`). These are the
+  expected-declines of the recorded CLI replay, not a task fault.
+
+The `ci tests aspect-tasks` suite could not run here (it needs `lz4`); `ci tests
+workflows` and `ci tests shipped-compiler` pass.
