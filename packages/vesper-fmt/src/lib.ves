@@ -197,6 +197,7 @@ const E_NODE: u64 = 3;
 const E_DEPTH: u64 = 4;
 const E_WORK: u64 = 5;
 const E_OVERFLOW: u64 = 6;
+const E_ALLOCATION: u64 = 7;
 const E_SYNTAX: u64 = 9;
 const E_MACRO: u64 = 10;
 const E_CONSERVATION: u64 = 11;
@@ -273,6 +274,30 @@ const D_NEWLINE: u8 = 10;
 // No width: the node holds a line break.
 const NONE: u64 = 18446744073709551615;
 const LINE_WIDTH: u64 = 100;
+// The break level of a return type (`-> T`), the weakest, and of an empty
+// separator (`G_EMPTY`), as strong as a cast.
+const RETURN_BREAK_LEVEL: u8 = 1;
+const EMPTY_BREAK_LEVEL: u8 = 12;
+// A node id that names no node (`concat4` skips it), and the mask of the low
+// 32 bits of a word.
+const NO_ID: u64 = 4294967295;
+const U32_MASK: u64 = 4294967295;
+// The layout stack's entries: the id in the low 32 bits, then the flat bit,
+// then the indent from bit 33 up.
+const ENTRY_FLAT_BIT: u64 = 4294967296;
+const ENTRY_INDENT_SHIFT: u64 = 33;
+// The ASCII bytes the layout reads or writes.
+const TAB: u8 = 9;
+const LF: u8 = 10;
+const VERTICAL_TAB: u8 = 11;
+const FORM_FEED: u8 = 12;
+const CR: u8 = 13;
+const SPACE: u8 = 32;
+const STAR: u8 = 42;
+const SLASH: u8 = 47;
+const L_BRACE_BYTE: u8 = 123;
+// The word that opens a test block (`test {`).
+const TEST_WORD: Str = "test";
 const MAX_DOC_DEPTH: u64 = 256;
 
 struct Doc {
@@ -390,8 +415,8 @@ fn push_text(
     charge(inout d.w, e -% s);
     let line_comment = comment
         && (e -% s) >= 2
-        && byte(in src, s) == 47
-        && byte(in src, s +% 1) == 47;
+        && byte(in src, s) == SLASH
+        && byte(in src, s +% 1) == SLASH;
     let width = if line_comment || has_break(in src, s, e) {
         NONE
     } else {
@@ -496,16 +521,16 @@ fn text_len(in d: Doc, id: u64) -> u64 {
 
 // A pending render entry: node, flat flag and indentation in one word.
 fn entry(indent: u64, flat: bool, id: u64) -> u64 {
-    let f: u64 = if flat { 4294967296 } else { 0 };
-    id | f | wrapping_shl_u64(indent, 33)
+    let f: u64 = if flat { ENTRY_FLAT_BIT } else { 0 };
+    id | f | wrapping_shl_u64(indent, ENTRY_INDENT_SHIFT)
 }
 
 fn entry_id(e: u64) -> u64 {
-    e & 4294967295
+    e & U32_MASK
 }
 
 fn entry_flat(e: u64) -> bool {
-    (e & 4294967296) != 0
+    (e & ENTRY_FLAT_BIT) != 0
 }
 
 fn entry_rest(e: u64) -> u64 {
@@ -650,7 +675,7 @@ fn render(inout d: Doc, in src: Slice[u8], root: u64) -> ChunkSeq[u8] eff [Fail[
                 if j <= s {
                     break;
                 }
-                if byte(in src, j -% 1) == 10 {
+                if byte(in src, j -% 1) == LF {
                     nl = true;
                     break;
                 }
@@ -663,23 +688,23 @@ fn render(inout d: Doc, in src: Slice[u8], root: u64) -> ChunkSeq[u8] eff [Fail[
             };
         } else if k == D_SPACE {
             append_check(in r#out.as_slice(), 1, max);
-            r#out.push(32);
+            r#out.push(SPACE);
             column = cadd(column, 1);
         } else if k == D_NEWLINE {
             append_check(in r#out.as_slice(), 1, max);
-            r#out.push(10);
+            r#out.push(LF);
             column = 0;
         } else if k == D_HARD || k == D_SOFT_SPACE || k == D_SOFT_EMPTY {
             if k == D_HARD || !flat {
                 append_check(in r#out.as_slice(), 1, max);
-                r#out.push(10);
+                r#out.push(LF);
                 charge(inout d.w, indent);
                 append_check(in r#out.as_slice(), indent, max);
-                r#out.resize(r#out.len() +% indent, 32);
+                r#out.resize(r#out.len() +% indent, SPACE);
                 column = indent;
             } else if k == D_SOFT_SPACE {
                 append_check(in r#out.as_slice(), 1, max);
-                r#out.push(32);
+                r#out.push(SPACE);
                 column = cadd(column, 1);
             }
         } else if k == D_NEST {
@@ -743,6 +768,9 @@ const STEP_OPERATOR: u8 = 1;
 const STEP_POSTFIX: u8 = 2;
 const STEP_OPERAND: u8 = 3;
 const MAX_NESTING: u64 = 24;
+// The widest receiver that keeps its first `.step` on its line (`a.b()`, as
+// rustfmt's tab width).
+const CHAIN_ROOT_WIDTH: u64 = 4;
 
 fn tok_kind(in t: Tokens, i: u64) -> u8 {
     match t.kind.try_get(i) {
@@ -1461,7 +1489,7 @@ fn chain_finish(
                 break;
             }
             let root = dot_at(in chain.dots.as_slice(), kept).before;
-            if root == NONE || root > 4 {
+            if root == NONE || root > CHAIN_ROOT_WIDTH {
                 break;
             }
             kept = kept +% 1;
@@ -1675,10 +1703,10 @@ fn concat4(inout d: Doc, a: u64, b: u64, c: u64, e: u64) -> u64 eff [Fail[FmtFai
     let mut ids = ChunkSeq::with_capacity[u32](4);
     ids.push(wrapping_u32(a));
     ids.push(wrapping_u32(b));
-    if c != 4294967295 {
+    if c != NO_ID {
         ids.push(wrapping_u32(c));
     }
-    if e != 4294967295 {
+    if e != NO_ID {
         ids.push(wrapping_u32(e));
     }
     push_concat(inout d, in ids.as_slice())
@@ -2479,9 +2507,9 @@ fn delimited(
                     in "where".as_bytes()
                 ));
     let node = if empty {
-        concat4(inout d, start, finish, 4294967295, 4294967295)
+        concat4(inout d, start, finish, NO_ID, NO_ID)
     } else if overflow != NONE || grouping {
-        let all = concat4(inout d, start, inner, finish, 4294967295);
+        let all = concat4(inout d, start, inner, finish, NO_ID);
         push_group(inout d, all)
     } else {
         let lead = push_leaf(
@@ -2498,7 +2526,7 @@ fn delimited(
                 D_SOFT_EMPTY
             }
         );
-        let content = concat4(inout d, lead, inner, 4294967295, 4294967295);
+        let content = concat4(inout d, lead, inner, NO_ID, NO_ID);
         // A hugging call does not indent: its block nests its own lines.
         let nest = if tagged == TAG_HUG {
             content
@@ -2823,7 +2851,7 @@ fn sequence(
             line_grouped = false;
             line_start = indent;
             let lead = push_leaf(inout d, D_SOFT_SPACE);
-            breaks.push(LayoutBreak { offset: line.len(), level: 1 });
+            breaks.push(LayoutBreak { offset: line.len(), level: RETURN_BREAK_LEVEL });
             line.push(wrapping_u32(lead));
         } else if spacing == G_EMPTY || spacing == G_OPERATOR || spacing == G_ARM_BODY {
             let lead = push_leaf(
@@ -2835,7 +2863,7 @@ fn sequence(
                 }
             );
             let level: u8 = if spacing == G_EMPTY {
-                12
+                EMPTY_BREAK_LEVEL
             } else if spacing == G_ARM_BODY {
                 ARM_BODY_PRECEDENCE
             } else if or_pattern && literal_alternatives(in at, pos) {
@@ -2959,7 +2987,14 @@ fn sequence(
             if short_docs <= line.len() && short_breaks <= breaks.len() {
                 for i in short_breaks..breaks.len() {
                     let b = break_at(in breaks.as_slice(), i);
-                    let glue = push_leaf(inout d, if b.level == 12 { D_NIL } else { D_SPACE });
+                    let glue = push_leaf(
+                        inout d,
+                        if b.level == EMPTY_BREAK_LEVEL {
+                            D_NIL
+                        } else {
+                            D_SPACE
+                        }
+                    );
                     let _ = line.try_set(b.offset, wrapping_u32(glue));
                 }
                 breaks.truncate(short_breaks);
@@ -3197,11 +3232,7 @@ fn may_have_test_block(in src: Slice[u8]) -> bool {
         return false;
     }
     for i in 0..(n -% 3) {
-        if byte(in src, i) == 116
-            && byte(in src, i +% 1) == 101
-            && byte(in src, i +% 2) == 115
-            && byte(in src, i +% 3) == 116
-        {
+        if text_is(in src, i, i +% 4, in TEST_WORD.as_bytes()) {
             let mut j = i +% 4;
             loop {
                 if j >= n {
@@ -3211,19 +3242,25 @@ fn may_have_test_block(in src: Slice[u8]) -> bool {
                 // `str::trim_start`: ASCII whitespace here (other Unicode
                 // white space cannot precede `{` in a token stream the
                 // lexer accepts anyway).
-                if b != 32 && b != 9 && b != 10 && b != 13 && b != 11 && b != 12 {
+                if b != SPACE
+                    && b != TAB
+                    && b != LF
+                    && b != CR
+                    && b != VERTICAL_TAB
+                    && b != FORM_FEED
+                {
                     break;
                 }
                 j = j +% 1;
             }
             if j < n {
                 let b = byte(in src, j);
-                if b == 123 {
+                if b == L_BRACE_BYTE {
                     return true;
                 }
-                if b == 47 && (j +% 1) < n {
+                if b == SLASH && (j +% 1) < n {
                     let c = byte(in src, j +% 1);
-                    if c == 47 || c == 42 {
+                    if c == SLASH || c == STAR {
                         return true;
                     }
                 }
@@ -3385,7 +3422,7 @@ fn clause_boundary(inout at: Atoms, in src: Slice[u8], i: u64) {
             break;
         }
         let c = byte(in src, x);
-        if c == 10 || c == 13 {
+        if c == LF || c == CR {
             newline = true;
             break;
         }
@@ -3774,12 +3811,21 @@ fn once_tokens(
 // (`MACRO_MAX_TOKENS`).
 const STAGE_UNITS_PER_TOKEN: u64 = 6144;
 const MACRO_MAX_TOKENS: u64 = 8192;
+// The macro-profile parser's work: four units per token pair, 16 per source
+// byte and a base, up to a ceiling.
+const ALLOWANCE_PER_TOKEN_PAIR: u64 = 4;
+const ALLOWANCE_PER_BYTE: u64 = 16;
+const ALLOWANCE_BASE: u64 = 65536;
+const MACRO_MAX_WORK: u64 = 16777216;
+// The macro profile's and the recovery's source ceiling.
+const PROFILE_MAX_SOURCE_BYTES: u64 = 1048576;
 
 // `allowance`: the work the macro-profile parser may spend.
 fn allowance(len: u64, ntok: u64) -> u64 eff [Fail[FmtFail]] {
-    let square = cmul(cmul(ntok, ntok), 4);
-    let n = cadd(cadd(cadd(square, cmul(ntok, STAGE_UNITS_PER_TOKEN)), cmul(len, 16)), 65536);
-    min64(n, 16777216)
+    let square = cmul(cmul(ntok, ntok), ALLOWANCE_PER_TOKEN_PAIR);
+    let per_token = cadd(square, cmul(ntok, STAGE_UNITS_PER_TOKEN));
+    let n = cadd(cadd(per_token, cmul(len, ALLOWANCE_PER_BYTE)), ALLOWANCE_BASE);
+    min64(n, MACRO_MAX_WORK)
 }
 
 // `a * b`, or `WorkLimit` (`checked_mul` in `allowance`).
@@ -3794,9 +3840,9 @@ fn cmul(a: u64, b: u64) -> u64 eff [Fail[FmtFail]] {
 // `profile_limits`.
 fn profile_limits(len: u64, ntok: u64, in lim: Limits) -> MacroLimits eff [Fail[FmtFail]] {
     let mut ml = macro_limits_default();
-    ml.max_source_bytes = min64(lim.max_input_bytes, 1048576);
+    ml.max_source_bytes = min64(lim.max_input_bytes, PROFILE_MAX_SOURCE_BYTES);
     ml.max_tokens = min64(lim.max_tokens, MACRO_MAX_TOKENS);
-    ml.max_depth = min64(lim.max_depth, 24);
+    ml.max_depth = min64(lim.max_depth, MAX_NESTING);
     ml.max_work = allowance(len, ntok);
     ml
 }
@@ -3809,13 +3855,17 @@ fn charge_profile(ntok: u64, in ml: MacroLimits, inout w: Work) eff [Fail[FmtFai
     charge(inout w, ml.max_work);
 }
 
+// `MacroError` codes: from 10 up a budget ran out, 9 is an allocation failure.
+const MACRO_ERR_ALLOCATION: u64 = 9;
+const MACRO_ERR_BUDGET: u64 = 10;
+
 // `macro_error`: a budget is `WorkLimit`, an allocation failure
 // `Allocation`, anything else `OpaqueMacro`.
 fn macro_fail(code: u64) -> u64 {
-    if code >= 10 {
+    if code >= MACRO_ERR_BUDGET {
         E_WORK
-    } else if code == 9 {
-        7
+    } else if code == MACRO_ERR_ALLOCATION {
+        E_ALLOCATION
     } else {
         E_MACRO
     }
@@ -3864,14 +3914,14 @@ fn macro_syntax(
     // `recovery::Limits`: the default limits with the formatter's parse
     // limits and the stage's work.
     let mut rl = editor_limits(0, 0);
-    rl.try_set(0, min64(lim.max_input_bytes, 1048576));
-    rl.try_set(1, min64(lim.max_tokens, MACRO_MAX_TOKENS));
-    rl.try_set(2, max_diagnostics());
-    rl.try_set(3, min64(lim.max_depth, 24));
-    rl.try_set(6, stage);
+    rl.try_set(RL_SOURCE, min64(lim.max_input_bytes, PROFILE_MAX_SOURCE_BYTES));
+    rl.try_set(RL_TOKENS, min64(lim.max_tokens, MACRO_MAX_TOKENS));
+    rl.try_set(RL_DIAGNOSTICS, max_diagnostics());
+    rl.try_set(RL_DEPTH, min64(lim.max_depth, MAX_NESTING));
+    rl.try_set(RL_WORK, stage);
     let r = recover(in src, in rl);
     if r.code != 0 {
-        if r.code >= 10 {
+        if r.code >= RC_SOURCE_BUDGET {
             fail(E_WORK);
         }
         fail(E_CONSERVATION);
@@ -4007,10 +4057,6 @@ fn once_macro(
 
 // A proof comment has its own lexical grammar and may span several comment
 // tokens. Format it separately from Stylus's byte-preserving comment leaves.
-const SPACE: u8 = 32;
-const LF: u8 = 10;
-const CR: u8 = 13;
-
 const PROOF_INDENT: u64 = 4;
 const MAX_HANGING_LEVELS: u64 = 3;
 
@@ -4612,12 +4658,12 @@ fn project(
             if k == D_SPACE {
                 m.kind.push(D_TEXT);
                 m.arg.push(0);
-                m.text.push(32);
+                m.text.push(SPACE);
                 m.text_ends.push(m.text.len());
             } else if k == D_NEWLINE {
                 m.kind.push(D_TEXT);
                 m.arg.push(0);
-                m.text.push(10);
+                m.text.push(LF);
                 m.text_ends.push(m.text.len());
             } else if text {
                 if k == D_COMMENT {
@@ -4969,8 +5015,27 @@ fn hex_digit(n: u64) -> u8 {
 const PARSER_WORK: u64 = 8388608;
 const RECOVERY_MAX_TOKENS: u64 = 8192;
 const RECOVERY_MAX_DECLS: u64 = 256;
+const RECOVERY_MAX_DIAGNOSTICS: u64 = 64;
+const RECOVERY_MAX_SITES: u64 = 256;
+const RECOVERY_MAX_IDENT_BYTES: u64 = 256;
 // `syntax::Limits::HARD.parse.max_source_bytes`.
-const RECOVERY_HARD_SOURCE: u64 = 1048576;
+const RECOVERY_HARD_SOURCE: u64 = PROFILE_MAX_SOURCE_BYTES;
+// `recovery::Error` codes: `InvalidLimits`, and a `Budget` is `ERROR_BUDGET`
+// plus the resource (source 0, tokens 1, depth 3, work 7).
+const RC_INVALID_LIMITS: u64 = 1;
+const RC_SOURCE_BUDGET: u64 = 10;
+const RC_TOKEN_BUDGET: u64 = 11;
+const RC_DEPTH_BUDGET: u64 = 13;
+const RC_WORK_BUDGET: u64 = 17;
+// The places of `editor_limits`' words.
+const RL_SOURCE: u64 = 0;
+const RL_TOKENS: u64 = 1;
+const RL_DIAGNOSTICS: u64 = 2;
+const RL_DEPTH: u64 = 3;
+const RL_SITES: u64 = 4;
+const RL_DECLS: u64 = 5;
+const RL_WORK: u64 = 6;
+const RL_IDENT_BYTES: u64 = 7;
 // `size_of::<usize>()` and `size_of::<RecoveryEdit>()`.
 const SIZE_USIZE: u64 = 8;
 const SIZE_EDIT: u64 = 40;
@@ -5059,27 +5124,27 @@ fn recovery_snapshot(
     }
     charge(inout w, PARSER_WORK);
     let mut rl = editor_limits(0, 0);
-    rl.try_set(0, min64(lim.max_input_bytes, RECOVERY_HARD_SOURCE));
-    rl.try_set(1, min64(lim.max_tokens, RECOVERY_MAX_TOKENS));
-    rl.try_set(2, 64);
-    rl.try_set(3, min64(lim.max_depth, 24));
-    rl.try_set(4, 256);
-    rl.try_set(5, min64(lim.max_doc_nodes, RECOVERY_MAX_DECLS));
-    rl.try_set(6, PARSER_WORK);
-    rl.try_set(7, 256);
+    rl.try_set(RL_SOURCE, min64(lim.max_input_bytes, RECOVERY_HARD_SOURCE));
+    rl.try_set(RL_TOKENS, min64(lim.max_tokens, RECOVERY_MAX_TOKENS));
+    rl.try_set(RL_DIAGNOSTICS, RECOVERY_MAX_DIAGNOSTICS);
+    rl.try_set(RL_DEPTH, min64(lim.max_depth, MAX_NESTING));
+    rl.try_set(RL_SITES, RECOVERY_MAX_SITES);
+    rl.try_set(RL_DECLS, min64(lim.max_doc_nodes, RECOVERY_MAX_DECLS));
+    rl.try_set(RL_WORK, PARSER_WORK);
+    rl.try_set(RL_IDENT_BYTES, RECOVERY_MAX_IDENT_BYTES);
     let r = recover(in src, in rl);
     if r.code != 0 {
         // `map_error`.
         let c = r.code;
-        if c == 1 || c == 17 {
+        if c == RC_INVALID_LIMITS || c == RC_WORK_BUDGET {
             fail(E_WORK);
-        } else if c == 10 {
+        } else if c == RC_SOURCE_BUDGET {
             fail(E_INPUT);
-        } else if c == 11 {
+        } else if c == RC_TOKEN_BUDGET {
             fail(E_TOKEN);
-        } else if c == 13 {
+        } else if c == RC_DEPTH_BUDGET {
             fail(E_DEPTH);
-        } else if c >= 10 {
+        } else if c >= RC_SOURCE_BUDGET {
             fail(E_NODE);
         }
         fail(E_CONSERVATION);
@@ -5095,7 +5160,7 @@ fn top_level_starts(
     inout w: Work
 ) -> ChunkSeq[u64] eff [Fail[FmtFail]] {
     let ntok = t.kind.len();
-    let max_depth = min64(lim.max_depth, 24);
+    let max_depth = min64(lim.max_depth, MAX_NESTING);
     charge(inout w, cmul(ntok, SIZE_USIZE));
     // `reserve::<TokenKind>`: two bytes a kind.
     charge(inout w, cmul(max_depth, 2));
@@ -5235,7 +5300,7 @@ fn recovery_once(
             }
             let r#out = f.r#out;
             let n = r#out.len();
-            if n == 0 || byte(in r#out.as_slice(), n -% 1) != 10 {
+            if n == 0 || byte(in r#out.as_slice(), n -% 1) != LF {
                 fail(E_CONSERVATION);
             }
             // The declaration ends before its outside trivia: drop the
