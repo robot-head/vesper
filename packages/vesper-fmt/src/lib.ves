@@ -1230,6 +1230,11 @@ const FILL_NONE: u8 = 0;
 const FILL_IMPORTS: u8 = 1;
 const FILL_SCALARS: u8 = 2;
 const MAX_PACKED_SCALAR_BYTES: u64 = 20;
+// A table of scalars has at least two rows of at least two columns.
+const MIN_TABLE_ROWS: u64 = 2;
+const MIN_TABLE_COLUMNS: u64 = 2;
+// The `, ` after a table's element.
+const TABLE_SEPARATOR_WIDTH: u64 = 2;
 
 fn akind(in a: Atoms, i: u64) -> u8 {
     match a.kind.try_get(i) {
@@ -1728,6 +1733,60 @@ fn is_packable_word(k: u8) -> bool {
         || k == K_BYTE_STRING
         || k == K_CHARACTER
         || k == K_BYTE
+}
+
+// Whether the source puts atom `i` on a line of its own.
+fn starts_line(in src: Slice[u8], in at: Atoms, i: u64) -> bool {
+    i > 0 && has_break(in src, w32(in at.end.as_slice(), i -% 1), w32(in at.start.as_slice(), i))
+}
+
+// Whether the scalar list that starts at atom `start` and ends at the `end`
+// delimiter is a table: its source lines hold the same number of elements
+// (the last may hold fewer), at least two of them, on at least two lines.
+// Each line is then a row the author chose, and the layout keeps it.
+fn table_rows(in src: Slice[u8], in at: Atoms, start: u64, end: u8, indent: u64) -> bool {
+    let mut counts = ChunkSeq::new[u64]();
+    let mut widths = ChunkSeq::new[u64]();
+    let mut i = start;
+    loop {
+        if akind(in at, i) == end {
+            break;
+        }
+        if i == start || starts_line(in src, in at, i) {
+            counts.push(0);
+            widths.push(0);
+        }
+        let last = counts.len() -% 1;
+        let _ = counts.try_set(last, counts[last] +% 1);
+        // The element: a sign and its number, or one atom, then its comma.
+        let first = i;
+        if akind(in at, i) == K_MINUS {
+            i = i +% 1;
+        }
+        i = i +% 1;
+        // The element and its `, ` in the output.
+        let element = w32(in at.end.as_slice(), i -% 1) -% w32(in at.start.as_slice(), first);
+        let _ = widths.try_set(last, widths[last] +% element +% TABLE_SEPARATOR_WIDTH);
+        if akind(in at, i) == K_COMMA {
+            i = i +% 1;
+        }
+    }
+    let rows = counts.len();
+    if rows < MIN_TABLE_ROWS || counts[0] < MIN_TABLE_COLUMNS {
+        return false;
+    }
+    for r in 0..rows {
+        // A row that does not fit its line wraps, so the output would not
+        // be a table the next time.
+        if widths[r] +% indent > LINE_WIDTH {
+            return false;
+        }
+        let columns = counts[r];
+        if columns > counts[0] || columns < counts[0] && (r +% 1) < rows {
+            return false;
+        }
+    }
+    true
 }
 
 fn scalar_list(in at: Atoms, start: u64, end: u8) -> bool {
@@ -2643,6 +2702,8 @@ fn sequence(
 ) -> u64 eff [Fail[FmtFail]] {
     let n = at.kind.len();
     let list = end != NO_END && !block;
+    // A table of scalars keeps the source's rows.
+    let rows = fill == FILL_SCALARS && table_rows(in src, in at, pos, end, indent);
     let mut output = ChunkSeq::new[u32]();
     let mut line = ChunkSeq::new[u32]();
     let mut breaks = ChunkSeq::new[LayoutBreak]();
@@ -2899,7 +2960,15 @@ fn sequence(
             line_grouped = false;
             line_start = indent;
             separators.push(wrapping_u32(output.len()));
-            output.push(wrapping_u32(push_leaf(inout d, D_SOFT_SPACE)));
+            // A blank line between elements stays, and so does a table's row.
+            if blank {
+                output.push(wrapping_u32(push_leaf(inout d, D_NEWLINE)));
+            }
+            let own_line = blank || rows && starts_line(in src, in at, pos);
+            output.push(wrapping_u32(push_leaf(
+                inout d,
+                if own_line { D_HARD } else { D_SOFT_SPACE }
+            )));
         } else if spacing == G_SOFT && !is_block && near_comment {
             line.push(wrapping_u32(push_leaf(inout d, D_SOFT_SPACE)));
         } else if (spacing == G_SOFT || spacing == G_SPACE) && (!is_block || soft_block) {
@@ -5947,6 +6016,52 @@ test {
             && formats_equal(
                 in "pinned+uncontended struct Cell{value:u64}",
                 in "pinned + uncontended struct Cell { value: u64 }\n"
+            )
+    }
+
+    // `canonical` is the exact output, not another input that formats alike.
+    fn formats_rows(in messy: Str, in canonical: Str) -> bool {
+        handle Fail[FmtFail] in {
+            let a = format(
+                in messy,
+                TEST_MAX_BYTES,
+                TEST_MAX_BYTES,
+                TEST_MAX_TOKENS,
+                TEST_MAX_NODES,
+                TEST_MAX_DEPTH,
+                TEST_MAX_WORK
+            );
+            let want = canonical.as_bytes();
+            same_text(in a.as_slice(), 0, a.len(), in want, 0, want.len())
+        } with {
+            return ok => ok,
+            raise(_e, _) => false,
+        }
+    }
+
+    fn test_a_table_of_scalars_keeps_its_rows() -> bool {
+        formats_rows(
+            in "fn f() -> u64 {\n    let m = [\n        1, 0, 0, 0,\n        0, 1, 0, 0,\n        0, 0, 1, 0,\n        0, 0, 0, 1,\n    ];\n    0\n}\n",
+            in "fn f() -> u64 {\n    let m = [\n        1, 0, 0, 0,\n        0, 1, 0, 0,\n        0, 0, 1, 0,\n        0, 0, 0, 1,\n    ];\n    0\n}\n"
+        )
+            && formats_rows(
+                in "fn f() -> u64 {\n    let o = [1, 2,\n        3, 4, 5];\n    0\n}\n",
+                in "fn f() -> u64 {\n    let o = [1, 2, 3, 4, 5];\n    0\n}\n"
+            )
+            && formats_rows(
+                in "fn f() -> u64 {\n    let m = [\n        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,\n        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,\n    ];\n    0\n}\n",
+                in "fn f() -> u64 {\n    let m = [\n        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,\n        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,\n        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,\n    ];\n        0\n}\n"
+            )
+    }
+
+    fn test_blank_lines_between_list_elements_stay() -> bool {
+        formats_rows(
+            in "fn f() -> u64 {\n    let p = Point {\n        x: 1,\n\n        y: 2,\n    };\n    foo(1,\n\n        2);\n    0\n}\n",
+            in "fn f() -> u64 {\n    let p = Point {\n        x: 1,\n\n        y: 2,\n    };\n    foo(\n        1,\n\n        2\n    );\n    0\n}\n"
+        )
+            && formats_rows(
+                in "fn f() -> u64 {\n    let p = Point {\n        x: 1,\n\n        y: 2,\n    };\n    foo(\n        1,\n\n        2\n    );\n    0\n}\n",
+                in "fn f() -> u64 {\n    let p = Point {\n        x: 1,\n\n        y: 2,\n    };\n    foo(\n        1,\n\n        2\n    );\n    0\n}\n"
             )
     }
 
