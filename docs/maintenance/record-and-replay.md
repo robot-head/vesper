@@ -191,6 +191,7 @@ Measured:
 | `vesper-silicon` | 106 | 92 | 1,371 (of 1.9 million), 877 in sessions | 1 test, 43 s, passes | 8 of 8 caught |
 | `vesper-crucible` | 39 | 36 (3 have no test calling them) | 7,320 (of 3.7 million), nearly all in sessions, kept under the 400M test fuel; the explorer and fuzzer sessions come from `tests/record_depth.rs` | 1 test, 85 s on the tag's compiler, passes | 5 of 5 caught (an unbounded-DPOR mutant no recorded call can see was dropped) |
 | `vesper-alloc` | 25 | 25 | 2,643 session rows (of 17 million), 47 `config_check` rows trimmed to 12 | 1 test, 44 s on the tag's compiler, passes | 5 of 5 caught |
+| `vesper-ebpf` | 136 | 135 (`verifier_refine_jmp` returns a pair) | 3,345 rows (of 5 million) from the corpus tests, the small hand-written test files and `tests/record_depth.rs` | 1 test, 87 s on the tag's compiler, passes | 13 of 13 caught |
 
 `vesper-bench` has `i64`, slices of structs and struct-payload enums; `vesper-kinetic` has
 floats and `&mut [T]` buffers. The glue type-checked on the first run for each. Functions not
@@ -405,3 +406,15 @@ returned, so they pin behaviour rather than prove it.
 which looks like a catch. The replay itself must fit the 400M test fuel of `.aspect/goldens.axl`
 with room to spare (the crucible replay at 130 s did not), and a mutant counts as caught only when the
 failure is a mismatch (`assertion failed`), not fuel.
+
+## Depth for a golden, learned on `vesper-ebpf`
+
+- A sample of millions of corpus calls rarely holds the edge values a mutant flips. Record the small
+  hand-written test files on their own (`cargo test --test a --test b`), trim them with a high cap, and
+  merge them with the trimmed corpus; add a `tests/record_depth.rs` that calls the exports at the edges.
+- `vesper-glue merge` keeps one copy of a session id and of a plain row that an earlier input holds.
+- A result or handle with private fields records nothing the replay can read: make the fields `pub`
+  in the library (as `Outcome` is) when the replay must check them. The binding names a type with its
+  module path (`vesper__ebpf__verifier__Pools`), the sources without it.
+- A mutant that only changes a private result (`RunResult`) cannot be caught from outside; the
+  `byte-before-data-readable` mutant was dropped for that reason.
