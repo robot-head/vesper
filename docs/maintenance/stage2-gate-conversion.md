@@ -14,7 +14,7 @@ where it goes. Counts are from main at 0c8d7d2b.
 | **P+** probe with host options | 12 | The same, with preopened directories, arguments or environment | The same runner; the header names `--dir`, `--env` and argv |
 | **T** Stage 2 build tasks | 8 | The stage A/B/C chain, every compiler package built, native object checks | `aspect bootstrap stage2 -- verify` already is the fixed point; the rest are small AXL tasks (`.aspect/lib/elf-exports.axl` reads objects) |
 | **C** CLI answers | 16 | The Rust-free `vesper` (`@vesper/cli`) against recorded answers (`goldens/cli_front`, `goldens/cli_test_engine`, 34k rows) and small CLI cases | Anvil or Vesper replay packages under `tests/cli/` that run `$VESPER` (the shipped Stage 2 build), as the cli-tests lanes do; needs an "answers v1" reader and blake3 in Vesper |
-| **H** needs a host | 16 | Runs the frozen C runner `vwasm` next to wasmtime and compares memory digests, measures wasm memory, calls a core module through guest memory (`tour`), embeds the wasmtime API | Decision for Matt below |
+| **H** needs a host | 16 | Runs the frozen C runner `vwasm` next to wasmtime and compares memory digests, measures wasm memory, calls a core module through guest memory (`tour`), embeds the wasmtime API | Dropped, except `tour` (see the decision below) |
 | **D** delete | 10 | Self-tests of the Rust answers kit (8) and the two recorders that need the Rust `vesper` at the tag | Deleted with the kit, in the last slice |
 
 Four tests are `#[ignore]`d focused runs that other tests already cover (`typed_package_lint`,
@@ -31,23 +31,18 @@ Four tests are `#[ignore]`d focused runs that other tests already cover (`typed_
 2. **`wasm_seed_package_io`** (131 of 140): generator and linear-ownership probes, std I/O with preopens.
 3. **`seed_runner` probes** (42 of 47) and **`compiler_packages`** `T` tests.
 4. **`cli_test_engine`, `cli_front`, `compiler_packages` CLI cases**: an "answers v1" reader in Vesper, then replay over the shipped `vesper`. Waits on a trustworthy shipped Stage 2 `vesper` (#8319, #8299).
-5. **`H` tests**: after the decision below.
+5. **`H` tests**: delete the vwasm differentials; keep their probe-shaped checks; move `tour` to `vesper run` when it hosts wasm.
 6. **Delete the crate**: `goldens.rs`, the recorders, `support/`, the Cargo and Bazel entries, the `stage2_gate` and `stage2_runner` tags.
 
-## Open decision: the `H` tests
+## Decision: the `H` tests (Matt, 2026-12-18: "drop it")
 
 Sixteen tests need a wasm host that a CLI cannot be: they read a memory digest after a call
 (`seed_runner` `vwasm_matches_wasmtime_on_the_corpus` and four more), call a core module with a
-pointer and length pair (`tour`), or run a component with wasmtime's API. Options:
-
-1. Keep them in a tiny Rust crate with only the wasmtime dependency (the Loom sandbox shim is
-   the allowed Rust of that kind). Not Rust-free.
-2. Drop the vwasm-against-wasmtime differential: the seed's C runner is frozen and
-   `bootstrap/stage1.lock` already pins what it computes. Keep only the checks that need no
-   second runner, and run `tour` through `vesper run` once it hosts wasm.
-3. Give the shipped `vesper` a `run --invoke` over wasm that prints results and a memory digest.
-
-Recommendation: 2, then 3 for the leftovers.
+pointer and length pair (`tour`), or run a component with wasmtime's API. Decided: drop the
+vwasm-against-wasmtime differential, because the seed's C runner is frozen and
+`bootstrap/stage1.lock` already pins what it computes. Keep the checks that need no second
+runner as probes, and run `tour` through `vesper run` once it hosts wasm. No Rust wasmtime shim
+and no memory-digest option for `vesper run`.
 
 ## Per-test table
 
