@@ -15,6 +15,11 @@
 // Sources in the macro profile (`m!`, `quote`) go through @vesper/front's
 // expression macro parser (`macro_source::syntax`) and are laid out over its
 // recovery CST, or over the surface CST when they also use sugar.
+//
+// The own-line comments `// fmt: off` and `// fmt: on` bracket tokens the
+// layout leaves as written, for a table whose columns line up. The region
+// ends at the `// fmt: on` of its nesting depth, at the closer of the
+// delimiter it is in, or at the end of the file.
 
 use @vesper/front::{Tokens, P, Diags};
 use @vesper/front::kinds::k_spec_hash;
@@ -3652,8 +3657,133 @@ fn layout(
     render_atoms(in src, in at, sink nodes, in lim, inout w, opaque)
 }
 
+// The comments that open and close a region the formatter leaves as written
+// (`// fmt: off` ... `// fmt: on`).
+const FMT_OFF: Str = "// fmt: off";
+const FMT_ON: Str = "// fmt: on";
+
+// Whether atom `i` is the own-line comment `marker`.
+fn is_fmt_marker(in src: Slice[u8], in at: Atoms, i: u64, in marker: Str) -> bool {
+    akind(in at, i) == K_COMMENT
+        && (aflags(in at, i) & ATOM_SAME_LINE) == 0
+        && text_is(
+            in src,
+            w32(in at.start.as_slice(), i),
+            w32(in at.end.as_slice(), i),
+            in marker.as_bytes()
+        )
+}
+
+// The atom the verbatim region that starts at `from` stops before: the
+// `// fmt: on` at its own nesting depth, the closer of the delimiter it sits
+// in, or the end.
+fn verbatim_end(in src: Slice[u8], in at: Atoms, from: u64) -> u64 {
+    let n = at.kind.len();
+    let mut depth: u64 = 0;
+    let mut j = from;
+    loop {
+        if j >= n {
+            return n;
+        }
+        let k = akind(in at, j);
+        if k == K_L_PAREN || k == K_L_BRACKET || k == K_L_BRACE {
+            depth = depth +% 1;
+        } else if k == K_R_PAREN || k == K_R_BRACKET || k == K_R_BRACE {
+            if depth == 0 {
+                return j;
+            }
+            depth = depth -% 1;
+        } else if depth == 0 && is_fmt_marker(in src, in at, j, in FMT_ON) {
+            return j;
+        }
+        j = j +% 1;
+    }
+}
+
+fn has_fmt_off(in src: Slice[u8], in at: Atoms) -> bool {
+    for i in 0..at.kind.len() {
+        if is_fmt_marker(in src, in at, i, in FMT_OFF) {
+            return true;
+        }
+    }
+    false
+}
+
+// `at` with each verbatim region folded into one atom that holds its source
+// text, so the layout copies it as it stands. It is a string atom: an operand
+// that no word-specific rule reads.
+fn verbatim_atoms(in src: Slice[u8], in at: Atoms) -> Atoms {
+    let n = at.kind.len();
+    let annotated = !at.sgap.is_empty();
+    let mut a = Atoms {
+        kind: ChunkSeq::with_capacity[u8](n),
+        start: ChunkSeq::with_capacity[u32](n),
+        end: ChunkSeq::with_capacity[u32](n),
+        flags: ChunkSeq::with_capacity[u8](n),
+        raw: ChunkSeq::with_capacity[u32](n),
+        sgap: ChunkSeq::new[u8](),
+        slevel: ChunkSeq::new[u8]()
+    };
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let mut last = i;
+        if is_fmt_marker(in src, in at, i, in FMT_OFF) {
+            let stop = verbatim_end(in src, in at, i +% 1);
+            if stop > (i +% 1) {
+                // The marker, then the region as one atom.
+                push_atom(inout a, in at, i, annotated);
+                let first = i +% 1;
+                a.kind.push(K_STRING);
+                a.start.push(wrapping_u32(w32(in at.start.as_slice(), first)));
+                a.end.push(wrapping_u32(w32(in at.end.as_slice(), stop -% 1)));
+                a.flags.push(aflags(in at, first));
+                a.raw.push(at.raw.try_get(first).unwrap_or(0));
+                if annotated {
+                    a.sgap.push(SGAP_NONE);
+                    a.slevel.push(0);
+                }
+                i = stop;
+                continue;
+            }
+        }
+        push_atom(inout a, in at, last, annotated);
+        i = i +% 1;
+    }
+    a
+}
+
+fn push_atom(inout a: Atoms, in at: Atoms, i: u64, annotated: bool) {
+    a.kind.push(akind(in at, i));
+    a.start.push(wrapping_u32(w32(in at.start.as_slice(), i)));
+    a.end.push(wrapping_u32(w32(in at.end.as_slice(), i)));
+    a.flags.push(aflags(in at, i));
+    a.raw.push(at.raw.try_get(i).unwrap_or(0));
+    if annotated {
+        a.sgap.push(at.sgap.try_get(i).unwrap_or(SGAP_NONE));
+        a.slevel.push(at.slevel.try_get(i).unwrap_or(0));
+    }
+}
+
 // Lay out and render the significant tokens `at` of `src`.
 fn render_atoms(
+    in src: Slice[u8],
+    in at: Atoms,
+    sink nodes: ChunkSeq[u64],
+    in lim: Limits,
+    inout w: Work,
+    opaque: bool
+) -> Pass eff [Fail[FmtFail]] {
+    if has_fmt_off(in src, in at) {
+        let folded = verbatim_atoms(in src, in at);
+        return render_folded(in src, in folded, sink nodes, in lim, inout w, opaque);
+    }
+    render_folded(in src, in at, sink nodes, in lim, inout w, opaque)
+}
+
+fn render_folded(
     in src: Slice[u8],
     in at: Atoms,
     sink nodes: ChunkSeq[u64],
@@ -5586,6 +5716,48 @@ test {
             return ok => ok,
             raise(_e, _) => false,
         }
+    }
+
+    // `canonical` is the exact output, not another input that formats alike.
+    fn formats_verbatim(in messy: Str, in canonical: Str) -> bool {
+        handle Fail[FmtFail] in {
+            let a = format(
+                in messy,
+                TEST_MAX_BYTES,
+                TEST_MAX_BYTES,
+                TEST_MAX_TOKENS,
+                TEST_MAX_NODES,
+                TEST_MAX_DEPTH,
+                TEST_MAX_WORK
+            );
+            let want = canonical.as_bytes();
+            same_text(in a.as_slice(), 0, a.len(), in want, 0, want.len())
+        } with {
+            return ok => ok,
+            raise(_e, _) => false,
+        }
+    }
+
+    fn test_fmt_off_keeps_statements_as_written() -> bool {
+        formats_verbatim(
+            in "fn f() -> u64 {\n    let   a  =  1;\n    // fmt: off\n    let   b  =  [1,0,\n                 0,1];\n    // fmt: on\n    let   c  =  2;\n    a\n}\n",
+            in "fn f() -> u64 {\n    let a = 1;\n    // fmt: off\n    let   b  =  [1,0,\n                 0,1];\n    // fmt: on\n    let c = 2;\n    a\n}\n"
+        )
+            && formats_verbatim(
+                in "fn f() -> u64 {\n    let a = 1;\n    // fmt: off\n    let   b  =  [1,0,\n                 0,1];\n    // fmt: on\n    let c = 2;\n    a\n}\n",
+                in "fn f() -> u64 {\n    let a = 1;\n    // fmt: off\n    let   b  =  [1,0,\n                 0,1];\n    // fmt: on\n    let c = 2;\n    a\n}\n"
+            )
+    }
+
+    fn test_fmt_off_keeps_items_to_the_end_of_the_marker_region() -> bool {
+        formats_verbatim(
+            in "// fmt: off\nfn   a( )->u64{1}\nfn   b( )->u64{2}\n// fmt: on\nfn   c( )->u64{3}\n",
+            in "// fmt: off\nfn   a( )->u64{1}\nfn   b( )->u64{2}\n// fmt: on\nfn c() -> u64 {\n    3\n}\n"
+        )
+            && formats_verbatim(
+                in "// fmt: off\nfn   a( )->u64{1}\nfn   b( )->u64{2}\n// fmt: on\nfn c() -> u64 {\n    3\n}\n",
+                in "// fmt: off\nfn   a( )->u64{1}\nfn   b( )->u64{2}\n// fmt: on\nfn c() -> u64 {\n    3\n}\n"
+            )
     }
 
     fn test_ch3_four_axis_struct_decls() -> bool {
