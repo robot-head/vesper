@@ -130,6 +130,9 @@ const SCENARIO_DECODE: &str = include_str!("../../../tests/fixtures/sim/scenario
 const NOT_PORTED: &str =
     "vesper-sim: the session of this command is not ported to Vesper yet (#8268)\n";
 
+/// Fewer cases than this means the golden lost its coverage (it holds 211).
+const MIN_DECODE_CASES: usize = 200;
+
 #[test]
 fn scenario_decode_answers_like_serde_json() {
     let f = Fixture::new();
@@ -150,5 +153,5 @@ fn scenario_decode_answers_like_serde_json() {
         );
         cases += 1;
     }
-    assert!(cases > 200, "{cases}");
+    assert!(cases >= MIN_DECODE_CASES, "{cases}");
 }
