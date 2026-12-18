@@ -982,6 +982,7 @@ fn gate(
     if_bases.push(NONE);
     let mut total: u64 = 0;
     let mut previous: u8 = K_EOF;
+    let mut previous_start: u64 = 0;
     let mut previous_end: u64 = 0;
     let mut after_block = false;
     for i in 0..ntok {
@@ -991,7 +992,10 @@ fn gate(
         }
         let s = tok_start(in t, i);
         let e = tok_end(in t, i);
-        if !allow_macros && k == K_BANG && macro_bang(previous, previous_end, s) {
+        if !allow_macros
+            && k == K_BANG
+            && macro_bang(in src, previous, previous_start, previous_end, s)
+        {
             fail(E_MACRO);
         }
         if !allow_macros
@@ -1087,6 +1091,7 @@ fn gate(
             after_block = k == K_R_BRACE;
         }
         previous = k;
+        previous_start = s;
         previous_end = e;
     }
     if !stack.is_empty() {
@@ -1104,10 +1109,19 @@ struct Gated {
 }
 
 // Whether a `!` starting at `bang` is the bang of a macro call: it follows
-// a name with no whitespace between (`m!(..)`). A spaced `!` after a
-// contextual word is a unary operator (`ensures !done`).
-fn macro_bang(previous: u8, previous_end: u64, bang: u64) -> bool {
-    (previous == K_LOWER || previous == K_UPPER) && previous_end == bang
+// a name (`m!(..)`), or after a name with whitespace between, except after
+// the clause word `ensures`, where a spaced `!` is a unary operator
+// (`ensures !done`).
+fn macro_bang(
+    in src: Slice[u8],
+    previous: u8,
+    previous_start: u64,
+    previous_end: u64,
+    bang: u64
+) -> bool {
+    (previous == K_LOWER || previous == K_UPPER)
+        && (previous_end == bang
+            || !text_is(in src, previous_start, previous_end, in "ensures".as_bytes()))
 }
 
 fn gate_once(in src: Slice[u8], in lim: Limits, inout w: Work) -> Gated eff [Fail[FmtFail]] {
@@ -3886,6 +3900,7 @@ fn macro_tokens_in_groups(in src: Slice[u8], in p: P) -> bool {
     let mut open = ChunkSeq::new[u64]();
     let mut groups: u64 = 0;
     let mut previous: u8 = K_EOF;
+    let mut previous_start: u64 = 0;
     let mut previous_end: u64 = 0;
     for i in 0..p.ev.len() {
         let e = u32_at(in p.ev.as_slice(), i);
@@ -3913,11 +3928,19 @@ fn macro_tokens_in_groups(in src: Slice[u8], in p: P) -> bool {
             let opaque = (parent != NODE_EXPR
                 && opaque_word(in src, tok_start(in p.t, e), tok_end(in p.t, e))
                 && next_significant(in p.t, e) == K_L_BRACE)
-                || (k == K_BANG && macro_bang(previous, previous_end, tok_start(in p.t, e)));
+                || (k == K_BANG
+                    && macro_bang(
+                        in src,
+                        previous,
+                        previous_start,
+                        previous_end,
+                        tok_start(in p.t, e)
+                    ));
             if opaque && groups == 0 {
                 return false;
             }
             previous = k;
+            previous_start = tok_start(in p.t, e);
             previous_end = tok_end(in p.t, e);
         }
     }
@@ -5625,6 +5648,11 @@ test {
             in "fn f(x:bool)->bool ensures !x {x}",
             in "fn f(x: bool) -> bool ensures !x {\n    x\n}\n"
         )
+    }
+
+    // A spaced `!` after any other name is still a macro call's bang.
+    fn test_spaced_macro_bang_is_refused() -> bool {
+        !formats_to(in "fn f()->u64{missing !(1)}", in "fn f() -> u64 {\n    missing !(1)\n}\n")
     }
 
     const RECOVERY_BROKEN_TAIL: Str = "\nfn broken( {\n";
