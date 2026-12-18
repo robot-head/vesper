@@ -5,20 +5,20 @@ use @vesper/library-ir::{library_walk_selected_observed};
 use @vesper/cli-progress::{report_codegen};
 use self::wcsd::{observe_body};
 use @vesper/cranelift-native::api::{
-    compact_module, FuncId, SigId, append_block_params_for_function_params, apply_edits,
-    arch_aarch64, arch_x86_64, block_param, builder_finalize, builder_free, builder_new,
-    create_block, declare_var, def_var, function_words, function_words_len, invalid,
-    isa_triple_arch, module_error_text, module_finish, module_free, module_keep_clif, module_new,
-    module_new_error, new_error_text, object_bytes, outline_cold, seal_all_blocks, set_srcloc,
-    switch_to_block, ty_i64, value_type, words_shapes, words_simd, create_stack_slot,
-    ins_stack_addr, module_pointer_type, ins_load, Module, Builder
+    compact_module, FuncId, function_ready, function_tables, SigId,
+    append_block_params_for_function_params, apply_edits, arch_aarch64, arch_x86_64, block_param,
+    builder_finalize, builder_free, builder_new, create_block, declare_var, def_var,
+    function_words_len, invalid, isa_triple_arch, module_error_text, module_finish, module_free,
+    module_keep_clif, module_new, module_new_error, new_error_text, object_bytes, outline_cold,
+    seal_all_blocks, set_srcloc, switch_to_block, ty_i64, value_type, words_shapes, words_simd,
+    create_stack_slot, ins_stack_addr, module_pointer_type, ins_load, Module, Builder
 };
 use @vesper/codegen-scalar-emit::{HANDLED};
 use @vesper/codegen-seq-emit::{runtime_args};
 use @vesper/codegen-scalar-emit::body::{NESTED_CALLS_SHIFT, emit_body_words_why};
-use @vesper/native-clif-opt::{STEP_MERGE_TAILS, is_ported, object_pass_steps, run_steps};
-use @vesper/native-vectorize::{vectorize_script};
-use @vesper/native-cold-outline::{outline_script};
+use @vesper/native-clif-opt::{STEP_MERGE_TAILS, is_ported, object_pass_steps, run_steps_on};
+use @vesper/native-vectorize::{vectorize_func};
+use @vesper/native-cold-outline::{outline_func};
 use @vesper/codegen-scalar::{NESTED_CALLS_ENTRY};
 use @vesper/codegen-scalar::box_drops::{has_box_schedule};
 use @vesper/codegen-scalar::{codegen_scalar_body_plan_prefix_why};
@@ -602,16 +602,14 @@ fn define_deferred(
         // until a library as large as flux ran out of it (#4703).
 
         let pass_from = stage2_heap_mark();
-        let encoded = function_words(inout b, 0, ty_i64().code);
-        let words = keep_pass_input(sink encoded, pass_from);
-        let empty = words.is_empty();
-        let edits = outline_script(in words.as_slice());
-        let script = keep_pass_edits(sink edits, pass_from);
-        helpers = if empty {
-            invalid()
+        if function_ready(inout b) {
+            let mut tables = function_tables(in b, 0, ty_i64().code);
+            let edits = outline_func(inout tables);
+            let script = keep_pass_edits(sink edits, pass_from);
+            helpers = outline_cold(inout b, inout m, in script.as_slice());
         } else {
-            outline_cold(inout b, inout m, in script.as_slice())
-        };
+            helpers = invalid();
+        }
 
         if helpers == invalid() {
             builder_free(sink b);
@@ -751,12 +749,14 @@ fn optimize_function(inout b: Builder, arch: u32, in loops: Atomic[u64]) -> u64 
         // script is applied (as in `define_deferred`, #4703).
 
         let pass_from = stage2_heap_mark();
-        let encoded = function_words(inout b, flags, NO_POINTER_TYPE);
-        let words = keep_pass_input(sink encoded, pass_from);
-        if words.is_empty() {
+        if !function_ready(inout b) {
             return OPTIMIZE_PASS_FAILED;
         }
-        let edits = run_steps(in words.as_slice(), in segment.as_slice());
+        let mut tables = function_tables(in b, flags, NO_POINTER_TYPE);
+        if !function_ready(inout b) {
+            return OPTIMIZE_PASS_FAILED;
+        }
+        let edits = run_steps_on(inout tables, in segment.as_slice(), pass_from);
         let script = keep_pass_edits(sink edits, pass_from);
         let applied = apply_edits(inout b, in script.as_slice());
 
@@ -766,12 +766,14 @@ fn optimize_function(inout b: Builder, arch: u32, in loops: Atomic[u64]) -> u64 
     }
     if arch == arch_x86_64() || arch == arch_aarch64() {
         let pass_from = stage2_heap_mark();
-        let encoded = function_words(inout b, words_simd(), NO_POINTER_TYPE);
-        let words = keep_pass_input(sink encoded, pass_from);
-        if words.is_empty() {
+        if !function_ready(inout b) {
             return OPTIMIZE_PASS_FAILED;
         }
-        let edits = vectorize_script(in words.as_slice());
+        let mut tables = function_tables(in b, words_simd(), NO_POINTER_TYPE);
+        if !function_ready(inout b) {
+            return OPTIMIZE_PASS_FAILED;
+        }
+        let edits = vectorize_func(inout tables);
         let answer = keep_pass_edits(sink edits, pass_from);
         // The answer is the number of loops vectorized, then the script.
         let end = answer.len();
@@ -834,23 +836,6 @@ fn starts_large_plan(in words: ChunkSeq[u64], in main: Slice[u8], entry: u64) ->
     entry != NO_PLAN
         && at != 0
         && plan_word(in words, in main, (entry & PARKED_PLAN) != 0, at -% 1) > WORKER_PLAN_WORDS
-}
-
-// Discard the encoder's temporary tables and old buffer capacities before
-// the optimizer builds its working tables. The finalized builder
-// is read-only while encoding. Only the flat byte buffer must survive.
-fn keep_pass_input(sink words: ChunkSeq[u8], from: u64) -> ChunkSeq[u8] {
-    if from == NO_HEAP_MARK || words.len() <= WORKER_WORDS_BYTES {
-        return words;
-    }
-    let top = stage2_heap_mark();
-    let high = kept_bytes(in words);
-    let size = stage2_heap_mark() -% top;
-    if top < from || size > top -% from {
-        return high;
-    }
-    stage2_heap_reset(from);
-    kept_bytes(in high)
 }
 
 // Only flat edit words escape a pass. The finalized builder precedes the
