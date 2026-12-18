@@ -169,7 +169,7 @@ const VALIDATE_PROGRAM: &str = include_str!("../../../tests/fixtures/sim/validat
 
 /// Version 1 scenarios with what `validate` said of each against the world of
 /// `validate.ves` (`null`: the bindings and the tasks pass up to the first
-/// host value, which a later slice of #8268 decodes). Recorded from the code
+/// host value this port cannot answer for yet, see `values.jsonl`). Recorded from the code
 /// of `scenario::validate`, `task_plan` and `supported` over that world's
 /// facts, for random bindings and tasks (wrong names, parameters, results and
 /// actions, unsupported types, duplicate and unnamed tasks, scripts and
@@ -200,4 +200,46 @@ fn validate_answers_like_the_rust_session() {
         cases += 1;
     }
     assert!(cases >= MIN_VALIDATE_CASES, "{cases}");
+}
+
+/// The program `values.jsonl` is checked against: effects whose operations take
+/// and return every kind of host value, entry functions with such parameters
+/// and a struct chain deeper than the scenario nesting limit.
+const VALUES_PROGRAM: &str = include_str!("../../../tests/fixtures/sim/values.ves");
+
+/// Version 1 scenarios whose tasks carry host values (arguments, script entry
+/// arguments, responses and writes) and what the code of `value::decode` and
+/// `value::encode` over `scenario::task_plan` said of each: the error text, or
+/// `null` when the values pass or one is a float the port cannot print yet.
+/// Random valid values with mutations (wrong shapes, out-of-range integers,
+/// unknown constructors, missing fields, nesting past the limit), some with
+/// structs written as arrays (`["Clock", "now", ...]`); the cases keep a few of
+/// each kind of answer. The canonical encoding was compared case by
+/// case against the Rust crate while recording and is not visible here.
+const VALUES_CASES: &str = include_str!("../../../tests/fixtures/sim/values.jsonl");
+
+/// Fewer cases than this means the golden lost its coverage (it holds 421).
+const MIN_VALUES_CASES: usize = 400;
+
+#[test]
+fn host_values_answer_like_the_rust_session() {
+    let f = Fixture::new();
+    f.write("values.ves", VALUES_PROGRAM);
+    let mut cases = 0;
+    for line in VALUES_CASES.lines() {
+        let case: serde_json::Value = serde_json::from_str(line).unwrap();
+        let input = case["input"].as_str().unwrap();
+        f.write("scenario.json", input);
+        let expected = match case["expected"].as_str() {
+            Some(message) => format!("vesper-sim: invalid scenario: {message}\n"),
+            None => NOT_PORTED.to_string(),
+        };
+        assert_eq!(
+            failed(&f.sim(&["record", "values.ves", "scenario.json"])),
+            expected,
+            "{input}"
+        );
+        cases += 1;
+    }
+    assert!(cases >= MIN_VALUES_CASES, "{cases}");
 }
