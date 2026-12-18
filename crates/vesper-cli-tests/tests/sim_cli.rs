@@ -117,3 +117,41 @@ fn a_malformed_scenario_is_an_invalid_scenario() {
         "vesper-sim: invalid scenario: scenario exceeds the 1 MiB bound\n"
     );
 }
+
+/// Scenario texts with what `Scenario::from_json` and the header checks of
+/// `scenario::validate` said of each (`null`: they accept it). Recorded from
+/// serde_json 1.0 over the Rust `Scenario` types (without a `model`
+/// section) for every one-field mutation of a base scenario: each field
+/// removed, replaced by a value of every JSON kind, given an unknown or a
+/// duplicate sibling, or written as a positional array.
+const SCENARIO_DECODE: &str = include_str!("../../../tests/fixtures/sim/scenario_decode.jsonl");
+
+/// What the command prints for a scenario the decode and the header accept.
+const NOT_PORTED: &str =
+    "vesper-sim: the session of this command is not ported to Vesper yet (#8268)\n";
+
+/// Fewer cases than this means the golden lost its coverage (it holds 211).
+const MIN_DECODE_CASES: usize = 200;
+
+#[test]
+fn scenario_decode_answers_like_serde_json() {
+    let f = Fixture::new();
+    f.write("ok.ves", "fn main() {}\n");
+    let mut cases = 0;
+    for line in SCENARIO_DECODE.lines() {
+        let case: serde_json::Value = serde_json::from_str(line).unwrap();
+        let input = case["input"].as_str().unwrap();
+        f.write("scenario.json", input);
+        let expected = match case["expected"].as_str() {
+            Some(message) => format!("vesper-sim: invalid scenario: {message}\n"),
+            None => NOT_PORTED.to_string(),
+        };
+        assert_eq!(
+            failed(&f.sim(&["record", "ok.ves", "scenario.json"])),
+            expected,
+            "{input}"
+        );
+        cases += 1;
+    }
+    assert!(cases >= MIN_DECODE_CASES, "{cases}");
+}
