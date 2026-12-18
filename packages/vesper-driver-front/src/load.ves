@@ -32,7 +32,11 @@
 
 use self::VERIFICATION_FAILED;
 use @vesper-std/toml::{parse};
-use @vesper/verify-source::boolean_contract::{prepare_for_compilation, Preparation};
+use @vesper/verify-source::boolean_contract::{
+    prepare_for_compilation, prepare_for_compilation_trusted, Preparation
+};
+use @vesper/verify-source::trusted::{empty as empty_trust_policy, parse_pin};
+use @vesper/verify-source::trusted_axiom::{describe_unpinned, Axiom};
 use @vesper/verify-source::DEFAULT_SEARCH_BUDGET;
 use @vesper-std/fs::{
     IoError, error_text, read_path, read_path_limit, read_nofollow_limit, canonicalize_path,
@@ -549,6 +553,70 @@ fn fail_with(inout l.{error, failed}: Ld, in message: Slice[u8]) {
         l.error.extend(in message);
     }
     l.failed = true;
+}
+
+// The manifest's `[verify]` table and its `trusted` key, and the attribute
+// that makes a declaration a trusted axiom (§4.5).
+const VERIFY_TABLE: Str = "verify";
+const TRUSTED_KEY: Str = "trusted";
+const TRUSTED_ATTRIBUTE: Str = "@trusted";
+const INVALID_TRUSTED_PIN: Str = ": invalid [verify] trusted digest in Loom.toml";
+const INVALID_TRUSTED_LIST: Str = "[verify] trusted must be a list of strings";
+
+// The digests of `[verify] trusted` in the manifest `text`, as written; none
+// when the list is not an array of strings.
+fn trusted_pins(in text: Slice[u8]) -> Option[ChunkSeq[ChunkSeq[u8]]] {
+    let mut pins: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    let doc = parse(in text);
+    let root = match doc.root_id() {
+        Option::Some(id) => id,
+        Option::None => return Option::Some(pins),
+    };
+    let table = match doc.field(root, in VERIFY_TABLE) {
+        Option::Some(id) => id,
+        Option::None => return Option::Some(pins),
+    };
+    let list = match doc.field(table, in TRUSTED_KEY) {
+        Option::Some(id) => id,
+        Option::None => return Option::Some(pins),
+    };
+    let values = doc.array_values(list)?;
+    for id in values {
+        pins.push(doc.string_bytes(id)?);
+    }
+    Option::Some(pins)
+}
+
+// `prepare_for_compilation` admitting the trusted axioms `pins` (the package's
+// `[verify] trusted` list) names. A rejection with something to say after the
+// file's path (an unpinned axiom's digest, a malformed pin) leaves it in
+// `why`, beginning with `: `.
+fn prepare_package_source(
+    in text: Slice[u8],
+    in pins: ChunkSeq[ChunkSeq[u8]],
+    inout why: ChunkSeq[u8]
+) -> Preparation {
+    if !contains(in text, in TRUSTED_ATTRIBUTE.as_bytes()) {
+        return prepare_for_compilation(in text, DEFAULT_SEARCH_BUDGET);
+    }
+    let mut policy = empty_trust_policy();
+    for pin in pins.as_slice() {
+        match parse_pin(in pin.as_slice()) {
+            Option::Some(digest) => policy.pins.push(digest),
+            Option::None => {
+                why.extend(in INVALID_TRUSTED_PIN.as_bytes());
+                return Preparation::RejectedContract;
+            },
+        }
+    }
+    let answer = prepare_for_compilation_trusted(in text, DEFAULT_SEARCH_BUDGET, inout policy);
+    if let Option::Some(denied) = policy.denied {
+        describe_unpinned(
+            in Axiom { digest: denied.digest, start: denied.start, end: denied.end },
+            inout why
+        );
+    }
+    answer
 }
 
 // Ends the read with the loader's error `<path>: <why>`.
@@ -1664,6 +1732,13 @@ fn package(
         );
         return NO_PACKAGE;
     }
+    let pins = match trusted_pins(in manifest_text.as_slice()) {
+        Option::Some(list) => list,
+        Option::None => {
+            fail_at(inout l, in manifest_path.as_slice(), in INVALID_TRUSTED_LIST.as_bytes());
+            return 0;
+        },
+    };
     let m = manifest_stream(in lm);
     let ms = m.as_slice();
     let mut at: u64 = 0;
@@ -1857,7 +1932,8 @@ fn package(
                 return 0;
             },
         };
-        match prepare_for_compilation(in text.as_slice(), DEFAULT_SEARCH_BUDGET) {
+        let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        match prepare_package_source(in text.as_slice(), in pins, inout why) {
             Preparation::OrdinarySource => {},
             Preparation::CheckedExecutable(erased) => {
                 if capture {
@@ -1868,7 +1944,14 @@ fn package(
                 text.extend(in erased.as_bytes());
             },
             Preparation::RejectedContract => {
-                fail_at(inout l, in path_seq.as_slice(), in VERIFICATION_FAILED.as_bytes());
+                if why.is_empty() {
+                    fail_at(inout l, in path_seq.as_slice(), in VERIFICATION_FAILED.as_bytes());
+                } else {
+                    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                    message.extend(in path_seq.as_slice());
+                    message.extend(in why.as_slice());
+                    fail_with(inout l, in message.as_slice());
+                }
                 return 0;
             },
         }
