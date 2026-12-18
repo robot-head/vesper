@@ -279,6 +279,8 @@ same way (a decline, a different diagnostic, a different output). Its `main` rep
 differ on every row (`@vesper-test/cli`). A declined row that starts to match is named on
 standard error (`cli declined row 7 now matches the recording: move it to cli.calls`), so the
 replay turns red when the engine lands, as the `#[should_panic(expected = ...)]` of the Rust tests did.
+A row that cannot be run at all (no scratch directory, fixture files not written, compiler not started)
+is not a decline: it fails the replay.
 Moving a row is a move between the two files: the replay says which index.
 
 `tests/cli/check-conformance*` hold the check, checker, conformance and converted cases of
@@ -289,7 +291,7 @@ the tag's copy first, so those tests ran against the Rust compiler and recorded 
 | Package | Rows | Recorded on | Replayed on Stage 2 |
 |---|--:|---|---|
 | `tests/cli/check-conformance` | 332 + 21 expected declines | the Rust `vesper` at the tag | 332 match, 21 differ (check, run and one `emit --emit lean`) |
-| `tests/cli/check-conformance-native` | 58 (`build`, `emit` other than lean) | the Rust `vesper` at the tag | not verified: a replay on the Stage 2 `cli_wasm` declines every `build` |
+| `tests/cli/check-conformance-native` | 55 + 3 expected declines (`build`, `emit` other than lean; the declines are standalone `--target wasm32-wasip2` and `--target bpf`, refused by `declined_target`) | the Rust `vesper` at the tag | not verified: a replay on the Stage 2 `cli_wasm` declines every `build` |
 | `tests/cli/check-conformance-stage2` | 244 | the Stage 2 `cli_wasm` (rows of tests that passed there) | all match |
 
 `check-conformance-stage2` covers what the tag does not have (`chapter3_conformance`,
