@@ -2504,7 +2504,34 @@ fn delimited(
                 && !(in_type && mode));
     let close = close_of(c);
     let empty = pos < n && akind(in at, pos) == close;
-    let start = push_text(inout d, in src, cs, ce, false);
+    let mut start = push_text(inout d, in src, cs, ce, false);
+    // A line comment after a block's `{` on its line stays there
+    // (`fn f() { // note`).
+    if is_block
+        && !hugged
+        && !soft_block
+        && tagged == TAG_NO
+        && pos < n
+        && akind(in at, pos) == K_COMMENT
+        && (aflags(in at, pos) & ATOM_SAME_LINE) != 0
+        && pos +% 1 < n
+        && akind(in at, pos +% 1) != close
+    {
+        let gap = push_leaf(inout d, D_SPACE);
+        let note = push_text(
+            inout d,
+            in src,
+            w32(in at.start.as_slice(), pos),
+            w32(in at.end.as_slice(), pos),
+            true
+        );
+        let mut parts = ChunkSeq::with_capacity[u32](3);
+        parts.push(wrapping_u32(start));
+        parts.push(wrapping_u32(gap));
+        parts.push(wrapping_u32(note));
+        start = push_concat(inout d, in parts.as_slice());
+        pos = pos +% 1;
+    }
     let fill = if c == K_L_BRACE && has_prev && prev == K_COLON_COLON {
         FILL_IMPORTS
     } else if in_expr
@@ -2969,6 +2996,13 @@ fn sequence(
                 inout d,
                 if own_line { D_HARD } else { D_SOFT_SPACE }
             )));
+        } else if trailing_comment && block && prev == K_COMMA {
+            // The comment after a match arm's comma is outside the arm, so it
+            // cannot make the arm break after its `=>`.
+            concat_group(inout line, inout breaks, inout d, inout output);
+            line_grouped = false;
+            line_start = indent;
+            output.push(wrapping_u32(push_leaf(inout d, D_SPACE)));
         } else if spacing == G_SOFT && !is_block && near_comment {
             line.push(wrapping_u32(push_leaf(inout d, D_SOFT_SPACE)));
         } else if (spacing == G_SOFT || spacing == G_SPACE) && (!is_block || soft_block) {
@@ -6006,6 +6040,44 @@ test {
             raise(e, _k) => verified_fail(ProofFail { code: P_FORMATTER, resource: 0, fmt: e }),
         };
         v.fail.code == P_NONE && v.model.comments == 4
+    }
+
+    // `canonical` is the exact output, not another input that formats alike.
+    fn formats_arm_comments(in messy: Str, in canonical: Str) -> bool {
+        handle Fail[FmtFail] in {
+            let a = format(
+                in messy,
+                TEST_MAX_BYTES,
+                TEST_MAX_BYTES,
+                TEST_MAX_TOKENS,
+                TEST_MAX_NODES,
+                TEST_MAX_DEPTH,
+                TEST_MAX_WORK
+            );
+            let want = canonical.as_bytes();
+            same_text(in a.as_slice(), 0, a.len(), in want, 0, want.len())
+        } with {
+            return ok => ok,
+            raise(_e, _) => false,
+        }
+    }
+
+    fn test_a_comment_after_a_block_brace_stays_on_its_line() -> bool {
+        formats_arm_comments(
+            in "fn f() -> u64 { // note\n    0\n}\n",
+            in "fn f() -> u64 { // note\n    0\n}\n"
+        )
+            && formats_arm_comments(
+                in "fn f() -> u64 { // only\n}\n",
+                in "fn f() -> u64 {\n    // only\n}\n"
+            )
+    }
+
+    fn test_a_comment_after_a_match_arm_stays_on_its_line() -> bool {
+        formats_arm_comments(
+            in "fn f(x: u64) -> u64 {\n    match x {\n        0 => 1, // zero\n        _ => 2,\n    }\n}\n",
+            in "fn f(x: u64) -> u64 {\n    match x {\n        0 => 1, // zero\n        _ => 2,\n    }\n}\n"
+        )
     }
 
     fn test_ch3_four_axis_struct_decls() -> bool {
