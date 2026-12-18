@@ -37,7 +37,7 @@ position s61f09fa680 w0,5 @09b8a1e136e155e7 n9 -> err w4,0
 - `ok` is a return, `err` a raised `Fail`. Calls with the same arguments and result are
   one row.
 - Command-line rows: `<command> <arg>... -> ok <stdout>` for exit status 0, and
-  `-> err n<status> <stdout> <stderr>` otherwise (`result_at` reads token `k`).
+  `-> err n<status> <stdout> <stderr>` otherwise (`result_at` reads token `k`). A row the Rust-free `vesper` does not answer yet ends with `d<issue>`, a fourth result token (below).
 
 The words are the export ABI's, so a recorded value is exactly what the Rust binding
 passed to the Vesper object: `Abi::put` of each argument, the bytes of each `&str`.
@@ -189,7 +189,9 @@ Measured:
 | `vesper-kinetic` | 76 | 46 | 495 (of 5.2 million) | 46 of 46 pass, 2.5 min | 1 of 1 caught |
 | `vesper-serde` | 40 | 35 (4 have no test calling them) | 1,082 (of 1.8 million), 201 in sessions; 413 `number_decode` and 89 `value_write` rows (and 89 `value_size`) are float boundaries | 1 test, 36 s, passes | 8 of 8 caught |
 | `vesper-silicon` | 106 | 92 | 1,371 (of 1.9 million), 877 in sessions | 1 test, 43 s, passes | 8 of 8 caught |
-| `vesper-crucible` | 39 | 36 (3 have no test calling them) | 12,650 (of 3.7 million), nearly all in sessions; 4,700 come from `tests/record_depth.rs` | 1 test, about 110 s on the tag's compiler, passes | 6 of 6 caught |
+| `vesper-crucible` | 39 | 36 (3 have no test calling them) | 7,320 (of 3.7 million), nearly all in sessions, kept under the 400M test fuel; the explorer and fuzzer sessions come from `tests/record_depth.rs` | 1 test, 85 s on the tag's compiler, passes | 5 of 5 caught (an unbounded-DPOR mutant no recorded call can see was dropped) |
+| `vesper-alloc` | 25 | 25 | 2,643 session rows (of 17 million), 47 `config_check` rows trimmed to 12 | 1 test, 44 s on the tag's compiler, passes | 5 of 5 caught |
+| `vesper-ebpf` | 136 | 135 (`verifier_refine_jmp` returns a pair) | 3,345 rows (of 5 million) from the corpus tests, the small hand-written test files and `tests/record_depth.rs` | 1 test, 87 s on the tag's compiler, passes | 13 of 13 caught |
 
 `vesper-bench` has `i64`, slices of structs and struct-payload enums; `vesper-kinetic` has
 floats and `&mut [T]` buffers. The glue type-checked on the first run for each. Functions not
@@ -298,7 +300,7 @@ the tag's copy first, so those tests ran against the Rust compiler and recorded 
 | Package | Rows | Recorded on | Replayed on Stage 2 |
 |---|--:|---|---|
 | `tests/cli/check-conformance` | 332 + 21 expected declines | the Rust `vesper` at the tag | 332 match, 21 differ (check, run and one `emit --emit lean`) |
-| `tests/cli/check-conformance-native` | 55 + 3 expected declines (`build`, `emit` other than lean; the declines are standalone `--target wasm32-wasip2` and `--target bpf`, refused by `declined_target`) | the Rust `vesper` at the tag | not verified: a replay on the Stage 2 `cli_wasm` declines every `build` |
+| `tests/cli/check-conformance-native` | 55 + 3 expected declines (`build` and `emit` other than lean; the declines are a `define_function` decline, a different `emit` output and a body-hook refusal) | the Rust `vesper` at the tag | 55 match, 3 differ on the native shipped compiler |
 | `tests/cli/check-conformance-stage2` | 244 | the Stage 2 `cli_wasm` (rows of tests that passed there) | all match |
 
 `check-conformance-stage2` covers what the tag does not have (`chapter3_conformance`,
@@ -309,9 +311,51 @@ those files fail on the Stage 2 CLI, so they leave no rows. Rows with a reposito
 `/tmp` path inside a recorded file, and rows over 17,000 bytes, are dropped. A package's sources
 and its goldens together stay under 1 MiB (`include_str`).
 
-A box with 15 GB cannot build `//:vesper_shipped_stage2` (the exe builder's `inline` phase is
-killed at about 14 GB), so these were replayed with `//:cli_wasm` run by Wasmtime as `$VESPER` and
-the replay executable built by the exe builder (`vesper-port-build --stage2-exe`).
+All three packages pass on the native shipped compiler (`bazel build //:vesper_shipped_stage2`, which
+needs a 24 GB swapfile on a 15 GB box and takes about 100 minutes there: the exe builder's `inline`
+phase passes 14 GB). The `cli_wasm` build (2 minutes, run by Wasmtime as `$VESPER`) declines every
+`build`, so it replays only the packages without native rows; the replay executable is built by the
+exe builder (`vesper-port-build --stage2-exe`).
+
+Part 2 of the cli tests (build, native, verify, ffi, vsys, wasm; #8344) was recorded this way
+from main's versions of 53 files (205 tests), run at the tag with `--include-ignored` (the recorder
+passes it: main marks the tests the Rust-free `vesper` declines `#[ignore]`, and the tag's Rust
+answers them). Main's tests are newer than the tag, so the tag's `vesper` cannot run some of them
+(`--alloc-stats`, lent places, the nonzero niche): record those against the shipped Stage 2 `vesper`
+with its tools beside it (`bazel build //:shipped_tool_fuzz` and the others; the shipped build
+needs a 24 GB swapfile on a 15 GB box) and add only the rows whose input the tag did not record.
+Result: 112 tests pass on both compilers, 39 only on Stage 2 (written after the tag), 27 only at the tag (the ones main marks `#[ignore]`); 24 pass on neither (the 14 Lean tests below, `ffi_bridge` 5, `ffi_vsys_imports` 1, `verify_extract_cli` 4) and have no rows. The tag's run gave 403 rows, Stage 2's 400, and 547 rows after the union
+and `vesper-glue trim <in> <out> 100000 400000`, in eight packages under `tests/cli/` (`build`,
+`verify-1` to `verify-5`, `ffi-1`, `ffi-2`): a golden is limited to 1 MiB, and a row holds the
+scratch files and the hex of both streams, so `split` the merged golden at about 880 KB. Replaying
+all eight on Stage 2 takes under 20 seconds.
+
+An answer the Rust-free `vesper` does not give yet is an expected decline (#7324): the replay
+of the row differs, so the row ends with a fourth result token `d<issue>` (`d7324`). A row
+with the token must still differ: when the compiler starts to answer it, the replay says
+`cli row N matches now` and fails, and the token goes. 184 of the 547 rows are marked
+(139 of ffi-1: `#6504`, `.vsys` check and run). To mark rows: replay, then append ` d7324` to
+the rows named `cli row N differs` (N counts rows from 0, not lines).
+
+Not recorded: the 13 `lean4lean_*42` files and `resource_model42` (14 tests) run `lean` directly
+and need a Lean toolchain, which the recording box did not have; they stay Rust tests until the
+Lean replay lane takes them.
+
+A fixture whose files embed absolute paths (the dependency path of a `Loom.toml`, a temporary file name inside a source) cannot replay on another host: the replay restores file contents verbatim and expands `$R` and `$S` only in arguments. Five `vsys_packages` rows had them and were dropped; check a new recording with `grep 2f686f6d652f` (the hex of `/home/`) and `2f746d702f` (`/tmp/`).
+
+
+Part 3 of the command-line tests (#8342) was recorded on the Stage 2 `vesper` built from main
+(`bazel build //:vesper_shipped_stage2`, about two hours on a 15 GB box with a 24 GB swap file; the
+CLI exe step peaks near 11 GB), with the main test sources compiled in the tag worktree and the tool
+exes built by that compiler (`vesper build packages/vesper-tool-<name>`). 1,832 rows from 60 test
+binaries, trimmed to the replay packages `tests/cli/{tools,bench,tool-kits,forge,lint,doc,test-runner,
+package,lsp,capability,sim,misc}` (each under 1 MiB of golden), each replayed clean on that compiler.
+Rows whose output cannot repeat are dropped: a timing field (`render_us`), a working directory the shim
+recorded as the scratch directory though the test ran in the repository, and a pid in a path. The tests of
+`cas_cli`, `highlight_cli` and `attestation_import_cli` are replaced by their rows, and `vesper-chrono`,
+`vesper-ebpf` objects the other tests built in process are now fixtures (`tests/fixtures/chrono_bundles`,
+`tests/fixtures/ebpf_cli`), so `vesper-cli-tests` no longer depends on `vesper-bench`, `vesper-chrono`,
+`vesper-ebpf`, `vesper-ffi`, `vesper-highlight` or `vesper-loom-cas`.
 
 Tests that inspect more than output (files the command wrote, a long-running server, a
 signal) need the interactive half of the black box (`start_piped`, `poll`); they are a
@@ -392,8 +436,26 @@ returned, so they pin behaviour rather than prove it.
 - A recorder and replay for callbacks, `repr::` slices, and calls that join two sessions.
 - Arrays and `Option` arguments in the glue generator.
 - A per-function row cap in the recorder (kinetic's raw recording is 856 MB before `trim`).
-- Recording the cli tests against the shipped Stage 2 compiler, and dropping the rows
-  that do not replay (needs a Stage 2 `vesper`; this box had only the tag's).
+- Recording the rest of the cli tests (parts 1 and 3 of the cli-tests plan: #8343, #8342) against the shipped Stage 2 compiler. Part 2 is done (above).
 - The Stage 2 `vesper test` has not run these replays (the box that built them had only
   the tag's compiler): `aspect acceptance test-goldens` in the acceptance job is their
   first Stage 2 run.
+
+## Mutant checks must tell fuel from a mismatch
+
+`vesper test` prints `FAIL ... (execution fuel exhausted)` when a mutant makes the replay slower,
+which looks like a catch. The replay itself must fit the 400M test fuel of `.aspect/goldens.axl`
+with room to spare (the crucible replay at 130 s did not), and a mutant counts as caught only when the
+failure is a mismatch (`assertion failed`), not fuel.
+
+## Depth for a golden, learned on `vesper-ebpf`
+
+- A sample of millions of corpus calls rarely holds the edge values a mutant flips. Record the small
+  hand-written test files on their own (`cargo test --test a --test b`), trim them with a high cap, and
+  merge them with the trimmed corpus; add a `tests/record_depth.rs` that calls the exports at the edges.
+- `vesper-glue merge` keeps one copy of a session id and of a plain row that an earlier input holds.
+- A result or handle with private fields records nothing the replay can read: make the fields `pub`
+  in the library (as `Outcome` is) when the replay must check them. The binding names a type with its
+  module path (`vesper__ebpf__verifier__Pools`), the sources without it.
+- A mutant that only changes a private result (`RunResult`) cannot be caught from outside; the
+  `byte-before-data-readable` mutant was dropped for that reason.
