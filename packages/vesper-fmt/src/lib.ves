@@ -2400,6 +2400,19 @@ fn list_commas(in at: Atoms, start: u64, open: u8, decl: bool) -> ListCommas {
     ListCommas { normal: true, typed: if typed { last -% 1 } else { NONE } }
 }
 
+// Whether the bracket at atom `open` opens an effect row (`eff [A | r]`, whose
+// tail takes no comma after it) or a parameter's index (`x[0, 1]`, whose
+// indices take none): neither is a list a trailing comma may end.
+fn effect_or_index_bracket(in at: Atoms, open: u64, in_expr: bool) -> bool {
+    let prev = akind(in at, open -% 1);
+    if prev == K_EFF {
+        return true;
+    }
+    // A lowercase name before a bracket outside an expression is a parameter,
+    // unless the name is a function's (`fn f[T]`).
+    prev == K_LOWER && !in_expr && !(open >= 2 && akind(in at, open -% 2) == K_FN)
+}
+
 // Whether the braces after a name open a struct literal's or pattern's fields
 // (`P { x: 1 }`, `P { x, y }`, `P { ..base }`), not a block of an expression
 // that names no fields (`with model M { a::f(x) }`).
@@ -2577,6 +2590,7 @@ fn delimited(
         || attribute_args
         || empty
         || c == K_L_BRACKET && in_expr && has_prev && ends_operand(prev)
+        || c == K_L_BRACKET && has_prev && effect_or_index_bracket(in at, open, in_expr)
         || c == K_L_BRACE
             && !(is_record && record_fields(in at, inner_start))
             && !(has_prev && prev == K_COLON_COLON)
@@ -4515,6 +4529,9 @@ const BLANK_LINE_BREAKS: u64 = 2;
 const ASCII_NEWLINE: u8 = 10;
 // A name with an alias spans three tokens: `name as alias`.
 const ALIASED_TOKENS: u64 = 3;
+// Within an aliased item's tokens (`name as alias`): where `as` and the alias are.
+const AS_AT: u64 = 1;
+const ALIAS_AT: u64 = 2;
 
 // The recorded statements: `first` and `last` are the token indices of
 // `use` and `;`, `module` is where the module path's bytes (the tokens
@@ -4709,6 +4726,16 @@ fn record_use(
         sig.push(wrapping_u32(i));
     }
     let m = sig.len();
+    // `use model path::Name;` selects a model: it is no import.
+    if m > 1 {
+        let head = w32(in sig.as_slice(), 0);
+        if tok_kind(in t, head) == K_LOWER
+            && text_is(in src, tok_start(in t, head), tok_end(in t, head), in "model".as_bytes())
+            && tok_kind(in t, w32(in sig.as_slice(), 1)) != K_COLON_COLON
+        {
+            return false;
+        }
+    }
     // The module path ends before the `::` that opens the braces or that
     // precedes the one name.
     let mut separator = NONE;
@@ -4761,7 +4788,7 @@ fn record_use(
             return false;
         }
         if width != 1 {
-            let middle = w32(in sig.as_slice(), a +% 1);
+            let middle = w32(in sig.as_slice(), a +% AS_AT);
             if width != ALIASED_TOKENS
                 || tok_kind(in t, middle) != K_LOWER
                 || !text_is(
@@ -4770,7 +4797,7 @@ fn record_use(
                     tok_end(in t, middle),
                     in "as".as_bytes(),
                 )
-                || !import_name(in t, w32(in sig.as_slice(), a +% 2))
+                || !import_name(in t, w32(in sig.as_slice(), a +% ALIAS_AT))
             {
                 return false;
             }
@@ -4792,7 +4819,12 @@ fn record_use(
         u.name_off.push(wrapping_u32(name_at));
         u.name_len.push(wrapping_u32(u.arena.len() -% name_at));
         if (b -% a) == ALIASED_TOKENS {
-            let alias_at = arena_token(inout u.arena, in src, in t, w32(in sig.as_slice(), a +% 2));
+            let alias_at = arena_token(
+                inout u.arena,
+                in src,
+                in t,
+                w32(in sig.as_slice(), a +% ALIAS_AT),
+            );
             u.alias_off.push(wrapping_u32(alias_at));
             u.alias_len.push(wrapping_u32(u.arena.len() -% alias_at));
         } else {
@@ -6586,6 +6618,20 @@ test {
         formats_to(
             in "fn f() -> u64 { let a = [some_long_function_name_one_with_more_letters(111111111, 222222222, 333333333, 444444444, 55555555555); 2]; a[0] }\n",
             in "fn f() -> u64 {\n    let a = [\n        some_long_function_name_one_with_more_letters(\n            111111111,\n            222222222,\n            333333333,\n            444444444,\n            55555555555,\n        ); 2\n    ];\n    a[0]\n}\n",
+        )
+    }
+
+    fn test_an_open_effect_row_takes_no_comma_after_its_tail() -> bool {
+        formats_to(
+            in "fn long_function_name_with_open_row(first_argument: u64, second_argument: u64) -> u64 eff [SomeVeryLongEffectName, AnotherVeryLongEffectName, YetAnotherEffectName | tail_row_variable] { 0 }\n",
+            in "fn long_function_name_with_open_row(\n    first_argument: u64,\n    second_argument: u64,\n) -> u64 eff [\n    SomeVeryLongEffectName,\n    AnotherVeryLongEffectName,\n    YetAnotherEffectName | tail_row_variable\n] {\n    0\n}\n",
+        )
+    }
+
+    fn test_a_model_selection_is_not_sorted_with_imports() -> bool {
+        formats_to(
+            in "use model @a/b::Order;\nuse @a/b::x;\n",
+            in "use model @a/b::Order;\nuse @a/b::x;\n",
         )
     }
 }
