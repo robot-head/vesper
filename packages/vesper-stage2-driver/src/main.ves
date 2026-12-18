@@ -43,6 +43,18 @@ const ASCII_CASE_BIT: u8 = 32;
 const UPPER_A: u8 = 65;
 const UPPER_Z: u8 = 90;
 const COLON: u8 = 58;
+const EQUALS: u8 = 61;
+const HYPHEN: u8 = 45;
+const CLOSE_PAREN: u8 = 41;
+// The diagnostics a build keeps beside its output: `.err.txt`, `.stage`, `.syms`.
+const SIDECAR_COUNT: u64 = 3;
+// Where each positional argument sits (argument 0 is the mode).
+const ARG_WASMTIME: u64 = 1;
+const ARG_BUILDER: u64 = 2;
+const ARG_PACKAGE: u64 = 3;
+const ARG_OUTPUT: u64 = 4;
+const ARG_SOURCES: u64 = 5;
+const ARG_HEAP_PAGES: u64 = 6;
 
 const MODE_BUILD: Str = "--stage2-build";
 const MODE_BUILD_PRECOMPILED: Str = "--stage2-build-precompiled";
@@ -50,6 +62,7 @@ const MODE_EXE: Str = "--stage2-exe";
 const THREADS_OPTION: Str = "--threads=";
 const USAGE_BUILD: Str = "Stage 2 build needs Wasmtime, a compiler, a package, an output and a source list";
 const USAGE_EXE: Str = "--stage2-exe needs Wasmtime, the exe builder, a package, an output and a source list";
+const SH7_PRECOMPILED: Str = "an SH7 build needs the raw exe builder, not a precompiled one";
 const USAGE: Str = "usage: vesper-stage2-driver --stage2-build|--stage2-build-precompiled|--stage2-exe ARGUMENTS";
 
 // The positional arguments after the mode, in order.
@@ -602,7 +615,7 @@ fn run_command(sink command: ProcCommand) -> Ran eff [Ffi[StdProcess], Ffi[StdFs
 fn assignment(in key: Str, in value: Slice[u8]) -> ChunkSeq[u8] {
     let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
     buf.extend(in key.as_bytes());
-    buf.push(61);
+    buf.push(EQUALS);
     buf.extend(in value);
     buf
 }
@@ -670,13 +683,13 @@ fn build_job(in args: Arguments, precompiled: bool, inout job: BuildJob) -> bool
     if positional != BUILD_REQUIRED && positional != BUILD_WITH_PAGES {
         return fail_text(USAGE_BUILD);
     }
-    job.wasmtime = argument(in args, 1);
-    job.compiler = argument(in args, 2);
-    job.package = argument(in args, 3);
-    job.output = argument(in args, 4);
-    job.sources = argument(in args, 5);
+    job.wasmtime = argument(in args, ARG_WASMTIME);
+    job.compiler = argument(in args, ARG_BUILDER);
+    job.package = argument(in args, ARG_PACKAGE);
+    job.output = argument(in args, ARG_OUTPUT);
+    job.sources = argument(in args, ARG_SOURCES);
     if positional == BUILD_WITH_PAGES {
-        let pages = argument(in args, 6);
+        let pages = argument(in args, ARG_HEAP_PAGES);
         if !is_digits(in pages.as_slice()) {
             return fail_text("Stage 2 heap pages must be a decimal number");
         }
@@ -746,7 +759,7 @@ fn run_build(
         let _ = read_quiet(in error_path.as_slice(), inout diagnostic);
     }
     // The diagnostics beside the output, kept even when the build failed.
-    for i in 0..3 {
+    for i in 0..SIDECAR_COUNT {
         let suffix = if i == 0 {
             ERROR_SUFFIX
         } else if i == 1 {
@@ -766,7 +779,7 @@ fn run_build(
         message.extend(in job.output.as_slice());
         message.extend(in " (".as_bytes());
         message.extend(in ran.detail.as_slice());
-        message.push(41);
+        message.push(CLOSE_PAREN);
         if !diagnostic.is_empty() {
             message.push(LINE_FEED);
             message.extend(in diagnostic.as_slice());
@@ -915,7 +928,7 @@ fn run_phase(
         let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
         error.extend(in "the exe builder failed (".as_bytes());
         error.extend(in ran.detail.as_slice());
-        error.push(41);
+        error.push(CLOSE_PAREN);
         parsed.error = error;
         outcome = parsed;
         return true;
@@ -1306,7 +1319,7 @@ fn host_target(inout target: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
         );
     };
     target.extend(in arch_name().as_bytes());
-    target.push(45);
+    target.push(HYPHEN);
     target.extend(in suffix.as_bytes());
     true
 }
@@ -1381,11 +1394,11 @@ fn stage2_exe(in args: Arguments) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[
     if argument_count(in args) != EXE_REQUIRED +% 1 {
         return fail_text(USAGE_EXE);
     }
-    let runtime = argument(in args, 1);
-    let builder = argument(in args, 2);
-    let package = argument(in args, 3);
-    let output_argument = argument(in args, 4);
-    let sources_argument = argument(in args, 5);
+    let runtime = argument(in args, ARG_WASMTIME);
+    let builder = argument(in args, ARG_BUILDER);
+    let package = argument(in args, ARG_PACKAGE);
+    let output_argument = argument(in args, ARG_OUTPUT);
+    let sources_argument = argument(in args, ARG_SOURCES);
     let mut output: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !absolute(in output_argument.as_slice(), inout output) {
         return false;
@@ -1415,6 +1428,11 @@ fn stage2_exe(in args: Arguments) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[
         target,
     };
     if ends_with(in job.builder.as_slice(), PRECOMPILED_EXTENSION) {
+        // An SH7 build runs the raw builder: a precompiled module has no
+        // interfaces left to inspect.
+        if sh7_backend() {
+            return fail_text(SH7_PRECOMPILED);
+        }
         job.precompiled = true;
     } else {
         let disabled = match var_bytes(in PRECOMPILE_ENV) {
