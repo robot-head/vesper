@@ -169,10 +169,16 @@ it does not replay in the file header and on stderr: `Option` of a struct as an 
 widths other than `i32`, `i64` and the unsigned ones, arrays, other effects. An `inout` copy
 struct (serde's `NdCursor`) is passed and its words after the call compared; an `Option` of a
 struct result is its tag then the struct, a `None` padded with zero words. `trim` cuts every session to its first 150 rows (a prefix of a session is a session;
-`trim <in> <out> <cap> [max row bytes] [session rows] [max session bytes]`) and keeps the
+`trim <in> <out> <cap> [max row bytes] [session rows] [max session bytes] [extra sessions] [function]`) and keeps the
 cheapest sessions that between them call every function and fail in every way a call fails
 (fabric sessions of the silicon tests run to 450,000 rows); a failing plain row is kept for each
-kind of error too.
+kind of error too. `extra sessions` adds that many more, spread from the shortest to the longest
+(only sessions that call `function`, when given): a fuzzer's mutation phase starts after
+`initial_random` runs, which is past the first 150 rows, and the DPOR branches that a mutant flips
+need runs of several conflicting fibers, so the covering sessions alone leave mutants alive. When
+the Rust tests never reach a branch, record it with a test of its own (`vesper-crucible`'s
+`tests/record_depth.rs`, in `rust-recorder.patch`) and `merge` its trimmed rows. A `Vec<T>` or
+`sink ChunkSeq[T]` argument is recorded and replayed like a slice.
 
 Measured:
 
@@ -183,6 +189,7 @@ Measured:
 | `vesper-kinetic` | 76 | 46 | 495 (of 5.2 million) | 46 of 46 pass, 2.5 min | 1 of 1 caught |
 | `vesper-serde` | 40 | 35 (4 have no test calling them) | 1,082 (of 1.8 million), 201 in sessions; 413 `number_decode` and 89 `value_write` rows (and 89 `value_size`) are float boundaries | 1 test, 36 s, passes | 8 of 8 caught |
 | `vesper-silicon` | 106 | 92 | 1,371 (of 1.9 million), 877 in sessions | 1 test, 43 s, passes | 8 of 8 caught |
+| `vesper-crucible` | 39 | 36 (3 have no test calling them) | 12,650 (of 3.7 million), nearly all in sessions; 4,700 come from `tests/record_depth.rs` | 1 test, about 110 s on the tag's compiler, passes | 6 of 6 caught |
 
 `vesper-bench` has `i64`, slices of structs and struct-payload enums; `vesper-kinetic` has
 floats and `&mut [T]` buffers. The glue type-checked on the first run for each. Functions not
