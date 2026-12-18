@@ -4569,8 +4569,8 @@ fn walk_lent_closure(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8, t
     if !known {
         return false;
     }
-    let root = ChunkSeq::new[LoanStep]();
     let written = lent_written_names(inout c, in lc, in a, closure);
+    let places = lent_places(in a, closure);
     for i in 0..names.len() {
         let name = u32_at(in names, i);
         let index = find(in lc, name);
@@ -4579,11 +4579,105 @@ fn walk_lent_closure(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8, t
             let exclusive = name_in(in written, name);
             check_scoped_loan_root(inout lc, name, closure);
             use_name(inout lc, name, false, closure);
-            check_argument_path(inout lc, index, in root, closure, exclusive);
-            add_argument_loan(inout lc, index, in root, exclusive);
+            // Lend the places the body uses (`p.a`, not all of `p`), so
+            // closures over disjoint fields can run side by side. Check
+            // them all before adding any: they never conflict with each
+            // other.
+            let mut used = ChunkSeq::new[u64]();
+            if !rebinds(in a, closure, name) {
+                for k in 0..places.len() {
+                    let id = places.try_get(k).unwrap_or(NONE64);
+                    if lent_written_root(in a, id) == name {
+                        used.push(id);
+                    }
+                }
+            }
+            if used.is_empty() {
+                let root = ChunkSeq::new[LoanStep]();
+                check_argument_path(inout lc, index, in root, closure, exclusive);
+                add_argument_loan(inout lc, index, in root, exclusive);
+                continue;
+            }
+            for k in 0..used.len() {
+                let id = used.try_get(k).unwrap_or(NONE64);
+                let mut path = ChunkSeq::new[LoanStep]();
+                let _ = argument_place(in c.names, inout lc, in a, id, inout path);
+                check_argument_path(inout lc, index, in path, closure, exclusive);
+            }
+            for k in 0..used.len() {
+                let id = used.try_get(k).unwrap_or(NONE64);
+                let mut path = ChunkSeq::new[LoanStep]();
+                let _ = argument_place(in c.names, inout lc, in a, id, inout path);
+                add_argument_loan(inout lc, index, in path, exclusive);
+            }
         }
     }
     true
+}
+
+// The maximal places a closure body spells: names and field or index
+// projections that are not the base of a longer one. A method's receiver
+// is the place, not the method selector.
+fn lent_places(in a: Ast, closure: Ex) -> ChunkSeq[u64] {
+    let mut bases = ChunkSeq::new[u64]();
+    let mut selectors = ChunkSeq::new[u64]();
+    let mut candidates = ChunkSeq::new[u64]();
+    for k in 0..a.exs.len() {
+        let e = a.ex(k);
+        if e.s0 < closure.s0 || e.s1 > closure.s1 {
+            continue;
+        }
+        if e.kind == X_FIELD || e.kind == X_INDEX {
+            bases.push(e.a);
+            candidates.push(k);
+        } else if e.kind == X_NAME {
+            candidates.push(k);
+        } else if e.kind == X_CALL && a.ex(e.a).kind == X_FIELD {
+            selectors.push(e.a);
+            bases.push(a.ex(e.a).a);
+            candidates.push(a.ex(e.a).a);
+        }
+    }
+    let mut places = ChunkSeq::new[u64]();
+    for k in 0..candidates.len() {
+        let id = candidates.try_get(k).unwrap_or(NONE64);
+        let is_receiver = a.ex(id).kind != X_FIELD || !id_in(in selectors, id);
+        let maximal = !id_in(in bases, id) || is_method_receiver(in a, in selectors, id);
+        if is_receiver && maximal && !id_in(in places, id) {
+            places.push(id);
+        }
+    }
+    places
+}
+
+// Whether `id` is the receiver of a method call in `selectors`.
+fn is_method_receiver(in a: Ast, in selectors: ChunkSeq[u64], id: u64) -> bool {
+    for k in 0..selectors.len() {
+        if a.ex(selectors.try_get(k).unwrap_or(NONE64)).a == id {
+            return true;
+        }
+    }
+    false
+}
+
+fn id_in(in ids: ChunkSeq[u64], id: u64) -> bool {
+    for k in 0..ids.len() {
+        if ids.try_get(k) == Option::Some(id) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the closure body binds `name` again, which hides the captured one.
+fn rebinds(in a: Ast, closure: Ex, name: u32) -> bool {
+    for j in 0..a.pts.len() {
+        let p = a.pt(j);
+        if p.kind == Pat::Bind && p.s0 >= closure.s0 && p.s1 <= closure.s1 && p.a == w(name) {
+            return true;
+        }
+    }
+    false
 }
 
 fn name_in(in names: ChunkSeq[u32], name: u32) -> bool {
