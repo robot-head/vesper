@@ -291,7 +291,7 @@ the tag's copy first, so those tests ran against the Rust compiler and recorded 
 | Package | Rows | Recorded on | Replayed on Stage 2 |
 |---|--:|---|---|
 | `tests/cli/check-conformance` | 332 + 21 expected declines | the Rust `vesper` at the tag | 332 match, 21 differ (check, run and one `emit --emit lean`) |
-| `tests/cli/check-conformance-native` | 55 + 3 expected declines (`build`, `emit` other than lean; the declines are standalone `--target wasm32-wasip2` and `--target bpf`, refused by `declined_target`) | the Rust `vesper` at the tag | not verified: a replay on the Stage 2 `cli_wasm` declines every `build` |
+| `tests/cli/check-conformance-native` | 55 + 3 expected declines (`build` and `emit` other than lean; the declines are a `define_function` decline, a different `emit` output and a body-hook refusal) | the Rust `vesper` at the tag | 55 match, 3 differ on the native shipped compiler |
 | `tests/cli/check-conformance-stage2` | 244 | the Stage 2 `cli_wasm` (rows of tests that passed there) | all match |
 
 `check-conformance-stage2` covers what the tag does not have (`chapter3_conformance`,
@@ -302,9 +302,11 @@ those files fail on the Stage 2 CLI, so they leave no rows. Rows with a reposito
 `/tmp` path inside a recorded file, and rows over 17,000 bytes, are dropped. A package's sources
 and its goldens together stay under 1 MiB (`include_str`).
 
-A box with 15 GB cannot build `//:vesper_shipped_stage2` (the exe builder's `inline` phase is
-killed at about 14 GB), so these were replayed with `//:cli_wasm` run by Wasmtime as `$VESPER` and
-the replay executable built by the exe builder (`vesper-port-build --stage2-exe`).
+All three packages pass on the native shipped compiler (`bazel build //:vesper_shipped_stage2`, which
+needs a 24 GB swapfile on a 15 GB box and takes about 100 minutes there: the exe builder's `inline`
+phase passes 14 GB). The `cli_wasm` build (2 minutes, run by Wasmtime as `$VESPER`) declines every
+`build`, so it replays only the packages without native rows; the replay executable is built by the
+exe builder (`vesper-port-build --stage2-exe`).
 
 Tests that inspect more than output (files the command wrote, a long-running server, a
 signal) need the interactive half of the black box (`start_piped`, `poll`); they are a
