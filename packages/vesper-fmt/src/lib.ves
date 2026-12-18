@@ -23,8 +23,8 @@ use @vesper/front::lex::{
 };
 use @vesper/front::verify_comments::{clause, unmark, MARKER, CONTINUATION};
 use @vesper/front::source_macro::{
-    MacroLimits, MacroError, MacroSource, macro_limits_default, parse_macro_source,
-    parse_macro_surface_tokens, has_call_sugar
+    MacroLimits, MacroError, MacroSource, macro_limits_default, macro_limits_hard,
+    parse_macro_source, parse_macro_surface_tokens, has_call_sugar
 };
 use @vesper/front::recover::{Recovered, editor_limits, recover};
 use @vesper/front::util::{saturating_mul_u64};
@@ -222,6 +222,10 @@ fn cadd(a: u64, b: u64) -> u64 eff [Fail[FmtFail]] {
 
 fn min64(a: u64, b: u64) -> u64 {
     if a < b { a } else { b }
+}
+
+fn max64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
 }
 
 // `Limits` (all fields are `usize` in Rust, at most `u64::MAX` here).
@@ -978,6 +982,7 @@ fn gate(
     if_bases.push(NONE);
     let mut total: u64 = 0;
     let mut previous: u8 = K_EOF;
+    let mut previous_end: u64 = 0;
     let mut after_block = false;
     for i in 0..ntok {
         let k = tok_kind(in t, i);
@@ -986,7 +991,7 @@ fn gate(
         }
         let s = tok_start(in t, i);
         let e = tok_end(in t, i);
-        if !allow_macros && k == K_BANG && (previous == K_LOWER || previous == K_UPPER) {
+        if !allow_macros && k == K_BANG && macro_bang(previous, previous_end, s) {
             fail(E_MACRO);
         }
         if !allow_macros
@@ -1082,6 +1087,7 @@ fn gate(
             after_block = k == K_R_BRACE;
         }
         previous = k;
+        previous_end = e;
     }
     if !stack.is_empty() {
         fail_at(src.len());
@@ -1095,6 +1101,13 @@ fn gate(
 struct Gated {
     t: Tokens,
     opaque: bool
+}
+
+// Whether a `!` starting at `bang` is the bang of a macro call: it follows
+// a name with no whitespace between (`m!(..)`). A spaced `!` after a
+// contextual word is a unary operator (`ensures !done`).
+fn macro_bang(previous: u8, previous_end: u64, bang: u64) -> bool {
+    (previous == K_LOWER || previous == K_UPPER) && previous_end == bang
 }
 
 fn gate_once(in src: Slice[u8], in lim: Limits, inout w: Work) -> Gated eff [Fail[FmtFail]] {
@@ -2711,6 +2724,9 @@ fn sequence(
         {
             // Adjacency distinguishes a call or index from a suspension.
             G_SPACE
+        } else if prev == K_LOWER && c == K_BANG && !glued {
+            // `ensures !done`: a unary `!`, not a macro call's.
+            G_SPACE
         } else if prev == K_TILDE && c == K_GT && glued
             || in_type && c == K_L_PAREN && (prev == K_COPY || prev == K_AFFINE || prev == K_LINEAR)
         {
@@ -2976,7 +2992,8 @@ fn sequence(
         attribute_args = attribute && !after_attribute;
         previous_params = params;
         previous_hugged = hugged;
-        previous_unary = (c == K_MINUS || c == K_BANG || c == K_TILDE) && !previous_ends_operand;
+        previous_unary = (c == K_MINUS || c == K_BANG || c == K_TILDE) && !previous_ends_operand
+            || c == K_BANG && prev == K_LOWER && !glued;
         let used_as_name = word_used_as_name(has_prev, prev, c, akind(in at, pos));
         has_prev = true;
         prev = if c == K_L_PAREN || c == K_L_BRACKET || c == K_L_BRACE {
@@ -3187,50 +3204,6 @@ fn same_pieces(in a: Slice[u8], in ta: Tokens, in b: Slice[u8], in tb: Tokens) -
 
 fn is_comment(k: u8) -> bool {
     k == K_COMMENT || k == K_BLOCK_COMMENT
-}
-
-// `surface::may_have_test_block`: `test` followed (after whitespace) by `{`,
-// `//` or `/*` somewhere in the text.
-fn may_have_test_block(in src: Slice[u8]) -> bool {
-    let n = src.len();
-    if n < 4 {
-        return false;
-    }
-    for i in 0..(n -% 3) {
-        if byte(in src, i) == 116
-            && byte(in src, i +% 1) == 101
-            && byte(in src, i +% 2) == 115
-            && byte(in src, i +% 3) == 116
-        {
-            let mut j = i +% 4;
-            loop {
-                if j >= n {
-                    break;
-                }
-                let b = byte(in src, j);
-                // `str::trim_start`: ASCII whitespace here (other Unicode
-                // white space cannot precede `{` in a token stream the
-                // lexer accepts anyway).
-                if b != 32 && b != 9 && b != 10 && b != 13 && b != 11 && b != 12 {
-                    break;
-                }
-                j = j +% 1;
-            }
-            if j < n {
-                let b = byte(in src, j);
-                if b == 123 {
-                    return true;
-                }
-                if b == 47 && (j +% 1) < n {
-                    let c = byte(in src, j +% 1);
-                    if c == 47 || c == 42 {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
 }
 
 // `surface::contains_test_block`: a `test` name token followed, past
@@ -3709,7 +3682,7 @@ fn once_tokens(
     let ntok = t.kind.len();
     // Ordinary modules use the compiler parser. Its batch mode skips the
     // contents of test blocks, so parse those in surface mode as well.
-    let test_block = may_have_test_block(in src) && contains_test_block(in src, in t);
+    let test_block = contains_test_block(in src, in t);
     let mut core_error = NONE;
     if !test_block {
         // `parse_with_limits(HARD_SOURCE_BYTES, HARD_TOKENS)`: the default
@@ -3771,15 +3744,19 @@ fn once_tokens(
 
 // Work units the macro-profile parser may spend per token besides its
 // quadratic envelope (`STAGE_UNITS_PER_TOKEN`), and its token ceiling
-// (`MACRO_MAX_TOKENS`).
+// (`MACRO_MAX_TOKENS`, `source_macro::Limits::HARD.max_tokens`).
 const STAGE_UNITS_PER_TOKEN: u64 = 6144;
-const MACRO_MAX_TOKENS: u64 = 8192;
+const MACRO_MAX_TOKENS: u64 = 65536;
+// The most work the macro-profile parser may spend (`source_macro::Limits::
+// HARD.max_work`).
+const MACRO_HARD_WORK: u64 = 134217728;
+const MACRO_STAGE_CHARGES: u64 = 2;
 
 // `allowance`: the work the macro-profile parser may spend.
 fn allowance(len: u64, ntok: u64) -> u64 eff [Fail[FmtFail]] {
     let square = cmul(cmul(ntok, ntok), 4);
     let n = cadd(cadd(cadd(square, cmul(ntok, STAGE_UNITS_PER_TOKEN)), cmul(len, 16)), 65536);
-    min64(n, 16777216)
+    min64(n, MACRO_HARD_WORK)
 }
 
 // `a * b`, or `WorkLimit` (`checked_mul` in `allowance`).
@@ -3793,7 +3770,16 @@ fn cmul(a: u64, b: u64) -> u64 eff [Fail[FmtFail]] {
 
 // `profile_limits`.
 fn profile_limits(len: u64, ntok: u64, in lim: Limits) -> MacroLimits eff [Fail[FmtFail]] {
+    // Every budget but the source bytes, tokens, depth and work is the
+    // profile's ceiling: the default budgets (1 MiB of metadata, 32 macros,
+    // 128 functions, 256 invocations) refused sources of a few hundred tokens.
+    let hard = macro_limits_hard();
     let mut ml = macro_limits_default();
+    ml.max_metadata_bytes = hard.max_metadata_bytes;
+    ml.max_macros = hard.max_macros;
+    ml.max_functions = hard.max_functions;
+    ml.max_invocations = hard.max_invocations;
+    ml.max_parameters = hard.max_parameters;
     ml.max_source_bytes = min64(lim.max_input_bytes, 1048576);
     ml.max_tokens = min64(lim.max_tokens, MACRO_MAX_TOKENS);
     ml.max_depth = min64(lim.max_depth, 24);
@@ -3840,7 +3826,9 @@ fn macro_syntax(
     inout w: Work
 ) -> Pass eff [Fail[FmtFail]] {
     let ntok = t.kind.len();
-    let ml = profile_limits(src.len(), ntok, in lim);
+    let mut ml = profile_limits(src.len(), ntok, in lim);
+    // The stage's work is charged twice, here and for the recovery parse.
+    ml.max_work = min64(ml.max_work, (w.max -% w.used) / MACRO_STAGE_CHARGES);
     charge_profile(ntok, in ml, inout w);
     let stage = ml.max_work;
     let ms = macro_parse(in src, ml);
@@ -3898,6 +3886,7 @@ fn macro_tokens_in_groups(in src: Slice[u8], in p: P) -> bool {
     let mut open = ChunkSeq::new[u64]();
     let mut groups: u64 = 0;
     let mut previous: u8 = K_EOF;
+    let mut previous_end: u64 = 0;
     for i in 0..p.ev.len() {
         let e = u32_at(in p.ev.as_slice(), i);
         if e == EV_FINISH {
@@ -3924,11 +3913,12 @@ fn macro_tokens_in_groups(in src: Slice[u8], in p: P) -> bool {
             let opaque = (parent != NODE_EXPR
                 && opaque_word(in src, tok_start(in p.t, e), tok_end(in p.t, e))
                 && next_significant(in p.t, e) == K_L_BRACE)
-                || (k == K_BANG && (previous == K_UPPER || previous == K_LOWER));
+                || (k == K_BANG && macro_bang(previous, previous_end, tok_start(in p.t, e)));
             if opaque && groups == 0 {
                 return false;
             }
             previous = k;
+            previous_end = tok_end(in p.t, e);
         }
     }
     true
@@ -3958,7 +3948,7 @@ fn once_macro(
     inout w: Work
 ) -> Pass eff [Fail[FmtFail]] {
     let ntok = t.kind.len();
-    let test_block = may_have_test_block(in src) && contains_test_block(in src, in t);
+    let test_block = contains_test_block(in src, in t);
     charge(inout w, ntok *% PARSE_UNITS_PER_TOKEN);
     let mut ml = profile_limits(src.len(), ntok, in lim);
     ml.max_work = min64(ml.max_work, w.max -% w.used);
@@ -4955,10 +4945,13 @@ fn hex_digit(n: u64) -> u8 {
 // ---------------------------------------------------------------- recovery
 
 // `recovery::format_recovery_source` (crates/vesper-fmt/src/recovery.rs):
-// format only the syntax-complete top-level functions of a damaged buffer
-// and copy every other byte. The editor syntax is @vesper/front's
-// `recover` (`parse_recovery`); each eligible function is formatted alone
-// by `format_work`, charging the same shared work.
+// format only the syntax-complete top-level declarations of a damaged
+// buffer (functions, types, traits, impls, models, effects, `use` items and
+// `test` blocks; the Rust original took functions only) and copy every
+// other byte. The editor syntax is @vesper/front's `recover`
+// (`parse_recovery`); each eligible declaration is formatted alone by
+// `format_work`, charging the same shared work. The methods of a damaged
+// `impl` are not formatted: the declaration is not complete.
 //
 // `parse_complete_items` is not run again: `recover` parsed every complete
 // declaration alone with the same parser and limits, so the reparse of the
@@ -4967,8 +4960,14 @@ fn hex_digit(n: u64) -> u8 {
 // Each parser call's prepaid allowance (`PARSER_WORK`), and the token and
 // declaration ceilings of `parser_limits`.
 const PARSER_WORK: u64 = 8388608;
-const RECOVERY_MAX_TOKENS: u64 = 8192;
-const RECOVERY_MAX_DECLS: u64 = 256;
+// What the recovery parser itself may spend: `RECOVERY_WORK_PER_TOKEN` a
+// token, from `PARSER_WORK` up to `recovery::Limits::HARD`'s work ceiling.
+// The shared work is still charged `PARSER_WORK` per parser call.
+const RECOVERY_WORK_PER_TOKEN: u64 = 2048;
+const RECOVERY_HARD_WORK: u64 = 134217728;
+// (`recovery::Limits::HARD`: 65,536 tokens and 4,096 declarations).
+const RECOVERY_MAX_TOKENS: u64 = 65536;
+const RECOVERY_MAX_DECLS: u64 = 4096;
 // `syntax::Limits::HARD.parse.max_source_bytes`.
 const RECOVERY_HARD_SOURCE: u64 = 1048576;
 // `size_of::<usize>()` and `size_of::<RecoveryEdit>()`.
@@ -5048,6 +5047,7 @@ fn recovery_lex(in src: Slice[u8], in lim: Limits, inout w: Work) -> Tokens eff 
 // `recovery::snapshot`: `parse_recovery` with `parser_limits`.
 fn recovery_snapshot(
     in src: Slice[u8],
+    ntok: u64,
     in lim: Limits,
     inout w: Work
 ) -> Recovered eff [Fail[FmtFail]] {
@@ -5065,7 +5065,13 @@ fn recovery_snapshot(
     rl.try_set(3, min64(lim.max_depth, 24));
     rl.try_set(4, 256);
     rl.try_set(5, min64(lim.max_doc_nodes, RECOVERY_MAX_DECLS));
-    rl.try_set(6, PARSER_WORK);
+    rl.try_set(
+        6,
+        min64(
+            RECOVERY_HARD_WORK,
+            max64(PARSER_WORK, saturating_mul_u64(ntok, RECOVERY_WORK_PER_TOKEN))
+        )
+    );
     rl.try_set(7, 256);
     let r = recover(in src, in rl);
     if r.code != 0 {
@@ -5202,9 +5208,13 @@ fn recovery_once(
     for j in 0..ndecl {
         charge(inout w, 1);
         let at = j *% DECL_WORDS;
-        if word(in r.decls.as_slice(), at +% D_KIND) == DECL_FUNCTION
-            && word(in r.decls.as_slice(), at +% D_STATUS) == DECL_COMPLETE
-            && word(in r.decls.as_slice(), at +% D_BODY_START) != U64_MAX
+        // Every complete top-level declaration is formatted alone: a
+        // function (with a body), a type, trait, impl, model, effect, `use`
+        // or `test` block. Recovery leaves damaged and opaque ones as they
+        // are.
+        if word(in r.decls.as_slice(), at +% D_STATUS) == DECL_COMPLETE
+            && (word(in r.decls.as_slice(), at +% D_KIND) != DECL_FUNCTION
+                || word(in r.decls.as_slice(), at +% D_BODY_START) != U64_MAX)
             && holds(in top, word(in r.decls.as_slice(), at +% D_START))
         {
             picked.push(j);
@@ -5387,7 +5397,7 @@ fn recovery_run(
     inout w: Work
 ) -> RecoveryFormat eff [Fail[FmtFail]] {
     let before_tokens = recovery_lex(in src, in lim, inout w);
-    let before = recovery_snapshot(in src, in lim, inout w);
+    let before = recovery_snapshot(in src, before_tokens.kind.len(), in lim, inout w);
     let first = recovery_once(in src, in before, in before_tokens, in lim, inout w);
     let output = first.output;
     let changed = recovery_check(
@@ -5422,7 +5432,7 @@ fn recovery_check(
     let mut after_lim = lim;
     after_lim.max_input_bytes = lim.max_output_bytes;
     let after_tokens = recovery_lex(in r#out, in after_lim, inout w);
-    let after = recovery_snapshot(in r#out, in after_lim, inout w);
+    let after = recovery_snapshot(in r#out, after_tokens.kind.len(), in after_lim, inout w);
     charge(inout w, cadd(before_tokens.kind.len(), after_tokens.kind.len()));
     charge(inout w, cadd(src.len(), r#out.len()));
     // The same tokens apart from whitespace, spelled the same.
@@ -5585,6 +5595,90 @@ test {
         } with {
             return ok => ok,
             raise(_e, _) => false,
+        }
+    }
+
+    // `source` formatted with the test limits, exactly `expected`.
+    fn formats_to(in source: Str, in expected: Str) -> bool {
+        handle Fail[FmtFail] in {
+            let a = format(
+                in source,
+                TEST_MAX_BYTES,
+                TEST_MAX_BYTES,
+                TEST_MAX_TOKENS,
+                TEST_MAX_NODES,
+                TEST_MAX_DEPTH,
+                TEST_MAX_WORK
+            );
+            let want = expected.as_bytes();
+            same_text(in a.as_slice(), 0, a.len(), in want, 0, want.len())
+        } with {
+            return ok => ok,
+            raise(_e, _) => false,
+        }
+    }
+
+    // A spaced `!` after a contextual word is a unary operator, not a macro
+    // call's bang.
+    fn test_unary_bang_after_clause_word() -> bool {
+        formats_to(
+            in "fn f(x:bool)->bool ensures !x {x}",
+            in "fn f(x: bool) -> bool ensures !x {\n    x\n}\n"
+        )
+    }
+
+    const RECOVERY_BROKEN_TAIL: Str = "\nfn broken( {\n";
+    const RECOVERY_MANY_FUNCTIONS: u64 = 700;
+
+    // Recovery formats the complete declarations around a damaged one,
+    // whatever their kind.
+    fn test_recovery_formats_complete_types() -> bool {
+        let r = format_recovery(
+            in "struct S{x:u64}\nenum E{A,B(u64)}\nfn bad(){x.}",
+            TEST_MAX_BYTES,
+            TEST_MAX_BYTES,
+            TEST_MAX_TOKENS,
+            TEST_MAX_NODES,
+            TEST_MAX_DEPTH,
+            TEST_MAX_WORK
+        );
+        let output = recovery_output(in r);
+        let want = "struct S {\n    x: u64\n}\nenum E {\n    A,\n    B(u64)\n}\nfn bad(){x.}"
+            .as_bytes();
+        recovery_ok(in r)
+            && recovery_formatted(in r) == 2
+            && same_text(in output.as_slice(), 0, output.len(), in want, 0, want.len())
+    }
+
+    // The recovery token and declaration ceilings are the recovery parser's
+    // own, so a source of many functions with one damaged tail still
+    // recovers.
+    fn test_recovery_beyond_old_token_cap() -> bool {
+        let mut text = ChunkSeq::new[u8]();
+        let function = "fn g(a:u64)->u64{a}\n".as_bytes();
+        for _ in 0..RECOVERY_MANY_FUNCTIONS {
+            for i in 0..function.len() {
+                text.push(byte(in function, i));
+            }
+        }
+        let tail = RECOVERY_BROKEN_TAIL.as_bytes();
+        for i in 0..tail.len() {
+            text.push(byte(in tail, i));
+        }
+        match String::from_utf8(in text.as_slice()) {
+            Option::Some(source) => {
+                let r = format_recovery(
+                    in source.as_str(),
+                    TEST_MAX_BYTES * 16,
+                    TEST_MAX_BYTES * 16,
+                    TEST_MAX_TOKENS * 64,
+                    TEST_MAX_NODES,
+                    TEST_MAX_DEPTH,
+                    TEST_MAX_WORK * 64
+                );
+                recovery_ok(in r) && recovery_formatted(in r) == RECOVERY_MANY_FUNCTIONS
+            },
+            Option::None => false,
         }
     }
 
