@@ -32,11 +32,14 @@ mod native_utf8_owned;
 mod readonly_object;
 mod support;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::sync::{Mutex, PoisonError};
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use support::*;
 
 // The Wasm heaps for these bootstraps would exceed the runner budget together.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 static BOOTSTRAP: Mutex<()> = Mutex::new(());
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
