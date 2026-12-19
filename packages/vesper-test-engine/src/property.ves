@@ -24,7 +24,15 @@ use @vesper/run::{
 use @vesper/run-input::{checked_ir_bytes, entry_code_bytes};
 use @vesper/run-input::bindings::empty_bindings;
 use @vesper/test-runner::util::push_decimal;
-use super::tests::{PIN_ARG_WORDS, PIN_BOOL, PIN_INT};
+use super::tests::{
+    PIN_ARG_WORDS,
+    PIN_BOOL,
+    PIN_HIGH_WORD,
+    PIN_INT,
+    PIN_KIND_WORD,
+    PIN_LOW_WORD,
+    PIN_SIGN_WORD,
+};
 use super::verdicts::{
     VERDICT_PROPERTY,
     VerdictCache,
@@ -446,6 +454,15 @@ fn shrink_tape(
         let sign = if zigzag { orig & 1 } else { 0 };
         let mut lo: u64 = 0;
         let mut hi: u64 = if zigzag { orig >> 1 } else { orig };
+        // The search takes `lo` as passing. For a negative word that is -1,
+        // which the zero attempt above did not test.
+        if sign == 1 && hi > 0 {
+            let _ = cand.try_set(i, 1);
+            runs = runs +% 1;
+            if tape_fails(in bytes, in entry, in carriers, in cand.as_slice(), inout best_msg) {
+                hi = 0;
+            }
+        }
         loop {
             if (hi -% lo) <= 1 || runs >= DEFAULT_SHRINK_MAX_RUNS {
                 break;
@@ -523,10 +540,11 @@ fn pin_tape(in carriers: Slice[Carrier], in pins: Slice[u8], pin: u64) -> Option
     let first = WORD_BYTES *% (1 +% (pin *% carriers.len() *% PIN_ARG_WORDS));
     for k in 0..carriers.len() {
         let at = first +% (k *% PIN_ARG_WORDS *% WORD_BYTES);
-        let kind = pins.try_read_u64_le(at).unwrap_or(PIN_ARG_WORDS);
-        let sign = pins.try_read_u64_le(at +% WORD_BYTES).unwrap_or(0);
-        let high = pins.try_read_u64_le(at +% (2 *% WORD_BYTES)).unwrap_or(0);
-        let low = pins.try_read_u64_le(at +% (3 *% WORD_BYTES)).unwrap_or(0);
+        let kind = pins.try_read_u64_le(at +% (PIN_KIND_WORD *% WORD_BYTES))
+            .unwrap_or(PIN_ARG_WORDS);
+        let sign = pins.try_read_u64_le(at +% (PIN_SIGN_WORD *% WORD_BYTES)).unwrap_or(0);
+        let high = pins.try_read_u64_le(at +% (PIN_HIGH_WORD *% WORD_BYTES)).unwrap_or(0);
+        let low = pins.try_read_u64_le(at +% (PIN_LOW_WORD *% WORD_BYTES)).unwrap_or(0);
         let c = carriers.try_get(k).unwrap_or(Carrier::PropBool);
         if is_bool_carrier(c) {
             if kind != PIN_BOOL {
@@ -594,6 +612,13 @@ pub fn run_property(
         }
         match eval_case(in bytes.as_slice(), in entry, in drawn.vals.as_slice()) {
             EvalCase::CaseDeclined => return PropertyResult::PropertyDeclined,
+            EvalCase::CaseFuel => {
+                let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                push_str(inout message, in "pinned case=(");
+                format_args_tuple(inout message, in carriers.as_slice(), in drawn.raw.as_slice());
+                push_str(inout message, in ") exhausted the fuel limit");
+                return PropertyResult::PropertyDone(false, message, false, ChunkSeq::new[u8]());
+            },
             EvalCase::CaseFail(failure) => {
                 let mut message = failure;
                 push_str(inout message, in "; pinned case=(");

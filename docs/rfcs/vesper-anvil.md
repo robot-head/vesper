@@ -67,7 +67,7 @@ A passing property or `expect_error` test is kept under
 `$HOME/.vesper/test-verdicts` (`$USERPROFILE` on Windows), one file per key
 holding the verdict's message. The next run with the same key reports engine
 `cache` and `"cached": true`. `--no-cache` bypasses the cache, and so does a
-non-empty `VESPER_NO_TEST_CACHE`. The key is a BLAKE3 digest over:
+non-empty `VESPER_NO_TEST_CACHE`. The key of a property test is a BLAKE3 digest over:
 
 - the test's kind, entry, case count, fuel and `@test_case` pins;
 - the code the entry reaches by direct calls, with every name and type
@@ -80,8 +80,10 @@ non-empty `VESPER_NO_TEST_CACHE`. The key is a BLAKE3 digest over:
 - a digest of the source's declarations (`source_digest` of
   `@vesper/test-runner`): the tokens of every top-level item that holds no
   code, so a changed type, struct field, effect or trait signature changes the
-  key whether or not the entry uses it. For an `expect_error` test the digest
-  covers the whole source.
+  key whether or not the entry uses it.
+
+An `expect_error` test is keyed on its kind, entry, expectation and the exact
+source text, because the spans an expectation names are matched byte for byte.
 
 An expectation the checker answers but does not meet is a failing test (engine
 `checker`); only a checker that gives no answer declines.
