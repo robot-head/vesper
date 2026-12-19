@@ -9,6 +9,7 @@ list it, and no Bazel target, CI job, Aspect task or flip gate builds or runs it
 | --- | --- | --- |
 | `vault-verifier` | the constant-time SSA taint verifier | `packages/vesper-backend-checks/src/consttime.ves` |
 | `kinetic-detfloat` | the DetFloat auditor | `packages/vesper-backend-checks/src/detfloat.ves` |
+| `cranelift-sys` | the C-ABI shim over Cranelift 0.125 (builders, object modules, CLIF pass words, host JIT) the other oracles build on | `packages/vesper-cranelift-native` |
 | `native-machine` | Cranelift function to encoder-request words | `packages/vesper-cranelift-native` |
 | `native-encoder` | the x86-64, AArch64, ELF, Mach-O and COFF encoders (machine code, objects, unwind tables) | `packages/vesper-native-backend` |
 | `fiber-codegen` | the machine-code fiber prototype (`crates/vesper-native-encoder-tests`, `fiber` module): CLIF entries run through the JIT and emitted as objects, 1,080 paired cases, register and frame-pointer checks | `packages/vesper-native-backend` |
