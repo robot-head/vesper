@@ -504,6 +504,51 @@ fn port_refuses_at_the_rust_nesting_limit() {
     assert_eq!(tally.differences, 0);
 }
 
+/// Unknown members wrapping a value in many containers, at the top, in a
+/// slot, and below a stack of products: serde_json skips them without its
+/// typed nesting limit, so the Vesper skipper must not apply the limit either.
+#[test]
+fn port_skips_deep_unknown_members_like_serde() {
+    let mut diffs = 0;
+    let mut accepted = 0;
+    for wrap in [("[", "]"), ("{\"k\":", "}")] {
+        for levels in (0..300).chain([1000, 5000]) {
+            let deep = format!("{}null{}", wrap.0.repeat(levels), wrap.1.repeat(levels));
+            for products in [0usize, 1, 20, 60, 100, 126] {
+                let mut shape = String::from("\"Unit\"");
+                for _ in 0..products {
+                    shape = format!(
+                        "{{\"Product\":[{{\"name\":\"n\",\"offset\":0,\"shape\":{shape}}}]}}"
+                    );
+                }
+                for text in [
+                    format!("{{\"failures\":[],\"x\":{deep}}}"),
+                    format!(
+                        "{{\"result\":{{\"name\":\"r\",\"offset\":0,\"shape\":{shape},\"x\":{deep}}},\"failures\":[]}}"
+                    ),
+                    format!(
+                        "{{\"result\":{{\"name\":\"r\",\"offset\":0,\"shape\":{{\"Integer\":{{\"signed\":true,\"bits\":8,\"x\":{deep}}}}}}},\"failures\":[]}}"
+                    ),
+                ] {
+                    let rust = reference::parse(text.as_bytes()).is_ok();
+                    let port = Outputs::parse(text.as_bytes()).is_ok();
+                    accepted += usize::from(rust);
+                    if rust != port {
+                        diffs += 1;
+                        if diffs < 6 {
+                            eprintln!(
+                                "diff levels={levels} products={products} rust={rust} port={port}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("deep unknown members: differences={diffs} accepted={accepted}");
+    assert_eq!(diffs, 0);
+}
+
 /// Forms serde_json reads that the compiler never writes: a struct as a
 /// sequence, a unit variant as `{"Bool":null}`. The random renderings mix
 /// them in; these name the plain cases.

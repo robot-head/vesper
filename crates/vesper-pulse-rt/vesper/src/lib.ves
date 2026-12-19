@@ -10,7 +10,7 @@
 //!        | {"Product":[Slot,..]} | {"Enum":[[name,[Slot,..]],..]}`.
 //! The decoder follows the Rust build's serde_json reading (any key order,
 //! unknown keys ignored, duplicate known keys refused, the same escapes, the
-//! same 128-level nesting limit, UTF-8 checked where a string is read, not in
+//! same 128-level nesting limit, none inside an ignored member, UTF-8 checked where a string is read, not in
 //! a member it ignores). It also reads the two forms no producer emits: a
 //! struct written as an array of its fields, and a unit variant written as
 //! `{"Bool":null}`.
@@ -562,66 +562,85 @@ fn read_bool(in input: Slice[u8], inout c: Cursor) -> bool eff [Fail[Refusal]] {
     }
 }
 
-// Skip any JSON value (an unknown field's), checking its syntax.
+// The key of the member an ignored object steps to, and its colon. Like the
+// strings of an ignored value, the key is not UTF-8 checked.
+fn skip_key(in input: Slice[u8], inout c: Cursor) -> Unit eff [Fail[Refusal]] {
+    if peek(in input, inout c) != ASCII_QUOTE {
+        refuse(Reason::Key);
+    }
+    let mut scratch = ChunkSeq::new[u8]();
+    read_string(in input, inout c, inout scratch, false);
+    expect(in input, inout c, ASCII_COLON);
+}
+
+// Skip any JSON value (an unknown field's), checking its syntax. serde_json
+// skips an ignored value with no nesting limit, so this keeps its own stack of
+// the open containers and never recurses.
 fn skip_value(in input: Slice[u8], inout c: Cursor) -> Unit eff [Fail[Refusal]] {
-    let b = peek(in input, inout c);
-    if b == ASCII_QUOTE {
-        let mut scratch = ChunkSeq::new[u8]();
-        read_string(in input, inout c, inout scratch, false);
-    } else if b == ASCII_LBRACE {
-        enter(inout c);
-        c.at = c.at +% 1;
-        if peek(in input, inout c) == ASCII_RBRACE {
+    let mut open = ChunkSeq::new[u8]();
+    loop {
+        // One value starts here: a container opens, or a scalar is read whole.
+        let b = peek(in input, inout c);
+        let mut opened = false;
+        if b == ASCII_QUOTE {
+            let mut scratch = ChunkSeq::new[u8]();
+            read_string(in input, inout c, inout scratch, false);
+        } else if b == ASCII_LBRACE {
             c.at = c.at +% 1;
+            if peek(in input, inout c) == ASCII_RBRACE {
+                c.at = c.at +% 1;
+            } else {
+                open.push(ASCII_LBRACE);
+                skip_key(in input, inout c);
+                opened = true;
+            }
+        } else if b == ASCII_LBRACKET {
+            c.at = c.at +% 1;
+            if peek(in input, inout c) == ASCII_RBRACKET {
+                c.at = c.at +% 1;
+            } else {
+                open.push(ASCII_LBRACKET);
+                opened = true;
+            }
+        } else if b == ASCII_LOWER_T {
+            literal(in input, inout c, in LITERAL_TRUE);
+        } else if b == ASCII_LOWER_F {
+            literal(in input, inout c, in LITERAL_FALSE);
+        } else if b == ASCII_LOWER_N {
+            literal(in input, inout c, in LITERAL_NULL);
+        } else if b == ASCII_MINUS || (b >= ASCII_ZERO && b <= ASCII_NINE) {
+            skip_number(in input, inout c);
         } else {
+            refuse(Reason::Syntax);
+        }
+        if !opened {
+            // A value ended: close containers until one has another member.
             loop {
-                let mut key = ChunkSeq::new[u8]();
-                if peek(in input, inout c) != ASCII_QUOTE {
-                    refuse(Reason::Key);
-                }
-                read_string(in input, inout c, inout key, false);
-                expect(in input, inout c, ASCII_COLON);
-                skip_value(in input, inout c);
+                let top = match open.try_get(open.len() -% 1) {
+                    Option::Some(t) => t,
+                    Option::None => {
+                        return;
+                    }
+                };
                 let sep = peek(in input, inout c);
                 c.at = c.at +% 1;
-                if sep == ASCII_RBRACE {
+                let closer = if top == ASCII_LBRACE {
+                    ASCII_RBRACE
+                } else {
+                    ASCII_RBRACKET
+                };
+                if sep == closer {
+                    let _ = open.pop();
+                } else if sep == ASCII_COMMA {
+                    if top == ASCII_LBRACE {
+                        skip_key(in input, inout c);
+                    }
                     break;
-                }
-                if sep != ASCII_COMMA {
+                } else {
                     refuse(Reason::Syntax);
                 }
             }
         }
-        leave(inout c);
-    } else if b == ASCII_LBRACKET {
-        enter(inout c);
-        c.at = c.at +% 1;
-        if peek(in input, inout c) == ASCII_RBRACKET {
-            c.at = c.at +% 1;
-        } else {
-            loop {
-                skip_value(in input, inout c);
-                let sep = peek(in input, inout c);
-                c.at = c.at +% 1;
-                if sep == ASCII_RBRACKET {
-                    break;
-                }
-                if sep != ASCII_COMMA {
-                    refuse(Reason::Syntax);
-                }
-            }
-        }
-        leave(inout c);
-    } else if b == ASCII_LOWER_T {
-        literal(in input, inout c, in LITERAL_TRUE);
-    } else if b == ASCII_LOWER_F {
-        literal(in input, inout c, in LITERAL_FALSE);
-    } else if b == ASCII_LOWER_N {
-        literal(in input, inout c, in LITERAL_NULL);
-    } else if b == ASCII_MINUS || (b >= ASCII_ZERO && b <= ASCII_NINE) {
-        skip_number(in input, inout c);
-    } else {
-        refuse(Reason::Syntax);
     }
 }
 
