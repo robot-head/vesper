@@ -153,8 +153,12 @@ fn open(input: &Input, serial: u64) -> Option<File> {
         Input::Null => File::open("/dev/null").ok(),
         Input::Pipe(bytes) => {
             let (reader, mut writer) = io::pipe().ok()?;
-            writer.write_all(bytes).ok()?;
-            drop(writer);
+            // The pipe may hold less than a case's input, and a run may stop
+            // reading early (the write then fails with a broken pipe).
+            let bytes = bytes.clone();
+            std::thread::spawn(move || {
+                let _ = writer.write_all(&bytes);
+            });
             Some(File::from(std::os::fd::OwnedFd::from(reader)))
         }
         Input::Regular(bytes) => {
@@ -440,4 +444,53 @@ fn abba_session_run() {
             analysis.decision
         );
     }
+}
+
+/// An inherited nonblocking stdin with nothing to read yet: both runners wait
+/// for the producer instead of failing the read.
+#[test]
+fn port_waits_for_a_nonblocking_input_like_the_rust_runner() {
+    const WORDS: &[u8] = b"hello pulse";
+    const PRODUCER_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+    let script = Script {
+        ops: vec![
+            Op::Read { len: 5, dest: 0 },
+            Op::Read { len: 64, dest: 5 },
+            Op::Read { len: 64, dest: 0 },
+        ],
+        status: exit::COMPLETE,
+        result: 1,
+    };
+    let mut seen = Vec::new();
+    for run in [reference as Runner, port as Runner] {
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+        ours.set_nonblocking(true).expect("nonblocking");
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(PRODUCER_DELAY);
+            theirs.write_all(WORDS).expect("write");
+            // Closing the socket ends the input.
+        });
+        SCRIPT.with(|s| *s.borrow_mut() = Some(script.clone()));
+        LOG.with(|log| log.borrow_mut().clear());
+        let mut line = Vec::new();
+        // SAFETY: `scripted` follows the fiber ABI.
+        let ending = unsafe {
+            run(
+                scripted,
+                MAX_FRAME_BYTES as u32,
+                1,
+                None,
+                Some(File::from(std::os::fd::OwnedFd::from(ours))),
+                &mut line,
+            )
+        };
+        producer.join().expect("producer");
+        seen.push((
+            ending.map_err(without_fiber_id),
+            LOG.with(|l| l.borrow().clone()),
+        ));
+    }
+    assert_eq!(seen[0], seen[1]);
+    // The first read waited and got the producer's bytes.
+    assert_eq!(seen[1].1.first().map(|r| r.1), Some(5));
 }

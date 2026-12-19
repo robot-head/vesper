@@ -252,9 +252,64 @@ pub unsafe extern "C" fn pulse_rt_session_read(
         match read {
             Ok(n) => return n as i64,
             Err(e) if e.raw_os_error() == Some(EINTR) => {}
+            // An inherited nonblocking descriptor has nothing yet: wait for
+            // it as the readiness drivers did, then read again.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && wait_readable(file) => {}
             Err(e) => return -e.raw_os_error().map_or(EIO as i64, i64::from),
         }
     }
+}
+
+/// `struct pollfd` and the `poll(2)` flag the wait needs.
+#[cfg(unix)]
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+#[cfg(unix)]
+const POLLIN: i16 = 1;
+#[cfg(unix)]
+const POLL_FOREVER: i32 = -1;
+
+#[cfg(all(unix, target_vendor = "apple"))]
+type PollCount = std::ffi::c_uint;
+#[cfg(all(unix, not(target_vendor = "apple")))]
+type PollCount = std::ffi::c_ulong;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn poll(fds: *mut PollFd, count: PollCount, timeout: i32) -> i32;
+}
+
+/// Block until `file` is readable (or hung up or in error, which the next read
+/// reports). Returns false when waiting is not possible.
+#[cfg(unix)]
+fn wait_readable(file: &File) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut fds = PollFd {
+        fd: file.as_raw_fd(),
+        events: POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `fds` is one live `pollfd`.
+        let ready = unsafe { poll(&raw mut fds, 1, POLL_FOREVER) };
+        if ready >= 0 {
+            return true;
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(EINTR) {
+            return false;
+        }
+    }
+}
+
+/// A Windows pipe read blocks; it never reports `WouldBlock`.
+#[cfg(not(unix))]
+fn wait_readable(_: &File) -> bool {
+    false
 }
 
 #[cfg(unix)]
