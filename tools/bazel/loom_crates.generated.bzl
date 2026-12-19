@@ -960,6 +960,12 @@ LOOM_CRATES = {
             deps = ["//crates/vesper-pulse/vesper:package"],
         ),
     ],
+    "crates/vesper-pulse-rt": [
+        struct(
+            name = "port_package",
+            directory = "vesper",
+        ),
+    ],
     "crates/vesper-quarry": [
         struct(
             name = "port_package",
