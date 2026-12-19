@@ -1,15 +1,37 @@
-use @vesper/ast::{Ast, EX_FIELD, expr_at, list_at, list_len, none, ExprNode, FnNode, type_name};
-use @vesper/check-data::types::{TyPass};
-use self::gate_diagnostic::{GateReason};
-use self::unknown_types::{fn_node};
-use self::modal_projection::{place};
-use self::modal_flow::{visit};
-use self::modes_4axis::{bound};
-use self::modal_state::{Value, Flow, fail, plain, find_local};
+use @vesper/ast::{
+    Ast,
+    EX_FIELD,
+    EX_NAME,
+    ExprNode,
+    FnNode,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+    type_name,
+};
+use @vesper/check-data::types::TyPass;
+use @vesper/check-data::util::n32;
+use self::gate_diagnostic::GateReason;
+use self::index_binders::{generic_name, index_type};
+use self::index_terms::valid_index;
+use self::modal_flow::visit;
+use self::modal_graph::facts;
+use self::modal_patterns::field_type;
+use self::modal_projection::place;
+use self::modal_state::{Flow, Value, fail, find_local, plain};
 use self::modal_types::{abstract_bits, conflict};
-use self::modal_graph::{facts};
-use self::index_binders::{index_type, generic_name};
-use self::index_terms::{valid_index};
+use self::modes_4axis::{bound, symbol};
+use self::unknown_types::fn_node;
+
+pub fn function_named(in a: Ast, name: u32) -> u32 {
+    for i in 0..a.fns.len() {
+        if fn_node(in a, n32(i)).name == name {
+            return n32(i);
+        }
+    }
+    none()
+}
 
 fn method(in a: Ast, owner: u32, name: u32) -> u32 {
     for i in 0..a.impls.len() {
@@ -28,13 +50,47 @@ fn method(in a: Ast, owner: u32, name: u32) -> u32 {
     none()
 }
 
+const SELF_NAME: Str = "self";
+
+// The type named by the `impl` that declares function `id`: an untyped
+// `self` receiver is an instance of it.
+fn impl_owner(in a: Ast, id: u32) -> u32 {
+    for i in 0..a.impls.len() {
+        if let Option::Some(item) = a.impls.at(i) {
+            for j in 0..list_len(in a, item.methods) {
+                if list_at(in a, item.methods, j) == id {
+                    return type_name(in a, item.ty);
+                }
+            }
+        }
+    }
+    none()
+}
+
+// The type of a receiver rooted at an untyped `self`, following its fields.
+fn self_owner(in a: Ast, owner: u32, x: ExprNode) -> u32 {
+    if x.kind == EX_NAME && x.a == symbol(in a, SELF_NAME) {
+        return impl_owner(in a, owner);
+    }
+    if x.kind == EX_FIELD {
+        let base = self_owner(in a, owner, expr_at(in a, x.a));
+        if base != none() {
+            let ty = field_type(in a, base, x.b);
+            if ty != none() {
+                return type_name(in a, ty);
+            }
+        }
+    }
+    none()
+}
+
 pub fn resolve(
     in a: Ast,
     in g: ChunkSeq[u64],
     inout s: Flow,
     e: ExprNode,
     ghost: bool,
-    seal: bool
+    seal: bool,
 ) -> (u32, u64, Value) {
     let target = expr_at(in a, e.a);
     let mut id = none();
@@ -43,7 +99,12 @@ pub fn resolve(
     if target.kind == EX_FIELD {
         let x = expr_at(in a, target.a);
         if let Option::Some(value) = place(in a, in g, in s, x) {
-            id = method(in a, value.name, target.b);
+            let owner = if value.name == none() {
+                self_owner(in a, s.owner, x)
+            } else {
+                value.name
+            };
+            id = method(in a, owner, target.b);
             if id != none() {
                 receiver = 1;
             }
@@ -77,7 +138,7 @@ pub fn check_arguments(in a: Ast, in g: ChunkSeq[u64], inout s: Flow, e: ExprNod
         } else if i < list_len(in a, e.b)
             && conflict(
                 facts(in a, in g, t) | abstract_bits(in a, caller, t),
-                bound(in a, f.name, param)
+                bound(in a, f.name, param),
             )
         {
             fail(inout s, GateReason::ModeMismatch, e);

@@ -1,31 +1,59 @@
+use @vesper-std/arena::idx_from_raw;
 use @vesper/ast::{
-    Ast, EX_BLOCK, EX_CALL, EX_UNARY, EX_BINARY, MODE_SPEC_TYPE_NAME, GHOST_EXPR_OPERATOR, expr_at,
-    list_at, list_len, none, ArgNode, ExprNode, TypeNode, GHOST_ARG_OPERATOR, GHOST_DECL_NAME,
-    GHOST_INDEX_BOUND_NAME, GHOST_LET_OPERATOR, ast_clone_in_heap, TYPE_FUNCTION
+    ArgNode,
+    Ast,
+    EX_BINARY,
+    EX_BLOCK,
+    EX_CALL,
+    EX_UNARY,
+    ExprNode,
+    GHOST_ARG_OPERATOR,
+    GHOST_DECL_NAME,
+    GHOST_EXPR_OPERATOR,
+    GHOST_INDEX_BOUND_NAME,
+    GHOST_LET_OPERATOR,
+    MODE_SPEC_TYPE_NAME,
+    StmtNode,
+    TYPE_FUNCTION,
+    TypeNode,
+    ast_clone_in_heap,
+    expr_at,
+    list_at,
+    list_len,
+    none,
 };
-use self::unknown_types::{param_node, stmt_node};
+use @vesper/ast::merge::reachable_module;
+use @vesper/check-collect::name_text;
 use @vesper/check-data::util::{n32, u32_at};
-use @vesper/check-collect::{name_text};
-use @vesper/ast::merge::{reachable_module};
-use @vesper-std/arena::{idx_from_raw};
-use self::pact_ast::{list_new};
-use self::modal_flow::{EX_CLOSURE};
-use self::modal_fields::{project_field_modes};
-use self::modes_4axis::{ERASED, symbol, has_indices, needs_capsule, annotation};
-use self::ghost_indices::{project_indices};
 use self::capsule::{capsule_prelude, representation, transfer};
-use self::ghost_items::{kept_fields, erase_items};
-use self::ghost_transfer::{runtime_slot};
+use self::ghost_indices::project_indices;
+use self::ghost_items::{erase_items, kept_fields};
+use self::ghost_purity::{ghost_result_of_runtime, runtime_ghost_call};
+use self::ghost_transfer::runtime_slot;
+use self::modal_fields::project_field_modes;
+use self::modal_flow::EX_CLOSURE;
+use self::modes_4axis::{ERASED, annotation, has_indices, needs_capsule, symbol};
+use self::unknown_types::{fn_node, param_node, stmt_node};
 
 // Build two projections of the same syntax tree. The proof projection
 // retains all obligations for ordinary type, effect and ownership checking.
 // Only the runtime projection may supply the executable lowering.
 
 pub const EX_STRUCT: u8 = 4;
+const STMT_EXPR: u8 = 2;
 pub const PAIR_WORDS: u64 = 2;
 pub fn marked(in a: Ast, e: u32, in op: Str) -> bool {
     let ex = expr_at(in a, e);
     ex.kind == EX_UNARY && ex.a == symbol(in a, op)
+}
+
+fn contains(in ids: Slice[u32], id: u32) -> bool {
+    for i in 0..ids.len() {
+        if ids.try_get(i) == Option::Some(id) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn erased(in a: Ast, ty: u32) -> bool {
@@ -35,7 +63,7 @@ pub fn erased(in a: Ast, ty: u32) -> bool {
 pub fn argument(in a: Ast, id: u32) -> ArgNode {
     a.args.get_or(
         idx_from_raw[ArgNode](id),
-        ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 }
+        ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 },
     )
 }
 
@@ -57,6 +85,19 @@ fn stripped(in a: Ast, id: u32, runtime: bool) -> ExprNode {
     x
 }
 
+// Whether bound `id` of `a` stays in a projection: the mode, ghost and index
+// markers are facts about the source that the projection carries out.
+pub fn projected_bound(in a: Ast, id: u32) -> bool {
+    if let Option::Some(row) = a.bounds.at(widen_u64(id)) {
+        if let Option::Some(r) = a.trait_refs.at(widen_u64(row.trait_ref)) {
+            return r.name != symbol(in a, MODE_SPEC_TYPE_NAME)
+                && r.name != symbol(in a, GHOST_DECL_NAME)
+                && r.name != symbol(in a, GHOST_INDEX_BOUND_NAME);
+        }
+    }
+    false
+}
+
 pub fn project(in a: Ast, end: u64, runtime: bool) -> Ast {
     project_in_package(in a, in a, end, runtime)
 }
@@ -72,73 +113,87 @@ pub fn package_name(in a: Ast, in declarations: Ast, name: u32) -> u32 {
 }
 
 pub fn project_in_package(in a: Ast, in declarations: Ast, end: u64, runtime: bool) -> Ast {
-    let mut scratch = String::new();
-    let mut b = ast_clone_in_heap(in a, inout scratch);
+    let mut b = ast_clone_in_heap(in a);
     project_field_modes(inout b);
     b.m_bounds.clear();
     for i in 0..a.m_bounds.len() {
         let id = u32_at(in a.m_bounds, i);
-        if let Option::Some(row) = a.bounds.at(widen_u64(id)) {
-            if let Option::Some(r) = a.trait_refs.at(widen_u64(row.trait_ref)) {
-                if r.name != symbol(in a, MODE_SPEC_TYPE_NAME)
-                    && r.name != symbol(in a, GHOST_DECL_NAME)
-                    && r.name != symbol(in a, GHOST_INDEX_BOUND_NAME)
-                {
-                    b.m_bounds.push(id);
-                }
-            }
+        if projected_bound(in a, id) {
+            b.m_bounds.push(id);
         }
     }
     for i in 0..a.types.len() {
         let id = n32(i);
         let mut t = representation(in a, id, runtime);
         if runtime && t.kind == TYPE_FUNCTION {
-            let mut ids = ChunkSeq::new[u32]();
+            let ids_mark = b.list_mark();
             for j in 0..(list_len(in a, t.a) / PAIR_WORDS) {
-                let pos = wrapping_mul(j, PAIR_WORDS);
-                let ty = list_at(in a, t.a, wrapping_add(pos, 1));
+                let pos = j *% PAIR_WORDS;
+                let ty = list_at(in a, t.a, pos +% 1);
                 if runtime_slot(erased(in a, ty)) {
-                    ids.push(list_at(in a, t.a, pos));
-                    ids.push(ty);
+                    b.list_word(list_at(in a, t.a, pos));
+                    b.list_word(ty);
                 }
             }
-            t.a = list_new(inout b, in ids);
+            t.a = b.finish_list(ids_mark);
         }
         b.types.set(idx_from_raw[TypeNode](id), t);
     }
     if runtime {
         erase_items(in a, in declarations, inout b);
     }
+    // The bodies of runtime functions that return a ghost value lose their tail.
+    let mut ghost_bodies = ChunkSeq::new[u32]();
+    if runtime {
+        for i in 0..a.fns.len() {
+            if ghost_result_of_runtime(in a, n32(i)) {
+                ghost_bodies.push(fn_node(in a, n32(i)).body);
+            }
+        }
+    }
     for i in 0..a.exprs.len() {
         let mut e = stripped(in a, n32(i), runtime);
+        if runtime && e.kind == EX_BLOCK && contains(in ghost_bodies.as_slice(), n32(i)) {
+            e.b = none();
+        }
         if runtime && e.kind == EX_BLOCK {
-            let mut ids = ChunkSeq::new[u32]();
+            let ids_mark = b.list_mark();
             for j in 0..list_len(in a, e.a) {
                 let id = list_at(in a, e.a, j);
-                let v = stmt_node(in a, id).value;
-                if !marked(in a, v, GHOST_LET_OPERATOR) && !marked(in a, v, GHOST_EXPR_OPERATOR) {
-                    ids.push(id);
+                let st = stmt_node(in a, id);
+                let v = st.value;
+                if runtime_ghost_call(in a, v) {
+                    // The call stays, as a statement; its ghost result is dropped.
+                    b.stmts.set(
+                        idx_from_raw[StmtNode](id),
+                        StmtNode { kind: STMT_EXPR, pat: 0, ty: 0, value: v, mutable: false },
+                    );
+                    b.list_word(id);
+                } else if !marked(in a, v, GHOST_LET_OPERATOR)
+                    && !marked(in a, v, GHOST_EXPR_OPERATOR)
+                {
+                    b.list_word(id);
                 }
             }
-            e.a = list_new(inout b, in ids);
+            e.a = b.finish_list(ids_mark);
         } else if runtime && e.kind == EX_CALL {
-            let mut ids = ChunkSeq::new[u32]();
+            let ids_mark = b.list_mark();
             for j in 0..list_len(in a, e.c) {
                 let id = list_at(in a, e.c, j);
                 if runtime_slot(marked(in a, argument(in a, id).expr, GHOST_ARG_OPERATOR)) {
-                    ids.push(id);
+                    b.list_word(id);
                 }
             }
-            e.c = list_new(inout b, in ids);
+            e.c = b.finish_list(ids_mark);
         } else if runtime && e.kind == EX_CLOSURE {
-            let mut ids = ChunkSeq::new[u32]();
+            let ids_mark = b.list_mark();
             for j in 0..list_len(in a, e.a) {
                 let id = list_at(in a, e.a, j);
                 if runtime_slot(erased(in a, param_node(in a, id).ty)) {
-                    ids.push(id);
+                    b.list_word(id);
                 }
             }
-            e.a = list_new(inout b, in ids);
+            e.a = b.finish_list(ids_mark);
         } else if runtime && e.kind == EX_STRUCT {
             e.b = kept_fields(in a, in declarations, inout b, e.a, e.b);
         }

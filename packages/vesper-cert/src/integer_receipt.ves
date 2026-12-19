@@ -1,11 +1,11 @@
 // Checked receipt for a conjunction of exact integer inequalities. The
 // verifier supplies the original matrix and bounds independently of the proof.
 use @vesper-std/verify::{Int, from_decimal, limb_count, copy_int, from_i64, subtract};
-use self::big_farkas::{check_conflict, check_rounded_conflict, MAX_INPUT_LIMBS, MAX_ROWS};
+use self::big_farkas::{MAX_INPUT_LIMBS, MAX_ROWS, check_conflict, check_rounded_conflict};
 use self::lrat_binary::MAX_BYTES;
 pub use self::big_farkas::valid_shape;
 
-use self::receipt_words::{read_word, WORD_BYTES};
+use self::receipt_words::{WORD_BYTES, read_word};
 // At most ten decimal digits per 32-bit limb, plus a sign.
 const DECIMAL_DIGITS_PER_LIMB: u64 = 10;
 const SPLIT_BRANCHES: u64 = 2;
@@ -19,10 +19,10 @@ fn read_values(in data: Slice[u8], inout pos: u64, rows: u64) -> Option[ChunkSeq
     let mut values = ChunkSeq::new[Int]();
     for _ in 0..count {
         let size = read_word(in data, inout pos)?;
-        if size == 0 || size > MAX_MEMBER_BYTES || size > wrapping_sub(data.len(), pos) {
+        if size == 0 || size > MAX_MEMBER_BYTES || size > (data.len() -% pos) {
             return Option::None;
         }
-        let stop = wrapping_add(pos, size);
+        let stop = pos +% size;
         let value = from_decimal(in data[pos..stop])?;
         if limb_count(in value) > MAX_INPUT_LIMBS {
             return Option::None;
@@ -33,14 +33,15 @@ fn read_values(in data: Slice[u8], inout pos: u64, rows: u64) -> Option[ChunkSeq
     Option::Some(values)
 }
 
-// @verify ensures result ==> !(data.len() > MAX_BYTES || !valid_shape(columns, in coefficients, in bounds))
+// @verify ensures result
+// @verify     ==> !(data.len() > MAX_BYTES || !valid_shape(columns, in coefficients, in bounds))
 pub fn check(
     columns: u64,
     in coefficients: ChunkSeq[Int],
     in bounds: ChunkSeq[Int],
     rounded: bool,
     in data: Slice[u8],
-    budget: u64
+    budget: u64,
 ) -> bool {
     if data.len() > MAX_BYTES || !valid_shape(columns, in coefficients, in bounds) {
         return false;
@@ -65,7 +66,7 @@ pub fn check(
             in bounds,
             in divisors,
             in weights,
-            budget
+            budget,
         )
 }
 
@@ -73,25 +74,27 @@ pub struct IntegerSplit {
     pub column: u64,
     pub floor: Int,
     pub left_weights: ChunkSeq[Int],
-    pub right_weights: ChunkSeq[Int]
+    pub right_weights: ChunkSeq[Int],
 }
 
 pub struct BranchRows {
     pub coefficients: ChunkSeq[Int],
-    pub bounds: ChunkSeq[Int]
+    pub bounds: ChunkSeq[Int],
 }
 
 // Add exactly one unit row for either x <= floor or x >= floor + 1.
 // The pair partitions the integers without any additional assumptions.
-// @verify ensures match result { Option::Some(_) => !(!valid_shape(columns, in coefficients, in bounds)
-// @verify     || bounds.len() == MAX_ROWS || column >= columns || limb_count(in floor) > MAX_INPUT_LIMBS), Option::None => true, }
+// @verify ensures match result { Option::Some(_)
+// @verify         => !(!valid_shape(columns, in coefficients, in bounds)
+// @verify             || bounds.len() == MAX_ROWS || column >= columns
+// @verify             || limb_count(in floor) > MAX_INPUT_LIMBS), Option::None => true, }
 pub fn branch_rows(
     columns: u64,
     in coefficients: ChunkSeq[Int],
     in bounds: ChunkSeq[Int],
     column: u64,
     in floor: Int,
-    left: bool
+    left: bool,
 ) -> Option[BranchRows] {
     if !valid_shape(columns, in coefficients, in bounds)
         || bounds.len() == MAX_ROWS
@@ -131,7 +134,7 @@ fn valid_branch(
     columns: u64,
     sink rows: Option[BranchRows],
     in weights: ChunkSeq[Int],
-    budget: u64
+    budget: u64,
 ) -> bool {
     match rows {
         Option::Some(branch) =>
@@ -146,7 +149,7 @@ pub fn check_split_proof(
     in coefficients: ChunkSeq[Int],
     in bounds: ChunkSeq[Int],
     in proof: IntegerSplit,
-    budget: u64
+    budget: u64,
 ) -> bool {
     let left_budget = budget / SPLIT_BRANCHES;
     let left = branch_rows(columns, in coefficients, in bounds, proof.column, in proof.floor, true);
@@ -159,37 +162,33 @@ pub fn check_split_proof(
         in bounds,
         proof.column,
         in proof.floor,
-        false
+        false,
     );
-    valid_branch(columns, sink right, in proof.right_weights, wrapping_sub(budget, left_budget))
+    valid_branch(columns, sink right, in proof.right_weights, budget -% left_budget)
 }
 
 fn read_split(in data: Slice[u8], rows: u64) -> Option[IntegerSplit] {
     let mut pos = 0u64;
     let column = read_word(in data, inout pos)?;
     let mut floor = read_values(in data, inout pos, 1)?;
-    let left = read_values(in data, inout pos, wrapping_add(rows, 1))?;
-    let right = read_values(in data, inout pos, wrapping_add(rows, 1))?;
+    let left = read_values(in data, inout pos, rows +% 1)?;
+    let right = read_values(in data, inout pos, rows +% 1)?;
     if pos != data.len() {
         return Option::None;
     }
     let pivot = floor.pop()?;
-    Option::Some(IntegerSplit {
-        column: column,
-        floor: pivot,
-        left_weights: left,
-        right_weights: right
-    })
+    Option::Some(IntegerSplit { column, floor: pivot, left_weights: left, right_weights: right })
 }
 
-// @verify ensures result ==> !(data.len() > MAX_BYTES || !valid_shape(columns, in coefficients, in bounds)
-// @verify     || bounds.len() == MAX_ROWS)
+// @verify ensures result
+// @verify     ==> !(data.len() > MAX_BYTES || !valid_shape(columns, in coefficients, in bounds)
+// @verify         || bounds.len() == MAX_ROWS)
 pub fn check_split(
     columns: u64,
     in coefficients: ChunkSeq[Int],
     in bounds: ChunkSeq[Int],
     in data: Slice[u8],
-    budget: u64
+    budget: u64,
 ) -> bool {
     if data.len() > MAX_BYTES
         || !valid_shape(columns, in coefficients, in bounds)

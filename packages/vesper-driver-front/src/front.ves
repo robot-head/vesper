@@ -1,34 +1,38 @@
-// The front-end passes the driver runs itself (hd_step group 2, #1893):
-// for a standalone source the driver parses with the front end v2 and
-// `@vesper/ast`, prints `--emit cst`, and hands the Rust session the AST as
-// the hybrid's `parse_words` stream (packages/vesper-parse-words) for the passes that
-// still run there, and reports every syntax error itself (`parse_front`),
-// raw when the diagnostics port refuses the source. A package's load
-// parses its modules.
+// The front-end passes the driver runs itself: for a standalone source
+// the driver parses with the front end v2 and `@vesper/ast`, prints
+// `--emit cst`, hands the session the AST as a `parse_words` stream
+// (packages/vesper-parse-words) for the passes after it, and reports
+// every syntax error itself (`parse_front`), raw when the diagnostics
+// renderer refuses the source. A package's load parses its
+// modules.
 use @vesper/parse-words::{parse_words, parse_words_tests};
-use @vesper/ast::lower::{lower_source};
+use @vesper-std/arena::idx_from_raw;
+use @vesper-std/fmt::{fmt, write_str, write_u64};
+use @vesper-std/intern::symbol_from_id;
+use @vesper-std/toml::debug::put_debug_str;
 use @vesper/ast::{Ast, FnNode, list_at, list_len, none, type_at, type_name};
-use @vesper-std/arena::{idx_from_raw};
-use @vesper-std/intern::{symbol_from_id};
-use @vesper/front::{Tokens};
-use @vesper/front::diag::{diags_new};
-use @vesper/front::util::{push_decimal};
+use @vesper/ast::lower::lower_source;
+use @vesper/chroma-kit::ansi::{DiagnosticSpan, color_diagnostic_mapped};
+use @vesper/diagnostics::{Caps, Failure, Res, Sizes, Totals, prepare_check, terminal};
+use @vesper/driver::remap_diagnostics_stream;
+use @vesper/driver::diagnostics::diagnostic_map_coverage;
+use @vesper/front::Tokens;
+use @vesper/front::diag::diags_new;
 use @vesper/front::lex::{
-    lex_sugar_with_limits, max_diagnostics, max_source_bytes, max_tokens, token_end
+    lex_sugar_with_limits,
+    max_diagnostics,
+    max_source_bytes,
+    max_tokens,
+    token_end,
 };
 use @vesper/front::parse::{hard_depth, parse_surface_tokens};
 use @vesper/front::source_macro::{macro_limits_default, parse_macro_surface_tokens};
-use @vesper-std/fmt::{fmt, write_str, write_u64};
-use @vesper-std/toml::debug::{put_debug_str};
+use @vesper/front::util::push_decimal;
 use @vesper/sugar::driver::{ForgeRange, ForgeRegion, expand_words, imports_none};
-use @vesper/driver::{remap_diagnostics_stream};
-use @vesper/driver::diagnostics::{diagnostic_map_coverage};
-use @vesper/diagnostics::{prepare_check, terminal, Caps, Failure, Res, Sizes, Totals};
-use @vesper/chroma-kit::ansi::{DiagnosticSpan, color_diagnostic_mapped};
 
 // Whether `source` declares a `pub fn`: a public name that is also the
 // name of a function. `vesper build --lib` of a source without one stops
-// with "library has no `pub fn` to export" (src/native_export.rs).
+// with "library has no `pub fn` to export".
 pub fn source_has_pub_fn(in source: Str) -> bool {
     let lowered = lower_source(in source);
     let ast = lowered.ast;
@@ -64,7 +68,7 @@ pub fn source_needs_wasm_package(in source: Slice[u8]) -> bool {
         Option::None => return false,
     };
     let lowered = lower_source(in text.as_str());
-    lowered.p.d.code.len() == 0 && needs_wasm_package(in lowered.ast)
+    lowered.p.d.code.is_empty() && needs_wasm_package(in lowered.ast)
 }
 
 fn needs_wasm_package(in ast: Ast) -> bool {
@@ -109,14 +113,14 @@ fn needs_wasm_package(in ast: Ast) -> bool {
     false
 }
 
-// Whether `source` writes a tensor type. The Rust CLI's library build runs
-// the tensor optimizer's validation on such a source, which Stage 2's
-// library steps do not, so `build --lib` declines it.
+// Whether `source` writes a tensor type. A library build of such a source
+// needs the tensor optimizer's validation, which Stage 2's library steps
+// do not run, so `build --lib` declines it.
 pub fn source_names_tensor(in source: Str) -> bool {
     has_bytes(in source.as_bytes(), in TENSOR_TYPE.as_bytes())
 }
 
-fn word_at(in w: ChunkSeq[u64], i: u64) -> u64 {
+fn word_at(in w: Slice[u64], i: u64) -> u64 {
     match w.try_get(i) {
         Option::Some(v) => v,
         Option::None => 0,
@@ -126,8 +130,8 @@ fn word_at(in w: ChunkSeq[u64], i: u64) -> u64 {
 // The diagnostic count of a `parse_words` stream: the word after the CST
 // events (format, event count, events, diagnostic count, ...).
 pub fn diagnostic_count(in w: ChunkSeq[u64]) -> u64 {
-    let events = word_at(in w, 1);
-    word_at(in w, wrapping_add(events, 2))
+    let events = word_at(in w.as_slice(), 1);
+    word_at(in w.as_slice(), events +% 2)
 }
 
 // CST-builder event tags in `@vesper/parse-words`: token events
@@ -137,29 +141,27 @@ const CST_FIRST_EVENT_WORD: u64 = 2;
 const CST_FIRST_NODE_TAG: u64 = 4611686018427387904;
 
 pub fn cst_token_count(in words: ChunkSeq[u64]) -> u64 {
-    let events = word_at(in words, CST_EVENT_COUNT_WORD);
-    if words.len() < CST_FIRST_EVENT_WORD
-        || events > wrapping_sub(words.len(), CST_FIRST_EVENT_WORD)
-    {
+    let events = word_at(in words.as_slice(), CST_EVENT_COUNT_WORD);
+    if words.len() < CST_FIRST_EVENT_WORD || events > (words.len() -% CST_FIRST_EVENT_WORD) {
         return 0;
     }
     let mut tokens = 0;
-    for i in CST_FIRST_EVENT_WORD..wrapping_add(CST_FIRST_EVENT_WORD, events) {
-        if word_at(in words, i) < CST_FIRST_NODE_TAG {
-            tokens = wrapping_add(tokens, 1);
+    for i in CST_FIRST_EVENT_WORD..(CST_FIRST_EVENT_WORD +% events) {
+        if word_at(in words.as_slice(), i) < CST_FIRST_NODE_TAG {
+            tokens = tokens +% 1;
         }
     }
     tokens
 }
 
-fn u32_at(in s: ChunkSeq[u32], i: u64) -> u64 {
+fn u32_at(in s: Slice[u32], i: u64) -> u64 {
     match s.try_get(i) {
         Option::Some(v) => widen_u64(v),
         Option::None => 0,
     }
 }
 
-fn u8_at(in s: ChunkSeq[u8], i: u64) -> u64 {
+fn u8_at(in s: Slice[u8], i: u64) -> u64 {
     match s.try_get(i) {
         Option::Some(v) => widen_u64(v),
         Option::None => 0,
@@ -193,39 +195,39 @@ fn indent(inout r#out: ChunkSeq[u8], level: u64) {
 }
 
 // rowan's `{:?}` of a token's text: the text, or under 25 bytes of it and
-// ` ...` (the first char boundary from byte 21), as a Rust `str` Debug.
+// ` ...` (the first char boundary from byte 21), in `str` Debug form.
 fn put_token_text(inout r#out: ChunkSeq[u8], in src: Slice[u8], start: u64, end: u64) {
     r#out.push(32);
-    let n = wrapping_sub(end, start);
+    let n = end -% start;
     if n < 25 {
         put_debug_str(inout r#out, in src, start, end);
         return;
     }
     let mut cut: u64 = 21;
     loop {
-        let b = byte_at(in src, wrapping_add(start, cut));
+        let b = byte_at(in src, start +% cut);
         if b < 128 || b >= 192 || cut >= 24 {
             break;
         }
-        cut = wrapping_add(cut, 1);
+        cut = cut +% 1;
     }
     let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    t.extend(in src[start..wrapping_add(start, cut)]);
+    t.extend(in src[start..start +% cut]);
     t.extend(in " ...".as_bytes());
     put_debug_str(inout r#out, in t.as_slice(), 0, t.len());
 }
 
-// `--emit cst` for a standalone source (`cli()` of src/main.rs): the
+// `--emit cst` for a standalone source: the
 // core parse's tree when it has no diagnostics; else the surface parse's
-// (`parse_surface_with_limits(source, ParseLimits::default())`) when that
+// (under the default parse limits) when that
 // lexes and has none; else the core parse's diagnostics, reported as
-// `cli()`'s `diagnostics` prints them, then the core parse's tree.
+// the CLI's diagnostics, then the core parse's tree.
 pub struct CstOut {
     // The diagnostics to print first, in `emit_report`'s layout (empty
     // when there are none).
     report: ChunkSeq[u8],
     // `format!("{syntax:#?}\n")` of the tree.
-    text: ChunkSeq[u8]
+    text: ChunkSeq[u8],
 }
 
 // A source over the byte budget lexes to its bounded prefix token and
@@ -241,14 +243,14 @@ pub fn cst_text(in source: Slice[u8], in file: Slice[u8], json: bool) -> CstOut 
         let fields = syntax_fields(in words);
         return CstOut {
             report: report_of(in text, in file, in fields, json),
-            text: oversize_tree(in source)
+            text: oversize_tree(in source),
         };
     }
     let l = lower_source(in text);
-    if l.p.d.code.len() == 0 {
+    if l.p.d.code.is_empty() {
         return CstOut {
             report: ChunkSeq::new[u8](),
-            text: tree_text(in l.p.ev, in l.p.t, in source)
+            text: tree_text(in l.p.ev, in l.p.t, in source),
         };
     }
     match surface_tree(in source) {
@@ -258,7 +260,7 @@ pub fn cst_text(in source: Slice[u8], in file: Slice[u8], json: bool) -> CstOut 
     let words = parse_words(in text);
     let fields = syntax_fields(in words);
     let report = report_of(in text, in file, in fields, json);
-    CstOut { report: report, text: tree_text(in l.p.ev, in l.p.t, in source) }
+    CstOut { report, text: tree_text(in l.p.ev, in l.p.t, in source) }
 }
 
 // `ParseLimits::default()`'s expression macro limits
@@ -275,7 +277,7 @@ fn surface_tree(in source: Slice[u8]) -> Option[ChunkSeq[u8]] {
         inout diags,
         max_source_bytes(),
         max_tokens(),
-        max_diagnostics()
+        max_diagnostics(),
     );
     if lexed.rejected {
         return Option::None;
@@ -291,9 +293,9 @@ fn surface_tree(in source: Slice[u8]) -> Option[ChunkSeq[u8]] {
         max_diagnostics(),
         hard_depth(),
         true,
-        lim
+        lim,
     );
-    if p.d.code.len() != 0 {
+    if !p.d.code.is_empty() {
         return Option::None;
     }
     Option::Some(tree_text(in p.ev, in p.t, in source))
@@ -314,13 +316,13 @@ fn tree_text(in ev: ChunkSeq[u32], in t: Tokens, in source: Slice[u8]) -> ChunkS
     let mut open: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut at: u64 = 0;
     for i in 0..n {
-        let e = u32_at(in ev, i);
+        let e = u32_at(in ev.as_slice(), i);
         if e == EVENT_FINISH {
             let depth = open.len();
             if depth != 0 {
-                let k = word_at(in open, wrapping_sub(depth, 1));
+                let k = word_at(in open.as_slice(), depth -% 1);
                 ends.try_set(k, at);
-                open.truncate(wrapping_sub(depth, 1));
+                open.truncate(depth -% 1);
             }
         } else if e >= NODE_START {
             open.push(i);
@@ -332,19 +334,19 @@ fn tree_text(in ev: ChunkSeq[u32], in t: Tokens, in source: Slice[u8]) -> ChunkS
     let mut level: u64 = 0;
     at = 0;
     for i in 0..n {
-        let e = u32_at(in ev, i);
+        let e = u32_at(in ev.as_slice(), i);
         if e == EVENT_FINISH {
-            level = wrapping_sub(level, 1);
+            level = level -% 1;
         } else if e >= NODE_START {
             indent(inout r#out, level);
-            put_head(inout r#out, wrapping_sub(e, NODE_START), at, word_at(in ends, i));
+            put_head(inout r#out, e -% NODE_START, at, word_at(in ends.as_slice(), i));
             r#out.push(NEWLINE);
-            level = wrapping_add(level, 1);
+            level = level +% 1;
         } else {
-            let start = u32_at(in t.start, e);
+            let start = u32_at(in t.start.as_slice(), e);
             let end = token_end(in t, e);
             indent(inout r#out, level);
-            put_head(inout r#out, u8_at(in t.kind, e), start, end);
+            put_head(inout r#out, u8_at(in t.kind.as_slice(), e), start, end);
             put_token_text(inout r#out, in source, start, end);
             r#out.push(NEWLINE);
             at = end;
@@ -365,7 +367,7 @@ fn oversize_tree(in source: Slice[u8]) -> ChunkSeq[u8] {
         if retained == 0 || (b & UTF8_CONT_MASK) != UTF8_CONT_TAG {
             break;
         }
-        retained = wrapping_sub(retained, 1);
+        retained = retained -% 1;
     }
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_head(inout r#out, SOURCE_FILE_KIND, 0, retained);
@@ -399,18 +401,18 @@ pub enum FrontParse {
     // the `Parse` pass's error message (`<code>: <message>`).
     ExpansionError(ChunkSeq[u8], ChunkSeq[u8]),
     // A generated expansion was invalid for the driver's word protocol.
-    ParseInvalid
+    ParseInvalid,
 }
 
-// `parse_compiler_input(source, false)` of src/forge_frontend/sugar.rs
-// for a standalone source, with `compiler_diagnostics()`' report when the
-// parse has diagnostics and `diagnostics()`' when the sugar expansion
-// fails (src/main.rs).
+// The compiler's parse of a standalone source, with sugar expanded: the
+// compiler diagnostics' report when the parse has diagnostics, and the
+// plain diagnostics' report when the sugar expansion
+// fails.
 pub fn parse_front(
     in source: ChunkSeq[u8],
     in file: Slice[u8],
     json: bool,
-    include_tests: bool
+    include_tests: bool,
 ) -> FrontParse {
     // A source over the byte budget parses to the limit's E0003 alone
     // (`parse_words`), reported raw (`report_of`).
@@ -432,7 +434,7 @@ pub fn parse_front(
     // parse's own diagnostics, `Ok(Some)` parses the expansion and `Err`
     // reports the expansion's.
     let expanded = expand_words(in source, in imports_none(), include_tests);
-    let outcome = word_at(in expanded, 0);
+    let outcome = word_at(in expanded.as_slice(), 0);
     if outcome == SUGAR_NONE {
         let fields = syntax_fields(in words);
         return FrontParse::SyntaxErrors(count, report_of(in text, in file, in fields, json));
@@ -477,7 +479,7 @@ pub fn syntax_probe(in source: ChunkSeq[u8]) -> SyntaxProbe {
         return SyntaxProbe::SyntaxUncovered;
     }
     let expanded = expand_words(in source, in imports_none(), false);
-    let outcome = word_at(in expanded, 0);
+    let outcome = word_at(in expanded.as_slice(), 0);
     if outcome == SUGAR_NONE {
         return SyntaxProbe::SyntaxErrors(count, syntax_fields(in words));
     }
@@ -487,7 +489,7 @@ pub fn syntax_probe(in source: ChunkSeq[u8]) -> SyntaxProbe {
     SyntaxProbe::SyntaxUncovered
 }
 
-// `parse_resolved` of src/forge_frontend/sugar.rs over the expansion of
+// The resolved parse over the expansion of
 // `text`: the parse of the expanded text, reported under the expansion's
 // source map when it has diagnostics.
 fn parse_expansion(
@@ -495,7 +497,7 @@ fn parse_expansion(
     in file: Slice[u8],
     sink expanded: ChunkSeq[u64],
     json: bool,
-    include_tests: bool
+    include_tests: bool,
 ) -> FrontParse {
     let source = expanded_source(in expanded);
     let expanded_text = match String::from_utf8(in source.as_slice()) {
@@ -517,7 +519,7 @@ fn parse_expansion(
         report.push(DIAG_JSON_SINGLE);
         put_u64_le(inout report, map.len() / MAP_SEG_WORDS);
         for i in 0..map.len() {
-            put_u64_le(inout report, word_at(in map, i));
+            put_u64_le(inout report, word_at(in map.as_slice(), i));
         }
         report.extend(in fields.as_slice());
         return FrontParse::SyntaxErrors(count, report);
@@ -545,7 +547,7 @@ pub fn macro_start(in source: Slice[u8], include_tests: bool) -> Option[u64] {
         inout diags,
         max_source_bytes(),
         max_tokens(),
-        max_diagnostics()
+        max_diagnostics(),
     );
     if tokens.rejected {
         return Option::None;
@@ -556,12 +558,12 @@ pub fn macro_start(in source: Slice[u8], include_tests: bool) -> Option[u64] {
         sink diags,
         max_diagnostics(),
         hard_depth(),
-        include_tests
+        include_tests,
     );
     for i in 0..p.ev.len() {
-        if u32_at(in p.ev, i) == SURFACE_MACRO_EVENT {
-            let keyword = u32_at(in p.ev, wrapping_add(i, 1));
-            return Option::Some(u32_at(in p.t.start, keyword));
+        if u32_at(in p.ev.as_slice(), i) == SURFACE_MACRO_EVENT {
+            let keyword = u32_at(in p.ev.as_slice(), i +% 1);
+            return Option::Some(u32_at(in p.t.start.as_slice(), keyword));
         }
     }
     Option::None
@@ -572,7 +574,7 @@ fn macro_error(
     in file: Slice[u8],
     start: u64,
     in map: ChunkSeq[u64],
-    json: bool
+    json: bool,
 ) -> FrontParse {
     let mut fields = ChunkSeq::new[u8]();
     put_u64_le(inout fields, 1);
@@ -586,10 +588,10 @@ fn macro_error(
         expansion_diagnostic_message(in bytes[code_start..])
     };
     put_u64_le(inout fields, start);
-    put_u64_le(inout fields, wrapping_add(start, MACRO_KEYWORD.len()));
+    put_u64_le(inout fields, start +% MACRO_KEYWORD.len());
     put_u64_le(inout fields, 0);
     put_u64_le(inout fields, 0);
-    let mapped = if map.len() == 0 {
+    let mapped = if map.is_empty() {
         fields
     } else {
         remap_diagnostics_stream(in map.as_slice(), in fields.as_slice())
@@ -603,10 +605,10 @@ fn has_bytes(in hay: Slice[u8], in needle: Slice[u8]) -> bool {
     if n > hay.len() {
         return false;
     }
-    for i in 0..wrapping_add(wrapping_sub(hay.len(), n), 1) {
+    for i in 0..(hay.len() -% n +% 1) {
         let mut hit = true;
         for k in 0..n {
-            if hay.try_get(wrapping_add(i, k)).unwrap_or(0) != needle.try_get(k).unwrap_or(0) {
+            if hay.try_get(i +% k).unwrap_or(0) != needle.try_get(k).unwrap_or(0) {
                 hit = false;
                 break;
             }
@@ -634,8 +636,8 @@ const MAP_KIND_GENERATED: u64 = 1;
 // Moves `at` past a text of `expand_words` (its length, then a byte a
 // word).
 fn skip_word_text(in w: ChunkSeq[u64], inout at: u64) {
-    let len = word_at(in w, at);
-    at = wrapping_add(wrapping_add(at, 1), len);
+    let len = word_at(in w.as_slice(), at);
+    at = at +% 1 +% len;
 }
 
 fn policy_range(in w: ChunkSeq[u64], inout at: u64) -> ForgeRange {
@@ -671,7 +673,7 @@ pub fn expansion_regions(in w: ChunkSeq[u64]) -> ChunkSeq[ForgeRegion] {
         let call = policy_range(in w, inout at);
         let rule = policy_range(in w, inout at);
         // The import index is absent for standalone sources.
-        at = wrapping_add(at, 1);
+        at = at +% 1;
         regions.push(ForgeRegion { span, holes, places, emits, call, rule });
     }
     regions
@@ -700,18 +702,18 @@ fn mapping_rows(in w: ChunkSeq[u64], raw: bool) -> ChunkSeq[u64] {
     skip_word_text(in w, inout at);
     let regions = next_word(in w, inout at);
     for _ in 0..regions {
-        at = wrapping_add(at, SPAN_WORDS);
+        at = at +% SPAN_WORDS;
         let holes = next_word(in w, inout at);
-        at = wrapping_add(at, wrapping_mul(holes, SPAN_WORDS));
+        at = at +% holes *% SPAN_WORDS;
         let places = next_word(in w, inout at);
-        at = wrapping_add(at, wrapping_mul(places, PLACE_WORDS));
+        at = at +% places *% PLACE_WORDS;
         skip_word_text(in w, inout at);
-        at = wrapping_add(at, REGION_TAIL_WORDS);
+        at = at +% REGION_TAIL_WORDS;
     }
     let mappings = next_word(in w, inout at);
     let mut map: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for _ in 0..mappings {
-        for _ in 0..wrapping_mul(SPAN_WORDS, 2) {
+        for _ in 0..(SPAN_WORDS *% 2) {
             map.push(next_word(in w, inout at));
         }
         let copied = next_word(in w, inout at);
@@ -728,15 +730,15 @@ fn mapping_rows(in w: ChunkSeq[u64], raw: bool) -> ChunkSeq[u64] {
     map
 }
 
-// The diagnostics report of `fields` (`push_diag_fields` of
-// driver/front.rs after their count): `--json`'s stream, or the terminal
+// The diagnostics report of `fields` (the diagnostic fields after their
+// count): `--json`'s stream, or the terminal
 // rendering as one chunk, in `emit_report`'s layout; `None` when the
-// `@vesper/diagnostics` port refuses to render.
+// `@vesper/diagnostics` renderer refuses to render.
 pub fn report_of(
     in text: Str,
     in file: Slice[u8],
     in fields: ChunkSeq[u8],
-    json: bool
+    json: bool,
 ) -> ChunkSeq[u8] {
     report_of_colored(in text, in file, in fields, json, Option::None)
 }
@@ -746,7 +748,7 @@ pub fn report_of_colored(
     in file: Slice[u8],
     in fields: ChunkSeq[u8],
     json: bool,
-    dawn: Option[bool]
+    dawn: Option[bool],
 ) -> ChunkSeq[u8] {
     let original = ChunkSeq::new[bool]();
     report_of_trusted(in text, in file, in fields, in original.as_slice(), json, dawn)
@@ -758,7 +760,7 @@ pub fn report_of_mapped(
     in fields: ChunkSeq[u8],
     in map: Slice[u64],
     json: bool,
-    dawn: Option[bool]
+    dawn: Option[bool],
 ) -> ChunkSeq[u8] {
     let mapped = remap_diagnostics_stream(in map, in fields.as_slice());
     let covered = if let Option::Some(_) = dawn {
@@ -775,7 +777,7 @@ fn report_of_trusted(
     in fields: ChunkSeq[u8],
     in covered: Slice[bool],
     json: bool,
-    dawn: Option[bool]
+    dawn: Option[bool],
 ) -> ChunkSeq[u8] {
     let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if json {
@@ -785,14 +787,14 @@ fn report_of_trusted(
         report.extend(in fields.as_slice());
         return report;
     }
-    // `diagnostics()` of src/main.rs prints a source over the display
-    // profile raw.
+    // A source over the display profile is printed
+    // raw.
     if text.len() > HARD_SOURCE_BYTES {
         let raw = raw_report(in fields.as_slice());
         return text_stream(in raw);
     }
-    // The input path is an argument, which the Rust CLI reads as UTF-8;
-    // any other name is the renderer's name refusal.
+    // The input path is an argument, read as UTF-8; any other name is the
+    // renderer's name refusal.
     let name = match String::from_utf8(in file) {
         Option::Some(n) => n,
         Option::None => return raw_stream(in refusal_reason(Failure::Name), in fields),
@@ -802,7 +804,7 @@ fn report_of_trusted(
         in name,
         in fields.as_slice(),
         in covered,
-        dawn
+        dawn,
     );
     if rendered {
         text_stream(in r#out)
@@ -821,10 +823,10 @@ pub fn report_function_failure(
     in file: Slice[u8],
     in function_name: Slice[u8],
     in message: Slice[u8],
-    dawn: bool
+    dawn: bool,
 ) -> ChunkSeq[u8] {
     let mut fields: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if function_name.len() == 0 || source.len() > HARD_SOURCE_BYTES {
+    if function_name.is_empty() || source.len() > HARD_SOURCE_BYTES {
         return fields;
     }
     let ast = lower_source(in source).ast;
@@ -832,12 +834,12 @@ pub fn report_function_failure(
     for i in 0..ast.fns.len() {
         if let Option::Some(function) = ast.fns.get(idx_from_raw[FnNode](wrapping_u32(i))) {
             let (start, end) = ast.names.span(symbol_from_id(function.name));
-            if wrapping_sub(end, start) != function_name.len() {
+            if (end -% start) != function_name.len() {
                 continue;
             }
             let mut same = true;
             for byte in 0..function_name.len() {
-                if ast.names.text_byte(wrapping_add(start, byte)) != function_name.try_get(byte) {
+                if ast.names.text_byte(start +% byte) != function_name.try_get(byte) {
                     same = false;
                     break;
                 }
@@ -891,7 +893,7 @@ fn text_stream(in text: ChunkSeq[u8]) -> ChunkSeq[u8] {
     report
 }
 
-// The raw fallback of `diagnostics()` in src/main.rs for a source over
+// The raw fallback of the diagnostics report for a source over
 // the display profile: the reason, then each diagnostic's code and
 // message (cut to whole characters) and raw byte span, up to
 // `MAX_RAW_DIAGNOSTICS`.
@@ -934,7 +936,7 @@ fn raw_report(in fields: Slice[u8]) -> ChunkSeq[u8] {
     if count > MAX_RAW_DIAGNOSTICS {
         fmt{
             inout r#out;
-            write_u64(wrapping_sub(count, MAX_RAW_DIAGNOSTICS)),
+            write_u64(count -% MAX_RAW_DIAGNOSTICS),
             write_str(in " additional compiler errors exceed the display profile\n")
         };
     }
@@ -950,14 +952,14 @@ fn put_chars(inout r#out: ChunkSeq[u8], in b: Slice[u8], max: u64) {
             if chars == max {
                 break;
             }
-            chars = wrapping_add(chars, 1);
+            chars = chars +% 1;
         }
-        end = wrapping_add(i, 1);
+        end = i +% 1;
     }
     r#out.extend(in b[0..end]);
 }
 
-// `diagnostics()`' raw fallback (src/main.rs): its reason line for a
+// The raw fallback's reason line for a
 // source over the display profile and its caps.
 const RAW_OVERSIZE: Str = "diagnostic source rendering unavailable: source exceeds the 1 MiB diagnostic display profile\n";
 const MAX_RAW_DIAGNOSTICS: u64 = 128;
@@ -972,7 +974,7 @@ pub const SUGAR_NONE: u64 = 0;
 pub const SUGAR_EXPANDED: u64 = 1;
 const SUGAR_ERROR: u64 = 2;
 
-// The report tags of driver/front.rs (`emit_report` in lib.ves reads them).
+// The report tags (`emit_report` in lib.ves reads them).
 const DIAG_JSON_SINGLE: u8 = 0;
 const DIAG_TEXT_STREAM: u8 = 2;
 const DIAG_CHUNK_LITERAL: u8 = 0;
@@ -989,6 +991,7 @@ const WORD_MASK: u64 = 7;
 // parse_words includes generator and loan diagnostics alongside syntax errors.
 const CODE_PREFIX: Str = "E";
 const CODE_DIGITS: u64 = 4;
+const DECIMAL_RADIX: u64 = 10;
 const DIGIT_ZERO: u8 = 48;
 
 // A diagnostic's words in `parse_words` before its text: code, start, end,
@@ -1002,15 +1005,15 @@ const COLOR_OFF: u64 = 0;
 
 fn put_u64_le(inout r#out: ChunkSeq[u8], v: u64) {
     for i in 0..WORD_BYTES {
-        let shift = wrapping_u32(wrapping_mul(i, BYTE_BITS));
+        let shift = wrapping_u32(i *% BYTE_BITS);
         r#out.push(wrapping_u8(wrapping_shr_u64(v, shift) & BYTE_MASK));
     }
 }
 
 // Byte `i` of a packed text that starts at word `at`.
 fn packed_byte(in w: ChunkSeq[u64], at: u64, i: u64) -> u8 {
-    let word = word_at(in w, wrapping_add(at, wrapping_shr_u64(i, WORD_SHIFT)));
-    let shift = wrapping_u32(wrapping_mul(i & WORD_MASK, BYTE_BITS));
+    let word = word_at(in w.as_slice(), at +% wrapping_shr_u64(i, WORD_SHIFT));
+    let shift = wrapping_u32((i & WORD_MASK) *% BYTE_BITS);
     wrapping_u8(wrapping_shr_u64(word, shift) & BYTE_MASK)
 }
 
@@ -1021,27 +1024,27 @@ copy struct SyntaxDiag {
     end: u64,
     len: u64,
     // The word its message's packed bytes start at.
-    text: u64
+    text: u64,
 }
 
 // The first word of the diagnostics in a `parse_words` stream.
 fn first_diagnostic(in w: ChunkSeq[u64]) -> u64 {
-    wrapping_add(word_at(in w, 1), STREAM_HEAD_WORDS)
+    (word_at(in w.as_slice(), 1) +% STREAM_HEAD_WORDS)
 }
 
 fn syntax_diag(in w: ChunkSeq[u64], at: u64) -> SyntaxDiag {
     SyntaxDiag {
-        code: word_at(in w, at),
-        start: word_at(in w, wrapping_add(at, 1)),
-        end: word_at(in w, wrapping_add(at, 2)),
-        len: word_at(in w, wrapping_add(at, 3)),
-        text: wrapping_add(at, DIAG_HEAD_WORDS)
+        code: word_at(in w.as_slice(), at),
+        start: word_at(in w.as_slice(), at +% 1),
+        end: word_at(in w.as_slice(), at +% 2),
+        len: word_at(in w.as_slice(), at +% 3),
+        text: (at +% DIAG_HEAD_WORDS),
     }
 }
 
 // The words a diagnostic takes in the stream: its head and its text's.
 fn syntax_diag_words(d: SyntaxDiag) -> u64 {
-    wrapping_add(DIAG_HEAD_WORDS, wrapping_shr_u64(wrapping_add(d.len, WORD_MASK), WORD_SHIFT))
+    (DIAG_HEAD_WORDS +% wrapping_shr_u64(d.len +% WORD_MASK, WORD_SHIFT))
 }
 
 // parse_words appends labels after the diagnostic rows. They share the
@@ -1052,17 +1055,17 @@ fn put_related(
     in w: ChunkSeq[u64],
     owner: u64,
     inout at: u64,
-    inout remaining: u64
+    inout remaining: u64,
 ) {
     let mut cursor = at;
     let mut count: u64 = 0;
     loop {
-        if remaining == 0 || word_at(in w, at) != owner {
+        if remaining == 0 || word_at(in w.as_slice(), at) != owner {
             break;
         }
-        at = wrapping_add(at, syntax_diag_words(syntax_diag(in w, at)));
-        remaining = wrapping_sub(remaining, 1);
-        count = wrapping_add(count, 1);
+        at = at +% syntax_diag_words(syntax_diag(in w, at));
+        remaining = remaining -% 1;
+        count = count +% 1;
     }
     put_u64_le(inout r#out, count);
     for _ in 0..count {
@@ -1073,11 +1076,11 @@ fn put_related(
         for i in 0..label.len {
             r#out.push(packed_byte(in w, label.text, i));
         }
-        cursor = wrapping_add(cursor, syntax_diag_words(label));
+        cursor = cursor +% syntax_diag_words(label);
     }
 }
 
-// `push_diag_fields` of driver/front.rs over every parser diagnostic.
+// The diagnostic fields of every parser diagnostic.
 pub fn syntax_fields(in w: ChunkSeq[u64]) -> ChunkSeq[u8] {
     let count = diagnostic_count(in w);
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1085,25 +1088,29 @@ pub fn syntax_fields(in w: ChunkSeq[u64]) -> ChunkSeq[u8] {
     let mut at = first_diagnostic(in w);
     let mut labels = at;
     for _ in 0..count {
-        labels = wrapping_add(labels, syntax_diag_words(syntax_diag(in w, labels)));
+        labels = labels +% syntax_diag_words(syntax_diag(in w, labels));
     }
-    let mut remaining = word_at(in w, labels);
-    labels = wrapping_add(labels, 1);
+    let mut remaining = word_at(in w.as_slice(), labels);
+    labels = labels +% 1;
     for owner in 0..count {
         let d = syntax_diag(in w, at);
-        let mut digits = ChunkSeq::new[u8]();
-        push_decimal(inout digits, d.code);
-        let width = if digits.len() < CODE_DIGITS {
+        let mut digits: u64 = 1;
+        let mut leading = d.code;
+        while leading >= DECIMAL_RADIX {
+            leading = leading / DECIMAL_RADIX;
+            digits = digits +% 1;
+        }
+        let width = if digits < CODE_DIGITS {
             CODE_DIGITS
         } else {
-            digits.len()
+            digits
         };
-        put_u64_le(inout r#out, wrapping_add(CODE_PREFIX.len(), width));
+        put_u64_le(inout r#out, CODE_PREFIX.len() +% width);
         r#out.extend(in CODE_PREFIX.as_bytes());
-        for _ in digits.len()..width {
+        for _ in digits..width {
             r#out.push(DIGIT_ZERO);
         }
-        r#out.extend(in digits.as_slice());
+        push_decimal(inout r#out, d.code);
         put_u64_le(inout r#out, d.len);
         for i in 0..d.len {
             r#out.push(packed_byte(in w, d.text, i));
@@ -1113,7 +1120,7 @@ pub fn syntax_fields(in w: ChunkSeq[u64]) -> ChunkSeq[u8] {
         put_related(inout r#out, in w, owner, inout labels, inout remaining);
         // Parser diagnostics carry no help.
         put_u64_le(inout r#out, 0);
-        at = wrapping_add(at, syntax_diag_words(d));
+        at = at +% syntax_diag_words(d);
     }
     r#out
 }
@@ -1121,23 +1128,23 @@ pub fn syntax_fields(in w: ChunkSeq[u64]) -> ChunkSeq[u8] {
 // A text of `expand_words` at word `at` (its length, then a byte a word);
 // `at` moves past it.
 fn put_word_text(inout r#out: ChunkSeq[u8], in w: ChunkSeq[u64], inout at: u64) {
-    let len = word_at(in w, at);
-    at = wrapping_add(at, 1);
+    let len = word_at(in w.as_slice(), at);
+    at = at +% 1;
     put_u64_le(inout r#out, len);
     for i in 0..len {
-        r#out.push(wrapping_u8(word_at(in w, wrapping_add(at, i)) & BYTE_MASK));
+        r#out.push(wrapping_u8(word_at(in w.as_slice(), at +% i) & BYTE_MASK));
     }
-    at = wrapping_add(at, len);
+    at = at +% len;
 }
 
 // The bytes of a text of `expand_words` at word `at`; `at` moves past it.
 fn put_word_bytes(inout r#out: ChunkSeq[u8], in w: ChunkSeq[u64], inout at: u64) {
-    let len = word_at(in w, at);
-    at = wrapping_add(at, 1);
+    let len = word_at(in w.as_slice(), at);
+    at = at +% 1;
     for i in 0..len {
-        r#out.push(wrapping_u8(word_at(in w, wrapping_add(at, i)) & BYTE_MASK));
+        r#out.push(wrapping_u8(word_at(in w.as_slice(), at +% i) & BYTE_MASK));
     }
-    at = wrapping_add(at, len);
+    at = at +% len;
 }
 
 pub fn expanded_source(in words: ChunkSeq[u64]) -> ChunkSeq[u8] {
@@ -1148,8 +1155,8 @@ pub fn expanded_source(in words: ChunkSeq[u64]) -> ChunkSeq[u8] {
 }
 
 fn next_word(in w: ChunkSeq[u64], inout at: u64) -> u64 {
-    let v = word_at(in w, at);
-    at = wrapping_add(at, 1);
+    let v = word_at(in w.as_slice(), at);
+    at = at +% 1;
     v
 }
 
@@ -1191,13 +1198,13 @@ fn expansion_message(in w: ChunkSeq[u64]) -> ChunkSeq[u8] {
 fn expansion_diagnostic_message(in b: Slice[u8]) -> ChunkSeq[u8] {
     let code_at = WORD_BYTES;
     let code_len = b.try_read_u64_le(0).unwrap_or(0);
-    let message_at = wrapping_add(code_at, code_len);
+    let message_at = code_at +% code_len;
     let message_len = b.try_read_u64_le(message_at).unwrap_or(0);
-    let message_start = wrapping_add(message_at, WORD_BYTES);
+    let message_start = message_at +% WORD_BYTES;
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     r#out.extend(in b[code_at..message_at]);
     r#out.extend(in ": ".as_bytes());
-    r#out.extend(in b[message_start..wrapping_add(message_start, message_len)]);
+    r#out.extend(in b[message_start..message_start +% message_len]);
     r#out
 }
 
@@ -1215,9 +1222,9 @@ const HARD_FIXES: u64 = 4096;
 const HARD_TEXT_BYTES: u64 = 2097152;
 const HARD_NAME_BYTES: u64 = 4096;
 
-// `size_of` of the Rust records the terminal budgets charge, on the 64-bit
-// hosts the hybrid builds for: vesper_span::DiagnosticData and Label,
-// serde_json::Value, and ariadne 0.5.1's Line and
+// The record sizes the terminal budgets charge, on 64-bit hosts: those
+// of vesper_span::DiagnosticData and Label, serde_json::Value, and
+// ariadne 0.5.1's Line and
 // Label<(&str, Range<usize>)>.
 const SIZE_DIAGNOSTIC: u64 = 128;
 const SIZE_LABEL: u64 = 48;
@@ -1237,7 +1244,7 @@ fn hard_caps() -> Caps {
         max_labels: narrow_usize(HARD_LABELS),
         max_fixes: narrow_usize(HARD_FIXES),
         max_text_bytes: narrow_usize(HARD_TEXT_BYTES),
-        max_name_bytes: narrow_usize(HARD_NAME_BYTES)
+        max_name_bytes: narrow_usize(HARD_NAME_BYTES),
     }
 }
 
@@ -1247,7 +1254,7 @@ fn record_sizes() -> Sizes {
         label: narrow_usize(SIZE_LABEL),
         value: narrow_usize(SIZE_VALUE),
         line: narrow_usize(SIZE_LINE),
-        report_label: narrow_usize(SIZE_REPORT_LABEL)
+        report_label: narrow_usize(SIZE_REPORT_LABEL),
     }
 }
 
@@ -1273,12 +1280,12 @@ fn rendered_refused(f: Failure) -> (bool, ChunkSeq[u8]) {
     (false, refusal_reason(f))
 }
 
-// `error.to_string()` of the Rust renderer's refusal in `diagnostics()`
-// (src/main.rs): `LineIndex::new`'s line budget is the span error's
-// `Debug`; every other refusal is `vesper_diagnostics::Error`'s `Display`,
-// `diagnostic rendering` and the error's `Debug` (src/port.rs maps the
-// port's `Failure` to that error), but for a line separator the shared
-// profile does not support.
+// The text of the renderer's refusal: `LineIndex::new`'s line budget is
+// the span error's `Debug`; every other refusal is the diagnostics
+// error's `Display`, `diagnostic rendering` and the error's `Debug`
+// (each `Failure` maps to one such error), but for a line separator
+// the shared profile does not
+// support.
 fn refusal_reason(f: Failure) -> ChunkSeq[u8] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     match f {
@@ -1307,8 +1314,8 @@ fn refusal_reason(f: Failure) -> ChunkSeq[u8] {
     r#out
 }
 
-// `vesper_diagnostics::Error`'s `Debug` of the port's other refusals
-// (src/port.rs `error`).
+// The diagnostics error's `Debug` of the renderer's other
+// refusals.
 fn error_name(f: Failure) -> Str {
     match f {
         Failure::SpanLimits => "Span(InvalidLimits)",
@@ -1347,36 +1354,36 @@ const LINE_ENDING_REASON: Str = "terminal source contains a line separator unsup
 const RENDERING_PREFIX: Str = "diagnostic rendering ";
 
 copy struct Reader {
-    pos: u64
+    pos: u64,
 }
 
 fn read_u64(in b: Slice[u8], inout r: Reader) -> u64 {
     let v = b.try_read_u64_le(r.pos).unwrap_or(0);
-    r.pos = wrapping_add(r.pos, WORD_BYTES);
+    r.pos = r.pos +% WORD_BYTES;
     v
 }
 
 // A text in a byte stream: its start and length.
 copy struct FieldText {
     at: u64,
-    len: u64
+    len: u64,
 }
 
 fn text_end(t: FieldText) -> u64 {
-    wrapping_add(t.at, t.len)
+    (t.at +% t.len)
 }
 
 // A length-prefixed text of `b`; `r` moves past it.
 fn read_text(in b: Slice[u8], inout r: Reader) -> FieldText {
     let len = read_u64(in b, inout r);
     let at = r.pos;
-    r.pos = wrapping_add(at, len);
-    FieldText { at: at, len: len }
+    r.pos = at +% len;
+    FieldText { at, len }
 }
 
-// `vesper_diagnostics::prepare(..).terminal(file)` of `cli()`'s renderer
-// over `fields`, through the port's `prepare_check` and `terminal`: true
-// and the report, or false and the reason of the port's refusal, for the
+// The terminal report of `fields` (`prepare(..).terminal(file)`),
+// through @vesper/diagnostics' `prepare_check` and `terminal`: true
+// and the report, or false and the reason of the refusal, for the
 // raw fallback. `prepare_check` passing implies every check of
 // `LineIndex::new` and `Diagnostics::new` for a source within
 // `HARD_SOURCE_BYTES`.
@@ -1385,7 +1392,7 @@ fn terminal_report(
     in file: Str,
     in fields: Slice[u8],
     in covered: Slice[bool],
-    dawn: Option[bool]
+    dawn: Option[bool],
 ) -> (bool, ChunkSeq[u8]) {
     // `prepare_check`'s input: seven words per diagnostic and three per
     // related label. The model: five words per diagnostic and three per
@@ -1405,9 +1412,9 @@ fn terminal_report(
         let end = read_u64(in fields, inout r);
         if let Option::Some(_) = dawn {
             if covered.try_get(next_span).unwrap_or(true) {
-                spans.push(DiagnosticSpan { report: report, start: start, end: end });
+                spans.push(DiagnosticSpan { report, start, end });
             }
-            next_span = wrapping_add(next_span, 1);
+            next_span = next_span +% 1;
         }
         let related = read_u64(in fields, inout r);
         let mut labels: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -1419,9 +1426,9 @@ fn terminal_report(
             labels.push(end);
             if let Option::Some(_) = dawn {
                 if covered.try_get(next_span).unwrap_or(true) {
-                    spans.push(DiagnosticSpan { report: report, start: start, end: end });
+                    spans.push(DiagnosticSpan { report, start, end });
                 }
-                next_span = wrapping_add(next_span, 1);
+                next_span = next_span +% 1;
             }
             let label = read_text(in fields, inout r);
             labels.push(label.len);
@@ -1445,7 +1452,7 @@ fn terminal_report(
         model.push(message.len);
         model.push(has_help);
         model.push(help.len);
-        model.push(wrapping_add(related, 1));
+        model.push(related +% 1);
         model.push(start);
         model.push(end);
         model.push(0);
@@ -1488,7 +1495,7 @@ fn terminal_report(
             in sizes,
             t.labels,
             t.text,
-            COLOR_OFF
+            COLOR_OFF,
         ))
     } with {
         return v => v,
@@ -1502,15 +1509,15 @@ fn terminal_report(
                     in r#out.as_slice(),
                     in text.as_bytes(),
                     in spans.as_slice(),
-                    light
-                )
+                    light,
+                ),
             );
         }
     }
     (ok, r#out)
 }
 
-// `parse(source, include_tests)` of src/forge_frontend/sugar.rs as a
+// The parse of `text` (with its tests under `include_tests`) as a
 // `parse_words` stream: `parser::parse_for_tests` under `--include-tests`.
 pub fn parse_for(in text: Str, include_tests: bool) -> ChunkSeq[u64] {
     if include_tests {

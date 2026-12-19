@@ -1,25 +1,35 @@
-use @vesper/ast::{Ast, expr_at, list_at, list_len, none, ExprNode};
-use @vesper/front::parse::{MODE_LIFO_BIT};
-use @vesper/check-data::types::{TyPass};
-use self::gate_diagnostic::{GateReason, GateDiagnostic, reject_gate};
-use self::unknown_types::{param_node, fn_node};
-use @vesper/check-data::util::{n32};
-use self::modal_flow::{visit};
-use self::ghost::{erased};
-use self::modes_4axis::{ERASED, annotation};
-use self::modal_state::{Local, Flow, fail, typed, bind, ProofCall, scoped_type, scoped_facts};
-use self::modal_types::{abstract_bits, requirements, compatible, conflict};
-use self::modal_graph::{graph_of};
-use self::index_binders::{index_type, generic_name};
-use self::ghost_purity::{pure_signature, check_proof_calls};
+use @vesper/ast::{Ast, EX_BLOCK, ExprNode, expr_at, list_at, list_len, none};
+use @vesper/check-data::types::TyPass;
+use @vesper/check-data::util::n32;
+use @vesper/front::parse::{MODE_CONTENDED_BIT, MODE_LIFO_BIT};
+use self::gate_diagnostic::{GateDiagnostic, GateReason, reject_gate};
+use self::ghost::erased;
+use self::ghost_purity::{check_proof_calls, ghost_result_of_runtime, pure_signature};
+use self::index_binders::{generic_name, index_type};
+use self::modal_flow::visit;
+use self::modal_graph::graph_of;
+use self::modal_signatures::typed_contract;
+use self::modal_state::{Flow, Local, ProofCall, bind, fail, scoped_facts, scoped_type, typed};
+use self::modal_storage::check_storage;
+use self::modal_types::{abstract_bits, compatible, conflict, requirements};
 use self::modal_usage::{Obligation, exhaust};
-use self::modal_signatures::{typed_contract};
-use self::modal_storage::{check_storage};
+use self::modes_4axis::{ERASED, annotation};
+use self::unknown_types::{fn_node, param_node};
+
+// The tail of `body` when the function returns a ghost value from runtime
+// code, else none.
+fn ghost_tail_of(in a: Ast, body: u32, ghost_result: bool) -> u32 {
+    if !ghost_result || body == none() {
+        return none();
+    }
+    let b = expr_at(in a, body);
+    if b.kind == EX_BLOCK { b.b } else { none() }
+}
 
 pub fn check_modal(
     in a: Ast,
     inout error: Option[GateDiagnostic],
-    inout proof_ops: ChunkSeq[ExprNode]
+    inout proof_ops: ChunkSeq[ExprNode],
 ) -> bool {
     let g = graph_of(in a, inout error);
     if let Option::Some(_) = error {
@@ -36,16 +46,17 @@ pub fn check_modal(
                 inout error,
                 GateReason::ModeMismatch,
                 widen_u64(f.start),
-                widen_u64(f.end)
+                widen_u64(f.end),
             );
             return true;
         }
-        let ghost = erased(in a, f.result);
+        let ghost = erased(in a, f.result) && !ghost_result_of_runtime(in a, n32(i));
         if ghost && !pure_signature(in a, n32(i)) {
             reject_gate(inout error, GateReason::GhostEffect, widen_u64(f.start), widen_u64(f.end));
             return true;
         }
         let mut s = Flow {
+            active: ChunkSeq::new[u32](),
             locals: ChunkSeq::new[Local](),
             stack: ChunkSeq::new[u64](),
             proof_ops: ChunkSeq::new[ExprNode](),
@@ -61,7 +72,10 @@ pub fn check_modal(
             capture_from: 0,
             closed_ghost: false,
             captures: 0,
-            returned: false
+            returned: false,
+            ghost_tail: ghost_tail_of(in a, f.body, erased(in a, f.result) && !ghost),
+            ghost_call_start: none(),
+            ghost_call_end: none(),
         };
         for j in 0..list_len(in a, f.generics) {
             let name = generic_name(in a, f.generics, j);
@@ -73,13 +87,19 @@ pub fn check_modal(
         for j in 0..list_len(in a, f.params) {
             let p = param_node(in a, list_at(in a, f.params, j));
             let mut v = scoped_type(in a, in g, p.ty, f.generics);
-            v.bits = v.bits | abstract_bits(in a, f, p.ty);
+            let mut abstraction = abstract_bits(in a, f, p.ty);
+            // An `inout` parameter is held exclusively for the call: a type
+            // parameter that only might be contended does not make it shared.
+            if p.pass == TyPass::Inout && (abstraction & MODE_CONTENDED_BIT) != 0 {
+                abstraction = abstraction ^ MODE_CONTENDED_BIT;
+            }
+            v.bits = v.bits | abstraction;
             if conflict(v.bits, annotation(in a, p.ty)) {
                 reject_gate(
                     inout error,
                     GateReason::ModeMismatch,
                     widen_u64(p.start),
-                    widen_u64(p.end)
+                    widen_u64(p.end),
                 );
                 return true;
             }
@@ -89,7 +109,7 @@ pub fn check_modal(
                     inout error,
                     GateReason::GhostLeak,
                     widen_u64(p.start),
-                    widen_u64(p.end)
+                    widen_u64(p.end),
                 );
                 return true;
             }
@@ -98,7 +118,7 @@ pub fn check_modal(
                     inout error,
                     GateReason::GhostEffect,
                     widen_u64(p.start),
-                    widen_u64(p.end)
+                    widen_u64(p.end),
                 );
                 return true;
             }
@@ -117,7 +137,7 @@ pub fn check_modal(
         }
         proof_ops.extend(in s.proof_ops.as_slice());
         calls.extend(in s.proof_calls.as_slice());
-        if let Option::Some(_) = s.stack.try_get(0) {
+        if !s.stack.is_empty() {
             fail(inout s, GateReason::Lifo, expr_at(in a, f.body));
         }
         typed_contract(in a, in g, inout s, f.result, result, expr_at(in a, f.body));

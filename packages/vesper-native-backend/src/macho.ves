@@ -1,12 +1,23 @@
 use @vesper/codegen-freestanding::util::{grow, push16, push32, push64};
+use self::elf::{
+    AARCH64_INSTRUCTION_BYTES,
+    EXPORTED,
+    GOTPCREL,
+    PC32,
+    PLT32,
+    RELOC_KIND as TEXT_RELOC_KIND,
+    RELOC_OFFSET as TEXT_RELOC_OFFSET,
+    RELOC_SYMBOL as TEXT_RELOC_SYMBOL,
+    RELOC_WORDS as TEXT_RELOC_WORDS,
+    RODATA,
+    R_AARCH64_ADR_GOT_PAGE,
+    R_AARCH64_CALL26,
+    R_AARCH64_LD64_GOT_LO12_NC,
+    TextObject,
+    UNDEFINED as TEXT_UNDEFINED,
+};
 use self::object_bytes::{fits, pad_to, valid_name};
 use self::scalar::{align_up, word_at};
-use self::elf::{
-    TextObject, EXPORTED, UNDEFINED as TEXT_UNDEFINED, RELOC_WORDS as TEXT_RELOC_WORDS,
-    RELOC_SYMBOL as TEXT_RELOC_SYMBOL, RELOC_OFFSET as TEXT_RELOC_OFFSET,
-    RELOC_KIND as TEXT_RELOC_KIND, PC32, PLT32, GOTPCREL, RODATA, AARCH64_INSTRUCTION_BYTES,
-    R_AARCH64_CALL26, R_AARCH64_ADR_GOT_PAGE, R_AARCH64_LD64_GOT_LO12_NC
-};
 
 // Object request words:
 //   (architecture, section count, symbol count, relocation count, macOS minos, file flags)
@@ -132,7 +143,7 @@ copy struct Relocations {
 }
 
 fn field(in words: Slice[u64], at: u64, index: u64) -> u64 {
-    word_at(in words, wrapping_add(at, index))
+    word_at(in words, at +% index)
 }
 
 fn name_after(in bytes: Slice[u8], left: u64, left_len: u64, right: u64, right_len: u64) -> bool {
@@ -142,8 +153,8 @@ fn name_after(in bytes: Slice[u8], left: u64, left_len: u64, right: u64, right_l
         right_len
     };
     for index in 0..common {
-        let a = bytes.try_get(wrapping_add(left, index)).unwrap_or(0);
-        let b = bytes.try_get(wrapping_add(right, index)).unwrap_or(0);
+        let a = bytes.try_get(left +% index).unwrap_or(0);
+        let b = bytes.try_get(right +% index).unwrap_or(0);
         if a != b {
             return a > b;
         }
@@ -152,8 +163,8 @@ fn name_after(in bytes: Slice[u8], left: u64, left_len: u64, right: u64, right_l
 }
 
 fn append_fixed_name(inout r#out: ChunkSeq[u8], in bytes: Slice[u8], offset: u64, size: u64) {
-    let end = wrapping_add(r#out.len(), FIXED_NAME_LEN);
-    let name = bytes[offset..wrapping_add(offset, size)];
+    let end = r#out.len() +% FIXED_NAME_LEN;
+    let name = bytes[offset..(offset +% size)];
     r#out.extend(in name);
     pad_to(inout r#out, end);
 }
@@ -208,40 +219,93 @@ const MACOS_ARM_MIN_VERSION: u64 = 0x000b0000;
 
 // Put imported symbols in lexical order for LC_DYSYMTAB and preserve
 // insertion order for locals. Relocations keep the original symbol IDs.
+// Defined symbols come first as inserted; the undefined ones follow, ordered
+// by name, with equal names in insertion order.
 fn text_symbol_order(in object: TextObject) -> ChunkSeq[u64] {
-    let mut order = ChunkSeq::new[u64]();
+    let mut order = ChunkSeq::with_capacity[u64](object.symbols.len());
+    let mut imports = ChunkSeq::new[u64]();
     for id in 0..object.symbols.len() {
         let symbol = match object.symbols.try_get(id) {
             Option::Some(value) => value,
             Option::None => return ChunkSeq::new[u64](),
         };
-        let mut pos = order.len();
-        order.push(id);
-        while pos > 0 {
-            let before = wrapping_sub(pos, 1);
-            let prev_id = order.try_get(before).unwrap_or(NO_SECTION);
-            let prev = match object.symbols.try_get(prev_id) {
-                Option::Some(value) => value,
-                Option::None => return ChunkSeq::new[u64](),
-            };
-            if prev.linkage != TEXT_UNDEFINED
-                || (symbol.linkage == TEXT_UNDEFINED
-                    && !name_after(
-                        in object.names.as_slice(),
-                        prev.name,
-                        prev.name_length,
-                        symbol.name,
-                        symbol.name_length
-                    ))
-            {
-                break;
-            }
-            let _ = order.try_set(pos, prev_id);
-            pos = before;
+        if symbol.linkage == TEXT_UNDEFINED {
+            imports.push(id);
+        } else {
+            order.push(id);
         }
-        let _ = order.try_set(pos, id);
     }
+    if !sort_imports(in object, inout imports) {
+        return ChunkSeq::new[u64]();
+    }
+    order.extend(in imports.as_slice());
     order
+}
+
+// A stable bottom-up merge sort of the undefined symbols by name. False when
+// a symbol is missing.
+fn sort_imports(in object: TextObject, inout ids: ChunkSeq[u64]) -> bool {
+    let count = ids.len();
+    let mut merged = ChunkSeq::new[u64]();
+    merged.resize(count, 0);
+    let mut width = 1;
+    while width < count {
+        let mut low = 0;
+        while low < count {
+            let middle = if (low +% width) < count {
+                low +% width
+            } else {
+                count
+            };
+            let high = if (middle +% width) < count {
+                middle +% width
+            } else {
+                count
+            };
+            let mut left = low;
+            let mut right = middle;
+            let mut next = low;
+            while next < high {
+                let left_id = ids.try_get(left).unwrap_or(0);
+                let right_id = ids.try_get(right).unwrap_or(0);
+                let take_right = if left >= middle {
+                    true
+                } else if right >= high {
+                    false
+                } else {
+                    let l = match object.symbols.try_get(left_id) {
+                        Option::Some(value) => value,
+                        Option::None => return false,
+                    };
+                    let r = match object.symbols.try_get(right_id) {
+                        Option::Some(value) => value,
+                        Option::None => return false,
+                    };
+                    name_after(
+                        in object.names.as_slice(),
+                        l.name,
+                        l.name_length,
+                        r.name,
+                        r.name_length,
+                    )
+                };
+                if take_right {
+                    merged[? next] = right_id;
+                    right = right +% 1;
+                } else {
+                    merged[? next] = left_id;
+                    left = left +% 1;
+                }
+                next = next +% 1;
+            }
+            low = high;
+        }
+        for k in 0..count {
+            ids[? k] = merged.try_get(k).unwrap_or(0);
+        }
+        width = width *% 2;
+    }
+    true
 }
 
 pub fn write_text(in object: TextObject) -> ChunkSeq[u8] {
@@ -254,13 +318,13 @@ pub fn write_text(in object: TextObject) -> ChunkSeq[u8] {
     let mut words = ChunkSeq::new[u64]();
     let relocations = object.relocations.len() / TEXT_RELOC_WORDS;
     words.push(if object.aarch64 { ARM64 } else { X86_64 });
-    let has_readonly = object.readonly.len() != 0;
+    let has_readonly = !object.readonly.is_empty();
     let last_section = if has_readonly {
         CONSTANT_SECTION
     } else {
         CODE_SECTION
     };
-    words.push(wrapping_add(last_section, 1));
+    words.push(last_section +% 1);
     words.push(object.symbols.len());
     words.push(relocations);
     words.push(
@@ -311,11 +375,17 @@ pub fn write_text(in object: TextObject) -> ChunkSeq[u8] {
         let defined = symbol.linkage != TEXT_UNDEFINED;
         let name = bytes.len();
         bytes.extend(in C_SYMBOL_PREFIX.as_bytes());
-        for j in 0..symbol.name_length {
-            bytes.push(object.names.try_get(wrapping_add(symbol.name, j)).unwrap_or(0));
+        if fits(symbol.name, symbol.name_length, object.names.len()) {
+            let to = symbol.name +% symbol.name_length;
+            let declared = object.names.as_slice();
+            bytes.extend(in declared[symbol.name..to]);
+        } else {
+            for j in 0..symbol.name_length {
+                bytes.push(object.names.try_get(symbol.name +% j).unwrap_or(0));
+            }
         }
         words.push(name);
-        words.push(wrapping_sub(bytes.len(), name));
+        words.push(bytes.len() -% name);
         words.push(
             if !defined {
                 NO_SECTION
@@ -337,10 +407,10 @@ pub fn write_text(in object: TextObject) -> ChunkSeq[u8] {
         );
     }
     for i in 0..relocations {
-        let at = wrapping_mul(i, TEXT_RELOC_WORDS);
+        let at = i *% TEXT_RELOC_WORDS;
         let (kind, relative) = match word_at(
             in object.relocations.as_slice(),
-            wrapping_add(at, TEXT_RELOC_KIND)
+            at +% TEXT_RELOC_KIND,
         ) {
             PC32 => (X86_SIGNED, R_PCREL),
             PLT32 => (X86_BRANCH, R_PCREL),
@@ -350,14 +420,9 @@ pub fn write_text(in object: TextObject) -> ChunkSeq[u8] {
             R_AARCH64_LD64_GOT_LO12_NC => (ARM_GOT_PAGEOFF12, 0),
             _ => return ChunkSeq::new[u8](),
         };
-        let id = object
-            .relocations
-            .try_get(wrapping_add(at, TEXT_RELOC_SYMBOL))
-            .unwrap_or(NO_SECTION);
+        let id = object.relocations.try_get(at +% TEXT_RELOC_SYMBOL).unwrap_or(NO_SECTION);
         words.push(CODE_SECTION);
-        words.push(
-            object.relocations.try_get(wrapping_add(at, TEXT_RELOC_OFFSET)).unwrap_or(NO_SECTION)
-        );
+        words.push(object.relocations.try_get(at +% TEXT_RELOC_OFFSET).unwrap_or(NO_SECTION));
         words.push(indices.try_get(id).unwrap_or(NO_SECTION));
         words.push(
             wrapping_shl_u64(kind, R_TYPE_SHIFT)
@@ -390,23 +455,20 @@ pub fn write_macho(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
     {
         return empty;
     }
-    let symbols_at = wrapping_add(REQUEST_HEADER, wrapping_mul(section_count, SECTION_WORDS));
-    let relocs_at = wrapping_add(symbols_at, wrapping_mul(symbol_count, SYMBOL_WORDS));
-    if wrapping_add(relocs_at, wrapping_mul(reloc_count, RELOC_WORDS)) != words.len() {
+    let symbols_at = REQUEST_HEADER +% (section_count *% SECTION_WORDS);
+    let relocs_at = symbols_at +% (symbol_count *% SYMBOL_WORDS);
+    if (relocs_at +% (reloc_count *% RELOC_WORDS)) != words.len() {
         return empty;
     }
 
-    let segment_bytes = wrapping_add(SEGMENT_HEADER, wrapping_mul(section_count, SECTION_HEADER));
+    let segment_bytes = SEGMENT_HEADER +% (section_count *% SECTION_HEADER);
     let version_bytes = if minos == 0 { 0 } else { BUILD_VERSION };
-    let command_bytes = wrapping_add(
-        segment_bytes,
-        widen_u64(wrapping_add(wrapping_add(SYMTAB, DYSYMTAB), version_bytes))
-    );
-    let file_start = wrapping_add(MACH_HEADER, command_bytes);
+    let command_bytes = segment_bytes +% widen_u64((SYMTAB +% DYSYMTAB) +% version_bytes);
+    let file_start = MACH_HEADER +% command_bytes;
     let mut sections = ChunkSeq::with_capacity[Section](section_count);
     let mut address: u64 = 0;
     for index in 0..section_count {
-        let at = wrapping_add(REQUEST_HEADER, wrapping_mul(index, SECTION_WORDS));
+        let at = REQUEST_HEADER +% (index *% SECTION_WORDS);
         let alignment = field(in words, at, SECTION_ALIGN);
         let size = field(in words, at, SECTION_SIZE);
         let kind = field(in words, at, SECTION_KIND);
@@ -415,7 +477,7 @@ pub fn write_macho(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
         let data = field(in words, at, SECTION_DATA);
         if alignment == 0
             || alignment > MAX_SECTION_ALIGNMENT
-            || (alignment & wrapping_sub(alignment, 1)) != 0
+            || (alignment & (alignment -% 1)) != 0
             || size > MAX_FILE_OFFSET
             || kind > CSTRING
             || segment_len > FIXED_NAME_LEN
@@ -430,41 +492,40 @@ pub fn write_macho(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
             address = align_up(address, alignment);
         }
         let section = Section {
-            address: address,
+            address,
             file_offset: if kind == BSS {
                 0
             } else {
-                wrapping_add(file_start, address)
+                file_start +% address
             },
-            size: size,
-            alignment: alignment,
-            kind: kind,
+            size,
+            alignment,
+            kind,
         };
         sections.push(section);
         if kind != BSS {
-            address = wrapping_add(address, size);
+            address = address +% size;
         }
     }
     let file_bytes = address;
     for index in 0..section_count {
-        let mut section = sections
-            .try_get(index)
+        let mut section = sections.try_get(index)
             .unwrap_or(Section {
                 address: 0,
                 file_offset: 0,
                 size: 0,
                 alignment: 1,
-                kind: REGULAR
+                kind: REGULAR,
             });
         if section.kind == BSS {
             address = align_up(address, section.alignment);
             section.address = address;
-            address = wrapping_add(address, section.size);
+            address = address +% section.size;
             let _ = sections.try_set(index, section);
         }
     }
-    let reloc_start = align_up(wrapping_add(file_start, file_bytes), FILE_ALIGNMENT);
-    let symtab_start = wrapping_add(reloc_start, wrapping_mul(reloc_count, RELOC_BYTES));
+    let reloc_start = align_up(file_start +% file_bytes, FILE_ALIGNMENT);
+    let symtab_start = reloc_start +% (reloc_count *% RELOC_BYTES);
     if symtab_start > MAX_FILE_OFFSET {
         return empty;
     }
@@ -477,18 +538,46 @@ pub fn write_macho(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
     let mut local_count: u64 = 0;
     let mut external_count: u64 = 0;
     let mut symbol_index: u64 = 0;
+    // The symbol table lists the local symbols, then the defined externals,
+    // then the undefined ones, each in request order: sort the request's
+    // symbols into those groups in one pass rather than one pass per group.
+    let mut group_starts = ChunkSeq::new[u64]();
+    group_starts.resize(SYMBOL_GROUPS +% 1, 0);
+    for index in 0..symbol_count {
+        let at = symbols_at +% (index *% SYMBOL_WORDS);
+        let kind = field(in words, at, SYMBOL_KIND);
+        if kind > UNDEFINED {
+            return empty;
+        }
+        let after = symbol_group(kind) +% 1;
+        let seen = group_starts.try_get(after).unwrap_or(0) +% 1;
+        group_starts[? after] = seen;
+    }
+    for group in 0..SYMBOL_GROUPS {
+        let upto = group_starts.try_get(group +% 1).unwrap_or(0)
+            +% group_starts.try_get(group).unwrap_or(0);
+        group_starts[? group +% 1] = upto;
+    }
+    let mut grouped = ChunkSeq::new[u64]();
+    grouped.resize(symbol_count, 0);
+    let mut group_next = ChunkSeq::with_capacity[u64](group_starts.len());
+    group_next.extend(in group_starts.as_slice());
+    for index in 0..symbol_count {
+        let at = symbols_at +% (index *% SYMBOL_WORDS);
+        let group = symbol_group(field(in words, at, SYMBOL_KIND));
+        let place = group_next.try_get(group).unwrap_or(0);
+        grouped[? place] = index;
+        group_next[? group] = place +% 1;
+    }
     for group in 0..SYMBOL_GROUPS {
         let mut previous: u64 = 0;
         let mut previous_len: u64 = 0;
-        for index in 0..symbol_count {
-            let at = wrapping_add(symbols_at, wrapping_mul(index, SYMBOL_WORDS));
+        let first = group_starts.try_get(group).unwrap_or(0);
+        let last = group_starts.try_get(group +% 1).unwrap_or(0);
+        for slot in first..last {
+            let index = grouped.try_get(slot).unwrap_or(0);
+            let at = symbols_at +% (index *% SYMBOL_WORDS);
             let kind = field(in words, at, SYMBOL_KIND);
-            if kind > UNDEFINED {
-                return empty;
-            }
-            if symbol_group(kind) != group {
-                continue;
-            }
             let name = field(in words, at, SYMBOL_NAME);
             let name_len = field(in words, at, SYMBOL_NAME_LEN);
             let section_id = field(in words, at, SYMBOL_SECTION);
@@ -525,29 +614,29 @@ pub fn write_macho(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
                 } else {
                     0
                 };
-                ordinal = wrapping_u8(wrapping_add(section_id, 1));
-                address = wrapping_add(section.address, value);
+                ordinal = wrapping_u8(section_id +% 1);
+                address = section.address +% value;
                 if kind == LOCAL {
-                    local_count = wrapping_add(local_count, 1);
+                    local_count = local_count +% 1;
                 } else {
-                    external_count = wrapping_add(external_count, 1);
+                    external_count = external_count +% 1;
                 }
             }
             let _ = symbol_indices.try_set(index, symbol_index);
-            symbol_index = wrapping_add(symbol_index, 1);
+            symbol_index = symbol_index +% 1;
             push32(inout symbols, wrapping_u32(strings.len()));
             symbols.push(flags);
             symbols.push(ordinal);
             push16(inout symbols, 0);
             push64(inout symbols, address);
-            let slice = bytes[name..wrapping_add(name, name_len)];
+            let slice = bytes[name..(name +% name_len)];
             strings.extend(in slice);
             strings.push(0);
         }
     }
     let padded_strings = align_up(strings.len(), FILE_ALIGNMENT);
     pad_to(inout strings, padded_strings);
-    let strings_at = wrapping_add(symtab_start, symbols.len());
+    let strings_at = symtab_start +% symbols.len();
     if !fits(strings_at, strings.len(), MAX_FILE_OFFSET) {
         return empty;
     }
@@ -558,17 +647,16 @@ pub fn write_macho(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
     for index in 0..section_count {
         let start = relocations.len();
         let first = next_reloc;
-        let section = sections
-            .try_get(index)
+        let section = sections.try_get(index)
             .unwrap_or(Section {
                 address: 0,
                 file_offset: 0,
                 size: 0,
                 alignment: 1,
-                kind: REGULAR
+                kind: REGULAR,
             });
         for ordinal in first..reloc_count {
-            let at = wrapping_add(relocs_at, wrapping_mul(ordinal, RELOC_WORDS));
+            let at = relocs_at +% (ordinal *% RELOC_WORDS);
             if field(in words, at, RELOC_SECTION) != index {
                 break;
             }
@@ -587,7 +675,7 @@ pub fn write_macho(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
                 if target >= section_count {
                     return empty;
                 }
-                wrapping_add(target, 1)
+                (target +% 1)
             };
             if section.kind == BSS
                 || offset > MAX_RELOC_OFFSET
@@ -600,25 +688,22 @@ pub fn write_macho(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
             push32(inout relocations, wrapping_u32(offset));
             push32(
                 inout relocations,
-                wrapping_u32(symbol | wrapping_shl_u64(flags, R_FLAGS_SHIFT))
+                wrapping_u32(symbol | wrapping_shl_u64(flags, R_FLAGS_SHIFT)),
             );
-            next_reloc = wrapping_add(next_reloc, 1);
+            next_reloc = next_reloc +% 1;
         }
-        let count = wrapping_sub(next_reloc, first);
+        let count = next_reloc -% first;
         ranges.push(Relocations {
-            offset: if count == 0 {
-                0
-            } else {
-                wrapping_add(reloc_start, start)
-            },
-            count: count,
+            offset: if count == 0 { 0 } else { reloc_start +% start },
+            count,
         });
     }
     if next_reloc != reloc_count {
         return empty;
     }
 
-    let mut r#out = ChunkSeq::new[u8]();
+    // The object ends with the string table: its size is known.
+    let mut r#out = ChunkSeq::with_capacity[u8](strings_at +% strings.len());
     let (cpu, subtype) = if arch == ARM64 {
         (CPU_ARM64, CPU_ARM64_ALL)
     } else {
@@ -634,7 +719,7 @@ pub fn write_macho(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
             REQUIRED_COMMANDS
         } else {
             REQUIRED_COMMANDS + 1
-        }
+        },
     );
     push32(inout r#out, wrapping_u32(command_bytes));
     push32(inout r#out, wrapping_u32(flags));
@@ -651,7 +736,7 @@ pub fn write_macho(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
     push32(inout r#out, wrapping_u32(section_count));
     push32(inout r#out, 0);
     for index in 0..section_count {
-        let at = wrapping_add(REQUEST_HEADER, wrapping_mul(index, SECTION_WORDS));
+        let at = REQUEST_HEADER +% (index *% SECTION_WORDS);
         let section = match sections.try_get(index) {
             Option::Some(section) => section,
             Option::None => return empty,
@@ -661,13 +746,13 @@ pub fn write_macho(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
             inout r#out,
             in bytes,
             field(in words, at, SECTION_NAME),
-            field(in words, at, SECTION_NAME_LEN)
+            field(in words, at, SECTION_NAME_LEN),
         );
         append_fixed_name(
             inout r#out,
             in bytes,
             field(in words, at, SEGMENT_NAME),
-            field(in words, at, SEGMENT_NAME_LEN)
+            field(in words, at, SEGMENT_NAME_LEN),
         );
         push64(inout r#out, section.address);
         push64(inout r#out, section.size);
@@ -682,7 +767,7 @@ pub fn write_macho(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
                 BSS => S_ZEROFILL,
                 CSTRING => S_CSTRING,
                 _ => 0,
-            }
+            },
         );
         push32(inout r#out, 0);
         push64(inout r#out, 0);
@@ -706,17 +791,17 @@ pub fn write_macho(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
     push32(inout r#out, wrapping_u32(local_count));
     push32(inout r#out, wrapping_u32(local_count));
     push32(inout r#out, wrapping_u32(external_count));
-    let defined = wrapping_add(local_count, external_count);
+    let defined = local_count +% external_count;
     push32(inout r#out, wrapping_u32(defined));
-    push32(inout r#out, wrapping_u32(wrapping_sub(symbol_count, defined)));
+    push32(inout r#out, wrapping_u32(symbol_count -% defined));
     let _ = grow(inout r#out, DYSYMTAB_UNUSED);
     for index in 0..section_count {
-        let at = wrapping_add(REQUEST_HEADER, wrapping_mul(index, SECTION_WORDS));
+        let at = REQUEST_HEADER +% (index *% SECTION_WORDS);
         match sections.try_get(index) {
             Option::Some(section) => if section.kind != BSS {
                 pad_to(inout r#out, section.file_offset);
                 let offset = field(in words, at, SECTION_DATA);
-                let data = bytes[offset..wrapping_add(offset, section.size)];
+                let data = bytes[offset..(offset +% section.size)];
                 r#out.extend(in data);
             },
             Option::None => return empty,

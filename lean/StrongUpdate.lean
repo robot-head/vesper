@@ -638,4 +638,118 @@ theorem call_valid_iff {args : List Argument} (valid : Valid rel h)
       · rw [frame target]
         exact valid src v found k j edge
 
+/-! Ownership-tree invariant connecting Stage 2 local/field permissions to
+    pairwise `Compatible` arguments in `StrongUpdate.Graph`. -/
+
+/-- A heap-graph walk starting from an explicit node address along a sequence
+    of field keys. -/
+inductive StoreWalk (h : Store) : Nat → List Nat → Nat → Prop where
+  | refl {i : Nat} : StoreWalk h i [] i
+  | step {i j target k : Nat} {n : Node} {rest : List Nat} :
+      h i = some n → n.field k = some j → StoreWalk h j rest target →
+      StoreWalk h i (k :: rest) target
+
+/-- A heap-graph walk starting from a local root slot along a field path. -/
+inductive TreeWalk {Slot : Type} (root : Slot → Option Nat) (h : Store) :
+    Slot → List Nat → Nat → Prop where
+  | root {s : Slot} {i : Nat} : root s = some i → TreeWalk root h s [] i
+  | field {s : Slot} {p : List Nat} {i j k : Nat} {n : Node} :
+      TreeWalk root h s p i → h i = some n → n.field k = some j →
+      TreeWalk root h s (p ++ [k]) j
+
+/-- An ownership tree over a heap store `h`: every local root resolves to a live
+    node owned by that local, and every field edge out of an owned node resolves
+    to a live child whose unique parent is `(parentAddr, fieldKey)`. -/
+structure OwnedTree (Slot : Type) (h : Store) where
+  root : Slot → Option Nat
+  parent : Nat → Option (Sum Slot (Nat × Nat))
+  root_live : ∀ s i, root s = some i → (∃ n, h i = some n) ∧ parent i = some (.inl s)
+  field_owned : ∀ i n k j, parent i ≠ none → h i = some n → n.field k = some j →
+    (∃ m, h j = some m) ∧ parent j = some (.inr (i, k))
+
+theorem owned_tree_walk_live {Slot : Type} {h : Store} (tree : OwnedTree Slot h)
+    {s : Slot} {p : List Nat} {i : Nat} (w : TreeWalk tree.root h s p i) :
+    (∃ n, h i = some n) ∧ tree.parent i ≠ none := by
+  induction w with
+  | root hr =>
+    obtain ⟨live, own⟩ := tree.root_live _ _ hr
+    exact ⟨live, by simp [own]⟩
+  | field _ hn hf ih =>
+    obtain ⟨live, own⟩ := tree.field_owned _ _ _ _ ih.2 hn hf
+    exact ⟨live, by simp [own]⟩
+
+theorem owned_tree_walk_unique {Slot : Type} {h : Store} (tree : OwnedTree Slot h)
+    {s₁ s₂ : Slot} {p₁ p₂ : List Nat} {i : Nat}
+    (w₁ : TreeWalk tree.root h s₁ p₁ i) (w₂ : TreeWalk tree.root h s₂ p₂ i) :
+    s₁ = s₂ ∧ p₁ = p₂ := by
+  induction w₁ generalizing s₂ p₂ with
+  | root hr₁ =>
+    have own₁ := (tree.root_live _ _ hr₁).2
+    cases w₂ with
+    | root hr₂ =>
+      have own₂ := (tree.root_live _ _ hr₂).2
+      rw [own₁] at own₂
+      cases own₂
+      exact ⟨rfl, rfl⟩
+    | field w₂' hn₂ hf₂ =>
+      have own₂ := (tree.field_owned _ _ _ _ (owned_tree_walk_live tree w₂').2 hn₂ hf₂).2
+      rw [own₁] at own₂
+      cases own₂
+  | field w₁' hn₁ hf₁ ih =>
+    have own₁ := (tree.field_owned _ _ _ _ (owned_tree_walk_live tree w₁').2 hn₁ hf₁).2
+    cases w₂ with
+    | root hr₂ =>
+      have own₂ := (tree.root_live _ _ hr₂).2
+      rw [own₁] at own₂
+      cases own₂
+    | field w₂' hn₂ hf₂ =>
+      have own₂ := (tree.field_owned _ _ _ _ (owned_tree_walk_live tree w₂').2 hn₂ hf₂).2
+      rw [own₁] at own₂
+      cases own₂
+      obtain ⟨rfl, rfl⟩ := ih w₂'
+      exact ⟨rfl, rfl⟩
+
+theorem owned_tree_disjoint_paths {Slot : Type} {h : Store} (tree : OwnedTree Slot h)
+    {s₁ s₂ : Slot} {p₁ p₂ : List Nat} {i j : Nat}
+    (w₁ : TreeWalk tree.root h s₁ p₁ i) (w₂ : TreeWalk tree.root h s₂ p₂ j)
+    (disjoint : s₁ ≠ s₂ ∨ (¬ p₁ <+: p₂ ∧ ¬ p₂ <+: p₁)) : i ≠ j := by
+  intro same
+  subst j
+  obtain ⟨rfl, rfl⟩ := owned_tree_walk_unique tree w₁ w₂
+  rcases disjoint with ne | ⟨notPre, _⟩
+  · exact ne rfl
+  · exact notPre (List.prefix_refl _)
+
+theorem stage2_permissions_compatible {Slot : Type} {h : Store} (tree : OwnedTree Slot h)
+    (entries : List (Slot × List Nat × Argument))
+    (walks : ∀ e ∈ entries, TreeWalk tree.root h e.1 e.2.1 e.2.2.target)
+    (checked : entries.Pairwise (fun a b =>
+      a.1 = b.1 → (a.2.1 <+: b.2.1 ∨ b.2.1 <+: a.2.1) →
+      a.2.2.replacement = none ∧ b.2.2.replacement = none)) :
+    (entries.map (fun e => e.2.2)).Pairwise Compatible := by
+  rw [List.pairwise_map]
+  induction entries with
+  | nil => simp
+  | cons x xs ih =>
+    obtain ⟨sep, tail⟩ := List.pairwise_cons.mp checked
+    apply List.pairwise_cons.mpr
+    refine ⟨?_, ih (fun e he => walks e (List.mem_cons_of_mem _ he)) tail⟩
+    intro y hy same
+    have wx := walks x List.mem_cons_self
+    have wy := walks y (List.mem_cons_of_mem _ hy)
+    obtain ⟨eqS, eqP⟩ := owned_tree_walk_unique tree wx (same.symm ▸ wy)
+    exact sep y hy eqS (Or.inl (eqP ▸ List.prefix_refl _))
+
 end Vesper.StrongUpdate.Graph
+
+#print axioms Vesper.StrongUpdate.Graph.update_iff
+#print axioms Vesper.StrongUpdate.Graph.allocate
+#print axioms Vesper.StrongUpdate.Graph.redirect_valid
+#print axioms Vesper.StrongUpdate.Graph.incoming_required
+#print axioms Vesper.StrongUpdate.Graph.alias_rejected
+#print axioms Vesper.StrongUpdate.Graph.call_result
+#print axioms Vesper.StrongUpdate.Graph.call_valid_iff
+#print axioms Vesper.StrongUpdate.Graph.owned_tree_walk_live
+#print axioms Vesper.StrongUpdate.Graph.owned_tree_walk_unique
+#print axioms Vesper.StrongUpdate.Graph.owned_tree_disjoint_paths
+#print axioms Vesper.StrongUpdate.Graph.stage2_permissions_compatible

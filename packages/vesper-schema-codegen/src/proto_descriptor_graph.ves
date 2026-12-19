@@ -1,10 +1,10 @@
-use self::{valid_proto_field_number, PROTO_MAX_FIELD_NUMBER};
-use self::proto_lexer::{valid_name};
+use self::{PROTO_MAX_FIELD_NUMBER, valid_proto_field_number};
 use self::proto_bytes::{ByteRange, LENGTH_WIRE_TYPE};
-use self::proto_interop::{scan, read_varint, RawField};
-use self::proto_scalar_codec::{int32_wire_encode};
-use self::proto_message::{Syntax};
 use self::proto_enum_features::{EnumType, resolve as resolve_enum_type};
+use self::proto_interop::{RawField, read_varint, scan};
+use self::proto_lexer::valid_name;
+use self::proto_message::Syntax;
+use self::proto_scalar_codec::int32_wire_encode;
 
 pub const SET_FILE: u64 = 1;
 const FILE_NAME: u64 = 1;
@@ -142,7 +142,7 @@ pub struct DescriptorGraph {
 }
 
 pub copy enum DescriptorRpcMode {
-    Unary,
+    ProtoUnary,
     ClientStreaming,
     ServerStreaming,
     BidirectionalStreaming,
@@ -183,10 +183,8 @@ fn payload(in data: Slice[u8], field: RawField, base: u64) -> Option[ByteRange] 
         Option::None => return Option::None,
     };
     match read_varint(in data, key.next) {
-        Option::Some(length) => Option::Some(ByteRange {
-            start: wrapping_add(base, length.next),
-            end: wrapping_add(base, field.end),
-        }),
+        Option::Some(length) =>
+            Option::Some(ByteRange { start: base +% length.next, end: base +% field.end }),
         Option::None => Option::None,
     }
 }
@@ -232,7 +230,7 @@ fn read_map_entry(in bytes: Slice[u8], limits: DescriptorLimits) -> Option[bool]
 
 fn reserved_tag_range(
     in bytes: Slice[u8],
-    limits: DescriptorLimits
+    limits: DescriptorLimits,
 ) -> Option[DescriptorReservationKind] {
     let record = match fields(in bytes, limits) {
         Option::Some(value) => value,
@@ -274,16 +272,16 @@ fn reserved_tag_range(
 fn overlaps_reservation(
     in data: Slice[u8],
     a: DescriptorReservationKind,
-    b: DescriptorReservationKind
+    b: DescriptorReservationKind,
 ) -> bool {
     match (a, b) {
         (
             DescriptorReservationKind::ReservedName(left),
-            DescriptorReservationKind::ReservedName(right)
+            DescriptorReservationKind::ReservedName(right),
         ) => data[left.start..left.end].eq(in data[right.start..right.end]),
         (
             DescriptorReservationKind::ReservedTagRange(a_start, a_end),
-            DescriptorReservationKind::ReservedTagRange(b_start, b_end)
+            DescriptorReservationKind::ReservedTagRange(b_start, b_end),
         ) => a_start < b_end && b_start < a_end,
         _ => false,
     }
@@ -292,7 +290,7 @@ fn overlaps_reservation(
 fn reserves_field(
     in data: Slice[u8],
     reservation: DescriptorReservationKind,
-    field: DescriptorField
+    field: DescriptorField,
 ) -> bool {
     match reservation {
         DescriptorReservationKind::ReservedName(name) =>
@@ -309,7 +307,7 @@ pub fn read_descriptor_reservations(
     in graph: DescriptorGraph,
     limits: DescriptorLimits,
     max_fields: u64,
-    max_reservations: u64
+    max_reservations: u64,
 ) -> Option[ChunkSeq[DescriptorReservation]] {
     let active = match read_descriptor_fields(in data, in graph, limits, max_fields) {
         Option::Some(value) => value,
@@ -352,7 +350,7 @@ pub fn read_descriptor_reservations(
                 if work == 0 {
                     return Option::None;
                 }
-                work = wrapping_sub(work, 1);
+                work = work -% 1;
                 let prior = match output.try_get(index) {
                     Option::Some(value) => value,
                     Option::None => return Option::None,
@@ -365,14 +363,14 @@ pub fn read_descriptor_reservations(
                 if work == 0 {
                     return Option::None;
                 }
-                work = wrapping_sub(work, 1);
+                work = work -% 1;
                 if field.parent == parent && reserves_field(in data, kind, field) {
                     return Option::None;
                 }
             }
-            output.push(DescriptorReservation { parent: parent, kind: kind });
+            output.push(DescriptorReservation { parent, kind });
         }
-        parent = wrapping_add(parent, 1);
+        parent = parent +% 1;
     }
     Option::Some(output)
 }
@@ -384,11 +382,11 @@ fn lookup(in graph: DescriptorGraph, in name: Slice[u8], inout work: u64) -> Opt
         if work == 0 {
             return Option::None;
         }
-        work = wrapping_sub(work, 1);
+        work = work -% 1;
         if graph.names[item.name.start..item.name.end].eq(in name) {
             return Option::Some(Option::Some(id));
         }
-        id = wrapping_add(id, 1);
+        id = id +% 1;
     }
     Option::Some(Option::None)
 }
@@ -399,7 +397,7 @@ fn add_message(
     scope: MessageScope,
     inout graph: DescriptorGraph,
     limits: DescriptorLimits,
-    inout work: u64
+    inout work: u64,
 ) -> bool {
     if scope.depth > HARD_DEPTH
         || scope.depth > limits.max_message_depth
@@ -432,7 +430,7 @@ fn add_message(
             let options = match payload(
                 in data[descriptor.start..descriptor.end],
                 field,
-                descriptor.start
+                descriptor.start,
             ) {
                 Option::Some(value) => value,
                 Option::None => return false,
@@ -450,18 +448,18 @@ fn add_message(
     if !valid_name(in data[name.start..name.end], false) {
         return false;
     }
-    let name_bytes = wrapping_sub(name.end, name.start);
-    let package_bytes = wrapping_sub(scope.package.end, scope.package.start);
+    let name_bytes = name.end -% name.start;
+    let package_bytes = scope.package.end -% scope.package.start;
     let prefix_bytes = match scope.parent_name {
-        Option::Some(parent) => wrapping_sub(parent.end, parent.start),
+        Option::Some(parent) => parent.end -% parent.start,
         Option::None => if package_bytes == 0 {
             0
         } else {
-            wrapping_add(package_bytes, 1)
+            package_bytes +% 1
         },
     };
-    let full_bytes = wrapping_add(wrapping_add(prefix_bytes, name_bytes), 1);
-    if full_bytes > wrapping_sub(limits.max_name_bytes, graph.names.len()) {
+    let full_bytes = (prefix_bytes +% name_bytes) +% 1;
+    if full_bytes > (limits.max_name_bytes -% graph.names.len()) {
         return false;
     }
     let mut full = ChunkSeq::new[u8]();
@@ -481,23 +479,23 @@ fn add_message(
     }
     let start = graph.names.len();
     graph.names.extend(in full.as_slice());
-    let full_name = ByteRange { start: start, end: graph.names.len() };
+    let full_name = ByteRange { start, end: graph.names.len() };
     graph.messages.push(DescriptorMessage {
         name: full_name,
-        descriptor: descriptor,
+        descriptor,
         map_entry: map_entry == Option::Some(true),
     });
     let nested_scope = MessageScope {
         package: scope.package,
         parent_name: Option::Some(full_name),
-        depth: wrapping_add(scope.depth, 1),
+        depth: scope.depth +% 1,
     };
     for field in record.as_slice() {
         if field.number == MESSAGE_NESTED {
             let nested = match payload(
                 in data[descriptor.start..descriptor.end],
                 field,
-                descriptor.start
+                descriptor.start,
             ) {
                 Option::Some(value) => value,
                 Option::None => return false,
@@ -513,7 +511,7 @@ fn add_message(
 fn file_package(
     in data: Slice[u8],
     file: ByteRange,
-    in record: Slice[RawField]
+    in record: Slice[RawField],
 ) -> Option[ByteRange] {
     let mut package: Option[ByteRange] = Option::None;
     for field in record {
@@ -545,7 +543,7 @@ fn add_file(
     file: ByteRange,
     inout graph: DescriptorGraph,
     limits: DescriptorLimits,
-    inout work: u64
+    inout work: u64,
 ) -> bool {
     let record = match fields(in data[file.start..file.end], limits) {
         Option::Some(value) => value,
@@ -583,7 +581,7 @@ copy struct FieldParts {
 fn field_parts(
     in data: Slice[u8],
     range: ByteRange,
-    limits: DescriptorLimits
+    limits: DescriptorLimits,
 ) -> Option[FieldParts] {
     let bytes = data[range.start..range.end];
     let record = match fields(in bytes, limits) {
@@ -663,12 +661,12 @@ fn field_parts(
         return Option::None;
     }
     Option::Some(FieldParts {
-        name: name,
-        type_name: type_name,
-        number: number,
-        label: label,
-        kind: kind,
-        oneof_index: oneof_index,
+        name,
+        type_name,
+        number,
+        label,
+        kind,
+        oneof_index,
         proto3_optional: proto3_optional == Option::Some(1),
     })
 }
@@ -679,7 +677,7 @@ fn add_reference(
     parent: u32,
     inout graph: DescriptorGraph,
     limits: DescriptorLimits,
-    inout work: u64
+    inout work: u64,
 ) -> bool {
     let field = match field_parts(in data, field_range, limits) {
         Option::Some(value) => value,
@@ -700,8 +698,8 @@ fn add_reference(
         _ => return false,
     };
     graph.references.push(DescriptorReference {
-        parent: parent,
-        child: child,
+        parent,
+        child,
         field_number: field.number,
         repeated: field.label == DescriptorLabel::Repeated,
     });
@@ -714,7 +712,7 @@ fn add_reference(
 // parents in depth-first declaration order.
 pub fn read_descriptor_graph(
     in data: Slice[u8],
-    limits: DescriptorLimits
+    limits: DescriptorLimits,
 ) -> Option[DescriptorGraph] {
     let set = match fields(in data, limits) {
         Option::Some(value) => value,
@@ -751,7 +749,7 @@ pub fn read_descriptor_graph(
                 let range = match payload(
                     in data[message.start..message.end],
                     field,
-                    message.start
+                    message.start,
                 ) {
                     Option::Some(value) => value,
                     Option::None => return Option::None,
@@ -762,7 +760,7 @@ pub fn read_descriptor_graph(
                     wrapping_u32(index),
                     inout graph,
                     limits,
-                    inout work
+                    inout work,
                 ) {
                     return Option::None;
                 }
@@ -777,7 +775,7 @@ fn named_field(
     range: ByteRange,
     parent: u32,
     oneofs: u64,
-    limits: DescriptorLimits
+    limits: DescriptorLimits,
 ) -> Option[DescriptorField] {
     let parts = match field_parts(in data, range, limits) {
         Option::Some(value) => value,
@@ -795,7 +793,7 @@ fn named_field(
             if (parts.kind != DescriptorTypeCode::Message && parts.kind != DescriptorTypeCode::Enum)
                 || value.start >= value.end
                 || data.try_get(value.start) != Option::Some(DOT)
-                || !valid_name(in data[wrapping_add(value.start, 1)..value.end], true)
+                || !valid_name(in data[(value.start +% 1)..value.end], true)
             {
                 return Option::None;
             }
@@ -820,11 +818,11 @@ fn named_field(
         _ => DescriptorCardinality::SingularOptional,
     };
     Option::Some(DescriptorField {
-        parent: parent,
+        parent,
         number: parts.number,
         kind: parts.kind,
-        cardinality: cardinality,
-        name: name,
+        cardinality,
+        name,
         type_name: parts.type_name,
         descriptor: range,
         oneof_index: parts.oneof_index,
@@ -839,7 +837,7 @@ pub fn read_descriptor_fields(
     in data: Slice[u8],
     in graph: DescriptorGraph,
     limits: DescriptorLimits,
-    max_fields: u64
+    max_fields: u64,
 ) -> Option[ChunkSeq[DescriptorField]] {
     if data.len() > limits.max_bytes || graph.messages.len() > widen_u64(limits.max_messages) {
         return Option::None;
@@ -863,7 +861,7 @@ pub fn read_descriptor_fields(
                 if item.wire_type != LENGTH_WIRE_TYPE {
                     return Option::None;
                 }
-                oneofs = wrapping_add(oneofs, 1);
+                oneofs = oneofs +% 1;
             }
         }
         let start = result.len();
@@ -884,7 +882,7 @@ pub fn read_descriptor_fields(
                     if work == 0 {
                         return Option::None;
                     }
-                    work = wrapping_sub(work, 1);
+                    work = work -% 1;
                     let prior = match result.try_get(index) {
                         Option::Some(value) => value,
                         Option::None => return Option::None,
@@ -899,7 +897,7 @@ pub fn read_descriptor_fields(
                 result.push(field);
             }
         }
-        parent = wrapping_add(parent, 1);
+        parent = parent +% 1;
     }
     Option::Some(result)
 }
@@ -911,7 +909,7 @@ pub fn read_descriptor_oneofs(
     in graph: DescriptorGraph,
     limits: DescriptorLimits,
     max_fields: u64,
-    max_oneofs: u64
+    max_oneofs: u64,
 ) -> Option[ChunkSeq[DescriptorOneof]] {
     let members = match read_descriptor_fields(in data, in graph, limits, max_fields) {
         Option::Some(value) => value,
@@ -930,7 +928,7 @@ pub fn read_descriptor_oneofs(
             limits,
             max_oneofs,
             inout result,
-            inout work
+            inout work,
         ) {
             return Option::None;
         }
@@ -942,15 +940,15 @@ pub fn read_descriptor_oneofs(
             if member.parent != parent {
                 break;
             }
-            member_index = wrapping_add(member_index, 1);
+            member_index = member_index +% 1;
             match member.oneof_index {
                 Option::Some(index) => {
-                    let slot = wrapping_add(first, index);
+                    let slot = first +% index;
                     let mut group = match result.try_get(slot) {
                         Option::Some(value) => value,
                         Option::None => return Option::None,
                     };
-                    group.member_count = wrapping_add(group.member_count, 1);
+                    group.member_count = group.member_count +% 1;
                     group.synthetic = group.synthetic || member.proto3_optional;
                     if !result.try_set(slot, group) {
                         return Option::None;
@@ -974,7 +972,7 @@ pub fn read_descriptor_oneofs(
                 return Option::None;
             }
         }
-        parent = wrapping_add(parent, 1);
+        parent = parent +% 1;
     }
     Option::Some(result)
 }
@@ -986,7 +984,7 @@ fn append_oneof_declarations(
     limits: DescriptorLimits,
     max_oneofs: u64,
     inout result: ChunkSeq[DescriptorOneof],
-    inout work: u64
+    inout work: u64,
 ) -> bool {
     let bytes = data[message.start..message.end];
     let record = match fields(in bytes, limits) {
@@ -1020,7 +1018,7 @@ fn append_oneof_declarations(
             if work == 0 {
                 return false;
             }
-            work = wrapping_sub(work, 1);
+            work = work -% 1;
             let prior = match result.try_get(index) {
                 Option::Some(value) => value,
                 Option::None => return false,
@@ -1029,14 +1027,8 @@ fn append_oneof_declarations(
                 return false;
             }
         }
-        let index = wrapping_sub(result.len(), first);
-        result.push(DescriptorOneof {
-            parent: parent,
-            index: index,
-            name: name,
-            member_count: 0,
-            synthetic: false
-        });
+        let index = result.len() -% first;
+        result.push(DescriptorOneof { parent, index, name, member_count: 0, synthetic: false });
     }
     true
 }
@@ -1045,7 +1037,7 @@ fn descriptor_text(
     in data: Slice[u8],
     in record: Slice[RawField],
     descriptor: ByteRange,
-    number: u64
+    number: u64,
 ) -> Option[ByteRange] {
     let mut found: Option[ByteRange] = Option::None;
     for field in record {
@@ -1086,7 +1078,7 @@ fn rpc_method(
     descriptor: ByteRange,
     in graph: DescriptorGraph,
     limits: DescriptorLimits,
-    inout work: u64
+    inout work: u64,
 ) -> Option[DescriptorRpcMethod] {
     let bytes = data[descriptor.start..descriptor.end];
     let record = match fields(in bytes, limits) {
@@ -1125,17 +1117,12 @@ fn rpc_method(
         Option::None => return Option::None,
     };
     let mode = match (client, server) {
-        (false, false) => DescriptorRpcMode::Unary,
+        (false, false) => DescriptorRpcMode::ProtoUnary,
         (true, false) => DescriptorRpcMode::ClientStreaming,
         (false, true) => DescriptorRpcMode::ServerStreaming,
         (true, true) => DescriptorRpcMode::BidirectionalStreaming,
     };
-    Option::Some(DescriptorRpcMethod {
-        name: name,
-        input_message: input_message,
-        output_message: output_message,
-        mode: mode
-    })
+    Option::Some(DescriptorRpcMethod { name, input_message, output_message, mode })
 }
 
 fn rpc_service(
@@ -1145,7 +1132,7 @@ fn rpc_service(
     in graph: DescriptorGraph,
     limits: DescriptorLimits,
     inout methods_left: u64,
-    inout work: u64
+    inout work: u64,
 ) -> Option[DescriptorService] {
     let bytes = data[descriptor.start..descriptor.end];
     let record = match fields(in bytes, limits) {
@@ -1165,7 +1152,7 @@ fn rpc_service(
             if methods_left == 0 {
                 return Option::None;
             }
-            methods_left = wrapping_sub(methods_left, 1);
+            methods_left = methods_left -% 1;
             let range = match payload(in bytes, field, descriptor.start) {
                 Option::Some(value) => value,
                 Option::None => return Option::None,
@@ -1181,12 +1168,12 @@ fn rpc_service(
                 {
                     return Option::None;
                 }
-                work = wrapping_sub(work, 1);
+                work = work -% 1;
             }
             methods.push(method);
         }
     }
-    Option::Some(DescriptorService { package: package, name: name, methods: methods })
+    Option::Some(DescriptorService { package, name, methods })
 }
 
 // Read services and methods in descriptor order. The message graph must come
@@ -1197,7 +1184,7 @@ pub fn read_descriptor_services(
     in graph: DescriptorGraph,
     limits: DescriptorLimits,
     max_services: u64,
-    max_methods: u64
+    max_methods: u64,
 ) -> Option[ChunkSeq[DescriptorService]] {
     let set = match fields(in data, limits) {
         Option::Some(value) => value,
@@ -1237,7 +1224,7 @@ pub fn read_descriptor_services(
                         in graph,
                         limits,
                         inout methods_left,
-                        inout work
+                        inout work,
                     ) {
                         Option::Some(value) => value,
                         Option::None => return Option::None,
@@ -1246,7 +1233,7 @@ pub fn read_descriptor_services(
                         if work == 0 {
                             return Option::None;
                         }
-                        work = wrapping_sub(work, 1);
+                        work = work -% 1;
                         if data[prior.package.start..prior.package.end]
                             .eq(in data[package.start..package.end])
                             && data[prior.name.start..prior.name.end]
@@ -1336,7 +1323,7 @@ pub fn read_descriptor_enums(
     in graph: DescriptorGraph,
     limits: DescriptorLimits,
     max_enums: u64,
-    max_values: u64
+    max_values: u64,
 ) -> Option[DescriptorEnums] {
     // Each reservation occupies at least one byte in the descriptor.
     read_descriptor_enums_with_reservations(
@@ -1345,7 +1332,7 @@ pub fn read_descriptor_enums(
         limits,
         max_enums,
         max_values,
-        limits.max_bytes
+        limits.max_bytes,
     )
 }
 
@@ -1355,7 +1342,7 @@ pub fn read_descriptor_enums_with_reservations(
     limits: DescriptorLimits,
     max_enums: u64,
     max_values: u64,
-    max_reservations: u64
+    max_reservations: u64,
 ) -> Option[DescriptorEnums] {
     let set = match fields(in data, limits) {
         Option::Some(value) => value,
@@ -1364,7 +1351,7 @@ pub fn read_descriptor_enums_with_reservations(
     let mut result = DescriptorEnums {
         names: ChunkSeq::new[u8](),
         declarations: ChunkSeq::new[DescriptorEnum](),
-        references: ChunkSeq::new[DescriptorEnumReference]()
+        references: ChunkSeq::new[DescriptorEnumReference](),
     };
     let mut work = limits.max_name_lookups;
     let mut values_left = max_values;
@@ -1408,7 +1395,7 @@ pub fn read_descriptor_enums_with_reservations(
             inout values_left,
             inout reservations_left,
             inout work,
-            inout result
+            inout result,
         ) {
             return Option::None;
         }
@@ -1428,7 +1415,7 @@ pub fn read_descriptor_enums_with_reservations(
                 }
                 break file;
             }
-            file_index = wrapping_add(file_index, 1);
+            file_index = file_index +% 1;
         };
         let record = match fields(in data[scope.start..scope.end], limits) {
             Option::Some(value) => value,
@@ -1446,7 +1433,7 @@ pub fn read_descriptor_enums_with_reservations(
             inout values_left,
             inout reservations_left,
             inout work,
-            inout result
+            inout result,
         ) {
             return Option::None;
         }
@@ -1469,12 +1456,12 @@ fn enum_references(
     in graph: DescriptorGraph,
     in enums: DescriptorEnums,
     limits: DescriptorLimits,
-    inout work: u64
+    inout work: u64,
 ) -> Option[ChunkSeq[DescriptorEnumReference]] {
     if graph.references.len() > limits.max_references {
         return Option::None;
     }
-    let cap = wrapping_sub(limits.max_references, graph.references.len());
+    let cap = limits.max_references -% graph.references.len();
     let mut result = ChunkSeq::new[DescriptorEnumReference]();
     let mut parent: u32 = 0;
     for message in graph.messages.as_slice() {
@@ -1509,19 +1496,19 @@ fn enum_references(
             let (target, enum_type) = match lookup_enum(
                 in enums,
                 in data[name.start..name.end],
-                inout work
+                inout work,
             ) {
                 Option::Some(value) => value,
                 Option::None => return Option::None,
             };
             result.push(DescriptorEnumReference {
-                parent: parent,
+                parent,
                 field_number: field.number,
-                target: target,
-                enum_type: enum_type,
+                target,
+                enum_type,
             });
         }
-        parent = wrapping_add(parent, 1);
+        parent = parent +% 1;
     }
     Option::Some(result)
 }
@@ -1529,19 +1516,19 @@ fn enum_references(
 fn lookup_enum(
     in enums: DescriptorEnums,
     in name: Slice[u8],
-    inout work: u64
+    inout work: u64,
 ) -> Option[(u64, EnumType)] {
     let mut index: u64 = 0;
     for declaration in enums.declarations {
         if work == 0 {
             return Option::None;
         }
-        work = wrapping_sub(work, 1);
+        work = work -% 1;
         let range = declaration.name;
         if name.eq(in enums.names[range.start..range.end]) {
             return Option::Some((index, declaration.enum_type));
         }
-        index = wrapping_add(index, 1);
+        index = index +% 1;
     }
     Option::None
 }
@@ -1558,7 +1545,7 @@ fn append_enums(
     inout values_left: u64,
     inout reservations_left: u64,
     inout work: u64,
-    inout result: DescriptorEnums
+    inout result.{declarations, names}: DescriptorEnums,
 ) -> bool {
     for item in record {
         if item.number != enum_field {
@@ -1583,8 +1570,8 @@ fn append_enums(
         if !valid_name(in simple_name, false) {
             return false;
         }
-        let name_size = wrapping_add(wrapping_add(prefix.len(), simple_name.len()), 1);
-        if name_size > wrapping_sub(limits.max_name_bytes, result.names.len()) {
+        let name_size = (prefix.len() +% simple_name.len()) +% 1;
+        if name_size > (limits.max_name_bytes -% result.names.len()) {
             return false;
         }
         let mut full = ChunkSeq::new[u8]();
@@ -1595,7 +1582,7 @@ fn append_enums(
             if work == 0 {
                 return false;
             }
-            work = wrapping_sub(work, 1);
+            work = work -% 1;
             if result.names[prior.name.start..prior.name.end].eq(in full.as_slice()) {
                 return false;
             }
@@ -1604,7 +1591,7 @@ fn append_enums(
             in data,
             range,
             in members.as_slice(),
-            limits
+            limits,
         ) {
             Option::Some(value) => value,
             Option::None => return false,
@@ -1612,7 +1599,7 @@ fn append_enums(
         let enum_type = match resolve_enum_type(
             file_scope.syntax,
             file_scope.enum_type,
-            override_type
+            override_type,
         ) {
             Option::Some(value) => value,
             Option::None => return false,
@@ -1624,7 +1611,7 @@ fn append_enums(
             limits,
             aliases,
             inout values_left,
-            inout work
+            inout work,
         ) {
             Option::Some(value) => value,
             Option::None => return false,
@@ -1642,7 +1629,7 @@ fn append_enums(
             in values.as_slice(),
             limits,
             inout reservations_left,
-            inout work
+            inout work,
         ) {
             Option::Some(value) => value,
             Option::None => return false,
@@ -1650,10 +1637,10 @@ fn append_enums(
         let start = result.names.len();
         result.names.extend(in full.as_slice());
         result.declarations.push(DescriptorEnum {
-            name: ByteRange { start: start, end: result.names.len() },
-            values: values,
-            reservations: reservations,
-            enum_type: enum_type
+            name: ByteRange { start, end: result.names.len() },
+            values,
+            reservations,
+            enum_type,
         });
     }
     true
@@ -1663,7 +1650,7 @@ fn enum_file_scope(
     in data: Slice[u8],
     file: ByteRange,
     in record: Slice[RawField],
-    limits: DescriptorLimits
+    limits: DescriptorLimits,
 ) -> Option[EnumFileScope] {
     let bytes = data[file.start..file.end];
     let edition = match optional_descriptor_scalar(in bytes, in record, FILE_EDITION) {
@@ -1707,7 +1694,7 @@ fn enum_file_scope(
     if resolve_enum_type(syntax, enum_type, Option::None) == Option::None {
         return Option::None;
     }
-    Option::Some(EnumFileScope { descriptor: file, syntax: syntax, enum_type: enum_type })
+    Option::Some(EnumFileScope { descriptor: file, syntax, enum_type })
 }
 
 // This projection accepts only fields whose scalar presence can be taken
@@ -1794,7 +1781,7 @@ fn enum_options(
     in data: Slice[u8],
     range: ByteRange,
     in record: Slice[RawField],
-    limits: DescriptorLimits
+    limits: DescriptorLimits,
 ) -> Option[(bool, Option[EnumType])] {
     let options = match optional_descriptor_payload(in data, range, in record, ENUM_OPTIONS) {
         Option::Some(Option::Some(value)) => value,
@@ -1808,7 +1795,7 @@ fn enum_options(
     };
     match (
         descriptor_flag(in bytes, in record.as_slice(), ENUM_ALLOW_ALIAS),
-        enum_type_feature(in data, options, in record.as_slice(), ENUM_FEATURES, limits)
+        enum_type_feature(in data, options, in record.as_slice(), ENUM_FEATURES, limits),
     ) {
         (Option::Some(aliases), Option::Some(enum_type)) => Option::Some((aliases, enum_type)),
         _ => Option::None,
@@ -1820,7 +1807,7 @@ fn enum_type_feature(
     options: ByteRange,
     in record: Slice[RawField],
     feature_field: u64,
-    limits: DescriptorLimits
+    limits: DescriptorLimits,
 ) -> Option[Option[EnumType]] {
     let feature = match optional_descriptor_payload(in data, options, in record, feature_field) {
         Option::Some(Option::Some(value)) => value,
@@ -1846,7 +1833,7 @@ fn optional_descriptor_payload(
     in data: Slice[u8],
     scope: ByteRange,
     in record: Slice[RawField],
-    number: u64
+    number: u64,
 ) -> Option[Option[ByteRange]] {
     let mut found: Option[ByteRange] = Option::None;
     for item in record {
@@ -1866,7 +1853,7 @@ fn optional_descriptor_payload(
 fn optional_descriptor_scalar(
     in data: Slice[u8],
     in record: Slice[RawField],
-    number: u64
+    number: u64,
 ) -> Option[Option[u64]] {
     let mut found: Option[u64] = Option::None;
     for item in record {
@@ -1890,7 +1877,7 @@ fn read_enum_values(
     limits: DescriptorLimits,
     aliases: bool,
     inout values_left: u64,
-    inout work: u64
+    inout work: u64,
 ) -> Option[ChunkSeq[DescriptorEnumValue]] {
     let mut values = ChunkSeq::new[DescriptorEnumValue]();
     for item in record {
@@ -1900,7 +1887,7 @@ fn read_enum_values(
         if values_left == 0 {
             return Option::None;
         }
-        values_left = wrapping_sub(values_left, 1);
+        values_left = values_left -% 1;
         let span = match payload(in data[range.start..range.end], item, range.start) {
             Option::Some(value) => value,
             Option::None => return Option::None,
@@ -1913,7 +1900,7 @@ fn read_enum_values(
             if work == 0 {
                 return Option::None;
             }
-            work = wrapping_sub(work, 1);
+            work = work -% 1;
             if (!aliases && prior.number == value.number)
                 || data[prior.name.start..prior.name.end]
                     .eq(in data[value.name.start..value.name.end])
@@ -1923,7 +1910,7 @@ fn read_enum_values(
         }
         values.push(value);
     }
-    if values.len() == 0 {
+    if values.is_empty() {
         Option::None
     } else {
         Option::Some(values)
@@ -1937,7 +1924,7 @@ fn read_enum_reservations(
     in values: Slice[DescriptorEnumValue],
     limits: DescriptorLimits,
     inout reservations_left: u64,
-    inout work: u64
+    inout work: u64,
 ) -> Option[ChunkSeq[DescriptorEnumReservation]] {
     let mut result = ChunkSeq::new[DescriptorEnumReservation]();
     for item in record {
@@ -1966,15 +1953,15 @@ fn read_enum_reservations(
             if work == 0 || enum_reservations_overlap(in data, prior, reservation) {
                 return Option::None;
             }
-            work = wrapping_sub(work, 1);
+            work = work -% 1;
         }
         for value in values {
             if work == 0 || enum_reserves_value(in data, reservation, value) {
                 return Option::None;
             }
-            work = wrapping_sub(work, 1);
+            work = work -% 1;
         }
-        reservations_left = wrapping_sub(reservations_left, 1);
+        reservations_left = reservations_left -% 1;
         result.push(reservation);
     }
     Option::Some(result)
@@ -1982,7 +1969,7 @@ fn read_enum_reservations(
 
 fn enum_reserved_numbers(
     in bytes: Slice[u8],
-    limits: DescriptorLimits
+    limits: DescriptorLimits,
 ) -> Option[DescriptorEnumReservation] {
     let record = match fields(in bytes, limits) {
         Option::Some(value) => value,
@@ -2000,16 +1987,16 @@ fn enum_reserved_numbers(
 fn enum_reservations_overlap(
     in data: Slice[u8],
     a: DescriptorEnumReservation,
-    b: DescriptorEnumReservation
+    b: DescriptorEnumReservation,
 ) -> bool {
     match (a, b) {
         (
             DescriptorEnumReservation::ReservedEnumName(x),
-            DescriptorEnumReservation::ReservedEnumName(y)
+            DescriptorEnumReservation::ReservedEnumName(y),
         ) => data[x.start..x.end].eq(in data[y.start..y.end]),
         (
             DescriptorEnumReservation::ReservedEnumNumbers(first, last),
-            DescriptorEnumReservation::ReservedEnumNumbers(other_first, other_last)
+            DescriptorEnumReservation::ReservedEnumNumbers(other_first, other_last),
         ) => first <= other_last && other_first <= last,
         _ => false,
     }
@@ -2018,7 +2005,7 @@ fn enum_reservations_overlap(
 fn enum_reserves_value(
     in data: Slice[u8],
     reservation: DescriptorEnumReservation,
-    value: DescriptorEnumValue
+    value: DescriptorEnumValue,
 ) -> bool {
     match reservation {
         DescriptorEnumReservation::ReservedEnumName(name) =>
@@ -2031,7 +2018,7 @@ fn enum_reserves_value(
 fn read_enum_value(
     in data: Slice[u8],
     range: ByteRange,
-    limits: DescriptorLimits
+    limits: DescriptorLimits,
 ) -> Option[DescriptorEnumValue] {
     let bytes = data[range.start..range.end];
     let record = match fields(in bytes, limits) {
@@ -2046,7 +2033,7 @@ fn read_enum_value(
         return Option::None;
     }
     match descriptor_int32(in bytes, in record.as_slice(), ENUM_VALUE_NUMBER) {
-        Option::Some(value) => Option::Some(DescriptorEnumValue { name: name, number: value }),
+        Option::Some(value) => Option::Some(DescriptorEnumValue { name, number: value }),
         Option::None => Option::None,
     }
 }
@@ -2054,7 +2041,7 @@ fn read_enum_value(
 fn descriptor_int32(
     in bytes: Slice[u8],
     in record: Slice[RawField],
-    field_number: u64
+    field_number: u64,
 ) -> Option[i32] {
     let mut number: Option[i32] = Option::None;
     for item in record {
@@ -2158,8 +2145,9 @@ test {
                 .as_bytes()
         );
         unknown.push(146);
-        unknown
-            .extend(in "\x03\x02\x10\x02\x62\x08\x65\x64\x69\x74\x69\x6f\x6e\x73\x70".as_bytes());
+        unknown.extend(
+            in "\x03\x02\x10\x02\x62\x08\x65\x64\x69\x74\x69\x6f\x6e\x73\x70".as_bytes()
+        );
         unknown.push(234);
         unknown.extend(in "\x07".as_bytes());
         let legacy = "\x0a\x23\x2a\x19\x0a\x06\x4c\x65\x67\x61\x63\x79\x12\x09\x0a\x05\x46\x49\x52\x53\x54\x10\x00\x1a\x04\x3a\x02\x10\x01\x62\x06\x70\x72\x6f\x74\x6f\x32";
@@ -2189,7 +2177,7 @@ test {
             limits,
             1,
             1,
-            2
+            2,
         ) {
             Option::Some(value) => value,
             Option::None => return false,
@@ -2216,7 +2204,7 @@ test {
                 limits,
                 1,
                 1,
-                1
+                1,
             )
                 == Option::None
     }
@@ -2284,7 +2272,7 @@ test {
     fn enum_value_name_is(
         in source: Slice[u8],
         value: DescriptorEnumValue,
-        in expected: Slice[u8]
+        in expected: Slice[u8],
     ) -> bool {
         source[value.name.start..value.name.end].eq(in expected)
     }
@@ -2318,7 +2306,7 @@ test {
             max_message_depth: 4,
             max_references: 4,
             max_name_bytes: 64,
-            max_name_lookups: 64
+            max_name_lookups: 64,
         }
     }
 
@@ -2428,7 +2416,7 @@ test {
     fn services_for(
         in data: Slice[u8],
         limits: DescriptorLimits,
-        max_methods: u64
+        max_methods: u64,
     ) -> Option[ChunkSeq[DescriptorService]] {
         let graph = match read_descriptor_graph(in data, limits) {
             Option::Some(value) => value,
@@ -2459,7 +2447,7 @@ test {
             let mut index: u64 = 0;
             for method in service.methods.as_slice() {
                 let (name, mode) = match index {
-                    0 => ("Unary", DescriptorRpcMode::Unary),
+                    0 => ("Unary", DescriptorRpcMode::ProtoUnary),
                     1 => ("Client", DescriptorRpcMode::ClientStreaming),
                     2 => ("Server", DescriptorRpcMode::ServerStreaming),
                     _ => ("Both", DescriptorRpcMode::BidirectionalStreaming),
@@ -2543,21 +2531,11 @@ test {
             && graph.names.as_slice().eq(in ".p.A.q.B".as_bytes())
             && graph.references.try_get(0)
                 == Option::Some(
-                    DescriptorReference {
-                        parent: 0,
-                        child: 1,
-                        field_number: 7,
-                        repeated: false,
-                    }
+                    DescriptorReference { parent: 0, child: 1, field_number: 7, repeated: false }
                 )
             && graph.references.try_get(1)
                 == Option::Some(
-                    DescriptorReference {
-                        parent: 1,
-                        child: 0,
-                        field_number: 2,
-                        repeated: true,
-                    }
+                    DescriptorReference { parent: 1, child: 0, field_number: 2, repeated: true }
                 )
     }
 
@@ -2585,21 +2563,11 @@ test {
             && graph.names.as_slice().eq(in ".p.A.p.A.B".as_bytes())
             && graph.references.try_get(0)
                 == Option::Some(
-                    DescriptorReference {
-                        parent: 0,
-                        child: 1,
-                        field_number: 7,
-                        repeated: false,
-                    }
+                    DescriptorReference { parent: 0, child: 1, field_number: 7, repeated: false }
                 )
             && graph.references.try_get(1)
                 == Option::Some(
-                    DescriptorReference {
-                        parent: 1,
-                        child: 0,
-                        field_number: 2,
-                        repeated: false,
-                    }
+                    DescriptorReference { parent: 1, child: 0, field_number: 2, repeated: false }
                 )
             && read_descriptor_graph(in bytes.as_bytes(), shallow) == Option::None
     }
@@ -2667,11 +2635,11 @@ test {
         };
         let first = DescriptorReservation {
             parent: 0,
-            kind: DescriptorReservationKind::ReservedTagRange(2, 4)
+            kind: DescriptorReservationKind::ReservedTagRange(2, 4),
         };
         let second = DescriptorReservation {
             parent: 0,
-            kind: DescriptorReservationKind::ReservedTagRange(4, 6)
+            kind: DescriptorReservationKind::ReservedTagRange(4, 6),
         };
         result.len() == 3
             && result.try_get(0) == Option::Some(first)

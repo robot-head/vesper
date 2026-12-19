@@ -6,15 +6,21 @@
 // out the family's executable definitions and makes the companions
 // `noncomputable`.
 
-use @vesper/check-data::types::{Types};
+use @vesper/check-data::types::Types;
 use @vesper/check-data::util::{add, inc, u32_at, u64_at, w};
-use @vesper/check-data::world::{set_by_symbol};
+use @vesper/check-data::world::set_by_symbol;
 use @vesper/lean-syntax::{binders_end, free_references_at, references, term_end};
 use self::build::{
-    B, D_DEF, K_DECREASING, K_DEF, K_NONCOMPUTABLE_DECREASING, K_PARTIAL, K_STRUCTURAL,
-    K_NONCOMPUTABLE_STRUCTURAL
+    B,
+    D_DEF,
+    K_DECREASING,
+    K_DEF,
+    K_NONCOMPUTABLE_DECREASING,
+    K_NONCOMPUTABLE_STRUCTURAL,
+    K_PARTIAL,
+    K_STRUCTURAL,
 };
-use self::emit::{extract};
+use self::emit::extract;
 use self::gen::{G, Y, function};
 use self::head::{Graph, scc};
 
@@ -43,10 +49,7 @@ pub struct Defs {
 }
 
 pub fn defs_new() -> Defs {
-    Defs {
-        words: ChunkSeq::new[u64](),
-        defs: ChunkSeq::new[Def](),
-    }
+    Defs { words: ChunkSeq::new[u64](), defs: ChunkSeq::new[Def]() }
 }
 
 fn wd_at(in words: Slice[u64], i: u64) -> u64 {
@@ -64,7 +67,7 @@ fn def_at(in defs: Defs, i: u64) -> Def {
             body: 0,
             end: 0,
             nullary: true,
-            block: false
+            block: false,
         },
     }
 }
@@ -93,7 +96,7 @@ fn starts_with(in builder: B, off: u64, len: u64, in prefix: Str) -> bool {
 // Copies the definitions of the module at `builder.words[0..]` (no imports, a
 // count, then the declarations) into `defs` for `owner`. False when one is
 // not a definition.
-pub fn take_module(inout builder: B, inout defs: Defs, owner: u64) -> bool {
+pub fn take_module(in builder: B, inout defs: Defs, owner: u64) -> bool {
     let words = builder.words.as_slice();
     let count = wd_at(in words, 1);
     let mut at: u64 = 2;
@@ -110,7 +113,7 @@ pub fn take_module(inout builder: B, inout defs: Defs, owner: u64) -> bool {
         let part_count = wd_at(in words, inc(name_at));
         let off = wd_at(in words, add(name_at, 2));
         let len = wd_at(in words, add(name_at, 3));
-        let binders_at = add(add(name_at, 2), wrapping_mul(part_count, 2));
+        let binders_at = add(add(name_at, 2), part_count *% 2);
         let result_at = binders_end(in words, in "", binders_at);
         let body_at = term_end(in words, in "", result_at);
         let end = term_end(in words, in "", body_at);
@@ -121,14 +124,14 @@ pub fn take_module(inout builder: B, inout defs: Defs, owner: u64) -> bool {
         let key = text_symbol(in builder, off, len);
         let block = starts_with(in builder, off, len, in "$block_");
         defs.defs.push(Def {
-            owner: owner,
-            key: key,
+            owner,
+            key,
             at: base,
-            binders: add(base, wrapping_sub(binders_at, kind_at)),
-            body: add(base, wrapping_sub(body_at, kind_at)),
-            end: add(base, wrapping_sub(end, kind_at)),
+            binders: add(base, binders_at -% kind_at),
+            body: add(base, body_at -% kind_at),
+            end: add(base, end -% kind_at),
             nullary: wd_at(in words, binders_at) == 0,
-            block: block
+            block,
         });
         at = end;
     }
@@ -138,6 +141,7 @@ pub fn take_module(inout builder: B, inout defs: Defs, owner: u64) -> bool {
 // `order_definitions`' result: declarations (a mutual group or one
 // definition each) over `members`, with each member's kind.
 pub struct Ordered {
+    reachable: ChunkSeq[u32],
     // per declaration: cyclic, first member, member count
     cyclic: ChunkSeq[bool],
     member_start: ChunkSeq[u64],
@@ -163,29 +167,28 @@ fn names_less(in builder: B, x: u32, y: u32) -> bool {
 // `order_definitions(definitions, recursive)` over `defs.defs[from..]`;
 // `reach` gets 1 at each owner in, or reaching, a recursive group.
 pub fn order(
-    inout builder: B,
+    in builder: B,
     in defs: Defs,
     from: u64,
     recursive: u64,
-    inout reach: ChunkSeq[u32]
+    track_owners: bool,
 ) -> Ordered {
-    let def_count = wrapping_sub(defs.defs.len(), from);
+    let def_count = defs.defs.len() -% from;
     let pool = match String::from_utf8(in builder.names.text.as_slice()) {
         Option::Some(s) => s,
         Option::None => String::new(),
     };
-    // definition name -> local index + 1 (a later definition wins)
-    let mut index: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    for i in 0..def_count {
-        let def = def_at(in defs, add(from, i));
-        set_by_symbol(inout index, def.key, wrapping_u32(inc(i)));
-    }
     let mut def_graph = Graph {
         adts: ChunkSeq::new[u32](),
         node_of: ChunkSeq::new[u32](),
         starts: ChunkSeq::new[u64](),
         targets: ChunkSeq::new[u32](),
     };
+    // Each definition name maps to its node index plus one (last wins).
+    for i in 0..def_count {
+        let def = def_at(in defs, add(from, i));
+        set_by_symbol(inout def_graph.node_of, def.key, wrapping_u32(inc(i)));
+    }
     let words = defs.words.as_slice();
     for i in 0..def_count {
         def_graph.adts.push(0);
@@ -199,11 +202,11 @@ pub fn order(
                 let sym = text_symbol(
                     in builder,
                     wd_at(in words, add(ref_at, 2)),
-                    wd_at(in words, add(ref_at, 3))
+                    wd_at(in words, add(ref_at, 3)),
                 );
-                let entry = u32_at(in index, w(sym));
+                let entry = u32_at(in def_graph.node_of, w(sym));
                 if sym != 4294967295 && entry != 0 {
-                    let to = wrapping_sub(entry, 1);
+                    let to = entry -% 1;
                     let mut seen = false;
                     for edge in start..def_graph.targets.len() {
                         if u32_at(in def_graph.targets, edge) == to {
@@ -219,14 +222,14 @@ pub fn order(
                             if pos <= start {
                                 break;
                             }
-                            let prev = u32_at(in def_graph.targets, wrapping_sub(pos, 1));
+                            let prev = u32_at(in def_graph.targets, pos -% 1);
                             let prev_key = def_at(in defs, add(from, w(prev))).key;
                             if !names_less(in builder, to_key, prev_key) {
                                 break;
                             }
                             let ok1 = def_graph.targets.try_set(pos, prev);
-                            let ok2 = def_graph.targets.try_set(wrapping_sub(pos, 1), to);
-                            pos = wrapping_sub(pos, 1);
+                            let ok2 = def_graph.targets.try_set(pos -% 1, to);
+                            pos = pos -% 1;
                         }
                     }
                 }
@@ -239,6 +242,7 @@ pub fn order(
     let mut tainted: ChunkSeq[bool] = ChunkSeq::with_capacity[bool](def_count);
     tainted.resize(def_count, false);
     let mut ordered = Ordered {
+        reachable: ChunkSeq::new[u32](),
         cyclic: ChunkSeq::new[bool](),
         member_start: ChunkSeq::new[u64](),
         member_count: ChunkSeq::new[u64](),
@@ -246,33 +250,35 @@ pub fn order(
         kinds: ChunkSeq::new[u64](),
     };
     let mut comp_start: u64 = 0;
-    let mut group: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut group = ChunkSeq::with_capacity[u64](def_count);
+    group.resize(def_count, 0);
     for component in 0..tarjan.ends.len() {
         let comp_end = u64_at(in tarjan.ends, component);
-        group.clear();
+        let mut size: u64 = 0;
         for k in comp_start..comp_end {
             let member = widen_u64(u32_at(in tarjan.r#out, k));
             // sorted insert
-            let mut pos = group.len();
-            group.push(member);
+            let mut pos = size;
+            group.try_set(pos, member);
+            size = inc(size);
             loop {
                 if pos == 0 {
                     break;
                 }
-                let prev = u64_at(in group, wrapping_sub(pos, 1));
+                let prev = u64_at(in group, pos -% 1);
                 if prev <= member {
                     break;
                 }
                 let ok1 = group.try_set(pos, prev);
-                let ok2 = group.try_set(wrapping_sub(pos, 1), member);
-                pos = wrapping_sub(pos, 1);
+                let ok2 = group.try_set(pos -% 1, member);
+                pos = pos -% 1;
             }
         }
         comp_start = comp_end;
         let first = wrapping_u32(u64_at(in group, 0));
-        let cyclic = group.len() > 1 || def_graph.has_edge(first, first);
+        let cyclic = size > 1 || def_graph.has_edge(first, first);
         let mut decreasing = cyclic;
-        for k in 0..group.len() {
+        for k in 0..size {
             let member = def_at(in defs, add(from, u64_at(in group, k)));
             let kind = u64_at(in defs.words, member.at);
             if kind != K_DECREASING && kind != K_STRUCTURAL {
@@ -281,7 +287,7 @@ pub fn order(
         }
         let mut reaches = cyclic && !decreasing;
         if !reaches {
-            for k in 0..group.len() {
+            for k in 0..size {
                 let member = u64_at(in group, k);
                 let edge_start = u64_at(in def_graph.starts, member);
                 let edge_end = u64_at(in def_graph.starts, inc(member));
@@ -295,23 +301,22 @@ pub fn order(
             }
         }
         if reaches {
-            for k in 0..group.len() {
+            for k in 0..size {
                 let member = u64_at(in group, k);
                 let ok = tainted.try_set(member, true);
-                let def = def_at(in defs, add(from, member));
-                loop {
-                    if reach.len() > def.owner {
-                        break;
+                if track_owners {
+                    let def = def_at(in defs, add(from, member));
+                    while ordered.reachable.len() <= def.owner {
+                        ordered.reachable.push(0);
                     }
-                    reach.push(0);
+                    ordered.reachable.try_set(def.owner, 1);
                 }
-                let ok2 = reach.try_set(def.owner, 1);
             }
         }
-        ordered.cyclic.push(cyclic && (!decreasing || group.len() > 1));
+        ordered.cyclic.push(cyclic && (!decreasing || size > 1));
         ordered.member_start.push(ordered.members.len());
-        ordered.member_count.push(group.len());
-        for k in 0..group.len() {
+        ordered.member_count.push(size);
+        for k in 0..size {
             let member = u64_at(in group, k);
             let def = def_at(in defs, add(from, member));
             ordered.members.push(add(from, member));
@@ -336,12 +341,12 @@ pub fn order(
 // else 0 or 1 against `skip_owner`), `kind` overrides every member's kind
 // (NONE: keep). Returns the number written.
 pub fn emit_ordered(
-    inout builder: B,
+    inout builder.{words}: B,
     in defs: Defs,
     in ordered: Ordered,
     in skip_owner: ChunkSeq[u32],
     use_skip: bool,
-    kind: u64
+    kind: u64,
 ) -> u64 {
     let mut count: u64 = 0;
     for k in 0..ordered.cyclic.len() {

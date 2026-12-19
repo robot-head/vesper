@@ -1,4 +1,4 @@
-use self::kernels::{FluxFrontierError, FluxZSetError, frontier_advance, consolidate_core};
+use self::kernels::{FluxFrontierError, FluxZSetError, consolidate_core, frontier_advance};
 
 const FRONTIER_SLOT: u64 = 0;
 const LIVE_HOLD: u8 = 1;
@@ -38,13 +38,7 @@ pub fn begin_ingestion(partition: u32, watermark: i64) -> FrontierTicket {
     holds.push(watermark);
     let mut live = ChunkSeq::new[u8]();
     live.push(LIVE_HOLD);
-    FrontierTicket {
-        partition: partition,
-        watermark: watermark,
-        generations: generations,
-        holds: holds,
-        live: live,
-    }
+    FrontierTicket { partition, watermark, generations, holds, live }
 }
 
 pub fn partition(in ticket: FrontierTicket) -> u32 {
@@ -57,7 +51,7 @@ pub fn watermark(in ticket: FrontierTicket) -> i64 {
 
 pub fn advance_watermark(
     sink ticket: FrontierTicket,
-    next: i64
+    next: i64,
 ) -> Result[FrontierTicket, FrontierRejection] {
     let mut current = ticket;
     let generation = current.generations.try_get(FRONTIER_SLOT).unwrap_or(0);
@@ -71,7 +65,7 @@ pub fn advance_watermark(
             FRONTIER_SLOT,
             generation,
             timestamp,
-            next
+            next,
         )
     } with {
         return value => Result::Ok(value),
@@ -79,7 +73,7 @@ pub fn advance_watermark(
     };
     match advanced {
         Result::Ok(_) => Result::Ok(current),
-        Result::Err(reason) => Result::Err(FrontierRejection { reason: reason, ticket: current }),
+        Result::Err(reason) => Result::Err(FrontierRejection { reason, ticket: current }),
     }
 }
 
@@ -99,7 +93,7 @@ pub fn ingest_batch(
     width: u64,
     in cells: Slice[i64],
     limits: IngestionLimits,
-    inout budget: u64
+    inout budget: u64,
 ) -> Result[ChunkSeq[i64], IngestionError] {
     let stride = match row_stride(in ticket, partition, width, limits) {
         Result::Ok(value) => value,
@@ -115,7 +109,7 @@ pub fn ingest_batch(
         Option::Some(value) => value,
         Option::None => return Result::Err(IngestionError::FluxIngestionInvalidShape),
     };
-    if wrapping_mul(entries, stride) != cells.len() {
+    if (entries *% stride) != cells.len() {
         return Result::Err(IngestionError::FluxIngestionInvalidShape);
     }
     if entries > limits.max_entries {
@@ -129,7 +123,7 @@ pub fn ingest_batch(
         return Result::Err(IngestionError::FluxIngestionZSetError(FluxZSetError::FluxZSetWork));
     }
     for index in 0..entries {
-        match cells.try_get(wrapping_mul(index, stride)) {
+        match cells.try_get(index *% stride) {
             Option::Some(time) if time >= ticket.watermark => (),
             Option::Some(_) => return Result::Err(IngestionError::FluxIngestionLateEvent),
             Option::None => return Result::Err(IngestionError::FluxIngestionInvalidShape),
@@ -163,12 +157,12 @@ fn row_stride(
     in ticket: FrontierTicket,
     partition_id: u32,
     width: u64,
-    limits: IngestionLimits
+    limits: IngestionLimits,
 ) -> Result[u64, IngestionError] {
     if partition_id != partition(in ticket) {
         return Result::Err(IngestionError::FluxIngestionPartitionMismatch);
     }
-    let stride = wrapping_add(width, 1);
+    let stride = width +% 1;
     if width == 0 || stride == 0 {
         return Result::Err(IngestionError::FluxIngestionInvalidShape);
     }
@@ -183,7 +177,7 @@ fn append_row(
     inout cells: ChunkSeq[i64],
     sink row: IngressRow,
     stride: u64,
-    watermark: i64
+    watermark: i64,
 ) -> Result[(), IngestionError] {
     let IngressRow { cells: row } = row;
     if row.len() != stride {
@@ -206,7 +200,7 @@ fn commit_stream_batch(
     width: u64,
     in cells: Slice[i64],
     limits: IngestionLimits,
-    inout budget: u64
+    inout budget: u64,
 ) -> Result[ChunkSeq[i64], IngestionError] {
     let mut remaining = budget;
     match ingest_batch(in ticket, partition_id, width, in cells, limits, inout remaining) {
@@ -227,7 +221,7 @@ pub fn ingest_stream[S: Stream[IngressRow]](
     width: u64,
     inout source: S,
     limits: IngestionLimits,
-    inout budget: u64
+    inout budget: u64,
 ) -> Result[IngestedStreamBatch, IngestionError] {
     let stride = match row_stride(in ticket, partition_id, width, limits) {
         Result::Ok(value) => value,
@@ -245,7 +239,7 @@ pub fn ingest_stream[S: Stream[IngressRow]](
     let mut cells = ChunkSeq::new[i64]();
     let mut count: u64 = 0;
     let mut exhausted = false;
-    while count < limits.max_entries && wrapping_sub(budget, cells.len()) >= stride {
+    while count < limits.max_entries && (budget -% cells.len()) >= stride {
         let step: Option[IngressRow] = source.next();
         match step {
             Option::Some(row) => {
@@ -253,7 +247,7 @@ pub fn ingest_stream[S: Stream[IngressRow]](
                     Result::Ok(()) => (),
                     Result::Err(error) => return Result::Err(error),
                 };
-                count = wrapping_add(count, 1);
+                count = count +% 1;
             },
             Option::None => {
                 exhausted = true;
@@ -267,7 +261,7 @@ pub fn ingest_stream[S: Stream[IngressRow]](
         width,
         in cells.as_slice(),
         limits,
-        inout budget
+        inout budget,
     ) {
         Result::Ok(updates) => Result::Ok(IngestedStreamBatch { updates, exhausted }),
         Result::Err(error) => Result::Err(error),
@@ -283,7 +277,7 @@ pub fn ingest_emitted[E: mod affine](
     width: u64,
     producer: fn() -> Result[(), E] eff [Emit[IngressRow]],
     limits: IngestionLimits,
-    inout budget: u64
+    inout budget: u64,
 ) -> Result[ChunkSeq[i64], EmittedIngestionError[E]] {
     let stride = match row_stride(in ticket, partition_id, width, limits) {
         Result::Ok(value) => value,
@@ -306,11 +300,11 @@ pub fn ingest_emitted[E: mod affine](
                     Result::Err(IngestionError::FluxIngestionZSetError(
                         FluxZSetError::FluxZSetInputEntries
                     ))
-                } else if wrapping_sub(cell_limit, cells.len()) < stride {
+                } else if (cell_limit -% cells.len()) < stride {
                     Result::Err(IngestionError::FluxIngestionZSetError(FluxZSetError::FluxZSetWork))
                 } else {
                     match append_row(inout cells, sink row, stride, progress) {
-                        Result::Ok(()) => Result::Ok((cells, wrapping_add(count, 1))),
+                        Result::Ok(()) => Result::Ok((cells, count +% 1)),
                         Result::Err(error) => Result::Err(error),
                     }
                 };
@@ -332,7 +326,7 @@ pub fn ingest_emitted[E: mod affine](
         width,
         in cells.as_slice(),
         limits,
-        inout budget
+        inout budget,
     ) {
         Result::Ok(updates) => Result::Ok(updates),
         Result::Err(error) => Result::Err(EmittedIngestionError::FluxBatchFailed(error)),
@@ -403,7 +397,7 @@ test {
             1,
             overflowing_producer,
             limits,
-            inout budget
+            inout budget,
         );
         let budget_after_errors = budget;
         let completed = ingest_emitted(in ticket, 2, 1, completed_producer, limits, inout budget);

@@ -1,0 +1,94 @@
+"""Test the reading and judging of the Stage 2 wasm probes without building anything."""
+
+load("./lib/wasm-probe.axl", "DEPS", "DIR", "EXPECT", "FUEL", "GAP", "HEAP", "LEFT", "MISSING", "PACKAGE", "REFUSED_TAG", "RUNS", "SAME", "STDERR", "STDOUT", "dependency_directory", "judge", "locate", "manifest", "outcome", "parse_probe", "probe_paths", "split_assignment", "answer_line", "judge_streams", "unescape")
+
+def _equal(actual, expected):
+    if actual != expected:
+        fail("Expected %r, got %r" % (expected, actual))
+
+def _test(ctx: TaskContext) -> int:
+    source = "// Moved from somewhere.\n// A comment with a colon: not a directive.\n// deps: @vesper/check-fip\n// expect: 42\nfn main() -> u64 { 42 }\n"
+    probe = parse_probe(source)
+    _equal(probe[EXPECT], "42")
+    _equal(probe[DEPS], ["@vesper/check-fip"])
+    _equal(probe[GAP], None)
+    _equal(probe[FUEL], None)
+    _equal(probe[HEAP], None)
+    _equal(parse_probe("// heap: 262144\n// expect: 1\n")[HEAP], "262144")
+    _equal(parse_probe("// fuel: 1500000000\n// expect: 1\n")[FUEL], "1500000000")
+    # The first line of code ends the header.
+    _equal(parse_probe("fn main() -> u64 { 1 }\n// expect: 7\n")[EXPECT], None)
+    # A directory probe's probe.txt has no slashes.
+    _equal(parse_probe("A note.\nrefused: E0200\n", comments = False)[REFUSED_TAG], ["E0200"])
+    _equal(parse_probe("// refused: E0200\n// refused: stage=x\n")[REFUSED_TAG], ["E0200", "stage=x"])
+    _equal(parse_probe("// package: packages/vesper-tool-proof\n// expect: 2\n")[PACKAGE], "packages/vesper-tool-proof")
+
+    files = parse_probe("// dir: /work = tree\n// dir: /empty\n// left: /work/a.txt = short\n// left: /work/e.txt =\n// left: /work/d/\n// missing: /empty/x\n// expect: 1\n")
+    _equal(files[DIR], ["/work = tree", "/empty"])
+    _equal(files[LEFT], ["/work/a.txt = short", "/work/e.txt =", "/work/d/"])
+    _equal(files[MISSING], ["/empty/x"])
+    _equal(parse_probe("// runs: /out/built.wasm = 42\n")[RUNS], ["/out/built.wasm = 42"])
+    _equal(parse_probe("// expect: 1\n")[RUNS], [])
+    _equal(parse_probe("// same: a/b\n// same: c\n// expect: 1\n")[SAME], ["a/b", "c"])
+    _equal(split_assignment("/work = tree"), ("/work", "tree"))
+    _equal(split_assignment("/work/e.txt ="), ("/work/e.txt", ""))
+    _equal(split_assignment("/p0"), ("/p0", ""))
+    _equal(split_assignment("a.txt = k=v"), ("a.txt", "k=v"))
+    _equal(locate(["/a", "/a/b"], "/a/b/c.txt"), (1, "c.txt"))
+    _equal(locate(["/a", "/a/b"], "/a/c.txt"), (0, "c.txt"))
+    _equal(locate(["/a", "."], "./rel.txt"), (1, "rel.txt"))
+    _equal(locate(["/a"], "/b/c.txt"), (-1, ""))
+    _equal(locate(["/a"], "/ab/c.txt"), (-1, ""))
+    _equal(parse_probe("// expect: 1\n")[DIR], [])
+
+    _equal(judge(parse_probe("// expect: 42\n"), "42"), "")
+    _equal(judge(parse_probe("// expect: 42\n"), "43"), "expected 42, got 43")
+    _equal(judge(parse_probe("// expect: trap\n"), "trap"), "")
+    _equal(judge(parse_probe("// refused: E0200\n"), "refused: E0200 no such thing"), "")
+    _equal(judge(parse_probe("// refused: E0200\n"), "7"), "expected refused with E0200, got 7")
+    _equal(judge(parse_probe("// refused: E0200\n// refused: stage=x\n"), "refused: stage=x E0200"), "")
+    _equal(judge(parse_probe("// refused: E0200\n// refused: stage=x\n"), "refused: E0200"), "expected refused with E0200 and stage=x, got refused: E0200")
+    _equal(judge(parse_probe("// expect: nonzero\n"), "7"), "")
+    _equal(judge(parse_probe("// expect: nonzero\n"), "0"), "expected nonzero, got 0")
+    _equal(judge(parse_probe("// expect: nonzero\n"), "trap"), "expected nonzero, got trap")
+    _equal(judge(parse_probe("// expect: 4\n// gap: #9\n"), "5"), "")
+    _equal(judge(parse_probe("// expect: 4\n// gap: #9\n"), "4"), "now behaves as expected: remove its `gap: #9` line")
+
+    _equal(outcome("", True, "12\n"), "12")
+    _equal(outcome("", True, "hello\n12\n"), "12")
+    _equal(answer_line("hello stdout\n42\n"), ("hello stdout\n", "42"))
+    _equal(answer_line("42\n"), ("", "42"))
+    _equal(answer_line("a\nb\n7"), ("a\nb\n", "7"))
+    _equal(unescape("a\\nb\\\\n"), "a\nb\\n")
+    streams = parse_probe("// stdout: hello stdout\\n\n// stderr: hello stderr\\n\n// expect: 42\n")
+    _equal(streams[STDOUT], "hello stdout\\n")
+    _equal(judge_streams(streams, "hello stdout\n", "hello stderr\n"), "")
+    _equal(judge_streams(streams, "hello\n", "hello stderr\n"), "wrote hello\\n to stdout, not hello stdout\\n")
+    _equal(judge_streams(parse_probe("// expect: 1\n"), "anything", "else"), "")
+    _equal(outcome("", False, ""), "trap")
+    _equal(outcome("E0201 no function\n", True, "12"), "refused: E0201 no function")
+
+    expected = '[package]\nname = "@vesper-test/x"\nversion = "0.1.0"\nedition = "2026"\n\n[dependencies]\n"@vesper/check-fip" = { version = "^0.1", path = "/repo/packages/vesper-check-fip" }\n'
+    _equal(manifest("x", ["@vesper/check-fip"]), expected)
+    _equal(dependency_directory("@vesper-std/core"), "packages/vesper-std/core")
+    _equal(dependency_directory("@vesper/native-walk=packages/vesper-codegen-walk"), "packages/vesper-codegen-walk")
+    _equal(manifest("x", ["@vesper/native-walk=packages/vesper-codegen-walk"]).splitlines()[-1], '"@vesper/native-walk" = { version = "^0.1", path = "/repo/packages/vesper-codegen-walk" }')
+    _equal(manifest("x", []), '[package]\nname = "@vesper-test/x"\nversion = "0.1.0"\nedition = "2026"\n')
+
+    tracked = [
+        "tests/wasm-probes/a/one.probe",
+        "tests/wasm-probes/b/two/probe.txt",
+        "tests/wasm-probes/b/two/wrap/src/lib.ves",
+        "tests/wasm-probes/b/two/wrap/Loom.toml",
+        "tests/other/ignored.ves",
+    ]
+    _equal(probe_paths(tracked), [("a/one", "tests/wasm-probes/a/one.probe"), ("b/two", "tests/wasm-probes/b/two")])
+    ctx.std.io.stdout.write("Passed wasm probe cases\n")
+    return 0
+
+test_wasm_probes = task(
+    kind = "wasm-probes",
+    group = ["ci", "tests"],
+    summary = "Verify the reading and judging of the Stage 2 wasm probes",
+    implementation = _test,
+)

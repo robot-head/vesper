@@ -1,17 +1,17 @@
-// @vesper/test-engine: `vesper test FILE` of the Rust-free vesper (#6606,
-// part of #2921), the unit-test half of src/test_runner.rs over the Rust-free
+// @vesper/test-engine: `vesper test FILE`, the unit-test half of the
+// test runner over the
 // `run` path. A standalone source's `test_*`, `@test` and `test { }`
 // functions run on the Vesper evaluator, one lowered program per file.
 //
 // Every unit test is reported on the `evaluator` engine and without a
-// fallback reason: the Rust-free vesper has no JIT (Matt, 2026-12-08), which
+// fallback reason: `vesper` has no JIT, which
 // the differential masks (`--engines all` runs the evaluator alone). An
 // `@test(expect_error = ...)` test is not run: the module without its
 // `expect_error` functions must check clean, each such function is checked
 // in isolation against it, and the diagnostics are verified against the spec
-// (the `checker` engine, as in Rust). What this engine does not run yet is a
+// (the `checker` engine). What this engine does not run yet is a
 // decline: property, SimPulse and budget-gate tests,
-// `--mutate`, `--doc`,
+// `--mutate`, `--doc` on a directory,
 // `--link-search`, a source that is not UTF-8, a module
 // the Vesper checker or the evaluator does not answer.
 //
@@ -21,49 +21,113 @@
 // - evaluate.ves: the checks and the evaluator.
 // - report.ves: the text and JSON reports.
 
-use @vesper/ast::{Ast};
-use @vesper/driver-front::front::{SUGAR_NONE, diagnostic_count, parse_for, syntax_fields};
-use @vesper/driver-front::front::{macro_start};
-use @vesper/sugar::driver::{ForgeRegion, expand_words, imports_none, original_span_words};
-use @vesper/driver-front::front::{
-    SUGAR_EXPANDED, expanded_source, expansion_origins, expansion_regions
-};
-use @vesper/check-diagnostics::{CheckedFields};
-use @vesper/forge-engine::policy::{checked_regions};
-use @vesper/test-runner::source::{Expanded, case_row_at, expand_cases, discover_input};
-use @vesper/test-runner::util::{location, push_decimal};
-use self::evaluate::{
-    ITEM_NONE, Negative, Outcome, Verdict, check_module, lowered_pass_two, lowered_program,
-    lowered_program_of, parse_tests, parse_without, run_negative, run_test, run_test_host
-};
-use self::mutate::{run_mutate_file};
-use self::options::{Options, parse_options};
-use self::report::{
-    Case, FileReport, all_passed, error_json, keep_report, kept_cases, kept_errors, kept_failed,
-    kept_json, kept_passed, kept_text, new_tally, report_json, report_text, total_cases,
-    total_failed, total_file_errors
-};
-use self::doctest::{run_doctest_file};
-use self::source::{
-    Probe, Source, manifest_name, probe, probe_dir, read_source, source_display, source_path,
-    walk_sources
-};
-use self::property::{PropertyResult, run_property};
-use self::simpulse::{SimPulseResult, run_simpulse};
-use self::tests::{
-    BUDGET_MAX_CYCLES, BUDGET_MAX_STACK, BUDGET_ZERO_ALLOC, Discovery, FAULT_NAMED_LAST,
-    KIND_BUDGET, KIND_NEGATIVE, KIND_PROPERTY, KIND_SIMPULSE, ROW_ENTRY_END, ROW_ENTRY_START,
-    ROW_EXTRA, ROW_ITEM, ROW_KIND, ROW_NAME, ROW_SPAN_START, ROW_SPEC_END, ROW_SPEC_START,
-    ROW_WORDS, discover_unit
-};
-use @vesper-std/fs::{is_dir_path};
+use @vesper-std/fs::is_dir_path;
+use @vesper/ast::Ast;
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/check-diagnostics::CheckedFields;
+use @vesper/cli-commands::join;
 use @vesper/driver-front::assemble::assembled_words_from;
-use @vesper/driver-front::load::{GraphRead, package_display, read_graph};
-use @vesper/cli-commands::{join};
+use @vesper/driver-front::front::{
+    SUGAR_EXPANDED,
+    SUGAR_NONE,
+    diagnostic_count,
+    expanded_source,
+    expansion_origins,
+    expansion_regions,
+    macro_start,
+    parse_for,
+    syntax_fields,
+};
 use @vesper/driver-front::host::{
-    HostSession, VsysLibrary, dh_assembled, dh_has_vsys, dh_root_files, dh_session_ast,
-    dh_session_text, dh_set_quiet, dh_vsys_ast, dh_vsys_libraries, host_session_new
+    HostSession,
+    VsysLibrary,
+    dh_file_text,
+    dh_has_vsys,
+    dh_root_files,
+    dh_session_ast,
+    dh_session_text,
+    dh_set_quiet,
+    dh_vsys_ast,
+    dh_vsys_libraries,
+    host_session_new,
+};
+use @vesper/driver-front::load::{GraphRead, SourceOverlay, package_display, read_graph_overlays};
+use @vesper/forge-engine::policy::checked_regions;
+use @vesper/sugar::driver::{ForgeRegion, expand_words, imports_none, original_span_words};
+use @vesper/test-runner::source::{Expanded, case_row_at, discover_input, expand_cases};
+use @vesper/test-runner::util::{location, push_decimal};
+use self::doctest::run_doctest_file;
+use self::evaluate::{
+    ITEM_NONE,
+    Negative,
+    Outcome,
+    Verdict,
+    check_module,
+    lowered_package_pass,
+    lowered_pass_two,
+    lowered_program,
+    lowered_program_of,
+    parse_tests,
+    parse_without,
+    run_negative,
+    run_test,
+    run_test_host,
+};
+use self::mutate::run_mutate_file;
+use self::options::{Options, parse_options};
+use self::property::{PropertyResult, run_property};
+use self::report::{
+    Case,
+    FileReport,
+    all_passed,
+    error_json,
+    keep_report,
+    kept_cases,
+    kept_errors,
+    kept_failed,
+    kept_json,
+    kept_passed,
+    kept_text,
+    new_tally,
+    report_json,
+    report_text,
+    total_cases,
+    total_failed,
+    total_file_errors,
+};
+use self::simpulse::{SimPulseResult, run_simpulse};
+use self::source::{
+    Probe,
+    Source,
+    manifest_name,
+    probe,
+    probe_dir,
+    read_source,
+    source_display,
+    source_path,
+    walk_sources,
+};
+use self::tests::{
+    BUDGET_MAX_CYCLES,
+    BUDGET_MAX_STACK,
+    BUDGET_ZERO_ALLOC,
+    Discovery,
+    FAULT_NAMED_LAST,
+    KIND_BUDGET,
+    KIND_NEGATIVE,
+    KIND_PROPERTY,
+    KIND_SIMPULSE,
+    ROW_ENTRY_END,
+    ROW_ENTRY_START,
+    ROW_EXTRA,
+    ROW_ITEM,
+    ROW_KIND,
+    ROW_NAME,
+    ROW_SPAN_START,
+    ROW_SPEC_END,
+    ROW_SPEC_START,
+    ROW_WORDS,
+    discover_unit,
 };
 
 // What running the command left: whether this engine declines it, what it
@@ -71,7 +135,7 @@ use @vesper/driver-front::host::{
 pub struct Run {
     pub declined: bool,
     pub stdout: ChunkSeq[u8],
-    pub error: ChunkSeq[u8]
+    pub error: ChunkSeq[u8],
 }
 
 const DOT_BYTE: u8 = 46;
@@ -81,6 +145,8 @@ const SEMANTIC: Str = "semantic";
 const SYNTAX: Str = "syntax";
 const FIRST_DIAGNOSTIC_OFFSET: u64 = 8;
 const WORD_BYTES: u64 = 8;
+// What a `// @case` row of a test function starts with.
+const CASE_MARKER: Str = "@case";
 
 fn declined_run() -> Run {
     Run { declined: true, stdout: ChunkSeq::new[u8](), error: ChunkSeq::new[u8]() }
@@ -101,7 +167,7 @@ fn failed_run(in o: Options, in message: Slice[u8]) -> Run {
     };
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
     error.extend(in message);
-    Run { declined: false, stdout: stdout, error: error }
+    Run { declined: false, stdout, error }
 }
 
 // `test_diagnostic` with no case wrappers: "N <kind> error(s); first: CODE
@@ -110,7 +176,7 @@ fn diagnostic_text(
     count: u64,
     in kind: Str,
     in code: Slice[u8],
-    in message: Slice[u8]
+    in message: Slice[u8],
 ) -> ChunkSeq[u8] {
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     push_decimal(inout text, count);
@@ -124,17 +190,17 @@ fn diagnostic_text(
 }
 
 fn contains(in hay: Slice[u8], in needle: Slice[u8]) -> bool {
-    if needle.len() == 0 {
+    if needle.is_empty() {
         return true;
     }
     if needle.len() > hay.len() {
         return false;
     }
-    let last = wrapping_sub(hay.len(), needle.len());
-    for start in 0..wrapping_add(last, 1) {
+    let last = hay.len() -% needle.len();
+    for start in 0..(last +% 1) {
         let mut matched = true;
         for k in 0..needle.len() {
-            if hay.try_get(wrapping_add(start, k)).unwrap_or(0) != needle.try_get(k).unwrap_or(0) {
+            if hay.try_get(start +% k).unwrap_or(0) != needle.try_get(k).unwrap_or(0) {
                 matched = false;
                 break;
             }
@@ -168,7 +234,7 @@ fn finish(in o: Options, in files: ChunkSeq[FileReport]) -> Run {
         push_decimal(inout error, total_file_errors(in files));
         error.extend(in " file error(s))".as_bytes());
     }
-    Run { declined: false, stdout: stdout, error: error }
+    Run { declined: false, stdout, error }
 }
 
 // The result once every file ran (`run_unit_suite`): a suite whose files
@@ -198,25 +264,25 @@ fn syntax_error(in text: Str, count: u64, in fields: ChunkSeq[u8]) -> ChunkSeq[u
 fn first_error(in stage: Str, count: u64, in fields: ChunkSeq[u8]) -> ChunkSeq[u8] {
     let bytes = fields.as_slice();
     let code_len = bytes.try_read_u64_le(FIRST_DIAGNOSTIC_OFFSET).unwrap_or(0);
-    let code_start = wrapping_add(FIRST_DIAGNOSTIC_OFFSET, WORD_BYTES);
-    let code_end = wrapping_add(code_start, code_len);
+    let code_start = FIRST_DIAGNOSTIC_OFFSET +% WORD_BYTES;
+    let code_end = code_start +% code_len;
     let message_len = bytes.try_read_u64_le(code_end).unwrap_or(0);
-    let message_start = wrapping_add(code_end, WORD_BYTES);
-    let message_end = wrapping_add(message_start, message_len);
+    let message_start = code_end +% WORD_BYTES;
+    let message_end = message_start +% message_len;
     diagnostic_text(
         count,
         in stage,
         in bytes[code_start..code_end],
-        in bytes[message_start..message_end]
+        in bytes[message_start..message_end],
     )
 }
 
 // The span start of the first diagnostic of the `fields`.
 fn first_start(in fields: Slice[u8]) -> u64 {
     let code_len = fields.try_read_u64_le(FIRST_DIAGNOSTIC_OFFSET).unwrap_or(0);
-    let code_end = wrapping_add(wrapping_add(FIRST_DIAGNOSTIC_OFFSET, WORD_BYTES), code_len);
+    let code_end = (FIRST_DIAGNOSTIC_OFFSET +% WORD_BYTES) +% code_len;
     let message_len = fields.try_read_u64_le(code_end).unwrap_or(0);
-    let message_end = wrapping_add(wrapping_add(code_end, WORD_BYTES), message_len);
+    let message_end = (code_end +% WORD_BYTES) +% message_len;
     fields.try_read_u64_le(message_end).unwrap_or(0)
 }
 
@@ -228,7 +294,7 @@ fn case_prefix(
     in map: ChunkSeq[u64],
     in rows: Slice[u64],
     in names: Slice[u8],
-    at: u64
+    at: u64,
 ) -> ChunkSeq[u8] {
     let mut prefix: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if let Option::Some((name_start, name_end, span_start)) = case_row_at(in rows, at) {
@@ -246,7 +312,7 @@ fn case_prefix(
 // The checks of the module `ast` of `text` without its `expect_error`
 // functions (`drop` lists their items).
 fn world_verdict(in text: Str, in ast: Ast, in drop: Slice[u64]) -> Verdict {
-    if drop.len() == 0 {
+    if drop.is_empty() {
         return check_module(in text, in ast);
     }
     check_module(in text, in parse_without(in text, in drop, ITEM_NONE))
@@ -255,7 +321,7 @@ fn world_verdict(in text: Str, in ast: Ast, in drop: Slice[u64]) -> Verdict {
 // The expansion and appended case wrappers use byte offsets in the
 // rewritten source. Report each declaration in the file the user opened.
 fn case_location(in original: Slice[u8], in map: ChunkSeq[u64], start: u64) -> (u64, u64) {
-    let offset = if map.len() == 0 {
+    let offset = if map.is_empty() {
         start
     } else {
         let (lo, _) = original_span_words(in map, start, start);
@@ -270,26 +336,26 @@ fn case_location(in original: Slice[u8], in map: ChunkSeq[u64], start: u64) -> (
 fn negative_case(
     in text: Str,
     in names: Slice[u8],
-    in rows: ChunkSeq[u64],
+    in rows: Slice[u64],
     at: u64,
     in specs: Slice[u8],
     in drop: Slice[u64],
     in regions: ChunkSeq[ForgeRegion],
     in original: Slice[u8],
-    in map: ChunkSeq[u64]
+    in map: ChunkSeq[u64],
 ) -> Option[Case] {
-    let name_start = rows.try_get(wrapping_add(at, ROW_NAME)).unwrap_or(0);
-    let entry_start = rows.try_get(wrapping_add(at, ROW_ENTRY_START)).unwrap_or(0);
-    let span_start = rows.try_get(wrapping_add(at, ROW_SPAN_START)).unwrap_or(0);
-    let item = rows.try_get(wrapping_add(at, ROW_ITEM)).unwrap_or(ITEM_NONE);
-    let spec_start = rows.try_get(wrapping_add(at, ROW_SPEC_START)).unwrap_or(0);
-    let spec_end = rows.try_get(wrapping_add(at, ROW_SPEC_END)).unwrap_or(0);
+    let name_start = rows.try_get(at +% ROW_NAME).unwrap_or(0);
+    let entry_start = rows.try_get(at +% ROW_ENTRY_START).unwrap_or(0);
+    let span_start = rows.try_get(at +% ROW_SPAN_START).unwrap_or(0);
+    let item = rows.try_get(at +% ROW_ITEM).unwrap_or(ITEM_NONE);
+    let spec_start = rows.try_get(at +% ROW_SPEC_START).unwrap_or(0);
+    let spec_end = rows.try_get(at +% ROW_SPEC_END).unwrap_or(0);
     let message = match run_negative(
         in text,
         in drop,
         item,
         in specs[spec_start..spec_end],
-        in regions
+        in regions,
     ) {
         Negative::NegativeMatched(message) => message,
         Negative::NegativeDeclined => return Option::None,
@@ -298,11 +364,11 @@ fn negative_case(
     let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
     name.extend(in names[name_start..entry_start]);
     Option::Some(Case {
-        name: name,
-        line: line,
-        column: column,
+        name,
+        line,
+        column,
         passed: true,
-        message: message,
+        message,
         has_result: false,
         result: ChunkSeq::new[u8](),
         negative: true,
@@ -310,7 +376,7 @@ fn negative_case(
         property: false,
         sim_pulse: false,
         has_pin: false,
-        pin: ChunkSeq::new[u8]()
+        pin: ChunkSeq::new[u8](),
     })
 }
 
@@ -348,7 +414,7 @@ fn budget_gate_message(budget_bits: u64) -> ChunkSeq[u8] {
 enum FileStep {
     StepDeclined,
     StepSkipped(u64),
-    StepReported(FileReport, u64)
+    StepReported(FileReport, u64),
 }
 
 // The tests of one source: a standalone file, or a module of a loaded
@@ -359,7 +425,7 @@ fn file_step(
     in original_text: Str,
     packaged: bool,
     in session: HostSession,
-    in entry_prefix: Slice[u8]
+    in entry_prefix: Slice[u8],
 ) -> FileStep eff [Ffi[RunHost]] {
     let original = original_text.as_bytes();
     let words = parse_for(in original_text, true);
@@ -384,7 +450,7 @@ fn file_step(
             let fields = syntax_fields(in words);
             return FileStep::StepReported(
                 file_error(in display, sink syntax_error(in original_text, count, in fields)),
-                0
+                0,
             );
         }
         let bytes = expanded_source(in expanded);
@@ -400,10 +466,10 @@ fn file_step(
                     sink syntax_error(
                         in rewritten.as_str(),
                         diagnostic_count(in parsed),
-                        in syntax_fields(in parsed)
-                    )
+                        in syntax_fields(in parsed),
+                    ),
                 ),
-                0
+                0,
             );
         }
         regions = expansion_regions(in expanded);
@@ -419,10 +485,7 @@ fn file_step(
     let mut cases_text = String::new();
     let mut case_rows = ChunkSeq::new[u64]();
     let mut case_names = ChunkSeq::new[u8]();
-    if contains(in source, in "@case".as_bytes()) {
-        if packaged {
-            return FileStep::StepDeclined;
-        }
+    if contains(in source, in CASE_MARKER.as_bytes()) {
         match expand_cases(in source, in initial) {
             Expanded::CasesDone(cases) => {
                 cases_text = match String::from_utf8(in cases.text.as_slice()) {
@@ -437,12 +500,12 @@ fn file_step(
             Expanded::CasesDeclined => return FileStep::StepDeclined,
         }
     }
-    let text = if case_rows.len() == 0 {
+    let text = if case_rows.is_empty() {
         input_text
     } else {
         cases_text.as_str()
     };
-    if case_rows.len() != 0 {
+    if !case_rows.is_empty() {
         // A case's arguments that do not parse fail the file, named by case.
         let parsed = parse_for(in text, true);
         let syntax = diagnostic_count(in parsed);
@@ -453,13 +516,13 @@ fn file_step(
                 in map,
                 in case_rows.as_slice(),
                 in case_names.as_slice(),
-                first_start(in fields.as_slice())
+                first_start(in fields.as_slice()),
             );
             shown.extend(in first_error(in SYNTAX, syntax, in fields).as_slice());
             return FileStep::StepReported(file_error(in display, sink shown), 0);
         }
     }
-    let ast = if case_rows.len() == 0 {
+    let ast = if case_rows.is_empty() {
         initial
     } else {
         parse_tests(in text)
@@ -468,7 +531,7 @@ fn file_step(
         in source,
         in ast,
         in case_rows.as_slice(),
-        in case_names.as_slice()
+        in case_names.as_slice(),
     );
     let (names, rows, specs) = match discover_unit(in input.as_slice(), in ast) {
         Discovery::FoundUnit(names, rows, specs) => (names, rows, specs),
@@ -481,9 +544,9 @@ fn file_step(
     let total = rows.len() / ROW_WORDS;
     let mut selected: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for t in 0..total {
-        let at = wrapping_mul(t, ROW_WORDS);
-        let name_start = rows.try_get(wrapping_add(at, ROW_NAME)).unwrap_or(0);
-        let entry_start = rows.try_get(wrapping_add(at, ROW_ENTRY_START)).unwrap_or(0);
+        let at = t *% ROW_WORDS;
+        let name_start = rows.try_get(at +% ROW_NAME).unwrap_or(0);
+        let entry_start = rows.try_get(at +% ROW_ENTRY_START).unwrap_or(0);
         if !o.has_filter
             || contains(in name_bytes[name_start..entry_start], in o.filter.as_slice())
         {
@@ -494,16 +557,16 @@ fn file_step(
     // intentional checker failures never poison them.
     let mut negatives: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for t in 0..total {
-        let at = wrapping_mul(t, ROW_WORDS);
-        if rows.try_get(wrapping_add(at, ROW_KIND)).unwrap_or(0) == KIND_NEGATIVE {
-            negatives.push(rows.try_get(wrapping_add(at, ROW_ITEM)).unwrap_or(ITEM_NONE));
+        let at = t *% ROW_WORDS;
+        if rows.try_get(at +% ROW_KIND).unwrap_or(0) == KIND_NEGATIVE {
+            negatives.push(rows.try_get(at +% ROW_ITEM).unwrap_or(ITEM_NONE));
         }
     }
     // The policy pass also typechecks. Give it the same active items as
     // world_verdict. Dropping items leaves expansion byte ranges intact.
     if count != 0 {
         let mut mapped = false;
-        let checks = if negatives.len() == 0 {
+        let checks = if negatives.is_empty() {
             checked_regions(in text, in ast, in regions, inout mapped)
         } else {
             let module = parse_without(in text, in negatives.as_slice(), ITEM_NONE);
@@ -517,19 +580,19 @@ fn file_step(
             CheckedFields::Declined(_) => return FileStep::StepDeclined,
         }
     }
-    if selected.len() == 0 {
+    if selected.is_empty() {
         return FileStep::StepSkipped(total);
     }
     // A package's negative tests are not run by this engine yet.
-    if packaged && negatives.len() != 0 {
+    if packaged && !negatives.is_empty() {
         return FileStep::StepDeclined;
     }
     let mut units: u64 = 0;
     for k in 0..selected.len() {
         let t = selected.try_get(k).unwrap_or(0);
-        let at = wrapping_mul(t, ROW_WORDS);
-        if rows.try_get(wrapping_add(at, ROW_KIND)).unwrap_or(0) != KIND_NEGATIVE {
-            units = wrapping_add(units, 1);
+        let at = t *% ROW_WORDS;
+        if rows.try_get(at +% ROW_KIND).unwrap_or(0) != KIND_NEGATIVE {
+            units = units +% 1;
         }
     }
     // The text the program's spans index: the file's own, or a package's
@@ -562,7 +625,13 @@ fn file_step(
         };
         match lowered_program_of(in joined.as_str(), in merged) {
             Option::Some(l) => l,
-            Option::None => return FileStep::StepDeclined,
+            Option::None => match lowered_package_pass(in joined.as_str(), in merged) {
+                Option::Some((l, pass_text)) => {
+                    joined = pass_text;
+                    l
+                },
+                Option::None => return FileStep::StepDeclined,
+            },
         }
     } else {
         // `world.diagnostics`: the module without its `expect_error`
@@ -575,14 +644,14 @@ fn file_step(
                     in map,
                     in case_rows.as_slice(),
                     in case_names.as_slice(),
-                    start
+                    start,
                 );
                 shown.extend(
                     in diagnostic_text(
                         count,
                         in SEMANTIC,
                         in code.as_slice(),
-                        in message.as_slice()
+                        in message.as_slice(),
                     )
                         .as_slice()
                 );
@@ -598,13 +667,13 @@ fn file_step(
                 match negative_case(
                     in text,
                     in names.as_slice(),
-                    in rows,
-                    wrapping_mul(t, ROW_WORDS),
+                    in rows.as_slice(),
+                    t *% ROW_WORDS,
                     in specs.as_slice(),
                     in negatives.as_slice(),
                     in regions,
                     in original,
-                    in map
+                    in map,
                 ) {
                     Option::Some(c) => cases.push(sink c),
                     Option::None => return FileStep::StepDeclined,
@@ -613,13 +682,8 @@ fn file_step(
             let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
             shown.extend(in display);
             return FileStep::StepReported(
-                FileReport {
-                    display: shown,
-                    has_error: false,
-                    error: ChunkSeq::new[u8](),
-                    cases: cases
-                },
-                total
+                FileReport { display: shown, has_error: false, error: ChunkSeq::new[u8](), cases },
+                total,
             );
         }
         match lowered_program(in text, in negatives.as_slice()) {
@@ -627,7 +691,7 @@ fn file_step(
             Option::None =>
                 match lowered_pass_two(
                     in text,
-                    in parse_without(in text, in negatives.as_slice(), ITEM_NONE)
+                    in parse_without(in text, in negatives.as_slice(), ITEM_NONE),
                 )
             {
                 Option::Some((l, pass_two_text)) => {
@@ -638,34 +702,34 @@ fn file_step(
             },
         }
     };
-    let use_joined = packaged || joined.len() != 0;
+    let use_joined = packaged || !joined.is_empty();
     let mut cases: ChunkSeq[Case] = ChunkSeq::new[Case]();
     for k in 0..selected.len() {
         let t = selected.try_get(k).unwrap_or(0);
-        let at = wrapping_mul(t, ROW_WORDS);
-        let row_kind = rows.try_get(wrapping_add(at, ROW_KIND)).unwrap_or(0);
+        let at = t *% ROW_WORDS;
+        let row_kind = rows.try_get(at +% ROW_KIND).unwrap_or(0);
         if row_kind == KIND_NEGATIVE {
             match negative_case(
                 in text,
                 in names.as_slice(),
-                in rows,
+                in rows.as_slice(),
                 at,
                 in specs.as_slice(),
                 in negatives.as_slice(),
                 in regions,
                 in original,
-                in map
+                in map,
             ) {
                 Option::Some(c) => cases.push(sink c),
                 Option::None => return FileStep::StepDeclined,
             };
             continue;
         }
-        let name_start = rows.try_get(wrapping_add(at, ROW_NAME)).unwrap_or(0);
-        let entry_start = rows.try_get(wrapping_add(at, ROW_ENTRY_START)).unwrap_or(0);
-        let entry_end = rows.try_get(wrapping_add(at, ROW_ENTRY_END)).unwrap_or(0);
-        let span_start = rows.try_get(wrapping_add(at, ROW_SPAN_START)).unwrap_or(0);
-        let entry_name = if entry_prefix.len() == 0 {
+        let name_start = rows.try_get(at +% ROW_NAME).unwrap_or(0);
+        let entry_start = rows.try_get(at +% ROW_ENTRY_START).unwrap_or(0);
+        let entry_end = rows.try_get(at +% ROW_ENTRY_END).unwrap_or(0);
+        let span_start = rows.try_get(at +% ROW_SPAN_START).unwrap_or(0);
+        let entry_name = if entry_prefix.is_empty() {
             let mut plain: ChunkSeq[u8] = ChunkSeq::new[u8]();
             plain.extend(in name_bytes[entry_start..entry_end]);
             plain
@@ -683,35 +747,43 @@ fn file_step(
         let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
         name.extend(in name_bytes[name_start..entry_start]);
         if row_kind == KIND_PROPERTY {
-            let cases_n = rows.try_get(wrapping_add(at, ROW_EXTRA)).unwrap_or(0);
+            let cases_n = rows.try_get(at +% ROW_EXTRA).unwrap_or(0);
             let mut prop_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
             prop_name.extend(in name_bytes[name_start..entry_start]);
-            match run_property(inout program, in entry.as_str(), cases_n, o.fuel) {
+            let pin_start = rows.try_get(at +% ROW_SPEC_START).unwrap_or(0);
+            let pin_end = rows.try_get(at +% ROW_SPEC_END).unwrap_or(0);
+            match run_property(
+                inout program,
+                in entry.as_str(),
+                cases_n,
+                o.fuel,
+                in specs[pin_start..pin_end],
+            ) {
                 PropertyResult::PropertyDeclined => return FileStep::StepDeclined,
                 PropertyResult::PropertyDone(passed, message, has_pin, pin) => {
                     cases.push(Case {
                         name: prop_name,
-                        line: line,
-                        column: column,
-                        passed: passed,
-                        message: message,
+                        line,
+                        column,
+                        passed,
+                        message,
                         has_result: false,
                         result: ChunkSeq::new[u8](),
                         negative: false,
                         budget_gate: false,
                         property: true,
                         sim_pulse: false,
-                        has_pin: has_pin,
-                        pin: pin
+                        has_pin,
+                        pin,
                     });
                 },
             };
             continue;
         }
         if row_kind == KIND_SIMPULSE {
-            let schedules_n = rows.try_get(wrapping_add(at, ROW_EXTRA)).unwrap_or(0);
-            let spec_start = rows.try_get(wrapping_add(at, ROW_SPEC_START)).unwrap_or(0);
-            let spec_end = rows.try_get(wrapping_add(at, ROW_SPEC_END)).unwrap_or(0);
+            let schedules_n = rows.try_get(at +% ROW_EXTRA).unwrap_or(0);
+            let spec_start = rows.try_get(at +% ROW_SPEC_START).unwrap_or(0);
+            let spec_end = rows.try_get(at +% ROW_SPEC_END).unwrap_or(0);
             let mut spec_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
             spec_bytes.extend(in specs[spec_start..spec_end]);
             let mut sc = @vesper/test-runner::words::cursor_new(sink spec_bytes);
@@ -730,16 +802,16 @@ fn file_step(
                 profile,
                 seed,
                 in custom.as_slice(),
-                o.fuel
+                o.fuel,
             ) {
                 SimPulseResult::SimPulseDeclined => return FileStep::StepDeclined,
                 SimPulseResult::SimPulseDone(passed, message) => {
                     cases.push(Case {
                         name: sim_name,
-                        line: line,
-                        column: column,
-                        passed: passed,
-                        message: message,
+                        line,
+                        column,
+                        passed,
+                        message,
                         has_result: false,
                         result: ChunkSeq::new[u8](),
                         negative: false,
@@ -747,7 +819,7 @@ fn file_step(
                         property: false,
                         sim_pulse: true,
                         has_pin: false,
-                        pin: ChunkSeq::new[u8]()
+                        pin: ChunkSeq::new[u8](),
                     });
                 },
             };
@@ -755,7 +827,7 @@ fn file_step(
         }
         let is_budget_gate = row_kind == KIND_BUDGET;
         let budget_bits = if is_budget_gate {
-            rows.try_get(wrapping_add(at, ROW_EXTRA)).unwrap_or(0)
+            rows.try_get(at +% ROW_EXTRA).unwrap_or(0)
         } else {
             0
         };
@@ -766,7 +838,7 @@ fn file_step(
                 in entry.as_str(),
                 o.fuel,
                 in libraries.as_slice(),
-                o.json
+                o.json,
             )
         } else if use_joined {
             run_test(in joined.as_str(), inout program, in entry.as_str(), o.fuel)
@@ -795,19 +867,19 @@ fn file_step(
                     Option::None => false,
                 };
                 cases.push(Case {
-                    name: name,
-                    line: line,
-                    column: column,
+                    name,
+                    line,
+                    column,
                     passed: final_passed,
                     message: final_message,
-                    has_result: has_result,
+                    has_result,
                     result: shown,
                     negative: false,
                     budget_gate: is_budget_gate,
                     property: false,
                     sim_pulse: false,
                     has_pin: false,
-                    pin: ChunkSeq::new[u8]()
+                    pin: ChunkSeq::new[u8](),
                 });
             },
         };
@@ -815,28 +887,44 @@ fn file_step(
     let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
     shown.extend(in display);
     FileStep::StepReported(
-        FileReport { display: shown, has_error: false, error: ChunkSeq::new[u8](), cases: cases },
-        total
+        FileReport { display: shown, has_error: false, error: ChunkSeq::new[u8](), cases },
+        total,
     )
 }
 
 // The tests of the package at `root`, over one loaded program: its source
 // files' (`whole`) or only the file `o.path`'s. The package is loaded with
 // its test blocks.
-fn run_package(
-    in o: Options,
-    in root: Slice[u8],
-    whole: bool,
-    integration_follows: bool
-) -> Run eff [Ffi[StdFs], Ffi[RunHost]] {
-    let mut session = host_session_new();
-    if !load_quietly(inout session, in root) {
+fn run_package(in o: Options, in root: Slice[u8], whole: bool, integration_follows: bool) -> Run
+    eff [Ffi[StdFs], Ffi[RunHost]] {
+    let mut plain = host_session_new();
+    if !load_quietly(inout plain, in root, ChunkSeq::new[SourceOverlay]()) {
         return declined_run();
     }
-    let listing = dh_root_files(in session);
+    let listing = dh_root_files(in plain);
     let shown = package_display(in root);
     let name = manifest_name(in root);
     let wanted = display_in(in root, in o.path.as_slice());
+    // The `@case` wrappers of the files under test join their modules, so
+    // the program the tests run in holds them: the package is loaded again
+    // with the wrapped text of each such file.
+    let (overlays, wrapped) = case_overlays(
+        in plain,
+        in root,
+        in shown.as_slice(),
+        in listing.as_slice(),
+        whole,
+        in wanted.as_slice(),
+    );
+    let session = if overlays.is_empty() {
+        plain
+    } else {
+        let mut reloaded = host_session_new();
+        if !load_quietly(inout reloaded, in root, sink overlays) {
+            return declined_run();
+        }
+        reloaded
+    };
     let mut files: ChunkSeq[FileReport] = ChunkSeq::new[FileReport]();
     let mut discovered: u64 = 0;
     let mut matched = false;
@@ -845,9 +933,9 @@ fn run_package(
     let mut at = WORD_BYTES;
     for _ in 0..count {
         let len = listed.try_read_u64_le(at).unwrap_or(0);
-        at = wrapping_add(at, WORD_BYTES);
-        let full = listed[at..wrapping_add(at, len)];
-        at = wrapping_add(at, len);
+        at = at +% WORD_BYTES;
+        let full = listed[at..(at +% len)];
+        at = at +% len;
         let offset = match below_root(in shown.as_slice(), in full) {
             Option::Some(offset) => offset,
             Option::None => return declined_run(),
@@ -858,10 +946,20 @@ fn run_package(
         }
         matched = true;
         let path = join(in root, in display, false);
-        let text = match read_source(in path.as_slice()) {
+        let disk = match read_source(in path.as_slice()) {
             Source::SourceText(t) => t,
             Source::SourceFailed(_) => return declined_run(),
             Source::SourceNotUtf8 => return declined_run(),
+        };
+        // The loader expanded the file's local sugar; the file parses on
+        // its own only in that form. A file with `@case` rows is read from
+        // the load that came before its wrappers.
+        let text = match wrapped_text(in wrapped, in display) {
+            Option::Some(t) => t,
+            Option::None => match dh_file_text(in session, in full) {
+                Option::Some(expanded) => expanded,
+                Option::None => disk,
+            },
         };
         let prefix = entry_prefix(in name.as_slice(), in display);
         match file_step(
@@ -870,17 +968,17 @@ fn run_package(
             in text.as_str(),
             true,
             in session,
-            in prefix.as_slice()
+            in prefix.as_slice(),
         ) {
             FileStep::StepDeclined => return declined_run(),
-            FileStep::StepSkipped(n) => discovered = wrapping_add(discovered, n),
+            FileStep::StepSkipped(n) => discovered = discovered +% n,
             FileStep::StepReported(report, n) => {
-                discovered = wrapping_add(discovered, n);
+                discovered = discovered +% n;
                 files.push(sink report);
             },
         };
     }
-    // A file that is no module of the package is Rust's error.
+    // A file that is no module of the package is declined.
     if !matched {
         return declined_run();
     }
@@ -911,10 +1009,10 @@ fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
 
 // The start of the relative path in `full`, when the file is under `root`.
 fn below_root(in root: Slice[u8], in full: Slice[u8]) -> Option[u64] {
-    if root.len() == 0 {
+    if root.is_empty() {
         return Option::Some(0);
     }
-    let cut = wrapping_add(root.len(), 1);
+    let cut = root.len() +% 1;
     if full.len() < cut || !same_bytes(in full[0..root.len()], in root) {
         return Option::None;
     }
@@ -933,7 +1031,7 @@ const SOURCE_SUFFIX: Str = ".ves";
 const ROOT_LIB: Str = "lib";
 const ROOT_MAIN: Str = "main";
 
-// `escape_component` of src/packages.rs: `_` and `-` become `_1` and `_2`.
+// `escape_component`: `_` and `-` become `_1` and `_2`.
 fn push_escaped(inout bytes: ChunkSeq[u8], in text: Slice[u8]) {
     for i in 0..text.len() {
         let byte = text.try_get(i).unwrap_or(0);
@@ -971,11 +1069,11 @@ fn starts_with(in text: Slice[u8], in prefix: Str) -> bool {
 // the item): empty for the root module, whose items keep their names.
 fn entry_prefix(in name: Slice[u8], in shown: Slice[u8]) -> ChunkSeq[u8] {
     let mut prefix: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if name.len() == 0 || !starts_with(in shown, in SOURCE_PREFIX) {
+    if name.is_empty() || !starts_with(in shown, in SOURCE_PREFIX) {
         return prefix;
     }
     let module_start = SOURCE_PREFIX.len();
-    let module_end = wrapping_sub(shown.len(), SOURCE_SUFFIX.len());
+    let module_end = shown.len() -% SOURCE_SUFFIX.len();
     let module = shown[module_start..module_end];
     if is_bytes(in module, in ROOT_LIB) || is_bytes(in module, in ROOT_MAIN) {
         return prefix;
@@ -1002,16 +1100,16 @@ fn entry_prefix(in name: Slice[u8], in shown: Slice[u8]) -> ChunkSeq[u8] {
         push_escaped(inout prefix, in trimmed[0..slash]);
         prefix.push(UNDERSCORE);
         prefix.push(UNDERSCORE);
-        let after = wrapping_add(slash, 1);
+        let after = slash +% 1;
         push_escaped(inout prefix, in trimmed[after..trimmed.len()]);
     }
     let mut start: u64 = 0;
-    for i in 0..wrapping_add(module.len(), 1) {
+    for i in 0..(module.len() +% 1) {
         if i == module.len() || module.try_get(i).unwrap_or(0) == SLASH_BYTE {
             prefix.push(UNDERSCORE);
             prefix.push(UNDERSCORE);
             push_escaped(inout prefix, in module[start..i]);
-            start = wrapping_add(i, 1);
+            start = i +% 1;
         }
     }
     prefix.push(UNDERSCORE);
@@ -1019,15 +1117,103 @@ fn entry_prefix(in name: Slice[u8], in shown: Slice[u8]) -> ChunkSeq[u8] {
     prefix
 }
 
+// A source module of a package that holds `@case` rows: its text before
+// their wrappers.
+struct WrappedFile {
+    display: ChunkSeq[u8],
+    text: String,
+}
+
+fn wrapped_text(in wrapped: ChunkSeq[WrappedFile], in display: Slice[u8]) -> Option[String] {
+    for i in 0..wrapped.len() {
+        if let Option::Some(file) = wrapped.try_get(i) {
+            if same_bytes(in file.display.as_slice(), in display) {
+                return String::from_utf8(in file.text.as_str().as_bytes());
+            }
+        }
+    }
+    Option::None
+}
+
+// The source overlays that give the package modules under test their `@case`
+// wrappers, and those modules' text before the wrappers. A file whose rows
+// the standalone expansion refuses or declines gets no overlay: its test
+// step answers that.
+fn case_overlays(
+    in session: HostSession,
+    in root: Slice[u8],
+    in shown: Slice[u8],
+    in listing: Slice[u8],
+    whole: bool,
+    in wanted: Slice[u8],
+) -> (ChunkSeq[SourceOverlay], ChunkSeq[WrappedFile]) eff [Ffi[StdFs]] {
+    let mut overlays = ChunkSeq::new[SourceOverlay]();
+    let mut wrapped = ChunkSeq::new[WrappedFile]();
+    let count = listing.try_read_u64_le(0).unwrap_or(0);
+    let mut at = WORD_BYTES;
+    for _ in 0..count {
+        let len = listing.try_read_u64_le(at).unwrap_or(0);
+        at = at +% WORD_BYTES;
+        let full = listing[at..(at +% len)];
+        at = at +% len;
+        let offset = match below_root(in shown, in full) {
+            Option::Some(offset) => offset,
+            Option::None => continue,
+        };
+        let display = full[offset..full.len()];
+        if !whole && !same_bytes(in display, in wanted) {
+            continue;
+        }
+        // The loader keeps the text of a file only where it expanded its
+        // local sugar; any other file is as it is on disk.
+        let text = match dh_file_text(in session, in full) {
+            Option::Some(t) => t,
+            Option::None => match read_source(in join(in root, in display, false).as_slice()) {
+                Source::SourceText(t) => t,
+                Source::SourceFailed(_) => continue,
+                Source::SourceNotUtf8 => continue,
+            },
+        };
+        if !contains(in text.as_bytes(), in CASE_MARKER.as_bytes()) {
+            continue;
+        }
+        let ast = parse_tests(in text.as_str());
+        if let Expanded::CasesDone(cases) = expand_cases(in text.as_bytes(), in ast) {
+            if !cases.rows.is_empty() {
+                overlays.push(SourceOverlay {
+                    path: join(in root, in display, false),
+                    text: cases.text,
+                });
+                let mut shown_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                shown_name.extend(in display);
+                wrapped.push(WrappedFile { display: shown_name, text });
+            }
+        }
+    }
+    (overlays, wrapped)
+}
+
 // Loads the package at `root` with its test blocks and no diagnostics
 // printed: false when the load does not end clean (a package with errors,
-// a `.vsys` library or a graph this host does not read is left to Rust).
-fn load_quietly(inout session: HostSession, in root: Slice[u8]) -> bool eff [Ffi[StdFs]] {
-    match read_graph(inout session, in root, false, in "".as_bytes(), false, true) {
+// a `.vsys` library or a graph this host does not read is declined).
+fn load_quietly(
+    inout session: HostSession,
+    in root: Slice[u8],
+    sink overlays: ChunkSeq[SourceOverlay],
+) -> bool eff [Ffi[StdFs]] {
+    match read_graph_overlays(
+        inout session,
+        in root,
+        false,
+        in "".as_bytes(),
+        false,
+        true,
+        sink overlays,
+    ) {
         GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
             let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
             dh_set_quiet(inout session);
-            dh_assembled(inout session, in words.as_slice(), in bytes.as_slice()) == 0
+            session.assembled(in words.as_slice(), in bytes.as_slice()) == 0
         },
         GraphRead::GraphManifestErrors(_, _, _)
         | GraphRead::GraphLoadFailed(_)
@@ -1036,13 +1222,13 @@ fn load_quietly(inout session: HostSession, in root: Slice[u8]) -> bool eff [Ffi
     }
 }
 
-// `path` relative to the package `root`, as Rust shows a source module.
+// `path` relative to the package `root`, as a source module is shown.
 fn display_in(in root: Slice[u8], in path: Slice[u8]) -> ChunkSeq[u8] {
     let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let cut = if root.len() == 1 && root.try_get(0).unwrap_or(0) == DOT_BYTE {
         0
     } else {
-        wrapping_add(root.len(), 1)
+        root.len() +% 1
     };
     // The package root itself has no path below it.
     if cut <= path.len() {
@@ -1057,7 +1243,7 @@ fn display_in(in root: Slice[u8], in path: Slice[u8]) -> ChunkSeq[u8] {
 const KEPT_REPORT_BYTES: u64 = 33554432;
 
 // The sources under a directory no package owns, each run as the standalone
-// file it is (`collect_files`, src/test_runner.rs). A file's heap is given
+// file it is (`collect_files`). A file's heap is given
 // back once its report is kept, so the whole directory runs in the memory
 // of its largest file.
 fn run_directory(in o: Options) -> Run eff [Ffi[StdFs], Ffi[RunHost]] {
@@ -1085,18 +1271,18 @@ fn run_directory(in o: Options) -> Run eff [Ffi[StdFs], Ffi[RunHost]] {
             in text.as_str(),
             false,
             in host_session_new(),
-            in "".as_bytes()
+            in "".as_bytes(),
         ) {
             FileStep::StepDeclined => return declined_run(),
-            FileStep::StepSkipped(n) => discovered = wrapping_add(discovered, n),
+            FileStep::StepSkipped(n) => discovered = discovered +% n,
             FileStep::StepReported(report, n) => {
-                discovered = wrapping_add(discovered, n);
+                discovered = discovered +% n;
                 if !keep_report(
                     inout tally,
                     inout packed,
                     inout json,
                     in report,
-                    KEPT_REPORT_BYTES
+                    KEPT_REPORT_BYTES,
                 ) {
                     return declined_run();
                 }
@@ -1115,7 +1301,7 @@ fn conclude_kept(
     in tally: ChunkSeq[u64],
     in packed: Slice[u8],
     in json: Slice[u8],
-    discovered: u64
+    discovered: u64,
 ) -> Run {
     let passed = kept_passed(in tally);
     if passed {
@@ -1144,14 +1330,14 @@ fn conclude_kept(
         push_decimal(inout error, kept_errors(in tally));
         error.extend(in " file error(s))".as_bytes());
     }
-    Run { declined: false, stdout: stdout, error: error }
+    Run { declined: false, stdout, error }
 }
 
 // `vesper test` over the packed arguments `@vesper/cli-engine-commands`
 // validated.
 pub fn run_unit_tests(in packed: Slice[u8]) -> Run eff [Ffi[StdFs], Ffi[RunHost]] {
     let o = parse_options(in packed);
-    if o.unsupported || o.path.len() == 0 {
+    if o.unsupported || o.path.is_empty() {
         return declined_run();
     }
     if o.doc {
@@ -1170,7 +1356,7 @@ pub fn run_unit_tests(in packed: Slice[u8]) -> Run eff [Ffi[StdFs], Ffi[RunHost]
             return declined_run();
         }
         // A directory of a package runs the package's tests; any other
-        // directory is walked for sources, which is Rust's.
+        // directory is walked for sources.
         return match probe_dir(in o.path.as_slice()) {
             Probe::ProbeFailed(message) => failed_run(in o, in message.as_slice()),
             Probe::ProbePackaged(root) => run_package(in o, in root.as_slice(), true, false),
@@ -1192,7 +1378,7 @@ pub fn run_unit_tests(in packed: Slice[u8]) -> Run eff [Ffi[StdFs], Ffi[RunHost]
         Source::SourceNotUtf8 => return declined_run(),
         Source::SourceText(t) => t,
     };
-    if o.mutate && contains(in text.as_str().as_bytes(), in "@case".as_bytes()) {
+    if o.mutate && contains(in text.as_str().as_bytes(), in CASE_MARKER.as_bytes()) {
         return declined_run();
     }
     let mut files: ChunkSeq[FileReport] = ChunkSeq::new[FileReport]();
@@ -1202,7 +1388,7 @@ pub fn run_unit_tests(in packed: Slice[u8]) -> Run eff [Ffi[StdFs], Ffi[RunHost]
         in text.as_str(),
         false,
         in host_session_new(),
-        in "".as_bytes()
+        in "".as_bytes(),
     ) {
         FileStep::StepDeclined => return declined_run(),
         FileStep::StepSkipped(n) => n,
@@ -1217,7 +1403,7 @@ pub fn run_unit_tests(in packed: Slice[u8]) -> Run eff [Ffi[StdFs], Ffi[RunHost]
             in o.path.as_slice(),
             in text.as_str(),
             in files,
-            discovered
+            discovered,
         );
         return Run { declined: outcome.declined, stdout: outcome.stdout, error: outcome.error };
     }

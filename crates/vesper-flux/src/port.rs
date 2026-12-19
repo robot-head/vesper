@@ -1,7 +1,7 @@
 //! The Vesper build of the Z-set kernels, the frontier, the accumulator
 //! and the CDC decoder: thin adapters
-//! from the crate's types to the Vesper library `flux` (`vesper/`, port wave
-//! P3b lane 7, #1069) through the generated binding (`port/binding.rs`).
+//! from the crate's types to the Vesper library `flux` (`vesper/`) through
+//! the generated binding (`port/binding.rs`).
 //! A set's cells are lent in place; each kernel returns the new set's cells.
 
 use crate::zset::ZSet;
@@ -229,6 +229,18 @@ impl Acc {
         )
         .map_err(zset_error)
     }
+    #[cfg(any(test, feature = "vesper-spine-policy"))]
+    pub(crate) fn durable_batch(
+        &mut self,
+        set: &ZSet,
+        subtract: bool,
+        budget: &mut Budget,
+    ) -> Result<(), Error> {
+        charged(budget, |left| {
+            binding::dur_accumulate(&mut self.0, &set.cells, subtract, left)
+        })
+    }
+
     pub(crate) fn finish(&self, input: usize) -> Result<Vec<i64>, Error> {
         binding::zacc_finish(&self.0, w(input)).map_err(zset_error)
     }

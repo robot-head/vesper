@@ -1,25 +1,34 @@
 // Straight-line Slice and ChunkSeq stores preserve length and untouched elements.
 // Contracts describe either the fully updated view or the Option returned by
 // try_get at an arbitrary probe. A function may also return an index offset.
-use self::boolean_contract::{
-    Parser, Report, advance, erase_span, kind, spells, take_word, unlocated, words
-};
-use self::pact_contract::symbol;
-use self::replay::Capture;
+use @vesper/check-data::util::{take_vector, return_vector};
+use @vesper-std/verify::{Int, from_i64, from_u64, subtract};
 use @vesper/check-lower-input::lowered_from_source;
-use @vesper/coma::contract::{check_with_receipts, INVALID, REFUTED, VERIFIED};
-use @vesper/coma::recipe::{Formula, formula_new, atom, assertion, assume, branch};
+use @vesper/coma::contract::{INVALID, REFUTED, VERIFIED, check_with_receipts};
 use @vesper/coma::receipt_stream::{Receipts, bind_program, uncovered};
-use @vesper/place-ir::dump_program;
+use @vesper/coma::recipe::{Formula, assertion, assume, atom, branch, formula_new};
 use @vesper/front::kinds::{k_eof, k_int, k_lower, k_self_kw, k_upper};
 use @vesper/front::lex::token_end;
-use @vesper/front::util::w32;
-use self::record_layout::Name;
-use self::sequence_store::Operation;
 use @vesper/front::parse::integer_word;
-use self::linear_integer::{Row, contradiction};
+use @vesper/front::util::w32;
+use @vesper/place-ir::dump_program;
 use @vesper/sundance::difference::Edge;
-use @vesper-std/verify::{Int, from_i64, from_u64, subtract};
+use self::boolean_contract::{
+    Parser,
+    Report,
+    advance,
+    erase_span,
+    kind,
+    spells,
+    take_word,
+    unlocated,
+    words,
+};
+use self::linear_integer::{Row, contradiction};
+use self::pact_contract::symbol;
+use self::record_layout::Name;
+use self::replay::Capture;
+use self::sequence_store::Operation;
 
 pub const UPDATED: Str = "updated";
 const INTRINSIC: Str = "wrapping_add";
@@ -40,7 +49,7 @@ pub fn placed(inout p: Parser, in src: Slice[u8]) -> Option[Name] {
     let start = w32(in p.tokens.start, p.pos);
     let end = token_end(in p.tokens, p.pos);
     let sym = ident(inout p, in src)?;
-    Option::Some(Name { start: start, end: end, sym: sym })
+    Option::Some(Name { start, end, sym })
 }
 
 pub fn same(inout p: Parser, in src: Slice[u8], id: u32) -> bool {
@@ -60,7 +69,7 @@ pub fn receiver_place(inout p: Parser, in src: Slice[u8]) -> Option[Name] {
     let start = w32(in p.tokens.start, p.pos);
     let end = token_end(in p.tokens, p.pos);
     let sym = receiver(inout p, in src)?;
-    Option::Some(Name { start: start, end: end, sym: sym })
+    Option::Some(Name { start, end, sym })
 }
 
 pub fn same_place(inout p: Parser, in src: Slice[u8], root: u32, field: Option[u32]) -> bool {
@@ -101,7 +110,7 @@ fn offset(inout p: Parser, in src: Slice[u8], index: u32) -> Option[u64] {
     let (ok, step) = integer_word(
         in src,
         w32(in p.tokens.start, p.pos),
-        token_end(in p.tokens, p.pos)
+        token_end(in p.tokens, p.pos),
     );
     if !ok {
         return Option::None;
@@ -116,7 +125,7 @@ fn offset(inout p: Parser, in src: Slice[u8], index: u32) -> Option[u64] {
 
 pub copy enum WriteClaim {
     Updated(u32, u32),
-    Frame(u32)
+    Frame(u32),
 }
 
 pub fn post(
@@ -128,7 +137,7 @@ pub fn post(
     generic: bool,
     constrained: bool,
     in args: ChunkSeq[u32],
-    in indices: ChunkSeq[u32]
+    in indices: ChunkSeq[u32],
 ) -> Option[WriteClaim] {
     if spells(in p, in src, in "Option") {
         // The full-view counterexample below uses unrestricted scalar values.
@@ -188,7 +197,7 @@ pub fn post(
     }
 }
 
-fn argument_atom(in args: ChunkSeq[u32], symbol: u32) -> Option[u64] {
+fn argument_atom(in args: Slice[u32], symbol: u32) -> Option[u64] {
     for i in 0..args.len() {
         if args.try_get(i) == Option::Some(symbol) {
             return Option::Some(i);
@@ -216,7 +225,7 @@ pub fn update_obligation(
     wanted: u32,
     readback: u32,
     budget: u64,
-    inout receipts: Receipts
+    inout receipts: Receipts,
 ) -> Option[u64] {
     let mut f = formula_new();
     for arg in args {
@@ -236,16 +245,16 @@ pub fn update_obligation(
                 if at.sym != index {
                     return Option::None;
                 }
-                let written = argument_atom(in args, value.sym)?;
+                let written = argument_atom(in args.as_slice(), value.sym)?;
                 actual = branch(inout f, hit, written, actual)?;
             },
             _ => return Option::None,
         }
     }
-    let value = argument_atom(in args, wanted)?;
+    let value = argument_atom(in args.as_slice(), wanted)?;
     let expected = branch(inout f, probe_is_index, value, old_probe)?;
     let view_equal = equivalent(inout f, actual, expected)?;
-    let read_value = argument_atom(in args, readback)?;
+    let read_value = argument_atom(in args.as_slice(), readback)?;
     let at_index = equivalent(inout f, actual, read_value)?;
     let read_equal = assume(inout f, probe_is_index, at_index)?;
     let observations = assertion(inout f, view_equal, read_equal)?;
@@ -257,7 +266,7 @@ pub fn update_obligation(
         in_bounds,
         post,
         budget,
-        inout receipts
+        inout receipts,
     ))
 }
 
@@ -267,7 +276,7 @@ fn constant_side(sink bound: Int, in vc: Slice[u8], budget: u64, inout receipts:
     let mut coefficients = ChunkSeq::new[Int]();
     coefficients.push(from_i64(0));
     let mut rows = ChunkSeq::new[Row]();
-    rows.push(Row { coefficients: coefficients, bound: bound });
+    rows.push(Row { coefficients, bound });
     let none = ChunkSeq::new[Edge]();
     contradiction(1, in none, in rows, in Option::None, in vc, budget, inout receipts)
 }
@@ -279,7 +288,7 @@ fn offset_obligation(
     expected: u64,
     in vc: Slice[u8],
     budget: u64,
-    inout receipts: Receipts
+    inout receipts: Receipts,
 ) -> u64 {
     let difference = subtract(in from_u64(actual), in from_u64(expected));
     let below = subtract(in from_i64(-1), in difference);
@@ -299,7 +308,7 @@ pub fn check(
     inout output: ChunkSeq[u8],
     budget: u64,
     inout receipts: Receipts,
-    inout capture: Capture
+    inout capture: Capture,
 ) -> Option[Report] {
     let public = take_word(inout p, in src, in "pub");
     if !take_word(inout p, in src, in "fn") {
@@ -342,7 +351,7 @@ pub fn check(
             inout output,
             budget,
             inout receipts,
-            inout capture
+            inout capture,
         );
     }
     if !(take_word(inout p, in src, in "Slice") || take_word(inout p, in src, in "ChunkSeq"))
@@ -384,15 +393,15 @@ pub fn check(
             inout output,
             budget,
             inout receipts,
-            inout capture
+            inout capture,
         );
     }
     let index = ident(inout p, in src)?;
     if dst == index || !words(inout p, in src, in ": u64") {
         return Option::None;
     }
-    let mut args = ChunkSeq::new[u32]();
-    let mut indices = ChunkSeq::new[u32]();
+    let mut args = take_vector[u32](inout p.work.ids);
+    let mut indices = take_vector[u32](inout p.work.ids);
     indices.push(index);
     while take_word(inout p, in src, in ",") {
         let arg = ident(inout p, in src)?;
@@ -479,7 +488,7 @@ pub fn check(
         generic,
         separate != Option::None,
         in args,
-        in indices
+        in indices,
     )?;
     let first_end = p.last_end;
     let second = w32(in p.tokens.start, p.pos);
@@ -546,6 +555,7 @@ pub fn check(
         }
         stores.push(Operation::Write(receiver, at, value));
     }
+    return_vector[u32](inout p.work.ids, sink indices);
     let mut actual_offset: u64 = 0;
     if returns_offset {
         actual_offset = offset(inout p, in src, index)?;
@@ -591,11 +601,11 @@ pub fn check(
                 wanted,
                 readback,
                 budget,
-                inout receipts
+                inout receipts,
             )
                 .unwrap_or(INVALID);
             if status != VERIFIED {
-                return Option::Some(Report { status: status, start: first, end: first_end });
+                return Option::Some(Report { status, start: first, end: first_end });
             }
             if returns_offset {
                 let status = offset_obligation(
@@ -603,10 +613,10 @@ pub fn check(
                     expected_offset,
                     in src[second..end],
                     budget,
-                    inout receipts
+                    inout receipts,
                 );
                 if status != VERIFIED {
-                    return Option::Some(Report { status: status, start: second, end: end });
+                    return Option::Some(Report { status, start: second, end });
                 }
             }
             if emit {
@@ -615,6 +625,7 @@ pub fn check(
             return Option::Some(Report { status: VERIFIED, start: first, end: first_end });
         }
     }
+    return_vector[u32](inout p.work.ids, sink args);
     uncovered(inout receipts);
     // Each admitted scalar has at least two values. For a generic argument,
     // instantiate T with bool. A different argument or untouched pre-state
@@ -628,7 +639,7 @@ pub fn check(
         return Option::Some(Report { status: REFUTED, start: first, end: first_end });
     }
     if actual_offset != expected_offset {
-        return Option::Some(Report { status: REFUTED, start: second, end: end });
+        return Option::Some(Report { status: REFUTED, start: second, end });
     }
     if emit {
         output.extend(in erased.as_slice());

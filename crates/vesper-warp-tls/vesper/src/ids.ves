@@ -3,8 +3,14 @@
 use self::params::{MAX_CID_LEN, RESET_TOKEN_LEN, VARINT_MAX};
 use @vesper/crypto::{ct_eq, zeros};
 use @vesper/warp::{
-    AckRange, FrameErr, FrameW, Sp, frame_encode, endpoint_new_cid_retire_check,
-    lifecycle_cids_add_peer_check, lifecycle_cids_spare_peer
+    AckRange,
+    FrameErr,
+    FrameW,
+    Sp,
+    endpoint_new_cid_retire_check,
+    frame_encode,
+    lifecycle_cids_add_peer_check,
+    lifecycle_cids_spare_peer,
 };
 
 const MAX_IDS: u64 = 16;
@@ -27,14 +33,14 @@ pub copy enum RouteError {
     UnknownDestination,
     MigrationUnavailable,
     TokenFromClient,
-    UnconfirmedRoute
+    UnconfirmedRoute,
 }
 
 pub copy struct Id {
     seq: u64,
     len: u64,
     token: bool,
-    announce: bool
+    announce: bool,
 }
 
 pub struct Ids {
@@ -46,7 +52,7 @@ pub struct Ids {
     next_seq: u64,
     retire_prior_to: u64,
     retiring: ChunkSeq[u64],
-    retired: ChunkSeq[u64]
+    retired: ChunkSeq[u64],
 }
 
 fn require(ok: bool) eff [Fail[RouteError]] {
@@ -85,19 +91,17 @@ fn put(inout dst: ChunkSeq[u8], at: u64, in bytes: Slice[u8]) {
     }
 }
 
-fn insert(
-    inout ids: Ids,
-    seq: u64,
-    in cid: Slice[u8],
-    in token: Slice[u8],
-    announce: bool
-) eff [Fail[RouteError]] {
+fn insert(inout ids: Ids, seq: u64, in cid: Slice[u8], in token: Slice[u8], announce: bool)
+    eff [Fail[RouteError]] {
     require(
         cid.len() <= MAX_CID_LEN
             && (token.len() == RESET_TOKEN_LEN || token.try_get(0) == Option::None)
     );
     let mut seqs = ChunkSeq::new[u64]();
     let mut matches = ChunkSeq::new[bool]();
+    seqs.resize(ids.entries.len(), NO_ID);
+    matches.resize(ids.entries.len(), false);
+    let mut used: u64 = 0;
     let mut free = ids.entries.len();
     for i in 0..ids.entries.len() {
         let entry = id(in ids, i);
@@ -111,16 +115,17 @@ fn insert(
         let equal_token = entry.token
             && same(in ids.storage[start..start +% RESET_TOKEN_LEN], in token);
         require(entry.seq == seq || (!equal_cid && !equal_token));
-        seqs.push(entry.seq);
-        matches.push(equal_cid && equal_token);
+        seqs.try_set(used, entry.seq);
+        matches.try_set(used, equal_cid && equal_token);
+        used = used +% 1;
     }
     let decision = lifecycle_cids_add_peer_check(
-        in seqs.as_slice(),
-        in matches.as_slice(),
+        in seqs[0..used],
+        in matches[0..used],
         seq,
         ids.retire_prior_to,
         ids.limit,
-        MAX_IDS
+        MAX_IDS,
     );
     if decision == ALREADY_KNOWN {
         return;
@@ -141,11 +146,8 @@ fn insert(
     }
 }
 
-pub fn ids_new(
-    in initial: Slice[u8],
-    in token: Slice[u8],
-    limit: u64
-) -> Ids eff [Fail[RouteError]] {
+pub fn ids_new(in initial: Slice[u8], in token: Slice[u8], limit: u64) -> Ids
+    eff [Fail[RouteError]] {
     if limit < MIN_IDS {
         Fail::raise(RouteError::IdLimit);
     }
@@ -158,7 +160,7 @@ pub fn ids_new(
         next_seq: 1,
         retire_prior_to: 0,
         retiring: ChunkSeq::new[u64](),
-        retired: ChunkSeq::new[u64]()
+        retired: ChunkSeq::new[u64](),
     };
     insert(inout ids, 0, in initial, in token, false);
     ids
@@ -169,21 +171,14 @@ pub fn issue(inout ids: Ids, in cid: Slice[u8], in token: Slice[u8]) -> u64 eff 
 }
 
 // The transport parameter itself announces sequence 1.
-pub fn reserve_preferred(
-    inout ids: Ids,
-    in cid: Slice[u8],
-    in token: Slice[u8]
-) eff [Fail[RouteError]] {
+pub fn reserve_preferred(inout ids: Ids, in cid: Slice[u8], in token: Slice[u8])
+    eff [Fail[RouteError]] {
     require(ids.next_seq == PREFERRED_SEQ);
     let _ = issue_local(inout ids, in cid, in token, false);
 }
 
-fn issue_local(
-    inout ids: Ids,
-    in cid: Slice[u8],
-    in token: Slice[u8],
-    announce: bool
-) -> u64 eff [Fail[RouteError]] {
+fn issue_local(inout ids: Ids, in cid: Slice[u8], in token: Slice[u8], announce: bool) -> u64
+    eff [Fail[RouteError]] {
     let seq = ids.next_seq;
     require(
         cid.try_get(0) != Option::None
@@ -236,7 +231,7 @@ pub fn reset(in ids: Ids, in packet: Slice[u8]) -> bool eff [Ffi[Crypto]] {
         if entry.seq != NO_ID && entry.token {
             matched = ct_eq(
                 in ids.storage[at..at +% RESET_TOKEN_LEN],
-                in packet[end -% RESET_TOKEN_LEN..end]
+                in packet[end -% RESET_TOKEN_LEN..end],
             )
                 || matched;
         }
@@ -246,8 +241,9 @@ pub fn reset(in ids: Ids, in packet: Slice[u8]) -> bool eff [Ffi[Crypto]] {
 
 pub fn spare(in ids: Ids) -> u64 {
     let mut seqs = ChunkSeq::new[u64]();
+    seqs.resize(ids.entries.len(), NO_ID);
     for i in 0..ids.entries.len() {
-        seqs.push(id(in ids, i).seq);
+        seqs.try_set(i, id(in ids, i).seq);
     }
     let slot = lifecycle_cids_spare_peer(in seqs.as_slice(), id(in ids, ids.active).seq);
     if id(in ids, slot).seq == NO_ID {
@@ -275,7 +271,7 @@ pub fn retire_local(inout ids: Ids, seq: u64, received: u64) eff [Fail[RouteErro
     }
 }
 
-fn queue(inout ids: Ids, seq: u64) eff [Fail[RouteError]] {
+fn queue(inout ids.{retiring}: Ids, seq: u64) eff [Fail[RouteError]] {
     for i in 0..ids.retiring.len() {
         if ids.retiring.try_get(i) == Option::Some(seq) {
             return;
@@ -298,7 +294,7 @@ fn retire_peer(inout ids: Ids, slot: u64) eff [Fail[RouteError]] {
 // Locally retired peer IDs must stay retired even after their control
 // frames have left the queue. Advance the floor over contiguous sequences
 // and keep only a bounded number of gaps for out-of-order arrivals.
-fn compact(inout ids: Ids) {
+fn compact(inout ids.{retire_prior_to, retired}: Ids) {
     let mut at: u64 = 0;
     while at < ids.retired.len() {
         let seq = match ids.retired.try_get(at) {
@@ -341,7 +337,7 @@ pub fn learn(
     seq: u64,
     retire_prior_to: u64,
     in cid: Slice[u8],
-    in token: Slice[u8]
+    in token: Slice[u8],
 ) eff [Fail[RouteError]] {
     require(ids.initial_len != 0 && seq >= retire_prior_to);
     for i in 0..ids.retired.len() {
@@ -379,11 +375,8 @@ pub fn learn(
 }
 
 // Call only with reserved reliable mux capacity.
-pub fn control(
-    inout local: Ids,
-    inout peer: Ids,
-    inout dst: Slice[u8]
-) -> u64 eff [Fail[FrameErr]] {
+pub fn control(inout local: Ids, inout peer.{retiring}: Ids, inout dst: Slice[u8]) -> u64
+    eff [Fail[FrameErr]] {
     let ranges = ChunkSeq::new[AckRange]();
     if peer.retiring.try_get(0) != Option::None {
         let last = peer.retiring.len() -% 1;
@@ -394,7 +387,7 @@ pub fn control(
                     FrameW::RetireConnectionId { seq },
                     in "".as_bytes(),
                     in "".as_bytes(),
-                    in ranges.as_slice()
+                    in ranges.as_slice(),
                 );
                 peer.retiring.truncate(last);
                 return n;
@@ -411,14 +404,14 @@ pub fn control(
                 seq: entry.seq,
                 retire_prior_to: 0,
                 cid: Sp { start: 0, len: entry.len },
-                reset_token: 0
+                reset_token: 0,
             };
             let n = frame_encode(
                 inout dst,
                 frame,
                 in local.storage[at..at +% entry.len],
                 in local.storage[start..start +% RESET_TOKEN_LEN],
-                in ranges.as_slice()
+                in ranges.as_slice(),
             );
             entry.announce = false;
             local.entries.try_set(i, entry);

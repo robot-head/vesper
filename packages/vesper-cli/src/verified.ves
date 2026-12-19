@@ -1,34 +1,55 @@
-// `vesper build --codegen verified` of a source file (slice D of #6558): the
+// `vesper build --codegen verified` of a source file: the
 // source checked and lowered in Vesper (@vesper/verified-input), then
-// @vesper/verified-codegen builds the executable, as the hybrid's
-// `verified_build` (@vesper/driver-passes) does over the Rust world. A
-// package, a non-Linux target, or a program the Vesper input does not cover
-// is left to the caller (`None`): the Rust session built them.
+// @vesper/verified-codegen builds the executable. A
+// package, a non-Linux target, or a program the Vesper input does not
+// cover is left to the caller
+// (`None`).
 use @vesper/driver::{Options, eq, has, is, slot_codegen, slot_entry, slot_input, slot_output};
-use @vesper/driver::{slot_policy, slot_target};
-use @vesper/driver-front::{error, error_word, io_error_text, print, stdout_stream, value};
-use @vesper/build-viz::{Event};
-use super::build::{BuildUi, build_function_diagnostic, build_metric, park_build_frame};
-use @vesper/verified-input::{
-    INPUT_BUILT, INPUT_CODEGEN_ERROR, PROTOCOL_EXIT_STATUS, PROTOCOL_WORDS, verified_executable
-};
-use @vesper/verified-input::target::{
-    NO_TARGET, TARGET_ARCH_STRIDE, VERIFIED_AARCH64, VERIFIED_LINUX, VERIFIED_MACOS,
-    VERIFIED_WINDOWS, VERIFIED_X86_64, arch_name, error_function, error_message, host_target,
-    os_name, triple_target
-};
 use @vesper-std/env::{os, os_linux, os_macos, os_windows, var_bytes};
 use @vesper-std/fmt::{fmt, parse_u64, write_bytes, write_str};
 use @vesper-std/fs::{
-    IoError, arch, arch_aarch64, arch_x86_64, is_dir_path, set_permissions, unsupported, write_path
+    IoError,
+    arch,
+    arch_aarch64,
+    arch_x86_64,
+    is_dir_path,
+    set_permissions,
+    unsupported,
+    write_path,
 };
+use @vesper/build-viz::Event;
+use @vesper/driver::{slot_policy, slot_target};
+use @vesper/driver-front::{error, error_word, io_error_text, print, stdout_stream, value};
+use @vesper/verified-input::{
+    INPUT_BUILT,
+    INPUT_CODEGEN_ERROR,
+    PROTOCOL_EXIT_STATUS,
+    PROTOCOL_WORDS,
+    verified_executable,
+};
+use @vesper/verified-input::target::{
+    NO_TARGET,
+    TARGET_ARCH_STRIDE,
+    VERIFIED_AARCH64,
+    VERIFIED_LINUX,
+    VERIFIED_MACOS,
+    VERIFIED_WINDOWS,
+    VERIFIED_X86_64,
+    arch_name,
+    error_function,
+    error_message,
+    host_target,
+    os_name,
+    triple_target,
+};
+use super::build::{BuildUi, build_function_diagnostic, build_metric, park_build_frame};
 
-// The generator Rust names in `--codegen`.
+// The generator's name in `--codegen`.
 const CODEGEN_VERIFIED: Str = "verified";
-// The bootstrap's switch for how the executable returns its result (Stage 1,
-// #6898): `words` makes it write the result's eight bytes to standard output,
-// where the default is the exit status. The Rust CLI has no such switch and
-// ignores the variable.
+// The bootstrap's switch for how the executable returns its result
+// (Stage 1): `words` makes it write the result's eight bytes to
+// standard output, where the default is the exit status; any other
+// value keeps the default.
 const PROTOCOL_VARIABLE: Str = "VESPER_VERIFIED_PROTOCOL";
 const PROTOCOL_WORDS_VALUE: Str = "words";
 // Where the executable goes without `-o`.
@@ -46,7 +67,7 @@ fn report_verified_metrics(
     inout ui: BuildUi,
     in summary: Slice[u8],
     in code_size: Slice[u8],
-    artifact_size: u64
+    artifact_size: u64,
 ) eff [Ffi[StdFs], Ffi[StdTerminal]] {
     if let Result::Ok(n) = parse_u64(in code_size) {
         build_metric(inout ui, Event::BuildVizCodegen, n, in "verified code bytes");
@@ -59,10 +80,10 @@ fn report_verified_metrics(
             continue;
         }
         if row == 1
-            && at >= wrapping_add(start, prefix.len())
-            && eq(in summary[start..wrapping_add(start, prefix.len())], in SUMMARY_INSTRUCTIONS)
+            && at >= (start +% prefix.len())
+            && eq(in summary[start..start +% prefix.len()], in SUMMARY_INSTRUCTIONS)
         {
-            if let Result::Ok(n) = parse_u64(in summary[wrapping_add(start, prefix.len())..at]) {
+            if let Result::Ok(n) = parse_u64(in summary[(start +% prefix.len())..at]) {
                 build_metric(inout ui, Event::BuildVizCodegen, n, in "verified code instructions");
             }
         }
@@ -72,16 +93,13 @@ fn report_verified_metrics(
             }
             break;
         }
-        start = wrapping_add(at, 1);
-        row = wrapping_add(row, 1);
+        start = at +% 1;
+        row = row +% 1;
     }
     build_metric(inout ui, Event::BuildVizLink, artifact_size, in "artifact bytes");
 }
 
-fn path_error(
-    in path: Slice[u8],
-    in message: Slice[u8]
-) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+fn path_error(in path: Slice[u8], in message: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
     let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
     line.extend(in path);
     line.extend(in SEPARATOR.as_bytes());
@@ -92,7 +110,7 @@ fn path_error(
 // The target of `--target`, or the host's (`Target::host`) without one: its
 // code, or `NO_TARGET` with the error's display in `message` (none when the
 // host is not one the generator knows).
-fn target_of(in o: Options, inout message: ChunkSeq[u8]) -> u64 eff [Ffi[StdEnv]] {
+fn target_of(in o: Options, inout message: ChunkSeq[u8]) -> u64 {
     if has(in o, slot_target()) {
         let triple = value(in o, slot_target());
         return triple_target(in triple.as_slice(), inout message);
@@ -137,11 +155,8 @@ fn result_protocol() -> u64 eff [Ffi[StdEnv]] {
 
 // The exit code of `build --codegen verified` of the source file `source`,
 // or `None` when the caller answers it.
-pub fn build_verified(
-    in o: Options,
-    in source: Slice[u8],
-    inout ui: BuildUi
-) -> Option[i64] eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[StdEnv], Ffi[HybridDriver]] {
+pub fn build_verified(in o: Options, in source: Slice[u8], inout ui: BuildUi) -> Option[i64]
+    eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[StdEnv]] {
     if !is(in o, slot_codegen(), in CODEGEN_VERIFIED) {
         return Option::Some(error(in "--codegen accepts only 'verified'".as_bytes()));
     }
@@ -157,7 +172,7 @@ pub fn build_verified(
     let mut target_message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let target = target_of(in o, inout target_message);
     if target == NO_TARGET {
-        if target_message.len() == 0 {
+        if target_message.is_empty() {
             return Option::None;
         }
         return Option::Some(error(in target_message.as_slice()));
@@ -183,15 +198,15 @@ pub fn build_verified(
     let status = verified_executable(
         in text.as_str(),
         in entry.as_str(),
-        wrapping_sub(target_arch, 1),
-        wrapping_sub(target_os, 1),
+        (target_arch -% 1),
+        (target_os -% 1),
         result_protocol(),
         o.ast_optimize,
         o.optimize,
         inout summary,
         inout object,
         inout code_size,
-        inout declined
+        inout declined,
     );
     if status == INPUT_CODEGEN_ERROR {
         let message = error_message(in summary.as_slice());
@@ -201,7 +216,7 @@ pub fn build_verified(
             in input.as_slice(),
             in source,
             in origin.as_slice(),
-            in message.as_slice()
+            in message.as_slice(),
         ) {
             return Option::Some(1);
         }
@@ -225,7 +240,7 @@ pub fn build_verified(
         raise(e, _) => error_word(e),
     };
     if written != 0 {
-        let message = io_error_text(wrapping_sub(written, 2));
+        let message = io_error_text(written -% 2);
         return Option::Some(path_error(in path.as_slice(), in message.as_slice()));
     }
     // `make_executable`, a no-op off Unix.
@@ -247,7 +262,7 @@ pub fn build_verified(
             },
         };
         if failed != 0 {
-            let message = io_error_text(wrapping_sub(failed, 2));
+            let message = io_error_text(failed -% 2);
             return Option::Some(path_error(in path.as_slice(), in message.as_slice()));
         }
     }

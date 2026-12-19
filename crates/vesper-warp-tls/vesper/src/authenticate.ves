@@ -4,19 +4,35 @@
 // and the binding between CertificateVerify and the leaf SPKI.
 use @vesper/aegis::pki_cert::{C_KEY_USAGE, C_SAN, C_SPKI, cert_field, has_field};
 use @vesper/aegis::pki_der::{
-    E_OK, TAG_BIT_STRING, TAG_SEQUENCE, TWO_BYTE_DER_SIZE, bit_string_whole, byte_at, expect, tlv,
-    wget
+    E_OK,
+    TAG_BIT_STRING,
+    TAG_SEQUENCE,
+    TWO_BYTE_DER_SIZE,
+    bit_string_whole,
+    byte_at,
+    expect,
+    tlv,
+    wget,
 };
 use @vesper/aegis::pki_names::{ascii_lower, dns_valid};
 use @vesper/aegis::pki_path::{
-    KIND_OK, OUT_WORDS, SCOPE_NONE, SCOPE_EVERY_CERTIFICATE, cert_base, is_p256_key_id,
-    is_p384_key_id, is_ed25519_key_id, is_rsa_key_id, verify_client_path, verify_server_path,
-    work_words
+    KIND_OK,
+    OUT_WORDS,
+    SCOPE_EVERY_CERTIFICATE,
+    SCOPE_NONE,
+    cert_base,
+    is_ed25519_key_id,
+    is_p256_key_id,
+    is_p384_key_id,
+    is_rsa_key_id,
+    verify_client_path,
+    verify_server_path,
+    work_words,
 };
 use self::wire::{ECDSA_P256, ECDSA_P384, ED25519, MAX_CERTIFICATES, rsa_pss};
 
-use self::identity::{dns_length, ip_address};
 use self::HandshakeError;
+use self::identity::{dns_length, ip_address};
 const DNS_NAME: u64 = 0x82;
 const IP_ADDRESS: u64 = 0x87;
 const DOT: u64 = 0x2e;
@@ -28,7 +44,11 @@ const UNCOMPRESSED_POINT: u64 = 4;
 const P384_LENGTH: u64 = 97;
 const P256_LENGTH: u64 = 65;
 pub const SPAN_WORDS: u64 = 2;
-const META_FIXED_WORDS: u64 = 6;
+const SCOPE_AT: u64 = 1;
+const INTERMEDIATE_COUNT_AT: u64 = 2;
+const CRL_COUNT_AT: u64 = 3;
+const LEAF_AT: u64 = 4;
+const META_FIXED_WORDS: u64 = LEAF_AT + SPAN_WORDS;
 const MAX_ROOTS: u64 = 256;
 const MAX_CRLS: u64 = 64;
 const MAX_STORE_BYTES: u64 = 4194304;
@@ -78,7 +98,7 @@ pub fn single_root(in anchor: Slice[u8]) -> TrustStore eff [Fail[HandshakeError]
 
 pub fn trust_store_crl(
     inout store.{bytes, crls, require_crls}: TrustStore,
-    in der: Slice[u8]
+    in der: Slice[u8],
 ) -> bool {
     if !store.require_crls || store.crls.len() >= MAX_CRLS *% SPAN_WORDS {
         return false;
@@ -201,7 +221,7 @@ pub fn verified_key(
     in store: TrustStore,
     in host: Slice[u8],
     now: u64,
-    scheme: u64
+    scheme: u64,
 ) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
     verified_peer_key(in msg, in spans, in store, in host, now, scheme, true)
 }
@@ -213,7 +233,7 @@ pub fn verified_peer_key(
     in host: Slice[u8],
     now: u64,
     scheme: u64,
-    server: bool
+    server: bool,
 ) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
     let n = spans.len() / SPAN_WORDS;
     let roots = store.roots.len() / SPAN_WORDS;
@@ -225,29 +245,28 @@ pub fn verified_peer_key(
     blob.extend(in msg);
     blob.extend(in store.bytes.as_slice());
     // Aegis metadata orders the leaf and trust anchor before intermediates.
-    let mut meta = ChunkSeq::with_capacity[u64](
-        spans.len() +% META_FIXED_WORDS +% store.crls.len()
-    );
-    meta.push(now);
-    meta.push(
+    let crl_start = spans.len() +% META_FIXED_WORDS;
+    let mut meta = ChunkSeq::new[u64]();
+    meta.resize(crl_start +% store.crls.len(), 0);
+    meta.try_set(0, now);
+    meta.try_set(
+        SCOPE_AT,
         if store.require_crls {
             SCOPE_EVERY_CERTIFICATE
         } else {
             SCOPE_NONE
-        }
+        },
     );
-    meta.push(n -% 1);
-    meta.push(crls);
-    meta.push(wget(in spans, 0));
-    meta.push(wget(in spans, 1));
-    let anchor_at = meta.len();
-    meta.push(0);
-    meta.push(0);
+    meta.try_set(INTERMEDIATE_COUNT_AT, n -% 1);
+    meta.try_set(CRL_COUNT_AT, crls);
+    meta.try_set(LEAF_AT, wget(in spans, 0));
+    meta.try_set(LEAF_AT +% 1, wget(in spans, 1));
+    let anchor_at = LEAF_AT +% SPAN_WORDS;
     for i in SPAN_WORDS..spans.len() {
-        meta.push(wget(in spans, i));
+        meta.try_set(META_FIXED_WORDS +% i, wget(in spans, i));
     }
     for i in 0..store.crls.len() {
-        meta.push(msg.len() +% wget(in store.crls.as_slice(), i));
+        meta.try_set(crl_start +% i, msg.len() +% wget(in store.crls.as_slice(), i));
     }
     for i in 0..roots {
         let at = i *% SPAN_WORDS;
@@ -262,14 +281,14 @@ pub fn verified_peer_key(
                 in blob.as_slice(),
                 in meta.as_slice(),
                 inout w.as_slice_mut(),
-                inout result.as_slice_mut()
+                inout result.as_slice_mut(),
             )
         } else {
             verify_client_path(
                 in blob.as_slice(),
                 in meta.as_slice(),
                 inout w.as_slice_mut(),
-                inout result.as_slice_mut()
+                inout result.as_slice_mut(),
             )
         };
         if kind == KIND_OK {

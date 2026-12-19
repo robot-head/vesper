@@ -15,6 +15,8 @@
 use @vesper/check-data::util::{add, inc};
 use self::comp::{at64, byte};
 
+const DECIMAL_RADIX: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
 const NONE32: u32 = 4294967295;
 
 // The world's host imports (`Wit::imports`).
@@ -28,12 +30,14 @@ const H_STDERR: u8 = 7;
 const H_RECEIPT: u8 = 8;
 pub const H_STDIN: u8 = 9;
 const H_POLL: u8 = 10;
+const H_FOREIGN: u8 = 11;
 const POLL_INTERFACE: Str = "wasi:io/poll@0.2.0";
 const POLLABLE: Str = "pollable";
 const INPUT_SUBSCRIBE: Str = "[method]input-stream.subscribe";
 const SUBSCRIBE_DURATION: Str = "subscribe-duration";
 const STDIN_INTERFACE: Str = "wasi:cli/stdin@0.2.0";
 const RECEIPT_INTERFACE: Str = "vesper:certificate/kernel@0.1.0";
+const FOREIGN_INTERFACE: Str = "vesper:run/foreign@0.1.0";
 
 // The instance types wit-component imports, in topological order within
 // each capability dependency chain.
@@ -50,9 +54,10 @@ const IF_STDERR: u8 = 10;
 const IF_RECEIPT: u8 = 11;
 pub const IF_STDIN: u8 = 12;
 const IF_POLL: u8 = 13;
+const IF_FOREIGN: u8 = 14;
 // Preview 3 worlds explicitly list the type providers before their users.
 // These IDs are shared by the WIT and core import tables.
-pub const P3_CLI: u8 = 14;
+pub const P3_CLI: u8 = 15;
 const P3_IN: u8 = P3_CLI + 1;
 const P3_OUT: u8 = P3_IN + 1;
 const P3_ERR: u8 = P3_OUT + 1;
@@ -62,7 +67,7 @@ const P3_CLOCK: u8 = P3_CLOCK_TYPES + 1;
 const P3_SYSTEM: u8 = P3_CLOCK + 1;
 pub const P3_FS: u8 = P3_SYSTEM + 1;
 const P3_PREOPENS: u8 = P3_FS + 1;
-const IF_COUNT: u64 = 24;
+const IF_COUNT: u64 = 25;
 pub const P3_WAIT: Str = "wait-for";
 pub const P3_ERROR: Str = "error-code";
 pub const P3_DIRECTORY: Str = "directory-entry";
@@ -165,23 +170,10 @@ pub fn put_bytes(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
 
 // `n` in decimal (the shim's export names).
 pub fn put_decimal(inout r#out: ChunkSeq[u8], n: u64) {
-    let mut digits = ChunkSeq::new[u8]();
-    let mut rest = n;
-    loop {
-        digits.push(wrapping_add(48, wrapping_u8(rest % 10)));
-        rest = rest / 10;
-        if rest == 0 {
-            break;
-        }
+    if n >= DECIMAL_RADIX {
+        put_decimal(inout r#out, n / DECIMAL_RADIX);
     }
-    let mut k = digits.len();
-    loop {
-        if k == 0 {
-            break;
-        }
-        k = wrapping_sub(k, 1);
-        r#out.push(byte(in digits.as_slice(), k));
-    }
+    r#out.push(DIGIT_ZERO +% wrapping_u8(n % DECIMAL_RADIX));
 }
 
 pub fn eq(in a: Slice[u8], in b: Slice[u8]) -> bool {
@@ -197,11 +189,7 @@ pub fn eq(in a: Slice[u8], in b: Slice[u8]) -> bool {
 }
 
 fn hex_digit(c: u8) -> u8 {
-    if c >= 97 {
-        wrapping_sub(c, 87)
-    } else {
-        wrapping_sub(c, 48)
-    }
+    if c >= 97 { c -% 87 } else { c -% 48 }
 }
 
 // The bytes of hex text `hex`.
@@ -213,7 +201,7 @@ fn unhex(inout r#out: ChunkSeq[u8], in hex: Slice[u8]) {
         }
         let hi = hex_digit(byte(in hex, i));
         let lo = hex_digit(byte(in hex, inc(i)));
-        r#out.push(wrapping_add(wrapping_mul(hi, 16), lo));
+        r#out.push((hi *% 16) +% lo);
         i = add(i, 2);
     }
 }
@@ -229,7 +217,7 @@ fn spliced_instance_type(
     inout r#out: ChunkSeq[u8],
     in prefix: Slice[u8],
     dep_alias: u32,
-    in suffix: Slice[u8]
+    in suffix: Slice[u8],
 ) {
     unhex(inout r#out, in prefix);
     put_uleb(inout r#out, widen_u64(dep_alias));
@@ -238,9 +226,7 @@ fn spliced_instance_type(
 
 // ------------------------------------------------------- host interfaces
 
-pub fn if_count() -> u64 {
-    IF_COUNT
-}
+pub fn if_count() -> u64 { IF_COUNT }
 
 pub fn needs_descriptor_alias(host: u8) -> bool {
     host == H_FS_PREOPENS
@@ -293,6 +279,8 @@ pub fn import_ifaces(host: u8) -> (u8, u64) {
         (IF_STDERR, 1)
     } else if host == H_RECEIPT {
         (IF_RECEIPT, 1)
+    } else if host == H_FOREIGN {
+        (IF_FOREIGN, 1)
     } else {
         (IF_WALL_CLOCK, 3)
     }
@@ -326,51 +314,52 @@ pub fn host_import(in name: Slice[u8]) -> u8 {
         H_FS_PREOPENS
     } else if eq(in name, in RECEIPT_INTERFACE.as_bytes()) {
         H_RECEIPT
+    } else if eq(in name, in FOREIGN_INTERFACE.as_bytes()) {
+        H_FOREIGN
     } else {
         255
     }
 }
 
-pub fn host_name(iface: u8, inout r#out: ChunkSeq[u8]) {
+pub fn host_name(iface: u8) -> Str {
     if iface >= P3_CLI {
-        r#out.extend(in p3_name(iface).as_bytes());
-        return;
+        return p3_name(iface);
     }
     if iface == IF_POLL {
-        r#out.extend(in POLL_INTERFACE.as_bytes());
+        POLL_INTERFACE
     } else if iface == IF_ERROR {
-        r#out.extend(in "wasi:io/error@0.2.0".as_bytes());
+        "wasi:io/error@0.2.0"
     } else if iface == IF_STREAMS {
-        r#out.extend(in "wasi:io/streams@0.2.0".as_bytes());
+        "wasi:io/streams@0.2.0"
     } else if iface == IF_STDIN {
-        r#out.extend(in STDIN_INTERFACE.as_bytes());
+        STDIN_INTERFACE
     } else if iface == IF_STDOUT {
-        r#out.extend(in "wasi:cli/stdout@0.2.0".as_bytes());
+        "wasi:cli/stdout@0.2.0"
     } else if iface == IF_CLOCK {
-        r#out.extend(in "wasi:clocks/monotonic-clock@0.2.0".as_bytes());
+        "wasi:clocks/monotonic-clock@0.2.0"
     } else if iface == IF_TRACE {
-        r#out.extend(in "vesper:beacon/trace@0.1.0".as_bytes());
+        "vesper:beacon/trace@0.1.0"
     } else if iface == IF_ENV {
-        r#out.extend(in "wasi:cli/environment@0.2.0".as_bytes());
+        "wasi:cli/environment@0.2.0"
     } else if iface == IF_WALL_CLOCK {
-        r#out.extend(in "wasi:clocks/wall-clock@0.2.0".as_bytes());
+        "wasi:clocks/wall-clock@0.2.0"
     } else if iface == IF_FS_TYPES {
-        r#out.extend(in "wasi:filesystem/types@0.2.0".as_bytes());
+        "wasi:filesystem/types@0.2.0"
     } else if iface == IF_STDERR {
-        r#out.extend(in "wasi:cli/stderr@0.2.0".as_bytes());
+        "wasi:cli/stderr@0.2.0"
     } else if iface == IF_RECEIPT {
-        r#out.extend(in RECEIPT_INTERFACE.as_bytes());
+        RECEIPT_INTERFACE
+    } else if iface == IF_FOREIGN {
+        FOREIGN_INTERFACE
     } else {
-        r#out.extend(in "wasi:filesystem/preopens@0.2.0".as_bytes());
+        "wasi:filesystem/preopens@0.2.0"
     }
 }
 
 // The interface named `name`; 255 if it is not a host interface.
 pub fn iface_of(in name: Slice[u8]) -> u8 {
     for i in 0..IF_COUNT {
-        let mut candidate = ChunkSeq::new[u8]();
-        host_name(wrapping_u8(i), inout candidate);
-        if eq(in candidate.as_slice(), in name) {
+        if eq(in host_name(wrapping_u8(i)).as_bytes(), in name) {
             return wrapping_u8(i);
         }
     }
@@ -395,7 +384,7 @@ pub fn instance_type(
     in alias_types: Slice[u32],
     stdin: bool,
     stdout: bool,
-    inout r#out: ChunkSeq[u8]
+    inout r#out: ChunkSeq[u8],
 ) {
     let count_at = inc(r#out.len());
     // Instance declarations from wasi:cli, clocks and filesystem 0.3.0
@@ -406,7 +395,7 @@ pub fn instance_type(
         unhex(
             inout r#out,
             in "4202016d0302696f15696c6c6567616c2d627974652d73657175656e6365047069706504000a6572726f722d636f6465030000"
-                .as_bytes()
+                .as_bytes(),
         );
     } else if iface == P3_IN {
         spliced_instance_type(
@@ -414,7 +403,7 @@ pub fn instance_type(
             in "420802030201".as_bytes(),
             at32(in alias_types, widen_u64(P3_CLI)),
             in "04000a6572726f722d636f64650300000166017d016a00010101650103016f020204014000000504000f726561642d7669612d73747265616d0106"
-                .as_bytes()
+                .as_bytes(),
         );
     } else if iface == P3_OUT || iface == P3_ERR {
         spliced_instance_type(
@@ -422,13 +411,13 @@ pub fn instance_type(
             in "420702030201".as_bytes(),
             at32(in alias_types, widen_u64(P3_CLI)),
             in "04000a6572726f722d636f64650300000166017d016a00010101650103014001046461746102000404001077726974652d7669612d73747265616d0105"
-                .as_bytes()
+                .as_bytes(),
         );
     } else if iface == P3_ENV {
         unhex(
             inout r#out,
             in "420a016f027373017000014000000104000f6765742d656e7669726f6e6d656e740102017073014000000304000d6765742d617267756d656e74730104016b73014000000504000f6765742d696e697469616c2d6377640106"
-                .as_bytes()
+                .as_bytes(),
         );
     } else if iface == P3_CLOCK_TYPES {
         unhex(inout r#out, in "420201770400086475726174696f6e030000".as_bytes());
@@ -438,7 +427,7 @@ pub fn instance_type(
             in "420c01770400046d61726b03000002030201".as_bytes(),
             at32(in alias_types, widen_u64(P3_CLOCK_TYPES)),
             in "0400086475726174696f6e03000201400000010400036e6f770104014000000304000e6765742d7265736f6c7574696f6e0105014301047768656e01010004000a776169742d756e74696c010601430108686f772d6c6f6e67030100040008776169742d666f720107"
-                .as_bytes()
+                .as_bytes(),
         );
     } else if iface == P3_SYSTEM {
         spliced_instance_type(
@@ -447,7 +436,7 @@ pub fn instance_type(
                 .as_bytes(),
             at32(in alias_types, widen_u64(P3_CLOCK_TYPES)),
             in "0400086475726174696f6e03000201400000010400036e6f770104014000000304000e6765742d7265736f6c7574696f6e0105"
-                .as_bytes()
+                .as_bytes(),
         );
     } else if iface == P3_FS {
         spliced_instance_type(
@@ -456,7 +445,7 @@ pub fn instance_type(
                 .as_bytes(),
             at32(in alias_types, widen_u64(P3_SYSTEM)),
             in "040007696e7374616e7403000c016b0d0172060474797065070a6c696e6b2d636f756e740b0473697a650215646174612d6163636573732d74696d657374616d700e1b646174612d6d6f64696669636174696f6e2d74696d657374616d700e177374617475732d6368616e67652d74696d657374616d700e04000f64657363726970746f722d7374617403000f016e010e73796d6c696e6b2d666f6c6c6f7704000a706174682d666c616773030011016e0406637265617465096469726563746f7279096578636c7573697665087472756e6361746504000a6f70656e2d666c616773030013016e0604726561640577726974651366696c652d696e746567726974792d73796e6313646174612d696e746567726974792d73796e63147265717565737465642d77726974652d73796e63106d75746174652d6469726563746f727904001064657363726970746f722d666c6167730300150168000166017d016a00010501650119016f02181a0140020473656c6617066f666673657402001b0400225b6d6574686f645d64657363726970746f722e726561642d7669612d73747265616d011c0140030473656c6617046461746118066f666673657402001a0400235b6d6574686f645d64657363726970746f722e77726974652d7669612d73747265616d011d01660109016f021e1a0140010473656c6617001f0400215b6d6574686f645d64657363726970746f722e726561642d6469726563746f727901200143010473656c661700190400175b6d6574686f645d64657363726970746f722e73796e6301210143020473656c661704706174687300190400265b6d6574686f645d64657363726970746f722e6372656174652d6469726563746f72792d61740122016a011001050143010473656c661700230400175b6d6574686f645d64657363726970746f722e7374617401240143030473656c66170a706174682d666c61677312047061746873002304001a5b6d6574686f645d64657363726970746f722e737461742d61740125016900016a012601050143050473656c66170a706174682d666c616773120470617468730a6f70656e2d666c6167731405666c61677316002704001a5b6d6574686f645d64657363726970746f722e6f70656e2d617401280400265b6d6574686f645d64657363726970746f722e72656d6f76652d6469726563746f72792d617401220143040473656c6617086f6c642d70617468730e6e65772d64657363726970746f7217086e65772d7061746873001904001c5b6d6574686f645d64657363726970746f722e72656e616d652d617401290400215b6d6574686f645d64657363726970746f722e756e6c696e6b2d66696c652d61740122"
-                .as_bytes()
+                .as_bytes(),
         );
     } else if iface == P3_PREOPENS {
         spliced_instance_type(
@@ -464,7 +453,7 @@ pub fn instance_type(
             in "420702030201".as_bytes(),
             at32(in alias_types, widen_u64(P3_FS)),
             in "04000a64657363726970746f72030000016901016f020273017003014000000404000f6765742d6469726563746f726965730105"
-                .as_bytes()
+                .as_bytes(),
         );
     } else if iface == IF_POLL {
         // poll(in: list<borrow<pollable>>) -> list<u32>
@@ -479,7 +468,7 @@ pub fn instance_type(
             in "420502030201".as_bytes(),
             at32(in alias_types, widen_u64(IF_STDIN)),
             in "04000c696e7075742d73747265616d03000001690101400000020400096765742d737464696e0103"
-                .as_bytes()
+                .as_bytes(),
         );
     } else if iface == IF_STREAMS && stdin && !stdout {
         // input-stream, error (outer), stream-error, and blocking-read
@@ -489,7 +478,7 @@ pub fn instance_type(
             in "420b04000c696e7075742d73747265616d030102030201".as_bytes(),
             at32(in alias_types, widen_u64(IF_ERROR)),
             in "0400056572726f72030001016902017102156c6173742d6f7065726174696f6e2d6661696c656401030006636c6f736564000004000c73747265616d2d6572726f7203000401680001707d016a010701050140020473656c6606036c656e7700080400225b6d6574686f645d696e7075742d73747265616d2e626c6f636b696e672d726561640109"
-                .as_bytes()
+                .as_bytes(),
         );
     } else if iface == IF_STREAMS {
         // output-stream, error (outer), stream-error and
@@ -504,7 +493,7 @@ pub fn instance_type(
             in prefix.as_bytes(),
             at32(in alias_types, widen_u64(IF_ERROR)),
             in "0400056572726f72030001016902017102156c6173742d6f7065726174696f6e2d6661696c656401030006636c6f736564000004000c73747265616d2d6572726f7203000401680001707d016a0001050140020473656c660608636f6e74656e747307000804002e5b6d6574686f645d6f75747075742d73747265616d2e626c6f636b696e672d77726974652d616e642d666c7573680109"
-                .as_bytes()
+                .as_bytes(),
         );
         if stdin {
             // Extend the same instance with input-stream (type 10) and
@@ -512,7 +501,7 @@ pub fn instance_type(
             unhex(
                 inout r#out,
                 in "04000c696e7075742d73747265616d030101680a016a010701050140020473656c660b036c656e77000c0400225b6d6574686f645d696e7075742d73747265616d2e626c6f636b696e672d72656164010d"
-                    .as_bytes()
+                    .as_bytes(),
             );
         }
     } else if iface == IF_STDOUT {
@@ -522,7 +511,7 @@ pub fn instance_type(
             in "420502030201".as_bytes(),
             at32(in alias_types, widen_u64(IF_STREAMS)),
             in "04000d6f75747075742d73747265616d030000016901014000000204000a6765742d7374646f75740103"
-                .as_bytes()
+                .as_bytes(),
         );
     } else if iface == IF_STDERR {
         // output-stream (outer) and get-stderr
@@ -531,34 +520,34 @@ pub fn instance_type(
             in "420502030201".as_bytes(),
             at32(in alias_types, widen_u64(IF_STREAMS)),
             in "04000d6f75747075742d73747265616d030000016901014000000204000a6765742d7374646572720103"
-                .as_bytes()
+                .as_bytes(),
         );
     } else if iface == IF_CLOCK {
         // instant and now
         unhex(
             inout r#out,
-            in "42040177040007696e7374616e7403000001400000010400036e6f770102".as_bytes()
+            in "42040177040007696e7374616e7403000001400000010400036e6f770102".as_bytes(),
         );
     } else if iface == IF_TRACE {
         // span-context, active-span, telemetry-attr and the six functions
         unhex(
             inout r#out,
             in "42120172040b74726163652d69642d6869770b74726163652d69642d6c6f77077370616e2d69647705666c6167737d04000c7370616e2d636f6e7465787403000001720403637478010e706172656e742d7370616e2d6964770d73746172742d6d6f6e6f2d6e737709736368656d612d69647904000b6163746976652d7370616e030002017104076e6f2d61747472000005636f756e74017700056279746573017700087265646163746564000004000e74656c656d657472792d61747472030004014000000104000b63757272656e742d637478010601400209736368656d612d696479046e616d6573000304000a73746172742d7370616e010701400306706172656e740109736368656d612d696479046e616d6573000304000b73746172742d6368696c640108014002047370616e0308617474722d753634770100040007656d69742d6f6b0109014003047370616e03086572722d636f646579036d7367730100040008656d69742d657272010a014002047370616e030461747472050100040009656d69742d61747472010b"
-                .as_bytes()
+                .as_bytes(),
         );
     } else if iface == IF_ENV {
         // get-environment, get-arguments, initial-cwd
         unhex(
             inout r#out,
             in "420a016f027373017000014000000104000f6765742d656e7669726f6e6d656e740102017073014000000304000d6765742d617267756d656e74730104016b73014000000504000b696e697469616c2d6377640106"
-                .as_bytes()
+                .as_bytes(),
         );
     } else if iface == IF_WALL_CLOCK {
         // datetime
         unhex(
             inout r#out,
             in "4202017202077365636f6e6473770b6e616e6f7365636f6e6473790400086461746574696d65030000"
-                .as_bytes()
+                .as_bytes(),
         );
     } else if iface == IF_FS_TYPES {
         // descriptor, directory-entry-stream, datetime (outer), stats and methods
@@ -568,14 +557,21 @@ pub fn instance_type(
                 .as_bytes(),
             at32(in alias_types, widen_u64(IF_WALL_CLOCK)),
             in "0400086461746574696d6503000f016b1001720604747970650c0a6c696e6b2d636f756e740e0473697a650a15646174612d6163636573732d74696d657374616d70111b646174612d6d6f64696669636174696f6e2d74696d657374616d7011177374617475732d6368616e67652d74696d657374616d701104000f64657363726970746f722d737461740300120400166469726563746f72792d656e7472792d73747265616d030101720204747970650c046e616d657304000f6469726563746f72792d656e74727903001501680001707d016f02187f016a011901080140030473656c6617066c656e6774680a066f66667365740a001a0400175b6d6574686f645d64657363726970746f722e72656164011b016a010a01080140030473656c66170662756666657218066f66667365740a001c0400185b6d6574686f645d64657363726970746f722e7772697465011d016914016a011e01080140010473656c6617001f0400215b6d6574686f645d64657363726970746f722e726561642d6469726563746f72790120016a0001080140010473656c661700210400175b6d6574686f645d64657363726970746f722e73796e6301220140020473656c661704706174687300210400265b6d6574686f645d64657363726970746f722e6372656174652d6469726563746f72792d61740123016a011301080140010473656c661700240400175b6d6574686f645d64657363726970746f722e7374617401250140030473656c66170a706174682d666c61677302047061746873002404001a5b6d6574686f645d64657363726970746f722e737461742d61740126016900016a012701080140050473656c66170a706174682d666c616773020470617468730a6f70656e2d666c6167730405666c61677306002804001a5b6d6574686f645d64657363726970746f722e6f70656e2d617401290400265b6d6574686f645d64657363726970746f722e72656d6f76652d6469726563746f72792d617401230140040473656c6617086f6c642d70617468730e6e65772d64657363726970746f7217086e65772d7061746873002104001c5b6d6574686f645d64657363726970746f722e72656e616d652d6174012a0400215b6d6574686f645d64657363726970746f722e756e6c696e6b2d66696c652d61740123016814016b16016a012c01080140010473656c662b002d0400335b6d6574686f645d6469726563746f72792d656e7472792d73747265616d2e726561642d6469726563746f72792d656e747279012e"
-                .as_bytes()
+                .as_bytes(),
         );
     } else if iface == IF_RECEIPT {
         // check(manifest: list<u8>, receipt: list<u8>, pins: list<u8>) -> bool
         unhex(
             inout r#out,
             in "420301707d014003086d616e6966657374000772656365697074000470696e7300007f040005636865636b0101"
-                .as_bytes()
+                .as_bytes(),
+        );
+    } else if iface == IF_FOREIGN {
+        // exchange(request: list<u8>) -> u32 and next() -> u64
+        unhex(
+            inout r#out,
+            in "420501707d014001077265717565737400007904000865786368616e6765010101400000770400046e6578740102"
+                .as_bytes(),
         );
     } else {
         // descriptor (outer) and get-directories
@@ -584,13 +580,13 @@ pub fn instance_type(
             in "420702030201".as_bytes(),
             at32(in alias_types, widen_u64(IF_FS_TYPES)),
             in "04000a64657363726970746f72030000016901016f020273017003014000000404000f6765742d6469726563746f726965730105"
-                .as_bytes()
+                .as_bytes(),
         );
     }
     let pollable = at32(in alias_types, widen_u64(IF_POLL));
     if pollable != NONE32 && (iface == IF_CLOCK || (iface == IF_STREAMS && stdin)) {
         let count = r#out.try_get(count_at).unwrap_or(0);
-        r#out.try_set(count_at, wrapping_add(count, SUBSCRIPTION_DECLS));
+        r#out.try_set(count_at, count +% SUBSCRIPTION_DECLS);
         let suffix = if iface == IF_CLOCK {
             TIMER_SUBSCRIPTION
         } else if stdout {
@@ -602,7 +598,7 @@ pub fn instance_type(
             inout r#out,
             in OUTER_TYPE_ALIAS.as_bytes(),
             pollable,
-            in suffix.as_bytes()
+            in suffix.as_bytes(),
         );
     }
 }
@@ -718,6 +714,13 @@ pub fn lower_kind(iface: u8, in func: Slice[u8]) -> u8 {
         if eq(in func, in "check".as_bytes()) {
             return L_MEMORY;
         }
+    } else if iface == IF_FOREIGN {
+        if eq(in func, in "exchange".as_bytes()) {
+            return L_MEMORY;
+        }
+        if eq(in func, in "next".as_bytes()) {
+            return L_DIRECT;
+        }
     } else if iface == IF_TRACE {
         if eq(in func, in "current-ctx".as_bytes()) {
             return L_MEMORY;
@@ -823,7 +826,7 @@ pub fn sig_at(in core: Core, i: u64) -> Sig {
             param_count: 0,
             result_start: 0,
             result_len: 0,
-            result_count: 0
+            result_count: 0,
         },
     }
 }
@@ -861,7 +864,7 @@ fn rd_leb(inout reader: Rd, in wasm: Slice[u8]) -> u64 {
 }
 
 // A value-type vector into `core.bytes`: its start, byte length and count.
-fn valtypes(inout reader: Rd, in wasm: Slice[u8], inout core: Core) -> (u64, u64, u64) {
+fn valtypes(inout reader: Rd, in wasm: Slice[u8], inout core.{bytes}: Core) -> (u64, u64, u64) {
     let count = rd_leb(inout reader, in wasm);
     let start = core.bytes.len();
     for k in 0..count {
@@ -881,7 +884,7 @@ fn valtypes(inout reader: Rd, in wasm: Slice[u8], inout core: Core) -> (u64, u64
             }
         }
     }
-    (start, wrapping_sub(core.bytes.len(), start), count)
+    (start, core.bytes.len() -% start, count)
 }
 
 // The function types and function imports of core module `wasm`.
@@ -918,26 +921,26 @@ pub fn read_core(in wasm: Slice[u8]) -> Core {
                         param_count: 0,
                         result_start: 0,
                         result_len: 0,
-                        result_count: 0
+                        result_count: 0,
                     });
                 } else if form == FORM_FUNC {
                     let (param_start, param_len, param_count) = valtypes(
                         inout reader,
                         in wasm,
-                        inout core
+                        inout core,
                     );
                     let (result_start, result_len, result_count) = valtypes(
                         inout reader,
                         in wasm,
-                        inout core
+                        inout core,
                     );
                     core.sigs.push(Sig {
-                        param_start: param_start,
-                        param_len: param_len,
-                        param_count: param_count,
-                        result_start: result_start,
-                        result_len: result_len,
-                        result_count: result_count
+                        param_start,
+                        param_len,
+                        param_count,
+                        result_start,
+                        result_len,
+                        result_count,
                     });
                 } else {
                     core.ok = false;
@@ -949,7 +952,7 @@ pub fn read_core(in wasm: Slice[u8]) -> Core {
             for _ in 0..count {
                 let size = rd_leb(inout reader, in wasm);
                 let start = reader.pos;
-                if !reader.ok || start > end || size > wrapping_sub(end, start) {
+                if !reader.ok || start > end || size > (end -% start) {
                     core.ok = false;
                     return core;
                 }
@@ -980,13 +983,8 @@ pub fn read_core(in wasm: Slice[u8]) -> Core {
                     return core;
                 }
                 let sig_index = rd_leb(inout reader, in wasm);
-                core.imports.push(Imp {
-                    module_start: module_start,
-                    module_len: module_len,
-                    field_start: field_start,
-                    field_len: field_len,
-                    ty: sig_index
-                });
+                core.imports
+                    .push(Imp { module_start, module_len, field_start, field_len, ty: sig_index });
             }
         }
         if !reader.ok || reader.pos > end {
@@ -1025,7 +1023,9 @@ fn same_core_sig(in core: Core, first: u64, second: u64) -> bool {
         && first_sig.result_count == second_sig.result_count
         && eq(
             in core.bytes[first_sig.param_start..add(first_sig.param_start, first_sig.param_len)],
-            in core.bytes[second_sig.param_start..add(second_sig.param_start, second_sig.param_len)]
+            in core.bytes[
+                second_sig.param_start..add(second_sig.param_start, second_sig.param_len)
+            ],
         )
         && eq(
             in core.bytes[
@@ -1033,28 +1033,64 @@ fn same_core_sig(in core: Core, first: u64, second: u64) -> bool {
             ],
             in core.bytes[
                 second_sig.result_start..add(second_sig.result_start, second_sig.result_len)
-            ]
+            ],
         )
 }
 
-fn dedup_sigs(in core: Core, in sigs: Slice[u64]) -> (ChunkSeq[u64], ChunkSeq[u64]) {
+// Both generated modules use the same unique function types in first-use
+// order and the same slot-to-type mapping.
+pub copy struct Lowering {
+    iface: u8,
+    kind: u8,
+    slot: u64,
+}
+
+pub struct Lowerings {
+    imports: ChunkSeq[Lowering],
+    unique: ChunkSeq[u64],
+    type_of: ChunkSeq[u64],
+}
+
+impl Lowerings {
+    pub fn at(in self, index: u64) -> Lowering {
+        self.imports.try_get(index).unwrap_or(Lowering { iface: 0, kind: L_NONE, slot: 0 })
+    }
+}
+
+pub fn plan_lowerings(in core: Core, in hosts: Slice[u32]) -> Option[Lowerings] {
+    let mut imports = ChunkSeq::with_capacity[Lowering](core.imports.len());
     let mut unique = ChunkSeq::new[u64]();
     let mut type_of = ChunkSeq::new[u64]();
-    for k in 0..sigs.len() {
-        let sig = at64(in sigs, k);
-        let mut found = unique.len();
-        for u in 0..unique.len() {
-            if same_core_sig(in core, at64(in unique.as_slice(), u), sig) {
-                found = u;
-                break;
+    for k in 0..core.imports.len() {
+        let imp = imp_at(in core, k);
+        let iface = iface_of(in core.text[imp.module_start..add(imp.module_start, imp.module_len)]);
+        if widen_u64(iface) >= IF_COUNT || at32(in hosts, widen_u64(iface)) == NONE32 {
+            return Option::None;
+        }
+        let kind = lower_kind(
+            iface,
+            in core.text[imp.field_start..add(imp.field_start, imp.field_len)],
+        );
+        if !lower_ok(kind) || imp.ty >= core.sigs.len() {
+            return Option::None;
+        }
+        imports.push(Lowering { iface, kind, slot: type_of.len() });
+        if lower_is_indirect(kind) {
+            let mut found = unique.len();
+            for u in 0..unique.len() {
+                if same_core_sig(in core, at64(in unique.as_slice(), u), imp.ty) {
+                    found = u;
+                    break;
+                }
             }
+            if found == unique.len() {
+                unique.push(imp.ty);
+            }
+            type_of.push(found);
         }
-        if found == unique.len() {
-            unique.push(sig);
-        }
-        type_of.push(found);
     }
-    (unique, type_of)
+    let plan = Lowerings { imports, unique, type_of };
+    Option::Some(plan)
 }
 
 fn func_types(in core: Core, in sigs: Slice[u64], inout r#out: ChunkSeq[u8]) {
@@ -1082,20 +1118,21 @@ fn table_type(size: u64, inout r#out: ChunkSeq[u8]) {
 // fixup module fills with the real lowering.
 pub fn shim_module(
     in core: Core,
-    in sigs: Slice[u64],
+    in plan: Lowerings,
     in producers: Slice[u8],
-    inout r#out: ChunkSeq[u8]
+    inout r#out: ChunkSeq[u8],
+    inout body: ChunkSeq[u8],
+    inout scratch: ChunkSeq[u8],
 ) {
-    let n = sigs.len();
-    let (unique, type_of) = dedup_sigs(in core, in sigs);
+    let n = plan.type_of.len();
     module_head(inout r#out);
-    let mut body = ChunkSeq::new[u8]();
-    func_types(in core, in unique.as_slice(), inout body);
+    body.clear();
+    func_types(in core, in plan.unique.as_slice(), inout body);
     section(inout r#out, S_TYPE, in body.as_slice());
     body.clear();
     put_uleb(inout body, n);
     for k in 0..n {
-        put_uleb(inout body, at64(in type_of.as_slice(), k));
+        put_uleb(inout body, at64(in plan.type_of.as_slice(), k));
     }
     section(inout r#out, S_FUNCTION, in body.as_slice());
     body.clear();
@@ -1105,9 +1142,9 @@ pub fn shim_module(
     body.clear();
     put_uleb(inout body, inc(n));
     for k in 0..n {
-        let mut name = ChunkSeq::new[u8]();
-        put_decimal(inout name, k);
-        put_bytes(inout body, in name.as_slice());
+        scratch.clear();
+        put_decimal(inout scratch, k);
+        put_bytes(inout body, in scratch.as_slice());
         body.push(EXTERN_FUNC);
         put_uleb(inout body, k);
     }
@@ -1119,22 +1156,23 @@ pub fn shim_module(
     body.clear();
     put_uleb(inout body, n);
     for k in 0..n {
-        let sig = sig_at(in core, at64(in sigs, k));
-        let mut code = ChunkSeq::new[u8]();
+        let ty = at64(in plan.type_of.as_slice(), k);
+        let sig = sig_at(in core, at64(in plan.unique.as_slice(), ty));
+        scratch.clear();
         // no locals
-        code.push(0);
+        scratch.push(0);
         for param in 0..sig.param_count {
-            code.push(OP_LOCAL_GET);
-            put_uleb(inout code, param);
+            scratch.push(OP_LOCAL_GET);
+            put_uleb(inout scratch, param);
         }
         // i32.const k; call_indirect (type type_of[k]) (table 0); end
-        code.push(OP_I32_CONST);
-        put_sleb(inout code, k);
-        code.push(OP_CALL_INDIRECT);
-        put_uleb(inout code, at64(in type_of.as_slice(), k));
-        code.push(0);
-        code.push(OP_END);
-        put_bytes(inout body, in code.as_slice());
+        scratch.push(OP_I32_CONST);
+        put_sleb(inout scratch, k);
+        scratch.push(OP_CALL_INDIRECT);
+        put_uleb(inout scratch, ty);
+        scratch.push(0);
+        scratch.push(OP_END);
+        put_bytes(inout body, in scratch.as_slice());
     }
     section(inout r#out, S_CODE, in body.as_slice());
     r#out.extend(in producers);
@@ -1144,25 +1182,26 @@ pub fn shim_module(
 // shim's table, and fills the table with them.
 pub fn fixup_module(
     in core: Core,
-    in sigs: Slice[u64],
+    in plan: Lowerings,
     in producers: Slice[u8],
-    inout r#out: ChunkSeq[u8]
+    inout r#out: ChunkSeq[u8],
+    inout body: ChunkSeq[u8],
+    inout scratch: ChunkSeq[u8],
 ) {
-    let n = sigs.len();
-    let (unique, type_of) = dedup_sigs(in core, in sigs);
+    let n = plan.type_of.len();
     module_head(inout r#out);
-    let mut body = ChunkSeq::new[u8]();
-    func_types(in core, in unique.as_slice(), inout body);
+    body.clear();
+    func_types(in core, in plan.unique.as_slice(), inout body);
     section(inout r#out, S_TYPE, in body.as_slice());
     body.clear();
     put_uleb(inout body, inc(n));
     for k in 0..n {
         put_bytes(inout body, in "actual".as_bytes());
-        let mut name = ChunkSeq::new[u8]();
-        put_decimal(inout name, k);
-        put_bytes(inout body, in name.as_slice());
+        scratch.clear();
+        put_decimal(inout scratch, k);
+        put_bytes(inout body, in scratch.as_slice());
         body.push(EXTERN_FUNC);
-        put_uleb(inout body, at64(in type_of.as_slice(), k));
+        put_uleb(inout body, at64(in plan.type_of.as_slice(), k));
     }
     put_bytes(inout body, in "shim".as_bytes());
     put_bytes(inout body, in "$imports".as_bytes());

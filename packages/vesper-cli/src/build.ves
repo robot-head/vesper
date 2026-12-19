@@ -1,14 +1,14 @@
-// `vesper build` for a package's native executable in the Rust-free
-// `vesper` (hybrid deletion lane E3, #2918).
+// `vesper build` for a package's native executable, and its `--lib` and
+// single-file forms.
 //
-// The arguments are @vesper/driver's (`parse`, the Rust CLI's compile
-// options and messages). The object is @vesper/exe-builder's: Stage 2's
+// The arguments are @vesper/driver's (`parse`, the compile options and
+// their messages). The object is @vesper/exe-builder's: Stage 2's
 // front end makes the calls input of `main`, and @vesper/native-lib's
-// executable mode defines it. The link is the Rust CLI's,
+// executable mode defines it. The link is
 // `<linker> <object> -o <path> -lm` through @vesper-std/process, with the
 // object at `<path>` with the extension `vesper.o`, removed once the link
-// succeeds. A Windows target links as `src/native_windows.rs` does
-// (`link_windows`): the MSVC-style arguments of @vesper/driver's
+// succeeds. A Windows target links with
+// `link_windows`: the MSVC-style arguments of @vesper/driver's
 // `windows_link_args_nul` to `--linker`, else `lld-link` on `PATH`, else
 // `link.exe`.
 //
@@ -19,90 +19,185 @@
 //
 // A single source file is built as a one-module package (single.ves,
 // `build_single`): the compile commands' front checks it and answers the
-// Rust CLI's entry errors, then the package is built as above and removed.
+// entry errors, then the package is built as above and removed.
 //
 // `--no-opt` builds the unoptimized program (a handler is lowered flat, as an
-// optimized build does, so its object is not byte-equal to Rust's, #6391), `--target-features`
+// optimized build does), `--target-features`
 // rewrites the request's ISA flags and a build with no `--target` clears
-// the request's triple so Cranelift detects the host CPU, as Rust does
+// the request's triple so Cranelift detects the host CPU
 // (@vesper/export-build `request_isa`).
 //
-// `--tee` measures the linked executable as `src/main.rs`'s `measure_tee`
-// does (`vesper-tee measure <path>`, @vesper/cli-commands), once `built
-// <path>` is printed. A package with `.vsys` imports refuses it as the Rust
-// CLI does (`vsys_commands::run`).
+// `--tee` measures the linked executable (`vesper-tee measure <path>`,
+// @vesper/cli-commands' `measure_tee`), once `built <path>` is
+// printed. A package with `.vsys` imports refuses `--tee` before any
+// check.
 //
 // Everything else `build` takes says it is not here yet: `--target bpf`,
 // and the freestanding triples
 // (`riscv64imac-unknown-none-elf`, `aarch64-unknown-none`), the verifier
 // flags and `--codegen`.
 
-use @vesper/driver::{
-    Args, Options, cmd_build, eq, format_windows_linker_failed, has, item_count, lib_default_name,
-    lib_instance_directives, lib_job_checks, lib_mode, list_instance, list_link_search, parse,
-    parsed_help, parsed_ok, slot_codegen, slot_entry, slot_input, slot_interface, slot_lib_name,
-    slot_linker, slot_output, slot_policy, slot_rust_binding, slot_rust_types, slot_target,
-    slot_target_features, slot_ui, value_end, value_start, windows_link_args_subsystem_nul,
-    windows_linker_flavor, with_extension, WindowsSubsystem
-};
-use @vesper-std/toml::{parse as parse_toml};
-use @vesper/build-viz::{
-    ColorDepth, Event, HudState, UiMode, color_depth, light_background, new_hud, park_hud, hud_rows,
-    resume_hud, render_codegen_frames, render_update, resolve_ui_mode
-};
-use @vesper/ast::{Ast};
-use @vesper/ast::lower::{lower_source};
-use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
-use @vesper/check-lower-input::{
-    TensorModule, optimizer_types, tensor_diagnostics_lines, tensor_module_of
-};
-use @vesper/driver-front::check::{report_text};
-use @vesper/driver-front::front::{report_function_failure, source_has_pub_fn};
-use @vesper/optimize::{optimize_checked};
-use @vesper/codegen-export::iface::{
-    ABI_V1_TAG, ABI_V2_TAG, ABI_V3_TAG, ABI_V4_TAG, Iface, read_iface
-};
-use @vesper/export-build::{DECLINE_NONE, DECLINE_REFUSED, discover_package_graph, export_reuse};
-use @vesper/export-build::native_request::{park_alloc_stats};
-use @vesper/stage2::loader::{discovered_vsys_paths};
-use @vesper/export-build::request_isa::{
-    feature_flags, host_triple_of, request_for_host_cpu, request_with_flags
-};
-use @vesper/port-builder::steps::{
-    EXPORT_IO, OBJECT_NO_CALLS, export_step, object_step_with_origin, parked_interface,
-    parked_refusal, request_step_tensor, request_step_shared
-};
-use @vesper/driver::cli::cli_help;
-use @vesper/cli-commands::tool::{measure_tee};
-use @vesper/driver::triple::{is_freestanding, is_wasi_target, is_windows};
-use @vesper/exe-builder::object::{
-    BuildStats, LINK_SUFFIX, OBJECT_BUILT, STEP_IO, beside, build_stats,
-    object_from_request_with_origin, park_request_optimized, parked_text
-};
 use @vesper-std/env::{current_exe_bytes, os_name, var_bytes};
-use @vesper/msvc::{
-    MsvcTools, apply_compile_environment, apply_library_environment, find_lld_link, find_msvc_if,
-    find_on_path, has_lib_env
-};
-use self::single::{package_new, package_new_lib, package_remove};
-use self::wasm::{build_wasm_package};
+use @vesper-std/fmt::parse_u64;
 use @vesper-std/fs::{
-    IoError, arch_name, create_new, error_text, is_file_path, metadata_path, read_path, remove_file,
-    stderr_accepts_ansi, write_path, write_stderr, write_stdout
-};
-use @vesper-std/fmt::{parse_u64};
-use @vesper-std/terminal::{
-    clear_progress_on_interrupt, start_progress, stderr_columns, stop_progress
+    IoError,
+    arch_name,
+    create_new,
+    error_text,
+    is_file_path,
+    metadata_path,
+    read_path,
+    remove_file,
+    stderr_accepts_ansi,
+    write_path,
+    write_stderr,
+    write_stdout,
 };
 use @vesper-std/process::{
-    ProcCommand, arg_bytes, capture, command_path, release, spawn, stderr as child_stderr,
-    stderr_stream, stdio, stdout_stream, success, wait
+    ProcCommand,
+    arg_bytes,
+    capture,
+    command_path,
+    release,
+    spawn,
+    stderr as child_stderr,
+    stderr_stream,
+    stdio,
+    stdout_stream,
+    success,
 };
-use self::root_directives::{root_directives};
-use self::bridge_inspect::{inspect_archive};
+use @vesper-std/terminal::{
+    clear_progress_on_interrupt,
+    start_progress,
+    stderr_columns,
+    stop_progress,
+};
+use @vesper-std/toml::parse as parse_toml;
+use @vesper/ast::Ast;
+use @vesper/ast::lower::lower_source;
+use @vesper/build-viz::{
+    ColorDepth,
+    Event,
+    HudState,
+    UiMode,
+    color_depth,
+    hud_rows,
+    light_background,
+    new_hud,
+    park_hud,
+    render_codegen_frames,
+    render_update,
+    resolve_ui_mode,
+    resume_hud,
+};
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/check-lower-input::{
+    TensorModule,
+    optimizer_types,
+    tensor_diagnostics_lines,
+    tensor_module_of,
+};
+use @vesper/cli-commands::tool::measure_tee;
+use @vesper/codegen-export::iface::{
+    ABI_V1_TAG,
+    ABI_V2_TAG,
+    ABI_V3_TAG,
+    ABI_V4_TAG,
+    Iface,
+    read_iface,
+};
+use @vesper/driver::{
+    Args,
+    Options,
+    WindowsSubsystem,
+    cmd_build,
+    eq,
+    format_windows_linker_failed,
+    has,
+    item_count,
+    lib_default_name,
+    lib_instance_directives,
+    lib_job_checks,
+    lib_mode,
+    list_instance,
+    list_link_search,
+    parse,
+    parsed_help,
+    parsed_ok,
+    slot_codegen,
+    slot_entry,
+    slot_input,
+    slot_interface,
+    slot_lib_name,
+    slot_linker,
+    slot_output,
+    slot_policy,
+    slot_rust_binding,
+    slot_rust_types,
+    slot_target,
+    slot_target_features,
+    slot_ui,
+    value_end,
+    value_start,
+    windows_link_args_subsystem_nul,
+    windows_linker_flavor,
+    with_extension,
+};
+use @vesper/driver-front::check::report_text;
+use @vesper/driver-front::front::{report_function_failure, source_has_pub_fn};
+use @vesper/driver::cli::cli_help;
+use @vesper/driver::triple::{is_freestanding, is_wasi_target, is_windows};
+use @vesper/exe-builder::object::{
+    BuildStats,
+    Built,
+    LINK_SUFFIX,
+    OBJECT_BUILT,
+    OBJECT_FAILED,
+    STEP_IO,
+    beside,
+    build_stats,
+    object_from_request_with_origin,
+    park_request_optimized,
+    parked_text,
+};
+use @vesper/export-build::{DECLINE_NONE, DECLINE_REFUSED, discover_package_graph, export_reuse};
+use @vesper/export-build::native_request::park_alloc_stats;
+use @vesper/export-build::request_isa::{
+    feature_flags,
+    host_triple_of,
+    request_for_host_cpu,
+    request_with_flags,
+};
+use @vesper/msvc::{
+    MsvcTools,
+    apply_compile_environment,
+    apply_library_environment,
+    find_lld_link,
+    find_msvc_if,
+    find_on_path,
+    has_lib_env,
+};
+use @vesper/optimize::optimize_checked;
+use @vesper/port-builder::steps::{
+    EXPORT_IO,
+    OBJECT_NO_CALLS,
+    export_step,
+    object_step_with_origin,
+    parked_interface,
+    parked_refusal,
+    request_step_shared,
+    request_step_tensor,
+};
+use @vesper/stage2-native::{entry_object, hosted_target};
+use @vesper/stage2::loader::discovered_vsys_paths;
+use self::bridge_inspect::inspect_archive;
+use self::hosted::{DIAGNOSTIC_SUFFIX, ENTRY_FAILED};
+use self::root_directives::root_directives;
 use self::schema_build::{has_schema_steps, park_schema_request};
+use self::single::{package_new, package_new_lib, package_remove};
+use self::wasm::build_wasm_package;
 
-// Exit statuses: Rust's for a failed command.
+// Exit statuses: 0 for success, 1 for a failed command.
 const EXIT_OK: u64 = 0;
 const EXIT_FAILED: u64 = 1;
 
@@ -126,7 +221,7 @@ pub struct BuildUi {
     depth: ColorDepth,
     dawn: bool,
     columns: u64,
-    hud: HudState
+    hud: HudState,
 }
 
 fn env_value(in name: Str) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
@@ -143,7 +238,7 @@ pub fn build_ui(in o: Options) -> BuildUi eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdT
             depth: ColorDepth::VizTrueColor,
             dawn: false,
             columns: DEFAULT_COLUMNS,
-            hud: new_hud()
+            hud: new_hud(),
         };
     }
     let cli = value(in o, slot_ui());
@@ -157,10 +252,10 @@ pub fn build_ui(in o: Options) -> BuildUi eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdT
     let mode = resolve_ui_mode(
         in cli.as_slice(),
         in configured.as_slice(),
-        no_color.len() != 0,
+        !no_color.is_empty(),
         in term.as_slice(),
         tty,
-        o.json
+        o.json,
     );
     let terminal_width = if let UiMode::VizLive = mode {
         clear_progress_on_interrupt();
@@ -178,11 +273,11 @@ pub fn build_ui(in o: Options) -> BuildUi eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdT
         }
     };
     BuildUi {
-        mode: mode,
+        mode,
         depth: color_depth(in term.as_slice(), in colorterm.as_slice(), tty),
         dawn: eq(in theme.as_slice(), in DAWN)
             || (tty && light_background(in background.as_slice())),
-        columns: columns,
+        columns,
         hud: new_hud(),
     }
 }
@@ -191,12 +286,8 @@ pub fn build_progress(inout ui: BuildUi, event: Event) eff [Ffi[StdFs], Ffi[StdT
     build_metric(inout ui, event, 0, in "");
 }
 
-pub fn build_metric(
-    inout ui: BuildUi,
-    event: Event,
-    count: u64,
-    in units: Str
-) eff [Ffi[StdFs], Ffi[StdTerminal]] {
+pub fn build_metric(inout ui: BuildUi, event: Event, count: u64, in units: Str)
+    eff [Ffi[StdFs], Ffi[StdTerminal]] {
     if let UiMode::VizSilent = ui.mode {
         return;
     }
@@ -217,7 +308,7 @@ pub fn build_metric(
         ui.columns,
         count,
         in units,
-        inout frame
+        inout frame,
     );
     let written = handle Fail[IoError] in {
         write_stderr(in frame.as_slice());
@@ -231,12 +322,12 @@ pub fn build_metric(
     }
 }
 
-pub fn park_build_frame(inout ui: BuildUi) {
+pub fn park_build_frame(inout ui.{hud.rows}: BuildUi) {
     park_hud(inout ui.hud);
 }
 
 // Join the redraw before the caller can report an error or spawn a linker.
-fn begin_codegen_progress(inout ui: BuildUi) -> bool eff [Ffi[StdTerminal], Ffi[CodegenProgress]] {
+fn begin_codegen_progress(inout ui: BuildUi) -> bool eff [Ffi[StdTerminal]] {
     if let UiMode::VizLive = ui.mode {
         let mut packet: ChunkSeq[u8] = ChunkSeq::new[u8]();
         render_codegen_frames(inout ui.hud, ui.depth, ui.dawn, inout packet);
@@ -247,10 +338,8 @@ fn begin_codegen_progress(inout ui: BuildUi) -> bool eff [Ffi[StdTerminal], Ffi[
     false
 }
 
-fn end_codegen_progress(
-    inout ui: BuildUi,
-    started: bool
-) eff [Ffi[StdTerminal], Ffi[CodegenProgress]] {
+fn end_codegen_progress(inout ui.{columns, hud.rows}: BuildUi, started: bool)
+    eff [Ffi[StdTerminal]] {
     if started {
         let cursor = stop_progress();
         if cursor != 0 {
@@ -284,7 +373,7 @@ pub fn build_function_diagnostic(
     in file: Slice[u8],
     in source: Slice[u8],
     in origin: Slice[u8],
-    in message: Slice[u8]
+    in message: Slice[u8],
 ) -> bool eff [Ffi[StdFs]] {
     let dawn = match build_diagnostic_palette(in ui) {
         Option::Some(value) => value,
@@ -295,7 +384,7 @@ pub fn build_function_diagnostic(
         Option::None => return false,
     };
     let report = report_function_failure(in text.as_str(), in file, in origin, in message, dawn);
-    if report.len() == 0 {
+    if report.is_empty() {
         return false;
     }
     park_build_frame(inout ui);
@@ -309,10 +398,8 @@ pub fn build_function_diagnostic(
     }
 }
 
-fn build_codegen_metrics(
-    inout ui: BuildUi,
-    in stats: BuildStats
-) eff [Ffi[StdFs], Ffi[StdTerminal]] {
+fn build_codegen_metrics(inout ui: BuildUi, in stats: BuildStats)
+    eff [Ffi[StdFs], Ffi[StdTerminal]] {
     let event = Event::BuildVizCodegen;
     build_metric(inout ui, event, stats.emitted_functions, in "emitted functions");
     if stats.optimized_functions != 0 {
@@ -323,7 +410,7 @@ fn build_codegen_metrics(
 }
 
 fn build_bridge_metrics(inout ui: BuildUi, in plan: Slice[u8]) eff [Ffi[StdFs], Ffi[StdTerminal]] {
-    if !build_enabled(in ui) || plan.len() == 0 {
+    if !build_enabled(in ui) || plan.is_empty() {
         return;
     }
     let mut at = 0;
@@ -335,11 +422,11 @@ fn build_bridge_metrics(inout ui: BuildUi, in plan: Slice[u8]) eff [Ffi[StdFs], 
         }
         let end = line_end(in plan, at);
         let line = plan[at..end];
-        at = wrapping_add(end, 1);
+        at = end +% 1;
         if starts_with(in line, in PLAN_LIB) {
-            libraries = wrapping_add(libraries, 1);
+            libraries = libraries +% 1;
         } else if starts_with(in line, in PLAN_OBJECT) {
-            objects = wrapping_add(objects, 1);
+            objects = objects +% 1;
         }
     }
     let event = Event::BuildVizLink;
@@ -347,12 +434,8 @@ fn build_bridge_metrics(inout ui: BuildUi, in plan: Slice[u8]) eff [Ffi[StdFs], 
     build_metric(inout ui, event, objects, in "bridge object inputs");
 }
 
-pub fn build_file_size(
-    inout ui: BuildUi,
-    event: Event,
-    in path: Slice[u8],
-    in units: Str
-) eff [Ffi[StdFs], Ffi[StdTerminal]] {
+pub fn build_file_size(inout ui: BuildUi, event: Event, in path: Slice[u8], in units: Str)
+    eff [Ffi[StdFs], Ffi[StdTerminal]] {
     if let UiMode::VizSilent = ui.mode {
         return;
     }
@@ -427,7 +510,7 @@ const LINK_DL: Str = "-ldl";
 // A compiled package object beside the executable's object: `<object>.pkg<n>.o`.
 const PACKAGE_OBJECT_INFIX: Str = ".pkg";
 const OS_MACOS_NAME: Str = "macos";
-// The Rust CLI's messages for a package object that does not compile:
+// The messages for a package object that does not compile:
 // `could not invoke assembler '<linker>': <error>` and `<file>: assembler
 // '<linker>' failed:\n<stderr>`.
 const ASSEMBLER_NOT_INVOKED: Str = "could not invoke assembler '";
@@ -445,7 +528,7 @@ const TARGET_BPF: Str = "bpf";
 const OS_WINDOWS: Str = "windows";
 const MACOS_AARCH64: Str = "aarch64-apple-darwin";
 
-// The Rust CLI's messages.
+// The messages of the entry check and the link.
 const ENTRY_REQUIRED: Str = "build currently requires entry 'main'";
 const LINKER_NOT_INVOKED: Str = "could not invoke native linker '";
 const LINKER_NOT_INVOKED_END: Str = "': ";
@@ -456,9 +539,9 @@ const LINKER_FAILED: Str = "native linker failed";
 const DEFAULT_C_DRIVER: Str = "cc";
 const MSVC_LINKER: Str = "link.exe";
 const IMPORT_LIBRARY_SUFFIX: Str = ".lib";
-// A Windows package object's compile: clang on `PATH` for the MSVC target,
-// as `native_windows::assemble` falls back to (cl.exe and MASM are not
-// found yet).
+// A Windows package object's compile: clang on `PATH` for the MSVC target.
+// cl.exe and MASM are not looked for, so a MASM source is
+// refused.
 const WINDOWS_C_COMPILER: Str = "clang";
 // The compiler a Windows package's C source falls back to when `clang` is
 // not on `PATH`: the installed Visual Studio's `cl.exe` (else the developer
@@ -501,7 +584,7 @@ const NUL: u8 = 0;
 const INPUT_SEP: Str = ": ";
 const BUILT: Str = "built ";
 
-// What did not come from the Rust CLI: why a build stopped here.
+// This build's own messages: why a build stopped here.
 const WHAT_NOT_YET: Str = "build";
 const OBJECT_NOT_WRITTEN: Str = ": the object could not be written";
 // What `build` does not take yet, after `vesper: build `.
@@ -511,8 +594,8 @@ const NOT_YET_LIB_TENSOR: Str = "--lib of a tensor program";
 const LIB_PREFIX: Str = "build --lib: ";
 const LIB_DECLINED: Str = "Stage 2's export plan declined the library (reason ";
 const LIB_DECLINED_END: Str = ")";
-// The Rust CLI's answer to a library without a `pub fn`
-// (src/native_export.rs, `ExportError::NoExports`).
+// The answer to a library without a `pub fn`
+// to export.
 const LIB_NO_EXPORTS: Str = "library has no `pub fn` to export";
 const LIB_NO_INTERFACE: Str = "the parked interface did not read back";
 // `vesper build --lib`'s summary: `built <object> (<n> exported
@@ -587,7 +670,7 @@ fn not_yet_str(in what: Str) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
 }
 
 // The host's triple, or empty for a host with no native target.
-pub fn host_triple() -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+pub fn host_triple() -> ChunkSeq[u8] {
     let arch = arch_name();
     let os = os_name();
     host_triple_of(in os.as_bytes(), in arch.as_bytes())
@@ -607,7 +690,7 @@ fn remove_quietly(in path: Slice[u8]) eff [Ffi[StdFs]] {
     }
 }
 
-// Remove `path` as `fs::remove_file` does in the Rust CLI: 0, or the
+// Remove `path`: 0, or the
 // failed command's status once the error is printed.
 fn remove(in path: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
     let p = match String::from_utf8(in path) {
@@ -639,7 +722,7 @@ fn is_package(in input: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     is_file_path(in manifest.as_slice())
 }
 
-// A source file the Rust CLI could not read (`<input>: <error>`): the
+// A source file that could not be read (`<input>: <error>`): the
 // failed command's status once the error is printed, else `EXIT_OK`.
 fn unreadable(in input: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
     let failed = handle Fail[IoError] in {
@@ -685,9 +768,9 @@ fn ends_with(in s: Slice[u8], in suffix: Str) -> bool {
     if s.len() < p.len() {
         return false;
     }
-    let at = wrapping_sub(s.len(), p.len());
+    let at = s.len() -% p.len();
     for i in 0..p.len() {
-        if byte_of(in s, wrapping_add(at, i)) != byte_of(in p, i) {
+        if byte_of(in s, at +% i) != byte_of(in p, i) {
             return false;
         }
     }
@@ -701,7 +784,7 @@ fn line_end(in plan: Slice[u8], at: u64) -> u64 {
         if i >= plan.len() || byte_of(in plan, i) == NEWLINE_BYTE {
             return i;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
 }
 
@@ -744,7 +827,7 @@ fn is_pulse_session(in plan: Slice[u8]) -> bool {
         }
         let end = line_end(in plan, at);
         let line = plan[at..end];
-        at = wrapping_add(end, 1);
+        at = end +% 1;
         if eq(in line, in PLAN_PULSE_SESSION) {
             return true;
         }
@@ -760,8 +843,8 @@ fn has_vsys_plan(in plan: Slice[u8]) -> bool {
         }
         let end = line_end(in plan, at);
         let line = plan[at..end];
-        at = wrapping_add(end, 1);
-        if line.len() != 0 && !eq(in line, in PLAN_PULSE_SESSION) {
+        at = end +% 1;
+        if !line.is_empty() && !eq(in line, in PLAN_PULSE_SESSION) {
             return true;
         }
     }
@@ -770,7 +853,7 @@ fn has_vsys_plan(in plan: Slice[u8]) -> bool {
 
 fn pulse_runtime_path(windows_host: bool) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
     if let Option::Some(env_path) = var_bytes(in PULSE_RUNTIME_ENV) {
-        if env_path.len() != 0 {
+        if !env_path.is_empty() {
             return env_path;
         }
     }
@@ -789,7 +872,7 @@ fn pulse_runtime_path(windows_host: bool) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
     for i in 0..exe.len() {
         let b = exe.try_get(i).unwrap_or(0);
         if b == SLASH_BYTE || (windows_host && b == BACKSLASH_BYTE) {
-            dir_end = wrapping_add(i, 1);
+            dir_end = i +% 1;
         }
     }
     let mut r#out = ChunkSeq::new[u8]();
@@ -809,17 +892,17 @@ fn missing_pulse_runtime_error(in runtime: Slice[u8]) -> u64 eff [Ffi[StdFs], Fa
 }
 
 fn contains_bytes(in haystack: Slice[u8], in needle: Slice[u8]) -> bool {
-    if needle.len() == 0 {
+    if needle.is_empty() {
         return true;
     }
     if haystack.len() < needle.len() {
         return false;
     }
-    let limit = wrapping_add(wrapping_sub(haystack.len(), needle.len()), 1);
+    let limit = haystack.len() -% needle.len() +% 1;
     for i in 0..limit {
         let mut matched = true;
         for j in 0..needle.len() {
-            if byte_of(in haystack, wrapping_add(i, j)) != byte_of(in needle, j) {
+            if byte_of(in haystack, i +% j) != byte_of(in needle, j) {
                 matched = false;
                 break;
             }
@@ -842,7 +925,7 @@ fn pulse_link_error(in diag: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
         ""
     };
     let mut m = ChunkSeq::new[u8]();
-    if sym.len() != 0 {
+    if !sym.is_empty() {
         m.extend(in PULSE_MISSING_SYM_PREFIX.as_bytes());
         m.extend(in sym.as_bytes());
         m.extend(in PULSE_MISSING_SYM_SEP.as_bytes());
@@ -859,7 +942,7 @@ fn link_pulse_session(
     in object: Slice[u8],
     in path: Slice[u8],
     in runtime: Slice[u8],
-    mode: u64
+    mode: u64,
 ) -> u64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let mut command: ProcCommand = command_path(in linker);
     arg_bytes(inout command, in object);
@@ -885,7 +968,7 @@ fn link_pulse_session(
             return pulse_link_error(in text.as_slice());
         },
     };
-    let waited = wait(inout child);
+    let waited = child.wait();
     let diag = child_stderr(in child);
     release(sink child);
     match waited {
@@ -909,13 +992,13 @@ fn link_pulse_session_windows(
     in path: Slice[u8],
     in runtime: Slice[u8],
     windows_host: bool,
-    subsystem: u8
+    subsystem: u8,
 ) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     let mut program = windows_linker(in linker, windows_host);
     let lib_set = has_lib_env();
-    let need_msvc = windows_host && (!lib_set || program.len() == 0);
+    let need_msvc = windows_host && (!lib_set || program.is_empty());
     let tools = find_msvc_if(need_msvc);
-    if program.len() == 0 {
+    if program.is_empty() {
         if tools.found {
             program.extend(in tools.link.as_slice());
         } else {
@@ -927,15 +1010,17 @@ fn link_pulse_session_windows(
     let all = arguments.as_slice();
     let mut command: ProcCommand = command_path(in program.as_slice());
     let mut start: u64 = 0;
-    for i in 0..wrapping_add(all.len(), 1) {
+    for i in 0..(all.len() +% 1) {
         if i == all.len() || byte_of(in all, i) == NUL {
             arg_bytes(inout command, in all[start..i]);
-            start = wrapping_add(i, 1);
+            start = i +% 1;
         }
     }
-    if tools.found && !lib_set {
-        apply_library_environment(inout command, in tools);
-    }
+    let mut command = if tools.found && !lib_set {
+        apply_library_environment(sink command, in tools)
+    } else {
+        command
+    };
     arg_bytes(inout command, in WIN_SYS_ADVAPI32.as_bytes());
     arg_bytes(inout command, in WIN_SYS_CFGMGR32.as_bytes());
     arg_bytes(inout command, in WIN_SYS_KERNEL32.as_bytes());
@@ -958,7 +1043,7 @@ fn link_pulse_session_windows(
             return pulse_link_error(in text.as_slice());
         },
     };
-    let waited = wait(inout child);
+    let waited = child.wait();
     let diag = child_stderr(in child);
     release(sink child);
     match waited {
@@ -983,18 +1068,18 @@ fn trimmed_len(in text: Slice[u8]) -> u64 {
         if n == 0 {
             break;
         }
-        let b = byte_of(in text, wrapping_sub(n, 1));
+        let b = byte_of(in text, n -% 1);
         if b != NEWLINE_BYTE && b != SPACE_BYTE && b != RETURN_BYTE && b != TAB_BYTE {
             break;
         }
-        n = wrapping_sub(n, 1);
+        n = n -% 1;
     }
     n
 }
 
 // A package object as the link takes it, from `file`: a prebuilt object
 // as it is, else compiled beside `object` (`<object>.pkg<index>.o`) with
-// `linker` (`-O2` for C), as `vsys_commands::compile_package_object` does.
+// `linker` (`-O2` for C).
 // The status (`EXIT_OK`, else the failed command's, once its error is
 // printed) and the object's path; `compiled` says whether that file is
 // ours to remove.
@@ -1011,7 +1096,7 @@ fn run_package_assembler(
     sink command: ProcCommand,
     in assembler: Slice[u8],
     in file: Slice[u8],
-    sink path: ChunkSeq[u8]
+    sink path: ChunkSeq[u8],
 ) -> (u64, ChunkSeq[u8], bool) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     stdio(inout command, stdout_stream(), capture());
     stdio(inout command, stderr_stream(), capture());
@@ -1019,7 +1104,7 @@ fn run_package_assembler(
         Result::Ok(child) => child,
         Result::Err(e) => return (assembler_not_invoked(in assembler, e), path, false),
     };
-    let waited = wait(inout child);
+    let waited = child.wait();
     let diagnostics = child_stderr(in child);
     release(sink child);
     match waited {
@@ -1046,12 +1131,12 @@ fn masm_package_object(
     in object: Slice[u8],
     in file: Slice[u8],
     index: u64,
-    in tools: MsvcTools
+    in tools: MsvcTools,
 ) -> (u64, ChunkSeq[u8], bool) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let path = package_object_path(in object, index);
     let mut assembler: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut llvm_ml = false;
-    if tools.found && tools.bin.len() != 0 {
+    if tools.found && !tools.bin.is_empty() {
         let mut candidate: ChunkSeq[u8] = ChunkSeq::new[u8]();
         candidate.extend(in tools.bin.as_slice());
         candidate.extend(in MSVC_ML64.as_bytes());
@@ -1059,7 +1144,7 @@ fn masm_package_object(
             assembler.extend(in candidate.as_slice());
         }
     }
-    if assembler.len() == 0 {
+    if assembler.is_empty() {
         assembler.extend(in LLVM_ML.as_bytes());
         llvm_ml = true;
     }
@@ -1081,7 +1166,7 @@ fn package_object(
     in object: Slice[u8],
     in file: Slice[u8],
     in target_flag: Slice[u8],
-    index: u64
+    index: u64,
 ) -> (u64, ChunkSeq[u8], bool) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if ends_with(in file, in OBJECT_SUFFIX) {
@@ -1090,7 +1175,7 @@ fn package_object(
     }
     path = package_object_path(in object, index);
     let mut command: ProcCommand = command_path(in linker);
-    if target_flag.len() != 0 {
+    if !target_flag.is_empty() {
         arg_bytes(inout command, in target_flag);
     }
     if ends_with(in file, in C_SOURCE_SUFFIX) {
@@ -1112,7 +1197,7 @@ fn package_object_cl(
     in file: Slice[u8],
     index: u64,
     in tools: MsvcTools,
-    apply_environment: bool
+    apply_environment: bool,
 ) -> (u64, ChunkSeq[u8], bool) eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     let path = package_object_path(in object, index);
     let mut command: ProcCommand = command_path(in compiler);
@@ -1123,9 +1208,11 @@ fn package_object_cl(
     out_flag.extend(in path.as_slice());
     arg_bytes(inout command, in out_flag.as_slice());
     arg_bytes(inout command, in file);
-    if apply_environment {
-        apply_compile_environment(inout command, in tools);
-    }
+    let command = if apply_environment {
+        apply_compile_environment(sink command, in tools)
+    } else {
+        command
+    };
     run_package_assembler(sink command, in compiler, in file, sink path)
 }
 
@@ -1176,18 +1263,16 @@ fn link_search_item(in o: Options, index: u64) -> Option[ChunkSeq[u8]] {
     Option::Some(dir)
 }
 
-fn find_in_link_search(
-    in o: Options,
-    in filename: Slice[u8]
-) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+fn find_in_link_search(in o: Options, in filename: Slice[u8]) -> Option[ChunkSeq[u8]]
+    eff [Ffi[StdFs]] {
     let n = item_count(in o);
     for i in 0..n {
         match link_search_item(in o, i) {
             Option::Some(dir) => {
                 let mut candidate: ChunkSeq[u8] = ChunkSeq::new[u8]();
                 candidate.extend(in dir.as_slice());
-                if dir.len() != 0 {
-                    let last = byte_of(in dir.as_slice(), wrapping_sub(dir.len(), 1));
+                if !dir.is_empty() {
+                    let last = byte_of(in dir.as_slice(), dir.len() -% 1);
                     if last != SLASH_BYTE && last != BACKSLASH_BYTE {
                         candidate.push(SLASH_BYTE);
                     }
@@ -1222,24 +1307,24 @@ fn static_input(in plan: Slice[u8], in name: Slice[u8]) -> bool {
     let mut at: u64 = 0;
     let mut found = false;
     let start = PLAN_LIB.len();
-    let stop = wrapping_add(start, name.len());
+    let stop = start +% name.len();
     loop {
         if at >= plan.len() {
             return found;
         }
         let end = line_end(in plan, at);
         let line = plan[at..end];
-        if line.len() == wrapping_add(stop, PLAN_MODE_BYTES)
+        if line.len() == (stop +% PLAN_MODE_BYTES)
             && starts_with(in line, in PLAN_LIB)
             && line[start..stop].eq(in name)
             && byte_of(in line, stop) == SPACE_BYTE
         {
-            if byte_of(in line, wrapping_add(stop, 1)) != PLAN_STATIC {
+            if byte_of(in line, stop +% 1) != PLAN_STATIC {
                 return false;
             }
             found = true;
         }
-        at = wrapping_add(end, 1);
+        at = end +% 1;
     }
 }
 
@@ -1250,7 +1335,7 @@ fn bridge_inputs(
     in plan: Slice[u8],
     in o: Options,
     inout compiled: ChunkSeq[ChunkSeq[u8]],
-    inout pins: ChunkSeq[ChunkSeq[u8]]
+    inout pins: ChunkSeq[ChunkSeq[u8]],
 ) -> bool eff [Ffi[StdFs]] {
     let mut source = ChunkSeq::new[u8]();
     let mut at: u64 = 0;
@@ -1261,9 +1346,9 @@ fn bridge_inputs(
         }
         let end = line_end(in plan, at);
         let line = plan[at..end];
-        at = wrapping_add(end, 1);
+        at = end +% 1;
         if starts_with(in line, in PLAN_GATE) {
-            if source.len() == 0 {
+            if source.is_empty() {
                 source.extend(in include_str("data/bridge_linux.c").as_bytes());
             }
             let start = PLAN_GATE.len();
@@ -1278,7 +1363,7 @@ fn bridge_inputs(
                 if byte_of(in line, space) == SPACE_BYTE {
                     break;
                 }
-                space = wrapping_add(space, 1);
+                space = space +% 1;
             }
             let mut name = ChunkSeq::new[u8]();
             let start = PLAN_PIN.len();
@@ -1293,7 +1378,7 @@ fn bridge_inputs(
                 Option::Some(path) => path,
                 Option::None => return false,
             };
-            let pin = line[wrapping_add(space, 1)..line.len()];
+            let pin = line[(space +% 1)..line.len()];
             let bytes = handle Fail[IoError] in {
                 read_path(in path.as_slice())
             } with {
@@ -1317,10 +1402,10 @@ fn bridge_inputs(
             }
             compiled.push(sink frozen);
             pins.push(sink name);
-            verified = wrapping_add(verified, 1);
+            verified = verified +% 1;
         }
     }
-    if source.len() == 0 {
+    if source.is_empty() {
         return verified == 0;
     }
     let gate = beside(in object, in BRIDGE_SUFFIX);
@@ -1342,7 +1427,7 @@ fn link(
     in path: Slice[u8],
     in plan: Slice[u8],
     in o: Options,
-    mode: u64
+    mode: u64,
 ) -> u64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let macos = mode != LINK_MODE_UNIX;
     let sign = mode == LINK_MODE_MACOS_SIGNED;
@@ -1356,27 +1441,27 @@ fn link(
         }
         let end = line_end(in plan, at);
         let line = plan[at..end];
-        at = wrapping_add(end, 1);
+        at = end +% 1;
         if !starts_with(in line, in PLAN_OBJECT) {
             continue;
         }
         let file_at = PLAN_OBJECT.len();
         let file = line[file_at..line.len()];
         // `cc -c` passes an unknown suffix to the linker without writing
-        // the object, so a MASM source is refused here, as Rust does.
+        // the object, so a MASM source is refused here.
         let (status, made, ours) = if ends_with(in file, in MASM_SUFFIX) {
             (masm_refused(in file), ChunkSeq::new[u8](), false)
         } else {
             package_object(in linker, in object, in file, in NO_TARGET_FLAG.as_bytes(), index)
         };
-        index = wrapping_add(index, 1);
+        index = index +% 1;
         if ours {
             let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
             copy.extend(in made.as_slice());
             compiled.push(sink copy);
         }
         if status != EXIT_OK {
-            remove_all(in compiled);
+            remove_all(in compiled.as_slice());
             return status;
         }
         package_objects.push(sink made);
@@ -1384,17 +1469,17 @@ fn link(
     let mut pins = ChunkSeq::new[ChunkSeq[u8]]();
     let pin_start = compiled.len();
     if !bridge_inputs(in object, in plan, in o, inout compiled, inout pins) {
-        remove_all(in compiled);
+        remove_all(in compiled.as_slice());
         return error(in PIN_FAILED.as_bytes());
     }
     let mut command: ProcCommand = command_path(in linker);
     arg_bytes(inout command, in object);
-    let gate_index = wrapping_add(pin_start, pins.len());
+    let gate_index = pin_start +% pins.len();
     if let Option::Some(gate) = compiled.try_get(gate_index) {
         arg_bytes(inout command, in gate.as_slice());
         arg_bytes(inout command, in BRIDGE_WRAP.as_bytes());
         arg_bytes(inout command, in BRIDGE_SCRIPT_FLAG.as_bytes());
-        if let Option::Some(layout) = compiled.try_get(wrapping_add(gate_index, 1)) {
+        if let Option::Some(layout) = compiled.try_get(gate_index +% 1) {
             arg_bytes(inout command, in layout.as_slice());
         }
     }
@@ -1427,20 +1512,20 @@ fn link(
         }
         let end = line_end(in plan, at);
         let line = plan[at..end];
-        at = wrapping_add(end, 1);
-        if !starts_with(in line, in PLAN_LIB) || line.len() <= wrapping_add(PLAN_LIB.len(), 1) {
+        at = end +% 1;
+        if !starts_with(in line, in PLAN_LIB) || line.len() <= (PLAN_LIB.len() +% 1) {
             continue;
         }
         libraries = true;
         // `lib <name> <s|d>`: the mode is the last byte after a space.
         let name_at = PLAN_LIB.len();
-        let name = line[name_at..wrapping_sub(line.len(), PLAN_MODE_BYTES)];
-        let statically = byte_of(in line, wrapping_sub(line.len(), 1)) == PLAN_STATIC;
+        let name = line[name_at..line.len() -% PLAN_MODE_BYTES];
+        let statically = byte_of(in line, line.len() -% 1) == PLAN_STATIC;
         let mut pinned = false;
         for i in 0..pins.len() {
             if let Option::Some(key) = pins.try_get(i) {
                 if name.eq(in key.as_slice()) {
-                    if let Option::Some(path) = compiled.try_get(wrapping_add(pin_start, i)) {
+                    if let Option::Some(path) = compiled.try_get(pin_start +% i) {
                         arg_bytes(inout command, in path.as_slice());
                         pinned = true;
                     }
@@ -1482,13 +1567,13 @@ fn link(
     let mut child = match spawn(sink command) {
         Result::Ok(child) => child,
         Result::Err(e) => {
-            remove_all(in compiled);
+            remove_all(in compiled.as_slice());
             return not_invoked(in linker, e);
         },
     };
-    let waited = wait(inout child);
+    let waited = child.wait();
     release(sink child);
-    remove_all(in compiled);
+    remove_all(in compiled.as_slice());
     match waited {
         Result::Ok(status) => {
             if success(status) {
@@ -1510,7 +1595,7 @@ fn plan_has_c_source(in plan: Slice[u8]) -> bool {
         }
         let end = line_end(in plan, at);
         let line = plan[at..end];
-        at = wrapping_add(end, 1);
+        at = end +% 1;
         if starts_with(in line, in PLAN_OBJECT) && ends_with(in line, in C_SOURCE_SUFFIX) {
             return true;
         }
@@ -1526,7 +1611,7 @@ fn plan_has_masm(in plan: Slice[u8]) -> bool {
         }
         let end = line_end(in plan, at);
         let line = plan[at..end];
-        at = wrapping_add(end, 1);
+        at = end +% 1;
         if starts_with(in line, in PLAN_OBJECT) && ends_with(in line, in MASM_SUFFIX) {
             return true;
         }
@@ -1536,10 +1621,8 @@ fn plan_has_masm(in plan: Slice[u8]) -> bool {
 // The linker a Windows link runs: `linker` when it is not the default
 // `cc`, else the first `lld-link` on `PATH`, else empty (the caller goes on
 // to the Visual Studio installation, then `link.exe` on `PATH`).
-fn windows_linker(
-    in linker: Slice[u8],
-    windows_host: bool
-) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv]] {
+fn windows_linker(in linker: Slice[u8], windows_host: bool) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[StdEnv]] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !eq(in linker, in DEFAULT_C_DRIVER) {
         r#out.extend(in linker);
@@ -1590,7 +1673,7 @@ fn package_subsystem(in root: Slice[u8]) -> Result[u8, ChunkSeq[u8]] eff [Ffi[St
     }
 }
 
-// `native_windows::link` for the one object: the MSVC-style link of
+// The Windows link of the one object: the MSVC-style link of
 // `object` into `path`. 0, or the failed command's status once its error
 // is printed.
 fn link_windows(
@@ -1600,7 +1683,7 @@ fn link_windows(
     in plan: Slice[u8],
     in o: Options,
     windows_host: bool,
-    subsystem: u8
+    subsystem: u8,
 ) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     let mut program = windows_linker(in linker, windows_host);
     // Outside a developer shell `LIB` is unset: borrow the installed Visual
@@ -1613,9 +1696,9 @@ fn link_windows(
     } else {
         ChunkSeq::new[u8]()
     };
-    let c_without_clang = windows_host && plan_has_c_source(in plan) && clang.len() == 0;
+    let c_without_clang = windows_host && plan_has_c_source(in plan) && clang.is_empty();
     let need_msvc = windows_host
-        && (!lib_set || program.len() == 0 || plan_has_masm(in plan) || c_without_clang);
+        && (!lib_set || program.is_empty() || plan_has_masm(in plan) || c_without_clang);
     let tools = find_msvc_if(need_msvc);
     let use_cl = c_without_clang && (tools.found || lib_set);
     let cl_program = if tools.found {
@@ -1625,7 +1708,7 @@ fn link_windows(
     } else {
         str_bytes(in MSVC_COMPILER)
     };
-    if program.len() == 0 {
+    if program.is_empty() {
         if tools.found {
             program.extend(in tools.link.as_slice());
         } else {
@@ -1646,7 +1729,7 @@ fn link_windows(
         }
         let plan_end = line_end(in plan, plan_at);
         let plan_line = plan[plan_at..plan_end];
-        plan_at = wrapping_add(plan_end, 1);
+        plan_at = plan_end +% 1;
         if !starts_with(in plan_line, in PLAN_OBJECT) {
             continue;
         }
@@ -1661,7 +1744,7 @@ fn link_windows(
                 in file,
                 index,
                 in tools,
-                tools.found && !lib_set
+                tools.found && !lib_set,
             )
         } else {
             let compiler = str_bytes(in WINDOWS_C_COMPILER);
@@ -1670,32 +1753,34 @@ fn link_windows(
                 in object,
                 in file,
                 in WINDOWS_TARGET_FLAG.as_bytes(),
-                index
+                index,
             )
         };
-        index = wrapping_add(index, 1);
+        index = index +% 1;
         if ours {
             let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
             copy.extend(in made.as_slice());
             compiled.push(sink copy);
         }
         if status != EXIT_OK {
-            remove_all(in compiled);
+            remove_all(in compiled.as_slice());
             return status;
         }
         package_objects.push(sink made);
     }
     let mut command: ProcCommand = command_path(in program.as_slice());
     let mut start: u64 = 0;
-    for i in 0..wrapping_add(all.len(), 1) {
+    for i in 0..(all.len() +% 1) {
         if i == all.len() || byte_of(in all, i) == NUL {
             arg_bytes(inout command, in all[start..i]);
-            start = wrapping_add(i, 1);
+            start = i +% 1;
         }
     }
-    if tools.found && !lib_set {
-        apply_library_environment(inout command, in tools);
-    }
+    let mut command = if tools.found && !lib_set {
+        apply_library_environment(sink command, in tools)
+    } else {
+        command
+    };
     // Each dynamic or static `.vsys` library (`<name>.lib`), skipping `c`/`m`
     // which are already provided by the static MSVC runtime.
     let mut needs_rust_sys = false;
@@ -1706,12 +1791,12 @@ fn link_windows(
         }
         let end = line_end(in plan, at);
         let line = plan[at..end];
-        at = wrapping_add(end, 1);
-        if !starts_with(in line, in PLAN_LIB) || line.len() <= wrapping_add(PLAN_LIB.len(), 1) {
+        at = end +% 1;
+        if !starts_with(in line, in PLAN_LIB) || line.len() <= (PLAN_LIB.len() +% 1) {
             continue;
         }
         let name_at = PLAN_LIB.len();
-        let lib_name = line[name_at..wrapping_sub(line.len(), 2)];
+        let lib_name = line[name_at..line.len() -% 2];
         if eq(in lib_name, in LIB_C) || eq(in lib_name, in LIB_M) {
             continue;
         }
@@ -1745,13 +1830,13 @@ fn link_windows(
     let mut child = match spawn(sink command) {
         Result::Ok(child) => child,
         Result::Err(e) => {
-            remove_all(in compiled);
+            remove_all(in compiled.as_slice());
             return not_invoked(in program.as_slice(), e);
         },
     };
-    let waited = wait(inout child);
+    let waited = child.wait();
     release(sink child);
-    remove_all(in compiled);
+    remove_all(in compiled.as_slice());
     match waited {
         Result::Ok(status) => {
             if success(status) {
@@ -1761,7 +1846,7 @@ fn link_windows(
                     in program.as_slice(),
                     status.exited,
                     status.code,
-                    in NO_LINKER_OUTPUT.as_bytes()
+                    in NO_LINKER_OUTPUT.as_bytes(),
                 );
                 error(in message.as_slice())
             }
@@ -1771,7 +1856,7 @@ fn link_windows(
 }
 
 // Remove each of `paths`, quietly (the package objects compiled for a link).
-fn remove_all(in paths: ChunkSeq[ChunkSeq[u8]]) eff [Ffi[StdFs]] {
+fn remove_all(in paths: Slice[ChunkSeq[u8]]) eff [Ffi[StdFs]] {
     for i in 0..paths.len() {
         match paths.try_get(i) {
             Option::Some(p) => remove_quietly(in p.as_slice()),
@@ -1806,17 +1891,14 @@ fn rewrite_request(in object: Slice[u8], in text: Slice[u8]) -> bool eff [Ffi[St
 // Apply the ISA options to the request parked at `object`: the
 // `--target-features` settings, and the host CPU for a build with no
 // `--target` (the request was made for the host's triple; clearing it lets
-// Cranelift detect the CPU, as the Rust CLI's ISA does). False when it
+// Cranelift detect the CPU). False when it
 // could not be rewritten.
-pub fn apply_target_features(
-    in o: Options,
-    in triple: Slice[u8],
-    in object: Slice[u8]
-) -> bool eff [Ffi[StdFs]] {
+pub fn apply_target_features(in o: Options, in triple: Slice[u8], in object: Slice[u8]) -> bool
+    eff [Ffi[StdFs]] {
     if has(in o, slot_target_features()) {
         let list = value(in o, slot_target_features());
         let extra = feature_flags(in triple, in list.as_slice());
-        if extra.len() != 0 {
+        if !extra.is_empty() {
             let req = parked_text(in object);
             match request_with_flags(in req.as_slice(), in extra.as_slice()) {
                 Option::Some(rewritten) => {
@@ -1855,7 +1937,7 @@ pub fn declined(in o: Options) -> ChunkSeq[u8] {
 // What `emit --emit object|clif` does not take here yet, or empty. The
 // object path reads only `optimize` (the IR optimizer), as it never runs the
 // AST optimizer. A bare-metal triple is an ordinary `--target` to `emit`
-// (Rust compiles the hosted object for its ISA); only `build` links an image.
+// (the hosted object for its ISA); only `build` links an image.
 pub fn declined_emit(in o: Options) -> ChunkSeq[u8] {
     declined_target(in o, false)
 }
@@ -1879,17 +1961,15 @@ fn declined_target(in o: Options, image: bool) -> ChunkSeq[u8] {
 }
 
 // `vesper build` with `args` (the command first). The exit status.
-pub fn run_build(
-    in args: Args
-) -> u64 eff [
-    Ffi[HybridDriver],
-    Ffi[StdFs],
-    Ffi[StdEnv],
-    Ffi[StdProcess],
-    Ffi[StdTerminal],
-    Ffi[CodegenProgress],
-    Fail[IoError]
-] {
+pub fn run_build(in args: Args) -> u64
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[StdProcess],
+        Ffi[StdTerminal],
+        Ffi[CodegenProgress],
+        Fail[IoError]
+    ] {
     let parsed = parse(in args);
     if parsed.status == parsed_help() {
         write_stdout(in cli_help().as_bytes());
@@ -1913,7 +1993,7 @@ pub fn run_build(
     };
     if failed_io {
         build_progress(inout ui, Event::BuildVizFailed);
-        Fail::raise(IoError { kind: kind, os: os });
+        Fail::raise(IoError { kind, os });
     }
     build_progress(
         inout ui,
@@ -1921,23 +2001,20 @@ pub fn run_build(
             Event::BuildVizComplete
         } else {
             Event::BuildVizFailed
-        }
+        },
     );
     status
 }
 
-fn build_package(
-    in o: Options,
-    inout ui: BuildUi
-) -> u64 eff [
-    Ffi[HybridDriver],
-    Ffi[StdFs],
-    Ffi[StdTerminal],
-    Ffi[StdEnv],
-    Ffi[StdProcess],
-    Ffi[CodegenProgress],
-    Fail[IoError]
-] {
+fn build_package(in o: Options, inout ui: BuildUi) -> u64
+    eff [
+        Ffi[StdFs],
+        Ffi[StdTerminal],
+        Ffi[StdEnv],
+        Ffi[StdProcess],
+        Ffi[CodegenProgress],
+        Fail[IoError]
+    ] {
     if lib_mode(in o) {
         build_progress(inout ui, Event::BuildVizExport);
         return build_lib(in o, inout ui);
@@ -1955,7 +2032,7 @@ fn build_package(
         return wrapping_u64(build_wasm_package(in o, in input.as_slice(), in manifest.as_slice()));
     }
     let what = declined(in o);
-    if what.len() != 0 {
+    if !what.is_empty() {
         return not_yet(in what.as_slice());
     }
     if !is_package(in input.as_slice()) {
@@ -1975,7 +2052,7 @@ fn build_package(
         has_schema_steps(in input.as_slice()),
         true,
         in "".as_bytes(),
-        inout ui
+        inout ui,
     )
 }
 
@@ -2002,17 +2079,18 @@ pub fn build_single(
     in o: Options,
     in source: Slice[u8],
     in scratch: Slice[u8],
-    inout ui: BuildUi
-) -> u64 eff [
-    Ffi[StdFs],
-    Ffi[StdTerminal],
-    Ffi[StdEnv],
-    Ffi[StdProcess],
-    Ffi[CodegenProgress],
-    Fail[IoError]
-] {
+    inout ui: BuildUi,
+) -> u64
+    eff [
+        Ffi[StdFs],
+        Ffi[StdTerminal],
+        Ffi[StdEnv],
+        Ffi[StdProcess],
+        Ffi[CodegenProgress],
+        Fail[IoError]
+    ] {
     let what = declined(in o);
-    if what.len() != 0 {
+    if !what.is_empty() {
         return not_yet(in what.as_slice());
     }
     let root = match package_new(in scratch, in source) {
@@ -2024,6 +2102,38 @@ pub fn build_single(
     status
 }
 
+// Regions are built-in handlers, not user-defined effect clauses. Use the
+// same layout-aware backend as hosted object emission, while keeping the
+// executable's front checks, target selection and normal linker.
+fn region_object(in root: Slice[u8], in object: Slice[u8], target: u8) -> Built eff [Ffi[StdFs]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    if let Option::Some(dir) = String::from_utf8(in root) {
+        if let Option::Some(path) = String::from_utf8(in object) {
+            let (code, size) = entry_object(
+                in dir.as_str(),
+                in path.as_str(),
+                in ENTRY,
+                target,
+                inout bytes,
+            );
+            if code == 0 && size != 0 && size == bytes.len() {
+                let wrote = rewrite_request(in object, in bytes.as_slice());
+                return Built {
+                    reason: if wrote { OBJECT_BUILT } else { STEP_IO },
+                    error: ChunkSeq::new[u8](),
+                };
+            }
+            let sidecar = beside(in object, in DIAGNOSTIC_SUFFIX);
+            let message = parked_text(in sidecar.as_slice());
+            remove_quietly(in sidecar.as_slice());
+            if !message.is_empty() {
+                return Built { reason: OBJECT_FAILED, error: message };
+            }
+        }
+    }
+    Built { reason: OBJECT_FAILED, error: str_bytes(in ENTRY_FAILED) }
+}
+
 // The executable of the package at `root` for the parsed options `o`
 // (`schema`: it has schema codegen steps; `package`: it is the package the
 // user named, not the one module of a source file). The exit status.
@@ -2033,15 +2143,16 @@ fn build_executable(
     schema: bool,
     package: bool,
     in single_source: Slice[u8],
-    inout ui: BuildUi
-) -> u64 eff [
-    Ffi[StdFs],
-    Ffi[StdTerminal],
-    Ffi[StdEnv],
-    Ffi[StdProcess],
-    Ffi[CodegenProgress],
-    Fail[IoError]
-] {
+    inout ui: BuildUi,
+) -> u64
+    eff [
+        Ffi[StdFs],
+        Ffi[StdTerminal],
+        Ffi[StdEnv],
+        Ffi[StdProcess],
+        Ffi[CodegenProgress],
+        Fail[IoError]
+    ] {
     let entry = value(in o, slot_entry());
     if !eq(in entry.as_slice(), in ENTRY) {
         return error(in ENTRY_REQUIRED.as_bytes());
@@ -2051,7 +2162,7 @@ fn build_executable(
     } else {
         host_triple()
     };
-    if triple.len() == 0 {
+    if triple.is_empty() {
         return not_yet_str(in NOT_YET_HOST);
     }
     // A package's manifest picks the Windows subsystem; any other build links
@@ -2076,15 +2187,15 @@ fn build_executable(
     let windows_host = eq(in host.as_bytes(), in OS_WINDOWS);
     let object = with_extension(in path.as_slice(), in OBJECT_EXTENSION, windows_host);
     let linker = value(in o, slot_linker());
-    // `--no-opt` turns both optimizers off (`opt` and `ast_opt` of the Rust CLI).
+    // `--no-opt` turns both optimizers off (`optimize` and `ast_optimize`).
     let optimized = o.optimize && o.ast_optimize;
     if optimized {
         build_progress(inout ui, Event::BuildVizOptimize);
     } else {
         build_progress(inout ui, Event::BuildVizNoOptimize);
     }
-    // `--tee` of a package: the Rust CLI refuses it before any check when the
-    // package has `.vsys` imports (`src/vsys_commands.rs`). Check the package
+    // `--tee` of a package is refused before any check when the
+    // package has `.vsys` imports. Check the package
     // graph up front so failing packages with `.vsys` imports return
     // `VSYS_EXCLUSIVE` and failing packages without `.vsys` imports report
     // their actual build error instead of `NOT_YET_TEE_PACKAGE`.
@@ -2092,16 +2203,23 @@ fn build_executable(
     let mut tee_vsys_checked = false;
     if tee_package {
         if let Option::Some(graph) = discover_package_graph(in root) {
-            if discovered_vsys_paths(in graph).len() != 0 {
+            if !discovered_vsys_paths(in graph).is_empty() {
                 return error(in VSYS_EXCLUSIVE.as_bytes());
             }
             tee_vsys_checked = true;
         }
     }
+    let mut region_entry = false;
     let reason = if schema {
         park_schema_request(in root, in triple.as_slice(), in object.as_slice(), optimized)
     } else {
-        park_request_optimized(in root, in triple.as_slice(), in object.as_slice(), optimized)
+        park_request_optimized(
+            in root,
+            in triple.as_slice(),
+            in object.as_slice(),
+            optimized,
+            inout region_entry,
+        )
     };
     if tee_package && !tee_vsys_checked && reason != OBJECT_BUILT {
         remove_quietly(in object.as_slice());
@@ -2123,8 +2241,8 @@ fn build_executable(
     let plan_path = beside(in object.as_slice(), in LINK_SUFFIX);
     let pulse_session = is_pulse_session(in plan.as_slice());
     if o.tee && has_vsys_plan(in plan.as_slice()) {
-        // Package `.vsys` imports, or `.vsys` imports of a source file the
-        // Rust CLI treats otherwise.
+        // Package `.vsys` imports, or `.vsys` imports of a source file,
+        // which the branches below answer differently.
         remove_quietly(in object.as_slice());
         remove_quietly(in plan_path.as_slice());
         if package {
@@ -2140,7 +2258,16 @@ fn build_executable(
     let mut stats = build_stats();
     let progress = begin_codegen_progress(inout ui);
     stats.reporting = progress;
-    let (built, origin) = object_from_request_with_origin(in object.as_slice(), inout stats);
+    let hosted = if region_entry && !has(in o, slot_target_features()) {
+        hosted_target(in triple.as_slice())
+    } else {
+        Option::None
+    };
+    let (built, origin) = match hosted {
+        Option::Some(target) =>
+            (region_object(in root, in object.as_slice(), target), ChunkSeq::new[u8]()),
+        Option::None => object_from_request_with_origin(in object.as_slice(), inout stats),
+    };
     end_codegen_progress(inout ui, progress);
     if built.reason != OBJECT_BUILT {
         remove_quietly(in object.as_slice());
@@ -2150,21 +2277,24 @@ fn build_executable(
             m.extend(in OBJECT_NOT_WRITTEN.as_bytes());
             return error(in m.as_slice());
         }
-        if !package && origin.len() != 0 {
+        if !package && !origin.is_empty() {
             let file = value(in o, slot_input());
             if build_function_diagnostic(
                 inout ui,
                 in file.as_slice(),
                 in single_source,
                 in origin.as_slice(),
-                in built.error.as_slice()
+                in built.error.as_slice(),
             ) {
                 return EXIT_FAILED;
             }
         }
         return error(in built.error.as_slice());
     }
-    build_codegen_metrics(inout ui, in stats);
+    // Only the module backend reports per-function codegen statistics.
+    if hosted.is_none() {
+        build_codegen_metrics(inout ui, in stats);
+    }
     build_file_size(inout ui, Event::BuildVizCodegen, in object.as_slice(), in "object bytes");
     // The host decides how a static library links, as `link_executable`'s
     // `cfg!(target_os = "macos")` does, even for another target.
@@ -2196,7 +2326,7 @@ fn build_executable(
                 in path.as_slice(),
                 in runtime.as_slice(),
                 windows_host,
-                subsystem
+                subsystem,
             )
         } else {
             link_pulse_session(
@@ -2204,7 +2334,7 @@ fn build_executable(
                 in object.as_slice(),
                 in path.as_slice(),
                 in runtime.as_slice(),
-                mode
+                mode,
             )
         }
     } else if windows_target {
@@ -2215,7 +2345,7 @@ fn build_executable(
             in plan.as_slice(),
             in o,
             windows_host,
-            subsystem
+            subsystem,
         )
     } else {
         link(
@@ -2224,7 +2354,7 @@ fn build_executable(
             in path.as_slice(),
             in plan.as_slice(),
             in o,
-            mode
+            mode,
         )
     };
     remove_quietly(in plan_path.as_slice());
@@ -2257,7 +2387,7 @@ fn push_dec(inout r#out: ChunkSeq[u8], value: u64) {
     if value >= DECIMAL_BASE {
         push_dec(inout r#out, value / DECIMAL_BASE);
     }
-    r#out.push(wrapping_u8(wrapping_add(value % DECIMAL_BASE, DIGIT_ZERO)));
+    r#out.push(wrapping_u8((value % DECIMAL_BASE) +% DIGIT_ZERO));
 }
 
 // `vesper: build --lib: <what>` on stderr.
@@ -2321,8 +2451,8 @@ fn reset_heap(scratch: u64) {
 }
 
 // Remove what a failed `build --lib` wrote: the object's path and, when
-// asked for, the interface and the binding (the Rust CLI writes none of
-// them when the library does not compile).
+// asked for, the interface and the binding (none of them is kept when
+// the library does not compile).
 fn remove_lib_outputs(in o: Options) eff [Ffi[StdFs]] {
     let object = value(in o, slot_output());
     remove_quietly(in object.as_slice());
@@ -2337,27 +2467,25 @@ fn remove_lib_outputs(in o: Options) eff [Ffi[StdFs]] {
 }
 
 // What `build --lib` refuses before it builds: the library flags that do
-// not apply, and what the Rust-free build does not take yet. The exit
+// not apply, and what this build does not take. The exit
 // status, or None when the build may go on.
 fn lib_refused(in o: Options) -> Option[u64] eff [Ffi[StdFs], Fail[IoError]] {
     let mut checks: ChunkSeq[u8] = ChunkSeq::new[u8]();
     lib_job_checks(in o, inout checks);
-    if checks.len() != 0 {
+    if !checks.is_empty() {
         return Option::Some(error(in checks.as_slice()));
     }
     let what = declined(in o);
-    if what.len() != 0 {
+    if !what.is_empty() {
         return Option::Some(not_yet(in what.as_slice()));
     }
     Option::None
 }
 
 // `vesper build --lib` with the parsed options `o`. The exit status.
-fn build_lib(
-    in o: Options,
-    inout ui: BuildUi
-) -> u64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[StdEnv], Ffi[CodegenProgress], Fail[IoError]] {
-    // The Rust CLI loads the input before it checks the library flags.
+fn build_lib(in o: Options, inout ui: BuildUi) -> u64
+    eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[CodegenProgress], Fail[IoError]] {
+    // The input is loaded before the library flags are checked.
     let input = value(in o, slot_input());
     if !is_package(in input.as_slice()) {
         let unreadable = unreadable(in input.as_slice());
@@ -2377,7 +2505,7 @@ fn build_lib(
         in input.as_slice(),
         in NO_TENSOR_SOURCE.as_bytes(),
         in "".as_bytes(),
-        inout ui
+        inout ui,
     )
 }
 
@@ -2391,7 +2519,7 @@ pub fn lib_tensor_declined() -> u64 eff [Ffi[StdFs], Fail[IoError]] {
 // rewrote is checked again (`native_export::compile_package_module`): an
 // annotation it wrote can fail there (E0761), which is the answer. A source
 // that then has no `pub fn` is `lib_no_exports`; a tensor library with one is
-// built from the lowered module (#6563), instance wrappers included. A mixed
+// built from the lowered module, instance wrappers included. A mixed
 // optimizer setting is not built.
 pub fn lib_tensor(
     in o: Options,
@@ -2399,15 +2527,15 @@ pub fn lib_tensor(
     in input: Slice[u8],
     instances: bool,
     in scratch: Slice[u8],
-    inout ui: BuildUi
-) -> u64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[StdEnv], Ffi[CodegenProgress], Fail[IoError]] {
+    inout ui: BuildUi,
+) -> u64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[CodegenProgress], Fail[IoError]] {
     if o.optimize != o.ast_optimize {
         return lib_tensor_declined();
     }
     let parsed = lower_source(in text).ast;
     if !o.optimize {
         // `--no-opt`: no optimizer runs, so there is no recheck either.
-        return lib_tensor_unoptimized(in o, in text, instances, in scratch, sink parsed, inout ui);
+        return lib_tensor_unoptimized(in o, in text, instances, in scratch, in parsed, inout ui);
     }
     let typed = match optimizer_types(in text, sink parsed) {
         Option::Some(t) => t,
@@ -2417,7 +2545,7 @@ pub fn lib_tensor(
     if changed {
         match tensor_module_of(in optimized) {
             TensorModule::TensorInvalid(found) => {
-                // Rust refuses a bad instance before it checks the module.
+                // A bad instance is refused before the module is checked.
                 if instances {
                     return lib_tensor_declined();
                 }
@@ -2436,8 +2564,8 @@ pub fn lib_tensor(
         return lib_no_exports();
     }
     // The library's front assembles the root module as the lowering of the
-    // source and the library build optimizes it afresh (#6563), which gives
-    // the module Rust compiles when the optimizer rewrote it and the recheck
+    // source and the library build optimizes it afresh, which gives
+    // the module to compile when the optimizer rewrote it and the recheck
     // accepted the rewrite.
     match tensor_module_of(in optimized) {
         TensorModule::TensorElaborated(_) => {},
@@ -2448,7 +2576,7 @@ pub fn lib_tensor(
     build_lib_single_with(in o, in text.as_bytes(), in scratch, in text.as_bytes(), inout ui)
 }
 
-// `lib_tensor` of `--no-opt`: Rust checks the module once and compiles it
+// `lib_tensor` of `--no-opt`: the module is checked once and compiled
 // unoptimized, so a source with no `pub fn` is `lib_no_exports` and any other
 // is built from the lowering when the lowering is clean.
 fn lib_tensor_unoptimized(
@@ -2456,9 +2584,9 @@ fn lib_tensor_unoptimized(
     in text: Str,
     instances: bool,
     in scratch: Slice[u8],
-    sink parsed: Ast,
-    inout ui: BuildUi
-) -> u64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[StdEnv], Ffi[CodegenProgress], Fail[IoError]] {
+    in parsed: Ast,
+    inout ui: BuildUi,
+) -> u64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[CodegenProgress], Fail[IoError]] {
     match tensor_module_of(in parsed) {
         TensorModule::TensorElaborated(_) => {},
         TensorModule::TensorUnsupported => return lib_tensor_declined(),
@@ -2481,13 +2609,13 @@ pub fn lib_no_exports() -> u64 eff [Ffi[StdFs], Fail[IoError]] {
 
 // `vesper build --lib` of the checked source file `source`, as the library
 // of the one-module package it is written to (single.ves). The library's
-// default name is the file's, as for a source file in the Rust CLI.
+// default name is the file's, as for any source file.
 pub fn build_lib_single(
     in o: Options,
     in source: Slice[u8],
     in scratch: Slice[u8],
-    inout ui: BuildUi
-) -> u64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[StdEnv], Ffi[CodegenProgress], Fail[IoError]] {
+    inout ui: BuildUi,
+) -> u64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[CodegenProgress], Fail[IoError]] {
     build_lib_single_with(in o, in source, in scratch, in NO_TENSOR_SOURCE.as_bytes(), inout ui)
 }
 
@@ -2501,8 +2629,8 @@ fn build_lib_single_with(
     in source: Slice[u8],
     in scratch: Slice[u8],
     in tensor_source: Slice[u8],
-    inout ui: BuildUi
-) -> u64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[StdEnv], Ffi[CodegenProgress], Fail[IoError]] {
+    inout ui: BuildUi,
+) -> u64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[CodegenProgress], Fail[IoError]] {
     if let Option::Some(status) = lib_refused(in o) {
         return status;
     }
@@ -2517,7 +2645,7 @@ fn build_lib_single_with(
         in input.as_slice(),
         in tensor_source,
         in source,
-        inout ui
+        inout ui,
     );
     package_remove(in root.as_slice());
     status
@@ -2531,14 +2659,14 @@ fn build_lib_at(
     in named: Slice[u8],
     in tensor_source: Slice[u8],
     in single_source: Slice[u8],
-    inout ui: BuildUi
-) -> u64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[StdEnv], Ffi[CodegenProgress], Fail[IoError]] {
+    inout ui: BuildUi,
+) -> u64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[CodegenProgress], Fail[IoError]] {
     let triple = if has(in o, slot_target()) {
         value(in o, slot_target())
     } else {
         host_triple()
     };
-    if triple.len() == 0 {
+    if triple.is_empty() {
         return not_yet_str(in NOT_YET_HOST);
     }
     let name = if has(in o, slot_lib_name()) {
@@ -2550,17 +2678,17 @@ fn build_lib_at(
     let interface = value(in o, slot_interface());
     let binding = value(in o, slot_rust_binding());
     let types = value(in o, slot_rust_types());
-    // The `abi` directive of another file of the package (Rust reads it with
-    // a warning), or the refusal of any other directive outside the root module.
+    // The `abi` directive of another file of the package, or the refusal
+    // of any other directive outside the root module.
     let directives = root_directives(in input);
-    if directives.refusal.len() != 0 {
+    if !directives.refusal.is_empty() {
         return error(in directives.refusal.as_slice());
     }
     // Step 1: the interface and the binding, and the interface parked at
     // the object's path.
     let graph_mark = stage2_heap_mark();
     let discovery = discover_package_graph(in input);
-    // `--no-opt` turns both optimizers off (`opt` and `ast_opt` of the Rust CLI).
+    // `--no-opt` turns both optimizers off (`optimize` and `ast_optimize`).
     let optimized = o.optimize && o.ast_optimize;
     let mut reuse = export_reuse(true);
     reuse.instances = lib_instance_directives(in o);
@@ -2579,7 +2707,7 @@ fn build_lib_at(
         has(in o, slot_rust_binding()),
         in binding.as_slice(),
         in discovery,
-        inout reuse
+        inout reuse,
     );
     let retained = reuse.retained;
     reset_heap(reuse.scratch);
@@ -2590,11 +2718,11 @@ fn build_lib_at(
         m.extend(in OBJECT_NOT_WRITTEN.as_bytes());
         return error(in m.as_slice());
     }
-    // The planner's refusals answer in Rust's words (`ExportError`).
+    // The planner's refusals carry their own message (`ExportError`).
     if exported == widen_u64(DECLINE_REFUSED) {
         let refusal = parked_refusal(in object.as_slice());
         remove_lib_outputs(in o);
-        if refusal.len() != 0 {
+        if !refusal.is_empty() {
             return error(in refusal.as_slice());
         }
     }
@@ -2625,7 +2753,7 @@ fn build_lib_at(
                 sink front,
                 in triple.as_slice(),
                 in object.as_slice(),
-                optimized
+                optimized,
             ),
             Option::None => OBJECT_NO_CALLS,
         }
@@ -2638,7 +2766,7 @@ fn build_lib_at(
             in object.as_slice(),
             in tensor_source,
             sink discovery,
-            optimized
+            optimized,
         )
     };
     reset_heap(graph_mark);
@@ -2658,7 +2786,7 @@ fn build_lib_at(
         remove_lib_outputs(in o);
         return not_yet_str(in NOT_YET_FEATURES);
     }
-    // The request's last word (#7866): after every rewrite of its flags.
+    // The request's last word: after every rewrite of its flags.
     if o.alloc_stats && !park_alloc_stats(in object.as_slice()) {
         remove_lib_outputs(in o);
         return not_yet_str(in NOT_YET_ALLOC_STATS);
@@ -2678,7 +2806,7 @@ fn build_lib_at(
             in named,
             in single_source,
             in origin.as_slice(),
-            in text.as_slice()
+            in text.as_slice(),
         ) {
             return EXIT_FAILED;
         }

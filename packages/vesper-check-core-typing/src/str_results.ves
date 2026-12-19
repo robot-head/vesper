@@ -9,13 +9,14 @@
 // written by @vesper/check-regions-seqs (`strings_check_world`), in its
 // order beside the signature rules.
 
-use @vesper/check-data::util::{n32, w};
-use self::exprs::{Ck, Ex, fn_index, match_guard};
-use self::methods::{is_str};
+use @vesper/check-data::util::{n32, return_vector, take_vector, w, work_vectors};
+use self::exprs::{Ck, Ex, ex_site, fn_index, match_guard};
+use self::methods::{constant_type, is_str};
 use self::opfacts::{arm_at, children, function_body};
 
 // Keep equal to exprs.ves.
 const NONE32: u32 = 4294967295;
+const NONE64: u64 = 18446744073709551615;
 // Expression kinds (keep equal to exprs.ves).
 const E_OTHER: u8 = 0;
 const E_STRING: u8 = 4;
@@ -71,10 +72,14 @@ fn static_tail(in ck: Ck, e: u32, name: u32, inout r#out: StrResults) {
     if ex.kind == E_CALL && str_call(in ck, ex) {
         return;
     }
+    // A module constant is a call of its function (`lower_consts`).
+    if static_constant(in ck, e) {
+        return;
+    }
     if ex.kind == E_STRING || ex.kind == E_RETURN || ex.kind == E_BREAK || ex.kind == E_CONTINUE {
         return;
     }
-    r#out.rows.push(StrResult { name: name, start: ex.start, end: ex.end });
+    r#out.rows.push(StrResult { name, start: ex.start, end: ex.end });
 }
 
 // The arms of a `match` in `static_tail`. Or-pattern alternatives share
@@ -96,6 +101,19 @@ fn match_tails(in ck: Ck, ex: Ex, name: u32, inout r#out: StrResults) {
     }
 }
 
+// A module constant of type `Str`: the same static text a call of the
+// function `lower_consts` made of it would be.
+fn static_constant(in ck: Ck, e: u32) -> bool {
+    // This walk runs after every function is checked, so the environment
+    // `constant_type` looks names up in is the last function's: a name with a
+    // recorded binding site is a local or parameter, never the constant.
+    if ex_site(in ck, e) != NONE64 {
+        return false;
+    }
+    let ty = constant_type(in ck, e);
+    ty != NONE32 && is_str(in ck, ty)
+}
+
 // A call of a named function whose result is `Str`.
 fn str_call(in ck: Ck, ex: Ex) -> bool {
     let callee = ck.ex(ex.x);
@@ -108,10 +126,15 @@ fn str_call(in ck: Ck, ex: Ex) -> bool {
 
 // `strings::returns`: the value of every `return` in `body` outside a
 // closure, in the order of a preorder walk, through `static_tail`.
-fn returns(in ck: Ck, body: u32, name: u32, inout r#out: StrResults) {
-    let mut pending = ChunkSeq::new[u32]();
+fn returns(
+    in ck: Ck,
+    body: u32,
+    name: u32,
+    inout r#out: StrResults,
+    inout pending: ChunkSeq[u32],
+    inout kids: ChunkSeq[u32],
+) {
     pending.push(body);
-    let mut kids = ChunkSeq::new[u32]();
     loop {
         let id = match pending.pop() {
             Option::Some(id) => id,
@@ -136,7 +159,7 @@ fn returns(in ck: Ck, body: u32, name: u32, inout r#out: StrResults) {
             if i == 0 {
                 break;
             }
-            i = wrapping_sub(i, 1);
+            i = i -% 1;
             match kids.try_get(i) {
                 Option::Some(kid) => pending.push(kid),
                 Option::None => {},
@@ -148,6 +171,7 @@ fn returns(in ck: Ck, body: u32, name: u32, inout r#out: StrResults) {
 // `strings::static_result` over every function whose result is `Str` (an
 // effect operation has no body).
 pub fn str_results(in ck: Ck) -> StrResults {
+    let mut work = work_vectors();
     let mut r#out = StrResults { rows: ChunkSeq::new[StrResult](), unknown: false };
     for i in 0..ck.fns.len() {
         let sig = ck.fsig(n32(i));
@@ -160,7 +184,11 @@ pub fn str_results(in ck: Ck) -> StrResults {
             return r#out;
         }
         static_tail(in ck, body, sig.name, inout r#out);
-        returns(in ck, body, sig.name, inout r#out);
+        let mut pending = take_vector[u32](inout work.ids);
+        let mut kids = take_vector[u32](inout work.ids);
+        returns(in ck, body, sig.name, inout r#out, inout pending, inout kids);
+        return_vector[u32](inout work.ids, sink pending);
+        return_vector[u32](inout work.ids, sink kids);
         if r#out.unknown {
             return r#out;
         }

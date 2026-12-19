@@ -507,10 +507,9 @@ pub fn main() -> u64 {
 /// sources import nothing or WASI calls): (stem, package, path, probe
 /// `src/lib.ves`, the probe's exit code). Both Stage 2 compilers must
 /// build each one to the same bytes, and the probe must run to that code.
-/// @vesper/driver-commands left the gaps when its engine calls moved to
-/// @vesper/driver-engines (#1996):
-/// `vesper lsp` there is refused, prints its refusal to WASI stderr (#2507),
-/// and exits with [`DRIVER_REFUSAL_EXIT`].
+/// @vesper/driver-commands calls its engines through @vesper/driver-engines:
+/// `vesper lsp` there is refused, prints its refusal to WASI stderr, and
+/// exits with [`DRIVER_REFUSAL_EXIT`].
 pub const STAGE2_HOST_PACKAGES: &[(&str, &str, &str, &str, u64)] = &[
     (
         "driver-commands",
@@ -533,13 +532,13 @@ pub const STAGE2_HOST_PACKAGES: &[(&str, &str, &str, &str, u64)] = &[
 pub const TEMPEST_PROBE_EXIT: u64 = 7;
 
 /// The exit code of @vesper/driver-commands when a command is refused on
-/// wasm32-wasip2 and printed cleanly to stderr (#2507).
+/// wasm32-wasip2 and printed cleanly to stderr.
 pub const DRIVER_REFUSAL_EXIT: u64 = 1;
 
 /// Compiler packages Stage 2 cannot build yet: (stem, package, path, probe
 /// `src/lib.ves`, reason). `stage2_self_compilation_fixed_point` checks that
 /// each one still fails, so a gap that closes moves into [`COMPILER_PACKAGES`]
-/// or [`STAGE2_HOST_PACKAGES`]. None is left since #1996.
+/// or [`STAGE2_HOST_PACKAGES`]. The list is empty.
 pub const STAGE2_PACKAGE_GAPS: &[(&str, &str, &str, &str, &str)] = &[];
 
 /// Directories under `packages/` that are in none of [`COMPILER_PACKAGES`],
@@ -605,6 +604,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-stage1-runner",
         "the Stage 1 evidence runner built by .aspect/bootstrap.axl",
+    ),
+    (
+        "vesper-stage2-driver",
+        "the Stage 2 driver built by the pinned bootstrap vesper (//:stage2_driver)",
     ),
     (
         "vesper-test-cli",
@@ -717,6 +720,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-lint-engine",
         "`vesper lint` of the Rust-free `vesper` (#6616): a file's checked facts analyzed by @vesper/lint and reported as the shipped compiler reports them, built under Stage 2 inside @vesper/cli over its @vesper/driver-engines override",
+    ),
+    (
+        "vesper-sim-driver",
+        "`vesper sim record|replay|--sim` of the Rust-free `vesper`: the session driver (arguments, files, the checked program through @vesper/sim-host, the scenario decode and validation, the sessions of version 1 to 3 scenarios and the source fibers of `vesper test --sim`), built under Stage 2 inside @vesper/cli and compared with the recorded answers of the original `vesper-sim` by the cli test cases",
     ),
     (
         "vesper-sim-host",
@@ -1035,6 +1042,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/grammar, the canonical LEB128, frame, Arrow IPC, Cap'n Proto, Protobuf, DER and grammar codecs in Vesper, built under Stage 2 as a dependency of @vesper/tool-grammar; its Rust tests are replayed from tests/goldens/grammar (#7820, the Rust crate retired)",
     ),
     (
+        "vesper-pact",
+        "@vesper/pact, canonical trait goals, tabled resolution, coherence and derivation checking in Vesper, built under Stage 2 as a dependency of @vesper/check-pact; its Rust tests are replayed from tests/goldens/pact (the Rust crate retired)",
+    ),
+    (
         "vesper-semver",
         "@vesper/semver, interface comparison, projection subsets and the release-version policy in Vesper, built under Stage 2 as a dependency of @vesper/semver-core, @vesper/tool-semver, @vesper/tool-publish and @vesper/doc-engine; its Rust tests are replayed from tests/goldens/semver (#7820, the Rust crate retired)",
     ),
@@ -1083,7 +1094,7 @@ pub fn run_stage2_probe_wasmtime_cli(
     stage2_cwasm: &Path,
     out_dir: &Path,
     out_wasm: &Path,
-) {
+) -> Result<Vec<u8>, String> {
     remove_stage2_sidecars(out_wasm);
     let out_name = out_wasm
         .file_name()
@@ -1104,14 +1115,34 @@ pub fn run_stage2_probe_wasmtime_cli(
         .args(["/out/wrap", &format!("/out/{out_name}"), "main"])
         .output()
         .expect("run stage2 under wasmtime CLI");
-    let notes = read_stage2_sidecar_notes(out_wasm);
-    assert!(
-        exec.status.success(),
-        "wasmtime CLI stage2 failed (status={}):\nstdout={}\nstderr={}{notes}",
-        exec.status,
-        String::from_utf8_lossy(&exec.stdout),
-        String::from_utf8_lossy(&exec.stderr),
-    );
+    // Wasmtime can exit successfully when the guest rejected a program.
+    // Capture diagnostics before the next probe reuses this output path.
+    let failure = |reason: &str| {
+        format!(
+            "wasmtime CLI stage2 {reason} (status={}):\nstdout={}\nstderr={}{}",
+            exec.status,
+            String::from_utf8_lossy(&exec.stdout),
+            String::from_utf8_lossy(&exec.stderr),
+            read_stage2_sidecar_notes(out_wasm),
+        )
+    };
+    if !exec.status.success() {
+        return Err(failure("failed"));
+    }
+    if std::fs::read_to_string(sidecar_path(out_wasm, ".err.txt"))
+        .is_ok_and(|text| !text.trim().is_empty())
+    {
+        return Err(failure("reported a compiler error"));
+    }
+    let bytes =
+        std::fs::read(out_wasm).map_err(|e| failure(&format!("output read failed: {e}")))?;
+    if !bytes.starts_with(COMPONENT_HEADER) {
+        return Err(failure(&format!(
+            "wrote no component ({} bytes)",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
 }
 
 /// Builds the probe in `<dir>/wrap` with `compiler` into `<dir>/out.wasm`
@@ -1165,7 +1196,7 @@ const PROCESS_PROBE_SOURCE: &str = "use @vesper-std/process::{command, arg, spaw
 /// `IoKind::Unsupported`, what the process probe answers.
 const PROCESS_PROBE_ANSWER: u64 = 11;
 
-/// @vesper-std/hash-sys on WASI (src-wasip2, #2323): delegates Ffi[Blake3]
+/// @vesper-std/hash-sys on WASI (src-wasip2): delegates Ffi[Blake3]
 /// to portable @vesper-std/hash::blake3 with zero Wasm imports.
 const HASH_PROBE_MANIFEST: &str = "[package]\nname = \"@vesper-test/probe-hash-sys-wasi\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\"@vesper-std/hash-sys\" = { version = \"^0.1\", path = \"/repo/packages/vesper-std/hash/sys\" }\n";
 const HASH_PROBE_SOURCE: &str = "use @vesper-std/hash-sys::{hash, derive_key_hash, hasher_new, hasher_new_keyed, hasher_new_derive_key, update, finalize, finalize_xof, hasher_free};\n\
@@ -1254,8 +1285,7 @@ pub const WASI_PROBES: &[(&str, &str, &str, u64)] = &[
     ),
 ];
 
-/// The Stage 2 fixed point over every compiler package (#1928, part of
-/// #1397).
+/// The Stage 2 fixed point over every compiler package.
 ///
 /// `stage2.wasm == stage3.wasm` shows that `@vesper/stage2` rebuilds itself.
 /// This extends the fixed point to the packages the compiler is made of:
@@ -1307,8 +1337,13 @@ pub fn check_compiler_packages_fixed_point(dir: &Path, chain: &Chain, cli: Optio
             }
         }
         if let Some((cli, cwasm)) = cli {
-            run_stage2_probe_wasmtime_cli(cli, cwasm, dir, &out_wasm);
-            let by_cli = std::fs::read(&out_wasm).unwrap_or_default();
+            let by_cli = match run_stage2_probe_wasmtime_cli(cli, cwasm, dir, &out_wasm) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    failures.push(format!("{pkg_name}: {error}"));
+                    return None;
+                }
+            };
             if by_cli != first {
                 agree = false;
                 failures.push(format!(
@@ -1395,7 +1430,7 @@ pub fn check_compiler_packages_fixed_point(dir: &Path, chain: &Chain, cli: Optio
 /// `f32` arithmetic, comparisons, `%` and negation, `f32` literals (also on
 /// the left of an operator, and as a bits operand) and literal patterns, `widen_f64`, `nearest_f32`/`nearest_f64` from floats
 /// and integers, `to_bits_*`/`from_bits_*`, and `bit_*` on several kinds
-/// (#2375), folded into one word.
+/// folded into one word.
 pub const STAGE2_FLOAT_SMOKE: &str = "\
 fn mix(acc: u64, x: u64) -> u64 { wrapping_add(wrapping_mul(acc, 1000003), x) }
 fn b32(x: f32) -> u64 { widen_u64(to_bits_f32(x)) }

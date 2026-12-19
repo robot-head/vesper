@@ -2,18 +2,31 @@
 // `rotate_left` and `rotate_right` with their shift amounts, and the
 // place primitives `swap` and `replace`.
 
-use @vesper/check-data::util::{add, u32_at, w};
-use @vesper/check-data::types::{default_type, TyKind};
+use @vesper/check-data::types::{TyKind, default_type};
+use @vesper/check-data::util::{add, return_vector, take_vector, u32_at, w};
 use self::exprs::{
-    Ck, Ex, actual_arg, expect_type, expr, expr_expected, integer_named, named, note_place_marker,
-    place_of, record
+    Ck,
+    Ex,
+    actual_arg,
+    array_element_place,
+    expect_type,
+    expr,
+    expr_expected,
+    integer_named,
+    lookup,
+    mark_mutable_place,
+    named,
+    note_place_marker,
+    place_of,
+    record,
 };
 use self::ints::{fits, lit_max};
-use self::methods::{is_str};
+use self::methods::{is_seq_or_slice, is_str, peek_type};
 use self::relations::{compatible, item, lit_of, mk_lit};
 use self::report::{error, fail};
 
 const NONE32: u32 = 4294967295;
+const NONE64: u64 = 18446744073709551615;
 // Passes (keep equal to exprs.ves).
 const P_IN: u8 = 0;
 const P_INOUT: u8 = 1;
@@ -44,7 +57,7 @@ pub fn shift_amount(inout ck: Ck, e: u32, op: u32, callee: u32) {
                 0,
                 0,
                 amount_ex.start,
-                amount_ex.end
+                amount_ex.end,
             );
         }
         let u32_ty = named(inout ck, known.u32_);
@@ -62,7 +75,7 @@ pub fn shift_amount(inout ck: Ck, e: u32, op: u32, callee: u32) {
                 w(amount),
                 0,
                 amount_ex.start,
-                amount_ex.end
+                amount_ex.end,
             );
         } else {
             fail(
@@ -72,7 +85,7 @@ pub fn shift_amount(inout ck: Ck, e: u32, op: u32, callee: u32) {
                 w(amount),
                 0,
                 amount_ex.start,
-                amount_ex.end
+                amount_ex.end,
             );
         }
     }
@@ -93,7 +106,7 @@ pub fn wrapping_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             w(ex.n),
             0,
             ex.start,
-            ex.end
+            ex.end,
         );
     }
     for i in 0..w(ex.n) {
@@ -107,7 +120,7 @@ pub fn wrapping_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                 0,
                 0,
                 arg_ex.start,
-                arg_ex.end
+                arg_ex.end,
             );
         }
     }
@@ -117,7 +130,7 @@ pub fn wrapping_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         hole
     };
     let mut common = goal;
-    let mut actuals: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut actuals: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     for i in 0..w(ex.n) {
         let arg = ck.arg(add(w(ex.a), i));
         let common_lit = ck.ctx.types.kind(common) == TyKind::Lit;
@@ -158,7 +171,9 @@ pub fn wrapping_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             record(inout ck, arg.expr, settled);
         }
     }
-    settled
+    let checked_result = settled;
+    return_vector[u32](inout ck.work.ids, sink actuals);
+    checked_result
 }
 
 // `Checker::rotate_call`: `rotate_left(a, n)` and `rotate_right(a, n)` are
@@ -173,7 +188,7 @@ pub fn rotate_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             0,
             0,
             ex.start,
-            ex.end
+            ex.end,
         );
     }
     for i in 0..w(ex.n) {
@@ -187,7 +202,7 @@ pub fn rotate_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                 0,
                 0,
                 arg_ex.start,
-                arg_ex.end
+                arg_ex.end,
             );
         }
     }
@@ -217,7 +232,7 @@ pub fn rotate_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             w(ty),
             0,
             first_ex.start,
-            first_ex.end
+            first_ex.end,
         );
     }
     if ex.n > 1 {
@@ -261,7 +276,7 @@ pub fn paths_overlap(in a: ChunkSeq[u32], in b: ChunkSeq[u32]) -> bool {
 // `Checker::place_primitive_call`: `swap(inout a, inout b)` and
 // `replace(inout a, v)` exchange values of one type between disjoint
 // places. Element places (`swap(inout xs[i], inout xs[j])`) are not ported.
-pub fn place_primitive(inout ck: Ck, ex: Ex, swap: bool) -> u32 {
+pub fn place_primitive(inout ck: Ck, ex: Ex, is_swap: bool) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
     if ex.m != 0 {
@@ -275,24 +290,26 @@ pub fn place_primitive(inout ck: Ck, ex: Ex, swap: bool) -> u32 {
             w(ex.n),
             0,
             ex.start,
-            ex.end
+            ex.end,
         );
     }
     let mut first = hole;
     let mut first_root = NONE32;
-    let mut first_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut first_path = take_vector[u32](inout ck.work.ids);
+    let mut first_index = NONE32;
+    let mut first_array = false;
     for i in 0..w(ex.n) {
         let arg = actual_arg(in ck, ex, i);
         let arg_ex = ck.ex(arg.expr);
         if i >= w(PLACE_PRIMITIVE_OPERANDS) {
             let extra = expr(inout ck, arg.expr);
-        } else if i == 1 && !swap {
+        } else if i == 1 && !is_swap {
             if arg.explicit && arg.pass != P_SINK {
                 error(
                     inout ck,
                     "E0308 replace takes its new value by value",
                     arg_ex.start,
-                    arg_ex.end
+                    arg_ex.end,
                 );
             }
             let t = expr_expected(inout ck, arg.expr, first);
@@ -311,38 +328,74 @@ pub fn place_primitive(inout ck: Ck, ex: Ex, swap: bool) -> u32 {
                     0,
                     0,
                     arg_ex.start,
-                    arg_ex.end
+                    arg_ex.end,
                 );
             }
-            if arg_ex.kind == E_INDEX {
+            let element = arg_ex.kind == E_INDEX && arg_ex.y == 0;
+            if arg_ex.kind == E_INDEX && !element {
                 ck.skip = true;
                 return hole;
             }
-            let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
-            let root = place_of(in ck, arg.expr, inout path);
-            if root == NONE32 {
-                fail(
-                    inout ck,
-                    "E0300 $e requires a place, such as a binding or a field",
-                    w(ex.x),
-                    0,
-                    0,
-                    arg_ex.start,
-                    arg_ex.end
-                );
-                let value = expr(inout ck, arg.expr);
-            } else {
-                let t = expr(inout ck, arg.expr);
+            let mut path: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+            let mut root = NONE32;
+            let mut t = hole;
+            let mut array_base = false;
+            if element {
+                // An element `xs[i]` of a sequence place is lent in place; an
+                // element of a fixed array place is lent as a path of it.
+                let base_ty = peek_type(inout ck, arg_ex.x);
+                root = place_of(in ck, arg_ex.x, inout path);
+                if ck.skip || root == NONE32 || lookup(in ck, root) == NONE32 {
+                    ck.skip = true;
+                    return hole;
+                }
+                if !is_seq_or_slice(in ck, base_ty) {
+                    array_base = array_element_place(inout ck, arg.expr, base_ty);
+                    // Two elements of one array may be one element: declined.
+                    if !array_base || (i != 0 && first_array && first_root == root) {
+                        ck.skip = true;
+                        return hole;
+                    }
+                }
+                ck.lent_element = arg_ex.start;
+                t = expr(inout ck, arg.expr);
+                ck.lent_element = NONE64;
                 if ck.skip {
                     return hole;
                 }
+                if !array_base {
+                    mark_mutable_place(inout ck, arg.expr, lookup(in ck, root));
+                }
+            } else {
+                root = place_of(in ck, arg.expr, inout path);
+                if root == NONE32 {
+                    fail(
+                        inout ck,
+                        "E0300 $e requires a place, such as a binding or a field",
+                        w(ex.x),
+                        0,
+                        0,
+                        arg_ex.start,
+                        arg_ex.end,
+                    );
+                    let value = expr(inout ck, arg.expr);
+                } else {
+                    t = expr(inout ck, arg.expr);
+                    if ck.skip {
+                        return hole;
+                    }
+                }
+            }
+            if root != NONE32 {
                 if mentions_slice(in ck, t) || is_str(in ck, t) {
                     error(inout ck, "E1520", arg_ex.start, arg_ex.end);
                 }
                 if i == 0 {
                     first = t;
                     first_root = root;
-                    first_path = path;
+                    swap(inout first_path, inout path);
+                    first_index = if element { arg_ex.z } else { NONE32 };
+                    first_array = array_base;
                 } else {
                     expect_type(inout ck, first, t, arg_ex.start, arg_ex.end);
                     let interchangeable = compatible(in ck.ctx.types, known, first, t)
@@ -350,15 +403,25 @@ pub fn place_primitive(inout ck: Ck, ex: Ex, swap: bool) -> u32 {
                     if first != hole && t != hole && !interchangeable {
                         error(inout ck, "E0403", arg_ex.start, arg_ex.end);
                     }
-                    if first_root == root && paths_overlap(in first_path, in path) {
-                        error(inout ck, "E0301", arg_ex.start, arg_ex.end);
+                    if first_root == root {
+                        // Two elements of one sequence place are no overlap
+                        // here: the call checks that their indices differ, as
+                        // its distinct group (`element_paths`) or the
+                        // ownership walk answers. A path that contains the
+                        // other one overlaps it.
+                        let elements = element && first_index != NONE32;
+                        if !elements && paths_overlap(in first_path, in path) {
+                            error(inout ck, "E0301", arg_ex.start, arg_ex.end);
+                        }
                     }
                 }
             }
+            return_vector[u32](inout ck.work.ids, sink path);
         }
         if ck.skip {
             return hole;
         }
     }
-    if swap { ck.ctx.types.unit } else { first }
+    return_vector[u32](inout ck.work.ids, sink first_path);
+    if is_swap { ck.ctx.types.unit } else { first }
 }

@@ -1,23 +1,23 @@
-//! `vesper test` of the Rust-free `vesper` (packages/vesper-cli, whose
-//! `@vesper/test-engine` runs the unit tests of a standalone file on the
-//! Vesper evaluator, #6606) against the answers the Rust compiler gave,
-//! recorded in crates/vesper-stage2-gate/goldens/cli_test_engine/ (#6801).
+//! `vesper test` (packages/vesper-cli, whose `@vesper/test-engine` runs the
+//! unit tests of a standalone file on the Vesper evaluator) against the
+//! answers of the reference compiler (the Rust compiler at the
+//! `rust-compiler-final` tag), recorded in
+//! crates/vesper-stage2-gate/goldens/cli_test_engine/.
 //!
 //! Stage B builds `@vesper/cli` into a component that runs in process under
 //! Wasmtime, as in `cli_front.rs`. Each case runs with the same arguments in
-//! a scratch directory. An answer that says `vesper test` is not in the
-//! Rust-free `vesper` yet is a decline; every other answer must equal the
-//! recorded one byte for byte: exit status, stdout and stderr. One documented
-//! exception was applied when the answers were recorded: the Rust-free
-//! `vesper` has no JIT, so it reports every test on the `evaluator` engine
-//! with no `fallback_reason` (Matt, 2026-12-08); the recorded Rust answers
-//! have the compiler's `jit` engine and its fallback reasons rewritten the
-//! same way ([`without_jit`]).
+//! a scratch directory. An answer that says `vesper test` is not in `vesper`
+//! yet is a decline; every other answer must equal the recorded one byte for
+//! byte: exit status, stdout and stderr. One exception applies to the
+//! recorded answers: `vesper` has no JIT, so it reports every test on the
+//! `evaluator` engine with no `fallback_reason`; the recorded answers have
+//! the reference compiler's `jit` engine and its fallback reasons rewritten
+//! the same way ([`without_jit`]).
 //!
-//! To re-record from the Rust compiler (the tag `rust-compiler-final`), run
+//! To re-record from the reference compiler, run
 //! `record_cli_test_engine_goldens` with `VESPER_GOLDEN_RECORD=<its vesper>`
 //! and `VESPER_GOLDEN_PROVENANCE`; to accept a deliberate change of the
-//! Rust-free answers, run the main test with `VESPER_GOLDEN_BLESS=1`
+//! answers, run the main test with `VESPER_GOLDEN_BLESS=1`
 //! (tests/support/goldens.rs).
 //!
 //! The cases are the sources of [`SOURCES`] with their options, every
@@ -38,9 +38,15 @@ const GOLDEN_SUITE: &str = "cli_test_engine";
 const GOLDEN_FAMILY: &str = "test";
 /// Runs only the cases whose label contains this text (development).
 const ONLY_ENV: &str = "VESPER_TEST_ENGINE_ONLY";
-/// Prints the Rust-free answers without comparing them (development).
+/// The Anvil package, whose tests all run under the engine.
+const ANVIL_PACKAGE: &str = "packages/vesper-anvil";
+/// The `VESPER_TEST_ENGINE_ONLY` value that runs just that case.
+const ANVIL_PACKAGE_SELECTOR: &str = "anvil_package";
+const ANVIL_PACKAGE_SUMMARY: &str = "tests: 27 passed, 0 failed (0 file error(s))\n";
+const ANVIL_PACKAGE_FUEL: u64 = 400_000_000_000;
+/// Prints the answers of `vesper` without comparing them (development).
 const SHOW_ENV: &str = "VESPER_TEST_ENGINE_SHOW";
-/// The Rust-free `vesper`, relative to the repository.
+/// `vesper`, relative to the repository.
 const CLI_PACKAGE: &str = "packages/vesper-cli";
 /// The rest of the engine refusal after `vesper test`.
 const TEST_REFUSED: &str = "vesper: `vesper test` is not available in the Rust-free vesper yet: its engine is still the Rust compiler's (#1996)\n";
@@ -56,18 +62,18 @@ const MAX_SHOWN: usize = 8;
 /// The fewest answered (not declined) cases the gate accepts: the
 /// slice-1 sources under their options.
 const MIN_ANSWERED: usize = 20;
-/// The engine the shipped compiler reports for a test its JIT runs, and the
-/// one the Rust-free `vesper` reports for every test.
+/// The engine the reference compiler reports for a test its JIT runs, and the
+/// one `vesper` reports for every test.
 const JIT_ENGINE: &str = "jit";
 const EVALUATOR_ENGINE: &str = "evaluator";
 const FALLBACK_KEY: &str = ",\"fallback_reason\":\"";
 
-/// Sources whose answers are not the Rust compiler's, which had the bug each
+/// Sources whose answers are not the reference compiler's, which has the bug each
 /// one covers (so they have no recorded answer): the source's name, its text
 /// and the stdout `vesper test` prints for it (all tests pass).
 const FIXED_SOURCES: &[(&str, &str, &str)] = &[
-    // 128-bit parameters and results: the shipped compiler's JIT panicked on
-    // them; the Rust-free `vesper` runs them on the evaluator.
+    // 128-bit parameters and results: the reference compiler's JIT panics on
+    // them; `vesper` runs them on the evaluator.
     (
         "wide.ves",
         r#"
@@ -93,7 +99,7 @@ test {
 "#,
         "wide.ves:11:5: PASS test_widen (ok) [evaluator]\nwide.ves:16:5: PASS test_ident (ok) [evaluator]\ntests: 2 passed, 0 failed (0 file error(s))\n",
     ),
-    // #6934: the annotated local retains its unsigned kind at run time.
+    // The annotated local retains its unsigned kind at run time.
     (
         "tuple_local.ves",
         r#"fn pair() -> (u64, u64) {
@@ -111,7 +117,7 @@ test {
         "tuple_local.ves:6:5: PASS returned_pair (ok) [evaluator]\ntests: 1 passed, 0 failed (0 file error(s))\n",
     ),
     // A tuple literal beside a typed tuple takes its element types: the
-    // shipped compiler compared `(u8, u8)` with `(i64, i64)` and said false.
+    // reference compiler compares `(u8, u8)` with `(i64, i64)` and says false.
     (
         "tuple_bytes.ves",
         r#"
@@ -163,6 +169,43 @@ test {
 }
 "#,
         "tuple_bytes.ves:11:5: PASS test_pair (ok) [evaluator]\ntuple_bytes.ves:16:5: PASS test_pair_differs (ok) [evaluator]\ntuple_bytes.ves:21:5: PASS test_annotated (ok) [evaluator]\ntuple_bytes.ves:27:5: PASS test_suffixed (ok) [evaluator]\ntuple_bytes.ves:32:5: PASS test_destructured (ok) [evaluator]\ntuple_bytes.ves:38:5: PASS test_left_literal (ok) [evaluator]\ntuple_bytes.ves:43:5: PASS test_wide_tuple (ok) [evaluator]\ntests: 7 passed, 0 failed (0 file error(s))\n",
+    ),
+    // A method whose receiver is lent through projections: the checker kept
+    // no type for the receiver, so lowering called a field of it.
+    (
+        "projected_receiver.ves",
+        r#"
+struct Pair {
+    left: u64,
+    right: u64,
+}
+
+impl Pair {
+    fn bump(inout self.{left}) {
+        self.left = self.left +% 1;
+    }
+
+    fn total(in self.{left, right}) -> u64 {
+        self.left +% self.right
+    }
+
+    fn bump_twice(inout self) {
+        self.bump();
+        self.bump();
+    }
+}
+
+test {
+    @test
+    fn test_projected_receiver() -> bool {
+        let mut p = Pair { left: 1, right: 10 };
+        p.bump();
+        p.bump_twice();
+        p.total() == 14
+    }
+}
+"#,
+        "projected_receiver.ves:23:5: PASS test_projected_receiver (ok) [evaluator]\ntests: 1 passed, 0 failed (0 file error(s))\n",
     ),
 ];
 
@@ -314,6 +357,23 @@ const PACKAGE_FILES: &[(&str, &str)] = &[
         "pub fn triple(n: i64) -> i64 {\n    wrapping_add(n, wrapping_add(n, n))\n}\n\ntest {\n    @test\n    fn test_triple() -> bool {\n        triple(2) == 6\n    }\n}\n",
     ),
 ];
+/// A package whose root and `util` modules hold `@case` rows beside plain
+/// tests, and whose root imports `util` with a local sugar import.
+const CASE_PACKAGE_FILES: &[(&str, &str)] = &[
+    (
+        "casepkg/Loom.toml",
+        "[package]\nname = \"@gate/casepkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    ),
+    (
+        "casepkg/src/lib.ves",
+        "use self::util::{triple};\n\nfn double(n: i64) -> i64 {\n    wrapping_add(n, n)\n}\n\ntest {\n    // @case two(2, 4)\n    // @case three(3, 6)\n    fn test_double(n: i64, want: i64) -> bool {\n        double(n) == want\n    }\n\n    @test\n    fn test_plain() -> bool {\n        triple(1) == 3\n    }\n}\n",
+    ),
+    (
+        "casepkg/src/util.ves",
+        "pub fn triple(n: i64) -> i64 {\n    wrapping_add(n, wrapping_add(n, n))\n}\n\ntest {\n    // @case one(1, 3)\n    // @case wrong(2, 7)\n    fn test_triple(n: i64, want: i64) -> bool {\n        triple(n) == want\n    }\n}\n",
+    ),
+];
+
 const PACKAGE_TARGETS: &[&str] = &[
     "pkg/src/lib.ves",
     "pkg/src/util.ves",
@@ -352,7 +412,7 @@ fn reference(exe: &Path, args: &[String], cwd: &Path) -> Answer {
     }
 }
 
-/// The reference's answer as the Rust-free `vesper` gives it: tests on the
+/// The reference's answer as `vesper` gives it: tests on the
 /// `evaluator` engine, no fallback reasons.
 fn without_jit(answer: Answer) -> Answer {
     let Ok(text) = String::from_utf8(answer.stdout.clone()) else {
@@ -396,7 +456,7 @@ fn show(answer: &Answer) -> String {
     )
 }
 
-/// The Rust-free `vesper` declined `vesper test`.
+/// `vesper` declined `vesper test`.
 fn is_decline(answer: &Answer) -> bool {
     answer.code == 1 && answer.stdout.is_empty() && answer.stderr == TEST_REFUSED.as_bytes()
 }
@@ -638,6 +698,70 @@ test {
                 show(&json_ans)
             );
         }
+        if only.is_none() || only.as_deref() == Some("case_package") {
+            for (name, text) in CASE_PACKAGE_FILES {
+                let path = work.join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+            // A case's wrapper joins the module of its function, so the
+            // program the tests run in holds it: in the root module and in
+            // a module below it, whole package or one file.
+            let expected_whole = concat!(
+                "src/lib.ves:8:5: PASS test_double::two (ok) [evaluator]\n",
+                "src/lib.ves:9:5: PASS test_double::three (ok) [evaluator]\n",
+                "src/lib.ves:14:5: PASS test_plain (ok) [evaluator]\n",
+                "src/util.ves:6:5: PASS test_triple::one (ok) [evaluator]\n",
+                "src/util.ves:7:5: FAIL test_triple::wrong (assertion failed: test returned false) [evaluator]\n",
+                "tests: 4 passed, 1 failed (0 file error(s))\n",
+            );
+            let expected_util = concat!(
+                "src/util.ves:6:5: PASS test_triple::one (ok) [evaluator]\n",
+                "src/util.ves:7:5: FAIL test_triple::wrong (assertion failed: test returned false) [evaluator]\n",
+                "tests: 1 passed, 1 failed (0 file error(s))\n",
+            );
+            for (args, expected) in [
+                (&["test", "casepkg", "--no-cache"][..], expected_whole),
+                (
+                    &["test", "casepkg/src/util.ves", "--no-cache"][..],
+                    expected_util,
+                ),
+            ] {
+                let mut argv = vec!["vesper".to_string()];
+                argv.extend(args.iter().map(|a| a.to_string()));
+                let ours = cli
+                    .prepared
+                    .answer(&argv, &work)
+                    .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+                assert!(
+                    ours.code == 1
+                        && ours.stdout == expected.as_bytes()
+                        && ours.stderr == b"vesper: 1 test(s) failed (0 file error(s))\n",
+                    "vesper {args:?} answered:\n{}\nexpected stdout:\n{expected}",
+                    show(&ours)
+                );
+            }
+        }
+        if only.is_none() || only.as_deref() == Some(ANVIL_PACKAGE_SELECTOR) {
+            // The Anvil package's own unit tests: its manifest depends on
+            // @vesper/sim-session, loaded from the repository.
+            let argv = ["vesper", "test", ANVIL_PACKAGE, "--no-cache"]
+                .map(String::from)
+                .to_vec();
+            let ours = cli
+                .prepared
+                .answer_with_budget(&argv, &repo, &[], ANVIL_PACKAGE_FUEL)
+                .unwrap_or_else(|e| panic!("vesper test {ANVIL_PACKAGE} trapped: {e}"));
+            let text = String::from_utf8_lossy(&ours.stdout).to_string();
+            assert!(
+                ours.code == 0
+                    && ours.stderr.is_empty()
+                    && text.ends_with(ANVIL_PACKAGE_SUMMARY)
+                    && text.lines().all(|line| !line.contains(" FAIL ")),
+                "vesper test {ANVIL_PACKAGE} answered:\n{}",
+                show(&ours)
+            );
+        }
         if only.is_none() || only.as_deref() == Some("property") {
             let prop_source = r#"
 test {
@@ -763,8 +887,8 @@ test {
     });
 }
 
-/// Records the Rust compiler's answers to every case (answered or declined
-/// by the Rust-free `vesper`): `VESPER_GOLDEN_RECORD=<its vesper>` and
+/// Records the reference compiler's answers to every case (answered or declined
+/// by `vesper`): `VESPER_GOLDEN_RECORD=<its vesper>` and
 /// `VESPER_GOLDEN_PROVENANCE`. Runs the cases a second time in another
 /// scratch directory and requires the same answers, so no recorded answer
 /// holds a path or a time. Does nothing without the variable.

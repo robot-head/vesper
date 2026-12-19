@@ -206,6 +206,10 @@ pub struct Generic {
     pub name: String,
     pub bound: Mode,
     pub row: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effects: Option<Effects>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_type: Option<Type>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FieldTemperature {
@@ -285,9 +289,21 @@ pub struct EffectDecl {
     pub span: Span,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ConstantDecl {
+    pub name: String,
+    pub ty: Type,
+    pub value: Expr,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub public: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exported: bool,
+    pub span: Span,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum Item {
     Adt(Adt),
     Function(Box<Function>),
+    Constant(Box<ConstantDecl>),
     Effect(EffectDecl),
     Impl {
         ty: Type,
@@ -557,6 +573,15 @@ pub const QUOTIENT_TYPE: &str = "$quotient";
 pub const EXACT_EFFECT_GRADE: &str = "$effect_grade_exact";
 pub const BOUNDED_EFFECT_GRADE: &str = "$effect_grade_bounded";
 pub const EQUALITY_EFFECT_GRADE: &str = "$effect_grade_equality";
+
+/// Reserved effect-instance marker carrying an additional lexical effect-row
+/// variable in its `label` inside a multi-row union (`eff [r1 | r2]`, §7.2).
+pub const ROW_VAR_EFFECT: &str = "$row";
+/// Reserved type-argument marker carrying an associated-type equality
+/// constraint (`Source[r1, Item = T]`, §7.2) as `Named(ASSOC_EQ_TYPE, [Named(Assoc, []), Ty])`.
+pub const ASSOC_EQ_TYPE: &str = "$assoc_eq";
+/// Built-in zero-sized `copy` phantom model brand constructor `Canonical[Trait, SelfTy]` (§7.3).
+pub const CANONICAL_TYPE: &str = "Canonical";
 
 pub fn is_effect_grade(name: &str) -> bool {
     matches!(
@@ -1054,7 +1079,13 @@ pub enum PatternKind {
     Range {
         first: Box<Pattern>,
         last: Box<Pattern>,
+        #[serde(default = "default_range_pattern_inclusive")]
+        inclusive: bool,
     },
+}
+
+fn default_range_pattern_inclusive() -> bool {
+    true
 }
 
 pub fn pattern_names(p: &Pattern) -> BTreeSet<String> {

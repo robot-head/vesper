@@ -1,32 +1,58 @@
-// The export interface planner (src/native_export.rs `plan_with`): which
+// The export interface planner (`plan_with`): which
 // public functions a library exports, the ABI type of every parameter and
 // result, the declarations of the types they reach, and the refusals.
 //
 // The checker's answers about each type (its class, mode, layout and
-// declaration) come with the input (tests/self_host_codegen_export/
-// plan_words.rs, which documents the words); every decision here is the
-// Rust planner's, in its order, so the refusals come out alike.
+// declaration) come with the input. The planner makes its decisions in
+// a fixed order, so the refusals always come out in the same
+// order.
 //
 // `plan_words` is the entry: the answer is a status word, then the
 // interface or the refusals (`write_plan`).
 
-use @vesper/check-data::util::{inc, n32, u32_at, u64_at, u8_at, w};
+use @vesper-std/bytes::ascii::{
+    COLON,
+    DIGIT_NINE,
+    DIGIT_ZERO,
+    DOT,
+    LOWER_A,
+    LOWER_Z,
+    SPACE,
+    UNDERSCORE,
+};
 use @vesper/check-data::input::Reader;
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::types::{TyMode, TyPass};
-use @vesper-std/bytes::ascii::{
-    COLON, DIGIT_NINE, DIGIT_ZERO, DOT, LOWER_A, LOWER_Z, SPACE, UNDERSCORE
-};
+use @vesper/check-data::util::{inc, n32, u32_at, w};
 use self::iface::{
-    ABI_V1_TAG, ABI_V2_TAG, ABI_V3, ABI_V3_TAG, ABI_V4, ABI_V4_TAG, K_BOX, K_CALLBACK, K_EXTERN,
-    K_NAMED, K_OBJECT, K_SCALAR, K_SEQ, K_SLICE, K_STR, K_TUPLE, M_CONVERTED, M_NONE, M_REPR_C,
-    RESULT_ARGS, atomic_rust_type, wide_scalar
+    ABI_V1_TAG,
+    ABI_V2_TAG,
+    ABI_V3,
+    ABI_V3_TAG,
+    ABI_V4,
+    ABI_V4_TAG,
+    K_BOX,
+    K_CALLBACK,
+    K_EXTERN,
+    K_NAMED,
+    K_OBJECT,
+    K_SCALAR,
+    K_SEQ,
+    K_SLICE,
+    K_STR,
+    K_TUPLE,
+    M_CONVERTED,
+    M_NONE,
+    M_REPR_C,
+    RESULT_ARGS,
+    atomic_rust_type,
+    wide_scalar,
 };
 use self::text::{WORD_BYTES, WORD_ROUND_UP};
 
 const WORD_BYTES_SHIFT: u32 = 3;
 
-// Type classes (plan_words.rs `C_*`).
+// Type classes (`C_*`).
 const C_OTHER: u8 = 0;
 const C_TUPLE: u8 = 1;
 const C_SCALAR: u8 = 2;
@@ -44,9 +70,10 @@ const C_CALLBACK: u8 = 11;
 const POS_RESULT: u8 = 3;
 const POS_ERROR: u8 = 4;
 
-// `ExportError` kinds (plan_words.rs `Dec::error`).
+// `ExportError` kinds.
 const E_LIBRARY_NAME: u8 = 0;
 const E_NO_EXPORTS: u8 = 1;
+pub const PLAN_CONSTANTS_TAG: u64 = 18446744073709551613;
 const E_GENERIC: u8 = 2;
 const E_EFFECT: u8 = 3;
 const E_TYPE: u8 = 4;
@@ -241,6 +268,20 @@ copy struct Refusal {
     c: u32,
 }
 
+copy struct ConstIn {
+    name: u32,
+    ty: u32,
+}
+
+copy struct ConstOut {
+    name: u32,
+    symbol: u32,
+    ty: u32,
+    words: u64,
+    pointer: bool,
+    in_place: bool,
+}
+
 struct Planner {
     names: Names,
     library: u32,
@@ -256,6 +297,7 @@ struct Planner {
     lvars: ChunkSeq[LVar],
     lfields: ChunkSeq[LField],
     fns: ChunkSeq[FnIn],
+    const_ins: ChunkSeq[ConstIn],
     effs: ChunkSeq[EffIn],
     eff_args: ChunkSeq[u32],
     params_in: ChunkSeq[ParamIn],
@@ -268,6 +310,7 @@ struct Planner {
     dvars: ChunkSeq[DVar],
     dfields: ChunkSeq[DField],
     outs: ChunkSeq[FnOut],
+    const_outs: ChunkSeq[ConstOut],
     pouts: ChunkSeq[POut],
     errs: ChunkSeq[u32],
     fn_libs: ChunkSeq[u32],
@@ -310,7 +353,7 @@ fn tnode_none() -> TNode {
         aggregate: false,
         lkind: 0,
         la: 0,
-        ln: 0
+        ln: 0,
     }
 }
 
@@ -330,7 +373,7 @@ fn decl_none() -> Decl {
         mirror: 0,
         reason: 0,
         va: 0,
-        vn: 0
+        vn: 0,
     }
 }
 
@@ -342,11 +385,8 @@ fn flag(x: u64) -> bool {
 fn read_str(inout r: Reader, in b: Slice[u8], inout names: Names) -> u32 {
     let len = r.word(in b);
     let start = r.pos;
-    let s = names.intern(in b[start..wrapping_add(start, len)]);
-    r.pos = wrapping_add(
-        start,
-        wrapping_mul(wrapping_add(len, WORD_ROUND_UP) / WORD_BYTES, WORD_BYTES)
-    );
+    let s = names.intern(in b[start..(start +% len)]);
+    r.pos = start +% (((len +% WORD_ROUND_UP) / WORD_BYTES) *% WORD_BYTES);
     s
 }
 
@@ -355,7 +395,7 @@ fn read_opt(inout r: Reader, in b: Slice[u8], inout names: Names) -> u32 {
         0
     } else {
         let s = read_str(inout r, in b, inout names);
-        wrapping_add(s, 1)
+        (s +% 1)
     }
 }
 
@@ -387,8 +427,8 @@ fn put_u64(inout o: ChunkSeq[u8], v: u64) {
     if q != 0 {
         put_u64(inout o, q);
     }
-    let rem = wrapping_sub(v, wrapping_mul(q, 10));
-    o.push(wrapping_u8(wrapping_add(rem, widen_u64(DIGIT_ZERO))));
+    let rem = v -% (q *% 10);
+    o.push(wrapping_u8(rem +% widen_u64(DIGIT_ZERO)));
 }
 
 pub fn read_planner(in b: Slice[u8]) -> Planner {
@@ -411,7 +451,7 @@ pub fn read_planner(in b: Slice[u8]) -> Planner {
             vsys_syms.push(s);
         }
         let rust_path = read_opt(inout r, in b, inout names);
-        vsys.push(VsysIn { library: lib, handler: handler, sa: sa, sn: sn, rust_path: rust_path });
+        vsys.push(VsysIn { library: lib, handler, sa, sn, rust_path });
     }
     let mut insts = ChunkSeq::new[InstIn]();
     let ni = r.word(in b);
@@ -419,7 +459,7 @@ pub fn read_planner(in b: Slice[u8]) -> Planner {
         let function = read_str(inout r, in b, inout names);
         let alias = read_str(inout r, in b, inout names);
         let spelling = read_str(inout r, in b, inout names);
-        insts.push(InstIn { function: function, alias: alias, spelling: spelling });
+        insts.push(InstIn { function, alias, spelling });
     }
     let mut nodes = ChunkSeq::new[TNode]();
     let mut tkids = ChunkSeq::new[u32]();
@@ -473,7 +513,7 @@ pub fn read_planner(in b: Slice[u8]) -> Planner {
                     let off = r.word(in b);
                     lfields.push(LField { name: fname, ty: fty, offset: off });
                 }
-                lvars.push(LVar { name: vname, fa: fa, fc: fc });
+                lvars.push(LVar { name: vname, fa, fc });
             }
         } else {
             t.lreason = read_str(inout r, in b, inout names);
@@ -495,7 +535,7 @@ pub fn read_planner(in b: Slice[u8]) -> Planner {
         if r.word(in b) != 0 {
             dyn_param = read_str(inout r, in b, inout names);
             let tr = read_str(inout r, in b, inout names);
-            dyn_trait = wrapping_add(tr, 1);
+            dyn_trait = tr +% 1;
         }
         let tail = read_opt(inout r, in b, inout names);
         let ea = effs.len();
@@ -508,7 +548,7 @@ pub fn read_planner(in b: Slice[u8]) -> Planner {
             for k in 0..n {
                 eff_args.push(n32(r.word(in b)));
             }
-            effs.push(EffIn { name: ename, labeled: labeled, a: a, n: n });
+            effs.push(EffIn { name: ename, labeled, a, n });
         }
         let caller_slot = flag(r.word(in b));
         let pa = params_in.len();
@@ -517,24 +557,36 @@ pub fn read_planner(in b: Slice[u8]) -> Planner {
             let pname = read_str(inout r, in b, inout names);
             let pass = wrapping_u8(r.word(in b));
             let pty = n32(r.word(in b));
-            params_in.push(ParamIn { name: pname, pass: pass, ty: pty });
+            params_in.push(ParamIn { name: pname, pass, ty: pty });
         }
         let result = n32(r.word(in b));
         fns.push(FnIn {
-            name: name,
-            generated: generated,
-            public: public,
-            generics: generics,
-            dyn_param: dyn_param,
-            dyn_trait: dyn_trait,
-            tail: tail,
-            ea: ea,
-            en: en,
-            caller_slot: caller_slot,
-            pa: pa,
-            pn: pn,
-            result: result
+            name,
+            generated,
+            public,
+            generics,
+            dyn_param,
+            dyn_trait,
+            tail,
+            ea,
+            en,
+            caller_slot,
+            pa,
+            pn,
+            result,
         });
+    }
+    let mut const_ins = ChunkSeq::new[ConstIn]();
+    if r.pos < b.len() {
+        let tag = r.word(in b);
+        if tag == PLAN_CONSTANTS_TAG {
+            let nconsts = r.word(in b);
+            for _ci in 0..nconsts {
+                let cname = read_str(inout r, in b, inout names);
+                let cty = n32(r.word(in b));
+                const_ins.push(ConstIn { name: cname, ty: cty });
+            }
+        }
     }
     let s_unit = intern_text(inout names, "Unit");
     let s_fail = intern_text(inout names, "Fail");
@@ -547,23 +599,24 @@ pub fn read_planner(in b: Slice[u8]) -> Planner {
     let s_runtime = intern_text(inout names, "RuntimeError");
     let s_atomic = intern_text(inout names, "Atomic");
     Planner {
-        names: names,
-        library: library,
-        prefix: prefix,
-        abi: abi,
-        option_mirrors: option_mirrors,
-        vsys: vsys,
-        vsys_syms: vsys_syms,
-        insts: insts,
-        nodes: nodes,
-        tkids: tkids,
-        adt_vars: adt_vars,
-        lvars: lvars,
-        lfields: lfields,
-        fns: fns,
-        effs: effs,
-        eff_args: eff_args,
-        params_in: params_in,
+        names,
+        library,
+        prefix,
+        abi,
+        option_mirrors,
+        vsys,
+        vsys_syms,
+        insts,
+        nodes,
+        tkids,
+        adt_vars,
+        lvars,
+        lfields,
+        fns,
+        const_ins,
+        effs,
+        eff_args,
+        params_in,
         anodes: ChunkSeq::new[ANode](),
         akids: ChunkSeq::new[u32](),
         decls: ChunkSeq::new[Decl](),
@@ -571,6 +624,7 @@ pub fn read_planner(in b: Slice[u8]) -> Planner {
         dvars: ChunkSeq::new[DVar](),
         dfields: ChunkSeq::new[DField](),
         outs: ChunkSeq::new[FnOut](),
+        const_outs: ChunkSeq::new[ConstOut](),
         pouts: ChunkSeq::new[POut](),
         errs: ChunkSeq::new[u32](),
         fn_libs: ChunkSeq::new[u32](),
@@ -578,16 +632,16 @@ pub fn read_planner(in b: Slice[u8]) -> Planner {
         pending: Refusal { kind: 0, a: 0, b: 0, c: 0 },
         v2: false,
         v4: abi == ABI_V4,
-        s_unit: s_unit,
-        s_fail: s_fail,
-        s_in: s_in,
-        s_inout: s_inout,
-        s_sink: s_sink,
-        s_option: s_option,
-        s_result: s_result,
-        s_arith: s_arith,
-        s_runtime: s_runtime,
-        s_atomic: s_atomic,
+        s_unit,
+        s_fail,
+        s_in,
+        s_inout,
+        s_sink,
+        s_option,
+        s_result,
+        s_arith,
+        s_runtime,
+        s_atomic,
     }
 }
 
@@ -600,7 +654,7 @@ impl Planner {
     }
 
     fn tkid(in self, n: TNode, i: u64) -> u32 {
-        u32_at(in self.tkids, wrapping_add(n.a, i))
+        u32_at(in self.tkids, n.a +% i)
     }
 
     fn anode(in self, a: u32) -> ANode {
@@ -611,7 +665,7 @@ impl Planner {
     }
 
     fn akid(in self, n: ANode, i: u64) -> u32 {
-        u32_at(in self.akids, wrapping_add(n.a, i))
+        u32_at(in self.akids, n.a +% i)
     }
 
     fn decl(in self, i: u64) -> Decl {
@@ -628,26 +682,41 @@ impl Planner {
 
     fn handle_type(in self, s: u32) -> bool {
         let d = self.decl_of(s);
-        d != 0 && self.decl(wrapping_sub(d, 1)).is_handle
+        d != 0 && self.decl(d -% 1).is_handle
     }
 
-    fn push_anode(inout self, kind: u8, name: u32, owned: bool, in kids: ChunkSeq[u32]) -> u32 {
-        let a = self.akids.len();
-        for i in 0..kids.len() {
-            self.akids.push(u32_at(in kids, i));
-        }
+    fn push_anode(inout self.{anodes}, kind: u8, name: u32, owned: bool, a: u64, n: u64) -> u32 {
         let id = n32(self.anodes.len());
-        self.anodes.push(ANode { kind: kind, name: name, owned: owned, a: a, n: kids.len() });
+        self.anodes.push(ANode { kind, name, owned, a, n });
         id
     }
 
-    fn leaf(inout self, kind: u8, name: u32) -> u32 {
-        let none = ChunkSeq::new[u32]();
-        self.push_anode(kind, name, false, in none)
+    fn leaf(inout self.{anodes}, kind: u8, name: u32) -> u32 {
+        self.push_anode(kind, name, false, 0, 0)
     }
 
-    fn refuse3(inout self, kind: u8, a: u32, b: u32, c: u32) -> u32 {
-        self.pending = Refusal { kind: kind, a: a, b: b, c: c };
+    fn unary(inout self.{akids, anodes}, kind: u8, name: u32, child: u32) -> u32 {
+        let a = self.akids.len();
+        self.akids.push(child);
+        self.push_anode(kind, name, false, a, 1)
+    }
+
+    fn composite(inout self, function: u32, nd: TNode, kind: u8, name: u32) -> u32 {
+        // Reserve contiguous child slots before recursively lowering each child.
+        let a = self.akids.len();
+        self.akids.resize(a +% nd.n, 0);
+        for i in 0..nd.n {
+            let child = self.ty(function, self.tkid(nd, i));
+            if child == FAIL {
+                return FAIL;
+            }
+            let _ = self.akids.try_set(a +% i, child);
+        }
+        self.push_anode(kind, name, false, a, nd.n)
+    }
+
+    fn refuse3(inout self.{pending}, kind: u8, a: u32, b: u32, c: u32) -> u32 {
+        self.pending = Refusal { kind, a, b, c };
         FAIL
     }
 
@@ -659,7 +728,7 @@ impl Planner {
     }
 
     // Whether `a` is an exportable `Atomic[T]`: the handle of a one-element
-    // sequence (native_export.rs `is_atomic`).
+    // sequence.
     fn is_atomic(in self, a: u32) -> bool {
         let n = self.anode(a);
         if n.kind != K_NAMED || n.name != self.s_atomic || n.n != 1 {
@@ -734,7 +803,7 @@ impl Planner {
         }
         if n.kind == K_NAMED {
             let d = self.decl_of(n.name);
-            if d != 0 && self.decl(wrapping_sub(d, 1)).owns_sequence {
+            if d != 0 && self.decl(d -% 1).owns_sequence {
                 return true;
             }
         }
@@ -754,7 +823,7 @@ impl Planner {
             return false;
         }
         let d = self.decl_of(n.name);
-        d != 0 && self.decl(wrapping_sub(d, 1)).mirror == M_REPR_C
+        d != 0 && self.decl(d -% 1).mirror == M_REPR_C
     }
 
     fn lent(in self, a: u32, options: bool) -> bool {
@@ -814,7 +883,7 @@ impl Planner {
         if n.kind == K_BOX {
             return intern_text(
                 inout self.names,
-                "is a box; return a handle type that holds it instead"
+                "is a box; return a handle type that holds it instead",
             );
         }
         intern_text(inout self.names, "owns memory in a form no result can carry")
@@ -848,7 +917,7 @@ impl Planner {
         }
         intern_text(
             inout self.names,
-            "is a field form handles do not carry yet (use a sequence, a String, a box, a handle type or an Option of one)"
+            "is a field form handles do not carry yet (use a sequence, a String, a box, a handle type or an Option of one)",
         )
     }
 
@@ -859,7 +928,7 @@ impl Planner {
             return self.refuse(
                 function,
                 source,
-                "holds an opaque .vsys extern-type handle; Rust lends one only directly as an `in` parameter (export ABI v4)"
+                "holds an opaque .vsys extern-type handle; Rust lends one only directly as an `in` parameter (export ABI v4)",
             );
         }
         if n.kind == K_EXTERN {
@@ -869,7 +938,7 @@ impl Planner {
             return self.refuse(
                 function,
                 source,
-                "is an opaque .vsys extern-type handle; Rust lends one only to an `in` parameter (export ABI v4)"
+                "is an opaque .vsys extern-type handle; Rust lends one only to an `in` parameter (export ABI v4)",
             );
         }
         if !self.owning(a) {
@@ -905,13 +974,13 @@ impl Planner {
             return self.refuse(
                 function,
                 source,
-                "is a `Str` view, which crosses only as an `in` parameter"
+                "is a `Str` view, which crosses only as an `in` parameter",
             );
         }
         self.refuse(
             function,
             source,
-            "owns memory; only sequences, slices, strings and handle types cross as parameters"
+            "owns memory; only sequences, slices, strings and handle types cross as parameters",
         )
     }
 
@@ -926,40 +995,42 @@ impl Planner {
     }
 
     // Whether the declaration's variant names are the builtin order.
-    fn builtin_order(in self, nd: TNode, in order: ChunkSeq[u8]) -> bool {
+    fn builtin_order(in self, nd: TNode, in order: Str) -> bool {
         // `order`: the names joined with spaces.
-        let mut o = ChunkSeq::new[u8]();
+        let bytes = order.as_bytes();
+        let mut at: u64 = 0;
         for i in 0..nd.vn {
             if i > 0 {
-                o.push(SPACE);
+                if bytes.try_get(at) != Option::Some(SPACE) {
+                    return false;
+                }
+                at = inc(at);
             }
-            put_sym(inout o, in self.names, u32_at(in self.adt_vars, wrapping_add(nd.va, i)));
-        }
-        if o.len() != order.len() {
-            return false;
-        }
-        for i in 0..o.len() {
-            if u8_at(in o, i) != u8_at(in order, i) {
-                return false;
+            let s = u32_at(in self.adt_vars, nd.va +% i);
+            for j in 0..self.names.size(s) {
+                if bytes.try_get(at) != Option::Some(self.names.byte(s, j)) {
+                    return false;
+                }
+                at = inc(at);
             }
         }
-        true
+        at == bytes.len()
     }
 
     // The builtin variant order of `s` (`BUILTIN_TYPES`), or an empty text
     // when `s` is not a builtin.
-    fn builtin(in self, s: u32) -> ChunkSeq[u8] {
-        let mut o = ChunkSeq::new[u8]();
+    fn builtin(in self, s: u32) -> Str {
         if s == self.s_option {
-            put(inout o, "None Some");
+            "None Some"
         } else if s == self.s_result {
-            put(inout o, "Ok Err");
+            "Ok Err"
         } else if s == self.s_arith {
-            put(inout o, "ArithOverflow");
+            "ArithOverflow"
         } else if s == self.s_runtime {
-            put(inout o, "DivisionByZero IndexOutOfBounds");
+            "DivisionByZero IndexOutOfBounds"
+        } else {
+            ""
         }
-        o
     }
 
     // `Planner::ty`: the ABI type of input type `t`, or FAIL.
@@ -977,7 +1048,7 @@ impl Planner {
             return self.refuse(
                 function,
                 t,
-                "is an opaque .vsys extern-type handle; keep it inside the Vesper library (a handle crosses only to its own imports, or, with `// @export abi 4`, is lent `in` by Rust)"
+                "is an opaque .vsys extern-type handle; keep it inside the Vesper library (a handle crosses only to its own imports, or, with `// @export abi 4`, is lent `in` by Rust)",
             );
         }
         if c == C_WIDE || c == C_SCALAR {
@@ -988,15 +1059,7 @@ impl Planner {
                 let u = self.s_unit;
                 return self.leaf(K_SCALAR, u);
             }
-            let mut kids = ChunkSeq::new[u32]();
-            for i in 0..nd.n {
-                let k = self.ty(function, self.tkid(nd, i));
-                if k == FAIL {
-                    return FAIL;
-                }
-                kids.push(k);
-            }
-            return self.push_anode(K_TUPLE, 0, false, in kids);
+            return self.composite(function, nd, K_TUPLE, 0);
         }
         if c == C_SEQ || c == C_SLICE {
             let elem = self.tkid(nd, 0);
@@ -1016,20 +1079,17 @@ impl Planner {
                     return self.refuse(
                         function,
                         t,
-                        "has non-copy elements; only sequences and slices of copy elements cross the boundary (a handle type may hold a ChunkSeq of handles, boxes or strings)"
+                        "has non-copy elements; only sequences and slices of copy elements cross the boundary (a handle type may hold a ChunkSeq of handles, boxes or strings)",
                     );
                 }
             }
             self.v2 = true;
-            let mut kids = ChunkSeq::new[u32]();
-            kids.push(abi);
             let kind = if c == C_SEQ { K_SEQ } else { K_SLICE };
-            return self.push_anode(kind, 0, false, in kids);
+            return self.unary(kind, 0, abi);
         }
         if c == C_STRING || c == C_STR {
             self.v2 = true;
-            let none = ChunkSeq::new[u32]();
-            return self.push_anode(K_STR, 0, c == C_STRING, in none);
+            return self.push_anode(K_STR, 0, c == C_STRING, 0, 0);
         }
         if c == C_BOX {
             self.v2 = true;
@@ -1042,9 +1102,7 @@ impl Planner {
                     return FAIL;
                 }
             }
-            let mut kids = ChunkSeq::new[u32]();
-            kids.push(inner);
-            return self.push_anode(K_BOX, 0, false, in kids);
+            return self.unary(K_BOX, 0, inner);
         }
         if c == C_NAMED {
             return self.named(function, t);
@@ -1070,32 +1128,22 @@ impl Planner {
                 return self.refuse(
                     function,
                     t,
-                    "has a builtin variant order this ABI does not know"
+                    "has a builtin variant order this ABI does not know",
                 );
             }
-            let mut kids = ChunkSeq::new[u32]();
-            for i in 0..nd.n {
-                let k = self.ty(function, self.tkid(nd, i));
-                if k == FAIL {
-                    return FAIL;
-                }
-                kids.push(k);
-            }
-            return self.push_anode(K_NAMED, n, false, in kids);
+            return self.composite(function, nd, K_NAMED, n);
         }
         if n == self.s_atomic && nd.n == 1 {
             let cell = self.ty(function, self.tkid(nd, 0));
             if cell == FAIL {
                 return FAIL;
             }
-            let mut kids = ChunkSeq::new[u32]();
-            kids.push(cell);
-            let a = self.push_anode(K_NAMED, n, false, in kids);
+            let a = self.unary(K_NAMED, n, cell);
             if !self.is_atomic(a) {
                 return self.refuse(
                     function,
                     t,
-                    "has a cell kind this ABI cannot view as a Rust atomic (use bool or an integer up to 64 bits)"
+                    "has a cell kind this ABI cannot view as a Rust atomic (use bool or an integer up to 64 bits)",
                 );
             }
             self.v2 = true;
@@ -1105,7 +1153,7 @@ impl Planner {
             return self.refuse(
                 function,
                 t,
-                "is a generic user type; export a monomorphic type instead"
+                "is a generic user type; export a monomorphic type instead",
             );
         }
         if self.decl_of(n) == 0 {
@@ -1125,7 +1173,7 @@ impl Planner {
                 put(inout o, "_");
                 put_sym(inout o, in self.names, n);
                 put(inout o, "_drop");
-                drop = wrapping_add(intern_buf(inout self.names, in o), 1);
+                drop = intern_buf(inout self.names, in o) +% 1;
             }
             // Insert before recursing so a recursive type cannot loop.
             let di = self.decls.len();
@@ -1133,36 +1181,36 @@ impl Planner {
                 name: n,
                 is_enum: nd.is_enum,
                 words: wrapping_shr_u64(nd.size, WORD_BYTES_SHIFT),
-                is_handle: is_handle,
-                linear: linear,
-                drop: drop,
+                is_handle,
+                linear,
+                drop,
                 owns_sequence: false,
                 mirror: M_NONE,
                 reason: 0,
                 va: 0,
-                vn: 0
+                vn: 0,
             });
             if self.decl_by.len() <= w(n) {
-                self.decl_by.resize(wrapping_add(w(n), 1), 0);
+                self.decl_by.resize(w(n) +% 1, 0);
             }
             let ok = self.decl_by.try_set(w(n), n32(inc(di)));
             if nd.lkind == 0 {
                 return self.refuse(function, t, "has no word layout");
             }
-            // Every variant's fields first (they may declare more types),
-            // then the rows, contiguously.
-            let mut fnames = ChunkSeq::new[u32]();
-            let mut ftys = ChunkSeq::new[u32]();
-            let mut foffs = ChunkSeq::new[u64]();
-            let mut counts = ChunkSeq::new[u64]();
+            // Reserve variant and field rows before recursion can append more.
+            let va = self.dvars.len();
+            self.dvars.resize(va +% nd.ln, DVar { name: 0, fa: 0, fc: 0 });
             for v in 0..nd.ln {
-                let lv = match self.lvars.try_get(wrapping_add(nd.la, v)) {
+                let lv = match self.lvars.try_get(nd.la +% v) {
                     Option::Some(x) => x,
                     Option::None => LVar { name: 0, fa: 0, fc: 0 },
                 };
-                counts.push(lv.fc);
+                let vname = if nd.lkind == 1 { n } else { lv.name };
+                let fa = self.dfields.len();
+                self.dfields.resize(fa +% lv.fc, DField { name: 0, ty: 0, offset: 0 });
+                let _ = self.dvars.try_set(va +% v, DVar { name: vname, fa, fc: lv.fc });
                 for k in 0..lv.fc {
-                    let lf = match self.lfields.try_get(wrapping_add(lv.fa, k)) {
+                    let lf = match self.lfields.try_get(lv.fa +% k) {
                         Option::Some(x) => x,
                         Option::None => LField { name: 0, ty: 0, offset: 0 },
                     };
@@ -1175,7 +1223,7 @@ impl Planner {
                         if self.contains_extern(fty) {
                             reason = intern_text(
                                 inout self.names,
-                                "holds an opaque .vsys extern-type handle; Rust lends one only directly as an `in` parameter (export ABI v4)"
+                                "holds an opaque .vsys extern-type handle; Rust lends one only directly as an `in` parameter (export ABI v4)",
                             );
                         } else {
                             reason = self.field_shape(fty);
@@ -1189,32 +1237,15 @@ impl Planner {
                             return self.refuse3(E_TYPE, function, d, reason);
                         }
                     }
-                    fnames.push(lf.name);
-                    ftys.push(fty);
-                    foffs.push(wrapping_shr_u64(lf.offset, WORD_BYTES_SHIFT));
+                    let _ = self.dfields.try_set(
+                        fa +% k,
+                        DField {
+                            name: lf.name,
+                            ty: fty,
+                            offset: wrapping_shr_u64(lf.offset, WORD_BYTES_SHIFT),
+                        },
+                    );
                 }
-            }
-            let va = self.dvars.len();
-            let mut at: u64 = 0;
-            for v in 0..nd.ln {
-                let lv = match self.lvars.try_get(wrapping_add(nd.la, v)) {
-                    Option::Some(x) => x,
-                    Option::None => LVar { name: 0, fa: 0, fc: 0 },
-                };
-                // A struct has one variant named after the type.
-                let vname = if nd.lkind == 1 { n } else { lv.name };
-                let fa = self.dfields.len();
-                let fc = u64_at(in counts, v);
-                for k in 0..fc {
-                    let j = wrapping_add(at, k);
-                    self.dfields.push(DField {
-                        name: u32_at(in fnames, j),
-                        ty: u32_at(in ftys, j),
-                        offset: u64_at(in foffs, j)
-                    });
-                }
-                at = wrapping_add(at, fc);
-                self.dvars.push(DVar { name: vname, fa: fa, fc: fc });
             }
             let mut d = self.decl(di);
             d.va = va;
@@ -1226,7 +1257,7 @@ impl Planner {
 
     // Whether `s` starts with the `.vsys` effect prefix and the rest names
     // an imported library: that library's symbol, else 0.
-    fn foreign_library(inout self, s: u32) -> u32 {
+    fn foreign_library(inout self.{names, prefix, vsys}, s: u32) -> u32 {
         let p = self.prefix;
         let pn = self.names.size(p);
         let sn = self.names.size(s);
@@ -1259,7 +1290,7 @@ impl Planner {
     fn fail_words(inout self, f: FnIn) -> u64 {
         let mut payload: u64 = FAIL_MIN_PAYLOAD;
         for i in 0..f.en {
-            let e = match self.effs.try_get(wrapping_add(f.ea, i)) {
+            let e = match self.effs.try_get(f.ea +% i) {
                 Option::Some(e) => e,
                 Option::None => EffIn { name: 0, labeled: false, a: 0, n: 0 },
             };
@@ -1275,16 +1306,26 @@ impl Planner {
                 }
             }
         }
-        let bytes = wrapping_add(
-            FAIL_HEADER_BYTES,
-            wrapping_mul(wrapping_add(payload, WORD_ROUND_UP) / WORD_BYTES, WORD_BYTES)
-        );
+        let bytes = FAIL_HEADER_BYTES +% (((payload +% WORD_ROUND_UP) / WORD_BYTES) *% WORD_BYTES);
         bytes / WORD_BYTES
     }
 
     // `Planner::function`: the exported function of input function `fi`,
     // or FAIL.
     fn function(inout self, fi: u64) -> u32 {
+        let pa = self.pouts.len();
+        let ea = self.errs.len();
+        let la = self.fn_libs.len();
+        let id = self.append_function(fi, pa, ea, la);
+        if id == FAIL {
+            self.pouts.truncate(pa);
+            self.errs.truncate(ea);
+            self.fn_libs.truncate(la);
+        }
+        id
+    }
+
+    fn append_function(inout self, fi: u64, pa: u64, ea: u64, la: u64) -> u32 {
         let f = match self.fns.try_get(fi) {
             Option::Some(f) => f,
             Option::None => return FAIL,
@@ -1296,14 +1337,12 @@ impl Planner {
         if f.tail != 0 {
             let mut o = ChunkSeq::new[u8]();
             put(inout o, "row variable ");
-            put_sym(inout o, in self.names, wrapping_sub(f.tail, 1));
+            put_sym(inout o, in self.names, f.tail -% 1);
             let e = intern_buf(inout self.names, in o);
             return self.refuse3(E_EFFECT, function, e, 0);
         }
-        let mut errors = ChunkSeq::new[u32]();
-        let mut foreign = ChunkSeq::new[u32]();
         for i in 0..f.en {
-            let e = match self.effs.try_get(wrapping_add(f.ea, i)) {
+            let e = match self.effs.try_get(f.ea +% i) {
                 Option::Some(e) => e,
                 Option::None => return FAIL,
             };
@@ -1316,7 +1355,7 @@ impl Planner {
                 if self.position(function, arg, t, POS_ERROR) == FAIL {
                     return FAIL;
                 }
-                errors.push(t);
+                self.errs.push(t);
             } else {
                 let lib = if !e.labeled && e.n == 0 {
                     self.foreign_library(e.name)
@@ -1326,18 +1365,14 @@ impl Planner {
                 if lib == 0 {
                     return self.refuse3(E_EFFECT, function, e.name, 0);
                 }
-                foreign.push(lib);
+                self.fn_libs.push(lib);
             }
         }
         if f.caller_slot {
             return self.refuse(function, f.result, "is returned through a caller Box slot");
         }
-        let mut pnames = ChunkSeq::new[u32]();
-        let mut ptys = ChunkSeq::new[u32]();
-        let mut pptr = ChunkSeq::new[u8]();
-        let mut ppass = ChunkSeq::new[u8]();
         for i in 0..f.pn {
-            let p = match self.params_in.try_get(wrapping_add(f.pa, i)) {
+            let p = match self.params_in.try_get(f.pa +% i) {
                 Option::Some(p) => p,
                 Option::None => return FAIL,
             };
@@ -1356,16 +1391,13 @@ impl Planner {
                 return self.no_layout(function, p.ty);
             }
             let pointer = nd.aggregate || p.pass == TyPass::Inout || self.wide_by_pointer(t);
-            pnames.push(p.name);
-            ptys.push(t);
-            pptr.push(if pointer { 1 } else { 0 });
-            ppass.push(
-                if p.pass == TyPass::In {
-                    0
-                } else {
-                    wrapping_add(p.pass, 1)
-                }
-            );
+            self.pouts.push(POut {
+                name: p.name,
+                ty: t,
+                pointer,
+                raw: if p.pass == TyPass::In { 0 } else { p.pass +% 1 },
+                in_place: false,
+            });
         }
         let result = self.ty(function, f.result);
         if result == FAIL {
@@ -1380,14 +1412,14 @@ impl Planner {
             return self.no_layout(function, f.result);
         }
         let mut fail: u64 = 0;
-        if errors.len() > 0 {
+        if self.errs.len() > ea {
             let words = self.fail_words(f);
             if words == FAIL_WORDS {
                 return FAIL;
             }
-            fail = wrapping_add(words, 1);
+            fail = words +% 1;
         }
-        if foreign.len() > 0 {
+        if self.fn_libs.len() > la {
             self.v2 = true;
         }
         let mut o = ChunkSeq::new[u8]();
@@ -1396,45 +1428,70 @@ impl Planner {
         put(inout o, "_");
         put_sym(inout o, in self.names, function);
         let symbol = intern_buf(inout self.names, in o);
-        let pa = self.pouts.len();
-        for i in 0..pnames.len() {
-            self.pouts.push(POut {
-                name: u32_at(in pnames, i),
-                ty: u32_at(in ptys, i),
-                pointer: u8_at(in pptr, i) != 0,
-                raw: u8_at(in ppass, i),
-                in_place: false
-            });
-        }
-        let ea = self.errs.len();
-        for i in 0..errors.len() {
-            self.errs.push(u32_at(in errors, i));
-        }
-        let la = self.fn_libs.len();
-        for i in 0..foreign.len() {
-            self.fn_libs.push(u32_at(in foreign, i));
-        }
         let id = n32(self.outs.len());
         self.outs.push(FnOut {
             name: function,
-            symbol: symbol,
-            pa: pa,
-            pn: pnames.len(),
-            result: result,
+            symbol,
+            pa,
+            pn: f.pn,
+            result,
             result_words: rn.size / WORD_BYTES,
             result_pointer: rn.aggregate || wide_result,
-            ea: ea,
-            en: errors.len(),
-            fail: fail,
+            ea,
+            en: self.errs.len() -% ea,
+            fail,
             instance_of: 0,
-            la: la,
-            ln: foreign.len(),
-            result_in_place: false
+            la,
+            ln: self.fn_libs.len() -% la,
+            result_in_place: false,
         });
         id
     }
 
-    fn push_refusal(inout self) {
+    fn constant(inout self, ci: u64) -> u32 {
+        let c = match self.const_ins.try_get(ci) {
+            Option::Some(c) => c,
+            Option::None => return FAIL,
+        };
+        let result = self.ty(c.name, c.ty);
+        if result == FAIL {
+            return FAIL;
+        }
+        if self.position(c.name, c.ty, result, POS_RESULT) == FAIL {
+            return FAIL;
+        }
+        let wide_result = self.wide_by_pointer(result);
+        let rn = self.node(c.ty);
+        if !rn.lok {
+            return self.no_layout(c.name, c.ty);
+        }
+        let mut o = ChunkSeq::new[u8]();
+        put(inout o, "vesper_");
+        put_sym(inout o, in self.names, self.library);
+        put(inout o, "_");
+        put_sym(inout o, in self.names, c.name);
+        let symbol = intern_buf(inout self.names, in o);
+        let id = n32(self.const_outs.len());
+        self.const_outs.push(ConstOut {
+            name: c.name,
+            symbol,
+            ty: result,
+            words: rn.size / WORD_BYTES,
+            pointer: rn.aggregate || wide_result,
+            in_place: false,
+        });
+        id
+    }
+
+    fn const_out(in self, i: u64) -> ConstOut {
+        match self.const_outs.try_get(i) {
+            Option::Some(c) => c,
+            Option::None =>
+                ConstOut { name: 0, symbol: 0, ty: 0, words: 0, pointer: false, in_place: false },
+        }
+    }
+
+    fn push_refusal(inout self.{refusals, pending}) {
         let r = self.pending;
         self.refusals.push(r);
     }
@@ -1456,7 +1513,7 @@ impl Planner {
                 instance_of: 0,
                 la: 0,
                 ln: 0,
-                result_in_place: false
+                result_in_place: false,
             },
         }
     }
@@ -1510,12 +1567,12 @@ impl Planner {
                 }
                 let mut owns = false;
                 for v in 0..d.vn {
-                    let dv = match self.dvars.try_get(wrapping_add(d.va, v)) {
+                    let dv = match self.dvars.try_get(d.va +% v) {
                         Option::Some(x) => x,
                         Option::None => DVar { name: 0, fa: 0, fc: 0 },
                     };
                     for k in 0..dv.fc {
-                        let df = match self.dfields.try_get(wrapping_add(dv.fa, k)) {
+                        let df = match self.dfields.try_get(dv.fa +% k) {
                             Option::Some(x) => x,
                             Option::None => DField { name: 0, ty: 0, offset: 0 },
                         };
@@ -1548,7 +1605,7 @@ impl Planner {
                 d.mirror = M_CONVERTED;
                 d.reason = intern_text(
                     inout self.names,
-                    "an enum's payload words have no fixed Rust layout (tag and payload validity), so it is converted as in v2"
+                    "an enum's payload words have no fixed Rust layout (tag and payload validity), so it is converted as in v2",
                 );
             } else {
                 let first = match self.dvars.try_get(d.va) {
@@ -1559,7 +1616,7 @@ impl Planner {
                     d.mirror = M_CONVERTED;
                     d.reason = intern_text(
                         inout self.names,
-                        "a struct without fields is one ignored word"
+                        "a struct without fields is one ignored word",
                     );
                 } else {
                     d.mirror = M_REPR_C;
@@ -1594,7 +1651,7 @@ fn valid_library_name(in names: Names, s: u32) -> bool {
 fn has_path(in names: Names, s: u32) -> bool {
     let n = names.size(s);
     for i in 1..n {
-        if names.byte(s, wrapping_sub(i, 1)) == COLON && names.byte(s, i) == COLON {
+        if names.byte(s, i -% 1) == COLON && names.byte(s, i) == COLON {
             return true;
         }
     }
@@ -1610,7 +1667,6 @@ pub fn plan(inout p: Planner) {
         p.push_refusal();
         return;
     }
-    let mut order = ChunkSeq::new[u32]();
     for fi in 0..p.fns.len() {
         let f = match p.fns.try_get(fi) {
             Option::Some(f) => f,
@@ -1633,7 +1689,7 @@ pub fn plan(inout p: Planner) {
         if f.dyn_trait != 0 {
             let mut o = ChunkSeq::new[u8]();
             put(inout o, "dyn ");
-            put_sym(inout o, in p.names, wrapping_sub(f.dyn_trait, 1));
+            put_sym(inout o, in p.names, f.dyn_trait -% 1);
             let ty = intern_buf(inout p.names, in o);
             let mut r = ChunkSeq::new[u8]();
             put(inout r, "parameter '");
@@ -1647,8 +1703,6 @@ pub fn plan(inout p: Planner) {
         let id = p.function(fi);
         if id == FAIL {
             p.push_refusal();
-        } else {
-            order.push(id);
         }
     }
     // Instances compile as generated monomorphic wrappers.
@@ -1657,13 +1711,19 @@ pub fn plan(inout p: Planner) {
         for i in 0..p.insts.len() {
             let ins = p.inst(i);
             if ins.alias == f.name {
-                f.instance_of = wrapping_add(ins.spelling, 1);
+                f.instance_of = ins.spelling +% 1;
                 let ok = p.outs.try_set(k, f);
                 break;
             }
         }
     }
-    if p.outs.len() == 0 && p.refusals.len() == 0 {
+    for ci in 0..p.const_ins.len() {
+        let id = p.constant(ci);
+        if id == FAIL {
+            p.push_refusal();
+        }
+    }
+    if p.outs.is_empty() && p.const_outs.is_empty() && p.refusals.is_empty() {
         let x = p.refuse3(E_NO_EXPORTS, 0, 0, 0);
         p.push_refusal();
     }
@@ -1672,7 +1732,7 @@ pub fn plan(inout p: Planner) {
         for j in 0..k {
             if p.r#out(j).symbol == f.symbol {
                 let instance = if f.instance_of != 0 {
-                    wrapping_sub(f.instance_of, 1)
+                    f.instance_of -% 1
                 } else {
                     f.name
                 };
@@ -1687,10 +1747,37 @@ pub fn plan(inout p: Planner) {
             }
         }
     }
+    for k in 0..p.const_outs.len() {
+        let c = p.const_out(k);
+        let mut dup = false;
+        for j in 0..p.outs.len() {
+            if p.r#out(j).symbol == c.symbol {
+                dup = true;
+                break;
+            }
+        }
+        if !dup {
+            for j in 0..k {
+                if p.const_out(j).symbol == c.symbol {
+                    dup = true;
+                    break;
+                }
+            }
+        }
+        if dup {
+            let mut o = ChunkSeq::new[u8]();
+            put(inout o, "symbol ");
+            put_sym(inout o, in p.names, c.symbol);
+            put(inout o, " is exported twice");
+            let reason = intern_buf(inout p.names, in o);
+            let x = p.refuse3(E_INSTANCE, c.name, reason, 0);
+            p.push_refusal();
+        }
+    }
     if p.refusals.len() > 0 {
         return;
     }
-    // Sort by name (insertion sort of the rows; names are distinct).
+    // Sort functions by name (insertion sort of the rows; names are distinct).
     let n = p.outs.len();
     for i in 1..n {
         let x = p.r#out(i);
@@ -1699,28 +1786,45 @@ pub fn plan(inout p: Planner) {
             if j == 0 {
                 break;
             }
-            let prev = p.r#out(wrapping_sub(j, 1));
+            let prev = p.r#out(j -% 1);
             if p.cmp(prev.name, x.name) <= 0 {
                 break;
             }
             let ok = p.outs.try_set(j, prev);
-            j = wrapping_sub(j, 1);
+            j = j -% 1;
         }
         let ok2 = p.outs.try_set(j, x);
+    }
+    let nc = p.const_outs.len();
+    for i in 1..nc {
+        let x = p.const_out(i);
+        let mut j = i;
+        loop {
+            if j == 0 {
+                break;
+            }
+            let prev = p.const_out(j -% 1);
+            if p.cmp(prev.name, x.name) <= 0 {
+                break;
+            }
+            let ok = p.const_outs.try_set(j, prev);
+            j = j -% 1;
+        }
+        let ok2 = p.const_outs.try_set(j, x);
     }
     p.mark_owned_sequences();
     for k in 0..n {
         let f = p.r#out(k);
         for i in 0..f.pn {
-            let q = p.pout(wrapping_add(f.pa, i));
-            if q.raw == wrapping_add(TyPass::Sink, 1) {
+            let q = p.pout(f.pa +% i);
+            if q.raw == (TyPass::Sink +% 1) {
                 let a = p.anode(q.ty);
                 if a.kind == K_NAMED {
                     let d = p.decl_of(a.name);
-                    if d != 0 && p.decl(wrapping_sub(d, 1)).owns_sequence {
+                    if d != 0 && p.decl(d -% 1).owns_sequence {
                         let reason = intern_text(
                             inout p.names,
-                            "is a handle that owns a sequence, taken by value; native code does not free the sequences inside a dropped handle yet, so take it `inout`"
+                            "is a handle that owns a sequence, taken by value; native code does not free the sequences inside a dropped handle yet, so take it `inout`",
                         );
                         let x = p.refuse3(E_TYPE, f.name, a.name, reason);
                         p.push_refusal();
@@ -1741,11 +1845,11 @@ pub fn plan(inout p: Planner) {
         for k in 0..n {
             let mut f = p.r#out(k);
             for i in 0..f.pn {
-                let at = wrapping_add(f.pa, i);
+                let at = f.pa +% i;
                 let mut q = p.pout(at);
                 let a = p.anode(q.ty);
-                let is_in = q.raw == 0 || q.raw == wrapping_add(TyPass::In, 1);
-                let is_inout = q.raw == wrapping_add(TyPass::Inout, 1);
+                let is_in = q.raw == 0 || q.raw == (TyPass::In +% 1);
+                let is_inout = q.raw == (TyPass::Inout +% 1);
                 if a.kind == K_SLICE {
                     q.in_place = p.mirrored(p.akid(a, 0));
                 } else if a.kind == K_NAMED && is_in && p.handle_type(a.name) {
@@ -1766,15 +1870,34 @@ pub fn plan(inout p: Planner) {
         for i in 0..p.pouts.len() {
             let mut q = p.pout(i);
             if q.raw == 0 {
-                q.raw = wrapping_add(TyPass::In, 1);
+                q.raw = TyPass::In +% 1;
                 let ok = p.pouts.try_set(i, q);
             }
         }
     }
     p.v2 = v2;
+    // Sort the completed rows in place, updating the symbol index only
+    // once all layout and mirror decisions have been made.
+    for i in 0..p.decls.len() {
+        let row = p.decl(i);
+        let mut j = i;
+        while j > 0 {
+            let prev = p.decl(j -% 1);
+            if p.cmp(prev.name, row.name) <= 0 {
+                break;
+            }
+            let _ = p.decls.try_set(j, prev);
+            j = j -% 1;
+        }
+        let _ = p.decls.try_set(j, row);
+    }
+    for i in 0..p.decls.len() {
+        let symbol = p.decl(i).name;
+        let _ = p.decl_by.try_set(w(symbol), n32(inc(i)));
+    }
 }
 
-// The answer's words (plan_words.rs `decode_plan`).
+// The answer's words.
 fn put_word(inout r#out: ChunkSeq[u64], x: u64) {
     r#out.push(x);
 }
@@ -1785,8 +1908,8 @@ fn put_str(inout r#out: ChunkSeq[u64], in names: Names, s: u32) {
     let mut x: u64 = 0;
     let mut k: u32 = 0;
     for i in 0..n {
-        x = x | wrapping_shl_u64(widen_u64(names.byte(s, i)), wrapping_mul(k, BYTE_BITS));
-        k = wrapping_add(k, 1);
+        x = x | wrapping_shl_u64(widen_u64(names.byte(s, i)), k *% BYTE_BITS);
+        k = k +% 1;
         if k == PACK_BYTES {
             r#out.push(x);
             x = 0;
@@ -1803,7 +1926,7 @@ fn put_opt(inout r#out: ChunkSeq[u64], in names: Names, s1: u32) {
         r#out.push(0);
     } else {
         r#out.push(1);
-        put_str(inout r#out, in names, wrapping_sub(s1, 1));
+        put_str(inout r#out, in names, s1 -% 1);
     }
 }
 
@@ -1834,14 +1957,13 @@ fn put_type(inout r#out: ChunkSeq[u64], in p: Planner, a: u32) {
 }
 
 fn put_abi(inout r#out: ChunkSeq[u64], in s: Str) {
-    let mut o = ChunkSeq::new[u8]();
-    put(inout o, s);
+    let o = s.as_bytes();
     r#out.push(o.len());
     let mut x: u64 = 0;
     let mut k: u32 = 0;
     for i in 0..o.len() {
-        x = x | wrapping_shl_u64(widen_u64(u8_at(in o, i)), wrapping_mul(k, BYTE_BITS));
-        k = wrapping_add(k, 1);
+        x = x | wrapping_shl_u64(widen_u64(o.try_get(i).unwrap_or(0)), k *% BYTE_BITS);
+        k = k +% 1;
         if k == PACK_BYTES {
             r#out.push(x);
             x = 0;
@@ -1853,32 +1975,36 @@ fn put_abi(inout r#out: ChunkSeq[u64], in s: Str) {
     }
 }
 
-fn put_buf(inout r#out: ChunkSeq[u64], in o: ChunkSeq[u8]) {
-    r#out.push(o.len());
-    let mut x: u64 = 0;
-    let mut k: u32 = 0;
-    for i in 0..o.len() {
-        x = x | wrapping_shl_u64(widen_u64(u8_at(in o, i)), wrapping_mul(k, BYTE_BITS));
-        k = wrapping_add(k, 1);
-        if k == PACK_BYTES {
-            r#out.push(x);
-            x = 0;
-            k = 0;
-        }
-    }
-    if k != 0 {
-        r#out.push(x);
-    }
-}
-
-// `vesper_<library>_<what>`.
+// `vesper_<library>_<what>`, packed directly into the answer.
 fn runtime_name(inout r#out: ChunkSeq[u64], in p: Planner, in what: Str) {
-    let mut o = ChunkSeq::new[u8]();
-    put(inout o, "vesper_");
-    put_sym(inout o, in p.names, p.library);
-    put(inout o, "_");
-    put(inout o, what);
-    put_buf(inout r#out, in o);
+    let prefix = "vesper_".as_bytes();
+    let suffix = what.as_bytes();
+    let separator = prefix.len() +% p.names.size(p.library);
+    let length = inc(separator) +% suffix.len();
+    r#out.push(length);
+    let mut x: u64 = 0;
+    let mut k: u32 = 0;
+    for i in 0..length {
+        let byte = if i < prefix.len() {
+            prefix.try_get(i).unwrap_or(0)
+        } else if i < separator {
+            p.names.byte(p.library, i -% prefix.len())
+        } else if i == separator {
+            UNDERSCORE
+        } else {
+            suffix.try_get(i -% inc(separator)).unwrap_or(0)
+        };
+        x = x | wrapping_shl_u64(widen_u64(byte), k *% BYTE_BITS);
+        k = k +% 1;
+        if k == PACK_BYTES {
+            r#out.push(x);
+            x = 0;
+            k = 0;
+        }
+    }
+    if k != 0 {
+        r#out.push(x);
+    }
 }
 
 pub fn write_plan(in p: Planner) -> ChunkSeq[u64] {
@@ -1933,27 +2059,9 @@ pub fn write_plan(in p: Planner) -> ChunkSeq[u64] {
     }
     // Declarations in name order.
     let nd = p.decls.len();
-    let mut order = ChunkSeq::with_capacity[u64](nd);
-    for i in 0..nd {
-        let name = p.decl(i).name;
-        let mut j = order.len();
-        order.push(i);
-        loop {
-            if j == 0 {
-                break;
-            }
-            let prev = u64_at(in order, wrapping_sub(j, 1));
-            if p.cmp(p.decl(prev).name, name) <= 0 {
-                break;
-            }
-            let ok = order.try_set(j, prev);
-            j = wrapping_sub(j, 1);
-        }
-        let ok2 = order.try_set(j, i);
-    }
     r#out.push(nd);
     for k in 0..nd {
-        let d = p.decl(u64_at(in order, k));
+        let d = p.decl(k);
         put_str(inout r#out, in p.names, d.name);
         put_flag(inout r#out, d.is_enum);
         r#out.push(d.words);
@@ -1967,14 +2075,14 @@ pub fn write_plan(in p: Planner) -> ChunkSeq[u64] {
         }
         r#out.push(d.vn);
         for v in 0..d.vn {
-            let dv = match p.dvars.try_get(wrapping_add(d.va, v)) {
+            let dv = match p.dvars.try_get(d.va +% v) {
                 Option::Some(x) => x,
                 Option::None => DVar { name: 0, fa: 0, fc: 0 },
             };
             put_str(inout r#out, in p.names, dv.name);
             r#out.push(dv.fc);
             for f in 0..dv.fc {
-                let df = match p.dfields.try_get(wrapping_add(dv.fa, f)) {
+                let df = match p.dfields.try_get(dv.fa +% f) {
                     Option::Some(x) => x,
                     Option::None => DField { name: 0, ty: 0, offset: 0 },
                 };
@@ -1991,7 +2099,7 @@ pub fn write_plan(in p: Planner) -> ChunkSeq[u64] {
         put_str(inout r#out, in p.names, f.symbol);
         r#out.push(f.pn);
         for i in 0..f.pn {
-            let q = p.pout(wrapping_add(f.pa, i));
+            let q = p.pout(f.pa +% i);
             put_str(inout r#out, in p.names, q.name);
             put_type(inout r#out, in p, q.ty);
             put_flag(inout r#out, q.pointer);
@@ -1999,9 +2107,9 @@ pub fn write_plan(in p: Planner) -> ChunkSeq[u64] {
                 r#out.push(0);
             } else {
                 r#out.push(1);
-                if q.raw == wrapping_add(TyPass::In, 1) {
+                if q.raw == (TyPass::In +% 1) {
                     put_abi(inout r#out, "in");
-                } else if q.raw == wrapping_add(TyPass::Inout, 1) {
+                } else if q.raw == (TyPass::Inout +% 1) {
                     put_abi(inout r#out, "inout");
                 } else {
                     put_abi(inout r#out, "sink");
@@ -2014,13 +2122,13 @@ pub fn write_plan(in p: Planner) -> ChunkSeq[u64] {
         put_flag(inout r#out, f.result_pointer);
         r#out.push(f.en);
         for i in 0..f.en {
-            put_type(inout r#out, in p, u32_at(in p.errs, wrapping_add(f.ea, i)));
+            put_type(inout r#out, in p, u32_at(in p.errs, f.ea +% i));
         }
         r#out.push(f.fail);
         put_opt(inout r#out, in p.names, f.instance_of);
         r#out.push(f.ln);
         for i in 0..f.ln {
-            put_str(inout r#out, in p.names, u32_at(in p.fn_libs, wrapping_add(f.la, i)));
+            put_str(inout r#out, in p.names, u32_at(in p.fn_libs, f.la +% i));
         }
         put_flag(inout r#out, f.result_in_place);
     }
@@ -2034,9 +2142,22 @@ pub fn write_plan(in p: Planner) -> ChunkSeq[u64] {
         put_str(inout r#out, in p.names, v.handler);
         r#out.push(v.sn);
         for j in 0..v.sn {
-            put_str(inout r#out, in p.names, u32_at(in p.vsys_syms, wrapping_add(v.sa, j)));
+            put_str(inout r#out, in p.names, u32_at(in p.vsys_syms, v.sa +% j));
         }
         put_opt(inout r#out, in p.names, v.rust_path);
+    }
+    if p.const_outs.len() > 0 {
+        r#out.push(PLAN_CONSTANTS_TAG);
+        r#out.push(p.const_outs.len());
+        for k in 0..p.const_outs.len() {
+            let c = p.const_out(k);
+            put_str(inout r#out, in p.names, c.name);
+            put_str(inout r#out, in p.names, c.symbol);
+            put_type(inout r#out, in p, c.ty);
+            r#out.push(c.words);
+            put_flag(inout r#out, c.pointer);
+            put_flag(inout r#out, c.in_place);
+        }
     }
     r#out
 }
@@ -2047,7 +2168,7 @@ pub fn plan_words(in input: Str) -> ChunkSeq[u64] {
     plan_bytes(in b)
 }
 
-// `plan_words` over the input's bytes (the hybrid's `plan` hook).
+// `plan_words` over the input's bytes.
 pub fn plan_bytes(in input: Slice[u8]) -> ChunkSeq[u64] {
     let mut p = read_planner(in input);
     plan(inout p);

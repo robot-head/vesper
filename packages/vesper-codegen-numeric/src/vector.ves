@@ -1,34 +1,129 @@
-use @vesper/cranelift-native::codes::{Bin, BinImm, Cv, FloatCc, IntCc, MemFlag, TyCode, Un};
 use @vesper/cranelift-native::api::{
-    Block, Ty, Value, batch_binary, batch_binary_imm, batch_convert, batch_icmp, batch_icmp_imm,
-    batch_iconst, batch_ref, batch_select, batch_store, batch_uload8, batch_value,
-    append_block_param, block_param, invalid, is_invalid, create_block, create_stack_slot, emit,
-    ins_binary, ins_binary_imm, ins_bitselect, ins_brif0, ins_convert, ins_extractlane, ins_fcmp,
-    ins_fma, ins_icmp, ins_icmp_imm, ins_brif, ins_iadd, ins_iadd_imm, ins_iconst, ins_imul_imm,
-    ins_insertlane, ins_jump, ins_jump0, ins_load, ins_select, ins_shuffle, ins_stack_addr,
-    ins_store, ins_unary, ins_vconst, module_pointer_type, switch_to_block, value_of_word, Module,
-    Builder
+    Block,
+    Builder,
+    Module,
+    Ty,
+    Value,
+    append_block_param,
+    batch_binary,
+    batch_binary_imm,
+    batch_convert,
+    batch_icmp,
+    batch_icmp_imm,
+    batch_iconst,
+    batch_ref,
+    batch_select,
+    batch_store,
+    batch_uload8,
+    batch_value,
+    block_param,
+    create_block,
+    create_stack_slot,
+    emit,
+    ins_binary,
+    ins_binary_imm,
+    ins_bitselect,
+    ins_brif,
+    ins_brif0,
+    ins_convert,
+    ins_extractlane,
+    ins_fcmp,
+    ins_fma,
+    ins_iadd,
+    ins_iadd_imm,
+    ins_icmp,
+    ins_icmp_imm,
+    ins_iconst,
+    ins_imul_imm,
+    ins_insertlane,
+    ins_jump,
+    ins_jump0,
+    ins_load,
+    ins_select,
+    ins_shuffle,
+    ins_stack_addr,
+    ins_store,
+    ins_unary,
+    ins_vconst,
+    invalid,
+    is_invalid,
+    module_pointer_type,
+    switch_to_block,
+    value_of_word,
 };
+use @vesper/cranelift-native::codes::{Bin, BinImm, Cv, FloatCc, IntCc, MemFlag, TyCode, Un};
 use self::shapes::{
-    B_ADD, B_AND, B_DIV, B_MAX, B_MIN, B_MUL, B_OR, B_SATURATING_ADD, B_SATURATING_SUB, B_SUB,
-    B_XOR, C_NARROW, C_WIDEN, ELEMS, E_F32, E_U8, I_ACTIVE, I_BINARY, I_COMPARE, I_CONVERT,
-    I_EXTRACT, I_FROM, I_IN_BOUNDS, I_LOAD_MASKED, I_MASK_ALL, I_MASK_ANY, I_MASK_BINARY,
-    I_MASK_BITMASK, I_MASK_COUNT, I_MASK_NOT, I_MUL_ADD, I_NOT, I_REDUCE, I_REPLACE, I_SELECT,
-    I_SHIFT, I_SHUFFLE, I_SPLAT, I_UNARY, RD_ADD, RD_AND, RD_OR, RD_XOR, chunk_ty, conv_accepts,
-    conv_target, elem_bits, elem_bits_elem, elem_is_float, elem_is_signed, elem_mask, family_of,
-    lane_ty, lanes_per_chunk, mask_chunk_ty, op_of, shape_bytes, shape_chunks, shape_valid
+    B_ADD,
+    B_AND,
+    B_DIV,
+    B_MAX,
+    B_MIN,
+    B_MUL,
+    B_OR,
+    B_SATURATING_ADD,
+    B_SATURATING_SUB,
+    B_SUB,
+    B_XOR,
+    C_NARROW,
+    C_WIDEN,
+    ELEMS,
+    E_F32,
+    E_U8,
+    I_ACTIVE,
+    I_BINARY,
+    I_COMPARE,
+    I_CONVERT,
+    I_EXTRACT,
+    I_FROM,
+    I_IN_BOUNDS,
+    I_LOAD_MASKED,
+    I_MASK_ALL,
+    I_MASK_ANY,
+    I_MASK_BINARY,
+    I_MASK_BITMASK,
+    I_MASK_COUNT,
+    I_MASK_NOT,
+    I_MUL_ADD,
+    I_NOT,
+    I_REDUCE,
+    I_REPLACE,
+    I_SELECT,
+    I_SHIFT,
+    I_SHUFFLE,
+    I_SPLAT,
+    I_UNARY,
+    RD_ADD,
+    RD_AND,
+    RD_OR,
+    RD_XOR,
+    chunk_ty,
+    conv_accepts,
+    conv_target,
+    elem_bits,
+    elem_bits_elem,
+    elem_is_float,
+    elem_is_signed,
+    elem_mask,
+    family_of,
+    lane_ty,
+    lanes_per_chunk,
+    mask_chunk_ty,
+    op_of,
+    shape_bytes,
+    shape_chunks,
+    shape_valid,
 };
-// The `numeric` hook's vector family: `Codegen::vector_op` of
-// src/native_vector.rs, emitted through the lent Cranelift builder
-// (self-hosting SH4 lane 11, #1285, part 2).
+// The `numeric` family's vectors: `Codegen::vector_op`, emitted through
+// the lent Cranelift builder. @vesper/codegen-scalar-emit's body
+// emitter calls `vector_lane_op` and `vector_slice_io`.
 //
 // A vector or mask is a pointer to its packed lane bytes. Each operation
 // loads it as one, two or four 128-bit chunks, computes chunk by chunk and
-// stores the result into a fresh stack slot, emitting exactly the
-// Cranelift calls of the Rust function in the same order.
+// stores the result into a fresh stack slot, emitting its
+// Cranelift calls in one fixed order.
 //
-// `Codegen::vector_op` sends one request per operation (see
-// `codegen_swap::numeric`); this file reads it and never consults the IR.
+// The caller sends one request per operation (`NUM_VECTOR`'s words
+// below); this file reads it and never consults the IR.
 
 // Result indices within the instruction batch for one guarded byte load.
 const BYTE_TAIL_OFFSET: u32 = 1;
@@ -49,7 +144,7 @@ const ACTIVE_IN_RANGE: u32 = 5;
 const ACTIVE_CLAMPED: u32 = 6;
 const ACTIVE_AFTER_CLAMP: u32 = 7;
 
-// `codegen_swap::numeric::VECTOR`, `ISA_SUPPORTED`, and `RUNTIME`.
+// The `numeric` family's `VECTOR`, `ISA_SUPPORTED`, and `RUNTIME` ops.
 pub const NUM_VECTOR: u32 = 2;
 pub const NUM_ISA_SUPPORTED: u32 = 3;
 pub const NUM_RUNTIME: u32 = 14;
@@ -94,58 +189,49 @@ const RD_MIN: u32 = 4;
 const ALL_LANES_64: u32 = 64;
 
 fn vty(code: u32) -> Ty {
-    Ty { code: code }
+    Ty { code }
 }
 
-fn vx_i64() -> Ty {
-    vty(TyCode::I64)
-}
+fn vx_i64() -> Ty { vty(TyCode::I64) }
 
 // ---------------------------------------------------------------------------
 // The request.
 
 // The request's argument words, as `numeric::VECTOR` lays them out: the
 // lent call's (`vx_request`), or the body plan's (`vector_lane_op`).
-pub struct VxArgs {
-    words: ChunkSeq[u64],
+fn vx_arg(in call: Slice[u64], i: u64) -> u64 {
+    call.try_get(i).unwrap_or(0)
 }
 
-fn vx_arg(in call: VxArgs, i: u64) -> u64 {
-    match call.words.try_get(i) {
-        Option::Some(word) => word,
-        Option::None => 0,
-    }
+fn vx_arg_count(in call: Slice[u64]) -> u64 {
+    call.len()
 }
 
-fn vx_arg_count(in call: VxArgs) -> u64 {
-    call.words.len()
-}
-
-fn vx_constant_count(in call: VxArgs) -> u64 {
+fn vx_constant_count(in call: Slice[u64]) -> u64 {
     vx_arg(in call, VA_CONSTANTS)
 }
 
-fn vx_constant(in call: VxArgs, i: u64) -> u32 {
+fn vx_constant(in call: Slice[u64], i: u64) -> u32 {
     wrapping_u32(vx_arg(in call, (VA_FIRST_CONSTANT +% i)))
 }
 
-fn vx_first_operand(in call: VxArgs) -> u64 {
+fn vx_first_operand(in call: Slice[u64]) -> u64 {
     (VA_FIRST_CONSTANT +% vx_constant_count(in call))
 }
 
-fn vx_operand_count(in call: VxArgs) -> u64 {
+fn vx_operand_count(in call: Slice[u64]) -> u64 {
     (vx_arg_count(in call) -% vx_first_operand(in call))
 }
 
-fn vx_operand(in call: VxArgs, i: u64) -> Value {
+fn vx_operand(in call: Slice[u64], i: u64) -> Value {
     value_of_word(vx_arg(in call, (vx_first_operand(in call) +% i)))
 }
 
 // ---------------------------------------------------------------------------
-// The helpers of src/native_vector.rs.
+// The chunk helpers.
 
 // `alloc_uninit` (no zeroing) and `alloc` (zeroed word by word).
-fn vx_alloc(inout builder: Builder, in module: Module, size: u32, zeroed: bool) -> Value {
+fn vx_alloc(inout builder.{raw}: Builder, in module: Module, size: u32, zeroed: bool) -> Value {
     let bytes = if size < 8 { 8 } else { size };
     let slot = create_stack_slot(inout builder, bytes, SLOT_ALIGN_SHIFT);
     let ptr = ins_stack_addr(inout builder, module_pointer_type(in module), slot, 0);
@@ -179,24 +265,22 @@ fn vx_chunk_offset(chunk_index: u64) -> i32 {
     wrapping_i32((chunk_index *% 16))
 }
 
-fn vx_bitcast(inout builder: Builder, ty: u32, value: Value) -> Value {
+fn vx_bitcast(inout builder.{raw}: Builder, ty: u32, value: Value) -> Value {
     ins_convert(inout builder, Cv::BitcastLe, vty(ty), value)
 }
 
-fn vx_zero_chunk(inout builder: Builder, ty: u32) -> Value {
-    let mut zeros: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](16);
-    for _ in 0..16 {
-        zeros.push(0);
-    }
+fn vx_zero_chunk(inout builder.{raw}: Builder, inout zeros: ChunkSeq[u8], ty: u32) -> Value {
+    zeros.clear();
+    zeros.resize(widen_u64(CHUNK_BYTES), 0);
     ins_vconst(inout builder, vty(ty), in zeros.as_slice())
 }
 
 fn vx_load_chunks(
-    inout builder: Builder,
+    inout builder.{raw}: Builder,
     ptr: Value,
     elem: u32,
     lanes: u32,
-    mask: bool
+    mask: bool,
 ) -> ChunkSeq[u32] {
     let ty = if mask {
         mask_chunk_ty(elem)
@@ -211,7 +295,7 @@ fn vx_load_chunks(
             vty(ty),
             MemFlag::LittleEndian,
             ptr,
-            vx_chunk_offset(chunk_index)
+            vx_chunk_offset(chunk_index),
         );
         r#out.push(chunk.id);
     }
@@ -219,11 +303,11 @@ fn vx_load_chunks(
 }
 
 fn vx_store_chunks(
-    inout builder: Builder,
+    inout builder.{raw}: Builder,
     in module: Module,
     elem: u32,
     lanes: u32,
-    in chunks: Slice[u32]
+    in chunks: Slice[u32],
 ) -> Value {
     // The chunks write every byte of the vector.
     let ptr = vx_alloc(inout builder, in module, shape_bytes(elem, lanes), false);
@@ -237,7 +321,7 @@ fn vx_store_chunks(
             MemFlag::LittleEndian,
             value_of_word(widen_u64(chunk)),
             ptr,
-            vx_chunk_offset(chunk_index)
+            vx_chunk_offset(chunk_index),
         );
     }
     ptr
@@ -245,13 +329,13 @@ fn vx_store_chunks(
 
 fn vx_chunk(in chunks: Slice[u32], index: u64) -> Value {
     match chunks.try_get(index) {
-        Some(id) => Value { id: id },
+        Some(id) => Value { id },
         None => Value { id: 0 },
     }
 }
 
 // A backend scalar (`i64` or a float) as one lane, and back.
-fn vx_lane_of(inout builder: Builder, scalar: Value, elem: u32) -> Value {
+fn vx_lane_of(inout builder.{raw}: Builder, scalar: Value, elem: u32) -> Value {
     let lane_type = lane_ty(elem);
     if lane_type == TyCode::I8 || lane_type == TyCode::I32 {
         ins_convert(inout builder, Cv::Ireduce, vty(lane_type), scalar)
@@ -260,7 +344,7 @@ fn vx_lane_of(inout builder: Builder, scalar: Value, elem: u32) -> Value {
     }
 }
 
-fn vx_scalar_of(inout builder: Builder, lane: Value, elem: u32) -> Value {
+fn vx_scalar_of(inout builder.{raw}: Builder, lane: Value, elem: u32) -> Value {
     let lane_type = lane_ty(elem);
     if lane_type == TyCode::I8 || lane_type == TyCode::I32 {
         ins_convert(inout builder, Cv::Uextend, vx_i64(), lane)
@@ -277,7 +361,13 @@ fn vx_less(elem: u32) -> u32 {
     }
 }
 
-fn vx_binary_chunk(inout builder: Builder, op: u32, elem: u32, lhs: Value, rhs: Value) -> Value {
+fn vx_binary_chunk(
+    inout builder.{raw}: Builder,
+    op: u32,
+    elem: u32,
+    lhs: Value,
+    rhs: Value,
+) -> Value {
     if elem_is_float(elem) {
         return if op == B_ADD {
             ins_binary(inout builder, Bin::Fadd, lhs, rhs)
@@ -366,7 +456,13 @@ fn vx_float_cc(op: u32) -> u32 {
     }
 }
 
-fn vx_reduce_step(inout builder: Builder, op: u32, elem: u32, acc: Value, lane: Value) -> Value {
+fn vx_reduce_step(
+    inout builder.{raw}: Builder,
+    op: u32,
+    elem: u32,
+    acc: Value,
+    lane: Value,
+) -> Value {
     if elem_is_float(elem) {
         return if op == RD_MIN {
             ins_binary(inout builder, Bin::Fmin, acc, lane)
@@ -408,7 +504,13 @@ fn full_lane_mask(lanes: u32) -> i64 {
 }
 
 // Lane `i` of the mask at `ptr` as bit `i` of an `i64`.
-fn vx_bitmask(inout builder: Builder, ptr: Value, elem: u32, lanes: u32) -> Value {
+fn vx_bitmask(
+    inout builder.{raw}: Builder,
+    inout batch: ChunkSeq[u64],
+    ptr: Value,
+    elem: u32,
+    lanes: u32,
+) -> Value {
     let chunks = vx_load_chunks(inout builder, ptr, elem, lanes, true);
     let word = vx_i64();
     if chunks.len() <= 1 {
@@ -420,12 +522,12 @@ fn vx_bitmask(inout builder: Builder, ptr: Value, elem: u32, lanes: u32) -> Valu
             inout builder,
             Cv::VhighBits,
             word,
-            vx_chunk(in chunks.as_slice(), 0)
+            vx_chunk(in chunks.as_slice(), 0),
         );
         return ins_binary(inout builder, Bin::Bor, zero, bits);
     }
     let per = widen_u64(lanes_per_chunk(elem));
-    let mut batch = ChunkSeq::new[u64]();
+    batch.clear();
     batch_iconst(inout batch, word, 0);
     let mut acc: u32 = 0;
     let mut next: u32 = 1;
@@ -439,7 +541,7 @@ fn vx_bitmask(inout builder: Builder, ptr: Value, elem: u32, lanes: u32) -> Valu
                 inout batch,
                 BinImm::IshlImm,
                 batch_ref(bits),
-                wrapping_i64((per *% chunk_index))
+                wrapping_i64((per *% chunk_index)),
             );
             bits = next;
             next = (next +% 1);
@@ -451,7 +553,7 @@ fn vx_bitmask(inout builder: Builder, ptr: Value, elem: u32, lanes: u32) -> Valu
     vx_batch_result(inout builder, in batch.as_slice(), acc)
 }
 
-fn vx_batch_result(inout builder: Builder, in batch: Slice[u64], index: u32) -> Value {
+fn vx_batch_result(inout builder.{raw}: Builder, in batch: Slice[u64], index: u32) -> Value {
     let count = (widen_u64(index) +% 1);
     let mut results = ChunkSeq::with_capacity[u32](count);
     results.resize(count, 0);
@@ -468,26 +570,34 @@ fn vx_available_batch(inout batch: ChunkSeq[u64], offset: Value, len: Value) {
         inout batch,
         batch_ref(AVAILABLE_INSIDE),
         batch_ref(AVAILABLE_SUBTRACT),
-        batch_ref(AVAILABLE_ZERO)
+        batch_ref(AVAILABLE_ZERO),
     );
 }
 
-fn vx_available(inout builder: Builder, offset: Value, len: Value) -> Value {
-    let mut batch = ChunkSeq::new[u64]();
+fn vx_available(
+    inout builder.{raw}: Builder,
+    inout batch: ChunkSeq[u64],
+    offset: Value,
+    len: Value,
+) -> Value {
+    batch.clear();
     vx_available_batch(inout batch, offset, len);
     vx_batch_result(inout builder, in batch.as_slice(), AVAILABLE_BOUND)
 }
 
 // The mask of lanes `i` with `offset + i < len`.
 fn vx_active(
-    inout builder: Builder,
+    inout batch: ChunkSeq[u64],
+    inout chunks: ChunkSeq[u32],
+    inout bytes: ChunkSeq[u8],
+    inout builder.{raw}: Builder,
     in module: Module,
     offset: Value,
     len: Value,
     elem: u32,
-    lanes: u32
+    lanes: u32,
 ) -> Value {
-    let mut batch = ChunkSeq::new[u64]();
+    batch.clear();
     vx_available_batch(inout batch, offset, len);
     // Clamp to the lane count so the bound fits every lane type.
     let available = batch_ref(AVAILABLE_BOUND);
@@ -510,9 +620,9 @@ fn vx_active(
     let width = widen_u64(elem_bits(elem_bits_elem(elem)) >> 3);
     let per = widen_u64(lanes_per_chunk(elem));
     let n_chunks = widen_u64(shape_chunks(elem, lanes));
-    let mut chunks = ChunkSeq::with_capacity[u32](n_chunks);
+    chunks.clear();
     for chunk_index in 0..n_chunks {
-        let mut bytes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](16);
+        bytes.clear();
         for j in 0..per {
             let i = ((chunk_index *% per) +% j);
             for byte in 0..width {
@@ -528,16 +638,18 @@ fn vx_active(
 
 // `Vec::load_masked[u8, N](s, offset)`.
 fn vx_load_masked(
-    inout builder: Builder,
+    inout batch: ChunkSeq[u64],
+    inout results: ChunkSeq[u32],
+    inout builder.{raw}: Builder,
     in module: Module,
     string: Value,
     offset: Value,
     elem: u32,
-    lanes: u32
+    lanes: u32,
 ) -> Value {
     let result = vx_alloc(inout builder, in module, shape_bytes(elem, lanes), true);
     let len = ins_load(inout builder, vx_i64(), MF_PLAIN, string, 0);
-    let available = vx_available(inout builder, offset, len);
+    let available = vx_available(inout builder, inout batch, offset, len);
     let full = ins_icmp_imm(inout builder, IntCc::Uge, available, widen_i64(lanes));
     let base = ins_load(inout builder, vx_i64(), MF_PLAIN, string, 16);
     let fast = create_block(inout builder);
@@ -552,20 +664,20 @@ fn vx_load_masked(
             vty(chunk_ty(E_U8)),
             MemFlag::LittleEndian,
             start,
-            vx_chunk_offset(chunk_index)
+            vx_chunk_offset(chunk_index),
         );
         ins_store(
             inout builder,
             MemFlag::LittleEndian,
             chunk,
             result,
-            vx_chunk_offset(chunk_index)
+            vx_chunk_offset(chunk_index),
         );
     }
     ins_jump0(inout builder, join);
     switch_to_block(inout builder, slow);
     let zero = ins_iconst(inout builder, vx_i64(), 0);
-    let mut batch = ChunkSeq::new[u64]();
+    batch.clear();
     for i in 0..widen_u64(lanes) {
         let start = (wrapping_u32(i) *% BYTE_TAIL_INSTRUCTIONS);
         let valid = batch_ref(start);
@@ -587,7 +699,7 @@ fn vx_load_masked(
         batch_convert(inout batch, Cv::Ireduce, vty(TyCode::I8), byte);
         batch_store(inout batch, MF_PLAIN, narrowed, batch_value(result), wrapping_i32(i));
     }
-    let mut results = ChunkSeq::new[u32]();
+    results.clear();
     results.resize((widen_u64(lanes) *% widen_u64(BYTE_TAIL_INSTRUCTIONS)), 0);
     let emitted = emit(inout builder, in batch.as_slice(), inout results[..]);
     ins_jump0(inout builder, join);
@@ -611,12 +723,13 @@ const ZERO_LANE_BYTE: u8 = 16;
 // The lanes available from `at` below `len` and whether all of the vector's
 // `lanes` are: `vector_slice_io`'s first two instructions.
 pub fn vector_slice_full(
-    inout builder: Builder,
+    inout batch: ChunkSeq[u64],
+    inout builder.{raw}: Builder,
     at: Value,
     len: Value,
-    lanes: u32
+    lanes: u32,
 ) -> (Value, Value) {
-    let available = vx_available(inout builder, at, len);
+    let available = vx_available(inout builder, inout batch, at, len);
     let full = ins_icmp_imm(inout builder, IntCc::Uge, available, widen_i64(lanes));
     (available, full)
 }
@@ -624,12 +737,13 @@ pub fn vector_slice_full(
 // The whole vector at `start` into the buffer `out`, chunk by chunk
 // (`load_lanes_at`).
 fn vx_load_lanes_at(
-    inout builder: Builder,
+    inout low_halves: ChunkSeq[u8],
+    inout builder.{raw}: Builder,
     elem: u32,
     lanes: u32,
     start: Value,
     stride: u64,
-    r#out: Value
+    r#out: Value,
 ) {
     let width = widen_u64(elem_bits(elem) >> 3);
     for chunk_index in 0..widen_u64(shape_chunks(elem, lanes)) {
@@ -639,7 +753,7 @@ fn vx_load_lanes_at(
                 vty(chunk_ty(E_U8)),
                 MemFlag::LittleEndian,
                 start,
-                vx_chunk_offset(chunk_index)
+                vx_chunk_offset(chunk_index),
             )
         } else {
             // `f32` lanes in eight-byte elements: the low halves of two
@@ -651,9 +765,9 @@ fn vx_load_lanes_at(
                 vty(chunk_ty(E_U8)),
                 MemFlag::LittleEndian,
                 start,
-                (at +% wrapping_i32(widen_u64(CHUNK_BYTES)))
+                (at +% wrapping_i32(widen_u64(CHUNK_BYTES))),
             );
-            let mut low_halves: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](16);
+            low_halves.clear();
             for j in 0..F32_LANE_BYTES {
                 for byte in 0..F32_LANE_BYTES {
                     low_halves.push(wrapping_u8(((j *% SLOT_BYTES) +% byte)));
@@ -667,12 +781,13 @@ fn vx_load_lanes_at(
 
 // The vector at `v` to the elements at `start` (`store_lanes_at`).
 fn vx_store_lanes_at(
-    inout builder: Builder,
+    inout spread: ChunkSeq[u8],
+    inout builder.{raw}: Builder,
     elem: u32,
     lanes: u32,
     v: Value,
     start: Value,
-    stride: u64
+    stride: u64,
 ) {
     let width = widen_u64(elem_bits(elem) >> 3);
     for chunk_index in 0..widen_u64(shape_chunks(elem, lanes)) {
@@ -681,7 +796,7 @@ fn vx_store_lanes_at(
             vty(chunk_ty(E_U8)),
             MemFlag::LittleEndian,
             v,
-            vx_chunk_offset(chunk_index)
+            vx_chunk_offset(chunk_index),
         );
         if stride == width {
             ins_store(
@@ -689,14 +804,14 @@ fn vx_store_lanes_at(
                 MemFlag::LittleEndian,
                 chunk,
                 start,
-                vx_chunk_offset(chunk_index)
+                vx_chunk_offset(chunk_index),
             );
         } else {
             // Spread the four `f32` lanes over four eight-byte elements,
             // zeroing their high halves.
-            let zero = vx_zero_chunk(inout builder, chunk_ty(E_U8));
+            let zero = vx_zero_chunk(inout builder, inout spread, chunk_ty(E_U8));
             for half in 0..SPREAD_HALVES {
-                let mut spread: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](16);
+                spread.clear();
                 for j in 0..LANES_PER_SPREAD {
                     let lane = ((half *% LANES_PER_SPREAD) +% j);
                     for byte in 0..F32_LANE_BYTES {
@@ -719,7 +834,10 @@ fn vx_store_lanes_at(
 // `stride` bytes apart, `available` of them from `at` (`full`: all the
 // vector's). A load answers its vector, a store `0`.
 pub fn vector_slice_io(
-    inout builder: Builder,
+    inout batch: ChunkSeq[u64],
+    inout args: ChunkSeq[u32],
+    inout bytes: ChunkSeq[u8],
+    inout builder.{raw}: Builder,
     in module: Module,
     elem: u32,
     lanes: u32,
@@ -731,13 +849,13 @@ pub fn vector_slice_io(
     value: Value,
     stride: u64,
     available: Value,
-    full: Value
+    full: Value,
 ) -> Value {
     let predicated = !is_invalid(predicate);
     let mut bits = Value { id: invalid() };
     let mut whole = full;
     if predicated {
-        bits = vx_bitmask(inout builder, predicate, elem, lanes);
+        bits = vx_bitmask(inout builder, inout batch, predicate, elem, lanes);
         let entire = ins_icmp_imm(inout builder, IntCc::Eq, bits, full_lane_mask(lanes));
         whole = ins_binary(inout builder, Bin::Band, full, entire);
     }
@@ -761,9 +879,9 @@ pub fn vector_slice_io(
         switch_to_block(inout builder, fast);
     }
     if store {
-        vx_store_lanes_at(inout builder, elem, lanes, value, start, stride);
+        vx_store_lanes_at(inout bytes, inout builder, elem, lanes, value, start, stride);
     } else {
-        vx_load_lanes_at(inout builder, elem, lanes, start, stride, result);
+        vx_load_lanes_at(inout bytes, inout builder, elem, lanes, start, stride, result);
     }
     if masked {
         ins_jump0(inout builder, join);
@@ -780,7 +898,7 @@ pub fn vector_slice_io(
                         MemFlag::LittleEndian,
                         chunk,
                         result,
-                        vx_chunk_offset(i)
+                        vx_chunk_offset(i),
                     );
                 }
             }
@@ -792,9 +910,9 @@ pub fn vector_slice_io(
         let body = create_block(inout builder);
         append_block_param(inout builder, head, vx_i64());
         let zero = ins_iconst(inout builder, vx_i64(), 0);
-        let mut first: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](1);
-        first.push(zero.id);
-        ins_jump(inout builder, head, in first.as_slice());
+        args.clear();
+        args.push(zero.id);
+        ins_jump(inout builder, head, in args.as_slice());
         switch_to_block(inout builder, head);
         let k = block_param(inout builder, head, 0);
         let more = ins_icmp(inout builder, IntCc::Ult, k, limit);
@@ -824,9 +942,9 @@ pub fn vector_slice_io(
             switch_to_block(inout builder, advance);
         }
         let next = ins_iadd_imm(inout builder, k, 1);
-        let mut again: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](1);
-        again.push(next.id);
-        ins_jump(inout builder, head, in again.as_slice());
+        args.clear();
+        args.push(next.id);
+        ins_jump(inout builder, head, in args.as_slice());
         switch_to_block(inout builder, join);
     }
     if store {
@@ -839,9 +957,9 @@ pub fn vector_slice_io(
 // ---------------------------------------------------------------------------
 // One operation.
 
-// Whether the request can be emitted without an error of the Rust code
-// (which then reports it): operand and constant counts, lane indices.
-fn vx_well_formed(in call: VxArgs, intrinsic: u32, elem: u32, lanes: u32) -> bool {
+// Whether the request is well-formed: operand and constant counts, lane
+// indices. The caller reports a malformed one.
+fn vx_well_formed(in call: Slice[u64], intrinsic: u32, elem: u32, lanes: u32) -> bool {
     let family = family_of(intrinsic);
     let wide = widen_u64(lanes);
     let needs = if family == I_SPLAT
@@ -905,46 +1023,49 @@ fn vx_well_formed(in call: VxArgs, intrinsic: u32, elem: u32, lanes: u32) -> boo
 
 // Emit the operation and answer its value.
 fn vx_emit(
-    in call: VxArgs,
-    inout builder: Builder,
+    inout batch: ChunkSeq[u64],
+    inout r#out: ChunkSeq[u32],
+    inout mask: ChunkSeq[u8],
+    in call: Slice[u64],
+    inout builder.{raw}: Builder,
     in module: Module,
     intrinsic: u32,
     elem: u32,
-    lanes: u32
+    lanes: u32,
 ) -> Value {
     let family = family_of(intrinsic);
     let sub_op = op_of(intrinsic);
     let per = widen_u64(lanes_per_chunk(elem));
     let n_chunks = widen_u64(shape_chunks(elem, lanes));
+    r#out.clear();
+    mask.clear();
     if family == I_SPLAT {
         let lane = vx_lane_of(inout builder, vx_operand(in call, 0), elem);
         let chunk = ins_convert(inout builder, Cv::Splat, vty(chunk_ty(elem)), lane);
-        let mut chunks = ChunkSeq::with_capacity[u32](n_chunks);
         for _ in 0..n_chunks {
-            chunks.push(chunk.id);
+            r#out.push(chunk.id);
         }
-        return vx_store_chunks(inout builder, in module, elem, lanes, in chunks.as_slice());
+        return vx_store_chunks(inout builder, in module, elem, lanes, in r#out.as_slice());
     }
     if family == I_FROM {
         // `vec![zero; chunks]`: one constant, cloned.
-        let zero = vx_zero_chunk(inout builder, chunk_ty(elem));
-        let mut chunks = ChunkSeq::with_capacity[u32](n_chunks);
+        let zero = vx_zero_chunk(inout builder, inout mask, chunk_ty(elem));
         for _ in 0..n_chunks {
-            chunks.push(zero.id);
+            r#out.push(zero.id);
         }
         for lane_index in 0..widen_u64(lanes) {
             let lane = vx_lane_of(inout builder, vx_operand(in call, lane_index), elem);
             let chunk_index = vx_div(lane_index, per);
-            let into = vx_chunk(in chunks.as_slice(), chunk_index);
+            let into = vx_chunk(in r#out.as_slice(), chunk_index);
             let result = ins_insertlane(
                 inout builder,
                 into,
                 lane,
-                wrapping_u32(vx_rem(lane_index, per))
+                wrapping_u32(vx_rem(lane_index, per)),
             );
-            let _set = chunks.try_set(chunk_index, result.id);
+            let _set = r#out.try_set(chunk_index, result.id);
         }
-        return vx_store_chunks(inout builder, in module, elem, lanes, in chunks.as_slice());
+        return vx_store_chunks(inout builder, in module, elem, lanes, in r#out.as_slice());
     }
     if family == I_BINARY || family == I_COMPARE || family == I_MASK_BINARY {
         let mask = family == I_MASK_BINARY;
@@ -954,9 +1075,8 @@ fn vx_emit(
             vx_operand(in call, 1),
             elem,
             lanes,
-            mask
+            mask,
         );
-        let mut r#out = ChunkSeq::with_capacity[u32](n_chunks);
         for chunk_index in 0..n_chunks {
             let x = vx_chunk(in first_chunks.as_slice(), chunk_index);
             let y = vx_chunk(in second_chunks.as_slice(), chunk_index);
@@ -985,9 +1105,8 @@ fn vx_emit(
             vx_operand(in call, 0),
             elem,
             lanes,
-            family == I_MASK_NOT
+            family == I_MASK_NOT,
         );
-        let mut r#out = ChunkSeq::with_capacity[u32](n_chunks);
         for chunk_index in 0..n_chunks {
             let x = vx_chunk(in first_chunks.as_slice(), chunk_index);
             let op = if family != I_UNARY {
@@ -1010,23 +1129,22 @@ fn vx_emit(
             vx_operand(in call, 0),
             elem,
             lanes,
-            false
+            false,
         );
         let second_chunks = vx_load_chunks(
             inout builder,
             vx_operand(in call, 1),
             elem,
             lanes,
-            false
+            false,
         );
         let third_chunks = vx_load_chunks(
             inout builder,
             vx_operand(in call, 2),
             elem,
             lanes,
-            false
+            false,
         );
-        let mut r#out = ChunkSeq::with_capacity[u32](n_chunks);
         for chunk_index in 0..n_chunks {
             let x = vx_chunk(in first_chunks.as_slice(), chunk_index);
             let y = vx_chunk(in second_chunks.as_slice(), chunk_index);
@@ -1043,16 +1161,14 @@ fn vx_emit(
             vx_operand(in call, 0),
             elem,
             lanes,
-            false
+            false,
         );
-        let mut r#out = ChunkSeq::with_capacity[u32]((n_chunks *% 2));
         if sub_op == C_WIDEN {
             // Each f32x4 chunk widens to two f64x2 chunks: its low half,
             // then its high half moved down.
-            let mut upper: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](16);
             for _ in 0..2 {
                 for j in 8..16 {
-                    upper.push(wrapping_u8(j));
+                    mask.push(wrapping_u8(j));
                 }
             }
             for chunk_index in 0..n_chunks {
@@ -1060,34 +1176,33 @@ fn vx_emit(
                 let low = ins_unary(inout builder, Un::FvpromoteLow, x);
                 r#out.push(low.id);
                 let bytes = vx_bitcast(inout builder, chunk_ty(E_U8), x);
-                let moved = ins_shuffle(inout builder, bytes, bytes, in upper.as_slice());
+                let moved = ins_shuffle(inout builder, bytes, bytes, in mask.as_slice());
                 let moved = vx_bitcast(inout builder, chunk_ty(E_F32), moved);
                 let high = ins_unary(inout builder, Un::FvpromoteLow, moved);
                 r#out.push(high.id);
             }
         } else if sub_op == C_NARROW {
             // Two f64x2 chunks narrow to one f32x4 chunk.
-            let mut joined: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](16);
             for j in 0..8 {
-                joined.push(wrapping_u8(j));
+                mask.push(wrapping_u8(j));
             }
             for j in 16..24 {
-                joined.push(wrapping_u8(j));
+                mask.push(wrapping_u8(j));
             }
             for chunk_index in 0..(n_chunks >> 1) {
                 let lo = ins_unary(
                     inout builder,
                     Un::Fvdemote,
-                    vx_chunk(in first_chunks.as_slice(), (chunk_index *% 2))
+                    vx_chunk(in first_chunks.as_slice(), (chunk_index *% 2)),
                 );
                 let hi = ins_unary(
                     inout builder,
                     Un::Fvdemote,
-                    vx_chunk(in first_chunks.as_slice(), ((chunk_index *% 2) +% 1))
+                    vx_chunk(in first_chunks.as_slice(), ((chunk_index *% 2) +% 1)),
                 );
                 let lo = vx_bitcast(inout builder, chunk_ty(E_U8), lo);
                 let hi = vx_bitcast(inout builder, chunk_ty(E_U8), hi);
-                let both = ins_shuffle(inout builder, lo, hi, in joined.as_slice());
+                let both = ins_shuffle(inout builder, lo, hi, in mask.as_slice());
                 let result = vx_bitcast(inout builder, chunk_ty(E_F32), both);
                 r#out.push(result.id);
             }
@@ -1097,7 +1212,7 @@ fn vx_emit(
                 let result = vx_bitcast(
                     inout builder,
                     chunk_ty(target),
-                    vx_chunk(in first_chunks.as_slice(), chunk_index)
+                    vx_chunk(in first_chunks.as_slice(), chunk_index),
                 );
                 r#out.push(result.id);
             }
@@ -1110,11 +1225,10 @@ fn vx_emit(
             vx_operand(in call, 0),
             elem,
             lanes,
-            false
+            false,
         );
         // Cranelift masks a vector shift amount to the lane width.
         let amount = vx_operand(in call, 1);
-        let mut r#out = ChunkSeq::with_capacity[u32](n_chunks);
         for chunk_index in 0..n_chunks {
             let x = vx_chunk(in first_chunks.as_slice(), chunk_index);
             let op = if sub_op == SH_SHL {
@@ -1136,22 +1250,21 @@ fn vx_emit(
             vx_operand(in call, 1),
             elem,
             lanes,
-            false
+            false,
         );
         let second_chunks = vx_load_chunks(
             inout builder,
             vx_operand(in call, 2),
             elem,
             lanes,
-            false
+            false,
         );
-        let mut r#out = ChunkSeq::with_capacity[u32](n_chunks);
         for chunk_index in 0..n_chunks {
             let mask = if elem_is_float(elem) {
                 vx_bitcast(
                     inout builder,
                     chunk_ty(elem),
-                    vx_chunk(in mask_chunks.as_slice(), chunk_index)
+                    vx_chunk(in mask_chunks.as_slice(), chunk_index),
                 )
             } else {
                 vx_chunk(in mask_chunks.as_slice(), chunk_index)
@@ -1160,21 +1273,21 @@ fn vx_emit(
                 inout builder,
                 mask,
                 vx_chunk(in first_chunks.as_slice(), chunk_index),
-                vx_chunk(in second_chunks.as_slice(), chunk_index)
+                vx_chunk(in second_chunks.as_slice(), chunk_index),
             );
             r#out.push(result.id);
         }
         return vx_store_chunks(inout builder, in module, elem, lanes, in r#out.as_slice());
     }
     if family == I_MASK_BITMASK {
-        return vx_bitmask(inout builder, vx_operand(in call, 0), elem, lanes);
+        return vx_bitmask(inout builder, inout batch, vx_operand(in call, 0), elem, lanes);
     }
     if family == I_MASK_COUNT {
-        let bits = vx_bitmask(inout builder, vx_operand(in call, 0), elem, lanes);
+        let bits = vx_bitmask(inout builder, inout batch, vx_operand(in call, 0), elem, lanes);
         return ins_unary(inout builder, Un::Popcnt, bits);
     }
     if family == I_MASK_ANY || family == I_MASK_ALL {
-        let bits = vx_bitmask(inout builder, vx_operand(in call, 0), elem, lanes);
+        let bits = vx_bitmask(inout builder, inout batch, vx_operand(in call, 0), elem, lanes);
         let flag = if family == I_MASK_ANY {
             ins_icmp_imm(inout builder, IntCc::Ne, bits, 0)
         } else {
@@ -1190,7 +1303,7 @@ fn vx_emit(
             let lane = ins_extractlane(
                 inout builder,
                 vx_chunk(in chunks.as_slice(), vx_div(lane_index, per)),
-                wrapping_u32(vx_rem(lane_index, per))
+                wrapping_u32(vx_rem(lane_index, per)),
             );
             let x = vx_scalar_of(inout builder, lane, elem);
             acc = if lane_index == 0 {
@@ -1207,7 +1320,7 @@ fn vx_emit(
         let lane = ins_extractlane(
             inout builder,
             vx_chunk(in chunks.as_slice(), vx_div(lane_index, per)),
-            wrapping_u32(vx_rem(lane_index, per))
+            wrapping_u32(vx_rem(lane_index, per)),
         );
         return vx_scalar_of(inout builder, lane, elem);
     }
@@ -1220,7 +1333,7 @@ fn vx_emit(
             inout builder,
             into,
             lane,
-            wrapping_u32(vx_rem(lane_index, per))
+            wrapping_u32(vx_rem(lane_index, per)),
         );
         let _set = chunks.try_set(vx_div(lane_index, per), result.id);
         return vx_store_chunks(inout builder, in module, elem, lanes, in chunks.as_slice());
@@ -1230,25 +1343,22 @@ fn vx_emit(
         if n_chunks == 1 {
             // One `shuffle` of the chunk's bytes.
             let width = widen_u64(elem_bits(elem) >> 3);
-            let mut bytes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](16);
             for lane_index in 0..widen_u64(lanes) {
                 let source = widen_u64(vx_constant(in call, lane_index));
                 for j in 0..width {
-                    bytes.push(wrapping_u8(((source *% width) +% j)));
+                    mask.push(wrapping_u8(((source *% width) +% j)));
                 }
             }
             let bytes_in = vx_bitcast(
                 inout builder,
                 chunk_ty(E_U8),
-                vx_chunk(in chunks.as_slice(), 0)
+                vx_chunk(in chunks.as_slice(), 0),
             );
-            let shuffled = ins_shuffle(inout builder, bytes_in, bytes_in, in bytes.as_slice());
-            let r#out = vx_bitcast(inout builder, chunk_ty(elem), shuffled);
-            let mut one = ChunkSeq::with_capacity[u32](1);
-            one.push(r#out.id);
-            return vx_store_chunks(inout builder, in module, elem, lanes, in one.as_slice());
+            let shuffled = ins_shuffle(inout builder, bytes_in, bytes_in, in mask.as_slice());
+            let result = vx_bitcast(inout builder, chunk_ty(elem), shuffled);
+            r#out.push(result.id);
+            return vx_store_chunks(inout builder, in module, elem, lanes, in r#out.as_slice());
         }
-        let mut r#out = ChunkSeq::with_capacity[u32](n_chunks);
         for chunk_index in 0..n_chunks {
             r#out.push(vx_chunk(in chunks.as_slice(), chunk_index).id);
         }
@@ -1257,14 +1367,14 @@ fn vx_emit(
             let lane = ins_extractlane(
                 inout builder,
                 vx_chunk(in chunks.as_slice(), vx_div(source, per)),
-                wrapping_u32(vx_rem(source, per))
+                wrapping_u32(vx_rem(source, per)),
             );
             let into = vx_chunk(in r#out.as_slice(), vx_div(lane_index, per));
             let result = ins_insertlane(
                 inout builder,
                 into,
                 lane,
-                wrapping_u32(vx_rem(lane_index, per))
+                wrapping_u32(vx_rem(lane_index, per)),
             );
             let _set = r#out.try_set(vx_div(lane_index, per), result.id);
         }
@@ -1272,20 +1382,42 @@ fn vx_emit(
     }
     if family == I_LOAD_MASKED {
         return vx_load_masked(
+            inout batch,
+            inout r#out,
             inout builder,
             in module,
             vx_operand(in call, 0),
             vx_operand(in call, 1),
             elem,
-            lanes
+            lanes,
         );
     }
     if family == I_IN_BOUNDS {
         let len = ins_load(inout builder, vx_i64(), MF_PLAIN, vx_operand(in call, 0), 0);
-        return vx_active(inout builder, in module, vx_operand(in call, 1), len, elem, lanes);
+        return vx_active(
+            inout batch,
+            inout r#out,
+            inout mask,
+            inout builder,
+            in module,
+            vx_operand(in call, 1),
+            len,
+            elem,
+            lanes,
+        );
     }
     // I_ACTIVE (vx_well_formed admits nothing else).
-    vx_active(inout builder, in module, vx_operand(in call, 0), vx_operand(in call, 1), elem, lanes)
+    vx_active(
+        inout batch,
+        inout r#out,
+        inout mask,
+        inout builder,
+        in module,
+        vx_operand(in call, 0),
+        vx_operand(in call, 1),
+        elem,
+        lanes,
+    )
 }
 
 // One `numeric` request on the lent handles.
@@ -1293,7 +1425,14 @@ fn vx_emit(
 // One lanes operation from its request words (`numeric::VECTOR`'s: the
 // intrinsic, element, lane count, constants, then the operand values), or
 // an invalid value when the request is malformed.
-fn vx_lane_op(in request: VxArgs, inout builder: Builder, in module: Module) -> Value {
+pub fn vector_lane_op(
+    in request: Slice[u64],
+    inout builder.{raw}: Builder,
+    in module: Module,
+    inout batch: ChunkSeq[u64],
+    inout ids: ChunkSeq[u32],
+    inout mask: ChunkSeq[u8],
+) -> Value {
     let none = Value { id: invalid() };
     if vx_arg_count(in request) < VA_FIRST_CONSTANT {
         return none;
@@ -1307,18 +1446,19 @@ fn vx_lane_op(in request: VxArgs, inout builder: Builder, in module: Module) -> 
     if elem >= ELEMS || !vx_well_formed(in request, intrinsic, elem, lanes) {
         return none;
     }
-    vx_emit(in request, inout builder, in module, intrinsic, elem, lanes)
+    vx_emit(
+        inout batch,
+        inout ids,
+        inout mask,
+        in request,
+        inout builder,
+        in module,
+        intrinsic,
+        elem,
+        lanes,
+    )
 }
 
-// The body hook's entry (`INST_VECTOR`): the operation `words` name, emitted
-// on the body's builder. An invalid value when the words are malformed.
-pub fn vector_lane_op(in words: Slice[u64], inout builder: Builder, in module: Module) -> Value {
-    let mut request: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    request.extend(in words);
-    let args = VxArgs { words: request };
-    vx_lane_op(in args, inout builder, in module)
-}
-
-// The `numeric` hook (exported from the package root as `numeric_hook`):
-// `call` is the address of the lent call. Returns 1 when it emitted the
-// request, 0 to leave it to the Rust code.
+// The `numeric` family's vector requests are emitted by the functions
+// above (`vector_lane_op`, `vector_slice_io`); this package exports no
+// hook of its own.

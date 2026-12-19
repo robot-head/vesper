@@ -1,18 +1,18 @@
-// The type and world rules of src/seq.rs and src/strings.rs: sequence,
+// The type and world rules of sequences and strings: sequence,
 // slice and text types, `holds_sequence`, the operation a call names
 // (`seq::resolve`, `strings::resolve`) with its properties, and the
 // second-class `Slice[T]` rule of `seq::check_world` (E1520). The checker
-// methods of src/seq/check.rs and src/strings/check.rs walk the AST: a
-// later PR of #1181.
+// methods that walk function bodies are not in this module; issue #1181
+// tracks them.
 //
 // An operation is a `u32` code: `SeqOp` variants 1-41 (0 = none), `Wide`
 // accesses 64 + `Wide::index`, `StrOp` variants 100 + their order.
 
+use @vesper/check-data::diag::Diags;
+use @vesper/check-data::names::Names;
+use @vesper/check-data::types::{TyKind, TyPass, Types, display};
 use @vesper/check-data::util::{add, n32, u32_at, u8_at, w};
-use @vesper/check-data::names::{Names};
-use @vesper/check-data::types::{Types, display, TyKind, TyPass};
 use @vesper/check-data::world::{Known, World};
-use @vesper/check-data::diag::{Diags};
 use self::strings::{StrBodies, str_result_diags};
 
 const NONE32: u32 = 4294967295;
@@ -146,7 +146,7 @@ pub fn seq_names_new(inout names: Names) -> SeqNames {
     intern(inout names, inout syms, "try_write_u64_le");
     intern(inout names, inout syms, "try_write_u64_be");
     intern(inout names, inout syms, "try_get_mut");
-    SeqNames { syms: syms }
+    SeqNames { syms }
 }
 
 impl SeqNames {
@@ -169,7 +169,9 @@ impl SeqNames {
 
 pub fn is_seq_type(in types: Types, known: Known, ty: u32) -> bool {
     let node = types.node(ty);
-    node.kind == TyKind::Named && node.name == known.chunk_seq && node.n == 1
+    node.kind == TyKind::Named
+        && ((node.name == known.chunk_seq && node.n == 1)
+            || (node.name == known.region_seq && node.n == 2))
 }
 
 pub fn is_slice_type(in types: Types, known: Known, ty: u32) -> bool {
@@ -184,7 +186,12 @@ pub fn is_seq_or_slice(in types: Types, known: Known, ty: u32) -> bool {
 // `seq::elem`: the element type, or NONE32.
 pub fn elem(in types: Types, known: Known, ty: u32) -> u32 {
     if is_seq_or_slice(in types, known, ty) {
-        types.arg(ty, 0)
+        let index: u64 = if types.name(ty) == known.region_seq {
+            1
+        } else {
+            0
+        };
+        types.arg(ty, index)
     } else {
         NONE32
     }
@@ -264,7 +271,7 @@ fn holds_visit(
     in world: World,
     known: Known,
     ty: u32,
-    inout seen: ChunkSeq[u32]
+    inout seen: ChunkSeq[u32],
 ) -> bool {
     if is_seq_or_slice(in types, known, ty) {
         return true;
@@ -319,7 +326,7 @@ pub fn holds_sequence(in types: Types, in world: World, known: Known, ty: u32) -
 
 fn shared_method(name_index: u32) -> u32 {
     if name_index >= 45 && name_index < 69 {
-        return wrapping_add(OP_WIDE, wrapping_sub(name_index, 45));
+        return OP_WIDE +% (name_index -% 45);
     }
     match name_index {
         19 => OP_COPY_FROM,
@@ -394,7 +401,7 @@ pub fn str_resolve(in types: Types, known: Known, name_index: u32, receiver: u32
     if op == 99 {
         return 0;
     }
-    let code = wrapping_add(OP_STR, op);
+    let code = OP_STR +% op;
     if is_string_type(in types, known, receiver)
         || (is_str_type(in types, known, receiver) && !mutates(code))
     {
@@ -411,13 +418,13 @@ fn last_segment(inout names: Names, sym: u32) -> u32 {
     let mut cut = start;
     let mut i = start;
     loop {
-        if wrapping_add(i, 1) >= end {
+        if (i +% 1) >= end {
             break;
         }
-        if u8_at(in names.text, i) == 58 && u8_at(in names.text, wrapping_add(i, 1)) == 58 {
-            cut = wrapping_add(i, 2);
+        if u8_at(in names.text, i) == 58 && u8_at(in names.text, i +% 1) == 58 {
+            cut = i +% 2;
         }
-        i = wrapping_add(i, 1);
+        i = i +% 1;
     }
     if cut == start {
         return sym;
@@ -436,7 +443,7 @@ pub fn resolve(
     in types: Types,
     known: Known,
     callee: u32,
-    receiver: u32
+    receiver: u32,
 ) -> u32 {
     if receiver != NONE32 {
         let method = last_segment(inout names, callee);
@@ -465,11 +472,11 @@ pub fn resolve(
 // ----- properties ---------------------------------------------------------------
 
 fn is_wide(op: u32) -> bool {
-    op >= OP_WIDE && op < wrapping_add(OP_WIDE, 24)
+    op >= OP_WIDE && op < (OP_WIDE +% 24)
 }
 
 fn wide_index(op: u32) -> u32 {
-    wrapping_sub(op, OP_WIDE)
+    op -% OP_WIDE
 }
 
 fn is_str(op: u32) -> bool {
@@ -491,7 +498,7 @@ pub fn byte_scan(op: u32) -> bool {
 
 pub fn fallible(op: u32) -> bool {
     if is_str(op) {
-        return op == wrapping_add(OP_STR, 1);
+        return op == (OP_STR +% 1);
     }
     if is_wide(op) {
         return wide_index(op) < 12;
@@ -510,7 +517,7 @@ pub fn fallible(op: u32) -> bool {
 
 pub fn mutates(op: u32) -> bool {
     if is_str(op) {
-        return op >= wrapping_add(OP_STR, 6);
+        return op >= (OP_STR +% 6);
     }
     if is_wide(op) {
         return (wide_index(op) / 6) % 2 == 1;
@@ -566,9 +573,9 @@ pub fn grows(op: u32) -> bool {
         || op == OP_EXTEND_FROM_WITHIN
         || op == OP_TRY_EXTEND_FROM_WITHIN
         || op == OP_EXTEND_REVERSED
-        || op == wrapping_add(OP_STR, 6)
-        || op == wrapping_add(OP_STR, 7)
-        || op == wrapping_add(OP_STR, 9)
+        || op == (OP_STR +% 6)
+        || op == (OP_STR +% 7)
+        || op == (OP_STR +% 9)
 }
 
 // `SeqOp::with_arity`.
@@ -595,7 +602,7 @@ fn put_bool(inout r#out: ChunkSeq[u8], value: bool) {
 // `SeqOp::name`.
 pub fn op_name(in names: Names, in seq_names: SeqNames, op: u32, inout r#out: ChunkSeq[u8]) {
     if is_wide(op) {
-        names.write(seq_names.name_at(wrapping_add(45, wide_index(op))), inout r#out);
+        names.write(seq_names.name_at(45 +% wide_index(op)), inout r#out);
         return;
     }
     match op {
@@ -671,7 +678,7 @@ pub fn op_debug(op: u32, inout r#out: ChunkSeq[u8]) {
             _ => 8,
         };
         put(inout r#out, "Wide(Wide { bytes: ");
-        r#out.push(wrapping_u8(wrapping_add(bytes, 48)));
+        r#out.push(wrapping_u8(bytes +% 48));
         put(inout r#out, ", big: ");
         put_bool(inout r#out, index % 2 == 1);
         put(inout r#out, ", write: ");
@@ -683,7 +690,7 @@ pub fn op_debug(op: u32, inout r#out: ChunkSeq[u8]) {
     }
     if is_str(op) {
         put(inout r#out, "Str(");
-        match wrapping_sub(op, OP_STR) {
+        match (op -% OP_STR) {
             0 => put(inout r#out, "Len"),
             1 => put(inout r#out, "ByteAt"),
             2 => put(inout r#out, "TryByteAt"),
@@ -746,8 +753,8 @@ pub fn op_debug(op: u32, inout r#out: ChunkSeq[u8]) {
 
 // ----- seq::check_world ------------------------------------------------------------
 
-// A function signature (`world.functions`, in name order): the lane 9
-// section of the harness input (`read_sigs` in lib.ves).
+// A function signature (`world.functions`, in name order): the world
+// section of the input (`read_sigs` in lib.ves).
 pub copy struct Sig {
     name: u32,
     start: u64,
@@ -782,7 +789,7 @@ pub fn sigs_new() -> Sigs {
         params: ChunkSeq::new[Param](),
         adt_start: ChunkSeq::new[u64](),
         adt_stop: ChunkSeq::new[u64](),
-        field_temps: ChunkSeq::new[u8]()
+        field_temps: ChunkSeq::new[u8](),
     }
 }
 
@@ -815,7 +822,7 @@ impl Sigs {
     }
 }
 
-fn second_class_open(inout diags: Diags) -> u64 {
+fn second_class_open(inout diags.{text}: Diags) -> u64 {
     let code_start = diags.open("E1520");
     diags.text.extend(in "Slice[T] is a second-class borrow and cannot appear in ".as_bytes());
     code_start
@@ -827,19 +834,19 @@ fn second_class_close(inout diags: Diags, code_start: u64, msg_start: u64, start
         msg_start,
         "take the slice as an 'in' or 'inout' parameter and pass s[a..b] or s.as_slice() at the call",
         start,
-        stop
+        stop,
     );
 }
 
 fn lower(byte: u8) -> u8 {
     if byte >= 65 && byte <= 90 {
-        wrapping_add(byte, 32)
+        byte +% 32
     } else {
         byte
     }
 }
 
-// Writes `sym` ASCII-lowercased (Rust lowercases the whole message).
+// Writes `sym` ASCII-lowercased.
 fn write_lower(in names: Names, sym: u32, inout r#out: ChunkSeq[u8]) {
     let start = names.start(sym);
     let end = names.end(sym);
@@ -854,7 +861,7 @@ pub fn seq_check_world(
     in names: Names,
     in world: World,
     in sigs: Sigs,
-    inout diags: Diags
+    inout diags: Diags,
 ) {
     let known = world.k;
     for i in 0..sigs.sigs.len() {
@@ -921,7 +928,7 @@ pub fn seq_check_world(
                         code_start,
                         msg_start,
                         sigs.adt_span_start(i),
-                        sigs.adt_span_stop(i)
+                        sigs.adt_span_stop(i),
                     );
                 }
             }
@@ -939,7 +946,7 @@ fn str_second_class_close(
     code_start: u64,
     msg_start: u64,
     start: u64,
-    stop: u64
+    stop: u64,
 ) {
     diags.close(code_start, msg_start, STR_SECOND_CLASS_HELP, start, stop);
 }
@@ -956,7 +963,7 @@ pub fn strings_check_world(
     in world: World,
     in sigs: Sigs,
     in bodies: StrBodies,
-    inout diags: Diags
+    inout diags: Diags,
 ) -> bool {
     let known = world.k;
     let mut str_result = false;
@@ -1016,7 +1023,7 @@ pub fn strings_check_world(
                         code_start,
                         msg_start,
                         sigs.adt_span_start(i),
-                        sigs.adt_span_stop(i)
+                        sigs.adt_span_stop(i),
                     );
                 }
             }

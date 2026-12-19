@@ -1,4 +1,4 @@
-"""Track remaining Cargo edges and audit the shipped compiler for #3607."""
+"""Track remaining Cargo edges to Cranelift and audit the shipped compiler."""
 
 load("./lib/bazel_exec.axl", "VESPER", "executable")
 load("./lib/process.axl", "capture", "root_path")
@@ -21,6 +21,9 @@ _AUXILIARY_LOCKS = [
     "crates/vesper-prism-h3/interop/Cargo.lock",
     "tools/logos42/Cargo.lock",
 ]
+# Manually invoked Cranelift oracles. They are not part of the root workspace,
+# Bazel or CI, so their lock may carry Cranelift. Every other lock may not.
+_MANUAL_ORACLES = "tools/cranelift-oracles/"
 _SHIPPED_COMPILER = "//:vesper_shipped_compiler"
 _PURE_PROVIDER = "//packages/vesper-cranelift-native:"
 _VCL_PREFIX = "vcl_"
@@ -34,58 +37,39 @@ _ELF_ENTRY = "_start"
 # Delete each entry with the edge it describes. Exact equality catches stale
 # entries too, so a dependency removed today cannot silently return tomorrow.
 # Include paths through ordinary libraries as well as the shim and Wasmtime.
-_NATIVE = ["cranelift-codegen", "cranelift-frontend", "cranelift-module", "cranelift-native", "cranelift-object"]
-_VERIFIER = ["cranelift-codegen", "dev:cranelift-frontend"]
 _WASM = ["wasmtime", "wasmtime-wasi"]
 _WASM_TEST = ["dev:" + name for name in _WASM]
 
 # A new transitive release of the backend can hide behind an unchanged
 # first hop. Pin the actual resolved packages independently of the edges.
-_NATIVE_VERSION = "0.125.4"
 _WASMTIME_CODEGEN_VERSION = "0.138.1"
-_BOTH = [_NATIVE_VERSION, _WASMTIME_CODEGEN_VERSION]
 _REMAINING_PACKAGES = {
-    "cranelift-assembler-x64": _BOTH,
-    "cranelift-assembler-x64-meta": _BOTH,
-    "cranelift-bforest": _BOTH,
-    "cranelift-bitset": _BOTH,
-    "cranelift-codegen": _BOTH,
-    "cranelift-codegen-meta": _BOTH,
-    "cranelift-codegen-shared": _BOTH,
-    "cranelift-control": _BOTH,
-    "cranelift-entity": _BOTH,
-    "cranelift-frontend": _BOTH,
-    "cranelift-isle": _BOTH,
-    "cranelift-module": [_NATIVE_VERSION],
-    "cranelift-native": _BOTH,
-    "cranelift-object": [_NATIVE_VERSION],
-    "cranelift-srcgen": _BOTH,
+    "cranelift-assembler-x64": [_WASMTIME_CODEGEN_VERSION],
+    "cranelift-assembler-x64-meta": [_WASMTIME_CODEGEN_VERSION],
+    "cranelift-bforest": [_WASMTIME_CODEGEN_VERSION],
+    "cranelift-bitset": [_WASMTIME_CODEGEN_VERSION],
+    "cranelift-codegen": [_WASMTIME_CODEGEN_VERSION],
+    "cranelift-codegen-meta": [_WASMTIME_CODEGEN_VERSION],
+    "cranelift-codegen-shared": [_WASMTIME_CODEGEN_VERSION],
+    "cranelift-control": [_WASMTIME_CODEGEN_VERSION],
+    "cranelift-entity": [_WASMTIME_CODEGEN_VERSION],
+    "cranelift-frontend": [_WASMTIME_CODEGEN_VERSION],
+    "cranelift-isle": [_WASMTIME_CODEGEN_VERSION],
+    "cranelift-native": [_WASMTIME_CODEGEN_VERSION],
+    "cranelift-srcgen": [_WASMTIME_CODEGEN_VERSION],
     _WASMTIME_BACKEND: ["51.0.1"],
-    _SHIM: ["0.1.0"],
 }
 _REMAINING = {
-    "vesper-aegis": ["vesper-vault"],
-    "vesper-chrono": ["dev:vesper-fiber-codegen"],
-    _SHIM: _NATIVE,
-    "vesper-fiber-abi": ["dev:vesper-fiber-codegen"],
-    "vesper-fiber-codegen": _NATIVE + [_SHIM],
     "vesper-forge": ["vesper-loom-sandbox"],
     "vesper-forge-runner": ["vesper-forge", "vesper-loom-sandbox"],
-    "vesper-gpu-compute": ["vesper-kinetic"],
-    # Main gained the Slang guest in #7407. It needs Wasm exceptions
-    # (exnref), which the serial Wasmi host cannot execute.
+    # The Slang guest needs Wasm exceptions (exnref), which
+    # the serial Wasmi host cannot execute.
     "vesper-ignis-shader": ["vesper-loom-sandbox"],
     "vesper-ignis-vulkan": ["vesper-ignis-shader"],
-    "vesper-kinetic": _VERIFIER,
-    "vesper-kinetic-gpu": ["vesper-gpu-compute", "vesper-kinetic"],
     "vesper-loom-sandbox": _WASM,
-    "vesper-native-encoder-tests": ["dev:" + name for name in _NATIVE + [_SHIM, "vesper-native-machine"]],
-    "vesper-native-machine": ["cranelift-codegen", "cranelift-module"],
     _NEXUS: ["wasmtime"],
-    "vesper-silicon": _VERIFIER,
     "vesper-stage2-gate": _WASM_TEST,
     _RUNNER: ["dev:wasmtime-wasi", "wasmtime"],
-    "vesper-vault": _VERIFIER,
 }
 
 # Cargo cannot see the prebuilt Wasmtime CLI in the Stage 2 build. Track the workspace targets
@@ -100,12 +84,10 @@ _SHIPPED_HOSTS = (
 )
 _REMAINING_HOSTS = [
     "//:exe_builder",
-    "//:port_builder",
     "//:shipped_receipt_unix",
     "//:shipped_stage2_receipt_unix",
     "//:stage2_compiler",
     "//:vesper_shipped_stage2",
-    "//tools/bazel:stage2_port_tools",
 ]
 
 def is_cranelift(name):
@@ -212,14 +194,18 @@ def _check_lockfiles(ctx, root, allowed):
         lock_path = manifest[:-len(_MANIFEST)] + _ROOT_LOCK
         if lock_path not in locks:
             fail("Missing independent Cargo workspace lockfile: " + lock_path)
+    audited = 0
     for path in locks:
+        if path.startswith(_MANUAL_ORACLES):
+            continue
+        audited += 1
         lock = json.decode(capture(ctx, "yq", [
             "eval", "--input-format", "toml", "--output-format", "json", root + "/" + path,
         ], root))
         errors = _lock_errors(lock, allowed if path == _ROOT_LOCK else {})
         if errors:
             ctx.std.process.exit(1, "%s\n%s" % (path, "\n".join(errors)))
-    print("Audited %d Cargo lockfiles, with exceptions confined to the root workspace" % len(locks))
+    print("Audited %d Cargo lockfiles, with exceptions confined to the root workspace" % audited)
 
 def _bazel_labels(output):
     # cquery includes an opaque configuration hash after the label.

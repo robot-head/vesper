@@ -1058,6 +1058,63 @@ impl<'a> BlkStateRef<'a> {
     }
 }
 
+/// Owned handle of a Vesper `GuestLayout` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_aether_GuestLayout_drop`.
+pub struct GuestLayout {
+    words: [u64; 2],
+}
+
+impl GuestLayout {
+    /// # Safety
+    /// `words` must hold a `GuestLayout` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 2];
+        owned.copy_from_slice(&words[..2]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> GuestLayoutRef<'_> {
+        GuestLayoutRef { words: &self.words }
+    }
+}
+
+impl Drop for GuestLayout {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_aether_GuestLayout_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for GuestLayout {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("GuestLayout { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for GuestLayout {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for GuestLayout {}
+
+/// A borrowed view of a Vesper `GuestLayout` value, read in place.
+#[derive(Clone, Copy)]
+pub struct GuestLayoutRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> GuestLayoutRef<'a> {
+    pub fn table(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[0]) }
+    }
+    pub fn pairs(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[1]) }
+    }
+}
+
 /// Owned handle of a Vesper `MmioState` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_aether_MmioState_drop`.
 pub struct MmioState {
@@ -1240,6 +1297,201 @@ impl<'a> NetStateRef<'a> {
     }
 }
 
+/// Owned handle of a Vesper `SnapshotIndex` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_aether_SnapshotIndex_drop`.
+pub struct SnapshotIndex {
+    words: [u64; 3],
+}
+
+impl SnapshotIndex {
+    /// # Safety
+    /// `words` must hold a `SnapshotIndex` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 3];
+        owned.copy_from_slice(&words[..3]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> SnapshotIndexRef<'_> {
+        SnapshotIndexRef { words: &self.words }
+    }
+}
+
+impl Drop for SnapshotIndex {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_aether_SnapshotIndex_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for SnapshotIndex {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SnapshotIndex { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for SnapshotIndex {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for SnapshotIndex {}
+
+/// A borrowed view of a Vesper `SnapshotIndex` value, read in place.
+#[derive(Clone, Copy)]
+pub struct SnapshotIndexRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> SnapshotIndexRef<'a> {
+    pub fn rows(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[0]) }
+    }
+    pub fn by_id(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[1]) }
+    }
+    pub fn by_start(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[2]) }
+    }
+}
+
+/// Owned handle of a Vesper `SnapshotMappings` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_aether_SnapshotMappings_drop`.
+pub struct SnapshotMappings {
+    words: [u64; 12],
+}
+
+impl SnapshotMappings {
+    /// # Safety
+    /// `words` must hold a `SnapshotMappings` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 12];
+        owned.copy_from_slice(&words[..12]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> SnapshotMappingsRef<'_> {
+        SnapshotMappingsRef { words: &self.words }
+    }
+}
+
+impl Drop for SnapshotMappings {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_aether_SnapshotMappings_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for SnapshotMappings {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SnapshotMappings { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for SnapshotMappings {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for SnapshotMappings {}
+
+/// A borrowed view of a Vesper `SnapshotMappings` value, read in place.
+#[derive(Clone, Copy)]
+pub struct SnapshotMappingsRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> SnapshotMappingsRef<'a> {
+    pub fn received(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[0..])
+    }
+    pub fn remaining(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[1..])
+    }
+    pub fn shared(&self) -> Option<crate::port_types::SnapshotBlob> {
+        let w: &'a [u64] = self.words;
+        <Option<crate::port_types::SnapshotBlob> as Abi>::get(&w[2..])
+    }
+    pub fn positions(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[10]) }
+    }
+    pub fn blobs(&self) -> vesper_port_abi::SeqRef<'a, crate::port_types::SnapshotBlob> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[11]) }
+    }
+}
+
+/// Owned handle of a Vesper `VmGenIdState` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_aether_VmGenIdState_drop`.
+pub struct VmGenIdState {
+    words: [u64; 6],
+}
+
+impl VmGenIdState {
+    /// # Safety
+    /// `words` must hold a `VmGenIdState` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 6];
+        owned.copy_from_slice(&words[..6]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> VmGenIdStateRef<'_> {
+        VmGenIdStateRef { words: &self.words }
+    }
+}
+
+impl Drop for VmGenIdState {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_aether_VmGenIdState_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for VmGenIdState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("VmGenIdState { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for VmGenIdState {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for VmGenIdState {}
+
+/// A borrowed view of a Vesper `VmGenIdState` value, read in place.
+#[derive(Clone, Copy)]
+pub struct VmGenIdStateRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> VmGenIdStateRef<'a> {
+    pub fn history(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[0]) }
+    }
+    pub fn current(&self) -> Option<(u64, u64)> {
+        let w: &'a [u64] = self.words;
+        <Option<(u64, u64)> as Abi>::get(&w[1..])
+    }
+    pub fn pending(&self) -> bool {
+        let w: &'a [u64] = self.words;
+        <bool as Abi>::get(&w[4..])
+    }
+    pub fn notifications(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[5..])
+    }
+}
+
 /// Owned handle of a Vesper `VsockState` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_aether_VsockState_drop`.
 pub struct VsockState {
@@ -1362,6 +1614,7 @@ const _: () = assert!(<Result<(u32, u64), crate::port_types::BundleFault> as Abi
 const _: () = assert!(<Result<(u32, u64), crate::port_types::PvhFault> as Abi>::WORDS == 4);
 const _: () = assert!(<Result<(u64, bool), crate::port_types::HotFault> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<crate::port_types::BootCpuState, crate::port_types::PvhFault> as Abi>::WORDS == 39);
+const _: () = assert!(<Result<crate::port_types::SnapshotPage, crate::port_types::SnapshotFault> as Abi>::WORDS == 9);
 const _: () = assert!(<Result<u32, crate::port_types::SeccompFault> as Abi>::WORDS == 4);
 const _: () = assert!(<Result<u64, crate::port_types::HotFault> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<u64, crate::port_types::MemFault> as Abi>::WORDS == 4);
@@ -1412,8 +1665,12 @@ unsafe extern "C" {
     fn vesper_aether_seq_free(seq: i64) -> i64;
     fn vesper_aether_live_allocations() -> i64;
     fn vesper_aether_BlkState_drop(value: *mut u64) -> i64;
+    fn vesper_aether_GuestLayout_drop(value: *mut u64) -> i64;
     fn vesper_aether_MmioState_drop(value: *mut u64) -> i64;
     fn vesper_aether_NetState_drop(value: *mut u64) -> i64;
+    fn vesper_aether_SnapshotIndex_drop(value: *mut u64) -> i64;
+    fn vesper_aether_SnapshotMappings_drop(value: *mut u64) -> i64;
+    fn vesper_aether_VmGenIdState_drop(value: *mut u64) -> i64;
     fn vesper_aether_VsockState_drop(value: *mut u64) -> i64;
     fn vesper_aether_blk_activate(st: *mut u64, features: i64) -> i64;
     fn vesper_aether_blk_config_space(disk_bytes: i64, read_only: i64, queues: i64, out: *mut u64) -> i64;
@@ -1433,9 +1690,12 @@ unsafe extern "C" {
     fn vesper_aether_fork_validate_layout(result: *mut u64, pages: i64, page: i64, offset: i64, page_bytes: i64, max_pages: i64) -> i64;
     fn vesper_aether_fork_validate_ticket(result: *mut u64, epoch: i64, generation: *mut u64, clone_epoch: i64, clone_id: *mut u64, reseeded: i64) -> i64;
     fn vesper_aether_fork_write_page(base: *mut u64, within: i64, input: *mut u64, page: *mut u64) -> i64;
+    fn vesper_aether_guest_mem_build(result: *mut u64, layout: *mut u64, result: *mut u64) -> i64;
+    fn vesper_aether_guest_mem_empty(result: *mut u64) -> i64;
     fn vesper_aether_guest_mem_locate(result: *mut u64, table: *mut u64, gpa: i64, len: i64) -> i64;
     fn vesper_aether_guest_mem_plan(result: *mut u64, layout: *mut u64, out_table: *mut u64) -> i64;
     fn vesper_aether_guest_mem_read(result: *mut u64, table: *mut u64, gpa: i64, memory: *mut u64, bytes: *mut u64) -> i64;
+    fn vesper_aether_guest_mem_read_le(result: *mut u64, table: *mut u64, gpa: i64, len: i64, memory: *mut u64) -> i64;
     fn vesper_aether_guest_mem_write(result: *mut u64, table: *mut u64, gpa: i64, bytes: *mut u64, memory: *mut u64) -> i64;
     fn vesper_aether_guest_mem_zero(result: *mut u64, table: *mut u64, gpa: i64, len: i64, memory: *mut u64) -> i64;
     fn vesper_aether_hotset_decode(result: *mut u64, bytes: *mut u64, expected: i64, pages: *mut u64) -> i64;
@@ -1495,18 +1755,31 @@ unsafe extern "C" {
     fn vesper_aether_snapshot_hotset_child(result: *mut u64, slots: *mut u64, name: *mut u64, blob: i64, length: i64, limit: i64) -> i64;
     fn vesper_aether_snapshot_hotset_entry(result: *mut u64, name: *mut u64) -> i64;
     fn vesper_aether_snapshot_hotset_record(result: *mut u64, slots: *mut u64, id: i64, count: i64) -> i64;
+    fn vesper_aether_snapshot_index_build(result: *mut u64, slots: *mut u64, index: *mut u64) -> i64;
+    fn vesper_aether_snapshot_index_empty(result: *mut u64) -> i64;
+    fn vesper_aether_snapshot_index_query(result: *mut u64, index: *mut u64, vm: i64, query: *mut u64) -> i64;
     fn vesper_aether_snapshot_limits(result: *mut u64, count: i64, limits: *mut u64, ceiling: *mut u64) -> i64;
     fn vesper_aether_snapshot_locate(result: *mut u64, table: *mut u64, vm: i64, query: *mut u64) -> i64;
     fn vesper_aether_snapshot_manifest_capacity(room: i64) -> i64;
     fn vesper_aether_snapshot_manifest_header(result: *mut u64, count: i64, output: *mut u64) -> i64;
     fn vesper_aether_snapshot_manifest_pages(result: *mut u64, pages: *mut u64, output: *mut u64) -> i64;
     fn vesper_aether_snapshot_manifest_slot(result: *mut u64, slot: *mut u64, output: *mut u64) -> i64;
+    fn vesper_aether_snapshot_mapping_at(result: *mut u64, mappings: *mut u64, index: i64) -> i64;
+    fn vesper_aether_snapshot_mappings_append(result: *mut u64, mappings: *mut u64, pages: *mut u64) -> i64;
+    fn vesper_aether_snapshot_mappings_new(result: *mut u64, slot: *mut u64) -> i64;
     fn vesper_aether_snapshot_overlaps(result: *mut u64, slots: *mut u64) -> i64;
     fn vesper_aether_snapshot_pages(result: *mut u64, slot: *mut u64, first: i64, pages: *mut u64, max_bytes: i64) -> i64;
     fn vesper_aether_snapshot_same_object(a: *mut u64, b: *mut u64) -> i64;
     fn vesper_aether_snapshot_slot(result: *mut u64, slot: *mut u64, limits: *mut u64, total: i64) -> i64;
+    fn vesper_aether_vmgenid_at(result: *mut u64, st: *mut u64, index: i64) -> i64;
+    fn vesper_aether_vmgenid_current(result: *mut u64, st: *mut u64) -> i64;
     fn vesper_aether_vmgenid_encode(lo: i64, hi: i64, out: *mut u64) -> i64;
+    fn vesper_aether_vmgenid_new(result: *mut u64) -> i64;
+    fn vesper_aether_vmgenid_notifications(st: *mut u64) -> i64;
+    fn vesper_aether_vmgenid_pending(st: *mut u64) -> i64;
     fn vesper_aether_vmgenid_publish(result: *mut u64, lo: i64, hi: i64, seen: i64, notify: i64, guest: *mut u64, pending: *mut u64, notifications: *mut u64) -> i64;
+    fn vesper_aether_vmgenid_take(st: *mut u64) -> i64;
+    fn vesper_aether_vmgenid_update(result: *mut u64, st: *mut u64, lo: i64, hi: i64, notify: i64, guest: *mut u64) -> i64;
     fn vesper_aether_vmgenid_valid_addr(gpa: i64) -> i64;
     fn vesper_aether_vq_packed_walk(result: *mut u64, mem: *mut u64, regions: *mut u64, busy: *mut u64, desc: i64, size: i64, index: i64, wrap: i64, occupied: i64, hint: i64, indirect_ok: i64, max_desc: i64, max_bytes: i64, max_work: i64, out: *mut u64) -> i64;
     fn vesper_aether_vq_split_walk(result: *mut u64, mem: *mut u64, regions: *mut u64, busy: *mut u64, desc: i64, driver: i64, size: i64, last_avail: i64, hint: i64, indirect_ok: i64, max_desc: i64, max_bytes: i64, max_work: i64, out: *mut u64) -> i64;
@@ -1533,6 +1806,125 @@ unsafe extern "C" {
     fn vesper_aether_vsock_stats(result: *mut u64, st: *mut u64) -> i64;
     fn vesper_aether_vsock_transport_reset(st: *mut u64) -> i64;
     fn vesper_aether_vsock_validate_packet(h: *mut u64, payload_len: i64, guest_cid: i64) -> i64;
+    fn vesper_aether_BLK_CONFIG_BYTES() -> i64;
+    fn vesper_aether_BLK_F_FLUSH() -> i64;
+    fn vesper_aether_BLK_F_MQ() -> i64;
+    fn vesper_aether_BLK_F_RO() -> i64;
+    fn vesper_aether_BLK_HEADER_BYTES() -> i64;
+    fn vesper_aether_BLK_ID_BYTES() -> i64;
+    fn vesper_aether_BLK_MAX_QUEUES() -> i64;
+    fn vesper_aether_BLK_QUEUE_SIZE() -> i64;
+    fn vesper_aether_BLK_SECTOR_BYTES() -> i64;
+    fn vesper_aether_BLK_T_FLUSH() -> i64;
+    fn vesper_aether_BLK_T_IN() -> i64;
+    fn vesper_aether_BLK_T_OUT() -> i64;
+    fn vesper_aether_BOOT_GDT_BYTES() -> i64;
+    fn vesper_aether_BOOT_GDT_GPA() -> i64;
+    fn vesper_aether_CMDLINE_GPA() -> i64;
+    fn vesper_aether_CMDLINE_MAX_BYTES() -> i64;
+    fn vesper_aether_CODE_LIMIT_SELECTOR() -> i64;
+    fn vesper_aether_CR0_PE_ET() -> i64;
+    fn vesper_aether_DATA_LIMIT_SELECTOR() -> i64;
+    fn vesper_aether_ELF_HEADER_BYTES() -> i64;
+    fn vesper_aether_FLAT_SEGMENT_FLAGS() -> i64;
+    fn vesper_aether_HOTSET_HEADER_BYTES() -> i64;
+    fn vesper_aether_HOTSET_INDEX_BYTES() -> i64;
+    fn vesper_aether_INFO_BYTES() -> i64;
+    fn vesper_aether_INFO_VERSION() -> i64;
+    fn vesper_aether_KVM_MEM_READONLY() -> i64;
+    fn vesper_aether_MAP_BYTES() -> i64;
+    fn vesper_aether_MAX_PHDRS() -> i64;
+    fn vesper_aether_MEMMAP_GPA() -> i64;
+    fn vesper_aether_MMIO_CONFIG() -> i64;
+    fn vesper_aether_MMIO_DO_ACTIVATE() -> i64;
+    fn vesper_aether_MMIO_DO_CONFIG() -> i64;
+    fn vesper_aether_MMIO_DO_NOTIFY() -> i64;
+    fn vesper_aether_MMIO_DO_NOTIFY_DATA() -> i64;
+    fn vesper_aether_MMIO_DO_QUEUE_RESET() -> i64;
+    fn vesper_aether_MMIO_DO_READY_OFF() -> i64;
+    fn vesper_aether_MMIO_DO_READY_ON() -> i64;
+    fn vesper_aether_MMIO_DO_RESET() -> i64;
+    fn vesper_aether_MMIO_F_EVENT_IDX() -> i64;
+    fn vesper_aether_MMIO_F_INDIRECT_DESC() -> i64;
+    fn vesper_aether_MMIO_F_IN_ORDER() -> i64;
+    fn vesper_aether_MMIO_F_NOTIFICATION_DATA() -> i64;
+    fn vesper_aether_MMIO_F_RING_PACKED() -> i64;
+    fn vesper_aether_MMIO_F_RING_RESET() -> i64;
+    fn vesper_aether_MMIO_KIND_MASK() -> i64;
+    fn vesper_aether_MMIO_OK() -> i64;
+    fn vesper_aether_MMIO_PAYLOAD_SHIFT() -> i64;
+    fn vesper_aether_MMIO_STATUS_DRIVER_OK() -> i64;
+    fn vesper_aether_MMIO_STATUS_FEATURES_OK() -> i64;
+    fn vesper_aether_MMIO_VIRTIO_F_VERSION_1() -> i64;
+    fn vesper_aether_MMIO_WINDOW_BYTES() -> i64;
+    fn vesper_aether_NET_CONFIG_BYTES() -> i64;
+    fn vesper_aether_NET_ETHERNET_HEADER_BYTES() -> i64;
+    fn vesper_aether_NET_F_CTRL_VQ() -> i64;
+    fn vesper_aether_NET_F_MQ() -> i64;
+    fn vesper_aether_NET_F_MRG_RXBUF() -> i64;
+    fn vesper_aether_NET_HDR_BYTES() -> i64;
+    fn vesper_aether_NET_MAX_MTU() -> i64;
+    fn vesper_aether_NET_MAX_PAIRS() -> i64;
+    fn vesper_aether_NET_MIN_MTU() -> i64;
+    fn vesper_aether_NET_QUEUE_SIZE() -> i64;
+    fn vesper_aether_NET_Q_CTRL() -> i64;
+    fn vesper_aether_NET_Q_NONE() -> i64;
+    fn vesper_aether_NET_Q_RX() -> i64;
+    fn vesper_aether_NET_Q_TX() -> i64;
+    fn vesper_aether_NET_RX_BACKLOG() -> i64;
+    fn vesper_aether_NET_RX_MORE() -> i64;
+    fn vesper_aether_NET_RX_NO_HEADER() -> i64;
+    fn vesper_aether_NET_RX_ONE() -> i64;
+    fn vesper_aether_NET_RX_SMALL() -> i64;
+    fn vesper_aether_NET_TX_ACCEPT() -> i64;
+    fn vesper_aether_PF_R() -> i64;
+    fn vesper_aether_PF_X() -> i64;
+    fn vesper_aether_PHDR_BYTES() -> i64;
+    fn vesper_aether_PVH_CODE_START() -> i64;
+    fn vesper_aether_PVH_LOAD_FLAGS() -> i64;
+    fn vesper_aether_RAM_PAIR_WORDS() -> i64;
+    fn vesper_aether_RESERVED_FLAGS() -> i64;
+    fn vesper_aether_START_INFO_GPA() -> i64;
+    fn vesper_aether_TSS_LIMIT_SELECTOR() -> i64;
+    fn vesper_aether_VQ_BUFFER_WORDS() -> i64;
+    fn vesper_aether_VQ_DESCRIPTOR_BYTES() -> i64;
+    fn vesper_aether_VQ_FLAG_AVAIL() -> i64;
+    fn vesper_aether_VQ_FLAG_INDIRECT() -> i64;
+    fn vesper_aether_VQ_FLAG_NEXT() -> i64;
+    fn vesper_aether_VQ_FLAG_USED() -> i64;
+    fn vesper_aether_VQ_FLAG_WRITE() -> i64;
+    fn vesper_aether_VQ_HEADER() -> i64;
+    fn vesper_aether_VQ_HIGH_SHIFT() -> i64;
+    fn vesper_aether_VQ_INDEX_MASK() -> i64;
+    fn vesper_aether_VQ_LENGTH_MASK() -> i64;
+    fn vesper_aether_VQ_LOW_SHIFT() -> i64;
+    fn vesper_aether_VQ_TAIL_OFFSET() -> i64;
+    fn vesper_aether_VQ_WRAP_BIT() -> i64;
+    fn vesper_aether_VSOCK_ACT_FULL() -> i64;
+    fn vesper_aether_VSOCK_ACT_MESSAGE() -> i64;
+    fn vesper_aether_VSOCK_ACT_MESSAGE_EOR() -> i64;
+    fn vesper_aether_VSOCK_ACT_PARTIAL() -> i64;
+    fn vesper_aether_VSOCK_ACT_REMOVED() -> i64;
+    fn vesper_aether_VSOCK_ACT_STREAM() -> i64;
+    fn vesper_aether_VSOCK_F_SEQPACKET() -> i64;
+    fn vesper_aether_VSOCK_HEADER_BYTES() -> i64;
+    fn vesper_aether_VSOCK_HOST_BUF_ALLOC() -> i64;
+    fn vesper_aether_VSOCK_HOST_CID() -> i64;
+    fn vesper_aether_VSOCK_MAX_CONNECTIONS() -> i64;
+    fn vesper_aether_VSOCK_MAX_QUEUED_MESSAGES() -> i64;
+    fn vesper_aether_VSOCK_OP_CREDIT_UPDATE() -> i64;
+    fn vesper_aether_VSOCK_OP_REQUEST() -> i64;
+    fn vesper_aether_VSOCK_OP_RESPONSE() -> i64;
+    fn vesper_aether_VSOCK_OP_RST() -> i64;
+    fn vesper_aether_VSOCK_OP_RW() -> i64;
+    fn vesper_aether_VSOCK_OP_SHUTDOWN() -> i64;
+    fn vesper_aether_VSOCK_OUTBOX_LIMIT() -> i64;
+    fn vesper_aether_VSOCK_SEQ_EOM() -> i64;
+    fn vesper_aether_VSOCK_SEQ_EOR() -> i64;
+    fn vesper_aether_VSOCK_SHUTDOWN_BOTH() -> i64;
+    fn vesper_aether_VSOCK_TYPE_SEQPACKET() -> i64;
+    fn vesper_aether_VSOCK_TYPE_STREAM() -> i64;
+    fn vesper_aether_XEN_ELFNOTE_PHYS32_ENTRY() -> i64;
 }
 
 /// The sequence runtime of the Vesper library `aether`.
@@ -1732,6 +2124,26 @@ pub fn fork_write_page(base: &[u8], within: u64, input: &[u8], page: &mut [u8]) 
     raw as u64
 }
 
+/// Calls `guest_mem_build` of the Vesper library `aether` (`vesper_aether_guest_mem_build`).
+pub fn guest_mem_build(layout: &[u64], result: &mut GuestLayout) -> Result<u64, crate::port_types::MemFault> {
+    let mut result_ = [0u64; 4];
+    // SAFETY: `vesper_aether_guest_mem_build` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(layout, |view_layout| unsafe { vesper_aether_guest_mem_build(result_.as_mut_ptr(), view_layout, result.words.as_mut_ptr()) });
+    <Result<u64, crate::port_types::MemFault> as Abi>::get(&result_[0..])
+}
+
+/// Calls `guest_mem_empty` of the Vesper library `aether` (`vesper_aether_guest_mem_empty`).
+pub fn guest_mem_empty() -> GuestLayout {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_aether_guest_mem_empty` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_guest_mem_empty(result.as_mut_ptr()) };
+    unsafe { GuestLayout::from_words(&result[0..]) }
+}
+
 /// Calls `guest_mem_locate` of the Vesper library `aether` (`vesper_aether_guest_mem_locate`).
 pub fn guest_mem_locate(table: &[u64], gpa: u64, len: u64) -> Result<u64, crate::port_types::MemFault> {
     let mut result = [0u64; 4];
@@ -1760,6 +2172,16 @@ pub fn guest_mem_read(table: &[u64], gpa: u64, memory: &[u8], bytes: &mut [u8]) 
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(table, |view_table| vesper_port_abi::with_slice(memory, |view_memory| vesper_port_abi::with_slice_mut(bytes, |view_bytes| unsafe { vesper_aether_guest_mem_read(result.as_mut_ptr(), view_table, gpa as i64, view_memory, view_bytes) })));
     <Result<(), crate::port_types::MemFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `guest_mem_read_le` of the Vesper library `aether` (`vesper_aether_guest_mem_read_le`).
+pub fn guest_mem_read_le(table: &[u64], gpa: u64, len: u64, memory: &[u8]) -> Result<u64, crate::port_types::MemFault> {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_aether_guest_mem_read_le` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(table, |view_table| vesper_port_abi::with_slice(memory, |view_memory| unsafe { vesper_aether_guest_mem_read_le(result.as_mut_ptr(), view_table, gpa as i64, len as i64, view_memory) }));
+    <Result<u64, crate::port_types::MemFault> as Abi>::get(&result[0..])
 }
 
 /// Calls `guest_mem_write` of the Vesper library `aether` (`vesper_aether_guest_mem_write`).
@@ -2339,6 +2761,39 @@ pub fn snapshot_hotset_record(slots: &[u64], id: u32, count: u64) -> Option<crat
     <Option<crate::port_types::BundleFault> as Abi>::get(&result[0..])
 }
 
+/// Calls `snapshot_index_build` of the Vesper library `aether` (`vesper_aether_snapshot_index_build`).
+pub fn snapshot_index_build(slots: &[crate::port_types::SnapshotSlot], index: &mut SnapshotIndex) -> Option<crate::port_types::SnapshotFault> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_aether_snapshot_index_build` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(slots, |view_slots| unsafe { vesper_aether_snapshot_index_build(result.as_mut_ptr(), view_slots, index.words.as_mut_ptr()) });
+    <Option<crate::port_types::SnapshotFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `snapshot_index_empty` of the Vesper library `aether` (`vesper_aether_snapshot_index_empty`).
+pub fn snapshot_index_empty() -> SnapshotIndex {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_aether_snapshot_index_empty` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_snapshot_index_empty(result.as_mut_ptr()) };
+    unsafe { SnapshotIndex::from_words(&result[0..]) }
+}
+
+/// Calls `snapshot_index_query` of the Vesper library `aether` (`vesper_aether_snapshot_index_query`).
+pub fn snapshot_index_query(index: &SnapshotIndex, vm: u64, query: crate::port_types::SnapshotQuery) -> Option<(u64, u64, u64)> {
+    let mut result = [0u64; 4];
+    let mut arg_index = index.words;
+    let mut arg_query = [0u64; <crate::port_types::SnapshotQuery as Abi>::WORDS];
+    Abi::put(&query, &mut arg_query);
+    // SAFETY: `vesper_aether_snapshot_index_query` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_snapshot_index_query(result.as_mut_ptr(), arg_index.as_mut_ptr(), vm as i64, arg_query.as_mut_ptr()) };
+    <Option<(u64, u64, u64)> as Abi>::get(&result[0..])
+}
+
 /// Calls `snapshot_limits` of the Vesper library `aether` (`vesper_aether_snapshot_limits`).
 pub fn snapshot_limits(count: u64, limits: crate::port_types::SnapshotLimits, ceiling: crate::port_types::SnapshotLimits) -> Option<crate::port_types::SnapshotFault> {
     let mut result = [0u64; 2];
@@ -2406,6 +2861,39 @@ pub fn snapshot_manifest_slot(slot: crate::port_types::SnapshotSlot, output: &mu
     <Option<u64> as Abi>::get(&result[0..])
 }
 
+/// Calls `snapshot_mapping_at` of the Vesper library `aether` (`vesper_aether_snapshot_mapping_at`).
+pub fn snapshot_mapping_at(mappings: &SnapshotMappings, index: u64) -> Result<crate::port_types::SnapshotPage, crate::port_types::SnapshotFault> {
+    let mut result = [0u64; 9];
+    let mut arg_mappings = mappings.words;
+    // SAFETY: `vesper_aether_snapshot_mapping_at` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_snapshot_mapping_at(result.as_mut_ptr(), arg_mappings.as_mut_ptr(), index as i64) };
+    <Result<crate::port_types::SnapshotPage, crate::port_types::SnapshotFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `snapshot_mappings_append` of the Vesper library `aether` (`vesper_aether_snapshot_mappings_append`).
+pub fn snapshot_mappings_append(mappings: &mut SnapshotMappings, pages: &[crate::port_types::SnapshotPage]) -> Option<crate::port_types::SnapshotFault> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_aether_snapshot_mappings_append` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(pages, |view_pages| unsafe { vesper_aether_snapshot_mappings_append(result.as_mut_ptr(), mappings.words.as_mut_ptr(), view_pages) });
+    <Option<crate::port_types::SnapshotFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `snapshot_mappings_new` of the Vesper library `aether` (`vesper_aether_snapshot_mappings_new`).
+pub fn snapshot_mappings_new(slot: crate::port_types::SnapshotSlot) -> SnapshotMappings {
+    let mut result = [0u64; 12];
+    let mut arg_slot = [0u64; <crate::port_types::SnapshotSlot as Abi>::WORDS];
+    Abi::put(&slot, &mut arg_slot);
+    // SAFETY: `vesper_aether_snapshot_mappings_new` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_snapshot_mappings_new(result.as_mut_ptr(), arg_slot.as_mut_ptr()) };
+    unsafe { SnapshotMappings::from_words(&result[0..]) }
+}
+
 /// Calls `snapshot_overlaps` of the Vesper library `aether` (`vesper_aether_snapshot_overlaps`).
 pub fn snapshot_overlaps(slots: &[crate::port_types::SnapshotSlot]) -> Option<crate::port_types::SnapshotFault> {
     let mut result = [0u64; 2];
@@ -2455,6 +2943,28 @@ pub fn snapshot_slot(slot: crate::port_types::SnapshotSlot, limits: crate::port_
     <Result<u64, crate::port_types::SnapshotFault> as Abi>::get(&result[0..])
 }
 
+/// Calls `vmgenid_at` of the Vesper library `aether` (`vesper_aether_vmgenid_at`).
+pub fn vmgenid_at(st: &VmGenIdState, index: u64) -> Option<(u64, u64)> {
+    let mut result = [0u64; 3];
+    let mut arg_st = st.words;
+    // SAFETY: `vesper_aether_vmgenid_at` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_vmgenid_at(result.as_mut_ptr(), arg_st.as_mut_ptr(), index as i64) };
+    <Option<(u64, u64)> as Abi>::get(&result[0..])
+}
+
+/// Calls `vmgenid_current` of the Vesper library `aether` (`vesper_aether_vmgenid_current`).
+pub fn vmgenid_current(st: &VmGenIdState) -> Option<(u64, u64)> {
+    let mut result = [0u64; 3];
+    let mut arg_st = st.words;
+    // SAFETY: `vesper_aether_vmgenid_current` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_vmgenid_current(result.as_mut_ptr(), arg_st.as_mut_ptr()) };
+    <Option<(u64, u64)> as Abi>::get(&result[0..])
+}
+
 /// Calls `vmgenid_encode` of the Vesper library `aether` (`vesper_aether_vmgenid_encode`).
 pub fn vmgenid_encode(lo: u64, hi: u64, out: &mut [u8]) -> u64 {
     // SAFETY: `vesper_aether_vmgenid_encode` has exactly this signature in the export ABI; every
@@ -2462,6 +2972,36 @@ pub fn vmgenid_encode(lo: u64, hi: u64, out: &mut [u8]) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_aether_vmgenid_encode(lo as i64, hi as i64, view_out) });
     raw as u64
+}
+
+/// Calls `vmgenid_new` of the Vesper library `aether` (`vesper_aether_vmgenid_new`).
+pub fn vmgenid_new() -> VmGenIdState {
+    let mut result = [0u64; 6];
+    // SAFETY: `vesper_aether_vmgenid_new` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_vmgenid_new(result.as_mut_ptr()) };
+    unsafe { VmGenIdState::from_words(&result[0..]) }
+}
+
+/// Calls `vmgenid_notifications` of the Vesper library `aether` (`vesper_aether_vmgenid_notifications`).
+pub fn vmgenid_notifications(st: &VmGenIdState) -> u64 {
+    let mut arg_st = st.words;
+    // SAFETY: `vesper_aether_vmgenid_notifications` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_vmgenid_notifications(arg_st.as_mut_ptr()) };
+    raw as u64
+}
+
+/// Calls `vmgenid_pending` of the Vesper library `aether` (`vesper_aether_vmgenid_pending`).
+pub fn vmgenid_pending(st: &VmGenIdState) -> bool {
+    let mut arg_st = st.words;
+    // SAFETY: `vesper_aether_vmgenid_pending` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_vmgenid_pending(arg_st.as_mut_ptr()) };
+    raw != 0
 }
 
 /// Calls `vmgenid_publish` of the Vesper library `aether` (`vesper_aether_vmgenid_publish`).
@@ -2477,6 +3017,25 @@ pub fn vmgenid_publish(lo: u64, hi: u64, seen: bool, notify: bool, guest: &mut [
     let raw = vesper_port_abi::with_slice_mut(guest, |view_guest| unsafe { vesper_aether_vmgenid_publish(result.as_mut_ptr(), lo as i64, hi as i64, seen as i64, notify as i64, view_guest, arg_pending.as_mut_ptr(), arg_notifications.as_mut_ptr()) });
     *pending = <bool as Abi>::get(&arg_pending);
     *notifications = <u64 as Abi>::get(&arg_notifications);
+    <Result<(), crate::port_types::VmGenIdFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `vmgenid_take` of the Vesper library `aether` (`vesper_aether_vmgenid_take`).
+pub fn vmgenid_take(st: &mut VmGenIdState) -> bool {
+    // SAFETY: `vesper_aether_vmgenid_take` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_vmgenid_take(st.words.as_mut_ptr()) };
+    raw != 0
+}
+
+/// Calls `vmgenid_update` of the Vesper library `aether` (`vesper_aether_vmgenid_update`).
+pub fn vmgenid_update(st: &mut VmGenIdState, lo: u64, hi: u64, notify: bool, guest: &mut [u8]) -> Result<(), crate::port_types::VmGenIdFault> {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_aether_vmgenid_update` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(guest, |view_guest| unsafe { vesper_aether_vmgenid_update(result.as_mut_ptr(), st.words.as_mut_ptr(), lo as i64, hi as i64, notify as i64, view_guest) });
     <Result<(), crate::port_types::VmGenIdFault> as Abi>::get(&result[0..])
 }
 
@@ -2730,6 +3289,1077 @@ pub fn vsock_validate_packet(h: crate::port_types::VsockHeader, payload_len: u64
     raw != 0
 }
 
+/// Calls `BLK_CONFIG_BYTES` of the Vesper library `aether` (`vesper_aether_BLK_CONFIG_BYTES`).
+pub fn BLK_CONFIG_BYTES() -> u64 {
+    // SAFETY: `vesper_aether_BLK_CONFIG_BYTES` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_BLK_CONFIG_BYTES() };
+    raw as u64
+}
+
+/// Calls `BLK_F_FLUSH` of the Vesper library `aether` (`vesper_aether_BLK_F_FLUSH`).
+pub fn BLK_F_FLUSH() -> u64 {
+    // SAFETY: `vesper_aether_BLK_F_FLUSH` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_BLK_F_FLUSH() };
+    raw as u64
+}
+
+/// Calls `BLK_F_MQ` of the Vesper library `aether` (`vesper_aether_BLK_F_MQ`).
+pub fn BLK_F_MQ() -> u64 {
+    // SAFETY: `vesper_aether_BLK_F_MQ` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_BLK_F_MQ() };
+    raw as u64
+}
+
+/// Calls `BLK_F_RO` of the Vesper library `aether` (`vesper_aether_BLK_F_RO`).
+pub fn BLK_F_RO() -> u64 {
+    // SAFETY: `vesper_aether_BLK_F_RO` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_BLK_F_RO() };
+    raw as u64
+}
+
+/// Calls `BLK_HEADER_BYTES` of the Vesper library `aether` (`vesper_aether_BLK_HEADER_BYTES`).
+pub fn BLK_HEADER_BYTES() -> u64 {
+    // SAFETY: `vesper_aether_BLK_HEADER_BYTES` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_BLK_HEADER_BYTES() };
+    raw as u64
+}
+
+/// Calls `BLK_ID_BYTES` of the Vesper library `aether` (`vesper_aether_BLK_ID_BYTES`).
+pub fn BLK_ID_BYTES() -> u64 {
+    // SAFETY: `vesper_aether_BLK_ID_BYTES` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_BLK_ID_BYTES() };
+    raw as u64
+}
+
+/// Calls `BLK_MAX_QUEUES` of the Vesper library `aether` (`vesper_aether_BLK_MAX_QUEUES`).
+pub fn BLK_MAX_QUEUES() -> u16 {
+    // SAFETY: `vesper_aether_BLK_MAX_QUEUES` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_BLK_MAX_QUEUES() };
+    raw as u16
+}
+
+/// Calls `BLK_QUEUE_SIZE` of the Vesper library `aether` (`vesper_aether_BLK_QUEUE_SIZE`).
+pub fn BLK_QUEUE_SIZE() -> u16 {
+    // SAFETY: `vesper_aether_BLK_QUEUE_SIZE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_BLK_QUEUE_SIZE() };
+    raw as u16
+}
+
+/// Calls `BLK_SECTOR_BYTES` of the Vesper library `aether` (`vesper_aether_BLK_SECTOR_BYTES`).
+pub fn BLK_SECTOR_BYTES() -> u64 {
+    // SAFETY: `vesper_aether_BLK_SECTOR_BYTES` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_BLK_SECTOR_BYTES() };
+    raw as u64
+}
+
+/// Calls `BLK_T_FLUSH` of the Vesper library `aether` (`vesper_aether_BLK_T_FLUSH`).
+pub fn BLK_T_FLUSH() -> u32 {
+    // SAFETY: `vesper_aether_BLK_T_FLUSH` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_BLK_T_FLUSH() };
+    raw as u32
+}
+
+/// Calls `BLK_T_IN` of the Vesper library `aether` (`vesper_aether_BLK_T_IN`).
+pub fn BLK_T_IN() -> u32 {
+    // SAFETY: `vesper_aether_BLK_T_IN` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_BLK_T_IN() };
+    raw as u32
+}
+
+/// Calls `BLK_T_OUT` of the Vesper library `aether` (`vesper_aether_BLK_T_OUT`).
+pub fn BLK_T_OUT() -> u32 {
+    // SAFETY: `vesper_aether_BLK_T_OUT` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_BLK_T_OUT() };
+    raw as u32
+}
+
+/// Calls `BOOT_GDT_BYTES` of the Vesper library `aether` (`vesper_aether_BOOT_GDT_BYTES`).
+pub fn BOOT_GDT_BYTES() -> u64 {
+    // SAFETY: `vesper_aether_BOOT_GDT_BYTES` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_BOOT_GDT_BYTES() };
+    raw as u64
+}
+
+/// Calls `BOOT_GDT_GPA` of the Vesper library `aether` (`vesper_aether_BOOT_GDT_GPA`).
+pub fn BOOT_GDT_GPA() -> u64 {
+    // SAFETY: `vesper_aether_BOOT_GDT_GPA` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_BOOT_GDT_GPA() };
+    raw as u64
+}
+
+/// Calls `CMDLINE_GPA` of the Vesper library `aether` (`vesper_aether_CMDLINE_GPA`).
+pub fn CMDLINE_GPA() -> u64 {
+    // SAFETY: `vesper_aether_CMDLINE_GPA` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_CMDLINE_GPA() };
+    raw as u64
+}
+
+/// Calls `CMDLINE_MAX_BYTES` of the Vesper library `aether` (`vesper_aether_CMDLINE_MAX_BYTES`).
+pub fn CMDLINE_MAX_BYTES() -> u64 {
+    // SAFETY: `vesper_aether_CMDLINE_MAX_BYTES` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_CMDLINE_MAX_BYTES() };
+    raw as u64
+}
+
+/// Calls `CODE_LIMIT_SELECTOR` of the Vesper library `aether` (`vesper_aether_CODE_LIMIT_SELECTOR`).
+pub fn CODE_LIMIT_SELECTOR() -> u64 {
+    // SAFETY: `vesper_aether_CODE_LIMIT_SELECTOR` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_CODE_LIMIT_SELECTOR() };
+    raw as u64
+}
+
+/// Calls `CR0_PE_ET` of the Vesper library `aether` (`vesper_aether_CR0_PE_ET`).
+pub fn CR0_PE_ET() -> u64 {
+    // SAFETY: `vesper_aether_CR0_PE_ET` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_CR0_PE_ET() };
+    raw as u64
+}
+
+/// Calls `DATA_LIMIT_SELECTOR` of the Vesper library `aether` (`vesper_aether_DATA_LIMIT_SELECTOR`).
+pub fn DATA_LIMIT_SELECTOR() -> u64 {
+    // SAFETY: `vesper_aether_DATA_LIMIT_SELECTOR` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_DATA_LIMIT_SELECTOR() };
+    raw as u64
+}
+
+/// Calls `ELF_HEADER_BYTES` of the Vesper library `aether` (`vesper_aether_ELF_HEADER_BYTES`).
+pub fn ELF_HEADER_BYTES() -> u64 {
+    // SAFETY: `vesper_aether_ELF_HEADER_BYTES` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_ELF_HEADER_BYTES() };
+    raw as u64
+}
+
+/// Calls `FLAT_SEGMENT_FLAGS` of the Vesper library `aether` (`vesper_aether_FLAT_SEGMENT_FLAGS`).
+pub fn FLAT_SEGMENT_FLAGS() -> u64 {
+    // SAFETY: `vesper_aether_FLAT_SEGMENT_FLAGS` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_FLAT_SEGMENT_FLAGS() };
+    raw as u64
+}
+
+/// Calls `HOTSET_HEADER_BYTES` of the Vesper library `aether` (`vesper_aether_HOTSET_HEADER_BYTES`).
+pub fn HOTSET_HEADER_BYTES() -> u64 {
+    // SAFETY: `vesper_aether_HOTSET_HEADER_BYTES` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_HOTSET_HEADER_BYTES() };
+    raw as u64
+}
+
+/// Calls `HOTSET_INDEX_BYTES` of the Vesper library `aether` (`vesper_aether_HOTSET_INDEX_BYTES`).
+pub fn HOTSET_INDEX_BYTES() -> u64 {
+    // SAFETY: `vesper_aether_HOTSET_INDEX_BYTES` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_HOTSET_INDEX_BYTES() };
+    raw as u64
+}
+
+/// Calls `INFO_BYTES` of the Vesper library `aether` (`vesper_aether_INFO_BYTES`).
+pub fn INFO_BYTES() -> u64 {
+    // SAFETY: `vesper_aether_INFO_BYTES` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_INFO_BYTES() };
+    raw as u64
+}
+
+/// Calls `INFO_VERSION` of the Vesper library `aether` (`vesper_aether_INFO_VERSION`).
+pub fn INFO_VERSION() -> u64 {
+    // SAFETY: `vesper_aether_INFO_VERSION` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_INFO_VERSION() };
+    raw as u64
+}
+
+/// Calls `KVM_MEM_READONLY` of the Vesper library `aether` (`vesper_aether_KVM_MEM_READONLY`).
+pub fn KVM_MEM_READONLY() -> u32 {
+    // SAFETY: `vesper_aether_KVM_MEM_READONLY` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_KVM_MEM_READONLY() };
+    raw as u32
+}
+
+/// Calls `MAP_BYTES` of the Vesper library `aether` (`vesper_aether_MAP_BYTES`).
+pub fn MAP_BYTES() -> u64 {
+    // SAFETY: `vesper_aether_MAP_BYTES` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MAP_BYTES() };
+    raw as u64
+}
+
+/// Calls `MAX_PHDRS` of the Vesper library `aether` (`vesper_aether_MAX_PHDRS`).
+pub fn MAX_PHDRS() -> u64 {
+    // SAFETY: `vesper_aether_MAX_PHDRS` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MAX_PHDRS() };
+    raw as u64
+}
+
+/// Calls `MEMMAP_GPA` of the Vesper library `aether` (`vesper_aether_MEMMAP_GPA`).
+pub fn MEMMAP_GPA() -> u64 {
+    // SAFETY: `vesper_aether_MEMMAP_GPA` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MEMMAP_GPA() };
+    raw as u64
+}
+
+/// Calls `MMIO_CONFIG` of the Vesper library `aether` (`vesper_aether_MMIO_CONFIG`).
+pub fn MMIO_CONFIG() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_CONFIG` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_CONFIG() };
+    raw as u64
+}
+
+/// Calls `MMIO_DO_ACTIVATE` of the Vesper library `aether` (`vesper_aether_MMIO_DO_ACTIVATE`).
+pub fn MMIO_DO_ACTIVATE() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_DO_ACTIVATE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_DO_ACTIVATE() };
+    raw as u64
+}
+
+/// Calls `MMIO_DO_CONFIG` of the Vesper library `aether` (`vesper_aether_MMIO_DO_CONFIG`).
+pub fn MMIO_DO_CONFIG() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_DO_CONFIG` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_DO_CONFIG() };
+    raw as u64
+}
+
+/// Calls `MMIO_DO_NOTIFY` of the Vesper library `aether` (`vesper_aether_MMIO_DO_NOTIFY`).
+pub fn MMIO_DO_NOTIFY() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_DO_NOTIFY` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_DO_NOTIFY() };
+    raw as u64
+}
+
+/// Calls `MMIO_DO_NOTIFY_DATA` of the Vesper library `aether` (`vesper_aether_MMIO_DO_NOTIFY_DATA`).
+pub fn MMIO_DO_NOTIFY_DATA() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_DO_NOTIFY_DATA` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_DO_NOTIFY_DATA() };
+    raw as u64
+}
+
+/// Calls `MMIO_DO_QUEUE_RESET` of the Vesper library `aether` (`vesper_aether_MMIO_DO_QUEUE_RESET`).
+pub fn MMIO_DO_QUEUE_RESET() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_DO_QUEUE_RESET` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_DO_QUEUE_RESET() };
+    raw as u64
+}
+
+/// Calls `MMIO_DO_READY_OFF` of the Vesper library `aether` (`vesper_aether_MMIO_DO_READY_OFF`).
+pub fn MMIO_DO_READY_OFF() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_DO_READY_OFF` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_DO_READY_OFF() };
+    raw as u64
+}
+
+/// Calls `MMIO_DO_READY_ON` of the Vesper library `aether` (`vesper_aether_MMIO_DO_READY_ON`).
+pub fn MMIO_DO_READY_ON() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_DO_READY_ON` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_DO_READY_ON() };
+    raw as u64
+}
+
+/// Calls `MMIO_DO_RESET` of the Vesper library `aether` (`vesper_aether_MMIO_DO_RESET`).
+pub fn MMIO_DO_RESET() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_DO_RESET` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_DO_RESET() };
+    raw as u64
+}
+
+/// Calls `MMIO_F_EVENT_IDX` of the Vesper library `aether` (`vesper_aether_MMIO_F_EVENT_IDX`).
+pub fn MMIO_F_EVENT_IDX() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_F_EVENT_IDX` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_F_EVENT_IDX() };
+    raw as u64
+}
+
+/// Calls `MMIO_F_INDIRECT_DESC` of the Vesper library `aether` (`vesper_aether_MMIO_F_INDIRECT_DESC`).
+pub fn MMIO_F_INDIRECT_DESC() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_F_INDIRECT_DESC` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_F_INDIRECT_DESC() };
+    raw as u64
+}
+
+/// Calls `MMIO_F_IN_ORDER` of the Vesper library `aether` (`vesper_aether_MMIO_F_IN_ORDER`).
+pub fn MMIO_F_IN_ORDER() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_F_IN_ORDER` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_F_IN_ORDER() };
+    raw as u64
+}
+
+/// Calls `MMIO_F_NOTIFICATION_DATA` of the Vesper library `aether` (`vesper_aether_MMIO_F_NOTIFICATION_DATA`).
+pub fn MMIO_F_NOTIFICATION_DATA() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_F_NOTIFICATION_DATA` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_F_NOTIFICATION_DATA() };
+    raw as u64
+}
+
+/// Calls `MMIO_F_RING_PACKED` of the Vesper library `aether` (`vesper_aether_MMIO_F_RING_PACKED`).
+pub fn MMIO_F_RING_PACKED() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_F_RING_PACKED` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_F_RING_PACKED() };
+    raw as u64
+}
+
+/// Calls `MMIO_F_RING_RESET` of the Vesper library `aether` (`vesper_aether_MMIO_F_RING_RESET`).
+pub fn MMIO_F_RING_RESET() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_F_RING_RESET` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_F_RING_RESET() };
+    raw as u64
+}
+
+/// Calls `MMIO_KIND_MASK` of the Vesper library `aether` (`vesper_aether_MMIO_KIND_MASK`).
+pub fn MMIO_KIND_MASK() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_KIND_MASK` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_KIND_MASK() };
+    raw as u64
+}
+
+/// Calls `MMIO_OK` of the Vesper library `aether` (`vesper_aether_MMIO_OK`).
+pub fn MMIO_OK() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_OK` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_OK() };
+    raw as u64
+}
+
+/// Calls `MMIO_PAYLOAD_SHIFT` of the Vesper library `aether` (`vesper_aether_MMIO_PAYLOAD_SHIFT`).
+pub fn MMIO_PAYLOAD_SHIFT() -> u32 {
+    // SAFETY: `vesper_aether_MMIO_PAYLOAD_SHIFT` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_PAYLOAD_SHIFT() };
+    raw as u32
+}
+
+/// Calls `MMIO_STATUS_DRIVER_OK` of the Vesper library `aether` (`vesper_aether_MMIO_STATUS_DRIVER_OK`).
+pub fn MMIO_STATUS_DRIVER_OK() -> u32 {
+    // SAFETY: `vesper_aether_MMIO_STATUS_DRIVER_OK` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_STATUS_DRIVER_OK() };
+    raw as u32
+}
+
+/// Calls `MMIO_STATUS_FEATURES_OK` of the Vesper library `aether` (`vesper_aether_MMIO_STATUS_FEATURES_OK`).
+pub fn MMIO_STATUS_FEATURES_OK() -> u32 {
+    // SAFETY: `vesper_aether_MMIO_STATUS_FEATURES_OK` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_STATUS_FEATURES_OK() };
+    raw as u32
+}
+
+/// Calls `MMIO_VIRTIO_F_VERSION_1` of the Vesper library `aether` (`vesper_aether_MMIO_VIRTIO_F_VERSION_1`).
+pub fn MMIO_VIRTIO_F_VERSION_1() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_VIRTIO_F_VERSION_1` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_VIRTIO_F_VERSION_1() };
+    raw as u64
+}
+
+/// Calls `MMIO_WINDOW_BYTES` of the Vesper library `aether` (`vesper_aether_MMIO_WINDOW_BYTES`).
+pub fn MMIO_WINDOW_BYTES() -> u64 {
+    // SAFETY: `vesper_aether_MMIO_WINDOW_BYTES` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_MMIO_WINDOW_BYTES() };
+    raw as u64
+}
+
+/// Calls `NET_CONFIG_BYTES` of the Vesper library `aether` (`vesper_aether_NET_CONFIG_BYTES`).
+pub fn NET_CONFIG_BYTES() -> u64 {
+    // SAFETY: `vesper_aether_NET_CONFIG_BYTES` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_NET_CONFIG_BYTES() };
+    raw as u64
+}
+
+/// Calls `NET_ETHERNET_HEADER_BYTES` of the Vesper library `aether` (`vesper_aether_NET_ETHERNET_HEADER_BYTES`).
+pub fn NET_ETHERNET_HEADER_BYTES() -> u64 {
+    // SAFETY: `vesper_aether_NET_ETHERNET_HEADER_BYTES` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_NET_ETHERNET_HEADER_BYTES() };
+    raw as u64
+}
+
+/// Calls `NET_F_CTRL_VQ` of the Vesper library `aether` (`vesper_aether_NET_F_CTRL_VQ`).
+pub fn NET_F_CTRL_VQ() -> u64 {
+    // SAFETY: `vesper_aether_NET_F_CTRL_VQ` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_NET_F_CTRL_VQ() };
+    raw as u64
+}
+
+/// Calls `NET_F_MQ` of the Vesper library `aether` (`vesper_aether_NET_F_MQ`).
+pub fn NET_F_MQ() -> u64 {
+    // SAFETY: `vesper_aether_NET_F_MQ` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_NET_F_MQ() };
+    raw as u64
+}
+
+/// Calls `NET_F_MRG_RXBUF` of the Vesper library `aether` (`vesper_aether_NET_F_MRG_RXBUF`).
+pub fn NET_F_MRG_RXBUF() -> u64 {
+    // SAFETY: `vesper_aether_NET_F_MRG_RXBUF` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_NET_F_MRG_RXBUF() };
+    raw as u64
+}
+
+/// Calls `NET_HDR_BYTES` of the Vesper library `aether` (`vesper_aether_NET_HDR_BYTES`).
+pub fn NET_HDR_BYTES() -> u64 {
+    // SAFETY: `vesper_aether_NET_HDR_BYTES` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_NET_HDR_BYTES() };
+    raw as u64
+}
+
+/// Calls `NET_MAX_MTU` of the Vesper library `aether` (`vesper_aether_NET_MAX_MTU`).
+pub fn NET_MAX_MTU() -> u16 {
+    // SAFETY: `vesper_aether_NET_MAX_MTU` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_NET_MAX_MTU() };
+    raw as u16
+}
+
+/// Calls `NET_MAX_PAIRS` of the Vesper library `aether` (`vesper_aether_NET_MAX_PAIRS`).
+pub fn NET_MAX_PAIRS() -> u16 {
+    // SAFETY: `vesper_aether_NET_MAX_PAIRS` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_NET_MAX_PAIRS() };
+    raw as u16
+}
+
+/// Calls `NET_MIN_MTU` of the Vesper library `aether` (`vesper_aether_NET_MIN_MTU`).
+pub fn NET_MIN_MTU() -> u16 {
+    // SAFETY: `vesper_aether_NET_MIN_MTU` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_NET_MIN_MTU() };
+    raw as u16
+}
+
+/// Calls `NET_QUEUE_SIZE` of the Vesper library `aether` (`vesper_aether_NET_QUEUE_SIZE`).
+pub fn NET_QUEUE_SIZE() -> u16 {
+    // SAFETY: `vesper_aether_NET_QUEUE_SIZE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_NET_QUEUE_SIZE() };
+    raw as u16
+}
+
+/// Calls `NET_Q_CTRL` of the Vesper library `aether` (`vesper_aether_NET_Q_CTRL`).
+pub fn NET_Q_CTRL() -> u64 {
+    // SAFETY: `vesper_aether_NET_Q_CTRL` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_NET_Q_CTRL() };
+    raw as u64
+}
+
+/// Calls `NET_Q_NONE` of the Vesper library `aether` (`vesper_aether_NET_Q_NONE`).
+pub fn NET_Q_NONE() -> u64 {
+    // SAFETY: `vesper_aether_NET_Q_NONE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_NET_Q_NONE() };
+    raw as u64
+}
+
+/// Calls `NET_Q_RX` of the Vesper library `aether` (`vesper_aether_NET_Q_RX`).
+pub fn NET_Q_RX() -> u64 {
+    // SAFETY: `vesper_aether_NET_Q_RX` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_NET_Q_RX() };
+    raw as u64
+}
+
+/// Calls `NET_Q_TX` of the Vesper library `aether` (`vesper_aether_NET_Q_TX`).
+pub fn NET_Q_TX() -> u64 {
+    // SAFETY: `vesper_aether_NET_Q_TX` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_NET_Q_TX() };
+    raw as u64
+}
+
+/// Calls `NET_RX_BACKLOG` of the Vesper library `aether` (`vesper_aether_NET_RX_BACKLOG`).
+pub fn NET_RX_BACKLOG() -> u64 {
+    // SAFETY: `vesper_aether_NET_RX_BACKLOG` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_NET_RX_BACKLOG() };
+    raw as u64
+}
+
+/// Calls `NET_RX_MORE` of the Vesper library `aether` (`vesper_aether_NET_RX_MORE`).
+pub fn NET_RX_MORE() -> u8 {
+    // SAFETY: `vesper_aether_NET_RX_MORE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_NET_RX_MORE() };
+    raw as u8
+}
+
+/// Calls `NET_RX_NO_HEADER` of the Vesper library `aether` (`vesper_aether_NET_RX_NO_HEADER`).
+pub fn NET_RX_NO_HEADER() -> u8 {
+    // SAFETY: `vesper_aether_NET_RX_NO_HEADER` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_NET_RX_NO_HEADER() };
+    raw as u8
+}
+
+/// Calls `NET_RX_ONE` of the Vesper library `aether` (`vesper_aether_NET_RX_ONE`).
+pub fn NET_RX_ONE() -> u8 {
+    // SAFETY: `vesper_aether_NET_RX_ONE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_NET_RX_ONE() };
+    raw as u8
+}
+
+/// Calls `NET_RX_SMALL` of the Vesper library `aether` (`vesper_aether_NET_RX_SMALL`).
+pub fn NET_RX_SMALL() -> u8 {
+    // SAFETY: `vesper_aether_NET_RX_SMALL` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_NET_RX_SMALL() };
+    raw as u8
+}
+
+/// Calls `NET_TX_ACCEPT` of the Vesper library `aether` (`vesper_aether_NET_TX_ACCEPT`).
+pub fn NET_TX_ACCEPT() -> u8 {
+    // SAFETY: `vesper_aether_NET_TX_ACCEPT` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_NET_TX_ACCEPT() };
+    raw as u8
+}
+
+/// Calls `PF_R` of the Vesper library `aether` (`vesper_aether_PF_R`).
+pub fn PF_R() -> u64 {
+    // SAFETY: `vesper_aether_PF_R` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_PF_R() };
+    raw as u64
+}
+
+/// Calls `PF_X` of the Vesper library `aether` (`vesper_aether_PF_X`).
+pub fn PF_X() -> u64 {
+    // SAFETY: `vesper_aether_PF_X` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_PF_X() };
+    raw as u64
+}
+
+/// Calls `PHDR_BYTES` of the Vesper library `aether` (`vesper_aether_PHDR_BYTES`).
+pub fn PHDR_BYTES() -> u64 {
+    // SAFETY: `vesper_aether_PHDR_BYTES` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_PHDR_BYTES() };
+    raw as u64
+}
+
+/// Calls `PVH_CODE_START` of the Vesper library `aether` (`vesper_aether_PVH_CODE_START`).
+pub fn PVH_CODE_START() -> u64 {
+    // SAFETY: `vesper_aether_PVH_CODE_START` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_PVH_CODE_START() };
+    raw as u64
+}
+
+/// Calls `PVH_LOAD_FLAGS` of the Vesper library `aether` (`vesper_aether_PVH_LOAD_FLAGS`).
+pub fn PVH_LOAD_FLAGS() -> u64 {
+    // SAFETY: `vesper_aether_PVH_LOAD_FLAGS` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_PVH_LOAD_FLAGS() };
+    raw as u64
+}
+
+/// Calls `RAM_PAIR_WORDS` of the Vesper library `aether` (`vesper_aether_RAM_PAIR_WORDS`).
+pub fn RAM_PAIR_WORDS() -> u64 {
+    // SAFETY: `vesper_aether_RAM_PAIR_WORDS` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_RAM_PAIR_WORDS() };
+    raw as u64
+}
+
+/// Calls `RESERVED_FLAGS` of the Vesper library `aether` (`vesper_aether_RESERVED_FLAGS`).
+pub fn RESERVED_FLAGS() -> u64 {
+    // SAFETY: `vesper_aether_RESERVED_FLAGS` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_RESERVED_FLAGS() };
+    raw as u64
+}
+
+/// Calls `START_INFO_GPA` of the Vesper library `aether` (`vesper_aether_START_INFO_GPA`).
+pub fn START_INFO_GPA() -> u64 {
+    // SAFETY: `vesper_aether_START_INFO_GPA` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_START_INFO_GPA() };
+    raw as u64
+}
+
+/// Calls `TSS_LIMIT_SELECTOR` of the Vesper library `aether` (`vesper_aether_TSS_LIMIT_SELECTOR`).
+pub fn TSS_LIMIT_SELECTOR() -> u64 {
+    // SAFETY: `vesper_aether_TSS_LIMIT_SELECTOR` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_TSS_LIMIT_SELECTOR() };
+    raw as u64
+}
+
+/// Calls `VQ_BUFFER_WORDS` of the Vesper library `aether` (`vesper_aether_VQ_BUFFER_WORDS`).
+pub fn VQ_BUFFER_WORDS() -> u64 {
+    // SAFETY: `vesper_aether_VQ_BUFFER_WORDS` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VQ_BUFFER_WORDS() };
+    raw as u64
+}
+
+/// Calls `VQ_DESCRIPTOR_BYTES` of the Vesper library `aether` (`vesper_aether_VQ_DESCRIPTOR_BYTES`).
+pub fn VQ_DESCRIPTOR_BYTES() -> u64 {
+    // SAFETY: `vesper_aether_VQ_DESCRIPTOR_BYTES` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VQ_DESCRIPTOR_BYTES() };
+    raw as u64
+}
+
+/// Calls `VQ_FLAG_AVAIL` of the Vesper library `aether` (`vesper_aether_VQ_FLAG_AVAIL`).
+pub fn VQ_FLAG_AVAIL() -> u64 {
+    // SAFETY: `vesper_aether_VQ_FLAG_AVAIL` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VQ_FLAG_AVAIL() };
+    raw as u64
+}
+
+/// Calls `VQ_FLAG_INDIRECT` of the Vesper library `aether` (`vesper_aether_VQ_FLAG_INDIRECT`).
+pub fn VQ_FLAG_INDIRECT() -> u64 {
+    // SAFETY: `vesper_aether_VQ_FLAG_INDIRECT` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VQ_FLAG_INDIRECT() };
+    raw as u64
+}
+
+/// Calls `VQ_FLAG_NEXT` of the Vesper library `aether` (`vesper_aether_VQ_FLAG_NEXT`).
+pub fn VQ_FLAG_NEXT() -> u64 {
+    // SAFETY: `vesper_aether_VQ_FLAG_NEXT` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VQ_FLAG_NEXT() };
+    raw as u64
+}
+
+/// Calls `VQ_FLAG_USED` of the Vesper library `aether` (`vesper_aether_VQ_FLAG_USED`).
+pub fn VQ_FLAG_USED() -> u64 {
+    // SAFETY: `vesper_aether_VQ_FLAG_USED` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VQ_FLAG_USED() };
+    raw as u64
+}
+
+/// Calls `VQ_FLAG_WRITE` of the Vesper library `aether` (`vesper_aether_VQ_FLAG_WRITE`).
+pub fn VQ_FLAG_WRITE() -> u64 {
+    // SAFETY: `vesper_aether_VQ_FLAG_WRITE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VQ_FLAG_WRITE() };
+    raw as u64
+}
+
+/// Calls `VQ_HEADER` of the Vesper library `aether` (`vesper_aether_VQ_HEADER`).
+pub fn VQ_HEADER() -> u64 {
+    // SAFETY: `vesper_aether_VQ_HEADER` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VQ_HEADER() };
+    raw as u64
+}
+
+/// Calls `VQ_HIGH_SHIFT` of the Vesper library `aether` (`vesper_aether_VQ_HIGH_SHIFT`).
+pub fn VQ_HIGH_SHIFT() -> u32 {
+    // SAFETY: `vesper_aether_VQ_HIGH_SHIFT` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VQ_HIGH_SHIFT() };
+    raw as u32
+}
+
+/// Calls `VQ_INDEX_MASK` of the Vesper library `aether` (`vesper_aether_VQ_INDEX_MASK`).
+pub fn VQ_INDEX_MASK() -> u64 {
+    // SAFETY: `vesper_aether_VQ_INDEX_MASK` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VQ_INDEX_MASK() };
+    raw as u64
+}
+
+/// Calls `VQ_LENGTH_MASK` of the Vesper library `aether` (`vesper_aether_VQ_LENGTH_MASK`).
+pub fn VQ_LENGTH_MASK() -> u64 {
+    // SAFETY: `vesper_aether_VQ_LENGTH_MASK` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VQ_LENGTH_MASK() };
+    raw as u64
+}
+
+/// Calls `VQ_LOW_SHIFT` of the Vesper library `aether` (`vesper_aether_VQ_LOW_SHIFT`).
+pub fn VQ_LOW_SHIFT() -> u32 {
+    // SAFETY: `vesper_aether_VQ_LOW_SHIFT` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VQ_LOW_SHIFT() };
+    raw as u32
+}
+
+/// Calls `VQ_TAIL_OFFSET` of the Vesper library `aether` (`vesper_aether_VQ_TAIL_OFFSET`).
+pub fn VQ_TAIL_OFFSET() -> u64 {
+    // SAFETY: `vesper_aether_VQ_TAIL_OFFSET` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VQ_TAIL_OFFSET() };
+    raw as u64
+}
+
+/// Calls `VQ_WRAP_BIT` of the Vesper library `aether` (`vesper_aether_VQ_WRAP_BIT`).
+pub fn VQ_WRAP_BIT() -> u64 {
+    // SAFETY: `vesper_aether_VQ_WRAP_BIT` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VQ_WRAP_BIT() };
+    raw as u64
+}
+
+/// Calls `VSOCK_ACT_FULL` of the Vesper library `aether` (`vesper_aether_VSOCK_ACT_FULL`).
+pub fn VSOCK_ACT_FULL() -> u64 {
+    // SAFETY: `vesper_aether_VSOCK_ACT_FULL` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_ACT_FULL() };
+    raw as u64
+}
+
+/// Calls `VSOCK_ACT_MESSAGE` of the Vesper library `aether` (`vesper_aether_VSOCK_ACT_MESSAGE`).
+pub fn VSOCK_ACT_MESSAGE() -> u64 {
+    // SAFETY: `vesper_aether_VSOCK_ACT_MESSAGE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_ACT_MESSAGE() };
+    raw as u64
+}
+
+/// Calls `VSOCK_ACT_MESSAGE_EOR` of the Vesper library `aether` (`vesper_aether_VSOCK_ACT_MESSAGE_EOR`).
+pub fn VSOCK_ACT_MESSAGE_EOR() -> u64 {
+    // SAFETY: `vesper_aether_VSOCK_ACT_MESSAGE_EOR` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_ACT_MESSAGE_EOR() };
+    raw as u64
+}
+
+/// Calls `VSOCK_ACT_PARTIAL` of the Vesper library `aether` (`vesper_aether_VSOCK_ACT_PARTIAL`).
+pub fn VSOCK_ACT_PARTIAL() -> u64 {
+    // SAFETY: `vesper_aether_VSOCK_ACT_PARTIAL` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_ACT_PARTIAL() };
+    raw as u64
+}
+
+/// Calls `VSOCK_ACT_REMOVED` of the Vesper library `aether` (`vesper_aether_VSOCK_ACT_REMOVED`).
+pub fn VSOCK_ACT_REMOVED() -> u64 {
+    // SAFETY: `vesper_aether_VSOCK_ACT_REMOVED` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_ACT_REMOVED() };
+    raw as u64
+}
+
+/// Calls `VSOCK_ACT_STREAM` of the Vesper library `aether` (`vesper_aether_VSOCK_ACT_STREAM`).
+pub fn VSOCK_ACT_STREAM() -> u64 {
+    // SAFETY: `vesper_aether_VSOCK_ACT_STREAM` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_ACT_STREAM() };
+    raw as u64
+}
+
+/// Calls `VSOCK_F_SEQPACKET` of the Vesper library `aether` (`vesper_aether_VSOCK_F_SEQPACKET`).
+pub fn VSOCK_F_SEQPACKET() -> u64 {
+    // SAFETY: `vesper_aether_VSOCK_F_SEQPACKET` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_F_SEQPACKET() };
+    raw as u64
+}
+
+/// Calls `VSOCK_HEADER_BYTES` of the Vesper library `aether` (`vesper_aether_VSOCK_HEADER_BYTES`).
+pub fn VSOCK_HEADER_BYTES() -> u64 {
+    // SAFETY: `vesper_aether_VSOCK_HEADER_BYTES` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_HEADER_BYTES() };
+    raw as u64
+}
+
+/// Calls `VSOCK_HOST_BUF_ALLOC` of the Vesper library `aether` (`vesper_aether_VSOCK_HOST_BUF_ALLOC`).
+pub fn VSOCK_HOST_BUF_ALLOC() -> u32 {
+    // SAFETY: `vesper_aether_VSOCK_HOST_BUF_ALLOC` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_HOST_BUF_ALLOC() };
+    raw as u32
+}
+
+/// Calls `VSOCK_HOST_CID` of the Vesper library `aether` (`vesper_aether_VSOCK_HOST_CID`).
+pub fn VSOCK_HOST_CID() -> u64 {
+    // SAFETY: `vesper_aether_VSOCK_HOST_CID` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_HOST_CID() };
+    raw as u64
+}
+
+/// Calls `VSOCK_MAX_CONNECTIONS` of the Vesper library `aether` (`vesper_aether_VSOCK_MAX_CONNECTIONS`).
+pub fn VSOCK_MAX_CONNECTIONS() -> u64 {
+    // SAFETY: `vesper_aether_VSOCK_MAX_CONNECTIONS` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_MAX_CONNECTIONS() };
+    raw as u64
+}
+
+/// Calls `VSOCK_MAX_QUEUED_MESSAGES` of the Vesper library `aether` (`vesper_aether_VSOCK_MAX_QUEUED_MESSAGES`).
+pub fn VSOCK_MAX_QUEUED_MESSAGES() -> u64 {
+    // SAFETY: `vesper_aether_VSOCK_MAX_QUEUED_MESSAGES` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_MAX_QUEUED_MESSAGES() };
+    raw as u64
+}
+
+/// Calls `VSOCK_OP_CREDIT_UPDATE` of the Vesper library `aether` (`vesper_aether_VSOCK_OP_CREDIT_UPDATE`).
+pub fn VSOCK_OP_CREDIT_UPDATE() -> u16 {
+    // SAFETY: `vesper_aether_VSOCK_OP_CREDIT_UPDATE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_OP_CREDIT_UPDATE() };
+    raw as u16
+}
+
+/// Calls `VSOCK_OP_REQUEST` of the Vesper library `aether` (`vesper_aether_VSOCK_OP_REQUEST`).
+pub fn VSOCK_OP_REQUEST() -> u16 {
+    // SAFETY: `vesper_aether_VSOCK_OP_REQUEST` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_OP_REQUEST() };
+    raw as u16
+}
+
+/// Calls `VSOCK_OP_RESPONSE` of the Vesper library `aether` (`vesper_aether_VSOCK_OP_RESPONSE`).
+pub fn VSOCK_OP_RESPONSE() -> u16 {
+    // SAFETY: `vesper_aether_VSOCK_OP_RESPONSE` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_OP_RESPONSE() };
+    raw as u16
+}
+
+/// Calls `VSOCK_OP_RST` of the Vesper library `aether` (`vesper_aether_VSOCK_OP_RST`).
+pub fn VSOCK_OP_RST() -> u16 {
+    // SAFETY: `vesper_aether_VSOCK_OP_RST` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_OP_RST() };
+    raw as u16
+}
+
+/// Calls `VSOCK_OP_RW` of the Vesper library `aether` (`vesper_aether_VSOCK_OP_RW`).
+pub fn VSOCK_OP_RW() -> u16 {
+    // SAFETY: `vesper_aether_VSOCK_OP_RW` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_OP_RW() };
+    raw as u16
+}
+
+/// Calls `VSOCK_OP_SHUTDOWN` of the Vesper library `aether` (`vesper_aether_VSOCK_OP_SHUTDOWN`).
+pub fn VSOCK_OP_SHUTDOWN() -> u16 {
+    // SAFETY: `vesper_aether_VSOCK_OP_SHUTDOWN` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_OP_SHUTDOWN() };
+    raw as u16
+}
+
+/// Calls `VSOCK_OUTBOX_LIMIT` of the Vesper library `aether` (`vesper_aether_VSOCK_OUTBOX_LIMIT`).
+pub fn VSOCK_OUTBOX_LIMIT() -> u64 {
+    // SAFETY: `vesper_aether_VSOCK_OUTBOX_LIMIT` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_OUTBOX_LIMIT() };
+    raw as u64
+}
+
+/// Calls `VSOCK_SEQ_EOM` of the Vesper library `aether` (`vesper_aether_VSOCK_SEQ_EOM`).
+pub fn VSOCK_SEQ_EOM() -> u32 {
+    // SAFETY: `vesper_aether_VSOCK_SEQ_EOM` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_SEQ_EOM() };
+    raw as u32
+}
+
+/// Calls `VSOCK_SEQ_EOR` of the Vesper library `aether` (`vesper_aether_VSOCK_SEQ_EOR`).
+pub fn VSOCK_SEQ_EOR() -> u32 {
+    // SAFETY: `vesper_aether_VSOCK_SEQ_EOR` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_SEQ_EOR() };
+    raw as u32
+}
+
+/// Calls `VSOCK_SHUTDOWN_BOTH` of the Vesper library `aether` (`vesper_aether_VSOCK_SHUTDOWN_BOTH`).
+pub fn VSOCK_SHUTDOWN_BOTH() -> u32 {
+    // SAFETY: `vesper_aether_VSOCK_SHUTDOWN_BOTH` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_SHUTDOWN_BOTH() };
+    raw as u32
+}
+
+/// Calls `VSOCK_TYPE_SEQPACKET` of the Vesper library `aether` (`vesper_aether_VSOCK_TYPE_SEQPACKET`).
+pub fn VSOCK_TYPE_SEQPACKET() -> u16 {
+    // SAFETY: `vesper_aether_VSOCK_TYPE_SEQPACKET` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_TYPE_SEQPACKET() };
+    raw as u16
+}
+
+/// Calls `VSOCK_TYPE_STREAM` of the Vesper library `aether` (`vesper_aether_VSOCK_TYPE_STREAM`).
+pub fn VSOCK_TYPE_STREAM() -> u16 {
+    // SAFETY: `vesper_aether_VSOCK_TYPE_STREAM` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_VSOCK_TYPE_STREAM() };
+    raw as u16
+}
+
+/// Calls `XEN_ELFNOTE_PHYS32_ENTRY` of the Vesper library `aether` (`vesper_aether_XEN_ELFNOTE_PHYS32_ENTRY`).
+pub fn XEN_ELFNOTE_PHYS32_ENTRY() -> u64 {
+    // SAFETY: `vesper_aether_XEN_ELFNOTE_PHYS32_ENTRY` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_XEN_ELFNOTE_PHYS32_ENTRY() };
+    raw as u64
+}
+
 impl BlkState {
     /// `blk_state_new` (`vesper_aether_blk_state_new`).
     pub fn new(read_only: bool, id: &[u8], queues: u16) -> BlkState {
@@ -2748,6 +4378,30 @@ impl NetState {
     /// `net_state_new` (`vesper_aether_net_state_new`).
     pub fn new(mac: &[u8], mtu: u16, pairs: u16) -> NetState {
         net_state_new(mac, mtu, pairs)
+    }
+}
+
+impl SnapshotIndex {
+    /// `snapshot_index_empty` (`vesper_aether_snapshot_index_empty`).
+    pub fn empty() -> SnapshotIndex {
+        snapshot_index_empty()
+    }
+
+    /// `snapshot_index_query` (`vesper_aether_snapshot_index_query`).
+    pub fn query(&self, vm: u64, query: crate::port_types::SnapshotQuery) -> Option<(u64, u64, u64)> {
+        snapshot_index_query(self, vm, query)
+    }
+}
+
+impl SnapshotMappings {
+    /// `snapshot_mappings_append` (`vesper_aether_snapshot_mappings_append`).
+    pub fn append(&mut self, pages: &[crate::port_types::SnapshotPage]) -> Option<crate::port_types::SnapshotFault> {
+        snapshot_mappings_append(self, pages)
+    }
+
+    /// `snapshot_mappings_new` (`vesper_aether_snapshot_mappings_new`).
+    pub fn new(slot: crate::port_types::SnapshotSlot) -> SnapshotMappings {
+        snapshot_mappings_new(slot)
     }
 }
 

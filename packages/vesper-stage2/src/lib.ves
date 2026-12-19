@@ -1,105 +1,214 @@
-// @vesper/stage2: pure-Vesper Stage 2 compiler driver (#1397).
+// @vesper/stage2: pure-Vesper Stage 2 compiler driver.
 
-use @vesper/ast::{Ast, ast_clone_in_heap, ast_new};
+use @vesper-std/env::{arg, arg_count, var};
+use @vesper-std/fs::{IoError, read_path, write_path};
+use @vesper-std/intern::symbol_from_id;
+use @vesper/ast::{Ast, ast_clone_in_heap, ast_new, fn_node_at};
 use @vesper/ast::contracts::{
-    elaborate as elaborate_contracts, has_contracts, problem_code, problem_message
-};
-use @vesper/ast::lower::{lower_source};
-use @vesper/ast::region_calls::{
-    region_argument_message, passes_region_argument, specialize_regions
+    elaborate as elaborate_contracts,
+    has_contracts,
+    problem_code,
+    problem_message,
 };
 use @vesper/ast::generators::{
-    GENERATOR_PUSH_MESSAGE, GeneratorOracle, GeneratorShell, drop_push_shells, generator_shells,
-    import_push_shells, inline_push_proxies, lower_deferred_generators
+    EX_HANDLE,
+    GENERATOR_PUSH_MESSAGE,
+    GeneratorOracle,
+    GeneratorShell,
+    drop_push_shells,
+    generator_shells,
+    import_push_shells,
+    inline_push_proxies,
+    lower_deferred_generators,
 };
-use self::generator_probe::{empty_oracle, modules_have_shells, module_oracle};
-use @vesper/check-data::input::{Ctx};
+use @vesper/ast::lower::lower_source;
+use @vesper/ast::merge::copy_effect_decl_into;
+use @vesper/ast::region_calls::{
+    passes_region_argument,
+    region_argument_message,
+    specialize_regions,
+};
+use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, Names, names_new};
 use @vesper/check-data::types::{TyKind, TyPass, Types, types_new};
 use @vesper/check-data::util::{
-    add, inc, n32, push_decimal, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap, u32_at,
-    u64_at, w
+    add,
+    inc,
+    n32,
+    push_decimal,
+    same_bytes,
+    stage2_heap_mark,
+    stage2_heap_reset,
+    stage2_heap_room,
+    stage2_heap_swap,
+    u32_at,
+    u64_at,
+    w,
 };
 use @vesper/check-data::world::{World, set_by_symbol};
 use @vesper/check-lower-input::{
-    OptimizerTypes, TensorModule, lower_fission, optimizer_rows, tensor_module_of,
-    lower_package_destinations, package_destinations, record_package_destinations
+    OptimizerTypes,
+    TensorModule,
+    lower_fission,
+    lower_package_contracts,
+    lower_package_destinations,
+    optimizer_rows,
+    package_destinations,
+    record_package_destinations,
+    tensor_module_of,
 };
-use @vesper/optimize::{optimize_checked};
-use @vesper/place-ir::{Program};
-use @vesper/place-ir-lower::ast::{Ast as IrAst, Cl};
 use @vesper/check-names-packages::{
-    AssembledModule, Assembly, AssemblyMetadata, append_parse_diagnostics, assemble_next_bytes,
-    assembly_begin_bytes, assembly_begin_given_bytes, assembly_file_is, assembly_metadata,
-    assembly_module_count, assembly_parse_errors
+    AssembledModule,
+    Assembly,
+    AssemblyMetadata,
+    GENERATED_MODULE_PACKAGE,
+    append_parse_diagnostics,
+    assemble_next_bytes,
+    assembly_begin_bytes,
+    assembly_begin_given_bytes,
+    assembly_file_is,
+    assembly_metadata,
+    assembly_module_count,
+    assembly_module_packages,
+    assembly_parse_errors,
 };
+use @vesper/optimize::optimize_checked;
+use @vesper/place-ir::Program;
+use @vesper/place-ir-lower::ast::{
+    Ast as IrAst,
+    CALL_ARG_WORDS,
+    Cl,
+    X_CALL,
+    X_FIELD,
+    X_NAME,
+    call_arg_receiver_word,
+};
+use @vesper/place-ir-lower::effect_args::{record_effect_arguments, record_native_effect_arguments};
 use @vesper/place-ir-lower::lower::{L, l_new, lower_all};
-use @vesper/wasm-backend::{compile_with_facts, compile_with_facts_diag};
-use @vesper/wit-component::comp::encode as wit_encode;
-use @vesper/wit-component::wit::parse as parse_wit;
-use @vesper/wit-component::{wit_component_sandbox_command};
+use @vesper/place-ir::codes::{Op, Pat, PoolKind};
+use @vesper/wasm-backend::{EXE_BUILDER_PAGES, compile_with_facts, compile_with_facts_diag};
 use @vesper/wasm-backend::err::{WErr, format_werr, werr};
 use @vesper/wasm-backend::ir::{
-    CallRow, Facts, Pair, add_eff_decl, add_fn_sig, empty_facts, push_hop, set_expr_closure,
-    set_expr_handler
+    CallRow,
+    Facts,
+    Pair,
+    add_eff_decl,
+    add_fn_sig,
+    empty_facts,
+    push_hop,
+    set_expr_closure,
+    set_expr_handler,
 };
-use @vesper/place-ir::codes::{Op, Pat, PoolKind};
-use @vesper-std/env::{arg, arg_count, var};
-use @vesper-std/fs::{IoError, write_path, read_path};
+use @vesper/wit-component::wit_component_sandbox_command;
+use @vesper/wit-component::comp::encode as wit_encode;
+use @vesper/wit-component::wit::parse as parse_wit;
 use self::ast_lower::{
-    build_ir_ast, build_ir_ast_traits, contains_byte_strings, contains_pattern_rests
+    build_ir_ast,
+    build_ir_ast_traits,
+    build_lint_ir_ast,
+    contains_byte_strings,
+    contains_pattern_rests,
 };
+use self::byte_views::byte_views_valid;
 use self::collect::{
-    CollectedProgram, collect_program, collect_program_traits, record_native_prelude
+    CollectedProgram,
+    collect_program,
+    collect_program_traits,
+    record_native_prelude,
 };
-use self::byte_views::{byte_views_valid};
-use self::wasm_streams::{lower_wasm_streams, stream_objects_supported};
-use self::traits::{
-    DynOut, MonoFailure, MonoPlan, copy_dyn_out, copy_plan, dyn_out, dyn_out_new,
-    mark_for_instantiation, mono_plan, mono_plan_new
-};
-use self::facts::{record_failure_ops};
-use self::fip::{verify_reuse};
-use self::handler_moves::{infer_handler_moves};
-use self::handler_rows::{infer_handler_rows};
+use self::facts::record_failure_ops;
+use self::fip::verify_reuse;
+use self::generator_probe::{empty_oracle, module_oracle, modules_have_shells};
+use self::handler_moves::infer_handler_moves;
+use self::handler_rows::{call_words, infer_handler_rows};
 use self::tables::{ConstantAccess, lower_constants, lower_table_reads, restore_seq_eq};
+use self::traits::{
+    DynOut,
+    MonoFailure,
+    MonoPlan,
+    TraitCallSite,
+    TraitCalls,
+    check_coherence_stage2,
+    copy_dyn_out,
+    copy_plan,
+    dyn_out,
+    dyn_out_new,
+    mark_for_instantiation,
+    mono_plan,
+    mono_plan_new,
+};
+use self::wasm_streams::{lower_wasm_streams, stream_objects_supported};
 pub use self::ffi::{
-    ForeignSource, called_libraries, foreign_gate_plan, foreign_source, foreign_target_refusal,
-    put_foreign_facts, same_foreign_sources
+    ForeignSource,
+    called_libraries,
+    foreign_cpu_refusal,
+    foreign_gate_plan,
+    foreign_source,
+    foreign_target_refusal,
+    put_foreign_facts,
+    same_foreign_sources,
 };
 pub use self::handler_facts::{put_handler_facts, put_replay_handler_facts};
 use self::ffi::{
-    Foreign, add_foreign_decls, close_foreign_ops, define_foreign_consts, foreign_is_empty,
-    foreign_none, foreign_read, foreign_replay_supported, rename_foreign_calls
+    Foreign,
+    add_foreign_decls,
+    close_foreign_ops,
+    define_foreign_consts,
+    foreign_is_empty,
+    foreign_none,
+    foreign_read,
+    foreign_replay_supported,
+    rename_foreign_calls,
 };
 use self::loader::{
-    PackageGraph, copy_package_graph, discover_package_graph, encode_discovered_graph_generated,
-    encode_checked_graph, encode_library_export_graph
+    PackageGraph,
+    copy_package_graph,
+    discover_package_graph,
+    encode_checked_graph,
+    encode_discovered_graph_generated,
+    encode_library_export_graph,
 };
 pub use self::loader::{
-    GeneratedModule, ModuleOverlay, lint_override_dir, lint_override_fragment, load_lint_overlay
+    GeneratedModule,
+    ModuleOverlay,
+    lint_override_dir,
+    lint_override_fragment,
+    load_lint_overlay,
 };
 use self::codegen_policy::{permits_codegen_annotations, resolve_codegen_bounds};
 use self::sugar_policy::{
-    GeneratedPolicy, PolicyFailure, PolicyFailureKind, PolicyInputs, copy_inputs, empty_inputs,
-    explicit_access_valid, has_failure, policy_inputs, resolve_rows
+    GeneratedPolicy,
+    PolicyFailure,
+    PolicyFailureKind,
+    PolicyInputs,
+    copy_inputs,
+    empty_inputs,
+    explicit_access_valid,
+    has_failure,
+    policy_inputs,
+    resolve_rows,
 };
 use self::typecheck::{typecheck_ast, typecheck_ast_traits};
 use self::linear::{
-    LinearCode, check_generator_sequence_loans, check_linear, check_region_linear,
-    expose_tail_resumptions, scope_blocks, write_linear_fault
+    LinearCode,
+    check_generator_sequence_loans,
+    check_linear,
+    check_region_linear,
+    expose_tail_resumptions,
+    scope_blocks,
+    write_linear_fault,
 };
 pub use self::memory_profile::{profile_heap, profile_peak_sites};
-use self::region_flow::{builtin_region, check_region_rewinds};
-use self::region_signatures::{check_region_signatures};
 use self::field_modes::{check_field_usage, check_package_fields, has_package_modes};
 use self::ghost::{check_package_ghosts, has_package_ghosts, next_optimizer_module};
+use self::region_flow::{builtin_region, check_region_rewinds};
+use self::region_signatures::check_region_signatures;
 
 const X_CLOSURE: u8 = 21;
 const INVALID_TYPE_ALIAS: Str = "E0221 invalid, cyclic, or incorrectly applied type alias";
 const INVALID_PROFILE: Str = "E1401 profile vectors require a supported fixed profile and lane type, [Sve2, u8] or [Rvv1, u8]";
-// A builtin sequence has no user conformance to a bound's trait; Rust reports
-// that as a type error (E0200) at the instantiation, not E0608.
+// A builtin sequence has no user conformance to a bound's trait; that is
+// a type error (E0200) at the instantiation, not E0608.
 const CHUNK_SEQ_NAME: Str = "ChunkSeq";
 // A checked span is `module << MODULE_SPAN_SHIFT | offset in the module`.
 const MODULE_SPAN_SHIFT: u32 = 32;
@@ -116,21 +225,21 @@ const PATTERN_REST_CHECK: Str = "E0211 invalid named rest or unsupported field o
 /// Check the sugar policy wire and explicit accesses in assembled modules.
 pub fn sugar_policy_access_valid(
     in meta: AssemblyMetadata,
-    in mods: ChunkSeq[AssembledModule]
+    in mods: ChunkSeq[AssembledModule],
 ) -> bool {
     explicit_access_valid(in meta, in mods)
 }
 
 pub fn sugar_policy_exports_valid(
     inout assembly: Assembly,
-    in mods: ChunkSeq[AssembledModule]
+    in mods: ChunkSeq[AssembledModule],
 ) -> bool eff [Ffi[StdFs]] {
     let mut problem: Option[PolicyFailure] = Option::None;
     let mut sugar = match policy_inputs(in assembly, in mods, inout problem) {
         Option::Some(sugar) => sugar,
         Option::None => return false,
     };
-    if sugar.policies.regions.len() == 0 {
+    if sugar.policies.regions.is_empty() {
         return true;
     }
     let p = collect_program(in mods);
@@ -148,17 +257,18 @@ pub fn sugar_policy_exports_valid(
         sink world,
         sink sugar,
         false,
-        inout region_errors
+        inout region_errors,
     );
-    !has_failure(violation) && region_errors.len() == 0
+    !has_failure(violation) && region_errors.is_empty()
 }
 
 const FRONTEND_FAILED: u64 = 2;
 const OUTPUT_WRITE_FAILED: u64 = 4;
 // The output's heap limit in 64 KiB pages unless `VESPER_STAGE2_HEAP_PAGES`
 // names another. More than 65,536 pages (4 GiB) asks the backend for a
-// wide (64-bit) heap, which the frozen vwasm runner cannot load.
+// wide (64-bit) heap, which the seed's vwasm runner cannot load.
 const DEFAULT_HEAP_PAGES: u64 = 65535;
+const EXE_BUILDER_PACKAGE: Str = "packages/vesper-exe-builder";
 // `VESPER_STAGE2_THREADS`: the worker threads a threaded core module runs
 // beside its main thread (Facts::threads of @vesper/wasm-backend). Unset or
 // 0 builds the single-threaded output; any other count builds a core module
@@ -181,7 +291,7 @@ pub fn stage2_collect_dir(in root_dir: Str) -> (u64, u64, u64, u64) eff [Ffi[Std
         in "".as_bytes(),
         false,
         false,
-        inout detail
+        inout detail,
     ) {
         Option::Some(b) => b,
         Option::None => {
@@ -213,7 +323,7 @@ fn prog_fn_params(in prog: Program, in by_sym: ChunkSeq[u32], sym: u32) -> Chunk
     if idx == 0 {
         return r#out;
     }
-    match prog.fns.try_get(wrapping_sub(w(idx), 1)) {
+    match prog.fns.try_get(w(idx) -% 1) {
         Option::Some(row) => {
             let mut at = row.ha;
             let np = u64_at(in prog.ops, at);
@@ -233,10 +343,10 @@ fn push_dec(inout r#out: ChunkSeq[u8], v: u64) {
     if v >= 10 {
         push_dec(inout r#out, v / 10);
     }
-    r#out.push(wrapping_u8(wrapping_add(48, v % 10)));
+    r#out.push(wrapping_u8(48 +% (v % 10)));
 }
 
-fn nested_sym(inout c: Ctx, in prefix: Str, s0: u64, s1: u64) -> u32 {
+fn nested_sym(inout c.{names}: Ctx, in prefix: Str, s0: u64, s1: u64) -> u32 {
     let mut b = ChunkSeq::new[u8]();
     b.extend(in prefix.as_bytes());
     push_dec(inout b, s0);
@@ -262,6 +372,7 @@ fn wasm_handler_pattern(in ast: IrAst, id: u64, inout facts: Facts, inout bindin
         push_hop(inout facts, pat.b);
         push_hop(inout facts, pat.c);
     } else if pat.kind == Pat::Range {
+        push_hop(inout facts, pat.c);
         wasm_handler_pattern(in ast, pat.a, inout facts, inout bindings);
         wasm_handler_pattern(in ast, pat.b, inout facts, inout bindings);
     } else if pat.kind == Pat::Tuple {
@@ -274,7 +385,7 @@ fn wasm_handler_pattern(in ast: IrAst, id: u64, inout facts: Facts, inout bindin
         push_hop(inout facts, pat.c);
         push_hop(inout facts, pat.n);
         for i in 0..pat.n {
-            let at = add(pat.b, wrapping_mul(i, HANDLER_PATTERN_FIELD_WORDS));
+            let at = add(pat.b, i *% HANDLER_PATTERN_FIELD_WORDS);
             push_hop(inout facts, ast.px(at));
             wasm_handler_pattern(in ast, ast.px(inc(at)), inout facts, inout bindings);
         }
@@ -289,11 +400,11 @@ fn wasm_handler_clause(in ast: IrAst, clause: Cl, in params: ChunkSeq[u32], inou
             in ast,
             ast.x(add(clause.pattern_start, i)),
             inout facts,
-            inout bindings
+            inout bindings,
         );
     }
     let captures = if params.len() > bindings {
-        wrapping_sub(params.len(), bindings)
+        params.len() -% bindings
     } else {
         0
     };
@@ -317,9 +428,9 @@ fn write_sidecar(in out_wasm: Str, in suffix: Str, in data: Slice[u8]) eff [Ffi[
 }
 
 // Mark mutable element-view `match x.try_get_mut(i)` scrutinees with `TyPass::Inout`
-// on their `Op::Seq(MakeSeq, "TryGet")` receiver operand, matching Rust's
-// `wasm_element_views` without altering `@vesper/place-ir-lower` differential output.
-fn mark_mut_element_views(inout l: L) {
+// on their `Op::Seq(MakeSeq, "TryGet")` receiver operand (`wasm_element_views`),
+// without altering `@vesper/place-ir-lower` differential output.
+fn mark_mut_element_views(inout l.{ast, ctx.names, program}: L) {
     let mut vs0 = ChunkSeq::new[u64]();
     let mut vs1 = ChunkSeq::new[u64]();
     vs0.reserve(512);
@@ -343,7 +454,7 @@ fn mark_mut_element_views(inout l: L) {
             }
         }
     }
-    if vs0.len() == 0 {
+    if vs0.is_empty() {
         if !grew {
             stage2_heap_reset(m_v);
         }
@@ -373,12 +484,8 @@ fn mark_mut_element_views(inout l: L) {
     }
 }
 
-pub fn write_stage(
-    want_syms: bool,
-    in out_wasm: Str,
-    in stage: Str,
-    inout log: ChunkSeq[u8]
-) eff [Ffi[StdFs]] {
+pub fn write_stage(want_syms: bool, in out_wasm: Str, in stage: Str, inout log: ChunkSeq[u8])
+    eff [Ffi[StdFs]] {
     if !want_syms {
         return;
     }
@@ -453,7 +560,7 @@ pub fn load_graph_compact(
     in os: Slice[u8],
     traits: bool,
     workers: bool,
-    inout detail: ChunkSeq[u8]
+    inout detail: ChunkSeq[u8],
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let discovered: Option[PackageGraph] = Option::None;
     load_graph_compact_with(
@@ -463,7 +570,7 @@ pub fn load_graph_compact(
         traits,
         workers,
         in discovered,
-        inout detail
+        inout detail,
     )
 }
 
@@ -474,7 +581,7 @@ const NO_ROOT_EXTRA: Str = "";
 pub fn load_lint_graph_compact(
     in root: Slice[u8],
     in os: Slice[u8],
-    in discovered: Option[PackageGraph]
+    in discovered: Option[PackageGraph],
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let mut detail = ChunkSeq::new[u8]();
     load_graph_compact_with(
@@ -482,9 +589,9 @@ pub fn load_lint_graph_compact(
         in os,
         in NO_ROOT_EXTRA.as_bytes(),
         true,
-        false,
+        true,
         in discovered,
-        inout detail
+        inout detail,
     )
 }
 
@@ -495,7 +602,7 @@ fn graph_bytes(
     traits: bool,
     workers: bool,
     in discovered: Option[PackageGraph],
-    inout detail: ChunkSeq[u8]
+    inout detail: ChunkSeq[u8],
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     match discovered {
         Option::Some(graph) =>
@@ -514,7 +621,7 @@ fn load_graph_compact_with(
     traits: bool,
     workers: bool,
     in discovered: Option[PackageGraph],
-    inout detail: ChunkSeq[u8]
+    inout detail: ChunkSeq[u8],
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     if stage2_heap_mark() == 0 {
         return graph_bytes(
@@ -524,7 +631,7 @@ fn load_graph_compact_with(
             traits,
             workers,
             in discovered,
-            inout detail
+            inout detail,
         );
     }
     let mut hole = ChunkSeq::new[u8]();
@@ -537,7 +644,7 @@ fn load_graph_compact_with(
         traits,
         workers,
         in discovered,
-        inout detail
+        inout detail,
     ) {
         Option::Some(b) => b,
         Option::None => {
@@ -550,7 +657,7 @@ fn load_graph_compact_with(
 pub fn load_library_export_graph(
     in graph: PackageGraph,
     in native_os: Slice[u8],
-    inout share: bool
+    inout share: bool,
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     if stage2_heap_mark() == 0 {
         return encode_library_export_graph(in graph, in native_os, inout share);
@@ -584,10 +691,10 @@ pub fn keep_lint_witness(sink witness: ChunkSeq[u8], scratch: u64, start: u64) -
 }
 
 fn keep_encoded_graph(sink encoded: ChunkSeq[u8], scratch: u64) -> Option[ChunkSeq[u8]] {
-    if wrapping_add(encoded.len(), LOAD_KEEP_SLACK) > LOAD_KEEP_BYTES {
+    if (encoded.len() +% LOAD_KEEP_SLACK) > LOAD_KEEP_BYTES {
         return Option::Some(encoded);
     }
-    let keep = wrapping_sub(scratch, LOAD_KEEP_BYTES);
+    let keep = scratch -% LOAD_KEEP_BYTES;
     let s_load = stage2_heap_swap(keep);
     let mut copied = ChunkSeq::with_capacity[u8](encoded.len());
     copied.extend(in encoded.as_slice());
@@ -613,7 +720,7 @@ pub fn discover_graph_compact(in root_dir: Slice[u8]) -> Option[PackageGraph] ef
     let mut hole = ChunkSeq::new[u8]();
     hole.reserve(LOAD_KEEP_BYTES);
     let scratch = stage2_heap_mark();
-    let keep = wrapping_sub(scratch, LOAD_KEEP_BYTES);
+    let keep = scratch -% LOAD_KEEP_BYTES;
     let graph = match discover_package_graph(in root_dir) {
         Option::Some(g) => g,
         Option::None => {
@@ -624,8 +731,8 @@ pub fn discover_graph_compact(in root_dir: Slice[u8]) -> Option[PackageGraph] ef
     // a copy that would not fit the hole never writes past `scratch`.
     let top = stage2_heap_mark();
     let measured = copy_package_graph(in graph);
-    let need = wrapping_sub(stage2_heap_mark(), top);
-    if wrapping_add(need, LOAD_KEEP_SLACK) > LOAD_KEEP_BYTES {
+    let need = stage2_heap_mark() -% top;
+    if (need +% LOAD_KEEP_SLACK) > LOAD_KEEP_BYTES {
         return Option::Some(measured);
     }
     let s_load = stage2_heap_swap(keep);
@@ -644,7 +751,7 @@ fn move_front_to_perm(
     sink sugar0: PolicyInputs,
     sink objects: DynOut,
     front_perm: u64,
-    m_front: u64
+    m_front: u64,
 ) -> (IrAst, Names, Types, World, PolicyInputs, DynOut, u64, bool) {
     if m_front == 0 || front_perm >= m_front {
         return (ir_ast0, names0, types0, world0, sugar0, objects, 0, false);
@@ -660,8 +767,8 @@ fn move_front_to_perm(
     let world_t = world0.deep_clone_in_heap();
     let sugar_t = copy_inputs(in sugar0);
     let objects_t = copy_dyn_out(in objects);
-    let need = wrapping_sub(stage2_heap_mark(), top);
-    if top < m_front || need >= wrapping_sub(top, front_perm) {
+    let need = stage2_heap_mark() -% top;
+    if top < m_front || need >= (top -% front_perm) {
         stage2_heap_reset(top);
         return (ir_ast0, names0, types0, world0, sugar0, objects, need, false);
     }
@@ -674,11 +781,11 @@ fn move_front_to_perm(
     let objects_c = copy_dyn_out(in objects_t);
     let front_after = stage2_heap_mark();
     let _ = stage2_heap_swap(s_front);
-    let used = wrapping_sub(front_after, front_perm);
+    let used = front_after -% front_perm;
     (ir_c, names_c, types_c, world_c, sugar_c, objects_c, used, true)
 }
 
-// The SH7 CLI retained 266 MiB in Stage 2. Reserve 320 MiB for the
+// The SH7 CLI keeps 266 MiB in Stage 2. Reserve 320 MiB for the
 // permanent front tables in both the Wasm and native lowering paths.
 const FRONT_PERM_BYTES: u64 = 335544320;
 
@@ -690,7 +797,7 @@ fn move_lowered_front(
     sink sugar0: PolicyInputs,
     sink dyn0: DynOut,
     front_perm: u64,
-    m_front: u64
+    m_front: u64,
 ) -> (IrAst, Names, Types, World, PolicyInputs, DynOut) {
     let (ir, names, types, world, sugar, objects, used, moved) = move_front_to_perm(
         sink ir_ast0,
@@ -700,12 +807,12 @@ fn move_lowered_front(
         sink sugar0,
         sink dyn0,
         front_perm,
-        m_front
+        m_front,
     );
     // The compacted tables may extend into the assembly scratch above
     // `m_front`. Free only the heap past their end.
     if moved {
-        let live_end = wrapping_add(front_perm, used);
+        let live_end = front_perm +% used;
         stage2_heap_reset(
             if live_end > m_front {
                 live_end
@@ -718,7 +825,7 @@ fn move_lowered_front(
 }
 
 // A package lowered to @vesper/place-ir by Stage 2's front end, for the
-// native library build (bootstrap switch slice 3d of #2349): the lowering
+// native library build: the lowering
 // state (context, IR AST, program) and the call instantiations the checker
 // found (`world.calls`).
 pub struct Lowered {
@@ -726,14 +833,14 @@ pub struct Lowered {
     low: L,
     call_rows: ChunkSeq[CallRow],
     call_pairs: ChunkSeq[Pair],
-    // The `.vsys` imports, for the foreign-call facts (#2751).
+    // The `.vsys` imports, for the foreign-call facts.
     foreign: Foreign,
     // The vtable stubs and vtables of boxed trait objects (traits.ves).
     dyn_out: DynOut,
 }
 
 /// `stage2_compile_dir`'s front end for the package at `root_dir`, for
-/// native target OS `os` (`linux`, `macos`, `windows`; src/packages.rs
+/// native target OS `os` (`linux`, `macos`, `windows`; its
 /// `src-<os>` sources), every function included: load, assemble, collect,
 /// check and lower. `None`
 /// with the reason in `err` when a step fails. The Wasm-only element-view
@@ -742,14 +849,14 @@ pub fn stage2_lower_dir(
     in root_dir: Slice[u8],
     in os: Slice[u8],
     in foreign_sources: ChunkSeq[ForeignSource],
-    inout err: ChunkSeq[u8]
+    inout err: ChunkSeq[u8],
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
     stage2_lower_dir_with(
         in root_dir,
         in os,
         in foreign_sources,
         in NO_ROOT_EXTRA.as_bytes(),
-        inout err
+        inout err,
     )
 }
 
@@ -760,7 +867,7 @@ pub fn stage2_lower_dir_with(
     in os: Slice[u8],
     in foreign_sources: ChunkSeq[ForeignSource],
     in root_extra: Slice[u8],
-    inout err: ChunkSeq[u8]
+    inout err: ChunkSeq[u8],
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
     let discovered: Option[PackageGraph] = Option::None;
     stage2_lower_dir_with_discovery(
@@ -773,7 +880,7 @@ pub fn stage2_lower_dir_with(
         false,
         true,
         false,
-        inout err
+        inout err,
     )
 }
 
@@ -788,7 +895,7 @@ pub fn stage2_lower_dir_with_discovery(
     profile: bool,
     scalar_handlers: bool,
     rust_shape: bool,
-    inout err: ChunkSeq[u8]
+    inout err: ChunkSeq[u8],
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
     stage2_lower_dir_tensor(
         in root_dir,
@@ -801,14 +908,14 @@ pub fn stage2_lower_dir_with_discovery(
         profile,
         scalar_handlers,
         rust_shape,
-        inout err
+        inout err,
     )
 }
 
 // `stage2_lower_dir_with_discovery` of a library whose root module is the
 // source `tensor_source` when that is not empty: the root module is then
 // assembled as the lowering of `tensor_source` followed by `root_extra` (the
-// instance wrappers) (#6563).
+// instance wrappers).
 pub fn stage2_lower_dir_tensor(
     in root_dir: Slice[u8],
     in os: Slice[u8],
@@ -820,7 +927,7 @@ pub fn stage2_lower_dir_tensor(
     profile: bool,
     scalar_handlers: bool,
     rust_shape: bool,
-    inout err: ChunkSeq[u8]
+    inout err: ChunkSeq[u8],
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
     lower_dir_with_modules(
@@ -836,7 +943,7 @@ pub fn stage2_lower_dir_tensor(
         scalar_handlers,
         rust_shape,
         ConstantAccess::Table,
-        inout err
+        inout err,
     )
 }
 
@@ -848,7 +955,7 @@ pub fn stage2_lower_dir_for_evaluation(
     in foreign_sources: ChunkSeq[ForeignSource],
     in discovered: Option[PackageGraph],
     ast_optimize: bool,
-    inout err: ChunkSeq[u8]
+    inout err: ChunkSeq[u8],
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
     lower_dir_with_modules(
@@ -864,7 +971,7 @@ pub fn stage2_lower_dir_for_evaluation(
         true,
         false,
         ConstantAccess::Initializer,
-        inout err
+        inout err,
     )
 }
 
@@ -875,7 +982,7 @@ pub fn stage2_lower_dir_with_codegen(
     in os: Slice[u8],
     in foreign_sources: ChunkSeq[ForeignSource],
     in generated: ChunkSeq[GeneratedModule],
-    inout err: ChunkSeq[u8]
+    inout err: ChunkSeq[u8],
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
     let discovered: Option[PackageGraph] = Option::None;
     lower_dir_with_modules(
@@ -891,7 +998,7 @@ pub fn stage2_lower_dir_with_codegen(
         true,
         false,
         ConstantAccess::Table,
-        inout err
+        inout err,
     )
 }
 
@@ -900,7 +1007,7 @@ fn load_codegen_graph(
     in os: Slice[u8],
     in root_extra: Slice[u8],
     in generated: ChunkSeq[GeneratedModule],
-    inout indices: ChunkSeq[u64]
+    inout indices: ChunkSeq[u64],
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let graph = discover_package_graph(in root_dir)?;
     encode_discovered_graph_generated(
@@ -909,19 +1016,19 @@ fn load_codegen_graph(
         in root_extra,
         true,
         in generated,
-        inout indices
+        inout indices,
     )
 }
 
 fn install_codegen_policies(
-    in generated: ChunkSeq[GeneratedModule],
+    in generated: Slice[GeneratedModule],
     in indices: ChunkSeq[u64],
-    in mods: ChunkSeq[AssembledModule],
-    inout assembly: Assembly,
+    in mods: Slice[AssembledModule],
+    inout assembly.{loader}: Assembly,
     inout names: Names,
     inout types: Types,
-    inout policies: PolicyInputs,
-    inout err: ChunkSeq[u8]
+    inout policies.{generated}: PolicyInputs,
+    inout err: ChunkSeq[u8],
 ) -> bool {
     if generated.len() != indices.len() {
         err.extend(in INVALID_CODEGEN_BOUNDS.as_bytes());
@@ -937,7 +1044,7 @@ fn install_codegen_policies(
                     0,
                     inout assembly,
                     inout names,
-                    inout types
+                    inout types,
                 ) {
                     Option::Some(value) => value,
                     Option::None => {
@@ -950,7 +1057,7 @@ fn install_codegen_policies(
                         in module.ast,
                         inout names,
                         inout types,
-                        bounds
+                        bounds,
                     ),
                     Option::None => false,
                 };
@@ -958,7 +1065,7 @@ fn install_codegen_policies(
                     err.extend(in CODEGEN_EFFECT_MESSAGE.as_bytes());
                     return false;
                 }
-                policies.generated.push(GeneratedPolicy { module: module_index, bounds: bounds });
+                policies.generated.push(GeneratedPolicy { module: module_index, bounds });
             },
             Option::None => {
                 err.extend(in INVALID_CODEGEN_BOUNDS.as_bytes());
@@ -982,11 +1089,11 @@ fn lower_dir_with_modules(
     scalar_handlers: bool,
     rust_shape: bool,
     constant_access: u8,
-    inout err: ChunkSeq[u8]
+    inout err: ChunkSeq[u8],
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
     profile_heap(profile, in "read_foreign_declarations");
     // The `.vsys` imports (ffi.ves), as `ffi_lowering::check_module` reads them.
-    let mut foreign = if foreign_sources.len() == 0 {
+    let mut foreign = if foreign_sources.is_empty() {
         foreign_none()
     } else {
         match foreign_read(in foreign_sources) {
@@ -1001,14 +1108,14 @@ fn lower_dir_with_modules(
     // before the front's mark so that it survives the reset to it: the
     // first check changes `foreign`, and the front's other state above the
     // mark does not outlive that reset.
-    let again = if ast_optimize && generated.len() == 0 && foreign_sources.len() != 0 {
+    let again = if ast_optimize && generated.is_empty() && !foreign_sources.is_empty() {
         foreign_read(in foreign_sources)
     } else {
         Option::None
     };
     let mut generated_indices = ChunkSeq::new[u64]();
     profile_heap(profile, in "encode_package_graph");
-    let graph = if generated.len() == 0 {
+    let graph = if generated.is_empty() {
         load_graph_compact_with(
             in root_dir,
             in os,
@@ -1016,7 +1123,7 @@ fn lower_dir_with_modules(
             true,
             true,
             in discovered,
-            inout err
+            inout err,
         )
     } else {
         load_codegen_graph(in root_dir, in os, in root_extra, in generated, inout generated_indices)
@@ -1024,10 +1131,10 @@ fn lower_dir_with_modules(
     let encoded = match graph {
         Option::Some(b) => b,
         Option::None => {
-            if err.len() != 0 {
+            if !err.is_empty() {
                 return Option::None;
             }
-            if generated.len() == 0 {
+            if generated.is_empty() {
                 err.extend(in "load_package_graph".as_bytes());
             } else {
                 err.extend(in INVALID_GENERATED_MODULE.as_bytes());
@@ -1039,7 +1146,7 @@ fn lower_dir_with_modules(
     // A tensor library's root module reads as the source and the wrappers
     // `root_extra` that the graph's root module ends with.
     let mut root_source: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if tensor_source.len() != 0 {
+    if !tensor_source.is_empty() {
         root_source.extend(in tensor_source);
         root_source.extend(in root_extra);
     }
@@ -1047,22 +1154,22 @@ fn lower_dir_with_modules(
         in encoded.as_slice(),
         true,
         sink foreign,
-        in root_source.as_slice()
+        in root_source.as_slice(),
     );
-    // A comparison entry lowers the unoptimized front (a `.vsys` library) with
-    // Rust's shapes as well.
+    // A comparison entry lowers the unoptimized front (a `.vsys` library) in
+    // the comparison shapes (`rust_shape`) as well.
     front.rust_shape = rust_shape;
     // The lowerings reset the heap, so they answer their error text by
     // value; `err`'s cell was made before the front's mark and survives.
-    // Rust's `compile_foreign` (a library with `.vsys` imports) checks the
-    // module as it is, without the AST optimizer; the comparison with Rust's
-    // calls input follows it.
-    let foreign_as_written = rust_shape && foreign_sources.len() != 0;
-    if ast_optimize && generated.len() == 0 && !foreign_as_written {
+    // In the comparison shapes a library with `.vsys` imports is checked as
+    // it is, without the AST optimizer, and the calls input it is compared
+    // with follows it.
+    let foreign_as_written = rust_shape && !foreign_sources.is_empty();
+    if ast_optimize && generated.is_empty() && !foreign_as_written {
         let (optimized, optimize_why) = optimize_library_front_with(
             sink front,
             sink again,
-            rust_shape
+            rust_shape,
         );
         return match optimized {
             Option::Some(f) => {
@@ -1083,7 +1190,7 @@ fn lower_dir_with_modules(
         profile,
         false,
         scalar_handlers,
-        constant_access
+        constant_access,
     );
     err.extend(in why.as_slice());
     lowered
@@ -1101,13 +1208,13 @@ pub struct LibraryFront {
     // optimizer's second pass (`optimize_library_front`).
     encoded: ChunkSeq[u8],
     // Set by the calls input's AST-optimized front: that front is lowered for
-    // Rust's code generator, so it keeps Rust's shapes where the native
+    // the comparison shapes, so it keeps the calls input's forms where the native
     // emitter's differ (`Try` rows of an effect, joined tuple literals). The
     // native object build (`optimize_library_front`) leaves it off.
     rust_shape: bool,
     // The root module's source when it writes tensor types: the root module
     // is then assembled from the AST `tensor_types` lowers it to, not from
-    // its parse (#6563). Empty for any other front. Every assembly of the
+    // its parse. Empty for any other front. Every assembly of the
     // front (the AST optimizer's second pass too) lowers it afresh.
     tensor_source: ChunkSeq[u8],
 }
@@ -1122,7 +1229,7 @@ pub fn assemble_foreign_library_front(
     in encoded: Slice[u8],
     in sources: ChunkSeq[ForeignSource],
     in texts: ChunkSeq[ChunkSeq[u8]],
-    replay: bool
+    replay: bool,
 ) -> Option[LibraryFront] {
     assemble_descriptor_front(in encoded, in sources, in texts, replay, true)
 }
@@ -1133,7 +1240,7 @@ pub fn assemble_lint_library_front(
     in encoded: Slice[u8],
     in sources: ChunkSeq[ForeignSource],
     in texts: ChunkSeq[ChunkSeq[u8]],
-    replay: bool
+    replay: bool,
 ) -> Option[LibraryFront] {
     assemble_descriptor_front(in encoded, in sources, in texts, replay, false)
 }
@@ -1143,18 +1250,18 @@ fn assemble_descriptor_front(
     in sources: ChunkSeq[ForeignSource],
     in texts: ChunkSeq[ChunkSeq[u8]],
     replay: bool,
-    keep_encoded: bool
+    keep_encoded: bool,
 ) -> Option[LibraryFront] {
-    if texts.len() == 0 && sources.len() == 0 {
+    if texts.is_empty() && sources.is_empty() {
         return Option::Some(assemble_front(
             in encoded,
             false,
             sink foreign_none(),
             in NO_TENSOR_SOURCE.as_bytes(),
-            keep_encoded
+            keep_encoded,
         ));
     }
-    let foreign = if sources.len() != 0 {
+    let foreign = if !sources.is_empty() {
         foreign_read(in sources)?
     } else {
         let mut direct = ChunkSeq::new[ForeignSource]();
@@ -1171,7 +1278,7 @@ fn assemble_descriptor_front(
         false,
         sink foreign,
         in NO_TENSOR_SOURCE.as_bytes(),
-        keep_encoded
+        keep_encoded,
     ))
 }
 
@@ -1179,7 +1286,7 @@ fn assemble_descriptor_front(
 pub fn assemble_tensor_library_front(
     in encoded: Slice[u8],
     retain: bool,
-    in tensor_source: Slice[u8]
+    in tensor_source: Slice[u8],
 ) -> LibraryFront {
     assemble_native_front(in encoded, retain, sink foreign_none(), in tensor_source)
 }
@@ -1191,7 +1298,7 @@ const NO_TENSOR_SOURCE: Str = "";
 // `tensor_source` when that is not empty (and as its parse when it does not
 // lower).
 fn begin_front_assembly(in encoded: Slice[u8], in tensor_source: Slice[u8]) -> Assembly {
-    if tensor_source.len() != 0 {
+    if !tensor_source.is_empty() {
         match String::from_utf8(in tensor_source) {
             Option::Some(text) => {
                 let parsed = lower_source(in text.as_str()).ast;
@@ -1214,9 +1321,19 @@ fn assemble_native_front(
     in encoded: Slice[u8],
     retain: bool,
     sink foreign: Foreign,
-    in tensor_source: Slice[u8]
+    in tensor_source: Slice[u8],
 ) -> LibraryFront {
     assemble_front(in encoded, retain, sink foreign, in tensor_source, true)
+}
+
+fn reserve_front_slab(retain: bool) -> u64 {
+    let mark = stage2_heap_mark();
+    if !retain || mark == 0 || stage2_heap_room() < FRONT_PERM_BYTES {
+        return 0;
+    }
+    let end = mark +% FRONT_PERM_BYTES;
+    let _ = stage2_heap_swap(end);
+    end
 }
 
 fn assemble_front(
@@ -1224,10 +1341,10 @@ fn assemble_front(
     retain: bool,
     sink foreign: Foreign,
     in tensor_source: Slice[u8],
-    keep_encoded: bool
+    keep_encoded: bool,
 ) -> LibraryFront {
     // The front end's tables are moved into this region once the assembly
-    // is done, and everything after it is freed (#2931): assembling a
+    // is done, and everything after it is freed: assembling a
     // compiler-sized package allocates more than a GiB that is dead once
     // its modules are collected.
     // The graph's bytes are copied below that region's mark, so a lowering
@@ -1243,13 +1360,7 @@ fn assemble_front(
     // The tensor source is kept the same way: the front outlives that reset.
     let mut source: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](tensor_source.len());
     source.extend(in tensor_source);
-    let mut front_perm_buf = ChunkSeq::new[u8]();
-    let scratch = if !retain || stage2_heap_mark() == 0 {
-        0
-    } else {
-        front_perm_buf.reserve(FRONT_PERM_BYTES);
-        stage2_heap_mark()
-    };
+    let scratch = reserve_front_slab(retain);
     let mut a = begin_front_assembly(in encoded, in tensor_source);
     let mut mods = ChunkSeq::with_capacity[AssembledModule](assembly_module_count(in a));
     loop {
@@ -1275,11 +1386,11 @@ fn assemble_front(
         ghost_error: ghost_error,
         had_ghosts: had_ghosts,
         declarations: Option::None,
-        foreign: foreign,
-        scratch: scratch,
+        foreign,
+        scratch,
         encoded: kept,
         rust_shape: false,
-        tensor_source: source
+        tensor_source: source,
     }
 }
 
@@ -1290,8 +1401,8 @@ pub fn library_declarations_shared(in front: LibraryFront) -> bool {
         if let Option::Some(m) = front.modules.try_get(i) {
             if m.ast.traits.len() != 0
                 || m.ast.confs.len() != 0
-                || m.ast.m_bounds.len() != 0
-                || m.ast.m_model_uses.len() != 0
+                || !m.ast.m_bounds.is_empty()
+                || !m.ast.m_model_uses.is_empty()
             {
                 return false;
             }
@@ -1306,7 +1417,7 @@ pub fn library_declarations_shared(in front: LibraryFront) -> bool {
 /// when it succeeds) is answered by value.
 pub fn stage2_lower_library_front(
     sink front: LibraryFront,
-    scalar_handlers: bool
+    scalar_handlers: bool,
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     lower_library_front(sink front, scalar_handlers, ConstantAccess::Table)
 }
@@ -1314,7 +1425,7 @@ pub fn stage2_lower_library_front(
 fn lower_library_front(
     sink front: LibraryFront,
     scalar_handlers: bool,
-    constant_access: u8
+    constant_access: u8,
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
     let indices = ChunkSeq::new[u64]();
@@ -1325,7 +1436,7 @@ fn lower_library_front(
         false,
         false,
         scalar_handlers,
-        constant_access
+        constant_access,
     )
 }
 
@@ -1333,9 +1444,8 @@ fn lower_library_front(
 // AST optimizer reads (`optimize_library_front`). The place-IR lowering is
 // the largest part of what a whole lowering keeps, and nothing reads it
 // before the optimized package is lowered again.
-fn check_library_front(
-    sink front: LibraryFront
-) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
+fn check_library_front(sink front: LibraryFront) -> (Option[Lowered], ChunkSeq[u8])
+    eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
     let indices = ChunkSeq::new[u64]();
     lower_assembled_dir(
@@ -1345,31 +1455,30 @@ fn check_library_front(
         false,
         true,
         true,
-        ConstantAccess::Table
+        ConstantAccess::Table,
     )
 }
 
 /// The front of a library built with the AST optimizer on (`vesper build
-/// --lib` without `--no-opt`): Rust checks the module, runs
-/// `optimize::optimize` over it with the checked expression types, and
-/// checks it again. Here the first check is a whole lowering of `front`
+/// --lib` without `--no-opt`): the module is checked, then
+/// `optimize::optimize` runs over it with the checked expression types, and
+/// it is checked again. The first check is a whole lowering of `front`
 /// (its checked world gives the types), and the answer is the same
 /// package assembled again with each module's AST optimized
 /// (`optimize_checked`), its shared declarations collected afresh.
-pub fn optimize_library_front(
-    sink front: LibraryFront
-) -> (Option[LibraryFront], ChunkSeq[u8]) eff [Ffi[StdFs]] {
+pub fn optimize_library_front(sink front: LibraryFront) -> (Option[LibraryFront], ChunkSeq[u8])
+    eff [Ffi[StdFs]] {
     optimize_library_front_with(sink front, Option::None, false)
 }
 
 // `optimize_library_front` with an untouched copy of the front's import
 // table (made below the front's mark) for the second lowering. `rust_shape`
-// marks the answer for Rust's code generator (the calls input); the native
+// marks the answer for the comparison shapes (the calls input); the native
 // object build keeps the native emitter's shapes.
 fn optimize_library_front_with(
     sink front: LibraryFront,
     sink again: Option[Foreign],
-    rust_shape: bool
+    rust_shape: bool,
 ) -> (Option[LibraryFront], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let shared = has_declarations(in front);
     let retain = front.scratch != 0;
@@ -1386,7 +1495,7 @@ fn optimize_library_front_with(
         scratch: mark,
         encoded: encoded,
         rust_shape: _first_shape,
-        tensor_source: tensor_source
+        tensor_source: tensor_source,
     } = front;
     let unmarked = LibraryFront {
         assembly: first_assembly,
@@ -1397,8 +1506,8 @@ fn optimize_library_front_with(
         foreign: first_foreign,
         scratch: mark,
         encoded: ChunkSeq::new[u8](),
-        rust_shape: rust_shape,
-        tensor_source: ChunkSeq::new[u8]()
+        rust_shape,
+        tensor_source: ChunkSeq::new[u8](),
     };
     let (first_lowered, first_why) = check_library_front(sink unmarked);
     let mut first = match first_lowered {
@@ -1407,13 +1516,7 @@ fn optimize_library_front_with(
     };
     // The same assembly as `assemble_native_front`, each module optimized
     // as it is read.
-    let mut front_perm_buf = ChunkSeq::new[u8]();
-    let scratch = if !retain || stage2_heap_mark() == 0 {
-        0
-    } else {
-        front_perm_buf.reserve(FRONT_PERM_BYTES);
-        stage2_heap_mark()
-    };
+    let scratch = reserve_front_slab(retain);
     let mut a = begin_front_assembly(in encoded.as_slice(), in tensor_source.as_slice());
     let mut mods = ChunkSeq::with_capacity[AssembledModule](assembly_module_count(in a));
     let mut projected = ChunkSeq::new[AssembledModule]();
@@ -1439,7 +1542,7 @@ fn optimize_library_front_with(
                     inout first.low.ctx,
                     sink ast,
                     lo,
-                    lo | MODULE_SPAN_MASK
+                    lo | MODULE_SPAN_MASK,
                 ) {
                     Option::Some(r) => r,
                     Option::None => {
@@ -1457,7 +1560,7 @@ fn optimize_library_front_with(
                 let scratch = stage2_heap_mark();
                 let (ast2, _changed) = optimize_checked(sink typed_ast, in codes, in inferred);
                 let kept = keep_module_ast(sink ast2, scratch);
-                mods.push(sink AssembledModule { ast: kept, file: file, base: base });
+                mods.push(sink AssembledModule { ast: kept, file, base });
             },
             Option::None => break,
         }
@@ -1489,13 +1592,13 @@ fn optimize_library_front_with(
         assembly: a,
         modules: mods,
         ghost_error: Option::None,
-        had_ghosts: had_ghosts,
-        declarations: declarations,
-        foreign: foreign,
-        scratch: scratch,
-        encoded: encoded,
-        rust_shape: rust_shape,
-        tensor_source: tensor_source
+        had_ghosts,
+        declarations,
+        foreign,
+        scratch,
+        encoded,
+        rust_shape,
+        tensor_source,
     };
     (Option::Some(front), ChunkSeq::new[u8]())
 }
@@ -1510,18 +1613,17 @@ fn keep_module_ast(sink ast: Ast, scratch: u64) -> Ast {
     if scratch == 0 || scratch < MODULE_KEEP_BYTES {
         return ast;
     }
-    let keep = wrapping_sub(scratch, MODULE_KEEP_BYTES);
-    let mut note = String::new();
+    let keep = scratch -% MODULE_KEEP_BYTES;
     // Copied to the top of the heap first, which measures the copy, so that
     // a copy that would not fit the hole never writes past `scratch`.
     let top = stage2_heap_mark();
-    let measured = ast_clone_in_heap(in ast, inout note);
-    let need = wrapping_sub(stage2_heap_mark(), top);
-    if wrapping_add(need, LOAD_KEEP_SLACK) > MODULE_KEEP_BYTES {
+    let measured = ast_clone_in_heap(in ast);
+    let need = stage2_heap_mark() -% top;
+    if (need +% LOAD_KEEP_SLACK) > MODULE_KEEP_BYTES {
         return measured;
     }
     let s_front = stage2_heap_swap(keep);
-    let copied = ast_clone_in_heap(in ast, inout note);
+    let copied = ast_clone_in_heap(in ast);
     let keep_after = stage2_heap_mark();
     let _ = stage2_heap_swap(s_front);
     stage2_heap_reset(keep_after);
@@ -1554,6 +1656,214 @@ fn check_contracts(inout mods: ChunkSeq[AssembledModule], inout err: ChunkSeq[u8
     true
 }
 
+// Lint reuses the renamed ASTs alongside the checked IR. Only a front
+// with no compaction mark can keep those allocations alive.
+pub struct LintModules {
+    pub modules: ChunkSeq[AssembledModule],
+    pub mappings: ChunkSeq[ChunkSeq[u64]],
+}
+
+pub fn empty_lint_modules() -> LintModules {
+    LintModules {
+        modules: ChunkSeq::new[AssembledModule](),
+        mappings: ChunkSeq::new[ChunkSeq[u64]](),
+    }
+}
+
+// Assembly stores public names once per package, in an interner shared
+// across modules. The retained lint ASTs instead use module-local symbols.
+// Resolve by the lowered name so that a public function in a sibling
+// module cannot make a private function with the same spelling public.
+fn restore_lint_visibility(inout saved: LintModules, in meta: AssemblyMetadata) {
+    if saved.modules.is_empty() || meta.public_items.is_empty() {
+        return;
+    }
+    let mut exposed = ChunkSeq::new[bool]();
+    exposed.resize(meta.names.len(), false);
+    for name in meta.public_items.as_slice() {
+        let _ = exposed.try_set(w(name), true);
+    }
+    for i in 0..saved.modules.len() {
+        if let Option::Some(m) = saved.modules.try_get_mut(i) {
+            for j in 0..m.ast.fns.len() {
+                let local = fn_node_at(in m.ast, n32(j)).name;
+                let (lo, hi) = m.ast.names.span(symbol_from_id(local));
+                if let Option::Some(global) = meta.names.lookup(in m.ast.names.text[lo..hi]) {
+                    if exposed.try_get(global.index()).unwrap_or(false) {
+                        m.ast.m_public.push(local);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn stage2_lower_lint_front(
+    sink front: LibraryFront,
+    inout kept: LintModules,
+) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    let generated = ChunkSeq::new[GeneratedModule]();
+    let indices = ChunkSeq::new[u64]();
+    lower_assembled_with_modules(
+        sink front,
+        in generated,
+        in indices,
+        false,
+        false,
+        false,
+        ConstantAccess::Table,
+        true,
+        inout kept,
+    )
+}
+
+// In the generic lint pass no monomorphization plan rewrites method
+// calls. Keep the checked target, including the signature of a bound,
+// instead of lowering the field expression as an unknown function value.
+// A method takes the receiver first, as in lower_renamed_call.
+fn lint_trait_targets(inout tree: IrAst, in resolutions: TraitCalls) {
+    if resolutions.calls.is_empty() {
+        return;
+    }
+    // Index the resolved calls by start position. Confirm both full
+    // package offsets before selecting a declaration.
+    let count = resolutions.calls.len();
+    let mut buckets: u64 = 1;
+    while buckets < count {
+        buckets = buckets +% buckets;
+    }
+    let mask = buckets -% 1;
+    let mut heads = ChunkSeq::new[u64]();
+    heads.resize(buckets, 0);
+    let mut links = ChunkSeq::with_capacity[u64](count);
+    for slot in 0..count {
+        let resolved = match resolutions.calls.try_get(slot) {
+            Option::Some(row) => row,
+            Option::None => return,
+        };
+        let key = resolved.s0 & mask;
+        links.push(heads.try_get(key).unwrap_or(0));
+        let _ = heads.try_set(key, links.len());
+    }
+    for i in 0..tree.exs.len() {
+        let mut call = tree.ex(i);
+        if call.kind != X_CALL {
+            continue;
+        }
+        let mut callee = tree.ex(call.a);
+        if callee.kind != X_FIELD {
+            continue;
+        }
+        let mut next = heads.try_get(call.s0 & mask).unwrap_or(0);
+        while next != 0 {
+            let slot = next -% 1;
+            next = links.try_get(slot).unwrap_or(0);
+            let resolved = match resolutions.calls.try_get(slot) {
+                Option::Some(hit) => hit,
+                Option::None => break,
+            };
+            if resolved.site != TraitCallSite::Explicit
+                || resolved.boxed
+                || resolved.s0 != call.s0
+                || resolved.s1 != call.s1
+            {
+                continue;
+            }
+            let signature = match tree.fns.try_get(tree.fn_index(resolved.target)) {
+                Option::Some(sig) => sig,
+                Option::None => break,
+            };
+            if signature.param_count != call.n +% 1 {
+                break;
+            }
+            let receiver = tree.param(signature.param_start);
+            let args = tree.xs.len();
+            tree.xs.push(call_arg_receiver_word(receiver.pass));
+            tree.xs.push(callee.a);
+            for word in 0..(call.n *% CALL_ARG_WORDS) {
+                let operand = tree.x(call.b +% word);
+                tree.xs.push(operand);
+            }
+            callee.kind = X_NAME;
+            callee.a = w(resolved.target);
+            callee.b = 0;
+            call.a = tree.exs.len();
+            tree.exs.push(callee);
+            call.b = args;
+            call.n = call.n +% 1;
+            let _ = tree.exs.try_set(i, call);
+            break;
+        }
+    }
+}
+
+// Only after the entire specialized program has passed its checks, recover
+// the checked generic bodies for lint. Instance planning can discard every
+// copy of an unused method. The generic pass retains the source names and
+// types, including the bounds needed to resolve the operations in the body.
+pub fn lint_generic_bodies(
+    in saved: LintModules,
+    inout checked.{foreign}: Lowered,
+) -> Option[Lowered] eff [Ffi[StdFs]] {
+    let mut names = names_new();
+    let types = types_new(inout names);
+    let mut collected = collect_program_traits(
+        in saved.modules,
+        sink names,
+        sink types,
+        sink mono_plan_new(),
+    );
+    // Resolve the same imports as trait discovery, before checking the
+    // unspecialized calls against their bounds.
+    add_foreign_decls(inout collected, in checked.foreign);
+    let (tree, n, t, w, traits, invalid) = build_lint_ir_ast(sink collected, in saved.modules);
+    if invalid || traits.invalid_profile {
+        return Option::None;
+    }
+    let mut tree = tree;
+    let mut n = n;
+    rename_foreign_calls(inout tree, inout n, in checked.foreign);
+    define_foreign_consts(inout tree, inout n, in checked.foreign);
+    let mut err = ChunkSeq::new[u8]();
+    let (
+        names, types, world, call_rows, call_pairs, bad, resolutions, _traits,
+    ) = typecheck_ast_traits(
+        in tree,
+        sink n,
+        sink t,
+        sink w,
+        sink empty_inputs(),
+        sink traits,
+        false,
+        inout err,
+    );
+    if !err.is_empty() || bad.is_some() {
+        return Option::None;
+    }
+    let mut generic = tree;
+    lint_trait_targets(inout generic, in resolutions);
+    // Only the checked IR and call rows are indexed by lint. Transfer the
+    // descriptors for closing generic foreign operations during lowering.
+    let foreign = replace(inout checked.foreign, sink foreign_none());
+    let (result, _error) = lower_checked_library(
+        sink generic,
+        sink names,
+        sink types,
+        sink world,
+        sink call_rows,
+        sink call_pairs,
+        sink foreign,
+        sink dyn_out_new(),
+        sink ChunkSeq::new[u8](),
+        false,
+        false,
+        false,
+        false,
+        ConstantAccess::Table,
+    );
+    result
+}
+
 fn lower_assembled_dir(
     sink front: LibraryFront,
     in generated: ChunkSeq[GeneratedModule],
@@ -1561,7 +1871,32 @@ fn lower_assembled_dir(
     profile: bool,
     check_only: bool,
     scalar_handlers: bool,
-    constant_access: u8
+    constant_access: u8,
+) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    let mut unused = empty_lint_modules();
+    lower_assembled_with_modules(
+        sink front,
+        in generated,
+        in generated_indices,
+        profile,
+        check_only,
+        scalar_handlers,
+        constant_access,
+        false,
+        inout unused,
+    )
+}
+
+fn lower_assembled_with_modules(
+    sink front: LibraryFront,
+    in generated: ChunkSeq[GeneratedModule],
+    in generated_indices: ChunkSeq[u64],
+    profile: bool,
+    check_only: bool,
+    scalar_handlers: bool,
+    constant_access: u8,
+    keep: bool,
+    inout kept: LintModules,
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     // The error text is answered by value: `move_lowered_front` resets the
     // heap to the front's mark, which frees the cell of an `inout` argument
@@ -1578,9 +1913,9 @@ fn lower_assembled_dir(
         scratch: m_front,
         encoded: verifier_graph,
         rust_shape: rust_shape,
-        tensor_source: _tensor_source
+        tensor_source: _tensor_source,
     } = front;
-    let front_perm = wrapping_sub(m_front, FRONT_PERM_BYTES);
+    let front_perm = m_front -% FRONT_PERM_BYTES;
     let mut a = a0;
     let mut foreign = foreign;
     if assembly_parse_errors(in a) != 0 {
@@ -1609,7 +1944,7 @@ fn lower_assembled_dir(
     }
     let prepared = match declarations {
         Option::Some(p) =>
-            plain_traits_front(sink p, in mods, inout foreign, in "", profile, inout err),
+            plain_traits_front(sink p, in mods, in foreign, in "", profile, inout err),
         Option::None => {
             // A library with deferred generator shells is lowered type-aware
             // first. A front with precomputed declarations was collected
@@ -1617,15 +1952,17 @@ fn lower_assembled_dir(
             if !prepare_modules(inout mods, Option::None, inout err) {
                 return (Option::None, err);
             }
+            let mod_pkgs = assembly_module_packages(in a);
             front_with_traits(
                 in mods,
-                inout foreign,
+                in mod_pkgs,
+                in foreign,
                 in "",
                 false,
                 Option::None,
                 profile,
                 rust_shape,
-                inout err
+                inout err,
             )
         },
     };
@@ -1653,25 +1990,44 @@ fn lower_assembled_dir(
         return (Option::None, err);
     }
     if !install_codegen_policies(
-        in generated,
+        in generated.as_slice(),
         in generated_indices,
-        in mods,
+        in mods.as_slice(),
         inout a,
         inout names0,
         inout types0,
         inout sugar,
-        inout err
+        inout err,
     ) {
         return (Option::None, err);
     }
     // The IR now owns its nodes and span information. Release the
     // source ASTs on native hosts before allocating the checked world.
-    mods.clear();
+    if keep && m_front == 0 {
+        // Preserve the loader's authored spans before releasing the
+        // assembly. Group rows by file once, including the empty maps.
+        for _ in 0..a.loader.file_base.len() {
+            kept.mappings.push(sink ChunkSeq::new[u64]());
+        }
+        for row in a.loader.source_segments.as_slice() {
+            if let Option::Some(map) = kept.mappings.try_get_mut(widen_u64(row.file)) {
+                map.push(row.generated_start);
+                map.push(row.generated_end);
+                map.push(row.source_start);
+                map.push(row.source_end);
+                map.push(if row.copied { 1 } else { 0 });
+            }
+        }
+        kept.modules = mods;
+    } else {
+        mods.clear();
+    }
     let meta = assembly_metadata(sink a);
     if meta.diagnostics.len() > 0 {
         err.extend(in meta.diagnostics.as_slice());
         return (Option::None, err);
     }
+    restore_lint_visibility(inout kept, in meta);
     profile_heap(profile, in "move_frontend_tables");
     // An empty import table is rebuilt after the move: the move resets the
     // heap, which frees a table made above the front's mark, and an empty
@@ -1685,7 +2041,7 @@ fn lower_assembled_dir(
         sink sugar,
         sink dyn_out,
         front_perm,
-        m_front
+        m_front,
     );
     if foreign_empty {
         foreign = foreign_none();
@@ -1699,9 +2055,9 @@ fn lower_assembled_dir(
         sink world0,
         sink sugar,
         rust_shape,
-        inout err
+        inout err,
     );
-    if err.len() != 0 {
+    if !err.is_empty() {
         return (Option::None, err);
     }
     match bad_sugar {
@@ -1711,6 +2067,41 @@ fn lower_assembled_dir(
         },
         Option::None => {},
     }
+    lower_checked_library(
+        sink ir_ast,
+        sink names,
+        sink types,
+        sink world,
+        sink call_rows,
+        sink call_pairs,
+        sink foreign,
+        sink dyn_out,
+        sink verifier_graph,
+        profile,
+        check_only,
+        scalar_handlers,
+        rust_shape,
+        constant_access,
+    )
+}
+
+fn lower_checked_library(
+    sink ir_ast: IrAst,
+    sink names: Names,
+    sink types: Types,
+    sink world: World,
+    sink call_rows: ChunkSeq[CallRow],
+    sink call_pairs: ChunkSeq[Pair],
+    sink foreign: Foreign,
+    sink dyn_out: DynOut,
+    sink verifier_graph: ChunkSeq[u8],
+    profile: bool,
+    check_only: bool,
+    scalar_handlers: bool,
+    rust_shape: bool,
+    constant_access: u8,
+) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    let mut err = ChunkSeq::new[u8]();
     profile_heap(profile, in "prepare_native_lowering");
     // Native lowering reads the operations that may fail.
     let (names, types, world) = record_failure_ops(in ir_ast, sink names, sink types, sink world);
@@ -1723,22 +2114,18 @@ fn lower_assembled_dir(
         sink types,
         in world,
         in call_rows,
-        in call_pairs
+        in call_pairs,
     );
     // Pass 2 of the foreign check: one operation per slice-length vector.
     let mut names = names;
     let mut types = types;
+    let effect_calls = call_words(in call_rows, in call_pairs);
+    record_effect_arguments(inout ir_ast, in names, inout types, in effect_calls);
     close_foreign_ops(inout ir_ast, inout names, inout types, in world, in foreign);
     lower_constants(inout ir_ast, inout names, in types, in world, constant_access);
     // `recv.eq(arg)` on a sequence is the method, not `==`.
     restore_seq_eq(inout ir_ast, in types, in world);
-    let mut c = Ctx {
-        names: names,
-        types: types,
-        world: world,
-        tmap: ChunkSeq::new[u32](),
-        nmap: ChunkSeq::new[u32]()
-    };
+    let mut c = Ctx { names, types, world, tmap: ChunkSeq::new[u32](), nmap: ChunkSeq::new[u32]() };
     profile_heap(profile, in "check_linearity");
     scope_blocks(inout ir_ast, in c);
     let linear_fault = check_region_linear(in ir_ast, inout c);
@@ -1750,16 +2137,16 @@ fn lower_assembled_dir(
         // Diagnose stale reads before the AST optimizer can eliminate them.
         let mut low = l_new(sink c, sink ir_ast);
         check_region_rewinds(inout low, inout err);
-        if err.len() != 0 {
+        if !err.is_empty() {
             return (Option::None, err);
         }
         let checked = Lowered {
             verifier_graph: ChunkSeq::new[u8](),
-            low: low,
-            call_rows: call_rows,
-            call_pairs: call_pairs,
-            foreign: foreign,
-            dyn_out: dyn_out
+            low,
+            call_rows,
+            call_pairs,
+            foreign,
+            dyn_out,
         };
         return (Option::Some(checked), ChunkSeq::new[u8]());
     }
@@ -1769,33 +2156,26 @@ fn lower_assembled_dir(
     let mut low = l_new(sink c, sink ir_ast);
     // The packaged native emitter uses the ordinary Fail call path.
     low.expand_effect_tries = !rust_shape;
-    // An unoptimized library keeps `Op::Handle`, as Rust's IR does until its
-    // inliner expands the handler.
+    // An unoptimized library keeps `Op::Handle`; the inliner expands the
+    // handler.
     low.native_scalar_handlers = scalar_handlers;
     low.native_scalar_regions = !rust_shape;
     low.native_effect_row_limit = top_fns;
     check_region_rewinds(inout low, inout err);
-    if err.len() != 0 {
+    if !err.is_empty() {
         return (Option::None, err);
     }
     profile_heap(profile, in "lower_place_ir");
     lower_all(inout low);
     normalize_effect_rows(inout low, top_fns);
-    let lowered = Lowered {
-        verifier_graph: verifier_graph,
-        low: low,
-        call_rows: call_rows,
-        call_pairs: call_pairs,
-        foreign: foreign,
-        dyn_out: dyn_out
-    };
+    let lowered = Lowered { verifier_graph, low, call_rows, call_pairs, foreign, dyn_out };
     (Option::Some(lowered), ChunkSeq::new[u8]())
 }
 
 // The calls encoder expects row ids. Stage 2's package lowerer gives
 // only nested functions a Row type. The standalone checker gives every
 // function a Row type, so its callers pass first = 0.
-pub fn normalize_effect_rows(inout low: L, first: u64) {
+pub fn normalize_effect_rows(inout low.{ast.fns, ctx.types}: L, first: u64) {
     for fi in first..low.ast.fns.len() {
         match low.ast.fns.try_get(fi) {
             Option::Some(f) => {
@@ -1810,6 +2190,154 @@ pub fn normalize_effect_rows(inout low: L, first: u64) {
     }
 }
 
+// No declaration.
+const NONE64: u64 = 18446744073709551615;
+
+// The text of symbol `sym` of `a`.
+fn symbol_text(in a: Ast, sym: u32) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    let (from, to) = a.names.span(symbol_from_id(sym));
+    // Byte by byte through the interner: passing its `String` text as a
+    // `ChunkSeq[u8]` parameter reads the string header as a sequence pointer
+    // in a native build and faults.
+    for i in from..to {
+        if let Option::Some(byte) = a.names.text_byte(i) {
+            text.push(byte);
+        }
+    }
+    text
+}
+
+fn same_text(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The declaration of the effect named `text` in `a`, or NONE64.
+fn effect_declared(in a: Ast, in text: ChunkSeq[u8]) -> u64 {
+    for d in 0..a.effect_decls.len() {
+        if let Option::Some(decl) = a.effect_decls.at(d) {
+            if same_text(in symbol_text(in a, decl.name), in text) {
+                return d;
+            }
+        }
+    }
+    NONE64
+}
+
+// The names of the effects `a` handles that it does not declare.
+fn foreign_handled_effects(in a: Ast) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut found = ChunkSeq::new[ChunkSeq[u8]]();
+    for x in 0..a.exprs.len() {
+        let handle = match a.exprs.at(x) {
+            Option::Some(e) => e,
+            Option::None => continue,
+        };
+        if handle.kind != EX_HANDLE {
+            continue;
+        }
+        let effect = match a.effect_nodes.at(widen_u64(handle.a)) {
+            Option::Some(e) => e,
+            Option::None => continue,
+        };
+        let text = symbol_text(in a, effect.name);
+        if effect_declared(in a, in text) != NONE64 {
+            continue;
+        }
+        let mut seen = false;
+        for k in 0..found.len() {
+            if let Option::Some(known) = found.try_get(k) {
+                if same_text(in known, in text) {
+                    seen = true;
+                }
+            }
+        }
+        if !seen {
+            found.push(sink text);
+        }
+    }
+    found
+}
+
+// Continuation fission lowers a handler from its effect's declaration. A
+// module that handles a non-linear effect another module of the build
+// declares gets a copy of that declaration, which is not an item of the
+// module. An effect two other modules declare is left alone.
+// A declaration `import_handled_effects` copies: effect `decl` of module
+// `owner`, into module `module`.
+struct EffectImport {
+    module: u64,
+    owner: u64,
+    decl: u64,
+}
+
+fn import_handled_effects(inout mods: ChunkSeq[AssembledModule]) {
+    // Every owner is found before any module gains a copy, so a copy never
+    // makes the effect look declared twice to a later module.
+    let mut imports = ChunkSeq::new[EffectImport]();
+    for i in 0..mods.len() {
+        let wanted = match mods.try_get(i) {
+            Option::Some(module) => foreign_handled_effects(in module.ast),
+            Option::None => continue,
+        };
+        for k in 0..wanted.len() {
+            // The name stays borrowed from `wanted`: moving it out of
+            // `try_get` copies the sequence header, and both copies are freed.
+            if let Option::Some(text) = wanted.try_get(k) {
+                let mut owner = NONE64;
+                let mut decl = NONE64;
+                let mut ambiguous = false;
+                for j in 0..mods.len() {
+                    if j == i {
+                        continue;
+                    }
+                    if let Option::Some(other) = mods.try_get(j) {
+                        let d = effect_declared(in other.ast, in text);
+                        if d == NONE64 {
+                            continue;
+                        }
+                        if owner != NONE64 {
+                            ambiguous = true;
+                        }
+                        owner = j;
+                        decl = d;
+                    }
+                }
+                if owner != NONE64 && !ambiguous {
+                    imports.push(EffectImport { module: i, owner, decl });
+                }
+            }
+        }
+    }
+    for n in 0..imports.len() {
+        let EffectImport { module: i, owner, decl } = match imports.try_get(n) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        let mut ast = match mods.try_get_mut(i) {
+            Option::Some(module) => replace(inout module.ast, sink ast_new()),
+            Option::None => continue,
+        };
+        if let Option::Some(other) = mods.try_get(owner) {
+            if let Option::Some(found) = other.ast.effect_decls.at(decl) {
+                if !found.linear {
+                    let _ = copy_effect_decl_into(inout ast, in other.ast, wrapping_u32(decl));
+                }
+            }
+        }
+        if let Option::Some(module) = mods.try_get_mut(i) {
+            module.ast = ast;
+        }
+    }
+}
+
 // Lowers the deferred generator shells of `mods` (`@vesper/ast::generators`).
 // The package is collected and type-checked once with its shells as ordinary
 // functions; the types of their expressions then drive the generator lowering,
@@ -1820,7 +2348,7 @@ pub fn normalize_effect_rows(inout low: L, first: u64) {
 fn prepare_modules(
     inout mods: ChunkSeq[AssembledModule],
     prelude: Option[u32],
-    inout err: ChunkSeq[u8]
+    inout err: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs]] {
     // A failing specialization leaves its original module intact. Check
     // it before constructing an IR that would lose the call-site labels.
@@ -1849,6 +2377,14 @@ fn prepare_modules(
             }
         }
     }
+    import_handled_effects(inout mods);
+    for i in 0..mods.len() {
+        if let Option::Some(module) = mods.try_get_mut(i) {
+            if !lower_package_contracts(inout module.ast, inout err) {
+                return false;
+            }
+        }
+    }
     for i in 0..mods.len() {
         if let Option::Some(module) = mods.try_get_mut(i) {
             if !lower_fission(inout module.ast, inout err) {
@@ -1862,15 +2398,17 @@ fn prepare_modules(
     let mut foreign = foreign_none();
     let mut probe_err = ChunkSeq::new[u8]();
     let mut oracles = ChunkSeq::new[GeneratorOracle]();
+    let empty_pkgs = ChunkSeq::new[u32]();
     match front_with_traits(
         in mods,
-        inout foreign,
+        in empty_pkgs,
+        in foreign,
         in "",
         false,
         prelude,
         false,
         false,
-        inout probe_err
+        inout probe_err,
     ) {
         Option::Some((ir, names, types, world, _objects)) => {
             let mut tc_err = ChunkSeq::new[u8]();
@@ -1881,14 +2419,14 @@ fn prepare_modules(
                 sink world,
                 sink empty_inputs(),
                 false,
-                inout tc_err
+                inout tc_err,
             );
             let mut checked = Ctx {
                 names,
                 types,
                 world,
                 tmap: ChunkSeq::new[u32](),
-                nmap: ChunkSeq::new[u32]()
+                nmap: ChunkSeq::new[u32](),
             };
             let (sequence_loops, loan_fault) = check_generator_sequence_loans(in ir, inout checked);
             if loan_fault.code != LinearCode::None {
@@ -1903,7 +2441,7 @@ fn prepare_modules(
                             in checked.world,
                             in checked.types,
                             in checked.names,
-                            in sequence_loops
+                            in sequence_loops,
                         )
                     );
                 }
@@ -1948,7 +2486,7 @@ fn prepare_modules(
         let mut has_shells = false;
         if let Option::Some(module) = mods.try_get(i) {
             let shells = generator_shells(in module.ast);
-            has_shells = shells.len() != 0;
+            has_shells = !shells.is_empty();
         }
         if !has_shells {
             continue;
@@ -1958,7 +2496,7 @@ fn prepare_modules(
                 let ast = replace(inout module.ast, sink ast_new());
                 let (lowered, failure) = lower_deferred_generators(sink ast, in oracle);
                 module.ast = lowered;
-                if failure.len() != 0 {
+                if !failure.is_empty() {
                     err.extend(in failure.as_slice());
                     return false;
                 }
@@ -1975,17 +2513,18 @@ fn prepare_modules(
 
 // Collects and lowers `mods` through the trait frontend (traits.ves): a
 // package with traits or conformances is checked once to plan its
-// instances, then collected and lowered again with them, as Rust's
-// `check_lowered_package` checks pass 1 and then the elaborated module.
+// instances, then collected and lowered again with them (pass 1, then
+// the elaborated module).
 fn front_with_traits(
     in mods: ChunkSeq[AssembledModule],
-    inout foreign: Foreign,
+    in mod_pkgs: ChunkSeq[u32],
+    in foreign: Foreign,
     in entry_name: Str,
     specialize_generics: bool,
     prelude: Option[u32],
     profile: bool,
     rust_shape: bool,
-    inout err: ChunkSeq[u8]
+    inout err: ChunkSeq[u8],
 ) -> Option[(IrAst, Names, Types, World, DynOut)] eff [Ffi[StdFs]] {
     // The heap mark before the first pass (0 without Stage 2's heap).
     let scratch = stage2_heap_mark();
@@ -1995,12 +2534,22 @@ fn front_with_traits(
     let mut first = collect_program_traits(in mods, sink names0, sink types0, sink mono_plan_new());
     check_field_usage(in first, inout err);
     check_region_signatures(inout first, inout err);
-    if err.len() != 0 {
+    if !err.is_empty() {
         return Option::None;
     }
-    let mut instances = first.tr.traits.len() != 0
-        || first.tr.confs.len() != 0
-        || first.tr.isa_params.len() != 0;
+    if !check_coherence_stage2(
+        in first.tr,
+        in first.names,
+        in first.types,
+        in mod_pkgs,
+        GENERATED_MODULE_PACKAGE,
+        inout err,
+    ) {
+        return Option::None;
+    }
+    let mut instances = !first.tr.traits.is_empty()
+        || !first.tr.confs.is_empty()
+        || !first.tr.isa_params.is_empty();
     if specialize_generics {
         for i in 0..first.fns.len() {
             if let Option::Some(f) = first.fns.try_get(i) {
@@ -2017,19 +2566,19 @@ fn front_with_traits(
         return lower_plain_traits(
             sink first,
             in mods,
-            inout foreign,
+            in foreign,
             in entry_name,
             profile,
-            inout err
+            inout err,
         );
     }
     let (names, types, plan, dyn_objects) = plan_program_traits(
         sink first,
         in mods,
-        inout foreign,
+        in foreign,
         profile,
         rust_shape,
-        inout err
+        inout err,
     )?;
     profile_heap(profile, in "compact_first_pass");
     let (names_k, types_k, plan_k, dyn_k) = keep_first_pass(
@@ -2037,18 +2586,18 @@ fn front_with_traits(
         sink names,
         sink types,
         sink plan,
-        sink dyn_objects
+        sink dyn_objects,
     );
     profile_heap(profile, in "collect_second_pass");
     let mut second = collect_program_traits(in mods, sink names_k, sink types_k, sink plan_k);
     record_native_prelude(inout second, prelude);
-    add_foreign_decls(inout second, inout foreign);
+    add_foreign_decls(inout second, in foreign);
     profile_heap(profile, in "build_second_ir_ast");
     let (ir, n, t, wd, tr, invalid_alias) = build_ir_ast_traits(
         sink second,
         in mods,
         in entry_name,
-        profile
+        profile,
     );
     if invalid_alias {
         err.extend(in INVALID_TYPE_ALIAS.as_bytes());
@@ -2068,20 +2617,20 @@ fn front_with_traits(
 fn plan_program_traits(
     sink collected: CollectedProgram,
     in mods: ChunkSeq[AssembledModule],
-    inout foreign: Foreign,
+    in foreign: Foreign,
     profile: bool,
     rust_shape: bool,
-    inout err: ChunkSeq[u8]
+    inout err: ChunkSeq[u8],
 ) -> Option[(Names, Types, MonoPlan, DynOut)] eff [Ffi[StdFs]] {
     let mut first = collected;
     // Instance discovery must resolve the same foreign signatures as the
     // final pass, including the payload types of validated results.
-    add_foreign_decls(inout first, inout foreign);
+    add_foreign_decls(inout first, in foreign);
     let (ir1, names1, types1, world1, tr1, invalid_alias) = build_ir_ast_traits(
         sink first,
         in mods,
         in "",
-        profile
+        profile,
     );
     if invalid_alias {
         err.extend(in INVALID_TYPE_ALIAS.as_bytes());
@@ -2104,9 +2653,9 @@ fn plan_program_traits(
         sink empty_inputs(),
         sink tr1,
         rust_shape,
-        inout err
+        inout err,
     );
-    if err.len() != 0 {
+    if !err.is_empty() {
         return Option::None;
     }
     let mut names = names2;
@@ -2145,36 +2694,36 @@ fn plan_program_traits(
 fn plain_traits_front(
     sink collected: CollectedProgram,
     in mods: ChunkSeq[AssembledModule],
-    inout foreign: Foreign,
+    in foreign: Foreign,
     in entry_name: Str,
     profile: bool,
-    inout err: ChunkSeq[u8]
+    inout err: ChunkSeq[u8],
 ) -> Option[(IrAst, Names, Types, World, DynOut)] eff [Ffi[StdFs]] {
     let mut first = collected;
     first.tr.active = true;
     check_field_usage(in first, inout err);
     check_region_signatures(inout first, inout err);
-    if err.len() != 0 {
+    if !err.is_empty() {
         return Option::None;
     }
-    lower_plain_traits(sink first, in mods, inout foreign, in entry_name, profile, inout err)
+    lower_plain_traits(sink first, in mods, in foreign, in entry_name, profile, inout err)
 }
 
 fn lower_plain_traits(
     sink collected: CollectedProgram,
     in mods: ChunkSeq[AssembledModule],
-    inout foreign: Foreign,
+    in foreign: Foreign,
     in entry_name: Str,
     profile: bool,
-    inout err: ChunkSeq[u8]
+    inout err: ChunkSeq[u8],
 ) -> Option[(IrAst, Names, Types, World, DynOut)] eff [Ffi[StdFs]] {
     let mut first = collected;
-    add_foreign_decls(inout first, inout foreign);
+    add_foreign_decls(inout first, in foreign);
     let (ir, n, t, wd, tr, invalid_alias) = build_ir_ast_traits(
         sink first,
         in mods,
         in entry_name,
-        profile
+        profile,
     );
     if invalid_alias {
         err.extend(in INVALID_TYPE_ALIAS.as_bytes());
@@ -2198,7 +2747,7 @@ fn keep_first_pass(
     sink names: Names,
     sink types: Types,
     sink plan: MonoPlan,
-    sink dyn_objects: DynOut
+    sink dyn_objects: DynOut,
 ) -> (Names, Types, MonoPlan, DynOut) {
     if scratch == 0 {
         return (names, types, plan, dyn_objects);
@@ -2208,8 +2757,8 @@ fn keep_first_pass(
     let types_t = types.deep_clone_in_heap();
     let plan_t = copy_plan(in plan);
     let dyn_t = copy_dyn_out(in dyn_objects);
-    let need = wrapping_sub(stage2_heap_mark(), top);
-    if top < scratch || need > wrapping_sub(top, scratch) {
+    let need = stage2_heap_mark() -% top;
+    if top < scratch || need > (top -% scratch) {
         return (names_t, types_t, plan_t, dyn_t);
     }
     // Nothing allocated since `scratch` is live but the copies at `top`.
@@ -2222,12 +2771,9 @@ fn keep_first_pass(
 }
 
 /// Compile a Loom package from `root_dir` to a core Wasm module at `out_wasm`
-/// with no Rust compiler calls. Returns `(ok_flag_or_code, core_len_or_site)`.
-pub fn stage2_compile_dir(
-    in root_dir: Str,
-    in out_wasm: Str,
-    in entry_name: Str
-) -> (u64, u64) eff [Ffi[StdFs]] {
+/// with Stage 2 alone. Returns `(ok_flag_or_code, core_len_or_site)`.
+pub fn stage2_compile_dir(in root_dir: Str, in out_wasm: Str, in entry_name: Str) -> (u64, u64)
+    eff [Ffi[StdFs]] {
     stage2_compile_dir_impl(
         in root_dir,
         in out_wasm,
@@ -2238,29 +2784,23 @@ pub fn stage2_compile_dir(
         DEFAULT_HEAP_PAGES,
         false,
         0,
-        false
+        false,
     )
 }
 
 // A decimal page count, or `DEFAULT_HEAP_PAGES` when it is empty or not
 // all digits.
 fn heap_pages_of(in text: Slice[u8]) -> u64 {
-    if text.len() == 0 {
+    if text.is_empty() {
         return DEFAULT_HEAP_PAGES;
     }
     let mut pages: u64 = 0;
     for i in 0..text.len() {
-        let digit = match text.try_get(i) {
-            Option::Some(byte_val) => byte_val,
-            Option::None => 0,
-        };
+        let digit = text.try_get(i).unwrap_or(0);
         if digit < ASCII_ZERO || digit > ASCII_NINE {
             return DEFAULT_HEAP_PAGES;
         }
-        pages = wrapping_add(
-            wrapping_mul(pages, DECIMAL_BASE),
-            wrapping_sub(widen_u64(digit), widen_u64(ASCII_ZERO))
-        );
+        pages = (pages *% DECIMAL_BASE) +% (widen_u64(digit) -% widen_u64(ASCII_ZERO));
     }
     pages
 }
@@ -2270,38 +2810,30 @@ fn heap_pages_of(in text: Slice[u8]) -> u64 {
 fn threads_of(in text: Slice[u8]) -> Option[u64] {
     let mut count: u64 = 0;
     for i in 0..text.len() {
-        let digit = match text.try_get(i) {
-            Option::Some(byte_val) => byte_val,
-            Option::None => 0,
-        };
+        let digit = text.try_get(i).unwrap_or(0);
         if digit < ASCII_ZERO || digit > ASCII_NINE {
             return Option::None;
         }
-        count = wrapping_add(
-            wrapping_mul(count, DECIMAL_BASE),
-            wrapping_sub(widen_u64(digit), widen_u64(ASCII_ZERO))
-        );
+        count = (count *% DECIMAL_BASE) +% (widen_u64(digit) -% widen_u64(ASCII_ZERO));
     }
     Option::Some(count)
 }
 
 /// Stage 2's front end for `entry_name` in the package at `root_dir`, up to
 /// the lowered program (`lower_all`): what `stage2_compile_dir` emits Wasm
-/// from, and what @vesper/stage2-native emits x86-64 ELF from (SH7, #2209).
+/// from, and what @vesper/stage2-native emits x86-64 ELF from.
 /// Diagnostics go to `out`'s sidecars. On a failure, `fault` holds the exit
-/// code and its value. `front_perm_buf` keeps the front's permanent region
-/// alive for the caller.
+/// code and its value. The returned program owns its permanent front end.
 pub fn stage2_lower_entry(
     in root_dir: Str,
     in out_wasm: Str,
     in entry_name: Str,
     want_syms: bool,
     inout stage_log: ChunkSeq[u8],
-    inout front_perm_buf: ChunkSeq[u8],
     inout entry: u32,
     inout calls: ChunkSeq[CallRow],
     inout pairs: ChunkSeq[Pair],
-    inout fault: (u64, u64)
+    inout fault: (u64, u64),
 ) -> Option[L] eff [Ffi[StdFs]] {
     stage2_lower_entry_impl(
         in root_dir,
@@ -2309,12 +2841,11 @@ pub fn stage2_lower_entry(
         in entry_name,
         want_syms,
         inout stage_log,
-        inout front_perm_buf,
         inout entry,
         inout calls,
         inout pairs,
         LowerTarget::Native,
-        inout fault
+        inout fault,
     )
 }
 
@@ -2325,13 +2856,9 @@ enum LowerTarget: _ {
 
 // The standalone compiler writes sidecars. The CLI builds entirely in
 // memory and reports the same failure without touching the output path.
-fn build_failure(
-    in path: Str,
-    inout buffer: ChunkSeq[u8],
-    in stage: Str,
-    in detail: Slice[u8]
-) eff [Ffi[StdFs]] {
-    if path.len() != 0 {
+fn build_failure(in path: Str, inout buffer: ChunkSeq[u8], in stage: Str, in detail: Slice[u8])
+    eff [Ffi[StdFs]] {
+    if !path.is_empty() {
         write_err_header(in path, in stage, in detail);
         return;
     }
@@ -2346,12 +2873,11 @@ fn stage2_lower_entry_impl(
     in entry_name: Str,
     want_syms: bool,
     inout stage_log: ChunkSeq[u8],
-    inout front_perm_buf: ChunkSeq[u8],
     inout entry: u32,
     inout calls: ChunkSeq[CallRow],
     inout pairs: ChunkSeq[Pair],
     target: u8,
-    inout fault: (u64, u64)
+    inout fault: (u64, u64),
 ) -> Option[L] eff [Ffi[StdFs]] {
     write_stage(want_syms, in out_wasm, in "load_package_graph", inout stage_log);
     let native = target == LowerTarget::Native;
@@ -2361,11 +2887,11 @@ fn stage2_lower_entry_impl(
         in "".as_bytes(),
         true,
         native,
-        inout detail
+        inout detail,
     ) {
         Option::Some(b) => b,
         Option::None => {
-            if detail.len() != 0 {
+            if !detail.is_empty() {
                 write_err_header(in out_wasm, in "verification", in detail.as_slice());
                 fault = (FRONTEND_FAILED, detail.len());
                 return Option::None;
@@ -2379,15 +2905,25 @@ fn stage2_lower_entry_impl(
         },
     };
     write_stage(want_syms, in out_wasm, in "assembly_begin", inout stage_log);
-    let has_front_perm = stage2_heap_mark() != 0;
+    // Reserve the aligned front arena directly on the Stage 2 heap. The
+    // next scratch allocation grows memory past it before any clone writes
+    // there. A native build has no movable heap and needs no reservation.
+    let front_perm = stage2_heap_mark();
+    let has_front_perm = front_perm != 0;
     let front_perm_end = if has_front_perm {
-        front_perm_buf.reserve(FRONT_PERM_BYTES);
-        stage2_heap_mark()
-    } else {
-        0
-    };
-    let front_perm = if has_front_perm {
-        wrapping_sub(front_perm_end, FRONT_PERM_BYTES)
+        if stage2_heap_room() < FRONT_PERM_BYTES {
+            build_failure(
+                in out_wasm,
+                inout stage_log,
+                in "assembly",
+                in "insufficient heap for front-end arena".as_bytes(),
+            );
+            fault = (FRONTEND_FAILED, FRONT_PERM_BYTES);
+            return Option::None;
+        }
+        let end = front_perm +% FRONT_PERM_BYTES;
+        let _ = stage2_heap_swap(end);
+        end
     } else {
         0
     };
@@ -2439,15 +2975,17 @@ fn stage2_lower_entry_impl(
         return Option::None;
     }
     let mut foreign = foreign_none();
+    let mod_pkgs = assembly_module_packages(in a);
     let (ir_ast0, names_seed, types_seed, world0_in, objects) = match front_with_traits(
         in mods,
-        inout foreign,
+        in mod_pkgs,
+        in foreign,
         in entry_name,
         native,
         prelude,
         false,
         false,
-        inout detail
+        inout detail,
     ) {
         Option::Some(front) => front,
         Option::None => {
@@ -2456,7 +2994,7 @@ fn stage2_lower_entry_impl(
             return Option::None;
         },
     };
-    if (objects.vtabs.len() != 0 || objects.stubs.len() != 0)
+    if (!objects.vtabs.is_empty() || !objects.stubs.is_empty())
         && (native || !stream_objects_supported(in objects, in names_seed, in types_seed))
     {
         let message = "boxed trait objects require a backend with vtable support";
@@ -2482,7 +3020,7 @@ fn stage2_lower_entry_impl(
             in out_wasm,
             inout stage_log,
             in "typecheck",
-            in PATTERN_REST_CHECK.as_bytes()
+            in PATTERN_REST_CHECK.as_bytes(),
         );
         fault = (FRONTEND_FAILED, PATTERN_REST_CHECK.len());
         return Option::None;
@@ -2494,7 +3032,7 @@ fn stage2_lower_entry_impl(
             in out_wasm,
             inout stage_log,
             in "assembly",
-            in INVALID_SUGAR_POLICY.as_bytes()
+            in INVALID_SUGAR_POLICY.as_bytes(),
         );
         fault = (FRONTEND_FAILED, INVALID_SUGAR_POLICY.len());
         return Option::None;
@@ -2514,7 +3052,7 @@ fn stage2_lower_entry_impl(
         sink sugar0,
         sink objects,
         front_perm,
-        m_front
+        m_front,
     );
     if want_syms && m_front != 0 {
         stage_log.extend(in "front_used=".as_bytes());
@@ -2522,7 +3060,7 @@ fn stage2_lower_entry_impl(
         stage_log.extend(in " MiB\n".as_bytes());
     }
     if front_ok {
-        let live_end = wrapping_add(front_perm, front_used);
+        let live_end = front_perm +% front_used;
         stage2_heap_reset(
             if live_end > m_front {
                 live_end
@@ -2536,7 +3074,7 @@ fn stage2_lower_entry_impl(
             want_syms,
             in out_wasm,
             in "typecheck_ast (front_reset=OVERFLOW)",
-            inout stage_log
+            inout stage_log,
         );
     } else {
         write_stage(want_syms, in out_wasm, in "typecheck_ast", inout stage_log);
@@ -2549,9 +3087,9 @@ fn stage2_lower_entry_impl(
         sink world0,
         sink sugar,
         false,
-        inout region_errors
+        inout region_errors,
     );
-    if region_errors.len() != 0 {
+    if !region_errors.is_empty() {
         build_failure(in out_wasm, inout stage_log, in "typecheck", in region_errors.as_slice());
         fault = (FRONTEND_FAILED, region_errors.len());
         return Option::None;
@@ -2574,17 +3112,19 @@ fn stage2_lower_entry_impl(
         sink types,
         in world,
         in call_rows,
-        in call_pairs
+        in call_pairs,
     );
     let mut names = names;
+    let mut types = types;
+    let effect_calls = call_words(in call_rows, in call_pairs);
+    // The native backend routes an operation by effect name, not instance.
+    if native {
+        record_native_effect_arguments(inout ir_ast, in names, inout types, in effect_calls);
+    } else {
+        record_effect_arguments(inout ir_ast, in names, inout types, in effect_calls);
+    }
     lower_table_reads(inout ir_ast, inout names, in types, in world);
-    let mut c = Ctx {
-        names: names,
-        types: types,
-        world: world,
-        tmap: ChunkSeq::new[u32](),
-        nmap: ChunkSeq::new[u32]()
-    };
+    let mut c = Ctx { names, types, world, tmap: ChunkSeq::new[u32](), nmap: ChunkSeq::new[u32]() };
     write_stage(want_syms, in out_wasm, in "linearity", inout stage_log);
     scope_blocks(inout ir_ast, in c);
     expose_tail_resumptions(inout ir_ast, in c.types);
@@ -2597,7 +3137,7 @@ fn stage2_lower_entry_impl(
         return Option::None;
     }
     entry = c.names.intern(in entry_name.as_bytes());
-    if objects.vtabs.len() != 0 && !lower_wasm_streams(inout ir_ast, inout c, in objects) {
+    if !objects.vtabs.is_empty() && !lower_wasm_streams(inout ir_ast, inout c, in objects) {
         let message = "cannot lower an erased stream without its checked polling implementation";
         build_failure(in out_wasm, inout stage_log, in "lower_all", in message.as_bytes());
         fault = (FRONTEND_FAILED, message.len());
@@ -2614,7 +3154,7 @@ fn stage2_lower_entry_impl(
     low.native_effect_row_limit = top_fns;
     let mut detail = ChunkSeq::new[u8]();
     check_region_rewinds(inout low, inout detail);
-    if detail.len() != 0 {
+    if !detail.is_empty() {
         build_failure(in out_wasm, inout stage_log, in "typecheck", in detail.as_slice());
         fault = (FRONTEND_FAILED, detail.len());
         return Option::None;
@@ -2640,7 +3180,7 @@ fn stage2_compile_dir_impl(
     heap_pages: u64,
     heap_profile: bool,
     threads: u64,
-    wasip3: bool
+    wasip3: bool,
 ) -> (u64, u64) eff [Ffi[StdFs]] {
     let mut log = ChunkSeq::new[u8]();
     let ceiling = ChunkSeq::new[u8]();
@@ -2657,7 +3197,7 @@ fn stage2_compile_dir_impl(
         wasip3,
         false,
         in ceiling,
-        inout log
+        inout log,
     )
 }
 
@@ -2668,7 +3208,7 @@ pub fn wasm_package(
     wasip3: bool,
     restricted: bool,
     in ceiling: ChunkSeq[u8],
-    inout output: ChunkSeq[u8]
+    inout output: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs]] {
     let (status, _) = compile_package(
         in root,
@@ -2683,7 +3223,7 @@ pub fn wasm_package(
         wasip3,
         restricted,
         in ceiling,
-        inout output
+        inout output,
     );
     status == 0
 }
@@ -2692,11 +3232,11 @@ pub fn wasm_package(
 // and Ffi[Library] in Loom.toml. A bare Ffi grant covers all libraries.
 pub const GRANT_END: u8 = 0;
 
-fn granted(in ceiling: ChunkSeq[u8], in required: Slice[u8]) -> bool {
+fn granted(in ceiling: Slice[u8], in required: Slice[u8]) -> bool {
     let mut start: u64 = 0;
     for i in 0..ceiling.len() {
         if ceiling.try_get(i) == Option::Some(GRANT_END) {
-            if wrapping_sub(i, start) == required.len() {
+            if (i -% start) == required.len() {
                 let mut same = true;
                 for j in 0..required.len() {
                     if ceiling.try_get(add(start, j)) != required.try_get(j) {
@@ -2718,13 +3258,13 @@ fn check_wasm_ceiling(
     in facts: Facts,
     in names: Names,
     in ceiling: ChunkSeq[u8],
-    inout diagnostic: ChunkSeq[u8]
+    inout diagnostic: ChunkSeq[u8],
 ) -> bool {
     let reference = facts.fn_sig_of(facts.entry);
     if reference == 0 {
         return true;
     }
-    let sig = facts.sig(wrapping_sub(reference, 1));
+    let sig = facts.sig(reference -% 1);
     for i in 0..sig.eff_count {
         let name = facts.eff(add(sig.eff_start, i)).name;
         let prefix = "Ffi$";
@@ -2739,8 +3279,8 @@ fn check_wasm_ceiling(
         } else {
             names.write(name, inout required);
         }
-        if !granted(in ceiling, in required.as_slice())
-            && !(ffi && granted(in ceiling, in "Ffi".as_bytes()))
+        if !granted(in ceiling.as_slice(), in required.as_slice())
+            && !(ffi && granted(in ceiling.as_slice(), in "Ffi".as_bytes()))
         {
             diagnostic.extend(in "capability_ceiling: entry requires ".as_bytes());
             diagnostic.extend(in required.as_slice());
@@ -2763,20 +3303,19 @@ fn compile_package(
     wasip3: bool,
     restricted: bool,
     in ceiling: ChunkSeq[u8],
-    inout stage_log: ChunkSeq[u8]
+    inout stage_log: ChunkSeq[u8],
 ) -> (u64, u64) eff [Ffi[StdFs]] {
     // A threaded module imports its memory, which no component wraps.
     let want_core = want_core || threads != 0;
-    if want_core && sandbox_wit_path.len() != 0 {
+    if want_core && !sandbox_wit_path.is_empty() {
         write_err_header(
             in out_wasm,
             in "wit_component",
-            in "core-only output cannot be combined with a sandbox world".as_bytes()
+            in "core-only output cannot be combined with a sandbox world".as_bytes(),
         );
         return (6, 0);
     }
     stage_log.reserve(4096);
-    let mut front_perm_buf = ChunkSeq::new[u8]();
     let mut entry_sym: u32 = 0;
     let mut call_rows = ChunkSeq::new[CallRow]();
     let mut call_pairs = ChunkSeq::new[Pair]();
@@ -2787,17 +3326,18 @@ fn compile_package(
         in entry_name,
         want_syms,
         inout stage_log,
-        inout front_perm_buf,
         inout entry_sym,
         inout call_rows,
         inout call_pairs,
         LowerTarget::Wasm,
-        inout fault
+        inout fault,
     ) {
         Option::Some(low) => low,
         Option::None => return fault,
     };
     let mut facts = empty_facts(entry_sym, heap_pages, 65536, 50000000);
+    facts.builder_heap = heap_pages == EXE_BUILDER_PAGES
+        && same_bytes(in root_dir.as_bytes(), in EXE_BUILDER_PACKAGE.as_bytes());
     facts.wasip3 = wasip3;
     facts.stack_switching = facts.stack_switching || wasip3;
     facts.builtin_region = builtin_region(in low.ast, in low.ctx.names, low.ctx.world.k.region);
@@ -2812,7 +3352,7 @@ fn compile_package(
                 let mut gnames = ChunkSeq::new[u32]();
                 let mut grows = ChunkSeq::new[bool]();
                 for gi in 0..f.generic_count {
-                    match low.ast.gens.try_get(wrapping_add(f.generic_start, gi)) {
+                    match low.ast.gens.try_get(f.generic_start +% gi) {
                         Option::Some(g) => {
                             gnames.push(g.name);
                             grows.push(g.is_row);
@@ -2824,7 +3364,7 @@ fn compile_package(
                 let mut ppasses = ChunkSeq::new[u8]();
                 let mut ptys = ChunkSeq::new[u32]();
                 for pi in 0..f.param_count {
-                    match low.ast.pms.try_get(wrapping_add(f.param_start, pi)) {
+                    match low.ast.pms.try_get(f.param_start +% pi) {
                         Option::Some(pm) => {
                             pnames.push(pm.name);
                             ppasses.push(pm.pass);
@@ -2843,7 +3383,7 @@ fn compile_package(
                     in ppasses,
                     in ptys,
                     f.result,
-                    f.effects
+                    f.effects,
                 );
             },
             Option::None => {},
@@ -2857,7 +3397,7 @@ fn compile_package(
             Option::Some(ef) => {
                 let mut gnames = ChunkSeq::new[u32]();
                 for gi in 0..ef.generic_count {
-                    match low.ast.egens.try_get(wrapping_add(ef.generic_start, gi)) {
+                    match low.ast.egens.try_get(ef.generic_start +% gi) {
                         Option::Some(g) => gnames.push(g),
                         Option::None => {},
                     }
@@ -2870,14 +3410,14 @@ fn compile_package(
                 let mut ptys = ChunkSeq::new[u32]();
                 let mut op_results = ChunkSeq::new[u32]();
                 for oi in 0..ef.op_count {
-                    match low.ast.eops.try_get(wrapping_add(ef.op_start, oi)) {
+                    match low.ast.eops.try_get(ef.op_start +% oi) {
                         Option::Some(op) => {
                             op_names.push(op.name);
                             op_pa.push(pnames.len());
                             op_pn.push(op.param_count);
                             op_results.push(op.result);
                             for pi in 0..op.param_count {
-                                match low.ast.pms.try_get(wrapping_add(op.param_start, pi)) {
+                                match low.ast.pms.try_get(op.param_start +% pi) {
                                     Option::Some(pm) => {
                                         pnames.push(pm.name);
                                         ppasses.push(pm.pass);
@@ -2901,7 +3441,7 @@ fn compile_package(
                     in pnames,
                     in ppasses,
                     in ptys,
-                    in op_results
+                    in op_results,
                 );
             },
             Option::None => {},
@@ -2929,7 +3469,7 @@ fn compile_package(
         let params = prog_fn_params(in prog, in fn_by_sym, closure);
         let mut free = ChunkSeq::new[u32]();
         if params.len() >= expr.n {
-            for i in 0..wrapping_sub(params.len(), expr.n) {
+            for i in 0..(params.len() -% expr.n) {
                 free.push(u32_at(in params, i));
             }
         }
@@ -2943,10 +3483,7 @@ fn compile_package(
                 push_hop(inout facts, widen_u64(h.eff_name));
                 push_hop(inout facts, h.arg_ty_count);
                 for ti in 0..h.arg_ty_count {
-                    let ta = match low.ast.xs.try_get(wrapping_add(h.arg_ty_start, ti)) {
-                        Option::Some(v) => v,
-                        Option::None => 0,
-                    };
+                    let ta = low.ast.xs.try_get(h.arg_ty_start +% ti).unwrap_or(0);
                     push_hop(inout facts, ta);
                 }
                 push_hop(inout facts, if h.has_state { 1 } else { 0 });
@@ -2961,7 +3498,7 @@ fn compile_package(
                 wasm_handler_clause(in low.ast, rc, in r_ps, inout facts);
                 push_hop(inout facts, h.op_count);
                 for oi in 0..h.op_count {
-                    let oc = low.ast.clause(wrapping_add(h.return_clause, wrapping_add(oi, 1)));
+                    let oc = low.ast.clause(h.return_clause +% (oi +% 1));
                     push_hop(inout facts, widen_u64(oc.name));
                     let ox = low.ast.ex(oc.body);
                     let op_fn = nested_sym(inout c2, in "$handler_clause_", ox.s0, ox.s1);
@@ -2982,7 +3519,7 @@ fn compile_package(
             sink c2,
             sink prog,
             sink facts,
-            want_syms
+            want_syms,
         );
         (true, werr(0, 0, 0), core0, wit0, syms0)
     } with {
@@ -3005,12 +3542,12 @@ fn compile_package(
         return write_wasm(in out_wasm, in core.as_slice());
     }
     write_stage(want_syms, in out_wasm, in "wit_component", inout stage_log);
-    if sandbox_wit_path.len() != 0 {
+    if !sandbox_wit_path.is_empty() {
         return write_sandbox_component(
             in out_wasm,
             in sandbox_wit_path,
             in wit.as_slice(),
-            in core.as_slice()
+            in core.as_slice(),
         );
     }
     let parsed_wit = parse_wit(in wit.as_slice());
@@ -3030,7 +3567,7 @@ fn compile_package(
         build_failure(in out_wasm, inout stage_log, in "wit_component", in d.as_slice());
         return (6, enc_err);
     }
-    if out_wasm.len() == 0 {
+    if out_wasm.is_empty() {
         let size = component.len();
         stage_log = component;
         return (0, size);
@@ -3042,7 +3579,7 @@ fn write_sandbox_component(
     in out_wasm: Str,
     in path: Str,
     in command_wit: Slice[u8],
-    in core: Slice[u8]
+    in core: Slice[u8],
 ) -> (u64, u64) eff [Ffi[StdFs]] {
     let source = match handle Fail[IoError] in {
         Option::Some(read_path(in path.as_bytes()))
@@ -3056,7 +3593,7 @@ fn write_sandbox_component(
             write_err_header(
                 in out_wasm,
                 in "wit_component",
-                in "cannot read sandbox WIT".as_bytes()
+                in "cannot read sandbox WIT".as_bytes(),
             );
             return (6, 0);
         },
@@ -3066,7 +3603,7 @@ fn write_sandbox_component(
         in source.as_slice(),
         in command_wit,
         in core,
-        inout component
+        inout component,
     );
     if status != 0 {
         let mut detail = ChunkSeq::new[u8]();
@@ -3161,7 +3698,7 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
                 heap_pages,
                 heap_profile,
                 threads,
-                wasip3
+                wasip3,
             ),
             Option::None => stage2_compile_dir_impl(
                 in root_dir.as_str(),
@@ -3173,7 +3710,7 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
                 heap_pages,
                 heap_profile,
                 threads,
-                wasip3
+                wasip3,
             ),
         }
     } else {
@@ -3187,12 +3724,12 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
             heap_pages,
             heap_profile,
             threads,
-            wasip3
+            wasip3,
         )
     };
     if code == 0 {
         0
     } else {
-        wrapping_add(wrapping_mul(code, 1000000), val)
+        (code *% 1000000) +% val
     }
 }

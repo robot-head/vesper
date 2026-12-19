@@ -1,48 +1,101 @@
-// @vesper/lsp-server: the `vesper lsp` loop of src/lsp.rs (`serve_with`,
-// `dispatch`) in Vesper (#1828 part 15a), over the ported transport and
+// @vesper/lsp-server: the `vesper lsp` loop (`serve_with`,
+// `dispatch`), over the transport and
 // gates of @vesper/lsp. The loop owns the client stream: it reads each
 // frame, answers a body the envelope refuses, drops `$/cancelRequest` and
 // client responses, runs the request and notification gates of the session
 // and answers their refusals, and hands every frame that passes them to
 // the checked-document engine seam (`lsp_engine_*` of
-// @vesper/driver-engines, crates/vesper-hybrid/src/lsp_engine.rs), whose
-// frames it writes. The engine is the Rust session until the checker runs in Vesper.
+// @vesper/driver-engines), or to the Vesper session (`native`), whose
+// frames it writes.
 //
 // The loop is single-threaded: each frame is handled before the next is
 // read, so a cancellation only ever names an answered request (which the
-// protocol lets the server ignore). `serve_live` (part 15b) reads the
+// protocol lets the server ignore). `serve_live` reads the
 // client through the host as bytes arrive and, while it waits, runs the
 // debounce timers the engine armed.
 use @vesper/lsp::{
-    Env, Envelope, Gate, Id, Le, LimitWord, NO_TOKEN, Perr, Plimits, Cursor, decoded, encode_frame,
-    gate_new, gate_note, gate_request, new_doc, parse_envelope, perr_name, read_frame, read_limits,
-    refusal, refusal_code, refusal_message, Refusal, default_limits
-};
-use @vesper/serde::{Doc, Kind};
-use @vesper/lsp::commands::{
-    gate_execute_command, get, initialize_result, int32, is_hierarchical_symbols, kind_is,
-    session_flags, request_position, request_query, SESSION_LENS_REFRESH
-};
-use @vesper/lsp-features::benchmark::{benchmark_key};
-use @vesper/lsp-proof-run::{run_benchmark};
-use @vesper/lsp-features::json::{put_string as put_json_string};
-use @vesper/lsp-features::{
-    definition_json, document_symbols_json, workspace_symbol_docs_ok, workspace_symbol_query_ok,
-    workspace_symbols_doc
-};
-use @vesper/lsp-proof-run::source::{Lens, title, premise_title};
-use @vesper/lsp-proof-run::source_documents::{
-    Documents, doc_at, doc_count, doc_version_at, documents, forget, lookup_lenses, lookup_text,
-    observe, observe_logged, put_not_open, stored_version, text_by_uri
-};
-use self::mirrors::{mirror_pack, mirror_ready, mirror_set};
-use @vesper/driver-engines::{
-    lsp_engine_deadline, lsp_engine_error_text, lsp_engine_exit, lsp_engine_frame, lsp_engine_start,
-    lsp_engine_take, lsp_engine_tick, lsp_live_request, lsp_publish_diagnostics,
-    lsp_recovery_mirror, lsp_session_request
+    Env,
+    Envelope,
+    Gate,
+    Id,
+    Le,
+    LimitWord,
+    NO_TOKEN,
+    Perr,
+    Plimits,
+    Cursor,
+    decoded,
+    encode_frame,
+    gate_new,
+    gate_note,
+    gate_request,
+    new_doc,
+    parse_envelope,
+    perr_name,
+    read_frame,
+    read_limits,
+    refusal,
+    refusal_code,
+    refusal_message,
+    Refusal,
+    default_limits,
 };
 use @vesper-std/fs::{IoError, error_text, unsupported};
 use @vesper-std/process::{read_wait, stdin_handle, stdout_handle, write_all};
+use @vesper/driver-engines::{
+    lsp_engine_deadline,
+    lsp_engine_error_text,
+    lsp_engine_exit,
+    lsp_engine_frame,
+    lsp_engine_start,
+    lsp_engine_take,
+    lsp_engine_tick,
+    lsp_live_request,
+    lsp_publish_diagnostics,
+    lsp_recovery_mirror,
+    lsp_session_request,
+};
+use @vesper/lsp-features::{
+    definition_json,
+    document_symbols_json,
+    workspace_symbol_docs_ok,
+    workspace_symbol_query_ok,
+    workspace_symbols_doc,
+};
+use @vesper/lsp-features::benchmark::benchmark_key;
+use @vesper/lsp-features::json::put_string as put_json_string;
+use @vesper/lsp-proof-run::run_benchmark;
+use @vesper/lsp-proof-run::source::{Lens, premise_title, title};
+use @vesper/lsp-proof-run::source_documents::{
+    Documents,
+    doc_at,
+    doc_count,
+    doc_version_at,
+    documents,
+    forget,
+    formatting_documents,
+    lookup_lenses,
+    lookup_text,
+    observe,
+    observe_logged,
+    put_not_open,
+    stored_version,
+    text_by_uri,
+};
+use @vesper/lsp::commands::{
+    SESSION_LENS_REFRESH,
+    gate_execute_command,
+    get,
+    initialize_result,
+    int32,
+    is_hierarchical_symbols,
+    kind_is,
+    request_position,
+    request_query,
+    session_flags,
+};
+use @vesper/serde::{Doc, Kind};
+use self::mirrors::{mirror_pack, mirror_ready, mirror_set};
 
 // Where the client stream starts in the input: after the limits.
 const BRANCH_PROOF_TITLE: Str = "Branch guard used by proof";
@@ -51,7 +104,7 @@ const STREAM_AT: u64 = LimitWord::Count * Le::WordBytes;
 // The most records the proof ledger keeps: a session that runs more
 // `vesper.proofAudit` commands ends with its decline.
 const MAX_PROOF_RECORDS: u64 = 4096;
-// The accepted opens and changes after which the Rust session resets its
+// The accepted opens and changes after which the session resets its
 // database and every open document reopens (`RESET_REVISIONS`).
 const RESET_REVISIONS: u64 = 64;
 // `lsp_session_request`'s answers: the session declines the request, answers
@@ -81,15 +134,15 @@ const READ_END: i64 = 0;
 const READ_WAITED: i64 = -1;
 const WAIT_FOREVER: i64 = -1;
 
-// The text of a session the Vesper session cannot answer yet (#6625), as
-// `refused` words it for the other engines of the Rust-free `vesper`; the
+// The text of a session the Vesper session cannot answer, as
+// `refused` words it for the other engines of `vesper`; the
 // replay differential counts a session that ends with it as declined.
 const UNAVAILABLE: Str = "`vesper lsp` is not available in the Rust-free vesper yet";
 const DECLINED: Str = "`vesper lsp` is not available in the Rust-free vesper yet: this request needs the Vesper session (#6625)";
 
 // `initialize`'s `serverInfo.version`: the CLI's (`cli_version` of
-// @vesper/driver, `env!("CARGO_PKG_VERSION")`); tests/self_host_lsp_core.rs
-// compares it with `vesper::lsp::SERVER_VERSION`.
+// @vesper/driver, `env!("CARGO_PKG_VERSION")`).
+// Keep it equal to the CLI's version.
 const SERVER_VERSION: Str = "0.1.0";
 
 // A notification of `textDocument/publishDiagnostics` before its params
@@ -135,17 +188,17 @@ const LOG_MEMBERS: u64 = 2;
 copy enum Step {
     ReadFrame,
     ReadEnd,
-    ReadBroken
+    ReadBroken,
 }
 
 // What the loop does next.
 copy enum Next {
     NextGo,
     NextDone,
-    NextFailed
+    NextFailed,
 }
 
-// The live loop's client (#1828 part 16a): the streams it reads and
+// The live loop's client: the streams it reads and
 // writes, how many bytes it reads at a time, and whether every other read
 // waits out a deadline of 0 instead, so the engine ticks between reads
 // (`ticks`, for the differential; `ticked` is the read that did).
@@ -155,24 +208,30 @@ copy struct Client {
     chunk: u64,
     ticks: bool,
     ticked: bool,
-    // Whether the Vesper session answers the engine seam, not the Rust
-    // one behind the `lsp_engine_*` hooks (#6625).
-    native: bool
+    // Whether the Vesper session answers the engine seam, not the engine
+    // behind the `lsp_engine_*` hooks.
+    native: bool,
 }
 
 // The client `serve` has: none, since it reads a stream it was given.
 fn no_client(native: bool) -> Client {
-    Client { input: 0, output: 0, chunk: 0, ticks: false, ticked: false, native: native }
+    Client { input: 0, output: 0, chunk: 0, ticks: false, ticked: false, native }
 }
 
 // The loop's output and its error text, if it failed.
 struct Server {
+    // One response payload at a time, reused across the client session.
+    payload: ChunkSeq[u8],
     r#out: ChunkSeq[u8],
     error: ChunkSeq[u8],
     state: u64,
     gate: Gate,
     snapshots: Documents,
     checked_docs: Documents,
+    // The documents `textDocument/formatting` reads: the same opens and
+    // changes as `snapshots`, kept up to 1 MiB each where every other
+    // feature declines or refuses a document over 128 KiB.
+    formatting_docs: Documents,
     // The recovery mirror's record of each open document (mirrors.ves) and
     // the opens and changes accepted since the last reset.
     mirrors: ChunkSeq[u8],
@@ -196,13 +255,13 @@ struct Server {
     benchmark: BenchJob,
     refreshes: u64,
     method: ChunkSeq[u8],
-    client: Client
+    client: Client,
 }
 
 struct BenchJob {
     env: Env,
     source: ChunkSeq[u8],
-    name: ChunkSeq[u8]
+    name: ChunkSeq[u8],
 }
 
 fn no_benchmark() -> BenchJob {
@@ -214,7 +273,7 @@ copy struct Read {
     step: Step,
     start: u64,
     len: u64,
-    broken: Perr
+    broken: Perr,
 }
 
 fn read_step(in stream: Slice[u8], inout cursor: Cursor, limits: Plimits) -> Read {
@@ -234,7 +293,7 @@ fn read_step(in stream: Slice[u8], inout cursor: Cursor, limits: Plimits) -> Rea
 copy struct Parsed {
     ok: bool,
     env: Env,
-    refused: Perr
+    refused: Perr,
 }
 
 fn no_env() -> Env {
@@ -249,7 +308,7 @@ fn no_env() -> Env {
         error: NO_TOKEN,
         code: 0,
         message: NO_TOKEN,
-        data: NO_TOKEN
+        data: NO_TOKEN,
     }
 }
 
@@ -266,7 +325,7 @@ fn encode_step(
     in words: Slice[u64],
     in pool: Slice[u8],
     limits: Plimits,
-    inout r#out: ChunkSeq[u8]
+    inout r#out: ChunkSeq[u8],
 ) -> bool {
     handle Fail[Perr] in {
         let frame = encode_frame(in words, in pool, limits);
@@ -278,19 +337,19 @@ fn encode_step(
     }
 }
 
-fn fail(inout s: Server, in text: Str) -> Next {
+fn fail(inout s.{error}: Server, in text: Str) -> Next {
     s.error.extend(in text.as_bytes());
     Next::NextFailed
 }
 
 // The error response to a request the gate refused.
 fn refuse_request(
-    inout s: Server,
+    inout s.{error, r#out}: Server,
     in doc: Doc,
     in body: Slice[u8],
     env: Env,
     r: Refusal,
-    limits: Plimits
+    limits: Plimits,
 ) -> Next {
     let mut pool: ChunkSeq[u8] = ChunkSeq::new();
     let mut words: ChunkSeq[u64] = ChunkSeq::new();
@@ -318,15 +377,15 @@ fn refuse_request(
 
 // `window/logMessage` for a notification the gate refused (a notification
 // never receives a response). Gate messages are short ASCII, well inside
-// the 4,096 characters Rust keeps.
-fn refuse_note(inout s: Server, r: Refusal, limits: Plimits) -> Next {
+// the 4,096 characters a log message keeps.
+fn refuse_note(inout s.{error, r#out}: Server, r: Refusal, limits: Plimits) -> Next {
     let message = refusal_message(r);
     log_note(inout s, in message.as_bytes(), limits)
 }
 
-// `window/logMessage` of type warning with `message`, as the Rust server
+// `window/logMessage` of type warning with `message`, as the server
 // writes for a notification its session refused.
-fn log_note(inout s: Server, in message: Slice[u8], limits: Plimits) -> Next {
+fn log_note(inout s.{error, r#out}: Server, in message: Slice[u8], limits: Plimits) -> Next {
     let mut pool: ChunkSeq[u8] = ChunkSeq::new();
     let mut words: ChunkSeq[u64] = ChunkSeq::new();
     let method = "window/logMessage";
@@ -390,12 +449,12 @@ fn lens_position(inout words: ChunkSeq[u64], inout pool: ChunkSeq[u8], line: u32
 // A resolved, information-only lens. An empty command displays the proof
 // result without asking the editor to run another verification job.
 fn answer_lens(
-    inout s: Server,
+    inout s.{error, r#out}: Server,
     in doc: Doc,
     in body: Slice[u8],
     env: Env,
     limits: Plimits,
-    in lenses: ChunkSeq[Lens]
+    in lenses: Slice[Lens],
 ) -> Next {
     let mut words = ChunkSeq::new[u64]();
     let mut pool = ChunkSeq::new[u8]();
@@ -442,86 +501,101 @@ fn answer_lens(
     }
 }
 
+const DECIMAL_RADIX: u64 = 10;
+const DECIMAL_ZERO: u64 = 48;
+
 fn push_u64(inout dst: ChunkSeq[u8], n: u64) {
-    if n == 0 {
-        dst.push(48);
-        return;
+    if n >= DECIMAL_RADIX {
+        push_u64(inout dst, n / DECIMAL_RADIX);
     }
-    let mut rev = ChunkSeq::new[u8]();
-    let mut v = n;
-    while v > 0 {
-        let d = v % 10;
-        rev.push(wrapping_u8(wrapping_add(48, d)));
-        v = v / 10;
-    }
-    let mut i = rev.len();
-    while i > 0 {
-        i = wrapping_sub(i, 1);
-        match rev.try_get(i) {
-            Option::Some(b) => dst.push(b),
-            Option::None => {}
-        }
-    }
+    dst.push(wrapping_u8(DECIMAL_ZERO +% (n % DECIMAL_RADIX)));
 }
 
-// An error response with the error object `json_error` (`code`, `message`
-// and `data` in that order, as `Envelope` writes it).
-fn answer_json_error(inout s: Server, env: Env, limits: Plimits, in json_error: Slice[u8]) -> Next {
-    let mut json_body = ChunkSeq::new[u8]();
-    json_body.extend(in "{\"jsonrpc\":\"2.0\",\"id\":".as_bytes());
-    push_u64(inout json_body, wrapping_u64(env.id_int));
-    json_body.extend(in ",\"error\":".as_bytes());
-    json_body.extend(in json_error);
-    json_body.push(125);
-    write_body(inout s, limits, in json_body.as_slice())
+const RESPONSE_PREFIX: Str = "{\"jsonrpc\":\"2.0\",\"id\":";
+const OBJECT_END: u8 = 125;
+
+// Roll back the header if the complete frame would exceed the reply limit.
+fn header(inout dst: ChunkSeq[u8], len: u64, limits: Plimits) -> bool {
+    let mark = dst.len();
+    dst.extend(in "Content-Length: ".as_bytes());
+    push_u64(inout dst, len);
+    dst.extend(in "\r\n\r\n".as_bytes());
+    if (dst.len() -% mark) +% len > limits.max_reply_bytes {
+        dst.truncate(mark);
+        return false;
+    }
+    true
+}
+
+fn response(
+    inout s.{error, r#out}: Server,
+    env: Env,
+    limits: Plimits,
+    in field: Str,
+    in value: Slice[u8],
+) -> Next {
+    let id = wrapping_u64(env.id_int);
+    let mut digits: u64 = 1;
+    let mut rest = id;
+    while rest >= DECIMAL_RADIX {
+        digits = digits +% 1;
+        rest = rest / DECIMAL_RADIX;
+    }
+    let len = RESPONSE_PREFIX.len() +% digits +% field.len() +% value.len() +% 1;
+    if !header(inout s.r#out, len, limits) {
+        return fail(inout s, in "LSP OutputLimit");
+    }
+    s.r#out.extend(in RESPONSE_PREFIX.as_bytes());
+    push_u64(inout s.r#out, id);
+    s.r#out.extend(in field.as_bytes());
+    s.r#out.extend(in value);
+    s.r#out.push(OBJECT_END);
+    Next::NextGo
+}
+
+fn answer_json_error(
+    inout s.{error, r#out}: Server,
+    env: Env,
+    limits: Plimits,
+    in json_error: Slice[u8],
+) -> Next {
+    response(inout s, env, limits, in ",\"error\":", in json_error)
 }
 
 fn answer_json_result(
-    inout s: Server,
+    inout s.{error, r#out}: Server,
     env: Env,
     limits: Plimits,
-    in json_result: Slice[u8]
+    in json_result: Slice[u8],
 ) -> Next {
-    let mut json_body = ChunkSeq::new[u8]();
-    json_body.extend(in "{\"jsonrpc\":\"2.0\",\"id\":".as_bytes());
-    push_u64(inout json_body, wrapping_u64(env.id_int));
-    json_body.extend(in ",\"result\":".as_bytes());
-    json_body.extend(in json_result);
-    json_body.push(125);
-    write_body(inout s, limits, in json_body.as_slice())
+    response(inout s, env, limits, in ",\"result\":", in json_result)
 }
 
-// Write one frame whose body is `json_body`, or fail on the reply limit.
-fn write_body(inout s: Server, limits: Plimits, in json_body: Slice[u8]) -> Next {
-    let mut hdr = ChunkSeq::new[u8]();
-    hdr.extend(in "Content-Length: ".as_bytes());
-    push_u64(inout hdr, json_body.len());
-    hdr.extend(in "\r\n\r\n".as_bytes());
-    let total = wrapping_add(hdr.len(), json_body.len());
-    if total > limits.max_reply_bytes {
+fn write_body(inout s.{error, r#out}: Server, limits: Plimits, in json_body: Slice[u8]) -> Next {
+    if !header(inout s.r#out, json_body.len(), limits) {
         return fail(inout s, in "LSP OutputLimit");
     }
-    s.r#out.extend(in hdr.as_slice());
     s.r#out.extend(in json_body);
     Next::NextGo
 }
 
-// A `textDocument/publishDiagnostics` notification with the params text
-// `params`.
-fn publish(inout s: Server, limits: Plimits, in params: Slice[u8]) -> Next {
-    let mut json_body = ChunkSeq::new[u8]();
-    json_body.extend(in PUBLISH_PREFIX.as_bytes());
-    json_body.extend(in params);
-    json_body.push(125);
-    write_body(inout s, limits, in json_body.as_slice())
+// A textDocument/publishDiagnostics notification.
+fn publish(inout s.{error, r#out}: Server, limits: Plimits, in params: Slice[u8]) -> Next {
+    if !header(inout s.r#out, PUBLISH_PREFIX.len() +% params.len() +% 1, limits) {
+        return fail(inout s, in "LSP OutputLimit");
+    }
+    s.r#out.extend(in PUBLISH_PREFIX.as_bytes());
+    s.r#out.extend(in params);
+    s.r#out.push(OBJECT_END);
+    Next::NextGo
 }
 
 fn answer_null(
-    inout s: Server,
+    inout s.{error, r#out}: Server,
     in doc: Doc,
     in body: Slice[u8],
     env: Env,
-    limits: Plimits
+    limits: Plimits,
 ) -> Next {
     let mut words = ChunkSeq::new[u64]();
     let mut pool = ChunkSeq::new[u8]();
@@ -544,11 +618,27 @@ fn answer_null(
 
 // Hand a frame to the engine and write what it answered.
 fn engine(
-    inout s: Server,
+    inout s.{
+        payload,
+        benchmark,
+        client.chunk,
+        error,
+        last_benchmark,
+        method,
+        r#out,
+        pending_action,
+        proof_ledger,
+        proof_records,
+        publication,
+        snapshots,
+        formatting_docs,
+        mirrors,
+        client.native
+    }: Server,
     in doc: Doc,
     in body: Slice[u8],
     env: Env,
-    limits: Plimits
+    limits: Plimits,
 ) -> Next eff [Ffi[HybridCommands]] {
     if s.client.native {
         return session_answer(inout s, in doc, in body, env, limits);
@@ -559,28 +649,43 @@ fn engine(
 
 // The Vesper session's answer to a frame that passed the gates: the
 // `initialize` result, and a decline for everything that needs the
-// checked document (#6625, slice 1).
+// checked document.
 fn session_answer(
-    inout s: Server,
+    inout s.{
+        payload,
+        benchmark,
+        error,
+        r#out,
+        pending_action,
+        proof_ledger,
+        proof_records,
+        client.chunk,
+        last_benchmark,
+        method,
+        publication,
+        snapshots,
+        formatting_docs,
+        mirrors
+    }: Server,
     in doc: Doc,
     in body: Slice[u8],
     env: Env,
-    limits: Plimits
+    limits: Plimits,
 ) -> Next {
     if env.kind == Envelope::Request
         && env.id_tag == Id::Int
         && env.id_int >= 0
         && method_is(in s.method.as_slice(), in "initialize")
     {
-        let mut result = ChunkSeq::new[u8]();
+        s.payload.clear();
         if initialize_result(
             in doc,
             in body,
             env.params,
             in SERVER_VERSION.as_bytes(),
-            inout result
+            inout s.payload,
         ) {
-            return answer_json_result(inout s, env, limits, in result.as_slice());
+            return answer_json_result(inout s, env, limits, in s.payload.as_slice());
         }
     }
     if env.kind == Envelope::Request && env.id_tag == Id::Int && env.id_int >= 0 {
@@ -588,32 +693,36 @@ fn session_answer(
             s.pending_action = Option::Some(env);
             return Next::NextGo;
         }
-        let docs = pack_documents(in s.snapshots, in s.mirrors.as_slice());
-        let mut result = ChunkSeq::new[u8]();
-        let mut record = ChunkSeq::new[u8]();
-        let outcome = lsp_session_request(
+        let docs = if method_is(in s.method.as_slice(), in "textDocument/formatting")
+            || method_is(in s.method.as_slice(), in "textDocument/rangeFormatting")
+        {
+            // Formatting reads the 1 MiB documents and no recovery record.
+            let no_book = ChunkSeq::new[u8]();
+            pack_documents(in s.formatting_docs, in no_book.as_slice())
+        } else {
+            pack_documents(in s.snapshots, in s.mirrors.as_slice())
+        };
+        let (outcome, result, record) = lsp_session_request(
             in body,
             in docs.as_slice(),
             s.publication,
             in s.proof_ledger.as_slice(),
             in s.last_benchmark.as_slice(),
-            inout result,
-            inout record
         );
         if outcome == SESSION_BENCHMARK {
             // The in-memory replay has no authority to start processes.
             if s.client.chunk == 0 {
                 return fail(inout s, in DECLINED);
             }
-            s.benchmark = BenchJob { env: env, source: result, name: record };
+            s.benchmark = BenchJob { env, source: result, name: record };
             return Next::NextGo;
         }
-        if record.len() != 0 {
+        if !record.is_empty() {
             if s.proof_records >= MAX_PROOF_RECORDS {
                 return fail(inout s, in DECLINED);
             }
             s.proof_ledger.extend(in record.as_slice());
-            s.proof_records = wrapping_add(s.proof_records, 1);
+            s.proof_records = s.proof_records +% 1;
         }
         if outcome == SESSION_RESULT {
             return answer_json_result(inout s, env, limits, in result.as_slice());
@@ -662,7 +771,7 @@ fn put_word(inout dst: ChunkSeq[u8], value: u64) {
 
 // Run the timers that fired and write what they answered. The Vesper
 // session arms none.
-fn tick(inout s: Server) -> Next eff [Ffi[HybridCommands]] {
+fn tick(inout s.{error, r#out, client.native}: Server) -> Next eff [Ffi[HybridCommands]] {
     if s.client.native {
         return Next::NextGo;
     }
@@ -671,11 +780,9 @@ fn tick(inout s: Server) -> Next eff [Ffi[HybridCommands]] {
 }
 
 // Copy the engine's `n` bytes of frames out and act on how it ended.
-fn answered(inout s: Server, n: u64) -> Next eff [Ffi[HybridCommands]] {
+fn answered(inout s.{error, r#out}: Server, n: u64) -> Next eff [Ffi[HybridCommands]] {
     if n > 0 {
-        let at = s.r#out.len();
-        s.r#out.resize(wrapping_add(at, n), 0);
-        let _copied = lsp_engine_take(inout s.r#out[at..s.r#out.len()]);
+        let _copied = lsp_engine_take(inout s.r#out, n);
     }
     let exit = lsp_engine_exit();
     if exit == ENGINE_CONTINUE {
@@ -692,7 +799,7 @@ fn answered(inout s: Server, n: u64) -> Next eff [Ffi[HybridCommands]] {
 }
 
 // Append the host's error text to the loop's.
-fn host_error(inout s: Server) eff [Ffi[HybridCommands]] {
+fn host_error(inout s.{error}: Server) eff [Ffi[HybridCommands]] {
     let text = lsp_engine_error_text();
     s.error.extend(in text[0..text.len()]);
 }
@@ -718,14 +825,14 @@ fn acknowledged(
     limits: Plimits,
     in request: Doc,
     in request_bytes: Slice[u8],
-    params: u64
+    params: u64,
 ) -> u64 {
     let td = get(in request, in request_bytes, params, in "textDocument");
     let key = get(in request, in request_bytes, td, in "uri");
     let expected = int32(
         in request,
         in request_bytes,
-        get(in request, in request_bytes, td, in "version")
+        get(in request, in request_bytes, td, in "version"),
     );
     let mut uri = ChunkSeq::new[u8]();
     decoded(in request, in request_bytes, key, inout uri);
@@ -737,7 +844,7 @@ fn acknowledged(
             Step::ReadFrame => {},
             _ => return 0,
         }
-        let body = frames[rd.start..wrapping_add(rd.start, rd.len)];
+        let body = frames[rd.start..(rd.start +% rd.len)];
         let parsed = parse_step(inout doc, in body, limits);
         if parsed.ok && parsed.env.kind == Envelope::Notification {
             let mut name = ChunkSeq::new[u8]();
@@ -778,9 +885,9 @@ fn ends_with(in text: Slice[u8], in tail: Str) -> bool {
     if text.len() < t.len() {
         return false;
     }
-    let from = wrapping_sub(text.len(), t.len());
+    let from = text.len() -% t.len();
     for i in 0..t.len() {
-        if text.try_get(wrapping_add(from, i)) != t.try_get(i) {
+        if text.try_get(from +% i) != t.try_get(i) {
             return false;
         }
     }
@@ -792,7 +899,7 @@ fn is_manifest(in uri: Slice[u8]) -> bool {
     let mut slash: u64 = uri.len();
     let mut i = uri.len();
     while i > 0 {
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         if uri.try_get(i) == Option::Some(SLASH) {
             slash = i;
             break;
@@ -801,14 +908,14 @@ fn is_manifest(in uri: Slice[u8]) -> bool {
     if slash == uri.len() {
         return false;
     }
-    method_is(in uri[wrapping_add(slash, 1)..uri.len()], in MANIFEST_NAME)
+    method_is(in uri[(slash +% 1)..uri.len()], in MANIFEST_NAME)
 }
 
-// Reopens the recovery mirror of every open document, as the Rust session
+// Reopens the recovery mirror of every open document, as the session
 // does when it resets its database (after `RESET_REVISIONS` accepted opens
 // and changes, and with every close); false when the session cannot tell
-// what Rust records.
-fn reset_mirrors(inout s: Server) -> bool {
+// what the engine records.
+fn reset_mirrors(inout s.{mirrors, revisions, snapshots}: Server) -> bool {
     s.mirrors.truncate(0);
     s.revisions = 0;
     let none = ChunkSeq::new[u8]();
@@ -830,12 +937,12 @@ fn reset_mirrors(inout s: Server) -> bool {
 // from `old` to `text` (an open has no old text), or every document
 // reopens once enough revisions were accepted.
 fn accept_mirror(
-    inout s: Server,
+    inout s.{mirrors, revisions, snapshots}: Server,
     in uri: Slice[u8],
     in old: Slice[u8],
-    in text: Slice[u8]
+    in text: Slice[u8],
 ) -> bool {
-    s.revisions = wrapping_add(s.revisions, 1);
+    s.revisions = s.revisions +% 1;
     if s.revisions >= RESET_REVISIONS {
         return reset_mirrors(inout s);
     }
@@ -849,16 +956,30 @@ fn accept_mirror(
 }
 
 // The Vesper session's answer to a document notification that passed the
-// gates (#6625, slice 2b): the mirror takes the change as the store accepts
-// it, and the notification publishes what the Rust session would. A
+// gates: the mirror takes the change as the store accepts
+// it, and the notification publishes the document's diagnostics. A
 // notification the store rejects, a manifest and a document the publish seam
 // declines end the session with its decline.
 fn native_document(
-    inout s: Server,
+    inout s.{
+        payload,
+        checked_docs,
+        formatting_docs,
+        error,
+        r#out,
+        pending_publish,
+        snapshots,
+        mirrors,
+        revisions,
+        client.chunk,
+        method,
+        mirrors_lost,
+        publication
+    }: Server,
     in doc: Doc,
     in body: Slice[u8],
     env: Env,
-    limits: Plimits
+    limits: Plimits,
 ) -> Next {
     let td = get(in doc, in body, env.params, in "textDocument");
     let mut uri_bytes = ChunkSeq::new[u8]();
@@ -866,26 +987,33 @@ fn native_document(
     if is_manifest(in uri_bytes.as_slice()) {
         return fail(inout s, in DECLINED);
     }
+    // The formatting copy follows every open, change and close; a refusal
+    // leaves it as it was, as the standard store's does.
+    if method_is(in s.method.as_slice(), in "textDocument/didClose") {
+        forget(inout s.formatting_docs, in doc, in body, env.params);
+    } else {
+        observe(inout s.formatting_docs, in s.method.as_slice(), in doc, in body, env.params);
+    }
     let before = stored_version(in s.snapshots, in doc, in body, env.params);
     if method_is(in s.method.as_slice(), in "textDocument/didClose") {
         if before == Option::None {
-            // The store refuses the close as Rust's does.
+            // The store refuses the close.
             let mut refused = ChunkSeq::new[u8]();
             put_not_open(inout refused);
             return log_note(inout s, in refused.as_slice(), limits);
         }
         observe(inout s.snapshots, in s.method.as_slice(), in doc, in body, env.params);
         forget(inout s.checked_docs, in doc, in body, env.params);
-        // Closing resets the Rust session's database, which reopens the
+        // Closing resets the session's database, which reopens the
         // documents that remain.
         if !reset_mirrors(inout s) {
             return fail(inout s, in DECLINED);
         }
-        let mut params = ChunkSeq::new[u8]();
-        params.extend(in CLOSED_PARAMS_HEAD.as_bytes());
-        put_json_string(inout params, in uri_bytes.as_slice());
-        params.push(125);
-        return publish(inout s, limits, in params.as_slice());
+        s.payload.clear();
+        s.payload.extend(in CLOSED_PARAMS_HEAD.as_bytes());
+        put_json_string(inout s.payload, in uri_bytes.as_slice());
+        s.payload.push(OBJECT_END);
+        return publish(inout s, limits, in s.payload.as_slice());
     }
     // The text the recovery mirror followed until this change.
     let mut old_text = ChunkSeq::new[u8]();
@@ -897,9 +1025,9 @@ fn native_document(
         in doc,
         in body,
         env.params,
-        inout refused
+        inout refused,
     ) {
-        // Rust's session refuses the open or change, keeps the document as it
+        // The session refuses the open or change, keeps the document as it
         // was and logs the store's error.
         return log_note(inout s, in refused.as_slice(), limits);
     }
@@ -919,7 +1047,7 @@ fn native_document(
         in body,
         env.params,
         inout uri_again,
-        inout text_bytes
+        inout text_bytes,
     );
     let version = match after {
         Option::Some(v) => v,
@@ -932,7 +1060,7 @@ fn native_document(
         inout s,
         in uri_bytes.as_slice(),
         in old_text.as_slice(),
-        in text_bytes.as_slice()
+        in text_bytes.as_slice(),
     ) {
         forget(inout s.snapshots, in doc, in body, env.params);
         return fail(inout s, in DECLINED);
@@ -945,14 +1073,13 @@ fn native_document(
         Option::Some(v) => v,
         Option::None => return fail(inout s, in DECLINED),
     };
-    let mut params = ChunkSeq::new[u8]();
-    if !lsp_publish_diagnostics(
+    let (answered, params) = lsp_publish_diagnostics(
         in uri.as_str(),
         version,
         in text.as_str(),
         s.publication,
-        inout params
-    ) {
+    );
+    if !answered {
         forget(inout s.snapshots, in doc, in body, env.params);
         return fail(inout s, in DECLINED);
     }
@@ -973,10 +1100,33 @@ fn native_document(
 
 // One frame body.
 fn frame(
-    inout s: Server,
+    inout s.{
+        payload,
+        benchmark,
+        checked_docs,
+        client.chunk,
+        client.native,
+        error,
+        gate,
+        hierarchical,
+        last_benchmark,
+        method,
+        mirrors_lost,
+        r#out,
+        pending_action,
+        pending_publish,
+        proof_ledger,
+        proof_records,
+        publication,
+        snapshots,
+        formatting_docs,
+        mirrors,
+        revisions,
+        r#state
+    }: Server,
     inout doc: Doc,
     in body: Slice[u8],
-    limits: Plimits
+    limits: Plimits,
 ) -> Next eff [Ffi[HybridCommands]] {
     let parsed = parse_step(inout doc, in body, limits);
     let env = parsed.env;
@@ -996,7 +1146,7 @@ fn frame(
     s.method.truncate(0);
     decoded(in doc, in body, env.method, inout s.method);
     if env.kind == Envelope::Request {
-        // `workspace/executeCommand` skips the request gate in Rust too
+        // `workspace/executeCommand` skips the request gate
         // (`handle_work`): the session checks that it is running, then the
         // `vesper.proofAudit` arguments against its open documents.
         if method_is(in s.method[0..s.method.len()], "workspace/executeCommand") {
@@ -1006,7 +1156,7 @@ fn frame(
                 in s.method[0..s.method.len()],
                 in doc,
                 in body,
-                env.params
+                env.params,
             );
             match r {
                 Refusal::RfNone => {}
@@ -1020,7 +1170,7 @@ fn frame(
             in s.method[0..s.method.len()],
             in doc,
             in body,
-            env.params
+            env.params,
         );
         match r {
             Refusal::RfNone => {}
@@ -1029,7 +1179,7 @@ fn frame(
         if method_is(in s.method.as_slice(), in "textDocument/codeLens") {
             match lookup_lenses(in s.snapshots, in doc, in body, env.params) {
                 Option::Some(lens) =>
-                    return answer_lens(inout s, in doc, in body, env, limits, in lens),
+                    return answer_lens(inout s, in doc, in body, env, limits, in lens.as_slice()),
                 Option::None => {},
             }
         }
@@ -1045,16 +1195,16 @@ fn frame(
                 in body,
                 env.params,
                 inout doc_uri,
-                inout doc_src
+                inout doc_src,
             ) {
-                let mut syms = ChunkSeq::new[u8]();
+                s.payload.clear();
                 if document_symbols_json(
                     in doc_uri.as_slice(),
                     in doc_src.as_slice(),
                     s.hierarchical,
-                    inout syms
+                    inout s.payload,
                 ) {
-                    return answer_json_result(inout s, env, limits, in syms.as_slice());
+                    return answer_json_result(inout s, env, limits, in s.payload.as_slice());
                 }
             }
         }
@@ -1073,17 +1223,17 @@ fn frame(
                     in body,
                     env.params,
                     inout doc_uri,
-                    inout doc_src
+                    inout doc_src,
                 ) {
-                    let mut def_json = ChunkSeq::new[u8]();
+                    s.payload.clear();
                     if definition_json(
                         in doc_uri.as_slice(),
                         in doc_src.as_slice(),
                         line,
                         character,
-                        inout def_json
+                        inout s.payload,
                     ) {
-                        return answer_json_result(inout s, env, limits, in def_json.as_slice());
+                        return answer_json_result(inout s, env, limits, in s.payload.as_slice());
                     }
                 }
             }
@@ -1099,8 +1249,8 @@ fn frame(
                 if request_query(in doc, in body, env.params, inout query)
                     && workspace_symbol_query_ok(in query.as_slice())
                 {
-                    let mut ws_json = ChunkSeq::new[u8]();
-                    ws_json.push(91);
+                    s.payload.clear();
+                    s.payload.push(91);
                     let mut remaining: u64 = 262144;
                     let mut total: u64 = 2;
                     let mut count: u64 = 0;
@@ -1116,15 +1266,15 @@ fn frame(
                             inout remaining,
                             inout total,
                             inout count,
-                            inout ws_json
+                            inout s.payload,
                         ) {
                             ok = false;
                             break;
                         }
                     }
                     if ok {
-                        ws_json.push(93);
-                        return answer_json_result(inout s, env, limits, in ws_json.as_slice());
+                        s.payload.push(93);
+                        return answer_json_result(inout s, env, limits, in s.payload.as_slice());
                     }
                 }
             }
@@ -1153,7 +1303,7 @@ fn frame(
         in s.method[0..s.method.len()],
         in doc,
         in body,
-        env.params
+        env.params,
     );
     match r {
         Refusal::RfNone => {
@@ -1179,7 +1329,7 @@ fn frame(
                 limits,
                 in doc,
                 in body,
-                env.params
+                env.params,
             );
             if ack == 0 {
                 s.mirrors_lost = true;
@@ -1206,17 +1356,17 @@ pub fn serve(
     in stream: Slice[u8],
     limits: Plimits,
     inout r#out: ChunkSeq[u8],
-    inout error: ChunkSeq[u8]
+    inout error: ChunkSeq[u8],
 ) -> bool eff [Ffi[HybridCommands]] {
     serve_stream(false, in stream, limits, inout r#out, inout error)
 }
 
-// `serve` with the Vesper session answering the engine seam (#6625).
+// `serve` with the Vesper session answering the engine seam.
 pub fn serve_native(
     in stream: Slice[u8],
     limits: Plimits,
     inout r#out: ChunkSeq[u8],
-    inout error: ChunkSeq[u8]
+    inout error: ChunkSeq[u8],
 ) -> bool eff [Ffi[HybridCommands]] {
     serve_stream(true, in stream, limits, inout r#out, inout error)
 }
@@ -1226,15 +1376,17 @@ fn serve_stream(
     in stream: Slice[u8],
     limits: Plimits,
     inout r#out: ChunkSeq[u8],
-    inout error: ChunkSeq[u8]
+    inout error: ChunkSeq[u8],
 ) -> bool eff [Ffi[HybridCommands]] {
     let mut s = Server {
+        payload: ChunkSeq::new[u8](),
         r#out: ChunkSeq::new(),
         error: ChunkSeq::new(),
         state: STATE_UNINITIALIZED,
         gate: gate_new(),
         snapshots: documents(),
         checked_docs: documents(),
+        formatting_docs: formatting_documents(),
         mirrors: ChunkSeq::new[u8](),
         revisions: 0,
         mirrors_lost: false,
@@ -1248,7 +1400,7 @@ fn serve_stream(
         benchmark: no_benchmark(),
         refreshes: 0,
         method: ChunkSeq::new(),
-        client: no_client(native)
+        client: no_client(native),
     };
     let mut cursor = Cursor { pos: 0 };
     let mut doc = new_doc();
@@ -1265,7 +1417,7 @@ fn serve_stream(
             }
             Step::ReadFrame => {}
         }
-        let end = wrapping_add(read.start, read.len);
+        let end = read.start +% read.len;
         match frame(inout s, inout doc, in stream[read.start..end], limits) {
             Next::NextGo => {}
             Next::NextDone => break,
@@ -1285,13 +1437,13 @@ copy enum Fill {
     FillMore,
     FillEnd,
     FillTick,
-    FillFailed
+    FillFailed,
 }
 
 // Wait for more client bytes, at most until the engine's next timer.
 fn fill(
-    inout s: Server,
-    inout pending: ChunkSeq[u8]
+    inout s.{client.native, client.ticked, error, client.chunk, client.input, client.ticks}: Server,
+    inout pending: ChunkSeq[u8],
 ) -> Fill eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess]] {
     if s.client.ticks && !s.client.ticked {
         s.client.ticked = true;
@@ -1307,11 +1459,11 @@ fn fill(
     };
     let wait = if deadline < 0 { WAIT_FOREVER } else { deadline };
     let at = pending.len();
-    pending.resize(wrapping_add(at, s.client.chunk), 0);
+    pending.resize(at +% s.client.chunk, 0);
     match read_wait(s.client.input, inout pending[at..pending.len()], wait) {
         Result::Ok(n) => {
             if n > READ_END {
-                pending.truncate(wrapping_add(at, wrapping_u64(n)));
+                pending.truncate(at +% wrapping_u64(n));
                 return Fill::FillMore;
             }
             pending.truncate(at);
@@ -1329,7 +1481,7 @@ fn fill(
 }
 
 // Append an I/O error's text to the loop's.
-fn io_error(inout s: Server, e: IoError) eff [Ffi[StdFs]] {
+fn io_error(inout s.{error, client.native}: Server, e: IoError) eff [Ffi[StdFs]] {
     // A host without stream handles (such as WASI) cannot run a session.
     // Preserve the transport failure separately from a request refusal.
     if s.client.native && e.kind == unsupported() {
@@ -1341,8 +1493,9 @@ fn io_error(inout s: Server, e: IoError) eff [Ffi[StdFs]] {
 }
 
 // Write the frames the loop has produced to the client.
-fn flush(inout s: Server) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
-    if s.r#out.len() == 0 {
+fn flush(inout s.{client.native, error, r#out, client.output}: Server) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess]] {
+    if s.r#out.is_empty() {
         return true;
     }
     let written = write_all(s.client.output, in s.r#out[0..s.r#out.len()]);
@@ -1361,18 +1514,17 @@ fn flush(inout s: Server) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
 // is read only once its bytes are all in (`read_frame` reports a partial
 // one as truncated, and the client's later bytes never turn an error into
 // success), so chunking does not change what the client sees.
-pub fn serve_live(
-    client: Client,
-    limits: Plimits,
-    inout error: ChunkSeq[u8]
-) -> bool eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+pub fn serve_live(client: Client, limits: Plimits, inout error: ChunkSeq[u8]) -> bool
+    eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     let mut s = Server {
+        payload: ChunkSeq::new[u8](),
         r#out: ChunkSeq::new(),
         error: ChunkSeq::new(),
         state: STATE_UNINITIALIZED,
         gate: gate_new(),
         snapshots: documents(),
         checked_docs: documents(),
+        formatting_docs: formatting_documents(),
         mirrors: ChunkSeq::new[u8](),
         revisions: 0,
         mirrors_lost: false,
@@ -1386,7 +1538,7 @@ pub fn serve_live(
         benchmark: no_benchmark(),
         refreshes: 0,
         method: ChunkSeq::new(),
-        client: client
+        client,
     };
     let mut pending: ChunkSeq[u8] = ChunkSeq::new();
     let mut start: u64 = 0;
@@ -1437,23 +1589,21 @@ pub fn serve_live(
             }
             Step::ReadFrame => {}
         }
-        let from = wrapping_add(start, read.start);
-        let end = wrapping_add(from, read.len);
-        start = wrapping_add(start, cursor.pos);
+        let from = start +% read.start;
+        let end = from +% read.len;
+        start = start +% cursor.pos;
         let mut next = frame(inout s, inout doc, in pending[from..end], limits);
-        if s.benchmark.source.len() != 0 {
+        if !s.benchmark.source.is_empty() {
             next = finish_benchmark(inout s, limits);
         }
-        if s.pending_publish.len() != 0 {
+        if !s.pending_publish.is_empty() {
             let mut original = ChunkSeq::new[u8]();
             swap(inout original, inout s.pending_publish);
             let docs = pack_documents(in s.snapshots, in s.mirrors.as_slice());
-            let mut params = ChunkSeq::new[u8]();
-            let outcome = lsp_live_request(
+            let (outcome, params) = lsp_live_request(
                 in pending[from..end],
                 in docs.as_slice(),
                 s.publication,
-                inout params
             );
             next = if outcome == SESSION_RESULT
                 && ends_with(in params.as_slice(), in CHECKED_PARAMS_END)
@@ -1466,12 +1616,10 @@ pub fn serve_live(
         if let Option::Some(env) = s.pending_action {
             s.pending_action = Option::None;
             let docs = pack_documents(in s.snapshots, in s.mirrors.as_slice());
-            let mut result = ChunkSeq::new[u8]();
-            let outcome = lsp_live_request(
+            let (outcome, result) = lsp_live_request(
                 in pending[from..end],
                 in docs.as_slice(),
                 s.publication,
-                inout result
             );
             next = if outcome == SESSION_RESULT {
                 answer_json_result(inout s, env, limits, in result.as_slice())
@@ -1506,21 +1654,21 @@ pub fn serve_live(
 }
 
 fn finish_benchmark(
-    inout s: Server,
-    limits: Plimits
+    inout s.{payload, benchmark, error, last_benchmark, r#out, refreshes, publication}: Server,
+    limits: Plimits,
 ) -> Next eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
-    let mut result = ChunkSeq::new[u8]();
+    s.payload.clear();
     let env = s.benchmark.env;
     let mut title = benchmark_key(in s.benchmark.source.as_slice(), in s.benchmark.name.as_slice());
     run_benchmark(
         in s.benchmark.source.as_slice(),
         in s.benchmark.name.as_slice(),
-        inout result,
-        inout title
+        inout s.payload,
+        inout title,
     );
     s.benchmark = no_benchmark();
     s.last_benchmark = title;
-    let status = answer_json_result(inout s, env, limits, in result.as_slice());
+    let status = answer_json_result(inout s, env, limits, in s.payload.as_slice());
     if (s.publication & SESSION_LENS_REFRESH) == 0 {
         return status;
     }
@@ -1528,12 +1676,12 @@ fn finish_benchmark(
         Next::NextGo => {},
         _ => return status,
     }
-    s.refreshes = wrapping_add(s.refreshes, 1);
-    let mut refresh = ChunkSeq::new[u8]();
-    refresh.extend(in "{\"jsonrpc\":\"2.0\",\"id\":\"vesper-lens-refresh-".as_bytes());
-    push_u64(inout refresh, s.refreshes);
-    refresh.extend(in "\",\"method\":\"workspace/codeLens/refresh\"}".as_bytes());
-    write_body(inout s, limits, in refresh.as_slice())
+    s.refreshes = s.refreshes +% 1;
+    s.payload.clear();
+    s.payload.extend(in "{\"jsonrpc\":\"2.0\",\"id\":\"vesper-lens-refresh-".as_bytes());
+    push_u64(inout s.payload, s.refreshes);
+    s.payload.extend(in "\",\"method\":\"workspace/codeLens/refresh\"}".as_bytes());
+    write_body(inout s, limits, in s.payload.as_slice())
 }
 
 fn put_bytes(inout r#out: ChunkSeq[u64], in bytes: Slice[u8]) {
@@ -1543,12 +1691,12 @@ fn put_bytes(inout r#out: ChunkSeq[u64], in bytes: Slice[u8]) {
         if k >= bytes.len() {
             break;
         }
-        if wrapping_add(k, Le::WordBytes) <= bytes.len() {
+        if (k +% Le::WordBytes) <= bytes.len() {
             r#out.push(bytes.try_read_u64_le(k).unwrap_or(0));
         } else {
             r#out.push(tail_word(in bytes, k));
         }
-        k = wrapping_add(k, Le::WordBytes);
+        k = k +% Le::WordBytes;
     }
 }
 
@@ -1558,7 +1706,7 @@ fn tail_word(in bytes: Slice[u8], k: u64) -> u64 {
     let mut shift: u32 = 0;
     for i in k..bytes.len() {
         w = w | wrapping_shl_u64(widen_u64(bytes.try_get(i).unwrap_or(0)), shift);
-        shift = wrapping_add(shift, BYTE_BITS);
+        shift = shift +% BYTE_BITS;
     }
     w
 }
@@ -1581,7 +1729,7 @@ pub fn lsp_server_run(in input: Str) -> ChunkSeq[u64] eff [Ffi[HybridCommands]] 
 }
 
 // Task "session": `lsp_server_run` with the Vesper session answering the
-// engine seam (#6625).
+// engine seam.
 pub fn lsp_session_run(in input: Str) -> ChunkSeq[u64] eff [Ffi[HybridCommands]] {
     let bytes = input.as_bytes();
     let limits = read_limits(in bytes, 0);
@@ -1598,9 +1746,8 @@ pub fn lsp_session_run(in input: Str) -> ChunkSeq[u64] eff [Ffi[HybridCommands]]
 
 // `vesper lsp`: start the engine, then serve the client on stdin and
 // stdout. The error text when the server stops with an error.
-pub fn serve_stdio(
-    inout error: ChunkSeq[u8]
-) -> bool eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+pub fn serve_stdio(inout error: ChunkSeq[u8]) -> bool
+    eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     if lsp_engine_start() != ENGINE_STARTED {
         let text = lsp_engine_error_text();
         error.extend(in text[0..text.len()]);
@@ -1612,40 +1759,36 @@ pub fn serve_stdio(
         chunk: READ_CHUNK,
         ticks: false,
         ticked: false,
-        native: false
+        native: false,
     };
     serve_live(client, default_limits(), inout error)
 }
 
-// `vesper lsp` of the Rust-free `vesper`: the Vesper session serves the
-// client on stdin and stdout, and declines what it cannot answer yet
-// (#6625).
-pub fn serve_stdio_native(
-    inout error: ChunkSeq[u8]
-) -> bool eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+// `vesper lsp`: the Vesper session serves the
+// client on stdin and stdout, and declines what it cannot answer
+// (see `refused`).
+pub fn serve_stdio_native(inout error: ChunkSeq[u8]) -> bool
+    eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     let client = Client {
         input: stdin_handle(),
         output: stdout_handle(),
         chunk: READ_CHUNK,
         ticks: false,
         ticked: false,
-        native: true
+        native: true,
     };
     serve_live(client, default_limits(), inout error)
 }
 
 // The refusal text a session ends with when it declines.
-pub fn lsp_declined() -> Str {
-    DECLINED
-}
+pub fn lsp_declined() -> Str { DECLINED }
 
 // Task "server live": the input is the limits, then the client's words:
 // the stream it reads, the stream it writes, the read size and whether the
 // engine ticks between reads (`Client`). The result is `OUTCOME_OK` or
 // `OUTCOME_ERR`, then the error text.
-pub fn lsp_server_live(
-    in input: Str
-) -> ChunkSeq[u64] eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+pub fn lsp_server_live(in input: Str) -> ChunkSeq[u64]
+    eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     let bytes = input.as_bytes();
     let limits = read_limits(in bytes, 0);
     let client = Client {
@@ -1654,7 +1797,7 @@ pub fn lsp_server_live(
         chunk: client_word(in bytes, ClientWord::ClientChunk),
         ticks: client_word(in bytes, ClientWord::ClientTicks) != 0,
         ticked: false,
-        native: client_word(in bytes, ClientWord::ClientNative) != 0
+        native: client_word(in bytes, ClientWord::ClientNative) != 0,
     };
     let mut error: ChunkSeq[u8] = ChunkSeq::new();
     let ok = serve_live(client, limits, inout error);
@@ -1670,10 +1813,10 @@ enum ClientWord: _ {
     ClientOutput = 1,
     ClientChunk = 2,
     ClientTicks = 3,
-    ClientNative = 4
+    ClientNative = 4,
 }
 
 fn client_word(in bytes: Slice[u8], w: u64) -> u64 {
-    let at = wrapping_add(STREAM_AT, wrapping_mul(w, Le::WordBytes));
+    let at = STREAM_AT +% (w *% Le::WordBytes);
     bytes.try_read_u64_le(at).unwrap_or(0)
 }

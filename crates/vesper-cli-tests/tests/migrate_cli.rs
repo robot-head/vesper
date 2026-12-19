@@ -84,8 +84,6 @@ fn migrate_lifts_a_c_header_into_ves_and_vsys() {
     assert!(vsys.contains(&digest), "{vsys}");
     let report = fs::read_to_string(out.join("codec.migrate.txt")).unwrap();
     assert!(report.contains("opaque_handle"), "{report}");
-    // The spec parses with the Bridge.
-    vesper_ffi::sys::parse(&vsys, vesper_ffi::sys::Limits::default()).unwrap();
     // Without --artifact no spec is written.
     let out2 = temp.path("out2");
     let o = vesper(&["migrate", "--source", &header, "-o", out2.to_str().unwrap()]);
@@ -175,4 +173,22 @@ fn migrate_rejects_bad_inputs_with_typed_messages() {
         assert!(text(&o).contains(message), "{args:?}: {}", text(&o));
     }
     assert!(!Path::new(out).join("macro.ves").exists());
+}
+
+#[test]
+fn migrate_usage_modes_handles_four_axis_bounds_and_mixed_specs() {
+    let temp = Temp::new();
+    let src = temp.write(
+        "four_axis.ves",
+        "copy struct Hook { callback: fn @copy + uncontended(u64) -> u64 @@copy + pinned, }\n\
+         fn send[T: mod portable + mod uncontended](value: T) -> T { value }\n\
+         trait Scope { type Guard: mod lifo; }\n",
+    );
+    let o = vesper(&["migrate", "--usage-modes", &src]);
+    assert!(o.status.success(), "{}", text(&o));
+    let out = String::from_utf8_lossy(&o.stdout);
+    let expected = "copy struct Hook { copy callback: copy fn @uncontended(u64) -> u64 @@pinned, }\n\
+         fn send[T: portable + uncontended](value: T) -> T { value }\n\
+         trait Scope { type Guard: lifo; }\n";
+    assert_eq!(out, expected);
 }

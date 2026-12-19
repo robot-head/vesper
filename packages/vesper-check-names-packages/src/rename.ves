@@ -6,30 +6,108 @@
 // Diagnostics carry file-local spans (the node's span before it shifts),
 // as in Rust.
 
-use @vesper/ast::contracts::{QUOTIENT_ATTRIBUTES};
-use @vesper/ast::lower::{fold_constant_body};
+use @vesper-std/arena::idx_from_raw;
+use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{
-    Ast, Lit, AdtNode, ArgNode, AssocBindNode, AssocDeclNode, ClauseNode, ConfNode, EffectDeclNode,
-    EffectNode, EffectsNode, ExprNode, FieldNode, FnNode, GenericNode, ImplNode, ParamNode, PatNode,
-    ListRef, LIT_INT, LIT_UNRESOLVED, StmtNode, TraitNode, TraitRefNode, TypeAliasNode, TypeNode,
-    VariantNode, WhereNode, expr_at, list_at, list_len, lit_at, none as ast_none, pat_at, type_at,
-    TYPE_INT_LITERAL, TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION, TYPE_ROW, FUNCTION_PARAM_WORDS,
-    FUNCTION_PARAM_TYPE, PAT_RANGE, PROJECTION_TYPE_NAME, PROJECTION_ARITY, PROJECTION_SUBJECT,
-    PROJECTION_TRAIT, DYN_TYPE_NAME, QUOTIENT_TYPE_NAME
+    ASSOC_EQ_TYPE_NAME,
+    AdtNode,
+    ArgNode,
+    AssocBindNode,
+    AssocDeclNode,
+    Ast,
+    CANONICAL_TYPE_NAME,
+    ClauseNode,
+    ConfNode,
+    DYN_TYPE_NAME,
+    EffectDeclNode,
+    EffectNode,
+    EffectsNode,
+    ExprNode,
+    FUNCTION_PARAM_TYPE,
+    FUNCTION_PARAM_WORDS,
+    FieldNode,
+    FnNode,
+    GenericNode,
+    ITEM_CONSTANT,
+    ImplNode,
+    LIT_INT,
+    LIT_UNRESOLVED,
+    ListRef,
+    Lit,
+    PAT_RANGE,
+    PROJECTION_ARITY,
+    PROJECTION_SUBJECT,
+    PROJECTION_TRAIT,
+    PROJECTION_TYPE_NAME,
+    ParamNode,
+    PatNode,
+    QUOTIENT_TYPE_NAME,
+    StmtNode,
+    TYPE_FUNCTION,
+    TYPE_INT_LITERAL,
+    TYPE_NAMED,
+    TYPE_ROW,
+    TYPE_TUPLE,
+    TraitNode,
+    TraitRefNode,
+    TypeAliasNode,
+    TypeNode,
+    VariantNode,
+    WhereNode,
+    expr_at,
+    generic_default_effects,
+    generic_default_type,
+    list_at,
+    list_len,
+    lit_at,
+    none as ast_none,
+    pat_at,
+    type_at,
 };
-use @vesper/ast::lower::{type_leaves};
+use @vesper/ast::contracts::QUOTIENT_ATTRIBUTES;
+use @vesper/ast::lower::{fold_constant_body, fold_constant_value, type_leaves};
 use @vesper/check-data::names::{ARRAY_LENGTH_MARKER, GENERATOR_STREAM_PACKAGE};
-use @vesper-std/intern::{symbol_from_id};
-use @vesper-std/arena::{idx_from_raw};
 use self::state::{
-    St, CONST_FLAG_CONTAINS_PREFIX, CONST_FLAG_FUNCTION, at32, at64, at8, const_flags, const_of,
-    emit, err, hi, inc, intern_str, kind_has, kind_associated, kind_type, kind_trait, kind_value,
-    n32, none, pair, push_sym, sym_byte, sym_len, sym_path_split, sym_slice, sym_starts, w
+    St,
+    CONST_FLAG_CONTAINS_PREFIX,
+    CONST_FLAG_FUNCTION,
+    at32,
+    at64,
+    at8,
+    const_flags,
+    const_of,
+    emit,
+    err,
+    hi,
+    inc,
+    intern_str,
+    kind_has,
+    kind_associated,
+    kind_type,
+    kind_trait,
+    kind_value,
+    mark_const_symbol,
+    n32,
+    none,
+    pair,
+    push_sym,
+    sym_byte,
+    sym_len,
+    sym_path_split,
+    sym_slice,
+    sym_starts,
+    w,
 };
 use self::load::{adt_at, back, effect_decl_at, fn_at, tr};
 use self::resolve::{
-    generator_trait, generator_trait_prelude, name_of, qualified, qualified_sugar_identity,
-    sugar_identity, sugar_name, unknown_import
+    generator_trait,
+    generator_trait_prelude,
+    name_of,
+    qualified,
+    qualified_sugar_identity,
+    sugar_identity,
+    sugar_name,
+    unknown_import,
 };
 
 fn file(in loader: St) -> u32 {
@@ -37,14 +115,12 @@ fn file(in loader: St) -> u32 {
 }
 
 fn sh(in loader: St, pos: u32) -> u32 {
-    wrapping_add(pos, loader.shift)
+    pos +% loader.shift
 }
 
 // Node ids past this many are not AST nodes (no arena gets that long):
 // `revisit` reports them unseen instead of growing its marks to them.
-fn seen_limit() -> u32 {
-    16777216
-}
+fn seen_limit() -> u32 { 16777216 }
 
 // Marks `node` renamed; whether it already was. The marks are a byte per
 // node rather than a table: Stage 2 copies the whole loader on each insert
@@ -68,7 +144,7 @@ fn has(in stack: ChunkSeq[u32], sym: u32) -> bool {
         if i == 0 {
             break false;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         if at32(in stack, i) == sym {
             break true;
         }
@@ -104,7 +180,7 @@ pub fn sugar_helper_identity(inout loader: St, module: u32, in path: Str) -> Opt
                 let mut canonical = String::new();
                 push_sym(in loader, target, inout canonical);
                 canonical.push_str(in "::");
-                let tail = sym_slice(inout loader, name, wrapping_add(cut, 2), len);
+                let tail = sym_slice(inout loader, name, cut +% 2, len);
                 push_sym(in loader, tail, inout canonical);
                 intern_str(inout loader, in canonical)
             }
@@ -127,7 +203,7 @@ pub fn sugar_helper_identity(inout loader: St, module: u32, in path: Str) -> Opt
 fn in_hole(in loader: St, region: u64, start: u32, end: u32) -> bool {
     let first = w(at32(in loader.sr_hole_first, region));
     let count = w(at32(in loader.sr_hole_count, region));
-    for hole in first..wrapping_add(first, count) {
+    for hole in first..(first +% count) {
         let at = hole << 1;
         if at32(in loader.sr_holes, at) <= start && end <= at32(in loader.sr_holes, inc(at)) {
             return true;
@@ -146,7 +222,7 @@ fn definition(in loader: St, start: u32, end: u32) -> u32 {
         loader.cur_region_first,
         loader.cur_region_count,
         start,
-        end
+        end,
     )
 }
 
@@ -158,7 +234,7 @@ pub fn constant_definition(in loader: St, module: u32, start: u32, end: u32) -> 
             w(at32(in loader.srm_first, w(row))),
             w(at32(in loader.srm_count, w(row))),
             start,
-            end
+            end,
         ),
         Option::None => none(),
     }
@@ -170,7 +246,7 @@ fn find_definition(
     first: u64,
     count: u64,
     start: u32,
-    end: u32
+    end: u32,
 ) -> u32 {
     let mut best = none();
     let mut best_len: u32 = 0;
@@ -179,12 +255,12 @@ fn find_definition(
         if i == 0 {
             break;
         }
-        i = wrapping_sub(i, 1);
-        let region = wrapping_add(first, i);
+        i = i -% 1;
+        let region = first +% i;
         let region_start = at32(in loader.sr_start, region);
         let region_end = at32(in loader.sr_end, region);
         if region_start <= start && end <= region_end && !in_hole(in loader, region, start, end) {
-            let len = wrapping_sub(region_end, region_start);
+            let len = region_end -% region_start;
             if best == none() || len < best_len {
                 best = n32(region);
                 best_len = len;
@@ -225,7 +301,7 @@ fn resolve_at_definition(
     name: u32,
     start: u32,
     end: u32,
-    ns: u8
+    ns: u8,
 ) -> u32 {
     let target = sugar_name(inout loader, scope, name, ns);
     if target != none() {
@@ -381,7 +457,7 @@ fn scoped_path(inout loader: St, name: u32, start: u32, end: u32, ns: u8) -> u32
     let mut r#out = String::new();
     push_sym(in loader, target, inout r#out);
     r#out.push_str(in "::");
-    let rest = sym_slice(inout loader, name, wrapping_add(cut, 2), len);
+    let rest = sym_slice(inout loader, name, cut +% 2, len);
     push_sym(in loader, rest, inout r#out);
     intern_str(inout loader, in r#out)
 }
@@ -399,7 +475,7 @@ fn value_name(inout loader: St, name: u32, start: u32, end: u32) -> u32 {
 
 // A new literal node of the constant `name`'s value, or `ast_none()` when
 // it has none.
-fn literal_of(in loader: St, inout ast: Ast, name: u32) -> u32 {
+fn literal_of(in loader: St, inout ast.{lits}: Ast, name: u32) -> u32 {
     match loader.lit_row.get(name) {
         Option::Some(row) => {
             let index = w(row);
@@ -408,10 +484,10 @@ fn literal_of(in loader: St, inout ast: Ast, name: u32) -> u32 {
                 return ast_none();
             }
             let lit = Lit {
-                kind: kind,
+                kind,
                 neg: at8(in loader.lit_neg, index) != 0,
                 bits: at64(in loader.lit_bits, index),
-                hi: at64(in loader.lit_hi, index)
+                hi: at64(in loader.lit_hi, index),
             };
             ast.lits.alloc(lit).raw()
         },
@@ -420,7 +496,13 @@ fn literal_of(in loader: St, inout ast: Ast, name: u32) -> u32 {
 }
 
 // Renames AST name `sym` through `f`'s result: the AST symbol to store.
-fn store(inout loader: St, inout ast: Ast, old: u32, new_g: u32, old_g: u32) -> u32 {
+fn store(
+    inout loader.{ast_to_global, global_to_ast, interner}: St,
+    inout ast.{names}: Ast,
+    old: u32,
+    new_g: u32,
+    old_g: u32,
+) -> u32 {
     if new_g == old_g {
         old
     } else {
@@ -435,11 +517,15 @@ const ARRAY_LENGTH_ERROR: u32 = 221;
 
 fn symbolic_length(inout loader: St, source: u32, start: u32, end: u32) -> Option[u64] {
     let resolved = if sym_path_split(in loader, source) < sym_len(in loader, source) {
-        let local = const_of(inout loader, source);
-        if loader.names.contains_key(local) {
-            resolve(inout loader, local, start, end, kind_value())
+        if loader.names.contains_key(source) {
+            resolve(inout loader, source, start, end, kind_value())
         } else {
-            type_name(inout loader, source, start, end)
+            let local = const_of(inout loader, source);
+            if loader.names.contains_key(local) {
+                resolve(inout loader, local, start, end, kind_value())
+            } else {
+                type_name(inout loader, source, start, end)
+            }
         }
     } else {
         let local = resolve(inout loader, source, start, end, kind_value());
@@ -472,7 +558,7 @@ fn resolve_array_type(
     ty_id: u32,
     node: TypeNode,
     start: u32,
-    end: u32
+    end: u32,
 ) {
     let element = list_at(in ast, node.b, 0);
     let length_ref = type_at(in ast, list_at(in ast, node.b, 1));
@@ -482,7 +568,7 @@ fn resolve_array_type(
         tr(inout loader, in ast, length_ref.a)
     };
     ty(inout loader, inout ast, element, start, end);
-    let exceeded = wrapping_add(ARRAY_TYPE_LIMIT, 1);
+    let exceeded = ARRAY_TYPE_LIMIT +% 1;
     let length = if source == none() {
         let literal = lit_at(in ast, length_ref.a);
         if literal.kind == LIT_INT && !literal.neg && literal.hi == 0 {
@@ -514,12 +600,12 @@ fn resolve_array_type(
         emit(inout loader, file(in loader));
         return;
     }
-    loader.array_words_remaining = wrapping_sub(loader.array_words_remaining, length);
+    loader.array_words_remaining = loader.array_words_remaining -% length;
     let first = n32(ast.pool.len());
     for i in 0..length {
         ast.pool.push(element);
     }
-    let list = ast.lists.alloc(ListRef { first: first, len: n32(length) }).raw();
+    let list = ast.lists.alloc(ListRef { first, len: n32(length) }).raw();
     let updated = TypeNode { kind: TYPE_TUPLE, a: list, b: 0, c: 0, d: 0 };
     ast.types.set(idx_from_raw[TypeNode](ty_id), updated);
 }
@@ -574,7 +660,7 @@ fn ty(inout loader: St, inout ast: Ast, ty_id: u32, start: u32, end: u32) {
                 inout ast,
                 list_at(in ast, node.b, PROJECTION_TRAIT),
                 start,
-                end
+                end,
             );
             return;
         }
@@ -583,6 +669,24 @@ fn ty(inout loader: St, inout ast: Ast, ty_id: u32, start: u32, end: u32) {
             && sym_len(in loader, name) == DYN_TYPE_NAME.len()
         {
             trait_type(inout loader, inout ast, list_at(in ast, node.b, 0), start, end);
+            return;
+        }
+        if list_len(in ast, node.b) == 2
+            && sym_starts(in loader, name, in ASSOC_EQ_TYPE_NAME)
+            && sym_len(in loader, name) == ASSOC_EQ_TYPE_NAME.len()
+        {
+            let rhs_ty = list_at(in ast, node.b, 1);
+            ty(inout loader, inout ast, rhs_ty, start, end);
+            return;
+        }
+        if list_len(in ast, node.b) == 2
+            && sym_starts(in loader, name, in CANONICAL_TYPE_NAME)
+            && sym_len(in loader, name) == CANONICAL_TYPE_NAME.len()
+        {
+            let tr_arg = list_at(in ast, node.b, 0);
+            let self_arg = list_at(in ast, node.b, 1);
+            trait_type(inout loader, inout ast, tr_arg, start, end);
+            ty(inout loader, inout ast, self_arg, start, end);
             return;
         }
         if list_len(in ast, node.b) == 0
@@ -608,7 +712,7 @@ fn ty(inout loader: St, inout ast: Ast, ty_id: u32, start: u32, end: u32) {
     } else if node.kind == TYPE_FUNCTION {
         let param_words = list_len(in ast, node.a);
         for i in 0..(param_words / FUNCTION_PARAM_WORDS) {
-            let offset = wrapping_add(wrapping_mul(i, FUNCTION_PARAM_WORDS), FUNCTION_PARAM_TYPE);
+            let offset = (i *% FUNCTION_PARAM_WORDS) +% FUNCTION_PARAM_TYPE;
             let child = list_at(in ast, node.a, offset);
             ty(inout loader, inout ast, child, start, end);
         }
@@ -622,14 +726,14 @@ fn ty(inout loader: St, inout ast: Ast, ty_id: u32, start: u32, end: u32) {
 fn effects_at(in ast: Ast, effects_id: u32) -> EffectsNode {
     ast.effects.get_or(
         idx_from_raw[EffectsNode](effects_id),
-        EffectsNode { instances: 0, tail: ast_none() }
+        EffectsNode { instances: 0, tail: ast_none() },
     )
 }
 
 fn effect_at(in ast: Ast, effect_id: u32) -> EffectNode {
     ast.effect_nodes.get_or(
         idx_from_raw[EffectNode](effect_id),
-        EffectNode { label: ast_none(), name: ast_none(), args: 0 }
+        EffectNode { label: ast_none(), name: ast_none(), args: 0 },
     )
 }
 
@@ -664,7 +768,7 @@ fn one_effect(inout loader: St, inout ast: Ast, effect_id: u32, start: u32, end:
 }
 
 // Capability labels of an effect row are value names.
-fn labels(inout loader: St, in ast: Ast, effects_id: u32) {
+fn labels(inout loader.{ast_to_global, interner, values}: St, in ast: Ast, effects_id: u32) {
     if effects_id == ast_none() {
         return;
     }
@@ -685,10 +789,27 @@ fn generic_name(in ast: Ast, generic_id: u32) -> u32 {
     }
 }
 
-fn generics(inout loader: St, in ast: Ast, list: u32) {
+fn generics(inout loader.{ast_to_global, interner, types}: St, in ast: Ast, list: u32) {
     for i in 0..list_len(in ast, list) {
         let name = tr(inout loader, in ast, generic_name(in ast, list_at(in ast, list, i)));
         loader.types.push(name);
+    }
+}
+
+fn rename_generic_defaults(inout loader: St, inout ast: Ast, list: u32, start: u32, end: u32) {
+    if ast.generic_defaults.is_empty() && ast.generic_type_defaults.is_empty() {
+        return;
+    }
+    for i in 0..list_len(in ast, list) {
+        let gid = list_at(in ast, list, i);
+        let def_eff = generic_default_effects(in ast, gid);
+        if def_eff != ast_none() {
+            effects(inout loader, inout ast, def_eff, start, end);
+        }
+        let def_ty = generic_default_type(in ast, gid);
+        if def_ty != ast_none() {
+            ty(inout loader, inout ast, def_ty, start, end);
+        }
     }
 }
 
@@ -699,20 +820,23 @@ fn generics(inout loader: St, in ast: Ast, list: u32) {
 // constant becomes the literal (kind 3). Kept out of `pattern`'s frame.
 fn constant_name(inout loader: St, name: u32, start: u32, end: u32) -> u32 {
     let scope = definition(in loader, start, end);
-    let prefixed = const_of(inout loader, name);
     if scope != none() {
-        let owned = sugar_name(inout loader, scope, prefixed, kind_value());
-        if owned == none() {
-            sugar_name(inout loader, scope, name, kind_value())
-        } else {
+        let owned = sugar_name(inout loader, scope, name, kind_value());
+        if owned != none() {
             owned
+        } else {
+            let prefixed = const_of(inout loader, name);
+            sugar_name(inout loader, scope, prefixed, kind_value())
         }
     } else {
-        match loader.names.get(prefixed) {
+        match loader.names.get(name) {
             Option::Some(binding) => binding.lowered,
-            Option::None => match loader.names.get(name) {
-                Option::Some(binding) => binding.lowered,
-                Option::None => none(),
+            Option::None => {
+                let prefixed = const_of(inout loader, name);
+                match loader.names.get(prefixed) {
+                    Option::Some(binding) => binding.lowered,
+                    Option::None => none(),
+                }
             },
         }
     }
@@ -753,8 +877,8 @@ fn pattern(inout loader: St, inout ast: Ast, pat_id: u32) {
     }
     let mut node = pat_at(in ast, pat_id);
     if revisit(inout loader.seen_pat, pat_id) {
-        node.start = wrapping_sub(node.start, loader.shift);
-        node.end = wrapping_sub(node.end, loader.shift);
+        node.start = node.start -% loader.shift;
+        node.end = node.end -% loader.shift;
     }
     if node.kind == 2 {
         let name = tr(inout loader, in ast, node.a);
@@ -770,12 +894,12 @@ fn pattern(inout loader: St, inout ast: Ast, pat_id: u32) {
             let field_count = list_len(in ast, node.b);
             let mut i: u64 = 0;
             loop {
-                if inc(i) >= wrapping_add(field_count, 1) {
+                if inc(i) >= (field_count +% 1) {
                     break;
                 }
                 let child = list_at(in ast, node.b, inc(i));
                 pattern(inout loader, inout ast, child);
-                i = wrapping_add(i, 2);
+                i = i +% 2;
             }
         }
     }
@@ -793,7 +917,7 @@ fn pattern(inout loader: St, inout ast: Ast, pat_id: u32) {
 fn clause(inout loader: St, inout ast: Ast, clause_id: u32) {
     let node = ast.clauses.get_or(
         idx_from_raw[ClauseNode](clause_id),
-        ClauseNode { name: ast_none(), pats: 0, body: ast_none() }
+        ClauseNode { name: ast_none(), pats: 0, body: ast_none() },
     );
     let mark = loader.values.len();
     for i in 0..list_len(in ast, node.pats) {
@@ -814,12 +938,12 @@ fn param(inout loader: St, inout ast: Ast, param_id: u32) {
             projection_passes: 0,
             ty: ast_none(),
             start: 0,
-            end: 0
-        }
+            end: 0,
+        },
     );
     if revisit(inout loader.seen_param, param_id) {
-        node.start = wrapping_sub(node.start, loader.shift);
-        node.end = wrapping_sub(node.end, loader.shift);
+        node.start = node.start -% loader.shift;
+        node.end = node.end -% loader.shift;
     }
     ty(inout loader, inout ast, node.ty, node.start, node.end);
     let name = tr(inout loader, in ast, node.name);
@@ -834,7 +958,7 @@ fn param(inout loader: St, inout ast: Ast, param_id: u32) {
 fn stmt(inout loader: St, inout ast: Ast, stmt_id: u32) {
     let node = ast.stmts.get_or(
         idx_from_raw[StmtNode](stmt_id),
-        StmtNode { kind: 0, pat: ast_none(), ty: ast_none(), value: ast_none(), mutable: false }
+        StmtNode { kind: 0, pat: ast_none(), ty: ast_none(), value: ast_none(), mutable: false },
     );
     if node.kind == 1 {
         expr(inout loader, inout ast, node.value);
@@ -858,12 +982,12 @@ fn pair_exprs(inout loader: St, inout ast: Ast, list: u32) {
     let len = list_len(in ast, list);
     let mut i: u64 = 0;
     loop {
-        if inc(i) >= wrapping_add(len, 1) {
+        if inc(i) >= (len +% 1) {
             break;
         }
         let expr_id = list_at(in ast, list, inc(i));
         expr(inout loader, inout ast, expr_id);
-        i = wrapping_add(i, 2);
+        i = i +% 2;
     }
 }
 
@@ -891,9 +1015,8 @@ fn name_expr(inout loader: St, inout ast: Ast, node: ExprNode) -> ExprNode {
     if new_name != name {
         result.a = back(inout loader, inout ast, new_name);
     }
-    // An imported constant or a path to one is a call of its function,
-    // as the lowering makes a module's own (empty callee span); an
-    // untyped value enum member is its literal.
+    // An untyped value enum member becomes its literal. Typed constant reads
+    // remain direct `EX_NAME` references with their renamed symbol.
     if written || (const_flags(inout loader, new_name) & CONST_FLAG_FUNCTION) == 0 {
         return result;
     }
@@ -907,24 +1030,6 @@ fn name_expr(inout loader: St, inout ast: Ast, node: ExprNode) -> ExprNode {
         result.a = literal;
         result.b = ast_none();
         result.c = ast_none();
-    } else {
-        let pos = sh(in loader, result.start);
-        let callee = ast.exprs
-            .alloc(ExprNode {
-                kind: 2,
-                start: pos,
-                end: pos,
-                a: result.a,
-                b: ast_none(),
-                c: ast_none(),
-                d: ast_none(),
-                e: ast_none()
-            })
-            .raw();
-        result.kind = 6;
-        result.a = callee;
-        result.b = 0;
-        result.c = 0;
     }
     result
 }
@@ -938,8 +1043,8 @@ fn expr(inout loader: St, inout ast: Ast, expr_id: u32) {
     }
     let mut node = expr_at(in ast, expr_id);
     if revisit(inout loader.seen_expr, expr_id) {
-        node.start = wrapping_sub(node.start, loader.shift);
-        node.end = wrapping_sub(node.end, loader.shift);
+        node.start = node.start -% loader.shift;
+        node.end = node.end -% loader.shift;
     }
     let kind = node.kind;
     if kind == 2 {
@@ -971,7 +1076,7 @@ fn expr(inout loader: St, inout ast: Ast, expr_id: u32) {
             let arg_id = list_at(in ast, node.c, i);
             let arg = ast.args.get_or(
                 idx_from_raw[ArgNode](arg_id),
-                ArgNode { pass: 0, explicit: false, expr: ast_none(), projections: 0 }
+                ArgNode { pass: 0, explicit: false, expr: ast_none(), projections: 0 },
             );
             expr(inout loader, inout ast, arg.expr);
         }
@@ -994,7 +1099,7 @@ fn expr(inout loader: St, inout ast: Ast, expr_id: u32) {
         let arm_words = list_len(in ast, node.b);
         let mut i: u64 = 0;
         loop {
-            if inc(i) >= wrapping_add(arm_words, 1) {
+            if inc(i) >= (arm_words +% 1) {
                 break;
             }
             let mark = loader.values.len();
@@ -1003,7 +1108,7 @@ fn expr(inout loader: St, inout ast: Ast, expr_id: u32) {
             let arm_body = list_at(in ast, node.b, inc(i));
             expr(inout loader, inout ast, arm_body);
             loader.values.truncate(mark);
-            i = wrapping_add(i, 2);
+            i = i +% 2;
         }
     } else if kind == 15 {
         let mark = loader.values.len();
@@ -1064,6 +1169,7 @@ fn function(inout loader: St, inout ast: Ast, fn_id: u32, outer: u32, name: u32)
     let value_mark = loader.values.len();
     generics(inout loader, in ast, outer);
     generics(inout loader, in ast, node.generics);
+    rename_generic_defaults(inout loader, inout ast, node.generics, node.start, node.end);
     for i in 0..list_len(in ast, node.params) {
         let param_id = list_at(in ast, node.params, i);
         param(inout loader, inout ast, param_id);
@@ -1095,11 +1201,11 @@ pub fn trait_ref(inout loader: St, inout ast: Ast, tref_id: u32) {
     }
     let mut node = ast.trait_refs.get_or(
         idx_from_raw[TraitRefNode](tref_id),
-        TraitRefNode { package: ast_none(), name: ast_none(), args: 0, start: 0, end: 0 }
+        TraitRefNode { package: ast_none(), name: ast_none(), args: 0, start: 0, end: 0 },
     );
     if revisit(inout loader.seen_tref, tref_id) {
-        node.start = wrapping_sub(node.start, loader.shift);
-        node.end = wrapping_sub(node.end, loader.shift);
+        node.start = node.start -% loader.shift;
+        node.end = node.end -% loader.shift;
     }
     let name = tr(inout loader, in ast, node.name);
     let synthetic = node.package != ast_none()
@@ -1133,7 +1239,11 @@ pub fn trait_ref(inout loader: St, inout ast: Ast, tref_id: u32) {
 }
 
 // The AST symbol of an item's new name: its bound name, else unchanged.
-fn own_name(inout loader: St, inout ast: Ast, sym: u32) -> u32 {
+fn own_name(
+    inout loader.{ast_to_global, global_to_ast, interner, names}: St,
+    inout ast: Ast,
+    sym: u32,
+) -> u32 {
     let global = tr(inout loader, in ast, sym);
     match loader.names.get(global) {
         Option::Some(binding) => {
@@ -1176,11 +1286,12 @@ pub fn item(inout loader: St, inout ast: Ast, kind: u8, node: u32) {
         adt.name = own_name(inout loader, inout ast, old);
         let mark = loader.types.len();
         generics(inout loader, in ast, adt.generics);
+        rename_generic_defaults(inout loader, inout ast, adt.generics, adt.start, adt.end);
         for i in 0..list_len(in ast, adt.variants) {
             let variant_id = list_at(in ast, adt.variants, i);
             let mut variant = ast.variants.get_or(
                 idx_from_raw[VariantNode](variant_id),
-                VariantNode { name: ast_none(), fields: 0, named: false }
+                VariantNode { name: ast_none(), fields: 0, named: false },
             );
             if !adt.is_enum && variant.name == old && adt.name != old {
                 variant.name = adt.name;
@@ -1190,7 +1301,7 @@ pub fn item(inout loader: St, inout ast: Ast, kind: u8, node: u32) {
                 let field_id = list_at(in ast, variant.fields, j);
                 let field = ast.fields.get_or(
                     idx_from_raw[FieldNode](field_id),
-                    FieldNode { name: ast_none(), ty: ast_none(), modality: 3, temperature: 0 }
+                    FieldNode { name: ast_none(), ty: ast_none(), modality: 3, temperature: 0 },
                 );
                 ty(inout loader, inout ast, field.ty, adt.start, adt.end);
             }
@@ -1208,11 +1319,30 @@ pub fn item(inout loader: St, inout ast: Ast, kind: u8, node: u32) {
         if literal != ast_none() {
             fold_constant_body(inout ast, func.body, func.result, literal);
         }
+    } else if kind == ITEM_CONSTANT {
+        if let Option::Some(found) = ast.constants.try_get(w(node)) {
+            let mut decl = found;
+            let name = own_name(inout loader, inout ast, decl.name);
+            let resolved = tr(inout loader, in ast, name);
+            mark_const_symbol(inout loader, resolved);
+            ty(inout loader, inout ast, decl.ty, decl.start, decl.end);
+            expr(inout loader, inout ast, decl.initializer);
+            let literal = literal_of(in loader, inout ast, resolved);
+            if literal != ast_none() {
+                fold_constant_value(inout ast, decl.initializer, decl.ty, literal);
+                decl.literal = literal;
+            }
+            decl.name = name;
+            decl.start = sh(in loader, decl.start);
+            decl.end = sh(in loader, decl.end);
+            ast.constants.try_set(w(node), decl);
+        }
     } else if kind == 3 {
         let mut decl = effect_decl_at(in ast, node);
         decl.name = own_name(inout loader, inout ast, decl.name);
         let mark = loader.types.len();
         generics(inout loader, in ast, decl.generics);
+        rename_generic_defaults(inout loader, inout ast, decl.generics, decl.start, decl.end);
         fns(inout loader, inout ast, decl.ops, 0);
         loader.types.truncate(mark);
         decl.start = sh(in loader, decl.start);
@@ -1221,7 +1351,7 @@ pub fn item(inout loader: St, inout ast: Ast, kind: u8, node: u32) {
     } else if kind == 4 {
         let impl_node = ast.impls.get_or(
             idx_from_raw[ImplNode](node),
-            ImplNode { ty: ast_none(), generics: 0, methods: 0 }
+            ImplNode { ty: ast_none(), generics: 0, methods: 0 },
         );
         let mark = loader.types.len();
         generics(inout loader, in ast, impl_node.generics);
@@ -1232,6 +1362,7 @@ pub fn item(inout loader: St, inout ast: Ast, kind: u8, node: u32) {
             start = method.start;
             end = method.end;
         }
+        rename_generic_defaults(inout loader, inout ast, impl_node.generics, start, end);
         ty(inout loader, inout ast, impl_node.ty, start, end);
         fns(inout loader, inout ast, impl_node.methods, impl_node.generics);
         loader.types.truncate(mark);
@@ -1245,8 +1376,8 @@ pub fn item(inout loader: St, inout ast: Ast, kind: u8, node: u32) {
                 assoc: 0,
                 methods: 0,
                 start: 0,
-                end: 0
-            }
+                end: 0,
+            },
         );
         trait_node.name = if generator_trait_prelude(in loader, loader.cur_module) {
             let source = tr(inout loader, in ast, trait_node.name);
@@ -1258,6 +1389,13 @@ pub fn item(inout loader: St, inout ast: Ast, kind: u8, node: u32) {
         let mark = loader.types.len();
         loader.types.push(loader.self_ty_sym);
         generics(inout loader, in ast, trait_node.generics);
+        rename_generic_defaults(
+            inout loader,
+            inout ast,
+            trait_node.generics,
+            trait_node.start,
+            trait_node.end,
+        );
         for i in 0..list_len(in ast, trait_node.assoc) {
             let assoc = assoc_decl_at(in ast, list_at(in ast, trait_node.assoc, i));
             let assoc_name = tr(inout loader, in ast, assoc.name);
@@ -1283,13 +1421,14 @@ pub fn item(inout loader: St, inout ast: Ast, kind: u8, node: u32) {
         let mark = loader.types.len();
         loader.types.push(loader.self_ty_sym);
         generics(inout loader, in ast, conf.generics);
+        rename_generic_defaults(inout loader, inout ast, conf.generics, conf.start, conf.end);
         trait_ref(inout loader, inout ast, conf.trait_ref);
         ty(inout loader, inout ast, conf.self_ty, conf.start, conf.end);
         for i in 0..list_len(in ast, conf.wheres) {
             let where_id = list_at(in ast, conf.wheres, i);
             let mut where_node = ast.wheres.get_or(
                 idx_from_raw[WhereNode](where_id),
-                WhereNode { ty: ast_none(), trait_ref: ast_none(), start: 0, end: 0 }
+                WhereNode { ty: ast_none(), trait_ref: ast_none(), start: 0, end: 0 },
             );
             ty(inout loader, inout ast, where_node.ty, conf.start, conf.end);
             trait_ref(inout loader, inout ast, where_node.trait_ref);
@@ -1301,7 +1440,7 @@ pub fn item(inout loader: St, inout ast: Ast, kind: u8, node: u32) {
             let bind_id = list_at(in ast, conf.assoc, i);
             let mut bind = ast.assoc_binds.get_or(
                 idx_from_raw[AssocBindNode](bind_id),
-                AssocBindNode { name: ast_none(), ty: ast_none(), start: 0, end: 0 }
+                AssocBindNode { name: ast_none(), ty: ast_none(), start: 0, end: 0 },
             );
             ty(inout loader, inout ast, bind.ty, conf.start, conf.end);
             bind.start = sh(in loader, bind.start);
@@ -1319,7 +1458,7 @@ pub fn item(inout loader: St, inout ast: Ast, kind: u8, node: u32) {
 pub fn assoc_decl_at(in ast: Ast, id: u32) -> AssocDeclNode {
     ast.assoc_decls.get_or(
         idx_from_raw[AssocDeclNode](id),
-        AssocDeclNode { name: ast_none(), bound: 0, start: 0, end: 0 }
+        AssocDeclNode { name: ast_none(), bound: 0, start: 0, end: 0 },
     )
 }
 
@@ -1336,8 +1475,8 @@ pub fn conf_at(in ast: Ast, id: u32) -> ConfNode {
             assoc: 0,
             methods: 0,
             start: 0,
-            end: 0
-        }
+            end: 0,
+        },
     )
 }
 
@@ -1363,7 +1502,7 @@ pub fn owner(inout loader: St, bound_owner: u32) -> u32 {
     let mut r#out = String::new();
     push_sym(in loader, target, inout r#out);
     r#out.push_str(in "::");
-    let rest = sym_slice(inout loader, bound_owner, wrapping_add(cut, 2), len);
+    let rest = sym_slice(inout loader, bound_owner, cut +% 2, len);
     push_sym(in loader, rest, inout r#out);
     intern_str(inout loader, in r#out)
 }

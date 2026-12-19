@@ -1,29 +1,42 @@
-// @vesper/lsp: the LSP transport of crates/vesper-lsp in Vesper
-// (self-hosting wave SH5 lane 16, #1339).
+// @vesper/lsp: the language server's LSP transport in Vesper
+// (framing, envelopes, limits and the session's parameter checks).
 //
 // - limits.ves: `ProtocolLimits` and `ProtocolErrorKind`.
 // - frame.ves: `read_frame` (bounded headers, the body).
-// - envelope.ves: `parse_envelope` over the serde port's token tape.
+// - envelope.ves: `parse_envelope` over @vesper/serde's token tape.
 // - numbers.ves: serde_json's "number out of range".
 // - encode.ves: `encode_frame` (the output budget and serde_json's writer).
 // - commands.ves: the session's parameter checks (`validate_input`,
 //   `cancel_params`, the `vesper.proofAudit` arguments).
 // - lib.ves: the entries, and `lsp_serve`, the transport half of the stdio
-//   loop of src/lsp.rs (`dispatch`).
+//   loop (`dispatch`).
 use @vesper/lsp-framing::{Le, LimitWord, Perr, Plimits, perr_code, perr_name, read_limits};
-use self::envelope::{Env, Envelope, Id, NO_TOKEN, decoded, new_doc, parse_envelope, raw_span};
-use @vesper/serde::Doc;
-use self::encode::encode_frame;
 use @vesper/lsp-framing::{Body, Cursor, read_frame};
+use @vesper/serde::Doc;
 use self::commands::command_checks;
+use self::encode::encode_frame;
+use self::envelope::{Env, Envelope, Id, NO_TOKEN, decoded, new_doc, parse_envelope, raw_span};
 pub use self::commands::{
-    Gate, Refusal, gate_new, gate_note, gate_request, refusal_code, refusal_message
+    Gate,
+    Refusal,
+    gate_new,
+    gate_note,
+    gate_request,
+    refusal_code,
+    refusal_message,
 };
 pub use self::envelope::{Env, Envelope, Id, NO_TOKEN, decoded, new_doc, parse_envelope};
 pub use self::encode::encode_frame;
 pub use @vesper/lsp-framing::{Body, Cursor, read_frame};
 pub use @vesper/lsp-framing::{
-    Le, LimitWord, Perr, Plimits, default_limits, hard, perr_name, read_limits
+    Le,
+    LimitWord,
+    Perr,
+    Plimits,
+    default_limits,
+    hard,
+    perr_name,
+    read_limits,
 };
 pub use self::numbers::{U64_MAX_LAST_DIGIT, U64_MAX_TENTH, number_out_of_range};
 
@@ -31,13 +44,13 @@ pub use self::numbers::{U64_MAX_LAST_DIGIT, U64_MAX_TENTH, number_out_of_range};
 enum Status: _ {
     Body = 0,
     End = 1,
-    Error = 2
+    Error = 2,
 }
 
 // A task result's first word.
 enum Outcome: _ {
     Ok = 0,
-    Err = 1
+    Err = 1,
 }
 
 // Where the client stream starts in a task input: after the limits.
@@ -47,7 +60,7 @@ const STREAM_AT: u64 = LimitWord::Count * Le::WordBytes;
 copy struct Step {
     status: u64,
     start_or_code: u64,
-    len: u64
+    len: u64,
 }
 
 fn frame_step(in stream: Slice[u8], inout cursor: Cursor, limits: Plimits) -> Step {
@@ -121,8 +134,8 @@ fn put_bytes(inout r#out: ChunkSeq[u64], in bytes: Slice[u8]) {
             Option::Some(v) => widen_u64(v),
             Option::None => 0,
         };
-        packed = packed | wrapping_shl_u64(byte, wrapping_mul(packed_count, 8));
-        packed_count = wrapping_add(packed_count, 1);
+        packed = packed | wrapping_shl_u64(byte, packed_count *% 8);
+        packed_count = packed_count +% 1;
         if packed_count == Le::WordBytes {
             r#out.push(packed);
             packed = 0;
@@ -182,7 +195,7 @@ pub fn lsp_envelope(in input: Str) -> ChunkSeq[u64] {
 fn encode_step(
     in words: Slice[u64],
     in pool: Slice[u8],
-    limits: Plimits
+    limits: Plimits,
 ) -> Result[ChunkSeq[u8], Perr] {
     handle Fail[Perr] in {
         frame_ok(encode_frame(in words, in pool, limits))
@@ -202,11 +215,9 @@ pub fn lsp_encode(in input: Str) -> ChunkSeq[u64] {
     let word_count = @vesper/lsp-framing::le(in bytes, at, 0);
     let mut words: ChunkSeq[u64] = ChunkSeq::with_capacity(word_count);
     for i in 0..word_count {
-        words.push(@vesper/lsp-framing::le(in bytes, at, wrapping_add(i, 1)));
+        words.push(@vesper/lsp-framing::le(in bytes, at, i +% 1));
     }
-    let pool = bytes[
-        wrapping_add(at, wrapping_mul(wrapping_add(word_count, 1), Le::WordBytes))..bytes.len()
-    ];
+    let pool = bytes[(at +% ((word_count +% 1) *% Le::WordBytes))..bytes.len()];
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new();
     match encode_step(in words[0..words.len()], in pool, limits) {
         Result::Ok(frame) => {
@@ -221,7 +232,7 @@ pub fn lsp_encode(in input: Str) -> ChunkSeq[u64] {
     r#out
 }
 
-// What `dispatch` (src/lsp.rs) does with each frame of the client stream,
+// What `dispatch` does with each frame of the client stream,
 // as `lsp_serve` records it.
 enum Serve: _ {
     Reply = 0,
@@ -230,7 +241,7 @@ enum Serve: _ {
     Cancel = 3,
     Response = 4,
     Fatal = 5,
-    Eof = 6
+    Eof = 6,
 }
 
 // A refusal that cannot be encoded ends the server with this plus the
@@ -315,7 +326,7 @@ pub fn lsp_serve(in input: Str) -> ChunkSeq[u64] {
             r#out.push(step.start_or_code);
             return r#out;
         }
-        let body = stream[step.start_or_code..wrapping_add(step.start_or_code, step.len)];
+        let body = stream[step.start_or_code..(step.start_or_code +% step.len)];
         let mut doc = new_doc();
         match envelope_step(inout doc, in body, limits) {
             Result::Err(e) => match refusal(e, limits) {
@@ -325,7 +336,7 @@ pub fn lsp_serve(in input: Str) -> ChunkSeq[u64] {
                 }
                 Result::Err(encode_error) => {
                     r#out.push(Serve::Fatal);
-                    r#out.push(wrapping_add(FATAL_ENCODE_BASE, perr_code(encode_error)));
+                    r#out.push(FATAL_ENCODE_BASE +% perr_code(encode_error));
                     return r#out;
                 }
             },

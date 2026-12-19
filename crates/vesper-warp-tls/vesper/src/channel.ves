@@ -1,40 +1,66 @@
-use self::events::{ConnectionEvent, EventQueue, queue, notify, poll};
 use @vesper/warp-bbr::send_allowed;
+use self::events::{ConnectionEvent, EventQueue, notify, poll, queue};
 // Sans-I/O QUIC v1 Initial and Handshake scheduler. A Channel stays paired
 // with its QuicTls until confirmation, including while 1-RTT is pending.
 // The caller owns UDP and supplies certificates only at the two trust steps.
 use self::{
-    BufferError, HandshakeError, QuicTls, ServerSignature, MAX_RANGES, Phase, crypto_path_ack,
-    crypto_path_discard, crypto_path_offer, crypto_path_receive, crypto_path_retry,
-    crypto_path_select, crypto_path_send, crypto_path_timeout, crypto_path_with_cipher,
-    initial_keys, quic_tls_server_hello, quic_tls_client_finished, receive_space_new,
-    receive_space_with_cipher, receiver_new
+    BufferError,
+    HandshakeError,
+    QuicTls,
+    ServerSignature,
+    MAX_RANGES,
+    Phase,
+    crypto_path_ack,
+    crypto_path_discard,
+    crypto_path_offer,
+    crypto_path_receive,
+    crypto_path_retry,
+    crypto_path_select,
+    crypto_path_send,
+    crypto_path_timeout,
+    crypto_path_with_cipher,
+    initial_keys,
+    quic_tls_server_hello,
+    quic_tls_client_finished,
+    receive_space_new,
+    receive_space_with_cipher,
+    receiver_new,
 };
 pub use self::{
-    channel_accept, channel_accept_mutual, channel_verify_mutual, channel_verify_client,
-    channel_resume, channel_verify_with_store
+    channel_accept,
+    channel_accept_mutual,
+    channel_verify_mutual,
+    channel_verify_client,
+    channel_resume,
+    channel_verify_with_store,
 };
-use self::crypto_path::CryptoPath;
-use self::closing::HandshakeClose;
+use @vesper/crypto::{CryptoError, hash};
+use @vesper/warp::{AckErr, FrameErr, HdrErr, Parsed, PktType, RecvErr, TimeoutOut, header_parse};
+use @vesper/warp-crypto::{Cipher, WcErr, cipher_secret_len};
 use self::ConnectionPhase;
-use self::admission::{Admission, MIN_ORIGINAL_CID};
 use self::address::MAX_CACHED_TOKEN;
+use self::admission::{Admission, MIN_ORIGINAL_CID};
+use self::closing::HandshakeClose;
+use self::crypto_path::CryptoPath;
 use self::flights::complete;
-use self::params::{TransportParameterError, MAX_CID_LEN, MIN_UDP_PAYLOAD, params_check_peer};
+use self::params::{MAX_CID_LEN, MIN_UDP_PAYLOAD, TransportParameterError, params_check_peer};
 use self::receive::{ReceiveError, Receiver};
 use self::recovery::{RecoveryError, recovery_bbr};
-use self::retry::{RetryKey, RetryError, begin, finish, abandon, save, restore};
-use self::wire::{is_retry, retry_message, message_hash, check_second};
-use self::schedule::digest_algorithm;
-use @vesper/crypto::hash;
-use @vesper/warp-crypto::cipher_secret_len;
-use self::resumption::{session_new};
-use self::schedule::{HandshakeKeys, TrafficKeys, discard_traffic};
+use self::resumption::session_new;
+use self::retry::{RetryError, RetryKey, abandon, begin, finish, restore, save};
+use self::schedule::{HandshakeKeys, TrafficKeys, digest_algorithm, discard_traffic};
 use self::space::{ReceiveSpace, SpaceError, stale_packet};
-use self::wire::{Preferences, ServerChain, WireError, choose, proposed_ticket};
-use @vesper/crypto::CryptoError;
-use @vesper/warp::{AckErr, FrameErr, HdrErr, PktType, Parsed, RecvErr, TimeoutOut, header_parse};
-use @vesper/warp-crypto::{Cipher, WcErr};
+use self::wire::{
+    Preferences,
+    ServerChain,
+    WireError,
+    check_second,
+    choose,
+    is_retry,
+    message_hash,
+    proposed_ticket,
+    retry_message,
+};
 
 const NS_PER_MS: u64 = 1000000;
 const AMPLIFICATION: u64 = 3;
@@ -46,7 +72,7 @@ pub copy enum ChannelError {
     ChannelSize,
     ChannelQueue,
     ChannelVersion,
-    SupersededCrypto
+    SupersededCrypto,
 }
 
 pub copy enum Progress {
@@ -58,12 +84,12 @@ pub copy enum Progress {
     RetryRequested,
     RetryReady,
     ChannelFailed,
-    VerifyClient
+    VerifyClient,
 }
 
 struct Inbox {
     numbers: ReceiveSpace,
-    frames: Receiver
+    frames: Receiver,
 }
 
 pub struct Channel {
@@ -94,7 +120,7 @@ pub struct Channel {
     opened: bool,
     installed: bool,
     permit_early: bool,
-    early_active: bool
+    early_active: bool,
 }
 
 pub fn require(valid: bool, problem: ChannelError) eff [Fail[ChannelError]] {
@@ -118,28 +144,28 @@ pub fn channel_listen(cipher: Cipher) -> QuicTls {
         hs: HandshakeKeys {
             client: ChunkSeq::new[u8](),
             server: ChunkSeq::new[u8](),
-            master: ChunkSeq::new[u8]()
+            master: ChunkSeq::new[u8](),
         },
         traffic: TrafficKeys { client: ChunkSeq::new[u8](), server: ChunkSeq::new[u8]() },
-        peer_params: ChunkSeq::new[u8]()
+        peer_params: ChunkSeq::new[u8](),
     }
 }
 
 pub fn offer(
-    inout path: CryptoPath,
+    inout path.{handshake, initial, recovery.r#state.has_handshake_keys}: CryptoPath,
     space: PktType,
-    in bytes: Slice[u8]
+    in bytes: Slice[u8],
 ) eff [Fail[RecoveryError], Fail[ChannelError]] {
     require(
         bytes.len() > 0 && crypto_path_offer(inout path, space, in bytes) == bytes.len(),
-        ChannelError::ChannelQueue
+        ChannelError::ChannelQueue,
     );
 }
 
 fn inbox(space: PktType, server: bool) -> Inbox eff [Fail[SpaceError], Fail[BufferError]] {
     Inbox {
         numbers: receive_space_new(space, 0),
-        frames: receiver_new(space, !server, 0, 0, MAX_RANGES)
+        frames: receiver_new(space, !server, 0, 0, MAX_RANGES),
     }
 }
 
@@ -158,16 +184,17 @@ pub fn channel_new(
     in source: Slice[u8],
     mtu: u64,
     initial_rtt_ns: u64,
-    history: u64
-) -> Channel eff [
-    Ffi[Crypto],
-    Fail[CryptoError],
-    Fail[WcErr],
-    Fail[SpaceError],
-    Fail[BufferError],
-    Fail[RecoveryError],
-    Fail[ChannelError]
-] {
+    history: u64,
+) -> Channel
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[ChannelError]
+    ] {
     channel_init(in tls, in original, in source, mtu, initial_rtt_ns, history, false)
 }
 
@@ -179,16 +206,17 @@ pub fn channel_admitted(
     in source: Slice[u8],
     mtu: u64,
     initial_rtt_ns: u64,
-    history: u64
-) -> Channel eff [
-    Ffi[Crypto],
-    Fail[CryptoError],
-    Fail[WcErr],
-    Fail[SpaceError],
-    Fail[BufferError],
-    Fail[RecoveryError],
-    Fail[ChannelError]
-] {
+    history: u64,
+) -> Channel
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[ChannelError]
+    ] {
     require(tls.server, ChannelError::ChannelPhase);
     let mut c = channel_init(
         in tls,
@@ -197,7 +225,7 @@ pub fn channel_admitted(
         mtu,
         initial_rtt_ns,
         history,
-        a.retried
+        a.retried,
     );
     c.peer = copy_id(in a.peer.as_slice());
     c.validated = a.validated;
@@ -210,19 +238,24 @@ pub fn channel_admitted(
 
 // Permit 0-RTT for this ClientHello only. The caller must take the
 // matching ticket from its cache exclusively, before calling resume.
-pub fn channel_allow_early(inout c: Channel) eff [Fail[ChannelError]] {
+pub fn channel_allow_early(inout c.{permit_early, path.server, progress, retry_offset}: Channel)
+    eff [Fail[ChannelError]] {
     require(
         c.path.server && c.progress == Progress::AcceptClient && c.retry_offset == 0,
-        ChannelError::ChannelPhase
+        ChannelError::ChannelPhase,
     );
     c.permit_early = true;
 }
 
-pub fn channel_bbr(inout c: Channel, max_lead_ns: u64, now_ns: u64) eff [Fail[RecoveryError]] {
+pub fn channel_bbr(inout c.{path.recovery}: Channel, max_lead_ns: u64, now_ns: u64)
+    eff [Fail[RecoveryError]] {
     recovery_bbr(inout c.path.recovery, max_lead_ns, now_ns);
 }
 
-pub fn channel_use_token(inout c: Channel, in token: Slice[u8]) eff [Fail[ChannelError]] {
+pub fn channel_use_token(
+    inout c.{token, opened, path.initial.next_pn, path.server}: Channel,
+    in token: Slice[u8],
+) eff [Fail[ChannelError]] {
     require(!c.path.server && c.path.initial.next_pn == 0 && !c.opened, ChannelError::ChannelPhase);
     require(token.len() > 0 && token.len() <= MAX_CACHED_TOKEN, ChannelError::ChannelSize);
     c.token = copy_id(in token);
@@ -235,26 +268,27 @@ fn channel_init(
     mtu: u64,
     initial_rtt_ns: u64,
     history: u64,
-    retried: bool
-) -> Channel eff [
-    Ffi[Crypto],
-    Fail[CryptoError],
-    Fail[WcErr],
-    Fail[SpaceError],
-    Fail[BufferError],
-    Fail[RecoveryError],
-    Fail[ChannelError]
-] {
+    retried: bool,
+) -> Channel
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[ChannelError]
+    ] {
     require(
         (tls.server && tls.phase == Phase::TlsClosed)
             || (!tls.server && tls.phase == Phase::AwaitServerHello),
-        ChannelError::ChannelPhase
+        ChannelError::ChannelPhase,
     );
     require(
         (retried || original.len() >= MIN_ORIGINAL_CID)
             && original.len() <= MAX_CID_LEN
             && source.len() <= MAX_CID_LEN,
-        ChannelError::ChannelIds
+        ChannelError::ChannelIds,
     );
     let mut path = crypto_path_with_cipher(mtu, initial_rtt_ns, history, tls.server, tls.cipher);
     if !tls.server {
@@ -288,11 +322,21 @@ fn channel_init(
         opened: false,
         installed: false,
         permit_early: false,
-        early_active: false
+        early_active: false,
     }
 }
 
-fn install(inout c: Channel, in tls: QuicTls) eff [Fail[SpaceError], Fail[ChannelError]] {
+fn install(
+    inout c.{
+        handshake.numbers,
+        installed,
+        path.handshake.cipher,
+        path.handshake.next_pn,
+        path.handshake.retired,
+        path.handshake.sealer
+    }: Channel,
+    in tls: QuicTls,
+) eff [Fail[SpaceError], Fail[ChannelError]] {
     require(crypto_path_select(inout c.path, tls.cipher), ChannelError::ChannelPhase);
     c.handshake.numbers = receive_space_with_cipher(PktType::Handshake, 0, tls.cipher);
     c.installed = true;
@@ -307,7 +351,7 @@ pub fn server_parameters(in c: Channel, in local: Slice[u8]) eff [Fail[Transport
             in c.source.as_slice(),
             in c.path.original_dcid.as_slice(),
             true,
-            in c.original.as_slice()
+            in c.original.as_slice(),
         );
     } else {
         params_check_peer(
@@ -316,7 +360,7 @@ pub fn server_parameters(in c: Channel, in local: Slice[u8]) eff [Fail[Transport
             in c.source.as_slice(),
             in c.original.as_slice(),
             false,
-            in "".as_bytes()
+            in "".as_bytes(),
         );
     }
 }
@@ -325,12 +369,13 @@ pub copy enum KeyGroup {
     X25519,
     Secp256r1,
     Secp384r1,
-    X25519Mlkem768
+    X25519Mlkem768,
 }
 
 // Optional single-group policy. By default choose a usable first
 // share and request another only when none of those are supported.
-pub fn channel_group(inout c: Channel, group: KeyGroup) eff [Fail[ChannelError]] {
+pub fn channel_group(inout c.{requested, opened, path.server}: Channel, group: KeyGroup)
+    eff [Fail[ChannelError]] {
     require(c.path.server && !c.opened, ChannelError::ChannelPhase);
     c.requested = match group {
         KeyGroup::X25519 => self::wire::X25519,
@@ -341,9 +386,19 @@ pub fn channel_group(inout c: Channel, group: KeyGroup) eff [Fail[ChannelError]]
 }
 
 pub fn request_share(
-    inout c: Channel,
+    inout c.{
+        path.handshake,
+        path.initial,
+        path.recovery.r#state.has_handshake_keys,
+        progress,
+        requested,
+        retry_cipher,
+        retry_offset,
+        retry_prefix,
+        initial.frames.crypto
+    }: Channel,
     cipher: Cipher,
-    group: u64
+    group: u64,
 ) eff [Ffi[Crypto], Fail[CryptoError], Fail[WireError], Fail[RecoveryError], Fail[ChannelError]] {
     require(c.retry_offset == 0, ChannelError::ChannelPhase);
     let msg = retry_message(cipher, group);
@@ -360,10 +415,17 @@ pub fn request_share(
 }
 
 pub fn queue_server(
-    inout c: Channel,
+    inout c.{
+        handshake.numbers,
+        installed,
+        path.handshake,
+        path.initial,
+        path.recovery.r#state.has_handshake_keys,
+        progress
+    }: Channel,
     in tls: QuicTls,
     in initial: ChunkSeq[u8],
-    in flight: ChunkSeq[u8]
+    in flight: ChunkSeq[u8],
 ) eff [Fail[RecoveryError], Fail[SpaceError], Fail[ChannelError]] {
     install(inout c, in tls);
     offer(inout c.path, PktType::Initial, in initial.as_slice());
@@ -378,25 +440,26 @@ pub fn channel_negotiate(
     in local: Slice[u8],
     in chain: ServerChain,
     signature: ServerSignature,
-    in key: Slice[u8]
-) eff [
-    Ffi[Crypto],
-    Fail[CryptoError],
-    Fail[WireError],
-    Fail[TransportParameterError],
-    Fail[HandshakeError],
-    Fail[RecoveryError],
-    Fail[SpaceError],
-    Fail[ChannelError]
-] {
+    in key: Slice[u8],
+)
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WireError],
+        Fail[TransportParameterError],
+        Fail[HandshakeError],
+        Fail[RecoveryError],
+        Fail[SpaceError],
+        Fail[ChannelError]
+    ] {
     let wire_problem = handle Fail[WireError] in {
         require(
             c.progress == Progress::AcceptClient && tls.server && tls.phase == Phase::TlsClosed,
-            ChannelError::ChannelPhase
+            ChannelError::ChannelPhase,
         );
         let (cipher, alpn) = choose(
             in prefs,
-            in c.initial.frames.crypto[c.retry_offset..c.initial.frames.crypto.len()]
+            in c.initial.frames.crypto[c.retry_offset..c.initial.frames.crypto.len()],
         );
         tls.cipher = cipher;
         channel_accept(
@@ -406,7 +469,7 @@ pub fn channel_negotiate(
             in local,
             in chain,
             signature,
-            in key
+            in key,
         );
         Option::None[WireError]()
     } with {
@@ -421,26 +484,23 @@ pub fn channel_identity(in c: Channel) -> ChunkSeq[u8] eff [Fail[WireError], Fai
     proposed_ticket(in c.initial.frames.crypto[c.retry_offset..c.initial.frames.crypto.len()])
 }
 
-pub fn channel_verify(
-    inout c: Channel,
-    inout tls: QuicTls,
-    in root: Slice[u8],
-    now_secs: u64
-) eff [
-    Ffi[Crypto],
-    Fail[CryptoError],
-    Fail[WireError],
-    Fail[TransportParameterError],
-    Fail[HandshakeError],
-    Fail[RecoveryError],
-    Fail[ChannelError]
-] {
+pub fn channel_verify(inout c: Channel, inout tls: QuicTls, in root: Slice[u8], now_secs: u64)
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WireError],
+        Fail[TransportParameterError],
+        Fail[HandshakeError],
+        Fail[RecoveryError],
+        Fail[ChannelError]
+    ] {
     require(c.progress == Progress::VerifyServer && !tls.server, ChannelError::ChannelPhase);
     let trust = self::authenticate::single_root(in root);
     channel_verify_with_store(inout c, inout tls, in trust, now_secs);
 }
 
-fn discard_initial(inout c: Channel, now_ns: u64) eff [Ffi[Crypto], Fail[RecoveryError]] {
+fn discard_initial(inout c.{path, secrets}: Channel, now_ns: u64)
+    eff [Ffi[Crypto], Fail[RecoveryError]] {
     if !c.path.initial.retired {
         let _ = crypto_path_discard(inout c.path, PktType::Initial, now_ns);
         discard_traffic(inout c.secrets);
@@ -448,7 +508,17 @@ fn discard_initial(inout c: Channel, now_ns: u64) eff [Ffi[Crypto], Fail[Recover
 }
 
 // After scheduled attachment the endpoint owns the event queue.
-pub fn channel_event(inout c: Channel) -> Option[ConnectionEvent] {
+pub fn channel_event(
+    inout c.{
+        events.closed,
+        events.count,
+        events.entries,
+        events.head,
+        attached,
+        failure.phase,
+        progress
+    }: Channel
+) -> Option[ConnectionEvent] {
     if c.attached {
         return Option::None;
     }
@@ -458,15 +528,15 @@ pub fn channel_event(inout c: Channel) -> Option[ConnectionEvent] {
 }
 
 pub fn channel_confirm(
-    inout c: Channel,
+    inout c.{events, path, progress, secrets, attached}: Channel,
     in tls: QuicTls,
-    now_ns: u64
+    now_ns: u64,
 ) eff [Ffi[Crypto], Fail[RecoveryError], Fail[ChannelError]] {
     require(
         c.progress != Progress::ChannelFailed
             && tls.phase == Phase::Confirmed
             && tls.server == c.path.server,
-        ChannelError::ChannelPhase
+        ChannelError::ChannelPhase,
     );
     discard_initial(inout c, now_ns);
     if !c.path.handshake.retired {
@@ -481,7 +551,7 @@ pub fn channel_confirm(
     c.progress = Progress::ChannelDone;
 }
 
-pub fn channel_dispose(inout c: Channel) eff [Ffi[Crypto]] {
+pub fn channel_dispose(inout c.{held_kem, progress, secrets}: Channel) eff [Ffi[Crypto]] {
     discard_traffic(inout c.secrets);
     self::resumption::erase(inout c.held_kem);
     c.progress = Progress::ChannelDone;
@@ -490,31 +560,53 @@ pub fn channel_dispose(inout c: Channel) eff [Ffi[Crypto]] {
 // Authenticate a long-header packet before using its peer ID, ACKs or
 // amplification credit. The application retains a coalesced short packet.
 fn packet(
-    inout c: Channel,
+    inout c.{
+        attached,
+        credit,
+        events,
+        failure,
+        handshake.frames,
+        handshake.numbers,
+        initial.frames,
+        initial.numbers,
+        installed,
+        opened,
+        path,
+        peer,
+        progress,
+        secrets,
+        validated,
+        admitted,
+        original,
+        requested,
+        retry_offset,
+        source
+    }: Channel,
     inout tls: QuicTls,
     initial: bool,
     in destination: Slice[u8],
     in peer: Slice[u8],
     inout bytes: Slice[u8],
-    now_ns: u64
-) eff [
-    Ffi[Crypto],
-    Fail[CryptoError],
-    Fail[WcErr],
-    Fail[SpaceError],
-    Fail[ReceiveError],
-    Fail[FrameErr],
-    Fail[RecvErr],
-    Fail[BufferError],
-    Fail[RecoveryError],
-    Fail[WireError],
-    Fail[HandshakeError],
-    Fail[ChannelError]
-] {
+    now_ns: u64,
+)
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[ChannelError]
+    ] {
     require(
         destination.eq(in c.source.as_slice())
             || (initial && tls.server && destination.eq(in c.original.as_slice())),
-        ChannelError::ChannelIds
+        ChannelError::ChannelIds,
     );
     require((!c.opened && !c.admitted) || peer.eq(in c.peer.as_slice()), ChannelError::ChannelIds);
     if c.admitted && !c.opened {
@@ -537,7 +629,7 @@ fn packet(
                 in c.secrets.client.as_slice(),
                 inout bytes,
                 in destination,
-                now_ns
+                now_ns,
             );
         } else {
             let _ = crypto_path_receive(
@@ -547,7 +639,7 @@ fn packet(
                 in c.secrets.server.as_slice(),
                 inout bytes,
                 in destination,
-                now_ns
+                now_ns,
             );
         }
         if !c.opened {
@@ -586,7 +678,7 @@ fn packet(
                 check_second(
                     in c.initial.frames.crypto[0..start],
                     in c.initial.frames.crypto[start..end],
-                    c.requested
+                    c.requested,
                 );
             }
             c.progress = Progress::AcceptClient;
@@ -612,7 +704,7 @@ fn packet(
                 in tls.hs.client.as_slice(),
                 inout bytes,
                 in destination,
-                now_ns
+                now_ns,
             );
         } else {
             let _ = crypto_path_receive(
@@ -622,7 +714,7 @@ fn packet(
                 in tls.hs.server.as_slice(),
                 inout bytes,
                 in destination,
-                now_ns
+                now_ns,
             );
         }
         if tls.server {
@@ -650,7 +742,7 @@ fn packet(
             !tls.server,
             false,
             tls.session.resumed,
-            tls.session.client_auth
+            tls.session.client_auth,
         ) {
             return;
         }
@@ -667,7 +759,8 @@ fn packet(
 
 // RFC 9001 §4.1.3 permits repeats in a superseded CRYPTO stream.
 // Fresh bytes, including beyond a gap, are a transport protocol error.
-fn late_crypto(inout c: Channel, now_ns: u64) eff [Fail[ChannelError]] {
+fn late_crypto(inout c.{failure, opened, path.recovery.rtt, progress}: Channel, now_ns: u64)
+    eff [Fail[ChannelError]] {
     let _ = self::closing::channel_close(inout c, self::closing::PROTOCOL_VIOLATION, now_ns);
     Fail::raise(ChannelError::SupersededCrypto);
 }
@@ -685,21 +778,22 @@ fn checked(
     in destination: Slice[u8],
     in peer: Slice[u8],
     inout bytes: Slice[u8],
-    now_ns: u64
-) eff [
-    Ffi[Crypto],
-    Fail[CryptoError],
-    Fail[WcErr],
-    Fail[SpaceError],
-    Fail[ReceiveError],
-    Fail[FrameErr],
-    Fail[RecvErr],
-    Fail[BufferError],
-    Fail[RecoveryError],
-    Fail[WireError],
-    Fail[HandshakeError],
-    Fail[ChannelError]
-] {
+    now_ns: u64,
+)
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[ChannelError]
+    ] {
     // A duplicate long packet may precede new packets in this
     // datagram. Skip only its own bytes and keep processing.
     let issue = handle Fail[SpaceError] in {
@@ -738,10 +832,15 @@ copy struct Deferred {
     start: u64,
     end: u64,
     scid_start: u64,
-    scid_end: u64
+    scid_end: u64,
 }
 
-fn hold(inout c: Channel, in bytes: Slice[u8], scid_start: u64, scid_len: u64) {
+fn hold(
+    inout c.{deferred, pending, path.recovery.cc.max_datagram}: Channel,
+    in bytes: Slice[u8],
+    scid_start: u64,
+    scid_len: u64,
+) {
     if c.deferred.len() >= MAX_DEFERRED || bytes.len() > c.path.recovery.cc.max_datagram {
         return;
     }
@@ -761,28 +860,25 @@ fn hold(inout c: Channel, in bytes: Slice[u8], scid_start: u64, scid_len: u64) {
         start,
         end: c.pending.len(),
         scid_start: start +% scid_start,
-        scid_end: start +% scid_start +% scid_len
+        scid_end: start +% scid_start +% scid_len,
     });
 }
 
-fn replay(
-    inout c: Channel,
-    inout tls: QuicTls,
-    now_ns: u64
-) eff [
-    Ffi[Crypto],
-    Fail[CryptoError],
-    Fail[WcErr],
-    Fail[SpaceError],
-    Fail[ReceiveError],
-    Fail[FrameErr],
-    Fail[RecvErr],
-    Fail[BufferError],
-    Fail[RecoveryError],
-    Fail[WireError],
-    Fail[HandshakeError],
-    Fail[ChannelError]
-] {
+fn replay(inout c: Channel, inout tls: QuicTls, now_ns: u64)
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[ChannelError]
+    ] {
     if !c.installed || c.pending.try_get(0) == Option::None {
         return;
     }
@@ -808,7 +904,7 @@ fn replay(
                 in local.as_slice(),
                 in peer.as_slice(),
                 inout bytes[span.start..span.end],
-                now_ns
+                now_ns,
             );
             Option::None[WcErr]()
         } with {
@@ -833,27 +929,28 @@ pub fn channel_receive(
     inout c: Channel,
     inout tls: QuicTls,
     inout datagram: Slice[u8],
-    now_ns: u64
-) -> u64 eff [
-    Ffi[Crypto],
-    Fail[CryptoError],
-    Fail[WcErr],
-    Fail[SpaceError],
-    Fail[ReceiveError],
-    Fail[FrameErr],
-    Fail[RecvErr],
-    Fail[BufferError],
-    Fail[RecoveryError],
-    Fail[WireError],
-    Fail[HandshakeError],
-    Fail[HdrErr],
-    Fail[ChannelError]
-] {
+    now_ns: u64,
+) -> u64
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[HdrErr],
+        Fail[ChannelError]
+    ] {
     require(
         c.path.server == tls.server
             && c.progress != Progress::RetryRequested
             && c.progress != Progress::RetryReady,
-        ChannelError::ChannelPhase
+        ChannelError::ChannelPhase,
     );
     if c.progress == Progress::ChannelFailed && self::closing::expired(inout c.failure, now_ns) {
         return datagram.len();
@@ -925,7 +1022,7 @@ pub fn channel_receive(
         require(initial || h.packet_type == PktType::Handshake, ChannelError::ChannelPhase);
         require(
             !initial || !tls.server || datagram.len() >= MIN_UDP_PAYLOAD,
-            ChannelError::ChannelSize
+            ChannelError::ChannelSize,
         );
         let d = at +% h.dcid.start;
         let s = at +% h.scid.start;
@@ -946,7 +1043,7 @@ pub fn channel_receive(
                 in destination.as_slice(),
                 in peer.as_slice(),
                 inout datagram[at..end],
-                now_ns
+                now_ns,
             );
             if initial {
                 replay(inout c, inout tls, now_ns);
@@ -975,19 +1072,14 @@ fn queue_retry(inout path: CryptoPath, in bytes: Slice[u8]) -> bool {
 // Native Vesper applications can keep the returned linear key across
 // polls. If the operation is cancelled, consume it with retry::abandon.
 pub fn channel_begin_retry(
-    inout c: Channel,
+    inout c.{path, progress, retry_offset, initial.frames.crypto, sent_ns}: Channel,
     inout tls: QuicTls,
-    now_ns: u64
-) -> RetryKey eff [
-    Ffi[Crypto],
-    Fail[CryptoError],
-    Fail[WireError],
-    Fail[RetryError],
-    Fail[ChannelError]
-] {
+    now_ns: u64,
+) -> RetryKey
+    eff [Ffi[Crypto], Fail[CryptoError], Fail[WireError], Fail[RetryError], Fail[ChannelError]] {
     require(
         c.progress == Progress::RetryRequested && now_ns >= c.sent_ns && c.sent_ns != NEVER,
-        ChannelError::ChannelPhase
+        ChannelError::ChannelPhase,
     );
     let elapsed_ms = (now_ns -% c.sent_ns) / NS_PER_MS;
     let mut second = ChunkSeq::new[u8]();
@@ -1005,21 +1097,22 @@ pub fn channel_finish_retry(
     inout c: Channel,
     inout tls: QuicTls,
     sink pending: RetryKey,
-    now_ns: u64
-) eff [
-    Fail[WcErr],
-    Fail[ReceiveError],
-    Fail[FrameErr],
-    Fail[RecvErr],
-    Fail[BufferError],
-    Fail[RecoveryError],
-    Ffi[Crypto],
-    Fail[CryptoError],
-    Fail[WireError],
-    Fail[HandshakeError],
-    Fail[SpaceError],
-    Fail[ChannelError]
-] {
+    now_ns: u64,
+)
+    eff [
+        Fail[WcErr],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[SpaceError],
+        Fail[ChannelError]
+    ] {
     if c.progress != Progress::RetryReady {
         abandon(sink pending);
         return Fail::raise(ChannelError::ChannelPhase);
@@ -1038,23 +1131,24 @@ pub fn channel_receive_client(
     inout tls: QuicTls,
     in slot: EcdhSlot,
     inout datagram: Slice[u8],
-    now_ns: u64
-) -> u64 eff [
-    Ffi[Crypto],
-    Fail[CryptoError],
-    Fail[WcErr],
-    Fail[SpaceError],
-    Fail[ReceiveError],
-    Fail[FrameErr],
-    Fail[RecvErr],
-    Fail[BufferError],
-    Fail[RecoveryError],
-    Fail[WireError],
-    Fail[HandshakeError],
-    Fail[HdrErr],
-    Fail[RetryError],
-    Fail[ChannelError]
-] {
+    now_ns: u64,
+) -> u64
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[HdrErr],
+        Fail[RetryError],
+        Fail[ChannelError]
+    ] {
     require(!tls.server, ChannelError::ChannelPhase);
     let mut at: u64 = 0;
     while at < datagram.len() {
@@ -1082,16 +1176,17 @@ fn transmit_level(
     in source: Slice[u8],
     in token: Slice[u8],
     now_ns: u64,
-    inout dst: Slice[u8]
-) -> u64 eff [
-    Ffi[Crypto],
-    Fail[CryptoError],
-    Fail[WcErr],
-    Fail[FrameErr],
-    Fail[HdrErr],
-    Fail[AckErr],
-    Fail[RecoveryError]
-] {
+    inout dst: Slice[u8],
+) -> u64
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[FrameErr],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[RecoveryError]
+    ] {
     let space = numbers.space;
     let data = crypto_path_send(
         inout path,
@@ -1101,7 +1196,7 @@ fn transmit_level(
         in source,
         in token,
         now_ns,
-        inout dst
+        inout dst,
     );
     if data > 0 {
         return data;
@@ -1114,24 +1209,35 @@ fn transmit_level(
         in source,
         in token,
         now_ns,
-        inout dst
+        inout dst,
     )
 }
 
 fn transmit(
-    inout c: Channel,
+    inout c.{
+        handshake.numbers,
+        initial.numbers,
+        path,
+        installed,
+        peer,
+        secrets.client,
+        secrets.server,
+        source,
+        token
+    }: Channel,
     in tls: QuicTls,
     now_ns: u64,
-    inout dst: Slice[u8]
-) -> u64 eff [
-    Ffi[Crypto],
-    Fail[CryptoError],
-    Fail[WcErr],
-    Fail[FrameErr],
-    Fail[HdrErr],
-    Fail[AckErr],
-    Fail[RecoveryError]
-] {
+    inout dst: Slice[u8],
+) -> u64
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[FrameErr],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[RecoveryError]
+    ] {
     if !c.path.initial.retired {
         let n = if tls.server {
             transmit_level(
@@ -1142,7 +1248,7 @@ fn transmit(
                 in c.source.as_slice(),
                 in c.token.as_slice(),
                 now_ns,
-                inout dst
+                inout dst,
             )
         } else {
             transmit_level(
@@ -1153,7 +1259,7 @@ fn transmit(
                 in c.source.as_slice(),
                 in c.token.as_slice(),
                 now_ns,
-                inout dst
+                inout dst,
             )
         };
         if n > 0 {
@@ -1172,7 +1278,7 @@ fn transmit(
             in c.source.as_slice(),
             in "".as_bytes(),
             now_ns,
-            inout dst
+            inout dst,
         )
     } else {
         transmit_level(
@@ -1183,7 +1289,7 @@ fn transmit(
             in c.source.as_slice(),
             in "".as_bytes(),
             now_ns,
-            inout dst
+            inout dst,
         )
     }
 }
@@ -1213,21 +1319,22 @@ const APPLICATION_ERROR: u64 = 0x0c;
 // whether the peer received Finished. Send a Handshake transport close
 // followed by the 1-RTT close in the same datagram (RFC 9000 §10.2.3).
 pub fn channel_close_prefix(
-    inout c: Channel,
+    inout c.{path, secrets, attached, peer, progress, source}: Channel,
     in tls: QuicTls,
     application: bool,
     code: u64,
     frame_type: u64,
     now_ns: u64,
-    inout dst: Slice[u8]
-) -> u64 eff [
-    Ffi[Crypto],
-    Fail[CryptoError],
-    Fail[WcErr],
-    Fail[FrameErr],
-    Fail[RecoveryError],
-    Fail[HdrErr]
-] {
+    inout dst: Slice[u8],
+) -> u64
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[FrameErr],
+        Fail[RecoveryError],
+        Fail[HdrErr]
+    ] {
     if !c.attached
         || c.progress != Progress::AttachApplication
         || tls.server
@@ -1249,33 +1356,53 @@ pub fn channel_close_prefix(
         reason,
         frame_type,
         0,
-        inout dst
+        inout dst,
     );
     discard_initial(inout c, now_ns);
     n
 }
 
 pub fn channel_send(
-    inout c: Channel,
+    inout c.{
+        credit,
+        failure.code,
+        failure.expires_ns,
+        failure.frame_type,
+        failure.pending,
+        failure.phase,
+        failure.repeat_ns,
+        handshake.numbers,
+        initial.numbers,
+        installed,
+        path,
+        peer,
+        secrets,
+        sent_ns,
+        source,
+        token,
+        progress,
+        validated
+    }: Channel,
     in tls: QuicTls,
     now_ns: u64,
-    inout dst: Slice[u8]
-) -> u64 eff [
-    Ffi[Crypto],
-    Fail[CryptoError],
-    Fail[WcErr],
-    Fail[FrameErr],
-    Fail[HdrErr],
-    Fail[AckErr],
-    Fail[RecoveryError],
-    Fail[ChannelError]
-] {
+    inout dst: Slice[u8],
+) -> u64
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[FrameErr],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[RecoveryError],
+        Fail[ChannelError]
+    ] {
     if c.progress == Progress::ChannelDone {
         return 0;
     }
     require(
         c.path.server == tls.server && tls.phase != Phase::Confirmed,
-        ChannelError::ChannelPhase
+        ChannelError::ChannelPhase,
     );
     if !c.validated && c.credit < c.path.recovery.cc.max_datagram {
         return 0;
@@ -1322,7 +1449,18 @@ pub fn channel_deadline(in c: Channel) -> u64 {
     next
 }
 
-pub fn channel_timeout(inout c: Channel, now_ns: u64) -> TimeoutOut eff [Fail[RecoveryError]] {
+pub fn channel_timeout(
+    inout c.{
+        failure.expires_ns,
+        failure.pending,
+        failure.phase,
+        path.handshake,
+        path.initial,
+        path.recovery,
+        progress
+    }: Channel,
+    now_ns: u64,
+) -> TimeoutOut eff [Fail[RecoveryError]] {
     if c.progress == Progress::ChannelFailed {
         let _ = self::closing::expired(inout c.failure, now_ns);
         return TimeoutOut { kind: 0, space: 0, lost: 0, packets: 0, anti_deadlock: false };

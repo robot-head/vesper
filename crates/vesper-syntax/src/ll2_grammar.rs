@@ -13,7 +13,7 @@ pub const LOOKAHEAD_K: usize = 2;
 pub const EOF_TERMINAL: &str = "$";
 
 /// Start nonterminal of the Vesper surface grammar.
-pub const START_SYMBOL: &str = "Module";
+pub const START_SYMBOL: &str = "ScriptFile";
 
 /// A grammar symbol: either a terminal token class/literal or a nonterminal.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -543,10 +543,26 @@ fn p(lhs: &'static str, rhs: Vec<Symbol>) -> Production {
 /// 7. `HeaderExpr` excludes struct literals (`Path { ... }`) in `if`/`while`/`match`/`for` headers.
 /// 8. `LetInitExpr` excludes bare `if` without `else` before `let ... else { ... }` to prevent dangling-else.
 /// 9. `MatchArmList` and `OpClauseList` require `,` between arms/clauses (optional trailing `,` before `}`).
-/// 10. `PatAtom` left-factors range patterns (`..=`) and LL(2)-disambiguates `PatternSugar`.
+/// 10. `PatAtom` left-factors range patterns (`..=` and `..`) and LL(2)-disambiguates `PatternSugar`.
+/// 11. `@0` is modeled as a single quantitative-zero presence terminal (matched as `@` + `0` in the parsers), disjoint from `@Attr` and `@index`.
 pub fn normative_ll2_grammar() -> Grammar {
     let productions = vec![
         // ==================== 1. MODULES & TOP-LEVEL DECLARATIONS ==============
+        p(
+            "ScriptFile",
+            vec![
+                n("Utf8BomOpt"),
+                n("ShebangLineOpt"),
+                n("InnerDocLines"),
+                n("Module"),
+            ],
+        ),
+        p("Utf8BomOpt", vec![t("UTF8BOM")]),
+        p("Utf8BomOpt", vec![]),
+        p("ShebangLineOpt", vec![t("ShebangLine")]),
+        p("ShebangLineOpt", vec![]),
+        p("InnerDocLines", vec![t("InnerDocLine"), n("InnerDocLines")]),
+        p("InnerDocLines", vec![]),
         p("Module", vec![n("ModuleItem"), n("Module")]),
         p("Module", vec![]),
         p("ModuleItem", vec![n("TestBlock")]),
@@ -598,7 +614,7 @@ pub fn normative_ll2_grammar() -> Grammar {
         // Items (left-factored for LL(2))
         p("Item", vec![n("PubItem")]),
         p("Item", vec![n("ItemSugar")]),
-        p("PubItem", vec![t("ghost"), n("GhostItem")]),
+        p("PubItem", vec![n("GhostMod"), n("GhostItem")]),
         p("PubItem", vec![n("StorageSpec"), n("StorageItem")]),
         p("PubItem", vec![t("open"), n("OpenEnumItem")]),
         p(
@@ -614,6 +630,7 @@ pub fn normative_ll2_grammar() -> Grammar {
         ),
         p("GhostItem", vec![t("struct"), n("StructTail")]),
         p("GhostItem", vec![t("enum"), n("EnumTail")]),
+        p("GhostItem", vec![t("fn"), n("FnTail")]),
         p("GhostItem", vec![t("measure"), n("MeasureTail")]),
         p("GhostModedItem", vec![t("struct"), n("StructTail")]),
         p("GhostModedItem", vec![t("enum"), n("EnumTail")]),
@@ -673,6 +690,10 @@ pub fn normative_ll2_grammar() -> Grammar {
             vec![t("+"), n("ModeAxis"), n("ModeSpecTail")],
         ),
         p("ModeSpecTail", vec![]),
+        p("ModeSpecOpt", vec![n("ModeSpec")]),
+        p("ModeSpecOpt", vec![]),
+        p("GhostMod", vec![t("ghost")]),
+        p("GhostMod", vec![t("@0")]),
         p("TypeParamsOpt", vec![t("["), n("TypeParamList"), t("]")]),
         p("TypeParamsOpt", vec![]),
         p(
@@ -689,7 +710,10 @@ pub fn normative_ll2_grammar() -> Grammar {
             vec![n("TypeParam"), n("TypeParamListTail")],
         ),
         p("TypeParamListAfterComma", vec![]),
-        p("TypeParam", vec![t("UpperIdent"), n("ParamBoundsOpt")]),
+        p(
+            "TypeParam",
+            vec![t("UpperIdent"), n("ParamBoundsOpt"), n("TypeDefaultOpt")],
+        ),
         p(
             "TypeParam",
             vec![t("LowerIdent"), t(":"), n("LowerTypeParamKind")],
@@ -698,14 +722,18 @@ pub fn normative_ll2_grammar() -> Grammar {
             "TypeParam",
             vec![t("@"), t("LowerIdent"), t(":"), n("PrimType")],
         ),
+        p("TypeDefaultOpt", vec![t("="), n("Type")]),
+        p("TypeDefaultOpt", vec![]),
         p("LowerTypeParamKind", vec![t("eff"), n("EffDefaultOpt")]),
         p("LowerTypeParamKind", vec![t("clock")]),
         p(
             "LowerTypeParamKind",
             vec![t("pred"), t("("), n("TypeList"), t(")")],
         ),
-        p("EffDefaultOpt", vec![t("="), n("EffClause")]),
+        p("EffDefaultOpt", vec![t("="), n("EffDefaultValue")]),
         p("EffDefaultOpt", vec![]),
+        p("EffDefaultValue", vec![t("["), n("EffRowOpt"), t("]")]),
+        p("EffDefaultValue", vec![n("EffClause")]),
         p("ParamBoundsOpt", vec![t(":"), n("ParamBounds")]),
         p("ParamBoundsOpt", vec![]),
         p("ParamBounds", vec![n("ParamBound"), n("ParamBoundsTail")]),
@@ -714,9 +742,9 @@ pub fn normative_ll2_grammar() -> Grammar {
             vec![t("+"), n("ParamBound"), n("ParamBoundsTail")],
         ),
         p("ParamBoundsTail", vec![]),
-        p("ParamBound", vec![t("mod"), n("UsageMode")]),
-        p("ParamBound", vec![n("UsageMode")]),
-        p("ParamBound", vec![n("Path")]),
+        p("ParamBound", vec![t("mod"), n("ModeAxis")]),
+        p("ParamBound", vec![n("ModeAxis")]),
+        p("ParamBound", vec![n("Path"), n("TypeArgsOpt")]),
         // ==================== 3. ADTS, QUOTIENTS, EFFECTS & TRAITS =============
         p(
             "StructTail",
@@ -746,14 +774,14 @@ pub fn normative_ll2_grammar() -> Grammar {
         ),
         p("VisOpt", vec![t("pub")]),
         p("VisOpt", vec![]),
-        p("GhostOpt", vec![t("ghost")]),
+        p("GhostOpt", vec![n("GhostMod")]),
         p("GhostOpt", vec![]),
         p("TempTierOpt", vec![t("hot")]),
         p("TempTierOpt", vec![t("cold")]),
         p("TempTierOpt", vec![]),
         p("UsageModeOpt", vec![n("UsageMode")]),
         p("UsageModeOpt", vec![]),
-        p("AtAtModeOpt", vec![t("@@"), n("UsageMode")]),
+        p("AtAtModeOpt", vec![t("@@"), n("ModeSpec")]),
         p("AtAtModeOpt", vec![]),
         p(
             "EnumTail",
@@ -885,7 +913,21 @@ pub fn normative_ll2_grammar() -> Grammar {
             "TraitItem",
             vec![t("type"), t("UpperIdent"), n("ParamBoundsOpt"), t(";")],
         ),
-        p("TraitItem", vec![n("EffectOp")]),
+        p(
+            "TraitItem",
+            vec![
+                t("fn"),
+                t("LowerIdent"),
+                n("TypeParamsOpt"),
+                t("("),
+                n("ParamListOpt"),
+                t(")"),
+                n("RetTypeOpt"),
+                n("EffClauseOpt"),
+                n("WhereClauseOpt"),
+                t(";"),
+            ],
+        ),
         // Impl: `impl [TypeParams] NonBracketType` vs `impl NonBracketType` (array/assoc impls use type params or parens)
         p(
             "ImplTail",
@@ -907,6 +949,10 @@ pub fn normative_ll2_grammar() -> Grammar {
         p("ImplItemList", vec![n("ImplItem"), n("ImplItemList")]),
         p("ImplItemList", vec![]),
         p("ImplItem", vec![n("VisOpt"), n("ImplItemAfterVis")]),
+        p(
+            "ImplItemAfterVis",
+            vec![t("type"), t("UpperIdent"), t("="), n("Type"), t(";")],
+        ),
         p("ImplItemAfterVis", vec![t("fn"), n("FnTail")]),
         p("ImplItemAfterVis", vec![t("gen"), t("fn"), n("GenFnTail")]),
         p(
@@ -924,6 +970,7 @@ pub fn normative_ll2_grammar() -> Grammar {
                 n("TypeParamsOpt"),
                 t(":"),
                 n("Path"),
+                n("TypeArgsOpt"),
                 t("for"),
                 n("Type"),
                 n("WhereClauseOpt"),
@@ -932,10 +979,7 @@ pub fn normative_ll2_grammar() -> Grammar {
                 t("}"),
             ],
         ),
-        p(
-            "ModelFnList",
-            vec![n("VisOpt"), t("fn"), n("FnTail"), n("ModelFnList")],
-        ),
+        p("ModelFnList", vec![n("ImplItem"), n("ModelFnList")]),
         p("ModelFnList", vec![]),
         p(
             "MeasureTail",
@@ -1172,7 +1216,7 @@ pub fn normative_ll2_grammar() -> Grammar {
                 t("}"),
             ],
         ),
-        p("DynType", vec![t("dyn"), n("Path")]),
+        p("DynType", vec![t("dyn"), n("Path"), n("TypeArgsOpt")]),
         p("FnType", vec![n("UsageMode"), t("fn"), n("FnTypeTail")]),
         p("FnType", vec![t("fn"), n("FnTypeTail")]),
         p(
@@ -1201,7 +1245,7 @@ pub fn normative_ll2_grammar() -> Grammar {
                 n("RetGhostTypeOpt"),
             ],
         ),
-        p("FnAtModeOpt", vec![t("@"), n("UsageModeOpt")]),
+        p("FnAtModeOpt", vec![t("@"), n("ModeSpecOpt")]),
         p("FnAtModeOpt", vec![]),
         p(
             "ParamTypeListOpt",
@@ -1260,8 +1304,19 @@ pub fn normative_ll2_grammar() -> Grammar {
         p("TypeArgListAfterComma", vec![]),
         p("TypeArg", vec![t("eff"), n("EffTypeArg")]),
         p("TypeArg", vec![t("@"), n("IndexArg")]),
-        p("TypeArg", vec![n("Type")]),
-        p("TypeArg", vec![n("LabeledRowArg")]),
+        p("TypeArg", vec![t("LowerIdent"), n("LowerTypeArgTail")]),
+        p("TypeArg", vec![t("UpperIdent"), t("="), n("Type")]),
+        p("TypeArg", vec![n("Type"), n("TypeArgPipeOpt")]),
+        p(
+            "LowerTypeArgTail",
+            vec![t(":"), n("Path"), n("TypeArgsOpt"), n("EffRowVarTail")],
+        ),
+        p("LowerTypeArgTail", vec![n("EffRowVarTail")]),
+        p(
+            "TypeArgPipeOpt",
+            vec![t("|"), t("LowerIdent"), n("EffRowVarTail")],
+        ),
+        p("TypeArgPipeOpt", vec![]),
         p(
             "LabeledRowArg",
             vec![
@@ -1301,12 +1356,25 @@ pub fn normative_ll2_grammar() -> Grammar {
         p("EffClause", vec![t("eff"), t("["), n("EffRowOpt"), t("]")]),
         p("EffRowOpt", vec![n("EffRow")]),
         p("EffRowOpt", vec![]),
-        // LL(2): `LowerIdent ':'` -> labeled EffInst; `LowerIdent` alone -> row var
+        // LL(2): `LowerIdent ':'` -> labeled EffInst; `LowerIdent` with `|` / `]` -> row var union
         p("EffRow", vec![n("EffInst"), n("EffRowTail")]),
-        p("EffRow", vec![t("LowerIdent")]),
-        p("EffRowTail", vec![t(","), n("EffInst"), n("EffRowTail")]),
-        p("EffRowTail", vec![t("|"), t("LowerIdent")]),
+        p("EffRow", vec![t("LowerIdent"), n("EffRowVarTail")]),
+        p("EffRowTail", vec![t(","), n("EffRowAfterComma")]),
+        p(
+            "EffRowTail",
+            vec![t("|"), t("LowerIdent"), n("EffRowVarTail")],
+        ),
         p("EffRowTail", vec![]),
+        p("EffRowAfterComma", vec![n("EffInst"), n("EffRowTail")]),
+        p(
+            "EffRowAfterComma",
+            vec![t("LowerIdent"), n("EffRowVarTail")],
+        ),
+        p(
+            "EffRowVarTail",
+            vec![t("|"), t("LowerIdent"), n("EffRowVarTail")],
+        ),
+        p("EffRowVarTail", vec![]),
         p(
             "EffInst",
             vec![
@@ -1597,7 +1665,7 @@ pub fn normative_ll2_grammar() -> Grammar {
         p("ClosureParamsTail", vec![]),
         p("ClosureParam", vec![t("cap"), t("LowerIdent")]),
         p("ClosureParam", vec![n("Param")]),
-        p("GhostExpr", vec![t("ghost"), n("PrimaryExpr")]),
+        p("GhostExpr", vec![n("GhostMod"), n("PrimaryExpr")]),
         p(
             "RegionExpr",
             vec![t("region"), t("LowerIdent"), n("RegionCapOpt"), n("Block")],
@@ -1781,8 +1849,12 @@ pub fn normative_ll2_grammar() -> Grammar {
         p("ArgListOpt", vec![]),
         p("ArgListTail", vec![t(","), n("ArgListOpt")]),
         p("ArgListTail", vec![]),
-        // `ghost` in an argument is parsed via `GhostExpr` inside `Expr` (or `ghost PassMode Expr`).
+        // `ghost`/`@0` in an argument is parsed via `GhostExpr` inside `Expr` (or `GhostMod PassMode Expr`).
         p("Arg", vec![n("PassMode"), n("Expr"), n("ArgPlaceOpt")]),
+        p(
+            "Arg",
+            vec![n("GhostMod"), n("PassMode"), n("Expr"), n("ArgPlaceOpt")],
+        ),
         p("Arg", vec![n("Expr"), n("ArgPlaceOpt")]),
         p(
             "ArgPlaceOpt",
@@ -1909,10 +1981,12 @@ pub fn normative_ll2_grammar() -> Grammar {
         p("LowerPatTail", vec![]),
         p("PathPatTail", vec![t("("), n("PatListOpt"), t(")")]),
         p("PathPatTail", vec![t("{"), n("FieldPatListOpt"), t("}")]),
-        p("PathPatTail", vec![t("..="), n("RangeBound")]),
+        p("PathPatTail", vec![n("RangePatOp"), n("RangeBound")]),
         p("PathPatTail", vec![]),
-        p("RangePatTailOpt", vec![t("..="), n("RangeBound")]),
+        p("RangePatTailOpt", vec![n("RangePatOp"), n("RangeBound")]),
         p("RangePatTailOpt", vec![]),
+        p("RangePatOp", vec![t("..=")]),
+        p("RangePatOp", vec![t("..")]),
         p("RangeBound", vec![t("-"), t("IntLit")]),
         p("RangeBound", vec![t("IntLit")]),
         p("RangeBound", vec![t("CharacterLit")]),
@@ -2054,8 +2128,10 @@ mod tests {
         let grammar = normative_ll2_grammar();
         let table = grammar.checked_predictions().unwrap();
         let tokens = ["test", "{", "test", "{", "}", "}"];
-        // Module, ModuleItem, TestBlock, then the nested module and three empty Modules.
-        let expected = vec![0, 0, 0, 0, 0, 0, 1, 1, 1];
+        // ScriptFile, then its three empty optional parts (BOM, shebang, inner
+        // docs), then Module, ModuleItem, TestBlock, the nested module and
+        // three empty Modules.
+        let expected = vec![0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1];
         let budget = tokens.len() + expected.len();
         assert_eq!(table.parse_trace(&tokens, budget), Ok(expected));
         assert_eq!(table.parse_trace(&[], 0), Err(TraceError::Exhausted));
@@ -2091,7 +2167,7 @@ mod tests {
         const REJECTED: &str = "rejected";
         const SEPARATOR: &str = "\t";
         const NESTED: &[&str] = &["test", "{", "test", "{", "}", "}"];
-        const TRACE_BUDGET: usize = 16;
+        const TRACE_BUDGET: usize = 24;
 
         let grammar = normative_ll2_grammar();
         let table = grammar.checked_predictions().unwrap();

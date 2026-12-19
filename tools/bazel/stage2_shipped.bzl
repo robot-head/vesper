@@ -3,7 +3,8 @@
 Builds packages/vesper-cli into a native executable the way `vesper build`
 does, with no Rust compiler in the loop:
 
-1. `vesper-port-build --stage2-exe` copies the package's declared sources
+1. `vesper-stage2-driver --stage2-exe` (packages/vesper-stage2-driver, built by
+   the pinned bootstrap vesper, //:stage2_driver) copies the package's declared sources
    (all of them, including package C sources, headers and objects) into
    the action's sandbox as regular files, for the WASI preopen.
 2. The Stage 2 exe builder (//:exe_builder, @vesper/exe-builder) writes the
@@ -21,10 +22,9 @@ integration test uses the same shipping driver.
 load("//tools/bazel:stage2_port_builder.bzl", "STAGE2_ENV")
 load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
 
-# The compiler-sized shipping runs in #2931 hit the local guard at up to
-# 14.4 GiB resident. Reserve 15 GiB for local scheduling, above the cloud
-# action budget so this action runs by itself there.
-STAGE2_SHIPPED_MEMORY_MB = 15360
+# The object phase exceeded 19 GiB of guest memory on the compiler (#8144).
+# Include room for the host and linker when scheduling other local actions.
+STAGE2_SHIPPED_MEMORY_MB = 24576
 STAGE2_SHIPPED_CPUS = 1
 
 def _stage2_shipped_resources(_os_name, _input_count):
@@ -82,7 +82,7 @@ stage2_shipped = rule(
             doc = "//:exe_builder, the executable builder component.",
         ),
         "_port_tool": attr.label(
-            default = "//crates/vesper-port-harness:bin/vesper-port-build",
+            default = "//:stage2_driver",
             executable = True,
             cfg = "exec",
         ),

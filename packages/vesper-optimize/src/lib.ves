@@ -1,33 +1,55 @@
-// @vesper/optimize: the AST arithmetic optimizer of src/optimize.rs in
-// Vesper (self-hosting wave SH3, lane 10, #1249). Rust stays the default
-// optimizer; this is a non-default port with a differential
-// (tests/self_host_optimize.rs).
+// @vesper/optimize: the AST arithmetic optimizer. Every rewrite carries a
+// certificate that the bounded checker (witness.ves) verifies before the
+// rewrite is kept; the entries below answer the differential's cases as
+// text.
 //
-// - budget.ves: `WitnessBudget` and the Rust vector capacities it charges.
+// - budget.ves: `WitnessBudget` and the vector capacities it charges.
 // - input.ves: the decoded expressions (an `@vesper/ast` `Ast`), the
 //   expression types and a certificate.
-// - witness.ves: the certificate checker and the candidate builder of
-//   src/optimize/witness.rs.
+// - witness.ves: the certificate checker and the candidate builder.
+//   (`verify_with_budget`).
 //
-// - search.ves: the proof producer of src/optimize/certificate.rs
+// - search.ves: the proof producer
 //   (`propose_rewrite`) on `@vesper/egraph`.
 
-use @vesper/ast::{Ast, ArgNode, ExprNode, expr_at, list_at, list_len, lit_at, none};
-use @vesper/egraph::{math_rules};
-use @vesper-std/arena::{idx_from_raw};
-use @vesper-std/intern::{symbol_from_id};
+use @vesper-std/arena::idx_from_raw;
+use @vesper-std/intern::symbol_from_id;
+use @vesper/ast::{ArgNode, Ast, ExprNode, expr_at, list_at, list_len, lit_at, none};
+use @vesper/ast::words::{WordReader, put_ast_words, read_ast_words};
+use @vesper/egraph::math_rules;
+use self::ast_pass::{InferredType, optimize_module};
 use self::budget::{Budget, valid_limits};
 use self::input::{
-    Cert, Reader, Tree, TypeRow, cert_new, mapped, read_cert, read_exprs, read_names,
-    read_names_text, read_types, tree_new
+    CHECKED_ROW_WORDS,
+    Cert,
+    ProofRow,
+    ROW_END,
+    ROW_PAYLOAD,
+    Reader,
+    TermRow,
+    Tree,
+    TypeRow,
+    cert_new,
+    mapped,
+    read_cert,
+    read_exprs,
+    read_names,
+    read_names_text,
+    read_types,
+    tree_new,
 };
 use self::search::{Builder, Proposal, builder_new, proposal_new, propose};
-use self::ast_pass::{InferredType, optimize_module};
-use self::tail_arena::{specialize_tail_arenas};
-use @vesper/ast::words::{WordReader, put_ast_words, read_ast_words};
-use self::input::{CHECKED_ROW_WORDS, ROW_END, ROW_PAYLOAD, ProofRow, TermRow};
+use self::tail_arena::specialize_tail_arenas;
 use self::witness::{
-    Bound, Ops, bind_source, bound_new, build_candidate, ops_new, rust_sizes, scratch_new, verify
+    Bound,
+    Ops,
+    bind_source,
+    bound_new,
+    build_candidate,
+    ops_new,
+    rust_sizes,
+    scratch_new,
+    verify,
 };
 
 fn put(inout output: ChunkSeq[u8], in text: Str) {
@@ -37,19 +59,19 @@ fn put(inout output: ChunkSeq[u8], in text: Str) {
 fn put_u128(inout output: ChunkSeq[u8], value: u128) {
     // The last digit is `value - q * 10`: one division, as a repeat of
     // `value / 10` by `value % 10` is a pass the Vesper planner does not
-    // carry yet (#5009).
+    // carry yet.
     let q = value / 10;
     if value >= 10 {
         put_u128(inout output, q);
     }
-    output.push(wrapping_u8(wrapping_add(wrapping_sub(value, wrapping_mul(q, 10)), 48)));
+    output.push(wrapping_u8((value -% (q *% 10)) +% 48));
 }
 
 fn put_u64(inout output: ChunkSeq[u8], value: u64) {
     if value >= 10 {
         put_u64(inout output, value / 10);
     }
-    output.push(wrapping_u8(wrapping_add(value % 10, 48)));
+    output.push(wrapping_u8((value % 10) +% 48));
 }
 
 fn put_sym(inout output: ChunkSeq[u8], in tree: Tree, sym: u32) {
@@ -73,8 +95,8 @@ fn put_span(inout output: ChunkSeq[u8], start: u32, end: u32) {
     put_u64(inout output, widen_u64(end));
 }
 
-// The candidate dump the differential compares (the Rust side writes the
-// same text from a Rust `Expr`).
+// The candidate dump the differential compares (one canonical text per
+// expression).
 pub fn dump_expr(inout output: ChunkSeq[u8], in tree: Tree, expr: u32) {
     let node = expr_at(in tree.ast, expr);
     if node.kind == 1 {
@@ -90,7 +112,7 @@ pub fn dump_expr(inout output: ChunkSeq[u8], in tree: Tree, expr: u32) {
             } else {
                 put_u128(
                     inout output,
-                    wrapping_shl_u128(widen_u128(lit.hi), 64) | widen_u128(lit.bits)
+                    wrapping_shl_u128(widen_u128(lit.hi), 64) | widen_u128(lit.bits),
                 );
             }
         }
@@ -118,7 +140,7 @@ pub fn dump_expr(inout output: ChunkSeq[u8], in tree: Tree, expr: u32) {
         for i in 0..list_len(in tree.ast, node.c) {
             let arg = tree.ast.args.get_or(
                 idx_from_raw[ArgNode](list_at(in tree.ast, node.c, i)),
-                ArgNode { pass: 255, explicit: false, expr: none(), projections: 0 }
+                ArgNode { pass: 255, explicit: false, expr: none(), projections: 0 },
             );
             output.push(32);
             put_u64(inout output, widen_u64(arg.pass));
@@ -138,7 +160,7 @@ pub fn dump_expr(inout output: ChunkSeq[u8], in tree: Tree, expr: u32) {
 
 pub fn pack_text(in text: ChunkSeq[u8]) -> ChunkSeq[u64] {
     let n = text.len();
-    let mut r#out = ChunkSeq::with_capacity[u64](wrapping_add(n >> 3, 2));
+    let mut r#out = ChunkSeq::with_capacity[u64]((n >> 3) +% 2);
     r#out.push(n);
     let mut word: u64 = 0;
     let mut byte_count: u32 = 0;
@@ -147,8 +169,8 @@ pub fn pack_text(in text: ChunkSeq[u8]) -> ChunkSeq[u64] {
             Option::Some(v) => widen_u64(v),
             Option::None => 0,
         };
-        word = word | wrapping_shl_u64(byte, wrapping_mul(byte_count, 8));
-        byte_count = wrapping_add(byte_count, 1);
+        word = word | wrapping_shl_u64(byte, byte_count *% 8);
+        byte_count = byte_count +% 1;
         if byte_count == 8 {
             r#out.push(word);
             word = 0;
@@ -174,7 +196,7 @@ fn read_budget(inout reader: Reader, in bytes: Slice[u8]) -> Budget {
         max_work: reader.word(in bytes),
         work: reader.word(in bytes),
         metadata: reader.word(in bytes),
-        names: reader.word(in bytes)
+        names: reader.word(in bytes),
     }
 }
 
@@ -192,7 +214,7 @@ pub fn optimize_module_bytes(in bytes: Slice[u8]) -> ChunkSeq[u64] {
     for i in 0..inferred_count {
         let start = reader.word32(in bytes);
         let end = reader.word32(in bytes);
-        inferred.push(InferredType { start: start, end: end, ty: reader.word32(in bytes) });
+        inferred.push(InferredType { start, end, ty: reader.word32(in bytes) });
     }
     let expression_count = reader.word(in bytes);
     let mut primary = ChunkSeq::with_capacity[u64](expression_count);
@@ -209,7 +231,7 @@ pub fn optimize_module_bytes(in bytes: Slice[u8]) -> ChunkSeq[u64] {
         sink inferred,
         sink primary,
         sink args,
-        limits
+        limits,
     );
     let mut r#out = ChunkSeq::new[u64]();
     r#out.push(if changed { 1 } else { 0 });
@@ -237,7 +259,7 @@ pub fn optimize_verify(in input: Str) -> ChunkSeq[u64] {
 }
 
 // `optimize_verify` over a split input: the words with the names' lengths
-// only, and the names' text (`read_names_text`). The hybrid module's entry.
+// only, and the names' text (`read_names_text`).
 pub fn optimize_verify_split(in input: Slice[u8], in names: Str) -> ChunkSeq[u64] {
     run_cases(in input, in names, true, true)
 }
@@ -258,7 +280,7 @@ fn names_of(
     in text: Str,
     split: bool,
     inout text_offset: u64,
-    inout tree: Tree
+    inout tree.{ast.names, symbols}: Tree,
 ) {
     if split {
         read_names_text(inout reader, in bytes, in text, inout text_offset, inout tree);
@@ -295,14 +317,14 @@ fn run_cases(in bytes: Slice[u8], in text: Str, split: bool, check: bool) -> Chu
             budget.names = 0;
         } else if code == 0 {
             code = verify(
-                inout tree,
+                in tree,
                 in ops,
                 in types,
                 source,
                 candidate,
                 in cert,
                 inout budget,
-                inout scratch
+                inout scratch,
             );
         }
         put(inout output, "R ");
@@ -326,7 +348,7 @@ fn run_cases(in bytes: Slice[u8], in text: Str, split: bool, check: bool) -> Chu
                 in types,
                 source,
                 inout build_budget,
-                inout bound
+                inout bound,
             );
             let mut built = none();
             if code == 0 {
@@ -337,7 +359,7 @@ fn run_cases(in bytes: Slice[u8], in text: Str, split: bool, check: bool) -> Chu
                     in cert.terms,
                     cert.output,
                     inout build_budget,
-                    inout built
+                    inout built,
                 );
             }
             put(inout output, "B ");
@@ -352,7 +374,7 @@ fn run_cases(in bytes: Slice[u8], in text: Str, split: bool, check: bool) -> Chu
     pack_text(in output)
 }
 
-// The Rust `size_of` values the checker charges with (the input is unused).
+// The `size_of` values the checker charges with (the input is unused).
 pub fn optimize_sizes(in input: Str) -> ChunkSeq[u64] {
     rust_sizes()
 }
@@ -400,7 +422,7 @@ fn put_proof(inout output: ChunkSeq[u8], step: ProofRow) {
     put_u64(inout output, widen_u64(step.len));
     output.push(58);
     if step.has_guard {
-        put_u64(inout output, wrapping_add(widen_u64(step.guard), 1));
+        put_u64(inout output, widen_u64(step.guard) +% 1);
     } else {
         output.push(48);
     }
@@ -429,8 +451,8 @@ pub fn optimize_propose_split(in input: Slice[u8], in names: Str) -> ChunkSeq[u6
 }
 
 // The same cases for the speed test: `optimize_propose_quiet` proposes but
-// writes only `P` per case (Rust's side builds the proposal and prints
-// nothing), and `optimize_propose_decode` only decodes (its cost is
+// writes only `P` per case (the proposal is built, nothing else
+// printed), and `optimize_propose_decode` only decodes (its cost is
 // subtracted).
 pub fn optimize_propose_quiet(in input: Str) -> ChunkSeq[u64] {
     let bytes = input.as_bytes();
@@ -474,7 +496,7 @@ fn propose_cases(in bytes: Slice[u8], in text: Str, split: bool, mode: u8) -> Ch
             source,
             inout budget,
             inout builder,
-            inout proposal
+            inout proposal,
         );
         if mode == 1 {
             put(inout output, "P\n");
@@ -544,7 +566,7 @@ const DEFAULT_MAX_VARIABLES: u64 = 128;
 const DEFAULT_MAX_NAME_BYTES: u64 = 16384;
 const DEFAULT_MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_MAX_WORK: u64 = 2000000;
-// The smallest non-zero capacity Rust's `Vec` grows to for an element of
+// The smallest non-zero capacity the budget's vector model grows to for an element of
 // more than one byte, and its growth factor.
 const MIN_PUSHED_CAPACITY: u64 = 4;
 const CAPACITY_GROWTH: u64 = 2;
@@ -565,7 +587,7 @@ pub fn default_budget() -> Budget {
         max_work: DEFAULT_MAX_WORK,
         work: 0,
         metadata: 0,
-        names: 0
+        names: 0,
     }
 }
 
@@ -576,27 +598,27 @@ fn pushed_capacity(n: u64) -> u64 {
     }
     let mut cap = MIN_PUSHED_CAPACITY;
     while cap < n {
-        cap = wrapping_mul(cap, CAPACITY_GROWTH);
+        cap = cap *% CAPACITY_GROWTH;
     }
     cap
 }
 
 fn name_len(in ast: Ast, sym: u32) -> u64 {
     let (start, end) = ast.names.span(symbol_from_id(sym));
-    wrapping_sub(end, start)
+    (end -% start)
 }
 
 // `optimize::optimize` of a checked module from its parse: `ast`, the
 // checked expression types as (start, end, code) rows sorted by span
 // (`TypeRow` codes), and the inferred `let` types as (start, end, AST type)
 // rows sorted by span. The source's string and vector capacities are those
-// the Rust parser leaves (a name's text, an operator's text, pushed vectors),
+// the parser leaves (a name's text, an operator's text, pushed vectors),
 // which only the witness budget's metadata charge reads. The answer is the
 // module and whether it changed.
 pub fn optimize_checked(
     sink ast: Ast,
     in codes: ChunkSeq[u64],
-    in inferred: ChunkSeq[u64]
+    in inferred: ChunkSeq[u64],
 ) -> (Ast, bool) {
     let mut ast = ast;
     let (specialized, types) = specialize_tail_arenas(inout ast, in codes);
@@ -624,11 +646,11 @@ pub fn optimize_checked(
     }
     let mut known: ChunkSeq[InferredType] = ChunkSeq::new[InferredType]();
     for i in 0..(inferred.len() / CHECKED_ROW_WORDS) {
-        let at = wrapping_mul(i, CHECKED_ROW_WORDS);
+        let at = i *% CHECKED_ROW_WORDS;
         known.push(InferredType {
             start: wrapping_u32(inferred.try_get(at).unwrap_or(0)),
-            end: wrapping_u32(inferred.try_get(wrapping_add(at, ROW_END)).unwrap_or(0)),
-            ty: wrapping_u32(inferred.try_get(wrapping_add(at, ROW_PAYLOAD)).unwrap_or(0))
+            end: wrapping_u32(inferred.try_get(at +% ROW_END).unwrap_or(0)),
+            ty: wrapping_u32(inferred.try_get(at +% ROW_PAYLOAD).unwrap_or(0)),
         });
     }
     let (ast, changed, proposed, checked) = optimize_module(
@@ -637,7 +659,7 @@ pub fn optimize_checked(
         sink known,
         sink primary,
         sink args,
-        default_budget()
+        default_budget(),
     );
     (ast, changed || specialized)
 }

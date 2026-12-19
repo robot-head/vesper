@@ -20,39 +20,66 @@
 //
 // Functions that might use a caller-provided Box slot still decline.
 
+use @vesper/check-collect::boxes::needs_box;
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::types::{TyKind, Types, display, substitute, substitute_row, vars_new};
 use @vesper/check-data::util::{
-    add, inc, inc32, n32, put_text_words, stage2_heap_mark, u32_at, u64_at, u8_at, w
+    add,
+    inc,
+    inc32,
+    n32,
+    put_text_words,
+    stage2_heap_mark,
+    u32_at,
+    u64_at,
+    u8_at,
+    w,
 };
 use @vesper/check-data::world::{
-    Adt, Field, Generic, Variant, World, bounds_new, mode_of, set_by_symbol
+    Adt,
+    Field,
+    Generic,
+    Variant,
+    World,
+    bounds_new,
+    mode_of,
+    set_by_symbol,
 };
-use @vesper/check-collect::boxes::{needs_box};
 use @vesper/check-layout::{L_ENUM, L_PRODUCT, L_SCALAR, Layouts, layout_of, layouts_new};
 use @vesper/check-names-packages::{
-    AssembledModule, assembly_diagnostics_text, assembly_has_diagnostics, assembly_has_sugar_policy,
-    assembly_parse_errors, assembly_public_names, module_body_is_literal
+    AssembledModule,
+    assembly_diagnostics_text,
+    assembly_has_diagnostics,
+    assembly_has_sugar_policy,
+    assembly_parse_errors,
+    assembly_public_names,
+    module_body_is_literal,
 };
 use @vesper/codegen-export::{export_plan_bytes, render_export_files};
+use @vesper/codegen-export::directives::directives_text;
 use @vesper/codegen-export::handoff::{binding_input_of_plan, refusal_text};
-use @vesper/codegen-export::directives::{directives_text};
-use @vesper/stage2::collect::{CollectedProgram, FnInfo, ParamInfo, collect_program};
-use @vesper/vsys::{parse_and_encode};
-use @vesper/vsys::lexer::{VsysError};
 use @vesper/stage2::{
-    ForeignSource, assemble_library_front, assemble_tensor_library_front, discover_graph_compact,
-    foreign_source, library_declarations_shared, load_library_export_graph,
-    sugar_policy_exports_valid
+    ForeignSource,
+    assemble_library_front,
+    assemble_tensor_library_front,
+    discover_graph_compact,
+    foreign_source,
+    library_declarations_shared,
+    load_library_export_graph,
+    sugar_policy_exports_valid,
 };
+use @vesper/stage2::collect::{CollectedProgram, ConstInfo, FnInfo, ParamInfo, collect_program};
+use @vesper/vsys::parse_and_encode;
+use @vesper/vsys::lexer::VsysError;
 pub use @vesper/stage2::{LibraryFront, Lowered, optimize_library_front, stage2_lower_library_front};
-use @vesper/stage2::loader::{NativePackage, discovered_native_packages, discovered_vsys_paths};
-use @vesper/stage2::ffi::{foreign_read, jit_imports};
 use @vesper-std/fs::{IoError, is_file_path, read_path};
+use @vesper/stage2::ffi::{foreign_read, jit_imports};
+use @vesper/stage2::loader::{NativePackage, discovered_native_packages, discovered_vsys_paths};
 
 pub use @vesper/stage2::loader::{PackageGraph, discover_package_graph};
 
 const NONE32: u32 = 4294967295;
+const PLAN_CONSTANTS_TAG: u64 = 18446744073709551613;
 const NO_ADT: u32 = 4294967295;
 
 // Why the input was not built (`PlanInput.declined`).
@@ -191,6 +218,7 @@ const TARGET_TOKEN: Str = "@TARGET@";
 const ABI_TOKEN: Str = "@ABI@";
 const OS_TOKEN: Str = "@OS@";
 const ARCH_TOKEN: Str = "@ARCH@";
+const WASI_COMPONENT: Str = "wasm32-wasip2";
 const LINUX_X86_64: Str = "x86_64-unknown-linux-gnu";
 const LINUX_AARCH64: Str = "aarch64-unknown-linux-gnu";
 const MACOS_AARCH64: Str = "aarch64-apple-darwin";
@@ -254,12 +282,12 @@ pub struct ExportReuse {
 
 pub fn export_reuse(enabled: bool) -> ExportReuse {
     ExportReuse {
-        enabled: enabled,
+        enabled,
         retained: false,
         scratch: 0,
         front: Option::None,
         instances: ChunkSeq::new[u8](),
-        tensor_source: ChunkSeq::new[u8]()
+        tensor_source: ChunkSeq::new[u8](),
     }
 }
 
@@ -268,6 +296,7 @@ struct ExportDeclarations {
     types: Types,
     world: World,
     fns: ChunkSeq[FnInfo],
+    constants: ChunkSeq[ConstInfo],
     params: ChunkSeq[ParamInfo],
     fn_generics: ChunkSeq[Generic],
 }
@@ -278,14 +307,17 @@ fn export_declarations(sink cp: CollectedProgram) -> ExportDeclarations {
         types: cp.types,
         world: cp.world,
         fns: cp.fns,
+        constants: cp.constants,
         params: cp.params,
-        fn_generics: cp.fn_generics
+        fn_generics: cp.fn_generics,
     }
 }
 
 fn copy_export_declarations(in cp: CollectedProgram) -> ExportDeclarations {
     let mut fns = ChunkSeq::new[FnInfo]();
     fns.extend(in cp.fns.as_slice());
+    let mut constants = ChunkSeq::new[ConstInfo]();
+    constants.extend(in cp.constants.as_slice());
     let mut params = ChunkSeq::new[ParamInfo]();
     params.extend(in cp.params.as_slice());
     let mut fn_generics = ChunkSeq::new[Generic]();
@@ -294,9 +326,10 @@ fn copy_export_declarations(in cp: CollectedProgram) -> ExportDeclarations {
         names: cp.names.deep_clone_in_heap(),
         types: cp.types.deep_clone_in_heap(),
         world: cp.world.deep_clone_in_heap(),
-        fns: fns,
-        params: params,
-        fn_generics: fn_generics
+        fns,
+        constants,
+        params,
+        fn_generics,
     }
 }
 
@@ -305,7 +338,7 @@ fn declined(why: u8) -> PlanInput {
         declined: why,
         wrappers: ChunkSeq::new[u8](),
         bytes: ChunkSeq::new[u8](),
-        discovery: Option::None
+        discovery: Option::None,
     }
 }
 
@@ -343,7 +376,7 @@ impl Enc {
         if key < self.ids.len() {
             let seen = u32_at(in self.ids, key);
             if seen != 0 {
-                return wrapping_sub(w(seen), 1);
+                return w(seen) -% 1;
             }
         }
         loop {
@@ -436,7 +469,7 @@ impl Enc {
         let mode = if class == C_OTHER {
             0
         } else {
-            widen_u64(mode_of(inout self.types, in self.names, in self.world, t, in bounds_new()))
+            widen_u64(mode_of(in self.types, in self.names, in self.world, t, in bounds_new()))
         };
         row.push(mode);
         row.push(ids.len());
@@ -518,6 +551,22 @@ impl Enc {
 
 // Whether name `a` sorts before name `b` (byte order, as Rust's
 // `BTreeMap<String, _>`).
+const COLON_BYTE: u8 = b':';
+
+fn has_path_separator(in names: Names, sym: u32) -> bool {
+    let n = names.size(sym);
+    if n < 2 {
+        return false;
+    }
+    let last = n -% 1;
+    for i in 0..last {
+        if names.byte(sym, i) == COLON_BYTE && names.byte(sym, i +% 1) == COLON_BYTE {
+            return true;
+        }
+    }
+    false
+}
+
 fn name_before(in names: Names, a: u32, b: u32) -> bool {
     let la = names.size(a);
     let lb = names.size(b);
@@ -538,10 +587,7 @@ fn starts_with_at(in s: ChunkSeq[u8], at: u64, in p: Str) -> bool {
         return false;
     }
     for i in 0..pb.len() {
-        let c = match pb.try_get(i) {
-            Option::Some(c) => c,
-            Option::None => 0,
-        };
+        let c = pb.try_get(i).unwrap_or(0);
         if u8_at(in s, add(at, i)) != c {
             return false;
         }
@@ -654,7 +700,7 @@ fn vsys_section(in dump: ChunkSeq[u8], a: u64, e: u64) -> Option[(Inline, u64)] 
         if c < DIGIT_ZERO || c > DIGIT_NINE {
             return Option::None;
         }
-        len = add(wrapping_mul(len, DECIMAL), widen_u64(wrapping_sub(c, DIGIT_ZERO)));
+        len = add(len *% DECIMAL, widen_u64(c -% DIGIT_ZERO));
     }
     let body_start = inc(e);
     let body_end = add(body_start, len);
@@ -665,13 +711,8 @@ fn vsys_section(in dump: ChunkSeq[u8], a: u64, e: u64) -> Option[(Inline, u64)] 
     let has_rust = !same_bytes(in rust, DUMP_NONE);
     Option::Some(
         (
-            Inline {
-                handler: h,
-                rust: rust,
-                has_rust: has_rust,
-                body: sub_bytes(in dump, body_start, body_end)
-            },
-            body_end
+            Inline { handler: h, rust, has_rust, body: sub_bytes(in dump, body_start, body_end) },
+            body_end,
         )
     )
 }
@@ -688,25 +729,25 @@ fn instance_line(in dump: ChunkSeq[u8], a: u64, e: u64) -> Option[Inst] {
     // The alias is the last word.
     let mut alias_start = e;
     loop {
-        if alias_start <= spelling_start || u8_at(in dump, wrapping_sub(alias_start, 1)) == SPACE {
+        if alias_start <= spelling_start || u8_at(in dump, alias_start -% 1) == SPACE {
             break;
         }
-        alias_start = wrapping_sub(alias_start, 1);
+        alias_start = alias_start -% 1;
     }
     if alias_start <= spelling_start {
         return Option::None;
     }
-    let spelling_end = wrapping_sub(alias_start, 1);
-    let open = add(spelling_start, wrapping_sub(function_end, function_start));
+    let spelling_end = alias_start -% 1;
+    let open = add(spelling_start, function_end -% function_start);
     if spelling_end <= inc(open)
         || u8_at(in dump, open) != OPEN_BRACKET
-        || u8_at(in dump, wrapping_sub(spelling_end, 1)) != CLOSE_BRACKET
+        || u8_at(in dump, spelling_end -% 1) != CLOSE_BRACKET
     {
         return Option::None;
     }
     let mut args = ChunkSeq::new[ChunkSeq[u8]]();
     let mut arg = ChunkSeq::new[u8]();
-    for i in inc(open)..wrapping_sub(spelling_end, 1) {
+    for i in inc(open)..(spelling_end -% 1) {
         let c = u8_at(in dump, i);
         if c == COMMA {
             let mut done = ChunkSeq::new[u8]();
@@ -722,8 +763,8 @@ fn instance_line(in dump: ChunkSeq[u8], a: u64, e: u64) -> Option[Inst] {
     }
     args.push(sink arg);
     for k in 0..args.len() {
-        let a = token(in args, k);
-        if a.len() == 0 {
+        let a = token(in args.as_slice(), k);
+        if a.is_empty() {
             return Option::None;
         }
     }
@@ -731,7 +772,7 @@ fn instance_line(in dump: ChunkSeq[u8], a: u64, e: u64) -> Option[Inst] {
         function: sub_bytes(in dump, function_start, function_end),
         alias: sub_bytes(in dump, alias_start, e),
         spelling: sub_bytes(in dump, spelling_start, spelling_end),
-        args: args
+        args,
     })
 }
 
@@ -756,8 +797,8 @@ fn link_line(in dump: ChunkSeq[u8], a: u64, e: u64) -> Option[Link] {
     Option::Some(Link {
         library: sub_bytes(in dump, lib_start, lib_end),
         handler: h,
-        rust: rust,
-        has_rust: has_rust
+        rust,
+        has_rust,
     })
 }
 
@@ -784,7 +825,7 @@ fn plain_directives(in dump: ChunkSeq[u8]) -> Option[Plain] {
             if c < DIGIT_ZERO || c > DIGIT_NINE {
                 return Option::None;
             }
-            abi = add(wrapping_mul(abi, DECIMAL), widen_u64(wrapping_sub(c, DIGIT_ZERO)));
+            abi = add(abi *% DECIMAL, widen_u64(c -% DIGIT_ZERO));
         }
     }
     let options_start = inc(abi_end);
@@ -836,13 +877,7 @@ fn plain_directives(in dump: ChunkSeq[u8]) -> Option[Plain] {
             return Option::None;
         }
     }
-    Option::Some(Plain {
-        abi: abi,
-        options: options,
-        instances: instances,
-        links: links,
-        inline: inline
-    })
+    Option::Some(Plain { abi, options, instances, links, inline })
 }
 
 // A `.vsys` descriptor's library name and the C symbols its direct calls
@@ -918,7 +953,7 @@ fn tokens(in src: ChunkSeq[u8]) -> ChunkSeq[ChunkSeq[u8]] {
     r#out
 }
 
-fn token(in ts: ChunkSeq[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
+fn token(in ts: Slice[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
     let mut o = ChunkSeq::new[u8]();
     match ts.try_get(i) {
         Option::Some(t) => o.extend(in t.as_slice()),
@@ -955,12 +990,12 @@ fn bytes_before(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
 // Whether function `a` comes after function `b` in (name, source index)
 // order.
 fn after(in names: ChunkSeq[ChunkSeq[u8]], a: u64, b: u64) -> bool {
-    let x = token(in names, a);
-    let y = token(in names, b);
+    let x = token(in names.as_slice(), a);
+    let y = token(in names.as_slice(), b);
     if bytes_before(in y, in x) {
         return true;
     }
-    ! bytes_before(in x, in y) && a > b
+    !bytes_before(in x, in y) && a > b
 }
 
 // Token offsets of the descriptor's shapes, from their first token:
@@ -1021,40 +1056,40 @@ fn scan_descriptor(in src: ChunkSeq[u8]) -> Option[Descriptor] {
         if i >= ts.len() {
             break;
         }
-        let t = token(in ts, i);
+        let t = token(in ts.as_slice(), i);
         if !named
             && same_bytes(in t, SYS_WORD)
-            && same_bytes(in token(in ts, add(i, HEADER_LIBRARY_AT)), LIBRARY_WORD)
+            && same_bytes(in token(in ts.as_slice(), add(i, HEADER_LIBRARY_AT)), LIBRARY_WORD)
         {
-            name = token(in ts, add(i, HEADER_NAME_AT));
+            name = token(in ts.as_slice(), add(i, HEADER_NAME_AT));
             named = true;
             i = add(i, HEADER_TOKENS);
             continue;
         }
         let bracketed = same_bytes(in t, HASH)
-            && same_bytes(in token(in ts, add(i, ATTR_OPEN_AT)), OPEN_BRACKET_TOKEN)
-            && same_bytes(in token(in ts, add(i, ATTR_NAME_AT)), LINK_NAME_WORD)
-            && same_bytes(in token(in ts, add(i, ATTR_EQUALS_AT)), EQUALS_TOKEN);
+            && same_bytes(in token(in ts.as_slice(), add(i, ATTR_OPEN_AT)), OPEN_BRACKET_TOKEN)
+            && same_bytes(in token(in ts.as_slice(), add(i, ATTR_NAME_AT)), LINK_NAME_WORD)
+            && same_bytes(in token(in ts.as_slice(), add(i, ATTR_EQUALS_AT)), EQUALS_TOKEN);
         let called = same_bytes(in t, AT_TOKEN)
-            && same_bytes(in token(in ts, add(i, CALL_ATTR_NAME_AT)), LINK_NAME_WORD)
-            && same_bytes(in token(in ts, add(i, CALL_ATTR_OPEN_AT)), OPEN_PAREN);
+            && same_bytes(in token(in ts.as_slice(), add(i, CALL_ATTR_NAME_AT)), LINK_NAME_WORD)
+            && same_bytes(in token(in ts.as_slice(), add(i, CALL_ATTR_OPEN_AT)), OPEN_PAREN);
         if bracketed || called {
             let lit = token(
-                in ts,
+                in ts.as_slice(),
                 add(
                     i,
                     if called {
                         CALL_ATTR_LITERAL_AT
                     } else {
                         ATTR_LITERAL_AT
-                    }
-                )
+                    },
+                ),
             );
             if lit.len() < add(QUOTE_BYTES, QUOTE_BYTES) {
                 return Option::None;
             }
             pending.clear();
-            let inner = sub_bytes(in lit, QUOTE_BYTES, wrapping_sub(lit.len(), QUOTE_BYTES));
+            let inner = sub_bytes(in lit, QUOTE_BYTES, lit.len() -% QUOTE_BYTES);
             pending.extend(in inner.as_slice());
             has_pending = true;
             i = add(
@@ -1063,23 +1098,23 @@ fn scan_descriptor(in src: ChunkSeq[u8]) -> Option[Descriptor] {
                     CALL_ATTR_TOKENS
                 } else {
                     ATTR_TOKENS
-                }
+                },
             );
             continue;
         }
         // `callback <Name>(..)`: a copy handle; `<linear|affine> extern
         // type <Name>;`: a handle of that mode.
         if same_bytes(in t, CALLBACK_WORD) {
-            handles.push(token(in ts, add(i, CALLBACK_NAME_AT)));
+            handles.push(token(in ts.as_slice(), add(i, CALLBACK_NAME_AT)));
             handle_modes.push(MODE_COPY);
             i = add(i, CALLBACK_NAME_AT);
             continue;
         }
         if (same_bytes(in t, LINEAR_WORD) || same_bytes(in t, AFFINE_WORD))
-            && same_bytes(in token(in ts, add(i, EXTERN_AT)), EXTERN_WORD)
-            && same_bytes(in token(in ts, add(i, EXTERN_TYPE_AT)), TYPE_WORD)
+            && same_bytes(in token(in ts.as_slice(), add(i, EXTERN_AT)), EXTERN_WORD)
+            && same_bytes(in token(in ts.as_slice(), add(i, EXTERN_TYPE_AT)), TYPE_WORD)
         {
-            handles.push(token(in ts, add(i, EXTERN_NAME_AT)));
+            handles.push(token(in ts.as_slice(), add(i, EXTERN_NAME_AT)));
             handle_modes.push(
                 if same_bytes(in t, LINEAR_WORD) {
                     MODE_LINEAR
@@ -1091,7 +1126,7 @@ fn scan_descriptor(in src: ChunkSeq[u8]) -> Option[Descriptor] {
             continue;
         }
         if same_bytes(in t, FN_WORD) {
-            let f = token(in ts, add(i, FN_NAME_AT));
+            let f = token(in ts.as_slice(), add(i, FN_NAME_AT));
             if f.len() > 0 && is_word_byte(u8_at(in f, 0)) {
                 let mut symbol = ChunkSeq::new[u8]();
                 if has_pending {
@@ -1107,7 +1142,7 @@ fn scan_descriptor(in src: ChunkSeq[u8]) -> Option[Descriptor] {
         }
         i = inc(i);
     }
-    if !named || name.len() == 0 {
+    if !named || name.is_empty() {
         return Option::None;
     }
     // Visit the functions in name order, keeping source order among equal
@@ -1125,10 +1160,10 @@ fn scan_descriptor(in src: ChunkSeq[u8]) -> Option[Descriptor] {
             }
         }
         prev = best;
-        let symbol = token(in links, best);
+        let symbol = token(in links.as_slice(), best);
         let mut seen = false;
         for j in 0..symbols.len() {
-            if same_seq(in token(in symbols, j), in symbol) {
+            if same_seq(in token(in symbols.as_slice(), j), in symbol) {
                 seen = true;
             }
         }
@@ -1136,12 +1171,7 @@ fn scan_descriptor(in src: ChunkSeq[u8]) -> Option[Descriptor] {
             symbols.push(sink symbol);
         }
     }
-    Option::Some(Descriptor {
-        name: name,
-        symbols: symbols,
-        handles: handles,
-        handle_modes: handle_modes
-    })
+    Option::Some(Descriptor { name, symbols, handles, handle_modes })
 }
 
 // A manifest `.vsys` path with `@TARGET@`, `@OS@` and `@ARCH@` replaced
@@ -1226,7 +1256,7 @@ fn object_target(in triple: Slice[u8]) -> Option[Target] {
             triple: t,
             abi: ChunkSeq::new[u8](),
             os: text_of(OS_MACOS),
-            arch: text_of(ARCH_X86_64)
+            arch: text_of(ARCH_X86_64),
         });
     }
     target_of(in triple)
@@ -1254,7 +1284,7 @@ fn target_of(in triple: Slice[u8]) -> Option[Target] {
             triple: t,
             abi: text_of(ABI_SYSV64),
             os: text_of(OS_LINUX),
-            arch: text_of(ARCH_X86_64)
+            arch: text_of(ARCH_X86_64),
         });
     }
     if same_bytes(in t, LINUX_AARCH64) {
@@ -1262,7 +1292,7 @@ fn target_of(in triple: Slice[u8]) -> Option[Target] {
             triple: t,
             abi: text_of(ABI_AAPCS64),
             os: text_of(OS_LINUX),
-            arch: text_of(ARCH_AARCH64)
+            arch: text_of(ARCH_AARCH64),
         });
     }
     if same_bytes(in t, MACOS_AARCH64) {
@@ -1270,7 +1300,7 @@ fn target_of(in triple: Slice[u8]) -> Option[Target] {
             triple: t,
             abi: text_of(ABI_DARWIN64),
             os: text_of(OS_MACOS),
-            arch: text_of(ARCH_AARCH64)
+            arch: text_of(ARCH_AARCH64),
         });
     }
     if same_bytes(in t, WINDOWS_X86_64) {
@@ -1278,7 +1308,7 @@ fn target_of(in triple: Slice[u8]) -> Option[Target] {
             triple: t,
             abi: text_of(ABI_WIN64),
             os: text_of(OS_WINDOWS),
-            arch: text_of(ARCH_X86_64)
+            arch: text_of(ARCH_X86_64),
         });
     }
     if same_bytes(in t, LINUX_RISCV64) {
@@ -1286,7 +1316,7 @@ fn target_of(in triple: Slice[u8]) -> Option[Target] {
             triple: t,
             abi: text_of(ABI_LP64D),
             os: text_of(OS_LINUX),
-            arch: text_of(ARCH_RISCV64)
+            arch: text_of(ARCH_RISCV64),
         });
     }
     Option::None
@@ -1294,7 +1324,7 @@ fn target_of(in triple: Slice[u8]) -> Option[Target] {
 
 // One `.vsys` import of the planner's input: library, handler, symbols and
 // Rust path, as `Directives::add_packages` builds it.
-fn put_import(inout head: ChunkSeq[u64], in d: Descriptor, in links: ChunkSeq[Link]) {
+fn put_import(inout head: ChunkSeq[u64], in d: Descriptor, in links: Slice[Link]) {
     let mut handler = HANDLER_DIRECT;
     let mut rust = ChunkSeq::new[u8]();
     let mut has_rust = false;
@@ -1324,7 +1354,7 @@ fn put_import_as(
     in d: Descriptor,
     handler: u8,
     in rust: ChunkSeq[u8],
-    has_rust: bool
+    has_rust: bool,
 ) {
     put_text_words(inout head, in d.name.as_slice());
     if handler == HANDLER_ISOLATED {
@@ -1334,7 +1364,7 @@ fn put_import_as(
     }
     head.push(d.symbols.len());
     for i in 0..d.symbols.len() {
-        let symbol = token(in d.symbols, i);
+        let symbol = token(in d.symbols.as_slice(), i);
         put_text_words(inout head, in symbol.as_slice());
     }
     if has_rust {
@@ -1362,7 +1392,7 @@ fn add_box_prelude(
     inout world: World,
     inout names: Names,
     inout types: Types,
-    in mods: ChunkSeq[AssembledModule]
+    in mods: Slice[AssembledModule],
 ) {
     let box_sym = world.k.box_;
     if world.lookup(box_sym) != NO_ADT {
@@ -1389,52 +1419,47 @@ fn add_box_prelude(
     world.fields.push(Field {
         name: names.intern(in BOX_FIELD.as_bytes()),
         ty: types.named0(t_gen),
-        modality: FIELD_INHERITS_MODE
+        modality: FIELD_INHERITS_MODE,
     });
     let va = n32(world.variants.len());
-    world.variants.push(Variant { name: box_sym, fa: fa, fc: 1, named: false });
+    world.variants.push(Variant { name: box_sym, fa, fc: 1, named: false });
     let idx = n32(world.adts.len());
     world.adts.push(Adt {
         name: box_sym,
         mode: MODE_AFFINE,
-        ga: ga,
+        ga,
         gn: 1,
-        va: va,
+        va,
         vn: 1,
         is_enum: false,
         tile: 0,
-        span_zero: true
+        span_zero: true,
     });
     set_by_symbol(inout world.by_name, box_sym, inc32(idx));
     world.box_active = true;
 }
 
 // Inserts function `fi` into `exported`, which is in name order.
-fn insert_by_name(
-    inout exported: ChunkSeq[u64],
-    in fns: ChunkSeq[FnInfo],
-    in names: Names,
-    fi: u64
-) {
+fn insert_by_name(inout exported: ChunkSeq[u64], in fns: Slice[FnInfo], in names: Names, fi: u64) {
     let name = match fns.try_get(fi) {
         Option::Some(f) => f.name,
         Option::None => 0,
     };
     exported.push(fi);
-    let mut at = wrapping_sub(exported.len(), 1);
+    let mut at = exported.len() -% 1;
     loop {
         if at == 0 {
             break;
         }
-        let prev = match fns.try_get(u64_at(in exported, wrapping_sub(at, 1))) {
+        let prev = match fns.try_get(u64_at(in exported, at -% 1)) {
             Option::Some(p) => p.name,
             Option::None => 0,
         };
         if !name_before(in names, name, prev) {
             break;
         }
-        let _ = exported.try_set(at, u64_at(in exported, wrapping_sub(at, 1)));
-        at = wrapping_sub(at, 1);
+        let _ = exported.try_set(at, u64_at(in exported, at -% 1));
+        at = at -% 1;
         let _ = exported.try_set(at, fi);
     }
 }
@@ -1473,7 +1498,7 @@ fn put_wrapper(
     pn: u32,
     result: u32,
     effects: u32,
-    inout r#out: ChunkSeq[u8]
+    inout r#out: ChunkSeq[u8],
 ) {
     r#out.extend(in WRAPPER_FN.as_bytes());
     r#out.extend(in ins.alias.as_slice());
@@ -1502,7 +1527,7 @@ fn put_wrapper(
             }
             let e = cp.types.effect_at(add(w(row.a), i));
             if e.label != 0 {
-                cp.names.write(wrapping_sub(e.label, 1), inout r#out);
+                cp.names.write(e.label -% 1, inout r#out);
                 r#out.extend(in TYPE_SEP.as_bytes());
             }
             cp.names.write(e.name, inout r#out);
@@ -1581,10 +1606,10 @@ const PASS_SINK: u8 = 2;
 // `exported` (Rust `instance_wrappers`), or false where Rust refuses it.
 fn add_instance(
     inout cp: ExportDeclarations,
-    in public: ChunkSeq[bool],
+    in public: Slice[bool],
     inout exported: ChunkSeq[u64],
     in ins: Inst,
-    inout wrappers: ChunkSeq[u8]
+    inout wrappers: ChunkSeq[u8],
 ) -> bool {
     let fsym = cp.names.lookup(in ins.function.as_slice());
     if fsym == NONE32 || public.try_get(w(fsym)) != Option::Some(true) {
@@ -1626,7 +1651,7 @@ fn add_instance(
         if g.row {
             return false;
         }
-        let arg_text = token(in ins.args, gi);
+        let arg_text = token(in ins.args.as_slice(), gi);
         let arg_name = cp.names.intern(in arg_text.as_slice());
         let arg = cp.types.named0(arg_name);
         vars.set(g.name, arg);
@@ -1663,18 +1688,18 @@ fn add_instance(
         fip: false,
         ga: 0,
         gn: 0,
-        pa: pa,
+        pa,
         pn: f.pn,
-        result: result,
-        effects: effects,
+        result,
+        effects,
         mod_idx: f.mod_idx,
         body: NONE32,
         start: f.start,
         end: f.end,
         inst: 0,
-        thunk: 0
+        thunk: 0,
     });
-    insert_by_name(inout exported, in cp.fns, in cp.names, w(wrapper));
+    insert_by_name(inout exported, in cp.fns.as_slice(), in cp.names, w(wrapper));
     true
 }
 
@@ -1685,7 +1710,7 @@ fn add_handle_types(
     inout world: World,
     inout names: Names,
     inout types: Types,
-    in imports: ChunkSeq[Descriptor]
+    in imports: Slice[Descriptor],
 ) {
     let handle_field = names.intern(in HANDLE_FIELD.as_bytes());
     let word = types.named0(names.intern(in HANDLE_WORD.as_bytes()));
@@ -1695,7 +1720,7 @@ fn add_handle_types(
         match imports.try_get(k) {
             Option::Some(d) => {
                 for h in 0..d.handles.len() {
-                    handles.push(token(in d.handles, h));
+                    handles.push(token(in d.handles.as_slice(), h));
                     modes.push(d.handle_modes.try_get(h).unwrap_or(MODE_COPY));
                 }
             },
@@ -1703,7 +1728,7 @@ fn add_handle_types(
         }
     }
     for h in 0..handles.len() {
-        let text = token(in handles, h);
+        let text = token(in handles.as_slice(), h);
         let sym = names.intern(in text.as_slice());
         if world.lookup(sym) != NO_ADT {
             continue;
@@ -1712,18 +1737,18 @@ fn add_handle_types(
         let fa = n32(world.fields.len());
         world.fields.push(Field { name: handle_field, ty: word, modality: FIELD_INHERITS_MODE });
         let va = n32(world.variants.len());
-        world.variants.push(Variant { name: sym, fa: fa, fc: 1, named: true });
+        world.variants.push(Variant { name: sym, fa, fc: 1, named: true });
         let idx = n32(world.adts.len());
         world.adts.push(Adt {
             name: sym,
-            mode: mode,
+            mode,
             ga: 0,
             gn: 0,
-            va: va,
+            va,
             vn: 1,
             is_enum: false,
             tile: 0,
-            span_zero: true
+            span_zero: true,
         });
         set_by_symbol(inout world.by_name, sym, inc32(idx));
     }
@@ -1773,10 +1798,10 @@ fn host_target_of(in os: Slice[u8]) -> Option[Target] {
 // An explicit Intel Mach-O target must never pick up the arm64 host's
 // descriptors. OS-only requests still use the host triple.
 fn target_for(in os: Slice[u8], in triple: Slice[u8]) -> Option[Target] {
-    if triple.len() != 0 {
+    if !triple.is_empty() {
         match object_target(in triple) {
             Option::Some(t) => {
-                if t.abi.len() == 0 {
+                if t.abi.is_empty() {
                     return Option::None;
                 }
                 return Option::Some(t);
@@ -1806,10 +1831,8 @@ fn tier_of(handler: u8) -> u64 {
 // `Directives::parse` and `add_packages` list them). An empty list when
 // the OS has no `.vsys` target; None when a directive or file does not
 // read.
-pub fn foreign_sources(
-    in root_dir: Slice[u8],
-    in os: Slice[u8]
-) -> Option[ChunkSeq[ForeignSource]] eff [Ffi[StdFs]] {
+pub fn foreign_sources(in root_dir: Slice[u8], in os: Slice[u8]) -> Option[ChunkSeq[ForeignSource]]
+    eff [Ffi[StdFs]] {
     let mut discovered: Option[PackageGraph] = Option::None;
     // No `--target`: `.vsys` imports lower for the OS's host triple.
     let no_triple: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1818,7 +1841,7 @@ pub fn foreign_sources(
 
 pub fn foreign_inputs(
     in root_dir: Slice[u8],
-    in os: Slice[u8]
+    in os: Slice[u8],
 ) -> Option[(ChunkSeq[ForeignSource], Option[PackageGraph])] eff [Ffi[StdFs]] {
     let mut discovered: Option[PackageGraph] = Option::None;
     let no_triple: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1826,7 +1849,7 @@ pub fn foreign_inputs(
         in root_dir,
         in os,
         in no_triple.as_slice(),
-        inout discovered
+        inout discovered,
     ) {
         Option::Some(sources) => Option::Some((sources, discovered)),
         Option::None => Option::None,
@@ -1847,7 +1870,7 @@ fn mentions_vsys(in source: ChunkSeq[u8]) -> bool {
 // downgrade an isolated import or link to the direct tier.
 pub fn direct_inline_sources(
     in source: ChunkSeq[u8],
-    in triple: Slice[u8]
+    in triple: Slice[u8],
 ) -> Option[ChunkSeq[ChunkSeq[u8]]] {
     if !mentions_vsys(in source) {
         return Option::Some(ChunkSeq::new[ChunkSeq[u8]]());
@@ -1877,7 +1900,7 @@ pub fn foreign_inputs_with_discovery(
     in root_dir: Slice[u8],
     in os: Slice[u8],
     in triple: Slice[u8],
-    inout discovered: Option[PackageGraph]
+    inout discovered: Option[PackageGraph],
 ) -> Option[ChunkSeq[ForeignSource]] eff [Ffi[StdFs]] {
     let target = match target_for(in os, in triple) {
         Option::Some(t) => t,
@@ -1896,7 +1919,7 @@ pub fn foreign_inputs_with_discovery(
             Option::None => return Option::None,
         },
     };
-    foreign_inputs_of(in root_dir, in target, in source, inout discovered)
+    foreign_inputs_of(in root_dir, in target, in source, inout discovered, false)
 }
 
 // The overlay lives only in the loader. Reopening src/lib.ves here would
@@ -1906,30 +1929,34 @@ pub fn lint_foreign_inputs(
     in os: Slice[u8],
     in triple: Slice[u8],
     in source: ChunkSeq[u8],
-    inout discovered: Option[PackageGraph]
+    inout discovered: Option[PackageGraph],
 ) -> Option[ChunkSeq[ForeignSource]] eff [Ffi[StdFs]] {
     let descriptors = @vesper/stage2::loader::lint_has_descriptors(in discovered)?;
     if !descriptors && !mentions_vsys(in source) {
         return Option::Some(ChunkSeq::new[ForeignSource]());
     }
-    // A WASI driver with no native target selected reads the reference
-    // descriptors, just like graph_vsys_sources. An explicit target must
-    // have a matching descriptor ABI.
-    let target = if triple.len() != 0 {
+    // WASI selects its own descriptor files just as the component loader
+    // does. Their @TARGET@ and @ABI@ tokens describe the native reference
+    // object used to type check imports. WASI is not a native link target.
+    let wasi = triple.eq(in WASI_COMPONENT.as_bytes());
+    let target = if wasi {
+        target_of(in LINUX_X86_64.as_bytes())?
+    } else if !triple.is_empty() {
         target_of(in triple)?
-    } else if os.len() == 0 {
+    } else if os.is_empty() {
         target_of(in LINUX_X86_64.as_bytes())?
     } else {
         host_target_of(in os)?
     };
-    foreign_inputs_of(in root_dir, in target, in source, inout discovered)
+    foreign_inputs_of(in root_dir, in target, in source, inout discovered, wasi)
 }
 
 fn foreign_inputs_of(
     in root_dir: Slice[u8],
     in target: Target,
     in source: ChunkSeq[u8],
-    inout discovered: Option[PackageGraph]
+    inout discovered: Option[PackageGraph],
+    wasi: bool,
 ) -> Option[ChunkSeq[ForeignSource]] eff [Ffi[StdFs]] {
     let mut r#out = ChunkSeq::new[ForeignSource]();
     let none = ChunkSeq::new[u8]();
@@ -1956,7 +1983,12 @@ fn foreign_inputs_of(
         Option::None => return Option::None,
     };
     for vi in 0..vsys_paths.len() {
-        let path = expand_path(in token(in vsys_paths, vi), in target);
+        let pattern = token(in vsys_paths.as_slice(), vi);
+        let path = if wasi {
+            @vesper/stage2::loader::expand_vsys_path_wasip2(in pattern.as_slice())
+        } else {
+            expand_path(in pattern, in target)
+        };
         let text = match read_file(in path.as_slice()) {
             Option::Some(t) => t,
             Option::None => return Option::None,
@@ -2036,10 +2068,10 @@ fn library_link(in src: ChunkSeq[u8]) -> Option[LibraryLink] {
         if add(i, KEY_VALUE_TOKENS) > limit {
             break;
         }
-        let key = token(in ts, i);
-        let equals = token(in ts, inc(i));
+        let key = token(in ts.as_slice(), i);
+        let equals = token(in ts.as_slice(), inc(i));
         if same_bytes(in equals, "=") {
-            let value = token(in ts, add(i, VALUE_AT));
+            let value = token(in ts.as_slice(), add(i, VALUE_AT));
             if same_bytes(in key, LINK_WORD) {
                 statically = same_bytes(in value, STATIC_TOKEN);
                 linked = true;
@@ -2047,7 +2079,7 @@ fn library_link(in src: ChunkSeq[u8]) -> Option[LibraryLink] {
                 && !named
                 && value.len() >= add(QUOTE_BYTES, QUOTE_BYTES)
             {
-                name = sub_bytes(in value, QUOTE_BYTES, wrapping_sub(value.len(), QUOTE_BYTES));
+                name = sub_bytes(in value, QUOTE_BYTES, value.len() -% QUOTE_BYTES);
                 named = true;
             }
         }
@@ -2056,7 +2088,7 @@ fn library_link(in src: ChunkSeq[u8]) -> Option[LibraryLink] {
     if !named || !linked {
         return Option::None;
     }
-    Option::Some(LibraryLink { name: name, statically: statically })
+    Option::Some(LibraryLink { name, statically })
 }
 
 // A static descriptor may name the same linker library as an import in
@@ -2070,14 +2102,14 @@ struct StaticImport {
 // Reuse the exact descriptors the checker read. foreign_inputs_with_discovery
 // puts inline imports before the graph's manifest imports, in package order.
 fn static_imports(
-    in packages: ChunkSeq[NativePackage],
-    in sources: ChunkSeq[ForeignSource]
+    in packages: Slice[NativePackage],
+    in sources: Slice[ForeignSource],
 ) -> ChunkSeq[StaticImport] {
     let mut imports = ChunkSeq::new[StaticImport]();
     let mut start = sources.len();
     for i in 0..packages.len() {
         if let Option::Some(p) = packages.try_get(i) {
-            start = wrapping_sub(start, p.vsys.len());
+            start = start -% p.vsys.len();
         }
     }
     for i in 0..sources.len() {
@@ -2098,7 +2130,7 @@ fn static_imports(
             for j in 0..packages.len() {
                 if let Option::Some(p) = packages.try_get(j) {
                     let end = add(first, p.vsys.len());
-                    if first <= i && i < end && p.objects.len() != 0 {
+                    if first <= i && i < end && !p.objects.is_empty() {
                         provider.extend(in p.name.as_slice());
                         break;
                     }
@@ -2118,12 +2150,12 @@ const BUILD_OBJECTS: Str = " (`[package] objects`), which only `vesper build` li
 // As in host_symbols, visit the called names in order. A dependency's
 // assembly or C objects are linked only by build, never by the evaluator.
 fn object_error(
-    in imports: ChunkSeq[StaticImport],
+    in imports: Slice[StaticImport],
     in called: ChunkSeq[ChunkSeq[u8]],
-    inout err: ChunkSeq[u8]
+    inout err: ChunkSeq[u8],
 ) -> bool {
     for i in 0..called.len() {
-        let name = token(in called, i);
+        let name = token(in called.as_slice(), i);
         for j in 0..imports.len() {
             if let Option::Some(lib) = imports.try_get(j) {
                 if !same_seq(in lib.library, in name) {
@@ -2132,9 +2164,9 @@ fn object_error(
                 // The last provider of a link name wins (Imports::provide_by_objects).
                 let mut k = imports.len();
                 while k != 0 {
-                    k = wrapping_sub(k, 1);
+                    k = k -% 1;
                     if let Option::Some(p) = imports.try_get(k) {
-                        if p.provider.len() != 0 && same_seq(in p.link, in lib.link) {
+                        if !p.provider.is_empty() && same_seq(in p.link, in lib.link) {
                             err.extend(in JIT_LIBRARY.as_bytes());
                             err.extend(in name.as_slice());
                             err.extend(in OBJECTS_PROVIDER.as_bytes());
@@ -2154,15 +2186,15 @@ pub fn jit_object_error(
     in graph: PackageGraph,
     in sources: ChunkSeq[ForeignSource],
     in called: ChunkSeq[ChunkSeq[u8]],
-    inout err: ChunkSeq[u8]
+    inout err: ChunkSeq[u8],
 ) -> bool {
     let packages = discovered_native_packages(in graph);
-    let imports = static_imports(in packages, in sources);
-    object_error(in imports, in called, inout err)
+    let imports = static_imports(in packages.as_slice(), in sources.as_slice());
+    object_error(in imports.as_slice(), in called, inout err)
 }
 
 // Whether `libs` has the name `name`.
-fn has_name(in libs: ChunkSeq[ChunkSeq[u8]], in name: ChunkSeq[u8]) -> bool {
+fn has_name(in libs: Slice[ChunkSeq[u8]], in name: ChunkSeq[u8]) -> bool {
     for i in 0..libs.len() {
         match libs.try_get(i) {
             Option::Some(l) => {
@@ -2178,9 +2210,9 @@ fn has_name(in libs: ChunkSeq[ChunkSeq[u8]], in name: ChunkSeq[u8]) -> bool {
 
 // Mark in `matched` each entry of `called` that is `name`.
 fn mark_named(
-    in called: ChunkSeq[ChunkSeq[u8]],
+    in called: Slice[ChunkSeq[u8]],
     in name: ChunkSeq[u8],
-    inout matched: ChunkSeq[bool]
+    inout matched: ChunkSeq[bool],
 ) {
     for i in 0..called.len() {
         match called.try_get(i) {
@@ -2213,7 +2245,7 @@ fn name_less(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
 fn link_plan(
     in graph: PackageGraph,
     in target: Target,
-    in called: ChunkSeq[ChunkSeq[u8]]
+    in called: ChunkSeq[ChunkSeq[u8]],
 ) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
     let packages = discovered_native_packages(in graph);
     // The libraries to link: (link name, static), kept sorted by name.
@@ -2231,7 +2263,7 @@ fn link_plan(
         match packages.try_get(pi) {
             Option::Some(package) => {
                 for vi in 0..package.vsys.len() {
-                    let path = expand_path(in token(in package.vsys, vi), in target);
+                    let path = expand_path(in token(in package.vsys.as_slice(), vi), in target);
                     let text = match read_file(in path.as_slice()) {
                         Option::Some(t) => t,
                         Option::None => continue,
@@ -2241,10 +2273,10 @@ fn link_plan(
                         Option::Some(d) => d,
                         Option::None => continue,
                     };
-                    if !has_name(in called, in d.name) {
+                    if !has_name(in called.as_slice(), in d.name) {
                         continue;
                     }
-                    mark_named(in called, in d.name, inout matched);
+                    mark_named(in called.as_slice(), in d.name, inout matched);
                     let link = match library_link(in filled) {
                         Option::Some(l) => l,
                         Option::None => continue,
@@ -2253,7 +2285,7 @@ fn link_plan(
                         continue;
                     }
                     // A package's objects provide its own static libraries.
-                    if link.statically && package.objects.len() != 0 {
+                    if link.statically && !package.objects.is_empty() {
                         let ok = used.try_set(pi, true);
                         continue;
                     }
@@ -2273,25 +2305,23 @@ fn link_plan(
                     link_names.push(sink link_copy);
                     link_static.push(link.statically);
                     // Moved down past each later name.
-                    let mut j = wrapping_sub(link_names.len(), 1);
+                    let mut j = link_names.len() -% 1;
                     loop {
                         if j == 0 {
                             break;
                         }
                         let here = token_of(in link_names, j);
-                        let before = token_of(in link_names, wrapping_sub(j, 1));
+                        let before = token_of(in link_names, j -% 1);
                         if !name_less(in here, in before) {
                             break;
                         }
                         let here_static = link_static.try_get(j).unwrap_or(false);
-                        let before_static = link_static
-                            .try_get(wrapping_sub(j, 1))
-                            .unwrap_or(false);
+                        let before_static = link_static.try_get(j -% 1).unwrap_or(false);
                         let a = link_names.try_set(j, sink before);
-                        let b = link_names.try_set(wrapping_sub(j, 1), sink here);
+                        let b = link_names.try_set(j -% 1, sink here);
                         let c = link_static.try_set(j, before_static);
-                        let e = link_static.try_set(wrapping_sub(j, 1), here_static);
-                        j = wrapping_sub(j, 1);
+                        let e = link_static.try_set(j -% 1, here_static);
+                        j = j -% 1;
                     }
                 }
             },
@@ -2318,7 +2348,7 @@ fn link_plan(
         match packages.try_get(pi) {
             Option::Some(package) => {
                 for oi in 0..package.objects.len() {
-                    let raw = token(in package.objects, oi);
+                    let raw = token(in package.objects.as_slice(), oi);
                     let path = expand_path(in raw, in target);
                     // A per-target path names a file only for a target that has
                     // one: no such file links nothing for this entry.
@@ -2369,7 +2399,7 @@ pub fn plan_unresolved(in plan: Slice[u8]) -> bool {
                 break;
             }
             let b = p.try_get(i).unwrap_or(PLAN_NEWLINE);
-            i = wrapping_add(i, 1);
+            i = i +% 1;
             if b == PLAN_NEWLINE {
                 break;
             }
@@ -2393,7 +2423,7 @@ pub fn link_plan_for(
     in graph: PackageGraph,
     in os: Slice[u8],
     in triple: Slice[u8],
-    in called: ChunkSeq[ChunkSeq[u8]]
+    in called: ChunkSeq[ChunkSeq[u8]],
 ) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
     match target_for(in os, in triple) {
         Option::Some(target) => link_plan(in graph, in target, in called),
@@ -2402,7 +2432,7 @@ pub fn link_plan_for(
 }
 
 fn token_of(in list: ChunkSeq[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
-    token(in list, i)
+    token(in list.as_slice(), i)
 }
 
 // `plan_input(world, public, library, directives)` for the package at
@@ -2410,7 +2440,7 @@ fn token_of(in list: ChunkSeq[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
 pub fn export_plan_input(
     in root_dir: Slice[u8],
     in library: Slice[u8],
-    in triple: Slice[u8]
+    in triple: Slice[u8],
 ) -> PlanInput eff [Ffi[StdFs]] {
     let discovery = discover_graph_compact(in root_dir);
     let mut reuse = export_reuse(false);
@@ -2419,7 +2449,7 @@ pub fn export_plan_input(
         in library,
         in triple,
         in discovery,
-        inout reuse
+        inout reuse,
     );
     if plan.declined == DECLINE_NONE {
         plan.discovery = discovery;
@@ -2427,12 +2457,37 @@ pub fn export_plan_input(
     plan
 }
 
+// Byte order of two symbols' texts: negative, zero or positive, as
+// `String` orders them.
+fn name_cmp(in names: Names, a: u32, b: u32) -> i64 {
+    if a == b {
+        return 0;
+    }
+    let a_len = names.size(a);
+    let b_len = names.size(b);
+    let shared = if a_len < b_len { a_len } else { b_len };
+    for i in 0..shared {
+        let a_byte = names.byte(a, i);
+        let b_byte = names.byte(b, i);
+        if a_byte != b_byte {
+            return if a_byte < b_byte { -1 } else { 1 };
+        }
+    }
+    if a_len < b_len {
+        -1
+    } else if a_len > b_len {
+        1
+    } else {
+        0
+    }
+}
+
 fn export_plan_input_discovered(
     in root_dir: Slice[u8],
     in library: Slice[u8],
     in triple: Slice[u8],
     in discovery: Option[PackageGraph],
-    inout reuse: ExportReuse
+    inout reuse: ExportReuse,
 ) -> PlanInput eff [Ffi[StdFs]] {
     let target = match object_target(in triple) {
         Option::Some(t) => t,
@@ -2450,7 +2505,7 @@ fn export_plan_input_discovered(
         },
     };
     let none = ChunkSeq::new[u8]();
-    let dump = if reuse.instances.len() == 0 {
+    let dump = if reuse.instances.is_empty() {
         directives_text(in source, in target.triple, in target.abi, in none)
     } else {
         let mut with_flags = ChunkSeq::new[u8]();
@@ -2484,11 +2539,11 @@ fn export_plan_input_discovered(
         Option::Some(graph) => discovered_vsys_paths(in graph),
         Option::None => return declined(DECLINE_LOAD),
     };
-    if target.abi.len() == 0 && (plain.inline.len() != 0 || vsys_paths.len() != 0) {
+    if target.abi.is_empty() && (!plain.inline.is_empty() || !vsys_paths.is_empty()) {
         return declined(DECLINE_TARGET);
     }
     for vi in 0..vsys_paths.len() {
-        let path = expand_path(in token(in vsys_paths, vi), in target);
+        let path = expand_path(in token(in vsys_paths.as_slice(), vi), in target);
         let text = match read_file(in path.as_slice()) {
             Option::Some(t) => t,
             Option::None => {
@@ -2537,7 +2592,7 @@ fn export_plan_input_discovered(
             Option::None => {},
         }
     }
-    let mut share = reuse.enabled && imports.len() == 0 && plain.instances.len() == 0;
+    let mut share = reuse.enabled && imports.is_empty() && plain.instances.is_empty();
     let encoded = match discovery {
         Option::Some(graph) =>
             match load_library_export_graph(in graph, in target.os.as_slice(), inout share)
@@ -2550,14 +2605,14 @@ fn export_plan_input_discovered(
     // A tensor library's front is kept for the native lowering, which lowers
     // the module again as it reassembles it. Without that sharing only the
     // instance wrappers' request step (`request_step_tensor`) reassembles it.
-    if reuse.tensor_source.len() != 0 && !share && plain.instances.len() == 0 {
+    if !reuse.tensor_source.is_empty() && !share && plain.instances.is_empty() {
         return declined(DECLINE_TENSOR);
     }
-    let mut front = if reuse.tensor_source.len() != 0 {
+    let mut front = if !reuse.tensor_source.is_empty() {
         assemble_tensor_library_front(
             in encoded.as_slice(),
             share,
-            in reuse.tensor_source.as_slice()
+            in reuse.tensor_source.as_slice(),
         )
     } else {
         assemble_library_front(in encoded.as_slice(), share)
@@ -2592,8 +2647,8 @@ fn export_plan_input_discovered(
     };
     // The export projection installs ABI-only declarations into its tables.
     // Shared native declarations always use the original tables.
-    add_box_prelude(inout cp.world, inout cp.names, inout cp.types, in front.modules);
-    add_handle_types(inout cp.world, inout cp.names, inout cp.types, in imports);
+    add_box_prelude(inout cp.world, inout cp.names, inout cp.types, in front.modules.as_slice());
+    add_handle_types(inout cp.world, inout cp.names, inout cp.types, in imports.as_slice());
     // The root module's public names (not qualified), as collected symbols.
     let names = assembly_public_names(in front.assembly);
     let mut public = ChunkSeq::new[bool]();
@@ -2621,15 +2676,6 @@ fn export_plan_input_discovered(
         };
         if public.try_get(w(f.name)) != Option::Some(true) {
             continue;
-        }
-        // A scalar constant is read as its value: no lowered body, no export
-        // (`native_export::plan_with`).
-        if cp.names.is_constant(f.name) && f.pn == 0 && f.gn == 0 {
-            if let Option::Some(m) = front.modules.try_get(w(f.mod_idx)) {
-                if module_body_is_literal(in m, f.body) {
-                    continue;
-                }
-            }
         }
         let mut dup = false;
         for j in 0..exported.len() {
@@ -2668,15 +2714,65 @@ fn export_plan_input_discovered(
                 Option::None => return declined(DECLINE_FIP),
             }
         }
-        insert_by_name(inout exported, in cp.fns, in cp.names, fi);
+        insert_by_name(inout exported, in cp.fns.as_slice(), in cp.names, fi);
+    }
+    let mut exported_consts = ChunkSeq::new[u64]();
+    for ci in 0..cp.constants.len() {
+        let c = match cp.constants.try_get(ci) {
+            Option::Some(c) => c,
+            Option::None => continue,
+        };
+        if c.untyped || has_path_separator(in cp.names, c.name) {
+            continue;
+        }
+        if public.try_get(w(c.name)) != Option::Some(true) && !(c.exported && c.mod_idx == 0) {
+            continue;
+        }
+        let mut dup = false;
+        for j in 0..exported_consts.len() {
+            match cp.constants.try_get(u64_at(in exported_consts, j)) {
+                Option::Some(g) => {
+                    if g.name == c.name {
+                        dup = true;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        if dup {
+            continue;
+        }
+        exported_consts.push(ci);
+        let mut at = exported_consts.len() -% 1;
+        loop {
+            if at == 0 {
+                break;
+            }
+            let prev_idx = u64_at(in exported_consts, at -% 1);
+            let prev_name = match cp.constants.try_get(prev_idx) {
+                Option::Some(p) => p.name,
+                Option::None => 0,
+            };
+            if name_cmp(in cp.names, prev_name, c.name) <= 0 {
+                break;
+            }
+            let _ = exported_consts.try_set(at, prev_idx);
+            let _ = exported_consts.try_set(at -% 1, ci);
+            at = at -% 1;
+        }
     }
     // Each instance is a generated monomorphic `pub fn <alias>` calling the
     // generic at its type arguments (Rust `instance_wrappers`).
     let mut wrappers: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for ii in 0..plain.instances.len() {
         let added = match plain.instances.try_get(ii) {
-            Option::Some(ins) =>
-                add_instance(inout cp, in public, inout exported, in ins, inout wrappers),
+            Option::Some(ins) => add_instance(
+                inout cp,
+                in public.as_slice(),
+                inout exported,
+                in ins,
+                inout wrappers,
+            ),
             Option::None => false,
         };
         if !added {
@@ -2684,6 +2780,7 @@ fn export_plan_input_discovered(
         }
     }
     let fns = cp.fns;
+    let constants = cp.constants;
     let params = cp.params;
     let names = cp.names;
     let types = cp.types;
@@ -2700,9 +2797,9 @@ fn export_plan_input_discovered(
         }
     }
     let mut e = Enc {
-        names: names,
-        types: types,
-        world: world,
+        names,
+        types,
+        world,
         ls: layouts_new(),
         ids: ChunkSeq::new[u32](),
         words: ChunkSeq::new[u64](),
@@ -2722,7 +2819,7 @@ fn export_plan_input_discovered(
                 match plain.inline.try_get(k) {
                     Option::Some(body) =>
                         put_import_as(inout head, in d, body.handler, in body.rust, body.has_rust),
-                    Option::None => put_import(inout head, in d, in plain.links),
+                    Option::None => put_import(inout head, in d, in plain.links.as_slice()),
                 }
             },
             Option::None => {},
@@ -2758,7 +2855,7 @@ fn export_plan_input_discovered(
             funcs.push(0);
         } else {
             funcs.push(1);
-            e.put_name(wrapping_sub(row.tail, 1), inout funcs);
+            e.put_name(row.tail -% 1, inout funcs);
         }
         funcs.push(w(row.n));
         for ei in 0..w(row.n) {
@@ -2784,7 +2881,7 @@ fn export_plan_input_discovered(
                     ty: 0,
                     surface_index: NONE32,
                     start: 0,
-                    end: 0
+                    end: 0,
                 },
             };
             e.put_name(p.name, inout funcs);
@@ -2794,6 +2891,19 @@ fn export_plan_input_discovered(
         }
         let id = e.ty(f.result);
         funcs.push(id);
+    }
+    if exported_consts.len() > 0 {
+        funcs.push(PLAN_CONSTANTS_TAG);
+        funcs.push(exported_consts.len());
+        for x in 0..exported_consts.len() {
+            let c = match constants.try_get(u64_at(in exported_consts, x)) {
+                Option::Some(c) => c,
+                Option::None => continue,
+            };
+            e.put_name(c.name, inout funcs);
+            let id = e.ty(c.ty);
+            funcs.push(id);
+        }
     }
     if e.declined != DECLINE_NONE {
         return declined(e.declined);
@@ -2807,14 +2917,11 @@ fn export_plan_input_discovered(
         }
     }
     r#out.extend(in funcs.as_slice());
-    let mut bytes = ChunkSeq::with_capacity[u8](wrapping_mul(r#out.len(), WORD_BYTES));
+    let mut bytes = ChunkSeq::with_capacity[u8](r#out.len() *% WORD_BYTES);
     for i in 0..r#out.len() {
         let word = u64_at(in r#out, i);
         for b in 0..WORD_BYTES {
-            bytes.push(wrapping_u8(wrapping_shr_u64(
-                word,
-                wrapping_u32(wrapping_mul(b, BYTE_BITS))
-            )));
+            bytes.push(wrapping_u8(wrapping_shr_u64(word, wrapping_u32(b *% BYTE_BITS))));
         }
     }
     if share {
@@ -2822,7 +2929,7 @@ fn export_plan_input_discovered(
         reuse.front = Option::Some(sink front);
         reuse.retained = true;
     }
-    PlanInput { declined: DECLINE_NONE, wrappers: wrappers, bytes: bytes, discovery: Option::None }
+    PlanInput { declined: DECLINE_NONE, wrappers, bytes, discovery: Option::None }
 }
 
 // The planner's answer (plan.ves `write_plan`) for the package at
@@ -2830,12 +2937,12 @@ fn export_plan_input_discovered(
 pub fn export_plan_dir(
     in root_dir: Slice[u8],
     in library: Slice[u8],
-    in triple: Slice[u8]
+    in triple: Slice[u8],
 ) -> (u8, ChunkSeq[u64]) eff [Ffi[StdFs]] {
     let (why, answer, _wrappers, _discovery) = export_plan_wrappers_dir(
         in root_dir,
         in library,
-        in triple
+        in triple,
     );
     (why, answer)
 }
@@ -2844,7 +2951,7 @@ pub fn export_plan_dir(
 fn export_plan_wrappers_dir(
     in root_dir: Slice[u8],
     in library: Slice[u8],
-    in triple: Slice[u8]
+    in triple: Slice[u8],
 ) -> (u8, ChunkSeq[u64], ChunkSeq[u8], Option[PackageGraph]) eff [Ffi[StdFs]] {
     let input = export_plan_input(in root_dir, in library, in triple);
     if input.declined != DECLINE_NONE {
@@ -2862,7 +2969,7 @@ pub fn export_files_dir(
     in library: Slice[u8],
     in triple: Slice[u8],
     has_types_path: bool,
-    in types_path: Slice[u8]
+    in types_path: Slice[u8],
 ) -> ExportFiles eff [Ffi[StdFs]] {
     export_selected_files_dir(
         in root_dir,
@@ -2871,7 +2978,7 @@ pub fn export_files_dir(
         has_types_path,
         in types_path,
         true,
-        true
+        true,
     )
 }
 
@@ -2882,7 +2989,7 @@ pub fn export_selected_files_dir(
     has_types_path: bool,
     in types_path: Slice[u8],
     write_interface: bool,
-    write_binding: bool
+    write_binding: bool,
 ) -> ExportFiles eff [Ffi[StdFs]] {
     export_selected_files_dir_instances(
         in root_dir,
@@ -2892,7 +2999,7 @@ pub fn export_selected_files_dir(
         in types_path,
         write_interface,
         write_binding,
-        in NO_INSTANCES.as_bytes()
+        in NO_INSTANCES.as_bytes(),
     )
 }
 
@@ -2910,7 +3017,7 @@ pub fn export_selected_files_dir_instances(
     in types_path: Slice[u8],
     write_interface: bool,
     write_binding: bool,
-    in instances: Slice[u8]
+    in instances: Slice[u8],
 ) -> ExportFiles eff [Ffi[StdFs]] {
     let discovery = discover_graph_compact(in root_dir);
     let mut reuse = export_reuse(false);
@@ -2924,7 +3031,7 @@ pub fn export_selected_files_dir_instances(
         write_interface,
         write_binding,
         in discovery,
-        inout reuse
+        inout reuse,
     );
     if files.declined == DECLINE_NONE {
         files.discovery = discovery;
@@ -2941,14 +3048,14 @@ pub fn export_selected_files_discovered(
     write_interface: bool,
     write_binding: bool,
     in discovery: Option[PackageGraph],
-    inout reuse: ExportReuse
+    inout reuse: ExportReuse,
 ) -> ExportFiles eff [Ffi[StdFs]] {
     let plan = export_plan_input_discovered(
         in root_dir,
         in library,
         in triple,
         in discovery,
-        inout reuse
+        inout reuse,
     );
     if plan.declined != DECLINE_NONE {
         let mut files = declined_files(plan.declined);
@@ -2975,12 +3082,12 @@ pub fn export_selected_files_discovered(
     };
     ExportFiles {
         declined: DECLINE_NONE,
-        interface: interface,
-        binding: binding,
-        native: native,
+        interface,
+        binding,
+        native,
         wrappers: plan.wrappers,
         discovery: Option::None,
-        refusal: ChunkSeq::new[u8]()
+        refusal: ChunkSeq::new[u8](),
     }
 }
 
@@ -2992,7 +3099,7 @@ fn declined_files(why: u8) -> ExportFiles {
         native: ChunkSeq::new[u8](),
         wrappers: ChunkSeq::new[u8](),
         discovery: Option::None,
-        refusal: ChunkSeq::new[u8]()
+        refusal: ChunkSeq::new[u8](),
     }
 }
 
@@ -3042,7 +3149,7 @@ test {
             in selected,
             inout names,
             inout effects,
-            inout words
+            inout words,
         )
             || effects.len() != 2
             || !names.spells(u32_at(in effects, 0), in "Ffi$Clock".as_bytes())
@@ -3088,21 +3195,21 @@ test {
         sources.push(library_source(in "Other", in "static", in "other"));
         sources.push(library_source(in "Clock", in "static", in "clock"));
         sources.push(library_source(in "Dynamic", in "dynamic", in "clock"));
-        let imports = static_imports(in packages, in sources);
+        let imports = static_imports(in packages.as_slice(), in sources.as_slice());
         let mut called = ChunkSeq::new[ChunkSeq[u8]]();
         called.push(text_of(in "Dynamic"));
         called.push(text_of(in "Other"));
         let mut err = ChunkSeq::new[u8]();
-        if object_error(in imports, in called, inout err) || err.len() != 0 {
+        if object_error(in imports.as_slice(), in called, inout err) || err.len() != 0 {
             return false;
         }
         called.clear();
         called.push(text_of(in "Alias"));
         called.push(text_of(in "Clock"));
-        object_error(in imports, in called, inout err)
+        object_error(in imports.as_slice(), in called, inout err)
             && same_bytes(
                 in err,
-                "jit: library Alias is provided by the objects of @app/runtime (`[package] objects`), which only `vesper build` links; build an executable instead"
+                "jit: library Alias is provided by the objects of @app/runtime (`[package] objects`), which only `vesper build` links; build an executable instead",
             )
     }
 }

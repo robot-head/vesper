@@ -1,37 +1,56 @@
 //! Native diagnostics for a region fault proven before emitting any user code.
 use @vesper/check-data::util::{add, inc, w};
-use @vesper/native-backend::aarch64::{encode_target as encode_aarch64};
-use @vesper/native-backend::coff::{coff_unwind};
-use @vesper/native-backend::elf::{text_object};
-use @vesper/native-backend::macho::{write_text};
+use @vesper/native-backend::aarch64::encode_target as encode_aarch64;
+use @vesper/native-backend::coff::coff_unwind;
+use @vesper/native-backend::elf::text_object;
+use @vesper/native-backend::macho::write_text;
 use @vesper/native-backend::scalar::{
-    BLOCK_LABEL, BLOCK_RETURN, CALL_ARGUMENT, CALL_VOID, CONSTANT, HEADER_WORDS, NO_VALUE,
-    RECORD_WORDS, SYMBOL_GOT, SYMBOL_RELATIVE, TRAP_VALUE, WINDOWS_ABI, encode_block,
-    encode_windows_function
+    BLOCK_LABEL,
+    BLOCK_RETURN,
+    CALL_ARGUMENT,
+    CALL_VOID,
+    CONSTANT,
+    HEADER_WORDS,
+    NO_VALUE,
+    RECORD_WORDS,
+    SYMBOL_GOT,
+    SYMBOL_RELATIVE,
+    TRAP_VALUE,
+    WINDOWS_ABI,
+    encode_block,
+    encode_windows_function,
 };
 use @vesper/place-ir::{FnRow, InstRow, Op, Pat, Tag};
-use @vesper/place-ir-lower::ast::{FnR};
-use @vesper/place-ir-lower::lower::{L};
+use @vesper/place-ir-lower::ast::FnR;
+use @vesper/place-ir-lower::lower::L;
 use self::call_graph::{
-    ARGUMENT_VALUE, HANDLE_ALIASES, HANDLE_FIRST_ALIAS, HANDLE_POOL, HANDLER_BODY_PREFIX,
-    PLAIN_READ_WORDS, READ_PATH, READ_PROJECTIONS, call_argument, lifted_function
+    ARGUMENT_VALUE,
+    HANDLER_BODY_PREFIX,
+    HANDLE_ALIASES,
+    HANDLE_FIRST_ALIAS,
+    HANDLE_POOL,
+    PLAIN_READ_WORDS,
+    READ_PATH,
+    READ_PROJECTIONS,
+    call_argument,
+    lifted_function,
 };
-use self::native::{NativeTarget};
-use self::patterns::{PATTERN_HEADER_WORDS};
+use self::native::NativeTarget;
+use self::patterns::PATTERN_HEADER_WORDS;
 use self::region::{RegionOp, RegionScope, allocation_bytes, box_payload, region_call, region_scope};
-use self::region_timeline::{discardable_payload};
+use self::region_timeline::discardable_payload;
 
 pub const REGION_FAULT_STATUS: u64 = 70;
-const STDERR_FD: u64 = 2;
+pub const STDERR_FD: u64 = 2;
 const WRITE_ARGUMENTS: u64 = 3;
 const WRITE_SYMBOL: u64 = 1;
 const EXIT_SYMBOL: u64 = 2;
 const MESSAGE_SYMBOL: u64 = 3;
-const MESSAGE_NAME: Str = "$region_fault_message";
+pub const MESSAGE_NAME: Str = "$region_fault_message";
 const EXIT_NAME: Str = "exit";
-const WRITE_NAME: Str = "write";
-const WINDOWS_WRITE_NAME: Str = "_write";
-const BOUND_MESSAGE: Str = "vesper: native region fault: region bound exhausted\n";
+pub const WRITE_NAME: Str = "write";
+pub const WINDOWS_WRITE_NAME: Str = "_write";
+pub const BOUND_MESSAGE: Str = "vesper: native region fault: region bound exhausted\n";
 const STALE_MESSAGE: Str = "vesper: native region fault: region handle is stale (rewound, reset or moved out)\n";
 const BIND_PATTERN: u64 = 1;
 const MAX_PATTERN_LEVELS: u64 = 16;
@@ -70,7 +89,7 @@ struct Prefix {
 }
 
 fn bind(in low: L, value: Witness, at: u64, end: u64, depth: u64, inout prefix: Prefix) -> u64 {
-    if depth == 0 || end < at || wrapping_sub(end, at) < PATTERN_HEADER_WORDS {
+    if depth == 0 || end < at || (end -% at) < PATTERN_HEADER_WORDS {
         return NO_VALUE;
     }
     let next = add(at, PATTERN_HEADER_WORDS);
@@ -101,7 +120,7 @@ fn bind(in low: L, value: Witness, at: u64, end: u64, depth: u64, inout prefix: 
             for i in 0..count {
                 let id = low.program.op(add(add(value.source, 1), i));
                 let field = prefix.values.try_get(id).unwrap_or(plain());
-                child = bind(in low, field, child, end, wrapping_sub(depth, 1), inout prefix);
+                child = bind(in low, field, child, end, depth -% 1, inout prefix);
                 if child == NO_VALUE {
                     return NO_VALUE;
                 }
@@ -112,7 +131,7 @@ fn bind(in low: L, value: Witness, at: u64, end: u64, depth: u64, inout prefix: 
     }
 }
 
-fn set_value(inout prefix: Prefix, inst: InstRow, value: Witness) -> bool {
+fn set_value(inout prefix.{values}: Prefix, inst: InstRow, value: Witness) -> bool {
     let id = w(inst.dest);
     if id >= prefix.values.len() {
         prefix.values.resize(inc(id), plain());
@@ -128,7 +147,7 @@ fn pure(in low: L, inst: InstRow, inout prefix: Prefix) -> bool {
                 && set_value(
                     inout prefix,
                     inst,
-                    Witness { kind: WitnessKind::Tuple, source: inst.a }
+                    Witness { kind: WitnessKind::Tuple, source: inst.a },
                 ),
         Op::Bind => {
             if inst.n < add(BIND_PATTERN, PATTERN_HEADER_WORDS) {
@@ -165,7 +184,7 @@ fn region_fault_in_body(in low: L, body: FnRow, in scope: RegionScope) -> u8 {
         used: 0,
         mark: NO_VALUE,
         mark_length: 0,
-        mark_used: 0
+        mark_used: 0,
     };
     for i in first.i0..add(first.i0, first.ic) {
         let inst = low.program.inst(i);
@@ -279,7 +298,7 @@ pub fn proven_region_fault(in low: L, f: FnR, row: FnRow) -> u8 {
 }
 
 fn record(inout words: ChunkSeq[u64], op: u64, first: u64, second: u64) -> u64 {
-    let value = wrapping_sub(words.len(), HEADER_WORDS) / RECORD_WORDS;
+    let value = (words.len() -% HEADER_WORDS) / RECORD_WORDS;
     words.push(op);
     words.push(first);
     words.push(second);
@@ -313,7 +332,7 @@ pub fn compile_region_fault(in name: Slice[u8], fault: u8, target: u8) -> ChunkS
         inout words,
         if windows { SYMBOL_RELATIVE } else { SYMBOL_GOT },
         MESSAGE_SYMBOL,
-        0
+        0,
     );
     let len = record(inout words, CONSTANT, message.as_bytes().len(), 0);
     let _ = record(inout words, CALL_ARGUMENT, fd, 0);

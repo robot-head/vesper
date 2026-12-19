@@ -13,27 +13,66 @@
 // which charges the sizes of the Rust records (`size_of`, checked by
 // tests/self_host_front_v2.rs).
 
-use self::{Tokens, Diags, P};
+use self::{Diags, P, Tokens};
+use self::diag::{diag_push, diags_new};
 use self::kinds::{
-    k_upper, k_lower, k_int, k_string, k_struct, k_enum, k_effect, k_fn, k_let, k_copy, k_affine,
-    k_linear, k_self_kw, k_true, k_false, k_l_paren, k_r_paren, k_l_brace, k_r_brace, k_l_bracket,
-    k_r_bracket, k_comma, k_semi, k_colon, k_colon_colon, k_arrow, k_eq, k_bang, k_eof, k_dollar,
-    k_dot_dot
+    k_affine,
+    k_arrow,
+    k_bang,
+    k_colon,
+    k_colon_colon,
+    k_comma,
+    k_copy,
+    k_dollar,
+    k_dot_dot,
+    k_effect,
+    k_enum,
+    k_eof,
+    k_eq,
+    k_false,
+    k_fn,
+    k_int,
+    k_l_brace,
+    k_l_bracket,
+    k_l_paren,
+    k_let,
+    k_linear,
+    k_lower,
+    k_r_brace,
+    k_r_bracket,
+    k_r_paren,
+    k_self_kw,
+    k_semi,
+    k_string,
+    k_struct,
+    k_true,
+    k_upper,
 };
-use self::util::{
-    inc, add, narrow, byte, u8_at, u32_at, u64_at, w32, saturating_add_u64, saturating_mul_u64
-};
-use self::diag::{diags_new, diag_push};
-use self::lex::{lex_with_limits, trivia_kind, token_end};
+use self::lex::{lex_with_limits, token_end, trivia_kind};
 use self::parse::{
-    pass_marker, ranged_parser, ranged_reset, source_header, source_item, parse_surface_tokens
+    parse_surface_tokens,
+    pass_marker,
+    ranged_parser,
+    ranged_reset,
+    source_header,
+    source_item,
 };
-use self::recover::{ranged_tokens};
-use self::tree::{NodeKind, tree_new, build_events};
+use self::recover::ranged_tokens;
+use self::tree::{NodeKind, build_events, tree_new};
+use self::util::{
+    add,
+    byte,
+    inc,
+    narrow,
+    saturating_add_u64,
+    saturating_mul_u64,
+    u32_at,
+    u64_at,
+    u8_at,
+    w32,
+};
 
-fn none() -> u64 {
-    18446744073709551615
-}
+fn none() -> u64 { 18446744073709551615 }
 
 // ---------------------------------------------------------------- limits
 
@@ -47,7 +86,7 @@ pub copy struct MacroLimits {
     pub max_parameters: u64,
     pub max_depth: u64,
     pub max_metadata_bytes: u64,
-    pub max_work: u64
+    pub max_work: u64,
 }
 
 // `Limits::default()`.
@@ -61,7 +100,7 @@ pub fn macro_limits_default() -> MacroLimits {
         max_parameters: 8,
         max_depth: 48,
         max_metadata_bytes: 1048576,
-        max_work: 16777216
+        max_work: 16777216,
     }
 }
 
@@ -76,7 +115,7 @@ pub fn macro_limits_hard() -> MacroLimits {
         max_parameters: 32,
         max_depth: 128,
         max_metadata_bytes: 16777216,
-        max_work: 134217728
+        max_work: 134217728,
     }
 }
 
@@ -91,7 +130,7 @@ pub fn macro_limits_hard() -> MacroLimits {
 pub copy struct MacroError {
     pub code: u64,
     pub start: u64,
-    pub end: u64
+    pub end: u64,
 }
 
 pub const ME_INVALID_LIMITS: u64 = 1;
@@ -151,7 +190,7 @@ pub fn macro_error_text(code: u64) -> String {
 }
 
 fn raise(code: u64, start: u64, end: u64) eff [Fail[MacroError]] {
-    Fail::raise(MacroError { code: code, start: start, end: end });
+    Fail::raise(MacroError { code, start, end });
 }
 
 fn budget_err(r: u64) eff [Fail[MacroError]] {
@@ -214,7 +253,7 @@ struct Mp {
     supports: ChunkSeq[u64],
     work: u64,
     meta: u64,
-    lim: MacroLimits
+    lim: MacroLimits,
 }
 
 fn mp_new(in t: Tokens, lim: MacroLimits) -> Mp {
@@ -225,7 +264,7 @@ fn mp_new(in t: Tokens, lim: MacroLimits) -> Mp {
         }
     }
     Mp {
-        sig: sig,
+        sig,
         pos: 0,
         defs: ChunkSeq::new[u64](),
         params: ChunkSeq::new[u64](),
@@ -236,29 +275,33 @@ fn mp_new(in t: Tokens, lim: MacroLimits) -> Mp {
         supports: ChunkSeq::new[u64](),
         work: 0,
         meta: 0,
-        lim: lim
+        lim,
     }
 }
 
 // `Budget::work`.
-fn work(inout m: Mp, n: u64) eff [Fail[MacroError]] {
+fn work(inout m.{work, lim.max_work}: Mp, n: u64) eff [Fail[MacroError]] {
     m.work = saturating_add_u64(m.work, n);
     bound(m.work, m.lim.max_work, R_WORK);
 }
 
 // `Budget::metadata`.
-fn metadata(inout m: Mp, n: u64) eff [Fail[MacroError]] {
+fn metadata(inout m.{meta, lim.max_metadata_bytes}: Mp, n: u64) eff [Fail[MacroError]] {
     m.meta = saturating_add_u64(m.meta, n);
     bound(m.meta, m.lim.max_metadata_bytes, R_METADATA);
 }
 
 // `Budget::stage`: a parser stage over `tokens` tokens and `bytes` bytes.
-fn stage(inout m: Mp, tokens: u64, bytes: u64) eff [Fail[MacroError]] {
+fn stage(
+    inout m.{lim.max_metadata_bytes, lim.max_work, meta, work, lim.max_depth}: Mp,
+    tokens: u64,
+    bytes: u64,
+) eff [Fail[MacroError]] {
     let depth = m.lim.max_depth;
     let per_token = saturating_mul_u64(saturating_mul_u64(tokens, 64), depth);
     metadata(
         inout m,
-        saturating_add_u64(per_token, saturating_mul_u64(saturating_mul_u64(bytes, 2), depth))
+        saturating_add_u64(per_token, saturating_mul_u64(saturating_mul_u64(bytes, 2), depth)),
     );
     work(inout m, saturating_add_u64(per_token, saturating_mul_u64(bytes, 8)));
 }
@@ -268,7 +311,7 @@ fn raw(in m: Mp, j: u64) -> u64 {
     if j < m.sig.len() {
         w32(in m.sig, j)
     } else {
-        w32(in m.sig, wrapping_sub(m.sig.len(), 1))
+        w32(in m.sig, m.sig.len() -% 1)
     }
 }
 
@@ -294,10 +337,10 @@ fn fail_here(in m: Mp, in t: Tokens, code: u64) eff [Fail[MacroError]] {
 }
 
 fn same_text(in src: Slice[u8], a: u64, ae: u64, b: u64, be: u64) -> bool {
-    if wrapping_sub(ae, a) != wrapping_sub(be, b) {
+    if (ae -% a) != (be -% b) {
         return false;
     }
-    for i in 0..wrapping_sub(ae, a) {
+    for i in 0..(ae -% a) {
         if byte(in src, add(a, i)) != byte(in src, add(b, i)) {
             return false;
         }
@@ -306,7 +349,7 @@ fn same_text(in src: Slice[u8], a: u64, ae: u64, b: u64, be: u64) -> bool {
 }
 
 fn text_is(in src: Slice[u8], s: u64, e: u64, in w: Slice[u8]) -> bool {
-    if wrapping_sub(e, s) != w.len() {
+    if (e -% s) != w.len() {
         return false;
     }
     for i in 0..w.len() {
@@ -342,12 +385,8 @@ fn expect(inout m: Mp, in t: Tokens, k: u8) -> (u64, u64) eff [Fail[MacroError]]
     bump(inout m, in t)
 }
 
-fn word_expect(
-    inout m: Mp,
-    in t: Tokens,
-    in src: Slice[u8],
-    in w: Slice[u8]
-) -> (u64, u64) eff [Fail[MacroError]] {
+fn word_expect(inout m: Mp, in t: Tokens, in src: Slice[u8], in w: Slice[u8]) -> (u64, u64)
+    eff [Fail[MacroError]] {
     if !word(in m, in t, in src, in w) {
         fail_here(in m, in t, ME_SYNTAX);
     }
@@ -356,11 +395,7 @@ fn word_expect(
 
 // `end`: the end of the last consumed token.
 fn prev_end(in m: Mp, in t: Tokens) -> u64 {
-    let j = if m.pos == 0 {
-        0
-    } else {
-        wrapping_sub(m.pos, 1)
-    };
+    let j = if m.pos == 0 { 0 } else { m.pos -% 1 };
     se(in m, in t, j)
 }
 
@@ -369,15 +404,15 @@ fn defs_len(in m: Mp) -> u64 {
 }
 
 fn def_word(in m: Mp, d: u64, f: u64) -> u64 {
-    u64_at(in m.defs, add(wrapping_mul(d, 8), f))
+    u64_at(in m.defs, add(d *% 8, f))
 }
 
-fn set_def_word(inout m: Mp, d: u64, f: u64, v: u64) {
-    m.defs.try_set(add(wrapping_mul(d, 8), f), v);
+fn set_def_word(inout m.{defs}: Mp, d: u64, f: u64, v: u64) {
+    m.defs.try_set(add(d *% 8, f), v);
 }
 
 fn param_word(in m: Mp, i: u64, f: u64) -> u64 {
-    u64_at(in m.params, add(wrapping_mul(i, 4), f))
+    u64_at(in m.params, add(i *% 4, f))
 }
 
 // `push_def`: `macro name($x: expr, ..) -> expr { quote { e } }`.
@@ -389,7 +424,7 @@ fn push_def(inout m: Mp, in t: Tokens, in src: Slice[u8]) eff [Fail[MacroError]]
     for d in 0..defs_len(in m) {
         let ds = def_word(in m, d, 0);
         let de = def_word(in m, d, 1);
-        work(inout m, add(wrapping_sub(de, ds), wrapping_sub(ne, ns)));
+        work(inout m, add(de -% ds, ne -% ns));
         if same_text(in src, ds, de, ns, ne) {
             raise(ME_DUPLICATE_NAME, ns, ne);
         }
@@ -411,7 +446,7 @@ fn push_def(inout m: Mp, in t: Tokens, in src: Slice[u8]) eff [Fail[MacroError]]
             let q = add(first, j);
             let qs = param_word(in m, q, 0);
             let qe = param_word(in m, q, 1);
-            work(inout m, add(wrapping_sub(qe, qs), wrapping_sub(pne, pn)));
+            work(inout m, add(qe -% qs, pne -% pn));
             if same_text(in src, qs, qe, pn, pne) {
                 raise(ME_DUPLICATE_NAME, pn, pne);
             }
@@ -477,16 +512,16 @@ fn matching(inout m: Mp, in t: Tokens, start: u64) -> u64 eff [Fail[MacroError]]
             bound(inc(stack.len()), m.lim.max_depth, R_DEPTH);
             stack.push(k);
         } else if is_close(k) {
-            if stack.len() == 0 {
+            if stack.is_empty() {
                 fail_here(in m, in t, ME_SYNTAX);
             }
-            let top = wrapping_sub(stack.len(), 1);
+            let top = stack.len() -% 1;
             let open = u8_at(in stack, top);
             stack.truncate(top);
             if !closes(open, k) {
                 fail_here(in m, in t, ME_SYNTAX);
             }
-            if stack.len() == 0 {
+            if stack.is_empty() {
                 return at;
             }
         } else if k == k_eof() {
@@ -509,7 +544,7 @@ fn ranged_failure(in p: P, status: u64, at: u64, at_end: u64) eff [Fail[MacroErr
     } else {
         ME_SYNTAX
     };
-    if p.d.code.len() == 0 {
+    if p.d.code.is_empty() {
         raise(code, none(), none());
     }
     raise(code, w32(in p.d.start, 0), w32(in p.d.end, 0));
@@ -517,7 +552,7 @@ fn ranged_failure(in p: P, status: u64, at: u64, at_end: u64) eff [Fail[MacroErr
 
 // `parse_source_item` over the tokens `first..last`.
 fn source_item_at(inout rp: P, in t: Tokens, first: u64, last: u64) eff [Fail[MacroError]] {
-    let eof = token_end(in t, wrapping_sub(last, 1));
+    let eof = token_end(in t, last -% 1);
     ranged_reset(inout rp, ranged_tokens(in t, first, last, eof));
     let status = source_item(inout rp);
     if status != 0 {
@@ -558,9 +593,9 @@ fn function(inout m: Mp, inout rp: P, in t: Tokens, in src: Slice[u8]) eff [Fail
     let end = se(in m, in t, close);
     let first = raw(in m, begin);
     let header_end = inc(raw(in m, body));
-    stage(inout m, wrapping_sub(header_end, first), wrapping_sub(body_start, start_byte));
+    stage(inout m, header_end -% first, body_start -% start_byte);
     // `parse_source_header`.
-    let eof = token_end(in t, wrapping_sub(header_end, 1));
+    let eof = token_end(in t, header_end -% 1);
     ranged_reset(inout rp, ranged_tokens(in t, first, header_end, eof));
     let mut generic = false;
     let status = source_header(inout rp, inout generic);
@@ -570,10 +605,7 @@ fn function(inout m: Mp, inout rp: P, in t: Tokens, in src: Slice[u8]) eff [Fail
     let notes = rp.param_notes.len() >> 2;
     let mut has_macro = false;
     for i in body..close {
-        if i > body
-            && sk(in m, in t, i) == k_bang()
-            && sk(in m, in t, wrapping_sub(i, 1)) == k_lower()
-        {
+        if i > body && sk(in m, in t, i) == k_bang() && sk(in m, in t, i -% 1) == k_lower() {
             has_macro = true;
             break;
         }
@@ -584,7 +616,7 @@ fn function(inout m: Mp, inout rp: P, in t: Tokens, in src: Slice[u8]) eff [Fail
         work(inout m, notes);
         let mut projected = false;
         for i in 0..notes {
-            if u64_at(in rp.param_notes, add(wrapping_mul(i, 4), 3)) != 0 {
+            if u64_at(in rp.param_notes, add(i *% 4, 3)) != 0 {
                 projected = true;
             }
         }
@@ -595,19 +627,19 @@ fn function(inout m: Mp, inout rp: P, in t: Tokens, in src: Slice[u8]) eff [Fail
         // Reject original duplicate names before any later alpha-renaming
         // could turn an invalid header into distinct valid bindings.
         for i in 0..notes {
-            let a = u64_at(in rp.param_notes, add(wrapping_mul(i, 4), 2));
+            let a = u64_at(in rp.param_notes, add(i *% 4, 2));
             let a_s = w32(in t.start, add(a, first));
             let a_e = token_end(in t, add(a, first));
             for j in 0..i {
-                let b = u64_at(in rp.param_notes, add(wrapping_mul(j, 4), 2));
+                let b = u64_at(in rp.param_notes, add(j *% 4, 2));
                 let b_s = w32(in t.start, add(b, first));
                 let b_e = token_end(in t, add(b, first));
-                work(inout m, add(wrapping_sub(a_e, a_s), wrapping_sub(b_e, b_s)));
+                work(inout m, add(a_e -% a_s, b_e -% b_s));
                 if same_text(in src, a_s, a_e, b_s, b_e) {
                     raise(
                         ME_DUPLICATE_NAME,
-                        u64_at(in rp.param_notes, wrapping_mul(i, 4)),
-                        u64_at(in rp.param_notes, inc(wrapping_mul(i, 4)))
+                        u64_at(in rp.param_notes, i *% 4),
+                        u64_at(in rp.param_notes, inc(i *% 4)),
                     );
                 }
             }
@@ -623,13 +655,13 @@ fn function(inout m: Mp, inout rp: P, in t: Tokens, in src: Slice[u8]) eff [Fail
         }
     } else {
         let last = inc(raw(in m, close));
-        stage(inout m, wrapping_sub(last, first), wrapping_sub(end, start_byte));
+        stage(inout m, last -% first, end -% start_byte);
         source_item_at(inout rp, in t, first, last);
         m.supports.push(first);
         m.supports.push(last);
         m.pos = inc(close);
     }
-    let count = wrapping_sub(m.invs.len() >> 3, inv_start);
+    let count = (m.invs.len() >> 3) -% inv_start;
     metadata(inout m, saturating_mul_u64(count, SIZE_INVOCATION_ID));
     work(inout m, saturating_mul_u64(inc(fi), SIZE_SPAN_VEC));
     m.funs.push(start_byte);
@@ -639,7 +671,7 @@ fn function(inout m: Mp, inout rp: P, in t: Tokens, in src: Slice[u8]) eff [Fail
     m.funs.push(inv_start);
     m.funs.push(count);
     m.funs.push(names_first);
-    m.funs.push(wrapping_sub(m.names.len() >> 1, names_first));
+    m.funs.push((m.names.len() >> 1) -% names_first);
 }
 
 // `parameter_names`: the actual name token of each header parameter, in
@@ -655,15 +687,15 @@ fn parameter_names(
     begin: u64,
     body: u64,
     hs: u64,
-    he: u64
+    he: u64,
 ) eff [Fail[MacroError]] {
     let n = rp.param_notes.len() >> 2;
-    work(inout m, add(wrapping_sub(body, begin), saturating_mul_u64(n, 4)));
+    work(inout m, add(body -% begin, saturating_mul_u64(n, 4)));
     metadata(inout m, saturating_mul_u64(n, SIZE_SPAN));
     let mut cursor = begin;
     let mut previous_end = hs;
     for i in 0..n {
-        let at = wrapping_mul(i, 4);
+        let at = i *% 4;
         let ps = u64_at(in rp.param_notes, at);
         let pe = u64_at(in rp.param_notes, inc(at));
         let name = add(u64_at(in rp.param_notes, add(at, 2)), first);
@@ -690,7 +722,7 @@ fn parameter_names(
         let te = se(in m, in t, cursor);
         let ns = w32(in t.start, name);
         let ne = token_end(in t, name);
-        work(inout m, add(wrapping_sub(te, ts), wrapping_sub(ne, ns)));
+        work(inout m, add(te -% ts, ne -% ns));
         let k = sk(in m, in t, cursor);
         if (k != k_lower() && k != k_self_kw())
             || ts < ps
@@ -729,11 +761,8 @@ fn support(inout m: Mp, inout rp: P, in t: Tokens) eff [Fail[MacroError]] {
             let end = matching(inout m, in t, at);
             let first = raw(in m, begin);
             let last = inc(raw(in m, end));
-            let bytes = wrapping_sub(
-                token_end(in t, wrapping_sub(last, 1)),
-                w32(in t.start, first)
-            );
-            stage(inout m, wrapping_sub(last, first), bytes);
+            let bytes = token_end(in t, last -% 1) -% w32(in t.start, first);
+            stage(inout m, last -% first, bytes);
             source_item_at(inout rp, in t, first, last);
             m.supports.push(first);
             m.supports.push(last);
@@ -759,14 +788,8 @@ fn is_name(k: u8) -> bool {
 }
 
 // `expr`: one expression of the macro profile.
-fn expr(
-    inout m: Mp,
-    in t: Tokens,
-    in src: Slice[u8],
-    mode: u64,
-    arg: u64,
-    depth: u64
-) eff [Fail[MacroError]] {
+fn expr(inout m: Mp, in t: Tokens, in src: Slice[u8], mode: u64, arg: u64, depth: u64)
+    eff [Fail[MacroError]] {
     bound(depth, m.lim.max_depth, R_DEPTH);
     work(inout m, 1);
     let name_start = m.pos;
@@ -801,7 +824,7 @@ fn expr(
             let q = add(pf, j);
             let qs = param_word(in m, q, 0);
             let qe = param_word(in m, q, 1);
-            work(inout m, add(wrapping_sub(qe, qs), wrapping_sub(ne, ns)));
+            work(inout m, add(qe -% qs, ne -% ns));
             if same_text(in src, qs, qe, ns, ne) {
                 found = true;
                 break;
@@ -931,14 +954,12 @@ pub struct MacroSource {
     pub invs: ChunkSeq[u64],
     pub args: ChunkSeq[u64],
     pub supports: ChunkSeq[u64],
-    pub t: Tokens
+    pub t: Tokens,
 }
 
 // `macro_source::parse(source, limits)`.
-pub fn parse_macro_source(
-    in src: Slice[u8],
-    lim: MacroLimits
-) -> MacroSource eff [Fail[MacroError]] {
+pub fn parse_macro_source(in src: Slice[u8], lim: MacroLimits) -> MacroSource
+    eff [Fail[MacroError]] {
     let n = src.len();
     preflight(in lim, n);
     let mut d = diags_new();
@@ -952,7 +973,7 @@ pub fn parse_macro_source(
     };
     metadata(
         inout m,
-        saturating_add_u64(n, saturating_mul_u64(potential, add(SIZE_TOKEN, SIZE_USIZE)))
+        saturating_add_u64(n, saturating_mul_u64(potential, add(SIZE_TOKEN, SIZE_USIZE))),
     );
     if t.rejected {
         raise(ME_LEXICAL, none(), none());
@@ -960,7 +981,7 @@ pub fn parse_macro_source(
     if t.limited {
         budget_err(R_TOKENS);
     }
-    if d.code.len() != 0 {
+    if !d.code.is_empty() {
         raise(ME_LEXICAL, w32(in d.start, 0), w32(in d.end, 0));
     }
     let mut rp = ranged_parser(in src, inc(t.sym_start.len()), lim.max_depth);
@@ -992,7 +1013,7 @@ pub fn parse_macro_source(
     }
     let ninv = m.invs.len() >> 3;
     for i in 0..ninv {
-        let at = wrapping_mul(i, 8);
+        let at = i *% 8;
         let ns = u64_at(in m.invs, add(at, 2));
         let ne = u64_at(in m.invs, add(at, 3));
         let mut found = none();
@@ -1000,7 +1021,7 @@ pub fn parse_macro_source(
         for d in 0..defs_len(in m) {
             let ds = def_word(in m, d, 0);
             let de = def_word(in m, d, 1);
-            work(inout m, add(wrapping_sub(de, ds), wrapping_sub(ne, ns)));
+            work(inout m, add(de -% ds, ne -% ns));
             if same_text(in src, ds, de, ns, ne) {
                 found = d;
                 arity = def_word(in m, d, 7);
@@ -1023,7 +1044,7 @@ pub fn parse_macro_source(
         invs: m.invs,
         args: m.args,
         supports: m.supports,
-        t: t
+        t,
     }
 }
 
@@ -1066,13 +1087,13 @@ fn nested_call_sugar(
     in src: Slice[u8],
     a: u64,
     b: u64,
-    in heads: ChunkSeq[u64]
+    in heads: ChunkSeq[u64],
 ) -> Option[bool] eff [Fail[MacroError]] {
-    if b <= a || wrapping_sub(b, a) < 2 {
+    if b <= a || (b -% a) < 2 {
         return Option::Some(false);
     }
     let mut sugar = false;
-    for i in a..wrapping_sub(b, 1) {
+    for i in a..(b -% 1) {
         let k = sk(in m, in t, i);
         if (k == k_lower() || k == k_upper()) && sk(in m, in t, inc(i)) == k_bang() {
             if !has_sugar_head(inout m, in src, in heads, ss(in m, in t, i), se(in m, in t, i)) {
@@ -1090,7 +1111,7 @@ fn check_arity(inout m: Mp, in src: Slice[u8], s: u64, e: u64, arity: u64) eff [
     for d in 0..defs_len(in m) {
         let ds = def_word(in m, d, 0);
         let de = def_word(in m, d, 1);
-        work(inout m, add(wrapping_sub(e, s), wrapping_sub(de, ds)));
+        work(inout m, add(e -% s, de -% ds));
         if same_text(in src, s, e, ds, de) {
             if arity != none() && arity != def_word(in m, d, 7) {
                 raise(ME_ARITY, s, e);
@@ -1110,7 +1131,7 @@ fn template_calls(
     a: u64,
     b: u64,
     in sugar_heads: ChunkSeq[u64],
-    inout count: u64
+    inout count: u64,
 ) eff [Fail[MacroError]] {
     m.pos = a;
     loop {
@@ -1119,7 +1140,7 @@ fn template_calls(
         }
         if kind(in m, in t) != k_lower()
             || sk(in m, in t, inc(m.pos)) != k_bang()
-            || (m.pos > a && sk(in m, in t, wrapping_sub(m.pos, 1)) == k_dollar())
+            || (m.pos > a && sk(in m, in t, m.pos -% 1) == k_dollar())
         {
             bump(inout m, in t);
             continue;
@@ -1129,11 +1150,11 @@ fn template_calls(
             in src,
             in sugar_heads,
             ss(in m, in t, m.pos),
-            se(in m, in t, m.pos)
+            se(in m, in t, m.pos),
         ) {
             m.pos = add(m.pos, 2);
             expect(inout m, in t, k_l_paren());
-            m.pos = inc(matching(inout m, in t, wrapping_sub(m.pos, 1)));
+            m.pos = inc(matching(inout m, in t, m.pos -% 1));
             continue;
         }
         count = inc(count);
@@ -1193,7 +1214,7 @@ struct Nodes {
     parent: ChunkSeq[u32],
     start: ChunkSeq[u32],
     end: ChunkSeq[u32],
-    sub_end: ChunkSeq[u64]
+    sub_end: ChunkSeq[u64],
 }
 
 fn nodes_of(in t: Tokens, in ev: ChunkSeq[u32]) -> Nodes {
@@ -1207,15 +1228,15 @@ fn nodes_of(in t: Tokens, in ev: ChunkSeq[u32]) -> Nodes {
     for j in 0..n {
         let parent = w32(in tree.node_parent, j);
         loop {
-            if open.len() == 0 {
+            if open.is_empty() {
                 break;
             }
-            let top = u64_at(in open, wrapping_sub(open.len(), 1));
+            let top = u64_at(in open, open.len() -% 1);
             if top == parent {
                 break;
             }
             sub_end.try_set(top, j);
-            open.truncate(wrapping_sub(open.len(), 1));
+            open.truncate(open.len() -% 1);
         }
         open.push(j);
     }
@@ -1224,7 +1245,7 @@ fn nodes_of(in t: Tokens, in ev: ChunkSeq[u32]) -> Nodes {
         parent: tree.node_parent,
         start: tree.node_start,
         end: tree.node_end,
-        sub_end: sub_end
+        sub_end,
     }
 }
 
@@ -1244,13 +1265,13 @@ fn surface_call(
     in src: Slice[u8],
     in nodes: Nodes,
     node: u64,
-    in heads: ChunkSeq[u64]
+    in heads: ChunkSeq[u64],
 ) eff [Fail[MacroError]] {
     let start = sig_at(in m, in t, w32(in nodes.start, node));
     let ns = ss(in m, in t, start);
     let ne = se(in m, in t, start);
     let end = sig_at(in m, in t, w32(in nodes.end, node));
-    let prior = wrapping_sub(end, 2);
+    let prior = end -% 2;
     if sk(in m, in t, prior) == k_comma() {
         raise(ME_SYNTAX, ss(in m, in t, prior), se(in m, in t, prior));
     }
@@ -1265,7 +1286,7 @@ fn surface_call(
         let be = w32(in nodes.end, j);
         let a = sig_at(in m, in t, bs);
         let b = sig_at(in m, in t, be);
-        work(inout m, wrapping_sub(b, a));
+        work(inout m, b -% a);
         let has_call_sugar = match nested_call_sugar(inout m, in t, in src, a, b, in heads) {
             Option::Some(sugar) => sugar,
             Option::None => {
@@ -1317,7 +1338,7 @@ fn sugar_heads(in m: Mp, in t: Tokens, in src: Slice[u8], in nodes: Nodes) -> Ch
                             in src,
                             ss(in m, in t, sort),
                             se(in m, in t, sort),
-                            in "call".as_bytes()
+                            in "call".as_bytes(),
                         )
                     {
                         result.push(ss(in m, in t, inc(i)));
@@ -1331,7 +1352,7 @@ fn sugar_heads(in m: Mp, in t: Tokens, in src: Slice[u8], in nodes: Nodes) -> Ch
                 in src,
                 ss(in m, in t, start),
                 se(in m, in t, start),
-                in "pub".as_bytes()
+                in "pub".as_bytes(),
             ) {
                 inc(start)
             } else {
@@ -1342,7 +1363,7 @@ fn sugar_heads(in m: Mp, in t: Tokens, in src: Slice[u8], in nodes: Nodes) -> Ch
             }
             for i in inc(begin)..end {
                 let separator = sk(in m, in t, i);
-                let prior = wrapping_sub(i, 1);
+                let prior = i -% 1;
                 if (separator == k_comma() || separator == k_r_brace() || separator == k_semi())
                     && sk(in m, in t, prior) == k_lower()
                 {
@@ -1355,22 +1376,17 @@ fn sugar_heads(in m: Mp, in t: Tokens, in src: Slice[u8], in nodes: Nodes) -> Ch
     result
 }
 
-fn has_sugar_head(
-    inout m: Mp,
-    in src: Slice[u8],
-    in heads: ChunkSeq[u64],
-    s: u64,
-    e: u64
-) -> bool eff [Fail[MacroError]] {
+fn has_sugar_head(inout m: Mp, in src: Slice[u8], in heads: ChunkSeq[u64], s: u64, e: u64) -> bool
+    eff [Fail[MacroError]] {
     for i in 0..(heads.len() >> 1) {
         let start = u64_at(in heads, i << 1);
         let end = u64_at(in heads, inc(i << 1));
-        work(inout m, wrapping_sub(e, s));
+        work(inout m, e -% s);
         if same_text(in src, start, end, s, e) {
             for d in 0..defs_len(in m) {
                 let ds = def_word(in m, d, 0);
                 let de = def_word(in m, d, 1);
-                work(inout m, add(wrapping_sub(e, s), wrapping_sub(de, ds)));
+                work(inout m, add(e -% s, de -% ds));
                 if same_text(in src, s, e, ds, de) {
                     return false;
                 }
@@ -1387,7 +1403,7 @@ pub fn has_call_sugar(
     in src: Slice[u8],
     in t: Tokens,
     in events: ChunkSeq[u32],
-    limits: MacroLimits
+    limits: MacroLimits,
 ) -> bool {
     let nodes = nodes_of(in t, in events);
     let m = mp_new(in t, limits);
@@ -1426,7 +1442,7 @@ pub fn validate_surface(
     in src: Slice[u8],
     in t: Tokens,
     in ev: ChunkSeq[u32],
-    lim: MacroLimits
+    lim: MacroLimits,
 ) -> MacroError {
     let nodes = nodes_of(in t, in ev);
     if !has_macro_node(in nodes) {
@@ -1441,12 +1457,8 @@ pub fn validate_surface(
     }
 }
 
-fn validate_nodes(
-    in src: Slice[u8],
-    in t: Tokens,
-    in nodes: Nodes,
-    lim: MacroLimits
-) eff [Fail[MacroError]] {
+fn validate_nodes(in src: Slice[u8], in t: Tokens, in nodes: Nodes, lim: MacroLimits)
+    eff [Fail[MacroError]] {
     preflight(in lim, src.len());
     bound(t.kind.len(), lim.max_tokens, R_TOKENS);
     let mut m = mp_new(in t, lim);
@@ -1500,7 +1512,7 @@ fn contains_word(in b: Slice[u8], in w: Slice[u8]) -> bool {
     if b.len() < w.len() {
         return false;
     }
-    for i in 0..inc(wrapping_sub(b.len(), w.len())) {
+    for i in 0..inc(b.len() -% w.len()) {
         let mut same = true;
         for j in 0..w.len() {
             if byte(in b, add(i, j)) != byte(in w, j) {
@@ -1526,10 +1538,10 @@ pub fn parse_macro_surface_tokens(
     max_diag: u64,
     max_depth: u64,
     include_tests: bool,
-    lim: MacroLimits
+    lim: MacroLimits,
 ) -> P {
     let mut p = parse_surface_tokens(in source, sink t, sink d, max_diag, max_depth, include_tests);
-    if p.d.code.len() == 0
+    if p.d.code.is_empty()
         && (contains_byte(in source, 33) || contains_word(in source, in "macro".as_bytes()))
     {
         let e = validate_surface(in source, in p.t, in p.ev, lim);

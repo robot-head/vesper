@@ -1,21 +1,40 @@
 // Recognize local accumulators for the standard comprehension rules.
 // Package candidates must still pass checked replay with their imports.
 use @vesper/ast::{
-    ArgNode, Ast, ExprNode, PatNode, StmtNode, expr_at, list_at, list_len, lit_at, none, pat_at,
-    type_at, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_LITERAL, EX_NAME, LIT_BOOL, LIT_INT,
-    TYPE_NAMED
+    ArgNode,
+    Ast,
+    ExprNode,
+    PatNode,
+    StmtNode,
+    expr_at,
+    list_at,
+    list_len,
+    lit_at,
+    none,
+    pat_at,
+    type_at,
+    EX_BINARY,
+    EX_BLOCK,
+    EX_CALL,
+    EX_FIELD,
+    EX_IF,
+    EX_LITERAL,
+    EX_NAME,
+    LIT_BOOL,
+    LIT_INT,
+    TYPE_NAMED,
 };
-use @vesper/ast::lower::{lower_surface_source_limits};
-use @vesper/check-data::types::{TyKind};
+use @vesper-std/arena::idx_from_raw;
+use @vesper/ast::lower::lower_surface_source_limits;
+use @vesper/check-data::types::TyKind;
 use @vesper/check-lower-input::{LintWorld, lint_fn_node, lint_name_bytes, lint_sorted_functions};
-use @vesper/front::diag::{diags_new};
+use @vesper/front::diag::diags_new;
 use @vesper/front::kinds::{k_block_comment, k_comment, k_eof};
 use @vesper/front::lex::{lex_sugar_raw_with_limits, max_diagnostics, max_tokens, trivia_kind};
-use @vesper/sugar::reverse::{ReverseSugarMatch};
-use @vesper-std/arena::{idx_from_raw};
-use self::idioms::{IdiomFinding, push_children};
+use @vesper/sugar::reverse::ReverseSugarMatch;
+use self::idioms::{IdiomFinding, expression_walk};
 use self::perf_lints::{loop_element_read, pure_projection, wrapping_operands};
-use self::preflight::{MAX_SOURCE_BYTES};
+use self::preflight::MAX_SOURCE_BYTES;
 
 pub const COMPREHENSION: u64 = 503;
 const VARIANT_SUM: u8 = 0;
@@ -45,7 +64,7 @@ copy struct Accumulator {
 fn statement(in a: Ast, block: ExprNode, index: u64) -> StmtNode {
     a.stmts.get_or(
         idx_from_raw[StmtNode](list_at(in a, block.a, index)),
-        StmtNode { kind: 0, pat: none(), ty: none(), value: none(), mutable: false }
+        StmtNode { kind: 0, pat: none(), ty: none(), value: none(), mutable: false },
     )
 }
 
@@ -95,7 +114,7 @@ fn numeric_projection(in a: Ast, e: ExprNode, element: u32, depth: u64) -> bool 
     {
         return false;
     }
-    let child = wrapping_add(depth, 1);
+    let child = depth +% 1;
     numeric_projection(in a, expr_at(in a, e.b), element, child)
         && numeric_projection(in a, expr_at(in a, e.c), element, child)
 }
@@ -116,7 +135,7 @@ fn count_predicate(in a: Ast, e: ExprNode, element: u32, depth: u64) -> bool {
     let left = expr_at(in a, e.b);
     let right = expr_at(in a, e.c);
     let op = lint_name_bytes(in a, e.a);
-    let child = wrapping_add(depth, 1);
+    let child = depth +% 1;
     if op.as_slice().eq(in "&&".as_bytes()) || op.as_slice().eq(in "||".as_bytes()) {
         return count_predicate(in a, left, element, child)
             && count_predicate(in a, right, element, child);
@@ -200,7 +219,7 @@ fn collect_projection(
     in a: Ast,
     call: ExprNode,
     accumulator: u32,
-    element: u32
+    element: u32,
 ) -> Option[ExprNode] {
     let method = expr_at(in a, call.a);
     let receiver = expr_at(in a, method.a);
@@ -302,7 +321,7 @@ fn accumulator(in a: Ast, block: ExprNode, fi: u64) -> Option[Accumulator] {
             item: element,
             projection,
             guard,
-            element_type: none()
+            element_type: none(),
         });
     }
     let range = bounds.kind == RANGE_EXPR
@@ -329,7 +348,7 @@ fn accumulator(in a: Ast, block: ExprNode, fi: u64) -> Option[Accumulator] {
             item: element,
             projection,
             guard,
-            element_type
+            element_type,
         });
     }
     let rhs = plain_value(in a, add_rhs(in a, body, acc.a));
@@ -356,30 +375,20 @@ fn accumulator(in a: Ast, block: ExprNode, fi: u64) -> Option[Accumulator] {
         item: element,
         projection,
         guard: expr_at(in a, none()),
-        element_type: none()
+        element_type: none(),
     })
 }
 
-fn accumulators(in a: Ast, in sorted: ChunkSeq[u32]) -> ChunkSeq[Accumulator] {
+fn accumulators(in a: Ast, in sorted: Slice[u32]) -> ChunkSeq[Accumulator] {
     let mut findings = ChunkSeq::new[Accumulator]();
-    let mut visited = ChunkSeq::new[bool]();
-    visited.resize(a.exprs.len(), false);
-    let mut stack = ChunkSeq::new[u32]();
+    let mut walk = expression_walk(in a, true);
     for fi in 0..sorted.len() {
         let f = lint_fn_node(in a, sorted.try_get(fi).unwrap_or(none()));
         if f.body == none() {
             continue;
         }
-        stack.push(f.body);
-        loop {
-            let id = match stack.pop() {
-                Option::Some(id) => id,
-                Option::None => break,
-            };
-            if visited.try_get(widen_u64(id)).unwrap_or(true) {
-                continue;
-            }
-            let _ = visited.try_set(widen_u64(id), true);
+        walk.start(f.body);
+        while let Option::Some(id) = walk.next(in a) {
             let block = expr_at(in a, id);
             if block.start < block.end {
                 match accumulator(in a, block, fi) {
@@ -387,7 +396,6 @@ fn accumulators(in a: Ast, in sorted: ChunkSeq[u32]) -> ChunkSeq[Accumulator] {
                     Option::None => {},
                 }
             }
-            push_children(in a, block, inout stack);
         }
     }
     findings
@@ -396,10 +404,10 @@ fn accumulators(in a: Ast, in sorted: ChunkSeq[u32]) -> ChunkSeq[Accumulator] {
 pub fn comprehension_findings(
     in a: Ast,
     in world: LintWorld,
-    in sorted: ChunkSeq[u32]
+    in sorted: ChunkSeq[u32],
 ) -> ChunkSeq[IdiomFinding] {
     let mut findings = ChunkSeq::new[IdiomFinding]();
-    for item in accumulators(in a, in sorted) {
+    for item in accumulators(in a, in sorted.as_slice()) {
         // The iterable forms require package replay to prove resolved operations.
         if item.variant == VARIANT_COLLECT
             || item.variant == VARIANT_WRAPPING_SUM
@@ -421,7 +429,7 @@ pub fn comprehension_findings(
             function_index: item.function_index,
             start: widen_u64(item.block.start),
             end: widen_u64(item.block.end),
-            variant: item.variant
+            variant: item.variant,
         });
     }
     findings
@@ -434,9 +442,9 @@ fn fold_cost(in bytes: Slice[u8]) -> u64 {
         inout d,
         MAX_SOURCE_BYTES,
         max_tokens(),
-        max_diagnostics()
+        max_diagnostics(),
     );
-    if tokens.rejected || tokens.limited || d.code.len() != 0 {
+    if tokens.rejected || tokens.limited || !d.code.is_empty() {
         return 0;
     }
     let mut count: u64 = 0;
@@ -445,7 +453,7 @@ fn fold_cost(in bytes: Slice[u8]) -> u64 {
             return 0;
         }
         if k != k_eof() && !trivia_kind(k) {
-            count = wrapping_add(count, 1);
+            count = count +% 1;
         }
     }
     count
@@ -455,8 +463,8 @@ fn has_marker(in bytes: Slice[u8], in marker: Slice[u8]) -> bool {
     if marker.len() > bytes.len() {
         return false;
     }
-    for start in 0..=wrapping_sub(bytes.len(), marker.len()) {
-        if bytes[start..wrapping_add(start, marker.len())].eq(in marker) {
+    for start in 0..=(bytes.len() -% marker.len()) {
+        if bytes[start..(start +% marker.len())].eq(in marker) {
             return true;
         }
     }
@@ -479,13 +487,13 @@ pub fn range_sugar_matches(in source: ChunkSeq[u8]) -> ChunkSeq[ReverseSugarMatc
             in text.as_str(),
             MAX_SOURCE_BYTES,
             max_tokens(),
-            false
+            false,
         );
-        if lowered.p.d.code.len() != 0 {
+        if !lowered.p.d.code.is_empty() {
             return matches;
         }
         let sorted = lint_sorted_functions(in lowered.ast);
-        for item in accumulators(in lowered.ast, in sorted) {
+        for item in accumulators(in lowered.ast, in sorted.as_slice()) {
             let name = match item.variant {
                 VARIANT_SUM | VARIANT_WRAPPING_SUM => "sum",
                 VARIANT_COUNT => "count",
@@ -547,7 +555,7 @@ pub fn range_sugar_matches(in source: ChunkSeq[u8]) -> ChunkSeq[ReverseSugarMatc
                 replacement,
                 original_cost,
                 replacement_cost,
-                comprehension_or_tag: true
+                comprehension_or_tag: true,
             });
         }
     }
@@ -579,37 +587,37 @@ test {
     fn test_range_bounds_and_arithmetic_projections() -> bool {
         folded(
             in "fn f(n: i64) -> i64 eff [Fail[ArithOverflow]] { let mut total = 0; for i in 0..n { total += i * 2; } total }",
-            in "{ sum{ { i * 2 } | i in 0..n } }"
+            in "{ sum{ { i * 2 } | i in 0..n } }",
         )
             && folded(
                 in "fn f(n: i64) -> u64 eff [Fail[ArithOverflow]] { let mut total: u64 = 0; for i in 1..=n { if i > 1 && i < 7 { total += 1; } } total }",
-                in "{ count{ { i > 1 && i < 7 } | i in 1..=n } }"
+                in "{ count{ { i > 1 && i < 7 } | i in 1..=n } }",
             )
             && folded(
                 in "fn f(n: i64) -> ChunkSeq[i64] eff [Fail[ArithOverflow]] { let mut items: ChunkSeq[i64] = ChunkSeq::new(); for i in 1..n { if i > 2 { items.push(i * 2); } } items }",
-                in "{ collect{ { i * 2 }: i64 | i in 1..n if { i > 2 } } }"
+                in "{ collect{ { i * 2 }: i64 | i in 1..n if { i > 2 } } }",
             )
     }
 
     fn test_modular_sum_after_operator_preference() -> bool {
         folded(
             in "fn f(in rows: Slice[Entry]) -> u64 { let mut total: u64 = 0; for row in rows { if { row.keep } { total = total +% { row.size }; } } total }",
-            in "{ sum{ wrapping { row.size } | row in rows if { row.keep } } }"
+            in "{ sum{ wrapping { row.size } | row in rows if { row.keep } } }",
         )
             && folded(
                 in "fn f(in rows: Slice[Entry]) -> u64 { let mut total: u64 = 0; for row in rows { if { row.keep } { total = total +% { total }; } } total }",
-                in ""
+                in "",
             )
     }
 
     fn test_range_rejects_accumulator_references() -> bool {
         folded(
             in "fn f(n: i64) -> i64 { let mut total = 0; for i in 0..n { total += total * 2; } total }",
-            in ""
+            in "",
         )
             && folded(
                 in "fn f(n: i64) -> i64 { let mut total = 0; for i in 0..total { total += i; } total }",
-                in ""
+                in "",
             )
     }
 }

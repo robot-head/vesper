@@ -1,17 +1,23 @@
 // Peak stack below the caller of a verified Unix entry.
 // The finalized LIR frame includes locals, spills and outgoing arguments.
 use @vesper/check-data::names::{Names, names_new};
+use @vesper-std/bytes::push_u64_le;
+use @vesper-std/collections::flat_table::flat_table_new;
 use @vesper/check-data::input::{Ctx, Reader};
-use @vesper/check-loops-atomics::stack::{Pair, StackFn, native_graph, finite_peak};
+use @vesper/check-loops-atomics::stack::{Pair, StackFn, finite_peak, native_graph};
 use @vesper/place-ir::{Op, Program};
-use @vesper-std/bytes::{push_u64_le};
-use @vesper-std/collections::flat_table::{flat_table_new};
+use self::evidence::sites_new;
+use self::exprs::ex_new;
+use self::lower::lower_rows;
 use self::machine::{
-    Lowered, lowered_new, LIR_BRANCH_ZERO, LIR_CALL, LIR_ENTER, LIR_JUMP, LIR_LABEL
+    LIR_BRANCH_ZERO,
+    LIR_CALL,
+    LIR_ENTER,
+    LIR_JUMP,
+    LIR_LABEL,
+    Lowered,
+    lowered_new,
 };
-use self::evidence::{sites_new};
-use self::exprs::{ex_new};
-use self::lower::{lower_rows};
 
 const MAX_X86_FRAME_BYTES: u64 = 2147483647;
 const MAX_GRAPH_FRAME_BYTES: u64 = 4294967295;
@@ -23,13 +29,13 @@ const INPUT_WORD_BYTES: u64 = 8;
 pub copy enum UnixAbi {
     StackUnixX86,
     StackUnixArm,
-    StackUnixRiscv
+    StackUnixRiscv,
 }
 
 copy struct FrameLayout {
     word_bytes: u64,
     save_words: u64,
-    max_payload_bytes: u64
+    max_payload_bytes: u64,
 }
 
 fn layout(abi: UnixAbi) -> FrameLayout {
@@ -37,20 +43,18 @@ fn layout(abi: UnixAbi) -> FrameLayout {
         UnixAbi::StackUnixX86 => FrameLayout {
             word_bytes: self::x86_64::STACK_WORD_BYTES,
             save_words: self::x86_64::CALL_FRAME_WORDS,
-            max_payload_bytes: wrapping_sub(
-                MAX_X86_FRAME_BYTES,
-                wrapping_mul(self::x86_64::STACK_WORD_BYTES, self::x86_64::CALL_FRAME_WORDS)
-            )
+            max_payload_bytes: MAX_X86_FRAME_BYTES
+                -% (self::x86_64::STACK_WORD_BYTES *% self::x86_64::CALL_FRAME_WORDS),
         },
         UnixAbi::StackUnixArm => FrameLayout {
             word_bytes: self::aarch64::STACK_WORD_BYTES,
             save_words: self::aarch64::CALL_FRAME_WORDS,
-            max_payload_bytes: self::aarch64::MAX_STACK_PAYLOAD_BYTES
+            max_payload_bytes: self::aarch64::MAX_STACK_PAYLOAD_BYTES,
         },
         UnixAbi::StackUnixRiscv => FrameLayout {
             word_bytes: self::riscv64::STACK_WORD_BYTES,
             save_words: self::riscv64::CALL_FRAME_WORDS,
-            max_payload_bytes: MAX_GRAPH_FRAME_BYTES
+            max_payload_bytes: MAX_GRAPH_FRAME_BYTES,
         },
     }
 }
@@ -73,14 +77,11 @@ fn frame_bytes(frame: FrameLayout, words: u64) -> Option[u32] {
         return Option::None;
     }
     if words > quotient(frame.max_payload_bytes, frame.word_bytes)
-        || words > wrapping_sub(quotient(MAX_GRAPH_FRAME_BYTES, frame.word_bytes), frame.save_words)
+        || words > (quotient(MAX_GRAPH_FRAME_BYTES, frame.word_bytes) -% frame.save_words)
     {
         return Option::None;
     }
-    Option::Some(wrapping_u32(wrapping_mul(
-        wrapping_add(words, frame.save_words),
-        frame.word_bytes
-    )))
+    Option::Some(wrapping_u32((words +% frame.save_words) *% frame.word_bytes))
 }
 
 fn function_name(inout names: Names, in text: Slice[u8], start: u64, end: u64) -> u32 {
@@ -99,7 +100,7 @@ pub fn unix_stack_bytes(in lo: Lowered, abi: UnixAbi) -> Option[u64] {
     {
         return Option::None;
     }
-    let n = wrapping_sub(lo.starts.len(), 1);
+    let n = lo.starts.len() -% 1;
     if n > MAX_FUNCTION_ID {
         return Option::None;
     }
@@ -109,12 +110,12 @@ pub fn unix_stack_bytes(in lo: Lowered, abi: UnixAbi) -> Option[u64] {
     let format = layout(abi);
     for f in 0..n {
         let start = lo.starts.try_get(f).unwrap_or(0);
-        let end = lo.starts.try_get(wrapping_add(f, 1)).unwrap_or(0);
-        if start >= end || end > lo.rows.len() || wrapping_sub(end, start) < 2 {
+        let end = lo.starts.try_get(f +% 1).unwrap_or(0);
+        if start >= end || end > lo.rows.len() || (end -% start) < 2 {
             return Option::None;
         }
         let row = lo.rows.try_get(start);
-        let prologue = lo.rows.try_get(wrapping_add(start, 1));
+        let prologue = lo.rows.try_get(start +% 1);
         match (row, prologue) {
             (Option::Some(label), Option::Some(frame)) => {
                 if label.tag != LIR_LABEL
@@ -124,7 +125,7 @@ pub fn unix_stack_bytes(in lo: Lowered, abi: UnixAbi) -> Option[u64] {
                     return Option::None;
                 }
                 let name_start = lo.name_at.try_get(f).unwrap_or(0);
-                let name_end = lo.name_at.try_get(wrapping_add(f, 1)).unwrap_or(0);
+                let name_end = lo.name_at.try_get(f +% 1).unwrap_or(0);
                 if name_start >= name_end || name_end > lo.names.len() {
                     return Option::None;
                 }
@@ -133,7 +134,7 @@ pub fn unix_stack_bytes(in lo: Lowered, abi: UnixAbi) -> Option[u64] {
                     inout names,
                     in lo.names.as_slice(),
                     name_start,
-                    name_end
+                    name_end,
                 );
                 if names.len() == previous_names {
                     return Option::None;
@@ -152,8 +153,8 @@ pub fn unix_stack_bytes(in lo: Lowered, abi: UnixAbi) -> Option[u64] {
     }
     for f in 0..n {
         let start = lo.starts.try_get(f).unwrap_or(0);
-        let end = lo.starts.try_get(wrapping_add(f, 1)).unwrap_or(0);
-        for i in wrapping_add(start, 2)..end {
+        let end = lo.starts.try_get(f +% 1).unwrap_or(0);
+        for i in (start +% 2)..end {
             let row = match lo.rows.try_get(i) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
@@ -203,7 +204,7 @@ fn stack_rows(sink c: Ctx, sink p: Program, in entry: Str) -> Option[Lowered] {
     let mut config = ChunkSeq::new[u8]();
     push_u64_le(inout config, entry.len());
     config.extend(in entry.as_bytes());
-    for _ in 0..wrapping_sub(INPUT_WORD_BYTES, entry.len() % INPUT_WORD_BYTES) % INPUT_WORD_BYTES {
+    for _ in 0..(INPUT_WORD_BYTES -% (entry.len() % INPUT_WORD_BYTES)) % INPUT_WORD_BYTES {
         config.push(0);
     }
     push_u64_le(inout config, STACK_GRAPH_FUNCTION_LIMIT);
@@ -220,9 +221,9 @@ fn stack_rows(sink c: Ctx, sink p: Program, in entry: Str) -> Option[Lowered] {
         sites_new(),
         inout reader,
         in config.as_slice(),
-        inout rows
+        inout rows,
     );
-    if errors.len() != 0 {
+    if !errors.is_empty() {
         return Option::None;
     }
     Option::Some(rows)
@@ -263,7 +264,7 @@ test {
         let allocate = arm_bytes.try_read_u32_le(AARCH64_ALLOCATE_WORD).unwrap_or(0);
         let save_units = wrapping_sub(
             AARCH64_SAVE_IMMEDIATE_MODULUS,
-            wrapping_shr_u32(save, AARCH64_SAVE_IMMEDIATE_SHIFT) % AARCH64_SAVE_IMMEDIATE_MODULUS
+            wrapping_shr_u32(save, AARCH64_SAVE_IMMEDIATE_SHIFT) % AARCH64_SAVE_IMMEDIATE_MODULUS,
         );
         let arm_payload = wrapping_shr_u32(allocate, AARCH64_ALLOCATE_IMMEDIATE_SHIFT)
             % STACK_IMMEDIATE_MODULUS;
@@ -279,11 +280,11 @@ test {
         let allocate = rv_bytes.try_read_u32_le(RISCV64_ALLOCATE_WORD).unwrap_or(0);
         let rv_save = wrapping_sub(
             STACK_IMMEDIATE_MODULUS,
-            wrapping_shr_u32(save, RISCV64_IMMEDIATE_SHIFT)
+            wrapping_shr_u32(save, RISCV64_IMMEDIATE_SHIFT),
         );
         let rv_payload = wrapping_sub(
             STACK_IMMEDIATE_MODULUS,
-            wrapping_shr_u32(allocate, RISCV64_IMMEDIATE_SHIFT)
+            wrapping_shr_u32(allocate, RISCV64_IMMEDIATE_SHIFT),
         );
         frame_bytes(layout(UnixAbi::StackUnixRiscv), slots)
             == Option::Some(wrapping_add(rv_save, rv_payload))

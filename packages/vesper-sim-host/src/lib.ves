@@ -1,5 +1,5 @@
-// @vesper/sim-host: `vesper sim-host` of the Rust-free vesper (#6622), the
-// JSON line protocol of src/sim_host.rs that `crates/vesper-sim-session`
+// @vesper/sim-host: `vesper sim-host`, the
+// JSON line protocol that `crates/vesper-sim-session`
 // drives over a long-lived process. Every request and every reply is one
 // JSON object on one line:
 //
@@ -15,24 +15,75 @@
 // is the whole loop over a byte stream (`BufRead::lines`), which the
 // executable drives live over standard input and output.
 use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
-use @vesper/check-collect::{facts_bytes};
-use @vesper/check-data::{pack_text};
-use @vesper/check-diagnostics::{CheckedFields};
+use @vesper/check-collect::facts_bytes;
+use @vesper/check-data::pack_text;
+use @vesper/check-diagnostics::CheckedFields;
 use @vesper/check-lower-input::{checked_all, lowered_run_source};
 use @vesper/driver-front::front::{diagnostic_count, parse_for, syntax_fields};
 use @vesper/driver-front::ir::{IrStatus, optimize_for_evaluation};
 use @vesper/json-doc::json::{
-    ARRAY, BOOL, Doc, NONE, NULL, NUMBER, OBJECT, STRING, entries, entry_key, entry_value, failed,
-    field, is_true, item, items, kind, parse, put, put_error, put_str_of, put_string, put_u64, root,
-    str_is, u64_value
+    ARRAY,
+    BOOL,
+    Doc,
+    NONE,
+    NULL,
+    NUMBER,
+    OBJECT,
+    STRING,
+    entries,
+    entry_key,
+    entry_value,
+    failed,
+    field,
+    is_true,
+    item,
+    items,
+    kind,
+    parse,
+    put,
+    put_error,
+    put_str_of,
+    put_string,
+    put_u64,
+    root,
+    str_is,
+    u64_value,
 };
 use @vesper/run::{
-    K_I16, K_I32, K_I64, K_I8, K_U16, K_U32, K_U64, K_U8, M, STOP_CALL, STOP_DECLINED, STOP_DONE,
-    STOP_ERROR, Val, WRITE_NOT_MUTABLE, WRITE_NO_PLACE, bool_val, float_value, foreign_message,
-    int_val, make_data, make_tuple, name_of, push_argument, put_request, put_result,
-    resume_operation, task_begin, task_continue, task_start, text_value, write_argument
+    K_I16,
+    K_I32,
+    K_I64,
+    K_I8,
+    K_U16,
+    K_U32,
+    K_U64,
+    K_U8,
+    M,
+    STOP_CALL,
+    STOP_DECLINED,
+    STOP_DONE,
+    STOP_ERROR,
+    Val,
+    WRITE_NOT_MUTABLE,
+    WRITE_NO_PLACE,
+    bool_val,
+    float_value,
+    foreign_message,
+    int_val,
+    make_data,
+    make_tuple,
+    name_of,
+    push_argument,
+    put_request,
+    put_result,
+    resume_operation,
+    task_begin,
+    task_continue,
+    task_start,
+    text_value,
+    write_argument,
 };
-use @vesper/run-input::{lowered_source_bytes};
+use @vesper/run-input::lowered_source_bytes;
 
 // How `sim_host_serve` ended.
 pub const SERVE_OK: u64 = 0;
@@ -97,7 +148,7 @@ const BITS_16: u64 = 16;
 const BITS_32: u64 = 32;
 const BITS_64: u64 = 64;
 
-// The messages of the host, as src/sim_host.rs words them.
+// The messages of the host.
 const MSG_ONE_MEMBER: Str = "a request is an object with one member";
 const MSG_UNKNOWN_REQUEST: Str = "unknown sim-host request ";
 const MSG_LOADS_ONE: Str = "a sim-host loads one program";
@@ -143,8 +194,8 @@ pub enum SimStep {
     SimSilent,
     // The error that ends the host (`vesper: ` then this text).
     SimFatal(ChunkSeq[u8]),
-    // A request only the Rust compiler's host answers yet.
-    SimDeclined
+    // A request this host does not answer.
+    SimDeclined,
 }
 
 // The host's state: whether a program is loaded (`Host::world`), its source
@@ -154,7 +205,12 @@ pub struct SimHost {
     loaded: bool,
     source: String,
     facts: ChunkSeq[u8],
-    machines: FlatTable[u64, M]
+    // The evaluator input of each entry already begun, by its key (the entry,
+    // the fuel and the optimization mode): lowering the program is the cost
+    // of a begin, and a machine only reads its input.
+    input_keys: ChunkSeq[ChunkSeq[u8]],
+    inputs: ChunkSeq[ChunkSeq[u8]],
+    machines: FlatTable[u64, M],
 }
 
 pub fn sim_host_new() -> SimHost {
@@ -162,15 +218,14 @@ pub fn sim_host_new() -> SimHost {
         loaded: false,
         source: String::new(),
         facts: ChunkSeq::new[u8](),
-        machines: flat_table_new[u64, M]()
+        input_keys: ChunkSeq::new[ChunkSeq[u8]](),
+        inputs: ChunkSeq::new[ChunkSeq[u8]](),
+        machines: flat_table_new[u64, M](),
     }
 }
 
 fn byte_at(in b: Slice[u8], i: u64) -> u8 {
-    match b.try_get(i) {
-        Option::Some(c) => c,
-        Option::None => 0,
-    }
+    b.try_get(i).unwrap_or(0)
 }
 
 fn put_text(inout r#out: ChunkSeq[u8], in text: Str) {
@@ -196,8 +251,8 @@ fn error_text(in message: Str) -> SimStep {
 // one of the non-ASCII ones; its length in `len`.
 fn wide_space(in b: Slice[u8], at: u64, inout len: u64) -> bool {
     let first = byte_at(in b, at);
-    let second = byte_at(in b, wrapping_add(at, 1));
-    let third = byte_at(in b, wrapping_add(at, 2));
+    let second = byte_at(in b, at +% 1);
+    let third = byte_at(in b, at +% 2);
     // U+0085 and U+00A0.
     if first == 194 && (second == 133 || second == 160) {
         len = 2;
@@ -234,13 +289,13 @@ fn is_blank(in line: Slice[u8]) -> bool {
         }
         let c = byte_at(in line, at);
         if c == SPACE || (c >= TAB && c <= CARRIAGE_RETURN) {
-            at = wrapping_add(at, 1);
+            at = at +% 1;
         } else {
             let mut len: u64 = 0;
             if !wide_space(in line, at, inout len) {
                 return false;
             }
-            at = wrapping_add(at, len);
+            at = at +% len;
         }
     }
 }
@@ -304,25 +359,25 @@ fn members(in doc: Doc, object: u64) -> ChunkSeq[u64] {
             if at >= count {
                 break;
             }
-            let other = sorted.try_get(wrapping_mul(at, PAIR_ITEMS)).unwrap_or(NONE);
+            let other = sorted.try_get(at *% PAIR_ITEMS).unwrap_or(NONE);
             if same_key(in doc, other, key) {
-                let _ = sorted.try_set(wrapping_add(wrapping_mul(at, PAIR_ITEMS), 1), value);
+                let _ = sorted.try_set((at *% PAIR_ITEMS) +% 1, value);
                 placed = true;
                 break;
             }
             if !key_before(in doc, other, key) {
                 break;
             }
-            at = wrapping_add(at, 1);
+            at = at +% 1;
         }
         if !placed {
             let mut next: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            for j in 0..wrapping_mul(at, PAIR_ITEMS) {
+            for j in 0..(at *% PAIR_ITEMS) {
                 next.push(sorted.try_get(j).unwrap_or(NONE));
             }
             next.push(key);
             next.push(value);
-            for j in wrapping_mul(at, PAIR_ITEMS)..sorted.len() {
+            for j in (at *% PAIR_ITEMS)..sorted.len() {
                 next.push(sorted.try_get(j).unwrap_or(NONE));
             }
             sorted = next;
@@ -378,12 +433,12 @@ fn put_json(inout r#out: ChunkSeq[u8], in doc: Doc, node: u64) -> bool {
             if i != 0 {
                 r#out.push(COMMA);
             }
-            let key = pairs.try_get(wrapping_mul(i, PAIR_ITEMS)).unwrap_or(NONE);
+            let key = pairs.try_get(i *% PAIR_ITEMS).unwrap_or(NONE);
             let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
             put_str_of(inout name, in doc, key);
             put_string(inout r#out, in name.as_slice());
             r#out.push(COLON);
-            let value = pairs.try_get(wrapping_add(wrapping_mul(i, PAIR_ITEMS), 1)).unwrap_or(NONE);
+            let value = pairs.try_get((i *% PAIR_ITEMS) +% 1).unwrap_or(NONE);
             if !put_json(inout r#out, in doc, value) {
                 return false;
             }
@@ -397,7 +452,7 @@ fn put_json(inout r#out: ChunkSeq[u8], in doc: Doc, node: u64) -> bool {
 
 // ------------------------------------------------------------ wire values
 
-// What `json_value` of src/sim_host.rs makes of a node.
+// What `json_value` makes of a node.
 enum Wire {
     // A value the host can rebuild.
     WireOk,
@@ -405,8 +460,8 @@ enum Wire {
     WireBad(u64),
     // The tracked-resource error.
     WireTracked,
-    // A number this document model cannot read, so the answer is Rust's.
-    WireUnsupported
+    // A number this document model cannot read, so the request is declined.
+    WireUnsupported,
 }
 
 // `value.as_i64()` of a node known to be in a slot that takes one: whether
@@ -414,7 +469,7 @@ enum Wire {
 enum Slot {
     SlotOk,
     SlotBad,
-    SlotUnknown
+    SlotUnknown,
 }
 
 fn int_slot(in doc: Doc, node: u64) -> Slot {
@@ -524,10 +579,7 @@ fn wire_value(in doc: Doc, node: u64) -> Wire {
         }
         let named = members(in doc, fields);
         for i in 0..named.len() / PAIR_ITEMS {
-            match wire_value(
-                in doc,
-                named.try_get(wrapping_add(wrapping_mul(i, PAIR_ITEMS), 1)).unwrap_or(NONE)
-            ) {
+            match wire_value(in doc, named.try_get((i *% PAIR_ITEMS) +% 1).unwrap_or(NONE)) {
                 Wire::WireOk => {},
                 other => return other,
             }
@@ -565,12 +617,9 @@ fn read_word(in f: Slice[u8], inout pos: u64) -> u64 {
     let mut value: u64 = 0;
     for k in 0..WORD_BYTES {
         value = value
-            | wrapping_shl_u64(
-                widen_u64(byte_at(in f, wrapping_add(pos, k))),
-                wrapping_u32(wrapping_mul(k, BYTE_BITS))
-            );
+            | wrapping_shl_u64(widen_u64(byte_at(in f, pos +% k)), wrapping_u32(k *% BYTE_BITS));
     }
-    pos = wrapping_add(pos, WORD_BYTES);
+    pos = pos +% WORD_BYTES;
     value
 }
 
@@ -586,10 +635,10 @@ fn put_rejected(inout r#out: ChunkSeq[u8], in fields: Slice[u8]) {
         }
         let code_len = read_word(in fields, inout pos);
         let code_at = pos;
-        pos = wrapping_add(pos, code_len);
+        pos = pos +% code_len;
         let message_len = read_word(in fields, inout pos);
         let message_at = pos;
-        pos = wrapping_add(pos, message_len);
+        pos = pos +% message_len;
         // The span, then the related labels and the help.
         read_word(in fields, inout pos);
         read_word(in fields, inout pos);
@@ -598,16 +647,16 @@ fn put_rejected(inout r#out: ChunkSeq[u8], in fields: Slice[u8]) {
             read_word(in fields, inout pos);
             read_word(in fields, inout pos);
             let label_len = read_word(in fields, inout pos);
-            pos = wrapping_add(pos, label_len);
+            pos = pos +% label_len;
         }
         if read_word(in fields, inout pos) != NO_RELATED {
             let help_len = read_word(in fields, inout pos);
-            pos = wrapping_add(pos, help_len);
+            pos = pos +% help_len;
         }
         let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        text.extend(in fields[code_at..wrapping_add(code_at, code_len)]);
+        text.extend(in fields[code_at..(code_at +% code_len)]);
         put_text(inout text, ": ");
-        text.extend(in fields[message_at..wrapping_add(message_at, message_len)]);
+        text.extend(in fields[message_at..(message_at +% message_len)]);
         put_string(inout r#out, in text.as_slice());
     }
     put_text(inout r#out, "]}");
@@ -616,7 +665,11 @@ fn put_rejected(inout r#out: ChunkSeq[u8], in fields: Slice[u8]) {
 // ---------------------------------------------------------------- requests
 
 // `Host::load`.
-fn load(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
+fn load(
+    inout host.{facts, input_keys, inputs, loaded, source}: SimHost,
+    in doc: Doc,
+    body: u64,
+) -> SimStep {
     if host.loaded {
         return error_text(MSG_LOADS_ONE);
     }
@@ -649,6 +702,8 @@ fn load(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
         Option::Some(facts) => {
             host.loaded = true;
             host.source = text;
+            host.input_keys.clear();
+            host.inputs.clear();
             let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
             put_text(inout r#out, "{\"loaded\":");
             r#out.extend(in facts.as_slice());
@@ -663,7 +718,7 @@ fn load(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
 // ------------------------------------------------------------------ values
 
 // The value a wire node denotes, built in `machine` (`json_value` of
-// src/sim_host.rs, after `wire_value` accepted it). None for what the
+// the host, after `wire_value` accepted it). None for what the
 // evaluator cannot take: a width or a name the program does not have.
 fn wire_val(inout machine: M, in doc: Doc, node: u64) -> Option[Val] {
     let pairs = members(in doc, node);
@@ -730,18 +785,14 @@ fn wire_val(inout machine: M, in doc: Doc, node: u64) -> Option[Val] {
     let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut values: ChunkSeq[Val] = ChunkSeq::new[Val]();
     for i in 0..named.len() / PAIR_ITEMS {
-        let key = string_of(in doc, named.try_get(wrapping_mul(i, PAIR_ITEMS)).unwrap_or(NONE))?;
+        let key = string_of(in doc, named.try_get(i *% PAIR_ITEMS).unwrap_or(NONE))?;
         let sym = name_of(in machine, in key.as_slice());
         if sym == NONE_SYMBOL {
             return Option::None;
         }
         names.push(sym);
         values.push(
-            wire_val(
-                inout machine,
-                in doc,
-                named.try_get(wrapping_add(wrapping_mul(i, PAIR_ITEMS), 1)).unwrap_or(NONE)
-            )?
+            wire_val(inout machine, in doc, named.try_get((i *% PAIR_ITEMS) +% 1).unwrap_or(NONE))?
         );
     }
     make_data(inout machine, ctor, in names, in values)
@@ -751,7 +802,7 @@ fn wire_val(inout machine: M, in doc: Doc, node: u64) -> Option[Val] {
 
 // The reply of an execution that stopped with `status`, keeping a machine
 // that stopped at an operation under `id` (`Host::execution`).
-fn execution(inout host: SimHost, id: u64, sink machine: M, status: u64) -> SimStep {
+fn execution(inout host.{machines}: SimHost, id: u64, sink machine: M, status: u64) -> SimStep {
     if status == STOP_DECLINED {
         return SimStep::SimDeclined;
     }
@@ -780,7 +831,7 @@ fn entry_effects(
     in entry: Slice[u8],
     argument_count: u64,
     inout effects: ChunkSeq[u8],
-    inout step: SimStep
+    inout step: SimStep,
 ) -> bool {
     let facts = parse(in host.facts.as_slice());
     let functions = field(in facts, root(in facts), MEMBER_FUNCTIONS);
@@ -829,8 +880,54 @@ fn entry_effects(
     true
 }
 
-// `Host::begin`: the members and the arguments are checked as Rust checks
-// them, then the machine starts at the entry with the entry's linear effects
+// The key of an input: the entry, the fuel and the optimization mode.
+fn input_key(inout key: ChunkSeq[u8], in entry: Slice[u8], fuel: u64, optimize: bool) {
+    key.extend(in entry);
+    key.push(0);
+    put_u64(inout key, fuel);
+    key.push(0);
+    if optimize {
+        key.push(1);
+    } else {
+        key.push(0);
+    }
+}
+
+// The input of `key`, when an earlier begin built it.
+fn cached_input(in host: SimHost, in key: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    for i in 0..host.input_keys.len() {
+        let hit = match host.input_keys.try_get(i) {
+            Option::Some(kept) => same_bytes(in kept.as_slice(), in key),
+            Option::None => false,
+        };
+        if hit {
+            return match host.inputs.try_get(i) {
+                Option::Some(kept) => {
+                    let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                    copy.extend(in kept.as_slice());
+                    Option::Some(copy)
+                },
+                Option::None => Option::None,
+            };
+        }
+    }
+    Option::None
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if byte_at(in a, i) != byte_at(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// `Host::begin`: the members and the arguments are checked, then
+// the machine starts at the entry with the entry's linear effects
 // at the host boundary.
 fn begin(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
     if !host.loaded {
@@ -869,7 +966,7 @@ fn begin(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
         in entry.as_slice(),
         items(in doc, arguments),
         inout effects,
-        inout refusal
+        inout refusal,
     ) {
         return refusal;
     }
@@ -877,18 +974,34 @@ fn begin(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
         Option::Some(name) => name,
         Option::None => return SimStep::SimDeclined,
     };
-    let mut atomic = false;
-    let mut code: u64 = 0;
-    let mut lowered = match lowered_run_source(in host.source.as_str(), inout atomic, inout code) {
-        Option::Some(lowered) => lowered,
-        Option::None => return SimStep::SimDeclined,
-    };
-    if optimize && optimize_for_evaluation(inout lowered) != IrStatus::Ok {
-        return SimStep::SimDeclined;
-    }
-    let input = match lowered_source_bytes(inout lowered, in name.as_str(), fuel, atomic) {
+    let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    input_key(inout key, in entry.as_slice(), fuel, optimize);
+    let input = match cached_input(in host, in key.as_slice()) {
         Option::Some(input) => input,
-        Option::None => return SimStep::SimDeclined,
+        Option::None => {
+            let mut atomic = false;
+            let mut code: u64 = 0;
+            let mut lowered = match lowered_run_source(
+                in host.source.as_str(),
+                inout atomic,
+                inout code,
+            ) {
+                Option::Some(lowered) => lowered,
+                Option::None => return SimStep::SimDeclined,
+            };
+            if optimize && optimize_for_evaluation(inout lowered) != IrStatus::Ok {
+                return SimStep::SimDeclined;
+            }
+            let built = match lowered_source_bytes(inout lowered, in name.as_str(), fuel, atomic) {
+                Option::Some(built) => built,
+                Option::None => return SimStep::SimDeclined,
+            };
+            let mut kept: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            kept.extend(in built.as_slice());
+            host.input_keys.push(sink key);
+            host.inputs.push(sink kept);
+            built
+        },
     };
     let mut machine = task_begin(in input.as_slice(), in effects.as_slice());
     for i in 0..items(in doc, arguments) {
@@ -903,7 +1016,7 @@ fn begin(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
 
 // `Host::write`: a write to an `inout` argument of the machine's pending
 // operation.
-fn write(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
+fn write(inout host.{machines}: SimHost, in doc: Doc, body: u64) -> SimStep {
     let id = match u64_value(in doc, field(in doc, body, MEMBER_MACHINE)) {
         Option::Some(id) => id,
         Option::None => return error_text(MSG_NO_WRITE_MACHINE),
@@ -944,7 +1057,7 @@ fn write(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
 }
 
 // `Host::resume`.
-fn resume(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
+fn resume(inout host.{machines}: SimHost, in doc: Doc, body: u64) -> SimStep {
     let id = match u64_value(in doc, field(in doc, body, MEMBER_MACHINE)) {
         Option::Some(id) => id,
         Option::None => return error_text(MSG_RESUME_MACHINE),
@@ -970,7 +1083,7 @@ fn resume(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
 fn handle(inout host: SimHost, in doc: Doc) -> SimStep {
     let request = root(in doc);
     let pairs = members(in doc, request);
-    if kind(in doc, request) != OBJECT || pairs.len() == 0 {
+    if kind(in doc, request) != OBJECT || pairs.is_empty() {
         return error_text(MSG_ONE_MEMBER);
     }
     let name = pairs.try_get(0).unwrap_or(NONE);
@@ -1019,9 +1132,7 @@ pub fn handle_line(inout host: SimHost, in line: Slice[u8]) -> SimStep {
 }
 
 // The text a line that is not UTF-8 ends the host with.
-pub fn input_error() -> Str {
-    FATAL_INPUT
-}
+pub fn input_error() -> Str { FATAL_INPUT }
 
 // ------------------------------------------------------------------- lines
 
@@ -1036,7 +1147,7 @@ pub struct SimLine {
     end: u64,
     next: u64,
     // Whether the segment, terminator included, is UTF-8.
-    text: bool
+    text: bool,
 }
 
 pub fn next_line(in stream: Slice[u8], start: u64) -> SimLine {
@@ -1053,18 +1164,18 @@ pub fn next_line(in stream: Slice[u8], start: u64) -> SimLine {
             terminated = true;
             break;
         }
-        at = wrapping_add(at, 1);
+        at = at +% 1;
     }
-    let next = if terminated { wrapping_add(at, 1) } else { at };
+    let next = if terminated { at +% 1 } else { at };
     let mut end = at;
-    if terminated && end > start && byte_at(in stream, wrapping_sub(end, 1)) == CARRIAGE_RETURN {
-        end = wrapping_sub(end, 1);
+    if terminated && end > start && byte_at(in stream, end -% 1) == CARRIAGE_RETURN {
+        end = end -% 1;
     }
     let valid = match String::from_utf8(in stream[start..next]) {
         Option::Some(_) => true,
         Option::None => false,
     };
-    SimLine { found: true, terminated: terminated, end: end, next: next, text: valid }
+    SimLine { found: true, terminated, end, next, text: valid }
 }
 
 // The whole host over `stream`: every reply line in `out`, and the error
@@ -1073,7 +1184,7 @@ pub fn next_line(in stream: Slice[u8], start: u64) -> SimLine {
 pub fn sim_host_serve(
     in stream: Slice[u8],
     inout r#out: ChunkSeq[u8],
-    inout error: ChunkSeq[u8]
+    inout error: ChunkSeq[u8],
 ) -> u64 {
     let mut host = sim_host_new();
     let mut at: u64 = 0;

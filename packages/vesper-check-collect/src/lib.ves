@@ -1,5 +1,5 @@
-// @vesper/check-collect: the checker's declaration collector,
-// `World::collect` of src/check.rs, in Vesper (#2024 slice 2). It walks the
+// @vesper/check-collect: the checker's declaration collector (the
+// world's `collect` step), in Vesper. It walks the
 // builtin declarations and a module's items into the world's ADT, effect and
 // function tables (`impl` methods as `<type>::<name>` with the block's
 // generics first and an untyped `self` given the block's type) and reports
@@ -14,47 +14,138 @@
 // region labels of function signatures print normalized (`Norm`). The
 // checked world (`checked_collected`) adds the Beacon prelude (trace.ves).
 //
-// tests/self_host_check_collect.rs compares the canonical dump (`dump`)
-// with the same dump of Rust's `World::collect` over the repository's
-// `.ves` corpus, and `decls_words` (the hybrid driver's `WorldDecls`
-// stream, with nominal modes) with the driver's encoding of the checked
-// world.
+// `dump` writes the collected world as a canonical text, and
+// `decls_words` writes the `WorldDecls` stream (with nominal modes) that
+// the driver's encoding of the checked world expects. The declarations
+// and the facts of the checked world are encoded in the last sections of
+// this file.
 
+use @vesper-std/arena::idx_from_raw;
+use @vesper-std/intern::{Interner, interner_new, symbol_from_id};
 use @vesper/ast::{
-    Ast, AdtNode, EffectDeclNode, EffectNode, EffectsNode, FieldNode, FnNode, GenericNode, ImplNode,
-    ConfNode, ItemNode, ParamNode, TraitNode, TraitRefNode, TypeNode, VariantNode, EX_BLOCK,
-    EX_FIELD, EX_LITERAL, EX_NAME, LIT_INT, ast_clone_in_heap, expr_at, list_at, list_len, lit_at,
-    none, pat_at, type_at, type_name
+    AdtNode,
+    Ast,
+    BOUNDED_EFFECT_GRADE_NAME,
+    ConfNode,
+    ConstantDecl,
+    EQUALITY_EFFECT_GRADE_NAME,
+    EXACT_EFFECT_GRADE_NAME,
+    EX_BLOCK,
+    EX_FIELD,
+    EX_LITERAL,
+    EX_NAME,
+    EffectDeclNode,
+    EffectNode,
+    EffectsNode,
+    FieldNode,
+    FnNode,
+    GenericNode,
+    ITEM_CONSTANT,
+    ImplNode,
+    ItemNode,
+    LIT_INT,
+    ParamNode,
+    TYPE_PART_I_EXPR,
+    TraitNode,
+    TraitRefNode,
+    TypeNode,
+    VariantNode,
+    ast_clone_in_heap,
+    expr_at,
+    find_local_trait_node,
+    is_bracket_row_arg_type,
+    list_at,
+    list_len,
+    lit_at,
+    none,
+    pat_at,
+    trait_ref_pos_at,
+    trait_ref_pos_count,
+    type_at,
+    type_name,
 };
 use @vesper/ast::generators::{GeneratorShell, generator_shells};
-use @vesper/ast::lower::{lower_source};
-use @vesper/ast::region_calls::{passes_region_argument};
-use @vesper/check-data::{pack_text};
-use @vesper/check-data::names::{GENERATOR_STREAM_PACKAGE};
-use @vesper/preludes::{
-    atomics_source, builtin_traits_source, option_source, regions_source, strings_source,
-    telemetrable_source, trace_source, workers_source
+use @vesper/ast::lower::lower_source;
+use @vesper/ast::region_calls::{passes_region_argument, region_instance_shift};
+use @vesper/check-data::pack_text;
+use @vesper/check-data::names::{
+    GENERATOR_STREAM_PACKAGE,
+    NODE_ID_NAME,
+    REGION_SEQ_NAME,
+    region_handle_name,
+    region_storage_name,
 };
-use @vesper-std/arena::{idx_from_raw};
-use @vesper-std/intern::{Interner, interner_new, symbol_from_id};
-use self::prelude::{
-    defined_methods, module_end, needs_option, needs_strings, needs_workers, replaced,
-    sorted_symbols, used, uses_of, Uses
+use @vesper/preludes::{
+    atomics_source,
+    builtin_traits_source,
+    option_source,
+    regions_source,
+    strings_source,
+    telemetrable_source,
+    trace_source,
+    workers_source,
 };
 use self::boxes::{box_dump, needs_atomics, needs_box};
-use self::floats::{float_source};
+use self::codes::{
+    APOSTROPHE,
+    AP_CTOR,
+    CLOSE_BRACE,
+    CLOSE_BRACKET,
+    CLOSE_PAREN,
+    COLON,
+    COMMA,
+    DECIMAL,
+    DIGIT_NINE,
+    DIGIT_ZERO,
+    DOT,
+    EX_STRUCT,
+    I_ADT,
+    I_CONFORMANCE,
+    I_EFFECT,
+    I_FN,
+    I_IMPL,
+    I_TRAIT,
+    MINUS,
+    MODE_AFFINE,
+    MODE_COPY,
+    MODE_LINEAR,
+    MODE_NONE,
+    NEWLINE,
+    NO_MODALITY,
+    OPEN_BRACE,
+    OPEN_BRACKET,
+    OPEN_PAREN,
+    PAIR,
+    PIPE,
+    QUOTE,
+    SPACE,
+    T_FN,
+    T_INFER,
+    T_NAMED,
+    T_ROW,
+    T_TUPLE,
+    U32_BITS,
+    U64_BITS,
+    U8_BITS,
+    UNDERSCORE,
+};
+use self::floats::float_source;
+use self::prelude::{
+    Uses,
+    defined_methods,
+    module_end,
+    needs_option,
+    needs_strings,
+    needs_workers,
+    replaced,
+    sorted_symbols,
+    used,
+    uses_of,
+};
 use self::regions::{builtin_region, needs_region, signature_uses_region};
-use @vesper/check-data::names::{region_handle_name, region_storage_name, NODE_ID_NAME};
-use self::secret::{secret_source};
+use self::secret::secret_source;
 use self::trace::{asks_telemetrable, trace_prelude};
 use self::widths::{reserved_width_name, width_source};
-use self::codes::{
-    AP_CTOR, APOSTROPHE, CLOSE_BRACE, CLOSE_BRACKET, CLOSE_PAREN, COLON, COMMA, DECIMAL, DIGIT_NINE,
-    DIGIT_ZERO, DOT, EX_STRUCT, I_ADT, I_CONFORMANCE, I_EFFECT, I_FN, I_IMPL, I_TRAIT, MINUS,
-    MODE_AFFINE, MODE_COPY, MODE_LINEAR, MODE_NONE, NEWLINE, NO_MODALITY, OPEN_BRACE, OPEN_BRACKET,
-    OPEN_PAREN, PAIR, PIPE, QUOTE, SPACE, T_FN, T_INFER, T_NAMED, T_ROW, T_TUPLE, U32_BITS,
-    U64_BITS, U8_BITS, UNDERSCORE
-};
 
 // The builtin declarations every world starts from (`World::collect`'s
 // `builtins`, with `numeric::OVERFLOW_DECLARATION`).
@@ -81,8 +172,8 @@ fn adt_node(in a: Ast, i: u32) -> AdtNode {
             tile_width: 0,
             wire: false,
             start: 0,
-            end: 0
-        }
+            end: 0,
+        },
     )
 }
 
@@ -98,15 +189,15 @@ fn fn_node(in a: Ast, i: u32) -> FnNode {
             effects: none(),
             body: none(),
             start: 0,
-            end: 0
-        }
+            end: 0,
+        },
     )
 }
 
 fn effect_decl_node(in a: Ast, i: u32) -> EffectDeclNode {
     a.effect_decls.get_or(
         idx_from_raw[EffectDeclNode](i),
-        EffectDeclNode { name: none(), linear: false, generics: 0, ops: 0, start: 0, end: 0 }
+        EffectDeclNode { name: none(), linear: false, generics: 0, ops: 0, start: 0, end: 0 },
     )
 }
 
@@ -124,8 +215,8 @@ fn param_node(in a: Ast, i: u32) -> ParamNode {
             projection_passes: 0,
             ty: none(),
             start: 0,
-            end: 0
-        }
+            end: 0,
+        },
     )
 }
 
@@ -137,14 +228,14 @@ fn generic_node(in a: Ast, i: u32) -> GenericNode {
 fn variant_node(in a: Ast, i: u32) -> VariantNode {
     a.variants.get_or(
         idx_from_raw[VariantNode](i),
-        VariantNode { name: none(), fields: 0, named: false }
+        VariantNode { name: none(), fields: 0, named: false },
     )
 }
 
 fn field_node(in a: Ast, i: u32) -> FieldNode {
     a.fields.get_or(
         idx_from_raw[FieldNode](i),
-        FieldNode { name: none(), ty: none(), modality: NO_MODALITY, temperature: 0 }
+        FieldNode { name: none(), ty: none(), modality: NO_MODALITY, temperature: 0 },
     )
 }
 
@@ -160,10 +251,7 @@ fn effect_node(in a: Ast, i: u32) -> EffectNode {
 // ---------------------------------------------------------------- names
 
 fn name_byte(in a: Ast, i: u64) -> u8 {
-    match a.names.text_byte(i) {
-        Option::Some(c) => c,
-        Option::None => 0,
-    }
+    a.names.text_byte(i).unwrap_or(0)
 }
 
 fn put_name(inout o: ChunkSeq[u8], in a: Ast, sym: u32) {
@@ -183,15 +271,12 @@ pub fn name_is(in a: Ast, sym: u32, in lit: Str) -> bool {
     }
     let (s, e) = a.names.span(symbol_from_id(sym));
     let t = lit.as_bytes();
-    if wrapping_sub(e, s) != t.len() {
+    if (e -% s) != t.len() {
         return false;
     }
     for i in 0..t.len() {
-        let c = match t.try_get(i) {
-            Option::Some(c) => c,
-            Option::None => 0,
-        };
-        if name_byte(in a, wrapping_add(s, i)) != c {
+        let c = t.try_get(i).unwrap_or(0);
+        if name_byte(in a, s +% i) != c {
             return false;
         }
     }
@@ -243,7 +328,7 @@ const AVX512_BITS: u64 = 512;
 pub copy struct Entry {
     src: u8,
     node: u32,
-    imp: u32
+    imp: u32,
 }
 
 // A table keyed by name, the last insert of a key winning (a `BTreeMap`):
@@ -251,7 +336,7 @@ pub copy struct Entry {
 pub struct Table {
     keys: Interner,
     entries: ChunkSeq[Entry],
-    present: ChunkSeq[bool]
+    present: ChunkSeq[bool],
 }
 
 fn table_new() -> Table {
@@ -259,8 +344,8 @@ fn table_new() -> Table {
 }
 
 // Inserts `e` under `key`; whether the key was already present.
-fn insert(inout t: Table, in key: String, e: Entry) -> bool {
-    let sym = t.keys.intern(in key.as_str());
+fn insert(inout t: Table, in key: Str, e: Entry) -> bool {
+    let sym = t.keys.intern(in key);
     let id = widen_u64(sym.id);
     loop {
         if t.entries.len() > id {
@@ -269,10 +354,7 @@ fn insert(inout t: Table, in key: String, e: Entry) -> bool {
         t.entries.push(Entry { src: SRC_BASE, node: none(), imp: none() });
         t.present.push(false);
     }
-    let was = match t.present.try_get(id) {
-        Option::Some(p) => p,
-        Option::None => false,
-    };
+    let was = t.present.try_get(id).unwrap_or(false);
     let ok = t.entries.try_set(id, e);
     let ok2 = t.present.try_set(id, true);
     was
@@ -288,10 +370,11 @@ pub struct Collect {
     adts: Table,
     effects: Table,
     functions: Table,
+    constants: Table,
     // The diagnostics' dump lines, in order.
     diags: ChunkSeq[u8],
     // The module brought in the region prelude.
-    region_prelude: bool
+    region_prelude: bool,
 }
 
 pub fn name_text(in a: Ast, sym: u32) -> String {
@@ -301,12 +384,12 @@ pub fn name_text(in a: Ast, sym: u32) -> String {
 }
 
 fn diag(
-    inout c: Collect,
+    inout c.{diags}: Collect,
     in code: Str,
     in message: ChunkSeq[u8],
     start: u32,
     end: u32,
-    in help: Str
+    in help: Str,
 ) {
     c.diags.extend(in "diag ".as_bytes());
     c.diags.extend(in code.as_bytes());
@@ -365,7 +448,7 @@ fn collect_item(
     it: ItemNode,
     shift: u32,
     skip: bool,
-    in defined: Interner
+    in defined: Interner,
 ) {
     if it.kind == I_ADT {
         let n = adt_node(in a, it.node);
@@ -375,27 +458,13 @@ fn collect_item(
             || name_is(in a, n.name, "Str")
         {
             let m = quoted(in a, n.name, " is a reserved builtin type");
-            diag(
-                inout c,
-                "E0100",
-                in m,
-                wrapping_add(n.start, shift),
-                wrapping_add(n.end, shift),
-                "-"
-            );
+            diag(inout c, "E0100", in m, n.start +% shift, n.end +% shift, "-");
         }
         let key = name_text(in a, n.name);
-        let entry = Entry { src: src, node: it.node, imp: none() };
+        let entry = Entry { src, node: it.node, imp: none() };
         if insert(inout c.adts, in key, entry) {
             let m = prefixed("duplicate type ", in a, n.name);
-            diag(
-                inout c,
-                "E0100",
-                in m,
-                wrapping_add(n.start, shift),
-                wrapping_add(n.end, shift),
-                "-"
-            );
+            diag(inout c, "E0100", in m, n.start +% shift, n.end +% shift, "-");
         }
     } else if it.kind == I_EFFECT {
         let n = effect_decl_node(in a, it.node);
@@ -404,9 +473,9 @@ fn collect_item(
                 inout c,
                 "E0797",
                 in quoted(in a, n.name, " is the built-in Strata region effect"),
-                wrapping_add(n.start, shift),
-                wrapping_add(n.end, shift),
-                "open a lexical region with `region r { ... }`"
+                n.start +% shift,
+                n.end +% shift,
+                "open a lexical region with `region r { ... }`",
             );
             return;
         }
@@ -418,22 +487,15 @@ fn collect_item(
                 in m,
                 n.start,
                 n.end,
-                "remove the declaration; ConstTime, Realtime, DetFloat and ConstDenorm are built in"
+                "remove the declaration; ConstTime, Realtime, DetFloat and ConstDenorm are built in",
             );
             return;
         }
         let key = name_text(in a, n.name);
-        let entry = Entry { src: src, node: it.node, imp: none() };
+        let entry = Entry { src, node: it.node, imp: none() };
         if insert(inout c.effects, in key, entry) {
             let m = prefixed("duplicate effect ", in a, n.name);
-            diag(
-                inout c,
-                "E0100",
-                in m,
-                wrapping_add(n.start, shift),
-                wrapping_add(n.end, shift),
-                "-"
-            );
+            diag(inout c, "E0100", in m, n.start +% shift, n.end +% shift, "-");
         }
     } else if it.kind == I_FN {
         let n = fn_node(in a, it.node);
@@ -442,27 +504,22 @@ fn collect_item(
             || (src == SRC_MODULE && reserved_width_name(in key.as_str()))
         {
             let m = quoted(in a, n.name, " is a reserved arithmetic intrinsic");
-            diag(
-                inout c,
-                "E0100",
-                in m,
-                wrapping_add(n.start, shift),
-                wrapping_add(n.end, shift),
-                "-"
-            );
+            diag(inout c, "E0100", in m, n.start +% shift, n.end +% shift, "-");
         }
 
-        let entry = Entry { src: src, node: it.node, imp: none() };
+        let entry = Entry { src, node: it.node, imp: none() };
         if insert(inout c.functions, in key, entry) {
             let m = prefixed("duplicate function ", in a, n.name);
-            diag(
-                inout c,
-                "E0100",
-                in m,
-                wrapping_add(n.start, shift),
-                wrapping_add(n.end, shift),
-                "-"
-            );
+            diag(inout c, "E0100", in m, n.start +% shift, n.end +% shift, "-");
+        }
+    } else if it.kind == ITEM_CONSTANT {
+        if let Option::Some(n) = a.constants.try_get(widen_u64(it.node)) {
+            let key = name_text(in a, n.name);
+            let entry = Entry { src, node: it.node, imp: none() };
+            if insert(inout c.constants, in key, entry) {
+                let m = prefixed("duplicate constant ", in a, n.name);
+                diag(inout c, "E0100", in m, n.start +% shift, n.end +% shift, "-");
+            }
         }
     } else if it.kind == I_IMPL {
         let b = impl_node(in a, it.node);
@@ -479,7 +536,7 @@ fn collect_item(
             }
             key.push_str(in "::");
             let ok = a.names.resolve_into(symbol_from_id(n.name), inout key);
-            let entry = Entry { src: src, node: f, imp: it.node };
+            let entry = Entry { src, node: f, imp: it.node };
             if insert(inout c.functions, in key, entry) {
                 let mut m = ChunkSeq::new[u8]();
                 m.extend(in "duplicate method '".as_bytes());
@@ -487,14 +544,7 @@ fn collect_item(
                 m.extend(in "::".as_bytes());
                 put_name(inout m, in a, n.name);
                 m.push(APOSTROPHE);
-                diag(
-                    inout c,
-                    "E0100",
-                    in m,
-                    wrapping_add(n.start, shift),
-                    wrapping_add(n.end, shift),
-                    "-"
-                );
+                diag(inout c, "E0100", in m, n.start +% shift, n.end +% shift, "-");
             }
         }
     }
@@ -507,7 +557,7 @@ fn put_u64(inout o: ChunkSeq[u8], v: u64) {
     if v >= DECIMAL {
         put_u64(inout o, v / DECIMAL);
     }
-    o.push(wrapping_add(DIGIT_ZERO, wrapping_u8(v % DECIMAL)));
+    o.push(DIGIT_ZERO +% wrapping_u8(v % DECIMAL));
 }
 
 fn put_bool(inout o: ChunkSeq[u8], b: bool) {
@@ -600,9 +650,9 @@ fn put_type(inout o: ChunkSeq[u8], in a: Ast, t: u32) {
             if i > 0 {
                 o.extend(in ", ".as_bytes());
             }
-            put_u64(inout o, widen_u64(list_at(in a, n.a, wrapping_mul(i, PAIR))));
+            put_u64(inout o, widen_u64(list_at(in a, n.a, i *% PAIR)));
             o.push(SPACE);
-            put_type(inout o, in a, list_at(in a, n.a, wrapping_add(wrapping_mul(i, PAIR), 1)));
+            put_type(inout o, in a, list_at(in a, n.a, (i *% PAIR) +% 1));
         }
         o.extend(in ") -> ".as_bytes());
         put_type(inout o, in a, n.b);
@@ -630,7 +680,7 @@ pub struct Norm {
     key: String,
     // The function's effect instances: the label of each `Region` one,
     // else `none()`.
-    labels: ChunkSeq[u32]
+    labels: ChunkSeq[u32],
 }
 
 fn norm_off() -> Norm {
@@ -653,7 +703,7 @@ pub fn norm_of(in a: Ast, f: u32, in key: String, active: bool) -> Norm {
     }
     let mut k = String::new();
     k.push_str(in key.as_str());
-    Norm { active: active, key: k, labels: labels }
+    Norm { active, key: k, labels }
 }
 
 // `regions::source_name`: a bare name, or a row of only a tail.
@@ -758,14 +808,9 @@ fn put_norm(inout o: ChunkSeq[u8], in a: Ast, t: u32, in nm: Norm) {
             if i > 0 {
                 o.extend(in ", ".as_bytes());
             }
-            put_u64(inout o, widen_u64(list_at(in a, n.a, wrapping_mul(i, PAIR))));
+            put_u64(inout o, widen_u64(list_at(in a, n.a, i *% PAIR)));
             o.push(SPACE);
-            put_norm(
-                inout o,
-                in a,
-                list_at(in a, n.a, wrapping_add(wrapping_mul(i, PAIR), 1)),
-                in nm
-            );
+            put_norm(inout o, in a, list_at(in a, n.a, (i *% PAIR) +% 1), in nm);
         }
         o.extend(in ") -> ".as_bytes());
         put_norm(inout o, in a, n.b, in nm);
@@ -802,14 +847,14 @@ fn put_function(
     imp: u32,
     depth: u64,
     shift: u32,
-    in nm: Norm
+    in nm: Norm,
 ) {
     let n = fn_node(in a, f);
     o.extend(in " fip=".as_bytes());
     put_bool(inout o, n.fip);
     o.extend(in " body=".as_bytes());
     put_bool(inout o, n.body != none());
-    put_span(inout o, wrapping_add(n.start, shift), wrapping_add(n.end, shift));
+    put_span(inout o, n.start +% shift, n.end +% shift);
     o.push(NEWLINE);
     let mut self_ty = none();
     if imp != none() {
@@ -871,7 +916,7 @@ fn put_adt(inout o: ChunkSeq[u8], in a: Ast, x: u32, shift: u32) {
     } else {
         o.push(MINUS);
     }
-    put_span(inout o, wrapping_add(n.start, shift), wrapping_add(n.end, shift));
+    put_span(inout o, n.start +% shift, n.end +% shift);
     o.push(NEWLINE);
     put_generics(inout o, in a, n.generics, 1);
     for i in 0..list_len(in a, n.variants) {
@@ -906,7 +951,7 @@ fn put_effect(inout o: ChunkSeq[u8], in a: Ast, x: u32, shift: u32) {
     put_name(inout o, in a, n.name);
     o.extend(in " linear=".as_bytes());
     put_bool(inout o, n.linear);
-    put_span(inout o, wrapping_add(n.start, shift), wrapping_add(n.end, shift));
+    put_span(inout o, n.start +% shift, n.end +% shift);
     o.push(NEWLINE);
     put_generics(inout o, in a, n.generics, 1);
     for i in 0..list_len(in a, n.ops) {
@@ -927,10 +972,7 @@ pub fn entry_at(in t: Table, id: u32) -> Entry {
 fn put_key(inout o: ChunkSeq[u8], in t: Table, id: u32) {
     let (s, e) = t.keys.span(symbol_from_id(id));
     for i in s..e {
-        let c = match t.keys.text_byte(i) {
-            Option::Some(c) => c,
-            Option::None => 0,
-        };
+        let c = t.keys.text_byte(i).unwrap_or(0);
         o.push(c);
     }
 }
@@ -953,7 +995,7 @@ pub struct Srcs {
     f_shift: u32,
     a_shift: u32,
     s_shift: u32,
-    o_shift: u32
+    o_shift: u32,
 }
 
 pub fn shift_of(in s: Srcs, src: u8) -> u32 {
@@ -1032,7 +1074,7 @@ fn dump_function(inout o: ChunkSeq[u8], in s: Srcs, e: Entry, in key: String, ac
             e.imp,
             1,
             sh,
-            in norm_of(in s.base, e.node, in key, active)
+            in norm_of(in s.base, e.node, in key, active),
         );
     } else if e.src == SRC_MODULE {
         put_function(
@@ -1042,7 +1084,7 @@ fn dump_function(inout o: ChunkSeq[u8], in s: Srcs, e: Entry, in key: String, ac
             e.imp,
             1,
             sh,
-            in norm_of(in s.module, e.node, in key, active)
+            in norm_of(in s.module, e.node, in key, active),
         );
     } else if e.src == SRC_STRINGS {
         put_function(
@@ -1052,7 +1094,7 @@ fn dump_function(inout o: ChunkSeq[u8], in s: Srcs, e: Entry, in key: String, ac
             e.imp,
             1,
             sh,
-            in norm_of(in s.strings, e.node, in key, active)
+            in norm_of(in s.strings, e.node, in key, active),
         );
     } else if e.src == SRC_WIDTH {
         put_function(
@@ -1062,7 +1104,7 @@ fn dump_function(inout o: ChunkSeq[u8], in s: Srcs, e: Entry, in key: String, ac
             e.imp,
             1,
             sh,
-            in norm_of(in s.width, e.node, in key, active)
+            in norm_of(in s.width, e.node, in key, active),
         );
     } else if e.src == SRC_ATOMICS {
         put_function(
@@ -1072,7 +1114,7 @@ fn dump_function(inout o: ChunkSeq[u8], in s: Srcs, e: Entry, in key: String, ac
             e.imp,
             1,
             sh,
-            in norm_of(in s.atomics, e.node, in key, active)
+            in norm_of(in s.atomics, e.node, in key, active),
         );
     } else if e.src == SRC_FLOATS {
         put_function(
@@ -1082,7 +1124,7 @@ fn dump_function(inout o: ChunkSeq[u8], in s: Srcs, e: Entry, in key: String, ac
             e.imp,
             1,
             sh,
-            in norm_of(in s.floats, e.node, in key, active)
+            in norm_of(in s.floats, e.node, in key, active),
         );
     } else if e.src == SRC_SECRET {
         put_function(
@@ -1092,7 +1134,7 @@ fn dump_function(inout o: ChunkSeq[u8], in s: Srcs, e: Entry, in key: String, ac
             e.imp,
             1,
             sh,
-            in norm_of(in s.secret, e.node, in key, active)
+            in norm_of(in s.secret, e.node, in key, active),
         );
     } else {
         put_function(
@@ -1102,7 +1144,7 @@ fn dump_function(inout o: ChunkSeq[u8], in s: Srcs, e: Entry, in key: String, ac
             e.imp,
             1,
             sh,
-            in norm_of(in s.option, e.node, in key, active)
+            in norm_of(in s.option, e.node, in key, active),
         );
     }
 }
@@ -1160,10 +1202,7 @@ fn dump(in c: Collect, in s: Srcs, inout o: ChunkSeq[u8]) {
 }
 
 pub fn word32(in s: ChunkSeq[u32], i: u64) -> u32 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 // ---------------------------------------------------------------- entries
@@ -1177,7 +1216,7 @@ fn collect_all(inout c: Collect, in a: Ast, src: u8, shift: u32, skip: bool, in 
             item_node(in a, word32(in a.m_items, i)),
             shift,
             skip,
-            in defined
+            in defined,
         );
     }
 }
@@ -1186,7 +1225,7 @@ fn collect_all(inout c: Collect, in a: Ast, src: u8, shift: u32, skip: bool, in 
 // shifted, or 0 for an empty one (`integer_widths::module_end`).
 fn prelude_end(in a: Ast, shift: u32, in defined: Interner) -> u32 {
     let e = module_end(in a, true, in defined);
-    if e == 0 { 0 } else { wrapping_add(e, shift) }
+    if e == 0 { 0 } else { e +% shift }
 }
 
 fn max32(a: u32, b: u32) -> u32 {
@@ -1196,7 +1235,7 @@ fn max32(a: u32, b: u32) -> u32 {
 // A collected world: its tables and the sources their entries index.
 pub struct Collected {
     c: Collect,
-    s: Srcs
+    s: Srcs,
 }
 
 // `World::collect` over `source`: the builtins, the module, then the
@@ -1218,7 +1257,7 @@ pub fn checked_collected(in source: Str) -> Collected {
 // ownership-checked collection.
 pub fn checked_collects_clean(in source: Str) -> bool {
     let w = checked_collected(in source);
-    w.c.diags.len() == 0
+    w.c.diags.is_empty()
 }
 
 fn collected_with(in source: Str, checked: bool) -> Collected {
@@ -1229,28 +1268,25 @@ fn collected_with(in source: Str, checked: bool) -> Collected {
 // already lowered (a package graph's merged module, whose text the checker
 // never reads).
 pub fn checked_collected_of(in module: Ast) -> Collected {
-    let mut scratch = String::new();
-    collected_ast(ast_clone_in_heap(in module, inout scratch), true)
+    collected_ast(ast_clone_in_heap(in module), true)
 }
 
 // `collected` over the module `module` the caller lowered.
 pub fn collected_of(in module: Ast) -> Collected {
-    let mut scratch = String::new();
-    collected_ast(ast_clone_in_heap(in module, inout scratch), false)
+    collected_ast(ast_clone_in_heap(in module), false)
 }
 
 fn collected_ast(sink module: Ast, checked: bool) -> Collected {
     let mut module = module;
     match literal_member_names(in module) {
         Option::Some(names) => {
-            if names.len() != 0 {
+            if !names.is_empty() {
                 let mut kept = ChunkSeq::new[u32]();
                 for i in 0..module.m_items.len() {
                     let id = word32(in module.m_items, i);
                     let it = item_node(in module, id);
                     if it.kind != I_FN
-                        || !names
-                            .try_get(widen_u64(fn_node(in module, it.node).name))
+                        || !names.try_get(widen_u64(fn_node(in module, it.node).name))
                             .unwrap_or(false)
                     {
                         kept.push(id);
@@ -1277,26 +1313,26 @@ fn collected_ast(sink module: Ast, checked: bool) -> Collected {
     } else {
         module_end(in module, false, in defined)
     };
-    let x_shift = wrapping_add(module_last, 1);
+    let x_shift = module_last +% 1;
     let xsrc = secret_source(in uses, in module);
     let secret = lower_source(in xsrc.as_str()).ast;
     let x_end = prelude_end(in secret, x_shift, in defined);
-    let w_shift = wrapping_add(max32(x_end, module_last), 1);
+    let w_shift = max32(x_end, module_last) +% 1;
     let wsrc = width_source(in uses, in module);
     let width = lower_source(in wsrc.as_str()).ast;
     let w_end0 = max32(x_end, prelude_end(in width, w_shift, in defined));
-    let f_shift = wrapping_add(max32(w_end0, module_last), 1);
+    let f_shift = max32(w_end0, module_last) +% 1;
     let fsrc = float_source(in uses, in module);
     let floats = lower_source(in fsrc.as_str()).ast;
     let w_end = max32(w_end0, prelude_end(in floats, f_shift, in defined));
-    let s_shift = wrapping_add(max32(w_end, module_last), 1);
+    let s_shift = max32(w_end, module_last) +% 1;
     let strings = if needs_strings(in uses) {
         lower_source(in strings_source()).ast
     } else {
         lower_source(in "").ast
     };
     let s_end = max32(w_end, prelude_end(in strings, s_shift, in defined));
-    let a_shift = wrapping_add(max32(s_end, module_last), 1);
+    let a_shift = max32(s_end, module_last) +% 1;
     let mut asrc = String::new();
     if needs_atomics(in module) {
         asrc.push_str(in atomics_source());
@@ -1306,7 +1342,7 @@ fn collected_ast(sink module: Ast, checked: bool) -> Collected {
     }
     let atomics = lower_source(in asrc.as_str()).ast;
     let after = max32(s_end, prelude_end(in atomics, a_shift, in defined));
-    let o_shift = wrapping_add(max32(after, module_last), 1);
+    let o_shift = max32(after, module_last) +% 1;
     let option = if needs_option(in uses, in defined) {
         lower_source(in option_source()).ast
     } else {
@@ -1314,27 +1350,28 @@ fn collected_ast(sink module: Ast, checked: bool) -> Collected {
     };
     let s = Srcs {
         base: lower_source(in base_source()).ast,
-        module: module,
-        strings: strings,
-        option: option,
-        width: width,
-        atomics: atomics,
-        floats: floats,
-        secret: secret,
-        region: region,
-        w_shift: w_shift,
-        x_shift: x_shift,
-        f_shift: f_shift,
-        a_shift: a_shift,
-        s_shift: s_shift,
-        o_shift: o_shift
+        module,
+        strings,
+        option,
+        width,
+        atomics,
+        floats,
+        secret,
+        region,
+        w_shift,
+        x_shift,
+        f_shift,
+        a_shift,
+        s_shift,
+        o_shift,
     };
     let mut c = Collect {
         adts: table_new(),
         effects: table_new(),
         functions: table_new(),
+        constants: table_new(),
         diags: ChunkSeq::new[u8](),
-        region_prelude: with_region
+        region_prelude: with_region,
     };
     let none_defined = interner_new();
     collect_all(inout c, in s.base, SRC_BASE, 0, false, in none_defined);
@@ -1351,7 +1388,7 @@ fn collected_ast(sink module: Ast, checked: bool) -> Collected {
     collect_all(inout c, in s.strings, SRC_STRINGS, s_shift, true, in defined);
     collect_all(inout c, in s.atomics, SRC_ATOMICS, a_shift, false, in none_defined);
     collect_all(inout c, in s.option, SRC_OPTION, o_shift, true, in defined);
-    Collected { c: c, s: s }
+    Collected { c, s }
 }
 
 // The harness entry: the dump of `World::collect` over `source`'s parse.
@@ -1364,9 +1401,9 @@ pub fn collect_text(in source: Str) -> ChunkSeq[u64] {
 
 // ---------------------------------------------------------------- the declarations
 
-// The checked world's declarations as the hybrid driver's `WorldDecls`
-// step encodes them (`world_words` of crates/vesper-hybrid/src/driver/
-// world.rs): LEB128 numbers, texts as their length and bytes, in the
+// The checked world's declarations as the driver's `WorldDecls` step
+// encodes them, with nominal modes:
+// LEB128 numbers, texts as their length and bytes, in the
 // world's key order. A module the checker elaborates before collecting
 // (traits, builtin traits, function objects, projections, tensor types,
 // unresolved enum members, the `Telemetrable` trait) is declined; one that
@@ -1381,7 +1418,7 @@ fn w_n(inout o: ChunkSeq[u8], v: u64) {
             o.push(b);
             return;
         }
-        o.push(wrapping_add(b, LEB_CONTINUATION));
+        o.push(b +% LEB_CONTINUATION);
     }
 }
 
@@ -1404,13 +1441,13 @@ fn w_name(inout o: ChunkSeq[u8], in a: Ast, sym: u32) {
         return;
     }
     let (s, e) = a.names.span(symbol_from_id(sym));
-    w_n(inout o, wrapping_sub(e, s));
+    w_n(inout o, e -% s);
     put_name(inout o, in a, sym);
 }
 
 fn w_key(inout o: ChunkSeq[u8], in t: Table, id: u32) {
     let (s, e) = t.keys.span(symbol_from_id(id));
-    w_n(inout o, wrapping_sub(e, s));
+    w_n(inout o, e -% s);
     put_key(inout o, in t, id);
 }
 
@@ -1438,6 +1475,35 @@ fn w_effects(inout o: ChunkSeq[u8], in a: Ast, e: u32) {
     w_name(inout o, in a, n.tail);
 }
 
+fn grade_name(in a: Ast, sym: u32) -> bool {
+    name_is(in a, sym, in BOUNDED_EFFECT_GRADE_NAME)
+        || name_is(in a, sym, in EQUALITY_EFFECT_GRADE_NAME)
+        || name_is(in a, sym, in EXACT_EFFECT_GRADE_NAME)
+}
+
+// The value of a grade (`Stack @ <= 4096`) as a named type spelled by its
+// decimal digits, so the interface export can publish a constant ceiling;
+// a value that is not a plain literal stays unresolved.
+fn w_grade(inout o: ChunkSeq[u8], in a: Ast, t: u32) {
+    let n = type_at(in a, t);
+    if n.kind == TYPE_PART_I_EXPR {
+        let x = expr_at(in a, n.a);
+        if x.kind == EX_LITERAL {
+            let l = lit_at(in a, x.a);
+            if l.kind == LIT_INT && !l.neg && l.hi == 0 {
+                let mut digits = ChunkSeq::new[u8]();
+                put_u64(inout digits, l.bits);
+                w_n(inout o, W_NAMED);
+                w_n(inout o, digits.len());
+                o.extend(in digits.as_slice());
+                w_n(inout o, 0);
+                return;
+            }
+        }
+    }
+    w_n(inout o, W_INFER);
+}
+
 // `t` (normalized by `nm` as `put_norm` prints it: a normalized region
 // label is a row).
 fn w_ty(inout o: ChunkSeq[u8], in a: Ast, t: u32, in nm: Norm) {
@@ -1460,6 +1526,10 @@ fn w_ty(inout o: ChunkSeq[u8], in a: Ast, t: u32, in nm: Norm) {
         } else {
             count
         };
+        if count == 1 && grade_name(in a, n.a) {
+            w_grade(inout o, in a, list_at(in a, n.b, 0));
+            return;
+        }
         for i in 0..count {
             let arg = list_at(in a, n.b, i);
             let idx = if i == at {
@@ -1485,8 +1555,8 @@ fn w_ty(inout o: ChunkSeq[u8], in a: Ast, t: u32, in nm: Norm) {
         let pairs = list_len(in a, n.a) / PAIR;
         w_n(inout o, pairs);
         for i in 0..pairs {
-            w_n(inout o, widen_u64(list_at(in a, n.a, wrapping_mul(i, PAIR))));
-            w_ty(inout o, in a, list_at(in a, n.a, wrapping_add(wrapping_mul(i, PAIR), 1)), in nm);
+            w_n(inout o, widen_u64(list_at(in a, n.a, i *% PAIR)));
+            w_ty(inout o, in a, list_at(in a, n.a, (i *% PAIR) +% 1), in nm);
         }
         w_ty(inout o, in a, n.b, in nm);
         w_effects(inout o, in a, n.c);
@@ -1546,7 +1616,7 @@ fn w_fn_in(inout o: ChunkSeq[u8], in a: Ast, e: Entry, in key: String, active: b
     let n = fn_node(in a, e.node);
     let mut count = list_len(in a, n.generics);
     if e.imp != none() {
-        count = wrapping_add(count, list_len(in a, impl_node(in a, e.imp).generics));
+        count = count +% list_len(in a, impl_node(in a, e.imp).generics);
     }
     w_n(inout o, count);
     if e.imp != none() {
@@ -1620,7 +1690,7 @@ fn w_effect_in(inout o: ChunkSeq[u8], in a: Ast, x: u32) {
 // A `BTreeMap<String, Mode>` of generic bounds (the last set wins).
 struct Bounds {
     keys: Interner,
-    modes: ChunkSeq[u8]
+    modes: ChunkSeq[u8],
 }
 
 fn bounds_none() -> Bounds {
@@ -1655,7 +1725,7 @@ struct Seen {
     ids: ChunkSeq[u32],
     // Each expansion's argument modes: `modes[starts[i]..starts[i + 1]]`.
     starts: ChunkSeq[u64],
-    modes: ChunkSeq[u8]
+    modes: ChunkSeq[u8],
 }
 
 fn seen_new() -> Seen {
@@ -1663,11 +1733,11 @@ fn seen_new() -> Seen {
         names: interner_new(),
         ids: ChunkSeq::new[u32](),
         starts: ChunkSeq::new[u64](),
-        modes: ChunkSeq::new[u8]()
+        modes: ChunkSeq::new[u8](),
     }
 }
 
-fn mode_at(in ms: ChunkSeq[u8], i: u64) -> u8 {
+fn mode_at(in ms: Slice[u8], i: u64) -> u8 {
     match ms.try_get(i) {
         Option::Some(m) => m,
         Option::None => MODE_NONE,
@@ -1755,12 +1825,12 @@ fn is_vector(in a: Ast, t: u32) -> bool {
         if d < DIGIT_ZERO || d > DIGIT_NINE {
             return false;
         }
-        lanes = wrapping_add(wrapping_mul(lanes, DECIMAL), widen_u64(wrapping_sub(d, DIGIT_ZERO)));
+        lanes = (lanes *% DECIMAL) +% widen_u64(d -% DIGIT_ZERO);
         if lanes > MAX_LANES {
             return false;
         }
     }
-    let bits = wrapping_mul(elem_bits(in a, list_at(in a, n.b, 0)), lanes);
+    let bits = elem_bits(in a, list_at(in a, n.b, 0)) *% lanes;
     bits == CHUNK_BITS || bits == AVX2_BITS || bits == AVX512_BITS
 }
 
@@ -1782,6 +1852,10 @@ fn name_mode(in name: Str, nargs: u64, in b: Bounds) -> u8 {
     }
     if region_storage_name(in name) && nargs < 2 {
         return MODE_LINEAR;
+    }
+    // The sequence descriptor is an affine owner, even for copy elements.
+    if name == REGION_SEQ_NAME {
+        return MODE_AFFINE;
     }
     if (name == "ChunkSeq" || name == "Slice" || name == "TiledSeq") && nargs == 0 {
         return MODE_AFFINE;
@@ -1817,12 +1891,14 @@ fn mode_visit(in w: Collected, in a: Ast, t: u32, in b: Bounds, inout seen: Seen
     if is_vector(in a, t) {
         return MODE_COPY;
     }
-    let simple = name_mode(in name.as_str(), nargs, in b);
-    if simple != MODE_NONE {
-        return simple;
-    }
-    if region_storage_name(in name.as_str()) {
-        return mode_visit(in w, in a, list_at(in a, n.b, 1), in b, inout seen);
+    if !module_adt_declared(in w, in name.as_str()) {
+        let simple = name_mode(in name.as_str(), nargs, in b);
+        if simple != MODE_NONE {
+            return simple;
+        }
+        if region_storage_name(in name.as_str()) {
+            return mode_visit(in w, in a, list_at(in a, n.b, 1), in b, inout seen);
+        }
     }
     if name_is(in a, n.a, "ChunkSeq")
         || name_is(in a, n.a, "Slice")
@@ -1830,7 +1906,7 @@ fn mode_visit(in w: Collected, in a: Ast, t: u32, in b: Bounds, inout seen: Seen
     {
         return join_mode(
             mode_visit(in w, in a, list_at(in a, n.b, 0), in b, inout seen),
-            MODE_AFFINE
+            MODE_AFFINE,
         );
     }
     let mut args = ChunkSeq::new[u8]();
@@ -1846,6 +1922,13 @@ pub fn closed_type_mode(in w: Collected, in a: Ast, ty: u32) -> u8 {
     let b = bounds_none();
     let mut seen = seen_new();
     mode_visit(in w, in a, ty, in b, inout seen)
+}
+
+fn module_adt_declared(in w: Collected, in name: Str) -> bool {
+    match w.c.adts.keys.lookup(in name) {
+        Option::Some(sym) => entry_at(in w.c.adts, sym.id()).src == SRC_MODULE,
+        Option::None => false,
+    }
 }
 
 // The mode of ADT `name` applied to argument modes `args`.
@@ -1885,11 +1968,13 @@ fn seen_enter(inout seen: Seen, in name: Str, in args: ChunkSeq[u8]) -> bool {
     for i in 0..seen.ids.len() {
         if word32(in seen.ids, i) == id {
             let from = start_at(in seen, i);
-            let to = start_at(in seen, wrapping_add(i, 1));
-            if wrapping_sub(to, from) == args.len() {
+            let to = start_at(in seen, i +% 1);
+            if (to -% from) == args.len() {
                 let mut same = true;
                 for k in 0..args.len() {
-                    if mode_at(in seen.modes, wrapping_add(from, k)) != mode_at(in args, k) {
+                    if mode_at(in seen.modes.as_slice(), from +% k)
+                        != mode_at(in args.as_slice(), k)
+                    {
                         same = false;
                         break;
                     }
@@ -1903,13 +1988,13 @@ fn seen_enter(inout seen: Seen, in name: Str, in args: ChunkSeq[u8]) -> bool {
     seen.ids.push(id);
     seen.starts.push(seen.modes.len());
     for k in 0..args.len() {
-        seen.modes.push(mode_at(in args, k));
+        seen.modes.push(mode_at(in args.as_slice(), k));
     }
     false
 }
 
 fn seen_leave(inout seen: Seen) {
-    let last = wrapping_sub(seen.ids.len(), 1);
+    let last = seen.ids.len() -% 1;
     let from = start_at(in seen, last);
     seen.ids.truncate(last);
     seen.starts.truncate(last);
@@ -1922,7 +2007,7 @@ fn adt_mode_in(
     x: u32,
     in name: Str,
     in args: ChunkSeq[u8],
-    inout seen: Seen
+    inout seen: Seen,
 ) -> u8 {
     let n = adt_node(in a, x);
     if seen_enter(inout seen, in name, in args) {
@@ -1989,11 +2074,16 @@ pub fn nominal_mode(in w: Collected, in a: Ast, x: u32, in key: Str) -> u8 {
         let g = generic_node(in a, list_at(in a, n.generics, i));
         bound_set(inout b, in name_text(in a, g.name).as_str(), MODE_COPY);
     }
-    let simple = name_mode(in key, gn, in b);
-    if simple != MODE_NONE {
-        return simple;
+    let user_adt = module_adt_declared(in w, in key);
+    if !user_adt {
+        let simple = name_mode(in key, gn, in b);
+        if simple != MODE_NONE {
+            return simple;
+        }
     }
-    if region_storage_name(in key) || key == "ChunkSeq" || key == "Slice" || key == "TiledSeq" {
+    if !user_adt
+        && (region_storage_name(in key) || key == "ChunkSeq" || key == "Slice" || key == "TiledSeq")
+    {
         // Each argument is a generic bounded `copy`.
         return if region_storage_name(in key) {
             MODE_COPY
@@ -2039,23 +2129,20 @@ pub fn instantiated_mode(in w: Collected, in name: Str, in args: ChunkSeq[u8]) -
 fn head_is(in a: Ast, sym: u32, in lit: Str) -> bool {
     let (s, e) = a.names.span(symbol_from_id(sym));
     let t = lit.as_bytes();
-    let n = wrapping_sub(e, s);
+    let n = e -% s;
     if n < t.len() {
         return false;
     }
     for i in 0..t.len() {
-        let c = match t.try_get(i) {
-            Option::Some(c) => c,
-            Option::None => 0,
-        };
-        if name_byte(in a, wrapping_add(s, i)) != c {
+        let c = t.try_get(i).unwrap_or(0);
+        if name_byte(in a, s +% i) != c {
             return false;
         }
     }
     n == t.len()
-        || (n > wrapping_add(t.len(), 1)
-            && name_byte(in a, wrapping_add(s, t.len())) == COLON
-            && name_byte(in a, wrapping_add(wrapping_add(s, t.len()), 1)) == COLON)
+        || (n > (t.len() +% 1)
+            && name_byte(in a, s +% t.len()) == COLON
+            && name_byte(in a, (s +% t.len()) +% 1) == COLON)
 }
 
 // A name that makes the checker elaborate the module before collecting
@@ -2102,7 +2189,7 @@ fn tensor_gated_name(in a: Ast, sym: u32) -> bool {
 // Whether a type, an expression path, a constructor pattern or an effect of
 // `a` names the tensor prelude (`tensor_types::infer::mentions_tensors`):
 // the names of those nodes, not the string literal values the name table also
-// holds, which Rust's walk never reads.
+// holds, which the checker's walk never reads.
 fn mentions_tensor_names(in a: Ast) -> bool {
     for t in 0..a.types.len() {
         let n = type_at(in a, wrapping_u32(t));
@@ -2178,17 +2265,11 @@ fn has_text(in hay: Slice[u8], in needle: Str) -> bool {
     if hay.len() < t.len() {
         return false;
     }
-    for i in 0..wrapping_add(wrapping_sub(hay.len(), t.len()), 1) {
+    for i in 0..((hay.len() -% t.len()) +% 1) {
         let mut ok = true;
         for j in 0..t.len() {
-            let x = match hay.try_get(wrapping_add(i, j)) {
-                Option::Some(c) => c,
-                Option::None => 0,
-            };
-            let y = match t.try_get(j) {
-                Option::Some(c) => c,
-                Option::None => 1,
-            };
+            let x = hay.try_get(i +% j).unwrap_or(0);
+            let y = t.try_get(j).unwrap_or(1);
             if x != y {
                 ok = false;
                 break;
@@ -2204,9 +2285,9 @@ fn has_text(in hay: Slice[u8], in needle: Str) -> bool {
 // Whether `check::check` elaborates `a` (of `source`) before collecting
 // it, so that its world is not `World::collect`'s. Conservative: any name,
 // type or item that could start an elaboration declines. So does a generator:
-// Rust's world carries its lowered frame types and functions (the interface
+// the checked world carries its lowered frame types and functions (the interface
 // export lists `_generator_frame_*::next`), which this collector does not
-// build (#6514).
+// build.
 pub fn declined(in source: Str, in a: Ast) -> bool {
     a.m_bounds.len() > 0
         || frontend_syntax(in source, in a, false, false)
@@ -2216,7 +2297,7 @@ pub fn declined(in source: Str, in a: Ast) -> bool {
 }
 
 // The names `stream_effects::with_prelude` brings declarations in for
-// (`NAMES` of src/stream_effects.rs): the checked world of a module that uses
+// (listed below): the checked world of a module that uses
 // one without declaring it carries the streaming prelude's items, which this
 // encoding does not add.
 const STREAM_NAME: Str = "Stream";
@@ -2293,7 +2374,7 @@ fn wants_stream_prelude(in a: Ast) -> bool {
 // `declined` for the core typing input only: unused trait declarations do not
 // stop it. The checked world's own tables (`decls_words`) still carry the
 // elaboration's trait metadata that this chain does not write. A generator
-// declines it too: the Rust parser lowers every generator to frame types
+// declines it too: the parser lowers every generator to frame types
 // (with continuations for linear ones) that this front end's deferred shells
 // and lowerings do not match yet.
 pub fn typing_declined(in source: Str, in a: Ast) -> bool {
@@ -2348,7 +2429,7 @@ const GENERATOR_FRAME_PREFIX: Str = "_generator";
 // Whether the module holds a generator, deferred or lowered.
 pub fn has_generator(in a: Ast) -> bool {
     let shells: ChunkSeq[GeneratorShell] = generator_shells(in a);
-    if shells.len() != 0 {
+    if !shells.is_empty() {
         return true;
     }
     for i in 0..a.names.len() {
@@ -2374,10 +2455,10 @@ fn starts_with_text(in text: Slice[u8], in prefix: Slice[u8]) -> bool {
     true
 }
 
-// `typing_declined` for a module whose generators were lowered (#5756): the
+// `typing_declined` for a module whose generators were lowered: the
 // stream conformances that lowering generates do not make it need the
 // frontend. Only the diagnostics read such a module; the world, declaration and
-// lowering inputs keep declining it, since Rust lowers generator frames
+// lowering inputs keep declining it, since the checked world lowers generator frames
 // differently.
 pub fn typing_declined_with_lowered_generators(in source: Str, in a: Ast) -> bool {
     a.m_bounds.len() > 0 || frontend_syntax(in source, in a, true, true)
@@ -2398,7 +2479,7 @@ fn frontend_syntax(
     in source: Str,
     in a: Ast,
     unused_traits_ok: bool,
-    lowered_generators: bool
+    lowered_generators: bool,
 ) -> bool {
     if a.m_model_uses.len() > 0 {
         return true;
@@ -2441,9 +2522,9 @@ fn names_path_under(in a: Ast, sym: u32, head: u32) -> bool {
         }
     }
     t.len() == p.len()
-        || (t.len() > wrapping_add(p.len(), 1)
+        || (t.len() > (p.len() +% 1)
             && t.try_get(p.len()) == Option::Some(COLON)
-            && t.try_get(wrapping_add(p.len(), 1)) == Option::Some(COLON))
+            && t.try_get(p.len() +% 1) == Option::Some(COLON))
 }
 
 // Whether every trait declaration of `a` is a bare set of method signatures
@@ -2540,8 +2621,8 @@ fn conf_node(in a: Ast, id: u32) -> ConfNode {
             assoc: 0,
             methods: 0,
             start: 0,
-            end: 0
-        }
+            end: 0,
+        },
     )
 }
 
@@ -2555,8 +2636,8 @@ fn trait_node(in a: Ast, id: u32) -> TraitNode {
             assoc: 0,
             methods: 0,
             start: 0,
-            end: 0
-        }
+            end: 0,
+        },
     )
 }
 
@@ -2575,7 +2656,7 @@ fn trait_named(in a: Ast, name: u32) -> Option[TraitNode] {
         }
         let t = trait_node(in a, it.node);
         if t.name == name {
-            count = wrapping_add(count, 1);
+            count = count +% 1;
             found = t;
         }
     }
@@ -2635,7 +2716,7 @@ fn plain_adt_named(in a: Ast, name: u32) -> bool {
             if list_len(in a, x.generics) != 0 {
                 return false;
             }
-            count = wrapping_add(count, 1);
+            count = count +% 1;
         }
     }
     for k in 0..a.type_aliases.len() {
@@ -2726,16 +2807,16 @@ fn names_path_ending(in a: Ast, sym: u32, tail: u32) -> bool {
     let t = text.as_bytes();
     let p = last.as_bytes();
     let cut = MEMBER_SEPARATOR.len();
-    if t.len() <= wrapping_add(p.len(), cut) {
+    if t.len() <= (p.len() +% cut) {
         return false;
     }
-    let at = wrapping_sub(t.len(), p.len());
+    let at = t.len() -% p.len();
     for i in 0..p.len() {
-        if t.try_get(wrapping_add(at, i)) != p.try_get(i) {
+        if t.try_get(at +% i) != p.try_get(i) {
             return false;
         }
     }
-    text_at(in t, wrapping_sub(at, cut), in MEMBER_SEPARATOR)
+    text_at(in t, at -% cut, in MEMBER_SEPARATOR)
 }
 
 // Whether no expression or type of the module names a trait (`heads`), `Self`
@@ -2746,7 +2827,7 @@ fn conformance_names_plain(
     in a: Ast,
     in heads: ChunkSeq[u32],
     in conformed: ChunkSeq[u32],
-    in methods: ChunkSeq[u32]
+    in methods: ChunkSeq[u32],
 ) -> bool {
     for k in 0..a.exprs.len() {
         let e = expr_at(in a, wrapping_u32(k));
@@ -2827,7 +2908,7 @@ pub fn plain_conformance_module(in source: Str, in a: Ast) -> Option[Ast] {
         let id = word32(in a.m_items, i);
         let it = item_node(in a, id);
         if it.kind == I_CONFORMANCE {
-            conformances = wrapping_add(conformances, 1);
+            conformances = conformances +% 1;
             if !generator_stream_conformance(in a, it.node) {
                 confs.push(id);
             }
@@ -2841,7 +2922,7 @@ pub fn plain_conformance_module(in source: Str, in a: Ast) -> Option[Ast] {
     }
     // Every trait reference is a conformance's: none in a bound, `where` or
     // `dyn`.
-    if confs.len() == 0 || a.trait_refs.len() != conformances {
+    if confs.is_empty() || a.trait_refs.len() != conformances {
         return Option::None;
     }
     for i in 0..confs.len() {
@@ -2880,13 +2961,11 @@ pub fn plain_conformance_module(in source: Str, in a: Ast) -> Option[Ast] {
     if !conformance_names_plain(in a, in heads, in conformed, in methods) {
         return Option::None;
     }
-    let mut scratch = String::new();
-    let mut b = ast_clone_in_heap(in a, inout scratch);
+    let mut b = ast_clone_in_heap(in a);
     for i in 0..confs.len() {
         let id = word32(in confs, i);
         let c = conf_node(in a, item_node(in a, id).node);
-        let im = b.impls
-            .alloc(ImplNode { ty: c.self_ty, generics: c.generics, methods: c.methods })
+        let im = b.impls.alloc(ImplNode { ty: c.self_ty, generics: c.generics, methods: c.methods })
             .raw();
         let _ = b.items.set(idx_from_raw[ItemNode](id), ItemNode { kind: I_IMPL, node: im });
     }
@@ -2957,21 +3036,21 @@ pub fn needs_other_frontend_with_projections(in source: Str, in a: Ast) -> bool 
 // `Eq`/`Ord`/`Hash` prelude (`builtin_traits::prelude`'s items): the
 // builtin names are the module's own declarations, not a request for them.
 pub fn needs_other_frontend_with_builtins(in source: Str, in a: Ast) -> bool {
-    other_frontend(in source, in a, true, false, false, false)
+    other_frontend(in source, in a, true, true, false, false)
 }
 
 // `needs_other_frontend_with_builtins` for a module the caller lowers through
 // `tensor_types` (@vesper/check-tensor-types `elaborate_module`) before the
-// builtin prelude is injected, as Rust does: the module's wire structs, tensor
+// builtin prelude is injected, as the checker does: the module's wire structs, tensor
 // names and shape types are the lowering's to answer, so they are not a reason
 // to decline here. A module the lowering refuses is declined by the checks that
 // follow it.
 pub fn needs_other_frontend_with_builtins_and_tensors(
     in source: Str,
     in a: Ast,
-    inject_telemetrable: bool
+    inject_telemetrable: bool,
 ) -> bool {
-    other_frontend(in source, in a, true, false, true, inject_telemetrable)
+    other_frontend(in source, in a, true, true, true, inject_telemetrable)
 }
 
 // The prefix of the hidden type parameter `dyn_trait::lower` makes of a `dyn`
@@ -3002,13 +3081,87 @@ fn dyn_params_lowered(in a: Ast) -> bool {
     false
 }
 
+const PROJ_ARITY: u64 = 3;
+const PROJ_TRAIT_SLOT: u64 = 1;
+
+fn mark_allowed_trait_row_brackets(
+    in a: Ast,
+    trait_name: u32,
+    args_list: u32,
+    inout allowed: ChunkSeq[u8],
+) {
+    let tr_id = find_local_trait_node(in a, trait_name);
+    if tr_id == none() {
+        return;
+    }
+    let tr = match a.traits.get(idx_from_raw[TraitNode](tr_id)) {
+        Option::Some(t) => t,
+        Option::None => return,
+    };
+    let pos_count = trait_ref_pos_count(in a, args_list);
+    let gen_count = list_len(in a, tr.generics);
+    let common = if pos_count < gen_count {
+        pos_count
+    } else {
+        gen_count
+    };
+    for k in 0..common {
+        if let Option::Some(g) = a.generics
+            .get(idx_from_raw[GenericNode](list_at(in a, tr.generics, k)))
+        {
+            if g.row {
+                let arg_id = trait_ref_pos_at(in a, args_list, k);
+                if is_bracket_row_arg_type(in a, arg_id) {
+                    let _ = allowed.try_set(widen_u64(arg_id), 1);
+                }
+            }
+        }
+    }
+}
+
+fn has_non_trait_row_shape_type(in a: Ast) -> bool {
+    let mut allowed = ChunkSeq::with_capacity[u8](a.types.len());
+    allowed.resize(a.types.len(), 0);
+    for i in 0..a.trait_refs.len() {
+        if let Option::Some(r) = a.trait_refs.get(idx_from_raw[TraitRefNode](wrapping_u32(i))) {
+            if r.package == none() {
+                mark_allowed_trait_row_brackets(in a, r.name, r.args, inout allowed);
+            }
+        }
+    }
+    for t in 0..a.types.len() {
+        let n = type_at(in a, wrapping_u32(t));
+        if n.kind == T_NAMED
+            && name_is(in a, n.a, "$projection")
+            && list_len(in a, n.b) == PROJ_ARITY
+        {
+            let trait_ty = type_at(in a, list_at(in a, n.b, PROJ_TRAIT_SLOT));
+            if trait_ty.kind == T_NAMED && !name_is(in a, trait_ty.a, "$any") {
+                mark_allowed_trait_row_brackets(in a, trait_ty.a, trait_ty.b, inout allowed);
+            }
+        } else if n.kind == T_NAMED && name_is(in a, n.a, "dyn") && list_len(in a, n.b) == 1 {
+            let trait_ty = type_at(in a, list_at(in a, n.b, 0));
+            if trait_ty.kind == T_NAMED {
+                mark_allowed_trait_row_brackets(in a, trait_ty.a, trait_ty.b, inout allowed);
+            }
+        }
+    }
+    for t in 0..a.types.len() {
+        let n = type_at(in a, wrapping_u32(t));
+        if n.kind == T_NAMED && name_is(in a, n.a, "[]") && allowed.try_get(t).unwrap_or(0) == 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn other_frontend(
     in source: Str,
     in a: Ast,
     builtins_injected: bool,
     projections_resolved: bool,
     tensors_lowered: bool,
-    inject_telemetrable: bool
+    inject_telemetrable: bool,
 ) -> bool {
     match literal_member_names(in a) {
         Option::None => {
@@ -3020,15 +3173,22 @@ fn other_frontend(
     // module the `dyn` lowering rewrote (@vesper/check-diagnostics
     // `dyn_lower`, which declines any boxed object) keeps the dyn types of
     // the parameters it replaced in the type arena, unreferenced.
+    let mut saw_shape_marker = false;
     for t in 0..a.types.len() {
         let n = type_at(in a, wrapping_u32(t));
-        if n.kind == T_NAMED
-            && ((name_is(in a, n.a, "dyn") && !dyn_params_lowered(in a))
+        if n.kind == T_NAMED {
+            if (name_is(in a, n.a, "dyn") && !dyn_params_lowered(in a))
                 || (!projections_resolved && name_is(in a, n.a, "$projection"))
-                || (!tensors_lowered && name_is(in a, n.a, "[]")))
-        {
-            return true;
+            {
+                return true;
+            }
+            if !tensors_lowered && name_is(in a, n.a, "[]") {
+                saw_shape_marker = true;
+            }
         }
+    }
+    if saw_shape_marker && has_non_trait_row_shape_type(in a) {
+        return true;
     }
     // A module that declares one of the tensor prelude's names is not one
     // `tensor_types::active` elaborates (the lowered tensor modules are such).
@@ -3084,9 +3244,9 @@ pub fn telemetrable_injected(in source: Str, in a: Ast) -> bool {
     if text.len() < tail.len() {
         return false;
     }
-    let from = wrapping_sub(text.len(), tail.len());
+    let from = text.len() -% tail.len();
     for i in 0..tail.len() {
-        if text.try_get(wrapping_add(from, i)) != tail.try_get(i) {
+        if text.try_get(from +% i) != tail.try_get(i) {
             return false;
         }
     }
@@ -3133,34 +3293,30 @@ const MODULE_SEPARATOR: Str = "__";
 const MEMBER_SEPARATOR: Str = "::";
 
 fn text_at(in text: Slice[u8], at: u64, in part: Str) -> bool {
-    let end = wrapping_add(at, part.len());
+    let end = at +% part.len();
     if end > text.len() {
         return false;
     }
     for i in 0..part.len() {
-        if text.try_get(wrapping_add(at, i)) != part.try_byte_at(i) {
+        if text.try_get(at +% i) != part.try_byte_at(i) {
             return false;
         }
     }
     true
 }
 
-// Group name of a module constant adapter. A loaded package prefixes its
-// function and its group with the same mangled module path.
+// Group name of a module constant (direct `E::M` / `pkg__E::M` or legacy
+// `const$E::M` adapter).
 pub fn member_group(in text: Slice[u8], inout group: ChunkSeq[u8]) -> bool {
     for at in 0..text.len() {
         if !text_at(in text, at, in CONST_PREFIX)
             || (at != 0
                 && (at < MODULE_SEPARATOR.len()
-                    || !text_at(
-                        in text,
-                        wrapping_sub(at, MODULE_SEPARATOR.len()),
-                        in MODULE_SEPARATOR
-                    )))
+                    || !text_at(in text, at -% MODULE_SEPARATOR.len(), in MODULE_SEPARATOR)))
         {
             continue;
         }
-        let start = wrapping_add(at, CONST_PREFIX.len());
+        let start = at +% CONST_PREFIX.len();
         for end in start..text.len() {
             if text_at(in text, end, in MEMBER_SEPARATOR) {
                 group.extend(in text[0..at]);
@@ -3170,20 +3326,52 @@ pub fn member_group(in text: Slice[u8], inout group: ChunkSeq[u8]) -> bool {
         }
         return true;
     }
+    for end in 0..text.len() {
+        if text_at(in text, end, in MEMBER_SEPARATOR) {
+            group.extend(in text[0..end]);
+            return true;
+        }
+    }
     false
 }
 
 // The parser and package loader inline integer members of `enum E: _` at
-// use sites. Their synthetic declarations are removed before collecting, as
-// Rust's `untyped_members` does; a member that is a duplicate, named like a
+// use sites. Their declarations are removed before collecting, as
+// the checker's `untyped_members` does; a member that is a duplicate, named like a
 // type or effect, or not a literal still goes, its rows coming from
-// `untyped_member_findings`. Decline unresolved uses and members whose
-// declaration is not an untyped function of the group.
+// `untyped_member_findings`.
 fn literal_member_names(in a: Ast) -> Option[ChunkSeq[bool]] {
     let mut members = ChunkSeq::new[bool]();
     let mut literals = ChunkSeq::new[bool]();
     for i in 0..a.m_items.len() {
         let it = item_node(in a, word32(in a.m_items, i));
+        if it.kind == ITEM_CONSTANT {
+            let c = match a.constants.try_get(widen_u64(it.node)) {
+                Option::Some(v) => v,
+                Option::None => continue,
+            };
+            if !c.untyped && c.ty != none() && type_at(in a, c.ty).kind != T_INFER {
+                continue;
+            }
+            let name = name_text(in a, c.name);
+            let mut group = ChunkSeq::new[u8]();
+            if !member_group(in name.as_bytes(), inout group) {
+                continue;
+            }
+            if c.ty == none() || group.is_empty() {
+                return Option::None;
+            }
+            if members.is_empty() {
+                members.resize(a.names.len(), false);
+                literals.resize(a.names.len(), false);
+            }
+            let _ = members.try_set(widen_u64(c.name), true);
+            let init = expr_at(in a, c.initializer);
+            if init.kind == EX_LITERAL && lit_at(in a, init.a).kind == LIT_INT {
+                let _ = literals.try_set(widen_u64(c.name), true);
+            }
+            continue;
+        }
         if it.kind != I_FN {
             continue;
         }
@@ -3196,10 +3384,10 @@ fn literal_member_names(in a: Ast) -> Option[ChunkSeq[bool]] {
         if !member_group(in name.as_bytes(), inout group) {
             continue;
         }
-        if f.result == none() || group.len() == 0 {
+        if f.result == none() || group.is_empty() {
             return Option::None;
         }
-        if members.len() == 0 {
+        if members.is_empty() {
             members.resize(a.names.len(), false);
             literals.resize(a.names.len(), false);
         }
@@ -3214,12 +3402,21 @@ fn literal_member_names(in a: Ast) -> Option[ChunkSeq[bool]] {
             let _ = literals.try_set(widen_u64(f.name), true);
         }
     }
-    if members.len() == 0 {
+    if members.is_empty() {
         return Option::Some(members);
     }
     for i in 0..a.m_items.len() {
         let it = item_node(in a, word32(in a.m_items, i));
-        if it.kind == I_FN {
+        if it.kind == ITEM_CONSTANT {
+            if let Option::Some(c) = a.constants.try_get(widen_u64(it.node)) {
+                if members.try_get(widen_u64(c.name)).unwrap_or(false)
+                    && !c.untyped
+                    && (c.ty == none() || type_at(in a, c.ty).kind != T_INFER)
+                {
+                    return Option::None;
+                }
+            }
+        } else if it.kind == I_FN {
             let f = fn_node(in a, it.node);
             if members.try_get(widen_u64(f.name)).unwrap_or(false)
                 && (f.result == none() || type_at(in a, f.result).kind != T_INFER)
@@ -3230,8 +3427,7 @@ fn literal_member_names(in a: Ast) -> Option[ChunkSeq[bool]] {
     }
     for i in 0..a.exprs.len() {
         let e = expr_at(in a, wrapping_u32(i));
-        // A use of a non-literal member stays a call of a removed function
-        // (E0201, as Rust); a literal's must have been inlined.
+        // A use of a non-literal member stays unresolved; a literal's must have been inlined.
         if e.kind == EX_NAME && literals.try_get(widen_u64(e.a)).unwrap_or(false) {
             return Option::None;
         }
@@ -3249,7 +3445,7 @@ pub copy struct MemberFinding {
     end: u64,
     duplicate: bool,
     clash: bool,
-    not_literal: bool
+    not_literal: bool,
 }
 
 pub fn untyped_member_findings(in a: Ast) -> ChunkSeq[MemberFinding] {
@@ -3258,7 +3454,7 @@ pub fn untyped_member_findings(in a: Ast) -> ChunkSeq[MemberFinding] {
         Option::Some(members) => members,
         Option::None => return found,
     };
-    if members.len() == 0 {
+    if members.is_empty() {
         return found;
     }
     let mut kinds = ChunkSeq::new[bool]();
@@ -3275,6 +3471,35 @@ pub fn untyped_member_findings(in a: Ast) -> ChunkSeq[MemberFinding] {
     seen.resize(a.names.len(), false);
     for i in 0..a.m_items.len() {
         let it = item_node(in a, word32(in a.m_items, i));
+        if it.kind == ITEM_CONSTANT {
+            let c = match a.constants.try_get(widen_u64(it.node)) {
+                Option::Some(v) => v,
+                Option::None => continue,
+            };
+            if !members.try_get(widen_u64(c.name)).unwrap_or(false) {
+                continue;
+            }
+            let name = name_text(in a, c.name);
+            let mut group = ChunkSeq::new[u8]();
+            let _ = member_group(in name.as_bytes(), inout group);
+            let clash = match a.names.lookup_view(in group.as_slice()) {
+                Option::Some(sym) => kinds.try_get(sym.index()).unwrap_or(false),
+                Option::None => false,
+            };
+            let init = expr_at(in a, c.initializer);
+            let not_literal = init.kind != EX_LITERAL || lit_at(in a, init.a).kind != LIT_INT;
+            let duplicate = seen.try_get(widen_u64(c.name)).unwrap_or(false);
+            let _ = seen.try_set(widen_u64(c.name), true);
+            found.push(MemberFinding {
+                name: c.name,
+                start: widen_u64(c.start),
+                end: widen_u64(c.end),
+                duplicate,
+                clash,
+                not_literal,
+            });
+            continue;
+        }
         if it.kind != I_FN {
             continue;
         }
@@ -3301,9 +3526,9 @@ pub fn untyped_member_findings(in a: Ast) -> ChunkSeq[MemberFinding] {
             name: f.name,
             start: widen_u64(f.start),
             end: widen_u64(f.end),
-            duplicate: duplicate,
-            clash: clash,
-            not_literal: not_literal
+            duplicate,
+            clash,
+            not_literal,
         });
     }
     found
@@ -3345,9 +3570,9 @@ fn nominal_box(in w: Collected) -> u8 {
     box_mode(in w, in args, inout seen)
 }
 
-fn w_adt_index(inout o: ChunkSeq[u8], in w: Collected, in a: Ast, x: u32, in key: String) {
+fn w_adt_index(inout o: ChunkSeq[u8], in w: Collected, in a: Ast, x: u32, in key: Str) {
     w_n(inout o, list_len(in a, adt_node(in a, x).generics));
-    w_n(inout o, widen_u64(nominal_mode(in w, in a, x, in key.as_str())));
+    w_n(inout o, widen_u64(nominal_mode(in w, in a, x, in key)));
 }
 
 fn w_adt_entry(inout o: ChunkSeq[u8], in s: Srcs, e: Entry) {
@@ -3506,18 +3731,18 @@ fn world_words(in w: Collected, inout o: ChunkSeq[u8]) {
     for i in 0..functions.len() {
         let id = word32(in functions, i);
         w_key(inout o, in w.c.functions, id);
-        w_b(inout o, false);
-        w_fn_entry(
-            inout o,
-            in w.s,
-            entry_at(in w.c.functions, id),
-            in key_text(in w.c.functions, id),
-            active
-        );
+        // Keep specialized bodies available to checked consumers, while
+        // exporting only the source declaration in interfaces and locks.
+        let entry = entry_at(in w.c.functions, id);
+        let generated = active
+            && entry.src == SRC_MODULE
+            && region_instance_shift(in w.s.module, fn_node(in w.s.module, entry.node)) != 0;
+        w_b(inout o, generated);
+        w_fn_entry(inout o, in w.s, entry, in key_text(in w.c.functions, id), active);
     }
 }
 
-// The hybrid driver's entry (#2024 slice 2c-2): the `WorldDecls` stream of
+// The driver's entry: the `WorldDecls` stream of
 // `source`'s checked world, or None when the checker elaborates the module
 // first (the session encodes it).
 pub fn decls_bytes(in source: Str) -> Option[ChunkSeq[u8]] {
@@ -3537,7 +3762,7 @@ pub fn decls_bytes_of(in source: Str, sink probe: Ast) -> Option[ChunkSeq[u8]] {
 
 // The harness entry: 1 then the `WorldDecls` stream of
 // `source`'s checked world, or 0 when the checker elaborates the module
-// first (Rust encodes it).
+// first (the session encodes it).
 pub fn decls_words(in source: Str) -> ChunkSeq[u64] {
     let mut o = ChunkSeq::new[u8]();
     let probe = lower_source(in source).ast;
@@ -3554,9 +3779,9 @@ pub fn decls_words(in source: Str) -> ChunkSeq[u64] {
 // ---------------------------------------------------------------- the facts
 
 // The checked world's facts as `vesper sim-host`'s `load` reports them
-// (`world_facts` of src/sim_host.rs, #6622): every ADT, every effect
+// (`world_facts`): every ADT, every effect
 // declaration and every function with a body, as compact JSON with its
-// members in key order. Rust prints a type it cannot rebuild (a region row,
+// members in key order. The checker prints a type it cannot rebuild (a region row,
 // an inferred or literal type) as its `Display` text, and a function whose
 // result is inferred by the checker reports that inferred result: the
 // collector has neither, so the facts of a world with one are declined.
@@ -3728,15 +3953,9 @@ fn f_ty(inout o: ChunkSeq[u8], in a: Ast, t: u32, in nm: Norm, inout ok: bool) {
                 o.push(COMMA);
             }
             o.push(OPEN_BRACKET);
-            f_pass(inout o, wrapping_u8(list_at(in a, n.a, wrapping_mul(i, PAIR))));
+            f_pass(inout o, wrapping_u8(list_at(in a, n.a, i *% PAIR)));
             o.push(COMMA);
-            f_ty(
-                inout o,
-                in a,
-                list_at(in a, n.a, wrapping_add(wrapping_mul(i, PAIR), 1)),
-                in nm,
-                inout ok
-            );
+            f_ty(inout o, in a, list_at(in a, n.a, (i *% PAIR) +% 1), in nm, inout ok);
             o.push(CLOSE_BRACKET);
         }
         f_text(inout o, "],\"result\":");
@@ -3783,7 +4002,7 @@ fn f_fn_in(
     e: Entry,
     in key: String,
     active: bool,
-    inout ok: bool
+    inout ok: bool,
 ) -> bool {
     let n = fn_node(in a, e.node);
     if n.body == none() {
@@ -3848,7 +4067,7 @@ fn f_box(inout o: ChunkSeq[u8], mode: u8) {
     f_mode(inout o, mode);
     f_text(
         inout o,
-        ",\"variants\":[{\"fields\":[{\"name\":\"0\",\"ty\":{\"named\":[\"T\",[]]}}],\"name\":\"Box\",\"named\":false}]}"
+        ",\"variants\":[{\"fields\":[{\"name\":\"0\",\"ty\":{\"named\":[\"T\",[]]}}],\"name\":\"Box\",\"named\":false}]}",
     );
 }
 
@@ -3940,7 +4159,7 @@ fn f_fn_entry(
     e: Entry,
     in key: String,
     active: bool,
-    inout ok: bool
+    inout ok: bool,
 ) -> bool {
     if e.src == SRC_BASE {
         f_fn_in(inout o, in s.base, e, in key, active, inout ok)
@@ -3983,7 +4202,7 @@ fn world_facts(in w: Collected, inout o: ChunkSeq[u8]) -> bool {
             in w,
             entry_at(in w.c.adts, id),
             in key_text(in w.c.adts, id),
-            inout ok
+            inout ok,
         );
     }
     f_text(inout o, "},\"effects\":{");
@@ -4013,7 +4232,7 @@ fn world_facts(in w: Collected, inout o: ChunkSeq[u8]) -> bool {
             entry_at(in w.c.functions, id),
             in key_text(in w.c.functions, id),
             active,
-            inout ok
+            inout ok,
         ) {
             first = false;
         } else {
@@ -4026,7 +4245,7 @@ fn world_facts(in w: Collected, inout o: ChunkSeq[u8]) -> bool {
 
 // The facts document of `source`'s checked world, or None when the checker
 // elaborates the module first or the module holds a generator (`declined`:
-// Rust's world carries its lowered frame types and functions), or when the
+// the checked world carries its lowered frame types and functions), or when the
 // world has a type or an inferred result the facts cannot name.
 pub fn facts_bytes(in source: Str) -> Option[ChunkSeq[u8]] {
     let probe = lower_source(in source).ast;

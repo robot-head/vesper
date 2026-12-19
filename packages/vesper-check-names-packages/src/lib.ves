@@ -1,50 +1,118 @@
-// @vesper/check-names-packages: the package assembler of src/packages.rs
-// (`Loader::assemble`, `Resolver`, `Renamer`) in Vesper (self-hosting wave
-// SH2 lane 6, #1178). Rust stays the default; nothing here replaces Rust
-// code.
+// @vesper/check-names-packages: the package assembler of the compiler's
+// front end (`Loader::assemble`, `Resolver`, `Renamer`).
+// @vesper/driver-front and @vesper/doc-engine assemble packages
+// through it.
 //
-// Given the package graph the Rust loader read (load.ves describes the
+// Given the package graph the loader read (load.ves describes the
 // input), it parses every module with @vesper/ast, builds each module's
 // table of names, resolves `use` imports and `pub use` re-exports across
 // packages, renames every item and reference to its internal name
 // (`demo__geometry__shapes__area`), shifts every span to its file's offset
-// in the virtual concatenation, and reports E0111-E0113 as Rust does.
+// in the virtual concatenation, and reports E0111-E0113.
 //
-// The design is the census's: names are interned symbols, tables are flat
+// Names are interned symbols, and tables are flat
 // rows and `FlatTable`s keyed by packed pairs of `u32`, never `String`
 // maps. Assembly parses each module once to build the tables and once to
 // rename it. The cursor hands each renamed AST to its caller in load order.
 
-use @vesper/ast::{
-    Ast, BoundNode, EX_BLOCK, EX_LITERAL, GenericNode, ImplNode, ItemNode, ModelUseNode,
-    VariantNode, GHOST_DECL_NAME, MODE_SPEC_TYPE_NAME, expr_at, list_at, list_len, none as ast_none,
-    type_name as ast_type_name
-};
-use @vesper/ast::lower::{lower_source};
-use @vesper/ast::dump::{dump_ast};
-use @vesper/ast::merge::{ast_merge, ast_merge_public};
-use @vesper/ast::words::{put_ast_words};
+use @vesper-std/arena::idx_from_raw;
 use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
 use @vesper-std/intern::{Interner, hash_bytes, symbol_from_id};
-use @vesper-std/arena::{idx_from_raw};
-use @vesper/check-data::{pack_text};
-use self::state::{
-    Binding, St, at32, at64, at8, intern_str, join_path, kind_model, kind_value, emit, err, hi, inc,
-    kind_has, kind_sugar, lo, n32, no_help, none, pair, push_sym, put, put_decimal, put_sym, st_new,
-    w
+use @vesper/ast::{
+    Ast,
+    BoundNode,
+    EX_BLOCK,
+    EX_LITERAL,
+    GHOST_DECL_NAME,
+    GenericNode,
+    ImplNode,
+    ItemNode,
+    MODE_SPEC_TYPE_NAME,
+    ModelUseNode,
+    VariantNode,
+    expr_at,
+    list_at,
+    list_len,
+    none as ast_none,
+    type_name as ast_type_name,
 };
+use @vesper/ast::dump::dump_ast;
+use @vesper/ast::lower::lower_source;
+use @vesper/ast::merge::{ast_merge, ast_merge_public};
+use @vesper/ast::words::put_ast_words;
+use @vesper/check-data::pack_text;
+use self::state::{
+    Binding,
+    St,
+    at32,
+    at64,
+    at8,
+    intern_str,
+    join_path,
+    kind_model,
+    kind_value,
+    emit,
+    err,
+    hi,
+    inc,
+    kind_has,
+    kind_sugar,
+    lo,
+    n32,
+    no_help,
+    none,
+    pair,
+    push_sym,
+    put,
+    put_decimal,
+    put_sym,
+    st_new,
+    w,
+};
+use @vesper/check-data::names::ARRAY_EXPANSION_LIMIT;
+use self::constants::fold_package_constants;
 use self::load::{
-    adt_at, back, begin_module, collect_all, collect_all_bytes, collect_imports_bytes, decode,
-    decode_bytes, effect_decl_at, fn_at, item_at, item_name, tr, variant_name
+    adt_at,
+    back,
+    begin_module,
+    collect_all,
+    collect_all_bytes,
+    collect_imports_bytes,
+    decode,
+    decode_bytes,
+    effect_decl_at,
+    fn_at,
+    item_at,
+    item_name,
+    tr,
+    variant_name,
+};
+use self::rename::{
+    assoc_decl_at,
+    effects,
+    item,
+    owner,
+    scoped_name,
+    sugar_helper_identity,
+    trait_ref,
+    type_alias,
 };
 use self::resolve::{
-    collect_module_aliases, imported_module, unknown_import, ambiguous, group, is_foreign,
-    is_generated, local_of, lookup, name_of, no_key, overrides, reexports, shown, use_module
-};
-use @vesper/check-data::names::{ARRAY_EXPANSION_LIMIT};
-use self::constants::{fold_package_constants};
-use self::rename::{
-    assoc_decl_at, effects, item, owner, scoped_name, sugar_helper_identity, trait_ref, type_alias
+    ambiguous,
+    collect_module_aliases,
+    group,
+    imported_module,
+    is_foreign,
+    is_generated,
+    local_of,
+    lookup,
+    name_of,
+    no_key,
+    overrides,
+    reexports,
+    shown,
+    unknown_import,
+    use_module,
 };
 
 // The filesystem loaders encounter the same paths through many incoming
@@ -65,7 +133,7 @@ pub fn graph_keys() -> GraphKeys {
     GraphKeys {
         heads: flat_table_new[u64, u64](),
         text: ChunkSeq::new[u8](),
-        ends: ends,
+        ends,
         rows: ChunkSeq::new[u64](),
         previous: ChunkSeq::new[u64](),
     }
@@ -151,7 +219,7 @@ test {
             inout graph,
             0,
             in "",
-            in "use self::macros::inc as local; fn main() -> u64 { 1 }"
+            in "use self::macros::inc as local; fn main() -> u64 { 1 }",
         );
         fixture_module(inout graph, 1, in "empty", in "");
         fixture_module(inout graph, 2, in "macros", in "fn left() {} fn right() {}");
@@ -209,14 +277,8 @@ test {
 }
 
 fn text_range(in loader: St, module: u64) -> (u64, u64) {
-    let start = match loader.mod_text_start.try_get(module) {
-        Option::Some(offset) => offset,
-        Option::None => 0,
-    };
-    let end = match loader.mod_text_end.try_get(module) {
-        Option::Some(offset) => offset,
-        Option::None => 0,
-    };
+    let start = loader.mod_text_start.try_get(module).unwrap_or(0);
+    let end = loader.mod_text_end.try_get(module).unwrap_or(0);
     (start, end)
 }
 
@@ -228,7 +290,7 @@ fn hidden_and_variants(inout loader: St) {
         let first = w(at32(in loader.mod_items_first, w(root)));
         let count = w(at32(in loader.mod_items_len, w(root)));
         for i in 0..count {
-            let name = at32(in loader.item_list, wrapping_add(first, i));
+            let name = at32(in loader.item_list, first +% i);
             match loader.item_kind.get(pair(root, name)) {
                 Option::Some(kind) => {
                     loader.hidden.insert(name, kind);
@@ -255,7 +317,7 @@ fn hidden_and_variants(inout loader: St) {
         }
     }
     for enum_index in 0..loader.enum_mod.len() {
-        // Rust appends the generated preludes (the builtin `Ordering`) after
+        // The generated preludes (the builtin `Ordering`) are appended after
         // package name checks, so their variants need no import.
         if is_generated(in loader, at32(in loader.enum_mod, enum_index)) {
             continue;
@@ -265,7 +327,7 @@ fn hidden_and_variants(inout loader: St) {
         let first = w(at32(in loader.enum_variant_first, enum_index));
         let count = w(at32(in loader.enum_variant_len, enum_index));
         for i in 0..count {
-            let variant = at32(in loader.enum_variants, wrapping_add(first, i));
+            let variant = at32(in loader.enum_variants, first +% i);
             if !loader.variant_owner.contains_key(variant) {
                 loader.variant_owner.insert(variant, key);
                 loader.variant_shown.insert(variant, owner_shown);
@@ -316,7 +378,7 @@ fn bind_group(
     start: u32,
     end: u32,
     file: u32,
-    inout exported: ChunkSeq[u32]
+    inout exported: ChunkSeq[u32],
 ) {
     if loader.item_kind.contains_key(pair(module, local))
         || loader.own_prefix.contains_key(pair(module, local))
@@ -327,7 +389,7 @@ fn bind_group(
             start,
             end,
             in "' is both declared in this module and imported",
-            file
+            file,
         );
         return;
     }
@@ -354,13 +416,13 @@ fn bind_group(
                 if j == 0 {
                     break;
                 }
-                let prev = at64(in source, wrapping_sub(j, 1));
+                let prev = at64(in source, j -% 1);
                 if prev <= target {
                     break;
                 }
                 source.try_set(j, prev);
-                source.try_set(wrapping_sub(j, 1), target);
-                j = wrapping_sub(j, 1);
+                source.try_set(j -% 1, target);
+                j = j -% 1;
             }
         }
     }
@@ -371,7 +433,7 @@ fn bind_group(
             let mut same = len == source.len();
             if same {
                 for k in 0..len {
-                    if at64(in loader.group_pool, wrapping_add(w(first), k)) != at64(in source, k) {
+                    if at64(in loader.group_pool, w(first) +% k) != at64(in source, k) {
                         same = false;
                     }
                 }
@@ -383,7 +445,7 @@ fn bind_group(
                     start,
                     end,
                     in "' is imported twice from different items",
-                    file
+                    file,
                 );
                 return;
             }
@@ -400,7 +462,7 @@ fn bind_group(
                         start,
                         end,
                         in "' is imported twice from different items",
-                        file
+                        file,
                     );
                     return;
                 }
@@ -417,10 +479,8 @@ fn bind_group(
         if public {
             exported.push(lowered);
         }
-        loader.names.insert(
-            at32(in members, i),
-            Binding { definition: definition, lowered: lowered, kind: kind_value() }
-        );
+        loader.names
+            .insert(at32(in members, i), Binding { definition, lowered, kind: kind_value() });
         loader.targets.insert(definition, 1);
     }
 }
@@ -437,25 +497,22 @@ pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
     let first = w(at32(in loader.mod_items_first, w(module)));
     let count = w(at32(in loader.mod_items_len, w(module)));
     for i in 0..count {
-        let name = at32(in loader.item_list, wrapping_add(first, i));
+        let name = at32(in loader.item_list, first +% i);
         let key = pair(module, name);
         let mangled = name_of(inout loader, key);
         if mangled != name && !loader.renamed.contains_key(key) {
             let shown_name = shown(inout loader, key);
             loader.qualified.insert(mangled, shown_name);
         }
-        let kind = match loader.item_kind.get(key) {
-            Option::Some(k) => k,
-            Option::None => 0,
-        };
-        loader.names.insert(name, Binding { definition: key, lowered: mangled, kind: kind });
+        let kind = loader.item_kind.get(key).unwrap_or(0);
+        loader.names.insert(name, Binding { definition: key, lowered: mangled, kind });
         loader.targets.insert(key, 1);
     }
     let use_first = w(at32(in loader.mod_use_first, w(module)));
     let use_count = w(at32(in loader.mod_use_len, w(module)));
     let mut module_shown = String::new();
     for use_index in 0..use_count {
-        let use_row = wrapping_add(use_first, use_index);
+        let use_row = use_first +% use_index;
         let target_module = use_module(inout loader, module, n32(use_row), inout module_shown);
         if target_module == none() {
             binding_error(inout loader, file);
@@ -469,7 +526,7 @@ pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
         let names_first = w(at32(in loader.use_names_first, use_row));
         let name_count = w(at32(in loader.use_names_len, use_row));
         for k in 0..name_count {
-            let name_row = wrapping_add(names_first, k);
+            let name_row = names_first +% k;
             let start = at32(in loader.import_start, name_row);
             let end = at32(in loader.import_end, name_row);
             // A value enum imports each member `E::M` as a constant.
@@ -480,7 +537,7 @@ pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
                 same,
                 in module_shown,
                 start,
-                end
+                end,
             );
             if group_status == 2 {
                 binding_error(inout loader, file);
@@ -498,7 +555,7 @@ pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
                 same,
                 in module_shown,
                 start,
-                end
+                end,
             );
             if key == no_key() {
                 if loader.err_code == unknown_import()
@@ -544,16 +601,14 @@ pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
                 if public && kind != kind_sugar() && !is_foreign(in loader, key) {
                     exported.push(target);
                 }
-                loader
-                    .names
-                    .insert(local, Binding { definition: key, lowered: target, kind: kind });
+                loader.names.insert(local, Binding { definition: key, lowered: target, kind });
                 loader.targets.insert(key, 1);
             }
         }
     }
 }
 
-fn generic_names(inout loader: St, in ast: Ast, list: u32) {
+fn generic_names(inout loader.{ast_to_global, interner, scope_pool}: St, in ast: Ast, list: u32) {
     for i in 0..list_len(in ast, list) {
         let generic_id = list_at(in ast, list, i);
         let name = match ast.generics.get(idx_from_raw[GenericNode](generic_id)) {
@@ -565,14 +620,14 @@ fn generic_names(inout loader: St, in ast: Ast, list: u32) {
     }
 }
 
-fn scope_put(inout loader: St, owner_name: u32, first: u64) {
-    let len = wrapping_sub(loader.scope_pool.len(), first);
+fn scope_put(inout loader.{scopes, scope_pool}: St, owner_name: u32, first: u64) {
+    let len = loader.scope_pool.len() -% first;
     loader.scopes.insert(owner_name, first | wrapping_shl_u64(len, 32));
 }
 
 // `generic_scopes`: the generic parameters in scope for each trait-bound
 // owner (`f`, `Type::method` or `Type`), from the items as parsed.
-fn generic_scopes(inout loader: St, inout ast: Ast) {
+fn generic_scopes(inout loader: St, in ast: Ast) {
     loader.scopes.clear();
     loader.scope_pool.clear();
     for i in 0..ast.m_items.len() {
@@ -592,7 +647,7 @@ fn generic_scopes(inout loader: St, inout ast: Ast) {
         } else if item_row.kind == 4 {
             let impl_node = ast.impls.get_or(
                 idx_from_raw[ImplNode](item_row.node),
-                ImplNode { ty: ast_none(), generics: 0, methods: 0 }
+                ImplNode { ty: ast_none(), generics: 0, methods: 0 },
             );
             let ty_name = ast_type_name(in ast, impl_node.ty);
             let type_sym = if ty_name == ast_none() {
@@ -619,7 +674,12 @@ fn generic_scopes(inout loader: St, inout ast: Ast) {
 
 // `global_names`: enum variants, effect operations, traits and models,
 // with their file-local spans, appended as (name, start, end) triples.
-fn global_names(inout loader: St, in ast: Ast, item_row: ItemNode, inout r#out: ChunkSeq[u32]) {
+fn global_names(
+    inout loader.{ast_to_global, interner}: St,
+    in ast: Ast,
+    item_row: ItemNode,
+    inout r#out: ChunkSeq[u32],
+) {
     r#out.clear();
     if item_row.kind == 1 {
         let adt = adt_at(in ast, item_row.node);
@@ -628,7 +688,7 @@ fn global_names(inout loader: St, in ast: Ast, item_row: ItemNode, inout r#out: 
                 let name = tr(
                     inout loader,
                     in ast,
-                    variant_name(in ast, list_at(in ast, adt.variants, i))
+                    variant_name(in ast, list_at(in ast, adt.variants, i)),
                 );
                 r#out.push(name);
                 r#out.push(adt.start);
@@ -648,7 +708,7 @@ fn global_names(inout loader: St, in ast: Ast, item_row: ItemNode, inout r#out: 
 }
 
 // A generated prelude module's names stay out of the shared namespace: the
-// Rust loader appends its preludes (the builtin traits `Eq`, `Ord`, `Hash`)
+// loader appends its preludes (the builtin traits `Eq`, `Ord`, `Hash`)
 // after this check, so a package's enum variant `Eq` never meets them.
 fn check_globals(inout loader: St, in found: ChunkSeq[u32]) {
     if is_generated(in loader, loader.cur_module) {
@@ -662,7 +722,7 @@ fn check_globals(inout loader: St, in found: ChunkSeq[u32]) {
         }
         let name = at32(in found, i);
         let start = at32(in found, inc(i));
-        let end = at32(in found, wrapping_add(i, 2));
+        let end = at32(in found, i +% 2);
         match loader.globals.get(name) {
             Option::Some(first_file) => {
                 if first_file != file {
@@ -681,7 +741,7 @@ fn check_globals(inout loader: St, in found: ChunkSeq[u32]) {
                 loader.globals.insert(name, file);
             },
         }
-        i = wrapping_add(i, 3);
+        i = i +% 3;
     }
 }
 
@@ -691,7 +751,18 @@ fn assemble_module(inout loader: St, in input: Str, module: u32) -> AssembledMod
 }
 
 // The expanded regions of `module`, for `definition`.
-fn enter_regions(inout loader: St, module: u32) {
+fn enter_regions(
+    inout loader.{
+        cur_prefix,
+        cur_region_count,
+        cur_region_first,
+        srm_count,
+        srm_first,
+        srm_prefix,
+        sugar_row
+    }: St,
+    module: u32,
+) {
     match loader.sugar_row.get(module) {
         Option::Some(row) => {
             loader.cur_region_first = w(at32(in loader.srm_first, w(row)));
@@ -734,7 +805,7 @@ fn assemble_module_bytes(inout loader: St, in input: Slice[u8], module: u32) -> 
     begin_module(inout loader);
     loader.array_words_remaining = ARRAY_EXPANSION_LIMIT;
     loader.parsed_expr_count = ast.exprs.len();
-    generic_scopes(inout loader, inout ast);
+    generic_scopes(inout loader, in ast);
     let mut found: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..ast.m_items.len() {
         let item_row = item_at(in ast, at32(in ast.m_items, i));
@@ -754,8 +825,8 @@ fn assemble_module_bytes(inout loader: St, in input: Slice[u8], module: u32) -> 
                 trait_ref: ast_none(),
                 start: 0,
                 end: 0,
-                owner: ast_none()
-            }
+                owner: ast_none(),
+            },
         );
         let mark = loader.types.len();
         let owner_sym = tr(inout loader, in ast, bound.owner);
@@ -764,7 +835,7 @@ fn assemble_module_bytes(inout loader: St, in input: Slice[u8], module: u32) -> 
                 let first = range & 4294967295;
                 let len = range >> 32;
                 for k in 0..len {
-                    let generic = at32(in loader.scope_pool, wrapping_add(first, k));
+                    let generic = at32(in loader.scope_pool, first +% k);
                     loader.types.push(generic);
                 }
             },
@@ -793,38 +864,44 @@ fn assemble_module_bytes(inout loader: St, in input: Slice[u8], module: u32) -> 
         }
         trait_ref(inout loader, inout ast, bound.trait_ref);
         loader.types.truncate(mark);
-        bound.start = wrapping_add(bound.start, loader.shift);
-        bound.end = wrapping_add(bound.end, loader.shift);
+        bound.start = bound.start +% loader.shift;
+        bound.end = bound.end +% loader.shift;
         ast.bounds.set(idx_from_raw[BoundNode](bound_id), bound);
     }
     for i in 0..ast.m_model_uses.len() {
         let model_use_id = at32(in ast.m_model_uses, i);
         let mut model_use = ast.model_uses.get_or(
             idx_from_raw[ModelUseNode](model_use_id),
-            ModelUseNode { model: ast_none(), start: 0, end: 0, scope_start: 0, scope_end: 0 }
+            ModelUseNode { model: ast_none(), start: 0, end: 0, scope_start: 0, scope_end: 0 },
         );
         let name = tr(inout loader, in ast, model_use.model);
         let target = scoped_name(inout loader, name, model_use.start, model_use.end, kind_model());
         if target != name {
             model_use.model = back(inout loader, inout ast, target);
         }
-        model_use.start = wrapping_add(model_use.start, loader.shift);
-        model_use.end = wrapping_add(model_use.end, loader.shift);
-        model_use.scope_start = wrapping_add(model_use.scope_start, loader.shift);
-        model_use.scope_end = wrapping_add(model_use.scope_end, loader.shift);
+        model_use.start = model_use.start +% loader.shift;
+        model_use.end = model_use.end +% loader.shift;
+        model_use.scope_start = model_use.scope_start +% loader.shift;
+        model_use.scope_end = model_use.scope_end +% loader.shift;
         ast.model_uses.set(idx_from_raw[ModelUseNode](model_use_id), model_use);
     }
     // A generated prelude module's items are not the package's public API
-    // (Rust appends the preludes after `Module::public_items` is taken).
+    // (the preludes are appended after the public items are taken).
     let listed = if is_generated(in loader, loader.cur_module) {
         0
     } else {
         ast.m_public.len()
     };
+    // The module keeps its own public items under their assembled names, so a
+    // check on the module alone still sees which functions are exported.
+    let mut visible = ChunkSeq::new[u32]();
     for i in 0..listed {
         let public_name = tr(inout loader, in ast, at32(in ast.m_public, i));
         match loader.names.get(public_name) {
-            Option::Some(binding) => loader.public_out.push(binding.lowered),
+            Option::Some(binding) => {
+                loader.public_out.push(binding.lowered);
+                visible.push(back(inout loader, inout ast, binding.lowered));
+            },
             Option::None => {},
         }
     }
@@ -834,8 +911,8 @@ fn assemble_module_bytes(inout loader: St, in input: Slice[u8], module: u32) -> 
     // The assembled module has no imports; its public names are listed
     // once for the whole program.
     ast.m_uses.clear();
-    ast.m_public.clear();
-    AssembledModule { ast: ast, file: file, base: base }
+    ast.m_public = visible;
+    AssembledModule { ast, file, base }
 }
 
 /// A prepared package graph. Pull renamed modules in load order with
@@ -843,7 +920,7 @@ fn assemble_module_bytes(inout loader: St, in input: Slice[u8], module: u32) -> 
 /// complete after the last module.
 pub struct Assembly {
     loader: St,
-    next_module: u64
+    next_module: u64,
 }
 
 /// One module's renamed AST, with spans in the virtual concatenation.
@@ -875,7 +952,7 @@ pub struct AssemblyMetadata {
     // The parse diagnostics, as rows of the same shape, which
     // `packages::load` reports before the assembler's.
     parse_diagnostic_rows: ChunkSeq[u64],
-    parse_diagnostic_text: ChunkSeq[u8]
+    parse_diagnostic_text: ChunkSeq[u8],
 }
 
 // A package-loader expansion plan consumes the same relative module IDs
@@ -920,18 +997,13 @@ fn sugar_export(in loader: St, exposed: u64, definition: u64) -> SugarExport {
     push_sym(in loader, lo(exposed), inout name);
     let mut definition_name = String::new();
     push_sym(in loader, lo(definition), inout definition_name);
-    SugarExport {
-        module: hi(exposed),
-        name: name,
-        definition_module: hi(definition),
-        definition_name: definition_name,
-    }
+    SugarExport { module: hi(exposed), name, definition_module: hi(definition), definition_name }
 }
 
 pub fn assembly_sugar_helper_identity(
-    inout assembly: Assembly,
+    inout assembly.{loader}: Assembly,
     module: u32,
-    in path: Str
+    in path: Str,
 ) -> Option[String] {
     sugar_helper_identity(inout assembly.loader, module, in path)
 }
@@ -940,7 +1012,7 @@ pub fn assembly_sugar_helper_identity(
 // resolved re-exports. The loader applies the caller's dependency horizon
 // to the *exporting* module, so a direct package can expose a transitive
 // declaration without making that transitive package importable by name.
-pub fn assembly_sugar_horizon(inout assembly: Assembly, caller: u32) -> SugarHorizon {
+pub fn assembly_sugar_horizon(inout assembly.{loader}: Assembly, caller: u32) -> SugarHorizon {
     let imports = sugar_imports_for(inout assembly.loader, caller);
     let mut exports = ChunkSeq::new[SugarExport]();
     for i in 0..assembly.loader.sugar_mod.len() {
@@ -963,7 +1035,7 @@ pub fn assembly_sugar_horizon(inout assembly: Assembly, caller: u32) -> SugarHor
             Option::None => {},
         }
     }
-    SugarHorizon { imports: imports, exports: exports }
+    SugarHorizon { imports, exports }
 }
 
 fn sugar_imports(inout loader: St) -> ChunkSeq[ResolvedSugarImport] {
@@ -980,7 +1052,7 @@ fn sugar_imports_for(inout loader: St, caller: u32) -> ChunkSeq[ResolvedSugarImp
         let use_first = w(at32(in loader.mod_use_first, module));
         let use_count = w(at32(in loader.mod_use_len, module));
         for use_index in 0..use_count {
-            let use_row = wrapping_add(use_first, use_index);
+            let use_row = use_first +% use_index;
             let target = use_module(inout loader, n32(module), n32(use_row), inout shown);
             loader.err_code = 0;
             if target == none() {
@@ -989,7 +1061,7 @@ fn sugar_imports_for(inout loader: St, caller: u32) -> ChunkSeq[ResolvedSugarImp
             let names_first = w(at32(in loader.use_names_first, use_row));
             let names_count = w(at32(in loader.use_names_len, use_row));
             for index in 0..names_count {
-                let name_row = wrapping_add(names_first, index);
+                let name_row = names_first +% index;
                 let (key, kind) = lookup(
                     inout loader,
                     target,
@@ -997,7 +1069,7 @@ fn sugar_imports_for(inout loader: St, caller: u32) -> ChunkSeq[ResolvedSugarImp
                     target == n32(module),
                     in shown,
                     at32(in loader.import_start, name_row),
-                    at32(in loader.import_end, name_row)
+                    at32(in loader.import_end, name_row),
                 );
                 loader.err_code = 0;
                 if key != no_key() && kind == kind_sugar() {
@@ -1007,9 +1079,9 @@ fn sugar_imports_for(inout loader: St, caller: u32) -> ChunkSeq[ResolvedSugarImp
                     push_sym(in loader, lo(key), inout definition_name);
                     resolved.push(sink ResolvedSugarImport {
                         caller_module: n32(module),
-                        local_name: local_name,
+                        local_name,
                         definition_module: hi(key),
-                        definition_name: definition_name
+                        definition_name,
                     });
                 }
             }
@@ -1046,7 +1118,7 @@ fn assembly_begin_with(
     in input: Slice[u8],
     tests_package: u64,
     has_given: bool,
-    sink given: ChunkSeq[Ast]
+    sink given: ChunkSeq[Ast],
 ) -> Assembly {
     let mut loader = st_new();
     decode_bytes(inout loader, in input);
@@ -1062,7 +1134,7 @@ fn assembly_begin_with(
     hidden_and_variants(inout loader);
     literals(inout loader);
     fold_package_constants(inout loader);
-    Assembly { loader: loader, next_module: 0 }
+    Assembly { loader, next_module: 0 }
 }
 
 /// The number of parse diagnostics across the graph's modules.
@@ -1071,7 +1143,7 @@ pub fn assembly_parse_errors(in assembly: Assembly) -> u64 {
 }
 
 pub fn assembly_has_diagnostics(in assembly: Assembly) -> bool {
-    assembly.loader.diags.len() != 0
+    !assembly.loader.diags.is_empty()
 }
 
 /// The diagnostics' text, one `diag` line each (empty when there are none).
@@ -1082,7 +1154,7 @@ pub fn assembly_diagnostics_text(in assembly: Assembly) -> ChunkSeq[u8] {
 }
 
 pub fn assembly_has_sugar_policy(in assembly: Assembly) -> bool {
-    assembly.loader.sugar_policy_words.len() != 0 || assembly.loader.sugar_policy_truncated
+    !assembly.loader.sugar_policy_words.is_empty() || assembly.loader.sugar_policy_truncated
 }
 
 pub fn assembly_public_names(in assembly: Assembly) -> ChunkSeq[String] {
@@ -1131,6 +1203,7 @@ const PARSE_MESSAGE_SIZE_OFFSET: u64 = 4;
 const SOURCE_DIAGNOSTIC_PREFIX: Str = "diag ";
 const PARSE_CODE_PREFIX: Str = " E";
 const DIAGNOSTIC_CODE_WIDTH: u64 = 4;
+const DECIMAL_RADIX: u64 = 10;
 const DIAGNOSTIC_SPAN_SEPARATOR: Str = "..";
 const DIAGNOSTIC_SPACE: u8 = b' ';
 const DIAGNOSTIC_NEWLINE: u8 = b'\n';
@@ -1146,21 +1219,23 @@ pub fn append_parse_diagnostics(in assembly: Assembly, inout detail: ChunkSeq[u8
         put_decimal(inout detail, at64(in assembly.loader.parse_diag_rows, row));
         detail.extend(PARSE_CODE_PREFIX.as_bytes());
         let code = at64(in assembly.loader.parse_diag_rows, row +% PARSE_CODE_OFFSET);
-        let mut digits = ChunkSeq::new[u8]();
-        put_decimal(inout digits, code);
-        for _ in digits.len()..DIAGNOSTIC_CODE_WIDTH {
-            detail.push(b'0');
+        let mut leading = code;
+        for _ in 1..DIAGNOSTIC_CODE_WIDTH {
+            leading = leading / DECIMAL_RADIX;
+            if leading == 0 {
+                detail.push(b'0');
+            }
         }
-        detail.extend(in digits.as_slice());
+        put_decimal(inout detail, code);
         detail.push(DIAGNOSTIC_SPACE);
         put_decimal(
             inout detail,
-            at64(in assembly.loader.parse_diag_rows, row +% PARSE_START_OFFSET)
+            at64(in assembly.loader.parse_diag_rows, row +% PARSE_START_OFFSET),
         );
         detail.extend(DIAGNOSTIC_SPAN_SEPARATOR.as_bytes());
         put_decimal(
             inout detail,
-            at64(in assembly.loader.parse_diag_rows, row +% PARSE_END_OFFSET)
+            at64(in assembly.loader.parse_diag_rows, row +% PARSE_END_OFFSET),
         );
         detail.push(DIAGNOSTIC_SPACE);
         let end = message
@@ -1176,12 +1251,12 @@ pub fn append_parse_diagnostics(in assembly: Assembly, inout detail: ChunkSeq[u8
 /// first (`ModuleSugar::discover` keeps only the legacy macro error of a
 /// module that has one).
 pub fn assembly_replace_parse_diagnostics(
-    inout assembly: Assembly,
+    inout assembly.{loader}: Assembly,
     module: u32,
     code: u64,
     start: u64,
     end: u64,
-    in message: Slice[u8]
+    in message: Slice[u8],
 ) {
     let file = w(at32(in assembly.loader.mod_file, w(module)));
     let (rows, text, dropped) = replaced_parse_diagnostics(
@@ -1190,13 +1265,11 @@ pub fn assembly_replace_parse_diagnostics(
         code,
         start,
         end,
-        in message
+        in message,
     );
     assembly.loader.parse_diag_rows = rows;
     assembly.loader.parse_diag_text = text;
-    assembly
-        .loader
-        .parse_errors = wrapping_add(wrapping_sub(assembly.loader.parse_errors, dropped), 1);
+    assembly.loader.parse_errors = (assembly.loader.parse_errors -% dropped) +% 1;
 }
 
 // The parse diagnostic rows and texts of `loader` with the rows of `file`
@@ -1207,7 +1280,7 @@ fn replaced_parse_diagnostics(
     code: u64,
     start: u64,
     end: u64,
-    in message: Slice[u8]
+    in message: Slice[u8],
 ) -> (ChunkSeq[u64], ChunkSeq[u8], u64) {
     let count = loader.parse_diag_rows.len() / DIAGNOSTIC_ROW_WORDS;
     let messages = loader.parse_diag_text.as_slice();
@@ -1221,7 +1294,7 @@ fn replaced_parse_diagnostics(
         let size = at64(in loader.parse_diag_rows, row +% PARSE_MESSAGE_SIZE_OFFSET);
         let next = at +% size;
         if at64(in loader.parse_diag_rows, row) == file {
-            dropped = wrapping_add(dropped, 1);
+            dropped = dropped +% 1;
             if !placed {
                 placed = true;
                 rows.push(file);
@@ -1264,7 +1337,7 @@ pub fn assemble_next(inout assembly: Assembly, in input: Str) -> Option[Assemble
 
 pub fn assemble_next_bytes(
     inout assembly: Assembly,
-    in input: Slice[u8]
+    in input: Slice[u8],
 ) -> Option[AssembledModule] {
     if assembly.next_module >= assembly.loader.mod_pkg.len() {
         return Option::None;
@@ -1282,7 +1355,7 @@ pub fn assembly_sugar_policy(in assembly: Assembly) -> Option[(ChunkSeq[u64], Ch
     }
     let mut words = ChunkSeq::new[u64]();
     let mut bases = ChunkSeq::new[u64]();
-    if assembly.loader.sugar_policy_words.len() != 0 {
+    if !assembly.loader.sugar_policy_words.is_empty() {
         words.extend(in assembly.loader.sugar_policy_words.as_slice());
         bases.extend(in assembly.loader.file_base.as_slice());
     }
@@ -1297,7 +1370,7 @@ pub fn assembly_source_size(in assembly: Assembly, module: u64) -> Option[u64] {
     if end < start {
         Option::None
     } else {
-        Option::Some(wrapping_sub(end, start))
+        Option::Some(end -% start)
     }
 }
 
@@ -1338,10 +1411,10 @@ pub fn assembly_source(in assembly: Assembly, in input: Slice[u8]) -> Option[Str
 // to the module's AST, declarations, or exports. Call after draining
 // the ordinary module cursor.
 pub fn resolve_sugar_effect_row(
-    inout assembly: Assembly,
+    inout assembly.{loader}: Assembly,
     author: u64,
     inout ast: Ast,
-    row: u32
+    row: u32,
 ) -> bool {
     if author >= assembly.loader.mod_pkg.len() {
         return false;
@@ -1371,6 +1444,24 @@ pub fn assembly_file_is(in assembly: Assembly, file: u32, in path: Str) -> bool 
     false
 }
 
+pub const GENERATED_MODULE_PACKAGE: u32 = 4294967294;
+
+/// Package index for each assembled module in load order, or
+/// `GENERATED_MODULE_PACKAGE` for synthetic prelude modules.
+pub fn assembly_module_packages(in assembly: Assembly) -> ChunkSeq[u32] {
+    let count = assembly.loader.mod_pkg.len();
+    let mut r#out = ChunkSeq::with_capacity[u32](count);
+    for i in 0..count {
+        let m = n32(i);
+        if is_generated(in assembly.loader, m) {
+            r#out.push(GENERATED_MODULE_PACKAGE);
+        } else {
+            r#out.push(at32(in assembly.loader.mod_pkg, i));
+        }
+    }
+    r#out
+}
+
 /// Takes the metadata accumulated so far and releases the resolver tables.
 pub fn assembly_metadata(sink assembly: Assembly) -> AssemblyMetadata {
     AssemblyMetadata {
@@ -1385,28 +1476,25 @@ pub fn assembly_metadata(sink assembly: Assembly) -> AssemblyMetadata {
         diagnostic_rows: assembly.loader.diag_rows,
         diagnostic_text: assembly.loader.diag_text,
         parse_diagnostic_rows: assembly.loader.parse_diag_rows,
-        parse_diagnostic_text: assembly.loader.parse_diag_text
+        parse_diagnostic_text: assembly.loader.parse_diag_text,
     }
 }
 
 // The assembly without the text: the diagnostics' bytes plus the public
-// and qualified names, for the timings (Rust builds no text either).
+// and qualified names, for the timings.
 pub fn assemble_only(in input: Str) -> u64 {
     let mut assembly = assembly_begin(in input);
     for _i in 0..assembly.loader.mod_pkg.len() {
         let _module = assemble_next(inout assembly, in input);
     }
     let meta = assembly_metadata(sink assembly);
-    wrapping_add(
-        wrapping_add(meta.diagnostics.len(), meta.public_items.len()),
-        meta.qualified.len()
-    )
+    ((meta.diagnostics.len() +% meta.public_items.len()) +% meta.qualified.len())
 }
 
 // The words (`put_ast_words`) of the one module the modules of the encoded
 // package graph `input` merge into (@vesper/ast's merge.ves), with the
-// public item names: the Rust loader's assembled module, as
-// tests/self_host_ast_merge.rs compares them.
+// public item names: the whole graph's assembled module as one AST in
+// words.
 pub fn assemble_merged_words(in input: Str) -> ChunkSeq[u64] {
     let mut assembly = assembly_begin(in input);
     let mut modules = ChunkSeq::new[Ast]();
@@ -1480,7 +1568,7 @@ pub fn parse_modules(in input: Str) -> u64 {
     for module in 0..loader.mod_pkg.len() {
         let (start, end) = text_range(in loader, module);
         let lowered = lower_source(in input[start..end]);
-        item_count = wrapping_add(item_count, lowered.ast.m_items.len());
+        item_count = item_count +% lowered.ast.m_items.len();
     }
     item_count
 }

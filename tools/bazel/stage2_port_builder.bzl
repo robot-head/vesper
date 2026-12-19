@@ -1,10 +1,10 @@
-"""`stage2_port_builder`: the Stage 2-built port builder (#2666).
+"""`stage2_port_builder`: the Stage 2-built port builder.
 
 Builds the port builder, executable builder or CLI with a shared Stage 2
 compiler. The Vesper provider (@vesper/cranelift-native) is built into each
 component, so no host component is composed in.
 
-1. The committed seed (bootstrap/stage2-seed, #2671) builds today's
+1. The committed seed (bootstrap/stage2-seed) builds today's
    @vesper/stage2 (stage A).
 2. Stage A builds @vesper/stage2 again (stage B). Stage A's own code comes
    from the seed's backend; stage B's comes from today's, which frees the
@@ -14,12 +14,12 @@ component, so no host component is composed in.
    @vesper/port-builder into a component.
 4. Wasmtime precompiles the port builder for the per-port actions.
 
-The native port tool copies the declared package inputs inside each action's
+The Stage 2 driver (//:stage2_driver) copies the declared package inputs inside each action's
 sandbox for the WASI preopen. Wasmtime cannot follow Bazel's per-file sandbox
 symlinks out of that preopen. The harness and vesper_port.bzl run the result
 (`--config=stage2-ports`).
 
-With `threads` set the rule builds a threaded core module instead (#6984): Stage 2
+With `threads` set the rule builds a threaded core module instead: Stage 2
 writes the module with a shared memory import and the worker pool
 (`VESPER_STAGE2_THREADS`), and crates/vesper-stage2-runner runs it.
 """
@@ -30,10 +30,32 @@ load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
 # package-relative assets declared under data/.
 _READ = [".ves", ".toml", ".vsys"]
 
-# Peak resident memory of one Stage 2 wasmtime run, measured 2026-11-30 on
-# main (a 4 CPU, 15 GB cloud container) and rounded up to 512 MiB. Bazel
-# assumes 250 MB per action unless told, so without these the scheduler ran a
-# 9.5 GB port builder step next to other actions and the kernel killed it.
+WasmtimeTargetInfo = provider(
+    doc = "The target triple of the platform a pinned wasmtime runs on.",
+    fields = {"triple": "The Rust-style triple `wasmtime compile --target` takes."},
+)
+
+def _wasmtime_host_target_impl(ctx):
+    return [WasmtimeTargetInfo(triple = ctx.attr.triple)]
+
+wasmtime_host_target = rule(
+    implementation = _wasmtime_host_target_impl,
+    doc = "The triple of the platform this target is analyzed for. Depend on it with " +
+          "`cfg = \"exec\"` to get the triple of the platform an action runs on, " +
+          "where `triple` is a `select` over the platform constraints.",
+    attrs = {"triple": attr.string(mandatory = True)},
+)
+
+# The Wasmtime memory reservation a precompiled Stage 2 builder is compiled
+# with (16 GiB): it must equal the one the harness runs the builder with,
+# crates/vesper-port-harness/src/stage2.rs `MEMORY_RESERVATION_BYTES`, or
+# Wasmtime refuses to load the precompiled component.
+STAGE2_MEMORY_RESERVATION_BYTES = 16 * 1024 * 1024 * 1024
+
+# Peak resident memory of one Stage 2 wasmtime run, measured on a 4 CPU, 15 GB
+# cloud container and rounded up to 512 MiB. Bazel assumes 250 MB per action
+# unless told, so without these the scheduler would run a 9.5 GB port builder
+# step next to other actions and the kernel would kill it.
 # Stage A (the seed building Stage 2): 3.9 GB.
 STAGE2_STAGE_A_MEMORY_MB = 4608
 
@@ -44,18 +66,18 @@ STAGE2_STAGE_B_MEMORY_MB = 6144
 STAGE2_NARROW_PROGRAM_MEMORY_MB = 6144
 
 # Stage B building a program with a 6 GiB or 64-bit heap (the port builder,
-# 11.8 GB on main at 6ea1d7d, 12.1 GB at its worst; the exe builder, 9.7 GB).
-# The first trait-checking pass keeps all of its per-function scratch, which
-# is where the peak comes from (#4363). This is above `--config=cloud`'s
-# 11264 MiB budget on purpose: Bazel then runs the step alone. At 10240 it ran
-# beside other actions and the Bazel server (1.5 GB), and the kernel killed it.
+# 11.8 to 12.1 GB; the exe builder, 9.7 GB). The first trait-checking pass
+# keeps all of its per-function scratch, which is where the peak comes from.
+# This is above `--config=cloud`'s 11264 MiB budget on purpose: Bazel then
+# runs the step alone. A smaller figure would let it run beside other actions
+# and the Bazel server (1.5 GB), and the kernel would kill it.
 STAGE2_WIDE_PROGRAM_MEMORY_MB = 12288
 
 # The wasmtime run is single-threaded.
 STAGE2_RUN_CPUS = 1
 
-# The port tool judges every build as a Vesper-backend (SH7) build: it needs
-# an inspectable builder and has no per-function fallback (#6826).
+# The driver judges every build as a Vesper-backend (SH7) build: it needs
+# an inspectable builder and has no per-function fallback.
 STAGE2_ENV = {"VESPER_STAGE2_BACKEND": "sh7"}
 
 # A heap above this many pages (4 GiB) is wider than the default.
@@ -98,7 +120,7 @@ def _stage2_run(ctx, compiler, package, output, mnemonic, message, precompiled =
     if heap_pages:
         args.add(str(heap_pages))
     if threads:
-        # The port tool reads it after the heap pages, which it leaves out of
+        # The driver reads it after the heap pages, which it leaves out of
         # a build with the default heap.
         args.add("--threads=%d" % threads)
     ctx.actions.run(
@@ -113,20 +135,20 @@ def _stage2_run(ctx, compiler, package, output, mnemonic, message, precompiled =
         resource_set = resource_set,
     )
 
-# The port tool's precompile modes (crates/vesper-port-harness/src/bin/vesper-port-build.rs).
-_PRECOMPILE = "--stage2-precompile"
-
-# For the port builder and SH7 compiler, which the harness runs with a
-# memory reservation (stage2.rs `memory_reservation_args`, #6459) that a
-# precompiled component has to be compiled with too.
-_PRECOMPILE_BUILDER = "--stage2-precompile-builder"
-
-def _stage2_precompile(ctx, component, output, mode = _PRECOMPILE):
+# Wasmtime precompiles a builder for the platform the action runs on. An
+# explicit target keeps Wasmtime from enabling CPU features of the current
+# worker, so Bazel can reuse the result on other workers of this execution
+# platform. The memory reservation is the one the harness runs the builder
+# with (`STAGE2_MEMORY_RESERVATION_BYTES`).
+def _stage2_precompile(ctx, component, output):
     args = ctx.actions.args()
-    args.add_all([mode, ctx.executable._wasmtime, component, output])
+    args.add_all(["compile", "-C", "cache=n"])
+    args.add("--target", ctx.attr._host_target[WasmtimeTargetInfo].triple)
+    args.add("-O", "memory-reservation=%d" % STAGE2_MEMORY_RESERVATION_BYTES)
+    args.add("-o", output)
+    args.add(component)
     ctx.actions.run(
-        executable = ctx.executable._port_tool,
-        tools = [ctx.executable._wasmtime],
+        executable = ctx.executable._wasmtime,
         arguments = [args],
         inputs = [component],
         outputs = [output],
@@ -145,7 +167,7 @@ def _stage2_bootstrap_impl(ctx):
     heap_pages = ctx.attr.heap_pages
     _stage2_run(ctx, ctx.file.seed, package, stage_a, "Stage2Self", "Building Stage 2 with the seed", heap_pages = heap_pages, resource_set = _stage_a_resources)
     _stage2_run(ctx, stage_a, package, stage_b, "Stage2SelfB", "Building Stage 2 with itself", heap_pages = heap_pages, resource_set = _stage_b_resources)
-    _stage2_precompile(ctx, stage_b, precompiled, mode = _PRECOMPILE_BUILDER)
+    _stage2_precompile(ctx, stage_b, precompiled)
     return [
         DefaultInfo(files = depset([stage_b])),
         Stage2CompilerInfo(precompiled = precompiled),
@@ -162,7 +184,7 @@ stage2_bootstrap = rule(
         "package": attr.label(providers = [VesperPackageInfo], mandatory = True),
         "seed": attr.label(allow_single_file = [".wasm"], mandatory = True),
         "_port_tool": attr.label(
-            default = "//crates/vesper-port-harness:bin/vesper-port-build",
+            default = "//:stage2_driver",
             executable = True,
             cfg = "exec",
         ),
@@ -170,6 +192,11 @@ stage2_bootstrap = rule(
             default = "@wasmtime//:wasmtime",
             executable = True,
             cfg = "exec",
+        ),
+        "_host_target": attr.label(
+            default = "//tools/bazel:wasmtime_host_target",
+            cfg = "exec",
+            providers = [WasmtimeTargetInfo],
         ),
     },
 )
@@ -218,7 +245,7 @@ def _stage2_port_builder_impl(ctx):
     if not raw:
         _compose(ctx, core, path, out)
     if ctx.outputs.precompiled:
-        _stage2_precompile(ctx, out, ctx.outputs.precompiled, mode = _PRECOMPILE_BUILDER)
+        _stage2_precompile(ctx, out, ctx.outputs.precompiled)
     return [DefaultInfo(files = depset([out]))]
 
 def _compose(ctx, core, path, out):
@@ -228,6 +255,9 @@ def _compose(ctx, core, path, out):
     if ctx.file.receipt_checker:
         plug.add("--plug", ctx.file.receipt_checker)
         plugins.append(ctx.file.receipt_checker)
+    if ctx.file.foreign_stub:
+        plug.add("--plug", ctx.file.foreign_stub)
+        plugins.append(ctx.file.foreign_stub)
     plug.add("-o", out)
     ctx.actions.run(
         executable = ctx.executable._wac,
@@ -244,6 +274,11 @@ stage2_port_builder = rule(
     attrs = {
         "compiler": attr.label(providers = [Stage2CompilerInfo], mandatory = True),
         "receipt_checker": attr.label(allow_single_file = [".wasm"], doc = "Checked receipt kernel for the standalone CLI."),
+        "foreign_stub": attr.label(
+            allow_single_file = [".wasm"],
+            doc = "A vesper:run/foreign provider composed into the CLI so stock hosts can run it (#8174). " +
+                  "Leave it out for a CLI that vesper-wasi-host runs, which can call native libraries.",
+        ),
         "package": attr.label(providers = [VesperPackageInfo], mandatory = True),
         "heap_pages": attr.int(
             default = 0,
@@ -266,7 +301,7 @@ stage2_port_builder = rule(
             cfg = "exec",
         ),
         "_port_tool": attr.label(
-            default = "//crates/vesper-port-harness:bin/vesper-port-build",
+            default = "//:stage2_driver",
             executable = True,
             cfg = "exec",
         ),
@@ -274,6 +309,11 @@ stage2_port_builder = rule(
             default = "@wasmtime//:wasmtime",
             executable = True,
             cfg = "exec",
+        ),
+        "_host_target": attr.label(
+            default = "//tools/bazel:wasmtime_host_target",
+            cfg = "exec",
+            providers = [WasmtimeTargetInfo],
         ),
     },
 )

@@ -49,7 +49,10 @@ pub const GHOST_INDEX_BINDER: SyntaxKind = SyntaxKind(251);
 pub const GHOST_INDEX_ARGUMENT: SyntaxKind = SyntaxKind(252);
 pub const QUOTIENT_METHOD_ATTRIBUTE: SyntaxKind = SyntaxKind(253);
 const PROOF_ATTRIBUTE: &str = "proof";
+/// The attribute of a trusted axiom (manuscript §4.5).
+const TRUSTED_ATTRIBUTE: &str = "trusted";
 const LATER_TYPE_SPELLING: &str = "Later";
+const MODE_USAGE_MASK: i128 = MODE_COPY | MODE_AFFINE | MODE_LINEAR;
 mod effect_aliases;
 mod generators;
 mod macro_driver;
@@ -250,6 +253,13 @@ pub struct ConstantDecl {
 }
 
 impl ConstantDecl {
+    pub fn declaration<'a>(&self, module: &'a Module) -> Option<&'a crate::ast::ConstantDecl> {
+        let Item::Constant(constant) = module.items.get(self.item)? else {
+            return None;
+        };
+        Some(constant)
+    }
+
     pub fn adapter<'a>(&self, module: &'a Module) -> Option<&'a Function> {
         let Item::Function(function) = module.items.get(self.item)? else {
             return None;
@@ -257,29 +267,35 @@ impl ConstantDecl {
         Some(function)
     }
 
-    /// Rebuild declaration metadata for the older parser wire format.
+    /// Rebuild declaration metadata from direct `Item::Constant` items, with
+    /// fallback for the older `CONST_PREFIX` function adapter wire format.
     pub fn from_adapters(module: &Module) -> Vec<Self> {
         let mut public_names = None;
         module
             .items
             .iter()
             .enumerate()
-            .filter_map(|(item, node)| {
-                let Item::Function(function) = node else {
-                    return None;
-                };
-                let name = function.name.strip_prefix(CONST_PREFIX)?.to_owned();
-                let public = public_names.get_or_insert_with(|| {
-                    module
-                        .public_items
-                        .iter()
-                        .collect::<std::collections::BTreeSet<_>>()
-                });
-                Some(Self {
-                    name,
-                    public: public.contains(&function.name),
+            .filter_map(|(item, node)| match node {
+                Item::Constant(constant) => Some(Self {
+                    name: constant.name.clone(),
+                    public: constant.public,
                     item,
-                })
+                }),
+                Item::Function(function) => {
+                    let name = function.name.strip_prefix(CONST_PREFIX)?.to_owned();
+                    let public = public_names.get_or_insert_with(|| {
+                        module
+                            .public_items
+                            .iter()
+                            .collect::<std::collections::BTreeSet<_>>()
+                    });
+                    Some(Self {
+                        name,
+                        public: public.contains(&function.name),
+                        item,
+                    })
+                }
+                _ => None,
             })
             .collect()
     }
@@ -339,6 +355,18 @@ impl Default for ParseLimits {
 /// be negated.
 const WIDE_NEG_MIN: u128 = 1 << 127;
 
+const NEGATED_I128_OVERFLOW_MESSAGE: &str = "integer literal exceeds i128 range when negated";
+const MISPLACED_INNER_DOC_MESSAGE: &str =
+    "inner doc comments (`//!`) are only allowed in the file header";
+
+fn suffixed_int_fits(kind: vesper_core::numeric::IntegerKind, literal: &Literal) -> bool {
+    match *literal {
+        Literal::Int(n) => kind.fits(n),
+        Literal::WideInt(_) => kind == vesper_core::numeric::IntegerKind::U128,
+        _ => false,
+    }
+}
+
 /// Contextual prefix accepted before a legacy usage bound.
 pub const LEGACY_USAGE_MARKER: &str = "mod";
 
@@ -392,12 +420,10 @@ pub fn parse(source: &str) -> Parse {
     (parse_table().parse)(source)
 }
 
-/// The swap-in point of `parse` (self-hosting SH1 lane 12, #1155): the
-/// hybrid Stage 2 build (crates/vesper-hybrid) installs a table whose
-/// `parse` is served by the Vesper front end and AST, from its static
-/// constructor. Nothing in the default compiler installs one, so [`parse`]
-/// is [`RUST_PARSE`]. An installed `parse` must return exactly what
-/// [`rust_parse`] returns (the hybrid's tests check it).
+/// The swap-in point of `parse`: [`install_parse`] replaces the table for
+/// the process. Nothing in the repository installs one, so [`parse`] is
+/// [`RUST_PARSE`]. An installed `parse` must return exactly what
+/// [`rust_parse`] returns.
 #[derive(Clone, Copy)]
 pub struct ParseTable {
     /// [`parse`].
@@ -659,6 +685,7 @@ fn parse_module_profile(
         site_exhausted: false,
         sites: vec![],
         headers: vec![],
+        deferred_suffixed_int: None,
     };
     p.builder.start_node(MODULE);
     let mut module = Module::default();
@@ -682,6 +709,7 @@ fn parse_module_profile(
     }
     p.trivia();
     p.builder.finish_node();
+    p.check_misplaced_inner_docs();
     module.model_uses = std::mem::take(&mut p.model_uses);
     module.trait_bounds = std::mem::take(&mut p.trait_bounds);
     module.uses = std::mem::take(&mut p.uses);
@@ -819,6 +847,10 @@ struct Parser<'a> {
     trait_bounds: Vec<TraitBoundSyntax>,
     /// Item-level `use` imports (resolved by the package loader).
     uses: Vec<UseDecl>,
+    /// Deferred suffixed-integer range check across unary `-` so signed
+    /// minimums (e.g. `-128i8`) are validated after negation while postfix
+    /// forms (e.g. `-128i8.abs()`) still validate the positive literal.
+    deferred_suffixed_int: Option<(Span, Option<(vesper_core::numeric::IntegerKind, Literal)>)>,
     /// Names of `pub` functions, types and effects, in source order.
     public_items: Vec<String>,
     type_aliases: Vec<TypeAlias>,
@@ -993,6 +1025,25 @@ impl<'a> Parser<'a> {
             );
         } else {
             self.diagnostics.push(diagnostic);
+        }
+    }
+    fn check_misplaced_inner_docs(&mut self) {
+        let header_end = lexer::script_header_end(self.source);
+        if !self.source[header_end..].contains(lexer::INNER_DOC_PREFIX) {
+            return;
+        }
+        let spans: Vec<Span> = self
+            .tokens
+            .iter()
+            .filter(|token| {
+                token.kind == K::Comment
+                    && token.span.start >= header_end
+                    && self.source[token.span.clone()].starts_with(lexer::INNER_DOC_PREFIX)
+            })
+            .map(|token| token.span.clone())
+            .collect();
+        for span in spans {
+            self.diagnostic(Diagnostic::new("E0002", MISPLACED_INNER_DOC_MESSAGE, span));
         }
     }
     fn exhaust(&mut self, kind: lexer::LexLimitKind, limit: usize) {
@@ -1320,6 +1371,8 @@ impl<'a> Parser<'a> {
                     name,
                     bound: Mode::Copy,
                     row: false,
+                    default_effects: None,
+                    default_type: None,
                 });
                 if !self.eat(K::Comma) {
                     break;
@@ -1334,6 +1387,8 @@ impl<'a> Parser<'a> {
             }
             let name = self.ident();
             let mut bound = Mode::Linear;
+            let mut default_effects = None;
+            let mut default_type = None;
             if self.eat(K::Colon) {
                 if let Some(regions) = regions.as_deref_mut()
                     && row
@@ -1364,6 +1419,13 @@ impl<'a> Parser<'a> {
                     self.builder.finish_node();
                 } else if row {
                     self.expect(K::Eff);
+                    if self.eat(K::Eq) {
+                        if self.eat(K::Eff) || self.at(K::LBracket) {
+                            default_effects = Some(self.effect_row());
+                        } else {
+                            self.error("expected an effect row '[...]' after '='");
+                        }
+                    }
                 } else if self.at_word(0, "dim") {
                     // `N: dim` (§28.2): a tensor dimension parameter. Its kind
                     // is recovered from use by `vesper::tensor_types`.
@@ -1421,7 +1483,16 @@ impl<'a> Parser<'a> {
             } else if row {
                 self.error("effect row parameters require ': eff'");
             }
-            out.push(Generic { name, bound, row });
+            if !row && !clock && self.eat(K::Eq) {
+                default_type = Some(self.ty());
+            }
+            out.push(Generic {
+                name,
+                bound,
+                row,
+                default_effects,
+                default_type,
+            });
             if !self.eat(K::Comma) || self.pos == before {
                 break;
             }
@@ -1484,8 +1555,13 @@ impl<'a> Parser<'a> {
                 && self.mode_axis_bit(1).is_some()
                 && (!self.at_mode(1) || self.nth(2) == K::Plus);
             let modality = if extended {
-                ty = self.read_type_mode_spec(ty);
-                leading
+                let modes = self.read_mode_mask();
+                let suffix_usage = Self::usage_mode_from_mask(modes);
+                if leading.is_some() && (modes & MODE_USAGE_MASK) != 0 {
+                    self.error("duplicate field modality");
+                }
+                ty = Type::Named(MODE_SPEC_TYPE.into(), vec![ty, Type::IntLiteral(modes)]);
+                suffix_usage.or(leading)
             } else if self.eat(K::AtAt) {
                 if leading.is_some() {
                     self.error("duplicate field modality");
@@ -1552,6 +1628,16 @@ impl<'a> Parser<'a> {
     }
     fn fip_attr(&mut self) -> bool {
         if self.at(K::At) && self.at_word(1, "fip") {
+            self.bump_token();
+            self.bump_token();
+            true
+        } else {
+            false
+        }
+    }
+    /// Consumes a trusted axiom's `@trusted` attribute.
+    fn trusted_attr(&mut self) -> bool {
+        if self.at(K::At) && self.at_word(1, TRUSTED_ATTRIBUTE) {
             self.bump_token();
             self.bump_token();
             true
@@ -1759,15 +1845,11 @@ impl<'a> Parser<'a> {
             self.skip_test_block();
             return None;
         }
-        if self.at(K::At) && self.at_word(1, "export") {
+        if self.at(K::At) && self.at_word(1, "export") && self.nth(2) == K::LParen {
             self.bump_token();
             self.bump_token();
-            if self.at(K::LParen) {
-                self.attr_paren_args();
-                self.eat(K::Semi);
-            } else {
-                self.error("@export requires an argument list in parentheses");
-            }
+            self.attr_paren_args();
+            self.eat(K::Semi);
             return None;
         }
         if self.surface
@@ -1776,7 +1858,7 @@ impl<'a> Parser<'a> {
             && !self.at_quotient(0)
             && !self.at_ghost_decl(0)
             && !self.at_ghost_measure()
-            && !self.at_proof_fn()
+            && !self.at_ghost_fn(0)
             && !self.at_decl_mode_spec(0)
             && !matches!(
                 self.text(0),
@@ -1798,6 +1880,7 @@ impl<'a> Parser<'a> {
                     {
                         self.public_items.push(f.name.clone());
                     }
+                    Item::Constant(c) => self.public_items.push(c.name.clone()),
                     Item::Effect(e) => self.public_items.push(e.name.clone()),
                     Item::Function(_)
                     | Item::Adt(_)
@@ -1853,7 +1936,9 @@ impl<'a> Parser<'a> {
             self.builder.finish_node();
         }
         let mut fip = false;
+        let mut trusted = false;
         let mut has_test_attr = false;
+        let mut exported = false;
         let mut derive_requests = vec![];
         let mut public = false;
         loop {
@@ -1861,8 +1946,21 @@ impl<'a> Parser<'a> {
                 fip = true;
                 continue;
             }
+            if self.trusted_attr() {
+                trusted = true;
+                continue;
+            }
             if self.test_attr() {
                 has_test_attr = true;
+                continue;
+            }
+            if self.at(K::At) && self.at_word(1, "export") && self.nth(2) != K::LParen {
+                if exported {
+                    self.error("duplicate @export attribute");
+                }
+                self.bump_token();
+                self.bump_token();
+                exported = true;
                 continue;
             }
             if self.at(K::At) && self.at_word(1, "derive") {
@@ -1879,6 +1977,7 @@ impl<'a> Parser<'a> {
                     || matches!(self.nth(1), K::Fn | K::Struct | K::Enum | K::Effect)
                     || self.at_quotient(1)
                     || self.at_ghost_decl(1)
+                    || self.at_ghost_fn(1)
                     || self.at_decl_mode_spec(1)
                     || (matches!(self.nth(1), K::Copy | K::Affine | K::Linear)
                         && matches!(self.nth(2), K::Struct | K::Enum | K::Effect))
@@ -1887,7 +1986,8 @@ impl<'a> Parser<'a> {
                             || self.at_word(2, "test")
                             || self.at_word(2, "test_case")
                             || self.at_word(2, "case")
-                            || self.at_word(2, "derive"))))
+                            || self.at_word(2, "derive")
+                            || (self.at_word(2, "export") && self.nth(3) != K::LParen))))
             {
                 self.bump_token();
                 public = true;
@@ -1898,8 +1998,14 @@ impl<'a> Parser<'a> {
         if fip && !self.at(K::Fn) {
             self.error("@fip may only annotate a fn declaration");
         }
+        if trusted && !self.at(K::Fn) {
+            self.error("@trusted may only annotate a fn declaration");
+        }
         if has_test_attr && !self.at(K::Fn) {
             self.error("@test, @test_case and @case may only annotate a fn declaration");
+        }
+        if exported && !(self.at_word(0, "const") && self.nth(1) == K::Upper) {
+            self.error("@export without arguments may only annotate a const declaration");
         }
         if !derive_requests.is_empty()
             && !(self.at(K::Struct)
@@ -1919,12 +2025,16 @@ impl<'a> Parser<'a> {
         }
         if self.at_word(0, "const") && self.nth(1) == K::Upper {
             return Some((
-                Item::Function(Box::new(self.const_item(start, public))),
+                Item::Constant(Box::new(self.const_item(start, public, exported))),
                 public,
             ));
         }
-        if self.at_ghost_measure() || self.at_proof_fn() {
-            return Some((Item::Function(Box::new(self.function(false, false))), false));
+        if self.at_ghost_measure() || self.at_ghost_fn(0) {
+            let mut function = self.function(false, false);
+            if public {
+                function.span.start = start;
+            }
+            return Some((Item::Function(Box::new(function)), public));
         }
         if self.at_word(0, "type") {
             let alias = self.type_alias(start);
@@ -2302,8 +2412,12 @@ impl<'a> Parser<'a> {
                     )))
     }
 
-    fn at_proof_fn(&self) -> bool {
-        self.at(K::At) && self.at_word(1, PROOF_ATTRIBUTE) && self.nth(2) == K::Fn
+    fn at_ghost_fn(&self, offset: usize) -> bool {
+        (self.nth(offset) == K::At
+            && self.at_word(offset + 1, PROOF_ATTRIBUTE)
+            && self.nth(offset + 2) == K::Fn)
+            || (self.at_zero(offset) && self.nth(offset + 2) == K::Fn)
+            || (self.at_word(offset, "ghost") && self.nth(offset + 1) == K::Fn)
     }
 
     fn at_ghost_measure(&self) -> bool {
@@ -2438,7 +2552,7 @@ impl<'a> Parser<'a> {
     ) -> crate::macro_source::FunctionHeader {
         let start = self.start();
         let measure = self.at_ghost_measure();
-        let proof = self.at_proof_fn();
+        let proof = self.at_ghost_fn(0);
         if proof {
             self.trivia();
             self.builder.start_node(GHOST_DECL_MODIFIER);
@@ -2482,9 +2596,13 @@ impl<'a> Parser<'a> {
         } else {
             default_result
         };
-        // A legacy proof helper is a ghost function, even with implicit
-        // unit result. Keep its body for ownership, purity and Lean.
-        let result = Self::ghost_type(result, proof);
+        // A ghost or legacy proof helper is erased before Stage 5, even with
+        // an implicit unit result. Keep its body for ownership, purity and Lean.
+        let result = if proof && result.name() != GHOST_TYPE {
+            Self::ghost_type(result, true)
+        } else {
+            result
+        };
         let mut effects = self.effects();
         region_parameters_into_row(&mut effects, regions);
         if self.at_word(0, "where") {
@@ -2620,8 +2738,8 @@ impl<'a> Parser<'a> {
         }
     }
     /// The rest of a value enum `enum Name: T { A = e, B, .. }` (or `Name: _`) after its
-    /// `:` (§2.2 `EnumDecl`): one module constant per member, named
-    /// [`CONST_PREFIX`]`Name::A` and read as `Name::A`. A member without a
+    /// `:` (§2.2 `EnumDecl`): one module constant (`ast::ConstantDecl`) per member,
+    /// named `Name::A` and read as `Name::A`. A member without a
     /// value is the previous member's plus one (the first is 0), folded to a
     /// literal when the previous value is one.
     fn value_enum(&mut self, name: &str, public: bool) -> Vec<Item> {
@@ -2688,22 +2806,13 @@ impl<'a> Parser<'a> {
             previous = Some((member.clone(), n));
             let span = start..self.end();
             let source_name = format!("{name}::{member}");
-            let adapter_name = format!("{CONST_PREFIX}{source_name}");
-            self.new_constants.push((source_name, public));
-            members.push(Item::Function(Box::new(Function {
-                name: adapter_name,
-                fip: false,
-                generics: vec![],
-                params: vec![],
-                result: repr.clone(),
-                effects: Effects::default(),
-                body: Some(Expr {
-                    span: value.span.clone(),
-                    kind: ExprKind::Block {
-                        statements: vec![],
-                        tail: Some(Box::new(value)),
-                    },
-                }),
+            self.new_constants.push((source_name.clone(), public));
+            members.push(Item::Constant(Box::new(crate::ast::ConstantDecl {
+                name: source_name,
+                ty: repr.clone(),
+                value,
+                public,
+                exported: false,
                 span,
             })));
             if !self.eat(K::Comma) {
@@ -2713,34 +2822,29 @@ impl<'a> Parser<'a> {
         self.expect(K::RBrace);
         members
     }
-    /// `const NAME: T = expr;` (§2.2 `ConstDecl`): the parameterless
-    /// function [`CONST_PREFIX`]`NAME`, whose every use the checker reads
-    /// as a call (`vesper::arrays`).
-    fn const_item(&mut self, start: usize, public: bool) -> Function {
+    /// `const NAME: T = expr;` (§2.2 `ConstDecl`) as a first-class
+    /// [`crate::ast::ConstantDecl`].
+    fn const_item(
+        &mut self,
+        start: usize,
+        public: bool,
+        exported: bool,
+    ) -> crate::ast::ConstantDecl {
         self.bump_token();
         let name = self.upper();
         self.expect(K::Colon);
-        let result = self.ty();
+        let ty = self.ty();
         self.expect(K::Eq);
         let value = self.expr();
         self.expect(K::Semi);
         let span = start..self.end();
-        let adapter_name = format!("{CONST_PREFIX}{name}");
-        self.new_constants.push((name, public));
-        Function {
-            name: adapter_name,
-            fip: false,
-            generics: vec![],
-            params: vec![],
-            result,
-            effects: Effects::default(),
-            body: Some(Expr {
-                span: value.span.clone(),
-                kind: ExprKind::Block {
-                    statements: vec![],
-                    tail: Some(Box::new(value)),
-                },
-            }),
+        self.new_constants.push((name.clone(), public));
+        crate::ast::ConstantDecl {
+            name,
+            ty,
+            value,
+            public,
+            exported,
             span,
         }
     }
@@ -3024,6 +3128,15 @@ impl<'a> Parser<'a> {
             && self.eat_ghost_type_modifier()
     }
 
+    fn usage_mode_from_mask(modes: i128) -> Option<Mode> {
+        match modes & MODE_USAGE_MASK {
+            MODE_COPY => Some(Mode::Copy),
+            MODE_AFFINE => Some(Mode::Affine),
+            MODE_LINEAR => Some(Mode::Linear),
+            _ => None,
+        }
+    }
+
     fn ghost_type(ty: Type, ghost: bool) -> Type {
         if ghost {
             Type::Named(GHOST_TYPE.into(), vec![ty])
@@ -3127,7 +3240,13 @@ impl<'a> Parser<'a> {
             let modes = self
                 .extended_mode_spec(K::At)
                 .then(|| self.read_mode_mask());
-            let mode = if modes.is_none() && self.eat(K::At) {
+            let mode = if let Some(bits) = modes {
+                let suffix_usage = Self::usage_mode_from_mask(bits);
+                if leading.is_some() && (bits & MODE_USAGE_MASK) != 0 {
+                    self.error("duplicate function type modality");
+                }
+                suffix_usage.or(leading).unwrap_or(Mode::Affine)
+            } else if self.eat(K::At) {
                 if leading.is_some() {
                     self.error("duplicate function type modality");
                 }
@@ -3672,12 +3791,20 @@ impl<'a> Parser<'a> {
                     let row = if self.at(K::LBracket) {
                         self.effect_row()
                     } else {
-                        Effects {
-                            instances: vec![],
-                            tail: Some(self.lower()),
-                        }
+                        let first = self.lower();
+                        let mut instances = vec![];
+                        let tail = self.push_row_tail(&mut instances, first);
+                        Effects { instances, tail }
                     };
                     args.push(Type::Row(row));
+                } else if self.at(K::Upper) && self.nth(1) == K::Eq {
+                    let assoc_name = self.upper();
+                    self.bump_token();
+                    let bound_ty = self.ty();
+                    args.push(Type::Named(
+                        ASSOC_EQ_TYPE.into(),
+                        vec![Type::named(&assoc_name), bound_ty],
+                    ));
                 } else if self.at(K::Lower)
                     && !argument_type_name(self.text(0))
                     && !self.at_path_root()
@@ -3687,24 +3814,22 @@ impl<'a> Parser<'a> {
                     if self.eat(K::Colon) {
                         let name = self.upper();
                         let types = self.type_args();
+                        let mut instances = vec![Effect {
+                            label: Some(label),
+                            name,
+                            args: types,
+                        }];
                         let tail = if self.eat(K::Pipe) {
-                            Some(self.lower())
+                            let first = self.lower();
+                            self.push_row_tail(&mut instances, first)
                         } else {
                             None
                         };
-                        args.push(Type::Row(Effects {
-                            instances: vec![Effect {
-                                label: Some(label),
-                                name,
-                                args: types,
-                            }],
-                            tail,
-                        }));
+                        args.push(Type::Row(Effects { instances, tail }));
                     } else {
-                        args.push(Type::Row(Effects {
-                            instances: vec![],
-                            tail: Some(label),
-                        }));
+                        let mut instances = vec![];
+                        let tail = self.push_row_tail(&mut instances, label);
+                        args.push(Type::Row(Effects { instances, tail }));
                     }
                 } else if self.at(K::At) && self.nth(1) == K::LParen {
                     self.trivia();
@@ -3726,17 +3851,18 @@ impl<'a> Parser<'a> {
                 } else {
                     let t = self.ty();
                     if self.eat(K::Pipe) {
-                        let tail = Some(self.lower());
+                        let first = self.lower();
                         if let Type::Named(name, types) = t {
-                            args.push(Type::Row(Effects {
-                                instances: vec![Effect {
-                                    label: None,
-                                    name,
-                                    args: types,
-                                }],
-                                tail,
-                            }));
+                            let mut instances = vec![Effect {
+                                label: None,
+                                name,
+                                args: types,
+                            }];
+                            let tail = self.push_row_tail(&mut instances, first);
+                            args.push(Type::Row(Effects { instances, tail }));
                         } else {
+                            let mut discarded = vec![];
+                            let _ = self.push_row_tail(&mut discarded, first);
                             self.error("an effect row requires an effect name");
                             args.push(t);
                         }
@@ -3768,16 +3894,40 @@ impl<'a> Parser<'a> {
         }
         self.effect_row()
     }
+    fn push_row_tail(&mut self, instances: &mut Vec<Effect>, first: String) -> Option<String> {
+        let mut current = first;
+        while self.eat(K::Pipe) {
+            let next = self.lower();
+            if current != next
+                && !instances.iter().any(|e| {
+                    e.name == ROW_VAR_EFFECT && e.label.as_deref() == Some(current.as_str())
+                })
+            {
+                instances.push(Effect {
+                    label: Some(current),
+                    name: ROW_VAR_EFFECT.into(),
+                    args: vec![],
+                });
+            }
+            current = next;
+        }
+        instances.retain(|e| {
+            !(e.name == ROW_VAR_EFFECT && e.label.as_deref() == Some(current.as_str()))
+        });
+        Some(current)
+    }
     fn effect_row(&mut self) -> Effects {
         self.expect(K::LBracket);
         let mut out = Effects::default();
         while !self.at(K::RBracket) && !self.at(K::Eof) {
             if self.eat(K::Pipe) {
-                out.tail = Some(self.lower());
+                let first = self.lower();
+                out.tail = self.push_row_tail(&mut out.instances, first);
                 break;
             }
             if self.at(K::Lower) && self.nth(1) != K::Colon && !self.at_path_root() {
-                out.tail = Some(self.lower());
+                let first = self.lower();
+                out.tail = self.push_row_tail(&mut out.instances, first);
                 break;
             }
             let label = if self.at(K::Lower) && !self.at_path_root() {
@@ -4641,12 +4791,15 @@ impl<'a> Parser<'a> {
         let modes = self
             .extended_mode_spec(K::At)
             .then(|| self.read_mode_mask());
-        let mode = if modes.is_none() && self.eat(K::At) {
+        let mode = if let Some(bits) = modes {
+            Self::usage_mode_from_mask(bits)
+        } else if self.eat(K::At) {
             self.mode()
         } else {
             None
         };
-        let result = if self.eat(K::Arrow) {
+        let has_return_type = self.eat(K::Arrow);
+        let result = if has_return_type {
             self.ty()
         } else {
             Type::Infer
@@ -4662,7 +4815,11 @@ impl<'a> Parser<'a> {
         let outer_values = self.bound_values.mark();
         self.bind_generator_parameters(&params);
         let outer_generator = self.generator_suspensions.take();
-        let body = Box::new(self.expr());
+        let body = Box::new(if has_return_type {
+            self.block()
+        } else {
+            self.expr()
+        });
         self.generator_suspensions = outer_generator;
         self.bound_values.restore(outer_values);
         let closure = Expr {
@@ -4900,24 +5057,55 @@ impl<'a> Parser<'a> {
         let mut lhs = if matches!(self.kind(), K::Minus | K::Bang | K::Tilde | K::Star) {
             let start = self.start();
             let op = self.bump_token();
-            let suffixed_integer = self.at(K::SuffixedInt).then(|| self.span());
+            let suffixed_integer = (op == "-" && self.at(K::SuffixedInt)).then(|| {
+                let span = self.span();
+                let kind = lexer::integer_suffix(self.text(0)).map(|(_, kind)| kind);
+                (span, kind)
+            });
+            let unsuffixed_integer = (op == "-" && self.at(K::Int)).then(|| self.span());
+            let prev_deferred = if let Some((ref span, _)) = suffixed_integer {
+                self.deferred_suffixed_int.replace((span.clone(), None))
+            } else {
+                None
+            };
             let v = self.binary(24);
+            let deferred_entry = if suffixed_integer.is_some() {
+                let current = self.deferred_suffixed_int.take();
+                self.deferred_suffixed_int = prev_deferred;
+                current.and_then(|(_, slot)| slot)
+            } else {
+                None
+            };
             let kind = if op == "-" {
                 match v.kind {
                     ExprKind::Unary(conversion, mut literal)
-                        if suffixed_integer.as_ref() == Some(&v.span) =>
+                        if suffixed_integer
+                            .as_ref()
+                            .is_some_and(|(span, _)| span == &v.span) =>
                     {
+                        let mut reported_wide_overflow = false;
                         literal.kind = ExprKind::Literal(match literal.kind {
                             ExprKind::Literal(Literal::Int(n)) => Literal::Int(-n),
                             ExprKind::Literal(Literal::WideInt(n)) if n == WIDE_NEG_MIN => {
                                 Literal::Int(i128::MIN)
                             }
                             ExprKind::Literal(Literal::WideInt(_)) => {
-                                self.error("integer literal exceeds i128 range when negated");
+                                self.error(NEGATED_I128_OVERFLOW_MESSAGE);
+                                reported_wide_overflow = true;
                                 Literal::Int(0)
                             }
                             _ => unreachable!("a suffixed integer contains an integer literal"),
                         });
+                        if !reported_wide_overflow
+                            && let Some((_, Some(kind))) = suffixed_integer
+                            && let ExprKind::Literal(ref negated) = literal.kind
+                            && !suffixed_int_fits(kind, negated)
+                        {
+                            self.error(format!(
+                                "integer literal outside the range of {}",
+                                kind.name()
+                            ));
+                        }
                         ExprKind::Unary(conversion, literal)
                     }
                     // `i128::MIN` has no negation: `- -170..728` stays a
@@ -4929,7 +5117,23 @@ impl<'a> Parser<'a> {
                     ExprKind::Literal(Literal::WideInt(n)) if n == WIDE_NEG_MIN => {
                         ExprKind::Literal(Literal::Int(i128::MIN))
                     }
-                    kind => ExprKind::Unary(op.into(), Box::new(Expr { kind, span: v.span })),
+                    ExprKind::Literal(Literal::WideInt(_))
+                        if unsuffixed_integer.as_ref() == Some(&v.span) =>
+                    {
+                        self.error(NEGATED_I128_OVERFLOW_MESSAGE);
+                        ExprKind::Literal(Literal::Int(0))
+                    }
+                    kind => {
+                        if let Some((kind, lit)) = deferred_entry
+                            && !suffixed_int_fits(kind, &lit)
+                        {
+                            self.error(format!(
+                                "integer literal outside the range of {}",
+                                kind.name()
+                            ));
+                        }
+                        ExprKind::Unary(op.into(), Box::new(Expr { kind, span: v.span }))
+                    }
                 }
             } else {
                 ExprKind::Unary(op.into(), Box::new(v))
@@ -5484,14 +5688,14 @@ impl<'a> Parser<'a> {
                 span: start..self.end(),
             };
         }
+        let token_span = self.span();
+        let suffixed_int_kind = if self.at(K::SuffixedInt) {
+            lexer::integer_suffix(self.text(0)).map(|(_, kind)| kind)
+        } else {
+            None
+        };
         let conversion = character_kind(self.kind())
-            .or_else(|| {
-                if self.at(K::SuffixedInt) {
-                    lexer::integer_suffix(self.text(0)).map(|(_, kind)| kind)
-                } else {
-                    None
-                }
-            })
+            .or(suffixed_int_kind)
             .map(|kind| vesper_core::numeric::Conversion::Widen.name(kind))
             .or_else(|| {
                 if self.at(K::SuffixedFloat) {
@@ -5503,6 +5707,18 @@ impl<'a> Parser<'a> {
                 }
             });
         let kind = if let Some(l) = self.literal() {
+            if let Some(kind) = suffixed_int_kind {
+                if let Some((deferred_span, slot)) = self.deferred_suffixed_int.as_mut()
+                    && *deferred_span == token_span
+                {
+                    *slot = Some((kind, l.clone()));
+                } else if !suffixed_int_fits(kind, &l) {
+                    self.error(format!(
+                        "integer literal outside the range of {}",
+                        kind.name()
+                    ));
+                }
+            }
             if let Some(op) = conversion {
                 ExprKind::Unary(
                     op,
@@ -5797,9 +6013,13 @@ impl<'a> Parser<'a> {
     }
     fn pattern_range(&mut self) -> Pattern {
         let first = self.pattern_atom();
-        if !self.eat(K::DotDotEq) {
+        let inclusive = if self.eat(K::DotDotEq) {
+            true
+        } else if self.eat(K::DotDot) {
+            false
+        } else {
             return first;
-        }
+        };
         let last = self.pattern_atom();
         let span = first.span.start..last.span.end;
         Pattern {
@@ -5808,6 +6028,7 @@ impl<'a> Parser<'a> {
             kind: PatternKind::Range {
                 first: Box::new(first),
                 last: Box::new(last),
+                inclusive,
             },
             span,
         }
@@ -5815,13 +6036,12 @@ impl<'a> Parser<'a> {
     fn pattern_atom(&mut self) -> Pattern {
         let start = self.start();
         let negative = self.eat(K::Minus);
-        let integer_kind = character_kind(self.kind()).or_else(|| {
-            if self.at(K::SuffixedInt) {
-                lexer::integer_suffix(self.text(0)).map(|(_, kind)| kind)
-            } else {
-                None
-            }
-        });
+        let suffixed_int_kind = if self.at(K::SuffixedInt) {
+            lexer::integer_suffix(self.text(0)).map(|(_, kind)| kind)
+        } else {
+            None
+        };
+        let integer_kind = character_kind(self.kind()).or(suffixed_int_kind);
         let float_kind = if self.at(K::SuffixedFloat) {
             lexer::float_suffix(self.text(0)).map(|(_, kind)| kind)
         } else {
@@ -5852,12 +6072,14 @@ impl<'a> Parser<'a> {
             self.pattern_phrase();
             PatternKind::Wild
         } else if let Some(l) = self.literal() {
-            PatternKind::Literal(if negative {
+            let mut reported_wide_overflow = false;
+            let lit = if negative {
                 match l {
                     Literal::Int(n) => Literal::Int(-n),
                     Literal::WideInt(n) if n == WIDE_NEG_MIN => Literal::Int(i128::MIN),
                     Literal::WideInt(n) => {
-                        self.error("integer literal exceeds i128 range when negated");
+                        self.error(NEGATED_I128_OVERFLOW_MESSAGE);
+                        reported_wide_overflow = true;
                         Literal::WideInt(n)
                     }
                     Literal::Float(n) => Literal::Float(-n),
@@ -5868,7 +6090,17 @@ impl<'a> Parser<'a> {
                 }
             } else {
                 l
-            })
+            };
+            if !reported_wide_overflow
+                && let Some(kind) = suffixed_int_kind
+                && !suffixed_int_fits(kind, &lit)
+            {
+                self.error(format!(
+                    "integer literal outside the range of {}",
+                    kind.name()
+                ));
+            }
+            PatternKind::Literal(lit)
         } else {
             if negative {
                 self.error("only numeric patterns can be negative");
@@ -6815,16 +7047,24 @@ fn splat(value: Expr, n: usize, span: Span) -> ExprKind {
     }
 }
 
-/// Turns every use `NAME` of a constant this module declares into a call of
-/// its function [`CONST_PREFIX`]`NAME`, and every match pattern `NAME` of a
-/// literal constant into its literal, before a package loader renames the
-/// module's items. Returns whether the module declares a constant.
+/// Folds scalar constant initializers, rewrites untyped value-enum member reads
+/// to literals, and rewrites match patterns naming literal constants into those
+/// literals. Typed constant reads remain direct `ExprKind::Name` references.
+/// Returns whether the module declares a constant.
 pub fn lower_const_uses(module: &mut Module) -> bool {
     let known = local_constant_values(&module.items);
     let consts = module
         .items
         .iter()
         .filter_map(|i| match i {
+            Item::Constant(c) => Some((
+                c.name.clone(),
+                ConstUse {
+                    function: String::new(),
+                    literal: known.get(&c.name).cloned(),
+                    untyped: c.ty == Type::Infer,
+                },
+            )),
             Item::Function(f) if f.name.starts_with(CONST_PREFIX) => Some((
                 f.name[CONST_PREFIX.len()..].to_owned(),
                 ConstUse {
@@ -6840,17 +7080,34 @@ pub fn lower_const_uses(module: &mut Module) -> bool {
         return false;
     }
     for item in &mut module.items {
-        if let Item::Function(f) = item
-            && let Some(literal) = known.get(&f.name)
-        {
-            fold_constant_body(f, literal);
+        match item {
+            Item::Constant(c) => {
+                if let Some(literal) = known.get(&c.name) {
+                    fold_constant_value(c, literal);
+                }
+            }
+            Item::Function(f) => {
+                if let Some(literal) = known.get(&f.name) {
+                    fold_constant_body(f, literal);
+                }
+            }
+            _ => {}
         }
     }
     lower_const_names(module, &consts);
     true
 }
 
-/// Use the checked scalar result as the initializer's tail expression.
+/// Use the checked scalar result as the constant's initializer expression.
+pub fn fold_constant_value(c: &mut crate::ast::ConstantDecl, literal: &Literal) {
+    let signed =
+        vesper_core::numeric::IntegerKind::from_type(&c.ty).is_some_and(|kind| kind.signed());
+    if computed_constant(&c.value, signed) && !has_constant_bindings(&c.value) {
+        c.value.kind = ExprKind::Literal(literal.clone());
+    }
+}
+
+/// Use the checked scalar result as the initializer's tail expression (legacy adapter format).
 pub fn fold_constant_body(f: &mut Function, literal: &Literal) {
     let Some(body) = &mut f.body else { return };
     let ExprKind::Block {
@@ -6898,7 +7155,8 @@ fn computed_constant(expr: &Expr, signed: bool) -> bool {
     }
 }
 
-/// One constant as [`lower_const_names`] rewrites its uses: its function,
+/// One constant as [`lower_const_names`] rewrites its uses: its optional
+/// legacy adapter function name (empty for direct `Item::Constant`),
 /// its literal value (if any) and whether it is an untyped value enum
 /// member (result type `_`), whose uses are the literal itself.
 #[derive(Debug, Clone)]
@@ -6908,12 +7166,11 @@ pub struct ConstUse {
     pub untyped: bool,
 }
 
-/// Rewrites the uses of the constants `consts` (source name -> the
-/// constant's function and its literal value, if any) in every function of
-/// `module`: a name becomes a call of the function, and a field-less
-/// constructor pattern of a literal constant (in any pattern position)
-/// becomes that literal. The
-/// package loader runs it for imported constants.
+/// Rewrites the uses of the constants `consts` across every item of `module`:
+/// an untyped value enum member becomes its literal, a legacy adapter constant
+/// (non-empty `function`) becomes a call, and a field-less constructor pattern
+/// of a literal constant becomes that literal. Direct `Item::Constant` reads
+/// stay `ExprKind::Name`.
 pub fn lower_const_names(
     module: &mut Module,
     consts: &std::collections::BTreeMap<String, ConstUse>,
@@ -6930,9 +7187,9 @@ pub fn lower_const_names(
             e.kind = ExprKind::Literal(l.clone());
         } else if let ExprKind::Name(n) = &e.kind
             && let Some(ConstUse { function, .. }) = consts.get(n)
+            && !function.is_empty()
         {
-            // The callee has an empty span of its own: a callee whose span
-            // has a type is a function value, and the call's span has one.
+            // Legacy adapter path: rewrite to a parameterless call.
             e.kind = ExprKind::Call {
                 callee: Box::new(Expr {
                     kind: ExprKind::Name(function.clone()),
@@ -6950,6 +7207,7 @@ pub fn lower_const_names(
     for item in &mut module.items {
         match item {
             Item::Function(f) => function_exprs(f, &mut rewrite),
+            Item::Constant(c) => walk_exprs(&mut c.value, &mut rewrite),
             Item::Impl { methods, .. } => {
                 for f in methods {
                     function_exprs(f, &mut rewrite);
@@ -7021,7 +7279,7 @@ fn const_patterns(p: &mut Pattern, consts: &std::collections::BTreeMap<String, C
                 const_patterns(p, consts);
             }
         }
-        PatternKind::Range { first, last } => {
+        PatternKind::Range { first, last, .. } => {
             const_patterns(first, consts);
             const_patterns(last, consts);
         }
