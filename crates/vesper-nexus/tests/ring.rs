@@ -147,6 +147,29 @@ mod interpreted {
                 (i32.load offset=4 (local.get 0)))
             (func (export "filter") (param i32) (result i32)
                 (call $size (local.get 0))))"#;
+        // Cover the byte debit cliff, overlapping copies, passive data and
+        // bounds checks both on a cold call and after translation is paid.
+        #[cfg(feature = "ring-host")]
+        const BULK: &[&str] = &[
+            r#"(module (import "nexus" "ring" (memory 1))
+                (func (export "filter") (param $g i32) (result i32)
+                    (memory.fill (i32.load (local.get $g)) (i32.const 77) (i32.const 63))
+                    (memory.fill (i32.load (local.get $g)) (i32.const 88) (i32.const 128))
+                    (memory.copy (i32.load (local.get $g)) (i32.const 0) (i32.const 64))
+                    (i32.load offset=4 (local.get $g))))"#,
+            r#"(module (import "nexus" "ring" (memory 1))
+                (data $p "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                (func (export "filter") (param $g i32) (result i32)
+                    (memory.init $p (i32.load (local.get $g)) (i32.const 0) (i32.const 64))
+                    (data.drop $p)
+                    (i32.load offset=4 (local.get $g))))"#,
+            r#"(module (import "nexus" "ring" (memory 1))
+                (func (export "filter") (param $g i32) (result i32)
+                    (memory.copy (i32.load (local.get $g)) (i32.const 65535) (i32.const 128))
+                    (i32.load offset=4 (local.get $g))))"#,
+        ];
+        #[cfg(not(feature = "ring-host"))]
+        const BULK: &[&str] = &[];
         for text in [
             ENTRY,
             NESTED,
@@ -154,9 +177,12 @@ mod interpreted {
             FILTER_EVEN_DOUBLE_WAT,
             FILTER_THRESHOLD_WAT,
             INCREMENT_WAT,
-        ] {
+        ]
+        .into_iter()
+        .chain(BULK.iter().copied())
+        {
             let binary = wat::parse_str(text).unwrap();
-            let source = if text == NESTED {
+            let source = if text == NESTED || BULK.contains(&text) {
                 binary.as_slice()
             } else {
                 text.as_bytes()
@@ -213,6 +239,9 @@ mod interpreted {
                             Err(FilterError::OutOfFuel) => {
                                 assert_eq!(run.status, OUT_OF_FUEL, "budget {budget}: {text}")
                             }
+                            Err(FilterError::GuestTrapped(_)) if BULK.contains(&text) => {
+                                assert_eq!(run.status, BOUNDS, "budget {budget}: {text}")
+                            }
                             Err(ref error) => panic!("{error:?}"),
                         }
                     }
@@ -231,12 +260,12 @@ mod interpreted {
 
     #[test]
     fn unavailable_wasmi_debits_leave_registration_and_image_untouched() {
-        const BULK: &str = r#"(module (import "nexus" "ring" (memory 1))
+        const GROW: &str = r#"(module (import "nexus" "ring" (memory 1))
             (func $s (i32.store8 (i32.const 25) (i32.const 88))) (start $s)
             (func (export "filter") (param i32) (result i32)
-                (memory.fill (i32.const 0) (i32.const 1) (i32.const 16))
+                (drop (memory.grow (i32.const 1)))
                 i32.const 0))"#;
-        let binary = wat::parse_str(BULK).unwrap();
+        let binary = wat::parse_str(GROW).unwrap();
         let mut h = wasm_filter_ring(ISSUER, SLOTS, STRIDE, true).unwrap();
         let mut image = vec![0; PAGE_BYTES];
         assert_eq!(
