@@ -1,7 +1,7 @@
 //! `vesper-port-build`: one port's `vesper build --lib`, by the Stage 2
-//! port builder first and the Rust compiler where it declines
-//! (bootstrap switch slice 3, lane E, #2666). tools/bazel/vesper_port.bzl
-//! runs it under `--config=stage2-ports`; build scripts get the same from
+//! port builder first and the `--vesper` compiler where it declines.
+//! tools/bazel/vesper_port.bzl runs it under `--config=stage2-ports`;
+//! build scripts get the same from
 //! [`vesper_port_harness::stage2::BUILDER_ENV`].
 //!
 //! ```text
@@ -15,10 +15,11 @@
 //! has already compiled the component with the same pinned Wasmtime CLI.
 //!
 //! The Bazel Stage 2 build and shipping actions (`--stage2-build`,
-//! `--stage2-build-precompiled`, `--stage2-exe`) are packages/vesper-stage2-driver
-//! now (#7783); CI runs the exe builder with `.aspect/lib/stage2_exe_builder.axl`.
+//! `--stage2-build-precompiled`, `--stage2-exe`) are in
+//! packages/vesper-stage2-driver; CI runs the exe builder with
+//! `.aspect/lib/stage2_exe_builder.axl`.
 //!
-//! Without `--target` the Rust compiler builds the port for the host,
+//! Without `--target` the `--vesper` compiler builds the port for the host,
 //! except during SH7 qualification, which requires the raw builder.
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -120,7 +121,8 @@ fn build_port(a: Args, backend: Backend) -> Result<(), String> {
             outcome => {
                 // A listed library always says so: its object should be
                 // Stage 2's, and a builder that cannot run at all would
-                // otherwise leave every listed port on Rust unnoticed (#6549).
+                // otherwise leave every listed port to the fallback compiler
+                // unnoticed.
                 if stage2::default_objects().contains(&library.as_str()) {
                     eprintln!(
                         "vesper-port-build: warning: {library} is in STAGE2_OBJECTS \
