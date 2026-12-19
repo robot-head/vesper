@@ -200,10 +200,10 @@ index 00000000..9132c692
 +}
 diff --git a/crates/vesper-port-harness/src/bin/vesper-cli-shim.rs b/crates/vesper-port-harness/src/bin/vesper-cli-shim.rs
 new file mode 100644
-index 00000000..71069370
+index 00000000..7797ec0c
 --- /dev/null
 +++ b/crates/vesper-port-harness/src/bin/vesper-cli-shim.rs
-@@ -0,0 +1,759 @@
+@@ -0,0 +1,781 @@
 +//! Command-line recorder (used only at the `rust-compiler-final` tag or a
 +//! checkout of main): a stand-in for the programs a cli test runs. One binary
 +//! plays three parts, chosen by its own file name:
@@ -272,6 +272,12 @@ index 00000000..71069370
 +const KIND_TEXT: u8 = b't';
 +const KIND_BINARY: u8 = b'b';
 +const KIND_ANY: u8 = b'x';
++const TARGET_FLAG: &str = "--target";
++/// The fields of a line of the state file: path, length, hash.
++const STATE_FIELDS: usize = 3;
++/// Where the machine field starts in an ELF header and the CPU type in a Mach-O header.
++const ELF_MACHINE_AT: usize = 18;
++const MACHO_CPU_AT: usize = 4;
 +/// In a row's files, in place of a length: the file no longer exists.
 +const REMOVED_MARK: &[u8] = b"D";
 +const HEAD_BYTES: usize = 4;
@@ -453,7 +459,7 @@ index 00000000..71069370
 +    let step = lines.next()?.parse().ok()?;
 +    let mut files = Vec::new();
 +    for line in lines {
-+        let mut parts = line.rsplitn(3, '\t');
++        let mut parts = line.rsplitn(STATE_FIELDS, '\t');
 +        let hash = parts.next()?.parse().ok()?;
 +        let len = parts.next()?.parse().ok()?;
 +        files.push((parts.next()?.to_string(), len, hash));
@@ -590,7 +596,7 @@ index 00000000..71069370
 +/// The first bytes of a binary file, then the names the program defines or
 +/// uses (sorted, no more than `NEEDLE_COUNT`, spread over the whole set). The
 +/// compiler's version strings are not among them.
-+fn fingerprint(data: &[u8]) -> Vec<u8> {
++fn fingerprint(data: &[u8], pin_machine: bool) -> Vec<u8> {
 +    let mut found = BTreeSet::new();
 +    if !archive_names(data, &mut found) {
 +        match elf_name_sections(data) {
@@ -608,6 +614,17 @@ index 00000000..71069370
 +        HEAD_BYTES
 +    };
 +    let mut out = data[..head.min(data.len())].to_vec();
++    // A build for the host's own target is recorded without its machine: the host may differ.
++    if !pin_machine {
++        let at = if head == ELF_HEAD_BYTES {
++            ELF_MACHINE_AT
++        } else {
++            MACHO_CPU_AT
++        };
++        if head > HEAD_BYTES && out.len() == head {
++            out[at..head].fill(0);
++        }
++    }
 +    for needle in all.iter().step_by(step) {
 +        out.push(0);
 +        out.extend_from_slice(needle);
@@ -860,6 +877,11 @@ index 00000000..71069370
 +                packed.push(0);
 +                packed.extend_from_slice(e.data.as_deref().unwrap_or_default());
 +            }
++            // Only a run that names its target produces a binary for a known machine.
++            let names_target = args.iter().any(|a| {
++                a.to_str()
++                    .is_some_and(|a| a == TARGET_FLAG || a.starts_with(&format!("{TARGET_FLAG}=")))
++            });
 +            let mut outputs = Vec::new();
 +            for e in after.iter().flatten().filter(|e| {
 +                changed(
@@ -895,7 +917,7 @@ index 00000000..71069370
 +                        (KIND_TEXT, norm(data))
 +                    }
 +                } else {
-+                    (KIND_BINARY, fingerprint(data))
++                    (KIND_BINARY, fingerprint(data, names_target))
 +                };
 +                outputs.extend_from_slice(e.rel.as_bytes());
 +                outputs.push(0);

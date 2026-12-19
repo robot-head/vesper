@@ -150,7 +150,8 @@ exec <argv> <files> <stdin> <cwd> c<id>.<step> -> ok n<status> s<stdout> s<stder
   Kind `t` is text and must equal the recording. Kind `b` is a binary (an
   object, an executable, an archive) and must begin with the recorded magic
   (for an ELF file through `e_machine`, for a Mach-O file through its CPU
-  type, so a wrong target fails) and hold each recorded name: the symbols and strings of the file, not
+  type, so a wrong target fails; a build that names no `--target` records the
+  machine as zero and the replay accepts any host's) and hold each recorded name: the symbols and strings of the file, not
   the compiler's version notes. Kind `x` is a file that must exist and whose
   content is not kept (a built program). Interfaces, lock files and manifests
   are text. A row with an `o` token, empty or not, also requires that no other
