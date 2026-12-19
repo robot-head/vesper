@@ -37,14 +37,10 @@ use self::store::{Store, store_close, store_commit, store_load};
 const MIB: u64 = 1048576;
 const NANOS_PER_SECOND: u64 = 1000000000;
 const SIGN_BIT: u64 = 9223372036854775808;
-const MAX_REPOSITORY_ID_BYTES: u64 = 256;
 const JSON_EXTENSION: Str = "json";
 const BYTE_DOT: u8 = 46;
 const BYTE_SEMICOLON: u8 = 59;
 const BYTE_SPACE: u8 = 32;
-const BYTE_DEL: u8 = 127;
-const BYTE_C1_FIRST: u8 = 128;
-const BYTE_C1_LAST: u8 = 159;
 
 // http.ves and fetch.ves results.
 const ACTION_REQUEST_METADATA: u64 = 1;
@@ -78,7 +74,8 @@ const RELATIVE_INVALID: u64 = 1;
 // Where a request's repository files come from.
 pub const SOURCE_LOCAL: u64 = 0;
 pub const SOURCE_NETWORK: u64 = 1;
-pub const SOURCE_MEMORY: u64 = 2;
+// Network semantics over a script of answers: no socket, no file.
+pub const SOURCE_SCRIPT: u64 = 2;
 
 const KIND_METADATA: u64 = 0;
 const KIND_TARGET: u64 = 1;
@@ -173,13 +170,60 @@ pub struct Attempt {
     pub result: Result[Verified, TufError],
 }
 
+// What a network source answers, request by request: each step names the
+// request it expects (kind, name, limit) and the outcome it gives. A request
+// that differs from the next step is an error and is kept in `mismatch`.
+pub struct Script {
+    pub kinds: ChunkSeq[u8],
+    pub names: ChunkSeq[u8],
+    pub name_ends: ChunkSeq[u64],
+    pub limits: ChunkSeq[u64],
+    pub outcomes: ChunkSeq[u8],
+    pub bodies: ChunkSeq[u8],
+    pub body_ends: ChunkSeq[u64],
+    pub next: u64,
+    pub mismatch: ChunkSeq[u8],
+}
+
+pub const OUTCOME_BODY: u8 = 0;
+pub const OUTCOME_MISSING: u8 = 1;
+pub const OUTCOME_ERROR: u8 = 2;
+pub const SCRIPT_METADATA: u8 = 0;
+pub const SCRIPT_TARGET: u8 = 1;
+
+pub fn new_script() -> Script {
+    Script {
+        kinds: ChunkSeq::new[u8](),
+        names: ChunkSeq::new[u8](),
+        name_ends: ChunkSeq::new[u64](),
+        limits: ChunkSeq::new[u64](),
+        outcomes: ChunkSeq::new[u8](),
+        bodies: ChunkSeq::new[u8](),
+        body_ends: ChunkSeq::new[u64](),
+        next: 0,
+        mismatch: ChunkSeq::new[u8](),
+    }
+}
+
+// Append a step; `body` is the file for an `OUTCOME_BODY`, the message of an
+// `OUTCOME_ERROR` and unused for `OUTCOME_MISSING`.
+pub fn script_step(inout script: Script, kind: u8, in name: Slice[u8], limit: u64, outcome: u8, in body: Slice[u8]) {
+    script.kinds.push(kind);
+    script.names.extend(in name);
+    script.name_ends.push(script.names.len());
+    script.limits.push(limit);
+    script.outcomes.push(outcome);
+    script.bodies.extend(in body);
+    script.body_ends.push(script.bodies.len());
+}
+
 // The files of a repository and the means to read them.
 pub struct Source {
     pub mode: u64,
     pub metadata_dir: ChunkSeq[u8],
     pub targets_dir: ChunkSeq[u8],
     pub metadata: Tree,
-    pub targets: Tree,
+    pub script: Script,
     pub metadata_base: BaseUrl,
     pub targets_base: BaseUrl,
     pub connect_ms: u64,
@@ -202,7 +246,7 @@ pub fn source_local(in metadata_dir: Slice[u8], in targets_dir: Slice[u8]) -> So
         metadata_dir: metadata,
         targets_dir: targets,
         metadata: new_tree(),
-        targets: new_tree(),
+        script: new_script(),
         metadata_base: empty_base(),
         targets_base: empty_base(),
         connect_ms: 0,
@@ -211,13 +255,13 @@ pub fn source_local(in metadata_dir: Slice[u8], in targets_dir: Slice[u8]) -> So
     }
 }
 
-pub fn source_memory(sink metadata: Tree, sink targets: Tree) -> Source {
+pub fn source_script(sink script: Script) -> Source {
     Source {
-        mode: SOURCE_MEMORY,
+        mode: SOURCE_SCRIPT,
         metadata_dir: ChunkSeq::new[u8](),
         targets_dir: ChunkSeq::new[u8](),
-        metadata,
-        targets,
+        metadata: new_tree(),
+        script,
         metadata_base: empty_base(),
         targets_base: empty_base(),
         connect_ms: 0,
@@ -232,7 +276,7 @@ pub fn source_network(sink metadata_base: BaseUrl, sink targets_base: BaseUrl, c
         metadata_dir: ChunkSeq::new[u8](),
         targets_dir: ChunkSeq::new[u8](),
         metadata: new_tree(),
-        targets: new_tree(),
+        script: new_script(),
         metadata_base,
         targets_base,
         connect_ms,
@@ -319,27 +363,6 @@ fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
         }
     }
     true
-}
-
-// A UTF-8 text with no control character (U+0000..U+001F, U+007F..U+009F).
-fn has_control(in text: Slice[u8]) -> bool {
-    let n = text.len();
-    let mut i: u64 = 0;
-    while i < n {
-        let b = byte_at(in text, i);
-        if b < BYTE_SPACE || b == BYTE_DEL {
-            return true;
-        }
-        // U+0080..U+009F are the two-byte sequences C2 80..C2 9F.
-        if b == 194 {
-            let next = byte_at(in text, i +% 1);
-            if next >= BYTE_C1_FIRST && next <= BYTE_C1_LAST {
-                return true;
-            }
-        }
-        i = i +% 1;
-    }
-    false
 }
 
 fn message_of(in lead: Str, in detail: Slice[u8], in tail: Str) -> TufError {
@@ -540,18 +563,56 @@ fn note_request(inout source: Source, in name: Slice[u8]) {
     source.requested.push(10);
 }
 
+// The next step of a script, as a request answer.
+fn script_answer(inout script: Script, kind: u64, in name: Slice[u8], limit: u64)
+    -> Result[Option[ChunkSeq[u8]], TufError] {
+    let at = script.next;
+    if at >= script.kinds.len() {
+        return script_mismatch(inout script, in "request past the end of the script");
+    }
+    script.next = at +% 1;
+    let name_start = if at == 0 { 0 } else { script.name_ends.try_get(at -% 1).unwrap_or(0) };
+    let name_end = script.name_ends.try_get(at).unwrap_or(0);
+    let body_start = if at == 0 { 0 } else { script.body_ends.try_get(at -% 1).unwrap_or(0) };
+    let body_end = script.body_ends.try_get(at).unwrap_or(0);
+    let want_kind = widen_u64(script.kinds.try_get(at).unwrap_or(0));
+    if want_kind != kind
+        || !same_bytes(in script.names[name_start..name_end], in name)
+        || script.limits.try_get(at).unwrap_or(0) != limit {
+        return script_mismatch(inout script, in "request differs from the script");
+    }
+    let outcome = script.outcomes.try_get(at).unwrap_or(0);
+    let body = span(in script.bodies.as_slice(), body_start, body_end);
+    if outcome == OUTCOME_BODY {
+        return Result::Ok(Option::Some(body));
+    }
+    if outcome == OUTCOME_MISSING {
+        return Result::Ok(Option::None);
+    }
+    Result::Err(error_bytes(in body.as_slice()))
+}
+
+fn script_mismatch(inout script: Script, in what: Str) -> Result[Option[ChunkSeq[u8]], TufError] {
+    if script.mismatch.len() == 0 {
+        script.mismatch.extend(in what.as_bytes());
+    }
+    fail(in "script mismatch")
+}
+
 // `Some(bytes)` for a file that exists, `None` for one that does not.
 fn fetch(inout source: Source, kind: u64, in name: Slice[u8], limit: u64)
     -> Result[Option[ChunkSeq[u8]], TufError] eff [Ffi[StdFs], Ffi[TufSys]] {
+    if source.mode == SOURCE_SCRIPT {
+        return script_answer(inout source.script, kind, in name, limit);
+    }
     let text = string_of(in name)?;
     let _ = check_relative(in text.as_str())?;
     note_request(inout source, in name);
     if source.mode == SOURCE_NETWORK {
-        let base_ok = if kind == KIND_METADATA { true } else { false };
         let mut host = ChunkSeq::new[u8]();
         let mut port: u64 = 0;
         let mut base_path = ChunkSeq::new[u8]();
-        if base_ok {
+        if kind == KIND_METADATA {
             host.extend(in source.metadata_base.host.as_slice());
             port = source.metadata_base.port;
             base_path.extend(in source.metadata_base.path.as_slice());
@@ -569,17 +630,6 @@ fn fetch(inout source: Source, kind: u64, in name: Slice[u8], limit: u64)
     }
     if kind == KIND_METADATA {
         return Result::Ok(tree_find(in source.metadata, in name));
-    }
-    if source.mode == SOURCE_MEMORY {
-        return match tree_find(in source.targets, in name) {
-            Option::Some(bytes) => {
-                if bytes.len() > limit {
-                    return fail(in "TUF staging exceeds limits");
-                }
-                Result::Ok(Option::Some(bytes))
-            },
-            Option::None => Result::Ok(Option::None),
-        };
     }
     let path = join(in source.targets_dir.as_slice(), in name);
     read_target(in path.as_slice(), limit)
@@ -830,7 +880,8 @@ fn run_update(
     inout progress: Progress,
 ) -> Result[Verified, TufError] eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto]] {
     let limits = request.limits;
-    let local = source.mode != SOURCE_NETWORK;
+    let _ = check_limits(in limits)?;
+    let local = source.mode == SOURCE_LOCAL;
     let durable = gate.active;
     let repository_text = string_of(in request.repository_id.as_slice())?;
     let repository = repository_text.as_str();
@@ -884,9 +935,7 @@ fn run_update(
             let _ = sink_commit(inout gate, in initial_wire.as_slice())?;
         }
         keep(inout progress, in initial_wire.as_slice());
-        if source.mode == SOURCE_LOCAL {
-            let _ = snapshot_local(inout source, in limits)?;
-        }
+        let _ = snapshot_local(inout source, in limits)?;
         let columns = ck_decode(in initial_wire.as_slice(), limits.checkpoint_bytes)?;
         let _ = preflight_local(in source, in wire.as_slice(), in columns, in limits)?;
     }
@@ -1165,33 +1214,21 @@ fn reset_progress(inout progress: Progress, in request: Request) {
 
 // ------------------------------------------------------------- entry points
 
-fn identity_error(in request: Request) -> Option[TufError] {
-    let id = request.repository_id.as_slice();
-    if id.len() == 0 || id.len() > MAX_REPOSITORY_ID_BYTES || has_control(in id) {
-        return Option::Some(error_of(in "invalid repository identity"));
-    }
-    match text_of(in id) {
-        Option::Some(text) => {},
-        Option::None => return Option::Some(error_of(in "invalid repository identity")),
-    }
-    Option::None
-}
-
-// The checks every call makes before any file is read.
-fn check_request(in request: Request) -> Result[bool, TufError] {
-    match identity_error(in request) {
-        Option::Some(error) => return Result::Err(error),
-        Option::None => {},
-    }
+// The checks a call makes before any file is read: a local call needs a
+// supported target name and a bootstrap root within the metadata bound; a
+// network call needs a relative path. Identity and limits are the planner's.
+fn check_request(in request: Request, local: bool) -> Result[bool, TufError] {
     let target = string_of(in request.target_name.as_slice())?;
-    if !tuf_valid_name(in target.as_str()) {
-        return fail(in "target name must be a supported ASCII relative path (letters, digits, /._~+@-)");
+    if local {
+        if !tuf_valid_name(in target.as_str()) {
+            return fail(in "target name must be a supported ASCII relative path (letters, digits, /._~+@-)");
+        }
+        if request.bootstrap_root.len() > request.limits.metadata_file_bytes {
+            return fail(in "bootstrap root exceeds limit");
+        }
+        return Result::Ok(true);
     }
-    let _ = check_limits(in request.limits)?;
-    if request.bootstrap_root.len() > request.limits.metadata_file_bytes {
-        return fail(in "bootstrap root exceeds limit");
-    }
-    Result::Ok(true)
+    check_relative(in target.as_str())
 }
 
 fn attempt_of(sink progress: Progress, sink result: Result[Verified, TufError]) -> Attempt {
@@ -1224,10 +1261,10 @@ pub fn verify(in request: Request, inout source: Source) -> Attempt eff [Ffi[Std
 fn run_attempt(in request: Request, inout source: Source, inout gate: Sink)
     -> Attempt eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto]] {
     let mut progress = empty_progress();
-    if source.mode == SOURCE_NETWORK && request.has_previous {
+    if source.mode != SOURCE_LOCAL && request.has_previous {
         keep(inout progress, in request.previous.as_slice());
     }
-    let checked = check_request(in request);
+    let checked = check_request(in request, source.mode == SOURCE_LOCAL);
     let result = match checked {
         Result::Ok(ok) => run_update(in request, inout source, inout gate, inout progress),
         Result::Err(error) => Result::Err(error),
@@ -1257,7 +1294,7 @@ pub fn update(in request: Request, inout source: Source, sink store: Store)
         has_previous: false,
         limits: request.limits,
     };
-    if source.mode == SOURCE_NETWORK && request.has_previous {
+    if source.mode != SOURCE_LOCAL && request.has_previous {
         store_close(inout held);
         return fail(in "durable network update requires store-owned progress");
     }
@@ -1275,7 +1312,7 @@ pub fn update(in request: Request, inout source: Source, sink store: Store)
     };
     let mut gate = sink_open(sink held, request.limits, sink remembered);
     let attempt = run_attempt(in asked, inout source, inout gate);
-    let outcome = finish_attempt(sink attempt, inout gate, source.mode == SOURCE_NETWORK);
+    let outcome = finish_attempt(sink attempt, inout gate, source.mode != SOURCE_LOCAL);
     store_close(inout gate.store);
     outcome
 }
