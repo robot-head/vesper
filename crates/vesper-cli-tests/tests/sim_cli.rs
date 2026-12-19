@@ -423,17 +423,18 @@ fn masked(recording: &str) -> String {
     )
 }
 
-#[test]
-fn record_answers_like_the_rust_session() {
+/// Records every case of `golden` against `program` and compares what the
+/// command printed and wrote with the Rust session's; returns the case count.
+fn record_golden(program_name: &str, program: &str, golden: &str) -> usize {
     let f = Fixture::new();
-    f.write("pipeline.ves", PIPELINE_PROGRAM);
+    f.write(program_name, program);
     let mut cases = 0;
-    for line in RECORD_CASES.lines() {
+    for line in golden.lines() {
         let case: serde_json::Value = serde_json::from_str(line).unwrap();
         let input = case["input"].as_str().unwrap();
         f.write("scenario.json", input);
         let _ = fs::remove_file(f.0.join("REC"));
-        let output = f.sim(&["record", "pipeline.ves", "scenario.json", "REC"]);
+        let output = f.sim(&["record", program_name, "scenario.json", "REC"]);
         assert_eq!(
             output.status.code().map(i64::from),
             case["status"].as_i64(),
@@ -457,7 +458,34 @@ fn record_answers_like_the_rust_session() {
         );
         cases += 1;
     }
+    cases
+}
+
+#[test]
+fn record_answers_like_the_rust_session() {
+    let cases = record_golden("pipeline.ves", PIPELINE_PROGRAM, RECORD_CASES);
     assert!(cases >= MIN_RECORD_CASES, "{cases}");
+}
+
+/// The program `record_model.jsonl` and `replay_model.jsonl` run: a key-value
+/// server on a write-ahead log behind a network, with a client and an audit
+/// task a restart spawns.
+const KV_PROGRAM: &str = include_str!("../../../tests/fixtures/sim/session_kv.ves");
+
+/// Version 2 scenarios (the key-value scenario with random mutations: servers,
+/// arguments, network delays and bounds, log bounds, crashes with in-flight
+/// choices, restarts, partitions, failures, budgets) and what the Rust
+/// `vesper-sim record` printed and wrote for each: the lost tasks, the
+/// durable logs and the model trace included.
+const RECORD_MODEL_CASES: &str = include_str!("../../../tests/fixtures/sim/record_model.jsonl");
+
+/// Fewer cases than this means the golden lost its coverage (it holds 120).
+const MIN_RECORD_MODEL_CASES: usize = 110;
+
+#[test]
+fn model_sessions_record_like_the_rust_session() {
+    let cases = record_golden("kv.ves", KV_PROGRAM, RECORD_MODEL_CASES);
+    assert!(cases >= MIN_RECORD_MODEL_CASES, "{cases}");
 }
 
 /// Recordings written by the Rust `vesper-sim` for the pipeline scenario
@@ -535,15 +563,16 @@ fn fractional_identity_value_reports_not_ported() {
     );
 }
 
-#[test]
-fn replay_answers_like_the_rust_session() {
+/// Replays every case of `golden` against `program` and compares the answer
+/// with the Rust session's; returns the case count and how many the port
+/// answered rather than declined.
+fn replay_golden(program_name: &str, program: &str, golden: &str) -> (usize, usize) {
     let f = Fixture::new();
-    f.write("pipeline.ves", PIPELINE_PROGRAM);
+    f.write(program_name, program);
     // The digest of this executable: the one any recording it writes holds.
-    let first: serde_json::Value =
-        serde_json::from_str(REPLAY_CASES.lines().next().unwrap()).unwrap();
+    let first: serde_json::Value = serde_json::from_str(golden.lines().next().unwrap()).unwrap();
     f.write("scenario.json", first["scenario"].as_str().unwrap());
-    let recorded = f.sim(&["record", "pipeline.ves", "scenario.json", "REC"]);
+    let recorded = f.sim(&["record", program_name, "scenario.json", "REC"]);
     assert_eq!(recorded.status.code(), Some(0), "{recorded:?}");
     let digest = fs::read_to_string(f.0.join("REC"))
         .unwrap()
@@ -553,7 +582,7 @@ fn replay_answers_like_the_rust_session() {
         .to_string();
     let mut cases = 0;
     let mut answered = 0;
-    for line in REPLAY_CASES.lines() {
+    for line in golden.lines() {
         let case: serde_json::Value = serde_json::from_str(line).unwrap();
         let scenario = case["scenario"].as_str().unwrap();
         f.write("scenario.json", scenario);
@@ -564,7 +593,7 @@ fn replay_answers_like_the_rust_session() {
                 .unwrap()
                 .replace(EXECUTABLE_PLACEHOLDER, &digest),
         );
-        let output = f.sim(&["replay", "pipeline.ves", "scenario.json", "recording.json"]);
+        let output = f.sim(&["replay", program_name, "scenario.json", "recording.json"]);
         let expected_stderr = case["stderr"]
             .as_str()
             .unwrap()
@@ -594,6 +623,28 @@ fn replay_answers_like_the_rust_session() {
         }
         cases += 1;
     }
+    (cases, answered)
+}
+
+#[test]
+fn replay_answers_like_the_rust_session() {
+    let (cases, answered) = replay_golden("pipeline.ves", PIPELINE_PROGRAM, REPLAY_CASES);
     assert!(cases >= MIN_REPLAY_CASES, "{cases}");
     assert!(answered >= MIN_REPLAY_CASES - 20, "{answered}");
+}
+
+/// Recordings written by the Rust `vesper-sim` for the key-value scenario (and
+/// changed ones), altered in the model trace, the durable logs, the lost
+/// tasks, the trace, the outputs and the identity, with what the Rust
+/// `vesper-sim replay` printed for each.
+const REPLAY_MODEL_CASES: &str = include_str!("../../../tests/fixtures/sim/replay_model.jsonl");
+
+/// Fewer cases than this means the golden lost its coverage (it holds 200).
+const MIN_REPLAY_MODEL_CASES: usize = 180;
+
+#[test]
+fn model_sessions_replay_like_the_rust_session() {
+    let (cases, answered) = replay_golden("kv.ves", KV_PROGRAM, REPLAY_MODEL_CASES);
+    assert!(cases >= MIN_REPLAY_MODEL_CASES, "{cases}");
+    assert!(answered >= MIN_REPLAY_MODEL_CASES - 20, "{answered}");
 }

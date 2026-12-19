@@ -9,7 +9,7 @@ impl Abi for crate::port::ArriveOutcome {
     const WORDS: usize = 2;
     fn put(&self, out: &mut [u64]) {
         match self {
-            crate::port::ArriveOutcome::Unknown => {
+            crate::port::ArriveOutcome::UnknownMessage => {
                 out[0] = 0;
             }
             crate::port::ArriveOutcome::Delivered(f0) => {
@@ -27,7 +27,7 @@ impl Abi for crate::port::ArriveOutcome {
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => crate::port::ArriveOutcome::Unknown,
+            0 => crate::port::ArriveOutcome::UnknownMessage,
             1 => crate::port::ArriveOutcome::Delivered(Abi::get(&words[1..])),
             2 => crate::port::ArriveOutcome::Queued,
             3 => crate::port::ArriveOutcome::Dropped(Abi::get(&words[1..])),
@@ -62,7 +62,7 @@ impl Abi for crate::port::SendOutcome {
     const WORDS: usize = 4;
     fn put(&self, out: &mut [u64]) {
         match self {
-            crate::port::SendOutcome::TooLarge(f0) => {
+            crate::port::SendOutcome::PayloadTooLarge(f0) => {
                 out[0] = 0;
                 Abi::put(f0, &mut out[1..]);
             }
@@ -87,7 +87,7 @@ impl Abi for crate::port::SendOutcome {
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => crate::port::SendOutcome::TooLarge(Abi::get(&words[1..])),
+            0 => crate::port::SendOutcome::PayloadTooLarge(Abi::get(&words[1..])),
             1 => crate::port::SendOutcome::InFlightFull,
             2 => crate::port::SendOutcome::InboxFull,
             3 => crate::port::SendOutcome::InFlight(Abi::get(&words[1..]), Abi::get(&words[2..])),
@@ -903,6 +903,7 @@ unsafe extern "C" {
     fn vesper_sim_wal_recovery_valid_bytes(r: *mut u64) -> i64;
     fn vesper_sim_wal_scan(result: *mut u64, bytes: *mut u64) -> i64;
     fn vesper_sim_wal_state_append(result: *mut u64, w: *mut u64, payload: *mut u64) -> i64;
+    fn vesper_sim_wal_state_append_bytes(result: *mut u64, w: *mut u64, bytes: *mut u64) -> i64;
     fn vesper_sim_wal_state_begin_flush(result: *mut u64, w: *mut u64, request: i64) -> i64;
     fn vesper_sim_wal_state_check_append(result: *mut u64, w: *mut u64, len: i64) -> i64;
     fn vesper_sim_wal_state_check_flush(result: *mut u64, w: *mut u64) -> i64;
@@ -1828,6 +1829,16 @@ pub fn wal_state_append(w: &mut WalState, payload: &str) -> crate::port::WalResu
     <crate::port::WalResult as Abi>::get(&result[0..])
 }
 
+/// Calls `wal_state_append_bytes` of the Vesper library `sim` (`vesper_sim_wal_state_append_bytes`).
+pub fn wal_state_append_bytes(w: &mut WalState, bytes: &[u8]) -> crate::port::WalResult {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_sim_wal_state_append_bytes` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_sim_wal_state_append_bytes(result.as_mut_ptr(), w.words.as_mut_ptr(), view_bytes) });
+    <crate::port::WalResult as Abi>::get(&result[0..])
+}
+
 /// Calls `wal_state_begin_flush` of the Vesper library `sim` (`vesper_sim_wal_state_begin_flush`).
 pub fn wal_state_begin_flush(w: &mut WalState, request: u64) -> crate::port::WalResult {
     let mut result = [0u64; 3];
@@ -2268,6 +2279,11 @@ impl WalState {
     /// `wal_state_append` (`vesper_sim_wal_state_append`).
     pub fn append(&mut self, payload: &str) -> crate::port::WalResult {
         wal_state_append(self, payload)
+    }
+
+    /// `wal_state_append_bytes` (`vesper_sim_wal_state_append_bytes`).
+    pub fn append_bytes(&mut self, bytes: &[u8]) -> crate::port::WalResult {
+        wal_state_append_bytes(self, bytes)
     }
 
     /// `wal_state_begin_flush` (`vesper_sim_wal_state_begin_flush`).

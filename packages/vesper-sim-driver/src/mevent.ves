@@ -1,0 +1,651 @@
+// The model events, lost tasks and durable logs of a recording as a replay
+// reads them (crates/vesper-sim-session `ModelEvent`, `LostTask`,
+// `DurableLog`): each is checked against its declaration, strictly (every
+// member present once, none unknown, each of its type), and written back as
+// the compact text the session writes for the same value, so that a replay
+// compares texts. Also the `Debug` text of an event, from that compact text.
+use @vesper-std/toml::debug::put_debug_str;
+use @vesper/json-doc::json::{
+    ARRAY,
+    BOOL,
+    Doc,
+    NONE,
+    NULL,
+    NUMBER,
+    OBJECT,
+    STRING,
+    entries,
+    entry_key,
+    entry_value,
+    failed,
+    is_true,
+    item,
+    items,
+    kind,
+    parse,
+    put_str_of,
+    put_string,
+    put_u64,
+    root,
+    str_is,
+    u64_value,
+};
+use @vesper/tool-kit::same;
+
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const OPEN_BRACE: u8 = 123;
+const CLOSE_BRACE: u8 = 125;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const SPACE: u8 = 32;
+const UNDERSCORE: u8 = 95;
+const CLOSE_PAREN: u8 = 41;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+const CASE_GAP: u8 = 32;
+
+const U32_MAX: u64 = 4294967295;
+const U64_MAX: u64 = 18446744073709551615;
+
+// The kinds of a member in a declaration: a string, a number, a number that
+// fits a `u32`, a bool, an optional number, a list of strings, a list of
+// numbers, a `CrashChoice`, a `CrashApplied`, an optional `TailDamage`, a
+// `LostState`, and the unit enums `FailOp`, `DropReason` and `StaleSource`.
+const KIND_STRING: u8 = 115;
+const KIND_NUMBER: u8 = 110;
+const KIND_EPOCH: u8 = 101;
+const KIND_BOOL: u8 = 98;
+const KIND_OPTION: u8 = 79;
+const KIND_STRINGS: u8 = 108;
+const KIND_NUMBERS: u8 = 76;
+const KIND_CHOICE: u8 = 99;
+const KIND_APPLIED: u8 = 97;
+const KIND_DAMAGE: u8 = 100;
+const KIND_LOST_STATE: u8 = 120;
+const KIND_FAIL_OP: u8 = 111;
+const KIND_DROP_REASON: u8 = 114;
+const KIND_STALE_SOURCE: u8 = 117;
+
+// A struct's members, `name:kind` by declaration order.
+const CHOICE_FIELDS: Str = "persisted_records:n torn_bytes:n";
+const APPLIED_FIELDS: Str = "volatile_lost:n in_flight_records:n persisted_records:n torn_bytes:n";
+const PARKED_FIELDS: Str = "effect:s operation:s request:O";
+const OUT_OF_ORDER_FIELDS: Str = "expected:n found:n";
+// A `LostTask`.
+pub const LOST_FIELDS: Str = "task:s process:s epoch:e at_ns:n state:x";
+
+// The unit variants of each enum, by their serde (snake_case) names.
+const DAMAGE_UNITS: Str = "torn_header torn_payload bad_check bad_payload";
+const FAIL_OPS: Str = "append flush send";
+const DROP_REASONS: Str = "partitioned destination_down";
+const STALE_SOURCES: Str = "flush_completion recv_timeout host_completion";
+const STATE_UNITS: Str = "not_started ready";
+const NAME_OUT_OF_ORDER: Str = "out_of_order";
+const NAME_PARKED: Str = "parked";
+
+// The events: the variant's name, then its members by declaration order.
+const EVENT_0: Str = "crash process:s epoch:e at_ns:n";
+const EVENT_1: Str = "task_lost task:s epoch:e at_ns:n state:x";
+const EVENT_2: Str = "wait_released task:s request:n at_ns:n";
+const EVENT_3: Str = "inbox_discarded network:s endpoint:n messages:L at_ns:n";
+const EVENT_4: Str = "wal_crash log:s at_ns:n choice:c applied:a durable_bytes:n durable_sha256:s";
+const EVENT_5: Str = "restart process:s epoch:e at_ns:n tasks:l";
+const EVENT_6: Str = "wal_recovered log:s task:s epoch:e at_ns:n records:n valid_bytes:n discarded_bytes:n damage:d";
+const EVENT_7: Str = "wal_appended log:s task:s lsn:n bytes:n at_ns:n";
+const EVENT_8: Str = "wal_flush_submitted log:s task:s request:n lsns:L complete_at_ns:n at_ns:n";
+const EVENT_9: Str = "wal_flushed log:s request:n durable_lsn:n durable_bytes:n durable_sha256:s at_ns:n";
+const EVENT_10: Str = "wal_flush_failed log:s request:n code:e at_ns:n";
+const EVENT_11: Str = "wal_read log:s task:s index:n lsn:O at_ns:n";
+const EVENT_12: Str = "injected_failure target:s operation:o occurrence:n code:e task:s at_ns:n";
+const EVENT_13: Str = "net_sent network:s task:s message:n from:n to:n bytes:n deliver_at_ns:n at_ns:n";
+const EVENT_14: Str = "net_unreachable network:s task:s to:n at_ns:n";
+const EVENT_15: Str = "net_dropped network:s message:n reason:r at_ns:n";
+const EVENT_16: Str = "net_delivered network:s message:n request:n at_ns:n";
+const EVENT_17: Str = "net_queued network:s message:n at_ns:n";
+const EVENT_18: Str = "net_taken network:s task:s message:n at_ns:n";
+const EVENT_19: Str = "recv_waiting network:s task:s request:n timeout_at_ns:n at_ns:n";
+const EVENT_20: Str = "recv_timed_out network:s request:n at_ns:n";
+const EVENT_21: Str = "partitioned network:s a:n b:n changed:b at_ns:n";
+const EVENT_22: Str = "healed network:s a:n b:n changed:b at_ns:n";
+const EVENT_23: Str = "stale_rejected source:u request:n epoch:e at_ns:n";
+const EVENT_COUNT: u64 = 24;
+
+fn put_text(inout text: ChunkSeq[u8], in words: Str) {
+    text.extend(in words.as_bytes());
+}
+
+// ---- The declarations.
+
+// The number of members in `spec`.
+fn spec_count(in spec: Slice[u8]) -> u64 {
+    if spec.is_empty() {
+        return 0;
+    }
+    let mut count: u64 = 1;
+    for i in 0..spec.len() {
+        if spec.try_get(i).unwrap_or(0) == SPACE {
+            count = count +% 1;
+        }
+    }
+    count
+}
+
+// Where member `k` of `spec` starts (its name) and where its name ends.
+fn spec_name_from(in spec: Slice[u8], k: u64) -> u64 {
+    let mut seen: u64 = 0;
+    if k == 0 {
+        return 0;
+    }
+    for i in 0..spec.len() {
+        if spec.try_get(i).unwrap_or(0) == SPACE {
+            seen = seen +% 1;
+            if seen == k {
+                return i +% 1;
+            }
+        }
+    }
+    spec.len()
+}
+
+fn spec_name_to(in spec: Slice[u8], k: u64) -> u64 {
+    let mut at = spec_name_from(in spec, k);
+    for _ in 0..spec.len() {
+        if at >= spec.len() || spec.try_get(at).unwrap_or(0) == COLON {
+            return at;
+        }
+        at = at +% 1;
+    }
+    at
+}
+
+fn spec_kind(in spec: Slice[u8], k: u64) -> u8 {
+    spec.try_get(spec_name_to(in spec, k) +% 1).unwrap_or(0)
+}
+
+// The `i`th line of the events table.
+fn event_line(i: u64) -> Str {
+    if i == 1 {
+        return EVENT_1;
+    }
+    if i == 2 {
+        return EVENT_2;
+    }
+    if i == 3 {
+        return EVENT_3;
+    }
+    if i == 4 {
+        return EVENT_4;
+    }
+    if i == 5 {
+        return EVENT_5;
+    }
+    if i == 6 {
+        return EVENT_6;
+    }
+    if i == 7 {
+        return EVENT_7;
+    }
+    if i == 8 {
+        return EVENT_8;
+    }
+    if i == 9 {
+        return EVENT_9;
+    }
+    if i == 10 {
+        return EVENT_10;
+    }
+    if i == 11 {
+        return EVENT_11;
+    }
+    if i == 12 {
+        return EVENT_12;
+    }
+    if i == 13 {
+        return EVENT_13;
+    }
+    if i == 14 {
+        return EVENT_14;
+    }
+    if i == 15 {
+        return EVENT_15;
+    }
+    if i == 16 {
+        return EVENT_16;
+    }
+    if i == 17 {
+        return EVENT_17;
+    }
+    if i == 18 {
+        return EVENT_18;
+    }
+    if i == 19 {
+        return EVENT_19;
+    }
+    if i == 20 {
+        return EVENT_20;
+    }
+    if i == 21 {
+        return EVENT_21;
+    }
+    if i == 22 {
+        return EVENT_22;
+    }
+    if i == 23 {
+        return EVENT_23;
+    }
+    EVENT_0
+}
+
+// The declaration of the event `variant` (the text after its name), or false.
+fn event_spec(in variant: Slice[u8], inout spec: ChunkSeq[u8]) -> bool {
+    for i in 0..EVENT_COUNT {
+        let line = event_line(i).as_bytes();
+        let mut name_to: u64 = 0;
+        for k in 0..line.len() {
+            if line.try_get(k).unwrap_or(0) == SPACE {
+                break;
+            }
+            name_to = k +% 1;
+        }
+        if same(in line[0..name_to], in variant) {
+            spec.extend(in line[(name_to +% 1)..line.len()]);
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `name` is one of the space separated `words`.
+fn in_words(in name: Slice[u8], in words: Str) -> bool {
+    let bytes = words.as_bytes();
+    let mut from: u64 = 0;
+    for at in 0..(bytes.len() +% 1) {
+        if at == bytes.len() || bytes.try_get(at).unwrap_or(0) == SPACE {
+            if same(in bytes[from..at], in name) {
+                return true;
+            }
+            from = at +% 1;
+        }
+    }
+    false
+}
+
+// ---- Reading a recorded value as compact text.
+
+fn string_text(in d: Doc, node: u64) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_str_of(inout text, in d, node);
+    text
+}
+
+// The member `name` of the object `node`, once, or NONE.
+fn member_once(in d: Doc, node: u64, in name: Slice[u8]) -> u64 {
+    let mut found = NONE;
+    let mut count: u64 = 0;
+    for i in 0..entries(in d, node) {
+        if str_is(in d, entry_key(in d, node, i), in name) {
+            found = entry_value(in d, node, i);
+            count = count +% 1;
+        }
+    }
+    if count == 1 {
+        return found;
+    }
+    NONE
+}
+
+// An object with exactly the members of `spec`, in declaration order.
+pub fn canon_fields(in d: Doc, node: u64, in spec: Slice[u8], inout text: ChunkSeq[u8]) -> bool {
+    if kind(in d, node) != OBJECT || entries(in d, node) != spec_count(in spec) {
+        return false;
+    }
+    text.push(OPEN_BRACE);
+    for k in 0..spec_count(in spec) {
+        let name = spec[spec_name_from(in spec, k)..spec_name_to(in spec, k)];
+        let value = member_once(in d, node, in name);
+        if value == NONE {
+            return false;
+        }
+        if k > 0 {
+            text.push(COMMA);
+        }
+        put_string(inout text, in name);
+        text.push(COLON);
+        if !canon_value(in d, value, spec_kind(in spec, k), inout text) {
+            return false;
+        }
+    }
+    text.push(CLOSE_BRACE);
+    true
+}
+
+// A number of the document, at most `max`.
+fn put_number(inout text: ChunkSeq[u8], in d: Doc, node: u64, max: u64) -> bool {
+    if kind(in d, node) != NUMBER {
+        return false;
+    }
+    match u64_value(in d, node) {
+        Option::Some(n) => {
+            if n > max {
+                return false;
+            }
+            put_u64(inout text, n);
+            true
+        },
+        Option::None => false,
+    }
+}
+
+// A string of the document that is one of `words`, as a JSON string.
+fn put_unit(inout text: ChunkSeq[u8], in d: Doc, node: u64, in words: Str) -> bool {
+    if kind(in d, node) != STRING {
+        return false;
+    }
+    let name = string_text(in d, node);
+    if !in_words(in name.as_slice(), in words) {
+        return false;
+    }
+    put_string(inout text, in name.as_slice());
+    true
+}
+
+// An object `{"variant": payload}` of one member, `payload` written by
+// `canon_fields` with `spec`.
+fn put_tagged(
+    inout text: ChunkSeq[u8],
+    in d: Doc,
+    node: u64,
+    in variant: Str,
+    in spec: Str,
+) -> bool {
+    if kind(in d, node) != OBJECT
+        || entries(in d, node) != 1
+        || !str_is(in d, entry_key(in d, node, 0), in variant.as_bytes())
+    {
+        return false;
+    }
+    text.push(OPEN_BRACE);
+    put_string(inout text, in variant.as_bytes());
+    text.push(COLON);
+    if !canon_fields(in d, entry_value(in d, node, 0), in spec.as_bytes(), inout text) {
+        return false;
+    }
+    text.push(CLOSE_BRACE);
+    true
+}
+
+fn canon_value(in d: Doc, node: u64, k: u8, inout text: ChunkSeq[u8]) -> bool {
+    if k == KIND_STRING {
+        if kind(in d, node) != STRING {
+            return false;
+        }
+        put_string(inout text, in string_text(in d, node).as_slice());
+        return true;
+    }
+    if k == KIND_NUMBER {
+        return put_number(inout text, in d, node, U64_MAX);
+    }
+    if k == KIND_EPOCH {
+        return put_number(inout text, in d, node, U32_MAX);
+    }
+    if k == KIND_BOOL {
+        if kind(in d, node) != BOOL {
+            return false;
+        }
+        if is_true(in d, node) {
+            put_text(inout text, in "true");
+        } else {
+            put_text(inout text, in "false");
+        }
+        return true;
+    }
+    if k == KIND_OPTION {
+        if kind(in d, node) == NULL {
+            put_text(inout text, in "null");
+            return true;
+        }
+        return put_number(inout text, in d, node, U64_MAX);
+    }
+    if k == KIND_STRINGS || k == KIND_NUMBERS {
+        if kind(in d, node) != ARRAY {
+            return false;
+        }
+        text.push(OPEN_BRACKET);
+        for i in 0..items(in d, node) {
+            if i > 0 {
+                text.push(COMMA);
+            }
+            let element = item(in d, node, i);
+            let kept = if k == KIND_STRINGS {
+                canon_value(in d, element, KIND_STRING, inout text)
+            } else {
+                canon_value(in d, element, KIND_NUMBER, inout text)
+            };
+            if !kept {
+                return false;
+            }
+        }
+        text.push(CLOSE_BRACKET);
+        return true;
+    }
+    if k == KIND_CHOICE {
+        return canon_fields(in d, node, in CHOICE_FIELDS.as_bytes(), inout text);
+    }
+    if k == KIND_APPLIED {
+        return canon_fields(in d, node, in APPLIED_FIELDS.as_bytes(), inout text);
+    }
+    if k == KIND_DAMAGE {
+        if kind(in d, node) == NULL {
+            put_text(inout text, in "null");
+            return true;
+        }
+        if kind(in d, node) == STRING {
+            return put_unit(inout text, in d, node, in DAMAGE_UNITS);
+        }
+        return put_tagged(inout text, in d, node, in NAME_OUT_OF_ORDER, in OUT_OF_ORDER_FIELDS);
+    }
+    if k == KIND_LOST_STATE {
+        if kind(in d, node) == STRING {
+            return put_unit(inout text, in d, node, in STATE_UNITS);
+        }
+        return put_tagged(inout text, in d, node, in NAME_PARKED, in PARKED_FIELDS);
+    }
+    if k == KIND_FAIL_OP {
+        return put_unit(inout text, in d, node, in FAIL_OPS);
+    }
+    if k == KIND_DROP_REASON {
+        return put_unit(inout text, in d, node, in DROP_REASONS);
+    }
+    if k == KIND_STALE_SOURCE {
+        return put_unit(inout text, in d, node, in STALE_SOURCES);
+    }
+    false
+}
+
+// A recorded model event as the compact text the session writes, or false
+// when it is not a declared event.
+pub fn canon_event(in d: Doc, node: u64, inout text: ChunkSeq[u8]) -> bool {
+    if kind(in d, node) != OBJECT || entries(in d, node) != 1 {
+        return false;
+    }
+    let variant = string_text(in d, entry_key(in d, node, 0));
+    let mut spec: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !event_spec(in variant.as_slice(), inout spec) {
+        return false;
+    }
+    text.push(OPEN_BRACE);
+    put_string(inout text, in variant.as_slice());
+    text.push(COLON);
+    if !canon_fields(in d, entry_value(in d, node, 0), in spec.as_slice(), inout text) {
+        return false;
+    }
+    text.push(CLOSE_BRACE);
+    true
+}
+
+// ---- `Debug` text of a compact value.
+
+// A snake_case name as a `CamelCase` one.
+fn put_camel(inout detail: ChunkSeq[u8], in name: Slice[u8]) {
+    let mut upper = true;
+    for i in 0..name.len() {
+        let c = name.try_get(i).unwrap_or(0);
+        if c == UNDERSCORE {
+            upper = true;
+        } else if upper && c >= LOWER_A && c <= LOWER_Z {
+            detail.push(c -% CASE_GAP);
+            upper = false;
+        } else {
+            detail.push(c);
+            upper = false;
+        }
+    }
+}
+
+fn debug_string(inout detail: ChunkSeq[u8], in d: Doc, node: u64) {
+    let name = string_text(in d, node);
+    put_debug_str(inout detail, in name.as_slice(), 0, name.len());
+}
+
+fn debug_number(inout detail: ChunkSeq[u8], in d: Doc, node: u64) {
+    put_u64(inout detail, u64_value(in d, node).unwrap_or(0));
+}
+
+// `Name { member: value, .. }` for the object `node` with `spec`'s members.
+fn debug_fields(
+    inout detail: ChunkSeq[u8],
+    in d: Doc,
+    node: u64,
+    in name: Slice[u8],
+    in spec: Slice[u8],
+    camel: bool,
+) {
+    if camel {
+        put_camel(inout detail, in name);
+    } else {
+        detail.extend(in name);
+    }
+    put_text(inout detail, in " { ");
+    for k in 0..spec_count(in spec) {
+        let field = spec[spec_name_from(in spec, k)..spec_name_to(in spec, k)];
+        if k > 0 {
+            put_text(inout detail, in ", ");
+        }
+        detail.extend(in field);
+        put_text(inout detail, in ": ");
+        debug_value(inout detail, in d, member_once(in d, node, in field), spec_kind(in spec, k));
+    }
+    put_text(inout detail, in " }");
+}
+
+fn debug_value(inout detail: ChunkSeq[u8], in d: Doc, node: u64, k: u8) {
+    if k == KIND_STRING {
+        debug_string(inout detail, in d, node);
+    } else if k == KIND_NUMBER || k == KIND_EPOCH {
+        debug_number(inout detail, in d, node);
+    } else if k == KIND_BOOL {
+        if is_true(in d, node) {
+            put_text(inout detail, in "true");
+        } else {
+            put_text(inout detail, in "false");
+        }
+    } else if k == KIND_OPTION {
+        if kind(in d, node) == NULL {
+            put_text(inout detail, in "None");
+        } else {
+            put_text(inout detail, in "Some(");
+            debug_number(inout detail, in d, node);
+            detail.push(CLOSE_PAREN);
+        }
+    } else if k == KIND_STRINGS || k == KIND_NUMBERS {
+        detail.push(OPEN_BRACKET);
+        for i in 0..items(in d, node) {
+            if i > 0 {
+                put_text(inout detail, in ", ");
+            }
+            if k == KIND_STRINGS {
+                debug_string(inout detail, in d, item(in d, node, i));
+            } else {
+                debug_number(inout detail, in d, item(in d, node, i));
+            }
+        }
+        detail.push(CLOSE_BRACKET);
+    } else if k == KIND_CHOICE {
+        debug_fields(
+            inout detail,
+            in d,
+            node,
+            in "CrashChoice".as_bytes(),
+            in CHOICE_FIELDS.as_bytes(),
+            false
+        );
+    } else if k == KIND_APPLIED {
+        debug_fields(
+            inout detail,
+            in d,
+            node,
+            in "CrashApplied".as_bytes(),
+            in APPLIED_FIELDS.as_bytes(),
+            false
+        );
+    } else if k == KIND_DAMAGE {
+        if kind(in d, node) == NULL {
+            put_text(inout detail, in "None");
+        } else {
+            put_text(inout detail, in "Some(");
+            if kind(in d, node) == STRING {
+                put_camel(inout detail, in string_text(in d, node).as_slice());
+            } else {
+                debug_fields(
+                    inout detail,
+                    in d,
+                    entry_value(in d, node, 0),
+                    in "OutOfOrder".as_bytes(),
+                    in OUT_OF_ORDER_FIELDS.as_bytes(),
+                    false,
+                );
+            }
+            detail.push(CLOSE_PAREN);
+        }
+    } else if k == KIND_LOST_STATE {
+        if kind(in d, node) == STRING {
+            put_camel(inout detail, in string_text(in d, node).as_slice());
+        } else {
+            debug_fields(
+                inout detail,
+                in d,
+                entry_value(in d, node, 0),
+                in "Parked".as_bytes(),
+                in PARKED_FIELDS.as_bytes(),
+                false,
+            );
+        }
+    } else {
+        put_camel(inout detail, in string_text(in d, node).as_slice());
+    }
+}
+
+// `Debug` of a model event from its compact text (as `canon_event` writes it).
+pub fn debug_event(inout detail: ChunkSeq[u8], in text: Slice[u8]) {
+    let d = parse(in text);
+    if failed(in d) {
+        detail.extend(in text);
+        return;
+    }
+    let top = root(in d);
+    let variant = string_text(in d, entry_key(in d, top, 0));
+    let mut spec: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !event_spec(in variant.as_slice(), inout spec) {
+        detail.extend(in text);
+        return;
+    }
+    debug_fields(
+        inout detail,
+        in d,
+        entry_value(in d, top, 0),
+        in variant.as_slice(),
+        in spec.as_slice(),
+        true,
+    );
+}

@@ -105,7 +105,7 @@ enum Command {
 }
 
 // A copy of argument `i` of `args`.
-fn arg_copy(in args: ChunkSeq[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
+fn arg_copy(in args: Slice[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     match args.try_get(i) {
         Option::Some(a) => r#out.extend(in a.as_slice()),
@@ -117,7 +117,7 @@ fn arg_copy(in args: ChunkSeq[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
 fn parse_arguments(in args: ChunkSeq[ChunkSeq[u8]]) -> Command {
     let count = args.len();
     for i in 0..count {
-        let a = arg_copy(in args, i);
+        let a = arg_copy(in args.as_slice(), i);
         if same(in a.as_slice(), in SIM_OPTION.as_bytes()) {
             return Command::Sim;
         }
@@ -125,9 +125,9 @@ fn parse_arguments(in args: ChunkSeq[ChunkSeq[u8]]) -> Command {
     if count < ARITY_WITHOUT_RECORDING || count > ARITY_WITH_RECORDING {
         return Command::Usage;
     }
-    let mode = arg_copy(in args, ARG_MODE);
-    let source = arg_copy(in args, ARG_SOURCE);
-    let scenario = arg_copy(in args, ARG_SCENARIO);
+    let mode = arg_copy(in args.as_slice(), ARG_MODE);
+    let source = arg_copy(in args.as_slice(), ARG_SOURCE);
+    let scenario = arg_copy(in args.as_slice(), ARG_SCENARIO);
     let is_record = same(in mode.as_slice(), in MODE_RECORD.as_bytes());
     let is_replay = same(in mode.as_slice(), in MODE_REPLAY.as_bytes());
     if count == ARITY_WITHOUT_RECORDING {
@@ -137,7 +137,7 @@ fn parse_arguments(in args: ChunkSeq[ChunkSeq[u8]]) -> Command {
         }
         return Command::Usage;
     }
-    let recording = arg_copy(in args, ARG_RECORDING);
+    let recording = arg_copy(in args.as_slice(), ARG_RECORDING);
     if is_record {
         return Command::Record(source, scenario, Option::Some(recording));
     }
@@ -246,15 +246,16 @@ fn load_program(
     }
 }
 
-// `Scenario::from_json` and the world-free checks of `validate`: the 1 MiB
-// bound, then the typed decode in serde_json's words (scenario.ves).
-fn read_scenario(in text: Slice[u8], inout error: ChunkSeq[u8]) -> bool {
+// `Scenario::from_json` (the 1 MiB bound, then the typed decode in serde_json's
+// words) and, unless `decode_only`, the world-free checks of `validate`
+// (scenario.ves).
+fn read_scenario(in text: Slice[u8], inout error: ChunkSeq[u8], decode_only: bool) -> bool {
     error.extend(in INVALID_SCENARIO.as_bytes());
     if text.len() > MAX_SCENARIO_BYTES {
         error.extend(in SCENARIO_TOO_BIG.as_bytes());
         return false;
     }
-    let status = check_scenario(in text, inout error);
+    let status = check_scenario(in text, inout error, decode_only);
     if status == STATUS_VALID {
         error.clear();
         return true;
@@ -312,13 +313,15 @@ fn session(
     let mut scenario: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !read_text(
         in scenario_path,
-        wrapping_add(MAX_SCENARIO_BYTES, 1),
+        MAX_SCENARIO_BYTES +% 1,
         inout scenario,
         inout error,
     ) {
         return fail(in error.as_slice());
     }
-    if !read_scenario(in scenario.as_slice(), inout error) {
+    // `Scenario::from_json` reads the scenario; `validate` checks it after a
+    // replay has read its recording.
+    if !read_scenario(in scenario.as_slice(), inout error, true) {
         return fail(in error.as_slice());
     }
     // A replay reads its recording before it validates the scenario.
@@ -346,6 +349,9 @@ fn session(
             return fail(in NOT_YET.as_bytes());
         }
     }
+    if !read_scenario(in scenario.as_slice(), inout error, false) {
+        return fail(in error.as_slice());
+    }
     let f = parse(in facts.as_slice());
     let s = parse(in scenario.as_slice());
     if failed(in f) || failed(in s) {
@@ -360,9 +366,7 @@ fn session(
         error.extend(in message.as_slice());
         return fail(in error.as_slice());
     }
-    // A version 2 or 3 scenario has a model; its session follows.
-    let model = sfield(in s, root(in s), in MEMBER_MODEL, POS_SCENARIO_MODEL);
-    if status != CHECKED || kind(in s, model) == OBJECT || kind(in s, model) == ARRAY {
+    if status != CHECKED {
         return fail(in NOT_YET.as_bytes());
     }
     let seed = scenario_seed(in s);
@@ -378,7 +382,7 @@ fn session(
     );
     let mut identity: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !identity_json(in z, in source.as_slice(), inout identity, inout error) {
-        if error.len() == 0 {
+        if error.is_empty() {
             error.extend(in NOT_YET.as_bytes());
         }
         return fail(in error.as_slice());
@@ -397,7 +401,7 @@ fn session(
         return fail(in sess_error(in z).as_slice());
     }
     let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    report_text(in z, inout report);
+    report_text(inout z, inout report);
     if replay {
         report.extend(in REPLAY_MATCHED.as_bytes());
         let _ = print(in report.as_slice());
@@ -406,7 +410,7 @@ fn session(
     match recording {
         Option::Some(path) => {
             let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            recording_text(in z, in identity.as_slice(), inout text);
+            recording_text(inout z, in identity.as_slice(), inout text);
             if !write_text(in path.as_slice(), in text.as_slice(), inout error) {
                 let _ = print(in report.as_slice());
                 return fail(in error.as_slice());

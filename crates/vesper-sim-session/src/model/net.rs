@@ -216,7 +216,7 @@ impl Network {
         };
         use port::SendOutcome as S;
         match port::net_state_send(&mut self.state, from, to, bytes, now_ns, destination_up) {
-            S::TooLarge(bytes) => Err(NetError::MessageTooLarge {
+            S::PayloadTooLarge(bytes) => Err(NetError::MessageTooLarge {
                 bytes,
                 limit: self.limits.max_message_bytes,
             }),
@@ -244,7 +244,7 @@ impl Network {
         use port::ArriveOutcome as A;
         Some(
             match port::net_state_arrive(&mut self.state, id, destination_up) {
-                A::Unknown => return None,
+                A::UnknownMessage => return None,
                 A::Delivered(request) => Arrival::Delivered(self.take(id), request),
                 A::Queued => Arrival::Queued(self.messages[&id].clone()),
                 A::Dropped(reason) => {
