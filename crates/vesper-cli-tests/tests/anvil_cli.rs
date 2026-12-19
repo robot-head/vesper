@@ -95,6 +95,7 @@ test {
 fn property_result(temp: &TempDir) -> Value {
     let output = support::vesper()
         .env("HOME", &temp.0)
+        .env("USERPROFILE", &temp.0)
         .current_dir(&temp.0)
         .args(["test", ".", "--json"])
         .output()
@@ -205,6 +206,7 @@ fn standalone_negative_cache_tracks_type_declarations() {
     let run = || {
         let output = support::vesper()
             .env("HOME", &temp.0)
+            .env("USERPROFILE", &temp.0)
             .current_dir(&temp.0)
             .args([
                 "test",
